@@ -10,18 +10,18 @@ Atualizado: 2026-12-09 · branch `dev`
 
 ## 1. Marco atual e fila
 
-**Marco atual (Fase 0 — Fundação):** desenho aprovado e fechado (`D1`–`D3` fechadas, 3 `[B]`
-confirmados por segundo agente, `[D]` 1–5 decididos); pronto para subir o esqueleto do workspace
-Rust mínimo com as peças baratas e difíceis de retroajustar (ciclo de sessão, 10 fatos tipados,
-`Handle<Domain>`, tabela de políticas, protocolo `viberden-control`, formato `.vrtrace` sintético)
-antes do andaime Switch 1.
+**Marco atual (Fase 0 — Fundação):** Lote 0.1 fechado na `dev` (`LICENSE` GPL-3.0, workspace Rust
+2024 pinado em `1.100.0`, guardas de compilação em `Cargo.toml`/`clippy.toml`, `viberden-build-info`
+com `-dirty`/flags por build e comando único `cargo xtask check` + `cargo-mutants` aprovados em
+revisão); próximo passo: Lote 0.2 (`viberden-types` — endereços, unidades, 10 fatos tipados e
+`Handle<Domain>`).
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Desenho arquitetural (`docs/architecture.md`)** | **Fechado e promovido para `main`** (3 `[B]` verificados; `[D]` 1–5 resolvidos) | Concluído; abrir Fase 0 na `dev` |
-| **2** | **Setup de branches + licença (`LICENSE`, `dev`)** | Branch `dev` criada | Adicionar `LICENSE` (GPL-3.0-or-later) no início do workspace |
-| **3** | **Fase 0 — Esqueleto do workspace Rust** | Próximo na fila | Criar crates puros (`types`, `policy`, `session`, `control`) + comando único de verde (`cargo xtask check` com cross-check Windows e Android) |
-| **4** | **Fase 0 — `.vrtrace` + `viberden-gpu-vk` mínimo (headless)** | Aguardando item 3 | Trace sintético (clear + quad) reexecutando em `VK_EXT_headless_surface` com Validation Layers e teste de round-trip |
+| **1** | **Desenho arquitetural (`docs/architecture.md`)** | **Fechado e promovido para `main`** (3 `[B]` verificados; `[D]` 1–5 resolvidos) | Concluído; Fase 0 em andamento na `dev` |
+| **2** | **Fase 0 / Lote 0.1 — Workspace, `LICENSE`, `build-info` e `xtask`** | **Concluído na `dev`** (`cargo xtask check` + 104 mutantes 0 sobreviventes + revisão aprovada) | Concluído |
+| **3** | **Fase 0 / Lotes 0.2–0.5 — Crates puros da fundação** | Próximo na fila (**Lote 0.2**) | `viberden-types` → `viberden-policy` + `LogBudget` → `viberden-session` + `viberden-control` → `viberden-memory-model` |
+| **4** | **Fase 0 / Lote 0.6 — `.vrtrace` + `viberden-gpu-vk` mínimo (headless)** | Aguardando item 3 | Trace sintético (clear + quad) gerado em código reexecutando em `VK_EXT_headless_surface` com Validation Layers e teste de round-trip |
 | **5** | **Fase 1 — Andaime Switch 1 (64-bit)** | Futuro | `InterpA64` + FFI `dynarmic-base` (`verify-base`) + kernel HOS mínimo + `nxdiag.nro` + `amberlith.nro` + 1 jogo 64-bit simples (`dynarmic-fast` só entra na Fase 2 atrás da porta de §6.2) |
 
 **Decisões da revisão cruzada:**

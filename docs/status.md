@@ -22,7 +22,7 @@ antes do andaime Switch 1.
 | **2** | **Setup de branches + licença (`LICENSE`, `dev`)** | Branch `dev` criada | Adicionar `LICENSE` (GPL-3.0-or-later) no início do workspace |
 | **3** | **Fase 0 — Esqueleto do workspace Rust** | Próximo na fila | Criar crates puros (`types`, `policy`, `session`, `control`) + comando único de verde (`cargo xtask check` com cross-check Windows e Android) |
 | **4** | **Fase 0 — `.vrtrace` + `viberden-gpu-vk` mínimo (headless)** | Aguardando item 3 | Trace sintético (clear + quad) reexecutando em `VK_EXT_headless_surface` com Validation Layers e teste de round-trip |
-| **5** | **Fase 1 — Andaime Switch 1 (64-bit)** | Futuro | `InterpA64` + FFI `dynarmic-base` (`verify-base`) + kernel HOS mínimo + homebrew sintético + 1 jogo 64-bit simples (`dynarmic-fast` só entra na Fase 2 atrás da porta de §6.2) |
+| **5** | **Fase 1 — Andaime Switch 1 (64-bit)** | Futuro | `InterpA64` + FFI `dynarmic-base` (`verify-base`) + kernel HOS mínimo + `nxdiag.nro` + `amberlith.nro` + 1 jogo 64-bit simples (`dynarmic-fast` só entra na Fase 2 atrás da porta de §6.2) |
 
 **Decisões da revisão cruzada:**
 
@@ -40,14 +40,17 @@ antes do andaime Switch 1.
 O Switch 1 existe **exclusivamente como andaime de bring-up** (oráculo de hardware aberto). Fora
 de escopo nesta fase: A32, desempenho em Switch 1 e compatibilidade ampla de Switch 1.
 
-- [ ] Suíte de homebrew sintético AArch64 (`libnx` / `deko3d`) passando com conferência diferencial
-      `InterpA64` vs `DynarmicA64`.
+- [ ] `GGLinnk/nxdiag` (`nxdiag export`) gerando `report.json` limpo (SVCs, `svcGetInfo`,
+      `svcQueryMemory`, serviços básicos, FS e bring-up `deko3d`).
+- [ ] `scarletnx/amberlith` (NRO Switch 1 / `deko3d`) passando (`cpu`, `kernel`, `display`,
+      `service`, `graphics`, `blit2d`) com conferência diferencial `InterpA64` vs `dynarmic-base`
+      (`verify-base`).
 - [ ] 1 jogo 64-bit simples de Switch 1 abrindo com imagem certa no modo `exact` (Windows + Vulkan).
 - [ ] Captura e replay determinístico (`.vrtrace`) funcionando com round-trip validado
       (`replay --record --record-from N` com hashes idênticos).
 
-Fechando os 3 itens → **Switch 2 (NX2) vira alvo de primeira classe**: Pokopia → Ocarina → FE →
-Bananza.
+Fechando os itens acima → **Switch 2 (NX2) vira alvo de primeira classe**: famílias não-gráficas de
+`amberlith-ounce` (NPDM `0x300` + 12 GB + serviços NX2) → Pokopia → Ocarina → FE → Bananza.
 
 ---
 

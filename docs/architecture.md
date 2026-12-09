@@ -27,16 +27,30 @@ mudança estrutural alterar contratos, threads, fronteiras ou donos de estado; h
    separados, `Handle<Domain>`, ciclo de sessão sem globais, tabela de políticas + log efetivo,
    esqueleto de `viberden-control`, formato `.vrtrace` com trace sintético e replay headless.
 2. **Fase 1 — Andaime Switch 1 (64-bit apenas):**
-   - Homebrew sintético AArch64 (`libnx` / `deko3d`: memória, SVCs, IPC, clears, draws, texturas,
-     compute, readbacks) passando no interpretador e no `dynarmic` com conferência diferencial.
-   - 1 jogo 64-bit simples de Switch 1 abrindo com imagem certa no modo `exact`.
-   - Captura e replay determinístico (`.vrtrace`) funcionando com **round-trip validado**
+   - **Degrau 1A (`GGLinnk/nxdiag`, MIT — smoke de sistema sem exigir 3D):** `nxdiag.nro`
+     (`nxdiag export` → `report.json`), que renderiza UI em framebuffer software e testa varredura
+     completa de `svcGetInfo`/`svcQueryMemory`, 19 serviços HOS, FS (round-trip 4 MiB), multi-core
+     e bring-up básico de `deko3d`, conferindo contra referência real/emulador maduro (ignorando
+     checagens específicas de CFW).
+   - **Degrau 1B (`scarletnx/amberlith`, GPL-3.0 — NRO Switch 1 sobre `deko3d`):** suíte profunda
+     validada em **Switch 1 real** (`cpu`, `kernel`, `display`, `service`, `graphics`, `blit2d`,
+     `nvn` API 55, readbacks, formatos, `report.jsonl` + corte de log por falha), passando no
+     `InterpA64` e no `dynarmic-base` (`verify-base`).
+   - **Degrau 1C:** 1 jogo 64-bit simples de Switch 1 abrindo com imagem certa no modo `exact` +
+     captura e replay determinístico (`.vrtrace`) com **round-trip validado**
      (`replay --record --record-from N` reproduzindo hashes idênticos).
    - **Fora de escopo nesta fase (proibido gastar tempo):** A32, otimizações de desempenho em
      Switch 1, compatibilidade ampla de catálogo Switch 1.
-   - **Critério de saída:** os 3 itens acima verdes → Switch 1 congela como suíte de regressão e
+   - **Critério de saída:** degraus 1A–1C verdes → Switch 1 congela como suíte de regressão e
      **Switch 2 (NX2) vira o alvo de primeira classe**.
 3. **Fase 2 — Switch 2 (jogos de referência em ordem):**
+   - **Entrada NX2 (sem GPU):** famílias não-gráficas de `amberlith-ounce`
+     (`MODE="quick cpu kernel display service"`) para validar loader ExeFS, NPDM Switch 2 (ACID
+     magic em `0x300` vs `0x200`), layout de RAM de 12 GB, kernel e serviços em modo Switch 2.
+     *(A suíte gráfica `nvn2` de `amberlith-ounce` **não** se aplica ao `VibeRden`: `api231_surface.c`
+     não emite GPFIFO e exige hook HLE de NVN do ScarletNX; os shaders `ounce/shaders/*.sm86` podem
+     ser aproveitados só como casos sintéticos de `viberden-shader` após conferência de encoding em
+     `nvcc -cubin -arch=sm_86` + `nvdisasm`.)*
    - **Pokopia** (`0400A3A01EE4C000`, leve, 60 FPS) → capturar traces reais e consolidar contratos
      NX2 (`vi2`, canais nativos, shaders Ampere, QMD, macros Turing/Ampere).
    - **Ocarina** (`0400486024DEC000`), **Fire Emblem** (`04007EF01F8AE000`), **Bananza**

@@ -283,8 +283,8 @@ impl HostPageSize {
     /// Maps a logical 4 KiB [`PageIndex`] to its containing [`HostPageIndex`].
     #[must_use]
     pub const fn host_page_of(self, guest_page: PageIndex) -> HostPageIndex {
-        let ratio = self.guest_pages_per_host_page();
-        HostPageIndex(guest_page.0 / ratio)
+        let shift = self.0.trailing_zeros() - GUEST_PAGE_SHIFT;
+        HostPageIndex(guest_page.0 >> shift)
     }
 
     /// Returns the half-open `[start, end)` range of logical 4 KiB [`PageIndex`] values covered by
@@ -654,9 +654,16 @@ mod tests {
         assert!(!mapped.is_empty());
         assert_eq!(mapped.len(), ByteLen::new(0x2000));
 
-        let hole = SpanSegment::Unmapped { len: ByteLen::ZERO };
-        assert!(!hole.is_mapped());
-        assert!(hole.is_empty());
-        assert_eq!(hole.len(), ByteLen::ZERO);
+        let empty_hole = SpanSegment::Unmapped { len: ByteLen::ZERO };
+        assert!(!empty_hole.is_mapped());
+        assert!(empty_hole.is_empty());
+        assert_eq!(empty_hole.len(), ByteLen::ZERO);
+
+        let nonzero_hole = SpanSegment::Unmapped {
+            len: ByteLen::new(0x1000),
+        };
+        assert!(!nonzero_hole.is_mapped());
+        assert!(!nonzero_hole.is_empty());
+        assert_eq!(nonzero_hole.len(), ByteLen::new(0x1000));
     }
 }

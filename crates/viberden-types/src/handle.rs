@@ -11,6 +11,7 @@ use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
+use std::num::NonZeroU32;
 use std::ops::ControlFlow;
 
 /// Marker domain for GPU/host buffers.
@@ -43,17 +44,18 @@ pub struct KernelObjectDomain;
 
 /// 8-byte generational handle typed by static domain `D` (`docs/architecture.md` §4.3).
 ///
-/// Valid generations always start at `1`; generation `0` is never handed out by [`SlotMap`] and
-/// is rejected by [`Handle::from_raw_parts`].
+/// Valid generations always start at `1` (`NonZeroU32`), so `Option<Handle<D>>` uses the zero
+/// niche and also occupies 8 bytes. Generation `0` is rejected by [`Handle::from_raw_parts`].
 #[repr(C)]
 pub struct Handle<D> {
     index: u32,
-    generation: u32,
+    generation: NonZeroU32,
     _domain: PhantomData<fn() -> D>,
 }
 
 const _: () = {
     assert!(std::mem::size_of::<Handle<BufferDomain>>() == 8);
+    assert!(std::mem::size_of::<Option<Handle<BufferDomain>>>() == 8);
     assert!(std::mem::align_of::<Handle<BufferDomain>>() == 4);
 };
 
@@ -77,7 +79,7 @@ pub type AddressSpaceHandle = Handle<AddressSpaceDomain>;
 pub type KernelObjectHandle = Handle<KernelObjectDomain>;
 
 impl<D> Handle<D> {
-    const fn new_nonzero(index: u32, generation: u32) -> Self {
+    const fn new_nonzero(index: u32, generation: NonZeroU32) -> Self {
         Self {
             index,
             generation,
@@ -88,10 +90,10 @@ impl<D> Handle<D> {
     /// Reconstructs a handle from raw `(index, generation)` parts, rejecting `generation == 0`.
     #[must_use]
     pub const fn from_raw_parts(index: u32, generation: u32) -> Option<Self> {
-        if generation == 0 {
-            return None;
+        match NonZeroU32::new(generation) {
+            Some(nonzero) => Some(Self::new_nonzero(index, nonzero)),
+            None => None,
         }
-        Some(Self::new_nonzero(index, generation))
     }
 
     /// Returns the arena slot index.
@@ -103,7 +105,7 @@ impl<D> Handle<D> {
     /// Returns the non-zero slot generation.
     #[must_use]
     pub const fn generation(self) -> u32 {
-        self.generation
+        self.generation.get()
     }
 }
 
@@ -262,11 +264,11 @@ pub struct SlotMapStats {
     pub capacity_rejections: u64,
 }
 
-/// Bounded contiguous arena indexed by [`Handle<D>`] with a parallel `generation: u32` vector.
+/// Bounded contiguous arena indexed by [`Handle<D>`] with a parallel `generation` vector.
 #[derive(Debug)]
 pub struct SlotMap<D, T> {
     entries: Vec<Option<T>>,
-    generations: Vec<u32>,
+    generations: Vec<NonZeroU32>,
     free_list: Vec<u32>,
     max_slots: u32,
     stats: SlotMapStats,
@@ -355,9 +357,9 @@ impl<D, T> SlotMap<D, T> {
         }
 
         self.entries.push(Some(value));
-        self.generations.push(1);
+        self.generations.push(NonZeroU32::MIN);
         self.record_live_insert();
-        Ok(Handle::new_nonzero(current_slots, 1))
+        Ok(Handle::new_nonzero(current_slots, NonZeroU32::MIN))
     }
 
     /// Resolves `handle` immutably without mutating lookup failure counters.
@@ -368,8 +370,8 @@ impl<D, T> SlotMap<D, T> {
             .and_then(Option::as_ref)
             .ok_or(HandleError::Vacant {
                 index: handle.index,
-                requested_gen: handle.generation,
-                current_gen: self.generations.get(slot_idx).copied().unwrap_or(0),
+                requested_gen: handle.generation(),
+                current_gen: self.generations.get(slot_idx).map_or(0, |g| g.get()),
             })
     }
 
@@ -382,8 +384,8 @@ impl<D, T> SlotMap<D, T> {
                     .and_then(Option::as_ref)
                     .ok_or(HandleError::Vacant {
                         index: handle.index,
-                        requested_gen: handle.generation,
-                        current_gen: self.generations.get(slot_idx).copied().unwrap_or(0),
+                        requested_gen: handle.generation(),
+                        current_gen: self.generations.get(slot_idx).map_or(0, |g| g.get()),
                     })
             }
             Err(err) => {
@@ -397,13 +399,13 @@ impl<D, T> SlotMap<D, T> {
     pub fn get_mut(&mut self, handle: Handle<D>) -> Result<&mut T, HandleError> {
         match self.validate_slot(handle) {
             Ok(slot_idx) => {
-                let current_gen = self.generations.get(slot_idx).copied().unwrap_or(0);
+                let current_gen = self.generations.get(slot_idx).map_or(0, |g| g.get());
                 self.entries
                     .get_mut(slot_idx)
                     .and_then(Option::as_mut)
                     .ok_or(HandleError::Vacant {
                         index: handle.index,
-                        requested_gen: handle.generation,
+                        requested_gen: handle.generation(),
                         current_gen,
                     })
             }
@@ -428,8 +430,8 @@ impl<D, T> SlotMap<D, T> {
         let Some(value) = self.entries.get_mut(slot_idx).and_then(Option::take) else {
             let err = HandleError::Vacant {
                 index: handle.index,
-                requested_gen: handle.generation,
-                current_gen: self.generations.get(slot_idx).copied().unwrap_or(0),
+                requested_gen: handle.generation(),
+                current_gen: self.generations.get(slot_idx).map_or(0, |g| g.get()),
             };
             self.record_lookup_error(err);
             return Err(err);
@@ -502,15 +504,15 @@ impl<D, T> SlotMap<D, T> {
         if current_gen != handle.generation {
             return Err(HandleError::StaleGeneration {
                 index: handle.index,
-                requested_gen: handle.generation,
-                current_gen,
+                requested_gen: handle.generation(),
+                current_gen: current_gen.get(),
             });
         }
         if self.entries.get(slot_idx).is_none_or(Option::is_none) {
             return Err(HandleError::Vacant {
                 index: handle.index,
-                requested_gen: handle.generation,
-                current_gen,
+                requested_gen: handle.generation(),
+                current_gen: current_gen.get(),
             });
         }
         Ok(slot_idx)
@@ -519,7 +521,7 @@ impl<D, T> SlotMap<D, T> {
     #[cfg(test)]
     fn set_slot_generation_for_test(&mut self, index: u32, generation: u32) {
         let slot_idx = usize::try_from(index).unwrap();
-        self.generations[slot_idx] = generation;
+        self.generations[slot_idx] = NonZeroU32::new(generation).unwrap();
     }
 }
 

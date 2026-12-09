@@ -52,7 +52,7 @@ impl fmt::Display for TitleId {
 /// Distinct writer identity for per-writer `CpuWriteLog` queues (`docs/architecture.md` §7.2, §8.2.1).
 ///
 /// Separates guest CPU cores from HLE service writers so neither shares a lock-free queue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WriterId {
     /// Guest virtual CPU core (`0..4` on Switch 1, `0..6` on Switch 2).
     CpuCore(u8),
@@ -347,6 +347,8 @@ mod tests {
     #[test]
     fn serial_u32_orders_across_wraparound_and_flags_half_space_ambiguity() {
         let before_wrap = SerialU32::new(u32::MAX - 2);
+        assert_eq!(SerialU32::ZERO.wrapping_next(), SerialU32::new(1));
+        assert_eq!(before_wrap.wrapping_next(), SerialU32::new(u32::MAX - 1));
         let at_max = SerialU32::new(u32::MAX);
         let wrapped = at_max.wrapping_next();
         assert_eq!(wrapped, SerialU32::ZERO);

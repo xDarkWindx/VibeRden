@@ -131,21 +131,16 @@ viberden-cli cpu-oracle --backend dynarmic-fast --programs 2000 [--seed 42] [--m
 
 Ativado sob demanda (`--debug-server 127.0.0.1:6545`, apenas loopback; desativado por padrão).
 Objetivo: **nunca precisar recompilar com logs `[Diag...]` temporários** para inspecionar um draw,
-buffer, descritor ou shader. Expõe JSON-RPC local (compatível com CLI e adaptador MCP):
+buffer, descritor ou shader.
 
-| Método | Para quê |
-| --- | --- |
-| `status` | Estado da sessão, commit/`-dirty`, políticas efetivas, `benchmark_valid`, FPS/frametime, `draws/frame`, áudio/underruns, shaders rejeitados únicos, último erro e saúde do guest (`svc_breaks`, `unmapped_faults`, `oom_alloc_failures`, `gpu_device_errors`) |
-| `gaps` | Snapshot ao vivo do `ServiceGapReport` e ranking de opcodes/shaders rejeitados únicos |
-| `screenshot` / `frame_dump` | Captura de tela ou dump pass-a-pass (alvos + entradas amostradas + manifesto de hashes) para achar a **primeira divergência visual** |
-| `dump_shader` | Salva por `<hash\|gpu_va>` em 1 pasta: SASS bruto + disassembly + IR Ampere + SPIR-V + ambiente + motivo exato (zero recompilação) |
-| `read_mem` | Lê bytes ao vivo tanto por **CPU VA (`GuestVAddr`)** quanto por **GPU VA (`GpuVAddr`)** |
-| `capture_rdc` | Dispara captura RenderDoc (integrável a CLI headless para listar draws/dispatches que escreveram no alvo final, descritores, constantes e histórico de pixel) |
-| `reject_shaders` | Rejeita/restaura hashes de shader de 16 dígitos hex ao vivo para bissecção visual binária |
-| `trace_record` / `trace_stop` | Inicia/encerra gravação de `.vrtrace` em fronteira limpa |
-| `input` / `input_sequence` | Botões, **`hold`**, analógicos **`left_stick` / `right_stick`** (EULAs/menus) e duração com **unidade explícita (`ms` vs `frames`)** |
-| `log_tail` / `log_filter` | Lê log recente sem tocar em arquivo bloqueado |
-| `pause` / `resume` / `quit` | Controle limpo da sessão |
+- **Lista canônica de métodos e payload:** mantida num único lugar em
+  [`docs/architecture.md`](architecture.md) §11.1 (e gerada diretamente do código via
+  `viberden-cli control --schema` assim que o crate `viberden-control` existir — sem tabela manual
+  duplicada).
+- **Regras de uso:** `status` sempre expõe saúde do guest (`svc_breaks`, `oom_alloc_failures`,
+  `benchmark_valid`); `input`/`input_sequence` exigem unidade explícita (`ms` ou `frames`) e
+  suportam `hold` e `left_stick`/`right_stick`; `read_mem` aceita CPU VA e GPU VA; `dump_shader` e
+  `capture_rdc` (RenderDoc CLI) são o caminho padrão antes de qualquer log temporário.
 
 ---
 

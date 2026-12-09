@@ -10,25 +10,26 @@ Atualizado: 2026-12-09 · branch `dev`
 
 ## 1. Marco atual e fila
 
-**Marco atual (Fase 0 — Fundação):** desenho revisado (`D1`–`D3` fechadas, `[B]` da revisão corrigidos);
-subir o esqueleto do workspace Rust mínimo com as peças baratas e difíceis de retroajustar (ciclo
-de sessão, 10 fatos tipados, `Handle<Domain>`, tabela de políticas, protocolo `viberden-control`,
-formato `.vrtrace` sintético) antes do andaime Switch 1.
+**Marco atual (Fase 0 — Fundação):** desenho aprovado e fechado (`D1`–`D3` fechadas, 3 `[B]`
+confirmados por segundo agente, `[D]` 1–5 decididos); pronto para subir o esqueleto do workspace
+Rust mínimo com as peças baratas e difíceis de retroajustar (ciclo de sessão, 10 fatos tipados,
+`Handle<Domain>`, tabela de políticas, protocolo `viberden-control`, formato `.vrtrace` sintético)
+antes do andaime Switch 1.
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Desenho arquitetural (`docs/architecture.md`)** | `D1`–`D3` fechadas; `[B]` da revisão corrigidos na `dev` (falta conferência de segundo agente); `[D]` pendentes em [`docs/tasks/plan-review.md`](tasks/plan-review.md) | Planejador confere as correções, decide os `[D]` e apaga o arquivo; fast-forward `main` a pedido do usuário. Item 3 já pode abrir na `dev` |
+| **1** | **Desenho arquitetural (`docs/architecture.md`)** | **Fechado na `dev`** (3 `[B]` verificados em código; `[D]` 1–5 resolvidos) | Fast-forward `main` quando o usuário pedir; trabalho da Fase 0 já liberado na `dev` |
 | **2** | **Setup de branches + licença (`LICENSE`, `dev`)** | Branch `dev` criada | Adicionar `LICENSE` (GPL-3.0-or-later) no início do workspace |
-| **3** | **Fase 0 — Esqueleto do workspace Rust** | Próximo na fila | Criar crates puros (`types`, `policy`, `session`, `control`) + comando único de verde (`cargo test` + `cargo check --target x86_64-pc-windows-msvc`) |
+| **3** | **Fase 0 — Esqueleto do workspace Rust** | Próximo na fila | Criar crates puros (`types`, `policy`, `session`, `control`) + comando único de verde (`cargo xtask check` com cross-check Windows e Android) |
 | **4** | **Fase 0 — `.vrtrace` + `viberden-gpu-vk` mínimo (headless)** | Aguardando item 3 | Trace sintético (clear + quad) reexecutando em `VK_EXT_headless_surface` com Validation Layers e teste de round-trip |
-| **5** | **Fase 1 — Andaime Switch 1 (64-bit)** | Futuro | Interpretador A64 + FFI `dynarmic` (`base` + `fast`) + kernel HOS mínimo + homebrew sintético + 1 jogo 64-bit simples |
+| **5** | **Fase 1 — Andaime Switch 1 (64-bit)** | Futuro | `InterpA64` + FFI `dynarmic-base` (`verify-base`) + kernel HOS mínimo + homebrew sintético + 1 jogo 64-bit simples (`dynarmic-fast` só entra na Fase 2 atrás da porta de §6.2) |
 
 **Decisões da revisão cruzada:**
 
 | # | Ponto | Estado | Decisão registrada |
 | --- | --- | --- | --- |
-| **D1** | Base do `dynarmic` (§1.1, §6.2) | **Fechada** | Duas bibliotecas dinâmicas sob a mesma ABI C plana (`viberden_dynarmic_base` pré-`5531e8c5` + `viberden_dynarmic_fast` otimizado do `Vibeden`), política `cpu_backend=interp\|dynarmic-base\|dynarmic-fast\|verify`: `dynarmic-base` padrão na Fase 1 (bring-up) e fallback permanente para bissecção; `dynarmic-fast` vira padrão na Fase 2 após oráculo verde nas duas ABIs e correção dos 4 testes de `c1374ad4`. |
-| **D2** | Coluna "Fixado AGORA" (§12, §8.2) | **Fechada** | Separada em corretude/costuras estruturais (§8.2.1, fixas na Fase 0) vs lições de desempenho do `Vibeden` (§8.2.2, movidas para re-medição nos primeiros traces reais). |
+| **D1** | Base do `dynarmic` (§1.1, §6.2) | **Fechada** | Duas bibliotecas dinâmicas sob a mesma ABI C plana (`viberden_dynarmic_base` pré-`5531e8c5` + `viberden_dynarmic_fast` otimizado do `Vibeden`), no máximo uma por processo (`cpu_backend=interp\|dynarmic-base\|dynarmic-fast\|verify-base\|verify-fast`): `dynarmic-base` na Fase 1 e fallback permanente; `dynarmic-fast` só na Fase 2 após oráculo verde nas duas ABIs e fechamento das 4 correções de `289b7bc0`. |
+| **D2** | Coluna "Fixado AGORA" (§12, §8.2) | **Fechada** | Separada em corretude/costuras estruturais (§8.2.1, fixas na Fase 0) vs ferramentas de bring-up (junto ao 1º consumidor na Fase 1/2) e lições de desempenho do `Vibeden` (§8.2.2, re-medidas nos primeiros traces reais). |
 | **D3** | Layout de memória padrão (§6.3) | **Fechada** | Deriva da plataforma do título (Switch 1 / Switch 2), trocável via política e registrado no bloco fixo do log. |
 | **D4** | Onde rodam os traces reais (§9, §13) | **Aberta (não bloqueia Fase 0/1)** | Fechar antes do primeiro trace comercial (fim da Fase 1 / Pokopia): armazenamento privado acessível às sessões na nuvem vs runner na máquina Windows do usuário, mais teto para itens aguardando validação no alvo. |
 

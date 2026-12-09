@@ -351,11 +351,13 @@ exatamente o mesmo contrato (selecionado via enum fechado, sem `dyn` no caminho 
 - `signal_interrupt(&self)` (atômico, chamável de outra thread)
 - `invalidate_cache_range(&mut self, addr: GuestVAddr, size: u64)` / `clear_cache(&mut self)`
 
-### 6.2 Oráculo diferencial (`cpu_backend=verify`) e fuzzer (`viberden-cpu-oracle`)
-- **Execução diferencial:** em testes unitários, homebrew e depuração de bugs de JIT, o modo
-  `verify` executa o mesmo código em `InterpA64` e `DynarmicA64`, comparando `X0..X30`, `SP`,
-  `PC`, `PSTATE/NZCV`, `V0..V31`, `FPCR`/`FPSR` e escritas em memória em fronteiras configuráveis
-  (instrução, bloco ou SVC). Qualquer divergência para com dump do PC, opcode e diff de estado.
+### 6.2 Oráculo diferencial (`cpu_backend=verify-base|verify-fast`) e fuzzer (`viberden-cpu-oracle`)
+- **Execução diferencial (`verify-base` / `verify-fast`):** em testes unitários, homebrew e
+  depuração de bugs de JIT, o modo `verify-base` (Fase 1) ou `verify-fast` (validação da Fase 2)
+  executa o mesmo código em `InterpA64` e na imagem `dynarmic` correspondente, comparando
+  `X0..X30`, `SP`, `PC`, `PSTATE/NZCV`, `V0..V31`, `FPCR`/`FPSR` e escritas em memória em
+  fronteiras configuráveis (instrução, bloco ou SVC). Qualquer divergência para com dump do PC,
+  opcode e diff de estado.
 - **Fuzzer diferencial contínuo (`viberden-cpu-oracle`):** gera programas AArch64 aleatórios e
   compara `DynarmicA64` contra `InterpA64` antes de promover qualquer alteração no JIT/bridge
   (evidência: `Vibeden 2e77e2e`, criado após bugs sutis de regalloc/upperzero/flags derrubarem o
@@ -363,30 +365,32 @@ exatamente o mesmo contrato (selecionado via enum fechado, sem `dyn` no caminho 
 - **Bissecção em 1 build:** cada otimização do JIT/bridge é desligável por nome via política
   (`cpu_jit_off=...`), sem recompilar (evidência: `Vibeden 56a4d2d`, `a0992e8`).
 - **Base do `dynarmic` (duas bibliotecas dinâmicas, uma única ABI C):** `viberden-cpu-dynarmic`
-  carrega por política (`cpu_backend=interp|dynarmic-base|dynarmic-fast|verify`) uma de duas
+  carrega por política de processo
+  (`cpu_backend=interp|dynarmic-base|dynarmic-fast|verify-base|verify-fast`) no máximo uma de duas
   bibliotecas compiladas separadamente sob a mesma ABI C plana (`viberden_dynarmic_v1.h`), sem
   colisão de símbolos C++:
   - **`dynarmic-base` (árvore anterior a `5531e8c5`):** padrão na Fase 1 (bring-up Switch 1, onde
-    otimização de desempenho é fora de escopo) e fallback permanente em runtime para bissectar bugs
-    estranhos em sessões longas onde `InterpA64` seria lento demais.
+    otimização de desempenho é fora de escopo) e fallback permanente para bissectar bugs estranhos
+    em sessões longas onde `InterpA64` seria lento demais.
   - **`dynarmic-fast` (árvore otimizada do `Vibeden`; no FE, 47,82 → 53,47 FPS com a thread do jogo 21,4% mais
     curta, medido sem LTO em `f334540`; já com correções
-    `01f4803`..`8001497`):** vira padrão na Fase 2 (Switch 2) somente após fechar `0` divergências
-    no `viberden-cpu-oracle` nas duas ABIs (Linux + Windows, com `FPSR`) e fechar, uma a uma, as
-    4 correções de `289b7bc0` cujos testes passavam com a correção revertida (`Vibeden c1374ad4`
-    os removeu dizendo que nenhum dos caminhos pode ser forçado por teste). Cada uma fecha com
-    **teste que falha sem ela** — a de FMA sai com a máscara de features do host — **ou** com a
-    justificativa de inalcançabilidade registrada aqui mais oráculo verde sobre aquele emissor;
-    "corrigir os 4 testes" como condição única nunca fecharia. Mantém `cpu_jit_off=...` para
-    bissecção por otimização individual (lembrando que `cpu_jit_off=all` desliga as 19 otimizações
-    de `c502c8d`/`f334540`, enquanto `dynarmic-base` isola também os 4.313 LOC de `5531e8c5`).
+    `01f4803`..`8001497`):** entra somente na Fase 2 (Switch 2), e vira padrão apenas após fechar
+    `0` divergências no `viberden-cpu-oracle` nas duas ABIs (Linux + Windows, com `FPSR`) e fechar,
+    uma a uma, as 4 correções de `289b7bc0` cujos testes passavam com a correção revertida
+    (`Vibeden c1374ad4` os removeu dizendo que nenhum dos caminhos pode ser forçado por teste).
+    Cada uma fecha com **teste que falha sem ela** — a de FMA sai com a máscara de features do host
+    — **ou** com a justificativa de inalcançabilidade registrada aqui mais oráculo verde sobre
+    aquele emissor; "corrigir os 4 testes" como condição única nunca fecharia. Mantém
+    `cpu_jit_off=...` para bissecção por otimização individual (lembrando que `cpu_jit_off=all`
+    desliga as 19 otimizações de `c502c8d`/`f334540`, enquanto `dynarmic-base` isola também os
+    4.313 LOC de `5531e8c5`).
 - **O oráculo roda nas duas ABIs.** O `jit-oracle` do `Vibeden` achou o defeito de regalloc (12 de
   1.800 programas divergiam) mas declara não cobrir os registradores fixados do Windows nem o
   `FPSR` (`2e77e2e`), e o defeito real só corrompia memória "com 5 GPRs fixados no Windows"
   (`4bcd3ca3`). `viberden-cpu-oracle` faz parte do `cargo test` no Windows, não só na nuvem, e
   compara `FPSR`.
-- **`cpu_backend=verify` exige ordem total:** roda em modo 1 núcleo (ou lockstep); com vários
-  núcleos livres a comparação de memória é não determinística e não vale como veredito.
+- **`cpu_backend=verify-base|verify-fast` exige ordem total:** roda em modo 1 núcleo (ou lockstep);
+  com vários núcleos livres a comparação de memória é não determinística e não vale como veredito.
 - **A guarda de "alocação de registrador com desvio aberto" fica ligada em `verify` e em debug**
   (`Vibeden 97e7c73d`): transforma a classe do `4bcd3ca3` em falha imediata na emissão.
 - **Instrumentação pode esconder o defeito:** o verificador em tempo de execução não reproduziu o
@@ -525,10 +529,9 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
   tocadas e reenvia os bytes do guest aos caches afetados (separando eventos de buffer e textura).
 - Quando a GPU escreve numa faixa (render target, storage buffer/image, query, DMA), a faixa é
   marcada como `Producer` com `WorkSeq` e `GpuFenceSeq`.
-- **Leituras de volta em lote:** toda operação que precisa de múltiplas faixas (ex.: snapshot de
-  listas escritas pela GPU ou readbacks agrupados) aceita uma fatia de faixas e submete uma única
-  fence (`GpuFenceSeq`), nunca um `Finish()` por faixa isolada (evidência: `Vibeden 41a5b1c`,
-  DK Bananza `674→119 Finish/s`, `33,78→40,03 FPS`).
+- **API de leitura de volta por fatia:** a interface de readback aceita `&[ReadbackRange]` para
+  evitar quebra de API depois (o agrupamento/otimização de snapshots de listas escritas pela GPU
+  fica como candidato pós-trace em §8.2.2).
 - **Invariante de pouso seguro (mata corridas `SB2-B2` e `D1-B1` pela raiz):** todo readback
   carrega o par `(source_work_seq: WorkSeq, guest_content_epoch: ContentEpoch)` capturado na
   emissão:
@@ -558,13 +561,13 @@ e permitindo inserir anéis SPSC depois sem reescrever os estágios:
   [1. Front — Decodificação]          viberden-gpu-core
     GPFIFO + Puller + Macros + Registradores (dirty bitmasks)
     → valida contagens/offsets/tamanhos no ponto de consumo
-    → emite `GpuOp` compacto em arena linear (WorkSeq + reads + bound + actually_written)
+    → emite `GpuOp` por valor (WorkSeq + reads + bound + actually_written + guest_memory_writes)
                │ (chamada direta em `exact`; anel SPSC só se medido pós-trace)
                ▼
   [2. Back — Coerência & Recursos]    viberden-memory-model + caches físicos
     Drena `CpuWriteLog` por core; resolve BufferCache, TextureCache, QueryCache, PipelineCache
     → decide uploads, downloads, barreiras e preservação de render pass (funções puras)
-    → emite `RenderPacket` compacto contendo SOMENTE `Handle<Domain>` + offsets/estados copiados
+    → emite `RenderPacket` por valor contendo SOMENTE `Handle<Domain>` + offsets/estados copiados
                │ (chamada direta em `exact`; anel SPSC só se medido pós-trace)
                ▼
   [3. Recorder — Gravação Vulkan]     viberden-gpu-vk (`ash` direto)
@@ -648,20 +651,21 @@ estourar o L2 em `e7713307` → `346935d1`):
                                                                              [viberden-gpu-vk: VkPipeline]
 ```
 - **100% `#![forbid(unsafe_code)]`** da decodificação até a geração de palavras `u32` SPIR-V.
-- **Bindless e recursos dinâmicos como cidadãos de 1ª classe (desde a base):**
-  - Projetado para **ponteiros dinâmicos coalescidos com bounds reais** (`VK_KHR_buffer_device_address` /
-    `VK_EXT_descriptor_indexing` no Vulkan 1.3+), **descritores bindless carregados de buffer ou
-    memória (incluindo `clamp`/`select`/`phi` de handle)**, **mesh/task shaders completos** e
-    **descritores nulos tipados**.
+- **Bindless e recursos dinâmicos como cidadãos de 1ª classe (reserva de modelo na IR):**
+  - A IR e o modelo de recursos já reservam lugar para **ponteiros dinâmicos coalescidos com
+    bounds reais** (`VK_KHR_buffer_device_address` / `VK_EXT_descriptor_indexing` no Vulkan 1.3+),
+    **descritores bindless carregados de buffer ou memória (incluindo `clamp`/`select`/`phi` de
+    handle)**, **estágios mesh/task** (implementados quando entrar o primeiro consumidor Switch 2)
+    e **descritores nulos tipados**.
   - **Zero teto fixo arbitrário silencioso** (ex.: 16 slots estáticos quebrando ponteiros fora de
-    ordem na RE Engine / PRAGMATA): limites reais de hardware são escalados ou contados/logados,
-    nunca truncados ou zerados em silêncio.
+    ordem na RE Engine / PRAGMATA — relato de sessão local no `Vibeden`, 2026-12-09): limites reais
+    de hardware são escalados ou contados/logados, nunca truncados ou zerados em silêncio.
 - **Invariante de complexidade nos passes de IR + watchdog barato:**
   - Toda análise/walk sobre grafo SSA (`Phi`, `Select`, rastreamento de handle ou ponteiro) exige
     **memoização explícita (cache positivo e negativo)** e orçamento de nós visitados, nunca
     descendo em condições irrelevantes (ex.: condição `U1` de `Select`) — elimina explosões
     exponenciais $O(2^N)$ que se disfarçam de deadlock de semáforo/GPU (12–82 s travados em
-    `texture_pass.cpp` no PRAGMATA).
+    `texture_pass.cpp` no PRAGMATA — relato de sessão local no `Vibeden`, 2026-12-09).
   - **Watchdog barato por passe de tradução:** qualquer passe que exceder ~200 ms loga
     imediatamente `(shader_hash, pass_name, elapsed_ms, ir_nodes)` — mata horas de investigação de
     "hang fantasma".
@@ -862,10 +866,10 @@ contra traces reais. Antes do trace, fixe só o barato e difícil de retroajusta
 | Regras de ordem entre threads (§5.3) | JIT de macros GPU / detecção de command lists indiretos escritos pela GPU |
 | Baseline Vulkan 1.3 (`dynamic_rendering`, `extended_dynamic_state`, `timeline_semaphore`), zero variante de pipeline fora do cache, `QueryCache` (16 B + sem occlusion em clear adiado), decodificador TIC/TSC único, Validation Layers, tabela de quirks como dados e porta de dois fabricantes NVIDIA + AMD (§8.2.1) | `VK_EXT_graphics_pipeline_library` (GPL), `AsyncVkFreeQueue`, deduplicação de `vkCmdSetVertexInputEXT`, `CNTPCT` `u128`, cache de pipelines app vs driver e lista concreta de quirks |
 | Tabela única de políticas (`enum` derivado, `exact` + contrato de cobertura do `verify` + prazo de experimento cobrado por teste + padrão relaxado só com A/B), `build.rs` (`-dirty` a cada build + `rerun-if-changed`), saúde do guest (`svc_breaks`/OOM + layout derivado da plataforma do título), `LogBudget` sem linha periódica e telemetria sem interferência (§10, §13) | Políticas relaxadas de query/semaphore/acquire (derivadas do `exact`) |
-| Interface `CpuCore` + `InterpA64` + duas libs `dynarmic` sob mesma ABI C (`dynarmic-base` pré-`5531e8c5` + `dynarmic-fast` otimizado) + `viberden-cpu-oracle` nas duas ABIs + `cpu_jit_off` (§6.2, §6.3) | JIT próprio de CPU (somente se `dynarmic` for teto demonstrado) |
-| IR única de shader no superconjunto Ampere (preparada para bindless/ponteiros dinâmicos/mesh sem teto fixo silencioso) + memoização e watchdog por passe + chave com políticas/revisão + `spirv-val` + teste estrutural do emissor (§8.2.1, §8.3) | Transcodificação ASTC→BC em compute e otimizações específicas por vendor |
-| Formato `.vrtrace` (com unmaps e `CpuWrite` no ponto de consumo `Back`) + replay headless + round-trip (§9) | Onde rodam traces comerciais reais (`docs/status.md`, D4 — fechar antes do 1º trace real) |
-| Despacho declarativo de serviços + `ServiceGapReport` + `viberden-cli inspect`; ISA declarativa + oráculo de codificação `nvcc -cubin`/`nvdisasm` + `.vrshader` + `shader scan`/`sweep` + inspeção zero-recompile (`dump_shader`, `read_mem` CPU/GPU, `capture_rdc`, `reject_shaders`) (§14) | Validação offline RADV/ACO (entrar na Fase 2 / Switch 2) |
+| Interface `CpuCore` + `InterpA64` + duas libs `dynarmic` sob mesma ABI C (`dynarmic-base` pré-`5531e8c5` na Fase 1; `dynarmic-fast` na Fase 2) + `verify-base`/`verify-fast` + `viberden-cpu-oracle` nas duas ABIs + `cpu_jit_off` (§6.2, §6.3) | JIT próprio de CPU (somente se `dynarmic` for teto demonstrado) |
+| IR única de shader no superconjunto Ampere (reservando bindless, ponteiros dinâmicos e estágios mesh/task sem teto fixo silencioso) + memoização e watchdog por passe + chave com políticas/revisão + `spirv-val` + teste estrutural do emissor (§8.2.1, §8.3) | Implementação completa de mesh/task shaders (junto ao 1º consumidor Switch 2), transcodificação ASTC→BC em compute e otimizações por vendor |
+| Formato `.vrtrace` (com unmaps e `CpuWrite` no ponto de consumo `Back`, compressão em Rust puro) + replay headless + round-trip (§9) | Onde rodam traces comerciais reais (`docs/status.md`, D4 — fechar antes do 1º trace real) |
+| Costuras de bring-up: formato de tabela declarativa de serviços + `ServiceGapReport`, formato de tabela ISA declarativa e formato `.vrshader` (§14) | Ferramentas de bring-up construídas junto ao 1º consumidor (Fase 1/2): `viberden-cli inspect`, `shader scan`/`sweep`, oráculo `nvcc -cubin`/`nvdisasm`, `dump_shader`, `capture_rdc`, `reject_shaders`, RADV/ACO offline |
 | Pontos de ligação do porte Android (§15): estado lógico em página do guest e proteção em página do host sondada, arena fastmem como capacidade, `TitleSource`/`HostFs`, `NativeWindowHandle` como enum, `DeviceCaps` como dado, cross-check `aarch64-linux-android` dos crates puros, `.vrtrace` independente do host | O porte em si: backend arm64 do `dynarmic` ou NCE, Adreno/Mali, frontend Kotlin, SAF |
 | Fronteira `viberden-control` + `PresentTarget` desacoplado de toolkit (§11) | Estratégia definitiva de composição do overlay de temas |
 

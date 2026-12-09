@@ -8,11 +8,14 @@
 //! - Separated typed facts (`ContentEpoch`, `MappingEpoch`, `ViewGen`, `WorkSeq`, `DepTicket`,
 //!   `GpuFenceSeq`, `PublishSeq`, `GpuLifetimeEpoch`, `InvalidationEvent`, `VisibilityState`),
 //!   [`HostRole`], [`Platform`], [`TitleId`], [`WriterId`], [`FrameId`], and [`SerialU32`].
+//! - [`Handle<D>`] (8-byte generational handles for all 9 resource domains) and bounded
+//!   [`SlotMap<D, T>`] with non-wrapping retirement and `ControlFlow` scans.
 //! - [`CachePadded`] for false-sharing isolation without hardcoded alignment literals.
 
 pub mod addr;
 pub mod cache_padded;
 pub mod facts;
+pub mod handle;
 
 pub use addr::{
     ByteLen, DeviceAddr, GUEST_PAGE_MASK, GUEST_PAGE_SHIFT, GUEST_PAGE_SIZE, GpuVAddr, GuestPAddr,
@@ -23,4 +26,10 @@ pub use facts::{
     ContentEpoch, DepKind, DepTicket, FrameId, GpuFenceSeq, GpuLifetimeEpoch, HostRole,
     InvalidationEvent, InvalidationReason, InvalidationSeq, MappingEpoch, Platform, PublishSeq,
     SerialU32, TitleId, ViewGen, VisibilityState, WorkSeq, WriterId,
+};
+pub use handle::{
+    AddressSpaceDomain, AddressSpaceHandle, BufferDomain, BufferHandle, ChannelDomain,
+    ChannelHandle, Handle, HandleError, ImageDomain, ImageHandle, ImageViewDomain, ImageViewHandle,
+    KernelObjectDomain, KernelObjectHandle, PipelineDomain, PipelineHandle, QueryDomain,
+    QueryHandle, SamplerDomain, SamplerHandle, SlotInsertError, SlotMap, SlotMapStats,
 };

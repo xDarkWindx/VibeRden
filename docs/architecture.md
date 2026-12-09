@@ -907,8 +907,10 @@ primeiro), mas suas **costuras estruturais baratas** ficam reservadas desde cedo
 Fase 2/3 sem cirurgia no núcleo nem `if` por jogo:
 
 #### 8.6.1 Compilação de shaders/pipelines em background sem perder desempenho (todos os jogos)
-Referência verificada em `xFritchx/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp:1924-2050`,
-`vk_precompiled_kept.h` e `nx2_precompile.h`:
+Referência de estudo (implementação no `VibeRden` 100% *clean-room* em Rust — **sem** portar código
+de `xFritchx/src/video_core/nx2_precompile.{h,cpp}`, que carregam termos adicionais GPLv3 §7 em
+`LICENSES/Fritchii-Additional-Terms.txt`): `xFritchx/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp:1924-2050`,
+`xFritchx/src/video_core/renderer_vulkan/vk_precompiled_kept.h` e `xFritchx/src/video_core/nx2_precompile.h`:
 - **O que funciona em 100% dos jogos (sem depender de receita externa):**
   1. **Isolamento de CPU e prioridade (`QuietPrebuild`):** workers de compilação em background
      nascem pelo ponto único de threads (§5.3) em **prioridade `idle`**, afinidade **fora dos
@@ -940,11 +942,14 @@ Referência verificada em `xFritchx/src/video_core/renderer_vulkan/vk_pipeline_c
 
 #### 8.6.2 Upscaling Temporal (NVIDIA DLSS, AMD FSR 3.1 e FSR 4.0) e Espacial
 Referências verificadas em `xFritchx/src/video_core/{dlss_contract.h,vulkan_common/streamline.h,renderer_vulkan/{vk_streamline_dlss.h,vk_fsr3_upscaler.h,vk_fsr4_upscaler.h}}`:
-- **Costura de dados no `RenderPacket` (`TemporalUpscaleInputs`):** carrega `Handle<Image>` para
-  `color`, `depth`, `motion_vectors`, `output` e opcionais `reactive_mask`/`exposure`, além de
-  `render_extent`, `upscale_extent`, `jitter`, `motion_vector_scale`, `depth_convention`,
-  `color_space` (HDR linear vs LDR tonemapped), `reset`, `frame_time_ms` e `camera` opcional
-  (`fov`, `near`, `far`, matrizes).
+- **Costura de dados no `RenderPacket` (`TemporalUpscaleInputs` fora de linha):** carrega
+  `Handle<Image>` para `color`, `depth`, `motion_vectors`, `output` e opcionais
+  `reactive_mask`/`exposure`, além de `render_extent`, `upscale_extent`, `jitter`,
+  `motion_vector_scale`, `depth_convention`, `color_space` (HDR linear vs LDR tonemapped), `reset`,
+  `frame_time_ms` e `camera` opcional (`fov`, `near`, `far`, matrizes). Como ocorre no máximo 1×/quadro
+  e `RenderPacket` é caminho quente por draw (`clippy::large_enum_variant = "deny"`), a variante
+  `RenderPacket::TemporalUpscale` trafega apenas um `Box<TemporalUpscaleInputs>` ou índice de slot
+  lateral, sem inflar o tamanho dos pacotes de draw.
 - **Zero `if` por jogo:** a substituição do passe temporal nativo (ex.: cadeia compute DLSS de
   jogos Switch 2) é dirigida por **descritor declarativo / perfil de dados** (assinaturas de
   entrada/saída + convenção de depth/cor + bindings), nunca `if (program_id == ...)`. No modo
@@ -956,13 +961,14 @@ Referências verificadas em `xFritchx/src/video_core/{dlss_contract.h,vulkan_com
     **zero binários proprietários no repositório**, apenas bindings ABI/headers MIT).
   - Tabela de dispatch de swapchain (`vkCreateSwapchainKHR`, `vkAcquireNextImageKHR`,
     `vkQueuePresentKHR`) expõe ponto de hook explícito (requisito do manual hooking do Streamline).
-  - **Política `upscaler=off|spatial_fsr1|fsr31|fsr4|dlss`** (`exact` = `off`): **fallback
-    automático apenas para o lado seguro**, contado e logado — `FSR 4.0` inclui probe de saída
-    preta/NaN (lição de `vk_fsr4_upscaler.h:89-93`) caindo para `FSR 3.1` (Vulkan compute puro,
-    roda em NVIDIA/AMD/Intel) e, em falha, para os shaders originais; `DLSS` indisponível/falhou
-    cai para `FSR 3.1` ou original.
-- **Upscaling espacial no `PresentTarget`** (Nearest / Bilinear / Lanczos / FSR 1): roda em 100%
-  dos jogos (Switch 1 e Switch 2), inclusive menus sem vetores de movimento.
+  - **Política `temporal_upscaler=off|fsr31|fsr4|dlss`** (`exact` = `off`; entra no bloco
+    `[Policy] effective:` para comparação justa de A/B): **fallback automático apenas para o lado
+    seguro**, contado e logado — `FSR 4.0` inclui probe de saída preta/NaN (lição de
+    `vk_fsr4_upscaler.h:89-93`) caindo para `FSR 3.1` (Vulkan compute puro, roda em NVIDIA/AMD/Intel)
+    e, em falha, para os shaders originais; `DLSS` indisponível/falhou cai para `FSR 3.1` ou original.
+- **Política separada de filtro espacial no `PresentTarget`**
+  (`present_filter=bilinear|nearest|lanczos|fsr1`): roda em 100% dos jogos (Switch 1 e Switch 2),
+  inclusive menus sem vetores de movimento, independente do `temporal_upscaler`.
 
 #### 8.6.3 Frame Generation (NVIDIA DLSS-G, AMD FSR 3.1 FG, Optical Flow / Present FG)
 Referências verificadas em `xLichx/src/video_core/{frame_gen_choice.h,vulkan_common/streamline_frame_gen.h,renderer_vulkan/present/frame_gen.h}`:
@@ -1111,8 +1117,9 @@ Inspirada em `Vibeden/src/common/policy.h`, com validação automática em teste
   - Medições de caminho quente (timers por draw/pass/zona) ficam atrás de guarda barata e medida
     e **nunca podem alterar o caminho de execução** (proibido forçar sync/flush/fallback ao ligar
     estatísticas; evidência: `LendReason::Diagnostic` em `Vibeden/docs/status.md`).
-  - Ferramentas intrusivas (`verify`, `trace_record`, `frame_dump`, Validation Layers) declaram
-    interferência no log e marcam `benchmark_valid = false` no snapshot.
+  - Ferramentas intrusivas (`verify`, `trace_record`, `frame_dump`, Validation Layers) e modos que
+    sintetizam quadros (`frame_gen != off`) declaram interferência no log e marcam
+    `benchmark_valid = false` no snapshot.
 
 ---
 
@@ -1181,7 +1188,7 @@ contra traces reais. Antes do trace, fixe só o barato e difícil de retroajusta
 | Pontos de ligação do porte Android (§15): estado lógico em página do guest e proteção em página do host sondada, arena fastmem como capacidade, `TitleSource`/`HostFs`, `NativeWindowHandle` como enum, `DeviceCaps` como dado, cross-check `aarch64-linux-android` dos crates puros, `.vrtrace` independente do host | O porte em si: backend arm64 do `dynarmic` ou NCE, Adreno/Mali, frontend Kotlin, SAF |
 | Fronteira `viberden-control` + `PresentTarget` desacoplado de toolkit (§11) | Estratégia definitiva de composição do overlay de temas |
 | Carga medida como entrada (§8.5): µs por draw por estágio na âncora, livro-razão do quadro com `unattributed`, contagem por motivo, sem espera ativa por padrão, acquire sem dreno, duas classes de palavra de lista, estado `Volatile` reservado, fatos de plataforma num só lugar (§14.1) | Lastro de buffer (D5), `page_rewatch`, `fastmem_fault_site`, `producer_cpu_write`, `readback_eager`, pool de imagens, bloco de arena por lote, trava do kernel por balde de endereço e cache persistente de tradução do JIT |
-| Costuras de qualidade de vida (§8.6): workers `idle` fora dos cores quentes + compute-first + índice compacto em RAM; `TemporalUpscaleInputs` no `RenderPacket` sem `if` por jogo; extensões Vulkan extensíveis + hook de swapchain em `viberden-gpu-vk`; `FrameId` + `has_temporal_inputs` + `Suspend()` em `PresentTarget`; `real_fps` ≠ `shown_fps` + `benchmark_valid=false` com FrameGen | Implementação de `async_pipeline_compile`, receitas `.vrrecipe`, backends DLSS (Streamline), FSR 3.1, FSR 4.0 (FFX runtime), DLSS-G, FSR 3.1 FG e Optical Flow FG (Fase 2/3, após abrir os jogos em `exact`) |
+| Costuras de qualidade de vida (§8.6): workers `idle` fora dos cores quentes + compute-first + índice compacto em RAM; `TemporalUpscaleInputs` fora de linha no `RenderPacket` sem `if` por jogo; extensões Vulkan extensíveis + hook de swapchain em `viberden-gpu-vk`; `FrameId` + `has_temporal_inputs` + `suspend()` em `PresentTarget`; `real_fps` ≠ `shown_fps` + `benchmark_valid=false` com FrameGen | Implementação de `async_pipeline_compile`, receitas `.vrrecipe`, backends DLSS (Streamline), FSR 3.1, FSR 4.0 (FFX runtime), DLSS-G, FSR 3.1 FG e Optical Flow FG (Fase 2/3, após abrir os jogos em `exact`) |
 
 ---
 

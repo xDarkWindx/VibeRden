@@ -14,7 +14,7 @@ mudança estrutural alterar contratos, threads, fronteiras ou donos de estado; h
 | --- | --- | --- | --- |
 | **Linguagem do núcleo** | **Rust** (workspace multi-crate) | Mesmo compilador na nuvem e no Windows (`cargo check --target x86_64-pc-windows-msvc`); dono por thread e posse verificados em compilação; crates puros `#![forbid(unsafe_code)]`; elimina divergências de compilação C++/MSVC. | Custo de tradução dos protocolos dos forks C++ travar o bring-up por meses ou inviabilidade prática da ponte FFI para `dynarmic` no Windows. |
 | **Console inicial (andaime)** | **Switch 1 (64-bit) como andaime de bring-up** com critério de saída fechado; **Switch 2 (NX2)** como alvo principal logo após fechar o critério | Switch 1 possui oráculo externo (homebrew aberto `libnx`/`deko3d`, documentação pública, hardware real e emuladores maduros). Switch 2 compartilha linhagem de kernel, serviços, GPFIFO, motores e macros, mas hoje só tem outros forks como referência. | Existir forma prática de rodar código de teste controlado em hardware Switch 2 real como oráculo. |
-| **CPU / JIT** | **Interpretador AArch64 puro em Rust (oráculo)** + **`dynarmic` A64 via FFI** atrás da mesma interface; **JIT próprio só se medido** | Interpretador puro sozinho é lento demais para chegar a jogos pesados e gravar traces; escrever JIT próprio do zero consome anos antes de desenhar um quadro. Ter ambos atrás da mesma interface dá oráculo diferencial (`verify`) desde cedo. | `dynarmic` se mostrar teto medido de desempenho/compatibilidade sem correção viável, ou FFI/fastmem se mostrar instável no Windows. |
+| **CPU / JIT** | **Interpretador AArch64 puro em Rust (oráculo)** + **`dynarmic` A64 via FFI em duas bibliotecas dinâmicas sob a mesma ABI C** (`dynarmic-base` pré-`5531e8c5` como fallback estável + `dynarmic-fast` otimizado do `Vibeden`); **JIT próprio só se medido** | Interpretador puro sozinho é lento demais para sessões longas e traces; `dynarmic-base` garante chão firme no bring-up e bissecção rápida de bugs estranhos em jogos longos sem colisão de símbolos C++, enquanto `dynarmic-fast` entrega o ganho já medido (`+21,4%` no FE) assim que fechar no oráculo diferencial nas duas ABIs. | `dynarmic` se mostrar teto medido de desempenho/compatibilidade sem correção viável, ou FFI/fastmem se mostrar instável no Windows. |
 | **Plataforma e backend (Fase 1)** | **Windows x64 + Vulkan direto (`ash`, sem RHI)** + CLI/janela mínima; crates puros e replay headless também no Linux | Validação real de driver e desempenho ocorre no Windows + GPU real; crates puros e replay em lavapipe permitem verificação contínua na nuvem. Sem RHI até existir um segundo backend real. | Necessidade imediata de segundo backend gráfico antes de fechar os jogos de referência. |
 | **Frontend e Temas** | **Sem `egui` descartável na Fase 1**; núcleo nasce como biblioteca/serviço dirigido por `viberden-control` sem conhecer toolkit, preparado para acoplar o launcher Qt com temas (`Vibeden/src/yuzu/theme/`) depois | `src/yuzu/theme/` (~13,5k linhas) é quase totalmente desacoplado do núcleo e entrega skins/manifestos/overlay que `egui` não atende. Separar controle e superfície agora evita retrabalho. | Decisão explícita de abandonar temas Qt e adotar outro frontend definitivo. |
 | **IR de Shaders** | **IR única no superconjunto Ampere**, com frontend Maxwell pequeno (andaime) e frontend Ampere/NX2 (principal) → backend SPIR-V puro | Evita repetir o lowering Ampere → Maxwell herdado dos forks e permite validar o backend SPIR-V já durante o andaime Switch 1. | Divergência semântica irreconciliável entre Maxwell e Ampere que exija IRs distintas (não observada no `Vibeden`). |
@@ -354,12 +354,19 @@ exatamente o mesmo contrato (selecionado via enum fechado, sem `dyn` no caminho 
   Ocarina com `2002-6005`).
 - **Bissecção em 1 build:** cada otimização do JIT/bridge é desligável por nome via política
   (`cpu_jit_off=...`), sem recompilar (evidência: `Vibeden 56a4d2d`, `a0992e8`).
-- **Base do `dynarmic`:** partir da árvore `dynarmic` já otimizada do `Vibeden` (que ganhou
-  `+21,4%` no FE em `f334540`, já com correções de `01f4803`..`8001497`), sempre validada contra
-  `InterpA64`. **Decisão em revisão (ver `docs/status.md`):** essa árvore acumula 7.555 linhas em
-  38 arquivos desde `5531e8c5` (medido: `git diff --shortstat 5531e8c5~1 HEAD -- src/dynarmic`),
-  o defeito de `4bcd3ca3` levou um dia com suspeito errado desligado por padrão (`48288a5e` →
-  `80014977`) e 4 dos testes das correções passavam com a correção revertida (`c1374ad4`).
+- **Base do `dynarmic` (duas bibliotecas dinâmicas, uma única ABI C):** `viberden-cpu-dynarmic`
+  carrega por política (`cpu_backend=interp|dynarmic-base|dynarmic-fast|verify`) uma de duas
+  bibliotecas compiladas separadamente sob a mesma ABI C plana (`viberden_dynarmic_v1.h`), sem
+  colisão de símbolos C++:
+  - **`dynarmic-base` (árvore anterior a `5531e8c5`):** padrão na Fase 1 (bring-up Switch 1, onde
+    otimização de desempenho é fora de escopo) e fallback permanente em runtime para bissectar bugs
+    estranhos em sessões longas onde `InterpA64` seria lento demais.
+  - **`dynarmic-fast` (árvore otimizada do `Vibeden`, `+21,4%` no FE em `f334540`, já com correções
+    `01f4803`..`8001497`):** vira padrão na Fase 2 (Switch 2) somente após fechar `0` divergências
+    no `viberden-cpu-oracle` nas duas ABIs (Linux + Windows, com `FPSR`) e corrigir os 4 testes
+    que passavam com a correção revertida (`Vibeden c1374ad4`). Mantém `cpu_jit_off=...` para
+    bissecção por otimização individual (lembrando que `cpu_jit_off=all` desliga as 19 otimizações
+    de `c502c8d`/`f334540`, enquanto `dynarmic-base` isola também os 4.313 LOC de `5531e8c5`).
 - **O oráculo roda nas duas ABIs.** O `jit-oracle` do `Vibeden` achou o defeito de regalloc (12 de
   1.800 programas divergiam) mas declara não cobrir os registradores fixados do Windows nem o
   `FPSR` (`2e77e2e`), e o defeito real só corrompia memória "com 5 GPRs fixados no Windows"
@@ -433,9 +440,8 @@ Baseadas na superfície real de `Vibeden/src/core/arm/dynarmic/arm_dynarmic_64.h
 ### 7.2 `PageLedger` limpo por sessão
 Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo limpo desde o dia 1:
 - Vive dentro de `Session` (alocado em chunks sob demanda para páginas de 4 KiB; chunks não
-  tocados custam apenas um slot nulo) com **bitmap resumo em 2 níveis** para testes de faixa O(1)
-  amigáveis a L1D/L2 e **estruturas planas (`RangeSet` contíguo + `SmallVec` na stack)** para
-  batches de faixas (evidência: `Vibeden 3546580`, `41a5b1c`, `fd5128a4`, `588bab99`).
+  tocados custam apenas um slot nulo). Estruturas de aceleração (bitmap resumo em 2 níveis,
+  `RangeSet` plano) ficam como candidatos pós-trace (§8.2.2).
 - Mantém **planos separados por fato e por domínio** (sem sobrecarregar um único inteiro):
   - `cpu_write_watch` (separado para `Buffer` e `Image` — escrita CPU que atinge somente buffers
     nunca sincroniza nem bloqueia o `TextureCache`; evidência: `Vibeden 2524207`, FE `116→0`
@@ -481,9 +487,6 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
 - **Páginas reescritas todo quadro** pagam 1 fault por página por quadro no quiet state. O
   `Vibeden` mediu o teto de não re-proteger (`42dd5b7d`); aqui fica como política a decidir no
   primeiro trace pesado, não como invariante. *Grau: hipótese quanto ao tamanho do efeito.*
-- **Mixing de endereços alinhados:** tabelas de hash / pools indexados por endereço de guest
-  (alinhados a 256 B ou 4 KiB) aplicam bit-mixing obrigatório nos bits baixos para evitar colisões
-  (evidência: `Vibeden 77c0ca4`, colisão 16× em `UniformPool` alinhado a 256 B).
 
 ### 7.3 Comportamento no modo `exact` (oráculo) e contrato de Readback/Landing
 - Antes de cada operação GPU que lê faixas de memória, o estágio `Back` drena o `CpuWriteLog`
@@ -559,29 +562,51 @@ e permitindo inserir anéis SPSC depois sem reescrever os estágios:
   carregado. O sentido "não encerra" é o `27d5598`; o sentido "encerra" faltava para cor e deu
   leitura não ordenada — a AMD devolveu 0 em blocos de 64×64 (`Vibeden 10145453`, Bananza).
 
-### 8.2 Invariantes estruturais de velocidade e anti-remendo (fixados no dia 1)
-Estes itens são **baratos de fixar do zero** e atacam diretamente as causas raiz dos remendos e
-regressões recorrentes no `Vibeden` (incluindo os incidentes dos últimos commits de 2026-12):
+### 8.2 Costuras anti-remendo (Dia 1) vs Lições de desempenho pós-trace
+
+Para não violar `PRINCIPLES.md` (*"teto medido antes de arquitetar"* e *"caminho `exact` primeiro"*),
+as lições do `Vibeden` são divididas em dois grupos:
+
+#### 8.2.1 Invariantes de corretude e costuras estruturais (fixados no dia 1)
+São baratos de fixar do zero, não inflam o modo `exact` e impedem que o desenho futuro precise de
+remendos estruturais:
 
 | Dor histórica (evidência no Vibeden) | Regra estrutural fixa no VibeRden (dia 1) |
 | --- | --- |
-| `OnCPUWrite` bloqueando em mutex de cache; buffer write travando `texture_cache` (`2524207`) | **CPU nunca trava mutex de cache GPU.** `PageLedger` com *quiet state* + `CpuWriteLog` SPSC por `WriterId` (`CpuCore` ≠ `HleService`, `#[repr(align(64))]`) separando invalidação de buffer e imagem. |
-| `GpuSplit` / `RenderThread` exigindo `LendDraw` e `render_view.h` de 240 KB | Fronteira `Front → Back → Recorder` trafega apenas `GpuOp` e `RenderPacket` por valor com `Handle<Domain>` (8 B `Copy`). `Recorder` nunca enxerga caches. |
+| `OnCPUWrite` bloqueando em mutex de cache; buffer write travando `texture_cache` (`2524207`) | **CPU nunca trava mutex de cache GPU.** `PageLedger` com máquina de estados e *quiet state* + `CpuWriteLog` SPSC por `WriterId` (`CpuCore` ≠ `HleService`) separando invalidação de buffer e imagem. |
+| `GpuSplit` / `RenderThread` exigindo `LendDraw` e `render_view.h` de 240 KB | Fronteira `Front → Back → Recorder` trafega apenas `GpuOp` e `RenderPacket` por valor com `Handle<Domain>` (8 B `Copy`). `Recorder` nunca enxerga caches nem lê RAM do guest. |
 | Estado de VB/bindings dessincronizando após submit → device loss no AMD (`b8cd8bf`, `VUID-04007`) | **`Recorder` é o único dono do estado gravado no `VkCommandBuffer`.** Toda abertura de command buffer zera automaticamente o estado vinculado e re-emite binds ativos; replay em CI roda com `VK_LAYER_KHRONOS_validation`. |
-| Atalho em `FillDynamic` (`45e54ea`) e endereços de VB poluindo `PipelineKey` (`6542c702`) | Chave de pipeline derivada por **função pura sobre estado completo** (sem endereços de VB); deduplicação de `vkCmdSetVertexInputEXT`; otimização incremental só com `verify`. |
+| Atalho em `FillDynamic` (`45e54ea`) e endereços de VB poluindo `PipelineKey` (`6542c702`) | Chave de pipeline derivada por **função pura sobre estado completo** (sem endereços de VB); otimização incremental só com `verify`. |
 | Variantes de pipeline órfãs fora do cache em disco → Ocarina caindo a 9 FPS no AMD (`4bba193`) | **Zero variante de pipeline fora do cache persistente.** Toda variante (incluindo prepass/estado dinâmico) entra pela mesma chave serializável em disco. |
-| `PostedSlot` de ~25 KiB estourando L2 de 512 KiB do Zen 3 (`55fcfdf`, `+3,64 FPS` ao baixar p/ 1,4 KiB) | **Orçamento de tamanho em compilação** (`const assert` em `size_of` de `GpuOp`/`RenderPacket`) com payloads delta em arena linear de quadro; tabelas quentes dimensionadas para L1D/L2. |
-| 36k fins de render pass/s por sampling de depth apenas ligado (`27d5598`) | Todo `GpuOp` declara separadamente `reads`, `bound_attachments` e **`actually_written_attachments`** (write masks, depth/stencil write, clear). Render pass só quebra por escrita real. |
-| 674 `Finish()`/s em snapshots de lista (`41a5b1c`, `+18,5%`) e submissão tardia (`b79ebac`) | Readbacks/snapshots aceitam lotes com uma única `GpuFenceSeq`; flush mid-stream de command buffer é desacoplado de `WorkSeq` para sobrepor GPU do host. |
-| Explosão de `VkRenderPass`/`VkFramebuffer` e destruição síncrona de `VkImage` (`90891fe1`) | **Baseline Vulkan 1.3+:** `dynamic_rendering`, `extended_dynamic_state` (1/2/3), `timeline_semaphore` (`GpuFenceSeq`), `graphics_pipeline_library` e **`AsyncVkFreeQueue`** fora do caminho do draw. |
-| Queries fragmentadas, relatórios de 16 B cortando página e occlusion em clear (`09210ad4`, `577b4656`, `949b82ff`) | `QueryCache` marca cobertura exata em bytes (16 B completos), empacota spans com **1 barreira por lote**, e nunca inicia occlusion query em `loadOp = CLEAR` adiado. |
-| `RangeSet` em árvore, heap em batches, `SCOPE_EXIT`, hash 256 B (`fd5128a4`, `588bab99`, `77c0ca4`), divisão 64-bit em `CNTPCT` (`77575a5d`) | `RangeSet` plano, `SmallVec`, arenas lineares, dirty bitmasks (`trailing_zeros()`), bit-mixing em endereços alinhados, `CNTPCT` via multiplicação `u128` sem divisão, e decodificador TIC/TSC único (`c8953647`). |
-| Cache de shaders quebrando ao mudar política, lowering Ampere→Maxwell ou bug SPIR-V CAS (`7b3e333a`) | IR única no superconjunto Ampere; chave inclui `translate_policy_bits` + `translator_revision`; `spirv-val` obrigatório nos testes de `viberden-shader` **mais teste estrutural do emissor** — o laço CAS que travou a GPU na AMD era SPIR-V válido (recarregava a palavra em vez de usar o valor devolvido pela troca); o validador só pegaria a metade `f16x2`. |
-| Defeitos que só aparecem no segundo fabricante: bind de VB perdido (`b8cd8bf`), chave de pipeline velha com EDS2 (`45e54ea`), realimentação de cor (`10145453`), CAS (`7b3e333a`), query fora de render pass (`09210ad4`), `WAIT_BIT` por query a 13 FPS (`c097ae75`) — todos na AMD, com o projeto desenvolvido só em NVIDIA | **Dois fabricantes reais como porta de promoção:** padrão novo e caminho rápido só são promovidos depois de replay dos traces de referência com Validation Layers em NVIDIA **e** AMD. Lavapipe na nuvem serve para regressão lógica, não substitui esta porta. |
-| Checagem de driver sempre falsa (`014b1226`: versão NVIDIA comparada no empacotamento errado, VIDS desligado em todo driver); bloqueio largo demais (`f202e816`); workaround por hipótese revertido em 23 min (`b52c9919` → `f96f1bfd`) | **Tabela única de quirks de driver como dados** em `viberden-gpu-vk`: `DriverVersion` tipado por fabricante, predicado mínimo, evidência, e uma linha de log por quirk dizendo aplicado/não aplicado com a versão decodificada. |
-| Capacidade fixa pequena caindo em silêncio no caminho lento: banco de 256 queries, teto de 64 KiB contra tabela de 80 KiB (`83daebea`, `fc32159d`, `493421cb`); tamanhos que foram e voltaram no mesmo dia (`e7713307` → `346935d1`) | Toda recusa por capacidade conta **por motivo** e guarda *high-water*; capacidades vivem num só lugar, com o trace e a medida que as fixaram. |
-| `WAIT_BIT` em cópia de resultado de query faz a AMD esperar query a query (`c097ae75`), e o `Vibeden` precisou de um modo relaxado escolhido automaticamente por fabricante | Resultado de query só é lido depois do `GpuFenceSeq` da submissão que a encerrou, sem `WAIT_BIT`. Mantém "mudança automática só para o lado seguro" (§10.1). *Grau: hipótese — não medido.* |
-| `False sharing` e telemetria interferindo na medida (`LendReason::Diagnostic`) | `#[repr(align(64))]` em estruturas cross-thread; telemetria em níveis (`Off \| Frame \| Zone`) que **nunca altera o caminho de execução**; ferramentas intrusivas marcam a rodada como não-benchmark. |
+| 36k fins de render pass/s por sampling de depth apenas ligado (`27d5598`) e falta de quebra em cor (`10145453`) | Todo `GpuOp` declara separadamente `reads`, `bound_attachments`, **`actually_written_attachments`** e **`guest_memory_writes`**. Realimentação nos dois sentidos (cor e depth): encerra se escrito, mantém se apenas carregado. |
+| Explosão de `VkRenderPass`/`VkFramebuffer` e semáforos binários soltos | **Baseline Vulkan 1.3:** `VK_KHR_dynamic_rendering`, `VK_EXT_extended_dynamic_state` e `VK_KHR_timeline_semaphore` (1:1 com `GpuFenceSeq`). |
+| Relatórios de query de 16 B cortando página e occlusion em clear (`09210ad4`, `577b4656`) | `QueryCache` marca cobertura exata em bytes (16 B completos) e nunca inicia occlusion query em `loadOp = CLEAR` adiado. |
+| Divergência entre decodificadores de TIC/TSC (`c8953647`) | Um único decodificador puro de TIC/TSC em `viberden-gpu-core` compartilhado por gráficos, compute e caches. |
+| Cache de shaders quebrando ao mudar política, lowering Ampere→Maxwell ou bug SPIR-V CAS (`7b3e333a`) | IR única no superconjunto Ampere; chave inclui `translate_policy_bits` + `translator_revision`; `spirv-val` obrigatório nos testes de `viberden-shader` **mais teste estrutural do emissor** (o laço CAS que travou a AMD era SPIR-V válido; o validador só pegaria a metade `f16x2`). |
+| Defeitos que só aparecem no segundo fabricante (`b8cd8bf`, `45e54ea`, `10145453`, `7b3e333a`, `09210ad4`, `c097ae75`) | **Dois fabricantes reais como porta de promoção:** padrão novo e caminho rápido só são promovidos depois de replay dos traces de referência com Validation Layers em NVIDIA **e** AMD. Lavapipe na nuvem serve para regressão lógica, não substitui esta porta. |
+| Checagem de driver sempre falsa (`014b1226`), bloqueio largo (`f202e816`) e workaround por hipótese (`b52c9919` → `f96f1bfd`) | **Tabela única de quirks de driver como dados** em `viberden-gpu-vk`: `DriverVersion` tipado por fabricante, predicado mínimo, evidência, e uma linha de log por quirk dizendo aplicado/não aplicado com a versão decodificada. |
+| Capacidade fixa pequena caindo em silêncio no caminho lento (`83daebea`, `fc32159d`, `493421cb`; `e7713307` → `346935d1`) | Toda recusa por capacidade conta **por motivo** e guarda *high-water*; capacidades vivem num só lugar, com o trace e a medida que as fixaram. |
+| Telemetria interferindo na medida (`LendReason::Diagnostic`) | Telemetria em níveis (`Off \| Frame \| Zone`) que **nunca altera o caminho de execução**; ferramentas intrusivas marcam a rodada como não-benchmark. |
+
+#### 8.2.2 Lições de desempenho do `Vibeden` a re-medir nos primeiros traces reais (NÃO antecipar na Fase 0/1)
+Nenhuma destas técnicas entra por padrão antes de trace real + medição de teto na arquitetura do
+`VibeRden` (no `Vibeden`, até tamanhos como `UniformPool` 2048 → 8192 voltaram no mesmo dia por
+estourar o L2 em `e7713307` → `346935d1`):
+
+- **Tamanhos de tabelas e pacotes para L1D/L2** (`55fcfdf` encolheu `PostedSlot` de 25 KiB para
+  1,4 KiB no L2 de 512 KiB do Zen 3; memos L1D de `3546580`, `b79ebac`; `const assert` numérico
+  fino e tamanhos de `UniformPool` só após perfilar os traces reais).
+- **Estruturas de aceleração de memória e contêineres:** bitmap resumo de 2 níveis (`41a5b1c`),
+  `RangeSet` plano e `SmallVec` (`fd5128a4`, `588bab99`), bit-mixing específico para endereços
+  alinhados a 256 B (`77c0ca4`), `#[repr(align(64))]` seletivo em linhas cross-thread quentes.
+- **Sobreposição e agrupamento de submissão/readback:** flush no meio do stream desacoplado de
+  `WorkSeq` (`b79ebac`), readbacks/snapshots em lote (`41a5b1c`), `AsyncVkFreeQueue` (`90891fe1`),
+  compactação de spans de queries com 1 barreira por pacote (`949b82ff`) e leitura de resultado de
+  query pós-`GpuFenceSeq` sem `WAIT_BIT` (`c097ae75` — *grau: hipótese — não medido*).
+- **Extensões opcionais e micro-otimizações:** `VK_EXT_graphics_pipeline_library` (GPL),
+  deduplicação de `vkCmdSetVertexInputEXT` (`6542c702`), `CNTPCT` por multiplicação `u128` sem
+  divisão (`77575a5d`), arenas lineares customizadas por quadro (no `exact`, evitar alocações
+  óbvias sem otimizar prematuramente).
 
 ### 8.3 Pipeline de Shaders (`viberden-shader`)
 ```text
@@ -769,32 +794,21 @@ A escolha fica para quando o launcher Qt for acoplado, após validação em Wind
 Guarda explícita contra super-arquitetura prematura (`PRINCIPLES.md`: *"Contratos se desenham
 contra traces reais. Antes do trace, fixe só o barato e difícil de retroajustar"*):
 
-| Fixado AGORA (Fase 0 — antes do primeiro jogo) | Deliberadamente ABERTO (só após traces reais + teto medido) |
+| Fixado AGORA (Fase 0 — corretude e costuras difíceis de retroajustar) | Deliberadamente ABERTO (só após traces reais + teto medido) |
 | --- | --- |
-| Workspace Rust + separação `#![forbid(unsafe_code)]` vs ilhas `unsafe` | Ligar anéis SPSC / threads separadas (`GpuFront`, `GpuBack`, `GpuRender`) |
-| `Session` como dono único sem globais mutáveis + shutdown em fases | Granularidade sub-página de dirty tracking (4 B / 64 B) e espelhos lock-free |
-| Os 10 fatos separados por tipo e `Handle<Domain>` com geração | Read-trap assíncrono / early landing em lote (`trap-early`) |
-| Pipeline `Front → Back → Recorder` por valor (`const assert` de tamanho) + `Recorder` dono único do estado de `VkCommandBuffer` | Mitigações de descarte de imagens contidas / superseded targets |
-| CPU nunca trava mutex de cache (`PageLedger` com *quiet state*, bitmap 2 níveis, `RangeSet` plano, `WriterId` `CpuCore`≠`HleService`, buffer≠textura, `align(64)`) | Otimizações avançadas de root tables e reutilização agressiva de uniformes |
-| Tradução obrigatória `translate_span` por segmentos (`MappingEpoch`) + pouso seguro de readback por `(WorkSeq, ContentEpoch)` + read-trap com fonte única | JIT de macros GPU / detecção de command lists indiretos escritos pela GPU |
-| `GpuOp` com `reads`/`bound`/`actually_written`, arenas lineares, readbacks em lote, `QueryCache` (16 B + 1 barreira/lote), `CNTPCT` `u128` e flush mid-stream | Estratégia de cache de pipelines em disco (app vs driver) e heurísticas por vendor |
-| Baseline Vulkan 1.3+ + zero variante de pipeline fora do cache + `AsyncVkFreeQueue` + Validation Layers + decodificador TIC/TSC único | Políticas relaxadas de query/semaphore/acquire (derivadas do `exact`) |
-| Tabela única de políticas + `exact` + `verify` + `build.rs` (`-dirty`) + saúde do guest (`svc_breaks`/OOM) + log com throttling + telemetria sem interferência | — |
-| Interface `CpuCore` + `InterpA64` + FFI `dynarmic` (base Vibeden) + `viberden-cpu-oracle` + `cpu_jit_off` | JIT próprio de CPU (somente se `dynarmic` for teto demonstrado) |
-| IR única de shader no superconjunto Ampere + chave contendo políticas e revisão + `spirv-val` obrigatório | Transcodificação ASTC→BC em compute e otimizações específicas por vendor |
-| Formato `.vrtrace` (com unmaps) + replay headless + teste de round-trip | — |
-| Fronteira `viberden-control` + `PresentTarget` desacoplado de toolkit | Estratégia definitiva de composição do overlay de temas |
-| Máquina de estados de proteção por página, dois mapeamentos da RAM, ponto único de leitura e de escrita fora do fastmem, read-trap com `verify` (§7.2) | Política para páginas reescritas todo quadro |
-| `GpuOp` com `guest_memory_writes`, operando tardio no `RenderPacket`, invariância de fragmentação do `Front`, realimentação nos dois sentidos (§8.1) | — |
-| Decisão viaja no pacote, dirty por consumidor (§4.4); unidades tipadas, chave sem padding, teste sobre o componente de produção (§2) | — |
-| Regras de ordem entre threads (§5.3); `miri`/`loom`/TSan e toolchain fixada (§2); oráculo de CPU nas duas ABIs (§6.2) | — |
-| Quirks de driver como dados + porta de dois fabricantes (§8.2); `LogBudget` sem linha periódica (§10.2); contrato de cobertura do `verify`, validade de experimento cobrada por teste, padrão relaxado só com A/B (§10.1) | Lista concreta de quirks (só com driver e trace reais) |
-
-**Em revisão (decisão do usuário, ver `docs/status.md`):** a coluna da esquerda mistura invariantes
-de corretude (baratas e difíceis de retroajustar) com ajustes de desempenho medidos na
-arquitetura do `Vibeden` — tamanhos para o L2 do Zen 3, `CNTPCT` por multiplicação, flush
-mid-stream, `graphics_pipeline_library`, bitmap de 2 níveis, `align(64)` generalizado. Esses
-últimos colidem com "teto medido antes de arquitetar" e com o `exact` vir primeiro.
+| Workspace Rust (`#![forbid(unsafe_code)]` vs ilhas `unsafe`), `miri`/`loom`/TSan e toolchain fixada (§2) | Ligar anéis SPSC / threads separadas (`GpuFront`, `GpuBack`, `GpuRender`) |
+| `Session` como dono único sem globais mutáveis + shutdown em fases (§3) | Tamanhos de tabelas/pacotes para L1D/L2, memos L1D, `UniformPool` e `const assert` numérico fino (§8.2.2) |
+| Os 10 fatos separados, unidades tipadas, chaves sem padding, `Handle<Domain>` com geração, decisão no pacote e dirty por consumidor (§2, §4) | Bitmap resumo de 2 níveis, `RangeSet` plano, `SmallVec`, bit-mixing 256 B, arenas lineares customizadas e `#[repr(align(64))]` seletivo (§8.2.2) |
+| Pipeline `Front → Back → Recorder` por valor: `GpuOp` com `reads`/`bound`/`actually_written`/`guest_memory_writes`, operando tardio no `RenderPacket`, invariância de fragmentação do `Front`, `Recorder` dono único do `VkCommandBuffer`, realimentação de cor e depth nos dois sentidos (§8.1) | Flush no meio do stream, readbacks em lote avançados, compactação de queries com 1 barreira/pacote e leitura de query sem `WAIT_BIT` (§8.2.2) |
+| CPU fora de mutex de cache + máquina de estados de proteção por página, dois mapeamentos da RAM, ponto único de leitura/escrita fora do fastmem, `WriterId` (`CpuCore` ≠ `HleService`), buffer ≠ imagem e read-trap com fonte única + `verify` (§7.2) | Granularidade sub-página de dirty tracking (4 B / 64 B), espelhos lock-free, `trap-early` e política para páginas reescritas todo quadro |
+| `translate_span` consumindo os mesmos segmentos validados (`MappingEpoch`) + pouso seguro de readback por `(WorkSeq, ContentEpoch)` (§7.1, §7.3) | Mitigações de descarte de imagens contidas / superseded targets e otimizações de root tables/uniformes |
+| Regras de ordem entre threads (§5.3) | JIT de macros GPU / detecção de command lists indiretos escritos pela GPU |
+| Baseline Vulkan 1.3 (`dynamic_rendering`, `extended_dynamic_state`, `timeline_semaphore`), zero variante de pipeline fora do cache, `QueryCache` (16 B + sem occlusion em clear adiado), decodificador TIC/TSC único, Validation Layers, tabela de quirks como dados e porta de dois fabricantes NVIDIA + AMD (§8.2.1) | `VK_EXT_graphics_pipeline_library` (GPL), `AsyncVkFreeQueue`, deduplicação de `vkCmdSetVertexInputEXT`, `CNTPCT` `u128`, cache de pipelines app vs driver e lista concreta de quirks |
+| Tabela única de políticas (`enum` derivado, `exact` + contrato de cobertura do `verify` + prazo de experimento cobrado por teste + padrão relaxado só com A/B), `build.rs` (`-dirty` a cada build + `rerun-if-changed`), saúde do guest (`svc_breaks`/OOM + layout derivado da plataforma do título), `LogBudget` sem linha periódica e telemetria sem interferência (§10, §13) | Políticas relaxadas de query/semaphore/acquire (derivadas do `exact`) |
+| Interface `CpuCore` + `InterpA64` + duas libs `dynarmic` sob mesma ABI C (`dynarmic-base` pré-`5531e8c5` + `dynarmic-fast` otimizado) + `viberden-cpu-oracle` nas duas ABIs + `cpu_jit_off` (§6.2, §6.3) | JIT próprio de CPU (somente se `dynarmic` for teto demonstrado) |
+| IR única de shader no superconjunto Ampere + chave contendo políticas/revisão + `spirv-val` + teste estrutural do emissor (§8.2.1, §8.3) | Transcodificação ASTC→BC em compute e otimizações específicas por vendor |
+| Formato `.vrtrace` (com unmaps e `CpuWrite` no ponto de consumo `Back`) + replay headless + round-trip (§9) | Onde rodam traces comerciais reais (`docs/status.md`, D4 — fechar antes do 1º trace real) |
+| Fronteira `viberden-control` + `PresentTarget` desacoplado de toolkit (§11) | Estratégia definitiva de composição do overlay de temas |
 
 ---
 

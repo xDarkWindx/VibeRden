@@ -4,33 +4,33 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-09 · branch `main`
+Atualizado: 2026-12-09 · branch `dev`
 
 ---
 
 ## 1. Marco atual e fila
 
-**Marco atual (Fase 0 — Desenho & Fundação):** revisar e aprovar `docs/architecture.md`, criar o
-workspace Rust mínimo com as peças baratas e difíceis de retroajustar (ciclo de sessão, 10 fatos
-tipados, `Handle<Domain>`, tabela de políticas, protocolo `viberden-control`, formato `.vrtrace`
-sintético) antes de subir o andaime Switch 1.
+**Marco atual (Fase 0 — Fundação):** desenho aprovado após revisão cruzada (`D1`–`D3` fechadas);
+subir o esqueleto do workspace Rust mínimo com as peças baratas e difíceis de retroajustar (ciclo
+de sessão, 10 fatos tipados, `Handle<Domain>`, tabela de políticas, protocolo `viberden-control`,
+formato `.vrtrace` sintético) antes do andaime Switch 1.
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Revisão do desenho (`docs/architecture.md`)** | Revisão cruzada feita em 2026-12-09 contra os commits de 29/11 a 09/12 do `dev` do `Vibeden` (984 commits, 510 de código); lacunas aditivas já aplicadas no doc | Usuário decide os 4 pontos abaixo e aprova antes de criar `Cargo.toml` |
-| **2** | **Setup de branches + licença (`LICENSE`, `dev`)** | Pendente aprovação | Criar `LICENSE` (GPL-3.0-or-later) e branch `dev` (se confirmado) |
-| **3** | **Fase 0 — Esqueleto do workspace Rust** | Aguardando item 1 | Criar crates puros (`types`, `policy`, `session`, `control`) + CI local (`cargo test` + `cargo check --target x86_64-pc-windows-msvc`) |
-| **4** | **Fase 0 — `.vrtrace` + `viberden-gpu-vk` mínimo (headless)** | Aguardando item 3 | Trace sintético (clear + quad) reexecutando em `VK_EXT_headless_surface` com teste de round-trip |
-| **5** | **Fase 1 — Andaime Switch 1 (64-bit)** | Futuro | Interpretador A64 + FFI `dynarmic` + kernel HOS mínimo + homebrew sintético + 1 jogo 64-bit simples |
+| **1** | **Desenho arquitetural (`docs/architecture.md`)** | `D1`–`D3` fechadas na `dev` após revisão cruzada contra 10 dias do `Vibeden` | Conferência final e fast-forward `main` quando aprovado (ou já abrir item 3 na `dev`) |
+| **2** | **Setup de branches + licença (`LICENSE`, `dev`)** | Branch `dev` criada | Adicionar `LICENSE` (GPL-3.0-or-later) no início do workspace |
+| **3** | **Fase 0 — Esqueleto do workspace Rust** | Próximo na fila | Criar crates puros (`types`, `policy`, `session`, `control`) + comando único de verde (`cargo test` + `cargo check --target x86_64-pc-windows-msvc`) |
+| **4** | **Fase 0 — `.vrtrace` + `viberden-gpu-vk` mínimo (headless)** | Aguardando item 3 | Trace sintético (clear + quad) reexecutando em `VK_EXT_headless_surface` com Validation Layers e teste de round-trip |
+| **5** | **Fase 1 — Andaime Switch 1 (64-bit)** | Futuro | Interpretador A64 + FFI `dynarmic` (`base` + `fast`) + kernel HOS mínimo + homebrew sintético + 1 jogo 64-bit simples |
 
-**Decisões pendentes da revisão (mudam escolhas já escritas; nenhuma foi aplicada):**
+**Decisões da revisão cruzada:**
 
-| # | Ponto | O que o plano diz hoje | Recomendação da revisão | Evidência |
-| --- | --- | --- | --- | --- |
-| **D1** | Base do `dynarmic` (§1.1, §6.2) | Partir da árvore otimizada do `Vibeden` | Partir da árvore anterior a `5531e8c5` e trazer cada otimização como passo próprio, com chave `cpu_jit_off` e oráculo verde nas duas ABIs | 7.555 linhas em 38 arquivos em 4 dias; defeito `4bcd3ca3` só achado pelo oráculo; 4 testes passavam com a correção revertida (`c1374ad4`); a Fase 1 proíbe otimizar desempenho em Switch 1 |
-| **D2** | Coluna "Fixado AGORA" (§12, §8.2) | Fixa no dia 1 também ajustes de desempenho medidos no `Vibeden` | Manter fixas só as invariantes de corretude; mover tamanhos de tabela, `CNTPCT`, flush mid-stream, GPL, bitmap de 2 níveis e `align(64)` generalizado para "lições a re-medir no primeiro trace" | `PRINCIPLES.md` ("teto medido antes de arquitetar"); no `Vibeden` o `UniformPool` foi de 2048 a 8192 slots e voltou no mesmo dia por estourar o L2 (`e7713307` → `346935d1`) |
-| **D3** | Layout de memória padrão (§6.3) | Não dizia; a revisão escreveu "deriva da plataforma do título" | Confirmar ou trocar por configuração explícita | `Vibeden 3cf42171` (8 GB num título de 12 GB); a causa por `svcGetInfo` ainda é hipótese lá |
-| **D4** | Onde rodam os traces reais (§9, §13) | Traces de jogos comerciais ficam fora do repositório | Escolher: armazenamento privado que as sessões na nuvem alcançam, ou runner na máquina do usuário; e fixar um teto para itens "aguardando validação no alvo" | No `Vibeden`, 51 commits entraram no `dev` "devendo a rodada no Windows" (relato de subagente) e o Bananza ficou 10 dias sem rodar |
+| # | Ponto | Estado | Decisão registrada |
+| --- | --- | --- | --- |
+| **D1** | Base do `dynarmic` (§1.1, §6.2) | **Fechada** | Duas bibliotecas dinâmicas sob a mesma ABI C plana (`viberden_dynarmic_base` pré-`5531e8c5` + `viberden_dynarmic_fast` otimizado do `Vibeden`), política `cpu_backend=interp\|dynarmic-base\|dynarmic-fast\|verify`: `dynarmic-base` padrão na Fase 1 (bring-up) e fallback permanente para bissecção; `dynarmic-fast` vira padrão na Fase 2 após oráculo verde nas duas ABIs e correção dos 4 testes de `c1374ad4`. |
+| **D2** | Coluna "Fixado AGORA" (§12, §8.2) | **Fechada** | Separada em corretude/costuras estruturais (§8.2.1, fixas na Fase 0) vs lições de desempenho do `Vibeden` (§8.2.2, movidas para re-medição nos primeiros traces reais). |
+| **D3** | Layout de memória padrão (§6.3) | **Fechada** | Deriva da plataforma do título (Switch 1 / Switch 2), trocável via política e registrado no bloco fixo do log. |
+| **D4** | Onde rodam os traces reais (§9, §13) | **Aberta (não bloqueia Fase 0/1)** | Fechar antes do primeiro trace comercial (fim da Fase 1 / Pokopia): armazenamento privado acessível às sessões na nuvem vs runner na máquina Windows do usuário, mais teto para itens aguardando validação no alvo. |
 
 ---
 

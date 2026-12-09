@@ -1,0 +1,837 @@
+//! Pure parsing, validation, and policy rules for `xtask`.
+//!
+//! Kept free of process spawning and filesystem I/O so every decision is directly
+//! unit-tested and mutation-tested.
+
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CliCommand {
+    Help,
+    Check(CheckOptions),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CheckOptions {
+    pub(crate) windows_only: bool,
+    pub(crate) mutants: bool,
+    pub(crate) mutants_base: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CrateLayer {
+    Pure,
+    UnsafeIsland,
+    App,
+    Tool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CrateManifestInfo {
+    pub(crate) name: String,
+    pub(crate) layer: CrateLayer,
+    pub(crate) inherits_workspace_lints: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TestSummary {
+    pub(crate) suites: u64,
+    pub(crate) passed: u64,
+    pub(crate) failed: u64,
+    pub(crate) ignored: u64,
+}
+
+impl TestSummary {
+    pub(crate) const fn is_green(&self) -> bool {
+        self.suites > 0 && self.failed == 0 && self.passed > 0
+    }
+}
+
+pub(crate) const fn usage() -> &'static str {
+    "Usage:\n  \
+     cargo xtask check [--windows-only] [--mutants] [--mutants-base <git-ref>]\n  \
+     cargo xtask --help\n\n\
+     Options:\n  \
+     --windows-only          Run pure-crate guard + x86_64-pc-windows-msvc check only\n  \
+     --mutants               Run cargo-mutants on diff (fails if 0 mutants or any survive)\n  \
+     --mutants-base <ref>    Git base ref for --mutants (default: HEAD if dirty, HEAD~1 if clean)"
+}
+
+pub(crate) fn parse_args(args: &[String]) -> Result<CliCommand, String> {
+    let Some((first, rest)) = args.split_first() else {
+        return Err(format!("missing subcommand.\n\n{}", usage()));
+    };
+
+    match first.as_str() {
+        "-h" | "--help" | "help" => {
+            if rest.is_empty() {
+                return Ok(CliCommand::Help);
+            }
+            return Err(format!("unexpected arguments after `{first}`"));
+        }
+        "check" => {}
+        other => {
+            return Err(format!("unknown subcommand `{other}`.\n\n{}", usage()));
+        }
+    }
+
+    let mut windows_only = false;
+    let mut mutants = false;
+    let mut mutants_base: Option<String> = None;
+
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--windows-only" => windows_only = true,
+            "--mutants" => mutants = true,
+            "--mutants-base" => {
+                let Some(val) = iter.next() else {
+                    return Err(String::from("--mutants-base requires a git ref argument"));
+                };
+                if val.is_empty() || val.starts_with('-') {
+                    return Err(format!("invalid --mutants-base value `{val}`"));
+                }
+                mutants_base = Some(val.clone());
+            }
+            other => {
+                return Err(format!("unknown flag `{other}`.\n\n{}", usage()));
+            }
+        }
+    }
+
+    if windows_only && mutants {
+        return Err(String::from(
+            "--windows-only cannot be combined with --mutants",
+        ));
+    }
+    if mutants_base.is_some() && !mutants {
+        return Err(String::from("--mutants-base requires --mutants"));
+    }
+
+    Ok(CliCommand::Check(CheckOptions {
+        windows_only,
+        mutants,
+        mutants_base,
+    }))
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return line.get(..idx).unwrap_or(line),
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_quoted_strings(text: &str) -> Result<Vec<String>, String> {
+    let mut result = Vec::new();
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            let mut value = String::new();
+            let mut closed = false;
+            for inner in chars.by_ref() {
+                if inner == '"' {
+                    closed = true;
+                    break;
+                }
+                value.push(inner);
+            }
+            if !closed {
+                return Err(String::from("unterminated string literal in Cargo.toml"));
+            }
+            result.push(value);
+        }
+    }
+    Ok(result)
+}
+
+pub(crate) fn parse_workspace_members(root_toml: &str) -> Result<Vec<String>, String> {
+    let mut in_workspace = false;
+    let mut collecting = false;
+    let mut array_buf = String::new();
+
+    for raw_line in root_toml.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            if collecting {
+                return Err(String::from(
+                    "unterminated `[workspace] members` array in root Cargo.toml",
+                ));
+            }
+            in_workspace = line == "[workspace]";
+            continue;
+        }
+        if !in_workspace {
+            continue;
+        }
+
+        if !collecting {
+            if let Some(rhs) = line.strip_prefix("members") {
+                let rhs = rhs.trim_start();
+                if let Some(after_eq) = rhs.strip_prefix('=') {
+                    let after_eq = after_eq.trim_start();
+                    let Some(after_open) = after_eq.strip_prefix('[') else {
+                        return Err(String::from("`[workspace] members` must be a TOML array"));
+                    };
+                    if let Some((inside, _)) = after_open.split_once(']') {
+                        array_buf.push_str(inside);
+                        break;
+                    }
+                    array_buf.push_str(after_open);
+                    array_buf.push('\n');
+                    collecting = true;
+                }
+            }
+        } else if let Some((inside, _)) = line.split_once(']') {
+            array_buf.push_str(inside);
+            collecting = false;
+            break;
+        } else {
+            array_buf.push_str(line);
+            array_buf.push('\n');
+        }
+    }
+
+    if collecting {
+        return Err(String::from(
+            "unterminated `[workspace] members` array in root Cargo.toml",
+        ));
+    }
+
+    let members = parse_quoted_strings(&array_buf)?;
+    if members.is_empty() {
+        return Err(String::from(
+            "root Cargo.toml `[workspace] members` is missing or empty",
+        ));
+    }
+    Ok(members)
+}
+
+fn parse_kv_quoted(line: &str, key: &str) -> Option<String> {
+    let rest = line.strip_prefix(key)?.trim_start();
+    let val = rest.strip_prefix('=')?.trim();
+    val.strip_prefix('"')?.strip_suffix('"').map(str::to_owned)
+}
+
+fn parse_kv_bool(line: &str, key: &str) -> Option<bool> {
+    let rest = line.strip_prefix(key)?.trim_start();
+    let val = rest.strip_prefix('=')?.trim();
+    match val {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_crate_manifest(manifest_toml: &str) -> Result<CrateManifestInfo, String> {
+    let mut section = "";
+    let mut name: Option<String> = None;
+    let mut layer: Option<CrateLayer> = None;
+    let mut inherits_workspace_lints = false;
+
+    for raw_line in manifest_toml.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line;
+            continue;
+        }
+
+        match section {
+            "[package]" => {
+                if let Some(pkg_name) = parse_kv_quoted(line, "name") {
+                    name = Some(pkg_name);
+                }
+            }
+            "[lints]" => {
+                if let Some(ws) = parse_kv_bool(line, "workspace") {
+                    inherits_workspace_lints = ws;
+                }
+            }
+            "[package.metadata.viberden]" => {
+                if let Some(raw_layer) = parse_kv_quoted(line, "layer") {
+                    let parsed = match raw_layer.as_str() {
+                        "pure" => CrateLayer::Pure,
+                        "unsafe-island" => CrateLayer::UnsafeIsland,
+                        "app" => CrateLayer::App,
+                        "tool" => CrateLayer::Tool,
+                        other => {
+                            return Err(format!(
+                                "unknown [package.metadata.viberden] layer `{other}` \
+                                 (expected pure | unsafe-island | app | tool)"
+                            ));
+                        }
+                    };
+                    layer = Some(parsed);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let name = name.ok_or_else(|| String::from("missing `[package] name`"))?;
+    let layer = layer
+        .ok_or_else(|| format!("crate `{name}` missing `[package.metadata.viberden] layer`"))?;
+
+    Ok(CrateManifestInfo {
+        name,
+        layer,
+        inherits_workspace_lints,
+    })
+}
+
+pub(crate) fn find_forbidden_pure_deps(
+    cargo_tree_stdout: &str,
+    non_pure_workspace_crates: &[&str],
+) -> Vec<String> {
+    const FORBIDDEN_EXACT: &[&str] =
+        &["cc", "cmake", "bindgen", "cxx-build", "pkg-config", "vcpkg"];
+
+    let mut offenders = BTreeSet::new();
+    for line in cargo_tree_stdout.lines() {
+        let Some(crate_name) = line.split_whitespace().next() else {
+            continue;
+        };
+        if crate_name.ends_with("-sys")
+            || FORBIDDEN_EXACT.contains(&crate_name)
+            || non_pure_workspace_crates.contains(&crate_name)
+        {
+            offenders.insert(crate_name.to_owned());
+        }
+    }
+    offenders.into_iter().collect()
+}
+
+pub(crate) fn is_forbidden_tracked_path(path: &str) -> Option<&'static str> {
+    const FORBIDDEN_FILENAMES: &[&str] = &["prod.keys", "title.keys"];
+    const FORBIDDEN_EXTENSIONS: &[&str] = &[
+        ".vrtrace",
+        ".vrshader",
+        ".lxtrace",
+        ".rdc",
+        ".log",
+        ".nsp",
+        ".xci",
+        ".nsz",
+        ".xcz",
+        ".nca",
+        ".nro",
+        ".nso",
+        ".keys",
+        ".diagsession",
+        ".etl",
+    ];
+
+    let normalized = path.replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    if lower.starts_with("logs/")
+        || lower.contains("/logs/")
+        || lower.starts_with("dumps/")
+        || lower.contains("/dumps/")
+    {
+        return Some("forbidden runtime logs/ or dumps/ directory");
+    }
+
+    let filename = lower.rsplit('/').next().unwrap_or(lower.as_str());
+
+    if FORBIDDEN_FILENAMES.contains(&filename) {
+        return Some("forbidden key file");
+    }
+    if filename.contains(".log.") {
+        return Some("rotated runtime log file");
+    }
+    FORBIDDEN_EXTENSIONS
+        .iter()
+        .copied()
+        .find(|ext| filename.ends_with(ext))
+}
+
+pub(crate) fn check_tracked_paths_nul(ls_files_z_stdout: &str) -> (usize, Vec<String>) {
+    let mut count = 0usize;
+    let mut violations = Vec::new();
+    for path in ls_files_z_stdout.split('\0').filter(|p| !p.is_empty()) {
+        count += 1;
+        if let Some(rule) = is_forbidden_tracked_path(path) {
+            violations.push(format!("{path} ({rule})"));
+        }
+    }
+    (count, violations)
+}
+
+pub(crate) fn find_untracked_rust_or_workspace_files(
+    porcelain_z: &str,
+    workspace_members: &[&str],
+) -> Vec<String> {
+    let mut untracked = BTreeSet::new();
+    let mut entries = porcelain_z.split('\0');
+    while let Some(entry) = entries.next() {
+        if entry.is_empty() {
+            continue;
+        }
+        let bytes = entry.as_bytes();
+        if matches!(bytes.first(), Some(b'R' | b'C')) || matches!(bytes.get(1), Some(b'R' | b'C')) {
+            // Rename/copy records carry the source path in the following NUL-delimited field.
+            let _ = entries.next();
+            continue;
+        }
+        let Some(raw_path) = entry.strip_prefix("?? ") else {
+            continue;
+        };
+        let normalized = raw_path.replace('\\', "/");
+        let is_rust = normalized.to_ascii_lowercase().ends_with(".rs");
+        let in_member = workspace_members.iter().any(|member| {
+            let norm_member = member.replace('\\', "/");
+            let trimmed = norm_member.trim_end_matches('/');
+            normalized == trimmed
+                || normalized
+                    .strip_prefix(trimmed)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        });
+        if is_rust || in_member {
+            untracked.insert(normalized);
+        }
+    }
+    untracked.into_iter().collect()
+}
+
+pub(crate) fn select_mutants_diff_args(
+    is_working_tree_dirty: bool,
+    base_ref: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        String::from("diff"),
+        String::from("--no-ext-diff"),
+        String::from("--no-color"),
+        String::from("--src-prefix=a/"),
+        String::from("--dst-prefix=b/"),
+    ];
+    match (base_ref, is_working_tree_dirty) {
+        (Some(base), true) => args.push(base.to_owned()),
+        (Some(base), false) => {
+            args.push(base.to_owned());
+            args.push(String::from("HEAD"));
+        }
+        (None, true) => args.push(String::from("HEAD")),
+        (None, false) => {
+            args.push(String::from("HEAD~1"));
+            args.push(String::from("HEAD"));
+        }
+    }
+    args
+}
+
+fn parse_count_before_label(segment: &str, label: &str) -> Option<u64> {
+    let trimmed = segment.trim();
+    let prefix = trimmed.strip_suffix(label)?;
+    let num_str = prefix.split_whitespace().next_back()?;
+    num_str.parse::<u64>().ok()
+}
+
+pub(crate) fn parse_cargo_test_counts(output: &str) -> TestSummary {
+    let mut summary = TestSummary::default();
+
+    for line in output.lines() {
+        let Some((_, after_prefix)) = line.split_once("test result:") else {
+            continue;
+        };
+        let mut passed = None;
+        let mut failed = None;
+        let mut ignored = None;
+
+        for part in after_prefix.split(';') {
+            if passed.is_none()
+                && let Some(n) = parse_count_before_label(part, "passed")
+            {
+                passed = Some(n);
+            } else if failed.is_none()
+                && let Some(n) = parse_count_before_label(part, "failed")
+            {
+                failed = Some(n);
+            } else if ignored.is_none()
+                && let Some(n) = parse_count_before_label(part, "ignored")
+            {
+                ignored = Some(n);
+            }
+        }
+
+        if let (Some(p), Some(f), Some(i)) = (passed, failed, ignored) {
+            summary.suites = summary.suites.saturating_add(1);
+            summary.passed = summary.passed.saturating_add(p);
+            summary.failed = summary.failed.saturating_add(f);
+            summary.ignored = summary.ignored.saturating_add(i);
+        }
+    }
+
+    summary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CheckOptions, CliCommand, CrateLayer, CrateManifestInfo, TestSummary,
+        check_tracked_paths_nul, find_forbidden_pure_deps, find_untracked_rust_or_workspace_files,
+        is_forbidden_tracked_path, parse_args, parse_cargo_test_counts, parse_crate_manifest,
+        parse_workspace_members, select_mutants_diff_args, strip_toml_comment, usage,
+    };
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_args_handles_valid_and_invalid_combinations() {
+        assert!(usage().contains("cargo xtask check"));
+        assert_eq!(
+            parse_args(&args(&["check"])),
+            Ok(CliCommand::Check(CheckOptions {
+                windows_only: false,
+                mutants: false,
+                mutants_base: None,
+            }))
+        );
+        assert_eq!(
+            parse_args(&args(&["check", "--windows-only"])),
+            Ok(CliCommand::Check(CheckOptions {
+                windows_only: true,
+                mutants: false,
+                mutants_base: None,
+            }))
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "check",
+                "--mutants",
+                "--mutants-base",
+                "origin/dev"
+            ])),
+            Ok(CliCommand::Check(CheckOptions {
+                windows_only: false,
+                mutants: true,
+                mutants_base: Some(String::from("origin/dev")),
+            }))
+        );
+        assert_eq!(parse_args(&args(&["--help"])), Ok(CliCommand::Help));
+        assert_eq!(parse_args(&args(&["-h"])), Ok(CliCommand::Help));
+        assert_eq!(parse_args(&args(&["help"])), Ok(CliCommand::Help));
+        assert_eq!(
+            parse_args(&args(&["check", "--help"])),
+            Ok(CliCommand::Help)
+        );
+        assert_eq!(parse_args(&args(&["check", "-h"])), Ok(CliCommand::Help));
+        assert!(parse_args(&args(&["help", "extra"])).is_err());
+        assert!(parse_args(&args(&[])).is_err());
+        assert!(parse_args(&args(&["unknown"])).is_err());
+        assert!(parse_args(&args(&["check", "--unknown"])).is_err());
+        assert!(parse_args(&args(&["check", "--windows-only", "--mutants"])).is_err());
+        assert!(parse_args(&args(&["check", "--mutants-base", "HEAD~1"])).is_err());
+        assert!(parse_args(&args(&["check", "--mutants", "--mutants-base"])).is_err());
+        assert!(parse_args(&args(&["check", "--mutants", "--mutants-base", ""])).is_err());
+        assert!(parse_args(&args(&["check", "--mutants", "--mutants-base", "--other"])).is_err());
+    }
+
+    #[test]
+    fn strip_toml_comment_respects_quotes_and_escapes() {
+        assert_eq!(
+            strip_toml_comment("key = \"a#b\" # trailing"),
+            "key = \"a#b\" "
+        );
+        assert_eq!(
+            strip_toml_comment("key = \"a\\\"#b\" # trailing"),
+            "key = \"a\\\"#b\" "
+        );
+        assert_eq!(strip_toml_comment("key = \\# comment"), "key = \\");
+        assert_eq!(strip_toml_comment("plain = 1"), "plain = 1");
+    }
+
+    #[test]
+    fn parse_workspace_members_reads_multiline_and_ignores_comments() {
+        let toml = r#"
+[package]
+members = ["wrong-section"]
+
+[workspace]
+resolver = "3"
+members = [
+    # pure crates
+    "crates/viberden-build-info",
+    "xtask", # tooling
+]
+
+[workspace.package]
+edition = "2024"
+"#;
+        assert_eq!(
+            parse_workspace_members(toml),
+            Ok(vec![
+                String::from("crates/viberden-build-info"),
+                String::from("xtask"),
+            ])
+        );
+        assert_eq!(
+            parse_workspace_members("[workspace]\nmembers = [\"a\", \"b\"]\n"),
+            Ok(vec![String::from("a"), String::from("b")])
+        );
+        assert!(parse_workspace_members("[workspace]\nmembers = []\n").is_err());
+        assert!(parse_workspace_members("[workspace]\nmembers = \"not-array\"\n").is_err());
+        assert!(parse_workspace_members("[workspace]\nmembers = [\n\"a\"\n").is_err());
+        assert!(parse_workspace_members("[workspace]\nmembers = [\n\"a\"\n[other]\n").is_err());
+        assert!(parse_workspace_members("[workspace]\nmembers = [\"unterminated]\n").is_err());
+        assert!(parse_workspace_members("[package]\nname = \"foo\"\n").is_err());
+    }
+
+    #[test]
+    fn parse_crate_manifest_enforces_layer_and_lints() {
+        let valid = r#"
+[package]
+keywords = ["emulator"]
+name = "viberden-types"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.viberden]
+layer = "pure"
+"#;
+        assert_eq!(
+            parse_crate_manifest(valid),
+            Ok(CrateManifestInfo {
+                name: String::from("viberden-types"),
+                layer: CrateLayer::Pure,
+                inherits_workspace_lints: true,
+            })
+        );
+
+        let unsafe_island = r#"
+[package]
+name = "viberden-gpu-vk"
+
+[lints]
+workspace = true
+workspace = false
+
+[package.metadata.viberden]
+layer = "unsafe-island"
+"#;
+        assert_eq!(
+            parse_crate_manifest(unsafe_island),
+            Ok(CrateManifestInfo {
+                name: String::from("viberden-gpu-vk"),
+                layer: CrateLayer::UnsafeIsland,
+                inherits_workspace_lints: false,
+            })
+        );
+
+        let app_manifest = "[package]\nname = \"viberden-cli\"\n[lints]\nworkspace = true\n[package.metadata.viberden]\nlayer = \"app\"\n";
+        assert_eq!(
+            parse_crate_manifest(app_manifest),
+            Ok(CrateManifestInfo {
+                name: String::from("viberden-cli"),
+                layer: CrateLayer::App,
+                inherits_workspace_lints: true,
+            })
+        );
+
+        let tool_manifest = "[package]\nname = \"xtask\"\n[lints]\nworkspace = true\n[package.metadata.viberden]\nlayer = \"tool\"\n";
+        assert_eq!(
+            parse_crate_manifest(tool_manifest),
+            Ok(CrateManifestInfo {
+                name: String::from("xtask"),
+                layer: CrateLayer::Tool,
+                inherits_workspace_lints: true,
+            })
+        );
+
+        let bad_layer = "[package]\nname = \"x\"\n[package.metadata.viberden]\nlayer = \"bogus\"\n";
+        assert!(parse_crate_manifest(bad_layer).is_err());
+
+        let missing_layer = "[package]\nname = \"x\"\n[lints]\nworkspace = true\n";
+        assert!(parse_crate_manifest(missing_layer).is_err());
+
+        let missing_name = "[package.metadata.viberden]\nlayer = \"pure\"\n";
+        assert!(parse_crate_manifest(missing_name).is_err());
+    }
+
+    #[test]
+    fn forbidden_pure_deps_catches_sys_c_tools_and_non_pure_workspace_crates() {
+        let non_pure = ["viberden-gpu-vk", "xtask"];
+        let clean = "viberden-types v0.1.0\nruzstd v0.7.0\n";
+        assert_eq!(
+            find_forbidden_pure_deps(clean, &non_pure),
+            Vec::<String>::new()
+        );
+
+        let dirty = "viberden-gpu-core v0.1.0\nzstd v0.13.0\nzstd-sys v2.0.13\ncc v1.2.0\nviberden-gpu-vk v0.1.0\n";
+        assert_eq!(
+            find_forbidden_pure_deps(dirty, &non_pure),
+            vec![
+                String::from("cc"),
+                String::from("viberden-gpu-vk"),
+                String::from("zstd-sys"),
+            ]
+        );
+    }
+
+    #[test]
+    fn forbidden_tracked_paths_blocks_logs_traces_keys_non_ascii_and_backslashes() {
+        assert!(is_forbidden_tracked_path("crates/viberden-types/src/lib.rs").is_none());
+        assert!(is_forbidden_tracked_path("docs/arquitetura.md").is_none());
+        assert!(is_forbidden_tracked_path("traces/pokopia.vrtrace").is_some());
+        assert!(is_forbidden_tracked_path("traces/pokémon.vrtrace").is_some());
+        assert!(is_forbidden_tracked_path("shaders/FAIL.VRSHADER").is_some());
+        assert!(is_forbidden_tracked_path("capture.rdc").is_some());
+        assert!(is_forbidden_tracked_path("eden_log.log").is_some());
+        assert!(is_forbidden_tracked_path("relatório.log").is_some());
+        assert!(is_forbidden_tracked_path("eden.log.old").is_some());
+        assert!(is_forbidden_tracked_path("keys/PROD.KEYS").is_some());
+        assert!(is_forbidden_tracked_path("game.nsp").is_some());
+        assert!(is_forbidden_tracked_path("logs/sessão.txt").is_some());
+        assert!(is_forbidden_tracked_path("logs\\sessão.txt").is_some());
+        assert!(is_forbidden_tracked_path("sub/logs/session.txt").is_some());
+        assert!(is_forbidden_tracked_path("dumps/frame0.png").is_some());
+        assert!(is_forbidden_tracked_path("sub/dumps/frame0.png").is_some());
+
+        let nul_stream =
+            "docs/arquitetura.md\0traces/pokémon.vrtrace\0logs/sessão.txt\0Cargo.toml\0";
+        let (count, violations) = check_tracked_paths_nul(nul_stream);
+        assert_eq!(count, 4);
+        assert_eq!(
+            violations,
+            vec![
+                String::from("traces/pokémon.vrtrace (.vrtrace)"),
+                String::from("logs/sessão.txt (forbidden runtime logs/ or dumps/ directory)"),
+            ]
+        );
+    }
+
+    #[test]
+    fn find_untracked_rust_or_workspace_files_catches_new_sources_and_skips_renames() {
+        let members = ["crates/viberden-build-info", "xtask"];
+        let status_z = concat!(
+            "R  new_name.rs\0?? old_name.rs\0",
+            " C copied.rs\0?? source.rs\0",
+            "M  Cargo.toml\0",
+            "?? scratch/notes.txt\0",
+            "?? crates/viberden-build-info-other/readme.txt\0",
+            "?? crates/viberden-build-info/extra.toml\0",
+            "?? crates/viberden-new/src/lib.rs\0",
+            "?? xtask\0",
+        );
+        assert_eq!(
+            find_untracked_rust_or_workspace_files(status_z, &members),
+            vec![
+                String::from("crates/viberden-build-info/extra.toml"),
+                String::from("crates/viberden-new/src/lib.rs"),
+                String::from("xtask"),
+            ]
+        );
+        assert_eq!(
+            find_untracked_rust_or_workspace_files("M  Cargo.toml\0", &members),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn select_mutants_diff_args_preserves_explicit_base_on_dirty_and_clean_trees() {
+        let base_flags = [
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ];
+
+        let mut expected_dirty_base: Vec<String> =
+            base_flags.iter().map(|s| (*s).to_owned()).collect();
+        expected_dirty_base.push(String::from("origin/dev"));
+        assert_eq!(
+            select_mutants_diff_args(true, Some("origin/dev")),
+            expected_dirty_base
+        );
+
+        let mut expected_clean_base: Vec<String> =
+            base_flags.iter().map(|s| (*s).to_owned()).collect();
+        expected_clean_base.push(String::from("origin/dev"));
+        expected_clean_base.push(String::from("HEAD"));
+        assert_eq!(
+            select_mutants_diff_args(false, Some("origin/dev")),
+            expected_clean_base
+        );
+
+        let mut expected_dirty_default: Vec<String> =
+            base_flags.iter().map(|s| (*s).to_owned()).collect();
+        expected_dirty_default.push(String::from("HEAD"));
+        assert_eq!(select_mutants_diff_args(true, None), expected_dirty_default);
+
+        let mut expected_clean_default: Vec<String> =
+            base_flags.iter().map(|s| (*s).to_owned()).collect();
+        expected_clean_default.push(String::from("HEAD~1"));
+        expected_clean_default.push(String::from("HEAD"));
+        assert_eq!(
+            select_mutants_diff_args(false, None),
+            expected_clean_default
+        );
+    }
+
+    #[test]
+    fn parse_cargo_test_counts_sums_suites_and_rejects_zero_tests() {
+        let ok_out = "\
+running 4 tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 6 tests
+test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s
+";
+        let summary = parse_cargo_test_counts(ok_out);
+        assert_eq!(
+            summary,
+            TestSummary {
+                suites: 3,
+                passed: 9,
+                failed: 0,
+                ignored: 1,
+            }
+        );
+        assert!(summary.is_green());
+
+        let zero_out =
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n";
+        let zero_summary = parse_cargo_test_counts(zero_out);
+        assert!(!zero_summary.is_green());
+
+        let failed_out =
+            "test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;\n";
+        let failed_summary = parse_cargo_test_counts(failed_out);
+        assert!(!failed_summary.is_green());
+        assert_eq!(failed_summary.failed, 1);
+
+        assert!(!parse_cargo_test_counts("no suites ran").is_green());
+        assert!(
+            !(TestSummary {
+                suites: 0,
+                passed: 1,
+                failed: 0,
+                ignored: 0,
+            })
+            .is_green()
+        );
+    }
+}

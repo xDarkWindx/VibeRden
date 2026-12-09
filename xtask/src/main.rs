@@ -1,0 +1,456 @@
+#![forbid(unsafe_code)]
+
+//! Single green-check entrypoint (`cargo xtask check`) for VibeRden.
+//!
+//! Enforces `PRINCIPLES.md` and `docs/tools.md` §1: exits non-zero on any failure,
+//! rejects zero-test runs, enforces `-F unsafe_code` and target-aware dependency isolation
+//! on Layer 1 pure crates, cross-checks Windows and Android targets, and blocks forbidden
+//! tracked files in git.
+
+mod rules;
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, ExitCode, Stdio};
+
+use rules::{
+    CheckOptions, CliCommand, CrateLayer, CrateManifestInfo, TestSummary, check_tracked_paths_nul,
+    find_forbidden_pure_deps, find_untracked_rust_or_workspace_files, parse_args,
+    parse_cargo_test_counts, parse_crate_manifest, parse_workspace_members,
+    select_mutants_diff_args, usage,
+};
+
+const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
+const ANDROID_TARGET: &str = "aarch64-linux-android";
+
+struct WorkspaceMember {
+    rel_path: String,
+    manifest: CrateManifestInfo,
+}
+
+#[expect(
+    clippy::print_stdout,
+    reason = "xtask CLI prints structured status output to stdout"
+)]
+fn out_line(msg: &str) {
+    println!("{msg}");
+}
+
+#[expect(
+    clippy::print_stderr,
+    reason = "xtask CLI prints diagnostics and failure reasons to stderr"
+)]
+fn err_line(msg: &str) {
+    eprintln!("{msg}");
+}
+
+fn workspace_root() -> Result<PathBuf, String> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| String::from("failed to resolve workspace root from xtask manifest dir"))
+}
+
+fn cargo_bin() -> String {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "xtask invokes the exact Cargo binary driving `cargo xtask`"
+    )]
+    {
+        env::var("CARGO").unwrap_or_else(|_| String::from("cargo"))
+    }
+}
+
+fn run_status(program: &str, args: &[&str], cwd: &Path) -> Result<(), String> {
+    let status = ProcessCommand::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .status()
+        .map_err(|err| format!("failed to launch `{program} {}`: {err}", args.join(" ")))?;
+
+    if !status.success() {
+        return Err(format!(
+            "`{program} {}` failed with status {status}",
+            args.join(" ")
+        ));
+    }
+    Ok(())
+}
+
+fn run_capture(program: &str, args: &[&str], cwd: &Path) -> Result<(bool, String, String), String> {
+    let output = ProcessCommand::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|err| format!("failed to launch `{program} {}`: {err}", args.join(" ")))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    Ok((output.status.success(), stdout, stderr))
+}
+
+fn load_workspace_members(root: &Path) -> Result<Vec<WorkspaceMember>, String> {
+    let root_manifest_path = root.join("Cargo.toml");
+    let root_toml = fs::read_to_string(&root_manifest_path)
+        .map_err(|err| format!("failed to read {}: {err}", root_manifest_path.display()))?;
+    let member_paths = parse_workspace_members(&root_toml)?;
+
+    let mut members = Vec::with_capacity(member_paths.len());
+    for rel_path in member_paths {
+        let path = root.join(&rel_path).join("Cargo.toml");
+        let content = fs::read_to_string(&path)
+            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+        let manifest =
+            parse_crate_manifest(&content).map_err(|err| format!("{}: {err}", path.display()))?;
+        if !manifest.inherits_workspace_lints {
+            return Err(format!(
+                "{}: crate `{}` must inherit `[lints] workspace = true`",
+                path.display(),
+                manifest.name
+            ));
+        }
+        members.push(WorkspaceMember { rel_path, manifest });
+    }
+
+    Ok(members)
+}
+
+fn check_pure_crate_deps(
+    root: &Path,
+    cargo: &str,
+    pure_crates: &[&str],
+    non_pure_crates: &[&str],
+    targets: &[Option<&str>],
+) -> Result<(), String> {
+    for pkg in pure_crates {
+        for target in targets {
+            let mut args = vec![
+                "tree",
+                "--locked",
+                "--edges",
+                "normal,build",
+                "--prefix",
+                "none",
+            ];
+            if let Some(triple) = target {
+                args.push("--target");
+                args.push(triple);
+            }
+            args.push("-p");
+            args.push(pkg);
+
+            let (ok, stdout, stderr) = run_capture(cargo, &args, root)?;
+            if !ok {
+                return Err(format!("`cargo {}` failed:\n{stderr}", args.join(" ")));
+            }
+            let offenders = find_forbidden_pure_deps(&stdout, non_pure_crates);
+            if !offenders.is_empty() {
+                let target_label = target.unwrap_or("host");
+                return Err(format!(
+                    "Layer 1 pure crate `{pkg}` (target={target_label}) has forbidden dependencies \
+                     (C/C++ build deps or non-pure workspace crates): {}",
+                    offenders.join(", ")
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_tracked_git_files(root: &Path) -> Result<usize, String> {
+    let (ok, stdout, stderr) = run_capture("git", &["ls-files", "-z"], root)?;
+    if !ok {
+        return Err(format!("`git ls-files -z` failed:\n{stderr}"));
+    }
+    let (count, violations) = check_tracked_paths_nul(&stdout);
+    if !violations.is_empty() {
+        return Err(format!(
+            "forbidden runtime/commercial files tracked in git:\n  {}",
+            violations.join("\n  ")
+        ));
+    }
+    Ok(count)
+}
+
+fn run_clippy_guards(
+    root: &Path,
+    cargo: &str,
+    pure_crates: &[&str],
+    non_pure_crates: &[&str],
+) -> Result<(), String> {
+    if !non_pure_crates.is_empty() {
+        let mut non_pure_args = vec!["clippy", "--all-targets"];
+        for pkg in non_pure_crates {
+            non_pure_args.push("-p");
+            non_pure_args.push(pkg);
+        }
+        non_pure_args.extend(["--", "-D", "warnings"]);
+        run_status(cargo, &non_pure_args, root)?;
+    }
+
+    let mut pure_args = vec!["clippy", "--all-targets"];
+    for pkg in pure_crates {
+        pure_args.push("-p");
+        pure_args.push(pkg);
+    }
+    pure_args.extend(["--", "-D", "warnings", "-F", "unsafe_code"]);
+    run_status(cargo, &pure_args, root)
+}
+
+fn run_tests_with_count_guard(root: &Path, cargo: &str) -> Result<TestSummary, String> {
+    let (ok, stdout, stderr) = run_capture(cargo, &["test", "--workspace", "--color=never"], root)?;
+    if !stdout.is_empty() {
+        out_line(stdout.trim_end());
+    }
+    if !stderr.is_empty() {
+        err_line(stderr.trim_end());
+    }
+    if !ok {
+        return Err(String::from("`cargo test --workspace` exited with failure"));
+    }
+
+    let summary = parse_cargo_test_counts(&stdout);
+    if !summary.is_green() {
+        return Err(format!(
+            "test count guard failed: suites={}, passed={}, failed={} (zero tests is not green)",
+            summary.suites, summary.passed, summary.failed
+        ));
+    }
+    Ok(summary)
+}
+
+fn run_cross_check(
+    root: &Path,
+    cargo: &str,
+    target: &str,
+    pure_crates: &[&str],
+) -> Result<(), String> {
+    let mut args = vec!["check", "--tests", "--target", target];
+    for pkg in pure_crates {
+        args.push("-p");
+        args.push(pkg);
+    }
+    run_status(cargo, &args, root)
+}
+
+fn emit_bridge_status(has_dynarmic: bool) {
+    let note = if cfg!(target_os = "windows") {
+        if has_dynarmic {
+            "bridge: native Windows build checked in workspace"
+        } else {
+            "bridge: viberden-cpu-dynarmic not yet present"
+        }
+    } else if has_dynarmic {
+        "bridge: windows not checked here (C++ dynarmic bridge requires native Windows build)"
+    } else {
+        "bridge: windows not checked here (viberden-cpu-dynarmic not yet present)"
+    };
+    out_line(note);
+}
+
+fn run_mutants_check(
+    root: &Path,
+    cargo: &str,
+    base_ref: Option<&str>,
+    workspace_members: &[&str],
+) -> Result<(), String> {
+    let (has_mutants, _, _) = run_capture(cargo, &["mutants", "--version"], root)?;
+    if !has_mutants {
+        return Err(String::from(
+            "`cargo-mutants` is not installed (install with `cargo install --locked cargo-mutants`)",
+        ));
+    }
+
+    let (status_ok, status_out, status_err) = run_capture(
+        "git",
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        root,
+    )?;
+    if !status_ok {
+        return Err(format!(
+            "`git status --porcelain=v1 -z --untracked-files=all` failed:\n{status_err}"
+        ));
+    }
+
+    let untracked = find_untracked_rust_or_workspace_files(&status_out, workspace_members);
+    if !untracked.is_empty() {
+        return Err(format!(
+            "--mutants refuses to run with untracked Rust/workspace files (git diff would omit them); \
+             run `git add` or commit first:\n  {}",
+            untracked.join("\n  ")
+        ));
+    }
+
+    let is_dirty = !status_out.is_empty();
+    let diff_args_owned = select_mutants_diff_args(is_dirty, base_ref);
+    let diff_args: Vec<&str> = diff_args_owned.iter().map(String::as_str).collect();
+    let (diff_ok, diff_text, diff_err) = run_capture("git", &diff_args, root)?;
+    if !diff_ok {
+        return Err(format!("`git {}` failed:\n{diff_err}", diff_args.join(" ")));
+    }
+    if diff_text.trim().is_empty() {
+        return Err(String::from(
+            "--mutants found an empty git diff (zero mutants matched does not pass)",
+        ));
+    }
+
+    let diff_file = root.join("target").join("xtask-mutants.diff");
+    if let Some(parent) = diff_file.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
+    fs::write(&diff_file, diff_text)
+        .map_err(|err| format!("failed to write {}: {err}", diff_file.display()))?;
+
+    let diff_path = diff_file.to_string_lossy().into_owned();
+    let (list_ok, list_out, list_err) =
+        run_capture(cargo, &["mutants", "--list", "--in-diff", &diff_path], root)?;
+    if !list_ok {
+        return Err(format!("`cargo mutants --list` failed:\n{list_err}"));
+    }
+    let mutant_count = list_out.lines().filter(|l| !l.trim().is_empty()).count();
+    if mutant_count == 0 {
+        return Err(String::from(
+            "cargo-mutants generated 0 mutants for the diff (unmatched mutant check fails)",
+        ));
+    }
+    out_line(&format!(
+        "mutants: running {mutant_count} generated mutant(s)"
+    ));
+
+    run_status(
+        cargo,
+        &["mutants", "--no-shuffle", "--in-diff", &diff_path],
+        root,
+    )
+}
+
+fn run_check(opts: &CheckOptions) -> Result<(), String> {
+    let root = workspace_root()?;
+    let cargo = cargo_bin();
+
+    out_line(&viberden_build_info::CURRENT.format_header_line());
+
+    let members = load_workspace_members(&root)?;
+    let member_paths: Vec<&str> = members.iter().map(|m| m.rel_path.as_str()).collect();
+    let pure_crates: Vec<&str> = members
+        .iter()
+        .filter(|m| m.manifest.layer == CrateLayer::Pure)
+        .map(|m| m.manifest.name.as_str())
+        .collect();
+    let non_pure_crates: Vec<&str> = members
+        .iter()
+        .filter(|m| m.manifest.layer != CrateLayer::Pure)
+        .map(|m| m.manifest.name.as_str())
+        .collect();
+    if pure_crates.is_empty() {
+        return Err(String::from(
+            "no Layer 1 `layer = \"pure\"` crates found in workspace",
+        ));
+    }
+
+    let has_dynarmic = members
+        .iter()
+        .any(|m| m.manifest.name == "viberden-cpu-dynarmic");
+    let has_policy = members.iter().any(|m| m.manifest.name == "viberden-policy");
+    let has_shader = members.iter().any(|m| m.manifest.name == "viberden-shader");
+    let has_cli = members.iter().any(|m| m.manifest.name == "viberden-cli");
+
+    let dep_targets: Vec<Option<&str>> = if opts.windows_only {
+        vec![Some(WINDOWS_TARGET)]
+    } else {
+        vec![None, Some(WINDOWS_TARGET), Some(ANDROID_TARGET)]
+    };
+
+    out_line(&format!(
+        "[1/5] hygiene: checking {} workspace crate(s) ({} pure)...",
+        members.len(),
+        pure_crates.len()
+    ));
+    check_pure_crate_deps(&root, &cargo, &pure_crates, &non_pure_crates, &dep_targets)?;
+    let tracked_count = check_tracked_git_files(&root)?;
+    out_line(&format!(
+        "      hygiene ok: {tracked_count} tracked git files clean, {} pure crate(s) isolated on {} target graph(s)",
+        pure_crates.len(),
+        dep_targets.len()
+    ));
+
+    if opts.windows_only {
+        out_line("[windows-only] running x86_64-pc-windows-msvc check on pure crates...");
+        run_cross_check(&root, &cargo, WINDOWS_TARGET, &pure_crates)?;
+        emit_bridge_status(has_dynarmic);
+        out_line("GREEN (windows-only)");
+        return Ok(());
+    }
+
+    out_line("[2/5] fmt: checking rustfmt...");
+    run_status(&cargo, &["fmt", "--all", "--", "--check"], &root)?;
+
+    out_line("[3/5] clippy: checking workspace (-D warnings) and pure crates (-F unsafe_code)...");
+    run_clippy_guards(&root, &cargo, &pure_crates, &non_pure_crates)?;
+
+    out_line("[4/5] test: running workspace tests...");
+    let summary = run_tests_with_count_guard(&root, &cargo)?;
+    out_line(&format!(
+        "      tests ok: {} passed, {} failed, {} ignored across {} test suite(s)",
+        summary.passed, summary.failed, summary.ignored, summary.suites
+    ));
+
+    out_line("[5/5] cross-check: validating pure crates (lib + tests) for Windows and Android...");
+    run_cross_check(&root, &cargo, WINDOWS_TARGET, &pure_crates)?;
+    run_cross_check(&root, &cargo, ANDROID_TARGET, &pure_crates)?;
+    out_line(&format!(
+        "      cross-check ok: {} pure crate(s) checked for {WINDOWS_TARGET} and {ANDROID_TARGET}",
+        pure_crates.len()
+    ));
+
+    emit_bridge_status(has_dynarmic);
+    if !has_policy {
+        out_line("policy: viberden-policy not yet present (experimental key expiry check pending)");
+    }
+    if !has_shader {
+        out_line("shader: viberden-shader not yet present (spirv-val stage pending)");
+    }
+    if !has_cli {
+        out_line("replay: viberden-cli not yet present (headless .vrtrace replay pending)");
+    }
+    out_line("doc-hashes: reference commit hash audit pending (tools.md §1 item 6)");
+
+    if opts.mutants {
+        out_line("[extra] mutants: running cargo-mutants on diff...");
+        run_mutants_check(&root, &cargo, opts.mutants_base.as_deref(), &member_paths)?;
+    }
+
+    out_line(&format!(
+        "GREEN: {} test(s) passed across {} suite(s), {} pure crate(s) cross-checked",
+        summary.passed,
+        summary.suites,
+        pure_crates.len()
+    ));
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match parse_args(&args) {
+        Ok(CliCommand::Help) => {
+            out_line(usage());
+            ExitCode::SUCCESS
+        }
+        Ok(CliCommand::Check(opts)) => match run_check(&opts) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                err_line(&format!("xtask check FAILED: {err}"));
+                ExitCode::FAILURE
+            }
+        },
+        Err(err) => {
+            err_line(&format!("xtask argument error: {err}"));
+            ExitCode::FAILURE
+        }
+    }
+}

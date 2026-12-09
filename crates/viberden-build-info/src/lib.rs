@@ -20,8 +20,12 @@ pub struct BuildIdentity {
     pub profile: &'static str,
     /// Cargo `OPT_LEVEL` (`"0"`, `"2"`, `"3"`, etc.).
     pub opt_level: &'static str,
+    /// Whether `cfg(debug_assertions)` was enabled for the target build.
+    pub debug_assertions: bool,
     /// Target triple (`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, etc.).
     pub target: &'static str,
+    /// Decoded `CARGO_ENCODED_RUSTFLAGS` (space-separated; empty when unset).
+    pub rustflags: &'static str,
 }
 
 /// Identity of the currently running build.
@@ -31,7 +35,9 @@ pub const CURRENT: BuildIdentity = BuildIdentity {
     rustc_version: RUSTC_VERSION,
     profile: PROFILE,
     opt_level: OPT_LEVEL,
+    debug_assertions: DEBUG_ASSERTIONS,
     target: TARGET,
+    rustflags: RUSTFLAGS,
 };
 
 impl BuildIdentity {
@@ -45,11 +51,14 @@ impl BuildIdentity {
         }
     }
 
-    /// Returns `true` only when the build is clean, comes from a known commit, and uses `release`.
+    /// Returns `true` only when the build is clean, comes from a known commit and compiler,
+    /// uses `release`, and has `debug_assertions` disabled.
     #[must_use]
     pub const fn is_benchmark_clean(&self) -> bool {
         !self.git_dirty
+            && !self.debug_assertions
             && !matches!(self.git_sha.as_bytes(), b"" | b"unknown")
+            && !matches!(self.rustc_version.as_bytes(), b"" | b"unknown")
             && matches!(self.profile.as_bytes(), b"release")
     }
 
@@ -57,12 +66,14 @@ impl BuildIdentity {
     #[must_use]
     pub fn format_header_line(&self) -> String {
         format!(
-            "VibeRden build={} profile={} opt={} target={} rustc=\"{}\" benchmark_clean={}",
+            "VibeRden build={} profile={} opt={} debug_assertions={} target={} rustc=\"{}\" rustflags=\"{}\" benchmark_clean={}",
             self.version_tag(),
             self.profile,
             self.opt_level,
+            self.debug_assertions,
             self.target,
             self.rustc_version,
+            self.rustflags,
             self.is_benchmark_clean(),
         )
     }
@@ -73,13 +84,16 @@ mod tests {
     use super::{BuildIdentity, CURRENT};
 
     fn sample(git_sha: &'static str, git_dirty: bool, profile: &'static str) -> BuildIdentity {
+        let is_release = profile == "release";
         BuildIdentity {
             git_sha,
             git_dirty,
             rustc_version: "rustc 1.100.0 (test)",
             profile,
-            opt_level: if profile == "release" { "3" } else { "0" },
+            opt_level: if is_release { "3" } else { "0" },
+            debug_assertions: !is_release,
             target: "x86_64-pc-windows-msvc",
+            rustflags: "",
         }
     }
 
@@ -92,39 +106,84 @@ mod tests {
     }
 
     #[test]
-    fn benchmark_clean_requires_clean_known_release_build() {
+    fn benchmark_clean_requires_clean_known_release_build_without_debug_assertions() {
         assert!(sample("abcdef123456", false, "release").is_benchmark_clean());
         assert!(!sample("abcdef123456", true, "release").is_benchmark_clean());
         assert!(!sample("abcdef123456", false, "debug").is_benchmark_clean());
         assert!(!sample("abcdef123456", true, "debug").is_benchmark_clean());
         assert!(!sample("unknown", false, "release").is_benchmark_clean());
         assert!(!sample("", false, "release").is_benchmark_clean());
+
+        let mut release_with_asserts = sample("abcdef123456", false, "release");
+        release_with_asserts.debug_assertions = true;
+        assert!(!release_with_asserts.is_benchmark_clean());
+
+        let mut unknown_rustc = sample("abcdef123456", false, "release");
+        unknown_rustc.rustc_version = "unknown";
+        assert!(!unknown_rustc.is_benchmark_clean());
+
+        let mut empty_rustc = sample("abcdef123456", false, "release");
+        empty_rustc.rustc_version = "";
+        assert!(!empty_rustc.is_benchmark_clean());
     }
 
     #[test]
-    fn header_line_formats_all_fixed_fields() {
+    fn header_line_formats_all_fixed_fields_including_flags_and_assertions() {
         let dirty_id = sample("123456789abc", true, "release");
         assert_eq!(
             dirty_id.format_header_line(),
-            "VibeRden build=123456789abc-dirty profile=release opt=3 \
-             target=x86_64-pc-windows-msvc rustc=\"rustc 1.100.0 (test)\" benchmark_clean=false"
+            "VibeRden build=123456789abc-dirty profile=release opt=3 debug_assertions=false \
+             target=x86_64-pc-windows-msvc rustc=\"rustc 1.100.0 (test)\" rustflags=\"\" \
+             benchmark_clean=false"
         );
 
         let clean_id = sample("123456789abc", false, "release");
         assert_eq!(
             clean_id.format_header_line(),
-            "VibeRden build=123456789abc profile=release opt=3 \
-             target=x86_64-pc-windows-msvc rustc=\"rustc 1.100.0 (test)\" benchmark_clean=true"
+            "VibeRden build=123456789abc profile=release opt=3 debug_assertions=false \
+             target=x86_64-pc-windows-msvc rustc=\"rustc 1.100.0 (test)\" rustflags=\"\" \
+             benchmark_clean=true"
+        );
+
+        let mut with_flags = clean_id;
+        with_flags.rustflags = "-C target-cpu=native -C lto=fat";
+        assert_ne!(
+            with_flags.format_header_line(),
+            clean_id.format_header_line()
+        );
+        assert!(
+            with_flags
+                .format_header_line()
+                .contains("rustflags=\"-C target-cpu=native -C lto=fat\"")
+        );
+
+        let mut with_debug_asserts = clean_id;
+        with_debug_asserts.debug_assertions = true;
+        assert_ne!(
+            with_debug_asserts.format_header_line(),
+            clean_id.format_header_line()
+        );
+        assert!(
+            with_debug_asserts
+                .format_header_line()
+                .contains("debug_assertions=true")
         );
     }
 
     #[test]
     fn current_build_identity_populates_real_metadata() {
-        assert_ne!(CURRENT.git_sha, "");
-        assert_ne!(CURRENT.git_sha, "unknown");
-        assert!(CURRENT.rustc_version.starts_with("rustc "));
-        assert_ne!(CURRENT.profile, "");
-        assert_ne!(CURRENT.opt_level, "");
-        assert_ne!(CURRENT.target, "");
+        let current = std::hint::black_box(CURRENT);
+        assert_ne!(current.git_sha, "");
+        if current.git_sha == "unknown" {
+            // Outside a git checkout (e.g. source tarball or cargo-mutants copy),
+            // build.rs must fail safe and mark the build dirty.
+            assert!(current.git_dirty);
+            assert!(!current.is_benchmark_clean());
+        }
+        assert!(current.rustc_version.starts_with("rustc "));
+        assert_ne!(current.profile, "");
+        assert_ne!(current.opt_level, "");
+        assert_eq!(current.debug_assertions, cfg!(debug_assertions));
+        assert_ne!(current.target, "");
     }
 }

@@ -13,6 +13,22 @@ fn cargo_env(key: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| String::from("unknown"))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Cargo exposes compiler flags and cfg predicates to build scripts via env vars"
+)]
+fn cargo_env_opt(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Cargo sets CARGO_CFG_DEBUG_ASSERTIONS iff debug_assertions is enabled for the target"
+)]
+fn cargo_env_present(key: &str) -> bool {
+    std::env::var_os(key).is_some()
+}
+
 fn run_capture(program: &str, args: &[&str], cwd: Option<&PathBuf>) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
@@ -47,9 +63,13 @@ fn main() {
     .filter(|s| !s.is_empty())
     .unwrap_or_else(|| String::from("unknown"));
 
-    // Fail-safe: if git status cannot run, mark dirty so the build is never treated as benchmark-clean.
-    let git_dirty = run_capture("git", &["status", "--porcelain"], workspace_root.as_ref())
-        .is_none_or(|out| !out.is_empty());
+    // Fail-safe: force --untracked-files=normal against user git config, and mark dirty if git fails.
+    let git_dirty = run_capture(
+        "git",
+        &["status", "--porcelain", "--untracked-files=normal"],
+        workspace_root.as_ref(),
+    )
+    .is_none_or(|out| !out.is_empty());
 
     let rustc_bin = cargo_env("RUSTC");
     let rustc_version = run_capture(&rustc_bin, &["--version"], None)
@@ -59,6 +79,13 @@ fn main() {
     let profile = cargo_env("PROFILE");
     let opt_level = cargo_env("OPT_LEVEL");
     let target = cargo_env("TARGET");
+    let debug_assertions = cargo_env_present("CARGO_CFG_DEBUG_ASSERTIONS");
+    let rustflags = cargo_env_opt("CARGO_ENCODED_RUSTFLAGS").map_or_default(|raw| {
+        raw.split('\x1f')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
 
     let mut generated = String::new();
     let _ = writeln!(generated, "const GIT_SHA: &str = {git_sha:?};");
@@ -66,7 +93,12 @@ fn main() {
     let _ = writeln!(generated, "const RUSTC_VERSION: &str = {rustc_version:?};");
     let _ = writeln!(generated, "const PROFILE: &str = {profile:?};");
     let _ = writeln!(generated, "const OPT_LEVEL: &str = {opt_level:?};");
+    let _ = writeln!(
+        generated,
+        "const DEBUG_ASSERTIONS: bool = {debug_assertions};"
+    );
     let _ = writeln!(generated, "const TARGET: &str = {target:?};");
+    let _ = writeln!(generated, "const RUSTFLAGS: &str = {rustflags:?};");
 
     let out_dir = PathBuf::from(cargo_env("OUT_DIR"));
     let dest = out_dir.join("generated_build_info.rs");

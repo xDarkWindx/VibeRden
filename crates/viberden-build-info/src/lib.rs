@@ -24,6 +24,8 @@ pub struct BuildIdentity {
     pub debug_assertions: bool,
     /// Target triple (`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, etc.).
     pub target: &'static str,
+    /// Comma-separated compile-time `CARGO_CFG_TARGET_FEATURE` ISA features.
+    pub target_features: &'static str,
     /// Decoded `CARGO_ENCODED_RUSTFLAGS` (space-separated; empty when unset).
     pub rustflags: &'static str,
 }
@@ -37,6 +39,7 @@ pub const CURRENT: BuildIdentity = BuildIdentity {
     opt_level: OPT_LEVEL,
     debug_assertions: DEBUG_ASSERTIONS,
     target: TARGET,
+    target_features: TARGET_FEATURES,
     rustflags: RUSTFLAGS,
 };
 
@@ -66,12 +69,13 @@ impl BuildIdentity {
     #[must_use]
     pub fn format_header_line(&self) -> String {
         format!(
-            "VibeRden build={} profile={} opt={} debug_assertions={} target={} rustc=\"{}\" rustflags=\"{}\" benchmark_clean={}",
+            "VibeRden build={} profile={} opt={} debug_assertions={} target={} target_features=\"{}\" rustc=\"{}\" rustflags=\"{}\" benchmark_clean={}",
             self.version_tag(),
             self.profile,
             self.opt_level,
             self.debug_assertions,
             self.target,
+            self.target_features,
             self.rustc_version,
             self.rustflags,
             self.is_benchmark_clean(),
@@ -93,6 +97,7 @@ mod tests {
             opt_level: if is_release { "3" } else { "0" },
             debug_assertions: !is_release,
             target: "x86_64-pc-windows-msvc",
+            target_features: "fxsr,sse,sse2",
             rustflags: "",
         }
     }
@@ -133,16 +138,16 @@ mod tests {
         assert_eq!(
             dirty_id.format_header_line(),
             "VibeRden build=123456789abc-dirty profile=release opt=3 debug_assertions=false \
-             target=x86_64-pc-windows-msvc rustc=\"rustc 1.100.0 (test)\" rustflags=\"\" \
-             benchmark_clean=false"
+             target=x86_64-pc-windows-msvc target_features=\"fxsr,sse,sse2\" \
+             rustc=\"rustc 1.100.0 (test)\" rustflags=\"\" benchmark_clean=false"
         );
 
         let clean_id = sample("123456789abc", false, "release");
         assert_eq!(
             clean_id.format_header_line(),
             "VibeRden build=123456789abc profile=release opt=3 debug_assertions=false \
-             target=x86_64-pc-windows-msvc rustc=\"rustc 1.100.0 (test)\" rustflags=\"\" \
-             benchmark_clean=true"
+             target=x86_64-pc-windows-msvc target_features=\"fxsr,sse,sse2\" \
+             rustc=\"rustc 1.100.0 (test)\" rustflags=\"\" benchmark_clean=true"
         );
 
         let mut with_flags = clean_id;
@@ -155,6 +160,15 @@ mod tests {
             with_flags
                 .format_header_line()
                 .contains("rustflags=\"-C target-cpu=native -C lto=fat\"")
+        );
+
+        let mut with_isa = clean_id;
+        with_isa.target_features = "avx2,fma,fxsr,sse,sse2";
+        assert_ne!(with_isa.format_header_line(), clean_id.format_header_line());
+        assert!(
+            with_isa
+                .format_header_line()
+                .contains("target_features=\"avx2,fma,fxsr,sse,sse2\"")
         );
 
         let mut with_debug_asserts = clean_id;
@@ -185,5 +199,7 @@ mod tests {
         assert_ne!(current.opt_level, "");
         assert_eq!(current.debug_assertions, cfg!(debug_assertions));
         assert_ne!(current.target, "");
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        assert_ne!(current.target_features, "");
     }
 }

@@ -79,6 +79,7 @@ fn main() {
     let profile = cargo_env("PROFILE");
     let opt_level = cargo_env("OPT_LEVEL");
     let target = cargo_env("TARGET");
+    let target_features = cargo_env_opt("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
     let debug_assertions = cargo_env_present("CARGO_CFG_DEBUG_ASSERTIONS");
     let rustflags = cargo_env_opt("CARGO_ENCODED_RUSTFLAGS").map_or_default(|raw| {
         raw.split('\x1f')
@@ -98,6 +99,10 @@ fn main() {
         "const DEBUG_ASSERTIONS: bool = {debug_assertions};"
     );
     let _ = writeln!(generated, "const TARGET: &str = {target:?};");
+    let _ = writeln!(
+        generated,
+        "const TARGET_FEATURES: &str = {target_features:?};"
+    );
     let _ = writeln!(generated, "const RUSTFLAGS: &str = {rustflags:?};");
 
     let out_dir = PathBuf::from(cargo_env("OUT_DIR"));

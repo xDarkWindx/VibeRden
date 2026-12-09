@@ -803,8 +803,12 @@ de 4 s por rodada, que pode ser outro trecho dela: vale a razão entre linhas, n
 tabela por quadro). Máquina: Ryzen 7 5700X + RTX 5060 Ti (610.88), perfil `medio`,
 `render_thread=on`. **Ressalva:** build `da30d06` *with local changes* — hash do cabeçalho do log,
 que não resolve no `dev` remoto, com árvore suja recompilada entre rodadas. Dimensiona classes de
-custo, não compara braços. N = 1 por jogo nas tabelas; nas repetições do dia, Ocarina 52,8–55,7 FPS
-com um ponto em 40,7 e FE 53,2–53,5 com um em 38,9. Nada aqui foi medido no `VibeRden`.
+custo, não compara braços nem antecipa otimizações na Fase 0. N = 1 por jogo nas tabelas; nas
+repetições do dia, Ocarina 52,8–55,7 FPS com um ponto em 40,7 e FE 53,2–53,5 com um em 38,9.
+*Grau:* os números desta seção e as citações a `Longshot/...` (`80945b4`) são relato de revisão
+externa (repositório `Longshot` e branch `logs` não montados neste ambiente; os fatos de
+`Vibeden/src/` e `Vibeden/docs/reference/host-*` foram reconferidos localmente). Nada aqui foi
+medido no `VibeRden`.
 
 | Por quadro (ms de trabalho da thread mais ocupada do grupo) | Ocarina | FE | Bananza |
 | --- | --- | --- | --- |
@@ -895,6 +899,94 @@ escrita pela GPU 99). As duas contas não fecham; fica a faixa.
   chegando a 229–255. Bloco de arena por lote em vez de pacote por draw.
 - **Espera na compilação do JIT:** a trava de compilação soma 10,2 s (Ocarina) e 3,2 s (Bananza)
   de espera na sessão. Cache persistente de tradução fica aberto (§12).
+
+### 8.6 Costuras de Qualidade de Vida (Compilação em Background, Upscaling Temporal e Frame Generation)
+
+Estes recursos **não são implementados na Fase 0/1** (`PRINCIPLES.md`: abrir o jogo em `exact`
+primeiro), mas suas **costuras estruturais baratas** ficam reservadas desde cedo para entrarem na
+Fase 2/3 sem cirurgia no núcleo nem `if` por jogo:
+
+#### 8.6.1 Compilação de shaders/pipelines em background sem perder desempenho (todos os jogos)
+Referência verificada em `xFritchx/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp:1924-2050`,
+`vk_precompiled_kept.h` e `nx2_precompile.h`:
+- **O que funciona em 100% dos jogos (sem depender de receita externa):**
+  1. **Isolamento de CPU e prioridade (`QuietPrebuild`):** workers de compilação em background
+     nascem pelo ponto único de threads (§5.3) em **prioridade `idle`**, afinidade **fora dos
+     núcleos das threads quentes da GPU/CPU** (E-cores em CPUs híbridas; fora do CCX quente), com
+     concorrência limitada (~1/4 dos núcleos, 1–6 threads) e teto de pipelines pré-construídos
+     proporcional à RAM livre (evita competição de CPU/L3 que derrubou o Ocarina de 60 → 49 FPS no
+     `xFritchx`).
+  2. **Ordem obrigatória: Compute primeiro, depois gráficos mais recentes (LRU).** Um draw gráfico
+     pode ser pulado enquanto compila no modo assíncrono, mas **um dispatch compute nunca pode ser
+     pulado** (ele produz dados para draws seguintes e trava o quadro por segundos se esperar em
+     runtime).
+  3. **Cache em disco com índice compacto em RAM + leitura posicional + `PageCacheWarmer`:** o
+     cache persistente guarda `(PipelineKey, ShaderEnvFacts, SPIR-V/Info comprimidos)` e mantém em
+     RAM apenas o índice ordenado por chave, lendo blobs por offset sob demanda; uma thread em
+     prioridade de CPU e I/O `idle` aquece o cache de páginas do OS apenas enquanto couber com folga
+     na RAM física livre.
+  4. **Política `async_pipeline_compile=off|graphics`** (`exact` = `off`): em `graphics`, draws
+     gráficos cujo pipeline ainda compila em background são pulados com contador (nunca compute).
+  5. **Pré-tradução estática + `VK_EXT_graphics_pipeline_library` (GPL, pós-trace):** em qualquer
+     jogo, o `viberden-shader` pode extrair e traduzir os shaders do título para SPIR-V em
+     background (`idle`) e, com GPL disponível no driver, pré-compilar os estágios de shader antes
+     do primeiro draw, reduzindo o custo do 1º encontro à linkagem final.
+- **Pré-compilação antes da 1ª execução (receita aberta `.vrrecipe`, opcional):** no `xFritchx` o
+  precompile antecipado existe só para o Ocarina porque depende de uma receita de render states +
+  fatos de ambiente gravados em jogo (`*.nx2recipe`, que lá tem licença proprietária e **nunca** é
+  copiada nem reutilizada). Como no `VibeRden` o formato de cache já separa `(PipelineKey,
+  ShaderEnvFacts)` do bytecode da ROM, qualquer jogo poderá gerar/montar localmente sua própria
+  receita aberta `.vrrecipe` (zero código do jogo na receita) usando o mesmo formato agnóstico.
+
+#### 8.6.2 Upscaling Temporal (NVIDIA DLSS, AMD FSR 3.1 e FSR 4.0) e Espacial
+Referências verificadas em `xFritchx/src/video_core/{dlss_contract.h,vulkan_common/streamline.h,renderer_vulkan/{vk_streamline_dlss.h,vk_fsr3_upscaler.h,vk_fsr4_upscaler.h}}`:
+- **Costura de dados no `RenderPacket` (`TemporalUpscaleInputs`):** carrega `Handle<Image>` para
+  `color`, `depth`, `motion_vectors`, `output` e opcionais `reactive_mask`/`exposure`, além de
+  `render_extent`, `upscale_extent`, `jitter`, `motion_vector_scale`, `depth_convention`,
+  `color_space` (HDR linear vs LDR tonemapped), `reset`, `frame_time_ms` e `camera` opcional
+  (`fov`, `near`, `far`, matrizes).
+- **Zero `if` por jogo:** a substituição do passe temporal nativo (ex.: cadeia compute DLSS de
+  jogos Switch 2) é dirigida por **descritor declarativo / perfil de dados** (assinaturas de
+  entrada/saída + convenção de depth/cor + bindings), nunca `if (program_id == ...)`. No modo
+  `exact`, executa sempre os shaders originais do jogo.
+- **Costura de runtime em `viberden-gpu-vk` (Camada 2, Windows):**
+  - Criação de `VkInstance` e `VkDevice` aceita extensões adicionais declaradas por módulos
+    opcionais carregados dinamicamente em runtime (`sl.interposer.dll` + `nvngx_dlss.dll` do PC do
+    usuário para NVIDIA DLSS via Streamline; AMD FidelityFX runtime do usuário para FSR 4.0 —
+    **zero binários proprietários no repositório**, apenas bindings ABI/headers MIT).
+  - Tabela de dispatch de swapchain (`vkCreateSwapchainKHR`, `vkAcquireNextImageKHR`,
+    `vkQueuePresentKHR`) expõe ponto de hook explícito (requisito do manual hooking do Streamline).
+  - **Política `upscaler=off|spatial_fsr1|fsr31|fsr4|dlss`** (`exact` = `off`): **fallback
+    automático apenas para o lado seguro**, contado e logado — `FSR 4.0` inclui probe de saída
+    preta/NaN (lição de `vk_fsr4_upscaler.h:89-93`) caindo para `FSR 3.1` (Vulkan compute puro,
+    roda em NVIDIA/AMD/Intel) e, em falha, para os shaders originais; `DLSS` indisponível/falhou
+    cai para `FSR 3.1` ou original.
+- **Upscaling espacial no `PresentTarget`** (Nearest / Bilinear / Lanczos / FSR 1): roda em 100%
+  dos jogos (Switch 1 e Switch 2), inclusive menus sem vetores de movimento.
+
+#### 8.6.3 Frame Generation (NVIDIA DLSS-G, AMD FSR 3.1 FG, Optical Flow / Present FG)
+Referências verificadas em `xLichx/src/video_core/{frame_gen_choice.h,vulkan_common/streamline_frame_gen.h,renderer_vulkan/present/frame_gen.h}`:
+- **Costura de ciclo de quadro em `PresentTarget` (§8.4):**
+  - Todo quadro do guest carrega um **`FrameId` monotônico** atravessando
+    `BeginFrame → EndFrame → BeforePresent → AfterPresent → ClosePresent` (garantindo fechamento
+    de token mesmo se o quadro for descartado, sem vazar estado no Streamline/Reflex).
+  - Cada `PresentPacket` sinaliza `has_temporal_inputs: bool`, `reset: bool`, `guest_rect`,
+    `swapchain_extent`, `swapchain_format` e `free_present_slots` (pausa interpolação
+    automaticamente em menus, cutscenes e telas de carga).
+  - **Negociação de swapchain e suspensão limpa:** backends com hook de swapchain (DLSS-G / FSR 3
+    FG) declaram formatos suportados (SDR e HDR10; recusam FP16 scRGB) e recebem `suspend()`
+    obrigatório antes de qualquer `resize_surface` ou `detach_surface` (§11.1, §15).
+- **Zero `if` por jogo:** diferente de `xLichx/frame_gen_choice.h:40` (que trava por
+  `OCARINA_PROGRAM_ID`), DLSS-G e FSR 3.1 FG habilitam-se puramente pela **presença efetiva dos
+  insumos no quadro** (`depth + motion_vectors + camera`); qualquer jogo sem esses insumos (Switch 1
+  ou títulos sem passe temporal detectado) pode usar o interpolador agnóstico no nível de `Present`
+  (**Optical Flow GPU** + pacer orientado a `free_present_slots`, preservando backpressure).
+- **Política e disciplina de medição (`PRINCIPLES.md`):**
+  - `frame_gen=off|optical_flow|fsr3_fg|dlss_g` (`exact` = `off`, desligado por padrão).
+  - `TelemetrySnapshot`, `viberden-control::status()` e o log reportam sempre **`real_fps`** e
+    **`shown_fps`** separados e marcam **`benchmark_valid = false`** sempre que Frame Generation
+    estiver ativo.
+  - `.vrtrace` grava exclusivamente entradas do guest e **nunca** quadros gerados.
 
 ---
 
@@ -1089,6 +1181,7 @@ contra traces reais. Antes do trace, fixe só o barato e difícil de retroajusta
 | Pontos de ligação do porte Android (§15): estado lógico em página do guest e proteção em página do host sondada, arena fastmem como capacidade, `TitleSource`/`HostFs`, `NativeWindowHandle` como enum, `DeviceCaps` como dado, cross-check `aarch64-linux-android` dos crates puros, `.vrtrace` independente do host | O porte em si: backend arm64 do `dynarmic` ou NCE, Adreno/Mali, frontend Kotlin, SAF |
 | Fronteira `viberden-control` + `PresentTarget` desacoplado de toolkit (§11) | Estratégia definitiva de composição do overlay de temas |
 | Carga medida como entrada (§8.5): µs por draw por estágio na âncora, livro-razão do quadro com `unattributed`, contagem por motivo, sem espera ativa por padrão, acquire sem dreno, duas classes de palavra de lista, estado `Volatile` reservado, fatos de plataforma num só lugar (§14.1) | Lastro de buffer (D5), `page_rewatch`, `fastmem_fault_site`, `producer_cpu_write`, `readback_eager`, pool de imagens, bloco de arena por lote, trava do kernel por balde de endereço e cache persistente de tradução do JIT |
+| Costuras de qualidade de vida (§8.6): workers `idle` fora dos cores quentes + compute-first + índice compacto em RAM; `TemporalUpscaleInputs` no `RenderPacket` sem `if` por jogo; extensões Vulkan extensíveis + hook de swapchain em `viberden-gpu-vk`; `FrameId` + `has_temporal_inputs` + `Suspend()` em `PresentTarget`; `real_fps` ≠ `shown_fps` + `benchmark_valid=false` com FrameGen | Implementação de `async_pipeline_compile`, receitas `.vrrecipe`, backends DLSS (Streamline), FSR 3.1, FSR 4.0 (FFX runtime), DLSS-G, FSR 3.1 FG e Optical Flow FG (Fase 2/3, após abrir os jogos em `exact`) |
 
 ---
 
@@ -1115,7 +1208,7 @@ regra de conduta de agente pertence a `AGENTS.md`. *Grau: os hashes foram confer
 | Ruído entre rodadas maior que o efeito: no pacote de 09/12, Ocarina 52,8–55,7 FPS com um ponto em 40,7 e cauda `>40 ms/min` em dois patamares (1–2 e 15–26), em árvore suja — não dá para separar ruído de mudança | Ruído é amostrado **durante** a rodada e ela sai marcada `noisy` (`Longshot/docs/dev/developing.md:241-247`). Efeito menor que o ruído entre rodadas mede-se por A/B alternado dentro da mesma rodada, descartando os quadros de transição (`Longshot/host/hos_ab.c:1-18`) — só para chave que pode mudar entre dois usos sem invalidar o que o outro lado construiu. |
 | "Passou" que pulou | Pulo não é verde (`Longshot/docs/dev/standards.md:90`): caso pulado falha o comando único, e o replay em lavapipe prova que rodou — dispositivo, validação ligada e contagem > 0 (`Longshot/tests/run_vulkan_fixtures.py:1-5`). |
 | Logs dentro do git (branch de 408 MiB) e regra de retenção que apagava a sessão em curso | Logs ficam fora do repositório, com retenção definida desde o primeiro dia. |
-| Tabelas mantidas à mão envelhecem (índice de código tocado 73 vezes, tabela de sites de estatística vermelha) | Tabela é gerada do código ou não existe — vale também para as ~60 citações de commit deste documento: um check confirma que cada hash resolve. |
+| Tabelas mantidas à mão envelhecem (índice de código tocado 73 vezes, tabela de sites de estatística vermelha) | Tabela é gerada do código ou não existe — vale também para as citações de commit deste documento nos repositórios conectados (`VibeRden`, `Vibeden`, `xLichx`, `xFritchx`): um check confirma que cada hash resolve (excluindo explicitamente builds locais sujos marcados como tal, ex. `da30d06`, e terceiros externos não montados). |
 
 ---
 
@@ -1159,11 +1252,11 @@ desde a Fase 0/1 (ver comandos em [`docs/tools.md`](tools.md)):
    (`Longshot/host/hos_svc.c:182-185`); a passagem de mutex é CAS, não store simples (`:214-216`);
    `QueryMemory` devolve o vão livre inteiro (`:376-381`); só página recém-mapeada lê zero
    (`Longshot/host/hos_mem.c:596-602`).
-7. **Guest sintético do próprio repositório:** NSO, NPDM e RomFS montados em Rust a partir de A64
-   escrito à mão, com o resultado esperado declarado
-   (`Longshot/builder/crates/synthetic-game/src/lib.rs:1-16`, que monta com clang). Aqui as
-   palavras A64 saem de um montador mínimo do próprio teste, sem toolchain C, para a nuvem rodar
-   loader + kernel + CPU sem ROM — é o "caso de regressão que roda sem o jogo".
+7. **Micro-fixtures sintéticos do próprio repositório (loader/kernel/CPU):** pequenos pacotes NSO,
+   NPDM e RomFS montados em Rust a partir de poucas instruções A64 codificadas em teste (sem
+   toolchain C), para rodar testes unitários de regressão de loader + kernel + CPU na nuvem sem ROM
+   (inspirado em `Longshot/builder/crates/synthetic-game/src/lib.rs:1-16`, mas estritamente como
+   micro-fixtures de teste — **sem** virar um "jogo sintético" que duplique `nxdiag`/`amberlith`).
 8. **Chamadas implementadas também contam:** histograma por SVC e por comando atrás de chave
    barata, entrada do orçamento de §5.3 (`Longshot/host/hos.h:17-33`).
 

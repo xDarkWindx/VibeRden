@@ -130,7 +130,8 @@ viberden-cli cpu-oracle --backend dynarmic-fast --programs 2000 [--seed 42] [--m
 
 ## 6. Servidor de depuração ao vivo e inspeção "zero-recompile" (`viberden-control`)
 
-Ativado sob demanda (`--debug-server 127.0.0.1:6545`, apenas loopback; desativado por padrão).
+Ativado sob demanda (`--control-socket <path|pipe>` — socket Unix `0600` com conferência do par no
+Linux ou named pipe com recusa de cliente remoto no Windows, nunca TCP; desativado por padrão).
 Objetivo: **nunca precisar recompilar com logs `[Diag...]` temporários** para inspecionar um draw,
 buffer, descritor ou shader.
 
@@ -139,9 +140,11 @@ buffer, descritor ou shader.
   `viberden-cli control --schema` assim que o crate `viberden-control` existir — sem tabela manual
   duplicada).
 - **Regras de uso:** `status` sempre expõe saúde do guest (`svc_breaks`, `oom_alloc_failures`,
-  `benchmark_valid`); `input`/`input_sequence` exigem unidade explícita (`ms` ou `frames`) e
-  suportam `hold` e `left_stick`/`right_stick`; `read_mem` aceita CPU VA e GPU VA; `dump_shader` e
-  `capture_rdc` (RenderDoc CLI) são o caminho padrão antes de qualquer log temporário.
+  `benchmark_valid`, além de `real_fps` vs `shown_fps` quando Frame Generation estiver ligado);
+  `input`/`input_sequence` exigem unidade explícita (`ms` ou `frames`) e suportam `hold` e
+  `left_stick`/`right_stick`; `read_mem` (CPU VA e GPU VA) é camada separada, desligada por padrão
+  e declarada no log; `dump_shader` e `capture_rdc` (RenderDoc CLI) são o caminho padrão antes de
+  qualquer log temporário.
 
 ---
 

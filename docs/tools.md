@@ -24,8 +24,9 @@ cargo xtask check --windows-only  # apenas cross-check x86_64-pc-windows-msvc
 O que `cargo xtask check` executa (conforme cada estágio existe no workspace):
 1. `cargo test --workspace` (todos os crates puros da Camada 1 + testes de integração).
 2. Checagem de validade de chaves experimentais (falha se qualquer chave temporária venceu).
-3. `cargo check --workspace --target x86_64-pc-windows-msvc` (na nuvem/Linux) ou build nativo no
-   Windows.
+3. `cargo check --target x86_64-pc-windows-msvc` e `--target aarch64-linux-android` sobre os crates
+   em Rust puro (na nuvem/Linux), ou build nativo no Windows. A ponte C++ do `dynarmic` não é
+   conferida para Windows na nuvem: o comando imprime `bridge: windows not checked here`.
 4. Validação de `viberden-shader`: `spirv-val` + testes estruturais do emissor (ex.: CAS loop,
    bitfields não modelados).
 5. Replay headless dos traces sintéticos (`.vrtrace`) com `VK_LAYER_KHRONOS_validation` e
@@ -84,7 +85,7 @@ viberden-cli shader sweep <dir_de_vrshader> --out <sweep_after> [--compare <swee
 viberden-cli shader compile <arquivo.vrshader> --dump-ir --dump-spirv --validate
 
 # 5. Oráculo local de ISA Ampere (quando CUDA toolkit estiver disponível):
-# Confirma encoding exato e ordem de registradores via ptxas -arch=sm_86 + nvdisasm
+# Confirma encoding e ordem de registradores (não semântica) via nvcc -cubin -arch=sm_86 + nvdisasm
 # antes de codar um opcode novo em viberden-shader e já gera teste unitário focado.
 ```
 
@@ -93,8 +94,10 @@ viberden-cli shader compile <arquivo.vrshader> --dump-ir --dump-spirv --validate
   complexidade no recompilador com deadlock de GPU.
 - **Validação offline de driver AMD (RADV/ACO):** o SPIR-V emitido por `viberden-cli shader` pode
   ser alimentado ao compilador offline RADV/ACO (inspirado em `xLichx/tools/nx2/radv_offline/`)
-  para detectar spills, divergências de wave/subgroup e miscompiles de AMD sem precisar estar no
-  PC AMD.
+  para ver o que o compilador ACO do Mesa faz de cada shader, sem GPU. Responde "o que o
+  compilador faz", não "o que ele desenha" (palavras do README de lá), e é o driver Mesa, não o
+  proprietário do Windows onde os defeitos de AMD do `Vibeden` apareceram: **não substitui a porta
+  de dois fabricantes** (`architecture.md` §8.2.1).
 
 ---
 

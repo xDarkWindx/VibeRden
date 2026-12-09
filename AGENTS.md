@@ -56,8 +56,9 @@ atraso desnecessários.
 
 - **Papéis sob demanda (`docs/roles/`):** quando atuar com papel explícito em fluxo multiagente,
   leia o guia curto correspondente antes de agir: `planner.md`, `coder.md`, `reviewer.md`,
-  `auditor.md` (anti-viés, **proibido** ler `docs/status.md`, `docs/tasks/` e `docs/architecture.md`)
-  ou `tester.md` (PC Windows). Em sessão solo, siga diretamente este arquivo.
+  `auditor.md` (anti-viés, **proibido** ler `docs/status.md`, `docs/tasks/` e `docs/architecture.md`),
+  `tester.md` (PC Windows) ou `orchestrator.md` (fluxo rápido, só quando o usuário pedir). Em sessão
+  solo, siga diretamente este arquivo.
 - **Procure antes de construir:** verifique `docs/architecture.md`, `docs/status.md` (especialmente
   becos sem saída), `docs/tools.md`, crates existentes e fontes de referência. Se já existe peça
   equivalente, amplie em vez de duplicar.
@@ -89,6 +90,8 @@ atraso desnecessários.
 - **Commits (em inglês):** pequenos, compiláveis, **1 efeito por commit** (`git bisect`).
   - Assunto ≤ 150 chars no formato `área: o que mudou` (ex.: `types: add generational Handle<D>`).
   - Corpo opcional ≤ 6 linhas: porquê, sintoma e referência de origem (repo/SHA) quando derivado.
+  - **Só docs:** uma entrega de documentação vai num **commit único** (não há o que bissectar);
+    não fatie por seção, arquivo ou achado.
 - **Idioma e estilo:**
   - Comentários no código em inglês, explicando o *porquê* (e `// SAFETY:` obrigatório em todo bloco
     `unsafe` na Camada 2).

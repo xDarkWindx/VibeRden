@@ -12,9 +12,9 @@ mudança estrutural alterar contratos, threads, fronteiras ou donos de estado; h
 
 | Decisão | Escolha | Evidência / porquê | O que a derrubaria |
 | --- | --- | --- | --- |
-| **Linguagem do núcleo** | **Rust** (workspace multi-crate) | Mesmo compilador na nuvem e no Windows (`cargo check --target x86_64-pc-windows-msvc`); dono por thread e posse verificados em compilação; crates puros `#![forbid(unsafe_code)]`; elimina divergências de compilação C++/MSVC. | Custo de tradução dos protocolos dos forks C++ travar o bring-up por meses ou inviabilidade prática da ponte FFI para `dynarmic` no Windows. |
+| **Linguagem do núcleo** | **Rust** (workspace multi-crate) | Mesmo compilador na nuvem e no alvo para os crates em Rust puro (`cargo check --target x86_64-pc-windows-msvc` passa a partir do Linux só sem dependência de build C/C++ — ver §2); dono por thread e posse verificados em compilação; crates puros `#![forbid(unsafe_code)]`; elimina divergências de compilação C++/MSVC. | Custo de tradução dos protocolos dos forks C++ travar o bring-up por meses ou inviabilidade prática da ponte FFI para `dynarmic` no Windows. |
 | **Console inicial (andaime)** | **Switch 1 (64-bit) como andaime de bring-up** com critério de saída fechado; **Switch 2 (NX2)** como alvo principal logo após fechar o critério | Switch 1 possui oráculo externo (homebrew aberto `libnx`/`deko3d`, documentação pública, hardware real e emuladores maduros). Switch 2 compartilha linhagem de kernel, serviços, GPFIFO, motores e macros, mas hoje só tem outros forks como referência. | Existir forma prática de rodar código de teste controlado em hardware Switch 2 real como oráculo. |
-| **CPU / JIT** | **Interpretador AArch64 puro em Rust (oráculo)** + **`dynarmic` A64 via FFI em duas bibliotecas dinâmicas sob a mesma ABI C** (`dynarmic-base` pré-`5531e8c5` como fallback estável + `dynarmic-fast` otimizado do `Vibeden`); **JIT próprio só se medido** | Interpretador puro sozinho é lento demais para sessões longas e traces; `dynarmic-base` garante chão firme no bring-up e bissecção rápida de bugs estranhos em jogos longos sem colisão de símbolos C++, enquanto `dynarmic-fast` entrega o ganho já medido (`+21,4%` no FE) assim que fechar no oráculo diferencial nas duas ABIs. | `dynarmic` se mostrar teto medido de desempenho/compatibilidade sem correção viável, ou FFI/fastmem se mostrar instável no Windows. |
+| **CPU / JIT** | **Interpretador AArch64 puro em Rust (oráculo)** + **`dynarmic` A64 via FFI em duas bibliotecas dinâmicas sob a mesma ABI C** (`dynarmic-base` pré-`5531e8c5` como fallback estável + `dynarmic-fast` otimizado do `Vibeden`); **JIT próprio só se medido** | Interpretador puro sozinho é lento demais para sessões longas e traces; `dynarmic-base` garante chão firme no bring-up e bissecção rápida de bugs estranhos em jogos longos sem colisão de símbolos C++, enquanto `dynarmic-fast` entrega o ganho já medido (FE 47,82 → 53,47 FPS, sem LTO, `f334540`) assim que fechar no oráculo diferencial nas duas ABIs. | `dynarmic` se mostrar teto medido de desempenho/compatibilidade sem correção viável, ou FFI/fastmem se mostrar instável no Windows. |
 | **Plataforma e backend (Fase 1)** | **Windows x64 + Vulkan direto (`ash`, sem RHI)** + CLI/janela mínima; crates puros e replay headless também no Linux | Validação real de driver e desempenho ocorre no Windows + GPU real; crates puros e replay em lavapipe permitem verificação contínua na nuvem. Sem RHI até existir um segundo backend real. | Necessidade imediata de segundo backend gráfico antes de fechar os jogos de referência. |
 | **Frontend e Temas** | **Sem `egui` descartável na Fase 1**; núcleo nasce como biblioteca/serviço dirigido por `viberden-control` sem conhecer toolkit, preparado para acoplar o launcher Qt com temas (`Vibeden/src/yuzu/theme/`) depois | `src/yuzu/theme/` (~13,5k linhas) é quase totalmente desacoplado do núcleo e entrega skins/manifestos/overlay que `egui` não atende. Separar controle e superfície agora evita retrabalho. | Decisão explícita de abandonar temas Qt e adotar outro frontend definitivo. |
 | **IR de Shaders** | **IR única no superconjunto Ampere**, com frontend Maxwell pequeno (andaime) e frontend Ampere/NX2 (principal) → backend SPIR-V puro | Evita repetir o lowering Ampere → Maxwell herdado dos forks e permite validar o backend SPIR-V já durante o andaime Switch 1. | Divergência semântica irreconciliável entre Maxwell e Ampere que exija IRs distintas (não observada no `Vibeden`). |
@@ -116,6 +116,14 @@ tradução ou política pode depender de Vulkan, janela, OS ou FFI.**
   compilador C++ da ponte `dynarmic` também é fixado e sai no log (evidência: `Vibeden 71414012` —
   dois MSVC diferentes entre os PCs, LTCG derrubando o link com `C1001`, e uma partida "boa"
   medida sem LTCG).
+- **Camada 1 não tem dependência de build C/C++** (nem transitiva: nada de crates `*-sys`). É o
+  que mantém o cross-check da nuvem verdadeiro. Medido aqui (cargo 1.97.0, 1 rodada cada, crate
+  de teste): com `zstd = "0.13"` o `cargo check` para `x86_64-pc-windows-msvc` falha em `zstd-sys`
+  ("failed to find tool lib.exe") e para `aarch64-linux-android` falha por falta do clang do NDK;
+  com um `.cpp` compilado por `cc` falha igual; com `ruzstd` (Rust puro) passa nos dois alvos.
+  O C++ da ponte `dynarmic` (Camada 2) é compilado de verdade no Linux da nuvem e no Windows do
+  usuário; a nuvem **não** o confere para Windows, e o comando de verde imprime isso em vez de
+  pular calado. *Não testado: `clang-cl` + `xwin` como cross-check do C++ na nuvem.*
 - **Verificação das ilhas `unsafe` e de todo código lock-free:** `cargo miri test` nos crates puros
   e nas estruturas de fila/publicação, `loom` em toda estrutura lock-free própria e TSan nos
   testes de `viberden-host-mem`. Primitiva de sincronização própria só com teste `loom`; o padrão
@@ -361,10 +369,15 @@ exatamente o mesmo contrato (selecionado via enum fechado, sem `dyn` no caminho 
   - **`dynarmic-base` (árvore anterior a `5531e8c5`):** padrão na Fase 1 (bring-up Switch 1, onde
     otimização de desempenho é fora de escopo) e fallback permanente em runtime para bissectar bugs
     estranhos em sessões longas onde `InterpA64` seria lento demais.
-  - **`dynarmic-fast` (árvore otimizada do `Vibeden`, `+21,4%` no FE em `f334540`, já com correções
+  - **`dynarmic-fast` (árvore otimizada do `Vibeden`; no FE, 47,82 → 53,47 FPS com a thread do jogo 21,4% mais
+    curta, medido sem LTO em `f334540`; já com correções
     `01f4803`..`8001497`):** vira padrão na Fase 2 (Switch 2) somente após fechar `0` divergências
-    no `viberden-cpu-oracle` nas duas ABIs (Linux + Windows, com `FPSR`) e corrigir os 4 testes
-    que passavam com a correção revertida (`Vibeden c1374ad4`). Mantém `cpu_jit_off=...` para
+    no `viberden-cpu-oracle` nas duas ABIs (Linux + Windows, com `FPSR`) e fechar, uma a uma, as
+    4 correções de `289b7bc0` cujos testes passavam com a correção revertida (`Vibeden c1374ad4`
+    os removeu dizendo que nenhum dos caminhos pode ser forçado por teste). Cada uma fecha com
+    **teste que falha sem ela** — a de FMA sai com a máscara de features do host — **ou** com a
+    justificativa de inalcançabilidade registrada aqui mais oráculo verde sobre aquele emissor;
+    "corrigir os 4 testes" como condição única nunca fecharia. Mantém `cpu_jit_off=...` para
     bissecção por otimização individual (lembrando que `cpu_jit_off=all` desliga as 19 otimizações
     de `c502c8d`/`f334540`, enquanto `dynarmic-base` isola também os 4.313 LOC de `5531e8c5`).
 - **O oráculo roda nas duas ABIs.** O `jit-oracle` do `Vibeden` achou o defeito de regalloc (12 de
@@ -392,25 +405,43 @@ Baseadas na superfície real de `Vibeden/src/core/arm/dynarmic/arm_dynarmic_64.h
 3. **Callbacks exatos:** leitura/escrita (8/16/32/64/128), leitura de código, escritas exclusivas
    (8/16/32/64/128 via `ExclusiveMonitor` em `viberden-host-mem`), `ISB`, cache ops, `Exception`,
    `CallSVC`, `AddTicks`, `GetTicksRemaining`, `GetCNTPCT`.
-4. **Dono único do tratador de exceção (Fastmem):**
-   - `viberden-host-mem` é o **único dono** do tratador de página do SO (VEH no Windows;
-     `sigaction(SIGSEGV)` no Linux), instalado na inicialização da `Session` e removido na fase
-     `DrainingBackend`.
-   - Ao receber um fault num endereço dentro da arena fastmem da sessão:
-     1. Se a página está armada para **write-watch** (CPU escrevendo em página observada pela GPU):
-        registra escrita, **desprotege a página para estado *quiet*** até a GPU rearmar quando
-        necessário (evidência: manter a proteção armada a cada store derrubou FE de ~50 para 6 FPS
-        em `Vibeden/docs/status.md`), e retoma.
-     2. Se a página está armada para **read-trap** (CPU lendo página `Producer` da GPU): espera o
-        `GpuFenceSeq` da faixa, faz download para a RAM do guest, desarma a armadilha e retoma.
-     3. Se o endereço não está mapeado no processo do guest: **não engole nem dá crash silencioso**
-        — reencaminha via exceção estruturada do núcleo com log completo (PC, endereço, tamanho,
-        layout de memória ativo e última falha `OutOfMemory` do kernel HOS se houver; evidência:
-        `Vibeden 3cf42171`, Bananza morrendo em ponteiro nulo com `Memory_8Gb` num título de 12 GB
-        e reserva recusada sem log). O layout de memória padrão deriva da plataforma do título
-        (Switch 1 / Switch 2), não de uma configuração global; trocá-lo é política. *Hipótese em
-        aberto no `Vibeden`: o jogo pode se dimensionar por `svcGetInfo` e morrer sem nenhum
-        pedido recusado — por isso o layout efetivo sai no bloco fixo do log.*
+4. **Um decisor único de falta, não um tratador próprio do SO (Fastmem):**
+   - **Quem trata a falta dentro de código JIT é o próprio `dynarmic`**, nos dois sistemas: no
+     Linux/Android um `sigaction` global que desvia qualquer falta com PC em código JIT para o
+     callback de memória (`Vibeden/src/dynarmic/src/dynarmic/backend/exception_handler_posix.cpp:84,124`),
+     no Windows uma tabela de funções registrada para o código JIT
+     (`.../x64/exception_handler_windows.cpp:230`). `viberden-host-mem` **não instala VEH nem
+     `sigaction` para a arena**: um VEH rodaria antes do `dynarmic` no Windows e depois dele no
+     Linux, e a nuvem testaria um caminho diferente do alvo.
+   - **O tratador só desvia.** Nenhuma espera, trava, alocação ou log acontece dentro do tratador de
+     sinal/exceção; todo o trabalho roda no callback, em contexto normal da thread do guest.
+   - **O callback entra no ponto único de leitura/escrita de §7.2**, que consulta a máquina de
+     estados da página:
+     1. Página armada para **write-watch**: registra a escrita, passa a página para *quiet*
+        (desprotege até a GPU rearmar; manter armado a cada store derrubou o FE de ~50 para 6 FPS,
+        `Vibeden/docs/status.md`), grava pela visão de serviço e retorna.
+     2. Página **`Producer`** (leitura ou escrita da CPU): espera o `GpuFenceSeq` da faixa, pousa os
+        bytes na RAM do guest pelo contrato de §7.3, desarma e só então lê/grava.
+   - **`InterpA64` nunca gera falta de host:** todo acesso dele passa pelo mesmo ponto único (MMU em
+     software). É o caminho de referência; o fastmem é derivado dele.
+   - **Site que faltou:** o `dynarmic` por padrão recompila o bloco com aquele acesso indo sempre
+     pelo callback (`recompile_on_fastmem_failure = true`, `interface/A64/config.h:283`; o `Vibeden`
+     não altera). Aqui é política `fastmem_fault_site=recompile|keep`, começando em `recompile`; o
+     custo de cada modo com *quiet state* é medido no primeiro trace. *Grau: hipótese quanto a qual
+     ganha.*
+   - **Uma imagem de `dynarmic` por processo:** `cpu_backend` tem fronteira `Process`. Duas
+     bibliotecas carregadas juntas seriam dois tratadores globais de sinal no POSIX (o singleton
+     `sig_handler` existe por imagem).
+   - Falta com PC fora de código JIT dentro da arena é defeito do emulador (ele usa a visão de
+     serviço): vai ao relatório fatal com log, nunca é retomada.
+   - Endereço não mapeado no processo do guest: **não engole nem dá crash silencioso** —
+     reencaminha via exceção estruturada do núcleo com log completo (PC, endereço, tamanho,
+     layout de memória ativo e última falha `OutOfMemory` do kernel HOS se houver; evidência:
+     `Vibeden 3cf42171`, Bananza morrendo em ponteiro nulo com `Memory_8Gb` num título de 12 GB
+     e reserva recusada sem log). O layout de memória padrão deriva da plataforma do título
+     (Switch 1 / Switch 2), não de uma configuração global; trocá-lo é política. *Hipótese em
+     aberto no `Vibeden`: o jogo pode se dimensionar por `svcGetInfo` e morrer sem nenhum
+     pedido recusado — por isso o layout efetivo sai no bloco fixo do log.*
 5. **Vida útil:** o ponteiro da arena fastmem entregue ao `dynarmic` vive na `Session` e o objeto
    `DynarmicA64` é destruído na fase `StoppingProducers`, estritamente antes da liberação da
    `GuestMemory`.
@@ -667,7 +698,9 @@ formato v1.
 - Grava **apenas entradas do guest** (nunca chamadas Vulkan): reexecuta tradução de shaders,
   coerência, caches e backend Vulkan do build atual.
 - Cabeçalho fixo (magic `VRTRACE1`, versão, metadados JSON de `Config` + revisão) seguido de
-  stream comprimido (`zstd`) de registros `(RecordType, payload_len, payload)`:
+  stream comprimido de registros `(RecordType, payload_len, payload)`, com o codec identificado
+  no cabeçalho e implementação em Rust puro (regra de §2; candidatos `lz4_flex` e `ruzstd`, escolha
+  no item do `.vrtrace` da Fase 0):
   1. **Snapshot (fronteira controlada com dreno único):**
      - `AddressSpaceCreate`, `GmmuMap`, `SmmuMap` (preservando aliasing);
      - `ChannelCreate`, `EngineState` (registradores, macro RAM, QMD, syncpoints, regiões de
@@ -784,7 +817,8 @@ O núcleo não sabe que existe Qt nem `winit`. Toda interação externa passa po
 ### 11.1 Superfície de controle (`viberden-control`)
 Exposta como API Rust limpa, com ponte C opcional (para acoplar in-process ao launcher Qt) e
 servidor local JSON-RPC opcional (para CLI, automação e depuração ao vivo):
-- **Sessão:** `load_title(path, profile)`, `start()`, `pause()`, `resume()`, `stop()`, `reset()`.
+- **Sessão:** `load_title(source: TitleSource, profile)` (`TitleSource` = caminho, descritor de
+  arquivo ou VFS do host — §15), `start()`, `pause()`, `resume()`, `stop()`, `reset()`.
 - **Superfície de vídeo:** `attach_surface(NativeWindowHandle, Extent2D)`, `resize_surface(Extent2D)`,
   `detach_surface()` — o núcleo **não assume posse exclusiva da janela**, suportando reparenting
   e troca entre janela separada, layout principal e `gameSurface` (`Slot`) do sistema de temas do
@@ -831,7 +865,8 @@ contra traces reais. Antes do trace, fixe só o barato e difícil de retroajusta
 | Interface `CpuCore` + `InterpA64` + duas libs `dynarmic` sob mesma ABI C (`dynarmic-base` pré-`5531e8c5` + `dynarmic-fast` otimizado) + `viberden-cpu-oracle` nas duas ABIs + `cpu_jit_off` (§6.2, §6.3) | JIT próprio de CPU (somente se `dynarmic` for teto demonstrado) |
 | IR única de shader no superconjunto Ampere (preparada para bindless/ponteiros dinâmicos/mesh sem teto fixo silencioso) + memoização e watchdog por passe + chave com políticas/revisão + `spirv-val` + teste estrutural do emissor (§8.2.1, §8.3) | Transcodificação ASTC→BC em compute e otimizações específicas por vendor |
 | Formato `.vrtrace` (com unmaps e `CpuWrite` no ponto de consumo `Back`) + replay headless + round-trip (§9) | Onde rodam traces comerciais reais (`docs/status.md`, D4 — fechar antes do 1º trace real) |
-| Despacho declarativo de serviços + `ServiceGapReport` + `viberden-cli inspect`; ISA declarativa + oráculo `ptxas`/`nvdisasm` + `.vrshader` + `shader scan`/`sweep` + inspeção zero-recompile (`dump_shader`, `read_mem` CPU/GPU, `capture_rdc`, `reject_shaders`) (§14) | Validação offline RADV/ACO (entrar na Fase 2 / Switch 2) |
+| Despacho declarativo de serviços + `ServiceGapReport` + `viberden-cli inspect`; ISA declarativa + oráculo de codificação `nvcc -cubin`/`nvdisasm` + `.vrshader` + `shader scan`/`sweep` + inspeção zero-recompile (`dump_shader`, `read_mem` CPU/GPU, `capture_rdc`, `reject_shaders`) (§14) | Validação offline RADV/ACO (entrar na Fase 2 / Switch 2) |
+| Pontos de ligação do porte Android (§15): estado lógico em página do guest e proteção em página do host sondada, arena fastmem como capacidade, `TitleSource`/`HostFs`, `NativeWindowHandle` como enum, `DeviceCaps` como dado, cross-check `aarch64-linux-android` dos crates puros, `.vrtrace` independente do host | O porte em si: backend arm64 do `dynarmic` ou NCE, Adreno/Mali, frontend Kotlin, SAF |
 | Fronteira `viberden-control` + `PresentTarget` desacoplado de toolkit (§11) | Estratégia definitiva de composição do overlay de temas |
 
 ---
@@ -889,13 +924,14 @@ desde a Fase 0/1 (ver comandos em [`docs/tools.md`](tools.md)):
    ponto de consumo e adicionar teste unitário CMIF puro sem precisar abrir o jogo.
 
 ### 14.2 Shaders Maxwell / Ampere (`viberden-shader` + `viberden-cli shader`)
-1. **ISA declarativa com cobertura total de bits + oráculo `ptxas`/`nvdisasm`:** instruções Maxwell
+1. **ISA declarativa com cobertura total de bits + oráculo `nvcc -cubin`/`nvdisasm`:** instruções Maxwell
    e Ampere são descritas em tabelas de encoding/máscara/campos em `viberden-shader` (em vez de
    `switch`es gigantes que ignoram bits). Qualquer bit não modelado produz diagnóstico estruturado
    (`UnknownOpcode` / `UnmodeledFormBit` com PC, palavras brutas 64/128-bit, estágio e hash do
-   programa). Para opcodes Ampere, **`ptxas -arch=sm_86` + `nvdisasm`** atua como oráculo oficial
-   da NVIDIA para confirmar encoding e ordem de registradores em segundos e gerar teste unitário
-   focado.
+   programa). Para opcodes Ampere, o montador da NVIDIA para `sm_86` mais `nvdisasm` serve de oráculo **de
+   codificação e ordem de registradores, não de semântica** (o `xLichx` faz isso com
+   `nvcc -cubin -arch=sm_86` em `tools/nx2/nvd_cubin.py:32`; exige o CUDA toolkit, ausente na
+   nuvem por padrão) e gera teste unitário focado.
 2. **Varredura estática pré-boot (`viberden-cli shader scan`):** extrai contêineres de shaders
    embutidos nos arquivos do jogo (NVD/NVSH/etc., inspirado em `xLichx/tools/nx2/sweep_static_shaders.py`),
    executa decodificador + IR + SPIR-V + `spirv-val` e produz um **ranking de opcodes/formas
@@ -914,3 +950,33 @@ desde a Fase 0/1 (ver comandos em [`docs/tools.md`](tools.md)):
    draw/dispatch exato, descritores, constantes e histórico de pixel da **primeira divergência**);
    o SPIR-V gerado é compatível com verificação offline em RADV/ACO.
 
+---
+
+## 15. Porte Futuro para Android (pontos de ligação reservados, nada implementado)
+
+O porte **não é meta das Fases 0–2** (`PRINCIPLES.md`: um backend, uma plataforma até rodar). Esta
+seção só reserva costuras que hoje custam um tipo ou um parâmetro e depois custariam uma
+reescrita. Android continua em Vulkan: é uma segunda **plataforma**, não um segundo backend, então
+"sem RHI" segue valendo. Referência para a hora do porte: o `Vibeden` tem frontend Android
+(`src/android`, JNI) e execução nativa do guest (`src/core/arm/nce`).
+
+*Grau:* o que cita `arquivo:linha` ou "medido" foi conferido nesta revisão; o que diz "de memória"
+é hipótese a conferir no porte.
+
+| Diferença do host | Onde liga | Reservado agora | Fica para o porte |
+| --- | --- | --- | --- |
+| **Página do host de 16 KiB** contra 4 KiB do guest. O Google Play exige suporte a 16 KB de apps com código nativo que miram Android 15+ (documentação consultada em 2026-12-09); o código herdado aborta fora de 4 KiB (`Vibeden/src/common/host_memory.cpp:628`) | `viberden-host-mem`, `PageLedger` (§7.2) | Estado lógico sempre em página do guest (`PageIndex`, 4 KiB); o plano de proteção é em `HostPage`, de tamanho **sondado em execução, nunca constante**; uma página do host fica armada se qualquer página do guest dentro dela precisa; região do guest que não alinha à página do host cai na MMU em software (o caminho de referência). Os testes puros do ledger rodam com página do host de 4, 16 e 64 KiB | Medir o custo das faltas falsas por armar a mais |
+| **Espaço de endereços do host menor que a arena** (muitos SoCs dão 39 bits ao processo — de memória; o `Vibeden` já escolhe entre mapas de 36 e 39 bits em `host_memory.cpp:530`) | arena fastmem de `viberden-host-mem` | O tamanho da arena é capacidade sondada, com cobertura parcial e queda contada na MMU em software; ninguém fora de `host-mem` calcula `base + endereço do guest` | Layout de endereços para execução nativa |
+| **CPU do host AArch64** | `CpuCore` (§6.1), `cpu_backend` | `CpuContext` e a ABI C `v1` não têm campo de x64; os nomes de `cpu_jit_off` pertencem a um backend; o enum `cpu_backend` tem lugar para `dynarmic-arm64` (o backend existe na árvore: `Vibeden/src/dynarmic/src/dynarmic/backend/arm64/`) e para execução nativa; o oráculo compara qualquer backend contra `InterpA64`, então serve ao porte sem mudança; toda ilha SIMD tem a referência escalar | Construir o backend arm64; decidir execução nativa por medida |
+| **Memória fracamente ordenada** (ARM) contra TSO (x86) | todo código lock-free (§5.3, §2) | `loom` obrigatório e nenhuma ordenação relaxada "porque no x86 funciona"; preenchimento de linha de cache por um tipo único (`CachePadded`), não pelo literal 64 | TSan em arm64 |
+| **Falta de página só por sinal**, sem VEH; o runtime Java instala o próprio tratador de `SIGSEGV` (de memória) | §6.3 item 4 | Já reservado: o caminho único pelo tratador POSIX do `dynarmic`, com "o tratador só desvia", é o caminho do Android — e a nuvem Linux o exercita desde a Fase 1 | Encadeamento com o tratador do runtime |
+| **GPU móvel**: Adreno, Mali e Turnip, arquitetura em tiles, lacunas de formato (BCn ausente em muitas — de memória) e de extensões; o `Vibeden` carrega driver alternativo por `libadrenotools` (`src/android/app/src/main/jni/native.cpp:179`) | `viberden-gpu-vk`, tabela de quirks e porta de fabricantes (§8.2.1), `GpuOp` (§8.1) | Tudo além da baseline é consultado num snapshot único `DeviceCaps` (dado, logado), nunca por `cfg(target_os)` dentro de decisão; suporte a formato é tabela com substituto declarado e contado; a porta de fabricantes é uma matriz que aceita linhas; `actually_written_attachments` e load/store corretos ficam no `GpuOp`, porque em tiles cada quebra de render pass custa uma ordem de grandeza a mais (de memória) | Conferir a baseline Vulkan 1.3 nos aparelhos-alvo; quirks Adreno/Mali; transcodificação de textura |
+| **Superfície e ciclo de vida**: o sistema destrói e recria a superfície quando o app sai de frente, gira a tela, pausa e mata o processo (de memória) | `viberden-control` (§11.1), `PresentTarget` (§8.4) | `NativeWindowHandle` é enum com lugar para janela Android (`Vibeden/src/video_core/vulkan_common/vulkan_surface.cpp:52`); a sessão sobrevive a `detach_surface` por tempo indefinido sob política declarada (pausar o guest ou descartar presents contados) — nunca uma espera de present sem superfície; `pause()` tem latência limitada a partir de qualquer estado | JNI e o app |
+| **Frontend Kotlin por JNI** | ponte C de `viberden-control` (já prevista para o Qt) | A ABI C é a única superfície de frontend; nada depende do servidor de depuração; a origem de sobrescrita de política é abstrata (env/CLI no desktop, configuração entregue pelo controle no Android) | O app |
+| **Arquivos por descritor**, não por caminho (armazenamento com escopo — de memória) | `load_title`, loaders de `viberden-hos`, saves, caches, logs | `TitleSource` = caminho, descritor ou VFS; o núcleo nunca abre caminho por conta própria: todo I/O de host passa por um `HostFs` entregue na criação da `Session` (caminho frio, `dyn` permitido); diretórios de cache, save e log são parâmetros | Implementação sobre o provedor de documentos do sistema |
+| **RAM e energia**: aparelho de 8–16 GB contra guest de 12 GB; núcleos desiguais e limite térmico | `GuestMemory`; ponto único de criação de threads (§5.3) | RAM do guest reservada e confirmada ao toque; posicionamento de thread por tabela de plataforma no ponto único | Medir |
+| **Toolchain** | comando único de verde (§13) | `cargo check --target aarch64-linux-android` sobre os crates puros desde o primeiro dia (medido: passa na nuvem sem NDK para Rust puro e falha com dependência C — §2); o alvo consta do `rust-toolchain.toml` | NDK para a ponte C++ |
+| **Trace portátil** | `.vrtrace` (§9) | O formato não carrega ponteiro nem tamanho de página do host e é little-endian fixo: um trace gravado no Windows reexecuta no aparelho — a primeira ferramenta do porte, valida o driver móvel sem CPU nem kernel | — |
+
+**O que derrubaria estas reservas:** qualquer uma delas exigir indireção no caminho quente — aí
+vira política medida, não costura.

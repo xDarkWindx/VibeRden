@@ -10,14 +10,14 @@ Atualizado: 2026-12-09 · branch `dev`
 
 ## 1. Marco atual e fila
 
-**Marco atual (Fase 0 — Fundação):** desenho aprovado após revisão cruzada (`D1`–`D3` fechadas);
+**Marco atual (Fase 0 — Fundação):** desenho revisado (`D1`–`D3` fechadas, `[B]` da revisão corrigidos);
 subir o esqueleto do workspace Rust mínimo com as peças baratas e difíceis de retroajustar (ciclo
 de sessão, 10 fatos tipados, `Handle<Domain>`, tabela de políticas, protocolo `viberden-control`,
 formato `.vrtrace` sintético) antes do andaime Switch 1.
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Desenho arquitetural (`docs/architecture.md`)** | `D1`–`D3` fechadas na `dev` após revisão cruzada contra 10 dias do `Vibeden` | Conferência final e fast-forward `main` quando aprovado (ou já abrir item 3 na `dev`) |
+| **1** | **Desenho arquitetural (`docs/architecture.md`)** | `D1`–`D3` fechadas; `[B]` da revisão corrigidos na `dev` (falta conferência de segundo agente); `[D]` pendentes em [`docs/tasks/plan-review.md`](tasks/plan-review.md) | Planejador confere as correções, decide os `[D]` e apaga o arquivo; fast-forward `main` a pedido do usuário. Item 3 já pode abrir na `dev` |
 | **2** | **Setup de branches + licença (`LICENSE`, `dev`)** | Branch `dev` criada | Adicionar `LICENSE` (GPL-3.0-or-later) no início do workspace |
 | **3** | **Fase 0 — Esqueleto do workspace Rust** | Próximo na fila | Criar crates puros (`types`, `policy`, `session`, `control`) + comando único de verde (`cargo test` + `cargo check --target x86_64-pc-windows-msvc`) |
 | **4** | **Fase 0 — `.vrtrace` + `viberden-gpu-vk` mínimo (headless)** | Aguardando item 3 | Trace sintético (clear + quad) reexecutando em `VK_EXT_headless_surface` com Validation Layers e teste de round-trip |

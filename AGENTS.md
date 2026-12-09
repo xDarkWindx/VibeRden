@@ -54,9 +54,13 @@ atraso desnecessários.
 
 ## 2. Fluxo, revisão e subagentes
 
+- **Papéis sob demanda (`docs/roles/`):** quando atuar com papel explícito em fluxo multiagente,
+  leia o guia curto correspondente antes de agir: `planner.md`, `coder.md`, `reviewer.md`,
+  `auditor.md` (anti-viés, **proibido** ler `docs/status.md`, `docs/tasks/` e `docs/architecture.md`)
+  ou `tester.md` (PC Windows). Em sessão solo, siga diretamente este arquivo.
 - **Procure antes de construir:** verifique `docs/architecture.md`, `docs/status.md` (especialmente
-  becos sem saída), crates existentes e fontes de referência. Se já existe peça equivalente, amplie
-  em vez de duplicar.
+  becos sem saída), `docs/tools.md`, crates existentes e fontes de referência. Se já existe peça
+  equivalente, amplie em vez de duplicar.
 - **Posse de edição:** sem edições paralelas nos mesmos arquivos entre agentes ou subagentes. Quem
   implementa verifica.
 - **Classe pelo efeito** (na dúvida, a de cima):
@@ -126,13 +130,16 @@ atraso desnecessários.
 
 - **Poucos arquivos, no lugar:** nunca crie doc por rodada, data, branch ou entrega — o histórico é
   o `git`.
-- **Apenas 2 docs vivos:** [`docs/architecture.md`](docs/architecture.md) (atualizar no lugar quando
-  mudarem contratos, threads ou fronteiras) e [`docs/status.md`](docs/status.md) (fila, decisões e
-  becos sem saída com teto de ~20 linhas — podar antes de acrescentar).
+- **Conjunto enxuto de docs fixos:**
+  - 2 docs vivos: [`docs/architecture.md`](docs/architecture.md) (desenho/contratos) e
+    [`docs/status.md`](docs/status.md) (fila, decisões e becos sem saída com teto de ~20 linhas —
+    podar antes de acrescentar).
+  - Guias operacionais: [`docs/tools.md`](docs/tools.md) e `docs/roles/*.md` (`planner`, `coder`,
+    `reviewer`, `auditor`, `tester`).
 - **Sem tabelas mantidas à mão que envelhecem:** índices ou tabelas de símbolos/sites só existem se
   forem gerados do código ou checados automaticamente.
-- **Fora do git:** nunca commitar logs de execução, traces comerciais (`.vrtrace` de jogos), chaves
-  ou dumps de jogos no repositório.
+- **Fora do git:** nunca commitar logs de execução, traces comerciais (`.vrtrace` de jogos),
+  `.vrshader` comerciais, chaves ou dumps de jogos no repositório.
 
 ---
 

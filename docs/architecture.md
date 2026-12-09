@@ -808,6 +808,7 @@ contra traces reais. Antes do trace, fixe só o barato e difícil de retroajusta
 | Interface `CpuCore` + `InterpA64` + duas libs `dynarmic` sob mesma ABI C (`dynarmic-base` pré-`5531e8c5` + `dynarmic-fast` otimizado) + `viberden-cpu-oracle` nas duas ABIs + `cpu_jit_off` (§6.2, §6.3) | JIT próprio de CPU (somente se `dynarmic` for teto demonstrado) |
 | IR única de shader no superconjunto Ampere + chave contendo políticas/revisão + `spirv-val` + teste estrutural do emissor (§8.2.1, §8.3) | Transcodificação ASTC→BC em compute e otimizações específicas por vendor |
 | Formato `.vrtrace` (com unmaps e `CpuWrite` no ponto de consumo `Back`) + replay headless + round-trip (§9) | Onde rodam traces comerciais reais (`docs/status.md`, D4 — fechar antes do 1º trace real) |
+| Despacho declarativo de serviços + `ServiceGapReport` + `viberden-cli inspect`; ISA declarativa + `.vrshader` + `shader scan`/`sweep` + `reject_shaders` (§14) | Validação offline RADV/ACO (entrar na Fase 2 / Switch 2) |
 | Fronteira `viberden-control` + `PresentTarget` desacoplado de toolkit (§11) | Estratégia definitiva de composição do overlay de temas |
 
 ---
@@ -834,3 +835,53 @@ regra de conduta de agente pertence a `AGENTS.md`. *Grau: os hashes foram confer
 | Rotas de automação com esperas em quadros e limiares por máquina; a automação mascarou um pânico que era 100% pela via normal (`3f9b7fbb`) | Rota espera condição do guest, não tempo; medição por replay; 1 partida pela via normal antes de promover. |
 | Logs dentro do git (branch de 408 MiB) e regra de retenção que apagava a sessão em curso | Logs ficam fora do repositório, com retenção definida desde o primeiro dia. |
 | Tabelas mantidas à mão envelhecem (índice de código tocado 73 vezes, tabela de sites de estatística vermelha) | Tabela é gerada do código ou não existe — vale também para as ~60 citações de commit deste documento: um check confirma que cada hash resolve. |
+
+---
+
+## 14. Aceleração de Bring-up: Detecção e Implementação de Serviços e Shaders
+
+A maior parte do tempo para abrir jogos novos (Switch 1 no andaime e Switch 2 na Fase 2) é gasta
+descobrindo **qual serviço HOS / `nvdrv` faltou** e **quais shaders falharam na tradução ou na
+imagem**. Em vez de caçar esses erros em logs de texto, o `VibeRden` fixa essas duas costuras
+desde a Fase 0/1 (ver comandos em [`docs/tools.md`](tools.md)):
+
+### 14.1 Serviços HOS, SVCs e `nvdrv` (`viberden-hos` + `viberden-cli inspect`)
+1. **Despacho declarativo por tabela + catálogo de nomes:** cada serviço em `viberden-hos` declara
+   seus comandos numa tabela tipada `(cmd_id, nome, status: Implemented | StubOk | Unimplemented)`.
+   Nomes de comandos ainda não implementados vêm de um catálogo declarativo em `viberden-hw-spec`
+   (referenciado a partir de `Vibeden` / `switchbrew` / `libnx`), evitando "unknown cmd 47" opaco.
+2. **Inspeção estática pré-boot (`viberden-cli inspect`):** lê o cabeçalho NPDM (ACI0 / Service
+   Access Control, layout de memória) e referências de serviço nos NSOs do jogo para listar **antes
+   mesmo de abrir o título** quais serviços existem vs faltam em `viberden-hos`.
+3. **Relatório estruturado de lacunas (`ServiceGapReport`):** toda abertura de serviço ausente
+   (`sm::GetService`), comando IPC não implementado/stubado, `SVC` ausente ou ioctl `nvdrv`
+   desconhecido é deduplicado em memória (sem spam de log, respeitando `LogBudget`) com:
+   - nome do serviço, `cmd_id` e nome do catálogo;
+   - layout exato da requisição CMIF/Tip (bytes de raw input, contagens de buffers A/B/C/X, handles
+     copiados/movidos e amostra curta do payload);
+   - contagem e **marcador de causalidade** quando um `svcBreak`, exceção fatal ou travamento
+     ocorre logo após aquela chamada — colocando no topo do relatório o **1º gap bloqueante**.
+4. **Caminho rápido de implementação:** cada lacuna traz os dados exatos para cruzar com a
+   referência (`Vibeden`/`xLichx`), implementar na tabela declarativa com validação de entrada no
+   ponto de consumo e adicionar teste unitário CMIF puro sem precisar abrir o jogo.
+
+### 14.2 Shaders Maxwell / Ampere (`viberden-shader` + `viberden-cli shader`)
+1. **ISA declarativa com cobertura total de bits:** instruções Maxwell e Ampere são descritas em
+   tabelas de encoding/máscara/campos em `viberden-shader` (em vez de `switch`es gigantes que
+   ignoram bits). Qualquer bit não modelado produz diagnóstico estruturado (`UnknownOpcode` /
+   `UnmodeledFormBit` com PC, palavras brutas 64/128-bit, estágio e hash do programa).
+2. **Varredura estática pré-boot (`viberden-cli shader scan`):** extrai contêineres de shaders
+   embutidos nos arquivos do jogo (NVD/NVSH/etc., inspirado em `xLichx/tools/nx2/sweep_static_shaders.py`),
+   executa decodificador + IR + SPIR-V + `spirv-val` e produz um **ranking de opcodes/formas
+   faltantes por frequência** em segundos, sem jogar até a cena.
+3. **Pacote auto-contido de shader falhado (`.vrshader`):** qualquer shader recusado na
+   decodificação, IR, emissão SPIR-V ou validação pode ser salvo em disco (`--dump-failed-shaders`)
+   contendo bytecode, header, estágio, ambiente de constantes/descritores lidos e motivo exato.
+4. **Sweep offline paralelo (`viberden-cli shader sweep`):** recompila milhares de `.vrshader` em
+   paralelo na nuvem (sem GPU, sem janela, sem jogo), valida com `spirv-val` + testes estruturais
+   do emissor e compara `antes → depois` garantindo zero regressões.
+5. **Isolamento visual ao vivo + validação AMD offline:** `viberden-control` expõe `reject_shaders`
+   (bissecção binária por hash de 16 dígitos hex ao vivo) e `frame_dump` (pass a pass com inputs e
+   outputs para achar a **primeira divergência visual** e exportar o `.vrshader` culpado como caso
+   de regressão); o SPIR-V gerado é compatível com verificação offline em RADV/ACO.
+

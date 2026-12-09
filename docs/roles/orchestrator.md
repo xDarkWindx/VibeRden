@@ -14,7 +14,8 @@ do revisor e registre a troca em `docs/status.md`.
 
 - **Contrato** se o diff toca qualquer um: item `pub` de crate da Camada 1; bloco `unsafe`; tipo
   que cruza thread (canal, atômico, `Send`/`Sync`); tabela de políticas; formato `.vrtrace` /
-  `.vrshader`; ABI C do `dynarmic`; método de `viberden-control`.
+  `.vrshader`; ABI C do `dynarmic`; método de `viberden-control`; e o que define verde ou a
+  própria revisão (`xtask`, lints, `.cargo/mutants.toml`, `docs/roles/`).
 - **Localizada:** muda comportamento sem tocar a lista acima. **Mecânica:** rename, move, gerado.
 - Enquanto a checagem não for automática, o lote declara a superfície no primeiro commit e o
   revisor confere contra `git diff --stat` e o diff de itens `pub`. Declaração errada é `[B]`.

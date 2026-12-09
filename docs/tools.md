@@ -13,7 +13,8 @@ vivem concentradas em `cargo xtask` e nos subcomandos do `viberden-cli`.
 ## 1. Comando único de verde (`cargo xtask check`)
 
 Um único comando define "verde" na branch `dev` (sai `!= 0` em qualquer falha, nunca esconde
-código de saída atrás de pipe e imprime contagens reais — 0 casos executados não conta):
+código de saída atrás de pipe e imprime contagens reais — 0 casos executados não conta, e caso
+pulado conta como falha):
 
 ```sh
 cargo xtask check                 # verificação completa padrão da dev

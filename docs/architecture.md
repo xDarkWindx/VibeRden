@@ -281,7 +281,7 @@ corretude e o oráculo do modo `verify`.
                                                                     │
 ┌──────────────────────┐        GPFIFO / ioctl / maps               │ lifecycle
 │ Guest CPU Threads    │ ──────────────────────────────────┐        ▼
-│ (1..4 cores HOS;     │        (canal SPSC/MPSC por valor)│  ┌──────────────────────┐
+│ (N cores HOS: 4|6;   │        (canal SPSC/MPSC por valor)│  ┌──────────────────────┐
 │  modo 1-core p/ test)│ ◄─────────────────────────────────┼─►│ Host Timing / VSync  │
 └──────────┬───────────┘   wait nomeado (GpuFenceSeq /     │  │ Thread               │
            │               DepTicket / VSyncSeq)           │  └──────────────────────┘
@@ -303,6 +303,13 @@ corretude e o oráculo do modo `verify`.
                                                    │  SPIR-V/VkPipeline; sem cache)│
                                                    └───────────────────────────────┘
 ```
+
+**Núcleos virtuais:** a contagem é fato da plataforma do título — 4 no Switch 1, 6 para a aplicação
+no Switch 2 (`Vibeden/src/core/hardware_properties.h:22`; `Longshot/host/hos_thread.c:227`) —,
+nunca constante espalhada. **No máximo uma thread do guest roda por núcleo virtual em qualquer
+instante:** o jogo guarda dado por núcleo sem trava contando com isso
+(`Longshot/host/hos_thread.c:147-153`); um escalonador de host que rode duas threads "do mesmo
+núcleo" ao mesmo tempo corrompe estado do jogo sem nenhum erro do emulador.
 
 ### 5.2 Matriz de propriedade: quem escreve o quê e como cada dado cruza
 
@@ -350,6 +357,17 @@ corretude e o oráculo do modo `verify`.
      esperando);
   6. threads da sessão nascem num único ponto, com nome e posicionamento (evidência: `e484d4d4`,
      HostTiming a 98% no mesmo núcleo físico do front por ter nascido antes do default).
+- **O caminho quente do kernel entra no orçamento do quadro.** O jogo limitado pela própria thread
+  principal (FE, §8.5) paga SVC e wake a cada quadro: 33 mil SVCs/s medidos, `Kernel::Svc` em 25,5%
+  do núcleo 0 e ~11 µs por wake de worker (as duas últimas são medidas do `Vibeden`,
+  `docs/tasks/perf-round-handoff.md` e `docs/status.md`, não refeitas aqui). Fixado agora, por ser
+  barato: (a) histograma por SVC e por comando IPC — contagem e tempo, incluindo a saída e a volta
+  ao JIT — no nível `Frame` da telemetria; (b) a trava do kernel é detalhe interno de
+  `viberden-hos`: handler de SVC recebe o estado travado por parâmetro e nunca toma trava por conta
+  própria, de modo que estreitar a trava depois não reescreve handlers. **Aberto até medir aqui:**
+  trava por balde de endereço na família de espera/sinal (`WaitForAddress`, `SignalToAddress`,
+  `ArbitrateLock`/`Unlock`, `WaitProcessWideKeyAtomic`, `SignalProcessWideKey`) e espera ativa
+  limitada antes de dormir. O caminho de referência é a trava única.
 
 ---
 
@@ -412,6 +430,26 @@ exatamente o mesmo contrato (selecionado via enum fechado, sem `dyn` no caminho 
   otimização nasce já com a sua chave — a do `f334540b` entrou sem nenhuma (`56a4d2dc`).
 - **Máscara de features do host no JIT** (fingir host sem FMA/AVX) para que correções dependentes
   de CPU tenham teste que falha sem elas (evidência: `c1374ad4`).
+- **Terceira fonte para o oráculo do oráculo.** `InterpA64` é código novo: numa divergência contra o
+  `dynarmic`, quem arbitra são vetores por instrução gerados fora do build por um terceiro emulador
+  e commitados como dado (sem dependência em execução). O `Longshot` confere cada instrução contra
+  o Unicorn e mantém a lista do que **não** compara e por quê — achou o próprio Unicorn errado em
+  `LDSMAX`/`LDSMIN` estreitos (`Longshot/tests/test_lifter_semantics.py:1-18, 63-83`).
+- **Exclusão é declarada, nunca máscara silenciosa:** cada linha nomeia classe de instrução,
+  condição e motivo, e conta em `not_compared{motivo}` (§10.1). Primeira entrada prevista:
+  `FPCR.FZ` — a Arm zera o resultado minúsculo **antes** de arredondar
+  (`Longshot/builder/crates/sem/src/fp.rs:1-16`) e o `dynarmic` mapeia `FZ` em `FTZ|DAZ` do MXCSR
+  (`Vibeden/src/dynarmic/src/dynarmic/backend/x64/a64_jitstate.cpp:72-75`), que o x86 aplica depois.
+  *Grau: hipótese até o oráculo mostrar a divergência na faixa que arredonda para o menor normal.*
+- **Pisos de cobertura de caminho:** caso com caminho rápido e lento falha se só um deles rodou
+  (`Longshot/tests/test_lifter_semantics.py:961-973`) — o mesmo que `compared > 0`.
+- **`Unsupported` ≠ `Undefined`:** o decodificador separa "a arquitetura define como indefinido" de
+  "o emulador não implementa"; o segundo é lacuna contada com o opcode. A lista de conferência do
+  `InterpA64` para NX2 é o conjunto EL0 do Cortex-A78C (Armv8.2 + LSE, RCpc, FlagM, PAuth, CRC32,
+  FP16, RDM, DotProd, AES, SHA1/256, PMULL; sem MTE/SVE/SME —
+  `Longshot/builder/crates/a64/README.md:26-28`). Lacuna já conhecida: a árvore `dynarmic` do
+  `Vibeden` decodifica só parte de PAuth (`RETA`, `PACIA`/`AUTIA`, `PACGA`, `XPAC` —
+  `src/dynarmic/src/dynarmic/frontend/A64/decoder/a64.inc:37,67-76`).
 
 ### 6.3 Regras estritas da fronteira FFI (`viberden-cpu-dynarmic`)
 Baseadas na superfície real de `Vibeden/src/core/arm/dynarmic/arm_dynarmic_64.h` (~15 callbacks):
@@ -444,9 +482,17 @@ Baseadas na superfície real de `Vibeden/src/core/arm/dynarmic/arm_dynarmic_64.h
      software). É o caminho de referência; o fastmem é derivado dele.
    - **Site que faltou:** o `dynarmic` por padrão recompila o bloco com aquele acesso indo sempre
      pelo callback (`recompile_on_fastmem_failure = true`, `interface/A64/config.h:283`; o `Vibeden`
-     não altera). Aqui é política `fastmem_fault_site=recompile|keep`, começando em `recompile`; o
-     custo de cada modo com *quiet state* é medido no primeiro trace. *Grau: hipótese quanto a qual
-     ganha.*
+     não altera). Medido no `Vibeden` (§8.5): 1,46 / 2,42 / 2,44 milhões de escritas por segundo
+     passam pelo callback (Ocarina / FE / Bananza) e só 50 mil / 9,8 mil / 704 alcançam um cache;
+     no FE, `Write<u32>` é 4,0% do núcleo que limita o jogo (medida do `Vibeden`). *Hipótese para a
+     diferença: site recompilado depois de uma falta segue no callback com a página já quieta.*
+     Aqui é política `fastmem_fault_site=recompile|keep|by-cause`: `by-cause` mantém o site no
+     fastmem quando a falta se resolveu por transição de estado (write-watch → `Quiet`) e só
+     recompila quando a página segue sem acesso depois do acesso (`Producer`, fora da arena).
+     Manter o site troca callbacks por faltas (uma por página por rearme), então decide-se junto
+     com `page_rewatch` (§7.2) no primeiro trace, com três contadores sempre ligados: escritas pelo
+     callback, escritas pelo callback em página observada e faltas de write-watch. Começa em
+     `recompile`, o comportamento conhecido. *Grau: hipótese quanto a qual ganha.*
    - **Uma imagem de `dynarmic` por processo:** `cpu_backend` tem fronteira `Process`. Duas
      bibliotecas carregadas juntas seriam dois tratadores globais de sinal no POSIX (o singleton
      `sig_handler` existe por imagem).
@@ -505,14 +551,22 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
   rearma quando a GPU voltar a cacheá-la (evita storm de page faults que derruba de ~50 para 6 FPS).
 - **Uma máquina de estados de proteção por página, não planos independentes.** Estados:
   `Untracked` → `Armed` (write-watch) → `Quiet` (escrita vista, desprotegida) e `Producer`
-  (sem acesso até pousar) → `Landing(GpuFenceSeq)` → `Untracked`/`Armed`. Regras:
+  (sem acesso até pousar) → `Landing(GpuFenceSeq)` → `Untracked`/`Armed`; `Volatile` fica
+  reservado (último item desta seção). Regras:
   1. **armar antes de ler:** a GPU protege a página e só então lê os bytes; a proteção é a
      barreira que ordena o store da CPU contra a leitura (evidência da janela armar × store:
      `Vibeden 2f8b13f6`, `b0a76816`, textura com bytes velhos);
   2. **`Producer` nunca é `Quiet`:** página com dado da GPU não devolvido ou pouso pendente fica
      sem acesso de leitura e de escrita, então toda escrita parcial da CPU pousa antes. Sem isso o
      item 2 do pouso seguro (§7.3) não teria de onde saber "a CPU escreveu desde o epoch"
-     (evidência: `d4fc45c5`, página com download pendente classificada quiet);
+     (evidência: `d4fc45c5`, página com download pendente classificada quiet). Esse é o modo
+     `land-first` de `producer_cpu_write=land-first|overlay` e o `exact`. `overlay` grava pela visão
+     de serviço e registra a **faixa exata de bytes** no `CpuWriteLog`, sem esperar a GPU: o pouso
+     pula essas sub-faixas (§7.3 item 2) e o `Back` aplica a faixa ao recurso da GPU na ordem do
+     log. Nunca a página inteira — o Ocarina escreve ~12 páginas por quadro dentro de um pool de
+     160 MB que a GPU preenche, e sincronizar a página pôs bytes velhos sobre os da GPU
+     (`Longshot/gpu/vk/wb_learn.h:1-12`). Com `land-first` cada uma dessas escritas é uma ida e
+     volta à GPU; `overlay` decide-se, conferido por `verify`, no primeiro trace com o padrão;
   3. **desarme por geração:** só desarma quem apresenta a geração do arme e o readback confirmado
      (evidência: `cef42c45`, `48125fe2`, `939d342d` — segundo leitor desarmando com o download do
      primeiro em voo, registros do mesmo fato dessincronizados);
@@ -529,13 +583,28 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
   pouso de readback, HLE) passa por um único caminho que sobe `ContentEpoch` e avisa os dois
   domínios. Evidência: `Vibeden dfe35690` (só `Read<T>` consultava o mapa; block/copy iam direto),
   `4d29c416`, `a27a74c6`, `e14d36e8` (escritas do emulador sem aviso → uniforme retido velho).
+  O HLE só enxerga a RAM por ponteiro tipado e conferido (`GuestPtr<T: Pod>`: leitura e escrita
+  devolvem `Result`, e a escrita marca a página — `Longshot/game/crates/guest/src/ptr.rs:66-90`).
+  A lista de escritas do emulador inclui o que o kernel faz **sem gravar valor do guest**: zerar ao
+  mapear, liberar e desmapear (memória zerada na liberação sem marca deixou cópia velha no
+  renderizador — `Longshot/host/hos.h:139-146`).
+- **Escrita da CPU nunca é inferida por comparação de bytes** em recurso que a GPU também escreve:
+  há jogo que zera todo quadro contadores que a GPU preenche, e um sync que copiava só as palavras
+  alteradas fez os contadores crescerem e o trabalho da GPU mais que dobrar (relato do `Longshot`,
+  `Longshot/gpu/vk/mem_check.h:19-36`). "Igual ao último upload" só vale onde não há produtor.
 - **Oráculo do read-trap:** o `exact` arma só páginas `Producer` (o modo `owner` do `Vibeden`, que
   lá só virou padrão depois de um `verify` com mapa sombra e 6 correções: `f873a5e1`, `eb13ab21`).
   Aqui a política nasce com o modo `verify` (confere, na leitura, os bytes do guest contra os
   recursos vivos que cobrem a página) para que a marcação `Producer` tenha quem a desminta.
-- **Páginas reescritas todo quadro** pagam 1 fault por página por quadro no quiet state. O
-  `Vibeden` mediu o teto de não re-proteger (`42dd5b7d`); aqui fica como política a decidir no
-  primeiro trace pesado, não como invariante. *Grau: hipótese quanto ao tamanho do efeito.*
+- **Páginas reescritas todo quadro** pagam 1 fault por página por quadro no quiet state. Medido
+  no `Vibeden` (§8.5): as escritas da CPU que alcançam um cache caem em 161 / 330 / 29 páginas
+  distintas (Ocarina / FE / Bananza) — conjunto pequeno. A máquina reserva por isso o estado
+  **`Volatile`**: página **sem produtor da GPU** que foi rearmada e escrita em K quadros seguidos
+  fica desprotegida e todo consumidor relê os bytes a cada uso (nunca guarda cópia como válida);
+  sai após M quadros sem mudança de conteúdo. A entrada é por histórico da página, nunca por jogo.
+  Política `page_rewatch=always|learned` (`exact` = `always`), a decidir no primeiro trace pesado
+  junto com `fastmem_fault_site` (§6.3); o `Vibeden` mediu o teto de não re-proteger (`42dd5b7d`).
+  *Grau: hipótese quanto ao tamanho do efeito.*
 
 ### 7.3 Comportamento no modo `exact` (oráculo) e contrato de Readback/Landing
 - Antes de cada operação GPU que lê faixas de memória, o estágio `Back` drena o `CpuWriteLog`
@@ -557,6 +626,14 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
 - Se o guest lê pela CPU (via read-trap/callback) uma página `Producer`, o sistema espera o
   `GpuFenceSeq` correspondente, baixa os bytes exatos da GPU para a RAM do guest aplicando o
   contrato de pouso seguro acima e atualiza a visibilidade para `GuestAuthoritative`.
+- **Leitura de produtor pela CPU é a espera mais cara medida** (§8.5): no Ocarina, 98 leituras/s
+  que forçam sincronização × 2,96 ms = 5,3 ms por quadro (0,9 ms de fila até o ponto de sync +
+  2,0 ms de GPU do host). Regras: (a) a espera vai só até o último escritor da faixa
+  (`guest_memory_writes` com teto `up_to`), nunca dreno; (b) `readback_eager=off|history` — faixa
+  que a CPU leu em quadros anteriores tem a cópia de volta emitida junto com o trabalho que a
+  produz, e essa submissão não fica retida em lote. A entrada é pelo histórico de leitura da faixa,
+  nunca por tamanho ou jogo; `exact` = `off` (os bytes entregues são os mesmos, muda quando a cópia
+  sai); (c) contadores por leitura que esperou, com fila e GPU separados.
 - Aliasing (múltiplos `GpuVAddr` ou views de formatos/dimensões diferentes sobre o mesmo
   `GuestPAddr`) resolve sempre via verdade em `GuestPAddr` no modo `exact`.
 
@@ -609,6 +686,10 @@ e permitindo inserir anéis SPSC depois sem reescrever os estágios:
   pass se esse attachment foi escrito desde a abertura (cor e depth), e **não encerra** se só foi
   carregado. O sentido "não encerra" é o `27d5598`; o sentido "encerra" faltava para cor e deu
   leitura não ordenada — a AMD devolveu 0 em blocos de 64×64 (`Vibeden 10145453`, Bananza).
+  São três riscos, cada um com contador próprio de fim de pass: draw que amostra alvo que o pass já
+  escreveu; draw que escreve alvo que um draw anterior do mesmo pass amostrou; e clear depois de
+  draws, que ganha pass próprio (`Longshot/gpu/vk/vk_draw.cpp:8245-8250, 8303-8307, 8342-8344`).
+  Auto-realimentação pedida pelo guest (amostra e escreve o mesmo alvo no mesmo draw) não encerra.
 
 ### 8.2 Costuras anti-remendo (Dia 1) vs Lições de desempenho pós-trace
 
@@ -632,7 +713,8 @@ remendos estruturais:
 | Divergência entre decodificadores de TIC/TSC (`c8953647`) | Um único decodificador puro de TIC/TSC em `viberden-gpu-core` compartilhado por gráficos, compute e caches. |
 | Cache de shaders quebrando ao mudar política, lowering Ampere→Maxwell ou bug SPIR-V CAS (`7b3e333a`) | IR única no superconjunto Ampere; chave inclui `translate_policy_bits` + `translator_revision`; `spirv-val` obrigatório nos testes de `viberden-shader` **mais teste estrutural do emissor** (o laço CAS que travou a AMD era SPIR-V válido; o validador só pegaria a metade `f16x2`). |
 | Defeitos que só aparecem no segundo fabricante (`b8cd8bf`, `45e54ea`, `10145453`, `7b3e333a`, `09210ad4`, `c097ae75`) | **Dois fabricantes reais como porta de promoção:** padrão novo e caminho rápido só são promovidos depois de replay dos traces de referência com Validation Layers em NVIDIA **e** AMD. Lavapipe na nuvem serve para regressão lógica, não substitui esta porta. |
-| Checagem de driver sempre falsa (`014b1226`), bloqueio largo (`f202e816`) e workaround por hipótese (`b52c9919` → `f96f1bfd`) | **Tabela única de quirks de driver como dados** em `viberden-gpu-vk`: `DriverVersion` tipado por fabricante, predicado mínimo, evidência, e uma linha de log por quirk dizendo aplicado/não aplicado com a versão decodificada. |
+| Checagem de driver sempre falsa (`014b1226`), bloqueio largo (`f202e816`) e workaround por hipótese (`b52c9919` → `f96f1bfd`) | **Tabela única de quirks de driver como dados** em `viberden-gpu-vk`: `DriverVersion` tipado por fabricante, predicado mínimo, evidência, e uma linha de log por quirk dizendo aplicado/não aplicado com a versão decodificada. A tabela é consumida por uma **função pura `DeviceFacts → DevicePolicy`**, testada na nuvem contra dispositivos inventados; a chave é o `driverID` quando a causa é código do driver e o fabricante só quando é hardware, sempre com limite de versão (`Longshot/gpu/vk/device_policy.h:1-20`, `Longshot/docs/dev/reference/architecture.md:523-535`). |
+| Decodificador de textura herdado sem oráculo: o `Longshot` registra que o ASTC do `suyu` erra em alguns blocos (`Longshot/tests/test_astc_decoder_gpu.py:2-5`; relato dele, não reproduzido) | Decodificação ASTC (CPU e compute) é conferida bloco a bloco contra vetores do `astcenc` commitados como dado; o caminho em compute roda o mesmo vetor no replay em lavapipe. |
 | Capacidade fixa pequena caindo em silêncio no caminho lento (`83daebea`, `fc32159d`, `493421cb`; `e7713307` → `346935d1`) | Toda recusa por capacidade conta **por motivo** e guarda *high-water*; capacidades vivem num só lugar, com o trace e a medida que as fixaram. |
 | Telemetria interferindo na medida (`LendReason::Diagnostic`) | Telemetria em níveis (`Off \| Frame \| Zone`) que **nunca altera o caminho de execução**; ferramentas intrusivas marcam a rodada como não-benchmark. |
 
@@ -674,6 +756,12 @@ estourar o L2 em `e7713307` → `346935d1`):
   - **Zero teto fixo arbitrário silencioso** (ex.: 16 slots estáticos quebrando ponteiros fora de
     ordem na RE Engine / PRAGMATA — relato de sessão local no `Vibeden`, 2026-12-09): limites reais
     de hardware são escalados ou contados/logados, nunca truncados ou zerados em silêncio.
+  - **Shader que segue ponteiro (culling dirigido pela GPU) lê por uma tabela de páginas na GPU.**
+    Três regras tiradas do `Longshot`: ponteiro que não cai em nenhum buffer ligado **nunca lê 0
+    em silêncio** (devolver 0 apagou toda a vegetação) e acesso que cruza página de 4 KiB vai ao
+    caminho de falta
+    (`Longshot/gpu/vk/eden/shader_recompiler/backend/spirv/spirv_emit_context.cpp:1139-1141, 1205-1207`); mudança na tabela é operação ordenada dentro da submissão — escrita imediata
+    perdeu o device em ~1 de 5 partidas (`Longshot/gpu/vk/vk_memory.cpp:621-626`).
 - **Invariante de complexidade nos passes de IR + watchdog barato:**
   - Toda análise/walk sobre grafo SSA (`Phi`, `Select`, rastreamento de handle ou ponteiro) exige
     **memoização explícita (cache positivo e negativo)** e orçamento de nós visitados, nunca
@@ -686,7 +774,9 @@ estourar o L2 em `e7713307` → `346935d1`):
 - **Chave de cache por conteúdo + revisão explícita:**
   `ShaderCacheKey = Hash(bytecode_bytes, guest_stage_and_header, translate_policy_bits, translator_revision)`.
   Trocar qualquer política que afeta tradução ou incrementar `translator_revision` nunca reutiliza
-  entrada antiga silenciosamente.
+  entrada antiga silenciosamente. Revisão manual esquece: um corpus dourado de shaders sintéticos
+  commitado cobra — o teste falha se o SPIR-V de alguma entrada muda sem a revisão subir. Entram na
+  chave também os campos de `DeviceCaps` que mudam o SPIR-V emitido.
 - **Falha fechada e visível:** instrução desconhecida ou bit não modelado gera erro explícito e
   contador (no `exact` recusa; mitigação com aviso só se declarada em política).
 - **Compilação fora do caminho do quadro:** quando habilitada por política, o `Shader Compile Pool`
@@ -703,6 +793,108 @@ estourar o L2 em `e7713307` → `346935d1`):
   - `WindowSurface(NativeWindowHandle)` — swapchain Vulkan na janela/slot do frontend;
   - `HeadlessTarget` (`VK_EXT_headless_surface` / offscreen) — replay `.vrtrace`, testes na nuvem
     e screenshots determinísticos.
+
+### 8.5 Carga e gargalos medidos no `Vibeden` (entrada do desenho, não meta)
+
+**Fonte e grau.** Pacote `2026-12-09/vibeden-logs-20261209-012844.zip` da branch `logs` do
+`Vibeden`; rodadas `20261209-012249` (Ocarina), `-010552` (FE) e `-011415` (Bananza), lidas com
+`tools/perf-report/perf_report.py` (janela de 20 s) e nos blocos `EDEN_BACK_THREAD_STATS` (um bloco
+de 4 s por rodada, que pode ser outro trecho dela: vale a razão entre linhas, não o produto com a
+tabela por quadro). Máquina: Ryzen 7 5700X + RTX 5060 Ti (610.88), perfil `medio`,
+`render_thread=on`. **Ressalva:** build `da30d06` *with local changes* — hash do cabeçalho do log,
+que não resolve no `dev` remoto, com árvore suja recompilada entre rodadas. Dimensiona classes de
+custo, não compara braços. N = 1 por jogo nas tabelas; nas repetições do dia, Ocarina 52,8–55,7 FPS
+com um ponto em 40,7 e FE 53,2–53,5 com um em 38,9. Nada aqui foi medido no `VibeRden`.
+
+| Por quadro (ms de trabalho da thread mais ocupada do grupo) | Ocarina | FE | Bananza |
+| --- | --- | --- | --- |
+| FPS (mediana do quadro) | 55,5 (17,9 ms) | 53,2 (18,8 ms) | 47,8 (20,9 ms) |
+| Draws | 2.637 | 3.747 | 7.692 |
+| Decodificação (`front`) | 11,2 | 10,7 | 8,7 |
+| Coerência e recursos (`back`) — µs por draw | 16,2 — 6,54 | 15,5 — 4,18 | 16,2 — 2,20 |
+| Gravação Vulkan (`render`) + espera ativa | 8,1 + 44% do tempo | 8,0 + 33% | 9,1 + 39% |
+| Thread principal do jogo | 14,8 | 14,7 | 4,9 |
+| `front` parado esperando o `back` | 5,3 | 0,0 | 2,0 a 7,9 ¹ |
+| `front` parado esperando o guest | 0,5 | 8,1 | 0,8 |
+
+¹ O resumo dá 2,0 ms; a linha por chamador do mesmo log soma 380 ms/s (corte de lista 282 + lista
+escrita pela GPU 99). As duas contas não fecham; fica a faixa.
+
+| Por segundo | Ocarina | FE | Bananza |
+| --- | --- | --- | --- |
+| Draws / dispatches de compute | 143.681 / 7.823 | 169.726 / 10.916 | 367.678 / 624 |
+| Bindings de uniform / de storage | 405.181 / 321.656 | 1.001.525 / 155.093 | 577.155 / 124.193 |
+| Relatórios de contador | 129.235 | 213 | 195 |
+| Submissões ao host / `WaitForIdle` | 1.217 / 5.689 | 1.633 / 5.765 | 1.609 / 3.658 |
+| Leituras da CPU que forçam sync × custo | 98 × 2,96 ms | 51 × 1,76 ms | 56 × 0,47 ms |
+| Imagens criadas / destruídas | 83 / 58 | 0 / 0 | 0 / 0 |
+| SVCs | 185.569 | 32.623 | 67.768 |
+| Escritas pelo callback lento / que alcançam cache | 1,46 M / 50.048 | 2,42 M / 9.808 | 2,44 M / 704 |
+
+**O que limita cada jogo** (leitura das tabelas; *hipótese* até repetir com árvore limpa):
+- **Ocarina:** vazão do `back` mais idas e voltas à GPU — leitura de produtor (5,3 ms/quadro,
+  §7.3) e acquires de semaphore no stream que drenam (118–139/s, 230–274 ms/s).
+- **FE:** a thread principal do jogo (o `front` passa 8,1 ms por quadro sem comando para ler); o
+  `Vibeden` atribui a código JIT, SVC e wake de workers (§5.3).
+- **Bananza:** listas de comando escritas pela GPU (25 mil entradas/s caem em corte; ~2 drenos por
+  quadro a ~2,9 ms pela linha por chamador) mais a vazão do `back`.
+- Nos três o `back` serial trabalha 15,5–16,2 ms por quadro: uma thread no teto.
+
+**Regras fixadas agora** (baratas, não mudam o `exact`):
+1. **Orçamento por operação é número da âncora.** A 60 FPS o Bananza dá 16,67 ms ÷ 7.692 =
+   2,17 µs por draw a cada estágio serial, e o `back` do `Vibeden` gasta 2,20. A âncora de cada
+   cena (`docs/status.md` §3) carrega µs por draw por estágio, não só FPS.
+2. **O livro-razão do quadro fecha.** No nível `Frame`, o tempo de cada estágio sai dividido por
+   causa, e `unattributed` é categoria com teto. No resumo do `Vibeden`, 74–80% do tempo de parede
+   do `back` cai em "other busy" (não atribuído), e os piores quadros (57–166 ms) saem com 0
+   pipelines compilados e ≤ 1,3 ms de upload de imagem — cauda sem dono.
+3. **Tudo que para ou corta conta por motivo:** submissão ao host, fim de pass, corte de lista,
+   espera do `Front`, leitura de produtor, espera na trava de compilação do JIT. Submissão ao host
+   só por motivo nomeado (fence com waiter, leitura de volta, present, pressão de memória): o
+   `Vibeden` faz ~22–34 por quadro; o `Longshot` reporta 6 para ~2.190 draws
+   (`Longshot/docs/dev/reference/parallel-replay.md:10-11`).
+4. **Nenhuma thread da sessão faz espera ativa por padrão.** Giro é política com orçamento no log
+   (a `render` do `Vibeden` gira 33–44% do tempo).
+5. **Acquire no stream nunca vira dreno** (soma-se às regras de §5.3). Liberador já decodificado →
+   aresta de dependência (`DepTicket`) até o `WorkSeq` dele; liberador ainda não visto → o canal
+   suspende numa condição nomeada (release naquele endereço) e o `Front` segue nos outros canais.
+   Tipo de acquire não suportado é lacuna contada.
+6. **Palavra de lista escrita pela GPU tem duas classes.** Parâmetro de chamada de forma conhecida
+   (contagem, base, instância) viaja como operando tardio/indireto (§8.1), sem espera; palavra que
+   muda a decodificação é espera nomeada no produtor, com leitura de volta adiantada por histórico
+   (`readback_eager`, §7.3). A recusa de carregar conta por motivo.
+
+**Candidatos a decidir no primeiro trace pesado** (cada um nasce com chave, `verify` e contador):
+- **Lastro de buffer na GPU — decisão D5 (`docs/status.md`).** No `Vibeden`, `buffers` +
+  `stage buffers` são o maior item atribuído do `back`: 21,3 / 25,2 / 31,9% do tempo de parede
+  (≈ 3,8 / 4,7 / 6,7 ms por quadro), porque cada binding de uniform é uma decisão de cópia (até
+  1 milhão/s no FE; 81–111 MiB/s copiados). Três formas atrás do mesmo `RenderPacket`
+  (`Handle<Buffer>` + offset):
+  - **(a) cópia por binding** — o `exact`; custo proporcional a bindings e bytes.
+  - **(b) import sem cópia** do mapeamento do guest (`VK_EXT_external_memory_host`, presente nos
+    dois hosts de referência com alinhamento de 4.096 — `Vibeden/docs/reference/host-*/`): binding
+    O(1), mas em GPU discreta a leitura cruza o PCIe (o `Longshot` cita ~110 ms de GPU por quadro
+    noutro jogo, `Longshot/gpu/vk/vk_memory.cpp:5020-5028`).
+  - **(c) espelho versionado por página** — um buffer do host por mapeamento; página com geração
+    de escrita nova sobe uma vez no primeiro uso de cada submissão do guest; binding O(1); escrita
+    da GPU volta pelo pouso de §7.3. É o que o `Longshot` faz em GPU discreta
+    (`Longshot/gpu/vk/vk_memory.cpp:1-8, 5020-5028`).
+
+  Recomendação: (c). *Hipótese:* a fronteira de coerência do espelho pode ser a submissão do guest
+  (no console a GPU lê na execução, depois dela); o `verify` contra (a) conta à parte a escrita da
+  CPU que chega durante o consumo da mesma submissão. Experimento: mesmo trace nas três formas,
+  µs por draw do `Back` e bytes por quadro.
+- **Relatórios de contador em O(1):** o Ocarina emite 129 mil por segundo. Um destino por arranjo
+  contíguo e uma cópia por fence (soma-se a `949b82ff`, §8.2.2).
+- **Pool de imagens por chave:** o Ocarina cria 83 e destrói 58 imagens por segundo em regime —
+  alvos transitórios em offsets que andam a cada quadro. No `Longshot` um pool curto destruiu
+  ~22.000 imagens em 100 s, ~20% da thread de render (`Longshot/gpu/vk/target_pool.h:1-6`). Imagem
+  descartada por troca de alvo volta a um pool por `(formato, extensão, amostras, uso)` com
+  geração nova e retenção de 2–3 quadros; `images_created/s` em regime é contador de saúde.
+- **Unidade de passagem entre estágios:** 167–377 mil pacotes por segundo, com o anel de 256
+  chegando a 229–255. Bloco de arena por lote em vez de pacote por draw.
+- **Espera na compilação do JIT:** a trava de compilação soma 10,2 s (Ocarina) e 3,2 s (Bananza)
+  de espera na sessão. Cache persistente de tradução fica aberto (§12).
 
 ---
 
@@ -803,7 +995,11 @@ Inspirada em `Vibeden/src/common/policy.h`, com validação automática em teste
   - plataforma, CPU, GPU, versão do driver Vulkan e Validation Layers ativas;
   - `[Policy] effective:` todas as políticas com modo efetivo, origem (`default`/`profile`/`env`) e
     notas de mitigação ativas;
-  - título (ID/nome), layout de memória configurado e se há perfil de usuário carregado.
+  - título (ID/nome), layout de memória configurado e se há perfil de usuário carregado;
+  - nível de ISA com que cada binário foi compilado (crates e ponte C++) e features do host;
+  - identificador da rodada e, no fecho, marcador de fim — `clean`, `quit_requested` ou ausente —,
+    para a automação separar saída normal, saída pedida e morte
+    (`Longshot/host/hos_crash_record.h:4-19`).
 - **Saúde explícita do guest em `TelemetrySnapshot` e `viberden-control::status()`:**
   - Expõe contadores monotônicos `svc_breaks`, `unmapped_faults`, `oom_alloc_failures`,
     `gpu_device_errors` e `verify_mismatches`.
@@ -852,6 +1048,12 @@ servidor local JSON-RPC opcional (para CLI, automação e depuração ao vivo):
   `frame_dump()`.
 - **Perfis por título:** leitura/escrita dos arquivos de perfil por título (dados visíveis e
   editáveis pelo usuário na UI ou manualmente em texto).
+- **Servidor local, limitado e de erro fechado:** socket Unix `0600` com conferência do par ou
+  named pipe que recusa cliente remoto, nunca TCP; limites declarados (tamanho de linha, clientes,
+  pedidos em espera) e, estourou, a resposta é um erro do `enum` fechado, não fila sem teto
+  (`Longshot/docs/dev/reference/control-bridge.md:54-62, 79-84, 113-118`). Todo pedido é aplicado
+  pela thread dona do dado numa fronteira de quadro; acesso à RAM do guest (`read_mem` e qualquer
+  escrita) é camada à parte, desligada por padrão e declarada no log.
 
 ### 11.2 Overlay (decisão preservada para a fase de UI/Temas)
 Como o núcleo não assume posse exclusiva da janela, duas opções permanecem viáveis sem reescrever
@@ -886,6 +1088,7 @@ contra traces reais. Antes do trace, fixe só o barato e difícil de retroajusta
 | Costuras de bring-up: formato de tabela declarativa de serviços + `ServiceGapReport`, formato de tabela ISA declarativa e formato `.vrshader` (§14) | Ferramentas de bring-up construídas junto ao 1º consumidor (Fase 1/2): `viberden-cli inspect`, `shader scan`/`sweep`, oráculo `nvcc -cubin`/`nvdisasm`, `dump_shader`, `capture_rdc`, `reject_shaders`, RADV/ACO offline |
 | Pontos de ligação do porte Android (§15): estado lógico em página do guest e proteção em página do host sondada, arena fastmem como capacidade, `TitleSource`/`HostFs`, `NativeWindowHandle` como enum, `DeviceCaps` como dado, cross-check `aarch64-linux-android` dos crates puros, `.vrtrace` independente do host | O porte em si: backend arm64 do `dynarmic` ou NCE, Adreno/Mali, frontend Kotlin, SAF |
 | Fronteira `viberden-control` + `PresentTarget` desacoplado de toolkit (§11) | Estratégia definitiva de composição do overlay de temas |
+| Carga medida como entrada (§8.5): µs por draw por estágio na âncora, livro-razão do quadro com `unattributed`, contagem por motivo, sem espera ativa por padrão, acquire sem dreno, duas classes de palavra de lista, estado `Volatile` reservado, fatos de plataforma num só lugar (§14.1) | Lastro de buffer (D5), `page_rewatch`, `fastmem_fault_site`, `producer_cpu_write`, `readback_eager`, pool de imagens, bloco de arena por lote, trava do kernel por balde de endereço e cache persistente de tradução do JIT |
 
 ---
 
@@ -909,6 +1112,8 @@ regra de conduta de agente pertence a `AGENTS.md`. *Grau: os hashes foram confer
 | Commits com 5–8 efeitos e até +4.313 linhas (`5531e8c5`, `f334540b`, `d45aa989`); o pânico do Ocarina só foi isolado porque existia chave por otimização (`56a4d2dc`) | 1 efeito por commit; toda otimização — CPU **e GPU** — nasce desligável por nome; `git bisect run` sobre replay de trace. |
 | Experimento isento de testes morando na branch de integração quebrou a verificação alheia por 3 dias (`6fc7c346`) | Experimento vive em branch própria; na integração o comando único continua verde. |
 | Rotas de automação com esperas em quadros e limiares por máquina; a automação mascarou um pânico que era 100% pela via normal (`3f9b7fbb`) | Rota espera condição do guest, não tempo; medição por replay; 1 partida pela via normal antes de promover. |
+| Ruído entre rodadas maior que o efeito: no pacote de 09/12, Ocarina 52,8–55,7 FPS com um ponto em 40,7 e cauda `>40 ms/min` em dois patamares (1–2 e 15–26), em árvore suja — não dá para separar ruído de mudança | Ruído é amostrado **durante** a rodada e ela sai marcada `noisy` (`Longshot/docs/dev/developing.md:241-247`). Efeito menor que o ruído entre rodadas mede-se por A/B alternado dentro da mesma rodada, descartando os quadros de transição (`Longshot/host/hos_ab.c:1-18`) — só para chave que pode mudar entre dois usos sem invalidar o que o outro lado construiu. |
+| "Passou" que pulou | Pulo não é verde (`Longshot/docs/dev/standards.md:90`): caso pulado falha o comando único, e o replay em lavapipe prova que rodou — dispositivo, validação ligada e contagem > 0 (`Longshot/tests/run_vulkan_fixtures.py:1-5`). |
 | Logs dentro do git (branch de 408 MiB) e regra de retenção que apagava a sessão em curso | Logs ficam fora do repositório, com retenção definida desde o primeiro dia. |
 | Tabelas mantidas à mão envelhecem (índice de código tocado 73 vezes, tabela de sites de estatística vermelha) | Tabela é gerada do código ou não existe — vale também para as ~60 citações de commit deste documento: um check confirma que cada hash resolve. |
 
@@ -940,6 +1145,27 @@ desde a Fase 0/1 (ver comandos em [`docs/tools.md`](tools.md)):
 4. **Caminho rápido de implementação:** cada lacuna traz os dados exatos para cruzar com a
    referência (`Vibeden`/`xLichx`), implementar na tabela declarativa com validação de entrada no
    ponto de consumo e adicionar teste unitário CMIF puro sem precisar abrir o jogo.
+5. **Fatos de plataforma num só lugar (`viberden-hw-spec`), cada um com duas fontes.** Para o
+   Switch 2: 6 núcleos da aplicação (§5.1); contador a 31,25 MHz, contra 19,2 MHz no Switch 1
+   (`Vibeden/src/core/hle/kernel/svc/svc_info.cpp:225`, `Longshot/host/hos.h:158`); 9.809 MiB de
+   memória da aplicação no arranjo de 12 GB
+   (`Vibeden/src/core/hle/kernel/board/nintendo/nx/k_system_control.cpp:136`,
+   `Longshot/host/hos_mem.c:120-121`). *As duas fontes não são comprovadamente independentes.*
+   `CNTFRQ_EL0`, conversão de tick e `svcGetInfo` leem o mesmo fato: converter com 19,2 MHz deixou
+   as esperas 1,63× mais longas (`Longshot/host/hos_thread.c:2119-2122`), e o SDK aborta na
+   inicialização se a frequência não for 31.250.000 (`Longshot/host/mkw_glue.c:1010-1011`).
+6. **Casos-semente de regressão do kernel**, cada um um defeito real do `Longshot`, escritos como
+   teste puro antes do primeiro jogo: o bit "há waiter" é gravado antes de soltar o mutex
+   (`Longshot/host/hos_svc.c:182-185`); a passagem de mutex é CAS, não store simples (`:214-216`);
+   `QueryMemory` devolve o vão livre inteiro (`:376-381`); só página recém-mapeada lê zero
+   (`Longshot/host/hos_mem.c:596-602`).
+7. **Guest sintético do próprio repositório:** NSO, NPDM e RomFS montados em Rust a partir de A64
+   escrito à mão, com o resultado esperado declarado
+   (`Longshot/builder/crates/synthetic-game/src/lib.rs:1-16`, que monta com clang). Aqui as
+   palavras A64 saem de um montador mínimo do próprio teste, sem toolchain C, para a nuvem rodar
+   loader + kernel + CPU sem ROM — é o "caso de regressão que roda sem o jogo".
+8. **Chamadas implementadas também contam:** histograma por SVC e por comando atrás de chave
+   barata, entrada do orçamento de §5.3 (`Longshot/host/hos.h:17-33`).
 
 ### 14.2 Shaders Maxwell / Ampere (`viberden-shader` + `viberden-cli shader`)
 1. **ISA declarativa com cobertura total de bits + oráculo `nvcc -cubin`/`nvdisasm`:** instruções Maxwell

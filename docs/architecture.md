@@ -97,6 +97,31 @@ tradução ou política pode depender de Vulkan, janela, OS ou FFI.**
 - **Fatos de hardware (`viberden-hw-spec`):** registradores, offsets, bitfields, formatos e hashes
   de macro são declarados como dados (não copiados como código imperativo do `Vibeden`) e
   conferidos contra segunda fonte (`rnndb` / `deko3d`) sempre que aplicável.
+- **Unidades e índices tipados, não só endereços:** `ByteLen`, `WordCount` e `PageIndex` são
+  newtypes distintos dos endereços, e existe **uma única API de tradução** (sem variante que
+  devolve "base da página"). Evidência: `Vibeden 5982c380` (contagem em words usada como bytes num
+  clear), `f2f538ee` (máscara aplicada ao índice da página em vez do endereço), `a63f3879`.
+- **Chave de cache/hash é struct sem padding** (`derive(Hash, Eq)` ou bytes via `zerocopy`), nunca
+  hash por prefixo de tamanho variável nem `memcmp` sobre padding. Mutação obrigatória: "mudar o
+  campo muda a chave". Evidência: `Vibeden eaf78ce0` (line stipple fora do prefixo hasheado →
+  pipeline errado vindo do cache em disco), `d1b1aa89` (padding de stack tornava payloads iguais
+  diferentes).
+- **Teste exercita o componente de produção, nunca um dublê copiado à mão** (evidência:
+  `Vibeden 8dcbeb8d`, modelo `Back` duplicado no teste; `07aa72ca` e `db6cd540`, dois caminhos para
+  a mesma coisa com só um deles respeitando a entrada/chave).
+- **Coleções de sessão têm teto e gauge** (evidência: `Vibeden 857a66a6`, lista que crescia a
+  sessão inteira sem leitor) e **varreduras com callback devolvem `ControlFlow`** (`2957e1e7`:
+  callback que "parava" a varredura nunca parou).
+- **Toolchain fixada e igual nos dois PCs:** `rust-toolchain.toml` + `Cargo.lock` versionados; o
+  compilador C++ da ponte `dynarmic` também é fixado e sai no log (evidência: `Vibeden 71414012` —
+  dois MSVC diferentes entre os PCs, LTCG derrubando o link com `C1001`, e uma partida "boa"
+  medida sem LTCG).
+- **Verificação das ilhas `unsafe` e de todo código lock-free:** `cargo miri test` nos crates puros
+  e nas estruturas de fila/publicação, `loom` em toda estrutura lock-free própria e TSan nos
+  testes de `viberden-host-mem`. Primitiva de sincronização própria só com teste `loom`; o padrão
+  é `std`/`parking_lot`. Evidência: `Vibeden 3c88b753` (wake espúrio e truncamento `u32` num
+  `Event::WaitFor` próprio), `1d0715d3` e `1fbb12c7` (publicações que precisaram virar `SeqCst`).
+  *Grau: hipótese quanto à eficácia — nenhuma dessas ferramentas rodou ainda aqui.*
 
 ---
 
@@ -190,6 +215,10 @@ pub struct Handle<D> {
 - Armazenados em arenas contíguas (`SlotMap<D, T>`) com vetor paralelo de `generation: u32`.
 - Lookup com geração vencida nunca gera UB nem ponteiro pendente: retorna `Err(StaleHandle { ... })`
   e contabiliza evento.
+- **Sem wrap silencioso:** slot cuja `generation` chega a `u32::MAX` é aposentado (contado), não
+  reutilizado. Qualquer sequência truncada para caber num plano por página usa aritmética serial
+  com janela declarada e teste de virada (evidência: `Vibeden 54b93bbc`, carimbo `u32` comparado
+  sem aritmética serial; os fatos de §4.2 são `u64` e não truncam).
 
 ### 4.4 Decisão pura, preparação idempotente e validação por valor lido
 - **Decidir é puro e devolve motivo:** funções como `decide_buffer_action(...) -> (BufferAction,
@@ -200,6 +229,18 @@ pub struct Handle<D> {
 - **Resultado guardado vale pelo que leu:** toda entrada de cache/memo guarda o `ContentEpoch`,
   `MappingEpoch`, `ViewGen` ou hash do que efetivamente leu, nunca confiando cegamente numa
   notificação que pode não chegar.
+- **A decisão viaja com a operação:** política e configuração são lidas **uma vez por operação**,
+  de um snapshot imutável resolvido na criação da `Session`; o resultado da decisão segue como
+  campo do `GpuOp`/`RenderPacket`. Proibido reler setting entre decidir e executar e proibido
+  `static`/`OnceLock`/`thread_local` guardando política ou env. Evidência: `Vibeden c181a5e6`,
+  `0a4f8117`, `879a7129` (quem decidiu e quem executou leram a exatidão em momentos diferentes e
+  discordaram), `4fb2e022` (valor cacheado antes de carregar o perfil do jogo).
+- **Dirty por consumidor:** um bit *clear-on-read* tem exatamente um consumidor, que é quem o
+  limpa. Se dois estágios precisam saber "mudou desde a última vez que olhei", cada um compara
+  uma geração copiada por valor. O mapa registrador → conjunto de flags é gerado de
+  `viberden-hw-spec` (um registrador pode levantar mais de uma). Evidência: `Vibeden afb8165d`
+  (duas flags disputando a mesma palavra da tabela), `6542c702` e `8fa081dd` (flag presa/re-levantada
+  na visão da segunda thread), `b8cd8bf5`.
 
 ---
 
@@ -270,6 +311,23 @@ corretude e o oráculo do modo `verify`.
     atrás de política (`gpu_threading=exact|split|verify`).
   - Se gravação Vulkan virar teto medido, uma `GpuRender` thread consome pacotes imutáveis de
     `Handle<Domain>` + parâmetros copiados emitidos por `GpuBack` — **nunca ponteiros para caches**.
+- **O custo do split não é a fila, é cada consumidor que precisa de resultado visível ao guest na
+  ordem.** No `Vibeden` isso virou ~10 políticas em 2 dias (`posted_blit`, `posted_buffer_ops`,
+  `posted_fence`, `wfi_guest_sync`, `list_cut_*`, `coalesced_signal_wait`, `compute_sides`,
+  `payload_query_on_engine`; `7f0e3791`, `6d9373ba`, `09289167`). Por isso o contrato de `GpuOp`
+  em §8.1 declara desde já as escritas em memória do guest e os operandos tardios.
+- **Regras de ordem já escritas para quando houver split** (valem para qualquer par de threads):
+  1. transição de estado, publicação e wake acontecem **na mesma função** (evidência:
+     `Vibeden 796cad03`, `48d5d1bb`, estado marcado sem passar por quem publica e acorda);
+  2. par *store → load* entre duas threads usa `SeqCst` ou uma única palavra atômica —
+     `Release`/`Acquire` só serve para publicação de mão única (evidência: `1d0715d3`, `595b7b19`);
+  3. todo agregado de pendências é consultado com teto `up_to: WorkSeq` (evidência: `98273caa`,
+     fence contando lotes de pacotes posteriores);
+  4. nenhuma espera acontece segurando guarda de outro subsistema (evidência: `f43c9dce`);
+  5. wake só para waiter contado (evidência: `94a99458`, `WakeByAddressAll` por pacote sem ninguém
+     esperando);
+  6. threads da sessão nascem num único ponto, com nome e posicionamento (evidência: `e484d4d4`,
+     HostTiming a 98% no mesmo núcleo físico do front por ter nascido antes do default).
 
 ---
 
@@ -298,7 +356,24 @@ exatamente o mesmo contrato (selecionado via enum fechado, sem `dyn` no caminho 
   (`cpu_jit_off=...`), sem recompilar (evidência: `Vibeden 56a4d2d`, `a0992e8`).
 - **Base do `dynarmic`:** partir da árvore `dynarmic` já otimizada do `Vibeden` (que ganhou
   `+21,4%` no FE em `f334540`, já com correções de `01f4803`..`8001497`), sempre validada contra
-  `InterpA64`.
+  `InterpA64`. **Decisão em revisão (ver `docs/status.md`):** essa árvore acumula 7.555 linhas em
+  38 arquivos desde `5531e8c5` (medido: `git diff --shortstat 5531e8c5~1 HEAD -- src/dynarmic`),
+  o defeito de `4bcd3ca3` levou um dia com suspeito errado desligado por padrão (`48288a5e` →
+  `80014977`) e 4 dos testes das correções passavam com a correção revertida (`c1374ad4`).
+- **O oráculo roda nas duas ABIs.** O `jit-oracle` do `Vibeden` achou o defeito de regalloc (12 de
+  1.800 programas divergiam) mas declara não cobrir os registradores fixados do Windows nem o
+  `FPSR` (`2e77e2e`), e o defeito real só corrompia memória "com 5 GPRs fixados no Windows"
+  (`4bcd3ca3`). `viberden-cpu-oracle` faz parte do `cargo test` no Windows, não só na nuvem, e
+  compara `FPSR`.
+- **`cpu_backend=verify` exige ordem total:** roda em modo 1 núcleo (ou lockstep); com vários
+  núcleos livres a comparação de memória é não determinística e não vale como veredito.
+- **A guarda de "alocação de registrador com desvio aberto" fica ligada em `verify` e em debug**
+  (`Vibeden 97e7c73d`): transforma a classe do `4bcd3ca3` em falha imediata na emissão.
+- **Instrumentação pode esconder o defeito:** o verificador em tempo de execução não reproduziu o
+  pânico (`a0992e85`). Bissecção por chave (`cpu_jit_off`) vem antes de instrumentar, e toda
+  otimização nasce já com a sua chave — a do `f334540b` entrou sem nenhuma (`56a4d2dc`).
+- **Máscara de features do host no JIT** (fingir host sem FMA/AVX) para que correções dependentes
+  de CPU tenham teste que falha sem elas (evidência: `c1374ad4`).
 
 ### 6.3 Regras estritas da fronteira FFI (`viberden-cpu-dynarmic`)
 Baseadas na superfície real de `Vibeden/src/core/arm/dynarmic/arm_dynarmic_64.h` (~15 callbacks):
@@ -324,7 +399,11 @@ Baseadas na superfície real de `Vibeden/src/core/arm/dynarmic/arm_dynarmic_64.h
      3. Se o endereço não está mapeado no processo do guest: **não engole nem dá crash silencioso**
         — reencaminha via exceção estruturada do núcleo com log completo (PC, endereço, tamanho,
         layout de memória ativo e última falha `OutOfMemory` do kernel HOS se houver; evidência:
-        `Vibeden f29acd0`, Bananza morrendo em ponteiro nulo sem log com `Memory_8Gb`).
+        `Vibeden 3cf42171`, Bananza morrendo em ponteiro nulo com `Memory_8Gb` num título de 12 GB
+        e reserva recusada sem log). O layout de memória padrão deriva da plataforma do título
+        (Switch 1 / Switch 2), não de uma configuração global; trocá-lo é política. *Hipótese em
+        aberto no `Vibeden`: o jogo pode se dimensionar por `svcGetInfo` e morrer sem nenhum
+        pedido recusado — por isso o layout efetivo sai no bloco fixo do log.*
 5. **Vida útil:** o ponteiro da arena fastmem entregue ao `dynarmic` vive na `Session` e o objeto
    `DynarmicA64` é destruído na fase `StoppingProducers`, estritamente antes da liberação da
    `GuestMemory`.
@@ -343,9 +422,13 @@ Baseadas na superfície real de `Vibeden/src/core/arm/dynarmic/arm_dynarmic_64.h
   `(GpuVAddr, size)` assumindo 1 faixa física contígua. Toda tradução passa por
   `AddressSpace::translate_span(gpu_va, size)` retornando um iterador de segmentos
   `SpanSegment::Mapped { paddr, len, epoch: MappingEpoch } | SpanSegment::Unmapped { len }`
-  (com re-tradução caso `MappingEpoch` mude entre segmentos; evidência: `Vibeden 6dd9ce3d`,
-  `cee8ec0e`, `5982c380`, `7c93c0e7`, `a95444c5`, `6c31a7ce` — 6 bugs num único dia por assumir
-  continuidade GPU→física).
+  (evidência: `Vibeden 6dd9ce3d`, `cee8ec0e`, `7c93c0e7`, `a95444c5` em 2026-12-04 e `6c31a7ce`
+  em 12-01, por assumir continuidade GPU→física ou reter tradução através de uma espera).
+- **A operação consome os mesmos segmentos que validou.** Guarda, teste de páginas e execução
+  usam um único objeto de segmentos; se o `MappingEpoch` mudou depois de qualquer espera, a
+  operação inteira é **revalidada** (guarda, páginas, carimbos), não apenas re-traduzida.
+  Re-traduzir na hora de operar foi o próprio defeito em `Vibeden ece8a799` e `7795062f`
+  (cópia/clear caindo em páginas que ninguém verificou).
 
 ### 7.2 `PageLedger` limpo por sessão
 Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo limpo desde o dia 1:
@@ -365,6 +448,39 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
   - `mapping_epoch`: `MappingEpoch` para detectar remapeamentos/aliasing.
 - **Invariante de *quiet state*:** página com write-watch desprotege na primeira escrita CPU e só
   rearma quando a GPU voltar a cacheá-la (evita storm de page faults que derruba de ~50 para 6 FPS).
+- **Uma máquina de estados de proteção por página, não planos independentes.** Estados:
+  `Untracked` → `Armed` (write-watch) → `Quiet` (escrita vista, desprotegida) e `Producer`
+  (sem acesso até pousar) → `Landing(GpuFenceSeq)` → `Untracked`/`Armed`. Regras:
+  1. **armar antes de ler:** a GPU protege a página e só então lê os bytes; a proteção é a
+     barreira que ordena o store da CPU contra a leitura (evidência da janela armar × store:
+     `Vibeden 2f8b13f6`, `b0a76816`, textura com bytes velhos);
+  2. **`Producer` nunca é `Quiet`:** página com dado da GPU não devolvido ou pouso pendente fica
+     sem acesso de leitura e de escrita, então toda escrita parcial da CPU pousa antes. Sem isso o
+     item 2 do pouso seguro (§7.3) não teria de onde saber "a CPU escreveu desde o epoch"
+     (evidência: `d4fc45c5`, página com download pendente classificada quiet);
+  3. **desarme por geração:** só desarma quem apresenta a geração do arme e o readback confirmado
+     (evidência: `cef42c45`, `48125fe2`, `939d342d` — segundo leitor desarmando com o download do
+     primeiro em voo, registros do mesmo fato dessincronizados);
+  4. **dono por página é contagem, não bit**, quando mais de um recurso cobre a página
+     (evidência: `e14fe404`);
+  5. transições de proteção são agrupadas por faixa contígua e puladas quando o estado não muda
+     (evidência: `b2db1cfa`, `NtProtectVirtualMemory` em 4,0% da thread de GPU no Ocarina).
+- **Dois mapeamentos da RAM do guest:** a visão fastmem leva as proteções; a visão de serviço do
+  emulador é sempre leitura/escrita e **só é usada através dos dois pontos únicos abaixo**.
+- **Ponto único de leitura e ponto único de escrita fora do fastmem.** Toda leitura do emulador
+  (callbacks do interpretador, cópias em bloco, IPC/HLE, kernel, `dc ivac`, e o próprio `Front` ao
+  ler GPFIFO, dados inline, QMD e listas) passa pelo mesmo decisor que o read-trap; toda escrita
+  do emulador na RAM do guest (relatório de query, release de semaphore, DMA, inline-to-memory,
+  pouso de readback, HLE) passa por um único caminho que sobe `ContentEpoch` e avisa os dois
+  domínios. Evidência: `Vibeden dfe35690` (só `Read<T>` consultava o mapa; block/copy iam direto),
+  `4d29c416`, `a27a74c6`, `e14d36e8` (escritas do emulador sem aviso → uniforme retido velho).
+- **Oráculo do read-trap:** o `exact` arma só páginas `Producer` (o modo `owner` do `Vibeden`, que
+  lá só virou padrão depois de um `verify` com mapa sombra e 6 correções: `f873a5e1`, `eb13ab21`).
+  Aqui a política nasce com o modo `verify` (confere, na leitura, os bytes do guest contra os
+  recursos vivos que cobrem a página) para que a marcação `Producer` tenha quem a desminta.
+- **Páginas reescritas todo quadro** pagam 1 fault por página por quadro no quiet state. O
+  `Vibeden` mediu o teto de não re-proteger (`42dd5b7d`); aqui fica como política a decidir no
+  primeiro trace pesado, não como invariante. *Grau: hipótese quanto ao tamanho do efeito.*
 - **Mixing de endereços alinhados:** tabelas de hash / pools indexados por endereço de guest
   (alinhados a 256 B ou 4 KiB) aplicam bit-mixing obrigatório nos bits baixos para evitar colisões
   (evidência: `Vibeden 77c0ca4`, colisão 16× em `UniformPool` alinhado a 256 B).
@@ -424,6 +540,25 @@ e permitindo inserir anéis SPSC depois sem reescrever os estágios:
     → grava `VkCommandBuffer`, submete com timeline semaphore (`GpuFenceSeq`), alimenta GC
 ```
 
+**Contrato de `GpuOp` / `RenderPacket` (o que precisa existir antes de qualquer split):**
+- Além de `reads`, `bound_attachments` e `actually_written_attachments`, todo `GpuOp` declara
+  **`guest_memory_writes`**: as faixas da RAM do guest que a operação escreve pela GPU ou pelo
+  emulador (relatório de query, release de semaphore/QMD, DMA, inline-to-memory, WFI). É o que
+  permite a quem vem depois esperar só "até o último escritor desta faixa" em vez de um dreno.
+- **O `Recorder` nunca lê RAM do guest.** Operando cujo valor depende de bytes que a GPU ainda vai
+  escrever (tabela de handles, lista indireta, contagem) viaja como **operando tardio** no
+  `RenderPacket` e é resolvido na gravação, a partir do recurso da GPU. Evidência: `Vibeden
+  fd9ab264`, `3b5f8030`, `493421cb` (o Back tinha de "emprestar" o draw e esperar o render para
+  ler a tabela: 27 esperas/s no FE).
+- **Invariância de fragmentação do `Front`:** o mesmo stream de comandos entregue palavra a
+  palavra ou em rajada produz a mesma sequência de `GpuOp` (teste obrigatório). Evidência:
+  `Vibeden 9fca3e8f` (rajada escrita antes das palavras avulsas anteriores), `8dcbeb8d` (fim de
+  laço instanciado desenhando de novo).
+- **Laço de realimentação nos dois sentidos:** draw que amostra um attachment ligado **encerra** o
+  pass se esse attachment foi escrito desde a abertura (cor e depth), e **não encerra** se só foi
+  carregado. O sentido "não encerra" é o `27d5598`; o sentido "encerra" faltava para cor e deu
+  leitura não ordenada — a AMD devolveu 0 em blocos de 64×64 (`Vibeden 10145453`, Bananza).
+
 ### 8.2 Invariantes estruturais de velocidade e anti-remendo (fixados no dia 1)
 Estes itens são **baratos de fixar do zero** e atacam diretamente as causas raiz dos remendos e
 regressões recorrentes no `Vibeden` (incluindo os incidentes dos últimos commits de 2026-12):
@@ -441,7 +576,11 @@ regressões recorrentes no `Vibeden` (incluindo os incidentes dos últimos commi
 | Explosão de `VkRenderPass`/`VkFramebuffer` e destruição síncrona de `VkImage` (`90891fe1`) | **Baseline Vulkan 1.3+:** `dynamic_rendering`, `extended_dynamic_state` (1/2/3), `timeline_semaphore` (`GpuFenceSeq`), `graphics_pipeline_library` e **`AsyncVkFreeQueue`** fora do caminho do draw. |
 | Queries fragmentadas, relatórios de 16 B cortando página e occlusion em clear (`09210ad4`, `577b4656`, `949b82ff`) | `QueryCache` marca cobertura exata em bytes (16 B completos), empacota spans com **1 barreira por lote**, e nunca inicia occlusion query em `loadOp = CLEAR` adiado. |
 | `RangeSet` em árvore, heap em batches, `SCOPE_EXIT`, hash 256 B (`fd5128a4`, `588bab99`, `77c0ca4`), divisão 64-bit em `CNTPCT` (`77575a5d`) | `RangeSet` plano, `SmallVec`, arenas lineares, dirty bitmasks (`trailing_zeros()`), bit-mixing em endereços alinhados, `CNTPCT` via multiplicação `u128` sem divisão, e decodificador TIC/TSC único (`c8953647`). |
-| Cache de shaders quebrando ao mudar política, lowering Ampere→Maxwell ou bug SPIR-V CAS (`7b3e333a`) | IR única no superconjunto Ampere; chave inclui `translate_policy_bits` + `translator_revision`; `spirv-val` obrigatório nos testes de `viberden-shader`. |
+| Cache de shaders quebrando ao mudar política, lowering Ampere→Maxwell ou bug SPIR-V CAS (`7b3e333a`) | IR única no superconjunto Ampere; chave inclui `translate_policy_bits` + `translator_revision`; `spirv-val` obrigatório nos testes de `viberden-shader` **mais teste estrutural do emissor** — o laço CAS que travou a GPU na AMD era SPIR-V válido (recarregava a palavra em vez de usar o valor devolvido pela troca); o validador só pegaria a metade `f16x2`. |
+| Defeitos que só aparecem no segundo fabricante: bind de VB perdido (`b8cd8bf`), chave de pipeline velha com EDS2 (`45e54ea`), realimentação de cor (`10145453`), CAS (`7b3e333a`), query fora de render pass (`09210ad4`), `WAIT_BIT` por query a 13 FPS (`c097ae75`) — todos na AMD, com o projeto desenvolvido só em NVIDIA | **Dois fabricantes reais como porta de promoção:** padrão novo e caminho rápido só são promovidos depois de replay dos traces de referência com Validation Layers em NVIDIA **e** AMD. Lavapipe na nuvem serve para regressão lógica, não substitui esta porta. |
+| Checagem de driver sempre falsa (`014b1226`: versão NVIDIA comparada no empacotamento errado, VIDS desligado em todo driver); bloqueio largo demais (`f202e816`); workaround por hipótese revertido em 23 min (`b52c9919` → `f96f1bfd`) | **Tabela única de quirks de driver como dados** em `viberden-gpu-vk`: `DriverVersion` tipado por fabricante, predicado mínimo, evidência, e uma linha de log por quirk dizendo aplicado/não aplicado com a versão decodificada. |
+| Capacidade fixa pequena caindo em silêncio no caminho lento: banco de 256 queries, teto de 64 KiB contra tabela de 80 KiB (`83daebea`, `fc32159d`, `493421cb`); tamanhos que foram e voltaram no mesmo dia (`e7713307` → `346935d1`) | Toda recusa por capacidade conta **por motivo** e guarda *high-water*; capacidades vivem num só lugar, com o trace e a medida que as fixaram. |
+| `WAIT_BIT` em cópia de resultado de query faz a AMD esperar query a query (`c097ae75`), e o `Vibeden` precisou de um modo relaxado escolhido automaticamente por fabricante | Resultado de query só é lido depois do `GpuFenceSeq` da submissão que a encerrou, sem `WAIT_BIT`. Mantém "mudança automática só para o lado seguro" (§10.1). *Grau: hipótese — não medido.* |
 | `False sharing` e telemetria interferindo na medida (`LendReason::Diagnostic`) | `#[repr(align(64))]` em estruturas cross-thread; telemetria em níveis (`Off \| Frame \| Zone`) que **nunca altera o caminho de execução**; ferramentas intrusivas marcam a rodada como não-benchmark. |
 
 ### 8.3 Pipeline de Shaders (`viberden-shader`)
@@ -494,7 +633,12 @@ formato v1.
      - `MemoryBlob` deduplicado por hash XXH3-128 + `MemoryRangeRef` (páginas zeradas omitidas);
      - `SnapshotEnd`.
   2. **Stream ordenado (a partir do snapshot):**
-     - `CpuWrite(GuestPAddr, bytes)` — bytes exatos escritos pela CPU antes do próximo comando GPU;
+     - `CpuWrite(GuestPAddr, bytes, WorkSeq)` — bytes das faixas sujas **como o estágio `Back` os
+       drenou** antes de consumir o comando `WorkSeq`. O registro é feito no ponto de consumo, não
+       no store: com vários núcleos e páginas em *quiet state* não existe "escrita antes do
+       próximo comando" observável, mas existe exatamente o que a GPU leu. Entram as escritas dos
+       núcleos e dos serviços HLE; escritas que o próprio subsistema de GPU produz (relatório de
+       query, pouso de readback) **não** são gravadas — o replay as refaz;
      - `GpuSubmit(ChannelHandle, gpfifo_entries, inline_words)`;
      - `GmmuMap` / **`GmmuUnmap`** / `SmmuMap` / **`SmmuUnmap`** (unmaps e mudanças de sparse
        incluídos desde v1);
@@ -529,6 +673,27 @@ Inspirada em `Vibeden/src/common/policy.h`, com validação automática em teste
   warning com o motivo e incrementa contador. Nunca promove para modo relaxado automaticamente.
 - **Chave temporária (experimento):** marcada como `experimental` ou env descartável com prazo;
   ou vira política formal após provar ganho e passar em testes/mutação, ou é apagada.
+  **O prazo é cobrado por teste, não por promessa:** toda chave experimental é uma linha numa
+  lista com data de validade, e um teste quebra quando ela vence. No `Vibeden`, de 14 chaves de
+  experimento abertas entre 29/11 e 01/12, 11 ainda aparecem em `src/` em 09/12, uma delas com
+  "Remove after the Windows round" no próprio commit (`b366b5a6`); o código soma 131 chaves
+  `EDEN_*` distintas e 177 chamadas de `getenv` (medido: `git grep` em `src/` no HEAD do `dev`).
+- **Tabela derivada, nunca contada à mão:** políticas são `enum`s, e contagem, nomes e projeção de
+  modos saem da própria declaração (evidência: `Vibeden c053d015`, registro quebrado ao juntar
+  dois ramos por tamanho de array e contagem manual; `edebf331`, modos projetados por posição).
+- **Padrão relaxado só com A/B registrado.** Modo que relaxa exatidão não vira `default_mode`
+  com A/B "devido": a entrada da tabela carrega a referência da medida. Evidência: `Vibeden
+  86201417`, `45ed15dc`, `6c86fe84` (padrões promovidos com A/B devido antes do `main`), e ida e
+  volta de padrão no mesmo dia (`dc3135f3` → `cb581d59`, +8,7 ms/quadro no FE; `48288a5e` →
+  `80014977`).
+- **Contrato de cobertura do `verify`** (um `bool` não basta):
+  1. o modo rápido só age no domínio que o `verify` compara; o que ficar fora é contado em
+     `uncovered` e impede a promoção (evidência: `Vibeden ed7602cc` — `on` pulava faixas maiores
+     que os 64 B comparados e "zero mismatches" não cobria nada disso);
+  2. o `verify` julga depois do efeito, não antes (evidência: `b0a76816`);
+  3. o `verify` da política X fixa em `exact` as outras políticas relaxadas que mexem no mesmo
+     dado, ou declara no log que não fixou (evidência: `3104723d`, `da0381dd`);
+  4. contador de sucesso conta o efeito concluído, não o enfileirado (evidência: `f4a28852`).
 
 ### 10.2 Log obrigatório, saúde do guest e diagnósticos sem interferência
 - Toda sessão abre o log com um bloco fixo gerado em `build.rs`:
@@ -550,6 +715,11 @@ Inspirada em `Vibeden/src/common/policy.h`, com validação automática em teste
   - Logs de erros repetitivos vindos do guest (ex.: leituras/escritas unmapped em loop) aplicam
     **throttling / rate-limiting** mantendo contagem exata no sumário (evita inundar disco e travar
     o emulador por I/O; evidência: `xFritchx 9e71f06`).
+  - **O log padrão não tem linha periódica.** Contador periódico só sai com a telemetria ligada;
+    evento repetido passa por um `LogBudget` único (as primeiras 8 ocorrências, depois potências
+    de dois, com o total da sessão no sumário). Evidência: numa partida padrão de 22,5 min do
+    Bananza, 2.191 de 3.251 linhas vinham de temporizadores (`Vibeden 85c24ae6`, `8396997d`,
+    `73ef3290`, `0846df91`).
   - Medições de caminho quente (timers por draw/pass/zona) ficam atrás de guarda barata e medida
     e **nunca podem alterar o caminho de execução** (proibido forçar sync/flush/fallback ao ligar
     estatísticas; evidência: `LendReason::Diagnostic` em `Vibeden/docs/status.md`).
@@ -607,3 +777,14 @@ contra traces reais. Antes do trace, fixe só o barato e difícil de retroajusta
 | IR única de shader no superconjunto Ampere + chave contendo políticas e revisão + `spirv-val` obrigatório | Transcodificação ASTC→BC em compute e otimizações específicas por vendor |
 | Formato `.vrtrace` (com unmaps) + replay headless + teste de round-trip | — |
 | Fronteira `viberden-control` + `PresentTarget` desacoplado de toolkit | Estratégia definitiva de composição do overlay de temas |
+| Máquina de estados de proteção por página, dois mapeamentos da RAM, ponto único de leitura e de escrita fora do fastmem, read-trap com `verify` (§7.2) | Política para páginas reescritas todo quadro |
+| `GpuOp` com `guest_memory_writes`, operando tardio no `RenderPacket`, invariância de fragmentação do `Front`, realimentação nos dois sentidos (§8.1) | — |
+| Decisão viaja no pacote, dirty por consumidor (§4.4); unidades tipadas, chave sem padding, teste sobre o componente de produção (§2) | — |
+| Regras de ordem entre threads (§5.3); `miri`/`loom`/TSan e toolchain fixada (§2); oráculo de CPU nas duas ABIs (§6.2) | — |
+| Quirks de driver como dados + porta de dois fabricantes (§8.2); `LogBudget` sem linha periódica (§10.2); contrato de cobertura do `verify`, validade de experimento cobrada por teste, padrão relaxado só com A/B (§10.1) | Lista concreta de quirks (só com driver e trace reais) |
+
+**Em revisão (decisão do usuário, ver `docs/status.md`):** a coluna da esquerda mistura invariantes
+de corretude (baratas e difíceis de retroajustar) com ajustes de desempenho medidos na
+arquitetura do `Vibeden` — tamanhos para o L2 do Zen 3, `CNTPCT` por multiplicação, flush
+mid-stream, `graphics_pipeline_library`, bitmap de 2 níveis, `align(64)` generalizado. Esses
+últimos colidem com "teto medido antes de arquitetar" e com o `exact` vir primeiro.

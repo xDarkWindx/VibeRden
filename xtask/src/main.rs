@@ -216,8 +216,9 @@ fn run_tests_with_count_guard(root: &Path, cargo: &str) -> Result<TestSummary, S
     let summary = parse_cargo_test_counts(&stdout);
     if !summary.is_green() {
         return Err(format!(
-            "test count guard failed: suites={}, passed={}, failed={} (zero tests is not green)",
-            summary.suites, summary.passed, summary.failed
+            "test count guard failed: suites={}, passed={}, failed={}, ignored={} \
+             (zero tests or skipped/ignored tests are not green)",
+            summary.suites, summary.passed, summary.failed, summary.ignored
         ));
     }
     Ok(summary)

@@ -43,7 +43,7 @@ pub(crate) struct TestSummary {
 
 impl TestSummary {
     pub(crate) const fn is_green(&self) -> bool {
-        self.suites > 0 && self.failed == 0 && self.passed > 0
+        self.suites > 0 && self.failed == 0 && self.ignored == 0 && self.passed > 0
     }
 }
 
@@ -791,14 +791,14 @@ layer = "unsafe-island"
     }
 
     #[test]
-    fn parse_cargo_test_counts_sums_suites_and_rejects_zero_tests() {
+    fn parse_cargo_test_counts_sums_suites_and_rejects_zero_or_skipped_tests() {
         let ok_out = "\
 running 4 tests
 test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-running 6 tests
-test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s
+running 5 tests
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 ";
         let summary = parse_cargo_test_counts(ok_out);
         assert_eq!(
@@ -807,10 +807,16 @@ test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; fini
                 suites: 3,
                 passed: 9,
                 failed: 0,
-                ignored: 1,
+                ignored: 0,
             }
         );
         assert!(summary.is_green());
+
+        let skipped_out =
+            "test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out;\n";
+        let skipped_summary = parse_cargo_test_counts(skipped_out);
+        assert_eq!(skipped_summary.ignored, 1);
+        assert!(!skipped_summary.is_green());
 
         let zero_out =
             "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n";

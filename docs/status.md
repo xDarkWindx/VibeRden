@@ -18,7 +18,7 @@ antes do andaime Switch 1.
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Desenho arquitetural (`docs/architecture.md`)** | **Fechado na `dev`** (3 `[B]` verificados em código; `[D]` 1–5 resolvidos) | Fast-forward `main` quando o usuário pedir; trabalho da Fase 0 já liberado na `dev` |
+| **1** | **Desenho arquitetural (`docs/architecture.md`)** | **Fechado e promovido para `main`** (3 `[B]` verificados; `[D]` 1–5 resolvidos) | Concluído; abrir Fase 0 na `dev` |
 | **2** | **Setup de branches + licença (`LICENSE`, `dev`)** | Branch `dev` criada | Adicionar `LICENSE` (GPL-3.0-or-later) no início do workspace |
 | **3** | **Fase 0 — Esqueleto do workspace Rust** | Próximo na fila | Criar crates puros (`types`, `policy`, `session`, `control`) + comando único de verde (`cargo xtask check` com cross-check Windows e Android) |
 | **4** | **Fase 0 — `.vrtrace` + `viberden-gpu-vk` mínimo (headless)** | Aguardando item 3 | Trace sintético (clear + quad) reexecutando em `VK_EXT_headless_surface` com Validation Layers e teste de round-trip |
@@ -72,4 +72,4 @@ Orçamento (definido em `PRINCIPLES.md`): por cena de referência (cauda + `1% l
 
 | Ideia tentada | Por que não serviu |
 | --- | --- |
-| *(nenhum ainda)* | — |
+| `sokdak/NX-MemTest` como suíte da Fase 1 | Só repete ~6 instruções triviais (NEON load/store + XOR/shift/mul 64-bit), pula `svcGetInfo`, sem GPU/DMA e sem CLI; `nxdiag` + `amberlith` + `viberden-cpu-oracle` cobrem muito mais |

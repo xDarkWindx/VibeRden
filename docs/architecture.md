@@ -676,8 +676,12 @@ Inspirada em `Vibeden/src/common/policy.h`, com validação automática em teste
   **O prazo é cobrado por teste, não por promessa:** toda chave experimental é uma linha numa
   lista com data de validade, e um teste quebra quando ela vence. No `Vibeden`, de 14 chaves de
   experimento abertas entre 29/11 e 01/12, 11 ainda aparecem em `src/` em 09/12, uma delas com
-  "Remove after the Windows round" no próprio commit (`b366b5a6`); o código soma 131 chaves
-  `EDEN_*` distintas e 177 chamadas de `getenv` (medido: `git grep` em `src/` no HEAD do `dev`).
+  "Remove after the Windows round" no próprio commit (`b366b5a6`); as chaves lidas por
+  `getenv("EDEN_*")` foram de 34 para 102 na janela, 48 delas num único dia (medido: `git grep`
+  em `src/` na base `95a27c73` e no HEAD do `dev`; o dia é relato de subagente). Uma chave
+  removida por não dar ganho voltou com o mesmo nome dias depois (`98b75eb2` → `7e754a19`).
+- **Env só é lido dentro de `viberden-policy`:** lint que falha em `std::env::var` fora do crate;
+  nome de chave aposentada não é reutilizado.
 - **Tabela derivada, nunca contada à mão:** políticas são `enum`s, e contagem, nomes e projeção de
   modos saem da própria declaração (evidência: `Vibeden c053d015`, registro quebrado ao juntar
   dois ramos por tamanho de array e contagem manual; `edebf331`, modos projetados por posição).
@@ -693,7 +697,10 @@ Inspirada em `Vibeden/src/common/policy.h`, com validação automática em teste
   2. o `verify` julga depois do efeito, não antes (evidência: `b0a76816`);
   3. o `verify` da política X fixa em `exact` as outras políticas relaxadas que mexem no mesmo
      dado, ou declara no log que não fixou (evidência: `3104723d`, `da0381dd`);
-  4. contador de sucesso conta o efeito concluído, não o enfileirado (evidência: `f4a28852`).
+  4. contador de sucesso conta o efeito concluído, não o enfileirado (evidência: `f4a28852`);
+  5. todo `verify` publica `compared` e `not_compared{motivo}`, e "limpo" exige `compared > 0`
+     (evidência: relatórios `Vibeden 4b2e146c` e `5e9abea0` — "verify clean" que não comparou
+     nada, duas rodadas no Windows gastas).
 
 ### 10.2 Log obrigatório, saúde do guest e diagnósticos sem interferência
 - Toda sessão abre o log com um bloco fixo gerado em `build.rs`:
@@ -788,3 +795,28 @@ de corretude (baratas e difíceis de retroajustar) com ajustes de desempenho med
 arquitetura do `Vibeden` — tamanhos para o L2 do Zen 3, `CNTPCT` por multiplicação, flush
 mid-stream, `graphics_pipeline_library`, bitmap de 2 níveis, `align(64)` generalizado. Esses
 últimos colidem com "teto medido antes de arquitetar" e com o `exact` vir primeiro.
+
+---
+
+## 13. Verificação, Medição e Experimentos (o que a ferramenta garante)
+
+Lições de processo dos commits de 29/11 a 09/12 do `Vibeden` (39% deles `docs:`, 27 só para
+realinhar harness, mutante ou checker). Aqui ficam apenas as que mudam o desenho das ferramentas;
+regra de conduta de agente pertence a `AGENTS.md`. *Grau: os hashes foram conferidos (resolvem no
+`dev`); contagens e tamanhos desta seção são relato de subagente, medidos por ele com `git log` e
+`git grep`, não reconferidos.*
+
+| Armadilha no `Vibeden` (evidência) | Regra no `VibeRden` |
+| --- | --- |
+| Harness que extrai código por texto e mutante ancorado por regex apodrecem a cada refactor; mutante que "não casou nada" não testava nada (`a6829e3f`); um harness ficou quebrado de 29/11 até o HEAD (`Vibeden/docs/status.md:31`) | Teste é `cargo test` do próprio crate, sem extração nem cópia; mutação por AST (`cargo-mutants` ou equivalente); mutante que não casa **falha**. |
+| Teste de "contrato de fonte" que procura texto em `.h`/`.cpp` e quebrou por CRLF (`f4f5f7b9`) | Proibido teste que lê código-fonte. |
+| Harness verde e jogo travado: uma peça entrou com 800+ casos e 42 mutantes mortos, e o FE pendurou na carga por uma busca quadrática (`f30b7932` → `31cb5ab2`) | Nada vira padrão sem replay de trace real; a fila "aguardando validação no alvo" tem teto. **Onde os traces reais rodam é decisão pendente (`docs/status.md`, D4).** |
+| "Verde" sem definição: suíte parcial, falha antiga tolerada, check atrás de pipe perdendo o status, relato não conferido no painel (`Vibeden/docs/status.md:31`) | Um único comando define verde: sai ≠ 0 em qualquer falha e imprime contagens. Check quebrado é consertado ou apagado no mesmo dia. |
+| Versão que mentia e build misto: `-dirty` só no configure (`3f34a7c`), dois MSVC entre os PCs, Ninja sem rastrear headers | `build.rs` reavalia `-dirty` a cada build; o cabeçalho do log traz versão do `rustc` e do compilador C++; a ponte `dynarmic` declara `rerun-if-changed`; `benchmark_valid = false` com árvore suja. |
+| Âncora frouxa: jogos "a fixar", hash de âncora que não resolve, decisão por 1 rodada, ruído de ~5% não declarado | Âncora é dado versionado: trace, máquina, build alcançável do `main`, N ≥ 3 e ruído. A ferramenta de medida recusa comparar máquina ou configuração diferentes. |
+| Jogo de referência 10 dias sem rodar; a quebra do Bananza custou 4 hipóteses (JIT, flag, 17 políticas, LTCG) e era configuração (`ea12da23`, `3cf42171`) | Todos os traces de referência rodam a cada promoção; o primeiro passo de qualquer regressão é o diff do bloco fixo de configuração entre o log bom e o ruim. |
+| Commits com 5–8 efeitos e até +4.313 linhas (`5531e8c5`, `f334540b`, `d45aa989`); o pânico do Ocarina só foi isolado porque existia chave por otimização (`56a4d2dc`) | 1 efeito por commit; toda otimização — CPU **e GPU** — nasce desligável por nome; `git bisect run` sobre replay de trace. |
+| Experimento isento de testes morando na branch de integração quebrou a verificação alheia por 3 dias (`6fc7c346`) | Experimento vive em branch própria; na integração o comando único continua verde. |
+| Rotas de automação com esperas em quadros e limiares por máquina; a automação mascarou um pânico que era 100% pela via normal (`3f9b7fbb`) | Rota espera condição do guest, não tempo; medição por replay; 1 partida pela via normal antes de promover. |
+| Logs dentro do git (branch de 408 MiB) e regra de retenção que apagava a sessão em curso | Logs ficam fora do repositório, com retenção definida desde o primeiro dia. |
+| Tabelas mantidas à mão envelhecem (índice de código tocado 73 vezes, tabela de sites de estatística vermelha) | Tabela é gerada do código ou não existe — vale também para as ~60 citações de commit deste documento: um check confirma que cada hash resolve. |

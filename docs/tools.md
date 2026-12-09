@@ -82,8 +82,15 @@ viberden-cli shader sweep <dir_de_vrshader> --out <sweep_after> [--compare <swee
 
 # 4. Compilar/inspecionar um único shader (disasm → IR Ampere → SPIR-V):
 viberden-cli shader compile <arquivo.vrshader> --dump-ir --dump-spirv --validate
+
+# 5. Oráculo local de ISA Ampere (quando CUDA toolkit estiver disponível):
+# Confirma encoding exato e ordem de registradores via ptxas -arch=sm_86 + nvdisasm
+# antes de codar um opcode novo em viberden-shader e já gera teste unitário focado.
 ```
 
+- **Watchdog por passe de tradução:** qualquer passe de `viberden-shader` acima de ~200 ms loga
+  imediatamente `(shader_hash, pass_name, elapsed_ms, ir_nodes)` para nunca confundir explosão de
+  complexidade no recompilador com deadlock de GPU.
 - **Validação offline de driver AMD (RADV/ACO):** o SPIR-V emitido por `viberden-cli shader` pode
   ser alimentado ao compilador offline RADV/ACO (inspirado em `xLichx/tools/nx2/radv_offline/`)
   para detectar spills, divergências de wave/subgroup e miscompiles de AMD sem precisar estar no
@@ -117,26 +124,34 @@ viberden-cli cpu-oracle --backend dynarmic-fast --programs 2000 [--seed 42] [--m
 
 ---
 
-## 6. Servidor de depuração ao vivo (`viberden-control`)
+## 6. Servidor de depuração ao vivo e inspeção "zero-recompile" (`viberden-control`)
 
 Ativado sob demanda (`--debug-server 127.0.0.1:6545`, apenas loopback; desativado por padrão).
-Expõe JSON-RPC local (compatível com CLI e adaptador MCP) com os métodos essenciais:
+Objetivo: **nunca precisar recompilar com logs `[Diag...]` temporários** para inspecionar um draw,
+buffer, descritor ou shader. Expõe JSON-RPC local (compatível com CLI e adaptador MCP):
 
 | Método | Para quê |
 | --- | --- |
-| `status` | Estado da sessão, commit/`-dirty`, políticas efetivas, `benchmark_valid`, saúde do guest (`svc_breaks`, `unmapped_faults`, `oom_alloc_failures`, `gpu_device_errors`) |
-| `gaps` | Snapshot ao vivo do `ServiceGapReport` e contadores de shaders rejeitados/falhados |
+| `status` | Estado da sessão, commit/`-dirty`, políticas efetivas, `benchmark_valid`, FPS/frametime, `draws/frame`, áudio/underruns, shaders rejeitados únicos, último erro e saúde do guest (`svc_breaks`, `unmapped_faults`, `oom_alloc_failures`, `gpu_device_errors`) |
+| `gaps` | Snapshot ao vivo do `ServiceGapReport` e ranking de opcodes/shaders rejeitados únicos |
 | `screenshot` / `frame_dump` | Captura de tela ou dump pass-a-pass (alvos + entradas amostradas + manifesto de hashes) para achar a **primeira divergência visual** |
+| `dump_shader` | Salva por `<hash\|gpu_va>` em 1 pasta: SASS bruto + disassembly + IR Ampere + SPIR-V + ambiente + motivo exato (zero recompilação) |
+| `read_mem` | Lê bytes ao vivo tanto por **CPU VA (`GuestVAddr`)** quanto por **GPU VA (`GpuVAddr`)** |
+| `capture_rdc` | Dispara captura RenderDoc (integrável a CLI headless para listar draws/dispatches que escreveram no alvo final, descritores, constantes e histórico de pixel) |
 | `reject_shaders` | Rejeita/restaura hashes de shader de 16 dígitos hex ao vivo para bissecção visual binária |
 | `trace_record` / `trace_stop` | Inicia/encerra gravação de `.vrtrace` em fronteira limpa |
-| `input` / `input_sequence` | Envia entrada para automação de rotas (esperando condição do guest, nunca tempo cego) |
+| `input` / `input_sequence` | Botões, **`hold`**, analógicos **`left_stick` / `right_stick`** (EULAs/menus) e duração com **unidade explícita (`ms` vs `frames`)** |
 | `log_tail` / `log_filter` | Lê log recente sem tocar em arquivo bloqueado |
 | `pause` / `resume` / `quit` | Controle limpo da sessão |
 
 ---
 
-## 7. Políticas e variáveis
+## 7. Checkpoints (saves), referências visuais e políticas
 
+- **Checkpoints e referências visuais (fora do git):** manter no PC de teste uma pasta local de
+  saves pós-EULA/menu e **1 screenshot de referência por cena-chave** de cada jogo, para revalidar
+  regressões de imagem e FPS em segundos sem depender de "rodou a 60 FPS = imagem certa" (falta
+  de fundo, iluminação ou cena 3D só aparece comparando contra referência real).
 - **Políticas formais:** uma única entrada `VIBERDEN_POLICY=nome=modo,...` (além de perfis por
   título como dados editáveis), com log obrigatório `[Policy] effective:` na abertura da sessão.
 - **Bissecção de JIT:** `VIBERDEN_POLICY=cpu_backend=dynarmic-base` (volta à árvore pré-`5531e8c5`)

@@ -29,13 +29,17 @@ métricas limpas. Leia junto com [`AGENTS.md`](../../AGENTS.md), [`docs/status.m
   - Braços alternados (`A, B, A, B...`, mínimo `N ≥ 3` por braço) no mesmo dia, mesma máquina,
     mesmo trace ou cena e mesmas políticas de telemetria.
   - Descarte a 1ª rodada de build novo se houve compilação de cache de shaders/pipelines.
-  - Em jogo vivo, confira `draws/frame` (±1% = mesma cena) e screenshot da cena esperada (nunca
-    confie só em contagem de frames — um jogo morto pode continuar apresentando a 60 Hz).
+  - Em jogo vivo, confira `draws/frame` (±1% = mesma cena) e **compare o screenshot contra uma
+    referência visual real da cena** (fundo, iluminação, geometria 3D — "60 FPS sem crash" nunca
+    prova imagem certa, e um jogo morto pode seguir apresentando a 60 Hz).
+  - Prefira **checkpoints (saves locais pós-EULA/menu)** para evitar atravessar menus repetidos;
+    em menus/intros que exigem rolagem ou segurar botão, use `input_sequence` com `right_stick`,
+    `hold` e duração em `ms` explícitos.
 - **Porta de dois fabricantes:** promoção de padrão novo ou caminho rápido exige replay dos traces
   de referência com Validation Layers em **NVIDIA e AMD**.
-- **Captura de lacunas de compatibilidade:** quando um jogo não abrir ou renderizar errado, salve e
-  devolva (fora do git): `ServiceGapReport`, `.vrshader` falhados, primeiro `frame_dump` divergente
-  e/ou `.vrtrace` curto reproduzindo o problema.
+- **Captura "zero-recompile" de lacunas:** quando um jogo não abrir ou renderizar errado, use
+  `gaps`, `dump_shader`, `read_mem` (CPU/GPU VA), `frame_dump`, `capture_rdc` (RenderDoc CLI) e
+  `trace_record` antes de pedir recompilação com logs temporários; devolva os artefatos fora do git.
 
 ## 3. O que devolver
 

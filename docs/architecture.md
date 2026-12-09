@@ -617,6 +617,23 @@ estourar o L2 em `e7713307` → `346935d1`):
                                                                              [viberden-gpu-vk: VkPipeline]
 ```
 - **100% `#![forbid(unsafe_code)]`** da decodificação até a geração de palavras `u32` SPIR-V.
+- **Bindless e recursos dinâmicos como cidadãos de 1ª classe (desde a base):**
+  - Projetado para **ponteiros dinâmicos coalescidos com bounds reais** (`VK_KHR_buffer_device_address` /
+    `VK_EXT_descriptor_indexing` no Vulkan 1.3+), **descritores bindless carregados de buffer ou
+    memória (incluindo `clamp`/`select`/`phi` de handle)**, **mesh/task shaders completos** e
+    **descritores nulos tipados**.
+  - **Zero teto fixo arbitrário silencioso** (ex.: 16 slots estáticos quebrando ponteiros fora de
+    ordem na RE Engine / PRAGMATA): limites reais de hardware são escalados ou contados/logados,
+    nunca truncados ou zerados em silêncio.
+- **Invariante de complexidade nos passes de IR + watchdog barato:**
+  - Toda análise/walk sobre grafo SSA (`Phi`, `Select`, rastreamento de handle ou ponteiro) exige
+    **memoização explícita (cache positivo e negativo)** e orçamento de nós visitados, nunca
+    descendo em condições irrelevantes (ex.: condição `U1` de `Select`) — elimina explosões
+    exponenciais $O(2^N)$ que se disfarçam de deadlock de semáforo/GPU (12–82 s travados em
+    `texture_pass.cpp` no PRAGMATA).
+  - **Watchdog barato por passe de tradução:** qualquer passe que exceder ~200 ms loga
+    imediatamente `(shader_hash, pass_name, elapsed_ms, ir_nodes)` — mata horas de investigação de
+    "hang fantasma".
 - **Chave de cache por conteúdo + revisão explícita:**
   `ShaderCacheKey = Hash(bytecode_bytes, guest_stage_and_header, translate_policy_bits, translator_revision)`.
   Trocar qualquer política que afeta tradução ou incrementar `translator_revision` nunca reutiliza
@@ -772,9 +789,15 @@ servidor local JSON-RPC opcional (para CLI, automação e depuração ao vivo):
   `detach_surface()` — o núcleo **não assume posse exclusiva da janela**, suportando reparenting
   e troca entre janela separada, layout principal e `gameSurface` (`Slot`) do sistema de temas do
   `Vibeden` (`src/yuzu/theme/game_surface.h`).
-- **Entrada:** envio de estado de controles/teclado por valor para o serviço `hid`.
-- **Observabilidade:** `status()`, `telemetry_snapshot()`, `effective_policies()`, `log_tail()`,
-  `screenshot()`, `trace_start()` / `trace_stop()`, `frame_dump()`.
+- **Entrada:** envio de estado de controles/teclado por valor para o serviço `hid`, com suporte
+  nativo a **`hold`**, analógicos **`left_stick` / `right_stick`** e duração com unidade explícita
+  (`ms` vs `frames`).
+- **Observabilidade e inspeção "zero-recompile":** `status()` (incluindo FPS/frametime, áudio e
+  underruns, draws, shaders rejeitados únicos, último erro e saúde do guest),
+  `telemetry_snapshot()`, `effective_policies()`, `gaps()`, `log_tail()`, `screenshot()`,
+  `read_mem` (**CPU VA `GuestVAddr` e GPU VA `GpuVAddr`**), `dump_shader(hash | gpu_va)`,
+  `capture_rdc()` (RenderDoc CLI), `reject_shaders()`, `trace_start()` / `trace_stop()` e
+  `frame_dump()`.
 - **Perfis por título:** leitura/escrita dos arquivos de perfil por título (dados visíveis e
   editáveis pelo usuário na UI ou manualmente em texto).
 
@@ -806,9 +829,9 @@ contra traces reais. Antes do trace, fixe só o barato e difícil de retroajusta
 | Baseline Vulkan 1.3 (`dynamic_rendering`, `extended_dynamic_state`, `timeline_semaphore`), zero variante de pipeline fora do cache, `QueryCache` (16 B + sem occlusion em clear adiado), decodificador TIC/TSC único, Validation Layers, tabela de quirks como dados e porta de dois fabricantes NVIDIA + AMD (§8.2.1) | `VK_EXT_graphics_pipeline_library` (GPL), `AsyncVkFreeQueue`, deduplicação de `vkCmdSetVertexInputEXT`, `CNTPCT` `u128`, cache de pipelines app vs driver e lista concreta de quirks |
 | Tabela única de políticas (`enum` derivado, `exact` + contrato de cobertura do `verify` + prazo de experimento cobrado por teste + padrão relaxado só com A/B), `build.rs` (`-dirty` a cada build + `rerun-if-changed`), saúde do guest (`svc_breaks`/OOM + layout derivado da plataforma do título), `LogBudget` sem linha periódica e telemetria sem interferência (§10, §13) | Políticas relaxadas de query/semaphore/acquire (derivadas do `exact`) |
 | Interface `CpuCore` + `InterpA64` + duas libs `dynarmic` sob mesma ABI C (`dynarmic-base` pré-`5531e8c5` + `dynarmic-fast` otimizado) + `viberden-cpu-oracle` nas duas ABIs + `cpu_jit_off` (§6.2, §6.3) | JIT próprio de CPU (somente se `dynarmic` for teto demonstrado) |
-| IR única de shader no superconjunto Ampere + chave contendo políticas/revisão + `spirv-val` + teste estrutural do emissor (§8.2.1, §8.3) | Transcodificação ASTC→BC em compute e otimizações específicas por vendor |
+| IR única de shader no superconjunto Ampere (preparada para bindless/ponteiros dinâmicos/mesh sem teto fixo silencioso) + memoização e watchdog por passe + chave com políticas/revisão + `spirv-val` + teste estrutural do emissor (§8.2.1, §8.3) | Transcodificação ASTC→BC em compute e otimizações específicas por vendor |
 | Formato `.vrtrace` (com unmaps e `CpuWrite` no ponto de consumo `Back`) + replay headless + round-trip (§9) | Onde rodam traces comerciais reais (`docs/status.md`, D4 — fechar antes do 1º trace real) |
-| Despacho declarativo de serviços + `ServiceGapReport` + `viberden-cli inspect`; ISA declarativa + `.vrshader` + `shader scan`/`sweep` + `reject_shaders` (§14) | Validação offline RADV/ACO (entrar na Fase 2 / Switch 2) |
+| Despacho declarativo de serviços + `ServiceGapReport` + `viberden-cli inspect`; ISA declarativa + oráculo `ptxas`/`nvdisasm` + `.vrshader` + `shader scan`/`sweep` + inspeção zero-recompile (`dump_shader`, `read_mem` CPU/GPU, `capture_rdc`, `reject_shaders`) (§14) | Validação offline RADV/ACO (entrar na Fase 2 / Switch 2) |
 | Fronteira `viberden-control` + `PresentTarget` desacoplado de toolkit (§11) | Estratégia definitiva de composição do overlay de temas |
 
 ---
@@ -866,22 +889,28 @@ desde a Fase 0/1 (ver comandos em [`docs/tools.md`](tools.md)):
    ponto de consumo e adicionar teste unitário CMIF puro sem precisar abrir o jogo.
 
 ### 14.2 Shaders Maxwell / Ampere (`viberden-shader` + `viberden-cli shader`)
-1. **ISA declarativa com cobertura total de bits:** instruções Maxwell e Ampere são descritas em
-   tabelas de encoding/máscara/campos em `viberden-shader` (em vez de `switch`es gigantes que
-   ignoram bits). Qualquer bit não modelado produz diagnóstico estruturado (`UnknownOpcode` /
-   `UnmodeledFormBit` com PC, palavras brutas 64/128-bit, estágio e hash do programa).
+1. **ISA declarativa com cobertura total de bits + oráculo `ptxas`/`nvdisasm`:** instruções Maxwell
+   e Ampere são descritas em tabelas de encoding/máscara/campos em `viberden-shader` (em vez de
+   `switch`es gigantes que ignoram bits). Qualquer bit não modelado produz diagnóstico estruturado
+   (`UnknownOpcode` / `UnmodeledFormBit` com PC, palavras brutas 64/128-bit, estágio e hash do
+   programa). Para opcodes Ampere, **`ptxas -arch=sm_86` + `nvdisasm`** atua como oráculo oficial
+   da NVIDIA para confirmar encoding e ordem de registradores em segundos e gerar teste unitário
+   focado.
 2. **Varredura estática pré-boot (`viberden-cli shader scan`):** extrai contêineres de shaders
    embutidos nos arquivos do jogo (NVD/NVSH/etc., inspirado em `xLichx/tools/nx2/sweep_static_shaders.py`),
    executa decodificador + IR + SPIR-V + `spirv-val` e produz um **ranking de opcodes/formas
    faltantes por frequência** em segundos, sem jogar até a cena.
-3. **Pacote auto-contido de shader falhado (`.vrshader`):** qualquer shader recusado na
-   decodificação, IR, emissão SPIR-V ou validação pode ser salvo em disco (`--dump-failed-shaders`)
-   contendo bytecode, header, estágio, ambiente de constantes/descritores lidos e motivo exato.
-4. **Sweep offline paralelo (`viberden-cli shader sweep`):** recompila milhares de `.vrshader` em
-   paralelo na nuvem (sem GPU, sem janela, sem jogo), valida com `spirv-val` + testes estruturais
-   do emissor e compara `antes → depois` garantindo zero regressões.
-5. **Isolamento visual ao vivo + validação AMD offline:** `viberden-control` expõe `reject_shaders`
-   (bissecção binária por hash de 16 dígitos hex ao vivo) e `frame_dump` (pass a pass com inputs e
-   outputs para achar a **primeira divergência visual** e exportar o `.vrshader` culpado como caso
-   de regressão); o SPIR-V gerado é compatível com verificação offline em RADV/ACO.
+3. **Pacote auto-contido e dump "zero-recompile" (`.vrshader` / `dump_shader`):** qualquer shader
+   recusado ou consultado por `<hash|gpu_va>` salva numa única pasta: SASS bruto + disassembly +
+   IR Ampere + SPIR-V + ambiente de constantes/descritores + motivo exato — eliminando ciclos de
+   adicionar logs temporários `[Diag...]` e recompilar.
+4. **Sweep offline paralelo (`viberden-cli shader sweep`) + watchdog de complexidade:** recompila
+   milhares de `.vrshader` em paralelo na nuvem (sem GPU, sem janela, sem jogo), valida com
+   `spirv-val` + testes estruturais do emissor, compara `antes → depois` garantindo zero regressões
+   e dispara o watchdog se qualquer passe ultrapassar ~200 ms.
+5. **Isolamento visual ao vivo + RenderDoc CLI + validação AMD offline:** `viberden-control` expõe
+   `reject_shaders` (bissecção binária por hash de 16 dígitos hex ao vivo), `frame_dump` (pass a
+   pass com inputs/outputs) e `capture_rdc` (integrado a RenderDoc CLI headless para apontar o
+   draw/dispatch exato, descritores, constantes e histórico de pixel da **primeira divergência**);
+   o SPIR-V gerado é compatível com verificação offline em RADV/ACO.
 

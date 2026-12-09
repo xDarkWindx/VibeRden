@@ -1,0 +1,37 @@
+# Cargo build artifacts
+/target/
+**/target/
+/mutants.out/
+/mutants.out.old/
+
+# Commercial / runtime artifacts (never committed per PRINCIPLES.md and AGENTS.md §5)
+*.vrtrace
+*.vrshader
+*.lxtrace
+*.rdc
+*.log
+*.log.*
+*.diagsession
+*.etl
+/logs/
+/dumps/
+
+# Game dumps, firmware, and keys (never committed)
+*.nsp
+*.xci
+*.nsz
+*.xcz
+*.nca
+*.nro
+*.nso
+*.keys
+prod.keys
+title.keys
+
+# Editor / OS clutter
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

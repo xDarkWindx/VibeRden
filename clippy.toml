@@ -1,0 +1,28 @@
+# Compiler-enforced architectural guardrails for VibeRden.
+# Tests may use unwrap/expect/indexing/panic freely; production code cannot.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+
+doc-valid-idents = [
+    "VibeRden",
+    "Vibeden",
+    "AArch64",
+    "RenderDoc",
+    "Maxwell3D",
+    "KeplerCompute",
+    "Host1x",
+    ".."
+]
+
+disallowed-methods = [
+    { path = "std::env::var", reason = "read environment variables only through viberden-policy or CLI/xtask entrypoints" },
+    { path = "std::env::var_os", reason = "read environment variables only through viberden-policy or CLI/xtask entrypoints" },
+    { path = "std::env::vars", reason = "read environment variables only through viberden-policy or CLI/xtask entrypoints" },
+    { path = "std::env::vars_os", reason = "read environment variables only through viberden-policy or CLI/xtask entrypoints" },
+    { path = "std::env::set_var", reason = "mutating process env is unsafe and breaks test hermetism; inject config maps instead" },
+    { path = "std::env::remove_var", reason = "mutating process env is unsafe and breaks test hermetism; inject config maps instead" },
+]

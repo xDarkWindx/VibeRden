@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/viberden-build-info",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/xDarkWindx/VibeRden"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# Pragmatic pedantic opt-outs for emulator/systems code.
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+# Hard guardrails enforcing PRINCIPLES.md at compile time:
+# 1. Guest data must never trigger panic/unwrap/expect/slice-index panics.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+todo = "deny"
+unimplemented = "deny"
+unchecked_time_subtraction = "deny"
+
+# 2. Unsafe islands must be minimal and every single op justified with `// SAFETY:`.
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+mem_forget = "deny"
+
+# 3. No silent lint suppression: every exception uses `#[expect(..., reason = "...")]`.
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+
+# 4. Prevent silent integer truncation/sign errors and accidental giant values.
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+large_enum_variant = "deny"
+large_stack_arrays = "deny"
+
+# 5. Force structured logging and centralized env access.
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+disallowed_methods = "deny"
+disallowed_macros = "deny"
+disallowed_types = "deny"

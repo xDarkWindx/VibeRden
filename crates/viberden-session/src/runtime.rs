@@ -787,13 +787,18 @@ mod tests {
         });
         assert_eq!(noisy_sess.policy_problems().len(), 2);
 
-        // Explicit memory_layout overrides apply cleanly on Switch2 (where auto is 12 GiB).
-        for (mode, expected_gib) in [("4gb", 4_u8), ("6gb", 6), ("8gb", 8), ("12gb", 12)] {
+        // Explicit memory_layout overrides differ from each platform's `auto` fallback (Switch1=4, Switch2=12).
+        for (platform, mode, expected_gib) in [
+            (Platform::Switch2, "4gb", 4_u8),
+            (Platform::Switch2, "6gb", 6),
+            (Platform::Switch2, "8gb", 8),
+            (Platform::Switch1, "12gb", 12),
+        ] {
             let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
             let sess = rt.open_session(SessionConfig {
                 title_id: TitleId::new(1),
                 title_name: String::from("test"),
-                platform: Platform::Switch2,
+                platform,
                 title_profile: vec![(String::from("memory_layout"), String::from(mode))],
                 has_user_profile: true,
                 intrusive_tools: IntrusiveTools::default(),

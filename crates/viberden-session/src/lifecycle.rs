@@ -218,6 +218,8 @@ pub enum SessionViolation {
     PostStopSubmission,
     /// Producer or caller attempted an operation before `begin()` entered `Running`.
     OutOfOrderOperation,
+    /// `Session` was dropped before reaching `SessionState::Stopped` (§3).
+    DroppedBeforeStopped,
 }
 
 impl SessionViolation {
@@ -227,6 +229,7 @@ impl SessionViolation {
         Self::ResourceStillArmed,
         Self::PostStopSubmission,
         Self::OutOfOrderOperation,
+        Self::DroppedBeforeStopped,
     ];
 
     /// Stable `snake_case` name used in `[Session]` summaries.
@@ -237,6 +240,7 @@ impl SessionViolation {
             Self::ResourceStillArmed => "resource_still_armed",
             Self::PostStopSubmission => "post_stop_submission",
             Self::OutOfOrderOperation => "out_of_order_operation",
+            Self::DroppedBeforeStopped => "dropped_before_stopped",
         }
     }
 }
@@ -294,6 +298,7 @@ pub struct SessionLifecycle {
     violation_resource_still_armed: AtomicU64,
     violation_post_stop_submission: AtomicU64,
     violation_out_of_order_operation: AtomicU64,
+    violation_dropped_before_stopped: AtomicU64,
 }
 
 impl Default for SessionLifecycle {
@@ -323,6 +328,7 @@ impl SessionLifecycle {
             violation_resource_still_armed: AtomicU64::new(0),
             violation_post_stop_submission: AtomicU64::new(0),
             violation_out_of_order_operation: AtomicU64::new(0),
+            violation_dropped_before_stopped: AtomicU64::new(0),
         }
     }
 
@@ -560,6 +566,7 @@ impl SessionLifecycle {
             SessionViolation::ResourceStillArmed => &self.violation_resource_still_armed,
             SessionViolation::PostStopSubmission => &self.violation_post_stop_submission,
             SessionViolation::OutOfOrderOperation => &self.violation_out_of_order_operation,
+            SessionViolation::DroppedBeforeStopped => &self.violation_dropped_before_stopped,
         }
     }
 }
@@ -634,7 +641,7 @@ mod tests {
             "rejected_submissions"
         );
 
-        assert_eq!(SessionViolation::ALL.len(), 4);
+        assert_eq!(SessionViolation::ALL.len(), 5);
         assert_eq!(
             SessionViolation::InvalidTransition.to_string(),
             "invalid_transition"
@@ -650,6 +657,10 @@ mod tests {
         assert_eq!(
             SessionViolation::OutOfOrderOperation.to_string(),
             "out_of_order_operation"
+        );
+        assert_eq!(
+            SessionViolation::DroppedBeforeStopped.to_string(),
+            "dropped_before_stopped"
         );
     }
 

@@ -8,6 +8,8 @@
 
 use std::fmt;
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use viberden_build_info::BuildIdentity;
 use viberden_policy::{
@@ -20,7 +22,11 @@ use crate::health::{
     FrameTelemetryInput, GuestHealth, IntrusiveTools, TelemetrySnapshot,
     benchmark_invalidation_reasons,
 };
-use crate::lifecycle::{SessionDiscard, SessionId, SessionLifecycle};
+use crate::lifecycle::{
+    SessionDiscard, SessionId, SessionLifecycle, SessionState, SessionViolation,
+};
+
+const MAX_UNCLEAN_DROP_LOGS: usize = 64;
 
 /// OS scheduling priority class requested at the single thread-spawn point (§5.3 item 6, §8.6.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -195,13 +201,15 @@ pub struct SessionConfig {
 }
 
 /// Process-level owner (`docs/architecture.md` §3). Holds zero per-game or per-session state.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Runtime {
     build_info: &'static BuildIdentity,
     env_policy_raw: Option<String>,
     process_policies: PolicySet,
     boot_problems: Vec<PolicyProblem>,
     sessions_opened: u64,
+    unclean_session_drops: Arc<AtomicU64>,
+    unclean_drop_logs: Arc<Mutex<Vec<String>>>,
 }
 
 impl Runtime {
@@ -215,6 +223,8 @@ impl Runtime {
             process_policies: resolution.effective,
             boot_problems: resolution.problems,
             sessions_opened: 0,
+            unclean_session_drops: Arc::new(AtomicU64::new(0)),
+            unclean_drop_logs: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -248,6 +258,20 @@ impl Runtime {
         self.sessions_opened
     }
 
+    /// Total number of sessions dropped before reaching `SessionState::Stopped`.
+    #[must_use]
+    pub fn unclean_session_drops(&self) -> u64 {
+        self.unclean_session_drops.load(Ordering::Acquire)
+    }
+
+    /// Recorded diagnostic lines emitted when sessions dropped before `SessionState::Stopped`.
+    #[must_use]
+    pub fn unclean_drop_logs(&self) -> Vec<String> {
+        self.unclean_drop_logs
+            .lock()
+            .map_or_default(|logs| logs.clone())
+    }
+
     /// Constructs a brand-new, zero-initialized [`Session`] inheriting locked `Process` policies.
     #[must_use]
     pub fn open_session(&mut self, config: SessionConfig) -> Session {
@@ -269,6 +293,8 @@ impl Runtime {
             policies: resolution.effective,
             policy_problems: resolution.problems,
             lifecycle: SessionLifecycle::new(),
+            unclean_session_drops: Arc::clone(&self.unclean_session_drops),
+            unclean_drop_logs: Arc::clone(&self.unclean_drop_logs),
             health: GuestHealth::default(),
             last_error: None,
             intrusive_tools: config.intrusive_tools,
@@ -295,6 +321,8 @@ pub struct Session {
     policies: PolicySet,
     policy_problems: Vec<PolicyProblem>,
     lifecycle: SessionLifecycle,
+    unclean_session_drops: Arc<AtomicU64>,
+    unclean_drop_logs: Arc<Mutex<Vec<String>>>,
     health: GuestHealth,
     last_error: Option<String>,
     intrusive_tools: IntrusiveTools,
@@ -616,6 +644,25 @@ impl Session {
             self.health.svc_breaks(),
             self.verify_stats.mismatches(),
         )
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let state = self.lifecycle.state();
+        if state != SessionState::Stopped {
+            self.lifecycle
+                .record_violation(SessionViolation::DroppedBeforeStopped);
+            self.unclean_session_drops.fetch_add(1, Ordering::Release);
+            if let Ok(mut logs) = self.unclean_drop_logs.lock()
+                && logs.len() < MAX_UNCLEAN_DROP_LOGS
+            {
+                logs.push(format!(
+                    "[Session] violation=dropped_before_stopped id={} state={state}",
+                    self.id
+                ));
+            }
+        }
     }
 }
 
@@ -1074,5 +1121,49 @@ mod tests {
         assert!(end_line.contains("[Session] state=Stopped exit=quit_requested"));
         assert!(end_line.contains("id=session-1 presented_frames=1 shutdown_ns=0"));
         assert!(end_line.contains("svc_breaks=0 verify_mismatches=1"));
+    }
+
+    #[test]
+    fn dropping_non_stopped_session_accuses_violation_on_runtime() {
+        let mut runtime = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let base_cfg = |name: &str| SessionConfig {
+            title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+            title_name: String::from(name),
+            platform: Platform::Switch2,
+            title_profile: vec![],
+            has_user_profile: false,
+            intrusive_tools: IntrusiveTools::none(),
+        };
+
+        // Session 1 completes ordered shutdown -> 0 unclean drops.
+        let s1 = runtime.open_session(base_cfg("Clean"));
+        assert!(s1.lifecycle().begin());
+        assert!(
+            s1.lifecycle()
+                .shutdown_with_clock(
+                    false,
+                    || 0,
+                    PhaseReport::default,
+                    PhaseReport::default,
+                    PhaseReport::default,
+                )
+                .is_some()
+        );
+        drop(s1);
+        assert_eq!(runtime.unclean_session_drops(), 0);
+        assert_eq!(runtime.unclean_drop_logs(), Vec::<String>::new());
+
+        // Session 2 dropped in Idle, Session 3 dropped in Running -> both accused loudly.
+        let s2 = runtime.open_session(base_cfg("IdleDrop"));
+        drop(s2);
+        let s3 = runtime.open_session(base_cfg("RunningDrop"));
+        assert!(s3.lifecycle().begin());
+        drop(s3);
+
+        assert_eq!(runtime.unclean_session_drops(), 2);
+        let logs = runtime.unclean_drop_logs();
+        assert_eq!(logs.len(), 2);
+        assert!(logs[0].contains("violation=dropped_before_stopped id=session-2 state=Idle"));
+        assert!(logs[1].contains("violation=dropped_before_stopped id=session-3 state=Running"));
     }
 }

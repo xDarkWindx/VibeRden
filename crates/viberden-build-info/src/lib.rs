@@ -226,14 +226,16 @@ mod tests {
         );
 
         let mut with_escaped_and_remap = clean_id;
-        with_escaped_and_remap.rustflags = "--cfg=foo=\"bar\" --remap-path-prefix=/home/privado=/src --remap-path-prefix /secret\\path=/dst\nline2";
+        with_escaped_and_remap.rustflags = "--cfg=foo=\"bar\" --cfg=path=a\\b --remap-path-prefix=/home/privado=/src --remap-path-prefix /secret\\path=/dst\r\nline2";
         let escaped_line = with_escaped_and_remap.format_header_line();
         assert!(!escaped_line.contains('\n'));
+        assert!(!escaped_line.contains('\r'));
         assert!(!escaped_line.contains("privado"));
         assert!(!escaped_line.contains("secret"));
         assert!(escaped_line.contains("--cfg=foo=\\\"bar\\\""));
+        assert!(escaped_line.contains("--cfg=path=a\\\\b"));
         assert!(escaped_line.contains("--remap-path-prefix=<redacted>=/src"));
-        assert!(escaped_line.contains("--remap-path-prefix <redacted>=/dst\\nline2"));
+        assert!(escaped_line.contains("--remap-path-prefix <redacted>=/dst\\r\\nline2"));
 
         let mut with_isa = clean_id;
         with_isa.target_features = "avx2,fma,fxsr,sse,sse2";

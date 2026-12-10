@@ -193,7 +193,10 @@ Idle ──► Running ──► StoppingProducers ──► StoppingGpu ──�
    Abrir uma segunda partida constrói uma nova `Session` zerada — nenhum estado sobrevive.
 
 Qualquer transição fora de ordem, recurso ainda armado após sua fase ou item descartado incrementa
-contadores em `SessionDiscards` / `SessionViolations` e emite log `[Session]`.
+contadores em `SessionDiscards` / `SessionViolations` e emite log `[Session]`. `SessionLifecycle`
+empacota `(SessionState, SessionExitMarker)` atomicamente num único `u8` (sem *tearing* entre
+estado e marcador), e mutações de superfície passam por plano em duas fases (`SurfacePlan`) bloqueado
+a partir do início do encerramento (mantendo `detach` liberado para limpeza).
 
 ---
 
@@ -539,13 +542,13 @@ Baseadas na superfície real de `Vibeden/src/core/arm/dynarmic/arm_dynarmic_64.h
   Re-traduzir na hora de operar foi o próprio defeito em `Vibeden ece8a799` e `7795062f`
   (cópia/clear caindo em páginas que ninguém verificou).
 - **`MappingEpoch` é um contador único da sessão**, não um por espaço de endereço: todo map/unmap
-  de qualquer `AddressSpace` (GMMU de qualquer canal, SMMU) sobe o mesmo contador, como
-  `ContentEpoch`. O span validado guarda `AddressSpaceHandle` (com geração) e a época, e a
-  revalidação recebe o próprio `AddressSpace`, conferindo identidade e época juntas — nunca uma
-  época solta. Com época por espaço, todo espaço nasce em 0 e um span validado num espaço passa
-  como válido noutro ou num espaço recriado no mesmo índice (achado da revisão de 2026-12-10 em
-  `ValidatedSpan::check_current`). O plano `mapping_epoch` do `PageLedger` guarda a época
-  global mais alta que tocou a página, então qualquer remap de qualquer alias a faz subir.
+  de qualquer `AddressSpace` (GMMU de qualquer canal, SMMU) sobe o mesmo contador (`MappingEpochClock`),
+  assim como `ContentEpoch` compartilhado via `ContentEpochClock`. Mapeamentos físicos contíguos e
+  adjacentes em `AddressSpace::map` são coalescidos, e `validate_byte_span` rejeita spans vazios no
+  limite superior do espaço. O span validado guarda `AddressSpaceHandle` (com geração) e a época,
+  e a revalidação recebe o próprio `AddressSpace`, conferindo identidade e época juntas — nunca uma
+  época solta (`ValidatedSpan::check_current`). O plano `mapping_epoch` do `PageLedger` guarda a
+  época global mais alta que tocou a página, então qualquer remap de qualquer alias a faz subir.
 
 ### 7.2 `PageLedger` limpo por sessão
 Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo limpo desde o dia 1:
@@ -555,7 +558,8 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
 - Mantém **planos separados por fato e por domínio** (sem sobrecarregar um único inteiro):
   - `cpu_write_watch` (separado para `Buffer` e `Image` — escrita CPU que atinge somente buffers
     nunca sincroniza nem bloqueia o `TextureCache`; evidência: `Vibeden 2524207`, FE `116→0`
-    catch-ups/s e `+5,5 FPS` no `1% low`);
+    catch-ups/s e `+5,5 FPS` no `1% low`), com suporte a múltiplas faixas por dono
+    (`watch_write_ranges`) sem perda em redimensionamentos;
   - `gpu_producer` (separado por `BufferProducer`, `ImageProducer`, `QueryProducer`) — **fonte
     única de verdade para armar/desarmar read-traps** (evita read-traps órfãos ou desarmados por
     engano em `Vibeden 939d342d`, `48125fe2`, `b067a10c`). O dado é uma **extensão de produtor por
@@ -564,9 +568,13 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
     **derivado** ("alguma extensão viva cruza a página"), nunca guardado à parte. Uma nova escrita
     da GPU do mesmo dono sobre a mesma faixa substitui a extensão (geração e `WorkSeq` novos);
     de donos diferentes, coexistem;
+  - `page_landings`: fences de pouso em voo indexados por `(página, dono)`, permitindo esperar
+    apenas os donos ativos no pouso (`effective_wait_fence_seq`) e limpar por dono/fence;
   - `landed_work_seq`: por faixa de bytes, o maior `WorkSeq` cujos bytes já pousaram na RAM do
     guest — é o que impede um pouso velho de sobrescrever um novo (§7.3, regra 1);
-  - `live_resources`: contagem/presença de recursos vivos por domínio;
+  - `live_resources`: contagem/presença de recursos vivos por domínio (`register_live_resource` /
+    `unregister_live_resource` e `set_read_trap_mode` devolvem `ProtectionBatch` para que
+    `ReadTrapMode::Verify` rebaixe/restaure páginas com recursos vivos para `NoAccess`);
   - `mapping_epoch`: `MappingEpoch` para detectar remapeamentos/aliasing.
 - **Invariante de *quiet state*:** página com write-watch desprotege na primeira escrita CPU e só
   rearma quando a GPU voltar a cacheá-la (evita storm de page faults que derruba de ~50 para 6 FPS).
@@ -593,10 +601,10 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
      160 MB que a GPU preenche, e sincronizar a página pôs bytes velhos sobre os da GPU
      (`Longshot/gpu/vk/wb_learn.h:1-12`). Com `land-first` cada uma dessas escritas é uma ida e
      volta à GPU; `overlay` decide-se, conferido por `verify`, no primeiro trace com o padrão;
-  3. **desarme por geração e por dono:** o pouso remove só as extensões **do dono do readback**
-     com `WorkSeq ≤ source_work_seq` e geração igual à do arme; a página sai de `Producer` quando
-     não sobra extensão nenhuma (evidência: `cef42c45`, `48125fe2`, `939d342d` — segundo leitor
-     desarmando com o download do primeiro em voo, registros do mesmo fato dessincronizados);
+  3. **desarme por geração, sub-faixa e dono:** o pouso desarma apenas sub-faixas **do dono do
+     readback** com `WorkSeq ≤ source_work_seq` e geração igual à do arme (`disarm_gpu_producer_ranges`),
+     preservando `Producer` na página sempre que sub-faixas ou outro dono sobreviverem
+     (`page_would_keep_producer_after_landing`; evidência: `cef42c45`, `48125fe2`, `939d342d`);
   4. **dono é identidade com faixa, não contagem nem bit**, quando mais de um recurso cobre a
      página (evidência: `e14fe404`). Contagem também quebra: zerar a contagem do domínio ao desarmar
      um dono libera a metade da página que outro dono escreveu e ainda não pousou (achado da
@@ -623,8 +631,9 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
   `Longshot/gpu/vk/mem_check.h:19-36`). "Igual ao último upload" só vale onde não há produtor.
 - **Oráculo do read-trap:** o `exact` arma só páginas `Producer` (o modo `owner` do `Vibeden`, que
   lá só virou padrão depois de um `verify` com mapa sombra e 6 correções: `f873a5e1`, `eb13ab21`).
-  Aqui a política nasce com o modo `verify` (confere, na leitura, os bytes do guest contra os
-  recursos vivos que cobrem a página) para que a marcação `Producer` tenha quem a desminta.
+  Aqui a política nasce com `ReadTrapMode::Verify` (confere, na leitura, os bytes do guest contra os
+  recursos vivos que cobrem a página, tratando leituras vazias via `EmptyRangeSkipped` /
+  `VerifySkipReason`) para que a marcação `Producer` tenha quem a desminta.
 - **Páginas reescritas todo quadro** pagam 1 fault por página por quadro no quiet state. Medido
   no `Vibeden` (§8.5): as escritas da CPU que alcançam um cache caem em 161 / 330 / 29 páginas
   distintas (Ocarina / FE / Bananza) — conjunto pequeno. A máquina reserva por isso o estado
@@ -653,18 +662,23 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
      cópia em voo, ainda no ar ou já pousada; evidência: `Vibeden 384a544d`, `07291c61`). Escrita
      nova da GPU em outra parte da mesma página não descarta estes bytes; pouso fora de ordem é
      correto por construção, sem a API supor ordem de fence. Bytes pulados contam por motivo
-     (`newer_gpu_write`, `newer_landing`, `cpu_write`).
+     (`newer_gpu_write`, `newer_landing`, `inactive_owner`, `cpu_write`).
   2. Ao pousar, aplica os bytes **somente** nas sub-faixas que não receberam escrita CPU desde
      `guest_content_epoch` (evidência: `Vibeden f9d2d0c9`, `a44d2ad0`, `a86c1f8c`).
-  3. Ticket e tokens são conferidos juntos: token de página fora das faixas do ticket, faixa sem
-     token ou domínio trocado é erro tipado antes de qualquer mutação — nunca `continue`.
-  4. Pouso sobe `ContentEpoch` pelo ponto único de escrita, mas o consumidor que decide reenviar
-     um recurso a partir da RAM do guest só reenvia as faixas sem extensão viva de produtor;
-     reenviar o recurso inteiro por cima de bytes da GPU ainda não pousados é o defeito que o
-     §7.2 regra 2 já proíbe para a CPU.
-- Se o guest lê pela CPU (via read-trap/callback) uma página `Producer`, o sistema espera o
-  `GpuFenceSeq` correspondente, baixa os bytes exatos da GPU para a RAM do guest aplicando o
-  contrato de pouso seguro acima e atualiza a visibilidade para `GuestAuthoritative`.
+  3. Ticket e tokens são conferidos juntos (`validate_ticket_tokens` em `O(R log R + T)` e iteração
+     apenas sobre páginas validadas em `plan_safe_landing`): token de página fora das faixas do
+     ticket, faixa sem token ou domínio trocado é erro tipado antes de qualquer mutação — nunca
+     `continue`.
+  4. Pouso sobe `ContentEpoch` pelo ponto único de escrita, mas o consumidor (`decide_buffer_action`)
+     nunca reutiliza nem pula upload quando há produtor estrangeiro sobreposto
+     (`ForeignProducerOverlap::Overlapping`) ou cópia `Cache` ainda sem época enviada
+     (`device_content_epoch = None`), reenviando somente as sub-faixas sem produtor ativo do dono
+     (`plan_unproduced_upload_ranges`); reenviar o recurso inteiro por cima de bytes da GPU ainda
+     não pousados é o defeito que o §7.2 regra 2 já proíbe para a CPU.
+- Se o guest lê pela CPU (via read-trap/callback) uma página `Producer`/`Landing`, o sistema espera
+  o fence efetivo (`max(landing_fence, producer_fence_seq)`), baixa os bytes exatos da GPU para a RAM
+  do guest aplicando o contrato de pouso seguro acima e atualiza a visibilidade para
+  `GuestAuthoritative`.
 - **Leitura de produtor pela CPU é a espera mais cara medida** (§8.5): no Ocarina, 98 leituras/s
   que forçam sincronização × 2,96 ms = 5,3 ms por quadro (0,9 ms de fila até o ponto de sync +
   2,0 ms de GPU do host). Regras: (a) a espera vai só até o último escritor da faixa
@@ -1130,7 +1144,9 @@ Inspirada em `Vibeden/src/common/policy.h`, com validação automática em teste
 - Toda sessão abre o log com um bloco fixo gerado em `build.rs`:
   - commit git + sufixo **`-dirty` obrigatório** se houver qualquer arquivo modificado no build
     (evidência: `Vibeden 3f34a7c`, binário sujo mentindo como limpo no log);
-  - perfil (`debug`/`release`), flags de compilação/LTO e target triple;
+  - perfil (`debug`/`release` com `opt_level >= 2` e `debug_assertions=false` exigidos para
+    `benchmark_clean`), `rustflags` sanitizado (redação de `--remap-path-prefix` e escape de
+    aspas/controles) e target triple;
   - plataforma, CPU, GPU, versão do driver Vulkan e Validation Layers ativas;
   - `[Policy] effective:` todas as políticas com modo efetivo, origem (`default`/`profile`/`env`) e
     notas de mitigação ativas;
@@ -1194,6 +1210,11 @@ servidor local JSON-RPC opcional (para CLI, automação e depuração ao vivo):
   (`Longshot/docs/dev/reference/control-bridge.md:54-62, 79-84, 113-118`). Todo pedido é aplicado
   pela thread dona do dado numa fronteira de quadro; acesso à RAM do guest (`read_mem` e qualquer
   escrita) é camada à parte, desligada por padrão e declarada no log.
+- **Vínculo de sessão, validação estrutural e ciclo de vida:** `TelemetrySnapshot` e pedidos
+  enfileirados carregam o `SessionId` alvo (`authorize_for_session` recusa sessão trocada e estados
+  incompatíveis — `read_mem` exige `Running` e inspeção habilitada). O cálculo de tamanho antes do
+  enfileiramento inclui sobrecarga estrutural por entrada de política e rejeita nomes, origens e
+  perfis malformados ou com chaves duplicadas antes de entrar na fila.
 
 ### 11.2 Overlay (decisão preservada para a fase de UI/Temas)
 Como o núcleo não assume posse exclusiva da janela, duas opções permanecem viáveis sem reescrever

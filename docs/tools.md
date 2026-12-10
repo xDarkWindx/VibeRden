@@ -23,16 +23,23 @@ cargo xtask check --windows-only  # apenas cross-check x86_64-pc-windows-msvc
 ```
 
 O que `cargo xtask check` executa (conforme cada estágio existe no workspace):
-1. `cargo test --workspace` (todos os crates puros da Camada 1 + testes de integração).
-2. Checagem de validade de chaves experimentais (falha se qualquer chave temporária venceu).
-3. `cargo check --target x86_64-pc-windows-msvc` e `--target aarch64-linux-android` sobre os crates
-   em Rust puro (na nuvem/Linux), ou build nativo no Windows. A ponte C++ do `dynarmic` não é
-   conferida para Windows na nuvem: o comando imprime `bridge: windows not checked here`.
-4. Validação de `viberden-shader`: `spirv-val` + testes estruturais do emissor (ex.: CAS loop,
-   bitfields não modelados).
-5. Replay headless dos traces sintéticos (`.vrtrace`) com `VK_LAYER_KHRONOS_validation` e
-   conferência de round-trip.
-6. Verificação de hashes citados e ausência de logs/traces comerciais na árvore git.
+1. Higiene e isolamento de fronteiras: valida arquivos rastreados no `git` (sem logs, traces
+   comerciais, chaves ou paths inválidos), `cargo fmt --check`, `clippy` com `-D warnings` no
+   workspace e `-F unsafe_code` + isolamento de dependências dos crates puros nos três grafos de
+   alvo (nativo, `x86_64-pc-windows-msvc` e `aarch64-linux-android`).
+2. `cargo test` por crate do workspace (fail-closed: exige suítes e casos > 0 e zero ignorados ou
+   filtrados) + checagem de validade de chaves experimentais em `viberden-policy`.
+3. `cargo check --all-targets --target x86_64-pc-windows-msvc` e `--target aarch64-linux-android`
+   sobre os crates em Rust puro (na nuvem/Linux), ou build nativo no Windows. A ponte C++ do
+   `dynarmic` não é conferida para Windows na nuvem: o comando imprime
+   `bridge: windows not checked here`.
+4. `cargo xtask check --mutants [--mutants-base <git-ref>]`: recusa árvores com arquivos
+   Rust/workspace não rastreados ou diffs vazios, resolve a base via `git merge-base` e exige
+   `caught > 0`, `missed == 0` e `timeout == 0`.
+5. Validação de `viberden-shader` (`spirv-val` + testes estruturais do emissor) e replay headless
+   de traces sintéticos (`.vrtrace` + `VK_LAYER_KHRONOS_validation` + round-trip), conforme seus
+   crates forem entrando no workspace.
+6. Verificação dos hashes de referência citados nos documentos (pendente após criação dos estágios).
 
 ---
 

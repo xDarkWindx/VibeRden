@@ -29,7 +29,7 @@ Arquivos:
 
 Itens `pub` do `0.6a1a`:
 - Constantes: `VRTRACE_MAGIC: [u8; 8]`, `VRTRACE_FORMAT_VERSION: u32` (`1`), `DEFAULT_LZ4_CHUNK_BYTES: u32`, `MAX_SUBCHANNEL: u8` (`7`), `MIN_TRACE_ADDRESS_BITS: u32` (`13`), `MAX_TRACE_ADDRESS_BITS: u32` (`48`)
-- Tipos: `Xxh3Hash128`, `VrTraceCodec`, `VrTraceMetadata`, `VrTraceLimits`, `AddressSpaceKind`, `PixelFormat`, `PresentTransform`, `SurfaceMemoryLayout`, `SurfaceBacking`, `SurfaceRect`, `RegWrite`, `MacroPosition`, `SyncpointState`, `EngineState`, `PresentLayer`, `VrTraceRecord`, `VrTraceError` (nota: `AddressSpaceCreate.address_bits: u32` alinha 1:1 com `viberden-memory-model::AddressSpace::address_bits()`; no wire do `0.6a2` vai como `u8` validado em `13..=48`).
+- Tipos: `Xxh3Hash128`, `VrTraceCodec`, `VrTraceMetadata`, `VrTraceLimits`, `AddressSpaceKind`, `PixelFormat`, `PresentTransform`, `SurfaceMemoryLayout`, `SurfaceBacking`, `SurfaceRect`, `RegWrite`, `MacroPosition`, `SyncpointState`, `EngineState`, `PresentLayer`, `VrTraceRecord`, `VrTraceError` (nota: `AddressSpaceCreate.address_bits: u32` alinha 1:1 com `viberden-memory-model::AddressSpace::address_bits()` e no wire do `0.6a2` vai como `u8` validado em `13..=48`; `VrTraceError` em `0.6a1a` declara estritamente as variantes de modelo/validação usadas em `0.6a1a`+`0.6a1b`, evitando variantes mortas antes de `0.6a2`).
 
 ### Sub-lote `0.6a1b` (≤ ~350 LOC de código de produção)
 Arquivos:
@@ -44,12 +44,13 @@ Arquivos:
 - `Cargo.toml` + `Cargo.lock` (adiciona `lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }`)
 - `crates/viberden-gpu-core/Cargo.toml` (adiciona `lz4_flex`)
 - `crates/viberden-gpu-core/src/lib.rs` (re-exporta `encode_trace`, `decode_trace`)
+- `crates/viberden-gpu-core/src/vrtrace/types.rs` (estende `VrTraceError` + `Display` com as variantes wire/JSON/LZ4/checksum exigidas por §3.1–§3.2: cabeçalho inválido `magic`/`version`/`codec`/`reserved`, erro de parse JSON RFC 8259, EOF/truncamento, bytes extras pós-envelope, `TrailingRecordBytes`, falhas de codec/`Lz4Chunks` + decodificação curta, mismatch de `stream_xxh3_128`, tag `u16` desconhecida, discriminante/`bool` inválido e `Handle<D>` com `generation == 0`)
 - `crates/viberden-gpu-core/src/vrtrace/mod.rs` (expõe `json`/`wire`, `encode_trace`, `decode_trace`)
 - `crates/viberden-gpu-core/src/vrtrace/json.rs` (codec RFC 8259 determinístico para `VrTraceMetadata`)
 - `crates/viberden-gpu-core/src/vrtrace/wire.rs` (framing binário LE fixo, `Lz4Chunks`, envelope `XXH3-128`, `encode_trace`, `decode_trace`)
 
 Itens `pub` adicionais do `0.6a2`:
-- `vrtrace::{encode_trace, decode_trace}`
+- `vrtrace::{encode_trace, decode_trace}` e variantes wire/JSON/LZ4/checksum de `VrTraceError` (incluindo `TrailingRecordBytes`)
 
 ---
 

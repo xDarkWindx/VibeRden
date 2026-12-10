@@ -1360,4 +1360,33 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn enqueue_accepts_request_at_exact_max_line_bytes_and_rejects_one_over() {
+        let req = ControlRequest::TraceStart {
+            output_label: String::from("trace_exact_boundary"),
+        };
+        let exact = req.estimated_payload_bytes();
+
+        let mut exact_queue = ControlQueue::new(ControlLimits {
+            max_line_bytes: exact,
+            ..ControlLimits::DEFAULT
+        });
+        assert_eq!(exact_queue.enqueue(req.clone(), false), Ok(()));
+        assert_eq!(exact_queue.pending_len(), 1);
+
+        let limit = exact.saturating_sub(1);
+        let mut tighter_queue = ControlQueue::new(ControlLimits {
+            max_line_bytes: limit,
+            ..ControlLimits::DEFAULT
+        });
+        assert_eq!(
+            tighter_queue.enqueue(req, false),
+            Err(ControlError::RequestTooLarge {
+                estimated_bytes: exact,
+                limit,
+            })
+        );
+        assert_eq!(tighter_queue.rejected_count(), 1);
+    }
 }

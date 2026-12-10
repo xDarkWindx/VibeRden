@@ -664,14 +664,28 @@ fn validate_policy_requirements(
                         target.default_mode
                     ));
                 }
-                if owner_mode.is_some_and(|mode| mode.kind.is_verify())
-                    && target_mode.kind.is_exact()
-                    && target.boundary < spec.boundary
-                {
-                    errors.push(format!(
-                        "policy `{}` ({} boundary) verify mode `{}` cannot pin stricter {}-boundary target `{}`",
-                        spec.name, spec.boundary, req.when_mode, target.boundary, target.name
-                    ));
+                if let Some(owner_m) = owner_mode {
+                    if owner_m.kind.is_verify() && target_mode.kind.is_exact() {
+                        if target.boundary < spec.boundary {
+                            errors.push(format!(
+                                "policy `{}` ({} boundary) verify mode `{}` cannot pin stricter {}-boundary target `{}`",
+                                spec.name,
+                                spec.boundary,
+                                req.when_mode,
+                                target.boundary,
+                                target.name
+                            ));
+                        }
+                    } else if spec.boundary < target.boundary {
+                        errors.push(format!(
+                            "policy `{}` ({} boundary) mode `{}` cannot depend on looser {}-boundary target `{}`",
+                            spec.name,
+                            spec.boundary,
+                            req.when_mode,
+                            target.boundary,
+                            target.name
+                        ));
+                    }
                 }
             }
         }
@@ -1078,6 +1092,166 @@ mod tests {
             "unknown target mode `valid_target=missing_target_mode`",
             "default_mode `fast` violates requirement `valid_target=alt`",
             "verify mode `verify` cannot pin stricter process-boundary target `process_target`",
+        ] {
+            assert!(
+                errs.iter().any(|err| err.contains(expected)),
+                "expected error containing `{expected}`, got: {errs:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_registry_allows_valid_boundary_requirement_directions() {
+        const QUIESCENT_TARGET: PolicySpec = PolicySpec {
+            name: "quiescent_target",
+            modes: &[PolicyModeSpec::exact("off")],
+            default_mode: "off",
+            boundary: PolicyBoundary::Quiescent,
+            requirements: &[],
+            affects_shader_cache: false,
+            supports_verify: false,
+        };
+        const SESSION_TARGET: PolicySpec = PolicySpec {
+            name: "session_target",
+            modes: &[PolicyModeSpec::exact("off")],
+            default_mode: "off",
+            boundary: PolicyBoundary::Session,
+            requirements: &[],
+            affects_shader_cache: false,
+            supports_verify: false,
+        };
+        const VALID_SESSION_VERIFY: PolicySpec = PolicySpec {
+            name: "valid_session_verify",
+            modes: &[
+                PolicyModeSpec::exact("off"),
+                PolicyModeSpec::verify("verify"),
+            ],
+            default_mode: "off",
+            boundary: PolicyBoundary::Session,
+            requirements: &[PolicyRequirement {
+                when_mode: "verify",
+                requires_policy: "quiescent_target",
+                required_mode: "off",
+            }],
+            affects_shader_cache: false,
+            supports_verify: true,
+        };
+        const VALID_QUIESCENT_RELAXED: PolicySpec = PolicySpec {
+            name: "valid_quiescent_relaxed",
+            modes: &[
+                PolicyModeSpec::exact("off"),
+                PolicyModeSpec::relaxed("fast", "relaxed note", None, false),
+            ],
+            default_mode: "off",
+            boundary: PolicyBoundary::Quiescent,
+            requirements: &[PolicyRequirement {
+                when_mode: "fast",
+                requires_policy: "session_target",
+                required_mode: "off",
+            }],
+            affects_shader_cache: false,
+            supports_verify: false,
+        };
+
+        assert_eq!(
+            validate_registry(
+                &[
+                    &QUIESCENT_TARGET,
+                    &SESSION_TARGET,
+                    &VALID_SESSION_VERIFY,
+                    &VALID_QUIESCENT_RELAXED,
+                ],
+                &[],
+                &[],
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn validate_registry_rejects_boundary_direction_inversions() {
+        const QUIESCENT_TARGET: PolicySpec = PolicySpec {
+            name: "quiescent_target",
+            modes: &[PolicyModeSpec::exact("off")],
+            default_mode: "off",
+            boundary: PolicyBoundary::Quiescent,
+            requirements: &[],
+            affects_shader_cache: false,
+            supports_verify: false,
+        };
+        const SESSION_TARGET: PolicySpec = PolicySpec {
+            name: "session_target",
+            modes: &[PolicyModeSpec::exact("off")],
+            default_mode: "off",
+            boundary: PolicyBoundary::Session,
+            requirements: &[],
+            affects_shader_cache: false,
+            supports_verify: false,
+        };
+        const BAD_SESSION_RELAXED: PolicySpec = PolicySpec {
+            name: "bad_session_relaxed",
+            modes: &[
+                PolicyModeSpec::exact("off"),
+                PolicyModeSpec::relaxed("fast", "relaxed note", None, false),
+            ],
+            default_mode: "off",
+            boundary: PolicyBoundary::Session,
+            requirements: &[PolicyRequirement {
+                when_mode: "fast",
+                requires_policy: "quiescent_target",
+                required_mode: "off",
+            }],
+            affects_shader_cache: false,
+            supports_verify: false,
+        };
+        const BAD_PROCESS_RELAXED: PolicySpec = PolicySpec {
+            name: "bad_process_relaxed",
+            modes: &[
+                PolicyModeSpec::exact("off"),
+                PolicyModeSpec::relaxed("fast", "relaxed note", None, false),
+            ],
+            default_mode: "off",
+            boundary: PolicyBoundary::Process,
+            requirements: &[PolicyRequirement {
+                when_mode: "fast",
+                requires_policy: "session_target",
+                required_mode: "off",
+            }],
+            affects_shader_cache: false,
+            supports_verify: false,
+        };
+        const BAD_QUIESCENT_VERIFY: PolicySpec = PolicySpec {
+            name: "bad_quiescent_verify",
+            modes: &[
+                PolicyModeSpec::exact("off"),
+                PolicyModeSpec::verify("verify"),
+            ],
+            default_mode: "off",
+            boundary: PolicyBoundary::Quiescent,
+            requirements: &[PolicyRequirement {
+                when_mode: "verify",
+                requires_policy: "session_target",
+                required_mode: "off",
+            }],
+            affects_shader_cache: false,
+            supports_verify: true,
+        };
+
+        let errs = validate_registry(
+            &[
+                &QUIESCENT_TARGET,
+                &SESSION_TARGET,
+                &BAD_SESSION_RELAXED,
+                &BAD_PROCESS_RELAXED,
+                &BAD_QUIESCENT_VERIFY,
+            ],
+            &[],
+            &[],
+        );
+        for expected in [
+            "bad_session_relaxed` (session boundary) mode `fast` cannot depend on looser quiescent-boundary target `quiescent_target`",
+            "bad_process_relaxed` (process boundary) mode `fast` cannot depend on looser session-boundary target `session_target`",
+            "bad_quiescent_verify` (quiescent boundary) verify mode `verify` cannot pin stricter session-boundary target `session_target`",
         ] {
             assert!(
                 errs.iter().any(|err| err.contains(expected)),

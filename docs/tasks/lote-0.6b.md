@@ -15,11 +15,11 @@ sub-lotes independentes, verdes, mutados e revisados separadamente na `dev`:
 - **`0.6b2`** (`≤ ~420` LOC só-código): `synthetic.rs` (sem dep `viberden-memory-model`) — protocolo
   sintético de palavras, encoders, `FrontDecoder` (invariante a fragmentação, restauração/exportação
   de `EngineState`) e `build_synthetic_clear_quad_trace`.
-- **`0.6b3`** (`≤ ~520` LOC só-código): `replay.rs` (+ dep pura `viberden-memory-model`) —
-  `ReplayLimits`, RAM lógica esparsa limitada, `TraceReplaySession` (decoders por canal/subcanal,
-  `GmmuAddressSpace::with_config` + `MappingEpochClock` compartilhado, tradução de handles,
-  `translate_span` em VB + render target + `PresentLayer`, cache/reuso de handles, emissão com
-  `UploadBuffer` fora de render pass e `--record-from K`).
+- **`0.6b3`** (`≤ ~750` LOC só-código, 3 módulos limpos sem code-golf): `replay/{mod.rs,ram.rs,record_from.rs}`
+  (+ dep pura `viberden-memory-model`) — `ReplayLimits`, RAM lógica esparsa limitada, `TraceReplaySession`
+  (decoders por canal/subcanal, `GmmuAddressSpace::with_config` + `MappingEpochClock` compartilhado,
+  tradução de handles, `translate_span` em VB + render target + `PresentLayer`, cache/reuso de
+  handles, emissão com `UploadBuffer` fora de render pass e `--record-from K`).
 
 ---
 
@@ -53,12 +53,14 @@ Itens `pub` adicionais do `0.6b2`:
   `encode_clear_color_words`, `encode_draw_quad_words`, `encode_quad_vertices_le`,
   `build_synthetic_clear_quad_trace`
 
-### Sub-lote `0.6b3` (`≤ ~520` LOC só-código de produção)
+### Sub-lote `0.6b3` (`≤ ~750` LOC só-código de produção, 3 módulos limpos)
 Arquivos:
 - `Cargo.lock` + `crates/viberden-gpu-core/Cargo.toml` (adiciona dep interna pura
   `viberden-memory-model = { path = "../viberden-memory-model" }`)
 - `crates/viberden-gpu-core/src/lib.rs` (expõe `pub mod replay;` e re-exports)
-- `crates/viberden-gpu-core/src/replay.rs`
+- `crates/viberden-gpu-core/src/replay/ram.rs` (`ReplayLimits`, `GuestSparseRam`)
+- `crates/viberden-gpu-core/src/replay/mod.rs` (`ReplayFramePackets`, `ReplayOutcome`, `TraceReplaySession`)
+- `crates/viberden-gpu-core/src/replay/record_from.rs` (`RecordFromConfig`, re-gravação `--record-from K`)
 
 Itens `pub` adicionais do `0.6b3`:
 - `replay::{ReplayLimits, ReplayFramePackets, ReplayOutcome, RecordFromConfig, TraceReplaySession}`
@@ -232,4 +234,4 @@ Com `.vrtrace` v1 fechado no `0.6a`, faltam na Camada 1 os contratos de fronteir
   - `0.6b1`: `PassTracker` cobrindo `Draw1(write A) -> Draw2(sample A + write A)`, `Draw1(sample A) -> Draw2(sample A + write A)`, `Clear(A) -> Draw(sample A)`, `Clear(A) -> Clear(A)`, `Draw(A) -> Draw(B)`, `sampled = [unwritten_bound, written]` com `load_only_preserved == 0` quando `end_pass == true`, load-only preservado, auto-realimentação sem conflito prévio preservada, clear-after-draw; `PresentLifecycleTracker` (ordem estrita + `abort_to_close` em `Idle` e em fases ativas + rejeição de `frame_id` trocado); `GpuVAddrRange` construtor/overflow; `RenderPacket` compacto (`size_of <= 64` B).
   - `0.6b2`: invariância de fragmentação de `FrontDecoder` (`chunks(1)` == `chunks(2)` == rajada), rejeição de opcodes/floats NaN/Inf/truncamento/alvo ausente/`vertex_count % 3 != 0`/dimensão `> 4096`/`EngineState` incompatível ou parcial; `build_synthetic_clear_quad_trace` passando por `encode_trace`/`decode_trace` em `Lz4Chunks`.
   - `0.6b3`: validação estrutural da sequência de pacotes (`UploadBuffer`/`Create*` NUNCA entre `BeginRenderPass` e `EndRenderPass`) para `[ClearColor, DrawQuad]`, `[ClearColor, DrawQuad(vb1), DrawQuad(vb2)]` e frame clear-only `[ClearColor] -> Present`; tradução descontínua multi-segmento em `AddressSpace::translate_span` + rejeição de alvo/VB desmapeado; multi-canal sem vazamento de estado; rejeição fail-closed de registros/`PresentLayer` não suportados e teto `max_guest_ram_bytes`; **round-trip puro `--record-from 2`** (reexecutar `A` gravando `B` a partir do quadro ordinal 2, encodar/decodar `B` em `Lz4Chunks`, reexecutar `B` e provar sequência equivalente de draws/clears/uploads com os mesmos bytes de vértices e cores) e erro explícito em `from_frame > frames_replayed`.
-- **Pare se:** `viberden-gpu-core` puxar dependência proibida, ou qualquer sub-lote exceder o teto declarado na §1 (`0.6b1`: ~480, `0.6b2`: ~420, `0.6b3`: ~520 LOC só-código).
+- **Pare se:** `viberden-gpu-core` puxar dependência proibida, ou qualquer sub-lote exceder o teto declarado na §1 (`0.6b1`: ~480, `0.6b2`: ~420, `0.6b3`: ~750 LOC só-código).

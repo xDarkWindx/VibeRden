@@ -1317,10 +1317,11 @@ impl PageLedger {
         let range_end = range_start.saturating_add(len.get());
         let mut intervals = Vec::new();
         for (&start, &(end, seq)) in self.landed_work_seq.range(..range_end) {
-            if end > range_start && seq.get() > min_work_seq.get() {
+            if seq.get() > min_work_seq.get() {
                 intervals.push((start.max(range_start), end.min(range_end)));
             }
         }
+        // `merge_u64_intervals` drops any clipped pair where `start >= end`.
         merge_u64_intervals(&mut intervals);
         Ok(intervals)
     }
@@ -1350,17 +1351,16 @@ impl PageLedger {
         for owner in owners {
             if let Some(extents) = self.producer_extents.get(&owner) {
                 for ext in extents {
-                    let ext_start = ext.paddr.get();
-                    let ext_end = ext.end_paddr();
-                    if min_work_seq.is_none_or(|min| ext.work_seq.get() > min.get())
-                        && ext_start < range_end
-                        && ext_end > range_start
-                    {
-                        intervals.push((ext_start.max(range_start), ext_end.min(range_end)));
+                    if min_work_seq.is_none_or(|min| ext.work_seq.get() > min.get()) {
+                        intervals.push((
+                            ext.paddr.get().max(range_start),
+                            ext.end_paddr().min(range_end),
+                        ));
                     }
                 }
             }
         }
+        // `merge_u64_intervals` drops any clipped pair where `start >= end`.
         merge_u64_intervals(&mut intervals);
         Ok(intervals)
     }

@@ -83,11 +83,13 @@ impl fmt::Display for HostFsError {
 
 impl Error for HostFsError {}
 
-/// Validates a single-segment logical filename safe to scope inside a session [`StorageRootKind`].
+const MAX_STORAGE_ROOT_BYTES: usize = 4_096;
+
+/// Validates `name` for single-segment logical storage filenames across desktop/Android/Win32 hosts.
 ///
-/// Rejects empty or whitespace-only names, leading/trailing whitespace, `.` or `..`, path
-/// separators (`/` or `\`), drive/scheme colons (`:`), control characters (including NUL), and
-/// names exceeding [`MAX_LOGICAL_FILENAME_BYTES`] (128 bytes).
+/// Rejects empty/whitespace-padded strings, `.`/`..`/trailing `.`, path separators, Win32 forbidden
+/// characters and reserved device stems (`CON`/`PRN`/`AUX`/`NUL`/`COM*`/`LPT*`), control characters,
+/// Unicode line/paragraph separators, and names exceeding [`MAX_LOGICAL_FILENAME_BYTES`] (128 bytes).
 pub fn validate_logical_filename(name: &str) -> Result<&str, HostFsError> {
     if name.trim().is_empty() {
         return Err(HostFsError::InvalidFilename(String::from(
@@ -99,9 +101,9 @@ pub fn validate_logical_filename(name: &str) -> Result<&str, HostFsError> {
             "filename must not have leading or trailing whitespace",
         )));
     }
-    if name == "." || name == ".." {
+    if name.ends_with('.') {
         return Err(HostFsError::InvalidFilename(String::from(
-            "filename must not be `.` or `..`",
+            "filename must not be `.` or `..` or end with `.`",
         )));
     }
     if name.len() > MAX_LOGICAL_FILENAME_BYTES {
@@ -110,17 +112,61 @@ pub fn validate_logical_filename(name: &str) -> Result<&str, HostFsError> {
             name.len()
         )));
     }
-    if name.contains(['/', '\\', ':']) {
+    if name
+        .chars()
+        .any(|ch| matches!(ch, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+    {
         return Err(HostFsError::InvalidFilename(String::from(
-            "filename must not contain path separators or `:`",
+            "filename contains forbidden path or Win32 filename characters",
         )));
     }
-    if name.chars().any(char::is_control) {
+    if name
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
         return Err(HostFsError::InvalidFilename(String::from(
-            "filename must not contain control characters",
+            "filename must not contain control or separator characters",
+        )));
+    }
+    if is_win32_reserved_device_stem(name) {
+        return Err(HostFsError::InvalidFilename(format!(
+            "filename `{name}` uses a Win32 reserved device stem"
         )));
     }
     Ok(name)
+}
+
+fn is_win32_reserved_device_stem(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let mut chars = stem.chars();
+    let Some((c0, c1, c2)) = chars
+        .next()
+        .and_then(|a| chars.next().and_then(|b| chars.next().map(|c| (a, b, c))))
+    else {
+        return false;
+    };
+    let prefix = [
+        c0.to_ascii_uppercase(),
+        c1.to_ascii_uppercase(),
+        c2.to_ascii_uppercase(),
+    ];
+    match (prefix, chars.next(), chars.next()) {
+        (['C', 'O', 'N'] | ['P', 'R', 'N'] | ['A', 'U', 'X'] | ['N', 'U', 'L'], None, _) => true,
+        (['C', 'O', 'M'] | ['L', 'P', 'T'], Some(unit), None) => {
+            unit.is_ascii_digit() || matches!(unit, '\u{00b9}' | '\u{00b2}' | '\u{00b3}')
+        }
+        _ => false,
+    }
+}
+
+fn is_valid_storage_root(root: &str) -> bool {
+    !root.trim().is_empty()
+        && root == root.trim()
+        && root.len() <= MAX_STORAGE_ROOT_BYTES
+        && !root
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+        && !root.split(['/', '\\']).any(|seg| seg == "..")
 }
 
 /// Logical host storage roots passed as session parameters (cache, save, log — §15).
@@ -148,15 +194,15 @@ impl SessionStorageRoots {
         }
     }
 
-    /// Validates that every configured storage root is non-empty.
+    /// Validates that every configured storage root is bounded, well-formed, and free of traversal segments.
     pub fn validate(&self) -> Result<(), HostFsError> {
-        if self.cache_root.trim().is_empty() {
+        if !is_valid_storage_root(&self.cache_root) {
             return Err(HostFsError::InvalidRoot("cache_root"));
         }
-        if self.save_root.trim().is_empty() {
+        if !is_valid_storage_root(&self.save_root) {
             return Err(HostFsError::InvalidRoot("save_root"));
         }
-        if self.log_root.trim().is_empty() {
+        if !is_valid_storage_root(&self.log_root) {
             return Err(HostFsError::InvalidRoot("log_root"));
         }
         Ok(())
@@ -216,10 +262,13 @@ impl MemoryHostFs {
     }
 
     /// Registers or replaces a virtual file backing `source`.
-    pub fn insert(&mut self, source: TitleSource, data: Vec<u8>) {
-        if let Ok(inner) = self.inner.get_mut() {
-            inner.entries.insert(source, data);
-        }
+    pub fn insert(&mut self, source: TitleSource, data: Vec<u8>) -> Result<(), HostFsError> {
+        let inner = self
+            .inner
+            .get_mut()
+            .map_err(|_| HostFsError::IoError(String::from("in-memory host fs lock poisoned")))?;
+        inner.entries.insert(source, data);
+        Ok(())
     }
 
     /// Registers or replaces a virtual file backing `source` through a shared reference.
@@ -323,7 +372,8 @@ mod tests {
         let src_virtual = TitleSource::VirtualId(String::from("nxdiag.nro"));
         let src_fd = TitleSource::FileDescriptor(42);
         let src_path = TitleSource::Path(String::from("/games/test.nsp"));
-        fs.insert(src_virtual.clone(), b"NRO0payload".to_vec());
+        fs.insert(src_virtual.clone(), b"NRO0payload".to_vec())
+            .unwrap();
         fs.insert_shared(src_fd.clone(), vec![1, 2, 3]).unwrap();
         assert_eq!(fs.source_count(), 2);
 
@@ -382,10 +432,28 @@ mod tests {
         assert_eq!(StorageRootKind::Save.to_string(), "save");
         assert_eq!(StorageRootKind::Log.to_string(), "log");
 
+        let long_root = "a".repeat(super::MAX_STORAGE_ROOT_BYTES.saturating_add(1));
+        let exact_root = "a".repeat(super::MAX_STORAGE_ROOT_BYTES);
+        assert_eq!(
+            SessionStorageRoots {
+                cache_root: exact_root,
+                ..valid.clone()
+            }
+            .validate(),
+            Ok(())
+        );
+
         for (root, name) in [
             (
                 SessionStorageRoots {
                     cache_root: String::from("  "),
+                    ..valid.clone()
+                },
+                "cache_root",
+            ),
+            (
+                SessionStorageRoots {
+                    cache_root: String::from(" /padded"),
                     ..valid.clone()
                 },
                 "cache_root",
@@ -399,7 +467,42 @@ mod tests {
             ),
             (
                 SessionStorageRoots {
+                    save_root: String::from("/bad/../escape"),
+                    ..valid.clone()
+                },
+                "save_root",
+            ),
+            (
+                SessionStorageRoots {
                     log_root: String::from("\t"),
+                    ..valid.clone()
+                },
+                "log_root",
+            ),
+            (
+                SessionStorageRoots {
+                    log_root: String::from("C:\\bad\\..\\x"),
+                    ..valid.clone()
+                },
+                "log_root",
+            ),
+            (
+                SessionStorageRoots {
+                    cache_root: String::from("/bad\u{2028}root"),
+                    ..valid.clone()
+                },
+                "cache_root",
+            ),
+            (
+                SessionStorageRoots {
+                    save_root: String::from("/bad\0root"),
+                    ..valid.clone()
+                },
+                "save_root",
+            ),
+            (
+                SessionStorageRoots {
+                    log_root: long_root,
                     ..valid
                 },
                 "log_root",
@@ -407,11 +510,13 @@ mod tests {
         ] {
             assert_eq!(root.validate(), Err(HostFsError::InvalidRoot(name)));
         }
+    }
 
-        assert_eq!(
-            validate_logical_filename("capture-01.vrtrace"),
-            Ok("capture-01.vrtrace")
-        );
+    #[test]
+    fn logical_filenames_and_root_files_enforce_boundaries() {
+        for good in ["capture-01.vrtrace", "com10.bin", "console.log", "comA.dat"] {
+            assert_eq!(validate_logical_filename(good), Ok(good));
+        }
         let exact_limit = "a".repeat(MAX_LOGICAL_FILENAME_BYTES);
         assert_eq!(
             validate_logical_filename(exact_limit.as_str()),
@@ -425,13 +530,33 @@ mod tests {
             "trailing.txt ",
             ".",
             "..",
+            "trailing.",
             "../secret",
             "../../../../etc/x",
             "/etc/passwd",
             "dir\\file",
             "C:drive",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "a|b",
+            "a?b",
+            "a*b",
             "bad\0name",
             "bad\nname",
+            "bad\u{2028}name",
+            "bad\u{2029}name",
+            "CON",
+            "prn.bin",
+            "AUX",
+            "nul.txt",
+            "COM0",
+            "com9.log",
+            "COM\u{00b9}",
+            "COM\u{00b2}.txt",
+            "LPT0",
+            "lpt9",
+            "LPT\u{00b3}.dat",
             too_long.as_str(),
         ] {
             assert!(

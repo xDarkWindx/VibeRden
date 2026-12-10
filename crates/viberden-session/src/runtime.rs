@@ -542,7 +542,8 @@ impl Session {
         root: StorageRootKind,
         filename: &str,
     ) -> Result<Vec<u8>, HostFsError> {
-        self.host_fs.read_root_file(root, filename)
+        let valid = crate::source::validate_logical_filename(filename)?;
+        self.host_fs.read_root_file(root, valid)
     }
 
     /// Writes `data` to a logical file under `root` through the session's [`HostFs`] (§15).
@@ -552,7 +553,8 @@ impl Session {
         filename: &str,
         data: &[u8],
     ) -> Result<(), HostFsError> {
-        self.host_fs.write_root_file(root, filename, data)
+        let valid = crate::source::validate_logical_filename(filename)?;
+        self.host_fs.write_root_file(root, valid, data)
     }
 
     /// Pauses guest execution on explicit user/control request (independent of surface detach pause).
@@ -1364,6 +1366,92 @@ mod tests {
         assert_eq!(
             runtime.unclean_drop_logs().len(),
             super::MAX_UNCLEAN_DROP_LOGS
+        );
+    }
+
+    #[test]
+    fn storage_methods_validate_logical_filename_before_calling_host_fs() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[derive(Debug)]
+        struct SpyHostFs(AtomicU64);
+
+        impl crate::source::HostFs for SpyHostFs {
+            fn len(&self, _source: &crate::source::TitleSource) -> Result<u64, HostFsError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(HostFsError::NotFound)
+            }
+
+            fn read_at(
+                &self,
+                _source: &crate::source::TitleSource,
+                _offset: u64,
+                _buf: &mut [u8],
+            ) -> Result<usize, HostFsError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(0)
+            }
+
+            fn read_root_file(
+                &self,
+                _root: StorageRootKind,
+                _filename: &str,
+            ) -> Result<Vec<u8>, HostFsError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(Vec::new())
+            }
+
+            fn write_root_file(
+                &self,
+                _root: StorageRootKind,
+                _filename: &str,
+                _data: &[u8],
+            ) -> Result<(), HostFsError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let mut runtime = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let spy = Arc::new(SpyHostFs(AtomicU64::new(0)));
+        let session = runtime
+            .open_session(SessionConfig {
+                title_id: TitleId::new(2),
+                title_name: String::from("SpyFs"),
+                platform: Platform::Switch2,
+                title_profile: vec![],
+                has_user_profile: false,
+                intrusive_tools: IntrusiveTools::none(),
+                storage_roots: SessionStorageRoots::default_virtual(),
+                host_fs: Arc::clone(&spy) as Arc<dyn crate::source::HostFs>,
+            })
+            .unwrap();
+
+        assert!(matches!(
+            session.read_storage_file(StorageRootKind::Save, "CON.sav"),
+            Err(HostFsError::InvalidFilename(_))
+        ));
+        assert!(matches!(
+            session.write_storage_file(StorageRootKind::Log, "bad<file>.log", b"x"),
+            Err(HostFsError::InvalidFilename(_))
+        ));
+        assert_eq!(spy.0.load(Ordering::Relaxed), 0);
+
+        assert_eq!(
+            session.read_storage_file(StorageRootKind::Save, "ok.sav"),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            session.write_storage_file(StorageRootKind::Save, "ok.sav", b"x"),
+            Ok(())
+        );
+        assert_eq!(spy.0.load(Ordering::Relaxed), 2);
+        let _ = session.lifecycle().shutdown_with_clock(
+            false,
+            || 0,
+            PhaseReport::default,
+            PhaseReport::default,
+            PhaseReport::default,
         );
     }
 }

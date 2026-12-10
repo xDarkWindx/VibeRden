@@ -1060,15 +1060,21 @@ formato v1.
 ### Princípios do formato `.vrtrace`
 - Grava **apenas entradas do guest** (nunca chamadas Vulkan): reexecuta tradução de shaders,
   coerência, caches e backend Vulkan do build atual.
-- Cabeçalho fixo (magic `VRTRACE1`, versão, metadados JSON de `Config` + revisão) seguido de
-  stream comprimido de registros `(RecordType, payload_len, payload)`, com o codec identificado
-  no cabeçalho e implementação em Rust puro (regra de §2; candidatos `lz4_flex` e `ruzstd`, escolha
-  no item do `.vrtrace` da Fase 0):
+- Cabeçalho fixo (magic `VRTRACE1`, versão `1`, codec em Rust puro, metadados JSON de `Config` +
+  revisão) seguido do envelope de stream (`uncompressed_len`, `compressed_len`, checksum
+  `XXH3-128` do stream descomprimido) e do stream comprimido de registros
+  `(RecordType, payload_len, payload)` em little-endian fixo. Escolha de codec fechada na Fase 0
+  (regra de §2, zero `unsafe` e zero dependências C): `Uncompressed` (`0`) e `Lz4Chunks` (`1`,
+  blocos limitados via `lz4_flex` com `safe-encode`/`safe-decode`/`checked-decode`, validando
+  `uncompressed_len` contra o teto antes de alocar):
   1. **Snapshot (fronteira controlada com dreno único):**
-     - `AddressSpaceCreate`, `GmmuMap`, `SmmuMap` (preservando aliasing);
-     - `ChannelCreate`, `EngineState` (registradores, macro RAM, QMD, syncpoints, regiões de
-       semaphore);
-     - `MemoryBlob` deduplicado por hash XXH3-128 + `MemoryRangeRef` (páginas zeradas omitidas);
+     - `AddressSpaceCreate`, `GmmuMap`, `SmmuMap` (preservando aliasing), `SemaphoreRegionChange`
+       (regiões ativas associadas ao `AddressSpaceHandle`);
+     - `ChannelCreate`, `EngineState` (encapsulado em `Box`, por `(channel, subchannel)` com
+       `engine_class`, registradores, `macro_ram`, tabela `macro_positions` e `qmd_addr`),
+       `SyncpointSnapshot` (syncpoints Host1x no nível de sessão);
+     - `MemoryBlob` deduplicado por hash XXH3-128 + `MemoryRangeRef` não-sobreposto (páginas
+       zeradas omitidas; `MemoryBlob` órfão recusado em `SnapshotEnd`);
      - `SnapshotEnd`.
   2. **Stream ordenado (a partir do snapshot):**
      - `CpuWrite(GuestPAddr, bytes, WorkSeq)` — bytes das faixas sujas **como o estágio `Back` os
@@ -1076,12 +1082,16 @@ formato v1.
        no store: com vários núcleos e páginas em *quiet state* não existe "escrita antes do
        próximo comando" observável, mas existe exatamente o que a GPU leu. Entram as escritas dos
        núcleos e dos serviços HLE; escritas que o próprio subsistema de GPU produz (relatório de
-       query, pouso de readback) **não** são gravadas — o replay as refaz;
-     - `GpuSubmit(ChannelHandle, gpfifo_entries, inline_words)`;
+       query, pouso de readback) **não** são gravadas — o replay as refaz. Na stream, `WorkSeq` é
+       monotônico não-decrescente em `CpuWrite`/`ChannelResume` (vários `CpuWrite` podem preceder o
+       mesmo `GpuSubmit(WorkSeq)`) e estritamente crescente (`>= 1`) entre `GpuSubmit`s;
+     - `GpuSubmit(ChannelHandle, WorkSeq, gpfifo_entries, inline_words)` (quando ambos presentes,
+       consome `gpfifo_entries` antes de `inline_words`);
      - `GmmuMap` / **`GmmuUnmap`** / `SmmuMap` / **`SmmuUnmap`** (unmaps e mudanças de sparse
        incluídos desde v1);
      - `SemaphoreRegionChange` e `ChannelResume` (ordem explícita de retomada de canais);
-     - `Present(layers, crop, transform, fences)`;
+     - `Present(frame_id, layers, fences)` (cada layer com lastro físico ou GPU VA, layout linear
+       ou Tegra Block Linear, formato, `crop` e `transform`);
      - `End`.
 - **Validação obrigatória de integridade (Round-Trip):**
   `viberden-cli replay A.vrtrace --record B.vrtrace --record-from K` deve produzir hashes de frame

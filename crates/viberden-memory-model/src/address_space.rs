@@ -1,0 +1,1509 @@
+//! Segmented GMMU/SMMU address spaces and epoch-validated spans (`docs/architecture.md` §7.1).
+//!
+//! Enforces two core invariants:
+//! 1. Translation has a single entry point ([`AddressSpace::translate_span`]) that yields exact
+//!    [`SpanSegment`] runs rather than assuming physical contiguity across a virtual range.
+//! 2. Consumers guard, inspect, and execute using the exact [`ValidatedSpan`] they validated,
+//!    revalidating the entire operation if [`MappingEpoch`] changed after a wait.
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+use std::hash::Hash;
+
+use viberden_types::{
+    AddressSpaceHandle, ByteLen, DeviceAddr, GUEST_PAGE_MASK, GUEST_PAGE_SHIFT, GUEST_PAGE_SIZE,
+    GpuVAddr, GuestPAddr, MappingEpoch, PageIndex, SpanSegment,
+};
+
+/// Default upper cap on tracked mapping intervals inside a single [`AddressSpace`].
+pub const DEFAULT_MAX_MAPPINGS: usize = 65_536;
+
+/// Minimum supported virtual address space width (strictly larger than one 4 KiB page).
+const MIN_ADDRESS_BITS: u32 = GUEST_PAGE_SHIFT + 1;
+
+/// Maximum supported virtual address space width (48-bit HOS/SMMU virtual limit).
+const MAX_ADDRESS_BITS: u32 = 48;
+
+mod private {
+    pub trait Sealed {}
+    impl Sealed for viberden_types::GpuVAddr {}
+    impl Sealed for viberden_types::DeviceAddr {}
+}
+
+/// Sealed marker trait for virtual address spaces managed by [`AddressSpace`].
+pub trait VirtualAddress:
+    Copy + Eq + Ord + Hash + fmt::Debug + fmt::Display + private::Sealed
+{
+    /// Default address space width in bits for this domain.
+    const DEFAULT_ADDRESS_BITS: u32;
+
+    /// Returns the raw 64-bit address value.
+    fn raw(self) -> u64;
+
+    /// Wraps a raw 64-bit address value.
+    fn from_raw(raw: u64) -> Self;
+}
+
+impl VirtualAddress for GpuVAddr {
+    const DEFAULT_ADDRESS_BITS: u32 = 40;
+
+    fn raw(self) -> u64 {
+        self.get()
+    }
+
+    fn from_raw(raw: u64) -> Self {
+        Self::new(raw)
+    }
+}
+
+impl VirtualAddress for DeviceAddr {
+    const DEFAULT_ADDRESS_BITS: u32 = 40;
+
+    fn raw(self) -> u64 {
+        self.get()
+    }
+
+    fn from_raw(raw: u64) -> Self {
+        Self::new(raw)
+    }
+}
+
+/// 40-bit GMMU GPU virtual address space.
+pub type GmmuAddressSpace = AddressSpace<GpuVAddr>;
+
+/// SMMU / Host1x device virtual address space.
+pub type SmmuAddressSpace = AddressSpace<DeviceAddr>;
+
+/// Contiguous guest physical byte range replaced or unmapped by an address-space mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PhysicalRange {
+    /// Starting physical address in guest RAM.
+    pub paddr: GuestPAddr,
+    /// Contiguous physical byte length.
+    pub len: ByteLen,
+}
+
+impl PhysicalRange {
+    /// Returns the half-open `[start, end)` range of 4 KiB guest pages covered by this range,
+    /// or `None` if the range is empty or overflows `u64`.
+    #[must_use]
+    pub const fn page_range(self) -> Option<(PageIndex, PageIndex)> {
+        if self.len.is_zero() {
+            return None;
+        }
+        let Some(end_addr) = self.paddr.get().checked_add(self.len.get()) else {
+            return None;
+        };
+        let start = self.paddr.page_index();
+        let end = PageIndex::new(end_addr.div_ceil(GUEST_PAGE_SIZE));
+        Some((start, end))
+    }
+}
+
+/// Structured error returned by [`AddressSpace`] construction, mapping, unmapping, and translation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AddressSpaceError {
+    /// Requested `address_bits` outside `13..=48`.
+    InvalidAddressBits {
+        /// Unsupported width supplied by caller.
+        bits: u32,
+    },
+    /// `max_mappings` cannot be zero.
+    ZeroMaxMappings,
+    /// Map or unmap called with a zero-byte length.
+    EmptyRange,
+    /// Map or unmap address or length is not aligned to the 4 KiB guest page size.
+    Misaligned {
+        /// Offending value in bytes.
+        value: u64,
+        /// Required alignment in bytes (`4096`).
+        required_align: u64,
+    },
+    /// Range `[start, start + len)` overflows `u64` or exceeds the address-space limit.
+    OutOfRange {
+        /// Virtual start address.
+        start: u64,
+        /// Requested byte length.
+        len: u64,
+        /// Exclusive upper limit of the address space.
+        limit: u64,
+    },
+    /// Physical backing range `paddr + len` overflows `u64`.
+    PhysicalRangeOverflow {
+        /// Physical base address.
+        paddr: GuestPAddr,
+        /// Requested byte length.
+        len: ByteLen,
+    },
+    /// Operation would exceed the bounded `max_mappings` cap (no state mutated).
+    CapacityExceeded {
+        /// Configured mapping interval limit.
+        limit: usize,
+    },
+    /// `MappingEpoch` reached `u64::MAX` and cannot advance without silent wraparound.
+    EpochExhausted,
+}
+
+impl fmt::Display for AddressSpaceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::InvalidAddressBits { bits } => write!(
+                f,
+                "invalid address space width {bits} bits (expected {MIN_ADDRESS_BITS}..={MAX_ADDRESS_BITS})"
+            ),
+            Self::ZeroMaxMappings => write!(f, "max_mappings must be greater than zero"),
+            Self::EmptyRange => write!(f, "map/unmap range length cannot be zero"),
+            Self::Misaligned {
+                value,
+                required_align,
+            } => write!(
+                f,
+                "value 0x{value:x} is not aligned to {required_align} bytes"
+            ),
+            Self::OutOfRange { start, len, limit } => write!(
+                f,
+                "virtual range [0x{start:x}, +0x{len:x}) exceeds address limit 0x{limit:x}"
+            ),
+            Self::PhysicalRangeOverflow { paddr, len } => write!(
+                f,
+                "physical range ({paddr}, {len}) overflows 64-bit guest physical space"
+            ),
+            Self::CapacityExceeded { limit } => {
+                write!(f, "address space mapping limit exceeded (max={limit})")
+            }
+            Self::EpochExhausted => {
+                write!(
+                    f,
+                    "address space mapping epoch exhausted without wraparound"
+                )
+            }
+        }
+    }
+}
+
+impl Error for AddressSpaceError {}
+
+/// Outcome of a successful [`AddressSpace::map`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapOutcome {
+    /// New [`MappingEpoch`] after inserting the mapping.
+    pub epoch: MappingEpoch,
+    /// Always `true` when `map` completes without error.
+    pub changed: bool,
+    /// Physical backing ranges from prior mappings overwritten by this `map`.
+    pub replaced: Vec<PhysicalRange>,
+}
+
+/// Outcome of a successful [`AddressSpace::unmap`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmapOutcome {
+    /// Current [`MappingEpoch`] after the call (unchanged if `changed == false`).
+    pub epoch: MappingEpoch,
+    /// `true` if at least one mapped byte was removed; `false` on an unmapped gap.
+    pub changed: bool,
+    /// Physical backing ranges removed by this `unmap`.
+    pub removed: Vec<PhysicalRange>,
+}
+
+/// Error returned when a [`ValidatedSpan`] is checked against a newer [`MappingEpoch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StaleSpanError {
+    /// Epoch captured when the span was translated and validated.
+    pub validated_epoch: MappingEpoch,
+    /// Current address-space epoch observed when checking validity.
+    pub current_epoch: MappingEpoch,
+}
+
+impl fmt::Display for StaleSpanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "validated span is stale: validated epoch {}, current epoch {}",
+            self.validated_epoch.get(),
+            self.current_epoch.get()
+        )
+    }
+}
+
+impl Error for StaleSpanError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Region {
+    len: u64,
+    paddr: GuestPAddr,
+}
+
+#[derive(Debug, Clone)]
+struct PlannedEdit {
+    to_remove: Vec<u64>,
+    to_insert: Vec<(u64, Region)>,
+    affected_physical: Vec<PhysicalRange>,
+    projected_len: usize,
+}
+
+/// Segmented virtual-to-physical mapping table (`docs/architecture.md` §7.1).
+///
+/// Supports arbitrary 4 KiB-page aliasing, sparse unmapped holes, partial overwrites/unmaps,
+/// bounded mapping capacity with high-water tracking, and atomic error handling.
+#[derive(Debug, Clone)]
+pub struct AddressSpace<A: VirtualAddress> {
+    regions: BTreeMap<u64, Region>,
+    address_bits: u32,
+    address_limit: u64,
+    max_mappings: usize,
+    high_water_mappings: usize,
+    capacity_rejections: u64,
+    epoch: MappingEpoch,
+    _marker: std::marker::PhantomData<fn() -> A>,
+}
+
+impl<A: VirtualAddress> Default for AddressSpace<A> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<A: VirtualAddress> AddressSpace<A> {
+    /// Creates an empty [`AddressSpace`] with `A::DEFAULT_ADDRESS_BITS` and [`DEFAULT_MAX_MAPPINGS`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            regions: BTreeMap::new(),
+            address_bits: A::DEFAULT_ADDRESS_BITS,
+            address_limit: 1_u64 << A::DEFAULT_ADDRESS_BITS,
+            max_mappings: DEFAULT_MAX_MAPPINGS,
+            high_water_mappings: 0,
+            capacity_rejections: 0,
+            epoch: MappingEpoch::ZERO,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    /// Creates an empty [`AddressSpace`] with explicit width (`13..=48`) and mapping interval cap.
+    pub fn with_config(address_bits: u32, max_mappings: usize) -> Result<Self, AddressSpaceError> {
+        if !(MIN_ADDRESS_BITS..=MAX_ADDRESS_BITS).contains(&address_bits) {
+            return Err(AddressSpaceError::InvalidAddressBits { bits: address_bits });
+        }
+        if max_mappings == 0 {
+            return Err(AddressSpaceError::ZeroMaxMappings);
+        }
+        Ok(Self {
+            regions: BTreeMap::new(),
+            address_bits,
+            address_limit: 1_u64 << address_bits,
+            max_mappings,
+            high_water_mappings: 0,
+            capacity_rejections: 0,
+            epoch: MappingEpoch::ZERO,
+            _marker: std::marker::PhantomData,
+        })
+    }
+
+    /// Returns the current monotonic [`MappingEpoch`].
+    #[must_use]
+    pub const fn epoch(&self) -> MappingEpoch {
+        self.epoch
+    }
+
+    /// Returns the configured virtual address width in bits.
+    #[must_use]
+    pub const fn address_bits(&self) -> u32 {
+        self.address_bits
+    }
+
+    /// Returns the exclusive virtual address upper bound (`1 << address_bits`).
+    #[must_use]
+    pub const fn address_limit(&self) -> u64 {
+        self.address_limit
+    }
+
+    /// Returns the current number of active disjoint mapping intervals.
+    #[must_use]
+    pub fn mapping_count(&self) -> usize {
+        self.regions.len()
+    }
+
+    /// Returns the configured mapping interval limit.
+    #[must_use]
+    pub const fn max_mappings(&self) -> usize {
+        self.max_mappings
+    }
+
+    /// Returns the peak number of concurrent mapping intervals observed in this address space.
+    #[must_use]
+    pub const fn high_water_mappings(&self) -> usize {
+        self.high_water_mappings
+    }
+
+    /// Returns how many map/unmap operations were rejected due to [`AddressSpaceError::CapacityExceeded`].
+    #[must_use]
+    pub const fn capacity_rejections(&self) -> u64 {
+        self.capacity_rejections
+    }
+
+    /// Maps `[va, va + len)` to `[paddr, paddr + len)`, overwriting any overlapping mappings.
+    ///
+    /// Multiple distinct `va` ranges may alias the same `paddr` range. Validates alignment, range,
+    /// epoch advance, and capacity atomically before mutating internal state.
+    pub fn map(
+        &mut self,
+        va: A,
+        paddr: GuestPAddr,
+        len: ByteLen,
+    ) -> Result<MapOutcome, AddressSpaceError> {
+        let (start, end) = self.validate_page_aligned_range(va, len)?;
+        if !paddr.is_aligned(GUEST_PAGE_SIZE) {
+            return Err(AddressSpaceError::Misaligned {
+                value: paddr.get(),
+                required_align: GUEST_PAGE_SIZE,
+            });
+        }
+        if paddr.checked_add(len).is_none() {
+            return Err(AddressSpaceError::PhysicalRangeOverflow { paddr, len });
+        }
+
+        let mut plan = self.plan_cut(start, end);
+        plan.to_insert.push((
+            start,
+            Region {
+                len: len.get(),
+                paddr,
+            },
+        ));
+        plan.projected_len = plan.projected_len.saturating_add(1);
+
+        if plan.projected_len > self.max_mappings {
+            self.capacity_rejections = self.capacity_rejections.saturating_add(1);
+            return Err(AddressSpaceError::CapacityExceeded {
+                limit: self.max_mappings,
+            });
+        }
+
+        let next_epoch = self
+            .epoch
+            .checked_next()
+            .ok_or(AddressSpaceError::EpochExhausted)?;
+
+        self.apply_plan(plan.to_remove, plan.to_insert, next_epoch);
+
+        Ok(MapOutcome {
+            epoch: next_epoch,
+            changed: true,
+            replaced: plan.affected_physical,
+        })
+    }
+
+    /// Unmaps `[va, va + len)`, splitting any partially overlapping intervals.
+    ///
+    /// If the range is already completely unmapped, `epoch` does not advance and
+    /// `UnmapOutcome { changed: false, .. }` is returned.
+    pub fn unmap(&mut self, va: A, len: ByteLen) -> Result<UnmapOutcome, AddressSpaceError> {
+        let (start, end) = self.validate_page_aligned_range(va, len)?;
+        let plan = self.plan_cut(start, end);
+
+        if plan.affected_physical.is_empty() {
+            return Ok(UnmapOutcome {
+                epoch: self.epoch,
+                changed: false,
+                removed: Vec::new(),
+            });
+        }
+
+        if plan.projected_len > self.max_mappings {
+            self.capacity_rejections = self.capacity_rejections.saturating_add(1);
+            return Err(AddressSpaceError::CapacityExceeded {
+                limit: self.max_mappings,
+            });
+        }
+
+        let next_epoch = self
+            .epoch
+            .checked_next()
+            .ok_or(AddressSpaceError::EpochExhausted)?;
+
+        self.apply_plan(plan.to_remove, plan.to_insert, next_epoch);
+
+        Ok(UnmapOutcome {
+            epoch: next_epoch,
+            changed: true,
+            removed: plan.affected_physical,
+        })
+    }
+
+    /// Single canonical translation entrypoint (`docs/architecture.md` §2, §7.1).
+    ///
+    /// Accepts arbitrary byte-level `(va, len)` spans, returning an iterator of physically
+    /// contiguous [`SpanSegment::Mapped`] runs (coalescing adjacent virtual regions only when their
+    /// physical backing is also contiguous) interleaved with [`SpanSegment::Unmapped`] holes.
+    pub fn translate_span(&self, va: A, len: ByteLen) -> Result<SpanIter<'_>, AddressSpaceError> {
+        let (start, end) = self.validate_byte_span(va, len)?;
+        Ok(SpanIter {
+            cursor: start,
+            end,
+            epoch: self.epoch,
+            regions: &self.regions,
+        })
+    }
+
+    /// Translates `(va, len)` and captures the segments together with the current [`MappingEpoch`]
+    /// into a single [`ValidatedSpan`] value for guard/check/execution reuse.
+    pub fn validate_span(
+        &self,
+        address_space: AddressSpaceHandle,
+        va: A,
+        len: ByteLen,
+    ) -> Result<ValidatedSpan<A>, AddressSpaceError> {
+        let segments: Vec<SpanSegment> = self.translate_span(va, len)?.collect();
+        Ok(ValidatedSpan {
+            address_space,
+            base_va: va,
+            total_len: len,
+            epoch: self.epoch,
+            segments,
+        })
+    }
+
+    fn validate_byte_span(&self, va: A, len: ByteLen) -> Result<(u64, u64), AddressSpaceError> {
+        let start = va.raw();
+        let len_bytes = len.get();
+        let Some(end) = start.checked_add(len_bytes) else {
+            return Err(AddressSpaceError::OutOfRange {
+                start,
+                len: len_bytes,
+                limit: self.address_limit,
+            });
+        };
+        if end > self.address_limit {
+            return Err(AddressSpaceError::OutOfRange {
+                start,
+                len: len_bytes,
+                limit: self.address_limit,
+            });
+        }
+        Ok((start, end))
+    }
+
+    fn validate_page_aligned_range(
+        &self,
+        va: A,
+        len: ByteLen,
+    ) -> Result<(u64, u64), AddressSpaceError> {
+        if len.is_zero() {
+            return Err(AddressSpaceError::EmptyRange);
+        }
+        let start = va.raw();
+        if (start & GUEST_PAGE_MASK) != 0 {
+            return Err(AddressSpaceError::Misaligned {
+                value: start,
+                required_align: GUEST_PAGE_SIZE,
+            });
+        }
+        let len_bytes = len.get();
+        if (len_bytes & GUEST_PAGE_MASK) != 0 {
+            return Err(AddressSpaceError::Misaligned {
+                value: len_bytes,
+                required_align: GUEST_PAGE_SIZE,
+            });
+        }
+        self.validate_byte_span(va, len)
+    }
+
+    fn plan_cut(&self, start: u64, end: u64) -> PlannedEdit {
+        let mut to_remove = Vec::new();
+        let mut to_insert = Vec::new();
+        let mut affected_physical = Vec::new();
+
+        // Check the single interval starting strictly before `start` that could extend into `[start, end)`.
+        if let Some((&r_start, &region)) = self.regions.range(..start).next_back() {
+            let r_end = r_start.saturating_add(region.len);
+            if r_end > start {
+                Self::cut_overlapping_region(
+                    r_start,
+                    region,
+                    start,
+                    end,
+                    &mut to_remove,
+                    &mut to_insert,
+                    &mut affected_physical,
+                );
+            }
+        }
+
+        // Check all intervals starting within `[start, end)`.
+        for (&r_start, &region) in self.regions.range(start..end) {
+            Self::cut_overlapping_region(
+                r_start,
+                region,
+                start,
+                end,
+                &mut to_remove,
+                &mut to_insert,
+                &mut affected_physical,
+            );
+        }
+
+        let projected_len = self
+            .regions
+            .len()
+            .saturating_sub(to_remove.len())
+            .saturating_add(to_insert.len());
+
+        PlannedEdit {
+            to_remove,
+            to_insert,
+            affected_physical,
+            projected_len,
+        }
+    }
+
+    fn cut_overlapping_region(
+        r_start: u64,
+        region: Region,
+        cut_start: u64,
+        cut_end: u64,
+        to_remove: &mut Vec<u64>,
+        to_insert: &mut Vec<(u64, Region)>,
+        affected_physical: &mut Vec<PhysicalRange>,
+    ) {
+        let r_end = r_start.saturating_add(region.len);
+        to_remove.push(r_start);
+
+        if r_start < cut_start {
+            to_insert.push((
+                r_start,
+                Region {
+                    len: cut_start.saturating_sub(r_start),
+                    paddr: region.paddr,
+                },
+            ));
+        }
+
+        let ov_start = r_start.max(cut_start);
+        let ov_end = r_end.min(cut_end);
+        let ov_len = ov_end.saturating_sub(ov_start);
+        let ov_offset = ov_start.saturating_sub(r_start);
+        affected_physical.push(PhysicalRange {
+            paddr: GuestPAddr::new(region.paddr.get().saturating_add(ov_offset)),
+            len: ByteLen::new(ov_len),
+        });
+
+        if r_end > cut_end {
+            let right_offset = cut_end.saturating_sub(r_start);
+            to_insert.push((
+                cut_end,
+                Region {
+                    len: r_end.saturating_sub(cut_end),
+                    paddr: GuestPAddr::new(region.paddr.get().saturating_add(right_offset)),
+                },
+            ));
+        }
+    }
+
+    fn apply_plan(
+        &mut self,
+        to_remove: Vec<u64>,
+        to_insert: Vec<(u64, Region)>,
+        next_epoch: MappingEpoch,
+    ) {
+        for key in to_remove {
+            let _ = self.regions.remove(&key);
+        }
+        for (key, region) in to_insert {
+            let _ = self.regions.insert(key, region);
+        }
+        self.high_water_mappings = self.high_water_mappings.max(self.regions.len());
+        self.epoch = next_epoch;
+    }
+
+    #[cfg(test)]
+    fn set_epoch_for_test(&mut self, epoch: MappingEpoch) {
+        self.epoch = epoch;
+    }
+}
+
+/// Zero-allocation iterator producing contiguous physical [`SpanSegment`] runs for a virtual span.
+#[derive(Debug, Clone)]
+pub struct SpanIter<'a> {
+    cursor: u64,
+    end: u64,
+    epoch: MappingEpoch,
+    regions: &'a BTreeMap<u64, Region>,
+}
+
+impl Iterator for SpanIter<'_> {
+    type Item = SpanSegment;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cursor >= self.end {
+            return None;
+        }
+
+        if let Some((&r_start, &region)) = self.regions.range(..=self.cursor).next_back() {
+            let r_end = r_start.saturating_add(region.len);
+            if r_end > self.cursor {
+                let offset_in_region = self.cursor.saturating_sub(r_start);
+                let base_paddr =
+                    GuestPAddr::new(region.paddr.get().saturating_add(offset_in_region));
+                let mut seg_end = r_end.min(self.end);
+
+                while seg_end < self.end {
+                    let Some(next_region) = self.regions.get(&seg_end) else {
+                        break;
+                    };
+                    let covered = seg_end.saturating_sub(self.cursor);
+                    let Some(expected_paddr) = base_paddr.get().checked_add(covered) else {
+                        break;
+                    };
+                    if next_region.paddr.get() != expected_paddr {
+                        break;
+                    }
+                    seg_end = seg_end.saturating_add(next_region.len).min(self.end);
+                }
+
+                let seg_len = seg_end.saturating_sub(self.cursor);
+                self.cursor = seg_end;
+                return Some(SpanSegment::Mapped {
+                    paddr: base_paddr,
+                    len: ByteLen::new(seg_len),
+                    epoch: self.epoch,
+                });
+            }
+        }
+
+        let next_mapped_start = self
+            .regions
+            .range(self.cursor..self.end)
+            .next()
+            .map_or(self.end, |(&start, _)| start);
+        let gap_len = next_mapped_start.saturating_sub(self.cursor);
+        self.cursor = next_mapped_start;
+        Some(SpanSegment::Unmapped {
+            len: ByteLen::new(gap_len),
+        })
+    }
+}
+
+/// Snapshot of translated segments bound to the [`MappingEpoch`] observed at validation time.
+///
+/// Operations must consume this exact segment list and abort/revalidate via
+/// [`Self::check_current`] whenever `MappingEpoch` advances across a wait (`docs/architecture.md` §7.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedSpan<A: VirtualAddress> {
+    address_space: AddressSpaceHandle,
+    base_va: A,
+    total_len: ByteLen,
+    epoch: MappingEpoch,
+    segments: Vec<SpanSegment>,
+}
+
+impl<A: VirtualAddress> ValidatedSpan<A> {
+    /// Returns the address-space handle this span was validated against.
+    #[must_use]
+    pub const fn address_space(&self) -> AddressSpaceHandle {
+        self.address_space
+    }
+
+    /// Returns the virtual base address of the validated span.
+    #[must_use]
+    pub const fn base_va(&self) -> A {
+        self.base_va
+    }
+
+    /// Returns the total requested byte length.
+    #[must_use]
+    pub const fn total_len(&self) -> ByteLen {
+        self.total_len
+    }
+
+    /// Returns the [`MappingEpoch`] captured when this span was validated.
+    #[must_use]
+    pub const fn epoch(&self) -> MappingEpoch {
+        self.epoch
+    }
+
+    /// Returns total mapped bytes summed across all [`SpanSegment::Mapped`] entries.
+    #[must_use]
+    pub fn mapped_len(&self) -> ByteLen {
+        let total = self.segments.iter().fold(0_u64, |acc, seg| match *seg {
+            SpanSegment::Mapped { len, .. } => acc.saturating_add(len.get()),
+            SpanSegment::Unmapped { .. } => acc,
+        });
+        ByteLen::new(total)
+    }
+
+    /// Returns total unmapped bytes summed across all [`SpanSegment::Unmapped`] entries.
+    #[must_use]
+    pub fn unmapped_len(&self) -> ByteLen {
+        let total = self.segments.iter().fold(0_u64, |acc, seg| match *seg {
+            SpanSegment::Mapped { .. } => acc,
+            SpanSegment::Unmapped { len } => acc.saturating_add(len.get()),
+        });
+        ByteLen::new(total)
+    }
+
+    /// Returns `true` if any sub-range of this span is unmapped/sparse.
+    #[must_use]
+    pub fn has_unmapped(&self) -> bool {
+        self.segments.iter().any(|seg| !seg.is_mapped())
+    }
+
+    /// Returns `true` when the entire span is backed by mapped physical segments.
+    #[must_use]
+    pub fn is_fully_mapped(&self) -> bool {
+        !self.has_unmapped()
+    }
+
+    /// Returns the validated segments captured at validation time.
+    #[must_use]
+    pub fn segments_at_validation(&self) -> &[SpanSegment] {
+        &self.segments
+    }
+
+    /// Verifies that `current_epoch` still matches the validated [`MappingEpoch`] before executing
+    /// against the cached segments.
+    pub fn check_current(
+        &self,
+        current_epoch: MappingEpoch,
+    ) -> Result<&[SpanSegment], StaleSpanError> {
+        if current_epoch != self.epoch {
+            return Err(StaleSpanError {
+                validated_epoch: self.epoch,
+                current_epoch,
+            });
+        }
+        Ok(&self.segments)
+    }
+
+    /// Returns the half-open `[start, end)` guest physical page ranges for every mapped segment.
+    #[must_use]
+    pub fn mapped_page_ranges(&self) -> Vec<(PageIndex, PageIndex)> {
+        let mut ranges = Vec::new();
+        for &seg in &self.segments {
+            if let SpanSegment::Mapped { paddr, len, .. } = seg
+                && !len.is_zero()
+            {
+                let start = paddr.page_index();
+                let end_addr = paddr.get().saturating_add(len.get());
+                let end = PageIndex::new(end_addr.div_ceil(GUEST_PAGE_SIZE));
+                ranges.push((start, end));
+            }
+        }
+        ranges
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_types::{
+        AddressSpaceHandle, ByteLen, DeviceAddr, GUEST_PAGE_SIZE, GpuVAddr, GuestPAddr,
+        MappingEpoch, PageIndex, SpanSegment,
+    };
+
+    use super::{
+        AddressSpace, AddressSpaceError, DEFAULT_MAX_MAPPINGS, GmmuAddressSpace, MapOutcome,
+        PhysicalRange, SmmuAddressSpace, StaleSpanError, UnmapOutcome, VirtualAddress,
+    };
+
+    const PAGE: u64 = GUEST_PAGE_SIZE;
+
+    #[test]
+    fn config_validation_and_defaults_enforce_bounds() {
+        let gmmu_default = GmmuAddressSpace::new();
+        assert_eq!(gmmu_default.address_bits(), GpuVAddr::DEFAULT_ADDRESS_BITS);
+        assert_eq!(gmmu_default.address_bits(), 40);
+        assert_eq!(gmmu_default.address_limit(), 1_u64 << 40);
+        assert_eq!(gmmu_default.max_mappings(), DEFAULT_MAX_MAPPINGS);
+        assert_eq!(gmmu_default.mapping_count(), 0);
+        assert_eq!(gmmu_default.high_water_mappings(), 0);
+        assert_eq!(gmmu_default.capacity_rejections(), 0);
+        assert_eq!(gmmu_default.epoch(), MappingEpoch::ZERO);
+
+        let smmu_default: SmmuAddressSpace = AddressSpace::default();
+        assert_eq!(smmu_default.address_bits(), 40);
+        assert_eq!(smmu_default.address_limit(), 1_u64 << 40);
+
+        assert_eq!(
+            GmmuAddressSpace::with_config(12, 8).unwrap_err(),
+            AddressSpaceError::InvalidAddressBits { bits: 12 }
+        );
+        assert_eq!(
+            GmmuAddressSpace::with_config(49, 8).unwrap_err(),
+            AddressSpaceError::InvalidAddressBits { bits: 49 }
+        );
+        assert_eq!(
+            GmmuAddressSpace::with_config(13, 0).unwrap_err(),
+            AddressSpaceError::ZeroMaxMappings
+        );
+
+        let min_bits = GmmuAddressSpace::with_config(13, 4).unwrap();
+        assert_eq!(min_bits.address_bits(), 13);
+        assert_eq!(min_bits.address_limit(), 2 * PAGE);
+        assert_eq!(min_bits.max_mappings(), 4);
+
+        let max_bits = SmmuAddressSpace::with_config(48, 2).unwrap();
+        assert_eq!(max_bits.address_bits(), 48);
+        assert_eq!(max_bits.address_limit(), 1_u64 << 48);
+    }
+
+    #[test]
+    fn map_and_unmap_validate_empty_range_and_alignment() {
+        let mut space = GmmuAddressSpace::with_config(16, 16).unwrap();
+
+        assert_eq!(
+            space
+                .map(GpuVAddr::new(0), GuestPAddr::new(0), ByteLen::ZERO)
+                .unwrap_err(),
+            AddressSpaceError::EmptyRange
+        );
+        assert_eq!(
+            space.unmap(GpuVAddr::new(0), ByteLen::ZERO).unwrap_err(),
+            AddressSpaceError::EmptyRange
+        );
+        assert_eq!(
+            space
+                .map(GpuVAddr::new(1), GuestPAddr::new(0), ByteLen::new(PAGE))
+                .unwrap_err(),
+            AddressSpaceError::Misaligned {
+                value: 1,
+                required_align: PAGE,
+            }
+        );
+        assert_eq!(
+            space
+                .map(
+                    GpuVAddr::new(0),
+                    GuestPAddr::new(PAGE + 4),
+                    ByteLen::new(PAGE)
+                )
+                .unwrap_err(),
+            AddressSpaceError::Misaligned {
+                value: PAGE + 4,
+                required_align: PAGE,
+            }
+        );
+        assert_eq!(
+            space
+                .map(GpuVAddr::new(0), GuestPAddr::new(0), ByteLen::new(PAGE + 1))
+                .unwrap_err(),
+            AddressSpaceError::Misaligned {
+                value: PAGE + 1,
+                required_align: PAGE,
+            }
+        );
+        assert_eq!(
+            space
+                .unmap(GpuVAddr::new(0x100), ByteLen::new(PAGE))
+                .unwrap_err(),
+            AddressSpaceError::Misaligned {
+                value: 0x100,
+                required_align: PAGE,
+            }
+        );
+        assert_eq!(
+            space
+                .unmap(GpuVAddr::new(0), ByteLen::new(PAGE + 8))
+                .unwrap_err(),
+            AddressSpaceError::Misaligned {
+                value: PAGE + 8,
+                required_align: PAGE,
+            }
+        );
+    }
+
+    #[test]
+    fn map_and_translate_enforce_address_and_physical_bounds() {
+        let mut space = GmmuAddressSpace::with_config(16, 16).unwrap();
+        let limit = space.address_limit();
+        assert_eq!(limit, 65_536);
+
+        // Exact limit boundary succeeds; crossing it fails.
+        assert!(
+            space
+                .map(
+                    GpuVAddr::new(limit - PAGE),
+                    GuestPAddr::new(u64::MAX - 2 * PAGE + 1),
+                    ByteLen::new(PAGE)
+                )
+                .is_ok()
+        );
+        assert!(
+            space
+                .translate_span(GpuVAddr::new(limit - 1), ByteLen::new(1))
+                .is_ok()
+        );
+        assert_eq!(
+            space
+                .map(
+                    GpuVAddr::new(0),
+                    GuestPAddr::new(u64::MAX - PAGE + 1),
+                    ByteLen::new(PAGE)
+                )
+                .unwrap_err(),
+            AddressSpaceError::PhysicalRangeOverflow {
+                paddr: GuestPAddr::new(u64::MAX - PAGE + 1),
+                len: ByteLen::new(PAGE),
+            }
+        );
+        assert_eq!(
+            space
+                .map(
+                    GpuVAddr::new(limit),
+                    GuestPAddr::new(0x2_0000),
+                    ByteLen::new(PAGE)
+                )
+                .unwrap_err(),
+            AddressSpaceError::OutOfRange {
+                start: limit,
+                len: PAGE,
+                limit,
+            }
+        );
+        assert_eq!(
+            space
+                .map(
+                    GpuVAddr::new(u64::MAX - PAGE + 1),
+                    GuestPAddr::new(0),
+                    ByteLen::new(2 * PAGE)
+                )
+                .unwrap_err(),
+            AddressSpaceError::OutOfRange {
+                start: u64::MAX - PAGE + 1,
+                len: 2 * PAGE,
+                limit,
+            }
+        );
+        assert_eq!(
+            space
+                .map(
+                    GpuVAddr::new(0),
+                    GuestPAddr::new(u64::MAX - PAGE + 1),
+                    ByteLen::new(2 * PAGE)
+                )
+                .unwrap_err(),
+            AddressSpaceError::PhysicalRangeOverflow {
+                paddr: GuestPAddr::new(u64::MAX - PAGE + 1),
+                len: ByteLen::new(2 * PAGE),
+            }
+        );
+
+        assert_eq!(
+            space
+                .translate_span(GpuVAddr::new(limit), ByteLen::new(1))
+                .unwrap_err(),
+            AddressSpaceError::OutOfRange {
+                start: limit,
+                len: 1,
+                limit,
+            }
+        );
+        assert_eq!(
+            space
+                .translate_span(GpuVAddr::new(u64::MAX - 8), ByteLen::new(16))
+                .unwrap_err(),
+            AddressSpaceError::OutOfRange {
+                start: u64::MAX - 8,
+                len: 16,
+                limit,
+            }
+        );
+    }
+
+    #[test]
+    fn map_handles_interior_left_right_and_multi_region_overwrites() {
+        let mut space = GmmuAddressSpace::with_config(20, 16).unwrap();
+
+        let m1 = space
+            .map(
+                GpuVAddr::new(0x1000),
+                GuestPAddr::new(0x10_0000),
+                ByteLen::new(4 * PAGE),
+            )
+            .unwrap();
+        assert_eq!(
+            m1,
+            MapOutcome {
+                epoch: MappingEpoch::new(1),
+                changed: true,
+                replaced: Vec::new(),
+            }
+        );
+        assert_eq!(space.mapping_count(), 1);
+        assert_eq!(space.high_water_mappings(), 1);
+
+        // Interior overwrite splits into [0x1000..0x2000), [0x2000..0x3000), [0x3000..0x5000).
+        let m2 = space
+            .map(
+                GpuVAddr::new(0x2000),
+                GuestPAddr::new(0x20_0000),
+                ByteLen::new(PAGE),
+            )
+            .unwrap();
+        assert_eq!(m2.epoch, MappingEpoch::new(2));
+        assert_eq!(
+            m2.replaced,
+            vec![PhysicalRange {
+                paddr: GuestPAddr::new(0x10_1000),
+                len: ByteLen::new(PAGE),
+            }]
+        );
+        assert_eq!(space.mapping_count(), 3);
+        assert_eq!(space.high_water_mappings(), 3);
+
+        // Multi-region engulfment + left trim of [0x3000..0x5000) -> leaves [0x4000..0x5000).
+        let m3 = space
+            .map(
+                GpuVAddr::new(0x1000),
+                GuestPAddr::new(0x30_0000),
+                ByteLen::new(3 * PAGE),
+            )
+            .unwrap();
+        assert_eq!(m3.epoch, MappingEpoch::new(3));
+        assert_eq!(
+            m3.replaced,
+            vec![
+                PhysicalRange {
+                    paddr: GuestPAddr::new(0x10_0000),
+                    len: ByteLen::new(PAGE),
+                },
+                PhysicalRange {
+                    paddr: GuestPAddr::new(0x20_0000),
+                    len: ByteLen::new(PAGE),
+                },
+                PhysicalRange {
+                    paddr: GuestPAddr::new(0x10_2000),
+                    len: ByteLen::new(PAGE),
+                },
+            ]
+        );
+        assert_eq!(space.mapping_count(), 2);
+        // Peak stays at 3 even after merging back to 2 mappings.
+        assert_eq!(space.high_water_mappings(), 3);
+
+        // Right-trim overwrite on [0x3000..0x4000) truncates [0x1000..0x4000) -> [0x1000..0x3000).
+        let m4 = space
+            .map(
+                GpuVAddr::new(0x3000),
+                GuestPAddr::new(0x40_0000),
+                ByteLen::new(PAGE),
+            )
+            .unwrap();
+        assert_eq!(m4.epoch, MappingEpoch::new(4));
+        assert_eq!(
+            m4.replaced,
+            vec![PhysicalRange {
+                paddr: GuestPAddr::new(0x30_2000),
+                len: ByteLen::new(PAGE),
+            }]
+        );
+        assert_eq!(space.mapping_count(), 3);
+    }
+
+    #[test]
+    fn unmap_handles_noop_left_right_interior_and_exact_cuts() {
+        let mut space = GmmuAddressSpace::with_config(20, 16).unwrap();
+
+        let noop = space
+            .unmap(GpuVAddr::new(0x1000), ByteLen::new(2 * PAGE))
+            .unwrap();
+        assert_eq!(
+            noop,
+            UnmapOutcome {
+                epoch: MappingEpoch::ZERO,
+                changed: false,
+                removed: Vec::new(),
+            }
+        );
+
+        space
+            .map(
+                GpuVAddr::new(0x2000),
+                GuestPAddr::new(0x50_0000),
+                ByteLen::new(5 * PAGE),
+            )
+            .unwrap();
+
+        // Left trim: unmap [0x1000..0x3000) removes [0x2000..0x3000), leaving [0x3000..0x7000).
+        let left = space
+            .unmap(GpuVAddr::new(0x1000), ByteLen::new(2 * PAGE))
+            .unwrap();
+        assert_eq!(
+            left,
+            UnmapOutcome {
+                epoch: MappingEpoch::new(2),
+                changed: true,
+                removed: vec![PhysicalRange {
+                    paddr: GuestPAddr::new(0x50_0000),
+                    len: ByteLen::new(PAGE),
+                }],
+            }
+        );
+
+        // Right trim: unmap [0x6000..0x8000) removes [0x6000..0x7000), leaving [0x3000..0x6000).
+        let right = space
+            .unmap(GpuVAddr::new(0x6000), ByteLen::new(2 * PAGE))
+            .unwrap();
+        assert_eq!(
+            right,
+            UnmapOutcome {
+                epoch: MappingEpoch::new(3),
+                changed: true,
+                removed: vec![PhysicalRange {
+                    paddr: GuestPAddr::new(0x50_4000),
+                    len: ByteLen::new(PAGE),
+                }],
+            }
+        );
+
+        // Interior split: unmap [0x4000..0x5000) leaves [0x3000..0x4000) and [0x5000..0x6000).
+        let mid = space
+            .unmap(GpuVAddr::new(0x4000), ByteLen::new(PAGE))
+            .unwrap();
+        assert_eq!(mid.epoch, MappingEpoch::new(4));
+        assert_eq!(
+            mid.removed,
+            vec![PhysicalRange {
+                paddr: GuestPAddr::new(0x50_2000),
+                len: ByteLen::new(PAGE),
+            }]
+        );
+        assert_eq!(space.mapping_count(), 2);
+
+        let segs: Vec<SpanSegment> = space
+            .translate_span(GpuVAddr::new(0x2000), ByteLen::new(5 * PAGE))
+            .unwrap()
+            .collect();
+        assert_eq!(
+            segs,
+            vec![
+                SpanSegment::Unmapped {
+                    len: ByteLen::new(PAGE),
+                },
+                SpanSegment::Mapped {
+                    paddr: GuestPAddr::new(0x50_1000),
+                    len: ByteLen::new(PAGE),
+                    epoch: MappingEpoch::new(4),
+                },
+                SpanSegment::Unmapped {
+                    len: ByteLen::new(PAGE),
+                },
+                SpanSegment::Mapped {
+                    paddr: GuestPAddr::new(0x50_3000),
+                    len: ByteLen::new(PAGE),
+                    epoch: MappingEpoch::new(4),
+                },
+                SpanSegment::Unmapped {
+                    len: ByteLen::new(PAGE),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn capacity_exceeded_is_atomic_on_map_and_unmap_splits() {
+        let mut space = GmmuAddressSpace::with_config(20, 2).unwrap();
+        space
+            .map(
+                GpuVAddr::new(0x1000),
+                GuestPAddr::new(0x10_0000),
+                ByteLen::new(3 * PAGE),
+            )
+            .unwrap();
+        let before_epoch = space.epoch();
+        assert_eq!(space.mapping_count(), 1);
+
+        // Interior overwrite would produce 3 mappings > max_mappings(2): must fail atomically.
+        assert_eq!(
+            space
+                .map(
+                    GpuVAddr::new(0x2000),
+                    GuestPAddr::new(0x20_0000),
+                    ByteLen::new(PAGE),
+                )
+                .unwrap_err(),
+            AddressSpaceError::CapacityExceeded { limit: 2 }
+        );
+        assert_eq!(space.epoch(), before_epoch);
+        assert_eq!(space.mapping_count(), 1);
+        assert_eq!(space.capacity_rejections(), 1);
+
+        // Interior unmap would split into 2 mappings (<= 2) -> succeeds.
+        space
+            .unmap(GpuVAddr::new(0x2000), ByteLen::new(PAGE))
+            .unwrap();
+        assert_eq!(space.mapping_count(), 2);
+
+        // Third disjoint mapping fails without changing existing regions.
+        let epoch_at_cap = space.epoch();
+        assert_eq!(
+            space
+                .map(
+                    GpuVAddr::new(0x8000),
+                    GuestPAddr::new(0x80_0000),
+                    ByteLen::new(PAGE),
+                )
+                .unwrap_err(),
+            AddressSpaceError::CapacityExceeded { limit: 2 }
+        );
+        assert_eq!(space.epoch(), epoch_at_cap);
+        assert_eq!(space.capacity_rejections(), 2);
+
+        // Interior unmap split at max capacity (replace 1 -> 2 mappings) also fails atomically.
+        let mut full_one = GmmuAddressSpace::with_config(20, 1).unwrap();
+        full_one
+            .map(
+                GpuVAddr::new(0x1000),
+                GuestPAddr::new(0x10_0000),
+                ByteLen::new(3 * PAGE),
+            )
+            .unwrap();
+        assert_eq!(
+            full_one
+                .unmap(GpuVAddr::new(0x2000), ByteLen::new(PAGE))
+                .unwrap_err(),
+            AddressSpaceError::CapacityExceeded { limit: 1 }
+        );
+        assert_eq!(full_one.mapping_count(), 1);
+        assert_eq!(full_one.epoch(), MappingEpoch::new(1));
+        assert_eq!(full_one.capacity_rejections(), 1);
+    }
+
+    #[test]
+    fn translate_span_coalesces_physical_runs_preserves_discontinuities_and_supports_aliasing() {
+        let mut smmu = SmmuAddressSpace::new();
+
+        // Zero-length span yields zero segments.
+        assert_eq!(
+            smmu.translate_span(DeviceAddr::new(0x123), ByteLen::ZERO)
+                .unwrap()
+                .collect::<Vec<_>>(),
+            Vec::new()
+        );
+
+        // Map [0x1000..0x2000) -> 0xA0000 and [0x2000..0x3000) -> 0xA1000 (physically contiguous).
+        smmu.map(
+            DeviceAddr::new(0x1000),
+            GuestPAddr::new(0xA_0000),
+            ByteLen::new(PAGE),
+        )
+        .unwrap();
+        smmu.map(
+            DeviceAddr::new(0x2000),
+            GuestPAddr::new(0xA_1000),
+            ByteLen::new(PAGE),
+        )
+        .unwrap();
+        // Map [0x3000..0x4000) -> 0xF0000 (virtually contiguous, physically discontinuous!).
+        smmu.map(
+            DeviceAddr::new(0x3000),
+            GuestPAddr::new(0xF_0000),
+            ByteLen::new(PAGE),
+        )
+        .unwrap();
+        // Leave [0x4000..0x6000) unmapped, then alias [0x6000..0x7000) -> 0xA0000 (same GuestPAddr!).
+        smmu.map(
+            DeviceAddr::new(0x6000),
+            GuestPAddr::new(0xA_0000),
+            ByteLen::new(PAGE),
+        )
+        .unwrap();
+
+        let expected_epoch = MappingEpoch::new(4);
+        assert_eq!(smmu.epoch(), expected_epoch);
+
+        // Byte-exact unaligned span crossing leading hole, coalesced mapped run, discontinuous
+        // mapped run, middle hole, and aliased mapped tail.
+        let segments: Vec<SpanSegment> = smmu
+            .translate_span(DeviceAddr::new(0x0800), ByteLen::new(0x6000))
+            .unwrap()
+            .collect();
+        assert_eq!(
+            segments,
+            vec![
+                SpanSegment::Unmapped {
+                    len: ByteLen::new(0x0800),
+                },
+                SpanSegment::Mapped {
+                    paddr: GuestPAddr::new(0xA_0000),
+                    len: ByteLen::new(2 * PAGE),
+                    epoch: expected_epoch,
+                },
+                SpanSegment::Mapped {
+                    paddr: GuestPAddr::new(0xF_0000),
+                    len: ByteLen::new(PAGE),
+                    epoch: expected_epoch,
+                },
+                SpanSegment::Unmapped {
+                    len: ByteLen::new(2 * PAGE),
+                },
+                SpanSegment::Mapped {
+                    paddr: GuestPAddr::new(0xA_0000),
+                    len: ByteLen::new(0x0800),
+                    epoch: expected_epoch,
+                },
+            ]
+        );
+
+        // Unaligned start inside the first mapped page still coalesces across the boundary.
+        let unaligned: Vec<SpanSegment> = smmu
+            .translate_span(DeviceAddr::new(0x1234), ByteLen::new(0x1000))
+            .unwrap()
+            .collect();
+        assert_eq!(
+            unaligned,
+            vec![SpanSegment::Mapped {
+                paddr: GuestPAddr::new(0xA_0234),
+                len: ByteLen::new(0x1000),
+                epoch: expected_epoch,
+            }]
+        );
+    }
+
+    #[test]
+    fn validated_span_detects_stale_epoch_and_computes_page_ranges() {
+        let mut gmmu = GmmuAddressSpace::new();
+        let as_handle = AddressSpaceHandle::from_raw_parts(0, 1).unwrap();
+        gmmu.map(
+            GpuVAddr::new(0x2000),
+            GuestPAddr::new(0x30_0000),
+            ByteLen::new(2 * PAGE),
+        )
+        .unwrap();
+        gmmu.map(
+            GpuVAddr::new(0x5000),
+            GuestPAddr::new(0x40_0000),
+            ByteLen::new(PAGE),
+        )
+        .unwrap();
+
+        let span = gmmu
+            .validate_span(as_handle, GpuVAddr::new(0x2800), ByteLen::new(0x3000))
+            .unwrap();
+        assert_eq!(span.address_space(), as_handle);
+        assert_eq!(span.base_va(), GpuVAddr::new(0x2800));
+        assert_eq!(span.total_len(), ByteLen::new(0x3000));
+        assert_eq!(span.epoch(), MappingEpoch::new(2));
+        assert_eq!(span.mapped_len(), ByteLen::new(0x2000));
+        assert_eq!(span.unmapped_len(), ByteLen::new(0x1000));
+        assert!(span.has_unmapped());
+        assert!(!span.is_fully_mapped());
+        assert_eq!(span.segments_at_validation().len(), 3);
+        assert!(span.check_current(gmmu.epoch()).is_ok());
+
+        // Mapped page ranges cover [0x30_0800..0x30_2000) -> pages [0x300, 0x302)
+        // and [0x40_0000..0x40_0800) -> pages [0x400, 0x401).
+        assert_eq!(
+            span.mapped_page_ranges(),
+            vec![
+                (PageIndex::new(0x300), PageIndex::new(0x302)),
+                (PageIndex::new(0x400), PageIndex::new(0x401)),
+            ]
+        );
+
+        let full_span = gmmu
+            .validate_span(as_handle, GpuVAddr::new(0x2000), ByteLen::new(2 * PAGE))
+            .unwrap();
+        assert!(full_span.is_fully_mapped());
+        assert!(!full_span.has_unmapped());
+        assert_eq!(full_span.mapped_len(), ByteLen::new(2 * PAGE));
+        assert_eq!(full_span.unmapped_len(), ByteLen::ZERO);
+
+        // Any unmap/remap invalidates the prior ValidatedSpan.
+        gmmu.unmap(GpuVAddr::new(0x5000), ByteLen::new(PAGE))
+            .unwrap();
+        let stale = span.check_current(gmmu.epoch()).unwrap_err();
+        assert_eq!(
+            stale,
+            StaleSpanError {
+                validated_epoch: MappingEpoch::new(2),
+                current_epoch: MappingEpoch::new(3),
+            }
+        );
+        assert!(stale.to_string().contains("validated epoch 2"));
+        assert!(stale.to_string().contains("current epoch 3"));
+    }
+
+    #[test]
+    fn epoch_exhaustion_and_error_formatting_do_not_wrap() {
+        let mut space = GmmuAddressSpace::new();
+        space.set_epoch_for_test(MappingEpoch::new(u64::MAX));
+        assert_eq!(
+            space
+                .map(
+                    GpuVAddr::new(0),
+                    GuestPAddr::new(0x1_0000),
+                    ByteLen::new(PAGE)
+                )
+                .unwrap_err(),
+            AddressSpaceError::EpochExhausted
+        );
+        assert_eq!(space.mapping_count(), 0);
+
+        space.set_epoch_for_test(MappingEpoch::new(1));
+        space
+            .map(
+                GpuVAddr::new(0),
+                GuestPAddr::new(0x1_0000),
+                ByteLen::new(PAGE),
+            )
+            .unwrap();
+        space.set_epoch_for_test(MappingEpoch::new(u64::MAX));
+        assert_eq!(
+            space
+                .unmap(GpuVAddr::new(0), ByteLen::new(PAGE))
+                .unwrap_err(),
+            AddressSpaceError::EpochExhausted
+        );
+        assert_eq!(space.mapping_count(), 1);
+
+        // PhysicalRange::page_range handles empty, valid, unaligned, and overflow inputs.
+        assert_eq!(
+            PhysicalRange {
+                paddr: GuestPAddr::new(0),
+                len: ByteLen::ZERO,
+            }
+            .page_range(),
+            None
+        );
+        assert_eq!(
+            PhysicalRange {
+                paddr: GuestPAddr::new(u64::MAX - 10),
+                len: ByteLen::new(20),
+            }
+            .page_range(),
+            None
+        );
+        assert_eq!(
+            PhysicalRange {
+                paddr: GuestPAddr::new(0x1800),
+                len: ByteLen::new(0x1000),
+            }
+            .page_range(),
+            Some((PageIndex::new(1), PageIndex::new(3)))
+        );
+
+        let errors = [
+            AddressSpaceError::InvalidAddressBits { bits: 8 },
+            AddressSpaceError::ZeroMaxMappings,
+            AddressSpaceError::EmptyRange,
+            AddressSpaceError::Misaligned {
+                value: 1,
+                required_align: PAGE,
+            },
+            AddressSpaceError::OutOfRange {
+                start: 0,
+                len: PAGE,
+                limit: PAGE,
+            },
+            AddressSpaceError::PhysicalRangeOverflow {
+                paddr: GuestPAddr::new(u64::MAX),
+                len: ByteLen::new(PAGE),
+            },
+            AddressSpaceError::CapacityExceeded { limit: 4 },
+            AddressSpaceError::EpochExhausted,
+        ];
+        for err in errors {
+            assert_ne!(err.to_string(), "");
+        }
+    }
+}

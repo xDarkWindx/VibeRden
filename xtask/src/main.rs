@@ -410,7 +410,11 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
     ));
 
     emit_bridge_status(has_dynarmic);
-    if !has_policy {
+    if has_policy {
+        out_line(
+            "policy: viberden-policy active (registry + experimental key expiry checked in workspace tests)",
+        );
+    } else {
         out_line("policy: viberden-policy not yet present (experimental key expiry check pending)");
     }
     if !has_shader {

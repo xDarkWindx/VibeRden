@@ -1,0 +1,1411 @@
+//! Derived unified policy registry, resolution engine, safe downgrades, and log formatting.
+//!
+//! Enforces `docs/architecture.md` §10.1 and §10.2:
+//! - Policies are declared once via [`define_policy_ids!`] — counts, lookup, and exhaustive storage
+//!   are derived automatically (never counted by hand).
+//! - Precedence is strictly `Default -> TitleProfile -> EnvOrCli`.
+//! - Automatic changes move strictly toward `Exact` (`SafeDowngrade`), never toward relaxed modes.
+//! - [`read_env_policy`] is the sole authorized production reader of `VIBERDEN_POLICY`.
+
+use std::fmt::Write as _;
+
+use crate::experiments::RETIRED_KEY_NAMES;
+use crate::spec::{
+    ModeKind, PolicyBoundary, PolicyModeSpec, PolicyOrigin, PolicyProblem, PolicyRequirement,
+    PolicySpec, ProblemSeverity,
+};
+
+/// Canonical environment variable carrying comma-separated `policy=mode` overrides.
+pub const ENV_POLICY_VAR: &str = "VIBERDEN_POLICY";
+
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+const CPU_BACKEND_EXACT: PolicyModeSpec = PolicyModeSpec::exact("interp");
+const CPU_BACKEND_SPEC: PolicySpec = PolicySpec {
+    name: "cpu_backend",
+    modes: &[
+        CPU_BACKEND_EXACT,
+        PolicyModeSpec::alternative("dynarmic-base", false),
+        PolicyModeSpec::relaxed(
+            "dynarmic-fast",
+            "enables Vibeden dynarmic fast optimizations; verify against interp before trusting",
+            None,
+            false,
+        ),
+        PolicyModeSpec::alternative("dynarmic-arm64", false),
+        PolicyModeSpec::verify("verify-base"),
+        PolicyModeSpec::verify("verify-fast"),
+    ],
+    default_mode: "interp",
+    boundary: PolicyBoundary::Process,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: true,
+};
+
+const MEMORY_LAYOUT_EXACT: PolicyModeSpec = PolicyModeSpec::exact("auto");
+const MEMORY_LAYOUT_SPEC: PolicySpec = PolicySpec {
+    name: "memory_layout",
+    modes: &[
+        MEMORY_LAYOUT_EXACT,
+        PolicyModeSpec::alternative("4gb", false),
+        PolicyModeSpec::alternative("6gb", false),
+        PolicyModeSpec::alternative("8gb", false),
+        PolicyModeSpec::alternative("12gb", false),
+    ],
+    default_mode: "auto",
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
+const GPU_THREADING_EXACT: PolicyModeSpec = PolicyModeSpec::exact("exact");
+const GPU_THREADING_SPEC: PolicySpec = PolicySpec {
+    name: "gpu_threading",
+    modes: &[
+        GPU_THREADING_EXACT,
+        PolicyModeSpec::relaxed(
+            "split",
+            "runs GPU Front/Back/Render asynchronously across dedicated threads",
+            None,
+            false,
+        ),
+        PolicyModeSpec::verify("verify"),
+    ],
+    default_mode: "exact",
+    boundary: PolicyBoundary::Session,
+    requirements: &[
+        PolicyRequirement {
+            when_mode: "verify",
+            requires_policy: "async_pipeline_compile",
+            required_mode: "off",
+        },
+        PolicyRequirement {
+            when_mode: "verify",
+            requires_policy: "temporal_upscaler",
+            required_mode: "off",
+        },
+        PolicyRequirement {
+            when_mode: "verify",
+            requires_policy: "frame_gen",
+            required_mode: "off",
+        },
+    ],
+    affects_shader_cache: false,
+    supports_verify: true,
+};
+
+const READ_TRAP_EXACT: PolicyModeSpec = PolicyModeSpec::exact("owner");
+const READ_TRAP_SPEC: PolicySpec = PolicySpec {
+    name: "read_trap",
+    modes: &[READ_TRAP_EXACT, PolicyModeSpec::verify("verify")],
+    default_mode: "owner",
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: true,
+};
+
+const SHADER_UNKNOWN_OPCODE_EXACT: PolicyModeSpec = PolicyModeSpec::exact("reject");
+const SHADER_UNKNOWN_OPCODE_SPEC: PolicySpec = PolicySpec {
+    name: "shader_unknown_opcode",
+    modes: &[
+        SHADER_UNKNOWN_OPCODE_EXACT,
+        PolicyModeSpec::relaxed(
+            "zero_nop",
+            "replaces unsupported shader opcodes with zero/nop instead of rejecting the program",
+            None,
+            false,
+        ),
+    ],
+    default_mode: "reject",
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: true,
+    supports_verify: false,
+};
+
+const ASYNC_PIPELINE_COMPILE_EXACT: PolicyModeSpec = PolicyModeSpec::exact("off");
+const ASYNC_PIPELINE_COMPILE_SPEC: PolicySpec = PolicySpec {
+    name: "async_pipeline_compile",
+    modes: &[
+        ASYNC_PIPELINE_COMPILE_EXACT,
+        PolicyModeSpec::relaxed(
+            "graphics",
+            "skips graphics draws while their Vulkan pipeline compiles in background (never skips compute)",
+            None,
+            false,
+        ),
+    ],
+    default_mode: "off",
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
+const TEMPORAL_UPSCALER_EXACT: PolicyModeSpec = PolicyModeSpec::exact("off");
+const TEMPORAL_UPSCALER_SPEC: PolicySpec = PolicySpec {
+    name: "temporal_upscaler",
+    modes: &[
+        TEMPORAL_UPSCALER_EXACT,
+        PolicyModeSpec::relaxed(
+            "fsr31",
+            "replaces native temporal pass with AMD FSR 3.1 compute upscaler",
+            None,
+            false,
+        ),
+        PolicyModeSpec::relaxed(
+            "fsr4",
+            "replaces native temporal pass with AMD FSR 4.0 runtime upscaler (falls back on black/NaN probe)",
+            None,
+            false,
+        ),
+        PolicyModeSpec::relaxed(
+            "dlss",
+            "replaces native temporal pass with NVIDIA DLSS via Streamline runtime",
+            None,
+            false,
+        ),
+    ],
+    default_mode: "off",
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
+const PRESENT_FILTER_EXACT: PolicyModeSpec = PolicyModeSpec::exact("bilinear");
+const PRESENT_FILTER_SPEC: PolicySpec = PolicySpec {
+    name: "present_filter",
+    modes: &[
+        PRESENT_FILTER_EXACT,
+        PolicyModeSpec::alternative("nearest", false),
+        PolicyModeSpec::alternative("lanczos", false),
+        PolicyModeSpec::alternative("fsr1", false),
+    ],
+    default_mode: "bilinear",
+    boundary: PolicyBoundary::Quiescent,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
+const FRAME_GEN_EXACT: PolicyModeSpec = PolicyModeSpec::exact("off");
+const FRAME_GEN_SPEC: PolicySpec = PolicySpec {
+    name: "frame_gen",
+    modes: &[
+        FRAME_GEN_EXACT,
+        PolicyModeSpec::relaxed(
+            "optical_flow",
+            "synthesizes intermediate present frames via GPU optical flow; benchmark_valid=false",
+            None,
+            true,
+        ),
+        PolicyModeSpec::relaxed(
+            "fsr3_fg",
+            "synthesizes intermediate frames via AMD FSR 3.1 FG; benchmark_valid=false",
+            None,
+            true,
+        ),
+        PolicyModeSpec::relaxed(
+            "dlss_g",
+            "synthesizes intermediate frames via NVIDIA DLSS-G; benchmark_valid=false",
+            None,
+            true,
+        ),
+    ],
+    default_mode: "off",
+    boundary: PolicyBoundary::Quiescent,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
+const TELEMETRY_LEVEL_EXACT: PolicyModeSpec = PolicyModeSpec::exact("off");
+const TELEMETRY_LEVEL_SPEC: PolicySpec = PolicySpec {
+    name: "telemetry_level",
+    modes: &[
+        TELEMETRY_LEVEL_EXACT,
+        PolicyModeSpec::alternative("counters", false),
+        PolicyModeSpec::alternative("hot_timers", true),
+    ],
+    default_mode: "off",
+    boundary: PolicyBoundary::Quiescent,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
+macro_rules! define_policy_ids {
+    ($( $(#[$meta:meta])* $variant:ident => ($field:ident, $spec:ident, $exact:ident) ),+ $(,)?) => {
+        /// Closed enumeration of every formal policy in VibeRden.
+        ///
+        /// Counts, specs, and per-policy storage are derived directly from this declaration so
+        /// manual array-size or index drift is impossible (`docs/architecture.md` §10.1).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum PolicyId {
+            $( $(#[$meta])* $variant, )+
+        }
+
+        impl PolicyId {
+            /// Every declared policy in deterministic declaration order.
+            pub const ALL: &'static [Self] = &[ $( Self::$variant, )+ ];
+
+            /// Total number of declared policies, derived automatically from [`Self::ALL`].
+            pub const COUNT: usize = Self::ALL.len();
+
+            /// Returns the static declarative specification for this policy.
+            #[must_use]
+            pub const fn spec(self) -> &'static PolicySpec {
+                match self {
+                    $( Self::$variant => &$spec, )+
+                }
+            }
+
+            /// Returns the guaranteed `Exact` mode specification for this policy.
+            #[must_use]
+            pub const fn exact_mode(self) -> &'static PolicyModeSpec {
+                match self {
+                    $( Self::$variant => &$exact, )+
+                }
+            }
+
+            /// Looks up a policy by its canonical `snake_case` name.
+            #[must_use]
+            pub fn from_name(name: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|id| id.spec().name == name)
+            }
+
+            /// Returns all static specifications in [`Self::ALL`] order.
+            #[must_use]
+            pub const fn all_specs() -> [&'static PolicySpec; Self::COUNT] {
+                [ $( &$spec, )+ ]
+            }
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct PolicyMap<T> {
+            $( $field: T, )+
+        }
+
+        impl<T> PolicyMap<T> {
+            fn from_fn(mut init: impl FnMut(PolicyId) -> T) -> Self {
+                Self {
+                    $( $field: init(PolicyId::$variant), )+
+                }
+            }
+
+            const fn get(&self, id: PolicyId) -> &T {
+                match id {
+                    $( PolicyId::$variant => &self.$field, )+
+                }
+            }
+
+            const fn get_mut(&mut self, id: PolicyId) -> &mut T {
+                match id {
+                    $( PolicyId::$variant => &mut self.$field, )+
+                }
+            }
+        }
+    };
+}
+
+define_policy_ids! {
+    /// CPU execution backend and differential oracle selection (§6.2, Process boundary).
+    CpuBackend => (cpu_backend, CPU_BACKEND_SPEC, CPU_BACKEND_EXACT),
+    /// Guest RAM size layout (`auto` derives from title platform per D3, §6.3).
+    MemoryLayout => (memory_layout, MEMORY_LAYOUT_SPEC, MEMORY_LAYOUT_EXACT),
+    /// GPU pipeline threading and differential verification mode (§5.1, §8.1).
+    GpuThreading => (gpu_threading, GPU_THREADING_SPEC, GPU_THREADING_EXACT),
+    /// GPU read-trap strategy and shadow-map verification (§7.2).
+    ReadTrap => (read_trap, READ_TRAP_SPEC, READ_TRAP_EXACT),
+    /// Behavior when encountering an unknown shader opcode (§8.3, enters shader cache key).
+    ShaderUnknownOpcode => (shader_unknown_opcode, SHADER_UNKNOWN_OPCODE_SPEC, SHADER_UNKNOWN_OPCODE_EXACT),
+    /// Background graphics pipeline compilation policy (§8.6.1).
+    AsyncPipelineCompile => (async_pipeline_compile, ASYNC_PIPELINE_COMPILE_SPEC, ASYNC_PIPELINE_COMPILE_EXACT),
+    /// Temporal upscaler backend selection (§8.6.2).
+    TemporalUpscaler => (temporal_upscaler, TEMPORAL_UPSCALER_SPEC, TEMPORAL_UPSCALER_EXACT),
+    /// Spatial present filter applied at `PresentTarget` (§8.6.2).
+    PresentFilter => (present_filter, PRESENT_FILTER_SPEC, PRESENT_FILTER_EXACT),
+    /// Frame generation backend selection (§8.6.3; invalidates benchmarks when active).
+    FrameGen => (frame_gen, FRAME_GEN_SPEC, FRAME_GEN_EXACT),
+    /// Optional runtime telemetry level (§10.2; `hot_timers` invalidates benchmarks).
+    TelemetryLevel => (telemetry_level, TELEMETRY_LEVEL_SPEC, TELEMETRY_LEVEL_EXACT),
+}
+
+/// Effective selection recorded for one policy inside a [`PolicySet`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicySelection {
+    /// Active mode specification.
+    pub mode: &'static PolicyModeSpec,
+    /// Origin that selected this mode.
+    pub origin: PolicyOrigin,
+    /// Optional explanation attached when [`Self::origin`] is [`PolicyOrigin::SafeDowngrade`].
+    pub downgrade_reason: Option<String>,
+}
+
+/// Result of resolving policies, pairing the effective [`PolicySet`] with non-silent diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyResolution {
+    /// Effective resolved policy table ready to attach to a `Runtime` or `Session`.
+    pub effective: PolicySet,
+    /// Warnings and errors observed during parsing, boundary checks, and safe downgrades.
+    pub problems: Vec<PolicyProblem>,
+}
+
+/// Action selected when an inter-policy [`PolicyRequirement`] is violated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequirementResolutionAction {
+    /// Owner is in `Verify` mode and target's required mode is `Exact`: pin target to `Exact` (§10.1 rule 3).
+    PinTargetToExact,
+    /// Never promote a target away from `Exact`: downgrade the owning policy to its `Exact` mode.
+    DowngradeOwnerToExact,
+}
+
+/// Pure decision rule for enforcing a violated inter-policy requirement without ever promoting
+/// any policy away from `Exact`.
+#[must_use]
+pub const fn decide_requirement_action(
+    owner_kind: ModeKind,
+    target_required_is_exact: bool,
+) -> RequirementResolutionAction {
+    if owner_kind.is_verify() && target_required_is_exact {
+        RequirementResolutionAction::PinTargetToExact
+    } else {
+        RequirementResolutionAction::DowngradeOwnerToExact
+    }
+}
+
+/// Resolved set of all formal policies owned by a `Runtime` or `Session`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicySet {
+    selections: PolicyMap<PolicySelection>,
+    safe_downgrades: u64,
+}
+
+impl Default for PolicySet {
+    fn default() -> Self {
+        Self::defaults()
+    }
+}
+
+impl PolicySet {
+    /// Builds a [`PolicySet`] populated with each policy's built-in `default_mode`.
+    #[must_use]
+    pub fn defaults() -> Self {
+        let selections = PolicyMap::from_fn(|id| {
+            let spec = id.spec();
+            let mode = spec
+                .find_mode(spec.default_mode)
+                .unwrap_or_else(|| id.exact_mode());
+            PolicySelection {
+                mode,
+                origin: PolicyOrigin::Default,
+                downgrade_reason: None,
+            }
+        });
+        Self {
+            selections,
+            safe_downgrades: 0,
+        }
+    }
+
+    /// Resolves `Process`-boundary policies at executable boot from `VIBERDEN_POLICY`/CLI.
+    ///
+    /// Non-process entries in `env_override` are still validated for syntax, retired keys, and
+    /// valid mode names so configuration typos surface immediately at startup.
+    #[must_use]
+    pub fn resolve_process(env_override: Option<&str>) -> PolicyResolution {
+        Self::resolve_process_with_retired(env_override, RETIRED_KEY_NAMES)
+    }
+
+    /// Resolves `Process`-boundary policies using an explicit retired-key slice (useful for tests).
+    #[must_use]
+    pub fn resolve_process_with_retired(
+        env_override: Option<&str>,
+        retired_keys: &[&str],
+    ) -> PolicyResolution {
+        let mut set = Self::defaults();
+        let mut problems = Vec::new();
+        if let Some(raw) = env_override {
+            set.apply_env_string(raw, EnvScope::ProcessBoot, retired_keys, &mut problems);
+        }
+        set.enforce_requirements(&mut problems);
+        PolicyResolution {
+            effective: set,
+            problems,
+        }
+    }
+
+    /// Resolves `Session` and `Quiescent` policies for a new session while keeping `Process`
+    /// policies locked to `self`.
+    #[must_use]
+    pub fn resolve_session(
+        &self,
+        title_profile: &[(String, String)],
+        env_override: Option<&str>,
+    ) -> PolicyResolution {
+        self.resolve_session_with_retired(title_profile, env_override, RETIRED_KEY_NAMES)
+    }
+
+    /// Resolves session policies using an explicit retired-key slice (useful for tests).
+    #[must_use]
+    pub fn resolve_session_with_retired(
+        &self,
+        title_profile: &[(String, String)],
+        env_override: Option<&str>,
+        retired_keys: &[&str],
+    ) -> PolicyResolution {
+        let mut set = Self::defaults();
+        for &id in PolicyId::ALL {
+            if id.spec().boundary == PolicyBoundary::Process {
+                let inherited = self.selections.get(id).clone();
+                if inherited.origin == PolicyOrigin::SafeDowngrade {
+                    set.safe_downgrades = set.safe_downgrades.saturating_add(1);
+                }
+                *set.selections.get_mut(id) = inherited;
+            }
+        }
+
+        let mut problems = Vec::new();
+        set.apply_title_profile(title_profile, retired_keys, &mut problems);
+        if let Some(raw) = env_override {
+            set.apply_env_string(raw, EnvScope::SessionLocked, retired_keys, &mut problems);
+        }
+        set.enforce_requirements(&mut problems);
+        PolicyResolution {
+            effective: set,
+            problems,
+        }
+    }
+
+    /// Single-shot resolution (`Default -> TitleProfile -> EnvOrCli`) for standalone tools and tests.
+    #[must_use]
+    pub fn resolve(
+        title_profile: &[(String, String)],
+        env_override: Option<&str>,
+    ) -> PolicyResolution {
+        Self::resolve_with_retired(title_profile, env_override, RETIRED_KEY_NAMES)
+    }
+
+    /// Single-shot resolution with an explicit retired-key slice (useful for tests).
+    #[must_use]
+    pub fn resolve_with_retired(
+        title_profile: &[(String, String)],
+        env_override: Option<&str>,
+        retired_keys: &[&str],
+    ) -> PolicyResolution {
+        let mut set = Self::defaults();
+        let mut problems = Vec::new();
+        set.apply_title_profile(title_profile, retired_keys, &mut problems);
+        if let Some(raw) = env_override {
+            set.apply_env_string(raw, EnvScope::AllBoundaries, retired_keys, &mut problems);
+        }
+        set.enforce_requirements(&mut problems);
+        PolicyResolution {
+            effective: set,
+            problems,
+        }
+    }
+
+    /// Returns the full active [`PolicySelection`] for `id`.
+    #[must_use]
+    pub const fn selection(&self, id: PolicyId) -> &PolicySelection {
+        self.selections.get(id)
+    }
+
+    /// Returns the active [`PolicyModeSpec`] for `id`.
+    #[must_use]
+    pub const fn mode(&self, id: PolicyId) -> &'static PolicyModeSpec {
+        self.selections.get(id).mode
+    }
+
+    /// Returns the active mode token for `id`.
+    #[must_use]
+    pub const fn mode_name(&self, id: PolicyId) -> &'static str {
+        self.selections.get(id).mode.name
+    }
+
+    /// Returns the [`PolicyOrigin`] for `id`.
+    #[must_use]
+    pub const fn origin(&self, id: PolicyId) -> PolicyOrigin {
+        self.selections.get(id).origin
+    }
+
+    /// Returns how many automatic safe downgrades occurred on this [`PolicySet`].
+    #[must_use]
+    pub const fn safe_downgrades(&self) -> u64 {
+        self.safe_downgrades
+    }
+
+    /// Updates a `Quiescent`-boundary policy at runtime (e.g. pause/frame boundary).
+    ///
+    /// Rejects non-`Quiescent` policies, invalid mode names, and direct `SafeDowngrade` origins.
+    pub fn set_quiescent(
+        &mut self,
+        id: PolicyId,
+        mode_name: &str,
+        origin: PolicyOrigin,
+    ) -> Result<Vec<PolicyProblem>, PolicyProblem> {
+        let spec = id.spec();
+        if spec.boundary != PolicyBoundary::Quiescent {
+            return Err(PolicyProblem {
+                severity: ProblemSeverity::Error,
+                policy: String::from(spec.name),
+                message: format!(
+                    "cannot update {}-boundary policy at a quiescent boundary",
+                    spec.boundary
+                ),
+            });
+        }
+        if origin == PolicyOrigin::SafeDowngrade {
+            return Err(PolicyProblem {
+                severity: ProblemSeverity::Error,
+                policy: String::from(spec.name),
+                message: String::from("use downgrade_to_exact() for SafeDowngrade transitions"),
+            });
+        }
+        let Some(mode) = spec.find_mode(mode_name) else {
+            return Err(PolicyProblem {
+                severity: ProblemSeverity::Error,
+                policy: String::from(spec.name),
+                message: format!("unknown mode `{mode_name}`"),
+            });
+        };
+
+        *self.selections.get_mut(id) = PolicySelection {
+            mode,
+            origin,
+            downgrade_reason: None,
+        };
+        let mut warnings = Vec::new();
+        self.enforce_requirements(&mut warnings);
+        Ok(warnings)
+    }
+
+    /// Safely downgrades `id` to its `Exact` mode (e.g. missing host capability or probe failure).
+    ///
+    /// Idempotent: returns `None` if `id` is already in its `Exact` mode. Never promotes a policy
+    /// toward a relaxed mode (`docs/architecture.md` §10.1).
+    pub fn downgrade_to_exact(&mut self, id: PolicyId, reason: &str) -> Option<PolicyProblem> {
+        let current = self.selections.get(id);
+        if current.mode.kind.is_exact() {
+            return None;
+        }
+        let previous = current.mode.name;
+        let exact = id.exact_mode();
+        let clean_reason = if reason.trim().is_empty() {
+            "unspecified safe downgrade"
+        } else {
+            reason.trim()
+        };
+
+        *self.selections.get_mut(id) = PolicySelection {
+            mode: exact,
+            origin: PolicyOrigin::SafeDowngrade,
+            downgrade_reason: Some(String::from(clean_reason)),
+        };
+        self.safe_downgrades = self.safe_downgrades.saturating_add(1);
+
+        Some(PolicyProblem {
+            severity: ProblemSeverity::Warning,
+            policy: String::from(id.spec().name),
+            message: format!(
+                "downgraded `{previous}` -> `{}`: {clean_reason}",
+                exact.name
+            ),
+        })
+    }
+
+    /// Deterministic 64-bit FNV-1a digest over all active policies with `affects_shader_cache == true`.
+    ///
+    /// Changing any shader-affecting policy produces a different digest; changing unrelated
+    /// policies keeps the digest identical (`docs/architecture.md` §8.3, §10.1).
+    #[must_use]
+    pub fn shader_cache_policy_bits(&self) -> u64 {
+        let mut hash = FNV1A_OFFSET_BASIS;
+        for &id in PolicyId::ALL {
+            let spec = id.spec();
+            if !spec.affects_shader_cache {
+                continue;
+            }
+            hash = fnv1a_update(hash, spec.name.as_bytes());
+            hash = fnv1a_byte(hash, 0xFF);
+            hash = fnv1a_update(hash, self.mode_name(id).as_bytes());
+            hash = fnv1a_byte(hash, 0x00);
+        }
+        hash
+    }
+
+    /// Returns `true` iff no active mode invalidates frame-time benchmarks (`Verify`, `frame_gen`,
+    /// `telemetry_level=hot_timers`).
+    #[must_use]
+    pub fn is_benchmark_compatible(&self) -> bool {
+        PolicyId::ALL
+            .iter()
+            .all(|&id| !self.mode(id).benchmark_invalidating())
+    }
+
+    /// Returns every active `<policy>=<mode>` pair that marks `benchmark_valid = false`.
+    #[must_use]
+    pub fn benchmark_invalidation_reasons(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        for &id in PolicyId::ALL {
+            let mode = self.mode(id);
+            if mode.benchmark_invalidating() {
+                reasons.push(format!("{}={}", id.spec().name, mode.name));
+            }
+        }
+        reasons
+    }
+
+    /// Formats the deterministic `[Policy] effective:` block required at session startup (§10.2).
+    #[must_use]
+    pub fn format_effective_log(&self) -> String {
+        let mut out = String::from("[Policy] effective:");
+        for &id in PolicyId::ALL {
+            let sel = self.selection(id);
+            let _ = write!(
+                out,
+                " {}={}({})",
+                id.spec().name,
+                sel.mode.name,
+                sel.origin.as_str()
+            );
+        }
+        let _ = write!(
+            out,
+            " safe_downgrades={} benchmark_compatible={} shader_policy_bits=0x{:016x}",
+            self.safe_downgrades,
+            self.is_benchmark_compatible(),
+            self.shader_cache_policy_bits()
+        );
+
+        for &id in PolicyId::ALL {
+            let sel = self.selection(id);
+            if let Some(note) = sel.mode.mitigation_note {
+                let _ = write!(
+                    out,
+                    "\n[Policy] mitigation: {}={}: {note}",
+                    id.spec().name,
+                    sel.mode.name
+                );
+            }
+            if let Some(reason) = &sel.downgrade_reason {
+                let _ = write!(
+                    out,
+                    "\n[Policy] safe_downgrade: {}={}: {reason}",
+                    id.spec().name,
+                    sel.mode.name
+                );
+            }
+        }
+
+        out
+    }
+
+    /// Formats a compact `"name=mode, name=mode"` summary of policies whose active mode differs
+    /// from their built-in default (empty when all policies are at default).
+    #[must_use]
+    pub fn format_non_default_summary(&self) -> String {
+        let mut out = String::new();
+        for &id in PolicyId::ALL {
+            let spec = id.spec();
+            let active = self.mode_name(id);
+            if active == spec.default_mode {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{}={active}", spec.name);
+        }
+        out
+    }
+
+    fn apply_title_profile(
+        &mut self,
+        title_profile: &[(String, String)],
+        retired_keys: &[&str],
+        problems: &mut Vec<PolicyProblem>,
+    ) {
+        for (raw_key, raw_mode) in title_profile {
+            let key = raw_key.trim();
+            let mode_name = raw_mode.trim();
+            if key.is_empty() || mode_name.is_empty() {
+                problems.push(PolicyProblem {
+                    severity: ProblemSeverity::Error,
+                    policy: String::from(key),
+                    message: String::from("title profile entry has empty policy key or mode"),
+                });
+                continue;
+            }
+            if retired_keys.contains(&key) {
+                problems.push(PolicyProblem {
+                    severity: ProblemSeverity::Error,
+                    policy: String::from(key),
+                    message: String::from("retired key is no longer supported"),
+                });
+                continue;
+            }
+            let Some(id) = PolicyId::from_name(key) else {
+                problems.push(PolicyProblem {
+                    severity: ProblemSeverity::Error,
+                    policy: String::from(key),
+                    message: String::from("unknown policy in title profile"),
+                });
+                continue;
+            };
+            let spec = id.spec();
+            if spec.boundary == PolicyBoundary::Process {
+                problems.push(PolicyProblem {
+                    severity: ProblemSeverity::Warning,
+                    policy: String::from(spec.name),
+                    message: String::from(
+                        "cannot override process-boundary policy from title profile",
+                    ),
+                });
+                continue;
+            }
+            let Some(mode) = spec.find_mode(mode_name) else {
+                problems.push(PolicyProblem {
+                    severity: ProblemSeverity::Error,
+                    policy: String::from(spec.name),
+                    message: format!("unknown mode `{mode_name}` in title profile"),
+                });
+                continue;
+            };
+            *self.selections.get_mut(id) = PolicySelection {
+                mode,
+                origin: PolicyOrigin::TitleProfile,
+                downgrade_reason: None,
+            };
+        }
+    }
+
+    fn apply_env_string(
+        &mut self,
+        raw: &str,
+        scope: EnvScope,
+        retired_keys: &[&str],
+        problems: &mut Vec<PolicyProblem>,
+    ) {
+        let mut seen = PolicyMap::from_fn(|_| false);
+        for segment in raw.split(',') {
+            let item = segment.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let Some((raw_key, raw_mode)) = item.split_once('=') else {
+                problems.push(PolicyProblem {
+                    severity: ProblemSeverity::Error,
+                    policy: String::from(item),
+                    message: String::from("malformed policy override (expected `policy=mode`)"),
+                });
+                continue;
+            };
+            let key = raw_key.trim();
+            let mode_name = raw_mode.trim();
+            if key.is_empty() || mode_name.is_empty() {
+                problems.push(PolicyProblem {
+                    severity: ProblemSeverity::Error,
+                    policy: String::from(key),
+                    message: format!("malformed policy override `{item}` (empty key or mode)"),
+                });
+                continue;
+            }
+            if retired_keys.contains(&key) {
+                problems.push(PolicyProblem {
+                    severity: ProblemSeverity::Error,
+                    policy: String::from(key),
+                    message: String::from("retired key is no longer supported"),
+                });
+                continue;
+            }
+            let Some(id) = PolicyId::from_name(key) else {
+                problems.push(PolicyProblem {
+                    severity: ProblemSeverity::Error,
+                    policy: String::from(key),
+                    message: String::from("unknown policy in VIBERDEN_POLICY"),
+                });
+                continue;
+            };
+            let spec = id.spec();
+            if *seen.get(id) {
+                problems.push(PolicyProblem {
+                    severity: ProblemSeverity::Error,
+                    policy: String::from(spec.name),
+                    message: String::from(
+                        "duplicate policy override in VIBERDEN_POLICY; keeping first value",
+                    ),
+                });
+                continue;
+            }
+            *seen.get_mut(id) = true;
+            let Some(mode) = spec.find_mode(mode_name) else {
+                problems.push(PolicyProblem {
+                    severity: ProblemSeverity::Error,
+                    policy: String::from(spec.name),
+                    message: format!("unknown mode `{mode_name}` in VIBERDEN_POLICY"),
+                });
+                continue;
+            };
+
+            match (scope, spec.boundary) {
+                (EnvScope::ProcessBoot, PolicyBoundary::Session | PolicyBoundary::Quiescent) => {
+                    // Validated at boot; applied when opening each Session.
+                }
+                (EnvScope::SessionLocked, PolicyBoundary::Process) => {
+                    if self.mode_name(id) != mode.name {
+                        problems.push(PolicyProblem {
+                            severity: ProblemSeverity::Error,
+                            policy: String::from(spec.name),
+                            message: format!(
+                                "cannot change locked process-boundary policy from `{}` to `{}` after boot",
+                                self.mode_name(id),
+                                mode.name
+                            ),
+                        });
+                    }
+                }
+                _ => {
+                    *self.selections.get_mut(id) = PolicySelection {
+                        mode,
+                        origin: PolicyOrigin::EnvOrCli,
+                        downgrade_reason: None,
+                    };
+                }
+            }
+        }
+    }
+
+    fn enforce_requirements(&mut self, problems: &mut Vec<PolicyProblem>) {
+        // Every fix moves one non-Exact policy strictly to Exact, and Exact modes cannot declare
+        // requirements, so convergence is guaranteed within PolicyId::COUNT passes.
+        for _ in 0..=PolicyId::COUNT {
+            let mut changed = false;
+            for &owner_id in PolicyId::ALL {
+                let owner_spec = owner_id.spec();
+                let owner_mode = self.mode(owner_id);
+                for req in owner_spec.requirements {
+                    if owner_mode.name != req.when_mode {
+                        continue;
+                    }
+                    let Some(target_id) = PolicyId::from_name(req.requires_policy) else {
+                        continue;
+                    };
+                    if self.mode_name(target_id) == req.required_mode {
+                        continue;
+                    }
+
+                    let target_required_is_exact = target_id.exact_mode().name == req.required_mode;
+                    let action =
+                        decide_requirement_action(owner_mode.kind, target_required_is_exact);
+                    let problem = match action {
+                        RequirementResolutionAction::PinTargetToExact => {
+                            let reason = format!(
+                                "pinned to exact because `{}={}` requires `{}={}`",
+                                owner_spec.name,
+                                owner_mode.name,
+                                req.requires_policy,
+                                req.required_mode
+                            );
+                            self.downgrade_to_exact(target_id, &reason)
+                        }
+                        RequirementResolutionAction::DowngradeOwnerToExact => {
+                            let reason = format!(
+                                "requires `{}={}` (actual `{}`)",
+                                req.requires_policy,
+                                req.required_mode,
+                                self.mode_name(target_id)
+                            );
+                            self.downgrade_to_exact(owner_id, &reason)
+                        }
+                    };
+                    if let Some(p) = problem {
+                        problems.push(p);
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvScope {
+    ProcessBoot,
+    SessionLocked,
+    AllBoundaries,
+}
+
+const fn fnv1a_byte(hash: u64, byte: u8) -> u64 {
+    (hash ^ byte as u64).wrapping_mul(FNV1A_PRIME)
+}
+
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash = fnv1a_byte(hash, b);
+    }
+    hash
+}
+
+/// Reads [`ENV_POLICY_VAR`] (`VIBERDEN_POLICY`) from the process environment.
+///
+/// This is the sole production entrypoint allowed to inspect `VIBERDEN_POLICY`; every other crate
+/// receives a resolved [`PolicySet`] instead of calling `std::env::var` directly.
+pub fn read_env_policy() -> Result<Option<String>, PolicyProblem> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "viberden-policy is the single authorized boundary for reading VIBERDEN_POLICY"
+    )]
+    match std::env::var(ENV_POLICY_VAR) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(PolicyProblem {
+            severity: ProblemSeverity::Error,
+            policy: String::from(ENV_POLICY_VAR),
+            message: String::from("environment variable contains non-UTF-8 bytes"),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::{
+        ENV_POLICY_VAR, FNV1A_OFFSET_BASIS, PolicyId, PolicySet, RequirementResolutionAction,
+        decide_requirement_action, fnv1a_update, read_env_policy,
+    };
+    use crate::experiments::{ACTIVE_EXPERIMENTS, RETIRED_KEY_NAMES};
+    use crate::spec::{ModeKind, PolicyOrigin, ProblemSeverity, validate_registry};
+
+    #[test]
+    fn workspace_policy_registry_satisfies_all_invariants() {
+        let specs = PolicyId::all_specs();
+        assert_eq!(specs.len(), PolicyId::COUNT);
+        assert_eq!(
+            validate_registry(&specs, ACTIVE_EXPERIMENTS, RETIRED_KEY_NAMES),
+            Vec::<String>::new()
+        );
+
+        // Every declared policy defaults to its Exact mode in Phase 0 and round-trips by name.
+        let defaults = PolicySet::default();
+        assert_eq!(defaults.safe_downgrades(), 0);
+        assert!(defaults.is_benchmark_compatible());
+        assert_eq!(
+            defaults.benchmark_invalidation_reasons(),
+            Vec::<String>::new()
+        );
+        assert_eq!(defaults.format_non_default_summary(), "");
+
+        for &id in PolicyId::ALL {
+            assert_eq!(PolicyId::from_name(id.spec().name), Some(id));
+            assert_eq!(id.spec().exact_mode(), Some(id.exact_mode()));
+            assert_eq!(defaults.mode(id), id.exact_mode());
+            assert_eq!(defaults.origin(id), PolicyOrigin::Default);
+        }
+        assert_eq!(PolicyId::from_name("nonexistent_policy"), None);
+    }
+
+    #[test]
+    fn resolution_precedence_and_process_session_locking() {
+        let profile = vec![
+            (String::from("cpu_backend"), String::from("dynarmic-base")),
+            (String::from("memory_layout"), String::from("12gb")),
+            (String::from("present_filter"), String::from("lanczos")),
+            (String::from("gpu_threading"), String::from("split")),
+        ];
+
+        // 1. Boot resolves Process policies and validates Session keys without applying them yet.
+        let mut boot = PolicySet::resolve_process(Some(
+            "cpu_backend=dynarmic-base, gpu_threading=exact, , bad_override",
+        ));
+        assert_eq!(
+            boot.effective.mode_name(PolicyId::CpuBackend),
+            "dynarmic-base"
+        );
+        assert_eq!(
+            boot.effective.origin(PolicyId::CpuBackend),
+            PolicyOrigin::EnvOrCli
+        );
+        assert_eq!(boot.effective.mode_name(PolicyId::GpuThreading), "exact");
+        assert_eq!(
+            boot.effective.origin(PolicyId::GpuThreading),
+            PolicyOrigin::Default
+        );
+        assert_eq!(boot.problems.len(), 1);
+        assert_eq!(boot.problems[0].severity, ProblemSeverity::Error);
+        assert!(boot.problems[0].message.contains("malformed"));
+
+        // 2. Session keeps Process locked; rejects Process override in profile; Env overrides profile.
+        let session = boot.effective.resolve_session(
+            &profile,
+            Some("cpu_backend=dynarmic-base,gpu_threading=exact"),
+        );
+        assert_eq!(
+            session.effective.mode_name(PolicyId::CpuBackend),
+            "dynarmic-base"
+        );
+        assert_eq!(session.effective.mode_name(PolicyId::MemoryLayout), "12gb");
+        assert_eq!(
+            session.effective.origin(PolicyId::MemoryLayout),
+            PolicyOrigin::TitleProfile
+        );
+        assert_eq!(
+            session.effective.mode_name(PolicyId::PresentFilter),
+            "lanczos"
+        );
+        assert_eq!(session.effective.mode_name(PolicyId::GpuThreading), "exact");
+        assert_eq!(
+            session.effective.origin(PolicyId::GpuThreading),
+            PolicyOrigin::EnvOrCli
+        );
+        assert_eq!(
+            session.effective.format_non_default_summary(),
+            "cpu_backend=dynarmic-base, memory_layout=12gb, present_filter=lanczos"
+        );
+        assert_eq!(session.problems.len(), 1);
+        assert_eq!(session.problems[0].severity, ProblemSeverity::Warning);
+        assert!(session.problems[0].message.contains("process-boundary"));
+
+        // 3. Attempting to change locked Process policy via session env override fails cleanly.
+        let conflict = boot
+            .effective
+            .resolve_session(&[], Some("cpu_backend=interp"));
+        assert_eq!(
+            conflict.effective.mode_name(PolicyId::CpuBackend),
+            "dynarmic-base"
+        );
+        assert_eq!(conflict.problems.len(), 1);
+        assert_eq!(conflict.problems[0].severity, ProblemSeverity::Error);
+        assert!(
+            conflict.problems[0]
+                .message
+                .contains("locked process-boundary")
+        );
+
+        // 4. Inherited process-level safe downgrade preserves count in derived session policy set.
+        assert!(
+            boot.effective
+                .downgrade_to_exact(PolicyId::CpuBackend, "dynarmic DLL missing")
+                .is_some()
+        );
+        let downgraded_session = boot.effective.resolve_session(&[], None);
+        assert_eq!(
+            downgraded_session.effective.origin(PolicyId::CpuBackend),
+            PolicyOrigin::SafeDowngrade
+        );
+        assert_eq!(downgraded_session.effective.safe_downgrades(), 1);
+    }
+
+    #[test]
+    fn resolution_reports_invalid_retired_duplicate_and_malformed_entries_without_silence() {
+        let profile = vec![
+            (String::new(), String::from("12gb")),
+            (String::from("memory_layout"), String::new()),
+            (String::from("retired_probe"), String::from("on")),
+            (String::from("mystery_key"), String::from("on")),
+            (String::from("memory_layout"), String::from("99gb")),
+            (String::from("memory_layout"), String::from("8gb")),
+        ];
+        let env = "no_equals, =val, key=, retired_probe=1, unknown_env=1, present_filter=bogus, \
+                   memory_layout=6gb, memory_layout=12gb";
+
+        let res = PolicySet::resolve_with_retired(&profile, Some(env), &["retired_probe"]);
+        // First valid VIBERDEN_POLICY value wins over profile; duplicate is rejected (not silent overwrite).
+        assert_eq!(res.effective.mode_name(PolicyId::MemoryLayout), "6gb");
+        assert_eq!(res.effective.mode_name(PolicyId::PresentFilter), "bilinear");
+        assert_eq!(res.problems.len(), 12);
+        assert!(
+            res.problems
+                .iter()
+                .all(|p| p.severity == ProblemSeverity::Error)
+        );
+        assert_eq!(
+            res.problems
+                .iter()
+                .filter(|p| p.message.contains("empty policy key or mode"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            res.problems
+                .iter()
+                .filter(|p| p.message.contains("empty key or mode"))
+                .count(),
+            2
+        );
+        assert!(
+            res.problems
+                .iter()
+                .any(|p| p.message.contains("retired key is no longer supported"))
+        );
+        assert!(
+            res.problems
+                .iter()
+                .any(|p| p.message.contains("duplicate policy override"))
+        );
+        assert!(
+            res.problems
+                .iter()
+                .any(|p| p.message.contains("unknown policy in title profile"))
+        );
+        assert!(
+            res.problems
+                .iter()
+                .any(|p| p.message.contains("unknown policy in VIBERDEN_POLICY"))
+        );
+        assert!(
+            res.problems
+                .iter()
+                .any(|p| p.message.contains("unknown mode `99gb`"))
+        );
+        assert!(
+            res.problems
+                .iter()
+                .any(|p| p.message.contains("unknown mode `bogus`"))
+        );
+    }
+
+    #[test]
+    fn requirement_enforcement_pins_all_relaxed_targets_for_verify_and_never_promotes() {
+        // Pure rule covers all four (ModeKind, target_required_is_exact) combinations.
+        assert_eq!(
+            decide_requirement_action(ModeKind::Verify, true),
+            RequirementResolutionAction::PinTargetToExact
+        );
+        assert_eq!(
+            decide_requirement_action(ModeKind::Verify, false),
+            RequirementResolutionAction::DowngradeOwnerToExact
+        );
+        assert_eq!(
+            decide_requirement_action(ModeKind::Relaxed { ab_evidence: None }, true),
+            RequirementResolutionAction::DowngradeOwnerToExact
+        );
+        assert_eq!(
+            decide_requirement_action(ModeKind::Alternative, true),
+            RequirementResolutionAction::DowngradeOwnerToExact
+        );
+
+        // Multi-requirement convergence: gpu_threading=verify pins all three relaxed GPU modes to exact.
+        let mut res = PolicySet::resolve(
+            &[],
+            Some(
+                "gpu_threading=verify,async_pipeline_compile=graphics,\
+                 temporal_upscaler=fsr4,frame_gen=optical_flow",
+            ),
+        );
+        assert_eq!(res.effective.mode_name(PolicyId::GpuThreading), "verify");
+        assert_eq!(
+            res.effective.mode_name(PolicyId::AsyncPipelineCompile),
+            "off"
+        );
+        assert_eq!(res.effective.mode_name(PolicyId::TemporalUpscaler), "off");
+        assert_eq!(res.effective.mode_name(PolicyId::FrameGen), "off");
+        assert_eq!(res.effective.safe_downgrades(), 3);
+        assert_eq!(res.problems.len(), 3);
+        assert!(
+            res.problems
+                .iter()
+                .all(|p| p.severity == ProblemSeverity::Warning)
+        );
+
+        // Trying to enable frame_gen at a quiescent boundary while gpu_threading=verify is active
+        // triggers immediate safe downgrade back to `off`.
+        let warnings = res
+            .effective
+            .set_quiescent(PolicyId::FrameGen, "optical_flow", PolicyOrigin::EnvOrCli)
+            .unwrap();
+        assert_eq!(res.effective.mode_name(PolicyId::FrameGen), "off");
+        assert_eq!(
+            res.effective.origin(PolicyId::FrameGen),
+            PolicyOrigin::SafeDowngrade
+        );
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].policy, "frame_gen");
+
+        // When required targets are already `off`, zero downgrades occur.
+        let clean = PolicySet::resolve(&[], Some("gpu_threading=verify"));
+        assert_eq!(clean.effective.safe_downgrades(), 0);
+        assert_eq!(clean.problems, Vec::new());
+    }
+
+    #[test]
+    fn quiescent_updates_runtime_downgrades_benchmark_validity_and_shader_bits() {
+        // Verify exact standard IETF FNV-1a 64-bit vector ("foobar").
+        assert_eq!(
+            fnv1a_update(FNV1A_OFFSET_BASIS, b"foobar"),
+            0x8594_4171_f739_67e8
+        );
+
+        let mut set =
+            PolicySet::resolve(&[], Some("temporal_upscaler=fsr4,present_filter=fsr1")).effective;
+        let baseline_bits = set.shader_cache_policy_bits();
+        assert!(set.is_benchmark_compatible());
+
+        // Flipping a non-shader-cache policy keeps shader_cache_policy_bits unchanged.
+        assert_eq!(
+            set.set_quiescent(PolicyId::FrameGen, "optical_flow", PolicyOrigin::EnvOrCli)
+                .unwrap(),
+            Vec::new()
+        );
+        assert_eq!(set.shader_cache_policy_bits(), baseline_bits);
+        assert!(!set.is_benchmark_compatible());
+        assert_eq!(
+            set.benchmark_invalidation_reasons(),
+            vec![String::from("frame_gen=optical_flow")]
+        );
+
+        // Non-quiescent policy, SafeDowngrade origin, and unknown mode are rejected.
+        assert!(
+            set.set_quiescent(PolicyId::MemoryLayout, "12gb", PolicyOrigin::EnvOrCli)
+                .is_err()
+        );
+        assert!(
+            set.set_quiescent(PolicyId::FrameGen, "off", PolicyOrigin::SafeDowngrade)
+                .is_err()
+        );
+        assert!(
+            set.set_quiescent(PolicyId::FrameGen, "invalid_mode", PolicyOrigin::EnvOrCli)
+                .is_err()
+        );
+
+        // Runtime safe downgrade moves relaxed -> exact once and is idempotent on repeat.
+        let warn = set
+            .downgrade_to_exact(PolicyId::TemporalUpscaler, "black/NaN probe failed")
+            .unwrap();
+        assert_eq!(warn.severity, ProblemSeverity::Warning);
+        assert_eq!(set.mode_name(PolicyId::TemporalUpscaler), "off");
+        assert_eq!(
+            set.origin(PolicyId::TemporalUpscaler),
+            PolicyOrigin::SafeDowngrade
+        );
+        assert_eq!(set.safe_downgrades(), 1);
+        assert_eq!(
+            set.downgrade_to_exact(PolicyId::TemporalUpscaler, "duplicate"),
+            None
+        );
+        assert_eq!(set.safe_downgrades(), 1);
+
+        // Blank downgrade reason falls back to non-empty sentinel.
+        assert!(set.downgrade_to_exact(PolicyId::FrameGen, "   ").is_some());
+        assert!(set.is_benchmark_compatible());
+        let log = set.format_effective_log();
+        assert!(log.starts_with("[Policy] effective:"));
+        assert!(log.contains("temporal_upscaler=off(safe_downgrade)"));
+        assert!(log.contains("present_filter=fsr1(env)"));
+        assert!(log.contains("safe_downgrades=2"));
+        assert!(log.contains("benchmark_compatible=true"));
+        assert!(
+            log.contains("[Policy] safe_downgrade: temporal_upscaler=off: black/NaN probe failed")
+        );
+        assert!(log.contains("[Policy] safe_downgrade: frame_gen=off: unspecified safe downgrade"));
+
+        // Flipping shader_unknown_opcode (affects_shader_cache=true) MUST change the digest and emit mitigation note.
+        let relaxed_shader =
+            PolicySet::resolve(&[], Some("shader_unknown_opcode=zero_nop")).effective;
+        assert_ne!(relaxed_shader.shader_cache_policy_bits(), baseline_bits);
+        let shader_log = relaxed_shader.format_effective_log();
+        assert!(shader_log.contains("[Policy] mitigation: shader_unknown_opcode=zero_nop:"));
+
+        // hot_timers and verify modes invalidate benchmarks cleanly.
+        let hot =
+            PolicySet::resolve(&[], Some("telemetry_level=hot_timers,read_trap=verify")).effective;
+        assert!(!hot.is_benchmark_compatible());
+        assert_eq!(
+            hot.benchmark_invalidation_reasons(),
+            vec![
+                String::from("read_trap=verify"),
+                String::from("telemetry_level=hot_timers"),
+            ]
+        );
+    }
+
+    #[test]
+    fn read_env_policy_handles_absent_present_and_non_utf8_in_isolated_subprocesses() {
+        const CHILD_MODE_VAR: &str = "VIBERDEN_POLICY_TEST_CHILD_MODE";
+        const TEST_FILTER: &str = "registry::tests::read_env_policy_handles_absent_present_and_non_utf8_in_isolated_subprocesses";
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test inspects child sentinel variable to run isolated subprocess assertions"
+        )]
+        let child_mode = std::env::var(CHILD_MODE_VAR).ok();
+
+        match child_mode.as_deref() {
+            Some("absent") => {
+                assert_eq!(read_env_policy(), Ok(None));
+                return;
+            }
+            Some("present") => {
+                assert_eq!(
+                    read_env_policy(),
+                    Ok(Some(String::from("gpu_threading=split")))
+                );
+                return;
+            }
+            Some("non_utf8") => {
+                let err = read_env_policy().unwrap_err();
+                assert_eq!(err.severity, ProblemSeverity::Error);
+                assert_eq!(err.policy, ENV_POLICY_VAR);
+                assert!(err.message.contains("non-UTF-8"));
+                return;
+            }
+            Some(other) => panic!("unexpected child test mode: {other}"),
+            None => {}
+        }
+
+        let exe = std::env::current_exe().unwrap();
+
+        let absent_out = Command::new(&exe)
+            .args(["--exact", TEST_FILTER])
+            .env(CHILD_MODE_VAR, "absent")
+            .env_remove(ENV_POLICY_VAR)
+            .output()
+            .unwrap();
+        assert!(
+            absent_out.status.success(),
+            "absent child failed: {}",
+            String::from_utf8_lossy(&absent_out.stderr)
+        );
+
+        let present_out = Command::new(&exe)
+            .args(["--exact", TEST_FILTER])
+            .env(CHILD_MODE_VAR, "present")
+            .env(ENV_POLICY_VAR, "gpu_threading=split")
+            .output()
+            .unwrap();
+        assert!(
+            present_out.status.success(),
+            "present child failed: {}",
+            String::from_utf8_lossy(&present_out.stderr)
+        );
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+
+            let non_utf8_out = Command::new(&exe)
+                .args(["--exact", TEST_FILTER])
+                .env(CHILD_MODE_VAR, "non_utf8")
+                .env(ENV_POLICY_VAR, OsStr::from_bytes(b"\xff\xfe"))
+                .output()
+                .unwrap();
+            assert!(
+                non_utf8_out.status.success(),
+                "non_utf8 child failed: {}",
+                String::from_utf8_lossy(&non_utf8_out.stderr)
+            );
+        }
+    }
+}

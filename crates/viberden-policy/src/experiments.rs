@@ -78,14 +78,20 @@ impl CalendarDate {
         Self::new(year_u64 as u16, m as u8, d as u8)
     }
 
+    /// Converts whole seconds since `1970-01-01T00:00:00Z` into a [`CalendarDate`].
+    #[must_use]
+    pub const fn from_unix_secs(secs_since_epoch: u64) -> Option<Self> {
+        Self::from_unix_days(secs_since_epoch / SECONDS_PER_DAY)
+    }
+
     /// Returns the current UTC calendar date from [`SystemTime::now`].
     pub fn today_utc() -> Result<Self, String> {
         let elapsed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|err| format!("system clock predates UNIX_EPOCH: {err}"))?;
-        let days = elapsed.as_secs() / SECONDS_PER_DAY;
-        Self::from_unix_days(days)
-            .ok_or_else(|| format!("system clock day count {days} exceeds supported date range"))
+        let secs = elapsed.as_secs();
+        Self::from_unix_secs(secs)
+            .ok_or_else(|| format!("system clock timestamp {secs} exceeds supported date range"))
     }
 }
 
@@ -286,6 +292,24 @@ mod tests {
             CalendarDate::new(u16::MAX, 12, 31)
         );
         assert_eq!(CalendarDate::from_unix_days(23_217_004), None);
+
+        assert_eq!(
+            CalendarDate::from_unix_secs(0),
+            CalendarDate::new(1970, 1, 1)
+        );
+        assert_eq!(
+            CalendarDate::from_unix_secs(86_399),
+            CalendarDate::new(1970, 1, 1)
+        );
+        assert_eq!(
+            CalendarDate::from_unix_secs(86_400),
+            CalendarDate::new(1970, 1, 2)
+        );
+        assert_eq!(
+            CalendarDate::from_unix_secs(1_735_689_600),
+            CalendarDate::new(2025, 1, 1)
+        );
+        assert_eq!(CalendarDate::from_unix_secs(u64::MAX), None);
 
         // System clock produces a valid modern UTC date within plausible bounds.
         let today = CalendarDate::today_utc().unwrap();

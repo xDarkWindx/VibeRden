@@ -10,16 +10,17 @@ Atualizado: 2026-12-09 · branch `dev`
 
 ## 1. Marco atual e fila
 
-**Marco atual (Fase 0 — Fundação):** Lotes 0.1 e 0.2 fechados na `dev` (workspace Rust 2024,
-`viberden-build-info`, `cargo xtask check` + `cargo-mutants` e crate puro `viberden-types`
-aprovados em revisão independente); próximo passo: **Lote 0.3** (`viberden-policy` — tabela única
-derivada de políticas, `exact`, prazos de chaves experimentais cobrados por teste e `LogBudget`).
+**Marco atual (Fase 0 — Fundação):** Lotes 0.1–0.3 fechados na `dev` (workspace Rust 2024,
+`viberden-build-info`, `cargo xtask check` + `cargo-mutants`, `viberden-types` e `viberden-policy`
+aprovados em revisão independente); próximo passo: **Lote 0.4** (`viberden-session` +
+`viberden-control` — máquina de ciclo de vida sem globais mutáveis, saúde do guest e superfície de
+controle desacoplada de toolkit).
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
 | **1** | **Desenho arquitetural (`docs/architecture.md`)** | **Fechado e promovido para `main`** (costuras §8.5/§8.6 atualizadas na `dev`) | Concluído; Fase 0 em andamento na `dev` |
-| **2** | **Fase 0 / Lotes 0.1–0.2 — Workspace, `build-info`, `xtask` e `viberden-types`** | **Concluídos na `dev`** (`cargo xtask check` + `156/156` mutantes em `viberden-types` 0 sobreviventes + revisão aprovada) | Concluído |
-| **3** | **Fase 0 / Lotes 0.3–0.5 — Crates puros da fundação** | Próximo na fila (**Lote 0.3**) | `viberden-policy` + `LogBudget` → `viberden-session` + `viberden-control` → `viberden-memory-model` |
+| **2** | **Fase 0 / Lotes 0.1–0.3 — Workspace, `build-info`, `xtask`, `viberden-types` e `viberden-policy`** | **Concluídos na `dev`** (`cargo xtask check` verde + `viberden-policy` 0 mutantes sobreviventes + revisão aprovada) | Concluído |
+| **3** | **Fase 0 / Lotes 0.4–0.5 — Crates puros da fundação** | Próximo na fila (**Lote 0.4**) | `viberden-session` + `viberden-control` → `viberden-memory-model` |
 | **4** | **Fase 0 / Lote 0.6 — `.vrtrace` + `viberden-gpu-vk` mínimo (headless)** | Aguardando item 3 | Trace sintético (clear + quad) gerado em código reexecutando em `VK_EXT_headless_surface` com Validation Layers e teste de round-trip |
 | **5** | **Fase 1 — Andaime Switch 1 (64-bit)** | Futuro | `InterpA64` + FFI `dynarmic-base` (`verify-base`) + kernel HOS mínimo + `nxdiag.nro` + `amberlith.nro` + 1 jogo 64-bit simples (`dynarmic-fast` só entra na Fase 2 atrás da porta de §6.2) |
 

@@ -55,7 +55,7 @@ impl BuildIdentity {
     }
 
     /// Returns `true` only when the build is clean, comes from a known commit and compiler,
-    /// uses `release`, and has `debug_assertions` disabled.
+    /// uses `release` at `opt_level` 2 or 3, and has `debug_assertions` disabled.
     #[must_use]
     pub const fn is_benchmark_clean(&self) -> bool {
         !self.git_dirty
@@ -63,24 +63,81 @@ impl BuildIdentity {
             && !matches!(self.git_sha.as_bytes(), b"" | b"unknown")
             && !matches!(self.rustc_version.as_bytes(), b"" | b"unknown")
             && matches!(self.profile.as_bytes(), b"release")
+            && matches!(self.opt_level.as_bytes(), b"2" | b"3")
     }
 
     /// Formats the fixed single-line build header emitted at the start of every session log.
     #[must_use]
     pub fn format_header_line(&self) -> String {
+        let safe_features = escape_log_quoted(self.target_features);
+        let safe_rustc = escape_log_quoted(self.rustc_version);
+        let safe_flags = escape_log_quoted(&sanitize_rustflags_for_log(self.rustflags));
         format!(
-            "VibeRden build={} profile={} opt={} debug_assertions={} target={} target_features=\"{}\" rustc=\"{}\" rustflags=\"{}\" benchmark_clean={}",
+            "VibeRden build={} profile={} opt={} debug_assertions={} target={} target_features=\"{safe_features}\" rustc=\"{safe_rustc}\" rustflags=\"{safe_flags}\" benchmark_clean={}",
             self.version_tag(),
             self.profile,
             self.opt_level,
             self.debug_assertions,
             self.target,
-            self.target_features,
-            self.rustc_version,
-            self.rustflags,
             self.is_benchmark_clean(),
         )
     }
+}
+
+fn sanitize_rustflags_for_log(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut redact_next = false;
+
+    for (idx, token) in raw.split(' ').enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if redact_next {
+            redact_next = false;
+            if let Some((_, dst)) = token.rsplit_once('=') {
+                out.push_str("<redacted>=");
+                out.push_str(dst);
+            } else {
+                out.push_str("<redacted>");
+            }
+            continue;
+        }
+        if token == "--remap-path-prefix" {
+            out.push_str(token);
+            redact_next = true;
+            continue;
+        }
+        if let Some(rest) = token.strip_prefix("--remap-path-prefix=") {
+            out.push_str("--remap-path-prefix=");
+            if let Some((_, dst)) = rest.rsplit_once('=') {
+                out.push_str("<redacted>=");
+                out.push_str(dst);
+            } else {
+                out.push_str("<redacted>");
+            }
+            continue;
+        }
+        out.push_str(token);
+    }
+
+    out
+}
+
+fn escape_log_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -118,6 +175,12 @@ mod tests {
         assert!(!sample("abcdef123456", true, "debug").is_benchmark_clean());
         assert!(!sample("unknown", false, "release").is_benchmark_clean());
         assert!(!sample("", false, "release").is_benchmark_clean());
+
+        for (opt, expected) in [("0", false), ("1", false), ("2", true), ("3", true)] {
+            let mut id = sample("abcdef123456", false, "release");
+            id.opt_level = opt;
+            assert_eq!(id.is_benchmark_clean(), expected, "opt_level={opt}");
+        }
 
         let mut release_with_asserts = sample("abcdef123456", false, "release");
         release_with_asserts.debug_assertions = true;
@@ -161,6 +224,16 @@ mod tests {
                 .format_header_line()
                 .contains("rustflags=\"-C target-cpu=native -C lto=fat\"")
         );
+
+        let mut with_escaped_and_remap = clean_id;
+        with_escaped_and_remap.rustflags = "--cfg=foo=\"bar\" --remap-path-prefix=/home/privado=/src --remap-path-prefix /secret\\path=/dst\nline2";
+        let escaped_line = with_escaped_and_remap.format_header_line();
+        assert!(!escaped_line.contains('\n'));
+        assert!(!escaped_line.contains("privado"));
+        assert!(!escaped_line.contains("secret"));
+        assert!(escaped_line.contains("--cfg=foo=\\\"bar\\\""));
+        assert!(escaped_line.contains("--remap-path-prefix=<redacted>=/src"));
+        assert!(escaped_line.contains("--remap-path-prefix <redacted>=/dst\\nline2"));
 
         let mut with_isa = clean_id;
         with_isa.target_features = "avx2,fma,fxsr,sse,sse2";

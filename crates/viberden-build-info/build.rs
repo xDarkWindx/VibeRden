@@ -29,11 +29,19 @@ fn cargo_env_present(key: &str) -> bool {
     std::env::var_os(key).is_some()
 }
 
-fn run_capture(program: &str, args: &[&str], cwd: Option<&PathBuf>) -> Option<String> {
+fn run_capture(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&PathBuf>,
+    ceiling: Option<&std::path::Path>,
+) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
+    }
+    if let Some(ceiling_dir) = ceiling {
+        cmd.env("GIT_CEILING_DIRECTORIES", ceiling_dir);
     }
     let output = cmd.output().ok()?;
     if !output.status.success() {
@@ -42,6 +50,54 @@ fn run_capture(program: &str, args: &[&str], cwd: Option<&PathBuf>) -> Option<St
     String::from_utf8(output.stdout)
         .ok()
         .map(|s| s.trim().to_owned())
+}
+
+fn collect_git_metadata(workspace_root: Option<&PathBuf>) -> (String, bool) {
+    let Some(root) = workspace_root else {
+        return (String::from("unknown"), true);
+    };
+    let ceiling = root.parent();
+    let Some(toplevel_raw) = run_capture(
+        "git",
+        &["rev-parse", "--show-toplevel"],
+        Some(root),
+        ceiling,
+    ) else {
+        return (String::from("unknown"), true);
+    };
+    let Ok(canonical_root) = fs::canonicalize(root) else {
+        return (String::from("unknown"), true);
+    };
+    let Ok(canonical_top) = fs::canonicalize(PathBuf::from(toplevel_raw)) else {
+        return (String::from("unknown"), true);
+    };
+    if canonical_top != canonical_root {
+        return (String::from("unknown"), true);
+    }
+
+    let git_sha = run_capture(
+        "git",
+        &["rev-parse", "--short=12", "HEAD"],
+        Some(root),
+        ceiling,
+    )
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| String::from("unknown"));
+    // Fail-safe: ignore user git config on untracked/submodules, and mark dirty if git fails.
+    let git_dirty = run_capture(
+        "git",
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ],
+        Some(root),
+        ceiling,
+    )
+    .is_none_or(|out| !out.is_empty());
+
+    (git_sha, git_dirty)
 }
 
 fn main() {
@@ -55,24 +111,10 @@ fn main() {
         .and_then(|p| p.parent())
         .map(PathBuf::from);
 
-    let git_sha = run_capture(
-        "git",
-        &["rev-parse", "--short=12", "HEAD"],
-        workspace_root.as_ref(),
-    )
-    .filter(|s| !s.is_empty())
-    .unwrap_or_else(|| String::from("unknown"));
-
-    // Fail-safe: force --untracked-files=normal against user git config, and mark dirty if git fails.
-    let git_dirty = run_capture(
-        "git",
-        &["status", "--porcelain", "--untracked-files=normal"],
-        workspace_root.as_ref(),
-    )
-    .is_none_or(|out| !out.is_empty());
+    let (git_sha, git_dirty) = collect_git_metadata(workspace_root.as_ref());
 
     let rustc_bin = cargo_env("RUSTC");
-    let rustc_version = run_capture(&rustc_bin, &["--version"], None)
+    let rustc_version = run_capture(&rustc_bin, &["--version"], None, None)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| String::from("unknown"));
 

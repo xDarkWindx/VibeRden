@@ -31,10 +31,11 @@ Itens `pub` do `0.6a1a`:
 - Constantes: `VRTRACE_MAGIC: [u8; 8]`, `VRTRACE_FORMAT_VERSION: u32` (`1`), `DEFAULT_LZ4_CHUNK_BYTES: u32`, `MAX_SUBCHANNEL: u8` (`7`), `MIN_TRACE_ADDRESS_BITS: u32` (`13`), `MAX_TRACE_ADDRESS_BITS: u32` (`48`)
 - Tipos: `Xxh3Hash128`, `VrTraceCodec`, `VrTraceMetadata`, `VrTraceLimits`, `AddressSpaceKind`, `PixelFormat`, `PresentTransform`, `SurfaceMemoryLayout`, `SurfaceBacking`, `SurfaceRect`, `RegWrite`, `MacroPosition`, `SyncpointState`, `EngineState`, `PresentLayer`, `VrTraceRecord`, `VrTraceError` (nota: `AddressSpaceCreate.address_bits: u32` alinha 1:1 com `viberden-memory-model::AddressSpace::address_bits()` e no wire do `0.6a2` vai como `u8` validado em `13..=48`; `VrTraceError` em `0.6a1a` declara estritamente as variantes de modelo/validação usadas em `0.6a1a`+`0.6a1b`, evitando variantes mortas antes de `0.6a2`).
 
-### Sub-lote `0.6a1b` (≤ ~350 LOC de código de produção)
+### Sub-lote `0.6a1b` (≤ ~650 LOC de código de produção, 2 commits)
 Arquivos:
 - `crates/viberden-gpu-core/src/lib.rs` (re-exporta `VrTraceDocument`, `VrTraceWriter`)
-- `crates/viberden-gpu-core/src/vrtrace/mod.rs` (`VrTraceValidator`, `VrTraceWriter`, `VrTraceDocument` com campos privados e acessores — `snapshot_records()` incluindo `SnapshotEnd` e `stream_records()` do registro seguinte até `End` como partição exata de `records()`, mais `materialize_snapshot_memory`)
+- `crates/viberden-gpu-core/src/vrtrace/validator.rs` (`pub(crate) VrTraceValidator` cobrindo as 17 variantes, fases, `BTreeMap` de intervalos não-sobrepostos, alinhamento 4 KiB, `EngineState`, `PresentLayer` e limites fail-closed)
+- `crates/viberden-gpu-core/src/vrtrace/mod.rs` (`VrTraceWriter` com deduplicação `XXH3-128`, omissão de zeros e tabela unificada `[D1]`, `VrTraceDocument` com campos privados e acessores — `snapshot_records()` incluindo `SnapshotEnd` e `stream_records()` do registro seguinte até `End` como partição exata de `records()`, mais `materialize_snapshot_memory`)
 
 Itens `pub` adicionais do `0.6a1b`:
 - `vrtrace::{VrTraceDocument, VrTraceWriter}`
@@ -191,7 +192,7 @@ dos slots internos do gravador). Criação de espaços e canais ocorre somente n
 
 ## 6. Testes, mutação e critério de parada
 
-- Em **cada** sub-lote (`0.6a1` e `0.6a2` separadamente):
+- Em **cada** sub-lote (`0.6a1a`, `0.6a1b` e `0.6a2` separadamente):
   - `cargo xtask check` verde (isolamento de deps puras nos 3 grafos, `-F unsafe_code`, cross-check Windows e Android).
   - `cargo xtask check --mutants --mutants-base <base>` com `caught > 0`, `missed == 0`, `timeout == 0`.
-- **Pare se:** qualquer dep puxar crate proibido nos 3 grafos, ou qualquer um dos dois sub-lotes passar de ~450 LOC de produção fora testes.
+- **Pare se:** qualquer dep puxar crate proibido nos 3 grafos, ou qualquer sub-lote exceder o teto de código de produção declarado na §1 (`0.6a1a`: ~450, `0.6a1b`: ~650, `0.6a2`: ~450 LOC).

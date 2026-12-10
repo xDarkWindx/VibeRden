@@ -445,14 +445,7 @@ impl<A: VirtualAddress> AddressSpace<A> {
         }
 
         let mut plan = self.plan_cut(start, end);
-        plan.to_insert.push((
-            start,
-            Region {
-                len: len.get(),
-                paddr,
-            },
-        ));
-        plan.projected_len = plan.projected_len.saturating_add(1);
+        Self::coalesce_adjacent_mapping(&self.regions, &mut plan, start, end, paddr, len.get());
 
         if plan.projected_len > self.max_mappings {
             self.capacity_rejections = self.capacity_rejections.saturating_add(1);
@@ -556,7 +549,7 @@ impl<A: VirtualAddress> AddressSpace<A> {
                 limit: self.address_limit,
             });
         };
-        if end > self.address_limit {
+        if start >= self.address_limit || end > self.address_limit {
             return Err(AddressSpaceError::OutOfRange {
                 start,
                 len: len_bytes,
@@ -690,6 +683,75 @@ impl<A: VirtualAddress> AddressSpace<A> {
             let _ = self.regions.insert(key, region);
         }
         self.high_water_mappings = self.high_water_mappings.max(self.regions.len());
+    }
+
+    fn coalesce_adjacent_mapping(
+        regions: &BTreeMap<u64, Region>,
+        plan: &mut PlannedEdit,
+        start: u64,
+        end: u64,
+        paddr: GuestPAddr,
+        len: u64,
+    ) {
+        let mut merged_start = start;
+        let mut merged_paddr = paddr;
+        let mut merged_len = len;
+        let mut absorbed = 0_usize;
+
+        if let Some((pos, &(l_start, l_reg))) = plan
+            .to_insert
+            .iter()
+            .enumerate()
+            .find(|(_, (r_start, r))| r_start.saturating_add(r.len) == start)
+        {
+            if l_reg.paddr.get().checked_add(l_reg.len) == Some(merged_paddr.get()) {
+                plan.to_insert.swap_remove(pos);
+                merged_start = l_start;
+                merged_paddr = l_reg.paddr;
+                merged_len = merged_len.saturating_add(l_reg.len);
+                absorbed = absorbed.saturating_add(1);
+            }
+        } else if let Some((&l_start, &l_reg)) = regions.range(..start).next_back()
+            && l_start.saturating_add(l_reg.len) == start
+            && l_reg.paddr.get().checked_add(l_reg.len) == Some(merged_paddr.get())
+        {
+            plan.to_remove.push(l_start);
+            merged_start = l_start;
+            merged_paddr = l_reg.paddr;
+            merged_len = merged_len.saturating_add(l_reg.len);
+            absorbed = absorbed.saturating_add(1);
+        }
+
+        if let Some((pos, &(_, r_reg))) = plan
+            .to_insert
+            .iter()
+            .enumerate()
+            .find(|(_, (r_start, _))| *r_start == end)
+        {
+            if merged_paddr.get().checked_add(merged_len) == Some(r_reg.paddr.get()) {
+                plan.to_insert.swap_remove(pos);
+                merged_len = merged_len.saturating_add(r_reg.len);
+                absorbed = absorbed.saturating_add(1);
+            }
+        } else if let Some(&r_reg) = regions.get(&end)
+            && merged_paddr.get().checked_add(merged_len) == Some(r_reg.paddr.get())
+        {
+            plan.to_remove.push(end);
+            merged_len = merged_len.saturating_add(r_reg.len);
+            absorbed = absorbed.saturating_add(1);
+        }
+
+        plan.to_insert.push((
+            merged_start,
+            Region {
+                len: merged_len,
+                paddr: merged_paddr,
+            },
+        ));
+        plan.projected_len = plan
+            .projected_len
+            .saturating_sub(absorbed)
+            .saturating_add(1);
     }
 
     #[cfg(test)]
@@ -829,10 +891,10 @@ impl<A: VirtualAddress> ValidatedSpan<A> {
         self.segments.iter().any(|seg| !seg.is_mapped())
     }
 
-    /// Returns `true` when the entire span is backed by mapped physical segments.
+    /// Returns `true` when the span is non-empty and backed entirely by mapped physical segments.
     #[must_use]
     pub fn is_fully_mapped(&self) -> bool {
-        !self.has_unmapped()
+        !self.total_len.is_zero() && !self.has_unmapped()
     }
 
     /// Returns the validated segments captured at validation time.
@@ -1764,5 +1826,190 @@ mod tests {
             .unwrap();
         assert!(full_exact.changed);
         assert_eq!(space.mapping_count(), 1);
+    }
+
+    #[test]
+    fn validate_byte_span_rejects_limit_start_when_zero_len_and_empty_span_is_not_fully_mapped() {
+        let mut space =
+            GmmuAddressSpace::with_config(test_handle(0), MappingEpochClock::new(), 16, 16)
+                .unwrap();
+        let limit = space.address_limit();
+        space
+            .map(
+                GpuVAddr::new(limit - PAGE),
+                GuestPAddr::new(0x10_0000),
+                ByteLen::new(PAGE),
+            )
+            .unwrap();
+
+        let empty_inside = space
+            .validate_span(GpuVAddr::new(limit - 1), ByteLen::ZERO)
+            .unwrap();
+        assert!(!empty_inside.is_fully_mapped());
+        assert!(!empty_inside.has_unmapped());
+        assert_eq!(
+            space
+                .translate_span(GpuVAddr::new(limit - 1), ByteLen::ZERO)
+                .unwrap()
+                .count(),
+            0
+        );
+
+        assert_eq!(
+            space
+                .translate_span(GpuVAddr::new(limit), ByteLen::ZERO)
+                .unwrap_err(),
+            AddressSpaceError::OutOfRange {
+                start: limit,
+                len: 0,
+                limit,
+            }
+        );
+        assert_eq!(
+            space
+                .validate_span(GpuVAddr::new(limit), ByteLen::ZERO)
+                .unwrap_err(),
+            AddressSpaceError::OutOfRange {
+                start: limit,
+                len: 0,
+                limit,
+            }
+        );
+    }
+
+    #[test]
+    fn map_coalesces_adjacent_and_bridged_contiguous_mappings_under_cap() {
+        let mut cap1 =
+            GmmuAddressSpace::with_config(test_handle(1), MappingEpochClock::new(), 20, 1).unwrap();
+        cap1.map(
+            GpuVAddr::new(0x2000),
+            GuestPAddr::new(0x20_0000),
+            ByteLen::new(PAGE),
+        )
+        .unwrap();
+        cap1.map(
+            GpuVAddr::new(0x1000),
+            GuestPAddr::new(0x1f_f000),
+            ByteLen::new(PAGE),
+        )
+        .unwrap();
+        assert_eq!(cap1.mapping_count(), 1);
+
+        cap1.map(
+            GpuVAddr::new(0x3000),
+            GuestPAddr::new(0x20_1000),
+            ByteLen::new(PAGE),
+        )
+        .unwrap();
+        assert_eq!(cap1.mapping_count(), 1);
+        assert_eq!(
+            cap1.map(
+                GpuVAddr::new(0x4000),
+                GuestPAddr::new(0x90_0000),
+                ByteLen::new(PAGE),
+            )
+            .unwrap_err(),
+            AddressSpaceError::CapacityExceeded { limit: 1 }
+        );
+        let merged = cap1
+            .validate_span(GpuVAddr::new(0x1000), ByteLen::new(3 * PAGE))
+            .unwrap();
+        assert!(merged.is_fully_mapped());
+        assert_eq!(merged.segments_at_validation().len(), 1);
+
+        let mut cap2 =
+            GmmuAddressSpace::with_config(test_handle(2), MappingEpochClock::new(), 20, 2).unwrap();
+        cap2.map(
+            GpuVAddr::new(0x1000),
+            GuestPAddr::new(0x10_0000),
+            ByteLen::new(PAGE),
+        )
+        .unwrap();
+        cap2.map(
+            GpuVAddr::new(0x3000),
+            GuestPAddr::new(0x10_2000),
+            ByteLen::new(PAGE),
+        )
+        .unwrap();
+        assert_eq!(cap2.mapping_count(), 2);
+        cap2.map(
+            GpuVAddr::new(0x2000),
+            GuestPAddr::new(0x10_1000),
+            ByteLen::new(PAGE),
+        )
+        .unwrap();
+        assert_eq!(cap2.mapping_count(), 1);
+    }
+
+    #[test]
+    fn map_coalesces_split_remnants_when_contiguous_and_preserves_split_when_not() {
+        let mut cap1 =
+            GmmuAddressSpace::with_config(test_handle(3), MappingEpochClock::new(), 20, 1).unwrap();
+        cap1.map(
+            GpuVAddr::new(0x1000),
+            GuestPAddr::new(0x10_0000),
+            ByteLen::new(3 * PAGE),
+        )
+        .unwrap();
+
+        // Contiguous middle, tail, and head overwrites coalesce with plan_cut remnants.
+        cap1.map(
+            GpuVAddr::new(0x2000),
+            GuestPAddr::new(0x10_1000),
+            ByteLen::new(PAGE),
+        )
+        .unwrap();
+        assert_eq!(cap1.mapping_count(), 1);
+
+        cap1.map(
+            GpuVAddr::new(0x3000),
+            GuestPAddr::new(0x10_2000),
+            ByteLen::new(PAGE),
+        )
+        .unwrap();
+        assert_eq!(cap1.mapping_count(), 1);
+
+        cap1.map(
+            GpuVAddr::new(0x1000),
+            GuestPAddr::new(0x10_0000),
+            ByteLen::new(PAGE),
+        )
+        .unwrap();
+        assert_eq!(cap1.mapping_count(), 1);
+
+        assert_eq!(
+            cap1.map(
+                GpuVAddr::new(0x3000),
+                GuestPAddr::new(0x50_0000),
+                ByteLen::new(PAGE),
+            )
+            .unwrap_err(),
+            AddressSpaceError::CapacityExceeded { limit: 1 }
+        );
+        assert_eq!(
+            cap1.map(
+                GpuVAddr::new(0x1000),
+                GuestPAddr::new(0x50_0000),
+                ByteLen::new(PAGE),
+            )
+            .unwrap_err(),
+            AddressSpaceError::CapacityExceeded { limit: 1 }
+        );
+
+        let mut cap3 =
+            GmmuAddressSpace::with_config(test_handle(4), MappingEpochClock::new(), 20, 3).unwrap();
+        cap3.map(
+            GpuVAddr::new(0x1000),
+            GuestPAddr::new(0x10_0000),
+            ByteLen::new(3 * PAGE),
+        )
+        .unwrap();
+        cap3.map(
+            GpuVAddr::new(0x2000),
+            GuestPAddr::new(0x70_0000),
+            ByteLen::new(PAGE),
+        )
+        .unwrap();
+        assert_eq!(cap3.mapping_count(), 3);
     }
 }

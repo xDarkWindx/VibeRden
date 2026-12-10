@@ -7,6 +7,16 @@ name = "viberden-build-info"
 version = "0.1.0"
 
 [[package]]
+name = "viberden-control"
+version = "0.1.0"
+dependencies = [
+ "viberden-build-info",
+ "viberden-policy",
+ "viberden-session",
+ "viberden-types",
+]
+
+[[package]]
 name = "viberden-policy"
 version = "0.1.0"
 

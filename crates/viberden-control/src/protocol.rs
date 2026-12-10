@@ -1,0 +1,848 @@
+//! Bounded control-plane protocol, closed error enum, and status projection (`docs/architecture.md` §11.1).
+//!
+//! Enforces `docs/architecture.md` §11.1:
+//! - Explicit bounds on wire line size, concurrent clients, queued commands, and `read_mem` length.
+//! - Overflowing any bound returns a variant of the closed [`ControlError`] enum (never an
+//!   unbounded queue or silent drop).
+//! - Guest RAM inspection (`read_mem`) distinguishes CPU VA ([`GuestVAddr`]) from GPU VA
+//!   ([`GpuVAddr`]) and is disabled by default unless explicitly enabled on the session.
+
+use std::collections::VecDeque;
+use std::fmt;
+
+use viberden_policy::PolicyProblem;
+use viberden_session::{
+    GuestHealth, Session, SessionExitMarker, SessionId, SessionState, TelemetrySnapshot,
+};
+use viberden_types::{ByteLen, GpuVAddr, GuestVAddr, Platform, TitleId};
+
+use crate::input::InputCommand;
+use crate::profile::{ProfileParseError, TitleProfile};
+use crate::source::TitleSource;
+use crate::surface::{Extent2D, PresentTargetSpec};
+
+/// Declared hard bounds enforced by the local control server / [`ControlQueue`] (§11.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ControlLimits {
+    /// Maximum encoded request line size in bytes (default: 64 KiB).
+    pub max_line_bytes: usize,
+    /// Maximum concurrent local IPC clients (default: 4).
+    pub max_clients: usize,
+    /// Maximum queued commands waiting for a frame boundary (default: 64).
+    pub max_pending_requests: usize,
+    /// Maximum bytes allowed in a single `read_mem` request (default: 64 KiB).
+    pub max_read_mem_bytes: u64,
+    /// Maximum lines returned by a single `log_tail` request (default: 1,000).
+    pub max_log_tail_lines: usize,
+}
+
+impl Default for ControlLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl ControlLimits {
+    /// Standard control-plane safety bounds (`docs/architecture.md` §11.1).
+    pub const DEFAULT: Self = Self {
+        max_line_bytes: 65_536,
+        max_clients: 4,
+        max_pending_requests: 64,
+        max_read_mem_bytes: 65_536,
+        max_log_tail_lines: 1_000,
+    };
+}
+
+/// Closed error enum returned by [`ControlQueue`] and control handlers (§11.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlError {
+    /// Encoded wire request exceeded `ControlLimits::max_line_bytes`.
+    LineTooLong {
+        /// Actual wire length in bytes.
+        actual: usize,
+        /// Configured limit in bytes.
+        limit: usize,
+    },
+    /// Active client count reached `ControlLimits::max_clients`.
+    TooManyClients {
+        /// Configured client limit.
+        limit: usize,
+    },
+    /// Pending request queue reached `ControlLimits::max_pending_requests`.
+    QueueFull {
+        /// Configured queue limit.
+        limit: usize,
+    },
+    /// Request parameters failed boundary validation.
+    InvalidRequest(String),
+    /// Unknown JSON-RPC / CLI command name.
+    UnknownCommand(String),
+    /// `read_mem` attempted while guest memory inspection is disabled on the session (§11.1).
+    MemoryInspectionDisabled,
+    /// `read_mem` requested more bytes than `ControlLimits::max_read_mem_bytes`.
+    ReadMemTooLarge {
+        /// Requested read length in bytes.
+        requested: u64,
+        /// Configured cap in bytes.
+        limit: u64,
+    },
+    /// Command is invalid in the session's current lifecycle state.
+    InvalidSessionState {
+        /// Session state observed.
+        current: SessionState,
+        /// Action attempted.
+        action: &'static str,
+    },
+    /// Quiescent policy update rejected by `viberden-policy`.
+    PolicyRejected(PolicyProblem),
+    /// Title profile failed to parse.
+    ProfileError(ProfileParseError),
+    /// Surface command is defined by the contract but not yet backed by a running subsystem.
+    NotImplemented(&'static str),
+}
+
+impl fmt::Display for ControlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LineTooLong { actual, limit } => {
+                write!(f, "control line length {actual} exceeds limit {limit}")
+            }
+            Self::TooManyClients { limit } => {
+                write!(f, "control client limit ({limit}) reached")
+            }
+            Self::QueueFull { limit } => {
+                write!(f, "control request queue full (limit {limit})")
+            }
+            Self::InvalidRequest(msg) => write!(f, "invalid control request: {msg}"),
+            Self::UnknownCommand(cmd) => write!(f, "unknown control command `{cmd}`"),
+            Self::MemoryInspectionDisabled => {
+                f.write_str("guest memory inspection (`read_mem`) is disabled on this session")
+            }
+            Self::ReadMemTooLarge { requested, limit } => {
+                write!(
+                    f,
+                    "read_mem length {requested} exceeds maximum limit {limit}"
+                )
+            }
+            Self::InvalidSessionState { current, action } => {
+                write!(f, "cannot `{action}` while session state is {current}")
+            }
+            Self::PolicyRejected(problem) => write!(f, "{problem}"),
+            Self::ProfileError(err) => write!(f, "{err}"),
+            Self::NotImplemented(feature) => {
+                write!(f, "control command `{feature}` is not implemented yet")
+            }
+        }
+    }
+}
+
+/// Address space selector for `read_mem` (`docs/architecture.md` §11.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReadMemSpace {
+    /// Guest CPU virtual address (`GuestVAddr`).
+    GuestVirtual(GuestVAddr),
+    /// Guest GPU virtual address (`GpuVAddr`).
+    GpuVirtual(GpuVAddr),
+}
+
+/// Target identifier for `dump_shader` (`docs/architecture.md` §11.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShaderDumpTarget {
+    /// 64-bit native shader hash.
+    Hash(u64),
+    /// Guest GPU virtual address of the shader program.
+    GpuVa(GpuVAddr),
+}
+
+/// Payload for [`ControlRequest::LoadTitle`] (boxed on the enum to keep variant size compact).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadTitleRequest {
+    /// Opaque content source (`Path`, `FileDescriptor`, or `VirtualId`).
+    pub source: TitleSource,
+    /// Title / program identifier.
+    pub title_id: TitleId,
+    /// Human-readable title name.
+    pub title_name: String,
+    /// Target console platform (`Switch1` or `Switch2`).
+    pub platform: Platform,
+    /// Optional parsed user-editable per-title profile.
+    pub profile: Option<TitleProfile>,
+}
+
+/// Complete toolkit-agnostic control-plane command surface (`docs/architecture.md` §11.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlRequest {
+    /// Load a new title (constructs a fresh zeroed `Session`).
+    LoadTitle(Box<LoadTitleRequest>),
+    /// Transition `Idle -> Running`.
+    Start,
+    /// User-requested pause.
+    Pause,
+    /// User-requested resume.
+    Resume,
+    /// Orderly 3-phase shutdown with explicit exit marker (`quit_requested`).
+    Stop {
+        /// `true` for user/automation quit; `false` for normal stop.
+        quit_requested: bool,
+    },
+    /// Stop current session and reload cleanly from scratch.
+    Reset,
+    /// Attach or reparent presentation surface (`NativeWindowHandle` or headless).
+    AttachSurface(PresentTargetSpec),
+    /// Resize the active presentation surface.
+    ResizeSurface(Extent2D),
+    /// Detach the active presentation surface (triggers `detached_surface` policy).
+    DetachSurface,
+    /// Send a validated input hold command to `hid`.
+    SendInput(InputCommand),
+    /// Query compact session status (`status()`).
+    Status,
+    /// Query full immutable [`TelemetrySnapshot`].
+    TelemetrySnapshot,
+    /// Query formatted `[Policy] effective:` block.
+    EffectivePolicies,
+    /// Query deduplicated missing/stubbed service and shader opcode gap report (`gaps()`, §11.1, §14).
+    Gaps,
+    /// Query the most recent `max_lines` log entries (`log_tail()`, §11.1).
+    LogTail {
+        /// Number of recent log lines requested (`1..=ControlLimits::max_log_tail_lines`).
+        max_lines: usize,
+    },
+    /// Capture the current presented frame (`screenshot()`, §11.1).
+    Screenshot,
+    /// Update a `Quiescent`-boundary policy at a frame/pause boundary.
+    SetQuiescentPolicy {
+        /// Canonical policy name (`snake_case`).
+        policy: String,
+        /// Target mode token.
+        mode: String,
+    },
+    /// Read guest CPU or GPU virtual memory (requires `memory_inspection_enabled`).
+    ReadMem {
+        /// CPU VA or GPU VA start address.
+        space: ReadMemSpace,
+        /// Number of bytes to read (`1..=ControlLimits::max_read_mem_bytes`).
+        len: ByteLen,
+    },
+    /// Dump a translated/rejected shader package (`.vrshader`) by hash or GPU VA.
+    DumpShader(ShaderDumpTarget),
+    /// Trigger an automated `RenderDoc` capture (`capture_rdc()`).
+    CaptureRdc,
+    /// Live shader rejection A/B list (`reject_shaders()`).
+    RejectShaders {
+        /// Full 64-bit shader hashes to reject or restore.
+        hashes: Vec<u64>,
+        /// `true` to reject listed hashes; `false` to restore them.
+        reject: bool,
+    },
+    /// Begin recording a `.vrtrace` capture.
+    TraceStart {
+        /// Output label/path passed to the host trace sink.
+        output_label: String,
+    },
+    /// Stop active `.vrtrace` capture.
+    TraceStop,
+    /// Capture one frame's render targets (and optionally sampled inputs).
+    FrameDump {
+        /// `true` to also dump sampled textures for each pass.
+        include_sampled: bool,
+    },
+}
+
+/// Compact session status projection returned by `status()` (`docs/architecture.md` §11.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlStatus {
+    /// Compiled version tag including mandatory `-dirty` suffix when applicable.
+    pub build_version: String,
+    /// Session ID assigned by `Runtime`.
+    pub session_id: SessionId,
+    /// Active title ID.
+    pub title_id: TitleId,
+    /// Active title name.
+    pub title_name: String,
+    /// Target platform (`Switch1` or `Switch2`).
+    pub platform: Platform,
+    /// Current monotonic lifecycle state.
+    pub state: SessionState,
+    /// Orderly exit marker (`absent` while running).
+    pub exit_marker: SessionExitMarker,
+    /// `true` when paused (user or detached surface).
+    pub paused: bool,
+    /// Effective guest RAM size in GiB.
+    pub effective_memory_layout_gib: u8,
+    /// Compact non-default policy summary (empty when all defaults).
+    pub non_default_policies: String,
+    /// Whether this run satisfies all benchmark validity guards.
+    pub benchmark_valid: bool,
+    /// Real guest-rendered FPS × 1,000.
+    pub real_fps_milli: u32,
+    /// Displayed FPS × 1,000.
+    pub shown_fps_milli: u32,
+    /// Last frame interval in microseconds.
+    pub frame_time_us: u64,
+    /// Draws in last frame.
+    pub draws_last_frame: u64,
+    /// Cumulative audio underruns.
+    pub audio_underruns: u64,
+    /// Unique rejected shaders.
+    pub rejected_unique_shaders: u64,
+    /// Most recent notable/fatal session error message, if any.
+    pub last_error: Option<String>,
+    /// Always-on guest health counters.
+    pub health: GuestHealth,
+}
+
+impl ControlStatus {
+    /// Projects live [`Session`] metadata and a published [`TelemetrySnapshot`] into [`ControlStatus`].
+    #[must_use]
+    pub fn from_session(session: &Session, snapshot: &TelemetrySnapshot) -> Self {
+        Self {
+            build_version: session.build_info().version_tag(),
+            session_id: session.id(),
+            title_id: session.title_id(),
+            title_name: String::from(session.title_name()),
+            platform: session.platform(),
+            state: snapshot.state,
+            exit_marker: snapshot.exit_marker,
+            paused: snapshot.paused,
+            effective_memory_layout_gib: session.effective_memory_layout_gib(),
+            non_default_policies: session.policies().format_non_default_summary(),
+            benchmark_valid: snapshot.benchmark_valid,
+            real_fps_milli: snapshot.real_fps_milli,
+            shown_fps_milli: snapshot.shown_fps_milli,
+            frame_time_us: snapshot.frame_time_us,
+            draws_last_frame: snapshot.draws_last_frame,
+            audio_underruns: snapshot.audio_underruns,
+            rejected_unique_shaders: snapshot.rejected_unique_shaders,
+            last_error: snapshot.last_error.clone(),
+            health: snapshot.health,
+        }
+    }
+}
+
+/// Closed response envelope returned by the control surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlResponse {
+    /// Command completed synchronously with no payload.
+    Ok,
+    /// Compact status payload.
+    Status(Box<ControlStatus>),
+    /// Full immutable telemetry snapshot.
+    Telemetry(Box<TelemetrySnapshot>),
+    /// Formatted `[Policy] effective:` block.
+    EffectivePolicies(String),
+    /// Deduplicated gap report (`gaps()`).
+    Gaps(String),
+    /// Recent log lines (`log_tail()`).
+    LogTail(Vec<String>),
+    /// Raw byte payload (`read_mem()` or encoded `screenshot()`).
+    Bytes(Vec<u8>),
+    /// Command accepted and queued for application at the next frame boundary.
+    Queued,
+    /// Command rejected with an explicit closed error.
+    Error(ControlError),
+}
+
+/// Bounded FIFO control queue enforcing [`ControlLimits`] and boundary validation (§11.1).
+#[derive(Debug)]
+pub struct ControlQueue {
+    limits: ControlLimits,
+    active_clients: usize,
+    pending: VecDeque<ControlRequest>,
+    high_water_pending: usize,
+    rejected_count: u64,
+}
+
+impl Default for ControlQueue {
+    fn default() -> Self {
+        Self::new(ControlLimits::DEFAULT)
+    }
+}
+
+impl ControlQueue {
+    /// Creates an empty [`ControlQueue`] enforcing `limits`.
+    #[must_use]
+    pub const fn new(limits: ControlLimits) -> Self {
+        Self {
+            limits,
+            active_clients: 0,
+            pending: VecDeque::new(),
+            high_water_pending: 0,
+            rejected_count: 0,
+        }
+    }
+
+    /// Returns the configured limits.
+    #[must_use]
+    pub const fn limits(&self) -> ControlLimits {
+        self.limits
+    }
+
+    /// Number of currently connected local control clients.
+    #[must_use]
+    pub const fn active_clients(&self) -> usize {
+        self.active_clients
+    }
+
+    /// Number of commands currently queued for the next frame boundary.
+    #[must_use]
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// High-water mark of simultaneously queued commands (session gauge, §2).
+    #[must_use]
+    pub const fn high_water_pending(&self) -> usize {
+        self.high_water_pending
+    }
+
+    /// Total requests/clients/lines rejected by boundary guards.
+    #[must_use]
+    pub const fn rejected_count(&self) -> u64 {
+        self.rejected_count
+    }
+
+    /// Registers one local client connection, enforcing `max_clients`.
+    pub fn register_client(&mut self) -> Result<(), ControlError> {
+        if self.active_clients >= self.limits.max_clients {
+            self.rejected_count = self.rejected_count.saturating_add(1);
+            return Err(ControlError::TooManyClients {
+                limit: self.limits.max_clients,
+            });
+        }
+        self.active_clients += 1;
+        Ok(())
+    }
+
+    /// Releases one client slot (saturating at 0).
+    pub const fn unregister_client(&mut self) {
+        self.active_clients = self.active_clients.saturating_sub(1);
+    }
+
+    /// Validates an incoming wire line length before parsing JSON/text (§11.1).
+    pub fn check_wire_line_len(&mut self, actual: usize) -> Result<(), ControlError> {
+        if actual > self.limits.max_line_bytes {
+            self.rejected_count = self.rejected_count.saturating_add(1);
+            return Err(ControlError::LineTooLong {
+                actual,
+                limit: self.limits.max_line_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates and enqueues a [`ControlRequest`] for application at the next frame boundary.
+    pub fn enqueue(
+        &mut self,
+        request: ControlRequest,
+        memory_inspection_enabled: bool,
+    ) -> Result<(), ControlError> {
+        if self.pending.len() >= self.limits.max_pending_requests {
+            self.rejected_count = self.rejected_count.saturating_add(1);
+            return Err(ControlError::QueueFull {
+                limit: self.limits.max_pending_requests,
+            });
+        }
+
+        if let Err(err) = self.validate_request(&request, memory_inspection_enabled) {
+            self.rejected_count = self.rejected_count.saturating_add(1);
+            return Err(err);
+        }
+
+        self.pending.push_back(request);
+        self.high_water_pending = self.high_water_pending.max(self.pending.len());
+        Ok(())
+    }
+
+    /// Pops the oldest pending request in FIFO order for owner-thread consumption.
+    pub fn pop_next(&mut self) -> Option<ControlRequest> {
+        self.pending.pop_front()
+    }
+
+    fn validate_request(
+        &self,
+        request: &ControlRequest,
+        memory_inspection_enabled: bool,
+    ) -> Result<(), ControlError> {
+        match request {
+            ControlRequest::SendInput(cmd) => cmd
+                .validate()
+                .map_err(|err| ControlError::InvalidRequest(err.to_string())),
+            ControlRequest::AttachSurface(spec) => spec
+                .validate()
+                .map_err(|err| ControlError::InvalidRequest(err.to_string())),
+            ControlRequest::ResizeSurface(extent) => {
+                if !extent.is_valid() {
+                    return Err(ControlError::InvalidRequest(String::from(
+                        "resize_surface width and height must both be non-zero",
+                    )));
+                }
+                Ok(())
+            }
+            ControlRequest::LogTail { max_lines } => {
+                if *max_lines == 0 || *max_lines > self.limits.max_log_tail_lines {
+                    return Err(ControlError::InvalidRequest(format!(
+                        "log_tail max_lines {max_lines} out of range (1..={})",
+                        self.limits.max_log_tail_lines
+                    )));
+                }
+                Ok(())
+            }
+            ControlRequest::SetQuiescentPolicy { policy, mode } => {
+                if policy.trim().is_empty() || mode.trim().is_empty() {
+                    return Err(ControlError::InvalidRequest(String::from(
+                        "set_quiescent_policy requires non-empty policy and mode",
+                    )));
+                }
+                Ok(())
+            }
+            ControlRequest::ReadMem { len, .. } => {
+                if !memory_inspection_enabled {
+                    return Err(ControlError::MemoryInspectionDisabled);
+                }
+                let bytes = len.get();
+                if bytes == 0 {
+                    return Err(ControlError::InvalidRequest(String::from(
+                        "read_mem length must be non-zero",
+                    )));
+                }
+                if bytes > self.limits.max_read_mem_bytes {
+                    return Err(ControlError::ReadMemTooLarge {
+                        requested: bytes,
+                        limit: self.limits.max_read_mem_bytes,
+                    });
+                }
+                Ok(())
+            }
+            ControlRequest::RejectShaders { hashes, .. } => {
+                if hashes.is_empty() {
+                    return Err(ControlError::InvalidRequest(String::from(
+                        "reject_shaders requires at least one 64-bit shader hash",
+                    )));
+                }
+                Ok(())
+            }
+            ControlRequest::TraceStart { output_label } => {
+                if output_label.trim().is_empty() {
+                    return Err(ControlError::InvalidRequest(String::from(
+                        "trace_start requires a non-empty output_label",
+                    )));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_build_info::BuildIdentity;
+    use viberden_policy::{PolicyProblem, ProblemSeverity};
+    use viberden_session::{
+        FrameLedger, FrameTelemetryInput, IntrusiveTools, Runtime, SessionConfig,
+        SessionExitMarker, SessionState,
+    };
+    use viberden_types::{ByteLen, GpuVAddr, GuestVAddr, Platform, TitleId};
+
+    use super::{
+        ControlError, ControlLimits, ControlQueue, ControlRequest, ControlResponse, ControlStatus,
+        LoadTitleRequest, ReadMemSpace, ShaderDumpTarget,
+    };
+    use crate::input::{ButtonMask, InputCommand, InputDuration};
+    use crate::profile::ProfileParseError;
+    use crate::source::TitleSource;
+    use crate::surface::{Extent2D, NativeWindowHandle, PresentTargetSpec};
+
+    const CLEAN_RELEASE_BUILD: BuildIdentity = BuildIdentity {
+        git_sha: "606a26919071",
+        git_dirty: false,
+        profile: "release",
+        opt_level: "3",
+        debug_assertions: false,
+        target: "x86_64-pc-windows-msvc",
+        target_features: "avx2,fma",
+        rustc_version: "rustc 1.100.0",
+        rustflags: "",
+    };
+
+    #[test]
+    fn control_queue_enforces_clients_wire_line_and_read_mem_guards() {
+        let limits = ControlLimits {
+            max_line_bytes: 128,
+            max_clients: 2,
+            max_pending_requests: 2,
+            max_read_mem_bytes: 4096,
+            max_log_tail_lines: 100,
+        };
+        let mut queue = ControlQueue::new(limits);
+        assert_eq!(queue.limits(), limits);
+        assert_eq!(queue.active_clients(), 0);
+        assert_eq!(queue.pending_len(), 0);
+        assert_eq!(queue.high_water_pending(), 0);
+        assert_eq!(queue.rejected_count(), 0);
+
+        // Client cap + unregister.
+        assert_eq!(queue.register_client(), Ok(()));
+        assert_eq!(queue.register_client(), Ok(()));
+        assert_eq!(
+            queue.register_client(),
+            Err(ControlError::TooManyClients { limit: 2 })
+        );
+        assert_eq!(queue.active_clients(), 2);
+        queue.unregister_client();
+        assert_eq!(queue.active_clients(), 1);
+
+        // Wire line length bound (exact limit accepted, +1 rejected).
+        assert_eq!(queue.check_wire_line_len(128), Ok(()));
+        assert_eq!(
+            queue.check_wire_line_len(129),
+            Err(ControlError::LineTooLong {
+                actual: 129,
+                limit: 128
+            })
+        );
+
+        // read_mem requires opt-in memory inspection, non-zero length, and <= max_read_mem_bytes.
+        let read_cpu = ControlRequest::ReadMem {
+            space: ReadMemSpace::GuestVirtual(GuestVAddr::new(0x8000_0000)),
+            len: ByteLen::new(64),
+        };
+        assert_eq!(
+            queue.enqueue(read_cpu.clone(), false),
+            Err(ControlError::MemoryInspectionDisabled)
+        );
+        assert_eq!(
+            queue.enqueue(
+                ControlRequest::ReadMem {
+                    space: ReadMemSpace::GpuVirtual(GpuVAddr::new(0x10_0000)),
+                    len: ByteLen::new(0),
+                },
+                true,
+            ),
+            Err(ControlError::InvalidRequest(String::from(
+                "read_mem length must be non-zero"
+            )))
+        );
+        assert_eq!(
+            queue.enqueue(
+                ControlRequest::ReadMem {
+                    space: ReadMemSpace::GpuVirtual(GpuVAddr::new(0x10_0000)),
+                    len: ByteLen::new(4097),
+                },
+                true,
+            ),
+            Err(ControlError::ReadMemTooLarge {
+                requested: 4097,
+                limit: 4096
+            })
+        );
+
+        // Valid requests enqueue in FIFO order up to cap, then QueueFull rejects.
+        assert_eq!(queue.enqueue(read_cpu.clone(), true), Ok(()));
+        assert_eq!(
+            queue.enqueue(
+                ControlRequest::ReadMem {
+                    space: ReadMemSpace::GpuVirtual(GpuVAddr::new(0x20_0000)),
+                    len: ByteLen::new(4096),
+                },
+                true,
+            ),
+            Ok(())
+        );
+        assert_eq!(queue.pending_len(), 2);
+        assert_eq!(queue.high_water_pending(), 2);
+        assert_eq!(
+            queue.enqueue(ControlRequest::Status, true),
+            Err(ControlError::QueueFull { limit: 2 })
+        );
+        assert_eq!(queue.rejected_count(), 6);
+
+        assert_eq!(queue.pop_next(), Some(read_cpu));
+        assert_eq!(queue.pending_len(), 1);
+        assert!(queue.pop_next().is_some());
+        assert_eq!(queue.pop_next(), None);
+        assert_eq!(queue.high_water_pending(), 2);
+    }
+
+    #[test]
+    fn control_queue_rejects_invalid_payloads_before_queuing() {
+        let mut queue = ControlQueue::default();
+        assert_eq!(queue.limits(), ControlLimits::DEFAULT);
+        assert_eq!(ControlLimits::DEFAULT.max_line_bytes, 65_536);
+        assert_eq!(ControlLimits::DEFAULT.max_read_mem_bytes, 65_536);
+        assert_eq!(ControlLimits::DEFAULT.max_log_tail_lines, 1_000);
+
+        let invalid = [
+            ControlRequest::SendInput(InputCommand {
+                player: 0,
+                buttons: ButtonMask::A,
+                left_stick: None,
+                right_stick: None,
+                hold: InputDuration::Frames(0),
+            }),
+            ControlRequest::AttachSurface(PresentTargetSpec::WindowSurface {
+                handle: NativeWindowHandle::Win32 {
+                    hwnd: 0,
+                    hinstance: 0,
+                },
+                extent: Extent2D::new(1280, 720),
+            }),
+            ControlRequest::ResizeSurface(Extent2D::new(0, 720)),
+            ControlRequest::LogTail { max_lines: 0 },
+            ControlRequest::LogTail { max_lines: 1_001 },
+            ControlRequest::SetQuiescentPolicy {
+                policy: String::from(" "),
+                mode: String::from("exact"),
+            },
+            ControlRequest::SetQuiescentPolicy {
+                policy: String::from("present_filter"),
+                mode: String::new(),
+            },
+            ControlRequest::RejectShaders {
+                hashes: vec![],
+                reject: true,
+            },
+            ControlRequest::TraceStart {
+                output_label: String::from("   "),
+            },
+        ];
+        for req in invalid {
+            assert!(queue.enqueue(req, true).is_err());
+        }
+        assert_eq!(queue.pending_len(), 0);
+        assert_eq!(queue.rejected_count(), 9);
+
+        let valid = [
+            ControlRequest::LoadTitle(Box::new(LoadTitleRequest {
+                source: TitleSource::VirtualId(String::from("pokopia")),
+                title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+                title_name: String::from("Pokopia"),
+                platform: Platform::Switch2,
+                profile: None,
+            })),
+            ControlRequest::Gaps,
+            ControlRequest::LogTail { max_lines: 1_000 },
+            ControlRequest::Screenshot,
+            ControlRequest::SetQuiescentPolicy {
+                policy: String::from("present_filter"),
+                mode: String::from("fsr1"),
+            },
+            ControlRequest::DumpShader(ShaderDumpTarget::Hash(0xDEAD_BEEF)),
+            ControlRequest::RejectShaders {
+                hashes: vec![1],
+                reject: true,
+            },
+            ControlRequest::TraceStart {
+                output_label: String::from("run1.vrtrace"),
+            },
+            ControlRequest::ResizeSurface(Extent2D::new(1280, 720)),
+        ];
+        for req in valid {
+            assert_eq!(queue.enqueue(req, false), Ok(()));
+        }
+        assert_eq!(queue.pending_len(), 9);
+    }
+
+    #[test]
+    fn control_status_projects_session_state_and_telemetry() {
+        let mut rt = Runtime::new(
+            &CLEAN_RELEASE_BUILD,
+            Some(String::from("present_filter=fsr1")),
+        );
+        let mut session = rt.open_session(SessionConfig {
+            title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+            title_name: String::from("Pokopia"),
+            platform: Platform::Switch2,
+            title_profile: vec![],
+            has_user_profile: false,
+            intrusive_tools: IntrusiveTools::none(),
+        });
+        assert!(session.lifecycle().begin());
+        session.record_error("shader decode failed");
+        let snap = session.publish_telemetry(FrameTelemetryInput {
+            real_fps_milli: 60_000,
+            shown_fps_milli: 60_000,
+            frame_time_us: 16_667,
+            draws_last_frame: 1_500,
+            audio_underruns: 2,
+            rejected_unique_shaders: 3,
+            frame_ledger: FrameLedger::default(),
+        });
+
+        let status = ControlStatus::from_session(&session, &snap);
+        assert_eq!(status.build_version, "606a26919071");
+        assert_eq!(status.session_id.get(), 1);
+        assert_eq!(status.title_id, TitleId::new(0x0400_A3A0_1EE4_C000));
+        assert_eq!(status.title_name, "Pokopia");
+        assert_eq!(status.platform, Platform::Switch2);
+        assert_eq!(status.state, SessionState::Running);
+        assert_eq!(status.exit_marker, SessionExitMarker::Absent);
+        assert!(!status.paused);
+        assert_eq!(status.effective_memory_layout_gib, 12);
+        assert_eq!(status.non_default_policies, "present_filter=fsr1");
+        assert!(status.benchmark_valid);
+        assert_eq!(status.frame_time_us, 16_667);
+        assert_eq!(status.draws_last_frame, 1_500);
+        assert_eq!(status.audio_underruns, 2);
+        assert_eq!(status.rejected_unique_shaders, 3);
+        assert_eq!(status.last_error.as_deref(), Some("shader decode failed"));
+
+        let resp = ControlResponse::Status(Box::new(status));
+        assert!(matches!(resp, ControlResponse::Status(_)));
+    }
+
+    #[test]
+    fn control_error_display_covers_all_variants() {
+        let cases = [
+            (
+                ControlError::LineTooLong {
+                    actual: 200,
+                    limit: 128,
+                },
+                "200",
+            ),
+            (ControlError::TooManyClients { limit: 4 }, "4"),
+            (ControlError::QueueFull { limit: 64 }, "64"),
+            (ControlError::InvalidRequest(String::from("bad")), "bad"),
+            (ControlError::UnknownCommand(String::from("foo")), "foo"),
+            (ControlError::MemoryInspectionDisabled, "disabled"),
+            (
+                ControlError::ReadMemTooLarge {
+                    requested: 90_000,
+                    limit: 65_536,
+                },
+                "90000",
+            ),
+            (
+                ControlError::InvalidSessionState {
+                    current: SessionState::Stopped,
+                    action: "pause",
+                },
+                "pause",
+            ),
+            (
+                ControlError::PolicyRejected(PolicyProblem {
+                    severity: ProblemSeverity::Error,
+                    policy: String::from("frame_gen"),
+                    message: String::from("bad mode"),
+                }),
+                "frame_gen",
+            ),
+            (
+                ControlError::ProfileError(ProfileParseError {
+                    line: 2,
+                    message: String::from("bad"),
+                }),
+                "line 2",
+            ),
+            (ControlError::NotImplemented("capture_rdc"), "capture_rdc"),
+        ];
+        for (err, expected) in cases {
+            assert!(
+                err.to_string().contains(expected),
+                "display '{err}' missing '{expected}'"
+            );
+        }
+    }
+}

@@ -17,6 +17,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "viberden-memory-model"
+version = "0.1.0"
+dependencies = [
+ "viberden-policy",
+ "viberden-types",
+]
+
+[[package]]
 name = "viberden-policy"
 version = "0.1.0"
 

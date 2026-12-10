@@ -427,7 +427,19 @@ pub const fn decide_buffer_action(input: BufferCoherenceInput) -> BufferDecision
         VisibilityState::DeviceDirty
         | VisibilityState::ReadbackInFlight(_)
         | VisibilityState::HostStaged => {
-            if input.operation_writes_buffer {
+            if input.guest_content_epoch.get() > input.device_content_epoch.get() {
+                if input.operation_writes_buffer {
+                    BufferDecision {
+                        action: BufferAction::UploadAndMarkProducer,
+                        reason: DecisionReason::GuestContentNewer,
+                    }
+                } else {
+                    BufferDecision {
+                        action: BufferAction::UploadFromGuest,
+                        reason: DecisionReason::GuestContentNewer,
+                    }
+                }
+            } else if input.operation_writes_buffer {
                 BufferDecision {
                     action: BufferAction::ReuseAndMarkProducer,
                     reason: DecisionReason::GpuWritePromotesProducer,
@@ -830,6 +842,32 @@ mod tests {
             BufferDecision {
                 action: BufferAction::ReuseAndMarkProducer,
                 reason: DecisionReason::GpuWritePromotesProducer,
+            }
+        );
+        assert_eq!(
+            decide_buffer_action(BufferCoherenceInput {
+                visibility: VisibilityState::DeviceDirty,
+                guest_content_epoch: ContentEpoch::new(6),
+                bytes_equal_last_upload: true,
+                operation_writes_buffer: false,
+                ..base
+            }),
+            BufferDecision {
+                action: BufferAction::UploadFromGuest,
+                reason: DecisionReason::GuestContentNewer,
+            }
+        );
+        assert_eq!(
+            decide_buffer_action(BufferCoherenceInput {
+                visibility: VisibilityState::HostStaged,
+                guest_content_epoch: ContentEpoch::new(6),
+                bytes_equal_last_upload: true,
+                operation_writes_buffer: true,
+                ..base
+            }),
+            BufferDecision {
+                action: BufferAction::UploadAndMarkProducer,
+                reason: DecisionReason::GuestContentNewer,
             }
         );
     }

@@ -887,7 +887,6 @@ impl PageLedger {
         paddr: GuestPAddr,
         len: ByteLen,
         domain: ResourceDomain,
-        _frame_id: Option<FrameId>,
     ) -> Result<ProtectionBatch, PageLedgerError> {
         let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
         for idx in start_page.get()..end_page.get() {
@@ -1558,7 +1557,6 @@ mod tests {
                 GuestPAddr::new(0),
                 ByteLen::new(3 * host_page_bytes),
                 ResourceDomain::Buffer,
-                None,
             )
             .unwrap();
         assert_eq!(
@@ -1575,7 +1573,6 @@ mod tests {
                 GuestPAddr::new(0),
                 ByteLen::new(3 * host_page_bytes),
                 ResourceDomain::Image,
-                None,
             )
             .unwrap();
         assert!(batch_noop.is_empty());
@@ -1606,7 +1603,7 @@ mod tests {
 
         let tail_paddr = GuestPAddr::new((pages_per_host * 4) * PAGE);
         let tail_arm = ledger
-            .arm_write_watch(tail_paddr, ByteLen::new(PAGE), ResourceDomain::Buffer, None)
+            .arm_write_watch(tail_paddr, ByteLen::new(PAGE), ResourceDomain::Buffer)
             .unwrap();
         assert_eq!(
             tail_arm.transitions(),
@@ -1632,7 +1629,6 @@ mod tests {
                 GuestPAddr::new(0),
                 ByteLen::new(PAGE),
                 ResourceDomain::Buffer,
-                None,
             )
             .unwrap();
         assert_eq!(b0.transitions().len(), 1);
@@ -1641,7 +1637,6 @@ mod tests {
                 GuestPAddr::new(PAGE),
                 ByteLen::new(PAGE),
                 ResourceDomain::Buffer,
-                None,
             )
             .unwrap();
         assert!(b1.is_empty());
@@ -1691,7 +1686,6 @@ mod tests {
                 GuestPAddr::new(0),
                 ByteLen::new(PAGE),
                 ResourceDomain::Buffer,
-                None,
             )
             .unwrap();
         let (_tokens, prod_batch) = ledger
@@ -1860,7 +1854,6 @@ mod tests {
                 GuestPAddr::new(0),
                 ByteLen::new(PAGE),
                 ResourceDomain::Buffer,
-                None,
             )
             .unwrap();
         let buf_write = ledger
@@ -1886,7 +1879,6 @@ mod tests {
                 GuestPAddr::new(2 * PAGE),
                 ByteLen::new(PAGE),
                 ResourceDomain::Image,
-                None,
             )
             .unwrap();
         let img_write = ledger
@@ -2050,7 +2042,6 @@ mod tests {
                 GuestPAddr::new(PAGE),
                 ByteLen::new(PAGE),
                 ResourceDomain::Buffer,
-                None,
             )
             .unwrap();
         let (buf_tokens, _) = ledger
@@ -2204,7 +2195,6 @@ mod tests {
                     GuestPAddr::new(0),
                     ByteLen::new(PAGE),
                     ResourceDomain::Buffer,
-                    Some(FrameId::new(frame)),
                 )
                 .unwrap();
             exact_ledger
@@ -2234,7 +2224,6 @@ mod tests {
                     GuestPAddr::new(0),
                     ByteLen::new(PAGE),
                     ResourceDomain::Buffer,
-                    None,
                 )
                 .unwrap();
             ledger
@@ -2258,7 +2247,6 @@ mod tests {
                     GuestPAddr::new(0),
                     ByteLen::new(PAGE),
                     ResourceDomain::Buffer,
-                    None,
                 )
                 .unwrap()
                 .is_empty()
@@ -2300,7 +2288,6 @@ mod tests {
                 GuestPAddr::new(0),
                 ByteLen::new(PAGE),
                 ResourceDomain::Buffer,
-                None,
             )
             .unwrap();
         ledger
@@ -2438,7 +2425,6 @@ mod tests {
                     GuestPAddr::new(2 * PAGE),
                     ByteLen::new(PAGE),
                     ResourceDomain::Image,
-                    None,
                 )
                 .unwrap_err(),
             PageLedgerError::RefCountOverflow {

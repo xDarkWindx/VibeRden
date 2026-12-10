@@ -161,6 +161,13 @@ pub enum ReadbackError {
         /// Actual guest RAM byte length.
         guest_ram_len: usize,
     },
+    /// A [`ProducerArmToken`] inside [`ReadbackTicket`] belonged to a different [`ProducerDomain`].
+    DomainMismatch {
+        /// Domain declared by the [`ReadbackTicket`].
+        expected: ProducerDomain,
+        /// Mismatched domain carried by a page token.
+        actual: ProducerDomain,
+    },
     /// Underlying [`PageLedger`] rejected a page lookup or update.
     Ledger(PageLedgerError),
 }
@@ -196,6 +203,10 @@ impl fmt::Display for ReadbackError {
                 f,
                 "readback guest range ({paddr} + {len}) exceeds guest RAM ({guest_ram_len} B)"
             ),
+            Self::DomainMismatch { expected, actual } => write!(
+                f,
+                "readback ticket domain mismatch: expected {expected:?}, got {actual:?}"
+            ),
             Self::Ledger(err) => write!(f, "readback ledger error: {err}"),
         }
     }
@@ -207,7 +218,8 @@ impl Error for ReadbackError {
             Self::Ledger(err) => Some(err),
             Self::RangeOverflow { .. }
             | Self::StagingOutOfBounds { .. }
-            | Self::GuestRamOutOfBounds { .. } => None,
+            | Self::GuestRamOutOfBounds { .. }
+            | Self::DomainMismatch { .. } => None,
         }
     }
 }
@@ -293,8 +305,9 @@ pub fn apply_landing_to_buffer(
     staging: &[u8],
     guest_ram: &mut [u8],
 ) -> Result<ByteLen, ReadbackError> {
+    let mut validated_bounds = Vec::with_capacity(plan.copies.len());
     for &copy in &plan.copies {
-        let _ = checked_slice_bounds(
+        let (src_start, src_end) = checked_slice_bounds(
             copy.staging_offset.get(),
             copy.len.get(),
             staging.len(),
@@ -305,7 +318,7 @@ pub fn apply_landing_to_buffer(
                 staging_len,
             },
         )?;
-        let _ = checked_slice_bounds(
+        let (dst_start, dst_end) = checked_slice_bounds(
             copy.paddr.get(),
             copy.len.get(),
             guest_ram.len(),
@@ -316,43 +329,14 @@ pub fn apply_landing_to_buffer(
                 guest_ram_len,
             },
         )?;
+        validated_bounds.push((src_start..src_end, dst_start..dst_end, copy.len.get()));
     }
 
     let mut copied_total = 0_u64;
-    for &copy in &plan.copies {
-        let Ok((src_start, src_end)) = checked_slice_bounds(
-            copy.staging_offset.get(),
-            copy.len.get(),
-            staging.len(),
-            |base, len| ReadbackError::RangeOverflow { base, len },
-            |staging_len| ReadbackError::StagingOutOfBounds {
-                offset: copy.staging_offset,
-                len: copy.len,
-                staging_len,
-            },
-        ) else {
-            continue;
-        };
-        let Ok((dst_start, dst_end)) = checked_slice_bounds(
-            copy.paddr.get(),
-            copy.len.get(),
-            guest_ram.len(),
-            |base, len| ReadbackError::RangeOverflow { base, len },
-            |guest_ram_len| ReadbackError::GuestRamOutOfBounds {
-                paddr: copy.paddr,
-                len: copy.len,
-                guest_ram_len,
-            },
-        ) else {
-            continue;
-        };
-
-        if let (Some(src), Some(dst)) = (
-            staging.get(src_start..src_end),
-            guest_ram.get_mut(dst_start..dst_end),
-        ) {
+    for (src_range, dst_range, byte_len) in validated_bounds {
+        if let (Some(src), Some(dst)) = (staging.get(src_range), guest_ram.get_mut(dst_range)) {
             dst.copy_from_slice(src);
-            copied_total = copied_total.saturating_add(copy.len.get());
+            copied_total = copied_total.saturating_add(byte_len);
         }
     }
 
@@ -367,6 +351,15 @@ pub fn complete_readback_landing(
     ledger: &mut PageLedger,
     frame_id: Option<FrameId>,
 ) -> Result<ReadbackLandingResult, ReadbackError> {
+    for &token in &ticket.page_tokens {
+        if token.domain != ticket.domain {
+            return Err(ReadbackError::DomainMismatch {
+                expected: ticket.domain,
+                actual: token.domain,
+            });
+        }
+    }
+
     let plan = plan_safe_landing(
         &ticket.ranges,
         ticket.domain,
@@ -1016,6 +1009,12 @@ mod tests {
         let ledger_err = ReadbackError::from(PageLedgerError::EmptyRange);
         assert!(ledger_err.source().is_some());
         assert_ne!(ledger_err.to_string(), "");
+        let domain_err = ReadbackError::DomainMismatch {
+            expected: ProducerDomain::BufferProducer,
+            actual: ProducerDomain::ImageProducer,
+        };
+        assert!(domain_err.source().is_none());
+        assert_ne!(domain_err.to_string(), "");
         assert_ne!(
             ReadbackError::StagingOutOfBounds {
                 offset: ByteLen::ZERO,
@@ -1034,5 +1033,49 @@ mod tests {
             .to_string(),
             ""
         );
+    }
+
+    #[test]
+    fn complete_readback_landing_rejects_mismatched_token_domain_atomically() {
+        let mut ledger = PageLedger::new(
+            2,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        let (img_tokens, _) = ledger
+            .mark_gpu_producer(
+                GuestPAddr::new(0),
+                ByteLen::new(PAGE),
+                ProducerDomain::ImageProducer,
+                WorkSeq::new(5),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+
+        let bad_ticket = ReadbackTicket {
+            domain: ProducerDomain::BufferProducer,
+            source_work_seq: WorkSeq::new(5),
+            fence_seq: GpuFenceSeq::new(1),
+            guest_content_epoch: ContentEpoch::ZERO,
+            page_tokens: img_tokens,
+            ranges: vec![ReadbackRange {
+                paddr: GuestPAddr::new(0),
+                len: ByteLen::new(PAGE),
+                staging_offset: ByteLen::ZERO,
+            }],
+        };
+
+        assert_eq!(
+            complete_readback_landing(&bad_ticket, &[], &mut ledger, None).unwrap_err(),
+            ReadbackError::DomainMismatch {
+                expected: ProducerDomain::BufferProducer,
+                actual: ProducerDomain::ImageProducer,
+            }
+        );
+        // Ledger must remain completely unmutated (ContentEpoch == 0, still Producer).
+        let snap = ledger.page_snapshot(PageIndex::ZERO).unwrap();
+        assert_eq!(snap.content_epoch, ContentEpoch::ZERO);
+        assert_eq!(snap.protection_state, PageProtectionState::Producer);
     }
 }

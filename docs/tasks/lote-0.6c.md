@@ -11,7 +11,7 @@ sub-lotes independentes, verdes, mutados e revisados separadamente na `dev`:
   `VkBackendError` completo (`lib.rs`) e `device_policy.rs` (`VulkanApiVersion`, `DriverId`,
   `DeviceType`, `DriverVersion`, `DeviceFeatureBits`, `DeviceFacts`, `DeviceCaps`, `DRIVER_QUIRKS`,
   `evaluate_device_policy` e `evaluate_device_policy_with_quirks`).
-- **`0.6c2`** (`≤ ~430` LOC só-código): `seams.rs` (`VkExtensionRequests`, `validate_swapchain_format`,
+- **`0.6c2`** (`≤ ~520` LOC só-código): `seams.rs` (`VkExtensionRequests`, `validate_swapchain_format`,
   `SwapchainHookState`) e `recorder.rs` (`RecorderState` dono único do `VkCommandBuffer` com
   `emitted_dynamic_extent`, `RecordedAction<'a>` sem cópia, `prepare_submit`/`finish_and_advance_fence`/`abort_recording`
   e guardas VUID completos).
@@ -32,7 +32,7 @@ Itens `pub` do `0.6c1`:
 - Raiz: `VkBackendError` (`Display` + `Error`, cobrindo `0.6c1`, `0.6c2` e `0.6d`: `MissingBaselineFeature`, `ValidationLayerUnavailable`, `ValidationError`, `VulkanApi`, `InvalidExtensionName`, `UnsupportedSwapchainFormat`, `SwapchainNotSuspended`, `SwapchainStateViolation`, `InvalidSwapchainExtent`, `RecorderStateViolation`, `UnsupportedPacket`, `FenceExhausted`, `UnknownResourceHandle`, `ReadbackError`)
 - `device_policy::{VENDOR_NVIDIA, VENDOR_AMD, VENDOR_INTEL, VENDOR_QUALCOMM, VENDOR_ARM, VENDOR_MESA, VulkanApiVersion, DriverId, DeviceType, DriverVersion, DeviceFeatureBits, DeviceFacts, DeviceCaps, QuirkMatch, QuirkEffect, DriverQuirkSpec, QuirkLogEntry, DevicePolicy, DRIVER_QUIRKS, decode_driver_version, evaluate_device_policy, evaluate_device_policy_with_quirks}`
 
-### Sub-lote `0.6c2` (`≤ ~430` LOC só-código de produção)
+### Sub-lote `0.6c2` (`≤ ~520` LOC só-código de produção)
 Arquivos:
 - `crates/viberden-gpu-vk/src/lib.rs` (expõe `pub mod seams;`, `pub mod recorder;` + re-exports)
 - `crates/viberden-gpu-vk/src/seams.rs` (`#![forbid(unsafe_code)]`)
@@ -202,4 +202,4 @@ dispositivos sintéticos e sem GPU física:
 - Testes obrigatórios:
   - `0.6c1`: `VulkanApiVersion` (`variant == 0` vs `variant != 0` rejeitado, `1.2` vs `1.3` vs `1.4`); `decode_driver_version` (NVIDIA `610.88.0.0`, Intel Windows, Mesa `25.2.8`, **Qualcomm Adreno `major = 512`**, AMDVLK `2.0.317`); `evaluate_device_policy` + `evaluate_device_policy_with_quirks` (NVIDIA pré-535 vs pós-535, llvmpipe + `DeviceType::Cpu`, AMDVLK `2.0.xxx` via tabela de teste, `ByVendorHardware` com `device_id`, 1 linha de log por quirk); rejeição de cada requisito baseline + `headless_surface` + `validation_layer_available`/`debug_utils`; `shader_cache_caps_bits()` reagindo apenas a `SHADER_CACHE_MASK` e invariante a bits só-runtime.
   - `0.6c2`: `VkExtensionRequests` (constantes baseline sem promoções core 1.2/1.3, dedup, rejeição de nome `> 255` B ou inválido, `VALIDATION_LAYER_NAME`); `validate_swapchain_format` (SDR/HDR10/`Rgb565Unorm`/`Rgba16Float` com e sem `FrameGen`); `SwapchainHookState` (todas as transições válidas e inválidas, `suspend()` obrigatório, extensão zero); `RecorderState` (dois passes `64×64` → `128×128` no mesmo CB reemitindo `emit_dynamic_state`, todos os guardas VUID de `Create*`/`UploadBuffer`/`DrawQuad`/`Present`, `prepare_submit` não-mutante + `finish_and_advance_fence` + `abort_recording` preservando `GpuFenceSeq`, `force_strict_vb_rebind`, e `FenceExhausted`).
-- **Pare se:** `0.6c1` ou `0.6c2` exceder o teto de produção declarado na §1 (`≤ ~450` LOC só-código cada).
+- **Pare se:** `0.6c1` exceder `~450` LOC ou `0.6c2` exceder `~520` LOC só-código de produção.

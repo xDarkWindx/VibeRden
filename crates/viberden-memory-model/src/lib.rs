@@ -23,10 +23,10 @@ pub use address_space::{
     ValidatedSpan, VirtualAddress,
 };
 pub use decision::{
-    BufferAction, BufferCoherenceInput, BufferDecision, CpuReadAction, CpuReadDecision,
-    CpuReadDecisionInput, CpuWriteAction, CpuWriteDecision, CpuWriteDecisionInput, DecisionReason,
-    ReadTrapMode, ReadTrapVerifyOutcome, decide_buffer_action, decide_cpu_read, decide_cpu_write,
-    evaluate_read_trap_verify,
+    BufferAction, BufferCoherenceInput, BufferDecision, CoherenceDecisionError, CpuReadAction,
+    CpuReadDecision, CpuReadDecisionInput, CpuWriteAction, CpuWriteDecision, CpuWriteDecisionInput,
+    DecisionReason, ReadTrapMode, ReadTrapVerifyOutcome, decide_buffer_action, decide_cpu_read,
+    decide_cpu_write, evaluate_read_trap_verify,
 };
 pub use page_ledger::{
     CpuWriteOutcome, DisarmOutcome, EmulatorWriteKind, HostMappingEligibility, HostPageAccess,

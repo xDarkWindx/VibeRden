@@ -7,6 +7,7 @@
 //! - Buffer coherence refuses byte-comparison skipping whenever [`HostRole::Producer`] applies or
 //!   a page is `Volatile`, and always revalidates when [`MappingEpoch`] changed.
 
+use std::error::Error;
 use std::fmt;
 
 pub use viberden_policy::ReadTrapMode;
@@ -14,6 +15,38 @@ use viberden_policy::VerifyStats;
 use viberden_types::{ContentEpoch, GpuFenceSeq, HostRole, MappingEpoch, VisibilityState, WorkSeq};
 
 use crate::page_ledger::PageProtectionState;
+
+/// Errors returned by pure coherence decision functions when required ledger metadata is absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CoherenceDecisionError {
+    /// A `Producer` or `Landing` page lacked required host fence or GPU [`WorkSeq`] metadata (`§7.2`).
+    MissingProducerMetadata {
+        /// Logical protection state requiring active producer metadata.
+        state: PageProtectionState,
+        /// `true` when `producer_fence_seq` was `None` on a `Producer` page.
+        missing_fence_seq: bool,
+        /// `true` when `producer_work_seq` was `None` on a `Producer` or `Landing` page.
+        missing_work_seq: bool,
+    },
+}
+
+impl fmt::Display for CoherenceDecisionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::MissingProducerMetadata {
+                state,
+                missing_fence_seq,
+                missing_work_seq,
+            } => write!(
+                f,
+                "producer page state {state:?} missing required metadata \
+                 (missing_fence_seq={missing_fence_seq}, missing_work_seq={missing_work_seq})"
+            ),
+        }
+    }
+}
+
+impl Error for CoherenceDecisionError {}
 
 /// Explicit reason attached to every pure memory-coherence decision (`PRINCIPLES.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -36,6 +69,8 @@ pub enum DecisionReason {
     MappingEpochChanged,
     /// Guest RAM `ContentEpoch` is newer than the device copy.
     GuestContentNewer,
+    /// Guest RAM `ContentEpoch` advanced while device retains unlanded producer state (§7.3 Rule 4).
+    GuestContentNewerPreserveLiveProducer,
     /// Device copy already holds the newest bytes.
     DeviceCopyUpToDate,
     /// Discardable `HostRole::Cache` bytes matched last upload (`bytes_equal_last_upload`).
@@ -60,6 +95,9 @@ impl DecisionReason {
             Self::AlreadyUnprotected => "already_unprotected",
             Self::MappingEpochChanged => "mapping_epoch_changed",
             Self::GuestContentNewer => "guest_content_newer",
+            Self::GuestContentNewerPreserveLiveProducer => {
+                "guest_content_newer_preserve_live_producer"
+            }
             Self::DeviceCopyUpToDate => "device_copy_up_to_date",
             Self::CacheBytesEqualLastUpload => "cache_bytes_equal_last_upload",
             Self::GpuWritePromotesProducer => "gpu_write_promotes_producer",
@@ -115,49 +153,62 @@ pub struct CpuReadDecision {
 }
 
 /// Pure decision function for CPU traps and emulator reads (`§7.2`).
-#[must_use]
-pub const fn decide_cpu_read(input: CpuReadDecisionInput) -> CpuReadDecision {
+pub const fn decide_cpu_read(
+    input: CpuReadDecisionInput,
+) -> Result<CpuReadDecision, CoherenceDecisionError> {
     match input.protection_state {
-        PageProtectionState::Producer => CpuReadDecision {
-            action: CpuReadAction::WaitAndLandProducer {
-                fence_seq: match input.producer_fence_seq {
-                    Some(seq) => seq,
-                    None => GpuFenceSeq::ZERO,
+        PageProtectionState::Producer => {
+            let (Some(fence_seq), Some(work_seq)) =
+                (input.producer_fence_seq, input.producer_work_seq)
+            else {
+                return Err(CoherenceDecisionError::MissingProducerMetadata {
+                    state: input.protection_state,
+                    missing_fence_seq: input.producer_fence_seq.is_none(),
+                    missing_work_seq: input.producer_work_seq.is_none(),
+                });
+            };
+            Ok(CpuReadDecision {
+                action: CpuReadAction::WaitAndLandProducer {
+                    fence_seq,
+                    work_seq,
                 },
-                work_seq: match input.producer_work_seq {
-                    Some(seq) => seq,
-                    None => WorkSeq::ZERO,
+                reason: DecisionReason::ActiveGpuProducer,
+            })
+        }
+        PageProtectionState::Landing(landing_fence) => {
+            let Some(work_seq) = input.producer_work_seq else {
+                return Err(CoherenceDecisionError::MissingProducerMetadata {
+                    state: input.protection_state,
+                    missing_fence_seq: false,
+                    missing_work_seq: true,
+                });
+            };
+            let fence_seq = match input.producer_fence_seq {
+                Some(seq) => seq,
+                None => landing_fence,
+            };
+            Ok(CpuReadDecision {
+                action: CpuReadAction::WaitAndLandProducer {
+                    fence_seq,
+                    work_seq,
                 },
-            },
-            reason: DecisionReason::ActiveGpuProducer,
-        },
-        PageProtectionState::Landing(landing_fence) => CpuReadDecision {
-            action: CpuReadAction::WaitAndLandProducer {
-                fence_seq: match input.producer_fence_seq {
-                    Some(seq) => seq,
-                    None => landing_fence,
-                },
-                work_seq: match input.producer_work_seq {
-                    Some(seq) => seq,
-                    None => WorkSeq::ZERO,
-                },
-            },
-            reason: DecisionReason::ActiveGpuProducer,
-        },
+                reason: DecisionReason::ActiveGpuProducer,
+            })
+        }
         PageProtectionState::Untracked
         | PageProtectionState::Armed
         | PageProtectionState::Quiet
         | PageProtectionState::Volatile => {
             if matches!(input.read_trap_mode, ReadTrapMode::Verify) && input.has_live_resources {
-                CpuReadDecision {
+                Ok(CpuReadDecision {
                     action: CpuReadAction::ReadGuestAndVerifyShadow,
                     reason: DecisionReason::ReadTrapVerifyOracle,
-                }
+                })
             } else {
-                CpuReadDecision {
+                Ok(CpuReadDecision {
                     action: CpuReadAction::ReadGuestDirect,
                     reason: DecisionReason::GuestAuthoritative,
-                }
+                })
             }
         }
     }
@@ -269,59 +320,72 @@ pub struct CpuWriteDecision {
 }
 
 /// Pure decision function for CPU/HLE writes onto a guest page (`§7.2`).
-#[must_use]
-pub const fn decide_cpu_write(input: CpuWriteDecisionInput) -> CpuWriteDecision {
+pub const fn decide_cpu_write(
+    input: CpuWriteDecisionInput,
+) -> Result<CpuWriteDecision, CoherenceDecisionError> {
     let notify_buffers = input.watch_buffers > 0;
     let notify_images = input.watch_images > 0;
 
     match input.protection_state {
-        PageProtectionState::Producer => CpuWriteDecision {
-            action: CpuWriteAction::WaitAndLandBeforeWrite {
-                fence_seq: match input.producer_fence_seq {
-                    Some(seq) => seq,
-                    None => GpuFenceSeq::ZERO,
+        PageProtectionState::Producer => {
+            let (Some(fence_seq), Some(work_seq)) =
+                (input.producer_fence_seq, input.producer_work_seq)
+            else {
+                return Err(CoherenceDecisionError::MissingProducerMetadata {
+                    state: input.protection_state,
+                    missing_fence_seq: input.producer_fence_seq.is_none(),
+                    missing_work_seq: input.producer_work_seq.is_none(),
+                });
+            };
+            Ok(CpuWriteDecision {
+                action: CpuWriteAction::WaitAndLandBeforeWrite {
+                    fence_seq,
+                    work_seq,
                 },
-                work_seq: match input.producer_work_seq {
-                    Some(seq) => seq,
-                    None => WorkSeq::ZERO,
+                reason: DecisionReason::ProducerNeverQuietLandFirst,
+            })
+        }
+        PageProtectionState::Landing(landing_fence) => {
+            let Some(work_seq) = input.producer_work_seq else {
+                return Err(CoherenceDecisionError::MissingProducerMetadata {
+                    state: input.protection_state,
+                    missing_fence_seq: false,
+                    missing_work_seq: true,
+                });
+            };
+            let fence_seq = match input.producer_fence_seq {
+                Some(seq) => seq,
+                None => landing_fence,
+            };
+            Ok(CpuWriteDecision {
+                action: CpuWriteAction::WaitAndLandBeforeWrite {
+                    fence_seq,
+                    work_seq,
                 },
-            },
-            reason: DecisionReason::ProducerNeverQuietLandFirst,
-        },
-        PageProtectionState::Landing(landing_fence) => CpuWriteDecision {
-            action: CpuWriteAction::WaitAndLandBeforeWrite {
-                fence_seq: match input.producer_fence_seq {
-                    Some(seq) => seq,
-                    None => landing_fence,
-                },
-                work_seq: match input.producer_work_seq {
-                    Some(seq) => seq,
-                    None => WorkSeq::ZERO,
-                },
-            },
-            reason: DecisionReason::ProducerNeverQuietLandFirst,
-        },
-        PageProtectionState::Armed => CpuWriteDecision {
+                reason: DecisionReason::ProducerNeverQuietLandFirst,
+            })
+        }
+        PageProtectionState::Armed => Ok(CpuWriteDecision {
             action: CpuWriteAction::TransitionToQuietAndLog {
                 notify_buffers,
                 notify_images,
             },
             reason: DecisionReason::WriteWatchTriggered,
-        },
-        PageProtectionState::Volatile => CpuWriteDecision {
+        }),
+        PageProtectionState::Volatile => Ok(CpuWriteDecision {
             action: CpuWriteAction::WriteDirectNoProtectChange {
                 notify_buffers,
                 notify_images,
             },
             reason: DecisionReason::VolatilePageAlwaysReread,
-        },
-        PageProtectionState::Untracked | PageProtectionState::Quiet => CpuWriteDecision {
+        }),
+        PageProtectionState::Untracked | PageProtectionState::Quiet => Ok(CpuWriteDecision {
             action: CpuWriteAction::WriteDirectNoProtectChange {
                 notify_buffers,
                 notify_images,
             },
             reason: DecisionReason::AlreadyUnprotected,
-        },
+        }),
     }
 }
 
@@ -357,6 +421,10 @@ pub enum BufferAction {
     UploadFromGuest,
     /// Upload fresh bytes from guest RAM and mark the range as an active GPU `Producer`.
     UploadAndMarkProducer,
+    /// Upload only guest-owned sub-ranges excluding active GPU producer extents (§7.3 Rule 4).
+    UploadUnproducedSubrangesOnly,
+    /// Upload only guest-owned sub-ranges excluding active GPU producer extents and mark producer (§7.3 Rule 4).
+    UploadUnproducedSubrangesAndMarkProducer,
     /// Skip upload on a pure `HostRole::Cache` because uploaded bytes already match guest RAM.
     SkipUploadContentUnchanged,
     /// Reuse the up-to-date device buffer copy for GPU reads.
@@ -374,11 +442,13 @@ pub struct BufferDecision {
     pub reason: DecisionReason,
 }
 
-/// Pure decision function for buffer coherence (`docs/architecture.md` §4.4, §7.1, §7.2).
+/// Pure decision function for buffer coherence (`docs/architecture.md` §4.4, §7.1, §7.2, §7.3 Rule 4).
 ///
 /// Guarantees:
 /// - Stale `MappingEpoch` always returns [`BufferAction::RevalidateSpanAndRebind`].
-/// - `Volatile` pages always upload from guest RAM (never trust stale device copies).
+/// - `DeviceDirty | ReadbackInFlight(_) | HostStaged` never uploads the full range blindly over
+///   unlanded GPU producer bytes (`UploadUnproducedSubranges*`).
+/// - `Volatile` pages always upload from guest RAM (preserving live producer bytes when dirty).
 /// - [`HostRole::Producer`] never uses `bytes_equal_last_upload` skipping (§7.2).
 #[must_use]
 pub const fn decide_buffer_action(input: BufferCoherenceInput) -> BufferDecision {
@@ -389,36 +459,24 @@ pub const fn decide_buffer_action(input: BufferCoherenceInput) -> BufferDecision
         };
     }
 
-    if input.page_is_volatile {
-        return if input.operation_writes_buffer {
-            BufferDecision {
-                action: BufferAction::UploadAndMarkProducer,
-                reason: DecisionReason::VolatilePageAlwaysReread,
-            }
-        } else {
-            BufferDecision {
-                action: BufferAction::UploadFromGuest,
-                reason: DecisionReason::VolatilePageAlwaysReread,
-            }
-        };
-    }
-
     match input.visibility {
         VisibilityState::DeviceDirty
         | VisibilityState::ReadbackInFlight(_)
         | VisibilityState::HostStaged => {
-            if input.guest_content_epoch.get() > input.device_content_epoch.get() {
-                if input.operation_writes_buffer {
-                    BufferDecision {
-                        action: BufferAction::UploadAndMarkProducer,
-                        reason: DecisionReason::GuestContentNewer,
-                    }
+            let reason = if input.page_is_volatile {
+                Some(DecisionReason::VolatilePageAlwaysReread)
+            } else if input.guest_content_epoch.get() > input.device_content_epoch.get() {
+                Some(DecisionReason::GuestContentNewerPreserveLiveProducer)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                let action = if input.operation_writes_buffer {
+                    BufferAction::UploadUnproducedSubrangesAndMarkProducer
                 } else {
-                    BufferDecision {
-                        action: BufferAction::UploadFromGuest,
-                        reason: DecisionReason::GuestContentNewer,
-                    }
-                }
+                    BufferAction::UploadUnproducedSubrangesOnly
+                };
+                BufferDecision { action, reason }
             } else if input.operation_writes_buffer {
                 BufferDecision {
                     action: BufferAction::ReuseAndMarkProducer,
@@ -432,6 +490,19 @@ pub const fn decide_buffer_action(input: BufferCoherenceInput) -> BufferDecision
             }
         }
         VisibilityState::GuestAuthoritative => {
+            if input.page_is_volatile {
+                return if input.operation_writes_buffer {
+                    BufferDecision {
+                        action: BufferAction::UploadAndMarkProducer,
+                        reason: DecisionReason::VolatilePageAlwaysReread,
+                    }
+                } else {
+                    BufferDecision {
+                        action: BufferAction::UploadFromGuest,
+                        reason: DecisionReason::VolatilePageAlwaysReread,
+                    }
+                };
+            }
             if input.guest_content_epoch.get() > input.device_content_epoch.get() {
                 if matches!(input.role, HostRole::Cache)
                     && input.bytes_equal_last_upload
@@ -469,6 +540,8 @@ pub const fn decide_buffer_action(input: BufferCoherenceInput) -> BufferDecision
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
+
     use viberden_policy::{PolicySet, VerifyStats};
     use viberden_types::{
         ByteLen, ContentEpoch, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr, HostPageSize, HostRole,
@@ -476,10 +549,10 @@ mod tests {
     };
 
     use super::{
-        BufferAction, BufferCoherenceInput, BufferDecision, CpuReadAction, CpuReadDecision,
-        CpuReadDecisionInput, CpuWriteAction, CpuWriteDecision, CpuWriteDecisionInput,
-        DecisionReason, ReadTrapMode, ReadTrapVerifyOutcome, decide_buffer_action, decide_cpu_read,
-        decide_cpu_write, evaluate_read_trap_verify,
+        BufferAction, BufferCoherenceInput, BufferDecision, CoherenceDecisionError, CpuReadAction,
+        CpuReadDecision, CpuReadDecisionInput, CpuWriteAction, CpuWriteDecision,
+        CpuWriteDecisionInput, DecisionReason, ReadTrapMode, ReadTrapVerifyOutcome,
+        decide_buffer_action, decide_cpu_read, decide_cpu_write, evaluate_read_trap_verify,
     };
     use crate::page_ledger::{
         EmulatorWriteKind, PageLedger, PageProtectionState, PageRewatchConfig,
@@ -510,30 +583,30 @@ mod tests {
                 has_live_resources: true,
                 read_trap_mode: ReadTrapMode::Verify,
             }),
-            CpuReadDecision {
+            Ok(CpuReadDecision {
                 action: CpuReadAction::WaitAndLandProducer {
                     fence_seq: GpuFenceSeq::new(9),
                     work_seq: WorkSeq::new(42),
                 },
                 reason: DecisionReason::ActiveGpuProducer,
-            }
+            })
         );
 
         assert_eq!(
             decide_cpu_read(CpuReadDecisionInput {
                 protection_state: PageProtectionState::Landing(GpuFenceSeq::new(7)),
                 producer_fence_seq: None,
-                producer_work_seq: None,
+                producer_work_seq: Some(WorkSeq::new(43)),
                 has_live_resources: false,
                 read_trap_mode: ReadTrapMode::Owner,
             }),
-            CpuReadDecision {
+            Ok(CpuReadDecision {
                 action: CpuReadAction::WaitAndLandProducer {
                     fence_seq: GpuFenceSeq::new(7),
-                    work_seq: WorkSeq::ZERO,
+                    work_seq: WorkSeq::new(43),
                 },
                 reason: DecisionReason::ActiveGpuProducer,
-            }
+            })
         );
 
         assert_eq!(
@@ -544,10 +617,10 @@ mod tests {
                 has_live_resources: true,
                 read_trap_mode: ReadTrapMode::Verify,
             }),
-            CpuReadDecision {
+            Ok(CpuReadDecision {
                 action: CpuReadAction::ReadGuestAndVerifyShadow,
                 reason: DecisionReason::ReadTrapVerifyOracle,
-            }
+            })
         );
 
         assert_eq!(
@@ -558,10 +631,10 @@ mod tests {
                 has_live_resources: false,
                 read_trap_mode: ReadTrapMode::Verify,
             }),
-            CpuReadDecision {
+            Ok(CpuReadDecision {
                 action: CpuReadAction::ReadGuestDirect,
                 reason: DecisionReason::GuestAuthoritative,
-            }
+            })
         );
 
         let mut clean_stats = VerifyStats::new();
@@ -605,30 +678,30 @@ mod tests {
                 watch_buffers: 1,
                 watch_images: 1,
             }),
-            CpuWriteDecision {
+            Ok(CpuWriteDecision {
                 action: CpuWriteAction::WaitAndLandBeforeWrite {
                     fence_seq: GpuFenceSeq::new(4),
                     work_seq: WorkSeq::new(11),
                 },
                 reason: DecisionReason::ProducerNeverQuietLandFirst,
-            }
+            })
         );
 
         assert_eq!(
             decide_cpu_write(CpuWriteDecisionInput {
                 protection_state: PageProtectionState::Landing(GpuFenceSeq::new(8)),
                 producer_fence_seq: None,
-                producer_work_seq: None,
+                producer_work_seq: Some(WorkSeq::new(12)),
                 watch_buffers: 0,
                 watch_images: 0,
             }),
-            CpuWriteDecision {
+            Ok(CpuWriteDecision {
                 action: CpuWriteAction::WaitAndLandBeforeWrite {
                     fence_seq: GpuFenceSeq::new(8),
-                    work_seq: WorkSeq::ZERO,
+                    work_seq: WorkSeq::new(12),
                 },
                 reason: DecisionReason::ProducerNeverQuietLandFirst,
-            }
+            })
         );
 
         assert_eq!(
@@ -639,13 +712,13 @@ mod tests {
                 watch_buffers: 2,
                 watch_images: 0,
             }),
-            CpuWriteDecision {
+            Ok(CpuWriteDecision {
                 action: CpuWriteAction::TransitionToQuietAndLog {
                     notify_buffers: true,
                     notify_images: false,
                 },
                 reason: DecisionReason::WriteWatchTriggered,
-            }
+            })
         );
 
         assert_eq!(
@@ -656,13 +729,13 @@ mod tests {
                 watch_buffers: 0,
                 watch_images: 1,
             }),
-            CpuWriteDecision {
+            Ok(CpuWriteDecision {
                 action: CpuWriteAction::WriteDirectNoProtectChange {
                     notify_buffers: false,
                     notify_images: true,
                 },
                 reason: DecisionReason::VolatilePageAlwaysReread,
-            }
+            })
         );
 
         assert_eq!(
@@ -673,13 +746,13 @@ mod tests {
                 watch_buffers: 0,
                 watch_images: 0,
             }),
-            CpuWriteDecision {
+            Ok(CpuWriteDecision {
                 action: CpuWriteAction::WriteDirectNoProtectChange {
                     notify_buffers: false,
                     notify_images: false,
                 },
                 reason: DecisionReason::AlreadyUnprotected,
-            }
+            })
         );
     }
 
@@ -836,8 +909,8 @@ mod tests {
                 ..base
             }),
             BufferDecision {
-                action: BufferAction::UploadFromGuest,
-                reason: DecisionReason::GuestContentNewer,
+                action: BufferAction::UploadUnproducedSubrangesOnly,
+                reason: DecisionReason::GuestContentNewerPreserveLiveProducer,
             }
         );
         assert_eq!(
@@ -849,8 +922,41 @@ mod tests {
                 ..base
             }),
             BufferDecision {
-                action: BufferAction::UploadAndMarkProducer,
-                reason: DecisionReason::GuestContentNewer,
+                action: BufferAction::UploadUnproducedSubrangesAndMarkProducer,
+                reason: DecisionReason::GuestContentNewerPreserveLiveProducer,
+            }
+        );
+    }
+
+    #[test]
+    fn decide_buffer_action_preserves_producer_subranges_on_dirty_volatile() {
+        let base = BufferCoherenceInput {
+            role: HostRole::Producer,
+            validated_mapping_epoch: MappingEpoch::new(3),
+            current_mapping_epoch: MappingEpoch::new(3),
+            guest_content_epoch: ContentEpoch::new(5),
+            device_content_epoch: ContentEpoch::new(5),
+            visibility: VisibilityState::ReadbackInFlight(GpuFenceSeq::new(4)),
+            page_is_volatile: true,
+            bytes_equal_last_upload: false,
+            operation_writes_buffer: false,
+        };
+        assert_eq!(
+            decide_buffer_action(base),
+            BufferDecision {
+                action: BufferAction::UploadUnproducedSubrangesOnly,
+                reason: DecisionReason::VolatilePageAlwaysReread,
+            }
+        );
+        assert_eq!(
+            decide_buffer_action(BufferCoherenceInput {
+                visibility: VisibilityState::DeviceDirty,
+                operation_writes_buffer: true,
+                ..base
+            }),
+            BufferDecision {
+                action: BufferAction::UploadUnproducedSubrangesAndMarkProducer,
+                reason: DecisionReason::VolatilePageAlwaysReread,
             }
         );
     }
@@ -876,6 +982,10 @@ mod tests {
             (DecisionReason::AlreadyUnprotected, "already_unprotected"),
             (DecisionReason::MappingEpochChanged, "mapping_epoch_changed"),
             (DecisionReason::GuestContentNewer, "guest_content_newer"),
+            (
+                DecisionReason::GuestContentNewerPreserveLiveProducer,
+                "guest_content_newer_preserve_live_producer",
+            ),
             (DecisionReason::DeviceCopyUpToDate, "device_copy_up_to_date"),
             (
                 DecisionReason::CacheBytesEqualLastUpload,
@@ -894,6 +1004,119 @@ mod tests {
             assert_eq!(reason.as_str(), expected);
             assert_eq!(reason.to_string(), expected);
         }
+    }
+
+    #[test]
+    fn decide_cpu_read_and_write_reject_missing_producer_metadata() {
+        for (fence, work, miss_f, miss_w) in [
+            (None, Some(WorkSeq::new(5)), true, false),
+            (Some(GpuFenceSeq::new(3)), None, false, true),
+            (None, None, true, true),
+        ] {
+            let err_r = decide_cpu_read(CpuReadDecisionInput {
+                protection_state: PageProtectionState::Producer,
+                producer_fence_seq: fence,
+                producer_work_seq: work,
+                has_live_resources: true,
+                read_trap_mode: ReadTrapMode::Owner,
+            })
+            .unwrap_err();
+            assert_eq!(
+                err_r,
+                CoherenceDecisionError::MissingProducerMetadata {
+                    state: PageProtectionState::Producer,
+                    missing_fence_seq: miss_f,
+                    missing_work_seq: miss_w,
+                }
+            );
+            assert_ne!(err_r.to_string(), "");
+            assert!(err_r.source().is_none());
+
+            let err_w = decide_cpu_write(CpuWriteDecisionInput {
+                protection_state: PageProtectionState::Producer,
+                producer_fence_seq: fence,
+                producer_work_seq: work,
+                watch_buffers: 0,
+                watch_images: 0,
+            })
+            .unwrap_err();
+            assert_eq!(err_w, err_r);
+        }
+
+        let landing_err = decide_cpu_read(CpuReadDecisionInput {
+            protection_state: PageProtectionState::Landing(GpuFenceSeq::new(9)),
+            producer_fence_seq: None,
+            producer_work_seq: None,
+            has_live_resources: false,
+            read_trap_mode: ReadTrapMode::Owner,
+        })
+        .unwrap_err();
+        assert_eq!(
+            landing_err,
+            CoherenceDecisionError::MissingProducerMetadata {
+                state: PageProtectionState::Landing(GpuFenceSeq::new(9)),
+                missing_fence_seq: false,
+                missing_work_seq: true,
+            }
+        );
+    }
+
+    #[test]
+    fn rule4_buffer_decision_pairs_with_ledger_unproduced_upload_ranges() {
+        let mut ledger = PageLedger::new(
+            2,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        let owner = crate::page_ledger::ProducerOwner::Buffer(
+            viberden_types::BufferHandle::from_raw_parts(1, 1).unwrap(),
+        );
+        let _ = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::new(0x200),
+                ByteLen::new(0x400),
+                WorkSeq::new(10),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+
+        let decision = decide_buffer_action(BufferCoherenceInput {
+            role: HostRole::Producer,
+            validated_mapping_epoch: MappingEpoch::new(1),
+            current_mapping_epoch: MappingEpoch::new(1),
+            guest_content_epoch: ContentEpoch::new(4),
+            device_content_epoch: ContentEpoch::new(3),
+            visibility: ledger
+                .page_snapshot(viberden_types::PageIndex::ZERO)
+                .unwrap()
+                .visibility,
+            page_is_volatile: false,
+            bytes_equal_last_upload: false,
+            operation_writes_buffer: false,
+        });
+        assert_eq!(
+            decision,
+            BufferDecision {
+                action: BufferAction::UploadUnproducedSubrangesOnly,
+                reason: DecisionReason::GuestContentNewerPreserveLiveProducer,
+            }
+        );
+
+        let ranges = ledger
+            .plan_unproduced_upload_ranges(GuestPAddr::ZERO, ByteLen::new(GUEST_PAGE_SIZE))
+            .unwrap();
+        assert_eq!(
+            ranges,
+            vec![
+                (GuestPAddr::ZERO, ByteLen::new(0x200)),
+                (
+                    GuestPAddr::new(0x600),
+                    ByteLen::new(GUEST_PAGE_SIZE.saturating_sub(0x600))
+                ),
+            ]
+        );
     }
 
     #[test]

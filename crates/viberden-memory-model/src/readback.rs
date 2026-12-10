@@ -1,10 +1,12 @@
 //! Safe GPU → host readback planning and landing (`docs/architecture.md` §7.3).
 //!
-//! Eliminates `SB2-B2` and `D1-B1` readback landing races by enforcing two rules at landing time:
-//! 1. **Rule 1 (`WorkSeq` guard):** never disarm `gpu_producer` or overwrite bytes on a page whose
-//!    current producer [`WorkSeq`] exceeds the readback's `source_work_seq`.
+//! Eliminates `SB2-B2` and `D1-B1` readback landing races by enforcing Rules 1–4 at landing time:
+//! 1. **Rule 1 (`WorkSeq` per-byte guard):** subtract both live GPU producer extents with
+//!    `WorkSeq > source_work_seq` and already-landed `landed_work_seq > source_work_seq` per byte.
 //! 2. **Rule 2 (`ContentEpoch` sub-range guard):** only land bytes on sub-ranges not written by the
 //!    CPU since `guest_content_epoch`.
+//! 3. **Rule 3 (Ticket/token binding):** validate domain, owner, coverage, and uniqueness of all
+//!    [`ProducerArmToken`]s against `ticket.ranges` before any ledger mutation.
 
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -16,7 +18,7 @@ use viberden_types::{
 
 use crate::page_ledger::{
     EmulatorWriteKind, PageLedger, PageLedgerError, ProducerArmToken, ProducerDomain,
-    ProtectionBatch,
+    ProducerOwner, ProtectionBatch,
 };
 
 /// One slice in a multi-range GPU → host readback request (`&[ReadbackRange]`, §7.3).
@@ -33,8 +35,8 @@ pub struct ReadbackRange {
 /// Captured snapshot carried by an in-flight GPU → host readback (`§7.3`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadbackTicket {
-    /// Producer domain covered by this readback.
-    pub domain: ProducerDomain,
+    /// Specific GPU producer owner covered by this readback.
+    pub owner: ProducerOwner,
     /// Guest GPU command order captured when the readback was issued.
     pub source_work_seq: WorkSeq,
     /// Host GPU timeline fence whose completion guarantees staging bytes are ready.
@@ -74,16 +76,30 @@ pub struct LandingCopy {
 pub struct LandingPlan {
     /// Coalesced byte copies safe to write into guest RAM.
     pub copies: Vec<LandingCopy>,
-    /// Pages not superseded by newer GPU work that are eligible for [`PageLedger::disarm_gpu_producer`].
+    /// Pages with no remaining sibling/newer producer after this work settles.
     pub pages_to_disarm: Vec<PageIndex>,
-    /// Pages where newer GPU writes (`WorkSeq > source_work_seq`) superseded this readback.
+    /// Pages that still retain a sibling owner or newer GPU extent after this work settles.
     pub pages_kept_producer: Vec<PageIndex>,
     /// Total bytes scheduled for landing into guest RAM.
     pub landed_bytes: ByteLen,
+    /// Bytes skipped because newer live GPU work (`WorkSeq > source_work_seq`) covered them.
+    pub skipped_newer_gpu_write_bytes: ByteLen,
+    /// Bytes skipped because an already-landed newer GPU write (`landed_work_seq > source_work_seq`) won.
+    pub skipped_newer_landing_bytes: ByteLen,
     /// Bytes skipped because newer CPU writes (`epoch > guest_content_epoch`) won.
     pub skipped_cpu_overwritten_bytes: ByteLen,
-    /// Bytes skipped because newer GPU work (`WorkSeq > source_work_seq`) superseded the page.
-    pub skipped_superseded_bytes: ByteLen,
+}
+
+impl LandingPlan {
+    /// Total bytes skipped due to newer GPU work (either still live or already landed).
+    #[must_use]
+    pub const fn skipped_superseded_bytes(&self) -> ByteLen {
+        ByteLen::new(
+            self.skipped_newer_gpu_write_bytes
+                .get()
+                .saturating_add(self.skipped_newer_landing_bytes.get()),
+        )
+    }
 }
 
 /// Result of executing a full readback landing against a [`PageLedger`].
@@ -91,9 +107,9 @@ pub struct LandingPlan {
 pub struct ReadbackLandingResult {
     /// Computed safe-landing copy & page disposition plan.
     pub plan: LandingPlan,
-    /// Number of pages whose producer token disarmed cleanly.
+    /// Number of page tokens whose matching producer extents disarmed cleanly.
     pub disarmed_pages: usize,
-    /// Number of pages kept `Producer` because newer GPU work superseded the readback.
+    /// Number of page tokens kept superseded because a newer extent of the same owner replaced them.
     pub superseded_disarms: usize,
     /// Whether any landed copy touched a buffer-watched page.
     pub affected_buffers: bool,
@@ -175,6 +191,28 @@ pub enum ReadbackError {
         /// Mismatched domain carried by a page token.
         actual: ProducerDomain,
     },
+    /// A [`ProducerArmToken`] inside [`ReadbackTicket`] belonged to a different [`ProducerOwner`].
+    OwnerMismatch {
+        /// Owner declared by the [`ReadbackTicket`].
+        expected: ProducerOwner,
+        /// Mismatched owner carried by a page token.
+        actual: ProducerOwner,
+    },
+    /// A [`ProducerArmToken`] referred to a page not covered by `ticket.ranges` (§7.3 Rule 3).
+    TokenOutsideTicketRanges {
+        /// Offending token page outside all non-empty ticket ranges.
+        page: PageIndex,
+    },
+    /// A page covered by `ticket.ranges` lacked a corresponding [`ProducerArmToken`] (§7.3 Rule 3).
+    RangeMissingArmToken {
+        /// Covered page missing from `ticket.page_tokens`.
+        page: PageIndex,
+    },
+    /// Two or more [`ProducerArmToken`]s in [`ReadbackTicket`] referenced the same page (§7.3 Rule 3).
+    DuplicatePageToken {
+        /// Duplicated page index in `ticket.page_tokens`.
+        page: PageIndex,
+    },
     /// Underlying [`PageLedger`] rejected a page lookup or update.
     Ledger(PageLedgerError),
 }
@@ -214,6 +252,25 @@ impl fmt::Display for ReadbackError {
                 f,
                 "readback ticket domain mismatch: expected {expected:?}, got {actual:?}"
             ),
+            Self::OwnerMismatch { expected, actual } => write!(
+                f,
+                "readback ticket owner mismatch: expected {expected:?}, got {actual:?}"
+            ),
+            Self::TokenOutsideTicketRanges { page } => write!(
+                f,
+                "readback page token {} lies outside ticket ranges",
+                page.get()
+            ),
+            Self::RangeMissingArmToken { page } => write!(
+                f,
+                "readback range page {} missing arm token in ticket",
+                page.get()
+            ),
+            Self::DuplicatePageToken { page } => write!(
+                f,
+                "readback ticket contains duplicate arm token for page {}",
+                page.get()
+            ),
             Self::Ledger(err) => write!(f, "readback ledger error: {err}"),
         }
     }
@@ -226,87 +283,77 @@ impl Error for ReadbackError {
             Self::RangeOverflow { .. }
             | Self::StagingOutOfBounds { .. }
             | Self::GuestRamOutOfBounds { .. }
-            | Self::DomainMismatch { .. } => None,
+            | Self::DomainMismatch { .. }
+            | Self::OwnerMismatch { .. }
+            | Self::TokenOutsideTicketRanges { .. }
+            | Self::RangeMissingArmToken { .. }
+            | Self::DuplicatePageToken { .. } => None,
         }
     }
 }
 
-/// Computes a safe readback landing plan enforcing §7.3 Rule 1 (`WorkSeq`) and Rule 2 (`ContentEpoch`).
+/// Computes a safe readback landing plan enforcing §7.3 Rule 1 (`WorkSeq` per byte) and Rule 2
+/// (`ContentEpoch` per sub-range).
 pub fn plan_safe_landing(
     ranges: &[ReadbackRange],
-    domain: ProducerDomain,
+    owner: ProducerOwner,
     source_work_seq: WorkSeq,
     guest_content_epoch: ContentEpoch,
     cpu_writes: &[CpuSubrangeWrite],
     ledger: &PageLedger,
 ) -> Result<LandingPlan, ReadbackError> {
-    for &range in ranges {
-        if range.paddr.checked_add(range.len).is_none() {
-            return Err(ReadbackError::RangeOverflow {
-                base: range.paddr.get(),
-                len: range.len,
-            });
-        }
-        if range.staging_offset.checked_add(range.len).is_none() {
-            return Err(ReadbackError::RangeOverflow {
-                base: range.staging_offset.get(),
-                len: range.len,
-            });
-        }
-    }
-
+    validate_ranges_overflow(ranges)?;
     let merged_cpu_writes = merge_cpu_writes_after(cpu_writes, guest_content_epoch)?;
     let mut plan = LandingPlan::default();
     let mut disarm_pages = BTreeSet::new();
     let mut kept_pages = BTreeSet::new();
     let mut landed_total = 0_u64;
+    let mut skipped_newer_gpu_total = 0_u64;
+    let mut skipped_landing_total = 0_u64;
     let mut skipped_cpu_total = 0_u64;
-    let mut skipped_superseded_total = 0_u64;
 
     for &range in ranges {
         if range.len.is_zero() {
             continue;
         }
-        let range_end = range.paddr.get().saturating_add(range.len.get());
+        let range_start = range.paddr.get();
+        let range_end = range_start.saturating_add(range.len.get());
         let start_page = PageIndex::from_paddr(range.paddr);
         let end_page = PageIndex::new(range_end.div_ceil(GUEST_PAGE_SIZE));
-        let mut cur_addr = range.paddr.get();
-        let mut cur_staging = range.staging_offset.get();
-
         for page_raw in start_page.get()..end_page.get() {
             let page = PageIndex::new(page_raw);
-            let page_end = page_raw.saturating_add(1).saturating_mul(GUEST_PAGE_SIZE);
-            let slice_end = page_end.min(range_end);
-            let slice_len = slice_end.saturating_sub(cur_addr);
-
-            let snap = ledger.page_snapshot(page)?;
-            let slot = snap.producer_slot(domain);
-            if slot.active_count > 0 && slot.latest_work_seq.get() > source_work_seq.get() {
+            if ledger.page_would_keep_producer_after_work(page, owner, source_work_seq)? {
                 let _ = kept_pages.insert(page);
-                skipped_superseded_total = skipped_superseded_total.saturating_add(slice_len);
             } else {
                 let _ = disarm_pages.insert(page);
-                subtract_cpu_writes(
-                    cur_addr,
-                    slice_end,
-                    cur_staging,
-                    &merged_cpu_writes,
-                    &mut plan.copies,
-                    &mut landed_total,
-                    &mut skipped_cpu_total,
-                );
             }
+        }
 
-            cur_addr = slice_end;
-            cur_staging = cur_staging.saturating_add(slice_len);
+        let live_newer =
+            ledger.live_producer_intervals_above(range.paddr, range.len, source_work_seq)?;
+        let landed_newer =
+            ledger.landed_work_seq_intervals_above(range.paddr, range.len, source_work_seq)?;
+        let initial_span = [(range_start, range_end, range.staging_offset.get())];
+        let (after_gpu, skipped_newer_gpu) = subtract_intervals(&initial_span, &live_newer);
+        let (after_landing, skipped_landing) = subtract_intervals(&after_gpu, &landed_newer);
+        let (surviving, skipped_cpu) = subtract_intervals(&after_landing, &merged_cpu_writes);
+
+        skipped_newer_gpu_total = skipped_newer_gpu_total.saturating_add(skipped_newer_gpu);
+        skipped_landing_total = skipped_landing_total.saturating_add(skipped_landing);
+        skipped_cpu_total = skipped_cpu_total.saturating_add(skipped_cpu);
+        for (start, end, staging_offset) in surviving {
+            let copy_len = end.saturating_sub(start);
+            push_coalesced_copy(&mut plan.copies, start, copy_len, staging_offset);
+            landed_total = landed_total.saturating_add(copy_len);
         }
     }
 
     plan.pages_to_disarm = disarm_pages.into_iter().collect();
     plan.pages_kept_producer = kept_pages.into_iter().collect();
     plan.landed_bytes = ByteLen::new(landed_total);
+    plan.skipped_newer_gpu_write_bytes = ByteLen::new(skipped_newer_gpu_total);
+    plan.skipped_newer_landing_bytes = ByteLen::new(skipped_landing_total);
     plan.skipped_cpu_overwritten_bytes = ByteLen::new(skipped_cpu_total);
-    plan.skipped_superseded_bytes = ByteLen::new(skipped_superseded_total);
     Ok(plan)
 }
 
@@ -356,31 +403,35 @@ pub fn apply_landing_to_buffer(
     Ok(ByteLen::new(copied_total))
 }
 
-/// Plans and applies readback metadata updates against `ledger`, bumping `ContentEpoch` via the
-/// single write path and disarming only non-superseded producer pages.
+/// Plans and applies readback metadata updates against `ledger`, validating ticket tokens
+/// atomically before bumping `ContentEpoch`/`landed_work_seq` and disarming matching extents.
 pub fn complete_readback_landing(
     ticket: &ReadbackTicket,
     cpu_writes: &[CpuSubrangeWrite],
     ledger: &mut PageLedger,
     frame_id: Option<FrameId>,
 ) -> Result<ReadbackLandingResult, ReadbackError> {
-    for &token in &ticket.page_tokens {
-        if token.domain() != ticket.domain {
-            return Err(ReadbackError::DomainMismatch {
-                expected: ticket.domain,
-                actual: token.domain(),
-            });
-        }
-    }
+    validate_ticket_tokens(ticket)?;
 
     let plan = plan_safe_landing(
         &ticket.ranges,
-        ticket.domain,
+        ticket.owner,
         ticket.source_work_seq,
         ticket.guest_content_epoch,
         cpu_writes,
         ledger,
     )?;
+
+    let copy_writes = u64::try_from(plan.copies.iter().filter(|c| !c.len.is_zero()).count())
+        .map_err(|_| ReadbackError::Ledger(PageLedgerError::EpochExhausted))?;
+    if ledger
+        .current_content_epoch()
+        .get()
+        .checked_add(copy_writes)
+        .is_none()
+    {
+        return Err(ReadbackError::Ledger(PageLedgerError::EpochExhausted));
+    }
 
     let mut protection_batch = ProtectionBatch::default();
     let mut affected_buffers = false;
@@ -397,6 +448,7 @@ pub fn complete_readback_landing(
             EmulatorWriteKind::ReadbackLanding,
             frame_id,
         )?;
+        ledger.record_landed_work_seq(copy.paddr, copy.len, ticket.source_work_seq)?;
         if let crate::page_ledger::CpuWriteOutcome::Applied {
             affected_buffers: copy_buffers,
             affected_images: copy_images,
@@ -415,13 +467,6 @@ pub fn complete_readback_landing(
     let mut superseded_disarms = 0usize;
 
     for &token in &ticket.page_tokens {
-        if plan.pages_kept_producer.binary_search(&token.page).is_ok() {
-            superseded_disarms = superseded_disarms.saturating_add(1);
-            continue;
-        }
-        if plan.pages_to_disarm.binary_search(&token.page).is_err() {
-            continue;
-        }
         match ledger.disarm_gpu_producer(token, ticket.source_work_seq)? {
             crate::page_ledger::DisarmOutcome::Disarmed {
                 protection_batch: disarm_batch,
@@ -446,6 +491,70 @@ pub fn complete_readback_landing(
         latest_content_epoch,
         protection_batch,
     })
+}
+
+fn validate_ranges_overflow(ranges: &[ReadbackRange]) -> Result<(), ReadbackError> {
+    for &range in ranges {
+        if range.paddr.checked_add(range.len).is_none() {
+            return Err(ReadbackError::RangeOverflow {
+                base: range.paddr.get(),
+                len: range.len,
+            });
+        }
+        if range.staging_offset.checked_add(range.len).is_none() {
+            return Err(ReadbackError::RangeOverflow {
+                base: range.staging_offset.get(),
+                len: range.len,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_ticket_tokens(ticket: &ReadbackTicket) -> Result<(), ReadbackError> {
+    validate_ranges_overflow(&ticket.ranges)?;
+
+    let mut expected_pages = BTreeSet::new();
+    for &range in &ticket.ranges {
+        if range.len.is_zero() {
+            continue;
+        }
+        let range_end = range.paddr.get().saturating_add(range.len.get());
+        let start_page = PageIndex::from_paddr(range.paddr);
+        let end_page = PageIndex::new(range_end.div_ceil(GUEST_PAGE_SIZE));
+        for page_raw in start_page.get()..end_page.get() {
+            let _ = expected_pages.insert(PageIndex::new(page_raw));
+        }
+    }
+
+    let mut seen_pages = BTreeSet::new();
+    for &token in &ticket.page_tokens {
+        if token.domain() != ticket.owner.domain() {
+            return Err(ReadbackError::DomainMismatch {
+                expected: ticket.owner.domain(),
+                actual: token.domain(),
+            });
+        }
+        if token.owner != ticket.owner {
+            return Err(ReadbackError::OwnerMismatch {
+                expected: ticket.owner,
+                actual: token.owner,
+            });
+        }
+        if !expected_pages.contains(&token.page) {
+            return Err(ReadbackError::TokenOutsideTicketRanges { page: token.page });
+        }
+        if !seen_pages.insert(token.page) {
+            return Err(ReadbackError::DuplicatePageToken { page: token.page });
+        }
+    }
+
+    for &page in &expected_pages {
+        if !seen_pages.contains(&page) {
+            return Err(ReadbackError::RangeMissingArmToken { page });
+        }
+    }
+    Ok(())
 }
 
 fn merge_cpu_writes_after(
@@ -479,44 +588,41 @@ fn merge_cpu_writes_after(
     Ok(merged)
 }
 
-fn subtract_cpu_writes(
-    slice_start: u64,
-    slice_end: u64,
-    slice_staging: u64,
-    merged_cpu_writes: &[(u64, u64)],
-    copies: &mut Vec<LandingCopy>,
-    landed_total: &mut u64,
-    skipped_cpu_total: &mut u64,
-) {
-    let mut cursor = slice_start;
-    for &(w_start, w_end) in merged_cpu_writes {
-        if w_end <= cursor {
-            continue;
+fn subtract_intervals(
+    spans: &[(u64, u64, u64)],
+    exclusions: &[(u64, u64)],
+) -> (Vec<(u64, u64, u64)>, u64) {
+    let mut out = Vec::with_capacity(spans.len());
+    let mut skipped_total = 0_u64;
+
+    for &(slice_start, slice_end, slice_staging) in spans {
+        let mut cursor = slice_start;
+        for &(ex_start, ex_end) in exclusions {
+            if ex_end <= cursor {
+                continue;
+            }
+            if ex_start >= slice_end {
+                break;
+            }
+            if ex_start > cursor {
+                let emit_staging = slice_staging.saturating_add(cursor.saturating_sub(slice_start));
+                out.push((cursor, ex_start, emit_staging));
+            }
+            let ov_start = cursor.max(ex_start);
+            let ov_end = slice_end.min(ex_end);
+            skipped_total = skipped_total.saturating_add(ov_end.saturating_sub(ov_start));
+            cursor = ov_end;
+            if cursor >= slice_end {
+                break;
+            }
         }
-        if w_start >= slice_end {
-            break;
-        }
-        if w_start > cursor {
-            let emit_len = w_start.saturating_sub(cursor);
-            let staging_offset = slice_staging.saturating_add(cursor.saturating_sub(slice_start));
-            push_coalesced_copy(copies, cursor, emit_len, staging_offset);
-            *landed_total = landed_total.saturating_add(emit_len);
-        }
-        let ov_start = cursor.max(w_start);
-        let ov_end = slice_end.min(w_end);
-        *skipped_cpu_total = skipped_cpu_total.saturating_add(ov_end.saturating_sub(ov_start));
-        cursor = ov_end;
-        if cursor >= slice_end {
-            break;
+        if cursor < slice_end {
+            let emit_staging = slice_staging.saturating_add(cursor.saturating_sub(slice_start));
+            out.push((cursor, slice_end, emit_staging));
         }
     }
 
-    if cursor < slice_end {
-        let emit_len = slice_end.saturating_sub(cursor);
-        let staging_offset = slice_staging.saturating_add(cursor.saturating_sub(slice_start));
-        push_coalesced_copy(copies, cursor, emit_len, staging_offset);
-        *landed_total = landed_total.saturating_add(emit_len);
-    }
+    (out, skipped_total)
 }
 
 fn push_coalesced_copy(
@@ -631,7 +737,7 @@ mod tests {
         // Exact boundary source_work_seq == 10: page 0 (10 <= 10) disarms & lands; page 1 (11 > 10) stays Producer.
         let plan_10 = plan_safe_landing(
             &ranges,
-            ProducerDomain::ImageProducer,
+            test_img_prod(0),
             WorkSeq::new(10),
             ContentEpoch::ZERO,
             &[],
@@ -641,7 +747,9 @@ mod tests {
         assert_eq!(plan_10.pages_to_disarm, vec![PageIndex::ZERO]);
         assert_eq!(plan_10.pages_kept_producer, vec![PageIndex::new(1)]);
         assert_eq!(plan_10.landed_bytes, ByteLen::new(PAGE));
-        assert_eq!(plan_10.skipped_superseded_bytes, ByteLen::new(PAGE));
+        assert_eq!(plan_10.skipped_newer_gpu_write_bytes, ByteLen::new(PAGE));
+        assert_eq!(plan_10.skipped_newer_landing_bytes, ByteLen::ZERO);
+        assert_eq!(plan_10.skipped_superseded_bytes(), ByteLen::new(PAGE));
         assert_eq!(plan_10.skipped_cpu_overwritten_bytes, ByteLen::ZERO);
         assert_eq!(
             plan_10.copies,
@@ -655,7 +763,7 @@ mod tests {
         // At source_work_seq == 11, both pages match <= 11 and coalesce into one LandingCopy.
         let plan_11 = plan_safe_landing(
             &ranges,
-            ProducerDomain::ImageProducer,
+            test_img_prod(0),
             WorkSeq::new(11),
             ContentEpoch::ZERO,
             &[],
@@ -731,7 +839,7 @@ mod tests {
 
         let plan = plan_safe_landing(
             &ranges,
-            ProducerDomain::BufferProducer,
+            test_buf_prod(0),
             WorkSeq::new(5),
             ContentEpoch::new(10),
             &cpu_writes,
@@ -800,7 +908,7 @@ mod tests {
             .unwrap();
 
         let ticket = ReadbackTicket {
-            domain: ProducerDomain::BufferProducer,
+            owner: test_buf_prod(0),
             source_work_seq: WorkSeq::new(20),
             fence_seq: GpuFenceSeq::new(4),
             guest_content_epoch: ContentEpoch::ZERO,
@@ -813,6 +921,11 @@ mod tests {
         };
 
         let result = complete_readback_landing(&ticket, &[], &mut ledger, None).unwrap();
+        assert_eq!(result.plan.landed_bytes, ByteLen::new(PAGE));
+        assert_eq!(
+            result.plan.skipped_newer_gpu_write_bytes,
+            ByteLen::new(PAGE)
+        );
         assert_eq!(result.disarmed_pages, 2);
         assert_eq!(result.superseded_disarms, 0);
         assert_eq!(
@@ -877,7 +990,7 @@ mod tests {
             .unwrap();
 
         let ticket = ReadbackTicket {
-            domain: ProducerDomain::ImageProducer,
+            owner: test_img_prod(0),
             source_work_seq: WorkSeq::new(10),
             fence_seq: GpuFenceSeq::new(2),
             guest_content_epoch: ContentEpoch::new(1),
@@ -898,7 +1011,9 @@ mod tests {
         let res = complete_readback_landing(&ticket, &cpu_writes, &mut ledger, None).unwrap();
         assert_eq!(res.plan.landed_bytes, ByteLen::ZERO);
         assert_eq!(res.plan.skipped_cpu_overwritten_bytes, ByteLen::new(PAGE));
-        assert_eq!(res.plan.skipped_superseded_bytes, ByteLen::new(PAGE));
+        assert_eq!(res.plan.skipped_newer_gpu_write_bytes, ByteLen::new(PAGE));
+        assert_eq!(res.plan.skipped_newer_landing_bytes, ByteLen::ZERO);
+        assert_eq!(res.plan.skipped_superseded_bytes(), ByteLen::new(PAGE));
         assert_eq!(res.disarmed_pages, 1);
         assert_eq!(res.superseded_disarms, 1);
         assert_eq!(
@@ -952,7 +1067,7 @@ mod tests {
                 len: ByteLen::new(16),
                 staging_offset: ByteLen::ZERO,
             }],
-            ProducerDomain::BufferProducer,
+            test_buf_prod(0),
             WorkSeq::new(1),
             ContentEpoch::ZERO,
             &[],
@@ -967,7 +1082,7 @@ mod tests {
                 len: ByteLen::new(16),
                 staging_offset: ByteLen::new(u64::MAX - 4),
             }],
-            ProducerDomain::BufferProducer,
+            test_buf_prod(0),
             WorkSeq::new(1),
             ContentEpoch::ZERO,
             &[],
@@ -1003,7 +1118,7 @@ mod tests {
                 len: ByteLen::new(64),
                 staging_offset: ByteLen::new(16),
             }],
-            ProducerDomain::BufferProducer,
+            test_buf_prod(0),
             WorkSeq::new(1),
             ContentEpoch::ZERO,
             &[],
@@ -1082,7 +1197,7 @@ mod tests {
             .unwrap();
 
         let bad_ticket = ReadbackTicket {
-            domain: ProducerDomain::BufferProducer,
+            owner: test_buf_prod(0),
             source_work_seq: WorkSeq::new(5),
             fence_seq: GpuFenceSeq::new(1),
             guest_content_epoch: ContentEpoch::ZERO,
@@ -1155,7 +1270,7 @@ mod tests {
         }];
         let plan = plan_safe_landing(
             &ranges,
-            ProducerDomain::BufferProducer,
+            test_buf_prod(0),
             WorkSeq::new(10),
             ContentEpoch::ZERO,
             &[],
@@ -1210,7 +1325,7 @@ mod tests {
 
         let plan = plan_safe_landing(
             &ranges,
-            ProducerDomain::BufferProducer,
+            test_buf_prod(0),
             WorkSeq::new(5),
             ContentEpoch::new(1),
             &cpu_writes,
@@ -1311,19 +1426,19 @@ mod tests {
         );
 
         let ticket_epoch = ledger.current_content_epoch();
+        let p1_write_addr = GuestPAddr::new(PAGE + 0x100);
+        let p1_epoch = push_trapped_cpu_write(&mut ledger, &mut write_log, p1_write_addr, 0x80);
+        assert_eq!(p1_epoch, ContentEpoch::new(6));
+
         let (tokens, _) = ledger
             .mark_gpu_producer(
                 test_buf_prod(0),
                 GuestPAddr::ZERO,
-                ByteLen::new(PAGE),
+                ByteLen::new(2 * PAGE),
                 WorkSeq::new(10),
                 GpuFenceSeq::new(2),
             )
             .unwrap();
-
-        let p1_write_addr = GuestPAddr::new(PAGE + 0x100);
-        let p1_epoch = push_trapped_cpu_write(&mut ledger, &mut write_log, p1_write_addr, 0x80);
-        assert_eq!(p1_epoch, ContentEpoch::new(6));
 
         let mut drained = Vec::new();
         let _ = write_log.drain_all_in_order(|entry| {
@@ -1341,7 +1456,7 @@ mod tests {
         );
 
         let ticket = ReadbackTicket {
-            domain: ProducerDomain::BufferProducer,
+            owner: test_buf_prod(0),
             source_work_seq: WorkSeq::new(10),
             fence_seq: GpuFenceSeq::new(2),
             guest_content_epoch: ticket_epoch,
@@ -1394,7 +1509,7 @@ mod tests {
             )
             .unwrap();
         let empty_ticket = ReadbackTicket {
-            domain: ProducerDomain::BufferProducer,
+            owner: test_buf_prod(0),
             source_work_seq: WorkSeq::new(5),
             fence_seq: GpuFenceSeq::new(1),
             guest_content_epoch: ContentEpoch::ZERO,
@@ -1446,7 +1561,7 @@ mod tests {
             )
             .unwrap();
         let ticket = ReadbackTicket {
-            domain: ProducerDomain::BufferProducer,
+            owner: test_buf_prod(0),
             source_work_seq: WorkSeq::new(10),
             fence_seq: GpuFenceSeq::new(1),
             guest_content_epoch: ContentEpoch::ZERO,
@@ -1468,7 +1583,7 @@ mod tests {
             CpuSubrangeWrite {
                 paddr: GuestPAddr::new(0x200),
                 len: ByteLen::new(0x200),
-                epoch: ContentEpoch::new(1),
+                epoch: ContentEpoch::new(2),
             },
             CpuSubrangeWrite {
                 paddr: GuestPAddr::new(PAGE + 0x200),
@@ -1539,7 +1654,7 @@ mod tests {
         ];
         let plan = plan_safe_landing(
             &ranges,
-            ProducerDomain::BufferProducer,
+            test_buf_prod(0),
             WorkSeq::new(10),
             ContentEpoch::ZERO,
             &[],
@@ -1551,5 +1666,338 @@ mod tests {
             vec![PageIndex::ZERO, PageIndex::new(1)]
         );
         assert_eq!(plan.pages_kept_producer, vec![PageIndex::new(2)]);
+    }
+
+    #[test]
+    fn disjoint_owners_on_same_page_both_land_all_bytes_without_loss() {
+        let mut ledger = PageLedger::new(
+            2,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        let buf_a = test_buf_prod(10);
+        let buf_b = test_buf_prod(11);
+
+        let (a_tokens, _) = ledger
+            .mark_gpu_producer(
+                buf_a,
+                GuestPAddr::ZERO,
+                ByteLen::new(0x100),
+                WorkSeq::new(5),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let (b_tokens, _) = ledger
+            .mark_gpu_producer(
+                buf_b,
+                GuestPAddr::new(0x800),
+                ByteLen::new(0x100),
+                WorkSeq::new(7),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+
+        let mut guest_ram = vec![0x00_u8; usize::try_from(PAGE).unwrap()];
+        let staging_a = [0xAA_u8; 0x100];
+        let staging_b = [0xBB_u8; 0x100];
+
+        let ticket_a = ReadbackTicket {
+            owner: buf_a,
+            source_work_seq: WorkSeq::new(5),
+            fence_seq: GpuFenceSeq::new(1),
+            guest_content_epoch: ContentEpoch::ZERO,
+            page_tokens: a_tokens,
+            ranges: vec![ReadbackRange {
+                paddr: GuestPAddr::ZERO,
+                len: ByteLen::new(0x100),
+                staging_offset: ByteLen::ZERO,
+            }],
+        };
+        let res_a = complete_readback_landing(&ticket_a, &[], &mut ledger, None).unwrap();
+        assert_eq!(res_a.plan.landed_bytes, ByteLen::new(0x100));
+        assert_eq!(res_a.plan.skipped_newer_gpu_write_bytes, ByteLen::ZERO);
+        assert_eq!(res_a.plan.skipped_superseded_bytes(), ByteLen::ZERO);
+        assert_eq!(res_a.plan.pages_kept_producer, vec![PageIndex::ZERO]);
+        assert_eq!(res_a.disarmed_pages, 1);
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Producer
+        );
+        let _ = apply_landing_to_buffer(&res_a.plan, &staging_a, &mut guest_ram).unwrap();
+
+        let ticket_b = ReadbackTicket {
+            owner: buf_b,
+            source_work_seq: WorkSeq::new(7),
+            fence_seq: GpuFenceSeq::new(2),
+            guest_content_epoch: ContentEpoch::ZERO,
+            page_tokens: b_tokens,
+            ranges: vec![ReadbackRange {
+                paddr: GuestPAddr::new(0x800),
+                len: ByteLen::new(0x100),
+                staging_offset: ByteLen::ZERO,
+            }],
+        };
+        let res_b = complete_readback_landing(&ticket_b, &[], &mut ledger, None).unwrap();
+        assert_eq!(res_b.plan.landed_bytes, ByteLen::new(0x100));
+        assert_eq!(res_b.plan.pages_to_disarm, vec![PageIndex::ZERO]);
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Untracked
+        );
+        assert_eq!(
+            ledger.host_page_access(HostPageIndex::ZERO),
+            HostPageAccess::ReadWrite
+        );
+        let _ = apply_landing_to_buffer(&res_b.plan, &staging_b, &mut guest_ram).unwrap();
+
+        assert!(guest_ram[..0x100].iter().all(|&b| b == 0xAA));
+        assert!(guest_ram[0x100..0x800].iter().all(|&b| b == 0x00));
+        assert!(guest_ram[0x800..0x900].iter().all(|&b| b == 0xBB));
+    }
+
+    #[test]
+    fn out_of_order_landing_blocks_older_readback_via_landed_work_seq() {
+        let mut ledger = PageLedger::new(
+            2,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        let owner = test_img_prod(20);
+        let (r1_tokens, _) = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::ZERO,
+                ByteLen::new(PAGE),
+                WorkSeq::new(5),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let (r2_tokens, _) = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::ZERO,
+                ByteLen::new(PAGE),
+                WorkSeq::new(7),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+
+        let page_len = usize::try_from(PAGE).unwrap();
+        let staging_r1 = vec![0x55_u8; page_len];
+        let staging_r2 = vec![0x77_u8; page_len];
+        let mut guest_ram = vec![0x00_u8; page_len];
+
+        let r2 = ReadbackTicket {
+            owner,
+            source_work_seq: WorkSeq::new(7),
+            fence_seq: GpuFenceSeq::new(2),
+            guest_content_epoch: ContentEpoch::ZERO,
+            page_tokens: r2_tokens,
+            ranges: vec![ReadbackRange {
+                paddr: GuestPAddr::ZERO,
+                len: ByteLen::new(PAGE),
+                staging_offset: ByteLen::ZERO,
+            }],
+        };
+        let res2 = complete_readback_landing(&r2, &[], &mut ledger, None).unwrap();
+        assert_eq!(res2.plan.landed_bytes, ByteLen::new(PAGE));
+        let _ = apply_landing_to_buffer(&res2.plan, &staging_r2, &mut guest_ram).unwrap();
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Untracked
+        );
+
+        let r1 = ReadbackTicket {
+            owner,
+            source_work_seq: WorkSeq::new(5),
+            fence_seq: GpuFenceSeq::new(1),
+            guest_content_epoch: ContentEpoch::ZERO,
+            page_tokens: r1_tokens,
+            ranges: vec![ReadbackRange {
+                paddr: GuestPAddr::ZERO,
+                len: ByteLen::new(PAGE),
+                staging_offset: ByteLen::ZERO,
+            }],
+        };
+        let res1 = complete_readback_landing(&r1, &[], &mut ledger, None).unwrap();
+        assert_eq!(res1.plan.landed_bytes, ByteLen::ZERO);
+        assert_eq!(res1.plan.skipped_newer_gpu_write_bytes, ByteLen::ZERO);
+        assert_eq!(res1.plan.skipped_newer_landing_bytes, ByteLen::new(PAGE));
+        assert_eq!(res1.plan.skipped_superseded_bytes(), ByteLen::new(PAGE));
+        assert_eq!(res1.plan.copies, Vec::new());
+        let _ = apply_landing_to_buffer(&res1.plan, &staging_r1, &mut guest_ram).unwrap();
+        assert!(guest_ram.iter().all(|&b| b == 0x77));
+    }
+
+    #[test]
+    fn complete_readback_landing_rejects_invalid_tokens_and_owners_atomically() {
+        let mut ledger = PageLedger::new(
+            4,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        let owner_a = test_buf_prod(1);
+        let owner_b = test_buf_prod(2);
+
+        let (a_tokens, _) = ledger
+            .mark_gpu_producer(
+                owner_a,
+                GuestPAddr::ZERO,
+                ByteLen::new(2 * PAGE),
+                WorkSeq::new(5),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let (b_tokens, _) = ledger
+            .mark_gpu_producer(
+                owner_b,
+                GuestPAddr::ZERO,
+                ByteLen::new(PAGE),
+                WorkSeq::new(6),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+
+        let owner_mismatch = ReadbackTicket {
+            owner: owner_a,
+            source_work_seq: WorkSeq::new(5),
+            fence_seq: GpuFenceSeq::new(1),
+            guest_content_epoch: ContentEpoch::ZERO,
+            page_tokens: b_tokens,
+            ranges: vec![ReadbackRange {
+                paddr: GuestPAddr::ZERO,
+                len: ByteLen::new(PAGE),
+                staging_offset: ByteLen::ZERO,
+            }],
+        };
+        assert_eq!(
+            complete_readback_landing(&owner_mismatch, &[], &mut ledger, None).unwrap_err(),
+            ReadbackError::OwnerMismatch {
+                expected: owner_a,
+                actual: owner_b,
+            }
+        );
+
+        let out_of_range = ReadbackTicket {
+            owner: owner_a,
+            source_work_seq: WorkSeq::new(5),
+            fence_seq: GpuFenceSeq::new(1),
+            guest_content_epoch: ContentEpoch::ZERO,
+            page_tokens: a_tokens.clone(),
+            ranges: vec![ReadbackRange {
+                paddr: GuestPAddr::ZERO,
+                len: ByteLen::new(PAGE),
+                staging_offset: ByteLen::ZERO,
+            }],
+        };
+        assert_eq!(
+            complete_readback_landing(&out_of_range, &[], &mut ledger, None).unwrap_err(),
+            ReadbackError::TokenOutsideTicketRanges {
+                page: PageIndex::new(1),
+            }
+        );
+        assert_eq!(ledger.current_content_epoch(), ContentEpoch::ZERO);
+        for err in [
+            ReadbackError::OwnerMismatch {
+                expected: owner_a,
+                actual: owner_b,
+            },
+            ReadbackError::TokenOutsideTicketRanges {
+                page: PageIndex::ZERO,
+            },
+        ] {
+            assert!(err.source().is_none());
+            assert_ne!(err.to_string(), "");
+        }
+    }
+
+    #[test]
+    fn complete_readback_landing_rejects_missing_and_duplicate_tokens_atomically() {
+        let mut ledger = PageLedger::new(
+            4,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        let owner_a = test_buf_prod(1);
+        let (a_tokens, _) = ledger
+            .mark_gpu_producer(
+                owner_a,
+                GuestPAddr::ZERO,
+                ByteLen::new(2 * PAGE),
+                WorkSeq::new(5),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+
+        let missing_token = ReadbackTicket {
+            owner: owner_a,
+            source_work_seq: WorkSeq::new(5),
+            fence_seq: GpuFenceSeq::new(1),
+            guest_content_epoch: ContentEpoch::ZERO,
+            page_tokens: vec![a_tokens[0]],
+            ranges: vec![ReadbackRange {
+                paddr: GuestPAddr::ZERO,
+                len: ByteLen::new(2 * PAGE),
+                staging_offset: ByteLen::ZERO,
+            }],
+        };
+        assert_eq!(
+            complete_readback_landing(&missing_token, &[], &mut ledger, None).unwrap_err(),
+            ReadbackError::RangeMissingArmToken {
+                page: PageIndex::new(1),
+            }
+        );
+
+        let dup_token = ReadbackTicket {
+            owner: owner_a,
+            source_work_seq: WorkSeq::new(5),
+            fence_seq: GpuFenceSeq::new(1),
+            guest_content_epoch: ContentEpoch::ZERO,
+            page_tokens: vec![a_tokens[0], a_tokens[0]],
+            ranges: vec![ReadbackRange {
+                paddr: GuestPAddr::ZERO,
+                len: ByteLen::new(PAGE),
+                staging_offset: ByteLen::ZERO,
+            }],
+        };
+        assert_eq!(
+            complete_readback_landing(&dup_token, &[], &mut ledger, None).unwrap_err(),
+            ReadbackError::DuplicatePageToken {
+                page: PageIndex::ZERO,
+            }
+        );
+
+        assert_eq!(ledger.current_content_epoch(), ContentEpoch::ZERO);
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Producer
+        );
+        for err in [
+            ReadbackError::RangeMissingArmToken {
+                page: PageIndex::ZERO,
+            },
+            ReadbackError::DuplicatePageToken {
+                page: PageIndex::ZERO,
+            },
+        ] {
+            assert!(err.source().is_none());
+            assert_ne!(err.to_string(), "");
+        }
     }
 }

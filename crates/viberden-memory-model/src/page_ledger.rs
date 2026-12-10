@@ -1355,18 +1355,44 @@ impl PageLedger {
         confirmed_work_seq: WorkSeq,
     ) -> Result<DisarmOutcome, PageLedgerError> {
         self.validate_page(token.page)?;
+        let (page_start, _) = page_byte_bounds(token.page);
+        self.disarm_gpu_producer_ranges(
+            token,
+            &[(GuestPAddr::new(page_start), ByteLen::new(GUEST_PAGE_SIZE))],
+            confirmed_work_seq,
+        )
+    }
+
+    /// Disarms only matching extents of `token.owner` intersecting `ranges` within `token.page`,
+    /// preserving untouched sub-ranges of the same page (`Rule 3–4`, `§7.3 Rule 1`).
+    pub fn disarm_gpu_producer_ranges(
+        &mut self,
+        token: ProducerArmToken,
+        ranges: &[(GuestPAddr, ByteLen)],
+        confirmed_work_seq: WorkSeq,
+    ) -> Result<DisarmOutcome, PageLedgerError> {
+        self.validate_page(token.page)?;
+        for &(paddr, len) in ranges {
+            let _ = self.validate_byte_range(paddr, len)?;
+        }
+
         let (page_start, page_end) = page_byte_bounds(token.page);
+        let mut clipped = Vec::with_capacity(ranges.len());
+        for &(paddr, len) in ranges {
+            let start = paddr.get().max(page_start);
+            let end = paddr.get().saturating_add(len.get()).min(page_end);
+            clipped.push((start, end));
+        }
+        merge_u64_intervals(&mut clipped);
+        if clipped.is_empty() {
+            return Ok(DisarmOutcome::NotActive);
+        }
+
         let (has_intersecting, has_matching, max_gen, max_work) = self
             .producer_extents
             .get(&token.owner)
             .map_or((false, false, 0, WorkSeq::ZERO), |exts| {
-                summarize_owner_page_extents(
-                    exts,
-                    page_start,
-                    page_end,
-                    token.arm_gen,
-                    confirmed_work_seq,
-                )
+                summarize_owner_intervals_extents(exts, &clipped, token.arm_gen, confirmed_work_seq)
             });
 
         if !has_intersecting {
@@ -1383,9 +1409,11 @@ impl PageLedger {
 
         let owner_still_on_page = if let Some(extents) = self.producer_extents.get_mut(&token.owner)
         {
-            subtract_extent_range(extents, page_start, page_end, |ext| {
-                ext.arm_gen == token.arm_gen && ext.work_seq.get() <= confirmed_work_seq.get()
-            });
+            for &(cut_start, cut_end) in &clipped {
+                subtract_extent_range(extents, cut_start, cut_end, |ext| {
+                    ext.arm_gen == token.arm_gen && ext.work_seq.get() <= confirmed_work_seq.get()
+                });
+            }
             if extents.is_empty() {
                 let _ = self.producer_extents.remove(&token.owner);
                 false
@@ -1572,6 +1600,80 @@ impl PageLedger {
             })
         });
         Ok(has_newer)
+    }
+
+    /// Returns merged `[start, end)` intervals inside `[paddr, paddr + len)` where `owner` holds
+    /// a live GPU producer extent matching `(arm_gen, <= max_work_seq)` (`§7.3` Rule 1/3).
+    pub fn owner_active_disarmable_intervals(
+        &self,
+        owner: ProducerOwner,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        arm_gen: u64,
+        max_work_seq: WorkSeq,
+    ) -> Result<Vec<(u64, u64)>, PageLedgerError> {
+        let _ = self.validate_byte_range(paddr, len)?;
+        let range_start = paddr.get();
+        let range_end = range_start.saturating_add(len.get());
+        let Some(extents) = self.producer_extents.get(&owner) else {
+            return Ok(Vec::new());
+        };
+        let mut intervals = Vec::new();
+        for ext in extents {
+            if ext.arm_gen == arm_gen && ext.work_seq.get() <= max_work_seq.get() {
+                intervals.push((
+                    ext.paddr.get().max(range_start),
+                    ext.end_paddr().min(range_end),
+                ));
+            }
+        }
+        // `merge_u64_intervals` drops any clipped pair where `start >= end`.
+        merge_u64_intervals(&mut intervals);
+        Ok(intervals)
+    }
+
+    /// Evaluates `page` after landing `landed_ranges` for `(owner, arm_gen, confirmed_work_seq)`:
+    /// returns `(has_disarmable_extent, page_keeps_producer_after)` (`§7.2`–`§7.3`).
+    pub fn page_would_keep_producer_after_landing(
+        &self,
+        page: PageIndex,
+        owner: ProducerOwner,
+        arm_gen: u64,
+        confirmed_work_seq: WorkSeq,
+        landed_ranges: &[(u64, u64)],
+    ) -> Result<(bool, bool), PageLedgerError> {
+        self.validate_page(page)?;
+        let Some(owners) = self.page_producers.get(&page) else {
+            return Ok((false, false));
+        };
+        let has_sibling = owners.iter().any(|&other| other != owner);
+        let (page_start, page_end) = page_byte_bounds(page);
+        let mut landed = Vec::with_capacity(landed_ranges.len());
+        for &(s, e) in landed_ranges {
+            landed.push((s.max(page_start), e.min(page_end)));
+        }
+        merge_u64_intervals(&mut landed);
+
+        let mut has_disarmable = false;
+        let mut owner_keeps = false;
+        if let Some(extents) = self.producer_extents.get(&owner) {
+            for ext in extents {
+                let s = ext.paddr.get().max(page_start);
+                let e = ext.end_paddr().min(page_end);
+                if s >= e {
+                    continue;
+                }
+                if ext.arm_gen == arm_gen && ext.work_seq.get() <= confirmed_work_seq.get() {
+                    has_disarmable = true;
+                    if !intervals_cover_range(&landed, s, e) {
+                        owner_keeps = true;
+                    }
+                } else {
+                    owner_keeps = true;
+                }
+            }
+        }
+        Ok((has_disarmable, has_sibling || owner_keeps))
     }
 
     /// Returns live GPU producer extents of `owner` intersecting `page`.
@@ -2099,10 +2201,9 @@ fn extent_slice_intersects_range(extents: &[ProducerExtent], start: u64, end: u6
         .any(|ext| ext.paddr.get() < end && ext.end_paddr() > start)
 }
 
-fn summarize_owner_page_extents(
+fn summarize_owner_intervals_extents(
     extents: &[ProducerExtent],
-    start: u64,
-    end: u64,
+    intervals: &[(u64, u64)],
     token_gen: u64,
     confirmed_work: WorkSeq,
 ) -> (bool, bool, u64, WorkSeq) {
@@ -2111,7 +2212,10 @@ fn summarize_owner_page_extents(
     let mut max_gen = 0_u64;
     let mut max_work = 0_u64;
     for ext in extents {
-        if ext.paddr.get() < end && ext.end_paddr() > start {
+        let intersects = intervals
+            .iter()
+            .any(|&(start, end)| ext.paddr.get() < end && ext.end_paddr() > start);
+        if intersects {
             has_intersecting = true;
             max_gen = max_gen.max(ext.arm_gen);
             max_work = max_work.max(ext.work_seq.get());
@@ -2182,6 +2286,12 @@ fn merge_u64_intervals(intervals: &mut Vec<(u64, u64)>) {
         }
     }
     *intervals = merged;
+}
+
+fn intervals_cover_range(sorted_merged: &[(u64, u64)], start: u64, end: u64) -> bool {
+    sorted_merged
+        .iter()
+        .any(|&(ls, le)| ls <= start && end <= le)
 }
 
 const fn page_in_range(idx: u64, start: PageIndex, end: PageIndex) -> bool {
@@ -4999,5 +5109,149 @@ mod tests {
             ByteLen::new(32_768),
         ));
         assert!(ledger.is_host_page_aligned(GuestPAddr::new(16_384), ByteLen::new(16_384)));
+    }
+
+    #[test]
+    fn disarm_gpu_producer_ranges_and_landing_queries_enforce_byte_bounds() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(4, host_4k, PageRewatchConfig::Always).unwrap();
+        let owner = test_buf_prod(120);
+        let (tok, _) = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::new(0x200),
+                ByteLen::new(0x600),
+                WorkSeq::new(5),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+
+        assert_eq!(
+            ledger
+                .disarm_gpu_producer_ranges(tok[0], &[], WorkSeq::new(5))
+                .unwrap(),
+            DisarmOutcome::NotActive
+        );
+        assert_eq!(
+            ledger
+                .disarm_gpu_producer_ranges(
+                    tok[0],
+                    &[(GuestPAddr::new(PAGE), ByteLen::new(0x200))],
+                    WorkSeq::new(5),
+                )
+                .unwrap(),
+            DisarmOutcome::NotActive
+        );
+        assert_eq!(
+            ledger
+                .disarm_gpu_producer_ranges(
+                    tok[0],
+                    &[(GuestPAddr::new(0x800), ByteLen::new(0x200))],
+                    WorkSeq::new(5),
+                )
+                .unwrap(),
+            DisarmOutcome::NotActive
+        );
+        assert_eq!(
+            ledger
+                .disarm_gpu_producer_ranges(
+                    tok[0],
+                    &[(GuestPAddr::new(0x200), ByteLen::new(0x200))],
+                    WorkSeq::new(4),
+                )
+                .unwrap(),
+            DisarmOutcome::StaleSuperseded {
+                current_arm_gen: tok[0].arm_gen,
+                latest_work_seq: WorkSeq::new(5),
+            }
+        );
+    }
+
+    #[test]
+    fn active_disarmable_intervals_and_post_landing_page_checks_enforce_exact_bytes() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(4, host_4k, PageRewatchConfig::Always).unwrap();
+        let owner = test_buf_prod(121);
+        let sibling = test_img_prod(121);
+        let (tok, _) = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::new(0x200),
+                ByteLen::new(0x600),
+                WorkSeq::new(5),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+
+        assert_eq!(
+            ledger
+                .owner_active_disarmable_intervals(
+                    owner,
+                    GuestPAddr::ZERO,
+                    ByteLen::new(PAGE),
+                    tok[0].arm_gen,
+                    WorkSeq::new(5),
+                )
+                .unwrap(),
+            vec![(0x200, 0x800)]
+        );
+        assert_eq!(
+            ledger
+                .page_would_keep_producer_after_landing(
+                    PageIndex::ZERO,
+                    owner,
+                    tok[0].arm_gen,
+                    WorkSeq::new(5),
+                    &[(0x200, 0x400), (0x400, 0x800)],
+                )
+                .unwrap(),
+            (true, false)
+        );
+        assert_eq!(
+            ledger
+                .page_would_keep_producer_after_landing(
+                    PageIndex::ZERO,
+                    owner,
+                    tok[0].arm_gen,
+                    WorkSeq::new(5),
+                    &[(0x200, 0x600)],
+                )
+                .unwrap(),
+            (true, true)
+        );
+
+        let _ = ledger
+            .mark_gpu_producer(
+                sibling,
+                GuestPAddr::new(0xA00),
+                ByteLen::new(0x100),
+                WorkSeq::new(7),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+        assert_eq!(
+            ledger
+                .page_would_keep_producer_after_landing(
+                    PageIndex::ZERO,
+                    owner,
+                    tok[0].arm_gen,
+                    WorkSeq::new(5),
+                    &[(0x200, 0x800)],
+                )
+                .unwrap(),
+            (true, true)
+        );
+        assert_eq!(
+            ledger
+                .page_would_keep_producer_after_landing(
+                    PageIndex::new(1),
+                    owner,
+                    tok[0].arm_gen,
+                    WorkSeq::new(5),
+                    &[],
+                )
+                .unwrap(),
+            (false, false)
+        );
     }
 }

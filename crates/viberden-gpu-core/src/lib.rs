@@ -8,6 +8,6 @@ pub use vrtrace::{
     AddressSpaceKind, DEFAULT_LZ4_CHUNK_BYTES, EngineState, MAX_SUBCHANNEL, MAX_TRACE_ADDRESS_BITS,
     MIN_TRACE_ADDRESS_BITS, MacroPosition, PixelFormat, PresentLayer, PresentTransform, RegWrite,
     SurfaceBacking, SurfaceMemoryLayout, SurfaceRect, SyncpointState, VRTRACE_FORMAT_VERSION,
-    VRTRACE_MAGIC, VrTraceCodec, VrTraceError, VrTraceLimits, VrTraceMetadata, VrTraceRecord,
-    Xxh3Hash128,
+    VRTRACE_MAGIC, VrTraceCodec, VrTraceDocument, VrTraceError, VrTraceLimits, VrTraceMetadata,
+    VrTraceRecord, VrTraceWriter, Xxh3Hash128,
 };

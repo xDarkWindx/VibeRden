@@ -2071,4 +2071,27 @@ mod tests {
         assert!(prof_err.source().is_some());
         assert!(ControlError::NoActiveClient.source().is_none());
     }
+
+    #[test]
+    fn estimated_payload_bytes_capped_continues_past_exact_limit_checkpoints() {
+        let req = ControlRequest::LoadTitle(Box::new(LoadTitleRequest {
+            source: TitleSource::Path(String::from("ab")),
+            title_id: TitleId::new(1),
+            title_name: String::from("cd"),
+            platform: Platform::Switch2,
+            profile: Some(TitleProfile {
+                title_id: TitleId::new(1),
+                title_name: Some(String::from("ef")),
+                policies: vec![
+                    (String::from("k1"), String::from("v1")),
+                    (String::from("k2"), String::from("v2")),
+                ],
+            }),
+        }));
+
+        assert!(req.estimated_payload_bytes_capped(6) > 6);
+        assert!(req.estimated_payload_bytes_capped(22) > 22);
+        assert!(req.estimated_payload_bytes_capped(26) > 26);
+        assert_eq!(req.estimated_payload_bytes_capped(30), 30);
+    }
 }

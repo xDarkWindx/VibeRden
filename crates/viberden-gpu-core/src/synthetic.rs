@@ -1,13 +1,20 @@
 //! Synthetic Phase 0 GPU command protocol, fragmentation-invariant [`FrontDecoder`], and
 //! `.vrtrace` v1 clear+quad trace generator (`docs/architecture.md` §8.1).
 
-use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
+use viberden_types::{
+    AddressSpaceHandle, ByteLen, ChannelHandle, FrameId, GUEST_PAGE_MASK, GUEST_PAGE_SIZE,
+    GpuVAddr, GuestPAddr, Platform, TitleId, WorkSeq,
+};
 
 use crate::pipeline::{
     GpuOp, GpuOpKind, GpuVAddrRange, MAX_TARGET_DIMENSION, PipelineError as E,
     QUAD_VERTEX_STRIDE_BYTES, QuadVertex,
 };
-use crate::vrtrace::{EngineState, RegWrite};
+use crate::vrtrace::{
+    AddressSpaceKind, EngineState, PixelFormat, PresentLayer, PresentTransform, RegWrite,
+    SurfaceBacking, SurfaceMemoryLayout, SurfaceRect, SyncpointState, VrTraceDocument,
+    VrTraceError, VrTraceLimits, VrTraceMetadata, VrTraceRecord, VrTraceWriter,
+};
 
 /// Engine class identifier for the Phase 0 synthetic clear+quad engine.
 pub const SYNTHETIC_ENGINE_CLASS: u32 = 0x594E_0001;
@@ -315,21 +322,177 @@ impl FrontDecoder {
     }
 }
 
+fn frame_step(frame: u32) -> f32 {
+    f32::from(u8::try_from(frame & 15).unwrap_or(0)) * 0.0625
+}
+
+fn synthetic_quad_bytes(frame: u32) -> Vec<u8> {
+    let t = frame_step(frame);
+    let q = |pos_ndc, color_rgba| QuadVertex {
+        pos_ndc,
+        color_rgba,
+    };
+    let [bl, br, tr, tl] = [
+        q([-0.5, -0.5], [1.0, t, 0.0, 1.0]),
+        q([0.5, -0.5], [0.0, 1.0, t, 1.0]),
+        q([0.5, 0.5], [t, 0.0, 1.0, 1.0]),
+        q([-0.5, 0.5], [1.0, 1.0, t, 1.0]),
+    ];
+    encode_quad_vertices_le(&[bl, br, tr, bl, tr, tl])
+}
+
+const VB_PADDR: GuestPAddr = GuestPAddr::new(0x1000);
+const VB_GPU_VA: GpuVAddr = GpuVAddr::new(0x10_0000);
+const TARGET_PADDR: GuestPAddr = GuestPAddr::new(0x1_0000);
+const TARGET_GPU_VA: GpuVAddr = GpuVAddr::new(0x20_0000);
+
+fn init_writer(
+    space: AddressSpaceHandle,
+    channel: ChannelHandle,
+    width: u32,
+    height: u32,
+) -> Result<VrTraceWriter, VrTraceError> {
+    use VrTraceRecord as R;
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    let target_len =
+        ByteLen::new(pixels.saturating_mul(4).saturating_add(GUEST_PAGE_MASK) & !GUEST_PAGE_MASK);
+    let meta = VrTraceMetadata {
+        platform: Platform::Switch1,
+        title_id: TitleId::new(0x0100_0000_0000_0001),
+        trace_revision: 1,
+        producer_build: String::from("viberden-synthetic"),
+        memory_layout: String::from("4gb"),
+        effective_policies: String::from("read_trap=exact"),
+        surface_width: width,
+        surface_height: height,
+    };
+    let mut w = VrTraceWriter::new(meta, VrTraceLimits::default())?;
+    w.push_record(R::AddressSpaceCreate {
+        space,
+        kind: AddressSpaceKind::Gmmu,
+        address_bits: 40,
+    })?;
+    for (gpu_va, paddr, len) in [
+        (VB_GPU_VA, VB_PADDR, ByteLen::new(GUEST_PAGE_SIZE)),
+        (TARGET_GPU_VA, TARGET_PADDR, target_len),
+    ] {
+        w.push_record(R::GmmuMap {
+            space,
+            gpu_va,
+            paddr,
+            len,
+        })?;
+    }
+    w.push_record(R::ChannelCreate {
+        channel,
+        address_space: space,
+    })?;
+    w.push_record(R::EngineState(Box::new(EngineState {
+        channel,
+        subchannel: 0,
+        engine_class: SYNTHETIC_ENGINE_CLASS,
+        qmd_addr: None,
+        regs: Vec::new(),
+        macro_ram: Vec::new(),
+        macro_positions: Vec::new(),
+    })))?;
+    w.push_record(R::SyncpointSnapshot {
+        syncpoints: vec![SyncpointState { id: 0, value: 0 }],
+    })?;
+    w.push_snapshot_memory(VB_PADDR, &synthetic_quad_bytes(1))?;
+    w.end_snapshot()?;
+    Ok(w)
+}
+
+/// Builds a deterministic synthetic `.vrtrace` v1 clear+quad document (`frame_count >= 1`).
+pub fn build_synthetic_clear_quad_trace(
+    frame_count: u32,
+    width: u32,
+    height: u32,
+) -> Result<VrTraceDocument, VrTraceError> {
+    use VrTraceError as TE;
+    use VrTraceRecord as R;
+    if frame_count == 0 {
+        return Err(TE::EmptyRange("frame_count"));
+    }
+    for (field, dim) in [("surface_width", width), ("surface_height", height)] {
+        if dim == 0 || dim > MAX_TARGET_DIMENSION {
+            return Err(TE::InvalidMetadata(field, "must be in 1..=4096"));
+        }
+    }
+    let space = AddressSpaceHandle::from_raw_parts(0, 1).ok_or(TE::UnknownReference("space"))?;
+    let channel = ChannelHandle::from_raw_parts(0, 1).ok_or(TE::UnknownReference("channel"))?;
+    let mut writer = init_writer(space, channel, width, height)?;
+    let layer = PresentLayer {
+        backing: SurfaceBacking::GpuVirtual {
+            address_space: space,
+            gpu_va: TARGET_GPU_VA,
+        },
+        layout: SurfaceMemoryLayout::Linear {
+            stride_bytes: width.saturating_mul(4),
+        },
+        width,
+        height,
+        format: PixelFormat::Rgba8Unorm,
+        crop: SurfaceRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        },
+        transform: PresentTransform::Identity,
+    };
+    for frame in 1..=frame_count {
+        let work_seq = WorkSeq::new(u64::from(frame));
+        let frame_id = FrameId::new(u64::from(frame));
+        let mut inline_words = Vec::with_capacity(14);
+        if frame == 1 {
+            inline_words.extend_from_slice(&encode_set_target_words(TARGET_GPU_VA, width, height));
+        } else {
+            let bytes = synthetic_quad_bytes(frame);
+            writer.push_record(R::CpuWrite {
+                paddr: VB_PADDR,
+                work_seq,
+                bytes,
+            })?;
+        }
+        let clear_rgba = [frame_step(frame), 0.25, 0.5, 1.0];
+        inline_words.extend_from_slice(&encode_clear_color_words(clear_rgba));
+        inline_words.extend_from_slice(&encode_draw_quad_words(VB_GPU_VA, 6));
+        writer.push_record(R::GpuSubmit {
+            channel,
+            work_seq,
+            gpfifo_entries: Vec::new(),
+            inline_words,
+        })?;
+        writer.push_record(R::Present {
+            frame_id,
+            layers: vec![layer],
+            fences: Vec::new(),
+        })?;
+    }
+    writer.push_record(R::End)?;
+    writer.finish()
+}
+
 #[cfg(test)]
 mod tests {
-    use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
+    use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, GuestPAddr, WorkSeq};
 
     use super::{
         BoundTarget, FrontDecoder, MAX_SYNTHETIC_QUAD_VERTICES, REG_TARGET_GPU_VA_HI,
         REG_TARGET_GPU_VA_LO, REG_TARGET_HEIGHT, REG_TARGET_WIDTH, SYNTHETIC_ENGINE_CLASS,
         SYNTHETIC_OP_CLEAR_COLOR, SYNTHETIC_OP_DRAW_QUAD, SYNTHETIC_OP_SET_TARGET,
-        encode_clear_color_words, encode_draw_quad_words, encode_quad_vertices_le,
-        encode_set_target_words,
+        build_synthetic_clear_quad_trace, encode_clear_color_words, encode_draw_quad_words,
+        encode_quad_vertices_le, encode_set_target_words,
     };
     use crate::pipeline::{
         GpuOp, GpuOpKind, GpuVAddrRange, MAX_TARGET_DIMENSION, PipelineError, QuadVertex,
     };
-    use crate::vrtrace::{EngineState, MacroPosition, RegWrite};
+    use crate::vrtrace::{
+        EngineState, MacroPosition, PixelFormat, PresentTransform, RegWrite, SurfaceMemoryLayout,
+        VrTraceCodec, VrTraceError, VrTraceLimits, VrTraceRecord, decode_trace, encode_trace,
+    };
 
     fn assert_send_sync<T: Send + Sync>() {}
 
@@ -778,5 +941,173 @@ mod tests {
                 240
             ))
         );
+    }
+
+    fn expected_quad_bytes_for_step(step: f32) -> Vec<u8> {
+        let bl = QuadVertex {
+            pos_ndc: [-0.5, -0.5],
+            color_rgba: [1.0, step, 0.0, 1.0],
+        };
+        let br = QuadVertex {
+            pos_ndc: [0.5, -0.5],
+            color_rgba: [0.0, 1.0, step, 1.0],
+        };
+        let tr = QuadVertex {
+            pos_ndc: [0.5, 0.5],
+            color_rgba: [step, 0.0, 1.0, 1.0],
+        };
+        let tl = QuadVertex {
+            pos_ndc: [-0.5, 0.5],
+            color_rgba: [1.0, 1.0, step, 1.0],
+        };
+        encode_quad_vertices_le(&[bl, br, tr, bl, tr, tl])
+    }
+
+    #[test]
+    fn build_synthetic_trace_rejects_invalid_args_and_aligns_target_mappings() {
+        assert_eq!(
+            build_synthetic_clear_quad_trace(0, 64, 64),
+            Err(VrTraceError::EmptyRange("frame_count"))
+        );
+        for (w, h, field) in [
+            (0, 64, "surface_width"),
+            (MAX_TARGET_DIMENSION + 1, 64, "surface_width"),
+            (64, 0, "surface_height"),
+            (64, MAX_TARGET_DIMENSION + 1, "surface_height"),
+        ] {
+            assert_eq!(
+                build_synthetic_clear_quad_trace(1, w, h),
+                Err(VrTraceError::InvalidMetadata(field, "must be in 1..=4096"))
+            );
+        }
+
+        for (w, h, expected_len) in [
+            (16_u32, 8_u32, 4096_u64),
+            (32, 32, 4096),
+            (33, 32, 8192),
+            (MAX_TARGET_DIMENSION, MAX_TARGET_DIMENSION, 67_108_864),
+        ] {
+            let doc = build_synthetic_clear_quad_trace(1, w, h).unwrap();
+            let target_map = doc.snapshot_records().iter().find_map(|rec| match rec {
+                VrTraceRecord::GmmuMap { gpu_va, len, .. }
+                    if *gpu_va == GpuVAddr::new(0x20_0000) =>
+                {
+                    Some(*len)
+                }
+                _ => None,
+            });
+            assert_eq!(target_map, Some(ByteLen::new(expected_len)));
+            let present_stride = doc.stream_records().iter().find_map(|rec| match rec {
+                VrTraceRecord::Present { layers, .. } => match layers[0].layout {
+                    SurfaceMemoryLayout::Linear { stride_bytes } => Some(stride_bytes),
+                    SurfaceMemoryLayout::TegraBlockLinear { .. } => None,
+                },
+                _ => None,
+            });
+            assert_eq!(present_stride, Some(w * 4));
+        }
+    }
+
+    #[test]
+    fn build_synthetic_trace_single_and_multi_frame_round_trip_lz4_and_decode() {
+        let one = build_synthetic_clear_quad_trace(1, 64, 32).unwrap();
+        let cpu_writes_one = one
+            .stream_records()
+            .iter()
+            .filter(|r| matches!(r, VrTraceRecord::CpuWrite { .. }))
+            .count();
+        assert_eq!(cpu_writes_one, 0);
+
+        let doc = build_synthetic_clear_quad_trace(3, 64, 32).unwrap();
+        let limits = VrTraceLimits::default();
+        let wire = encode_trace(&doc, VrTraceCodec::Lz4Chunks, &limits).unwrap();
+        let decoded = decode_trace(&wire, &limits).unwrap();
+        assert_eq!(decoded, doc);
+
+        let snap_vb = decoded
+            .materialize_snapshot_memory(GuestPAddr::new(0x1000), ByteLen::new(144), 4096)
+            .unwrap();
+        assert_eq!(snap_vb, expected_quad_bytes_for_step(0.0625));
+
+        let engine_state = decoded
+            .snapshot_records()
+            .iter()
+            .find_map(|r| match r {
+                VrTraceRecord::EngineState(s) => Some(s.as_ref()),
+                _ => None,
+            })
+            .unwrap();
+        let mut front = FrontDecoder::from_engine_state(engine_state).unwrap();
+        assert_eq!(front.bound_target(), None);
+
+        let mut cpu_writes = Vec::new();
+        let mut submits = Vec::new();
+        let mut presents = Vec::new();
+        for rec in decoded.stream_records() {
+            match rec {
+                VrTraceRecord::CpuWrite { paddr, bytes, .. } => {
+                    assert_eq!(*paddr, GuestPAddr::new(0x1000));
+                    cpu_writes.push(bytes.clone());
+                }
+                VrTraceRecord::GpuSubmit {
+                    channel,
+                    work_seq,
+                    gpfifo_entries,
+                    inline_words,
+                } => {
+                    assert_eq!(gpfifo_entries, &Vec::<u64>::new());
+                    let ops = front.push_words(*channel, *work_seq, inline_words).unwrap();
+                    assert_eq!(front.finish_submit(), Ok(()));
+                    submits.push((inline_words.len(), ops));
+                }
+                VrTraceRecord::Present { layers, .. } => {
+                    assert_eq!(layers.len(), 1);
+                    assert_eq!(layers[0].format, PixelFormat::Rgba8Unorm);
+                    assert_eq!(layers[0].transform, PresentTransform::Identity);
+                    presents.push(layers[0]);
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(cpu_writes.len(), 2);
+        assert_eq!(cpu_writes[0], expected_quad_bytes_for_step(0.125));
+        assert_eq!(cpu_writes[1], expected_quad_bytes_for_step(0.1875));
+        assert_ne!(snap_vb, cpu_writes[0]);
+        assert_ne!(cpu_writes[0], cpu_writes[1]);
+
+        assert_eq!(presents.len(), 3);
+        assert_eq!(submits.len(), 3);
+        assert_eq!(submits[0].0, 14);
+        assert_eq!(submits[1].0, 9);
+        assert_eq!(submits[2].0, 9);
+
+        let expected_colors = [
+            [0.0625_f32, 0.25, 0.5, 1.0],
+            [0.125, 0.25, 0.5, 1.0],
+            [0.1875, 0.25, 0.5, 1.0],
+        ];
+        for (idx, (_, ops)) in submits.iter().enumerate() {
+            assert_eq!(ops.len(), 2);
+            assert_eq!(
+                ops[0].kind,
+                GpuOpKind::ClearColor {
+                    target: GpuVAddr::new(0x20_0000),
+                    width: 64,
+                    height: 32,
+                    color_rgba: expected_colors[idx],
+                }
+            );
+            assert_eq!(
+                ops[1].kind,
+                GpuOpKind::DrawQuad {
+                    target: GpuVAddr::new(0x20_0000),
+                    width: 64,
+                    height: 32,
+                    vertex_gpu_va: GpuVAddr::new(0x10_0000),
+                    vertex_count: 6,
+                }
+            );
+        }
     }
 }

@@ -17,8 +17,8 @@ pub use synthetic::{
     BoundTarget, FrontDecoder, MAX_SYNTHETIC_QUAD_VERTICES, REG_TARGET_GPU_VA_HI,
     REG_TARGET_GPU_VA_LO, REG_TARGET_HEIGHT, REG_TARGET_WIDTH, SYNTHETIC_ENGINE_CLASS,
     SYNTHETIC_OP_CLEAR_COLOR, SYNTHETIC_OP_DRAW_QUAD, SYNTHETIC_OP_SET_TARGET,
-    encode_clear_color_words, encode_draw_quad_words, encode_quad_vertices_le,
-    encode_set_target_words,
+    build_synthetic_clear_quad_trace, encode_clear_color_words, encode_draw_quad_words,
+    encode_quad_vertices_le, encode_set_target_words,
 };
 pub use vrtrace::{
     AddressSpaceKind, DEFAULT_LZ4_CHUNK_BYTES, EngineState, MAX_SUBCHANNEL, MAX_TRACE_ADDRESS_BITS,

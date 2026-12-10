@@ -40,6 +40,7 @@ indexing_slicing = "deny"
 string_slice = "deny"
 todo = "deny"
 unimplemented = "deny"
+unreachable = "deny"
 unchecked_time_subtraction = "deny"
 
 # 2. Unsafe islands must be minimal and every single op justified with `// SAFETY:`.

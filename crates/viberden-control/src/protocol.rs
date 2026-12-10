@@ -379,20 +379,30 @@ pub struct ControlStatus {
 }
 
 impl ControlStatus {
-    /// Projects live [`Session`] metadata and a published [`TelemetrySnapshot`] into [`ControlStatus`].
-    #[must_use]
-    pub fn from_session(session: &Session, snapshot: &TelemetrySnapshot) -> Self {
-        Self {
+    /// Projects [`Session`] identity metadata and a published [`TelemetrySnapshot`] into [`ControlStatus`].
+    ///
+    /// Returns [`ControlError::SessionMismatch`] if `snapshot` belongs to a different session.
+    pub fn from_session(
+        session: &Session,
+        snapshot: &TelemetrySnapshot,
+    ) -> Result<Self, ControlError> {
+        if snapshot.session_id != session.id() {
+            return Err(ControlError::SessionMismatch {
+                requested: snapshot.session_id,
+                active: session.id(),
+            });
+        }
+        Ok(Self {
             build_version: session.build_info().version_tag(),
-            session_id: session.id(),
+            session_id: snapshot.session_id,
             title_id: session.title_id(),
             title_name: String::from(session.title_name()),
             platform: session.platform(),
             state: snapshot.state,
             exit_marker: snapshot.exit_marker,
             paused: snapshot.paused,
-            effective_memory_layout_gib: session.effective_memory_layout_gib(),
-            non_default_policies: session.policies().format_non_default_summary(),
+            effective_memory_layout_gib: snapshot.effective_memory_layout_gib,
+            non_default_policies: snapshot.non_default_policies.clone(),
             benchmark_valid: snapshot.benchmark_valid,
             real_fps_milli: snapshot.real_fps_milli,
             shown_fps_milli: snapshot.shown_fps_milli,
@@ -403,7 +413,7 @@ impl ControlStatus {
             last_error: snapshot.last_error.clone(),
             health: snapshot.health,
             verify_mismatches: snapshot.verify_stats.mismatches(),
-        }
+        })
     }
 }
 
@@ -1112,7 +1122,7 @@ mod tests {
             frame_ledger: FrameLedger::default(),
         });
 
-        let status = ControlStatus::from_session(&session, &snap);
+        let status = ControlStatus::from_session(&session, &snap).unwrap();
         assert_eq!(status.build_version, "606a26919071");
         assert_eq!(status.session_id.get(), 1);
         assert_eq!(status.title_id, TitleId::new(0x0400_A3A0_1EE4_C000));
@@ -1131,14 +1141,63 @@ mod tests {
         assert_eq!(status.last_error.as_deref(), Some("shader decode failed"));
         assert_eq!(status.verify_mismatches, 0);
 
+        // Mutating a quiescent policy after publishing `snap` must not make `snap`-projected status incoherent.
+        session
+            .set_quiescent_policy(
+                viberden_policy::PolicyId::FrameGen,
+                "optical_flow",
+                viberden_policy::PolicyOrigin::EnvOrCli,
+            )
+            .unwrap();
+        let coherent_status = ControlStatus::from_session(&session, &snap).unwrap();
+        assert_eq!(coherent_status.non_default_policies, "present_filter=fsr1");
+        assert!(coherent_status.benchmark_valid);
+
         session.verify_stats_mut().record_mismatch();
         let snap2 = session.publish_telemetry(FrameTelemetryInput::default());
-        let status2 = ControlStatus::from_session(&session, &snap2);
+        let status2 = ControlStatus::from_session(&session, &snap2).unwrap();
         assert_eq!(status2.verify_mismatches, 1);
         assert!(!status2.benchmark_valid);
+        assert_eq!(
+            status2.non_default_policies,
+            "present_filter=fsr1, frame_gen=optical_flow"
+        );
 
         let resp = ControlResponse::Status(Box::new(status));
         assert!(matches!(resp, ControlResponse::Status(_)));
+    }
+
+    #[test]
+    fn control_status_from_session_rejects_mismatched_session() {
+        use std::sync::Arc;
+
+        use viberden_session::{MemoryHostFs, SessionStorageRoots};
+
+        let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let cfg = |title_id: u64, title_name: &str| SessionConfig {
+            title_id: TitleId::new(title_id),
+            title_name: String::from(title_name),
+            platform: Platform::Switch2,
+            title_profile: vec![],
+            has_user_profile: false,
+            intrusive_tools: IntrusiveTools::none(),
+            storage_roots: SessionStorageRoots::default_virtual(),
+            host_fs: Arc::new(MemoryHostFs::new()),
+        };
+        let mut s1 = rt
+            .open_session(cfg(0x0400_A3A0_1EE4_C000, "Pokopia"))
+            .unwrap();
+        let s2 = rt
+            .open_session(cfg(0x0400_4860_24DE_C000, "Ocarina"))
+            .unwrap();
+        let snap = s1.publish_telemetry(FrameTelemetryInput::default());
+        assert_eq!(
+            ControlStatus::from_session(&s2, &snap),
+            Err(ControlError::SessionMismatch {
+                requested: s1.id(),
+                active: s2.id(),
+            })
+        );
     }
 
     #[test]

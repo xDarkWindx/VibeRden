@@ -11,7 +11,7 @@ use viberden_build_info::BuildIdentity;
 use viberden_policy::{PolicySet, VerifyStats};
 use viberden_types::{FrameId, PublishSeq};
 
-use crate::lifecycle::{SessionExitMarker, SessionState};
+use crate::lifecycle::{SessionExitMarker, SessionId, SessionState};
 
 /// Always-on monotonic guest health counters (`docs/architecture.md` §10.2).
 ///
@@ -307,6 +307,8 @@ pub fn is_benchmark_valid(
 /// Immutable cross-thread telemetry snapshot published under [`PublishSeq`] (§5.2, §8.6.3, §10.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TelemetrySnapshot {
+    /// Owning session ID that published this snapshot.
+    pub session_id: SessionId,
     /// Monotonic publication sequence number.
     pub publish_seq: PublishSeq,
     /// Current lifecycle state.
@@ -315,6 +317,10 @@ pub struct TelemetrySnapshot {
     pub exit_marker: SessionExitMarker,
     /// `true` when paused by the user or by `detached_surface=pause`.
     pub paused: bool,
+    /// Effective guest RAM size in GiB captured at publication time.
+    pub effective_memory_layout_gib: u8,
+    /// Compact non-default policy summary captured at publication time.
+    pub non_default_policies: String,
     /// Monotonic ID of the last presented guest frame.
     pub last_frame_id: FrameId,
     /// Total guest frames presented in this session.

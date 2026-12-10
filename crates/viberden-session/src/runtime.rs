@@ -691,10 +691,13 @@ impl Session {
         let (state, exit_marker) = self.lifecycle.state_and_exit_marker();
 
         TelemetrySnapshot {
+            session_id: self.id,
             publish_seq: self.publish_seq,
             state,
             exit_marker,
             paused: self.is_paused(),
+            effective_memory_layout_gib: self.effective_memory_layout_gib(),
+            non_default_policies: self.policies.format_non_default_summary(),
             last_frame_id: self.last_frame_id,
             presented_frames: self.presented_frames,
             real_fps_milli: input.real_fps_milli,
@@ -1253,10 +1256,13 @@ mod tests {
                 ..FrameLedger::default()
             },
         });
+        assert_eq!(snap.session_id, session.id());
         assert_eq!(snap.publish_seq, PublishSeq::new(1));
         assert_eq!(snap.state, SessionState::Running);
         assert_eq!(snap.exit_marker, SessionExitMarker::Absent);
         assert!(snap.paused);
+        assert_eq!(snap.effective_memory_layout_gib, 12);
+        assert_eq!(snap.non_default_policies, "frame_gen=optical_flow");
         assert_eq!(snap.last_frame_id, FrameId::new(1));
         assert_eq!(snap.presented_frames, 1);
         assert_eq!(snap.real_fps_milli, 60_000);

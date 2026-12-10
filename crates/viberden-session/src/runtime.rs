@@ -10,7 +10,10 @@ use std::fmt;
 use std::num::NonZeroU64;
 
 use viberden_build_info::BuildIdentity;
-use viberden_policy::{LogBudget, PolicyId, PolicyOrigin, PolicyProblem, PolicySet, VerifyStats};
+use viberden_policy::{
+    DetachedSurfaceMode, LogBudget, MemoryLayoutMode, PolicyId, PolicyOrigin, PolicyProblem,
+    PolicySet, VerifyStats,
+};
 use viberden_types::{FrameId, Platform, PublishSeq, TitleId};
 
 use crate::health::{
@@ -421,12 +424,12 @@ impl Session {
     /// Effective guest RAM layout in GiB, derived from title platform when `memory_layout=auto` (D3, §6.3).
     #[must_use]
     pub fn effective_memory_layout_gib(&self) -> u8 {
-        match self.policies.mode_name(PolicyId::MemoryLayout) {
-            "4gb" => 4,
-            "6gb" => 6,
-            "8gb" => 8,
-            "12gb" => 12,
-            _ => match self.platform {
+        match self.policies.memory_layout_mode() {
+            MemoryLayoutMode::Gb4 => 4,
+            MemoryLayoutMode::Gb6 => 6,
+            MemoryLayoutMode::Gb8 => 8,
+            MemoryLayoutMode::Gb12 => 12,
+            MemoryLayoutMode::Auto => match self.platform {
                 Platform::Switch1 => 4,
                 Platform::Switch2 => 12,
             },
@@ -486,7 +489,11 @@ impl Session {
     /// can never desynchronize from the effective policy (`PRINCIPLES.md`).
     #[must_use]
     pub fn is_detached_paused(&self) -> bool {
-        !self.surface_attached && self.policies.mode_name(PolicyId::DetachedSurface) == "pause"
+        !self.surface_attached
+            && matches!(
+                self.policies.detached_surface_mode(),
+                DetachedSurfaceMode::Pause
+            )
     }
 
     /// Updates a `Quiescent` policy on this session.

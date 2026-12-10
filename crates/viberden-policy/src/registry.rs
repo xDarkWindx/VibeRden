@@ -7,7 +7,7 @@
 //! - Automatic changes move strictly toward `Exact` (`SafeDowngrade`), never toward relaxed modes.
 //! - [`read_env_policy`] is the sole authorized production reader of `VIBERDEN_POLICY`.
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
 use crate::experiments::RETIRED_KEY_NAMES;
 use crate::spec::{
@@ -44,17 +44,62 @@ const CPU_BACKEND_SPEC: PolicySpec = PolicySpec {
     supports_verify: true,
 };
 
-const MEMORY_LAYOUT_EXACT: PolicyModeSpec = PolicyModeSpec::exact("auto");
+/// Typed modes declared for `PolicyId::MemoryLayout` (`docs/architecture.md` §6.3, §10.1).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MemoryLayoutMode {
+    /// Platform-derived default (`4 GiB` on Switch 1, `12 GiB` on Switch 2).
+    #[default]
+    Auto,
+    /// Explicit 4 GiB layout.
+    Gb4,
+    /// Explicit 6 GiB layout.
+    Gb6,
+    /// Explicit 8 GiB layout.
+    Gb8,
+    /// Explicit 12 GiB layout.
+    Gb12,
+}
+
+impl MemoryLayoutMode {
+    /// Every declared `memory_layout` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Auto, Self::Gb4, Self::Gb6, Self::Gb8, Self::Gb12];
+
+    /// Canonical lowercase mode token matching `PolicyId::MemoryLayout`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gb4 => "4gb",
+            Self::Gb6 => "6gb",
+            Self::Gb8 => "8gb",
+            Self::Gb12 => "12gb",
+        }
+    }
+
+    /// Parses a `memory_layout` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+}
+
+impl fmt::Display for MemoryLayoutMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const MEMORY_LAYOUT_EXACT: PolicyModeSpec = PolicyModeSpec::exact(MemoryLayoutMode::Auto.as_str());
 const MEMORY_LAYOUT_SPEC: PolicySpec = PolicySpec {
     name: "memory_layout",
     modes: &[
         MEMORY_LAYOUT_EXACT,
-        PolicyModeSpec::alternative("4gb", false),
-        PolicyModeSpec::alternative("6gb", false),
-        PolicyModeSpec::alternative("8gb", false),
-        PolicyModeSpec::alternative("12gb", false),
+        PolicyModeSpec::alternative(MemoryLayoutMode::Gb4.as_str(), false),
+        PolicyModeSpec::alternative(MemoryLayoutMode::Gb6.as_str(), false),
+        PolicyModeSpec::alternative(MemoryLayoutMode::Gb8.as_str(), false),
+        PolicyModeSpec::alternative(MemoryLayoutMode::Gb12.as_str(), false),
     ],
-    default_mode: "auto",
+    default_mode: MemoryLayoutMode::Auto.as_str(),
     boundary: PolicyBoundary::Session,
     requirements: &[],
     affects_shader_cache: false,
@@ -97,11 +142,56 @@ const GPU_THREADING_SPEC: PolicySpec = PolicySpec {
     supports_verify: true,
 };
 
-const READ_TRAP_EXACT: PolicyModeSpec = PolicyModeSpec::exact("owner");
+/// Typed modes declared for `PolicyId::ReadTrap` (`docs/architecture.md` §7.2, §10.1).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReadTrapMode {
+    /// Exact reference mode: arms only `Producer` pages (`read_trap=owner`).
+    #[default]
+    Owner,
+    /// Verification oracle mode: compares guest RAM against shadow resources (`read_trap=verify`).
+    Verify,
+}
+
+impl ReadTrapMode {
+    /// Every declared `read_trap` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Owner, Self::Verify];
+
+    /// Canonical lowercase mode token matching `PolicyId::ReadTrap`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Verify => "verify",
+        }
+    }
+
+    /// Parses a `read_trap` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+
+    /// Extracts [`ReadTrapMode`] from a resolved session [`PolicySet`].
+    #[must_use]
+    pub fn from_policy(policies: &PolicySet) -> Self {
+        policies.read_trap_mode()
+    }
+}
+
+impl fmt::Display for ReadTrapMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const READ_TRAP_EXACT: PolicyModeSpec = PolicyModeSpec::exact(ReadTrapMode::Owner.as_str());
 const READ_TRAP_SPEC: PolicySpec = PolicySpec {
     name: "read_trap",
-    modes: &[READ_TRAP_EXACT, PolicyModeSpec::verify("verify")],
-    default_mode: "owner",
+    modes: &[
+        READ_TRAP_EXACT,
+        PolicyModeSpec::verify(ReadTrapMode::Verify.as_str()),
+    ],
+    default_mode: ReadTrapMode::Owner.as_str(),
     boundary: PolicyBoundary::Session,
     requirements: &[],
     affects_shader_cache: false,
@@ -239,19 +329,56 @@ const TELEMETRY_LEVEL_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
-const DETACHED_SURFACE_EXACT: PolicyModeSpec = PolicyModeSpec::exact("pause");
+/// Typed modes declared for `PolicyId::DetachedSurface` (`docs/architecture.md` §15, §10.1).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DetachedSurfaceMode {
+    /// Pauses guest execution while no presentation surface is attached (`detached_surface=pause`).
+    #[default]
+    Pause,
+    /// Keeps guest running and drops detached presents cleanly (`detached_surface=discard`).
+    Discard,
+}
+
+impl DetachedSurfaceMode {
+    /// Every declared `detached_surface` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Pause, Self::Discard];
+
+    /// Canonical lowercase mode token matching `PolicyId::DetachedSurface`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Discard => "discard",
+        }
+    }
+
+    /// Parses a `detached_surface` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+}
+
+impl fmt::Display for DetachedSurfaceMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const DETACHED_SURFACE_EXACT: PolicyModeSpec =
+    PolicyModeSpec::exact(DetachedSurfaceMode::Pause.as_str());
 const DETACHED_SURFACE_SPEC: PolicySpec = PolicySpec {
     name: "detached_surface",
     modes: &[
         DETACHED_SURFACE_EXACT,
         PolicyModeSpec::relaxed(
-            "discard",
+            DetachedSurfaceMode::Discard.as_str(),
             "keeps guest running and drops presents with counter while no presentation surface is attached",
             None,
             false,
         ),
     ],
-    default_mode: "pause",
+    default_mode: DetachedSurfaceMode::Pause.as_str(),
     boundary: PolicyBoundary::Quiescent,
     requirements: &[],
     affects_shader_cache: false,
@@ -551,6 +678,25 @@ impl PolicySet {
     #[must_use]
     pub const fn mode_name(&self, id: PolicyId) -> &'static str {
         self.selections.get(id).mode.name
+    }
+
+    /// Returns the typed [`MemoryLayoutMode`] selected for `PolicyId::MemoryLayout`.
+    #[must_use]
+    pub fn memory_layout_mode(&self) -> MemoryLayoutMode {
+        MemoryLayoutMode::from_mode_name(self.mode_name(PolicyId::MemoryLayout)).unwrap_or_default()
+    }
+
+    /// Returns the typed [`DetachedSurfaceMode`] selected for `PolicyId::DetachedSurface`.
+    #[must_use]
+    pub fn detached_surface_mode(&self) -> DetachedSurfaceMode {
+        DetachedSurfaceMode::from_mode_name(self.mode_name(PolicyId::DetachedSurface))
+            .unwrap_or_default()
+    }
+
+    /// Returns the typed [`ReadTrapMode`] selected for `PolicyId::ReadTrap`.
+    #[must_use]
+    pub fn read_trap_mode(&self) -> ReadTrapMode {
+        ReadTrapMode::from_mode_name(self.mode_name(PolicyId::ReadTrap)).unwrap_or_default()
     }
 
     /// Returns the [`PolicyOrigin`] for `id`.
@@ -1025,11 +1171,12 @@ mod tests {
     use std::process::Command;
 
     use super::{
-        ENV_POLICY_VAR, FNV1A_OFFSET_BASIS, PolicyId, PolicySet, RequirementResolutionAction,
-        decide_requirement_action, fnv1a_update, read_env_policy,
+        DetachedSurfaceMode, ENV_POLICY_VAR, FNV1A_OFFSET_BASIS, MemoryLayoutMode, PolicyId,
+        PolicySet, ReadTrapMode, RequirementResolutionAction, decide_requirement_action,
+        fnv1a_update, read_env_policy,
     };
     use crate::experiments::{ACTIVE_EXPERIMENTS, RETIRED_KEY_NAMES};
-    use crate::spec::{ModeKind, PolicyOrigin, ProblemSeverity, validate_registry};
+    use crate::spec::{ModeKind, PolicyOrigin, PolicyProblem, ProblemSeverity, validate_registry};
 
     #[test]
     fn workspace_policy_registry_satisfies_all_invariants() {
@@ -1516,6 +1663,81 @@ mod tests {
                 "non_utf8 child failed: stdout={non_utf8_stdout} stderr={}",
                 String::from_utf8_lossy(&non_utf8_out.stderr)
             );
+        }
+    }
+
+    #[test]
+    fn typed_policy_mode_enums_cover_every_declared_spec_mode() {
+        let mem_spec_modes: Vec<&str> = PolicyId::MemoryLayout
+            .spec()
+            .modes
+            .iter()
+            .map(|m| m.name)
+            .collect();
+        let mem_enum_modes: Vec<&str> = MemoryLayoutMode::ALL.iter().map(|m| m.as_str()).collect();
+        assert_eq!(mem_enum_modes, mem_spec_modes);
+
+        let detached_spec_modes: Vec<&str> = PolicyId::DetachedSurface
+            .spec()
+            .modes
+            .iter()
+            .map(|m| m.name)
+            .collect();
+        let detached_enum_modes: Vec<&str> = DetachedSurfaceMode::ALL
+            .iter()
+            .map(|m| m.as_str())
+            .collect();
+        assert_eq!(detached_enum_modes, detached_spec_modes);
+
+        let trap_spec_modes: Vec<&str> = PolicyId::ReadTrap
+            .spec()
+            .modes
+            .iter()
+            .map(|m| m.name)
+            .collect();
+        let trap_enum_modes: Vec<&str> = ReadTrapMode::ALL.iter().map(|m| m.as_str()).collect();
+        assert_eq!(trap_enum_modes, trap_spec_modes);
+
+        let mut policies = PolicySet::default();
+        for &mode in MemoryLayoutMode::ALL {
+            assert_eq!(MemoryLayoutMode::from_mode_name(mode.as_str()), Some(mode));
+            let mut problems: Vec<PolicyProblem> = Vec::new();
+            let mut set = PolicySet::default();
+            set.apply_title_profile(
+                &[(String::from("memory_layout"), String::from(mode.as_str()))],
+                &[],
+                &mut problems,
+            );
+            assert_eq!(problems, Vec::new());
+            assert_eq!(set.memory_layout_mode(), mode);
+        }
+        for &mode in DetachedSurfaceMode::ALL {
+            assert_eq!(
+                DetachedSurfaceMode::from_mode_name(mode.as_str()),
+                Some(mode)
+            );
+            let problems = policies
+                .set_quiescent(
+                    PolicyId::DetachedSurface,
+                    mode.as_str(),
+                    PolicyOrigin::TitleProfile,
+                )
+                .unwrap();
+            assert_eq!(problems, Vec::new());
+            assert_eq!(policies.detached_surface_mode(), mode);
+        }
+        for &mode in ReadTrapMode::ALL {
+            assert_eq!(ReadTrapMode::from_mode_name(mode.as_str()), Some(mode));
+            let mut problems: Vec<PolicyProblem> = Vec::new();
+            let mut set = PolicySet::default();
+            set.apply_title_profile(
+                &[(String::from("read_trap"), String::from(mode.as_str()))],
+                &[],
+                &mut problems,
+            );
+            assert_eq!(problems, Vec::new());
+            assert_eq!(set.read_trap_mode(), mode);
+            assert_eq!(ReadTrapMode::from_policy(&set), mode);
         }
     }
 }

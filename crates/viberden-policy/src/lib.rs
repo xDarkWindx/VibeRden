@@ -13,8 +13,9 @@ pub use experiments::{
 };
 pub use log_budget::{LogBudget, LogDecision};
 pub use registry::{
-    ENV_POLICY_VAR, PolicyId, PolicyResolution, PolicySelection, PolicySet,
-    RequirementResolutionAction, decide_requirement_action, read_env_policy,
+    DetachedSurfaceMode, ENV_POLICY_VAR, MemoryLayoutMode, PolicyId, PolicyResolution,
+    PolicySelection, PolicySet, ReadTrapMode, RequirementResolutionAction,
+    decide_requirement_action, read_env_policy,
 };
 pub use spec::{
     ModeKind, PolicyBoundary, PolicyModeSpec, PolicyOrigin, PolicyProblem, PolicyRequirement,

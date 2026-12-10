@@ -9,31 +9,11 @@
 
 use std::fmt;
 
-use viberden_policy::{PolicyId, PolicySet, VerifyStats};
+pub use viberden_policy::ReadTrapMode;
+use viberden_policy::VerifyStats;
 use viberden_types::{ContentEpoch, GpuFenceSeq, HostRole, MappingEpoch, VisibilityState, WorkSeq};
 
 use crate::page_ledger::PageProtectionState;
-
-/// Active read-trap mode resolved from `PolicyId::ReadTrap`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ReadTrapMode {
-    /// Exact reference mode: arms only `Producer` pages (`read_trap=owner`).
-    #[default]
-    Owner,
-    /// Verification oracle mode: also checks guest RAM against live resource shadows (`read_trap=verify`).
-    Verify,
-}
-
-impl ReadTrapMode {
-    /// Extracts [`ReadTrapMode`] from a resolved session [`PolicySet`].
-    #[must_use]
-    pub fn from_policy(policies: &PolicySet) -> Self {
-        match policies.mode_name(PolicyId::ReadTrap) {
-            "verify" => Self::Verify,
-            _ => Self::Owner,
-        }
-    }
-}
 
 /// Explicit reason attached to every pure memory-coherence decision (`PRINCIPLES.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -17,6 +17,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "viberden-gpu-core"
+version = "0.1.0"
+dependencies = [
+ "viberden-types",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "viberden-memory-model"
 version = "0.1.0"
 dependencies = [
@@ -47,3 +55,9 @@ version = "0.1.0"
 dependencies = [
  "viberden-build-info",
 ]
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"

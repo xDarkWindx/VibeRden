@@ -1,8 +1,10 @@
 //! `.vrtrace` v1 domain model, validator, writer, and snapshot materialization.
 
 mod json;
+mod records;
 mod types;
 mod validator;
+mod wire;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,6 +17,8 @@ pub use types::{
     VRTRACE_MAGIC, VrTraceCodec, VrTraceError, VrTraceLimits, VrTraceMetadata, VrTraceRecord,
     Xxh3Hash128,
 };
+
+pub use wire::{decode_trace, encode_trace};
 
 use VrTraceError as E;
 use VrTraceRecord as R;

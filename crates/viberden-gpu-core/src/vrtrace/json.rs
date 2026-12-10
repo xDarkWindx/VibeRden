@@ -19,10 +19,6 @@ fn push_json_str(out: &mut String, s: &str) {
 }
 
 /// Serializes validated [`VrTraceMetadata`] into a canonical single-line RFC 8259 JSON object.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by vrtrace::wire in the next commit")
-)]
 pub(crate) fn encode_metadata(meta: &VrTraceMetadata) -> Result<Vec<u8>, E> {
     meta.validate()?;
     let plat = match meta.platform {
@@ -49,10 +45,6 @@ pub(crate) fn encode_metadata(meta: &VrTraceMetadata) -> Result<Vec<u8>, E> {
 }
 
 /// Parses and validates [`VrTraceMetadata`] from strict RFC 8259 UTF-8 JSON bytes.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by vrtrace::wire in the next commit")
-)]
 pub(crate) fn decode_metadata(bytes: &[u8]) -> Result<VrTraceMetadata, E> {
     let _ = std::str::from_utf8(bytes).map_err(|_| E::InvalidJson("invalid utf-8"))?;
     let mut p = Parser { bytes, pos: 0 };
@@ -200,6 +192,7 @@ impl Parser<'_> {
                 b'A'..=b'F' => u16::from(b.saturating_sub(b'A')).saturating_add(10),
                 _ => return Err(E::InvalidJson("invalid hex in \\uXXXX")),
             };
+            // 4 hex nibbles produce at most 0xFFFF, so shifting into `u16` never wraps.
             acc = acc.wrapping_mul(16).wrapping_add(nib);
         }
         Ok(acc)

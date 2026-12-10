@@ -9,5 +9,5 @@ pub use vrtrace::{
     MIN_TRACE_ADDRESS_BITS, MacroPosition, PixelFormat, PresentLayer, PresentTransform, RegWrite,
     SurfaceBacking, SurfaceMemoryLayout, SurfaceRect, SyncpointState, VRTRACE_FORMAT_VERSION,
     VRTRACE_MAGIC, VrTraceCodec, VrTraceDocument, VrTraceError, VrTraceLimits, VrTraceMetadata,
-    VrTraceRecord, VrTraceWriter, Xxh3Hash128,
+    VrTraceRecord, VrTraceWriter, Xxh3Hash128, decode_trace, encode_trace,
 };

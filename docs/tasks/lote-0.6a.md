@@ -121,7 +121,7 @@ Ordem obrigatória no `decode_trace(bytes, limits)` (`0.6a2`):
      - exigir `1 <= chunk_uncompressed_len <= limits.max_lz4_chunk_bytes`;
      - exigir `chunk_compressed_len > 0` e `chunk_compressed_len <= remaining_compressed.len()`;
      - exigir `total_uncompressed.checked_add(u64::from(chunk_uncompressed_len)) <= Some(uncompressed_len)` **antes** de descomprimir;
-     - chamar `lz4_flex::block::decompress(chunk_bytes, chunk_uncompressed_len)` e exigir `out.len() == chunk_uncompressed_len` (fecha decodificação curta silenciosa);
+     - chamar `lz4_flex::block::decompress_into(chunk_bytes, &mut dst)` sobre buffer de tamanho fixo exato `chunk_uncompressed_len` (impede superexpansão / bomba LZ4 no tipo `&mut [u8]`, falhando com `OutputTooSmall`) e exigir `written == chunk_uncompressed_len` (fecha decodificação curta silenciosa);
      - ao fim, exigir `total_uncompressed == uncompressed_len` e `remaining_compressed.is_empty()`.
 6. Verificar `Xxh3Hash128::of(&uncompressed) == stream_xxh3_128` (cobre todo o stream descomprimido; o cabeçalho/JSON são validados estruturalmente).
 7. Para cada registro `(tag: u16, payload_len: u32, payload)`:

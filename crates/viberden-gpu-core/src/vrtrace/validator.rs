@@ -197,6 +197,39 @@ impl VrTraceValidator {
         ensure(self.phase == Ended, E::IncompleteTrace)
     }
 
+    pub(super) fn check_snapshot_memory_range(&self, base: GuestPAddr, len: u64) -> Result<(), E> {
+        self.require_snapshot("push_snapshot_memory")?;
+        let end = base
+            .get()
+            .checked_add(len)
+            .ok_or(E::AddressOutOfRange("push_snapshot_memory"))?;
+        let no_ov = !self.has_snapshot_overlap(base.get(), end);
+        ensure(no_ov, E::OverlappingSnapshotRange(base, ByteLen::new(len)))
+    }
+
+    pub(super) fn check_snapshot_memory_caps(
+        &self,
+        new_blobs: usize,
+        extra_records: usize,
+    ) -> Result<(), E> {
+        let blobs = self.blobs.len().saturating_add(new_blobs);
+        check_cap("max_memory_blobs", blobs, self.limits.max_memory_blobs)?;
+        let recs = self.record_count.saturating_add(extra_records);
+        check_cap("max_records", recs, self.limits.max_records)
+    }
+
+    pub(super) fn has_blob(&self, hash: Xxh3Hash128) -> bool {
+        self.blobs.contains_key(&hash)
+    }
+
+    pub(super) const fn max_blob_bytes(&self) -> u32 {
+        self.limits.max_blob_bytes
+    }
+
+    pub(super) fn reserve_zero_snapshot_range(&mut self, start: u64, end: u64) {
+        self.snapshot_ranges.insert(start, end);
+    }
+
     fn require_snapshot(&self, rec: &'static str) -> Result<(), E> {
         ensure(self.phase == Snapshot, E::InvalidPhase(rec, "Snapshot"))
     }

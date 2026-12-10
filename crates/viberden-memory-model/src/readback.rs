@@ -2000,4 +2000,61 @@ mod tests {
             assert_ne!(err.to_string(), "");
         }
     }
+
+    #[test]
+    fn complete_readback_landing_rejects_epoch_exhaustion_atomically() {
+        let mut ledger = PageLedger::new(
+            2,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        let owner = test_buf_prod(99);
+        let (tokens, _) = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::ZERO,
+                ByteLen::new(0x400),
+                WorkSeq::new(5),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        ledger.set_content_epoch_for_test(ContentEpoch::new(u64::MAX));
+
+        let ticket = ReadbackTicket {
+            owner,
+            source_work_seq: WorkSeq::new(5),
+            fence_seq: GpuFenceSeq::new(1),
+            guest_content_epoch: ContentEpoch::new(u64::MAX),
+            page_tokens: tokens,
+            ranges: vec![ReadbackRange {
+                paddr: GuestPAddr::ZERO,
+                len: ByteLen::new(0x400),
+                staging_offset: ByteLen::ZERO,
+            }],
+        };
+
+        assert_eq!(
+            complete_readback_landing(&ticket, &[], &mut ledger, None).unwrap_err(),
+            ReadbackError::Ledger(PageLedgerError::EpochExhausted)
+        );
+        assert_eq!(ledger.current_content_epoch(), ContentEpoch::new(u64::MAX));
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Producer
+        );
+        assert_eq!(
+            ledger
+                .landed_work_seq_intervals_above(
+                    GuestPAddr::ZERO,
+                    ByteLen::new(PAGE),
+                    WorkSeq::ZERO
+                )
+                .unwrap(),
+            Vec::<(u64, u64)>::new()
+        );
+    }
 }

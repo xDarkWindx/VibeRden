@@ -3657,7 +3657,7 @@ mod tests {
             .mark_gpu_producer(
                 owner,
                 GuestPAddr::ZERO,
-                ByteLen::new(3 * PAGE),
+                ByteLen::new(PAGE.saturating_mul(3)),
                 WorkSeq::new(10),
                 GpuFenceSeq::new(3),
             )
@@ -3671,27 +3671,30 @@ mod tests {
                 GpuFenceSeq::new(4),
             )
             .unwrap();
-        assert_eq!(
-            ledger
-                .owner_extents_on_page(PageIndex::ZERO, owner)
-                .unwrap()[0]
-                .work_seq,
-            WorkSeq::new(10)
-        );
-        assert_eq!(
-            ledger
-                .owner_extents_on_page(PageIndex::new(1), owner)
-                .unwrap()[0]
-                .work_seq,
-            WorkSeq::new(20)
-        );
-        assert_eq!(
-            ledger
-                .owner_extents_on_page(PageIndex::new(2), owner)
-                .unwrap()[0]
-                .work_seq,
-            WorkSeq::new(10)
-        );
+
+        let p0 = ledger
+            .owner_extents_on_page(PageIndex::ZERO, owner)
+            .unwrap();
+        assert_eq!(p0.len(), 1);
+        assert_eq!(p0[0].paddr, GuestPAddr::ZERO);
+        assert_eq!(p0[0].len, ByteLen::new(PAGE));
+        assert_eq!(p0[0].work_seq, WorkSeq::new(10));
+
+        let p1 = ledger
+            .owner_extents_on_page(PageIndex::new(1), owner)
+            .unwrap();
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0].paddr, GuestPAddr::new(PAGE));
+        assert_eq!(p1[0].len, ByteLen::new(PAGE));
+        assert_eq!(p1[0].work_seq, WorkSeq::new(20));
+
+        let p2 = ledger
+            .owner_extents_on_page(PageIndex::new(2), owner)
+            .unwrap();
+        assert_eq!(p2.len(), 1);
+        assert_eq!(p2[0].paddr, GuestPAddr::new(PAGE.saturating_mul(2)));
+        assert_eq!(p2[0].len, ByteLen::new(PAGE));
+        assert_eq!(p2[0].work_seq, WorkSeq::new(10));
     }
 
     #[test]
@@ -3779,5 +3782,441 @@ mod tests {
                 (GuestPAddr::new(0x600), ByteLen::new(0x200)),
             ]
         );
+    }
+
+    #[test]
+    fn subtract_extent_range_preserves_gapped_and_exact_edge_extents() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(2, host_4k, PageRewatchConfig::Always).unwrap();
+        let owner1 = test_buf_prod(21);
+        let _ = ledger
+            .mark_gpu_producer(
+                owner1,
+                GuestPAddr::ZERO,
+                ByteLen::new(0x400),
+                WorkSeq::new(10),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                owner1,
+                GuestPAddr::new(0xC00),
+                ByteLen::new(0x400),
+                WorkSeq::new(10),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                owner1,
+                GuestPAddr::new(0x600),
+                ByteLen::new(0x200),
+                WorkSeq::new(20),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+        let exts1 = ledger
+            .owner_extents_on_page(PageIndex::ZERO, owner1)
+            .unwrap();
+        assert_eq!(exts1.len(), 3);
+        assert_eq!(
+            (exts1[0].paddr, exts1[0].len, exts1[0].work_seq),
+            (GuestPAddr::ZERO, ByteLen::new(0x400), WorkSeq::new(10))
+        );
+        assert_eq!(
+            (exts1[1].paddr, exts1[1].len, exts1[1].work_seq),
+            (
+                GuestPAddr::new(0x600),
+                ByteLen::new(0x200),
+                WorkSeq::new(20)
+            )
+        );
+        assert_eq!(
+            (exts1[2].paddr, exts1[2].len, exts1[2].work_seq),
+            (
+                GuestPAddr::new(0xC00),
+                ByteLen::new(0x400),
+                WorkSeq::new(10)
+            )
+        );
+    }
+
+    #[test]
+    fn subtract_extent_range_exact_left_and_right_edges() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(2, host_4k, PageRewatchConfig::Always).unwrap();
+        let owner2 = test_buf_prod(22);
+        let _ = ledger
+            .mark_gpu_producer(
+                owner2,
+                GuestPAddr::new(0x400),
+                ByteLen::new(0x800),
+                WorkSeq::new(10),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                owner2,
+                GuestPAddr::new(0x400),
+                ByteLen::new(0x400),
+                WorkSeq::new(20),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+        let exts2 = ledger
+            .owner_extents_on_page(PageIndex::ZERO, owner2)
+            .unwrap();
+        assert_eq!(exts2.len(), 2);
+        assert_eq!(
+            (exts2[0].paddr, exts2[0].len),
+            (GuestPAddr::new(0x400), ByteLen::new(0x400))
+        );
+        assert_eq!(
+            (exts2[1].paddr, exts2[1].len),
+            (GuestPAddr::new(0x800), ByteLen::new(0x400))
+        );
+
+        let owner3 = test_buf_prod(23);
+        let _ = ledger
+            .mark_gpu_producer(
+                owner3,
+                GuestPAddr::new(0x400),
+                ByteLen::new(0x800),
+                WorkSeq::new(10),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                owner3,
+                GuestPAddr::new(0x800),
+                ByteLen::new(0x400),
+                WorkSeq::new(20),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+        let exts3 = ledger
+            .owner_extents_on_page(PageIndex::ZERO, owner3)
+            .unwrap();
+        assert_eq!(exts3.len(), 2);
+        assert_eq!(
+            (exts3[0].paddr, exts3[0].len),
+            (GuestPAddr::new(0x400), ByteLen::new(0x400))
+        );
+        assert_eq!(
+            (exts3[1].paddr, exts3[1].len),
+            (GuestPAddr::new(0x800), ByteLen::new(0x400))
+        );
+    }
+
+    #[test]
+    fn same_owner_disarm_only_removes_matching_arm_gen_on_page() {
+        let mut ledger = PageLedger::new(
+            2,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        let owner = test_buf_prod(24);
+        let (t1, _) = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::ZERO,
+                ByteLen::new(0x800),
+                WorkSeq::new(5),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::new(0x800),
+                ByteLen::new(0x800),
+                WorkSeq::new(10),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+
+        let outcome = ledger.disarm_gpu_producer(t1[0], WorkSeq::new(10)).unwrap();
+        assert!(matches!(
+            outcome,
+            DisarmOutcome::Disarmed {
+                page_still_producer: true,
+                ..
+            }
+        ));
+        let remaining = ledger
+            .owner_extents_on_page(PageIndex::ZERO, owner)
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].paddr, GuestPAddr::new(0x800));
+        assert_eq!(remaining[0].len, ByteLen::new(0x800));
+        assert_eq!(remaining[0].work_seq, WorkSeq::new(10));
+    }
+
+    #[test]
+    fn same_owner_adjacent_pages_do_not_bleed_across_page_boundaries() {
+        let mut ledger = PageLedger::new(
+            4,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        let owner = test_buf_prod(25);
+        let (t2, _) = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::new(PAGE.saturating_mul(2)),
+                ByteLen::new(PAGE),
+                WorkSeq::new(10),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let (t0, _) = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::ZERO,
+                ByteLen::new(PAGE),
+                WorkSeq::new(20),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::new(PAGE),
+                ByteLen::new(PAGE),
+                WorkSeq::new(30),
+                GpuFenceSeq::new(3),
+            )
+            .unwrap();
+
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .buffer_producer
+                .latest_work_seq,
+            WorkSeq::new(20)
+        );
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(2))
+                .unwrap()
+                .buffer_producer
+                .latest_work_seq,
+            WorkSeq::new(10)
+        );
+        let p0 = ledger
+            .owner_extents_on_page(PageIndex::ZERO, owner)
+            .unwrap();
+        assert_eq!(p0.len(), 1);
+        assert_eq!(p0[0].paddr, GuestPAddr::ZERO);
+        assert!(
+            !ledger
+                .page_would_keep_producer_after_work(PageIndex::new(2), owner, WorkSeq::new(10))
+                .unwrap()
+        );
+
+        assert!(matches!(
+            ledger.disarm_gpu_producer(t2[0], WorkSeq::new(10)),
+            Ok(DisarmOutcome::Disarmed {
+                page_still_producer: false,
+                ..
+            })
+        ));
+        assert_eq!(
+            ledger.disarm_gpu_producer(t2[0], WorkSeq::new(10)),
+            Ok(DisarmOutcome::NotActive)
+        );
+        assert!(matches!(
+            ledger.disarm_gpu_producer(t0[0], WorkSeq::new(20)),
+            Ok(DisarmOutcome::Disarmed {
+                page_still_producer: false,
+                ..
+            })
+        ));
+        assert_eq!(
+            ledger.disarm_gpu_producer(t0[0], WorkSeq::new(20)),
+            Ok(DisarmOutcome::NotActive)
+        );
+    }
+
+    #[test]
+    fn landed_and_live_interval_queries_respect_exact_boundaries() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(2, host_4k, PageRewatchConfig::Always).unwrap();
+        ledger
+            .record_landed_work_seq(GuestPAddr::new(0x600), ByteLen::new(0x200), WorkSeq::new(8))
+            .unwrap();
+        ledger
+            .record_landed_work_seq(GuestPAddr::new(0x600), ByteLen::new(0x100), WorkSeq::new(3))
+            .unwrap();
+        assert_eq!(
+            ledger
+                .landed_work_seq_intervals_above(
+                    GuestPAddr::ZERO,
+                    ByteLen::new(PAGE),
+                    WorkSeq::new(7),
+                )
+                .unwrap(),
+            vec![(0x600, 0x800)]
+        );
+        ledger
+            .record_landed_work_seq(GuestPAddr::ZERO, ByteLen::new(0x200), WorkSeq::new(9))
+            .unwrap();
+        assert_eq!(
+            ledger
+                .landed_work_seq_intervals_above(
+                    GuestPAddr::new(0x200),
+                    ByteLen::new(0x200),
+                    WorkSeq::new(5),
+                )
+                .unwrap(),
+            Vec::<(u64, u64)>::new()
+        );
+
+        let _ = ledger
+            .mark_gpu_producer(
+                test_buf_prod(30),
+                GuestPAddr::ZERO,
+                ByteLen::new(0x200),
+                WorkSeq::new(10),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                test_buf_prod(31),
+                GuestPAddr::new(0x400),
+                ByteLen::new(0x200),
+                WorkSeq::new(10),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                test_buf_prod(32),
+                GuestPAddr::new(0x200),
+                ByteLen::new(0x100),
+                WorkSeq::new(5),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                test_buf_prod(33),
+                GuestPAddr::new(0x300),
+                ByteLen::new(0x100),
+                WorkSeq::new(3),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        assert_eq!(
+            ledger
+                .live_producer_intervals_above(
+                    GuestPAddr::new(0x200),
+                    ByteLen::new(0x200),
+                    WorkSeq::new(5),
+                )
+                .unwrap(),
+            Vec::<(u64, u64)>::new()
+        );
+        assert_eq!(
+            ledger
+                .live_producer_intervals_above(
+                    GuestPAddr::new(0x200),
+                    ByteLen::new(0x200),
+                    WorkSeq::new(4),
+                )
+                .unwrap(),
+            vec![(0x200, 0x300)]
+        );
+    }
+
+    #[test]
+    fn plan_unproduced_upload_ranges_handles_flush_and_disjoint_edges() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut plan_ledger = PageLedger::new(2, host_4k, PageRewatchConfig::Always).unwrap();
+        let _ = plan_ledger
+            .mark_gpu_producer(
+                test_buf_prod(34),
+                GuestPAddr::new(0x100),
+                ByteLen::new(0x200),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let _ = plan_ledger
+            .mark_gpu_producer(
+                test_buf_prod(35),
+                GuestPAddr::new(0x500),
+                ByteLen::new(0x100),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        assert_eq!(
+            plan_ledger
+                .plan_unproduced_upload_ranges(GuestPAddr::new(0x100), ByteLen::new(0x500))
+                .unwrap(),
+            vec![(GuestPAddr::new(0x300), ByteLen::new(0x200))]
+        );
+        assert_eq!(
+            plan_ledger
+                .plan_unproduced_upload_ranges(GuestPAddr::new(0x300), ByteLen::new(0x100))
+                .unwrap(),
+            vec![(GuestPAddr::new(0x300), ByteLen::new(0x100))]
+        );
+    }
+
+    #[test]
+    fn watch_write_recompute_pair_covers_overlap_equal_and_gapped_host_pages() {
+        let host_16k = HostPageSize::new(16_384).unwrap();
+        let mut ledger_16k = PageLedger::new(8, host_16k, PageRewatchConfig::Always).unwrap();
+        let owner = test_buf_owner(40);
+        let _ = ledger_16k
+            .watch_write(owner, GuestPAddr::ZERO, ByteLen::new(PAGE))
+            .unwrap();
+        let same_host = ledger_16k
+            .watch_write(owner, GuestPAddr::new(PAGE), ByteLen::new(PAGE))
+            .unwrap();
+        assert_eq!(same_host.transitions(), []);
+        assert_eq!(same_host.skipped_noop_host_pages(), 1);
+
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger_4k = PageLedger::new(6, host_4k, PageRewatchConfig::Always).unwrap();
+        let _ = ledger_4k
+            .watch_write(
+                owner,
+                GuestPAddr::ZERO,
+                ByteLen::new(PAGE.saturating_mul(3)),
+            )
+            .unwrap();
+        let overlapping = ledger_4k
+            .watch_write(
+                owner,
+                GuestPAddr::new(PAGE),
+                ByteLen::new(PAGE.saturating_mul(3)),
+            )
+            .unwrap();
+        assert_eq!(overlapping.skipped_noop_host_pages(), 2);
+        assert_eq!(overlapping.transitions().len(), 2);
+
+        let mut gapped_ledger = PageLedger::new(6, host_4k, PageRewatchConfig::Always).unwrap();
+        let _ = gapped_ledger
+            .watch_write(owner, GuestPAddr::ZERO, ByteLen::new(PAGE))
+            .unwrap();
+        let gapped = gapped_ledger
+            .watch_write(
+                owner,
+                GuestPAddr::new(PAGE.saturating_mul(3)),
+                ByteLen::new(PAGE),
+            )
+            .unwrap();
+        assert_eq!(gapped.skipped_noop_host_pages(), 0);
+        assert_eq!(gapped.transitions().len(), 2);
     }
 }

@@ -465,6 +465,7 @@ impl ControlQueue {
         memory_inspection_enabled: bool,
     ) -> Result<(), ControlError> {
         match request {
+            ControlRequest::LoadTitle(req) => Self::validate_load_title(req),
             ControlRequest::SendInput(cmd) => cmd
                 .validate()
                 .map_err(|err| ControlError::InvalidRequest(err.to_string())),
@@ -496,23 +497,8 @@ impl ControlQueue {
                 }
                 Ok(())
             }
-            ControlRequest::ReadMem { len, .. } => {
-                if !memory_inspection_enabled {
-                    return Err(ControlError::MemoryInspectionDisabled);
-                }
-                let bytes = len.get();
-                if bytes == 0 {
-                    return Err(ControlError::InvalidRequest(String::from(
-                        "read_mem length must be non-zero",
-                    )));
-                }
-                if bytes > self.limits.max_read_mem_bytes {
-                    return Err(ControlError::ReadMemTooLarge {
-                        requested: bytes,
-                        limit: self.limits.max_read_mem_bytes,
-                    });
-                }
-                Ok(())
+            ControlRequest::ReadMem { space, len } => {
+                self.validate_read_mem(*space, *len, memory_inspection_enabled)
             }
             ControlRequest::RejectShaders { hashes, .. } => {
                 if hashes.is_empty() {
@@ -533,6 +519,65 @@ impl ControlQueue {
             _ => Ok(()),
         }
     }
+
+    fn validate_load_title(req: &LoadTitleRequest) -> Result<(), ControlError> {
+        match &req.source {
+            TitleSource::Path(path) if path.trim().is_empty() => {
+                return Err(ControlError::InvalidRequest(String::from(
+                    "load_title path source must be non-empty",
+                )));
+            }
+            TitleSource::VirtualId(id) if id.trim().is_empty() => {
+                return Err(ControlError::InvalidRequest(String::from(
+                    "load_title virtual_id source must be non-empty",
+                )));
+            }
+            TitleSource::Path(_) | TitleSource::VirtualId(_) | TitleSource::FileDescriptor(_) => {}
+        }
+        if let Some(profile) = &req.profile {
+            if profile.title_id != req.title_id {
+                return Err(ControlError::InvalidRequest(format!(
+                    "load_title profile title_id {} does not match request title_id {}",
+                    profile.title_id, req.title_id
+                )));
+            }
+            profile.validate().map_err(ControlError::ProfileError)?;
+        }
+        Ok(())
+    }
+
+    fn validate_read_mem(
+        &self,
+        space: ReadMemSpace,
+        len: ByteLen,
+        memory_inspection_enabled: bool,
+    ) -> Result<(), ControlError> {
+        if !memory_inspection_enabled {
+            return Err(ControlError::MemoryInspectionDisabled);
+        }
+        let bytes = len.get();
+        if bytes == 0 {
+            return Err(ControlError::InvalidRequest(String::from(
+                "read_mem length must be non-zero",
+            )));
+        }
+        if bytes > self.limits.max_read_mem_bytes {
+            return Err(ControlError::ReadMemTooLarge {
+                requested: bytes,
+                limit: self.limits.max_read_mem_bytes,
+            });
+        }
+        let overflows = match space {
+            ReadMemSpace::GuestVirtual(addr) => addr.checked_add(len).is_none(),
+            ReadMemSpace::GpuVirtual(addr) => addr.checked_add(len).is_none(),
+        };
+        if overflows {
+            return Err(ControlError::InvalidRequest(String::from(
+                "read_mem address + length overflows u64",
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -550,7 +595,7 @@ mod tests {
         LoadTitleRequest, ReadMemSpace, ShaderDumpTarget,
     };
     use crate::input::{ButtonMask, InputCommand, InputDuration};
-    use crate::profile::ProfileParseError;
+    use crate::profile::{ProfileParseError, TitleProfile};
     use crate::source::TitleSource;
     use crate::surface::{Extent2D, NativeWindowHandle, PresentTargetSpec};
 
@@ -745,6 +790,147 @@ mod tests {
     }
 
     #[test]
+    fn control_queue_validates_load_title_source_and_profile() {
+        let mut queue = ControlQueue::default();
+        let tid = TitleId::new(0x0400_A3A0_1EE4_C000);
+
+        // Empty Path and VirtualId sources are rejected.
+        for bad_source in [
+            TitleSource::Path(String::from("  ")),
+            TitleSource::VirtualId(String::new()),
+        ] {
+            let err = queue
+                .enqueue(
+                    ControlRequest::LoadTitle(Box::new(LoadTitleRequest {
+                        source: bad_source,
+                        title_id: tid,
+                        title_name: String::from("Pokopia"),
+                        platform: Platform::Switch2,
+                        profile: None,
+                    })),
+                    false,
+                )
+                .unwrap_err();
+            assert!(matches!(err, ControlError::InvalidRequest(_)));
+        }
+
+        // Mismatched profile.title_id is rejected before queuing ([B4]).
+        let mismatch = queue
+            .enqueue(
+                ControlRequest::LoadTitle(Box::new(LoadTitleRequest {
+                    source: TitleSource::Path(String::from("/games/pokopia.nsp")),
+                    title_id: tid,
+                    title_name: String::from("Pokopia"),
+                    platform: Platform::Switch2,
+                    profile: Some(TitleProfile {
+                        title_id: TitleId::new(0x0400_4860_24DE_C000),
+                        title_name: Some(String::from("Ocarina")),
+                        policies: vec![],
+                    }),
+                })),
+                false,
+            )
+            .unwrap_err();
+        assert!(matches!(mismatch, ControlError::InvalidRequest(_)));
+
+        // Malformed in-memory profile (empty title_name) is rejected with ProfileError.
+        let bad_prof = queue
+            .enqueue(
+                ControlRequest::LoadTitle(Box::new(LoadTitleRequest {
+                    source: TitleSource::FileDescriptor(7),
+                    title_id: tid,
+                    title_name: String::from("Pokopia"),
+                    platform: Platform::Switch2,
+                    profile: Some(TitleProfile {
+                        title_id: tid,
+                        title_name: Some(String::new()),
+                        policies: vec![],
+                    }),
+                })),
+                false,
+            )
+            .unwrap_err();
+        assert!(matches!(bad_prof, ControlError::ProfileError(_)));
+
+        // Matching valid profile + FileDescriptor and non-empty Path sources succeed.
+        assert_eq!(
+            queue.enqueue(
+                ControlRequest::LoadTitle(Box::new(LoadTitleRequest {
+                    source: TitleSource::Path(String::from("/games/pokopia.nsp")),
+                    title_id: tid,
+                    title_name: String::from("Pokopia"),
+                    platform: Platform::Switch2,
+                    profile: None,
+                })),
+                false,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            queue.enqueue(
+                ControlRequest::LoadTitle(Box::new(LoadTitleRequest {
+                    source: TitleSource::FileDescriptor(7),
+                    title_id: tid,
+                    title_name: String::from("Pokopia"),
+                    platform: Platform::Switch2,
+                    profile: Some(TitleProfile {
+                        title_id: tid,
+                        title_name: Some(String::from("Pokopia")),
+                        policies: vec![(String::from("memory_layout"), String::from("12gb"))],
+                    }),
+                })),
+                false,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn control_queue_rejects_read_mem_u64_overflow() {
+        let mut queue = ControlQueue::default();
+
+        // ReadMem exact u64 boundary: `u64::MAX - len` accepted, `u64::MAX - len + 1` rejected ([B4]).
+        let len = ByteLen::new(64);
+        assert_eq!(
+            queue.enqueue(
+                ControlRequest::ReadMem {
+                    space: ReadMemSpace::GuestVirtual(GuestVAddr::new(u64::MAX - 64)),
+                    len,
+                },
+                true,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            queue.enqueue(
+                ControlRequest::ReadMem {
+                    space: ReadMemSpace::GpuVirtual(GpuVAddr::new(u64::MAX - 64)),
+                    len,
+                },
+                true,
+            ),
+            Ok(())
+        );
+        for overflow_space in [
+            ReadMemSpace::GuestVirtual(GuestVAddr::new(u64::MAX - 63)),
+            ReadMemSpace::GpuVirtual(GpuVAddr::new(u64::MAX - 63)),
+        ] {
+            assert_eq!(
+                queue.enqueue(
+                    ControlRequest::ReadMem {
+                        space: overflow_space,
+                        len,
+                    },
+                    true,
+                ),
+                Err(ControlError::InvalidRequest(String::from(
+                    "read_mem address + length overflows u64"
+                )))
+            );
+        }
+    }
+
+    #[test]
     fn control_status_projects_session_state_and_telemetry() {
         let mut rt = Runtime::new(
             &CLEAN_RELEASE_BUILD,
@@ -759,6 +945,8 @@ mod tests {
             intrusive_tools: IntrusiveTools::none(),
         });
         assert!(session.lifecycle().begin());
+        assert!(session.is_paused());
+        session.on_surface_attached();
         session.record_error("shader decode failed");
         let snap = session.publish_telemetry(FrameTelemetryInput {
             real_fps_milli: 60_000,

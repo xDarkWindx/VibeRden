@@ -57,8 +57,6 @@ pub enum NativeWindowHandle {
         /// Non-zero `ANativeWindow*` address.
         a_native_window: u64,
     },
-    /// Headless surface (`VK_EXT_headless_surface` / offscreen replay).
-    Headless,
 }
 
 impl NativeWindowHandle {
@@ -70,7 +68,6 @@ impl NativeWindowHandle {
             Self::Xlib { display, window } => display != 0 && window != 0,
             Self::Wayland { display, surface } => display != 0 && surface != 0,
             Self::AndroidNativeWindow { a_native_window } => a_native_window != 0,
-            Self::Headless => true,
         }
     }
 }
@@ -328,7 +325,6 @@ mod tests {
         );
         assert!(NativeWindowHandle::AndroidNativeWindow { a_native_window: 7 }.is_valid());
         assert!(!NativeWindowHandle::AndroidNativeWindow { a_native_window: 0 }.is_valid());
-        assert!(NativeWindowHandle::Headless.is_valid());
 
         assert_eq!(
             SurfaceError::InvalidHandle.to_string(),

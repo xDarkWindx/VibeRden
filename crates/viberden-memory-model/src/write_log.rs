@@ -23,7 +23,7 @@ pub struct WriteLogEntry {
     pub paddr: GuestPAddr,
     /// Byte length written.
     pub len: ByteLen,
-    /// Page `ContentEpoch` observed when the write was logged.
+    /// Session-wide [`ContentEpoch`] stamped from the shared [`crate::ContentEpochClock`] when logged.
     pub content_epoch: ContentEpoch,
 }
 
@@ -161,6 +161,9 @@ impl WriterWriteQueue {
     }
 
     /// Appends a validated write entry in FIFO order.
+    ///
+    /// Callers must sample/advance `content_epoch` from the session's shared
+    /// [`crate::ContentEpochClock`] so write-log epochs stay monotonic with [`crate::PageLedger`].
     pub fn push(
         &mut self,
         paddr: GuestPAddr,

@@ -14,17 +14,64 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use viberden_types::{
     BufferHandle, ByteLen, ContentEpoch, FrameId, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
-    HostPageIndex, HostPageSize, ImageHandle, MappingEpoch, PageIndex, QueryHandle,
+    HostPageIndex, HostPageSize, ImageHandle, MappingEpoch, PageIndex, QueryHandle, SpanSegment,
     VisibilityState, WorkSeq,
 };
+
+use crate::address_space::{ValidatedSpan, VirtualAddress};
 
 /// Number of 4 KiB guest pages allocated per demand chunk (4 MiB guest span per chunk).
 pub const PAGE_LEDGER_CHUNK_PAGES: usize = 1024;
 
 const CHUNK_PAGES_U64: u64 = PAGE_LEDGER_CHUNK_PAGES as u64;
+
+/// Shared lock-free monotonic [`ContentEpoch`] generator (`docs/architecture.md` §5.2, §7.2).
+///
+/// Shared across [`PageLedger`] and CPU/HLE write loggers so writes stamped outside the ledger
+/// remain ordered on the exact same monotonic timeline as `PageLedger` guest RAM writes.
+#[derive(Debug, Clone)]
+pub struct ContentEpochClock(Arc<AtomicU64>);
+
+impl Default for ContentEpochClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ContentEpochClock {
+    /// Creates a clean session clock starting at [`ContentEpoch::ZERO`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(ContentEpoch::ZERO.get())))
+    }
+
+    /// Reads the current monotonic [`ContentEpoch`] with `Acquire` ordering.
+    #[must_use]
+    pub fn current(&self) -> ContentEpoch {
+        ContentEpoch::new(self.0.load(Ordering::Acquire))
+    }
+
+    /// Advances the shared clock by 1, returning `EpochExhausted` without wrapping at `u64::MAX`.
+    pub fn advance(&self) -> Result<ContentEpoch, PageLedgerError> {
+        let prev = self
+            .0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_add(1)
+            })
+            .map_err(|_| PageLedgerError::EpochExhausted)?;
+        Ok(ContentEpoch::new(prev.saturating_add(1)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_for_test(&self, epoch: ContentEpoch) {
+        self.0.store(epoch.get(), Ordering::Release);
+    }
+}
 
 /// Cache / write-watch resource domain (`docs/architecture.md` §7.2).
 ///
@@ -762,12 +809,12 @@ pub struct PageLedger {
     total_guest_pages: u64,
     host_page_size: HostPageSize,
     rewatch: PageRewatchConfig,
-    current_content_epoch: ContentEpoch,
+    content_epoch_clock: ContentEpochClock,
     chunks: Vec<Option<Box<[PageRecord]>>>,
     allocated_chunks: usize,
     high_water_allocated_chunks: usize,
     next_arm_gen: u64,
-    watch_owners: BTreeMap<ResourceOwner, (PageIndex, PageIndex)>,
+    watch_owners: BTreeMap<ResourceOwner, Vec<(PageIndex, PageIndex)>>,
     producer_extents: BTreeMap<ProducerOwner, Vec<ProducerExtent>>,
     page_producers: BTreeMap<PageIndex, BTreeSet<ProducerOwner>>,
     landed_work_seq: BTreeMap<u64, (u64, WorkSeq)>,
@@ -776,11 +823,26 @@ pub struct PageLedger {
 }
 
 impl PageLedger {
-    /// Creates a clean session-owned [`PageLedger`]. Untouched chunks consume only a `None` slot.
+    /// Creates a clean session-owned [`PageLedger`] with a fresh [`ContentEpochClock`].
     pub fn new(
         total_guest_pages: u64,
         host_page_size: HostPageSize,
         rewatch: PageRewatchConfig,
+    ) -> Result<Self, PageLedgerError> {
+        Self::with_content_epoch_clock(
+            total_guest_pages,
+            host_page_size,
+            rewatch,
+            ContentEpochClock::new(),
+        )
+    }
+
+    /// Creates a clean session-owned [`PageLedger`] sharing an existing [`ContentEpochClock`].
+    pub fn with_content_epoch_clock(
+        total_guest_pages: u64,
+        host_page_size: HostPageSize,
+        rewatch: PageRewatchConfig,
+        content_epoch_clock: ContentEpochClock,
     ) -> Result<Self, PageLedgerError> {
         if total_guest_pages == 0 {
             return Err(PageLedgerError::ZeroTotalPages);
@@ -805,7 +867,7 @@ impl PageLedger {
             total_guest_pages,
             host_page_size,
             rewatch,
-            current_content_epoch: ContentEpoch::ZERO,
+            content_epoch_clock,
             chunks: vec![None; chunk_count],
             allocated_chunks: 0,
             high_water_allocated_chunks: 0,
@@ -817,6 +879,12 @@ impl PageLedger {
             host_access: BTreeMap::new(),
             counters: PageLedgerCounters::default(),
         })
+    }
+
+    /// Returns a clone of the shared session [`ContentEpochClock`].
+    #[must_use]
+    pub fn content_epoch_clock(&self) -> ContentEpochClock {
+        self.content_epoch_clock.clone()
     }
 
     /// Returns the runtime-probed [`HostPageSize`] bound to this ledger.
@@ -857,8 +925,8 @@ impl PageLedger {
 
     /// Returns the session-global monotonic [`ContentEpoch`] of the latest guest RAM write.
     #[must_use]
-    pub const fn current_content_epoch(&self) -> ContentEpoch {
-        self.current_content_epoch
+    pub fn current_content_epoch(&self) -> ContentEpoch {
+        self.content_epoch_clock.current()
     }
 
     /// Returns the maximum page [`ContentEpoch`] across `[paddr, paddr + len)`.
@@ -991,75 +1059,109 @@ impl PageLedger {
         paddr: GuestPAddr,
         len: ByteLen,
     ) -> Result<ProtectionBatch, PageLedgerError> {
-        let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
-        let domain = owner.domain();
-        let existing = self.watch_owners.get(&owner).copied();
+        self.watch_write_ranges(owner, &[(paddr, len)])
+    }
 
-        for idx in start_page.get()..end_page.get() {
-            if page_in_opt_range(idx, existing) {
-                continue;
-            }
-            let page = PageIndex::new(idx);
-            let rec = self.read_record_or_default(page);
-            let count = match domain {
-                ResourceDomain::Buffer => rec.watch_buffers,
-                ResourceDomain::Image => rec.watch_images,
-            };
-            if count.checked_add(1).is_none() {
-                return Err(PageLedgerError::RefCountOverflow { page });
+    /// Registers an idempotent multi-segment write-watch for `owner`, replacing any prior segments
+    /// owned by `owner` and arming host protection once per unique affected host page (`§7.2`).
+    pub fn watch_write_ranges(
+        &mut self,
+        owner: ResourceOwner,
+        ranges: &[(GuestPAddr, ByteLen)],
+    ) -> Result<ProtectionBatch, PageLedgerError> {
+        if ranges.is_empty() {
+            return Err(PageLedgerError::EmptyRange);
+        }
+        let mut parsed = Vec::with_capacity(ranges.len());
+        for &(paddr, len) in ranges {
+            parsed.push(self.validate_byte_range(paddr, len)?);
+        }
+        let new_ranges = normalize_page_ranges(parsed);
+        let domain = owner.domain();
+        let existing = self.watch_owners.get(&owner).cloned().unwrap_or_default();
+
+        for &(start_page, end_page) in &new_ranges {
+            for idx in start_page.get()..end_page.get() {
+                if page_in_ranges(idx, &existing) {
+                    continue;
+                }
+                let page = PageIndex::new(idx);
+                let rec = self.read_record_or_default(page);
+                let count = match domain {
+                    ResourceDomain::Buffer => rec.watch_buffers,
+                    ResourceDomain::Image => rec.watch_images,
+                };
+                if count.checked_add(1).is_none() {
+                    return Err(PageLedgerError::RefCountOverflow { page });
+                }
             }
         }
 
-        if let Some((old_start, old_end)) = existing
-            && (old_start, old_end) != (start_page, end_page)
-        {
+        for &(old_start, old_end) in &existing {
             for idx in old_start.get()..old_end.get() {
-                if !page_in_range(idx, start_page, end_page) {
+                if !page_in_ranges(idx, &new_ranges) {
                     self.remove_watch_from_page(PageIndex::new(idx), domain);
                 }
             }
         }
 
-        for idx in start_page.get()..end_page.get() {
-            if let Some(rec) = self.ensure_record_mut(PageIndex::new(idx)) {
-                if !page_in_opt_range(idx, existing) {
-                    match domain {
-                        ResourceDomain::Buffer => {
-                            rec.watch_buffers = rec.watch_buffers.saturating_add(1);
-                        }
-                        ResourceDomain::Image => {
-                            rec.watch_images = rec.watch_images.saturating_add(1);
+        for &(start_page, end_page) in &new_ranges {
+            for idx in start_page.get()..end_page.get() {
+                if let Some(rec) = self.ensure_record_mut(PageIndex::new(idx)) {
+                    if !page_in_ranges(idx, &existing) {
+                        match domain {
+                            ResourceDomain::Buffer => {
+                                rec.watch_buffers = rec.watch_buffers.saturating_add(1);
+                            }
+                            ResourceDomain::Image => {
+                                rec.watch_images = rec.watch_images.saturating_add(1);
+                            }
                         }
                     }
-                }
-                if matches!(
-                    rec.protection_state,
-                    PageProtectionState::Untracked | PageProtectionState::Quiet
-                ) {
-                    rec.protection_state = PageProtectionState::Armed;
+                    if matches!(
+                        rec.protection_state,
+                        PageProtectionState::Untracked | PageProtectionState::Quiet
+                    ) {
+                        rec.protection_state = PageProtectionState::Armed;
+                    }
                 }
             }
         }
 
-        let _ = self.watch_owners.insert(owner, (start_page, end_page));
-        match existing {
-            Some((old_start, old_end)) => {
-                Ok(self.recompute_host_page_ranges_pair(old_start, old_end, start_page, end_page))
-            }
-            None => Ok(self.recompute_host_page_range(start_page, end_page)),
-        }
+        let mut recompute_ranges = existing;
+        recompute_ranges.extend_from_slice(&new_ranges);
+        let _ = self.watch_owners.insert(owner, new_ranges);
+        Ok(self.recompute_host_page_ranges(&recompute_ranges))
     }
 
-    /// Removes `owner`'s write-watch registration idempotently across its registered span.
+    /// Registers an idempotent multi-segment write-watch covering every [`SpanSegment::Mapped`]
+    /// run captured in `span`.
+    pub fn watch_write_span<A: VirtualAddress>(
+        &mut self,
+        owner: ResourceOwner,
+        span: &ValidatedSpan<A>,
+    ) -> Result<ProtectionBatch, PageLedgerError> {
+        let mut ranges = Vec::new();
+        for &segment in span.segments_at_validation() {
+            if let SpanSegment::Mapped { paddr, len, .. } = segment {
+                ranges.push((paddr, len));
+            }
+        }
+        self.watch_write_ranges(owner, &ranges)
+    }
+
+    /// Removes `owner`'s write-watch registration idempotently across all its registered segments.
     pub fn unwatch_write(&mut self, owner: ResourceOwner) -> ProtectionBatch {
-        let Some((start_page, end_page)) = self.watch_owners.remove(&owner) else {
+        let Some(ranges) = self.watch_owners.remove(&owner) else {
             return ProtectionBatch::default();
         };
         let domain = owner.domain();
-        for idx in start_page.get()..end_page.get() {
-            self.remove_watch_from_page(PageIndex::new(idx), domain);
+        for &(start_page, end_page) in &ranges {
+            for idx in start_page.get()..end_page.get() {
+                self.remove_watch_from_page(PageIndex::new(idx), domain);
+            }
         }
-        self.recompute_host_page_range(start_page, end_page)
+        self.recompute_host_page_ranges(&ranges)
     }
 
     /// Re-arms `Quiet -> Armed` on already-watched pages inside `[paddr, paddr + len)` without
@@ -1470,10 +1572,7 @@ impl PageLedger {
                 });
             }
         }
-        let Some(next_epoch) = self.current_content_epoch.checked_next() else {
-            return Err(PageLedgerError::EpochExhausted);
-        };
-        self.current_content_epoch = next_epoch;
+        let next_epoch = self.content_epoch_clock.advance()?;
 
         let mut affected_buffers = false;
         let mut affected_images = false;
@@ -1657,38 +1756,20 @@ impl PageLedger {
         batch
     }
 
-    fn recompute_host_page_ranges_pair(
-        &mut self,
-        a_start: PageIndex,
-        a_end: PageIndex,
-        b_start: PageIndex,
-        b_end: PageIndex,
-    ) -> ProtectionBatch {
-        let a_first = self.host_page_size.host_page_of(a_start).get();
-        let a_last = self
-            .host_page_size
-            .host_page_of(PageIndex::new(a_end.get().saturating_sub(1)))
-            .get();
-        let b_first = self.host_page_size.host_page_of(b_start).get();
-        let b_last = self
-            .host_page_size
-            .host_page_of(PageIndex::new(b_end.get().saturating_sub(1)))
-            .get();
-        let ((first_lo, first_hi), (second_lo, second_hi)) = if a_first <= b_first {
-            ((a_first, a_last), (b_first, b_last))
-        } else {
-            ((b_first, b_last), (a_first, a_last))
-        };
+    fn recompute_host_page_ranges(&mut self, ranges: &[(PageIndex, PageIndex)]) -> ProtectionBatch {
+        let mut hp_intervals: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for &(start_page, end_page) in ranges {
+            let first_hp = self.host_page_size.host_page_of(start_page).get();
+            let last_hp = self
+                .host_page_size
+                .host_page_of(PageIndex::new(end_page.get().saturating_sub(1)))
+                .get();
+            hp_intervals.push((first_hp, last_hp.saturating_add(1)));
+        }
+        merge_u64_intervals(&mut hp_intervals);
         let mut batch = ProtectionBatch::default();
-        if second_lo <= first_hi {
-            for hp_raw in first_lo..=first_hi.max(second_hi) {
-                self.apply_host_page_access(HostPageIndex::new(hp_raw), &mut batch);
-            }
-        } else {
-            for hp_raw in first_lo..=first_hi {
-                self.apply_host_page_access(HostPageIndex::new(hp_raw), &mut batch);
-            }
-            for hp_raw in second_lo..=second_hi {
+        for (hp_start, hp_end) in hp_intervals {
+            for hp_raw in hp_start..hp_end {
                 self.apply_host_page_access(HostPageIndex::new(hp_raw), &mut batch);
             }
         }
@@ -1747,7 +1828,7 @@ impl PageLedger {
 
     #[cfg(test)]
     pub(crate) fn set_content_epoch_for_test(&mut self, epoch: ContentEpoch) {
-        self.current_content_epoch = epoch;
+        self.content_epoch_clock.set_for_test(epoch);
     }
 
     #[cfg(test)]
@@ -1978,26 +2059,40 @@ const fn page_in_range(idx: u64, start: PageIndex, end: PageIndex) -> bool {
     idx >= start.get() && idx < end.get()
 }
 
-const fn page_in_opt_range(idx: u64, range: Option<(PageIndex, PageIndex)>) -> bool {
-    match range {
-        Some((start, end)) => page_in_range(idx, start, end),
-        None => false,
+fn page_in_ranges(idx: u64, ranges: &[(PageIndex, PageIndex)]) -> bool {
+    ranges
+        .iter()
+        .any(|&(start, end)| page_in_range(idx, start, end))
+}
+
+fn normalize_page_ranges(mut ranges: Vec<(PageIndex, PageIndex)>) -> Vec<(PageIndex, PageIndex)> {
+    ranges.sort_unstable_by_key(|&(start, _)| start.get());
+    let mut merged: Vec<(PageIndex, PageIndex)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut()
+            && start.get() <= last.1.get()
+        {
+            last.1 = PageIndex::new(last.1.get().max(end.get()));
+        } else {
+            merged.push((start, end));
+        }
     }
+    merged
 }
 
 #[cfg(test)]
 mod tests {
     use viberden_types::{
-        BufferHandle, ByteLen, ContentEpoch, FrameId, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
-        HostPageIndex, HostPageSize, ImageHandle, MappingEpoch, PageIndex, QueryHandle,
-        VisibilityState, WorkSeq,
+        AddressSpaceHandle, BufferHandle, ByteLen, ContentEpoch, FrameId, GUEST_PAGE_SIZE,
+        GpuFenceSeq, GpuVAddr, GuestPAddr, HostPageIndex, HostPageSize, ImageHandle, MappingEpoch,
+        PageIndex, QueryHandle, VisibilityState, WorkSeq,
     };
 
     use super::{
-        CpuWriteOutcome, DisarmOutcome, EmulatorWriteKind, HostMappingEligibility, HostPageAccess,
-        PAGE_LEDGER_CHUNK_PAGES, PageLedger, PageLedgerError, PageProtectionState,
-        PageRewatchConfig, ProducerExtent, ProducerOwner, ProtectionBatch, ProtectionTransition,
-        ResourceDomain, ResourceOwner,
+        ContentEpochClock, CpuWriteOutcome, DisarmOutcome, EmulatorWriteKind,
+        HostMappingEligibility, HostPageAccess, PAGE_LEDGER_CHUNK_PAGES, PageLedger,
+        PageLedgerError, PageProtectionState, PageRewatchConfig, ProducerExtent, ProducerOwner,
+        ProtectionBatch, ProtectionTransition, ResourceDomain, ResourceOwner,
     };
 
     const PAGE: u64 = GUEST_PAGE_SIZE;
@@ -4220,5 +4315,249 @@ mod tests {
             .unwrap();
         assert_eq!(gapped.skipped_noop_host_pages(), 0);
         assert_eq!(gapped.transitions().len(), 2);
+    }
+
+    #[test]
+    fn shared_content_epoch_clock_orders_external_writers_and_exhausts_at_max() {
+        let clock = ContentEpochClock::default();
+        assert_eq!(clock.current(), ContentEpoch::ZERO);
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::with_content_epoch_clock(
+            4,
+            host_4k,
+            PageRewatchConfig::Always,
+            clock.clone(),
+        )
+        .unwrap();
+
+        let ext_epoch = clock.advance().unwrap();
+        assert_eq!(ext_epoch, ContentEpoch::new(1));
+        assert_eq!(ledger.content_epoch_clock().current(), ContentEpoch::new(1));
+        assert_eq!(ledger.current_content_epoch(), ContentEpoch::new(1));
+
+        let outcome = ledger
+            .record_guest_ram_write(
+                GuestPAddr::ZERO,
+                ByteLen::new(16),
+                EmulatorWriteKind::CpuTrapWrite,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            CpuWriteOutcome::Applied {
+                latest_content_epoch,
+                ..
+            } if latest_content_epoch == ContentEpoch::new(2)
+        ));
+        assert_eq!(clock.current(), ContentEpoch::new(2));
+
+        clock.set_for_test(ContentEpoch::new(u64::MAX));
+        assert_eq!(
+            clock.advance().unwrap_err(),
+            PageLedgerError::EpochExhausted
+        );
+        assert_eq!(
+            ledger
+                .record_guest_ram_write(
+                    GuestPAddr::ZERO,
+                    ByteLen::new(16),
+                    EmulatorWriteKind::CpuTrapWrite,
+                    None,
+                )
+                .unwrap_err(),
+            PageLedgerError::EpochExhausted
+        );
+        assert_eq!(ledger.current_content_epoch(), ContentEpoch::new(u64::MAX));
+    }
+
+    #[test]
+    fn watch_write_ranges_handles_multirange_overlap_and_resize() {
+        let host_16k = HostPageSize::new(16_384).unwrap();
+        let mut ledger = PageLedger::new(8, host_16k, PageRewatchConfig::Always).unwrap();
+        let owner = test_buf_owner(91);
+
+        assert_eq!(
+            ledger.watch_write_ranges(owner, &[]).unwrap_err(),
+            PageLedgerError::EmptyRange
+        );
+
+        let initial = ledger
+            .watch_write_ranges(
+                owner,
+                &[
+                    (GuestPAddr::new(2 * PAGE), ByteLen::new(PAGE)),
+                    (GuestPAddr::ZERO, ByteLen::new(PAGE)),
+                    (GuestPAddr::new(PAGE / 2), ByteLen::new(PAGE)),
+                ],
+            )
+            .unwrap();
+        assert_eq!(initial.transitions().len(), 1);
+        assert_eq!(initial.transitions()[0].access, HostPageAccess::ReadOnly);
+        for p in 0..3 {
+            assert_eq!(
+                ledger
+                    .page_snapshot(PageIndex::new(p))
+                    .unwrap()
+                    .watch_buffers,
+                1
+            );
+        }
+
+        let shifted = ledger
+            .watch_write_ranges(
+                owner,
+                &[
+                    (GuestPAddr::ZERO, ByteLen::new(PAGE)),
+                    (GuestPAddr::new(4 * PAGE), ByteLen::new(PAGE)),
+                ],
+            )
+            .unwrap();
+        assert_eq!(shifted.skipped_noop_host_pages(), 1);
+        assert_eq!(
+            shifted.transitions(),
+            &[ProtectionTransition {
+                start_host_page: HostPageIndex::new(1),
+                host_page_count: 1,
+                access: HostPageAccess::ReadOnly,
+            }]
+        );
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(1))
+                .unwrap()
+                .watch_buffers,
+            0
+        );
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(2))
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Untracked
+        );
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(4))
+                .unwrap()
+                .watch_buffers,
+            1
+        );
+
+        let moved_off_hp0 = ledger
+            .watch_write_ranges(owner, &[(GuestPAddr::new(4 * PAGE), ByteLen::new(PAGE))])
+            .unwrap();
+        assert_eq!(
+            moved_off_hp0.transitions(),
+            &[ProtectionTransition {
+                start_host_page: HostPageIndex::ZERO,
+                host_page_count: 1,
+                access: HostPageAccess::ReadWrite,
+            }]
+        );
+    }
+
+    #[test]
+    fn watch_write_ranges_enforces_overflow_and_unwatch() {
+        let host_16k = HostPageSize::new(16_384).unwrap();
+        let mut ledger = PageLedger::new(8, host_16k, PageRewatchConfig::Always).unwrap();
+        let owner = test_buf_owner(91);
+        let _ = ledger
+            .watch_write_ranges(owner, &[(GuestPAddr::new(4 * PAGE), ByteLen::new(PAGE))])
+            .unwrap();
+
+        ledger.set_refcounts_for_test(PageIndex::new(5), 0, 0, u32::MAX, 0);
+        assert_eq!(
+            ledger
+                .watch_write_ranges(
+                    test_buf_owner(92),
+                    &[
+                        (GuestPAddr::ZERO, ByteLen::new(PAGE)),
+                        (GuestPAddr::new(5 * PAGE), ByteLen::new(PAGE)),
+                    ],
+                )
+                .unwrap_err(),
+            PageLedgerError::RefCountOverflow {
+                page: PageIndex::new(5),
+            }
+        );
+        assert_eq!(
+            ledger.page_snapshot(PageIndex::ZERO).unwrap().watch_buffers,
+            0
+        );
+
+        let cleared = ledger.unwatch_write(owner);
+        assert_eq!(
+            cleared.transitions(),
+            &[ProtectionTransition {
+                start_host_page: HostPageIndex::new(1),
+                host_page_count: 1,
+                access: HostPageAccess::ReadWrite,
+            }]
+        );
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(4))
+                .unwrap()
+                .watch_buffers,
+            0
+        );
+        assert!(ledger.unwatch_write(owner).is_empty());
+    }
+
+    #[test]
+    fn watch_write_span_arms_mapped_segments_and_rejects_unmapped_only_span() {
+        use crate::address_space::{GmmuAddressSpace, MappingEpochClock};
+
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(8, host_4k, PageRewatchConfig::Always).unwrap();
+        let mut gmmu = GmmuAddressSpace::new(
+            AddressSpaceHandle::from_raw_parts(0, 1).unwrap(),
+            MappingEpochClock::new(),
+        );
+        gmmu.map(GpuVAddr::new(0x1000), GuestPAddr::ZERO, ByteLen::new(PAGE))
+            .unwrap();
+        gmmu.map(
+            GpuVAddr::new(0x4000),
+            GuestPAddr::new(3 * PAGE),
+            ByteLen::new(PAGE),
+        )
+        .unwrap();
+
+        let sparse_span = gmmu
+            .validate_span(GpuVAddr::new(0x1000), ByteLen::new(4 * PAGE))
+            .unwrap();
+        let batch = ledger
+            .watch_write_span(test_img_owner(93), &sparse_span)
+            .unwrap();
+        assert_eq!(batch.transitions().len(), 2);
+        assert_eq!(
+            ledger.page_snapshot(PageIndex::ZERO).unwrap().watch_images,
+            1
+        );
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(1))
+                .unwrap()
+                .watch_images,
+            0
+        );
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(3))
+                .unwrap()
+                .watch_images,
+            1
+        );
+
+        let unmapped_span = gmmu
+            .validate_span(GpuVAddr::new(0x8000), ByteLen::new(PAGE))
+            .unwrap();
+        assert_eq!(
+            ledger
+                .watch_write_span(test_img_owner(94), &unmapped_span)
+                .unwrap_err(),
+            PageLedgerError::EmptyRange
+        );
     }
 }

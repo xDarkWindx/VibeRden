@@ -239,6 +239,25 @@ const TELEMETRY_LEVEL_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
+const DETACHED_SURFACE_EXACT: PolicyModeSpec = PolicyModeSpec::exact("pause");
+const DETACHED_SURFACE_SPEC: PolicySpec = PolicySpec {
+    name: "detached_surface",
+    modes: &[
+        DETACHED_SURFACE_EXACT,
+        PolicyModeSpec::relaxed(
+            "discard",
+            "keeps guest running and drops presents with counter while no presentation surface is attached",
+            None,
+            false,
+        ),
+    ],
+    default_mode: "pause",
+    boundary: PolicyBoundary::Quiescent,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
 macro_rules! define_policy_ids {
     ($( $(#[$meta:meta])* $variant:ident => ($field:ident, $spec:ident, $exact:ident) ),+ $(,)?) => {
         /// Closed enumeration of every formal policy in VibeRden.
@@ -334,6 +353,8 @@ define_policy_ids! {
     FrameGen => (frame_gen, FRAME_GEN_SPEC, FRAME_GEN_EXACT),
     /// Optional runtime telemetry level (`off | frame | zone`, §8.2.1/§10.2; `zone` invalidates benchmarks).
     TelemetryLevel => (telemetry_level, TELEMETRY_LEVEL_SPEC, TELEMETRY_LEVEL_EXACT),
+    /// Session behavior while no presentation surface is attached (`pause | discard`, §15).
+    DetachedSurface => (detached_surface, DETACHED_SURFACE_SPEC, DETACHED_SURFACE_EXACT),
 }
 
 /// Effective selection recorded for one policy inside a [`PolicySet`].

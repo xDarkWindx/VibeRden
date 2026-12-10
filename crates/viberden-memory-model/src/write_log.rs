@@ -631,4 +631,54 @@ mod tests {
             assert_ne!(err.to_string(), "");
         }
     }
+
+    #[test]
+    fn queue_is_empty_and_overflow_rejection_counts_are_exact() {
+        let empty = WriterWriteQueue::new(WriterId::HleService(0), 2).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.overflow_rejections(), 0);
+
+        let mut bank = CpuWriteLogBank::new(1, 1).unwrap();
+        let cpu0 = WriterId::CpuCore(0);
+        let cpu1 = WriterId::CpuCore(1);
+        bank.register_writer(cpu0).unwrap();
+        assert!(matches!(
+            bank.register_writer(cpu1),
+            Err(WriteLogError::MaxWritersExceeded { limit: 1 })
+        ));
+
+        bank.push(
+            cpu0,
+            GuestPAddr::new(0x10),
+            ByteLen::new(4),
+            ContentEpoch::new(1),
+        )
+        .unwrap();
+        assert!(matches!(
+            bank.push(
+                cpu0,
+                GuestPAddr::new(0x20),
+                ByteLen::new(4),
+                ContentEpoch::new(2),
+            ),
+            Err(WriteLogError::QueueFull { .. })
+        ));
+        assert!(matches!(
+            bank.push(
+                cpu0,
+                GuestPAddr::new(0x30),
+                ByteLen::new(4),
+                ContentEpoch::new(3),
+            ),
+            Err(WriteLogError::QueueFull { .. })
+        ));
+        assert_eq!(bank.total_overflow_rejections(), 3);
+
+        let drained = bank.drain_all_in_order(|_| ControlFlow::Continue(()));
+        assert_eq!(drained.entries_drained, 1);
+
+        let removed = bank.unregister_writer(cpu0).unwrap();
+        assert!(removed.is_empty());
+        assert_eq!(removed.overflow_rejections(), 2);
+    }
 }

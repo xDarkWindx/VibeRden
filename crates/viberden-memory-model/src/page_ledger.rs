@@ -996,12 +996,9 @@ impl PageLedger {
                 let slot = rec.producer_slot_mut(domain);
                 slot.active_count = slot.active_count.saturating_add(1);
                 slot.arm_gen = slot.arm_gen.saturating_add(1);
-                if work_seq.get() > slot.latest_work_seq.get() {
-                    slot.latest_work_seq = work_seq;
-                }
-                if fence_seq.get() > slot.latest_fence_seq.get() {
-                    slot.latest_fence_seq = fence_seq;
-                }
+                slot.latest_work_seq = WorkSeq::new(slot.latest_work_seq.get().max(work_seq.get()));
+                slot.latest_fence_seq =
+                    GpuFenceSeq::new(slot.latest_fence_seq.get().max(fence_seq.get()));
 
                 tokens.push(ProducerArmToken {
                     page,
@@ -1167,9 +1164,8 @@ impl PageLedger {
             if let Some(rec) = self.ensure_record_mut(page) {
                 let next_epoch = ContentEpoch::new(rec.content_epoch.get().saturating_add(1));
                 rec.content_epoch = next_epoch;
-                if next_epoch.get() > latest_content_epoch.get() {
-                    latest_content_epoch = next_epoch;
-                }
+                latest_content_epoch =
+                    ContentEpoch::new(latest_content_epoch.get().max(next_epoch.get()));
                 affected_buffers |= rec.watch_buffers > 0;
                 affected_images |= rec.watch_images > 0;
 
@@ -1559,6 +1555,7 @@ mod tests {
                 ResourceDomain::Buffer,
             )
             .unwrap();
+        assert!(!batch_all.is_empty());
         assert_eq!(
             batch_all.transitions(),
             &[ProtectionTransition {
@@ -2521,5 +2518,209 @@ mod tests {
         for err in errors {
             assert_ne!(err.to_string(), "");
         }
+    }
+
+    #[test]
+    fn snapshot_has_any_watch_and_has_live_resources_isolate_domains() {
+        let host_16k = HostPageSize::new(16_384).unwrap();
+        let mut ledger = PageLedger::new(8, host_16k, PageRewatchConfig::Always).unwrap();
+
+        let p0 = PageIndex::ZERO;
+        let p1 = PageIndex::new(1);
+        assert!(!ledger.page_snapshot(p0).unwrap().has_any_watch());
+        let _ = ledger
+            .arm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE), ResourceDomain::Buffer)
+            .unwrap();
+        let _ = ledger
+            .arm_write_watch(
+                GuestPAddr::new(PAGE),
+                ByteLen::new(PAGE),
+                ResourceDomain::Image,
+            )
+            .unwrap();
+        assert!(ledger.page_snapshot(p0).unwrap().has_any_watch());
+        assert!(ledger.page_snapshot(p1).unwrap().has_any_watch());
+        let _ = ledger
+            .unarm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE), ResourceDomain::Buffer)
+            .unwrap();
+        assert!(!ledger.page_snapshot(p0).unwrap().has_any_watch());
+
+        assert!(!ledger.page_snapshot(p0).unwrap().has_live_resources());
+        ledger
+            .register_live_resource(GuestPAddr::ZERO, ByteLen::new(PAGE), ResourceDomain::Buffer)
+            .unwrap();
+        ledger
+            .register_live_resource(
+                GuestPAddr::new(PAGE),
+                ByteLen::new(PAGE),
+                ResourceDomain::Image,
+            )
+            .unwrap();
+        assert!(ledger.page_snapshot(p0).unwrap().has_live_resources());
+        assert!(ledger.page_snapshot(p1).unwrap().has_live_resources());
+        ledger
+            .unregister_live_resource(GuestPAddr::ZERO, ByteLen::new(PAGE), ResourceDomain::Buffer)
+            .unwrap();
+        assert!(!ledger.page_snapshot(p0).unwrap().has_live_resources());
+    }
+
+    #[test]
+    fn max_producer_ordering_and_host_alignment_handle_asymmetric_inputs() {
+        let host_16k = HostPageSize::new(16_384).unwrap();
+        let mut ledger = PageLedger::new(8, host_16k, PageRewatchConfig::Always).unwrap();
+
+        let _ = ledger
+            .mark_gpu_producer(
+                GuestPAddr::new(2 * PAGE),
+                ByteLen::new(PAGE),
+                ProducerDomain::BufferProducer,
+                WorkSeq::new(50),
+                GpuFenceSeq::new(20),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                GuestPAddr::new(2 * PAGE),
+                ByteLen::new(PAGE),
+                ProducerDomain::ImageProducer,
+                WorkSeq::new(10),
+                GpuFenceSeq::new(5),
+            )
+            .unwrap();
+        let prod_snap = ledger.page_snapshot(PageIndex::new(2)).unwrap();
+        assert_eq!(prod_snap.max_producer_work_seq(), Some(WorkSeq::new(50)));
+        assert_eq!(
+            prod_snap.max_producer_fence_seq(),
+            Some(GpuFenceSeq::new(20))
+        );
+
+        assert_eq!(
+            ledger.check_host_page_alignment(GuestPAddr::new(16_384), ByteLen::new(PAGE)),
+            HostMappingEligibility::SoftwareMmuFallback {
+                host_page_size: host_16k,
+            }
+        );
+        assert_eq!(
+            ledger.check_host_page_alignment(GuestPAddr::new(PAGE), ByteLen::new(16_384)),
+            HostMappingEligibility::SoftwareMmuFallback {
+                host_page_size: host_16k,
+            }
+        );
+    }
+
+    #[test]
+    fn volatile_streak_handles_gap_and_same_frame_rewrites() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+
+        let mut gap_ledger =
+            PageLedger::new(2, host_4k, PageRewatchConfig::learned(2, 2).unwrap()).unwrap();
+        for frame in [1_u64, 3] {
+            let _ = gap_ledger
+                .arm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE), ResourceDomain::Buffer)
+                .unwrap();
+            let _ = gap_ledger
+                .record_guest_ram_write(
+                    GuestPAddr::ZERO,
+                    ByteLen::new(16),
+                    EmulatorWriteKind::CpuTrapWrite,
+                    Some(FrameId::new(frame)),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            gap_ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Quiet
+        );
+        assert_eq!(gap_ledger.counters().volatile_promotions, 0);
+
+        let mut same_frame_ledger =
+            PageLedger::new(2, host_4k, PageRewatchConfig::learned(3, 2).unwrap()).unwrap();
+        for frame in [1_u64, 2, 2] {
+            let _ = same_frame_ledger
+                .arm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE), ResourceDomain::Buffer)
+                .unwrap();
+            let _ = same_frame_ledger
+                .record_guest_ram_write(
+                    GuestPAddr::ZERO,
+                    ByteLen::new(16),
+                    EmulatorWriteKind::CpuTrapWrite,
+                    Some(FrameId::new(frame)),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            same_frame_ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Quiet
+        );
+        assert_eq!(same_frame_ledger.counters().volatile_promotions, 0);
+        let _ = same_frame_ledger
+            .arm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE), ResourceDomain::Buffer)
+            .unwrap();
+        let _ = same_frame_ledger
+            .record_guest_ram_write(
+                GuestPAddr::ZERO,
+                ByteLen::new(16),
+                EmulatorWriteKind::CpuTrapWrite,
+                Some(FrameId::new(3)),
+            )
+            .unwrap();
+        assert_eq!(
+            same_frame_ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Volatile
+        );
+        assert_eq!(same_frame_ledger.counters().volatile_promotions, 1);
+    }
+
+    #[test]
+    fn volatile_post_demotion_resets_streaks_on_rearm() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut reset_ledger =
+            PageLedger::new(2, host_4k, PageRewatchConfig::learned(2, 1).unwrap()).unwrap();
+        for frame in [1_u64, 2] {
+            let _ = reset_ledger
+                .arm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE), ResourceDomain::Buffer)
+                .unwrap();
+            let _ = reset_ledger
+                .record_guest_ram_write(
+                    GuestPAddr::ZERO,
+                    ByteLen::new(16),
+                    EmulatorWriteKind::CpuTrapWrite,
+                    Some(FrameId::new(frame)),
+                )
+                .unwrap();
+        }
+        assert_eq!(reset_ledger.counters().volatile_promotions, 1);
+
+        let demoted = reset_ledger
+            .advance_volatile_frame(&[PageIndex::ZERO], FrameId::new(3))
+            .unwrap();
+        assert_eq!(demoted.transitions()[0].access, HostPageAccess::ReadOnly);
+        assert_eq!(reset_ledger.counters().volatile_demotions, 1);
+
+        let _ = reset_ledger
+            .record_guest_ram_write(
+                GuestPAddr::ZERO,
+                ByteLen::new(16),
+                EmulatorWriteKind::CpuTrapWrite,
+                Some(FrameId::new(3)),
+            )
+            .unwrap();
+        assert_eq!(
+            reset_ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Quiet
+        );
+        assert_eq!(reset_ledger.counters().volatile_promotions, 1);
     }
 }

@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::hash::Hash;
+use std::num::NonZeroU64;
 
 use viberden_types::{
     AddressSpaceHandle, ByteLen, DeviceAddr, GUEST_PAGE_MASK, GUEST_PAGE_SHIFT, GUEST_PAGE_SIZE,
@@ -635,19 +636,23 @@ impl Iterator for SpanIter<'_> {
     type Item = SpanSegment;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.cursor >= self.end {
-            return None;
-        }
+        let remaining = self
+            .end
+            .checked_sub(self.cursor)
+            .and_then(NonZeroU64::new)?;
 
         if let Some((&r_start, &region)) = self.regions.range(..=self.cursor).next_back() {
             let r_end = r_start.saturating_add(region.len);
-            if r_end > self.cursor {
+            if let Some(in_region_len) = r_end.checked_sub(self.cursor).and_then(NonZeroU64::new) {
                 let offset_in_region = self.cursor.saturating_sub(r_start);
                 let base_paddr =
                     GuestPAddr::new(region.paddr.get().saturating_add(offset_in_region));
-                let mut seg_end = r_end.min(self.end);
+                let mut seg_len = in_region_len.get().min(remaining.get());
+                let mut seg_end = self.cursor.saturating_add(seg_len);
 
-                while seg_end < self.end {
+                while let Some(tail_budget) =
+                    self.end.checked_sub(seg_end).and_then(NonZeroU64::new)
+                {
                     let Some(next_region) = self.regions.get(&seg_end) else {
                         break;
                     };
@@ -658,10 +663,11 @@ impl Iterator for SpanIter<'_> {
                     if next_region.paddr.get() != expected_paddr {
                         break;
                     }
-                    seg_end = seg_end.saturating_add(next_region.len).min(self.end);
+                    let step = next_region.len.min(tail_budget.get());
+                    seg_end = seg_end.saturating_add(step);
+                    seg_len = seg_len.saturating_add(step);
                 }
 
-                let seg_len = seg_end.saturating_sub(self.cursor);
                 self.cursor = seg_end;
                 return Some(SpanSegment::Mapped {
                     paddr: base_paddr,
@@ -1505,5 +1511,79 @@ mod tests {
         for err in errors {
             assert_ne!(err.to_string(), "");
         }
+    }
+
+    #[test]
+    fn exact_adjacent_cuts_exact_edge_trims_and_virtual_from_raw_are_exact() {
+        assert_eq!(
+            <GpuVAddr as VirtualAddress>::from_raw(0x1234_5000),
+            GpuVAddr::new(0x1234_5000)
+        );
+        assert_eq!(
+            <DeviceAddr as VirtualAddress>::from_raw(0x2345_6000),
+            DeviceAddr::new(0x2345_6000)
+        );
+
+        let mut space = GmmuAddressSpace::with_config(20, 16).unwrap();
+        let first = space
+            .map(
+                GpuVAddr::new(0x1000),
+                GuestPAddr::new(0x10_0000),
+                ByteLen::new(PAGE),
+            )
+            .unwrap();
+        assert_eq!(first.replaced, Vec::new());
+
+        // Mapping strictly after [0x1000..0x2000) has r_end == start: must not touch [0x1000..0x2000).
+        let adjacent = space
+            .map(
+                GpuVAddr::new(0x2000),
+                GuestPAddr::new(0x20_0000),
+                ByteLen::new(2 * PAGE),
+            )
+            .unwrap();
+        assert_eq!(adjacent.replaced, Vec::new());
+        assert_eq!(space.mapping_count(), 2);
+
+        // Exact left-aligned trim on [0x2000..0x4000) -> [0x3000..0x4000) leaves count == 2.
+        let left_exact = space
+            .unmap(GpuVAddr::new(0x2000), ByteLen::new(PAGE))
+            .unwrap();
+        assert!(left_exact.changed);
+        assert_eq!(
+            left_exact.removed,
+            vec![PhysicalRange {
+                paddr: GuestPAddr::new(0x20_0000),
+                len: ByteLen::new(PAGE),
+            }]
+        );
+        assert_eq!(space.mapping_count(), 2);
+
+        // Exact right-aligned trim on [0x3000..0x5000) after extending [0x3000..0x5000).
+        let _ = space
+            .map(
+                GpuVAddr::new(0x3000),
+                GuestPAddr::new(0x30_0000),
+                ByteLen::new(2 * PAGE),
+            )
+            .unwrap();
+        let right_exact = space
+            .unmap(GpuVAddr::new(0x4000), ByteLen::new(PAGE))
+            .unwrap();
+        assert!(right_exact.changed);
+        assert_eq!(
+            right_exact.removed,
+            vec![PhysicalRange {
+                paddr: GuestPAddr::new(0x30_1000),
+                len: ByteLen::new(PAGE),
+            }]
+        );
+        assert_eq!(space.mapping_count(), 2);
+
+        let full_exact = space
+            .unmap(GpuVAddr::new(0x3000), ByteLen::new(PAGE))
+            .unwrap();
+        assert!(full_exact.changed);
+        assert_eq!(space.mapping_count(), 1);
     }
 }

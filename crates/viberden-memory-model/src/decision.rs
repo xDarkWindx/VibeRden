@@ -874,24 +874,42 @@ mod tests {
 
     #[test]
     fn decision_reason_display_tokens_are_stable_and_non_empty() {
-        let reasons = [
-            DecisionReason::ActiveGpuProducer,
-            DecisionReason::ReadTrapVerifyOracle,
-            DecisionReason::GuestAuthoritative,
-            DecisionReason::ProducerNeverQuietLandFirst,
-            DecisionReason::WriteWatchTriggered,
-            DecisionReason::VolatilePageAlwaysReread,
-            DecisionReason::AlreadyUnprotected,
-            DecisionReason::MappingEpochChanged,
-            DecisionReason::GuestContentNewer,
-            DecisionReason::DeviceCopyUpToDate,
-            DecisionReason::CacheBytesEqualLastUpload,
-            DecisionReason::GpuWritePromotesProducer,
-            DecisionReason::ContentEpochUnchanged,
+        let cases = [
+            (DecisionReason::ActiveGpuProducer, "active_gpu_producer"),
+            (
+                DecisionReason::ReadTrapVerifyOracle,
+                "read_trap_verify_oracle",
+            ),
+            (DecisionReason::GuestAuthoritative, "guest_authoritative"),
+            (
+                DecisionReason::ProducerNeverQuietLandFirst,
+                "producer_never_quiet_land_first",
+            ),
+            (DecisionReason::WriteWatchTriggered, "write_watch_triggered"),
+            (
+                DecisionReason::VolatilePageAlwaysReread,
+                "volatile_page_always_reread",
+            ),
+            (DecisionReason::AlreadyUnprotected, "already_unprotected"),
+            (DecisionReason::MappingEpochChanged, "mapping_epoch_changed"),
+            (DecisionReason::GuestContentNewer, "guest_content_newer"),
+            (DecisionReason::DeviceCopyUpToDate, "device_copy_up_to_date"),
+            (
+                DecisionReason::CacheBytesEqualLastUpload,
+                "cache_bytes_equal_last_upload",
+            ),
+            (
+                DecisionReason::GpuWritePromotesProducer,
+                "gpu_write_promotes_producer",
+            ),
+            (
+                DecisionReason::ContentEpochUnchanged,
+                "content_epoch_unchanged",
+            ),
         ];
-        for r in reasons {
-            assert_eq!(r.to_string(), r.as_str());
-            assert_ne!(r.as_str(), "");
+        for (reason, expected) in cases {
+            assert_eq!(reason.as_str(), expected);
+            assert_eq!(reason.to_string(), expected);
         }
     }
 }

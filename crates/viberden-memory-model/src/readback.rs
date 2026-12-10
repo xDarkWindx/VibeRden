@@ -259,12 +259,14 @@ pub fn plan_safe_landing(
             continue;
         }
         let range_end = range.paddr.get().saturating_add(range.len.get());
+        let start_page = PageIndex::from_paddr(range.paddr);
+        let end_page = PageIndex::new(range_end.div_ceil(GUEST_PAGE_SIZE));
         let mut cur_addr = range.paddr.get();
         let mut cur_staging = range.staging_offset.get();
 
-        while cur_addr < range_end {
-            let page = PageIndex::from_paddr(GuestPAddr::new(cur_addr));
-            let page_end = page.get().saturating_add(1).saturating_mul(GUEST_PAGE_SIZE);
+        for page_raw in start_page.get()..end_page.get() {
+            let page = PageIndex::new(page_raw);
+            let page_end = page_raw.saturating_add(1).saturating_mul(GUEST_PAGE_SIZE);
             let slice_end = page_end.min(range_end);
             let slice_len = slice_end.saturating_sub(cur_addr);
 
@@ -556,8 +558,9 @@ mod tests {
     };
 
     use super::{
-        CpuSubrangeWrite, LandingCopy, ReadbackError, ReadbackRange, ReadbackTicket,
-        ReadbackWaitStats, apply_landing_to_buffer, complete_readback_landing, plan_safe_landing,
+        CpuSubrangeWrite, LandingCopy, LandingPlan, ReadbackError, ReadbackRange, ReadbackTicket,
+        ReadbackWaitStats, apply_landing_to_buffer, complete_readback_landing,
+        merge_cpu_writes_after, plan_safe_landing,
     };
     use crate::page_ledger::{
         HostPageAccess, PageLedger, PageLedgerError, PageProtectionState, PageRewatchConfig,
@@ -1077,5 +1080,155 @@ mod tests {
         let snap = ledger.page_snapshot(PageIndex::ZERO).unwrap();
         assert_eq!(snap.content_epoch, ContentEpoch::ZERO);
         assert_eq!(snap.protection_state, PageProtectionState::Producer);
+    }
+
+    #[test]
+    fn merge_cpu_writes_after_merges_adjacent_and_plan_allows_disarmed_high_work_seq() {
+        let writes = [
+            CpuSubrangeWrite {
+                paddr: GuestPAddr::new(0x100),
+                len: ByteLen::new(0x100),
+                epoch: ContentEpoch::new(3),
+            },
+            CpuSubrangeWrite {
+                paddr: GuestPAddr::new(0x200),
+                len: ByteLen::new(0x100),
+                epoch: ContentEpoch::new(3),
+            },
+            CpuSubrangeWrite {
+                paddr: GuestPAddr::new(0x400),
+                len: ByteLen::new(0x100),
+                epoch: ContentEpoch::new(3),
+            },
+        ];
+        assert_eq!(
+            merge_cpu_writes_after(&writes, ContentEpoch::new(2)).unwrap(),
+            vec![(0x100, 0x300), (0x400, 0x500)]
+        );
+
+        let mut ledger = PageLedger::new(
+            2,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                GuestPAddr::new(0),
+                ByteLen::new(PAGE),
+                ProducerDomain::BufferProducer,
+                WorkSeq::new(20),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+        let _ = ledger
+            .unregister_producer_owner(
+                GuestPAddr::new(0),
+                ByteLen::new(PAGE),
+                ProducerDomain::BufferProducer,
+            )
+            .unwrap();
+
+        let ranges = [ReadbackRange {
+            paddr: GuestPAddr::new(0),
+            len: ByteLen::new(PAGE),
+            staging_offset: ByteLen::ZERO,
+        }];
+        let plan = plan_safe_landing(
+            &ranges,
+            ProducerDomain::BufferProducer,
+            WorkSeq::new(10),
+            ContentEpoch::ZERO,
+            &[],
+            &ledger,
+        )
+        .unwrap();
+        assert_eq!(plan.landed_bytes, ByteLen::new(PAGE));
+        assert_eq!(plan.pages_kept_producer, Vec::new());
+        assert_eq!(plan.pages_to_disarm, vec![PageIndex::ZERO]);
+    }
+
+    #[test]
+    fn rule2_boundary_writes_and_exact_fit_landing_buffers_preserve_exact_slices() {
+        let mut ledger = PageLedger::new(
+            1,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                GuestPAddr::new(0),
+                ByteLen::new(PAGE),
+                ProducerDomain::BufferProducer,
+                WorkSeq::new(5),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+
+        let ranges = [ReadbackRange {
+            paddr: GuestPAddr::new(0),
+            len: ByteLen::new(0x600),
+            staging_offset: ByteLen::ZERO,
+        }];
+        let cpu_writes = [
+            CpuSubrangeWrite {
+                paddr: GuestPAddr::new(0x0000),
+                len: ByteLen::new(0x0100),
+                epoch: ContentEpoch::new(2),
+            },
+            CpuSubrangeWrite {
+                paddr: GuestPAddr::new(0x0200),
+                len: ByteLen::new(0x0100),
+                epoch: ContentEpoch::new(2),
+            },
+            CpuSubrangeWrite {
+                paddr: GuestPAddr::new(0x0500),
+                len: ByteLen::new(0x0100),
+                epoch: ContentEpoch::new(2),
+            },
+        ];
+
+        let plan = plan_safe_landing(
+            &ranges,
+            ProducerDomain::BufferProducer,
+            WorkSeq::new(5),
+            ContentEpoch::new(1),
+            &cpu_writes,
+            &ledger,
+        )
+        .unwrap();
+        assert_eq!(plan.landed_bytes, ByteLen::new(0x300));
+        assert_eq!(plan.skipped_cpu_overwritten_bytes, ByteLen::new(0x300));
+        assert_eq!(
+            plan.copies,
+            vec![
+                LandingCopy {
+                    paddr: GuestPAddr::new(0x100),
+                    len: ByteLen::new(0x100),
+                    staging_offset: ByteLen::new(0x100),
+                },
+                LandingCopy {
+                    paddr: GuestPAddr::new(0x300),
+                    len: ByteLen::new(0x200),
+                    staging_offset: ByteLen::new(0x300),
+                },
+            ]
+        );
+
+        let exact_plan = LandingPlan {
+            copies: vec![LandingCopy {
+                paddr: GuestPAddr::ZERO,
+                len: ByteLen::new(64),
+                staging_offset: ByteLen::new(16),
+            }],
+            landed_bytes: ByteLen::new(64),
+            ..LandingPlan::default()
+        };
+        let staging = [0x5A_u8; 80];
+        let mut guest_ram = [0_u8; 64];
+        let applied = apply_landing_to_buffer(&exact_plan, &staging, &mut guest_ram).unwrap();
+        assert_eq!(applied, ByteLen::new(64));
+        assert_eq!(guest_ram, [0x5A_u8; 64]);
     }
 }

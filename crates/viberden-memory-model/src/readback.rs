@@ -554,7 +554,7 @@ mod tests {
 
     use viberden_types::{
         ByteLen, ContentEpoch, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr, HostPageIndex,
-        HostPageSize, PageIndex, VisibilityState, WorkSeq,
+        HostPageSize, PageIndex, VisibilityState, WorkSeq, WriterId,
     };
 
     use super::{
@@ -563,9 +563,10 @@ mod tests {
         merge_cpu_writes_after, plan_safe_landing,
     };
     use crate::page_ledger::{
-        HostPageAccess, PageLedger, PageLedgerError, PageProtectionState, PageRewatchConfig,
-        ProducerDomain,
+        EmulatorWriteKind, HostPageAccess, PageLedger, PageLedgerError, PageProtectionState,
+        PageRewatchConfig, ProducerDomain,
     };
+    use crate::write_log::{CpuWriteLogBank, extract_cpu_writes_since};
 
     const PAGE: u64 = GUEST_PAGE_SIZE;
 
@@ -1230,5 +1231,133 @@ mod tests {
         let applied = apply_landing_to_buffer(&exact_plan, &staging, &mut guest_ram).unwrap();
         assert_eq!(applied, ByteLen::new(64));
         assert_eq!(guest_ram, [0x5A_u8; 64]);
+    }
+
+    fn push_trapped_cpu_write(
+        ledger: &mut PageLedger,
+        write_log: &mut CpuWriteLogBank,
+        paddr: GuestPAddr,
+        len: u64,
+    ) -> ContentEpoch {
+        let outcome = ledger
+            .record_guest_ram_write(
+                paddr,
+                ByteLen::new(len),
+                EmulatorWriteKind::CpuTrapWrite,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::page_ledger::CpuWriteOutcome::Applied { .. }
+        ));
+        let crate::page_ledger::CpuWriteOutcome::Applied {
+            latest_content_epoch,
+            ..
+        } = outcome
+        else {
+            return ContentEpoch::ZERO;
+        };
+        write_log
+            .push(
+                WriterId::CpuCore(0),
+                paddr,
+                ByteLen::new(len),
+                latest_content_epoch,
+            )
+            .unwrap();
+        latest_content_epoch
+    }
+
+    #[test]
+    fn multipage_global_content_epoch_preserves_cpu_write_on_previously_untouched_page() {
+        let mut ledger = PageLedger::new(
+            4,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        let mut write_log = CpuWriteLogBank::new(2, 16).unwrap();
+        write_log.register_writer(WriterId::CpuCore(0)).unwrap();
+
+        for _ in 0..5_u64 {
+            let _ = push_trapped_cpu_write(&mut ledger, &mut write_log, GuestPAddr::new(0x200), 32);
+        }
+        assert_eq!(ledger.current_content_epoch(), ContentEpoch::new(5));
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(1))
+                .unwrap()
+                .content_epoch,
+            ContentEpoch::ZERO
+        );
+
+        let ticket_epoch = ledger.current_content_epoch();
+        let (tokens, _) = ledger
+            .mark_gpu_producer(
+                GuestPAddr::ZERO,
+                ByteLen::new(PAGE),
+                ProducerDomain::BufferProducer,
+                WorkSeq::new(10),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+
+        let p1_write_addr = GuestPAddr::new(PAGE + 0x100);
+        let p1_epoch = push_trapped_cpu_write(&mut ledger, &mut write_log, p1_write_addr, 0x80);
+        assert_eq!(p1_epoch, ContentEpoch::new(6));
+
+        let mut drained = Vec::new();
+        let _ = write_log.drain_all_in_order(|entry| {
+            drained.push(entry);
+            std::ops::ControlFlow::Continue(())
+        });
+        let newer_writes = extract_cpu_writes_since(&drained, ticket_epoch);
+        assert_eq!(
+            newer_writes,
+            vec![CpuSubrangeWrite {
+                paddr: p1_write_addr,
+                len: ByteLen::new(0x80),
+                epoch: ContentEpoch::new(6),
+            }]
+        );
+
+        let ticket = ReadbackTicket {
+            domain: ProducerDomain::BufferProducer,
+            source_work_seq: WorkSeq::new(10),
+            fence_seq: GpuFenceSeq::new(2),
+            guest_content_epoch: ticket_epoch,
+            page_tokens: tokens,
+            ranges: vec![ReadbackRange {
+                paddr: GuestPAddr::ZERO,
+                len: ByteLen::new(2 * PAGE),
+                staging_offset: ByteLen::ZERO,
+            }],
+        };
+
+        let page_len = usize::try_from(PAGE).unwrap();
+        let staging = vec![0x11_u8; 2 * page_len];
+        let mut guest_ram = vec![0x00_u8; 2 * page_len];
+        guest_ram[(page_len + 0x100)..(page_len + 0x180)].fill(0xEE);
+
+        let result = complete_readback_landing(&ticket, &newer_writes, &mut ledger, None).unwrap();
+        assert_eq!(result.plan.landed_bytes, ByteLen::new(2 * PAGE - 0x80));
+        assert_eq!(
+            result.plan.skipped_cpu_overwritten_bytes,
+            ByteLen::new(0x80)
+        );
+        let _ = apply_landing_to_buffer(&result.plan, &staging, &mut guest_ram).unwrap();
+        assert!(guest_ram[..page_len].iter().all(|&b| b == 0x11));
+        assert!(
+            guest_ram[page_len..(page_len + 0x100)]
+                .iter()
+                .all(|&b| b == 0x11)
+        );
+        assert!(
+            guest_ram[(page_len + 0x100)..(page_len + 0x180)]
+                .iter()
+                .all(|&b| b == 0xEE)
+        );
+        assert!(guest_ram[(page_len + 0x180)..].iter().all(|&b| b == 0x11));
     }
 }

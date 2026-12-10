@@ -491,7 +491,8 @@ pub const fn decide_buffer_action(input: BufferCoherenceInput) -> BufferDecision
 mod tests {
     use viberden_policy::{PolicySet, VerifyStats};
     use viberden_types::{
-        ContentEpoch, GpuFenceSeq, HostRole, MappingEpoch, VisibilityState, WorkSeq,
+        ByteLen, ContentEpoch, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr, HostPageSize, HostRole,
+        MappingEpoch, VisibilityState, WorkSeq,
     };
 
     use super::{
@@ -500,7 +501,9 @@ mod tests {
         DecisionReason, ReadTrapMode, ReadTrapVerifyOutcome, decide_buffer_action, decide_cpu_read,
         decide_cpu_write, evaluate_read_trap_verify,
     };
-    use crate::page_ledger::PageProtectionState;
+    use crate::page_ledger::{
+        EmulatorWriteKind, PageLedger, PageProtectionState, PageRewatchConfig,
+    };
 
     #[test]
     fn read_trap_mode_reads_policy_registry() {
@@ -911,5 +914,89 @@ mod tests {
             assert_eq!(reason.as_str(), expected);
             assert_eq!(reason.to_string(), expected);
         }
+    }
+
+    #[test]
+    fn multipage_buffer_coherence_detects_write_on_previously_untouched_page() {
+        let mut ledger = PageLedger::new(
+            4,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        let span_addr = GuestPAddr::ZERO;
+        let span_len = ByteLen::new(2 * GUEST_PAGE_SIZE);
+
+        for _ in 0..5 {
+            let _ = ledger
+                .record_guest_ram_write(
+                    GuestPAddr::ZERO,
+                    ByteLen::new(64),
+                    EmulatorWriteKind::CpuTrapWrite,
+                    None,
+                )
+                .unwrap();
+        }
+        let device_epoch = ledger
+            .max_content_epoch_in_range(span_addr, span_len)
+            .unwrap();
+        assert_eq!(device_epoch, ContentEpoch::new(5));
+
+        // Write on unrelated page 2 advances global epoch to 6 without invalidating [page 0..2).
+        let _ = ledger
+            .record_guest_ram_write(
+                GuestPAddr::new(2 * GUEST_PAGE_SIZE),
+                ByteLen::new(64),
+                EmulatorWriteKind::CpuTrapWrite,
+                None,
+            )
+            .unwrap();
+        let guest_epoch_unchanged = ledger
+            .max_content_epoch_in_range(span_addr, span_len)
+            .unwrap();
+        assert_eq!(guest_epoch_unchanged, ContentEpoch::new(5));
+
+        let base_input = BufferCoherenceInput {
+            role: HostRole::Cache,
+            validated_mapping_epoch: MappingEpoch::new(1),
+            current_mapping_epoch: MappingEpoch::new(1),
+            guest_content_epoch: guest_epoch_unchanged,
+            device_content_epoch: device_epoch,
+            visibility: VisibilityState::GuestAuthoritative,
+            page_is_volatile: false,
+            bytes_equal_last_upload: false,
+            operation_writes_buffer: false,
+        };
+        assert_eq!(
+            decide_buffer_action(base_input),
+            BufferDecision {
+                action: BufferAction::ReuseDeviceCopy,
+                reason: DecisionReason::ContentEpochUnchanged,
+            }
+        );
+
+        // Write on previously untouched page 1 must raise span max to 7 > 5 -> re-upload.
+        let _ = ledger
+            .record_guest_ram_write(
+                GuestPAddr::new(GUEST_PAGE_SIZE + 0x100),
+                ByteLen::new(64),
+                EmulatorWriteKind::CpuTrapWrite,
+                None,
+            )
+            .unwrap();
+        let guest_epoch_updated = ledger
+            .max_content_epoch_in_range(span_addr, span_len)
+            .unwrap();
+        assert_eq!(guest_epoch_updated, ContentEpoch::new(7));
+        assert_eq!(
+            decide_buffer_action(BufferCoherenceInput {
+                guest_content_epoch: guest_epoch_updated,
+                ..base_input
+            }),
+            BufferDecision {
+                action: BufferAction::UploadFromGuest,
+                reason: DecisionReason::GuestContentNewer,
+            }
+        );
     }
 }

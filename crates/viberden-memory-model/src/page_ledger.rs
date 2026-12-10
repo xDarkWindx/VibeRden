@@ -695,6 +695,7 @@ pub struct PageLedger {
     total_guest_pages: u64,
     host_page_size: HostPageSize,
     rewatch: PageRewatchConfig,
+    current_content_epoch: ContentEpoch,
     chunks: Vec<Option<Box<[PageRecord]>>>,
     allocated_chunks: usize,
     high_water_allocated_chunks: usize,
@@ -732,6 +733,7 @@ impl PageLedger {
             total_guest_pages,
             host_page_size,
             rewatch,
+            current_content_epoch: ContentEpoch::ZERO,
             chunks: vec![None; chunk_count],
             allocated_chunks: 0,
             high_water_allocated_chunks: 0,
@@ -774,6 +776,29 @@ impl PageLedger {
     #[must_use]
     pub const fn counters(&self) -> PageLedgerCounters {
         self.counters
+    }
+
+    /// Returns the session-global monotonic [`ContentEpoch`] of the latest guest RAM write.
+    #[must_use]
+    pub const fn current_content_epoch(&self) -> ContentEpoch {
+        self.current_content_epoch
+    }
+
+    /// Returns the maximum page [`ContentEpoch`] across `[paddr, paddr + len)`.
+    pub fn max_content_epoch_in_range(
+        &self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+    ) -> Result<ContentEpoch, PageLedgerError> {
+        let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+        let mut max_epoch = ContentEpoch::ZERO;
+        for idx in start_page.get()..end_page.get() {
+            let page_epoch = self
+                .read_record_or_default(PageIndex::new(idx))
+                .content_epoch;
+            max_epoch = ContentEpoch::new(max_epoch.get().max(page_epoch.get()));
+        }
+        Ok(max_epoch)
     }
 
     /// Returns a read-only snapshot of `page` without allocating an untouched chunk.
@@ -1148,24 +1173,21 @@ impl PageLedger {
                     work_seq: snap.max_producer_work_seq().unwrap_or(WorkSeq::ZERO),
                 });
             }
-            if rec.content_epoch.checked_next().is_none() {
-                return Err(PageLedgerError::EpochExhausted);
-            }
         }
+        let Some(next_epoch) = self.current_content_epoch.checked_next() else {
+            return Err(PageLedgerError::EpochExhausted);
+        };
+        self.current_content_epoch = next_epoch;
 
         let mut affected_buffers = false;
         let mut affected_images = false;
-        let mut latest_content_epoch = ContentEpoch::ZERO;
         let rewatch = self.rewatch;
 
         for idx in start_page.get()..end_page.get() {
             let page = PageIndex::new(idx);
             let mut promoted = false;
             if let Some(rec) = self.ensure_record_mut(page) {
-                let next_epoch = ContentEpoch::new(rec.content_epoch.get().saturating_add(1));
                 rec.content_epoch = next_epoch;
-                latest_content_epoch =
-                    ContentEpoch::new(latest_content_epoch.get().max(next_epoch.get()));
                 affected_buffers |= rec.watch_buffers > 0;
                 affected_images |= rec.watch_images > 0;
 
@@ -1183,7 +1205,7 @@ impl PageLedger {
         Ok(CpuWriteOutcome::Applied {
             affected_buffers,
             affected_images,
-            latest_content_epoch,
+            latest_content_epoch: next_epoch,
             protection_batch,
         })
     }
@@ -1386,10 +1408,8 @@ impl PageLedger {
     }
 
     #[cfg(test)]
-    fn set_content_epoch_for_test(&mut self, page: PageIndex, epoch: ContentEpoch) {
-        if let Some(rec) = self.ensure_record_mut(page) {
-            rec.content_epoch = epoch;
-        }
+    fn set_content_epoch_for_test(&mut self, epoch: ContentEpoch) {
+        self.current_content_epoch = epoch;
     }
 
     #[cfg(test)]
@@ -2349,6 +2369,43 @@ mod tests {
                 ContentEpoch::new((idx as u64) + 1)
             );
         }
+        assert_eq!(ledger.current_content_epoch(), ContentEpoch::new(9));
+
+        // Writing a separate untouched page advances global epoch to 10 (not per-page 1).
+        let _ = ledger
+            .record_guest_ram_write(
+                GuestPAddr::new(2 * PAGE),
+                ByteLen::new(8),
+                EmulatorWriteKind::CpuTrapWrite,
+                None,
+            )
+            .unwrap();
+        assert_eq!(ledger.current_content_epoch(), ContentEpoch::new(10));
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(2))
+                .unwrap()
+                .content_epoch,
+            ContentEpoch::new(10)
+        );
+        assert_eq!(
+            ledger
+                .max_content_epoch_in_range(GuestPAddr::ZERO, ByteLen::new(2 * PAGE))
+                .unwrap(),
+            ContentEpoch::new(9)
+        );
+        assert_eq!(
+            ledger
+                .max_content_epoch_in_range(GuestPAddr::new(PAGE), ByteLen::new(2 * PAGE))
+                .unwrap(),
+            ContentEpoch::new(10)
+        );
+        assert_eq!(
+            ledger
+                .max_content_epoch_in_range(GuestPAddr::ZERO, ByteLen::ZERO)
+                .unwrap_err(),
+            PageLedgerError::EmptyRange
+        );
 
         ledger
             .record_mapping_change(
@@ -2460,7 +2517,7 @@ mod tests {
         )
         .unwrap();
 
-        ledger.set_content_epoch_for_test(PageIndex::new(3), ContentEpoch::new(u64::MAX));
+        ledger.set_content_epoch_for_test(ContentEpoch::new(u64::MAX));
         assert_eq!(
             ledger
                 .record_guest_ram_write(

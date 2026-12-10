@@ -916,7 +916,7 @@ impl PolicySet {
         retired_keys: &[&str],
         problems: &mut Vec<PolicyProblem>,
     ) {
-        let mut seen = PolicyMap::from_fn(|_| false);
+        let mut seen = PolicyMap::from_fn(|_| SeenEntry::Unseen);
         for (raw_key, raw_mode) in title_profile {
             let key = raw_key.trim();
             let mode_name = raw_mode.trim();
@@ -955,18 +955,14 @@ impl PolicySet {
                 });
                 continue;
             }
-            if *seen.get(id) {
-                problems.push(PolicyProblem {
-                    severity: ProblemSeverity::Error,
-                    policy: String::from(spec.name),
-                    message: String::from(
-                        "duplicate policy entry in title profile; keeping first value",
-                    ),
-                });
+            if seen
+                .get(id)
+                .record_duplicate("policy entry in title profile", spec.name, problems)
+            {
                 continue;
             }
-            *seen.get_mut(id) = true;
             let Some(mode) = spec.find_mode(mode_name) else {
+                *seen.get_mut(id) = SeenEntry::Invalid;
                 problems.push(PolicyProblem {
                     severity: ProblemSeverity::Error,
                     policy: String::from(spec.name),
@@ -974,6 +970,7 @@ impl PolicySet {
                 });
                 continue;
             };
+            *seen.get_mut(id) = SeenEntry::Valid;
             *self.selections.get_mut(id) = PolicySelection {
                 mode,
                 origin: PolicyOrigin::TitleProfile,
@@ -990,7 +987,7 @@ impl PolicySet {
         retired_keys: &[&str],
         problems: &mut Vec<PolicyProblem>,
     ) {
-        let mut seen = PolicyMap::from_fn(|_| false);
+        let mut seen = PolicyMap::from_fn(|_| SeenEntry::Unseen);
         for segment in raw.split(',') {
             let item = segment.trim();
             if item.is_empty() {
@@ -1031,18 +1028,15 @@ impl PolicySet {
                 continue;
             };
             let spec = id.spec();
-            if *seen.get(id) {
-                problems.push(PolicyProblem {
-                    severity: ProblemSeverity::Error,
-                    policy: String::from(spec.name),
-                    message: String::from(
-                        "duplicate policy override in VIBERDEN_POLICY; keeping first value",
-                    ),
-                });
+            if seen.get(id).record_duplicate(
+                "policy override in VIBERDEN_POLICY",
+                spec.name,
+                problems,
+            ) {
                 continue;
             }
-            *seen.get_mut(id) = true;
             let Some(mode) = spec.find_mode(mode_name) else {
+                *seen.get_mut(id) = SeenEntry::Invalid;
                 problems.push(PolicyProblem {
                     severity: ProblemSeverity::Error,
                     policy: String::from(spec.name),
@@ -1050,6 +1044,7 @@ impl PolicySet {
                 });
                 continue;
             };
+            *seen.get_mut(id) = SeenEntry::Valid;
 
             match (scope, spec.boundary) {
                 (EnvScope::ProcessBoot, PolicyBoundary::Session | PolicyBoundary::Quiescent) => {
@@ -1145,6 +1140,34 @@ enum EnvScope {
     ProcessBoot,
     SessionLocked,
     AllBoundaries,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeenEntry {
+    Unseen,
+    Valid,
+    Invalid,
+}
+
+impl SeenEntry {
+    fn record_duplicate(
+        self,
+        source_desc: &str,
+        policy: &str,
+        problems: &mut Vec<PolicyProblem>,
+    ) -> bool {
+        let suffix = match self {
+            Self::Unseen => return false,
+            Self::Valid => "keeping first value",
+            Self::Invalid => "ignoring duplicate after invalid earlier entry",
+        };
+        problems.push(PolicyProblem {
+            severity: ProblemSeverity::Error,
+            policy: String::from(policy),
+            message: format!("duplicate {source_desc}; {suffix}"),
+        });
+        true
+    }
 }
 
 const fn fnv1a_byte(hash: u64, byte: u8) -> u64 {
@@ -1768,5 +1791,35 @@ mod tests {
             assert_eq!(set.read_trap_mode(), mode);
             assert_eq!(ReadTrapMode::from_policy(&set), mode);
         }
+    }
+
+    #[test]
+    fn duplicate_entry_after_invalid_reports_ignoring_duplicate_without_applying() {
+        let profile = vec![
+            (String::from("memory_layout"), String::from("bogus")),
+            (String::from("memory_layout"), String::from("12gb")),
+        ];
+        let res = PolicySet::resolve(
+            &profile,
+            Some("present_filter=bogus_env, present_filter=lanczos"),
+        );
+
+        assert_eq!(res.effective.mode_name(PolicyId::MemoryLayout), "auto");
+        assert_eq!(res.effective.mode_name(PolicyId::PresentFilter), "bilinear");
+        assert!(res.problems.iter().any(|p| {
+            p.policy == "memory_layout"
+                && p.message
+                    .contains("ignoring duplicate after invalid earlier entry")
+        }));
+        assert!(res.problems.iter().any(|p| {
+            p.policy == "present_filter"
+                && p.message
+                    .contains("ignoring duplicate after invalid earlier entry")
+        }));
+        assert!(
+            !res.problems
+                .iter()
+                .any(|p| { p.message.contains("keeping first value") })
+        );
     }
 }

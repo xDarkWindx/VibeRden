@@ -196,23 +196,23 @@ pub const fn decode_driver_version(vendor_id: u32, driver_id: DriverId, raw: u32
 pub struct DeviceFeatureBits(u32);
 
 impl DeviceFeatureBits {
-    pub const EMPTY: Self = Self(0);
-    pub const DYNAMIC_RENDERING: Self = Self(1 << 0);
-    pub const EXTENDED_DYNAMIC_STATE: Self = Self(1 << 1);
-    pub const TIMELINE_SEMAPHORE: Self = Self(1 << 2);
-    pub const SYNCHRONIZATION2: Self = Self(1 << 3);
-    pub const HEADLESS_SURFACE: Self = Self(1 << 4);
-    pub const SWAPCHAIN: Self = Self(1 << 5);
-    pub const DEBUG_UTILS: Self = Self(1 << 6);
-    pub const EXTERNAL_MEMORY_HOST: Self = Self(1 << 7);
-    pub const GRAPHICS_PIPELINE_LIBRARY: Self = Self(1 << 8);
-    pub const VALIDATION_LAYER_AVAILABLE: Self = Self(1 << 9);
-    pub const BUFFER_DEVICE_ADDRESS: Self = Self(1 << 10);
-    pub const DESCRIPTOR_INDEXING: Self = Self(1 << 11);
+    pub const EMPTY: Self = Self(0x0000);
+    pub const DYNAMIC_RENDERING: Self = Self(0x0001);
+    pub const EXTENDED_DYNAMIC_STATE: Self = Self(0x0002);
+    pub const TIMELINE_SEMAPHORE: Self = Self(0x0004);
+    pub const SYNCHRONIZATION2: Self = Self(0x0008);
+    pub const HEADLESS_SURFACE: Self = Self(0x0010);
+    pub const SWAPCHAIN: Self = Self(0x0020);
+    pub const DEBUG_UTILS: Self = Self(0x0040);
+    pub const EXTERNAL_MEMORY_HOST: Self = Self(0x0080);
+    pub const GRAPHICS_PIPELINE_LIBRARY: Self = Self(0x0100);
+    pub const VALIDATION_LAYER_AVAILABLE: Self = Self(0x0200);
+    pub const BUFFER_DEVICE_ADDRESS: Self = Self(0x0400);
+    pub const DESCRIPTOR_INDEXING: Self = Self(0x0800);
 
     /// Subset of capability bits that affect emitted SPIR-V and enter shader cache keys (§8.3).
     pub const SHADER_CACHE_MASK: Self =
-        Self(Self::BUFFER_DEVICE_ADDRESS.0 | Self::DESCRIPTOR_INDEXING.0);
+        Self::BUFFER_DEVICE_ADDRESS.union(Self::DESCRIPTOR_INDEXING);
 
     /// Wraps raw bit flags.
     #[must_use]

@@ -108,6 +108,11 @@ tradução ou política pode depender de Vulkan, janela, OS ou FFI.**
 - **Dados do guest nunca disparam `panic!` / `unwrap()` / `expect()`:** qualquer entrada inválida
   do guest (contagem, offset, tamanho, handle, formato, instrução, ioctl) retorna `Result`
   tipado, incrementa contador e loga erro/warning.
+- **Aritmética explícita, cobrada por lint:** `+`, `-`, `*` e `<<` em inteiro levam panic no build
+  debug e viram em silêncio no release (o perfil release do Rust desliga `overflow-checks`). Nos
+  crates da Camada 1 vale `clippy::arithmetic_side_effects = "deny"`: toda conta diz o que quer
+  (`checked_*` com erro tipado, `saturating_*` com contador ou `wrapping_*` com motivo no
+  comentário). Ligar `overflow-checks` no release das ilhas é política a medir, não padrão.
 - **Fatos de hardware (`viberden-hw-spec`):** registradores, offsets, bitfields, formatos e hashes
   de macro são declarados como dados (não copiados como código imperativo do `Vibeden`) e
   conferidos contra segunda fonte (`rnndb` / `deko3d`) sempre que aplicável.
@@ -226,17 +231,19 @@ Nenhuma referência que cruza thread ou sobrevive além do tick atual usa pontei
 ```rust
 #[repr(C)]
 pub struct Handle<D> {
-    pub index: u32,
-    pub generation: u32,
+    index: u32,
+    generation: NonZeroU32,
     _domain: PhantomData<fn() -> D>,
 }
 ```
-- 8 bytes (`Copy`, `Eq`, `Hash`), com domínio estático distinto por tipo: `BufferHandle`,
+- 8 bytes (`Copy`, `Eq`, `Hash`; `Option<Handle<D>>` também 8 pelo nicho do `NonZeroU32`), campos
+  privados lidos por acessor, com domínio estático distinto por tipo: `BufferHandle`,
   `ImageHandle`, `ImageViewHandle`, `SamplerHandle`, `PipelineHandle`, `QueryHandle`,
   `ChannelHandle`, `AddressSpaceHandle`, `KernelObjectHandle`.
 - Armazenados em arenas contíguas (`SlotMap<D, T>`) com vetor paralelo de `generation: u32`.
 - Lookup com geração vencida nunca gera UB nem ponteiro pendente: retorna `Err(StaleHandle { ... })`
-  e contabiliza evento.
+  e contabiliza evento — **todo** lookup, inclusive o de leitura (`get(&self)`), conta por um
+  contador interior; não existe variante de lookup que devolva erro sem contar.
 - **Sem wrap silencioso:** slot cuja `generation` chega a `u32::MAX` é aposentado (contado), não
   reutilizado. Qualquer sequência truncada para caber num plano por página usa aritmética serial
   com janela declarada e teste de virada (evidência: `Vibeden 54b93bbc`, carimbo `u32` comparado
@@ -531,6 +538,14 @@ Baseadas na superfície real de `Vibeden/src/core/arm/dynarmic/arm_dynarmic_64.h
   operação inteira é **revalidada** (guarda, páginas, carimbos), não apenas re-traduzida.
   Re-traduzir na hora de operar foi o próprio defeito em `Vibeden ece8a799` e `7795062f`
   (cópia/clear caindo em páginas que ninguém verificou).
+- **`MappingEpoch` é um contador único da sessão**, não um por espaço de endereço: todo map/unmap
+  de qualquer `AddressSpace` (GMMU de qualquer canal, SMMU) sobe o mesmo contador, como
+  `ContentEpoch`. O span validado guarda `AddressSpaceHandle` (com geração) e a época, e a
+  revalidação recebe o próprio `AddressSpace`, conferindo identidade e época juntas — nunca uma
+  época solta. Com época por espaço, todo espaço nasce em 0 e um span validado num espaço passa
+  como válido noutro ou num espaço recriado no mesmo índice (achado da revisão de 2026-12-10 em
+  `ValidatedSpan::check_current`). O plano `mapping_epoch` do `PageLedger` guarda a época
+  global mais alta que tocou a página, então qualquer remap de qualquer alias a faz subir.
 
 ### 7.2 `PageLedger` limpo por sessão
 Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo limpo desde o dia 1:
@@ -541,14 +556,25 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
   - `cpu_write_watch` (separado para `Buffer` e `Image` — escrita CPU que atinge somente buffers
     nunca sincroniza nem bloqueia o `TextureCache`; evidência: `Vibeden 2524207`, FE `116→0`
     catch-ups/s e `+5,5 FPS` no `1% low`);
-  - `gpu_producer` (separado por `BufferProducer`, `ImageProducer`, `QueryProducer`) com
-    `GpuFenceSeq` e `WorkSeq` — **fonte única de verdade para armar/desarmar read-traps**
-    (evita read-traps órfãos ou desarmados por engano em `Vibeden 939d342d`, `48125fe2`,
-    `b067a10c`);
+  - `gpu_producer` (separado por `BufferProducer`, `ImageProducer`, `QueryProducer`) — **fonte
+    única de verdade para armar/desarmar read-traps** (evita read-traps órfãos ou desarmados por
+    engano em `Vibeden 939d342d`, `48125fe2`, `b067a10c`). O dado é uma **extensão de produtor por
+    dono**, não uma contagem por página: `ProducerExtent { owner: Handle<Domain>, faixa de bytes em
+    GuestPAddr, work_seq: WorkSeq, fence: GpuFenceSeq, arm_gen }`. O estado `Producer` da página é
+    **derivado** ("alguma extensão viva cruza a página"), nunca guardado à parte. Uma nova escrita
+    da GPU do mesmo dono sobre a mesma faixa substitui a extensão (geração e `WorkSeq` novos);
+    de donos diferentes, coexistem;
+  - `landed_work_seq`: por faixa de bytes, o maior `WorkSeq` cujos bytes já pousaram na RAM do
+    guest — é o que impede um pouso velho de sobrescrever um novo (§7.3, regra 1);
   - `live_resources`: contagem/presença de recursos vivos por domínio;
   - `mapping_epoch`: `MappingEpoch` para detectar remapeamentos/aliasing.
 - **Invariante de *quiet state*:** página com write-watch desprotege na primeira escrita CPU e só
   rearma quando a GPU voltar a cacheá-la (evita storm de page faults que derruba de ~50 para 6 FPS).
+  **Registrar observador e rearmar são operações diferentes:** `watch(owner, faixa)` e
+  `unwatch(owner)` acompanham a vida do recurso (idempotentes por dono: registrar o mesmo dono duas
+  vezes não soma), e `rearm(faixa)` só leva `Quiet` → `Armed` sem mexer em dono. Com uma operação
+  só, rearmar a cada reenvio vaza a contagem e deixa a página protegida depois que o recurso morre
+  (achado da revisão de 2026-12-10 em `arm_write_watch`).
 - **Uma máquina de estados de proteção por página, não planos independentes.** Estados:
   `Untracked` → `Armed` (write-watch) → `Quiet` (escrita vista, desprotegida) e `Producer`
   (sem acesso até pousar) → `Landing(GpuFenceSeq)` → `Untracked`/`Armed`; `Volatile` fica
@@ -567,11 +593,14 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
      160 MB que a GPU preenche, e sincronizar a página pôs bytes velhos sobre os da GPU
      (`Longshot/gpu/vk/wb_learn.h:1-12`). Com `land-first` cada uma dessas escritas é uma ida e
      volta à GPU; `overlay` decide-se, conferido por `verify`, no primeiro trace com o padrão;
-  3. **desarme por geração:** só desarma quem apresenta a geração do arme e o readback confirmado
-     (evidência: `cef42c45`, `48125fe2`, `939d342d` — segundo leitor desarmando com o download do
-     primeiro em voo, registros do mesmo fato dessincronizados);
-  4. **dono por página é contagem, não bit**, quando mais de um recurso cobre a página
-     (evidência: `e14fe404`);
+  3. **desarme por geração e por dono:** o pouso remove só as extensões **do dono do readback**
+     com `WorkSeq ≤ source_work_seq` e geração igual à do arme; a página sai de `Producer` quando
+     não sobra extensão nenhuma (evidência: `cef42c45`, `48125fe2`, `939d342d` — segundo leitor
+     desarmando com o download do primeiro em voo, registros do mesmo fato dessincronizados);
+  4. **dono é identidade com faixa, não contagem nem bit**, quando mais de um recurso cobre a
+     página (evidência: `e14fe404`). Contagem também quebra: zerar a contagem do domínio ao desarmar
+     um dono libera a metade da página que outro dono escreveu e ainda não pousou (achado da
+     revisão de 2026-12-10, `disarm_gpu_producer`);
   5. transições de proteção são agrupadas por faixa contígua e puladas quando o estado não muda
      (evidência: `b2db1cfa`, `NtProtectVirtualMemory` em 4,0% da thread de GPU no Ocarina).
 - **Dois mapeamentos da RAM do guest:** a visão fastmem leva as proteções; a visão de serviço do
@@ -618,11 +647,21 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
 - **Invariante de pouso seguro (mata corridas `SB2-B2` e `D1-B1` pela raiz):** todo readback
   carrega o par `(source_work_seq: WorkSeq, guest_content_epoch: ContentEpoch)` capturado na
   emissão:
-  1. Ao pousar bytes na RAM do guest, **nunca** desmarca `gpu_producer` numa página cujo `WorkSeq`
-     atual já seja `> source_work_seq` (nova escrita GPU venceu a cópia em voo; evidência:
-     `Vibeden 384a544d`, `07291c61`).
+  1. **Por byte, não por página:** os bytes do readback pousam numa sub-faixa somente se nenhuma
+     extensão viva sobre **aqueles bytes** tem `WorkSeq > source_work_seq` e se o
+     `landed_work_seq` daqueles bytes não é maior que `source_work_seq` (nova escrita GPU venceu a
+     cópia em voo, ainda no ar ou já pousada; evidência: `Vibeden 384a544d`, `07291c61`). Escrita
+     nova da GPU em outra parte da mesma página não descarta estes bytes; pouso fora de ordem é
+     correto por construção, sem a API supor ordem de fence. Bytes pulados contam por motivo
+     (`newer_gpu_write`, `newer_landing`, `cpu_write`).
   2. Ao pousar, aplica os bytes **somente** nas sub-faixas que não receberam escrita CPU desde
      `guest_content_epoch` (evidência: `Vibeden f9d2d0c9`, `a44d2ad0`, `a86c1f8c`).
+  3. Ticket e tokens são conferidos juntos: token de página fora das faixas do ticket, faixa sem
+     token ou domínio trocado é erro tipado antes de qualquer mutação — nunca `continue`.
+  4. Pouso sobe `ContentEpoch` pelo ponto único de escrita, mas o consumidor que decide reenviar
+     um recurso a partir da RAM do guest só reenvia as faixas sem extensão viva de produtor;
+     reenviar o recurso inteiro por cima de bytes da GPU ainda não pousados é o defeito que o
+     §7.2 regra 2 já proíbe para a CPU.
 - Se o guest lê pela CPU (via read-trap/callback) uma página `Producer`, o sistema espera o
   `GpuFenceSeq` correspondente, baixa os bytes exatos da GPU para a RAM do guest aplicando o
   contrato de pouso seguro acima e atualiza a visibilidade para `GuestAuthoritative`.
@@ -916,8 +955,10 @@ de `xFritchx/src/video_core/nx2_precompile.{h,cpp}`, que carregam termos adicion
      nascem pelo ponto único de threads (§5.3) em **prioridade `idle`**, afinidade **fora dos
      núcleos das threads quentes da GPU/CPU** (E-cores em CPUs híbridas; fora do CCX quente), com
      concorrência limitada (~1/4 dos núcleos, 1–6 threads) e teto de pipelines pré-construídos
-     proporcional à RAM livre (evita competição de CPU/L3 que derrubou o Ocarina de 60 → 49 FPS no
-     `xFritchx`).
+     proporcional à RAM (lá: RAM física total ÷ 16 a ~0,45 MB por pipeline, entre 500 e 6.000).
+     No `xFritchx` isso ainda é experimento desligado por padrão (`EDEN_NX2_EXP5`), justificado
+     pelo Ocarina a 49 FPS em vez de 60 durante os 45–80 s de compilação em background
+     (`vk_pipeline_cache.cpp:1946-1951`; relato no comentário, não medido aqui).
   2. **Ordem obrigatória: Compute primeiro, depois gráficos mais recentes (LRU).** Um draw gráfico
      pode ser pulado enquanto compila no modo assíncrono, mas **um dispatch compute nunca pode ser
      pulado** (ele produz dados para draws seguintes e trava o quadro por segundos se esperar em

@@ -168,7 +168,26 @@ impl fmt::Display for ControlError {
     }
 }
 
-impl std::error::Error for ControlError {}
+impl std::error::Error for ControlError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ProfileError(err) => Some(err),
+            Self::LineTooLong { .. }
+            | Self::RequestTooLarge { .. }
+            | Self::TooManyClients { .. }
+            | Self::NoActiveClient
+            | Self::QueueFull { .. }
+            | Self::InvalidRequest(_)
+            | Self::UnknownCommand(_)
+            | Self::MemoryInspectionDisabled
+            | Self::ReadMemTooLarge { .. }
+            | Self::SessionMismatch { .. }
+            | Self::InvalidSessionState { .. }
+            | Self::PolicyRejected(_)
+            | Self::NotImplemented(_) => None,
+        }
+    }
+}
 
 const fn active_command_action(request: &ControlRequest) -> Option<&'static str> {
     match request {
@@ -314,26 +333,62 @@ pub enum ControlRequest {
     },
 }
 
+const POLICY_ENTRY_STRUCTURAL_BYTES: usize = 8;
+
+fn is_clean_single_line_token(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s == s.trim()
+        && !s
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+fn is_valid_load_title_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && !name.chars().any(|c| {
+            (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                || matches!(c, '\u{2028}' | '\u{2029}')
+        })
+}
+
 impl ControlRequest {
-    /// Conservative lower-bound estimate of variable-sized payload bytes owned by this request.
+    /// Early-stopping conservative lower-bound byte estimate, accounting for structural overhead
+    /// per policy entry and halting immediately once exceeding `limit`.
     #[must_use]
-    pub fn estimated_payload_bytes(&self) -> usize {
+    pub fn estimated_payload_bytes_capped(&self, limit: usize) -> usize {
         match self {
             Self::LoadTitle(req) => {
                 let source_bytes = match &req.source {
                     TitleSource::Path(path) | TitleSource::VirtualId(path) => path.len(),
                     TitleSource::FileDescriptor(_) => 0,
                 };
-                let profile_bytes = req.profile.as_ref().map_or(0, |prof| {
-                    let name_bytes = prof.title_name.as_ref().map_or(0, String::len);
-                    let entries_bytes = prof.policies.iter().fold(0_usize, |acc, (k, v)| {
-                        acc.saturating_add(k.len()).saturating_add(v.len())
-                    });
-                    name_bytes.saturating_add(entries_bytes)
-                });
-                source_bytes
-                    .saturating_add(req.title_name.len())
-                    .saturating_add(profile_bytes)
+                let mut total = source_bytes.saturating_add(req.title_name.len());
+                if total > limit {
+                    return total;
+                }
+                if let Some(prof) = &req.profile {
+                    if let Some(name) = &prof.title_name {
+                        total = total.saturating_add(name.len());
+                        if total > limit {
+                            return total;
+                        }
+                    }
+                    total = total.saturating_add(
+                        prof.policies
+                            .len()
+                            .saturating_mul(POLICY_ENTRY_STRUCTURAL_BYTES),
+                    );
+                    if total > limit {
+                        return total;
+                    }
+                    for (k, v) in &prof.policies {
+                        total = total.saturating_add(k.len()).saturating_add(v.len());
+                        if total > limit {
+                            return total;
+                        }
+                    }
+                }
+                total
             }
             Self::SetQuiescentPolicy { policy, mode } => policy.len().saturating_add(mode.len()),
             Self::RejectShaders { hashes, .. } => {
@@ -361,6 +416,12 @@ impl ControlRequest {
             | Self::TraceStop
             | Self::FrameDump { .. } => 0,
         }
+    }
+
+    /// Conservative lower-bound estimate of variable-sized payload bytes owned by this request.
+    #[must_use]
+    pub fn estimated_payload_bytes(&self) -> usize {
+        self.estimated_payload_bytes_capped(usize::MAX)
     }
 }
 
@@ -587,7 +648,7 @@ impl ControlQueue {
             });
         }
 
-        let estimated_bytes = request.estimated_payload_bytes();
+        let estimated_bytes = request.estimated_payload_bytes_capped(self.limits.max_line_bytes);
         if estimated_bytes > self.limits.max_line_bytes {
             self.rejected_count = self.rejected_count.saturating_add(1);
             return Err(ControlError::RequestTooLarge {
@@ -748,9 +809,9 @@ impl ControlQueue {
                 Ok(())
             }
             ControlRequest::SetQuiescentPolicy { policy, mode } => {
-                if policy.trim().is_empty() || mode.trim().is_empty() {
+                if !is_clean_single_line_token(policy) || !is_clean_single_line_token(mode) {
                     return Err(ControlError::InvalidRequest(String::from(
-                        "set_quiescent_policy requires non-empty policy and mode",
+                        "set_quiescent_policy requires clean non-empty policy and mode tokens",
                     )));
                 }
                 Ok(())
@@ -777,17 +838,22 @@ impl ControlQueue {
 
     fn validate_load_title(req: &LoadTitleRequest) -> Result<(), ControlError> {
         match &req.source {
-            TitleSource::Path(path) if path.trim().is_empty() => {
+            TitleSource::Path(path) if !is_clean_single_line_token(path) => {
                 return Err(ControlError::InvalidRequest(String::from(
-                    "load_title path source must be non-empty",
+                    "load_title path source must be clean and non-empty",
                 )));
             }
-            TitleSource::VirtualId(id) if id.trim().is_empty() => {
+            TitleSource::VirtualId(id) if !is_clean_single_line_token(id) => {
                 return Err(ControlError::InvalidRequest(String::from(
-                    "load_title virtual_id source must be non-empty",
+                    "load_title virtual_id source must be clean and non-empty",
                 )));
             }
             TitleSource::Path(_) | TitleSource::VirtualId(_) | TitleSource::FileDescriptor(_) => {}
+        }
+        if !is_valid_load_title_name(&req.title_name) {
+            return Err(ControlError::InvalidRequest(String::from(
+                "load_title title_name must be non-empty without unsupported control or separator characters",
+            )));
         }
         if let Some(profile) = &req.profile {
             if profile.title_id != req.title_id {
@@ -1835,5 +1901,174 @@ mod tests {
             };
             assert_eq!(queue.authorize_for_session(&queued, &sess_a), Ok(()));
         }
+    }
+
+    #[test]
+    fn protocol_enforces_structural_payload_sizing() {
+        let mut queue = ControlQueue::default();
+        let make_req = |title_name: String, prof_name: Option<&str>, policies| {
+            ControlRequest::LoadTitle(Box::new(LoadTitleRequest {
+                source: TitleSource::FileDescriptor(1),
+                title_id: TitleId::new(1),
+                title_name,
+                platform: Platform::Switch2,
+                profile: Some(TitleProfile {
+                    title_id: TitleId::new(1),
+                    title_name: prof_name.map(String::from),
+                    policies,
+                }),
+            }))
+        };
+
+        // 32,768 pairs hit the O(1) structural guard immediately before scanning string lengths.
+        let huge_pairs = vec![(String::from("aa"), String::from("bb")); 32_768];
+        assert_eq!(
+            queue.enqueue(None, make_req(String::from("P"), None, huge_pairs), false),
+            Err(ControlError::RequestTooLarge {
+                estimated_bytes: 1 + 32_768 * 8,
+                limit: ControlLimits::DEFAULT.max_line_bytes,
+            })
+        );
+
+        // Early stop after `title_name` before inspecting `profile` keeps exact bounded count.
+        let tight_limit = 16;
+        let mut small_queue = ControlQueue::new(ControlLimits {
+            max_line_bytes: tight_limit,
+            ..ControlLimits::DEFAULT
+        });
+        assert_eq!(
+            small_queue.enqueue(
+                None,
+                make_req(
+                    "A".repeat(20),
+                    Some("IgnoredAfterCap"),
+                    vec![(String::from("k"), String::from("v"))],
+                ),
+                false,
+            ),
+            Err(ControlError::RequestTooLarge {
+                estimated_bytes: 20,
+                limit: 16,
+            })
+        );
+
+        // Early stop after `profile.title_name` ignores trailing policy string lengths.
+        assert_eq!(
+            small_queue.enqueue(
+                None,
+                make_req(
+                    String::from("AAAAAAAAAA"),
+                    Some("PPPPPPPPPP"),
+                    vec![(String::from("kkkk"), String::from("vvvv"))],
+                ),
+                false,
+            ),
+            Err(ControlError::RequestTooLarge {
+                estimated_bytes: 20,
+                limit: 16,
+            })
+        );
+
+        // Per-entry loop stops as soon as accumulated bytes exceed `limit`.
+        let mut med_queue = ControlQueue::new(ControlLimits {
+            max_line_bytes: 20,
+            ..ControlLimits::DEFAULT
+        });
+        let two_entries = vec![
+            (String::from("aaaa"), String::from("bbbb")),
+            (String::from("cccc"), String::from("dddd")),
+        ];
+        assert_eq!(
+            med_queue.enqueue(None, make_req(String::from("X"), None, two_entries), false),
+            Err(ControlError::RequestTooLarge {
+                estimated_bytes: 1 + 16 + 8,
+                limit: 20,
+            })
+        );
+
+        // Boundary check: `title_name.len() == limit` does NOT stop before accounting profile entries.
+        assert_eq!(
+            small_queue.enqueue(
+                None,
+                make_req("B".repeat(tight_limit), Some("ProfileName"), vec![]),
+                false,
+            ),
+            Err(ControlError::RequestTooLarge {
+                estimated_bytes: 27,
+                limit: 16,
+            })
+        );
+    }
+
+    #[test]
+    fn protocol_rejects_blank_padded_or_separator_load_title_and_policies() {
+        use std::error::Error as _;
+
+        let mut queue = ControlQueue::default();
+        let sid = viberden_session::SessionId::from_raw(1).unwrap();
+
+        // Blank/control LoadTitle title_name and padded/control TitleSource are rejected.
+        for bad_name in ["   ", "bad\0title", "bad\u{2028}title"] {
+            let err = queue
+                .enqueue(
+                    None,
+                    ControlRequest::LoadTitle(Box::new(LoadTitleRequest {
+                        source: TitleSource::FileDescriptor(1),
+                        title_id: TitleId::new(1),
+                        title_name: String::from(bad_name),
+                        platform: Platform::Switch2,
+                        profile: None,
+                    })),
+                    false,
+                )
+                .unwrap_err();
+            assert!(matches!(err, ControlError::InvalidRequest(_)));
+        }
+        for bad_src in [
+            TitleSource::Path(String::from(" /padded.nsp")),
+            TitleSource::VirtualId(String::from("id\u{2029}")),
+        ] {
+            let err = queue
+                .enqueue(
+                    None,
+                    ControlRequest::LoadTitle(Box::new(LoadTitleRequest {
+                        source: bad_src,
+                        title_id: TitleId::new(1),
+                        title_name: String::from("OkTitle"),
+                        platform: Platform::Switch2,
+                        profile: None,
+                    })),
+                    false,
+                )
+                .unwrap_err();
+            assert!(matches!(err, ControlError::InvalidRequest(_)));
+        }
+
+        // Padded or separator-laden SetQuiescentPolicy tokens are rejected.
+        for (p, m) in [
+            (" frame_gen", "off"),
+            ("frame_gen", "off "),
+            ("frame_gen\u{2028}", "off"),
+            ("frame_gen", "off\0"),
+        ] {
+            let err = queue
+                .enqueue(
+                    Some(sid),
+                    ControlRequest::SetQuiescentPolicy {
+                        policy: String::from(p),
+                        mode: String::from(m),
+                    },
+                    false,
+                )
+                .unwrap_err();
+            assert!(matches!(err, ControlError::InvalidRequest(_)));
+        }
+
+        let prof_err = ControlError::ProfileError(ProfileParseError {
+            line: 2,
+            message: String::from("bad"),
+        });
+        assert!(prof_err.source().is_some());
+        assert!(ControlError::NoActiveClient.source().is_none());
     }
 }

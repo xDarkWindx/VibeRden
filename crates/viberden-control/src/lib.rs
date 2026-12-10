@@ -20,7 +20,7 @@ pub use input::{
     ButtonMask, InputCommand, InputDuration, InputValidationError, MAX_HOLD_FRAMES, MAX_HOLD_MS,
     MAX_PLAYERS, StickAxis, StickState,
 };
-pub use profile::{ProfileParseError, TitleProfile};
+pub use profile::{MAX_PROFILE_POLICY_ENTRIES, ProfileParseError, TitleProfile};
 pub use protocol::{
     ControlError, ControlLimits, ControlQueue, ControlRequest, ControlResponse, ControlStatus,
     LoadTitleRequest, QueuedControlRequest, ReadMemSpace, ShaderDumpTarget,

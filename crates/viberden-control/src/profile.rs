@@ -3,10 +3,14 @@
 //! Per-title settings live strictly as transparent text data files edited by the player or UI,
 //! never as hardcoded `if (title_id == ...)` branches inside emulator code (`PRINCIPLES.md`).
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fmt::Write as _;
 
 use viberden_types::TitleId;
+
+/// Maximum number of policy override entries allowed inside one [`TitleProfile`].
+pub const MAX_PROFILE_POLICY_ENTRIES: usize = 128;
 
 /// Parsed per-title profile data ready to pass into `viberden-session` / `viberden-policy`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +42,8 @@ impl fmt::Display for ProfileParseError {
     }
 }
 
+impl std::error::Error for ProfileParseError {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProfileSection {
     Header,
@@ -50,11 +56,27 @@ impl TitleProfile {
         if let Some(name) = &self.title_name {
             validate_title_name(name, 0)?;
         }
+        if self.policies.len() > MAX_PROFILE_POLICY_ENTRIES {
+            return Err(ProfileParseError {
+                line: 0,
+                message: format!(
+                    "policy entry count {} exceeds limit {MAX_PROFILE_POLICY_ENTRIES}",
+                    self.policies.len()
+                ),
+            });
+        }
+        let mut seen_keys = BTreeSet::new();
         for (k, v) in &self.policies {
             if !is_valid_policy_token(k) || !is_valid_policy_token(v) {
                 return Err(ProfileParseError {
                     line: 0,
                     message: format!("invalid policy entry `{k} = {v}`"),
+                });
+            }
+            if !seen_keys.insert(k.as_str()) {
+                return Err(ProfileParseError {
+                    line: 0,
+                    message: format!("duplicate policy key `{k}`"),
                 });
             }
         }
@@ -64,14 +86,16 @@ impl TitleProfile {
     /// Parses a human-editable `key = value` profile text with `#` comments and `[policies]` section.
     ///
     /// Never fails silently: malformed lines, unknown headers/sections, invalid hex `title_id`,
-    /// empty keys/values, invalid escapes/tokens, duplicate headers, or missing `title_id` all
-    /// return [`ProfileParseError`].
+    /// empty keys/values, invalid escapes/tokens, duplicate headers/sections/keys, policy cap overflow,
+    /// or missing `title_id` all return [`ProfileParseError`].
     pub fn parse(text: &str) -> Result<Self, ProfileParseError> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut section = ProfileSection::Header;
+        let mut seen_policies_section = false;
         let mut title_id: Option<TitleId> = None;
         let mut title_name: Option<String> = None;
         let mut policies: Vec<(String, String)> = Vec::new();
+        let mut seen_policy_keys = BTreeSet::new();
 
         for (idx, raw_line) in text.lines().enumerate() {
             let line_no = idx.saturating_add(1);
@@ -84,7 +108,16 @@ impl TitleProfile {
                 .and_then(|rest| rest.strip_suffix(']'))
             {
                 match section_name.trim() {
-                    "policies" => section = ProfileSection::Policies,
+                    "policies" => {
+                        if seen_policies_section {
+                            return Err(ProfileParseError {
+                                line: line_no,
+                                message: String::from("duplicate `[policies]` section"),
+                            });
+                        }
+                        seen_policies_section = true;
+                        section = ProfileSection::Policies;
+                    }
                     other => {
                         return Err(ProfileParseError {
                             line: line_no,
@@ -111,47 +144,11 @@ impl TitleProfile {
             }
 
             match section {
-                ProfileSection::Header => match key {
-                    "title_id" => {
-                        if title_id.is_some() {
-                            return Err(ProfileParseError {
-                                line: line_no,
-                                message: String::from("duplicate `title_id`"),
-                            });
-                        }
-                        let parsed =
-                            parse_hex_title_id(value).ok_or_else(|| ProfileParseError {
-                                line: line_no,
-                                message: format!("invalid hex `title_id` value `{value}`"),
-                            })?;
-                        title_id = Some(parsed);
-                    }
-                    "title_name" => {
-                        if title_name.is_some() {
-                            return Err(ProfileParseError {
-                                line: line_no,
-                                message: String::from("duplicate `title_name`"),
-                            });
-                        }
-                        title_name = Some(parse_title_name(value, line_no)?);
-                    }
-                    other => {
-                        return Err(ProfileParseError {
-                            line: line_no,
-                            message: format!(
-                                "unknown header key `{other}` (put policy overrides under `[policies]`)"
-                            ),
-                        });
-                    }
-                },
+                ProfileSection::Header => {
+                    parse_header_pair(key, value, line_no, &mut title_id, &mut title_name)?;
+                }
                 ProfileSection::Policies => {
-                    if !is_valid_policy_token(key) || !is_valid_policy_token(value) {
-                        return Err(ProfileParseError {
-                            line: line_no,
-                            message: format!("invalid policy key or value `{key} = {value}`"),
-                        });
-                    }
-                    policies.push((String::from(key), String::from(value)));
+                    parse_policy_pair(key, value, line_no, &mut seen_policy_keys, &mut policies)?;
                 }
             }
         }
@@ -196,20 +193,92 @@ impl TitleProfile {
     }
 }
 
-fn validate_title_name(name: &str, line: usize) -> Result<(), ProfileParseError> {
-    if name.is_empty() {
+fn parse_header_pair(
+    key: &str,
+    value: &str,
+    line_no: usize,
+    title_id: &mut Option<TitleId>,
+    title_name: &mut Option<String>,
+) -> Result<(), ProfileParseError> {
+    match key {
+        "title_id" => {
+            if title_id.is_some() {
+                return Err(ProfileParseError {
+                    line: line_no,
+                    message: String::from("duplicate `title_id`"),
+                });
+            }
+            let parsed = parse_hex_title_id(value).ok_or_else(|| ProfileParseError {
+                line: line_no,
+                message: format!("invalid hex `title_id` value `{value}`"),
+            })?;
+            *title_id = Some(parsed);
+        }
+        "title_name" => {
+            if title_name.is_some() {
+                return Err(ProfileParseError {
+                    line: line_no,
+                    message: String::from("duplicate `title_name`"),
+                });
+            }
+            *title_name = Some(parse_title_name(value, line_no)?);
+        }
+        other => {
+            return Err(ProfileParseError {
+                line: line_no,
+                message: format!(
+                    "unknown header key `{other}` (put policy overrides under `[policies]`)"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn parse_policy_pair<'a>(
+    key: &'a str,
+    value: &str,
+    line_no: usize,
+    seen_policy_keys: &mut BTreeSet<&'a str>,
+    policies: &mut Vec<(String, String)>,
+) -> Result<(), ProfileParseError> {
+    if !is_valid_policy_token(key) || !is_valid_policy_token(value) {
         return Err(ProfileParseError {
-            line,
-            message: String::from("`title_name` cannot be empty"),
+            line: line_no,
+            message: format!("invalid policy key or value `{key} = {value}`"),
         });
     }
-    if name
-        .chars()
-        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-    {
+    if !seen_policy_keys.insert(key) {
+        return Err(ProfileParseError {
+            line: line_no,
+            message: format!("duplicate policy key `{key}`"),
+        });
+    }
+    if policies.len() >= MAX_PROFILE_POLICY_ENTRIES {
+        return Err(ProfileParseError {
+            line: line_no,
+            message: format!("policy entry count exceeds limit {MAX_PROFILE_POLICY_ENTRIES}"),
+        });
+    }
+    policies.push((String::from(key), String::from(value)));
+    Ok(())
+}
+
+fn validate_title_name(name: &str, line: usize) -> Result<(), ProfileParseError> {
+    if name.trim().is_empty() {
         return Err(ProfileParseError {
             line,
-            message: String::from("`title_name` contains unsupported control characters"),
+            message: String::from("`title_name` cannot be empty or whitespace-only"),
+        });
+    }
+    if name.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || matches!(c, '\u{2028}' | '\u{2029}')
+    }) {
+        return Err(ProfileParseError {
+            line,
+            message: String::from(
+                "`title_name` contains unsupported control or separator characters",
+            ),
         });
     }
     Ok(())
@@ -539,5 +608,89 @@ present_filter = lanczos # spatial filter
             parsed.policies,
             vec![(String::from("memory_layout"), String::from("12gb"))]
         );
+    }
+
+    #[test]
+    fn title_profile_rejects_blank_line_sep_duplicate_policies_and_cap() {
+        use std::fmt::Write as _;
+
+        for bad_name in ["   ", "\t\n", "Bad\u{2028}Title", "Bad\u{2029}Title"] {
+            let mem_prof = TitleProfile {
+                title_id: TitleId::new(1),
+                title_name: Some(String::from(bad_name)),
+                policies: vec![],
+            };
+            assert_eq!(mem_prof.validate().unwrap_err().line, 0);
+            let escaped = bad_name.replace('\t', "\\t").replace('\n', "\\n");
+            let text = format!("title_id = 0400A3A01EE4C000\ntitle_name = \"{escaped}\"");
+            assert!(TitleProfile::parse(&text).is_err());
+        }
+
+        let dup_section = TitleProfile::parse(
+            "title_id = 0400A3A01EE4C000\n[policies]\nframe_gen = off\n[policies]\n",
+        )
+        .unwrap_err();
+        assert_eq!(dup_section.line, 4);
+        assert!(dup_section.message.contains("duplicate `[policies]`"));
+
+        let dup_key = TitleProfile::parse(
+            "title_id = 0400A3A01EE4C000\n[policies]\nframe_gen = off\nframe_gen = dlss_g\n",
+        )
+        .unwrap_err();
+        assert_eq!(dup_key.line, 4);
+        assert!(dup_key.message.contains("duplicate policy key"));
+        let dup_mem = TitleProfile {
+            title_id: TitleId::new(1),
+            title_name: None,
+            policies: vec![
+                (String::from("frame_gen"), String::from("off")),
+                (String::from("frame_gen"), String::from("dlss_g")),
+            ],
+        };
+        assert!(
+            dup_mem
+                .validate()
+                .unwrap_err()
+                .message
+                .contains("duplicate")
+        );
+
+        // Exact cap passes; cap + 1 fails cleanly in both parse() and validate().
+        let exact_entries: Vec<(String, String)> = (0..super::MAX_PROFILE_POLICY_ENTRIES)
+            .map(|i| (format!("k{i}"), String::from("v")))
+            .collect();
+        let exact_prof = TitleProfile {
+            title_id: TitleId::new(1),
+            title_name: None,
+            policies: exact_entries.clone(),
+        };
+        let exact_text = exact_prof.serialize().unwrap();
+        assert_eq!(TitleProfile::parse(&exact_text).unwrap(), exact_prof);
+
+        let mut over_entries = exact_entries;
+        over_entries.push((String::from("k_extra"), String::from("v")));
+        let over_prof = TitleProfile {
+            title_id: TitleId::new(1),
+            title_name: None,
+            policies: over_entries,
+        };
+        assert!(
+            over_prof
+                .validate()
+                .unwrap_err()
+                .message
+                .contains("exceeds")
+        );
+        let mut over_text = String::from("title_id = 0400A3A01EE4C000\n[policies]\n");
+        for (k, v) in &over_prof.policies {
+            let _ = writeln!(over_text, "{k} = {v}");
+        }
+        assert_eq!(
+            TitleProfile::parse(&over_text).unwrap_err().line,
+            super::MAX_PROFILE_POLICY_ENTRIES.saturating_add(3)
+        );
+
+        let err: &dyn std::error::Error = &dup_section;
+        assert!(err.to_string().contains("line 4:"));
     }
 }

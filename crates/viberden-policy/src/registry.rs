@@ -430,30 +430,40 @@ macro_rules! define_policy_ids {
             pub const fn all_specs() -> [&'static PolicySpec; Self::COUNT] {
                 [ $( &$spec, )+ ]
             }
+
+            const fn as_index(self) -> usize {
+                self as usize
+            }
         }
 
         #[derive(Debug, Clone, PartialEq, Eq)]
         struct PolicyMap<T> {
-            $( $field: T, )+
+            entries: [T; PolicyId::COUNT],
         }
 
         impl<T> PolicyMap<T> {
             fn from_fn(mut init: impl FnMut(PolicyId) -> T) -> Self {
                 Self {
-                    $( $field: init(PolicyId::$variant), )+
+                    entries: [ $( init(PolicyId::$variant), )+ ],
                 }
             }
 
             const fn get(&self, id: PolicyId) -> &T {
+                let [ $( $field, )+ ] = &self.entries;
                 match id {
-                    $( PolicyId::$variant => &self.$field, )+
+                    $( PolicyId::$variant => $field, )+
                 }
             }
 
             const fn get_mut(&mut self, id: PolicyId) -> &mut T {
+                let [ $( $field, )+ ] = &mut self.entries;
                 match id {
-                    $( PolicyId::$variant => &mut self.$field, )+
+                    $( PolicyId::$variant => $field, )+
                 }
+            }
+
+            const fn as_mut_slice(&mut self) -> &mut [T] {
+                &mut self.entries
             }
         }
     };
@@ -771,37 +781,18 @@ impl PolicySet {
 
     /// Safely downgrades `id` to its `Exact` mode (e.g. missing host capability or probe failure).
     ///
-    /// Idempotent: returns `None` if `id` is already in its `Exact` mode. Never promotes a policy
+    /// Idempotent: returns an empty vector if `id` is already in its `Exact` mode; otherwise
+    /// records the downgrade and cascades any violated policy requirements. Never promotes a policy
     /// toward a relaxed mode (`docs/architecture.md` §10.1).
-    pub fn downgrade_to_exact(&mut self, id: PolicyId, reason: &str) -> Option<PolicyProblem> {
-        let current = self.selections.get(id);
-        if current.mode.kind.is_exact() {
-            return None;
-        }
-        let previous = current.mode.name;
-        let exact = id.exact_mode();
-        let clean_reason = if reason.trim().is_empty() {
-            "unspecified safe downgrade"
-        } else {
-            reason.trim()
-        };
-
-        *self.selections.get_mut(id) = PolicySelection {
-            mode: exact,
-            origin: PolicyOrigin::SafeDowngrade,
-            downgrade_reason: Some(String::from(clean_reason)),
-            downgraded_from: Some(previous),
-        };
-        self.safe_downgrades = self.safe_downgrades.saturating_add(1);
-
-        Some(PolicyProblem {
-            severity: ProblemSeverity::Warning,
-            policy: String::from(id.spec().name),
-            message: format!(
-                "downgraded `{previous}` -> `{}`: {clean_reason}",
-                exact.name
-            ),
-        })
+    pub fn downgrade_to_exact(&mut self, id: PolicyId, reason: &str) -> Vec<PolicyProblem> {
+        let specs = PolicyId::all_specs();
+        apply_downgrade_and_enforce(
+            &specs,
+            self.selections.as_mut_slice(),
+            &mut self.safe_downgrades,
+            id.as_index(),
+            reason,
+        )
     }
 
     /// Deterministic 64-bit FNV-1a digest over all active policies with `affects_shader_cache == true`.
@@ -1079,58 +1070,156 @@ impl PolicySet {
     }
 
     fn enforce_requirements(&mut self, problems: &mut Vec<PolicyProblem>) {
-        // Every fix moves one non-Exact policy strictly to Exact, and Exact modes cannot declare
-        // requirements, so convergence is guaranteed within PolicyId::COUNT passes.
-        for _ in 0..=PolicyId::COUNT {
-            let mut changed = false;
-            for &owner_id in PolicyId::ALL {
-                let owner_spec = owner_id.spec();
-                let owner_mode = self.mode(owner_id);
-                for req in owner_spec.requirements {
-                    if owner_mode.name != req.when_mode {
-                        continue;
-                    }
-                    let Some(target_id) = PolicyId::from_name(req.requires_policy) else {
-                        continue;
-                    };
-                    if self.mode_name(target_id) == req.required_mode {
-                        continue;
-                    }
+        let specs = PolicyId::all_specs();
+        enforce_requirements_on_specs(
+            &specs,
+            self.selections.as_mut_slice(),
+            &mut self.safe_downgrades,
+            problems,
+        );
+    }
+}
 
-                    let target_required_is_exact = target_id.exact_mode().name == req.required_mode;
-                    let action =
-                        decide_requirement_action(owner_mode.kind, target_required_is_exact);
-                    let problem = match action {
-                        RequirementResolutionAction::PinTargetToExact => {
-                            let reason = format!(
-                                "pinned to exact because `{}={}` requires `{}={}`",
-                                owner_spec.name,
-                                owner_mode.name,
-                                req.requires_policy,
-                                req.required_mode
-                            );
-                            self.downgrade_to_exact(target_id, &reason)
-                        }
-                        RequirementResolutionAction::DowngradeOwnerToExact => {
-                            let reason = format!(
-                                "requires `{}={}` (actual `{}`)",
-                                req.requires_policy,
-                                req.required_mode,
-                                self.mode_name(target_id)
-                            );
-                            self.downgrade_to_exact(owner_id, &reason)
-                        }
-                    };
-                    if let Some(p) = problem {
-                        problems.push(p);
-                        changed = true;
-                        break;
-                    }
-                }
+fn downgrade_selection_to_exact(
+    specs: &[&'static PolicySpec],
+    selections: &mut [PolicySelection],
+    safe_downgrades: &mut u64,
+    idx: usize,
+    reason: &str,
+) -> Option<PolicyProblem> {
+    let spec = *specs.get(idx)?;
+    let sel = selections.get_mut(idx)?;
+    if sel.mode.kind.is_exact() {
+        return None;
+    }
+    let previous = sel.mode.name;
+    let exact = spec.modes.iter().find(|mode| mode.kind.is_exact())?;
+    let clean_reason = if reason.trim().is_empty() {
+        "unspecified safe downgrade"
+    } else {
+        reason.trim()
+    };
+
+    *sel = PolicySelection {
+        mode: exact,
+        origin: PolicyOrigin::SafeDowngrade,
+        downgrade_reason: Some(String::from(clean_reason)),
+        downgraded_from: Some(previous),
+    };
+    *safe_downgrades = safe_downgrades.saturating_add(1);
+
+    Some(PolicyProblem {
+        severity: ProblemSeverity::Warning,
+        policy: String::from(spec.name),
+        message: format!(
+            "downgraded `{previous}` -> `{}`: {clean_reason}",
+            exact.name
+        ),
+    })
+}
+
+fn apply_downgrade_and_enforce(
+    specs: &[&'static PolicySpec],
+    selections: &mut [PolicySelection],
+    safe_downgrades: &mut u64,
+    idx: usize,
+    reason: &str,
+) -> Vec<PolicyProblem> {
+    let mut problems = Vec::new();
+    if let Some(problem) =
+        downgrade_selection_to_exact(specs, selections, safe_downgrades, idx, reason)
+    {
+        problems.push(problem);
+        enforce_requirements_on_specs(specs, selections, safe_downgrades, &mut problems);
+    }
+    problems
+}
+
+fn find_first_requirement_violation(
+    specs: &[&'static PolicySpec],
+    selections: &[PolicySelection],
+    wanted_action: RequirementResolutionAction,
+) -> Option<(usize, String)> {
+    for (owner_idx, (&owner_spec, owner_sel)) in specs.iter().zip(selections.iter()).enumerate() {
+        for req in owner_spec.requirements {
+            if owner_sel.mode.name != req.when_mode {
+                continue;
             }
-            if !changed {
-                break;
+            let Some((target_idx, &target_spec)) = specs
+                .iter()
+                .enumerate()
+                .find(|(_, spec)| spec.name == req.requires_policy)
+            else {
+                continue;
+            };
+            let Some(target_sel) = selections.get(target_idx) else {
+                continue;
+            };
+            if target_sel.mode.name == req.required_mode {
+                continue;
             }
+            let Some(target_exact) = target_spec.modes.iter().find(|mode| mode.kind.is_exact())
+            else {
+                continue;
+            };
+            let target_required_is_exact = target_exact.name == req.required_mode;
+            let action = decide_requirement_action(owner_sel.mode.kind, target_required_is_exact);
+            if action != wanted_action {
+                continue;
+            }
+            return match action {
+                RequirementResolutionAction::PinTargetToExact => Some((
+                    target_idx,
+                    format!(
+                        "pinned to exact because `{}={}` requires `{}={}`",
+                        owner_spec.name,
+                        owner_sel.mode.name,
+                        req.requires_policy,
+                        req.required_mode
+                    ),
+                )),
+                RequirementResolutionAction::DowngradeOwnerToExact => Some((
+                    owner_idx,
+                    format!(
+                        "requires `{}={}` (actual `{}`)",
+                        req.requires_policy, req.required_mode, target_sel.mode.name
+                    ),
+                )),
+            };
+        }
+    }
+    None
+}
+
+fn enforce_requirements_on_specs(
+    specs: &[&'static PolicySpec],
+    selections: &mut [PolicySelection],
+    safe_downgrades: &mut u64,
+    problems: &mut Vec<PolicyProblem>,
+) {
+    // Every fix moves one non-Exact policy strictly to Exact, and Exact modes cannot declare
+    // requirements, so convergence is guaranteed within specs.len() passes. Evaluate all
+    // DowngradeOwnerToExact violations before any PinTargetToExact so doomed owners never pin targets.
+    for _ in 0..=specs.len() {
+        let next_fix = find_first_requirement_violation(
+            specs,
+            selections,
+            RequirementResolutionAction::DowngradeOwnerToExact,
+        )
+        .or_else(|| {
+            find_first_requirement_violation(
+                specs,
+                selections,
+                RequirementResolutionAction::PinTargetToExact,
+            )
+        });
+        let Some((idx, reason)) = next_fix else {
+            break;
+        };
+        if let Some(problem) =
+            downgrade_selection_to_exact(specs, selections, safe_downgrades, idx, &reason)
+        {
+            problems.push(problem);
         }
     }
 }
@@ -1207,11 +1296,15 @@ mod tests {
 
     use super::{
         DetachedSurfaceMode, ENV_POLICY_VAR, FNV1A_OFFSET_BASIS, MemoryLayoutMode, PolicyId,
-        PolicySet, ReadTrapMode, RequirementResolutionAction, decide_requirement_action,
+        PolicySelection, PolicySet, ReadTrapMode, RequirementResolutionAction,
+        apply_downgrade_and_enforce, decide_requirement_action, enforce_requirements_on_specs,
         fnv1a_update, read_env_policy,
     };
     use crate::experiments::{ACTIVE_EXPERIMENTS, RETIRED_KEY_NAMES};
-    use crate::spec::{ModeKind, PolicyOrigin, PolicyProblem, ProblemSeverity, validate_registry};
+    use crate::spec::{
+        ModeKind, PolicyBoundary, PolicyModeSpec, PolicyOrigin, PolicyProblem, PolicyRequirement,
+        PolicySpec, ProblemSeverity, validate_registry,
+    };
 
     #[test]
     fn workspace_policy_registry_satisfies_all_invariants() {
@@ -1323,10 +1416,11 @@ mod tests {
     fn resolve_session_accepts_repassed_downgraded_process_env_and_rejects_changes() {
         let mut boot =
             PolicySet::resolve_process(Some("cpu_backend=dynarmic-base,memory_layout=12gb"));
-        assert!(
+        assert_eq!(
             boot.effective
                 .downgrade_to_exact(PolicyId::CpuBackend, "dynarmic DLL missing")
-                .is_some()
+                .len(),
+            1
         );
 
         // Re-passing the same boot env after Process SafeDowngrade produces 0 errors ([B2]).
@@ -1583,10 +1677,9 @@ mod tests {
         );
 
         // Runtime safe downgrade moves relaxed -> exact once and is idempotent on repeat.
-        let warn = set
-            .downgrade_to_exact(PolicyId::TemporalUpscaler, "black/NaN probe failed")
-            .unwrap();
-        assert_eq!(warn.severity, ProblemSeverity::Warning);
+        let warns = set.downgrade_to_exact(PolicyId::TemporalUpscaler, "black/NaN probe failed");
+        assert_eq!(warns.len(), 1);
+        assert_eq!(warns[0].severity, ProblemSeverity::Warning);
         assert_eq!(set.mode_name(PolicyId::TemporalUpscaler), "off");
         assert_eq!(
             set.origin(PolicyId::TemporalUpscaler),
@@ -1595,12 +1688,12 @@ mod tests {
         assert_eq!(set.safe_downgrades(), 1);
         assert_eq!(
             set.downgrade_to_exact(PolicyId::TemporalUpscaler, "duplicate"),
-            None
+            Vec::new()
         );
         assert_eq!(set.safe_downgrades(), 1);
 
         // Blank downgrade reason falls back to non-empty sentinel.
-        assert!(set.downgrade_to_exact(PolicyId::FrameGen, "   ").is_some());
+        assert_eq!(set.downgrade_to_exact(PolicyId::FrameGen, "   ").len(), 1);
         assert!(set.is_benchmark_compatible());
         let log = set.format_effective_log();
         assert!(log.starts_with("[Policy] effective:"));
@@ -1824,5 +1917,183 @@ mod tests {
                 .iter()
                 .any(|p| { p.message.contains("keeping first value") })
         );
+    }
+
+    #[test]
+    fn downgrade_to_exact_cascades_to_dependent_relaxed_policies() {
+        const LEAF_MODES: &[PolicyModeSpec] = &[
+            PolicyModeSpec::exact("off"),
+            PolicyModeSpec::alternative("alt", false),
+        ];
+        const LEAF_SPEC: PolicySpec = PolicySpec {
+            name: "leaf",
+            modes: LEAF_MODES,
+            default_mode: "off",
+            boundary: PolicyBoundary::Quiescent,
+            requirements: &[],
+            affects_shader_cache: false,
+            supports_verify: false,
+        };
+        const MID_REQS: &[PolicyRequirement] = &[PolicyRequirement {
+            when_mode: "alt",
+            requires_policy: "leaf",
+            required_mode: "alt",
+        }];
+        const MID_SPEC: PolicySpec = PolicySpec {
+            name: "mid",
+            modes: LEAF_MODES,
+            default_mode: "off",
+            boundary: PolicyBoundary::Quiescent,
+            requirements: MID_REQS,
+            affects_shader_cache: false,
+            supports_verify: false,
+        };
+        const OWNER_REQS: &[PolicyRequirement] = &[PolicyRequirement {
+            when_mode: "alt",
+            requires_policy: "mid",
+            required_mode: "alt",
+        }];
+        const OWNER_SPEC: PolicySpec = PolicySpec {
+            name: "owner",
+            modes: LEAF_MODES,
+            default_mode: "off",
+            boundary: PolicyBoundary::Quiescent,
+            requirements: OWNER_REQS,
+            affects_shader_cache: false,
+            supports_verify: false,
+        };
+
+        let specs = [&OWNER_SPEC, &MID_SPEC, &LEAF_SPEC];
+        let mut selections = [
+            PolicySelection {
+                mode: &OWNER_SPEC.modes[1],
+                origin: PolicyOrigin::EnvOrCli,
+                downgrade_reason: None,
+                downgraded_from: None,
+            },
+            PolicySelection {
+                mode: &MID_SPEC.modes[1],
+                origin: PolicyOrigin::EnvOrCli,
+                downgrade_reason: None,
+                downgraded_from: None,
+            },
+            PolicySelection {
+                mode: &LEAF_SPEC.modes[1],
+                origin: PolicyOrigin::EnvOrCli,
+                downgrade_reason: None,
+                downgraded_from: None,
+            },
+        ];
+        let mut safe_downgrades = 0;
+
+        let problems = apply_downgrade_and_enforce(
+            &specs,
+            &mut selections,
+            &mut safe_downgrades,
+            2,
+            "leaf disabled",
+        );
+
+        assert_eq!(safe_downgrades, 3);
+        assert_eq!(problems.len(), 3);
+        assert_eq!(problems[0].policy, "leaf");
+        assert_eq!(problems[1].policy, "mid");
+        assert_eq!(problems[2].policy, "owner");
+        assert!(selections.iter().all(|sel| sel.mode.name == "off"));
+    }
+
+    #[test]
+    fn requirement_enforcement_evaluates_all_owner_downgrades_before_pinning_targets() {
+        const PIN_MODES: &[PolicyModeSpec] = &[
+            PolicyModeSpec::exact("off"),
+            PolicyModeSpec::alternative("alt", false),
+        ];
+        const TARGET_PIN: PolicySpec = PolicySpec {
+            name: "target_pin",
+            modes: PIN_MODES,
+            default_mode: "off",
+            boundary: PolicyBoundary::Session,
+            requirements: &[],
+            affects_shader_cache: false,
+            supports_verify: false,
+        };
+        const TARGET_BROKEN: PolicySpec = PolicySpec {
+            name: "target_broken",
+            modes: PIN_MODES,
+            default_mode: "off",
+            boundary: PolicyBoundary::Session,
+            requirements: &[],
+            affects_shader_cache: false,
+            supports_verify: false,
+        };
+        const OWNER_MODES: &[PolicyModeSpec] = &[
+            PolicyModeSpec::exact("off"),
+            PolicyModeSpec::verify("verify"),
+        ];
+        const OWNER_REQS: &[PolicyRequirement] = &[
+            PolicyRequirement {
+                when_mode: "verify",
+                requires_policy: "target_pin",
+                required_mode: "off",
+            },
+            PolicyRequirement {
+                when_mode: "verify",
+                requires_policy: "target_broken",
+                required_mode: "alt",
+            },
+        ];
+        const OWNER: PolicySpec = PolicySpec {
+            name: "owner",
+            modes: OWNER_MODES,
+            default_mode: "off",
+            boundary: PolicyBoundary::Session,
+            requirements: OWNER_REQS,
+            affects_shader_cache: false,
+            supports_verify: true,
+        };
+
+        let sel =
+            |spec: &'static PolicySpec, mode_idx: usize, origin: PolicyOrigin| PolicySelection {
+                mode: &spec.modes[mode_idx],
+                origin,
+                downgrade_reason: None,
+                downgraded_from: None,
+            };
+        let specs = [&OWNER, &TARGET_PIN, &TARGET_BROKEN];
+        let mut selections = [
+            sel(&OWNER, 1, PolicyOrigin::EnvOrCli),
+            sel(&TARGET_PIN, 1, PolicyOrigin::EnvOrCli),
+            sel(&TARGET_BROKEN, 0, PolicyOrigin::Default),
+        ];
+        let mut safe_downgrades = 0;
+        let mut problems = Vec::new();
+        enforce_requirements_on_specs(&specs, &mut selections, &mut safe_downgrades, &mut problems);
+
+        assert_eq!(safe_downgrades, 1);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].policy, "owner");
+        assert_eq!(selections[0].mode.name, "off");
+        assert_eq!(selections[1].mode.name, "alt");
+        assert_eq!(selections[1].origin, PolicyOrigin::EnvOrCli);
+
+        // When no DowngradeOwnerToExact fires, PinTargetToExact still pins the target.
+        let mut happy_selections = [
+            sel(&OWNER, 1, PolicyOrigin::EnvOrCli),
+            sel(&TARGET_PIN, 1, PolicyOrigin::EnvOrCli),
+            sel(&TARGET_BROKEN, 1, PolicyOrigin::EnvOrCli),
+        ];
+        let mut happy_downgrades = 0;
+        let mut happy_problems = Vec::new();
+        enforce_requirements_on_specs(
+            &specs,
+            &mut happy_selections,
+            &mut happy_downgrades,
+            &mut happy_problems,
+        );
+        assert_eq!(happy_downgrades, 1);
+        assert_eq!(happy_problems.len(), 1);
+        assert_eq!(happy_problems[0].policy, "target_pin");
+        assert_eq!(happy_selections[0].mode.name, "verify");
+        assert_eq!(happy_selections[1].mode.name, "off");
     }
 }

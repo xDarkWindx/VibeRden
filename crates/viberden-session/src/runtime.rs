@@ -809,11 +809,12 @@ mod tests {
             "dynarmic-base"
         );
         // Simulate missing DLL boot-time fallback on Process policy.
-        assert!(
+        assert_eq!(
             runtime
                 .process_policies_mut()
                 .downgrade_to_exact(PolicyId::CpuBackend, "dynarmic DLL missing")
-                .is_some()
+                .len(),
+            1
         );
 
         let mut s1 = runtime
@@ -1071,11 +1072,12 @@ mod tests {
         assert_eq!(header.matches("\n[Session] ").count(), 1);
 
         // Direct `policies_mut().downgrade_to_exact` pauses immediately while detached ([B1]).
-        assert!(
+        assert_eq!(
             session
                 .policies_mut()
                 .downgrade_to_exact(PolicyId::DetachedSurface, "test fallback")
-                .is_some()
+                .len(),
+            1
         );
         assert!(session.is_detached_paused());
         assert!(session.is_paused());

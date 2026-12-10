@@ -4,6 +4,7 @@
 //! driver; future `unsafe` `ash` FFI submodules live alongside them inside this crate.
 
 pub mod device_policy;
+pub mod seams;
 
 use std::{error::Error, fmt};
 
@@ -14,6 +15,12 @@ pub use device_policy::{
     DriverQuirkSpec, DriverVersion, QuirkEffect, QuirkLogEntry, QuirkMatch, VENDOR_AMD, VENDOR_ARM,
     VENDOR_INTEL, VENDOR_MESA, VENDOR_NVIDIA, VENDOR_QUALCOMM, VulkanApiVersion,
     decode_driver_version, evaluate_device_policy, evaluate_device_policy_with_quirks,
+};
+pub use seams::{
+    BASELINE_DEVICE_EXTENSIONS, BASELINE_INSTANCE_EXTENSIONS, HEADLESS_INSTANCE_EXTENSIONS,
+    MAX_VK_EXTENSION_NAME_BYTES, SwapchainHookPhase, SwapchainHookState,
+    VALIDATION_INSTANCE_EXTENSIONS, VALIDATION_LAYER_NAME, VkExtensionRequests,
+    validate_swapchain_format,
 };
 
 /// Typed error returned by pure Vulkan contracts (`0.6c`) and the Vulkan backend (`0.6d`).

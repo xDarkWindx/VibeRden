@@ -367,7 +367,7 @@ pub(crate) fn check_tracked_paths_nul(ls_files_z_stdout: &str) -> (usize, Vec<St
     let mut count = 0usize;
     let mut violations = Vec::new();
     for path in ls_files_z_stdout.split('\0').filter(|p| !p.is_empty()) {
-        count += 1;
+        count = count.saturating_add(1);
         if let Some(rule) = is_forbidden_tracked_path(path) {
             violations.push(format!("{path} ({rule})"));
         }

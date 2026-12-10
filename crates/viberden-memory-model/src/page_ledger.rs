@@ -2117,7 +2117,7 @@ mod tests {
     fn verify_host_page_coalescing_and_tail(host_page_bytes: u64) {
         let host_size = HostPageSize::new(host_page_bytes).unwrap();
         let pages_per_host = host_size.guest_pages_per_host_page();
-        let total_pages = pages_per_host * 4 + 2;
+        let total_pages = pages_per_host.saturating_mul(4).saturating_add(2);
         let mut ledger =
             PageLedger::new(total_pages, host_size, PageRewatchConfig::Always).unwrap();
 
@@ -2142,7 +2142,7 @@ mod tests {
             .watch_write(
                 test_buf_owner(0),
                 GuestPAddr::new(0),
-                ByteLen::new(3 * host_page_bytes),
+                ByteLen::new(host_page_bytes.saturating_mul(3)),
             )
             .unwrap();
         assert!(!batch_all.is_empty());
@@ -2159,7 +2159,7 @@ mod tests {
             .watch_write(
                 test_img_owner(0),
                 GuestPAddr::new(0),
-                ByteLen::new(3 * host_page_bytes),
+                ByteLen::new(host_page_bytes.saturating_mul(3)),
             )
             .unwrap();
         assert!(batch_noop.is_empty());
@@ -2176,7 +2176,7 @@ mod tests {
             }]
         );
 
-        let tail_paddr = GuestPAddr::new((pages_per_host * 4) * PAGE);
+        let tail_paddr = GuestPAddr::new(pages_per_host.saturating_mul(4).saturating_mul(PAGE));
         let tail_arm = ledger
             .watch_write(test_buf_owner(1), tail_paddr, ByteLen::new(PAGE))
             .unwrap();
@@ -2193,7 +2193,7 @@ mod tests {
     fn verify_sub_host_page_false_sharing(host_page_bytes: u64) {
         let host_size = HostPageSize::new(host_page_bytes).unwrap();
         let mut ledger = PageLedger::new(
-            host_size.guest_pages_per_host_page() * 2,
+            host_size.guest_pages_per_host_page().saturating_mul(2),
             host_size,
             PageRewatchConfig::Always,
         )

@@ -74,7 +74,7 @@ impl TitleProfile {
         let mut policies: Vec<(String, String)> = Vec::new();
 
         for (idx, raw_line) in text.lines().enumerate() {
-            let line_no = idx + 1;
+            let line_no = idx.saturating_add(1);
             let trimmed = strip_comment_outside_quotes(raw_line).trim();
             if trimmed.is_empty() {
                 continue;

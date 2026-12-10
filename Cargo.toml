@@ -55,6 +55,7 @@ allow_attributes_without_reason = "deny"
 cast_possible_truncation = "deny"
 cast_possible_wrap = "deny"
 cast_sign_loss = "deny"
+arithmetic_side_effects = "deny"
 large_enum_variant = "deny"
 large_stack_arrays = "deny"
 

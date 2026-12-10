@@ -541,7 +541,7 @@ fn validate_policy_modes(spec: &PolicySpec, errors: &mut Vec<String>) {
 
         match mode.kind {
             ModeKind::Exact => {
-                exact_count += 1;
+                exact_count = exact_count.saturating_add(1);
                 if mode.invalidates_benchmark {
                     errors.push(format!(
                         "policy `{}` exact mode `{}` must not invalidate benchmarks",

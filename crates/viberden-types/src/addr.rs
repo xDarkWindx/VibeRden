@@ -75,7 +75,7 @@ impl ByteLen {
         if !align.is_power_of_two() {
             return None;
         }
-        let mask = align - 1;
+        let mask = align.saturating_sub(1);
         match self.0.checked_add(mask) {
             Some(sum) => Some(Self(sum & !mask)),
             None => None,
@@ -277,13 +277,13 @@ impl HostPageSize {
     /// Returns `true` if `byte_offset` is aligned to this host page size.
     #[must_use]
     pub const fn is_aligned(self, byte_offset: u64) -> bool {
-        (byte_offset & (self.0 - 1)) == 0
+        (byte_offset & self.0.saturating_sub(1)) == 0
     }
 
     /// Maps a logical 4 KiB [`PageIndex`] to its containing [`HostPageIndex`].
     #[must_use]
     pub const fn host_page_of(self, guest_page: PageIndex) -> HostPageIndex {
-        let shift = self.0.trailing_zeros() - GUEST_PAGE_SHIFT;
+        let shift = self.0.trailing_zeros().saturating_sub(GUEST_PAGE_SHIFT);
         HostPageIndex(guest_page.0 >> shift)
     }
 
@@ -364,7 +364,7 @@ macro_rules! define_addr_type {
             /// Returns `true` if `align` is a power of two and `self` is aligned to it.
             #[must_use]
             pub const fn is_aligned(self, align: u64) -> bool {
-                align.is_power_of_two() && (self.0 & (align - 1)) == 0
+                align.is_power_of_two() && (self.0 & align.saturating_sub(1)) == 0
             }
 
             /// Rounds down to the nearest multiple of `align` (must be a power of two).
@@ -373,7 +373,7 @@ macro_rules! define_addr_type {
                 if !align.is_power_of_two() {
                     return None;
                 }
-                Some(Self(self.0 & !(align - 1)))
+                Some(Self(self.0 & !align.saturating_sub(1)))
             }
 
             /// Rounds up to the nearest multiple of `align` (must be a power of two).
@@ -382,7 +382,7 @@ macro_rules! define_addr_type {
                 if !align.is_power_of_two() {
                     return None;
                 }
-                let mask = align - 1;
+                let mask = align.saturating_sub(1);
                 match self.0.checked_add(mask) {
                     Some(sum) => Some(Self(sum & !mask)),
                     None => None,

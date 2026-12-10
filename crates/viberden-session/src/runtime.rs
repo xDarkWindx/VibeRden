@@ -20,7 +20,7 @@ use viberden_types::{FrameId, Platform, PublishSeq, TitleId};
 
 use crate::health::{
     FrameTelemetryInput, GuestHealth, IntrusiveTools, TelemetrySnapshot,
-    benchmark_invalidation_reasons,
+    benchmark_invalidation_reasons, is_benchmark_valid,
 };
 use crate::lifecycle::{
     SessionDiscard, SessionId, SessionLifecycle, SessionState, SessionViolation,
@@ -275,7 +275,8 @@ impl Runtime {
     pub fn unclean_drop_logs(&self) -> Vec<String> {
         self.unclean_drop_logs
             .lock()
-            .map_or_default(|logs| logs.clone())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Constructs a brand-new, zero-initialized [`Session`] inheriting locked `Process` policies
@@ -638,10 +639,12 @@ impl Session {
         );
         let benchmark_valid = reasons.is_empty();
 
+        let (state, exit_marker) = self.lifecycle.state_and_exit_marker();
+
         TelemetrySnapshot {
             publish_seq: self.publish_seq,
-            state: self.lifecycle.state(),
-            exit_marker: self.lifecycle.exit_marker(),
+            state,
+            exit_marker,
             paused: self.is_paused(),
             last_frame_id: self.last_frame_id,
             presented_frames: self.presented_frames,
@@ -697,14 +700,25 @@ impl Session {
         &self,
         timings: &crate::lifecycle::ShutdownPhaseTimings,
     ) -> String {
+        let benchmark_valid = is_benchmark_valid(
+            self.build_info,
+            &self.policies,
+            &self.health,
+            &self.verify_stats,
+            &self.intrusive_tools,
+        );
         format!(
-            "{} id={} presented_frames={} shutdown_ns={} svc_breaks={} verify_mismatches={}",
+            "{} id={} presented_frames={} shutdown_ns={} svc_breaks={} verify_mismatches={} oom_alloc_failures={} gpu_device_errors={} unmapped_faults={} benchmark_valid={}",
             self.lifecycle.format_summary(),
             self.id,
             self.presented_frames,
             timings.total_ns(),
             self.health.svc_breaks(),
             self.verify_stats.mismatches(),
+            self.health.oom_alloc_failures(),
+            self.health.gpu_device_errors(),
+            self.health.unmapped_faults(),
+            benchmark_valid,
         )
     }
 }
@@ -715,15 +729,19 @@ impl Drop for Session {
         if state != SessionState::Stopped {
             self.lifecycle
                 .record_violation(SessionViolation::DroppedBeforeStopped);
-            self.unclean_session_drops.fetch_add(1, Ordering::Release);
-            if let Ok(mut logs) = self.unclean_drop_logs.lock()
-                && logs.len() < MAX_UNCLEAN_DROP_LOGS
             {
-                logs.push(format!(
-                    "[Session] violation=dropped_before_stopped id={} state={state}",
-                    self.id
-                ));
+                let mut logs = self
+                    .unclean_drop_logs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if logs.len() < MAX_UNCLEAN_DROP_LOGS {
+                    logs.push(format!(
+                        "[Session] violation=dropped_before_stopped id={} state={state}",
+                        self.id
+                    ));
+                }
             }
+            self.unclean_session_drops.fetch_add(1, Ordering::Release);
         }
     }
 }
@@ -1228,6 +1246,9 @@ mod tests {
         assert!(end_line.contains("[Session] state=Stopped exit=quit_requested"));
         assert!(end_line.contains("id=session-1 presented_frames=1 shutdown_ns=0"));
         assert!(end_line.contains("svc_breaks=0 verify_mismatches=1"));
+        assert!(end_line.contains(
+            "oom_alloc_failures=0 gpu_device_errors=0 unmapped_faults=0 benchmark_valid=false"
+        ));
     }
 
     #[test]

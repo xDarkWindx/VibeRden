@@ -280,11 +280,14 @@ impl ShutdownPhaseTimings {
     }
 }
 
+const fn pack_state_and_marker(state: SessionState, marker: SessionExitMarker) -> u8 {
+    (state as u8) | ((marker as u8) << 4)
+}
+
 /// Session-owned atomic lifecycle state machine and discard/violation ledger (`docs/architecture.md` §3).
 #[derive(Debug)]
 pub struct SessionLifecycle {
-    state: AtomicU8,
-    exit_marker: AtomicU8,
+    state_and_marker: AtomicU8,
     repeated_shutdowns: AtomicU64,
     discard_syncpoints: AtomicU64,
     discard_fences: AtomicU64,
@@ -313,8 +316,10 @@ impl SessionLifecycle {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            state: AtomicU8::new(SessionState::Idle as u8),
-            exit_marker: AtomicU8::new(SessionExitMarker::Absent as u8),
+            state_and_marker: AtomicU8::new(pack_state_and_marker(
+                SessionState::Idle,
+                SessionExitMarker::Absent,
+            )),
             repeated_shutdowns: AtomicU64::new(0),
             discard_syncpoints: AtomicU64::new(0),
             discard_fences: AtomicU64::new(0),
@@ -333,27 +338,36 @@ impl SessionLifecycle {
         }
     }
 
+    /// Reads `(SessionState, SessionExitMarker)` atomically with `Acquire` ordering (§3, §10.2).
+    #[must_use]
+    pub fn state_and_exit_marker(&self) -> (SessionState, SessionExitMarker) {
+        let raw = self.state_and_marker.load(Ordering::Acquire);
+        (
+            SessionState::from_u8(raw & 0x0f).unwrap_or(SessionState::Stopped),
+            SessionExitMarker::from_u8(raw >> 4).unwrap_or(SessionExitMarker::Absent),
+        )
+    }
+
     /// Reads the current lifecycle state with `Acquire` ordering (§5.2).
     #[must_use]
     pub fn state(&self) -> SessionState {
-        SessionState::from_u8(self.state.load(Ordering::Acquire)).unwrap_or(SessionState::Stopped)
+        self.state_and_exit_marker().0
     }
 
     /// Reads the current exit marker with `Acquire` ordering (§10.2).
     #[must_use]
     pub fn exit_marker(&self) -> SessionExitMarker {
-        SessionExitMarker::from_u8(self.exit_marker.load(Ordering::Acquire))
-            .unwrap_or(SessionExitMarker::Absent)
+        self.state_and_exit_marker().1
     }
 
     /// Transitions `Idle -> Running`. Records [`SessionViolation::InvalidTransition`] if called
     /// from any state other than `Idle`.
     pub fn begin(&self) -> bool {
         if self
-            .state
+            .state_and_marker
             .compare_exchange(
-                SessionState::Idle as u8,
-                SessionState::Running as u8,
+                pack_state_and_marker(SessionState::Idle, SessionExitMarker::Absent),
+                pack_state_and_marker(SessionState::Running, SessionExitMarker::Absent),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
@@ -426,10 +440,13 @@ impl SessionLifecycle {
                 return None;
             }
             if self
-                .state
+                .state_and_marker
                 .compare_exchange(
-                    current as u8,
-                    SessionState::StoppingProducers as u8,
+                    pack_state_and_marker(current, SessionExitMarker::Absent),
+                    pack_state_and_marker(
+                        SessionState::StoppingProducers,
+                        SessionExitMarker::Absent,
+                    ),
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 )
@@ -446,8 +463,10 @@ impl SessionLifecycle {
             self.record_violation(SessionViolation::ResourceStillArmed);
         }
 
-        self.state
-            .store(SessionState::StoppingGpu as u8, Ordering::Release);
+        self.state_and_marker.store(
+            pack_state_and_marker(SessionState::StoppingGpu, SessionExitMarker::Absent),
+            Ordering::Release,
+        );
         let t2 = clock_ns();
         let gpu_report = stop_gpu();
         let t3 = clock_ns();
@@ -455,8 +474,10 @@ impl SessionLifecycle {
             self.record_violation(SessionViolation::ResourceStillArmed);
         }
 
-        self.state
-            .store(SessionState::DrainingBackend as u8, Ordering::Release);
+        self.state_and_marker.store(
+            pack_state_and_marker(SessionState::DrainingBackend, SessionExitMarker::Absent),
+            Ordering::Release,
+        );
         let t4 = clock_ns();
         let backend_report = drain_backend();
         let t5 = clock_ns();
@@ -469,9 +490,10 @@ impl SessionLifecycle {
         } else {
             SessionExitMarker::Clean
         };
-        self.exit_marker.store(marker as u8, Ordering::Release);
-        self.state
-            .store(SessionState::Stopped as u8, Ordering::Release);
+        self.state_and_marker.store(
+            pack_state_and_marker(SessionState::Stopped, marker),
+            Ordering::Release,
+        );
 
         Some(ShutdownPhaseTimings {
             producers_ns: t1.saturating_sub(t0),
@@ -537,10 +559,9 @@ impl SessionLifecycle {
     /// Formats a deterministic one-line `[Session]` summary suitable for shutdown logs.
     #[must_use]
     pub fn format_summary(&self) -> String {
+        let (state, exit_marker) = self.state_and_exit_marker();
         format!(
-            "[Session] state={} exit={} discards={} violations={} repeated_shutdowns={}",
-            self.state(),
-            self.exit_marker(),
+            "[Session] state={state} exit={exit_marker} discards={} violations={} repeated_shutdowns={}",
             self.total_discards(),
             self.total_violations(),
             self.repeated_shutdowns()
@@ -833,6 +854,54 @@ mod tests {
             } else {
                 assert_eq!(lc.violation_count(SessionViolation::InvalidTransition), 1);
             }
+        }
+    }
+
+    #[test]
+    fn concurrent_state_and_exit_marker_never_tears() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::thread;
+
+        for quit in [false, true] {
+            let lc = Arc::new(SessionLifecycle::new());
+            let stop_reader = Arc::new(AtomicBool::new(false));
+            let reader_lc = Arc::clone(&lc);
+            let reader_stop = Arc::clone(&stop_reader);
+
+            let reader = thread::spawn(move || {
+                while !reader_stop.load(Ordering::Acquire) {
+                    let (state, marker) = reader_lc.state_and_exit_marker();
+                    if state == SessionState::Stopped {
+                        assert_ne!(marker, SessionExitMarker::Absent);
+                    } else {
+                        assert_eq!(marker, SessionExitMarker::Absent);
+                    }
+                }
+                reader_lc.state_and_exit_marker()
+            });
+
+            assert!(lc.begin());
+            let _ = lc.shutdown_with_clock(
+                quit,
+                || 1,
+                PhaseReport::default,
+                PhaseReport::default,
+                PhaseReport::default,
+            );
+            stop_reader.store(true, Ordering::Release);
+            let (final_state, final_marker) = reader.join().unwrap();
+            assert_eq!(final_state, SessionState::Stopped);
+            assert_eq!(
+                final_marker,
+                if quit {
+                    SessionExitMarker::QuitRequested
+                } else {
+                    SessionExitMarker::Clean
+                }
+            );
         }
     }
 }

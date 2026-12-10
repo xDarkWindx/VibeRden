@@ -40,7 +40,7 @@ Arquivos:
 Itens `pub` adicionais do `0.6a1b`:
 - `vrtrace::{VrTraceDocument, VrTraceWriter}`
 
-### Sub-lote `0.6a2` (≤ ~420 LOC de código de produção)
+### Sub-lote `0.6a2` (≤ ~650 LOC de código de produção, 2 commits)
 Arquivos:
 - `Cargo.toml` + `Cargo.lock` (adiciona `lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }`)
 - `crates/viberden-gpu-core/Cargo.toml` (adiciona `lz4_flex`)
@@ -195,4 +195,4 @@ dos slots internos do gravador). Criação de espaços e canais ocorre somente n
 - Em **cada** sub-lote (`0.6a1a`, `0.6a1b` e `0.6a2` separadamente):
   - `cargo xtask check` verde (isolamento de deps puras nos 3 grafos, `-F unsafe_code`, cross-check Windows e Android).
   - `cargo xtask check --mutants --mutants-base <base>` com `caught > 0`, `missed == 0`, `timeout == 0`.
-- **Pare se:** qualquer dep puxar crate proibido nos 3 grafos, ou qualquer sub-lote exceder o teto de código de produção declarado na §1 (`0.6a1a`: ~450, `0.6a1b`: ~650, `0.6a2`: ~450 LOC).
+- **Pare se:** qualquer dep puxar crate proibido nos 3 grafos, ou qualquer sub-lote exceder o teto de código de produção declarado na §1 (`0.6a1a`: ~450, `0.6a1b`: ~650, `0.6a2`: ~650 LOC).

@@ -164,7 +164,8 @@ pub enum SessionDiscard {
     DeferredUnmaps,
     /// Deferred unmap requests dropped because their address-space owner was already torn down.
     DroppedUnmaps,
-    /// Guest presents dropped while detached under `detached_surface=discard`.
+    /// Guest presents dropped without stalling while no presentation surface is attached (under
+    /// `detached_surface=discard`, or in-flight presents arriving after detach under `detached_surface=pause`, §15).
     DetachedPresents,
     /// Producer submissions rejected because the session was not `Running`.
     RejectedSubmissions,
@@ -790,5 +791,48 @@ mod tests {
         assert_eq!(lc.repeated_shutdowns(), 0);
         assert_eq!(lc.total_violations(), 0);
         assert_eq!(lc.total_discards(), 0);
+    }
+
+    #[test]
+    fn concurrent_begin_and_shutdown_cas_loop_never_skips_shutdown() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        for _ in 0..64 {
+            let lc = Arc::new(SessionLifecycle::new());
+            let barrier = Arc::new(Barrier::new(2));
+
+            let lc1 = Arc::clone(&lc);
+            let b1 = Arc::clone(&barrier);
+            let t1 = thread::spawn(move || {
+                b1.wait();
+                lc1.begin()
+            });
+
+            let lc2 = Arc::clone(&lc);
+            let b2 = Arc::clone(&barrier);
+            let t2 = thread::spawn(move || {
+                b2.wait();
+                lc2.shutdown_with_clock(
+                    false,
+                    || 1,
+                    PhaseReport::default,
+                    PhaseReport::default,
+                    PhaseReport::default,
+                )
+            });
+
+            let began = t1.join().unwrap();
+            let timings = t2.join().unwrap();
+
+            assert!(timings.is_some());
+            assert_eq!(lc.state(), SessionState::Stopped);
+            assert_eq!(lc.exit_marker(), SessionExitMarker::Clean);
+            if began {
+                assert_eq!(lc.violation_count(SessionViolation::InvalidTransition), 0);
+            } else {
+                assert_eq!(lc.violation_count(SessionViolation::InvalidTransition), 1);
+            }
+        }
     }
 }

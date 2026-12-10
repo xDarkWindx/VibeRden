@@ -867,7 +867,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, &tr)| {
-                let backing = if i % 2 == 0 {
+                let backing = if i % 4 < 2 {
                     SurfaceBacking::GuestPhysical {
                         paddr: GuestPAddr::new(0x1000),
                     }
@@ -888,6 +888,18 @@ mod tests {
                 mk_layer(backing, layout, formats[i % formats.len()], tr)
             })
             .collect();
+        // Lock the 38-byte minimum PresentLayer encoding (GuestPhysical 9B + TegraBlockLinear 3B + 26B).
+        let mut min_present = Vec::new();
+        let _ = encode_record(
+            &VrTraceRecord::Present {
+                frame_id: FrameId::new(1),
+                layers: vec![layers[1]],
+                fences: Vec::new(),
+            },
+            &mut min_present,
+        )
+        .unwrap();
+        assert_eq!(min_present.len(), 8 + 4 + 38 + 4);
         assert_round_trip_cases(vec![(
             0x0107,
             VrTraceRecord::Present {

@@ -15,6 +15,9 @@ use super::validator::limit_err;
 use super::{VrTraceDocument, VrTraceWriter};
 
 /// Encodes a validated [`VrTraceDocument`] into `.vrtrace` v1 wire bytes using `codec` and `limits`.
+///
+/// Re-validates `limits`, header metadata, and container/wire caps (`max_metadata_bytes`,
+/// `max_records`, `max_record_payload_bytes`, `max_uncompressed_bytes`, `max_lz4_chunk_bytes`).
 pub fn encode_trace(
     doc: &VrTraceDocument,
     codec: VrTraceCodec,
@@ -206,9 +209,10 @@ fn decompress_lz4_chunks(comp: &[u8], uncomp_len: u64, max_chunk: u32) -> Result
             .filter(|&t| t <= uncomp_len)
             .ok_or(E::CompressionError("lz4 chunk exceeds uncompressed_len"))?;
         let target = usize::try_from(ulen).map_err(|_| E::CompressionError("chunk > usize"))?;
-        let dec = lz4_flex::block::decompress(chunk_bytes, target)
+        let mut dec = vec![0_u8; target];
+        let written = lz4_flex::block::decompress_into(chunk_bytes, &mut dec)
             .map_err(|_| E::CompressionError("lz4 decompress failed"))?;
-        if dec.len() != target {
+        if written != target {
             return Err(E::CompressionError("lz4 short decode"));
         }
         out.extend_from_slice(&dec);
@@ -817,6 +821,24 @@ mod tests {
         assert_eq!(
             decode_trace(&c_short, &lim),
             Err(VrTraceError::CompressionError("lz4 short decode"))
+        );
+
+        // LZ4 bomb / over-expansion: 64 KiB zeros compressed into a chunk declaring ulen=4 fails decompress_into.
+        let bomb_comp = lz4_flex::block::compress(&vec![0_u8; 64 * 1024]);
+        let bomb_lim = VrTraceLimits {
+            max_lz4_chunk_bytes: 16,
+            max_uncompressed_bytes: 16,
+            ..VrTraceLimits::default()
+        };
+        let c_bomb = build_raw_container(
+            1,
+            4,
+            &mk_chunk(4, u32::try_from(bomb_comp.len()).unwrap(), &bomb_comp),
+            dummy_hash,
+        );
+        assert_eq!(
+            decode_trace(&c_bomb, &bomb_lim),
+            Err(VrTraceError::CompressionError("lz4 decompress failed"))
         );
 
         // Total decompressed < declared uncompressed_len.

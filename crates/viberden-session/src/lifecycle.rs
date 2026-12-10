@@ -281,7 +281,9 @@ impl ShutdownPhaseTimings {
 }
 
 const fn pack_state_and_marker(state: SessionState, marker: SessionExitMarker) -> u8 {
-    (state as u8) | ((marker as u8) << 4)
+    // State occupies bits 0..=2 (values 0..=4) and marker occupies bits 4..=6 (values 0..=4),
+    // so disjoint-nibble addition is bit-identical to bitwise OR without an equivalent `^` mutant.
+    ((marker as u8) << 4).wrapping_add(state as u8)
 }
 
 /// Session-owned atomic lifecycle state machine and discard/violation ledger (`docs/architecture.md` §3).

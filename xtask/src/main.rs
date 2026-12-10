@@ -132,7 +132,8 @@ fn check_pure_crate_deps(
                 "tree",
                 "--locked",
                 "--edges",
-                "normal,build",
+                "normal,build,dev",
+                "--all-features",
                 "--prefix",
                 "none",
             ];
@@ -152,7 +153,7 @@ fn check_pure_crate_deps(
                 let target_label = target.unwrap_or("host");
                 return Err(format!(
                     "Layer 1 pure crate `{pkg}` (target={target_label}) has forbidden dependencies \
-                     (C/C++ build deps or non-pure workspace crates): {}",
+                     (C/C++/graphics/OS build deps or non-pure workspace crates): {}",
                     offenders.join(", ")
                 ));
             }
@@ -183,7 +184,7 @@ fn run_clippy_guards(
     non_pure_crates: &[&str],
 ) -> Result<(), String> {
     if !non_pure_crates.is_empty() {
-        let mut non_pure_args = vec!["clippy", "--all-targets"];
+        let mut non_pure_args = vec!["clippy", "--all-targets", "--all-features"];
         for pkg in non_pure_crates {
             non_pure_args.push("-p");
             non_pure_args.push(pkg);
@@ -192,7 +193,7 @@ fn run_clippy_guards(
         run_status(cargo, &non_pure_args, root)?;
     }
 
-    let mut pure_args = vec!["clippy", "--all-targets"];
+    let mut pure_args = vec!["clippy", "--all-targets", "--all-features"];
     for pkg in pure_crates {
         pure_args.push("-p");
         pure_args.push(pkg);
@@ -201,27 +202,48 @@ fn run_clippy_guards(
     run_status(cargo, &pure_args, root)
 }
 
-fn run_tests_with_count_guard(root: &Path, cargo: &str) -> Result<TestSummary, String> {
-    let (ok, stdout, stderr) = run_capture(cargo, &["test", "--workspace", "--color=never"], root)?;
-    if !stdout.is_empty() {
-        out_line(stdout.trim_end());
-    }
-    if !stderr.is_empty() {
-        err_line(stderr.trim_end());
-    }
-    if !ok {
-        return Err(String::from("`cargo test --workspace` exited with failure"));
-    }
+fn run_tests_with_count_guard(
+    root: &Path,
+    cargo: &str,
+    members: &[WorkspaceMember],
+) -> Result<TestSummary, String> {
+    let mut total = TestSummary::default();
+    for member in members {
+        let pkg = member.manifest.name.as_str();
+        let (ok, stdout, stderr) = run_capture(
+            cargo,
+            &["test", "--locked", "--color=never", "-p", pkg],
+            root,
+        )?;
+        if !stdout.is_empty() {
+            out_line(stdout.trim_end());
+        }
+        if !stderr.is_empty() {
+            err_line(stderr.trim_end());
+        }
+        if !ok {
+            return Err(format!("`cargo test -p {pkg}` exited with failure"));
+        }
 
-    let summary = parse_cargo_test_counts(&stdout);
-    if !summary.is_green() {
-        return Err(format!(
-            "test count guard failed: suites={}, passed={}, failed={}, ignored={} \
-             (zero tests or skipped/ignored tests are not green)",
-            summary.suites, summary.passed, summary.failed, summary.ignored
-        ));
+        let pkg_summary = parse_cargo_test_counts(&stdout);
+        if !pkg_summary.is_green() {
+            return Err(format!(
+                "test count guard failed for `{pkg}`: suites={}, passed={}, failed={}, ignored={}, filtered_out={}, parse_err={} \
+                 (every workspace crate must execute >0 tests with zero skipped/filtered/failed tests)",
+                pkg_summary.suites,
+                pkg_summary.passed,
+                pkg_summary.failed,
+                pkg_summary.ignored,
+                pkg_summary.filtered_out,
+                pkg_summary.unparsed_or_failed_result
+            ));
+        }
+        total.merge(pkg_summary);
     }
-    Ok(summary)
+    if !total.is_green() {
+        return Err(String::from("workspace executed zero tests"));
+    }
+    Ok(total)
 }
 
 fn run_cross_check(
@@ -230,16 +252,25 @@ fn run_cross_check(
     target: &str,
     pure_crates: &[&str],
 ) -> Result<(), String> {
-    let mut args = vec!["check", "--tests", "--target", target];
+    let mut args = vec![
+        "clippy",
+        "--all-targets",
+        "--all-features",
+        "--target",
+        target,
+    ];
     for pkg in pure_crates {
         args.push("-p");
         args.push(pkg);
     }
+    args.extend(["--", "-D", "warnings", "-F", "unsafe_code"]);
     run_status(cargo, &args, root)
 }
 
-fn emit_bridge_status(has_dynarmic: bool) {
-    let note = if cfg!(target_os = "windows") {
+fn emit_bridge_status(has_dynarmic: bool, windows_only: bool) {
+    let note = if windows_only {
+        "bridge: windows-only checks pure crates only"
+    } else if cfg!(target_os = "windows") {
         if has_dynarmic {
             "bridge: native Windows build checked in workspace"
         } else {
@@ -357,9 +388,6 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
     let has_dynarmic = members
         .iter()
         .any(|m| m.manifest.name == "viberden-cpu-dynarmic");
-    let has_policy = members.iter().any(|m| m.manifest.name == "viberden-policy");
-    let has_shader = members.iter().any(|m| m.manifest.name == "viberden-shader");
-    let has_cli = members.iter().any(|m| m.manifest.name == "viberden-cli");
 
     let dep_targets: Vec<Option<&str>> = if opts.windows_only {
         vec![Some(WINDOWS_TARGET)]
@@ -383,7 +411,7 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
     if opts.windows_only {
         out_line("[windows-only] running x86_64-pc-windows-msvc check on pure crates...");
         run_cross_check(&root, &cargo, WINDOWS_TARGET, &pure_crates)?;
-        emit_bridge_status(has_dynarmic);
+        emit_bridge_status(has_dynarmic, true);
         out_line("GREEN (windows-only)");
         return Ok(());
     }
@@ -394,8 +422,8 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
     out_line("[3/5] clippy: checking workspace (-D warnings) and pure crates (-F unsafe_code)...");
     run_clippy_guards(&root, &cargo, &pure_crates, &non_pure_crates)?;
 
-    out_line("[4/5] test: running workspace tests...");
-    let summary = run_tests_with_count_guard(&root, &cargo)?;
+    out_line("[4/5] test: running per-crate workspace tests...");
+    let summary = run_tests_with_count_guard(&root, &cargo, &members)?;
     out_line(&format!(
         "      tests ok: {} passed, {} failed, {} ignored across {} test suite(s)",
         summary.passed, summary.failed, summary.ignored, summary.suites
@@ -409,21 +437,7 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
         pure_crates.len()
     ));
 
-    emit_bridge_status(has_dynarmic);
-    if has_policy {
-        out_line(
-            "policy: viberden-policy active (registry + experimental key expiry checked in workspace tests)",
-        );
-    } else {
-        out_line("policy: viberden-policy not yet present (experimental key expiry check pending)");
-    }
-    if !has_shader {
-        out_line("shader: viberden-shader not yet present (spirv-val stage pending)");
-    }
-    if !has_cli {
-        out_line("replay: viberden-cli not yet present (headless .vrtrace replay pending)");
-    }
-    out_line("doc-hashes: reference commit hash audit pending (tools.md §1 item 6)");
+    emit_stage_statuses(&members, false)?;
 
     if opts.mutants {
         out_line("[extra] mutants: running cargo-mutants on diff...");
@@ -436,6 +450,38 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
         summary.suites,
         pure_crates.len()
     ));
+    Ok(())
+}
+
+fn emit_stage_statuses(members: &[WorkspaceMember], windows_only: bool) -> Result<(), String> {
+    let has_dynarmic = members
+        .iter()
+        .any(|m| m.manifest.name == "viberden-cpu-dynarmic");
+    let has_policy = members.iter().any(|m| m.manifest.name == "viberden-policy");
+    let has_shader = members.iter().any(|m| m.manifest.name == "viberden-shader");
+    let has_cli = members.iter().any(|m| m.manifest.name == "viberden-cli");
+
+    emit_bridge_status(has_dynarmic, windows_only);
+    if has_policy {
+        out_line(
+            "policy: viberden-policy active (registry + experimental key expiry checked in workspace tests)",
+        );
+    } else {
+        out_line("policy: viberden-policy not yet present (experimental key expiry check pending)");
+    }
+    if has_shader {
+        return Err(String::from(
+            "viberden-shader is in the workspace, but spirv-val stage is not wired in xtask yet",
+        ));
+    }
+    out_line("shader: viberden-shader not yet present (spirv-val stage pending)");
+    if has_cli {
+        return Err(String::from(
+            "viberden-cli is in the workspace, but headless .vrtrace replay stage is not wired in xtask yet",
+        ));
+    }
+    out_line("replay: viberden-cli not yet present (headless .vrtrace replay pending)");
+    out_line("doc-hashes: reference commit hash audit pending (tools.md §1 item 6)");
     Ok(())
 }
 

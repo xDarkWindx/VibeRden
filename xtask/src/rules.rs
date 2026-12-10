@@ -39,11 +39,27 @@ pub(crate) struct TestSummary {
     pub(crate) passed: u64,
     pub(crate) failed: u64,
     pub(crate) ignored: u64,
+    pub(crate) filtered_out: u64,
+    pub(crate) unparsed_or_failed_result: bool,
 }
 
 impl TestSummary {
     pub(crate) const fn is_green(&self) -> bool {
-        self.suites > 0 && self.failed == 0 && self.ignored == 0 && self.passed > 0
+        !self.unparsed_or_failed_result
+            && self.suites > 0
+            && self.failed == 0
+            && self.ignored == 0
+            && self.filtered_out == 0
+            && self.passed > 0
+    }
+
+    pub(crate) const fn merge(&mut self, other: Self) {
+        self.suites = self.suites.saturating_add(other.suites);
+        self.passed = self.passed.saturating_add(other.passed);
+        self.failed = self.failed.saturating_add(other.failed);
+        self.ignored = self.ignored.saturating_add(other.ignored);
+        self.filtered_out = self.filtered_out.saturating_add(other.filtered_out);
+        self.unparsed_or_failed_result |= other.unparsed_or_failed_result;
     }
 }
 
@@ -301,8 +317,32 @@ pub(crate) fn find_forbidden_pure_deps(
     cargo_tree_stdout: &str,
     non_pure_workspace_crates: &[&str],
 ) -> Vec<String> {
-    const FORBIDDEN_EXACT: &[&str] =
-        &["cc", "cmake", "bindgen", "cxx-build", "pkg-config", "vcpkg"];
+    const FORBIDDEN_EXACT: &[&str] = &[
+        "cc",
+        "cmake",
+        "bindgen",
+        "cxx-build",
+        "pkg-config",
+        "vcpkg",
+        "ash",
+        "winit",
+        "raw-window-handle",
+        "libc",
+        "libloading",
+        "windows",
+        "windows-core",
+        "windows-targets",
+        "winapi",
+        "nix",
+        "rustix",
+        "jni",
+        "ndk",
+        "ndk-context",
+        "vulkano",
+        "wgpu",
+        "sdl2",
+        "glfw",
+    ];
 
     let mut offenders = BTreeSet::new();
     for line in cargo_tree_stdout.lines() {
@@ -326,6 +366,7 @@ pub(crate) fn is_forbidden_tracked_path(path: &str) -> Option<&'static str> {
         ".vrshader",
         ".lxtrace",
         ".rdc",
+        ".dmp",
         ".log",
         ".nsp",
         ".xci",
@@ -356,6 +397,12 @@ pub(crate) fn is_forbidden_tracked_path(path: &str) -> Option<&'static str> {
     }
     if filename.contains(".log.") {
         return Some("rotated runtime log file");
+    }
+    if [".vrtrace.", ".vrshader.", ".lxtrace.", ".rdc."]
+        .iter()
+        .any(|stem| filename.contains(stem))
+    {
+        return Some("compressed/rotated trace, shader, or capture artifact");
     }
     FORBIDDEN_EXTENSIONS
         .iter()
@@ -448,14 +495,22 @@ pub(crate) fn parse_cargo_test_counts(output: &str) -> TestSummary {
     let mut summary = TestSummary::default();
 
     for line in output.lines() {
-        let Some((_, after_prefix)) = line.split_once("test result:") else {
+        let trimmed = line.trim();
+        let Some(after_prefix) = trimmed.strip_prefix("test result:") else {
             continue;
+        };
+        let after_status = if let Some(rest) = after_prefix.trim_start().strip_prefix("ok.") {
+            rest
+        } else {
+            summary.unparsed_or_failed_result = true;
+            after_prefix
         };
         let mut passed = None;
         let mut failed = None;
         let mut ignored = None;
+        let mut filtered_out = None;
 
-        for part in after_prefix.split(';') {
+        for part in after_status.split(';') {
             if passed.is_none()
                 && let Some(n) = parse_count_before_label(part, "passed")
             {
@@ -468,14 +523,21 @@ pub(crate) fn parse_cargo_test_counts(output: &str) -> TestSummary {
                 && let Some(n) = parse_count_before_label(part, "ignored")
             {
                 ignored = Some(n);
+            } else if filtered_out.is_none()
+                && let Some(n) = parse_count_before_label(part, "filtered out")
+            {
+                filtered_out = Some(n);
             }
         }
 
-        if let (Some(p), Some(f), Some(i)) = (passed, failed, ignored) {
+        if let (Some(p), Some(f), Some(i), Some(fo)) = (passed, failed, ignored, filtered_out) {
             summary.suites = summary.suites.saturating_add(1);
             summary.passed = summary.passed.saturating_add(p);
             summary.failed = summary.failed.saturating_add(f);
             summary.ignored = summary.ignored.saturating_add(i);
+            summary.filtered_out = summary.filtered_out.saturating_add(fo);
+        } else {
+            summary.unparsed_or_failed_result = true;
         }
     }
 
@@ -678,12 +740,16 @@ layer = "unsafe-island"
             Vec::<String>::new()
         );
 
-        let dirty = "viberden-gpu-core v0.1.0\nzstd v0.13.0\nzstd-sys v2.0.13\ncc v1.2.0\nviberden-gpu-vk v0.1.0\n";
+        let dirty = "viberden-gpu-core v0.1.0\nzstd v0.13.0\nzstd-sys v2.0.13\ncc v1.2.0\nash v0.38.0\nlibc v0.2.0\nwinit v0.30.0\nwindows v0.58.0\nviberden-gpu-vk v0.1.0\n";
         assert_eq!(
             find_forbidden_pure_deps(dirty, &non_pure),
             vec![
+                String::from("ash"),
                 String::from("cc"),
+                String::from("libc"),
                 String::from("viberden-gpu-vk"),
+                String::from("windows"),
+                String::from("winit"),
                 String::from("zstd-sys"),
             ]
         );
@@ -694,9 +760,13 @@ layer = "unsafe-island"
         assert!(is_forbidden_tracked_path("crates/viberden-types/src/lib.rs").is_none());
         assert!(is_forbidden_tracked_path("docs/arquitetura.md").is_none());
         assert!(is_forbidden_tracked_path("traces/pokopia.vrtrace").is_some());
+        assert!(is_forbidden_tracked_path("traces/pokopia.vrtrace.zst").is_some());
         assert!(is_forbidden_tracked_path("traces/pokémon.vrtrace").is_some());
         assert!(is_forbidden_tracked_path("shaders/FAIL.VRSHADER").is_some());
+        assert!(is_forbidden_tracked_path("shaders/FAIL.vrshader.gz").is_some());
         assert!(is_forbidden_tracked_path("capture.rdc").is_some());
+        assert!(is_forbidden_tracked_path("capture.rdc.gz").is_some());
+        assert!(is_forbidden_tracked_path("crash.dmp").is_some());
         assert!(is_forbidden_tracked_path("eden_log.log").is_some());
         assert!(is_forbidden_tracked_path("relatório.log").is_some());
         assert!(is_forbidden_tracked_path("eden.log.old").is_some());
@@ -808,6 +878,8 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                 passed: 9,
                 failed: 0,
                 ignored: 0,
+                filtered_out: 0,
+                unparsed_or_failed_result: false,
             }
         );
         assert!(summary.is_green());
@@ -817,6 +889,21 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         let skipped_summary = parse_cargo_test_counts(skipped_out);
         assert_eq!(skipped_summary.ignored, 1);
         assert!(!skipped_summary.is_green());
+
+        let filtered_out =
+            "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out;\n";
+        let filtered_summary = parse_cargo_test_counts(filtered_out);
+        assert_eq!(filtered_summary.filtered_out, 2);
+        assert!(!filtered_summary.is_green());
+
+        let spoofed_midline =
+            "echo test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n";
+        assert!(!parse_cargo_test_counts(spoofed_midline).is_green());
+
+        let unparsed_line = "test result: ok. 5 passed; 0 failed;\n";
+        let unparsed_summary = parse_cargo_test_counts(unparsed_line);
+        assert!(unparsed_summary.unparsed_or_failed_result);
+        assert!(!unparsed_summary.is_green());
 
         let zero_out =
             "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n";
@@ -836,6 +923,8 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                 passed: 1,
                 failed: 0,
                 ignored: 0,
+                filtered_out: 0,
+                unparsed_or_failed_result: false,
             })
             .is_green()
         );

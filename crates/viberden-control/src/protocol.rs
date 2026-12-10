@@ -86,6 +86,13 @@ pub enum ControlError {
         /// Configured cap in bytes.
         limit: u64,
     },
+    /// Request targets a different [`SessionId`] than the active session.
+    SessionMismatch {
+        /// Session ID specified by the queued request.
+        requested: SessionId,
+        /// Active session ID executing on the owner thread.
+        active: SessionId,
+    },
     /// Command is invalid in the session's current lifecycle state.
     InvalidSessionState {
         /// Session state observed.
@@ -122,6 +129,12 @@ impl fmt::Display for ControlError {
                 write!(
                     f,
                     "read_mem length {requested} exceeds maximum limit {limit}"
+                )
+            }
+            Self::SessionMismatch { requested, active } => {
+                write!(
+                    f,
+                    "control command targets {requested}, but active session is {active}"
                 )
             }
             Self::InvalidSessionState { current, action } => {
@@ -217,8 +230,10 @@ pub enum ControlRequest {
         /// Target mode token.
         mode: String,
     },
-    /// Read guest CPU or GPU virtual memory (requires `memory_inspection_enabled`).
+    /// Read guest CPU or GPU virtual memory on a specific session (`memory_inspection_enabled`).
     ReadMem {
+        /// Target session for which `read_mem` permission was authorized.
+        session_id: SessionId,
         /// CPU VA or GPU VA start address.
         space: ReadMemSpace,
         /// Number of bytes to read (`1..=ControlLimits::max_read_mem_bytes`).
@@ -462,6 +477,41 @@ impl ControlQueue {
         self.pending.pop_front()
     }
 
+    /// Re-validates a queued [`ControlRequest`] on the session owner thread before execution (§11.1).
+    ///
+    /// Prevents `[LoadTitle(B), ReadMem(A)]` TOCTOU races where an earlier `LoadTitle` swapped to a
+    /// session without `memory_inspection` between `enqueue` and execution.
+    pub fn authorize_for_session(
+        &mut self,
+        request: &ControlRequest,
+        session: &Session,
+    ) -> Result<(), ControlError> {
+        let ControlRequest::ReadMem {
+            session_id,
+            space,
+            len,
+        } = request
+        else {
+            return Ok(());
+        };
+        if *session_id != session.id() {
+            self.rejected_count = self.rejected_count.saturating_add(1);
+            return Err(ControlError::SessionMismatch {
+                requested: *session_id,
+                active: session.id(),
+            });
+        }
+        if let Err(err) = self.validate_read_mem(
+            *space,
+            *len,
+            session.intrusive_tools().memory_inspection_enabled(),
+        ) {
+            self.rejected_count = self.rejected_count.saturating_add(1);
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn validate_request(
         &self,
         request: &ControlRequest,
@@ -500,7 +550,7 @@ impl ControlQueue {
                 }
                 Ok(())
             }
-            ControlRequest::ReadMem { space, len } => {
+            ControlRequest::ReadMem { space, len, .. } => {
                 self.validate_read_mem(*space, *len, memory_inspection_enabled)
             }
             ControlRequest::RejectShaders { hashes, .. } => {
@@ -652,7 +702,9 @@ mod tests {
         );
 
         // read_mem requires opt-in memory inspection, non-zero length, and <= max_read_mem_bytes.
+        let sid = viberden_session::SessionId::from_raw(1).unwrap();
         let read_cpu = ControlRequest::ReadMem {
+            session_id: sid,
             space: ReadMemSpace::GuestVirtual(GuestVAddr::new(0x8000_0000)),
             len: ByteLen::new(64),
         };
@@ -663,6 +715,7 @@ mod tests {
         assert_eq!(
             queue.enqueue(
                 ControlRequest::ReadMem {
+                    session_id: sid,
                     space: ReadMemSpace::GpuVirtual(GpuVAddr::new(0x10_0000)),
                     len: ByteLen::new(0),
                 },
@@ -675,6 +728,7 @@ mod tests {
         assert_eq!(
             queue.enqueue(
                 ControlRequest::ReadMem {
+                    session_id: sid,
                     space: ReadMemSpace::GpuVirtual(GpuVAddr::new(0x10_0000)),
                     len: ByteLen::new(4097),
                 },
@@ -691,6 +745,7 @@ mod tests {
         assert_eq!(
             queue.enqueue(
                 ControlRequest::ReadMem {
+                    session_id: sid,
                     space: ReadMemSpace::GpuVirtual(GpuVAddr::new(0x20_0000)),
                     len: ByteLen::new(4096),
                 },
@@ -891,12 +946,14 @@ mod tests {
     #[test]
     fn control_queue_rejects_read_mem_u64_overflow() {
         let mut queue = ControlQueue::default();
+        let sid = viberden_session::SessionId::from_raw(1).unwrap();
 
         // ReadMem exact u64 boundary: `u64::MAX - len` accepted, `u64::MAX - len + 1` rejected ([B4]).
         let len = ByteLen::new(64);
         assert_eq!(
             queue.enqueue(
                 ControlRequest::ReadMem {
+                    session_id: sid,
                     space: ReadMemSpace::GuestVirtual(GuestVAddr::new(u64::MAX - 64)),
                     len,
                 },
@@ -907,6 +964,7 @@ mod tests {
         assert_eq!(
             queue.enqueue(
                 ControlRequest::ReadMem {
+                    session_id: sid,
                     space: ReadMemSpace::GpuVirtual(GpuVAddr::new(u64::MAX - 64)),
                     len,
                 },
@@ -921,6 +979,7 @@ mod tests {
             assert_eq!(
                 queue.enqueue(
                     ControlRequest::ReadMem {
+                        session_id: sid,
                         space: overflow_space,
                         len,
                     },
@@ -1003,7 +1062,73 @@ mod tests {
     }
 
     #[test]
+    fn control_queue_authorize_for_session_blocks_cross_session_read_mem() {
+        use std::sync::Arc;
+
+        use viberden_session::{MemoryHostFs, SessionStorageRoots};
+
+        let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let host_fs = Arc::new(MemoryHostFs::new());
+        let sess_a = rt
+            .open_session(SessionConfig {
+                title_id: TitleId::new(1),
+                title_name: String::from("SessionA"),
+                platform: Platform::Switch2,
+                title_profile: vec![],
+                has_user_profile: false,
+                intrusive_tools: IntrusiveTools::none().with_memory_inspection(),
+                storage_roots: SessionStorageRoots::default_virtual(),
+                host_fs: Arc::clone(&host_fs) as Arc<dyn viberden_session::HostFs>,
+            })
+            .unwrap();
+        let sess_b = rt
+            .open_session(SessionConfig {
+                title_id: TitleId::new(2),
+                title_name: String::from("SessionB"),
+                platform: Platform::Switch2,
+                title_profile: vec![],
+                has_user_profile: false,
+                intrusive_tools: IntrusiveTools::none(),
+                storage_roots: SessionStorageRoots::default_virtual(),
+                host_fs: Arc::clone(&host_fs) as Arc<dyn viberden_session::HostFs>,
+            })
+            .unwrap();
+
+        let mut queue = ControlQueue::default();
+        let req_for_a = ControlRequest::ReadMem {
+            session_id: sess_a.id(),
+            space: ReadMemSpace::GuestVirtual(GuestVAddr::new(0x1000)),
+            len: ByteLen::new(64),
+        };
+        queue.enqueue(req_for_a.clone(), true).unwrap();
+
+        assert_eq!(queue.authorize_for_session(&req_for_a, &sess_a), Ok(()));
+        assert_eq!(
+            queue.authorize_for_session(&req_for_a, &sess_b),
+            Err(ControlError::SessionMismatch {
+                requested: sess_a.id(),
+                active: sess_b.id(),
+            })
+        );
+        let req_for_b = ControlRequest::ReadMem {
+            session_id: sess_b.id(),
+            space: ReadMemSpace::GuestVirtual(GuestVAddr::new(0x1000)),
+            len: ByteLen::new(64),
+        };
+        assert_eq!(
+            queue.authorize_for_session(&req_for_b, &sess_b),
+            Err(ControlError::MemoryInspectionDisabled)
+        );
+        assert_eq!(
+            queue.authorize_for_session(&ControlRequest::Status, &sess_b),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn control_error_display_covers_all_variants() {
+        let sid_1 = viberden_session::SessionId::from_raw(1).unwrap();
+        let sid_2 = viberden_session::SessionId::from_raw(2).unwrap();
         let cases = [
             (
                 ControlError::LineTooLong {
@@ -1023,6 +1148,13 @@ mod tests {
                     limit: 65_536,
                 },
                 "90000",
+            ),
+            (
+                ControlError::SessionMismatch {
+                    requested: sid_1,
+                    active: sid_2,
+                },
+                "session-2",
             ),
             (
                 ControlError::InvalidSessionState {

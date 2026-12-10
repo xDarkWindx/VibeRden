@@ -17,6 +17,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use viberden_policy::ReadTrapMode;
 use viberden_types::{
     BufferHandle, ByteLen, ContentEpoch, FrameId, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
     HostPageIndex, HostPageSize, ImageHandle, MappingEpoch, PageIndex, QueryHandle, SpanSegment,
@@ -567,6 +568,22 @@ impl PageSnapshot {
         }
     }
 
+    /// Returns the effective fence sequence a reader/writer must wait on (`max(landing, producer)`).
+    #[must_use]
+    pub fn effective_wait_fence_seq(&self) -> Option<GpuFenceSeq> {
+        let prod = self.max_producer_fence_seq();
+        match self.protection_state {
+            PageProtectionState::Landing(landing_fence) => Some(prod.map_or(landing_fence, |p| {
+                GpuFenceSeq::new(landing_fence.get().max(p.get()))
+            })),
+            PageProtectionState::Producer
+            | PageProtectionState::Untracked
+            | PageProtectionState::Armed
+            | PageProtectionState::Quiet
+            | PageProtectionState::Volatile => prod,
+        }
+    }
+
     /// Returns `true` when this page is in `Volatile` state and consumers must re-read guest RAM.
     #[must_use]
     pub const fn requires_reread(&self) -> bool {
@@ -809,6 +826,7 @@ pub struct PageLedger {
     total_guest_pages: u64,
     host_page_size: HostPageSize,
     rewatch: PageRewatchConfig,
+    read_trap_mode: ReadTrapMode,
     content_epoch_clock: ContentEpochClock,
     chunks: Vec<Option<Box<[PageRecord]>>>,
     allocated_chunks: usize,
@@ -817,6 +835,7 @@ pub struct PageLedger {
     watch_owners: BTreeMap<ResourceOwner, Vec<(PageIndex, PageIndex)>>,
     producer_extents: BTreeMap<ProducerOwner, Vec<ProducerExtent>>,
     page_producers: BTreeMap<PageIndex, BTreeSet<ProducerOwner>>,
+    page_landings: BTreeMap<PageIndex, BTreeMap<ProducerOwner, GpuFenceSeq>>,
     landed_work_seq: BTreeMap<u64, (u64, WorkSeq)>,
     host_access: BTreeMap<HostPageIndex, HostPageAccess>,
     counters: PageLedgerCounters,
@@ -867,6 +886,7 @@ impl PageLedger {
             total_guest_pages,
             host_page_size,
             rewatch,
+            read_trap_mode: ReadTrapMode::Owner,
             content_epoch_clock,
             chunks: vec![None; chunk_count],
             allocated_chunks: 0,
@@ -875,6 +895,7 @@ impl PageLedger {
             watch_owners: BTreeMap::new(),
             producer_extents: BTreeMap::new(),
             page_producers: BTreeMap::new(),
+            page_landings: BTreeMap::new(),
             landed_work_seq: BTreeMap::new(),
             host_access: BTreeMap::new(),
             counters: PageLedgerCounters::default(),
@@ -903,6 +924,39 @@ impl PageLedger {
     #[must_use]
     pub const fn rewatch_config(&self) -> PageRewatchConfig {
         self.rewatch
+    }
+
+    /// Returns the active [`ReadTrapMode`] enforced for live-resource pages (`§7.2`, `§10.1`).
+    #[must_use]
+    pub const fn read_trap_mode(&self) -> ReadTrapMode {
+        self.read_trap_mode
+    }
+
+    /// Updates [`ReadTrapMode`] and recomputes host protections for pages holding live resources.
+    pub fn set_read_trap_mode(&mut self, mode: ReadTrapMode) -> ProtectionBatch {
+        if self.read_trap_mode == mode {
+            return ProtectionBatch::default();
+        }
+        self.read_trap_mode = mode;
+        let mut host_pages = Vec::new();
+        for (chunk_idx, chunk_opt) in (0_u64..).zip(self.chunks.iter()) {
+            let Some(chunk) = chunk_opt.as_ref() else {
+                continue;
+            };
+            let chunk_base = chunk_idx.saturating_mul(CHUNK_PAGES_U64);
+            for (gp_raw, rec) in (chunk_base..).zip(chunk.iter()) {
+                if rec.live_buffers > 0 || rec.live_images > 0 {
+                    host_pages.push(self.host_page_size.host_page_of(PageIndex::new(gp_raw)));
+                }
+            }
+        }
+        host_pages.sort_unstable();
+        host_pages.dedup();
+        let mut batch = ProtectionBatch::default();
+        for hp in host_pages {
+            self.apply_host_page_access(hp, &mut batch);
+        }
+        batch
     }
 
     /// Returns how many 1024-page chunks have been allocated on demand so far.
@@ -961,10 +1015,12 @@ impl PageLedger {
             .unwrap_or(HostPageAccess::ReadWrite)
     }
 
-    /// Pure alignment predicate checking whether `[paddr, paddr + len)` aligns to [`HostPageSize`].
+    /// Pure alignment predicate checking whether `[paddr, paddr + len)` aligns to [`HostPageSize`]
+    /// without overflowing `u64`.
     #[must_use]
     pub const fn is_host_page_aligned(&self, paddr: GuestPAddr, len: ByteLen) -> bool {
         !len.is_zero()
+            && paddr.checked_add(len).is_some()
             && self.host_page_size.is_aligned(paddr.get())
             && self.host_page_size.is_aligned(len.get())
     }
@@ -989,13 +1045,14 @@ impl PageLedger {
         }
     }
 
-    /// Increments the live-resource refcount in `domain` across `[paddr, paddr + len)`.
+    /// Increments the live-resource refcount in `domain` across `[paddr, paddr + len)` and returns
+    /// any host protection transitions (non-empty when [`ReadTrapMode::Verify`] arms new pages).
     pub fn register_live_resource(
         &mut self,
         paddr: GuestPAddr,
         len: ByteLen,
         domain: ResourceDomain,
-    ) -> Result<(), PageLedgerError> {
+    ) -> Result<ProtectionBatch, PageLedgerError> {
         let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
         for idx in start_page.get()..end_page.get() {
             let page = PageIndex::new(idx);
@@ -1017,16 +1074,21 @@ impl PageLedger {
                 }
             }
         }
-        Ok(())
+        if self.read_trap_mode == ReadTrapMode::Verify {
+            Ok(self.recompute_host_page_range(start_page, end_page))
+        } else {
+            Ok(ProtectionBatch::default())
+        }
     }
 
-    /// Decrements the live-resource refcount in `domain` across `[paddr, paddr + len)`.
+    /// Decrements the live-resource refcount in `domain` across `[paddr, paddr + len)` and returns
+    /// any host protection transitions when [`ReadTrapMode::Verify`] relaxes vacated pages.
     pub fn unregister_live_resource(
         &mut self,
         paddr: GuestPAddr,
         len: ByteLen,
         domain: ResourceDomain,
-    ) -> Result<(), PageLedgerError> {
+    ) -> Result<ProtectionBatch, PageLedgerError> {
         let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
         for idx in start_page.get()..end_page.get() {
             let page = PageIndex::new(idx);
@@ -1048,7 +1110,11 @@ impl PageLedger {
                 }
             }
         }
-        Ok(())
+        if self.read_trap_mode == ReadTrapMode::Verify {
+            Ok(self.recompute_host_page_range(start_page, end_page))
+        } else {
+            Ok(ProtectionBatch::default())
+        }
     }
 
     /// Registers an idempotent write-watch for `owner` across `[paddr, paddr + len)` and arms
@@ -1251,24 +1317,32 @@ impl PageLedger {
         Ok((tokens, batch))
     }
 
-    /// Transitions active `Producer` pages into `Landing(fence_seq)` while keeping `NoAccess`.
+    /// Records an in-flight readback landing for `owner` (`fence_seq`) across `pages`, transitioning
+    /// active `Producer` pages into `Landing(max_fence_seq)` while keeping `NoAccess`.
     pub fn begin_landing(
         &mut self,
+        owner: ProducerOwner,
         pages: &[PageIndex],
         fence_seq: GpuFenceSeq,
     ) -> Result<ProtectionBatch, PageLedgerError> {
         for &page in pages {
             self.validate_page(page)?;
-            if !self.read_record_or_default(page).has_any_producer() {
+            if !self
+                .page_producers
+                .get(&page)
+                .is_some_and(|owners| owners.contains(&owner))
+            {
                 return Err(PageLedgerError::NotProducerPage { page });
             }
         }
 
         for &page in pages {
-            if let Some(rec) = self.ensure_record_mut(page) {
-                rec.protection_state = PageProtectionState::Landing(fence_seq);
-                rec.visibility = VisibilityState::ReadbackInFlight(fence_seq);
-            }
+            let landings = self.page_landings.entry(page).or_default();
+            let merged = landings.get(&owner).map_or(fence_seq, |prev| {
+                GpuFenceSeq::new(prev.get().max(fence_seq.get()))
+            });
+            let _ = landings.insert(owner, merged);
+            self.sync_page_producer_state(page);
         }
 
         Ok(self.recompute_host_pages_slice(pages))
@@ -1322,8 +1396,11 @@ impl PageLedger {
             false
         };
 
-        if !owner_still_on_page {
+        if owner_still_on_page {
+            self.clear_page_landing_for_owner(token.page, token.owner, Some(token.fence_seq));
+        } else {
             self.remove_owner_from_page_index(token.page, token.owner);
+            self.clear_page_landing_for_owner(token.page, token.owner, None);
         }
         self.sync_page_producer_state(token.page);
 
@@ -1355,6 +1432,7 @@ impl PageLedger {
         }
         for &page in &affected_pages {
             self.remove_owner_from_page_index(page, owner);
+            self.clear_page_landing_for_owner(page, owner, None);
             self.sync_page_producer_state(page);
         }
         let pages: Vec<PageIndex> = affected_pages.into_iter().collect();
@@ -1418,7 +1496,10 @@ impl PageLedger {
         let range_start = paddr.get();
         let range_end = range_start.saturating_add(len.get());
         let mut intervals = Vec::new();
-        for (&start, &(end, seq)) in self.landed_work_seq.range(..range_end) {
+        for (&start, &(end, seq)) in self.landed_work_seq.range(..range_end).rev() {
+            if end <= range_start {
+                break;
+            }
             if seq.get() > min_work_seq.get() {
                 intervals.push((start.max(range_start), end.min(range_end)));
             }
@@ -1567,7 +1648,7 @@ impl PageLedger {
                 let snap = rec.to_snapshot();
                 return Ok(CpuWriteOutcome::BlockedByProducer {
                     page,
-                    fence_seq: snap.max_producer_fence_seq().unwrap_or(GpuFenceSeq::ZERO),
+                    fence_seq: snap.effective_wait_fence_seq().unwrap_or(GpuFenceSeq::ZERO),
                     work_seq: snap.max_producer_work_seq().unwrap_or(WorkSeq::ZERO),
                 });
             }
@@ -1817,10 +1898,14 @@ impl PageLedger {
         let end = g_end.get().min(self.total_guest_pages);
         let mut strictest = HostPageAccess::ReadWrite;
         for gp in g_start.get()..end {
-            let access = self
-                .read_record_or_default(PageIndex::new(gp))
-                .protection_state
-                .required_host_access();
+            let rec = self.read_record_or_default(PageIndex::new(gp));
+            let access = if self.read_trap_mode == ReadTrapMode::Verify
+                && (rec.live_buffers > 0 || rec.live_images > 0)
+            {
+                HostPageAccess::NoAccess
+            } else {
+                rec.protection_state.required_host_access()
+            };
             strictest = strictest.strictest(access);
         }
         strictest
@@ -1872,6 +1957,30 @@ impl PageLedger {
         owners
     }
 
+    fn clear_page_landing_for_owner(
+        &mut self,
+        page: PageIndex,
+        owner: ProducerOwner,
+        max_fence: Option<GpuFenceSeq>,
+    ) {
+        let should_remove_page = if let Some(landings) = self.page_landings.get_mut(&page) {
+            let should_remove_owner = match (landings.get(&owner), max_fence) {
+                (Some(_), None) => true,
+                (Some(&entry_fence), Some(limit)) => entry_fence.get() <= limit.get(),
+                (None, _) => false,
+            };
+            if should_remove_owner {
+                let _ = landings.remove(&owner);
+            }
+            landings.is_empty()
+        } else {
+            false
+        };
+        if should_remove_page {
+            let _ = self.page_landings.remove(&page);
+        }
+    }
+
     fn sync_page_producer_state(&mut self, page: PageIndex) {
         let (page_start, page_end) = page_byte_bounds(page);
         let mut buf = ProducerSlotSnapshot::default();
@@ -1905,23 +2014,43 @@ impl PageLedger {
             }
         }
 
+        let landing_fence = self
+            .page_landings
+            .get(&page)
+            .and_then(|landings| landings.values().map(|f| f.get()).max())
+            .map(GpuFenceSeq::new);
+        let mut clear_landings = false;
         if let Some(rec) = self.ensure_record_mut(page) {
             rec.buffer_producer = buf;
             rec.image_producer = img;
             rec.query_producer = qry;
             if rec.has_any_producer() {
-                rec.protection_state = PageProtectionState::Producer;
-                rec.visibility = VisibilityState::DeviceDirty;
+                if let Some(fence_seq) = landing_fence {
+                    rec.protection_state = PageProtectionState::Landing(fence_seq);
+                    rec.visibility = VisibilityState::ReadbackInFlight(fence_seq);
+                } else {
+                    rec.protection_state = PageProtectionState::Producer;
+                    rec.visibility = VisibilityState::DeviceDirty;
+                }
             } else {
+                clear_landings = true;
                 rec.visibility = VisibilityState::GuestAuthoritative;
                 rec.protection_state = rec.settled_non_producer_state();
             }
+        }
+        if clear_landings {
+            let _ = self.page_landings.remove(&page);
         }
     }
 
     #[cfg(test)]
     fn set_next_arm_gen_for_test(&mut self, next_arm_gen: u64) {
         self.next_arm_gen = next_arm_gen;
+    }
+
+    #[cfg(test)]
+    fn has_landing_entry_for_test(&self, page: PageIndex) -> bool {
+        self.page_landings.contains_key(&page)
     }
 }
 
@@ -2082,6 +2211,7 @@ fn normalize_page_ranges(mut ranges: Vec<(PageIndex, PageIndex)>) -> Vec<(PageIn
 
 #[cfg(test)]
 mod tests {
+    use viberden_policy::ReadTrapMode;
     use viberden_types::{
         AddressSpaceHandle, BufferHandle, ByteLen, ContentEpoch, FrameId, GUEST_PAGE_SIZE,
         GpuFenceSeq, GpuVAddr, GuestPAddr, HostPageIndex, HostPageSize, ImageHandle, MappingEpoch,
@@ -2091,8 +2221,9 @@ mod tests {
     use super::{
         ContentEpochClock, CpuWriteOutcome, DisarmOutcome, EmulatorWriteKind,
         HostMappingEligibility, HostPageAccess, PAGE_LEDGER_CHUNK_PAGES, PageLedger,
-        PageLedgerError, PageProtectionState, PageRewatchConfig, ProducerExtent, ProducerOwner,
-        ProtectionBatch, ProtectionTransition, ResourceDomain, ResourceOwner,
+        PageLedgerError, PageProtectionState, PageRewatchConfig, PageSnapshot, ProducerExtent,
+        ProducerOwner, ProducerSlotSnapshot, ProtectionBatch, ProtectionTransition, ResourceDomain,
+        ResourceOwner,
     };
 
     const PAGE: u64 = GUEST_PAGE_SIZE;
@@ -2606,7 +2737,7 @@ mod tests {
         assert_eq!(ledger.counters().producer_quiet_rejections, 1);
 
         let landing_batch = ledger
-            .begin_landing(&[PageIndex::new(1)], GpuFenceSeq::new(3))
+            .begin_landing(test_buf_prod(0), &[PageIndex::new(1)], GpuFenceSeq::new(3))
             .unwrap();
         assert!(landing_batch.is_empty());
         assert_eq!(landing_batch.skipped_noop_host_pages(), 1);
@@ -3052,7 +3183,7 @@ mod tests {
         );
         assert_eq!(
             ledger
-                .begin_landing(&[PageIndex::new(2)], GpuFenceSeq::new(1))
+                .begin_landing(test_buf_prod(0), &[PageIndex::new(2)], GpuFenceSeq::new(1))
                 .unwrap_err(),
             PageLedgerError::NotProducerPage {
                 page: PageIndex::new(2),
@@ -3384,7 +3515,11 @@ mod tests {
             .unwrap();
 
         let _ = ledger
-            .begin_landing(&[PageIndex::ZERO, PageIndex::new(1)], GpuFenceSeq::new(2))
+            .begin_landing(
+                buf_owner,
+                &[PageIndex::ZERO, PageIndex::new(1)],
+                GpuFenceSeq::new(2),
+            )
             .unwrap();
         assert_eq!(
             ledger
@@ -4559,5 +4694,310 @@ mod tests {
                 .unwrap_err(),
             PageLedgerError::EmptyRange
         );
+    }
+
+    #[test]
+    fn concurrent_owner_landings_track_max_fence_and_clear_per_owner() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(4, host_4k, PageRewatchConfig::Always).unwrap();
+        let owner_a = test_buf_prod(100);
+        let owner_b = test_img_prod(100);
+
+        let (tok_a, _) = ledger
+            .mark_gpu_producer(
+                owner_a,
+                GuestPAddr::ZERO,
+                ByteLen::new(PAGE),
+                WorkSeq::new(10),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+        let (tok_b, _) = ledger
+            .mark_gpu_producer(
+                owner_b,
+                GuestPAddr::ZERO,
+                ByteLen::new(PAGE),
+                WorkSeq::new(15),
+                GpuFenceSeq::new(5),
+            )
+            .unwrap();
+
+        assert_eq!(
+            ledger
+                .begin_landing(test_qry_prod(0), &[PageIndex::ZERO], GpuFenceSeq::new(9))
+                .unwrap_err(),
+            PageLedgerError::NotProducerPage {
+                page: PageIndex::ZERO,
+            }
+        );
+        assert!(!ledger.has_landing_entry_for_test(PageIndex::ZERO));
+
+        let _ = ledger
+            .begin_landing(owner_a, &[PageIndex::ZERO], GpuFenceSeq::new(2))
+            .unwrap();
+        assert_eq!(
+            ledger
+                .record_guest_ram_write(
+                    GuestPAddr::ZERO,
+                    ByteLen::new(8),
+                    EmulatorWriteKind::CpuTrapWrite,
+                    None,
+                )
+                .unwrap(),
+            CpuWriteOutcome::BlockedByProducer {
+                page: PageIndex::ZERO,
+                fence_seq: GpuFenceSeq::new(5),
+                work_seq: WorkSeq::new(15),
+            }
+        );
+
+        let _ = ledger
+            .begin_landing(owner_a, &[PageIndex::ZERO], GpuFenceSeq::new(4))
+            .unwrap();
+        let _ = ledger
+            .begin_landing(owner_b, &[PageIndex::ZERO], GpuFenceSeq::new(8))
+            .unwrap();
+        let _ = ledger
+            .disarm_gpu_producer(tok_a[0], WorkSeq::new(10))
+            .unwrap();
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Landing(GpuFenceSeq::new(8))
+        );
+        let _ = ledger
+            .disarm_gpu_producer(tok_b[0], WorkSeq::new(15))
+            .unwrap();
+        assert!(!ledger.has_landing_entry_for_test(PageIndex::ZERO));
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Untracked
+        );
+    }
+
+    #[test]
+    fn owner_landing_fence_cleanup_and_effective_wait_fence_are_exact() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(4, host_4k, PageRewatchConfig::Always).unwrap();
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .effective_wait_fence_seq(),
+            None
+        );
+
+        let owner = test_img_prod(102);
+        let (tok_5, _) = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::ZERO,
+                ByteLen::new(0x400),
+                WorkSeq::new(11),
+                GpuFenceSeq::new(5),
+            )
+            .unwrap();
+        let (tok_8, _) = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::new(0x400),
+                ByteLen::new(0x400),
+                WorkSeq::new(12),
+                GpuFenceSeq::new(8),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::new(0x800),
+                ByteLen::new(0x800),
+                WorkSeq::new(15),
+                GpuFenceSeq::new(12),
+            )
+            .unwrap();
+
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .effective_wait_fence_seq(),
+            Some(GpuFenceSeq::new(12))
+        );
+
+        let _ = ledger
+            .begin_landing(owner, &[PageIndex::ZERO], GpuFenceSeq::new(8))
+            .unwrap();
+        let _ = ledger
+            .disarm_gpu_producer(tok_5[0], WorkSeq::new(11))
+            .unwrap();
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Landing(GpuFenceSeq::new(8))
+        );
+
+        let _ = ledger
+            .disarm_gpu_producer(tok_8[0], WorkSeq::new(12))
+            .unwrap();
+        assert!(!ledger.has_landing_entry_for_test(PageIndex::ZERO));
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Producer
+        );
+
+        let synthetic = PageSnapshot {
+            protection_state: PageProtectionState::Landing(GpuFenceSeq::new(7)),
+            visibility: VisibilityState::ReadbackInFlight(GpuFenceSeq::new(7)),
+            content_epoch: ContentEpoch::ZERO,
+            mapping_epoch: MappingEpoch::ZERO,
+            live_buffers: 0,
+            live_images: 0,
+            watch_buffers: 0,
+            watch_images: 0,
+            buffer_producer: ProducerSlotSnapshot::default(),
+            image_producer: ProducerSlotSnapshot::default(),
+            query_producer: ProducerSlotSnapshot::default(),
+        };
+        assert_eq!(
+            synthetic.effective_wait_fence_seq(),
+            Some(GpuFenceSeq::new(7))
+        );
+    }
+
+    #[test]
+    fn read_trap_mode_verify_enforces_no_access_across_live_resources_and_chunks() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(2048, host_4k, PageRewatchConfig::Always).unwrap();
+        assert_eq!(ledger.read_trap_mode(), ReadTrapMode::Owner);
+
+        let owner_reg = ledger
+            .register_live_resource(GuestPAddr::ZERO, ByteLen::new(PAGE), ResourceDomain::Buffer)
+            .unwrap();
+        assert!(owner_reg.is_empty());
+        assert_eq!(owner_reg.skipped_noop_host_pages(), 0);
+        let _ = ledger
+            .register_live_resource(
+                GuestPAddr::new(1024 * PAGE),
+                ByteLen::new(PAGE),
+                ResourceDomain::Image,
+            )
+            .unwrap();
+        assert_eq!(
+            ledger.host_page_access(HostPageIndex::ZERO),
+            HostPageAccess::ReadWrite
+        );
+
+        let to_verify = ledger.set_read_trap_mode(ReadTrapMode::Verify);
+        assert_eq!(ledger.read_trap_mode(), ReadTrapMode::Verify);
+        assert_eq!(
+            to_verify.transitions(),
+            &[
+                ProtectionTransition {
+                    start_host_page: HostPageIndex::ZERO,
+                    host_page_count: 1,
+                    access: HostPageAccess::NoAccess,
+                },
+                ProtectionTransition {
+                    start_host_page: HostPageIndex::new(1024),
+                    host_page_count: 1,
+                    access: HostPageAccess::NoAccess,
+                },
+            ]
+        );
+        let dup_verify = ledger.set_read_trap_mode(ReadTrapMode::Verify);
+        assert!(dup_verify.is_empty());
+        assert_eq!(dup_verify.skipped_noop_host_pages(), 0);
+
+        let verify_reg = ledger
+            .register_live_resource(
+                GuestPAddr::new(2 * PAGE),
+                ByteLen::new(PAGE),
+                ResourceDomain::Image,
+            )
+            .unwrap();
+        assert_eq!(verify_reg.transitions().len(), 1);
+        assert_eq!(verify_reg.transitions()[0].access, HostPageAccess::NoAccess);
+        let verify_unreg = ledger
+            .unregister_live_resource(
+                GuestPAddr::new(2 * PAGE),
+                ByteLen::new(PAGE),
+                ResourceDomain::Image,
+            )
+            .unwrap();
+        assert_eq!(
+            verify_unreg.transitions()[0].access,
+            HostPageAccess::ReadWrite
+        );
+
+        let to_owner = ledger.set_read_trap_mode(ReadTrapMode::Owner);
+        assert_eq!(to_owner.transitions().len(), 2);
+        assert_eq!(
+            ledger.host_page_access(HostPageIndex::ZERO),
+            HostPageAccess::ReadWrite
+        );
+        let owner_unreg = ledger
+            .unregister_live_resource(GuestPAddr::ZERO, ByteLen::new(PAGE), ResourceDomain::Buffer)
+            .unwrap();
+        assert!(owner_unreg.is_empty());
+        assert_eq!(owner_unreg.skipped_noop_host_pages(), 0);
+    }
+
+    #[test]
+    fn landed_work_seq_reverse_scan_and_aligned_overflow_are_exact() {
+        let host_16k = HostPageSize::new(16_384).unwrap();
+        let mut ledger = PageLedger::new(8, host_16k, PageRewatchConfig::Always).unwrap();
+        ledger
+            .record_landed_work_seq(GuestPAddr::ZERO, ByteLen::new(0x400), WorkSeq::new(10))
+            .unwrap();
+        ledger
+            .record_landed_work_seq(
+                GuestPAddr::new(0x400),
+                ByteLen::new(0x400),
+                WorkSeq::new(12),
+            )
+            .unwrap();
+        ledger
+            .record_landed_work_seq(
+                GuestPAddr::new(0x800),
+                ByteLen::new(0x400),
+                WorkSeq::new(15),
+            )
+            .unwrap();
+
+        assert_eq!(
+            ledger
+                .landed_work_seq_intervals_above(
+                    GuestPAddr::new(0x400),
+                    ByteLen::new(0x400),
+                    WorkSeq::new(5),
+                )
+                .unwrap(),
+            vec![(0x400, 0x800)]
+        );
+        assert_eq!(
+            ledger
+                .landed_work_seq_intervals_above(
+                    GuestPAddr::new(0x200),
+                    ByteLen::new(0x800),
+                    WorkSeq::new(10),
+                )
+                .unwrap(),
+            vec![(0x400, 0xA00)]
+        );
+        assert!(!ledger.is_host_page_aligned(
+            GuestPAddr::new(u64::MAX - 16_384 + 1),
+            ByteLen::new(32_768),
+        ));
+        assert!(ledger.is_host_page_aligned(GuestPAddr::new(16_384), ByteLen::new(16_384)));
     }
 }

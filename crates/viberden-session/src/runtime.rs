@@ -1334,4 +1334,34 @@ mod tests {
             Err(crate::surface::SurfaceError::NotAttached)
         );
     }
+
+    #[test]
+    fn unclean_drop_logs_cap_at_limit_while_counter_keeps_incrementing() {
+        let mut runtime = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let host_fs = Arc::new(MemoryHostFs::new());
+        let extra_drops = super::MAX_UNCLEAN_DROP_LOGS.saturating_add(2);
+        for _ in 0..extra_drops {
+            let s = runtime
+                .open_session(SessionConfig {
+                    title_id: TitleId::new(1),
+                    title_name: String::from("UncleanCap"),
+                    platform: Platform::Switch2,
+                    title_profile: vec![],
+                    has_user_profile: false,
+                    intrusive_tools: IntrusiveTools::none(),
+                    storage_roots: SessionStorageRoots::default_virtual(),
+                    host_fs: Arc::clone(&host_fs) as Arc<dyn crate::source::HostFs>,
+                })
+                .unwrap();
+            drop(s);
+        }
+        assert_eq!(
+            runtime.unclean_session_drops(),
+            u64::try_from(extra_drops).unwrap()
+        );
+        assert_eq!(
+            runtime.unclean_drop_logs().len(),
+            super::MAX_UNCLEAN_DROP_LOGS
+        );
+    }
 }

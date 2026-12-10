@@ -412,7 +412,12 @@ mod tests {
             validate_logical_filename("capture-01.vrtrace"),
             Ok("capture-01.vrtrace")
         );
-        let too_long = "a".repeat(MAX_LOGICAL_FILENAME_BYTES + 1);
+        let exact_limit = "a".repeat(MAX_LOGICAL_FILENAME_BYTES);
+        assert_eq!(
+            validate_logical_filename(exact_limit.as_str()),
+            Ok(exact_limit.as_str())
+        );
+        let too_long = "a".repeat(MAX_LOGICAL_FILENAME_BYTES.saturating_add(1));
         for bad in [
             "",
             "   ",

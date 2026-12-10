@@ -1,0 +1,2539 @@
+//! Session-owned [`PageLedger`] with separated domains and host-page protection (`docs/architecture.md` §7.2, §15).
+//!
+//! Enforces five structural invariants:
+//! 1. Logical guest state lives on 4 KiB [`PageIndex`] records separated by domain (`Buffer` vs
+//!    `Image` for watches/live resources; `BufferProducer` / `ImageProducer` / `QueryProducer` for
+//!    GPU producers), while physical host protection runs on runtime-probed [`HostPageSize`] (4, 16,
+//!    or 64 KiB).
+//! 2. `Producer` and `Landing` pages never degrade to `Quiet` on CPU/HLE writes (`land-first`).
+//! 3. GPU producer disarming requires matching arm generation and confirmed [`WorkSeq`].
+//! 4. Page ownership uses explicit reference counts (`u32`), never single-owner bits.
+//! 5. Host protection transitions are coalesced across contiguous [`HostPageIndex`] runs and no-ops
+//!    are skipped and counted.
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+
+use viberden_types::{
+    ByteLen, ContentEpoch, FrameId, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr, HostPageIndex,
+    HostPageSize, MappingEpoch, PageIndex, VisibilityState, WorkSeq,
+};
+
+/// Number of 4 KiB guest pages allocated per demand chunk (4 MiB guest span per chunk).
+pub const PAGE_LEDGER_CHUNK_PAGES: usize = 1024;
+
+const CHUNK_PAGES_U64: u64 = PAGE_LEDGER_CHUNK_PAGES as u64;
+
+/// Cache / write-watch resource domain (`docs/architecture.md` §7.2).
+///
+/// Buffer writes never invalidate or stall the texture cache and vice versa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResourceDomain {
+    /// Vertex, index, uniform, or storage buffer cache.
+    Buffer,
+    /// Render target, sampled texture, or storage image cache.
+    Image,
+}
+
+/// GPU producer sub-domain for `gpu_producer` tracking (`docs/architecture.md` §7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProducerDomain {
+    /// GPU wrote to a buffer (storage/copy/transform-feedback).
+    BufferProducer,
+    /// GPU wrote to an image (color/depth render target or storage image).
+    ImageProducer,
+    /// GPU wrote a query report.
+    QueryProducer,
+}
+
+/// Per-guest-page protection state machine (`docs/architecture.md` §7.2).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PageProtectionState {
+    /// No write-watch and no active GPU producer (`ReadWrite`).
+    #[default]
+    Untracked,
+    /// Write-watch armed (`ReadOnly`); first CPU write transitions to `Quiet`.
+    Armed,
+    /// CPU write observed since last GPU arm (`ReadWrite`); stays `Quiet` until GPU re-arms.
+    Quiet,
+    /// Reserved state for pages re-written every frame under [`PageRewatchConfig::Learned`]
+    /// (`ReadWrite`; consumers always re-read guest RAM and never have an active GPU producer).
+    Volatile,
+    /// Page holds unlanded GPU producer output (`NoAccess` on fastmem).
+    Producer,
+    /// GPU readback is in flight for the given [`GpuFenceSeq`] (`NoAccess` until landed).
+    Landing(GpuFenceSeq),
+}
+
+impl PageProtectionState {
+    /// Returns the host-page protection required by this logical guest page.
+    #[must_use]
+    pub const fn required_host_access(self) -> HostPageAccess {
+        match self {
+            Self::Untracked | Self::Quiet | Self::Volatile => HostPageAccess::ReadWrite,
+            Self::Armed => HostPageAccess::ReadOnly,
+            Self::Producer | Self::Landing(_) => HostPageAccess::NoAccess,
+        }
+    }
+
+    /// Returns `true` when the page is in [`Self::Producer`] or [`Self::Landing`].
+    #[must_use]
+    pub const fn is_producer_or_landing(self) -> bool {
+        matches!(self, Self::Producer | Self::Landing(_))
+    }
+}
+
+/// Effective protection permission for a runtime-probed OS host page (`HostPageIndex`).
+///
+/// Ordered strictly from least restrictive ([`Self::ReadWrite`]) to most restrictive
+/// ([`Self::NoAccess`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HostPageAccess {
+    /// CPU fastmem may read and write directly.
+    #[default]
+    ReadWrite,
+    /// CPU fastmem may read, but writes trap (`Armed` write-watch).
+    ReadOnly,
+    /// CPU fastmem reads and writes both trap (`Producer` or `Landing`).
+    NoAccess,
+}
+
+impl HostPageAccess {
+    /// Returns the stricter of two host access permissions required by sibling guest pages.
+    #[must_use]
+    pub fn strictest(self, other: Self) -> Self {
+        self.max(other)
+    }
+}
+
+/// One contiguous run of host protection pages sharing the same target [`HostPageAccess`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProtectionTransition {
+    /// First host page in the contiguous run.
+    pub start_host_page: HostPageIndex,
+    /// Number of consecutive host pages (`>= 1`).
+    pub host_page_count: u64,
+    /// Target OS protection permission.
+    pub access: HostPageAccess,
+}
+
+/// Coalesced host-page protection updates produced by a [`PageLedger`] state transition.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ProtectionBatch {
+    /// Minimal contiguous transitions to hand to the OS memory backend.
+    pub transitions: Vec<ProtectionTransition>,
+    /// Number of affected host pages whose required permission already matched current state.
+    pub skipped_noop_host_pages: u64,
+}
+
+impl ProtectionBatch {
+    /// Returns `true` when zero host protection calls need to be issued.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.transitions.is_empty()
+    }
+
+    /// Returns the coalesced transitions slice.
+    #[must_use]
+    pub fn transitions(&self) -> &[ProtectionTransition] {
+        &self.transitions
+    }
+
+    /// Returns how many affected host pages were skipped because their permission was unchanged.
+    #[must_use]
+    pub const fn skipped_noop_host_pages(&self) -> u64 {
+        self.skipped_noop_host_pages
+    }
+
+    fn push_host_page(&mut self, host_page: HostPageIndex, access: HostPageAccess) {
+        if let Some(last) = self.transitions.last_mut()
+            && last.access == access
+            && last
+                .start_host_page
+                .get()
+                .saturating_add(last.host_page_count)
+                == host_page.get()
+        {
+            last.host_page_count = last.host_page_count.saturating_add(1);
+            return;
+        }
+        self.transitions.push(ProtectionTransition {
+            start_host_page: host_page,
+            host_page_count: 1,
+            access,
+        });
+    }
+
+    /// Appends transitions and no-op counts from `other`, coalescing across the boundary when contiguous.
+    pub fn merge_from(&mut self, other: &Self) {
+        self.skipped_noop_host_pages = self
+            .skipped_noop_host_pages
+            .saturating_add(other.skipped_noop_host_pages);
+        for &tr in &other.transitions {
+            if let Some(last) = self.transitions.last_mut()
+                && last.access == tr.access
+                && last
+                    .start_host_page
+                    .get()
+                    .saturating_add(last.host_page_count)
+                    == tr.start_host_page.get()
+            {
+                last.host_page_count = last.host_page_count.saturating_add(tr.host_page_count);
+            } else {
+                self.transitions.push(tr);
+            }
+        }
+    }
+}
+
+/// Eligibility of a guest range for host-page fastmem protection (`docs/architecture.md` §15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HostMappingEligibility {
+    /// Range aligns cleanly to the probed [`HostPageSize`] and may use fastmem page protection.
+    FastmemEligible,
+    /// Range does not align to [`HostPageSize`] (e.g. 4 KiB guest region on a 16 KiB host) and
+    /// falls back to the reference software MMU path.
+    SoftwareMmuFallback {
+        /// Probed host page size that rejected fastmem alignment.
+        host_page_size: HostPageSize,
+    },
+}
+
+/// Configuration for the reserved `Volatile` write-watch optimization (`docs/architecture.md` §7.2).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PageRewatchConfig {
+    /// Exact mode: always re-arms pages on GPU use and never promotes to `Volatile`.
+    #[default]
+    Always,
+    /// Learned mode: promotes a non-producer page to `Volatile` after `K` consecutive written
+    /// frames and demotes it back after `M` clean frames without CPU writes.
+    Learned {
+        /// Consecutive re-arm + CPU-write frames required to enter `Volatile` (`>= 1`).
+        promote_after_consecutive_frames: u32,
+        /// Clean frames without writes required to leave `Volatile` (`>= 1`).
+        demote_after_quiet_frames: u32,
+    },
+}
+
+impl PageRewatchConfig {
+    /// Validates and constructs a [`Self::Learned`] configuration, rejecting zero thresholds.
+    pub const fn learned(
+        promote_after_consecutive_frames: u32,
+        demote_after_quiet_frames: u32,
+    ) -> Result<Self, PageLedgerError> {
+        if promote_after_consecutive_frames == 0 || demote_after_quiet_frames == 0 {
+            return Err(PageLedgerError::InvalidRewatchThreshold);
+        }
+        Ok(Self::Learned {
+            promote_after_consecutive_frames,
+            demote_after_quiet_frames,
+        })
+    }
+}
+
+/// Authoritative write source entering [`PageLedger::record_guest_ram_write`] (§7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EmulatorWriteKind {
+    /// Guest CPU write observed via trap/MMU callback.
+    CpuTrapWrite,
+    /// Host HLE service writing via `GuestPtr<T>`.
+    HleServiceWrite,
+    /// GPU query report written to guest RAM.
+    QueryReport,
+    /// GPU semaphore payload release written to guest RAM.
+    SemaphoreRelease,
+    /// DMA / copy engine write into guest RAM.
+    DmaWrite,
+    /// Inline-to-memory GPU write into guest RAM.
+    InlineToMemory,
+    /// Safe GPU -> host readback landing into guest RAM.
+    ReadbackLanding,
+    /// Kernel zero-fill on memory map.
+    KernelZeroOnMap,
+    /// Kernel zero/invalidation on memory free or unmap.
+    KernelFreeOrUnmap,
+}
+
+/// Token issued when arming a page as a GPU producer; required to disarm safely (Rule 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProducerArmToken {
+    /// Target 4 KiB guest page index.
+    pub page: PageIndex,
+    /// Producer domain armed by this token.
+    pub domain: ProducerDomain,
+    /// Generation stamped on `domain` at arm time.
+    pub arm_gen: u64,
+    /// GPU command order at arm time.
+    pub work_seq: WorkSeq,
+    /// Physical host fence expected to complete this write.
+    pub fence_seq: GpuFenceSeq,
+}
+
+/// Result of attempting to disarm a GPU producer page with [`ProducerArmToken`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisarmOutcome {
+    /// Token matched current generation and `WorkSeq`; slot cleared.
+    Disarmed {
+        /// `true` if another [`ProducerDomain`] still holds an active producer on this page.
+        page_still_producer: bool,
+        /// Host protection updates (empty while `page_still_producer == true`).
+        protection_batch: ProtectionBatch,
+    },
+    /// A newer GPU write superseded this token (`arm_gen` or `WorkSeq` mismatch); kept `Producer`.
+    StaleSuperseded {
+        /// Active generation on the page's producer slot.
+        current_arm_gen: u64,
+        /// Latest [`WorkSeq`] recorded on the page's producer slot.
+        latest_work_seq: WorkSeq,
+    },
+    /// No active producer existed on that domain when disarm was attempted.
+    NotActive,
+}
+
+/// Result of [`PageLedger::record_guest_ram_write`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CpuWriteOutcome {
+    /// Write recorded, `ContentEpoch` bumped, and host transitions computed.
+    Applied {
+        /// `true` if at least one written page carried a buffer write-watch.
+        affected_buffers: bool,
+        /// `true` if at least one written page carried an image write-watch.
+        affected_images: bool,
+        /// Highest resulting [`ContentEpoch`] across the written range.
+        latest_content_epoch: ContentEpoch,
+        /// Coalesced host protection updates.
+        protection_batch: ProtectionBatch,
+    },
+    /// Write hit a `Producer` or `Landing` page in `land-first` (`exact`) mode; no page mutated.
+    BlockedByProducer {
+        /// First encountered producer page blocking direct overwrite.
+        page: PageIndex,
+        /// Fence sequence the caller must wait and land before retrying the write.
+        fence_seq: GpuFenceSeq,
+        /// Latest GPU work sequence on that page.
+        work_seq: WorkSeq,
+    },
+}
+
+/// Read-only snapshot of one GPU producer domain slot on a guest page.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProducerSlotSnapshot {
+    /// Active reference count of overlapping GPU writes in this domain.
+    pub active_count: u32,
+    /// Generation bumped on each producer arm; prevents stale readbacks from disarming newer writes.
+    pub arm_gen: u64,
+    /// Latest guest command sequence that produced data in this domain.
+    pub latest_work_seq: WorkSeq,
+    /// Latest host fence associated with this domain's producer writes.
+    pub latest_fence_seq: GpuFenceSeq,
+}
+
+/// Separated per-fact snapshot of a single 4 KiB guest page (`docs/architecture.md` §4.2, §7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PageSnapshot {
+    /// Protection state machine state.
+    pub protection_state: PageProtectionState,
+    /// Host/device authoritative copy visibility (Fact 10).
+    pub visibility: VisibilityState,
+    /// Byte content mutation epoch (Fact 1).
+    pub content_epoch: ContentEpoch,
+    /// Address-space mapping epoch (Fact 2).
+    pub mapping_epoch: MappingEpoch,
+    /// Live buffer resource count on this page.
+    pub live_buffers: u32,
+    /// Live image resource count on this page.
+    pub live_images: u32,
+    /// Buffer write-watch reference count on this page.
+    pub watch_buffers: u32,
+    /// Image write-watch reference count on this page.
+    pub watch_images: u32,
+    /// Active buffer producer tracking.
+    pub buffer_producer: ProducerSlotSnapshot,
+    /// Active image producer tracking.
+    pub image_producer: ProducerSlotSnapshot,
+    /// Active query producer tracking.
+    pub query_producer: ProducerSlotSnapshot,
+}
+
+impl PageSnapshot {
+    /// Returns `true` when any GPU producer domain has an active reference on this page.
+    #[must_use]
+    pub const fn has_any_producer(&self) -> bool {
+        self.buffer_producer.active_count > 0
+            || self.image_producer.active_count > 0
+            || self.query_producer.active_count > 0
+    }
+
+    /// Returns `true` when either buffer or image write-watch is registered on this page.
+    #[must_use]
+    pub const fn has_any_watch(&self) -> bool {
+        self.watch_buffers > 0 || self.watch_images > 0
+    }
+
+    /// Returns `true` when any live buffer or image covers this page.
+    #[must_use]
+    pub const fn has_live_resources(&self) -> bool {
+        self.live_buffers > 0 || self.live_images > 0
+    }
+
+    /// Returns the snapshot for one specific [`ProducerDomain`].
+    #[must_use]
+    pub const fn producer_slot(&self, domain: ProducerDomain) -> ProducerSlotSnapshot {
+        match domain {
+            ProducerDomain::BufferProducer => self.buffer_producer,
+            ProducerDomain::ImageProducer => self.image_producer,
+            ProducerDomain::QueryProducer => self.query_producer,
+        }
+    }
+
+    /// Returns the highest [`WorkSeq`] across active producer domains, if any domain is active.
+    #[must_use]
+    pub const fn max_producer_work_seq(&self) -> Option<WorkSeq> {
+        let mut best: Option<u64> = None;
+        best = max_active_u64(
+            best,
+            self.buffer_producer.active_count,
+            self.buffer_producer.latest_work_seq.get(),
+        );
+        best = max_active_u64(
+            best,
+            self.image_producer.active_count,
+            self.image_producer.latest_work_seq.get(),
+        );
+        best = max_active_u64(
+            best,
+            self.query_producer.active_count,
+            self.query_producer.latest_work_seq.get(),
+        );
+        match best {
+            Some(v) => Some(WorkSeq::new(v)),
+            None => None,
+        }
+    }
+
+    /// Returns the highest [`GpuFenceSeq`] across active producer domains, if any domain is active.
+    #[must_use]
+    pub const fn max_producer_fence_seq(&self) -> Option<GpuFenceSeq> {
+        let mut best: Option<u64> = None;
+        best = max_active_u64(
+            best,
+            self.buffer_producer.active_count,
+            self.buffer_producer.latest_fence_seq.get(),
+        );
+        best = max_active_u64(
+            best,
+            self.image_producer.active_count,
+            self.image_producer.latest_fence_seq.get(),
+        );
+        best = max_active_u64(
+            best,
+            self.query_producer.active_count,
+            self.query_producer.latest_fence_seq.get(),
+        );
+        match best {
+            Some(v) => Some(GpuFenceSeq::new(v)),
+            None => None,
+        }
+    }
+
+    /// Returns `true` when this page is in `Volatile` state and consumers must re-read guest RAM.
+    #[must_use]
+    pub const fn requires_reread(&self) -> bool {
+        matches!(self.protection_state, PageProtectionState::Volatile)
+    }
+}
+
+const fn max_active_u64(current: Option<u64>, active_count: u32, candidate: u64) -> Option<u64> {
+    if active_count == 0 {
+        return current;
+    }
+    match current {
+        Some(prev) if prev >= candidate => Some(prev),
+        _ => Some(candidate),
+    }
+}
+
+/// Diagnostic and invariant counters maintained inside [`PageLedger`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PageLedgerCounters {
+    /// Host pages skipped because their required access already matched current protection.
+    pub noop_protection_skips: u64,
+    /// Disarm attempts rejected due to stale generation or superseded [`WorkSeq`].
+    pub stale_disarm_rejections: u64,
+    /// CPU/HLE writes blocked from turning a `Producer`/`Landing` page into `Quiet`.
+    pub producer_quiet_rejections: u64,
+    /// Unaligned guest ranges routed to software MMU instead of fastmem host protection.
+    pub software_mmu_alignment_fallbacks: u64,
+    /// Pages promoted into [`PageProtectionState::Volatile`].
+    pub volatile_promotions: u64,
+    /// Pages demoted out of [`PageProtectionState::Volatile`] after quiet frames.
+    pub volatile_demotions: u64,
+}
+
+/// Structured error returned by [`PageLedger`] operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PageLedgerError {
+    /// Ledger cannot cover zero guest pages.
+    ZeroTotalPages,
+    /// `Learned` promote/demote frame thresholds must be `>= 1`.
+    InvalidRewatchThreshold,
+    /// Guest page index exceeded configured `total_guest_pages`.
+    PageOutOfBounds {
+        /// Offending guest page index.
+        page: PageIndex,
+        /// Configured total guest page count.
+        total_pages: u64,
+    },
+    /// Byte range `paddr + len` overflowed `u64`.
+    RangeOverflow {
+        /// Starting guest physical address.
+        paddr: GuestPAddr,
+        /// Requested byte length.
+        len: ByteLen,
+    },
+    /// Range length cannot be zero.
+    EmptyRange,
+    /// Reference count on a page reached `u32::MAX` and cannot increment without wrap.
+    RefCountOverflow {
+        /// Offending guest page index.
+        page: PageIndex,
+    },
+    /// Reference count underflowed while decrementing an owner/watch count already at zero.
+    RefCountUnderflow {
+        /// Offending guest page index.
+        page: PageIndex,
+    },
+    /// A `u64` epoch or generation counter reached `u64::MAX`.
+    EpochExhausted,
+    /// `begin_landing` was called on a page without an active GPU producer.
+    NotProducerPage {
+        /// Guest page index lacking an active producer.
+        page: PageIndex,
+    },
+}
+
+impl fmt::Display for PageLedgerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::ZeroTotalPages => write!(f, "page ledger total_guest_pages must be non-zero"),
+            Self::InvalidRewatchThreshold => {
+                write!(f, "page rewatch learned thresholds must be >= 1 frame")
+            }
+            Self::PageOutOfBounds { page, total_pages } => write!(
+                f,
+                "guest page {} out of bounds (total_pages={total_pages})",
+                page.get()
+            ),
+            Self::RangeOverflow { paddr, len } => {
+                write!(f, "guest range ({paddr}, {len}) overflows 64-bit space")
+            }
+            Self::EmptyRange => write!(f, "page ledger range length cannot be zero"),
+            Self::RefCountOverflow { page } => {
+                write!(f, "reference count overflow on guest page {}", page.get())
+            }
+            Self::RefCountUnderflow { page } => {
+                write!(f, "reference count underflow on guest page {}", page.get())
+            }
+            Self::EpochExhausted => {
+                write!(
+                    f,
+                    "page ledger epoch/generation exhausted without wraparound"
+                )
+            }
+            Self::NotProducerPage { page } => {
+                write!(f, "guest page {} has no active GPU producer", page.get())
+            }
+        }
+    }
+}
+
+impl Error for PageLedgerError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageRecord {
+    protection_state: PageProtectionState,
+    visibility: VisibilityState,
+    content_epoch: ContentEpoch,
+    mapping_epoch: MappingEpoch,
+    live_buffers: u32,
+    live_images: u32,
+    watch_buffers: u32,
+    watch_images: u32,
+    buffer_producer: ProducerSlotSnapshot,
+    image_producer: ProducerSlotSnapshot,
+    query_producer: ProducerSlotSnapshot,
+    volatile_write_streak: u32,
+    volatile_clean_streak: u32,
+    last_written_frame: Option<FrameId>,
+}
+
+impl Default for PageRecord {
+    fn default() -> Self {
+        Self {
+            protection_state: PageProtectionState::Untracked,
+            visibility: VisibilityState::GuestAuthoritative,
+            content_epoch: ContentEpoch::ZERO,
+            mapping_epoch: MappingEpoch::ZERO,
+            live_buffers: 0,
+            live_images: 0,
+            watch_buffers: 0,
+            watch_images: 0,
+            buffer_producer: ProducerSlotSnapshot::default(),
+            image_producer: ProducerSlotSnapshot::default(),
+            query_producer: ProducerSlotSnapshot::default(),
+            volatile_write_streak: 0,
+            volatile_clean_streak: 0,
+            last_written_frame: None,
+        }
+    }
+}
+
+impl PageRecord {
+    const fn to_snapshot(self) -> PageSnapshot {
+        PageSnapshot {
+            protection_state: self.protection_state,
+            visibility: self.visibility,
+            content_epoch: self.content_epoch,
+            mapping_epoch: self.mapping_epoch,
+            live_buffers: self.live_buffers,
+            live_images: self.live_images,
+            watch_buffers: self.watch_buffers,
+            watch_images: self.watch_images,
+            buffer_producer: self.buffer_producer,
+            image_producer: self.image_producer,
+            query_producer: self.query_producer,
+        }
+    }
+
+    const fn has_any_producer(self) -> bool {
+        self.to_snapshot().has_any_producer()
+    }
+
+    const fn has_any_watch(self) -> bool {
+        self.watch_buffers > 0 || self.watch_images > 0
+    }
+
+    const fn producer_slot_mut(&mut self, domain: ProducerDomain) -> &mut ProducerSlotSnapshot {
+        match domain {
+            ProducerDomain::BufferProducer => &mut self.buffer_producer,
+            ProducerDomain::ImageProducer => &mut self.image_producer,
+            ProducerDomain::QueryProducer => &mut self.query_producer,
+        }
+    }
+
+    const fn producer_slot(&self, domain: ProducerDomain) -> ProducerSlotSnapshot {
+        match domain {
+            ProducerDomain::BufferProducer => self.buffer_producer,
+            ProducerDomain::ImageProducer => self.image_producer,
+            ProducerDomain::QueryProducer => self.query_producer,
+        }
+    }
+
+    fn reset_volatile_streaks(&mut self) {
+        self.volatile_write_streak = 0;
+        self.volatile_clean_streak = 0;
+        self.last_written_frame = None;
+    }
+
+    const fn settled_non_producer_state(self) -> PageProtectionState {
+        if self.has_any_watch() {
+            PageProtectionState::Armed
+        } else {
+            PageProtectionState::Untracked
+        }
+    }
+
+    fn record_cpu_write(&mut self, rewatch: PageRewatchConfig, frame_id: Option<FrameId>) -> bool {
+        match self.protection_state {
+            PageProtectionState::Armed => {
+                self.protection_state = PageProtectionState::Quiet;
+                if let PageRewatchConfig::Learned {
+                    promote_after_consecutive_frames,
+                    ..
+                } = rewatch
+                    && let Some(fid) = frame_id
+                {
+                    let next_streak = match self.last_written_frame {
+                        Some(prev) if prev == fid => self.volatile_write_streak,
+                        Some(prev) if fid.get() == prev.get().saturating_add(1) => {
+                            self.volatile_write_streak.saturating_add(1)
+                        }
+                        None | Some(_) => 1,
+                    };
+                    self.volatile_write_streak = next_streak;
+                    self.last_written_frame = Some(fid);
+                    if self.volatile_write_streak >= promote_after_consecutive_frames {
+                        self.protection_state = PageProtectionState::Volatile;
+                        self.volatile_clean_streak = 0;
+                        return true;
+                    }
+                }
+                false
+            }
+            PageProtectionState::Volatile => {
+                if let Some(fid) = frame_id {
+                    self.last_written_frame = Some(fid);
+                }
+                self.volatile_clean_streak = 0;
+                false
+            }
+            PageProtectionState::Untracked
+            | PageProtectionState::Quiet
+            | PageProtectionState::Producer
+            | PageProtectionState::Landing(_) => false,
+        }
+    }
+}
+
+/// Session-owned logical & host-protection ledger (`docs/architecture.md` §7.2, §15).
+///
+/// Allocates logical 4 KiB page chunks on demand (never eagerly allocating gigabytes of metadata)
+/// and derives coalesced OS host protection transitions for any probed [`HostPageSize`].
+#[derive(Debug, Clone)]
+pub struct PageLedger {
+    total_guest_pages: u64,
+    host_page_size: HostPageSize,
+    rewatch: PageRewatchConfig,
+    chunks: Vec<Option<Box<[PageRecord]>>>,
+    allocated_chunks: usize,
+    high_water_allocated_chunks: usize,
+    host_access: BTreeMap<HostPageIndex, HostPageAccess>,
+    counters: PageLedgerCounters,
+}
+
+impl PageLedger {
+    /// Creates a clean session-owned [`PageLedger`]. Untouched chunks consume only a `None` slot.
+    pub fn new(
+        total_guest_pages: u64,
+        host_page_size: HostPageSize,
+        rewatch: PageRewatchConfig,
+    ) -> Result<Self, PageLedgerError> {
+        if total_guest_pages == 0 {
+            return Err(PageLedgerError::ZeroTotalPages);
+        }
+        if let PageRewatchConfig::Learned {
+            promote_after_consecutive_frames,
+            demote_after_quiet_frames,
+        } = rewatch
+            && (promote_after_consecutive_frames == 0 || demote_after_quiet_frames == 0)
+        {
+            return Err(PageLedgerError::InvalidRewatchThreshold);
+        }
+
+        let raw_chunk_count = total_guest_pages.div_ceil(CHUNK_PAGES_U64);
+        let chunk_count =
+            usize::try_from(raw_chunk_count).map_err(|_| PageLedgerError::PageOutOfBounds {
+                page: PageIndex::new(total_guest_pages.saturating_sub(1)),
+                total_pages: total_guest_pages,
+            })?;
+
+        Ok(Self {
+            total_guest_pages,
+            host_page_size,
+            rewatch,
+            chunks: vec![None; chunk_count],
+            allocated_chunks: 0,
+            high_water_allocated_chunks: 0,
+            host_access: BTreeMap::new(),
+            counters: PageLedgerCounters::default(),
+        })
+    }
+
+    /// Returns the runtime-probed [`HostPageSize`] bound to this ledger.
+    #[must_use]
+    pub const fn host_page_size(&self) -> HostPageSize {
+        self.host_page_size
+    }
+
+    /// Returns the configured logical 4 KiB guest page capacity.
+    #[must_use]
+    pub const fn total_guest_pages(&self) -> u64 {
+        self.total_guest_pages
+    }
+
+    /// Returns the configured [`PageRewatchConfig`].
+    #[must_use]
+    pub const fn rewatch_config(&self) -> PageRewatchConfig {
+        self.rewatch
+    }
+
+    /// Returns how many 1024-page chunks have been allocated on demand so far.
+    #[must_use]
+    pub const fn allocated_chunks(&self) -> usize {
+        self.allocated_chunks
+    }
+
+    /// Returns the peak number of allocated chunks observed in this session.
+    #[must_use]
+    pub const fn high_water_allocated_chunks(&self) -> usize {
+        self.high_water_allocated_chunks
+    }
+
+    /// Returns current ledger invariant and optimization counters.
+    #[must_use]
+    pub const fn counters(&self) -> PageLedgerCounters {
+        self.counters
+    }
+
+    /// Returns a read-only snapshot of `page` without allocating an untouched chunk.
+    pub fn page_snapshot(&self, page: PageIndex) -> Result<PageSnapshot, PageLedgerError> {
+        self.validate_page(page)?;
+        Ok(self.read_record_or_default(page).to_snapshot())
+    }
+
+    /// Returns the currently tracked protection permission for `host_page`.
+    #[must_use]
+    pub fn host_page_access(&self, host_page: HostPageIndex) -> HostPageAccess {
+        self.host_access
+            .get(&host_page)
+            .copied()
+            .unwrap_or(HostPageAccess::ReadWrite)
+    }
+
+    /// Pure alignment predicate checking whether `[paddr, paddr + len)` aligns to [`HostPageSize`].
+    #[must_use]
+    pub const fn is_host_page_aligned(&self, paddr: GuestPAddr, len: ByteLen) -> bool {
+        !len.is_zero()
+            && self.host_page_size.is_aligned(paddr.get())
+            && self.host_page_size.is_aligned(len.get())
+    }
+
+    /// Classifies a guest range for fastmem vs software MMU fallback (`docs/architecture.md` §15),
+    /// incrementing `software_mmu_alignment_fallbacks` when unaligned to [`HostPageSize`].
+    pub fn check_host_page_alignment(
+        &mut self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+    ) -> HostMappingEligibility {
+        if self.is_host_page_aligned(paddr, len) {
+            HostMappingEligibility::FastmemEligible
+        } else {
+            self.counters.software_mmu_alignment_fallbacks = self
+                .counters
+                .software_mmu_alignment_fallbacks
+                .saturating_add(1);
+            HostMappingEligibility::SoftwareMmuFallback {
+                host_page_size: self.host_page_size,
+            }
+        }
+    }
+
+    /// Increments the live-resource refcount in `domain` across `[paddr, paddr + len)`.
+    pub fn register_live_resource(
+        &mut self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        domain: ResourceDomain,
+    ) -> Result<(), PageLedgerError> {
+        let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+        for idx in start_page.get()..end_page.get() {
+            let page = PageIndex::new(idx);
+            let rec = self.read_record_or_default(page);
+            let count = match domain {
+                ResourceDomain::Buffer => rec.live_buffers,
+                ResourceDomain::Image => rec.live_images,
+            };
+            if count.checked_add(1).is_none() {
+                return Err(PageLedgerError::RefCountOverflow { page });
+            }
+        }
+
+        for idx in start_page.get()..end_page.get() {
+            if let Some(rec) = self.ensure_record_mut(PageIndex::new(idx)) {
+                match domain {
+                    ResourceDomain::Buffer => rec.live_buffers = rec.live_buffers.saturating_add(1),
+                    ResourceDomain::Image => rec.live_images = rec.live_images.saturating_add(1),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Decrements the live-resource refcount in `domain` across `[paddr, paddr + len)`.
+    pub fn unregister_live_resource(
+        &mut self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        domain: ResourceDomain,
+    ) -> Result<(), PageLedgerError> {
+        let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+        for idx in start_page.get()..end_page.get() {
+            let page = PageIndex::new(idx);
+            let rec = self.read_record_or_default(page);
+            let count = match domain {
+                ResourceDomain::Buffer => rec.live_buffers,
+                ResourceDomain::Image => rec.live_images,
+            };
+            if count == 0 {
+                return Err(PageLedgerError::RefCountUnderflow { page });
+            }
+        }
+
+        for idx in start_page.get()..end_page.get() {
+            if let Some(rec) = self.ensure_record_mut(PageIndex::new(idx)) {
+                match domain {
+                    ResourceDomain::Buffer => rec.live_buffers = rec.live_buffers.saturating_sub(1),
+                    ResourceDomain::Image => rec.live_images = rec.live_images.saturating_sub(1),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers a write-watch in `domain` and arms host protection before GPU reads (Rule 1).
+    pub fn arm_write_watch(
+        &mut self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        domain: ResourceDomain,
+        _frame_id: Option<FrameId>,
+    ) -> Result<ProtectionBatch, PageLedgerError> {
+        let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+        for idx in start_page.get()..end_page.get() {
+            let page = PageIndex::new(idx);
+            let rec = self.read_record_or_default(page);
+            let count = match domain {
+                ResourceDomain::Buffer => rec.watch_buffers,
+                ResourceDomain::Image => rec.watch_images,
+            };
+            if count.checked_add(1).is_none() {
+                return Err(PageLedgerError::RefCountOverflow { page });
+            }
+        }
+
+        for idx in start_page.get()..end_page.get() {
+            if let Some(rec) = self.ensure_record_mut(PageIndex::new(idx)) {
+                match domain {
+                    ResourceDomain::Buffer => {
+                        rec.watch_buffers = rec.watch_buffers.saturating_add(1);
+                    }
+                    ResourceDomain::Image => rec.watch_images = rec.watch_images.saturating_add(1),
+                }
+                match rec.protection_state {
+                    PageProtectionState::Untracked | PageProtectionState::Quiet => {
+                        rec.protection_state = PageProtectionState::Armed;
+                    }
+                    PageProtectionState::Armed
+                    | PageProtectionState::Volatile
+                    | PageProtectionState::Producer
+                    | PageProtectionState::Landing(_) => {}
+                }
+            }
+        }
+
+        Ok(self.recompute_host_page_range(start_page, end_page))
+    }
+
+    /// Removes one write-watch registration in `domain` across `[paddr, paddr + len)`.
+    pub fn unarm_write_watch(
+        &mut self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        domain: ResourceDomain,
+    ) -> Result<ProtectionBatch, PageLedgerError> {
+        let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+        for idx in start_page.get()..end_page.get() {
+            let page = PageIndex::new(idx);
+            let rec = self.read_record_or_default(page);
+            let count = match domain {
+                ResourceDomain::Buffer => rec.watch_buffers,
+                ResourceDomain::Image => rec.watch_images,
+            };
+            if count == 0 {
+                return Err(PageLedgerError::RefCountUnderflow { page });
+            }
+        }
+
+        for idx in start_page.get()..end_page.get() {
+            if let Some(rec) = self.ensure_record_mut(PageIndex::new(idx)) {
+                match domain {
+                    ResourceDomain::Buffer => {
+                        rec.watch_buffers = rec.watch_buffers.saturating_sub(1);
+                    }
+                    ResourceDomain::Image => rec.watch_images = rec.watch_images.saturating_sub(1),
+                }
+                if !rec.has_any_watch() && !rec.protection_state.is_producer_or_landing() {
+                    rec.protection_state = PageProtectionState::Untracked;
+                    rec.reset_volatile_streaks();
+                }
+            }
+        }
+
+        Ok(self.recompute_host_page_range(start_page, end_page))
+    }
+
+    /// Marks `[paddr, paddr + len)` as a GPU producer in `domain` with `NoAccess` protection.
+    ///
+    /// Returns per-page [`ProducerArmToken`] values required to safely disarm after readback.
+    pub fn mark_gpu_producer(
+        &mut self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        domain: ProducerDomain,
+        work_seq: WorkSeq,
+        fence_seq: GpuFenceSeq,
+    ) -> Result<(Vec<ProducerArmToken>, ProtectionBatch), PageLedgerError> {
+        let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+        for idx in start_page.get()..end_page.get() {
+            let page = PageIndex::new(idx);
+            let slot = self.read_record_or_default(page).producer_slot(domain);
+            if slot.active_count.checked_add(1).is_none() {
+                return Err(PageLedgerError::RefCountOverflow { page });
+            }
+            if slot.arm_gen.checked_add(1).is_none() {
+                return Err(PageLedgerError::EpochExhausted);
+            }
+        }
+
+        let mut tokens = Vec::new();
+        for idx in start_page.get()..end_page.get() {
+            let page = PageIndex::new(idx);
+            if let Some(rec) = self.ensure_record_mut(page) {
+                rec.reset_volatile_streaks();
+                rec.protection_state = PageProtectionState::Producer;
+                rec.visibility = VisibilityState::DeviceDirty;
+
+                let slot = rec.producer_slot_mut(domain);
+                slot.active_count = slot.active_count.saturating_add(1);
+                slot.arm_gen = slot.arm_gen.saturating_add(1);
+                if work_seq.get() > slot.latest_work_seq.get() {
+                    slot.latest_work_seq = work_seq;
+                }
+                if fence_seq.get() > slot.latest_fence_seq.get() {
+                    slot.latest_fence_seq = fence_seq;
+                }
+
+                tokens.push(ProducerArmToken {
+                    page,
+                    domain,
+                    arm_gen: slot.arm_gen,
+                    work_seq,
+                    fence_seq,
+                });
+            }
+        }
+
+        let batch = self.recompute_host_page_range(start_page, end_page);
+        Ok((tokens, batch))
+    }
+
+    /// Transitions active `Producer` pages into `Landing(fence_seq)` while keeping `NoAccess`.
+    pub fn begin_landing(
+        &mut self,
+        pages: &[PageIndex],
+        fence_seq: GpuFenceSeq,
+    ) -> Result<ProtectionBatch, PageLedgerError> {
+        for &page in pages {
+            self.validate_page(page)?;
+            if !self.read_record_or_default(page).has_any_producer() {
+                return Err(PageLedgerError::NotProducerPage { page });
+            }
+        }
+
+        for &page in pages {
+            if let Some(rec) = self.ensure_record_mut(page) {
+                rec.protection_state = PageProtectionState::Landing(fence_seq);
+                rec.visibility = VisibilityState::ReadbackInFlight(fence_seq);
+            }
+        }
+
+        Ok(self.recompute_host_pages_slice(pages))
+    }
+
+    /// Disarms a GPU producer page only when `token` matches the active generation and confirmed
+    /// [`WorkSeq`] (Rule 3 and §7.3 Rule 1).
+    pub fn disarm_gpu_producer(
+        &mut self,
+        token: ProducerArmToken,
+        confirmed_work_seq: WorkSeq,
+    ) -> Result<DisarmOutcome, PageLedgerError> {
+        self.validate_page(token.page)?;
+        let slot = self
+            .read_record_or_default(token.page)
+            .producer_slot(token.domain);
+        if slot.active_count == 0 {
+            return Ok(DisarmOutcome::NotActive);
+        }
+        if token.arm_gen != slot.arm_gen || confirmed_work_seq.get() < slot.latest_work_seq.get() {
+            self.counters.stale_disarm_rejections =
+                self.counters.stale_disarm_rejections.saturating_add(1);
+            return Ok(DisarmOutcome::StaleSuperseded {
+                current_arm_gen: slot.arm_gen,
+                latest_work_seq: slot.latest_work_seq,
+            });
+        }
+
+        let Some(rec) = self.ensure_record_mut(token.page) else {
+            return Err(PageLedgerError::PageOutOfBounds {
+                page: token.page,
+                total_pages: self.total_guest_pages,
+            });
+        };
+        rec.producer_slot_mut(token.domain).active_count = 0;
+
+        if rec.has_any_producer() {
+            return Ok(DisarmOutcome::Disarmed {
+                page_still_producer: true,
+                protection_batch: ProtectionBatch::default(),
+            });
+        }
+
+        rec.visibility = VisibilityState::GuestAuthoritative;
+        rec.protection_state = rec.settled_non_producer_state();
+        let protection_batch = self.recompute_host_pages_slice(&[token.page]);
+
+        Ok(DisarmOutcome::Disarmed {
+            page_still_producer: false,
+            protection_batch,
+        })
+    }
+
+    /// Decrements one overlapping producer owner in `domain` (e.g. policy-declared eviction).
+    pub fn unregister_producer_owner(
+        &mut self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        domain: ProducerDomain,
+    ) -> Result<ProtectionBatch, PageLedgerError> {
+        let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+        for idx in start_page.get()..end_page.get() {
+            let page = PageIndex::new(idx);
+            if self
+                .read_record_or_default(page)
+                .producer_slot(domain)
+                .active_count
+                == 0
+            {
+                return Err(PageLedgerError::RefCountUnderflow { page });
+            }
+        }
+
+        for idx in start_page.get()..end_page.get() {
+            if let Some(rec) = self.ensure_record_mut(PageIndex::new(idx)) {
+                let slot = rec.producer_slot_mut(domain);
+                slot.active_count = slot.active_count.saturating_sub(1);
+                if !rec.has_any_producer() {
+                    rec.visibility = VisibilityState::GuestAuthoritative;
+                    rec.protection_state = rec.settled_non_producer_state();
+                }
+            }
+        }
+
+        Ok(self.recompute_host_page_range(start_page, end_page))
+    }
+
+    /// Single write path for all CPU/HLE/kernel/emulator writes into guest RAM (`§7.2`).
+    ///
+    /// Refuses non-landing writes onto `Producer`/`Landing` pages (`BlockedByProducer`) without
+    /// modifying any page, bumps `ContentEpoch`, reports per-domain watch hits, and updates
+    /// `Armed -> Quiet` (or `Volatile` in [`PageRewatchConfig::Learned`] mode).
+    pub fn record_guest_ram_write(
+        &mut self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        kind: EmulatorWriteKind,
+        frame_id: Option<FrameId>,
+    ) -> Result<CpuWriteOutcome, PageLedgerError> {
+        let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+
+        for idx in start_page.get()..end_page.get() {
+            let page = PageIndex::new(idx);
+            let rec = self.read_record_or_default(page);
+            if kind != EmulatorWriteKind::ReadbackLanding
+                && rec.protection_state.is_producer_or_landing()
+            {
+                self.counters.producer_quiet_rejections =
+                    self.counters.producer_quiet_rejections.saturating_add(1);
+                let snap = rec.to_snapshot();
+                return Ok(CpuWriteOutcome::BlockedByProducer {
+                    page,
+                    fence_seq: snap.max_producer_fence_seq().unwrap_or(GpuFenceSeq::ZERO),
+                    work_seq: snap.max_producer_work_seq().unwrap_or(WorkSeq::ZERO),
+                });
+            }
+            if rec.content_epoch.checked_next().is_none() {
+                return Err(PageLedgerError::EpochExhausted);
+            }
+        }
+
+        let mut affected_buffers = false;
+        let mut affected_images = false;
+        let mut latest_content_epoch = ContentEpoch::ZERO;
+        let rewatch = self.rewatch;
+
+        for idx in start_page.get()..end_page.get() {
+            let page = PageIndex::new(idx);
+            let mut promoted = false;
+            if let Some(rec) = self.ensure_record_mut(page) {
+                let next_epoch = ContentEpoch::new(rec.content_epoch.get().saturating_add(1));
+                rec.content_epoch = next_epoch;
+                if next_epoch.get() > latest_content_epoch.get() {
+                    latest_content_epoch = next_epoch;
+                }
+                affected_buffers |= rec.watch_buffers > 0;
+                affected_images |= rec.watch_images > 0;
+
+                if kind != EmulatorWriteKind::ReadbackLanding {
+                    promoted = rec.record_cpu_write(rewatch, frame_id);
+                }
+            }
+            if promoted {
+                self.counters.volatile_promotions =
+                    self.counters.volatile_promotions.saturating_add(1);
+            }
+        }
+
+        let protection_batch = self.recompute_host_page_range(start_page, end_page);
+        Ok(CpuWriteOutcome::Applied {
+            affected_buffers,
+            affected_images,
+            latest_content_epoch,
+            protection_batch,
+        })
+    }
+
+    /// Stamps `new_epoch` across `[paddr, paddr + len)` when GMMU/SMMU mappings change.
+    pub fn record_mapping_change(
+        &mut self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        new_epoch: MappingEpoch,
+    ) -> Result<(), PageLedgerError> {
+        let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+        for idx in start_page.get()..end_page.get() {
+            if let Some(rec) = self.ensure_record_mut(PageIndex::new(idx)) {
+                rec.mapping_epoch = new_epoch;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ages `Volatile` pages at the end of `frame_id`, demoting pages untouched for `M` frames.
+    pub fn advance_volatile_frame(
+        &mut self,
+        pages: &[PageIndex],
+        frame_id: FrameId,
+    ) -> Result<ProtectionBatch, PageLedgerError> {
+        for &page in pages {
+            self.validate_page(page)?;
+        }
+
+        let PageRewatchConfig::Learned {
+            demote_after_quiet_frames,
+            ..
+        } = self.rewatch
+        else {
+            return Ok(ProtectionBatch::default());
+        };
+
+        let mut demoted_pages = Vec::new();
+        for &page in pages {
+            if self.read_record_or_default(page).protection_state != PageProtectionState::Volatile {
+                continue;
+            }
+            let mut demoted = false;
+            if let Some(rec) = self.ensure_record_mut(page) {
+                if rec.last_written_frame == Some(frame_id) {
+                    rec.volatile_clean_streak = 0;
+                    continue;
+                }
+                rec.volatile_clean_streak = rec.volatile_clean_streak.saturating_add(1);
+                if rec.volatile_clean_streak >= demote_after_quiet_frames {
+                    rec.protection_state = rec.settled_non_producer_state();
+                    rec.reset_volatile_streaks();
+                    demoted = true;
+                }
+            }
+            if demoted {
+                self.counters.volatile_demotions =
+                    self.counters.volatile_demotions.saturating_add(1);
+                demoted_pages.push(page);
+            }
+        }
+
+        Ok(self.recompute_host_pages_slice(&demoted_pages))
+    }
+
+    fn validate_page(&self, page: PageIndex) -> Result<(), PageLedgerError> {
+        if page.get() >= self.total_guest_pages {
+            return Err(PageLedgerError::PageOutOfBounds {
+                page,
+                total_pages: self.total_guest_pages,
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_byte_range(
+        &self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+    ) -> Result<(PageIndex, PageIndex), PageLedgerError> {
+        if len.is_zero() {
+            return Err(PageLedgerError::EmptyRange);
+        }
+        let Some(end_addr) = paddr.get().checked_add(len.get()) else {
+            return Err(PageLedgerError::RangeOverflow { paddr, len });
+        };
+        let start_page = paddr.page_index();
+        let end_page = PageIndex::new(end_addr.div_ceil(GUEST_PAGE_SIZE));
+        let last_page = PageIndex::new(end_page.get().saturating_sub(1));
+        self.validate_page(last_page)?;
+        Ok((start_page, end_page))
+    }
+
+    fn chunk_coords(page: PageIndex) -> Option<(u64, usize, usize)> {
+        let raw_chunk_idx = page.get() / CHUNK_PAGES_U64;
+        let chunk_idx = usize::try_from(raw_chunk_idx).ok()?;
+        let in_chunk = usize::try_from(page.get() % CHUNK_PAGES_U64).ok()?;
+        Some((raw_chunk_idx, chunk_idx, in_chunk))
+    }
+
+    fn read_record_or_default(&self, page: PageIndex) -> PageRecord {
+        let Some((_, chunk_idx, in_chunk)) = Self::chunk_coords(page) else {
+            return PageRecord::default();
+        };
+        self.chunks
+            .get(chunk_idx)
+            .and_then(Option::as_ref)
+            .and_then(|chunk| chunk.get(in_chunk))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn ensure_record_mut(&mut self, page: PageIndex) -> Option<&mut PageRecord> {
+        let (raw_chunk_idx, chunk_idx, in_chunk) = Self::chunk_coords(page)?;
+        let chunk_len = self.chunk_len_for(raw_chunk_idx);
+        let slot = self.chunks.get_mut(chunk_idx)?;
+        let chunk = slot.get_or_insert_with(|| {
+            self.allocated_chunks = self.allocated_chunks.saturating_add(1);
+            self.high_water_allocated_chunks =
+                self.high_water_allocated_chunks.max(self.allocated_chunks);
+            (0..chunk_len)
+                .map(|_| PageRecord::default())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        chunk.get_mut(in_chunk)
+    }
+
+    fn chunk_len_for(&self, chunk_idx: u64) -> usize {
+        let start_page = chunk_idx.saturating_mul(CHUNK_PAGES_U64);
+        let remaining = self.total_guest_pages.saturating_sub(start_page);
+        usize::try_from(remaining.min(CHUNK_PAGES_U64)).unwrap_or(PAGE_LEDGER_CHUNK_PAGES)
+    }
+
+    fn recompute_host_page_range(
+        &mut self,
+        start_page: PageIndex,
+        end_page: PageIndex,
+    ) -> ProtectionBatch {
+        let first_hp = self.host_page_size.host_page_of(start_page);
+        let last_hp = self
+            .host_page_size
+            .host_page_of(PageIndex::new(end_page.get().saturating_sub(1)));
+        let mut batch = ProtectionBatch::default();
+        for hp_raw in first_hp.get()..=last_hp.get() {
+            self.apply_host_page_access(HostPageIndex::new(hp_raw), &mut batch);
+        }
+        batch
+    }
+
+    fn recompute_host_pages_slice(&mut self, pages: &[PageIndex]) -> ProtectionBatch {
+        if pages.is_empty() {
+            return ProtectionBatch::default();
+        }
+        let mut host_pages: Vec<HostPageIndex> = pages
+            .iter()
+            .map(|&p| self.host_page_size.host_page_of(p))
+            .collect();
+        host_pages.sort_unstable();
+        host_pages.dedup();
+        let mut batch = ProtectionBatch::default();
+        for hp in host_pages {
+            self.apply_host_page_access(hp, &mut batch);
+        }
+        batch
+    }
+
+    fn apply_host_page_access(&mut self, host_page: HostPageIndex, batch: &mut ProtectionBatch) {
+        let required = self.compute_required_host_access(host_page);
+        let current = self.host_page_access(host_page);
+        if required == current {
+            batch.skipped_noop_host_pages = batch.skipped_noop_host_pages.saturating_add(1);
+            self.counters.noop_protection_skips =
+                self.counters.noop_protection_skips.saturating_add(1);
+            return;
+        }
+        if required == HostPageAccess::ReadWrite {
+            let _ = self.host_access.remove(&host_page);
+        } else {
+            let _ = self.host_access.insert(host_page, required);
+        }
+        batch.push_host_page(host_page, required);
+    }
+
+    fn compute_required_host_access(&self, host_page: HostPageIndex) -> HostPageAccess {
+        let Some((g_start, g_end)) = self.host_page_size.guest_page_range(host_page) else {
+            return HostPageAccess::ReadWrite;
+        };
+        let end = g_end.get().min(self.total_guest_pages);
+        let mut strictest = HostPageAccess::ReadWrite;
+        for gp in g_start.get()..end {
+            let access = self
+                .read_record_or_default(PageIndex::new(gp))
+                .protection_state
+                .required_host_access();
+            strictest = strictest.strictest(access);
+        }
+        strictest
+    }
+
+    #[cfg(test)]
+    fn set_content_epoch_for_test(&mut self, page: PageIndex, epoch: ContentEpoch) {
+        if let Some(rec) = self.ensure_record_mut(page) {
+            rec.content_epoch = epoch;
+        }
+    }
+
+    #[cfg(test)]
+    fn set_refcounts_for_test(
+        &mut self,
+        page: PageIndex,
+        live_buffers: u32,
+        live_images: u32,
+        watch_buffers: u32,
+        watch_images: u32,
+    ) {
+        if let Some(rec) = self.ensure_record_mut(page) {
+            rec.live_buffers = live_buffers;
+            rec.live_images = live_images;
+            rec.watch_buffers = watch_buffers;
+            rec.watch_images = watch_images;
+        }
+    }
+
+    #[cfg(test)]
+    fn set_producer_limits_for_test(
+        &mut self,
+        page: PageIndex,
+        domain: ProducerDomain,
+        active_count: u32,
+        arm_gen: u64,
+    ) {
+        if let Some(rec) = self.ensure_record_mut(page) {
+            let slot = rec.producer_slot_mut(domain);
+            slot.active_count = active_count;
+            slot.arm_gen = arm_gen;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_types::{
+        ByteLen, ContentEpoch, FrameId, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr, HostPageIndex,
+        HostPageSize, MappingEpoch, PageIndex, VisibilityState, WorkSeq,
+    };
+
+    use super::{
+        CpuWriteOutcome, DisarmOutcome, EmulatorWriteKind, HostMappingEligibility, HostPageAccess,
+        PAGE_LEDGER_CHUNK_PAGES, PageLedger, PageLedgerError, PageProtectionState,
+        PageRewatchConfig, ProducerDomain, ProtectionBatch, ProtectionTransition, ResourceDomain,
+    };
+
+    const PAGE: u64 = GUEST_PAGE_SIZE;
+
+    #[test]
+    fn config_bounds_and_demand_chunk_allocation() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        assert_eq!(
+            PageLedger::new(0, host_4k, PageRewatchConfig::Always).unwrap_err(),
+            PageLedgerError::ZeroTotalPages
+        );
+        assert_eq!(
+            PageRewatchConfig::learned(0, 1).unwrap_err(),
+            PageLedgerError::InvalidRewatchThreshold
+        );
+        assert_eq!(
+            PageRewatchConfig::learned(1, 0).unwrap_err(),
+            PageLedgerError::InvalidRewatchThreshold
+        );
+        assert_eq!(
+            PageLedger::new(
+                64,
+                host_4k,
+                PageRewatchConfig::Learned {
+                    promote_after_consecutive_frames: 0,
+                    demote_after_quiet_frames: 1,
+                }
+            )
+            .unwrap_err(),
+            PageLedgerError::InvalidRewatchThreshold
+        );
+
+        let total_pages = (PAGE_LEDGER_CHUNK_PAGES as u64) + 128;
+        let mut ledger = PageLedger::new(total_pages, host_4k, PageRewatchConfig::Always).unwrap();
+        assert_eq!(ledger.host_page_size(), host_4k);
+        assert_eq!(ledger.total_guest_pages(), total_pages);
+        assert_eq!(ledger.rewatch_config(), PageRewatchConfig::Always);
+        assert_eq!(ledger.allocated_chunks(), 0);
+        assert_eq!(ledger.high_water_allocated_chunks(), 0);
+
+        // Reading untouched pages must not allocate chunks.
+        let untouched = ledger
+            .page_snapshot(PageIndex::new(total_pages - 1))
+            .unwrap();
+        assert_eq!(untouched.protection_state, PageProtectionState::Untracked);
+        assert_eq!(untouched.visibility, VisibilityState::GuestAuthoritative);
+        assert_eq!(untouched.content_epoch, ContentEpoch::ZERO);
+        assert!(!untouched.has_any_producer());
+        assert!(!untouched.has_any_watch());
+        assert!(!untouched.has_live_resources());
+        assert!(!untouched.requires_reread());
+        assert_eq!(ledger.allocated_chunks(), 0);
+
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(total_pages))
+                .unwrap_err(),
+            PageLedgerError::PageOutOfBounds {
+                page: PageIndex::new(total_pages),
+                total_pages,
+            }
+        );
+
+        // Touching chunk 0 then chunk 1 grows allocated_chunks on demand.
+        ledger
+            .record_guest_ram_write(
+                GuestPAddr::new(0),
+                ByteLen::new(64),
+                EmulatorWriteKind::CpuTrapWrite,
+                None,
+            )
+            .unwrap();
+        assert_eq!(ledger.allocated_chunks(), 1);
+        assert_eq!(ledger.high_water_allocated_chunks(), 1);
+
+        let chunk1_addr = GuestPAddr::new(((PAGE_LEDGER_CHUNK_PAGES as u64) + 5) * PAGE);
+        ledger
+            .record_guest_ram_write(
+                chunk1_addr,
+                ByteLen::new(64),
+                EmulatorWriteKind::KernelZeroOnMap,
+                None,
+            )
+            .unwrap();
+        assert_eq!(ledger.allocated_chunks(), 2);
+        assert_eq!(ledger.high_water_allocated_chunks(), 2);
+    }
+
+    fn verify_host_page_coalescing_and_tail(host_page_bytes: u64) {
+        let host_size = HostPageSize::new(host_page_bytes).unwrap();
+        let pages_per_host = host_size.guest_pages_per_host_page();
+        let total_pages = pages_per_host * 4 + 2;
+        let mut ledger =
+            PageLedger::new(total_pages, host_size, PageRewatchConfig::Always).unwrap();
+
+        assert_eq!(
+            ledger.check_host_page_alignment(
+                GuestPAddr::new(host_page_bytes),
+                ByteLen::new(host_page_bytes)
+            ),
+            HostMappingEligibility::FastmemEligible
+        );
+        if host_page_bytes > PAGE {
+            assert_eq!(
+                ledger.check_host_page_alignment(GuestPAddr::new(PAGE), ByteLen::new(PAGE)),
+                HostMappingEligibility::SoftwareMmuFallback {
+                    host_page_size: host_size,
+                }
+            );
+            assert_eq!(ledger.counters().software_mmu_alignment_fallbacks, 1);
+        }
+
+        let batch_all = ledger
+            .arm_write_watch(
+                GuestPAddr::new(0),
+                ByteLen::new(3 * host_page_bytes),
+                ResourceDomain::Buffer,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            batch_all.transitions(),
+            &[ProtectionTransition {
+                start_host_page: HostPageIndex::ZERO,
+                host_page_count: 3,
+                access: HostPageAccess::ReadOnly,
+            }]
+        );
+
+        let batch_noop = ledger
+            .arm_write_watch(
+                GuestPAddr::new(0),
+                ByteLen::new(3 * host_page_bytes),
+                ResourceDomain::Image,
+                None,
+            )
+            .unwrap();
+        assert!(batch_noop.is_empty());
+        assert_eq!(batch_noop.skipped_noop_host_pages(), 3);
+
+        let _ = ledger
+            .unarm_write_watch(
+                GuestPAddr::new(0),
+                ByteLen::new(3 * host_page_bytes),
+                ResourceDomain::Buffer,
+            )
+            .unwrap();
+        let restored = ledger
+            .unarm_write_watch(
+                GuestPAddr::new(0),
+                ByteLen::new(3 * host_page_bytes),
+                ResourceDomain::Image,
+            )
+            .unwrap();
+        assert_eq!(
+            restored.transitions(),
+            &[ProtectionTransition {
+                start_host_page: HostPageIndex::ZERO,
+                host_page_count: 3,
+                access: HostPageAccess::ReadWrite,
+            }]
+        );
+
+        let tail_paddr = GuestPAddr::new((pages_per_host * 4) * PAGE);
+        let tail_arm = ledger
+            .arm_write_watch(tail_paddr, ByteLen::new(PAGE), ResourceDomain::Buffer, None)
+            .unwrap();
+        assert_eq!(
+            tail_arm.transitions(),
+            &[ProtectionTransition {
+                start_host_page: HostPageIndex::new(4),
+                host_page_count: 1,
+                access: HostPageAccess::ReadOnly,
+            }]
+        );
+    }
+
+    fn verify_sub_host_page_false_sharing(host_page_bytes: u64) {
+        let host_size = HostPageSize::new(host_page_bytes).unwrap();
+        let mut ledger = PageLedger::new(
+            host_size.guest_pages_per_host_page() * 2,
+            host_size,
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+
+        let b0 = ledger
+            .arm_write_watch(
+                GuestPAddr::new(0),
+                ByteLen::new(PAGE),
+                ResourceDomain::Buffer,
+                None,
+            )
+            .unwrap();
+        assert_eq!(b0.transitions().len(), 1);
+        let b1 = ledger
+            .arm_write_watch(
+                GuestPAddr::new(PAGE),
+                ByteLen::new(PAGE),
+                ResourceDomain::Buffer,
+                None,
+            )
+            .unwrap();
+        assert!(b1.is_empty());
+        assert_eq!(b1.skipped_noop_host_pages(), 1);
+
+        // Page 0 becomes Quiet, page 1 stays Armed -> host page stays ReadOnly.
+        let w0 = ledger
+            .record_guest_ram_write(
+                GuestPAddr::new(0),
+                ByteLen::new(16),
+                EmulatorWriteKind::CpuTrapWrite,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            w0,
+            CpuWriteOutcome::Applied { ref protection_batch, .. } if protection_batch.is_empty()
+        ));
+        assert_eq!(
+            ledger.host_page_access(HostPageIndex::ZERO),
+            HostPageAccess::ReadOnly
+        );
+
+        // Page 1 becomes Quiet -> host page relaxes to ReadWrite.
+        let w1 = ledger
+            .record_guest_ram_write(
+                GuestPAddr::new(PAGE),
+                ByteLen::new(16),
+                EmulatorWriteKind::CpuTrapWrite,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            w1,
+            CpuWriteOutcome::Applied { ref protection_batch, .. }
+            if protection_batch.transitions()
+                == [ProtectionTransition {
+                    start_host_page: HostPageIndex::ZERO,
+                    host_page_count: 1,
+                    access: HostPageAccess::ReadWrite,
+                }]
+        ));
+
+        // Re-arm page 0 (`ReadOnly`), then mark sibling page 3 `Producer` -> upgrades to `NoAccess`.
+        let _ = ledger
+            .arm_write_watch(
+                GuestPAddr::new(0),
+                ByteLen::new(PAGE),
+                ResourceDomain::Buffer,
+                None,
+            )
+            .unwrap();
+        let (_tokens, prod_batch) = ledger
+            .mark_gpu_producer(
+                GuestPAddr::new(3 * PAGE),
+                ByteLen::new(PAGE),
+                ProducerDomain::ImageProducer,
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        assert_eq!(
+            prod_batch.transitions(),
+            &[ProtectionTransition {
+                start_host_page: HostPageIndex::ZERO,
+                host_page_count: 1,
+                access: HostPageAccess::NoAccess,
+            }]
+        );
+    }
+
+    #[test]
+    fn host_page_protection_works_identically_on_4k_16k_and_64k_hosts() {
+        for bytes in [4096_u64, 16_384_u64, 65_536_u64] {
+            verify_host_page_coalescing_and_tail(bytes);
+            if bytes > PAGE {
+                verify_sub_host_page_false_sharing(bytes);
+            }
+        }
+
+        let mut a = ProtectionBatch {
+            transitions: vec![ProtectionTransition {
+                start_host_page: HostPageIndex::ZERO,
+                host_page_count: 2,
+                access: HostPageAccess::NoAccess,
+            }],
+            skipped_noop_host_pages: 1,
+        };
+        let b = ProtectionBatch {
+            transitions: vec![
+                ProtectionTransition {
+                    start_host_page: HostPageIndex::new(2),
+                    host_page_count: 3,
+                    access: HostPageAccess::NoAccess,
+                },
+                ProtectionTransition {
+                    start_host_page: HostPageIndex::new(6),
+                    host_page_count: 1,
+                    access: HostPageAccess::ReadOnly,
+                },
+            ],
+            skipped_noop_host_pages: 4,
+        };
+        a.merge_from(&b);
+        assert_eq!(a.skipped_noop_host_pages(), 5);
+        assert_eq!(
+            a.transitions(),
+            &[
+                ProtectionTransition {
+                    start_host_page: HostPageIndex::ZERO,
+                    host_page_count: 5,
+                    access: HostPageAccess::NoAccess,
+                },
+                ProtectionTransition {
+                    start_host_page: HostPageIndex::new(6),
+                    host_page_count: 1,
+                    access: HostPageAccess::ReadOnly,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn live_resource_refcounts_isolate_domains_and_guard_underflow() {
+        let mut ledger = PageLedger::new(
+            16,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+
+        ledger
+            .register_live_resource(
+                GuestPAddr::new(0),
+                ByteLen::new(2 * PAGE),
+                ResourceDomain::Buffer,
+            )
+            .unwrap();
+        ledger
+            .register_live_resource(
+                GuestPAddr::new(PAGE),
+                ByteLen::new(PAGE),
+                ResourceDomain::Buffer,
+            )
+            .unwrap();
+        ledger
+            .register_live_resource(
+                GuestPAddr::new(PAGE),
+                ByteLen::new(PAGE),
+                ResourceDomain::Image,
+            )
+            .unwrap();
+
+        let snap_p1 = ledger.page_snapshot(PageIndex::new(1)).unwrap();
+        assert_eq!(snap_p1.live_buffers, 2);
+        assert_eq!(snap_p1.live_images, 1);
+        assert!(snap_p1.has_live_resources());
+
+        assert_eq!(
+            ledger
+                .unregister_live_resource(
+                    GuestPAddr::new(0),
+                    ByteLen::new(2 * PAGE),
+                    ResourceDomain::Image,
+                )
+                .unwrap_err(),
+            PageLedgerError::RefCountUnderflow {
+                page: PageIndex::ZERO,
+            }
+        );
+        assert_eq!(
+            ledger.page_snapshot(PageIndex::new(1)).unwrap().live_images,
+            1
+        );
+
+        ledger
+            .unregister_live_resource(
+                GuestPAddr::new(0),
+                ByteLen::new(2 * PAGE),
+                ResourceDomain::Buffer,
+            )
+            .unwrap();
+        ledger
+            .unregister_live_resource(
+                GuestPAddr::new(PAGE),
+                ByteLen::new(PAGE),
+                ResourceDomain::Buffer,
+            )
+            .unwrap();
+        ledger
+            .unregister_live_resource(
+                GuestPAddr::new(PAGE),
+                ByteLen::new(PAGE),
+                ResourceDomain::Image,
+            )
+            .unwrap();
+        assert!(
+            !ledger
+                .page_snapshot(PageIndex::new(1))
+                .unwrap()
+                .has_live_resources()
+        );
+    }
+
+    #[test]
+    fn write_watch_reports_affected_domains_independently_and_checks_underflow() {
+        let mut ledger = PageLedger::new(
+            8,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+
+        ledger
+            .arm_write_watch(
+                GuestPAddr::new(0),
+                ByteLen::new(PAGE),
+                ResourceDomain::Buffer,
+                None,
+            )
+            .unwrap();
+        let buf_write = ledger
+            .record_guest_ram_write(
+                GuestPAddr::new(0),
+                ByteLen::new(128),
+                EmulatorWriteKind::CpuTrapWrite,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            buf_write,
+            CpuWriteOutcome::Applied {
+                affected_buffers: true,
+                affected_images: false,
+                latest_content_epoch,
+                ..
+            } if latest_content_epoch == ContentEpoch::new(1)
+        ));
+
+        ledger
+            .arm_write_watch(
+                GuestPAddr::new(2 * PAGE),
+                ByteLen::new(PAGE),
+                ResourceDomain::Image,
+                None,
+            )
+            .unwrap();
+        let img_write = ledger
+            .record_guest_ram_write(
+                GuestPAddr::new(2 * PAGE),
+                ByteLen::new(64),
+                EmulatorWriteKind::HleServiceWrite,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            img_write,
+            CpuWriteOutcome::Applied {
+                affected_buffers: false,
+                affected_images: true,
+                ..
+            }
+        ));
+
+        assert_eq!(
+            ledger
+                .unarm_write_watch(
+                    GuestPAddr::new(2 * PAGE),
+                    ByteLen::new(PAGE),
+                    ResourceDomain::Buffer,
+                )
+                .unwrap_err(),
+            PageLedgerError::RefCountUnderflow {
+                page: PageIndex::new(2),
+            }
+        );
+    }
+
+    #[test]
+    fn producer_and_landing_pages_block_cpu_writes_under_rule2() {
+        let mut ledger = PageLedger::new(
+            8,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+
+        let (tokens, prod_batch) = ledger
+            .mark_gpu_producer(
+                GuestPAddr::new(PAGE),
+                ByteLen::new(PAGE),
+                ProducerDomain::BufferProducer,
+                WorkSeq::new(10),
+                GpuFenceSeq::new(3),
+            )
+            .unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(prod_batch.transitions()[0].access, HostPageAccess::NoAccess);
+
+        let blocked = ledger
+            .record_guest_ram_write(
+                GuestPAddr::new(PAGE),
+                ByteLen::new(64),
+                EmulatorWriteKind::CpuTrapWrite,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            blocked,
+            CpuWriteOutcome::BlockedByProducer {
+                page: PageIndex::new(1),
+                fence_seq: GpuFenceSeq::new(3),
+                work_seq: WorkSeq::new(10),
+            }
+        );
+        assert_eq!(ledger.counters().producer_quiet_rejections, 1);
+
+        let landing_batch = ledger
+            .begin_landing(&[PageIndex::new(1)], GpuFenceSeq::new(3))
+            .unwrap();
+        assert!(landing_batch.is_empty());
+        assert_eq!(landing_batch.skipped_noop_host_pages(), 1);
+        let snap = ledger.page_snapshot(PageIndex::new(1)).unwrap();
+        assert_eq!(
+            snap.protection_state,
+            PageProtectionState::Landing(GpuFenceSeq::new(3))
+        );
+        assert_eq!(
+            snap.visibility,
+            VisibilityState::ReadbackInFlight(GpuFenceSeq::new(3))
+        );
+
+        assert!(matches!(
+            ledger
+                .record_guest_ram_write(
+                    GuestPAddr::new(PAGE),
+                    ByteLen::new(32),
+                    EmulatorWriteKind::CpuTrapWrite,
+                    None,
+                )
+                .unwrap(),
+            CpuWriteOutcome::BlockedByProducer { .. }
+        ));
+    }
+
+    #[test]
+    fn disarm_rejects_stale_arm_gen_and_superseded_work_seq() {
+        let mut ledger = PageLedger::new(
+            8,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+
+        let (tokens_1, _) = ledger
+            .mark_gpu_producer(
+                GuestPAddr::new(PAGE),
+                ByteLen::new(PAGE),
+                ProducerDomain::BufferProducer,
+                WorkSeq::new(10),
+                GpuFenceSeq::new(3),
+            )
+            .unwrap();
+        let (tokens_2, _) = ledger
+            .mark_gpu_producer(
+                GuestPAddr::new(PAGE),
+                ByteLen::new(PAGE),
+                ProducerDomain::BufferProducer,
+                WorkSeq::new(20),
+                GpuFenceSeq::new(5),
+            )
+            .unwrap();
+
+        assert_eq!(
+            ledger
+                .disarm_gpu_producer(tokens_1[0], WorkSeq::new(25))
+                .unwrap(),
+            DisarmOutcome::StaleSuperseded {
+                current_arm_gen: 2,
+                latest_work_seq: WorkSeq::new(20),
+            }
+        );
+        assert_eq!(
+            ledger
+                .disarm_gpu_producer(tokens_2[0], WorkSeq::new(19))
+                .unwrap(),
+            DisarmOutcome::StaleSuperseded {
+                current_arm_gen: 2,
+                latest_work_seq: WorkSeq::new(20),
+            }
+        );
+        assert_eq!(ledger.counters().stale_disarm_rejections, 2);
+    }
+
+    #[test]
+    fn disarm_keeps_protection_until_last_producer_domain_clears() {
+        let mut ledger = PageLedger::new(
+            8,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+
+        ledger
+            .arm_write_watch(
+                GuestPAddr::new(PAGE),
+                ByteLen::new(PAGE),
+                ResourceDomain::Buffer,
+                None,
+            )
+            .unwrap();
+        let (buf_tokens, _) = ledger
+            .mark_gpu_producer(
+                GuestPAddr::new(PAGE),
+                ByteLen::new(PAGE),
+                ProducerDomain::BufferProducer,
+                WorkSeq::new(20),
+                GpuFenceSeq::new(5),
+            )
+            .unwrap();
+        let (img_tokens, _) = ledger
+            .mark_gpu_producer(
+                GuestPAddr::new(PAGE),
+                ByteLen::new(PAGE),
+                ProducerDomain::ImageProducer,
+                WorkSeq::new(25),
+                GpuFenceSeq::new(6),
+            )
+            .unwrap();
+
+        let snap = ledger.page_snapshot(PageIndex::new(1)).unwrap();
+        assert_eq!(snap.max_producer_work_seq(), Some(WorkSeq::new(25)));
+        assert_eq!(snap.max_producer_fence_seq(), Some(GpuFenceSeq::new(6)));
+
+        assert_eq!(
+            ledger
+                .disarm_gpu_producer(buf_tokens[0], WorkSeq::new(20))
+                .unwrap(),
+            DisarmOutcome::Disarmed {
+                page_still_producer: true,
+                protection_batch: ProtectionBatch::default(),
+            }
+        );
+        assert_eq!(
+            ledger
+                .disarm_gpu_producer(buf_tokens[0], WorkSeq::new(20))
+                .unwrap(),
+            DisarmOutcome::NotActive
+        );
+
+        let final_disarm = ledger
+            .disarm_gpu_producer(img_tokens[0], WorkSeq::new(25))
+            .unwrap();
+        assert_eq!(
+            final_disarm,
+            DisarmOutcome::Disarmed {
+                page_still_producer: false,
+                protection_batch: ProtectionBatch {
+                    transitions: vec![ProtectionTransition {
+                        start_host_page: HostPageIndex::new(1),
+                        host_page_count: 1,
+                        access: HostPageAccess::ReadOnly,
+                    }],
+                    skipped_noop_host_pages: 0,
+                },
+            }
+        );
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(1))
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Armed
+        );
+    }
+
+    #[test]
+    fn unregister_producer_owner_handles_overlapping_owners_and_underflow() {
+        let mut ledger = PageLedger::new(
+            4,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+
+        ledger
+            .mark_gpu_producer(
+                GuestPAddr::new(0),
+                ByteLen::new(PAGE),
+                ProducerDomain::QueryProducer,
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        ledger
+            .mark_gpu_producer(
+                GuestPAddr::new(0),
+                ByteLen::new(PAGE),
+                ProducerDomain::QueryProducer,
+                WorkSeq::new(2),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+
+        let still = ledger
+            .unregister_producer_owner(
+                GuestPAddr::new(0),
+                ByteLen::new(PAGE),
+                ProducerDomain::QueryProducer,
+            )
+            .unwrap();
+        assert!(still.is_empty());
+        assert!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .has_any_producer()
+        );
+
+        let cleared = ledger
+            .unregister_producer_owner(
+                GuestPAddr::new(0),
+                ByteLen::new(PAGE),
+                ProducerDomain::QueryProducer,
+            )
+            .unwrap();
+        assert_eq!(cleared.transitions()[0].access, HostPageAccess::ReadWrite);
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Untracked
+        );
+        assert_eq!(
+            ledger
+                .unregister_producer_owner(
+                    GuestPAddr::new(0),
+                    ByteLen::new(PAGE),
+                    ProducerDomain::QueryProducer,
+                )
+                .unwrap_err(),
+            PageLedgerError::RefCountUnderflow {
+                page: PageIndex::ZERO,
+            }
+        );
+    }
+
+    #[test]
+    fn always_rewatch_never_promotes_and_learned_promotes_then_demotes() {
+        let mut exact_ledger = PageLedger::new(
+            4,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        for frame in 1..=3 {
+            exact_ledger
+                .arm_write_watch(
+                    GuestPAddr::new(0),
+                    ByteLen::new(PAGE),
+                    ResourceDomain::Buffer,
+                    Some(FrameId::new(frame)),
+                )
+                .unwrap();
+            exact_ledger
+                .record_guest_ram_write(
+                    GuestPAddr::new(0),
+                    ByteLen::new(32),
+                    EmulatorWriteKind::CpuTrapWrite,
+                    Some(FrameId::new(frame)),
+                )
+                .unwrap();
+        }
+        assert!(
+            exact_ledger
+                .advance_volatile_frame(&[PageIndex::ZERO], FrameId::new(4))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(exact_ledger.counters().volatile_promotions, 0);
+
+        let cfg = PageRewatchConfig::learned(2, 2).unwrap();
+        let mut ledger = PageLedger::new(4, HostPageSize::new(4096).unwrap(), cfg).unwrap();
+
+        // Frame 1 then Frame 3 (gap) -> streak stays 1; Frame 4 (consecutive) -> promotes!
+        for frame in [1_u64, 3, 4] {
+            ledger
+                .arm_write_watch(
+                    GuestPAddr::new(0),
+                    ByteLen::new(PAGE),
+                    ResourceDomain::Buffer,
+                    None,
+                )
+                .unwrap();
+            ledger
+                .record_guest_ram_write(
+                    GuestPAddr::new(0),
+                    ByteLen::new(32),
+                    EmulatorWriteKind::CpuTrapWrite,
+                    Some(FrameId::new(frame)),
+                )
+                .unwrap();
+        }
+        let snap = ledger.page_snapshot(PageIndex::ZERO).unwrap();
+        assert_eq!(snap.protection_state, PageProtectionState::Volatile);
+        assert!(snap.requires_reread());
+        assert_eq!(ledger.counters().volatile_promotions, 1);
+
+        // Arming while Volatile keeps ReadWrite; writing frame 5 resets clean streak.
+        assert!(
+            ledger
+                .arm_write_watch(
+                    GuestPAddr::new(0),
+                    ByteLen::new(PAGE),
+                    ResourceDomain::Buffer,
+                    None,
+                )
+                .unwrap()
+                .is_empty()
+        );
+        ledger
+            .record_guest_ram_write(
+                GuestPAddr::new(0),
+                ByteLen::new(16),
+                EmulatorWriteKind::CpuTrapWrite,
+                Some(FrameId::new(5)),
+            )
+            .unwrap();
+        assert!(
+            ledger
+                .advance_volatile_frame(&[PageIndex::ZERO], FrameId::new(5))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            ledger
+                .advance_volatile_frame(&[PageIndex::ZERO], FrameId::new(6))
+                .unwrap()
+                .is_empty()
+        );
+        let demoted = ledger
+            .advance_volatile_frame(&[PageIndex::ZERO], FrameId::new(7))
+            .unwrap();
+        assert_eq!(demoted.transitions()[0].access, HostPageAccess::ReadOnly);
+        assert_eq!(ledger.counters().volatile_demotions, 1);
+    }
+
+    #[test]
+    fn gpu_producer_clears_volatile_immediately() {
+        let cfg = PageRewatchConfig::learned(1, 2).unwrap();
+        let mut ledger = PageLedger::new(4, HostPageSize::new(4096).unwrap(), cfg).unwrap();
+
+        ledger
+            .arm_write_watch(
+                GuestPAddr::new(0),
+                ByteLen::new(PAGE),
+                ResourceDomain::Buffer,
+                None,
+            )
+            .unwrap();
+        ledger
+            .record_guest_ram_write(
+                GuestPAddr::new(0),
+                ByteLen::new(64),
+                EmulatorWriteKind::CpuTrapWrite,
+                Some(FrameId::new(1)),
+            )
+            .unwrap();
+        assert!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .requires_reread()
+        );
+
+        let (_tok, batch) = ledger
+            .mark_gpu_producer(
+                GuestPAddr::new(0),
+                ByteLen::new(PAGE),
+                ProducerDomain::BufferProducer,
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        assert_eq!(batch.transitions()[0].access, HostPageAccess::NoAccess);
+        assert!(
+            !ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .requires_reread()
+        );
+    }
+
+    #[test]
+    fn all_write_kinds_and_mapping_changes_update_separated_epochs() {
+        let mut ledger = PageLedger::new(
+            4,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+
+        let kinds = [
+            EmulatorWriteKind::CpuTrapWrite,
+            EmulatorWriteKind::HleServiceWrite,
+            EmulatorWriteKind::QueryReport,
+            EmulatorWriteKind::SemaphoreRelease,
+            EmulatorWriteKind::DmaWrite,
+            EmulatorWriteKind::InlineToMemory,
+            EmulatorWriteKind::ReadbackLanding,
+            EmulatorWriteKind::KernelZeroOnMap,
+            EmulatorWriteKind::KernelFreeOrUnmap,
+        ];
+        for (idx, kind) in kinds.into_iter().enumerate() {
+            ledger
+                .record_guest_ram_write(GuestPAddr::new(0), ByteLen::new(8), kind, None)
+                .unwrap();
+            assert_eq!(
+                ledger.page_snapshot(PageIndex::ZERO).unwrap().content_epoch,
+                ContentEpoch::new((idx as u64) + 1)
+            );
+        }
+
+        ledger
+            .record_mapping_change(
+                GuestPAddr::new(0),
+                ByteLen::new(2 * PAGE),
+                MappingEpoch::new(9),
+            )
+            .unwrap();
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(1))
+                .unwrap()
+                .mapping_epoch,
+            MappingEpoch::new(9)
+        );
+    }
+
+    #[test]
+    fn range_validation_and_refcount_overflow_guards_fail_atomically() {
+        let mut ledger = PageLedger::new(
+            4,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+
+        assert_eq!(
+            ledger
+                .register_live_resource(GuestPAddr::new(0), ByteLen::ZERO, ResourceDomain::Buffer)
+                .unwrap_err(),
+            PageLedgerError::EmptyRange
+        );
+        assert_eq!(
+            ledger
+                .record_mapping_change(
+                    GuestPAddr::new(u64::MAX - 8),
+                    ByteLen::new(16),
+                    MappingEpoch::new(1),
+                )
+                .unwrap_err(),
+            PageLedgerError::RangeOverflow {
+                paddr: GuestPAddr::new(u64::MAX - 8),
+                len: ByteLen::new(16),
+            }
+        );
+        assert_eq!(
+            ledger
+                .begin_landing(&[PageIndex::new(2)], GpuFenceSeq::new(1))
+                .unwrap_err(),
+            PageLedgerError::NotProducerPage {
+                page: PageIndex::new(2),
+            }
+        );
+
+        ledger.set_refcounts_for_test(PageIndex::new(2), u32::MAX, u32::MAX, u32::MAX, u32::MAX);
+        assert_eq!(
+            ledger
+                .register_live_resource(
+                    GuestPAddr::new(2 * PAGE),
+                    ByteLen::new(PAGE),
+                    ResourceDomain::Buffer,
+                )
+                .unwrap_err(),
+            PageLedgerError::RefCountOverflow {
+                page: PageIndex::new(2),
+            }
+        );
+        assert_eq!(
+            ledger
+                .arm_write_watch(
+                    GuestPAddr::new(2 * PAGE),
+                    ByteLen::new(PAGE),
+                    ResourceDomain::Image,
+                    None,
+                )
+                .unwrap_err(),
+            PageLedgerError::RefCountOverflow {
+                page: PageIndex::new(2),
+            }
+        );
+
+        ledger.set_producer_limits_for_test(
+            PageIndex::new(3),
+            ProducerDomain::BufferProducer,
+            u32::MAX,
+            1,
+        );
+        assert_eq!(
+            ledger
+                .mark_gpu_producer(
+                    GuestPAddr::new(3 * PAGE),
+                    ByteLen::new(PAGE),
+                    ProducerDomain::BufferProducer,
+                    WorkSeq::new(1),
+                    GpuFenceSeq::new(1),
+                )
+                .unwrap_err(),
+            PageLedgerError::RefCountOverflow {
+                page: PageIndex::new(3),
+            }
+        );
+    }
+
+    #[test]
+    fn epoch_exhaustion_and_error_formatting_do_not_panic() {
+        let mut ledger = PageLedger::new(
+            4,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+
+        ledger.set_content_epoch_for_test(PageIndex::new(3), ContentEpoch::new(u64::MAX));
+        assert_eq!(
+            ledger
+                .record_guest_ram_write(
+                    GuestPAddr::new(3 * PAGE),
+                    ByteLen::new(4),
+                    EmulatorWriteKind::CpuTrapWrite,
+                    None,
+                )
+                .unwrap_err(),
+            PageLedgerError::EpochExhausted
+        );
+
+        ledger.set_producer_limits_for_test(
+            PageIndex::new(3),
+            ProducerDomain::BufferProducer,
+            1,
+            u64::MAX,
+        );
+        assert_eq!(
+            ledger
+                .mark_gpu_producer(
+                    GuestPAddr::new(3 * PAGE),
+                    ByteLen::new(PAGE),
+                    ProducerDomain::BufferProducer,
+                    WorkSeq::new(1),
+                    GpuFenceSeq::new(1),
+                )
+                .unwrap_err(),
+            PageLedgerError::EpochExhausted
+        );
+
+        let errors = [
+            PageLedgerError::ZeroTotalPages,
+            PageLedgerError::InvalidRewatchThreshold,
+            PageLedgerError::PageOutOfBounds {
+                page: PageIndex::new(4),
+                total_pages: 4,
+            },
+            PageLedgerError::RangeOverflow {
+                paddr: GuestPAddr::new(u64::MAX),
+                len: ByteLen::new(8),
+            },
+            PageLedgerError::EmptyRange,
+            PageLedgerError::RefCountOverflow {
+                page: PageIndex::ZERO,
+            },
+            PageLedgerError::RefCountUnderflow {
+                page: PageIndex::ZERO,
+            },
+            PageLedgerError::EpochExhausted,
+            PageLedgerError::NotProducerPage {
+                page: PageIndex::ZERO,
+            },
+        ];
+        for err in errors {
+            assert_ne!(err.to_string(), "");
+        }
+    }
+}

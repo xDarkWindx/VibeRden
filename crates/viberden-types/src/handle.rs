@@ -13,6 +13,7 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 /// Marker domain for GPU/host buffers.
 #[derive(Debug)]
@@ -271,7 +272,12 @@ pub struct SlotMap<D, T> {
     generations: Vec<NonZeroU32>,
     free_list: Vec<u32>,
     max_slots: u32,
-    stats: SlotMapStats,
+    live_count: u32,
+    high_water_live: u32,
+    retired_slots: u64,
+    capacity_rejections: u64,
+    stale_lookups: AtomicU64,
+    out_of_bounds_lookups: AtomicU64,
     _domain: PhantomData<fn() -> D>,
 }
 
@@ -287,7 +293,12 @@ impl<D, T> SlotMap<D, T> {
             generations: Vec::new(),
             free_list: Vec::new(),
             max_slots,
-            stats: SlotMapStats::default(),
+            live_count: 0,
+            high_water_live: 0,
+            retired_slots: 0,
+            capacity_rejections: 0,
+            stale_lookups: AtomicU64::new(0),
+            out_of_bounds_lookups: AtomicU64::new(0),
             _domain: PhantomData,
         })
     }
@@ -301,19 +312,26 @@ impl<D, T> SlotMap<D, T> {
     /// Returns the number of currently live entries.
     #[must_use]
     pub const fn len(&self) -> u32 {
-        self.stats.live_count
+        self.live_count
     }
 
     /// Returns `true` when no live entries are stored.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.stats.live_count == 0
+        self.live_count == 0
     }
 
     /// Returns a snapshot of live gauges and counters.
     #[must_use]
-    pub const fn stats(&self) -> SlotMapStats {
-        self.stats
+    pub fn stats(&self) -> SlotMapStats {
+        SlotMapStats {
+            live_count: self.live_count,
+            high_water_live: self.high_water_live,
+            retired_slots: self.retired_slots,
+            stale_lookups: self.stale_lookups.load(AtomicOrdering::Relaxed),
+            out_of_bounds_lookups: self.out_of_bounds_lookups.load(AtomicOrdering::Relaxed),
+            capacity_rejections: self.capacity_rejections,
+        }
     }
 
     /// Inserts `value` and returns its generational [`Handle<D>`], or [`SlotInsertError`] when
@@ -325,7 +343,7 @@ impl<D, T> SlotMap<D, T> {
                     .ok()
                     .ok_or(SlotInsertError::CapacityExhausted {
                         max_slots: self.max_slots,
-                        retired_slots: self.stats.retired_slots,
+                        retired_slots: self.retired_slots,
                     })?;
             let generation =
                 *self
@@ -333,14 +351,14 @@ impl<D, T> SlotMap<D, T> {
                     .get(slot_idx)
                     .ok_or(SlotInsertError::CapacityExhausted {
                         max_slots: self.max_slots,
-                        retired_slots: self.stats.retired_slots,
+                        retired_slots: self.retired_slots,
                     })?;
             let slot =
                 self.entries
                     .get_mut(slot_idx)
                     .ok_or(SlotInsertError::CapacityExhausted {
                         max_slots: self.max_slots,
-                        retired_slots: self.stats.retired_slots,
+                        retired_slots: self.retired_slots,
                     })?;
             *slot = Some(value);
             self.record_live_insert();
@@ -349,10 +367,10 @@ impl<D, T> SlotMap<D, T> {
 
         let current_slots = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
         if current_slots >= self.max_slots {
-            self.stats.capacity_rejections = self.stats.capacity_rejections.saturating_add(1);
+            self.capacity_rejections = self.capacity_rejections.saturating_add(1);
             return Err(SlotInsertError::CapacityExhausted {
                 max_slots: self.max_slots,
-                retired_slots: self.stats.retired_slots,
+                retired_slots: self.retired_slots,
             });
         }
 
@@ -362,32 +380,22 @@ impl<D, T> SlotMap<D, T> {
         Ok(Handle::new_nonzero(current_slots, NonZeroU32::MIN))
     }
 
-    /// Resolves `handle` immutably without mutating lookup failure counters.
+    /// Resolves `handle` immutably and counts any stale, vacant, or out-of-bounds lookup (`§4.3`).
     pub fn get(&self, handle: Handle<D>) -> Result<&T, HandleError> {
-        let slot_idx = self.validate_slot(handle)?;
-        self.entries
-            .get(slot_idx)
-            .and_then(Option::as_ref)
-            .ok_or(HandleError::Vacant {
-                index: handle.index,
-                requested_gen: handle.generation(),
-                current_gen: self.generations.get(slot_idx).map_or(0, |g| g.get()),
-            })
-    }
-
-    /// Resolves `handle` and increments failure counters if the handle is invalid or stale.
-    pub fn get_tracked(&mut self, handle: Handle<D>) -> Result<&T, HandleError> {
         match self.validate_slot(handle) {
-            Ok(slot_idx) => {
-                self.entries
-                    .get(slot_idx)
-                    .and_then(Option::as_ref)
-                    .ok_or(HandleError::Vacant {
+            Ok(slot_idx) => self
+                .entries
+                .get(slot_idx)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| {
+                    let err = HandleError::Vacant {
                         index: handle.index,
                         requested_gen: handle.generation(),
                         current_gen: self.generations.get(slot_idx).map_or(0, |g| g.get()),
-                    })
-            }
+                    };
+                    self.record_lookup_error(err);
+                    err
+                }),
             Err(err) => {
                 self.record_lookup_error(err);
                 Err(err)
@@ -397,23 +405,24 @@ impl<D, T> SlotMap<D, T> {
 
     /// Resolves `handle` mutably and increments failure counters if the handle is invalid or stale.
     pub fn get_mut(&mut self, handle: Handle<D>) -> Result<&mut T, HandleError> {
-        match self.validate_slot(handle) {
-            Ok(slot_idx) => {
-                let current_gen = self.generations.get(slot_idx).map_or(0, |g| g.get());
-                self.entries
-                    .get_mut(slot_idx)
-                    .and_then(Option::as_mut)
-                    .ok_or(HandleError::Vacant {
-                        index: handle.index,
-                        requested_gen: handle.generation(),
-                        current_gen,
-                    })
-            }
+        let slot_idx = match self.validate_slot(handle) {
+            Ok(idx) => idx,
             Err(err) => {
                 self.record_lookup_error(err);
-                Err(err)
+                return Err(err);
             }
+        };
+        let current_gen = self.generations.get(slot_idx).map_or(0, |g| g.get());
+        if let Some(value) = self.entries.get_mut(slot_idx).and_then(Option::as_mut) {
+            return Ok(value);
         }
+        let err = HandleError::Vacant {
+            index: handle.index,
+            requested_gen: handle.generation(),
+            current_gen,
+        };
+        self.stale_lookups.fetch_add(1, AtomicOrdering::Relaxed);
+        Err(err)
     }
 
     /// Removes the entry identified by `handle`, advancing its generation or permanently retiring
@@ -437,7 +446,7 @@ impl<D, T> SlotMap<D, T> {
             return Err(err);
         };
 
-        self.stats.live_count = self.stats.live_count.saturating_sub(1);
+        self.live_count = self.live_count.saturating_sub(1);
 
         if let Some(gen_slot) = self.generations.get_mut(slot_idx) {
             if let Some(next_gen) = gen_slot.checked_add(1) {
@@ -445,7 +454,7 @@ impl<D, T> SlotMap<D, T> {
                 self.free_list.push(handle.index);
             } else {
                 // Never wrap a u32::MAX generation back to 0/1: permanently retire the slot.
-                self.stats.retired_slots = self.stats.retired_slots.saturating_add(1);
+                self.retired_slots = self.retired_slots.saturating_add(1);
             }
         }
 
@@ -471,18 +480,19 @@ impl<D, T> SlotMap<D, T> {
     }
 
     fn record_live_insert(&mut self) {
-        self.stats.live_count = self.stats.live_count.saturating_add(1);
-        self.stats.high_water_live = self.stats.high_water_live.max(self.stats.live_count);
+        self.live_count = self.live_count.saturating_add(1);
+        self.high_water_live = self.high_water_live.max(self.live_count);
     }
 
-    fn record_lookup_error(&mut self, err: HandleError) {
+    fn record_lookup_error(&self, err: HandleError) {
         match err {
             HandleError::OutOfBounds { .. } => {
-                self.stats.out_of_bounds_lookups =
-                    self.stats.out_of_bounds_lookups.saturating_add(1);
+                // Relaxed is safe: monotonic per-arena diagnostic counter read after operations settle.
+                self.out_of_bounds_lookups
+                    .fetch_add(1, AtomicOrdering::Relaxed);
             }
             HandleError::StaleGeneration { .. } | HandleError::Vacant { .. } => {
-                self.stats.stale_lookups = self.stats.stale_lookups.saturating_add(1);
+                self.stale_lookups.fetch_add(1, AtomicOrdering::Relaxed);
             }
         }
     }
@@ -618,7 +628,7 @@ mod tests {
 
         // Immutable and mutable lookups.
         assert_eq!(map.get(h0), Ok(&100));
-        assert_eq!(map.get_tracked(h1), Ok(&200));
+        assert_eq!(map.get(h1), Ok(&200));
         *map.get_mut(h0).unwrap() = 111;
         assert_eq!(map.get(h0), Ok(&111));
 
@@ -627,8 +637,8 @@ mod tests {
         assert_eq!(map.len(), 1);
         assert_eq!(map.stats().high_water_live, 2);
 
-        // Stale handle is rejected before reuse and counted on tracked/mut/remove calls.
-        let stale_err = map.get_tracked(h0).unwrap_err();
+        // Stale handle is rejected before reuse and counted on get(&self), get_mut, and remove calls.
+        let stale_err = map.get(h0).unwrap_err();
         assert_eq!(
             stale_err,
             HandleError::StaleGeneration {
@@ -642,16 +652,18 @@ mod tests {
         assert_eq!(map.remove(h0), Err(stale_err));
         assert_eq!(map.stats().stale_lookups, 3);
 
-        // Re-inserting reuses index 0 with generation 2.
+        // Re-inserting reuses index 0 with generation 2; immutable &SlotMap lookup still counts.
         let h0_v2 = map.insert(444).unwrap();
         assert_eq!(h0_v2.index(), 0);
         assert_eq!(h0_v2.generation(), 2);
-        assert_eq!(map.get(h0_v2), Ok(&444));
-        assert_eq!(map.get(h0), Err(stale_err));
+        let readonly_map = &map;
+        assert_eq!(readonly_map.get(h0_v2), Ok(&444));
+        assert_eq!(readonly_map.get(h0), Err(stale_err));
+        assert_eq!(readonly_map.stats().stale_lookups, 4);
 
-        // Out-of-bounds lookup is rejected and counted separately.
+        // Out-of-bounds lookup on &SlotMap is rejected and counted separately.
         let oob = Handle::<BufferDomain>::from_raw_parts(99, 1).unwrap();
-        let oob_err = map.get_tracked(oob).unwrap_err();
+        let oob_err = readonly_map.get(oob).unwrap_err();
         assert_eq!(
             oob_err,
             HandleError::OutOfBounds {
@@ -660,7 +672,7 @@ mod tests {
             }
         );
         assert!(oob_err.to_string().contains("out of bounds"));
-        assert_eq!(map.stats().out_of_bounds_lookups, 1);
+        assert_eq!(readonly_map.stats().out_of_bounds_lookups, 1);
     }
 
     #[test]
@@ -685,8 +697,8 @@ mod tests {
             }
         );
 
-        // Looking up the retired handle returns Vacant and counts as stale.
-        let vacant_err = map.get_tracked(at_max).unwrap_err();
+        // Looking up the retired handle via get(&self) returns Vacant and counts as stale.
+        let vacant_err = map.get(at_max).unwrap_err();
         assert_eq!(
             vacant_err,
             HandleError::Vacant {

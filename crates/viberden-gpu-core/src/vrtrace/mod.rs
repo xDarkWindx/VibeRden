@@ -5,7 +5,7 @@ mod validator;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use viberden_types::{ByteLen, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GuestPAddr};
+use viberden_types::{ByteLen, GUEST_PAGE_SIZE, GuestPAddr};
 
 pub use types::{
     AddressSpaceKind, DEFAULT_LZ4_CHUNK_BYTES, EngineState, MAX_SUBCHANNEL, MAX_TRACE_ADDRESS_BITS,
@@ -98,8 +98,8 @@ impl VrTraceDocument {
                     let ref_start = paddr.get();
                     let ov_start = win_start.max(ref_start);
                     let ov_end = win_end.min(ref_start.saturating_add(rlen.get()));
-                    if ov_start < ov_end {
-                        let n = usize::try_from(ov_end.saturating_sub(ov_start)).unwrap_or(0);
+                    if let Some(n_u64) = ov_end.checked_sub(ov_start) {
+                        let n = usize::try_from(n_u64).unwrap_or(0);
                         let dst_off =
                             usize::try_from(ov_start.saturating_sub(win_start)).unwrap_or(0);
                         let delta = ov_start.saturating_sub(ref_start);
@@ -168,7 +168,8 @@ impl VrTraceWriter {
         let (mut chunks, mut new_blobs, mut extra_recs) = (Vec::new(), BTreeSet::new(), 0_usize);
         let (mut cur, mut rest) = (base_paddr.get(), bytes);
         while !rest.is_empty() {
-            let to_page = GUEST_PAGE_SIZE.saturating_sub(cur & GUEST_PAGE_MASK);
+            let page_off = u64::from(GuestPAddr::new(cur).page_offset());
+            let to_page = GUEST_PAGE_SIZE.saturating_sub(page_off);
             let step_u64 = to_page.min(u64::try_from(rest.len()).unwrap_or(u64::MAX));
             let step = usize::try_from(step_u64).unwrap_or(rest.len());
             let Some((chunk, tail)) = rest.split_at_checked(step) else {
@@ -436,9 +437,9 @@ mod tests {
                 limit: 512,
             })
         );
-        // Same range [0xF00, 0x1000) is still free because failure was atomic.
+        // Exact max_blob_bytes (512) succeeds after atomic rejection of 1024-byte 2nd chunk.
         w_blob
-            .push_snapshot_memory(GuestPAddr::new(0xF00), &[0x11_u8; 256])
+            .push_snapshot_memory(GuestPAddr::new(0xE00), &[0x11_u8; 512])
             .unwrap();
 
         // Intra-call dedup counts 1 new blob + 2 range refs = 3 records (fails at max_records=2, succeeds at 5).

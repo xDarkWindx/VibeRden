@@ -471,11 +471,11 @@ impl VrTraceValidator {
 
     fn check_present_layer(&self, layer: &PresentLayer) -> Result<(), E> {
         let bad = E::InvalidPresentLayer;
-        ensure(layer.width > 0 && layer.height > 0, bad("zero dims"))?;
         let c = layer.crop;
+        // `crop_fits` enforces `0 < crop <= layer`, which also guarantees `width > 0 && height > 0`.
         let crop_ok =
             crop_fits(c.x, c.width, layer.width) && crop_fits(c.y, c.height, layer.height);
-        ensure(crop_ok, bad("crop out of bounds"))?;
+        ensure(crop_ok, bad("layer or crop dimensions out of bounds"))?;
         let bpp = layer.format.bytes_per_pixel();
         let min_bytes = match layer.layout {
             SurfaceMemoryLayout::Linear { stride_bytes } => {

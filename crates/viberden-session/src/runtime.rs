@@ -25,6 +25,8 @@ use crate::health::{
 use crate::lifecycle::{
     SessionDiscard, SessionId, SessionLifecycle, SessionState, SessionViolation,
 };
+use crate::source::{HostFs, HostFsError, SessionStorageRoots, StorageRootKind};
+use crate::surface::{Extent2D, PresentTargetSpec, SurfaceAction, SurfaceController, SurfaceError};
 
 const MAX_UNCLEAN_DROP_LOGS: usize = 64;
 
@@ -184,7 +186,7 @@ pub struct SessionLogBudgets {
 }
 
 /// Parameters supplied when opening a new [`Session`] from [`Runtime`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct SessionConfig {
     /// Guest title / program ID.
     pub title_id: TitleId,
@@ -198,6 +200,10 @@ pub struct SessionConfig {
     pub has_user_profile: bool,
     /// Active diagnostic / capture hooks for this session.
     pub intrusive_tools: IntrusiveTools,
+    /// Validated host storage directories (`cache`, `save`, `log`) delivered at session creation (§15).
+    pub storage_roots: SessionStorageRoots,
+    /// Cold-path host filesystem implementation backing title/save/cache/log I/O (§15).
+    pub host_fs: Arc<dyn HostFs>,
 }
 
 /// Process-level owner (`docs/architecture.md` §3). Holds zero per-game or per-session state.
@@ -272,9 +278,11 @@ impl Runtime {
             .map_or_default(|logs| logs.clone())
     }
 
-    /// Constructs a brand-new, zero-initialized [`Session`] inheriting locked `Process` policies.
-    #[must_use]
-    pub fn open_session(&mut self, config: SessionConfig) -> Session {
+    /// Constructs a brand-new, zero-initialized [`Session`] inheriting locked `Process` policies
+    /// and validated host storage roots/filesystem handles (`§15`).
+    pub fn open_session(&mut self, config: SessionConfig) -> Result<Session, HostFsError> {
+        config.storage_roots.validate()?;
+
         let next_num = self.sessions_opened.saturating_add(1);
         self.sessions_opened = next_num;
         let id = SessionId::new(NonZeroU64::new(next_num).unwrap_or(NonZeroU64::MIN));
@@ -283,7 +291,7 @@ impl Runtime {
             .process_policies
             .resolve_session(&config.title_profile, self.env_policy_raw.as_deref());
 
-        Session {
+        Ok(Session {
             id,
             build_info: self.build_info,
             title_id: config.title_id,
@@ -303,9 +311,11 @@ impl Runtime {
             last_frame_id: FrameId::ZERO,
             presented_frames: 0,
             publish_seq: PublishSeq::ZERO,
-            surface_attached: false,
+            surface: SurfaceController::new(),
+            storage_roots: config.storage_roots,
+            host_fs: config.host_fs,
             user_paused: false,
-        }
+        })
     }
 }
 
@@ -331,7 +341,9 @@ pub struct Session {
     last_frame_id: FrameId,
     presented_frames: u64,
     publish_seq: PublishSeq,
-    surface_attached: bool,
+    surface: SurfaceController,
+    storage_roots: SessionStorageRoots,
+    host_fs: Arc<dyn HostFs>,
     user_paused: bool,
 }
 
@@ -479,20 +491,68 @@ impl Session {
         }
     }
 
+    /// Presentation surface state machine owned by this session (`§8.6.3`, `§15`).
+    #[must_use]
+    pub const fn surface(&self) -> &SurfaceController {
+        &self.surface
+    }
+
     /// Returns `true` when a presentation surface is currently attached.
     #[must_use]
     pub const fn is_surface_attached(&self) -> bool {
-        self.surface_attached
+        self.surface.active().is_some()
     }
 
-    /// Marks the presentation surface attached (automatically lifting detach pause without altering user pause).
-    pub const fn on_surface_attached(&mut self) {
-        self.surface_attached = true;
+    /// Attaches or reparents the session's presentation surface, returning ordered backend actions.
+    pub fn attach_surface(
+        &mut self,
+        target: PresentTargetSpec,
+    ) -> Result<Vec<SurfaceAction>, SurfaceError> {
+        self.surface.attach(target)
     }
 
-    /// Marks the presentation surface detached (detach pause derives live from `PolicyId::DetachedSurface`, §15).
-    pub const fn on_surface_detached(&mut self) {
-        self.surface_attached = false;
+    /// Resizes the active presentation surface, emitting mandatory `FrameGen` `suspend()` first.
+    pub fn resize_surface(
+        &mut self,
+        new_extent: Extent2D,
+    ) -> Result<Vec<SurfaceAction>, SurfaceError> {
+        self.surface.resize(new_extent)
+    }
+
+    /// Detaches the active presentation surface, enabling `detached_surface` policy handling.
+    pub fn detach_surface(&mut self) -> Vec<SurfaceAction> {
+        self.surface.detach()
+    }
+
+    /// Validated host storage directories delivered when opening this session (§15).
+    #[must_use]
+    pub const fn storage_roots(&self) -> &SessionStorageRoots {
+        &self.storage_roots
+    }
+
+    /// Cold-path host filesystem implementation delivered to this session (§15).
+    #[must_use]
+    pub fn host_fs(&self) -> &dyn HostFs {
+        &*self.host_fs
+    }
+
+    /// Reads a logical file under `root` through the session's [`HostFs`] (§15).
+    pub fn read_storage_file(
+        &self,
+        root: StorageRootKind,
+        filename: &str,
+    ) -> Result<Vec<u8>, HostFsError> {
+        self.host_fs.read_root_file(root, filename)
+    }
+
+    /// Writes `data` to a logical file under `root` through the session's [`HostFs`] (§15).
+    pub fn write_storage_file(
+        &self,
+        root: StorageRootKind,
+        filename: &str,
+        data: &[u8],
+    ) -> Result<(), HostFsError> {
+        self.host_fs.write_root_file(root, filename, data)
     }
 
     /// Pauses guest execution on explicit user/control request (independent of surface detach pause).
@@ -523,7 +583,7 @@ impl Session {
     /// can never desynchronize from the effective policy (`PRINCIPLES.md`).
     #[must_use]
     pub fn is_detached_paused(&self) -> bool {
-        !self.surface_attached
+        !self.is_surface_attached()
             && matches!(
                 self.policies.detached_surface_mode(),
                 DetachedSurfaceMode::Pause
@@ -548,7 +608,7 @@ impl Session {
         if !self.lifecycle.accept_producer_submission() {
             return PresentDisposition::RejectedStopped;
         }
-        if !self.surface_attached {
+        if !self.is_surface_attached() {
             self.lifecycle
                 .record_discard(SessionDiscard::DetachedPresents, 1);
             let decision = self.log_budgets.detached_present.record();
@@ -668,6 +728,8 @@ impl Drop for Session {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use viberden_build_info::BuildIdentity;
     use viberden_policy::{PolicyId, PolicyOrigin};
     use viberden_types::{FrameId, Platform, PublishSeq, TitleId};
@@ -675,6 +737,8 @@ mod tests {
     use super::{PresentDisposition, Runtime, SessionConfig, ThreadPriorityClass, ThreadRole};
     use crate::health::{FrameLedger, FrameTelemetryInput, IntrusiveTools};
     use crate::lifecycle::{PhaseReport, SessionDiscard, SessionExitMarker, SessionState};
+    use crate::source::{HostFsError, MemoryHostFs, SessionStorageRoots, StorageRootKind};
+    use crate::surface::{Extent2D, PresentTargetSpec, SurfaceAction};
 
     const CLEAN_RELEASE_BUILD: BuildIdentity = BuildIdentity {
         git_sha: "606a26919071",
@@ -752,14 +816,18 @@ mod tests {
                 .is_some()
         );
 
-        let mut s1 = runtime.open_session(SessionConfig {
-            title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
-            title_name: String::from("Pokopia"),
-            platform: Platform::Switch2,
-            title_profile: vec![(String::from("present_filter"), String::from("lanczos"))],
-            has_user_profile: true,
-            intrusive_tools: IntrusiveTools::none().with_memory_inspection(),
-        });
+        let mut s1 = runtime
+            .open_session(SessionConfig {
+                title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+                title_name: String::from("Pokopia"),
+                platform: Platform::Switch2,
+                title_profile: vec![(String::from("present_filter"), String::from("lanczos"))],
+                has_user_profile: true,
+                intrusive_tools: IntrusiveTools::none().with_memory_inspection(),
+                storage_roots: SessionStorageRoots::default_virtual(),
+                host_fs: Arc::new(MemoryHostFs::new()),
+            })
+            .unwrap();
         assert_eq!(runtime.sessions_opened(), 1);
         assert_eq!(s1.id().get(), 1);
         assert_eq!(s1.build_info(), &CLEAN_RELEASE_BUILD);
@@ -804,14 +872,18 @@ mod tests {
         );
         drop(s1);
 
-        let s2 = runtime.open_session(SessionConfig {
-            title_id: TitleId::new(0x0100_0000_0000_1000),
-            title_name: String::from("nxdiag"),
-            platform: Platform::Switch1,
-            title_profile: vec![],
-            has_user_profile: false,
-            intrusive_tools: IntrusiveTools::default(),
-        });
+        let s2 = runtime
+            .open_session(SessionConfig {
+                title_id: TitleId::new(0x0100_0000_0000_1000),
+                title_name: String::from("nxdiag"),
+                platform: Platform::Switch1,
+                title_profile: vec![],
+                has_user_profile: false,
+                intrusive_tools: IntrusiveTools::default(),
+                storage_roots: SessionStorageRoots::default_virtual(),
+                host_fs: Arc::new(MemoryHostFs::new()),
+            })
+            .unwrap();
         assert_eq!(runtime.sessions_opened(), 2);
         assert_eq!(s2.id().get(), 2);
         assert!(!s2.has_user_profile());
@@ -830,14 +902,18 @@ mod tests {
         // Malformed boot env and invalid title profile surface non-empty problem slices.
         let mut noisy_rt = Runtime::new(&CLEAN_RELEASE_BUILD, Some(String::from("bad_boot_token")));
         assert_eq!(noisy_rt.boot_problems().len(), 1);
-        let noisy_sess = noisy_rt.open_session(SessionConfig {
-            title_id: TitleId::new(2),
-            title_name: String::from("noisy"),
-            platform: Platform::Switch2,
-            title_profile: vec![(String::from("unknown_profile_key"), String::from("on"))],
-            has_user_profile: true,
-            intrusive_tools: IntrusiveTools::default(),
-        });
+        let noisy_sess = noisy_rt
+            .open_session(SessionConfig {
+                title_id: TitleId::new(2),
+                title_name: String::from("noisy"),
+                platform: Platform::Switch2,
+                title_profile: vec![(String::from("unknown_profile_key"), String::from("on"))],
+                has_user_profile: true,
+                intrusive_tools: IntrusiveTools::default(),
+                storage_roots: SessionStorageRoots::default_virtual(),
+                host_fs: Arc::new(MemoryHostFs::new()),
+            })
+            .unwrap();
         assert_eq!(noisy_sess.policy_problems().len(), 2);
 
         // Explicit memory_layout overrides differ from each platform's `auto` fallback (Switch1=4, Switch2=12).
@@ -848,14 +924,18 @@ mod tests {
             (Platform::Switch1, "12gb", 12),
         ] {
             let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
-            let sess = rt.open_session(SessionConfig {
-                title_id: TitleId::new(1),
-                title_name: String::from("test"),
-                platform,
-                title_profile: vec![(String::from("memory_layout"), String::from(mode))],
-                has_user_profile: true,
-                intrusive_tools: IntrusiveTools::default(),
-            });
+            let sess = rt
+                .open_session(SessionConfig {
+                    title_id: TitleId::new(1),
+                    title_name: String::from("test"),
+                    platform,
+                    title_profile: vec![(String::from("memory_layout"), String::from(mode))],
+                    has_user_profile: true,
+                    intrusive_tools: IntrusiveTools::default(),
+                    storage_roots: SessionStorageRoots::default_virtual(),
+                    host_fs: Arc::new(MemoryHostFs::new()),
+                })
+                .unwrap();
             assert_eq!(sess.effective_memory_layout_gib(), expected_gib);
         }
     }
@@ -863,16 +943,19 @@ mod tests {
     #[test]
     fn surface_detach_pause_discard_and_present_disposition_work_cleanly() {
         let mut runtime = Runtime::new(&CLEAN_RELEASE_BUILD, None);
-        let mut session = runtime.open_session(SessionConfig {
-            title_id: TitleId::new(0x0400_4860_24DE_C000),
-            title_name: String::from("Ocarina"),
-            platform: Platform::Switch2,
-            title_profile: vec![],
-            has_user_profile: false,
-            intrusive_tools: IntrusiveTools::default(),
-        });
+        let mut session = runtime
+            .open_session(SessionConfig {
+                title_id: TitleId::new(0x0400_4860_24DE_C000),
+                title_name: String::from("Ocarina"),
+                platform: Platform::Switch2,
+                title_profile: vec![],
+                has_user_profile: false,
+                intrusive_tools: IntrusiveTools::default(),
+                storage_roots: SessionStorageRoots::default_virtual(),
+                host_fs: Arc::new(MemoryHostFs::new()),
+            })
+            .unwrap();
 
-        // Newly opened session has no surface under default `detached_surface=pause` -> paused immediately ([B1]).
         assert!(!session.is_surface_attached());
         assert!(!session.is_user_paused());
         assert!(session.is_detached_paused());
@@ -902,8 +985,15 @@ mod tests {
         assert!(session.is_detached_paused());
         assert!(session.is_paused());
 
-        // Attaching surface lifts detached_paused ONLY; user_paused stays active.
-        session.on_surface_attached();
+        // Attaching surface via unified SurfaceController lifts detached_paused ONLY; user_paused stays active.
+        let target = PresentTargetSpec::HeadlessTarget {
+            extent: Extent2D::new(1280, 720),
+        };
+        assert_eq!(
+            session.attach_surface(target),
+            Ok(vec![SurfaceAction::AttachSurface(target)])
+        );
+        assert_eq!(session.surface().active(), Some(target));
         assert!(session.is_surface_attached());
         assert!(!session.is_detached_paused());
         assert!(session.is_user_paused());
@@ -913,7 +1003,6 @@ mod tests {
         assert!(!session.is_user_paused());
         assert!(!session.is_paused());
 
-        // Presenting while attached advances FrameId monotonically.
         assert_eq!(
             session.on_guest_present(),
             PresentDisposition::Presented(FrameId::new(1))
@@ -923,8 +1012,12 @@ mod tests {
             PresentDisposition::Presented(FrameId::new(2))
         );
 
-        // Detach again, then switch quiescent policy to `discard` while detached: lifts detached_paused.
-        session.on_surface_detached();
+        // Detach again via SurfaceController, then switch quiescent policy to `discard`.
+        assert_eq!(
+            session.detach_surface(),
+            vec![SurfaceAction::SuspendFrameGen, SurfaceAction::DetachSurface]
+        );
+        assert_eq!(session.surface().detach_count(), 1);
         assert!(session.is_detached_paused());
         assert_eq!(
             session
@@ -935,7 +1028,6 @@ mod tests {
         assert!(!session.is_detached_paused());
         assert!(!session.is_paused());
 
-        // Presenting while detached drops with counter and LogBudget throttling (first 8 log, 9th suppresses).
         for i in 1..=9_u64 {
             assert_eq!(
                 session.on_guest_present(),
@@ -957,14 +1049,18 @@ mod tests {
             &CLEAN_RELEASE_BUILD,
             Some(String::from("detached_surface=discard")),
         );
-        let mut session = runtime.open_session(SessionConfig {
-            title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
-            title_name: String::from("Evil \"Title\"\n[Session] fake"),
-            platform: Platform::Switch2,
-            title_profile: vec![],
-            has_user_profile: false,
-            intrusive_tools: IntrusiveTools::default(),
-        });
+        let mut session = runtime
+            .open_session(SessionConfig {
+                title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+                title_name: String::from("Evil \"Title\"\n[Session] fake"),
+                platform: Platform::Switch2,
+                title_profile: vec![],
+                has_user_profile: false,
+                intrusive_tools: IntrusiveTools::default(),
+                storage_roots: SessionStorageRoots::default_virtual(),
+                host_fs: Arc::new(MemoryHostFs::new()),
+            })
+            .unwrap();
         assert!(!session.is_surface_attached());
         assert!(!session.is_detached_paused());
         assert!(!session.is_paused());
@@ -1040,16 +1136,24 @@ mod tests {
     #[test]
     fn telemetry_snapshot_publishes_live_state_and_benchmark_validity() {
         let mut runtime = Runtime::new(&CLEAN_RELEASE_BUILD, None);
-        let mut session = runtime.open_session(SessionConfig {
-            title_id: TitleId::new(0x0400_4860_24DE_C000),
-            title_name: String::from("Ocarina"),
-            platform: Platform::Switch2,
-            title_profile: vec![],
-            has_user_profile: false,
-            intrusive_tools: IntrusiveTools::default(),
-        });
+        let mut session = runtime
+            .open_session(SessionConfig {
+                title_id: TitleId::new(0x0400_4860_24DE_C000),
+                title_name: String::from("Ocarina"),
+                platform: Platform::Switch2,
+                title_profile: vec![],
+                has_user_profile: false,
+                intrusive_tools: IntrusiveTools::default(),
+                storage_roots: SessionStorageRoots::default_virtual(),
+                host_fs: Arc::new(MemoryHostFs::new()),
+            })
+            .unwrap();
         assert!(session.lifecycle().begin());
-        session.on_surface_attached();
+        session
+            .attach_surface(PresentTargetSpec::HeadlessTarget {
+                extent: Extent2D::new(1280, 720),
+            })
+            .unwrap();
         assert_eq!(
             session.on_guest_present(),
             PresentDisposition::Presented(FrameId::new(1))
@@ -1065,7 +1169,6 @@ mod tests {
                 .is_ok()
         );
 
-        // Publish telemetry snapshot: real_fps != shown_fps and benchmark_valid == false under FrameGen.
         let snap = session.publish_telemetry(FrameTelemetryInput {
             real_fps_milli: 60_000,
             shown_fps_milli: 120_000,
@@ -1126,6 +1229,7 @@ mod tests {
     #[test]
     fn dropping_non_stopped_session_accuses_violation_on_runtime() {
         let mut runtime = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let host_fs = Arc::new(MemoryHostFs::new());
         let base_cfg = |name: &str| SessionConfig {
             title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
             title_name: String::from(name),
@@ -1133,10 +1237,11 @@ mod tests {
             title_profile: vec![],
             has_user_profile: false,
             intrusive_tools: IntrusiveTools::none(),
+            storage_roots: SessionStorageRoots::default_virtual(),
+            host_fs: Arc::clone(&host_fs) as Arc<dyn crate::source::HostFs>,
         };
 
-        // Session 1 completes ordered shutdown -> 0 unclean drops.
-        let s1 = runtime.open_session(base_cfg("Clean"));
+        let s1 = runtime.open_session(base_cfg("Clean")).unwrap();
         assert!(s1.lifecycle().begin());
         assert!(
             s1.lifecycle()
@@ -1153,10 +1258,9 @@ mod tests {
         assert_eq!(runtime.unclean_session_drops(), 0);
         assert_eq!(runtime.unclean_drop_logs(), Vec::<String>::new());
 
-        // Session 2 dropped in Idle, Session 3 dropped in Running -> both accused loudly.
-        let s2 = runtime.open_session(base_cfg("IdleDrop"));
+        let s2 = runtime.open_session(base_cfg("IdleDrop")).unwrap();
         drop(s2);
-        let s3 = runtime.open_session(base_cfg("RunningDrop"));
+        let s3 = runtime.open_session(base_cfg("RunningDrop")).unwrap();
         assert!(s3.lifecycle().begin());
         drop(s3);
 
@@ -1165,5 +1269,69 @@ mod tests {
         assert_eq!(logs.len(), 2);
         assert!(logs[0].contains("violation=dropped_before_stopped id=session-2 state=Idle"));
         assert!(logs[1].contains("violation=dropped_before_stopped id=session-3 state=Running"));
+    }
+
+    #[test]
+    fn open_session_validates_storage_roots_and_routes_io_through_host_fs() {
+        let mut runtime = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let host_fs = Arc::new(MemoryHostFs::new());
+        let bad_roots = SessionStorageRoots {
+            save_root: String::from("   "),
+            ..SessionStorageRoots::default_virtual()
+        };
+        assert_eq!(
+            runtime
+                .open_session(SessionConfig {
+                    title_id: TitleId::new(1),
+                    title_name: String::from("BadRoots"),
+                    platform: Platform::Switch2,
+                    title_profile: vec![],
+                    has_user_profile: false,
+                    intrusive_tools: IntrusiveTools::none(),
+                    storage_roots: bad_roots,
+                    host_fs: Arc::clone(&host_fs) as Arc<dyn crate::source::HostFs>,
+                })
+                .unwrap_err(),
+            HostFsError::InvalidRoot("save_root")
+        );
+        assert_eq!(runtime.sessions_opened(), 0);
+
+        let mut session = runtime
+            .open_session(SessionConfig {
+                title_id: TitleId::new(1),
+                title_name: String::from("ValidRoots"),
+                platform: Platform::Switch2,
+                title_profile: vec![],
+                has_user_profile: false,
+                intrusive_tools: IntrusiveTools::none(),
+                storage_roots: SessionStorageRoots::default_virtual(),
+                host_fs: Arc::clone(&host_fs) as Arc<dyn crate::source::HostFs>,
+            })
+            .unwrap();
+        assert_eq!(
+            session.storage_roots(),
+            &SessionStorageRoots::default_virtual()
+        );
+        session
+            .write_storage_file(StorageRootKind::Save, "slot0.sav", b"ok")
+            .unwrap();
+        assert_eq!(
+            session.read_storage_file(StorageRootKind::Save, "slot0.sav"),
+            Ok(b"ok".to_vec())
+        );
+        assert!(matches!(
+            session.write_storage_file(StorageRootKind::Log, "../../escape", b"bad"),
+            Err(HostFsError::InvalidFilename(_))
+        ));
+        assert!(
+            session
+                .host_fs()
+                .read_root_file(StorageRootKind::Save, "slot0.sav")
+                .is_ok()
+        );
+        assert_eq!(
+            session.resize_surface(Extent2D::new(640, 480)),
+            Err(crate::surface::SurfaceError::NotAttached)
+        );
     }
 }

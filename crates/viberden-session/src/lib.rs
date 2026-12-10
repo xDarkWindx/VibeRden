@@ -14,6 +14,8 @@
 pub mod health;
 pub mod lifecycle;
 pub mod runtime;
+pub mod source;
+pub mod surface;
 
 pub use health::{
     FrameLedger, FrameTelemetryInput, GuestHealth, IntrusiveTools, TelemetrySnapshot,
@@ -26,4 +28,11 @@ pub use lifecycle::{
 pub use runtime::{
     PresentDisposition, Runtime, Session, SessionConfig, SessionLogBudgets, ThreadPlacement,
     ThreadPriorityClass, ThreadRole,
+};
+pub use source::{
+    HostFs, HostFsError, MAX_LOGICAL_FILENAME_BYTES, MemoryHostFs, SessionStorageRoots,
+    StorageRootKind, TitleSource, validate_logical_filename,
+};
+pub use surface::{
+    Extent2D, NativeWindowHandle, PresentTargetSpec, SurfaceAction, SurfaceController, SurfaceError,
 };

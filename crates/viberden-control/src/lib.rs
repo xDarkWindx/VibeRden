@@ -25,7 +25,10 @@ pub use protocol::{
     ControlError, ControlLimits, ControlQueue, ControlRequest, ControlResponse, ControlStatus,
     LoadTitleRequest, ReadMemSpace, ShaderDumpTarget,
 };
-pub use source::{HostFs, HostFsError, MemoryHostFs, SessionStorageRoots, TitleSource};
+pub use source::{
+    HostFs, HostFsError, MAX_LOGICAL_FILENAME_BYTES, MemoryHostFs, SessionStorageRoots,
+    StorageRootKind, TitleSource, validate_logical_filename,
+};
 pub use surface::{
     Extent2D, NativeWindowHandle, PresentTargetSpec, SurfaceAction, SurfaceController, SurfaceError,
 };

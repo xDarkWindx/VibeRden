@@ -935,21 +935,33 @@ mod tests {
 
     #[test]
     fn control_status_projects_session_state_and_telemetry() {
+        use std::sync::Arc;
+
+        use viberden_session::{Extent2D, MemoryHostFs, PresentTargetSpec, SessionStorageRoots};
+
         let mut rt = Runtime::new(
             &CLEAN_RELEASE_BUILD,
             Some(String::from("present_filter=fsr1")),
         );
-        let mut session = rt.open_session(SessionConfig {
-            title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
-            title_name: String::from("Pokopia"),
-            platform: Platform::Switch2,
-            title_profile: vec![],
-            has_user_profile: false,
-            intrusive_tools: IntrusiveTools::none(),
-        });
+        let mut session = rt
+            .open_session(SessionConfig {
+                title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+                title_name: String::from("Pokopia"),
+                platform: Platform::Switch2,
+                title_profile: vec![],
+                has_user_profile: false,
+                intrusive_tools: IntrusiveTools::none(),
+                storage_roots: SessionStorageRoots::default_virtual(),
+                host_fs: Arc::new(MemoryHostFs::new()),
+            })
+            .unwrap();
         assert!(session.lifecycle().begin());
         assert!(session.is_paused());
-        session.on_surface_attached();
+        session
+            .attach_surface(PresentTargetSpec::HeadlessTarget {
+                extent: Extent2D::new(1280, 720),
+            })
+            .unwrap();
         session.record_error("shader decode failed");
         let snap = session.publish_telemetry(FrameTelemetryInput {
             real_fps_milli: 60_000,

@@ -216,7 +216,7 @@ pub struct CpuWriteLogBank {
     max_writers: usize,
     queue_capacity_per_writer: usize,
     high_water_writers: usize,
-    capacity_rejections: u64,
+    accumulated_overflow_rejections: u64,
 }
 
 impl CpuWriteLogBank {
@@ -233,7 +233,7 @@ impl CpuWriteLogBank {
             max_writers,
             queue_capacity_per_writer,
             high_water_writers: 0,
-            capacity_rejections: 0,
+            accumulated_overflow_rejections: 0,
         })
     }
 
@@ -243,7 +243,8 @@ impl CpuWriteLogBank {
             return Err(WriteLogError::DuplicateWriter(writer));
         }
         if self.queues.len() >= self.max_writers {
-            self.capacity_rejections = self.capacity_rejections.saturating_add(1);
+            self.accumulated_overflow_rejections =
+                self.accumulated_overflow_rejections.saturating_add(1);
             return Err(WriteLogError::MaxWritersExceeded {
                 limit: self.max_writers,
             });
@@ -254,15 +255,20 @@ impl CpuWriteLogBank {
         Ok(())
     }
 
-    /// Unregisters `writer` and returns its unconsumed queue.
+    /// Unregisters `writer` and returns its unconsumed queue, preserving overflow totals.
     pub fn unregister_writer(
         &mut self,
         writer: WriterId,
     ) -> Result<WriterWriteQueue, WriteLogError> {
-        self.queues
+        let queue = self
+            .queues
             .remove(&writer)
             .map(CachePadded::into_inner)
-            .ok_or(WriteLogError::UnknownWriter(writer))
+            .ok_or(WriteLogError::UnknownWriter(writer))?;
+        self.accumulated_overflow_rejections = self
+            .accumulated_overflow_rejections
+            .saturating_add(queue.overflow_rejections());
+        Ok(queue)
     }
 
     /// Pushes one write entry onto `writer`'s isolated queue.
@@ -307,7 +313,8 @@ impl CpuWriteLogBank {
             .queues
             .values()
             .fold(0_u64, |acc, q| acc.saturating_add(q.overflow_rejections()));
-        self.capacity_rejections.saturating_add(queue_overflows)
+        self.accumulated_overflow_rejections
+            .saturating_add(queue_overflows)
     }
 
     /// Drains all registered writer queues in deterministic [`WriterId`] order (`Back` consume point).
@@ -680,5 +687,6 @@ mod tests {
         let removed = bank.unregister_writer(cpu0).unwrap();
         assert!(removed.is_empty());
         assert_eq!(removed.overflow_rejections(), 2);
+        assert_eq!(bank.total_overflow_rejections(), 3);
     }
 }

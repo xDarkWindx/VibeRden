@@ -11,7 +11,7 @@
 //! 5. Host protection transitions are coalesced across contiguous [`HostPageIndex`] runs and no-ops
 //!    are skipped and counted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
@@ -1094,6 +1094,8 @@ impl PageLedger {
         rec.producer_slot_mut(token.domain).active_count = 0;
 
         if rec.has_any_producer() {
+            rec.protection_state = PageProtectionState::Producer;
+            rec.visibility = VisibilityState::DeviceDirty;
             return Ok(DisarmOutcome::Disarmed {
                 page_still_producer: true,
                 protection_batch: ProtectionBatch::default(),
@@ -1134,7 +1136,10 @@ impl PageLedger {
             if let Some(rec) = self.ensure_record_mut(PageIndex::new(idx)) {
                 let slot = rec.producer_slot_mut(domain);
                 slot.active_count = slot.active_count.saturating_sub(1);
-                if !rec.has_any_producer() {
+                if rec.has_any_producer() {
+                    rec.protection_state = PageProtectionState::Producer;
+                    rec.visibility = VisibilityState::DeviceDirty;
+                } else {
                     rec.visibility = VisibilityState::GuestAuthoritative;
                     rec.protection_state = rec.settled_non_producer_state();
                 }
@@ -1210,7 +1215,7 @@ impl PageLedger {
         })
     }
 
-    /// Stamps `new_epoch` across `[paddr, paddr + len)` when GMMU/SMMU mappings change.
+    /// Stamps `new_epoch` across `[paddr, paddr + len)` monotonically when GMMU/SMMU mappings change.
     pub fn record_mapping_change(
         &mut self,
         paddr: GuestPAddr,
@@ -1220,7 +1225,7 @@ impl PageLedger {
         let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
         for idx in start_page.get()..end_page.get() {
             if let Some(rec) = self.ensure_record_mut(PageIndex::new(idx)) {
-                rec.mapping_epoch = new_epoch;
+                rec.mapping_epoch = MappingEpoch::new(rec.mapping_epoch.get().max(new_epoch.get()));
             }
         }
         Ok(())
@@ -1244,8 +1249,12 @@ impl PageLedger {
             return Ok(ProtectionBatch::default());
         };
 
+        let mut seen = BTreeSet::new();
         let mut demoted_pages = Vec::new();
         for &page in pages {
+            if !seen.insert(page) {
+                continue;
+            }
             if self.read_record_or_default(page).protection_state != PageProtectionState::Volatile {
                 continue;
             }
@@ -2779,5 +2788,123 @@ mod tests {
             PageProtectionState::Quiet
         );
         assert_eq!(reset_ledger.counters().volatile_promotions, 1);
+    }
+
+    #[test]
+    fn disarm_and_unregister_restore_producer_state_when_sibling_remains_after_landing() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(4, host_4k, PageRewatchConfig::Always).unwrap();
+
+        let (buf_tokens, _) = ledger
+            .mark_gpu_producer(
+                GuestPAddr::ZERO,
+                ByteLen::new(2 * PAGE),
+                ProducerDomain::BufferProducer,
+                WorkSeq::new(10),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                GuestPAddr::ZERO,
+                ByteLen::new(2 * PAGE),
+                ProducerDomain::ImageProducer,
+                WorkSeq::new(11),
+                GpuFenceSeq::new(3),
+            )
+            .unwrap();
+
+        let _ = ledger
+            .begin_landing(&[PageIndex::ZERO, PageIndex::new(1)], GpuFenceSeq::new(2))
+            .unwrap();
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Landing(GpuFenceSeq::new(2))
+        );
+
+        let disarm_p0 = ledger
+            .disarm_gpu_producer(buf_tokens[0], WorkSeq::new(10))
+            .unwrap();
+        assert!(matches!(
+            disarm_p0,
+            DisarmOutcome::Disarmed {
+                page_still_producer: true,
+                ..
+            }
+        ));
+        let snap0 = ledger.page_snapshot(PageIndex::ZERO).unwrap();
+        assert_eq!(snap0.protection_state, PageProtectionState::Producer);
+        assert_eq!(snap0.visibility, VisibilityState::DeviceDirty);
+
+        let _ = ledger
+            .unregister_producer_owner(
+                GuestPAddr::new(PAGE),
+                ByteLen::new(PAGE),
+                ProducerDomain::BufferProducer,
+            )
+            .unwrap();
+        let snap1 = ledger.page_snapshot(PageIndex::new(1)).unwrap();
+        assert_eq!(snap1.protection_state, PageProtectionState::Producer);
+        assert_eq!(snap1.visibility, VisibilityState::DeviceDirty);
+    }
+
+    #[test]
+    fn mapping_epoch_stays_monotonic_and_volatile_frame_deduplicates_pages() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger =
+            PageLedger::new(2, host_4k, PageRewatchConfig::learned(1, 2).unwrap()).unwrap();
+
+        ledger
+            .record_mapping_change(GuestPAddr::ZERO, ByteLen::new(PAGE), MappingEpoch::new(9))
+            .unwrap();
+        ledger
+            .record_mapping_change(GuestPAddr::ZERO, ByteLen::new(PAGE), MappingEpoch::new(4))
+            .unwrap();
+        assert_eq!(
+            ledger.page_snapshot(PageIndex::ZERO).unwrap().mapping_epoch,
+            MappingEpoch::new(9)
+        );
+
+        let _ = ledger
+            .arm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE), ResourceDomain::Buffer)
+            .unwrap();
+        let _ = ledger
+            .record_guest_ram_write(
+                GuestPAddr::ZERO,
+                ByteLen::new(32),
+                EmulatorWriteKind::CpuTrapWrite,
+                Some(FrameId::new(1)),
+            )
+            .unwrap();
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Volatile
+        );
+
+        // Passing the same page twice in one frame must count only 1 quiet frame (< Q=2).
+        let first_dup = ledger
+            .advance_volatile_frame(&[PageIndex::ZERO, PageIndex::ZERO], FrameId::new(2))
+            .unwrap();
+        assert!(first_dup.is_empty());
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Volatile
+        );
+        assert_eq!(ledger.counters().volatile_demotions, 0);
+
+        let second = ledger
+            .advance_volatile_frame(&[PageIndex::ZERO], FrameId::new(3))
+            .unwrap();
+        assert_eq!(second.transitions()[0].access, HostPageAccess::ReadOnly);
+        assert_eq!(ledger.counters().volatile_demotions, 1);
     }
 }

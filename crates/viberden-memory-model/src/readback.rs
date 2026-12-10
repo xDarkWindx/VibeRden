@@ -6,6 +6,7 @@
 //! 2. **Rule 2 (`ContentEpoch` sub-range guard):** only land bytes on sub-ranges not written by the
 //!    CPU since `guest_content_epoch`.
 
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 
@@ -94,6 +95,12 @@ pub struct ReadbackLandingResult {
     pub disarmed_pages: usize,
     /// Number of pages kept `Producer` because newer GPU work superseded the readback.
     pub superseded_disarms: usize,
+    /// Whether any landed copy touched a buffer-watched page.
+    pub affected_buffers: bool,
+    /// Whether any landed copy touched an image-watched page.
+    pub affected_images: bool,
+    /// Session-global [`ContentEpoch`] stamped by the final landed copy, if any bytes landed.
+    pub latest_content_epoch: Option<ContentEpoch>,
     /// Merged host-page protection transitions after updating the ledger.
     pub protection_batch: ProtectionBatch,
 }
@@ -250,6 +257,8 @@ pub fn plan_safe_landing(
 
     let merged_cpu_writes = merge_cpu_writes_after(cpu_writes, guest_content_epoch)?;
     let mut plan = LandingPlan::default();
+    let mut disarm_pages = BTreeSet::new();
+    let mut kept_pages = BTreeSet::new();
     let mut landed_total = 0_u64;
     let mut skipped_cpu_total = 0_u64;
     let mut skipped_superseded_total = 0_u64;
@@ -273,10 +282,10 @@ pub fn plan_safe_landing(
             let snap = ledger.page_snapshot(page)?;
             let slot = snap.producer_slot(domain);
             if slot.active_count > 0 && slot.latest_work_seq.get() > source_work_seq.get() {
-                push_unique_page(&mut plan.pages_kept_producer, page);
+                let _ = kept_pages.insert(page);
                 skipped_superseded_total = skipped_superseded_total.saturating_add(slice_len);
             } else {
-                push_unique_page(&mut plan.pages_to_disarm, page);
+                let _ = disarm_pages.insert(page);
                 subtract_cpu_writes(
                     cur_addr,
                     slice_end,
@@ -293,6 +302,8 @@ pub fn plan_safe_landing(
         }
     }
 
+    plan.pages_to_disarm = disarm_pages.into_iter().collect();
+    plan.pages_kept_producer = kept_pages.into_iter().collect();
     plan.landed_bytes = ByteLen::new(landed_total);
     plan.skipped_cpu_overwritten_bytes = ByteLen::new(skipped_cpu_total);
     plan.skipped_superseded_bytes = ByteLen::new(skipped_superseded_total);
@@ -372,6 +383,9 @@ pub fn complete_readback_landing(
     )?;
 
     let mut protection_batch = ProtectionBatch::default();
+    let mut affected_buffers = false;
+    let mut affected_images = false;
+    let mut latest_content_epoch: Option<ContentEpoch> = None;
 
     for &copy in &plan.copies {
         if copy.len.is_zero() {
@@ -384,10 +398,15 @@ pub fn complete_readback_landing(
             frame_id,
         )?;
         if let crate::page_ledger::CpuWriteOutcome::Applied {
+            affected_buffers: copy_buffers,
+            affected_images: copy_images,
+            latest_content_epoch: copy_epoch,
             protection_batch: write_batch,
-            ..
         } = outcome
         {
+            affected_buffers |= copy_buffers;
+            affected_images |= copy_images;
+            latest_content_epoch = Some(copy_epoch);
             protection_batch.merge_from(&write_batch);
         }
     }
@@ -396,11 +415,11 @@ pub fn complete_readback_landing(
     let mut superseded_disarms = 0usize;
 
     for &token in &ticket.page_tokens {
-        if plan.pages_kept_producer.contains(&token.page) {
+        if plan.pages_kept_producer.binary_search(&token.page).is_ok() {
             superseded_disarms = superseded_disarms.saturating_add(1);
             continue;
         }
-        if !plan.pages_to_disarm.contains(&token.page) {
+        if plan.pages_to_disarm.binary_search(&token.page).is_err() {
             continue;
         }
         match ledger.disarm_gpu_producer(token, ticket.source_work_seq)? {
@@ -422,6 +441,9 @@ pub fn complete_readback_landing(
         plan,
         disarmed_pages,
         superseded_disarms,
+        affected_buffers,
+        affected_images,
+        latest_content_epoch,
         protection_batch,
     })
 }
@@ -515,12 +537,6 @@ fn push_coalesced_copy(
         len: ByteLen::new(len_raw),
         staging_offset: ByteLen::new(staging_raw),
     });
-}
-
-fn push_unique_page(pages: &mut Vec<PageIndex>, page: PageIndex) {
-    if !pages.contains(&page) {
-        pages.push(page);
-    }
 }
 
 fn checked_slice_bounds(
@@ -1359,5 +1375,175 @@ mod tests {
                 .all(|&b| b == 0xEE)
         );
         assert!(guest_ram[(page_len + 0x180)..].iter().all(|&b| b == 0x11));
+    }
+
+    #[test]
+    fn landing_result_aggregates_watch_hits_and_content_epoch() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+
+        let mut empty_ledger = PageLedger::new(2, host_4k, PageRewatchConfig::Always).unwrap();
+        let (empty_tokens, _) = empty_ledger
+            .mark_gpu_producer(
+                GuestPAddr::ZERO,
+                ByteLen::new(PAGE),
+                ProducerDomain::BufferProducer,
+                WorkSeq::new(5),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let empty_ticket = ReadbackTicket {
+            domain: ProducerDomain::BufferProducer,
+            source_work_seq: WorkSeq::new(5),
+            fence_seq: GpuFenceSeq::new(1),
+            guest_content_epoch: ContentEpoch::ZERO,
+            page_tokens: empty_tokens,
+            ranges: vec![ReadbackRange {
+                paddr: GuestPAddr::ZERO,
+                len: ByteLen::new(PAGE),
+                staging_offset: ByteLen::ZERO,
+            }],
+        };
+        let full_cpu_overwrite = [CpuSubrangeWrite {
+            paddr: GuestPAddr::ZERO,
+            len: ByteLen::new(PAGE),
+            epoch: ContentEpoch::new(1),
+        }];
+        let empty_res =
+            complete_readback_landing(&empty_ticket, &full_cpu_overwrite, &mut empty_ledger, None)
+                .unwrap();
+        assert!(!empty_res.affected_buffers);
+        assert!(!empty_res.affected_images);
+        assert_eq!(empty_res.latest_content_epoch, None);
+
+        let mut ledger = PageLedger::new(2, host_4k, PageRewatchConfig::Always).unwrap();
+        let _ = ledger
+            .arm_write_watch(
+                GuestPAddr::ZERO,
+                ByteLen::new(PAGE),
+                crate::page_ledger::ResourceDomain::Buffer,
+            )
+            .unwrap();
+        let _ = ledger
+            .arm_write_watch(
+                GuestPAddr::new(PAGE),
+                ByteLen::new(PAGE),
+                crate::page_ledger::ResourceDomain::Image,
+            )
+            .unwrap();
+        let (tokens, _) = ledger
+            .mark_gpu_producer(
+                GuestPAddr::ZERO,
+                ByteLen::new(2 * PAGE),
+                ProducerDomain::BufferProducer,
+                WorkSeq::new(10),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let ticket = ReadbackTicket {
+            domain: ProducerDomain::BufferProducer,
+            source_work_seq: WorkSeq::new(10),
+            fence_seq: GpuFenceSeq::new(1),
+            guest_content_epoch: ContentEpoch::ZERO,
+            page_tokens: tokens,
+            ranges: vec![
+                ReadbackRange {
+                    paddr: GuestPAddr::ZERO,
+                    len: ByteLen::new(0x600),
+                    staging_offset: ByteLen::ZERO,
+                },
+                ReadbackRange {
+                    paddr: GuestPAddr::new(PAGE),
+                    len: ByteLen::new(0x600),
+                    staging_offset: ByteLen::new(0x600),
+                },
+            ],
+        };
+        let holes = [
+            CpuSubrangeWrite {
+                paddr: GuestPAddr::new(0x200),
+                len: ByteLen::new(0x200),
+                epoch: ContentEpoch::new(1),
+            },
+            CpuSubrangeWrite {
+                paddr: GuestPAddr::new(PAGE + 0x200),
+                len: ByteLen::new(0x200),
+                epoch: ContentEpoch::new(2),
+            },
+        ];
+        let res = complete_readback_landing(&ticket, &holes, &mut ledger, None).unwrap();
+        assert_eq!(res.plan.copies.len(), 4);
+        assert!(res.affected_buffers);
+        assert!(res.affected_images);
+        assert_eq!(res.latest_content_epoch, Some(ContentEpoch::new(4)));
+    }
+
+    #[test]
+    fn plan_safe_landing_deduplicates_and_sorts_out_of_order_ranges() {
+        let mut ledger = PageLedger::new(
+            4,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                GuestPAddr::ZERO,
+                ByteLen::new(3 * PAGE),
+                ProducerDomain::BufferProducer,
+                WorkSeq::new(10),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                GuestPAddr::new(2 * PAGE),
+                ByteLen::new(PAGE),
+                ProducerDomain::BufferProducer,
+                WorkSeq::new(20),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+
+        let ranges = [
+            ReadbackRange {
+                paddr: GuestPAddr::new(2 * PAGE),
+                len: ByteLen::new(0x100),
+                staging_offset: ByteLen::ZERO,
+            },
+            ReadbackRange {
+                paddr: GuestPAddr::new(PAGE),
+                len: ByteLen::new(0x100),
+                staging_offset: ByteLen::new(0x100),
+            },
+            ReadbackRange {
+                paddr: GuestPAddr::ZERO,
+                len: ByteLen::new(0x100),
+                staging_offset: ByteLen::new(0x200),
+            },
+            ReadbackRange {
+                paddr: GuestPAddr::new(2 * PAGE + 0x200),
+                len: ByteLen::new(0x100),
+                staging_offset: ByteLen::new(0x300),
+            },
+            ReadbackRange {
+                paddr: GuestPAddr::ZERO,
+                len: ByteLen::new(0x100),
+                staging_offset: ByteLen::new(0x400),
+            },
+        ];
+        let plan = plan_safe_landing(
+            &ranges,
+            ProducerDomain::BufferProducer,
+            WorkSeq::new(10),
+            ContentEpoch::ZERO,
+            &[],
+            &ledger,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.pages_to_disarm,
+            vec![PageIndex::ZERO, PageIndex::new(1)]
+        );
+        assert_eq!(plan.pages_kept_producer, vec![PageIndex::new(2)]);
     }
 }

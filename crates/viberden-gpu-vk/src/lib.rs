@@ -6,6 +6,7 @@
 pub mod device_policy;
 pub mod recorder;
 pub mod seams;
+pub mod shaders;
 
 use std::{error::Error, fmt};
 
@@ -24,6 +25,7 @@ pub use seams::{
     VALIDATION_INSTANCE_EXTENSIONS, VALIDATION_LAYER_NAME, VkExtensionRequests,
     validate_swapchain_format,
 };
+pub use shaders::{QUAD_FRAG_SPV, QUAD_VERT_SPV, SPIRV_MAGIC, validate_spirv_words};
 
 /// Typed error returned by pure Vulkan contracts (`0.6c`) and the Vulkan backend (`0.6d`).
 #[derive(Debug, Clone, PartialEq, Eq)]

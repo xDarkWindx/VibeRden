@@ -40,18 +40,26 @@ Arquivos:
 Itens `pub` adicionais do `0.6a1b`:
 - `vrtrace::{VrTraceDocument, VrTraceWriter}`
 
-### Sub-lote `0.6a2` (≤ ~650 LOC de código de produção, 2 commits)
+### Sub-lote `0.6a2a` (≤ ~300 LOC de código de produção)
 Arquivos:
-- `Cargo.toml` + `Cargo.lock` (adiciona `lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }`)
-- `crates/viberden-gpu-core/Cargo.toml` (adiciona `lz4_flex`)
-- `crates/viberden-gpu-core/src/lib.rs` (re-exporta `encode_trace`, `decode_trace`)
 - `crates/viberden-gpu-core/src/vrtrace/types.rs` (estende `VrTraceError` + `Display` com as variantes wire/JSON/LZ4/checksum exigidas por §3.1–§3.2: cabeçalho inválido `magic`/`version`/`codec`/`reserved`, erro de parse JSON RFC 8259, EOF/truncamento, bytes extras pós-envelope, `TrailingRecordBytes`, falhas de codec/`Lz4Chunks` + decodificação curta, mismatch de `stream_xxh3_128`, tag `u16` desconhecida, discriminante/`bool` inválido e `Handle<D>` com `generation == 0`)
-- `crates/viberden-gpu-core/src/vrtrace/mod.rs` (expõe `json`/`wire`, `encode_trace`, `decode_trace`)
+- `crates/viberden-gpu-core/src/vrtrace/mod.rs` (declara `mod json;`)
 - `crates/viberden-gpu-core/src/vrtrace/json.rs` (codec RFC 8259 determinístico para `VrTraceMetadata`)
-- `crates/viberden-gpu-core/src/vrtrace/wire.rs` (framing binário LE fixo, `Lz4Chunks`, envelope `XXH3-128`, `encode_trace`, `decode_trace`)
 
-Itens `pub` adicionais do `0.6a2`:
-- `vrtrace::{encode_trace, decode_trace}` e variantes wire/JSON/LZ4/checksum de `VrTraceError` (incluindo `TrailingRecordBytes`)
+Itens `pub` adicionais do `0.6a2a`:
+- Variantes wire/JSON/LZ4/checksum de `VrTraceError` (incluindo `TrailingRecordBytes`)
+
+### Sub-lote `0.6a2b` (≤ ~800 LOC de código de produção, 2 módulos limpos)
+Arquivos:
+- `Cargo.lock` + `crates/viberden-gpu-core/Cargo.toml` (adiciona `lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }`)
+- `crates/viberden-gpu-core/src/lib.rs` (re-exporta `encode_trace`, `decode_trace`)
+- `crates/viberden-gpu-core/src/vrtrace/mod.rs` (declara `records`/`wire`, re-exporta `encode_trace`, `decode_trace`)
+- `crates/viberden-gpu-core/src/vrtrace/json.rs` (remove `#[expect(dead_code)]` quando consumido por `wire.rs`)
+- `crates/viberden-gpu-core/src/vrtrace/records.rs` (encode/decode LE fixo das 17 variantes e subtipos de `VrTraceRecord`)
+- `crates/viberden-gpu-core/src/vrtrace/wire.rs` (cabeçalho fixo, envelope `XXH3-128`, `Lz4Chunks`, `encode_trace`, `decode_trace`)
+
+Itens `pub` adicionais do `0.6a2b`:
+- `vrtrace::{encode_trace, decode_trace}`
 
 ---
 
@@ -192,7 +200,7 @@ dos slots internos do gravador). Criação de espaços e canais ocorre somente n
 
 ## 6. Testes, mutação e critério de parada
 
-- Em **cada** sub-lote (`0.6a1a`, `0.6a1b` e `0.6a2` separadamente):
+- Em **cada** sub-lote (`0.6a1a`, `0.6a1b`, `0.6a2a` e `0.6a2b` separadamente):
   - `cargo xtask check` verde (isolamento de deps puras nos 3 grafos, `-F unsafe_code`, cross-check Windows e Android).
   - `cargo xtask check --mutants --mutants-base <base>` com `caught > 0`, `missed == 0`, `timeout == 0`.
-- **Pare se:** qualquer dep puxar crate proibido nos 3 grafos, ou qualquer sub-lote exceder o teto de código de produção declarado na §1 (`0.6a1a`: ~450, `0.6a1b`: ~650, `0.6a2`: ~650 LOC).
+- **Pare se:** qualquer dep puxar crate proibido nos 3 grafos, ou qualquer sub-lote exceder o teto de código de produção declarado na §1 (`0.6a1a`: ~450, `0.6a1b`: ~650, `0.6a2a`: ~300, `0.6a2b`: ~800 LOC).

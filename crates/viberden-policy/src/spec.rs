@@ -511,8 +511,56 @@ pub fn validate_registry(
     for &spec in specs {
         validate_policy_requirements(spec, &by_name, &mut errors);
     }
+    validate_requirement_cycles(specs, &by_name, &mut errors);
 
     errors
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisitState {
+    Visiting,
+    Visited,
+}
+
+fn validate_requirement_cycles(
+    specs: &[&PolicySpec],
+    by_name: &BTreeMap<&str, &PolicySpec>,
+    errors: &mut Vec<String>,
+) {
+    let mut states = BTreeMap::new();
+    for &spec in specs {
+        if !states.contains_key(spec.name) {
+            dfs_requirement_cycles(spec, by_name, &mut states, errors);
+        }
+    }
+}
+
+fn dfs_requirement_cycles<'a>(
+    spec: &'a PolicySpec,
+    by_name: &BTreeMap<&'a str, &'a PolicySpec>,
+    states: &mut BTreeMap<&'a str, VisitState>,
+    errors: &mut Vec<String>,
+) {
+    states.insert(spec.name, VisitState::Visiting);
+    for req in spec.requirements {
+        let Some(&target) = by_name.get(req.requires_policy) else {
+            continue;
+        };
+        if target.name == spec.name {
+            continue;
+        }
+        match states.get(target.name) {
+            Some(VisitState::Visiting) => {
+                errors.push(format!(
+                    "policy requirement cycle detected involving `{}` -> `{}`",
+                    spec.name, target.name
+                ));
+            }
+            Some(VisitState::Visited) => {}
+            None => dfs_requirement_cycles(target, by_name, states, errors),
+        }
+    }
+    states.insert(spec.name, VisitState::Visited);
 }
 
 fn validate_policy_modes(spec: &PolicySpec, errors: &mut Vec<String>) {
@@ -551,6 +599,12 @@ fn validate_policy_modes(spec: &PolicySpec, errors: &mut Vec<String>) {
             }
             ModeKind::Verify => {
                 has_verify = true;
+                if !mode.invalidates_benchmark {
+                    errors.push(format!(
+                        "policy `{}` verify mode `{}` must invalidate benchmarks",
+                        spec.name, mode.name
+                    ));
+                }
             }
             ModeKind::Relaxed { .. } => {
                 let has_note = mode
@@ -613,6 +667,7 @@ fn validate_policy_requirements(
     by_name: &BTreeMap<&str, &PolicySpec>,
     errors: &mut Vec<String>,
 ) {
+    let mut seen_targets = BTreeSet::new();
     for req in spec.requirements {
         let owner_mode = spec.find_mode(req.when_mode);
         match owner_mode {
@@ -635,6 +690,13 @@ fn validate_policy_requirements(
             errors.push(format!(
                 "policy `{}` requirement must not reference itself",
                 spec.name
+            ));
+            continue;
+        }
+        if !seen_targets.insert((req.when_mode, req.requires_policy)) {
+            errors.push(format!(
+                "policy `{}` mode `{}` has duplicate/conflicting requirement on `{}`",
+                spec.name, req.when_mode, req.requires_policy
             ));
             continue;
         }
@@ -1291,6 +1353,150 @@ mod tests {
         assert_eq!(
             validate_registry(&[&SESSION_TARGET, &SAME_BOUNDARY_RELAXED], &[], &[]),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn validate_registry_rejects_non_invalidating_verify_and_duplicate_targets() {
+        const BAD_VERIFY_SPEC: PolicySpec = PolicySpec {
+            name: "bad_verify",
+            modes: &[
+                PolicyModeSpec::exact("off"),
+                PolicyModeSpec {
+                    name: "verify",
+                    kind: ModeKind::Verify,
+                    invalidates_benchmark: false,
+                    mitigation_note: None,
+                },
+            ],
+            default_mode: "off",
+            boundary: PolicyBoundary::Session,
+            requirements: &[
+                PolicyRequirement {
+                    when_mode: "verify",
+                    requires_policy: "dup_target",
+                    required_mode: "off",
+                },
+                PolicyRequirement {
+                    when_mode: "verify",
+                    requires_policy: "dup_target",
+                    required_mode: "alt",
+                },
+            ],
+            affects_shader_cache: false,
+            supports_verify: true,
+        };
+        const DUP_TARGET: PolicySpec = PolicySpec {
+            name: "dup_target",
+            modes: &[
+                PolicyModeSpec::exact("off"),
+                PolicyModeSpec::alternative("alt", false),
+            ],
+            default_mode: "off",
+            boundary: PolicyBoundary::Session,
+            requirements: &[],
+            affects_shader_cache: false,
+            supports_verify: false,
+        };
+
+        let errs = validate_registry(&[&BAD_VERIFY_SPEC, &DUP_TARGET], &[], &[]);
+        for expected in [
+            "verify mode `verify` must invalidate benchmarks",
+            "duplicate/conflicting requirement on `dup_target`",
+        ] {
+            assert!(
+                errs.iter().any(|err| err.contains(expected)),
+                "expected error containing `{expected}`, got: {errs:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_registry_rejects_multi_hop_requirement_cycles() {
+        const MODES: &[PolicyModeSpec] = &[
+            PolicyModeSpec::exact("off"),
+            PolicyModeSpec::verify("verify"),
+        ];
+        const fn verify_spec(name: &'static str, reqs: &'static [PolicyRequirement]) -> PolicySpec {
+            PolicySpec {
+                name,
+                modes: MODES,
+                default_mode: "off",
+                boundary: PolicyBoundary::Session,
+                requirements: reqs,
+                affects_shader_cache: false,
+                supports_verify: true,
+            }
+        }
+        const CYCLE_A: PolicySpec = verify_spec(
+            "cycle_a",
+            &[PolicyRequirement {
+                when_mode: "verify",
+                requires_policy: "cycle_b",
+                required_mode: "off",
+            }],
+        );
+        const CYCLE_B: PolicySpec = verify_spec(
+            "cycle_b",
+            &[PolicyRequirement {
+                when_mode: "verify",
+                requires_policy: "cycle_c",
+                required_mode: "off",
+            }],
+        );
+        const CYCLE_C: PolicySpec = verify_spec(
+            "cycle_c",
+            &[PolicyRequirement {
+                when_mode: "verify",
+                requires_policy: "cycle_a",
+                required_mode: "off",
+            }],
+        );
+        const DAG_LEAF: PolicySpec = verify_spec("dag_leaf", &[]);
+        const DAG_B: PolicySpec = verify_spec(
+            "dag_b",
+            &[PolicyRequirement {
+                when_mode: "verify",
+                requires_policy: "dag_leaf",
+                required_mode: "off",
+            }],
+        );
+        const DAG_C: PolicySpec = verify_spec(
+            "dag_c",
+            &[PolicyRequirement {
+                when_mode: "verify",
+                requires_policy: "dag_leaf",
+                required_mode: "off",
+            }],
+        );
+        const DAG_ROOT: PolicySpec = verify_spec(
+            "dag_root",
+            &[
+                PolicyRequirement {
+                    when_mode: "verify",
+                    requires_policy: "dag_b",
+                    required_mode: "off",
+                },
+                PolicyRequirement {
+                    when_mode: "verify",
+                    requires_policy: "dag_c",
+                    required_mode: "off",
+                },
+            ],
+        );
+
+        let dag_errs = validate_registry(&[&DAG_ROOT, &DAG_B, &DAG_C, &DAG_LEAF], &[], &[]);
+        assert!(
+            dag_errs.is_empty(),
+            "non-cyclic DAG must pass: {dag_errs:#?}"
+        );
+
+        let cycle_errs = validate_registry(&[&CYCLE_A, &CYCLE_B, &CYCLE_C], &[], &[]);
+        assert!(
+            cycle_errs
+                .iter()
+                .any(|err| err.contains("policy requirement cycle detected")),
+            "expected cycle error, got: {cycle_errs:#?}"
         );
     }
 }

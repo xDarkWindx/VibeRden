@@ -578,21 +578,9 @@ pub(crate) fn parse_cargo_test_counts(output: &str) -> TestSummary {
 }
 
 pub(crate) fn has_tracked_or_workspace_changes(porcelain_z: &str) -> bool {
-    let mut entries = porcelain_z.split('\0');
-    while let Some(entry) = entries.next() {
-        if entry.is_empty() {
-            continue;
-        }
-        let bytes = entry.as_bytes();
-        if matches!(bytes.first(), Some(b'R' | b'C')) || matches!(bytes.get(1), Some(b'R' | b'C')) {
-            let _ = entries.next();
-            return true;
-        }
-        if !entry.starts_with("?? ") {
-            return true;
-        }
-    }
-    false
+    porcelain_z
+        .split('\0')
+        .any(|entry| !entry.is_empty() && !entry.starts_with("?? "))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1019,6 +1007,56 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
     }
 
     #[test]
+    fn test_summary_merge_accumulates_counts_and_sticky_failure_flag() {
+        let mut lhs = TestSummary {
+            suites: 1,
+            passed: 3,
+            failed: 1,
+            ignored: 2,
+            filtered_out: 4,
+            unparsed_or_failed_result: false,
+        };
+        let rhs = TestSummary {
+            suites: 2,
+            passed: 5,
+            failed: 2,
+            ignored: 1,
+            filtered_out: 3,
+            unparsed_or_failed_result: true,
+        };
+        lhs.merge(rhs);
+        assert_eq!(
+            lhs,
+            TestSummary {
+                suites: 3,
+                passed: 8,
+                failed: 3,
+                ignored: 3,
+                filtered_out: 7,
+                unparsed_or_failed_result: true,
+            }
+        );
+
+        let mut sticky = TestSummary {
+            unparsed_or_failed_result: true,
+            ..TestSummary::default()
+        };
+        sticky.merge(TestSummary {
+            suites: 1,
+            ..TestSummary::default()
+        });
+        assert!(sticky.unparsed_or_failed_result);
+
+        let mut clean = TestSummary::default();
+        clean.merge(TestSummary {
+            suites: 1,
+            passed: 2,
+            ..TestSummary::default()
+        });
+        assert!(!clean.unparsed_or_failed_result);
+    }
+
+    #[test]
     fn single_quoted_members_unquoted_tokens_and_mutants_guards_behave_strictly() {
         assert_eq!(
             strip_toml_comment("members = ['a#b'] # comment"),
@@ -1037,12 +1075,14 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert!(parse_workspace_members("[workspace]\nmembers = [bare_token]\n").is_err());
         assert!(parse_workspace_members("[workspace]\nmembers = ['unterminated]\n").is_err());
 
+        assert!(!has_tracked_or_workspace_changes(""));
         assert!(!has_tracked_or_workspace_changes(
             "?? notes.txt\0?? docs/scratch.md\0"
         ));
         assert!(has_tracked_or_workspace_changes(
             "?? notes.txt\0 M crates/viberden-types/src/lib.rs\0"
         ));
+        assert!(has_tracked_or_workspace_changes("R  new.rs\0old.rs\0"));
 
         let ok_outcomes = check_mutants_outcomes("m1\nm2\n", "", "", "u1\n").unwrap();
         assert_eq!(

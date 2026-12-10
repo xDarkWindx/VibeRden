@@ -4,7 +4,7 @@
 //! All stage boundaries exchange typed values and 8-byte generational `Handle<Domain>` tokens only
 //! (zero pointers into host caches or guest RAM).
 
-use std::{error::Error, fmt};
+use std::{collections::BTreeSet, error::Error, fmt};
 
 use viberden_types::{
     BufferHandle, ByteLen, ChannelHandle, FrameId, GpuVAddr, ImageHandle, PipelineHandle, WorkSeq,
@@ -227,6 +227,191 @@ pub enum RenderPacket {
 
 const _: () = assert!(size_of::<QuadVertex>() == 24 && size_of::<RenderPacket>() <= 64);
 
+/// Render-target attachment plane tracked by [`PassTracker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AttachmentKind {
+    Color,
+    Depth,
+}
+
+/// One render-pass attachment image paired with its color/depth plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AttachmentUse {
+    pub image: ImageHandle,
+    pub kind: AttachmentKind,
+}
+
+/// Reason why [`PassTracker`] required closing the open render pass before the next operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PassEndReason {
+    SampleAfterWriteColor,
+    SampleAfterWriteDepth,
+    WriteAfterSample,
+    ClearAfterDraw,
+    TargetChanged,
+    RepeatedClear,
+}
+
+/// Monotonic diagnostic counters maintained by [`PassTracker`] (§8.1).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PassEndCounters {
+    pub sample_after_write_color: u64,
+    pub sample_after_write_depth: u64,
+    pub write_after_sample: u64,
+    pub clear_after_draw: u64,
+    pub target_changed: u64,
+    pub repeated_clear: u64,
+    pub self_feedback_preserved: u64,
+    pub load_only_preserved: u64,
+}
+
+/// Pure pass-boundary decision returned by [`PassTracker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PassHazardDecision {
+    pub end_pass: bool,
+    pub reason: Option<PassEndReason>,
+}
+
+type Att = AttachmentUse;
+use PassEndReason as R;
+
+const fn decision(end_pass: bool, reason: Option<R>) -> PassHazardDecision {
+    PassHazardDecision { end_pass, reason }
+}
+
+/// Two-way render-pass feedback and hazard classifier (§8.1).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PassTracker {
+    pass_open: bool,
+    active: BTreeSet<ImageHandle>,
+    written_color: BTreeSet<ImageHandle>,
+    written_depth: BTreeSet<ImageHandle>,
+    sampled: BTreeSet<ImageHandle>,
+    draws_in_pass: u32,
+    counters: PassEndCounters,
+}
+
+impl PassTracker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub const fn is_pass_open(&self) -> bool {
+        self.pass_open
+    }
+
+    #[must_use]
+    pub const fn draws_in_pass(&self) -> u32 {
+        self.draws_in_pass
+    }
+
+    #[must_use]
+    pub const fn counters(&self) -> PassEndCounters {
+        self.counters
+    }
+
+    /// Evaluates a render-target clear against the active pass and registers the cleared targets.
+    pub fn evaluate_clear(&mut self, cleared: &[AttachmentUse]) -> PassHazardDecision {
+        let d = match (self.pass_open, self.draws_in_pass > 0) {
+            (true, true) => self.end_with(R::ClearAfterDraw),
+            (true, false) => self.end_with(R::RepeatedClear),
+            (false, _) => decision(false, None),
+        };
+        self.pass_open = true;
+        self.record_writes(cleared);
+        d
+    }
+
+    /// Evaluates a draw against prior pass hazards, updates counters, and records its uses.
+    pub fn evaluate_draw(
+        &mut self,
+        bound: &[AttachmentUse],
+        sampled: &[AttachmentUse],
+        actually_written: &[AttachmentUse],
+    ) -> PassHazardDecision {
+        let w = actually_written;
+        let d = if let Some(reason) = self.draw_hazard(bound, sampled, w) {
+            self.end_with(reason)
+        } else {
+            let has = |xs: &[Att], id| xs.iter().any(|u| u.image == id);
+            let c = &mut self.counters;
+            if sampled.iter().any(|u| has(w, u.image)) {
+                c.self_feedback_preserved = c.self_feedback_preserved.saturating_add(1);
+            }
+            if sampled
+                .iter()
+                .any(|u| has(bound, u.image) && !has(w, u.image))
+            {
+                c.load_only_preserved = c.load_only_preserved.saturating_add(1);
+            }
+            decision(false, None)
+        };
+        self.pass_open = true;
+        self.active.extend(bound.iter().map(|a| a.image));
+        self.record_writes(w);
+        self.sampled.extend(sampled.iter().map(|a| a.image));
+        self.draws_in_pass = self.draws_in_pass.saturating_add(1);
+        d
+    }
+
+    /// Explicitly closes the open render pass while retaining monotonic counters.
+    pub fn end_pass_explicit(&mut self) {
+        self.pass_open = false;
+        self.active.clear();
+        self.written_color.clear();
+        self.written_depth.clear();
+        self.sampled.clear();
+        self.draws_in_pass = 0;
+    }
+
+    fn draw_hazard(&self, b: &[Att], s: &[Att], w: &[Att]) -> Option<R> {
+        if !self.pass_open {
+            return None;
+        }
+        if b.iter().any(|a| !self.active.contains(&a.image)) {
+            return Some(R::TargetChanged);
+        }
+        for u in s {
+            if self.written_color.contains(&u.image) {
+                return Some(R::SampleAfterWriteColor);
+            }
+            if self.written_depth.contains(&u.image) {
+                return Some(R::SampleAfterWriteDepth);
+            }
+        }
+        w.iter()
+            .any(|u| self.sampled.contains(&u.image))
+            .then_some(R::WriteAfterSample)
+    }
+
+    fn record_writes(&mut self, written: &[Att]) {
+        for att in written {
+            self.active.insert(att.image);
+            match att.kind {
+                AttachmentKind::Color => self.written_color.insert(att.image),
+                AttachmentKind::Depth => self.written_depth.insert(att.image),
+            };
+        }
+    }
+
+    fn end_with(&mut self, reason: R) -> PassHazardDecision {
+        let c = &mut self.counters;
+        let slot = match reason {
+            R::SampleAfterWriteColor => &mut c.sample_after_write_color,
+            R::SampleAfterWriteDepth => &mut c.sample_after_write_depth,
+            R::WriteAfterSample => &mut c.write_after_sample,
+            R::ClearAfterDraw => &mut c.clear_after_draw,
+            R::TargetChanged => &mut c.target_changed,
+            R::RepeatedClear => &mut c.repeated_clear,
+        };
+        *slot = slot.saturating_add(1);
+        self.end_pass_explicit();
+        decision(true, Some(reason))
+    }
+}
+
 /// Typed errors shared across `pipeline`, `synthetic`, and `replay` stages of `viberden-gpu-core`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PipelineError {
@@ -302,8 +487,9 @@ mod tests {
     };
 
     use super::{
-        BufferUsage, ColorSpace, DepthConvention, GpuOp, GpuOpKind, GpuVAddrRange, LateOperand,
-        MAX_TARGET_DIMENSION, PipelineError, PipelineKind, PresentPacket, PresentPhase,
+        AttachmentKind, AttachmentUse, BufferUsage, ColorSpace, DepthConvention, GpuOp, GpuOpKind,
+        GpuVAddrRange, LateOperand, MAX_TARGET_DIMENSION, PassEndCounters, PassEndReason,
+        PassHazardDecision, PassTracker, PipelineError, PipelineKind, PresentPacket, PresentPhase,
         QUAD_VERTEX_STRIDE_BYTES, QuadVertex, RenderPacket, TemporalCameraParams,
         TemporalUpscaleInputs,
     };
@@ -343,6 +529,12 @@ mod tests {
         assert_send_sync::<PresentPacket>();
         assert_send_sync::<PresentPhase>();
         assert_send_sync::<RenderPacket>();
+        assert_send_sync::<AttachmentKind>();
+        assert_send_sync::<AttachmentUse>();
+        assert_send_sync::<PassEndReason>();
+        assert_send_sync::<PassEndCounters>();
+        assert_send_sync::<PassHazardDecision>();
+        assert_send_sync::<PassTracker>();
         assert_send_sync::<PipelineError>();
 
         assert_eq!(QUAD_VERTEX_STRIDE_BYTES, 24);
@@ -605,5 +797,214 @@ mod tests {
                 _ => assert!(err.source().is_none()),
             }
         }
+    }
+
+    fn color(index: u32) -> AttachmentUse {
+        AttachmentUse {
+            image: img(index),
+            kind: AttachmentKind::Color,
+        }
+    }
+
+    fn depth(index: u32) -> AttachmentUse {
+        AttachmentUse {
+            image: img(index),
+            kind: AttachmentKind::Depth,
+        }
+    }
+
+    #[test]
+    fn pass_tracker_breaks_inter_draw_raw_and_war_even_with_self_feedback() {
+        let a = color(0);
+        let mut tracker = PassTracker::new();
+        assert_eq!(tracker, PassTracker::default());
+        assert!(!tracker.is_pass_open());
+        assert_eq!(tracker.draws_in_pass(), 0);
+
+        let d1 = tracker.evaluate_draw(&[a], &[], &[a]);
+        assert_eq!(
+            d1,
+            PassHazardDecision {
+                end_pass: false,
+                reason: None,
+            }
+        );
+        assert!(tracker.is_pass_open());
+        assert_eq!(tracker.draws_in_pass(), 1);
+
+        let d2 = tracker.evaluate_draw(&[a], &[a], &[a]);
+        assert_eq!(
+            d2,
+            PassHazardDecision {
+                end_pass: true,
+                reason: Some(PassEndReason::SampleAfterWriteColor),
+            }
+        );
+        assert_eq!(tracker.draws_in_pass(), 1);
+        assert_eq!(tracker.counters().sample_after_write_color, 1);
+        assert_eq!(tracker.counters().self_feedback_preserved, 0);
+
+        let d = depth(1);
+        let mut depth_tracker = PassTracker::new();
+        assert!(!depth_tracker.evaluate_draw(&[d], &[], &[d]).end_pass);
+        assert_eq!(
+            depth_tracker.evaluate_draw(&[d], &[d], &[d]),
+            PassHazardDecision {
+                end_pass: true,
+                reason: Some(PassEndReason::SampleAfterWriteDepth),
+            }
+        );
+        assert_eq!(depth_tracker.counters().sample_after_write_depth, 1);
+        assert_eq!(depth_tracker.counters().self_feedback_preserved, 0);
+
+        let mut war_tracker = PassTracker::new();
+        assert!(!war_tracker.evaluate_draw(&[a], &[a], &[]).end_pass);
+        assert_eq!(war_tracker.counters().load_only_preserved, 1);
+        assert_eq!(
+            war_tracker.evaluate_draw(&[a], &[a], &[a]),
+            PassHazardDecision {
+                end_pass: true,
+                reason: Some(PassEndReason::WriteAfterSample),
+            }
+        );
+        assert_eq!(war_tracker.counters().write_after_sample, 1);
+        assert_eq!(war_tracker.counters().self_feedback_preserved, 0);
+        assert_eq!(war_tracker.counters().load_only_preserved, 1);
+    }
+
+    #[test]
+    fn pass_tracker_handles_clear_hazards_target_change_and_explicit_end() {
+        let a = color(0);
+        let b = color(1);
+        let d = depth(2);
+
+        let mut tracker = PassTracker::new();
+        assert!(!tracker.evaluate_clear(&[a]).end_pass);
+        assert!(tracker.is_pass_open());
+        assert_eq!(tracker.draws_in_pass(), 0);
+        assert_eq!(
+            tracker.evaluate_draw(&[a], &[a], &[]),
+            PassHazardDecision {
+                end_pass: true,
+                reason: Some(PassEndReason::SampleAfterWriteColor),
+            }
+        );
+        assert_eq!(tracker.counters().sample_after_write_color, 1);
+        assert_eq!(tracker.counters().load_only_preserved, 0);
+
+        assert_eq!(
+            tracker.evaluate_clear(&[d]),
+            PassHazardDecision {
+                end_pass: true,
+                reason: Some(PassEndReason::ClearAfterDraw),
+            }
+        );
+        assert_eq!(tracker.draws_in_pass(), 0);
+        assert_eq!(tracker.counters().clear_after_draw, 1);
+
+        assert_eq!(
+            tracker.evaluate_clear(&[d]),
+            PassHazardDecision {
+                end_pass: true,
+                reason: Some(PassEndReason::RepeatedClear),
+            }
+        );
+        assert_eq!(tracker.counters().repeated_clear, 1);
+        assert_eq!(
+            tracker.evaluate_draw(&[d], &[d], &[]),
+            PassHazardDecision {
+                end_pass: true,
+                reason: Some(PassEndReason::SampleAfterWriteDepth),
+            }
+        );
+        assert_eq!(tracker.counters().sample_after_write_depth, 1);
+
+        let mut switch = PassTracker::new();
+        assert!(!switch.evaluate_draw(&[a], &[], &[a]).end_pass);
+        assert_eq!(
+            switch.evaluate_draw(&[b], &[], &[b]),
+            PassHazardDecision {
+                end_pass: true,
+                reason: Some(PassEndReason::TargetChanged),
+            }
+        );
+        assert_eq!(switch.counters().target_changed, 1);
+        assert_eq!(switch.draws_in_pass(), 1);
+        assert!(!switch.evaluate_draw(&[b], &[a], &[b]).end_pass);
+        assert_eq!(switch.draws_in_pass(), 2);
+
+        let before = switch.counters();
+        switch.end_pass_explicit();
+        assert!(!switch.is_pass_open());
+        assert_eq!(switch.draws_in_pass(), 0);
+        assert_eq!(switch.counters(), before);
+        assert!(!switch.evaluate_draw(&[d], &[d], &[]).end_pass);
+        switch.end_pass_explicit();
+        assert!(!switch.evaluate_draw(&[d], &[], &[d]).end_pass);
+        assert_eq!(switch.counters().write_after_sample, 0);
+    }
+
+    #[test]
+    fn pass_tracker_preserves_load_only_and_conflict_free_self_feedback() {
+        let c0 = color(0);
+        let c1 = color(1);
+        let d0 = depth(2);
+        let unbound = color(3);
+
+        let mut tracker = PassTracker::new();
+        assert!(
+            !tracker
+                .evaluate_draw(&[c0, d0, c1], &[d0, c1], &[c0])
+                .end_pass
+        );
+        assert_eq!(tracker.counters().load_only_preserved, 1);
+        assert_eq!(tracker.counters().self_feedback_preserved, 0);
+        assert!(!tracker.evaluate_draw(&[c0, d0], &[d0], &[c0]).end_pass);
+        assert_eq!(tracker.counters().load_only_preserved, 2);
+        assert!(!tracker.evaluate_draw(&[c0], &[unbound], &[c0]).end_pass);
+        assert_eq!(tracker.counters().load_only_preserved, 2);
+
+        let mut mixed = PassTracker::new();
+        assert!(!mixed.evaluate_draw(&[d0, c0], &[], &[c0]).end_pass);
+        assert_eq!(
+            mixed.evaluate_draw(&[d0, c0], &[d0, c0], &[]),
+            PassHazardDecision {
+                end_pass: true,
+                reason: Some(PassEndReason::SampleAfterWriteColor),
+            }
+        );
+        assert_eq!(mixed.counters().sample_after_write_color, 1);
+        assert_eq!(mixed.counters().load_only_preserved, 0);
+
+        let mut feedback = PassTracker::new();
+        assert!(
+            !feedback
+                .evaluate_draw(&[c0, c1], &[c0, c1], &[c0, c1])
+                .end_pass
+        );
+        assert_eq!(feedback.counters().self_feedback_preserved, 1);
+        assert_eq!(feedback.counters().load_only_preserved, 0);
+        feedback.end_pass_explicit();
+        assert!(!feedback.evaluate_draw(&[c0], &[c0], &[c0]).end_pass);
+        assert_eq!(feedback.counters().self_feedback_preserved, 2);
+
+        let mut delayed = PassTracker::new();
+        assert!(!delayed.evaluate_draw(&[c0, c1], &[], &[c1]).end_pass);
+        assert!(!delayed.evaluate_draw(&[c0, c1], &[c0], &[c0]).end_pass);
+        assert_eq!(delayed.counters().self_feedback_preserved, 1);
+        assert_eq!(delayed.counters().load_only_preserved, 0);
+        assert_eq!(
+            delayed.evaluate_draw(&[c0, c1], &[c0], &[c0]),
+            PassHazardDecision {
+                end_pass: true,
+                reason: Some(PassEndReason::SampleAfterWriteColor),
+            }
+        );
+        assert_eq!(delayed.counters().self_feedback_preserved, 1);
+
+        let mut implicit_active = PassTracker::new();
+        assert!(!implicit_active.evaluate_draw(&[], &[], &[c0]).end_pass);
+        assert!(!implicit_active.evaluate_draw(&[c0], &[], &[c0]).end_pass);
+        assert_eq!(implicit_active.counters().target_changed, 0);
     }
 }

@@ -6,8 +6,9 @@ pub mod pipeline;
 pub mod vrtrace;
 
 pub use pipeline::{
-    BufferUsage, ColorSpace, DepthConvention, GpuOp, GpuOpKind, GpuVAddrRange, LateOperand,
-    MAX_TARGET_DIMENSION, PipelineError, PipelineKind, PresentPacket, PresentPhase,
+    AttachmentKind, AttachmentUse, BufferUsage, ColorSpace, DepthConvention, GpuOp, GpuOpKind,
+    GpuVAddrRange, LateOperand, MAX_TARGET_DIMENSION, PassEndCounters, PassEndReason,
+    PassHazardDecision, PassTracker, PipelineError, PipelineKind, PresentPacket, PresentPhase,
     QUAD_VERTEX_STRIDE_BYTES, QuadVertex, RenderPacket, TemporalCameraParams,
     TemporalUpscaleInputs,
 };

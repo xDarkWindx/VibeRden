@@ -54,6 +54,8 @@ pub enum PolicyOrigin {
     TitleProfile,
     /// `VIBERDEN_POLICY` environment variable or CLI override.
     EnvOrCli,
+    /// Explicit runtime quiescent control command (UI / control plane).
+    RuntimeControl,
     /// Automatic downgrade to the safe `Exact` mode due to unmet requirements or host limits.
     SafeDowngrade,
 }
@@ -66,6 +68,7 @@ impl PolicyOrigin {
             Self::Default => "default",
             Self::TitleProfile => "profile",
             Self::EnvOrCli => "env",
+            Self::RuntimeControl => "control",
             Self::SafeDowngrade => "safe_downgrade",
         }
     }
@@ -693,6 +696,7 @@ mod tests {
         assert_eq!(PolicyOrigin::Default.to_string(), "default");
         assert_eq!(PolicyOrigin::TitleProfile.to_string(), "profile");
         assert_eq!(PolicyOrigin::EnvOrCli.to_string(), "env");
+        assert_eq!(PolicyOrigin::RuntimeControl.to_string(), "control");
         assert_eq!(PolicyOrigin::SafeDowngrade.to_string(), "safe_downgrade");
 
         assert_eq!(ProblemSeverity::Warning.to_string(), "warning");

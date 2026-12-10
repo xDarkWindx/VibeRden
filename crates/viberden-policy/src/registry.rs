@@ -713,7 +713,7 @@ impl PolicySet {
 
     /// Updates a `Quiescent`-boundary policy at runtime (e.g. pause/frame boundary).
     ///
-    /// Rejects non-`Quiescent` policies, invalid mode names, and direct `SafeDowngrade` origins.
+    /// Rejects non-`Quiescent` policies, invalid mode names, and `Default` or `SafeDowngrade` origins.
     pub fn set_quiescent(
         &mut self,
         id: PolicyId,
@@ -731,12 +731,24 @@ impl PolicySet {
                 ),
             });
         }
-        if origin == PolicyOrigin::SafeDowngrade {
-            return Err(PolicyProblem {
-                severity: ProblemSeverity::Error,
-                policy: String::from(spec.name),
-                message: String::from("use downgrade_to_exact() for SafeDowngrade transitions"),
-            });
+        match origin {
+            PolicyOrigin::Default => {
+                return Err(PolicyProblem {
+                    severity: ProblemSeverity::Error,
+                    policy: String::from(spec.name),
+                    message: String::from(
+                        "set_quiescent cannot stamp Default origin; use EnvOrCli, TitleProfile, or RuntimeControl",
+                    ),
+                });
+            }
+            PolicyOrigin::SafeDowngrade => {
+                return Err(PolicyProblem {
+                    severity: ProblemSeverity::Error,
+                    policy: String::from(spec.name),
+                    message: String::from("use downgrade_to_exact() for SafeDowngrade transitions"),
+                });
+            }
+            PolicyOrigin::TitleProfile | PolicyOrigin::EnvOrCli | PolicyOrigin::RuntimeControl => {}
         }
         let Some(mode) = spec.find_mode(mode_name) else {
             return Err(PolicyProblem {
@@ -1516,11 +1528,16 @@ mod tests {
             vec![String::from("frame_gen=optical_flow")]
         );
 
-        // Non-quiescent policy, SafeDowngrade origin, and unknown mode are rejected.
+        // Non-quiescent policy, Default/SafeDowngrade origins, and unknown mode are rejected without mutation.
         assert!(
             set.set_quiescent(PolicyId::MemoryLayout, "12gb", PolicyOrigin::EnvOrCli)
                 .is_err()
         );
+        assert!(
+            set.set_quiescent(PolicyId::FrameGen, "dlss_g", PolicyOrigin::Default)
+                .is_err()
+        );
+        assert_eq!(set.mode_name(PolicyId::FrameGen), "optical_flow");
         assert!(
             set.set_quiescent(PolicyId::FrameGen, "off", PolicyOrigin::SafeDowngrade)
                 .is_err()
@@ -1528,6 +1545,18 @@ mod tests {
         assert!(
             set.set_quiescent(PolicyId::FrameGen, "invalid_mode", PolicyOrigin::EnvOrCli)
                 .is_err()
+        );
+
+        assert_eq!(
+            set.set_quiescent(PolicyId::FrameGen, "dlss_g", PolicyOrigin::RuntimeControl)
+                .unwrap(),
+            Vec::new()
+        );
+        assert_eq!(set.mode_name(PolicyId::FrameGen), "dlss_g");
+        assert_eq!(set.origin(PolicyId::FrameGen), PolicyOrigin::RuntimeControl);
+        assert!(
+            set.format_effective_log()
+                .contains("frame_gen=dlss_g(control)")
         );
 
         // Runtime safe downgrade moves relaxed -> exact once and is idempotent on repeat.

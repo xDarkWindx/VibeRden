@@ -380,6 +380,12 @@ impl Session {
         &mut self.health
     }
 
+    /// Returns `true` iff no fatal guest faults or `verify` mismatches occurred.
+    #[must_use]
+    pub const fn is_healthy(&self) -> bool {
+        self.health.is_healthy(&self.verify_stats)
+    }
+
     /// Most recent fatal or notable error recorded on this session (§11.1).
     #[must_use]
     pub fn last_error(&self) -> Option<&str> {
@@ -537,6 +543,7 @@ impl Session {
             self.build_info,
             &self.policies,
             &self.health,
+            &self.verify_stats,
             &self.intrusive_tools,
         );
         let benchmark_valid = reasons.is_empty();
@@ -606,8 +613,8 @@ impl Session {
             self.id,
             self.presented_frames,
             timings.total_ns(),
-            self.health.svc_breaks,
-            self.health.verify_mismatches,
+            self.health.svc_breaks(),
+            self.verify_stats.mismatches(),
         )
     }
 }
@@ -718,7 +725,9 @@ mod tests {
         assert_eq!(s1.guest_app_core_count(), 6);
 
         // Mutate s1 counters and verify startup header block includes all §10.2 fields.
-        s1.health_mut().svc_breaks = 2;
+        s1.health_mut().record_svc_break();
+        s1.health_mut().record_svc_break();
+        assert_eq!(s1.health().svc_breaks(), 2);
         s1.verify_stats_mut().record_compared_match();
         let _ = s1.log_budgets_mut().unmapped_access.record();
         assert_eq!(s1.verify_stats().compared(), 1);
@@ -761,7 +770,7 @@ mod tests {
         assert!(!s2.has_user_profile());
         assert_eq!(s2.effective_memory_layout_gib(), 4);
         assert_eq!(s2.guest_app_core_count(), 4);
-        assert_eq!(s2.health().svc_breaks, 0);
+        assert_eq!(s2.health().svc_breaks(), 0);
         assert_eq!(s2.verify_stats().compared(), 0);
         assert_eq!(s2.log_budgets().unmapped_access.total(), 0);
         assert_eq!(s2.lifecycle().state(), SessionState::Idle);
@@ -1040,6 +1049,17 @@ mod tests {
             vec![String::from("policy:frame_gen=optical_flow")]
         );
 
+        assert!(session.is_healthy());
+        session.verify_stats_mut().record_mismatch();
+        assert!(!session.is_healthy());
+        let snap2 = session.publish_telemetry(FrameTelemetryInput::default());
+        assert_eq!(snap2.verify_stats.mismatches(), 1);
+        assert!(
+            snap2
+                .benchmark_invalidation_reasons
+                .contains(&String::from("health:verify_mismatches=1"))
+        );
+
         let timings = session
             .lifecycle()
             .shutdown_with_clock(
@@ -1053,6 +1073,6 @@ mod tests {
         let end_line = session.format_shutdown_log_line(&timings);
         assert!(end_line.contains("[Session] state=Stopped exit=quit_requested"));
         assert!(end_line.contains("id=session-1 presented_frames=1 shutdown_ns=0"));
-        assert!(end_line.contains("svc_breaks=0 verify_mismatches=0"));
+        assert!(end_line.contains("svc_breaks=0 verify_mismatches=1"));
     }
 }

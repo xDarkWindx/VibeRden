@@ -14,21 +14,62 @@ use viberden_types::{FrameId, PublishSeq};
 use crate::lifecycle::{SessionExitMarker, SessionState};
 
 /// Always-on monotonic guest health counters (`docs/architecture.md` §10.2).
+///
+/// Verification mismatches live exclusively in [`VerifyStats`] so health, logs, telemetry, and
+/// benchmark validity can never read stale duplicate counters.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GuestHealth {
-    /// Guest `svcBreak` occurrences (fatal for benchmark and automation validity).
-    pub svc_breaks: u64,
-    /// Guest unmapped memory faults observed (tracked, non-fatal by itself).
-    pub unmapped_faults: u64,
-    /// Out-of-memory allocation failures in guest/host session memory (fatal).
-    pub oom_alloc_failures: u64,
-    /// Host GPU device errors such as `VK_ERROR_DEVICE_LOST` (fatal).
-    pub gpu_device_errors: u64,
-    /// Differential `verify` mismatches detected against the `exact` oracle.
-    pub verify_mismatches: u64,
+    svc_breaks: u64,
+    unmapped_faults: u64,
+    oom_alloc_failures: u64,
+    gpu_device_errors: u64,
 }
 
 impl GuestHealth {
+    /// Guest `svcBreak` occurrences (fatal for benchmark and automation validity).
+    #[must_use]
+    pub const fn svc_breaks(&self) -> u64 {
+        self.svc_breaks
+    }
+
+    /// Guest unmapped memory faults observed (tracked, non-fatal by itself).
+    #[must_use]
+    pub const fn unmapped_faults(&self) -> u64 {
+        self.unmapped_faults
+    }
+
+    /// Out-of-memory allocation failures in guest/host session memory (fatal).
+    #[must_use]
+    pub const fn oom_alloc_failures(&self) -> u64 {
+        self.oom_alloc_failures
+    }
+
+    /// Host GPU device errors such as `VK_ERROR_DEVICE_LOST` (fatal).
+    #[must_use]
+    pub const fn gpu_device_errors(&self) -> u64 {
+        self.gpu_device_errors
+    }
+
+    /// Monotonically records one guest `svcBreak` occurrence.
+    pub const fn record_svc_break(&mut self) {
+        self.svc_breaks = self.svc_breaks.saturating_add(1);
+    }
+
+    /// Monotonically records one unmapped memory fault.
+    pub const fn record_unmapped_fault(&mut self) {
+        self.unmapped_faults = self.unmapped_faults.saturating_add(1);
+    }
+
+    /// Monotonically records one out-of-memory allocation failure.
+    pub const fn record_oom_alloc_failure(&mut self) {
+        self.oom_alloc_failures = self.oom_alloc_failures.saturating_add(1);
+    }
+
+    /// Monotonically records one host GPU device error.
+    pub const fn record_gpu_device_error(&mut self) {
+        self.gpu_device_errors = self.gpu_device_errors.saturating_add(1);
+    }
+
     /// Returns `true` when any fatal error occurred (`svc_breaks`, OOM, or GPU device error).
     #[must_use]
     pub const fn is_fatal(&self) -> bool {
@@ -37,8 +78,8 @@ impl GuestHealth {
 
     /// Returns `true` iff no fatal errors and zero `verify` mismatches were observed.
     #[must_use]
-    pub const fn is_healthy(&self) -> bool {
-        !self.is_fatal() && self.verify_mismatches == 0
+    pub const fn is_healthy(&self, verify_stats: &VerifyStats) -> bool {
+        !self.is_fatal() && verify_stats.mismatches() == 0
     }
 }
 
@@ -208,6 +249,7 @@ pub fn benchmark_invalidation_reasons(
     build: &BuildIdentity,
     policies: &PolicySet,
     health: &GuestHealth,
+    verify_stats: &VerifyStats,
     tools: &IntrusiveTools,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
@@ -217,25 +259,25 @@ pub fn benchmark_invalidation_reasons(
     for policy_reason in policies.benchmark_invalidation_reasons() {
         reasons.push(format!("policy:{policy_reason}"));
     }
-    if health.svc_breaks > 0 {
-        reasons.push(format!("health:svc_breaks={}", health.svc_breaks));
+    if health.svc_breaks() > 0 {
+        reasons.push(format!("health:svc_breaks={}", health.svc_breaks()));
     }
-    if health.oom_alloc_failures > 0 {
+    if health.oom_alloc_failures() > 0 {
         reasons.push(format!(
             "health:oom_alloc_failures={}",
-            health.oom_alloc_failures
+            health.oom_alloc_failures()
         ));
     }
-    if health.gpu_device_errors > 0 {
+    if health.gpu_device_errors() > 0 {
         reasons.push(format!(
             "health:gpu_device_errors={}",
-            health.gpu_device_errors
+            health.gpu_device_errors()
         ));
     }
-    if health.verify_mismatches > 0 {
+    if verify_stats.mismatches() > 0 {
         reasons.push(format!(
             "health:verify_mismatches={}",
-            health.verify_mismatches
+            verify_stats.mismatches()
         ));
     }
     if tools.trace_recording() {
@@ -256,9 +298,10 @@ pub fn is_benchmark_valid(
     build: &BuildIdentity,
     policies: &PolicySet,
     health: &GuestHealth,
+    verify_stats: &VerifyStats,
     tools: &IntrusiveTools,
 ) -> bool {
-    benchmark_invalidation_reasons(build, policies, health, tools).is_empty()
+    benchmark_invalidation_reasons(build, policies, health, verify_stats, tools).is_empty()
 }
 
 /// Immutable cross-thread telemetry snapshot published under [`PublishSeq`] (§5.2, §8.6.3, §10.2).
@@ -305,7 +348,7 @@ pub struct TelemetrySnapshot {
 #[cfg(test)]
 mod tests {
     use viberden_build_info::BuildIdentity;
-    use viberden_policy::PolicySet;
+    use viberden_policy::{PolicySet, VerifyStats};
 
     use super::{
         FrameLedger, GuestHealth, IntrusiveTools, benchmark_invalidation_reasons,
@@ -332,35 +375,33 @@ mod tests {
     #[test]
     fn guest_health_and_frame_ledger_compute_exact_status_and_unattributed_time() {
         let mut health = GuestHealth::default();
+        let mut verify = VerifyStats::new();
         assert!(!health.is_fatal());
-        assert!(health.is_healthy());
+        assert!(health.is_healthy(&verify));
 
         // Unmapped faults are counted without marking the session fatal by themselves.
-        health.unmapped_faults = 3;
+        health.record_unmapped_fault();
+        health.record_unmapped_fault();
+        health.record_unmapped_fault();
+        assert_eq!(health.unmapped_faults(), 3);
         assert!(!health.is_fatal());
-        assert!(health.is_healthy());
+        assert!(health.is_healthy(&verify));
 
         // Verify mismatches make health unhealthy without marking fatal.
-        health.verify_mismatches = 1;
+        verify.record_mismatch();
         assert!(!health.is_fatal());
-        assert!(!health.is_healthy());
+        assert!(!health.is_healthy(&verify));
 
-        for fatal_case in [
-            GuestHealth {
-                svc_breaks: 1,
-                ..GuestHealth::default()
-            },
-            GuestHealth {
-                oom_alloc_failures: 1,
-                ..GuestHealth::default()
-            },
-            GuestHealth {
-                gpu_device_errors: 1,
-                ..GuestHealth::default()
-            },
-        ] {
+        let mut svc_case = GuestHealth::default();
+        svc_case.record_svc_break();
+        let mut oom_case = GuestHealth::default();
+        oom_case.record_oom_alloc_failure();
+        let mut gpu_case = GuestHealth::default();
+        gpu_case.record_gpu_device_error();
+        let clean_verify = VerifyStats::new();
+        for fatal_case in [svc_case, oom_case, gpu_case] {
             assert!(fatal_case.is_fatal());
-            assert!(!fatal_case.is_healthy());
+            assert!(!fatal_case.is_healthy(&clean_verify));
         }
 
         let ledger = FrameLedger {
@@ -392,6 +433,7 @@ mod tests {
     fn benchmark_validity_reports_every_invalidating_factor() {
         let exact_policies = PolicySet::default();
         let clean_health = GuestHealth::default();
+        let clean_verify = VerifyStats::new();
         let no_tools = IntrusiveTools::none();
 
         assert!(!no_tools.any_benchmark_invalidating());
@@ -400,11 +442,10 @@ mod tests {
             &CLEAN_RELEASE_BUILD,
             &exact_policies,
             &clean_health,
+            &clean_verify,
             &no_tools
         ));
 
-        // memory_inspection_enabled is declared in active_labels without invalidating benchmarks.
-        // Applying each builder twice proves idempotency (bitwise OR, never XOR).
         let mem_inspect = IntrusiveTools::none()
             .with_memory_inspection()
             .with_memory_inspection();
@@ -415,10 +456,10 @@ mod tests {
             &CLEAN_RELEASE_BUILD,
             &exact_policies,
             &clean_health,
+            &clean_verify,
             &mem_inspect
         ));
 
-        // Each intrusive tool individually invalidates benchmarks and is idempotent.
         for tool in [
             IntrusiveTools::none()
                 .with_trace_recording()
@@ -433,20 +474,20 @@ mod tests {
                 &CLEAN_RELEASE_BUILD,
                 &exact_policies,
                 &clean_health,
+                &clean_verify,
                 &tool
             ));
         }
 
-        // Combined invalidators report every individual reason deterministically.
         let bad_policies =
             PolicySet::resolve(&[], Some("frame_gen=optical_flow,telemetry_level=zone")).effective;
-        let bad_health = GuestHealth {
-            svc_breaks: 1,
-            unmapped_faults: 5,
-            oom_alloc_failures: 2,
-            gpu_device_errors: 3,
-            verify_mismatches: 4,
-        };
+        let mut bad_health = GuestHealth::default();
+        bad_health.record_svc_break();
+        (0..5).for_each(|_| bad_health.record_unmapped_fault());
+        (0..2).for_each(|_| bad_health.record_oom_alloc_failure());
+        (0..3).for_each(|_| bad_health.record_gpu_device_error());
+        let mut bad_verify = VerifyStats::new();
+        (0..4).for_each(|_| bad_verify.record_mismatch());
         let all_tools = IntrusiveTools::none()
             .with_trace_recording()
             .with_frame_dump()
@@ -462,8 +503,13 @@ mod tests {
             ]
         );
 
-        let reasons =
-            benchmark_invalidation_reasons(&DIRTY_BUILD, &bad_policies, &bad_health, &all_tools);
+        let reasons = benchmark_invalidation_reasons(
+            &DIRTY_BUILD,
+            &bad_policies,
+            &bad_health,
+            &bad_verify,
+            &all_tools,
+        );
         assert_eq!(
             reasons,
             vec![
@@ -483,6 +529,7 @@ mod tests {
             &DIRTY_BUILD,
             &bad_policies,
             &bad_health,
+            &bad_verify,
             &all_tools
         ));
     }

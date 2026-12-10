@@ -290,6 +290,8 @@ pub struct ControlStatus {
     pub last_error: Option<String>,
     /// Always-on guest health counters.
     pub health: GuestHealth,
+    /// Differential `verify` mismatches reported by [`VerifyStats`].
+    pub verify_mismatches: u64,
 }
 
 impl ControlStatus {
@@ -316,6 +318,7 @@ impl ControlStatus {
             rejected_unique_shaders: snapshot.rejected_unique_shaders,
             last_error: snapshot.last_error.clone(),
             health: snapshot.health,
+            verify_mismatches: snapshot.verify_stats.mismatches(),
         }
     }
 }
@@ -975,6 +978,13 @@ mod tests {
         assert_eq!(status.audio_underruns, 2);
         assert_eq!(status.rejected_unique_shaders, 3);
         assert_eq!(status.last_error.as_deref(), Some("shader decode failed"));
+        assert_eq!(status.verify_mismatches, 0);
+
+        session.verify_stats_mut().record_mismatch();
+        let snap2 = session.publish_telemetry(FrameTelemetryInput::default());
+        let status2 = ControlStatus::from_session(&session, &snap2);
+        assert_eq!(status2.verify_mismatches, 1);
+        assert!(!status2.benchmark_valid);
 
         let resp = ControlResponse::Status(Box::new(status));
         assert!(matches!(resp, ControlResponse::Status(_)));

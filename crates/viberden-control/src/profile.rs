@@ -67,6 +67,7 @@ impl TitleProfile {
     /// empty keys/values, invalid escapes/tokens, duplicate headers, or missing `title_id` all
     /// return [`ProfileParseError`].
     pub fn parse(text: &str) -> Result<Self, ProfileParseError> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut section = ProfileSection::Header;
         let mut title_id: Option<TitleId> = None;
         let mut title_name: Option<String> = None;
@@ -526,5 +527,17 @@ present_filter = lanczos # spatial filter
             TitleProfile::parse("title_id = 0400A3A01EE4C000\ntitle_name = \"abc\\").unwrap_err();
         assert_eq!(bad_esc.line, 2);
         assert!(bad_esc.message.contains("unterminated escape"));
+    }
+
+    #[test]
+    fn parse_accepts_utf8_bom_prefixed_profile() {
+        let input = "\u{feff}title_id = 0400A3A01EE4C000\r\ntitle_name = \"Pokopia\"\r\n[policies]\r\nmemory_layout = 12gb\r\n";
+        let parsed = TitleProfile::parse(input).unwrap();
+        assert_eq!(parsed.title_id, TitleId::new(0x0400_A3A0_1EE4_C000));
+        assert_eq!(parsed.title_name.as_deref(), Some("Pokopia"));
+        assert_eq!(
+            parsed.policies,
+            vec![(String::from("memory_layout"), String::from("12gb"))]
+        );
     }
 }

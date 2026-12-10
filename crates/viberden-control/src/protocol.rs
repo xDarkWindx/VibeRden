@@ -75,6 +75,8 @@ pub enum ControlError {
         /// Configured client limit.
         limit: usize,
     },
+    /// Attempted to unregister a control client when none are active.
+    NoActiveClient,
     /// Pending request queue reached `ControlLimits::max_pending_requests`.
     QueueFull {
         /// Configured queue limit.
@@ -130,6 +132,9 @@ impl fmt::Display for ControlError {
             ),
             Self::TooManyClients { limit } => {
                 write!(f, "control client limit ({limit}) reached")
+            }
+            Self::NoActiveClient => {
+                f.write_str("cannot unregister control client: no active client")
             }
             Self::QueueFull { limit } => {
                 write!(f, "control request queue full (limit {limit})")
@@ -492,13 +497,18 @@ impl ControlQueue {
                 limit: self.limits.max_clients,
             });
         }
-        self.active_clients += 1;
+        self.active_clients = self.active_clients.saturating_add(1);
         Ok(())
     }
 
-    /// Releases one client slot (saturating at 0).
-    pub const fn unregister_client(&mut self) {
+    /// Releases one active client slot, returning [`ControlError::NoActiveClient`] if unbalanced.
+    pub fn unregister_client(&mut self) -> Result<(), ControlError> {
+        if self.active_clients == 0 {
+            self.rejected_count = self.rejected_count.saturating_add(1);
+            return Err(ControlError::NoActiveClient);
+        }
         self.active_clients = self.active_clients.saturating_sub(1);
+        Ok(())
     }
 
     /// Validates an incoming wire line length before parsing JSON/text (§11.1).
@@ -758,7 +768,7 @@ mod tests {
             Err(ControlError::TooManyClients { limit: 2 })
         );
         assert_eq!(queue.active_clients(), 2);
-        queue.unregister_client();
+        assert_eq!(queue.unregister_client(), Ok(()));
         assert_eq!(queue.active_clients(), 1);
 
         // Wire line length bound (exact limit accepted, +1 rejected).
@@ -1267,6 +1277,20 @@ mod tests {
     }
 
     #[test]
+    fn control_queue_rejects_unbalanced_unregister_client() {
+        let mut queue = ControlQueue::default();
+        assert_eq!(queue.unregister_client(), Err(ControlError::NoActiveClient));
+        assert_eq!(queue.active_clients(), 0);
+        assert_eq!(queue.rejected_count(), 1);
+
+        assert_eq!(queue.register_client(), Ok(()));
+        assert_eq!(queue.unregister_client(), Ok(()));
+        assert_eq!(queue.unregister_client(), Err(ControlError::NoActiveClient));
+        assert_eq!(queue.active_clients(), 0);
+        assert_eq!(queue.rejected_count(), 2);
+    }
+
+    #[test]
     fn control_error_display_covers_all_variants() {
         let sid_1 = viberden_session::SessionId::from_raw(1).unwrap();
         let sid_2 = viberden_session::SessionId::from_raw(2).unwrap();
@@ -1286,6 +1310,7 @@ mod tests {
                 "80000",
             ),
             (ControlError::TooManyClients { limit: 4 }, "4"),
+            (ControlError::NoActiveClient, "no active client"),
             (ControlError::QueueFull { limit: 64 }, "64"),
             (ControlError::InvalidRequest(String::from("bad")), "bad"),
             (ControlError::UnknownCommand(String::from("foo")), "foo"),

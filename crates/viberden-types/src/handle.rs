@@ -328,6 +328,7 @@ impl<D, T> SlotMap<D, T> {
             live_count: self.live_count,
             high_water_live: self.high_water_live,
             retired_slots: self.retired_slots,
+            // Relaxed is safe: monotonic diagnostic counters serialized by `&self` at sample points.
             stale_lookups: self.stale_lookups.load(AtomicOrdering::Relaxed),
             out_of_bounds_lookups: self.out_of_bounds_lookups.load(AtomicOrdering::Relaxed),
             capacity_rejections: self.capacity_rejections,
@@ -421,7 +422,7 @@ impl<D, T> SlotMap<D, T> {
             requested_gen: handle.generation(),
             current_gen,
         };
-        self.stale_lookups.fetch_add(1, AtomicOrdering::Relaxed);
+        Self::record_lookup_error_counters(&self.out_of_bounds_lookups, &self.stale_lookups, err);
         Err(err)
     }
 
@@ -485,14 +486,21 @@ impl<D, T> SlotMap<D, T> {
     }
 
     fn record_lookup_error(&self, err: HandleError) {
+        Self::record_lookup_error_counters(&self.out_of_bounds_lookups, &self.stale_lookups, err);
+    }
+
+    fn record_lookup_error_counters(
+        out_of_bounds_lookups: &AtomicU64,
+        stale_lookups: &AtomicU64,
+        err: HandleError,
+    ) {
         match err {
             HandleError::OutOfBounds { .. } => {
                 // Relaxed is safe: monotonic per-arena diagnostic counter read after operations settle.
-                self.out_of_bounds_lookups
-                    .fetch_add(1, AtomicOrdering::Relaxed);
+                out_of_bounds_lookups.fetch_add(1, AtomicOrdering::Relaxed);
             }
             HandleError::StaleGeneration { .. } | HandleError::Vacant { .. } => {
-                self.stale_lookups.fetch_add(1, AtomicOrdering::Relaxed);
+                stale_lookups.fetch_add(1, AtomicOrdering::Relaxed);
             }
         }
     }
@@ -513,13 +521,6 @@ impl<D, T> SlotMap<D, T> {
         };
         if current_gen != handle.generation {
             return Err(HandleError::StaleGeneration {
-                index: handle.index,
-                requested_gen: handle.generation(),
-                current_gen: current_gen.get(),
-            });
-        }
-        if self.entries.get(slot_idx).is_none_or(Option::is_none) {
-            return Err(HandleError::Vacant {
                 index: handle.index,
                 requested_gen: handle.generation(),
                 current_gen: current_gen.get(),
@@ -697,7 +698,7 @@ mod tests {
             }
         );
 
-        // Looking up the retired handle via get(&self) returns Vacant and counts as stale.
+        // Looking up the retired handle via get(&self), get_mut, and remove returns Vacant and counts as stale.
         let vacant_err = map.get(at_max).unwrap_err();
         assert_eq!(
             vacant_err,
@@ -708,7 +709,9 @@ mod tests {
             }
         );
         assert!(vacant_err.to_string().contains("vacant handle slot"));
-        assert_eq!(map.stats().stale_lookups, 1);
+        assert_eq!(map.get_mut(at_max), Err(vacant_err));
+        assert_eq!(map.remove(at_max), Err(vacant_err));
+        assert_eq!(map.stats().stale_lookups, 3);
     }
 
     #[test]

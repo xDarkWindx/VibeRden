@@ -111,7 +111,7 @@ define_u64_fact!(
 );
 
 define_u64_fact!(
-    /// Fact 4: monotonic guest command order position (per channel/session).
+    /// Fact 4: monotonic session-global GPU work order position across all channels/producers.
     WorkSeq
 );
 

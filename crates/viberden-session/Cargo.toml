@@ -1,0 +1,18 @@
+[package]
+name = "viberden-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+viberden-build-info = { path = "../viberden-build-info" }
+viberden-policy = { path = "../viberden-policy" }
+viberden-types = { path = "../viberden-types" }
+
+[lints]
+workspace = true
+
+[package.metadata.viberden]
+layer = "pure"

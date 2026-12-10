@@ -1,0 +1,29 @@
+#![forbid(unsafe_code)]
+
+//! Session ownership, monotonic shutdown lifecycle, guest health, frame ledger, and thread placement
+//! contracts for VibeRden (Layer 1).
+//!
+//! Enforces `PRINCIPLES.md` and `docs/architecture.md` §3, §5.3, §8.5, §8.6, §10.2, §15:
+//! - Zero mutable globals: every [`Session`], [`SessionLifecycle`], [`GuestHealth`], and
+//!   [`SessionLogBudgets`] belongs to one session and starts clean on every new title launch.
+//! - Monotonic forward-only shutdown (`Idle -> Running -> StoppingProducers -> StoppingGpu ->
+//!   DrainingBackend -> Stopped`) with explicit discard/violation counters and exit markers.
+//! - Unified benchmark-validity calculation across build cleanliness, policies, guest health,
+//!   and intrusive tools.
+
+pub mod health;
+pub mod lifecycle;
+pub mod runtime;
+
+pub use health::{
+    FrameLedger, FrameTelemetryInput, GuestHealth, IntrusiveTools, TelemetrySnapshot,
+    benchmark_invalidation_reasons, is_benchmark_valid,
+};
+pub use lifecycle::{
+    PhaseReport, SessionDiscard, SessionExitMarker, SessionId, SessionLifecycle, SessionState,
+    SessionViolation, ShutdownPhaseTimings,
+};
+pub use runtime::{
+    PresentDisposition, Runtime, Session, SessionConfig, SessionLogBudgets, ThreadPlacement,
+    ThreadPriorityClass, ThreadRole,
+};

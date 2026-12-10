@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/viberden-build-info",
     "crates/viberden-policy",
+    "crates/viberden-session",
     "crates/viberden-types",
     "xtask",
 ]

@@ -1,0 +1,982 @@
+//! Process-level [`Runtime`], session-level [`Session`], thread placement table, and surface/pause rules.
+//!
+//! Enforces `docs/architecture.md` §3, §5.1, §5.3 item 6, §6.3 (D3), §8.6.1, §10.2, and §15:
+//! - [`Runtime`] owns only process-wide build identity and locked `Process` policies — never game state.
+//! - Each [`Session`] owns its own [`SessionLifecycle`], effective [`PolicySet`], [`GuestHealth`],
+//!   [`VerifyStats`], and [`SessionLogBudgets`], starting 100% clean on every title launch.
+//! - [`ThreadRole::placement`] centralizes thread naming, priority, and `QuietPrebuild` isolation.
+
+use std::fmt;
+use std::num::NonZeroU64;
+
+use viberden_build_info::BuildIdentity;
+use viberden_policy::{LogBudget, PolicyId, PolicyOrigin, PolicyProblem, PolicySet, VerifyStats};
+use viberden_types::{FrameId, Platform, PublishSeq, TitleId};
+
+use crate::health::{
+    FrameTelemetryInput, GuestHealth, IntrusiveTools, TelemetrySnapshot,
+    benchmark_invalidation_reasons,
+};
+use crate::lifecycle::{SessionDiscard, SessionId, SessionLifecycle, SessionState};
+
+/// OS scheduling priority class requested at the single thread-spawn point (§5.3 item 6, §8.6.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ThreadPriorityClass {
+    /// Standard emulation thread priority.
+    Normal,
+    /// Elevated priority for timer/VSync cadence (`HostTiming`).
+    High,
+    /// Background `idle` priority for `QuietPrebuild` shader compilation and page-cache warming.
+    IdleBackground,
+}
+
+impl ThreadPriorityClass {
+    /// Stable lowercase token used in startup diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::High => "high",
+            Self::IdleBackground => "idle_background",
+        }
+    }
+}
+
+impl fmt::Display for ThreadPriorityClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Declarative role for every session thread spawned through the single thread entrypoint (§5.3, §8.6.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ThreadRole {
+    /// Session coordinator / control plane.
+    Control,
+    /// Guest virtual CPU core (`0..4` on Switch 1, `0..6` on Switch 2).
+    GuestCpu(u8),
+    /// Host wall clock, guest timers, and `VSync` pacer.
+    HostTiming,
+    /// Single-thread GPU reference pipeline (`exact` mode).
+    GpuReference,
+    /// Split GPU front stage (GPFIFO/Puller/Engines).
+    GpuFront,
+    /// Split GPU back stage (coherence and resource caches).
+    GpuBack,
+    /// Split GPU render stage (Vulkan command recording).
+    GpuRender,
+    /// Background shader/pipeline compiler worker (`QuietPrebuild`, §8.6.1).
+    ShaderCompileWorker(u8),
+    /// Background disk-cache page warmer (`PageCacheWarmer`, §8.6.1).
+    PageCacheWarmer,
+}
+
+/// Thread naming, priority, and core-affinity guidance returned by [`ThreadRole::placement`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ThreadPlacement {
+    /// Deterministic OS thread name.
+    pub name: String,
+    /// Requested scheduling priority class.
+    pub priority: ThreadPriorityClass,
+    /// `true` when the thread must be kept off hot guest-CPU and GPU cores (E-cores / cold CCX).
+    pub avoid_hot_cores: bool,
+    /// `true` when the thread should also request idle I/O priority (`PageCacheWarmer`).
+    pub idle_io: bool,
+}
+
+impl ThreadRole {
+    /// Returns the canonical naming, priority, and isolation policy for this thread role.
+    #[must_use]
+    pub fn placement(self) -> ThreadPlacement {
+        match self {
+            Self::Control => ThreadPlacement {
+                name: String::from("vr-control"),
+                priority: ThreadPriorityClass::Normal,
+                avoid_hot_cores: false,
+                idle_io: false,
+            },
+            Self::GuestCpu(core) => ThreadPlacement {
+                name: format!("vr-cpu-{core}"),
+                priority: ThreadPriorityClass::Normal,
+                avoid_hot_cores: false,
+                idle_io: false,
+            },
+            Self::HostTiming => ThreadPlacement {
+                name: String::from("vr-timing"),
+                priority: ThreadPriorityClass::High,
+                avoid_hot_cores: false,
+                idle_io: false,
+            },
+            Self::GpuReference => ThreadPlacement {
+                name: String::from("vr-gpu-exact"),
+                priority: ThreadPriorityClass::Normal,
+                avoid_hot_cores: false,
+                idle_io: false,
+            },
+            Self::GpuFront => ThreadPlacement {
+                name: String::from("vr-gpu-front"),
+                priority: ThreadPriorityClass::Normal,
+                avoid_hot_cores: false,
+                idle_io: false,
+            },
+            Self::GpuBack => ThreadPlacement {
+                name: String::from("vr-gpu-back"),
+                priority: ThreadPriorityClass::Normal,
+                avoid_hot_cores: false,
+                idle_io: false,
+            },
+            Self::GpuRender => ThreadPlacement {
+                name: String::from("vr-gpu-render"),
+                priority: ThreadPriorityClass::Normal,
+                avoid_hot_cores: false,
+                idle_io: false,
+            },
+            Self::ShaderCompileWorker(idx) => ThreadPlacement {
+                name: format!("vr-shader-{idx}"),
+                priority: ThreadPriorityClass::IdleBackground,
+                avoid_hot_cores: true,
+                idle_io: false,
+            },
+            Self::PageCacheWarmer => ThreadPlacement {
+                name: String::from("vr-cache-warm"),
+                priority: ThreadPriorityClass::IdleBackground,
+                avoid_hot_cores: true,
+                idle_io: true,
+            },
+        }
+    }
+}
+
+/// Outcome of submitting one guest present to [`Session::on_guest_present`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PresentDisposition {
+    /// Surface was attached and session was running; assigned the monotonic [`FrameId`].
+    Presented(FrameId),
+    /// Surface was detached; present was dropped without stalling and counted in `DetachedPresents`.
+    DroppedDetached {
+        /// `true` when the caller should emit a throttled warning line (`LogBudget`).
+        should_log: bool,
+    },
+    /// Session was not in `Running`; present was rejected and counted in `RejectedSubmissions`.
+    RejectedStopped,
+}
+
+/// Session-owned throttled log budgets (zero static globals, §10.2).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SessionLogBudgets {
+    /// Budget for repetitive guest unmapped memory accesses.
+    pub unmapped_access: LogBudget,
+    /// Budget for repetitive unknown shader opcode diagnostics.
+    pub unknown_shader_opcode: LogBudget,
+    /// Budget for guest presents dropped while the presentation surface is detached.
+    pub detached_present: LogBudget,
+    /// Budget for repetitive runtime policy warnings.
+    pub policy_warning: LogBudget,
+}
+
+/// Parameters supplied when opening a new [`Session`] from [`Runtime`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionConfig {
+    /// Guest title / program ID.
+    pub title_id: TitleId,
+    /// Human-readable title name (for logs and status).
+    pub title_name: String,
+    /// Target console platform (`Switch1` or `Switch2`), deriving default memory layout and core count.
+    pub platform: Platform,
+    /// Per-title policy overrides parsed from the user-editable title profile file.
+    pub title_profile: Vec<(String, String)>,
+    /// Whether an explicit user profile file was loaded for this title (logged in startup header).
+    pub has_user_profile: bool,
+    /// Active diagnostic / capture hooks for this session.
+    pub intrusive_tools: IntrusiveTools,
+}
+
+/// Process-level owner (`docs/architecture.md` §3). Holds zero per-game or per-session state.
+#[derive(Debug, Clone)]
+pub struct Runtime {
+    build_info: &'static BuildIdentity,
+    env_policy_raw: Option<String>,
+    process_policies: PolicySet,
+    boot_problems: Vec<PolicyProblem>,
+    sessions_opened: u64,
+}
+
+impl Runtime {
+    /// Initializes process-level state and resolves `Process`-boundary policies once at boot.
+    #[must_use]
+    pub fn new(build_info: &'static BuildIdentity, env_policy_raw: Option<String>) -> Self {
+        let resolution = PolicySet::resolve_process(env_policy_raw.as_deref());
+        Self {
+            build_info,
+            env_policy_raw,
+            process_policies: resolution.effective,
+            boot_problems: resolution.problems,
+            sessions_opened: 0,
+        }
+    }
+
+    /// Build identity baked at compile time (`viberden-build-info`).
+    #[must_use]
+    pub const fn build_info(&self) -> &'static BuildIdentity {
+        self.build_info
+    }
+
+    /// Resolved process-level policies (with `Process`-boundary keys locked for the process lifetime).
+    #[must_use]
+    pub const fn process_policies(&self) -> &PolicySet {
+        &self.process_policies
+    }
+
+    /// Mutable reference to process-level policies (for boot-time `downgrade_to_exact`, e.g. missing DLL).
+    #[must_use]
+    pub const fn process_policies_mut(&mut self) -> &mut PolicySet {
+        &mut self.process_policies
+    }
+
+    /// Problems observed while parsing/resolving boot-time `VIBERDEN_POLICY`.
+    #[must_use]
+    pub fn boot_problems(&self) -> &[PolicyProblem] {
+        &self.boot_problems
+    }
+
+    /// Total number of sessions opened in this process so far.
+    #[must_use]
+    pub const fn sessions_opened(&self) -> u64 {
+        self.sessions_opened
+    }
+
+    /// Constructs a brand-new, zero-initialized [`Session`] inheriting locked `Process` policies.
+    #[must_use]
+    pub fn open_session(&mut self, config: SessionConfig) -> Session {
+        let next_num = self.sessions_opened.saturating_add(1);
+        self.sessions_opened = next_num;
+        let id = SessionId::new(NonZeroU64::new(next_num).unwrap_or(NonZeroU64::MIN));
+
+        let resolution = self
+            .process_policies
+            .resolve_session(&config.title_profile, self.env_policy_raw.as_deref());
+
+        Session {
+            id,
+            build_info: self.build_info,
+            title_id: config.title_id,
+            title_name: config.title_name,
+            platform: config.platform,
+            has_user_profile: config.has_user_profile,
+            policies: resolution.effective,
+            policy_problems: resolution.problems,
+            lifecycle: SessionLifecycle::new(),
+            health: GuestHealth::default(),
+            last_error: None,
+            intrusive_tools: config.intrusive_tools,
+            verify_stats: VerifyStats::new(),
+            log_budgets: SessionLogBudgets::default(),
+            last_frame_id: FrameId::ZERO,
+            presented_frames: 0,
+            publish_seq: PublishSeq::ZERO,
+            surface_attached: false,
+            pause: PauseState::default(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PauseState {
+    user: bool,
+    detached_surface: bool,
+}
+
+/// Single owner of all state belonging to one emulation or replay session (`docs/architecture.md` §3).
+#[derive(Debug)]
+pub struct Session {
+    id: SessionId,
+    build_info: &'static BuildIdentity,
+    title_id: TitleId,
+    title_name: String,
+    platform: Platform,
+    has_user_profile: bool,
+    policies: PolicySet,
+    policy_problems: Vec<PolicyProblem>,
+    lifecycle: SessionLifecycle,
+    health: GuestHealth,
+    last_error: Option<String>,
+    intrusive_tools: IntrusiveTools,
+    verify_stats: VerifyStats,
+    log_budgets: SessionLogBudgets,
+    last_frame_id: FrameId,
+    presented_frames: u64,
+    publish_seq: PublishSeq,
+    surface_attached: bool,
+    pause: PauseState,
+}
+
+impl Session {
+    /// Monotonic identifier of this session within its [`Runtime`].
+    #[must_use]
+    pub const fn id(&self) -> SessionId {
+        self.id
+    }
+
+    /// Build metadata for this process.
+    #[must_use]
+    pub const fn build_info(&self) -> &'static BuildIdentity {
+        self.build_info
+    }
+
+    /// Guest title / program identifier.
+    #[must_use]
+    pub const fn title_id(&self) -> TitleId {
+        self.title_id
+    }
+
+    /// Human-readable title name.
+    #[must_use]
+    pub fn title_name(&self) -> &str {
+        &self.title_name
+    }
+
+    /// Target console platform (`Switch1` or `Switch2`).
+    #[must_use]
+    pub const fn platform(&self) -> Platform {
+        self.platform
+    }
+
+    /// `true` when a user-editable title profile file was loaded for this session.
+    #[must_use]
+    pub const fn has_user_profile(&self) -> bool {
+        self.has_user_profile
+    }
+
+    /// Effective resolved policies for this session.
+    #[must_use]
+    pub const fn policies(&self) -> &PolicySet {
+        &self.policies
+    }
+
+    /// Mutable access for runtime `downgrade_to_exact` calls.
+    #[must_use]
+    pub const fn policies_mut(&mut self) -> &mut PolicySet {
+        &mut self.policies
+    }
+
+    /// Non-silent policy resolution warnings/errors produced when opening this session.
+    #[must_use]
+    pub fn policy_problems(&self) -> &[PolicyProblem] {
+        &self.policy_problems
+    }
+
+    /// Atomic lifecycle state machine owned by this session.
+    #[must_use]
+    pub const fn lifecycle(&self) -> &SessionLifecycle {
+        &self.lifecycle
+    }
+
+    /// Guest health counters owned by this session.
+    #[must_use]
+    pub const fn health(&self) -> &GuestHealth {
+        &self.health
+    }
+
+    /// Mutable access to guest health counters.
+    #[must_use]
+    pub const fn health_mut(&mut self) -> &mut GuestHealth {
+        &mut self.health
+    }
+
+    /// Most recent fatal or notable error recorded on this session (§11.1).
+    #[must_use]
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// Records the most recent session error for `status()` and shutdown diagnostics (§11.1).
+    pub fn record_error(&mut self, message: impl Into<String>) {
+        self.last_error = Some(message.into());
+    }
+
+    /// Active intrusive/diagnostic tool flags.
+    #[must_use]
+    pub const fn intrusive_tools(&self) -> &IntrusiveTools {
+        &self.intrusive_tools
+    }
+
+    /// Session `verify` coverage statistics.
+    #[must_use]
+    pub const fn verify_stats(&self) -> &VerifyStats {
+        &self.verify_stats
+    }
+
+    /// Mutable access to session `verify` coverage statistics.
+    #[must_use]
+    pub const fn verify_stats_mut(&mut self) -> &mut VerifyStats {
+        &mut self.verify_stats
+    }
+
+    /// Session-owned log throttle budgets.
+    #[must_use]
+    pub const fn log_budgets(&self) -> &SessionLogBudgets {
+        &self.log_budgets
+    }
+
+    /// Mutable access to session-owned log throttle budgets.
+    #[must_use]
+    pub const fn log_budgets_mut(&mut self) -> &mut SessionLogBudgets {
+        &mut self.log_budgets
+    }
+
+    /// Effective guest RAM layout in GiB, derived from title platform when `memory_layout=auto` (D3, §6.3).
+    #[must_use]
+    pub fn effective_memory_layout_gib(&self) -> u8 {
+        match self.policies.mode_name(PolicyId::MemoryLayout) {
+            "4gb" => 4,
+            "6gb" => 6,
+            "8gb" => 8,
+            "12gb" => 12,
+            _ => match self.platform {
+                Platform::Switch1 => 4,
+                Platform::Switch2 => 12,
+            },
+        }
+    }
+
+    /// Virtual application CPU core count derived from title platform (`4` on Switch 1, `6` on Switch 2, §5.1).
+    #[must_use]
+    pub const fn guest_app_core_count(&self) -> u8 {
+        match self.platform {
+            Platform::Switch1 => 4,
+            Platform::Switch2 => 6,
+        }
+    }
+
+    /// Returns `true` when a presentation surface is currently attached.
+    #[must_use]
+    pub const fn is_surface_attached(&self) -> bool {
+        self.surface_attached
+    }
+
+    /// Marks the presentation surface attached and lifts any detach-induced pause without altering user pause.
+    pub const fn on_surface_attached(&mut self) {
+        self.surface_attached = true;
+        self.pause.detached_surface = false;
+    }
+
+    /// Marks the presentation surface detached and applies `PolicyId::DetachedSurface` (`pause` vs `discard`, §15).
+    pub fn on_surface_detached(&mut self) {
+        self.surface_attached = false;
+        self.sync_detached_pause_state();
+    }
+
+    /// Pauses guest execution on explicit user/control request (independent of surface detach pause).
+    pub const fn pause_by_user(&mut self) {
+        self.pause.user = true;
+    }
+
+    /// Clears user-requested pause (session remains paused if surface is detached under `detached_surface=pause`).
+    pub const fn resume_by_user(&mut self) {
+        self.pause.user = false;
+    }
+
+    /// Returns `true` iff guest execution is currently paused (for either user or detached-surface reason).
+    #[must_use]
+    pub const fn is_paused(&self) -> bool {
+        self.pause.user || self.pause.detached_surface
+    }
+
+    /// Returns `true` iff user-requested pause is active.
+    #[must_use]
+    pub const fn is_user_paused(&self) -> bool {
+        self.pause.user
+    }
+
+    /// Returns `true` iff pause was triggered by `detached_surface=pause`.
+    #[must_use]
+    pub const fn is_detached_paused(&self) -> bool {
+        self.pause.detached_surface
+    }
+
+    /// Updates a `Quiescent` policy and immediately synchronizes derived session state (such as
+    /// `detached_surface` pause behavior while detached).
+    pub fn set_quiescent_policy(
+        &mut self,
+        id: PolicyId,
+        mode_name: &str,
+        origin: PolicyOrigin,
+    ) -> Result<Vec<PolicyProblem>, PolicyProblem> {
+        let warnings = self.policies.set_quiescent(id, mode_name, origin)?;
+        if id == PolicyId::DetachedSurface && !self.surface_attached {
+            self.sync_detached_pause_state();
+        }
+        Ok(warnings)
+    }
+
+    /// Handles one guest present without ever stalling when no presentation surface is attached (§15).
+    pub fn on_guest_present(&mut self) -> PresentDisposition {
+        if self.lifecycle.state() != SessionState::Running {
+            self.lifecycle
+                .record_discard(SessionDiscard::RejectedSubmissions, 1);
+            return PresentDisposition::RejectedStopped;
+        }
+        if !self.surface_attached {
+            self.lifecycle
+                .record_discard(SessionDiscard::DetachedPresents, 1);
+            let decision = self.log_budgets.detached_present.record();
+            return PresentDisposition::DroppedDetached {
+                should_log: decision.should_log,
+            };
+        }
+        self.last_frame_id = self
+            .last_frame_id
+            .checked_next()
+            .unwrap_or(self.last_frame_id);
+        self.presented_frames = self.presented_frames.saturating_add(1);
+        PresentDisposition::Presented(self.last_frame_id)
+    }
+
+    /// Publishes an immutable [`TelemetrySnapshot`] under the next monotonic [`PublishSeq`].
+    pub fn publish_telemetry(&mut self, input: FrameTelemetryInput) -> TelemetrySnapshot {
+        self.publish_seq = self.publish_seq.checked_next().unwrap_or(self.publish_seq);
+        let reasons = benchmark_invalidation_reasons(
+            self.build_info,
+            &self.policies,
+            &self.health,
+            &self.intrusive_tools,
+        );
+        let benchmark_valid = reasons.is_empty();
+
+        TelemetrySnapshot {
+            publish_seq: self.publish_seq,
+            state: self.lifecycle.state(),
+            exit_marker: self.lifecycle.exit_marker(),
+            paused: self.is_paused(),
+            last_frame_id: self.last_frame_id,
+            presented_frames: self.presented_frames,
+            real_fps_milli: input.real_fps_milli,
+            shown_fps_milli: input.shown_fps_milli,
+            frame_time_us: input.frame_time_us,
+            draws_last_frame: input.draws_last_frame,
+            audio_underruns: input.audio_underruns,
+            rejected_unique_shaders: input.rejected_unique_shaders,
+            health: self.health,
+            last_error: self.last_error.clone(),
+            frame_ledger: input.frame_ledger,
+            verify_stats: self.verify_stats,
+            benchmark_valid,
+            benchmark_invalidation_reasons: reasons,
+        }
+    }
+
+    /// Formats the mandatory fixed startup log block required by `docs/architecture.md` §10.2.
+    #[must_use]
+    pub fn format_startup_log_block(&self) -> String {
+        let platform_str = match self.platform {
+            Platform::Switch1 => "switch1",
+            Platform::Switch2 => "switch2",
+        };
+        let tools = self.intrusive_tools.active_labels();
+        let tools_str = if tools.is_empty() {
+            String::from("none")
+        } else {
+            tools.join(",")
+        };
+        format!(
+            "{}\n[Session] id={} title_id={} title=\"{}\" platform={} mem_gib={} app_cores={} user_profile={} tools={}\n{}",
+            self.build_info.format_header_line(),
+            self.id,
+            self.title_id,
+            self.title_name,
+            platform_str,
+            self.effective_memory_layout_gib(),
+            self.guest_app_core_count(),
+            self.has_user_profile,
+            tools_str,
+            self.policies.format_effective_log()
+        )
+    }
+
+    /// Formats the end-of-session marker and summary line (`docs/architecture.md` §3, §10.2).
+    #[must_use]
+    pub fn format_shutdown_log_line(
+        &self,
+        timings: &crate::lifecycle::ShutdownPhaseTimings,
+    ) -> String {
+        format!(
+            "{} id={} presented_frames={} shutdown_ns={} svc_breaks={} verify_mismatches={}",
+            self.lifecycle.format_summary(),
+            self.id,
+            self.presented_frames,
+            timings.total_ns(),
+            self.health.svc_breaks,
+            self.health.verify_mismatches,
+        )
+    }
+
+    fn sync_detached_pause_state(&mut self) {
+        self.pause.detached_surface = self.policies.mode_name(PolicyId::DetachedSurface) == "pause";
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_build_info::BuildIdentity;
+    use viberden_policy::{PolicyId, PolicyOrigin};
+    use viberden_types::{FrameId, Platform, PublishSeq, TitleId};
+
+    use super::{PresentDisposition, Runtime, SessionConfig, ThreadPriorityClass, ThreadRole};
+    use crate::health::{FrameLedger, FrameTelemetryInput, IntrusiveTools};
+    use crate::lifecycle::{PhaseReport, SessionDiscard, SessionExitMarker, SessionState};
+
+    const CLEAN_RELEASE_BUILD: BuildIdentity = BuildIdentity {
+        git_sha: "606a26919071",
+        git_dirty: false,
+        profile: "release",
+        opt_level: "3",
+        debug_assertions: false,
+        target: "x86_64-pc-windows-msvc",
+        target_features: "avx2,fma",
+        rustc_version: "rustc 1.100.0",
+        rustflags: "",
+    };
+
+    #[test]
+    fn thread_roles_enforce_quiet_prebuild_and_priority_placement() {
+        assert_eq!(ThreadPriorityClass::Normal.to_string(), "normal");
+        assert_eq!(ThreadPriorityClass::High.to_string(), "high");
+        assert_eq!(
+            ThreadPriorityClass::IdleBackground.to_string(),
+            "idle_background"
+        );
+
+        let control = ThreadRole::Control.placement();
+        assert_eq!(control.name, "vr-control");
+        assert_eq!(control.priority, ThreadPriorityClass::Normal);
+        assert!(!control.avoid_hot_cores);
+        assert!(!control.idle_io);
+
+        let cpu = ThreadRole::GuestCpu(3).placement();
+        assert_eq!(cpu.name, "vr-cpu-3");
+        assert!(!cpu.avoid_hot_cores);
+
+        let timing = ThreadRole::HostTiming.placement();
+        assert_eq!(timing.name, "vr-timing");
+        assert_eq!(timing.priority, ThreadPriorityClass::High);
+        assert!(!timing.avoid_hot_cores);
+
+        assert_eq!(ThreadRole::GpuReference.placement().name, "vr-gpu-exact");
+        assert_eq!(ThreadRole::GpuFront.placement().name, "vr-gpu-front");
+        assert_eq!(ThreadRole::GpuBack.placement().name, "vr-gpu-back");
+        assert_eq!(ThreadRole::GpuRender.placement().name, "vr-gpu-render");
+
+        let shader = ThreadRole::ShaderCompileWorker(2).placement();
+        assert_eq!(shader.name, "vr-shader-2");
+        assert_eq!(shader.priority, ThreadPriorityClass::IdleBackground);
+        assert!(shader.avoid_hot_cores);
+        assert!(!shader.idle_io);
+
+        let warmer = ThreadRole::PageCacheWarmer.placement();
+        assert_eq!(warmer.name, "vr-cache-warm");
+        assert_eq!(warmer.priority, ThreadPriorityClass::IdleBackground);
+        assert!(warmer.avoid_hot_cores);
+        assert!(warmer.idle_io);
+    }
+
+    #[test]
+    fn runtime_opens_isolated_sessions_derives_platform_facts_and_formats_startup_log() {
+        let mut runtime = Runtime::new(
+            &CLEAN_RELEASE_BUILD,
+            Some(String::from(
+                "cpu_backend=dynarmic-base,gpu_threading=split",
+            )),
+        );
+        assert_eq!(runtime.build_info(), &CLEAN_RELEASE_BUILD);
+        assert_eq!(runtime.boot_problems(), &[]);
+        assert_eq!(
+            runtime.process_policies().mode_name(PolicyId::CpuBackend),
+            "dynarmic-base"
+        );
+        // Simulate missing DLL boot-time fallback on Process policy.
+        assert!(
+            runtime
+                .process_policies_mut()
+                .downgrade_to_exact(PolicyId::CpuBackend, "dynarmic DLL missing")
+                .is_some()
+        );
+
+        let mut s1 = runtime.open_session(SessionConfig {
+            title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+            title_name: String::from("Pokopia"),
+            platform: Platform::Switch2,
+            title_profile: vec![(String::from("present_filter"), String::from("lanczos"))],
+            has_user_profile: true,
+            intrusive_tools: IntrusiveTools::none().with_memory_inspection(),
+        });
+        assert_eq!(runtime.sessions_opened(), 1);
+        assert_eq!(s1.id().get(), 1);
+        assert_eq!(s1.build_info(), &CLEAN_RELEASE_BUILD);
+        assert_eq!(s1.title_id(), TitleId::new(0x0400_A3A0_1EE4_C000));
+        assert_eq!(s1.title_name(), "Pokopia");
+        assert_eq!(s1.platform(), Platform::Switch2);
+        assert!(s1.has_user_profile());
+        assert_eq!(s1.policy_problems(), &[]);
+        assert_eq!(s1.effective_memory_layout_gib(), 12);
+        assert_eq!(s1.guest_app_core_count(), 6);
+
+        // Mutate s1 counters and verify startup header block includes all §10.2 fields.
+        s1.health_mut().svc_breaks = 2;
+        s1.verify_stats_mut().record_compared_match();
+        let _ = s1.log_budgets_mut().unmapped_access.record();
+        assert_eq!(s1.verify_stats().compared(), 1);
+        assert_eq!(s1.log_budgets().unmapped_access.total(), 1);
+        assert!(s1.intrusive_tools().memory_inspection_enabled());
+
+        let header = s1.format_startup_log_block();
+        assert!(header.contains("VibeRden build=606a26919071"));
+        assert!(header.contains("[Session] id=session-1 title_id=0400A3A01EE4C000"));
+        assert!(header.contains("platform=switch2 mem_gib=12 app_cores=6 user_profile=true"));
+        assert!(header.contains("tools=memory_inspection"));
+        assert!(header.contains("[Policy] effective:"));
+        assert!(header.contains("cpu_backend=interp(safe_downgrade)"));
+
+        // Shut down s1 and drop it, then open s2: zero state leaks from s1 into s2.
+        assert!(s1.lifecycle().begin());
+        assert!(
+            s1.lifecycle()
+                .shutdown_with_clock(
+                    false,
+                    || 0,
+                    PhaseReport::default,
+                    PhaseReport::default,
+                    PhaseReport::default,
+                )
+                .is_some()
+        );
+        drop(s1);
+
+        let s2 = runtime.open_session(SessionConfig {
+            title_id: TitleId::new(0x0100_0000_0000_1000),
+            title_name: String::from("nxdiag"),
+            platform: Platform::Switch1,
+            title_profile: vec![],
+            has_user_profile: false,
+            intrusive_tools: IntrusiveTools::default(),
+        });
+        assert_eq!(runtime.sessions_opened(), 2);
+        assert_eq!(s2.id().get(), 2);
+        assert!(!s2.has_user_profile());
+        assert_eq!(s2.effective_memory_layout_gib(), 4);
+        assert_eq!(s2.guest_app_core_count(), 4);
+        assert_eq!(s2.health().svc_breaks, 0);
+        assert_eq!(s2.verify_stats().compared(), 0);
+        assert_eq!(s2.log_budgets().unmapped_access.total(), 0);
+        assert_eq!(s2.lifecycle().state(), SessionState::Idle);
+        assert!(s2.format_startup_log_block().contains("platform=switch1"));
+        assert!(s2.format_startup_log_block().contains("tools=none"));
+    }
+
+    #[test]
+    fn runtime_surfaces_policy_problems_and_explicit_memory_overrides() {
+        // Malformed boot env and invalid title profile surface non-empty problem slices.
+        let mut noisy_rt = Runtime::new(&CLEAN_RELEASE_BUILD, Some(String::from("bad_boot_token")));
+        assert_eq!(noisy_rt.boot_problems().len(), 1);
+        let noisy_sess = noisy_rt.open_session(SessionConfig {
+            title_id: TitleId::new(2),
+            title_name: String::from("noisy"),
+            platform: Platform::Switch2,
+            title_profile: vec![(String::from("unknown_profile_key"), String::from("on"))],
+            has_user_profile: true,
+            intrusive_tools: IntrusiveTools::default(),
+        });
+        assert_eq!(noisy_sess.policy_problems().len(), 2);
+
+        // Explicit memory_layout overrides apply cleanly on Switch2 (where auto is 12 GiB).
+        for (mode, expected_gib) in [("4gb", 4_u8), ("6gb", 6), ("8gb", 8), ("12gb", 12)] {
+            let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+            let sess = rt.open_session(SessionConfig {
+                title_id: TitleId::new(1),
+                title_name: String::from("test"),
+                platform: Platform::Switch2,
+                title_profile: vec![(String::from("memory_layout"), String::from(mode))],
+                has_user_profile: true,
+                intrusive_tools: IntrusiveTools::default(),
+            });
+            assert_eq!(sess.effective_memory_layout_gib(), expected_gib);
+        }
+    }
+
+    #[test]
+    fn surface_detach_pause_discard_and_present_disposition_work_cleanly() {
+        let mut runtime = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let mut session = runtime.open_session(SessionConfig {
+            title_id: TitleId::new(0x0400_4860_24DE_C000),
+            title_name: String::from("Ocarina"),
+            platform: Platform::Switch2,
+            title_profile: vec![],
+            has_user_profile: false,
+            intrusive_tools: IntrusiveTools::default(),
+        });
+
+        // Present before Running is rejected.
+        assert_eq!(
+            session.on_guest_present(),
+            PresentDisposition::RejectedStopped
+        );
+        assert_eq!(
+            session
+                .lifecycle()
+                .discard_count(SessionDiscard::RejectedSubmissions),
+            1
+        );
+
+        assert!(session.lifecycle().begin());
+        assert!(!session.is_surface_attached());
+        assert!(!session.is_user_paused());
+        assert!(!session.is_paused());
+
+        // Detach under default `detached_surface=pause` sets detached_paused; user pause is independent.
+        session.pause_by_user();
+        session.on_surface_detached();
+        assert!(session.is_user_paused());
+        assert!(session.is_detached_paused());
+        assert!(session.is_paused());
+
+        // Attaching surface lifts detached_paused ONLY; user_paused stays active!
+        session.on_surface_attached();
+        assert!(session.is_surface_attached());
+        assert!(!session.is_detached_paused());
+        assert!(session.is_user_paused());
+        assert!(session.is_paused());
+
+        session.resume_by_user();
+        assert!(!session.is_user_paused());
+        assert!(!session.is_paused());
+
+        // Updating `detached_surface=pause` while attached MUST NOT pause the running session.
+        assert_eq!(
+            session
+                .set_quiescent_policy(PolicyId::DetachedSurface, "pause", PolicyOrigin::EnvOrCli)
+                .unwrap(),
+            Vec::new()
+        );
+        assert!(!session.is_detached_paused());
+        assert!(!session.is_paused());
+
+        // Presenting while attached advances FrameId monotonically.
+        assert_eq!(
+            session.on_guest_present(),
+            PresentDisposition::Presented(FrameId::new(1))
+        );
+        assert_eq!(
+            session.on_guest_present(),
+            PresentDisposition::Presented(FrameId::new(2))
+        );
+
+        // Detach again, then switch quiescent policy to `discard` while detached: lifts detached_paused!
+        session.on_surface_detached();
+        assert!(session.is_detached_paused());
+        assert_eq!(
+            session
+                .set_quiescent_policy(PolicyId::DetachedSurface, "discard", PolicyOrigin::EnvOrCli)
+                .unwrap(),
+            Vec::new()
+        );
+        assert!(!session.is_detached_paused());
+        assert!(!session.is_paused());
+
+        // Presenting while detached drops with counter and LogBudget throttling (first 8 log, 9th suppresses).
+        for i in 1..=9_u64 {
+            assert_eq!(
+                session.on_guest_present(),
+                PresentDisposition::DroppedDetached { should_log: i <= 8 }
+            );
+        }
+        assert_eq!(
+            session
+                .lifecycle()
+                .discard_count(SessionDiscard::DetachedPresents),
+            9
+        );
+
+        // Switching back to `pause` re-engages detached_paused.
+        assert_eq!(
+            session
+                .set_quiescent_policy(PolicyId::DetachedSurface, "pause", PolicyOrigin::EnvOrCli)
+                .unwrap(),
+            Vec::new()
+        );
+        assert!(session.is_detached_paused());
+    }
+
+    #[test]
+    fn telemetry_snapshot_publishes_live_state_and_benchmark_validity() {
+        let mut runtime = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let mut session = runtime.open_session(SessionConfig {
+            title_id: TitleId::new(0x0400_4860_24DE_C000),
+            title_name: String::from("Ocarina"),
+            platform: Platform::Switch2,
+            title_profile: vec![],
+            has_user_profile: false,
+            intrusive_tools: IntrusiveTools::default(),
+        });
+        assert!(session.lifecycle().begin());
+        session.on_surface_attached();
+        assert_eq!(
+            session.on_guest_present(),
+            PresentDisposition::Presented(FrameId::new(1))
+        );
+        session.pause_by_user();
+        assert_eq!(session.last_error(), None);
+        session.record_error("vkQueueSubmit failed");
+        assert_eq!(session.last_error(), Some("vkQueueSubmit failed"));
+        assert!(
+            session
+                .policies_mut()
+                .set_quiescent(PolicyId::FrameGen, "optical_flow", PolicyOrigin::EnvOrCli)
+                .is_ok()
+        );
+
+        // Publish telemetry snapshot: real_fps != shown_fps and benchmark_valid == false under FrameGen.
+        let snap = session.publish_telemetry(FrameTelemetryInput {
+            real_fps_milli: 60_000,
+            shown_fps_milli: 120_000,
+            frame_time_us: 16_667,
+            draws_last_frame: 2_637,
+            audio_underruns: 0,
+            rejected_unique_shaders: 1,
+            frame_ledger: FrameLedger {
+                total_us: 16_667,
+                gpu_back_us: 10_000,
+                ..FrameLedger::default()
+            },
+        });
+        assert_eq!(snap.publish_seq, PublishSeq::new(1));
+        assert_eq!(snap.state, SessionState::Running);
+        assert_eq!(snap.exit_marker, SessionExitMarker::Absent);
+        assert!(snap.paused);
+        assert_eq!(snap.last_frame_id, FrameId::new(1));
+        assert_eq!(snap.presented_frames, 1);
+        assert_eq!(snap.real_fps_milli, 60_000);
+        assert_eq!(snap.shown_fps_milli, 120_000);
+        assert_eq!(snap.draws_last_frame, 2_637);
+        assert_eq!(snap.rejected_unique_shaders, 1);
+        assert_eq!(snap.last_error.as_deref(), Some("vkQueueSubmit failed"));
+        assert!(!snap.benchmark_valid);
+        assert_eq!(
+            snap.benchmark_invalidation_reasons,
+            vec![String::from("policy:frame_gen=optical_flow")]
+        );
+
+        let timings = session
+            .lifecycle()
+            .shutdown_with_clock(
+                true,
+                || 10,
+                PhaseReport::default,
+                PhaseReport::default,
+                PhaseReport::default,
+            )
+            .unwrap();
+        let end_line = session.format_shutdown_log_line(&timings);
+        assert!(end_line.contains("[Session] state=Stopped exit=quit_requested"));
+        assert!(end_line.contains("id=session-1 presented_frames=1 shutdown_ns=0"));
+        assert!(end_line.contains("svc_breaks=0 verify_mismatches=0"));
+    }
+}

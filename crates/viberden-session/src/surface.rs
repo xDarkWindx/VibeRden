@@ -3,6 +3,7 @@
 //! The core never assumes exclusive ownership of a host window (enabling Qt theme `gameSurface`
 //! reparenting, separate windows, headless replay, and future Android JNI surface churn).
 
+use std::error::Error;
 use std::fmt;
 
 /// Non-zero 2D surface extent in physical pixels.
@@ -144,6 +145,8 @@ pub enum SurfaceError {
     ZeroExtent,
     /// Attempted `resize` when no surface is attached.
     NotAttached,
+    /// Attempted attach or resize after session shutdown started or completed.
+    SessionNotActive,
 }
 
 impl fmt::Display for SurfaceError {
@@ -152,7 +155,40 @@ impl fmt::Display for SurfaceError {
             Self::InvalidHandle => f.write_str("native window handle contains a null identifier"),
             Self::ZeroExtent => f.write_str("surface width and height must both be non-zero"),
             Self::NotAttached => f.write_str("cannot resize surface when no surface is attached"),
+            Self::SessionNotActive => {
+                f.write_str("cannot attach or resize surface while session is stopping or stopped")
+            }
         }
+    }
+}
+
+impl Error for SurfaceError {}
+
+/// Pending two-phase presentation-surface transition prepared before backend execution (§8.6.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfacePlan {
+    actions: Vec<SurfaceAction>,
+    target: Option<PresentTargetSpec>,
+    is_reparent: bool,
+}
+
+impl SurfacePlan {
+    /// Ordered backend actions to perform for this transition.
+    #[must_use]
+    pub fn actions(&self) -> &[SurfaceAction] {
+        &self.actions
+    }
+
+    /// Resulting active [`PresentTargetSpec`] if this plan commits.
+    #[must_use]
+    pub const fn target(&self) -> Option<PresentTargetSpec> {
+        self.target
+    }
+
+    /// Returns `true` iff committing this plan replaces a previously attached surface.
+    #[must_use]
+    pub const fn is_reparent(&self) -> bool {
+        self.is_reparent
     }
 }
 
@@ -193,30 +229,25 @@ impl SurfaceController {
         self.detach_count
     }
 
-    /// Attaches or reparents the presentation surface.
-    ///
-    /// When a surface is already attached, emits `SuspendFrameGen -> DetachOldSurface -> AttachSurface`
-    /// in strict order so Streamline/FSR-FG hooks never see a dangling swapchain (§8.6.3).
-    pub fn attach(
-        &mut self,
-        target: PresentTargetSpec,
-    ) -> Result<Vec<SurfaceAction>, SurfaceError> {
+    /// Prepares an attach or reparent plan without mutating active surface state yet (§8.6.3).
+    pub fn begin_attach(&self, target: PresentTargetSpec) -> Result<SurfacePlan, SurfaceError> {
         target.validate()?;
         let mut actions = Vec::new();
-        if self.active.is_some() {
+        let is_reparent = self.active.is_some();
+        if is_reparent {
             actions.push(SurfaceAction::SuspendFrameGen);
             actions.push(SurfaceAction::DetachOldSurface);
-            self.reparent_count = self.reparent_count.saturating_add(1);
         }
         actions.push(SurfaceAction::AttachSurface(target));
-        self.active = Some(target);
-        Ok(actions)
+        Ok(SurfacePlan {
+            actions,
+            target: Some(target),
+            is_reparent,
+        })
     }
 
-    /// Resizes the active presentation surface, suspending `FrameGen` first (§8.6.3).
-    ///
-    /// Idempotent when `new_extent` equals the current extent.
-    pub fn resize(&mut self, new_extent: Extent2D) -> Result<Vec<SurfaceAction>, SurfaceError> {
+    /// Prepares a swapchain resize plan without mutating active surface state yet (§8.6.3).
+    pub fn begin_resize(&self, new_extent: Extent2D) -> Result<SurfacePlan, SurfaceError> {
         if !new_extent.is_valid() {
             return Err(SurfaceError::ZeroExtent);
         }
@@ -224,7 +255,11 @@ impl SurfaceController {
             return Err(SurfaceError::NotAttached);
         };
         if current.extent() == new_extent {
-            return Ok(Vec::new());
+            return Ok(SurfacePlan {
+                actions: Vec::new(),
+                target: Some(current),
+                is_reparent: false,
+            });
         }
         let updated = match current {
             PresentTargetSpec::WindowSurface { handle, .. } => PresentTargetSpec::WindowSurface {
@@ -235,11 +270,51 @@ impl SurfaceController {
                 PresentTargetSpec::HeadlessTarget { extent: new_extent }
             }
         };
-        self.active = Some(updated);
-        Ok(vec![
-            SurfaceAction::SuspendFrameGen,
-            SurfaceAction::RecreateSwapchain(new_extent),
-        ])
+        Ok(SurfacePlan {
+            actions: vec![
+                SurfaceAction::SuspendFrameGen,
+                SurfaceAction::RecreateSwapchain(new_extent),
+            ],
+            target: Some(updated),
+            is_reparent: false,
+        })
+    }
+
+    /// Commits a previously prepared [`SurfacePlan`] after host backend work succeeded.
+    pub fn commit_plan(&mut self, plan: &SurfacePlan) {
+        if plan.is_reparent {
+            self.reparent_count = self.reparent_count.saturating_add(1);
+        }
+        self.active = plan.target;
+    }
+
+    /// Reconciles controller state after a prepared [`SurfacePlan`] failed in the backend.
+    pub fn abort_after_failure(&mut self, detached_old_surface: bool) {
+        if detached_old_surface && self.active.take().is_some() {
+            self.detach_count = self.detach_count.saturating_add(1);
+        }
+    }
+
+    /// Attaches or reparents the presentation surface.
+    ///
+    /// When a surface is already attached, emits `SuspendFrameGen -> DetachOldSurface -> AttachSurface`
+    /// in strict order so Streamline/FSR-FG hooks never see a dangling swapchain (§8.6.3).
+    pub fn attach(
+        &mut self,
+        target: PresentTargetSpec,
+    ) -> Result<Vec<SurfaceAction>, SurfaceError> {
+        let plan = self.begin_attach(target)?;
+        self.commit_plan(&plan);
+        Ok(plan.actions)
+    }
+
+    /// Resizes the active presentation surface, suspending `FrameGen` first (§8.6.3).
+    ///
+    /// Idempotent when `new_extent` equals the current extent.
+    pub fn resize(&mut self, new_extent: Extent2D) -> Result<Vec<SurfaceAction>, SurfaceError> {
+        let plan = self.begin_resize(new_extent)?;
+        self.commit_plan(&plan);
+        Ok(plan.actions)
     }
 
     /// Detaches the active presentation surface, emitting `SuspendFrameGen -> DetachSurface` (§8.6.3).
@@ -258,7 +333,7 @@ impl SurfaceController {
 mod tests {
     use super::{
         Extent2D, NativeWindowHandle, PresentTargetSpec, SurfaceAction, SurfaceController,
-        SurfaceError,
+        SurfaceError, SurfacePlan,
     };
 
     #[test]
@@ -446,5 +521,63 @@ mod tests {
         assert_eq!(ctrl.detach_count(), 1);
         assert_eq!(ctrl.detach(), Vec::new());
         assert_eq!(ctrl.detach_count(), 1);
+    }
+
+    #[test]
+    fn two_phase_surface_plan_commits_and_aborts_cleanly() {
+        let mut ctrl = SurfaceController::new();
+        let initial = PresentTargetSpec::HeadlessTarget {
+            extent: Extent2D::new(800, 600),
+        };
+        let next = PresentTargetSpec::HeadlessTarget {
+            extent: Extent2D::new(1280, 720),
+        };
+
+        let init_plan: SurfacePlan = ctrl.begin_attach(initial).unwrap();
+        assert!(!init_plan.is_reparent());
+        assert_eq!(init_plan.target(), Some(initial));
+        assert_eq!(
+            init_plan.actions(),
+            &[SurfaceAction::AttachSurface(initial)]
+        );
+        assert_eq!(ctrl.active(), None);
+        ctrl.commit_plan(&init_plan);
+        assert_eq!(ctrl.active(), Some(initial));
+        assert_eq!(ctrl.reparent_count(), 0);
+
+        // Failed reparent before detaching old surface keeps previous active target intact.
+        let reparent_plan = ctrl.begin_attach(next).unwrap();
+        assert!(reparent_plan.is_reparent());
+        assert_eq!(reparent_plan.target(), Some(next));
+        assert_eq!(ctrl.active(), Some(initial));
+        ctrl.abort_after_failure(false);
+        assert_eq!(ctrl.active(), Some(initial));
+        assert_eq!(ctrl.detach_count(), 0);
+        assert_eq!(ctrl.reparent_count(), 0);
+
+        // Failed reparent after detaching old surface marks detached cleanly without reparent count.
+        ctrl.abort_after_failure(true);
+        assert_eq!(ctrl.active(), None);
+        assert_eq!(ctrl.detach_count(), 1);
+        assert_eq!(ctrl.reparent_count(), 0);
+
+        // Second abort when already detached does not double-count detach_count.
+        ctrl.abort_after_failure(true);
+        assert_eq!(ctrl.detach_count(), 1);
+
+        // Commit two-phase reparent and resize cleanly.
+        assert_eq!(ctrl.attach(initial).unwrap().len(), 1);
+        let commit_reparent = ctrl.begin_attach(next).unwrap();
+        ctrl.commit_plan(&commit_reparent);
+        assert_eq!(ctrl.active(), Some(next));
+        assert_eq!(ctrl.reparent_count(), 1);
+
+        let resize_plan = ctrl.begin_resize(Extent2D::new(1920, 1080)).unwrap();
+        assert!(!resize_plan.is_reparent());
+        ctrl.commit_plan(&resize_plan);
+        assert_eq!(ctrl.active().unwrap().extent(), Extent2D::new(1920, 1080));
+
+        let err: &dyn std::error::Error = &SurfaceError::SessionNotActive;
+        assert!(err.to_string().contains("stopping or stopped"));
     }
 }

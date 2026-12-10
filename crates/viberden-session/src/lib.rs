@@ -34,5 +34,6 @@ pub use source::{
     StorageRootKind, TitleSource, validate_logical_filename,
 };
 pub use surface::{
-    Extent2D, NativeWindowHandle, PresentTargetSpec, SurfaceAction, SurfaceController, SurfaceError,
+    Extent2D, NativeWindowHandle, PresentTargetSpec, SurfaceAction, SurfaceController,
+    SurfaceError, SurfacePlan,
 };

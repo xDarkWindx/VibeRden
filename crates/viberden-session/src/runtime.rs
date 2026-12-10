@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use viberden_build_info::BuildIdentity;
 use viberden_policy::{
     DetachedSurfaceMode, LogBudget, MemoryLayoutMode, PolicyId, PolicyOrigin, PolicyProblem,
-    PolicySet, VerifyStats,
+    PolicySet, ProblemSeverity, VerifyStats,
 };
 use viberden_types::{FrameId, Platform, PublishSeq, TitleId};
 
@@ -26,7 +26,9 @@ use crate::lifecycle::{
     SessionDiscard, SessionId, SessionLifecycle, SessionState, SessionViolation,
 };
 use crate::source::{HostFs, HostFsError, SessionStorageRoots, StorageRootKind};
-use crate::surface::{Extent2D, PresentTargetSpec, SurfaceAction, SurfaceController, SurfaceError};
+use crate::surface::{
+    Extent2D, PresentTargetSpec, SurfaceAction, SurfaceController, SurfaceError, SurfacePlan,
+};
 
 const MAX_UNCLEAN_DROP_LOGS: usize = 64;
 
@@ -504,11 +506,47 @@ impl Session {
         self.surface.active().is_some()
     }
 
+    /// Prepares a surface attach/reparent plan without updating [`Session::surface`] yet.
+    pub fn begin_attach_surface(
+        &self,
+        target: PresentTargetSpec,
+    ) -> Result<SurfacePlan, SurfaceError> {
+        if self.lifecycle.state().is_stopping_or_stopped() {
+            return Err(SurfaceError::SessionNotActive);
+        }
+        self.surface.begin_attach(target)
+    }
+
+    /// Prepares a surface resize plan without updating [`Session::surface`] yet.
+    pub fn begin_resize_surface(&self, new_extent: Extent2D) -> Result<SurfacePlan, SurfaceError> {
+        if self.lifecycle.state().is_stopping_or_stopped() {
+            return Err(SurfaceError::SessionNotActive);
+        }
+        self.surface.begin_resize(new_extent)
+    }
+
+    /// Commits a previously prepared [`SurfacePlan`] while the session is still active.
+    pub fn commit_surface_plan(&mut self, plan: &SurfacePlan) -> Result<(), SurfaceError> {
+        if self.lifecycle.state().is_stopping_or_stopped() {
+            return Err(SurfaceError::SessionNotActive);
+        }
+        self.surface.commit_plan(plan);
+        Ok(())
+    }
+
+    /// Reconciles surface controller state after a prepared transition fails in the backend.
+    pub fn abort_surface_plan(&mut self, detached_old_surface: bool) {
+        self.surface.abort_after_failure(detached_old_surface);
+    }
+
     /// Attaches or reparents the session's presentation surface, returning ordered backend actions.
     pub fn attach_surface(
         &mut self,
         target: PresentTargetSpec,
     ) -> Result<Vec<SurfaceAction>, SurfaceError> {
+        if self.lifecycle.state().is_stopping_or_stopped() {
+            return Err(SurfaceError::SessionNotActive);
+        }
         self.surface.attach(target)
     }
 
@@ -517,6 +555,9 @@ impl Session {
         &mut self,
         new_extent: Extent2D,
     ) -> Result<Vec<SurfaceAction>, SurfaceError> {
+        if self.lifecycle.state().is_stopping_or_stopped() {
+            return Err(SurfaceError::SessionNotActive);
+        }
         self.surface.resize(new_extent)
     }
 
@@ -593,13 +634,21 @@ impl Session {
             )
     }
 
-    /// Updates a `Quiescent` policy on this session.
+    /// Updates a `Quiescent` policy on this session while lifecycle is `Idle` or `Running`.
     pub fn set_quiescent_policy(
         &mut self,
         id: PolicyId,
         mode_name: &str,
         origin: PolicyOrigin,
     ) -> Result<Vec<PolicyProblem>, PolicyProblem> {
+        let state = self.lifecycle.state();
+        if state.is_stopping_or_stopped() {
+            return Err(PolicyProblem {
+                severity: ProblemSeverity::Error,
+                policy: String::from(id.spec().name),
+                message: format!("cannot change policy while session state is {state}"),
+            });
+        }
         self.policies.set_quiescent(id, mode_name, origin)
     }
 
@@ -1474,5 +1523,93 @@ mod tests {
             PhaseReport::default,
             PhaseReport::default,
         );
+    }
+
+    #[test]
+    fn session_gates_surface_and_quiescent_policy_after_shutdown_while_allowing_detach() {
+        let mut runtime = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let host_fs = Arc::new(MemoryHostFs::new());
+        let mut session = runtime
+            .open_session(SessionConfig {
+                title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+                title_name: String::from("SurfaceGate"),
+                platform: Platform::Switch2,
+                title_profile: vec![],
+                has_user_profile: false,
+                intrusive_tools: IntrusiveTools::none(),
+                storage_roots: SessionStorageRoots::default_virtual(),
+                host_fs: Arc::clone(&host_fs) as Arc<dyn crate::source::HostFs>,
+            })
+            .unwrap();
+
+        let target = PresentTargetSpec::HeadlessTarget {
+            extent: Extent2D::new(1280, 720),
+        };
+        let plan = session.begin_attach_surface(target).unwrap();
+        assert!(!session.is_surface_attached());
+        assert_eq!(session.commit_surface_plan(&plan), Ok(()));
+        assert!(session.is_surface_attached());
+
+        let reparent = session
+            .begin_attach_surface(PresentTargetSpec::HeadlessTarget {
+                extent: Extent2D::new(1920, 1080),
+            })
+            .unwrap();
+        session.abort_surface_plan(false);
+        assert!(session.is_surface_attached());
+        assert_eq!(session.surface().reparent_count(), 0);
+        session.abort_surface_plan(true);
+        assert!(!session.is_surface_attached());
+        assert_eq!(session.surface().detach_count(), 1);
+        assert_eq!(session.attach_surface(target).unwrap().len(), 1);
+
+        assert!(session.lifecycle().begin());
+        assert!(
+            session
+                .lifecycle()
+                .shutdown_with_clock(
+                    false,
+                    || 0,
+                    || {
+                        assert_eq!(
+                            session.begin_attach_surface(target),
+                            Err(crate::surface::SurfaceError::SessionNotActive)
+                        );
+                        assert_eq!(
+                            session.begin_resize_surface(Extent2D::new(800, 600)),
+                            Err(crate::surface::SurfaceError::SessionNotActive)
+                        );
+                        PhaseReport::default()
+                    },
+                    PhaseReport::default,
+                    PhaseReport::default,
+                )
+                .is_some()
+        );
+
+        assert_eq!(
+            session.commit_surface_plan(&reparent),
+            Err(crate::surface::SurfaceError::SessionNotActive)
+        );
+        assert_eq!(
+            session.attach_surface(target),
+            Err(crate::surface::SurfaceError::SessionNotActive)
+        );
+        assert_eq!(
+            session.resize_surface(Extent2D::new(800, 600)),
+            Err(crate::surface::SurfaceError::SessionNotActive)
+        );
+        let err = session
+            .set_quiescent_policy(PolicyId::DetachedSurface, "discard", PolicyOrigin::EnvOrCli)
+            .unwrap_err();
+        assert_eq!(err.severity, viberden_policy::ProblemSeverity::Error);
+        assert!(err.message.contains("Stopped"));
+
+        // Detach remains allowed after shutdown so swapchains can always tear down cleanly.
+        assert_eq!(
+            session.detach_surface(),
+            vec![SurfaceAction::SuspendFrameGen, SurfaceAction::DetachSurface]
+        );
+        assert!(!session.is_surface_attached());
     }
 }

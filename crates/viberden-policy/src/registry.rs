@@ -1752,6 +1752,7 @@ mod tests {
 
         let mut policies = PolicySet::default();
         for &mode in MemoryLayoutMode::ALL {
+            assert_eq!(mode.to_string(), mode.as_str());
             assert_eq!(MemoryLayoutMode::from_mode_name(mode.as_str()), Some(mode));
             let mut problems: Vec<PolicyProblem> = Vec::new();
             let mut set = PolicySet::default();
@@ -1764,6 +1765,7 @@ mod tests {
             assert_eq!(set.memory_layout_mode(), mode);
         }
         for &mode in DetachedSurfaceMode::ALL {
+            assert_eq!(mode.to_string(), mode.as_str());
             assert_eq!(
                 DetachedSurfaceMode::from_mode_name(mode.as_str()),
                 Some(mode)
@@ -1779,6 +1781,7 @@ mod tests {
             assert_eq!(policies.detached_surface_mode(), mode);
         }
         for &mode in ReadTrapMode::ALL {
+            assert_eq!(mode.to_string(), mode.as_str());
             assert_eq!(ReadTrapMode::from_mode_name(mode.as_str()), Some(mode));
             let mut problems: Vec<PolicyProblem> = Vec::new();
             let mut set = PolicySet::default();

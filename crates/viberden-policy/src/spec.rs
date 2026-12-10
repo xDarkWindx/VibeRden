@@ -1259,4 +1259,38 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn validate_registry_allows_same_boundary_relaxed_requirement() {
+        const SESSION_TARGET: PolicySpec = PolicySpec {
+            name: "session_target",
+            modes: &[PolicyModeSpec::exact("off")],
+            default_mode: "off",
+            boundary: PolicyBoundary::Session,
+            requirements: &[],
+            affects_shader_cache: false,
+            supports_verify: false,
+        };
+        const SAME_BOUNDARY_RELAXED: PolicySpec = PolicySpec {
+            name: "same_boundary_relaxed",
+            modes: &[
+                PolicyModeSpec::exact("off"),
+                PolicyModeSpec::relaxed("fast", "relaxed note", None, false),
+            ],
+            default_mode: "off",
+            boundary: PolicyBoundary::Session,
+            requirements: &[PolicyRequirement {
+                when_mode: "fast",
+                requires_policy: "session_target",
+                required_mode: "off",
+            }],
+            affects_shader_cache: false,
+            supports_verify: false,
+        };
+
+        assert_eq!(
+            validate_registry(&[&SESSION_TARGET, &SAME_BOUNDARY_RELAXED], &[], &[]),
+            Vec::<String>::new()
+        );
+    }
 }

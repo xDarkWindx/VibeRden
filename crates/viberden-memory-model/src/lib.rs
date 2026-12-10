@@ -7,17 +7,38 @@
 //!   epoch-checked [`ValidatedSpan`].
 //! - [`page_ledger`]: session-owned logical/host page state machine with separated Buffer/Image
 //!   and GPU producer planes (`4`/`16`/`64 KiB` host protection).
+//! - [`readback`]: safe GPU → host readback landing (`WorkSeq` + `ContentEpoch` sub-range guards).
+//! - [`write_log`]: isolated per-writer `CpuWriteLog` queues drained by `Back` in order.
+//! - [`decision`]: pure coherence decision functions returning typed actions and [`DecisionReason`].
 
 pub mod address_space;
+pub mod decision;
 pub mod page_ledger;
+pub mod readback;
+pub mod write_log;
 
 pub use address_space::{
     AddressSpace, AddressSpaceError, DEFAULT_MAX_MAPPINGS, GmmuAddressSpace, MapOutcome,
     PhysicalRange, SmmuAddressSpace, StaleSpanError, UnmapOutcome, ValidatedSpan, VirtualAddress,
+};
+pub use decision::{
+    BufferAction, BufferCoherenceInput, BufferDecision, CpuReadAction, CpuReadDecision,
+    CpuReadDecisionInput, CpuWriteAction, CpuWriteDecision, CpuWriteDecisionInput, DecisionReason,
+    ReadTrapMode, ReadTrapVerifyOutcome, decide_buffer_action, decide_cpu_read, decide_cpu_write,
+    evaluate_read_trap_verify,
 };
 pub use page_ledger::{
     CpuWriteOutcome, DisarmOutcome, EmulatorWriteKind, HostMappingEligibility, HostPageAccess,
     PAGE_LEDGER_CHUNK_PAGES, PageLedger, PageLedgerCounters, PageLedgerError, PageProtectionState,
     PageRewatchConfig, PageSnapshot, ProducerArmToken, ProducerDomain, ProducerSlotSnapshot,
     ProtectionBatch, ProtectionTransition, ResourceDomain,
+};
+pub use readback::{
+    CpuSubrangeWrite, LandingCopy, LandingPlan, ReadbackError, ReadbackLandingResult,
+    ReadbackRange, ReadbackTicket, ReadbackWaitStats, apply_landing_to_buffer,
+    complete_readback_landing, plan_safe_landing,
+};
+pub use write_log::{
+    CpuWriteLogBank, DrainStats, WriteLogEntry, WriteLogError, WriterWriteQueue,
+    extract_cpu_writes_since,
 };

@@ -15,7 +15,9 @@ use std::fmt;
 use crate::experiments::{ExperimentalKeySpec, is_valid_key_token};
 
 /// Lifecycle boundary at which a policy can take effect (`docs/architecture.md` §3, §10.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// Ordered from strictest to most mutable (`Process < Session < Quiescent`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PolicyBoundary {
     /// Fixed at process boot (`Runtime`); cannot be overridden per title or session.
     Process,
@@ -286,6 +288,14 @@ pub enum VerifySkipReason {
 }
 
 impl VerifySkipReason {
+    /// Every categorized skip reason in deterministic declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::SampledOut,
+        Self::ResourceUnavailable,
+        Self::SessionStopping,
+        Self::UnsupportedCase,
+    ];
+
     /// Stable lowercase token used in `not_compared{reason}` logs.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -417,6 +427,26 @@ impl VerifyStats {
     /// Clears all counters back to zero.
     pub const fn reset(&mut self) {
         *self = Self::new();
+    }
+}
+
+impl fmt::Display for VerifyStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "compared={} mismatches={} uncovered={} not_compared={}(",
+            self.compared,
+            self.mismatches,
+            self.uncovered,
+            self.total_not_compared()
+        )?;
+        for (i, &reason) in VerifySkipReason::ALL.iter().enumerate() {
+            if i != 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "{}={}", reason.as_str(), self.not_compared(reason))?;
+        }
+        write!(f, ") clean={}", self.is_clean())
     }
 }
 
@@ -556,6 +586,12 @@ fn validate_policy_modes(spec: &PolicySpec, errors: &mut Vec<String>) {
             ));
         }
         Some(default_mode) => {
+            if default_mode.benchmark_invalidating() {
+                errors.push(format!(
+                    "policy `{}` default_mode `{}` must not invalidate benchmarks",
+                    spec.name, default_mode.name
+                ));
+            }
             if let ModeKind::Relaxed { ab_evidence } = default_mode.kind {
                 let has_ab = ab_evidence.is_some_and(|ev| !ev.trim().is_empty());
                 if !has_ab {
@@ -575,7 +611,8 @@ fn validate_policy_requirements(
     errors: &mut Vec<String>,
 ) {
     for req in spec.requirements {
-        match spec.find_mode(req.when_mode) {
+        let owner_mode = spec.find_mode(req.when_mode);
+        match owner_mode {
             None => {
                 errors.push(format!(
                     "policy `{}` requirement references unknown when_mode `{}`",
@@ -607,14 +644,14 @@ fn validate_policy_requirements(
                 ));
             }
             Some(target) => {
-                if target.find_mode(req.required_mode).is_none() {
+                let Some(target_mode) = target.find_mode(req.required_mode) else {
                     errors.push(format!(
                         "policy `{}` requirement references unknown target mode `{}={}`",
                         spec.name, req.requires_policy, req.required_mode
                     ));
-                } else if spec.default_mode == req.when_mode
-                    && target.default_mode != req.required_mode
-                {
+                    continue;
+                };
+                if spec.default_mode == req.when_mode && target.default_mode != req.required_mode {
                     errors.push(format!(
                         "policy `{}` default_mode `{}` violates requirement `{}={}` (target default is `{}`)",
                         spec.name,
@@ -622,6 +659,15 @@ fn validate_policy_requirements(
                         req.requires_policy,
                         req.required_mode,
                         target.default_mode
+                    ));
+                }
+                if owner_mode.is_some_and(|mode| mode.kind.is_verify())
+                    && target_mode.kind.is_exact()
+                    && target.boundary < spec.boundary
+                {
+                    errors.push(format!(
+                        "policy `{}` ({} boundary) verify mode `{}` cannot pin stricter {}-boundary target `{}`",
+                        spec.name, spec.boundary, req.when_mode, target.boundary, target.name
                     ));
                 }
             }
@@ -736,6 +782,13 @@ mod tests {
         stats.record_compared_match();
         assert_eq!(stats.compared(), 1);
         assert!(stats.is_clean());
+        assert_eq!(VerifySkipReason::ALL.len(), 4);
+        assert_eq!(
+            stats.to_string(),
+            "compared=1 mismatches=0 uncovered=0 \
+             not_compared=5(sampled_out=1,resource_unavailable=2,session_stopping=1,unsupported_case=1) \
+             clean=true"
+        );
 
         // Any uncovered fast-path work breaks cleanliness (§10.1 rule 1).
         stats.record_uncovered();
@@ -858,7 +911,7 @@ mod tests {
             PolicyModeSpec::exact("exact"),
             PolicyModeSpec::verify("verify"),
         ],
-        default_mode: "exact",
+        default_mode: "verify",
         boundary: PolicyBoundary::Session,
         requirements: &[],
         affects_shader_cache: false,
@@ -898,7 +951,8 @@ mod tests {
             "collides with active experimental key",
             "invalid mode token `BadMode`",
             "duplicate mode `dup`",
-            "must not invalidate benchmarks",
+            "exact mode `exact_bad_bench` must not invalidate benchmarks",
+            "default_mode `verify` must not invalidate benchmarks",
             "relaxed mode `BadMode` requires a non-empty mitigation_note",
             "relaxed mode `no_note` requires a non-empty mitigation_note",
             "must declare exactly 1 Exact mode",
@@ -914,68 +968,104 @@ mod tests {
         }
     }
 
-    #[test]
-    fn validate_registry_rejects_invalid_requirements() {
-        const BROKEN_REQS: &[PolicyRequirement] = &[
-            PolicyRequirement {
-                when_mode: "unknown_when",
-                requires_policy: "missing_target",
-                required_mode: "off",
-            },
-            PolicyRequirement {
-                when_mode: "exact",
-                requires_policy: "owner_with_bad_reqs",
-                required_mode: "fast",
-            },
-            PolicyRequirement {
-                when_mode: "fast",
-                requires_policy: "valid_target",
-                required_mode: "missing_target_mode",
-            },
-        ];
-        const OWNER: PolicySpec = PolicySpec {
-            name: "owner_with_bad_reqs",
-            modes: &[
-                PolicyModeSpec::exact("exact"),
-                PolicyModeSpec::relaxed("fast", "relaxed note", None, false),
-            ],
-            default_mode: "exact",
-            boundary: PolicyBoundary::Session,
-            requirements: BROKEN_REQS,
-            affects_shader_cache: false,
-            supports_verify: false,
-        };
-        const DEFAULT_CONFLICT_REQS: &[PolicyRequirement] = &[PolicyRequirement {
+    const BROKEN_REQS: &[PolicyRequirement] = &[
+        PolicyRequirement {
+            when_mode: "unknown_when",
+            requires_policy: "missing_target",
+            required_mode: "off",
+        },
+        PolicyRequirement {
+            when_mode: "exact",
+            requires_policy: "owner_with_bad_reqs",
+            required_mode: "fast",
+        },
+        PolicyRequirement {
             when_mode: "fast",
             requires_policy: "valid_target",
-            required_mode: "alt",
-        }];
-        const DEFAULT_CONFLICT: PolicySpec = PolicySpec {
-            name: "default_conflict",
-            modes: &[
-                PolicyModeSpec::exact("exact"),
-                PolicyModeSpec::relaxed("fast", "relaxed note", Some("AB-1"), false),
-            ],
-            default_mode: "fast",
-            boundary: PolicyBoundary::Session,
-            requirements: DEFAULT_CONFLICT_REQS,
-            affects_shader_cache: false,
-            supports_verify: false,
-        };
-        const VALID_TARGET: PolicySpec = PolicySpec {
-            name: "valid_target",
-            modes: &[
-                PolicyModeSpec::exact("off"),
-                PolicyModeSpec::alternative("alt", false),
-            ],
-            default_mode: "off",
-            boundary: PolicyBoundary::Session,
-            requirements: &[],
-            affects_shader_cache: false,
-            supports_verify: false,
-        };
+            required_mode: "missing_target_mode",
+        },
+    ];
+    const OWNER_BAD_REQS: PolicySpec = PolicySpec {
+        name: "owner_with_bad_reqs",
+        modes: &[
+            PolicyModeSpec::exact("exact"),
+            PolicyModeSpec::relaxed("fast", "relaxed note", None, false),
+        ],
+        default_mode: "exact",
+        boundary: PolicyBoundary::Session,
+        requirements: BROKEN_REQS,
+        affects_shader_cache: false,
+        supports_verify: false,
+    };
+    const DEFAULT_CONFLICT_REQS: &[PolicyRequirement] = &[PolicyRequirement {
+        when_mode: "fast",
+        requires_policy: "valid_target",
+        required_mode: "alt",
+    }];
+    const DEFAULT_CONFLICT: PolicySpec = PolicySpec {
+        name: "default_conflict",
+        modes: &[
+            PolicyModeSpec::exact("exact"),
+            PolicyModeSpec::relaxed("fast", "relaxed note", Some("AB-1"), false),
+        ],
+        default_mode: "fast",
+        boundary: PolicyBoundary::Session,
+        requirements: DEFAULT_CONFLICT_REQS,
+        affects_shader_cache: false,
+        supports_verify: false,
+    };
+    const BOUNDARY_INVERSION_REQS: &[PolicyRequirement] = &[PolicyRequirement {
+        when_mode: "verify",
+        requires_policy: "process_target",
+        required_mode: "interp",
+    }];
+    const BOUNDARY_INVERSION_OWNER: PolicySpec = PolicySpec {
+        name: "session_verify_owner",
+        modes: &[
+            PolicyModeSpec::exact("exact"),
+            PolicyModeSpec::verify("verify"),
+        ],
+        default_mode: "exact",
+        boundary: PolicyBoundary::Session,
+        requirements: BOUNDARY_INVERSION_REQS,
+        affects_shader_cache: false,
+        supports_verify: true,
+    };
+    const PROCESS_TARGET: PolicySpec = PolicySpec {
+        name: "process_target",
+        modes: &[PolicyModeSpec::exact("interp")],
+        default_mode: "interp",
+        boundary: PolicyBoundary::Process,
+        requirements: &[],
+        affects_shader_cache: false,
+        supports_verify: false,
+    };
+    const VALID_TARGET: PolicySpec = PolicySpec {
+        name: "valid_target",
+        modes: &[
+            PolicyModeSpec::exact("off"),
+            PolicyModeSpec::alternative("alt", false),
+        ],
+        default_mode: "off",
+        boundary: PolicyBoundary::Session,
+        requirements: &[],
+        affects_shader_cache: false,
+        supports_verify: false,
+    };
 
-        let errs = validate_registry(&[&OWNER, &DEFAULT_CONFLICT, &VALID_TARGET], &[], &[]);
+    #[test]
+    fn validate_registry_rejects_invalid_requirements() {
+        let errs = validate_registry(
+            &[
+                &OWNER_BAD_REQS,
+                &DEFAULT_CONFLICT,
+                &BOUNDARY_INVERSION_OWNER,
+                &PROCESS_TARGET,
+                &VALID_TARGET,
+            ],
+            &[],
+            &[],
+        );
         for expected in [
             "unknown when_mode `unknown_when`",
             "must not declare requirements",
@@ -983,6 +1073,7 @@ mod tests {
             "unknown target policy `missing_target`",
             "unknown target mode `valid_target=missing_target_mode`",
             "default_mode `fast` violates requirement `valid_target=alt`",
+            "verify mode `verify` cannot pin stricter process-boundary target `process_target`",
         ] {
             assert!(
                 errs.iter().any(|err| err.contains(expected)),

@@ -229,8 +229,8 @@ const TELEMETRY_LEVEL_SPEC: PolicySpec = PolicySpec {
     name: "telemetry_level",
     modes: &[
         TELEMETRY_LEVEL_EXACT,
-        PolicyModeSpec::alternative("counters", false),
-        PolicyModeSpec::alternative("hot_timers", true),
+        PolicyModeSpec::alternative("frame", false),
+        PolicyModeSpec::alternative("zone", true),
     ],
     default_mode: "off",
     boundary: PolicyBoundary::Quiescent,
@@ -332,7 +332,7 @@ define_policy_ids! {
     PresentFilter => (present_filter, PRESENT_FILTER_SPEC, PRESENT_FILTER_EXACT),
     /// Frame generation backend selection (§8.6.3; invalidates benchmarks when active).
     FrameGen => (frame_gen, FRAME_GEN_SPEC, FRAME_GEN_EXACT),
-    /// Optional runtime telemetry level (§10.2; `hot_timers` invalidates benchmarks).
+    /// Optional runtime telemetry level (`off | frame | zone`, §8.2.1/§10.2; `zone` invalidates benchmarks).
     TelemetryLevel => (telemetry_level, TELEMETRY_LEVEL_SPEC, TELEMETRY_LEVEL_EXACT),
 }
 
@@ -345,6 +345,8 @@ pub struct PolicySelection {
     pub origin: PolicyOrigin,
     /// Optional explanation attached when [`Self::origin`] is [`PolicyOrigin::SafeDowngrade`].
     pub downgrade_reason: Option<String>,
+    /// Mode originally selected before an automatic [`PolicyOrigin::SafeDowngrade`].
+    pub downgraded_from: Option<&'static str>,
 }
 
 /// Result of resolving policies, pairing the effective [`PolicySet`] with non-silent diagnostics.
@@ -405,6 +407,7 @@ impl PolicySet {
                 mode,
                 origin: PolicyOrigin::Default,
                 downgrade_reason: None,
+                downgraded_from: None,
             }
         });
         Self {
@@ -580,6 +583,7 @@ impl PolicySet {
             mode,
             origin,
             downgrade_reason: None,
+            downgraded_from: None,
         };
         let mut warnings = Vec::new();
         self.enforce_requirements(&mut warnings);
@@ -607,6 +611,7 @@ impl PolicySet {
             mode: exact,
             origin: PolicyOrigin::SafeDowngrade,
             downgrade_reason: Some(String::from(clean_reason)),
+            downgraded_from: Some(previous),
         };
         self.safe_downgrades = self.safe_downgrades.saturating_add(1);
 
@@ -641,7 +646,7 @@ impl PolicySet {
     }
 
     /// Returns `true` iff no active mode invalidates frame-time benchmarks (`Verify`, `frame_gen`,
-    /// `telemetry_level=hot_timers`).
+    /// `telemetry_level=zone`).
     #[must_use]
     pub fn is_benchmark_compatible(&self) -> bool {
         PolicyId::ALL
@@ -732,6 +737,7 @@ impl PolicySet {
         retired_keys: &[&str],
         problems: &mut Vec<PolicyProblem>,
     ) {
+        let mut seen = PolicyMap::from_fn(|_| false);
         for (raw_key, raw_mode) in title_profile {
             let key = raw_key.trim();
             let mode_name = raw_mode.trim();
@@ -770,6 +776,17 @@ impl PolicySet {
                 });
                 continue;
             }
+            if *seen.get(id) {
+                problems.push(PolicyProblem {
+                    severity: ProblemSeverity::Error,
+                    policy: String::from(spec.name),
+                    message: String::from(
+                        "duplicate policy entry in title profile; keeping first value",
+                    ),
+                });
+                continue;
+            }
+            *seen.get_mut(id) = true;
             let Some(mode) = spec.find_mode(mode_name) else {
                 problems.push(PolicyProblem {
                     severity: ProblemSeverity::Error,
@@ -782,6 +799,7 @@ impl PolicySet {
                 mode,
                 origin: PolicyOrigin::TitleProfile,
                 downgrade_reason: None,
+                downgraded_from: None,
             };
         }
     }
@@ -859,13 +877,16 @@ impl PolicySet {
                     // Validated at boot; applied when opening each Session.
                 }
                 (EnvScope::SessionLocked, PolicyBoundary::Process) => {
-                    if self.mode_name(id) != mode.name {
+                    let locked = self.selections.get(id);
+                    let matches_boot_selection =
+                        locked.mode.name == mode.name || locked.downgraded_from == Some(mode.name);
+                    if !matches_boot_selection {
                         problems.push(PolicyProblem {
                             severity: ProblemSeverity::Error,
                             policy: String::from(spec.name),
                             message: format!(
                                 "cannot change locked process-boundary policy from `{}` to `{}` after boot",
-                                self.mode_name(id),
+                                locked.mode.name,
                                 mode.name
                             ),
                         });
@@ -876,6 +897,7 @@ impl PolicySet {
                         mode,
                         origin: PolicyOrigin::EnvOrCli,
                         downgrade_reason: None,
+                        downgraded_from: None,
                     };
                 }
             }
@@ -1026,7 +1048,7 @@ mod tests {
         ];
 
         // 1. Boot resolves Process policies and validates Session keys without applying them yet.
-        let mut boot = PolicySet::resolve_process(Some(
+        let boot = PolicySet::resolve_process(Some(
             "cpu_backend=dynarmic-base, gpu_threading=exact, , bad_override",
         ));
         assert_eq!(
@@ -1092,19 +1114,59 @@ mod tests {
                 .message
                 .contains("locked process-boundary")
         );
+    }
 
-        // 4. Inherited process-level safe downgrade preserves count in derived session policy set.
+    #[test]
+    fn resolve_session_accepts_repassed_downgraded_process_env_and_rejects_changes() {
+        let mut boot =
+            PolicySet::resolve_process(Some("cpu_backend=dynarmic-base,memory_layout=12gb"));
         assert!(
             boot.effective
                 .downgrade_to_exact(PolicyId::CpuBackend, "dynarmic DLL missing")
                 .is_some()
         );
-        let downgraded_session = boot.effective.resolve_session(&[], None);
+
+        // Re-passing the same boot env after Process SafeDowngrade produces 0 errors ([B2]).
+        let downgraded_session = boot
+            .effective
+            .resolve_session(&[], Some("cpu_backend=dynarmic-base,memory_layout=12gb"));
+        assert_eq!(
+            downgraded_session.effective.mode_name(PolicyId::CpuBackend),
+            "interp"
+        );
         assert_eq!(
             downgraded_session.effective.origin(PolicyId::CpuBackend),
             PolicyOrigin::SafeDowngrade
         );
+        assert_eq!(
+            downgraded_session
+                .effective
+                .mode_name(PolicyId::MemoryLayout),
+            "12gb"
+        );
         assert_eq!(downgraded_session.effective.safe_downgrades(), 1);
+        assert_eq!(downgraded_session.problems, Vec::new());
+
+        // Passing a different Process mode after boot still emits Error and keeps SafeDowngrade.
+        let downgraded_conflict = boot
+            .effective
+            .resolve_session(&[], Some("cpu_backend=dynarmic-fast"));
+        assert_eq!(
+            downgraded_conflict
+                .effective
+                .mode_name(PolicyId::CpuBackend),
+            "interp"
+        );
+        assert_eq!(downgraded_conflict.problems.len(), 1);
+        assert_eq!(
+            downgraded_conflict.problems[0].severity,
+            ProblemSeverity::Error
+        );
+        assert!(
+            downgraded_conflict.problems[0]
+                .message
+                .contains("locked process-boundary")
+        );
     }
 
     #[test]
@@ -1114,9 +1176,26 @@ mod tests {
             (String::from("memory_layout"), String::new()),
             (String::from("retired_probe"), String::from("on")),
             (String::from("mystery_key"), String::from("on")),
-            (String::from("memory_layout"), String::from("99gb")),
+            (
+                String::from("present_filter"),
+                String::from("bogus_profile"),
+            ),
             (String::from("memory_layout"), String::from("8gb")),
+            (String::from("memory_layout"), String::from("12gb")),
         ];
+
+        // Profile alone: duplicate valid key keeps first value ("8gb") and reports Error ([B3]).
+        let profile_only = PolicySet::resolve_with_retired(&profile, None, &["retired_probe"]);
+        assert_eq!(
+            profile_only.effective.mode_name(PolicyId::MemoryLayout),
+            "8gb"
+        );
+        assert_eq!(profile_only.problems.len(), 6);
+        assert!(profile_only.problems.iter().any(|p| {
+            p.message
+                .contains("duplicate policy entry in title profile")
+        }));
+
         let env = "no_equals, =val, key=, retired_probe=1, unknown_env=1, present_filter=bogus, \
                    memory_layout=6gb, memory_layout=12gb";
 
@@ -1124,7 +1203,7 @@ mod tests {
         // First valid VIBERDEN_POLICY value wins over profile; duplicate is rejected (not silent overwrite).
         assert_eq!(res.effective.mode_name(PolicyId::MemoryLayout), "6gb");
         assert_eq!(res.effective.mode_name(PolicyId::PresentFilter), "bilinear");
-        assert_eq!(res.problems.len(), 12);
+        assert_eq!(res.problems.len(), 13);
         assert!(
             res.problems
                 .iter()
@@ -1149,6 +1228,10 @@ mod tests {
                 .iter()
                 .any(|p| p.message.contains("retired key is no longer supported"))
         );
+        assert!(res.problems.iter().any(|p| {
+            p.message
+                .contains("duplicate policy entry in title profile")
+        }));
         assert!(
             res.problems
                 .iter()
@@ -1167,7 +1250,7 @@ mod tests {
         assert!(
             res.problems
                 .iter()
-                .any(|p| p.message.contains("unknown mode `99gb`"))
+                .any(|p| p.message.contains("unknown mode `bogus_profile`"))
         );
         assert!(
             res.problems
@@ -1317,15 +1400,18 @@ mod tests {
         let shader_log = relaxed_shader.format_effective_log();
         assert!(shader_log.contains("[Policy] mitigation: shader_unknown_opcode=zero_nop:"));
 
-        // hot_timers and verify modes invalidate benchmarks cleanly.
-        let hot =
-            PolicySet::resolve(&[], Some("telemetry_level=hot_timers,read_trap=verify")).effective;
-        assert!(!hot.is_benchmark_compatible());
+        // telemetry_level=off|frame stay benchmark-compatible; zone and verify invalidate benchmarks ([B1]).
+        let frame_tel = PolicySet::resolve(&[], Some("telemetry_level=frame")).effective;
+        assert!(frame_tel.is_benchmark_compatible());
+
+        let zone_tel =
+            PolicySet::resolve(&[], Some("telemetry_level=zone,read_trap=verify")).effective;
+        assert!(!zone_tel.is_benchmark_compatible());
         assert_eq!(
-            hot.benchmark_invalidation_reasons(),
+            zone_tel.benchmark_invalidation_reasons(),
             vec![
                 String::from("read_trap=verify"),
-                String::from("telemetry_level=hot_timers"),
+                String::from("telemetry_level=zone"),
             ]
         );
     }
@@ -1372,9 +1458,10 @@ mod tests {
             .env_remove(ENV_POLICY_VAR)
             .output()
             .unwrap();
+        let absent_stdout = String::from_utf8_lossy(&absent_out.stdout);
         assert!(
-            absent_out.status.success(),
-            "absent child failed: {}",
+            absent_out.status.success() && absent_stdout.contains("1 passed"),
+            "absent child failed: stdout={absent_stdout} stderr={}",
             String::from_utf8_lossy(&absent_out.stderr)
         );
 
@@ -1384,9 +1471,10 @@ mod tests {
             .env(ENV_POLICY_VAR, "gpu_threading=split")
             .output()
             .unwrap();
+        let present_stdout = String::from_utf8_lossy(&present_out.stdout);
         assert!(
-            present_out.status.success(),
-            "present child failed: {}",
+            present_out.status.success() && present_stdout.contains("1 passed"),
+            "present child failed: stdout={present_stdout} stderr={}",
             String::from_utf8_lossy(&present_out.stderr)
         );
 
@@ -1401,9 +1489,10 @@ mod tests {
                 .env(ENV_POLICY_VAR, OsStr::from_bytes(b"\xff\xfe"))
                 .output()
                 .unwrap();
+            let non_utf8_stdout = String::from_utf8_lossy(&non_utf8_out.stdout);
             assert!(
-                non_utf8_out.status.success(),
-                "non_utf8 child failed: {}",
+                non_utf8_out.status.success() && non_utf8_stdout.contains("1 passed"),
+                "non_utf8 child failed: stdout={non_utf8_stdout} stderr={}",
                 String::from_utf8_lossy(&non_utf8_out.stderr)
             );
         }

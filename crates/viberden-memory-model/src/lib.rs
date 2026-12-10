@@ -19,7 +19,8 @@ pub mod write_log;
 
 pub use address_space::{
     AddressSpace, AddressSpaceError, DEFAULT_MAX_MAPPINGS, GmmuAddressSpace, MapOutcome,
-    PhysicalRange, SmmuAddressSpace, StaleSpanError, UnmapOutcome, ValidatedSpan, VirtualAddress,
+    MappingEpochClock, PhysicalRange, SmmuAddressSpace, StaleSpanError, UnmapOutcome,
+    ValidatedSpan, VirtualAddress,
 };
 pub use decision::{
     BufferAction, BufferCoherenceInput, BufferDecision, CpuReadAction, CpuReadDecision,

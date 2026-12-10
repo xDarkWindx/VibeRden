@@ -11,6 +11,8 @@ use std::error::Error;
 use std::fmt;
 use std::hash::Hash;
 use std::num::NonZeroU64;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use viberden_types::{
     AddressSpaceHandle, ByteLen, DeviceAddr, GUEST_PAGE_MASK, GUEST_PAGE_SHIFT, GUEST_PAGE_SIZE,
@@ -185,6 +187,44 @@ impl fmt::Display for AddressSpaceError {
 
 impl Error for AddressSpaceError {}
 
+/// Shared session-wide monotonic [`MappingEpoch`] generator (`docs/architecture.md` §7.1).
+///
+/// Every GMMU/SMMU [`AddressSpace`] in a session shares one [`MappingEpochClock`] so epoch stamps
+/// written to [`crate::PageLedger`] remain strictly monotonic across aliased physical pages.
+#[derive(Debug, Clone)]
+pub struct MappingEpochClock(Arc<AtomicU64>);
+
+impl Default for MappingEpochClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MappingEpochClock {
+    /// Creates a clean session clock starting at [`MappingEpoch::ZERO`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(0)))
+    }
+
+    /// Reads the current monotonic [`MappingEpoch`] with `Acquire` ordering.
+    #[must_use]
+    pub fn current(&self) -> MappingEpoch {
+        MappingEpoch::new(self.0.load(Ordering::Acquire))
+    }
+
+    /// Advances the shared clock by 1, returning `EpochExhausted` without wrapping at `u64::MAX`.
+    pub fn advance(&self) -> Result<MappingEpoch, AddressSpaceError> {
+        let prev = self
+            .0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_add(1)
+            })
+            .map_err(|_| AddressSpaceError::EpochExhausted)?;
+        Ok(MappingEpoch::new(prev.saturating_add(1)))
+    }
+}
+
 /// Outcome of a successful [`AddressSpace::map`] call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapOutcome {
@@ -207,23 +247,47 @@ pub struct UnmapOutcome {
     pub removed: Vec<PhysicalRange>,
 }
 
-/// Error returned when a [`ValidatedSpan`] is checked against a newer [`MappingEpoch`].
+/// Error returned when a [`ValidatedSpan`] is checked against the wrong [`AddressSpace`] or a
+/// newer [`MappingEpoch`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct StaleSpanError {
-    /// Epoch captured when the span was translated and validated.
-    pub validated_epoch: MappingEpoch,
-    /// Current address-space epoch observed when checking validity.
-    pub current_epoch: MappingEpoch,
+pub enum StaleSpanError {
+    /// Span was validated against a different [`AddressSpaceHandle`] (or a recycled slot generation).
+    AddressSpaceMismatch {
+        /// Handle bound when the span was validated.
+        expected: AddressSpaceHandle,
+        /// Handle of the address space checked against.
+        actual: AddressSpaceHandle,
+    },
+    /// Shared session [`MappingEpoch`] advanced after the span was validated.
+    EpochMismatch {
+        /// Epoch captured when the span was translated and validated.
+        validated_epoch: MappingEpoch,
+        /// Current session epoch observed when checking validity.
+        current_epoch: MappingEpoch,
+    },
 }
 
 impl fmt::Display for StaleSpanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "validated span is stale: validated epoch {}, current epoch {}",
-            self.validated_epoch.get(),
-            self.current_epoch.get()
-        )
+        match *self {
+            Self::AddressSpaceMismatch { expected, actual } => write!(
+                f,
+                "validated span belongs to address space ({}:{}), checked against ({}:{})",
+                expected.index(),
+                expected.generation(),
+                actual.index(),
+                actual.generation()
+            ),
+            Self::EpochMismatch {
+                validated_epoch,
+                current_epoch,
+            } => write!(
+                f,
+                "validated span is stale: validated epoch {}, current epoch {}",
+                validated_epoch.get(),
+                current_epoch.get()
+            ),
+        }
     }
 }
 
@@ -249,40 +313,43 @@ struct PlannedEdit {
 /// bounded mapping capacity with high-water tracking, and atomic error handling.
 #[derive(Debug, Clone)]
 pub struct AddressSpace<A: VirtualAddress> {
+    handle: AddressSpaceHandle,
+    clock: MappingEpochClock,
     regions: BTreeMap<u64, Region>,
     address_bits: u32,
     address_limit: u64,
     max_mappings: usize,
     high_water_mappings: usize,
     capacity_rejections: u64,
-    epoch: MappingEpoch,
     _marker: std::marker::PhantomData<fn() -> A>,
 }
 
-impl<A: VirtualAddress> Default for AddressSpace<A> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl<A: VirtualAddress> AddressSpace<A> {
-    /// Creates an empty [`AddressSpace`] with `A::DEFAULT_ADDRESS_BITS` and [`DEFAULT_MAX_MAPPINGS`].
+    /// Creates an empty [`AddressSpace`] bound to `handle` and the session's shared `clock` with
+    /// `A::DEFAULT_ADDRESS_BITS` and [`DEFAULT_MAX_MAPPINGS`].
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(handle: AddressSpaceHandle, clock: MappingEpochClock) -> Self {
         Self {
+            handle,
+            clock,
             regions: BTreeMap::new(),
             address_bits: A::DEFAULT_ADDRESS_BITS,
             address_limit: 1_u64 << A::DEFAULT_ADDRESS_BITS,
             max_mappings: DEFAULT_MAX_MAPPINGS,
             high_water_mappings: 0,
             capacity_rejections: 0,
-            epoch: MappingEpoch::ZERO,
             _marker: std::marker::PhantomData,
         }
     }
 
-    /// Creates an empty [`AddressSpace`] with explicit width (`13..=48`) and mapping interval cap.
-    pub fn with_config(address_bits: u32, max_mappings: usize) -> Result<Self, AddressSpaceError> {
+    /// Creates an empty [`AddressSpace`] bound to `handle` and `clock`, with explicit width
+    /// (`13..=48`) and mapping interval cap.
+    pub fn with_config(
+        handle: AddressSpaceHandle,
+        clock: MappingEpochClock,
+        address_bits: u32,
+        max_mappings: usize,
+    ) -> Result<Self, AddressSpaceError> {
         if !(MIN_ADDRESS_BITS..=MAX_ADDRESS_BITS).contains(&address_bits) {
             return Err(AddressSpaceError::InvalidAddressBits { bits: address_bits });
         }
@@ -290,21 +357,34 @@ impl<A: VirtualAddress> AddressSpace<A> {
             return Err(AddressSpaceError::ZeroMaxMappings);
         }
         Ok(Self {
+            handle,
+            clock,
             regions: BTreeMap::new(),
             address_bits,
             address_limit: 1_u64 << address_bits,
             max_mappings,
             high_water_mappings: 0,
             capacity_rejections: 0,
-            epoch: MappingEpoch::ZERO,
             _marker: std::marker::PhantomData,
         })
     }
 
-    /// Returns the current monotonic [`MappingEpoch`].
+    /// Returns the owning generational [`AddressSpaceHandle`].
     #[must_use]
-    pub const fn epoch(&self) -> MappingEpoch {
-        self.epoch
+    pub const fn handle(&self) -> AddressSpaceHandle {
+        self.handle
+    }
+
+    /// Returns the shared session [`MappingEpochClock`].
+    #[must_use]
+    pub const fn clock(&self) -> &MappingEpochClock {
+        &self.clock
+    }
+
+    /// Returns the current monotonic [`MappingEpoch`] from the shared session clock.
+    #[must_use]
+    pub fn epoch(&self) -> MappingEpoch {
+        self.clock.current()
     }
 
     /// Returns the configured virtual address width in bits.
@@ -346,7 +426,7 @@ impl<A: VirtualAddress> AddressSpace<A> {
     /// Maps `[va, va + len)` to `[paddr, paddr + len)`, overwriting any overlapping mappings.
     ///
     /// Multiple distinct `va` ranges may alias the same `paddr` range. Validates alignment, range,
-    /// epoch advance, and capacity atomically before mutating internal state.
+    /// capacity, and epoch advance atomically before mutating internal state.
     pub fn map(
         &mut self,
         va: A,
@@ -381,12 +461,8 @@ impl<A: VirtualAddress> AddressSpace<A> {
             });
         }
 
-        let next_epoch = self
-            .epoch
-            .checked_next()
-            .ok_or(AddressSpaceError::EpochExhausted)?;
-
-        self.apply_plan(plan.to_remove, plan.to_insert, next_epoch);
+        let next_epoch = self.clock.advance()?;
+        self.apply_plan(plan.to_remove, plan.to_insert);
 
         Ok(MapOutcome {
             epoch: next_epoch,
@@ -405,7 +481,7 @@ impl<A: VirtualAddress> AddressSpace<A> {
 
         if plan.affected_physical.is_empty() {
             return Ok(UnmapOutcome {
-                epoch: self.epoch,
+                epoch: self.epoch(),
                 changed: false,
                 removed: Vec::new(),
             });
@@ -418,12 +494,8 @@ impl<A: VirtualAddress> AddressSpace<A> {
             });
         }
 
-        let next_epoch = self
-            .epoch
-            .checked_next()
-            .ok_or(AddressSpaceError::EpochExhausted)?;
-
-        self.apply_plan(plan.to_remove, plan.to_insert, next_epoch);
+        let next_epoch = self.clock.advance()?;
+        self.apply_plan(plan.to_remove, plan.to_insert);
 
         Ok(UnmapOutcome {
             epoch: next_epoch,
@@ -438,30 +510,39 @@ impl<A: VirtualAddress> AddressSpace<A> {
     /// contiguous [`SpanSegment::Mapped`] runs (coalescing adjacent virtual regions only when their
     /// physical backing is also contiguous) interleaved with [`SpanSegment::Unmapped`] holes.
     pub fn translate_span(&self, va: A, len: ByteLen) -> Result<SpanIter<'_>, AddressSpaceError> {
+        self.translate_span_at(va, len, self.epoch())
+    }
+
+    /// Translates `(va, len)` and captures the segments together with [`AddressSpaceHandle`] and
+    /// current [`MappingEpoch`] into a single [`ValidatedSpan`] value for reuse across waits.
+    pub fn validate_span(
+        &self,
+        va: A,
+        len: ByteLen,
+    ) -> Result<ValidatedSpan<A>, AddressSpaceError> {
+        let epoch = self.epoch();
+        let segments: Vec<SpanSegment> = self.translate_span_at(va, len, epoch)?.collect();
+        Ok(ValidatedSpan {
+            address_space: self.handle,
+            base_va: va,
+            total_len: len,
+            epoch,
+            segments,
+        })
+    }
+
+    fn translate_span_at(
+        &self,
+        va: A,
+        len: ByteLen,
+        epoch: MappingEpoch,
+    ) -> Result<SpanIter<'_>, AddressSpaceError> {
         let (start, end) = self.validate_byte_span(va, len)?;
         Ok(SpanIter {
             cursor: start,
             end,
-            epoch: self.epoch,
+            epoch,
             regions: &self.regions,
-        })
-    }
-
-    /// Translates `(va, len)` and captures the segments together with the current [`MappingEpoch`]
-    /// into a single [`ValidatedSpan`] value for guard/check/execution reuse.
-    pub fn validate_span(
-        &self,
-        address_space: AddressSpaceHandle,
-        va: A,
-        len: ByteLen,
-    ) -> Result<ValidatedSpan<A>, AddressSpaceError> {
-        let segments: Vec<SpanSegment> = self.translate_span(va, len)?.collect();
-        Ok(ValidatedSpan {
-            address_space,
-            base_va: va,
-            total_len: len,
-            epoch: self.epoch,
-            segments,
         })
     }
 
@@ -601,12 +682,7 @@ impl<A: VirtualAddress> AddressSpace<A> {
         }
     }
 
-    fn apply_plan(
-        &mut self,
-        to_remove: Vec<u64>,
-        to_insert: Vec<(u64, Region)>,
-        next_epoch: MappingEpoch,
-    ) {
+    fn apply_plan(&mut self, to_remove: Vec<u64>, to_insert: Vec<(u64, Region)>) {
         for key in to_remove {
             let _ = self.regions.remove(&key);
         }
@@ -614,12 +690,11 @@ impl<A: VirtualAddress> AddressSpace<A> {
             let _ = self.regions.insert(key, region);
         }
         self.high_water_mappings = self.high_water_mappings.max(self.regions.len());
-        self.epoch = next_epoch;
     }
 
     #[cfg(test)]
-    fn set_epoch_for_test(&mut self, epoch: MappingEpoch) {
-        self.epoch = epoch;
+    fn set_epoch_for_test(&self, epoch: MappingEpoch) {
+        self.clock.0.store(epoch.get(), Ordering::Release);
     }
 }
 
@@ -766,14 +841,19 @@ impl<A: VirtualAddress> ValidatedSpan<A> {
         &self.segments
     }
 
-    /// Verifies that `current_epoch` still matches the validated [`MappingEpoch`] before executing
-    /// against the cached segments.
-    pub fn check_current(
-        &self,
-        current_epoch: MappingEpoch,
-    ) -> Result<&[SpanSegment], StaleSpanError> {
+    /// Verifies that `space` matches the span's [`AddressSpaceHandle`] and current [`MappingEpoch`]
+    /// before executing against the cached segments (`docs/architecture.md` §7.1).
+    pub fn check_current(&self, space: &AddressSpace<A>) -> Result<&[SpanSegment], StaleSpanError> {
+        let actual_handle = space.handle();
+        if actual_handle != self.address_space {
+            return Err(StaleSpanError::AddressSpaceMismatch {
+                expected: self.address_space,
+                actual: actual_handle,
+            });
+        }
+        let current_epoch = space.epoch();
         if current_epoch != self.epoch {
-            return Err(StaleSpanError {
+            return Err(StaleSpanError::EpochMismatch {
                 validated_epoch: self.epoch,
                 current_epoch,
             });
@@ -802,20 +882,29 @@ impl<A: VirtualAddress> ValidatedSpan<A> {
 #[cfg(test)]
 mod tests {
     use viberden_types::{
-        AddressSpaceHandle, ByteLen, DeviceAddr, GUEST_PAGE_SIZE, GpuVAddr, GuestPAddr,
-        MappingEpoch, PageIndex, SpanSegment,
+        AddressSpaceDomain, AddressSpaceHandle, ByteLen, DeviceAddr, GUEST_PAGE_SIZE, GpuVAddr,
+        GuestPAddr, HostPageSize, MappingEpoch, PageIndex, SlotMap, SpanSegment,
     };
 
     use super::{
-        AddressSpace, AddressSpaceError, DEFAULT_MAX_MAPPINGS, GmmuAddressSpace, MapOutcome,
+        AddressSpaceError, DEFAULT_MAX_MAPPINGS, GmmuAddressSpace, MapOutcome, MappingEpochClock,
         PhysicalRange, SmmuAddressSpace, StaleSpanError, UnmapOutcome, VirtualAddress,
     };
+    use crate::page_ledger::{PageLedger, PageRewatchConfig};
 
     const PAGE: u64 = GUEST_PAGE_SIZE;
 
+    fn test_handle(idx: u32) -> AddressSpaceHandle {
+        AddressSpaceHandle::from_raw_parts(idx, 1).unwrap()
+    }
+
     #[test]
     fn config_validation_and_defaults_enforce_bounds() {
-        let gmmu_default = GmmuAddressSpace::new();
+        let clock = MappingEpochClock::default();
+        let gmmu_handle = test_handle(0);
+        let gmmu_default = GmmuAddressSpace::new(gmmu_handle, clock.clone());
+        assert_eq!(gmmu_default.handle(), gmmu_handle);
+        assert_eq!(gmmu_default.clock().current(), MappingEpoch::ZERO);
         assert_eq!(gmmu_default.address_bits(), GpuVAddr::DEFAULT_ADDRESS_BITS);
         assert_eq!(gmmu_default.address_bits(), 40);
         assert_eq!(gmmu_default.address_limit(), 1_u64 << 40);
@@ -825,36 +914,40 @@ mod tests {
         assert_eq!(gmmu_default.capacity_rejections(), 0);
         assert_eq!(gmmu_default.epoch(), MappingEpoch::ZERO);
 
-        let smmu_default: SmmuAddressSpace = AddressSpace::default();
+        let smmu_handle = test_handle(1);
+        let smmu_default = SmmuAddressSpace::new(smmu_handle, clock.clone());
+        assert_eq!(smmu_default.handle(), smmu_handle);
         assert_eq!(smmu_default.address_bits(), 40);
         assert_eq!(smmu_default.address_limit(), 1_u64 << 40);
 
         assert_eq!(
-            GmmuAddressSpace::with_config(12, 8).unwrap_err(),
+            GmmuAddressSpace::with_config(gmmu_handle, clock.clone(), 12, 8).unwrap_err(),
             AddressSpaceError::InvalidAddressBits { bits: 12 }
         );
         assert_eq!(
-            GmmuAddressSpace::with_config(49, 8).unwrap_err(),
+            GmmuAddressSpace::with_config(gmmu_handle, clock.clone(), 49, 8).unwrap_err(),
             AddressSpaceError::InvalidAddressBits { bits: 49 }
         );
         assert_eq!(
-            GmmuAddressSpace::with_config(13, 0).unwrap_err(),
+            GmmuAddressSpace::with_config(gmmu_handle, clock.clone(), 13, 0).unwrap_err(),
             AddressSpaceError::ZeroMaxMappings
         );
 
-        let min_bits = GmmuAddressSpace::with_config(13, 4).unwrap();
+        let min_bits = GmmuAddressSpace::with_config(gmmu_handle, clock.clone(), 13, 4).unwrap();
         assert_eq!(min_bits.address_bits(), 13);
         assert_eq!(min_bits.address_limit(), 2 * PAGE);
         assert_eq!(min_bits.max_mappings(), 4);
 
-        let max_bits = SmmuAddressSpace::with_config(48, 2).unwrap();
+        let max_bits = SmmuAddressSpace::with_config(smmu_handle, clock, 48, 2).unwrap();
         assert_eq!(max_bits.address_bits(), 48);
         assert_eq!(max_bits.address_limit(), 1_u64 << 48);
     }
 
     #[test]
     fn map_and_unmap_validate_empty_range_and_alignment() {
-        let mut space = GmmuAddressSpace::with_config(16, 16).unwrap();
+        let mut space =
+            GmmuAddressSpace::with_config(test_handle(0), MappingEpochClock::new(), 16, 16)
+                .unwrap();
 
         assert_eq!(
             space
@@ -919,11 +1012,12 @@ mod tests {
 
     #[test]
     fn map_and_translate_enforce_address_and_physical_bounds() {
-        let mut space = GmmuAddressSpace::with_config(16, 16).unwrap();
+        let mut space =
+            GmmuAddressSpace::with_config(test_handle(0), MappingEpochClock::new(), 16, 16)
+                .unwrap();
         let limit = space.address_limit();
         assert_eq!(limit, 65_536);
 
-        // Exact limit boundary succeeds; crossing it fails.
         assert!(
             space
                 .map(
@@ -1017,7 +1111,9 @@ mod tests {
 
     #[test]
     fn map_handles_interior_left_right_and_multi_region_overwrites() {
-        let mut space = GmmuAddressSpace::with_config(20, 16).unwrap();
+        let mut space =
+            GmmuAddressSpace::with_config(test_handle(0), MappingEpochClock::new(), 20, 16)
+                .unwrap();
 
         let m1 = space
             .map(
@@ -1037,7 +1133,6 @@ mod tests {
         assert_eq!(space.mapping_count(), 1);
         assert_eq!(space.high_water_mappings(), 1);
 
-        // Interior overwrite splits into [0x1000..0x2000), [0x2000..0x3000), [0x3000..0x5000).
         let m2 = space
             .map(
                 GpuVAddr::new(0x2000),
@@ -1056,7 +1151,6 @@ mod tests {
         assert_eq!(space.mapping_count(), 3);
         assert_eq!(space.high_water_mappings(), 3);
 
-        // Multi-region engulfment + left trim of [0x3000..0x5000) -> leaves [0x4000..0x5000).
         let m3 = space
             .map(
                 GpuVAddr::new(0x1000),
@@ -1083,10 +1177,8 @@ mod tests {
             ]
         );
         assert_eq!(space.mapping_count(), 2);
-        // Peak stays at 3 even after merging back to 2 mappings.
         assert_eq!(space.high_water_mappings(), 3);
 
-        // Right-trim overwrite on [0x3000..0x4000) truncates [0x1000..0x4000) -> [0x1000..0x3000).
         let m4 = space
             .map(
                 GpuVAddr::new(0x3000),
@@ -1107,7 +1199,9 @@ mod tests {
 
     #[test]
     fn unmap_handles_noop_left_right_interior_and_exact_cuts() {
-        let mut space = GmmuAddressSpace::with_config(20, 16).unwrap();
+        let mut space =
+            GmmuAddressSpace::with_config(test_handle(0), MappingEpochClock::new(), 20, 16)
+                .unwrap();
 
         let noop = space
             .unmap(GpuVAddr::new(0x1000), ByteLen::new(2 * PAGE))
@@ -1129,7 +1223,6 @@ mod tests {
             )
             .unwrap();
 
-        // Left trim: unmap [0x1000..0x3000) removes [0x2000..0x3000), leaving [0x3000..0x7000).
         let left = space
             .unmap(GpuVAddr::new(0x1000), ByteLen::new(2 * PAGE))
             .unwrap();
@@ -1145,7 +1238,6 @@ mod tests {
             }
         );
 
-        // Right trim: unmap [0x6000..0x8000) removes [0x6000..0x7000), leaving [0x3000..0x6000).
         let right = space
             .unmap(GpuVAddr::new(0x6000), ByteLen::new(2 * PAGE))
             .unwrap();
@@ -1161,7 +1253,6 @@ mod tests {
             }
         );
 
-        // Interior split: unmap [0x4000..0x5000) leaves [0x3000..0x4000) and [0x5000..0x6000).
         let mid = space
             .unmap(GpuVAddr::new(0x4000), ByteLen::new(PAGE))
             .unwrap();
@@ -1207,7 +1298,8 @@ mod tests {
 
     #[test]
     fn capacity_exceeded_is_atomic_on_map_and_unmap_splits() {
-        let mut space = GmmuAddressSpace::with_config(20, 2).unwrap();
+        let mut space =
+            GmmuAddressSpace::with_config(test_handle(0), MappingEpochClock::new(), 20, 2).unwrap();
         space
             .map(
                 GpuVAddr::new(0x1000),
@@ -1218,7 +1310,6 @@ mod tests {
         let before_epoch = space.epoch();
         assert_eq!(space.mapping_count(), 1);
 
-        // Interior overwrite would produce 3 mappings > max_mappings(2): must fail atomically.
         assert_eq!(
             space
                 .map(
@@ -1233,13 +1324,11 @@ mod tests {
         assert_eq!(space.mapping_count(), 1);
         assert_eq!(space.capacity_rejections(), 1);
 
-        // Interior unmap would split into 2 mappings (<= 2) -> succeeds.
         space
             .unmap(GpuVAddr::new(0x2000), ByteLen::new(PAGE))
             .unwrap();
         assert_eq!(space.mapping_count(), 2);
 
-        // Third disjoint mapping fails without changing existing regions.
         let epoch_at_cap = space.epoch();
         assert_eq!(
             space
@@ -1254,8 +1343,8 @@ mod tests {
         assert_eq!(space.epoch(), epoch_at_cap);
         assert_eq!(space.capacity_rejections(), 2);
 
-        // Interior unmap split at max capacity (replace 1 -> 2 mappings) also fails atomically.
-        let mut full_one = GmmuAddressSpace::with_config(20, 1).unwrap();
+        let mut full_one =
+            GmmuAddressSpace::with_config(test_handle(1), MappingEpochClock::new(), 20, 1).unwrap();
         full_one
             .map(
                 GpuVAddr::new(0x1000),
@@ -1276,9 +1365,8 @@ mod tests {
 
     #[test]
     fn translate_span_coalesces_physical_runs_preserves_discontinuities_and_supports_aliasing() {
-        let mut smmu = SmmuAddressSpace::new();
+        let mut smmu = SmmuAddressSpace::new(test_handle(0), MappingEpochClock::new());
 
-        // Zero-length span yields zero segments.
         assert_eq!(
             smmu.translate_span(DeviceAddr::new(0x123), ByteLen::ZERO)
                 .unwrap()
@@ -1286,7 +1374,6 @@ mod tests {
             Vec::new()
         );
 
-        // Map [0x1000..0x2000) -> 0xA0000 and [0x2000..0x3000) -> 0xA1000 (physically contiguous).
         smmu.map(
             DeviceAddr::new(0x1000),
             GuestPAddr::new(0xA_0000),
@@ -1299,14 +1386,12 @@ mod tests {
             ByteLen::new(PAGE),
         )
         .unwrap();
-        // Map [0x3000..0x4000) -> 0xF0000 (virtually contiguous, physically discontinuous!).
         smmu.map(
             DeviceAddr::new(0x3000),
             GuestPAddr::new(0xF_0000),
             ByteLen::new(PAGE),
         )
         .unwrap();
-        // Leave [0x4000..0x6000) unmapped, then alias [0x6000..0x7000) -> 0xA0000 (same GuestPAddr!).
         smmu.map(
             DeviceAddr::new(0x6000),
             GuestPAddr::new(0xA_0000),
@@ -1317,8 +1402,6 @@ mod tests {
         let expected_epoch = MappingEpoch::new(4);
         assert_eq!(smmu.epoch(), expected_epoch);
 
-        // Byte-exact unaligned span crossing leading hole, coalesced mapped run, discontinuous
-        // mapped run, middle hole, and aliased mapped tail.
         let segments: Vec<SpanSegment> = smmu
             .translate_span(DeviceAddr::new(0x0800), ByteLen::new(0x6000))
             .unwrap()
@@ -1350,7 +1433,6 @@ mod tests {
             ]
         );
 
-        // Unaligned start inside the first mapped page still coalesces across the boundary.
         let unaligned: Vec<SpanSegment> = smmu
             .translate_span(DeviceAddr::new(0x1234), ByteLen::new(0x1000))
             .unwrap()
@@ -1367,8 +1449,8 @@ mod tests {
 
     #[test]
     fn validated_span_detects_stale_epoch_and_computes_page_ranges() {
-        let mut gmmu = GmmuAddressSpace::new();
-        let as_handle = AddressSpaceHandle::from_raw_parts(0, 1).unwrap();
+        let as_handle = test_handle(0);
+        let mut gmmu = GmmuAddressSpace::new(as_handle, MappingEpochClock::new());
         gmmu.map(
             GpuVAddr::new(0x2000),
             GuestPAddr::new(0x30_0000),
@@ -1383,7 +1465,7 @@ mod tests {
         .unwrap();
 
         let span = gmmu
-            .validate_span(as_handle, GpuVAddr::new(0x2800), ByteLen::new(0x3000))
+            .validate_span(GpuVAddr::new(0x2800), ByteLen::new(0x3000))
             .unwrap();
         assert_eq!(span.address_space(), as_handle);
         assert_eq!(span.base_va(), GpuVAddr::new(0x2800));
@@ -1394,10 +1476,8 @@ mod tests {
         assert!(span.has_unmapped());
         assert!(!span.is_fully_mapped());
         assert_eq!(span.segments_at_validation().len(), 3);
-        assert!(span.check_current(gmmu.epoch()).is_ok());
+        assert!(span.check_current(&gmmu).is_ok());
 
-        // Mapped page ranges cover [0x30_0800..0x30_2000) -> pages [0x300, 0x302)
-        // and [0x40_0000..0x40_0800) -> pages [0x400, 0x401).
         assert_eq!(
             span.mapped_page_ranges(),
             vec![
@@ -1407,20 +1487,19 @@ mod tests {
         );
 
         let full_span = gmmu
-            .validate_span(as_handle, GpuVAddr::new(0x2000), ByteLen::new(2 * PAGE))
+            .validate_span(GpuVAddr::new(0x2000), ByteLen::new(2 * PAGE))
             .unwrap();
         assert!(full_span.is_fully_mapped());
         assert!(!full_span.has_unmapped());
         assert_eq!(full_span.mapped_len(), ByteLen::new(2 * PAGE));
         assert_eq!(full_span.unmapped_len(), ByteLen::ZERO);
 
-        // Any unmap/remap invalidates the prior ValidatedSpan.
         gmmu.unmap(GpuVAddr::new(0x5000), ByteLen::new(PAGE))
             .unwrap();
-        let stale = span.check_current(gmmu.epoch()).unwrap_err();
+        let stale = span.check_current(&gmmu).unwrap_err();
         assert_eq!(
             stale,
-            StaleSpanError {
+            StaleSpanError::EpochMismatch {
                 validated_epoch: MappingEpoch::new(2),
                 current_epoch: MappingEpoch::new(3),
             }
@@ -1430,8 +1509,110 @@ mod tests {
     }
 
     #[test]
+    fn validated_span_rejects_foreign_space_and_recreated_slot_generations() {
+        let clock = MappingEpochClock::new();
+        let mut spaces: SlotMap<AddressSpaceDomain, ()> = SlotMap::with_max_slots(4).unwrap();
+        let h_a = spaces.insert(()).unwrap();
+        let h_b = spaces.insert(()).unwrap();
+
+        let mut space_a = GmmuAddressSpace::new(h_a, clock.clone());
+        let space_b = GmmuAddressSpace::new(h_b, clock.clone());
+        space_a
+            .map(
+                GpuVAddr::new(0x1000),
+                GuestPAddr::new(0x10_0000),
+                ByteLen::new(PAGE),
+            )
+            .unwrap();
+        let span_a = space_a
+            .validate_span(GpuVAddr::new(0x1000), ByteLen::new(PAGE))
+            .unwrap();
+
+        // Even with an identical shared epoch (1), span_a is rejected by space B.
+        let err_foreign = span_a.check_current(&space_b).unwrap_err();
+        assert_eq!(
+            err_foreign,
+            StaleSpanError::AddressSpaceMismatch {
+                expected: h_a,
+                actual: h_b,
+            }
+        );
+        assert!(err_foreign.to_string().contains("address space"));
+
+        // Removing space A and recreating a fresh space in the exact same slot index bumps generation
+        // so old span_a is rejected even against the new occupant of slot 0.
+        spaces.remove(h_a).unwrap();
+        let h_a2 = spaces.insert(()).unwrap();
+        assert_eq!(h_a2.index(), h_a.index());
+        assert_ne!(h_a2.generation(), h_a.generation());
+
+        let space_a2 = GmmuAddressSpace::new(h_a2, clock);
+        let err_recreated = span_a.check_current(&space_a2).unwrap_err();
+        assert_eq!(
+            err_recreated,
+            StaleSpanError::AddressSpaceMismatch {
+                expected: h_a,
+                actual: h_a2,
+            }
+        );
+    }
+
+    #[test]
+    fn shared_mapping_epoch_clock_keeps_aliased_page_epochs_monotonic() {
+        let clock = MappingEpochClock::new();
+        let mut space_a = GmmuAddressSpace::new(test_handle(0), clock.clone());
+        let mut space_b = GmmuAddressSpace::new(test_handle(1), clock);
+        let mut ledger = PageLedger::new(
+            0x200,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+
+        let shared_paddr = GuestPAddr::new(0x10_0000);
+        let m1 = space_a
+            .map(GpuVAddr::new(0x1000), shared_paddr, ByteLen::new(PAGE))
+            .unwrap();
+        assert_eq!(m1.epoch, MappingEpoch::new(1));
+        ledger
+            .record_mapping_change(shared_paddr, ByteLen::new(PAGE), m1.epoch)
+            .unwrap();
+
+        let m2 = space_b
+            .map(GpuVAddr::new(0x2000), shared_paddr, ByteLen::new(PAGE))
+            .unwrap();
+        assert_eq!(m2.epoch, MappingEpoch::new(2));
+        ledger
+            .record_mapping_change(shared_paddr, ByteLen::new(PAGE), m2.epoch)
+            .unwrap();
+        assert_eq!(
+            ledger
+                .page_snapshot(shared_paddr.page_index())
+                .unwrap()
+                .mapping_epoch,
+            MappingEpoch::new(2)
+        );
+
+        let u3 = space_b
+            .unmap(GpuVAddr::new(0x2000), ByteLen::new(PAGE))
+            .unwrap();
+        assert_eq!(u3.epoch, MappingEpoch::new(3));
+        assert_eq!(space_a.epoch(), MappingEpoch::new(3));
+        ledger
+            .record_mapping_change(shared_paddr, ByteLen::new(PAGE), u3.epoch)
+            .unwrap();
+        assert_eq!(
+            ledger
+                .page_snapshot(shared_paddr.page_index())
+                .unwrap()
+                .mapping_epoch,
+            MappingEpoch::new(3)
+        );
+    }
+
+    #[test]
     fn epoch_exhaustion_and_error_formatting_do_not_wrap() {
-        let mut space = GmmuAddressSpace::new();
+        let mut space = GmmuAddressSpace::new(test_handle(0), MappingEpochClock::new());
         space.set_epoch_for_test(MappingEpoch::new(u64::MAX));
         assert_eq!(
             space
@@ -1462,7 +1643,6 @@ mod tests {
         );
         assert_eq!(space.mapping_count(), 1);
 
-        // PhysicalRange::page_range handles empty, valid, unaligned, and overflow inputs.
         assert_eq!(
             PhysicalRange {
                 paddr: GuestPAddr::new(0),
@@ -1524,7 +1704,9 @@ mod tests {
             DeviceAddr::new(0x2345_6000)
         );
 
-        let mut space = GmmuAddressSpace::with_config(20, 16).unwrap();
+        let mut space =
+            GmmuAddressSpace::with_config(test_handle(0), MappingEpochClock::new(), 20, 16)
+                .unwrap();
         let first = space
             .map(
                 GpuVAddr::new(0x1000),
@@ -1534,7 +1716,6 @@ mod tests {
             .unwrap();
         assert_eq!(first.replaced, Vec::new());
 
-        // Mapping strictly after [0x1000..0x2000) has r_end == start: must not touch [0x1000..0x2000).
         let adjacent = space
             .map(
                 GpuVAddr::new(0x2000),
@@ -1545,7 +1726,6 @@ mod tests {
         assert_eq!(adjacent.replaced, Vec::new());
         assert_eq!(space.mapping_count(), 2);
 
-        // Exact left-aligned trim on [0x2000..0x4000) -> [0x3000..0x4000) leaves count == 2.
         let left_exact = space
             .unmap(GpuVAddr::new(0x2000), ByteLen::new(PAGE))
             .unwrap();
@@ -1559,7 +1739,6 @@ mod tests {
         );
         assert_eq!(space.mapping_count(), 2);
 
-        // Exact right-aligned trim on [0x3000..0x5000) after extending [0x3000..0x5000).
         let _ = space
             .map(
                 GpuVAddr::new(0x3000),

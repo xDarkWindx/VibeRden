@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 
 use rules::{
-    CheckOptions, CliCommand, CrateLayer, CrateManifestInfo, TestSummary, check_tracked_paths_nul,
-    find_forbidden_pure_deps, find_untracked_rust_or_workspace_files, parse_args,
-    parse_cargo_test_counts, parse_crate_manifest, parse_workspace_members,
-    select_mutants_diff_args, usage,
+    CheckOptions, CliCommand, CrateLayer, CrateManifestInfo, TestSummary, check_mutants_outcomes,
+    check_tracked_paths_nul, find_forbidden_pure_deps, find_untracked_rust_or_workspace_files,
+    has_tracked_or_workspace_changes, parse_args, parse_cargo_test_counts, parse_crate_manifest,
+    parse_workspace_members, select_mutants_diff_args, usage,
 };
 
 const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
@@ -317,8 +317,19 @@ fn run_mutants_check(
         ));
     }
 
-    let is_dirty = !status_out.is_empty();
-    let diff_args_owned = select_mutants_diff_args(is_dirty, base_ref);
+    let is_dirty = has_tracked_or_workspace_changes(&status_out);
+    let resolved_base = match base_ref {
+        Some(base) => {
+            let (mb_ok, mb_out, mb_err) = run_capture("git", &["merge-base", base, "HEAD"], root)?;
+            let sha = mb_out.trim().to_owned();
+            if !mb_ok || sha.is_empty() {
+                return Err(format!("`git merge-base {base} HEAD` failed:\n{mb_err}"));
+            }
+            Some(sha)
+        }
+        None => None,
+    };
+    let diff_args_owned = select_mutants_diff_args(is_dirty, resolved_base.as_deref());
     let diff_args: Vec<&str> = diff_args_owned.iter().map(String::as_str).collect();
     let (diff_ok, diff_text, diff_err) = run_capture("git", &diff_args, root)?;
     if !diff_ok {
@@ -358,7 +369,27 @@ fn run_mutants_check(
         cargo,
         &["mutants", "--no-shuffle", "--in-diff", &diff_path],
         root,
-    )
+    )?;
+    verify_mutants_outcomes(root)
+}
+
+fn verify_mutants_outcomes(root: &Path) -> Result<(), String> {
+    let out_dir = root.join("mutants.out");
+    let read_outcome = |name: &str| -> Result<String, String> {
+        let p = out_dir.join(name);
+        fs::read_to_string(&p).map_err(|err| format!("failed to read {}: {err}", p.display()))
+    };
+    let outcomes = check_mutants_outcomes(
+        &read_outcome("caught.txt")?,
+        &read_outcome("missed.txt")?,
+        &read_outcome("timeout.txt")?,
+        &read_outcome("unviable.txt")?,
+    )?;
+    out_line(&format!(
+        "mutants ok: caught={}, missed={}, timeout={}, unviable={}",
+        outcomes.caught, outcomes.missed, outcomes.timeout, outcomes.unviable
+    ));
+    Ok(())
 }
 
 fn run_check(opts: &CheckOptions) -> Result<(), String> {

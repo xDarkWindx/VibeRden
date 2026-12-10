@@ -133,17 +133,19 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CliCommand, String> {
 }
 
 fn strip_toml_comment(line: &str) -> &str {
-    let mut in_quotes = false;
+    let mut quote: Option<char> = None;
     let mut escaped = false;
     for (idx, ch) in line.char_indices() {
         if escaped {
             escaped = false;
             continue;
         }
-        match ch {
-            '\\' if in_quotes => escaped = true,
-            '"' => in_quotes = !in_quotes,
-            '#' if !in_quotes => return line.get(..idx).unwrap_or(line),
+        match (quote, ch) {
+            (Some('"'), '\\') => escaped = true,
+            (Some('"'), '"') | (Some('\''), '\'') => quote = None,
+            (None, '"') => quote = Some('"'),
+            (None, '\'') => quote = Some('\''),
+            (None, '#') => return line.get(..idx).unwrap_or(line),
             _ => {}
         }
     }
@@ -154,10 +156,23 @@ fn parse_quoted_strings(text: &str) -> Result<Vec<String>, String> {
     let mut result = Vec::new();
     let mut chars = text.chars();
     while let Some(ch) = chars.next() {
+        if ch.is_whitespace() || ch == ',' {
+            continue;
+        }
         if ch == '"' {
             let mut value = String::new();
             let mut closed = false;
+            let mut escaped = false;
             for inner in chars.by_ref() {
+                if escaped {
+                    value.push(inner);
+                    escaped = false;
+                    continue;
+                }
+                if inner == '\\' {
+                    escaped = true;
+                    continue;
+                }
                 if inner == '"' {
                     closed = true;
                     break;
@@ -168,6 +183,24 @@ fn parse_quoted_strings(text: &str) -> Result<Vec<String>, String> {
                 return Err(String::from("unterminated string literal in Cargo.toml"));
             }
             result.push(value);
+        } else if ch == '\'' {
+            let mut value = String::new();
+            let mut closed = false;
+            for inner in chars.by_ref() {
+                if inner == '\'' {
+                    closed = true;
+                    break;
+                }
+                value.push(inner);
+            }
+            if !closed {
+                return Err(String::from("unterminated literal string in Cargo.toml"));
+            }
+            result.push(value);
+        } else {
+            return Err(format!(
+                "unexpected token `{ch}` inside `[workspace] members` in Cargo.toml"
+            ));
         }
     }
     Ok(result)
@@ -544,11 +577,66 @@ pub(crate) fn parse_cargo_test_counts(output: &str) -> TestSummary {
     summary
 }
 
+pub(crate) fn has_tracked_or_workspace_changes(porcelain_z: &str) -> bool {
+    let mut entries = porcelain_z.split('\0');
+    while let Some(entry) = entries.next() {
+        if entry.is_empty() {
+            continue;
+        }
+        let bytes = entry.as_bytes();
+        if matches!(bytes.first(), Some(b'R' | b'C')) || matches!(bytes.get(1), Some(b'R' | b'C')) {
+            let _ = entries.next();
+            return true;
+        }
+        if !entry.starts_with("?? ") {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MutantOutcomes {
+    pub(crate) caught: usize,
+    pub(crate) missed: usize,
+    pub(crate) timeout: usize,
+    pub(crate) unviable: usize,
+}
+
+pub(crate) fn check_mutants_outcomes(
+    caught_txt: &str,
+    missed_txt: &str,
+    timeout_txt: &str,
+    unviable_txt: &str,
+) -> Result<MutantOutcomes, String> {
+    let count = |txt: &str| txt.lines().filter(|l| !l.trim().is_empty()).count();
+    let outcomes = MutantOutcomes {
+        caught: count(caught_txt),
+        missed: count(missed_txt),
+        timeout: count(timeout_txt),
+        unviable: count(unviable_txt),
+    };
+    if outcomes.missed > 0 || outcomes.timeout > 0 {
+        return Err(format!(
+            "mutation check failed: missed={}, timeout={}, caught={}, unviable={}",
+            outcomes.missed, outcomes.timeout, outcomes.caught, outcomes.unviable
+        ));
+    }
+    if outcomes.caught == 0 {
+        return Err(format!(
+            "mutation check rejected: zero caught mutants (unviable={})",
+            outcomes.unviable
+        ));
+    }
+    Ok(outcomes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        CheckOptions, CliCommand, CrateLayer, CrateManifestInfo, TestSummary,
-        check_tracked_paths_nul, find_forbidden_pure_deps, find_untracked_rust_or_workspace_files,
+        CheckOptions, CliCommand, CrateLayer, CrateManifestInfo, MutantOutcomes, TestSummary,
+        check_mutants_outcomes, check_tracked_paths_nul, find_forbidden_pure_deps,
+        find_untracked_rust_or_workspace_files, has_tracked_or_workspace_changes,
         is_forbidden_tracked_path, parse_args, parse_cargo_test_counts, parse_crate_manifest,
         parse_workspace_members, select_mutants_diff_args, strip_toml_comment, usage,
     };
@@ -928,5 +1016,46 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             })
             .is_green()
         );
+    }
+
+    #[test]
+    fn single_quoted_members_unquoted_tokens_and_mutants_guards_behave_strictly() {
+        assert_eq!(
+            strip_toml_comment("members = ['a#b'] # comment"),
+            "members = ['a#b'] "
+        );
+        assert_eq!(
+            parse_workspace_members(
+                "[workspace]\nmembers = [\"crates/a\", 'crates/b', 'crates/c#1']\n"
+            ),
+            Ok(vec![
+                String::from("crates/a"),
+                String::from("crates/b"),
+                String::from("crates/c#1"),
+            ])
+        );
+        assert!(parse_workspace_members("[workspace]\nmembers = [bare_token]\n").is_err());
+        assert!(parse_workspace_members("[workspace]\nmembers = ['unterminated]\n").is_err());
+
+        assert!(!has_tracked_or_workspace_changes(
+            "?? notes.txt\0?? docs/scratch.md\0"
+        ));
+        assert!(has_tracked_or_workspace_changes(
+            "?? notes.txt\0 M crates/viberden-types/src/lib.rs\0"
+        ));
+
+        let ok_outcomes = check_mutants_outcomes("m1\nm2\n", "", "", "u1\n").unwrap();
+        assert_eq!(
+            ok_outcomes,
+            MutantOutcomes {
+                caught: 2,
+                missed: 0,
+                timeout: 0,
+                unviable: 1,
+            }
+        );
+        assert!(check_mutants_outcomes("", "", "", "u1\nu2\n").is_err());
+        assert!(check_mutants_outcomes("m1\n", "m2\n", "", "").is_err());
+        assert!(check_mutants_outcomes("m1\n", "", "t1\n", "").is_err());
     }
 }

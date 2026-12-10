@@ -2,11 +2,14 @@
 
 **Classe:** Contrato (`docs/roles/orchestrator.md` §1) — cria o crate público da Camada 1
 `viberden-gpu-core` (`#![forbid(unsafe_code)]`) e fixa o contrato completo do formato `.vrtrace` v1.
-Em resposta ao `[B6]` da revisão de desenho, o escopo fica fatiado **antes de codar** em dois
-sub-lotes independentes, cada um verde, mutado e revisado separadamente na `dev` com teto ≤ ~400–450
-LOC de produção (fora testes):
-- **`0.6a1`:** modelo de domínio `.vrtrace` v1, limites, máquina de validação de snapshot/stream,
-  `VrTraceWriter` (deduplicação `XXH3-128` + omissão de zeros) e `materialize_snapshot_memory`.
+Em resposta ao `[B6]` da revisão de desenho e à medição de linhas de `types.rs` sob `rustfmt`, o
+escopo fica fatiado **antes de commitar** em três sub-lotes independentes, cada um verde, mutado e
+revisado separadamente na `dev` com teto ≤ ~420 LOC de código de produção (fora testes/comentários):
+- **`0.6a1a`:** workspace + `viberden-gpu-core` + tipos públicos `.vrtrace` v1, limites, validação
+  de metadados/limites e erros (`types.rs`).
+- **`0.6a1b`:** máquina de validação de snapshot/stream (`VrTraceValidator`), `VrTraceWriter`
+  (deduplicação `XXH3-128` + omissão de zeros + tabela unificada de faixas `[D1]`),
+  `VrTraceDocument` e `materialize_snapshot_memory` (`mod.rs`).
 - **`0.6a2`:** codec JSON estrito (RFC 8259) para `VrTraceMetadata`, framing binário LE fixo,
   `Lz4Chunks` (`lz4_flex`), checksum `XXH3-128` do envelope e `encode_trace`/`decode_trace`.
 
@@ -14,21 +17,29 @@ LOC de produção (fora testes):
 
 ## 1. Superfície declarada (por sub-lote)
 
-### Sub-lote `0.6a1` (≤ ~420 LOC de produção)
+### Sub-lote `0.6a1a` (≤ ~420 LOC de código de produção)
 Arquivos:
 - `docs/architecture.md` (§9 já atualizado no commit de desenho)
 - `docs/tasks/lote-0.6a.md` (este desenho; `git rm` ao fechar `0.6a2`)
 - `Cargo.toml` + `Cargo.lock` (membro `crates/viberden-gpu-core`; dep Rust pura `xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh3"] }`)
 - `crates/viberden-gpu-core/Cargo.toml` (`layer = "pure"`, `[lints] workspace = true`, deps: `viberden-types`, `xxhash-rust`)
 - `crates/viberden-gpu-core/src/lib.rs` (`#![forbid(unsafe_code)]`, re-exporta `vrtrace`)
-- `crates/viberden-gpu-core/src/vrtrace/types.rs` (constantes, structs/enums públicos, limites, erros)
-- `crates/viberden-gpu-core/src/vrtrace/mod.rs` (`VrTraceValidator`, `VrTraceWriter`, `VrTraceDocument` com campos privados e acessores, `materialize_snapshot_memory`)
+- `crates/viberden-gpu-core/src/vrtrace/mod.rs` (casca mínima re-exportando `types`)
+- `crates/viberden-gpu-core/src/vrtrace/types.rs` (constantes, structs/enums públicos, limites, validação de metadados/limites, erros)
 
-Itens `pub` do `0.6a1`:
-- Constantes: `VRTRACE_MAGIC`, `VRTRACE_FORMAT_VERSION`, `DEFAULT_LZ4_CHUNK_BYTES`, `MAX_SUBCHANNEL` (`7`), `MIN_TRACE_ADDRESS_BITS` (`13`), `MAX_TRACE_ADDRESS_BITS` (`48`)
-- Tipos: `Xxh3Hash128`, `VrTraceCodec`, `VrTraceMetadata`, `VrTraceLimits`, `AddressSpaceKind`, `PixelFormat`, `PresentTransform`, `SurfaceMemoryLayout`, `SurfaceBacking`, `SurfaceRect`, `RegWrite`, `MacroPosition`, `SyncpointState`, `EngineState`, `PresentLayer`, `VrTraceRecord`, `VrTraceDocument`, `VrTraceWriter`, `VrTraceError`
+Itens `pub` do `0.6a1a`:
+- Constantes: `VRTRACE_MAGIC: [u8; 8]`, `VRTRACE_FORMAT_VERSION: u32` (`1`), `DEFAULT_LZ4_CHUNK_BYTES: u32`, `MAX_SUBCHANNEL: u8` (`7`), `MIN_TRACE_ADDRESS_BITS: u32` (`13`), `MAX_TRACE_ADDRESS_BITS: u32` (`48`)
+- Tipos: `Xxh3Hash128`, `VrTraceCodec`, `VrTraceMetadata`, `VrTraceLimits`, `AddressSpaceKind`, `PixelFormat`, `PresentTransform`, `SurfaceMemoryLayout`, `SurfaceBacking`, `SurfaceRect`, `RegWrite`, `MacroPosition`, `SyncpointState`, `EngineState`, `PresentLayer`, `VrTraceRecord`, `VrTraceError` (nota: `AddressSpaceCreate.address_bits: u32` alinha 1:1 com `viberden-memory-model::AddressSpace::address_bits()`; no wire do `0.6a2` vai como `u8` validado em `13..=48`).
 
-### Sub-lote `0.6a2` (≤ ~420 LOC de produção)
+### Sub-lote `0.6a1b` (≤ ~350 LOC de código de produção)
+Arquivos:
+- `crates/viberden-gpu-core/src/lib.rs` (re-exporta `VrTraceDocument`, `VrTraceWriter`)
+- `crates/viberden-gpu-core/src/vrtrace/mod.rs` (`VrTraceValidator`, `VrTraceWriter`, `VrTraceDocument` com campos privados e acessores — `snapshot_records()` incluindo `SnapshotEnd` e `stream_records()` do registro seguinte até `End` como partição exata de `records()`, mais `materialize_snapshot_memory`)
+
+Itens `pub` adicionais do `0.6a1b`:
+- `vrtrace::{VrTraceDocument, VrTraceWriter}`
+
+### Sub-lote `0.6a2` (≤ ~420 LOC de código de produção)
 Arquivos:
 - `Cargo.toml` + `Cargo.lock` (adiciona `lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }`)
 - `crates/viberden-gpu-core/Cargo.toml` (adiciona `lz4_flex`)

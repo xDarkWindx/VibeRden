@@ -945,7 +945,7 @@ impl PageLedger {
             };
             let chunk_base = chunk_idx.saturating_mul(CHUNK_PAGES_U64);
             for (gp_raw, rec) in (chunk_base..).zip(chunk.iter()) {
-                if rec.live_buffers > 0 || rec.live_images > 0 {
+                if rec.live_buffers != 0 || rec.live_images != 0 {
                     host_pages.push(self.host_page_size.host_page_of(PageIndex::new(gp_raw)));
                 }
             }
@@ -5319,6 +5319,121 @@ mod tests {
                 )
                 .unwrap(),
             (false, false)
+        );
+    }
+
+    #[test]
+    fn page_would_keep_producer_requires_matching_gen_and_work_seq() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(4, host_4k, PageRewatchConfig::Always).unwrap();
+        let owner = test_buf_prod(122);
+        let (tok, _) = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::new(0x200),
+                ByteLen::new(0x600),
+                WorkSeq::new(5),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+
+        assert_eq!(
+            ledger
+                .page_would_keep_producer_after_landing(
+                    PageIndex::ZERO,
+                    owner,
+                    tok[0].arm_gen.saturating_add(1),
+                    WorkSeq::new(5),
+                    &[(0x200, 0x800)],
+                )
+                .unwrap(),
+            (false, true)
+        );
+        assert_eq!(
+            ledger
+                .page_would_keep_producer_after_landing(
+                    PageIndex::ZERO,
+                    owner,
+                    tok[0].arm_gen,
+                    WorkSeq::new(4),
+                    &[(0x200, 0x800)],
+                )
+                .unwrap(),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn watch_write_ranges_preserves_kept_pages_without_churn() {
+        let cfg = PageRewatchConfig::learned(1, 2).unwrap();
+        let mut ledger = PageLedger::new(8, HostPageSize::new(4096).unwrap(), cfg).unwrap();
+        let owner = test_buf_owner(93);
+        let _ = ledger
+            .watch_write_ranges(owner, &[(GuestPAddr::ZERO, ByteLen::new(PAGE))])
+            .unwrap();
+        ledger
+            .rearm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE))
+            .unwrap();
+        ledger
+            .record_guest_ram_write(
+                GuestPAddr::ZERO,
+                ByteLen::new(32),
+                EmulatorWriteKind::CpuTrapWrite,
+                Some(FrameId::new(1)),
+            )
+            .unwrap();
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Volatile
+        );
+
+        let _ = ledger
+            .watch_write_ranges(
+                owner,
+                &[
+                    (GuestPAddr::ZERO, ByteLen::new(PAGE)),
+                    (GuestPAddr::new(PAGE), ByteLen::new(PAGE)),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Volatile
+        );
+        assert_eq!(
+            ledger.page_snapshot(PageIndex::ZERO).unwrap().watch_buffers,
+            1
+        );
+
+        ledger.set_refcounts_for_test(PageIndex::new(1), 0, 0, u32::MAX, 0);
+        let _ = ledger
+            .watch_write_ranges(
+                owner,
+                &[
+                    (GuestPAddr::new(PAGE), ByteLen::new(PAGE)),
+                    (GuestPAddr::new(2 * PAGE), ByteLen::new(PAGE)),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(1))
+                .unwrap()
+                .watch_buffers,
+            u32::MAX
+        );
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(2))
+                .unwrap()
+                .watch_buffers,
+            1
         );
     }
 }

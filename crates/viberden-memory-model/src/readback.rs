@@ -370,8 +370,10 @@ pub fn plan_safe_landing(
         let range_end = range_start.saturating_add(range.len.get());
         let start_page = PageIndex::from_paddr(range.paddr).get();
         let end_page = range_end.div_ceil(GUEST_PAGE_SIZE);
-        for page_raw in start_page..end_page {
-            let page = PageIndex::new(page_raw);
+        for (&page, &token) in
+            tokens_by_page.range(PageIndex::new(start_page)..PageIndex::new(end_page))
+        {
+            let page_raw = page.get();
             let slice_start = range_start.max(page_raw.saturating_mul(GUEST_PAGE_SIZE));
             let slice_end =
                 range_end.min(page_raw.saturating_add(1).saturating_mul(GUEST_PAGE_SIZE));
@@ -379,9 +381,6 @@ pub fn plan_safe_landing(
                 .entry(page)
                 .or_default()
                 .push((slice_start, slice_end));
-            let Some(&token) = tokens_by_page.get(&page) else {
-                continue;
-            };
             let slice_staging = range
                 .staging_offset
                 .get()
@@ -746,18 +745,14 @@ fn intersect_intervals(
             if al_start >= slice_end {
                 break;
             }
-            if al_start > cursor {
-                skipped_total = skipped_total.saturating_add(al_start.saturating_sub(cursor));
-            }
+            skipped_total = skipped_total.saturating_add(al_start.saturating_sub(cursor));
             let ov_start = cursor.max(al_start);
             let ov_end = slice_end.min(al_end);
             let emit_staging = slice_staging.saturating_add(ov_start.saturating_sub(slice_start));
             out.push((ov_start, ov_end, emit_staging));
             cursor = ov_end;
         }
-        if cursor < slice_end {
-            skipped_total = skipped_total.saturating_add(slice_end.saturating_sub(cursor));
-        }
+        skipped_total = skipped_total.saturating_add(slice_end.saturating_sub(cursor));
     }
 
     (out, skipped_total)
@@ -2467,6 +2462,8 @@ mod tests {
             stale_res.plan.skipped_inactive_owner_bytes,
             ByteLen::new(PAGE)
         );
+        assert_eq!(stale_res.plan.pages_to_disarm, Vec::<PageIndex>::new());
+        assert_eq!(stale_res.plan.pages_kept_producer, vec![PageIndex::new(1)]);
         assert_eq!(stale_res.superseded_disarms, 1);
         assert_eq!(
             ledger

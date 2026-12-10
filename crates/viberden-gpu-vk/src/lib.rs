@@ -3,9 +3,18 @@
 //! Pure contract submodules carry `#![forbid(unsafe_code)]` and run headlessly without a Vulkan
 //! driver; future `unsafe` `ash` FFI submodules live alongside them inside this crate.
 
+pub mod device_policy;
+
 use std::{error::Error, fmt};
 
 use viberden_gpu_core::PixelFormat;
+
+pub use device_policy::{
+    DRIVER_QUIRKS, DeviceCaps, DeviceFacts, DeviceFeatureBits, DevicePolicy, DeviceType, DriverId,
+    DriverQuirkSpec, DriverVersion, QuirkEffect, QuirkLogEntry, QuirkMatch, VENDOR_AMD, VENDOR_ARM,
+    VENDOR_INTEL, VENDOR_MESA, VENDOR_NVIDIA, VENDOR_QUALCOMM, VulkanApiVersion,
+    decode_driver_version, evaluate_device_policy, evaluate_device_policy_with_quirks,
+};
 
 /// Typed error returned by pure Vulkan contracts (`0.6c`) and the Vulkan backend (`0.6d`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,38 +52,25 @@ pub enum VkBackendError {
 impl fmt::Display for VkBackendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingBaselineFeature(feat) => {
-                write!(f, "missing Vulkan 1.3 baseline feature: {feat}")
+            Self::MissingBaselineFeature(x) => write!(f, "missing Vulkan 1.3 baseline: {x}"),
+            Self::ValidationLayerUnavailable(x) => write!(f, "validation unavailable: {x}"),
+            Self::ValidationError(m) => write!(f, "Vulkan validation error: {m}"),
+            Self::VulkanApi { op, code } => write!(f, "Vulkan `{op}` failed: VkResult({code})"),
+            Self::InvalidExtensionName(n) => write!(f, "invalid Vulkan extension name: `{n}`"),
+            Self::UnsupportedSwapchainFormat(p) => write!(f, "unsupported swapchain format: {p:?}"),
+            Self::SwapchainNotSuspended => write!(f, "swapchain not suspended"),
+            Self::SwapchainStateViolation(r) => write!(f, "swapchain state violation: {r}"),
+            Self::InvalidSwapchainExtent {
+                width: w,
+                height: h,
+            } => {
+                write!(f, "invalid swapchain extent: {w}x{h}")
             }
-            Self::ValidationLayerUnavailable(layer) => {
-                write!(f, "Vulkan validation layer unavailable: {layer}")
-            }
-            Self::ValidationError(msg) => write!(f, "Vulkan validation error: {msg}"),
-            Self::VulkanApi { op, code } => {
-                write!(f, "Vulkan API `{op}` failed with VkResult({code})")
-            }
-            Self::InvalidExtensionName(name) => {
-                write!(f, "invalid Vulkan extension name: `{name}`")
-            }
-            Self::UnsupportedSwapchainFormat(fmt_kind) => {
-                write!(f, "unsupported swapchain pixel format: {fmt_kind:?}")
-            }
-            Self::SwapchainNotSuspended => {
-                write!(f, "swapchain must be suspended before resize or detach")
-            }
-            Self::SwapchainStateViolation(reason) => {
-                write!(f, "swapchain state violation: {reason}")
-            }
-            Self::InvalidSwapchainExtent { width, height } => {
-                write!(f, "invalid swapchain extent: {width}x{height}")
-            }
-            Self::RecorderStateViolation(reason) => {
-                write!(f, "recorder state violation: {reason}")
-            }
-            Self::UnsupportedPacket(kind) => write!(f, "unsupported render packet: {kind}"),
+            Self::RecorderStateViolation(r) => write!(f, "recorder state violation: {r}"),
+            Self::UnsupportedPacket(k) => write!(f, "unsupported render packet: {k}"),
             Self::FenceExhausted => write!(f, "GPU fence sequence exhausted"),
-            Self::UnknownResourceHandle(kind) => write!(f, "unknown resource handle: {kind}"),
-            Self::ReadbackError(msg) => write!(f, "GPU readback error: {msg}"),
+            Self::UnknownResourceHandle(k) => write!(f, "unknown resource handle: {k}"),
+            Self::ReadbackError(m) => write!(f, "GPU readback error: {m}"),
         }
     }
 }
@@ -98,14 +94,11 @@ mod tests {
         let cases: [(VkBackendError, &[&str]); 14] = [
             (
                 VkBackendError::MissingBaselineFeature("dynamic_rendering"),
-                &["missing Vulkan 1.3 baseline feature", "dynamic_rendering"],
+                &["missing Vulkan 1.3 baseline", "dynamic_rendering"],
             ),
             (
                 VkBackendError::ValidationLayerUnavailable("VK_LAYER_KHRONOS_validation"),
-                &[
-                    "validation layer unavailable",
-                    "VK_LAYER_KHRONOS_validation",
-                ],
+                &["validation unavailable", "VK_LAYER_KHRONOS_validation"],
             ),
             (
                 VkBackendError::ValidationError(String::from("VUID-04007")),
@@ -124,11 +117,11 @@ mod tests {
             ),
             (
                 VkBackendError::UnsupportedSwapchainFormat(PixelFormat::Rgb565Unorm),
-                &["unsupported swapchain pixel format", "Rgb565Unorm"],
+                &["unsupported swapchain format", "Rgb565Unorm"],
             ),
             (
                 VkBackendError::SwapchainNotSuspended,
-                &["swapchain must be suspended"],
+                &["swapchain not suspended"],
             ),
             (
                 VkBackendError::SwapchainStateViolation("acquire_while_detached"),

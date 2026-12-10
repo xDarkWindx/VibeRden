@@ -407,28 +407,29 @@ impl SessionLifecycle {
         G: FnOnce() -> PhaseReport,
         B: FnOnce() -> PhaseReport,
     {
-        let current = self.state();
-        if current == SessionState::Stopped {
-            self.repeated_shutdowns.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
-        if !matches!(current, SessionState::Idle | SessionState::Running) {
-            self.record_violation(SessionViolation::InvalidTransition);
-            return None;
-        }
-
-        if self
-            .state
-            .compare_exchange(
-                current as u8,
-                SessionState::StoppingProducers as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            self.record_violation(SessionViolation::InvalidTransition);
-            return None;
+        loop {
+            let current = self.state();
+            if current == SessionState::Stopped {
+                // Relaxed is safe: counter is monotonic telemetry; exact total is read after joins.
+                self.repeated_shutdowns.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            if !matches!(current, SessionState::Idle | SessionState::Running) {
+                self.record_violation(SessionViolation::InvalidTransition);
+                return None;
+            }
+            if self
+                .state
+                .compare_exchange(
+                    current as u8,
+                    SessionState::StoppingProducers as u8,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                break;
+            }
         }
 
         let t0 = clock_ns();
@@ -474,12 +475,15 @@ impl SessionLifecycle {
 
     /// Adds `count` to the atomic counter for `kind`.
     pub fn record_discard(&self, kind: SessionDiscard, count: u64) {
+        // Relaxed is safe: monotonic diagnostic counter; concurrent readers tolerate slightly stale
+        // values and exact totals are established once all session threads join at `Stopped`.
         self.discard_slot(kind).fetch_add(count, Ordering::Relaxed);
     }
 
     /// Reads the discard counter for `kind`.
     #[must_use]
     pub fn discard_count(&self, kind: SessionDiscard) -> u64 {
+        // Relaxed is safe: concurrent readers tolerate stale telemetry; exact after `Stopped`.
         self.discard_slot(kind).load(Ordering::Relaxed)
     }
 
@@ -495,12 +499,14 @@ impl SessionLifecycle {
 
     /// Increments the atomic violation counter for `kind`.
     pub fn record_violation(&self, kind: SessionViolation) {
+        // Relaxed is safe: monotonic diagnostic counter; exact totals read after `Stopped`.
         self.violation_slot(kind).fetch_add(1, Ordering::Relaxed);
     }
 
     /// Reads the violation counter for `kind`.
     #[must_use]
     pub fn violation_count(&self, kind: SessionViolation) -> u64 {
+        // Relaxed is safe: concurrent readers tolerate stale telemetry; exact after `Stopped`.
         self.violation_slot(kind).load(Ordering::Relaxed)
     }
 
@@ -517,6 +523,7 @@ impl SessionLifecycle {
     /// Number of idempotent `shutdown()` calls observed after reaching `Stopped`.
     #[must_use]
     pub fn repeated_shutdowns(&self) -> u64 {
+        // Relaxed is safe: monotonic counter, exact after `Stopped`.
         self.repeated_shutdowns.load(Ordering::Relaxed)
     }
 
@@ -696,10 +703,12 @@ mod tests {
                 },
                 || {
                     assert_eq!(lc.state(), SessionState::StoppingGpu);
+                    assert!(!lc.accept_producer_submission());
                     PhaseReport { remaining_armed: 2 }
                 },
                 || {
                     assert_eq!(lc.state(), SessionState::DrainingBackend);
+                    assert!(!lc.accept_producer_submission());
                     PhaseReport { remaining_armed: 3 }
                 },
             )
@@ -738,17 +747,17 @@ mod tests {
         // Submission after Stopped records PostStopSubmission + RejectedSubmissions.
         assert!(!lc.accept_producer_submission());
         assert_eq!(lc.violation_count(SessionViolation::PostStopSubmission), 1);
-        assert_eq!(lc.discard_count(SessionDiscard::RejectedSubmissions), 3);
+        assert_eq!(lc.discard_count(SessionDiscard::RejectedSubmissions), 5);
         assert_eq!(lc.total_violations(), 7);
 
         // Record every discard bucket and verify total_discards + summary formatting.
         for &kind in SessionDiscard::ALL {
             lc.record_discard(kind, 2);
         }
-        assert_eq!(lc.total_discards(), 3 + 9 * 2);
+        assert_eq!(lc.total_discards(), 5 + 9 * 2);
         assert_eq!(
             lc.format_summary(),
-            "[Session] state=Stopped exit=clean discards=21 violations=7 repeated_shutdowns=1"
+            "[Session] state=Stopped exit=clean discards=23 violations=7 repeated_shutdowns=1"
         );
     }
 

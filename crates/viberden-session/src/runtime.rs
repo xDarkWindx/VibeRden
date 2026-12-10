@@ -17,7 +17,7 @@ use crate::health::{
     FrameTelemetryInput, GuestHealth, IntrusiveTools, TelemetrySnapshot,
     benchmark_invalidation_reasons,
 };
-use crate::lifecycle::{SessionDiscard, SessionId, SessionLifecycle, SessionState};
+use crate::lifecycle::{SessionDiscard, SessionId, SessionLifecycle};
 
 /// OS scheduling priority class requested at the single thread-spawn point (§5.3 item 6, §8.6.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -275,15 +275,9 @@ impl Runtime {
             presented_frames: 0,
             publish_seq: PublishSeq::ZERO,
             surface_attached: false,
-            pause: PauseState::default(),
+            user_paused: false,
         }
     }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct PauseState {
-    user: bool,
-    detached_surface: bool,
 }
 
 /// Single owner of all state belonging to one emulation or replay session (`docs/architecture.md` §3).
@@ -307,7 +301,7 @@ pub struct Session {
     presented_frames: u64,
     publish_seq: PublishSeq,
     surface_attached: bool,
-    pause: PauseState,
+    user_paused: bool,
 }
 
 impl Session {
@@ -353,7 +347,7 @@ impl Session {
         &self.policies
     }
 
-    /// Mutable access for runtime `downgrade_to_exact` calls.
+    /// Mutable access for runtime `downgrade_to_exact` / `set_quiescent` calls.
     #[must_use]
     pub const fn policies_mut(&mut self) -> &mut PolicySet {
         &mut self.policies
@@ -454,66 +448,63 @@ impl Session {
         self.surface_attached
     }
 
-    /// Marks the presentation surface attached and lifts any detach-induced pause without altering user pause.
+    /// Marks the presentation surface attached (automatically lifting detach pause without altering user pause).
     pub const fn on_surface_attached(&mut self) {
         self.surface_attached = true;
-        self.pause.detached_surface = false;
     }
 
-    /// Marks the presentation surface detached and applies `PolicyId::DetachedSurface` (`pause` vs `discard`, §15).
-    pub fn on_surface_detached(&mut self) {
+    /// Marks the presentation surface detached (detach pause derives live from `PolicyId::DetachedSurface`, §15).
+    pub const fn on_surface_detached(&mut self) {
         self.surface_attached = false;
-        self.sync_detached_pause_state();
     }
 
     /// Pauses guest execution on explicit user/control request (independent of surface detach pause).
     pub const fn pause_by_user(&mut self) {
-        self.pause.user = true;
+        self.user_paused = true;
     }
 
     /// Clears user-requested pause (session remains paused if surface is detached under `detached_surface=pause`).
     pub const fn resume_by_user(&mut self) {
-        self.pause.user = false;
+        self.user_paused = false;
     }
 
     /// Returns `true` iff guest execution is currently paused (for either user or detached-surface reason).
     #[must_use]
-    pub const fn is_paused(&self) -> bool {
-        self.pause.user || self.pause.detached_surface
+    pub fn is_paused(&self) -> bool {
+        self.user_paused || self.is_detached_paused()
     }
 
     /// Returns `true` iff user-requested pause is active.
     #[must_use]
     pub const fn is_user_paused(&self) -> bool {
-        self.pause.user
+        self.user_paused
     }
 
-    /// Returns `true` iff pause was triggered by `detached_surface=pause`.
+    /// Returns `true` iff no surface is attached and effective `detached_surface` policy is `pause`.
+    ///
+    /// Derived directly from live state + `PolicySet` so boot state and `policies_mut()` mutations
+    /// can never desynchronize from the effective policy (`PRINCIPLES.md`).
     #[must_use]
-    pub const fn is_detached_paused(&self) -> bool {
-        self.pause.detached_surface
+    pub fn is_detached_paused(&self) -> bool {
+        !self.surface_attached && self.policies.mode_name(PolicyId::DetachedSurface) == "pause"
     }
 
-    /// Updates a `Quiescent` policy and immediately synchronizes derived session state (such as
-    /// `detached_surface` pause behavior while detached).
+    /// Updates a `Quiescent` policy on this session.
     pub fn set_quiescent_policy(
         &mut self,
         id: PolicyId,
         mode_name: &str,
         origin: PolicyOrigin,
     ) -> Result<Vec<PolicyProblem>, PolicyProblem> {
-        let warnings = self.policies.set_quiescent(id, mode_name, origin)?;
-        if id == PolicyId::DetachedSurface && !self.surface_attached {
-            self.sync_detached_pause_state();
-        }
-        Ok(warnings)
+        self.policies.set_quiescent(id, mode_name, origin)
     }
 
     /// Handles one guest present without ever stalling when no presentation surface is attached (§15).
+    ///
+    /// Delegates lifecycle gating to [`SessionLifecycle::accept_producer_submission`] so `Idle` and
+    /// `Stopped` presents record their exact lifecycle violations alongside `RejectedSubmissions`.
     pub fn on_guest_present(&mut self) -> PresentDisposition {
-        if self.lifecycle.state() != SessionState::Running {
-            self.lifecycle
-                .record_discard(SessionDiscard::RejectedSubmissions, 1);
+        if !self.lifecycle.accept_producer_submission() {
             return PresentDisposition::RejectedStopped;
         }
         if !self.surface_attached {
@@ -566,6 +557,9 @@ impl Session {
     }
 
     /// Formats the mandatory fixed startup log block required by `docs/architecture.md` §10.2.
+    ///
+    /// Escapes `title_name` (`{:?}`) so quotes or newlines from guest NACP metadata cannot inject
+    /// fake log lines or break fixed header parsers.
     #[must_use]
     pub fn format_startup_log_block(&self) -> String {
         let platform_str = match self.platform {
@@ -579,7 +573,7 @@ impl Session {
             tools.join(",")
         };
         format!(
-            "{}\n[Session] id={} title_id={} title=\"{}\" platform={} mem_gib={} app_cores={} user_profile={} tools={}\n{}",
+            "{}\n[Session] id={} title_id={} title={:?} platform={} mem_gib={} app_cores={} user_profile={} tools={}\n{}",
             self.build_info.format_header_line(),
             self.id,
             self.title_id,
@@ -608,10 +602,6 @@ impl Session {
             self.health.svc_breaks,
             self.health.verify_mismatches,
         )
-    }
-
-    fn sync_detached_pause_state(&mut self) {
-        self.pause.detached_surface = self.policies.mode_name(PolicyId::DetachedSurface) == "pause";
     }
 }
 
@@ -819,7 +809,13 @@ mod tests {
             intrusive_tools: IntrusiveTools::default(),
         });
 
-        // Present before Running is rejected.
+        // Newly opened session has no surface under default `detached_surface=pause` -> paused immediately ([B1]).
+        assert!(!session.is_surface_attached());
+        assert!(!session.is_user_paused());
+        assert!(session.is_detached_paused());
+        assert!(session.is_paused());
+
+        // Present in Idle is rejected AND records OutOfOrderOperation via accept_producer_submission ([B2]).
         assert_eq!(
             session.on_guest_present(),
             PresentDisposition::RejectedStopped
@@ -830,20 +826,20 @@ mod tests {
                 .discard_count(SessionDiscard::RejectedSubmissions),
             1
         );
+        assert_eq!(
+            session
+                .lifecycle()
+                .violation_count(crate::lifecycle::SessionViolation::OutOfOrderOperation),
+            1
+        );
 
         assert!(session.lifecycle().begin());
-        assert!(!session.is_surface_attached());
-        assert!(!session.is_user_paused());
-        assert!(!session.is_paused());
-
-        // Detach under default `detached_surface=pause` sets detached_paused; user pause is independent.
         session.pause_by_user();
-        session.on_surface_detached();
         assert!(session.is_user_paused());
         assert!(session.is_detached_paused());
         assert!(session.is_paused());
 
-        // Attaching surface lifts detached_paused ONLY; user_paused stays active!
+        // Attaching surface lifts detached_paused ONLY; user_paused stays active.
         session.on_surface_attached();
         assert!(session.is_surface_attached());
         assert!(!session.is_detached_paused());
@@ -852,16 +848,6 @@ mod tests {
 
         session.resume_by_user();
         assert!(!session.is_user_paused());
-        assert!(!session.is_paused());
-
-        // Updating `detached_surface=pause` while attached MUST NOT pause the running session.
-        assert_eq!(
-            session
-                .set_quiescent_policy(PolicyId::DetachedSurface, "pause", PolicyOrigin::EnvOrCli)
-                .unwrap(),
-            Vec::new()
-        );
-        assert!(!session.is_detached_paused());
         assert!(!session.is_paused());
 
         // Presenting while attached advances FrameId monotonically.
@@ -874,7 +860,7 @@ mod tests {
             PresentDisposition::Presented(FrameId::new(2))
         );
 
-        // Detach again, then switch quiescent policy to `discard` while detached: lifts detached_paused!
+        // Detach again, then switch quiescent policy to `discard` while detached: lifts detached_paused.
         session.on_surface_detached();
         assert!(session.is_detached_paused());
         assert_eq!(
@@ -899,15 +885,93 @@ mod tests {
                 .discard_count(SessionDiscard::DetachedPresents),
             9
         );
+    }
 
-        // Switching back to `pause` re-engages detached_paused.
-        assert_eq!(
+    #[test]
+    fn detached_pause_tracks_policies_mut_and_present_records_post_stop_violations() {
+        // Fresh session opened under `detached_surface=discard` starts unpaused without a surface.
+        let mut runtime = Runtime::new(
+            &CLEAN_RELEASE_BUILD,
+            Some(String::from("detached_surface=discard")),
+        );
+        let mut session = runtime.open_session(SessionConfig {
+            title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+            title_name: String::from("Evil \"Title\"\n[Session] fake"),
+            platform: Platform::Switch2,
+            title_profile: vec![],
+            has_user_profile: false,
+            intrusive_tools: IntrusiveTools::default(),
+        });
+        assert!(!session.is_surface_attached());
+        assert!(!session.is_detached_paused());
+        assert!(!session.is_paused());
+
+        // Escaping in format_startup_log_block prevents fake log line injection ([D4]).
+        let header = session.format_startup_log_block();
+        assert!(header.contains(r#"title="Evil \"Title\"\n[Session] fake""#));
+        assert_eq!(header.matches("\n[Session] ").count(), 1);
+
+        // Direct `policies_mut().downgrade_to_exact` pauses immediately while detached ([B1]).
+        assert!(
             session
-                .set_quiescent_policy(PolicyId::DetachedSurface, "pause", PolicyOrigin::EnvOrCli)
-                .unwrap(),
-            Vec::new()
+                .policies_mut()
+                .downgrade_to_exact(PolicyId::DetachedSurface, "test fallback")
+                .is_some()
         );
         assert!(session.is_detached_paused());
+        assert!(session.is_paused());
+
+        // Direct `policies_mut().set_quiescent(..., "discard")` unpauses immediately while detached ([B1]).
+        assert!(
+            session
+                .policies_mut()
+                .set_quiescent(PolicyId::DetachedSurface, "discard", PolicyOrigin::EnvOrCli)
+                .is_ok()
+        );
+        assert!(!session.is_detached_paused());
+        assert!(!session.is_paused());
+
+        // Shutdown cleanly: Stopping* rejects with discard only; Stopped present records PostStopSubmission ([B2]).
+        assert!(session.lifecycle().begin());
+        assert!(
+            session
+                .lifecycle()
+                .shutdown_with_clock(
+                    false,
+                    || 0,
+                    || {
+                        assert!(!session.lifecycle().accept_producer_submission());
+                        PhaseReport::default()
+                    },
+                    PhaseReport::default,
+                    PhaseReport::default,
+                )
+                .is_some()
+        );
+        assert_eq!(
+            session
+                .lifecycle()
+                .discard_count(SessionDiscard::RejectedSubmissions),
+            1
+        );
+        assert_eq!(session.lifecycle().total_violations(), 0);
+
+        assert_eq!(
+            session.on_guest_present(),
+            PresentDisposition::RejectedStopped
+        );
+        assert_eq!(
+            session
+                .lifecycle()
+                .discard_count(SessionDiscard::RejectedSubmissions),
+            2
+        );
+        assert_eq!(
+            session
+                .lifecycle()
+                .violation_count(crate::lifecycle::SessionViolation::PostStopSubmission),
+            1
+        );
     }
 
     #[test]

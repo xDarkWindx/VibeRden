@@ -150,7 +150,20 @@ impl TraceRecorder {
                 *frame_id = FrameId::new(self.next_frame_id);
                 self.next_frame_id = self.next_frame_id.saturating_add(1);
             }
-            _ => return Ok(()),
+            R::End => return Ok(()),
+            R::AddressSpaceCreate { .. }
+            | R::ChannelCreate { .. }
+            | R::EngineState(_)
+            | R::MemoryBlob { .. }
+            | R::MemoryRangeRef { .. }
+            | R::SnapshotEnd
+            | R::SyncpointSnapshot { .. }
+            | R::SmmuMap { .. }
+            | R::SmmuUnmap { .. }
+            | R::SemaphoreRegionChange { .. }
+            | R::ChannelResume { .. } => {
+                return Err(E::UnsupportedRecord("unsupported record in trace recorder"));
+            }
         }
         self.writer.push_record(out)?;
         Ok(())
@@ -171,7 +184,7 @@ mod tests {
         Platform, TitleId, WorkSeq,
     };
 
-    use super::RecordFromConfig;
+    use super::{RecordFromConfig, TraceRecorder};
     use crate::pipeline::{PipelineError, QuadVertex, RenderPacket};
     use crate::replay::{ReplayFramePackets, ReplayLimits, TraceReplaySession};
     use crate::synthetic::{
@@ -532,6 +545,21 @@ mod tests {
         assert_eq!(
             frame_signature(&out_b.frames[0]),
             frame_signature(&out_a.frames[1])
+        );
+
+        // [D1] forward_record accepts End as no-op and fails closed on non-stream/unsupported records.
+        let sess = TraceReplaySession::new(ReplayLimits::default()).unwrap();
+        let mut rec = TraceRecorder::open(&test_meta("d1"), &cfg, &sess).unwrap();
+        assert_eq!(rec.forward_record(&VrTraceRecord::End, &sess), Ok(()));
+        let bad = VrTraceRecord::ChannelResume {
+            channel: ChannelHandle::from_raw_parts(0, 1).unwrap(),
+            work_seq: WorkSeq::new(1),
+        };
+        assert_eq!(
+            rec.forward_record(&bad, &sess),
+            Err(PipelineError::UnsupportedRecord(
+                "unsupported record in trace recorder"
+            ))
         );
     }
 }

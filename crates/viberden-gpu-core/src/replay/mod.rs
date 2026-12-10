@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 use viberden_memory_model::{DEFAULT_MAX_MAPPINGS, GmmuAddressSpace, MappingEpochClock};
 use viberden_types::{
     AddressSpaceDomain, AddressSpaceHandle, BufferDomain, ByteLen, ChannelDomain, ChannelHandle,
-    FrameId, GpuVAddr, GuestPAddr, Handle, ImageDomain, ImageHandle, PipelineDomain, SlotMap,
-    WorkSeq,
+    DepTicket, FrameId, GpuVAddr, GuestPAddr, Handle, ImageDomain, ImageHandle, PipelineDomain,
+    SlotMap, WorkSeq,
 };
 
 pub use ram::ReplayLimits;
@@ -300,16 +300,15 @@ impl TraceReplaySession {
         Ok(())
     }
 
-    fn close_open_pass(&mut self) -> Result<(), E> {
+    fn close_open_pass_packets(&mut self) -> Result<(), E> {
         if self.st.pass_open {
             self.st.pass_open = false;
             self.push_packet(P::EndRenderPass)?;
-            self.st.pass_tracker.end_pass_explicit();
         }
         Ok(())
     }
 
-    fn flush_pending_clear(&mut self) -> Result<(), E> {
+    fn flush_pending_clear_packets(&mut self) -> Result<(), E> {
         if let Some((target, t, color)) = self.st.pending_clear.take() {
             let (width, height, clear_color) = (t.width, t.height, Some(color));
             self.push_packet(P::BeginRenderPass {
@@ -319,14 +318,13 @@ impl TraceReplaySession {
                 clear_color,
             })?;
             self.push_packet(P::EndRenderPass)?;
-            self.st.pass_tracker.end_pass_explicit();
         }
         Ok(())
     }
 
     fn flush_if_other_target(&mut self, img: ImageHandle) -> Result<(), E> {
         if matches!(self.st.pending_clear, Some((prev, ..)) if prev != img) {
-            self.flush_pending_clear()?;
+            self.flush_pending_clear_packets()?;
         }
         Ok(())
     }
@@ -406,8 +404,10 @@ impl TraceReplaySession {
                 self.handle_gpu_submit(*channel, *work_seq, gpfifo_entries, inline_words)?;
             }
             R::Present {
-                frame_id, layers, ..
-            } => self.handle_present(*frame_id, layers)?,
+                frame_id,
+                layers,
+                fences,
+            } => self.handle_present(*frame_id, layers, fences)?,
             R::SmmuMap { .. } => return Err(E::UnsupportedRecord("SmmuMap")),
             R::SmmuUnmap { .. } => return Err(E::UnsupportedRecord("SmmuUnmap")),
             R::SemaphoreRegionChange { .. } => {
@@ -539,17 +539,9 @@ impl TraceReplaySession {
         let (img, is_new) = self
             .images
             .get_or_insert((sp, t.gpu_va, t.width, t.height))?;
+        let _ = self.st.pass_tracker.evaluate_clear(&[color_att(img)]);
         self.flush_if_other_target(img)?;
-        if self
-            .st
-            .pass_tracker
-            .evaluate_clear(&[color_att(img)])
-            .end_pass
-            && self.st.pass_open
-        {
-            self.st.pass_open = false;
-            self.push_packet(P::EndRenderPass)?;
-        }
+        self.close_open_pass_packets()?;
         self.maybe_create_image(img, is_new, t)?;
         self.st.pending_clear = Some((img, t, color));
         Ok(())
@@ -575,13 +567,10 @@ impl TraceReplaySession {
         let cap = vb_bytes.saturating_add(255) & !255;
         let (buf, buf_new) = self.buffers.get_or_insert((sp, vb_va, cap))?;
         let (pipe, pipe_new) = self.pipelines.get_or_insert(0)?;
-        self.flush_if_other_target(img)?;
         let att = color_att(img);
         let _ = self.st.pass_tracker.evaluate_draw(&[att], &[], &[att]);
-        if self.st.pass_open {
-            self.close_open_pass()?;
-            let _ = self.st.pass_tracker.evaluate_draw(&[att], &[], &[att]);
-        }
+        self.flush_if_other_target(img)?;
+        self.close_open_pass_packets()?;
         self.maybe_create_image(img, img_new, t)?;
         if buf_new {
             let usage = BufferUsage::Vertex;
@@ -619,19 +608,24 @@ impl TraceReplaySession {
         })
     }
 
-    fn handle_present(&mut self, frame_id: FrameId, layers: &[PresentLayer]) -> Result<(), E> {
+    fn handle_present(
+        &mut self,
+        frame_id: FrameId,
+        layers: &[PresentLayer],
+        fences: &[DepTicket],
+    ) -> Result<(), E> {
+        if !fences.is_empty() {
+            return Err(E::UnsupportedRecord("Present(fences)"));
+        }
         let (layer, address_space, gpu_va, stride) = validate_present_layer(layers)?;
+        let t = BoundTarget::new(gpu_va, layer.width, layer.height)?;
         let local_space = self.local_space(address_space)?;
         let span_len = ByteLen::new(u64::from(stride).saturating_mul(u64::from(layer.height)));
         require_mapped(self.gmmu(local_space)?, "present_layer", gpu_va, span_len)?;
 
-        self.flush_pending_clear()?;
-        self.close_open_pass()?;
-        let t = BoundTarget {
-            gpu_va,
-            width: layer.width,
-            height: layer.height,
-        };
+        self.flush_pending_clear_packets()?;
+        self.close_open_pass_packets()?;
+        self.st.pass_tracker.end_pass_explicit();
         let (target, img_new) =
             self.images
                 .get_or_insert((local_space, gpu_va, t.width, t.height))?;
@@ -671,12 +665,12 @@ mod tests {
     use std::collections::BTreeMap;
 
     use viberden_types::{
-        AddressSpaceHandle, ByteLen, ChannelHandle, DeviceAddr, FrameId, GUEST_PAGE_SIZE, GpuVAddr,
-        GuestPAddr, Platform, TitleId, WorkSeq,
+        AddressSpaceHandle, ByteLen, ChannelHandle, DepKind, DepTicket, DeviceAddr, FrameId,
+        GUEST_PAGE_SIZE, GpuVAddr, GuestPAddr, Platform, TitleId, WorkSeq,
     };
 
     use super::{ReplayLimits, TraceReplaySession};
-    use crate::pipeline::{PipelineError, QuadVertex, RenderPacket};
+    use crate::pipeline::{MAX_TARGET_DIMENSION, PipelineError, QuadVertex, RenderPacket};
     use crate::synthetic::{
         SYNTHETIC_ENGINE_CLASS, build_synthetic_clear_quad_trace, encode_clear_color_words,
         encode_draw_quad_words, encode_quad_vertices_le, encode_set_target_words,
@@ -956,7 +950,9 @@ mod tests {
             .replay_document(&w.finish().unwrap())
             .unwrap();
         assert_render_pass_vuid(&res.frames[0].packets);
-        assert_eq!(res.pass_counters.repeated_clear, 1);
+        // Clear(A)->Clear(B) + Clear(B)->Clear(B) = 2 repeated clears; Draw->Clear = 1 clear_after_draw;
+        // Draw(B, vb1)->Draw(B, vb2) stays on target B (target_changed == 0).
+        assert_eq!(res.pass_counters.repeated_clear, 2);
         assert_eq!(res.pass_counters.clear_after_draw, 1);
         assert_eq!(res.pass_counters.target_changed, 0);
 
@@ -1049,6 +1045,8 @@ mod tests {
             .unwrap();
         assert_render_pass_vuid(&res.frames[0].packets);
         assert_render_pass_vuid(&res.frames[1].packets);
+        // Clear(A) -> Draw(B) records target_changed == 1 (flush does not wipe PassTracker).
+        assert_eq!(res.pass_counters.target_changed, 1);
         assert!(res.frames[0].packets.iter().any(|p| matches!(
             p,
             RenderPacket::CreateBuffer {
@@ -1470,5 +1468,68 @@ mod tests {
                 Err(PipelineError::UnsupportedPresentLayer(reason))
             );
         }
+    }
+
+    #[test]
+    fn replay_rejects_oversized_present_layer_dims_and_present_fences() {
+        // [B1] Oversized PresentLayer width or height (> MAX_TARGET_DIMENSION) fails closed.
+        for (w, h) in [(MAX_TARGET_DIMENSION + 1, 1), (1, MAX_TARGET_DIMENSION + 1)] {
+            let mut ow = VrTraceWriter::new(sample_meta(8, 8), VrTraceLimits::default()).unwrap();
+            ow.push_record(VrTraceRecord::AddressSpaceCreate {
+                space: sp(0),
+                kind: AddressSpaceKind::Gmmu,
+                address_bits: 40,
+            })
+            .unwrap();
+            ow.push_record(VrTraceRecord::GmmuMap {
+                space: sp(0),
+                gpu_va: GpuVAddr::new(0x20_0000),
+                paddr: GuestPAddr::new(0x1_0000),
+                len: ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(5)),
+            })
+            .unwrap();
+            ow.end_snapshot().unwrap();
+            ow.push_record(VrTraceRecord::Present {
+                frame_id: FrameId::new(1),
+                layers: vec![default_layer(sp(0), GpuVAddr::new(0x20_0000), w, h)],
+                fences: Vec::new(),
+            })
+            .unwrap();
+            ow.push_record(VrTraceRecord::End).unwrap();
+            assert_eq!(
+                TraceReplaySession::new(ReplayLimits::default())
+                    .unwrap()
+                    .replay_document(&ow.finish().unwrap()),
+                Err(PipelineError::InvalidTargetDimensions(w, h))
+            );
+        }
+
+        // [B2] Non-empty Present fences fail closed instead of being silently discarded.
+        let mut fw = VrTraceWriter::new(sample_meta(8, 8), VrTraceLimits::default()).unwrap();
+        fw.push_record(VrTraceRecord::AddressSpaceCreate {
+            space: sp(0),
+            kind: AddressSpaceKind::Gmmu,
+            address_bits: 40,
+        })
+        .unwrap();
+        map_pages(&mut fw, sp(0), &[(0x20_0000, 0x1_0000)]);
+        fw.end_snapshot().unwrap();
+        fw.push_record(VrTraceRecord::Present {
+            frame_id: FrameId::new(1),
+            layers: vec![default_layer(sp(0), GpuVAddr::new(0x20_0000), 8, 8)],
+            fences: vec![DepTicket {
+                kind: DepKind::Syncpoint,
+                id: 0,
+                value: 1,
+            }],
+        })
+        .unwrap();
+        fw.push_record(VrTraceRecord::End).unwrap();
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document(&fw.finish().unwrap()),
+            Err(PipelineError::UnsupportedRecord("Present(fences)"))
+        );
     }
 }

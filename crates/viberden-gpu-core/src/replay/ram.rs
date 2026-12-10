@@ -149,11 +149,10 @@ impl GuestSparseRam {
         len: ByteLen,
     ) -> Result<Vec<u8>, E> {
         use E::ResourceError as Res;
+        let mut runs = Vec::new();
         let iter = space
             .translate_span(va, len)
             .map_err(|_| E::UnmappedSpan(ctx, va, len))?;
-        let total = usize::try_from(len.get()).map_err(|_| Res("span size"))?;
-        let (mut out, mut dst_off) = (vec![0_u8; total], 0_usize);
         for seg in iter {
             let SpanSegment::Mapped {
                 paddr, len: slen, ..
@@ -162,6 +161,11 @@ impl GuestSparseRam {
                 return Err(E::UnmappedSpan(ctx, va, len));
             };
             let seg_len = usize::try_from(slen.get()).map_err(|_| Res("seg size"))?;
+            runs.push((paddr, seg_len));
+        }
+        let total = usize::try_from(len.get()).map_err(|_| Res("span size"))?;
+        let (mut out, mut dst_off) = (vec![0_u8; total], 0_usize);
+        for (paddr, seg_len) in runs {
             let dst_end = dst_off.saturating_add(seg_len);
             let mut dst_rem = out.get_mut(dst_off..dst_end).ok_or(Res("span bounds"))?;
             let mut cur = paddr;
@@ -400,6 +404,16 @@ mod tests {
                 "gap",
                 GpuVAddr::new(0x10_2FF0),
                 ByteLen::new(32)
+            ))
+        );
+        // Huge unmapped span fails closed BEFORE allocating `vec![0_u8; 16 GiB]`.
+        let huge = ByteLen::new(16 * 1024 * 1024 * 1024);
+        assert_eq!(
+            ram.read_span(&space, "huge_unmapped", GpuVAddr::new(0x40_0000), huge),
+            Err(PipelineError::UnmappedSpan(
+                "huge_unmapped",
+                GpuVAddr::new(0x40_0000),
+                huge
             ))
         );
     }

@@ -4,6 +4,7 @@
 //! driver; future `unsafe` `ash` FFI submodules live alongside them inside this crate.
 
 pub mod device_policy;
+pub mod recorder;
 pub mod seams;
 
 use std::{error::Error, fmt};
@@ -16,6 +17,7 @@ pub use device_policy::{
     VENDOR_INTEL, VENDOR_MESA, VENDOR_NVIDIA, VENDOR_QUALCOMM, VulkanApiVersion,
     decode_driver_version, evaluate_device_policy, evaluate_device_policy_with_quirks,
 };
+pub use recorder::{DrawBindMask, OpenPassState, RecordedAction, RecorderState};
 pub use seams::{
     BASELINE_DEVICE_EXTENSIONS, BASELINE_INSTANCE_EXTENSIONS, HEADLESS_INSTANCE_EXTENSIONS,
     MAX_VK_EXTENSION_NAME_BYTES, SwapchainHookPhase, SwapchainHookState,

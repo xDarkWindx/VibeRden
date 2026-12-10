@@ -422,7 +422,7 @@ pub fn complete_readback_landing(
         ledger,
     )?;
 
-    let copy_writes = u64::try_from(plan.copies.iter().filter(|c| !c.len.is_zero()).count())
+    let copy_writes = u64::try_from(plan.copies.len())
         .map_err(|_| ReadbackError::Ledger(PageLedgerError::EpochExhausted))?;
     if ledger
         .current_content_epoch()

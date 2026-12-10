@@ -1043,10 +1043,10 @@ impl PageLedger {
 
         let _ = self.watch_owners.insert(owner, (start_page, end_page));
         match existing {
-            Some((old_start, old_end)) if (old_start, old_end) != (start_page, end_page) => {
+            Some((old_start, old_end)) => {
                 Ok(self.recompute_host_page_ranges_pair(old_start, old_end, start_page, end_page))
             }
-            _ => Ok(self.recompute_host_page_range(start_page, end_page)),
+            None => Ok(self.recompute_host_page_range(start_page, end_page)),
         }
     }
 
@@ -1333,6 +1333,15 @@ impl PageLedger {
         len: ByteLen,
         min_work_seq: WorkSeq,
     ) -> Result<Vec<(u64, u64)>, PageLedgerError> {
+        self.collect_live_producer_intervals(paddr, len, Some(min_work_seq))
+    }
+
+    fn collect_live_producer_intervals(
+        &self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        min_work_seq: Option<WorkSeq>,
+    ) -> Result<Vec<(u64, u64)>, PageLedgerError> {
         let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
         let range_start = paddr.get();
         let range_end = range_start.saturating_add(len.get());
@@ -1343,7 +1352,7 @@ impl PageLedger {
                 for ext in extents {
                     let ext_start = ext.paddr.get();
                     let ext_end = ext.end_paddr();
-                    if ext.work_seq.get() > min_work_seq.get()
+                    if min_work_seq.is_none_or(|min| ext.work_seq.get() > min.get())
                         && ext_start < range_end
                         && ext_end > range_start
                     {
@@ -1407,23 +1416,9 @@ impl PageLedger {
         paddr: GuestPAddr,
         len: ByteLen,
     ) -> Result<Vec<(GuestPAddr, ByteLen)>, PageLedgerError> {
-        let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+        let covered = self.collect_live_producer_intervals(paddr, len, None)?;
         let range_start = paddr.get();
         let range_end = range_start.saturating_add(len.get());
-        let owners = self.collect_owners_in_page_range(start_page, end_page);
-        let mut covered = Vec::new();
-        for owner in owners {
-            if let Some(extents) = self.producer_extents.get(&owner) {
-                for ext in extents {
-                    let ext_start = ext.paddr.get();
-                    let ext_end = ext.end_paddr();
-                    if ext_start < range_end && ext_end > range_start {
-                        covered.push((ext_start.max(range_start), ext_end.min(range_end)));
-                    }
-                }
-            }
-        }
-        merge_u64_intervals(&mut covered);
 
         let mut surviving = Vec::new();
         let mut cursor = range_start;
@@ -1685,7 +1680,7 @@ impl PageLedger {
             ((b_first, b_last), (a_first, a_last))
         };
         let mut batch = ProtectionBatch::default();
-        if second_lo <= first_hi.saturating_add(1) {
+        if second_lo <= first_hi {
             for hp_raw in first_lo..=first_hi.max(second_hi) {
                 self.apply_host_page_access(HostPageIndex::new(hp_raw), &mut batch);
             }
@@ -1751,7 +1746,7 @@ impl PageLedger {
     }
 
     #[cfg(test)]
-    fn set_content_epoch_for_test(&mut self, epoch: ContentEpoch) {
+    pub(crate) fn set_content_epoch_for_test(&mut self, epoch: ContentEpoch) {
         self.current_content_epoch = epoch;
     }
 
@@ -1871,22 +1866,18 @@ fn subtract_extent_range(
         }
         if ext_start < cut_start {
             let left_len = cut_start.saturating_sub(ext_start);
-            if left_len > 0 {
-                updated.push(ProducerExtent {
-                    len: ByteLen::new(left_len),
-                    ..ext
-                });
-            }
+            updated.push(ProducerExtent {
+                len: ByteLen::new(left_len),
+                ..ext
+            });
         }
         if ext_end > cut_end {
             let right_len = ext_end.saturating_sub(cut_end);
-            if right_len > 0 {
-                updated.push(ProducerExtent {
-                    paddr: GuestPAddr::new(cut_end),
-                    len: ByteLen::new(right_len),
-                    ..ext
-                });
-            }
+            updated.push(ProducerExtent {
+                paddr: GuestPAddr::new(cut_end),
+                len: ByteLen::new(right_len),
+                ..ext
+            });
         }
     }
     *extents = updated;
@@ -1952,8 +1943,9 @@ fn build_coalesced_landed_pieces(
             continue;
         }
         let chosen_seq = WorkSeq::new(chosen);
+        // Every interval in `existing` touches or overlaps `[range_start, range_end]`, so `(a, b)`
+        // pieces with `chosen > 0` form a single contiguous range with `last.1 == a`.
         if let Some(last) = pieces.last_mut()
-            && last.1 == a
             && last.2 == chosen_seq
         {
             last.1 = b;

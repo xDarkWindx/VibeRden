@@ -63,6 +63,13 @@ pub enum ControlError {
         /// Configured limit in bytes.
         limit: usize,
     },
+    /// Queued in-process request payload exceeded `ControlLimits::max_line_bytes`.
+    RequestTooLarge {
+        /// Estimated payload size in bytes.
+        estimated_bytes: usize,
+        /// Configured byte limit (`ControlLimits::max_line_bytes`).
+        limit: usize,
+    },
     /// Active client count reached `ControlLimits::max_clients`.
     TooManyClients {
         /// Configured client limit.
@@ -114,6 +121,13 @@ impl fmt::Display for ControlError {
             Self::LineTooLong { actual, limit } => {
                 write!(f, "control line length {actual} exceeds limit {limit}")
             }
+            Self::RequestTooLarge {
+                estimated_bytes,
+                limit,
+            } => write!(
+                f,
+                "control request payload size {estimated_bytes} exceeds limit {limit}"
+            ),
             Self::TooManyClients { limit } => {
                 write!(f, "control client limit ({limit}) reached")
             }
@@ -262,6 +276,56 @@ pub enum ControlRequest {
         /// `true` to also dump sampled textures for each pass.
         include_sampled: bool,
     },
+}
+
+impl ControlRequest {
+    /// Conservative lower-bound estimate of variable-sized payload bytes owned by this request.
+    #[must_use]
+    pub fn estimated_payload_bytes(&self) -> usize {
+        match self {
+            Self::LoadTitle(req) => {
+                let source_bytes = match &req.source {
+                    TitleSource::Path(path) | TitleSource::VirtualId(path) => path.len(),
+                    TitleSource::FileDescriptor(_) => 0,
+                };
+                let profile_bytes = req.profile.as_ref().map_or(0, |prof| {
+                    let name_bytes = prof.title_name.as_ref().map_or(0, String::len);
+                    let entries_bytes = prof.policies.iter().fold(0_usize, |acc, (k, v)| {
+                        acc.saturating_add(k.len()).saturating_add(v.len())
+                    });
+                    name_bytes.saturating_add(entries_bytes)
+                });
+                source_bytes
+                    .saturating_add(req.title_name.len())
+                    .saturating_add(profile_bytes)
+            }
+            Self::SetQuiescentPolicy { policy, mode } => policy.len().saturating_add(mode.len()),
+            Self::RejectShaders { hashes, .. } => {
+                hashes.len().saturating_mul(std::mem::size_of::<u64>())
+            }
+            Self::TraceStart { output_label } => output_label.len(),
+            Self::Start
+            | Self::Pause
+            | Self::Resume
+            | Self::Stop { .. }
+            | Self::Reset
+            | Self::AttachSurface(_)
+            | Self::ResizeSurface(_)
+            | Self::DetachSurface
+            | Self::SendInput(_)
+            | Self::Status
+            | Self::TelemetrySnapshot
+            | Self::EffectivePolicies
+            | Self::Gaps
+            | Self::LogTail { .. }
+            | Self::Screenshot
+            | Self::ReadMem { .. }
+            | Self::DumpShader(_)
+            | Self::CaptureRdc
+            | Self::TraceStop
+            | Self::FrameDump { .. } => 0,
+        }
+    }
 }
 
 /// Compact session status projection returned by `status()` (`docs/architecture.md` §11.1).
@@ -462,6 +526,15 @@ impl ControlQueue {
             });
         }
 
+        let estimated_bytes = request.estimated_payload_bytes();
+        if estimated_bytes > self.limits.max_line_bytes {
+            self.rejected_count = self.rejected_count.saturating_add(1);
+            return Err(ControlError::RequestTooLarge {
+                estimated_bytes,
+                limit: self.limits.max_line_bytes,
+            });
+        }
+
         if let Err(err) = self.validate_request(&request, memory_inspection_enabled) {
             self.rejected_count = self.rejected_count.saturating_add(1);
             return Err(err);
@@ -562,12 +635,9 @@ impl ControlQueue {
                 Ok(())
             }
             ControlRequest::TraceStart { output_label } => {
-                if output_label.trim().is_empty() {
-                    return Err(ControlError::InvalidRequest(String::from(
-                        "trace_start requires a non-empty output_label",
-                    )));
-                }
-                Ok(())
+                crate::source::validate_logical_filename(output_label)
+                    .map(|_| ())
+                    .map_err(|err| ControlError::InvalidRequest(err.to_string()))
             }
             _ => Ok(()),
         }
@@ -1126,6 +1196,77 @@ mod tests {
     }
 
     #[test]
+    fn control_queue_caps_payload_bytes_and_rejects_traversal_trace_labels() {
+        let mut queue = ControlQueue::default();
+
+        // Giant RejectShaders vector (> max_line_bytes = 65,536) is rejected before queuing.
+        let giant_hashes = vec![0xDEAD_BEEF_u64; 10_000];
+        let err = queue
+            .enqueue(
+                ControlRequest::RejectShaders {
+                    hashes: giant_hashes,
+                    reject: true,
+                },
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ControlError::RequestTooLarge {
+                estimated_bytes: 80_000,
+                limit: 65_536,
+            }
+        );
+
+        // Giant LoadTitle title_name is rejected without queuing.
+        let giant_name_err = queue
+            .enqueue(
+                ControlRequest::LoadTitle(Box::new(LoadTitleRequest {
+                    source: TitleSource::VirtualId(String::from("pokopia")),
+                    title_id: TitleId::new(1),
+                    title_name: "X".repeat(70_000),
+                    platform: Platform::Switch2,
+                    profile: None,
+                })),
+                false,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            giant_name_err,
+            ControlError::RequestTooLarge { .. }
+        ));
+
+        // Path traversal / absolute / backslash / control chars in TraceStart are rejected cleanly.
+        for bad_label in [
+            "../../../../etc/x",
+            "/abs/trace.vrtrace",
+            "sub\\trace.vrtrace",
+            "..",
+            ".",
+            "C:trace.vrtrace",
+        ] {
+            assert!(matches!(
+                queue.enqueue(
+                    ControlRequest::TraceStart {
+                        output_label: String::from(bad_label),
+                    },
+                    false,
+                ),
+                Err(ControlError::InvalidRequest(_))
+            ));
+        }
+        assert_eq!(
+            queue.enqueue(
+                ControlRequest::TraceStart {
+                    output_label: String::from("capture-01.vrtrace"),
+                },
+                false,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn control_error_display_covers_all_variants() {
         let sid_1 = viberden_session::SessionId::from_raw(1).unwrap();
         let sid_2 = viberden_session::SessionId::from_raw(2).unwrap();
@@ -1136,6 +1277,13 @@ mod tests {
                     limit: 128,
                 },
                 "200",
+            ),
+            (
+                ControlError::RequestTooLarge {
+                    estimated_bytes: 80_000,
+                    limit: 65_536,
+                },
+                "80000",
             ),
             (ControlError::TooManyClients { limit: 4 }, "4"),
             (ControlError::QueueFull { limit: 64 }, "64"),

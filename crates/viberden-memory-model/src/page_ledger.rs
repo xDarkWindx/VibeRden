@@ -16,8 +16,8 @@ use std::error::Error;
 use std::fmt;
 
 use viberden_types::{
-    ByteLen, ContentEpoch, FrameId, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr, HostPageIndex,
-    HostPageSize, MappingEpoch, PageIndex, VisibilityState, WorkSeq,
+    BufferHandle, ByteLen, ContentEpoch, FrameId, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
+    HostPageIndex, HostPageSize, ImageHandle, MappingEpoch, PageIndex, VisibilityState, WorkSeq,
 };
 
 /// Number of 4 KiB guest pages allocated per demand chunk (4 MiB guest span per chunk).
@@ -34,6 +34,26 @@ pub enum ResourceDomain {
     Buffer,
     /// Render target, sampled texture, or storage image cache.
     Image,
+}
+
+/// Identifies a resource registration owner for idempotent write-watches (`docs/architecture.md` §7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ResourceOwner {
+    /// Buffer resource owning a write-watch range.
+    Buffer(BufferHandle),
+    /// Image resource owning a write-watch range.
+    Image(ImageHandle),
+}
+
+impl ResourceOwner {
+    /// Returns the cache domain corresponding to this resource owner.
+    #[must_use]
+    pub const fn domain(self) -> ResourceDomain {
+        match self {
+            Self::Buffer(_) => ResourceDomain::Buffer,
+            Self::Image(_) => ResourceDomain::Image,
+        }
+    }
 }
 
 /// GPU producer sub-domain for `gpu_producer` tracking (`docs/architecture.md` §7.2).
@@ -699,6 +719,7 @@ pub struct PageLedger {
     chunks: Vec<Option<Box<[PageRecord]>>>,
     allocated_chunks: usize,
     high_water_allocated_chunks: usize,
+    watch_owners: BTreeMap<ResourceOwner, (PageIndex, PageIndex)>,
     host_access: BTreeMap<HostPageIndex, HostPageAccess>,
     counters: PageLedgerCounters,
 }
@@ -737,6 +758,7 @@ impl PageLedger {
             chunks: vec![None; chunk_count],
             allocated_chunks: 0,
             high_water_allocated_chunks: 0,
+            watch_owners: BTreeMap::new(),
             host_access: BTreeMap::new(),
             counters: PageLedgerCounters::default(),
         })
@@ -906,15 +928,22 @@ impl PageLedger {
         Ok(())
     }
 
-    /// Registers a write-watch in `domain` and arms host protection before GPU reads (Rule 1).
-    pub fn arm_write_watch(
+    /// Registers an idempotent write-watch for `owner` across `[paddr, paddr + len)` and arms
+    /// host protection (`Untracked`/`Quiet` -> `Armed`, §7.2).
+    pub fn watch_write(
         &mut self,
+        owner: ResourceOwner,
         paddr: GuestPAddr,
         len: ByteLen,
-        domain: ResourceDomain,
     ) -> Result<ProtectionBatch, PageLedgerError> {
         let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+        let domain = owner.domain();
+        let existing = self.watch_owners.get(&owner).copied();
+
         for idx in start_page.get()..end_page.get() {
+            if page_in_opt_range(idx, existing) {
+                continue;
+            }
             let page = PageIndex::new(idx);
             let rec = self.read_record_or_default(page);
             let count = match domain {
@@ -926,65 +955,90 @@ impl PageLedger {
             }
         }
 
-        for idx in start_page.get()..end_page.get() {
-            if let Some(rec) = self.ensure_record_mut(PageIndex::new(idx)) {
-                match domain {
-                    ResourceDomain::Buffer => {
-                        rec.watch_buffers = rec.watch_buffers.saturating_add(1);
-                    }
-                    ResourceDomain::Image => rec.watch_images = rec.watch_images.saturating_add(1),
-                }
-                match rec.protection_state {
-                    PageProtectionState::Untracked | PageProtectionState::Quiet => {
-                        rec.protection_state = PageProtectionState::Armed;
-                    }
-                    PageProtectionState::Armed
-                    | PageProtectionState::Volatile
-                    | PageProtectionState::Producer
-                    | PageProtectionState::Landing(_) => {}
+        if let Some((old_start, old_end)) = existing
+            && (old_start, old_end) != (start_page, end_page)
+        {
+            for idx in old_start.get()..old_end.get() {
+                if !page_in_range(idx, start_page, end_page) {
+                    self.remove_watch_from_page(PageIndex::new(idx), domain);
                 }
             }
         }
 
-        Ok(self.recompute_host_page_range(start_page, end_page))
+        for idx in start_page.get()..end_page.get() {
+            if let Some(rec) = self.ensure_record_mut(PageIndex::new(idx)) {
+                if !page_in_opt_range(idx, existing) {
+                    match domain {
+                        ResourceDomain::Buffer => {
+                            rec.watch_buffers = rec.watch_buffers.saturating_add(1);
+                        }
+                        ResourceDomain::Image => {
+                            rec.watch_images = rec.watch_images.saturating_add(1);
+                        }
+                    }
+                }
+                if matches!(
+                    rec.protection_state,
+                    PageProtectionState::Untracked | PageProtectionState::Quiet
+                ) {
+                    rec.protection_state = PageProtectionState::Armed;
+                }
+            }
+        }
+
+        let _ = self.watch_owners.insert(owner, (start_page, end_page));
+        match existing {
+            Some((old_start, old_end)) if (old_start, old_end) != (start_page, end_page) => {
+                Ok(self.recompute_host_page_ranges_pair(old_start, old_end, start_page, end_page))
+            }
+            _ => Ok(self.recompute_host_page_range(start_page, end_page)),
+        }
     }
 
-    /// Removes one write-watch registration in `domain` across `[paddr, paddr + len)`.
-    pub fn unarm_write_watch(
+    /// Removes `owner`'s write-watch registration idempotently across its registered span.
+    pub fn unwatch_write(&mut self, owner: ResourceOwner) -> ProtectionBatch {
+        let Some((start_page, end_page)) = self.watch_owners.remove(&owner) else {
+            return ProtectionBatch::default();
+        };
+        let domain = owner.domain();
+        for idx in start_page.get()..end_page.get() {
+            self.remove_watch_from_page(PageIndex::new(idx), domain);
+        }
+        self.recompute_host_page_range(start_page, end_page)
+    }
+
+    /// Re-arms `Quiet -> Armed` on already-watched pages inside `[paddr, paddr + len)` without
+    /// modifying watch ownership or reference counts (`docs/architecture.md` §7.2).
+    pub fn rearm_write_watch(
         &mut self,
         paddr: GuestPAddr,
         len: ByteLen,
-        domain: ResourceDomain,
     ) -> Result<ProtectionBatch, PageLedgerError> {
         let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
         for idx in start_page.get()..end_page.get() {
             let page = PageIndex::new(idx);
             let rec = self.read_record_or_default(page);
-            let count = match domain {
-                ResourceDomain::Buffer => rec.watch_buffers,
-                ResourceDomain::Image => rec.watch_images,
-            };
-            if count == 0 {
-                return Err(PageLedgerError::RefCountUnderflow { page });
+            if rec.has_any_watch()
+                && rec.protection_state == PageProtectionState::Quiet
+                && let Some(rec_mut) = self.ensure_record_mut(page)
+            {
+                rec_mut.protection_state = PageProtectionState::Armed;
             }
         }
-
-        for idx in start_page.get()..end_page.get() {
-            if let Some(rec) = self.ensure_record_mut(PageIndex::new(idx)) {
-                match domain {
-                    ResourceDomain::Buffer => {
-                        rec.watch_buffers = rec.watch_buffers.saturating_sub(1);
-                    }
-                    ResourceDomain::Image => rec.watch_images = rec.watch_images.saturating_sub(1),
-                }
-                if !rec.has_any_watch() && !rec.protection_state.is_producer_or_landing() {
-                    rec.protection_state = PageProtectionState::Untracked;
-                    rec.reset_volatile_streaks();
-                }
-            }
-        }
-
         Ok(self.recompute_host_page_range(start_page, end_page))
+    }
+
+    fn remove_watch_from_page(&mut self, page: PageIndex, domain: ResourceDomain) {
+        if let Some(rec) = self.ensure_record_mut(page) {
+            match domain {
+                ResourceDomain::Buffer => rec.watch_buffers = rec.watch_buffers.saturating_sub(1),
+                ResourceDomain::Image => rec.watch_images = rec.watch_images.saturating_sub(1),
+            }
+            if !rec.has_any_watch() && !rec.protection_state.is_producer_or_landing() {
+                rec.protection_state = PageProtectionState::Untracked;
+                rec.reset_volatile_streaks();
+            }
+        }
     }
 
     /// Marks `[paddr, paddr + len)` as a GPU producer in `domain` with `NoAccess` protection.
@@ -1366,6 +1420,44 @@ impl PageLedger {
         batch
     }
 
+    fn recompute_host_page_ranges_pair(
+        &mut self,
+        a_start: PageIndex,
+        a_end: PageIndex,
+        b_start: PageIndex,
+        b_end: PageIndex,
+    ) -> ProtectionBatch {
+        let a_first = self.host_page_size.host_page_of(a_start).get();
+        let a_last = self
+            .host_page_size
+            .host_page_of(PageIndex::new(a_end.get().saturating_sub(1)))
+            .get();
+        let b_first = self.host_page_size.host_page_of(b_start).get();
+        let b_last = self
+            .host_page_size
+            .host_page_of(PageIndex::new(b_end.get().saturating_sub(1)))
+            .get();
+        let ((first_lo, first_hi), (second_lo, second_hi)) = if a_first <= b_first {
+            ((a_first, a_last), (b_first, b_last))
+        } else {
+            ((b_first, b_last), (a_first, a_last))
+        };
+        let mut batch = ProtectionBatch::default();
+        if second_lo <= first_hi.saturating_add(1) {
+            for hp_raw in first_lo..=first_hi.max(second_hi) {
+                self.apply_host_page_access(HostPageIndex::new(hp_raw), &mut batch);
+            }
+        } else {
+            for hp_raw in first_lo..=first_hi {
+                self.apply_host_page_access(HostPageIndex::new(hp_raw), &mut batch);
+            }
+            for hp_raw in second_lo..=second_hi {
+                self.apply_host_page_access(HostPageIndex::new(hp_raw), &mut batch);
+            }
+        }
+        batch
+    }
+
     fn recompute_host_pages_slice(&mut self, pages: &[PageIndex]) -> ProtectionBatch {
         if pages.is_empty() {
             return ProtectionBatch::default();
@@ -1454,20 +1546,41 @@ impl PageLedger {
     }
 }
 
+const fn page_in_range(idx: u64, start: PageIndex, end: PageIndex) -> bool {
+    idx >= start.get() && idx < end.get()
+}
+
+const fn page_in_opt_range(idx: u64, range: Option<(PageIndex, PageIndex)>) -> bool {
+    match range {
+        Some((start, end)) => page_in_range(idx, start, end),
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use viberden_types::{
-        ByteLen, ContentEpoch, FrameId, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr, HostPageIndex,
-        HostPageSize, MappingEpoch, PageIndex, VisibilityState, WorkSeq,
+        BufferHandle, ByteLen, ContentEpoch, FrameId, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
+        HostPageIndex, HostPageSize, ImageHandle, MappingEpoch, PageIndex, VisibilityState,
+        WorkSeq,
     };
 
     use super::{
         CpuWriteOutcome, DisarmOutcome, EmulatorWriteKind, HostMappingEligibility, HostPageAccess,
         PAGE_LEDGER_CHUNK_PAGES, PageLedger, PageLedgerError, PageProtectionState,
         PageRewatchConfig, ProducerDomain, ProtectionBatch, ProtectionTransition, ResourceDomain,
+        ResourceOwner,
     };
 
     const PAGE: u64 = GUEST_PAGE_SIZE;
+
+    fn test_buf_owner(idx: u32) -> ResourceOwner {
+        ResourceOwner::Buffer(BufferHandle::from_raw_parts(idx, 1).unwrap())
+    }
+
+    fn test_img_owner(idx: u32) -> ResourceOwner {
+        ResourceOwner::Image(ImageHandle::from_raw_parts(idx, 1).unwrap())
+    }
 
     #[test]
     fn config_bounds_and_demand_chunk_allocation() {
@@ -1578,10 +1691,10 @@ mod tests {
         }
 
         let batch_all = ledger
-            .arm_write_watch(
+            .watch_write(
+                test_buf_owner(0),
                 GuestPAddr::new(0),
                 ByteLen::new(3 * host_page_bytes),
-                ResourceDomain::Buffer,
             )
             .unwrap();
         assert!(!batch_all.is_empty());
@@ -1595,29 +1708,17 @@ mod tests {
         );
 
         let batch_noop = ledger
-            .arm_write_watch(
+            .watch_write(
+                test_img_owner(0),
                 GuestPAddr::new(0),
                 ByteLen::new(3 * host_page_bytes),
-                ResourceDomain::Image,
             )
             .unwrap();
         assert!(batch_noop.is_empty());
         assert_eq!(batch_noop.skipped_noop_host_pages(), 3);
 
-        let _ = ledger
-            .unarm_write_watch(
-                GuestPAddr::new(0),
-                ByteLen::new(3 * host_page_bytes),
-                ResourceDomain::Buffer,
-            )
-            .unwrap();
-        let restored = ledger
-            .unarm_write_watch(
-                GuestPAddr::new(0),
-                ByteLen::new(3 * host_page_bytes),
-                ResourceDomain::Image,
-            )
-            .unwrap();
+        let _ = ledger.unwatch_write(test_buf_owner(0));
+        let restored = ledger.unwatch_write(test_img_owner(0));
         assert_eq!(
             restored.transitions(),
             &[ProtectionTransition {
@@ -1629,7 +1730,7 @@ mod tests {
 
         let tail_paddr = GuestPAddr::new((pages_per_host * 4) * PAGE);
         let tail_arm = ledger
-            .arm_write_watch(tail_paddr, ByteLen::new(PAGE), ResourceDomain::Buffer)
+            .watch_write(test_buf_owner(1), tail_paddr, ByteLen::new(PAGE))
             .unwrap();
         assert_eq!(
             tail_arm.transitions(),
@@ -1651,19 +1752,11 @@ mod tests {
         .unwrap();
 
         let b0 = ledger
-            .arm_write_watch(
-                GuestPAddr::new(0),
-                ByteLen::new(PAGE),
-                ResourceDomain::Buffer,
-            )
+            .watch_write(test_buf_owner(0), GuestPAddr::new(0), ByteLen::new(PAGE))
             .unwrap();
         assert_eq!(b0.transitions().len(), 1);
         let b1 = ledger
-            .arm_write_watch(
-                GuestPAddr::new(PAGE),
-                ByteLen::new(PAGE),
-                ResourceDomain::Buffer,
-            )
+            .watch_write(test_buf_owner(1), GuestPAddr::new(PAGE), ByteLen::new(PAGE))
             .unwrap();
         assert!(b1.is_empty());
         assert_eq!(b1.skipped_noop_host_pages(), 1);
@@ -1708,11 +1801,7 @@ mod tests {
 
         // Re-arm page 0 (`ReadOnly`), then mark sibling page 3 `Producer` -> upgrades to `NoAccess`.
         let _ = ledger
-            .arm_write_watch(
-                GuestPAddr::new(0),
-                ByteLen::new(PAGE),
-                ResourceDomain::Buffer,
-            )
+            .rearm_write_watch(GuestPAddr::new(0), ByteLen::new(PAGE))
             .unwrap();
         let (_tokens, prod_batch) = ledger
             .mark_gpu_producer(
@@ -1876,11 +1965,7 @@ mod tests {
         .unwrap();
 
         ledger
-            .arm_write_watch(
-                GuestPAddr::new(0),
-                ByteLen::new(PAGE),
-                ResourceDomain::Buffer,
-            )
+            .watch_write(test_buf_owner(0), GuestPAddr::new(0), ByteLen::new(PAGE))
             .unwrap();
         let buf_write = ledger
             .record_guest_ram_write(
@@ -1901,10 +1986,10 @@ mod tests {
         ));
 
         ledger
-            .arm_write_watch(
+            .watch_write(
+                test_img_owner(0),
                 GuestPAddr::new(2 * PAGE),
                 ByteLen::new(PAGE),
-                ResourceDomain::Image,
             )
             .unwrap();
         let img_write = ledger
@@ -1924,9 +2009,17 @@ mod tests {
             }
         ));
 
+        assert!(ledger.unwatch_write(test_buf_owner(99)).is_empty());
         assert_eq!(
             ledger
-                .unarm_write_watch(
+                .page_snapshot(PageIndex::new(2))
+                .unwrap()
+                .watch_images,
+            1
+        );
+        assert_eq!(
+            ledger
+                .unregister_live_resource(
                     GuestPAddr::new(2 * PAGE),
                     ByteLen::new(PAGE),
                     ResourceDomain::Buffer,
@@ -2064,11 +2157,7 @@ mod tests {
         .unwrap();
 
         ledger
-            .arm_write_watch(
-                GuestPAddr::new(PAGE),
-                ByteLen::new(PAGE),
-                ResourceDomain::Buffer,
-            )
+            .watch_write(test_buf_owner(0), GuestPAddr::new(PAGE), ByteLen::new(PAGE))
             .unwrap();
         let (buf_tokens, _) = ledger
             .mark_gpu_producer(
@@ -2215,13 +2304,12 @@ mod tests {
             PageRewatchConfig::Always,
         )
         .unwrap();
+        let _ = exact_ledger
+            .watch_write(test_buf_owner(0), GuestPAddr::new(0), ByteLen::new(PAGE))
+            .unwrap();
         for frame in 1..=3 {
             exact_ledger
-                .arm_write_watch(
-                    GuestPAddr::new(0),
-                    ByteLen::new(PAGE),
-                    ResourceDomain::Buffer,
-                )
+                .rearm_write_watch(GuestPAddr::new(0), ByteLen::new(PAGE))
                 .unwrap();
             exact_ledger
                 .record_guest_ram_write(
@@ -2242,15 +2330,14 @@ mod tests {
 
         let cfg = PageRewatchConfig::learned(2, 2).unwrap();
         let mut ledger = PageLedger::new(4, HostPageSize::new(4096).unwrap(), cfg).unwrap();
+        let _ = ledger
+            .watch_write(test_buf_owner(0), GuestPAddr::new(0), ByteLen::new(PAGE))
+            .unwrap();
 
         // Frame 1 then Frame 3 (gap) -> streak stays 1; Frame 4 (consecutive) -> promotes!
         for frame in [1_u64, 3, 4] {
             ledger
-                .arm_write_watch(
-                    GuestPAddr::new(0),
-                    ByteLen::new(PAGE),
-                    ResourceDomain::Buffer,
-                )
+                .rearm_write_watch(GuestPAddr::new(0), ByteLen::new(PAGE))
                 .unwrap();
             ledger
                 .record_guest_ram_write(
@@ -2269,11 +2356,7 @@ mod tests {
         // Arming while Volatile keeps ReadWrite; writing frame 5 resets clean streak.
         assert!(
             ledger
-                .arm_write_watch(
-                    GuestPAddr::new(0),
-                    ByteLen::new(PAGE),
-                    ResourceDomain::Buffer,
-                )
+                .rearm_write_watch(GuestPAddr::new(0), ByteLen::new(PAGE))
                 .unwrap()
                 .is_empty()
         );
@@ -2310,11 +2393,7 @@ mod tests {
         let mut ledger = PageLedger::new(4, HostPageSize::new(4096).unwrap(), cfg).unwrap();
 
         ledger
-            .arm_write_watch(
-                GuestPAddr::new(0),
-                ByteLen::new(PAGE),
-                ResourceDomain::Buffer,
-            )
+            .watch_write(test_buf_owner(0), GuestPAddr::new(0), ByteLen::new(PAGE))
             .unwrap();
         ledger
             .record_guest_ram_write(
@@ -2484,10 +2563,10 @@ mod tests {
         );
         assert_eq!(
             ledger
-                .arm_write_watch(
+                .watch_write(
+                    test_img_owner(0),
                     GuestPAddr::new(2 * PAGE),
                     ByteLen::new(PAGE),
-                    ResourceDomain::Image,
                 )
                 .unwrap_err(),
             PageLedgerError::RefCountOverflow {
@@ -2595,20 +2674,14 @@ mod tests {
         let p1 = PageIndex::new(1);
         assert!(!ledger.page_snapshot(p0).unwrap().has_any_watch());
         let _ = ledger
-            .arm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE), ResourceDomain::Buffer)
+            .watch_write(test_buf_owner(0), GuestPAddr::ZERO, ByteLen::new(PAGE))
             .unwrap();
         let _ = ledger
-            .arm_write_watch(
-                GuestPAddr::new(PAGE),
-                ByteLen::new(PAGE),
-                ResourceDomain::Image,
-            )
+            .watch_write(test_img_owner(0), GuestPAddr::new(PAGE), ByteLen::new(PAGE))
             .unwrap();
         assert!(ledger.page_snapshot(p0).unwrap().has_any_watch());
         assert!(ledger.page_snapshot(p1).unwrap().has_any_watch());
-        let _ = ledger
-            .unarm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE), ResourceDomain::Buffer)
-            .unwrap();
+        let _ = ledger.unwatch_write(test_buf_owner(0));
         assert!(!ledger.page_snapshot(p0).unwrap().has_any_watch());
 
         assert!(!ledger.page_snapshot(p0).unwrap().has_live_resources());
@@ -2680,9 +2753,12 @@ mod tests {
 
         let mut gap_ledger =
             PageLedger::new(2, host_4k, PageRewatchConfig::learned(2, 2).unwrap()).unwrap();
+        let _ = gap_ledger
+            .watch_write(test_buf_owner(0), GuestPAddr::ZERO, ByteLen::new(PAGE))
+            .unwrap();
         for frame in [1_u64, 3] {
             let _ = gap_ledger
-                .arm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE), ResourceDomain::Buffer)
+                .rearm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE))
                 .unwrap();
             let _ = gap_ledger
                 .record_guest_ram_write(
@@ -2704,9 +2780,12 @@ mod tests {
 
         let mut same_frame_ledger =
             PageLedger::new(2, host_4k, PageRewatchConfig::learned(3, 2).unwrap()).unwrap();
+        let _ = same_frame_ledger
+            .watch_write(test_buf_owner(0), GuestPAddr::ZERO, ByteLen::new(PAGE))
+            .unwrap();
         for frame in [1_u64, 2, 2] {
             let _ = same_frame_ledger
-                .arm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE), ResourceDomain::Buffer)
+                .rearm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE))
                 .unwrap();
             let _ = same_frame_ledger
                 .record_guest_ram_write(
@@ -2726,7 +2805,7 @@ mod tests {
         );
         assert_eq!(same_frame_ledger.counters().volatile_promotions, 0);
         let _ = same_frame_ledger
-            .arm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE), ResourceDomain::Buffer)
+            .rearm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE))
             .unwrap();
         let _ = same_frame_ledger
             .record_guest_ram_write(
@@ -2751,9 +2830,12 @@ mod tests {
         let host_4k = HostPageSize::new(4096).unwrap();
         let mut reset_ledger =
             PageLedger::new(2, host_4k, PageRewatchConfig::learned(2, 1).unwrap()).unwrap();
+        let _ = reset_ledger
+            .watch_write(test_buf_owner(0), GuestPAddr::ZERO, ByteLen::new(PAGE))
+            .unwrap();
         for frame in [1_u64, 2] {
             let _ = reset_ledger
-                .arm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE), ResourceDomain::Buffer)
+                .rearm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE))
                 .unwrap();
             let _ = reset_ledger
                 .record_guest_ram_write(
@@ -2869,7 +2951,7 @@ mod tests {
         );
 
         let _ = ledger
-            .arm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE), ResourceDomain::Buffer)
+            .watch_write(test_buf_owner(0), GuestPAddr::ZERO, ByteLen::new(PAGE))
             .unwrap();
         let _ = ledger
             .record_guest_ram_write(
@@ -2906,5 +2988,104 @@ mod tests {
             .unwrap();
         assert_eq!(second.transitions()[0].access, HostPageAccess::ReadOnly);
         assert_eq!(ledger.counters().volatile_demotions, 1);
+    }
+
+    #[test]
+    fn watch_write_is_idempotent_and_rearm_does_not_leak_watch_counts() {
+        let mut ledger = PageLedger::new(
+            8,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        let owner = test_buf_owner(7);
+
+        // Re-arming an unwatched page must not allocate chunks or arm protection.
+        let unwatched_rearm = ledger
+            .rearm_write_watch(GuestPAddr::new(5 * PAGE), ByteLen::new(PAGE))
+            .unwrap();
+        assert!(unwatched_rearm.is_empty());
+        assert_eq!(ledger.allocated_chunks(), 0);
+        assert_eq!(
+            ledger.host_page_access(HostPageIndex::new(5)),
+            HostPageAccess::ReadWrite
+        );
+
+        let first_watch = ledger
+            .watch_write(owner, GuestPAddr::ZERO, ByteLen::new(PAGE))
+            .unwrap();
+        assert_eq!(first_watch.transitions().len(), 1);
+        assert_eq!(
+            ledger.page_snapshot(PageIndex::ZERO).unwrap().watch_buffers,
+            1
+        );
+
+        // 3 CPU write + rearm cycles plus redundant watch_write calls must never leak refcounts.
+        for _ in 0..3 {
+            let _ = ledger
+                .record_guest_ram_write(
+                    GuestPAddr::ZERO,
+                    ByteLen::new(16),
+                    EmulatorWriteKind::CpuTrapWrite,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                ledger.host_page_access(HostPageIndex::ZERO),
+                HostPageAccess::ReadWrite
+            );
+            let rearmed = ledger
+                .rearm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE))
+                .unwrap();
+            assert_eq!(rearmed.transitions()[0].access, HostPageAccess::ReadOnly);
+            let dup = ledger
+                .watch_write(owner, GuestPAddr::ZERO, ByteLen::new(PAGE))
+                .unwrap();
+            assert!(dup.is_empty());
+        }
+        assert_eq!(
+            ledger.page_snapshot(PageIndex::ZERO).unwrap().watch_buffers,
+            1
+        );
+
+        // Resizing/moving the same owner drops vacated pages and updates new pages cleanly.
+        let moved = ledger
+            .watch_write(owner, GuestPAddr::new(PAGE), ByteLen::new(PAGE))
+            .unwrap();
+        assert_eq!(
+            ledger.page_snapshot(PageIndex::ZERO).unwrap().watch_buffers,
+            0
+        );
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(1))
+                .unwrap()
+                .watch_buffers,
+            1
+        );
+        assert_eq!(moved.transitions().len(), 2);
+
+        // Single unwatch clears watch count and restores Untracked/ReadWrite; 2nd is a no-op.
+        let cleared = ledger.unwatch_write(owner);
+        assert_eq!(cleared.transitions()[0].access, HostPageAccess::ReadWrite);
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(1))
+                .unwrap()
+                .watch_buffers,
+            0
+        );
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(1))
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Untracked
+        );
+        assert_eq!(
+            ledger.host_page_access(HostPageIndex::new(1)),
+            HostPageAccess::ReadWrite
+        );
+        assert!(ledger.unwatch_write(owner).is_empty());
     }
 }

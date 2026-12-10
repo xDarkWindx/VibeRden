@@ -1417,17 +1417,21 @@ mod tests {
 
         let mut ledger = PageLedger::new(2, host_4k, PageRewatchConfig::Always).unwrap();
         let _ = ledger
-            .arm_write_watch(
+            .watch_write(
+                crate::page_ledger::ResourceOwner::Buffer(
+                    viberden_types::BufferHandle::from_raw_parts(0, 1).unwrap(),
+                ),
                 GuestPAddr::ZERO,
                 ByteLen::new(PAGE),
-                crate::page_ledger::ResourceDomain::Buffer,
             )
             .unwrap();
         let _ = ledger
-            .arm_write_watch(
+            .watch_write(
+                crate::page_ledger::ResourceOwner::Image(
+                    viberden_types::ImageHandle::from_raw_parts(0, 1).unwrap(),
+                ),
                 GuestPAddr::new(PAGE),
                 ByteLen::new(PAGE),
-                crate::page_ledger::ResourceDomain::Image,
             )
             .unwrap();
         let (tokens, _) = ledger

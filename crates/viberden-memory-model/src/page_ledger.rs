@@ -17,7 +17,8 @@ use std::fmt;
 
 use viberden_types::{
     BufferHandle, ByteLen, ContentEpoch, FrameId, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
-    HostPageIndex, HostPageSize, ImageHandle, MappingEpoch, PageIndex, VisibilityState, WorkSeq,
+    HostPageIndex, HostPageSize, ImageHandle, MappingEpoch, PageIndex, QueryHandle,
+    VisibilityState, WorkSeq,
 };
 
 /// Number of 4 KiB guest pages allocated per demand chunk (4 MiB guest span per chunk).
@@ -65,6 +66,60 @@ pub enum ProducerDomain {
     ImageProducer,
     /// GPU wrote a query report.
     QueryProducer,
+}
+
+/// Identifies a GPU producer resource owner for extent-granular tracking (`docs/architecture.md` §7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProducerOwner {
+    /// Buffer written by the GPU (storage/copy/transform-feedback).
+    Buffer(BufferHandle),
+    /// Image written by the GPU (render target / storage image).
+    Image(ImageHandle),
+    /// Query pool report written by the GPU.
+    Query(QueryHandle),
+}
+
+impl ProducerOwner {
+    /// Returns the [`ProducerDomain`] corresponding to this owner.
+    #[must_use]
+    pub const fn domain(self) -> ProducerDomain {
+        match self {
+            Self::Buffer(_) => ProducerDomain::BufferProducer,
+            Self::Image(_) => ProducerDomain::ImageProducer,
+            Self::Query(_) => ProducerDomain::QueryProducer,
+        }
+    }
+}
+
+/// Disjoint byte-range GPU producer extent tracked per owner (`docs/architecture.md` §7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProducerExtent {
+    /// Owner resource of this producer write.
+    pub owner: ProducerOwner,
+    /// Starting guest physical address of the producer byte range.
+    pub paddr: GuestPAddr,
+    /// Non-zero byte length of the producer extent.
+    pub len: ByteLen,
+    /// GPU work order recorded when this extent was produced.
+    pub work_seq: WorkSeq,
+    /// Host fence expected to complete this extent.
+    pub fence_seq: GpuFenceSeq,
+    /// Monotonic ledger arm generation stamped when this extent was armed.
+    pub arm_gen: u64,
+}
+
+impl ProducerExtent {
+    /// Returns the [`ProducerDomain`] corresponding to this extent's owner.
+    #[must_use]
+    pub const fn domain(self) -> ProducerDomain {
+        self.owner.domain()
+    }
+
+    /// Returns the exclusive end guest physical byte address of this extent.
+    #[must_use]
+    pub const fn end_paddr(self) -> u64 {
+        self.paddr.get().saturating_add(self.len.get())
+    }
 }
 
 /// Per-guest-page protection state machine (`docs/architecture.md` §7.2).
@@ -280,9 +335,9 @@ pub enum EmulatorWriteKind {
 pub struct ProducerArmToken {
     /// Target 4 KiB guest page index.
     pub page: PageIndex,
-    /// Producer domain armed by this token.
-    pub domain: ProducerDomain,
-    /// Generation stamped on `domain` at arm time.
+    /// Specific resource owner armed by this token.
+    pub owner: ProducerOwner,
+    /// Generation stamped on `owner` at arm time.
     pub arm_gen: u64,
     /// GPU command order at arm time.
     pub work_seq: WorkSeq,
@@ -290,12 +345,20 @@ pub struct ProducerArmToken {
     pub fence_seq: GpuFenceSeq,
 }
 
+impl ProducerArmToken {
+    /// Returns the [`ProducerDomain`] corresponding to this token's owner.
+    #[must_use]
+    pub const fn domain(self) -> ProducerDomain {
+        self.owner.domain()
+    }
+}
+
 /// Result of attempting to disarm a GPU producer page with [`ProducerArmToken`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisarmOutcome {
     /// Token matched current generation and `WorkSeq`; slot cleared.
     Disarmed {
-        /// `true` if another [`ProducerDomain`] still holds an active producer on this page.
+        /// `true` if another [`ProducerOwner`] or newer extent still holds an active producer on this page.
         page_still_producer: bool,
         /// Host protection updates (empty while `page_still_producer == true`).
         protection_batch: ProtectionBatch,
@@ -634,22 +697,6 @@ impl PageRecord {
         self.watch_buffers > 0 || self.watch_images > 0
     }
 
-    const fn producer_slot_mut(&mut self, domain: ProducerDomain) -> &mut ProducerSlotSnapshot {
-        match domain {
-            ProducerDomain::BufferProducer => &mut self.buffer_producer,
-            ProducerDomain::ImageProducer => &mut self.image_producer,
-            ProducerDomain::QueryProducer => &mut self.query_producer,
-        }
-    }
-
-    const fn producer_slot(&self, domain: ProducerDomain) -> ProducerSlotSnapshot {
-        match domain {
-            ProducerDomain::BufferProducer => self.buffer_producer,
-            ProducerDomain::ImageProducer => self.image_producer,
-            ProducerDomain::QueryProducer => self.query_producer,
-        }
-    }
-
     fn reset_volatile_streaks(&mut self) {
         self.volatile_write_streak = 0;
         self.volatile_clean_streak = 0;
@@ -719,7 +766,11 @@ pub struct PageLedger {
     chunks: Vec<Option<Box<[PageRecord]>>>,
     allocated_chunks: usize,
     high_water_allocated_chunks: usize,
+    next_arm_gen: u64,
     watch_owners: BTreeMap<ResourceOwner, (PageIndex, PageIndex)>,
+    producer_extents: BTreeMap<ProducerOwner, Vec<ProducerExtent>>,
+    page_producers: BTreeMap<PageIndex, BTreeSet<ProducerOwner>>,
+    landed_work_seq: BTreeMap<u64, (u64, WorkSeq)>,
     host_access: BTreeMap<HostPageIndex, HostPageAccess>,
     counters: PageLedgerCounters,
 }
@@ -758,7 +809,11 @@ impl PageLedger {
             chunks: vec![None; chunk_count],
             allocated_chunks: 0,
             high_water_allocated_chunks: 0,
+            next_arm_gen: 0,
             watch_owners: BTreeMap::new(),
+            producer_extents: BTreeMap::new(),
+            page_producers: BTreeMap::new(),
+            landed_work_seq: BTreeMap::new(),
             host_access: BTreeMap::new(),
             counters: PageLedgerCounters::default(),
         })
@@ -1041,52 +1096,53 @@ impl PageLedger {
         }
     }
 
-    /// Marks `[paddr, paddr + len)` as a GPU producer in `domain` with `NoAccess` protection.
+    /// Marks `[paddr, paddr + len)` as a GPU producer for `owner` with `NoAccess` protection.
     ///
-    /// Returns per-page [`ProducerArmToken`] values required to safely disarm after readback.
+    /// Replaces/splits overlapping extents belonging to `owner` while preserving sibling owners
+    /// sharing the same pages, and returns per-page [`ProducerArmToken`] values (`§7.2` Rule 3–4).
     pub fn mark_gpu_producer(
         &mut self,
+        owner: ProducerOwner,
         paddr: GuestPAddr,
         len: ByteLen,
-        domain: ProducerDomain,
         work_seq: WorkSeq,
         fence_seq: GpuFenceSeq,
     ) -> Result<(Vec<ProducerArmToken>, ProtectionBatch), PageLedgerError> {
         let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
-        for idx in start_page.get()..end_page.get() {
-            let page = PageIndex::new(idx);
-            let slot = self.read_record_or_default(page).producer_slot(domain);
-            if slot.active_count.checked_add(1).is_none() {
-                return Err(PageLedgerError::RefCountOverflow { page });
-            }
-            if slot.arm_gen.checked_add(1).is_none() {
-                return Err(PageLedgerError::EpochExhausted);
-            }
-        }
+        let Some(arm_gen) = self.next_arm_gen.checked_add(1) else {
+            return Err(PageLedgerError::EpochExhausted);
+        };
+        self.next_arm_gen = arm_gen;
+
+        let range_start = paddr.get();
+        let range_end = range_start.saturating_add(len.get());
+        let extents = self.producer_extents.entry(owner).or_default();
+        subtract_extent_range(extents, range_start, range_end, |_| true);
+        extents.push(ProducerExtent {
+            owner,
+            paddr,
+            len,
+            work_seq,
+            fence_seq,
+            arm_gen,
+        });
+        extents.sort_by_key(|ext| ext.paddr.get());
 
         let mut tokens = Vec::new();
         for idx in start_page.get()..end_page.get() {
             let page = PageIndex::new(idx);
+            let _ = self.page_producers.entry(page).or_default().insert(owner);
             if let Some(rec) = self.ensure_record_mut(page) {
                 rec.reset_volatile_streaks();
-                rec.protection_state = PageProtectionState::Producer;
-                rec.visibility = VisibilityState::DeviceDirty;
-
-                let slot = rec.producer_slot_mut(domain);
-                slot.active_count = slot.active_count.saturating_add(1);
-                slot.arm_gen = slot.arm_gen.saturating_add(1);
-                slot.latest_work_seq = WorkSeq::new(slot.latest_work_seq.get().max(work_seq.get()));
-                slot.latest_fence_seq =
-                    GpuFenceSeq::new(slot.latest_fence_seq.get().max(fence_seq.get()));
-
-                tokens.push(ProducerArmToken {
-                    page,
-                    domain,
-                    arm_gen: slot.arm_gen,
-                    work_seq,
-                    fence_seq,
-                });
             }
+            self.sync_page_producer_state(page);
+            tokens.push(ProducerArmToken {
+                page,
+                owner,
+                arm_gen,
+                work_seq,
+                fence_seq,
+            });
         }
 
         let batch = self.recompute_host_page_range(start_page, end_page);
@@ -1116,91 +1172,277 @@ impl PageLedger {
         Ok(self.recompute_host_pages_slice(pages))
     }
 
-    /// Disarms a GPU producer page only when `token` matches the active generation and confirmed
-    /// [`WorkSeq`] (Rule 3 and §7.3 Rule 1).
+    /// Disarms only matching extents of `token.owner` on `token.page` (`Rule 3–4`, `§7.3 Rule 1`).
     pub fn disarm_gpu_producer(
         &mut self,
         token: ProducerArmToken,
         confirmed_work_seq: WorkSeq,
     ) -> Result<DisarmOutcome, PageLedgerError> {
         self.validate_page(token.page)?;
-        let slot = self
-            .read_record_or_default(token.page)
-            .producer_slot(token.domain);
-        if slot.active_count == 0 {
+        let (page_start, page_end) = page_byte_bounds(token.page);
+        let (has_intersecting, has_matching, max_gen, max_work) = self
+            .producer_extents
+            .get(&token.owner)
+            .map_or((false, false, 0, WorkSeq::ZERO), |exts| {
+                summarize_owner_page_extents(
+                    exts,
+                    page_start,
+                    page_end,
+                    token.arm_gen,
+                    confirmed_work_seq,
+                )
+            });
+
+        if !has_intersecting {
             return Ok(DisarmOutcome::NotActive);
         }
-        if token.arm_gen != slot.arm_gen || confirmed_work_seq.get() < slot.latest_work_seq.get() {
+        if !has_matching {
             self.counters.stale_disarm_rejections =
                 self.counters.stale_disarm_rejections.saturating_add(1);
             return Ok(DisarmOutcome::StaleSuperseded {
-                current_arm_gen: slot.arm_gen,
-                latest_work_seq: slot.latest_work_seq,
+                current_arm_gen: max_gen,
+                latest_work_seq: max_work,
             });
         }
 
-        let Some(rec) = self.ensure_record_mut(token.page) else {
-            return Err(PageLedgerError::PageOutOfBounds {
-                page: token.page,
-                total_pages: self.total_guest_pages,
+        let owner_still_on_page = if let Some(extents) = self.producer_extents.get_mut(&token.owner)
+        {
+            subtract_extent_range(extents, page_start, page_end, |ext| {
+                ext.arm_gen == token.arm_gen && ext.work_seq.get() <= confirmed_work_seq.get()
             });
+            if extents.is_empty() {
+                let _ = self.producer_extents.remove(&token.owner);
+                false
+            } else {
+                extent_slice_intersects_range(extents, page_start, page_end)
+            }
+        } else {
+            false
         };
-        rec.producer_slot_mut(token.domain).active_count = 0;
 
-        if rec.has_any_producer() {
-            rec.protection_state = PageProtectionState::Producer;
-            rec.visibility = VisibilityState::DeviceDirty;
-            return Ok(DisarmOutcome::Disarmed {
-                page_still_producer: true,
-                protection_batch: ProtectionBatch::default(),
-            });
+        if !owner_still_on_page {
+            self.remove_owner_from_page_index(token.page, token.owner);
         }
+        self.sync_page_producer_state(token.page);
 
-        rec.visibility = VisibilityState::GuestAuthoritative;
-        rec.protection_state = rec.settled_non_producer_state();
-        let protection_batch = self.recompute_host_pages_slice(&[token.page]);
+        let page_still_producer = self.page_producers.contains_key(&token.page);
+        let protection_batch = if page_still_producer {
+            ProtectionBatch::default()
+        } else {
+            self.recompute_host_pages_slice(&[token.page])
+        };
 
         Ok(DisarmOutcome::Disarmed {
-            page_still_producer: false,
+            page_still_producer,
             protection_batch,
         })
     }
 
-    /// Decrements one overlapping producer owner in `domain` (e.g. policy-declared eviction).
-    pub fn unregister_producer_owner(
+    /// Idempotently removes all GPU producer extents belonging to `owner` (e.g. policy eviction).
+    pub fn unregister_producer_owner(&mut self, owner: ProducerOwner) -> ProtectionBatch {
+        let Some(extents) = self.producer_extents.remove(&owner) else {
+            return ProtectionBatch::default();
+        };
+        let mut affected_pages = BTreeSet::new();
+        for ext in extents {
+            let start = PageIndex::from_paddr(ext.paddr);
+            let end = ext.end_paddr().div_ceil(GUEST_PAGE_SIZE);
+            for idx in start.get()..end {
+                let _ = affected_pages.insert(PageIndex::new(idx));
+            }
+        }
+        for &page in &affected_pages {
+            self.remove_owner_from_page_index(page, owner);
+            self.sync_page_producer_state(page);
+        }
+        let pages: Vec<PageIndex> = affected_pages.into_iter().collect();
+        self.recompute_host_pages_slice(&pages)
+    }
+
+    /// Records a monotonic `landed_work_seq` high-water mark over `[paddr, paddr + len)` (`§7.2`).
+    pub fn record_landed_work_seq(
         &mut self,
         paddr: GuestPAddr,
         len: ByteLen,
-        domain: ProducerDomain,
-    ) -> Result<ProtectionBatch, PageLedgerError> {
-        let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
-        for idx in start_page.get()..end_page.get() {
-            let page = PageIndex::new(idx);
-            if self
-                .read_record_or_default(page)
-                .producer_slot(domain)
-                .active_count
-                == 0
-            {
-                return Err(PageLedgerError::RefCountUnderflow { page });
-            }
+        work_seq: WorkSeq,
+    ) -> Result<(), PageLedgerError> {
+        let _ = self.validate_byte_range(paddr, len)?;
+        if work_seq == WorkSeq::ZERO {
+            return Ok(());
         }
 
-        for idx in start_page.get()..end_page.get() {
-            if let Some(rec) = self.ensure_record_mut(PageIndex::new(idx)) {
-                let slot = rec.producer_slot_mut(domain);
-                slot.active_count = slot.active_count.saturating_sub(1);
-                if rec.has_any_producer() {
-                    rec.protection_state = PageProtectionState::Producer;
-                    rec.visibility = VisibilityState::DeviceDirty;
-                } else {
-                    rec.visibility = VisibilityState::GuestAuthoritative;
-                    rec.protection_state = rec.settled_non_producer_state();
+        let range_start = paddr.get();
+        let range_end = range_start.saturating_add(len.get());
+        let overlapping_keys: Vec<u64> = self
+            .landed_work_seq
+            .range(..=range_end)
+            .rev()
+            .take_while(|&(_, &(end, _))| end >= range_start)
+            .map(|(&start, _)| start)
+            .collect();
+
+        let mut removed = Vec::with_capacity(overlapping_keys.len());
+        let mut points =
+            Vec::with_capacity(overlapping_keys.len().saturating_mul(2).saturating_add(2));
+        points.push(range_start);
+        points.push(range_end);
+        for start in overlapping_keys {
+            if let Some((end, existing_seq)) = self.landed_work_seq.remove(&start) {
+                removed.push((start, end, existing_seq));
+                points.push(start);
+                points.push(end);
+            }
+        }
+        points.sort_unstable();
+        points.dedup();
+
+        let coalesced =
+            build_coalesced_landed_pieces(&points, &removed, range_start, range_end, work_seq);
+        for (start, end, seq) in coalesced {
+            let _ = self.landed_work_seq.insert(start, (end, seq));
+        }
+        Ok(())
+    }
+
+    /// Returns merged `[start, end)` intervals inside `[paddr, paddr + len)` whose already-landed
+    /// GPU work order strictly exceeds `min_work_seq` (`§7.3` Rule 1).
+    pub fn landed_work_seq_intervals_above(
+        &self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        min_work_seq: WorkSeq,
+    ) -> Result<Vec<(u64, u64)>, PageLedgerError> {
+        let _ = self.validate_byte_range(paddr, len)?;
+        let range_start = paddr.get();
+        let range_end = range_start.saturating_add(len.get());
+        let mut intervals = Vec::new();
+        for (&start, &(end, seq)) in self.landed_work_seq.range(..range_end) {
+            if end > range_start && seq.get() > min_work_seq.get() {
+                intervals.push((start.max(range_start), end.min(range_end)));
+            }
+        }
+        merge_u64_intervals(&mut intervals);
+        Ok(intervals)
+    }
+
+    /// Returns merged `[start, end)` intervals inside `[paddr, paddr + len)` covered by any live
+    /// GPU producer extent whose `WorkSeq` strictly exceeds `min_work_seq` (`§7.3` Rule 1).
+    pub fn live_producer_intervals_above(
+        &self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        min_work_seq: WorkSeq,
+    ) -> Result<Vec<(u64, u64)>, PageLedgerError> {
+        let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+        let range_start = paddr.get();
+        let range_end = range_start.saturating_add(len.get());
+        let owners = self.collect_owners_in_page_range(start_page, end_page);
+        let mut intervals = Vec::new();
+        for owner in owners {
+            if let Some(extents) = self.producer_extents.get(&owner) {
+                for ext in extents {
+                    let ext_start = ext.paddr.get();
+                    let ext_end = ext.end_paddr();
+                    if ext.work_seq.get() > min_work_seq.get()
+                        && ext_start < range_end
+                        && ext_end > range_start
+                    {
+                        intervals.push((ext_start.max(range_start), ext_end.min(range_end)));
+                    }
                 }
             }
         }
+        merge_u64_intervals(&mut intervals);
+        Ok(intervals)
+    }
 
-        Ok(self.recompute_host_page_range(start_page, end_page))
+    /// Returns `true` if `page` still has a sibling producer owner or a newer extent of `owner`
+    /// (`WorkSeq > work_seq`) after an operation for `(owner, work_seq)` disarms (`§7.2`–`§7.3`).
+    pub fn page_would_keep_producer_after_work(
+        &self,
+        page: PageIndex,
+        owner: ProducerOwner,
+        work_seq: WorkSeq,
+    ) -> Result<bool, PageLedgerError> {
+        self.validate_page(page)?;
+        let Some(owners) = self.page_producers.get(&page) else {
+            return Ok(false);
+        };
+        if owners.iter().any(|&other| other != owner) {
+            return Ok(true);
+        }
+        let (page_start, page_end) = page_byte_bounds(page);
+        let has_newer = self.producer_extents.get(&owner).is_some_and(|extents| {
+            extents.iter().any(|ext| {
+                ext.paddr.get() < page_end
+                    && ext.end_paddr() > page_start
+                    && ext.work_seq.get() > work_seq.get()
+            })
+        });
+        Ok(has_newer)
+    }
+
+    /// Returns live GPU producer extents of `owner` intersecting `page`.
+    pub fn owner_extents_on_page(
+        &self,
+        page: PageIndex,
+        owner: ProducerOwner,
+    ) -> Result<Vec<ProducerExtent>, PageLedgerError> {
+        self.validate_page(page)?;
+        let (page_start, page_end) = page_byte_bounds(page);
+        let Some(extents) = self.producer_extents.get(&owner) else {
+            return Ok(Vec::new());
+        };
+        Ok(extents
+            .iter()
+            .copied()
+            .filter(|ext| ext.paddr.get() < page_end && ext.end_paddr() > page_start)
+            .collect())
+    }
+
+    /// Subtracts every live GPU producer extent from `[paddr, paddr + len)` so callers re-upload
+    /// only guest-owned byte sub-ranges instead of overwriting unlanded GPU output (`§7.3` Rule 4).
+    pub fn plan_unproduced_upload_ranges(
+        &self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+    ) -> Result<Vec<(GuestPAddr, ByteLen)>, PageLedgerError> {
+        let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+        let range_start = paddr.get();
+        let range_end = range_start.saturating_add(len.get());
+        let owners = self.collect_owners_in_page_range(start_page, end_page);
+        let mut covered = Vec::new();
+        for owner in owners {
+            if let Some(extents) = self.producer_extents.get(&owner) {
+                for ext in extents {
+                    let ext_start = ext.paddr.get();
+                    let ext_end = ext.end_paddr();
+                    if ext_start < range_end && ext_end > range_start {
+                        covered.push((ext_start.max(range_start), ext_end.min(range_end)));
+                    }
+                }
+            }
+        }
+        merge_u64_intervals(&mut covered);
+
+        let mut surviving = Vec::new();
+        let mut cursor = range_start;
+        for (ex_start, ex_end) in covered {
+            if ex_start > cursor {
+                surviving.push((
+                    GuestPAddr::new(cursor),
+                    ByteLen::new(ex_start.saturating_sub(cursor)),
+                ));
+            }
+            cursor = cursor.max(ex_end);
+        }
+        if cursor < range_end {
+            surviving.push((
+                GuestPAddr::new(cursor),
+                ByteLen::new(range_end.saturating_sub(cursor)),
+            ));
+        }
+        Ok(surviving)
     }
 
     /// Single write path for all CPU/HLE/kernel/emulator writes into guest RAM (`§7.2`).
@@ -1530,20 +1772,214 @@ impl PageLedger {
         }
     }
 
-    #[cfg(test)]
-    fn set_producer_limits_for_test(
-        &mut self,
-        page: PageIndex,
-        domain: ProducerDomain,
-        active_count: u32,
-        arm_gen: u64,
-    ) {
-        if let Some(rec) = self.ensure_record_mut(page) {
-            let slot = rec.producer_slot_mut(domain);
-            slot.active_count = active_count;
-            slot.arm_gen = arm_gen;
+    fn remove_owner_from_page_index(&mut self, page: PageIndex, owner: ProducerOwner) {
+        let should_remove = if let Some(owners) = self.page_producers.get_mut(&page) {
+            let _ = owners.remove(&owner);
+            owners.is_empty()
+        } else {
+            false
+        };
+        if should_remove {
+            let _ = self.page_producers.remove(&page);
         }
     }
+
+    fn collect_owners_in_page_range(
+        &self,
+        start_page: PageIndex,
+        end_page: PageIndex,
+    ) -> BTreeSet<ProducerOwner> {
+        let mut owners = BTreeSet::new();
+        for (_page, page_owners) in self.page_producers.range(start_page..end_page) {
+            owners.extend(page_owners.iter().copied());
+        }
+        owners
+    }
+
+    fn sync_page_producer_state(&mut self, page: PageIndex) {
+        let (page_start, page_end) = page_byte_bounds(page);
+        let mut buf = ProducerSlotSnapshot::default();
+        let mut img = ProducerSlotSnapshot::default();
+        let mut qry = ProducerSlotSnapshot::default();
+
+        if let Some(owners) = self.page_producers.get(&page) {
+            for &owner in owners {
+                let Some(extents) = self.producer_extents.get(&owner) else {
+                    continue;
+                };
+                let slot = match owner.domain() {
+                    ProducerDomain::BufferProducer => &mut buf,
+                    ProducerDomain::ImageProducer => &mut img,
+                    ProducerDomain::QueryProducer => &mut qry,
+                };
+                let mut touched = false;
+                for ext in extents {
+                    if ext.paddr.get() < page_end && ext.end_paddr() > page_start {
+                        touched = true;
+                        slot.arm_gen = slot.arm_gen.max(ext.arm_gen);
+                        slot.latest_work_seq =
+                            WorkSeq::new(slot.latest_work_seq.get().max(ext.work_seq.get()));
+                        slot.latest_fence_seq =
+                            GpuFenceSeq::new(slot.latest_fence_seq.get().max(ext.fence_seq.get()));
+                    }
+                }
+                if touched {
+                    slot.active_count = slot.active_count.saturating_add(1);
+                }
+            }
+        }
+
+        if let Some(rec) = self.ensure_record_mut(page) {
+            rec.buffer_producer = buf;
+            rec.image_producer = img;
+            rec.query_producer = qry;
+            if rec.has_any_producer() {
+                rec.protection_state = PageProtectionState::Producer;
+                rec.visibility = VisibilityState::DeviceDirty;
+            } else {
+                rec.visibility = VisibilityState::GuestAuthoritative;
+                rec.protection_state = rec.settled_non_producer_state();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn set_next_arm_gen_for_test(&mut self, next_arm_gen: u64) {
+        self.next_arm_gen = next_arm_gen;
+    }
+}
+
+const fn page_byte_bounds(page: PageIndex) -> (u64, u64) {
+    let start = page.get().saturating_mul(GUEST_PAGE_SIZE);
+    let end = start.saturating_add(GUEST_PAGE_SIZE);
+    (start, end)
+}
+
+fn subtract_extent_range(
+    extents: &mut Vec<ProducerExtent>,
+    cut_start: u64,
+    cut_end: u64,
+    predicate: impl Fn(&ProducerExtent) -> bool,
+) {
+    let mut updated = Vec::with_capacity(extents.len());
+    for ext in extents.drain(..) {
+        let ext_start = ext.paddr.get();
+        let ext_end = ext.end_paddr();
+        if ext_end <= cut_start || ext_start >= cut_end || !predicate(&ext) {
+            updated.push(ext);
+            continue;
+        }
+        if ext_start < cut_start {
+            let left_len = cut_start.saturating_sub(ext_start);
+            if left_len > 0 {
+                updated.push(ProducerExtent {
+                    len: ByteLen::new(left_len),
+                    ..ext
+                });
+            }
+        }
+        if ext_end > cut_end {
+            let right_len = ext_end.saturating_sub(cut_end);
+            if right_len > 0 {
+                updated.push(ProducerExtent {
+                    paddr: GuestPAddr::new(cut_end),
+                    len: ByteLen::new(right_len),
+                    ..ext
+                });
+            }
+        }
+    }
+    *extents = updated;
+}
+
+fn extent_slice_intersects_range(extents: &[ProducerExtent], start: u64, end: u64) -> bool {
+    extents
+        .iter()
+        .any(|ext| ext.paddr.get() < end && ext.end_paddr() > start)
+}
+
+fn summarize_owner_page_extents(
+    extents: &[ProducerExtent],
+    start: u64,
+    end: u64,
+    token_gen: u64,
+    confirmed_work: WorkSeq,
+) -> (bool, bool, u64, WorkSeq) {
+    let mut has_intersecting = false;
+    let mut has_matching = false;
+    let mut max_gen = 0_u64;
+    let mut max_work = 0_u64;
+    for ext in extents {
+        if ext.paddr.get() < end && ext.end_paddr() > start {
+            has_intersecting = true;
+            max_gen = max_gen.max(ext.arm_gen);
+            max_work = max_work.max(ext.work_seq.get());
+            if ext.arm_gen == token_gen && ext.work_seq.get() <= confirmed_work.get() {
+                has_matching = true;
+            }
+        }
+    }
+    (
+        has_intersecting,
+        has_matching,
+        max_gen,
+        WorkSeq::new(max_work),
+    )
+}
+
+fn build_coalesced_landed_pieces(
+    points: &[u64],
+    existing: &[(u64, u64, WorkSeq)],
+    range_start: u64,
+    range_end: u64,
+    work_seq: WorkSeq,
+) -> Vec<(u64, u64, WorkSeq)> {
+    let mut pieces: Vec<(u64, u64, WorkSeq)> = Vec::new();
+    for (a, b) in points.iter().copied().zip(points.iter().copied().skip(1)) {
+        if a >= b {
+            continue;
+        }
+        let mut chosen = 0_u64;
+        if a >= range_start && b <= range_end {
+            chosen = chosen.max(work_seq.get());
+        }
+        for &(ex_start, ex_end, ex_seq) in existing {
+            if a >= ex_start && b <= ex_end {
+                chosen = chosen.max(ex_seq.get());
+            }
+        }
+        if chosen == 0 {
+            continue;
+        }
+        let chosen_seq = WorkSeq::new(chosen);
+        if let Some(last) = pieces.last_mut()
+            && last.1 == a
+            && last.2 == chosen_seq
+        {
+            last.1 = b;
+        } else {
+            pieces.push((a, b, chosen_seq));
+        }
+    }
+    pieces
+}
+
+fn merge_u64_intervals(intervals: &mut Vec<(u64, u64)>) {
+    intervals.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals.drain(..) {
+        if start >= end {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    *intervals = merged;
 }
 
 const fn page_in_range(idx: u64, start: PageIndex, end: PageIndex) -> bool {
@@ -1561,15 +1997,15 @@ const fn page_in_opt_range(idx: u64, range: Option<(PageIndex, PageIndex)>) -> b
 mod tests {
     use viberden_types::{
         BufferHandle, ByteLen, ContentEpoch, FrameId, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
-        HostPageIndex, HostPageSize, ImageHandle, MappingEpoch, PageIndex, VisibilityState,
-        WorkSeq,
+        HostPageIndex, HostPageSize, ImageHandle, MappingEpoch, PageIndex, QueryHandle,
+        VisibilityState, WorkSeq,
     };
 
     use super::{
         CpuWriteOutcome, DisarmOutcome, EmulatorWriteKind, HostMappingEligibility, HostPageAccess,
         PAGE_LEDGER_CHUNK_PAGES, PageLedger, PageLedgerError, PageProtectionState,
-        PageRewatchConfig, ProducerDomain, ProtectionBatch, ProtectionTransition, ResourceDomain,
-        ResourceOwner,
+        PageRewatchConfig, ProducerExtent, ProducerOwner, ProtectionBatch, ProtectionTransition,
+        ResourceDomain, ResourceOwner,
     };
 
     const PAGE: u64 = GUEST_PAGE_SIZE;
@@ -1580,6 +2016,18 @@ mod tests {
 
     fn test_img_owner(idx: u32) -> ResourceOwner {
         ResourceOwner::Image(ImageHandle::from_raw_parts(idx, 1).unwrap())
+    }
+
+    fn test_buf_prod(idx: u32) -> ProducerOwner {
+        ProducerOwner::Buffer(BufferHandle::from_raw_parts(idx, 1).unwrap())
+    }
+
+    fn test_img_prod(idx: u32) -> ProducerOwner {
+        ProducerOwner::Image(ImageHandle::from_raw_parts(idx, 1).unwrap())
+    }
+
+    fn test_qry_prod(idx: u32) -> ProducerOwner {
+        ProducerOwner::Query(QueryHandle::from_raw_parts(idx, 1).unwrap())
     }
 
     #[test]
@@ -1805,9 +2253,9 @@ mod tests {
             .unwrap();
         let (_tokens, prod_batch) = ledger
             .mark_gpu_producer(
+                test_img_prod(0),
                 GuestPAddr::new(3 * PAGE),
                 ByteLen::new(PAGE),
-                ProducerDomain::ImageProducer,
                 WorkSeq::new(1),
                 GpuFenceSeq::new(1),
             )
@@ -2042,9 +2490,9 @@ mod tests {
 
         let (tokens, prod_batch) = ledger
             .mark_gpu_producer(
+                test_buf_prod(0),
                 GuestPAddr::new(PAGE),
                 ByteLen::new(PAGE),
-                ProducerDomain::BufferProducer,
                 WorkSeq::new(10),
                 GpuFenceSeq::new(3),
             )
@@ -2109,18 +2557,18 @@ mod tests {
 
         let (tokens_1, _) = ledger
             .mark_gpu_producer(
+                test_buf_prod(0),
                 GuestPAddr::new(PAGE),
                 ByteLen::new(PAGE),
-                ProducerDomain::BufferProducer,
                 WorkSeq::new(10),
                 GpuFenceSeq::new(3),
             )
             .unwrap();
         let (tokens_2, _) = ledger
             .mark_gpu_producer(
+                test_buf_prod(0),
                 GuestPAddr::new(PAGE),
                 ByteLen::new(PAGE),
-                ProducerDomain::BufferProducer,
                 WorkSeq::new(20),
                 GpuFenceSeq::new(5),
             )
@@ -2161,18 +2609,18 @@ mod tests {
             .unwrap();
         let (buf_tokens, _) = ledger
             .mark_gpu_producer(
+                test_buf_prod(0),
                 GuestPAddr::new(PAGE),
                 ByteLen::new(PAGE),
-                ProducerDomain::BufferProducer,
                 WorkSeq::new(20),
                 GpuFenceSeq::new(5),
             )
             .unwrap();
         let (img_tokens, _) = ledger
             .mark_gpu_producer(
+                test_img_prod(0),
                 GuestPAddr::new(PAGE),
                 ByteLen::new(PAGE),
-                ProducerDomain::ImageProducer,
                 WorkSeq::new(25),
                 GpuFenceSeq::new(6),
             )
@@ -2225,55 +2673,42 @@ mod tests {
     }
 
     #[test]
-    fn unregister_producer_owner_handles_overlapping_owners_and_underflow() {
+    fn unregister_producer_owner_removes_only_matching_owner_and_is_idempotent() {
         let mut ledger = PageLedger::new(
             4,
             HostPageSize::new(4096).unwrap(),
             PageRewatchConfig::Always,
         )
         .unwrap();
+        let qry_a = test_qry_prod(1);
+        let qry_b = test_qry_prod(2);
 
-        ledger
+        let _ = ledger
             .mark_gpu_producer(
+                qry_a,
                 GuestPAddr::new(0),
                 ByteLen::new(PAGE),
-                ProducerDomain::QueryProducer,
                 WorkSeq::new(1),
                 GpuFenceSeq::new(1),
             )
             .unwrap();
-        ledger
+        let _ = ledger
             .mark_gpu_producer(
+                qry_b,
                 GuestPAddr::new(0),
                 ByteLen::new(PAGE),
-                ProducerDomain::QueryProducer,
                 WorkSeq::new(2),
                 GpuFenceSeq::new(2),
             )
             .unwrap();
 
-        let still = ledger
-            .unregister_producer_owner(
-                GuestPAddr::new(0),
-                ByteLen::new(PAGE),
-                ProducerDomain::QueryProducer,
-            )
-            .unwrap();
+        let still = ledger.unregister_producer_owner(qry_a);
         assert!(still.is_empty());
-        assert!(
-            ledger
-                .page_snapshot(PageIndex::ZERO)
-                .unwrap()
-                .has_any_producer()
-        );
+        let snap_mid = ledger.page_snapshot(PageIndex::ZERO).unwrap();
+        assert!(snap_mid.has_any_producer());
+        assert_eq!(snap_mid.query_producer.active_count, 1);
 
-        let cleared = ledger
-            .unregister_producer_owner(
-                GuestPAddr::new(0),
-                ByteLen::new(PAGE),
-                ProducerDomain::QueryProducer,
-            )
-            .unwrap();
+        let cleared = ledger.unregister_producer_owner(qry_b);
         assert_eq!(cleared.transitions()[0].access, HostPageAccess::ReadWrite);
         assert_eq!(
             ledger
@@ -2282,18 +2717,7 @@ mod tests {
                 .protection_state,
             PageProtectionState::Untracked
         );
-        assert_eq!(
-            ledger
-                .unregister_producer_owner(
-                    GuestPAddr::new(0),
-                    ByteLen::new(PAGE),
-                    ProducerDomain::QueryProducer,
-                )
-                .unwrap_err(),
-            PageLedgerError::RefCountUnderflow {
-                page: PageIndex::ZERO,
-            }
-        );
+        assert!(ledger.unregister_producer_owner(qry_b).is_empty());
     }
 
     #[test]
@@ -2412,9 +2836,9 @@ mod tests {
 
         let (_tok, batch) = ledger
             .mark_gpu_producer(
+                test_buf_prod(0),
                 GuestPAddr::new(0),
                 ByteLen::new(PAGE),
-                ProducerDomain::BufferProducer,
                 WorkSeq::new(1),
                 GpuFenceSeq::new(1),
             )
@@ -2573,27 +2997,6 @@ mod tests {
                 page: PageIndex::new(2),
             }
         );
-
-        ledger.set_producer_limits_for_test(
-            PageIndex::new(3),
-            ProducerDomain::BufferProducer,
-            u32::MAX,
-            1,
-        );
-        assert_eq!(
-            ledger
-                .mark_gpu_producer(
-                    GuestPAddr::new(3 * PAGE),
-                    ByteLen::new(PAGE),
-                    ProducerDomain::BufferProducer,
-                    WorkSeq::new(1),
-                    GpuFenceSeq::new(1),
-                )
-                .unwrap_err(),
-            PageLedgerError::RefCountOverflow {
-                page: PageIndex::new(3),
-            }
-        );
     }
 
     #[test]
@@ -2618,18 +3021,13 @@ mod tests {
             PageLedgerError::EpochExhausted
         );
 
-        ledger.set_producer_limits_for_test(
-            PageIndex::new(3),
-            ProducerDomain::BufferProducer,
-            1,
-            u64::MAX,
-        );
+        ledger.set_next_arm_gen_for_test(u64::MAX);
         assert_eq!(
             ledger
                 .mark_gpu_producer(
+                    test_buf_prod(0),
                     GuestPAddr::new(3 * PAGE),
                     ByteLen::new(PAGE),
-                    ProducerDomain::BufferProducer,
                     WorkSeq::new(1),
                     GpuFenceSeq::new(1),
                 )
@@ -2710,18 +3108,18 @@ mod tests {
 
         let _ = ledger
             .mark_gpu_producer(
+                test_buf_prod(0),
                 GuestPAddr::new(2 * PAGE),
                 ByteLen::new(PAGE),
-                ProducerDomain::BufferProducer,
                 WorkSeq::new(50),
                 GpuFenceSeq::new(20),
             )
             .unwrap();
         let _ = ledger
             .mark_gpu_producer(
+                test_img_prod(0),
                 GuestPAddr::new(2 * PAGE),
                 ByteLen::new(PAGE),
-                ProducerDomain::ImageProducer,
                 WorkSeq::new(10),
                 GpuFenceSeq::new(5),
             )
@@ -2877,20 +3275,22 @@ mod tests {
         let host_4k = HostPageSize::new(4096).unwrap();
         let mut ledger = PageLedger::new(4, host_4k, PageRewatchConfig::Always).unwrap();
 
+        let buf_owner = test_buf_prod(0);
+        let img_owner = test_img_prod(0);
         let (buf_tokens, _) = ledger
             .mark_gpu_producer(
+                buf_owner,
                 GuestPAddr::ZERO,
                 ByteLen::new(2 * PAGE),
-                ProducerDomain::BufferProducer,
                 WorkSeq::new(10),
                 GpuFenceSeq::new(2),
             )
             .unwrap();
         let _ = ledger
             .mark_gpu_producer(
+                img_owner,
                 GuestPAddr::ZERO,
                 ByteLen::new(2 * PAGE),
-                ProducerDomain::ImageProducer,
                 WorkSeq::new(11),
                 GpuFenceSeq::new(3),
             )
@@ -2921,13 +3321,7 @@ mod tests {
         assert_eq!(snap0.protection_state, PageProtectionState::Producer);
         assert_eq!(snap0.visibility, VisibilityState::DeviceDirty);
 
-        let _ = ledger
-            .unregister_producer_owner(
-                GuestPAddr::new(PAGE),
-                ByteLen::new(PAGE),
-                ProducerDomain::BufferProducer,
-            )
-            .unwrap();
+        let _ = ledger.unregister_producer_owner(buf_owner);
         let snap1 = ledger.page_snapshot(PageIndex::new(1)).unwrap();
         assert_eq!(snap1.protection_state, PageProtectionState::Producer);
         assert_eq!(snap1.visibility, VisibilityState::DeviceDirty);
@@ -3087,5 +3481,311 @@ mod tests {
             HostPageAccess::ReadWrite
         );
         assert!(ledger.unwatch_write(owner).is_empty());
+    }
+
+    #[test]
+    fn same_domain_different_owners_disarm_keeps_sibling_producer_and_unregisters_cleanly() {
+        let mut ledger = PageLedger::new(
+            4,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        let buf_a = test_buf_prod(1);
+        let buf_b = test_buf_prod(2);
+
+        let _ = ledger
+            .mark_gpu_producer(
+                buf_a,
+                GuestPAddr::ZERO,
+                ByteLen::new(0x800),
+                WorkSeq::new(5),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let (b_tokens, _) = ledger
+            .mark_gpu_producer(
+                buf_b,
+                GuestPAddr::new(0x800),
+                ByteLen::new(0x800),
+                WorkSeq::new(7),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+
+        let snap_both = ledger.page_snapshot(PageIndex::ZERO).unwrap();
+        assert_eq!(snap_both.buffer_producer.active_count, 2);
+        assert_eq!(snap_both.max_producer_work_seq(), Some(WorkSeq::new(7)));
+
+        let b_disarm = ledger
+            .disarm_gpu_producer(b_tokens[0], WorkSeq::new(7))
+            .unwrap();
+        assert_eq!(
+            b_disarm,
+            DisarmOutcome::Disarmed {
+                page_still_producer: true,
+                protection_batch: ProtectionBatch::default(),
+            }
+        );
+        let snap_after_b = ledger.page_snapshot(PageIndex::ZERO).unwrap();
+        assert_eq!(snap_after_b.protection_state, PageProtectionState::Producer);
+        assert_eq!(snap_after_b.buffer_producer.active_count, 1);
+        assert_eq!(snap_after_b.max_producer_work_seq(), Some(WorkSeq::new(5)));
+        assert_eq!(
+            ledger.host_page_access(HostPageIndex::ZERO),
+            HostPageAccess::NoAccess
+        );
+        assert_eq!(
+            ledger
+                .owner_extents_on_page(PageIndex::ZERO, buf_a)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            ledger
+                .owner_extents_on_page(PageIndex::ZERO, buf_b)
+                .unwrap(),
+            Vec::new()
+        );
+
+        let cleared = ledger.unregister_producer_owner(buf_a);
+        assert_eq!(cleared.transitions()[0].access, HostPageAccess::ReadWrite);
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Untracked
+        );
+        assert!(ledger.unregister_producer_owner(buf_a).is_empty());
+    }
+
+    #[test]
+    fn same_owner_partial_overwrite_splits_extent_and_disarms_only_matching_gen() {
+        let mut ledger = PageLedger::new(
+            4,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        let owner = test_buf_prod(3);
+
+        let (gen1_tokens, _) = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::ZERO,
+                ByteLen::new(PAGE),
+                WorkSeq::new(5),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let (gen2_tokens, _) = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::new(0x800),
+                ByteLen::new(0x800),
+                WorkSeq::new(7),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+
+        assert_eq!(
+            ledger
+                .owner_extents_on_page(PageIndex::ZERO, owner)
+                .unwrap(),
+            vec![
+                ProducerExtent {
+                    owner,
+                    paddr: GuestPAddr::ZERO,
+                    len: ByteLen::new(0x800),
+                    work_seq: WorkSeq::new(5),
+                    fence_seq: GpuFenceSeq::new(1),
+                    arm_gen: 1,
+                },
+                ProducerExtent {
+                    owner,
+                    paddr: GuestPAddr::new(0x800),
+                    len: ByteLen::new(0x800),
+                    work_seq: WorkSeq::new(7),
+                    fence_seq: GpuFenceSeq::new(2),
+                    arm_gen: 2,
+                },
+            ]
+        );
+
+        assert_eq!(
+            ledger
+                .disarm_gpu_producer(gen1_tokens[0], WorkSeq::new(5))
+                .unwrap(),
+            DisarmOutcome::Disarmed {
+                page_still_producer: true,
+                protection_batch: ProtectionBatch::default(),
+            }
+        );
+        assert_eq!(
+            ledger
+                .owner_extents_on_page(PageIndex::ZERO, owner)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            ledger
+                .disarm_gpu_producer(gen1_tokens[0], WorkSeq::new(10))
+                .unwrap(),
+            DisarmOutcome::StaleSuperseded {
+                current_arm_gen: 2,
+                latest_work_seq: WorkSeq::new(7),
+            }
+        );
+        let done = ledger
+            .disarm_gpu_producer(gen2_tokens[0], WorkSeq::new(7))
+            .unwrap();
+        assert!(matches!(
+            done,
+            DisarmOutcome::Disarmed {
+                page_still_producer: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn same_owner_middle_overwrite_splits_into_three_extents() {
+        let mut ledger = PageLedger::new(
+            4,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+        let owner = test_buf_prod(4);
+
+        let _ = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::ZERO,
+                ByteLen::new(3 * PAGE),
+                WorkSeq::new(10),
+                GpuFenceSeq::new(3),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::new(PAGE),
+                ByteLen::new(PAGE),
+                WorkSeq::new(20),
+                GpuFenceSeq::new(4),
+            )
+            .unwrap();
+        assert_eq!(
+            ledger
+                .owner_extents_on_page(PageIndex::ZERO, owner)
+                .unwrap()[0]
+                .work_seq,
+            WorkSeq::new(10)
+        );
+        assert_eq!(
+            ledger
+                .owner_extents_on_page(PageIndex::new(1), owner)
+                .unwrap()[0]
+                .work_seq,
+            WorkSeq::new(20)
+        );
+        assert_eq!(
+            ledger
+                .owner_extents_on_page(PageIndex::new(2), owner)
+                .unwrap()[0]
+                .work_seq,
+            WorkSeq::new(10)
+        );
+    }
+
+    #[test]
+    fn landed_work_seq_and_unproduced_upload_ranges_track_byte_granularity() {
+        let mut ledger = PageLedger::new(
+            2,
+            HostPageSize::new(4096).unwrap(),
+            PageRewatchConfig::Always,
+        )
+        .unwrap();
+
+        ledger
+            .record_landed_work_seq(GuestPAddr::new(0x100), ByteLen::new(0x300), WorkSeq::new(5))
+            .unwrap();
+        ledger
+            .record_landed_work_seq(GuestPAddr::new(0x600), ByteLen::new(0x200), WorkSeq::new(8))
+            .unwrap();
+        ledger
+            .record_landed_work_seq(GuestPAddr::new(0x200), ByteLen::new(0x500), WorkSeq::new(7))
+            .unwrap();
+        // Lower seq inside already-higher slice must never downgrade the water mark.
+        ledger
+            .record_landed_work_seq(GuestPAddr::new(0x400), ByteLen::new(0x200), WorkSeq::new(3))
+            .unwrap();
+
+        assert_eq!(
+            ledger
+                .landed_work_seq_intervals_above(
+                    GuestPAddr::ZERO,
+                    ByteLen::new(PAGE),
+                    WorkSeq::new(5),
+                )
+                .unwrap(),
+            vec![(0x200, 0x800)]
+        );
+        assert_eq!(
+            ledger
+                .landed_work_seq_intervals_above(
+                    GuestPAddr::ZERO,
+                    ByteLen::new(PAGE),
+                    WorkSeq::new(7),
+                )
+                .unwrap(),
+            vec![(0x600, 0x800)]
+        );
+
+        let buf_a = test_buf_prod(10);
+        let img_b = test_img_prod(11);
+        let _ = ledger
+            .mark_gpu_producer(
+                buf_a,
+                GuestPAddr::new(0x100),
+                ByteLen::new(0x200),
+                WorkSeq::new(9),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                img_b,
+                GuestPAddr::new(0x500),
+                ByteLen::new(0x100),
+                WorkSeq::new(11),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+
+        assert_eq!(
+            ledger
+                .live_producer_intervals_above(
+                    GuestPAddr::ZERO,
+                    ByteLen::new(0x800),
+                    WorkSeq::new(9),
+                )
+                .unwrap(),
+            vec![(0x500, 0x600)]
+        );
+        assert_eq!(
+            ledger
+                .plan_unproduced_upload_ranges(GuestPAddr::ZERO, ByteLen::new(0x800))
+                .unwrap(),
+            vec![
+                (GuestPAddr::ZERO, ByteLen::new(0x100)),
+                (GuestPAddr::new(0x300), ByteLen::new(0x200)),
+                (GuestPAddr::new(0x600), ByteLen::new(0x200)),
+            ]
+        );
     }
 }

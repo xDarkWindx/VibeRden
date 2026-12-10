@@ -365,10 +365,10 @@ pub fn complete_readback_landing(
     frame_id: Option<FrameId>,
 ) -> Result<ReadbackLandingResult, ReadbackError> {
     for &token in &ticket.page_tokens {
-        if token.domain != ticket.domain {
+        if token.domain() != ticket.domain {
             return Err(ReadbackError::DomainMismatch {
                 expected: ticket.domain,
-                actual: token.domain,
+                actual: token.domain(),
             });
         }
     }
@@ -569,8 +569,8 @@ mod tests {
     use std::error::Error;
 
     use viberden_types::{
-        ByteLen, ContentEpoch, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr, HostPageIndex,
-        HostPageSize, PageIndex, VisibilityState, WorkSeq, WriterId,
+        BufferHandle, ByteLen, ContentEpoch, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
+        HostPageIndex, HostPageSize, ImageHandle, PageIndex, VisibilityState, WorkSeq, WriterId,
     };
 
     use super::{
@@ -580,11 +580,19 @@ mod tests {
     };
     use crate::page_ledger::{
         EmulatorWriteKind, HostPageAccess, PageLedger, PageLedgerError, PageProtectionState,
-        PageRewatchConfig, ProducerDomain,
+        PageRewatchConfig, ProducerDomain, ProducerOwner,
     };
     use crate::write_log::{CpuWriteLogBank, extract_cpu_writes_since};
 
     const PAGE: u64 = GUEST_PAGE_SIZE;
+
+    fn test_buf_prod(idx: u32) -> ProducerOwner {
+        ProducerOwner::Buffer(BufferHandle::from_raw_parts(idx, 1).unwrap())
+    }
+
+    fn test_img_prod(idx: u32) -> ProducerOwner {
+        ProducerOwner::Image(ImageHandle::from_raw_parts(idx, 1).unwrap())
+    }
 
     #[test]
     fn rule1_keeps_page_producer_when_newer_work_seq_supersedes_readback() {
@@ -596,9 +604,9 @@ mod tests {
         .unwrap();
         ledger
             .mark_gpu_producer(
+                test_img_prod(0),
                 GuestPAddr::new(0),
                 ByteLen::new(2 * PAGE),
-                ProducerDomain::ImageProducer,
                 WorkSeq::new(10),
                 GpuFenceSeq::new(1),
             )
@@ -606,9 +614,9 @@ mod tests {
         // Page 1 receives newer GPU write at WorkSeq 11, while page 0 stays at WorkSeq 10.
         ledger
             .mark_gpu_producer(
+                test_img_prod(0),
                 GuestPAddr::new(PAGE),
                 ByteLen::new(PAGE),
-                ProducerDomain::ImageProducer,
                 WorkSeq::new(11),
                 GpuFenceSeq::new(2),
             )
@@ -680,9 +688,9 @@ mod tests {
         .unwrap();
         ledger
             .mark_gpu_producer(
+                test_buf_prod(0),
                 GuestPAddr::new(0),
                 ByteLen::new(PAGE),
-                ProducerDomain::BufferProducer,
                 WorkSeq::new(5),
                 GpuFenceSeq::new(1),
             )
@@ -773,9 +781,9 @@ mod tests {
 
         let (buf_tokens, _) = ledger
             .mark_gpu_producer(
+                test_buf_prod(0),
                 GuestPAddr::new(0),
                 ByteLen::new(2 * PAGE),
-                ProducerDomain::BufferProducer,
                 WorkSeq::new(20),
                 GpuFenceSeq::new(4),
             )
@@ -783,9 +791,9 @@ mod tests {
         // Page 1 also has an active ImageProducer; page 0 only has BufferProducer.
         let _ = ledger
             .mark_gpu_producer(
+                test_img_prod(0),
                 GuestPAddr::new(PAGE),
                 ByteLen::new(PAGE),
-                ProducerDomain::ImageProducer,
                 WorkSeq::new(21),
                 GpuFenceSeq::new(5),
             )
@@ -850,9 +858,9 @@ mod tests {
 
         let (tokens, _) = ledger
             .mark_gpu_producer(
+                test_img_prod(0),
                 GuestPAddr::new(0),
                 ByteLen::new(2 * PAGE),
-                ProducerDomain::ImageProducer,
                 WorkSeq::new(10),
                 GpuFenceSeq::new(2),
             )
@@ -860,9 +868,9 @@ mod tests {
         // Supersede page 1 with a newer GPU write.
         let _ = ledger
             .mark_gpu_producer(
+                test_img_prod(0),
                 GuestPAddr::new(PAGE),
                 ByteLen::new(PAGE),
-                ProducerDomain::ImageProducer,
                 WorkSeq::new(12),
                 GpuFenceSeq::new(3),
             )
@@ -930,9 +938,9 @@ mod tests {
         .unwrap();
         ledger
             .mark_gpu_producer(
+                test_buf_prod(0),
                 GuestPAddr::new(0),
                 ByteLen::new(PAGE),
-                ProducerDomain::BufferProducer,
                 WorkSeq::new(1),
                 GpuFenceSeq::new(1),
             )
@@ -981,9 +989,9 @@ mod tests {
         .unwrap();
         ledger
             .mark_gpu_producer(
+                test_buf_prod(0),
                 GuestPAddr::new(0),
                 ByteLen::new(PAGE),
-                ProducerDomain::BufferProducer,
                 WorkSeq::new(1),
                 GpuFenceSeq::new(1),
             )
@@ -1065,9 +1073,9 @@ mod tests {
         .unwrap();
         let (img_tokens, _) = ledger
             .mark_gpu_producer(
+                test_img_prod(0),
                 GuestPAddr::new(0),
                 ByteLen::new(PAGE),
-                ProducerDomain::ImageProducer,
                 WorkSeq::new(5),
                 GpuFenceSeq::new(1),
             )
@@ -1131,20 +1139,14 @@ mod tests {
         .unwrap();
         let _ = ledger
             .mark_gpu_producer(
+                test_buf_prod(0),
                 GuestPAddr::new(0),
                 ByteLen::new(PAGE),
-                ProducerDomain::BufferProducer,
                 WorkSeq::new(20),
                 GpuFenceSeq::new(2),
             )
             .unwrap();
-        let _ = ledger
-            .unregister_producer_owner(
-                GuestPAddr::new(0),
-                ByteLen::new(PAGE),
-                ProducerDomain::BufferProducer,
-            )
-            .unwrap();
+        let _ = ledger.unregister_producer_owner(test_buf_prod(0));
 
         let ranges = [ReadbackRange {
             paddr: GuestPAddr::new(0),
@@ -1175,9 +1177,9 @@ mod tests {
         .unwrap();
         let _ = ledger
             .mark_gpu_producer(
+                test_buf_prod(0),
                 GuestPAddr::new(0),
                 ByteLen::new(PAGE),
-                ProducerDomain::BufferProducer,
                 WorkSeq::new(5),
                 GpuFenceSeq::new(1),
             )
@@ -1311,9 +1313,9 @@ mod tests {
         let ticket_epoch = ledger.current_content_epoch();
         let (tokens, _) = ledger
             .mark_gpu_producer(
+                test_buf_prod(0),
                 GuestPAddr::ZERO,
                 ByteLen::new(PAGE),
-                ProducerDomain::BufferProducer,
                 WorkSeq::new(10),
                 GpuFenceSeq::new(2),
             )
@@ -1384,9 +1386,9 @@ mod tests {
         let mut empty_ledger = PageLedger::new(2, host_4k, PageRewatchConfig::Always).unwrap();
         let (empty_tokens, _) = empty_ledger
             .mark_gpu_producer(
+                test_buf_prod(0),
                 GuestPAddr::ZERO,
                 ByteLen::new(PAGE),
-                ProducerDomain::BufferProducer,
                 WorkSeq::new(5),
                 GpuFenceSeq::new(1),
             )
@@ -1436,9 +1438,9 @@ mod tests {
             .unwrap();
         let (tokens, _) = ledger
             .mark_gpu_producer(
+                test_buf_prod(0),
                 GuestPAddr::ZERO,
                 ByteLen::new(2 * PAGE),
-                ProducerDomain::BufferProducer,
                 WorkSeq::new(10),
                 GpuFenceSeq::new(1),
             )
@@ -1491,18 +1493,18 @@ mod tests {
         .unwrap();
         let _ = ledger
             .mark_gpu_producer(
+                test_buf_prod(0),
                 GuestPAddr::ZERO,
                 ByteLen::new(3 * PAGE),
-                ProducerDomain::BufferProducer,
                 WorkSeq::new(10),
                 GpuFenceSeq::new(1),
             )
             .unwrap();
         let _ = ledger
             .mark_gpu_producer(
+                test_buf_prod(0),
                 GuestPAddr::new(2 * PAGE),
                 ByteLen::new(PAGE),
-                ProducerDomain::BufferProducer,
                 WorkSeq::new(20),
                 GpuFenceSeq::new(2),
             )

@@ -27,6 +27,7 @@ name = "viberden-gpu-core"
 version = "0.1.0"
 dependencies = [
  "lz4_flex",
+ "viberden-memory-model",
  "viberden-types",
  "xxhash-rust",
 ]

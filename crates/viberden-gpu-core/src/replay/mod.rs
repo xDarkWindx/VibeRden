@@ -1,0 +1,1429 @@
+//! Pure `.vrtrace` v1 replay (`Front -> Back`) and `--record-from K` re-recording (Layer 1).
+//!
+//! Translates trace handles to local session handles, enforces bounded [`GuestSparseRam`] and
+//! segmented `AddressSpace::translate_span` validation, maintains the Vulkan VUID ordering
+//! invariant (`Create*`/`UploadBuffer` strictly outside `BeginRenderPass..EndRenderPass`), and
+//! fails closed on unsupported Phase 0 records or present layers.
+
+mod ram;
+
+use std::collections::BTreeMap;
+
+use viberden_memory_model::{DEFAULT_MAX_MAPPINGS, GmmuAddressSpace, MappingEpochClock};
+use viberden_types::{
+    AddressSpaceDomain, AddressSpaceHandle, BufferDomain, ByteLen, ChannelDomain, ChannelHandle,
+    FrameId, GpuVAddr, GuestPAddr, Handle, ImageDomain, ImageHandle, PipelineDomain, SlotMap,
+    WorkSeq,
+};
+
+pub use ram::ReplayLimits;
+
+use crate::pipeline::{
+    AttachmentKind, AttachmentUse, BufferUsage, GpuOpKind, PassEndCounters, PassTracker,
+    PipelineError as E, PipelineKind, PresentLifecycleTracker, PresentPacket,
+    QUAD_VERTEX_STRIDE_BYTES, RenderPacket as P,
+};
+use crate::synthetic::{BoundTarget, FrontDecoder};
+use crate::vrtrace::{
+    AddressSpaceKind, EngineState, PixelFormat, PresentLayer, PresentTransform, SurfaceBacking,
+    SurfaceMemoryLayout, VrTraceDocument, VrTraceRecord, Xxh3Hash128,
+};
+use ram::{GuestSparseRam, require_mapped};
+
+const UNKNOWN_SPACE: E = E::ResourceError("unknown address_space");
+const UNKNOWN_CHANNEL: E = E::ResourceError("unknown channel");
+
+/// Ordered [`crate::pipeline::RenderPacket`] batch produced for a single presented frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayFramePackets {
+    pub frame_id: FrameId,
+    pub packets: Vec<P>,
+}
+
+/// Result of replaying a `.vrtrace` document through [`TraceReplaySession`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayOutcome {
+    pub frames: Vec<ReplayFramePackets>,
+    pub pass_counters: PassEndCounters,
+    pub recorded_trace: Option<VrTraceDocument>,
+}
+
+fn new_slot_map<D, T>(max_slots: u32) -> Result<SlotMap<D, T>, E> {
+    SlotMap::with_max_slots(max_slots).ok_or(E::ResourceError("zero slot map limit"))
+}
+
+const fn cap_err(field: &'static str, limit: u32) -> E {
+    let lim = limit as u64;
+    E::ReplayLimitExceeded(field, lim.saturating_add(1), lim)
+}
+
+const fn color_att(image: ImageHandle) -> AttachmentUse {
+    AttachmentUse {
+        image,
+        kind: AttachmentKind::Color,
+    }
+}
+
+#[derive(Debug)]
+struct HandleCache<D, K: Copy + Ord> {
+    slots: SlotMap<D, K>,
+    by_key: BTreeMap<K, Handle<D>>,
+    field: &'static str,
+    limit: u32,
+}
+
+impl<D, K: Copy + Ord> HandleCache<D, K> {
+    fn new(limit: u32, field: &'static str) -> Result<Self, E> {
+        Ok(Self {
+            slots: new_slot_map(limit)?,
+            by_key: BTreeMap::new(),
+            field,
+            limit,
+        })
+    }
+
+    fn get_or_insert(&mut self, key: K) -> Result<(Handle<D>, bool), E> {
+        if let Some(&h) = self.by_key.get(&key) {
+            return Ok((h, false));
+        }
+        let h = self
+            .slots
+            .insert(key)
+            .map_err(|_| cap_err(self.field, self.limit))?;
+        self.by_key.insert(key, h);
+        Ok((h, true))
+    }
+}
+
+fn validate_present_layer(
+    layers: &[PresentLayer],
+) -> Result<(&PresentLayer, AddressSpaceHandle, GpuVAddr, u32), E> {
+    use E::UnsupportedPresentLayer as Bad;
+    let [layer] = layers else {
+        return Err(Bad("expected 1 present layer"));
+    };
+    let SurfaceBacking::GpuVirtual {
+        address_space,
+        gpu_va,
+    } = layer.backing
+    else {
+        return Err(Bad("non-GpuVirtual backing"));
+    };
+    let SurfaceMemoryLayout::Linear { stride_bytes } = layer.layout else {
+        return Err(Bad("non-Linear layout"));
+    };
+    if layer.format != PixelFormat::Rgba8Unorm {
+        return Err(Bad("unsupported pixel format"));
+    }
+    if layer.transform != PresentTransform::Identity {
+        return Err(Bad("unsupported transform"));
+    }
+    Ok((layer, address_space, gpu_va, stride_bytes))
+}
+
+type ImageKey = (AddressSpaceHandle, GpuVAddr, u32, u32);
+type BufferKey = (AddressSpaceHandle, GpuVAddr, u64);
+
+#[derive(Debug)]
+struct ChannelState {
+    local_space: AddressSpaceHandle,
+    decoder: FrontDecoder,
+}
+
+#[derive(Debug, Default)]
+struct ReplayState {
+    space_map: BTreeMap<AddressSpaceHandle, AddressSpaceHandle>,
+    space_order: Vec<AddressSpaceHandle>,
+    channel_map: BTreeMap<ChannelHandle, ChannelHandle>,
+    channel_order: Vec<ChannelHandle>,
+    pass_tracker: PassTracker,
+    present_lifecycle: PresentLifecycleTracker,
+    pending_clear: Option<(ImageHandle, BoundTarget, [f32; 4])>,
+    pass_open: bool,
+    frame_packets: Vec<P>,
+    completed_frames: Vec<ReplayFramePackets>,
+    syncpoints: BTreeMap<u32, u64>,
+}
+
+/// Pure Layer 1 `.vrtrace` v1 replay session (`Front -> Back` packet emission).
+#[derive(Debug)]
+pub struct TraceReplaySession {
+    limits: ReplayLimits,
+    clock: MappingEpochClock,
+    ram: GuestSparseRam,
+    spaces: SlotMap<AddressSpaceDomain, Option<GmmuAddressSpace>>,
+    channels: SlotMap<ChannelDomain, ChannelState>,
+    images: HandleCache<ImageDomain, ImageKey>,
+    buffers: HandleCache<BufferDomain, BufferKey>,
+    pipelines: HandleCache<PipelineDomain, u8>,
+    st: ReplayState,
+}
+
+impl TraceReplaySession {
+    /// Creates a clean [`TraceReplaySession`] after validating `limits`.
+    pub fn new(limits: ReplayLimits) -> Result<Self, E> {
+        limits.validate()?;
+        Ok(Self {
+            limits,
+            clock: MappingEpochClock::new(),
+            ram: GuestSparseRam::new(limits.max_guest_ram_bytes),
+            spaces: new_slot_map(limits.max_address_spaces)?,
+            channels: new_slot_map(limits.max_channels)?,
+            images: HandleCache::new(limits.max_images, "max_images")?,
+            buffers: HandleCache::new(limits.max_buffers, "max_buffers")?,
+            pipelines: HandleCache::new(limits.max_pipelines, "max_pipelines")?,
+            st: ReplayState::default(),
+        })
+    }
+
+    /// Returns the validated [`ReplayLimits`] configured on this session.
+    #[must_use]
+    pub const fn limits(&self) -> ReplayLimits {
+        self.limits
+    }
+
+    /// Replays a validated [`VrTraceDocument`] through `Front -> Back` and returns per-frame
+    /// [`crate::pipeline::RenderPacket`] sequences and [`PassEndCounters`].
+    pub fn replay_document(mut self, doc: &VrTraceDocument) -> Result<ReplayOutcome, E> {
+        let mut blobs: BTreeMap<Xxh3Hash128, &[u8]> = BTreeMap::new();
+        for rec in doc.snapshot_records() {
+            self.apply_record(rec, &mut blobs)?;
+        }
+        for rec in doc.stream_records() {
+            if matches!(rec, VrTraceRecord::End) {
+                break;
+            }
+            self.apply_record(rec, &mut blobs)?;
+        }
+        Ok(ReplayOutcome {
+            frames: self.st.completed_frames,
+            pass_counters: self.st.pass_tracker.counters(),
+            recorded_trace: None,
+        })
+    }
+
+    fn gmmu(&self, h: AddressSpaceHandle) -> Result<&GmmuAddressSpace, E> {
+        self.spaces
+            .get(h)
+            .ok()
+            .and_then(Option::as_ref)
+            .ok_or(UNKNOWN_SPACE)
+    }
+
+    fn gmmu_mut(&mut self, h: AddressSpaceHandle) -> Result<&mut GmmuAddressSpace, E> {
+        self.spaces
+            .get_mut(h)
+            .ok()
+            .and_then(Option::as_mut)
+            .ok_or(UNKNOWN_SPACE)
+    }
+
+    fn local_space(&self, h: AddressSpaceHandle) -> Result<AddressSpaceHandle, E> {
+        self.st.space_map.get(&h).copied().ok_or(UNKNOWN_SPACE)
+    }
+
+    fn local_channel(&self, h: ChannelHandle) -> Result<ChannelHandle, E> {
+        self.st.channel_map.get(&h).copied().ok_or(UNKNOWN_CHANNEL)
+    }
+
+    fn push_packet(&mut self, pkt: P) -> Result<(), E> {
+        let next = self.st.frame_packets.len().saturating_add(1);
+        if next > self.limits.max_packets_per_frame {
+            let act = u64::try_from(next).unwrap_or(u64::MAX);
+            let lim = u64::try_from(self.limits.max_packets_per_frame).unwrap_or(u64::MAX);
+            return Err(E::ReplayLimitExceeded("max_packets_per_frame", act, lim));
+        }
+        self.st.frame_packets.push(pkt);
+        Ok(())
+    }
+
+    fn maybe_create_image(
+        &mut self,
+        handle: ImageHandle,
+        is_new: bool,
+        t: BoundTarget,
+    ) -> Result<(), E> {
+        if is_new {
+            let (width, height, format) = (t.width, t.height, PixelFormat::Rgba8Unorm);
+            self.push_packet(P::CreateImage {
+                handle,
+                width,
+                height,
+                format,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn close_open_pass(&mut self) -> Result<(), E> {
+        if self.st.pass_open {
+            self.st.pass_open = false;
+            self.push_packet(P::EndRenderPass)?;
+            self.st.pass_tracker.end_pass_explicit();
+        }
+        Ok(())
+    }
+
+    fn flush_pending_clear(&mut self) -> Result<(), E> {
+        if let Some((target, t, color)) = self.st.pending_clear.take() {
+            let (width, height, clear_color) = (t.width, t.height, Some(color));
+            self.push_packet(P::BeginRenderPass {
+                target,
+                width,
+                height,
+                clear_color,
+            })?;
+            self.push_packet(P::EndRenderPass)?;
+            self.st.pass_tracker.end_pass_explicit();
+        }
+        Ok(())
+    }
+
+    fn flush_if_other_target(&mut self, img: ImageHandle) -> Result<(), E> {
+        if matches!(self.st.pending_clear, Some((prev, ..)) if prev != img) {
+            self.flush_pending_clear()?;
+        }
+        Ok(())
+    }
+
+    fn apply_record<'a>(
+        &mut self,
+        rec: &'a VrTraceRecord,
+        blobs: &mut BTreeMap<Xxh3Hash128, &'a [u8]>,
+    ) -> Result<(), E> {
+        use VrTraceRecord as R;
+        match rec {
+            R::AddressSpaceCreate {
+                space,
+                kind,
+                address_bits,
+            } => {
+                self.handle_space_create(*space, *kind, *address_bits)?;
+            }
+            R::GmmuMap {
+                space,
+                gpu_va,
+                paddr,
+                len,
+            } => {
+                let local = self.local_space(*space)?;
+                self.gmmu_mut(local)?
+                    .map(*gpu_va, *paddr, *len)
+                    .map_err(|_| E::ResourceError("gmmu map failed"))?;
+            }
+            R::GmmuUnmap { space, gpu_va, len } => {
+                let local = self.local_space(*space)?;
+                self.gmmu_mut(local)?
+                    .unmap(*gpu_va, *len)
+                    .map_err(|_| E::ResourceError("gmmu unmap failed"))?;
+            }
+            R::ChannelCreate {
+                channel,
+                address_space,
+            } => {
+                let local_space = self.local_space(*address_space)?;
+                let state = ChannelState {
+                    local_space,
+                    decoder: FrontDecoder::default(),
+                };
+                let local_ch = self
+                    .channels
+                    .insert(state)
+                    .map_err(|_| cap_err("max_channels", self.limits.max_channels))?;
+                self.st.channel_map.insert(*channel, local_ch);
+                self.st.channel_order.push(local_ch);
+            }
+            R::EngineState(state) => self.handle_engine_state(state)?,
+            R::MemoryBlob { hash, data } => {
+                blobs.insert(*hash, data.as_slice());
+            }
+            R::MemoryRangeRef {
+                paddr,
+                len,
+                blob_hash,
+                blob_offset,
+            } => {
+                self.apply_range_ref(*paddr, *len, *blob_hash, *blob_offset, blobs)?;
+            }
+            R::SnapshotEnd => blobs.clear(),
+            R::SyncpointSnapshot { syncpoints } => {
+                for sp in syncpoints {
+                    self.st.syncpoints.insert(sp.id, sp.value);
+                }
+            }
+            R::CpuWrite { paddr, bytes, .. } => self.ram.write(*paddr, bytes)?,
+            R::GpuSubmit {
+                channel,
+                work_seq,
+                gpfifo_entries,
+                inline_words,
+            } => {
+                self.handle_gpu_submit(*channel, *work_seq, gpfifo_entries, inline_words)?;
+            }
+            R::Present {
+                frame_id, layers, ..
+            } => self.handle_present(*frame_id, layers)?,
+            R::SmmuMap { .. } => return Err(E::UnsupportedRecord("SmmuMap")),
+            R::SmmuUnmap { .. } => return Err(E::UnsupportedRecord("SmmuUnmap")),
+            R::SemaphoreRegionChange { .. } => {
+                return Err(E::UnsupportedRecord("SemaphoreRegionChange"));
+            }
+            R::ChannelResume { .. } => return Err(E::UnsupportedRecord("ChannelResume")),
+            R::End => {}
+        }
+        Ok(())
+    }
+
+    fn handle_space_create(
+        &mut self,
+        trace_sp: AddressSpaceHandle,
+        kind: AddressSpaceKind,
+        bits: u32,
+    ) -> Result<(), E> {
+        if kind != AddressSpaceKind::Gmmu {
+            return Err(E::UnsupportedRecord("AddressSpaceCreate(Smmu)"));
+        }
+        let local = self
+            .spaces
+            .insert(None)
+            .map_err(|_| cap_err("max_address_spaces", self.limits.max_address_spaces))?;
+        let gmmu =
+            GmmuAddressSpace::with_config(local, self.clock.clone(), bits, DEFAULT_MAX_MAPPINGS)
+                .map_err(|_| E::ResourceError("invalid GMMU address_bits"))?;
+        if let Ok(slot) = self.spaces.get_mut(local) {
+            *slot = Some(gmmu);
+        }
+        self.st.space_map.insert(trace_sp, local);
+        self.st.space_order.push(local);
+        Ok(())
+    }
+
+    fn apply_range_ref(
+        &mut self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        hash: Xxh3Hash128,
+        offset: u32,
+        blobs: &BTreeMap<Xxh3Hash128, &[u8]>,
+    ) -> Result<(), E> {
+        use E::ResourceError as Res;
+        let blob = blobs.get(&hash).ok_or(Res("unknown memory blob"))?;
+        let off = usize::try_from(offset).map_err(|_| Res("blob offset"))?;
+        let n = usize::try_from(len.get()).map_err(|_| Res("blob len"))?;
+        let end = off.checked_add(n).ok_or(Res("blob slice overflow"))?;
+        self.ram.write(
+            paddr,
+            blob.get(off..end).ok_or(Res("blob slice out of bounds"))?,
+        )
+    }
+
+    fn handle_engine_state(&mut self, state: &EngineState) -> Result<(), E> {
+        if state.subchannel != 0 {
+            return Err(E::UnsupportedRecord("EngineState subchannel != 0"));
+        }
+        let local_ch = self.local_channel(state.channel)?;
+        let decoder = FrontDecoder::from_engine_state(state)?;
+        self.channels
+            .get_mut(local_ch)
+            .map_err(|_| UNKNOWN_CHANNEL)?
+            .decoder = decoder;
+        Ok(())
+    }
+
+    fn handle_gpu_submit(
+        &mut self,
+        ch: ChannelHandle,
+        ws: WorkSeq,
+        gpfifo: &[u64],
+        words: &[u32],
+    ) -> Result<(), E> {
+        if !gpfifo.is_empty() {
+            return Err(E::UnsupportedRecord("GpuSubmit(gpfifo_entries)"));
+        }
+        let local_ch = self.local_channel(ch)?;
+        let (sp, ops) = {
+            let st = self
+                .channels
+                .get_mut(local_ch)
+                .map_err(|_| UNKNOWN_CHANNEL)?;
+            let ops = st.decoder.push_words(local_ch, ws, words)?;
+            st.decoder.finish_submit()?;
+            (st.local_space, ops)
+        };
+        for op in ops {
+            match op.kind {
+                GpuOpKind::ClearColor {
+                    target,
+                    width,
+                    height,
+                    color_rgba,
+                } => {
+                    let t = BoundTarget {
+                        gpu_va: target,
+                        width,
+                        height,
+                    };
+                    self.handle_clear(sp, t, color_rgba)?;
+                }
+                GpuOpKind::DrawQuad {
+                    target,
+                    width,
+                    height,
+                    vertex_gpu_va,
+                    vertex_count,
+                } => {
+                    let t = BoundTarget {
+                        gpu_va: target,
+                        width,
+                        height,
+                    };
+                    self.handle_draw(sp, t, vertex_gpu_va, vertex_count)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_clear(
+        &mut self,
+        sp: AddressSpaceHandle,
+        t: BoundTarget,
+        color: [f32; 4],
+    ) -> Result<(), E> {
+        require_mapped(self.gmmu(sp)?, "clear_target", t.gpu_va, t.byte_len()?)?;
+        let (img, is_new) = self
+            .images
+            .get_or_insert((sp, t.gpu_va, t.width, t.height))?;
+        self.flush_if_other_target(img)?;
+        if self
+            .st
+            .pass_tracker
+            .evaluate_clear(&[color_att(img)])
+            .end_pass
+            && self.st.pass_open
+        {
+            self.st.pass_open = false;
+            self.push_packet(P::EndRenderPass)?;
+        }
+        self.maybe_create_image(img, is_new, t)?;
+        self.st.pending_clear = Some((img, t, color));
+        Ok(())
+    }
+
+    fn handle_draw(
+        &mut self,
+        sp: AddressSpaceHandle,
+        t: BoundTarget,
+        vb_va: GpuVAddr,
+        count: u32,
+    ) -> Result<(), E> {
+        let vb_bytes = u64::from(count).saturating_mul(u64::from(QUAD_VERTEX_STRIDE_BYTES));
+        let vb_data = {
+            let space = self.gmmu(sp)?;
+            require_mapped(space, "draw_target", t.gpu_va, t.byte_len()?)?;
+            self.ram
+                .read_span(space, "vertex_buffer", vb_va, ByteLen::new(vb_bytes))?
+        };
+        let (img, img_new) = self
+            .images
+            .get_or_insert((sp, t.gpu_va, t.width, t.height))?;
+        let cap = vb_bytes.saturating_add(255) & !255;
+        let (buf, buf_new) = self.buffers.get_or_insert((sp, vb_va, cap))?;
+        let (pipe, pipe_new) = self.pipelines.get_or_insert(0)?;
+        self.flush_if_other_target(img)?;
+        let att = color_att(img);
+        let _ = self.st.pass_tracker.evaluate_draw(&[att], &[], &[att]);
+        if self.st.pass_open {
+            self.close_open_pass()?;
+            let _ = self.st.pass_tracker.evaluate_draw(&[att], &[], &[att]);
+        }
+        self.maybe_create_image(img, img_new, t)?;
+        if buf_new {
+            let usage = BufferUsage::Vertex;
+            self.push_packet(P::CreateBuffer {
+                handle: buf,
+                size_bytes: cap,
+                usage,
+            })?;
+        }
+        if pipe_new {
+            let kind = PipelineKind::SyntheticColoredQuad;
+            self.push_packet(P::CreatePipeline { handle: pipe, kind })?;
+        }
+        let data = vb_data.into_boxed_slice();
+        self.push_packet(P::UploadBuffer {
+            buffer: buf,
+            offset_bytes: 0,
+            data,
+        })?;
+        let (width, height) = (t.width, t.height);
+        let clear_color = self.st.pending_clear.take().map(|(_, _, c)| c);
+        self.push_packet(P::BeginRenderPass {
+            target: img,
+            width,
+            height,
+            clear_color,
+        })?;
+        self.st.pass_open = true;
+        self.push_packet(P::DrawQuad {
+            pipeline: pipe,
+            vertex_buffer: buf,
+            vertex_offset_bytes: 0,
+            vertex_count: count,
+            late_indirect: None,
+        })
+    }
+
+    fn handle_present(&mut self, frame_id: FrameId, layers: &[PresentLayer]) -> Result<(), E> {
+        let (layer, address_space, gpu_va, stride) = validate_present_layer(layers)?;
+        let local_space = self.local_space(address_space)?;
+        let span_len = ByteLen::new(u64::from(stride).saturating_mul(u64::from(layer.height)));
+        require_mapped(self.gmmu(local_space)?, "present_layer", gpu_va, span_len)?;
+
+        self.flush_pending_clear()?;
+        self.close_open_pass()?;
+        let t = BoundTarget {
+            gpu_va,
+            width: layer.width,
+            height: layer.height,
+        };
+        let (target, img_new) =
+            self.images
+                .get_or_insert((local_space, gpu_va, t.width, t.height))?;
+        self.maybe_create_image(target, img_new, t)?;
+        let pl = &mut self.st.present_lifecycle;
+        pl.begin_frame(frame_id)?;
+        pl.end_frame(frame_id)?;
+        pl.before_present(frame_id)?;
+        let pkt = P::Present(Box::new(PresentPacket {
+            frame_id,
+            target,
+            has_temporal_inputs: false,
+            reset: false,
+            guest_rect: layer.crop,
+            transform: layer.transform,
+            swapchain_width: layer.width,
+            swapchain_height: layer.height,
+            swapchain_format: layer.format,
+            free_present_slots: 1,
+        }));
+        if let Err(err) = self.push_packet(pkt) {
+            let _ = self.st.present_lifecycle.abort_to_close();
+            return Err(err);
+        }
+        self.st.present_lifecycle.after_present(frame_id)?;
+        self.st.present_lifecycle.close_present(frame_id)?;
+        let packets = std::mem::take(&mut self.st.frame_packets);
+        self.st
+            .completed_frames
+            .push(ReplayFramePackets { frame_id, packets });
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use viberden_types::{
+        AddressSpaceHandle, ByteLen, ChannelHandle, DeviceAddr, FrameId, GUEST_PAGE_SIZE, GpuVAddr,
+        GuestPAddr, Platform, TitleId, WorkSeq,
+    };
+
+    use super::{ReplayLimits, TraceReplaySession};
+    use crate::pipeline::{PipelineError, QuadVertex, RenderPacket};
+    use crate::synthetic::{
+        SYNTHETIC_ENGINE_CLASS, build_synthetic_clear_quad_trace, encode_clear_color_words,
+        encode_draw_quad_words, encode_quad_vertices_le, encode_set_target_words,
+    };
+    use crate::vrtrace::{
+        AddressSpaceKind, EngineState, PixelFormat, PresentLayer, PresentTransform, SurfaceBacking,
+        SurfaceMemoryLayout, SurfaceRect, VrTraceDocument, VrTraceLimits, VrTraceMetadata,
+        VrTraceRecord, VrTraceWriter,
+    };
+
+    fn sp(idx: u32) -> AddressSpaceHandle {
+        AddressSpaceHandle::from_raw_parts(idx, 1).unwrap()
+    }
+
+    fn ch(idx: u32) -> ChannelHandle {
+        ChannelHandle::from_raw_parts(idx, 1).unwrap()
+    }
+
+    fn sample_meta(width: u32, height: u32) -> VrTraceMetadata {
+        VrTraceMetadata {
+            platform: Platform::Switch1,
+            title_id: TitleId::new(0x0100_0000_0000_0001),
+            trace_revision: 1,
+            producer_build: String::from("test-replay"),
+            memory_layout: String::from("4gb"),
+            effective_policies: String::from("read_trap=exact"),
+            surface_width: width,
+            surface_height: height,
+        }
+    }
+
+    fn default_layer(space: AddressSpaceHandle, gpu_va: GpuVAddr, w: u32, h: u32) -> PresentLayer {
+        PresentLayer {
+            backing: SurfaceBacking::GpuVirtual {
+                address_space: space,
+                gpu_va,
+            },
+            layout: SurfaceMemoryLayout::Linear {
+                stride_bytes: w.saturating_mul(4),
+            },
+            width: w,
+            height: h,
+            format: PixelFormat::Rgba8Unorm,
+            crop: SurfaceRect {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            },
+            transform: PresentTransform::Identity,
+        }
+    }
+
+    fn assert_render_pass_vuid(packets: &[RenderPacket]) {
+        let mut in_pass = false;
+        for pkt in packets {
+            match pkt {
+                RenderPacket::CreateBuffer { .. }
+                | RenderPacket::CreateImage { .. }
+                | RenderPacket::CreatePipeline { .. }
+                | RenderPacket::UploadBuffer { .. }
+                | RenderPacket::TemporalUpscale(_)
+                | RenderPacket::Present(_) => {
+                    assert!(!in_pass, "out-of-pass packet inside render pass: {pkt:?}");
+                }
+                RenderPacket::BeginRenderPass { .. } => {
+                    assert!(!in_pass, "nested BeginRenderPass");
+                    in_pass = true;
+                }
+                RenderPacket::DrawQuad { .. } => {
+                    assert!(in_pass, "DrawQuad outside render pass");
+                }
+                RenderPacket::EndRenderPass => {
+                    assert!(in_pass, "unmatched EndRenderPass");
+                    in_pass = false;
+                }
+            }
+        }
+        assert!(!in_pass, "unclosed render pass at end of frame");
+    }
+
+    fn sample_quad_bytes(tag: f32) -> Vec<u8> {
+        let v = [
+            QuadVertex {
+                pos_ndc: [-0.5, -0.5],
+                color_rgba: [tag, 0.25, 0.5, 1.0],
+            },
+            QuadVertex {
+                pos_ndc: [0.5, -0.5],
+                color_rgba: [0.25, tag, 0.5, 1.0],
+            },
+            QuadVertex {
+                pos_ndc: [0.5, 0.5],
+                color_rgba: [0.25, 0.5, tag, 1.0],
+            },
+        ];
+        encode_quad_vertices_le(&v)
+    }
+
+    fn map_pages(w: &mut VrTraceWriter, s: AddressSpaceHandle, pairs: &[(u64, u64)]) {
+        for &(va, pa) in pairs {
+            w.push_record(VrTraceRecord::GmmuMap {
+                space: s,
+                gpu_va: GpuVAddr::new(va),
+                paddr: GuestPAddr::new(pa),
+                len: ByteLen::new(GUEST_PAGE_SIZE),
+            })
+            .unwrap();
+        }
+    }
+
+    fn build_discontinuous_doc(
+        vb_bytes: &[u8],
+        map_vb2: bool,
+        unmap_target: bool,
+        unmap_present: bool,
+    ) -> VrTraceDocument {
+        let mut w = VrTraceWriter::new(sample_meta(8, 8), VrTraceLimits::default()).unwrap();
+        let (s, c) = (sp(0), ch(0));
+        w.push_record(VrTraceRecord::AddressSpaceCreate {
+            space: s,
+            kind: AddressSpaceKind::Gmmu,
+            address_bits: 40,
+        })
+        .unwrap();
+        map_pages(&mut w, s, &[(0x10_0000, 0x8000), (0x20_0000, 0x1_0000)]);
+        if map_vb2 {
+            map_pages(&mut w, s, &[(0x10_1000, 0x2000)]);
+        }
+        w.push_record(VrTraceRecord::ChannelCreate {
+            channel: c,
+            address_space: s,
+        })
+        .unwrap();
+        w.push_snapshot_memory(GuestPAddr::new(0x8FD0), &vb_bytes[..48])
+            .unwrap();
+        w.push_snapshot_memory(GuestPAddr::new(0x2000), &vb_bytes[48..])
+            .unwrap();
+        w.end_snapshot().unwrap();
+
+        if unmap_target {
+            w.push_record(VrTraceRecord::GmmuUnmap {
+                space: s,
+                gpu_va: GpuVAddr::new(0x20_0000),
+                len: ByteLen::new(GUEST_PAGE_SIZE),
+            })
+            .unwrap();
+        }
+        let mut words = Vec::new();
+        words.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x20_0000), 8, 8));
+        words.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x10_0FD0), 3));
+        w.push_record(VrTraceRecord::GpuSubmit {
+            channel: c,
+            work_seq: WorkSeq::new(1),
+            gpfifo_entries: Vec::new(),
+            inline_words: words,
+        })
+        .unwrap();
+        if unmap_present {
+            w.push_record(VrTraceRecord::GmmuUnmap {
+                space: s,
+                gpu_va: GpuVAddr::new(0x20_0000),
+                len: ByteLen::new(GUEST_PAGE_SIZE),
+            })
+            .unwrap();
+        }
+        w.push_record(VrTraceRecord::Present {
+            frame_id: FrameId::new(1),
+            layers: vec![default_layer(s, GpuVAddr::new(0x20_0000), 8, 8)],
+            fences: Vec::new(),
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::End).unwrap();
+        w.finish().unwrap()
+    }
+
+    #[test]
+    fn replay_enforces_out_of_pass_upload_for_single_draw_and_handle_reuse() {
+        let def = ReplayLimits::default();
+        let session = TraceReplaySession::new(def).unwrap();
+        assert_eq!(session.limits(), def);
+
+        let doc = build_synthetic_clear_quad_trace(3, 64, 32).unwrap();
+        let outcome = session.replay_document(&doc).unwrap();
+        assert_eq!(outcome.frames.len(), 3);
+        assert_eq!(outcome.recorded_trace, None);
+        for frame in &outcome.frames {
+            assert_render_pass_vuid(&frame.packets);
+        }
+
+        let is_create = |p: &&RenderPacket| {
+            matches!(
+                p,
+                RenderPacket::CreateImage { .. }
+                    | RenderPacket::CreateBuffer { .. }
+                    | RenderPacket::CreatePipeline { .. }
+            )
+        };
+        assert_eq!(
+            outcome.frames[0].packets.iter().filter(is_create).count(),
+            3
+        );
+        assert_eq!(
+            outcome.frames[1].packets.iter().filter(is_create).count(),
+            0
+        );
+
+        let buf_size = outcome.frames[0]
+            .packets
+            .iter()
+            .find_map(|p| match p {
+                RenderPacket::CreateBuffer { size_bytes, .. } => Some(*size_bytes),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(buf_size, 256);
+    }
+
+    #[test]
+    fn replay_enforces_vuid_on_multi_draw_clear_after_draw_and_d1_d3() {
+        let mut w = VrTraceWriter::new(sample_meta(16, 16), VrTraceLimits::default()).unwrap();
+        let (s, c) = (sp(0), ch(0));
+        w.push_record(VrTraceRecord::AddressSpaceCreate {
+            space: s,
+            kind: AddressSpaceKind::Gmmu,
+            address_bits: 40,
+        })
+        .unwrap();
+        map_pages(
+            &mut w,
+            s,
+            &[
+                (0x10_0000, 0x1000),
+                (0x10_1000, 0x2000),
+                (0x20_0000, 0x1_0000),
+                (0x21_0000, 0x2_0000),
+                (0x22_0000, 0x3_0000),
+            ],
+        );
+        w.push_record(VrTraceRecord::ChannelCreate {
+            channel: c,
+            address_space: s,
+        })
+        .unwrap();
+        w.push_snapshot_memory(GuestPAddr::new(0x1000), &sample_quad_bytes(0.25))
+            .unwrap();
+        w.push_snapshot_memory(GuestPAddr::new(0x2000), &sample_quad_bytes(0.75))
+            .unwrap();
+        w.end_snapshot().unwrap();
+
+        let mut f1 = Vec::new();
+        f1.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x20_0000), 16, 16));
+        f1.extend_from_slice(&encode_clear_color_words([0.1, 0.2, 0.3, 1.0]));
+        f1.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x21_0000), 16, 16));
+        f1.extend_from_slice(&encode_clear_color_words([0.2, 0.3, 0.4, 1.0]));
+        f1.extend_from_slice(&encode_clear_color_words([0.4, 0.5, 0.6, 1.0]));
+        f1.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x10_0000), 3));
+        f1.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x10_1000), 3));
+        f1.extend_from_slice(&encode_clear_color_words([0.5, 0.6, 0.7, 1.0]));
+        w.push_record(VrTraceRecord::GpuSubmit {
+            channel: c,
+            work_seq: WorkSeq::new(1),
+            gpfifo_entries: Vec::new(),
+            inline_words: f1,
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::Present {
+            frame_id: FrameId::new(1),
+            layers: vec![default_layer(s, GpuVAddr::new(0x21_0000), 16, 16)],
+            fences: Vec::new(),
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::End).unwrap();
+
+        let res = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document(&w.finish().unwrap())
+            .unwrap();
+        assert_render_pass_vuid(&res.frames[0].packets);
+        assert_eq!(res.pass_counters.repeated_clear, 1);
+        assert_eq!(res.pass_counters.clear_after_draw, 1);
+        assert_eq!(res.pass_counters.target_changed, 0);
+
+        let begins: Vec<_> = res.frames[0]
+            .packets
+            .iter()
+            .filter_map(|p| match p {
+                RenderPacket::BeginRenderPass {
+                    target,
+                    clear_color,
+                    ..
+                } => Some((*target, *clear_color)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(begins.len(), 4);
+        assert_eq!(begins[0].1, Some([0.1, 0.2, 0.3, 1.0]));
+        assert_eq!(begins[1].1, Some([0.4, 0.5, 0.6, 1.0]));
+        assert_eq!(begins[2].1, None);
+        assert_eq!(begins[3].1, Some([0.5, 0.6, 0.7, 1.0]));
+        assert_ne!(begins[0].0, begins[1].0);
+    }
+
+    #[test]
+    fn replay_handles_clear_only_frame_and_clear_to_other_draw_flush() {
+        let mut w = VrTraceWriter::new(sample_meta(16, 16), VrTraceLimits::default()).unwrap();
+        let (s, c) = (sp(0), ch(0));
+        w.push_record(VrTraceRecord::AddressSpaceCreate {
+            space: s,
+            kind: AddressSpaceKind::Gmmu,
+            address_bits: 40,
+        })
+        .unwrap();
+        map_pages(
+            &mut w,
+            s,
+            &[
+                (0x10_0000, 0x1000),
+                (0x20_0000, 0x1_0000),
+                (0x21_0000, 0x2_0000),
+                (0x22_0000, 0x3_0000),
+            ],
+        );
+        w.push_record(VrTraceRecord::ChannelCreate {
+            channel: c,
+            address_space: s,
+        })
+        .unwrap();
+        w.push_snapshot_memory(GuestPAddr::new(0x1000), &sample_quad_bytes(0.25))
+            .unwrap();
+        w.end_snapshot().unwrap();
+
+        let mut f1 = Vec::new();
+        f1.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x20_0000), 16, 16));
+        f1.extend_from_slice(&encode_clear_color_words([0.7, 0.8, 0.9, 1.0]));
+        f1.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x21_0000), 16, 16));
+        f1.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x10_0000), 12));
+        w.push_record(VrTraceRecord::GpuSubmit {
+            channel: c,
+            work_seq: WorkSeq::new(1),
+            gpfifo_entries: Vec::new(),
+            inline_words: f1,
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::Present {
+            frame_id: FrameId::new(1),
+            layers: vec![default_layer(s, GpuVAddr::new(0x22_0000), 16, 16)],
+            fences: Vec::new(),
+        })
+        .unwrap();
+
+        w.push_record(VrTraceRecord::GpuSubmit {
+            channel: c,
+            work_seq: WorkSeq::new(2),
+            gpfifo_entries: Vec::new(),
+            inline_words: encode_clear_color_words([0.3, 0.4, 0.5, 1.0]).to_vec(),
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::Present {
+            frame_id: FrameId::new(2),
+            layers: vec![default_layer(s, GpuVAddr::new(0x21_0000), 16, 16)],
+            fences: Vec::new(),
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::End).unwrap();
+
+        let res = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document(&w.finish().unwrap())
+            .unwrap();
+        assert_render_pass_vuid(&res.frames[0].packets);
+        assert_render_pass_vuid(&res.frames[1].packets);
+        assert!(res.frames[0].packets.iter().any(|p| matches!(
+            p,
+            RenderPacket::CreateBuffer {
+                size_bytes: 512,
+                ..
+            }
+        )));
+        let begins_f1 = res.frames[0]
+            .packets
+            .iter()
+            .filter(|p| matches!(p, RenderPacket::BeginRenderPass { .. }))
+            .count();
+        assert_eq!(begins_f1, 2);
+        assert_eq!(res.frames[1].packets.len(), 3);
+        assert!(matches!(
+            res.frames[1].packets[0],
+            RenderPacket::BeginRenderPass {
+                clear_color: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(res.frames[1].packets[1], RenderPacket::EndRenderPass);
+        assert!(matches!(res.frames[1].packets[2], RenderPacket::Present(_)));
+    }
+
+    #[test]
+    fn replay_reassembles_discontinuous_multi_segment_vb_and_rejects_unmapped_spans() {
+        let vb_bytes = sample_quad_bytes(0.5);
+        assert_eq!(vb_bytes.len(), 72);
+
+        let ok_res = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document(&build_discontinuous_doc(&vb_bytes, true, false, false))
+            .unwrap();
+        let uploaded = ok_res.frames[0]
+            .packets
+            .iter()
+            .find_map(|p| match p {
+                RenderPacket::UploadBuffer { data, .. } => Some(data.as_ref()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(uploaded, vb_bytes.as_slice());
+
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document(&build_discontinuous_doc(&vb_bytes, false, false, false)),
+            Err(PipelineError::UnmappedSpan(
+                "vertex_buffer",
+                GpuVAddr::new(0x10_0FD0),
+                ByteLen::new(72)
+            ))
+        );
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document(&build_discontinuous_doc(&vb_bytes, true, true, false)),
+            Err(PipelineError::UnmappedSpan(
+                "draw_target",
+                GpuVAddr::new(0x20_0000),
+                ByteLen::new(256)
+            ))
+        );
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document(&build_discontinuous_doc(&vb_bytes, true, false, true)),
+            Err(PipelineError::UnmappedSpan(
+                "present_layer",
+                GpuVAddr::new(0x20_0000),
+                ByteLen::new(256)
+            ))
+        );
+    }
+
+    #[test]
+    fn replay_isolates_multiple_channels_without_state_leakage() {
+        let mut w = VrTraceWriter::new(sample_meta(8, 8), VrTraceLimits::default()).unwrap();
+        let (s, c0, c1) = (sp(0), ch(0), ch(1));
+        w.push_record(VrTraceRecord::AddressSpaceCreate {
+            space: s,
+            kind: AddressSpaceKind::Gmmu,
+            address_bits: 40,
+        })
+        .unwrap();
+        map_pages(
+            &mut w,
+            s,
+            &[
+                (0x10_0000, 0x1000),
+                (0x20_0000, 0x1_0000),
+                (0x21_0000, 0x2_0000),
+            ],
+        );
+        for c in [c0, c1] {
+            w.push_record(VrTraceRecord::ChannelCreate {
+                channel: c,
+                address_space: s,
+            })
+            .unwrap();
+            w.push_record(VrTraceRecord::EngineState(Box::new(EngineState {
+                channel: c,
+                subchannel: 0,
+                engine_class: SYNTHETIC_ENGINE_CLASS,
+                qmd_addr: None,
+                regs: Vec::new(),
+                macro_ram: Vec::new(),
+                macro_positions: Vec::new(),
+            })))
+            .unwrap();
+        }
+        w.push_snapshot_memory(GuestPAddr::new(0x1000), &sample_quad_bytes(0.5))
+            .unwrap();
+        w.end_snapshot().unwrap();
+
+        for (seq, c, words) in [
+            (
+                1,
+                c0,
+                encode_set_target_words(GpuVAddr::new(0x20_0000), 8, 8).to_vec(),
+            ),
+            (
+                2,
+                c1,
+                encode_set_target_words(GpuVAddr::new(0x21_0000), 8, 8).to_vec(),
+            ),
+            (
+                3,
+                c0,
+                encode_draw_quad_words(GpuVAddr::new(0x10_0000), 3).to_vec(),
+            ),
+            (
+                4,
+                c1,
+                encode_draw_quad_words(GpuVAddr::new(0x10_0000), 3).to_vec(),
+            ),
+        ] {
+            w.push_record(VrTraceRecord::GpuSubmit {
+                channel: c,
+                work_seq: WorkSeq::new(seq),
+                gpfifo_entries: Vec::new(),
+                inline_words: words,
+            })
+            .unwrap();
+        }
+        w.push_record(VrTraceRecord::Present {
+            frame_id: FrameId::new(1),
+            layers: vec![default_layer(s, GpuVAddr::new(0x21_0000), 8, 8)],
+            fences: Vec::new(),
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::End).unwrap();
+
+        let res = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document(&w.finish().unwrap())
+            .unwrap();
+        assert_render_pass_vuid(&res.frames[0].packets);
+        assert_eq!(res.pass_counters.target_changed, 1);
+        let targets: Vec<_> = res.frames[0]
+            .packets
+            .iter()
+            .filter_map(|p| match p {
+                RenderPacket::BeginRenderPass { target, .. } => Some(*target),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(targets.len(), 2);
+        assert_ne!(targets[0], targets[1]);
+    }
+
+    #[test]
+    fn replay_fails_closed_on_unsupported_records() {
+        let mut smmu_w = VrTraceWriter::new(sample_meta(8, 8), VrTraceLimits::default()).unwrap();
+        smmu_w
+            .push_record(VrTraceRecord::AddressSpaceCreate {
+                space: sp(0),
+                kind: AddressSpaceKind::Smmu,
+                address_bits: 32,
+            })
+            .unwrap();
+        smmu_w.end_snapshot().unwrap();
+        smmu_w.push_record(VrTraceRecord::End).unwrap();
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document(&smmu_w.finish().unwrap()),
+            Err(PipelineError::UnsupportedRecord("AddressSpaceCreate(Smmu)"))
+        );
+
+        let mut raw_sess = TraceReplaySession::new(ReplayLimits::default()).unwrap();
+        let mut blobs = BTreeMap::new();
+        let smmu_map = VrTraceRecord::SmmuMap {
+            space: sp(0),
+            device_va: DeviceAddr::new(0x1000),
+            paddr: GuestPAddr::new(0x1000),
+            len: ByteLen::new(GUEST_PAGE_SIZE),
+        };
+        let smmu_unmap = VrTraceRecord::SmmuUnmap {
+            space: sp(0),
+            device_va: DeviceAddr::new(0x1000),
+            len: ByteLen::new(GUEST_PAGE_SIZE),
+        };
+        assert_eq!(
+            raw_sess.apply_record(&smmu_map, &mut blobs),
+            Err(PipelineError::UnsupportedRecord("SmmuMap"))
+        );
+        assert_eq!(
+            raw_sess.apply_record(&smmu_unmap, &mut blobs),
+            Err(PipelineError::UnsupportedRecord("SmmuUnmap"))
+        );
+
+        let stream_cases: [(&str, VrTraceRecord); 3] = [
+            (
+                "SemaphoreRegionChange",
+                VrTraceRecord::SemaphoreRegionChange {
+                    space: sp(0),
+                    gpu_va: GpuVAddr::new(0x10_0000),
+                    len: ByteLen::new(GUEST_PAGE_SIZE),
+                    enabled: true,
+                },
+            ),
+            (
+                "ChannelResume",
+                VrTraceRecord::ChannelResume {
+                    channel: ch(0),
+                    work_seq: WorkSeq::new(1),
+                },
+            ),
+            (
+                "GpuSubmit(gpfifo_entries)",
+                VrTraceRecord::GpuSubmit {
+                    channel: ch(0),
+                    work_seq: WorkSeq::new(1),
+                    gpfifo_entries: vec![0x1000],
+                    inline_words: Vec::new(),
+                },
+            ),
+        ];
+        for (tag, bad_rec) in stream_cases {
+            let mut w = VrTraceWriter::new(sample_meta(8, 8), VrTraceLimits::default()).unwrap();
+            w.push_record(VrTraceRecord::AddressSpaceCreate {
+                space: sp(0),
+                kind: AddressSpaceKind::Gmmu,
+                address_bits: 40,
+            })
+            .unwrap();
+            w.push_record(VrTraceRecord::ChannelCreate {
+                channel: ch(0),
+                address_space: sp(0),
+            })
+            .unwrap();
+            w.end_snapshot().unwrap();
+            w.push_record(bad_rec).unwrap();
+            w.push_record(VrTraceRecord::End).unwrap();
+            assert_eq!(
+                TraceReplaySession::new(ReplayLimits::default())
+                    .unwrap()
+                    .replay_document(&w.finish().unwrap()),
+                Err(PipelineError::UnsupportedRecord(tag))
+            );
+        }
+    }
+
+    #[test]
+    fn replay_rejects_bad_subchannel_and_enforces_ram_packet_and_slot_caps() {
+        let mut sub_w = VrTraceWriter::new(sample_meta(8, 8), VrTraceLimits::default()).unwrap();
+        sub_w
+            .push_record(VrTraceRecord::AddressSpaceCreate {
+                space: sp(0),
+                kind: AddressSpaceKind::Gmmu,
+                address_bits: 40,
+            })
+            .unwrap();
+        sub_w
+            .push_record(VrTraceRecord::ChannelCreate {
+                channel: ch(0),
+                address_space: sp(0),
+            })
+            .unwrap();
+        sub_w
+            .push_record(VrTraceRecord::EngineState(Box::new(EngineState {
+                channel: ch(0),
+                subchannel: 1,
+                engine_class: SYNTHETIC_ENGINE_CLASS,
+                qmd_addr: None,
+                regs: Vec::new(),
+                macro_ram: Vec::new(),
+                macro_positions: Vec::new(),
+            })))
+            .unwrap();
+        sub_w.end_snapshot().unwrap();
+        sub_w.push_record(VrTraceRecord::End).unwrap();
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document(&sub_w.finish().unwrap()),
+            Err(PipelineError::UnsupportedRecord(
+                "EngineState subchannel != 0"
+            ))
+        );
+
+        let valid_doc = build_synthetic_clear_quad_trace(1, 16, 16).unwrap();
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits {
+                max_guest_ram_bytes: 2048,
+                ..ReplayLimits::default()
+            })
+            .unwrap()
+            .replay_document(&valid_doc),
+            Err(PipelineError::ReplayLimitExceeded(
+                "max_guest_ram_bytes",
+                4096,
+                2048
+            ))
+        );
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits {
+                max_packets_per_frame: 7,
+                ..ReplayLimits::default()
+            })
+            .unwrap()
+            .replay_document(&valid_doc),
+            Err(PipelineError::ReplayLimitExceeded(
+                "max_packets_per_frame",
+                8,
+                7
+            ))
+        );
+
+        let mut two_sp = VrTraceWriter::new(sample_meta(8, 8), VrTraceLimits::default()).unwrap();
+        for i in 0..2 {
+            two_sp
+                .push_record(VrTraceRecord::AddressSpaceCreate {
+                    space: sp(i),
+                    kind: AddressSpaceKind::Gmmu,
+                    address_bits: 40,
+                })
+                .unwrap();
+        }
+        two_sp.end_snapshot().unwrap();
+        two_sp.push_record(VrTraceRecord::End).unwrap();
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits {
+                max_address_spaces: 1,
+                ..ReplayLimits::default()
+            })
+            .unwrap()
+            .replay_document(&two_sp.finish().unwrap()),
+            Err(PipelineError::ReplayLimitExceeded(
+                "max_address_spaces",
+                2,
+                1
+            ))
+        );
+    }
+
+    #[test]
+    fn replay_fails_closed_on_unsupported_present_layers() {
+        let base_layer = default_layer(sp(0), GpuVAddr::new(0x20_0000), 8, 8);
+        let layer_cases: [(&str, Vec<PresentLayer>); 5] = [
+            ("expected 1 present layer", Vec::new()),
+            (
+                "non-GpuVirtual backing",
+                vec![PresentLayer {
+                    backing: SurfaceBacking::GuestPhysical {
+                        paddr: GuestPAddr::new(0x1_0000),
+                    },
+                    ..base_layer
+                }],
+            ),
+            (
+                "non-Linear layout",
+                vec![PresentLayer {
+                    layout: SurfaceMemoryLayout::TegraBlockLinear {
+                        block_height_log2: 4,
+                        block_depth_log2: 0,
+                    },
+                    ..base_layer
+                }],
+            ),
+            (
+                "unsupported pixel format",
+                vec![PresentLayer {
+                    format: PixelFormat::Bgra8Unorm,
+                    ..base_layer
+                }],
+            ),
+            (
+                "unsupported transform",
+                vec![PresentLayer {
+                    transform: PresentTransform::FlipV,
+                    ..base_layer
+                }],
+            ),
+        ];
+        for (reason, layers) in layer_cases {
+            let mut lw = VrTraceWriter::new(sample_meta(8, 8), VrTraceLimits::default()).unwrap();
+            lw.push_record(VrTraceRecord::AddressSpaceCreate {
+                space: sp(0),
+                kind: AddressSpaceKind::Gmmu,
+                address_bits: 40,
+            })
+            .unwrap();
+            map_pages(&mut lw, sp(0), &[(0x20_0000, 0x1_0000)]);
+            lw.end_snapshot().unwrap();
+            lw.push_record(VrTraceRecord::Present {
+                frame_id: FrameId::new(1),
+                layers,
+                fences: Vec::new(),
+            })
+            .unwrap();
+            lw.push_record(VrTraceRecord::End).unwrap();
+            assert_eq!(
+                TraceReplaySession::new(ReplayLimits::default())
+                    .unwrap()
+                    .replay_document(&lw.finish().unwrap()),
+                Err(PipelineError::UnsupportedPresentLayer(reason))
+            );
+        }
+    }
+}

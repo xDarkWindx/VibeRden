@@ -1,0 +1,397 @@
+//! Bounded 4 KiB sparse guest RAM and [`ReplayLimits`] for pure `.vrtrace` replay.
+
+use std::collections::BTreeMap;
+
+use viberden_memory_model::GmmuAddressSpace;
+use viberden_types::{ByteLen, GUEST_PAGE_MASK, GpuVAddr, GuestPAddr, PageIndex, SpanSegment};
+
+use crate::pipeline::PipelineError as E;
+
+const LAST_GUEST_PAGE: u64 = u64::MAX - GUEST_PAGE_MASK;
+const PAGE_USIZE: usize = 4096;
+
+/// Fail-closed anti-OOM caps enforced during pure `.vrtrace` replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayLimits {
+    pub max_guest_ram_bytes: usize,
+    pub max_address_spaces: u32,
+    pub max_channels: u32,
+    pub max_buffers: u32,
+    pub max_images: u32,
+    pub max_pipelines: u32,
+    pub max_packets_per_frame: usize,
+}
+
+impl Default for ReplayLimits {
+    fn default() -> Self {
+        Self {
+            max_guest_ram_bytes: 16 * 1024 * 1024,
+            max_address_spaces: 64,
+            max_channels: 64,
+            max_buffers: 4_096,
+            max_images: 1_024,
+            max_pipelines: 256,
+            max_packets_per_frame: 65_536,
+        }
+    }
+}
+
+impl ReplayLimits {
+    /// Rejects any zero limit field.
+    pub fn validate(&self) -> Result<(), E> {
+        let l = self;
+        let checks = [
+            (l.max_guest_ram_bytes == 0, "max_guest_ram_bytes is zero"),
+            (l.max_address_spaces == 0, "max_address_spaces is zero"),
+            (l.max_channels == 0, "max_channels is zero"),
+            (l.max_buffers == 0, "max_buffers is zero"),
+            (l.max_images == 0, "max_images is zero"),
+            (l.max_pipelines == 0, "max_pipelines is zero"),
+            (
+                l.max_packets_per_frame == 0,
+                "max_packets_per_frame is zero",
+            ),
+        ];
+        for (zero, msg) in checks {
+            if zero {
+                return Err(E::ResourceError(msg));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn to_u64(v: usize) -> u64 {
+    u64::try_from(v).unwrap_or(u64::MAX)
+}
+
+fn page_base_of(idx: PageIndex) -> u64 {
+    idx.base_paddr().map_or(0, GuestPAddr::get)
+}
+
+fn page_parts(addr: GuestPAddr) -> (u64, usize) {
+    let off = usize::try_from(addr.page_offset()).unwrap_or(0);
+    (page_base_of(addr.page_index()), off)
+}
+
+/// Bounded 4 KiB page-granular sparse guest physical RAM used by [`super::TraceReplaySession`].
+#[derive(Debug)]
+pub(super) struct GuestSparseRam {
+    pages: BTreeMap<u64, Box<[u8; PAGE_USIZE]>>,
+    max_bytes: usize,
+}
+
+impl GuestSparseRam {
+    pub(super) const fn new(max_bytes: usize) -> Self {
+        Self {
+            pages: BTreeMap::new(),
+            max_bytes,
+        }
+    }
+
+    /// Writes `bytes` at `paddr`, validating capacity atomically before allocating new pages and
+    /// rejecting writes touching the last 64-bit page (`0xFFFF_FFFF_FFFF_F000`).
+    pub(super) fn write(&mut self, paddr: GuestPAddr, bytes: &[u8]) -> Result<(), E> {
+        use E::ResourceError as Res;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let end = paddr
+            .get()
+            .checked_add(to_u64(bytes.len()))
+            .ok_or(Res("write wrap"))?;
+        if end > LAST_GUEST_PAGE {
+            return Err(Res("guest write reaches last 64-bit page"));
+        }
+        let first_idx = paddr.page_index().get();
+        let last_idx = GuestPAddr::new(end.saturating_sub(1)).page_index().get();
+        let missing = (first_idx..=last_idx)
+            .filter(|&i| !self.pages.contains_key(&page_base_of(PageIndex::new(i))))
+            .count();
+        let next = self
+            .pages
+            .len()
+            .saturating_add(missing)
+            .saturating_mul(PAGE_USIZE);
+        if next > self.max_bytes {
+            let (act, lim) = (to_u64(next), to_u64(self.max_bytes));
+            return Err(E::ReplayLimitExceeded("max_guest_ram_bytes", act, lim));
+        }
+
+        let (mut cur, mut rest) = (paddr, bytes);
+        while !rest.is_empty() {
+            let (base, off) = page_parts(cur);
+            let step = PAGE_USIZE.saturating_sub(off).min(rest.len());
+            let Some((chunk, tail)) = rest.split_at_checked(step) else {
+                break;
+            };
+            let page = self
+                .pages
+                .entry(base)
+                .or_insert_with(|| Box::new([0_u8; PAGE_USIZE]));
+            if let Some(dst) = page.get_mut(off..off.saturating_add(step)) {
+                dst.copy_from_slice(chunk);
+            }
+            cur = GuestPAddr::new(cur.get().saturating_add(to_u64(step)));
+            rest = tail;
+        }
+        Ok(())
+    }
+
+    /// Reads contiguous bytes across `AddressSpace::translate_span` segments (missing physical
+    /// pages read as zero; any `Unmapped` segment fails closed with [`E::UnmappedSpan`]).
+    pub(super) fn read_span(
+        &self,
+        space: &GmmuAddressSpace,
+        ctx: &'static str,
+        va: GpuVAddr,
+        len: ByteLen,
+    ) -> Result<Vec<u8>, E> {
+        use E::ResourceError as Res;
+        let iter = space
+            .translate_span(va, len)
+            .map_err(|_| E::UnmappedSpan(ctx, va, len))?;
+        let total = usize::try_from(len.get()).map_err(|_| Res("span size"))?;
+        let (mut out, mut dst_off) = (vec![0_u8; total], 0_usize);
+        for seg in iter {
+            let SpanSegment::Mapped {
+                paddr, len: slen, ..
+            } = seg
+            else {
+                return Err(E::UnmappedSpan(ctx, va, len));
+            };
+            let seg_len = usize::try_from(slen.get()).map_err(|_| Res("seg size"))?;
+            let dst_end = dst_off.saturating_add(seg_len);
+            let mut dst_rem = out.get_mut(dst_off..dst_end).ok_or(Res("span bounds"))?;
+            let mut cur = paddr;
+            while !dst_rem.is_empty() {
+                let (base, off) = page_parts(cur);
+                let step = PAGE_USIZE.saturating_sub(off).min(dst_rem.len());
+                let Some((dst, tail)) = dst_rem.split_at_mut_checked(step) else {
+                    break;
+                };
+                if let Some(src) = self
+                    .pages
+                    .get(&base)
+                    .and_then(|p| p.get(off..off.saturating_add(step)))
+                {
+                    dst.copy_from_slice(src);
+                }
+                cur = GuestPAddr::new(cur.get().saturating_add(to_u64(step)));
+                dst_rem = tail;
+            }
+            dst_off = dst_end;
+        }
+        Ok(out)
+    }
+}
+
+/// Validates that `[gpu_va, gpu_va + len)` is fully mapped in `space` without allocating bytes.
+pub(super) fn require_mapped(
+    space: &GmmuAddressSpace,
+    ctx: &'static str,
+    va: GpuVAddr,
+    len: ByteLen,
+) -> Result<(), E> {
+    let mut iter = space
+        .translate_span(va, len)
+        .map_err(|_| E::UnmappedSpan(ctx, va, len))?;
+    if iter.any(|s| matches!(s, SpanSegment::Unmapped { .. })) {
+        return Err(E::UnmappedSpan(ctx, va, len));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_memory_model::{DEFAULT_MAX_MAPPINGS, GmmuAddressSpace, MappingEpochClock};
+    use viberden_types::{AddressSpaceHandle, ByteLen, GUEST_PAGE_SIZE, GpuVAddr, GuestPAddr};
+
+    use super::{GuestSparseRam, LAST_GUEST_PAGE, ReplayLimits, require_mapped};
+    use crate::pipeline::PipelineError;
+
+    #[test]
+    fn replay_limits_validate_rejects_every_zero_field() {
+        let def = ReplayLimits::default();
+        assert_eq!(def.validate(), Ok(()));
+
+        let cases = [
+            (
+                ReplayLimits {
+                    max_guest_ram_bytes: 0,
+                    ..def
+                },
+                "max_guest_ram_bytes is zero",
+            ),
+            (
+                ReplayLimits {
+                    max_address_spaces: 0,
+                    ..def
+                },
+                "max_address_spaces is zero",
+            ),
+            (
+                ReplayLimits {
+                    max_channels: 0,
+                    ..def
+                },
+                "max_channels is zero",
+            ),
+            (
+                ReplayLimits {
+                    max_buffers: 0,
+                    ..def
+                },
+                "max_buffers is zero",
+            ),
+            (
+                ReplayLimits {
+                    max_images: 0,
+                    ..def
+                },
+                "max_images is zero",
+            ),
+            (
+                ReplayLimits {
+                    max_pipelines: 0,
+                    ..def
+                },
+                "max_pipelines is zero",
+            ),
+            (
+                ReplayLimits {
+                    max_packets_per_frame: 0,
+                    ..def
+                },
+                "max_packets_per_frame is zero",
+            ),
+        ];
+        for (limits, msg) in cases {
+            assert_eq!(limits.validate(), Err(PipelineError::ResourceError(msg)));
+        }
+    }
+
+    #[test]
+    fn sparse_ram_enforces_last_page_boundary_and_atomic_cap() {
+        let mut ram = GuestSparseRam::new(4096);
+        assert_eq!(ram.write(GuestPAddr::new(0x1000), &[]), Ok(()));
+        assert_eq!(ram.pages.len(), 0);
+
+        assert_eq!(
+            ram.write(GuestPAddr::new(LAST_GUEST_PAGE), &[1]),
+            Err(PipelineError::ResourceError(
+                "guest write reaches last 64-bit page"
+            ))
+        );
+        assert_eq!(
+            ram.write(GuestPAddr::new(LAST_GUEST_PAGE - 1), &[1, 2]),
+            Err(PipelineError::ResourceError(
+                "guest write reaches last 64-bit page"
+            ))
+        );
+        assert_eq!(
+            ram.write(GuestPAddr::new(LAST_GUEST_PAGE - 4096), &[0xAB; 4096]),
+            Ok(())
+        );
+        assert_eq!(ram.pages.len(), 1);
+
+        assert_eq!(
+            ram.write(GuestPAddr::new(0x1FF0), &[0xCC; 32]),
+            Err(PipelineError::ReplayLimitExceeded(
+                "max_guest_ram_bytes",
+                12_288,
+                4096
+            ))
+        );
+        assert_eq!(ram.pages.len(), 1);
+
+        let mut empty_ram = GuestSparseRam::new(4096);
+        assert_eq!(
+            empty_ram.write(GuestPAddr::new(0x1FF0), &[0xAA; 32]),
+            Err(PipelineError::ReplayLimitExceeded(
+                "max_guest_ram_bytes",
+                8192,
+                4096
+            ))
+        );
+        assert_eq!(empty_ram.pages.len(), 0);
+        assert_eq!(
+            empty_ram.write(GuestPAddr::new(0x1000), &[0x11; 16]),
+            Ok(())
+        );
+        assert_eq!(
+            empty_ram.write(GuestPAddr::new(0x1010), &[0x22; 16]),
+            Ok(())
+        );
+        assert_eq!(empty_ram.pages.len(), 1);
+    }
+
+    #[test]
+    fn sparse_ram_reads_discontinuous_segments_zero_pages_and_rejects_unmapped() {
+        let mut ram = GuestSparseRam::new(16 * 4096);
+        ram.write(
+            GuestPAddr::new(0x8FF0),
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+        )
+        .unwrap();
+        ram.write(GuestPAddr::new(0x2000), &[21, 22, 23, 24])
+            .unwrap();
+
+        let h = AddressSpaceHandle::from_raw_parts(0, 1).unwrap();
+        let mut space =
+            GmmuAddressSpace::with_config(h, MappingEpochClock::new(), 40, DEFAULT_MAX_MAPPINGS)
+                .unwrap();
+        for (va, pa) in [
+            (0x10_0000_u64, 0x8000_u64),
+            (0x10_1000, 0x2000),
+            (0x10_2000, 0x9000),
+        ] {
+            space
+                .map(
+                    GpuVAddr::new(va),
+                    GuestPAddr::new(pa),
+                    ByteLen::new(GUEST_PAGE_SIZE),
+                )
+                .unwrap();
+        }
+
+        let span = ram
+            .read_span(
+                &space,
+                "test_vb",
+                GpuVAddr::new(0x10_0FF0),
+                ByteLen::new(20),
+            )
+            .unwrap();
+        assert_eq!(
+            span,
+            vec![
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 21, 22, 23, 24
+            ]
+        );
+        let zeros = ram
+            .read_span(&space, "zero_pg", GpuVAddr::new(0x10_2000), ByteLen::new(8))
+            .unwrap();
+        assert_eq!(zeros, vec![0_u8; 8]);
+        assert_eq!(
+            require_mapped(&space, "ok", GpuVAddr::new(0x10_0FF0), ByteLen::new(20)),
+            Ok(())
+        );
+        assert_eq!(
+            require_mapped(&space, "gap", GpuVAddr::new(0x10_2FF0), ByteLen::new(32)),
+            Err(PipelineError::UnmappedSpan(
+                "gap",
+                GpuVAddr::new(0x10_2FF0),
+                ByteLen::new(32)
+            ))
+        );
+        assert_eq!(
+            ram.read_span(&space, "gap", GpuVAddr::new(0x10_2FF0), ByteLen::new(32)),
+            Err(PipelineError::UnmappedSpan(
+                "gap",
+                GpuVAddr::new(0x10_2FF0),
+                ByteLen::new(32)
+            ))
+        );
+    }
+}

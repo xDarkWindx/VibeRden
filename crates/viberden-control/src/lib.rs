@@ -23,7 +23,7 @@ pub use input::{
 pub use profile::{ProfileParseError, TitleProfile};
 pub use protocol::{
     ControlError, ControlLimits, ControlQueue, ControlRequest, ControlResponse, ControlStatus,
-    LoadTitleRequest, ReadMemSpace, ShaderDumpTarget,
+    LoadTitleRequest, QueuedControlRequest, ReadMemSpace, ShaderDumpTarget,
 };
 pub use source::{
     HostFs, HostFsError, MAX_LOGICAL_FILENAME_BYTES, MemoryHostFs, SessionStorageRoots,

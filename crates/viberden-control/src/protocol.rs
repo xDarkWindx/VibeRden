@@ -168,6 +168,37 @@ impl fmt::Display for ControlError {
     }
 }
 
+impl std::error::Error for ControlError {}
+
+const fn active_command_action(request: &ControlRequest) -> Option<&'static str> {
+    match request {
+        ControlRequest::Pause => Some("pause"),
+        ControlRequest::Resume => Some("resume"),
+        ControlRequest::SendInput(_) => Some("send_input"),
+        ControlRequest::AttachSurface(_) => Some("attach_surface"),
+        ControlRequest::ResizeSurface(_) => Some("resize_surface"),
+        ControlRequest::SetQuiescentPolicy { .. } => Some("set_quiescent_policy"),
+        ControlRequest::Screenshot => Some("screenshot"),
+        ControlRequest::DumpShader(_) => Some("dump_shader"),
+        ControlRequest::CaptureRdc => Some("capture_rdc"),
+        ControlRequest::RejectShaders { .. } => Some("reject_shaders"),
+        ControlRequest::TraceStart { .. } => Some("trace_start"),
+        ControlRequest::TraceStop => Some("trace_stop"),
+        ControlRequest::FrameDump { .. } => Some("frame_dump"),
+        ControlRequest::LoadTitle(_)
+        | ControlRequest::Start
+        | ControlRequest::Stop { .. }
+        | ControlRequest::Reset
+        | ControlRequest::DetachSurface
+        | ControlRequest::Status
+        | ControlRequest::TelemetrySnapshot
+        | ControlRequest::EffectivePolicies
+        | ControlRequest::Gaps
+        | ControlRequest::LogTail { .. }
+        | ControlRequest::ReadMem { .. } => None,
+    }
+}
+
 /// Address space selector for `read_mem` (`docs/architecture.md` §11.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReadMemSpace {
@@ -440,12 +471,21 @@ pub enum ControlResponse {
     Error(ControlError),
 }
 
+/// Queued control command bound to a target session when one is required (§11.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedControlRequest {
+    /// Target session bound when enqueuing (`None` allowed only for `LoadTitle`).
+    pub target_session: Option<SessionId>,
+    /// Validated control command payload.
+    pub request: ControlRequest,
+}
+
 /// Bounded FIFO control queue enforcing [`ControlLimits`] and boundary validation (§11.1).
 #[derive(Debug)]
 pub struct ControlQueue {
     limits: ControlLimits,
     active_clients: usize,
-    pending: VecDeque<ControlRequest>,
+    pending: VecDeque<QueuedControlRequest>,
     high_water_pending: usize,
     rejected_count: u64,
 }
@@ -533,9 +573,10 @@ impl ControlQueue {
         Ok(())
     }
 
-    /// Validates and enqueues a [`ControlRequest`] for application at the next frame boundary.
+    /// Validates and enqueues a [`ControlRequest`] bound to `target_session` (required except for `LoadTitle`).
     pub fn enqueue(
         &mut self,
+        target_session: Option<SessionId>,
         request: ControlRequest,
         memory_inspection_enabled: bool,
     ) -> Result<(), ControlError> {
@@ -555,54 +596,125 @@ impl ControlQueue {
             });
         }
 
+        if !matches!(request, ControlRequest::LoadTitle(_)) {
+            let Some(target) = target_session else {
+                self.rejected_count = self.rejected_count.saturating_add(1);
+                return Err(ControlError::InvalidRequest(String::from(
+                    "session-targeted command requires target_session",
+                )));
+            };
+            if let ControlRequest::ReadMem { session_id, .. } = &request
+                && *session_id != target
+            {
+                self.rejected_count = self.rejected_count.saturating_add(1);
+                return Err(ControlError::SessionMismatch {
+                    requested: *session_id,
+                    active: target,
+                });
+            }
+        }
+
         if let Err(err) = self.validate_request(&request, memory_inspection_enabled) {
             self.rejected_count = self.rejected_count.saturating_add(1);
             return Err(err);
         }
 
-        self.pending.push_back(request);
+        self.pending.push_back(QueuedControlRequest {
+            target_session,
+            request,
+        });
         self.high_water_pending = self.high_water_pending.max(self.pending.len());
         Ok(())
     }
 
-    /// Pops the oldest pending request in FIFO order for owner-thread consumption.
-    pub fn pop_next(&mut self) -> Option<ControlRequest> {
+    /// Pops the oldest pending [`QueuedControlRequest`] in FIFO order for owner-thread consumption.
+    pub fn pop_next(&mut self) -> Option<QueuedControlRequest> {
         self.pending.pop_front()
     }
 
-    /// Re-validates a queued [`ControlRequest`] on the session owner thread before execution (§11.1).
+    /// Re-validates a queued [`QueuedControlRequest`] against the active session ID and lifecycle state (§11.1).
     ///
-    /// Prevents `[LoadTitle(B), ReadMem(A)]` TOCTOU races where an earlier `LoadTitle` swapped to a
-    /// session without `memory_inspection` between `enqueue` and execution.
+    /// Prevents `[LoadTitle(B), Pause|SetQuiescentPolicy|ReadMem(A)]` races and post-stop command execution.
     pub fn authorize_for_session(
         &mut self,
-        request: &ControlRequest,
+        queued: &QueuedControlRequest,
         session: &Session,
     ) -> Result<(), ControlError> {
-        let ControlRequest::ReadMem {
-            session_id,
-            space,
-            len,
-        } = request
-        else {
-            return Ok(());
-        };
-        if *session_id != session.id() {
+        if let Some(target) = queued.target_session
+            && target != session.id()
+        {
             self.rejected_count = self.rejected_count.saturating_add(1);
             return Err(ControlError::SessionMismatch {
-                requested: *session_id,
+                requested: target,
                 active: session.id(),
             });
         }
-        if let Err(err) = self.validate_read_mem(
-            *space,
-            *len,
-            session.intrusive_tools().memory_inspection_enabled(),
-        ) {
-            self.rejected_count = self.rejected_count.saturating_add(1);
-            return Err(err);
+
+        if matches!(queued.request, ControlRequest::LoadTitle(_)) {
+            return Ok(());
         }
-        Ok(())
+
+        if queued.target_session.is_none() {
+            self.rejected_count = self.rejected_count.saturating_add(1);
+            return Err(ControlError::InvalidRequest(String::from(
+                "queued session command missing target_session",
+            )));
+        }
+
+        let state = session.lifecycle().state();
+        match &queued.request {
+            ControlRequest::ReadMem {
+                session_id,
+                space,
+                len,
+            } => {
+                if *session_id != session.id() {
+                    self.rejected_count = self.rejected_count.saturating_add(1);
+                    return Err(ControlError::SessionMismatch {
+                        requested: *session_id,
+                        active: session.id(),
+                    });
+                }
+                if state != SessionState::Running {
+                    self.rejected_count = self.rejected_count.saturating_add(1);
+                    return Err(ControlError::InvalidSessionState {
+                        current: state,
+                        action: "read_mem",
+                    });
+                }
+                if let Err(err) = self.validate_read_mem(
+                    *space,
+                    *len,
+                    session.intrusive_tools().memory_inspection_enabled(),
+                ) {
+                    self.rejected_count = self.rejected_count.saturating_add(1);
+                    return Err(err);
+                }
+                Ok(())
+            }
+            ControlRequest::Start => {
+                if state != SessionState::Idle {
+                    self.rejected_count = self.rejected_count.saturating_add(1);
+                    return Err(ControlError::InvalidSessionState {
+                        current: state,
+                        action: "start",
+                    });
+                }
+                Ok(())
+            }
+            other => {
+                if let Some(action) = active_command_action(other)
+                    && state.is_stopping_or_stopped()
+                {
+                    self.rejected_count = self.rejected_count.saturating_add(1);
+                    return Err(ControlError::InvalidSessionState {
+                        current: state,
+                        action,
+                    });
+                }
+                Ok(())
+            }
+        }
     }
 
     fn validate_request(
@@ -735,7 +847,7 @@ mod tests {
 
     use super::{
         ControlError, ControlLimits, ControlQueue, ControlRequest, ControlResponse, ControlStatus,
-        LoadTitleRequest, ReadMemSpace, ShaderDumpTarget,
+        LoadTitleRequest, QueuedControlRequest, ReadMemSpace, ShaderDumpTarget,
     };
     use crate::input::{ButtonMask, InputCommand, InputDuration};
     use crate::profile::{ProfileParseError, TitleProfile};
@@ -799,11 +911,12 @@ mod tests {
             len: ByteLen::new(64),
         };
         assert_eq!(
-            queue.enqueue(read_cpu.clone(), false),
+            queue.enqueue(Some(sid), read_cpu.clone(), false),
             Err(ControlError::MemoryInspectionDisabled)
         );
         assert_eq!(
             queue.enqueue(
+                Some(sid),
                 ControlRequest::ReadMem {
                     session_id: sid,
                     space: ReadMemSpace::GpuVirtual(GpuVAddr::new(0x10_0000)),
@@ -817,6 +930,7 @@ mod tests {
         );
         assert_eq!(
             queue.enqueue(
+                Some(sid),
                 ControlRequest::ReadMem {
                     session_id: sid,
                     space: ReadMemSpace::GpuVirtual(GpuVAddr::new(0x10_0000)),
@@ -831,9 +945,10 @@ mod tests {
         );
 
         // Valid requests enqueue in FIFO order up to cap, then QueueFull rejects.
-        assert_eq!(queue.enqueue(read_cpu.clone(), true), Ok(()));
+        assert_eq!(queue.enqueue(Some(sid), read_cpu.clone(), true), Ok(()));
         assert_eq!(
             queue.enqueue(
+                Some(sid),
                 ControlRequest::ReadMem {
                     session_id: sid,
                     space: ReadMemSpace::GpuVirtual(GpuVAddr::new(0x20_0000)),
@@ -846,12 +961,18 @@ mod tests {
         assert_eq!(queue.pending_len(), 2);
         assert_eq!(queue.high_water_pending(), 2);
         assert_eq!(
-            queue.enqueue(ControlRequest::Status, true),
+            queue.enqueue(Some(sid), ControlRequest::Status, true),
             Err(ControlError::QueueFull { limit: 2 })
         );
         assert_eq!(queue.rejected_count(), 6);
 
-        assert_eq!(queue.pop_next(), Some(read_cpu));
+        assert_eq!(
+            queue.pop_next(),
+            Some(QueuedControlRequest {
+                target_session: Some(sid),
+                request: read_cpu,
+            })
+        );
         assert_eq!(queue.pending_len(), 1);
         assert!(queue.pop_next().is_some());
         assert_eq!(queue.pop_next(), None);
@@ -900,8 +1021,9 @@ mod tests {
                 output_label: String::from("   "),
             },
         ];
+        let sid = viberden_session::SessionId::from_raw(1).unwrap();
         for req in invalid {
-            assert!(queue.enqueue(req, true).is_err());
+            assert!(queue.enqueue(Some(sid), req, true).is_err());
         }
         assert_eq!(queue.pending_len(), 0);
         assert_eq!(queue.rejected_count(), 9);
@@ -932,7 +1054,12 @@ mod tests {
             ControlRequest::ResizeSurface(Extent2D::new(1280, 720)),
         ];
         for req in valid {
-            assert_eq!(queue.enqueue(req, false), Ok(()));
+            let target = if matches!(req, ControlRequest::LoadTitle(_)) {
+                None
+            } else {
+                Some(sid)
+            };
+            assert_eq!(queue.enqueue(target, req, false), Ok(()));
         }
         assert_eq!(queue.pending_len(), 9);
     }
@@ -949,6 +1076,7 @@ mod tests {
         ] {
             let err = queue
                 .enqueue(
+                    None,
                     ControlRequest::LoadTitle(Box::new(LoadTitleRequest {
                         source: bad_source,
                         title_id: tid,
@@ -965,6 +1093,7 @@ mod tests {
         // Mismatched profile.title_id is rejected before queuing ([B4]).
         let mismatch = queue
             .enqueue(
+                None,
                 ControlRequest::LoadTitle(Box::new(LoadTitleRequest {
                     source: TitleSource::Path(String::from("/games/pokopia.nsp")),
                     title_id: tid,
@@ -984,6 +1113,7 @@ mod tests {
         // Malformed in-memory profile (empty title_name) is rejected with ProfileError.
         let bad_prof = queue
             .enqueue(
+                None,
                 ControlRequest::LoadTitle(Box::new(LoadTitleRequest {
                     source: TitleSource::FileDescriptor(7),
                     title_id: tid,
@@ -1003,6 +1133,7 @@ mod tests {
         // Matching valid profile + FileDescriptor and non-empty Path sources succeed.
         assert_eq!(
             queue.enqueue(
+                None,
                 ControlRequest::LoadTitle(Box::new(LoadTitleRequest {
                     source: TitleSource::Path(String::from("/games/pokopia.nsp")),
                     title_id: tid,
@@ -1016,6 +1147,7 @@ mod tests {
         );
         assert_eq!(
             queue.enqueue(
+                None,
                 ControlRequest::LoadTitle(Box::new(LoadTitleRequest {
                     source: TitleSource::FileDescriptor(7),
                     title_id: tid,
@@ -1042,6 +1174,7 @@ mod tests {
         let len = ByteLen::new(64);
         assert_eq!(
             queue.enqueue(
+                Some(sid),
                 ControlRequest::ReadMem {
                     session_id: sid,
                     space: ReadMemSpace::GuestVirtual(GuestVAddr::new(u64::MAX - 64)),
@@ -1053,6 +1186,7 @@ mod tests {
         );
         assert_eq!(
             queue.enqueue(
+                Some(sid),
                 ControlRequest::ReadMem {
                     session_id: sid,
                     space: ReadMemSpace::GpuVirtual(GpuVAddr::new(u64::MAX - 64)),
@@ -1068,6 +1202,7 @@ mod tests {
         ] {
             assert_eq!(
                 queue.enqueue(
+                    Some(sid),
                     ControlRequest::ReadMem {
                         session_id: sid,
                         space: overflow_space,
@@ -1234,12 +1369,27 @@ mod tests {
             .unwrap();
 
         let mut queue = ControlQueue::default();
-        let req_for_a = ControlRequest::ReadMem {
-            session_id: sess_a.id(),
-            space: ReadMemSpace::GuestVirtual(GuestVAddr::new(0x1000)),
-            len: ByteLen::new(64),
+        let req_for_a = QueuedControlRequest {
+            target_session: Some(sess_a.id()),
+            request: ControlRequest::ReadMem {
+                session_id: sess_a.id(),
+                space: ReadMemSpace::GuestVirtual(GuestVAddr::new(0x1000)),
+                len: ByteLen::new(64),
+            },
         };
-        queue.enqueue(req_for_a.clone(), true).unwrap();
+        queue
+            .enqueue(Some(sess_a.id()), req_for_a.request.clone(), true)
+            .unwrap();
+
+        assert_eq!(
+            queue.authorize_for_session(&req_for_a, &sess_a),
+            Err(ControlError::InvalidSessionState {
+                current: SessionState::Idle,
+                action: "read_mem",
+            })
+        );
+        assert!(sess_a.lifecycle().begin());
+        assert!(sess_b.lifecycle().begin());
 
         assert_eq!(queue.authorize_for_session(&req_for_a, &sess_a), Ok(()));
         assert_eq!(
@@ -1249,29 +1399,35 @@ mod tests {
                 active: sess_b.id(),
             })
         );
-        let req_for_b = ControlRequest::ReadMem {
-            session_id: sess_b.id(),
-            space: ReadMemSpace::GuestVirtual(GuestVAddr::new(0x1000)),
-            len: ByteLen::new(64),
+        let req_for_b = QueuedControlRequest {
+            target_session: Some(sess_b.id()),
+            request: ControlRequest::ReadMem {
+                session_id: sess_b.id(),
+                space: ReadMemSpace::GuestVirtual(GuestVAddr::new(0x1000)),
+                len: ByteLen::new(64),
+            },
         };
         assert_eq!(
             queue.authorize_for_session(&req_for_b, &sess_b),
             Err(ControlError::MemoryInspectionDisabled)
         );
-        assert_eq!(
-            queue.authorize_for_session(&ControlRequest::Status, &sess_b),
-            Ok(())
-        );
+        let status_b = QueuedControlRequest {
+            target_session: Some(sess_b.id()),
+            request: ControlRequest::Status,
+        };
+        assert_eq!(queue.authorize_for_session(&status_b, &sess_b), Ok(()));
     }
 
     #[test]
     fn control_queue_caps_payload_bytes_and_rejects_traversal_trace_labels() {
         let mut queue = ControlQueue::default();
 
+        let sid = viberden_session::SessionId::from_raw(1).unwrap();
         // Giant RejectShaders vector (> max_line_bytes = 65,536) is rejected before queuing.
         let giant_hashes = vec![0xDEAD_BEEF_u64; 10_000];
         let err = queue
             .enqueue(
+                Some(sid),
                 ControlRequest::RejectShaders {
                     hashes: giant_hashes,
                     reject: true,
@@ -1290,6 +1446,7 @@ mod tests {
         // Giant LoadTitle title_name is rejected without queuing.
         let giant_name_err = queue
             .enqueue(
+                None,
                 ControlRequest::LoadTitle(Box::new(LoadTitleRequest {
                     source: TitleSource::VirtualId(String::from("pokopia")),
                     title_id: TitleId::new(1),
@@ -1316,6 +1473,7 @@ mod tests {
         ] {
             assert!(matches!(
                 queue.enqueue(
+                    Some(sid),
                     ControlRequest::TraceStart {
                         output_label: String::from(bad_label),
                     },
@@ -1326,6 +1484,7 @@ mod tests {
         }
         assert_eq!(
             queue.enqueue(
+                Some(sid),
                 ControlRequest::TraceStart {
                     output_label: String::from("capture-01.vrtrace"),
                 },
@@ -1422,6 +1581,7 @@ mod tests {
 
     #[test]
     fn enqueue_accepts_request_at_exact_max_line_bytes_and_rejects_one_over() {
+        let sid = viberden_session::SessionId::from_raw(1).unwrap();
         let req = ControlRequest::TraceStart {
             output_label: String::from("trace_exact_boundary"),
         };
@@ -1431,7 +1591,7 @@ mod tests {
             max_line_bytes: exact,
             ..ControlLimits::DEFAULT
         });
-        assert_eq!(exact_queue.enqueue(req.clone(), false), Ok(()));
+        assert_eq!(exact_queue.enqueue(Some(sid), req.clone(), false), Ok(()));
         assert_eq!(exact_queue.pending_len(), 1);
 
         let limit = exact.saturating_sub(1);
@@ -1440,12 +1600,240 @@ mod tests {
             ..ControlLimits::DEFAULT
         });
         assert_eq!(
-            tighter_queue.enqueue(req, false),
+            tighter_queue.enqueue(Some(sid), req, false),
             Err(ControlError::RequestTooLarge {
                 estimated_bytes: exact,
                 limit,
             })
         );
         assert_eq!(tighter_queue.rejected_count(), 1);
+    }
+
+    fn open_test_session(rt: &mut Runtime, id: u64, name: &str) -> viberden_session::Session {
+        rt.open_session(SessionConfig {
+            title_id: TitleId::new(id),
+            title_name: String::from(name),
+            platform: Platform::Switch2,
+            title_profile: vec![],
+            has_user_profile: false,
+            intrusive_tools: IntrusiveTools::none().with_memory_inspection(),
+            storage_roots: viberden_session::SessionStorageRoots::default_virtual(),
+            host_fs: std::sync::Arc::new(viberden_session::MemoryHostFs::new()),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn control_queue_binds_target_session_across_enqueue_and_authorize() {
+        let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let sess_a = open_test_session(&mut rt, 1, "A");
+        let sess_b = open_test_session(&mut rt, 2, "B");
+        assert!(sess_a.lifecycle().begin());
+        assert!(sess_b.lifecycle().begin());
+
+        let mut queue = ControlQueue::default();
+        assert!(matches!(
+            queue.enqueue(None, ControlRequest::Pause, false),
+            Err(ControlError::InvalidRequest(_))
+        ));
+        assert_eq!(
+            queue.enqueue(
+                Some(sess_b.id()),
+                ControlRequest::ReadMem {
+                    session_id: sess_a.id(),
+                    space: ReadMemSpace::GuestVirtual(GuestVAddr::new(0x1000)),
+                    len: ByteLen::new(64),
+                },
+                true,
+            ),
+            Err(ControlError::SessionMismatch {
+                requested: sess_a.id(),
+                active: sess_b.id(),
+            })
+        );
+
+        let missing_target = QueuedControlRequest {
+            target_session: None,
+            request: ControlRequest::Pause,
+        };
+        assert!(matches!(
+            queue.authorize_for_session(&missing_target, &sess_a),
+            Err(ControlError::InvalidRequest(_))
+        ));
+        let load_title = QueuedControlRequest {
+            target_session: None,
+            request: ControlRequest::LoadTitle(Box::new(LoadTitleRequest {
+                source: TitleSource::VirtualId(String::from("pokopia")),
+                title_id: TitleId::new(1),
+                title_name: String::from("Pokopia"),
+                platform: Platform::Switch2,
+                profile: None,
+            })),
+        };
+        assert_eq!(queue.authorize_for_session(&load_title, &sess_a), Ok(()));
+
+        let pause_a = QueuedControlRequest {
+            target_session: Some(sess_a.id()),
+            request: ControlRequest::Pause,
+        };
+        let policy_a = QueuedControlRequest {
+            target_session: Some(sess_a.id()),
+            request: ControlRequest::SetQuiescentPolicy {
+                policy: String::from("frame_gen"),
+                mode: String::from("off"),
+            },
+        };
+        assert_eq!(
+            queue.authorize_for_session(&pause_a, &sess_b),
+            Err(ControlError::SessionMismatch {
+                requested: sess_a.id(),
+                active: sess_b.id(),
+            })
+        );
+        assert_eq!(
+            queue.authorize_for_session(&policy_a, &sess_b),
+            Err(ControlError::SessionMismatch {
+                requested: sess_a.id(),
+                active: sess_b.id(),
+            })
+        );
+        let crafted_read = QueuedControlRequest {
+            target_session: Some(sess_a.id()),
+            request: ControlRequest::ReadMem {
+                session_id: sess_b.id(),
+                space: ReadMemSpace::GuestVirtual(GuestVAddr::new(0x1000)),
+                len: ByteLen::new(64),
+            },
+        };
+        assert_eq!(
+            queue.authorize_for_session(&crafted_read, &sess_a),
+            Err(ControlError::SessionMismatch {
+                requested: sess_b.id(),
+                active: sess_a.id(),
+            })
+        );
+        let err: &dyn std::error::Error = &ControlError::NoActiveClient;
+        assert!(err.to_string().contains("no active client"));
+        let input_err: &dyn std::error::Error = &crate::input::InputValidationError::ZeroDuration;
+        assert!(input_err.to_string().contains("non-zero"));
+    }
+
+    fn sample_active_commands() -> [(ControlRequest, &'static str); 13] {
+        let send_cmd = InputCommand {
+            player: 0,
+            buttons: ButtonMask::A,
+            left_stick: None,
+            right_stick: None,
+            hold: InputDuration::Frames(1),
+        };
+        let target = PresentTargetSpec::HeadlessTarget {
+            extent: Extent2D::new(640, 480),
+        };
+        [
+            (ControlRequest::Pause, "pause"),
+            (ControlRequest::Resume, "resume"),
+            (ControlRequest::SendInput(send_cmd), "send_input"),
+            (ControlRequest::AttachSurface(target), "attach_surface"),
+            (
+                ControlRequest::ResizeSurface(target.extent()),
+                "resize_surface",
+            ),
+            (
+                ControlRequest::SetQuiescentPolicy {
+                    policy: String::from("frame_gen"),
+                    mode: String::from("off"),
+                },
+                "set_quiescent_policy",
+            ),
+            (ControlRequest::Screenshot, "screenshot"),
+            (
+                ControlRequest::DumpShader(ShaderDumpTarget::Hash(1)),
+                "dump_shader",
+            ),
+            (ControlRequest::CaptureRdc, "capture_rdc"),
+            (
+                ControlRequest::RejectShaders {
+                    hashes: vec![1],
+                    reject: true,
+                },
+                "reject_shaders",
+            ),
+            (
+                ControlRequest::TraceStart {
+                    output_label: String::from("run.vrtrace"),
+                },
+                "trace_start",
+            ),
+            (ControlRequest::TraceStop, "trace_stop"),
+            (
+                ControlRequest::FrameDump {
+                    include_sampled: false,
+                },
+                "frame_dump",
+            ),
+        ]
+    }
+
+    #[test]
+    fn control_queue_enforces_lifecycle_states_in_authorize_for_session() {
+        use viberden_session::PhaseReport;
+
+        let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let sess_a = open_test_session(&mut rt, 1, "A");
+
+        let mut queue = ControlQueue::default();
+        let start_a = QueuedControlRequest {
+            target_session: Some(sess_a.id()),
+            request: ControlRequest::Start,
+        };
+        assert_eq!(queue.authorize_for_session(&start_a, &sess_a), Ok(()));
+        assert!(sess_a.lifecycle().begin());
+        assert_eq!(
+            queue.authorize_for_session(&start_a, &sess_a),
+            Err(ControlError::InvalidSessionState {
+                current: SessionState::Running,
+                action: "start",
+            })
+        );
+
+        let _ = sess_a.lifecycle().shutdown_with_clock(
+            false,
+            || 0,
+            PhaseReport::default,
+            PhaseReport::default,
+            PhaseReport::default,
+        );
+        for (req, action) in sample_active_commands() {
+            let queued = QueuedControlRequest {
+                target_session: Some(sess_a.id()),
+                request: req,
+            };
+            assert_eq!(
+                queue.authorize_for_session(&queued, &sess_a),
+                Err(ControlError::InvalidSessionState {
+                    current: SessionState::Stopped,
+                    action,
+                })
+            );
+        }
+
+        for allowed in [
+            ControlRequest::Stop {
+                quit_requested: false,
+            },
+            ControlRequest::Reset,
+            ControlRequest::DetachSurface,
+            ControlRequest::Status,
+            ControlRequest::TelemetrySnapshot,
+            ControlRequest::EffectivePolicies,
+            ControlRequest::Gaps,
+            ControlRequest::LogTail { max_lines: 10 },
+        ] {
+            let queued = QueuedControlRequest {
+                target_session: Some(sess_a.id()),
+                request: allowed,
+            };
+            assert_eq!(queue.authorize_for_session(&queued, &sess_a), Ok(()));
+        }
     }
 }

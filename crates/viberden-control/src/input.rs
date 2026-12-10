@@ -172,6 +172,8 @@ impl fmt::Display for InputValidationError {
     }
 }
 
+impl std::error::Error for InputValidationError {}
+
 /// Value-based input hold command sent to the `hid` service (§11.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct InputCommand {

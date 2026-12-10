@@ -6,6 +6,7 @@
 //! fails closed on unsupported Phase 0 records or present layers.
 
 mod ram;
+mod record_from;
 
 use std::collections::BTreeMap;
 
@@ -17,6 +18,7 @@ use viberden_types::{
 };
 
 pub use ram::ReplayLimits;
+pub use record_from::RecordFromConfig;
 
 use crate::pipeline::{
     AttachmentKind, AttachmentUse, BufferUsage, GpuOpKind, PassEndCounters, PassTracker,
@@ -29,6 +31,7 @@ use crate::vrtrace::{
     SurfaceMemoryLayout, VrTraceDocument, VrTraceRecord, Xxh3Hash128,
 };
 use ram::{GuestSparseRam, require_mapped};
+use record_from::TraceRecorder;
 
 const UNKNOWN_SPACE: E = E::ResourceError("unknown address_space");
 const UNKNOWN_CHANNEL: E = E::ResourceError("unknown channel");
@@ -184,21 +187,63 @@ impl TraceReplaySession {
 
     /// Replays a validated [`VrTraceDocument`] through `Front -> Back` and returns per-frame
     /// [`crate::pipeline::RenderPacket`] sequences and [`PassEndCounters`].
-    pub fn replay_document(mut self, doc: &VrTraceDocument) -> Result<ReplayOutcome, E> {
+    pub fn replay_document(self, doc: &VrTraceDocument) -> Result<ReplayOutcome, E> {
+        self.run(doc, None)
+    }
+
+    /// Replays a validated [`VrTraceDocument`] while recording a fresh self-contained trace
+    /// starting at ordinal frame `record_from.from_frame` (1-based).
+    pub fn replay_document_from(
+        self,
+        doc: &VrTraceDocument,
+        cfg: &RecordFromConfig,
+    ) -> Result<ReplayOutcome, E> {
+        self.run(doc, Some(cfg))
+    }
+
+    fn replayed_frames(&self) -> u64 {
+        u64::try_from(self.st.completed_frames.len()).unwrap_or(u64::MAX)
+    }
+
+    fn run(
+        mut self,
+        doc: &VrTraceDocument,
+        record_from: Option<&RecordFromConfig>,
+    ) -> Result<ReplayOutcome, E> {
         let mut blobs: BTreeMap<Xxh3Hash128, &[u8]> = BTreeMap::new();
         for rec in doc.snapshot_records() {
             self.apply_record(rec, &mut blobs)?;
         }
+        let mut recorder: Option<TraceRecorder> = None;
         for rec in doc.stream_records() {
             if matches!(rec, VrTraceRecord::End) {
                 break;
             }
+            if let Some(cfg) = record_from
+                && recorder.is_none()
+                && self.replayed_frames() == cfg.from_frame.get().saturating_sub(1)
+            {
+                recorder = Some(TraceRecorder::open(doc.metadata(), cfg, &self)?);
+            }
             self.apply_record(rec, &mut blobs)?;
+            if let Some(active) = recorder.as_mut() {
+                active.forward_record(rec, &self)?;
+            }
         }
+        let recorded_trace = if let Some(cfg) = record_from {
+            let replayed = self.replayed_frames();
+            if cfg.from_frame.get() > replayed {
+                return Err(E::RecordFromOutOfRange(cfg.from_frame.get(), replayed));
+            }
+            let active = recorder.ok_or(E::ResourceError("missing active trace recorder"))?;
+            Some(active.finish()?)
+        } else {
+            None
+        };
         Ok(ReplayOutcome {
             frames: self.st.completed_frames,
             pass_counters: self.st.pass_tracker.counters(),
-            recorded_trace: None,
+            recorded_trace,
         })
     }
 

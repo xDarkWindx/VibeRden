@@ -6,6 +6,7 @@ use viberden_memory_model::GmmuAddressSpace;
 use viberden_types::{ByteLen, GUEST_PAGE_MASK, GpuVAddr, GuestPAddr, PageIndex, SpanSegment};
 
 use crate::pipeline::PipelineError as E;
+use crate::vrtrace::VrTraceWriter;
 
 const LAST_GUEST_PAGE: u64 = u64::MAX - GUEST_PAGE_MASK;
 const PAGE_USIZE: usize = 4096;
@@ -183,6 +184,14 @@ impl GuestSparseRam {
             dst_off = dst_end;
         }
         Ok(out)
+    }
+
+    /// Exports all allocated 4 KiB pages into a fresh `.vrtrace` snapshot.
+    pub(super) fn export_to_writer(&self, writer: &mut VrTraceWriter) -> Result<(), E> {
+        for (&page_base, page) in &self.pages {
+            writer.push_snapshot_memory(GuestPAddr::new(page_base), page.as_slice())?;
+        }
+        Ok(())
     }
 }
 

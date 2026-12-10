@@ -14,7 +14,9 @@ pub use pipeline::{
     PresentPacket, PresentPhase, QUAD_VERTEX_STRIDE_BYTES, QuadVertex, RenderPacket,
     TemporalCameraParams, TemporalUpscaleInputs,
 };
-pub use replay::{ReplayFramePackets, ReplayLimits, ReplayOutcome, TraceReplaySession};
+pub use replay::{
+    RecordFromConfig, ReplayFramePackets, ReplayLimits, ReplayOutcome, TraceReplaySession,
+};
 pub use synthetic::{
     BoundTarget, FrontDecoder, MAX_SYNTHETIC_QUAD_VERTICES, REG_TARGET_GPU_VA_HI,
     REG_TARGET_GPU_VA_LO, REG_TARGET_HEIGHT, REG_TARGET_WIDTH, SYNTHETIC_ENGINE_CLASS,

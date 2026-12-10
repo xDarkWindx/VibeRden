@@ -4,24 +4,24 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-09 · branch `dev`
+Atualizado: 2026-12-10 · branch `dev`
 
 ---
 
 ## 1. Marco atual e fila
 
-**Marco atual (Fase 0 — Fundação):** Lotes 0.1–0.4 fechados na `dev` (workspace Rust 2024,
-`viberden-build-info`, `cargo xtask check` + `cargo-mutants`, `viberden-types`, `viberden-policy`,
-`viberden-session` e `viberden-control` aprovados em revisão independente); próximo passo:
-**Lote 0.5** (`viberden-memory-model` — GMMU/SMMU por segmentos `SpanSegment`, `PageLedger` limpo
-por sessão com máquina de estados de proteção 4/16/64 KiB e contrato de pouso seguro de readback).
+**Marco atual (Fase 0 — Fundação):** Lotes 0.1–0.5 fechados na `dev` (`viberden-build-info`,
+`cargo xtask check` + `cargo-mutants`, `viberden-types`, `viberden-policy`, `viberden-session`,
+`viberden-control` e `viberden-memory-model` aprovados em revisão independente); próximo passo:
+**Lote 0.6** (`.vrtrace` + `viberden-gpu-vk` mínimo headless: trace sintético clear + quad
+reexecutando em `VK_EXT_headless_surface` com Validation Layers e round-trip).
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
 | **1** | **Desenho arquitetural (`docs/architecture.md`)** | **Fechado e promovido para `main`** (costuras §8.5/§8.6 atualizadas na `dev`) | Concluído; Fase 0 em andamento na `dev` |
 | **2** | **Fase 0 / Lotes 0.1–0.4 — Fundação base (`types`, `policy`, `session`, `control`)** | **Concluídos na `dev`** (`cargo xtask check` verde com 70 testes + mutação 0 sobreviventes + revisão independente aprovada) | Concluído |
-| **3** | **Fase 0 / Lote 0.5 — `viberden-memory-model`** | **Próximo na fila** | `AddressSpace::translate_span`, `PageLedger` por sessão (planos separados + máquina de proteção para página de host 4/16/64 KiB) e pouso seguro de readback (§7) |
-| **4** | **Fase 0 / Lote 0.6 — `.vrtrace` + `viberden-gpu-vk` mínimo (headless)** | Aguardando item 3 | Trace sintético (clear + quad) gerado em código reexecutando em `VK_EXT_headless_surface` com Validation Layers e teste de round-trip |
+| **3** | **Fase 0 / Lote 0.5 — `viberden-memory-model`** | **Concluído na `dev`** (`cargo xtask check` verde com 122 testes em 13 suítes / 6 crates puros em Windows+Android + `cargo-mutants` 341 mortos / 54 inviáveis / 0 sobreviventes / 0 timeouts + revisão independente aprovada) | Concluído |
+| **4** | **Fase 0 / Lote 0.6 — `.vrtrace` + `viberden-gpu-vk` mínimo (headless)** | **Próximo na fila** | Trace sintético (clear + quad) gerado em código reexecutando em `VK_EXT_headless_surface` com Validation Layers e teste de round-trip |
 | **5** | **Fase 1 — Andaime Switch 1 (64-bit)** | Futuro | `InterpA64` + FFI `dynarmic-base` (`verify-base`) + kernel HOS mínimo + `nxdiag.nro` + `amberlith.nro` + 1 jogo 64-bit simples (`dynarmic-fast` só entra na Fase 2 atrás da porta de §6.2) |
 
 **Decisões da revisão cruzada:**

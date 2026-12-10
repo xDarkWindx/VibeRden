@@ -1,5 +1,6 @@
 //! `.vrtrace` v1 domain model, validator, writer, and snapshot materialization.
 
+mod json;
 mod types;
 mod validator;
 

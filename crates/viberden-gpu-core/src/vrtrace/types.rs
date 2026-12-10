@@ -427,6 +427,18 @@ pub enum VrTraceError {
         previous: u64,
     },
     InvalidPresentLayer(&'static str),
+    InvalidHeader(&'static str),
+    UnexpectedEof(&'static str),
+    TrailingBytes(&'static str),
+    TrailingRecordBytes {
+        tag: u16,
+        extra: usize,
+    },
+    InvalidJson(&'static str),
+    CompressionError(&'static str),
+    ChecksumMismatch,
+    UnknownRecordTag(u16),
+    InvalidWireValue(&'static str),
 }
 
 impl fmt::Display for VrTraceError {
@@ -462,6 +474,17 @@ impl fmt::Display for VrTraceError {
                 previous,
             } => write!(f, "non-monotonic {kind}: {actual} after {previous}"),
             Self::InvalidPresentLayer(r) => write!(f, "invalid PresentLayer: {r}"),
+            Self::InvalidHeader(r) => write!(f, "invalid vrtrace header: {r}"),
+            Self::UnexpectedEof(ctx) => write!(f, "unexpected EOF in {ctx}"),
+            Self::TrailingBytes(ctx) => write!(f, "unexpected trailing bytes in {ctx}"),
+            Self::TrailingRecordBytes { tag, extra } => {
+                write!(f, "record 0x{tag:04x} had {extra} trailing payload byte(s)")
+            }
+            Self::InvalidJson(r) => write!(f, "invalid vrtrace metadata JSON: {r}"),
+            Self::CompressionError(r) => write!(f, "vrtrace compression error: {r}"),
+            Self::ChecksumMismatch => write!(f, "vrtrace stream XXH3-128 checksum mismatch"),
+            Self::UnknownRecordTag(tag) => write!(f, "unknown vrtrace record tag 0x{tag:04x}"),
+            Self::InvalidWireValue(ctx) => write!(f, "invalid wire value in {ctx}"),
         }
     }
 }
@@ -540,6 +563,12 @@ mod tests {
         assert_eq!(PresentTransform::FlipHRotate90 as u8, 6);
         assert_eq!(PresentTransform::FlipVRotate90 as u8, 7);
 
+        assert_eq!(PixelFormat::Rgba8Unorm as u8, 0);
+        assert_eq!(PixelFormat::Bgra8Unorm as u8, 1);
+        assert_eq!(PixelFormat::Rgba8Srgb as u8, 2);
+        assert_eq!(PixelFormat::Rgb565Unorm as u8, 3);
+        assert_eq!(PixelFormat::A2B10G10R10Unorm as u8, 4);
+        assert_eq!(PixelFormat::Rgba16Float as u8, 5);
         assert_eq!(PixelFormat::Rgba8Unorm.bytes_per_pixel(), 4);
         assert_eq!(PixelFormat::Bgra8Unorm.bytes_per_pixel(), 4);
         assert_eq!(PixelFormat::Rgba8Srgb.bytes_per_pixel(), 4);
@@ -948,6 +977,54 @@ mod tests {
             (
                 VrTraceError::InvalidPresentLayer("zero crop"),
                 "invalid PresentLayer: zero crop",
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn wire_error_display_formats_every_variant_distinctly() {
+        let cases = [
+            (
+                VrTraceError::InvalidHeader("bad magic"),
+                "invalid vrtrace header: bad magic",
+            ),
+            (
+                VrTraceError::UnexpectedEof("envelope"),
+                "unexpected EOF in envelope",
+            ),
+            (
+                VrTraceError::TrailingBytes("envelope"),
+                "unexpected trailing bytes in envelope",
+            ),
+            (
+                VrTraceError::TrailingRecordBytes {
+                    tag: 0x0101,
+                    extra: 3,
+                },
+                "record 0x0101 had 3 trailing payload byte(s)",
+            ),
+            (
+                VrTraceError::InvalidJson("duplicate key"),
+                "invalid vrtrace metadata JSON: duplicate key",
+            ),
+            (
+                VrTraceError::CompressionError("short decode"),
+                "vrtrace compression error: short decode",
+            ),
+            (
+                VrTraceError::ChecksumMismatch,
+                "vrtrace stream XXH3-128 checksum mismatch",
+            ),
+            (
+                VrTraceError::UnknownRecordTag(0x9999),
+                "unknown vrtrace record tag 0x9999",
+            ),
+            (
+                VrTraceError::InvalidWireValue("bool"),
+                "invalid wire value in bool",
             ),
         ];
         for (err, expected) in cases {

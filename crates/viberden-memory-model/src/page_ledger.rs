@@ -3965,6 +3965,17 @@ mod tests {
         )
         .unwrap();
         let owner = test_buf_prod(25);
+        // Arm the middle neighbor page first so `sync_page_producer_state` runs on Page 0 and
+        // Page 2 while the higher-WorkSeq Page 1 extent is already live in `producer_extents`.
+        let _ = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::new(PAGE),
+                ByteLen::new(PAGE),
+                WorkSeq::new(30),
+                GpuFenceSeq::new(3),
+            )
+            .unwrap();
         let (t2, _) = ledger
             .mark_gpu_producer(
                 owner,
@@ -3981,15 +3992,6 @@ mod tests {
                 ByteLen::new(PAGE),
                 WorkSeq::new(20),
                 GpuFenceSeq::new(2),
-            )
-            .unwrap();
-        let _ = ledger
-            .mark_gpu_producer(
-                owner,
-                GuestPAddr::new(PAGE),
-                ByteLen::new(PAGE),
-                WorkSeq::new(30),
-                GpuFenceSeq::new(3),
             )
             .unwrap();
 

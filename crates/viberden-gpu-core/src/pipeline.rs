@@ -181,6 +181,110 @@ pub enum PresentPhase {
     AfterPresent,
 }
 
+use PipelineError as E;
+use PresentPhase as P;
+
+/// Strict `FrameId` present-lifecycle state machine (§8.6.3).
+///
+/// Enforces `Idle -> BeginFrame -> EndFrame -> BeforePresent -> AfterPresent -> ClosePresent -> Idle`
+/// with monotonic `FrameId >= 1` and safe `abort_to_close()` cleanup on discarded frames.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PresentLifecycleTracker {
+    phase: PresentPhase,
+    active_frame: Option<FrameId>,
+    last_closed: FrameId,
+    completed_frames: u64,
+    aborted_frames: u64,
+}
+
+impl PresentLifecycleTracker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub const fn phase(&self) -> PresentPhase {
+        self.phase
+    }
+
+    #[must_use]
+    pub const fn active_frame(&self) -> Option<FrameId> {
+        self.active_frame
+    }
+
+    #[must_use]
+    pub fn last_closed_frame(&self) -> Option<FrameId> {
+        (self.last_closed.get() != 0).then_some(self.last_closed)
+    }
+
+    #[must_use]
+    pub const fn completed_frames(&self) -> u64 {
+        self.completed_frames
+    }
+
+    #[must_use]
+    pub const fn aborted_frames(&self) -> u64 {
+        self.aborted_frames
+    }
+
+    /// Starts a new frame from `Idle`, requiring `frame_id >= 1` and strictly greater than any
+    /// previously completed or aborted frame.
+    pub fn begin_frame(&mut self, frame_id: FrameId) -> Result<(), PipelineError> {
+        if self.phase != P::Idle {
+            return Err(E::InvalidPresentTransition(self.phase, P::Idle));
+        }
+        if frame_id <= self.last_closed {
+            return Err(E::NonMonotonicFrameId(frame_id, self.last_closed));
+        }
+        self.phase = P::BeginFrame;
+        self.active_frame = Some(frame_id);
+        Ok(())
+    }
+
+    pub fn end_frame(&mut self, frame_id: FrameId) -> Result<(), PipelineError> {
+        self.step(P::BeginFrame, P::EndFrame, frame_id)
+    }
+
+    pub fn before_present(&mut self, frame_id: FrameId) -> Result<(), PipelineError> {
+        self.step(P::EndFrame, P::BeforePresent, frame_id)
+    }
+
+    pub fn after_present(&mut self, frame_id: FrameId) -> Result<(), PipelineError> {
+        self.step(P::BeforePresent, P::AfterPresent, frame_id)
+    }
+
+    pub fn close_present(&mut self, frame_id: FrameId) -> Result<(), PipelineError> {
+        self.step(P::AfterPresent, P::Idle, frame_id)?;
+        self.active_frame = None;
+        self.last_closed = frame_id;
+        self.completed_frames = self.completed_frames.saturating_add(1);
+        Ok(())
+    }
+
+    /// Closes any active frame back to `Idle` without leaking token state (`None` when `Idle`).
+    pub fn abort_to_close(&mut self) -> Option<FrameId> {
+        let frame_id = self.active_frame.take()?;
+        self.phase = P::Idle;
+        self.last_closed = frame_id;
+        self.aborted_frames = self.aborted_frames.saturating_add(1);
+        Some(frame_id)
+    }
+
+    fn step(&mut self, exp: P, next: P, id: FrameId) -> Result<(), PipelineError> {
+        if self.phase != exp {
+            return Err(E::InvalidPresentTransition(self.phase, exp));
+        }
+        if let Some(active) = self.active_frame
+            && active != id
+        {
+            return Err(E::FrameIdMismatch(active, id));
+        }
+        self.phase = next;
+        Ok(())
+    }
+}
+
 /// Value-boundary command emitted by `Back` for `Recorder` (§8.1, §8.6.2, §8.6.3).
 ///
 /// Ordering invariant (Vulkan VUID): `CreateBuffer`, `CreateImage`, `CreatePipeline`, and
@@ -489,9 +593,9 @@ mod tests {
     use super::{
         AttachmentKind, AttachmentUse, BufferUsage, ColorSpace, DepthConvention, GpuOp, GpuOpKind,
         GpuVAddrRange, LateOperand, MAX_TARGET_DIMENSION, PassEndCounters, PassEndReason,
-        PassHazardDecision, PassTracker, PipelineError, PipelineKind, PresentPacket, PresentPhase,
-        QUAD_VERTEX_STRIDE_BYTES, QuadVertex, RenderPacket, TemporalCameraParams,
-        TemporalUpscaleInputs,
+        PassHazardDecision, PassTracker, PipelineError, PipelineKind, PresentLifecycleTracker,
+        PresentPacket, PresentPhase, QUAD_VERTEX_STRIDE_BYTES, QuadVertex, RenderPacket,
+        TemporalCameraParams, TemporalUpscaleInputs,
     };
     use crate::vrtrace::{PixelFormat, PresentTransform, SurfaceRect, VrTraceError};
 
@@ -528,6 +632,7 @@ mod tests {
         assert_send_sync::<TemporalUpscaleInputs>();
         assert_send_sync::<PresentPacket>();
         assert_send_sync::<PresentPhase>();
+        assert_send_sync::<PresentLifecycleTracker>();
         assert_send_sync::<RenderPacket>();
         assert_send_sync::<AttachmentKind>();
         assert_send_sync::<AttachmentUse>();
@@ -1006,5 +1111,210 @@ mod tests {
         assert!(!implicit_active.evaluate_draw(&[], &[], &[c0]).end_pass);
         assert!(!implicit_active.evaluate_draw(&[c0], &[], &[c0]).end_pass);
         assert_eq!(implicit_active.counters().target_changed, 0);
+    }
+
+    #[test]
+    fn present_lifecycle_rejects_idle_errors_and_non_monotonic_frame_ids() {
+        let mut tracker = PresentLifecycleTracker::new();
+        assert_eq!(tracker, PresentLifecycleTracker::default());
+        assert_eq!(tracker.phase(), PresentPhase::Idle);
+        assert_eq!(tracker.active_frame(), None);
+        assert_eq!(tracker.last_closed_frame(), None);
+        assert_eq!(tracker.completed_frames(), 0);
+        assert_eq!(tracker.aborted_frames(), 0);
+
+        assert_eq!(
+            tracker.begin_frame(FrameId::ZERO),
+            Err(PipelineError::NonMonotonicFrameId(
+                FrameId::ZERO,
+                FrameId::ZERO
+            ))
+        );
+        assert_eq!(
+            tracker.end_frame(FrameId::new(1)),
+            Err(PipelineError::InvalidPresentTransition(
+                PresentPhase::Idle,
+                PresentPhase::BeginFrame
+            ))
+        );
+        assert_eq!(
+            tracker.before_present(FrameId::new(1)),
+            Err(PipelineError::InvalidPresentTransition(
+                PresentPhase::Idle,
+                PresentPhase::EndFrame
+            ))
+        );
+        assert_eq!(
+            tracker.after_present(FrameId::new(1)),
+            Err(PipelineError::InvalidPresentTransition(
+                PresentPhase::Idle,
+                PresentPhase::BeforePresent
+            ))
+        );
+        assert_eq!(
+            tracker.close_present(FrameId::new(1)),
+            Err(PipelineError::InvalidPresentTransition(
+                PresentPhase::Idle,
+                PresentPhase::AfterPresent
+            ))
+        );
+
+        let f5 = FrameId::new(5);
+        tracker.begin_frame(f5).unwrap();
+        tracker.end_frame(f5).unwrap();
+        tracker.before_present(f5).unwrap();
+        tracker.after_present(f5).unwrap();
+        tracker.close_present(f5).unwrap();
+        assert_eq!(tracker.last_closed_frame(), Some(f5));
+        assert_eq!(tracker.completed_frames(), 1);
+
+        for bad in [FrameId::ZERO, FrameId::new(4), f5] {
+            assert_eq!(
+                tracker.begin_frame(bad),
+                Err(PipelineError::NonMonotonicFrameId(bad, f5))
+            );
+            assert_eq!(tracker.phase(), PresentPhase::Idle);
+        }
+    }
+
+    #[test]
+    fn present_lifecycle_enforces_phase_order_and_active_frame_id_match() {
+        let mut tracker = PresentLifecycleTracker::new();
+        let f = FrameId::new(3);
+        let wrong = FrameId::new(99);
+
+        assert_eq!(tracker.begin_frame(f), Ok(()));
+        assert_eq!(tracker.phase(), PresentPhase::BeginFrame);
+        assert_eq!(tracker.active_frame(), Some(f));
+        assert_eq!(
+            tracker.begin_frame(FrameId::new(4)),
+            Err(PipelineError::InvalidPresentTransition(
+                PresentPhase::BeginFrame,
+                PresentPhase::Idle
+            ))
+        );
+        assert_eq!(
+            tracker.before_present(f),
+            Err(PipelineError::InvalidPresentTransition(
+                PresentPhase::BeginFrame,
+                PresentPhase::EndFrame
+            ))
+        );
+        assert_eq!(
+            tracker.end_frame(wrong),
+            Err(PipelineError::FrameIdMismatch(f, wrong))
+        );
+
+        assert_eq!(tracker.end_frame(f), Ok(()));
+        assert_eq!(tracker.phase(), PresentPhase::EndFrame);
+        assert_eq!(
+            tracker.end_frame(f),
+            Err(PipelineError::InvalidPresentTransition(
+                PresentPhase::EndFrame,
+                PresentPhase::BeginFrame
+            ))
+        );
+        assert_eq!(
+            tracker.before_present(wrong),
+            Err(PipelineError::FrameIdMismatch(f, wrong))
+        );
+
+        assert_eq!(tracker.before_present(f), Ok(()));
+        assert_eq!(tracker.phase(), PresentPhase::BeforePresent);
+        assert_eq!(
+            tracker.close_present(f),
+            Err(PipelineError::InvalidPresentTransition(
+                PresentPhase::BeforePresent,
+                PresentPhase::AfterPresent
+            ))
+        );
+        assert_eq!(
+            tracker.after_present(wrong),
+            Err(PipelineError::FrameIdMismatch(f, wrong))
+        );
+
+        assert_eq!(tracker.after_present(f), Ok(()));
+        assert_eq!(tracker.phase(), PresentPhase::AfterPresent);
+        assert_eq!(
+            tracker.before_present(f),
+            Err(PipelineError::InvalidPresentTransition(
+                PresentPhase::AfterPresent,
+                PresentPhase::EndFrame
+            ))
+        );
+        assert_eq!(
+            tracker.close_present(wrong),
+            Err(PipelineError::FrameIdMismatch(f, wrong))
+        );
+
+        assert_eq!(tracker.close_present(f), Ok(()));
+        assert_eq!(tracker.phase(), PresentPhase::Idle);
+        assert_eq!(tracker.active_frame(), None);
+        assert_eq!(tracker.last_closed_frame(), Some(f));
+        assert_eq!(tracker.completed_frames(), 1);
+    }
+
+    #[test]
+    fn present_lifecycle_abort_to_close_handles_idle_and_all_active_phases() {
+        let mut tracker = PresentLifecycleTracker::new();
+        assert_eq!(tracker.abort_to_close(), None);
+        assert_eq!(tracker.phase(), PresentPhase::Idle);
+        assert_eq!(tracker.last_closed_frame(), None);
+        assert_eq!(tracker.aborted_frames(), 0);
+
+        tracker.begin_frame(FrameId::new(1)).unwrap();
+        assert_eq!(tracker.abort_to_close(), Some(FrameId::new(1)));
+        assert_eq!(tracker.phase(), PresentPhase::Idle);
+        assert_eq!(tracker.active_frame(), None);
+        assert_eq!(tracker.last_closed_frame(), Some(FrameId::new(1)));
+        assert_eq!(tracker.aborted_frames(), 1);
+        assert_eq!(tracker.completed_frames(), 0);
+        assert_eq!(
+            tracker.begin_frame(FrameId::new(1)),
+            Err(PipelineError::NonMonotonicFrameId(
+                FrameId::new(1),
+                FrameId::new(1)
+            ))
+        );
+
+        tracker.begin_frame(FrameId::new(2)).unwrap();
+        tracker.end_frame(FrameId::new(2)).unwrap();
+        assert_eq!(tracker.abort_to_close(), Some(FrameId::new(2)));
+        assert_eq!(tracker.aborted_frames(), 2);
+
+        tracker.begin_frame(FrameId::new(3)).unwrap();
+        tracker.end_frame(FrameId::new(3)).unwrap();
+        tracker.before_present(FrameId::new(3)).unwrap();
+        assert_eq!(tracker.abort_to_close(), Some(FrameId::new(3)));
+        assert_eq!(tracker.aborted_frames(), 3);
+
+        tracker.begin_frame(FrameId::new(4)).unwrap();
+        tracker.end_frame(FrameId::new(4)).unwrap();
+        tracker.before_present(FrameId::new(4)).unwrap();
+        tracker.after_present(FrameId::new(4)).unwrap();
+        assert_eq!(tracker.abort_to_close(), Some(FrameId::new(4)));
+        assert_eq!(tracker.aborted_frames(), 4);
+        assert_eq!(tracker.last_closed_frame(), Some(FrameId::new(4)));
+
+        assert_eq!(tracker.abort_to_close(), None);
+        assert_eq!(tracker.aborted_frames(), 4);
+        let f5 = FrameId::new(5);
+        tracker.begin_frame(f5).unwrap();
+        tracker.end_frame(f5).unwrap();
+        tracker.before_present(f5).unwrap();
+        tracker.after_present(f5).unwrap();
+        tracker.close_present(f5).unwrap();
+        assert_eq!(tracker.completed_frames(), 1);
+        assert_eq!(tracker.aborted_frames(), 4);
+        assert_eq!(tracker.last_closed_frame(), Some(f5));
+
+        let f6 = FrameId::new(6);
+        tracker.begin_frame(f6).unwrap();
+        tracker.end_frame(f6).unwrap();
+        tracker.before_present(f6).unwrap();
+        tracker.after_present(f6).unwrap();
+        tracker.close_present(f6).unwrap();
+        assert_eq!(tracker.completed_frames(), 2);
+        assert_eq!(tracker.last_closed_frame(), Some(f6));
     }
 }

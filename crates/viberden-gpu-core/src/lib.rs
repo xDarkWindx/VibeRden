@@ -8,9 +8,9 @@ pub mod vrtrace;
 pub use pipeline::{
     AttachmentKind, AttachmentUse, BufferUsage, ColorSpace, DepthConvention, GpuOp, GpuOpKind,
     GpuVAddrRange, LateOperand, MAX_TARGET_DIMENSION, PassEndCounters, PassEndReason,
-    PassHazardDecision, PassTracker, PipelineError, PipelineKind, PresentPacket, PresentPhase,
-    QUAD_VERTEX_STRIDE_BYTES, QuadVertex, RenderPacket, TemporalCameraParams,
-    TemporalUpscaleInputs,
+    PassHazardDecision, PassTracker, PipelineError, PipelineKind, PresentLifecycleTracker,
+    PresentPacket, PresentPhase, QUAD_VERTEX_STRIDE_BYTES, QuadVertex, RenderPacket,
+    TemporalCameraParams, TemporalUpscaleInputs,
 };
 pub use vrtrace::{
     AddressSpaceKind, DEFAULT_LZ4_CHUNK_BYTES, EngineState, MAX_SUBCHANNEL, MAX_TRACE_ADDRESS_BITS,

@@ -25,8 +25,8 @@ pub use address_space::{
 pub use decision::{
     BufferAction, BufferCoherenceInput, BufferDecision, CoherenceDecisionError, CpuReadAction,
     CpuReadDecision, CpuReadDecisionInput, CpuWriteAction, CpuWriteDecision, CpuWriteDecisionInput,
-    DecisionReason, ReadTrapMode, ReadTrapVerifyOutcome, decide_buffer_action, decide_cpu_read,
-    decide_cpu_write, evaluate_read_trap_verify,
+    DecisionReason, ForeignProducerOverlap, ReadTrapMode, ReadTrapVerifyOutcome,
+    decide_buffer_action, decide_cpu_read, decide_cpu_write, evaluate_read_trap_verify,
 };
 pub use page_ledger::{
     ContentEpochClock, CpuWriteOutcome, DisarmOutcome, EmulatorWriteKind, HostMappingEligibility,

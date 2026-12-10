@@ -1545,15 +1545,6 @@ impl PageLedger {
         len: ByteLen,
         min_work_seq: WorkSeq,
     ) -> Result<Vec<(u64, u64)>, PageLedgerError> {
-        self.collect_live_producer_intervals(paddr, len, Some(min_work_seq))
-    }
-
-    fn collect_live_producer_intervals(
-        &self,
-        paddr: GuestPAddr,
-        len: ByteLen,
-        min_work_seq: Option<WorkSeq>,
-    ) -> Result<Vec<(u64, u64)>, PageLedgerError> {
         let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
         let range_start = paddr.get();
         let range_end = range_start.saturating_add(len.get());
@@ -1562,7 +1553,7 @@ impl PageLedger {
         for owner in owners {
             if let Some(extents) = self.producer_extents.get(&owner) {
                 for ext in extents {
-                    if min_work_seq.is_none_or(|min| ext.work_seq.get() > min.get()) {
+                    if ext.work_seq.get() > min_work_seq.get() {
                         intervals.push((
                             ext.paddr.get().max(range_start),
                             ext.end_paddr().min(range_end),
@@ -1694,16 +1685,55 @@ impl PageLedger {
             .collect())
     }
 
-    /// Subtracts every live GPU producer extent from `[paddr, paddr + len)` so callers re-upload
-    /// only guest-owned byte sub-ranges instead of overwriting unlanded GPU output (`§7.3` Rule 4).
+    /// Returns `true` if any GPU producer owner other than `owner` holds an active extent
+    /// intersecting `[paddr, paddr + len)` (`§7.3` Rule 4).
+    pub fn has_foreign_producer_in_range(
+        &self,
+        owner: ProducerOwner,
+        paddr: GuestPAddr,
+        len: ByteLen,
+    ) -> Result<bool, PageLedgerError> {
+        let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+        let range_start = paddr.get();
+        let range_end = range_start.saturating_add(len.get());
+        let owners = self.collect_owners_in_page_range(start_page, end_page);
+        for other in owners {
+            if other == owner {
+                continue;
+            }
+            if self.producer_extents.get(&other).is_some_and(|exts| {
+                exts.iter()
+                    .any(|ext| ext.paddr.get() < range_end && ext.end_paddr() > range_start)
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Subtracts live GPU producer extents belonging to `owner` from `[paddr, paddr + len)` so
+    /// callers re-upload only guest-owned byte sub-ranges instead of overwriting `owner`'s own
+    /// unlanded GPU output (`§7.3` Rule 4).
     pub fn plan_unproduced_upload_ranges(
         &self,
+        owner: ProducerOwner,
         paddr: GuestPAddr,
         len: ByteLen,
     ) -> Result<Vec<(GuestPAddr, ByteLen)>, PageLedgerError> {
-        let covered = self.collect_live_producer_intervals(paddr, len, None)?;
+        let _ = self.validate_byte_range(paddr, len)?;
         let range_start = paddr.get();
         let range_end = range_start.saturating_add(len.get());
+        let mut covered = Vec::new();
+        if let Some(extents) = self.producer_extents.get(&owner) {
+            for ext in extents {
+                covered.push((
+                    ext.paddr.get().max(range_start),
+                    ext.end_paddr().min(range_end),
+                ));
+            }
+        }
+        // `merge_u64_intervals` drops any clipped pair where `start >= end`.
+        merge_u64_intervals(&mut covered);
 
         let mut surviving = Vec::new();
         let mut cursor = range_start;
@@ -4114,13 +4144,17 @@ mod tests {
         );
         assert_eq!(
             ledger
-                .plan_unproduced_upload_ranges(GuestPAddr::ZERO, ByteLen::new(0x800))
+                .plan_unproduced_upload_ranges(buf_a, GuestPAddr::ZERO, ByteLen::new(0x800))
                 .unwrap(),
             vec![
                 (GuestPAddr::ZERO, ByteLen::new(0x100)),
-                (GuestPAddr::new(0x300), ByteLen::new(0x200)),
-                (GuestPAddr::new(0x600), ByteLen::new(0x200)),
+                (GuestPAddr::new(0x300), ByteLen::new(0x500)),
             ]
+        );
+        assert!(
+            ledger
+                .has_foreign_producer_in_range(buf_a, GuestPAddr::ZERO, ByteLen::new(0x800))
+                .unwrap()
         );
     }
 
@@ -4482,9 +4516,11 @@ mod tests {
     fn plan_unproduced_upload_ranges_handles_flush_and_disjoint_edges() {
         let host_4k = HostPageSize::new(4096).unwrap();
         let mut plan_ledger = PageLedger::new(2, host_4k, PageRewatchConfig::Always).unwrap();
+        let owner = test_buf_prod(34);
+        let foreign = test_buf_prod(35);
         let _ = plan_ledger
             .mark_gpu_producer(
-                test_buf_prod(34),
+                owner,
                 GuestPAddr::new(0x100),
                 ByteLen::new(0x200),
                 WorkSeq::new(1),
@@ -4493,7 +4529,7 @@ mod tests {
             .unwrap();
         let _ = plan_ledger
             .mark_gpu_producer(
-                test_buf_prod(35),
+                owner,
                 GuestPAddr::new(0x500),
                 ByteLen::new(0x100),
                 WorkSeq::new(1),
@@ -4502,15 +4538,46 @@ mod tests {
             .unwrap();
         assert_eq!(
             plan_ledger
-                .plan_unproduced_upload_ranges(GuestPAddr::new(0x100), ByteLen::new(0x500))
+                .plan_unproduced_upload_ranges(owner, GuestPAddr::new(0x100), ByteLen::new(0x500))
                 .unwrap(),
             vec![(GuestPAddr::new(0x300), ByteLen::new(0x200))]
         );
         assert_eq!(
             plan_ledger
-                .plan_unproduced_upload_ranges(GuestPAddr::new(0x300), ByteLen::new(0x100))
+                .plan_unproduced_upload_ranges(owner, GuestPAddr::new(0x300), ByteLen::new(0x100))
                 .unwrap(),
             vec![(GuestPAddr::new(0x300), ByteLen::new(0x100))]
+        );
+        assert!(
+            !plan_ledger
+                .has_foreign_producer_in_range(owner, GuestPAddr::ZERO, ByteLen::new(PAGE))
+                .unwrap()
+        );
+        assert_eq!(
+            plan_ledger
+                .plan_unproduced_upload_ranges(foreign, GuestPAddr::new(0x100), ByteLen::new(0x500))
+                .unwrap(),
+            vec![(GuestPAddr::new(0x100), ByteLen::new(0x500))]
+        );
+        assert!(
+            plan_ledger
+                .has_foreign_producer_in_range(foreign, GuestPAddr::new(0x200), ByteLen::new(0x100))
+                .unwrap()
+        );
+        assert!(
+            !plan_ledger
+                .has_foreign_producer_in_range(foreign, GuestPAddr::new(0x300), ByteLen::new(0x200))
+                .unwrap()
+        );
+        assert!(
+            !plan_ledger
+                .has_foreign_producer_in_range(foreign, GuestPAddr::ZERO, ByteLen::new(0x100))
+                .unwrap()
+        );
+        assert!(
+            !plan_ledger
+                .has_foreign_producer_in_range(foreign, GuestPAddr::new(0x600), ByteLen::new(0x200))
+                .unwrap()
         );
     }
 

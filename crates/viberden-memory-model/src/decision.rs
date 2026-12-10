@@ -11,7 +11,7 @@ use std::error::Error;
 use std::fmt;
 
 pub use viberden_policy::ReadTrapMode;
-use viberden_policy::VerifyStats;
+use viberden_policy::{VerifySkipReason, VerifyStats};
 use viberden_types::{ContentEpoch, GpuFenceSeq, HostRole, MappingEpoch, VisibilityState, WorkSeq};
 
 use crate::page_ledger::PageProtectionState;
@@ -67,6 +67,10 @@ pub enum DecisionReason {
     AlreadyUnprotected,
     /// `MappingEpoch` advanced since span validation; consumer must revalidate before executing.
     MappingEpochChanged,
+    /// Another GPU producer owner holds unlanded producer extents on the target range.
+    ForeignGpuProducerOverlap,
+    /// Device buffer copy has no initialized `ContentEpoch` yet (`device_content_epoch = None`).
+    DeviceCopyUninitialized,
     /// Guest RAM `ContentEpoch` is newer than the device copy.
     GuestContentNewer,
     /// Guest RAM `ContentEpoch` advanced while device retains unlanded producer state (§7.3 Rule 4).
@@ -94,6 +98,8 @@ impl DecisionReason {
             Self::VolatilePageAlwaysReread => "volatile_page_always_reread",
             Self::AlreadyUnprotected => "already_unprotected",
             Self::MappingEpochChanged => "mapping_epoch_changed",
+            Self::ForeignGpuProducerOverlap => "foreign_gpu_producer_overlap",
+            Self::DeviceCopyUninitialized => "device_copy_uninitialized",
             Self::GuestContentNewer => "guest_content_newer",
             Self::GuestContentNewerPreserveLiveProducer => {
                 "guest_content_newer_preserve_live_producer"
@@ -153,7 +159,7 @@ pub struct CpuReadDecision {
 }
 
 /// Pure decision function for CPU traps and emulator reads (`§7.2`).
-pub const fn decide_cpu_read(
+pub fn decide_cpu_read(
     input: CpuReadDecisionInput,
 ) -> Result<CpuReadDecision, CoherenceDecisionError> {
     match input.protection_state {
@@ -183,10 +189,9 @@ pub const fn decide_cpu_read(
                     missing_work_seq: true,
                 });
             };
-            let fence_seq = match input.producer_fence_seq {
-                Some(seq) => seq,
-                None => landing_fence,
-            };
+            let fence_seq = input.producer_fence_seq.map_or(landing_fence, |seq| {
+                GpuFenceSeq::new(landing_fence.get().max(seq.get()))
+            });
             Ok(CpuReadDecision {
                 action: CpuReadAction::WaitAndLandProducer {
                     fence_seq,
@@ -219,6 +224,8 @@ pub const fn decide_cpu_read(
 pub enum ReadTrapVerifyOutcome {
     /// Guest RAM and shadow bytes matched across the entire compared slice.
     Match,
+    /// Empty comparison slice skipped without claiming a byte match.
+    EmptyRangeSkipped,
     /// First byte divergence discovered between guest RAM and live shadow bytes.
     Mismatch {
         /// Zero-based byte offset of the first differing byte.
@@ -249,6 +256,11 @@ pub fn evaluate_read_trap_verify(
             guest_len: guest_bytes.len(),
             shadow_len: shadow_bytes.len(),
         };
+    }
+
+    if guest_bytes.is_empty() {
+        stats.record_not_compared(VerifySkipReason::UnsupportedCase);
+        return ReadTrapVerifyOutcome::EmptyRangeSkipped;
     }
 
     if let Some((first_diff_offset, (&guest_byte, &shadow_byte))) = guest_bytes
@@ -320,7 +332,7 @@ pub struct CpuWriteDecision {
 }
 
 /// Pure decision function for CPU/HLE writes onto a guest page (`§7.2`).
-pub const fn decide_cpu_write(
+pub fn decide_cpu_write(
     input: CpuWriteDecisionInput,
 ) -> Result<CpuWriteDecision, CoherenceDecisionError> {
     let notify_buffers = input.watch_buffers > 0;
@@ -353,10 +365,9 @@ pub const fn decide_cpu_write(
                     missing_work_seq: true,
                 });
             };
-            let fence_seq = match input.producer_fence_seq {
-                Some(seq) => seq,
-                None => landing_fence,
-            };
+            let fence_seq = input.producer_fence_seq.map_or(landing_fence, |seq| {
+                GpuFenceSeq::new(landing_fence.get().max(seq.get()))
+            });
             Ok(CpuWriteDecision {
                 action: CpuWriteAction::WaitAndLandBeforeWrite {
                     fence_seq,
@@ -389,6 +400,15 @@ pub const fn decide_cpu_write(
     }
 }
 
+/// Whether any foreign GPU producer overlaps a host/device coherence check range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ForeignProducerOverlap {
+    /// No foreign GPU producer overlaps the evaluated range.
+    None,
+    /// At least one foreign GPU producer overlaps the evaluated range.
+    Overlapping,
+}
+
 /// Pure inputs to [`decide_buffer_action`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BufferCoherenceInput {
@@ -400,10 +420,12 @@ pub struct BufferCoherenceInput {
     pub current_mapping_epoch: MappingEpoch,
     /// Current guest RAM `ContentEpoch`.
     pub guest_content_epoch: ContentEpoch,
-    /// `ContentEpoch` recorded on the device buffer copy.
-    pub device_content_epoch: ContentEpoch,
+    /// `ContentEpoch` recorded on the device buffer copy, or `None` if never uploaded yet.
+    pub device_content_epoch: Option<ContentEpoch>,
     /// Current host/device copy visibility state (Fact 10).
     pub visibility: VisibilityState,
+    /// Whether any GPU producer other than this buffer's owner overlaps the range (`§7.3` Rule 4).
+    pub foreign_producer: ForeignProducerOverlap,
     /// Whether any covering page is in [`PageProtectionState::Volatile`].
     pub page_is_volatile: bool,
     /// Whether guest RAM bytes matched the last uploaded copy (allowed ONLY for pure `Cache`).
@@ -417,6 +439,10 @@ pub struct BufferCoherenceInput {
 pub enum BufferAction {
     /// `MappingEpoch` changed since validation: abort and revalidate the entire span & guards.
     RevalidateSpanAndRebind,
+    /// Foreign GPU producer owns active bytes here: sync/land foreign producer before full upload.
+    SyncForeignProducerAndUpload,
+    /// Foreign GPU producer owns active bytes here: sync/land foreign producer before upload and mark producer.
+    SyncForeignProducerAndMarkProducer,
     /// Upload fresh bytes from guest RAM to the device buffer.
     UploadFromGuest,
     /// Upload fresh bytes from guest RAM and mark the range as an active GPU `Producer`.
@@ -446,6 +472,9 @@ pub struct BufferDecision {
 ///
 /// Guarantees:
 /// - Stale `MappingEpoch` always returns [`BufferAction::RevalidateSpanAndRebind`].
+/// - Overlapping foreign GPU producers always return [`BufferAction::SyncForeignProducerAndUpload`]
+///   or [`BufferAction::SyncForeignProducerAndMarkProducer`].
+/// - Uninitialized `device_content_epoch == None` never skips or reuses stale device contents.
 /// - `DeviceDirty | ReadbackInFlight(_) | HostStaged` never uploads the full range blindly over
 ///   unlanded GPU producer bytes (`UploadUnproducedSubranges*`).
 /// - `Volatile` pages always upload from guest RAM (preserving live producer bytes when dirty).
@@ -459,13 +488,71 @@ pub const fn decide_buffer_action(input: BufferCoherenceInput) -> BufferDecision
         };
     }
 
+    if matches!(input.foreign_producer, ForeignProducerOverlap::Overlapping) {
+        return if input.operation_writes_buffer {
+            BufferDecision {
+                action: BufferAction::SyncForeignProducerAndMarkProducer,
+                reason: DecisionReason::ForeignGpuProducerOverlap,
+            }
+        } else {
+            BufferDecision {
+                action: BufferAction::SyncForeignProducerAndUpload,
+                reason: DecisionReason::ForeignGpuProducerOverlap,
+            }
+        };
+    }
+
+    let Some(device_epoch) = input.device_content_epoch else {
+        return decide_uninitialized_buffer(
+            input.visibility,
+            input.page_is_volatile,
+            input.operation_writes_buffer,
+        );
+    };
+
+    decide_initialized_buffer(input, device_epoch)
+}
+
+const fn decide_uninitialized_buffer(
+    visibility: VisibilityState,
+    page_is_volatile: bool,
+    operation_writes_buffer: bool,
+) -> BufferDecision {
+    let reason = if page_is_volatile {
+        DecisionReason::VolatilePageAlwaysReread
+    } else {
+        DecisionReason::DeviceCopyUninitialized
+    };
+    let action = match (visibility, operation_writes_buffer) {
+        (
+            VisibilityState::DeviceDirty
+            | VisibilityState::ReadbackInFlight(_)
+            | VisibilityState::HostStaged,
+            true,
+        ) => BufferAction::UploadUnproducedSubrangesAndMarkProducer,
+        (
+            VisibilityState::DeviceDirty
+            | VisibilityState::ReadbackInFlight(_)
+            | VisibilityState::HostStaged,
+            false,
+        ) => BufferAction::UploadUnproducedSubrangesOnly,
+        (VisibilityState::GuestAuthoritative, true) => BufferAction::UploadAndMarkProducer,
+        (VisibilityState::GuestAuthoritative, false) => BufferAction::UploadFromGuest,
+    };
+    BufferDecision { action, reason }
+}
+
+const fn decide_initialized_buffer(
+    input: BufferCoherenceInput,
+    device_epoch: ContentEpoch,
+) -> BufferDecision {
     match input.visibility {
         VisibilityState::DeviceDirty
         | VisibilityState::ReadbackInFlight(_)
         | VisibilityState::HostStaged => {
             let reason = if input.page_is_volatile {
                 Some(DecisionReason::VolatilePageAlwaysReread)
-            } else if input.guest_content_epoch.get() > input.device_content_epoch.get() {
+            } else if input.guest_content_epoch.get() > device_epoch.get() {
                 Some(DecisionReason::GuestContentNewerPreserveLiveProducer)
             } else {
                 None
@@ -503,7 +590,7 @@ pub const fn decide_buffer_action(input: BufferCoherenceInput) -> BufferDecision
                     }
                 };
             }
-            if input.guest_content_epoch.get() > input.device_content_epoch.get() {
+            if input.guest_content_epoch.get() > device_epoch.get() {
                 if matches!(input.role, HostRole::Cache)
                     && input.bytes_equal_last_upload
                     && !input.operation_writes_buffer
@@ -542,7 +629,7 @@ pub const fn decide_buffer_action(input: BufferCoherenceInput) -> BufferDecision
 mod tests {
     use std::error::Error;
 
-    use viberden_policy::{PolicySet, VerifyStats};
+    use viberden_policy::{PolicySet, VerifySkipReason, VerifyStats};
     use viberden_types::{
         ByteLen, ContentEpoch, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr, HostPageSize, HostRole,
         MappingEpoch, VisibilityState, WorkSeq,
@@ -551,8 +638,9 @@ mod tests {
     use super::{
         BufferAction, BufferCoherenceInput, BufferDecision, CoherenceDecisionError, CpuReadAction,
         CpuReadDecision, CpuReadDecisionInput, CpuWriteAction, CpuWriteDecision,
-        CpuWriteDecisionInput, DecisionReason, ReadTrapMode, ReadTrapVerifyOutcome,
-        decide_buffer_action, decide_cpu_read, decide_cpu_write, evaluate_read_trap_verify,
+        CpuWriteDecisionInput, DecisionReason, ForeignProducerOverlap, ReadTrapMode,
+        ReadTrapVerifyOutcome, decide_buffer_action, decide_cpu_read, decide_cpu_write,
+        evaluate_read_trap_verify,
     };
     use crate::page_ledger::{
         EmulatorWriteKind, PageLedger, PageProtectionState, PageRewatchConfig,
@@ -763,8 +851,9 @@ mod tests {
             validated_mapping_epoch: MappingEpoch::new(3),
             current_mapping_epoch: MappingEpoch::new(3),
             guest_content_epoch: ContentEpoch::new(5),
-            device_content_epoch: ContentEpoch::new(5),
+            device_content_epoch: Some(ContentEpoch::new(5)),
             visibility: VisibilityState::GuestAuthoritative,
+            foreign_producer: ForeignProducerOverlap::None,
             page_is_volatile: false,
             bytes_equal_last_upload: false,
             operation_writes_buffer: false,
@@ -842,8 +931,9 @@ mod tests {
             validated_mapping_epoch: MappingEpoch::new(3),
             current_mapping_epoch: MappingEpoch::new(3),
             guest_content_epoch: ContentEpoch::new(5),
-            device_content_epoch: ContentEpoch::new(5),
+            device_content_epoch: Some(ContentEpoch::new(5)),
             visibility: VisibilityState::GuestAuthoritative,
+            foreign_producer: ForeignProducerOverlap::None,
             page_is_volatile: false,
             bytes_equal_last_upload: false,
             operation_writes_buffer: false,
@@ -935,8 +1025,9 @@ mod tests {
             validated_mapping_epoch: MappingEpoch::new(3),
             current_mapping_epoch: MappingEpoch::new(3),
             guest_content_epoch: ContentEpoch::new(5),
-            device_content_epoch: ContentEpoch::new(5),
+            device_content_epoch: Some(ContentEpoch::new(5)),
             visibility: VisibilityState::ReadbackInFlight(GpuFenceSeq::new(4)),
+            foreign_producer: ForeignProducerOverlap::None,
             page_is_volatile: true,
             bytes_equal_last_upload: false,
             operation_writes_buffer: false,
@@ -981,6 +1072,14 @@ mod tests {
             ),
             (DecisionReason::AlreadyUnprotected, "already_unprotected"),
             (DecisionReason::MappingEpochChanged, "mapping_epoch_changed"),
+            (
+                DecisionReason::ForeignGpuProducerOverlap,
+                "foreign_gpu_producer_overlap",
+            ),
+            (
+                DecisionReason::DeviceCopyUninitialized,
+                "device_copy_uninitialized",
+            ),
             (DecisionReason::GuestContentNewer, "guest_content_newer"),
             (
                 DecisionReason::GuestContentNewerPreserveLiveProducer,
@@ -1087,11 +1186,12 @@ mod tests {
             validated_mapping_epoch: MappingEpoch::new(1),
             current_mapping_epoch: MappingEpoch::new(1),
             guest_content_epoch: ContentEpoch::new(4),
-            device_content_epoch: ContentEpoch::new(3),
+            device_content_epoch: Some(ContentEpoch::new(3)),
             visibility: ledger
                 .page_snapshot(viberden_types::PageIndex::ZERO)
                 .unwrap()
                 .visibility,
+            foreign_producer: ForeignProducerOverlap::None,
             page_is_volatile: false,
             bytes_equal_last_upload: false,
             operation_writes_buffer: false,
@@ -1105,7 +1205,7 @@ mod tests {
         );
 
         let ranges = ledger
-            .plan_unproduced_upload_ranges(GuestPAddr::ZERO, ByteLen::new(GUEST_PAGE_SIZE))
+            .plan_unproduced_upload_ranges(owner, GuestPAddr::ZERO, ByteLen::new(GUEST_PAGE_SIZE))
             .unwrap();
         assert_eq!(
             ranges,
@@ -1164,8 +1264,9 @@ mod tests {
             validated_mapping_epoch: MappingEpoch::new(1),
             current_mapping_epoch: MappingEpoch::new(1),
             guest_content_epoch: guest_epoch_unchanged,
-            device_content_epoch: device_epoch,
+            device_content_epoch: Some(device_epoch),
             visibility: VisibilityState::GuestAuthoritative,
+            foreign_producer: ForeignProducerOverlap::None,
             page_is_volatile: false,
             bytes_equal_last_upload: false,
             operation_writes_buffer: false,
@@ -1199,6 +1300,211 @@ mod tests {
             BufferDecision {
                 action: BufferAction::UploadFromGuest,
                 reason: DecisionReason::GuestContentNewer,
+            }
+        );
+    }
+
+    #[test]
+    fn evaluate_read_trap_verify_skips_empty_and_landing_uses_max_fence() {
+        let mut stats = VerifyStats::new();
+        assert_eq!(
+            evaluate_read_trap_verify(&[], &[], &mut stats),
+            ReadTrapVerifyOutcome::EmptyRangeSkipped
+        );
+        assert_eq!(stats.compared(), 0);
+        assert_eq!(stats.total_not_compared(), 1);
+        assert_eq!(stats.not_compared(VerifySkipReason::UnsupportedCase), 1);
+
+        assert_eq!(
+            decide_cpu_read(CpuReadDecisionInput {
+                protection_state: PageProtectionState::Landing(GpuFenceSeq::new(10)),
+                producer_fence_seq: Some(GpuFenceSeq::new(5)),
+                producer_work_seq: Some(WorkSeq::new(20)),
+                has_live_resources: true,
+                read_trap_mode: ReadTrapMode::Owner,
+            }),
+            Ok(CpuReadDecision {
+                action: CpuReadAction::WaitAndLandProducer {
+                    fence_seq: GpuFenceSeq::new(10),
+                    work_seq: WorkSeq::new(20),
+                },
+                reason: DecisionReason::ActiveGpuProducer,
+            })
+        );
+        assert_eq!(
+            decide_cpu_read(CpuReadDecisionInput {
+                protection_state: PageProtectionState::Landing(GpuFenceSeq::new(5)),
+                producer_fence_seq: Some(GpuFenceSeq::new(10)),
+                producer_work_seq: Some(WorkSeq::new(21)),
+                has_live_resources: true,
+                read_trap_mode: ReadTrapMode::Owner,
+            }),
+            Ok(CpuReadDecision {
+                action: CpuReadAction::WaitAndLandProducer {
+                    fence_seq: GpuFenceSeq::new(10),
+                    work_seq: WorkSeq::new(21),
+                },
+                reason: DecisionReason::ActiveGpuProducer,
+            })
+        );
+
+        assert_eq!(
+            decide_cpu_write(CpuWriteDecisionInput {
+                protection_state: PageProtectionState::Landing(GpuFenceSeq::new(10)),
+                producer_fence_seq: Some(GpuFenceSeq::new(5)),
+                producer_work_seq: Some(WorkSeq::new(22)),
+                watch_buffers: 0,
+                watch_images: 0,
+            }),
+            Ok(CpuWriteDecision {
+                action: CpuWriteAction::WaitAndLandBeforeWrite {
+                    fence_seq: GpuFenceSeq::new(10),
+                    work_seq: WorkSeq::new(22),
+                },
+                reason: DecisionReason::ProducerNeverQuietLandFirst,
+            })
+        );
+        assert_eq!(
+            decide_cpu_write(CpuWriteDecisionInput {
+                protection_state: PageProtectionState::Landing(GpuFenceSeq::new(5)),
+                producer_fence_seq: Some(GpuFenceSeq::new(10)),
+                producer_work_seq: Some(WorkSeq::new(23)),
+                watch_buffers: 0,
+                watch_images: 0,
+            }),
+            Ok(CpuWriteDecision {
+                action: CpuWriteAction::WaitAndLandBeforeWrite {
+                    fence_seq: GpuFenceSeq::new(10),
+                    work_seq: WorkSeq::new(23),
+                },
+                reason: DecisionReason::ProducerNeverQuietLandFirst,
+            })
+        );
+    }
+
+    #[test]
+    fn decide_buffer_action_prioritizes_foreign_producer_overlap() {
+        let base = BufferCoherenceInput {
+            role: HostRole::Cache,
+            validated_mapping_epoch: MappingEpoch::new(2),
+            current_mapping_epoch: MappingEpoch::new(2),
+            guest_content_epoch: ContentEpoch::ZERO,
+            device_content_epoch: Some(ContentEpoch::ZERO),
+            visibility: VisibilityState::DeviceDirty,
+            foreign_producer: ForeignProducerOverlap::Overlapping,
+            page_is_volatile: true,
+            bytes_equal_last_upload: true,
+            operation_writes_buffer: false,
+        };
+
+        // Stale mapping epoch still takes precedence over foreign producer overlap.
+        assert_eq!(
+            decide_buffer_action(BufferCoherenceInput {
+                current_mapping_epoch: MappingEpoch::new(3),
+                ..base
+            }),
+            BufferDecision {
+                action: BufferAction::RevalidateSpanAndRebind,
+                reason: DecisionReason::MappingEpochChanged,
+            }
+        );
+
+        assert_eq!(
+            decide_buffer_action(BufferCoherenceInput {
+                device_content_epoch: None,
+                ..base
+            }),
+            BufferDecision {
+                action: BufferAction::SyncForeignProducerAndUpload,
+                reason: DecisionReason::ForeignGpuProducerOverlap,
+            }
+        );
+        assert_eq!(
+            decide_buffer_action(BufferCoherenceInput {
+                role: HostRole::Producer,
+                visibility: VisibilityState::GuestAuthoritative,
+                operation_writes_buffer: true,
+                ..base
+            }),
+            BufferDecision {
+                action: BufferAction::SyncForeignProducerAndMarkProducer,
+                reason: DecisionReason::ForeignGpuProducerOverlap,
+            }
+        );
+    }
+
+    #[test]
+    fn decide_buffer_action_uploads_when_device_copy_uninitialized() {
+        let base = BufferCoherenceInput {
+            role: HostRole::Cache,
+            validated_mapping_epoch: MappingEpoch::new(1),
+            current_mapping_epoch: MappingEpoch::new(1),
+            guest_content_epoch: ContentEpoch::ZERO,
+            device_content_epoch: None,
+            visibility: VisibilityState::GuestAuthoritative,
+            foreign_producer: ForeignProducerOverlap::None,
+            page_is_volatile: false,
+            bytes_equal_last_upload: true,
+            operation_writes_buffer: false,
+        };
+
+        assert_eq!(
+            decide_buffer_action(base),
+            BufferDecision {
+                action: BufferAction::UploadFromGuest,
+                reason: DecisionReason::DeviceCopyUninitialized,
+            }
+        );
+        assert_eq!(
+            decide_buffer_action(BufferCoherenceInput {
+                operation_writes_buffer: true,
+                ..base
+            }),
+            BufferDecision {
+                action: BufferAction::UploadAndMarkProducer,
+                reason: DecisionReason::DeviceCopyUninitialized,
+            }
+        );
+        assert_eq!(
+            decide_buffer_action(BufferCoherenceInput {
+                page_is_volatile: true,
+                ..base
+            }),
+            BufferDecision {
+                action: BufferAction::UploadFromGuest,
+                reason: DecisionReason::VolatilePageAlwaysReread,
+            }
+        );
+        assert_eq!(
+            decide_buffer_action(BufferCoherenceInput {
+                visibility: VisibilityState::DeviceDirty,
+                ..base
+            }),
+            BufferDecision {
+                action: BufferAction::UploadUnproducedSubrangesOnly,
+                reason: DecisionReason::DeviceCopyUninitialized,
+            }
+        );
+        assert_eq!(
+            decide_buffer_action(BufferCoherenceInput {
+                visibility: VisibilityState::ReadbackInFlight(GpuFenceSeq::new(3)),
+                operation_writes_buffer: true,
+                ..base
+            }),
+            BufferDecision {
+                action: BufferAction::UploadUnproducedSubrangesAndMarkProducer,
+                reason: DecisionReason::DeviceCopyUninitialized,
+            }
+        );
+        assert_eq!(
+            decide_buffer_action(BufferCoherenceInput {
+                visibility: VisibilityState::HostStaged,
+                page_is_volatile: true,
+                ..base
+            }),
+            BufferDecision {
+                action: BufferAction::UploadUnproducedSubrangesOnly,
+                reason: DecisionReason::VolatilePageAlwaysReread,
             }
         );
     }

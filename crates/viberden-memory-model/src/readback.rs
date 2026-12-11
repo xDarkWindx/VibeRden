@@ -4246,4 +4246,198 @@ mod tests {
             PageProtectionState::Untracked
         );
     }
+
+    fn seed_watched_overwritten_tickets(
+        ledger: &mut PageLedger,
+        id: u32,
+    ) -> (ReadbackTicket, ReadbackTicket) {
+        use crate::page_ledger::ResourceOwner;
+
+        let owner = test_buf_prod(id);
+        let watch = ResourceOwner::Buffer(BufferHandle::from_raw_parts(id, 1).unwrap());
+        let r0 = [ReadbackRange {
+            paddr: GuestPAddr::ZERO,
+            len: ByteLen::new(PAGE),
+            staging_offset: ByteLen::ZERO,
+        }];
+        let _ = ledger
+            .watch_write(watch, GuestPAddr::ZERO, ByteLen::new(PAGE))
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::ZERO,
+                ByteLen::new(PAGE),
+                WorkSeq::new(5),
+                GpuFenceSeq::new(10),
+            )
+            .unwrap();
+        let (t1, _) = issue_readback_ticket(
+            ledger,
+            owner,
+            &r0,
+            WorkSeq::new(5),
+            GpuFenceSeq::new(10),
+            ContentEpoch::ZERO,
+        )
+        .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::ZERO,
+                ByteLen::new(PAGE),
+                WorkSeq::new(7),
+                GpuFenceSeq::new(12),
+            )
+            .unwrap();
+        let (t2, _) = issue_readback_ticket(
+            ledger,
+            owner,
+            &r0,
+            WorkSeq::new(7),
+            GpuFenceSeq::new(12),
+            ContentEpoch::ZERO,
+        )
+        .unwrap();
+        (t1, t2)
+    }
+
+    #[test]
+    fn stale_out_of_order_ticket_landing_preserves_quiet_page() {
+        use viberden_types::FrameId;
+
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(4, host_4k, PageRewatchConfig::Always).unwrap();
+        let (t1, t2) = seed_watched_overwritten_tickets(&mut ledger, 901);
+
+        let mut ram = vec![0_u8; usize::try_from(PAGE).unwrap()];
+        let stg_new = vec![0xBB_u8; usize::try_from(PAGE).unwrap()];
+        let stg_old = vec![0xAA_u8; usize::try_from(PAGE).unwrap()];
+        let _ = complete_readback_landing(
+            &t2,
+            GpuFenceSeq::new(12),
+            &[],
+            &stg_new,
+            &mut ram,
+            &mut ledger,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Armed
+        );
+        let _ = ledger
+            .record_guest_ram_write(
+                GuestPAddr::ZERO,
+                ByteLen::new(16),
+                EmulatorWriteKind::CpuTrapWrite,
+                Some(FrameId::new(1)),
+            )
+            .unwrap();
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Quiet
+        );
+        let skips_before = ledger.counters().noop_protection_skips;
+        let stale = complete_readback_landing(
+            &t1,
+            GpuFenceSeq::new(12),
+            &[],
+            &stg_old,
+            &mut ram,
+            &mut ledger,
+            None,
+        )
+        .unwrap();
+        assert_eq!(stale.plan.landed_bytes, ByteLen::ZERO);
+        assert_eq!(stale.plan.skipped_inactive_owner_bytes, ByteLen::new(PAGE));
+        assert!(stale.protection_batch.is_empty());
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Quiet
+        );
+        assert_eq!(
+            ledger.host_page_access(HostPageIndex::ZERO),
+            HostPageAccess::ReadWrite
+        );
+        assert_eq!(ledger.counters().noop_protection_skips, skips_before);
+        assert_eq!(ram[0], 0xBB);
+    }
+
+    #[test]
+    fn stale_out_of_order_ticket_landing_preserves_volatile_page() {
+        use viberden_types::FrameId;
+
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let learned = PageRewatchConfig::learned(2, 4).unwrap();
+        let mut ledger = PageLedger::new(4, host_4k, learned).unwrap();
+        let (t1, t2) = seed_watched_overwritten_tickets(&mut ledger, 902);
+        let mut ram = vec![0_u8; usize::try_from(PAGE).unwrap()];
+        let stg_new = vec![0xBB_u8; usize::try_from(PAGE).unwrap()];
+        let stg_old = vec![0xAA_u8; usize::try_from(PAGE).unwrap()];
+        let _ = complete_readback_landing(
+            &t2,
+            GpuFenceSeq::new(12),
+            &[],
+            &stg_new,
+            &mut ram,
+            &mut ledger,
+            None,
+        )
+        .unwrap();
+        let _ = ledger
+            .record_guest_ram_write(
+                GuestPAddr::ZERO,
+                ByteLen::new(16),
+                EmulatorWriteKind::CpuTrapWrite,
+                Some(FrameId::new(1)),
+            )
+            .unwrap();
+        let _ = ledger
+            .rearm_write_watch(GuestPAddr::ZERO, ByteLen::new(PAGE))
+            .unwrap();
+        let _ = ledger
+            .record_guest_ram_write(
+                GuestPAddr::ZERO,
+                ByteLen::new(16),
+                EmulatorWriteKind::CpuTrapWrite,
+                Some(FrameId::new(2)),
+            )
+            .unwrap();
+        let snap_before = ledger.page_snapshot(PageIndex::ZERO).unwrap();
+        assert_eq!(snap_before.protection_state, PageProtectionState::Volatile);
+        assert!(snap_before.requires_reread());
+        assert_eq!(ledger.counters().volatile_promotions, 1);
+        assert_eq!(ledger.counters().volatile_demotions, 0);
+
+        let stale = complete_readback_landing(
+            &t1,
+            GpuFenceSeq::new(12),
+            &[],
+            &stg_old,
+            &mut ram,
+            &mut ledger,
+            None,
+        )
+        .unwrap();
+        assert!(stale.protection_batch.is_empty());
+        let snap_after = ledger.page_snapshot(PageIndex::ZERO).unwrap();
+        assert_eq!(snap_after.protection_state, PageProtectionState::Volatile);
+        assert!(snap_after.requires_reread());
+        assert_eq!(
+            ledger.host_page_access(HostPageIndex::ZERO),
+            HostPageAccess::ReadWrite
+        );
+        assert_eq!(ledger.counters().volatile_demotions, 0);
+    }
 }

@@ -1720,8 +1720,9 @@ impl PageLedger {
         Ok(out)
     }
 
-    /// Returns merged `[start, end)` intervals inside `[paddr, paddr + len)` where `owner` still
-    /// holds a live GPU producer extent matching `token`'s exact `(arm_gen, work_seq, fence_seq)`.
+    /// Returns merged `[start, end)` intervals inside `[paddr, paddr + len)` clipped to
+    /// `token.page` where `owner` still holds a live GPU producer extent matching `token`'s exact
+    /// `(owner, arm_gen, work_seq, fence_seq)`.
     pub fn owner_exact_extent_intervals(
         &self,
         owner: ProducerOwner,
@@ -1730,8 +1731,10 @@ impl PageLedger {
         token: ProducerArmToken,
     ) -> Result<Vec<(u64, u64)>, PageLedgerError> {
         let _ = self.validate_byte_range(paddr, len)?;
-        let range_start = paddr.get();
-        let range_end = range_start.saturating_add(len.get());
+        self.validate_page(token.page)?;
+        let (page_start, page_end) = page_byte_bounds(token.page);
+        let clip_start = paddr.get().max(page_start);
+        let clip_end = paddr.get().saturating_add(len.get()).min(page_end);
         let Some(extents) = self.producer_extents.get(&owner) else {
             return Ok(Vec::new());
         };
@@ -1739,8 +1742,8 @@ impl PageLedger {
         for ext in extents {
             if extent_matches_token(ext, token) {
                 intervals.push((
-                    ext.paddr.get().max(range_start),
-                    ext.end_paddr().min(range_end),
+                    ext.paddr.get().max(clip_start),
+                    ext.end_paddr().min(clip_end),
                 ));
             }
         }
@@ -1767,6 +1770,9 @@ impl PageLedger {
         let mut merged_by_token: Vec<(ProducerArmToken, Vec<(u64, u64)>)> =
             Vec::with_capacity(token_slices.len());
         for (token, slices) in token_slices {
+            if token.page != page {
+                continue;
+            }
             let mut clipped = Vec::with_capacity(slices.len());
             for &(s, e) in slices {
                 clipped.push((s.max(page_start), e.min(page_end)));
@@ -1802,7 +1808,7 @@ impl PageLedger {
     }
 
     /// Disarms every captured `(token, slices)` of `owner` atomically and recomputes host page
-    /// protection once across all affected pages (`§7.2`–`§7.3`).
+    /// protection once across all pages whose producer/landing state actually changed (`§7.2`–`§7.3`).
     pub(crate) fn disarm_ticket_tokens_batch(
         &mut self,
         owner: ProducerOwner,
@@ -1813,12 +1819,13 @@ impl PageLedger {
             self.validate_page(token.page)?;
         }
 
-        let mut affected_pages = BTreeSet::new();
+        let mut candidate_pages = BTreeSet::new();
+        let mut disarmed_pages = BTreeSet::new();
         let mut disarmed_tokens = 0usize;
         let mut superseded_tokens = 0usize;
 
         for (token, slices) in token_slices {
-            let _ = affected_pages.insert(token.page);
+            let _ = candidate_pages.insert(token.page);
             let mut has_intersecting = false;
             let mut has_matching = false;
             if let Some(extents) = self.producer_extents.get(&owner) {
@@ -1849,6 +1856,7 @@ impl PageLedger {
                     });
                 }
             }
+            let _ = disarmed_pages.insert(token.page);
             disarmed_tokens = disarmed_tokens.saturating_add(1);
         }
 
@@ -1856,23 +1864,27 @@ impl PageLedger {
             let _ = self.producer_extents.remove(&owner);
         }
 
-        for &page in &affected_pages {
+        let mut synced_pages = Vec::new();
+        for page in candidate_pages {
+            let page_disarmed = disarmed_pages.contains(&page);
             let (page_start, page_end) = page_byte_bounds(page);
             let owner_still_on_page = self
                 .producer_extents
                 .get(&owner)
                 .is_some_and(|exts| extent_slice_intersects_range(exts, page_start, page_end));
-            if owner_still_on_page {
-                let _ = self.clear_page_landing_for_owner(page, owner, Some(ticket_fence_seq));
+            let landing_cleared = if owner_still_on_page {
+                self.clear_page_landing_for_owner(page, owner, Some(ticket_fence_seq))
             } else {
                 self.remove_owner_from_page_index(page, owner);
-                let _ = self.clear_page_landing_for_owner(page, owner, None);
+                self.clear_page_landing_for_owner(page, owner, None)
+            };
+            if page_disarmed || landing_cleared {
+                self.sync_page_producer_state(page);
+                synced_pages.push(page);
             }
-            self.sync_page_producer_state(page);
         }
 
-        let pages: Vec<PageIndex> = affected_pages.into_iter().collect();
-        let protection_batch = self.recompute_host_pages_slice(&pages);
+        let protection_batch = self.recompute_host_pages_slice(&synced_pages);
         Ok((disarmed_tokens, superseded_tokens, protection_batch))
     }
 
@@ -2442,10 +2454,11 @@ fn extent_slice_intersects_range(extents: &[ProducerExtent], start: u64, end: u6
         .any(|ext| ext.paddr.get() < end && ext.end_paddr() > start)
 }
 
-const fn extent_matches_token(ext: &ProducerExtent, token: ProducerArmToken) -> bool {
-    ext.arm_gen == token.arm_gen
-        && ext.work_seq.get() == token.work_seq.get()
-        && ext.fence_seq.get() == token.fence_seq.get()
+fn extent_matches_token(ext: &ProducerExtent, token: ProducerArmToken) -> bool {
+    ext.owner == token.owner
+        && ext.arm_gen == token.arm_gen
+        && ext.work_seq == token.work_seq
+        && ext.fence_seq == token.fence_seq
 }
 
 fn intervals_intersect_range(intervals: &[(u64, u64)], start: u64, end: u64) -> bool {
@@ -6191,6 +6204,163 @@ mod tests {
         assert_eq!(
             ledger.host_page_access(HostPageIndex::ZERO),
             HostPageAccess::ReadWrite
+        );
+    }
+
+    #[test]
+    fn public_token_helpers_enforce_owner_and_page_bounds() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(4, host_4k, PageRewatchConfig::Always).unwrap();
+        let owner_a = test_buf_prod(143);
+        let owner_b = test_buf_prod(144);
+        let (toks_a, _) = ledger
+            .mark_gpu_producer(
+                owner_a,
+                GuestPAddr::ZERO,
+                ByteLen::new(PAGE.saturating_mul(2)),
+                WorkSeq::new(5),
+                GpuFenceSeq::new(10),
+            )
+            .unwrap();
+        let tok_p0 = toks_a[0];
+        let mut wrong_owner = tok_p0;
+        wrong_owner.owner = owner_b;
+        let mut oob_page = tok_p0;
+        oob_page.page = PageIndex::new(4);
+
+        // Wrong owner fails closed in both helpers.
+        assert_eq!(
+            ledger
+                .owner_exact_extent_intervals(
+                    owner_a,
+                    GuestPAddr::ZERO,
+                    ByteLen::new(PAGE),
+                    wrong_owner
+                )
+                .unwrap(),
+            Vec::<(u64, u64)>::new()
+        );
+        assert_eq!(
+            ledger
+                .page_producer_disposition_after_tokens(
+                    PageIndex::ZERO,
+                    owner_a,
+                    &[(wrong_owner, vec![(0, PAGE)])],
+                )
+                .unwrap(),
+            (false, true)
+        );
+
+        // Page-0 token cannot match Page-1 slice of the same 2-page extent.
+        assert_eq!(
+            ledger
+                .owner_exact_extent_intervals(
+                    owner_a,
+                    GuestPAddr::new(PAGE),
+                    ByteLen::new(PAGE),
+                    tok_p0
+                )
+                .unwrap(),
+            Vec::<(u64, u64)>::new()
+        );
+        assert_eq!(
+            ledger
+                .page_producer_disposition_after_tokens(
+                    PageIndex::new(1),
+                    owner_a,
+                    &[(tok_p0, vec![(PAGE, PAGE.saturating_mul(2))])],
+                )
+                .unwrap(),
+            (false, true)
+        );
+        assert_eq!(
+            ledger
+                .owner_exact_extent_intervals(
+                    owner_a,
+                    GuestPAddr::ZERO,
+                    ByteLen::new(PAGE),
+                    oob_page
+                )
+                .unwrap_err(),
+            PageLedgerError::PageOutOfBounds {
+                page: PageIndex::new(4),
+                total_pages: 4,
+            }
+        );
+    }
+
+    #[test]
+    fn batch_disarm_skips_untouched_pages_and_clears_superseded_landing() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(2048, host_4k, PageRewatchConfig::Always).unwrap();
+        let owner = test_buf_prod(145);
+        let untouched_page = PageIndex::new(1500);
+        let synthetic_tok = super::ProducerArmToken {
+            page: untouched_page,
+            owner,
+            work_seq: WorkSeq::new(1),
+            fence_seq: GpuFenceSeq::new(1),
+            arm_gen: 1,
+        };
+        let chunks_before = ledger.allocated_chunks();
+        let (d0, s0, b0) = ledger
+            .disarm_ticket_tokens_batch(
+                owner,
+                &[(
+                    synthetic_tok,
+                    vec![(
+                        untouched_page.get().saturating_mul(PAGE),
+                        untouched_page.get().saturating_mul(PAGE).saturating_add(64),
+                    )],
+                )],
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+        assert_eq!((d0, s0), (0, 0));
+        assert!(b0.is_empty());
+        assert_eq!(ledger.allocated_chunks(), chunks_before);
+        assert_eq!(ledger.counters().noop_protection_skips, 0);
+
+        // Superseded token with an active Landing on page 0 must still clear Landing -> Producer.
+        let (tok1, _) = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::ZERO,
+                ByteLen::new(64),
+                WorkSeq::new(5),
+                GpuFenceSeq::new(10),
+            )
+            .unwrap();
+        let _ = ledger
+            .begin_landing(owner, &[PageIndex::ZERO], GpuFenceSeq::new(10))
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::ZERO,
+                ByteLen::new(64),
+                WorkSeq::new(7),
+                GpuFenceSeq::new(20),
+            )
+            .unwrap();
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Landing(GpuFenceSeq::new(10))
+        );
+        let (d1, s1, _b1) = ledger
+            .disarm_ticket_tokens_batch(owner, &[(tok1[0], vec![(0, 64)])], GpuFenceSeq::new(10))
+            .unwrap();
+        assert_eq!((d1, s1), (0, 1));
+        assert!(!ledger.has_landing_entry_for_test(PageIndex::ZERO));
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Producer
         );
     }
 }

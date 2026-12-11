@@ -706,6 +706,7 @@ impl Session {
             &self.health,
             &self.verify_stats,
             &self.intrusive_tools,
+            &self.lifecycle,
         );
         let benchmark_valid = reasons.is_empty();
 
@@ -779,13 +780,15 @@ impl Session {
             &self.health,
             &self.verify_stats,
             &self.intrusive_tools,
+            &self.lifecycle,
         );
         format!(
-            "{} id={} presented_frames={} shutdown_ns={} svc_breaks={} verify_mismatches={} oom_alloc_failures={} gpu_device_errors={} unmapped_faults={} benchmark_valid={}",
+            "{} id={} presented_frames={} shutdown_ns={} remaining_armed={} svc_breaks={} verify_mismatches={} oom_alloc_failures={} gpu_device_errors={} unmapped_faults={} benchmark_valid={}",
             self.lifecycle.format_summary(),
             self.id,
             self.presented_frames,
             timings.total_ns(),
+            timings.remaining_armed_total,
             self.health.svc_breaks(),
             self.verify_stats.mismatches(),
             self.health.oom_alloc_failures(),
@@ -1716,6 +1719,70 @@ mod tests {
             PhaseReport::default,
             PhaseReport::default,
             PhaseReport::default,
+        );
+    }
+
+    #[test]
+    fn unclean_shutdown_marks_exit_unclean_and_invalidates_benchmark() {
+        let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let host_fs = Arc::new(MemoryHostFs::new());
+        let mut session = rt
+            .open_session(SessionConfig {
+                title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+                title_name: String::from("DrainFail"),
+                platform: Platform::Switch2,
+                title_profile: vec![],
+                has_user_profile: false,
+                intrusive_tools: IntrusiveTools::none(),
+                storage_roots: SessionStorageRoots::default_virtual(),
+                host_fs: Arc::clone(&host_fs) as Arc<dyn crate::source::HostFs>,
+            })
+            .unwrap();
+        assert!(session.lifecycle().begin());
+        let snap_before = session.publish_telemetry(FrameTelemetryInput::default());
+        assert!(snap_before.benchmark_valid);
+
+        let timings = session
+            .lifecycle()
+            .shutdown_with_clock(
+                false,
+                || 10,
+                PhaseReport::default,
+                PhaseReport::default,
+                || PhaseReport { remaining_armed: 1 },
+            )
+            .unwrap();
+        assert_eq!(timings.remaining_armed_total, 1);
+        assert!(!timings.is_clean());
+        assert_eq!(
+            session.lifecycle().exit_marker(),
+            SessionExitMarker::Unclean
+        );
+        assert_eq!(session.lifecycle().total_violations(), 1);
+
+        let end_line = session.format_shutdown_log_line(&timings);
+        assert!(end_line.contains("exit=unclean"), "got: {end_line}");
+        assert!(end_line.contains("violations=1"), "got: {end_line}");
+        assert!(end_line.contains("remaining_armed=1"), "got: {end_line}");
+        assert!(
+            end_line.contains("benchmark_valid=false"),
+            "got: {end_line}"
+        );
+
+        let snap_after = session.publish_telemetry(FrameTelemetryInput::default());
+        assert_eq!(snap_after.exit_marker, SessionExitMarker::Unclean);
+        assert!(!snap_after.benchmark_valid);
+        assert!(
+            snap_after
+                .benchmark_invalidation_reasons
+                .iter()
+                .any(|r| r == "lifecycle:violations=1")
+        );
+        assert!(
+            snap_after
+                .benchmark_invalidation_reasons
+                .iter()
+                .any(|r| r == "lifecycle:exit=unclean")
         );
     }
 }

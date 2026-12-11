@@ -251,6 +251,7 @@ pub fn benchmark_invalidation_reasons(
     health: &GuestHealth,
     verify_stats: &VerifyStats,
     tools: &IntrusiveTools,
+    lifecycle: &crate::lifecycle::SessionLifecycle,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
     if !build.is_benchmark_clean() {
@@ -280,6 +281,13 @@ pub fn benchmark_invalidation_reasons(
             verify_stats.mismatches()
         ));
     }
+    let violations = lifecycle.total_violations();
+    if violations > 0 {
+        reasons.push(format!("lifecycle:violations={violations}"));
+    }
+    if lifecycle.exit_marker() == SessionExitMarker::Unclean {
+        reasons.push(String::from("lifecycle:exit=unclean"));
+    }
     if tools.trace_recording() {
         reasons.push(String::from("tool:trace_record"));
     }
@@ -300,8 +308,10 @@ pub fn is_benchmark_valid(
     health: &GuestHealth,
     verify_stats: &VerifyStats,
     tools: &IntrusiveTools,
+    lifecycle: &crate::lifecycle::SessionLifecycle,
 ) -> bool {
-    benchmark_invalidation_reasons(build, policies, health, verify_stats, tools).is_empty()
+    benchmark_invalidation_reasons(build, policies, health, verify_stats, tools, lifecycle)
+        .is_empty()
 }
 
 /// Immutable cross-thread telemetry snapshot published under [`PublishSeq`] (§5.2, §8.6.3, §10.2).
@@ -441,6 +451,7 @@ mod tests {
         let clean_health = GuestHealth::default();
         let clean_verify = VerifyStats::new();
         let no_tools = IntrusiveTools::none();
+        let clean_lifecycle = crate::lifecycle::SessionLifecycle::new();
 
         assert!(!no_tools.any_benchmark_invalidating());
         assert_eq!(no_tools.active_labels(), Vec::<&str>::new());
@@ -449,7 +460,8 @@ mod tests {
             &exact_policies,
             &clean_health,
             &clean_verify,
-            &no_tools
+            &no_tools,
+            &clean_lifecycle,
         ));
 
         let mem_inspect = IntrusiveTools::none()
@@ -463,7 +475,8 @@ mod tests {
             &exact_policies,
             &clean_health,
             &clean_verify,
-            &mem_inspect
+            &mem_inspect,
+            &clean_lifecycle,
         ));
 
         for tool in [
@@ -481,10 +494,14 @@ mod tests {
                 &exact_policies,
                 &clean_health,
                 &clean_verify,
-                &tool
+                &tool,
+                &clean_lifecycle,
             ));
         }
+    }
 
+    #[test]
+    fn benchmark_invalidation_reasons_lists_every_active_factor() {
         let bad_policies =
             PolicySet::resolve(&[], Some("frame_gen=optical_flow,telemetry_level=zone")).effective;
         let mut bad_health = GuestHealth::default();
@@ -494,6 +511,14 @@ mod tests {
         (0..3).for_each(|_| bad_health.record_gpu_device_error());
         let mut bad_verify = VerifyStats::new();
         (0..4).for_each(|_| bad_verify.record_mismatch());
+        let unclean_lifecycle = crate::lifecycle::SessionLifecycle::new();
+        let _ = unclean_lifecycle.shutdown_with_clock(
+            false,
+            || 0,
+            crate::lifecycle::PhaseReport::default,
+            crate::lifecycle::PhaseReport::default,
+            || crate::lifecycle::PhaseReport { remaining_armed: 1 },
+        );
         let all_tools = IntrusiveTools::none()
             .with_trace_recording()
             .with_frame_dump()
@@ -515,6 +540,7 @@ mod tests {
             &bad_health,
             &bad_verify,
             &all_tools,
+            &unclean_lifecycle,
         );
         assert_eq!(
             reasons,
@@ -526,6 +552,8 @@ mod tests {
                 String::from("health:oom_alloc_failures=2"),
                 String::from("health:gpu_device_errors=3"),
                 String::from("health:verify_mismatches=4"),
+                String::from("lifecycle:violations=1"),
+                String::from("lifecycle:exit=unclean"),
                 String::from("tool:trace_record"),
                 String::from("tool:frame_dump"),
                 String::from("tool:validation_layers"),
@@ -536,7 +564,8 @@ mod tests {
             &bad_policies,
             &bad_health,
             &bad_verify,
-            &all_tools
+            &all_tools,
+            &unclean_lifecycle,
         ));
     }
 }

@@ -106,16 +106,18 @@ impl fmt::Display for SessionState {
     }
 }
 
-/// End-of-session marker distinguishing clean exit, requested quit, and crash (`docs/architecture.md` §10.2).
+/// End-of-session marker distinguishing clean exit, requested quit, unclean drain, and crash (`docs/architecture.md` §10.2).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SessionExitMarker {
     /// Session has not completed orderly shutdown (still running or terminated abnormally).
     Absent = 0,
-    /// Session shut down cleanly at normal guest/replay completion.
+    /// Session shut down cleanly at normal guest/replay completion with zero armed resources left.
     Clean = 1,
-    /// Session shut down in response to an explicit user/CLI/automation quit request.
+    /// Session shut down cleanly in response to an explicit user/CLI/automation quit request.
     QuitRequested = 2,
+    /// Session finished shutdown phases but at least one phase left armed resources behind.
+    Unclean = 3,
 }
 
 impl SessionExitMarker {
@@ -126,6 +128,7 @@ impl SessionExitMarker {
             0 => Some(Self::Absent),
             1 => Some(Self::Clean),
             2 => Some(Self::QuitRequested),
+            3 => Some(Self::Unclean),
             _ => None,
         }
     }
@@ -137,6 +140,7 @@ impl SessionExitMarker {
             Self::Absent => "absent",
             Self::Clean => "clean",
             Self::QuitRequested => "quit_requested",
+            Self::Unclean => "unclean",
         }
     }
 }
@@ -259,7 +263,7 @@ pub struct PhaseReport {
     pub remaining_armed: u64,
 }
 
-/// Measured wall-clock durations (in nanoseconds) of the three ordered shutdown phases.
+/// Measured wall-clock durations (in nanoseconds) and drain cleanliness of the three ordered shutdown phases.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ShutdownPhaseTimings {
     /// Duration of `StoppingProducers` in nanoseconds.
@@ -268,6 +272,8 @@ pub struct ShutdownPhaseTimings {
     pub gpu_ns: u64,
     /// Duration of `DrainingBackend` in nanoseconds.
     pub backend_ns: u64,
+    /// Total resources still reported armed across all three shutdown phases (0 is clean).
+    pub remaining_armed_total: u64,
 }
 
 impl ShutdownPhaseTimings {
@@ -277,6 +283,12 @@ impl ShutdownPhaseTimings {
         self.producers_ns
             .saturating_add(self.gpu_ns)
             .saturating_add(self.backend_ns)
+    }
+
+    /// Returns `true` iff every shutdown phase drained with zero remaining armed resources.
+    #[must_use]
+    pub const fn is_clean(self) -> bool {
+        self.remaining_armed_total == 0
     }
 }
 
@@ -506,7 +518,13 @@ impl SessionLifecycle {
             self.record_violation(SessionViolation::ResourceStillArmed);
         }
 
-        let marker = if quit_requested {
+        let remaining_armed_total = producers_report
+            .remaining_armed
+            .saturating_add(gpu_report.remaining_armed)
+            .saturating_add(backend_report.remaining_armed);
+        let marker = if remaining_armed_total > 0 {
+            SessionExitMarker::Unclean
+        } else if quit_requested {
             SessionExitMarker::QuitRequested
         } else {
             SessionExitMarker::Clean
@@ -520,6 +538,7 @@ impl SessionLifecycle {
             producers_ns: t1.saturating_sub(t0),
             gpu_ns: t3.saturating_sub(t2),
             backend_ns: t5.saturating_sub(t4),
+            remaining_armed_total,
         })
     }
 
@@ -655,11 +674,12 @@ mod tests {
             (0_u8, SessionExitMarker::Absent, "absent"),
             (1, SessionExitMarker::Clean, "clean"),
             (2, SessionExitMarker::QuitRequested, "quit_requested"),
+            (3, SessionExitMarker::Unclean, "unclean"),
         ] {
             assert_eq!(SessionExitMarker::from_u8(raw), Some(expected));
             assert_eq!(expected.to_string(), name);
         }
-        assert_eq!(SessionExitMarker::from_u8(3), None);
+        assert_eq!(SessionExitMarker::from_u8(4), None);
 
         assert_eq!(SessionDiscard::ALL.len(), 9);
         assert_eq!(SessionDiscard::Syncpoints.to_string(), "syncpoints");
@@ -774,11 +794,13 @@ mod tests {
                 producers_ns: 10,
                 gpu_ns: 25,
                 backend_ns: 40,
+                remaining_armed_total: 6,
             }
         );
         assert_eq!(timings.total_ns(), 75);
+        assert!(!timings.is_clean());
         assert_eq!(lc.state(), SessionState::Stopped);
-        assert_eq!(lc.exit_marker(), SessionExitMarker::Clean);
+        assert_eq!(lc.exit_marker(), SessionExitMarker::Unclean);
         assert_eq!(lc.violation_count(SessionViolation::InvalidTransition), 2);
         assert_eq!(lc.violation_count(SessionViolation::ResourceStillArmed), 3);
 
@@ -796,7 +818,7 @@ mod tests {
             None
         );
         assert_eq!(lc.repeated_shutdowns(), 1);
-        assert_eq!(lc.exit_marker(), SessionExitMarker::Clean);
+        assert_eq!(lc.exit_marker(), SessionExitMarker::Unclean);
 
         // Submission after Stopped records PostStopSubmission + RejectedSubmissions.
         assert!(!lc.accept_producer_submission());
@@ -811,7 +833,7 @@ mod tests {
         assert_eq!(lc.total_discards(), 5 + 9 * 2);
         assert_eq!(
             lc.format_summary(),
-            "[Session] state=Stopped exit=clean discards=23 violations=7 repeated_shutdowns=1"
+            "[Session] state=Stopped exit=unclean discards=23 violations=7 repeated_shutdowns=1"
         );
     }
 
@@ -828,6 +850,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(timings.total_ns(), 0);
+        assert_eq!(timings.remaining_armed_total, 0);
+        assert!(timings.is_clean());
         assert_eq!(lc.state(), SessionState::Stopped);
         assert_eq!(lc.exit_marker(), SessionExitMarker::QuitRequested);
         assert_eq!(lc.repeated_shutdowns(), 0);

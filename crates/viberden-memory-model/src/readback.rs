@@ -469,11 +469,17 @@ pub fn apply_landing_to_buffer(
     Ok(ByteLen::new(copied_total))
 }
 
-/// Plans and applies readback metadata updates against `ledger`, validating ticket tokens
-/// atomically before bumping `ContentEpoch`/`landed_work_seq` and disarming matching sub-ranges.
+/// Plans, validates, copies `staging -> guest_ram`, and commits readback metadata updates against
+/// `ledger` atomically.
+///
+/// Pre-validates ticket tokens, `ContentEpoch` headroom, and every staging/RAM slice bound before
+/// modifying `guest_ram` or `ledger`. If copying fails (e.g., truncated staging or short guest
+/// RAM), both `guest_ram` and `ledger` remain untouched so the caller can retry safely.
 pub fn complete_readback_landing(
     ticket: &ReadbackTicket,
     cpu_writes: &[CpuSubrangeWrite],
+    staging: &[u8],
+    guest_ram: &mut [u8],
     ledger: &mut PageLedger,
     frame_id: Option<FrameId>,
 ) -> Result<ReadbackLandingResult, ReadbackError> {
@@ -489,6 +495,10 @@ pub fn complete_readback_landing(
     {
         return Err(ReadbackError::Ledger(PageLedgerError::EpochExhausted));
     }
+
+    // Validate every slice bound and perform the copy BEFORE mutating the ledger so any copy
+    // failure leaves producer state armed for a clean retry.
+    let _ = apply_landing_to_buffer(&plan, staging, guest_ram)?;
 
     let mut protection_batch = ProtectionBatch::default();
     let mut affected_buffers = false;
@@ -1058,7 +1068,21 @@ mod tests {
             }],
         };
 
-        let result = complete_readback_landing(&ticket, &[], &mut ledger, None).unwrap();
+        let staging = vec![0x22_u8; usize::try_from(2 * PAGE).unwrap()];
+        let mut guest_ram = vec![0x00_u8; usize::try_from(2 * PAGE).unwrap()];
+        let result =
+            complete_readback_landing(&ticket, &[], &staging, &mut guest_ram, &mut ledger, None)
+                .unwrap();
+        assert!(
+            guest_ram[..usize::try_from(PAGE).unwrap()]
+                .iter()
+                .all(|&b| b == 0x22)
+        );
+        assert!(
+            guest_ram[usize::try_from(PAGE).unwrap()..]
+                .iter()
+                .all(|&b| b == 0x00)
+        );
         assert_eq!(result.plan.landed_bytes, ByteLen::new(PAGE));
         assert_eq!(
             result.plan.skipped_newer_gpu_write_bytes,
@@ -1146,7 +1170,10 @@ mod tests {
             epoch: ContentEpoch::new(2),
         }];
 
-        let res = complete_readback_landing(&ticket, &cpu_writes, &mut ledger, None).unwrap();
+        let mut guest_ram = vec![0x00_u8; usize::try_from(2 * PAGE).unwrap()];
+        let res =
+            complete_readback_landing(&ticket, &cpu_writes, &[], &mut guest_ram, &mut ledger, None)
+                .unwrap();
         assert_eq!(res.plan.landed_bytes, ByteLen::ZERO);
         assert_eq!(res.plan.skipped_cpu_overwritten_bytes, ByteLen::new(PAGE));
         assert_eq!(res.plan.skipped_newer_gpu_write_bytes, ByteLen::new(PAGE));
@@ -1347,8 +1374,10 @@ mod tests {
             }],
         };
 
+        let mut guest_ram = vec![0x00_u8; usize::try_from(PAGE).unwrap()];
         assert_eq!(
-            complete_readback_landing(&bad_ticket, &[], &mut ledger, None).unwrap_err(),
+            complete_readback_landing(&bad_ticket, &[], &[], &mut guest_ram, &mut ledger, None)
+                .unwrap_err(),
             ReadbackError::DomainMismatch {
                 expected: ProducerDomain::BufferProducer,
                 actual: ProducerDomain::ImageProducer,
@@ -1631,13 +1660,20 @@ mod tests {
         let mut guest_ram = vec![0x00_u8; 2 * page_len];
         guest_ram[(page_len + 0x100)..(page_len + 0x180)].fill(0xEE);
 
-        let result = complete_readback_landing(&ticket, &newer_writes, &mut ledger, None).unwrap();
+        let result = complete_readback_landing(
+            &ticket,
+            &newer_writes,
+            &staging,
+            &mut guest_ram,
+            &mut ledger,
+            None,
+        )
+        .unwrap();
         assert_eq!(result.plan.landed_bytes, ByteLen::new(2 * PAGE - 0x80));
         assert_eq!(
             result.plan.skipped_cpu_overwritten_bytes,
             ByteLen::new(0x80)
         );
-        let _ = apply_landing_to_buffer(&result.plan, &staging, &mut guest_ram).unwrap();
         assert!(guest_ram[..page_len].iter().all(|&b| b == 0x11));
         assert!(
             guest_ram[page_len..(page_len + 0x100)]
@@ -1653,9 +1689,8 @@ mod tests {
     }
 
     #[test]
-    fn landing_result_aggregates_watch_hits_and_content_epoch() {
+    fn landing_result_reports_no_watch_hits_on_empty_landing() {
         let host_4k = HostPageSize::new(4096).unwrap();
-
         let mut empty_ledger = PageLedger::new(2, host_4k, PageRewatchConfig::Always).unwrap();
         let (empty_tokens, _) = empty_ledger
             .mark_gpu_producer(
@@ -1683,13 +1718,24 @@ mod tests {
             len: ByteLen::new(PAGE),
             epoch: ContentEpoch::new(1),
         }];
-        let empty_res =
-            complete_readback_landing(&empty_ticket, &full_cpu_overwrite, &mut empty_ledger, None)
-                .unwrap();
+        let mut empty_ram = vec![0x00_u8; usize::try_from(PAGE).unwrap()];
+        let empty_res = complete_readback_landing(
+            &empty_ticket,
+            &full_cpu_overwrite,
+            &[],
+            &mut empty_ram,
+            &mut empty_ledger,
+            None,
+        )
+        .unwrap();
         assert!(!empty_res.affected_buffers);
         assert!(!empty_res.affected_images);
         assert_eq!(empty_res.latest_content_epoch, None);
+    }
 
+    #[test]
+    fn landing_result_aggregates_watch_hits_and_content_epoch() {
+        let host_4k = HostPageSize::new(4096).unwrap();
         let mut ledger = PageLedger::new(2, host_4k, PageRewatchConfig::Always).unwrap();
         let _ = ledger
             .watch_write(
@@ -1749,7 +1795,11 @@ mod tests {
                 epoch: ContentEpoch::new(2),
             },
         ];
-        let res = complete_readback_landing(&ticket, &holes, &mut ledger, None).unwrap();
+        let staging = vec![0x33_u8; 0xC00];
+        let mut guest_ram = vec![0x00_u8; usize::try_from(2 * PAGE).unwrap()];
+        let res =
+            complete_readback_landing(&ticket, &holes, &staging, &mut guest_ram, &mut ledger, None)
+                .unwrap();
         assert_eq!(res.plan.copies.len(), 4);
         assert!(res.affected_buffers);
         assert!(res.affected_images);
@@ -1872,7 +1922,15 @@ mod tests {
                 staging_offset: ByteLen::ZERO,
             }],
         };
-        let res_a = complete_readback_landing(&ticket_a, &[], &mut ledger, None).unwrap();
+        let res_a = complete_readback_landing(
+            &ticket_a,
+            &[],
+            &staging_a,
+            &mut guest_ram,
+            &mut ledger,
+            None,
+        )
+        .unwrap();
         assert_eq!(res_a.plan.landed_bytes, ByteLen::new(0x100));
         assert_eq!(res_a.plan.skipped_newer_gpu_write_bytes, ByteLen::ZERO);
         assert_eq!(res_a.plan.skipped_superseded_bytes(), ByteLen::ZERO);
@@ -1885,7 +1943,6 @@ mod tests {
                 .protection_state,
             PageProtectionState::Producer
         );
-        let _ = apply_landing_to_buffer(&res_a.plan, &staging_a, &mut guest_ram).unwrap();
 
         let ticket_b = ReadbackTicket {
             owner: buf_b,
@@ -1899,7 +1956,15 @@ mod tests {
                 staging_offset: ByteLen::ZERO,
             }],
         };
-        let res_b = complete_readback_landing(&ticket_b, &[], &mut ledger, None).unwrap();
+        let res_b = complete_readback_landing(
+            &ticket_b,
+            &[],
+            &staging_b,
+            &mut guest_ram,
+            &mut ledger,
+            None,
+        )
+        .unwrap();
         assert_eq!(res_b.plan.landed_bytes, ByteLen::new(0x100));
         assert_eq!(res_b.plan.pages_to_disarm, vec![PageIndex::ZERO]);
         assert_eq!(
@@ -1913,7 +1978,6 @@ mod tests {
             ledger.host_page_access(HostPageIndex::ZERO),
             HostPageAccess::ReadWrite
         );
-        let _ = apply_landing_to_buffer(&res_b.plan, &staging_b, &mut guest_ram).unwrap();
 
         assert!(guest_ram[..0x100].iter().all(|&b| b == 0xAA));
         assert!(guest_ram[0x100..0x800].iter().all(|&b| b == 0x00));
@@ -1965,9 +2029,10 @@ mod tests {
                 staging_offset: ByteLen::ZERO,
             }],
         };
-        let res2 = complete_readback_landing(&r2, &[], &mut ledger, None).unwrap();
+        let res2 =
+            complete_readback_landing(&r2, &[], &staging_r2, &mut guest_ram, &mut ledger, None)
+                .unwrap();
         assert_eq!(res2.plan.landed_bytes, ByteLen::new(PAGE));
-        let _ = apply_landing_to_buffer(&res2.plan, &staging_r2, &mut guest_ram).unwrap();
         assert_eq!(
             ledger
                 .page_snapshot(PageIndex::ZERO)
@@ -1988,13 +2053,14 @@ mod tests {
                 staging_offset: ByteLen::ZERO,
             }],
         };
-        let res1 = complete_readback_landing(&r1, &[], &mut ledger, None).unwrap();
+        let res1 =
+            complete_readback_landing(&r1, &[], &staging_r1, &mut guest_ram, &mut ledger, None)
+                .unwrap();
         assert_eq!(res1.plan.landed_bytes, ByteLen::ZERO);
         assert_eq!(res1.plan.skipped_newer_gpu_write_bytes, ByteLen::ZERO);
         assert_eq!(res1.plan.skipped_newer_landing_bytes, ByteLen::new(PAGE));
         assert_eq!(res1.plan.skipped_superseded_bytes(), ByteLen::new(PAGE));
         assert_eq!(res1.plan.copies, Vec::new());
-        let _ = apply_landing_to_buffer(&res1.plan, &staging_r1, &mut guest_ram).unwrap();
         assert!(guest_ram.iter().all(|&b| b == 0x77));
     }
 
@@ -2040,8 +2106,10 @@ mod tests {
                 staging_offset: ByteLen::ZERO,
             }],
         };
+        let mut guest_ram = vec![0x00_u8; usize::try_from(2 * PAGE).unwrap()];
         assert_eq!(
-            complete_readback_landing(&owner_mismatch, &[], &mut ledger, None).unwrap_err(),
+            complete_readback_landing(&owner_mismatch, &[], &[], &mut guest_ram, &mut ledger, None)
+                .unwrap_err(),
             ReadbackError::OwnerMismatch {
                 expected: owner_a,
                 actual: owner_b,
@@ -2061,7 +2129,8 @@ mod tests {
             }],
         };
         assert_eq!(
-            complete_readback_landing(&out_of_range, &[], &mut ledger, None).unwrap_err(),
+            complete_readback_landing(&out_of_range, &[], &[], &mut guest_ram, &mut ledger, None)
+                .unwrap_err(),
             ReadbackError::TokenOutsideTicketRanges {
                 page: PageIndex::new(1),
             }
@@ -2112,8 +2181,10 @@ mod tests {
                 staging_offset: ByteLen::ZERO,
             }],
         };
+        let mut guest_ram = vec![0x00_u8; usize::try_from(2 * PAGE).unwrap()];
         assert_eq!(
-            complete_readback_landing(&missing_token, &[], &mut ledger, None).unwrap_err(),
+            complete_readback_landing(&missing_token, &[], &[], &mut guest_ram, &mut ledger, None)
+                .unwrap_err(),
             ReadbackError::RangeMissingArmToken {
                 page: PageIndex::new(1),
             }
@@ -2132,7 +2203,8 @@ mod tests {
             }],
         };
         assert_eq!(
-            complete_readback_landing(&dup_token, &[], &mut ledger, None).unwrap_err(),
+            complete_readback_landing(&dup_token, &[], &[], &mut guest_ram, &mut ledger, None)
+                .unwrap_err(),
             ReadbackError::DuplicatePageToken {
                 page: PageIndex::ZERO,
             }
@@ -2192,10 +2264,14 @@ mod tests {
             }],
         };
 
+        let staging = vec![0x99_u8; 0x400];
+        let mut guest_ram = vec![0xAA_u8; usize::try_from(PAGE).unwrap()];
         assert_eq!(
-            complete_readback_landing(&ticket, &[], &mut ledger, None).unwrap_err(),
+            complete_readback_landing(&ticket, &[], &staging, &mut guest_ram, &mut ledger, None)
+                .unwrap_err(),
             ReadbackError::Ledger(PageLedgerError::EpochExhausted)
         );
+        assert!(guest_ram.iter().all(|&b| b == 0xAA));
         assert_eq!(ledger.current_content_epoch(), ContentEpoch::new(u64::MAX));
         assert_eq!(
             ledger
@@ -2247,7 +2323,17 @@ mod tests {
                 staging_offset: ByteLen::ZERO,
             }],
         };
-        let res1 = complete_readback_landing(&first_ticket, &[], &mut ledger, None).unwrap();
+        let staging1 = vec![0x41_u8; 0x400];
+        let mut guest_ram = vec![0x00_u8; usize::try_from(PAGE).unwrap()];
+        let res1 = complete_readback_landing(
+            &first_ticket,
+            &[],
+            &staging1,
+            &mut guest_ram,
+            &mut ledger,
+            None,
+        )
+        .unwrap();
         assert_eq!(res1.plan.landed_bytes, ByteLen::new(0x400));
         assert_eq!(res1.plan.pages_to_disarm, Vec::<PageIndex>::new());
         assert_eq!(res1.plan.pages_kept_producer, vec![PageIndex::ZERO]);
@@ -2277,7 +2363,18 @@ mod tests {
                 staging_offset: ByteLen::ZERO,
             }],
         };
-        let res2 = complete_readback_landing(&second_ticket, &[], &mut ledger, None).unwrap();
+        let staging2 = vec![0x42_u8; 0xC00];
+        let res2 = complete_readback_landing(
+            &second_ticket,
+            &[],
+            &staging2,
+            &mut guest_ram,
+            &mut ledger,
+            None,
+        )
+        .unwrap();
+        assert!(guest_ram[..0x400].iter().all(|&b| b == 0x41));
+        assert!(guest_ram[0x400..].iter().all(|&b| b == 0x42));
         assert_eq!(res2.plan.pages_to_disarm, vec![PageIndex::ZERO]);
         assert_eq!(res2.plan.pages_kept_producer, Vec::<PageIndex>::new());
         assert_eq!(
@@ -2321,7 +2418,12 @@ mod tests {
                 staging_offset: ByteLen::ZERO,
             }],
         };
-        let res = complete_readback_landing(&ticket, &[], &mut ledger, None).unwrap();
+        let page_len = usize::try_from(PAGE).unwrap();
+        let staging = vec![0x99_u8; page_len];
+        let mut guest_ram = vec![0xAA_u8; page_len];
+        let res =
+            complete_readback_landing(&ticket, &[], &staging, &mut guest_ram, &mut ledger, None)
+                .unwrap();
         assert_eq!(res.plan.landed_bytes, ByteLen::ZERO);
         assert_eq!(res.plan.skipped_inactive_owner_bytes, ByteLen::new(PAGE));
         assert_eq!(res.plan.pages_to_disarm, Vec::<PageIndex>::new());
@@ -2329,12 +2431,6 @@ mod tests {
         assert_eq!(res.disarmed_pages, 0);
         assert_eq!(res.superseded_disarms, 0);
         assert_eq!(ledger.current_content_epoch(), ContentEpoch::ZERO);
-
-        let page_len = usize::try_from(PAGE).unwrap();
-        let staging = vec![0x99_u8; page_len];
-        let mut guest_ram = vec![0xAA_u8; page_len];
-        let copied = apply_landing_to_buffer(&res.plan, &staging, &mut guest_ram).unwrap();
-        assert_eq!(copied, ByteLen::ZERO);
         assert!(guest_ram.iter().all(|&b| b == 0xAA));
     }
 
@@ -2461,7 +2557,10 @@ mod tests {
                 staging_offset: ByteLen::ZERO,
             }],
         };
-        let stale_res = complete_readback_landing(&stale_ticket, &[], &mut ledger, None).unwrap();
+        let mut guest_ram = vec![0x00_u8; usize::try_from(2 * PAGE).unwrap()];
+        let stale_res =
+            complete_readback_landing(&stale_ticket, &[], &[], &mut guest_ram, &mut ledger, None)
+                .unwrap();
         assert_eq!(stale_res.plan.landed_bytes, ByteLen::ZERO);
         assert_eq!(
             stale_res.plan.skipped_inactive_owner_bytes,
@@ -2604,5 +2703,102 @@ mod tests {
                 page: PageIndex::new(1),
             }
         );
+    }
+
+    #[test]
+    fn complete_readback_landing_preserves_producer_for_retry_when_copy_fails() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(2, host_4k, PageRewatchConfig::Always).unwrap();
+        let owner = test_buf_prod(130);
+        let (tokens, _) = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::ZERO,
+                ByteLen::new(128),
+                WorkSeq::new(5),
+                GpuFenceSeq::new(3),
+            )
+            .unwrap();
+        // Partial readback of first 64 bytes uses a newer readback fence 10 (> arm fence 3).
+        let _ = ledger
+            .begin_landing(owner, &[PageIndex::ZERO], GpuFenceSeq::new(10))
+            .unwrap();
+        let make_ticket = |addr: u64, fence: u64, epoch: u64| ReadbackTicket {
+            owner,
+            source_work_seq: WorkSeq::new(5),
+            fence_seq: GpuFenceSeq::new(fence),
+            guest_content_epoch: ContentEpoch::new(epoch),
+            page_tokens: tokens.clone(),
+            ranges: vec![ReadbackRange {
+                paddr: GuestPAddr::new(addr),
+                len: ByteLen::new(64),
+                staging_offset: ByteLen::ZERO,
+            }],
+        };
+        let ticket = make_ticket(0, 10, 0);
+
+        // 1. Truncated staging (63 bytes for 64-byte landing) fails atomically.
+        let mut guest_ram = vec![0x11_u8; 128];
+        assert_eq!(
+            complete_readback_landing(&ticket, &[], &[0x5A; 63], &mut guest_ram, &mut ledger, None)
+                .unwrap_err(),
+            ReadbackError::StagingOutOfBounds {
+                offset: ByteLen::ZERO,
+                len: ByteLen::new(64),
+                staging_len: 63,
+            }
+        );
+        assert!(guest_ram.iter().all(|&b| b == 0x11));
+        assert_eq!(ledger.current_content_epoch(), ContentEpoch::ZERO);
+        let fail_snap = ledger.page_snapshot(PageIndex::ZERO).unwrap();
+        assert_eq!(
+            fail_snap.protection_state,
+            PageProtectionState::Landing(GpuFenceSeq::new(10))
+        );
+        assert_eq!(
+            fail_snap.visibility,
+            VisibilityState::ReadbackInFlight(GpuFenceSeq::new(10))
+        );
+
+        // 2. Short guest RAM also fails atomically without disarming producer.
+        let mut short_ram = vec![0x22_u8; 32];
+        assert_eq!(
+            complete_readback_landing(&ticket, &[], &[0x5A; 64], &mut short_ram, &mut ledger, None)
+                .unwrap_err(),
+            ReadbackError::GuestRamOutOfBounds {
+                paddr: GuestPAddr::ZERO,
+                len: ByteLen::new(64),
+                guest_ram_len: 32,
+            }
+        );
+        assert!(short_ram.iter().all(|&b| b == 0x22));
+        assert_eq!(ledger.current_content_epoch(), ContentEpoch::ZERO);
+
+        // 3. Retry with valid 64-byte staging lands all 64 bytes and clears Landing(10) -> Producer.
+        let res =
+            complete_readback_landing(&ticket, &[], &[0x5A; 64], &mut guest_ram, &mut ledger, None)
+                .unwrap();
+        assert_eq!(res.plan.landed_bytes, ByteLen::new(64));
+        assert!(guest_ram[..64].iter().all(|&b| b == 0x5A));
+        assert!(guest_ram[64..].iter().all(|&b| b == 0x11));
+        let mid_snap = ledger.page_snapshot(PageIndex::ZERO).unwrap();
+        assert_eq!(mid_snap.protection_state, PageProtectionState::Producer);
+        assert_eq!(mid_snap.visibility, VisibilityState::DeviceDirty);
+
+        // 4. Completing [64..128) disarms cleanly to GuestAuthoritative.
+        let rest_res = complete_readback_landing(
+            &make_ticket(64, 11, 1),
+            &[],
+            &[0xA5; 64],
+            &mut guest_ram,
+            &mut ledger,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rest_res.plan.landed_bytes, ByteLen::new(64));
+        assert!(guest_ram[64..].iter().all(|&b| b == 0xA5));
+        let done_snap = ledger.page_snapshot(PageIndex::ZERO).unwrap();
+        assert_eq!(done_snap.protection_state, PageProtectionState::Untracked);
+        assert_eq!(done_snap.visibility, VisibilityState::GuestAuthoritative);
     }
 }

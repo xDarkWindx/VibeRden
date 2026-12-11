@@ -36,6 +36,7 @@ pub(crate) fn select_swapchain_surface_params(
     width: u32,
     height: u32,
     format: PixelFormat,
+    max_image_dimension_2d: u32,
 ) -> Res<SwapchainSurfaceParams> {
     if width == 0 || height == 0 {
         return Err(E::InvalidSwapchainExtent { width, height });
@@ -53,10 +54,12 @@ pub(crate) fn select_swapchain_surface_params(
     {
         return Err(E::MissingBaselineFeature("swapchain_transfer_dst"));
     }
+    let max_w = caps.max_image_extent.width.min(max_image_dimension_2d);
+    let max_h = caps.max_image_extent.height.min(max_image_dimension_2d);
     let extent_ok = width >= caps.min_image_extent.width
-        && width <= caps.max_image_extent.width
+        && width <= max_w
         && height >= caps.min_image_extent.height
-        && height <= caps.max_image_extent.height;
+        && height <= max_h;
     if !extent_ok {
         return Err(E::InvalidSwapchainExtent { width, height });
     }
@@ -64,7 +67,7 @@ pub(crate) fn select_swapchain_surface_params(
     if caps.max_image_count > 0 {
         min_image_count = min_image_count.min(caps.max_image_count);
     }
-    let pre_transform = if !caps.current_transform.is_empty()
+    let pre_transform = if caps.current_transform.as_raw().is_power_of_two()
         && caps.supported_transforms.contains(caps.current_transform)
     {
         caps.current_transform
@@ -172,6 +175,7 @@ fn query_surface_params(
     width: u32,
     height: u32,
     format: PixelFormat,
+    max_image_dimension_2d: u32,
 ) -> Res<SwapchainSurfaceParams> {
     // SAFETY: `h.surface_loader`, `h.physical_device`, and `h.surface` belong to live `h.instance`.
     let caps = unsafe {
@@ -191,7 +195,15 @@ fn query_surface_params(
             .get_physical_device_surface_present_modes(h.physical_device, h.surface)
     }
     .map_err(|e| vk_err("vkGetPhysicalDeviceSurfacePresentModesKHR", e))?;
-    select_swapchain_surface_params(&caps, &fmts, &modes, width, height, format)
+    select_swapchain_surface_params(
+        &caps,
+        &fmts,
+        &modes,
+        width,
+        height,
+        format,
+        max_image_dimension_2d,
+    )
 }
 
 /// Ensures `slot` holds an active swapchain matching `(width, height, format)` atomically with `hook`.
@@ -216,7 +228,8 @@ pub(crate) fn ensure_swapchain(
         return Ok(());
     }
     let (h, dev) = dev_handles(ctx)?;
-    let p = query_surface_params(h, width, height, format)?;
+    let max_dim = ctx.policy().caps.max_image_dimension_2d;
+    let p = query_surface_params(h, width, height, format, max_dim)?;
 
     let mut next_hook = *hook;
     let had_old = slot.is_some();
@@ -227,11 +240,12 @@ pub(crate) fn ensure_swapchain(
         next_hook.create(format, width, height, false)?;
     }
 
-    let old = slot.take();
-    if old.is_some() {
-        // SAFETY: Queue drain on `h.queue` before retiring `old_swapchain` (VUID-01282/05149).
-        let _ = unsafe { dev.queue_wait_idle(h.queue) };
+    if had_old {
+        // SAFETY: Queue drain on `h.queue` before retiring `old_swapchain` (VUID-01282/05149);
+        // fails closed before mutating `slot` or `hook` if `vkQueueWaitIdle` returns an error.
+        unsafe { dev.queue_wait_idle(h.queue) }.map_err(|e| vk_err("vkQueueWaitIdle", e))?;
     }
+    let old = slot.take();
     let loader = ash::khr::swapchain::Device::new(&h.instance, dev);
     let sc_info = vk::SwapchainCreateInfoKHR::default()
         .surface(h.surface)
@@ -250,7 +264,7 @@ pub(crate) fn ensure_swapchain(
             old.as_ref()
                 .map_or(vk::SwapchainKHR::null(), |o| o.swapchain),
         );
-    // SAFETY: `dev` and `h.surface` are live, surface params passed negotiation, and `old` queue is drained.
+    // SAFETY: `dev` and `h.surface` are live, surface params passed negotiation, and `old` queue is idle.
     let create_res = unsafe { loader.create_swapchain(&sc_info, None) }
         .map_err(|e| vk_err("vkCreateSwapchainKHR", e));
     // Spec: `oldSwapchain` is retired unconditionally regardless of `vkCreateSwapchainKHR` outcome.
@@ -267,7 +281,13 @@ pub(crate) fn ensure_swapchain(
         }
     };
     // SAFETY: `swapchain` is a live handle created on `dev` via `loader`.
-    let images = match unsafe { loader.get_swapchain_images(swapchain) } {
+    let images = match unsafe { loader.get_swapchain_images(swapchain) }.and_then(|imgs| {
+        if imgs.is_empty() {
+            Err(vk::Result::ERROR_INITIALIZATION_FAILED)
+        } else {
+            Ok(imgs)
+        }
+    }) {
         Ok(imgs) => imgs,
         Err(e) => {
             // SAFETY: Cleanup of newly created swapchain on `dev` after image query failure.
@@ -367,7 +387,7 @@ mod tests {
         ];
         let modes = [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::FIFO];
         let sel = |c: &vk::SurfaceCapabilitiesKHR, f: &[vk::SurfaceFormatKHR], w, h, fmt| {
-            select_swapchain_surface_params(c, f, &modes, w, h, fmt)
+            select_swapchain_surface_params(c, f, &modes, w, h, fmt, 8192)
         };
 
         assert_eq!(
@@ -458,9 +478,10 @@ mod tests {
         }];
         let fifo = [vk::PresentModeKHR::FIFO];
         let sel = |c: &vk::SurfaceCapabilitiesKHR, m: &[vk::PresentModeKHR], w, h| {
-            select_swapchain_surface_params(c, &fmts, m, w, h, PixelFormat::Rgba8Unorm)
+            select_swapchain_surface_params(c, &fmts, m, w, h, PixelFormat::Rgba8Unorm, 8192)
         };
 
+        // Clamped against `max_image_dimension_2d` even when surface reports `u32::MAX` ([B2]).
         let mut unlimited = caps;
         unlimited.min_image_count = 3;
         unlimited.max_image_count = 0;
@@ -472,13 +493,28 @@ mod tests {
             sel(&unlimited, &fifo, 8192, 4096).unwrap().min_image_count,
             3
         );
+        assert!(sel(&unlimited, &fifo, 4096, 8192).is_ok());
+        assert_eq!(
+            sel(&unlimited, &fifo, 8193, 64),
+            Err(VkBackendError::InvalidSwapchainExtent {
+                width: 8193,
+                height: 64
+            })
+        );
+        assert_eq!(
+            sel(&unlimited, &fifo, 64, 8193),
+            Err(VkBackendError::InvalidSwapchainExtent {
+                width: 64,
+                height: 8193
+            })
+        );
 
         let mut clamped = caps;
         clamped.min_image_count = 1;
         clamped.max_image_count = 1;
         assert_eq!(sel(&clamped, &fifo, 32, 32).unwrap().min_image_count, 1);
 
-        // Prefers `current_transform` when non-empty and supported; falls back to IDENTITY otherwise.
+        // Single-bit supported `current_transform` preferred; multi-bit or empty falls back to IDENTITY ([D1]).
         let mut rot_xform = caps;
         rot_xform.current_transform = vk::SurfaceTransformFlagsKHR::ROTATE_90;
         rot_xform.supported_transforms =
@@ -486,6 +522,13 @@ mod tests {
         assert_eq!(
             sel(&rot_xform, &fifo, 32, 32).unwrap().pre_transform,
             vk::SurfaceTransformFlagsKHR::ROTATE_90
+        );
+
+        let mut multi_bit = rot_xform;
+        multi_bit.current_transform = rot_xform.supported_transforms;
+        assert_eq!(
+            sel(&multi_bit, &fifo, 32, 32).unwrap().pre_transform,
+            vk::SurfaceTransformFlagsKHR::IDENTITY
         );
 
         let mut unsupported_cur = caps;
@@ -545,27 +588,10 @@ mod tests {
     }
 
     #[test]
-    fn headless_swapchain_lifecycle_and_fail_closed_guards_on_llvmpipe() {
+    fn headless_swapchain_create_reuse_and_resize_on_llvmpipe() {
         let ctx = val_ctx();
         let mut slot: Option<HeadlessSwapchain> = None;
         let mut hook = SwapchainHookState::new();
-
-        // Invalid format and zero extent fail closed without mutating hook state.
-        assert_eq!(
-            ensure_swapchain(&ctx, &mut slot, &mut hook, 64, 64, PixelFormat::Rgb565Unorm),
-            Err(VkBackendError::UnsupportedSwapchainFormat(
-                PixelFormat::Rgb565Unorm
-            ))
-        );
-        assert_eq!(
-            ensure_swapchain(&ctx, &mut slot, &mut hook, 0, 64, PixelFormat::Rgba8Unorm),
-            Err(VkBackendError::InvalidSwapchainExtent {
-                width: 0,
-                height: 64
-            })
-        );
-        assert_eq!(hook.phase(), SwapchainHookPhase::Detached);
-        assert!(slot.is_none());
 
         // First create.
         ensure_swapchain(&ctx, &mut slot, &mut hook, 64, 64, PixelFormat::Rgba8Unorm).unwrap();
@@ -607,47 +633,97 @@ mod tests {
             }
         );
 
-        // Same extent with unsupported format must NOT hit reuse fast-path.
-        assert_eq!(
-            ensure_swapchain(&ctx, &mut slot, &mut hook, 128, 96, PixelFormat::Bgra8Unorm),
-            Err(VkBackendError::UnsupportedSwapchainFormat(
-                PixelFormat::Bgra8Unorm
-            ))
-        );
-        assert_eq!(hook.create_count(), 3);
-
-        // Suspended hook with live slot must recreate rather than silently reusing.
+        // Suspended hook with live slot recreates rather than silently reusing.
         hook.suspend();
         ensure_swapchain(&ctx, &mut slot, &mut hook, 128, 96, PixelFormat::Rgba8Unorm).unwrap();
         assert_eq!(hook.create_count(), 4);
 
-        // Destroy + invalid Active hook with empty slot rejects fail-closed (`SwapchainNotSuspended`).
         slot.take().unwrap().destroy(&ctx);
+        hook.suspend();
+        hook.detach().unwrap();
+
+        let report = ctx.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+    }
+
+    #[test]
+    fn headless_swapchain_rejects_oversized_and_invalid_hook_states_on_llvmpipe() {
+        let ctx = val_ctx();
+        let max_dim = ctx.policy().caps.max_image_dimension_2d;
+        let mut slot: Option<HeadlessSwapchain> = None;
+        let mut hook = SwapchainHookState::new();
+
+        // Invalid format and zero extent fail closed without mutating hook state.
         assert_eq!(
-            ensure_swapchain(&ctx, &mut slot, &mut hook, 48, 48, PixelFormat::Rgba8Unorm),
-            Err(VkBackendError::SwapchainNotSuspended)
+            ensure_swapchain(&ctx, &mut slot, &mut hook, 64, 64, PixelFormat::Rgb565Unorm),
+            Err(VkBackendError::UnsupportedSwapchainFormat(
+                PixelFormat::Rgb565Unorm
+            ))
         );
+        assert_eq!(
+            ensure_swapchain(&ctx, &mut slot, &mut hook, 0, 64, PixelFormat::Rgba8Unorm),
+            Err(VkBackendError::InvalidSwapchainExtent {
+                width: 0,
+                height: 64
+            })
+        );
+        assert_eq!(hook.phase(), SwapchainHookPhase::Detached);
         assert!(slot.is_none());
 
-        // Suspend + recreate succeeds; then Detached hook with live slot rejects fail-closed.
-        hook.suspend();
-        ensure_swapchain(&ctx, &mut slot, &mut hook, 48, 48, PixelFormat::Rgba8Unorm).unwrap();
-        assert_eq!(hook.create_count(), 5);
+        ensure_swapchain(&ctx, &mut slot, &mut hook, 64, 64, PixelFormat::Rgba8Unorm).unwrap();
+        let active_handle = slot.as_ref().unwrap().swapchain;
+
+        // Oversized resize above `max_image_dimension_2d` leaves `slot` and `hook` intact ([B2]).
+        let over = max_dim.saturating_add(1);
+        for (w, h) in [(over, 64), (64, over)] {
+            assert_eq!(
+                ensure_swapchain(&ctx, &mut slot, &mut hook, w, h, PixelFormat::Rgba8Unorm),
+                Err(VkBackendError::InvalidSwapchainExtent {
+                    width: w,
+                    height: h
+                })
+            );
+            assert_eq!(slot.as_ref().unwrap().swapchain, active_handle);
+            assert_eq!(hook.create_count(), 1);
+            assert_eq!(hook.suspend_count(), 0);
+        }
+
+        // Same extent with unsupported format must NOT hit reuse fast-path.
+        assert_eq!(
+            ensure_swapchain(&ctx, &mut slot, &mut hook, 64, 64, PixelFormat::Bgra8Unorm),
+            Err(VkBackendError::UnsupportedSwapchainFormat(
+                PixelFormat::Bgra8Unorm
+            ))
+        );
+        assert_eq!(hook.create_count(), 1);
+
+        // Detached hook with live slot rejects fail-closed leaving `slot` intact.
         let mut detached_hook = SwapchainHookState::new();
         assert_eq!(
             ensure_swapchain(
                 &ctx,
                 &mut slot,
                 &mut detached_hook,
-                64,
-                64,
+                48,
+                48,
                 PixelFormat::Rgba8Unorm
             ),
             Err(VkBackendError::SwapchainStateViolation(
                 "begin_resize_while_detached"
             ))
         );
-        assert!(slot.is_some());
+        assert_eq!(slot.as_ref().unwrap().swapchain, active_handle);
+
+        // Destroy + Active hook with empty slot rejects (`SwapchainNotSuspended`); suspend + recreate passes.
+        slot.take().unwrap().destroy(&ctx);
+        assert_eq!(
+            ensure_swapchain(&ctx, &mut slot, &mut hook, 48, 48, PixelFormat::Rgba8Unorm),
+            Err(VkBackendError::SwapchainNotSuspended)
+        );
+        assert!(slot.is_none());
+        hook.suspend();
+        ensure_swapchain(&ctx, &mut slot, &mut hook, 48, 48, PixelFormat::Rgba8Unorm).unwrap();
+        assert_eq!(hook.create_count(), 2);
 
         slot.take().unwrap().destroy(&ctx);
         hook.suspend();

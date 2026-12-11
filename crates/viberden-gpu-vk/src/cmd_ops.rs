@@ -247,34 +247,38 @@ pub(crate) fn cmd_image_barrier(
 pub(crate) fn cmd_copy_buffer_with_barriers(
     dev: &ash::Device,
     cb: vk::CommandBuffer,
-    src: vk::Buffer,
-    dst: vk::Buffer,
+    src: &VkBufferEntry,
+    dst: &VkBufferEntry,
     dst_offset: u64,
     size: u64,
 ) -> Res<()> {
     if size == 0 {
         return Err(E::RecorderStateViolation("copy_buffer_zero_size"));
     }
-    let (tr, vi) = (Stg::TRANSFER, Stg::VERTEX_INPUT);
+    let oob = || E::RecorderStateViolation("copy_buffer_range_oob");
+    if size > src.size_bytes || dst_offset.checked_add(size).ok_or_else(oob)? > dst.size_bytes {
+        return Err(oob());
+    }
+    let (tr, vi, sb, db) = (Stg::TRANSFER, Stg::VERTEX_INPUT, src.buffer, dst.buffer);
     let pre = [buf_bar(
-        dst,
+        db,
         dst_offset,
         size,
         Acc::TRANSFER_WRITE,
         Acc::TRANSFER_WRITE,
     )];
     let pre_src = vi.bitor(tr);
-    // SAFETY: `cb` is recording outside a render pass; `dst` belongs to `dev` with validated range.
+    // SAFETY: `cb` is recording outside a render pass; `dst.buffer` belongs to `dev` with validated range.
     unsafe { dev.cmd_pipeline_barrier(cb, pre_src, tr, DEP, &[], &pre, &[]) };
     let copy = [vk::BufferCopy {
         src_offset: 0,
         dst_offset,
         size,
     }];
-    // SAFETY: `cb` is recording outside a render pass; `src`/`dst` belong to `dev` and `size > 0`.
-    unsafe { dev.cmd_copy_buffer(cb, src, dst, &copy) };
+    // SAFETY: `cb` is recording outside a render pass; `src`/`dst` belong to `dev` with checked bounds.
+    unsafe { dev.cmd_copy_buffer(cb, sb, db, &copy) };
     let post = [buf_bar(
-        dst,
+        db,
         dst_offset,
         size,
         Acc::TRANSFER_WRITE,
@@ -309,10 +313,7 @@ pub(crate) fn cmd_begin_color_rendering(
         .clear_value(vk::ClearValue {
             color: vk::ClearColorValue { float32 },
         })];
-    let area = vk::Rect2D {
-        offset: vk::Offset2D::default(),
-        extent: vk::Extent2D { width, height },
-    };
+    let area = vk::Rect2D::default().extent(vk::Extent2D { width, height });
     let info = vk::RenderingInfo::default()
         .render_area(area)
         .layer_count(1)
@@ -335,7 +336,22 @@ pub(crate) struct QuadDrawArgs {
 }
 
 /// Applies `DrawBindMask` (pipeline, vertex buffer, 5 dynamic states) and records `vkCmdDraw`.
-pub(crate) fn cmd_draw_quad(dev: &ash::Device, cb: vk::CommandBuffer, args: QuadDrawArgs) {
+pub(crate) fn cmd_draw_quad(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    args: QuadDrawArgs,
+) -> Res<()> {
+    let dyn_vp = if args.binds.emit_dynamic_state {
+        let to_f = |v| {
+            u16::try_from(v)
+                .map(f32::from)
+                .map_err(|_| E::RecorderStateViolation("viewport_exceeds_u16_max"))
+        };
+        let (w, h) = (to_f(args.extent[0])?, to_f(args.extent[1])?);
+        Some(vk::Viewport::default().width(w).height(h).max_depth(1.0))
+    } else {
+        None
+    };
     if args.binds.bind_pipeline {
         // SAFETY: `cb` is inside dynamic rendering and `args.pipeline` belongs to `dev`.
         unsafe { dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, args.pipeline) };
@@ -344,27 +360,13 @@ pub(crate) fn cmd_draw_quad(dev: &ash::Device, cb: vk::CommandBuffer, args: Quad
         // SAFETY: `cb` is recording and `args.vb` belongs to `dev` with validated `offset_bytes`.
         unsafe { dev.cmd_bind_vertex_buffers(cb, 0, &[args.vb], &[args.offset_bytes]) };
     }
-    if args.binds.emit_dynamic_state {
-        let [w, h] = args.extent;
-        let vp = [vk::Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: f32::from(u16::try_from(w).unwrap_or(u16::MAX)),
-            height: f32::from(u16::try_from(h).unwrap_or(u16::MAX)),
-            min_depth: 0.0,
-            max_depth: 1.0,
-        }];
-        let sc = [vk::Rect2D {
-            offset: vk::Offset2D::default(),
-            extent: vk::Extent2D {
-                width: w,
-                height: h,
-            },
-        }];
+    if let Some(vp) = dyn_vp {
+        let [width, height] = args.extent;
+        let sc = vk::Rect2D::default().extent(vk::Extent2D { width, height });
         // SAFETY: `cb` is recording and pipeline enables `VIEWPORT_WITH_COUNT`.
-        unsafe { dev.cmd_set_viewport_with_count(cb, &vp) };
+        unsafe { dev.cmd_set_viewport_with_count(cb, &[vp]) };
         // SAFETY: `cb` is recording and pipeline enables `SCISSOR_WITH_COUNT`.
-        unsafe { dev.cmd_set_scissor_with_count(cb, &sc) };
+        unsafe { dev.cmd_set_scissor_with_count(cb, &[sc]) };
         // SAFETY: `cb` is recording and pipeline enables `PRIMITIVE_TOPOLOGY` (triangle class).
         unsafe { dev.cmd_set_primitive_topology(cb, vk::PrimitiveTopology::TRIANGLE_LIST) };
         // SAFETY: `cb` is recording and pipeline enables `CULL_MODE`.
@@ -374,6 +376,7 @@ pub(crate) fn cmd_draw_quad(dev: &ash::Device, cb: vk::CommandBuffer, args: Quad
     }
     // SAFETY: `cb` is inside dynamic rendering with bound quad pipeline, VB, and dynamic states.
     unsafe { dev.cmd_draw(cb, args.vertex_count, 1, 0, 0) };
+    Ok(())
 }
 
 /// Copies or nearest-blits `src_img` into `dst_img`, copies `guest_rect` to `rb_buf`,
@@ -823,26 +826,6 @@ mod tests {
         unsafe { dev.begin_command_buffer(cb, &info) }.unwrap();
     }
 
-    fn end_submit_wait(
-        dev: &ash::Device,
-        queue: vk::Queue,
-        cb: vk::CommandBuffer,
-        timeline: vk::Semaphore,
-        fence: GpuFenceSeq,
-    ) {
-        // SAFETY: `cb` is recording outside any render pass.
-        unsafe { dev.end_command_buffer(cb) }.unwrap();
-        let (sig_vals, sig_sems, cbs) = ([fence.get()], [timeline], [cb]);
-        let mut tl = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&sig_vals);
-        let sub = vk::SubmitInfo::default()
-            .command_buffers(&cbs)
-            .signal_semaphores(&sig_sems)
-            .push_next(&mut tl);
-        // SAFETY: `queue`, `cb`, and `timeline` belong to live `dev`.
-        unsafe { dev.queue_submit(queue, &[sub], vk::Fence::null()) }.unwrap();
-        wait_timeline_semaphore(dev, timeline, fence).unwrap();
-    }
-
     fn red_quad_bytes() -> Vec<u8> {
         let q = |pos_ndc| QuadVertex {
             pos_ndc,
@@ -891,7 +874,7 @@ mod tests {
                 vk::BufferUsageFlags::VERTEX_BUFFER.bitor(vk::BufferUsageFlags::TRANSFER_DST);
             let vb = VkBufferEntry::create(
                 &ctx,
-                vb_sz,
+                vb_sz.saturating_add(24),
                 vb_use,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
                 true,
@@ -936,23 +919,61 @@ mod tests {
             }
         }
 
-        fn sc_img(&self) -> vk::Image {
-            self.sc_slot.as_ref().unwrap().images[0]
+        fn acquire_image(&self) -> (u32, vk::Image) {
+            let dev = self.ctx.handles().unwrap().device().unwrap();
+            let sc = self.sc_slot.as_ref().unwrap();
+            // SAFETY: `sc.swapchain` and `sc.acquire_fence` are live on `dev`.
+            let (idx, _) = unsafe {
+                sc.loader.acquire_next_image(
+                    sc.swapchain,
+                    u64::MAX,
+                    vk::Semaphore::null(),
+                    sc.acquire_fence,
+                )
+            }
+            .unwrap();
+            // SAFETY: `sc.acquire_fence` was submitted to `acquire_next_image` above.
+            unsafe { dev.wait_for_fences(&[sc.acquire_fence], true, u64::MAX) }.unwrap();
+            // SAFETY: `sc.acquire_fence` is signaled and idle after `wait_for_fences`.
+            unsafe { dev.reset_fences(&[sc.acquire_fence]) }.unwrap();
+            (idx, sc.images[usize::try_from(idx).unwrap()])
         }
 
-        fn record_copy_pass(&self, plan: &ValidatedPresentPlan) {
+        fn submit_present_and_wait(&self, img_idx: u32, fence: GpuFenceSeq) {
             let h = self.ctx.handles().unwrap();
-            let (dev, cb, sc_img) = (h.device().unwrap(), h.command_buffer, self.sc_img());
+            let (dev, cb) = (h.device().unwrap(), h.command_buffer);
+            let sc = self.sc_slot.as_ref().unwrap();
+            let render_done = sc.render_finished[usize::try_from(img_idx).unwrap()];
+            // SAFETY: `cb` is recording outside any render pass.
+            unsafe { dev.end_command_buffer(cb) }.unwrap();
+            let (sig_vals, sig_sems, cbs) =
+                ([fence.get(), 0], [h.timeline_semaphore, render_done], [cb]);
+            let mut tl =
+                vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&sig_vals);
+            let sub = vk::SubmitInfo::default()
+                .command_buffers(&cbs)
+                .signal_semaphores(&sig_sems)
+                .push_next(&mut tl);
+            // SAFETY: `h.queue`, `cb`, `timeline_semaphore`, and `render_done` belong to live `dev`.
+            unsafe { dev.queue_submit(h.queue, &[sub], vk::Fence::null()) }.unwrap();
+            let (wait_sems, scs, idxs) = ([render_done], [sc.swapchain], [img_idx]);
+            let pres = vk::PresentInfoKHR::default()
+                .wait_semaphores(&wait_sems)
+                .swapchains(&scs)
+                .image_indices(&idxs);
+            // SAFETY: `img_idx` was acquired above and `render_done` is signaled by `queue_submit`.
+            unsafe { sc.loader.queue_present(h.queue, &pres) }.unwrap();
+            wait_timeline_semaphore(dev, h.timeline_semaphore, fence).unwrap();
+        }
+
+        fn record_copy_pass(&self, sc_img: vk::Image, plan: &ValidatedPresentPlan) {
+            let h = self.ctx.handles().unwrap();
+            let (dev, cb) = (h.device().unwrap(), h.command_buffer);
             begin_cb(dev, cb);
-            cmd_copy_buffer_with_barriers(
-                dev,
-                cb,
-                self.staging.buffer,
-                self.vb.buffer,
-                0,
-                self.vb_sz,
-            )
-            .unwrap();
+            // Partial copy (`size < staging`, `dst_offset + size == vb`) followed by full VB upload.
+            cmd_copy_buffer_with_barriers(dev, cb, &self.staging, &self.vb, self.vb_sz, 24)
+                .unwrap();
+            cmd_copy_buffer_with_barriers(dev, cb, &self.staging, &self.vb, 0, self.vb_sz).unwrap();
             cmd_image_barrier(
                 dev,
                 cb,
@@ -978,7 +999,8 @@ mod tests {
                     },
                     extent: [64, 64],
                 },
-            );
+            )
+            .unwrap();
             // SAFETY: `cb` has an open dynamic rendering pass.
             unsafe { dev.cmd_end_rendering(cb) };
             cmd_image_barrier(
@@ -1026,28 +1048,67 @@ mod tests {
             self.img.destroy(&self.ctx);
             assert_eq!(self.ctx.finish().unwrap().error_count, 0);
         }
+        fn assert_recording_guards(&self) {
+            let h = self.ctx.handles().unwrap();
+            let (dev, cb) = (h.device().unwrap(), h.command_buffer);
+            assert_eq!(
+                cmd_copy_buffer_with_barriers(dev, cb, &self.staging, &self.vb, 0, 0),
+                Err(VkBackendError::RecorderStateViolation(
+                    "copy_buffer_zero_size"
+                ))
+            );
+            for (off, sz) in [
+                (0, self.vb_sz.saturating_add(1)),
+                (25, self.vb_sz),
+                (u64::MAX, 1),
+            ] {
+                assert_eq!(
+                    cmd_copy_buffer_with_barriers(dev, cb, &self.staging, &self.vb, off, sz),
+                    Err(VkBackendError::RecorderStateViolation(
+                        "copy_buffer_range_oob"
+                    ))
+                );
+            }
+            let over_u16 = u32::from(u16::MAX) + 1;
+            for extent in [[over_u16, 64], [64, over_u16]] {
+                let args = QuadDrawArgs {
+                    pipeline: self.pipeline,
+                    vb: self.vb.buffer,
+                    offset_bytes: 0,
+                    vertex_count: 6,
+                    binds: DrawBindMask {
+                        bind_pipeline: false,
+                        bind_vertex_buffer: false,
+                        emit_dynamic_state: true,
+                    },
+                    extent,
+                };
+                assert_eq!(
+                    cmd_draw_quad(dev, cb, args),
+                    Err(VkBackendError::RecorderStateViolation(
+                        "viewport_exceeds_u16_max"
+                    ))
+                );
+            }
+            for (w, h_px) in [(0, 64), (64, 0), (65, 64), (64, 65)] {
+                assert_eq!(
+                    cmd_begin_color_rendering(dev, cb, &self.img, w, h_px, None),
+                    Err(VkBackendError::RecorderStateViolation(
+                        "render_area_exceeds_image"
+                    ))
+                );
+            }
+        }
     }
 
     #[test]
     fn llvmpipe_upload_render_copy_blit_readback_and_timeline_wait() {
         let scene = TestScene::new();
+        scene.assert_recording_guards();
         let h = scene.ctx.handles().unwrap();
-        let (dev, cb, sc_img) = (h.device().unwrap(), h.command_buffer, scene.sc_img());
+        let (dev, cb) = (h.device().unwrap(), h.command_buffer);
 
-        assert_eq!(
-            cmd_copy_buffer_with_barriers(dev, cb, scene.staging.buffer, scene.vb.buffer, 0, 0),
-            Err(VkBackendError::RecorderStateViolation(
-                "copy_buffer_zero_size"
-            ))
-        );
-        for (w, h_px) in [(0, 64), (64, 0), (65, 64), (64, 65)] {
-            assert_eq!(
-                cmd_begin_color_rendering(dev, cb, &scene.img, w, h_px, None),
-                Err(VkBackendError::RecorderStateViolation(
-                    "render_area_exceeds_image"
-                ))
-            );
-        }
+        let (idx1, sc_img1) = scene.acquire_image();
         let copy_plan = validate_present_bounds(
             &sample_present(
                 SurfaceRect {
@@ -1070,20 +1131,20 @@ mod tests {
                 dev,
                 cb,
                 scene.img.image,
-                sc_img,
+                sc_img1,
                 &scene.rb_small,
                 &copy_plan
             )
             .is_err()
         );
-
-        scene.record_copy_pass(&copy_plan);
-        end_submit_wait(dev, h.queue, cb, h.timeline_semaphore, GpuFenceSeq::new(1));
+        scene.record_copy_pass(sc_img1, &copy_plan);
+        scene.submit_present_and_wait(idx1, GpuFenceSeq::new(1));
         let rgba = scene.rb_full.read_host(&scene.ctx, 64 * 64 * 4).unwrap();
         assert_eq!(&rgba[0..4], &[0, 0, 255, 255]);
         let center = (32 * 64 + 32) * 4;
         assert_eq!(&rgba[center..center + 4], &[255, 0, 0, 255]);
 
+        let (idx2, sc_img2) = scene.acquire_image();
         let blit_plan = validate_present_bounds(
             &sample_present(
                 SurfaceRect {
@@ -1102,20 +1163,26 @@ mod tests {
         )
         .unwrap();
         begin_cb(dev, cb);
-        cmd_image_barrier(dev, cb, sc_img, Lay::UNDEFINED, Lay::TRANSFER_DST_OPTIMAL).unwrap();
-        cmd_copy_or_blit_and_readback(dev, cb, scene.img.image, sc_img, &scene.rb_full, &blit_plan)
-            .unwrap();
+        cmd_image_barrier(dev, cb, sc_img2, Lay::UNDEFINED, Lay::TRANSFER_DST_OPTIMAL).unwrap();
+        cmd_copy_or_blit_and_readback(
+            dev,
+            cb,
+            scene.img.image,
+            sc_img2,
+            &scene.rb_full,
+            &blit_plan,
+        )
+        .unwrap();
         cmd_image_barrier(
             dev,
             cb,
-            sc_img,
+            sc_img2,
             Lay::TRANSFER_DST_OPTIMAL,
             Lay::PRESENT_SRC_KHR,
         )
         .unwrap();
-        end_submit_wait(dev, h.queue, cb, h.timeline_semaphore, GpuFenceSeq::new(2));
+        scene.submit_present_and_wait(idx2, GpuFenceSeq::new(2));
         let cropped = scene.rb_full.read_host(&scene.ctx, 32 * 32 * 4).unwrap();
-        // Origin (0, 0) of the (16, 16, 32, 32) crop sits inside the red quad, not the blue corner.
         assert_eq!(&cropped[0..4], &[255, 0, 0, 255]);
         let crop_center = (16 * 32 + 16) * 4;
         assert_eq!(&cropped[crop_center..crop_center + 4], &[255, 0, 0, 255]);
@@ -1125,7 +1192,6 @@ mod tests {
 
     #[test]
     fn wait_timeline_semaphore_blocks_until_host_signal() {
-        use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
 
@@ -1136,21 +1202,24 @@ mod tests {
         })
         .unwrap();
         let h = ctx.handles().unwrap();
-        let dev = h.device().unwrap().clone();
+        let dev = h.device().unwrap();
         let sem = h.timeline_semaphore;
-        let signaled = Arc::new(AtomicBool::new(false));
-        let sig_flag = Arc::clone(&signaled);
-        let dev_tx = dev.clone();
-        let handle = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
-            sig_flag.store(true, Ordering::Release);
-            let info = vk::SemaphoreSignalInfo::default().semaphore(sem).value(1);
-            // SAFETY: `dev_tx` has `timelineSemaphore` enabled and `sem` outlives this thread.
-            unsafe { dev_tx.signal_semaphore(&info) }.unwrap();
+        let signaled = AtomicBool::new(false);
+        let (wait_res, sig_res, was_signaled) = std::thread::scope(|s| {
+            let tx = s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(30));
+                signaled.store(true, Ordering::Release);
+                let info = vk::SemaphoreSignalInfo::default().semaphore(sem).value(1);
+                // SAFETY: `dev` has `timelineSemaphore` enabled and `sem` outlives this scope.
+                unsafe { dev.signal_semaphore(&info) }
+            });
+            let w = wait_timeline_semaphore(dev, sem, GpuFenceSeq::new(1));
+            let seen = signaled.load(Ordering::Acquire);
+            (w, tx.join(), seen)
         });
-        wait_timeline_semaphore(&dev, sem, GpuFenceSeq::new(1)).unwrap();
-        assert!(signaled.load(Ordering::Acquire));
-        handle.join().unwrap();
+        assert!(sig_res.unwrap().is_ok());
+        assert!(wait_res.is_ok());
+        assert!(was_signaled);
         assert_eq!(ctx.finish().unwrap().error_count, 0);
     }
 }

@@ -37,8 +37,9 @@ pub use page_ledger::{
 };
 pub use readback::{
     CpuSubrangeWrite, LandingCopy, LandingPlan, ReadbackError, ReadbackLandingResult,
-    ReadbackRange, ReadbackTicket, ReadbackWaitStats, apply_landing_to_buffer,
-    complete_readback_landing, complete_readback_landing_with, plan_safe_landing,
+    ReadbackRange, ReadbackSlice, ReadbackTicket, ReadbackWaitStats, apply_landing_to_buffer,
+    build_readback_ticket, complete_readback_landing, complete_readback_landing_with,
+    issue_readback_ticket, plan_safe_landing, split_produced_ranges,
 };
 pub use write_log::{
     CpuWriteLogBank, DrainStats, WriteLogEntry, WriteLogError, WriterWriteQueue,

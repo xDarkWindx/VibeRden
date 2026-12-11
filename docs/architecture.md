@@ -196,8 +196,14 @@ Idle ──► Running ──► StoppingProducers ──► StoppingGpu ──�
 Qualquer transição fora de ordem, recurso ainda armado após sua fase ou item descartado incrementa
 contadores em `SessionDiscards` / `SessionViolations` e emite log `[Session]`. `SessionLifecycle`
 empacota `(SessionState, SessionExitMarker)` atomicamente num único `u8` (sem *tearing* entre
-estado e marcador), e mutações de superfície passam por plano em duas fases (`SurfacePlan`) bloqueado
-a partir do início do encerramento (mantendo `detach` liberado para limpeza).
+estado e marcador) e publica `SessionExitMarker::Unclean` (invalidando `benchmark_valid`) sempre que
+qualquer fase termina com `remaining_armed > 0`. Mutações de superfície passam por plano em duas
+fases (`SurfacePlan`) vinculado à `SessionId` e à revisão monotônica do `SurfaceController`
+(avançada em todo `commit`, `abort` e `detach`, rejeitando planos obsoletos como `StalePlan`),
+bloqueado a partir do início do encerramento (mantendo `detach` liberado para limpeza). Alterações
+de políticas `Quiescent` exigem prova explícita (`QuiescentPoint::IdleOrPaused` ou
+`QuiescentPoint::FrameBoundary` ativo, invalidado em transições de superfície), sem acesso irrestrito
+`&mut PolicySet` fora de `Session::downgrade_policy_to_exact`.
 
 ---
 
@@ -602,10 +608,15 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
      160 MB que a GPU preenche, e sincronizar a página pôs bytes velhos sobre os da GPU
      (`Longshot/gpu/vk/wb_learn.h:1-12`). Com `land-first` cada uma dessas escritas é uma ida e
      volta à GPU; `overlay` decide-se, conferido por `verify`, no primeiro trace com o padrão;
-  3. **desarme por geração, sub-faixa e dono:** o pouso desarma apenas sub-faixas **do dono do
-     readback** com `WorkSeq ≤ source_work_seq` e geração igual à do arme (`disarm_gpu_producer_ranges`),
-     preservando `Producer` na página sempre que sub-faixas ou outro dono sobreviverem
-     (`page_would_keep_producer_after_landing`; evidência: `cef42c45`, `48125fe2`, `939d342d`);
+  3. **desarme por geração, sub-faixa, dono e fence concluída:** o pouso valida e copia o staging
+     para a RAM do guest **antes** de comitar a transição no `PageLedger` (`complete_readback_landing` /
+     `complete_readback_landing_with`), preservando produtor armado e retry em caso de falha de
+     staging; em seguida desarma apenas sub-faixas **do dono do readback** com
+     `WorkSeq ≤ source_work_seq`, geração igual à do arme e `completed_fence_seq` explícita
+     (`disarm_gpu_producer_ranges` / `disarm_gpu_producer`), limpando `Landing` concluído em
+     qualquer sub-faixa e preservando `Producer` na página sempre que sub-faixas ou outro dono
+     sobreviverem (`page_would_keep_producer_after_landing`; evidência: `cef42c45`, `48125fe2`,
+     `939d342d`);
   4. **dono é identidade com faixa, não contagem nem bit**, quando mais de um recurso cobre a
      página (evidência: `e14fe404`). Contagem também quebra: zerar a contagem do domínio ao desarmar
      um dono libera a metade da página que outro dono escreveu e ainda não pousou (achado da
@@ -1098,15 +1109,24 @@ formato v1.
   `viberden-cli replay A.vrtrace --record B.vrtrace --record-from K` deve produzir hashes de frame
   idênticos em `A` e `B` a partir do present `K`, validando a partir de arquivo temporário antes de
   publicar `B.vrtrace`.
-  - **Restrição explícita da Fase 0 (sintético sem readback GPU→RAM do guest):** toda apresentação
-    (`Present`) ou desenho com `LOAD` sobre alvo sem pixels definidos falha fechado. Como o snapshot
-    puro da Fase 0 captura mapeamentos GMMU, registradores, syncpoints e RAM do guest (sem materializar
-    render targets que vivem apenas no backend Vulkan), `--record-from K` na Fase 0 exige que todo
-    alvo desenhado com `LOAD` ou apresentado a partir do quadro `K` tenha sido inicializado por
-    `ClearColor` dentro do recorte (`>= K`); qualquer dependência de imagem renderizada antes do corte
-    `K` rejeita o recorte explicitamente antes de publicar `B.vrtrace`. Na Fase 1/2, quando o backend
-    sincronizar superfícies com a memória física via `PageLedger`, imagens pré-corte passam a viver na
-    RAM do snapshot.
+  - **Restrições explícitas da Fase 0 (sintético sem upload/readback de imagem):**
+    - toda apresentação (`Present`) ou desenho com `LOAD` sobre alvo sem pixels definidos falha
+      fechado, tanto no `viberden-gpu-core` quanto no `viberden-gpu-vk` (rejeitando
+      `BeginDynamicRendering` com `clear_color: None` sobre `VK_IMAGE_LAYOUT_UNDEFINED`);
+    - qualquer `CpuWrite` cuja faixa física intersecte o lastro de uma imagem já em cache marca-a em
+      `cpu_dirty_images`; `DrawQuad` (mesmo com `pending_clear` anterior ao `CpuWrite`) e `Present`
+      falham fechado com `UnsupportedRecord` até que um `ClearColor` completo posterior limpe a marca
+      (upload de imagem RAM→GPU entra na Fase 1 junto ao readback);
+    - como o snapshot puro da Fase 0 captura mapeamentos GMMU, registradores, syncpoints e RAM do
+      guest (sem materializar render targets que vivem apenas no backend Vulkan), `--record-from K`
+      exige que todo alvo desenhado com `LOAD` ou apresentado a partir do quadro `K` tenha sido
+      inicializado por `ClearColor` dentro do recorte (`>= K`); qualquer dependência de imagem
+      renderizada antes do corte `K` rejeita o recorte explicitamente antes de publicar `B.vrtrace`;
+    - o `viberden-cli replay` da Fase 0 recusa qualquer `VIBERDEN_POLICY` que selecione modo efetivo
+      diferente do padrão síncrono (`exact`/`auto`/`off`) ou produza problema de resolução, para nunca
+      logar uma política não implementada como efetiva.
+    Na Fase 1/2, quando o backend sincronizar superfícies com a memória física via `PageLedger`,
+    imagens pré-corte e uploads de `CpuWrite` passam a viver na RAM do snapshot.
 - **Privacidade e testes:** traces de jogos comerciais ficam fora do repositório; traces sintéticos
   e casos mínimos de regressão vivem nos testes e rodam headless em lavapipe na nuvem.
 
@@ -1162,19 +1182,27 @@ Inspirada em `Vibeden/src/common/policy.h`, com validação automática em teste
      nada, duas rodadas no Windows gastas).
 
 ### 10.2 Log obrigatório, saúde do guest e diagnósticos sem interferência
-- Toda sessão abre o log com um bloco fixo gerado em `build.rs`:
+- Toda sessão abre o log com um bloco fixo confirmado diretamente no binário final via
+  `viberden_build_info::include_binary_build_identity!()` (`OUT_DIR/viberden_binary_build_info.rs`
+  gerado pelo `build.rs` do próprio binário, sem vazar `cargo::rustc-env`; o `CURRENT` da biblioteca
+  fica `binary_confirmed=false` e falha fechado para benchmarks):
   - commit git + sufixo **`-dirty` obrigatório** se houver qualquer arquivo modificado no build
     (evidência: `Vibeden 3f34a7c`, binário sujo mentindo como limpo no log);
-  - perfil (`debug`/`release` com `opt_level >= 2` e `debug_assertions=false` exigidos para
-    `benchmark_clean`), `rustflags` sanitizado (redação de `--remap-path-prefix` e escape de
-    aspas/controles) e target triple;
+  - perfil (`debug`/`release`), `opt_level` efetivo e `debug_assertions` efetivos (confrontados com
+    `cfg!(debug_assertions)` no binário e com overrides em `rustflags` — `-C`/`--codegen`, `-O`,
+    `--cfg debug_assertions` sticky — preservando fronteiras de `argv` vindas de
+    `CARGO_ENCODED_RUSTFLAGS`), `binary_confirmed=true` exigido junto a `opt >= 2` e
+    `debug_assertions=false` para `benchmark_clean=true`, `rustflags` sanitizado (redação de
+    `--remap-path-prefix` mesmo em caminhos Windows com espaço e escape de aspas/controles) e target
+    triple;
   - plataforma, CPU, GPU, versão do driver Vulkan e Validation Layers ativas;
   - `[Policy] effective:` todas as políticas com modo efetivo, origem (`default`/`profile`/`env`) e
     notas de mitigação ativas;
   - título (ID/nome), layout de memória configurado e se há perfil de usuário carregado;
   - nível de ISA com que cada binário foi compilado (crates e ponte C++) e features do host;
-  - identificador da rodada e, no fecho, marcador de fim — `clean`, `quit_requested` ou ausente —,
-    para a automação separar saída normal, saída pedida e morte
+  - identificador da rodada e, no fecho, marcador de fim — `clean`, `quit_requested`, `unclean`
+    (quando `remaining_armed > 0`, invalidando `benchmark_valid`) ou ausente —, para a automação
+    separar saída normal, saída pedida, drenagem incompleta e morte
     (`Longshot/host/hos_crash_record.h:4-19`).
 - **Saúde explícita do guest em `TelemetrySnapshot` e `viberden-control::status()`:**
   - Expõe contadores monotônicos `svc_breaks`, `unmapped_faults`, `oom_alloc_failures`,

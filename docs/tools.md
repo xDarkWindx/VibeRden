@@ -45,9 +45,10 @@ O que `cargo xtask check` executa (conforme cada estágio existe no workspace):
    crate for criado.
 6. Verificação dos hashes de referência citados nos documentos (pendente após criação dos estágios).
 
-**Pré-requisitos de ambiente Linux headless (nuvem/container limpo):** os testes de `viberden-gpu-vk`
-e o estágio `[6/6] replay` exigem driver Vulkan em software (llvmpipe) e Validation Layers instalados
-no sistema (em Ubuntu/Debian: `sudo apt-get install -y mesa-vulkan-drivers vulkan-validationlayers spirv-tools`).
+**Pré-requisitos de ambiente Linux headless (nuvem/container limpo):** os testes de `viberden-gpu-vk`,
+de `viberden-cli` e o estágio `[6/6] replay` exigem driver Vulkan em software (llvmpipe) e Validation
+Layers instalados no sistema (em Ubuntu/Debian:
+`sudo apt-get install -y mesa-vulkan-drivers vulkan-validationlayers spirv-tools`).
 
 ---
 

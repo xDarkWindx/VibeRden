@@ -5,7 +5,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{Display, Write as _};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _};
 use std::num::NonZeroU64;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -281,11 +281,16 @@ fn staging_base_prefix(dst: &Path) -> String {
     }
 }
 
-fn stage_sibling_temp_file_with_seq(
+fn stage_sibling_temp_file_with_io<W, F>(
     dst: &Path,
     bytes: &[u8],
     seq_gen: &AtomicU64,
-) -> Result<TempFileGuard, String> {
+    mut open_new: F,
+) -> Result<TempFileGuard, String>
+where
+    W: io::Write,
+    F: FnMut(&Path) -> io::Result<W>,
+{
     let dir = match parent_dir_to_create(dst) {
         Some(parent) => {
             fs::create_dir_all(parent).map_err(|e| err_ctx("create output dir", e))?;
@@ -300,11 +305,7 @@ fn stage_sibling_temp_file_with_seq(
         // not synchronize memory across threads.
         let seq = seq_gen.fetch_add(1, Ordering::Relaxed);
         let candidate = dir.join(format!(".{base}.viberden-tmp-{pid}-{seq}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        match open_new(&candidate) {
             Ok(mut file) => {
                 let guard = TempFileGuard {
                     path: Some(candidate),
@@ -322,6 +323,19 @@ fn stage_sibling_temp_file_with_seq(
     Err(String::from(
         "failed to allocate unique staging file for staged output",
     ))
+}
+
+fn stage_sibling_temp_file_with_seq(
+    dst: &Path,
+    bytes: &[u8],
+    seq_gen: &AtomicU64,
+) -> Result<TempFileGuard, String> {
+    stage_sibling_temp_file_with_io(dst, bytes, seq_gen, |candidate| {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(candidate)
+    })
 }
 
 /// Writes `bytes` to a unique sibling temporary file next to `dst`, guarded by [`TempFileGuard`].
@@ -632,7 +646,8 @@ pub(crate) fn run_replay(
 #[cfg(test)]
 mod tests {
     use std::env;
-    use std::fs;
+    use std::fs::{self, OpenOptions};
+    use std::io::{self, Write};
     use std::num::NonZeroU64;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -646,12 +661,12 @@ mod tests {
     #[cfg(unix)]
     use super::existing_metadata;
     use super::{
-        FrameDigest, RenderRunDigest, canonicalize_for_collision, check_all_path_collisions,
-        format_hashes_file, format_replay_report, max_trace_file_bytes, merge_validation_reports,
-        normalize_existing_prefix, parent_dir_to_create, paths_refer_to_same_file,
-        publish_atomic_file, read_bounded_file, resolve_cli_policy, stage_sibling_temp_file,
-        stage_sibling_temp_file_with_seq, staging_base_prefix, verify_and_publish_record_with,
-        verify_round_trip_hashes,
+        FrameDigest, MAX_STAGE_ATTEMPTS, RenderRunDigest, canonicalize_for_collision,
+        check_all_path_collisions, format_hashes_file, format_replay_report, max_trace_file_bytes,
+        merge_validation_reports, normalize_existing_prefix, parent_dir_to_create,
+        paths_refer_to_same_file, publish_atomic_file, read_bounded_file, resolve_cli_policy,
+        stage_sibling_temp_file, stage_sibling_temp_file_with_io, stage_sibling_temp_file_with_seq,
+        staging_base_prefix, verify_and_publish_record_with, verify_round_trip_hashes,
     };
     use crate::args::RecordArgs;
 
@@ -1152,6 +1167,23 @@ mod tests {
         }
     }
 
+    struct FailingFile {
+        inner: fs::File,
+        fail_write: bool,
+    }
+
+    impl Write for FailingFile {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail_write {
+                return Err(io::Error::other("write failed"));
+            }
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush failed"))
+        }
+    }
+
     #[test]
     fn temp_file_guard_and_stage_sibling_handle_drop_disarm_and_already_exists_retry() {
         let tmp = TestTempDir::new("stage_guard");
@@ -1210,26 +1242,45 @@ mod tests {
         let regular_parent = tmp.0.join("not_a_dir");
         fs::write(&regular_parent, b"file").unwrap();
         assert!(stage_sibling_temp_file(&regular_parent.join("child.vrtrace"), b"x").is_err());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            struct RestorePerms(PathBuf);
-            impl Drop for RestorePerms {
-                fn drop(&mut self) {
-                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
-                }
-            }
-            let ro_dir = tmp.0.join("ro_dir");
-            fs::create_dir_all(&ro_dir).unwrap();
-            let _restore = RestorePerms(ro_dir.clone());
-            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
-            let open_err = stage_sibling_temp_file(&ro_dir.join("child.vrtrace"), b"x")
-                .err()
-                .unwrap();
-            assert!(
-                open_err.contains("create staged output:"),
-                "got: {open_err}"
-            );
+        let io_dir = tmp.0.join("io_err_dir");
+        fs::create_dir_all(&io_dir).unwrap();
+        let io_dst = io_dir.join("child.vrtrace");
+        let io_seq = AtomicU64::new(0);
+        let mut open_attempts = 0u32;
+        let open_err = stage_sibling_temp_file_with_io(&io_dst, b"x", &io_seq, |_| {
+            open_attempts = open_attempts.saturating_add(1);
+            Err::<Vec<u8>, io::Error>(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+        })
+        .err()
+        .unwrap();
+        assert_eq!(open_attempts, 1);
+        assert!(
+            open_err.contains("create staged output:"),
+            "got: {open_err}"
+        );
+
+        let mut exhaust_attempts = 0u32;
+        let exhaust_err = stage_sibling_temp_file_with_io(&io_dst, b"x", &io_seq, |_| {
+            exhaust_attempts = exhaust_attempts.saturating_add(1);
+            Err::<Vec<u8>, io::Error>(io::Error::new(io::ErrorKind::AlreadyExists, "busy"))
+        })
+        .err()
+        .unwrap();
+        assert_eq!(exhaust_attempts, MAX_STAGE_ATTEMPTS);
+        assert!(
+            exhaust_err.contains("failed to allocate unique staging file for staged output"),
+            "got: {exhaust_err}"
+        );
+
+        for fail_write in [true, false] {
+            let err = stage_sibling_temp_file_with_io(&io_dst, b"payload", &io_seq, |cand| {
+                let inner = OpenOptions::new().write(true).create_new(true).open(cand)?;
+                Ok(FailingFile { inner, fail_write })
+            })
+            .err()
+            .unwrap();
+            assert!(err.contains("write staged output:"), "got: {err}");
+            assert_eq!(count_staging_temps(&io_dir), 0);
         }
     }
 

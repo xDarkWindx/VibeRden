@@ -32,11 +32,12 @@ conforme `docs/roles/orchestrator.md` §3):
   validadores puros de multiplicidade de `Present`, bounds de `Present`/upload/draw VB, tabela pura
   de barreiras de layout, e primitivas Vulkan 1.3 de gravação/cópia/blit/readback/espera timeline,
   validado no llvmpipe com `finish().is_ok()`).
-- **`0.6d3b`** (`≤ ~360` LOC produção, fora testes): `headless.rs` (`RenderedFrame`,
-  `HeadlessRenderSummary`, `VkHeadlessRenderer` com `render_frame_packets`,
-  `render_replay_outcome`, `finish(self) -> Result<ValidationReport, VkBackendError>`, `Drop`
-  idempotente, `RecorderState`, commit transacional de `VkImageLayout`, staging dedicado por
-  `UploadBuffer`, readback RGBA + `Xxh3Hash128` e suíte end-to-end `--record-from 2` no llvmpipe).
+- **`0.6d3b`** (`≤ 520` LOC produção autorizados para manter o único struct `VkHeadlessRenderer`
+  coeso em `headless.rs`, fora testes): `headless.rs` (`RenderedFrame`, `HeadlessRenderSummary`,
+  `VkHeadlessRenderer` com `render_frame_packets`, `render_replay_outcome`,
+  `finish(self) -> Result<ValidationReport, VkBackendError>`, `Drop` idempotente, `RecorderState`,
+  commit transacional de `VkImageLayout`, staging dedicado por `UploadBuffer`, readback RGBA +
+  `Xxh3Hash128` e suíte end-to-end `--record-from 2` no llvmpipe).
 
 ---
 
@@ -79,10 +80,11 @@ Arquivos:
 - `crates/viberden-gpu-vk/src/lib.rs` (declara `pub(crate) mod cmd_ops;`)
 - `crates/viberden-gpu-vk/src/cmd_ops.rs` (ilha `unsafe`: 1 op `unsafe` por bloco, `// SAFETY:` exato; zero novos itens `pub` externos)
 
-### Sub-lote `0.6d3b` (`≤ ~360` LOC produção, fora testes)
+### Sub-lote `0.6d3b` (`≤ 520` LOC produção autorizados, fora testes)
 Arquivos:
 - `crates/viberden-gpu-vk/src/lib.rs` (expõe `pub mod headless;` e re-exports)
 - `crates/viberden-gpu-vk/src/{resources.rs,swapchain.rs,cmd_ops.rs}` (remove `expect(dead_code)` agora consumidos por `headless.rs`)
+- `crates/viberden-gpu-vk/src/context.rs` (helper `#[cfg(test)]` para inspecionar `validation_sink` após `Drop`)
 - `crates/viberden-gpu-vk/src/headless.rs` (ilha `unsafe`: 1 op `unsafe` por bloco, `// SAFETY:` exato)
 
 Itens `pub` adicionais do `0.6d3b`:

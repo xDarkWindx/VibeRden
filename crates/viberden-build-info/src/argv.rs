@@ -118,28 +118,51 @@ const fn parse_rustc_bool(val: &[u8]) -> Option<bool> {
     }
 }
 
+/// Compares a `-C`/`--codegen` option key against a canonical hyphenated name, treating `-` and `_`
+/// equivalently just as `rustc` does.
+const fn codegen_key_eq(key: &[u8], canonical: &[u8]) -> bool {
+    if key.len() != canonical.len() {
+        return false;
+    }
+    let mut a = key;
+    let mut b = canonical;
+    while let ([a0, a_rest @ ..], [b0, b_rest @ ..]) = (a, b) {
+        let norm_a = if *a0 == b'_' { b'-' } else { *a0 };
+        if norm_a != *b0 {
+            return false;
+        }
+        a = a_rest;
+        b = b_rest;
+    }
+    true
+}
+
+const fn codegen_key_in(key: &[u8], names: &[&[u8]]) -> bool {
+    let mut rest = names;
+    while let Some((&canonical, tail)) = rest.split_first() {
+        if codegen_key_eq(key, canonical) {
+            return true;
+        }
+        rest = tail;
+    }
+    false
+}
+
+const AMBIGUOUS_CODEGEN_KEYS: &[&[u8]] = &[
+    b"help",
+    b"llvm-args",
+    b"passes",
+    b"no-prepopulate-passes",
+    b"no-vectorize-loops",
+    b"no-vectorize-slp",
+    b"instrument-coverage",
+    b"profile-generate",
+    b"profile-use",
+    b"profile-sample-use",
+];
+
 const fn is_ambiguous_codegen_key(key: &[u8]) -> bool {
-    matches!(
-        key,
-        b"help"
-            | b"llvm-args"
-            | b"llvm_args"
-            | b"passes"
-            | b"no-prepopulate-passes"
-            | b"no_prepopulate_passes"
-            | b"no-vectorize-loops"
-            | b"no_vectorize_loops"
-            | b"no-vectorize-slp"
-            | b"no_vectorize_slp"
-            | b"instrument-coverage"
-            | b"instrument_coverage"
-            | b"profile-generate"
-            | b"profile_generate"
-            | b"profile-use"
-            | b"profile_use"
-            | b"profile-sample-use"
-            | b"profile_sample_use"
-    )
+    codegen_key_in(key, AMBIGUOUS_CODEGEN_KEYS)
 }
 
 const fn parse_codegen_opt(
@@ -154,7 +177,7 @@ const fn parse_codegen_opt(
     if key.is_empty() {
         return false;
     }
-    if matches!(key, b"opt-level" | b"opt_level") {
+    if codegen_key_eq(key, b"opt-level") {
         let Some(raw) = val_opt else {
             return false;
         };
@@ -164,7 +187,7 @@ const fn parse_codegen_opt(
         *opt_level = level;
         return true;
     }
-    if matches!(key, b"debug-assertions" | b"debug_assertions") {
+    if codegen_key_eq(key, b"debug-assertions") {
         match val_opt {
             None => {
                 *codegen_dbg = Some(true);
@@ -547,31 +570,26 @@ fn redact_remap_value(raw: &str) -> String {
     }
 }
 
+const OMITTED_CODEGEN_KEYS: &[&[u8]] = &[b"metadata", b"extra-filename", b"incremental"];
+
+const REDACTED_CODEGEN_KEYS: &[&[u8]] = &[
+    b"linker",
+    b"link-arg",
+    b"link-args",
+    b"profile-generate",
+    b"profile-use",
+    b"profile-sample-use",
+];
+
 fn sanitize_codegen_for_log(c_arg: &str) -> Option<String> {
     let (key, val_opt) = match c_arg.split_once('=') {
         Some((k, v)) => (k, Some(v)),
         None => (c_arg, None),
     };
-    if matches!(
-        key,
-        "metadata" | "extra-filename" | "extra_filename" | "incremental"
-    ) {
+    if codegen_key_in(key.as_bytes(), OMITTED_CODEGEN_KEYS) {
         return None;
     }
-    if matches!(
-        key,
-        "linker"
-            | "link-arg"
-            | "link_arg"
-            | "link-args"
-            | "link_args"
-            | "profile-generate"
-            | "profile_generate"
-            | "profile-use"
-            | "profile_use"
-            | "profile-sample-use"
-            | "profile_sample_use"
-    ) {
+    if codegen_key_in(key.as_bytes(), REDACTED_CODEGEN_KEYS) {
         return Some(match val_opt {
             Some(_) => format!("{key}=<redacted>"),
             None => key.to_owned(),

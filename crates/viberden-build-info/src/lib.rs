@@ -756,6 +756,10 @@ mod tests {
             "--crate-name\x1fviberden_cli\x1f--crate-type\x1fbin\x1f-C\x1fdebug-assertions=maybe\x1fmain.rs",
             "--crate-name\x1fviberden_cli\x1f--crate-type\x1fbin\x1f-C\x1fllvm-args=-O0\x1f-C\x1fopt-level=3\x1fmain.rs",
             "--crate-name\x1fviberden_cli\x1f--crate-type\x1fbin\x1f-C\x1fno-prepopulate-passes\x1f-C\x1fopt-level=3\x1fmain.rs",
+            "--crate-name\x1fviberden_cli\x1f--crate-type\x1fbin\x1f-C\x1fno_prepopulate-passes\x1f-C\x1fopt-level=3\x1fmain.rs",
+            "--crate-name\x1fviberden_cli\x1f--crate-type\x1fbin\x1f-C\x1fno-vectorize_loops\x1f-C\x1fopt-level=3\x1fmain.rs",
+            "--crate-name\x1fviberden_cli\x1f--crate-type\x1fbin\x1f-C\x1fno_vectorize-slp\x1f-C\x1fopt-level=3\x1fmain.rs",
+            "--crate-name\x1fviberden_cli\x1f--crate-type\x1fbin\x1f-C\x1fprofile_sample-use=/tmp/p.prof\x1f-C\x1fopt-level=3\x1fmain.rs",
             "--crate-name\x1fviberden_cli\x1f--crate-type\x1fbin\x1f--codegen=\x1fmain.rs",
             // Dangling two-token flag, empty token, NUL, wrong crate/type/target/input count.
             "--crate-name\x1fviberden_cli\x1f--crate-type\x1fbin\x1fmain.rs\x1f-C",
@@ -959,20 +963,22 @@ mod tests {
         assert!(line.contains("--remap-path-prefix=<redacted>=/src"));
         assert!(line.contains("--remap-path-prefix <redacted>=/dst\\r\\nline2"));
 
-        // Observed argv log redacts `@rsp`, `--remap-path-prefix`, and `-C linker=`,
-        // preserves unknown flags, and strips Cargo plumbing and input paths.
+        // Observed argv log redacts `@rsp`, `--remap-path-prefix`, and path-bearing `-C` keys
+        // (including mixed `-`/`_` spellings), preserves unknown flags, and strips Cargo plumbing.
         let mut obs_id = clean_id;
         obs_id.observed_rustc_argv = Some(
             "--crate-name\x1fviberden_cli\x1f--crate-type\x1fbin\x1f-C\x1fopt-level=3\x1f\
-             -C\x1flinker=/secret/my-ld\x1f--remap-path-prefix=/secret/ws=/src\x1f\
+             -C\x1fextra_filename=-deadbeef\x1f-C\x1flinker=/secret/my-ld\x1f\
+             -C\x1fprofile_sample-use=/secret/p.prof\x1f--remap-path-prefix=/secret/ws=/src\x1f\
              @secret.rsp\x1f--unknown-flag\x1fmain.rs",
         );
         obs_id.binary_build_confirmed = false;
         let obs_line = obs_id.format_header_line();
         assert!(!obs_line.contains("/secret"));
         assert!(!obs_line.contains("secret.rsp"));
+        assert!(!obs_line.contains("deadbeef"));
         assert!(obs_line.contains(
-            "rustflags=\"-C opt-level=3 -C linker=<redacted> --remap-path-prefix=<redacted>=/src @<redacted> --unknown-flag\""
+            "rustflags=\"-C opt-level=3 -C linker=<redacted> -C profile_sample-use=<redacted> --remap-path-prefix=<redacted>=/src @<redacted> --unknown-flag\""
         ));
         assert!(obs_line.contains("opt=unknown"));
         assert_eq!(ARGV_SEPARATOR, '\x1f');

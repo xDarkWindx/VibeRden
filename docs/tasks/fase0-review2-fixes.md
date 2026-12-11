@@ -5,6 +5,174 @@ revisados em `bc35bfd` com as lentes correção, imagem e desempenho. Grau entre
 correção de código entra com teste que falha sem ela (mutação no código tocado). Ordem sugerida:
 B → imagem → contrato → desempenho.
 
+## Desenho para implementação na dev
+
+**Escopo proposto, ainda sem implementação.** Primeiro fechar B1–B4 e I1–I6. Incluir já
+a parte de C8 necessária a B1. Depois executar os demais contratos, P4 e os menores em
+commits separados por efeito. P1–P3 ficam para medição com traces representativos. A porta
+para a Fase 1 continua sujeita à revisão dos resultados. Atualizar a partir da ponta de
+`origin/dev` por fast-forward quando possível, preservando alterações locais.
+
+### 1. B1 e C8 — decidir por extensão, concluir por ticket (§7.2–7.3)
+
+- Manter `source_work_seq` como teto da captura. Na emissão, o ledger gera fatias contendo
+  intervalo físico, deslocamento no staging e referência ao `ProducerArmToken` correspondente.
+  O token já contém página, dono, geração, trabalho e fence. Permitir várias gerações na
+  mesma página e várias fatias por token. Indexar por página e geração dentro do dono.
+  Recusar intervalos físicos sobrepostos, lacunas na cobertura pedida, tokens duplicados,
+  estranhos ou não usados, overflow e trabalho posterior ao teto. Dividir pedidos com
+  buracos em faixas produzidas. Validar a cobertura capturada antes de qualquer mutação.
+- No pouso, exigir conclusão da fence de cópia e dependência dos produtores capturados.
+  Intersectar cada fatia com as extensões ainda vivas da mesma identidade. Uma geração
+  substituída conta como inativa. Comparar produtores e pousos mais novos com o trabalho
+  da extensão, subtrair escritas CPU posteriores e preservar os offsets originais.
+  Acrescentar `work_seq` a `LandingCopy` e gravá-lo em `landed_work_seq`. Só juntar cópias
+  com mesma origem e sequência, contíguas no destino e no staging.
+- Preparar o desarme por token sobre as fatias capturadas ainda correspondentes, inclusive
+  bytes superados por escritor mais novo. Desarmar só após cópia bem-sucedida. Pré-validar
+  todos os limites e a transição antes da cópia. Em erro, preservar a possibilidade de
+  retry. Calcular a proteção final da página uma vez considerando todos os donos restantes.
+  Uma nova leitura deve resolver bytes, aguardar uma fence identificada ou devolver erro.
+- C8 restante em separado. Revalidar o mapeamento em `watch_write_span` antes de alterar
+  o ledger. Recusar remoção de dono com bytes vivos no caminho exato. Se houver descarte
+  autorizado em recuperação, registrar motivo, dono e bytes descartados.
+- **Aceite.** B1 nas duas ordens e com sobreposição parcial. Duas gerações disjuntas da
+  mesma página, rearme entre emissão e pouso, CPU no meio da fatia, staging curto seguido
+  de retry e segunda leitura sem repetição da mesma trap. Testar remapeamento e remoção.
+
+### 2. B3 — confirmar o executável em build controlado (§10)
+
+- Usar `xtask` para compilar o CLI com um wrapper final do `rustc`. O wrapper observa os
+  argumentos da invocação do binário, repassa-os intactos e fornece os dados ao próprio
+  processo de compilação via ambiente lido por `option_env!` no binário. Conservar o
+  `build.rs` para metadados declarados. Não usar seus flags como prova do comando final.
+- Isolar artefatos controlados dos avulsos, limpar dados de confirmação herdados e exigir
+  uma invocação observada para o binário desta execução. Usar diretório de saída novo
+  para cada verificação controlada do CLI, sem recompilar o próprio xtask recursivamente.
+  Recusar cadeia de wrappers não observável. Conferir
+  pacote, alvo, perfil, revisão, árvore limpa para benchmark e `cfg!(debug_assertions)`.
+  Resolver flags em ordem, inclusive `-O` como 3 e formas de `-C` e `--codegen`. Argumento
+  indireto ou ambíguo que impeça a prova invalida a confirmação. Sanitizar o log.
+- Build avulso continua executável com `binary_confirmed=false`, `benchmark_clean=false`
+  e otimização efetiva desconhecida quando só há a declaração do Cargo. Build confirmado
+  exige ainda release limpo, opt 2 ou 3 e assertions desligadas para benchmark. Manter
+  a validade da sessão separada. O estágio 6 de `xtask check` deve executar o CLI controlado
+  em debug e preservar a exigência de confirmação em `parse_replay_stage_output`.
+- **Aceite.** Testar executáveis reais de release avulso e controlado, o comando de B3,
+  overrides conflitantes, debug controlado, árvore suja e alternância controlado → avulso
+  sem limpeza manual. Só o release confirmado que satisfaz todos os critérios é elegível.
+
+### 3. B2, B4 e Imagem — definir a origem e verificar o destino (§8.4 e §9)
+
+1. **B4/I3.** Validar o lastro físico da imagem antes de criar o handle. Ordenar uma
+   cópia dos intervalos para detectar interseções internas sem mudar a ordem virtual.
+   Antes de ler vértices da RAM, traduzir toda a faixa e recusar interseção com imagens
+   produzidas pela GPU, inclusive clear pendente. Preservar aliases válidos da GMMU.
+2. **B2.** Exigir clear integral no primeiro uso. Recusar clear parcial inicial, LOAD ou
+   present indefinido antes de emitir comandos para o alvo. Após inicialização integral
+   permitir operações parciais que preservem o restante. Manter estado provisório durante
+   a gravação, publicar após submit bem-sucedido e descartar no aborto anterior ao submit.
+   Uma imagem recriada começa indefinida. Testar também falha de submit e retry.
+3. **I1/I6.** Separar RGBA8 do guest do par negociado da superfície. Preferir RGBA8 UNORM,
+   depois BGRA8 UNORM, ambos com SRGB_NONLINEAR. Exigir uso e recursos de formato para a
+   operação selecionada. Transportar o filtro efetivo por valor. Bilinear usa LINEAR,
+   nearest usa NEAREST. Liberar nearest no CLI só com suporte completo e ajuste de §9.
+   Recusar modos não suportados. Cópia direta apenas com formato e tamanho iguais.
+   Mudança de canais exige conversão por blit. Em escala de recorte, isolar o recorte antes
+   do filtro linear para não amostrar texels externos.
+4. **I2/I5.** Usar imagem intermediária do tamanho e formato negociados, com TRANSFER_DST
+   e TRANSFER_SRC. Após escala/conversão, sincronizar escrita → leitura de transferência.
+   Dela saem uma cópia idêntica para a swapchain e outra para staging. Assim basta
+   TRANSFER_DST na superfície. Sincronizar reutilização do buffer antes da escrita e
+   escrita → leitura host antes de mapear após a fence. Executar sync validation explicitamente
+   com `VkValidationFeaturesEXT` na suíte Vulkan e falhar se a validação pedida faltar.
+   Investigar a primeira operação conflitante do diagnóstico I5 antes de escolher barreiras.
+5. **I2/I4.** Hash XXH3-128 sobre linhas compactas RGBA8 na ordem final, sem padding,
+   normalizando BGRA em CPU. Comparar também largura e altura finais. Identificar no log
+   que a referência é a saída pré-WSI. Ela não verifica o compositor. Na assinatura pura,
+   preservar a relação entre alvos de pass e present por identidade canônica independente
+   da numeração local, incluindo crop, transformação e extensão. Se necessário, reconstruir
+   a identidade a partir do lastro físico no teste, inclusive para alvos criados antes de K.
+
+**Aceite.** Usar dois alvos, borda externa de cor distinta, canais R/B assimétricos e escala
+com amostras fora dos empates. Comparar contra pixels calculados independentemente, com
+tolerância explícita de até 1 unidade por canal para interpolação e igualdade na cópia.
+Exigir hashes idênticos no round-trip da mesma configuração. Inverter o alvo deve falhar.
+Cobrir resize, formato único BGRA, par de cor inválido e superfície só TRANSFER_DST.
+Registrar separadamente o que foi negociado em teste puro e executado em driver real.
+
+### 4. C1 e C7 — separar pacotes, submissão e liberação (§8.1 e §8.4)
+
+- **C1.** O Back traduz os acessos de `GpuOp`, valida que cada escrita de attachment está
+  vinculada e usa a decisão do tracker para emitir os limites de pass. Inicialmente,
+  fechar explicitamente por transferência quando um upload for obrigatório. Reutilizar
+  a versão já enviada somente com mesmo lastro, conteúdo e recurso válidos. Nesse caso,
+  manter o pass compatível aberto. Contar a causa real de cada fechamento uma única vez.
+  Preservar a ordem e nunca mover upload sobre escrita observável. Testar dois draws com
+  dados iguais, alteração entre draws, mudança de alvo e realimentação. Conferir sequência
+  de pacotes, contadores e pixels. Nenhum upload dentro do pass.
+- **C7.** O replay puro emite intenção de present. Mover a posse dos slots para a execução,
+  onde há fences reais. Em `exact`, começar com um slot por política síncrona. Reservar
+  antes do submit, obter o número livre após reserva e vincular slot, geração, quadro e
+  fence ao sucesso do submit. Remover a constante do pacote pré-gravado. Fechar o ciclo
+  do guest só com prova de conclusão da leitura daquele slot. Antes do submit, abortar
+  devolve a reserva. Depois dele, erro de present mantém a retenção até conclusão ou
+  recuperação explícita. Testar fila cheia, fence anterior, geração vencida e dupla liberação.
+
+### 5. C3–C5 — concentrar a alteração na sessão (§3 e §10)
+
+- Enfileirar pedidos de política no controle. Só o dono da sessão aplica o lote dentro de
+  uma chamada de escopo limitado na fronteira, antes de admitir o próximo quadro. Guardar
+  a capacidade em tipo privado emprestado, sem Clone nem construção por FrameId. O fim da
+  chamada encerra a autorização. Revalidar o estado ao aplicar e invalidar em retomada,
+  troca de superfície ou encerramento. Não reativar automaticamente política rebaixada.
+- Separar pausa solicitada de pausa observada. Bloquear novas admissões e aguardar os
+  reconhecimentos dos produtores ativos e o fim do trabalho afetado pela mudança. No modo
+  síncrono, confirmar no retorno ao dono sem operação ativa. Idle real também admite o lote.
+  Testar pedido antes do reconhecimento, retomada, troca de sessão e fronteira vencida.
+- C4/C5 em commits próprios. Expor eventos de saúde e estatísticas monotônicas, snapshots
+  somente leitura e comandos de política validados. Remover acesso mutável irrestrito e
+  reset público. Verificar que uma sessão invalidada permanece assim até seu encerramento
+  e que a próxima inicia limpa.
+
+### 6. C6 — esperar a condição correta (§5.3)
+
+A timeline do submit permite reciclar staging e liberar a origem do guest. A apresentação
+WSI tem vida própria. No quadro, aguardar apenas a fence necessária. Em timeout ou erro
+reter recursos e propagar o resultado, sem fallback silencioso para fila ociosa. Em resize,
+aposentar a swapchain antiga com seus semáforos até prova de conclusão da apresentação
+(por exemplo, present fence de swapchain maintenance quando disponível). Sem essa extensão,
+usar a prova de reapresentação segura quando a primeira imagem apresentada na sucessora
+for readquirida com acquire concluído na mesma fila, mantendo a cadeia de aposentadas até lá.
+Limitar a retenção e devolver erro explícito se não houver progresso. Em falha de present
+sem prova, conservar recursos para recuperação. Dreno global só nas fronteiras de §5.3,
+com motivo e contador. Testar resize consecutivo, timeout, erro após submit, device lost
+e encerramento com pendências. Conferir ausência de espera global no caminho do quadro.
+
+### 7. C9 e P4 — limitar materialização antes de mudar o codec (§9)
+
+- Nesta fase manter o documento decodificado sob `VrTraceLimits`. Verificar checksum,
+  estrutura, referências e fim do arquivo inteiro. Contar presents válidos e rejeitar
+  N acima do total antes de renderizar. Para `--frames N`, produzir pacotes só até o N-ésimo
+  present. Declarar no relatório quantos quadros foram executados. A validação estrutural
+  do restante não implica execução semântica. Preservar a incompatibilidade com `--record`.
+- Acrescentar a `ReplayLimits` tetos configuráveis e não nulos de pacotes acumulados e
+  bytes materializados. Como ponto de partida para o sintético, 262 144 pacotes e 64 MiB
+  de materialização por replay. São limites de proteção propostos, sem promessa sobre RSS.
+  Somar com aritmética verificada antes de reservar, ler ou clonar. Cobrir pacotes, uploads,
+  metadados por quadro e cópias do gravador. Liberar o resultado A após extrair os digests e
+  o trace necessário para B. Reportar limite, solicitado e quadro. Nunca truncar em silêncio.
+- **Aceite.** Limite exato e limite + 1 em ambos os eixos, inclusive muitos quadros pequenos,
+  um upload grande, recorte gravado e sufixo corrompido após N. Repetir P4 com os mesmos
+  arquivos, comparar hash e contar pacotes gerados. O prefixo de um quadro deve gerar o
+  mesmo número de pacotes nos dois casos. Medir a parcela residual do documento antes de
+  propor streaming do codec.
+
+**Fechamento.** Cada correção passa por teste de regressão no componente real, mutação
+aplicável, revisão do diff e `cargo xtask check`. Atualizar contratos permanentes em
+`architecture.md` junto da implementação. Em C2, retirar o quirk sem evidência se a fonte
+não for demonstrada. Tratar os itens menores independentes depois das dependências acima.
+
 ## Alcance e evidências
 
 Em `7e74647`, o código continua igual ao de `bc35bfd`. O `cargo xtask check` passou com

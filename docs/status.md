@@ -15,7 +15,8 @@ Atualizado: 2026-12-11 · branch `dev`
 revisão consolidada até `7e74647` identificou quatro bloqueantes (pouso de readback, present além
 da área inicializada, `opt` confirmado diferente do aplicado e sobreposição física dentro da mesma
 imagem). Evidências e pendências de imagem, contrato e desempenho em [`docs/tasks/fase0-review2-fixes.md`](tasks/fase0-review2-fixes.md).
-Próximo passo: fechar B1–B4 e a seção Imagem; só então porta para `main` e **Fase 1**.
+Seguir o [desenho de implementação](tasks/fase0-review2-fixes.md#desenho-para-implementação-na-dev)
+para fechar B1–B4 e Imagem antes de avaliar a promoção à `main` e a **Fase 1**.
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |

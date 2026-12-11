@@ -101,8 +101,28 @@ fn push_path_front(queue: &mut VecDeque<PendingComp>, p: &Path) {
     }
 }
 
+/// Normalizes the longest existing ancestor of `path` via `fs::canonicalize` (resolving
+/// platform-specific representations such as Windows NTFS case/8.3 names and `\\?\` prefixes)
+/// and re-appends the remaining nonexistent tail components.
+fn normalize_existing_prefix(path: &Path) -> Result<PathBuf, String> {
+    let (mut cur, mut tail) = (path, Vec::new());
+    while !cur.exists() {
+        let (Some(name), Some(parent)) = (cur.file_name(), cur.parent()) else {
+            return Ok(path.to_path_buf());
+        };
+        tail.push(name.to_os_string());
+        cur = parent;
+    }
+    let mut canon = fs::canonicalize(cur).map_err(|e| err_ctx("canonicalize", e))?;
+    for seg in tail.into_iter().rev() {
+        canon.push(seg);
+    }
+    Ok(canon)
+}
+
 /// Resolves `path` component-by-component left-to-right, expanding live and dangling symlinks
-/// before collapsing any subsequent `..` components, with an explicit hop cap against loops.
+/// before collapsing any subsequent `..` components, with an explicit hop cap against loops,
+/// then normalizes the longest existing prefix via `fs::canonicalize`.
 pub(crate) fn canonicalize_for_collision(path: &Path) -> Result<PathBuf, String> {
     let mut queue = VecDeque::new();
     push_path_front(&mut queue, path);
@@ -140,7 +160,7 @@ pub(crate) fn canonicalize_for_collision(path: &Path) -> Result<PathBuf, String>
             }
         }
     }
-    Ok(resolved)
+    normalize_existing_prefix(&resolved)
 }
 
 #[cfg(unix)]
@@ -270,7 +290,7 @@ fn stage_sibling_temp_file_with_seq(
 ) -> Result<TempFileGuard, String> {
     let dir = match parent_dir_to_create(dst) {
         Some(parent) => {
-            fs::create_dir_all(parent).map_err(|e| err_ctx("create record dir", e))?;
+            fs::create_dir_all(parent).map_err(|e| err_ctx("create output dir", e))?;
             parent
         }
         None => Path::new("."),
@@ -294,15 +314,15 @@ fn stage_sibling_temp_file_with_seq(
                 let write_res = file.write_all(bytes).and_then(|()| file.flush());
                 // Close handle before returning Err so Windows allows TempFileGuard to unlink it.
                 drop(file);
-                write_res.map_err(|e| err_ctx("write staged recorded trace", e))?;
+                write_res.map_err(|e| err_ctx("write staged output", e))?;
                 return Ok(guard);
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(err_ctx("create staged recorded trace", e)),
+            Err(e) => return Err(err_ctx("create staged output", e)),
         }
     }
     Err(String::from(
-        "failed to allocate unique staging file for recorded trace",
+        "failed to allocate unique staging file for staged output",
     ))
 }
 
@@ -630,9 +650,10 @@ mod tests {
     use super::{
         FrameDigest, RenderRunDigest, canonicalize_for_collision, check_all_path_collisions,
         format_hashes_file, format_replay_report, max_trace_file_bytes, merge_validation_reports,
-        parent_dir_to_create, paths_refer_to_same_file, publish_atomic_file, read_bounded_file,
-        resolve_cli_policy, stage_sibling_temp_file, stage_sibling_temp_file_with_seq,
-        staging_base_prefix, verify_and_publish_record_with, verify_round_trip_hashes,
+        normalize_existing_prefix, parent_dir_to_create, paths_refer_to_same_file,
+        publish_atomic_file, read_bounded_file, resolve_cli_policy, stage_sibling_temp_file,
+        stage_sibling_temp_file_with_seq, staging_base_prefix, verify_and_publish_record_with,
+        verify_round_trip_hashes,
     };
     use crate::args::RecordArgs;
 
@@ -1073,6 +1094,22 @@ mod tests {
         symlink(&loop_a, &loop_b).unwrap();
         let loop_err = canonicalize_for_collision(&loop_a).unwrap_err();
         assert!(loop_err.contains("symlink loop"), "got: {loop_err}");
+
+        // (e) `normalize_existing_prefix` canonicalizes live symlink prefixes and nonexistent tails.
+        let real_file = real_sub.join("existing.txt");
+        fs::write(&real_file, b"ok").unwrap();
+        assert_eq!(
+            normalize_existing_prefix(&link_sub.join("existing.txt")).unwrap(),
+            fs::canonicalize(&real_file).unwrap()
+        );
+        assert_eq!(
+            normalize_existing_prefix(&link_sub.join("future/file.txt")).unwrap(),
+            fs::canonicalize(&real_sub).unwrap().join("future/file.txt")
+        );
+        assert_eq!(
+            normalize_existing_prefix(Path::new("")).unwrap(),
+            PathBuf::from("")
+        );
     }
 
     fn count_staging_temps(dir: &Path) -> usize {
@@ -1160,15 +1197,21 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
+            struct RestorePerms(PathBuf);
+            impl Drop for RestorePerms {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
             let ro_dir = tmp.0.join("ro_dir");
             fs::create_dir_all(&ro_dir).unwrap();
+            let _restore = RestorePerms(ro_dir.clone());
             fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
             let open_err = stage_sibling_temp_file(&ro_dir.join("child.vrtrace"), b"x")
                 .err()
                 .unwrap();
-            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
             assert!(
-                open_err.contains("create staged recorded trace:"),
+                open_err.contains("create staged output:"),
                 "got: {open_err}"
             );
         }

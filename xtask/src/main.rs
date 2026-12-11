@@ -18,7 +18,7 @@ use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use rules::{
     CheckOptions, CliCommand, CrateLayer, CrateManifestInfo, ReplayStageSummary, TestSummary,
     check_mutants_outcomes, check_tracked_paths_nul, find_forbidden_pure_deps,
-    find_untracked_rust_or_workspace_files, format_replay_stage_failure,
+    find_untracked_rust_or_workspace_files, format_replay_stage_failure, format_test_stage_failure,
     has_tracked_or_workspace_changes, parse_args, parse_cargo_test_counts, parse_crate_manifest,
     parse_replay_stage_output, parse_workspace_members, select_mutants_diff_args,
     select_windows_non_pure_cross_check_crates, usage, validate_required_workspace_crates,
@@ -251,7 +251,7 @@ fn run_tests_with_count_guard(
             err_line(stderr.trim_end());
         }
         if !ok {
-            return Err(format!("`cargo test -p {pkg}` exited with failure"));
+            return Err(format_test_stage_failure(pkg, cfg!(target_os = "linux")));
         }
 
         let pkg_summary = parse_cargo_test_counts(&stdout);

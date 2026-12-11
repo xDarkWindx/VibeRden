@@ -780,13 +780,21 @@ pub(crate) fn validate_required_workspace_crates(member_names: &[&str]) -> Resul
     ))
 }
 
+const LINUX_HEADLESS_VULKAN_HINT: &str = "\nhint: on headless Linux ensure Vulkan software driver and layers are installed \
+     (mesa-vulkan-drivers, vulkan-validationlayers, spirv-tools; see docs/tools.md)";
+
 pub(crate) fn format_replay_stage_failure(status: &str, stderr: &str, is_linux: bool) -> String {
     let mut msg = format!("viberden-cli replay failed ({status}):\n{stderr}");
     if is_linux {
-        msg.push_str(
-            "\nhint: on headless Linux ensure Vulkan software driver and layers are installed \
-             (mesa-vulkan-drivers, vulkan-validationlayers, spirv-tools; see docs/tools.md)",
-        );
+        msg.push_str(LINUX_HEADLESS_VULKAN_HINT);
+    }
+    msg
+}
+
+pub(crate) fn format_test_stage_failure(pkg: &str, is_linux: bool) -> String {
+    let mut msg = format!("`cargo test -p {pkg}` exited with failure");
+    if is_linux && matches!(pkg, "viberden-gpu-vk" | "viberden-cli") {
+        msg.push_str(LINUX_HEADLESS_VULKAN_HINT);
     }
     msg
 }
@@ -1575,5 +1583,22 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert!(win_msg.contains("exit status: 1"), "got: {win_msg}");
         assert!(win_msg.contains("device lost"), "got: {win_msg}");
         assert!(!win_msg.contains("mesa-vulkan-drivers"), "got: {win_msg}");
+
+        for vk_pkg in ["viberden-gpu-vk", "viberden-cli"] {
+            let linux_test = super::format_test_stage_failure(vk_pkg, true);
+            assert!(linux_test.contains(vk_pkg), "got: {linux_test}");
+            assert!(
+                linux_test.contains("mesa-vulkan-drivers"),
+                "got: {linux_test}"
+            );
+            let win_test = super::format_test_stage_failure(vk_pkg, false);
+            assert!(!win_test.contains("mesa-vulkan-drivers"), "got: {win_test}");
+        }
+        let pure_test = super::format_test_stage_failure("viberden-types", true);
+        assert!(pure_test.contains("viberden-types"), "got: {pure_test}");
+        assert!(
+            !pure_test.contains("mesa-vulkan-drivers"),
+            "got: {pure_test}"
+        );
     }
 }

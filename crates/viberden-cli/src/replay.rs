@@ -103,24 +103,69 @@ pub(crate) fn canonicalize_for_collision(path: &Path) -> Result<PathBuf, String>
     Ok(canon)
 }
 
-pub(crate) fn check_record_path_collisions(
-    rec_path: &Path,
+#[cfg(unix)]
+fn existing_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    match fs::metadata(path) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(err_ctx("metadata", e)),
+    }
+}
+
+/// Returns `true` when `a` and `b` resolve to the same canonical path or (on Unix) the same
+/// existing `(dev, ino)` file identity (catching hard links as well as symlinks).
+pub(crate) fn paths_refer_to_same_file(a: &Path, b: &Path) -> Result<bool, String> {
+    if canonicalize_for_collision(a)? == canonicalize_for_collision(b)? {
+        return Ok(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Some(ma), Some(mb)) = (existing_metadata(a)?, existing_metadata(b)?) {
+            return Ok((ma.dev(), ma.ino()) == (mb.dev(), mb.ino()));
+        }
+    }
+    Ok(false)
+}
+
+/// Fail-closed collision check across all input and output paths (with or without `--record`).
+pub(crate) fn check_all_path_collisions(
     input_file: Option<&Path>,
     out_dir: &Path,
+    record_path: Option<&Path>,
 ) -> Result<(), String> {
-    let rec = canonicalize_for_collision(rec_path)?;
-    let (sum, hash) = (out_dir.join("summary.txt"), out_dir.join("hashes.txt"));
-    for p in [
-        Some(out_dir),
-        Some(sum.as_path()),
-        Some(hash.as_path()),
-        input_file,
-    ]
-    .into_iter()
-    .flatten()
+    if out_dir.exists() && !out_dir.is_dir() {
+        return Err(format!(
+            "`--out` path is not a directory: {}",
+            out_dir.display()
+        ));
+    }
+    if let Some(rec) = record_path
+        && rec.is_dir()
     {
-        if canonicalize_for_collision(p)? == rec {
-            return Err(format!("`--record` path collides with {}", p.display()));
+        return Err(format!("`--record` path is a directory: {}", rec.display()));
+    }
+    let sum = out_dir.join("summary.txt");
+    let hash = out_dir.join("hashes.txt");
+    let mut paths: Vec<(&str, &Path)> = Vec::with_capacity(5);
+    if let Some(input) = input_file {
+        paths.push(("input", input));
+    }
+    paths.push(("--out", out_dir));
+    paths.push(("summary.txt", sum.as_path()));
+    paths.push(("hashes.txt", hash.as_path()));
+    if let Some(rec) = record_path {
+        paths.push(("--record", rec));
+    }
+    for (idx, (la, pa)) in paths.iter().enumerate() {
+        for (lb, pb) in paths.get(idx.saturating_add(1)..).unwrap_or(&[]) {
+            if paths_refer_to_same_file(pa, pb)? {
+                return Err(format!(
+                    "path collision between `{la}` ({}) and `{lb}` ({})",
+                    pa.display(),
+                    pb.display()
+                ));
+            }
         }
     }
     Ok(())
@@ -337,9 +382,11 @@ pub(crate) fn run_replay(
         TraceInput::File(p) => Some(p.as_path()),
         TraceInput::SyntheticClearQuad { .. } => None,
     };
-    if let Some(rec) = &args.record {
-        check_record_path_collisions(&rec.out_trace, input_file, &args.out_dir)?;
-    }
+    check_all_path_collisions(
+        input_file,
+        &args.out_dir,
+        args.record.as_ref().map(|r| r.out_trace.as_path()),
+    )?;
     let limits = VrTraceLimits::default();
     let doc_a = match &args.input {
         TraceInput::File(path) => load_trace(path, &limits)?,
@@ -411,9 +458,10 @@ mod tests {
     use viberden_types::{FrameId, GpuFenceSeq};
 
     use super::{
-        FrameDigest, RenderRunDigest, canonicalize_for_collision, check_record_path_collisions,
+        FrameDigest, RenderRunDigest, canonicalize_for_collision, check_all_path_collisions,
         format_hashes_file, format_replay_report, max_trace_file_bytes, merge_validation_reports,
-        parent_dir_to_create, read_bounded_file, resolve_cli_policy, verify_round_trip_hashes,
+        parent_dir_to_create, paths_refer_to_same_file, read_bounded_file, resolve_cli_policy,
+        verify_round_trip_hashes,
     };
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -624,41 +672,145 @@ mod tests {
         assert!(nested.ends_with(Path::new("nonexistent_out/sub1/sub2/file.txt")));
 
         assert!(
-            check_record_path_collisions(&tmp.0.join("./A.vrtrace"), Some(&in_file), &out_dir)
+            check_all_path_collisions(Some(&in_file), &out_dir, Some(&tmp.0.join("./A.vrtrace")))
                 .is_err()
         );
-        assert!(check_record_path_collisions(&out_dir, Some(&in_file), &out_dir).is_err());
+        assert!(check_all_path_collisions(Some(&in_file), &out_dir, Some(&out_dir)).is_err());
         assert!(
-            check_record_path_collisions(&out_dir.join("./summary.txt"), Some(&in_file), &out_dir)
-                .is_err()
-        );
-        assert!(
-            check_record_path_collisions(
-                &out_dir.join("sub/../hashes.txt"),
+            check_all_path_collisions(
                 Some(&in_file),
-                &out_dir
+                &out_dir,
+                Some(&out_dir.join("./summary.txt"))
             )
             .is_err()
         );
         assert!(
-            check_record_path_collisions(&tmp.0.join("B.vrtrace"), Some(&in_file), &out_dir)
+            check_all_path_collisions(
+                Some(&in_file),
+                &out_dir,
+                Some(&out_dir.join("sub/../hashes.txt"))
+            )
+            .is_err()
+        );
+        assert!(
+            check_all_path_collisions(Some(&in_file), &out_dir, Some(&tmp.0.join("B.vrtrace")))
                 .is_ok()
         );
+        // Existing directory for `--out` is valid when no files collide; existing regular file is rejected.
+        let existing_out = tmp.0.join("existing_out");
+        fs::create_dir_all(&existing_out).unwrap();
+        assert!(check_all_path_collisions(Some(&in_file), &existing_out, None).is_ok());
+        assert!(check_all_path_collisions(Some(&in_file), &in_file, None).is_err());
+        // Existing directory for `--record` (distinct from `--out`) is rejected.
+        let rec_dir = tmp.0.join("rec_dir");
+        fs::create_dir_all(&rec_dir).unwrap();
+        assert!(check_all_path_collisions(Some(&in_file), &out_dir, Some(&rec_dir)).is_err());
+        // Direct input <-> summary.txt / hashes.txt collisions WITHOUT `--record`.
+        assert!(
+            check_all_path_collisions(Some(&out_dir.join("summary.txt")), &out_dir, None).is_err()
+        );
+        assert!(
+            check_all_path_collisions(Some(&out_dir.join("hashes.txt")), &out_dir, None).is_err()
+        );
+        assert!(!out_dir.exists());
+    }
+
+    #[test]
+    fn path_collisions_detect_symlinks_hard_links_and_destination_aliases() {
+        let tmp = TestTempDir::new("links");
+        let in_file = tmp.0.join("in.vrtrace");
+        let other_file = tmp.0.join("other.vrtrace");
+        fs::write(&in_file, b"input-bytes").unwrap();
+        fs::write(&other_file, b"other-bytes").unwrap();
+        let missing_a = tmp.0.join("missing_a");
+        let missing_b = tmp.0.join("missing_b");
+
+        assert!(paths_refer_to_same_file(&in_file, &in_file).unwrap());
+        assert!(!paths_refer_to_same_file(&in_file, &other_file).unwrap());
+        assert!(!paths_refer_to_same_file(&in_file, &missing_a).unwrap());
+        assert!(!paths_refer_to_same_file(&missing_a, &missing_b).unwrap());
+
         #[cfg(unix)]
         {
+            use std::os::unix::fs::symlink;
+
+            // Symlink parent collision.
             let real_dir = tmp.0.join("real");
             let real_sub = real_dir.join("sub");
             fs::create_dir_all(&real_sub).unwrap();
             let real_target = real_dir.join("target.vrtrace");
             fs::write(&real_target, b"z").unwrap();
             let link_sub = tmp.0.join("link_sub");
-            std::os::unix::fs::symlink(&real_sub, &link_sub).unwrap();
+            symlink(&real_sub, &link_sub).unwrap();
             let via_symlink_parent = link_sub.join("../target.vrtrace");
             assert!(
-                check_record_path_collisions(&via_symlink_parent, Some(&real_target), &out_dir)
+                check_all_path_collisions(
+                    Some(&real_target),
+                    &tmp.0.join("unused_out"),
+                    Some(&via_symlink_parent)
+                )
+                .is_err()
+            );
+
+            // Symlink input <-> out/summary.txt and out/hashes.txt without --record.
+            let sym_sum_out = tmp.0.join("sym_sum_out");
+            fs::create_dir_all(&sym_sum_out).unwrap();
+            symlink(&in_file, sym_sum_out.join("summary.txt")).unwrap();
+            assert!(check_all_path_collisions(Some(&in_file), &sym_sum_out, None).is_err());
+
+            let sym_hash_out = tmp.0.join("sym_hash_out");
+            fs::create_dir_all(&sym_hash_out).unwrap();
+            symlink(&in_file, sym_hash_out.join("hashes.txt")).unwrap();
+            assert!(check_all_path_collisions(Some(&in_file), &sym_hash_out, None).is_err());
+
+            // Hard link input <-> out/summary.txt, out/hashes.txt, and --record.
+            let hl_sum_out = tmp.0.join("hl_sum_out");
+            fs::create_dir_all(&hl_sum_out).unwrap();
+            fs::hard_link(&in_file, hl_sum_out.join("summary.txt")).unwrap();
+            assert!(paths_refer_to_same_file(&in_file, &hl_sum_out.join("summary.txt")).unwrap());
+            assert!(check_all_path_collisions(Some(&in_file), &hl_sum_out, None).is_err());
+
+            let hl_hash_out = tmp.0.join("hl_hash_out");
+            fs::create_dir_all(&hl_hash_out).unwrap();
+            fs::hard_link(&in_file, hl_hash_out.join("hashes.txt")).unwrap();
+            assert!(check_all_path_collisions(Some(&in_file), &hl_hash_out, None).is_err());
+
+            let hl_rec = tmp.0.join("rec_hardlink.vrtrace");
+            fs::hard_link(&in_file, &hl_rec).unwrap();
+            assert!(
+                check_all_path_collisions(Some(&in_file), &tmp.0.join("fresh_out"), Some(&hl_rec))
                     .is_err()
             );
+
+            // Destination-to-destination collisions: summary.txt <-> hashes.txt (hard link & symlink).
+            let dest_hl = tmp.0.join("dest_hl");
+            fs::create_dir_all(&dest_hl).unwrap();
+            fs::write(dest_hl.join("summary.txt"), b"s").unwrap();
+            fs::hard_link(dest_hl.join("summary.txt"), dest_hl.join("hashes.txt")).unwrap();
+            assert!(check_all_path_collisions(None, &dest_hl, None).is_err());
+
+            let dest_sym = tmp.0.join("dest_sym");
+            fs::create_dir_all(&dest_sym).unwrap();
+            fs::write(dest_sym.join("hashes.txt"), b"h").unwrap();
+            symlink(dest_sym.join("hashes.txt"), dest_sym.join("summary.txt")).unwrap();
+            assert!(check_all_path_collisions(None, &dest_sym, None).is_err());
+
+            // --record hard-linked to out/summary.txt or out/hashes.txt.
+            let rec_hl_out = tmp.0.join("rec_hl_out");
+            fs::create_dir_all(&rec_hl_out).unwrap();
+            fs::write(rec_hl_out.join("summary.txt"), b"s").unwrap();
+            fs::write(rec_hl_out.join("hashes.txt"), b"h").unwrap();
+            let rec_sum_hl = tmp.0.join("rec_sum_hl.vrtrace");
+            let rec_hash_hl = tmp.0.join("rec_hash_hl.vrtrace");
+            fs::hard_link(rec_hl_out.join("summary.txt"), &rec_sum_hl).unwrap();
+            fs::hard_link(rec_hl_out.join("hashes.txt"), &rec_hash_hl).unwrap();
+            assert!(check_all_path_collisions(None, &rec_hl_out, Some(&rec_sum_hl)).is_err());
+            assert!(check_all_path_collisions(None, &rec_hl_out, Some(&rec_hash_hl)).is_err());
+
+            // Non-NotFound metadata error (ENOTDIR via file-as-parent) must fail closed, not return Ok(false).
+            let not_dir_err =
+                paths_refer_to_same_file(&in_file, &other_file.join("child")).unwrap_err();
+            assert!(not_dir_err.contains("metadata:"), "got: {not_dir_err}");
         }
-        assert!(!out_dir.exists());
     }
 }

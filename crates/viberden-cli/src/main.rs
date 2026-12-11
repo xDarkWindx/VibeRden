@@ -339,4 +339,88 @@ mod tests {
         );
         assert_ne!(se, b"");
     }
+
+    #[test]
+    fn run_cli_preserves_input_bytes_on_output_collisions_without_record() {
+        let tmp = TempDir::new("collide_intact");
+        let doc = viberden_gpu_core::build_synthetic_clear_quad_trace(1, 32, 32).unwrap();
+        let orig_bytes =
+            encode_trace(&doc, VrTraceCodec::Lz4Chunks, &VrTraceLimits::default()).unwrap();
+
+        // Direct collisions: input == out/summary.txt and input == out/hashes.txt WITHOUT --record.
+        for name in ["summary.txt", "hashes.txt"] {
+            let out_dir = tmp.0.join(format!("direct_{name}"));
+            fs::create_dir_all(&out_dir).unwrap();
+            let input = out_dir.join(name);
+            fs::write(&input, &orig_bytes).unwrap();
+            let (mut so, mut se) = (Vec::new(), Vec::new());
+            let args = s_args(&[
+                "replay",
+                &input.to_string_lossy(),
+                "--out",
+                &out_dir.to_string_lossy(),
+            ]);
+            assert_eq!(
+                run_cli(&args, Ok(None), &mut so, &mut se),
+                ExitCode::FAILURE
+            );
+            assert!(String::from_utf8_lossy(&se).contains("path collision"));
+            assert_eq!(fs::read(&input).unwrap(), orig_bytes);
+        }
+
+        // Symlink and hard-link collisions without --record (and hard-link with --record).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let input = tmp.0.join("src.vrtrace");
+            fs::write(&input, &orig_bytes).unwrap();
+            for (kind, name) in [
+                ("sym", "summary.txt"),
+                ("sym", "hashes.txt"),
+                ("hl", "summary.txt"),
+                ("hl", "hashes.txt"),
+            ] {
+                let out_dir = tmp.0.join(format!("{kind}_{name}"));
+                fs::create_dir_all(&out_dir).unwrap();
+                let dst = out_dir.join(name);
+                if kind == "sym" {
+                    symlink(&input, &dst).unwrap();
+                } else {
+                    fs::hard_link(&input, &dst).unwrap();
+                }
+                let (mut so, mut se) = (Vec::new(), Vec::new());
+                let args = s_args(&[
+                    "replay",
+                    &input.to_string_lossy(),
+                    "--out",
+                    &out_dir.to_string_lossy(),
+                ]);
+                assert_eq!(
+                    run_cli(&args, Ok(None), &mut so, &mut se),
+                    ExitCode::FAILURE
+                );
+                assert_eq!(fs::read(&input).unwrap(), orig_bytes);
+            }
+
+            let hl_rec = tmp.0.join("hl_rec.vrtrace");
+            fs::hard_link(&input, &hl_rec).unwrap();
+            let out_rec = tmp.0.join("out_hl_rec");
+            let (mut so, mut se) = (Vec::new(), Vec::new());
+            let args = s_args(&[
+                "replay",
+                &input.to_string_lossy(),
+                "--record",
+                &hl_rec.to_string_lossy(),
+                "--out",
+                &out_rec.to_string_lossy(),
+            ]);
+            assert_eq!(
+                run_cli(&args, Ok(None), &mut so, &mut se),
+                ExitCode::FAILURE
+            );
+            assert!(!out_rec.exists());
+            assert_eq!(fs::read(&input).unwrap(), orig_bytes);
+        }
+    }
 }

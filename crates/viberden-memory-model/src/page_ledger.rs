@@ -1360,16 +1360,22 @@ impl PageLedger {
             token,
             &[(GuestPAddr::new(page_start), ByteLen::new(GUEST_PAGE_SIZE))],
             confirmed_work_seq,
+            token.fence_seq,
         )
     }
 
     /// Disarms only matching extents of `token.owner` intersecting `ranges` within `token.page`,
     /// preserving untouched sub-ranges of the same page (`Rule 3–4`, `§7.3 Rule 1`).
+    ///
+    /// `completed_fence_seq` is the host GPU fence that physically completed for this readback
+    /// (which may be newer than `token.fence_seq`), used to retire completed `Landing` markers for
+    /// `token.owner` without disturbing newer in-flight readbacks (`entry_fence > completed_fence_seq`).
     pub fn disarm_gpu_producer_ranges(
         &mut self,
         token: ProducerArmToken,
         ranges: &[(GuestPAddr, ByteLen)],
         confirmed_work_seq: WorkSeq,
+        completed_fence_seq: GpuFenceSeq,
     ) -> Result<DisarmOutcome, PageLedgerError> {
         self.validate_page(token.page)?;
         for &(paddr, len) in ranges {
@@ -1401,6 +1407,8 @@ impl PageLedger {
         if !has_matching {
             self.counters.stale_disarm_rejections =
                 self.counters.stale_disarm_rejections.saturating_add(1);
+            self.clear_page_landing_for_owner(token.page, token.owner, Some(completed_fence_seq));
+            self.sync_page_producer_state(token.page);
             return Ok(DisarmOutcome::StaleSuperseded {
                 current_arm_gen: max_gen,
                 latest_work_seq: max_work,
@@ -1425,7 +1433,7 @@ impl PageLedger {
         };
 
         if owner_still_on_page {
-            self.clear_page_landing_for_owner(token.page, token.owner, Some(token.fence_seq));
+            self.clear_page_landing_for_owner(token.page, token.owner, Some(completed_fence_seq));
         } else {
             self.remove_owner_from_page_index(token.page, token.owner);
             self.clear_page_landing_for_owner(token.page, token.owner, None);
@@ -5195,7 +5203,7 @@ mod tests {
 
         assert_eq!(
             ledger
-                .disarm_gpu_producer_ranges(tok[0], &[], WorkSeq::new(5))
+                .disarm_gpu_producer_ranges(tok[0], &[], WorkSeq::new(5), GpuFenceSeq::new(1))
                 .unwrap(),
             DisarmOutcome::NotActive
         );
@@ -5205,6 +5213,7 @@ mod tests {
                     tok[0],
                     &[(GuestPAddr::new(PAGE), ByteLen::new(0x200))],
                     WorkSeq::new(5),
+                    GpuFenceSeq::new(1),
                 )
                 .unwrap(),
             DisarmOutcome::NotActive
@@ -5215,6 +5224,7 @@ mod tests {
                     tok[0],
                     &[(GuestPAddr::new(0x800), ByteLen::new(0x200))],
                     WorkSeq::new(5),
+                    GpuFenceSeq::new(1),
                 )
                 .unwrap(),
             DisarmOutcome::NotActive
@@ -5225,12 +5235,114 @@ mod tests {
                     tok[0],
                     &[(GuestPAddr::new(0x200), ByteLen::new(0x200))],
                     WorkSeq::new(4),
+                    GpuFenceSeq::new(1),
                 )
                 .unwrap(),
             DisarmOutcome::StaleSuperseded {
                 current_arm_gen: tok[0].arm_gen,
                 latest_work_seq: WorkSeq::new(5),
             }
+        );
+    }
+
+    #[test]
+    fn partial_and_superseded_readback_clears_completed_landing_but_preserves_newer_landing() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(4, host_4k, PageRewatchConfig::Always).unwrap();
+        let owner = test_buf_prod(122);
+
+        // Producer armed across the whole page with arm fence 5.
+        let (tok, _) = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::new(0),
+                ByteLen::new(PAGE),
+                WorkSeq::new(10),
+                GpuFenceSeq::new(5),
+            )
+            .unwrap();
+
+        // Partial readback of [0..0x40) issues a newer readback fence 10 (> arm fence 5).
+        let _ = ledger
+            .begin_landing(owner, &[PageIndex::ZERO], GpuFenceSeq::new(10))
+            .unwrap();
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Landing(GpuFenceSeq::new(10))
+        );
+
+        // Completing partial readback at fence 10 must clear Landing(10) back to Producer /
+        // DeviceDirty for the untouched [0x40..PAGE) remainder.
+        let outcome = ledger
+            .disarm_gpu_producer_ranges(
+                tok[0],
+                &[(GuestPAddr::new(0), ByteLen::new(0x40))],
+                WorkSeq::new(10),
+                GpuFenceSeq::new(10),
+            )
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            DisarmOutcome::Disarmed {
+                page_still_producer: true,
+                ..
+            }
+        ));
+        assert!(!ledger.has_landing_entry_for_test(PageIndex::ZERO));
+        let snap = ledger.page_snapshot(PageIndex::ZERO).unwrap();
+        assert_eq!(snap.protection_state, PageProtectionState::Producer);
+        assert_eq!(snap.visibility, VisibilityState::DeviceDirty);
+
+        // A newer in-flight landing (fence 15) must survive when an older readback fence (12) completes.
+        let _ = ledger
+            .begin_landing(owner, &[PageIndex::ZERO], GpuFenceSeq::new(15))
+            .unwrap();
+        let _ = ledger
+            .disarm_gpu_producer_ranges(
+                tok[0],
+                &[(GuestPAddr::new(0x40), ByteLen::new(0x40))],
+                WorkSeq::new(10),
+                GpuFenceSeq::new(12),
+            )
+            .unwrap();
+        assert!(ledger.has_landing_entry_for_test(PageIndex::ZERO));
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Landing(GpuFenceSeq::new(15))
+        );
+
+        // Superseded readback completing at fence 15 also retires Landing(15) back to Producer.
+        let _ = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::new(0x80),
+                ByteLen::new(0x80),
+                WorkSeq::new(20),
+                GpuFenceSeq::new(18),
+            )
+            .unwrap();
+        let stale = ledger
+            .disarm_gpu_producer_ranges(
+                tok[0],
+                &[(GuestPAddr::new(0x80), ByteLen::new(0x80))],
+                WorkSeq::new(10),
+                GpuFenceSeq::new(15),
+            )
+            .unwrap();
+        assert!(matches!(stale, DisarmOutcome::StaleSuperseded { .. }));
+        assert!(!ledger.has_landing_entry_for_test(PageIndex::ZERO));
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Producer
         );
     }
 

@@ -530,7 +530,12 @@ pub fn complete_readback_landing(
         .collect();
 
     for &token in &ticket.page_tokens {
-        match ledger.disarm_gpu_producer_ranges(token, &disarm_ranges, ticket.source_work_seq)? {
+        match ledger.disarm_gpu_producer_ranges(
+            token,
+            &disarm_ranges,
+            ticket.source_work_seq,
+            ticket.fence_seq,
+        )? {
             crate::page_ledger::DisarmOutcome::Disarmed {
                 protection_batch: disarm_batch,
                 ..

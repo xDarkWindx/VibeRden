@@ -10,7 +10,7 @@ use std::num::NonZeroU64;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use viberden_build_info::{BuildIdentity, CURRENT};
+use viberden_build_info::{BuildIdentity, include_binary_build_identity};
 use viberden_gpu_core::{
     RecordFromConfig, ReplayLimits, ReplayOutcome, TraceReplaySession, VrTraceCodec,
     VrTraceDocument, VrTraceLimits, Xxh3Hash128, build_synthetic_clear_quad_trace, decode_trace,
@@ -24,6 +24,7 @@ use viberden_types::{FrameId, GpuFenceSeq};
 
 use crate::args::{RecordArgs, ReplayArgs, TraceInput};
 
+const BINARY_BUILD_INFO: BuildIdentity = include_binary_build_identity!();
 const MAX_MERGED_MESSAGES: usize = 64;
 const MAX_STAGE_ATTEMPTS: u32 = 64;
 const MAX_STAGE_BASE_CHARS: usize = 32;
@@ -522,7 +523,7 @@ fn replay_doc(doc: &VrTraceDocument, from: Option<NonZeroU64>) -> Result<ReplayO
             doc,
             &RecordFromConfig {
                 from_frame,
-                producer_build: CURRENT.version_tag(),
+                producer_build: BINARY_BUILD_INFO.version_tag(),
             },
         ),
         None => sess.replay_document(doc),
@@ -633,7 +634,7 @@ pub(crate) fn run_replay(
         round_trip = Some((rec.from_frame, cmp));
     }
 
-    let report = format_replay_report(&CURRENT, &policies, &run_a, round_trip);
+    let report = format_replay_report(&BINARY_BUILD_INFO, &policies, &run_a, round_trip);
     fs::create_dir_all(&args.out_dir).map_err(|e| err_ctx("create out_dir", e))?;
     publish_atomic_file(&args.out_dir.join("summary.txt"), report.as_bytes())?;
     publish_atomic_file(
@@ -755,6 +756,7 @@ mod tests {
             target: "x86_64-unknown-linux-gnu",
             target_features: "sse2",
             rustflags: "",
+            binary_build_confirmed: true,
         };
         let policies = PolicySet::defaults();
         let f1 = digest(1, 64, 64, b"f1");
@@ -1389,5 +1391,16 @@ mod tests {
         assert_eq!((cmp2, merged2.warning_count), (2, 3));
         assert_eq!(fs::read(&fresh_dst).unwrap(), encoded);
         assert_eq!(count_staging_temps(&fresh_dir), 0);
+    }
+
+    #[test]
+    fn cli_binary_build_info_is_confirmed_on_cli_crate() {
+        let info = std::hint::black_box(super::BINARY_BUILD_INFO);
+        assert!(info.binary_build_confirmed);
+        assert_ne!(info.profile, "unknown");
+        assert_ne!(info.opt_level, "unknown");
+        assert_ne!(info.target, "unknown");
+        assert_eq!(info.debug_assertions, cfg!(debug_assertions));
+        assert!(!std::hint::black_box(viberden_build_info::CURRENT).binary_build_confirmed);
     }
 }

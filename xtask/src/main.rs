@@ -26,6 +26,8 @@ use rules::{
 
 const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
 const ANDROID_TARGET: &str = "aarch64-linux-android";
+const BINARY_BUILD_INFO: viberden_build_info::BuildIdentity =
+    viberden_build_info::include_binary_build_identity!();
 
 struct WorkspaceMember {
     rel_path: String,
@@ -488,7 +490,7 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
     let root = workspace_root()?;
     let cargo = cargo_bin();
 
-    out_line(&viberden_build_info::CURRENT.format_header_line());
+    out_line(&BINARY_BUILD_INFO.format_header_line());
 
     let members = load_workspace_members(&root)?;
     let member_paths: Vec<&str> = members.iter().map(|m| m.rel_path.as_str()).collect();

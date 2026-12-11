@@ -885,6 +885,7 @@ mod tests {
         target_features: "avx2,fma",
         rustc_version: "rustc 1.100.0",
         rustflags: "",
+        binary_build_confirmed: true,
     };
 
     #[test]

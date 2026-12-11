@@ -28,9 +28,15 @@ pub struct BuildIdentity {
     pub target_features: &'static str,
     /// Decoded `CARGO_ENCODED_RUSTFLAGS` (space-separated; empty when unset).
     pub rustflags: &'static str,
+    /// `true` iff profile, optimization, debug assertions, target, and flags were confirmed on
+    /// the final binary crate (rather than inherited unconfirmed from `viberden-build-info`).
+    pub binary_build_confirmed: bool,
 }
 
-/// Identity of the currently running build.
+/// Workspace/library build identity captured when compiling `viberden-build-info`.
+///
+/// Marks `binary_build_confirmed = false` so benchmarks fail closed unless the final binary
+/// crate captures its own compile settings via [`include_binary_build_identity!`].
 pub const CURRENT: BuildIdentity = BuildIdentity {
     git_sha: GIT_SHA,
     git_dirty: GIT_DIRTY,
@@ -41,9 +47,116 @@ pub const CURRENT: BuildIdentity = BuildIdentity {
     target: TARGET,
     target_features: TARGET_FEATURES,
     rustflags: RUSTFLAGS,
+    binary_build_confirmed: false,
 };
 
+/// Includes the [`BuildIdentity`] generated in `OUT_DIR/viberden_binary_build_info.rs` by the
+/// calling binary crate's `build.rs`.
+///
+/// Using an `OUT_DIR`-generated file instead of `cargo::rustc-env` prevents parent processes
+/// (such as `cargo run -p xtask` spawning child `cargo` commands) or ambient shell variables from
+/// leaking or spoofing another crate's build metadata. The included expression evaluates
+/// `env!("CARGO_PKG_NAME")` and `cfg!(debug_assertions)` inside the final binary crate.
+#[macro_export]
+macro_rules! include_binary_build_identity {
+    () => {
+        include!(concat!(env!("OUT_DIR"), "/viberden_binary_build_info.rs"))
+    };
+}
+
+const fn str_eq(a: &str, b: &str) -> bool {
+    let mut ab = a.as_bytes();
+    let mut bb = b.as_bytes();
+    while let ([a0, a_rest @ ..], [b0, b_rest @ ..]) = (ab, bb) {
+        if *a0 != *b0 {
+            return false;
+        }
+        ab = a_rest;
+        bb = b_rest;
+    }
+    ab.is_empty() && bb.is_empty()
+}
+
+const fn validate_known_token(val: Option<&'static str>) -> (&'static str, bool) {
+    match val {
+        Some(v) if !v.is_empty() && !matches!(v.as_bytes(), b"unknown") => (v, true),
+        _ => ("unknown", false),
+    }
+}
+
 impl BuildIdentity {
+    /// Combines workspace git/compiler metadata with compile-time metadata captured from the
+    /// final binary crate's `build.rs`.
+    ///
+    /// Fails closed (`binary_build_confirmed = false`) whenever any required binary variable is
+    /// absent/unknown, `script_pkg_name` disagrees with `crate_pkg_name`, or
+    /// `build_script_debug_assertions` disagrees with `cfg_debug_assertions` (for example when
+    /// extra `cargo rustc -- -C debug-assertions=yes` flags bypass `build.rs`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit compile-time binary metadata tuple injected by include_binary_build_identity!"
+    )]
+    #[must_use]
+    pub const fn from_binary_env(
+        workspace: &Self,
+        script_pkg_name: Option<&'static str>,
+        crate_pkg_name: &'static str,
+        profile: Option<&'static str>,
+        opt_level: Option<&'static str>,
+        target: Option<&'static str>,
+        target_features: Option<&'static str>,
+        rustflags: Option<&'static str>,
+        build_script_debug_assertions: Option<&'static str>,
+        cfg_debug_assertions: bool,
+    ) -> Self {
+        let pkg_ok = match script_pkg_name {
+            Some(name) if !name.is_empty() => str_eq(name, crate_pkg_name),
+            _ => false,
+        };
+        let (resolved_profile, profile_ok) = validate_known_token(profile);
+        let (resolved_opt, opt_ok) = validate_known_token(opt_level);
+        let (resolved_target, target_ok) = validate_known_token(target);
+        let (resolved_features, features_ok) = match target_features {
+            Some(v) => (v, true),
+            None => ("", false),
+        };
+        let (resolved_flags, flags_ok) = match rustflags {
+            Some(v) => (v, true),
+            None => ("", false),
+        };
+        let parsed_script_debug = match build_script_debug_assertions {
+            Some(s) if matches!(s.as_bytes(), b"true") => Some(true),
+            Some(s) if matches!(s.as_bytes(), b"false") => Some(false),
+            _ => None,
+        };
+        let (debug_assertions, debug_ok) = match parsed_script_debug {
+            Some(script_val) => (
+                cfg_debug_assertions || script_val,
+                script_val == cfg_debug_assertions,
+            ),
+            None => (cfg_debug_assertions, false),
+        };
+
+        Self {
+            git_sha: workspace.git_sha,
+            git_dirty: workspace.git_dirty,
+            rustc_version: workspace.rustc_version,
+            profile: resolved_profile,
+            opt_level: resolved_opt,
+            debug_assertions,
+            target: resolved_target,
+            target_features: resolved_features,
+            rustflags: resolved_flags,
+            binary_build_confirmed: pkg_ok
+                && profile_ok
+                && opt_ok
+                && target_ok
+                && features_ok
+                && flags_ok
+                && debug_ok,
+        }
+    }
+
     /// Returns `<sha>` for a clean tree or `<sha>-dirty` when uncommitted changes were present.
     #[must_use]
     pub fn version_tag(&self) -> String {
@@ -54,16 +167,87 @@ impl BuildIdentity {
         }
     }
 
-    /// Returns `true` only when the build is clean, comes from a known commit and compiler,
-    /// uses `release` at `opt_level` 2 or 3, and has `debug_assertions` disabled.
+    /// Returns the effective optimization level after applying any `opt-level` / `-O` overrides
+    /// present in `rustflags` (last flag wins, matching `rustc`).
     #[must_use]
-    pub const fn is_benchmark_clean(&self) -> bool {
-        !self.git_dirty
-            && !self.debug_assertions
+    pub fn effective_opt_level(&self) -> &str {
+        let mut effective = self.opt_level;
+        let mut expect_codegen_arg = false;
+        for token in self.rustflags.split_whitespace() {
+            if expect_codegen_arg {
+                expect_codegen_arg = false;
+                if let Some(level) = strip_opt_level_arg(token) {
+                    effective = level;
+                }
+                continue;
+            }
+            if token == "-C" {
+                expect_codegen_arg = true;
+            } else if token == "-O" {
+                effective = "2";
+            } else if let Some(c_arg) = token.strip_prefix("-C")
+                && let Some(level) = strip_opt_level_arg(c_arg)
+            {
+                effective = level;
+            }
+        }
+        effective
+    }
+
+    /// Returns `true` iff `debug_assertions` is enabled directly or via `rustflags`
+    /// (`-C debug-assertions[=...]` or `--cfg[=]debug_assertions`, last flag wins).
+    #[must_use]
+    pub fn effective_debug_assertions(&self) -> bool {
+        if self.debug_assertions {
+            return true;
+        }
+        let mut flag_override: Option<bool> = None;
+        let mut expect_codegen_arg = false;
+        let mut expect_cfg_arg = false;
+        for token in self.rustflags.split_whitespace() {
+            if expect_codegen_arg {
+                expect_codegen_arg = false;
+                if let Some(enabled) = parse_debug_assertions_c_arg(token) {
+                    flag_override = Some(enabled);
+                }
+                continue;
+            }
+            if expect_cfg_arg {
+                expect_cfg_arg = false;
+                if token == "debug_assertions" {
+                    flag_override = Some(true);
+                }
+                continue;
+            }
+            if token == "-C" {
+                expect_codegen_arg = true;
+            } else if token == "--cfg" {
+                expect_cfg_arg = true;
+            } else if let Some(c_arg) = token.strip_prefix("-C") {
+                if let Some(enabled) = parse_debug_assertions_c_arg(c_arg) {
+                    flag_override = Some(enabled);
+                }
+            } else if let Some(cfg_arg) = token.strip_prefix("--cfg=")
+                && cfg_arg == "debug_assertions"
+            {
+                flag_override = Some(true);
+            }
+        }
+        flag_override.unwrap_or(false)
+    }
+
+    /// Returns `true` only when the final binary build is confirmed, clean, comes from a known
+    /// commit and compiler, uses `release` at effective `opt_level` 2 or 3, and has
+    /// `debug_assertions` disabled.
+    #[must_use]
+    pub fn is_benchmark_clean(&self) -> bool {
+        self.binary_build_confirmed
+            && !self.git_dirty
+            && !self.effective_debug_assertions()
             && !matches!(self.git_sha.as_bytes(), b"" | b"unknown")
             && !matches!(self.rustc_version.as_bytes(), b"" | b"unknown")
             && matches!(self.profile.as_bytes(), b"release")
-            && matches!(self.opt_level.as_bytes(), b"2" | b"3")
+            && matches!(self.effective_opt_level().as_bytes(), b"2" | b"3")
     }
 
     /// Formats the fixed single-line build header emitted at the start of every session log.
@@ -73,15 +257,31 @@ impl BuildIdentity {
         let safe_rustc = escape_log_quoted(self.rustc_version);
         let safe_flags = escape_log_quoted(&sanitize_rustflags_for_log(self.rustflags));
         format!(
-            "VibeRden build={} profile={} opt={} debug_assertions={} target={} target_features=\"{safe_features}\" rustc=\"{safe_rustc}\" rustflags=\"{safe_flags}\" benchmark_clean={}",
+            "VibeRden build={} profile={} opt={} debug_assertions={} target={} target_features=\"{safe_features}\" rustc=\"{safe_rustc}\" rustflags=\"{safe_flags}\" binary_confirmed={} benchmark_clean={}",
             self.version_tag(),
             self.profile,
-            self.opt_level,
-            self.debug_assertions,
+            self.effective_opt_level(),
+            self.effective_debug_assertions(),
             self.target,
+            self.binary_build_confirmed,
             self.is_benchmark_clean(),
         )
     }
+}
+
+fn strip_opt_level_arg(arg: &str) -> Option<&str> {
+    arg.strip_prefix("opt-level=")
+        .or_else(|| arg.strip_prefix("opt_level="))
+}
+
+fn parse_debug_assertions_c_arg(arg: &str) -> Option<bool> {
+    if matches!(arg, "debug-assertions" | "debug_assertions") {
+        return Some(true);
+    }
+    let val = arg
+        .strip_prefix("debug-assertions=")
+        .or_else(|| arg.strip_prefix("debug_assertions="))?;
+    Some(!matches!(val, "n" | "no" | "off" | "false"))
 }
 
 fn sanitize_rustflags_for_log(raw: &str) -> String {
@@ -156,6 +356,7 @@ mod tests {
             target: "x86_64-pc-windows-msvc",
             target_features: "fxsr,sse,sse2",
             rustflags: "",
+            binary_build_confirmed: true,
         }
     }
 
@@ -168,13 +369,17 @@ mod tests {
     }
 
     #[test]
-    fn benchmark_clean_requires_clean_known_release_build_without_debug_assertions() {
+    fn benchmark_clean_requires_confirmed_clean_release_build_without_debug_assertions() {
         assert!(sample("abcdef123456", false, "release").is_benchmark_clean());
         assert!(!sample("abcdef123456", true, "release").is_benchmark_clean());
         assert!(!sample("abcdef123456", false, "debug").is_benchmark_clean());
         assert!(!sample("abcdef123456", true, "debug").is_benchmark_clean());
         assert!(!sample("unknown", false, "release").is_benchmark_clean());
         assert!(!sample("", false, "release").is_benchmark_clean());
+
+        let mut unconfirmed = sample("abcdef123456", false, "release");
+        unconfirmed.binary_build_confirmed = false;
+        assert!(!unconfirmed.is_benchmark_clean());
 
         for (opt, expected) in [("0", false), ("1", false), ("2", true), ("3", true)] {
             let mut id = sample("abcdef123456", false, "release");
@@ -196,13 +401,256 @@ mod tests {
     }
 
     #[test]
+    fn effective_opt_level_and_debug_assertions_respect_rustflags_overrides() {
+        let base = sample("abcdef123456", false, "release");
+
+        for (flags, expected_opt, expected_clean) in [
+            ("-C opt-level=0", "0", false),
+            ("-Copt-level=1", "1", false),
+            ("-C opt_level=s", "s", false),
+            ("-Copt_level=z", "z", false),
+            ("-C opt-level=3 -C opt-level=0", "0", false),
+            ("-C opt-level=0 -C opt-level=3", "3", true),
+            ("-C opt-level=0 -O", "2", true),
+            ("-C target-cpu=native opt-level=0", "3", true),
+        ] {
+            let mut id = base;
+            id.rustflags = flags;
+            assert_eq!(id.effective_opt_level(), expected_opt, "flags={flags}");
+            assert_eq!(id.is_benchmark_clean(), expected_clean, "flags={flags}");
+        }
+
+        for (flags, expected_dbg) in [
+            ("-C debug-assertions", true),
+            ("-Cdebug_assertions", true),
+            ("-C debug-assertions=yes", true),
+            ("-Cdebug-assertions=on", true),
+            ("-C debug_assertions=true", true),
+            ("-C debug-assertions=yes -C debug-assertions=no", false),
+            ("-C debug-assertions=yes -C debug-assertions=n", false),
+            ("-C debug-assertions=yes -C debug-assertions=off", false),
+            ("-C debug-assertions=yes -C debug-assertions=false", false),
+            ("--cfg debug_assertions", true),
+            ("--cfg=debug_assertions", true),
+            ("--cfg other debug_assertions", false),
+            ("-C target-cpu=native debug-assertions=yes", false),
+        ] {
+            let mut id = base;
+            id.rustflags = flags;
+            assert_eq!(
+                id.effective_debug_assertions(),
+                expected_dbg,
+                "flags={flags}"
+            );
+            assert_eq!(id.is_benchmark_clean(), !expected_dbg, "flags={flags}");
+        }
+
+        let mut direct_dbg = base;
+        direct_dbg.debug_assertions = true;
+        direct_dbg.rustflags = "-C debug-assertions=no";
+        assert!(direct_dbg.effective_debug_assertions());
+        assert!(!direct_dbg.is_benchmark_clean());
+    }
+
+    #[test]
+    fn from_binary_env_confirms_matching_binary_metadata_and_flags_mismatches() {
+        let ws = sample("deadbeef1234", false, "release");
+        let build = |pkg, p, o, t, f, rf, dbg, cfg_dbg| {
+            BuildIdentity::from_binary_env(&ws, pkg, "viberden-cli", p, o, t, f, rf, dbg, cfg_dbg)
+        };
+
+        let ok = build(
+            Some("viberden-cli"),
+            Some("release"),
+            Some("3"),
+            Some("x86_64-pc-windows-msvc"),
+            Some(""),
+            Some(""),
+            Some("false"),
+            false,
+        );
+        assert_eq!(
+            (ok.git_sha, ok.git_dirty, ok.rustc_version),
+            ("deadbeef1234", false, "rustc 1.100.0 (test)")
+        );
+        assert_eq!(
+            (ok.profile, ok.opt_level, ok.debug_assertions),
+            ("release", "3", false)
+        );
+        assert!(ok.binary_build_confirmed);
+        assert!(ok.is_benchmark_clean());
+
+        let dbg_ok = build(
+            Some("viberden-cli"),
+            Some("debug"),
+            Some("0"),
+            Some("x86_64-unknown-linux-gnu"),
+            Some("sse2"),
+            Some("-C lto=off"),
+            Some("true"),
+            true,
+        );
+        assert!(dbg_ok.debug_assertions && dbg_ok.binary_build_confirmed);
+        assert!(!dbg_ok.is_benchmark_clean());
+
+        // Mismatch between build.rs and cfg!(debug_assertions) (e.g. `cargo rustc -- -C debug-assertions=yes`).
+        for (script_dbg, cfg_dbg) in [(Some("false"), true), (Some("true"), false)] {
+            let mismatched = build(
+                Some("viberden-cli"),
+                Some("release"),
+                Some("3"),
+                Some("x86_64-pc-windows-msvc"),
+                Some("sse2"),
+                Some(""),
+                script_dbg,
+                cfg_dbg,
+            );
+            assert!(mismatched.debug_assertions);
+            assert!(!mismatched.binary_build_confirmed);
+            assert!(!mismatched.is_benchmark_clean());
+        }
+    }
+
+    #[test]
+    fn from_binary_env_rejects_package_name_mismatches() {
+        let ws = sample("deadbeef1234", false, "release");
+        for (script_pkg, crate_pkg) in [
+            (None, "viberden-cli"),
+            (Some(""), "viberden-cli"),
+            (Some("viberden-cli"), ""),
+            (Some(""), ""),
+            (Some("xtask"), "viberden-cli"),
+            (Some("viberden-clx"), "viberden-cli"),
+            (Some("viberden-cl"), "viberden-cli"),
+            (Some("viberden-cli-extra"), "viberden-cli"),
+        ] {
+            let bad = BuildIdentity::from_binary_env(
+                &ws,
+                script_pkg,
+                crate_pkg,
+                Some("release"),
+                Some("3"),
+                Some("t"),
+                Some(""),
+                Some(""),
+                Some("false"),
+                false,
+            );
+            assert!(!bad.binary_build_confirmed, "expected unconfirmed: {bad:?}");
+            assert!(!bad.is_benchmark_clean(), "expected unclean: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn from_binary_env_fails_closed_on_missing_or_unknown_fields() {
+        let ws = sample("deadbeef1234", false, "release");
+        let check_unconfirmed = |id: BuildIdentity| {
+            assert!(!id.binary_build_confirmed, "expected unconfirmed: {id:?}");
+            assert!(!id.is_benchmark_clean(), "expected unclean: {id:?}");
+        };
+        let field = |p, o, t, f, rf, dbg, cfg_dbg| {
+            BuildIdentity::from_binary_env(
+                &ws,
+                Some("viberden-cli"),
+                "viberden-cli",
+                p,
+                o,
+                t,
+                f,
+                rf,
+                dbg,
+                cfg_dbg,
+            )
+        };
+        for bad in [
+            field(
+                None,
+                Some("3"),
+                Some("t"),
+                Some(""),
+                Some(""),
+                Some("false"),
+                false,
+            ),
+            field(
+                Some("unknown"),
+                Some("3"),
+                Some("t"),
+                Some(""),
+                Some(""),
+                Some("false"),
+                false,
+            ),
+            field(
+                Some("release"),
+                Some(""),
+                Some("t"),
+                Some(""),
+                Some(""),
+                Some("false"),
+                false,
+            ),
+            field(
+                Some("release"),
+                Some("3"),
+                Some("unknown"),
+                Some(""),
+                Some(""),
+                Some("false"),
+                false,
+            ),
+            field(
+                Some("release"),
+                Some("3"),
+                Some("t"),
+                None,
+                Some(""),
+                Some("false"),
+                false,
+            ),
+            field(
+                Some("release"),
+                Some("3"),
+                Some("t"),
+                Some(""),
+                None,
+                Some("false"),
+                false,
+            ),
+            field(
+                Some("release"),
+                Some("3"),
+                Some("t"),
+                Some(""),
+                Some(""),
+                Some("maybe"),
+                false,
+            ),
+        ] {
+            check_unconfirmed(bad);
+        }
+
+        let no_script_dbg = field(
+            Some("release"),
+            Some("3"),
+            Some("t"),
+            Some(""),
+            Some(""),
+            None,
+            true,
+        );
+        assert!(no_script_dbg.debug_assertions);
+        check_unconfirmed(no_script_dbg);
+    }
+
+    #[test]
     fn header_line_formats_all_fixed_fields_including_flags_and_assertions() {
         let dirty_id = sample("123456789abc", true, "release");
         assert_eq!(
             dirty_id.format_header_line(),
             "VibeRden build=123456789abc-dirty profile=release opt=3 debug_assertions=false \
              target=x86_64-pc-windows-msvc target_features=\"fxsr,sse,sse2\" \
-             rustc=\"rustc 1.100.0 (test)\" rustflags=\"\" benchmark_clean=false"
+             rustc=\"rustc 1.100.0 (test)\" rustflags=\"\" binary_confirmed=true benchmark_clean=false"
         );
 
         let clean_id = sample("123456789abc", false, "release");
@@ -210,7 +658,7 @@ mod tests {
             clean_id.format_header_line(),
             "VibeRden build=123456789abc profile=release opt=3 debug_assertions=false \
              target=x86_64-pc-windows-msvc target_features=\"fxsr,sse,sse2\" \
-             rustc=\"rustc 1.100.0 (test)\" rustflags=\"\" benchmark_clean=true"
+             rustc=\"rustc 1.100.0 (test)\" rustflags=\"\" binary_confirmed=true benchmark_clean=true"
         );
 
         let mut with_flags = clean_id;
@@ -224,6 +672,12 @@ mod tests {
                 .format_header_line()
                 .contains("rustflags=\"-C target-cpu=native -C lto=fat\"")
         );
+
+        let mut with_opt_override = clean_id;
+        with_opt_override.rustflags = "-C opt-level=0 -C debug-assertions=yes";
+        let overridden_line = with_opt_override.format_header_line();
+        assert!(overridden_line.contains("opt=0 debug_assertions=true"));
+        assert!(overridden_line.contains("benchmark_clean=false"));
 
         let mut with_escaped_and_remap = clean_id;
         with_escaped_and_remap.rustflags = "--cfg=foo=\"bar\" --cfg=path=a\\b --remap-path-prefix=/home/privado=/src --remap-path-prefix /secret\\path=/dst\r\nline2";
@@ -260,14 +714,15 @@ mod tests {
     }
 
     #[test]
-    fn current_build_identity_populates_real_metadata() {
+    fn current_build_identity_populates_real_metadata_and_stays_unconfirmed() {
         let current = std::hint::black_box(CURRENT);
+        assert!(!current.binary_build_confirmed);
+        assert!(!current.is_benchmark_clean());
         assert_ne!(current.git_sha, "");
         if current.git_sha == "unknown" {
             // Outside a git checkout (e.g. source tarball or cargo-mutants copy),
             // build.rs must fail safe and mark the build dirty.
             assert!(current.git_dirty);
-            assert!(!current.is_benchmark_clean());
         }
         assert!(current.rustc_version.starts_with("rustc "));
         assert_ne!(current.profile, "");

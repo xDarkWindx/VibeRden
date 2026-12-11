@@ -1095,7 +1095,17 @@ formato v1.
      - `End`.
 - **Validação obrigatória de integridade (Round-Trip):**
   `viberden-cli replay A.vrtrace --record B.vrtrace --record-from K` deve produzir hashes de frame
-  idênticos em `A` e `B` a partir do present `K`.
+  idênticos em `A` e `B` a partir do present `K`, validando a partir de arquivo temporário antes de
+  publicar `B.vrtrace`.
+  - **Restrição explícita da Fase 0 (sintético sem readback GPU→RAM do guest):** toda apresentação
+    (`Present`) ou desenho com `LOAD` sobre alvo sem pixels definidos falha fechado. Como o snapshot
+    puro da Fase 0 captura mapeamentos GMMU, registradores, syncpoints e RAM do guest (sem materializar
+    render targets que vivem apenas no backend Vulkan), `--record-from K` na Fase 0 exige que todo
+    alvo desenhado com `LOAD` ou apresentado a partir do quadro `K` tenha sido inicializado por
+    `ClearColor` dentro do recorte (`>= K`); qualquer dependência de imagem renderizada antes do corte
+    `K` rejeita o recorte explicitamente antes de publicar `B.vrtrace`. Na Fase 1/2, quando o backend
+    sincronizar superfícies com a memória física via `PageLedger`, imagens pré-corte passam a viver na
+    RAM do snapshot.
 - **Privacidade e testes:** traces de jogos comerciais ficam fora do repositório; traces sintéticos
   e casos mínimos de regressão vivem nos testes e rodam headless em lavapipe na nuvem.
 

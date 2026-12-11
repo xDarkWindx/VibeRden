@@ -30,7 +30,7 @@ use crate::vrtrace::{
     AddressSpaceKind, EngineState, PixelFormat, PresentLayer, PresentTransform, SurfaceBacking,
     SurfaceMemoryLayout, VrTraceDocument, VrTraceRecord, Xxh3Hash128,
 };
-use ram::{GuestSparseRam, require_mapped};
+use ram::{GuestSparseRam, backings_overlap, resolve_mapped_backing};
 use record_from::TraceRecorder;
 
 const UNKNOWN_SPACE: E = E::ResourceError("unknown address_space");
@@ -68,14 +68,14 @@ const fn color_att(image: ImageHandle) -> AttachmentUse {
 }
 
 #[derive(Debug)]
-struct HandleCache<D, K: Copy + Ord> {
+struct HandleCache<D, K: Clone + Ord> {
     slots: SlotMap<D, K>,
     by_key: BTreeMap<K, Handle<D>>,
     field: &'static str,
     limit: u32,
 }
 
-impl<D, K: Copy + Ord> HandleCache<D, K> {
+impl<D, K: Clone + Ord> HandleCache<D, K> {
     fn new(limit: u32, field: &'static str) -> Result<Self, E> {
         Ok(Self {
             slots: new_slot_map(limit)?,
@@ -91,7 +91,7 @@ impl<D, K: Copy + Ord> HandleCache<D, K> {
         }
         let h = self
             .slots
-            .insert(key)
+            .insert(key.clone())
             .map_err(|_| cap_err(self.field, self.limit))?;
         self.by_key.insert(key, h);
         Ok((h, true))
@@ -100,7 +100,7 @@ impl<D, K: Copy + Ord> HandleCache<D, K> {
 
 fn validate_present_layer(
     layers: &[PresentLayer],
-) -> Result<(&PresentLayer, AddressSpaceHandle, GpuVAddr, u32), E> {
+) -> Result<(&PresentLayer, AddressSpaceHandle, GpuVAddr), E> {
     use E::UnsupportedPresentLayer as Bad;
     let [layer] = layers else {
         return Err(Bad("expected 1 present layer"));
@@ -115,16 +115,25 @@ fn validate_present_layer(
     let SurfaceMemoryLayout::Linear { stride_bytes } = layer.layout else {
         return Err(Bad("non-Linear layout"));
     };
+    if stride_bytes != layer.width.saturating_mul(4) {
+        return Err(Bad("non-tight linear stride"));
+    }
     if layer.format != PixelFormat::Rgba8Unorm {
         return Err(Bad("unsupported pixel format"));
     }
     if layer.transform != PresentTransform::Identity {
         return Err(Bad("unsupported transform"));
     }
-    Ok((layer, address_space, gpu_va, stride_bytes))
+    Ok((layer, address_space, gpu_va))
 }
 
-type ImageKey = (AddressSpaceHandle, GpuVAddr, u32, u32);
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ImageBackingKey {
+    segments: Vec<(GuestPAddr, ByteLen)>,
+    width: u32,
+    height: u32,
+}
+
 type BufferKey = (AddressSpaceHandle, GpuVAddr, u64);
 
 #[derive(Debug)]
@@ -156,7 +165,7 @@ pub struct TraceReplaySession {
     ram: GuestSparseRam,
     spaces: SlotMap<AddressSpaceDomain, Option<GmmuAddressSpace>>,
     channels: SlotMap<ChannelDomain, ChannelState>,
-    images: HandleCache<ImageDomain, ImageKey>,
+    images: HandleCache<ImageDomain, ImageBackingKey>,
     buffers: HandleCache<BufferDomain, BufferKey>,
     pipelines: HandleCache<PipelineDomain, u8>,
     st: ReplayState,
@@ -280,6 +289,21 @@ impl TraceReplaySession {
         }
         self.st.frame_packets.push(pkt);
         Ok(())
+    }
+
+    fn resolve_image_handle(&mut self, key: ImageBackingKey) -> Result<(ImageHandle, bool), E> {
+        if let Some(&h) = self.images.by_key.get(&key) {
+            return Ok((h, false));
+        }
+        if self
+            .images
+            .by_key
+            .keys()
+            .any(|existing| backings_overlap(&existing.segments, &key.segments))
+        {
+            return Err(E::ResourceError("overlapping physical image backing"));
+        }
+        self.images.get_or_insert(key)
     }
 
     fn maybe_create_image(
@@ -535,10 +559,13 @@ impl TraceReplaySession {
         t: BoundTarget,
         color: [f32; 4],
     ) -> Result<(), E> {
-        require_mapped(self.gmmu(sp)?, "clear_target", t.gpu_va, t.byte_len()?)?;
-        let (img, is_new) = self
-            .images
-            .get_or_insert((sp, t.gpu_va, t.width, t.height))?;
+        let segments =
+            resolve_mapped_backing(self.gmmu(sp)?, "clear_target", t.gpu_va, t.byte_len()?)?;
+        let (img, is_new) = self.resolve_image_handle(ImageBackingKey {
+            segments,
+            width: t.width,
+            height: t.height,
+        })?;
         let _ = self.st.pass_tracker.evaluate_clear(&[color_att(img)]);
         self.flush_if_other_target(img)?;
         self.close_open_pass_packets()?;
@@ -555,15 +582,19 @@ impl TraceReplaySession {
         count: u32,
     ) -> Result<(), E> {
         let vb_bytes = u64::from(count).saturating_mul(u64::from(QUAD_VERTEX_STRIDE_BYTES));
-        let vb_data = {
+        let (segments, vb_data) = {
             let space = self.gmmu(sp)?;
-            require_mapped(space, "draw_target", t.gpu_va, t.byte_len()?)?;
-            self.ram
-                .read_span(space, "vertex_buffer", vb_va, ByteLen::new(vb_bytes))?
+            let segments = resolve_mapped_backing(space, "draw_target", t.gpu_va, t.byte_len()?)?;
+            let vb_data =
+                self.ram
+                    .read_span(space, "vertex_buffer", vb_va, ByteLen::new(vb_bytes))?;
+            (segments, vb_data)
         };
-        let (img, img_new) = self
-            .images
-            .get_or_insert((sp, t.gpu_va, t.width, t.height))?;
+        let (img, img_new) = self.resolve_image_handle(ImageBackingKey {
+            segments,
+            width: t.width,
+            height: t.height,
+        })?;
         let cap = vb_bytes.saturating_add(255) & !255;
         let (buf, buf_new) = self.buffers.get_or_insert((sp, vb_va, cap))?;
         let (pipe, pipe_new) = self.pipelines.get_or_insert(0)?;
@@ -617,18 +648,24 @@ impl TraceReplaySession {
         if !fences.is_empty() {
             return Err(E::UnsupportedRecord("Present(fences)"));
         }
-        let (layer, address_space, gpu_va, stride) = validate_present_layer(layers)?;
+        let (layer, address_space, gpu_va) = validate_present_layer(layers)?;
         let t = BoundTarget::new(gpu_va, layer.width, layer.height)?;
         let local_space = self.local_space(address_space)?;
-        let span_len = ByteLen::new(u64::from(stride).saturating_mul(u64::from(layer.height)));
-        require_mapped(self.gmmu(local_space)?, "present_layer", gpu_va, span_len)?;
+        let segments = resolve_mapped_backing(
+            self.gmmu(local_space)?,
+            "present_layer",
+            gpu_va,
+            t.byte_len()?,
+        )?;
 
         self.flush_pending_clear_packets()?;
         self.close_open_pass_packets()?;
         self.st.pass_tracker.end_pass_explicit();
-        let (target, img_new) =
-            self.images
-                .get_or_insert((local_space, gpu_va, t.width, t.height))?;
+        let (target, img_new) = self.resolve_image_handle(ImageBackingKey {
+            segments,
+            width: t.width,
+            height: t.height,
+        })?;
         self.maybe_create_image(target, img_new, t)?;
         let pl = &mut self.st.present_lifecycle;
         pl.begin_frame(frame_id)?;
@@ -1408,7 +1445,7 @@ mod tests {
     #[test]
     fn replay_fails_closed_on_unsupported_present_layers() {
         let base_layer = default_layer(sp(0), GpuVAddr::new(0x20_0000), 8, 8);
-        let layer_cases: [(&str, Vec<PresentLayer>); 5] = [
+        let layer_cases: [(&str, Vec<PresentLayer>); 6] = [
             ("expected 1 present layer", Vec::new()),
             (
                 "non-GpuVirtual backing",
@@ -1426,6 +1463,13 @@ mod tests {
                         block_height_log2: 4,
                         block_depth_log2: 0,
                     },
+                    ..base_layer
+                }],
+            ),
+            (
+                "non-tight linear stride",
+                vec![PresentLayer {
+                    layout: SurfaceMemoryLayout::Linear { stride_bytes: 64 },
                     ..base_layer
                 }],
             ),
@@ -1531,5 +1575,271 @@ mod tests {
                 .replay_document(&fw.finish().unwrap()),
             Err(PipelineError::UnsupportedRecord("Present(fences)"))
         );
+    }
+
+    #[test]
+    fn replay_remap_selects_effective_physical_backing_not_stale_va() {
+        let mut w = VrTraceWriter::new(sample_meta(16, 16), VrTraceLimits::default()).unwrap();
+        let (s, c) = (sp(0), ch(0));
+        w.push_record(VrTraceRecord::AddressSpaceCreate {
+            space: s,
+            kind: AddressSpaceKind::Gmmu,
+            address_bits: 40,
+        })
+        .unwrap();
+        // VA A (0x20_0000) -> PA P (0x1_0000); VA B (0x21_0000) -> PA Q (0x2_0000).
+        map_pages(&mut w, s, &[(0x20_0000, 0x1_0000), (0x21_0000, 0x2_0000)]);
+        w.push_record(VrTraceRecord::ChannelCreate {
+            channel: c,
+            address_space: s,
+        })
+        .unwrap();
+        w.end_snapshot().unwrap();
+
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let blue = [0.0, 0.0, 1.0, 1.0];
+        let mut words = Vec::new();
+        words.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x20_0000), 16, 16));
+        words.extend_from_slice(&encode_clear_color_words(red));
+        words.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x21_0000), 16, 16));
+        words.extend_from_slice(&encode_clear_color_words(blue));
+        w.push_record(VrTraceRecord::GpuSubmit {
+            channel: c,
+            work_seq: WorkSeq::new(1),
+            gpfifo_entries: Vec::new(),
+            inline_words: words,
+        })
+        .unwrap();
+
+        // Remap VA A -> PA Q (blue backing) and present VA A.
+        w.push_record(VrTraceRecord::GmmuUnmap {
+            space: s,
+            gpu_va: GpuVAddr::new(0x20_0000),
+            len: ByteLen::new(GUEST_PAGE_SIZE),
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::GmmuMap {
+            space: s,
+            gpu_va: GpuVAddr::new(0x20_0000),
+            paddr: GuestPAddr::new(0x2_0000),
+            len: ByteLen::new(GUEST_PAGE_SIZE),
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::Present {
+            frame_id: FrameId::new(1),
+            layers: vec![default_layer(s, GpuVAddr::new(0x20_0000), 16, 16)],
+            fences: Vec::new(),
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::End).unwrap();
+
+        let out = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document(&w.finish().unwrap())
+            .unwrap();
+        assert_render_pass_vuid(&out.frames[0].packets);
+
+        let cleared: Vec<_> = out.frames[0]
+            .packets
+            .iter()
+            .filter_map(|p| match p {
+                RenderPacket::BeginRenderPass {
+                    target,
+                    clear_color: Some(color),
+                    ..
+                } => Some((*target, *color)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cleared.len(), 2);
+        let (red_handle, blue_handle) = (cleared[0].0, cleared[1].0);
+        assert_eq!(cleared[0].1, red);
+        assert_eq!(cleared[1].1, blue);
+        assert_ne!(red_handle, blue_handle);
+
+        let present_target = out.frames[0]
+            .packets
+            .iter()
+            .find_map(|p| match p {
+                RenderPacket::Present(pkt) => Some(pkt.target),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(present_target, blue_handle);
+        assert_ne!(present_target, red_handle);
+        let created_images = out.frames[0]
+            .packets
+            .iter()
+            .filter(|p| matches!(p, RenderPacket::CreateImage { .. }))
+            .count();
+        assert_eq!(created_images, 2);
+    }
+
+    #[test]
+    fn replay_aliases_same_space_cross_space_and_coalesced_maps_share_image_handle() {
+        // 64x64 RGBA8 = 16 KiB = 4 guest pages.
+        let mut w = VrTraceWriter::new(sample_meta(64, 64), VrTraceLimits::default()).unwrap();
+        let (s0, s1, c0) = (sp(0), sp(1), ch(0));
+        for s in [s0, s1] {
+            w.push_record(VrTraceRecord::AddressSpaceCreate {
+                space: s,
+                kind: AddressSpaceKind::Gmmu,
+                address_bits: 40,
+            })
+            .unwrap();
+        }
+        let full = ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(4));
+        let half = ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(2));
+        // s0 VA B -> PA Q (single map); s0 VA A -> PA Q (2 contiguous maps); s1 VA C -> PA Q.
+        for (space, va, pa, len) in [
+            (s0, 0x21_0000_u64, 0x4_0000_u64, full),
+            (s0, 0x20_0000, 0x4_0000, half),
+            (s0, 0x20_2000, 0x4_2000, half),
+            (s1, 0x30_0000, 0x4_0000, full),
+        ] {
+            w.push_record(VrTraceRecord::GmmuMap {
+                space,
+                gpu_va: GpuVAddr::new(va),
+                paddr: GuestPAddr::new(pa),
+                len,
+            })
+            .unwrap();
+        }
+        w.push_record(VrTraceRecord::ChannelCreate {
+            channel: c0,
+            address_space: s0,
+        })
+        .unwrap();
+        w.end_snapshot().unwrap();
+
+        for (seq, clear_va, clear_color, present_space, present_va) in [
+            (
+                1_u64,
+                0x21_0000_u64,
+                [0.2, 0.4, 0.6, 1.0],
+                s0,
+                0x20_0000_u64,
+            ),
+            (2, 0x20_0000, [0.3, 0.5, 0.7, 1.0], s1, 0x30_0000),
+        ] {
+            let mut words = encode_set_target_words(GpuVAddr::new(clear_va), 64, 64).to_vec();
+            words.extend_from_slice(&encode_clear_color_words(clear_color));
+            w.push_record(VrTraceRecord::GpuSubmit {
+                channel: c0,
+                work_seq: WorkSeq::new(seq),
+                gpfifo_entries: Vec::new(),
+                inline_words: words,
+            })
+            .unwrap();
+            w.push_record(VrTraceRecord::Present {
+                frame_id: FrameId::new(seq),
+                layers: vec![default_layer(
+                    present_space,
+                    GpuVAddr::new(present_va),
+                    64,
+                    64,
+                )],
+                fences: Vec::new(),
+            })
+            .unwrap();
+        }
+        w.push_record(VrTraceRecord::End).unwrap();
+
+        let out = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document(&w.finish().unwrap())
+            .unwrap();
+        assert_eq!(out.frames.len(), 2);
+
+        let clear1 = out.frames[0]
+            .packets
+            .iter()
+            .find_map(|p| match p {
+                RenderPacket::BeginRenderPass { target, .. } => Some(*target),
+                _ => None,
+            })
+            .unwrap();
+        for frame in &out.frames {
+            let presented = frame
+                .packets
+                .iter()
+                .find_map(|p| match p {
+                    RenderPacket::Present(pkt) => Some(pkt.target),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(presented, clear1);
+        }
+        let total_creates = out
+            .frames
+            .iter()
+            .flat_map(|f| f.packets.iter())
+            .filter(|p| matches!(p, RenderPacket::CreateImage { .. }))
+            .count();
+        assert_eq!(total_creates, 1);
+    }
+
+    #[test]
+    fn replay_rejects_partial_or_mismatched_physical_image_backing_overlap() {
+        // Case 1: 64x64 (16 KiB) at PA Q, then 32x32 (4 KiB) at same base PA Q.
+        // Case 2: 64x64 (16 KiB) at PA Q, then 32x32 (4 KiB) shifted to PA Q + 4 KiB.
+        // Case 3: 64x64 (16 KiB) at PA Q, then Present 32x32 at PA Q.
+        for (second_va, second_via_present) in [
+            (GpuVAddr::new(0x20_0000), false),
+            (GpuVAddr::new(0x20_1000), false),
+            (GpuVAddr::new(0x20_0000), true),
+        ] {
+            let mut w = VrTraceWriter::new(sample_meta(64, 64), VrTraceLimits::default()).unwrap();
+            let (s, c) = (sp(0), ch(0));
+            w.push_record(VrTraceRecord::AddressSpaceCreate {
+                space: s,
+                kind: AddressSpaceKind::Gmmu,
+                address_bits: 40,
+            })
+            .unwrap();
+            w.push_record(VrTraceRecord::GmmuMap {
+                space: s,
+                gpu_va: GpuVAddr::new(0x20_0000),
+                paddr: GuestPAddr::new(0x4_0000),
+                len: ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(4)),
+            })
+            .unwrap();
+            w.push_record(VrTraceRecord::ChannelCreate {
+                channel: c,
+                address_space: s,
+            })
+            .unwrap();
+            w.end_snapshot().unwrap();
+
+            let mut words = encode_set_target_words(GpuVAddr::new(0x20_0000), 64, 64).to_vec();
+            words.extend_from_slice(&encode_clear_color_words([0.1, 0.2, 0.3, 1.0]));
+            if !second_via_present {
+                words.extend_from_slice(&encode_set_target_words(second_va, 32, 32));
+                words.extend_from_slice(&encode_clear_color_words([0.4, 0.5, 0.6, 1.0]));
+            }
+            w.push_record(VrTraceRecord::GpuSubmit {
+                channel: c,
+                work_seq: WorkSeq::new(1),
+                gpfifo_entries: Vec::new(),
+                inline_words: words,
+            })
+            .unwrap();
+            w.push_record(VrTraceRecord::Present {
+                frame_id: FrameId::new(1),
+                layers: vec![default_layer(s, second_va, 32, 32)],
+                fences: Vec::new(),
+            })
+            .unwrap();
+            w.push_record(VrTraceRecord::End).unwrap();
+
+            assert_eq!(
+                TraceReplaySession::new(ReplayLimits::default())
+                    .unwrap()
+                    .replay_document(&w.finish().unwrap()),
+                Err(PipelineError::ResourceError(
+                    "overlapping physical image backing"
+                ))
+            );
+        }
     }
 }

@@ -199,20 +199,53 @@ impl GuestSparseRam {
     }
 }
 
-/// Validates that `[gpu_va, gpu_va + len)` is fully mapped in `space` without allocating bytes.
-pub(super) fn require_mapped(
+fn push_coalesced(out: &mut Vec<(GuestPAddr, ByteLen)>, paddr: GuestPAddr, len: ByteLen) {
+    if let Some((prev_pa, prev_len)) = out.last_mut()
+        && prev_pa.get().checked_add(prev_len.get()) == Some(paddr.get())
+    {
+        *prev_len = ByteLen::new(prev_len.get().saturating_add(len.get()));
+        return;
+    }
+    out.push((paddr, len));
+}
+
+/// Resolves `[va, va + len)` into coalesced physically contiguous `(paddr, len)` segments,
+/// failing closed with [`E::UnmappedSpan`] if any byte is unmapped or out of range.
+pub(super) fn resolve_mapped_backing(
     space: &GmmuAddressSpace,
     ctx: &'static str,
     va: GpuVAddr,
     len: ByteLen,
-) -> Result<(), E> {
-    let mut iter = space
+) -> Result<Vec<(GuestPAddr, ByteLen)>, E> {
+    let iter = space
         .translate_span(va, len)
         .map_err(|_| E::UnmappedSpan(ctx, va, len))?;
-    if iter.any(|s| matches!(s, SpanSegment::Unmapped { .. })) {
-        return Err(E::UnmappedSpan(ctx, va, len));
+    let mut out = Vec::new();
+    for seg in iter {
+        let SpanSegment::Mapped {
+            paddr, len: slen, ..
+        } = seg
+        else {
+            return Err(E::UnmappedSpan(ctx, va, len));
+        };
+        push_coalesced(&mut out, paddr, slen);
     }
-    Ok(())
+    Ok(out)
+}
+
+/// Returns `true` iff any physical segment `[paddr, paddr + len)` in `a` overlaps any segment in
+/// `b` (touching boundaries `a_end == b_start` and empty segments do not overlap).
+pub(super) fn backings_overlap(a: &[(GuestPAddr, ByteLen)], b: &[(GuestPAddr, ByteLen)]) -> bool {
+    a.iter().any(|&(a_pa, a_len)| {
+        let a0 = a_pa.get();
+        let a1 = a0.saturating_add(a_len.get());
+        a0 < a1
+            && b.iter().any(|&(b_pa, b_len)| {
+                let b0 = b_pa.get();
+                let b1 = b0.saturating_add(b_len.get());
+                b0 < b1 && a0 < b1 && b0 < a1
+            })
+    })
 }
 
 #[cfg(test)]
@@ -220,7 +253,10 @@ mod tests {
     use viberden_memory_model::{DEFAULT_MAX_MAPPINGS, GmmuAddressSpace, MappingEpochClock};
     use viberden_types::{AddressSpaceHandle, ByteLen, GUEST_PAGE_SIZE, GpuVAddr, GuestPAddr};
 
-    use super::{GuestSparseRam, LAST_GUEST_PAGE, ReplayLimits, require_mapped};
+    use super::{
+        GuestSparseRam, LAST_GUEST_PAGE, ReplayLimits, backings_overlap, push_coalesced,
+        resolve_mapped_backing,
+    };
     use crate::pipeline::PipelineError;
 
     #[test]
@@ -387,11 +423,14 @@ mod tests {
             .unwrap();
         assert_eq!(zeros, vec![0_u8; 8]);
         assert_eq!(
-            require_mapped(&space, "ok", GpuVAddr::new(0x10_0FF0), ByteLen::new(20)),
-            Ok(())
+            resolve_mapped_backing(&space, "ok", GpuVAddr::new(0x10_0FF0), ByteLen::new(20)),
+            Ok(vec![
+                (GuestPAddr::new(0x8FF0), ByteLen::new(16)),
+                (GuestPAddr::new(0x2000), ByteLen::new(4)),
+            ])
         );
         assert_eq!(
-            require_mapped(&space, "gap", GpuVAddr::new(0x10_2FF0), ByteLen::new(32)),
+            resolve_mapped_backing(&space, "gap", GpuVAddr::new(0x10_2FF0), ByteLen::new(32)),
             Err(PipelineError::UnmappedSpan(
                 "gap",
                 GpuVAddr::new(0x10_2FF0),
@@ -416,5 +455,166 @@ mod tests {
                 huge
             ))
         );
+    }
+
+    #[test]
+    fn resolve_mapped_backing_coalesces_contiguous_segments_and_matches_single_map() {
+        let mut coalesced = Vec::new();
+        push_coalesced(
+            &mut coalesced,
+            GuestPAddr::new(0x4000),
+            ByteLen::new(0x1000),
+        );
+        push_coalesced(
+            &mut coalesced,
+            GuestPAddr::new(0x5000),
+            ByteLen::new(0x1000),
+        );
+        push_coalesced(
+            &mut coalesced,
+            GuestPAddr::new(0x9000),
+            ByteLen::new(0x1000),
+        );
+        assert_eq!(
+            coalesced,
+            vec![
+                (GuestPAddr::new(0x4000), ByteLen::new(0x2000)),
+                (GuestPAddr::new(0x9000), ByteLen::new(0x1000)),
+            ]
+        );
+
+        let mut wrap_guard = Vec::new();
+        push_coalesced(
+            &mut wrap_guard,
+            GuestPAddr::new(u64::MAX - 7),
+            ByteLen::new(8),
+        );
+        push_coalesced(&mut wrap_guard, GuestPAddr::new(0), ByteLen::new(8));
+        assert_eq!(wrap_guard.len(), 2);
+
+        let h = AddressSpaceHandle::from_raw_parts(0, 1).unwrap();
+        let mut space =
+            GmmuAddressSpace::with_config(h, MappingEpochClock::new(), 40, DEFAULT_MAX_MAPPINGS)
+                .unwrap();
+        space
+            .map(
+                GpuVAddr::new(0x10_0000),
+                GuestPAddr::new(0x4000),
+                ByteLen::new(GUEST_PAGE_SIZE),
+            )
+            .unwrap();
+        space
+            .map(
+                GpuVAddr::new(0x10_1000),
+                GuestPAddr::new(0x5000),
+                ByteLen::new(GUEST_PAGE_SIZE),
+            )
+            .unwrap();
+        space
+            .map(
+                GpuVAddr::new(0x20_0000),
+                GuestPAddr::new(0x4000),
+                ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(2)),
+            )
+            .unwrap();
+
+        let split = resolve_mapped_backing(
+            &space,
+            "split",
+            GpuVAddr::new(0x10_0000),
+            ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(2)),
+        )
+        .unwrap();
+        let single = resolve_mapped_backing(
+            &space,
+            "single",
+            GpuVAddr::new(0x20_0000),
+            ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(2)),
+        )
+        .unwrap();
+        assert_eq!(
+            split,
+            vec![(
+                GuestPAddr::new(0x4000),
+                ByteLen::new(GUEST_PAGE_SIZE.saturating_mul(2))
+            )]
+        );
+        assert_eq!(split, single);
+
+        let oob_va = GpuVAddr::new(1_u64 << 40);
+        assert_eq!(
+            resolve_mapped_backing(&space, "oob", oob_va, ByteLen::new(64)),
+            Err(PipelineError::UnmappedSpan("oob", oob_va, ByteLen::new(64)))
+        );
+    }
+
+    #[test]
+    fn backings_overlap_handles_disjoint_adjacent_partial_contained_and_empty() {
+        let seg = |pa: u64, len: u64| (GuestPAddr::new(pa), ByteLen::new(len));
+
+        // Disjoint (both orders).
+        assert!(!backings_overlap(
+            &[seg(0x1000, 0x1000)],
+            &[seg(0x5000, 0x1000)]
+        ));
+        assert!(!backings_overlap(
+            &[seg(0x5000, 0x1000)],
+            &[seg(0x1000, 0x1000)]
+        ));
+
+        // Adjacent touching at boundary end == start (both orders).
+        assert!(!backings_overlap(
+            &[seg(0x1000, 0x1000)],
+            &[seg(0x2000, 0x1000)]
+        ));
+        assert!(!backings_overlap(
+            &[seg(0x2000, 0x1000)],
+            &[seg(0x1000, 0x1000)]
+        ));
+
+        // Partial overlap (both orders).
+        assert!(backings_overlap(
+            &[seg(0x1000, 0x1000)],
+            &[seg(0x1800, 0x1000)]
+        ));
+        assert!(backings_overlap(
+            &[seg(0x1800, 0x1000)],
+            &[seg(0x1000, 0x1000)]
+        ));
+
+        // Contained and identical.
+        assert!(backings_overlap(
+            &[seg(0x1000, 0x4000)],
+            &[seg(0x2000, 0x1000)]
+        ));
+        assert!(backings_overlap(
+            &[seg(0x2000, 0x1000)],
+            &[seg(0x1000, 0x4000)]
+        ));
+        assert!(backings_overlap(
+            &[seg(0x1000, 0x1000)],
+            &[seg(0x1000, 0x1000)]
+        ));
+
+        // Empty segments inside non-empty ranges never overlap.
+        assert!(!backings_overlap(&[seg(0x1500, 0)], &[seg(0x1000, 0x1000)]));
+        assert!(!backings_overlap(&[seg(0x1000, 0x1000)], &[seg(0x1500, 0)]));
+
+        // Multi-segment overlap and disjointness.
+        let multi_a = [seg(0x1000, 0x1000), seg(0x8000, 0x2000)];
+        let multi_b = [seg(0x3000, 0x1000), seg(0x9000, 0x1000)];
+        let multi_c = [seg(0x3000, 0x1000), seg(0xA000, 0x1000)];
+        assert!(backings_overlap(&multi_a, &multi_b));
+        assert!(!backings_overlap(&multi_a, &multi_c));
+
+        // Near u64::MAX without overflow.
+        assert!(backings_overlap(
+            &[seg(u64::MAX - 16, 16)],
+            &[seg(u64::MAX - 8, 8)]
+        ));
+        assert!(!backings_overlap(
+            &[seg(u64::MAX - 16, 8)],
+            &[seg(u64::MAX - 8, 8)]
+        ));
     }
 }

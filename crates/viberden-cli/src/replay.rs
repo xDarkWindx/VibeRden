@@ -1106,6 +1106,24 @@ mod tests {
             normalize_existing_prefix(&link_sub.join("future/file.txt")).unwrap(),
             fs::canonicalize(&real_sub).unwrap().join("future/file.txt")
         );
+    }
+
+    #[test]
+    fn normalize_existing_prefix_canonicalizes_existing_ancestor_and_preserves_tail() {
+        let tmp = TestTempDir::new("norm_prefix");
+        let existing_file = tmp.0.join("existing.txt");
+        fs::write(&existing_file, b"ok").unwrap();
+        assert_eq!(
+            normalize_existing_prefix(&existing_file).unwrap(),
+            fs::canonicalize(&existing_file).unwrap()
+        );
+        assert_eq!(
+            normalize_existing_prefix(&tmp.0.join("future").join("file.txt")).unwrap(),
+            fs::canonicalize(&tmp.0)
+                .unwrap()
+                .join("future")
+                .join("file.txt")
+        );
         assert_eq!(
             normalize_existing_prefix(Path::new("")).unwrap(),
             PathBuf::from("")

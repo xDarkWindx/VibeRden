@@ -5,8 +5,6 @@
 //! (1 `unsafe` op per block with `// SAFETY:`); all version, extension, ranking, and `DeviceFacts`
 //! checks run purely without a Vulkan driver.
 
-#![cfg_attr(not(test), expect(dead_code, reason = "consumed by 0.6d1b context.rs"))]
-
 use std::borrow::Cow;
 use std::ffi::{CStr, CString, FromBytesUntilNulError, c_void};
 use std::ops::BitOr;

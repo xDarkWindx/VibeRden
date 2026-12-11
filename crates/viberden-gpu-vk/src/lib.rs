@@ -1,8 +1,9 @@
 //! Vulkan 1.3+ GPU backend contracts and unsafe island for VibeRden (Layer 2).
 //!
 //! Pure contract submodules carry `#![forbid(unsafe_code)]` and run headlessly without a Vulkan
-//! driver; future `unsafe` `ash` FFI submodules live alongside them inside this crate.
+//! driver; controlled `unsafe` `ash` FFI islands live alongside them inside this crate.
 
+pub mod context;
 pub(crate) mod context_probe;
 pub mod device_policy;
 pub mod recorder;
@@ -13,7 +14,7 @@ use std::{error::Error, fmt};
 
 use viberden_gpu_core::PixelFormat;
 
-pub use context_probe::{ValidationReport, VkHeadlessConfig};
+pub use context::{ValidationReport, VkHeadlessConfig, VkHeadlessContext};
 pub use device_policy::{
     DRIVER_QUIRKS, DeviceCaps, DeviceFacts, DeviceFeatureBits, DevicePolicy, DeviceType, DriverId,
     DriverQuirkSpec, DriverVersion, QuirkEffect, QuirkLogEntry, QuirkMatch, VENDOR_AMD, VENDOR_ARM,

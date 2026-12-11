@@ -1,0 +1,668 @@
+//! Vulkan 1.3+ headless instance/device context (`unsafe-island`, `docs/tasks/lote-0.6d.md` §3.2).
+//!
+//! Owns `ash::Entry`, `VkInstance`, optional `VK_EXT_debug_utils` messenger, headless surface,
+//! physical/logical device, graphics queue, command pool/buffer, and timeline semaphore.
+//! No `ash::vk::*` types leak into `pub` items.
+
+use std::cell::Cell;
+use std::ffi::c_char;
+use std::fmt;
+use std::marker::PhantomData;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ash::vk;
+
+use crate::context_probe::{
+    InstanceAvail, ValidationSinkInner, build_device_facts, check_instance_api_version,
+    check_validation_report, cstr_str, debug_messenger_info, is_graphics_queue_family,
+    select_physical_device, to_cstrings, verify_instance_reqs, vk_err,
+};
+use crate::{
+    DeviceFacts, DevicePolicy, QuirkLogEntry, VkBackendError as E, VkExtensionRequests,
+    VulkanApiVersion,
+};
+
+pub use crate::context_probe::{ValidationReport, VkHeadlessConfig};
+
+type Res<T> = Result<T, E>;
+type QueriedCandidate = ((vk::PhysicalDevice, u32), DeviceFacts, Vec<String>);
+
+const fn destroyed_err() -> E {
+    vk_err("context_destroyed", vk::Result::ERROR_DEVICE_LOST)
+}
+
+pub(crate) struct VkContextHandles {
+    entry: ash::Entry,
+    pub(crate) instance: ash::Instance,
+    debug_utils: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    pub(crate) surface_loader: ash::khr::surface::Instance,
+    pub(crate) surface: vk::SurfaceKHR,
+    pub(crate) physical_device: vk::PhysicalDevice,
+    pub(crate) queue_family_index: u32,
+    pub(crate) memory_properties: vk::PhysicalDeviceMemoryProperties,
+    device: Option<ash::Device>,
+    pub(crate) queue: vk::Queue,
+    pub(crate) command_pool: vk::CommandPool,
+    pub(crate) command_buffer: vk::CommandBuffer,
+    pub(crate) timeline_semaphore: vk::Semaphore,
+}
+
+impl VkContextHandles {
+    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by 0.6d2/0.6d3"))]
+    pub(crate) fn device(&self) -> Res<&ash::Device> {
+        self.device.as_ref().ok_or_else(destroyed_err)
+    }
+
+    fn destroy(self) {
+        if let Some(dev) = self.device {
+            // SAFETY: Single-owner shutdown drain (`DrainingBackend`) before child teardown.
+            let _ = unsafe { dev.device_wait_idle() };
+            if self.timeline_semaphore != vk::Semaphore::null() {
+                // SAFETY: Device is idle and `timeline_semaphore` belongs to `dev`.
+                unsafe { dev.destroy_semaphore(self.timeline_semaphore, None) };
+            }
+            if self.command_pool != vk::CommandPool::null() {
+                // SAFETY: Device is idle; destroying `command_pool` frees `command_buffer`.
+                unsafe { dev.destroy_command_pool(self.command_pool, None) };
+            }
+            // SAFETY: All child handles created on `dev` have been destroyed.
+            unsafe { dev.destroy_device(None) };
+        }
+        if self.surface != vk::SurfaceKHR::null() {
+            // SAFETY: Device is destroyed and `surface` belongs to `self.instance`.
+            unsafe { self.surface_loader.destroy_surface(self.surface, None) };
+        }
+        if let Some((loader, messenger)) = self.debug_utils {
+            // SAFETY: `messenger` belongs to `self.instance` and is destroyed before it.
+            unsafe { loader.destroy_debug_utils_messenger(messenger, None) };
+        }
+        // SAFETY: All child handles of `self.instance` are destroyed; `validation_sink` stays alive.
+        unsafe { self.instance.destroy_instance(None) };
+    }
+}
+
+struct InitGuard(Option<VkContextHandles>);
+
+impl Drop for InitGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.destroy();
+        }
+    }
+}
+
+fn create_instance_and_surface(
+    entry: ash::Entry,
+    reqs: &VkExtensionRequests,
+    val: bool,
+    sink: &Arc<Mutex<ValidationSinkInner>>,
+) -> Res<InitGuard> {
+    let l_cs = to_cstrings(&reqs.layers)?;
+    let e_cs = to_cstrings(&reqs.instance_extensions)?;
+    let l_ptrs: Vec<*const c_char> = l_cs.iter().map(|s| s.as_ptr()).collect();
+    let e_ptrs: Vec<*const c_char> = e_cs.iter().map(|s| s.as_ptr()).collect();
+    let app = vk::ApplicationInfo::default()
+        .application_name(c"VibeRden")
+        .engine_name(c"VibeRden")
+        .api_version(vk::make_api_version(0, 1, 3, 0));
+    let mut dbg = debug_messenger_info(sink);
+    let mut info = vk::InstanceCreateInfo::default()
+        .application_info(&app)
+        .enabled_layer_names(&l_ptrs)
+        .enabled_extension_names(&e_ptrs);
+    if val {
+        info = info.push_next(&mut dbg);
+    }
+    // SAFETY: `entry` is loaded; `app`, `l_cs`, `e_cs`, and `dbg` stay alive across the call.
+    let instance =
+        unsafe { entry.create_instance(&info, None) }.map_err(|e| vk_err("vkCreateInstance", e))?;
+    let surface_loader = ash::khr::surface::Instance::new(&entry, &instance);
+    let mut guard = InitGuard(Some(VkContextHandles {
+        entry,
+        instance,
+        debug_utils: None,
+        surface_loader,
+        surface: vk::SurfaceKHR::null(),
+        physical_device: vk::PhysicalDevice::null(),
+        queue_family_index: 0,
+        memory_properties: vk::PhysicalDeviceMemoryProperties::default(),
+        device: None,
+        queue: vk::Queue::null(),
+        command_pool: vk::CommandPool::null(),
+        command_buffer: vk::CommandBuffer::null(),
+        timeline_semaphore: vk::Semaphore::null(),
+    }));
+    let h = guard.0.as_mut().ok_or_else(destroyed_err)?;
+    if val {
+        let loader = ash::ext::debug_utils::Instance::new(&h.entry, &h.instance);
+        // SAFETY: `VK_EXT_debug_utils` is enabled on `h.instance` and `sink` outlives `h.instance`.
+        let msgr = unsafe { loader.create_debug_utils_messenger(&dbg, None) }
+            .map_err(|e| vk_err("vkCreateDebugUtilsMessengerEXT", e))?;
+        h.debug_utils = Some((loader, msgr));
+    }
+    let headless = ash::ext::headless_surface::Instance::new(&h.entry, &h.instance);
+    // SAFETY: `VK_KHR_surface` and `VK_EXT_headless_surface` are enabled on `h.instance`.
+    h.surface = unsafe {
+        headless.create_headless_surface(&vk::HeadlessSurfaceCreateInfoEXT::default(), None)
+    }
+    .map_err(|e| vk_err("vkCreateHeadlessSurfaceEXT", e))?;
+    Ok(guard)
+}
+
+fn query_physical_device(
+    h: &VkContextHandles,
+    pdev: vk::PhysicalDevice,
+    inst: InstanceAvail,
+) -> Res<Option<QueriedCandidate>> {
+    // SAFETY: `h.instance` and `pdev` are valid handles from `enumerate_physical_devices`.
+    let p10 = unsafe { h.instance.get_physical_device_properties(pdev) };
+    if !VulkanApiVersion::from_vk_raw(p10.api_version).meets_baseline_1_3() {
+        return Ok(None);
+    }
+    // SAFETY: `h.instance` and `pdev` are valid handles.
+    let qfs = unsafe { h.instance.get_physical_device_queue_family_properties(pdev) };
+    let mut found_qfi = None;
+    for (idx, qf) in qfs.iter().enumerate() {
+        if let Ok(qfi) = u32::try_from(idx)
+            && is_graphics_queue_family(qf)
+        {
+            // SAFETY: `pdev`, `qfi`, and `h.surface` belong to `h.instance`.
+            let sup = unsafe {
+                h.surface_loader
+                    .get_physical_device_surface_support(pdev, qfi, h.surface)
+            }
+            .map_err(|e| vk_err("vkGetPhysicalDeviceSurfaceSupportKHR", e))?;
+            if sup {
+                found_qfi = Some(qfi);
+                break;
+            }
+        }
+    }
+    let Some(qfi) = found_qfi else {
+        return Ok(None);
+    };
+    let mut drv = vk::PhysicalDeviceDriverProperties::default();
+    let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut drv);
+    // SAFETY: `pdev` reports Vulkan >= 1.3; chaining `PhysicalDeviceDriverProperties` is valid.
+    unsafe {
+        h.instance
+            .get_physical_device_properties2(pdev, &mut props2);
+    }
+    let mut vk12 = vk::PhysicalDeviceVulkan12Features::default();
+    let mut vk13 = vk::PhysicalDeviceVulkan13Features::default();
+    let mut features2 = vk::PhysicalDeviceFeatures2::default()
+        .push_next(&mut vk12)
+        .push_next(&mut vk13);
+    // SAFETY: `pdev` reports Vulkan >= 1.3; chaining Vulkan 1.2/1.3 feature structs is valid.
+    unsafe {
+        h.instance
+            .get_physical_device_features2(pdev, &mut features2);
+    }
+    // SAFETY: `h.instance` and `pdev` are valid handles.
+    let raw_exts = unsafe { h.instance.enumerate_device_extension_properties(pdev) }
+        .map_err(|e| vk_err("vkEnumerateDeviceExtensionProperties", e))?;
+    let exts: Vec<String> = raw_exts
+        .iter()
+        .map(|e| cstr_str(e.extension_name_as_c_str()))
+        .collect();
+    let facts = build_device_facts(&p10, &drv, &vk12, &vk13, inst, &exts);
+    Ok(Some(((pdev, qfi), facts, exts)))
+}
+
+fn init_logical_device(
+    h: &mut VkContextHandles,
+    pdev: vk::PhysicalDevice,
+    qfi: u32,
+    dev_exts: &[String],
+) -> Res<()> {
+    let e_cs = to_cstrings(dev_exts)?;
+    let e_ptrs: Vec<*const c_char> = e_cs.iter().map(|s| s.as_ptr()).collect();
+    let prio = [1.0_f32];
+    let q_info = vk::DeviceQueueCreateInfo::default()
+        .queue_family_index(qfi)
+        .queue_priorities(&prio);
+    let mut en12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+    let mut en13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
+    let dev_info = vk::DeviceCreateInfo::default()
+        .queue_create_infos(std::slice::from_ref(&q_info))
+        .enabled_extension_names(&e_ptrs)
+        .push_next(&mut en12)
+        .push_next(&mut en13);
+    // SAFETY: `pdev` passed 1.3 policy; `e_cs`, `q_info`, `en12`, and `en13` live across the call.
+    let device = unsafe { h.instance.create_device(pdev, &dev_info, None) }
+        .map_err(|e| vk_err("vkCreateDevice", e))?;
+    h.physical_device = pdev;
+    h.queue_family_index = qfi;
+    // SAFETY: `h.instance` and `pdev` are valid handles.
+    h.memory_properties = unsafe { h.instance.get_physical_device_memory_properties(pdev) };
+    // SAFETY: Queue family `qfi` was created with 1 queue, so index `0` is valid.
+    h.queue = unsafe { device.get_device_queue(qfi, 0) };
+    let dev = h.device.insert(device);
+    let pool_info = vk::CommandPoolCreateInfo::default()
+        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+        .queue_family_index(qfi);
+    // SAFETY: `dev` is valid and `qfi` belongs to `dev`.
+    h.command_pool = unsafe { dev.create_command_pool(&pool_info, None) }
+        .map_err(|e| vk_err("vkCreateCommandPool", e))?;
+    let alloc = vk::CommandBufferAllocateInfo::default()
+        .command_pool(h.command_pool)
+        .level(vk::CommandBufferLevel::PRIMARY)
+        .command_buffer_count(1);
+    // SAFETY: `dev` and `h.command_pool` are valid; allocates 1 primary command buffer.
+    let bufs = unsafe { dev.allocate_command_buffers(&alloc) }
+        .map_err(|e| vk_err("vkAllocateCommandBuffers", e))?;
+    h.command_buffer = bufs.first().copied().ok_or_else(|| {
+        vk_err(
+            "vkAllocateCommandBuffers",
+            vk::Result::ERROR_INITIALIZATION_FAILED,
+        )
+    })?;
+    let mut sem_ty = vk::SemaphoreTypeCreateInfo::default()
+        .semaphore_type(vk::SemaphoreType::TIMELINE)
+        .initial_value(0);
+    let sem_info = vk::SemaphoreCreateInfo::default().push_next(&mut sem_ty);
+    // SAFETY: `timeline_semaphore` is enabled on `dev` and `sem_ty` lives across the call.
+    h.timeline_semaphore = unsafe { dev.create_semaphore(&sem_info, None) }
+        .map_err(|e| vk_err("vkCreateSemaphore", e))?;
+    Ok(())
+}
+
+/// Single-owner Vulkan 1.3 headless context (`!Sync`, belongs to the GPU Reference Thread).
+pub struct VkHeadlessContext {
+    handles: Option<VkContextHandles>,
+    validation_sink: Arc<Mutex<ValidationSinkInner>>,
+    facts: DeviceFacts,
+    policy: DevicePolicy,
+    _not_sync: PhantomData<Cell<()>>,
+}
+
+impl VkHeadlessContext {
+    /// Initializes a Vulkan 1.3 headless context over `VK_EXT_headless_surface`.
+    pub fn new(config: &VkHeadlessConfig) -> Res<Self> {
+        // SAFETY: Loading the Vulkan ICD loader has no Rust aliasing preconditions.
+        let entry = unsafe { ash::Entry::load() }
+            .map_err(|_| vk_err("Entry::load", vk::Result::ERROR_INITIALIZATION_FAILED))?;
+        // SAFETY: `entry` is a valid loaded Vulkan entry point table.
+        let ver = unsafe { entry.try_enumerate_instance_version() }
+            .map_err(|e| vk_err("vkEnumerateInstanceVersion", e))?;
+        check_instance_api_version(ver)?;
+        let extra_inst: Vec<&str> = config
+            .extra_instance_extensions
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let extra_dev: Vec<&str> = config
+            .extra_device_extensions
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let reqs = VkExtensionRequests::for_session(
+            true,
+            config.require_validation,
+            &extra_inst,
+            &extra_dev,
+        )?;
+        // SAFETY: `entry` is valid; returns owned layer property structs.
+        let raw_layers = unsafe { entry.enumerate_instance_layer_properties() }
+            .map_err(|e| vk_err("vkEnumerateInstanceLayerProperties", e))?;
+        // SAFETY: `entry` is valid; `None` enumerates all loader/implicit instance extensions.
+        let raw_exts = unsafe { entry.enumerate_instance_extension_properties(None) }
+            .map_err(|e| vk_err("vkEnumerateInstanceExtensionProperties", e))?;
+        let layers: Vec<String> = raw_layers
+            .iter()
+            .map(|l| cstr_str(l.layer_name_as_c_str()))
+            .collect();
+        let exts: Vec<String> = raw_exts
+            .iter()
+            .map(|e| cstr_str(e.extension_name_as_c_str()))
+            .collect();
+        let inst_avail = verify_instance_reqs(&layers, &exts, &reqs, config.require_validation)?;
+        let validation_sink = Arc::new(Mutex::new(ValidationSinkInner::default()));
+        let mut guard =
+            create_instance_and_surface(entry, &reqs, config.require_validation, &validation_sink)?;
+        let candidates = {
+            let h = guard.0.as_ref().ok_or_else(destroyed_err)?;
+            // SAFETY: `h.instance` is a valid `VkInstance`.
+            let pdevs = unsafe { h.instance.enumerate_physical_devices() }
+                .map_err(|e| vk_err("vkEnumeratePhysicalDevices", e))?;
+            let mut out = Vec::new();
+            for pdev in pdevs {
+                if let Some(cand) = query_physical_device(h, pdev, inst_avail)? {
+                    out.push(cand);
+                }
+            }
+            out
+        };
+        let ((pdev, qfi), facts, policy) = select_physical_device(
+            candidates,
+            &reqs.device_extensions,
+            config.require_validation,
+        )?;
+        init_logical_device(
+            guard.0.as_mut().ok_or_else(destroyed_err)?,
+            pdev,
+            qfi,
+            &reqs.device_extensions,
+        )?;
+        Ok(Self {
+            handles: Some(guard.0.take().ok_or_else(destroyed_err)?),
+            validation_sink,
+            facts,
+            policy,
+            _not_sync: PhantomData,
+        })
+    }
+
+    #[must_use]
+    pub fn policy(&self) -> &DevicePolicy {
+        &self.policy
+    }
+
+    #[must_use]
+    pub fn facts(&self) -> &DeviceFacts {
+        &self.facts
+    }
+
+    #[must_use]
+    pub fn device_name(&self) -> &str {
+        &self.facts.device_name
+    }
+
+    /// Formats evaluated startup driver quirks as canonical single-line log entries.
+    #[must_use]
+    pub fn quirk_logs(&self) -> Vec<String> {
+        self.policy
+            .quirk_logs
+            .iter()
+            .map(QuirkLogEntry::format_log_line)
+            .collect()
+    }
+
+    fn sink_snapshot(&self) -> (ValidationReport, Option<String>) {
+        self.validation_sink
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .snapshot_with_first_error()
+    }
+
+    /// Returns a snapshot of captured Vulkan validation counts and messages.
+    #[must_use]
+    pub fn validation_report(&self) -> ValidationReport {
+        self.sink_snapshot().0
+    }
+
+    /// Fails closed if any Vulkan validation error has been recorded so far.
+    pub fn assert_no_validation_errors(&self) -> Res<()> {
+        let (report, first_err) = self.sink_snapshot();
+        check_validation_report(&report, first_err.as_deref())
+    }
+
+    /// Destroys all Vulkan handles in reverse order and fails closed on teardown errors/leaks.
+    pub fn finish(mut self) -> Res<ValidationReport> {
+        self.destroy_handles();
+        let (report, first_err) = self.sink_snapshot();
+        check_validation_report(&report, first_err.as_deref())?;
+        Ok(report)
+    }
+
+    fn destroy_handles(&mut self) {
+        if let Some(h) = self.handles.take() {
+            h.destroy();
+        }
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by 0.6d2/0.6d3"))]
+    pub(crate) fn handles(&self) -> Res<&VkContextHandles> {
+        self.handles.as_ref().ok_or_else(destroyed_err)
+    }
+}
+
+impl fmt::Debug for VkHeadlessContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VkHeadlessContext")
+            .field("device_name", &self.facts.device_name)
+            .field("driver_id", &self.policy.driver_id)
+            .field("driver_version", &self.policy.driver_version)
+            .field("validation_enabled", &self.policy.validation_enabled)
+            .field("active", &self.handles.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for VkHeadlessContext {
+    fn drop(&mut self) {
+        self.destroy_handles();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ash::vk;
+
+    use super::{InitGuard, VkHeadlessConfig, VkHeadlessContext, destroyed_err};
+    use crate::{DeviceFeatureBits, VkBackendError};
+
+    fn s(text: &str) -> String {
+        String::from(text)
+    }
+
+    fn base_config(require_validation: bool) -> VkHeadlessConfig {
+        VkHeadlessConfig {
+            require_validation,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        }
+    }
+
+    fn all_features() -> DeviceFeatureBits {
+        [
+            DeviceFeatureBits::DYNAMIC_RENDERING,
+            DeviceFeatureBits::EXTENDED_DYNAMIC_STATE,
+            DeviceFeatureBits::TIMELINE_SEMAPHORE,
+            DeviceFeatureBits::SYNCHRONIZATION2,
+            DeviceFeatureBits::HEADLESS_SURFACE,
+            DeviceFeatureBits::SWAPCHAIN,
+            DeviceFeatureBits::DEBUG_UTILS,
+            DeviceFeatureBits::EXTERNAL_MEMORY_HOST,
+            DeviceFeatureBits::GRAPHICS_PIPELINE_LIBRARY,
+            DeviceFeatureBits::VALIDATION_LAYER_AVAILABLE,
+            DeviceFeatureBits::BUFFER_DEVICE_ADDRESS,
+            DeviceFeatureBits::DESCRIPTOR_INDEXING,
+        ]
+        .into_iter()
+        .fold(DeviceFeatureBits::EMPTY, DeviceFeatureBits::union)
+    }
+
+    #[test]
+    fn headless_context_opens_with_validation_on_llvmpipe_and_finishes_cleanly() {
+        let ctx = VkHeadlessContext::new(&base_config(true)).unwrap();
+        assert!(ctx.policy().validation_enabled);
+        assert_ne!(ctx.device_name(), "");
+        assert_eq!(ctx.device_name(), ctx.facts().device_name);
+        assert_ne!(ctx.quirk_logs().len(), 0);
+        assert!(ctx.quirk_logs().iter().any(|l| l.starts_with("[VkQuirk] ")));
+        assert_eq!(ctx.facts().features, all_features());
+        assert_eq!(ctx.validation_report().error_count, 0);
+        assert_eq!(ctx.assert_no_validation_errors(), Ok(()));
+
+        let dbg = format!("{ctx:?}");
+        assert!(dbg.contains("VkHeadlessContext"));
+        assert!(dbg.contains(ctx.device_name()));
+        assert!(dbg.contains("validation_enabled: true"));
+        assert!(dbg.contains("active: true"));
+
+        let h = ctx.handles().unwrap();
+        assert_ne!(h.instance.handle(), vk::Instance::null());
+        assert_ne!(h.device().unwrap().handle(), vk::Device::null());
+        assert_ne!(h.physical_device, vk::PhysicalDevice::null());
+        assert_ne!(h.surface, vk::SurfaceKHR::null());
+        assert_ne!(h.queue, vk::Queue::null());
+        // SAFETY: `surface_loader`, `physical_device`, `queue_family_index`, and `surface` are live.
+        let surf_ok = unsafe {
+            h.surface_loader.get_physical_device_surface_support(
+                h.physical_device,
+                h.queue_family_index,
+                h.surface,
+            )
+        }
+        .unwrap();
+        assert!(surf_ok);
+        assert_ne!(h.command_pool, vk::CommandPool::null());
+        assert_ne!(h.command_buffer, vk::CommandBuffer::null());
+        assert_ne!(h.timeline_semaphore, vk::Semaphore::null());
+        assert!(h.memory_properties.memory_type_count > 0);
+        // SAFETY: `device` and `timeline_semaphore` are live; queries timeline counter value.
+        let counter = unsafe {
+            h.device()
+                .unwrap()
+                .get_semaphore_counter_value(h.timeline_semaphore)
+        }
+        .unwrap();
+        assert_eq!(counter, 0);
+
+        // Recording a warning preserves warning_count through finish() without failing.
+        ctx.validation_sink
+            .lock()
+            .unwrap()
+            .record(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING, "test_warn");
+        assert_eq!(ctx.validation_report().warning_count, 1);
+        assert_eq!(ctx.assert_no_validation_errors(), Ok(()));
+
+        let report = ctx.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 1);
+        assert_eq!(report.messages, vec![s("test_warn")]);
+    }
+
+    #[test]
+    fn assert_no_validation_errors_fails_closed_when_error_recorded() {
+        let ctx = VkHeadlessContext::new(&base_config(true)).unwrap();
+        ctx.validation_sink
+            .lock()
+            .unwrap()
+            .record(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING, "warn_first");
+        ctx.validation_sink
+            .lock()
+            .unwrap()
+            .record(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR, "err_second");
+
+        assert_eq!(ctx.validation_report().error_count, 1);
+        assert_eq!(
+            ctx.assert_no_validation_errors(),
+            Err(VkBackendError::ValidationError(s("err_second")))
+        );
+        assert_eq!(
+            ctx.finish(),
+            Err(VkBackendError::ValidationError(s("err_second")))
+        );
+    }
+
+    #[test]
+    fn headless_context_without_validation_destroyed_handles_and_clean_drop() {
+        let mut ctx = VkHeadlessContext::new(&base_config(false)).unwrap();
+        assert!(!ctx.policy().validation_enabled);
+        assert_eq!(ctx.assert_no_validation_errors(), Ok(()));
+
+        // Verify `VkContextHandles::device()` returns `destroyed_err()` if device is absent.
+        let mut live_h = ctx.handles.take().unwrap();
+        let saved_dev = live_h.device.take();
+        assert_eq!(live_h.device().err(), Some(destroyed_err()));
+        live_h.device = saved_dev;
+        ctx.handles = Some(live_h);
+
+        ctx.destroy_handles();
+        assert_eq!(ctx.handles().err(), Some(destroyed_err()));
+        assert!(format!("{ctx:?}").contains("active: false"));
+
+        let report = ctx.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+
+        let drop_ctx = VkHeadlessContext::new(&base_config(true)).unwrap();
+        let sink = Arc::clone(&drop_ctx.validation_sink);
+        drop(drop_ctx);
+        assert_eq!(sink.lock().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn finish_drop_and_init_guard_teardown_catch_leaked_child_object() {
+        let ctx_finish = VkHeadlessContext::new(&base_config(true)).unwrap();
+        // SAFETY: Intentionally leaked test fence to verify `finish()` catches teardown leaks.
+        let _leaked_a = unsafe {
+            ctx_finish
+                .handles()
+                .unwrap()
+                .device()
+                .unwrap()
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        }
+        .unwrap();
+        let err = ctx_finish.finish().unwrap_err();
+        assert!(matches!(err, VkBackendError::ValidationError(_)));
+
+        let ctx_drop = VkHeadlessContext::new(&base_config(true)).unwrap();
+        let drop_sink = Arc::clone(&ctx_drop.validation_sink);
+        // SAFETY: Intentionally leaked test fence to verify `Drop` runs `destroy_handles()`.
+        let _leaked_b = unsafe {
+            ctx_drop
+                .handles()
+                .unwrap()
+                .device()
+                .unwrap()
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        }
+        .unwrap();
+        drop(ctx_drop);
+        assert!(drop_sink.lock().unwrap().error_count > 0);
+
+        let mut ctx_guard = VkHeadlessContext::new(&base_config(true)).unwrap();
+        let guard_sink = Arc::clone(&ctx_guard.validation_sink);
+        // SAFETY: Intentionally leaked test fence to verify `InitGuard::drop` runs teardown.
+        let _leaked_c = unsafe {
+            ctx_guard
+                .handles()
+                .unwrap()
+                .device()
+                .unwrap()
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        }
+        .unwrap();
+        let guard = InitGuard(ctx_guard.handles.take());
+        drop(guard);
+        assert!(guard_sink.lock().unwrap().error_count > 0);
+    }
+
+    #[test]
+    fn headless_context_rejects_missing_extra_and_invalid_extension_names() {
+        let bad_inst = VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: vec![s("VK_NONEXISTENT_viberden_inst_ext")],
+            extra_device_extensions: Vec::new(),
+        };
+        assert_eq!(
+            VkHeadlessContext::new(&bad_inst).unwrap_err(),
+            VkBackendError::MissingBaselineFeature("extra_instance_extension")
+        );
+
+        let bad_dev = VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: vec![s("VK_NONEXISTENT_viberden_dev_ext")],
+        };
+        assert_eq!(
+            VkHeadlessContext::new(&bad_dev).unwrap_err(),
+            VkBackendError::MissingBaselineFeature("extra_device_extension")
+        );
+
+        let invalid_name = VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: vec![s("VK_BAD-NAME")],
+            extra_device_extensions: Vec::new(),
+        };
+        assert_eq!(
+            VkHeadlessContext::new(&invalid_name).unwrap_err(),
+            VkBackendError::InvalidExtensionName(s("VK_BAD-NAME"))
+        );
+    }
+}

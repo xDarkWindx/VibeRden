@@ -34,3 +34,25 @@ fn binary_entrypoint_rejects_non_utf8_argument() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("non-UTF-8"), "stderr: {stderr}");
 }
+
+#[test]
+fn binary_entrypoint_rejects_unimplemented_phase0_policy() {
+    let out_dir =
+        std::env::temp_dir().join(format!("viberden-cli-policy-reject-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    let out = cli_cmd()
+        .env("VIBERDEN_POLICY", "gpu_threading=split")
+        .args(["replay", "--synthetic-clear-quad", "--frames", "1", "--out"])
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("gpu_threading=split") && stderr.contains("not supported"),
+        "stderr: {stderr}"
+    );
+    assert!(!out_dir.join("summary.txt").exists());
+    let _ = std::fs::remove_dir_all(&out_dir);
+}

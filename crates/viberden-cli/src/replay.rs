@@ -19,7 +19,7 @@ use viberden_gpu_core::{
 use viberden_gpu_vk::{
     DriverVersion, ValidationReport, VkHeadlessConfig, VkHeadlessContext, VkHeadlessRenderer,
 };
-use viberden_policy::{PolicyProblem, PolicySet, ProblemSeverity};
+use viberden_policy::{PolicyId, PolicyProblem, PolicySet};
 use viberden_types::{FrameId, GpuFenceSeq};
 
 use crate::args::{RecordArgs, ReplayArgs, TraceInput};
@@ -380,12 +380,20 @@ pub(crate) fn resolve_cli_policy(
 ) -> Result<PolicySet, String> {
     let raw = env_result.map_err(|p| err_ctx("VIBERDEN_POLICY", p))?;
     let res = PolicySet::resolve(&[], raw.as_deref());
-    if let Some(err) = res
-        .problems
-        .iter()
-        .find(|p| p.severity == ProblemSeverity::Error)
-    {
+    if let Some(err) = res.problems.first() {
         return Err(err_ctx("VIBERDEN_POLICY", err));
+    }
+    for &id in PolicyId::ALL {
+        let selected = res.effective.mode_name(id);
+        let default = id.spec().default_mode;
+        if selected != default {
+            return Err(format!(
+                "VIBERDEN_POLICY: {}={} is not supported by Phase 0 headless replay (only default `{}` is implemented)",
+                id.spec().name,
+                selected,
+                default,
+            ));
+        }
     }
     Ok(res.effective)
 }
@@ -809,16 +817,23 @@ mod tests {
         let def = resolve_cli_policy(Ok(None)).unwrap();
         assert_eq!(def, PolicySet::defaults());
 
-        let valid = resolve_cli_policy(Ok(Some(String::from("memory_layout=12gb")))).unwrap();
-        assert_eq!(valid.mode_name(PolicyId::MemoryLayout), "12gb");
-
-        let warn_only = resolve_cli_policy(Ok(Some(String::from(
-            "gpu_threading=verify,frame_gen=optical_flow",
+        let explicit_defaults = resolve_cli_policy(Ok(Some(String::from(
+            "gpu_threading=exact,memory_layout=auto",
         ))))
         .unwrap();
-        assert_eq!(warn_only.mode_name(PolicyId::FrameGen), "off");
+        assert_eq!(explicit_defaults.mode_name(PolicyId::GpuThreading), "exact");
+        assert_eq!(explicit_defaults.mode_name(PolicyId::MemoryLayout), "auto");
 
-        assert!(resolve_cli_policy(Ok(Some(String::from("bogus_key=1")))).is_err());
+        // Non-default modes unimplemented by Phase 0 headless replay fail closed (never log a lie).
+        for (raw, expected) in [
+            ("gpu_threading=split", "gpu_threading=split"),
+            ("memory_layout=12gb", "memory_layout=12gb"),
+            ("gpu_threading=verify,frame_gen=optical_flow", "frame_gen"),
+            ("bogus_key=1", "bogus_key"),
+        ] {
+            let err = resolve_cli_policy(Ok(Some(String::from(raw)))).unwrap_err();
+            assert!(err.contains(expected), "raw={raw} err={err}");
+        }
         assert!(
             resolve_cli_policy(Err(PolicyProblem {
                 severity: ProblemSeverity::Error,
@@ -1182,6 +1197,9 @@ mod tests {
             self.inner.write(buf)
         }
         fn flush(&mut self) -> io::Result<()> {
+            if self.fail_write {
+                return Ok(());
+            }
             Err(io::Error::other("flush failed"))
         }
     }
@@ -1274,7 +1292,7 @@ mod tests {
             "got: {exhaust_err}"
         );
 
-        for fail_write in [true, false] {
+        for (fail_write, expected_msg) in [(true, "write failed"), (false, "flush failed")] {
             let err = stage_sibling_temp_file_with_io(&io_dst, b"payload", &io_seq, |cand| {
                 let inner = OpenOptions::new().write(true).create_new(true).open(cand)?;
                 Ok(FailingFile { inner, fail_write })
@@ -1282,6 +1300,7 @@ mod tests {
             .err()
             .unwrap();
             assert!(err.contains("write staged output:"), "got: {err}");
+            assert!(err.contains(expected_msg), "got: {err}");
             assert_eq!(count_staging_temps(&io_dir), 0);
         }
     }

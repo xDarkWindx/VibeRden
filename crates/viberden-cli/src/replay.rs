@@ -1,0 +1,646 @@
+//! Streaming headless `.vrtrace` replay, round-trip verification, and report formatting (`0.6e2`).
+
+use std::env;
+use std::fmt::{Display, Write as _};
+use std::fs::{self, File};
+use std::io::Read as _;
+use std::num::NonZeroU64;
+use std::path::{Component, Path, PathBuf};
+
+use viberden_build_info::{BuildIdentity, CURRENT};
+use viberden_gpu_core::{
+    RecordFromConfig, ReplayLimits, ReplayOutcome, TraceReplaySession, VrTraceCodec,
+    VrTraceDocument, VrTraceLimits, Xxh3Hash128, build_synthetic_clear_quad_trace, decode_trace,
+    encode_trace,
+};
+use viberden_gpu_vk::{
+    DriverVersion, ValidationReport, VkHeadlessConfig, VkHeadlessContext, VkHeadlessRenderer,
+};
+use viberden_policy::{PolicyProblem, PolicySet, ProblemSeverity};
+use viberden_types::{FrameId, GpuFenceSeq};
+
+use crate::args::{ReplayArgs, TraceInput};
+
+const MAX_MERGED_MESSAGES: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrameDigest {
+    pub(crate) frame_id: FrameId,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) fence_seq: GpuFenceSeq,
+    pub(crate) pixel_hash: Xxh3Hash128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RenderRunDigest {
+    pub(crate) device_name: String,
+    pub(crate) driver_version: DriverVersion,
+    pub(crate) is_software_renderer: bool,
+    pub(crate) validation_enabled: bool,
+    pub(crate) quirk_logs: Vec<String>,
+    pub(crate) frames: Vec<FrameDigest>,
+    pub(crate) validation_report: ValidationReport,
+}
+
+fn err_ctx(ctx: &str, err: impl Display) -> String {
+    format!("{ctx}: {err}")
+}
+
+pub(crate) fn max_trace_file_bytes(l: &VrTraceLimits) -> u64 {
+    l.max_uncompressed_bytes
+        .saturating_add(u64::from(l.max_metadata_bytes))
+        .saturating_add(1_048_576)
+}
+
+pub(crate) fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|e| err_ctx("open trace", e))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| err_ctx("read trace", e))?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(format!("{} exceeds {max_bytes} bytes", path.display()));
+    }
+    Ok(buf)
+}
+
+pub(crate) fn parent_dir_to_create(path: &Path) -> Option<&Path> {
+    path.parent().filter(|p| !p.as_os_str().is_empty())
+}
+
+pub(crate) fn canonicalize_for_collision(path: &Path) -> Result<PathBuf, String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map_err(|e| err_ctx("current_dir", e))?
+            .join(path)
+    };
+    let mut norm = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = norm.pop();
+            }
+            other => norm.push(other),
+        }
+    }
+    let (mut cur, mut tail) = (norm.as_path(), Vec::new());
+    while !cur.exists() {
+        let (Some(name), Some(parent)) = (cur.file_name(), cur.parent()) else {
+            return Ok(norm);
+        };
+        tail.push(name.to_os_string());
+        cur = parent;
+    }
+    let mut canon = fs::canonicalize(cur).map_err(|e| err_ctx("canonicalize", e))?;
+    tail.into_iter().rev().for_each(|p| canon.push(p));
+    Ok(canon)
+}
+
+pub(crate) fn check_record_path_collisions(
+    rec_path: &Path,
+    input_file: Option<&Path>,
+    out_dir: &Path,
+) -> Result<(), String> {
+    let rec = canonicalize_for_collision(rec_path)?;
+    let (sum, hash) = (out_dir.join("summary.txt"), out_dir.join("hashes.txt"));
+    for p in [
+        Some(out_dir),
+        Some(sum.as_path()),
+        Some(hash.as_path()),
+        input_file,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if canonicalize_for_collision(p)? == rec {
+            return Err(format!("`--record` path collides with {}", p.display()));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_cli_policy(
+    env_result: Result<Option<String>, PolicyProblem>,
+) -> Result<PolicySet, String> {
+    let raw = env_result.map_err(|p| err_ctx("VIBERDEN_POLICY", p))?;
+    let res = PolicySet::resolve(&[], raw.as_deref());
+    if let Some(err) = res
+        .problems
+        .iter()
+        .find(|p| p.severity == ProblemSeverity::Error)
+    {
+        return Err(err_ctx("VIBERDEN_POLICY", err));
+    }
+    Ok(res.effective)
+}
+
+pub(crate) fn merge_validation_reports(
+    a: &ValidationReport,
+    b: &ValidationReport,
+) -> ValidationReport {
+    ValidationReport {
+        error_count: a.error_count.saturating_add(b.error_count),
+        warning_count: a.warning_count.saturating_add(b.warning_count),
+        messages: a
+            .messages
+            .iter()
+            .chain(&b.messages)
+            .take(MAX_MERGED_MESSAGES)
+            .cloned()
+            .collect(),
+    }
+}
+
+pub(crate) fn verify_round_trip_hashes(
+    a: &[FrameDigest],
+    b: &[FrameDigest],
+    from_frame: NonZeroU64,
+) -> Result<usize, String> {
+    let start = usize::try_from(from_frame.get().saturating_sub(1)).unwrap_or(usize::MAX);
+    let expected = a.get(start..).filter(|s| !s.is_empty()).ok_or_else(|| {
+        format!(
+            "from_frame={} exceeds frames ({})",
+            from_frame.get(),
+            a.len()
+        )
+    })?;
+    if b.len() != expected.len() {
+        return Err(format!(
+            "round-trip count {} != {}",
+            b.len(),
+            expected.len()
+        ));
+    }
+    for (off, (fa, fb)) in expected.iter().zip(b).enumerate() {
+        let ord = from_frame
+            .get()
+            .saturating_add(u64::try_from(off).unwrap_or(u64::MAX));
+        if fa.width != fb.width || fa.height != fb.height {
+            return Err(format!("round-trip extent mismatch at frame {ord}"));
+        }
+        if fa.pixel_hash != fb.pixel_hash {
+            let (ha, hb) = (fa.pixel_hash, fb.pixel_hash);
+            return Err(format!(
+                "round-trip hash mismatch at frame {ord}: {ha} != {hb}"
+            ));
+        }
+    }
+    Ok(expected.len())
+}
+
+fn escape_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub(crate) fn format_replay_report(
+    build: &BuildIdentity,
+    policies: &PolicySet,
+    run: &RenderRunDigest,
+    round_trip: Option<(NonZeroU64, usize)>,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{}", build.format_header_line());
+    let _ = writeln!(out, "{}", policies.format_effective_log());
+    let _ = writeln!(
+        out,
+        "vulkan: device=\"{}\" driver={} software={} validation={} validation_errors={} validation_warnings={}",
+        escape_quoted(&run.device_name),
+        run.driver_version,
+        run.is_software_renderer,
+        run.validation_enabled,
+        run.validation_report.error_count,
+        run.validation_report.warning_count,
+    );
+    for q in &run.quirk_logs {
+        let _ = writeln!(out, "quirk: {}", q.replace(['\r', '\n'], " "));
+    }
+    if run.validation_report.warning_count > 0 {
+        for m in &run.validation_report.messages {
+            let _ = writeln!(out, "validation_warning: {}", m.replace(['\r', '\n'], " "));
+        }
+    }
+    let _ = writeln!(out, "frames: {}", run.frames.len());
+    for f in &run.frames {
+        let (id, seq) = (f.frame_id.get(), f.fence_seq.get());
+        let _ = writeln!(
+            out,
+            "frame={id} extent={}x{} fence={seq} xxh3={}",
+            f.width, f.height, f.pixel_hash
+        );
+    }
+    if let Some((from, cmp)) = round_trip {
+        let k = from.get();
+        let _ = writeln!(out, "round_trip: status=ok from_frame={k} compared={cmp}");
+    }
+    out
+}
+
+pub(crate) fn format_hashes_file(frames: &[FrameDigest]) -> String {
+    let mut out = String::new();
+    for f in frames {
+        let id = f.frame_id.get();
+        let _ = writeln!(out, "{id} {}x{} {}", f.width, f.height, f.pixel_hash);
+    }
+    out
+}
+
+fn load_trace(path: &Path, limits: &VrTraceLimits) -> Result<VrTraceDocument, String> {
+    let bytes = read_bounded_file(path, max_trace_file_bytes(limits))?;
+    decode_trace(&bytes, limits).map_err(|e| err_ctx("decode trace", e))
+}
+
+fn replay_doc(doc: &VrTraceDocument, from: Option<NonZeroU64>) -> Result<ReplayOutcome, String> {
+    let sess = TraceReplaySession::new(ReplayLimits::default())
+        .map_err(|e| err_ctx("replay session", e))?;
+    let res = match from {
+        Some(from_frame) => sess.replay_document_from(
+            doc,
+            &RecordFromConfig {
+                from_frame,
+                producer_build: CURRENT.version_tag(),
+            },
+        ),
+        None => sess.replay_document(doc),
+    };
+    res.map_err(|e| err_ctx("trace replay", e))
+}
+
+fn render_outcome_digests(
+    outcome: &ReplayOutcome,
+    require_validation: bool,
+) -> Result<RenderRunDigest, String> {
+    let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+        require_validation,
+        extra_instance_extensions: Vec::new(),
+        extra_device_extensions: Vec::new(),
+    })
+    .map_err(|e| err_ctx("Vulkan context", e))?;
+    let mut renderer = VkHeadlessRenderer::new(ctx).map_err(|e| err_ctx("Vulkan renderer", e))?;
+    let mut run = {
+        let c = renderer
+            .context()
+            .ok_or_else(|| String::from("Vulkan context absent"))?;
+        let p = c.policy();
+        RenderRunDigest {
+            device_name: c.device_name().to_owned(),
+            driver_version: p.driver_version,
+            is_software_renderer: p.is_software_renderer,
+            validation_enabled: p.validation_enabled,
+            quirk_logs: c.quirk_logs(),
+            frames: Vec::with_capacity(outcome.frames.len()),
+            validation_report: ValidationReport::default(),
+        }
+    };
+    for frame in &outcome.frames {
+        let out_frame = renderer
+            .render_frame_packets(&frame.packets)
+            .map_err(|e| err_ctx("render frame", e))?;
+        if out_frame.frame_id != frame.frame_id {
+            let (got, want) = (out_frame.frame_id.get(), frame.frame_id.get());
+            return Err(format!("rendered frame_id {got} != {want}"));
+        }
+        run.frames.push(FrameDigest {
+            frame_id: out_frame.frame_id,
+            width: out_frame.width,
+            height: out_frame.height,
+            fence_seq: out_frame.fence_seq,
+            pixel_hash: out_frame.pixel_hash,
+        });
+    }
+    run.validation_report = renderer.finish().map_err(|e| err_ctx("Vulkan finish", e))?;
+    Ok(run)
+}
+
+pub(crate) fn run_replay(
+    args: &ReplayArgs,
+    env_policy: Result<Option<String>, PolicyProblem>,
+) -> Result<String, String> {
+    let policies = resolve_cli_policy(env_policy)?;
+    let input_file = match &args.input {
+        TraceInput::File(p) => Some(p.as_path()),
+        TraceInput::SyntheticClearQuad { .. } => None,
+    };
+    if let Some(rec) = &args.record {
+        check_record_path_collisions(&rec.out_trace, input_file, &args.out_dir)?;
+    }
+    let limits = VrTraceLimits::default();
+    let doc_a = match &args.input {
+        TraceInput::File(path) => load_trace(path, &limits)?,
+        TraceInput::SyntheticClearQuad {
+            frames,
+            width,
+            height,
+        } => build_synthetic_clear_quad_trace(frames.get(), width.get(), height.get())
+            .map_err(|e| err_ctx("synthetic trace", e))?,
+    };
+    let mut outcome_a = replay_doc(&doc_a, args.record.as_ref().map(|r| r.from_frame))?;
+    if let Some(limit) = args.frame_limit {
+        let lim = usize::try_from(limit.get()).unwrap_or(usize::MAX);
+        if lim > outcome_a.frames.len() {
+            return Err(format!(
+                "--frames {lim} exceeds trace frames {}",
+                outcome_a.frames.len()
+            ));
+        }
+        outcome_a.frames.truncate(lim);
+    }
+    if outcome_a.frames.is_empty() {
+        return Err(String::from("trace produced zero presented frames"));
+    }
+
+    let mut run_a = render_outcome_digests(&outcome_a, args.validation)?;
+    let mut round_trip = None;
+    if let Some(rec) = &args.record {
+        let rec_doc = outcome_a
+            .recorded_trace
+            .as_ref()
+            .ok_or_else(|| String::from("missing recorded trace"))?;
+        let encoded = encode_trace(rec_doc, VrTraceCodec::Lz4Chunks, &limits)
+            .map_err(|e| err_ctx("encode recorded trace", e))?;
+        if let Some(parent) = parent_dir_to_create(&rec.out_trace) {
+            fs::create_dir_all(parent).map_err(|e| err_ctx("create record dir", e))?;
+        }
+        fs::write(&rec.out_trace, &encoded).map_err(|e| err_ctx("write recorded trace", e))?;
+        let outcome_b = replay_doc(&load_trace(&rec.out_trace, &limits)?, None)?;
+        let run_b = render_outcome_digests(&outcome_b, args.validation)?;
+        let cmp = verify_round_trip_hashes(&run_a.frames, &run_b.frames, rec.from_frame)?;
+        run_a.validation_report =
+            merge_validation_reports(&run_a.validation_report, &run_b.validation_report);
+        round_trip = Some((rec.from_frame, cmp));
+    }
+
+    let report = format_replay_report(&CURRENT, &policies, &run_a, round_trip);
+    fs::create_dir_all(&args.out_dir).map_err(|e| err_ctx("create out_dir", e))?;
+    let write_out = |name: &str, body: &str| {
+        fs::write(args.out_dir.join(name), body).map_err(|e| err_ctx(name, e))
+    };
+    write_out("summary.txt", &report)?;
+    write_out("hashes.txt", &format_hashes_file(&run_a.frames))?;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::fs;
+    use std::num::NonZeroU64;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use viberden_build_info::BuildIdentity;
+    use viberden_gpu_core::{VrTraceLimits, Xxh3Hash128};
+    use viberden_gpu_vk::{DriverVersion, ValidationReport};
+    use viberden_policy::{PolicyId, PolicyProblem, PolicySet, ProblemSeverity};
+    use viberden_types::{FrameId, GpuFenceSeq};
+
+    use super::{
+        FrameDigest, RenderRunDigest, canonicalize_for_collision, check_record_path_collisions,
+        format_hashes_file, format_replay_report, max_trace_file_bytes, merge_validation_reports,
+        parent_dir_to_create, read_bounded_file, resolve_cli_policy, verify_round_trip_hashes,
+    };
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(label: &str) -> Self {
+            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = env::temp_dir().join(format!(
+                "viberden-cli-replay-test-{}-{seq}-{label}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn digest(id: u64, w: u32, h: u32, tag: &[u8]) -> FrameDigest {
+        FrameDigest {
+            frame_id: FrameId::new(id),
+            width: w,
+            height: h,
+            fence_seq: GpuFenceSeq::new(id),
+            pixel_hash: Xxh3Hash128::of(tag),
+        }
+    }
+
+    #[test]
+    fn verify_round_trip_hashes_checks_bounds_counts_extents_and_digests() {
+        let a = [
+            digest(1, 64, 64, b"f1"),
+            digest(2, 64, 64, b"f2"),
+            digest(3, 64, 64, b"f3"),
+        ];
+        assert_eq!(
+            verify_round_trip_hashes(&a, &a, NonZeroU64::new(1).unwrap()),
+            Ok(3)
+        );
+        assert_eq!(
+            verify_round_trip_hashes(&a, &a[1..], NonZeroU64::new(2).unwrap()),
+            Ok(2)
+        );
+        assert_eq!(
+            verify_round_trip_hashes(&a, &a[2..], NonZeroU64::new(3).unwrap()),
+            Ok(1)
+        );
+
+        assert!(verify_round_trip_hashes(&a, &[], NonZeroU64::new(4).unwrap()).is_err());
+        assert!(verify_round_trip_hashes(&a, &[], NonZeroU64::new(5).unwrap()).is_err());
+        assert!(verify_round_trip_hashes(&a, &a[1..2], NonZeroU64::new(2).unwrap()).is_err());
+
+        let bad_w = [digest(1, 32, 64, b"f2"), digest(2, 64, 64, b"f3")];
+        let err_w = verify_round_trip_hashes(&a, &bad_w, NonZeroU64::new(2).unwrap()).unwrap_err();
+        assert!(err_w.contains("frame 2"));
+
+        let bad_h = [digest(1, 64, 64, b"f2"), digest(2, 64, 32, b"f3")];
+        let err_h = verify_round_trip_hashes(&a, &bad_h, NonZeroU64::new(2).unwrap()).unwrap_err();
+        assert!(err_h.contains("frame 3"));
+
+        let bad_hash = [digest(1, 64, 64, b"f2"), digest(2, 64, 64, b"wrong")];
+        let err_hash =
+            verify_round_trip_hashes(&a, &bad_hash, NonZeroU64::new(2).unwrap()).unwrap_err();
+        assert!(err_hash.contains("frame 3"));
+        assert!(err_hash.contains(&a[2].pixel_hash.to_string()));
+        assert!(err_hash.contains(&bad_hash[1].pixel_hash.to_string()));
+    }
+
+    #[test]
+    fn format_replay_report_and_hashes_escape_sanitize_and_gate_warnings() {
+        let build = BuildIdentity {
+            git_sha: "13bbe45",
+            git_dirty: false,
+            rustc_version: "rustc 1.100.0",
+            profile: "debug",
+            opt_level: "0",
+            debug_assertions: true,
+            target: "x86_64-unknown-linux-gnu",
+            target_features: "sse2",
+            rustflags: "",
+        };
+        let policies = PolicySet::defaults();
+        let f1 = digest(1, 64, 64, b"f1");
+        let f2 = digest(2, 64, 64, b"f2");
+        let mut run = RenderRunDigest {
+            device_name: String::from("gpu \"pro\" \\ line\nnext\rend"),
+            driver_version: DriverVersion::new(25, 0, 7, 0),
+            is_software_renderer: true,
+            validation_enabled: true,
+            quirk_logs: vec![String::from("llvmpipe\nsoftware\roracle")],
+            frames: vec![f1, f2],
+            validation_report: ValidationReport {
+                error_count: 0,
+                warning_count: 1,
+                messages: vec![String::from("warn line1\nline2\rline3")],
+            },
+        };
+        let rep = format_replay_report(
+            &build,
+            &policies,
+            &run,
+            Some((NonZeroU64::new(2).unwrap(), 1)),
+        );
+        assert!(rep.contains(
+            "vulkan: device=\"gpu \\\"pro\\\" \\\\ line\\nnext\\rend\" driver=25.0.7.0 software=true validation=true validation_errors=0 validation_warnings=1\n"
+        ));
+        assert!(rep.contains("quirk: llvmpipe software oracle\n"));
+        assert!(rep.contains("validation_warning: warn line1 line2 line3\n"));
+        assert!(rep.contains("frames: 2\n"));
+        assert!(rep.contains(&format!(
+            "frame=1 extent=64x64 fence=1 xxh3={}\n",
+            f1.pixel_hash
+        )));
+        assert!(rep.contains("round_trip: status=ok from_frame=2 compared=1\n"));
+
+        run.validation_report.warning_count = 0;
+        let rep_no_warn = format_replay_report(&build, &policies, &run, None);
+        assert!(!rep_no_warn.contains("validation_warning:"));
+        assert!(!rep_no_warn.contains("round_trip:"));
+
+        let hashes = format_hashes_file(&[f1, f2]);
+        assert_eq!(
+            hashes,
+            format!("1 64x64 {}\n2 64x64 {}\n", f1.pixel_hash, f2.pixel_hash)
+        );
+    }
+
+    #[test]
+    fn resolve_cli_policy_and_merge_validation_reports_handle_edges() {
+        let def = resolve_cli_policy(Ok(None)).unwrap();
+        assert_eq!(def, PolicySet::defaults());
+
+        let valid = resolve_cli_policy(Ok(Some(String::from("memory_layout=12gb")))).unwrap();
+        assert_eq!(valid.mode_name(PolicyId::MemoryLayout), "12gb");
+
+        let warn_only = resolve_cli_policy(Ok(Some(String::from(
+            "gpu_threading=verify,frame_gen=optical_flow",
+        ))))
+        .unwrap();
+        assert_eq!(warn_only.mode_name(PolicyId::FrameGen), "off");
+
+        assert!(resolve_cli_policy(Ok(Some(String::from("bogus_key=1")))).is_err());
+        assert!(
+            resolve_cli_policy(Err(PolicyProblem {
+                severity: ProblemSeverity::Error,
+                policy: String::from("VIBERDEN_POLICY"),
+                message: String::from("non-UTF-8"),
+            }))
+            .is_err()
+        );
+
+        let a = ValidationReport {
+            error_count: 1,
+            warning_count: 2,
+            messages: (0..40).map(|i| format!("a{i}")).collect(),
+        };
+        let b = ValidationReport {
+            error_count: 3,
+            warning_count: 4,
+            messages: (0..40).map(|i| format!("b{i}")).collect(),
+        };
+        let merged = merge_validation_reports(&a, &b);
+        assert_eq!(merged.error_count, 4);
+        assert_eq!(merged.warning_count, 6);
+        assert_eq!(merged.messages.len(), 64);
+        assert_eq!(merged.messages[0], "a0");
+        assert_eq!(merged.messages[40], "b0");
+    }
+
+    #[test]
+    fn file_bounds_parent_dir_and_canonical_collision_guards() {
+        let limits = VrTraceLimits::default();
+        assert_eq!(
+            max_trace_file_bytes(&limits),
+            limits.max_uncompressed_bytes + u64::from(limits.max_metadata_bytes) + 1_048_576
+        );
+        assert_eq!(parent_dir_to_create(Path::new("b.vrtrace")), None);
+        assert_eq!(
+            parent_dir_to_create(Path::new("dir/b.vrtrace")),
+            Some(Path::new("dir"))
+        );
+
+        let tmp = TestTempDir::new("bounds");
+        let file = tmp.0.join("sample.bin");
+        fs::write(&file, b"abcd").unwrap();
+        assert_eq!(read_bounded_file(&file, 5).unwrap(), b"abcd");
+        assert_eq!(read_bounded_file(&file, 4).unwrap(), b"abcd");
+        assert!(read_bounded_file(&file, 3).is_err());
+        let miss_err = read_bounded_file(&tmp.0.join("missing.bin"), 10).unwrap_err();
+        assert!(miss_err.contains("open trace:"), "got: {miss_err}");
+
+        let in_file = tmp.0.join("A.vrtrace");
+        fs::write(&in_file, b"x").unwrap();
+        let out_dir = tmp.0.join("nonexistent_out");
+
+        let rel_a = canonicalize_for_collision(Path::new("rel_test_file.vrtrace")).unwrap();
+        let rel_b = canonicalize_for_collision(Path::new("./rel_test_file.vrtrace")).unwrap();
+        assert_eq!(rel_a, rel_b);
+
+        let nested = canonicalize_for_collision(&out_dir.join("sub1/sub2/file.txt")).unwrap();
+        assert!(nested.ends_with(Path::new("nonexistent_out/sub1/sub2/file.txt")));
+
+        assert!(
+            check_record_path_collisions(&tmp.0.join("./A.vrtrace"), Some(&in_file), &out_dir)
+                .is_err()
+        );
+        assert!(check_record_path_collisions(&out_dir, Some(&in_file), &out_dir).is_err());
+        assert!(
+            check_record_path_collisions(&out_dir.join("./summary.txt"), Some(&in_file), &out_dir)
+                .is_err()
+        );
+        assert!(
+            check_record_path_collisions(
+                &out_dir.join("sub/../hashes.txt"),
+                Some(&in_file),
+                &out_dir
+            )
+            .is_err()
+        );
+        assert!(
+            check_record_path_collisions(&tmp.0.join("B.vrtrace"), Some(&in_file), &out_dir)
+                .is_ok()
+        );
+        assert!(!out_dir.exists());
+    }
+}

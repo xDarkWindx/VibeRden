@@ -1,0 +1,330 @@
+#![forbid(unsafe_code)]
+
+//! Command-line frontend (`viberden-cli`, Layer 3) for deterministic headless `.vrtrace` replay.
+
+mod args;
+mod replay;
+
+use std::env;
+use std::io::{self, Write};
+use std::process::ExitCode;
+
+use viberden_policy::{PolicyProblem, read_env_policy};
+
+use args::{CliCommand, parse_args, usage};
+use replay::run_replay;
+
+pub(crate) fn run_cli(
+    args: &[String],
+    env_policy: Result<Option<String>, PolicyProblem>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> ExitCode {
+    let text = match parse_args(args) {
+        Ok(CliCommand::Help) => Ok(String::from(usage())),
+        Ok(CliCommand::Replay(replay_args)) => run_replay(&replay_args, env_policy),
+        Err(msg) => Err(msg),
+    };
+    let wrote = text.and_then(|s| {
+        out.write_all(s.as_bytes())
+            .map_err(|e| format!("failed to write output: {e}"))
+    });
+    match wrote {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            let _ = writeln!(err, "viberden-cli: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli_args: Vec<String> = env::args().skip(1).collect();
+    let (mut stdout, mut stderr) = (io::stdout().lock(), io::stderr().lock());
+    run_cli(&cli_args, read_env_policy(), &mut stdout, &mut stderr)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::fs;
+    use std::io::{self, Write};
+    use std::path::PathBuf;
+    use std::process::ExitCode;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use viberden_gpu_core::{
+        VrTraceCodec, VrTraceLimits, VrTraceMetadata, VrTraceRecord, VrTraceWriter, encode_trace,
+    };
+    use viberden_policy::{PolicyProblem, ProblemSeverity};
+    use viberden_types::{Platform, TitleId};
+
+    use super::run_cli;
+
+    static E2E_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let seq = E2E_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = env::temp_dir().join(format!(
+                "viberden-cli-test-{}-{seq}-{label}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("broken pipe"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn s_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn run_cli_handles_help_write_failures_and_policy_errors() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_cli(&s_args(&["--help"]), Ok(None), &mut out, &mut err),
+            ExitCode::SUCCESS
+        );
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("viberden-cli replay")
+        );
+        assert_eq!(err, b"");
+
+        let mut fail_out = FailingWriter;
+        assert_eq!(
+            run_cli(&s_args(&["--help"]), Ok(None), &mut fail_out, &mut err),
+            ExitCode::FAILURE
+        );
+        assert_ne!(err, b"");
+
+        err.clear();
+        let mut out2 = Vec::new();
+        assert_eq!(
+            run_cli(&s_args(&["bad-cmd"]), Ok(None), &mut out2, &mut err),
+            ExitCode::FAILURE
+        );
+        assert_ne!(err, b"");
+
+        err.clear();
+        let tmp = TempDir::new("policy_err");
+        let out_dir = tmp.0.join("out");
+        let policy_err = Err(PolicyProblem {
+            severity: ProblemSeverity::Error,
+            policy: String::from("VIBERDEN_POLICY"),
+            message: String::from("invalid UTF-8"),
+        });
+        let args = s_args(&[
+            "replay",
+            "--synthetic-clear-quad",
+            "--out",
+            &out_dir.to_string_lossy(),
+        ]);
+        assert_eq!(
+            run_cli(&args, policy_err, &mut out2, &mut err),
+            ExitCode::FAILURE
+        );
+        assert_ne!(err, b"");
+        assert!(!out_dir.exists());
+        assert_eq!(super::main(), ExitCode::FAILURE);
+    }
+
+    fn extract_hashes(report: &str) -> Vec<String> {
+        report
+            .lines()
+            .filter_map(|l| l.split("xxh3=").nth(1))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn run_cli_headless_llvmpipe_synthetic_round_trip_and_file_limits() {
+        let tmp = TempDir::new("e2e_ok");
+        let rec_b = tmp.0.join("nested").join("b.vrtrace");
+        let out_a = tmp.0.join("out_a");
+        let (mut stdout_a, mut stderr_a) = (Vec::new(), Vec::new());
+        let args_a = s_args(&[
+            "replay",
+            "--synthetic-clear-quad",
+            "--frames",
+            "3",
+            "--width",
+            "64",
+            "--height",
+            "64",
+            "--validation",
+            "--record",
+            &rec_b.to_string_lossy(),
+            "--record-from",
+            "2",
+            "--out",
+            &out_a.to_string_lossy(),
+        ]);
+        assert_eq!(
+            run_cli(&args_a, Ok(None), &mut stdout_a, &mut stderr_a),
+            ExitCode::SUCCESS,
+            "stderr: {}",
+            String::from_utf8_lossy(&stderr_a)
+        );
+        let text_a = String::from_utf8(stdout_a).unwrap();
+        assert_eq!(
+            fs::read_to_string(out_a.join("summary.txt")).unwrap(),
+            text_a
+        );
+        assert_ne!(
+            fs::read_to_string(out_a.join("hashes.txt")).unwrap().trim(),
+            ""
+        );
+        assert!(fs::metadata(&rec_b).unwrap().len() > 0);
+        assert!(text_a.contains("frames: 3\n"));
+        assert!(text_a.contains("validation=true validation_errors=0 "));
+        assert!(text_a.contains("round_trip: status=ok from_frame=2 compared=2\n"));
+        let hashes_a = extract_hashes(&text_a);
+        assert_eq!(hashes_a.len(), 3);
+
+        let out_b = tmp.0.join("out_b");
+        let (mut stdout_b, mut stderr_b) = (Vec::new(), Vec::new());
+        let args_b = s_args(&[
+            "replay",
+            &rec_b.to_string_lossy(),
+            "--validation",
+            "--out",
+            &out_b.to_string_lossy(),
+        ]);
+        assert_eq!(
+            run_cli(&args_b, Ok(None), &mut stdout_b, &mut stderr_b),
+            ExitCode::SUCCESS
+        );
+        let text_b = String::from_utf8(stdout_b).unwrap();
+        assert!(text_b.contains("frames: 2\n"));
+        assert_eq!(extract_hashes(&text_b), hashes_a[1..]);
+
+        for (limit, expected_code, expected_frames) in [
+            ("2", ExitCode::SUCCESS, Some("frames: 2\n")),
+            ("1", ExitCode::SUCCESS, Some("frames: 1\n")),
+            ("3", ExitCode::FAILURE, None),
+        ] {
+            let out_lim = tmp.0.join(format!("out_lim_{limit}"));
+            let (mut so, mut se) = (Vec::new(), Vec::new());
+            let args_lim = s_args(&[
+                "replay",
+                &rec_b.to_string_lossy(),
+                "--frames",
+                limit,
+                "--out",
+                &out_lim.to_string_lossy(),
+            ]);
+            assert_eq!(
+                run_cli(&args_lim, Ok(None), &mut so, &mut se),
+                expected_code
+            );
+            if let Some(needle) = expected_frames {
+                assert!(String::from_utf8(so).unwrap().contains(needle));
+            } else {
+                assert!(!out_lim.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn run_cli_rejects_zero_frame_corrupt_colliding_and_unwritable_outputs() {
+        let tmp = TempDir::new("e2e_err");
+        let empty_trace = tmp.0.join("empty.vrtrace");
+        let meta = VrTraceMetadata {
+            trace_revision: 1,
+            producer_build: String::from("test"),
+            platform: Platform::Switch1,
+            title_id: TitleId::new(0),
+            memory_layout: String::from("4gb"),
+            effective_policies: String::new(),
+            surface_width: 64,
+            surface_height: 64,
+        };
+        let mut writer = VrTraceWriter::new(meta, VrTraceLimits::default()).unwrap();
+        writer.push_record(VrTraceRecord::SnapshotEnd).unwrap();
+        writer.push_record(VrTraceRecord::End).unwrap();
+        let empty_doc = writer.finish().unwrap();
+        let empty_bytes = encode_trace(
+            &empty_doc,
+            VrTraceCodec::Lz4Chunks,
+            &VrTraceLimits::default(),
+        )
+        .unwrap();
+        fs::write(&empty_trace, empty_bytes).unwrap();
+
+        let corrupt_trace = tmp.0.join("corrupt.vrtrace");
+        fs::write(&corrupt_trace, b"not a vrtrace").unwrap();
+
+        for (trace_path, tag) in [(&empty_trace, "empty"), (&corrupt_trace, "corrupt")] {
+            let out_bad = tmp.0.join(format!("out_{tag}"));
+            let (mut so, mut se) = (Vec::new(), Vec::new());
+            let args_bad = s_args(&[
+                "replay",
+                &trace_path.to_string_lossy(),
+                "--out",
+                &out_bad.to_string_lossy(),
+            ]);
+            assert_eq!(
+                run_cli(&args_bad, Ok(None), &mut so, &mut se),
+                ExitCode::FAILURE
+            );
+            assert!(!out_bad.exists());
+        }
+
+        let collide_out = tmp.0.join("out_collide");
+        let (mut so, mut se) = (Vec::new(), Vec::new());
+        let args_col = s_args(&[
+            "replay",
+            &empty_trace.to_string_lossy(),
+            "--record",
+            &empty_trace.to_string_lossy(),
+            "--out",
+            &collide_out.to_string_lossy(),
+        ]);
+        assert_eq!(
+            run_cli(&args_col, Ok(None), &mut so, &mut se),
+            ExitCode::FAILURE
+        );
+        assert!(!collide_out.exists());
+
+        let out_fail = tmp.0.join("out_fail_write");
+        let (mut fail_out, mut se) = (FailingWriter, Vec::new());
+        let args_fw = s_args(&[
+            "replay",
+            "--synthetic-clear-quad",
+            "--frames",
+            "1",
+            "--out",
+            &out_fail.to_string_lossy(),
+        ]);
+        assert_eq!(
+            run_cli(&args_fw, Ok(None), &mut fail_out, &mut se),
+            ExitCode::FAILURE
+        );
+        assert_ne!(se, b"");
+    }
+}

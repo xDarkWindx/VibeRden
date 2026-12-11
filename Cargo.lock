@@ -38,6 +38,17 @@ name = "viberden-build-info"
 version = "0.1.0"
 
 [[package]]
+name = "viberden-cli"
+version = "0.1.0"
+dependencies = [
+ "viberden-build-info",
+ "viberden-gpu-core",
+ "viberden-gpu-vk",
+ "viberden-policy",
+ "viberden-types",
+]
+
+[[package]]
 name = "viberden-control"
 version = "0.1.0"
 dependencies = [

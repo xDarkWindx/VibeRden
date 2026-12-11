@@ -13,9 +13,11 @@ sem aliases `type Res<T>` em assinaturas `Result<..., String>`:
   `xtask/src/main.rs` (com diretório único `target/xtask-replay-<pid>`, `TempDirGuard`,
   `.env_remove("VIBERDEN_POLICY")` e verificação `summary.txt == stdout`; quando `!has_cli` mantém
   a linha pendente de status até `0.6e2` entrar).
-- **`0.6e2`** (`≤ ~350` LOC produção, fora testes): novo crate `crates/viberden-cli` (`args.rs`,
-  `replay.rs`, `main.rs`, `Cargo.toml`) + registro em `Cargo.toml`/`Cargo.lock` (acionando
-  imediatamente `[6/6] replay` real no `cargo xtask check` sobre llvmpipe + Validation Layers!).
+- **`0.6e2`** (`≤ 600` LOC produção autorizados, fora testes — binário coeso `#![forbid(unsafe_code)]`
+  que precisa entrar completo porque `xtask` `[6/6] replay` exercita o comando integral assim que
+  `viberden-cli` aparece no workspace): novo crate `crates/viberden-cli` (`args.rs`, `replay.rs`,
+  `main.rs`, `Cargo.toml`) + registro em `Cargo.toml`/`Cargo.lock` (acionando imediatamente `[6/6] replay`
+  real no `cargo xtask check` sobre llvmpipe + Validation Layers!).
 
 ---
 
@@ -27,7 +29,7 @@ Arquivos:
 - `xtask/src/rules.rs` (`ReplayStageSummary` + `parse_replay_stage_output` + testes unitários exaustivos)
 - `xtask/src/main.rs` (`TempDirGuard`, `run_replay_stage` acionado quando `has_cli == true`, estágios `[1/6]`–`[6/6]`, mantendo o tripwire `has_shader` intacto)
 
-### Sub-lote `0.6e2` (`≤ ~350` LOC produção, fora testes)
+### Sub-lote `0.6e2` (`≤ 600` LOC produção autorizados, fora testes)
 Arquivos:
 - `Cargo.toml` + `Cargo.lock` (adiciona `"crates/viberden-cli"` em `[workspace].members`; zero dependências externas novas)
 - `crates/viberden-cli/Cargo.toml` (`layer = "app"`, `[lints] workspace = true`, deps somente do workspace: `viberden-build-info`, `viberden-gpu-core`, `viberden-gpu-vk`, `viberden-policy`, `viberden-types`)
@@ -235,4 +237,4 @@ Os sub-lotes `0.6a`–`0.6d` entregaram `.vrtrace` v1, `TraceReplaySession`, `Re
     3. `--frames 2` (exato `N == len`) e `--frames 1` (truncamento) em `<tmp>/b.vrtrace` → `SUCCESS`; `--frames 3` (`> len`) → `FAILURE`;
     4. Trace válido com 0 quadros (`SnapshotEnd` + `End`) → `FAILURE`; arquivo `.vrtrace` corrompido → `FAILURE`;
     5. Falha de escrita em `out` em `run_cli` → `FAILURE` (não engole erro de I/O).
-- **Pare se:** `0.6e1` ultrapassar `200` LOC produção ou `0.6e2` ultrapassar `400` LOC produção (fora `#[cfg(test)]`), qualquer `.vrtrace` vazar para o working tree, ou qualquer mutante sobreviver.
+- **Pare se:** `0.6e1` ultrapassar `200` LOC produção ou `0.6e2` ultrapassar `600` LOC produção (fora `#[cfg(test)]`), qualquer `.vrtrace` vazar para o working tree, ou qualquer mutante sobreviver.

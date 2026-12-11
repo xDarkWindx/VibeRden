@@ -1,4 +1,4 @@
-# Lote 0.6d (fatiado em `0.6d1a` + `0.6d1b` + `0.6d2` + `0.6d3`) — Ilha `unsafe` Vulkan 1.3 headless em `viberden-gpu-vk`
+# Lote 0.6d (fatiado em `0.6d1a` + `0.6d1b` + `0.6d2a` + `0.6d2b` + `0.6d3`) — Ilha `unsafe` Vulkan 1.3 headless em `viberden-gpu-vk`
 
 **Classe:** Contrato (`docs/roles/orchestrator.md` §1) — introduz a primeira ilha `unsafe` da
 Camada 2 (`ash = "0.38.0"`, resolvido para `0.38.0+1.3.281` em `Cargo.lock`, `loaded`, zero script
@@ -7,7 +7,7 @@ sobre `VK_EXT_headless_surface` + `VK_KHR_swapchain` com `VK_LAYER_KHRONOS_valid
 semaphore 1:1 com `GpuFenceSeq` e readback RGBA com hash `Xxh3Hash128`. Nenhum tipo `ash::vk::*`
 vaza na API pública do crate.
 
-Fatiado em quatro sub-lotes independentes, verdes, mutados e revisados na `dev`, cada um
+Fatiado em cinco sub-lotes independentes, verdes, mutados e revisados na `dev`, cada um
 respeitando o teto `≤ ~400` linhas de produção (fora testes e arrays SPIR-V gerados por `spirv-as`,
 conforme `docs/roles/orchestrator.md` §3):
 - **`0.6d1a`** (`≤ ~320` LOC produção, fora testes e arrays SPIR-V): `shaders.rs`
@@ -19,11 +19,15 @@ conforme `docs/roles/orchestrator.md` §3):
   inicialização Vulkan 1.3 + `VK_EXT_headless_surface` + `VK_LAYER_KHRONOS_validation`,
   `VkHeadlessContext` com `finish(self) -> Result<ValidationReport, VkBackendError>`, `Drop`
   idempotente, `fmt::Debug` manual, e acessor único `pub(crate) fn handles(&self)`).
-- **`0.6d2`** (`≤ ~380` LOC produção, fora testes): `resources.rs` (módulo `pub(crate)` com
-  alocação de `VkBuffer`/`VkImage`/`VkImageView`, criação do `VkPipeline` Vulkan 1.3
-  `dynamicRendering` + `extended_dynamic_state`, e `HeadlessSwapchain` com consulta completa de
-  superfície, `SwapchainHookState` atômico, `acquire_fence`, 1 `render_finished` por imagem da
-  swapchain e teardown seguro de `old_swapchain`, validado no llvmpipe com `finish().is_ok()`).
+- **`0.6d2a`** (`≤ ~380` LOC produção, fora testes): `resources.rs` (módulo `pub(crate)` com
+  `find_memory_type`, alocação/mapeamento/teardown de `VkBufferEntry`, `VkImageEntry` +
+  `VkImageView` e criação do `VkPipelineLayout`/`VkPipeline` Vulkan 1.3 `dynamicRendering` +
+  `extended_dynamic_state`, validado no llvmpipe com `finish().is_ok()`).
+- **`0.6d2b`** (`≤ ~320` LOC produção, fora testes): `swapchain.rs` (módulo `pub(crate)` com
+  `SwapchainSurfaceParams`, `select_swapchain_surface_params`, `HeadlessSwapchain` e
+  `ensure_swapchain` com consulta completa de superfície, `SwapchainHookState` atômico,
+  `acquire_fence`, 1 `render_finished` por imagem e teardown seguro de `old_swapchain`, validado no
+  llvmpipe com `finish().is_ok()`).
 - **`0.6d3`** (`≤ ~380` LOC produção, fora testes): `headless.rs` (`RenderedFrame`,
   `HeadlessRenderSummary`, `VkHeadlessRenderer` com `render_frame_packets`,
   `render_replay_outcome`, `finish(self) -> Result<ValidationReport, VkBackendError>`, `Drop`
@@ -56,10 +60,16 @@ Arquivos:
 Itens `pub` adicionais do `0.6d1b`:
 - `context::{VkHeadlessConfig, ValidationReport, VkHeadlessContext}` (inclui `VkHeadlessContext::new`, `policy`, `facts`, `device_name`, `quirk_logs -> Vec<String>`, `validation_report`, `assert_no_validation_errors`, `finish(self) -> Result<ValidationReport, VkBackendError>`, e `fmt::Debug` manual)
 
-### Sub-lote `0.6d2` (`≤ ~380` LOC produção, fora testes)
+### Sub-lote `0.6d2a` (`≤ ~380` LOC produção, fora testes)
 Arquivos:
 - `crates/viberden-gpu-vk/src/lib.rs` (declara `pub(crate) mod resources;`)
-- `crates/viberden-gpu-vk/src/resources.rs` (ilha `unsafe`: 1 op `unsafe` por bloco, `// SAFETY:` exato; zero novos itens `pub` externos — todos os handles `ash::vk::*` permanecem `pub(crate)`)
+- `crates/viberden-gpu-vk/src/context.rs` (remove `expect(dead_code)` de `handles`/`device`, fecha `[D1]` no teste de features)
+- `crates/viberden-gpu-vk/src/resources.rs` (ilha `unsafe`: 1 op `unsafe` por bloco, `// SAFETY:` exato; zero novos itens `pub` externos)
+
+### Sub-lote `0.6d2b` (`≤ ~320` LOC produção, fora testes)
+Arquivos:
+- `crates/viberden-gpu-vk/src/lib.rs` (declara `pub(crate) mod swapchain;`)
+- `crates/viberden-gpu-vk/src/swapchain.rs` (ilha `unsafe`: 1 op `unsafe` por bloco, `// SAFETY:` exato; zero novos itens `pub` externos)
 
 ### Sub-lote `0.6d3` (`≤ ~380` LOC produção, fora testes)
 Arquivos:

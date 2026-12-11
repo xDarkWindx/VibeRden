@@ -8,6 +8,10 @@
 include!(concat!(env!("OUT_DIR"), "/generated_build_info.rs"));
 
 /// Compile-time metadata identifying the exact VibeRden binary.
+///
+/// Known stable-Rust limitation: passing `-C opt-level=0` exclusively via `cargo rustc --` without
+/// changing `debug-assertions` (or using Cargo profiles/`RUSTFLAGS`) cannot be detected because
+/// stable `rustc` exposes no `cfg(opt_level)` predicate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuildIdentity {
     /// Short git commit hash, or `"unknown"` outside a git checkout.
@@ -26,8 +30,8 @@ pub struct BuildIdentity {
     pub target: &'static str,
     /// Comma-separated compile-time `CARGO_CFG_TARGET_FEATURE` ISA features.
     pub target_features: &'static str,
-    /// Decoded `CARGO_ENCODED_RUSTFLAGS` (space-separated; empty when unset).
-    pub rustflags: &'static str,
+    /// Exact `argv` flags decoded from `CARGO_ENCODED_RUSTFLAGS` (empty slice when unset).
+    pub rustflags: &'static [&'static str],
     /// `true` iff profile, optimization, debug assertions, target, and flags were confirmed on
     /// the final binary crate (rather than inherited unconfirmed from `viberden-build-info`).
     pub binary_build_confirmed: bool,
@@ -63,6 +67,37 @@ macro_rules! include_binary_build_identity {
         include!(concat!(env!("OUT_DIR"), "/viberden_binary_build_info.rs"))
     };
 }
+
+/// Non-codegen, non-`--cfg` `rustc` flags that consume the immediately following `argv` token as
+/// their operand, so a literal operand like `"-O"` or `"-Cdebug-assertions=yes"` is not parsed
+/// as an independent flag.
+const TWO_TOKEN_OTHER_FLAGS: &[&str] = &[
+    "-L",
+    "-l",
+    "-o",
+    "--out-dir",
+    "--extern",
+    "--remap-path-prefix",
+    "--edition",
+    "--crate-name",
+    "--crate-type",
+    "--emit",
+    "--target",
+    "-W",
+    "-A",
+    "-D",
+    "-F",
+    "--warn",
+    "--allow",
+    "--deny",
+    "--forbid",
+    "-Z",
+    "--cap-lints",
+    "--error-format",
+    "--color",
+    "--sysroot",
+    "--diagnostic-width",
+];
 
 const fn str_eq(a: &str, b: &str) -> bool {
     let mut ab = a.as_bytes();
@@ -105,7 +140,7 @@ impl BuildIdentity {
         opt_level: Option<&'static str>,
         target: Option<&'static str>,
         target_features: Option<&'static str>,
-        rustflags: Option<&'static str>,
+        rustflags: Option<&'static [&'static str]>,
         build_script_debug_assertions: Option<&'static str>,
         cfg_debug_assertions: bool,
     ) -> Self {
@@ -120,9 +155,9 @@ impl BuildIdentity {
             Some(v) => (v, true),
             None => ("", false),
         };
-        let (resolved_flags, flags_ok) = match rustflags {
+        let (resolved_flags, flags_ok): (&'static [&'static str], bool) = match rustflags {
             Some(v) => (v, true),
-            None => ("", false),
+            None => (&[], false),
         };
         let parsed_script_debug = match build_script_debug_assertions {
             Some(s) if matches!(s.as_bytes(), b"true") => Some(true),
@@ -167,13 +202,18 @@ impl BuildIdentity {
         }
     }
 
-    /// Returns the effective optimization level after applying any `opt-level` / `-O` overrides
-    /// present in `rustflags` (last flag wins, matching `rustc`).
+    /// Returns the effective optimization level after applying any `-C`/`--codegen` `opt-level`
+    /// or `-O` overrides present in `rustflags` (last flag wins, matching `rustc`).
     #[must_use]
     pub fn effective_opt_level(&self) -> &str {
         let mut effective = self.opt_level;
         let mut expect_codegen_arg = false;
-        for token in self.rustflags.split_whitespace() {
+        let mut skip_next_arg = false;
+        for &token in self.rustflags {
+            if skip_next_arg {
+                skip_next_arg = false;
+                continue;
+            }
             if expect_codegen_arg {
                 expect_codegen_arg = false;
                 if let Some(level) = strip_opt_level_arg(token) {
@@ -181,11 +221,13 @@ impl BuildIdentity {
                 }
                 continue;
             }
-            if token == "-C" {
+            if matches!(token, "-C" | "--codegen") {
                 expect_codegen_arg = true;
+            } else if token == "--cfg" || TWO_TOKEN_OTHER_FLAGS.contains(&token) {
+                skip_next_arg = true;
             } else if token == "-O" {
                 effective = "2";
-            } else if let Some(c_arg) = token.strip_prefix("-C")
+            } else if let Some(c_arg) = strip_codegen_inline(token)
                 && let Some(level) = strip_opt_level_arg(c_arg)
             {
                 effective = level;
@@ -195,45 +237,52 @@ impl BuildIdentity {
     }
 
     /// Returns `true` iff `debug_assertions` is enabled directly or via `rustflags`
-    /// (`-C debug-assertions[=...]` or `--cfg[=]debug_assertions`, last flag wins).
+    /// (`-C`/`--codegen debug-assertions[=...]` last-flag-wins, or sticky
+    /// `--cfg[=]debug_assertions`).
     #[must_use]
     pub fn effective_debug_assertions(&self) -> bool {
         if self.debug_assertions {
             return true;
         }
-        let mut flag_override: Option<bool> = None;
+        let mut cfg_enabled = false;
+        let mut codegen_override: Option<bool> = None;
         let mut expect_codegen_arg = false;
         let mut expect_cfg_arg = false;
-        for token in self.rustflags.split_whitespace() {
+        let mut skip_next_arg = false;
+        for &token in self.rustflags {
+            if skip_next_arg {
+                skip_next_arg = false;
+                continue;
+            }
             if expect_codegen_arg {
                 expect_codegen_arg = false;
                 if let Some(enabled) = parse_debug_assertions_c_arg(token) {
-                    flag_override = Some(enabled);
+                    codegen_override = Some(enabled);
                 }
                 continue;
             }
             if expect_cfg_arg {
                 expect_cfg_arg = false;
                 if token == "debug_assertions" {
-                    flag_override = Some(true);
+                    cfg_enabled = true;
                 }
                 continue;
             }
-            if token == "-C" {
+            if matches!(token, "-C" | "--codegen") {
                 expect_codegen_arg = true;
             } else if token == "--cfg" {
                 expect_cfg_arg = true;
-            } else if let Some(c_arg) = token.strip_prefix("-C") {
+            } else if TWO_TOKEN_OTHER_FLAGS.contains(&token) {
+                skip_next_arg = true;
+            } else if let Some(c_arg) = strip_codegen_inline(token) {
                 if let Some(enabled) = parse_debug_assertions_c_arg(c_arg) {
-                    flag_override = Some(enabled);
+                    codegen_override = Some(enabled);
                 }
-            } else if let Some(cfg_arg) = token.strip_prefix("--cfg=")
-                && cfg_arg == "debug_assertions"
-            {
-                flag_override = Some(true);
+            } else if token.strip_prefix("--cfg=") == Some("debug_assertions") {
+                cfg_enabled = true;
             }
         }
-        flag_override.unwrap_or(false)
+        cfg_enabled || codegen_override.unwrap_or(false)
     }
 
     /// Returns `true` only when the final binary build is confirmed, clean, comes from a known
@@ -269,6 +318,12 @@ impl BuildIdentity {
     }
 }
 
+fn strip_codegen_inline(token: &str) -> Option<&str> {
+    token
+        .strip_prefix("--codegen=")
+        .or_else(|| token.strip_prefix("-C"))
+}
+
 fn strip_opt_level_arg(arg: &str) -> Option<&str> {
     arg.strip_prefix("opt-level=")
         .or_else(|| arg.strip_prefix("opt_level="))
@@ -284,14 +339,14 @@ fn parse_debug_assertions_c_arg(arg: &str) -> Option<bool> {
     Some(!matches!(val, "n" | "no" | "off" | "false"))
 }
 
-fn sanitize_rustflags_for_log(raw: &str) -> String {
-    if raw.is_empty() {
+fn sanitize_rustflags_for_log(args: &[&str]) -> String {
+    if args.is_empty() {
         return String::new();
     }
-    let mut out = String::with_capacity(raw.len());
+    let mut out = String::new();
     let mut redact_next = false;
 
-    for (idx, token) in raw.split(' ').enumerate() {
+    for (idx, &token) in args.iter().enumerate() {
         if idx > 0 {
             out.push(' ');
         }
@@ -355,7 +410,7 @@ mod tests {
             debug_assertions: !is_release,
             target: "x86_64-pc-windows-msvc",
             target_features: "fxsr,sse,sse2",
-            rustflags: "",
+            rustflags: &[],
             binary_build_confirmed: true,
         }
     }
@@ -401,53 +456,94 @@ mod tests {
     }
 
     #[test]
-    fn effective_opt_level_and_debug_assertions_respect_rustflags_overrides() {
+    fn effective_opt_level_respects_codegen_aliases_and_preserves_argv_boundaries() {
         let base = sample("abcdef123456", false, "release");
-
-        for (flags, expected_opt, expected_clean) in [
-            ("-C opt-level=0", "0", false),
-            ("-Copt-level=1", "1", false),
-            ("-C opt_level=s", "s", false),
-            ("-Copt_level=z", "z", false),
-            ("-C opt-level=3 -C opt-level=0", "0", false),
-            ("-C opt-level=0 -C opt-level=3", "3", true),
-            ("-C opt-level=0 -O", "2", true),
-            ("-C target-cpu=native opt-level=0", "3", true),
-        ] {
+        let cases: &[(&[&str], &str, bool)] = &[
+            (&["-C", "opt-level=0"], "0", false),
+            (&["-Copt-level=1"], "1", false),
+            (&["--codegen", "opt-level=0"], "0", false),
+            (&["--codegen=opt-level=0"], "0", false),
+            (&["--codegen", "opt_level=s"], "s", false),
+            (&["--codegen=opt_level=z"], "z", false),
+            (&["-C", "opt-level=3", "-C", "opt-level=0"], "0", false),
+            (&["-C", "opt-level=0", "-C", "opt-level=3"], "3", true),
+            (&["-C", "opt-level=0", "-O"], "2", true),
+            (&["-C", "target-cpu=native", "opt-level=0"], "3", true),
+            // Exact argv boundaries: space-embedded `-O` in link-args must not lift `-O0` to `-O2`.
+            (
+                &["-C", "opt-level=0", "-C", "link-args=-Wl,-s -O"],
+                "0",
+                false,
+            ),
+            // Two-token flag operands (`-o`, `--cfg`, `--remap-path-prefix`) must not parse as `-O`.
+            (&["-C", "opt-level=0", "-o", "-O"], "0", false),
+            (&["-C", "opt-level=0", "--cfg", "-O"], "0", false),
+            (&["-o", "out.bin", "-C", "opt-level=0"], "0", false),
+        ];
+        for &(flags, expected_opt, expected_clean) in cases {
             let mut id = base;
             id.rustflags = flags;
-            assert_eq!(id.effective_opt_level(), expected_opt, "flags={flags}");
-            assert_eq!(id.is_benchmark_clean(), expected_clean, "flags={flags}");
+            assert_eq!(id.effective_opt_level(), expected_opt, "flags={flags:?}");
+            assert_eq!(id.is_benchmark_clean(), expected_clean, "flags={flags:?}");
         }
+    }
 
-        for (flags, expected_dbg) in [
-            ("-C debug-assertions", true),
-            ("-Cdebug_assertions", true),
-            ("-C debug-assertions=yes", true),
-            ("-Cdebug-assertions=on", true),
-            ("-C debug_assertions=true", true),
-            ("-C debug-assertions=yes -C debug-assertions=no", false),
-            ("-C debug-assertions=yes -C debug-assertions=n", false),
-            ("-C debug-assertions=yes -C debug-assertions=off", false),
-            ("-C debug-assertions=yes -C debug-assertions=false", false),
-            ("--cfg debug_assertions", true),
-            ("--cfg=debug_assertions", true),
-            ("--cfg other debug_assertions", false),
-            ("-C target-cpu=native debug-assertions=yes", false),
-        ] {
+    #[test]
+    fn effective_debug_assertions_respects_codegen_aliases_sticky_cfg_and_argv() {
+        let base = sample("abcdef123456", false, "release");
+        let cases: &[(&[&str], bool)] = &[
+            (&["-C", "debug-assertions"], true),
+            (&["-Cdebug_assertions"], true),
+            (&["--codegen", "debug-assertions=yes"], true),
+            (&["--codegen=debug-assertions=on"], true),
+            (&["--codegen=debug_assertions"], true),
+            (&["-C", "debug_assertions=true"], true),
+            (
+                &["-C", "debug-assertions=yes", "-C", "debug-assertions=no"],
+                false,
+            ),
+            (
+                &["-C", "debug-assertions=yes", "-C", "debug-assertions=n"],
+                false,
+            ),
+            (
+                &["-C", "debug-assertions=yes", "-C", "debug-assertions=off"],
+                false,
+            ),
+            (
+                &["-C", "debug-assertions=yes", "-C", "debug-assertions=false"],
+                false,
+            ),
+            (&["--cfg", "debug_assertions"], true),
+            (&["--cfg=debug_assertions"], true),
+            // `--cfg debug_assertions` is sticky even when followed by `-C`/`--codegen debug-assertions=no`.
+            (
+                &["--cfg", "debug_assertions", "-C", "debug-assertions=no"],
+                true,
+            ),
+            (
+                &["--cfg=debug_assertions", "--codegen=debug-assertions=no"],
+                true,
+            ),
+            (&["--cfg", "other", "debug_assertions"], false),
+            (&["-C", "target-cpu=native", "debug-assertions=yes"], false),
+            (&["--remap-path-prefix", "-Cdebug-assertions=yes"], false),
+            (&["-o", "out.bin", "-C", "debug-assertions=yes"], true),
+        ];
+        for &(flags, expected_dbg) in cases {
             let mut id = base;
             id.rustflags = flags;
             assert_eq!(
                 id.effective_debug_assertions(),
                 expected_dbg,
-                "flags={flags}"
+                "flags={flags:?}"
             );
-            assert_eq!(id.is_benchmark_clean(), !expected_dbg, "flags={flags}");
+            assert_eq!(id.is_benchmark_clean(), !expected_dbg, "flags={flags:?}");
         }
 
         let mut direct_dbg = base;
         direct_dbg.debug_assertions = true;
-        direct_dbg.rustflags = "-C debug-assertions=no";
+        direct_dbg.rustflags = &["-C", "debug-assertions=no"];
         assert!(direct_dbg.effective_debug_assertions());
         assert!(!direct_dbg.is_benchmark_clean());
     }
@@ -465,7 +561,7 @@ mod tests {
             Some("3"),
             Some("x86_64-pc-windows-msvc"),
             Some(""),
-            Some(""),
+            Some(&[][..]),
             Some("false"),
             false,
         );
@@ -486,7 +582,7 @@ mod tests {
             Some("0"),
             Some("x86_64-unknown-linux-gnu"),
             Some("sse2"),
-            Some("-C lto=off"),
+            Some(&["-C", "lto=off"][..]),
             Some("true"),
             true,
         );
@@ -501,7 +597,7 @@ mod tests {
                 Some("3"),
                 Some("x86_64-pc-windows-msvc"),
                 Some("sse2"),
-                Some(""),
+                Some(&[][..]),
                 script_dbg,
                 cfg_dbg,
             );
@@ -532,7 +628,7 @@ mod tests {
                 Some("3"),
                 Some("t"),
                 Some(""),
-                Some(""),
+                Some(&[]),
                 Some("false"),
                 false,
             );
@@ -568,7 +664,7 @@ mod tests {
                 Some("3"),
                 Some("t"),
                 Some(""),
-                Some(""),
+                Some(&[]),
                 Some("false"),
                 false,
             ),
@@ -577,7 +673,7 @@ mod tests {
                 Some("3"),
                 Some("t"),
                 Some(""),
-                Some(""),
+                Some(&[]),
                 Some("false"),
                 false,
             ),
@@ -586,7 +682,7 @@ mod tests {
                 Some(""),
                 Some("t"),
                 Some(""),
-                Some(""),
+                Some(&[]),
                 Some("false"),
                 false,
             ),
@@ -595,7 +691,7 @@ mod tests {
                 Some("3"),
                 Some("unknown"),
                 Some(""),
-                Some(""),
+                Some(&[]),
                 Some("false"),
                 false,
             ),
@@ -604,7 +700,7 @@ mod tests {
                 Some("3"),
                 Some("t"),
                 None,
-                Some(""),
+                Some(&[]),
                 Some("false"),
                 false,
             ),
@@ -622,7 +718,7 @@ mod tests {
                 Some("3"),
                 Some("t"),
                 Some(""),
-                Some(""),
+                Some(&[]),
                 Some("maybe"),
                 false,
             ),
@@ -635,7 +731,7 @@ mod tests {
             Some("3"),
             Some("t"),
             Some(""),
-            Some(""),
+            Some(&[]),
             None,
             true,
         );
@@ -644,7 +740,7 @@ mod tests {
     }
 
     #[test]
-    fn header_line_formats_all_fixed_fields_including_flags_and_assertions() {
+    fn header_line_formats_all_fixed_fields_including_flags_and_spaced_remap_redaction() {
         let dirty_id = sample("123456789abc", true, "release");
         assert_eq!(
             dirty_id.format_header_line(),
@@ -662,11 +758,7 @@ mod tests {
         );
 
         let mut with_flags = clean_id;
-        with_flags.rustflags = "-C target-cpu=native -C lto=fat";
-        assert_ne!(
-            with_flags.format_header_line(),
-            clean_id.format_header_line()
-        );
+        with_flags.rustflags = &["-C", "target-cpu=native", "-C", "lto=fat"];
         assert!(
             with_flags
                 .format_header_line()
@@ -674,18 +766,29 @@ mod tests {
         );
 
         let mut with_opt_override = clean_id;
-        with_opt_override.rustflags = "-C opt-level=0 -C debug-assertions=yes";
+        with_opt_override.rustflags = &["--codegen=opt-level=0", "-C", "debug-assertions=yes"];
         let overridden_line = with_opt_override.format_header_line();
         assert!(overridden_line.contains("opt=0 debug_assertions=true"));
         assert!(overridden_line.contains("benchmark_clean=false"));
 
-        let mut with_escaped_and_remap = clean_id;
-        with_escaped_and_remap.rustflags = "--cfg=foo=\"bar\" --cfg=path=a\\b --remap-path-prefix=/home/privado=/src --remap-path-prefix /secret\\path=/dst\r\nline2";
-        let escaped_line = with_escaped_and_remap.format_header_line();
+        // Windows paths with spaces in both 1-arg and 2-arg `--remap-path-prefix` stay fully redacted.
+        let mut with_spaced_remap = clean_id;
+        with_spaced_remap.rustflags = &[
+            "--cfg=foo=\"bar\"",
+            "--cfg=path=a\\b",
+            "--remap-path-prefix=C:\\Users\\First Last\\VibeRden=/src",
+            "--remap-path-prefix",
+            "C:\\Secret Dir\\Repo=/dst\r\nline2",
+        ];
+        let escaped_line = with_spaced_remap.format_header_line();
         assert!(!escaped_line.contains('\n'));
         assert!(!escaped_line.contains('\r'));
-        assert!(!escaped_line.contains("privado"));
-        assert!(!escaped_line.contains("secret"));
+        for leaked in ["First", "Last", "Secret", "Dir"] {
+            assert!(
+                !escaped_line.contains(leaked),
+                "leaked `{leaked}` in {escaped_line}"
+            );
+        }
         assert!(escaped_line.contains("--cfg=foo=\\\"bar\\\""));
         assert!(escaped_line.contains("--cfg=path=a\\\\b"));
         assert!(escaped_line.contains("--remap-path-prefix=<redacted>=/src"));
@@ -693,23 +796,10 @@ mod tests {
 
         let mut with_isa = clean_id;
         with_isa.target_features = "avx2,fma,fxsr,sse,sse2";
-        assert_ne!(with_isa.format_header_line(), clean_id.format_header_line());
         assert!(
             with_isa
                 .format_header_line()
                 .contains("target_features=\"avx2,fma,fxsr,sse,sse2\"")
-        );
-
-        let mut with_debug_asserts = clean_id;
-        with_debug_asserts.debug_assertions = true;
-        assert_ne!(
-            with_debug_asserts.format_header_line(),
-            clean_id.format_header_line()
-        );
-        assert!(
-            with_debug_asserts
-                .format_header_line()
-                .contains("debug_assertions=true")
         );
     }
 

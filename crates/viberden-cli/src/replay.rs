@@ -755,7 +755,7 @@ mod tests {
             debug_assertions: true,
             target: "x86_64-unknown-linux-gnu",
             target_features: "sse2",
-            rustflags: "",
+            rustflags: &[],
             binary_build_confirmed: true,
         };
         let policies = PolicySet::defaults();

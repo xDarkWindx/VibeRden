@@ -698,7 +698,10 @@ pub(crate) fn parse_replay_stage_output(
     let (mut count, mut prev_id, mut prev_seq) = (0u64, 0u64, 0u64);
     for line in stdout.lines() {
         if let Some(r) = line.strip_prefix("VibeRden build=") {
-            set_once(&mut build, (!r.trim().is_empty()).then_some(()), "build")?;
+            let valid = !r.starts_with(char::is_whitespace)
+                && r.split_whitespace()
+                    .any(|tok| tok == "binary_confirmed=true");
+            set_once(&mut build, valid.then_some(()), "build")?;
         } else if let Some(r) = line.strip_prefix("[Policy] effective:") {
             set_once(&mut policy, (!r.trim().is_empty()).then_some(()), "policy")?;
         } else if let Some(r) = line.strip_prefix("vulkan: ") {
@@ -1274,7 +1277,7 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
     fn valid_replay_lines() -> Vec<String> {
         vec![
             String::from(
-                "VibeRden build=ccb2668 profile=debug opt=0 debug_assertions=true target=x86_64-unknown-linux-gnu target_features=\"\" rustc=\"rustc 1.100.0\" rustflags=\"\" benchmark_clean=false",
+                "VibeRden build=ccb2668 profile=debug opt=0 debug_assertions=true target=x86_64-unknown-linux-gnu target_features=\"\" rustc=\"rustc 1.100.0\" rustflags=\"\" binary_confirmed=true benchmark_clean=false",
             ),
             String::from(
                 "[Policy] effective: memory_layout=switch1_4gb(default) safe_downgrades=0 benchmark_compatible=true shader_policy_bits=0x0000000000000000",
@@ -1388,9 +1391,18 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             );
         }
 
-        let mut empty_build = valid_replay_lines();
-        empty_build[0] = String::from("VibeRden build=   ");
-        assert!(parse_replay_stage_output(&join_lines(&empty_build), 3, 2, 2).is_err());
+        for bad_build in [
+            "VibeRden build=   ",
+            "VibeRden build= binary_confirmed=true",
+            "VibeRden build=ccb2668 profile=debug binary_confirmed=false",
+        ] {
+            let mut bad = valid_replay_lines();
+            bad[0] = String::from(bad_build);
+            assert!(
+                parse_replay_stage_output(&join_lines(&bad), 3, 2, 2).is_err(),
+                "expected rejection for `{bad_build}`"
+            );
+        }
 
         let mut empty_policy = valid_replay_lines();
         empty_policy[1] = String::from("[Policy] effective:   ");

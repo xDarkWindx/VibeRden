@@ -41,11 +41,11 @@ fn main() {
     } else {
         "false"
     };
-    let rustflags = cargo_env_opt("CARGO_ENCODED_RUSTFLAGS").map_or_default(|raw| {
+    let rustflags: Vec<String> = cargo_env_opt("CARGO_ENCODED_RUSTFLAGS").map_or_default(|raw| {
         raw.split('\x1f')
             .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
+            .map(str::to_owned)
+            .collect()
     });
 
     let mut generated = String::new();
@@ -60,7 +60,7 @@ fn main() {
     let _ = writeln!(generated, "    Some({opt_level:?}),");
     let _ = writeln!(generated, "    Some({target:?}),");
     let _ = writeln!(generated, "    Some({target_features:?}),");
-    let _ = writeln!(generated, "    Some({rustflags:?}),");
+    let _ = writeln!(generated, "    Some(&{rustflags:?}),");
     let _ = writeln!(generated, "    Some({debug_assertions:?}),");
     let _ = writeln!(generated, "    cfg!(debug_assertions),");
     let _ = writeln!(generated, ")");

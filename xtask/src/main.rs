@@ -638,3 +638,17 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn xtask_binary_build_info_is_confirmed() {
+        let info = std::hint::black_box(super::BINARY_BUILD_INFO);
+        assert!(info.binary_build_confirmed);
+        assert_ne!(info.profile, "unknown");
+        assert_ne!(info.opt_level, "unknown");
+        assert_ne!(info.target, "unknown");
+        assert_eq!(info.debug_assertions, cfg!(debug_assertions));
+        assert!(!std::hint::black_box(viberden_build_info::CURRENT).binary_build_confirmed);
+    }
+}

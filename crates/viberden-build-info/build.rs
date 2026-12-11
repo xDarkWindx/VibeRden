@@ -123,11 +123,11 @@ fn main() {
     let target = cargo_env("TARGET");
     let target_features = cargo_env_opt("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
     let debug_assertions = cargo_env_present("CARGO_CFG_DEBUG_ASSERTIONS");
-    let rustflags = cargo_env_opt("CARGO_ENCODED_RUSTFLAGS").map_or_default(|raw| {
+    let rustflags: Vec<String> = cargo_env_opt("CARGO_ENCODED_RUSTFLAGS").map_or_default(|raw| {
         raw.split('\x1f')
             .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
+            .map(str::to_owned)
+            .collect()
     });
 
     let mut generated = String::new();
@@ -145,7 +145,7 @@ fn main() {
         generated,
         "const TARGET_FEATURES: &str = {target_features:?};"
     );
-    let _ = writeln!(generated, "const RUSTFLAGS: &str = {rustflags:?};");
+    let _ = writeln!(generated, "const RUSTFLAGS: &[&str] = &{rustflags:?};");
 
     let out_dir = PathBuf::from(cargo_env("OUT_DIR"));
     let dest = out_dir.join("generated_build_info.rs");

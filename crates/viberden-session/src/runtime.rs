@@ -896,7 +896,7 @@ mod tests {
         target: "x86_64-pc-windows-msvc",
         target_features: "avx2,fma",
         rustc_version: "rustc 1.100.0",
-        rustflags: "",
+        rustflags: &[],
         binary_build_confirmed: true,
     };
 

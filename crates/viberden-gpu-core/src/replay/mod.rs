@@ -152,6 +152,7 @@ struct ReplayState {
     present_lifecycle: PresentLifecycleTracker,
     pending_clear: Option<(ImageHandle, BoundTarget, [f32; 4])>,
     initialized_images: BTreeSet<ImageHandle>,
+    cpu_dirty_images: BTreeSet<ImageHandle>,
     pre_cut_images: BTreeSet<ImageHandle>,
     recorder_active: bool,
     pass_open: bool,
@@ -318,6 +319,16 @@ impl TraceReplaySession {
         self.images.get_or_insert(key)
     }
 
+    fn mark_cpu_dirty_images(&mut self, paddr: GuestPAddr, len: usize) {
+        let byte_len = u64::try_from(len).unwrap_or(u64::MAX);
+        let write_seg = [(paddr, ByteLen::new(byte_len))];
+        for (key, &img) in &self.images.by_key {
+            if backings_overlap(&key.segments, &write_seg) {
+                self.st.cpu_dirty_images.insert(img);
+            }
+        }
+    }
+
     fn maybe_create_image(
         &mut self,
         handle: ImageHandle,
@@ -430,7 +441,10 @@ impl TraceReplaySession {
                     self.st.syncpoints.insert(sp.id, sp.value);
                 }
             }
-            R::CpuWrite { paddr, bytes, .. } => self.ram.write(*paddr, bytes)?,
+            R::CpuWrite { paddr, bytes, .. } => {
+                self.ram.write(*paddr, bytes)?;
+                self.mark_cpu_dirty_images(*paddr, bytes.len());
+            }
             R::GpuSubmit {
                 channel,
                 work_seq,
@@ -584,6 +598,7 @@ impl TraceReplaySession {
         self.maybe_create_image(img, is_new, t)?;
         self.st.pending_clear = Some((img, t, color));
         self.st.initialized_images.insert(img);
+        self.st.cpu_dirty_images.remove(&img);
         if self.st.recorder_active {
             self.st.pre_cut_images.remove(&img);
         }
@@ -614,6 +629,11 @@ impl TraceReplaySession {
         let Some(img) = self.lookup_image_handle(&key)? else {
             return Err(E::ResourceError("draw on uninitialized target image"));
         };
+        if self.st.cpu_dirty_images.contains(&img) {
+            return Err(E::UnsupportedRecord(
+                "cpu write to cached image backing without upload support",
+            ));
+        }
         let has_pending_clear = self
             .st
             .pending_clear
@@ -700,6 +720,11 @@ impl TraceReplaySession {
         };
         if !self.st.initialized_images.contains(&target) {
             return Err(E::ResourceError("present of uninitialized image"));
+        }
+        if self.st.cpu_dirty_images.contains(&target) {
+            return Err(E::UnsupportedRecord(
+                "cpu write to cached image backing without upload support",
+            ));
         }
         if self.st.pre_cut_images.contains(&target) {
             return Err(E::UnsupportedRecord(
@@ -1973,5 +1998,166 @@ mod tests {
                 ))
             );
         }
+    }
+
+    fn seed_single_target_writer() -> VrTraceWriter {
+        let mut w = VrTraceWriter::new(sample_meta(8, 8), VrTraceLimits::default()).unwrap();
+        let (s, c) = (sp(0), ch(0));
+        w.push_record(VrTraceRecord::AddressSpaceCreate {
+            space: s,
+            kind: AddressSpaceKind::Gmmu,
+            address_bits: 40,
+        })
+        .unwrap();
+        map_pages(&mut w, s, &[(0x10_0000, 0x1000), (0x20_0000, 0x1_0000)]);
+        w.push_record(VrTraceRecord::ChannelCreate {
+            channel: c,
+            address_space: s,
+        })
+        .unwrap();
+        w.push_snapshot_memory(GuestPAddr::new(0x1000), &sample_quad_bytes(0.5))
+            .unwrap();
+        w.end_snapshot().unwrap();
+        w
+    }
+
+    fn push_submit(w: &mut VrTraceWriter, seq: u64, words: Vec<u32>) {
+        w.push_record(VrTraceRecord::GpuSubmit {
+            channel: ch(0),
+            work_seq: WorkSeq::new(seq),
+            gpfifo_entries: Vec::new(),
+            inline_words: words,
+        })
+        .unwrap();
+    }
+
+    fn push_present(w: &mut VrTraceWriter, frame: u64) {
+        w.push_record(VrTraceRecord::Present {
+            frame_id: FrameId::new(frame),
+            layers: vec![default_layer(sp(0), GpuVAddr::new(0x20_0000), 8, 8)],
+            fences: Vec::new(),
+        })
+        .unwrap();
+    }
+
+    fn push_cpu_write(w: &mut VrTraceWriter, seq: u64, paddr: u64, bytes: Vec<u8>) {
+        w.push_record(VrTraceRecord::CpuWrite {
+            work_seq: WorkSeq::new(seq),
+            paddr: GuestPAddr::new(paddr),
+            bytes,
+        })
+        .unwrap();
+    }
+
+    fn clear_target_words() -> Vec<u32> {
+        let mut v = encode_set_target_words(GpuVAddr::new(0x20_0000), 8, 8).to_vec();
+        v.extend_from_slice(&encode_clear_color_words([0.1, 0.2, 0.3, 1.0]));
+        v
+    }
+
+    fn draw_target_words() -> Vec<u32> {
+        let mut v = encode_set_target_words(GpuVAddr::new(0x20_0000), 8, 8).to_vec();
+        v.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x10_0000), 3));
+        v
+    }
+
+    #[test]
+    fn replay_fails_closed_on_cpu_write_overlapping_cached_image_until_reclear() {
+        let expected_err = PipelineError::UnsupportedRecord(
+            "cpu write to cached image backing without upload support",
+        );
+
+        // 1. Audit reproduction: Clear -> Present -> CpuWrite(full image) -> Present fails closed.
+        let mut w1 = seed_single_target_writer();
+        push_submit(&mut w1, 1, clear_target_words());
+        push_present(&mut w1, 1);
+        push_cpu_write(&mut w1, 2, 0x1_0000, vec![0xAA; 8 * 8 * 4]);
+        push_present(&mut w1, 2);
+        w1.push_record(VrTraceRecord::End).unwrap();
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document(&w1.finish().unwrap()),
+            Err(expected_err.clone())
+        );
+
+        // 2. Pending clear followed by overlapping CpuWrite fails on both DrawQuad and Present.
+        for draw_before_present in [true, false] {
+            let mut w = seed_single_target_writer();
+            push_submit(&mut w, 1, clear_target_words());
+            push_cpu_write(&mut w, 2, 0x1_00FF, vec![0x55]);
+            if draw_before_present {
+                push_submit(&mut w, 3, draw_target_words());
+            }
+            push_present(&mut w, 1);
+            w.push_record(VrTraceRecord::End).unwrap();
+            assert_eq!(
+                TraceReplaySession::new(ReplayLimits::default())
+                    .unwrap()
+                    .replay_document(&w.finish().unwrap()),
+                Err(expected_err.clone())
+            );
+        }
+
+        // 3. Re-clearing after CpuWrite clears the dirty mark and succeeds.
+        let mut w3 = seed_single_target_writer();
+        push_submit(&mut w3, 1, clear_target_words());
+        push_present(&mut w3, 1);
+        push_cpu_write(&mut w3, 2, 0x1_0000, vec![0xFF; 16]);
+        push_submit(&mut w3, 3, clear_target_words());
+        push_present(&mut w3, 2);
+        w3.push_record(VrTraceRecord::End).unwrap();
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document(&w3.finish().unwrap())
+                .unwrap()
+                .frames
+                .len(),
+            2
+        );
+
+        // 4. Disjoint adjacent CpuWrites (ending at 0x1_0000 and starting at 0x1_0100) do not dirty.
+        let mut w4 = seed_single_target_writer();
+        push_submit(&mut w4, 1, clear_target_words());
+        push_present(&mut w4, 1);
+        push_cpu_write(&mut w4, 2, 0x0_FFF8, vec![0x22; 8]);
+        push_cpu_write(&mut w4, 3, 0x1_0100, vec![0x11; 8]);
+        push_submit(&mut w4, 4, draw_target_words());
+        push_present(&mut w4, 2);
+        w4.push_record(VrTraceRecord::End).unwrap();
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document(&w4.finish().unwrap())
+                .unwrap()
+                .frames
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn replay_record_from_fails_closed_on_cpu_write_after_reclear() {
+        let mut w = seed_single_target_writer();
+        push_submit(&mut w, 1, clear_target_words());
+        push_present(&mut w, 1);
+        push_submit(&mut w, 2, clear_target_words());
+        push_cpu_write(&mut w, 3, 0x1_0000, vec![0x99; 4]);
+        push_present(&mut w, 2);
+        w.push_record(VrTraceRecord::End).unwrap();
+
+        let cfg = crate::replay::RecordFromConfig {
+            from_frame: std::num::NonZeroU64::new(2).unwrap(),
+            producer_build: String::from("test-build"),
+        };
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document_from(&w.finish().unwrap(), &cfg),
+            Err(PipelineError::UnsupportedRecord(
+                "cpu write to cached image backing without upload support"
+            ))
+        );
     }
 }

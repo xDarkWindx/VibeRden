@@ -6,7 +6,7 @@
 //! `vkDeviceWaitIdle` in the frame path), and returns deterministic RGBA8 readbacks + XXH3 hashes.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::marker::PhantomData;
 use std::ops::BitOr;
@@ -19,7 +19,8 @@ use crate::cmd_ops::{
     QuadDrawArgs, ValidatedPresentPlan as Plan, WaitOutcome, classify_wait_result,
     cmd_begin_color_rendering, cmd_copy_buffer_with_barriers, cmd_copy_or_blit_and_readback,
     cmd_draw_quad, cmd_image_barrier, validate_draw_vb_range, validate_frame_present_multiplicity,
-    validate_present_bounds, validate_upload_range, wait_timeline_semaphore_raw,
+    validate_present_bounds, validate_render_pass_init, validate_upload_range,
+    wait_timeline_semaphore_raw,
 };
 use crate::context_probe::vk_err;
 use crate::resources::{
@@ -31,7 +32,35 @@ use crate::{
     VkBackendError as E, VkHeadlessContext,
 };
 
-type PendingLayouts = BTreeMap<ImageHandle, Lay>;
+#[derive(Default)]
+struct PendingImageStates {
+    layouts: BTreeMap<ImageHandle, Lay>,
+    initialized: BTreeSet<ImageHandle>,
+}
+
+impl PendingImageStates {
+    fn layout(&self, handle: ImageHandle, committed: Lay) -> Lay {
+        self.layouts.get(&handle).copied().unwrap_or(committed)
+    }
+
+    fn is_initialized(&self, handle: ImageHandle, committed: bool) -> bool {
+        committed || self.initialized.contains(&handle)
+    }
+
+    fn commit_into(self, images: &mut BTreeMap<ImageHandle, VkImageEntry>) {
+        for (handle, lay) in self.layouts {
+            if let Some(img) = images.get_mut(&handle) {
+                img.layout = lay;
+            }
+        }
+        for handle in self.initialized {
+            if let Some(img) = images.get_mut(&handle) {
+                img.initialized = true;
+            }
+        }
+    }
+}
+
 type PrepOut = (vk::Image, Lay, Plan, VkBufferEntry, GpuFenceSeq);
 
 struct SubmittedPresent(u32, vk::Semaphore);
@@ -50,6 +79,13 @@ struct FrameCreatedHandles {
     buffers: Vec<BufferHandle>,
     images: Vec<ImageHandle>,
     pipelines: Vec<PipelineHandle>,
+}
+
+#[derive(Default)]
+struct FrameRecordingState {
+    pending: PendingImageStates,
+    stagings: Vec<VkBufferEntry>,
+    created: FrameCreatedHandles,
 }
 
 /// Single rendered headless frame with deterministic RGBA8 pixels and XXH3-128 hash.
@@ -319,7 +355,7 @@ impl VkHeadlessRenderer {
     fn apply_non_present(
         &mut self,
         action: &A<'_>,
-        pending: &mut PendingLayouts,
+        pending: &mut PendingImageStates,
         stagings: &mut Vec<VkBufferEntry>,
         created: &mut FrameCreatedHandles,
     ) -> Result<(), E> {
@@ -379,13 +415,13 @@ impl VkHeadlessRenderer {
                 clear_color: cc,
             } => {
                 let img = self.images.get(&t).ok_or(unk("ImageHandle"))?;
-                let old = pending.get(&t).copied().unwrap_or(img.layout);
-                if old == Lay::UNDEFINED && cc.is_none() {
-                    return Err(viol("load_uninitialized_image"));
-                }
+                let old = pending.layout(t, img.layout);
+                let initialized = pending.is_initialized(t, img.initialized);
+                validate_render_pass_init(initialized, w, ht, img.width, img.height, cc.is_some())?;
                 cmd_image_barrier(dev, cb, img.image, old, Lay::COLOR_ATTACHMENT_OPTIMAL)?;
                 cmd_begin_color_rendering(dev, cb, img, w, ht, cc)?;
-                pending.insert(t, Lay::COLOR_ATTACHMENT_OPTIMAL);
+                pending.layouts.insert(t, Lay::COLOR_ATTACHMENT_OPTIMAL);
+                pending.initialized.insert(t);
             }
             A::DrawQuad {
                 pipeline: p,
@@ -423,19 +459,16 @@ impl VkHeadlessRenderer {
     fn prepare_present(
         &mut self,
         pkt: &PresentPacket,
-        pending: &PendingLayouts,
+        pending: &PendingImageStates,
     ) -> Result<PrepOut, E> {
         let img = self.images.get(&pkt.target).ok_or(unk("ImageHandle"))?;
         if img.format != pkt.swapchain_format {
             return Err(E::UnsupportedSwapchainFormat(pkt.swapchain_format));
         }
-        let (target_vk, old_lay) = (
-            img.image,
-            pending.get(&pkt.target).copied().unwrap_or(img.layout),
-        );
-        if old_lay == Lay::UNDEFINED {
+        if !pending.is_initialized(pkt.target, img.initialized) {
             return Err(viol("present_uninitialized_image"));
         }
+        let (target_vk, old_lay) = (img.image, pending.layout(pkt.target, img.layout));
         let plan = validate_present_bounds(pkt, img.width, img.height)?;
         let rb_sz = u64::try_from(plan.readback_bytes)
             .map_err(|_| E::ReadbackError(String::from("readback_size_overflow")))?;
@@ -465,11 +498,16 @@ impl VkHeadlessRenderer {
         }
     }
 
-    fn acquire_and_submit(
+    fn acquire_and_submit_with(
         &mut self,
         pkt: &PresentPacket,
         prep: &PrepOut,
-        pending: &mut PendingLayouts,
+        pending: &mut PendingImageStates,
+        submit_queue: impl FnOnce(
+            &ash::Device,
+            vk::Queue,
+            &[vk::SubmitInfo<'_>],
+        ) -> Result<(), vk::Result>,
     ) -> Result<SubmittedPresent, E> {
         let (target_vk, old_lay, ref plan, ref readback, next_fence) = *prep;
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -496,7 +534,7 @@ impl VkHeadlessRenderer {
             Lay::PRESENT_SRC_KHR,
         );
         cmd_image_barrier(dev, cb, target_vk, old_lay, t_src)?;
-        pending.insert(pkt.target, t_src);
+        pending.layouts.insert(pkt.target, t_src);
         cmd_image_barrier(dev, cb, sc_img, Lay::UNDEFINED, t_dst)?;
         cmd_copy_or_blit_and_readback(dev, cb, target_vk, sc_img, readback, plan)?;
         cmd_image_barrier(dev, cb, sc_img, t_dst, p_lay)?;
@@ -512,9 +550,7 @@ impl VkHeadlessRenderer {
             .command_buffers(&cbs)
             .signal_semaphores(&sems)
             .push_next(&mut tl);
-        // SAFETY: `h.queue`, `cb`, `timeline_semaphore`, and `render_done` belong to live `dev`.
-        unsafe { dev.queue_submit(h.queue, &[sub], vk::Fence::null()) }
-            .map_err(|e| vk_err("vkQueueSubmit", e))?;
+        submit_queue(dev, h.queue, &[sub]).map_err(|e| vk_err("vkQueueSubmit", e))?;
         Ok(SubmittedPresent(img_idx, render_done))
     }
 
@@ -638,35 +674,34 @@ impl VkHeadlessRenderer {
         }
     }
 
-    fn execute_present_with_waits(
+    fn execute_present_with_hooks(
         &mut self,
         pkt: &PresentPacket,
-        pending: &mut PendingLayouts,
-        stagings: Vec<VkBufferEntry>,
-        created: FrameCreatedHandles,
+        mut rec: FrameRecordingState,
+        submit_queue: impl FnOnce(
+            &ash::Device,
+            vk::Queue,
+            &[vk::SubmitInfo<'_>],
+        ) -> Result<(), vk::Result>,
         wait_tl: impl FnOnce(&ash::Device, vk::Semaphore, GpuFenceSeq) -> Result<(), vk::Result>,
         wait_q: impl FnMut(&ash::Device, vk::Queue) -> Result<(), vk::Result>,
     ) -> Result<RenderedFrame, E> {
-        let prep = match self.prepare_present(pkt, pending) {
+        let prep = match self.prepare_present(pkt, &rec.pending) {
             Ok(p) => p,
             Err(e) => {
-                self.abort_pre_acquire(stagings, created);
+                self.abort_pre_acquire(rec.stagings, rec.created);
                 return Err(e);
             }
         };
         let SubmittedPresent(img_idx, render_done) =
-            match self.acquire_and_submit(pkt, &prep, pending) {
+            match self.acquire_and_submit_with(pkt, &prep, &mut rec.pending, submit_queue) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.abort_post_acquire(prep.3, stagings, created);
+                    self.abort_post_acquire(prep.3, rec.stagings, rec.created);
                     return Err(e);
                 }
             };
-        for (&handle, &lay) in pending.iter() {
-            if let Some(img) = self.images.get_mut(&handle) {
-                img.layout = lay;
-            }
-        }
+        rec.pending.commit_into(&mut self.images);
         let fence_seq = self.recorder.finish_and_advance_fence()?;
         let (_, _, plan, readback, _) = prep;
         let pres_res = {
@@ -688,14 +723,19 @@ impl VkHeadlessRenderer {
             fence_seq,
             pres_res,
             readback,
-            stagings,
+            stagings: rec.stagings,
         };
         self.complete_submitted_present_with_wait(sub, wait_tl, wait_q)
     }
 
-    fn render_frame_packets_with_waits(
+    fn render_frame_packets_with_hooks(
         &mut self,
         packets: &[RenderPacket],
+        submit_queue: impl FnOnce(
+            &ash::Device,
+            vk::Queue,
+            &[vk::SubmitInfo<'_>],
+        ) -> Result<(), vk::Result>,
         mut wait_tl: impl FnMut(&ash::Device, vk::Semaphore, GpuFenceSeq) -> Result<(), vk::Result>,
         mut wait_q: impl FnMut(&ash::Device, vk::Queue) -> Result<(), vk::Result>,
     ) -> Result<RenderedFrame, E> {
@@ -721,39 +761,54 @@ impl VkHeadlessRenderer {
             self.recorder.abort_recording();
             return Err(e);
         }
-        let (mut pending, mut stagings, mut created) = (
-            PendingLayouts::new(),
-            Vec::new(),
-            FrameCreatedHandles::default(),
-        );
+        let mut rec = FrameRecordingState::default();
         for pkt in packets {
             match self.recorder.record_packet(pkt) {
                 Ok(A::Present(present_pkt)) => {
-                    return self.execute_present_with_waits(
+                    return self.execute_present_with_hooks(
                         present_pkt,
-                        &mut pending,
-                        stagings,
-                        created,
+                        rec,
+                        submit_queue,
                         wait_tl,
                         wait_q,
                     );
                 }
                 Ok(ref action) => {
-                    if let Err(e) =
-                        self.apply_non_present(action, &mut pending, &mut stagings, &mut created)
-                    {
-                        self.abort_pre_acquire(stagings, created);
+                    if let Err(e) = self.apply_non_present(
+                        action,
+                        &mut rec.pending,
+                        &mut rec.stagings,
+                        &mut rec.created,
+                    ) {
+                        self.abort_pre_acquire(rec.stagings, rec.created);
                         return Err(e);
                     }
                 }
                 Err(e) => {
-                    self.abort_pre_acquire(stagings, created);
+                    self.abort_pre_acquire(rec.stagings, rec.created);
                     return Err(e);
                 }
             }
         }
-        self.abort_pre_acquire(stagings, created);
+        self.abort_pre_acquire(rec.stagings, rec.created);
         Err(viol("frame_missing_present"))
+    }
+
+    fn render_frame_packets_with_waits(
+        &mut self,
+        packets: &[RenderPacket],
+        wait_tl: impl FnMut(&ash::Device, vk::Semaphore, GpuFenceSeq) -> Result<(), vk::Result>,
+        wait_q: impl FnMut(&ash::Device, vk::Queue) -> Result<(), vk::Result>,
+    ) -> Result<RenderedFrame, E> {
+        self.render_frame_packets_with_hooks(
+            packets,
+            |dev, queue, subs| {
+                // SAFETY: `queue`, command buffer, and semaphores in `subs` belong to live `dev`.
+                unsafe { dev.queue_submit(queue, subs, vk::Fence::null()) }
+            },
+            wait_tl,
+            wait_q,
+        )
     }
 
     /// Executes a single presented frame's [`RenderPacket`] sequence headlessly.
@@ -2094,5 +2149,217 @@ mod tests {
         );
         assert!(r.images.contains_key(&img2));
         assert_eq!(r.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn b2_rejects_partial_initial_clear_and_allows_partial_ops_after_full_clear() {
+        let mut r = VkHeadlessRenderer::new(val_ctx()).unwrap();
+        let img = ih(10);
+        let full16 = r32(0, 0, 16, 16);
+        let create16 = RP::CreateImage {
+            handle: img,
+            width: 16,
+            height: 16,
+            format: PixelFormat::Rgba8Unorm,
+        };
+
+        // 1. Audit B2 repro: 8x8 clear -> 16x16 present (plus 8x16 and 16x8) rejected before submit.
+        for (w, h) in [(8, 8), (8, 16), (16, 8)] {
+            let partial_init = [
+                create16.clone(),
+                RP::BeginRenderPass {
+                    target: img,
+                    width: w,
+                    height: h,
+                    clear_color: Some([1.0, 0.0, 0.0, 1.0]),
+                },
+                RP::EndRenderPass,
+                mk_present(1, img, full16, 16, 16),
+            ];
+            assert_eq!(
+                r.render_frame_packets(&partial_init).unwrap_err(),
+                VkBackendError::RecorderStateViolation("partial_initial_clear_uninitialized_image")
+            );
+            assert!(!r.images.contains_key(&img));
+        }
+
+        // 2. Positive control: full 16x16 blue clear -> same-frame partial 8x8 red clear preserves blue outside 8x8.
+        let full_then_partial = [
+            create16,
+            RP::BeginRenderPass {
+                target: img,
+                width: 16,
+                height: 16,
+                clear_color: Some([0.0, 0.0, 1.0, 1.0]),
+            },
+            RP::EndRenderPass,
+            RP::BeginRenderPass {
+                target: img,
+                width: 8,
+                height: 8,
+                clear_color: Some([1.0, 0.0, 0.0, 1.0]),
+            },
+            RP::EndRenderPass,
+            mk_present(1, img, full16, 16, 16),
+        ];
+        let f1 = r.render_frame_packets(&full_then_partial).unwrap();
+        assert!(r.images.get(&img).unwrap().initialized);
+        assert_eq!(px(&f1.rgba_bytes, 16, 0, 0), &[255, 0, 0, 255]);
+        assert_eq!(px(&f1.rgba_bytes, 16, 7, 7), &[255, 0, 0, 255]);
+        assert_eq!(px(&f1.rgba_bytes, 16, 8, 0), &[0, 0, 255, 255]);
+        assert_eq!(px(&f1.rgba_bytes, 16, 0, 8), &[0, 0, 255, 255]);
+        assert_eq!(px(&f1.rgba_bytes, 16, 15, 15), &[0, 0, 255, 255]);
+
+        // 3. Subsequent frame: partial 4x4 green clear + partial LOAD preserves all untouched regions.
+        let next_partial = [
+            RP::BeginRenderPass {
+                target: img,
+                width: 4,
+                height: 4,
+                clear_color: Some([0.0, 1.0, 0.0, 1.0]),
+            },
+            RP::EndRenderPass,
+            RP::BeginRenderPass {
+                target: img,
+                width: 8,
+                height: 8,
+                clear_color: None,
+            },
+            RP::EndRenderPass,
+            mk_present(2, img, full16, 16, 16),
+        ];
+        let f2 = r.render_frame_packets(&next_partial).unwrap();
+        assert_eq!(px(&f2.rgba_bytes, 16, 0, 0), &[0, 255, 0, 255]);
+        assert_eq!(px(&f2.rgba_bytes, 16, 6, 6), &[255, 0, 0, 255]);
+        assert_eq!(px(&f2.rgba_bytes, 16, 12, 12), &[0, 0, 255, 255]);
+        assert_eq!(r.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn b2_submit_failure_discards_provisional_init_and_recreated_image_starts_undefined() {
+        use ash::vk;
+
+        use crate::cmd_ops::wait_timeline_semaphore_raw;
+
+        let mut r = VkHeadlessRenderer::new(val_ctx()).unwrap();
+        let (img1, img2, img3) = (ih(1), ih(2), ih(3));
+        let full16 = r32(0, 0, 16, 16);
+        let mk_img = |handle| RP::CreateImage {
+            handle,
+            width: 16,
+            height: 16,
+            format: PixelFormat::Rgba8Unorm,
+        };
+        let mk_pass = |target, width, height, clear_color| RP::BeginRenderPass {
+            target,
+            width,
+            height,
+            clear_color,
+        };
+
+        // 1. Frame 1 initializes img1 and creates unused img2 (persists with initialized=false).
+        r.render_frame_packets(&[
+            mk_img(img1),
+            mk_img(img2),
+            mk_pass(img1, 16, 16, Some([0.0, 0.0, 1.0, 1.0])),
+            RP::EndRenderPass,
+            mk_present(1, img1, full16, 16, 16),
+        ])
+        .unwrap();
+        assert!(!r.images.get(&img2).unwrap().initialized);
+
+        // 2. Frame 2 full-clears img2 but fails at vkQueueSubmit -> provisional init is discarded.
+        let full_clear_img2 = [
+            mk_pass(img2, 16, 16, Some([0.0, 1.0, 1.0, 1.0])),
+            RP::EndRenderPass,
+            mk_present(2, img2, full16, 16, 16),
+        ];
+        let submit_err = r
+            .render_frame_packets_with_hooks(
+                &full_clear_img2,
+                |_, _, _| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
+                wait_timeline_semaphore_raw,
+                |dev, q| {
+                    // SAFETY: Real queue drain if called.
+                    unsafe { dev.queue_wait_idle(q) }
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            submit_err,
+            VkBackendError::VulkanApi {
+                op: "vkQueueSubmit",
+                code: vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw(),
+            }
+        );
+        assert!(!r.images.get(&img2).unwrap().initialized);
+        assert_eq!(r.images.get(&img2).unwrap().layout, Lay::UNDEFINED);
+
+        // 3. LOAD, partial clear, and bare present on img2 still fail closed after failed submit.
+        assert_eq!(
+            r.render_frame_packets(&[mk_present(2, img2, full16, 16, 16)])
+                .unwrap_err(),
+            VkBackendError::RecorderStateViolation("present_uninitialized_image")
+        );
+        assert_eq!(
+            r.render_frame_packets(&[
+                mk_pass(img2, 8, 8, Some([1.0, 0.0, 0.0, 1.0])),
+                RP::EndRenderPass,
+                mk_present(2, img2, full16, 16, 16),
+            ])
+            .unwrap_err(),
+            VkBackendError::RecorderStateViolation("partial_initial_clear_uninitialized_image")
+        );
+
+        // 4. Retry with full clear succeeds and publishes initialized=true.
+        let retried = r.render_frame_packets(&full_clear_img2).unwrap();
+        assert!(r.images.get(&img2).unwrap().initialized);
+        assert_eq!(px(&retried.rgba_bytes, 16, 8, 8), &[0, 255, 255, 255]);
+
+        // 5. Recreated image after pre-submit abort starts undefined (rejects bare present/LOAD).
+        assert_eq!(
+            r.render_frame_packets(&[
+                mk_img(img3),
+                mk_pass(img3, 16, 16, Some([1.0, 1.0, 0.0, 1.0])),
+                RP::EndRenderPass,
+                mk_present(3, img3, r32(8, 0, 16, 16), 16, 16),
+            ])
+            .unwrap_err(),
+            VkBackendError::RecorderStateViolation("present_guest_rect_oob")
+        );
+        assert!(!r.images.contains_key(&img3));
+        assert_eq!(
+            r.render_frame_packets(&[mk_img(img3), mk_present(3, img3, full16, 16, 16)])
+                .unwrap_err(),
+            VkBackendError::RecorderStateViolation("present_uninitialized_image")
+        );
+        assert_eq!(r.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn pure_pending_image_states_tracks_provisional_layout_and_init() {
+        use super::PendingImageStates;
+
+        let mut pending = PendingImageStates::default();
+        let (a, b) = (ih(1), ih(2));
+        assert_eq!(
+            pending.layout(a, Lay::COLOR_ATTACHMENT_OPTIMAL),
+            Lay::COLOR_ATTACHMENT_OPTIMAL
+        );
+        assert!(!pending.is_initialized(a, false));
+        assert!(pending.is_initialized(a, true));
+
+        pending.layouts.insert(a, Lay::TRANSFER_SRC_OPTIMAL);
+        pending.initialized.insert(a);
+        assert_eq!(
+            pending.layout(a, Lay::COLOR_ATTACHMENT_OPTIMAL),
+            Lay::TRANSFER_SRC_OPTIMAL
+        );
+        assert_eq!(
+            pending.layout(b, Lay::TRANSFER_DST_OPTIMAL),
+            Lay::TRANSFER_DST_OPTIMAL
+        );
+        assert!(pending.is_initialized(a, false));
+        assert!(!pending.is_initialized(b, false));
     }
 }

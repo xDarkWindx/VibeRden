@@ -284,6 +284,34 @@ pub(crate) fn cmd_copy_buffer_with_barriers(
     Ok(())
 }
 
+/// Validates render-area bounds and the first-use full-image clear invariant (`B2`, §8.4/§9).
+///
+/// Uninitialized images require a full-image `CLEAR` (`width == img_w && height == img_h`)
+/// before any partial clear, `LOAD`, or `Present`.
+pub(crate) fn validate_render_pass_init(
+    initialized: bool,
+    width: u32,
+    height: u32,
+    img_w: u32,
+    img_h: u32,
+    has_clear: bool,
+) -> Res<()> {
+    if width == 0 || height == 0 || width > img_w || height > img_h {
+        return Err(E::RecorderStateViolation("render_area_exceeds_image"));
+    }
+    if !initialized {
+        if !has_clear {
+            return Err(E::RecorderStateViolation("load_uninitialized_image"));
+        }
+        if width != img_w || height != img_h {
+            return Err(E::RecorderStateViolation(
+                "partial_initial_clear_uninitialized_image",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Begins a Vulkan 1.3 dynamic color rendering pass after checking `VUID-06067` extent bounds.
 pub(crate) fn cmd_begin_color_rendering(
     dev: &ash::Device,
@@ -489,7 +517,7 @@ mod tests {
         classify_wait_result, cmd_begin_color_rendering, cmd_copy_buffer_with_barriers,
         cmd_copy_or_blit_and_readback, cmd_draw_quad, cmd_image_barrier, layout_transition_sync,
         validate_draw_vb_range, validate_frame_present_multiplicity, validate_present_bounds,
-        validate_upload_range, wait_timeline_semaphore,
+        validate_render_pass_init, validate_upload_range, wait_timeline_semaphore,
     };
     use crate::resources::{
         VkBufferEntry, VkImageEntry, create_quad_pipeline, create_quad_pipeline_layout,
@@ -1280,5 +1308,43 @@ mod tests {
                 code: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.as_raw(),
             })
         );
+    }
+
+    #[test]
+    fn pure_validate_render_pass_init_enforces_full_clear_and_allows_partial_after_init() {
+        use VkBackendError::RecorderStateViolation as V;
+
+        // Bounds errors fail closed regardless of initialization state.
+        for initialized in [false, true] {
+            for (w, h) in [(0, 16), (16, 0), (17, 16), (16, 17)] {
+                assert_eq!(
+                    validate_render_pass_init(initialized, w, h, 16, 16, true),
+                    Err(V("render_area_exceeds_image"))
+                );
+            }
+        }
+        // Uninitialized image rejects LOAD and any partial clear (width or height < extent).
+        assert_eq!(
+            validate_render_pass_init(false, 16, 16, 16, 16, false),
+            Err(V("load_uninitialized_image"))
+        );
+        for (w, h) in [(8, 8), (8, 16), (16, 8)] {
+            assert_eq!(
+                validate_render_pass_init(false, w, h, 16, 16, true),
+                Err(V("partial_initial_clear_uninitialized_image"))
+            );
+        }
+        // Full clear initializes an uninitialized image.
+        assert_eq!(
+            validate_render_pass_init(false, 16, 16, 16, 16, true),
+            Ok(())
+        );
+        // Once initialized, partial clear and partial/full LOAD are all allowed.
+        for (w, h, has_clear) in [(8, 8, true), (8, 16, true), (16, 8, false), (16, 16, false)] {
+            assert_eq!(
+                validate_render_pass_init(true, w, h, 16, 16, has_clear),
+                Ok(())
+            );
+        }
     }
 }

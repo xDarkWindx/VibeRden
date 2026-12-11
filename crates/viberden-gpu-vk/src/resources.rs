@@ -228,7 +228,7 @@ impl VkBufferEntry {
     }
 }
 
-/// Device RGBA8 color attachment image paired with its memory, `VkImageView`, and tracked layout.
+/// Device RGBA8 color attachment image paired with its memory, `VkImageView`, and tracked state.
 pub(crate) struct VkImageEntry {
     pub(crate) image: vk::Image,
     pub(crate) memory: vk::DeviceMemory,
@@ -237,6 +237,7 @@ pub(crate) struct VkImageEntry {
     pub(crate) height: u32,
     pub(crate) format: PixelFormat,
     pub(crate) layout: vk::ImageLayout,
+    pub(crate) initialized: bool,
 }
 
 impl VkImageEntry {
@@ -321,6 +322,7 @@ impl VkImageEntry {
             height,
             format,
             layout: vk::ImageLayout::UNDEFINED,
+            initialized: false,
         })
     }
 

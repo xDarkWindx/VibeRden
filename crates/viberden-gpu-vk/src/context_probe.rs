@@ -1,0 +1,865 @@
+//! Vulkan 1.3 validation sink, `VK_EXT_debug_utils` FFI callback, and physical-device probe
+//! helpers (`0.6d1a`, `docs/tasks/lote-0.6d.md` §3.2).
+//!
+//! Confines `unsafe` solely to the three pointer/C-string reads inside `debug_utils_callback`
+//! (1 `unsafe` op per block with `// SAFETY:`); all version, extension, ranking, and `DeviceFacts`
+//! checks run purely without a Vulkan driver.
+
+#![cfg_attr(not(test), expect(dead_code, reason = "consumed by 0.6d1b context.rs"))]
+
+use std::borrow::Cow;
+use std::ffi::{CStr, CString, FromBytesUntilNulError, c_void};
+use std::ops::BitOr;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ash::vk;
+use vk::DebugUtilsMessageSeverityFlagsEXT as Sev;
+use vk::DebugUtilsMessageTypeFlagsEXT as MsgTy;
+
+use crate::{
+    DeviceFacts, DeviceFeatureBits as F, DevicePolicy, DeviceType, DriverId, VALIDATION_LAYER_NAME,
+    VkBackendError as E, VkExtensionRequests, VulkanApiVersion, evaluate_device_policy,
+};
+
+type Res<T> = Result<T, E>;
+
+const MAX_CAPTURED_VALIDATION_MESSAGES: usize = 64;
+const MAX_VALIDATION_MESSAGE_BYTES: usize = 1024;
+
+/// Configuration for initializing a Vulkan 1.3 headless context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VkHeadlessConfig {
+    pub require_validation: bool,
+    pub extra_instance_extensions: Vec<String>,
+    pub extra_device_extensions: Vec<String>,
+}
+
+/// Snapshot of Vulkan validation layer counts and captured messages.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ValidationReport {
+    pub error_count: u64,
+    pub warning_count: u64,
+    pub messages: Vec<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct ValidationSinkInner {
+    pub(crate) error_count: u64,
+    pub(crate) warning_count: u64,
+    pub(crate) messages: Vec<String>,
+}
+
+impl ValidationSinkInner {
+    pub(crate) fn record(&mut self, sev: Sev, raw: &str) {
+        if sev.contains(Sev::ERROR) {
+            self.error_count = self.error_count.saturating_add(1);
+        } else if sev.contains(Sev::WARNING) {
+            self.warning_count = self.warning_count.saturating_add(1);
+        } else {
+            return;
+        }
+        if self.messages.len() < MAX_CAPTURED_VALIDATION_MESSAGES {
+            self.messages
+                .push(truncate_utf8(raw, MAX_VALIDATION_MESSAGE_BYTES));
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> ValidationReport {
+        ValidationReport {
+            error_count: self.error_count,
+            warning_count: self.warning_count,
+            messages: self.messages.clone(),
+        }
+    }
+}
+
+pub(crate) fn truncate_utf8(msg: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in msg.chars() {
+        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(crate) fn check_validation_report(report: &ValidationReport) -> Res<()> {
+    if report.error_count > 0 {
+        let msg = report
+            .messages
+            .first()
+            .cloned()
+            .unwrap_or_else(|| format!("{} Vulkan validation error(s)", report.error_count));
+        return Err(E::ValidationError(msg));
+    }
+    Ok(())
+}
+
+pub(crate) unsafe extern "system" fn debug_utils_callback(
+    sev: Sev,
+    _ty: MsgTy,
+    p_cb: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    p_user: *mut c_void,
+) -> vk::Bool32 {
+    if p_user.is_null() || p_cb.is_null() {
+        return vk::FALSE;
+    }
+    // SAFETY: `p_user` is `Arc::as_ptr(&validation_sink)`, which outlives `vkDestroyInstance`.
+    let sink = unsafe { &*p_user.cast::<Mutex<ValidationSinkInner>>() };
+    // SAFETY: `p_cb` is non-null and valid for the duration of this Vulkan callback invocation.
+    let p_msg = unsafe { (*p_cb).p_message };
+    let msg = if p_msg.is_null() {
+        Cow::Borrowed("<null validation message>")
+    } else {
+        // SAFETY: `p_msg` is a non-null NUL-terminated C string valid for this callback.
+        let cstr = unsafe { CStr::from_ptr(p_msg) };
+        cstr.to_string_lossy()
+    };
+    sink.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .record(sev, &msg);
+    vk::FALSE
+}
+
+pub(crate) fn debug_messenger_info(
+    sink: &Arc<Mutex<ValidationSinkInner>>,
+) -> vk::DebugUtilsMessengerCreateInfoEXT<'static> {
+    vk::DebugUtilsMessengerCreateInfoEXT::default()
+        .message_severity(Sev::ERROR.bitor(Sev::WARNING))
+        .message_type(
+            MsgTy::GENERAL
+                .bitor(MsgTy::VALIDATION)
+                .bitor(MsgTy::PERFORMANCE),
+        )
+        .pfn_user_callback(Some(debug_utils_callback))
+        .user_data(Arc::as_ptr(sink).cast_mut().cast::<c_void>())
+}
+
+pub(crate) const fn vk_err(op: &'static str, code: vk::Result) -> E {
+    E::VulkanApi {
+        op,
+        code: code.as_raw(),
+    }
+}
+
+pub(crate) fn cstr_str(res: Result<&CStr, FromBytesUntilNulError>) -> String {
+    res.map_or_default(|s| s.to_string_lossy().into_owned())
+}
+
+pub(crate) fn to_cstrings(names: &[String]) -> Res<Vec<CString>> {
+    names
+        .iter()
+        .map(|s| CString::new(s.as_str()).map_err(|_| E::InvalidExtensionName(s.clone())))
+        .collect()
+}
+
+fn has_name(list: &[String], needle: &str) -> bool {
+    list.iter().any(|s| s == needle)
+}
+
+pub(crate) fn check_instance_api_version(raw: Option<u32>) -> Res<()> {
+    let ok = raw
+        .map(VulkanApiVersion::from_vk_raw)
+        .is_some_and(VulkanApiVersion::meets_baseline_1_3);
+    if ok {
+        Ok(())
+    } else {
+        Err(E::MissingBaselineFeature("vulkan_1_3"))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct InstanceAvail {
+    pub(crate) val_layer: bool,
+    pub(crate) debug: bool,
+    pub(crate) headless: bool,
+}
+
+pub(crate) fn verify_instance_reqs(
+    layers: &[String],
+    exts: &[String],
+    reqs: &VkExtensionRequests,
+    val: bool,
+) -> Res<InstanceAvail> {
+    let avail = InstanceAvail {
+        val_layer: has_name(layers, VALIDATION_LAYER_NAME),
+        debug: has_name(exts, "VK_EXT_debug_utils"),
+        headless: has_name(exts, "VK_EXT_headless_surface"),
+    };
+    if val && !avail.val_layer {
+        return Err(E::ValidationLayerUnavailable(VALIDATION_LAYER_NAME));
+    }
+    if val && !avail.debug {
+        return Err(E::ValidationLayerUnavailable("VK_EXT_debug_utils"));
+    }
+    for ext in &reqs.instance_extensions {
+        if !has_name(exts, ext) {
+            let tag = match ext.as_str() {
+                "VK_KHR_surface" => "VK_KHR_surface",
+                "VK_EXT_headless_surface" => "VK_EXT_headless_surface",
+                _ => "extra_instance_extension",
+            };
+            return Err(E::MissingBaselineFeature(tag));
+        }
+    }
+    Ok(avail)
+}
+
+pub(crate) fn verify_device_exts(avail: &[String], reqs: &[String]) -> Res<()> {
+    for ext in reqs {
+        if !has_name(avail, ext) {
+            let tag = if ext == "VK_KHR_swapchain" {
+                "VK_KHR_swapchain"
+            } else {
+                "extra_device_extension"
+            };
+            return Err(E::MissingBaselineFeature(tag));
+        }
+    }
+    Ok(())
+}
+
+/// Pure physical-device preference ranking (`DiscreteGpu > IntegratedGpu > VirtualGpu > Cpu > Other`).
+#[must_use]
+pub(crate) const fn physical_device_rank(device_type: DeviceType) -> u8 {
+    match device_type {
+        DeviceType::DiscreteGpu => 4,
+        DeviceType::IntegratedGpu => 3,
+        DeviceType::VirtualGpu => 2,
+        DeviceType::Cpu => 1,
+        DeviceType::Other => 0,
+    }
+}
+
+pub(crate) fn is_graphics_queue_family(qf: &vk::QueueFamilyProperties) -> bool {
+    qf.queue_count > 0 && qf.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+}
+
+pub(crate) fn build_device_facts(
+    p10: &vk::PhysicalDeviceProperties,
+    drv: &vk::PhysicalDeviceDriverProperties<'_>,
+    v12: &vk::PhysicalDeviceVulkan12Features<'_>,
+    v13: &vk::PhysicalDeviceVulkan13Features<'_>,
+    inst: InstanceAvail,
+    exts: &[String],
+) -> DeviceFacts {
+    let api = VulkanApiVersion::from_vk_raw(p10.api_version);
+    let flags = [
+        (v13.dynamic_rendering == vk::TRUE, F::DYNAMIC_RENDERING),
+        (api.meets_baseline_1_3(), F::EXTENDED_DYNAMIC_STATE),
+        (v12.timeline_semaphore == vk::TRUE, F::TIMELINE_SEMAPHORE),
+        (v13.synchronization2 == vk::TRUE, F::SYNCHRONIZATION2),
+        (inst.headless, F::HEADLESS_SURFACE),
+        (has_name(exts, "VK_KHR_swapchain"), F::SWAPCHAIN),
+        (inst.debug, F::DEBUG_UTILS),
+        (
+            has_name(exts, "VK_EXT_external_memory_host"),
+            F::EXTERNAL_MEMORY_HOST,
+        ),
+        (
+            has_name(exts, "VK_EXT_graphics_pipeline_library"),
+            F::GRAPHICS_PIPELINE_LIBRARY,
+        ),
+        (inst.val_layer, F::VALIDATION_LAYER_AVAILABLE),
+        (
+            v12.buffer_device_address == vk::TRUE,
+            F::BUFFER_DEVICE_ADDRESS,
+        ),
+        (v12.descriptor_indexing == vk::TRUE, F::DESCRIPTOR_INDEXING),
+    ];
+    let features = flags
+        .into_iter()
+        .fold(F::EMPTY, |acc, (on, b)| if on { acc.union(b) } else { acc });
+    DeviceFacts {
+        device_name: cstr_str(p10.device_name_as_c_str()),
+        vendor_id: p10.vendor_id,
+        device_id: p10.device_id,
+        device_type: DeviceType::from_vk_raw(u32::try_from(p10.device_type.as_raw()).unwrap_or(0)),
+        api_version: api,
+        driver_id: DriverId::from_vk_raw(u32::try_from(drv.driver_id.as_raw()).unwrap_or(0)),
+        raw_driver_version: p10.driver_version,
+        driver_name: cstr_str(drv.driver_name_as_c_str()),
+        driver_info: cstr_str(drv.driver_info_as_c_str()),
+        max_image_dimension_2d: p10.limits.max_image_dimension2_d,
+        max_color_attachments: p10.limits.max_color_attachments,
+        features,
+    }
+}
+
+pub(crate) fn select_physical_device<T>(
+    candidates: Vec<(T, DeviceFacts, Vec<String>)>,
+    req_exts: &[String],
+    val: bool,
+) -> Res<(T, DeviceFacts, DevicePolicy)> {
+    let mut best_ok: Option<(u8, T, DeviceFacts, DevicePolicy)> = None;
+    let mut best_err: Option<(u8, E)> = None;
+    for (payload, facts, exts) in candidates {
+        let rank = physical_device_rank(facts.device_type);
+        let eval = verify_device_exts(&exts, req_exts)
+            .and_then(|()| evaluate_device_policy(&facts, true, val));
+        match eval {
+            Ok(pol) if best_ok.as_ref().is_none_or(|(r, ..)| rank > *r) => {
+                best_ok = Some((rank, payload, facts, pol));
+            }
+            Err(err) if best_err.as_ref().is_none_or(|(r, _)| rank > *r) => {
+                best_err = Some((rank, err));
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+    if let Some((_, p, f, pol)) = best_ok {
+        Ok((p, f, pol))
+    } else {
+        let fallback = E::MissingBaselineFeature("physical_device_vulkan_1_3");
+        Err(best_err.map_or(fallback, |(_, err)| err))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::{CStr, c_char, c_void};
+    use std::ptr;
+    use std::sync::{Arc, Mutex};
+
+    use ash::vk;
+    use viberden_gpu_core::MAX_TARGET_DIMENSION;
+
+    use super::{
+        InstanceAvail, MAX_CAPTURED_VALIDATION_MESSAGES, MAX_VALIDATION_MESSAGE_BYTES,
+        ValidationReport, ValidationSinkInner, VkHeadlessConfig, build_device_facts,
+        check_instance_api_version, check_validation_report, cstr_str, debug_messenger_info,
+        debug_utils_callback, is_graphics_queue_family, physical_device_rank,
+        select_physical_device, to_cstrings, truncate_utf8, verify_device_exts,
+        verify_instance_reqs, vk_err,
+    };
+    use crate::{
+        DeviceFacts, DeviceFeatureBits, DeviceType, DriverId, VALIDATION_LAYER_NAME,
+        VkBackendError, VkExtensionRequests, VulkanApiVersion,
+    };
+
+    fn s(text: &str) -> String {
+        String::from(text)
+    }
+
+    fn sample_facts(device_type: DeviceType, features: DeviceFeatureBits) -> DeviceFacts {
+        DeviceFacts {
+            device_name: s("Test GPU"),
+            vendor_id: 0x10005,
+            device_id: 0,
+            device_type,
+            api_version: VulkanApiVersion::from_vk_raw(vk::make_api_version(0, 1, 3, 281)),
+            driver_id: DriverId::MesaLlvmpipe,
+            raw_driver_version: vk::make_api_version(0, 25, 2, 8),
+            driver_name: s("llvmpipe"),
+            driver_info: s("Mesa"),
+            max_image_dimension_2d: MAX_TARGET_DIMENSION,
+            max_color_attachments: 4,
+            features,
+        }
+    }
+
+    fn all_features() -> DeviceFeatureBits {
+        [
+            DeviceFeatureBits::DYNAMIC_RENDERING,
+            DeviceFeatureBits::EXTENDED_DYNAMIC_STATE,
+            DeviceFeatureBits::TIMELINE_SEMAPHORE,
+            DeviceFeatureBits::SYNCHRONIZATION2,
+            DeviceFeatureBits::HEADLESS_SURFACE,
+            DeviceFeatureBits::SWAPCHAIN,
+            DeviceFeatureBits::DEBUG_UTILS,
+            DeviceFeatureBits::EXTERNAL_MEMORY_HOST,
+            DeviceFeatureBits::GRAPHICS_PIPELINE_LIBRARY,
+            DeviceFeatureBits::VALIDATION_LAYER_AVAILABLE,
+            DeviceFeatureBits::BUFFER_DEVICE_ADDRESS,
+            DeviceFeatureBits::DESCRIPTOR_INDEXING,
+        ]
+        .into_iter()
+        .fold(DeviceFeatureBits::EMPTY, DeviceFeatureBits::union)
+    }
+
+    #[test]
+    fn config_and_pure_helpers_validate_versions_cstrings_queues_and_rank() {
+        let cfg = VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: vec![s("VK_EXT_a")],
+            extra_device_extensions: vec![s("VK_EXT_b")],
+        };
+        assert_eq!(cfg.clone(), cfg);
+
+        assert_eq!(
+            vk_err("vkOp", vk::Result::ERROR_DEVICE_LOST),
+            VkBackendError::VulkanApi {
+                op: "vkOp",
+                code: vk::Result::ERROR_DEVICE_LOST.as_raw(),
+            }
+        );
+
+        assert_eq!(cstr_str(Ok(c"hello")), "hello");
+        assert_eq!(cstr_str(CStr::from_bytes_until_nul(b"abc")), "");
+
+        let cstrs = to_cstrings(&[s("VK_KHR_surface")]).unwrap();
+        assert_eq!(cstrs.len(), 1);
+        assert_eq!(cstrs[0].to_str().unwrap(), "VK_KHR_surface");
+        assert_eq!(
+            to_cstrings(&[s("bad\0ext")]),
+            Err(VkBackendError::InvalidExtensionName(s("bad\0ext")))
+        );
+
+        assert_eq!(
+            check_instance_api_version(None),
+            Err(VkBackendError::MissingBaselineFeature("vulkan_1_3"))
+        );
+        assert_eq!(
+            check_instance_api_version(Some(vk::make_api_version(0, 1, 2, 299))),
+            Err(VkBackendError::MissingBaselineFeature("vulkan_1_3"))
+        );
+        assert_eq!(
+            check_instance_api_version(Some(vk::make_api_version(0, 1, 3, 0))),
+            Ok(())
+        );
+        assert_eq!(
+            check_instance_api_version(Some(vk::make_api_version(0, 1, 4, 0))),
+            Ok(())
+        );
+
+        let q_zero = vk::QueueFamilyProperties::default()
+            .queue_count(0)
+            .queue_flags(vk::QueueFlags::GRAPHICS);
+        let q_compute = vk::QueueFamilyProperties::default()
+            .queue_count(1)
+            .queue_flags(vk::QueueFlags::COMPUTE);
+        let q_gfx = vk::QueueFamilyProperties::default()
+            .queue_count(1)
+            .queue_flags(vk::QueueFlags::GRAPHICS);
+        assert!(!is_graphics_queue_family(&q_zero));
+        assert!(!is_graphics_queue_family(&q_compute));
+        assert!(is_graphics_queue_family(&q_gfx));
+
+        assert_eq!(physical_device_rank(DeviceType::DiscreteGpu), 4);
+        assert_eq!(physical_device_rank(DeviceType::IntegratedGpu), 3);
+        assert_eq!(physical_device_rank(DeviceType::VirtualGpu), 2);
+        assert_eq!(physical_device_rank(DeviceType::Cpu), 1);
+        assert_eq!(physical_device_rank(DeviceType::Other), 0);
+    }
+
+    #[test]
+    fn verify_instance_and_device_requirements_fail_closed() {
+        let reqs_val =
+            VkExtensionRequests::for_session(true, true, &["VK_EXT_custom"], &[]).unwrap();
+        let reqs_noval = VkExtensionRequests::for_session(true, false, &[], &[]).unwrap();
+        let all_layers = vec![s(VALIDATION_LAYER_NAME)];
+        let all_exts = vec![
+            s("VK_KHR_surface"),
+            s("VK_EXT_headless_surface"),
+            s("VK_EXT_debug_utils"),
+            s("VK_EXT_custom"),
+        ];
+
+        let ok = verify_instance_reqs(&all_layers, &all_exts, &reqs_val, true).unwrap();
+        assert!(ok.val_layer && ok.debug && ok.headless);
+
+        assert_eq!(
+            verify_instance_reqs(&[], &all_exts, &reqs_val, true).err(),
+            Some(VkBackendError::ValidationLayerUnavailable(
+                VALIDATION_LAYER_NAME
+            ))
+        );
+        assert_eq!(
+            verify_instance_reqs(
+                &all_layers,
+                &[s("VK_KHR_surface"), s("VK_EXT_headless_surface")],
+                &reqs_val,
+                true
+            )
+            .err(),
+            Some(VkBackendError::ValidationLayerUnavailable(
+                "VK_EXT_debug_utils"
+            ))
+        );
+        assert_eq!(
+            verify_instance_reqs(&all_layers, &[s("VK_EXT_debug_utils")], &reqs_val, true).err(),
+            Some(VkBackendError::MissingBaselineFeature("VK_KHR_surface"))
+        );
+        assert_eq!(
+            verify_instance_reqs(
+                &all_layers,
+                &[s("VK_KHR_surface"), s("VK_EXT_debug_utils")],
+                &reqs_val,
+                true
+            )
+            .err(),
+            Some(VkBackendError::MissingBaselineFeature(
+                "VK_EXT_headless_surface"
+            ))
+        );
+        assert_eq!(
+            verify_instance_reqs(
+                &all_layers,
+                &[
+                    s("VK_KHR_surface"),
+                    s("VK_EXT_headless_surface"),
+                    s("VK_EXT_debug_utils"),
+                ],
+                &reqs_val,
+                true
+            )
+            .err(),
+            Some(VkBackendError::MissingBaselineFeature(
+                "extra_instance_extension"
+            ))
+        );
+
+        let no_val = verify_instance_reqs(
+            &[],
+            &[s("VK_KHR_surface"), s("VK_EXT_headless_surface")],
+            &reqs_noval,
+            false,
+        )
+        .unwrap();
+        assert!(!no_val.val_layer && !no_val.debug && no_val.headless);
+
+        assert_eq!(
+            verify_device_exts(
+                &[s("VK_KHR_swapchain"), s("VK_EXT_foo")],
+                &[s("VK_KHR_swapchain"), s("VK_EXT_foo")]
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify_device_exts(&[], &[s("VK_KHR_swapchain")]),
+            Err(VkBackendError::MissingBaselineFeature("VK_KHR_swapchain"))
+        );
+        assert_eq!(
+            verify_device_exts(
+                &[s("VK_KHR_swapchain")],
+                &[s("VK_KHR_swapchain"), s("VK_EXT_missing")]
+            ),
+            Err(VkBackendError::MissingBaselineFeature(
+                "extra_device_extension"
+            ))
+        );
+    }
+
+    #[test]
+    fn build_device_facts_populates_all_twelve_feature_bits_and_fields() {
+        let mut p10 = vk::PhysicalDeviceProperties {
+            api_version: vk::make_api_version(0, 1, 3, 281),
+            driver_version: vk::make_api_version(0, 25, 2, 8),
+            vendor_id: 0x10005,
+            device_id: 0x42,
+            device_type: vk::PhysicalDeviceType::CPU,
+            ..Default::default()
+        };
+        p10.limits.max_image_dimension2_d = 16_384;
+        p10.limits.max_color_attachments = 8;
+        for (dst, &src) in p10.device_name.iter_mut().zip(b"MockPipe\0") {
+            *dst = c_char::from(src.cast_signed());
+        }
+
+        let mut drv = vk::PhysicalDeviceDriverProperties {
+            driver_id: vk::DriverId::MESA_LLVMPIPE,
+            ..Default::default()
+        };
+        for (dst, &src) in drv.driver_name.iter_mut().zip(b"llvmpipe\0") {
+            *dst = c_char::from(src.cast_signed());
+        }
+        for (dst, &src) in drv.driver_info.iter_mut().zip(b"Mesa 25.2.8\0") {
+            *dst = c_char::from(src.cast_signed());
+        }
+
+        let mut p12_api = p10;
+        p12_api.api_version = vk::make_api_version(0, 1, 2, 0);
+        let empty = build_device_facts(
+            &p12_api,
+            &drv,
+            &vk::PhysicalDeviceVulkan12Features::default(),
+            &vk::PhysicalDeviceVulkan13Features::default(),
+            InstanceAvail {
+                val_layer: false,
+                debug: false,
+                headless: false,
+            },
+            &[],
+        );
+        assert_eq!(empty.features, DeviceFeatureBits::EMPTY);
+
+        let v12 = vk::PhysicalDeviceVulkan12Features::default()
+            .timeline_semaphore(true)
+            .buffer_device_address(true)
+            .descriptor_indexing(true);
+        let v13 = vk::PhysicalDeviceVulkan13Features::default()
+            .dynamic_rendering(true)
+            .synchronization2(true);
+        let inst = InstanceAvail {
+            val_layer: true,
+            debug: true,
+            headless: true,
+        };
+        let exts = vec![
+            s("VK_KHR_swapchain"),
+            s("VK_EXT_external_memory_host"),
+            s("VK_EXT_graphics_pipeline_library"),
+        ];
+        let full = build_device_facts(&p10, &drv, &v12, &v13, inst, &exts);
+        assert_eq!(full.device_name, "MockPipe");
+        assert_eq!(full.vendor_id, 0x10005);
+        assert_eq!(full.device_id, 0x42);
+        assert_eq!(full.device_type, DeviceType::Cpu);
+        assert_eq!(full.driver_id, DriverId::MesaLlvmpipe);
+        assert_eq!(full.driver_name, "llvmpipe");
+        assert_eq!(full.driver_info, "Mesa 25.2.8");
+        assert_eq!(full.max_image_dimension_2d, 16_384);
+        assert_eq!(full.max_color_attachments, 8);
+        assert_eq!(full.features, all_features());
+    }
+
+    #[test]
+    fn select_physical_device_ranks_candidates_and_propagates_best_error() {
+        let reqs = vec![s("VK_KHR_swapchain")];
+        let exts = vec![s("VK_KHR_swapchain")];
+
+        assert_eq!(
+            select_physical_device::<u32>(Vec::new(), &reqs, true),
+            Err(VkBackendError::MissingBaselineFeature(
+                "physical_device_vulkan_1_3"
+            ))
+        );
+
+        let (id, _, _) = select_physical_device(
+            vec![
+                (
+                    10_u32,
+                    sample_facts(DeviceType::Cpu, all_features()),
+                    exts.clone(),
+                ),
+                (
+                    20_u32,
+                    sample_facts(DeviceType::DiscreteGpu, all_features()),
+                    exts.clone(),
+                ),
+                (
+                    30_u32,
+                    sample_facts(DeviceType::DiscreteGpu, all_features()),
+                    exts.clone(),
+                ),
+                (
+                    40_u32,
+                    sample_facts(DeviceType::IntegratedGpu, all_features()),
+                    exts.clone(),
+                ),
+            ],
+            &reqs,
+            true,
+        )
+        .unwrap();
+        assert_eq!(id, 20);
+
+        let (fallback_id, _, _) = select_physical_device(
+            vec![
+                (
+                    1_u32,
+                    sample_facts(DeviceType::DiscreteGpu, DeviceFeatureBits::EMPTY),
+                    exts.clone(),
+                ),
+                (
+                    2_u32,
+                    sample_facts(DeviceType::Cpu, all_features()),
+                    exts.clone(),
+                ),
+            ],
+            &reqs,
+            true,
+        )
+        .unwrap();
+        assert_eq!(fallback_id, 2);
+
+        let err = select_physical_device(
+            vec![
+                (
+                    1_u32,
+                    sample_facts(
+                        DeviceType::Cpu,
+                        all_features().difference(DeviceFeatureBits::TIMELINE_SEMAPHORE),
+                    ),
+                    exts.clone(),
+                ),
+                (
+                    2_u32,
+                    sample_facts(DeviceType::DiscreteGpu, all_features()),
+                    vec![],
+                ),
+                (
+                    3_u32,
+                    sample_facts(
+                        DeviceType::DiscreteGpu,
+                        all_features().difference(DeviceFeatureBits::DYNAMIC_RENDERING),
+                    ),
+                    exts,
+                ),
+            ],
+            &reqs,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            VkBackendError::MissingBaselineFeature("VK_KHR_swapchain")
+        );
+    }
+
+    #[test]
+    fn validation_sink_truncation_and_callback_guards() {
+        assert_eq!(truncate_utf8("abcd", 4), "abcd");
+        assert_eq!(truncate_utf8("abcde", 4), "abcd");
+        assert_eq!(truncate_utf8("aé", 2), "a");
+        assert_eq!(truncate_utf8("aé", 3), "aé");
+        assert_eq!(truncate_utf8("x🦀", 4), "x");
+        assert_eq!(truncate_utf8("x🦀", 5), "x🦀");
+
+        let sink = Arc::new(Mutex::new(ValidationSinkInner::default()));
+        let info = debug_messenger_info(&sink);
+        assert_eq!(
+            info.message_severity,
+            vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+                | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING
+        );
+        assert_eq!(
+            info.message_type,
+            vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+                | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE
+        );
+        let cb_fn = info.pfn_user_callback.unwrap();
+        assert!(!info.p_user_data.is_null());
+
+        let cb_null_msg = vk::DebugUtilsMessengerCallbackDataEXT::default();
+        let r_null_cb =
+            // SAFETY: Direct unit test of null `p_callback_data` guard.
+            unsafe {
+                cb_fn(
+                    vk::DebugUtilsMessageSeverityFlagsEXT::ERROR,
+                    vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION,
+                    ptr::null(),
+                    info.p_user_data,
+                )
+            };
+        assert_eq!(r_null_cb, vk::FALSE);
+
+        let r_null_user =
+            // SAFETY: Direct unit test of null `p_user_data` guard.
+            unsafe {
+                cb_fn(
+                    vk::DebugUtilsMessageSeverityFlagsEXT::ERROR,
+                    vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION,
+                    &raw const cb_null_msg,
+                    ptr::null_mut(),
+                )
+            };
+        assert_eq!(r_null_user, vk::FALSE);
+
+        let r_null_msg =
+            // SAFETY: `cb_null_msg` and `info.p_user_data` are valid; tests null `p_message`.
+            unsafe {
+                cb_fn(
+                    vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+                    vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION,
+                    &raw const cb_null_msg,
+                    info.p_user_data,
+                )
+            };
+        assert_eq!(r_null_msg, vk::FALSE);
+
+        let cb_info = vk::DebugUtilsMessengerCallbackDataEXT::default().message(c"ignored info");
+        let r_info =
+            // SAFETY: `cb_info` and `info.p_user_data` are valid pointers.
+            unsafe {
+                cb_fn(
+                    vk::DebugUtilsMessageSeverityFlagsEXT::INFO,
+                    vk::DebugUtilsMessageTypeFlagsEXT::GENERAL,
+                    &raw const cb_info,
+                    info.p_user_data,
+                )
+            };
+        assert_eq!(r_info, vk::FALSE);
+
+        let long_msg = format!("{}\0", "E".repeat(MAX_VALIDATION_MESSAGE_BYTES + 32));
+        let long_cstr = CStr::from_bytes_with_nul(long_msg.as_bytes()).unwrap();
+        let cb_err = vk::DebugUtilsMessengerCallbackDataEXT::default().message(long_cstr);
+        for _ in 0..(MAX_CAPTURED_VALIDATION_MESSAGES + 5) {
+            // SAFETY: `cb_err` and `info.p_user_data` are valid pointers.
+            let rc = unsafe {
+                cb_fn(
+                    vk::DebugUtilsMessageSeverityFlagsEXT::ERROR,
+                    vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION,
+                    &raw const cb_err,
+                    info.p_user_data,
+                )
+            };
+            assert_eq!(rc, vk::FALSE);
+        }
+
+        let report = sink.lock().unwrap().snapshot();
+        assert_eq!(report.warning_count, 1);
+        assert_eq!(
+            report.error_count,
+            u64::try_from(MAX_CAPTURED_VALIDATION_MESSAGES + 5).unwrap()
+        );
+        assert_eq!(report.messages.len(), MAX_CAPTURED_VALIDATION_MESSAGES);
+        assert_eq!(report.messages[0], "<null validation message>");
+        assert_eq!(report.messages[1].len(), MAX_VALIDATION_MESSAGE_BYTES);
+        assert_eq!(
+            check_validation_report(&report),
+            Err(VkBackendError::ValidationError(s(
+                "<null validation message>"
+            )))
+        );
+    }
+
+    #[test]
+    fn validation_report_and_poisoned_mutex_recovery() {
+        assert_eq!(
+            check_validation_report(&ValidationReport {
+                error_count: 0,
+                warning_count: 3,
+                messages: vec![s("warn")],
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            check_validation_report(&ValidationReport {
+                error_count: 2,
+                warning_count: 0,
+                messages: Vec::new(),
+            }),
+            Err(VkBackendError::ValidationError(s(
+                "2 Vulkan validation error(s)"
+            )))
+        );
+
+        let poisoned = Arc::new(Mutex::new(ValidationSinkInner::default()));
+        let p2 = Arc::clone(&poisoned);
+        let _ = std::panic::catch_unwind(move || {
+            let _g = p2.lock().unwrap();
+            panic!("intentional poison");
+        });
+        let p_data = Arc::as_ptr(&poisoned).cast_mut().cast::<c_void>();
+        let cb_after = vk::DebugUtilsMessengerCallbackDataEXT::default().message(c"after poison");
+        // SAFETY: `cb_after` and `p_data` are valid pointers.
+        let rc = unsafe {
+            debug_utils_callback(
+                vk::DebugUtilsMessageSeverityFlagsEXT::ERROR,
+                vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION,
+                &raw const cb_after,
+                p_data,
+            )
+        };
+        assert_eq!(rc, vk::FALSE);
+        let p_rep = poisoned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot();
+        assert_eq!(p_rep.error_count, 1);
+        assert_eq!(p_rep.messages, vec![s("after poison")]);
+    }
+}

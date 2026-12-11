@@ -3,6 +3,7 @@
 //! Pure contract submodules carry `#![forbid(unsafe_code)]` and run headlessly without a Vulkan
 //! driver; future `unsafe` `ash` FFI submodules live alongside them inside this crate.
 
+pub(crate) mod context_probe;
 pub mod device_policy;
 pub mod recorder;
 pub mod seams;
@@ -12,6 +13,7 @@ use std::{error::Error, fmt};
 
 use viberden_gpu_core::PixelFormat;
 
+pub use context_probe::{ValidationReport, VkHeadlessConfig};
 pub use device_policy::{
     DRIVER_QUIRKS, DeviceCaps, DeviceFacts, DeviceFeatureBits, DevicePolicy, DeviceType, DriverId,
     DriverQuirkSpec, DriverVersion, QuirkEffect, QuirkLogEntry, QuirkMatch, VENDOR_AMD, VENDOR_ARM,

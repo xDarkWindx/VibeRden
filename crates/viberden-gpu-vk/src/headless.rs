@@ -380,6 +380,9 @@ impl VkHeadlessRenderer {
             } => {
                 let img = self.images.get(&t).ok_or(unk("ImageHandle"))?;
                 let old = pending.get(&t).copied().unwrap_or(img.layout);
+                if old == Lay::UNDEFINED && cc.is_none() {
+                    return Err(viol("load_uninitialized_image"));
+                }
                 cmd_image_barrier(dev, cb, img.image, old, Lay::COLOR_ATTACHMENT_OPTIMAL)?;
                 cmd_begin_color_rendering(dev, cb, img, w, ht, cc)?;
                 pending.insert(t, Lay::COLOR_ATTACHMENT_OPTIMAL);
@@ -1991,6 +1994,76 @@ mod tests {
         assert!(r.swapchain.is_some());
         assert_eq!(r.swapchain_hook().create_count(), 2);
         assert_eq!(rendered.fence_seq, GpuFenceSeq::new(2));
+        assert_eq!(r.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn begin_render_pass_rejects_load_on_uninitialized_image_and_allows_load_after_clear() {
+        let mut r = VkHeadlessRenderer::new(val_ctx()).unwrap();
+        let img = ih(1);
+        let full32 = r32(0, 0, 32, 32);
+
+        // 1. Audit reproduction: LOAD (`clear_color: None`) on a fresh UNDEFINED image fails closed
+        //    and rolls back the newly created image cleanly.
+        let bad_load = [
+            RP::CreateImage {
+                handle: img,
+                width: 32,
+                height: 32,
+                format: PixelFormat::Rgba8Unorm,
+            },
+            RP::BeginRenderPass {
+                target: img,
+                width: 32,
+                height: 32,
+                clear_color: None,
+            },
+            RP::EndRenderPass,
+            mk_present(1, img, full32, 32, 32),
+        ];
+        assert_eq!(
+            r.render_frame_packets(&bad_load).unwrap_err(),
+            VkBackendError::RecorderStateViolation("load_uninitialized_image")
+        );
+        assert!(!r.images.contains_key(&img));
+
+        // 2. Initial CLEAR initializes layout, allowing subsequent LOAD both in the same frame and next frame.
+        let clear_then_load = [
+            RP::CreateImage {
+                handle: img,
+                width: 32,
+                height: 32,
+                format: PixelFormat::Rgba8Unorm,
+            },
+            RP::BeginRenderPass {
+                target: img,
+                width: 32,
+                height: 32,
+                clear_color: Some([0.25, 0.5, 0.75, 1.0]),
+            },
+            RP::EndRenderPass,
+            RP::BeginRenderPass {
+                target: img,
+                width: 32,
+                height: 32,
+                clear_color: None,
+            },
+            RP::EndRenderPass,
+            mk_present(1, img, full32, 32, 32),
+        ];
+        let f1 = r.render_frame_packets(&clear_then_load).unwrap();
+        let next_load = [
+            RP::BeginRenderPass {
+                target: img,
+                width: 32,
+                height: 32,
+                clear_color: None,
+            },
+            RP::EndRenderPass,
+            mk_present(2, img, full32, 32, 32),
+        ];
+        let f2 = r.render_frame_packets(&next_load).unwrap();
+        assert_eq!(f1.pixel_hash, f2.pixel_hash);
         assert_eq!(r.finish().unwrap().error_count, 0);
     }
 }

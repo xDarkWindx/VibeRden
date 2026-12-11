@@ -70,7 +70,8 @@ tradução ou política pode depender de Vulkan, janela, OS ou FFI.**
 │   viberden-cli   (headless, replay .vrtrace, testes/oráculo, debug server) │
 │   viberden-app   (janela mínima Fase 1 via winit; depois launcher Qt)      │
 └───────────────────────────────┬────────────────────────────────────────────┘
-                                │ usa apenas viberden-control + NativeSurface
+                                │ sessões (app / cli run): viberden-control + NativeSurface
+                                │ ferramentas offline do cli (replay/shader/oracle): núcleo direto
 ┌───────────────────────────────▼────────────────────────────────────────────┐
 │ CAMADA 1 — Crates Puros (#![forbid(unsafe_code)], testáveis em qualquer OS)│
 │   viberden-types          endereços, 10 fatos tipados, Handle<Domain>      │

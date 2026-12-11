@@ -29,19 +29,25 @@ O que `cargo xtask check` executa (conforme cada estágio existe no workspace):
    alvo (nativo, `x86_64-pc-windows-msvc` e `aarch64-linux-android`).
 2. `cargo test` por crate do workspace (fail-closed: exige suítes e casos > 0 e zero ignorados ou
    filtrados) + checagem de validade de chaves experimentais em `viberden-policy`.
-3. `cargo check --all-targets --target x86_64-pc-windows-msvc` e `--target aarch64-linux-android`
-   sobre os crates em Rust puro (na nuvem/Linux), ou build nativo no Windows. A ponte C++ do
-   `dynarmic` não é conferida para Windows na nuvem: o comando imprime
-   `bridge: windows not checked here`.
+3. `cargo clippy --all-targets --all-features --target x86_64-pc-windows-msvc -- -D warnings`
+   sobre os crates em Rust puro (`-F unsafe_code`) e os crates Rust não-puros sem ponte C++
+   (`viberden-gpu-vk`, `viberden-cli`, `xtask`), mais `--target aarch64-linux-android` sobre os
+   crates puros (na nuvem/Linux), ou build nativo no Windows. A ponte C++ do `dynarmic` não é
+   conferida para Windows na nuvem: o comando imprime `bridge: windows not checked here`.
 4. `cargo xtask check --mutants [--mutants-base <git-ref>]`: recusa árvores com arquivos
    Rust/workspace não rastreados ou diffs vazios, resolve a base via `git merge-base` e exige
    `caught > 0`, `missed == 0` e `timeout == 0`.
-5. Estágio `[6/6] replay` ativo: executa `viberden-cli replay --synthetic-clear-quad` sobre
-   `VK_EXT_headless_surface` com `VK_LAYER_KHRONOS_validation` e round-trip `--record-from 2`
-   (falhando fechado em erro de validação, divergência de hash `XXH3-128` ou 0 quadros).
+5. Estágio `[6/6] replay` obrigatório (fail-closed): executa
+   `viberden-cli replay --synthetic-clear-quad` sobre `VK_EXT_headless_surface` com
+   `VK_LAYER_KHRONOS_validation` e round-trip `--record-from 2` (falhando fechado em erro de
+   validação, divergência de hash `XXH3-128`, 0 quadros ou ausência de `viberden-cli`/`viberden-policy`).
    Validação de `viberden-shader` (`spirv-val` + testes estruturais do emissor) entra quando o
    crate for criado.
 6. Verificação dos hashes de referência citados nos documentos (pendente após criação dos estágios).
+
+**Pré-requisitos de ambiente Linux headless (nuvem/container limpo):** os testes de `viberden-gpu-vk`
+e o estágio `[6/6] replay` exigem driver Vulkan em software (llvmpipe) e Validation Layers instalados
+no sistema (em Ubuntu/Debian: `sudo apt-get install -y mesa-vulkan-drivers vulkan-validationlayers spirv-tools`).
 
 ---
 

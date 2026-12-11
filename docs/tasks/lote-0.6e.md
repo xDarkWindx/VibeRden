@@ -36,6 +36,7 @@ Arquivos:
 - `crates/viberden-cli/src/main.rs` (`#![forbid(unsafe_code)]`, `fn main()` + `pub(crate) fn run_cli(...)`)
 - `crates/viberden-cli/src/args.rs` (`pub(crate)` — parser puro fail-closed de `viberden-cli`)
 - `crates/viberden-cli/src/replay.rs` (`pub(crate)` — streaming frame-a-frame `O(W × H)`, leitura limitada, checagem canônica anti-colisão, política injetada, verificação de round-trip e formatação determinística)
+- `crates/viberden-cli/tests/cli_entrypoint.rs` (teste de integração em subprocesso hermético cobrindo `fn main()` via `CARGO_BIN_EXE_viberden-cli`)
 
 Superfície de contrato CLI (`viberden-cli`, binário sem biblioteca pública — módulos internos usam `pub(crate)` para cumprir `unreachable_pub = "warn"`):
 - `viberden-cli -h` / `viberden-cli --help` / `viberden-cli help` / `viberden-cli replay --help` / `viberden-cli replay -h`

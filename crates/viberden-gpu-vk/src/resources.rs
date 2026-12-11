@@ -1,0 +1,589 @@
+//! Vulkan 1.3+ device buffers, color images, and `SyntheticColoredQuad` graphics pipeline
+//! (`0.6d2a`, `unsafe-island`, `docs/tasks/lote-0.6d.md` §3.3).
+//!
+//! All handles (`ash::vk::*`) remain `pub(crate)`; every `unsafe` block holds at most one
+//! operation with an explicit `// SAFETY:` invariant.
+
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by 0.6d2b/0.6d3 swapchain and headless modules"
+    )
+)]
+
+use std::ops::BitOr;
+use std::ptr;
+
+use ash::vk;
+use viberden_gpu_core::{PixelFormat, QUAD_VERTEX_STRIDE_BYTES};
+
+use crate::VkBackendError as E;
+use crate::context::{VkContextHandles, VkHeadlessContext};
+use crate::context_probe::vk_err;
+use crate::shaders::{QUAD_FRAG_SPV, QUAD_VERT_SPV, validate_spirv_words};
+
+type Res<T> = Result<T, E>;
+
+pub(crate) fn dev_handles(ctx: &VkHeadlessContext) -> Res<(&VkContextHandles, &ash::Device)> {
+    let h = ctx.handles()?;
+    Ok((h, h.device()?))
+}
+
+fn scan_memory_type(
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    type_filter: u32,
+    required: vk::MemoryPropertyFlags,
+) -> Option<u32> {
+    let count = usize::try_from(mem_props.memory_type_count)
+        .unwrap_or(0)
+        .min(mem_props.memory_types.len());
+    for (idx, mt) in mem_props.memory_types.iter().take(count).enumerate() {
+        let Ok(i) = u32::try_from(idx) else { break };
+        let bit = 1_u32.checked_shl(i).unwrap_or(0);
+        if (type_filter & bit) != 0 && mt.property_flags.contains(required) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Pure memory-type selector over `VkPhysicalDeviceMemoryProperties`, with optional `HOST_VISIBLE` fallback.
+pub(crate) fn find_memory_type(
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    type_filter: u32,
+    required: vk::MemoryPropertyFlags,
+    allow_host_fallback: bool,
+) -> Res<u32> {
+    if let Some(i) = scan_memory_type(mem_props, type_filter, required) {
+        return Ok(i);
+    }
+    if allow_host_fallback
+        && let Some(i) = scan_memory_type(
+            mem_props,
+            type_filter,
+            vk::MemoryPropertyFlags::HOST_VISIBLE,
+        )
+    {
+        return Ok(i);
+    }
+    Err(vk_err(
+        "find_memory_type",
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+    ))
+}
+
+fn alloc_mem(
+    h: &VkContextHandles,
+    dev: &ash::Device,
+    req: vk::MemoryRequirements,
+    flags: vk::MemoryPropertyFlags,
+    allow_fallback: bool,
+) -> Res<vk::DeviceMemory> {
+    let idx = find_memory_type(
+        &h.memory_properties,
+        req.memory_type_bits,
+        flags,
+        allow_fallback,
+    )?;
+    let info = vk::MemoryAllocateInfo::default()
+        .allocation_size(req.size)
+        .memory_type_index(idx);
+    // SAFETY: `dev` is live and `idx` is a valid memory type from `h.memory_properties`.
+    unsafe { dev.allocate_memory(&info, None) }.map_err(|e| vk_err("vkAllocateMemory", e))
+}
+
+fn checked_host_len(len: usize, cap: u64, reason: &'static str) -> Res<u64> {
+    let n = u64::try_from(len).map_err(|_| E::ReadbackError(String::from(reason)))?;
+    if n > cap {
+        return Err(E::ReadbackError(String::from(reason)));
+    }
+    Ok(n)
+}
+
+/// Device buffer paired with its dedicated `VkDeviceMemory` allocation.
+pub(crate) struct VkBufferEntry {
+    pub(crate) buffer: vk::Buffer,
+    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) size_bytes: u64,
+}
+
+impl VkBufferEntry {
+    pub(crate) fn create(
+        ctx: &VkHeadlessContext,
+        size_bytes: u64,
+        usage: vk::BufferUsageFlags,
+        mem_flags: vk::MemoryPropertyFlags,
+        allow_host_fallback: bool,
+    ) -> Res<Self> {
+        if size_bytes == 0 {
+            return Err(E::RecorderStateViolation("create_buffer_zero_size"));
+        }
+        let (h, dev) = dev_handles(ctx)?;
+        let info = vk::BufferCreateInfo::default()
+            .size(size_bytes)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: `dev` is live and `size_bytes > 0` satisfies VUID-VkBufferCreateInfo-size-00912.
+        let buffer =
+            unsafe { dev.create_buffer(&info, None) }.map_err(|e| vk_err("vkCreateBuffer", e))?;
+        // SAFETY: `dev` and `buffer` are live handles.
+        let req = unsafe { dev.get_buffer_memory_requirements(buffer) };
+        let memory = match alloc_mem(h, dev, req, mem_flags, allow_host_fallback) {
+            Ok(m) => m,
+            Err(e) => {
+                // SAFETY: `buffer` is unbound and no GPU work references it.
+                unsafe { dev.destroy_buffer(buffer, None) };
+                return Err(e);
+            }
+        };
+        // SAFETY: `buffer` and `memory` were allocated on `dev` with matching requirements.
+        if let Err(e) = unsafe { dev.bind_buffer_memory(buffer, memory, 0) } {
+            // SAFETY: Binding failed; `memory` is unreferenced.
+            unsafe { dev.free_memory(memory, None) };
+            // SAFETY: Binding failed; `buffer` is unreferenced.
+            unsafe { dev.destroy_buffer(buffer, None) };
+            return Err(vk_err("vkBindBufferMemory", e));
+        }
+        Ok(Self {
+            buffer,
+            memory,
+            size_bytes,
+        })
+    }
+
+    pub(crate) fn write_host(&self, ctx: &VkHeadlessContext, bytes: &[u8]) -> Res<()> {
+        let len_u64 = checked_host_len(bytes.len(), self.size_bytes, "write_exceeds_buffer")?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let (_, dev) = dev_handles(ctx)?;
+        // SAFETY: `self.memory` is host-visible/coherent and `0 < len_u64 <= self.size_bytes`.
+        let mapped =
+            unsafe { dev.map_memory(self.memory, 0, len_u64, vk::MemoryMapFlags::empty()) }
+                .map_err(|e| vk_err("vkMapMemory", e))?;
+        // SAFETY: `mapped` covers `bytes.len()` writable bytes and does not overlap `bytes`.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len()) };
+        // SAFETY: `self.memory` is currently mapped by the call above.
+        unsafe { dev.unmap_memory(self.memory) };
+        Ok(())
+    }
+
+    pub(crate) fn read_host(&self, ctx: &VkHeadlessContext, len: usize) -> Res<Vec<u8>> {
+        let len_u64 = checked_host_len(len, self.size_bytes, "read_exceeds_buffer")?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let (_, dev) = dev_handles(ctx)?;
+        let mut out = vec![0_u8; len];
+        // SAFETY: `self.memory` is host-visible/coherent and `0 < len_u64 <= self.size_bytes`.
+        let mapped =
+            unsafe { dev.map_memory(self.memory, 0, len_u64, vk::MemoryMapFlags::empty()) }
+                .map_err(|e| vk_err("vkMapMemory", e))?;
+        // SAFETY: `mapped` covers `len` readable bytes and does not overlap `out`.
+        unsafe { ptr::copy_nonoverlapping(mapped.cast::<u8>(), out.as_mut_ptr(), len) };
+        // SAFETY: `self.memory` is currently mapped by the call above.
+        unsafe { dev.unmap_memory(self.memory) };
+        Ok(out)
+    }
+
+    pub(crate) fn destroy(self, ctx: &VkHeadlessContext) {
+        if let Ok((_, dev)) = dev_handles(ctx) {
+            // SAFETY: Caller ensures GPU work referencing `self.buffer` has completed.
+            unsafe { dev.destroy_buffer(self.buffer, None) };
+            // SAFETY: `self.buffer` is destroyed and `self.memory` belongs to `dev`.
+            unsafe { dev.free_memory(self.memory, None) };
+        }
+    }
+}
+
+/// Device RGBA8 color attachment image paired with its memory, `VkImageView`, and tracked layout.
+pub(crate) struct VkImageEntry {
+    pub(crate) image: vk::Image,
+    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) view: vk::ImageView,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) format: PixelFormat,
+    pub(crate) layout: vk::ImageLayout,
+}
+
+impl VkImageEntry {
+    pub(crate) fn create_color(
+        ctx: &VkHeadlessContext,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+    ) -> Res<Self> {
+        if format != PixelFormat::Rgba8Unorm {
+            return Err(E::UnsupportedPacket("non_rgba8_image_format"));
+        }
+        if width == 0 || height == 0 {
+            return Err(E::RecorderStateViolation("create_image_invalid_extent"));
+        }
+        let (h, dev) = dev_handles(ctx)?;
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT.bitor(vk::ImageUsageFlags::TRANSFER_SRC);
+        let img_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: `dev` is live and extent/format/usage satisfy Vulkan 1.3 image creation rules.
+        let image =
+            unsafe { dev.create_image(&img_info, None) }.map_err(|e| vk_err("vkCreateImage", e))?;
+        // SAFETY: `dev` and `image` are live handles.
+        let req = unsafe { dev.get_image_memory_requirements(image) };
+        let memory = match alloc_mem(h, dev, req, vk::MemoryPropertyFlags::DEVICE_LOCAL, true) {
+            Ok(m) => m,
+            Err(e) => {
+                // SAFETY: `image` is unbound and unreferenced.
+                unsafe { dev.destroy_image(image, None) };
+                return Err(e);
+            }
+        };
+        // SAFETY: `image` and `memory` were allocated on `dev` with matching requirements.
+        if let Err(e) = unsafe { dev.bind_image_memory(image, memory, 0) } {
+            // SAFETY: Binding failed; `memory` is unreferenced.
+            unsafe { dev.free_memory(memory, None) };
+            // SAFETY: Binding failed; `image` is unreferenced.
+            unsafe { dev.destroy_image(image, None) };
+            return Err(vk_err("vkBindImageMemory", e));
+        }
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        // SAFETY: `image` is bound to valid memory on `dev`.
+        let view = match unsafe { dev.create_image_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(e) => {
+                // SAFETY: `view` creation failed; `image` is unreferenced.
+                unsafe { dev.destroy_image(image, None) };
+                // SAFETY: `image` is destroyed; `memory` belongs to `dev`.
+                unsafe { dev.free_memory(memory, None) };
+                return Err(vk_err("vkCreateImageView", e));
+            }
+        };
+        Ok(Self {
+            image,
+            memory,
+            view,
+            width,
+            height,
+            format,
+            layout: vk::ImageLayout::UNDEFINED,
+        })
+    }
+
+    pub(crate) fn destroy(self, ctx: &VkHeadlessContext) {
+        if let Ok((_, dev)) = dev_handles(ctx) {
+            // SAFETY: Caller ensures GPU work referencing `self.view` has completed.
+            unsafe { dev.destroy_image_view(self.view, None) };
+            // SAFETY: `self.view` is destroyed and no GPU work references `self.image`.
+            unsafe { dev.destroy_image(self.image, None) };
+            // SAFETY: `self.image` is destroyed and `self.memory` belongs to `dev`.
+            unsafe { dev.free_memory(self.memory, None) };
+        }
+    }
+}
+
+pub(crate) fn create_quad_pipeline_layout(ctx: &VkHeadlessContext) -> Res<vk::PipelineLayout> {
+    let (_, dev) = dev_handles(ctx)?;
+    let info = vk::PipelineLayoutCreateInfo::default();
+    // SAFETY: `dev` is a live logical device.
+    unsafe { dev.create_pipeline_layout(&info, None) }
+        .map_err(|e| vk_err("vkCreatePipelineLayout", e))
+}
+
+fn create_shader_module(dev: &ash::Device, words: &[u32]) -> Res<vk::ShaderModule> {
+    validate_spirv_words(words)?;
+    let info = vk::ShaderModuleCreateInfo::default().code(words);
+    // SAFETY: `dev` is live and `words` is a valid aligned SPIR-V slice.
+    unsafe { dev.create_shader_module(&info, None) }.map_err(|e| vk_err("vkCreateShaderModule", e))
+}
+
+pub(crate) fn create_quad_pipeline(
+    ctx: &VkHeadlessContext,
+    layout: vk::PipelineLayout,
+) -> Res<vk::Pipeline> {
+    let (_, dev) = dev_handles(ctx)?;
+    let vert = create_shader_module(dev, QUAD_VERT_SPV)?;
+    let frag = match create_shader_module(dev, QUAD_FRAG_SPV) {
+        Ok(m) => m,
+        Err(e) => {
+            // SAFETY: `vert` belongs to `dev` and no pipeline references it.
+            unsafe { dev.destroy_shader_module(vert, None) };
+            return Err(e);
+        }
+    };
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vert)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(frag)
+            .name(c"main"),
+    ];
+    let binding = [vk::VertexInputBindingDescription::default()
+        .binding(0)
+        .stride(QUAD_VERTEX_STRIDE_BYTES)
+        .input_rate(vk::VertexInputRate::VERTEX)];
+    let attrs = [
+        vk::VertexInputAttributeDescription::default()
+            .location(0)
+            .binding(0)
+            .format(vk::Format::R32G32_SFLOAT)
+            .offset(0),
+        vk::VertexInputAttributeDescription::default()
+            .location(1)
+            .binding(0)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(8),
+    ];
+    let vi = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&binding)
+        .vertex_attribute_descriptions(&attrs);
+    let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let vp = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(0)
+        .scissor_count(0);
+    let rs = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .line_width(1.0);
+    let ms = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let blend_att = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)
+        .blend_enable(false)];
+    let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+    let dyn_states = [
+        vk::DynamicState::VIEWPORT_WITH_COUNT,
+        vk::DynamicState::SCISSOR_WITH_COUNT,
+        vk::DynamicState::PRIMITIVE_TOPOLOGY,
+        vk::DynamicState::CULL_MODE,
+        vk::DynamicState::FRONT_FACE,
+    ];
+    let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+    let color_fmts = [vk::Format::R8G8B8A8_UNORM];
+    let mut rendering =
+        vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_fmts);
+    let gp = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vi)
+        .input_assembly_state(&ia)
+        .viewport_state(&vp)
+        .rasterization_state(&rs)
+        .multisample_state(&ms)
+        .color_blend_state(&cb)
+        .dynamic_state(&ds)
+        .layout(layout)
+        .push_next(&mut rendering);
+    // SAFETY: `dev` has `dynamicRendering` enabled and all referenced slices/structs live across call.
+    let res = unsafe {
+        dev.create_graphics_pipelines(vk::PipelineCache::null(), std::slice::from_ref(&gp), None)
+    };
+    // SAFETY: Shader modules can be destroyed immediately once pipeline creation returns.
+    unsafe { dev.destroy_shader_module(frag, None) };
+    // SAFETY: Shader modules can be destroyed immediately once pipeline creation returns.
+    unsafe { dev.destroy_shader_module(vert, None) };
+    let pipes = res.map_err(|(_, e)| vk_err("vkCreateGraphicsPipelines", e))?;
+    pipes.first().copied().ok_or_else(|| {
+        vk_err(
+            "vkCreateGraphicsPipelines",
+            vk::Result::ERROR_INITIALIZATION_FAILED,
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::BitOr;
+
+    use ash::vk;
+    use viberden_gpu_core::PixelFormat;
+
+    use super::{
+        VkBufferEntry, VkImageEntry, create_quad_pipeline, create_quad_pipeline_layout,
+        create_shader_module, find_memory_type,
+    };
+    use crate::{VkBackendError, VkHeadlessConfig, VkHeadlessContext};
+
+    fn val_ctx() -> VkHeadlessContext {
+        VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn find_memory_type_handles_exact_fallback_count_cap_and_missing() {
+        let mut props = vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: 2,
+            ..Default::default()
+        };
+        props.memory_types[0].property_flags = vk::MemoryPropertyFlags::HOST_VISIBLE;
+        props.memory_types[1].property_flags =
+            vk::MemoryPropertyFlags::DEVICE_LOCAL.bitor(vk::MemoryPropertyFlags::HOST_VISIBLE);
+        // Entry at index 2 is beyond `memory_type_count` and must be ignored.
+        props.memory_types[2].property_flags = vk::MemoryPropertyFlags::PROTECTED;
+
+        assert_eq!(
+            find_memory_type(&props, 0b11, vk::MemoryPropertyFlags::DEVICE_LOCAL, false),
+            Ok(1)
+        );
+        assert_eq!(
+            find_memory_type(&props, 0b10, vk::MemoryPropertyFlags::DEVICE_LOCAL, false),
+            Ok(1)
+        );
+        assert_eq!(
+            find_memory_type(&props, 0b01, vk::MemoryPropertyFlags::HOST_VISIBLE, false),
+            Ok(0)
+        );
+        // Filter excludes index 1; fallback finds index 0 HOST_VISIBLE.
+        assert_eq!(
+            find_memory_type(&props, 0b01, vk::MemoryPropertyFlags::DEVICE_LOCAL, true),
+            Ok(0)
+        );
+        assert!(
+            find_memory_type(&props, 0b01, vk::MemoryPropertyFlags::DEVICE_LOCAL, false).is_err()
+        );
+        // Index 2 is outside `memory_type_count`.
+        assert!(find_memory_type(&props, 0b100, vk::MemoryPropertyFlags::PROTECTED, true).is_err());
+    }
+
+    #[test]
+    fn buffer_image_and_quad_pipeline_lifecycle_passes_validation_on_llvmpipe() {
+        let ctx = val_ctx();
+
+        // Buffer: zero size and impossible memory flags rejected without leaking.
+        assert_eq!(
+            VkBufferEntry::create(
+                &ctx,
+                0,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::HOST_VISIBLE,
+                false,
+            )
+            .err(),
+            Some(VkBackendError::RecorderStateViolation(
+                "create_buffer_zero_size"
+            ))
+        );
+        assert!(
+            VkBufferEntry::create(
+                &ctx,
+                64,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::PROTECTED,
+                false,
+            )
+            .is_err()
+        );
+
+        // Host-visible buffer: empty, partial, exact-capacity, and OOB write/read guards.
+        let host_flags =
+            vk::MemoryPropertyFlags::HOST_VISIBLE.bitor(vk::MemoryPropertyFlags::HOST_COHERENT);
+        let host_buf = VkBufferEntry::create(
+            &ctx,
+            16,
+            vk::BufferUsageFlags::TRANSFER_SRC.bitor(vk::BufferUsageFlags::TRANSFER_DST),
+            host_flags,
+            false,
+        )
+        .unwrap();
+        assert_eq!(host_buf.size_bytes, 16);
+        assert_eq!(host_buf.write_host(&ctx, &[]), Ok(()));
+        assert_eq!(host_buf.read_host(&ctx, 0), Ok(Vec::new()));
+        assert!(host_buf.write_host(&ctx, &[1_u8; 17]).is_err());
+        assert!(host_buf.read_host(&ctx, 17).is_err());
+        let full_payload = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+            0xFF, 0x42,
+        ];
+        host_buf.write_host(&ctx, &full_payload).unwrap();
+        assert_eq!(
+            host_buf.read_host(&ctx, full_payload.len()).unwrap(),
+            full_payload
+        );
+        host_buf.destroy(&ctx);
+
+        let dev_buf = VkBufferEntry::create(
+            &ctx,
+            64,
+            vk::BufferUsageFlags::VERTEX_BUFFER.bitor(vk::BufferUsageFlags::TRANSFER_DST),
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            true,
+        )
+        .unwrap();
+        assert_eq!(dev_buf.size_bytes, 64);
+        dev_buf.destroy(&ctx);
+
+        // Image: non-RGBA8 and zero extent rejected; RGBA8 created and destroyed cleanly.
+        assert_eq!(
+            VkImageEntry::create_color(&ctx, 32, 32, PixelFormat::Bgra8Unorm).err(),
+            Some(VkBackendError::UnsupportedPacket("non_rgba8_image_format"))
+        );
+        assert_eq!(
+            VkImageEntry::create_color(&ctx, 0, 32, PixelFormat::Rgba8Unorm).err(),
+            Some(VkBackendError::RecorderStateViolation(
+                "create_image_invalid_extent"
+            ))
+        );
+        assert_eq!(
+            VkImageEntry::create_color(&ctx, 32, 0, PixelFormat::Rgba8Unorm).err(),
+            Some(VkBackendError::RecorderStateViolation(
+                "create_image_invalid_extent"
+            ))
+        );
+        let img = VkImageEntry::create_color(&ctx, 64, 32, PixelFormat::Rgba8Unorm).unwrap();
+        assert_eq!(img.width, 64);
+        assert_eq!(img.height, 32);
+        assert_eq!(img.format, PixelFormat::Rgba8Unorm);
+        assert_eq!(img.layout, vk::ImageLayout::UNDEFINED);
+        assert_ne!(img.image, vk::Image::null());
+        assert_ne!(img.view, vk::ImageView::null());
+        img.destroy(&ctx);
+
+        // Invalid SPIR-V fails closed before vkCreateShaderModule.
+        let dev = ctx.handles().unwrap().device().unwrap();
+        assert!(matches!(
+            create_shader_module(dev, &[0, 0, 0, 0, 0]),
+            Err(VkBackendError::ValidationError(_))
+        ));
+
+        // Quad pipeline layout and graphics pipeline.
+        let layout = create_quad_pipeline_layout(&ctx).unwrap();
+        assert_ne!(layout, vk::PipelineLayout::null());
+        let pipeline = create_quad_pipeline(&ctx, layout).unwrap();
+        assert_ne!(pipeline, vk::Pipeline::null());
+        // SAFETY: No command buffer uses `pipeline`; destroys test pipeline before `layout`.
+        unsafe { dev.destroy_pipeline(pipeline, None) };
+        // SAFETY: `pipeline` is destroyed; destroys test `layout`.
+        unsafe { dev.destroy_pipeline_layout(layout, None) };
+
+        let report = ctx.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+    }
+}

@@ -7,6 +7,7 @@ pub mod context;
 pub(crate) mod context_probe;
 pub mod device_policy;
 pub mod recorder;
+pub(crate) mod resources;
 pub mod seams;
 pub mod shaders;
 

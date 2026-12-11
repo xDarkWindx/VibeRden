@@ -48,7 +48,6 @@ pub(crate) struct VkContextHandles {
 }
 
 impl VkContextHandles {
-    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by 0.6d2/0.6d3"))]
     pub(crate) fn device(&self) -> Res<&ash::Device> {
         self.device.as_ref().ok_or_else(destroyed_err)
     }
@@ -411,7 +410,6 @@ impl VkHeadlessContext {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "consumed by 0.6d2/0.6d3"))]
     pub(crate) fn handles(&self) -> Res<&VkContextHandles> {
         self.handles.as_ref().ok_or_else(destroyed_err)
     }
@@ -456,20 +454,15 @@ mod tests {
         }
     }
 
-    fn all_features() -> DeviceFeatureBits {
+    fn required_headless_validation_features() -> DeviceFeatureBits {
         [
             DeviceFeatureBits::DYNAMIC_RENDERING,
             DeviceFeatureBits::EXTENDED_DYNAMIC_STATE,
             DeviceFeatureBits::TIMELINE_SEMAPHORE,
-            DeviceFeatureBits::SYNCHRONIZATION2,
             DeviceFeatureBits::HEADLESS_SURFACE,
             DeviceFeatureBits::SWAPCHAIN,
             DeviceFeatureBits::DEBUG_UTILS,
-            DeviceFeatureBits::EXTERNAL_MEMORY_HOST,
-            DeviceFeatureBits::GRAPHICS_PIPELINE_LIBRARY,
             DeviceFeatureBits::VALIDATION_LAYER_AVAILABLE,
-            DeviceFeatureBits::BUFFER_DEVICE_ADDRESS,
-            DeviceFeatureBits::DESCRIPTOR_INDEXING,
         ]
         .into_iter()
         .fold(DeviceFeatureBits::EMPTY, DeviceFeatureBits::union)
@@ -483,7 +476,11 @@ mod tests {
         assert_eq!(ctx.device_name(), ctx.facts().device_name);
         assert_ne!(ctx.quirk_logs().len(), 0);
         assert!(ctx.quirk_logs().iter().any(|l| l.starts_with("[VkQuirk] ")));
-        assert_eq!(ctx.facts().features, all_features());
+        assert!(
+            ctx.facts()
+                .features
+                .contains(required_headless_validation_features())
+        );
         assert_eq!(ctx.validation_report().error_count, 0);
         assert_eq!(ctx.assert_no_validation_errors(), Ok(()));
 

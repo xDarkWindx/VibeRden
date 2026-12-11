@@ -1,19 +1,24 @@
-# Lote 0.6d (fatiado em `0.6d1` + `0.6d2` + `0.6d3`) — Ilha `unsafe` Vulkan 1.3 headless em `viberden-gpu-vk`
+# Lote 0.6d (fatiado em `0.6d1a` + `0.6d1b` + `0.6d2` + `0.6d3`) — Ilha `unsafe` Vulkan 1.3 headless em `viberden-gpu-vk`
 
 **Classe:** Contrato (`docs/roles/orchestrator.md` §1) — introduz a primeira ilha `unsafe` da
-Camada 2 (`ash = "0.38.0+1.3.281"`, `loaded`, zero script C/C++) dentro de `viberden-gpu-vk` para
-executar `RenderPacket`s de clear + quad em Vulkan 1.3 real sobre `VK_EXT_headless_surface` +
-`VK_KHR_swapchain` com `VK_LAYER_KHRONOS_validation`, timeline semaphore 1:1 com `GpuFenceSeq` e
-readback RGBA com hash `Xxh3Hash128`. Nenhum tipo `ash::vk::*` vaza na API pública do crate.
+Camada 2 (`ash = "0.38.0"`, resolvido para `0.38.0+1.3.281` em `Cargo.lock`, `loaded`, zero script
+C/C++) dentro de `viberden-gpu-vk` para executar `RenderPacket`s de clear + quad em Vulkan 1.3 real
+sobre `VK_EXT_headless_surface` + `VK_KHR_swapchain` com `VK_LAYER_KHRONOS_validation`, timeline
+semaphore 1:1 com `GpuFenceSeq` e readback RGBA com hash `Xxh3Hash128`. Nenhum tipo `ash::vk::*`
+vaza na API pública do crate.
 
-Fatiado **antes de codar** em três sub-lotes independentes, verdes, mutados e revisados na `dev`,
-cada um respeitando o teto `≤ ~400` linhas de produção (fora testes e arrays SPIR-V gerados por
-`spirv-as`, conforme `docs/roles/orchestrator.md` §3):
-- **`0.6d1`** (`≤ ~380` LOC produção, fora testes e arrays SPIR-V): `shaders.rs`
+Fatiado em quatro sub-lotes independentes, verdes, mutados e revisados na `dev`, cada um
+respeitando o teto `≤ ~400` linhas de produção (fora testes e arrays SPIR-V gerados por `spirv-as`,
+conforme `docs/roles/orchestrator.md` §3):
+- **`0.6d1a`** (`≤ ~320` LOC produção, fora testes e arrays SPIR-V): `shaders.rs`
   (`#![forbid(unsafe_code)]`, SPIR-V pré-montado para `QuadVertex`, validado por `spirv-val`) +
-  `context.rs` (`VkHeadlessConfig`, `ValidationReport`, `VkHeadlessContext` com
-  `finish(self) -> Result<ValidationReport, VkBackendError>`, `Drop` idempotente, seleção/ranking
-  puro de `VkPhysicalDevice`, `DeviceFacts` completo e `ValidationSink` sob `Mutex` único).
+  `context_probe.rs` (`VkHeadlessConfig`, `ValidationReport`, `ValidationSinkInner`,
+  `debug_utils_callback`, `debug_messenger_info`, checagem de versão/layers/extensões,
+  `physical_device_rank`, `build_device_facts` e `select_physical_device`).
+- **`0.6d1b`** (`≤ ~380` LOC produção, fora testes): `context.rs` (`VkContextHandles`, `InitGuard`,
+  inicialização Vulkan 1.3 + `VK_EXT_headless_surface` + `VK_LAYER_KHRONOS_validation`,
+  `VkHeadlessContext` com `finish(self) -> Result<ValidationReport, VkBackendError>`, `Drop`
+  idempotente, `fmt::Debug` manual, e acessor único `pub(crate) fn handles(&self)`).
 - **`0.6d2`** (`≤ ~380` LOC produção, fora testes): `resources.rs` (módulo `pub(crate)` com
   alocação de `VkBuffer`/`VkImage`/`VkImageView`, criação do `VkPipeline` Vulkan 1.3
   `dynamicRendering` + `extended_dynamic_state`, e `HeadlessSwapchain` com consulta completa de
@@ -30,17 +35,26 @@ cada um respeitando o teto `≤ ~400` linhas de produção (fora testes e arrays
 
 ## 1. Superfície declarada (por sub-lote)
 
-### Sub-lote `0.6d1` (`≤ ~380` LOC produção, fora testes e arrays SPIR-V)
+### Sub-lote `0.6d1a` (`≤ ~320` LOC produção, fora testes e arrays SPIR-V)
 Arquivos:
 - `docs/tasks/lote-0.6d.md` (este desenho; `git rm` ao encerrar `0.6d3`)
-- `Cargo.lock` + `crates/viberden-gpu-vk/Cargo.toml` (adiciona `ash = { version = "0.38.0+1.3.281", default-features = false, features = ["loaded", "debug", "std"] }`)
-- `crates/viberden-gpu-vk/src/lib.rs` (expõe `pub mod shaders;`, `pub mod context;` e re-exports)
+- `Cargo.lock` + `crates/viberden-gpu-vk/Cargo.toml` (adiciona `ash = { version = "0.38.0", default-features = false, features = ["loaded", "debug", "std"] }`, travando `0.38.0+1.3.281` em `Cargo.lock`)
+- `crates/viberden-gpu-vk/src/lib.rs` (expõe `pub mod shaders;`, `pub(crate) mod context_probe;` e re-exports `VkHeadlessConfig`, `ValidationReport` e itens de `shaders`)
 - `crates/viberden-gpu-vk/src/shaders.rs` (`#![forbid(unsafe_code)]`)
+- `crates/viberden-gpu-vk/src/context_probe.rs` (ilha `unsafe` mínima apenas no `extern "system"` callback `debug_utils_callback`: 1 op `unsafe` por bloco, `// SAFETY:` exato)
+
+Itens `pub` do `0.6d1a`:
+- `shaders::{SPIRV_MAGIC, QUAD_VERT_SPV, QUAD_FRAG_SPV, validate_spirv_words}`
+- `VkHeadlessConfig`, `ValidationReport` (re-exportados na raiz e em `context` no `0.6d1b`)
+
+### Sub-lote `0.6d1b` (`≤ ~380` LOC produção, fora testes)
+Arquivos:
+- `crates/viberden-gpu-vk/src/lib.rs` (expõe `pub mod context;` e re-exports)
+- `crates/viberden-gpu-vk/src/context_probe.rs` (remove eventuais `#[cfg_attr(not(test), expect(dead_code))]` agora consumidos por `context.rs`)
 - `crates/viberden-gpu-vk/src/context.rs` (ilha `unsafe`: 1 op `unsafe` por bloco, `// SAFETY:` exato)
 
-Itens `pub` do `0.6d1`:
-- `shaders::{SPIRV_MAGIC, QUAD_VERT_SPV, QUAD_FRAG_SPV, validate_spirv_words}`
-- `context::{VkHeadlessConfig, ValidationReport, VkHeadlessContext}` (inclui `VkHeadlessContext::new`, `policy`, `quirk_logs`, `validation_report`, `assert_no_validation_errors`, `finish(self) -> Result<ValidationReport, VkBackendError>`, e `fmt::Debug` manual)
+Itens `pub` adicionais do `0.6d1b`:
+- `context::{VkHeadlessConfig, ValidationReport, VkHeadlessContext}` (inclui `VkHeadlessContext::new`, `policy`, `facts`, `device_name`, `quirk_logs -> Vec<String>`, `validation_report`, `assert_no_validation_errors`, `finish(self) -> Result<ValidationReport, VkBackendError>`, e `fmt::Debug` manual)
 
 ### Sub-lote `0.6d2` (`≤ ~380` LOC produção, fora testes)
 Arquivos:

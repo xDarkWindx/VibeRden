@@ -344,6 +344,7 @@ mod tests {
         })
         .unwrap();
         let mut f2 = encode_set_target_words(GpuVAddr::new(0x40_0000), 8, 8).to_vec();
+        f2.extend_from_slice(&encode_clear_color_words([0.1, 0.2, 0.3, 1.0]));
         f2.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x30_0000), 3));
         w.push_record(VrTraceRecord::GpuSubmit {
             channel: ch1,
@@ -560,6 +561,181 @@ mod tests {
             Err(PipelineError::UnsupportedRecord(
                 "unsupported record in trace recorder"
             ))
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum Frame2Mode {
+        PresentOnly,
+        DrawWithoutClear,
+        ClearOtherThenDrawPreCut,
+        ClearAndPresent,
+    }
+
+    fn build_two_frame_pre_cut_doc(mode: Frame2Mode) -> VrTraceDocument {
+        let sp0 = AddressSpaceHandle::from_raw_parts(0, 1).unwrap();
+        let ch0 = ChannelHandle::from_raw_parts(0, 1).unwrap();
+        let vb = encode_quad_vertices_le(&[
+            QuadVertex {
+                pos_ndc: [-0.5, -0.5],
+                color_rgba: [1.0, 0.0, 0.0, 1.0],
+            },
+            QuadVertex {
+                pos_ndc: [0.5, -0.5],
+                color_rgba: [0.0, 1.0, 0.0, 1.0],
+            },
+            QuadVertex {
+                pos_ndc: [0.5, 0.5],
+                color_rgba: [0.0, 0.0, 1.0, 1.0],
+            },
+        ]);
+        let mut w = VrTraceWriter::new(test_meta("pre-cut"), VrTraceLimits::default()).unwrap();
+        w.push_record(VrTraceRecord::AddressSpaceCreate {
+            space: sp0,
+            kind: AddressSpaceKind::Gmmu,
+            address_bits: 40,
+        })
+        .unwrap();
+        add_map(&mut w, sp0, 0x10_0000, 0x1000);
+        add_map(&mut w, sp0, 0x20_0000, 0x1_0000);
+        add_map(&mut w, sp0, 0x21_0000, 0x2_0000);
+        w.push_record(VrTraceRecord::ChannelCreate {
+            channel: ch0,
+            address_space: sp0,
+        })
+        .unwrap();
+        w.push_snapshot_memory(GuestPAddr::new(0x1000), &vb)
+            .unwrap();
+        w.end_snapshot().unwrap();
+
+        let mut f1 = encode_set_target_words(GpuVAddr::new(0x20_0000), 8, 8).to_vec();
+        f1.extend_from_slice(&encode_clear_color_words([0.2, 0.4, 0.6, 1.0]));
+        w.push_record(VrTraceRecord::GpuSubmit {
+            channel: ch0,
+            work_seq: WorkSeq::new(1),
+            gpfifo_entries: Vec::new(),
+            inline_words: f1,
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::Present {
+            frame_id: FrameId::new(1),
+            layers: vec![make_layer(sp0, GpuVAddr::new(0x20_0000))],
+            fences: Vec::new(),
+        })
+        .unwrap();
+
+        let (f2_words, f2_present_va) = match mode {
+            Frame2Mode::PresentOnly => (None, 0x20_0000_u64),
+            Frame2Mode::DrawWithoutClear => {
+                // Clear A *after* the pre-cut draw so a buggy handle_draw is not masked by Present(A).
+                let mut words = encode_draw_quad_words(GpuVAddr::new(0x10_0000), 3).to_vec();
+                words.extend_from_slice(&encode_clear_color_words([0.3, 0.3, 0.3, 1.0]));
+                (Some(words), 0x20_0000)
+            }
+            Frame2Mode::ClearOtherThenDrawPreCut => {
+                // Present freshly-cleared B so only handle_draw(A) can reject the pre-cut draw.
+                let mut words = encode_set_target_words(GpuVAddr::new(0x21_0000), 8, 8).to_vec();
+                words.extend_from_slice(&encode_clear_color_words([0.9, 0.1, 0.1, 1.0]));
+                words.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x20_0000), 8, 8));
+                words.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x10_0000), 3));
+                (Some(words), 0x21_0000)
+            }
+            Frame2Mode::ClearAndPresent => (
+                Some(encode_clear_color_words([0.5, 0.6, 0.7, 1.0]).to_vec()),
+                0x20_0000,
+            ),
+        };
+        if let Some(inline_words) = f2_words {
+            w.push_record(VrTraceRecord::GpuSubmit {
+                channel: ch0,
+                work_seq: WorkSeq::new(2),
+                gpfifo_entries: Vec::new(),
+                inline_words,
+            })
+            .unwrap();
+        }
+        w.push_record(VrTraceRecord::Present {
+            frame_id: FrameId::new(2),
+            layers: vec![make_layer(sp0, GpuVAddr::new(f2_present_va))],
+            fences: Vec::new(),
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::End).unwrap();
+        w.finish().unwrap()
+    }
+
+    #[test]
+    fn record_from_rejects_pre_cut_image_reuse_and_allows_recleared_target() {
+        let cfg = RecordFromConfig {
+            from_frame: nz(2),
+            producer_build: String::from("pre-cut-check"),
+        };
+        let pre_cut_err = Err(PipelineError::UnsupportedRecord(
+            "record-from depends on pre-cut rendered image",
+        ));
+
+        // 1. Frame 2 re-presents Frame 1 image without clear/draw.
+        let present_only = build_two_frame_pre_cut_doc(Frame2Mode::PresentOnly);
+        let full_present = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document(&present_only)
+            .unwrap();
+        assert_eq!(full_present.frames.len(), 2);
+        let targets: Vec<_> = full_present
+            .frames
+            .iter()
+            .map(|f| {
+                f.packets
+                    .iter()
+                    .find_map(|p| match p {
+                        RenderPacket::Present(pkt) => Some(pkt.target),
+                        _ => None,
+                    })
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(targets[0], targets[1]);
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document_from(&present_only, &cfg),
+            pre_cut_err
+        );
+
+        // 2. Frame 2 draws into pre-cut image without re-clearing (with and without pending clear on another target).
+        for mode in [
+            Frame2Mode::DrawWithoutClear,
+            Frame2Mode::ClearOtherThenDrawPreCut,
+        ] {
+            let draw_doc = build_two_frame_pre_cut_doc(mode);
+            let full_draw = TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document(&draw_doc)
+                .unwrap();
+            assert_eq!(full_draw.frames.len(), 2);
+            assert_eq!(
+                TraceReplaySession::new(ReplayLimits::default())
+                    .unwrap()
+                    .replay_document_from(&draw_doc, &cfg),
+                pre_cut_err
+            );
+        }
+
+        // 3. Frame 2 clears the image again before presenting -> record-from 2 succeeds and round-trips.
+        let recleared = build_two_frame_pre_cut_doc(Frame2Mode::ClearAndPresent);
+        let out_a = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document_from(&recleared, &cfg)
+            .unwrap();
+        let trace_b = out_a.recorded_trace.unwrap();
+        let out_b = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document(&trace_b)
+            .unwrap();
+        assert_eq!(out_b.frames.len(), 1);
+        assert_eq!(
+            frame_signature(&out_b.frames[0]),
+            frame_signature(&out_a.frames[1])
         );
     }
 }

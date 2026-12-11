@@ -8,7 +8,7 @@
 mod ram;
 mod record_from;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use viberden_memory_model::{DEFAULT_MAX_MAPPINGS, GmmuAddressSpace, MappingEpochClock};
 use viberden_types::{
@@ -151,6 +151,9 @@ struct ReplayState {
     pass_tracker: PassTracker,
     present_lifecycle: PresentLifecycleTracker,
     pending_clear: Option<(ImageHandle, BoundTarget, [f32; 4])>,
+    initialized_images: BTreeSet<ImageHandle>,
+    pre_cut_images: BTreeSet<ImageHandle>,
+    recorder_active: bool,
     pass_open: bool,
     frame_packets: Vec<P>,
     completed_frames: Vec<ReplayFramePackets>,
@@ -233,6 +236,8 @@ impl TraceReplaySession {
                 && self.replayed_frames() == cfg.from_frame.get().saturating_sub(1)
             {
                 recorder = Some(TraceRecorder::open(doc.metadata(), cfg, &self)?);
+                self.st.pre_cut_images = self.st.initialized_images.clone();
+                self.st.recorder_active = true;
             }
             self.apply_record(rec, &mut blobs)?;
             if let Some(active) = recorder.as_mut() {
@@ -291,9 +296,9 @@ impl TraceReplaySession {
         Ok(())
     }
 
-    fn resolve_image_handle(&mut self, key: ImageBackingKey) -> Result<(ImageHandle, bool), E> {
-        if let Some(&h) = self.images.by_key.get(&key) {
-            return Ok((h, false));
+    fn lookup_image_handle(&self, key: &ImageBackingKey) -> Result<Option<ImageHandle>, E> {
+        if let Some(&h) = self.images.by_key.get(key) {
+            return Ok(Some(h));
         }
         if self
             .images
@@ -302,6 +307,13 @@ impl TraceReplaySession {
             .any(|existing| backings_overlap(&existing.segments, &key.segments))
         {
             return Err(E::ResourceError("overlapping physical image backing"));
+        }
+        Ok(None)
+    }
+
+    fn resolve_image_handle(&mut self, key: ImageBackingKey) -> Result<(ImageHandle, bool), E> {
+        if let Some(h) = self.lookup_image_handle(&key)? {
+            return Ok((h, false));
         }
         self.images.get_or_insert(key)
     }
@@ -571,6 +583,10 @@ impl TraceReplaySession {
         self.close_open_pass_packets()?;
         self.maybe_create_image(img, is_new, t)?;
         self.st.pending_clear = Some((img, t, color));
+        self.st.initialized_images.insert(img);
+        if self.st.recorder_active {
+            self.st.pre_cut_images.remove(&img);
+        }
         Ok(())
     }
 
@@ -590,11 +606,29 @@ impl TraceReplaySession {
                     .read_span(space, "vertex_buffer", vb_va, ByteLen::new(vb_bytes))?;
             (segments, vb_data)
         };
-        let (img, img_new) = self.resolve_image_handle(ImageBackingKey {
+        let key = ImageBackingKey {
             segments,
             width: t.width,
             height: t.height,
-        })?;
+        };
+        let Some(img) = self.lookup_image_handle(&key)? else {
+            return Err(E::ResourceError("draw on uninitialized target image"));
+        };
+        let has_pending_clear = self
+            .st
+            .pending_clear
+            .as_ref()
+            .is_some_and(|(h, _, _)| *h == img);
+        if !has_pending_clear {
+            if !self.st.initialized_images.contains(&img) {
+                return Err(E::ResourceError("draw on uninitialized target image"));
+            }
+            if self.st.pre_cut_images.contains(&img) {
+                return Err(E::UnsupportedRecord(
+                    "record-from depends on pre-cut rendered image",
+                ));
+            }
+        }
         let cap = vb_bytes.saturating_add(255) & !255;
         let (buf, buf_new) = self.buffers.get_or_insert((sp, vb_va, cap))?;
         let (pipe, pipe_new) = self.pipelines.get_or_insert(0)?;
@@ -602,7 +636,6 @@ impl TraceReplaySession {
         let _ = self.st.pass_tracker.evaluate_draw(&[att], &[], &[att]);
         self.flush_if_other_target(img)?;
         self.close_open_pass_packets()?;
-        self.maybe_create_image(img, img_new, t)?;
         if buf_new {
             let usage = BufferUsage::Vertex;
             self.push_packet(P::CreateBuffer {
@@ -657,16 +690,26 @@ impl TraceReplaySession {
             gpu_va,
             t.byte_len()?,
         )?;
+        let key = ImageBackingKey {
+            segments,
+            width: t.width,
+            height: t.height,
+        };
+        let Some(target) = self.lookup_image_handle(&key)? else {
+            return Err(E::ResourceError("present of uninitialized image"));
+        };
+        if !self.st.initialized_images.contains(&target) {
+            return Err(E::ResourceError("present of uninitialized image"));
+        }
+        if self.st.pre_cut_images.contains(&target) {
+            return Err(E::UnsupportedRecord(
+                "record-from depends on pre-cut rendered image",
+            ));
+        }
 
         self.flush_pending_clear_packets()?;
         self.close_open_pass_packets()?;
         self.st.pass_tracker.end_pass_explicit();
-        let (target, img_new) = self.resolve_image_handle(ImageBackingKey {
-            segments,
-            width: t.width,
-            height: t.height,
-        })?;
-        self.maybe_create_image(target, img_new, t)?;
         let pl = &mut self.st.present_lifecycle;
         pl.begin_frame(frame_id)?;
         pl.end_frame(frame_id)?;
@@ -848,6 +891,16 @@ mod tests {
             .unwrap();
         w.end_snapshot().unwrap();
 
+        let mut init_words = Vec::new();
+        init_words.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x20_0000), 8, 8));
+        init_words.extend_from_slice(&encode_clear_color_words([0.0, 0.0, 0.0, 1.0]));
+        w.push_record(VrTraceRecord::GpuSubmit {
+            channel: c,
+            work_seq: WorkSeq::new(1),
+            gpfifo_entries: Vec::new(),
+            inline_words: init_words,
+        })
+        .unwrap();
         if unmap_target {
             w.push_record(VrTraceRecord::GmmuUnmap {
                 space: s,
@@ -856,14 +909,11 @@ mod tests {
             })
             .unwrap();
         }
-        let mut words = Vec::new();
-        words.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x20_0000), 8, 8));
-        words.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x10_0FD0), 3));
         w.push_record(VrTraceRecord::GpuSubmit {
             channel: c,
-            work_seq: WorkSeq::new(1),
+            work_seq: WorkSeq::new(2),
             gpfifo_entries: Vec::new(),
-            inline_words: words,
+            inline_words: encode_draw_quad_words(GpuVAddr::new(0x10_0FD0), 3).to_vec(),
         })
         .unwrap();
         if unmap_present {
@@ -1043,6 +1093,8 @@ mod tests {
         w.end_snapshot().unwrap();
 
         let mut f1 = Vec::new();
+        f1.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x21_0000), 16, 16));
+        f1.extend_from_slice(&encode_clear_color_words([0.1, 0.2, 0.3, 1.0]));
         f1.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x20_0000), 16, 16));
         f1.extend_from_slice(&encode_clear_color_words([0.7, 0.8, 0.9, 1.0]));
         f1.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x21_0000), 16, 16));
@@ -1056,7 +1108,7 @@ mod tests {
         .unwrap();
         w.push_record(VrTraceRecord::Present {
             frame_id: FrameId::new(1),
-            layers: vec![default_layer(s, GpuVAddr::new(0x22_0000), 16, 16)],
+            layers: vec![default_layer(s, GpuVAddr::new(0x20_0000), 16, 16)],
             fences: Vec::new(),
         })
         .unwrap();
@@ -1096,7 +1148,7 @@ mod tests {
             .iter()
             .filter(|p| matches!(p, RenderPacket::BeginRenderPass { .. }))
             .count();
-        assert_eq!(begins_f1, 2);
+        assert_eq!(begins_f1, 3);
         assert_eq!(res.frames[1].packets.len(), 3);
         assert!(matches!(
             res.frames[1].packets[0],
@@ -1200,17 +1252,13 @@ mod tests {
             .unwrap();
         w.end_snapshot().unwrap();
 
+        let mut c0_init = encode_set_target_words(GpuVAddr::new(0x20_0000), 8, 8).to_vec();
+        c0_init.extend_from_slice(&encode_clear_color_words([0.1, 0.2, 0.3, 1.0]));
+        let mut c1_init = encode_set_target_words(GpuVAddr::new(0x21_0000), 8, 8).to_vec();
+        c1_init.extend_from_slice(&encode_clear_color_words([0.4, 0.5, 0.6, 1.0]));
         for (seq, c, words) in [
-            (
-                1,
-                c0,
-                encode_set_target_words(GpuVAddr::new(0x20_0000), 8, 8).to_vec(),
-            ),
-            (
-                2,
-                c1,
-                encode_set_target_words(GpuVAddr::new(0x21_0000), 8, 8).to_vec(),
-            ),
+            (1, c0, c0_init),
+            (2, c1, c1_init),
             (
                 3,
                 c0,
@@ -1243,7 +1291,7 @@ mod tests {
             .replay_document(&w.finish().unwrap())
             .unwrap();
         assert_render_pass_vuid(&res.frames[0].packets);
-        assert_eq!(res.pass_counters.target_changed, 1);
+        assert_eq!(res.pass_counters.target_changed, 2);
         let targets: Vec<_> = res.frames[0]
             .packets
             .iter()
@@ -1252,8 +1300,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(targets.len(), 2);
+        assert_eq!(targets.len(), 4);
         assert_ne!(targets[0], targets[1]);
+        assert_eq!(targets[2], targets[0]);
+        assert_eq!(targets[3], targets[1]);
     }
 
     #[test]
@@ -1838,6 +1888,88 @@ mod tests {
                     .replay_document(&w.finish().unwrap()),
                 Err(PipelineError::ResourceError(
                     "overlapping physical image backing"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn replay_rejects_present_and_draw_on_uninitialized_image() {
+        // 1. Present of an image that was never cleared fails closed.
+        let mut pw = VrTraceWriter::new(sample_meta(8, 8), VrTraceLimits::default()).unwrap();
+        pw.push_record(VrTraceRecord::AddressSpaceCreate {
+            space: sp(0),
+            kind: AddressSpaceKind::Gmmu,
+            address_bits: 40,
+        })
+        .unwrap();
+        map_pages(&mut pw, sp(0), &[(0x20_0000, 0x1_0000)]);
+        pw.end_snapshot().unwrap();
+        pw.push_record(VrTraceRecord::Present {
+            frame_id: FrameId::new(1),
+            layers: vec![default_layer(sp(0), GpuVAddr::new(0x20_0000), 8, 8)],
+            fences: Vec::new(),
+        })
+        .unwrap();
+        pw.push_record(VrTraceRecord::End).unwrap();
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document(&pw.finish().unwrap()),
+            Err(PipelineError::ResourceError(
+                "present of uninitialized image"
+            ))
+        );
+
+        // 2. DrawQuad on an image never cleared (with or without a prior clear on another target).
+        for clear_other_first in [false, true] {
+            let mut dw = VrTraceWriter::new(sample_meta(8, 8), VrTraceLimits::default()).unwrap();
+            let (s, c) = (sp(0), ch(0));
+            dw.push_record(VrTraceRecord::AddressSpaceCreate {
+                space: s,
+                kind: AddressSpaceKind::Gmmu,
+                address_bits: 40,
+            })
+            .unwrap();
+            map_pages(
+                &mut dw,
+                s,
+                &[
+                    (0x10_0000, 0x1000),
+                    (0x20_0000, 0x1_0000),
+                    (0x21_0000, 0x2_0000),
+                ],
+            );
+            dw.push_record(VrTraceRecord::ChannelCreate {
+                channel: c,
+                address_space: s,
+            })
+            .unwrap();
+            dw.push_snapshot_memory(GuestPAddr::new(0x1000), &sample_quad_bytes(0.5))
+                .unwrap();
+            dw.end_snapshot().unwrap();
+
+            let mut words = Vec::new();
+            if clear_other_first {
+                words.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x21_0000), 8, 8));
+                words.extend_from_slice(&encode_clear_color_words([0.2, 0.3, 0.4, 1.0]));
+            }
+            words.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x20_0000), 8, 8));
+            words.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x10_0000), 3));
+            dw.push_record(VrTraceRecord::GpuSubmit {
+                channel: c,
+                work_seq: WorkSeq::new(1),
+                gpfifo_entries: Vec::new(),
+                inline_words: words,
+            })
+            .unwrap();
+            dw.push_record(VrTraceRecord::End).unwrap();
+            assert_eq!(
+                TraceReplaySession::new(ReplayLimits::default())
+                    .unwrap()
+                    .replay_document(&dw.finish().unwrap()),
+                Err(PipelineError::ResourceError(
+                    "draw on uninitialized target image"
                 ))
             );
         }

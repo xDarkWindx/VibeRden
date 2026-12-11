@@ -30,7 +30,7 @@ use crate::vrtrace::{
     AddressSpaceKind, EngineState, PixelFormat, PresentLayer, PresentTransform, SurfaceBacking,
     SurfaceMemoryLayout, VrTraceDocument, VrTraceRecord, Xxh3Hash128,
 };
-use ram::{GuestSparseRam, backings_overlap, resolve_mapped_backing};
+use ram::{GuestSparseRam, backing_has_internal_overlap, backings_overlap, resolve_mapped_backing};
 use record_from::TraceRecorder;
 
 const UNKNOWN_SPACE: E = E::ResourceError("unknown address_space");
@@ -298,6 +298,9 @@ impl TraceReplaySession {
     }
 
     fn lookup_image_handle(&self, key: &ImageBackingKey) -> Result<Option<ImageHandle>, E> {
+        if backing_has_internal_overlap(&key.segments) {
+            return Err(E::ResourceError("self-overlapping physical image backing"));
+        }
         if let Some(&h) = self.images.by_key.get(key) {
             return Ok(Some(h));
         }
@@ -317,6 +320,13 @@ impl TraceReplaySession {
             return Ok((h, false));
         }
         self.images.get_or_insert(key)
+    }
+
+    fn backing_intersects_gpu_image(&self, segs: &[(GuestPAddr, ByteLen)]) -> bool {
+        self.images
+            .by_key
+            .keys()
+            .any(|key| backings_overlap(&key.segments, segs))
     }
 
     fn mark_cpu_dirty_images(&mut self, paddr: GuestPAddr, len: usize) {
@@ -613,14 +623,19 @@ impl TraceReplaySession {
         count: u32,
     ) -> Result<(), E> {
         let vb_bytes = u64::from(count).saturating_mul(u64::from(QUAD_VERTEX_STRIDE_BYTES));
-        let (segments, vb_data) = {
+        let vb_len = ByteLen::new(vb_bytes);
+        let (segments, vb_segments) = {
             let space = self.gmmu(sp)?;
             let segments = resolve_mapped_backing(space, "draw_target", t.gpu_va, t.byte_len()?)?;
-            let vb_data =
-                self.ram
-                    .read_span(space, "vertex_buffer", vb_va, ByteLen::new(vb_bytes))?;
-            (segments, vb_data)
+            let vb_segments = resolve_mapped_backing(space, "vertex_buffer", vb_va, vb_len)?;
+            (segments, vb_segments)
         };
+        if self.backing_intersects_gpu_image(&vb_segments) {
+            return Err(E::UnsupportedRecord(
+                "vertex buffer aliases gpu-produced image backing without readback support",
+            ));
+        }
+        let vb_data = self.ram.read_backing_segments(&vb_segments, vb_len)?;
         let key = ImageBackingKey {
             segments,
             width: t.width,
@@ -2175,5 +2190,217 @@ mod tests {
                 "cpu write to cached image backing without upload support"
             ))
         );
+    }
+
+    #[test]
+    fn replay_rejects_self_overlapping_image_backing_and_preserves_valid_gmmu_aliases() {
+        let build_64x32 = |maps: &[(u64, u64)], present_va: u64| -> VrTraceDocument {
+            let mut w = VrTraceWriter::new(sample_meta(64, 32), VrTraceLimits::default()).unwrap();
+            let (s, c) = (sp(0), ch(0));
+            w.push_record(VrTraceRecord::AddressSpaceCreate {
+                space: s,
+                kind: AddressSpaceKind::Gmmu,
+                address_bits: 40,
+            })
+            .unwrap();
+            map_pages(&mut w, s, maps);
+            w.push_record(VrTraceRecord::ChannelCreate {
+                channel: c,
+                address_space: s,
+            })
+            .unwrap();
+            w.end_snapshot().unwrap();
+            let mut words = encode_set_target_words(GpuVAddr::new(0x20_0000), 64, 32).to_vec();
+            words.extend_from_slice(&encode_clear_color_words([0.2, 0.4, 0.6, 1.0]));
+            push_submit(&mut w, 1, words);
+            w.push_record(VrTraceRecord::Present {
+                frame_id: FrameId::new(1),
+                layers: vec![default_layer(s, GpuVAddr::new(present_va), 64, 32)],
+                fences: Vec::new(),
+            })
+            .unwrap();
+            w.push_record(VrTraceRecord::End).unwrap();
+            w.finish().unwrap()
+        };
+
+        // 1. Audit B4 repro: 64x32 RGBA8 (8 KiB = 2 pages) with both virtual pages -> 0x10000.
+        let self_overlap = build_64x32(&[(0x20_0000, 0x1_0000), (0x20_1000, 0x1_0000)], 0x20_0000);
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document(&self_overlap),
+            Err(PipelineError::ResourceError(
+                "self-overlapping physical image backing"
+            ))
+        );
+
+        // 2. Positive control: contiguous distinct pages (0x10000, 0x11000).
+        let contiguous = build_64x32(&[(0x20_0000, 0x1_0000), (0x20_1000, 0x1_1000)], 0x20_0000);
+        let out_contig = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document(&contiguous)
+            .unwrap();
+        assert_eq!(out_contig.frames.len(), 1);
+
+        // 3. Positive control: discontinuous descending physical pages + valid GMMU alias for Present.
+        let discont_alias = build_64x32(
+            &[
+                (0x20_0000, 0x1_5000),
+                (0x20_1000, 0x1_0000),
+                (0x40_0000, 0x1_5000),
+                (0x40_1000, 0x1_0000),
+            ],
+            0x40_0000,
+        );
+        let out_alias = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document(&discont_alias)
+            .unwrap();
+        assert_eq!(out_alias.frames.len(), 1);
+        let create_count = out_alias.frames[0]
+            .packets
+            .iter()
+            .filter(|p| matches!(p, RenderPacket::CreateImage { .. }))
+            .count();
+        assert_eq!(create_count, 1);
+    }
+
+    #[test]
+    fn replay_rejects_vertex_buffer_aliasing_gpu_produced_image() {
+        let expected_err = PipelineError::UnsupportedRecord(
+            "vertex buffer aliases gpu-produced image backing without readback support",
+        );
+
+        // 1. VB aliases target A while target A only has a pending clear (not yet flushed).
+        let mut w_pending =
+            VrTraceWriter::new(sample_meta(8, 8), VrTraceLimits::default()).unwrap();
+        let (s, c) = (sp(0), ch(0));
+        w_pending
+            .push_record(VrTraceRecord::AddressSpaceCreate {
+                space: s,
+                kind: AddressSpaceKind::Gmmu,
+                address_bits: 40,
+            })
+            .unwrap();
+        map_pages(
+            &mut w_pending,
+            s,
+            &[(0x20_0000, 0x1_0000), (0x50_0000, 0x1_0000)],
+        );
+        w_pending
+            .push_record(VrTraceRecord::ChannelCreate {
+                channel: c,
+                address_space: s,
+            })
+            .unwrap();
+        w_pending
+            .push_snapshot_memory(GuestPAddr::new(0x1_0000), &sample_quad_bytes(0.5))
+            .unwrap();
+        w_pending.end_snapshot().unwrap();
+        let mut words_pending = clear_target_words();
+        words_pending.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x50_0000), 3));
+        push_submit(&mut w_pending, 1, words_pending);
+        push_present(&mut w_pending, 1);
+        w_pending.push_record(VrTraceRecord::End).unwrap();
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document(&w_pending.finish().unwrap()),
+            Err(expected_err.clone())
+        );
+
+        // 2. Multi-page VB where page 1 is normal RAM and page 2 aliases flushed GPU image A.
+        let mut w_cross = VrTraceWriter::new(sample_meta(8, 8), VrTraceLimits::default()).unwrap();
+        w_cross
+            .push_record(VrTraceRecord::AddressSpaceCreate {
+                space: s,
+                kind: AddressSpaceKind::Gmmu,
+                address_bits: 40,
+            })
+            .unwrap();
+        map_pages(
+            &mut w_cross,
+            s,
+            &[
+                (0x10_0000, 0x1000),
+                (0x10_1000, 0x1_0000),
+                (0x20_0000, 0x1_0000),
+                (0x21_0000, 0x2_0000),
+            ],
+        );
+        w_cross
+            .push_record(VrTraceRecord::ChannelCreate {
+                channel: c,
+                address_space: s,
+            })
+            .unwrap();
+        w_cross.end_snapshot().unwrap();
+        push_submit(&mut w_cross, 1, clear_target_words());
+        push_present(&mut w_cross, 1);
+        let mut draw_b = encode_set_target_words(GpuVAddr::new(0x21_0000), 8, 8).to_vec();
+        draw_b.extend_from_slice(&encode_clear_color_words([0.5, 0.5, 0.5, 1.0]));
+        // 3 vertices = 72 bytes starting at 0x10_0FE8 crosses into 0x10_1000 (image A at 0x1_0000).
+        draw_b.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x10_0FE8), 3));
+        push_submit(&mut w_cross, 2, draw_b);
+        w_cross.push_record(VrTraceRecord::End).unwrap();
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document(&w_cross.finish().unwrap()),
+            Err(expected_err)
+        );
+    }
+
+    #[test]
+    fn replay_preserves_adjacent_and_aliased_non_image_vertex_buffers() {
+        let (s, c) = (sp(0), ch(0));
+        let mut w_ok = VrTraceWriter::new(sample_meta(8, 8), VrTraceLimits::default()).unwrap();
+        w_ok.push_record(VrTraceRecord::AddressSpaceCreate {
+            space: s,
+            kind: AddressSpaceKind::Gmmu,
+            address_bits: 40,
+        })
+        .unwrap();
+        map_pages(
+            &mut w_ok,
+            s,
+            &[
+                (0x10_0000, 0x1000),
+                (0x60_0000, 0x1000),
+                (0x20_0000, 0x1_0000),
+            ],
+        );
+        w_ok.push_record(VrTraceRecord::ChannelCreate {
+            channel: c,
+            address_space: s,
+        })
+        .unwrap();
+        let quad = sample_quad_bytes(0.75);
+        w_ok.push_snapshot_memory(GuestPAddr::new(0x1000), &quad)
+            .unwrap();
+        w_ok.push_snapshot_memory(GuestPAddr::new(0x1_0100), &quad)
+            .unwrap();
+        w_ok.end_snapshot().unwrap();
+        let mut ok_words = clear_target_words();
+        // Adjacent touching right after 8x8 image (`[0x1_0000, 0x1_0100)`) and aliased non-image VA.
+        ok_words.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x20_0100), 3));
+        ok_words.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x60_0000), 3));
+        push_submit(&mut w_ok, 1, ok_words);
+        push_present(&mut w_ok, 1);
+        w_ok.push_record(VrTraceRecord::End).unwrap();
+        let out = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document(&w_ok.finish().unwrap())
+            .unwrap();
+        assert_eq!(out.frames.len(), 1);
+        let uploads: Vec<&[u8]> = out.frames[0]
+            .packets
+            .iter()
+            .filter_map(|p| match p {
+                RenderPacket::UploadBuffer { data, .. } => Some(data.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(uploads, vec![quad.as_slice(), quad.as_slice()]);
     }
 }

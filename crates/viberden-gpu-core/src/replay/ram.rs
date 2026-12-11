@@ -139,33 +139,18 @@ impl GuestSparseRam {
         Ok(())
     }
 
-    /// Reads contiguous bytes across `AddressSpace::translate_span` segments (missing physical
-    /// pages read as zero; any `Unmapped` segment fails closed with [`E::UnmappedSpan`]).
-    pub(super) fn read_span(
+    /// Reads contiguous bytes from already-translated `(paddr, len)` backing segments (missing
+    /// physical pages read as zero).
+    pub(super) fn read_backing_segments(
         &self,
-        space: &GmmuAddressSpace,
-        ctx: &'static str,
-        va: GpuVAddr,
-        len: ByteLen,
+        segments: &[(GuestPAddr, ByteLen)],
+        total_len: ByteLen,
     ) -> Result<Vec<u8>, E> {
         use E::ResourceError as Res;
-        let mut runs = Vec::new();
-        let iter = space
-            .translate_span(va, len)
-            .map_err(|_| E::UnmappedSpan(ctx, va, len))?;
-        for seg in iter {
-            let SpanSegment::Mapped {
-                paddr, len: slen, ..
-            } = seg
-            else {
-                return Err(E::UnmappedSpan(ctx, va, len));
-            };
-            let seg_len = usize::try_from(slen.get()).map_err(|_| Res("seg size"))?;
-            runs.push((paddr, seg_len));
-        }
-        let total = usize::try_from(len.get()).map_err(|_| Res("span size"))?;
+        let total = usize::try_from(total_len.get()).map_err(|_| Res("span size"))?;
         let (mut out, mut dst_off) = (vec![0_u8; total], 0_usize);
-        for (paddr, seg_len) in runs {
+        for &(paddr, slen) in segments {
+            let seg_len = usize::try_from(slen.get()).map_err(|_| Res("seg size"))?;
             let dst_end = dst_off.saturating_add(seg_len);
             let mut dst_rem = out.get_mut(dst_off..dst_end).ok_or(Res("span bounds"))?;
             let mut cur = paddr;
@@ -188,6 +173,20 @@ impl GuestSparseRam {
             dst_off = dst_end;
         }
         Ok(out)
+    }
+
+    /// Reads contiguous bytes across `AddressSpace::translate_span` segments (missing physical
+    /// pages read as zero; any `Unmapped` segment fails closed with [`E::UnmappedSpan`]).
+    #[cfg(test)]
+    pub(super) fn read_span(
+        &self,
+        space: &GmmuAddressSpace,
+        ctx: &'static str,
+        va: GpuVAddr,
+        len: ByteLen,
+    ) -> Result<Vec<u8>, E> {
+        let segments = resolve_mapped_backing(space, ctx, va, len)?;
+        self.read_backing_segments(&segments, len)
     }
 
     /// Exports all allocated 4 KiB pages into a fresh `.vrtrace` snapshot.
@@ -248,14 +247,35 @@ pub(super) fn backings_overlap(a: &[(GuestPAddr, ByteLen)], b: &[(GuestPAddr, By
     })
 }
 
+/// Returns `true` iff any two non-empty physical segments within `segments` intersect.
+///
+/// Sorts a local copy of `(start, end)` intervals so the caller's virtual segment order is never
+/// mutated; touching boundaries (`prev_end == cur_start`) and empty segments do not overlap.
+pub(super) fn backing_has_internal_overlap(segments: &[(GuestPAddr, ByteLen)]) -> bool {
+    let mut intervals: Vec<(u64, u64)> = Vec::with_capacity(segments.len());
+    for &(pa, len) in segments {
+        let start = pa.get();
+        let Some(end) = start.checked_add(len.get()) else {
+            return true;
+        };
+        if start < end {
+            intervals.push((start, end));
+        }
+    }
+    intervals.sort_unstable();
+    intervals
+        .windows(2)
+        .any(|pair| matches!(pair, [(_, prev_end), (cur_start, _)] if *prev_end > *cur_start))
+}
+
 #[cfg(test)]
 mod tests {
     use viberden_memory_model::{DEFAULT_MAX_MAPPINGS, GmmuAddressSpace, MappingEpochClock};
     use viberden_types::{AddressSpaceHandle, ByteLen, GUEST_PAGE_SIZE, GpuVAddr, GuestPAddr};
 
     use super::{
-        GuestSparseRam, LAST_GUEST_PAGE, ReplayLimits, backings_overlap, push_coalesced,
-        resolve_mapped_backing,
+        GuestSparseRam, LAST_GUEST_PAGE, ReplayLimits, backing_has_internal_overlap,
+        backings_overlap, push_coalesced, resolve_mapped_backing,
     };
     use crate::pipeline::PipelineError;
 
@@ -616,5 +636,50 @@ mod tests {
             &[seg(u64::MAX - 16, 8)],
             &[seg(u64::MAX - 8, 8)]
         ));
+    }
+
+    #[test]
+    fn backing_has_internal_overlap_detects_repeats_partials_overflow_and_preserves_order() {
+        let seg = |pa: u64, len: u64| (GuestPAddr::new(pa), ByteLen::new(len));
+
+        // Empty and single segment never self-overlap.
+        assert!(!backing_has_internal_overlap(&[]));
+        assert!(!backing_has_internal_overlap(&[seg(0x10000, 0x1000)]));
+
+        // Adjacent touching and disjoint segments in ascending AND descending virtual order.
+        let desc_disjoint = [seg(0x12000, 0x1000), seg(0x10000, 0x1000)];
+        assert!(!backing_has_internal_overlap(&desc_disjoint));
+        // Input slice order is unchanged.
+        assert_eq!(desc_disjoint[0].0, GuestPAddr::new(0x12000));
+        assert!(!backing_has_internal_overlap(&[
+            seg(0x10000, 0x1000),
+            seg(0x11000, 0x1000),
+        ]));
+        assert!(!backing_has_internal_overlap(&[
+            seg(0x11000, 0x1000),
+            seg(0x10000, 0x1000),
+        ]));
+
+        // Empty segment embedded inside a non-empty range does not count as overlap.
+        assert!(!backing_has_internal_overlap(&[
+            seg(0x10000, 0x2000),
+            seg(0x10800, 0),
+        ]));
+
+        // Exact repeated page (B4 audit repro: two 4 KiB pages pointing to 0x10000).
+        assert!(backing_has_internal_overlap(&[
+            seg(0x10000, 0x1000),
+            seg(0x10000, 0x1000),
+        ]));
+
+        // Partial and non-adjacent unsorted overlap.
+        assert!(backing_has_internal_overlap(&[
+            seg(0x30000, 0x1000),
+            seg(0x10000, 0x1000),
+            seg(0x30800, 0x1000),
+        ]));
+
+        // Arithmetic overflow in start + len fails closed as overlap.
+        assert!(backing_has_internal_overlap(&[seg(u64::MAX, 1)]));
     }
 }

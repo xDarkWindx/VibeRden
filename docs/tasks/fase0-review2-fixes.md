@@ -13,17 +13,23 @@ commits separados por efeito. P1–P3 ficam para medição com traces representa
 para a Fase 1 continua sujeita à revisão dos resultados. Atualizar a partir da ponta de
 `origin/dev` por fast-forward quando possível, preservando alterações locais.
 
-**Cuidados com buffers e texturas.** Aplicar [§7.4](../architecture.md#74-buffers-texturas-e-views-sobre-os-mesmos-bytes)
-em B1/C8, B4/I3 e C1. Nesta fase testar a recusa de alias não suportado antes de alterar
-estado, inclusive entre duas VAs distintas com uma única página física comum. Em C1,
-a reutilização de upload não autoriza omitir o bind em um novo command buffer. Testar a
-mesma VA remapeada e a mesma VA com bytes alterados entre draws. A integração das views,
-residência e testes de §13.1 acompanha os consumidores reais. Manter a compilação assíncrona
-desligada até alinhar a política de `graphics` ao contrato sem descarte de §8.6.1.
+**Recorte para a revisão de caches** ([§7.4](../architecture.md#74-buffers-texturas-e-views-sobre-os-mesmos-bytes)
+e [§13.1](../architecture.md#131-aceite-de-caches-e-custo-do-quadro)).
+
+- **Agora.** B1/C8 preservam os bytes de cada produtor. B4/I3 recusam aliases sem suporte
+  antes de alterar o estado, inclusive duas VAs com apenas uma página física comum. Em C1
+  revisar a sequência efetiva de pacotes e o conteúdo lido por cada draw.
+- **Com o primeiro consumidor.** Testar views, bancos, descritores e aposentadoria na
+  implementação direta. Manter a compilação assíncrona desligada até alinhar a política
+  de `graphics` a §8.6.1. Não adicionar pool, espelho ou novas threads para fechar C1.
+- **Com trace real.** Comparar custos de validação, cópia e espera separadamente. Registrar
+  a primeira divergência entre referência e candidato. Só decidir D5 se a entrada reproduzir
+  a ordem dos acessos. Os logs antigos com `svcBreak` servem para escolher casos de teste.
 
 ### 1. B1 e C8 — decidir por extensão, concluir por ticket (§7.2–7.3)
 
-- Manter `source_work_seq` como teto da captura. Na emissão, o ledger gera fatias contendo
+- O corte da captura inclui o ordinal quando houver mais de uma operação no submit.
+  Manter a posição completa de §7.3 na extensão e no token. O ledger gera fatias contendo
   intervalo físico, deslocamento no staging e referência ao `ProducerArmToken` correspondente.
   O token já contém página, dono, geração, trabalho e fence. Permitir várias gerações na
   mesma página e várias fatias por token. Indexar por página e geração dentro do dono.
@@ -34,8 +40,8 @@ desligada até alinhar a política de `graphics` ao contrato sem descarte de §8
   Intersectar cada fatia com as extensões ainda vivas da mesma identidade. Uma geração
   substituída conta como inativa. Comparar produtores e pousos mais novos com o trabalho
   da extensão, subtrair escritas CPU posteriores e preservar os offsets originais.
-  Acrescentar `work_seq` a `LandingCopy` e gravá-lo em `landed_work_seq`. Só juntar cópias
-  com mesma origem e sequência, contíguas no destino e no staging.
+  Transportar a posição da extensão em `LandingCopy` e gravá-la em `landed_work_seq`.
+  Só juntar cópias com mesma origem e posição, contíguas no destino e no staging.
 - Preparar o desarme por token sobre as fatias capturadas ainda correspondentes, inclusive
   bytes superados por escritor mais novo. Desarmar só após cópia bem-sucedida. Pré-validar
   todos os limites e a transição antes da cópia. Em erro, preservar a possibilidade de
@@ -44,7 +50,9 @@ desligada até alinhar a política de `graphics` ao contrato sem descarte de §8
 - C8 restante em separado. Revalidar o mapeamento em `watch_write_span` antes de alterar
   o ledger. Recusar remoção de dono com bytes vivos no caminho exato. Se houver descarte
   autorizado em recuperação, registrar motivo, dono e bytes descartados.
-- **Aceite.** B1 nas duas ordens e com sobreposição parcial. Duas gerações disjuntas da
+- **Aceite.** B1 nas duas ordens de pouso e com sobreposição parcial. Repetir com
+  buffer A em `(7,1)` e imagem B em `(7,2)`, mesmo corte e mesma fence. B vence apenas
+  na interseção. Recusar empate ambíguo sem mutação e testar corte entre A e B. Duas gerações disjuntas da
   mesma página, rearme entre emissão e pouso, CPU no meio da fatia, staging curto seguido
   de retry e segunda leitura sem repetição da mesma trap. Testar remapeamento e remoção.
 
@@ -119,6 +127,16 @@ Registrar separadamente o que foi negociado em teste puro e executado em driver 
   Preservar a ordem e nunca mover upload sobre escrita observável. Testar dois draws com
   dados iguais, alteração entre draws, mudança de alvo e realimentação. Conferir sequência
   de pacotes, contadores e pixels. Nenhum upload dentro do pass.
+  Para o quad sintético, conferir a identidade do buffer de destino, offset, tamanho,
+  segmentos físicos validados e bytes exatos do último upload ainda vigente. A chave
+  de alocação `(espaço, VA, capacidade)` sozinha não autoriza reuso. Começar com o
+  último upload no lote, sem guardar outra cópia dos bytes do pacote. Perder a prova
+  força novo upload após validar a leitura. Descartar a prova no aborto e ao fim do lote.
+  - Dois draws idênticos e compatíveis devem produzir um upload, um pass e dois draws.
+    Em novo command buffer, verificar os binds do primeiro draw.
+  - Entre submits do guest no mesmo quadro, alterar bytes na mesma VA e repetir com
+    remapeamento para outra página. Exigir nova preparação e verificar os pixels de ambos
+    os draws em regiões distintas. Testar também upload menor seguido de leitura maior.
 - **C7.** O replay puro emite intenção de present. Mover a posse dos slots para a execução,
   onde há fences reais. Em `exact`, começar com um slot por política síncrona. Reservar
   antes do submit, obter o número livre após reserva e vincular slot, geração, quadro e

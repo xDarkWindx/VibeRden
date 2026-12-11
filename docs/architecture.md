@@ -568,16 +568,13 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
     catch-ups/s e `+5,5 FPS` no `1% low`), com suporte a múltiplas faixas por dono
     (`watch_write_ranges`) sem perda em redimensionamentos;
   - `gpu_producer` (separado por `BufferProducer`, `ImageProducer`, `QueryProducer`) — **fonte
-    única de verdade para armar/desarmar read-traps** (evita read-traps órfãos ou desarmados por
-    engano em `Vibeden 939d342d`, `48125fe2`, `b067a10c`). O dado é uma **extensão de produtor por
-    dono**, não uma contagem por página: `ProducerExtent { owner: Handle<Domain>, faixa de bytes em
-    GuestPAddr, work_seq: WorkSeq, fence: GpuFenceSeq, arm_gen }`. O estado `Producer` da página é
-    **derivado** ("alguma extensão viva cruza a página"), nunca guardado à parte. Uma nova escrita
-    da GPU do mesmo dono sobre a mesma faixa substitui a extensão (geração e `WorkSeq` novos);
-    de donos diferentes, coexistem;
+    única de verdade para armar/desarmar read-traps**. Cada extensão registra dono, intervalo
+    físico, posição da escrita (§7.3), fence e geração de arme. A página permanece produtora
+    enquanto alguma extensão viva a cruzar. Uma escrita posterior do mesmo dono substitui
+    só a interseção. Extensões de donos diferentes coexistem.
   - `page_landings`: fences de pouso em voo indexados por `(página, dono)`, permitindo esperar
     apenas os donos ativos no pouso (`effective_wait_fence_seq`) e limpar por dono/fence;
-  - `landed_work_seq`: por faixa de bytes, o maior `WorkSeq` **de extensão** cujos bytes já
+  - `landed_work_seq`: por faixa de bytes, a posição mais recente das escritas que já
     pousaram na RAM do guest — é o que impede um pouso velho de sobrescrever um novo (§7.3, regra 1);
   - `live_resources`: contagem/presença de recursos vivos por domínio (`register_live_resource` /
     `unregister_live_resource` e `set_read_trap_mode` devolvem `ProtectionBatch` para que
@@ -612,7 +609,7 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
      para a RAM do guest **antes** de comitar a transição no `PageLedger` (`complete_readback_landing` /
      `complete_readback_landing_with`), preservando produtor armado e retry em caso de falha de
      staging; em seguida desarma apenas sub-faixas **do dono do readback** com
-     `WorkSeq ≤ source_work_seq`, geração igual à do arme e `completed_fence_seq` explícita
+     posição até o corte da captura (§7.3), geração igual à do arme e `completed_fence_seq` explícita
      (`disarm_gpu_producer_ranges` / `disarm_gpu_producer`), limpando `Landing` concluído em
      qualquer sub-faixa e preservando `Producer` na página sempre que sub-faixas ou outro dono
      sobreviverem (`page_would_keep_producer_after_landing`; evidência: `cef42c45`, `48125fe2`,
@@ -660,31 +657,30 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
 - Antes de cada operação GPU que lê faixas de memória, o estágio `Back` drena o `CpuWriteLog`
   pendente de todos os escritores (`CpuCore` + `HleService`), atualiza `ContentEpoch` das faixas
   tocadas e reenvia os bytes do guest aos caches afetados (separando eventos de buffer e textura).
-- Quando a GPU escreve numa faixa (render target, storage buffer/image, query, DMA), a faixa é
-  marcada como `Producer` com `WorkSeq` e `GpuFenceSeq`.
-- **API de leitura de volta por fatia:** a interface de readback aceita `&[ReadbackRange]` para
-  evitar quebra de API depois (o agrupamento/otimização de snapshots de listas escritas pela GPU
-  fica como candidato pós-trace em §8.2.2).
-- **Invariante de pouso seguro (mata corridas `SB2-B2` e `D1-B1` pela raiz):** todo readback
-  carrega o par `(source_work_seq: WorkSeq, guest_content_epoch: ContentEpoch)` capturado na
-  emissão:
-  1. **Por byte, não por página:** cada sub-faixa pousa com o `WorkSeq` **da extensão do dono que
-     produziu aqueles bytes**, nunca com um valor único do ticket (um ticket cobre extensões de
-     `WorkSeq` diferentes e o chamador não decide a ordem). Os bytes pousam somente se nenhuma
-     extensão viva sobre **aqueles bytes** tem `WorkSeq` maior que o da extensão e se o
-     `landed_work_seq` daqueles bytes também não é maior; ao pousar, `landed_work_seq` grava o
-     `WorkSeq` da extensão (nova escrita GPU venceu a cópia em voo, ainda no ar ou já pousada;
-     evidência: `Vibeden 384a544d`, `07291c61`; contraexemplo: buffer A em `ws5` e imagem B
-     aliasada em `ws7`, ambos com `source=7` — A pousa por cima de B). Escrita
-     nova da GPU em outra parte da mesma página não descarta estes bytes; pouso fora de ordem é
-     correto por construção, sem a API supor ordem de fence. Bytes pulados contam por motivo
-     (`newer_gpu_write`, `newer_landing`, `inactive_owner`, `cpu_write`).
+- **Ordem de escrita.** `WorkSeq` identifica uma submissão no trace v1. O Front pode emitir
+  várias operações com esse valor. Na sequência ordenada do replay, distinguir as escritas
+  pela posição `(WorkSeq, ordinal da operação)`, em ordem lexicográfica. Numerar uma vez
+  antes de otimizar, independentemente da fragmentação do stream, da gravação Vulkan e de
+  retries. A posição é interna e não muda o formato do trace. A fence prova conclusão, a
+  geração identifica o arme. Nenhuma delas desempata escritas. Entre canais, respeitar
+  dependências do guest. Se duas escritas aos mesmos bytes não tiverem ordem representável
+  por essa posição, recusar o caso antes de modificar o ledger ou emitir a operação.
+- **Readback por fatias.** O ticket registra o corte da captura e o `ContentEpoch` observado.
+  Aceitar várias faixas. Se a captura ocorrer no meio de um submit, incluir o ordinal no
+  corte. A extensão, o token, a cópia planejada e o histórico de pouso conservam a posição
+  da escrita original. Para decidir se os bytes podem chegar à RAM, aplicar estas regras.
+  1. Comparar a posição de cada extensão com as escritas vivas e já pousadas **nos mesmos
+     bytes**. Excluir os trechos com escrita posterior e gravar a posição da extensão apenas
+     onde houve cópia. O corte é um limite superior. Usá-lo como versão permite que A em
+     `(5,1)` sobrescreva B em `(7,1)` se ambos foram capturados no fim de 7. O mesmo erro
+     ocorre com A em `(7,1)` e B em `(7,2)` se a comparação descartar o ordinal.
+     Preservar trechos disjuntos e contar exclusões por motivo (escrita GPU mais nova,
+     pouso mais novo, dono inativo ou escrita CPU). Ver Vibeden `384a544d` e `07291c61`.
   2. Ao pousar, aplica os bytes **somente** nas sub-faixas que não receberam escrita CPU desde
      `guest_content_epoch` (evidência: `Vibeden f9d2d0c9`, `a44d2ad0`, `a86c1f8c`).
-  3. Ticket e tokens são conferidos juntos (`validate_ticket_tokens` em `O(R log R + T)` e iteração
-     apenas sobre páginas validadas em `plan_safe_landing`): token de página fora das faixas do
-     ticket, faixa sem token ou domínio trocado é erro tipado antes de qualquer mutação — nunca
-     `continue`.
+  3. Validar juntos ticket, faixas e tokens antes de alterar estado. Exigir cobertura
+     inequívoca de cada byte solicitado pelo dono e geração capturados. Rejeitar lacunas,
+     sobreposições nas faixas pedidas, domínio incorreto e tokens estranhos ou duplicados.
   4. Pouso sobe `ContentEpoch` pelo ponto único de escrita, mas o consumidor (`decide_buffer_action`)
      nunca reutiliza nem pula upload quando há produtor estrangeiro sobreposto
      (`ForeignProducerOverlap::Overlapping`) ou cópia `Cache` ainda sem época enviada
@@ -753,16 +749,73 @@ que ela cobre. Nunca arredondar a propriedade dos bytes para o tamanho da transf
 Se o caminho de volta perder informação, conservar o original necessário ou recusar antes
 da primeira escrita. A otimização por camada depende de prova de independência física.
 
-**Residência e descarte.** Contabilizar separadamente tamanho lógico do guest, alocações
-reais do host, staging e bytes aguardando aposentadoria. Contar alocação compartilhada
-uma vez e separar cópias escaladas e transcodificadas. Reutilizar o valor registrado na
-alocação ao liberar, inclusive se o conjunto de mips residentes mudou. Detectar débito
-duplicado e subtração inválida. Em pressão, preferir cópias reconstruíveis. Preservar
-produtores vivos até devolução segura. Remover do índice impede novas consultas, mas o
-storage, as views e os descritores já referenciados permanecem vivos até o último uso
-concluir, inclusive em comandos gravados ainda sem fence. Só então liberar ou reciclar.
-Sem candidato seguro, aguardar a condição identificada ou reportar falta de memória.
-Evidências no Vibeden em `834736d` (tamanho residente e camadas) e `7c93c0e` (remap).
+#### 7.4.1 O que um acerto de cache permite economizar
+
+O Back resolve os recursos necessários ao próximo comando. O Recorder decide o que ainda
+precisa gravar no command buffer atual. Cada linha define uma decisão de reuso. A primeira
+implementação pode tomá-las diretamente, sem criar um cache separado para cada uma.
+
+| Resultado reaproveitado | O que precisa continuar igual | Trabalho que continua obrigatório |
+| --- | --- | --- |
+| Cópia em buffer ou imagem | Intervalos, representação e conteúdo válidos conforme §7.4 | Resolver produtores, acessos sobrepostos e visibilidade do uso atual |
+| View ou sampler | Objeto vivo e interpretação da faixa ou parâmetros de amostragem | Atualizar texels alterados mesmo com a mesma view |
+| Banco resolvido de texturas | Mesmo contexto de interpretação, entradas lidas e associações válidas a recursos e views | Preparar os recursos alcançáveis, incluindo aliases e escritas pendentes |
+| Descritores Vulkan | Layout compatível, mesmos tipos, posições, recursos, gerações, offsets, faixas, samplers e layouts de imagem declarados | Garantir vida do conjunto e aplicar os offsets dinâmicos e binds exigidos pelo comando |
+
+Um banco é o conjunto de referências de imagem e sampler resolvidas a partir das tabelas
+do guest. Dois materiais podem usar o mesmo banco em ordens diferentes. Resolver cada
+referência distinta uma vez é suficiente, mas a sequência de índices, duplicatas e entradas
+nulas tipadas faz parte do resultado entregue ao shader. No FE, o Vibeden relatou um banco
+de cerca de 1.250 texturas repetido em 84% dos draws (`100adbf5`). Em outra medição, o reuso
+do banco chegou a 95–98% e o dos descritores a 45–60% (`ed9d6f66`). Medir os dois separadamente.
+
+**Primeira implementação.** Resolver diretamente em `exact` no primeiro consumidor real.
+Se o custo justificar, experimentar guardar só a última resolução por ponto de uso vivo,
+com limite de memória e queda para a resolução direta. Gráficos e compute usam o mesmo
+decodificador. A validação segue a ordem abaixo.
+
+1. Drenar os registros de escrita na ordem de consumo (§7.3). Conferir canal, espaço com geração,
+   tabelas ativas, bases, limites, mapeamentos e os valores que selecionam as entradas.
+   Incluir dados indiretos. Se a GPU ainda os produz, seguir §8.1. Nunca decidir com a
+   cópia antiga da RAM.
+2. Conferir as palavras de descritor usadas e as gerações dos objetos resultantes. Um
+   resumo por página só elimina a releitura se cobrir todos os escritores e a janela de
+   observação. Em `Quiet`, rearmar antes de reler. Aplicar a regra de `Volatile` em §7.2.
+   Na falta de prova, ler a entrada coerente e comparar seu valor ou resolver novamente.
+   Se a indexação for dinâmica, cobrir todo o domínio alcançável. Validar os limites
+   antes de dimensionar o trabalho. Nenhuma varredura global dos caches por draw.
+3. Preparar os acessos atuais (§7.4), inclusive de um render target que mudou sem alteração
+   na tabela. Se uma espera, remap ou recriação de view invalidar uma dependência durante a
+   preparação, refazer a decisão afetada antes da emissão. Preservar referências antigas
+   usadas por comandos gravados. Escrever uma nova versão do descritor se a anterior estiver
+   em uso. O Recorder começa cada command buffer sem binds herdados (§8.2.1).
+
+**Exemplo.** A CPU altera um texel, o sampler e a view continuam válidos. Atualizar o
+conteúdo e garantir visibilidade pode bastar. Se o material troca dois índices, os texels
+continuam válidos, mas a ordem entregue ao shader muda. Um novo command buffer exige
+restabelecer o estado mesmo quando ambos os resultados ainda valem.
+
+#### 7.4.2 Residência e descarte
+
+- **Contabilizar uma vez.** Separar tamanho lógico do guest e custo alocado no host.
+  Registrar o débito na alocação e estorná-lo na liberação física. Views compartilhadas
+  não duplicam o custo. Distinguir staging, imagens escaladas e transcodificadas.
+  Bytes aguardando aposentadoria ainda integram o total. Detectar débito duplicado e
+  subtração inválida, inclusive quando o conjunto de mips residentes mudou (`834736d`).
+- **Escolher sob pressão.** Usar o orçamento disponível do heap quando confiável e um
+  limite configurável registrado quando indisponível. Contar uso por acerto de banco
+  também. Começar pela cópia reconstruível menos recentemente usada entre as elegíveis.
+  Em pressão, recuperar até obter espaço para o pedido e a margem definida pela política.
+  Sem candidato seguro, esperar a condição identificada ou informar falta de memória.
+  Ajustar margem e custo de reconstrução só com evidência de descarte seguido de recriação.
+- **Aposentar com segurança.** Remover do índice impede novas consultas. Um produtor
+  conserva seus bytes até devolução ou substituição comprovada por faixa (§7.3). O Back
+  retém recursos, views e descritores antes de publicar o pacote. Essa retenção acompanha
+  o pacote até o Recorder e a gravação até o submit. Cancelamento ou aborto solta somente
+  as referências daquele trabalho. Submit transfere a retenção para a fence do último
+  uso em cada fila relevante. Reciclar somente após todas as retenções terminarem, com geração nova e
+  conteúdo indefinido. Aplicar também a subalocações e fatias de staging. A idade em
+  quadros serve para seleção de candidatos, nunca como prova de conclusão.
 
 ---
 
@@ -1005,32 +1058,29 @@ escrita pela GPU 99). As duas contas não fecham; fica a faixa.
    (`readback_eager`, §7.3). A recusa de carregar conta por motivo.
 
 **Candidatos a decidir no primeiro trace pesado** (cada um nasce com chave, `verify` e contador):
-- **Lastro de buffer na GPU — decisão D5 (`docs/status.md`).** No `Vibeden`, `buffers` +
-  `stage buffers` são o maior item atribuído do `back`: 21,3 / 25,2 / 31,9% do tempo de parede
-  (≈ 3,8 / 4,7 / 6,7 ms por quadro), porque cada binding de uniform é uma decisão de cópia (até
-  1 milhão/s no FE; 81–111 MiB/s copiados). Três formas atrás do mesmo `RenderPacket`
-  (`Handle<Buffer>` + offset):
-  - **(a) cópia por binding** — o `exact`; custo proporcional a bindings e bytes.
-  - **(b) import sem cópia** do mapeamento do guest (`VK_EXT_external_memory_host`, presente nos
-    dois hosts de referência com alinhamento de 4.096 — `Vibeden/docs/reference/host-*/`): binding
-    O(1), mas em GPU discreta a leitura cruza o PCIe (o `Longshot` cita ~110 ms de GPU por quadro
-    noutro jogo, `Longshot/gpu/vk/vk_memory.cpp:5020-5028`).
-  - **(c) espelho versionado por página** — um buffer do host por mapeamento; página com geração
-    de escrita nova sobe uma vez no primeiro uso de cada submissão do guest; binding O(1); escrita
-    da GPU volta pelo pouso de §7.3. É o que o `Longshot` faz em GPU discreta
-    (`Longshot/gpu/vk/vk_memory.cpp:1-8, 5020-5028`).
-
-  Recomendação: (c). *Hipótese:* a fronteira de coerência do espelho pode ser a submissão do guest
-  (no console a GPU lê na execução, depois dela); o `verify` contra (a) conta à parte a escrita da
-  CPU que chega durante o consumo da mesma submissão. Experimento: mesmo trace nas três formas,
-  µs por draw do `Back` e bytes por quadro.
+- **Lastro de buffer na GPU (D5).** No Vibeden, buffers e staging ocuparam cerca de
+  3,8–6,7 ms/quadro do Back. No FE houve até um milhão de bindings de uniform por segundo
+  para 81–111 MiB/s copiados. Medir separadamente custo de decidir, transferir e esperar.
+  O pacote já carrega handle e offset. Manter essa fronteira nas alternativas.
+  - **Referência.** Copiar no consumo os bytes necessários, com faixa imutável para
+    cada versão ainda em uso. Em C1, dois draws sintéticos com dados comprovadamente
+    idênticos podem usar o mesmo upload. O teste de referência força a cópia.
+  - **Primeiro experimento se a cópia limitar.** Espelhar páginas, atualizando só intervalos
+    alterados conforme §7.4. Conferir a versão em cada consumo. Duas leituras no mesmo
+    `GpuSubmit` podem ter uma escrita entre elas. Enquanto A estiver retida, usar outra
+    faixa ou concluir o uso de A. Se ainda não houver fence, submeter antes de esperar.
+    O teste é A → escrita → B, com o primeiro draw ainda lendo A e o segundo lendo B.
+    Medir também o pico de versões retidas.
+  - **Importação direta opcional.** Só avaliar `VK_EXT_external_memory_host` se houver
+    ganho plausível depois de medir tráfego e tempo de GPU. Exigir alinhamento, vida e
+    estabilidade dos bytes até a última leitura. Sem essa prova, usar a referência.
 - **Relatórios de contador em O(1):** o Ocarina emite 129 mil por segundo. Um destino por arranjo
   contíguo e uma cópia por fence (soma-se a `949b82ff`, §8.2.2).
-- **Pool de imagens por chave:** o Ocarina cria 83 e destrói 58 imagens por segundo em regime —
-  alvos transitórios em offsets que andam a cada quadro. No `Longshot` um pool curto destruiu
-  ~22.000 imagens em 100 s, ~20% da thread de render (`Longshot/gpu/vk/target_pool.h:1-6`). Imagem
-  descartada por troca de alvo volta a um pool por `(formato, extensão, amostras, uso)` com
-  geração nova e retenção de 2–3 quadros; `images_created/s` em regime é contador de saúde.
+- **Reciclagem de imagens.** O Vibeden registrou 83 criações e 58 destruições/s no
+  Ocarina. Distinguir alvos transitórios de cópias expulsas e reconstruídas (§13.1).
+  Testar um pool limitado só se a alocação for cara. Exigir compatibilidade de criação
+  e memória, incluindo formato, dimensões, mips, camadas, amostras, tiling, uso e flags.
+  Aplicar §7.4.2 e contar o pool no orçamento. Sob pressão, liberar o estoque ocioso.
 - **Unidade de passagem entre estágios:** 167–377 mil pacotes por segundo, com o anel de 256
   chegando a 229–255. Bloco de arena por lote em vez de pacote por draw.
 - **Espera na compilação do JIT:** a trava de compilação soma 10,2 s (Ocarina) e 3,2 s (Bananza)
@@ -1180,6 +1230,11 @@ formato v1.
      - `Present(frame_id, layers, fences)` (cada layer com lastro físico ou GPU VA, layout linear
        ou Tegra Block Linear, formato, `crop` e `transform`);
      - `End`.
+- **Limite do replay.** Na v1, um `GpuSubmit` pode conter vários draws. Um trace que
+  não representa uma escrita da CPU entre dois desses consumos não serve para validar
+  D5 nessa situação. Se a captura observar tal dependência, recusar a captura inexata
+  com motivo. Não deslocar a escrita para o começo da submissão. Cobrir a ordem no teste
+  do consumidor real até existir representação fiel no trace.
 - **Validação obrigatória de integridade (Round-Trip):**
   `viberden-cli replay A.vrtrace --record B.vrtrace --record-from K` deve produzir hashes de frame
   idênticos em `A` e `B` a partir do present `K`, validando a partir de arquivo temporário antes de
@@ -1388,7 +1443,7 @@ contra traces reais. Antes do trace, fixe só o barato e difícil de retroajusta
 | Os 10 fatos separados, unidades tipadas, chaves sem padding, `Handle<Domain>` com geração, decisão no pacote e dirty por consumidor (§2, §4) | Bitmap resumo de 2 níveis, `RangeSet` plano, `SmallVec`, bit-mixing 256 B, arenas lineares customizadas e `#[repr(align(64))]` seletivo (§8.2.2) |
 | Pipeline `Front → Back → Recorder` por valor: `GpuOp` com `reads`/`bound`/`actually_written`/`guest_memory_writes`, operando tardio no `RenderPacket`, invariância de fragmentação do `Front`, `Recorder` dono único do `VkCommandBuffer`, realimentação de cor e depth nos dois sentidos (§8.1) | Flush no meio do stream, readbacks em lote avançados, compactação de queries com 1 barreira/pacote e leitura de query sem `WAIT_BIT` (§8.2.2) |
 | CPU fora de mutex de cache + máquina de estados de proteção por página, dois mapeamentos da RAM, ponto único de leitura/escrita fora do fastmem, `WriterId` (`CpuCore` ≠ `HleService`), buffer ≠ imagem e read-trap com fonte única + `verify` (§7.2) | Granularidade sub-página de dirty tracking (4 B / 64 B), espelhos lock-free, `trap-early` e política para páginas reescritas todo quadro |
-| `translate_span` consumindo os mesmos segmentos validados (`MappingEpoch`) + pouso seguro de readback por `(WorkSeq, ContentEpoch)` (§7.1, §7.3) | Mitigações de descarte de imagens contidas / superseded targets e otimizações de root tables/uniformes |
+| `translate_span` consumindo os mesmos segmentos validados (`MappingEpoch`) + pouso seguro por posição da escrita e `ContentEpoch` (§7.1, §7.3) | Mitigações de descarte de imagens contidas / superseded targets e otimizações de root tables/uniformes |
 | Regras de ordem entre threads (§5.3) | JIT de macros GPU / detecção de command lists indiretos escritos pela GPU |
 | Baseline Vulkan 1.3 (`dynamic_rendering`, `extended_dynamic_state`, `timeline_semaphore`), zero variante de pipeline fora do cache, `QueryCache` (16 B + sem occlusion em clear adiado), decodificador TIC/TSC único, Validation Layers, tabela de quirks como dados e porta de dois fabricantes NVIDIA + AMD (§8.2.1) | `VK_EXT_graphics_pipeline_library` (GPL), `AsyncVkFreeQueue`, deduplicação de `vkCmdSetVertexInputEXT`, `CNTPCT` `u128`, cache de pipelines app vs driver e lista concreta de quirks |
 | Tabela única de políticas (`enum` derivado, `exact` + contrato de cobertura do `verify` + prazo de experimento cobrado por teste + padrão relaxado só com A/B), `build.rs` (`-dirty` a cada build + `rerun-if-changed`), saúde do guest (`svc_breaks`/OOM + layout derivado da plataforma do título), `LogBudget` sem linha periódica e telemetria sem interferência (§10, §13) | Políticas relaxadas de query/semaphore/acquire (derivadas do `exact`) |
@@ -1431,12 +1486,20 @@ regra de conduta de agente pertence a `AGENTS.md`. *Grau: os hashes foram confer
 ### 13.1 Aceite de caches e custo do quadro
 
 Em `verify`, comparar a decisão otimizada com a derivação completa sobre a mesma entrada
-antes do efeito. Conferir resultado observável e dependências, permitindo planos equivalentes
-com quantidades distintas de cópias. Executar o efeito uma vez. Na primeira divergência,
+antes do efeito. A referência ignora o resultado guardado. Comparar a seleção ordenada
+de recursos, os intervalos e os conteúdos necessários, incluindo a origem dos bytes.
+Aceitar quantidades distintas de cópias quando equivalentes. Executar o efeito uma vez.
+Conferir bytes produzidos e pixels em replay separado (§9.1). Na primeira divergência,
 preservar a evidência, invalidar o benchmark e usar a referência se ainda for seguro.
 
-Casos mínimos no componente real, conforme cada consumidor entrar em uso:
+Casos mínimos no componente real, conforme cada consumidor entrar em uso.
 
+- Banco A → B → A sobre as mesmas imagens com índices permutados, entrada repetida e nula.
+  Alterar uma entrada sem mudar a base da tabela. Repetir com render target reescrito sem
+  mudar os descritores e com view recriada sem mudar os texels. Verificar ordem, pixels e
+  motivos de invalidação. Contar resoluções e uploads para detectar trabalho repetido.
+- Buffer lido duas vezes com alteração intermediária (§8.5, D5). Incluir escrita parcial
+  por outra VA, com versão antiga em voo e bytes sentinela fora da região escrita.
 - Buffer → textura e imagem → buffer com overlap parcial, aliases virtuais e duas views
   de formatos distintos. Comparar bytes e pixels com um modelo independente em RAM.
 - Escrita CPU no meio de um bloco produzido pela GPU, com sentinelas nos dois lados.
@@ -1444,11 +1507,20 @@ Casos mínimos no componente real, conforme cada consumidor entrar em uso:
 - Handles distintos sobre bytes comuns e camadas disjuntas da mesma imagem. Verificar tanto
   o conflito detectado quanto a ausência de cópia desnecessária no caminho granular.
 - Evicção com produtor vivo, descritor em uso, cancelamento antes do submit e reciclagem
-  após fence. Conferir saldo de memória ao fim da sessão e rejeição da geração antiga.
+  após fence. Forçar pressão entre publicação e gravação. Conferir retenção antes da
+  fence, saldo de memória ao fim da sessão e rejeição da geração antiga.
 - Atlas gravado uma vez com pipeline atrasado e lido vários quadros depois. Conferir a
   primeira utilização e a reutilização após aquecimento, inclusive sob pressão de VRAM.
 
-Para avaliar desempenho, separar compilação fria e execução aquecida. Correlacionar esperas
+**Medição.** No nível de diagnóstico de §10.2, agregar no dono, sem formatar por draw.
+Por janela, separar validação gráfica por draw e compute por dispatch. Sem operações
+da classe, registrar “sem amostra”. Contar entradas examinadas, bytes comparados e
+acertos/tentativas de banco e de descritor separadamente.
+Por motivo de descarte, contar bytes liberados e reconstruídos para o mesmo lastro e
+representação na janela. Medir o custo de reconstrução antes de sofisticar a seleção.
+Se um acerto exigir quase todo o trabalho da resolução direta, manter o caminho simples.
+
+Separar compilação fria e execução aquecida. Correlacionar esperas
 com o trabalho que as satisfez até o present. Medir o caminho crítico sem somar tempos
 sobrepostos entre threads nem subtrair relógios de CPU e GPU sem calibração. Sem evidência
 suficiente, declarar o trecho desconhecido. Registrar por cena bytes reenviados, lidos de

@@ -469,20 +469,23 @@ pub fn apply_landing_to_buffer(
     Ok(ByteLen::new(copied_total))
 }
 
-/// Plans, validates, copies `staging -> guest_ram`, and commits readback metadata updates against
-/// `ledger` atomically.
+/// Plans, validates, runs `apply_plan(&plan)` to copy bytes into guest memory, and commits
+/// readback metadata updates against `ledger` atomically.
 ///
-/// Pre-validates ticket tokens, `ContentEpoch` headroom, and every staging/RAM slice bound before
-/// modifying `guest_ram` or `ledger`. If copying fails (e.g., truncated staging or short guest
-/// RAM), both `guest_ram` and `ledger` remain untouched so the caller can retry safely.
-pub fn complete_readback_landing(
+/// Accepting a closure avoids requiring a global contiguous `&mut [u8]` slice (which would cause
+/// aliasing UB in multi-threaded `viberden-host-mem` or block sparse RAM containers such as
+/// `GuestSparseRam`). If `apply_plan` returns `Err`, `ledger` remains untouched so callers can
+/// retry safely.
+pub fn complete_readback_landing_with<F>(
     ticket: &ReadbackTicket,
     cpu_writes: &[CpuSubrangeWrite],
-    staging: &[u8],
-    guest_ram: &mut [u8],
     ledger: &mut PageLedger,
     frame_id: Option<FrameId>,
-) -> Result<ReadbackLandingResult, ReadbackError> {
+    apply_plan: F,
+) -> Result<ReadbackLandingResult, ReadbackError>
+where
+    F: FnOnce(&LandingPlan) -> Result<(), ReadbackError>,
+{
     let plan = plan_safe_landing(ticket, cpu_writes, ledger)?;
 
     let copy_writes = u64::try_from(plan.copies.len())
@@ -496,9 +499,9 @@ pub fn complete_readback_landing(
         return Err(ReadbackError::Ledger(PageLedgerError::EpochExhausted));
     }
 
-    // Validate every slice bound and perform the copy BEFORE mutating the ledger so any copy
-    // failure leaves producer state armed for a clean retry.
-    let _ = apply_landing_to_buffer(&plan, staging, guest_ram)?;
+    // Validate and perform the host -> guest copy BEFORE mutating the ledger so any copy failure
+    // leaves producer/landing state intact for a clean retry.
+    apply_plan(&plan)?;
 
     let mut protection_batch = ProtectionBatch::default();
     let mut affected_buffers = false;
@@ -568,6 +571,21 @@ pub fn complete_readback_landing(
         affected_images,
         latest_content_epoch,
         protection_batch,
+    })
+}
+
+/// Convenience wrapper around [`complete_readback_landing_with`] for callers backed by a
+/// contiguous guest RAM buffer slice (`staging -> guest_ram` via [`apply_landing_to_buffer`]).
+pub fn complete_readback_landing(
+    ticket: &ReadbackTicket,
+    cpu_writes: &[CpuSubrangeWrite],
+    staging: &[u8],
+    guest_ram: &mut [u8],
+    ledger: &mut PageLedger,
+    frame_id: Option<FrameId>,
+) -> Result<ReadbackLandingResult, ReadbackError> {
+    complete_readback_landing_with(ticket, cpu_writes, ledger, frame_id, |plan| {
+        apply_landing_to_buffer(plan, staging, guest_ram).map(|_| ())
     })
 }
 
@@ -820,6 +838,7 @@ fn checked_slice_bounds(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::error::Error;
 
     use viberden_types::{
@@ -830,7 +849,7 @@ mod tests {
     use super::{
         CpuSubrangeWrite, LandingCopy, LandingPlan, ReadbackError, ReadbackRange, ReadbackTicket,
         ReadbackWaitStats, apply_landing_to_buffer, complete_readback_landing,
-        merge_cpu_writes_after, plan_safe_landing,
+        complete_readback_landing_with, merge_cpu_writes_after, plan_safe_landing,
     };
     use crate::page_ledger::{
         EmulatorWriteKind, HostPageAccess, PageLedger, PageLedgerError, PageProtectionState,
@@ -2800,5 +2819,77 @@ mod tests {
         let done_snap = ledger.page_snapshot(PageIndex::ZERO).unwrap();
         assert_eq!(done_snap.protection_state, PageProtectionState::Untracked);
         assert_eq!(done_snap.visibility, VisibilityState::GuestAuthoritative);
+    }
+
+    #[test]
+    fn complete_readback_landing_with_supports_sparse_destination_and_retries_atomically() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(1024, host_4k, PageRewatchConfig::Always).unwrap();
+        let owner = test_buf_prod(131);
+        // High guest physical page without allocating a contiguous 0..paddr buffer.
+        let high_page = PageIndex::new(500);
+        let high_paddr = GuestPAddr::new(high_page.get() * PAGE);
+        let (tokens, _) = ledger
+            .mark_gpu_producer(
+                owner,
+                high_paddr,
+                ByteLen::new(64),
+                WorkSeq::new(7),
+                GpuFenceSeq::new(4),
+            )
+            .unwrap();
+        let _ = ledger
+            .begin_landing(owner, &[high_page], GpuFenceSeq::new(9))
+            .unwrap();
+        let ticket = ReadbackTicket {
+            owner,
+            source_work_seq: WorkSeq::new(7),
+            fence_seq: GpuFenceSeq::new(9),
+            guest_content_epoch: ContentEpoch::ZERO,
+            page_tokens: tokens,
+            ranges: vec![ReadbackRange {
+                paddr: high_paddr,
+                len: ByteLen::new(64),
+                staging_offset: ByteLen::ZERO,
+            }],
+        };
+
+        // 1. Failing apply_plan leaves sparse RAM and ledger completely untouched.
+        let mut sparse_ram: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        let fail = complete_readback_landing_with(&ticket, &[], &mut ledger, None, |_| {
+            Err(ReadbackError::StagingOutOfBounds {
+                offset: ByteLen::ZERO,
+                len: ByteLen::new(64),
+                staging_len: 32,
+            })
+        });
+        assert!(matches!(
+            fail,
+            Err(ReadbackError::StagingOutOfBounds { .. })
+        ));
+        assert!(sparse_ram.is_empty());
+        assert_eq!(ledger.current_content_epoch(), ContentEpoch::ZERO);
+        assert_eq!(
+            ledger.page_snapshot(high_page).unwrap().protection_state,
+            PageProtectionState::Landing(GpuFenceSeq::new(9))
+        );
+
+        // 2. Retry via sparse per-slice writer commits and disarms cleanly.
+        let staging = [0xC3_u8; 64];
+        let res = complete_readback_landing_with(&ticket, &[], &mut ledger, None, |plan| {
+            for copy in &plan.copies {
+                let off = usize::try_from(copy.staging_offset.get()).unwrap();
+                let len = usize::try_from(copy.len.get()).unwrap();
+                sparse_ram.insert(copy.paddr.get(), staging[off..off + len].to_vec());
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(res.plan.landed_bytes, ByteLen::new(64));
+        assert_eq!(sparse_ram.get(&high_paddr.get()), Some(&vec![0xC3_u8; 64]));
+        assert_eq!(
+            ledger.page_snapshot(high_page).unwrap().protection_state,
+            PageProtectionState::Untracked
+        );
     }
 }

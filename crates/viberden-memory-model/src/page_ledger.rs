@@ -1348,11 +1348,13 @@ impl PageLedger {
         Ok(self.recompute_host_pages_slice(pages))
     }
 
-    /// Disarms only matching extents of `token.owner` on `token.page` (`Rule 3–4`, `§7.3 Rule 1`).
+    /// Disarms only matching extents of `token.owner` on `token.page` (`Rule 3–4`, `§7.3 Rule 1`),
+    /// retiring completed `Landing` markers up to `completed_fence_seq`.
     pub fn disarm_gpu_producer(
         &mut self,
         token: ProducerArmToken,
         confirmed_work_seq: WorkSeq,
+        completed_fence_seq: GpuFenceSeq,
     ) -> Result<DisarmOutcome, PageLedgerError> {
         self.validate_page(token.page)?;
         let (page_start, _) = page_byte_bounds(token.page);
@@ -1360,7 +1362,7 @@ impl PageLedger {
             token,
             &[(GuestPAddr::new(page_start), ByteLen::new(GUEST_PAGE_SIZE))],
             confirmed_work_seq,
-            token.fence_seq,
+            completed_fence_seq,
         )
     }
 
@@ -1402,13 +1404,19 @@ impl PageLedger {
             });
 
         if !has_intersecting {
+            if self.clear_page_landing_for_owner(token.page, token.owner, Some(completed_fence_seq))
+            {
+                self.sync_page_producer_state(token.page);
+            }
             return Ok(DisarmOutcome::NotActive);
         }
         if !has_matching {
             self.counters.stale_disarm_rejections =
                 self.counters.stale_disarm_rejections.saturating_add(1);
-            self.clear_page_landing_for_owner(token.page, token.owner, Some(completed_fence_seq));
-            self.sync_page_producer_state(token.page);
+            if self.clear_page_landing_for_owner(token.page, token.owner, Some(completed_fence_seq))
+            {
+                self.sync_page_producer_state(token.page);
+            }
             return Ok(DisarmOutcome::StaleSuperseded {
                 current_arm_gen: max_gen,
                 latest_work_seq: max_work,
@@ -1433,10 +1441,14 @@ impl PageLedger {
         };
 
         if owner_still_on_page {
-            self.clear_page_landing_for_owner(token.page, token.owner, Some(completed_fence_seq));
+            let _ = self.clear_page_landing_for_owner(
+                token.page,
+                token.owner,
+                Some(completed_fence_seq),
+            );
         } else {
             self.remove_owner_from_page_index(token.page, token.owner);
-            self.clear_page_landing_for_owner(token.page, token.owner, None);
+            let _ = self.clear_page_landing_for_owner(token.page, token.owner, None);
         }
         self.sync_page_producer_state(token.page);
 
@@ -2102,23 +2114,25 @@ impl PageLedger {
         page: PageIndex,
         owner: ProducerOwner,
         max_fence: Option<GpuFenceSeq>,
-    ) {
-        let should_remove_page = if let Some(landings) = self.page_landings.get_mut(&page) {
-            let should_remove_owner = match (landings.get(&owner), max_fence) {
-                (Some(_), None) => true,
-                (Some(&entry_fence), Some(limit)) => entry_fence.get() <= limit.get(),
-                (None, _) => false,
+    ) -> bool {
+        let (removed, should_remove_page) =
+            if let Some(landings) = self.page_landings.get_mut(&page) {
+                let should_remove_owner = match (landings.get(&owner), max_fence) {
+                    (Some(_), None) => true,
+                    (Some(&entry_fence), Some(limit)) => entry_fence.get() <= limit.get(),
+                    (None, _) => false,
+                };
+                if should_remove_owner {
+                    let _ = landings.remove(&owner);
+                }
+                (should_remove_owner, landings.is_empty())
+            } else {
+                (false, false)
             };
-            if should_remove_owner {
-                let _ = landings.remove(&owner);
-            }
-            landings.is_empty()
-        } else {
-            false
-        };
         if should_remove_page {
             let _ = self.page_landings.remove(&page);
         }
+        removed
     }
 
     fn sync_page_producer_state(&mut self, page: PageIndex) {
@@ -2942,7 +2956,7 @@ mod tests {
 
         assert_eq!(
             ledger
-                .disarm_gpu_producer(tokens_1[0], WorkSeq::new(25))
+                .disarm_gpu_producer(tokens_1[0], WorkSeq::new(25), tokens_1[0].fence_seq)
                 .unwrap(),
             DisarmOutcome::StaleSuperseded {
                 current_arm_gen: 2,
@@ -2951,7 +2965,7 @@ mod tests {
         );
         assert_eq!(
             ledger
-                .disarm_gpu_producer(tokens_2[0], WorkSeq::new(19))
+                .disarm_gpu_producer(tokens_2[0], WorkSeq::new(19), tokens_2[0].fence_seq)
                 .unwrap(),
             DisarmOutcome::StaleSuperseded {
                 current_arm_gen: 2,
@@ -2998,7 +3012,7 @@ mod tests {
 
         assert_eq!(
             ledger
-                .disarm_gpu_producer(buf_tokens[0], WorkSeq::new(20))
+                .disarm_gpu_producer(buf_tokens[0], WorkSeq::new(20), buf_tokens[0].fence_seq)
                 .unwrap(),
             DisarmOutcome::Disarmed {
                 page_still_producer: true,
@@ -3007,13 +3021,13 @@ mod tests {
         );
         assert_eq!(
             ledger
-                .disarm_gpu_producer(buf_tokens[0], WorkSeq::new(20))
+                .disarm_gpu_producer(buf_tokens[0], WorkSeq::new(20), buf_tokens[0].fence_seq)
                 .unwrap(),
             DisarmOutcome::NotActive
         );
 
         let final_disarm = ledger
-            .disarm_gpu_producer(img_tokens[0], WorkSeq::new(25))
+            .disarm_gpu_producer(img_tokens[0], WorkSeq::new(25), img_tokens[0].fence_seq)
             .unwrap();
         assert_eq!(
             final_disarm,
@@ -3678,7 +3692,7 @@ mod tests {
         );
 
         let disarm_p0 = ledger
-            .disarm_gpu_producer(buf_tokens[0], WorkSeq::new(10))
+            .disarm_gpu_producer(buf_tokens[0], WorkSeq::new(10), buf_tokens[0].fence_seq)
             .unwrap();
         assert!(matches!(
             disarm_p0,
@@ -3888,7 +3902,7 @@ mod tests {
         assert_eq!(snap_both.max_producer_work_seq(), Some(WorkSeq::new(7)));
 
         let b_disarm = ledger
-            .disarm_gpu_producer(b_tokens[0], WorkSeq::new(7))
+            .disarm_gpu_producer(b_tokens[0], WorkSeq::new(7), b_tokens[0].fence_seq)
             .unwrap();
         assert_eq!(
             b_disarm,
@@ -3986,7 +4000,7 @@ mod tests {
 
         assert_eq!(
             ledger
-                .disarm_gpu_producer(gen1_tokens[0], WorkSeq::new(5))
+                .disarm_gpu_producer(gen1_tokens[0], WorkSeq::new(5), gen1_tokens[0].fence_seq)
                 .unwrap(),
             DisarmOutcome::Disarmed {
                 page_still_producer: true,
@@ -4002,7 +4016,7 @@ mod tests {
         );
         assert_eq!(
             ledger
-                .disarm_gpu_producer(gen1_tokens[0], WorkSeq::new(10))
+                .disarm_gpu_producer(gen1_tokens[0], WorkSeq::new(10), gen1_tokens[0].fence_seq)
                 .unwrap(),
             DisarmOutcome::StaleSuperseded {
                 current_arm_gen: 2,
@@ -4010,7 +4024,7 @@ mod tests {
             }
         );
         let done = ledger
-            .disarm_gpu_producer(gen2_tokens[0], WorkSeq::new(7))
+            .disarm_gpu_producer(gen2_tokens[0], WorkSeq::new(7), gen2_tokens[0].fence_seq)
             .unwrap();
         assert!(matches!(
             done,
@@ -4321,7 +4335,9 @@ mod tests {
             )
             .unwrap();
 
-        let outcome = ledger.disarm_gpu_producer(t1[0], WorkSeq::new(10)).unwrap();
+        let outcome = ledger
+            .disarm_gpu_producer(t1[0], WorkSeq::new(10), t1[0].fence_seq)
+            .unwrap();
         assert!(matches!(
             outcome,
             DisarmOutcome::Disarmed {
@@ -4405,25 +4421,25 @@ mod tests {
         );
 
         assert!(matches!(
-            ledger.disarm_gpu_producer(t2[0], WorkSeq::new(10)),
+            ledger.disarm_gpu_producer(t2[0], WorkSeq::new(10), t2[0].fence_seq),
             Ok(DisarmOutcome::Disarmed {
                 page_still_producer: false,
                 ..
             })
         ));
         assert_eq!(
-            ledger.disarm_gpu_producer(t2[0], WorkSeq::new(10)),
+            ledger.disarm_gpu_producer(t2[0], WorkSeq::new(10), t2[0].fence_seq),
             Ok(DisarmOutcome::NotActive)
         );
         assert!(matches!(
-            ledger.disarm_gpu_producer(t0[0], WorkSeq::new(20)),
+            ledger.disarm_gpu_producer(t0[0], WorkSeq::new(20), t0[0].fence_seq),
             Ok(DisarmOutcome::Disarmed {
                 page_still_producer: false,
                 ..
             })
         ));
         assert_eq!(
-            ledger.disarm_gpu_producer(t0[0], WorkSeq::new(20)),
+            ledger.disarm_gpu_producer(t0[0], WorkSeq::new(20), t0[0].fence_seq),
             Ok(DisarmOutcome::NotActive)
         );
     }
@@ -4943,7 +4959,7 @@ mod tests {
             .begin_landing(owner_b, &[PageIndex::ZERO], GpuFenceSeq::new(8))
             .unwrap();
         let _ = ledger
-            .disarm_gpu_producer(tok_a[0], WorkSeq::new(10))
+            .disarm_gpu_producer(tok_a[0], WorkSeq::new(10), tok_a[0].fence_seq)
             .unwrap();
         assert_eq!(
             ledger
@@ -4953,7 +4969,7 @@ mod tests {
             PageProtectionState::Landing(GpuFenceSeq::new(8))
         );
         let _ = ledger
-            .disarm_gpu_producer(tok_b[0], WorkSeq::new(15))
+            .disarm_gpu_producer(tok_b[0], WorkSeq::new(15), tok_b[0].fence_seq)
             .unwrap();
         assert!(!ledger.has_landing_entry_for_test(PageIndex::ZERO));
         assert_eq!(
@@ -5018,7 +5034,7 @@ mod tests {
             .begin_landing(owner, &[PageIndex::ZERO], GpuFenceSeq::new(8))
             .unwrap();
         let _ = ledger
-            .disarm_gpu_producer(tok_5[0], WorkSeq::new(11))
+            .disarm_gpu_producer(tok_5[0], WorkSeq::new(11), tok_5[0].fence_seq)
             .unwrap();
         assert_eq!(
             ledger
@@ -5029,7 +5045,7 @@ mod tests {
         );
 
         let _ = ledger
-            .disarm_gpu_producer(tok_8[0], WorkSeq::new(12))
+            .disarm_gpu_producer(tok_8[0], WorkSeq::new(12), tok_8[0].fence_seq)
             .unwrap();
         assert!(!ledger.has_landing_entry_for_test(PageIndex::ZERO));
         assert_eq!(
@@ -5340,6 +5356,184 @@ mod tests {
         assert_eq!(
             ledger
                 .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Producer
+        );
+    }
+
+    #[test]
+    fn not_active_overlapping_readback_clears_completed_landing_without_allocating_untouched_pages()
+    {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(2048, host_4k, PageRewatchConfig::Always).unwrap();
+        let owner = test_buf_prod(123);
+
+        // 1. Overlapping R1 [0..0x800) (fence 10) and R2 [0..0x400) (fence 12) on page 0.
+        let (tok, _) = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::ZERO,
+                ByteLen::new(PAGE),
+                WorkSeq::new(10),
+                GpuFenceSeq::new(5),
+            )
+            .unwrap();
+        let _ = ledger
+            .begin_landing(owner, &[PageIndex::ZERO], GpuFenceSeq::new(10))
+            .unwrap();
+        let _ = ledger
+            .begin_landing(owner, &[PageIndex::ZERO], GpuFenceSeq::new(12))
+            .unwrap();
+
+        // R1 completes first: disarms [0..0x800), keeps [0x800..PAGE) armed and Landing(12).
+        let _ = ledger
+            .disarm_gpu_producer_ranges(
+                tok[0],
+                &[(GuestPAddr::ZERO, ByteLen::new(0x800))],
+                WorkSeq::new(10),
+                GpuFenceSeq::new(10),
+            )
+            .unwrap();
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Landing(GpuFenceSeq::new(12))
+        );
+
+        // R2 completes next on [0..0x400) (now disjoint from [0x800..PAGE) -> NotActive), yet must
+        // retire Landing(12) back to Producer / DeviceDirty with wait fence 5.
+        let r2 = ledger
+            .disarm_gpu_producer_ranges(
+                tok[0],
+                &[(GuestPAddr::ZERO, ByteLen::new(0x400))],
+                WorkSeq::new(10),
+                GpuFenceSeq::new(12),
+            )
+            .unwrap();
+        assert_eq!(r2, DisarmOutcome::NotActive);
+        assert!(!ledger.has_landing_entry_for_test(PageIndex::ZERO));
+        let snap = ledger.page_snapshot(PageIndex::ZERO).unwrap();
+        assert_eq!(snap.protection_state, PageProtectionState::Producer);
+        assert_eq!(snap.visibility, VisibilityState::DeviceDirty);
+        assert_eq!(snap.effective_wait_fence_seq(), Some(GpuFenceSeq::new(5)));
+
+        // A newer in-flight landing (fence 15) survives an older NotActive completion (fence 12).
+        let _ = ledger
+            .begin_landing(owner, &[PageIndex::ZERO], GpuFenceSeq::new(15))
+            .unwrap();
+        let _ = ledger
+            .disarm_gpu_producer_ranges(
+                tok[0],
+                &[(GuestPAddr::ZERO, ByteLen::new(0x400))],
+                WorkSeq::new(10),
+                GpuFenceSeq::new(12),
+            )
+            .unwrap();
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Landing(GpuFenceSeq::new(15))
+        );
+
+        // 2. Calling NotActive on an untouched page in a distant chunk must not allocate chunks.
+        let chunks_before = ledger.allocated_chunks();
+        let mut untouched_tok = tok[0];
+        untouched_tok.page = PageIndex::new(1500);
+        let untouched = ledger
+            .disarm_gpu_producer_ranges(
+                untouched_tok,
+                &[(GuestPAddr::new(1500 * PAGE), ByteLen::new(0x400))],
+                WorkSeq::new(10),
+                GpuFenceSeq::new(15),
+            )
+            .unwrap();
+        assert_eq!(untouched, DisarmOutcome::NotActive);
+        assert_eq!(ledger.allocated_chunks(), chunks_before);
+    }
+
+    #[test]
+    fn disarm_gpu_producer_uses_completed_fence_seq_for_superseded_and_partial_gen_pages() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(4, host_4k, PageRewatchConfig::Always).unwrap();
+        let owner = test_buf_prod(124);
+
+        // Case A: Full-page extent superseded by newer write, readback completes at fence 10 > arm 5.
+        let (tok_old, _) = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::ZERO,
+                ByteLen::new(PAGE),
+                WorkSeq::new(10),
+                GpuFenceSeq::new(5),
+            )
+            .unwrap();
+        let _ = ledger
+            .begin_landing(owner, &[PageIndex::ZERO], GpuFenceSeq::new(10))
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::ZERO,
+                ByteLen::new(PAGE),
+                WorkSeq::new(20),
+                GpuFenceSeq::new(18),
+            )
+            .unwrap();
+        let stale = ledger
+            .disarm_gpu_producer(tok_old[0], WorkSeq::new(10), GpuFenceSeq::new(10))
+            .unwrap();
+        assert!(matches!(stale, DisarmOutcome::StaleSuperseded { .. }));
+        assert!(!ledger.has_landing_entry_for_test(PageIndex::ZERO));
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::ZERO)
+                .unwrap()
+                .protection_state,
+            PageProtectionState::Producer
+        );
+
+        // Case B: Page 1 holds two arm_gens; disarming old gen with readback fence 10 > arm 5
+        // clears Landing(10) while keeping the newer arm_gen extent in Producer.
+        let (tok_a, _) = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::new(PAGE),
+                ByteLen::new(0x800),
+                WorkSeq::new(10),
+                GpuFenceSeq::new(5),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer(
+                owner,
+                GuestPAddr::new(PAGE + 0x800),
+                ByteLen::new(0x800),
+                WorkSeq::new(15),
+                GpuFenceSeq::new(12),
+            )
+            .unwrap();
+        let _ = ledger
+            .begin_landing(owner, &[PageIndex::new(1)], GpuFenceSeq::new(10))
+            .unwrap();
+        let partial = ledger
+            .disarm_gpu_producer(tok_a[0], WorkSeq::new(10), GpuFenceSeq::new(10))
+            .unwrap();
+        assert!(matches!(
+            partial,
+            DisarmOutcome::Disarmed {
+                page_still_producer: true,
+                ..
+            }
+        ));
+        assert!(!ledger.has_landing_entry_for_test(PageIndex::new(1)));
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(1))
                 .unwrap()
                 .protection_state,
             PageProtectionState::Producer

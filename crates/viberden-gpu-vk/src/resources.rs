@@ -4,18 +4,12 @@
 //! All handles (`ash::vk::*`) remain `pub(crate)`; every `unsafe` block holds at most one
 //! operation with an explicit `// SAFETY:` invariant.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by 0.6d2b/0.6d3 swapchain and headless modules"
-    )
-)]
+#![cfg_attr(not(test), expect(dead_code, reason = "consumed by 0.6d2b/0.6d3"))]
 
 use std::ops::BitOr;
 use std::ptr;
 
-use ash::vk;
+use ash::vk::{self, MemoryPropertyFlags as Mpf};
 use viberden_gpu_core::{PixelFormat, QUAD_VERTEX_STRIDE_BYTES};
 
 use crate::VkBackendError as E;
@@ -33,7 +27,7 @@ pub(crate) fn dev_handles(ctx: &VkHeadlessContext) -> Res<(&VkContextHandles, &a
 fn scan_memory_type(
     mem_props: &vk::PhysicalDeviceMemoryProperties,
     type_filter: u32,
-    required: vk::MemoryPropertyFlags,
+    required: Mpf,
 ) -> Option<u32> {
     let count = usize::try_from(mem_props.memory_type_count)
         .unwrap_or(0)
@@ -52,18 +46,14 @@ fn scan_memory_type(
 pub(crate) fn find_memory_type(
     mem_props: &vk::PhysicalDeviceMemoryProperties,
     type_filter: u32,
-    required: vk::MemoryPropertyFlags,
+    required: Mpf,
     allow_host_fallback: bool,
 ) -> Res<u32> {
     if let Some(i) = scan_memory_type(mem_props, type_filter, required) {
         return Ok(i);
     }
     if allow_host_fallback
-        && let Some(i) = scan_memory_type(
-            mem_props,
-            type_filter,
-            vk::MemoryPropertyFlags::HOST_VISIBLE,
-        )
+        && let Some(i) = scan_memory_type(mem_props, type_filter, Mpf::HOST_VISIBLE)
     {
         return Ok(i);
     }
@@ -73,27 +63,51 @@ pub(crate) fn find_memory_type(
     ))
 }
 
+fn is_host_coherent_mapping(requested: Mpf, allocated: Mpf) -> bool {
+    let required = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+    requested.contains(required) && allocated.contains(required)
+}
+
+const fn valid_image_extent(width: u32, height: u32, max_dim: u32) -> bool {
+    width > 0 && height > 0 && width <= max_dim && height <= max_dim
+}
+
 fn alloc_mem(
     h: &VkContextHandles,
     dev: &ash::Device,
     req: vk::MemoryRequirements,
-    flags: vk::MemoryPropertyFlags,
+    flags: Mpf,
     allow_fallback: bool,
-) -> Res<vk::DeviceMemory> {
+) -> Res<(vk::DeviceMemory, Mpf)> {
+    if req.size == 0 {
+        return Err(vk_err(
+            "vkAllocateMemory",
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+        ));
+    }
     let idx = find_memory_type(
         &h.memory_properties,
         req.memory_type_bits,
         flags,
         allow_fallback,
     )?;
+    let allocated_flags = usize::try_from(idx)
+        .ok()
+        .and_then(|i| h.memory_properties.memory_types.get(i))
+        .map_or(Mpf::empty(), |mt| mt.property_flags);
     let info = vk::MemoryAllocateInfo::default()
         .allocation_size(req.size)
         .memory_type_index(idx);
-    // SAFETY: `dev` is live and `idx` is a valid memory type from `h.memory_properties`.
-    unsafe { dev.allocate_memory(&info, None) }.map_err(|e| vk_err("vkAllocateMemory", e))
+    // SAFETY: `dev` is live, `req.size > 0`, and `idx` is a valid memory type from `h.memory_properties`.
+    let memory =
+        unsafe { dev.allocate_memory(&info, None) }.map_err(|e| vk_err("vkAllocateMemory", e))?;
+    Ok((memory, allocated_flags))
 }
 
-fn checked_host_len(len: usize, cap: u64, reason: &'static str) -> Res<u64> {
+fn checked_host_map(host_coherent: bool, len: usize, cap: u64, reason: &'static str) -> Res<u64> {
+    if !host_coherent {
+        return Err(E::ReadbackError(String::from("buffer_not_host_coherent")));
+    }
     let n = u64::try_from(len).map_err(|_| E::ReadbackError(String::from(reason)))?;
     if n > cap {
         return Err(E::ReadbackError(String::from(reason)));
@@ -106,6 +120,7 @@ pub(crate) struct VkBufferEntry {
     pub(crate) buffer: vk::Buffer,
     pub(crate) memory: vk::DeviceMemory,
     pub(crate) size_bytes: u64,
+    host_coherent: bool,
 }
 
 impl VkBufferEntry {
@@ -129,8 +144,9 @@ impl VkBufferEntry {
             unsafe { dev.create_buffer(&info, None) }.map_err(|e| vk_err("vkCreateBuffer", e))?;
         // SAFETY: `dev` and `buffer` are live handles.
         let req = unsafe { dev.get_buffer_memory_requirements(buffer) };
-        let memory = match alloc_mem(h, dev, req, mem_flags, allow_host_fallback) {
-            Ok(m) => m,
+        let (memory, allocated_flags) = match alloc_mem(h, dev, req, mem_flags, allow_host_fallback)
+        {
+            Ok(pair) => pair,
             Err(e) => {
                 // SAFETY: `buffer` is unbound and no GPU work references it.
                 unsafe { dev.destroy_buffer(buffer, None) };
@@ -149,40 +165,57 @@ impl VkBufferEntry {
             buffer,
             memory,
             size_bytes,
+            host_coherent: is_host_coherent_mapping(mem_flags, allocated_flags),
         })
     }
 
     pub(crate) fn write_host(&self, ctx: &VkHeadlessContext, bytes: &[u8]) -> Res<()> {
-        let len_u64 = checked_host_len(bytes.len(), self.size_bytes, "write_exceeds_buffer")?;
+        let len_u64 = checked_host_map(
+            self.host_coherent,
+            bytes.len(),
+            self.size_bytes,
+            "write_exceeds_buffer",
+        )?;
         if bytes.is_empty() {
             return Ok(());
         }
         let (_, dev) = dev_handles(ctx)?;
-        // SAFETY: `self.memory` is host-visible/coherent and `0 < len_u64 <= self.size_bytes`.
+        // SAFETY: `self.host_coherent` is verified, `self.memory` belongs to `dev` with exclusive
+        // unmapped access (`!Sync`, immediately unmapped below, no concurrent GPU access), and
+        // `0 < len_u64 <= self.size_bytes`.
         let mapped =
             unsafe { dev.map_memory(self.memory, 0, len_u64, vk::MemoryMapFlags::empty()) }
                 .map_err(|e| vk_err("vkMapMemory", e))?;
-        // SAFETY: `mapped` covers `bytes.len()` writable bytes and does not overlap `bytes`.
+        // SAFETY: `mapped` covers `bytes.len()` writable host-coherent bytes, does not overlap
+        // `bytes`, and no GPU work accesses `self.memory` concurrently.
         unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len()) };
-        // SAFETY: `self.memory` is currently mapped by the call above.
+        // SAFETY: `self.memory` belongs to `dev` and is exclusively mapped by the call above.
         unsafe { dev.unmap_memory(self.memory) };
         Ok(())
     }
 
     pub(crate) fn read_host(&self, ctx: &VkHeadlessContext, len: usize) -> Res<Vec<u8>> {
-        let len_u64 = checked_host_len(len, self.size_bytes, "read_exceeds_buffer")?;
+        let len_u64 = checked_host_map(
+            self.host_coherent,
+            len,
+            self.size_bytes,
+            "read_exceeds_buffer",
+        )?;
         if len == 0 {
             return Ok(Vec::new());
         }
         let (_, dev) = dev_handles(ctx)?;
         let mut out = vec![0_u8; len];
-        // SAFETY: `self.memory` is host-visible/coherent and `0 < len_u64 <= self.size_bytes`.
+        // SAFETY: `self.host_coherent` is verified, `self.memory` belongs to `dev` with exclusive
+        // unmapped access (`!Sync`, immediately unmapped below, no concurrent GPU access), and
+        // `0 < len_u64 <= self.size_bytes`.
         let mapped =
             unsafe { dev.map_memory(self.memory, 0, len_u64, vk::MemoryMapFlags::empty()) }
                 .map_err(|e| vk_err("vkMapMemory", e))?;
-        // SAFETY: `mapped` covers `len` readable bytes and does not overlap `out`.
+        // SAFETY: `mapped` covers `len` readable host-coherent bytes, does not overlap `out`,
+        // and no GPU work writes to `self.memory` concurrently.
         unsafe { ptr::copy_nonoverlapping(mapped.cast::<u8>(), out.as_mut_ptr(), len) };
-        // SAFETY: `self.memory` is currently mapped by the call above.
+        // SAFETY: `self.memory` belongs to `dev` and is exclusively mapped by the call above.
         unsafe { dev.unmap_memory(self.memory) };
         Ok(out)
     }
@@ -218,7 +251,7 @@ impl VkImageEntry {
         if format != PixelFormat::Rgba8Unorm {
             return Err(E::UnsupportedPacket("non_rgba8_image_format"));
         }
-        if width == 0 || height == 0 {
+        if !valid_image_extent(width, height, ctx.policy().caps.max_image_dimension_2d) {
             return Err(E::RecorderStateViolation("create_image_invalid_extent"));
         }
         let (h, dev) = dev_handles(ctx)?;
@@ -243,8 +276,9 @@ impl VkImageEntry {
             unsafe { dev.create_image(&img_info, None) }.map_err(|e| vk_err("vkCreateImage", e))?;
         // SAFETY: `dev` and `image` are live handles.
         let req = unsafe { dev.get_image_memory_requirements(image) };
-        let memory = match alloc_mem(h, dev, req, vk::MemoryPropertyFlags::DEVICE_LOCAL, true) {
-            Ok(m) => m,
+        let (memory, _) = match alloc_mem(h, dev, req, vk::MemoryPropertyFlags::DEVICE_LOCAL, true)
+        {
+            Ok(pair) => pair,
             Err(e) => {
                 // SAFETY: `image` is unbound and unreferenced.
                 unsafe { dev.destroy_image(image, None) };
@@ -398,7 +432,8 @@ pub(crate) fn create_quad_pipeline(
         .dynamic_state(&ds)
         .layout(layout)
         .push_next(&mut rendering);
-    // SAFETY: `dev` has `dynamicRendering` enabled and all referenced slices/structs live across call.
+    // SAFETY: `dev` has `dynamicRendering` enabled, `layout` is a valid `VkPipelineLayout` created
+    // on `dev`, and all referenced slices/structs live across `vkCreateGraphicsPipelines`.
     let res = unsafe {
         dev.create_graphics_pipelines(vk::PipelineCache::null(), std::slice::from_ref(&gp), None)
     };
@@ -423,8 +458,8 @@ mod tests {
     use viberden_gpu_core::PixelFormat;
 
     use super::{
-        VkBufferEntry, VkImageEntry, create_quad_pipeline, create_quad_pipeline_layout,
-        create_shader_module, find_memory_type,
+        VkBufferEntry, VkImageEntry, alloc_mem, create_quad_pipeline, create_quad_pipeline_layout,
+        create_shader_module, find_memory_type, is_host_coherent_mapping, valid_image_extent,
     };
     use crate::{VkBackendError, VkHeadlessConfig, VkHeadlessContext};
 
@@ -438,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn find_memory_type_handles_exact_fallback_count_cap_and_missing() {
+    fn pure_memory_host_coherent_and_image_extent_guards() {
         let mut props = vk::PhysicalDeviceMemoryProperties {
             memory_type_count: 2,
             ..Default::default()
@@ -471,11 +506,56 @@ mod tests {
         );
         // Index 2 is outside `memory_type_count`.
         assert!(find_memory_type(&props, 0b100, vk::MemoryPropertyFlags::PROTECTED, true).is_err());
+
+        // Host-coherent mapping truth table ([B1]).
+        let hv = vk::MemoryPropertyFlags::HOST_VISIBLE;
+        let hc = vk::MemoryPropertyFlags::HOST_COHERENT;
+        let dl = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let hv_hc = hv.bitor(hc);
+        let dl_hv_hc = dl.bitor(hv_hc);
+        assert!(is_host_coherent_mapping(hv_hc, hv_hc));
+        assert!(is_host_coherent_mapping(hv_hc, dl_hv_hc));
+        assert!(!is_host_coherent_mapping(dl, dl_hv_hc));
+        assert!(!is_host_coherent_mapping(hv, hv_hc));
+        assert!(!is_host_coherent_mapping(hc, hv_hc));
+        assert!(!is_host_coherent_mapping(hv_hc, hv));
+        assert!(!is_host_coherent_mapping(hv_hc, hc));
+        assert!(!is_host_coherent_mapping(hv_hc, dl));
+
+        // Image extent bounds ([D1]).
+        assert!(valid_image_extent(1, 1, 64));
+        assert!(valid_image_extent(64, 1, 64));
+        assert!(valid_image_extent(1, 64, 64));
+        assert!(!valid_image_extent(0, 1, 64));
+        assert!(!valid_image_extent(1, 0, 64));
+        assert!(!valid_image_extent(65, 1, 64));
+        assert!(!valid_image_extent(1, 65, 64));
     }
 
     #[test]
-    fn buffer_image_and_quad_pipeline_lifecycle_passes_validation_on_llvmpipe() {
+    fn buffer_host_mapping_guards_and_round_trip_pass_validation_on_llvmpipe() {
         let ctx = val_ctx();
+        let h = ctx.handles().unwrap();
+        let dev = h.device().unwrap();
+
+        // Zero-size memory requirement fails closed ([D2]).
+        assert_eq!(
+            alloc_mem(
+                h,
+                dev,
+                vk::MemoryRequirements {
+                    size: 0,
+                    memory_type_bits: u32::MAX,
+                    ..Default::default()
+                },
+                vk::MemoryPropertyFlags::HOST_VISIBLE,
+                false,
+            ),
+            Err(VkBackendError::VulkanApi {
+                op: "vkAllocateMemory",
+                code: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.as_raw(),
+            })
+        );
 
         // Buffer: zero size and impossible memory flags rejected without leaking.
         assert_eq!(
@@ -502,7 +582,7 @@ mod tests {
             .is_err()
         );
 
-        // Host-visible buffer: empty, partial, exact-capacity, and OOB write/read guards.
+        // Host-visible+coherent buffer: empty, partial ([D3]), exact-capacity, and OOB guards.
         let host_flags =
             vk::MemoryPropertyFlags::HOST_VISIBLE.bitor(vk::MemoryPropertyFlags::HOST_COHERENT);
         let host_buf = VkBufferEntry::create(
@@ -518,6 +598,9 @@ mod tests {
         assert_eq!(host_buf.read_host(&ctx, 0), Ok(Vec::new()));
         assert!(host_buf.write_host(&ctx, &[1_u8; 17]).is_err());
         assert!(host_buf.read_host(&ctx, 17).is_err());
+        let partial = [0xDE, 0xAD, 0xBE, 0xEF];
+        host_buf.write_host(&ctx, &partial).unwrap();
+        assert_eq!(host_buf.read_host(&ctx, partial.len()).unwrap(), partial);
         let full_payload = [
             0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
             0xFF, 0x42,
@@ -529,6 +612,8 @@ mod tests {
         );
         host_buf.destroy(&ctx);
 
+        // Device-local and HOST_VISIBLE-only buffers reject host mapping fail-closed ([B1]).
+        let not_hc = VkBackendError::ReadbackError(String::from("buffer_not_host_coherent"));
         let dev_buf = VkBufferEntry::create(
             &ctx,
             64,
@@ -538,25 +623,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dev_buf.size_bytes, 64);
+        assert_eq!(dev_buf.write_host(&ctx, &[1]), Err(not_hc.clone()));
+        assert_eq!(dev_buf.write_host(&ctx, &[]), Err(not_hc.clone()));
+        assert_eq!(dev_buf.read_host(&ctx, 1), Err(not_hc.clone()));
+        assert_eq!(dev_buf.read_host(&ctx, 0), Err(not_hc.clone()));
         dev_buf.destroy(&ctx);
 
-        // Image: non-RGBA8 and zero extent rejected; RGBA8 created and destroyed cleanly.
+        let hv_only = VkBufferEntry::create(
+            &ctx,
+            32,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE,
+            false,
+        )
+        .unwrap();
+        assert_eq!(hv_only.write_host(&ctx, &[1]), Err(not_hc.clone()));
+        assert_eq!(hv_only.read_host(&ctx, 1), Err(not_hc));
+        hv_only.destroy(&ctx);
+
+        let report = ctx.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+    }
+
+    #[test]
+    fn image_and_quad_pipeline_lifecycle_passes_validation_on_llvmpipe() {
+        let ctx = val_ctx();
+        let max_dim = ctx.policy().caps.max_image_dimension_2d;
+
+        // Image: non-RGBA8, zero extent, and above max_image_dimension_2d rejected ([D1]).
         assert_eq!(
             VkImageEntry::create_color(&ctx, 32, 32, PixelFormat::Bgra8Unorm).err(),
             Some(VkBackendError::UnsupportedPacket("non_rgba8_image_format"))
         );
-        assert_eq!(
-            VkImageEntry::create_color(&ctx, 0, 32, PixelFormat::Rgba8Unorm).err(),
-            Some(VkBackendError::RecorderStateViolation(
-                "create_image_invalid_extent"
-            ))
-        );
-        assert_eq!(
-            VkImageEntry::create_color(&ctx, 32, 0, PixelFormat::Rgba8Unorm).err(),
-            Some(VkBackendError::RecorderStateViolation(
-                "create_image_invalid_extent"
-            ))
-        );
+        for (w, h) in [
+            (0, 32),
+            (32, 0),
+            (max_dim.saturating_add(1), 32),
+            (32, max_dim.saturating_add(1)),
+        ] {
+            assert_eq!(
+                VkImageEntry::create_color(&ctx, w, h, PixelFormat::Rgba8Unorm).err(),
+                Some(VkBackendError::RecorderStateViolation(
+                    "create_image_invalid_extent"
+                ))
+            );
+        }
         let img = VkImageEntry::create_color(&ctx, 64, 32, PixelFormat::Rgba8Unorm).unwrap();
         assert_eq!(img.width, 64);
         assert_eq!(img.height, 32);

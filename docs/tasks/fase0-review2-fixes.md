@@ -1,9 +1,26 @@
-# Correções da revisão `e5a80ad..bc35bfd` (Fase 0)
+# Revisão consolidada da Fase 0 até `7e74647`
 
 Arquivo de passagem descartável (sobrescrever no lugar; `git rm` ao fechar). Escopo: 141 commits
 revisados em `bc35bfd` com as lentes correção, imagem e desempenho. Grau entre parênteses. Cada
 correção de código entra com teste que falha sem ela (mutação no código tocado). Ordem sugerida:
 B → imagem → contrato → desempenho.
+
+## Alcance e evidências
+
+Em `7e74647`, o código continua igual ao de `bc35bfd`. O `cargo xtask check` passou com
+401 testes em 19 suítes, sem casos ignorados. O replay sintético no Linux com llvmpipe
+(LLVM 19.1.7) e validação Vulkan gerou três quadros e comparou dois a partir do segundo.
+A compilação cruzada cobriu sete crates puros para Windows e Android e três adicionais para
+Windows. Ainda falta conferir a saída final em GPU física NVIDIA e AMD no Windows.
+Os testes adicionais de B2, B4, I2 e P4 foram executados fora da suíte.
+
+- Auditoria `07830b6` sobre `29e158f` — o teste dependente de permissões foi substituído
+  (`af92d62`), o cross-check Windows ampliado (`335446d`) e as dependências Linux documentadas
+  (`2345cf5`). A execução local exigiu Mesa, Validation Layers e `spirv-val`.
+- Auditoria `197676d` e revisão `0530b45` — manter os controles positivos abaixo. A recusa de
+  `LOAD` na imagem nova (`7921d13`) ainda deixa B2 aberto após um clear parcial. O cabeçalho
+  passou a considerar flags do Cargo (`a0bf95d`, `1b6c072`), mas B3 persiste com argumentos
+  finais do compilador. A invalidação por troca de superfície (`4d56c69`) cobre parte de C3.
 
 ## [B] Bloqueantes (fecham antes da porta para `main`)
 
@@ -18,12 +35,26 @@ B → imagem → contrato → desempenho.
   llvmpipe; `cmd_ops.rs:287-318`, `headless.rs:375-389,423-439`). A transição de layout satisfaz a
   guarda mesmo com conteúdo parcial. Fechar: inicialização integral no primeiro uso, ou rastrear a
   região definida e recusar `LOAD`/`Present` que a excedam; testar 8×8→16×16 e o controle integral.
+  Repetido em `7e74647` pela API de pacotes com clear vermelho. O readback devolveu 64 pixels
+  vermelhos no caso parcial e 256 no controle integral. Ambos passaram na validação Vulkan.
 - **B3 `build-info`/`cli` — otimização confirmada diferente da aplicada.**
   `cargo rustc --release -p viberden-cli -- -C opt-level=0` loga `opt=3`, `binary_confirmed=true`,
   `benchmark_clean=true` (medido): `build.rs:31-66` lê `OPT_LEVEL`/`CARGO_ENCODED_RUSTFLAGS`, mas os
   argumentos finais de `cargo rustc --` vão direto ao compilador (`build-info/lib.rs:135-194,292-317`).
   Fechar: vincular a confirmação aos argumentos efetivos ou invalidar o benchmark; testar esse
   binário e um release convencional de controle.
+
+- **B4 `gpu-core` — duas regiões da mesma imagem usam os mesmos bytes físicos.**
+  Em `replay/ram.rs:214-235`, a tradução preserva segmentos repetidos. Em
+  `replay/mod.rs:300-318`, a comparação procura sobreposição com outras imagens cadastradas.
+  Medido em `7e74647` com um quadro sintético RGBA8 linear de 64×32. Dividir o mapeamento
+  do alvo em duas páginas virtuais de 4 KiB e apontar ambas para o endereço físico `0x10000`.
+  Cada linha ocupa 256 bytes, então as linhas 0–15 e 16–31 representam os mesmos bytes.
+  O replay aceitou **512 pares de pixels diferentes** entre as metades, com zero erros Vulkan.
+  O hash foi idêntico ao do controle com páginas físicas distintas (`0x10000` e `0x11000`).
+  Para fechar, recusar a sobreposição interna antes de criar a imagem enquanto não houver
+  suporte coerente. Testar a recusa e preservar os controles com páginas contíguas e
+  descontínuas sem sobreposição. Manter válido o aliasing geral da GMMU.
 
 B2 e B3 vêm da revisão paralela `0530b45` (arquivo `revisao-diffs-bc35bfd.md`, consolidado aqui);
 os controles positivos dela (staging curto preserva `Landing`, `StalePlan` após detach, `Unclean`
@@ -34,7 +65,11 @@ com `remaining_armed=1`, recusa de `CpuWrite` em cache e de `gpu_threading=split
 - **I1** `present_filter` resolve `bilinear` mas o blit roda `NEAREST` (`gpu-vk/cmd_ops.rs:416`
   vs `policy/registry.rs:270`; verificado; `38131ce`). O log tem de dizer o que rodou.
 - **I2** Hash da imagem apresentada: o readback copia a origem, não a swapchain; blit, filtro e
-  ordem R/B nunca são conferidos (lido). É o teste que pega I1.
+  ordem R/B nunca são conferidos (lido). Em `7e74647`, o mesmo clear integral
+  16×16 apresentado em 16×16 e 32×32 retornou o mesmo hash e dimensão 16×16 nos dois casos
+  (`cmd_ops.rs:421-430`, `headless.rs:626-635`). Para fechar, validar o destino após a escala
+  com um padrão assimétrico de cores e bordas que diferencie os filtros de I1. Conferir
+  dimensões, canais e pixels contra uma referência independente do replay.
 - **I3** Vertex buffer aliasando imagem escrita pela GPU lê bytes pré-render e devolve `Ok`
   (`gpu-core/replay/mod.rs:615-622`; medido). Falhar fechado como no `CpuWrite`.
 - **I4** `frame_signature` (`record_from.rs:208-221`) ignora alvo de pass/present: trace que
@@ -86,6 +121,16 @@ com `remaining_armed=1`, recusa de `CpuWrite` em cache e de `gpu_threading=split
   quadro; recursos em `BTreeMap`; `PassTracker` com 4 `BTreeSet`; `Present` em `Box`; LZ4 copia
   duas vezes; `publish_telemetry` aloca por quadro sem gate (hipótese); modos tipados comparam
   string a cada chamada (`registry.rs:695-711`).
+
+- **P4** `--frames 1` em arquivo limita a renderização depois de preparar todos os quadros
+  (`cli/src/replay.rs:612-621`, `gpu-core/src/replay/mod.rs:221-263`). Complementa C9.
+  Em `7e74647`, Linux debug, três execuções alternadas por arquivo sintético LZ4 de 64×64,
+  o pico de RSS do processo medido por `wait4` teve mediana de 52,0 MiB (53 088–53 276 KiB)
+  com um quadro e 80,1 MiB (81 976–82 096 KiB) com 30 000 quadros. Mesmo hash do primeiro
+  quadro, aumento de 54% no pico total, incluindo decodificação e Vulkan. Para fechar,
+  limitar a geração de pacotes ao prefixo solicitado, preservar a validação de integridade do
+  arquivo e o erro por limite acima do total. Repetir a comparação. Essa medida de memória
+  não permite estimar FPS.
 
 ## Menores e processo
 

@@ -12,16 +12,17 @@ Atualizado: 2026-12-11 · branch `dev`
 
 **Marco atual (Fase 0 — Fundação reaberta na `dev`):** Lotes 0.1–0.6 implementados e
 `cargo xtask check` verde (401 testes em 19 suítes, `[6/6] replay` no llvmpipe com validação), mas a
-revisão de `e5a80ad..bc35bfd` achou 3 bloqueantes (pouso de readback, present além da área
-inicializada, `opt` confirmado diferente do aplicado) e pendências de imagem, contrato e desempenho — lista em [`docs/tasks/fase0-review2-fixes.md`](tasks/fase0-review2-fixes.md).
-Próximo passo: fechar B1–B3 e a seção Imagem; só então porta para `main` e **Fase 1**.
+revisão consolidada até `7e74647` identificou quatro bloqueantes (pouso de readback, present além
+da área inicializada, `opt` confirmado diferente do aplicado e sobreposição física dentro da mesma
+imagem). Evidências e pendências de imagem, contrato e desempenho em [`docs/tasks/fase0-review2-fixes.md`](tasks/fase0-review2-fixes.md).
+Próximo passo: fechar B1–B4 e a seção Imagem; só então porta para `main` e **Fase 1**.
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
 | **1** | **Desenho arquitetural (`docs/architecture.md`)** | **Fechado e promovido para `main`** (§7.3 regra 1 corrigida na `dev`) | Podar nomes de símbolo que envelhecem (`AGENTS.md` §5) |
 | **2** | **Fase 0 / Lotes 0.1–0.4 — Fundação base (`build-info`, `types`, `policy`, `session`, `control`, `xtask`)** | **Pendências na `dev`** (0 mutantes sobreviventes; ponto quiescente forjável, saúde não monotônica, `&mut PolicySet` no `Runtime`, `opt` confirmado errado — B3, C3–C5) | Corrigir B3 e C3–C5 |
 | **3** | **Fase 0 / Lote 0.5 — `viberden-memory-model`** | **Bloqueado na `dev`** (B1: pouso compara o `WorkSeq` do ticket em vez do da extensão; desenho corrigido em §7.3; C8 e P1) | Corrigir B1 com teste de alias entre donos |
-| **4** | **Fase 0 / Lote 0.6 — `.vrtrace` + `viberden-gpu-vk` mínimo (headless) + `viberden-cli replay`** | **Pendências na `dev`** (present além da área inicializada — B2; log de `present_filter` diverge do blit, imagem apresentada sem hash, sync validation desligada, `PassTracker` descartado, quirk 535 sem evidência — I1–I6, C1–C2, C6–C7, C9) | Corrigir seção Imagem; depois GPU física Windows (NVIDIA + AMD) |
+| **4** | **Fase 0 / Lote 0.6 — `.vrtrace` + `viberden-gpu-vk` mínimo (headless) + `viberden-cli replay`** | **Pendências na `dev`** (present além da área inicializada — B2; sobreposição interna — B4; log de `present_filter` diverge do blit, imagem apresentada sem hash, sync validation desligada, `PassTracker` descartado, quirk 535 sem evidência — I1–I6, C1–C2, C6–C7, C9, P4) | Corrigir seção Imagem; depois GPU física Windows (NVIDIA + AMD) |
 | **5** | **Fase 1 — Andaime Switch 1 (64-bit)** | **Próximo da fila** | `InterpA64` + FFI `dynarmic-base` (`verify-base`) + kernel HOS mínimo + `nxdiag.nro` + `amberlith.nro` + 1 jogo 64-bit simples (`dynarmic-fast` só entra na Fase 2 atrás da porta de §6.2) |
 
 **Decisões da revisão cruzada:**

@@ -10,13 +10,15 @@ Atualizado: 2026-12-11 · branch `dev`
 
 ## 1. Marco atual e fila
 
-**Marco atual (Fase 0 — Fundação reaberta na `dev`):** Lotes 0.1–0.6 implementados e
-`cargo xtask check` verde (401 testes em 19 suítes, `[6/6] replay` no llvmpipe com validação), mas a
-revisão consolidada até `7e74647` identificou quatro bloqueantes (pouso de readback, present além
-da área inicializada, `opt` confirmado diferente do aplicado e sobreposição física dentro da mesma
-imagem). Evidências e pendências de imagem, contrato e desempenho em [`docs/tasks/fase0-review2-fixes.md`](tasks/fase0-review2-fixes.md).
-Seguir o [desenho de implementação](tasks/fase0-review2-fixes.md#desenho-para-implementação-na-dev)
-para fechar B1–B4 e Imagem antes de avaliar a promoção à `main` e a **Fase 1**.
+**Marco atual (Fase 0 — Bloco 1 fechado na `dev`, delta B1 de `5b98073` + Bloco 2 pendentes):**
+os bloqueantes **B2–B4**, **B1 entre submits + base de C8** e toda a seção **Imagem (I1–I6)** foram
+fechados na `dev` com `cargo xtask check` verde (446 testes em 20 suítes, 0 mutantes sobreviventes
+no código tocado, `[6/6] replay` no llvmpipe com `VK_LAYER_KHRONOS_validation` +
+`SYNCHRONIZATION_VALIDATION`). Restam o novo delta de **B1** introduzido em `5b98073` (posição
+`(WorkSeq, ordinal da operação)` para aliases dentro do mesmo submit), os contratos do Bloco 2
+(**C8** restante, **C1**, **C7**, **C3–C5**, **C6**, **C9 + P4**, **C2**, alinhamento de
+`async_pipeline_compile` e menores) em [`docs/tasks/fase0-review2-fixes.md`](tasks/fase0-review2-fixes.md)
+e a validação em GPU física Windows (NVIDIA + AMD) antes da porta para `main` e **Fase 1**.
 O desenho de [reutilização entre draws](architecture.md#741-o-que-um-acerto-de-cache-permite-economizar)
 e de [residência](architecture.md#742-residência-e-descarte) passou por revisão de contrato
 na `dev`. O [aceite](architecture.md#131-aceite-de-caches-e-custo-do-quadro) acompanha cada
@@ -24,10 +26,10 @@ consumidor real. Nenhum cache adicional é requisito da Fase 0.
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Desenho arquitetural (`docs/architecture.md`)** | **Base promovida para `main`**. Revisões na `dev` | Conferir §7.3–7.4, §8.5 e §13.1 junto de B1, B4/I3 e C1 |
-| **2** | **Fase 0 / Lotes 0.1–0.4 — Fundação base (`build-info`, `types`, `policy`, `session`, `control`, `xtask`)** | **Pendências na `dev`** (0 mutantes sobreviventes; ponto quiescente forjável, saúde não monotônica, `&mut PolicySet` no `Runtime`, `opt` confirmado errado — B3, C3–C5) | Corrigir B3 e C3–C5 |
-| **3** | **Fase 0 / Lote 0.5 — `viberden-memory-model`** | **Bloqueado na `dev`** (B1: pouso compara o `WorkSeq` do ticket em vez do da extensão; desenho corrigido em §7.3; C8 e P1) | Corrigir B1 com alias entre donos, inclusive no mesmo submit |
-| **4** | **Fase 0 / Lote 0.6 — `.vrtrace` + `viberden-gpu-vk` mínimo (headless) + `viberden-cli replay`** | **Pendências na `dev`** (present além da área inicializada — B2; sobreposição interna — B4; log de `present_filter` diverge do blit, imagem apresentada sem hash, sync validation desligada, `PassTracker` descartado, quirk 535 sem evidência — I1–I6, C1–C2, C6–C7, C9, P4) | Corrigir seção Imagem; depois GPU física Windows (NVIDIA + AMD) |
+| **1** | **Desenho arquitetural (`docs/architecture.md`)** | **Base promovida para `main`**. Revisões na `dev` (§7.2–§7.4, §8.1, §8.4–§8.6.1, §9–§9.1, §10.2–§10.3, §13.1) | Atualizar §3, §5.3 e §8.4 conforme fechamento do Bloco 2 |
+| **2** | **Fase 0 / Lotes 0.1–0.4 — Fundação base (`build-info`, `types`, `policy`, `session`, `control`, `xtask`)** | **B3 fechado na `dev`** (wrapper controlado do `rustc`); pendentes **C3–C5** e alinhamento de `async_pipeline_compile` (§8.6.1) | Fechar C3–C5 e `async_pipeline_compile` em commits separados |
+| **3** | **Fase 0 / Lote 0.5 — `viberden-memory-model`** | **B1 (entre submits) + base de C8 fechados na `dev`**; pendentes delta de `5b98073` (`(WorkSeq, ordinal)` no mesmo submit), **C8** restante e **P1** (pós-trace) | Fechar `(WorkSeq, ordinal)` em B1 e C8 restante (`watch_write_span` + remoção de dono) |
+| **4** | **Fase 0 / Lote 0.6 — `.vrtrace` + `viberden-gpu-vk` mínimo (headless) + `viberden-cli replay`** | **B2, B4 e I1–I6 fechados na `dev`** (clear integral, sem auto-sobreposição/alias VB, filtro por valor, imagem intermediária + hash pré-WSI, Sync Validation, negociação RGBA8/BGRA8); pendentes **C1**, **C2**, **C6**, **C7**, **C9 + P4** | Fechar C1 (§7.4/§8.1), C7, C6, C9+P4 e C2; depois GPU física Windows (NVIDIA + AMD) |
 | **5** | **Fase 1 — Andaime Switch 1 (64-bit)** | **Próximo da fila** | `InterpA64` + FFI `dynarmic-base` (`verify-base`) + kernel HOS mínimo + `nxdiag.nro` + `amberlith.nro` + 1 jogo 64-bit simples (`dynarmic-fast` só entra na Fase 2 atrás da porta de §6.2) |
 
 **Decisões da revisão cruzada:**

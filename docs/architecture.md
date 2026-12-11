@@ -573,20 +573,19 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
     enquanto alguma extensão viva a cruzar. Uma escrita posterior do mesmo dono substitui
     só a interseção. Extensões de donos diferentes coexistem.
   - `page_landings`: fences de pouso em voo indexados por `(página, dono)`, permitindo esperar
-    apenas os donos ativos no pouso (`effective_wait_fence_seq`) e limpar por dono/fence;
+    apenas os donos ativos no pouso e limpar por dono/fence;
   - `landed_work_seq`: por faixa de bytes, a posição mais recente das escritas que já
     pousaram na RAM do guest — é o que impede um pouso velho de sobrescrever um novo (§7.3, regra 1);
-  - `live_resources`: contagem/presença de recursos vivos por domínio (`register_live_resource` /
-    `unregister_live_resource` e `set_read_trap_mode` devolvem `ProtectionBatch` para que
-    `ReadTrapMode::Verify` rebaixe/restaure páginas com recursos vivos para `NoAccess`);
+  - `live_resources`: presença de recursos vivos por domínio; alterações de recursos vivos e do modo
+    de read-trap devolvem um lote de proteções para que `ReadTrapMode::Verify` rebaixe ou restaure
+    páginas cobertas para `NoAccess`;
   - `mapping_epoch`: `MappingEpoch` para detectar remapeamentos/aliasing.
 - **Invariante de *quiet state*:** página com write-watch desprotege na primeira escrita CPU e só
   rearma quando a GPU voltar a cacheá-la (evita storm de page faults que derruba de ~50 para 6 FPS).
-  **Registrar observador e rearmar são operações diferentes:** `watch(owner, faixa)` e
-  `unwatch(owner)` acompanham a vida do recurso (idempotentes por dono: registrar o mesmo dono duas
-  vezes não soma), e `rearm(faixa)` só leva `Quiet` → `Armed` sem mexer em dono. Com uma operação
-  só, rearmar a cada reenvio vaza a contagem e deixa a página protegida depois que o recurso morre
-  (achado da revisão de 2026-12-10 em `arm_write_watch`).
+  **Registrar observador e rearmar são operações diferentes:** registrar/desregistrar o observador
+  acompanha a vida do recurso (idempotente por dono: registrar o mesmo dono duas vezes não soma), e
+  rearmar só leva `Quiet` → `Armed` sem mexer em dono. Com uma operação só, rearmar a cada reenvio
+  vaza a contagem e deixa a página protegida depois que o recurso morre.
 - **Uma máquina de estados de proteção por página, não planos independentes.** Estados:
   `Untracked` → `Armed` (write-watch) → `Quiet` (escrita vista, desprotegida) e `Producer`
   (sem acesso até pousar) → `Landing(GpuFenceSeq)` → `Untracked`/`Armed`; `Volatile` fica
@@ -605,19 +604,17 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
      160 MB que a GPU preenche, e sincronizar a página pôs bytes velhos sobre os da GPU
      (`Longshot/gpu/vk/wb_learn.h:1-12`). Com `land-first` cada uma dessas escritas é uma ida e
      volta à GPU; `overlay` decide-se, conferido por `verify`, no primeiro trace com o padrão;
-  3. **desarme por geração, sub-faixa, dono e fence concluída:** o pouso valida e copia o staging
-     para a RAM do guest **antes** de comitar a transição no `PageLedger` (`complete_readback_landing` /
-     `complete_readback_landing_with`), preservando produtor armado e retry em caso de falha de
-     staging; em seguida desarma apenas sub-faixas **do dono do readback** com
-     posição até o corte da captura (§7.3), geração igual à do arme e `completed_fence_seq` explícita
-     (`disarm_gpu_producer_ranges` / `disarm_gpu_producer`), limpando `Landing` concluído em
-     qualquer sub-faixa e preservando `Producer` na página sempre que sub-faixas ou outro dono
-     sobreviverem (`page_would_keep_producer_after_landing`; evidência: `cef42c45`, `48125fe2`,
+  3. **desarme por geração, sub-faixa, dono e fence concluída:** o pouso pré-valida limites,
+     dependências de fence e transições e copia o staging para a RAM do guest **antes** de comitar
+     o desarme no `PageLedger`, preservando produtor armado e retry em caso de falha de staging; em
+     seguida desarma apenas sub-faixas **do dono do readback** com posição até o corte da captura
+     (§7.3), geração igual à do arme e `completed_fence_seq` explícita (aceitando várias gerações
+     disjuntas por página), limpando `Landing` concluído e recalculando a proteção final da página
+     uma única vez considerando todos os donos restantes (evidência: `cef42c45`, `48125fe2`,
      `939d342d`);
   4. **dono é identidade com faixa, não contagem nem bit**, quando mais de um recurso cobre a
      página (evidência: `e14fe404`). Contagem também quebra: zerar a contagem do domínio ao desarmar
-     um dono libera a metade da página que outro dono escreveu e ainda não pousou (achado da
-     revisão de 2026-12-10, `disarm_gpu_producer`);
+     um dono libera a metade da página que outro dono escreveu e ainda não pousou;
   5. transições de proteção são agrupadas por faixa contígua e puladas quando o estado não muda
      (evidência: `b2db1cfa`, `NtProtectVirtualMemory` em 4,0% da thread de GPU no Ocarina).
 - **Dois mapeamentos da RAM do guest:** a visão fastmem leva as proteções; a visão de serviço do
@@ -641,8 +638,8 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
 - **Oráculo do read-trap:** o `exact` arma só páginas `Producer` (o modo `owner` do `Vibeden`, que
   lá só virou padrão depois de um `verify` com mapa sombra e 6 correções: `f873a5e1`, `eb13ab21`).
   Aqui a política nasce com `ReadTrapMode::Verify` (confere, na leitura, os bytes do guest contra os
-  recursos vivos que cobrem a página, tratando leituras vazias via `EmptyRangeSkipped` /
-  `VerifySkipReason`) para que a marcação `Producer` tenha quem a desminta.
+  recursos vivos que cobrem a página, registrando leituras vazias por motivo explícito) para que a
+  marcação `Producer` tenha quem a desminta.
 - **Páginas reescritas todo quadro** pagam 1 fault por página por quadro no quiet state. Medido
   no `Vibeden` (§8.5): as escritas da CPU que alcançam um cache caem em 161 / 330 / 29 páginas
   distintas (Ocarina / FE / Bananza) — conjunto pequeno. A máquina reserva por isso o estado
@@ -681,16 +678,15 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
   3. Validar juntos ticket, faixas e tokens antes de alterar estado. Exigir cobertura
      inequívoca de cada byte solicitado pelo dono e geração capturados. Rejeitar lacunas,
      sobreposições nas faixas pedidas, domínio incorreto e tokens estranhos ou duplicados.
-  4. Pouso sobe `ContentEpoch` pelo ponto único de escrita, mas o consumidor (`decide_buffer_action`)
-     nunca reutiliza nem pula upload quando há produtor estrangeiro sobreposto
-     (`ForeignProducerOverlap::Overlapping`) ou cópia `Cache` ainda sem época enviada
-     (`device_content_epoch = None`), reenviando somente as sub-faixas sem produtor ativo do dono
-     (`plan_unproduced_upload_ranges`); reenviar o recurso inteiro por cima de bytes da GPU ainda
-     não pousados é o defeito que o §7.2 regra 2 já proíbe para a CPU.
+  4. Pouso sobe `ContentEpoch` pelo ponto único de escrita, mas o consumidor nunca reutiliza nem
+     pula upload quando há produtor estrangeiro sobreposto ou cópia `Cache` ainda sem época enviada,
+     reenviando somente as sub-faixas sem produtor ativo do dono; reenviar o recurso inteiro por
+     cima de bytes da GPU ainda não pousados é o defeito que o §7.2 regra 2 já proíbe para a CPU.
 - Se o guest lê pela CPU (via read-trap/callback) uma página `Producer`/`Landing`, o sistema espera
   o fence efetivo (`max(landing_fence, producer_fence_seq)`), baixa os bytes exatos da GPU para a RAM
   do guest aplicando o contrato de pouso seguro acima e atualiza a visibilidade para
-  `GuestAuthoritative`.
+  `GuestAuthoritative` (uma nova leitura em seguida resolve bytes, aguarda uma fence identificada
+  ou devolve erro explícito, sem repetir indefinidamente a mesma trap).
 - **Leitura de produtor pela CPU é a espera mais cara medida** (§8.5): no Ocarina, 98 leituras/s
   que forçam sincronização × 2,96 ms = 5,3 ms por quadro (0,9 ms de fila até o ponto de sync +
   2,0 ms de GPU do host). Regras: (a) a espera vai só até o último escritor da faixa
@@ -982,6 +978,24 @@ estourar o L2 em `e7713307` → `346935d1`):
   - `WindowSurface(NativeWindowHandle)` — swapchain Vulkan na janela/slot do frontend;
   - `HeadlessTarget` (`VK_EXT_headless_surface` / offscreen) — replay `.vrtrace`, testes na nuvem
     e screenshots determinísticos.
+- **Negociação de superfície, filtragem e referência de saída:**
+  - O formato lógico RGBA8 do guest é separado do par negociado da superfície WSI: o apresentador
+    prefere `R8G8B8A8_UNORM`, faz fallback para `B8G8R8A8_UNORM` e exige `SRGB_NONLINEAR` em ambos,
+    demandando apenas `TRANSFER_DST` na swapchain e validando as capabilities de formato da operação
+    escolhida antes da gravação.
+  - O filtro espacial efetivo (`PresentFilterMode`) trafega por valor no `PresentPacket`
+    (`bilinear` → `LINEAR`, `nearest` → `NEAREST`; modos sem implementação falham fechado). O
+    apresentador grava sempre na imagem intermediária (`TRANSFER_DST | TRANSFER_SRC`) no formato e
+    tamanho negociados — usando cópia direta apenas com formato e extensão idênticos, ou blit para
+    mudança de canais e escala (isolando sub-retângulo em imagem auxiliar antes do filtro linear
+    para impedir vazamento de texels externos).
+  - A partir da imagem intermediária sincronizada saem uma cópia idêntica para a swapchain e outra
+    para staging (com sincronização explícita de reuso do buffer e visibilidade host). O digest
+    `XXH3-128` e as dimensões do frame são calculados sobre linhas compactas em RGBA8 canônico
+    (normalizando `BGRA8` em CPU) e identificados no log como referência **pré-WSI** (não verifica
+    o compositor do sistema operacional).
+  - Na suíte Vulkan e no replay com validação, as Validation Layers habilitam explicitamente
+    `SYNCHRONIZATION_VALIDATION` via `VkValidationFeaturesEXT` e falham fechado se ausente.
 
 ### 8.5 Carga e gargalos medidos no `Vibeden` (entrada do desenho, não meta)
 
@@ -1240,21 +1254,32 @@ formato v1.
   idênticos em `A` e `B` a partir do present `K`, validando a partir de arquivo temporário antes de
   publicar `B.vrtrace`.
   - **Restrições explícitas da Fase 0 (sintético sem upload/readback de imagem):**
-    - toda apresentação (`Present`) ou desenho com `LOAD` sobre alvo sem pixels definidos falha
-      fechado, tanto no `viberden-gpu-core` quanto no `viberden-gpu-vk` (rejeitando
-      `BeginDynamicRendering` com `clear_color: None` sobre `VK_IMAGE_LAYOUT_UNDEFINED`);
-    - qualquer `CpuWrite` cuja faixa física intersecte o lastro de uma imagem já em cache marca-a em
-      `cpu_dirty_images`; `DrawQuad` (mesmo com `pending_clear` anterior ao `CpuWrite`) e `Present`
-      falham fechado com `UnsupportedRecord` até que um `ClearColor` completo posterior limpe a marca
-      (upload de imagem RAM→GPU entra na Fase 1 junto ao readback);
+    - toda imagem exige clear integral no primeiro uso: clear parcial inicial, desenho com `LOAD`
+      ou `Present` sobre alvo ainda não inicializado integralmente falham fechado antes de gravar
+      comandos (estado provisório de layout e inicialização só é publicado após `vkQueueSubmit`
+      bem-sucedido e é descartado em aborto anterior; imagem recriada começa indefinida); após
+      inicialização integral, operações parciais que preservam o restante são permitidas;
+    - lastro físico com auto-sobreposição interna dentro da mesma imagem é recusado antes da
+      criação do handle (preservando aliases válidos da GMMU); leituras de vertex buffer cuja faixa
+      física traduzida intersecte imagem produzida pela GPU (inclusive clear pendente) falham
+      fechado;
+    - qualquer `CpuWrite` cuja faixa física intersecte o lastro de uma imagem já em cache marca-a
+      como suja pela CPU; `DrawQuad` (mesmo com clear pendente anterior ao `CpuWrite`) e `Present`
+      falham fechado até que um `ClearColor` integral posterior limpe a marca (upload de imagem
+      RAM→GPU entra na Fase 1 junto ao readback);
     - como o snapshot puro da Fase 0 captura mapeamentos GMMU, registradores, syncpoints e RAM do
       guest (sem materializar render targets que vivem apenas no backend Vulkan), `--record-from K`
       exige que todo alvo desenhado com `LOAD` ou apresentado a partir do quadro `K` tenha sido
       inicializado por `ClearColor` dentro do recorte (`>= K`); qualquer dependência de imagem
       renderizada antes do corte `K` rejeita o recorte explicitamente antes de publicar `B.vrtrace`;
-    - o `viberden-cli replay` da Fase 0 recusa qualquer `VIBERDEN_POLICY` que selecione modo efetivo
-      diferente do padrão síncrono (`exact`/`auto`/`off`) ou produza problema de resolução, para nunca
-      logar uma política não implementada como efetiva.
+      a assinatura pura do recorte compara identidade canônica do alvo (por lastro físico,
+      independente da numeração local de handles), extensão do pass, recorte, transformação,
+      extensão final, formato e filtro;
+    - o `viberden-cli replay` da Fase 0 aceita `present_filter=bilinear|nearest` (padrão
+      `bilinear`) e recusa `lanczos`/`fsr1` ou qualquer outra `VIBERDEN_POLICY` que selecione modo
+      efetivo diferente do padrão síncrono (`exact`/`auto`/`off`) ou produza problema de resolução,
+      para nunca logar uma política não implementada como efetiva; o relatório declara a referência
+      de hash como pré-WSI (sem verificar o compositor do OS).
     Na Fase 1/2, quando o backend sincronizar superfícies com a memória física via `PageLedger`,
     imagens pré-corte e uploads de `CpuWrite` passam a viver na RAM do snapshot.
 - **Privacidade e testes:** traces de jogos comerciais ficam fora do repositório; traces sintéticos
@@ -1322,16 +1347,19 @@ Inspirada em `Vibeden/src/common/policy.h`, com validação automática em teste
      nada, duas rodadas no Windows gastas).
 
 ### 10.2 Log obrigatório, saúde do guest e diagnósticos sem interferência
-- Toda sessão abre o log com um bloco fixo confirmado diretamente no binário final via
-  `viberden_build_info::include_binary_build_identity!()` (`OUT_DIR/viberden_binary_build_info.rs`
-  gerado pelo `build.rs` do próprio binário, sem vazar `cargo::rustc-env`; o `CURRENT` da biblioteca
-  fica `binary_confirmed=false` e falha fechado para benchmarks):
+- Toda sessão abre o log com um bloco fixo de identidade do binário final:
+  - confirmação binária produzida em build controlado pelo `xtask` com wrapper final do `rustc`,
+    observando os argumentos reais da invocação do executável em diretório de artefatos isolado e
+    fornecendo a prova ao compilador por variáveis lidas em tempo de compilação (`option_env!`);
+    o `build.rs` conserva apenas os metadados declarados pelo Cargo (sem servir de prova dos flags
+    finais), e builds avulsos continuam executáveis com `binary_confirmed=false`,
+    `benchmark_clean=false` e `opt=unknown` quando não há invocação controlada observada;
   - commit git + sufixo **`-dirty` obrigatório** se houver qualquer arquivo modificado no build
     (evidência: `Vibeden 3f34a7c`, binário sujo mentindo como limpo no log);
-  - perfil (`debug`/`release`), `opt_level` efetivo e `debug_assertions` efetivos (confrontados com
-    `cfg!(debug_assertions)` no binário e com overrides em `rustflags` — `-C`/`--codegen`, `-O`,
-    `--cfg debug_assertions` sticky — preservando fronteiras de `argv` vindas de
-    `CARGO_ENCODED_RUSTFLAGS`), `binary_confirmed=true` exigido junto a `opt >= 2` e
+  - perfil (`debug`/`release`), `opt_level` efetivo e `debug_assertions` efetivos (resolvendo flags
+    finais em ordem — `-C`/`--codegen`, `-O` como `3`, `--cfg debug_assertions` — confrontados com
+    `cfg!(debug_assertions)` no binário, invalidando a confirmação diante de argumentos indiretos ou
+    ambíguos), exigindo `binary_confirmed=true`, release limpo, `opt` em `{2, 3}` e
     `debug_assertions=false` para `benchmark_clean=true`, `rustflags` sanitizado (redação de
     `--remap-path-prefix` mesmo em caminhos Windows com espaço e escape de aspas/controles) e target
     triple;

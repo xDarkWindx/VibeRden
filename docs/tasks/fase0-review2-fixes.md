@@ -7,11 +7,14 @@ B → imagem → contrato → desempenho.
 
 ## Desenho para implementação na dev
 
-**Escopo proposto, ainda sem implementação.** Primeiro fechar B1–B4 e I1–I6. Incluir já
-a parte de C8 necessária a B1. Depois executar os demais contratos, P4 e os menores em
-commits separados por efeito. P1–P3 ficam para medição com traces representativos. A porta
-para a Fase 1 continua sujeita à revisão dos resultados. Atualizar a partir da ponta de
-`origin/dev` por fast-forward quando possível, preservando alterações locais.
+**Estado na `dev`:** Bloco 1 implementado na `dev` (`209ac9c`..`3f65126`: B1 por `WorkSeq` da
+extensão + base de C8, B2–B4 e I1–I6) com testes de regressão, `cargo-mutants` (0 sobreviventes no
+código tocado), `SYNCHRONIZATION_VALIDATION` no llvmpipe e `cargo xtask check` verde (446 testes em
+20 suítes). Restam o delta novo de `5b98073` em B1 (posição `(WorkSeq, ordinal da operação)` para
+aliases no mesmo submit e corte entre operações), o Bloco 2 (seções 4–7: C8 restante, C1, C7,
+C3–C5, C6, C9 + P4, C2, alinhamento de `async_pipeline_compile` e menores restantes) e a validação
+em GPU física Windows (NVIDIA + AMD). P1–P3 ficam para medição com traces representativos. A porta
+para a Fase 1 continua sujeita à revisão dos resultados.
 
 **Recorte para a revisão de caches** ([§7.4](../architecture.md#74-buffers-texturas-e-views-sobre-os-mesmos-bytes)
 e [§13.1](../architecture.md#131-aceite-de-caches-e-custo-do-quadro)).

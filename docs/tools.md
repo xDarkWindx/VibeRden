@@ -20,6 +20,7 @@ pulado conta como falha):
 cargo xtask check                 # verificação completa padrão da dev
 cargo xtask check --mutants       # inclui cargo-mutants no diff (código promovido)
 cargo xtask check --windows-only  # apenas cross-check x86_64-pc-windows-msvc
+cargo xtask build-cli [--release] # compila viberden-cli com wrapper final de confirmação (B3)
 ```
 
 O que `cargo xtask check` executa (conforme cada estágio existe no workspace):
@@ -37,12 +38,14 @@ O que `cargo xtask check` executa (conforme cada estágio existe no workspace):
 4. `cargo xtask check --mutants [--mutants-base <git-ref>]`: recusa árvores com arquivos
    Rust/workspace não rastreados ou diffs vazios, resolve a base via `git merge-base` e exige
    `caught > 0`, `missed == 0` e `timeout == 0`.
-5. Estágio `[6/6] replay` obrigatório (fail-closed): executa
+5. Estágio `[6/6] replay` obrigatório (fail-closed): compila `viberden-cli` em debug via build
+   controlado do `xtask` (wrapper final do `rustc`, diretório isolado) e executa
    `viberden-cli replay --synthetic-clear-quad` sobre `VK_EXT_headless_surface` com
-   `VK_LAYER_KHRONOS_validation` e round-trip `--record-from 2` (falhando fechado em erro de
-   validação, divergência de hash `XXH3-128`, 0 quadros ou ausência de `viberden-cli`/`viberden-policy`).
-   Validação de `viberden-shader` (`spirv-val` + testes estruturais do emissor) entra quando o
-   crate for criado.
+   `VK_LAYER_KHRONOS_validation` + `SYNCHRONIZATION_VALIDATION` (`VkValidationFeaturesEXT`) e
+   round-trip `--record-from 2` (exigindo identidade binária confirmada, referência pré-WSI
+   declarada, zero erros de validação, igualdade de dimensões e hash `XXH3-128` da saída
+   apresentada normalizada para RGBA8, e > 0 quadros). Validação de `viberden-shader`
+   (`spirv-val` + testes estruturais do emissor) entra quando o crate for criado.
 6. Verificação dos hashes de referência citados nos documentos (pendente após criação dos estágios).
 
 **Pré-requisitos de ambiente Linux headless (nuvem/container limpo):** os testes de `viberden-gpu-vk`,
@@ -121,13 +124,18 @@ viberden-cli shader compile <arquivo.vrshader> --dump-ir --dump-spirv --validate
 ## 4. Captura, Replay Determinístico e Medição (`viberden-cli replay`)
 
 ```sh
-# Replay headless (lavapipe na nuvem para lógica/VUID; GPU real no Windows para driver e velocidade):
+# Identidade de build confirmada (avulso sai com binary_confirmed=false; controlado via cargo xtask build-cli):
+viberden-cli build-info
+
+# Replay headless (lavapipe na nuvem para lógica/VUID/Sync; GPU real no Windows para driver e velocidade):
 viberden-cli replay <trace.vrtrace> --out <dir> [--frames N] [--validation]
 viberden-cli replay --synthetic-clear-quad --out <dir> [--frames N] [--width W] [--height H] [--validation]
+# Filtro espacial na Fase 0: VIBERDEN_POLICY=present_filter=bilinear|nearest (lanczos/fsr1 falham fechado).
+# O relatório declara `present_reference: pre_wsi_presented_rgba8 (does not verify OS compositor)`.
 
 # Verificação obrigatória de integridade (round-trip):
 viberden-cli replay A.vrtrace --record B.vrtrace --record-from 2 --out <dir> [--validation]
-# Exige hashes XXH3-128 idênticos de A e B a partir do frame 2.
+# Exige dimensões finais e hashes XXH3-128 idênticos de A e B a partir do frame 2.
 
 # Benchmark A/B contra âncora versionada (recusa build -dirty, máquina/config diferente ou svc_breaks > 0):
 viberden-cli bench --trace <trace.vrtrace> --baseline <bin_a> --candidate <bin_b> --runs 3

@@ -11,10 +11,11 @@ Atualizado: 2026-12-11 · branch `dev`
 ## 1. Marco atual e fila
 
 **Marco atual (Fase 0 — Fundação fechada na `dev`):** Lotes 0.1–0.6 concluídos na `dev`
-(`cargo xtask check` verde com 350 testes em 19 suítes, 7 crates puros cross-checked em Windows e
+(`cargo xtask check` verde com 374 testes em 19 suítes, 7 crates puros cross-checked em Windows e
 Android, estágio `[6/6] replay` ativo executando `.vrtrace` sintético clear + quad sobre
 `VK_EXT_headless_surface` + `VK_LAYER_KHRONOS_validation` com round-trip `--record-from 2` no
-llvmpipe; 0 mutantes sobreviventes em todos os sub-lotes; revisões independentes aprovadas).
+llvmpipe; 6 bloqueios da revisão externa `81ace2b` fechados com 0 mutantes sobreviventes e revisões
+independentes aprovadas).
 Próximo passo: porta para `main` (quando solicitada) e **Fase 1 — Andaime Switch 1 (64-bit)**.
 
 | Prioridade | Item | Estado | Próximo passo |
@@ -22,7 +23,7 @@ Próximo passo: porta para `main` (quando solicitada) e **Fase 1 — Andaime Swi
 | **1** | **Desenho arquitetural (`docs/architecture.md`)** | **Fechado e promovido para `main`** (costuras e contratos da Fase 0 atualizados na `dev`) | Concluído; Fase 0 fechada na `dev` |
 | **2** | **Fase 0 / Lotes 0.1–0.4 — Fundação base (`build-info`, `types`, `policy`, `session`, `control`, `xtask`)** | **Fechado na `dev`** (auditoria forense encerrada: `clippy::unreachable` negado, `opt_level`/rustflags no log, `SessionLifecycle` atômico, `SurfacePlan`, vínculo de `SessionId`, limites estruturais e `xtask` fail-closed com 0 mutantes sobreviventes) | Pronto para porta `main` / Fase 1 |
 | **3** | **Fase 0 / Lote 0.5 — `viberden-memory-model`** | **Fechado na `dev`** (auditoria forense encerrada: `AddressSpace::map` coalescido, `ContentEpochClock`, `watch_write_ranges`, `page_landings` por dono, `ReadTrapMode::Verify`, desarme por sub-faixa e guardas de produtor estrangeiro; 0 mutantes sobreviventes) | Pronto para porta `main` / Fase 1 |
-| **4** | **Fase 0 / Lote 0.6 — `.vrtrace` + `viberden-gpu-vk` mínimo (headless) + `viberden-cli replay`** | **Fechado na `dev`** (`viberden-gpu-core` `.vrtrace` v1 `lz4_flex` + `XXH3-128` + `TraceReplaySession` + `--record-from K`; `viberden-gpu-vk` Vulkan 1.3 `dynamicRendering`/`timelineSemaphore`/`VK_EXT_headless_surface` + Validation Layers; `viberden-cli replay` e estágio `[6/6] replay` ativos no `cargo xtask check`; 0 mutantes sobreviventes; cross-check Windows verde) | Validação em GPU física Windows (NVIDIA + AMD) quando disponível |
+| **4** | **Fase 0 / Lote 0.6 — `.vrtrace` + `viberden-gpu-vk` mínimo (headless) + `viberden-cli replay`** | **Fechado na `dev`** (`viberden-gpu-core` `.vrtrace` v1 `lz4_flex` + `XXH3-128` + `TraceReplaySession` + `--record-from K` com chave física e rejeição fail-closed de imagem não inicializada/pré-corte; `viberden-gpu-vk` Vulkan 1.3 `dynamicRendering`/`timelineSemaphore`/`VK_EXT_headless_surface` + Validation Layers com retenção de recursos em falha de espera/idle e rollback de handles abortados; `viberden-cli replay` com checagem de colisões + publicação atômica pós-round-trip e estágio `[6/6] replay` no `cargo xtask check`; 0 mutantes sobreviventes; cross-check Windows verde) | Validação em GPU física Windows (NVIDIA + AMD) quando disponível |
 | **5** | **Fase 1 — Andaime Switch 1 (64-bit)** | **Próximo da fila** | `InterpA64` + FFI `dynarmic-base` (`verify-base`) + kernel HOS mínimo + `nxdiag.nro` + `amberlith.nro` + 1 jogo 64-bit simples (`dynarmic-fast` só entra na Fase 2 atrás da porta de §6.2) |
 
 **Decisões da revisão cruzada:**

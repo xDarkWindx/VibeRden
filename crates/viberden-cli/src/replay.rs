@@ -823,6 +823,14 @@ mod tests {
         .unwrap();
         assert_eq!(explicit_defaults.mode_name(PolicyId::GpuThreading), "exact");
         assert_eq!(explicit_defaults.mode_name(PolicyId::MemoryLayout), "auto");
+        assert_eq!(
+            explicit_defaults.origin(PolicyId::GpuThreading),
+            viberden_policy::PolicyOrigin::EnvOrCli
+        );
+        assert_eq!(
+            explicit_defaults.origin(PolicyId::MemoryLayout),
+            viberden_policy::PolicyOrigin::EnvOrCli
+        );
 
         // Non-default modes unimplemented by Phase 0 headless replay fail closed (never log a lie).
         for (raw, expected) in [

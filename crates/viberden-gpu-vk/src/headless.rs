@@ -2064,6 +2064,35 @@ mod tests {
         ];
         let f2 = r.render_frame_packets(&next_load).unwrap();
         assert_eq!(f1.pixel_hash, f2.pixel_hash);
+
+        // 3. Cross-frame UNDEFINED guard: create img2 in frame 3 without clearing it, then reject
+        //    LOAD on img2 in frame 4 (testing `img.layout == UNDEFINED` outside `pending`).
+        let img2 = ih(2);
+        let create_unused_img2 = [
+            RP::CreateImage {
+                handle: img2,
+                width: 32,
+                height: 32,
+                format: PixelFormat::Rgba8Unorm,
+            },
+            mk_present(3, img, full32, 32, 32),
+        ];
+        r.render_frame_packets(&create_unused_img2).unwrap();
+        let bad_cross_frame_load = [
+            RP::BeginRenderPass {
+                target: img2,
+                width: 32,
+                height: 32,
+                clear_color: None,
+            },
+            RP::EndRenderPass,
+            mk_present(4, img2, full32, 32, 32),
+        ];
+        assert_eq!(
+            r.render_frame_packets(&bad_cross_frame_load).unwrap_err(),
+            VkBackendError::RecorderStateViolation("load_uninitialized_image")
+        );
+        assert!(r.images.contains_key(&img2));
         assert_eq!(r.finish().unwrap().error_count, 0);
     }
 }

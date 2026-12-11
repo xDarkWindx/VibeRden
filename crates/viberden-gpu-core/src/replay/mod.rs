@@ -2081,15 +2081,18 @@ mod tests {
             Err(expected_err.clone())
         );
 
-        // 2. Pending clear followed by overlapping CpuWrite fails on both DrawQuad and Present.
-        for draw_before_present in [true, false] {
+        // 2a. Dirty DrawQuad (both with and without pending_clear) fails in handle_draw itself:
+        //     re-clearing *after* DrawQuad ensures handle_present cannot mask a broken handle_draw.
+        for with_pending_clear in [true, false] {
             let mut w = seed_single_target_writer();
             push_submit(&mut w, 1, clear_target_words());
-            push_cpu_write(&mut w, 2, 0x1_00FF, vec![0x55]);
-            if draw_before_present {
-                push_submit(&mut w, 3, draw_target_words());
+            if !with_pending_clear {
+                push_present(&mut w, 1);
             }
-            push_present(&mut w, 1);
+            push_cpu_write(&mut w, 2, 0x1_00FF, vec![0x55]);
+            push_submit(&mut w, 3, draw_target_words());
+            push_submit(&mut w, 4, clear_target_words());
+            push_present(&mut w, if with_pending_clear { 1 } else { 2 });
             w.push_record(VrTraceRecord::End).unwrap();
             assert_eq!(
                 TraceReplaySession::new(ReplayLimits::default())
@@ -2098,6 +2101,19 @@ mod tests {
                 Err(expected_err.clone())
             );
         }
+
+        // 2b. Pending clear followed by overlapping CpuWrite + Present (without DrawQuad) fails closed.
+        let mut w2b = seed_single_target_writer();
+        push_submit(&mut w2b, 1, clear_target_words());
+        push_cpu_write(&mut w2b, 2, 0x1_00FF, vec![0x55]);
+        push_present(&mut w2b, 1);
+        w2b.push_record(VrTraceRecord::End).unwrap();
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document(&w2b.finish().unwrap()),
+            Err(expected_err)
+        );
 
         // 3. Re-clearing after CpuWrite clears the dirty mark and succeeds.
         let mut w3 = seed_single_target_writer();

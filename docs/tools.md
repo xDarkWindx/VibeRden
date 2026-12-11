@@ -36,9 +36,11 @@ O que `cargo xtask check` executa (conforme cada estágio existe no workspace):
 4. `cargo xtask check --mutants [--mutants-base <git-ref>]`: recusa árvores com arquivos
    Rust/workspace não rastreados ou diffs vazios, resolve a base via `git merge-base` e exige
    `caught > 0`, `missed == 0` e `timeout == 0`.
-5. Validação de `viberden-shader` (`spirv-val` + testes estruturais do emissor) e replay headless
-   de traces sintéticos (`.vrtrace` + `VK_LAYER_KHRONOS_validation` + round-trip), conforme seus
-   crates forem entrando no workspace.
+5. Estágio `[6/6] replay` ativo: executa `viberden-cli replay --synthetic-clear-quad` sobre
+   `VK_EXT_headless_surface` com `VK_LAYER_KHRONOS_validation` e round-trip `--record-from 2`
+   (falhando fechado em erro de validação, divergência de hash `XXH3-128` ou 0 quadros).
+   Validação de `viberden-shader` (`spirv-val` + testes estruturais do emissor) entra quando o
+   crate for criado.
 6. Verificação dos hashes de referência citados nos documentos (pendente após criação dos estágios).
 
 ---
@@ -114,9 +116,10 @@ viberden-cli shader compile <arquivo.vrshader> --dump-ir --dump-spirv --validate
 ```sh
 # Replay headless (lavapipe na nuvem para lógica/VUID; GPU real no Windows para driver e velocidade):
 viberden-cli replay <trace.vrtrace> --out <dir> [--frames N] [--validation]
+viberden-cli replay --synthetic-clear-quad --out <dir> [--frames N] [--width W] [--height H] [--validation]
 
 # Verificação obrigatória de integridade (round-trip):
-viberden-cli replay A.vrtrace --record B.vrtrace --record-from 2 --out <dir>
+viberden-cli replay A.vrtrace --record B.vrtrace --record-from 2 --out <dir> [--validation]
 # Exige hashes XXH3-128 idênticos de A e B a partir do frame 2.
 
 # Benchmark A/B contra âncora versionada (recusa build -dirty, máquina/config diferente ou svc_breaks > 0):

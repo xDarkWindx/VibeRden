@@ -432,18 +432,45 @@ pub(crate) fn cmd_copy_or_blit_and_readback(
     Ok(())
 }
 
-/// Performs a named timeline-semaphore wait (`vkWaitSemaphores`, zero `vkDeviceWaitIdle`).
-pub(crate) fn wait_timeline_semaphore(
+/// Classification of a Vulkan wait/idle result (`VUID-00922` / `VUID-00045` retention guard).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WaitOutcome {
+    Completed,
+    DeviceLost,
+    StillInFlight(E),
+}
+
+/// Classifies a Vulkan wait/idle return code into completed, device-lost, or still-in-flight.
+pub(crate) fn classify_wait_result(op: &'static str, res: Result<(), vk::Result>) -> WaitOutcome {
+    match res {
+        Ok(()) => WaitOutcome::Completed,
+        Err(vk::Result::ERROR_DEVICE_LOST) => WaitOutcome::DeviceLost,
+        Err(code) => WaitOutcome::StillInFlight(vk_err(op, code)),
+    }
+}
+
+/// Performs a raw named timeline-semaphore wait (`vkWaitSemaphores`, zero `vkDeviceWaitIdle`).
+pub(crate) fn wait_timeline_semaphore_raw(
     dev: &ash::Device,
     timeline: vk::Semaphore,
     value: GpuFenceSeq,
-) -> Res<()> {
+) -> Result<(), vk::Result> {
     let (sems, vals) = ([timeline], [value.get()]);
     let info = vk::SemaphoreWaitInfo::default()
         .semaphores(&sems)
         .values(&vals);
     // SAFETY: `dev` has `timelineSemaphore` enabled and `timeline` is a live timeline semaphore.
-    unsafe { dev.wait_semaphores(&info, u64::MAX) }.map_err(|e| vk_err("vkWaitSemaphores", e))
+    unsafe { dev.wait_semaphores(&info, u64::MAX) }
+}
+
+/// Performs a named timeline-semaphore wait (`vkWaitSemaphores`, zero `vkDeviceWaitIdle`).
+#[cfg(test)]
+pub(crate) fn wait_timeline_semaphore(
+    dev: &ash::Device,
+    timeline: vk::Semaphore,
+    value: GpuFenceSeq,
+) -> Res<()> {
+    wait_timeline_semaphore_raw(dev, timeline, value).map_err(|e| vk_err("vkWaitSemaphores", e))
 }
 
 #[cfg(test)]
@@ -458,11 +485,11 @@ mod tests {
     use viberden_types::{FrameId, GpuFenceSeq, ImageHandle};
 
     use super::{
-        LayoutSyncSpec, QuadDrawArgs, ValidatedPresentPlan, buf_bar, cmd_begin_color_rendering,
-        cmd_copy_buffer_with_barriers, cmd_copy_or_blit_and_readback, cmd_draw_quad,
-        cmd_image_barrier, layout_transition_sync, validate_draw_vb_range,
-        validate_frame_present_multiplicity, validate_present_bounds, validate_upload_range,
-        wait_timeline_semaphore,
+        LayoutSyncSpec, QuadDrawArgs, ValidatedPresentPlan, WaitOutcome, buf_bar,
+        classify_wait_result, cmd_begin_color_rendering, cmd_copy_buffer_with_barriers,
+        cmd_copy_or_blit_and_readback, cmd_draw_quad, cmd_image_barrier, layout_transition_sync,
+        validate_draw_vb_range, validate_frame_present_multiplicity, validate_present_bounds,
+        validate_upload_range, wait_timeline_semaphore,
     };
     use crate::resources::{
         VkBufferEntry, VkImageEntry, create_quad_pipeline, create_quad_pipeline_layout,
@@ -1032,7 +1059,12 @@ mod tests {
 
         fn finish(mut self) {
             let dev = self.ctx.handles().unwrap().device().unwrap();
-            self.sc_slot.take().unwrap().destroy(&self.ctx);
+            self.sc_slot
+                .take()
+                .unwrap()
+                .try_destroy(&self.ctx)
+                .map_err(|b| b.1)
+                .unwrap();
             // SAFETY: Timeline fence completed; destroys test pipeline before layout.
             unsafe { dev.destroy_pipeline(self.pipeline, None) };
             // SAFETY: Pipeline destroyed; destroys test layout.
@@ -1216,5 +1248,37 @@ mod tests {
         assert!(wait_res.is_ok());
         assert!(was_signaled);
         assert_eq!(ctx.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn classify_wait_result_distinguishes_completed_device_lost_and_still_in_flight() {
+        assert_eq!(
+            classify_wait_result("vkWaitSemaphores", Ok(())),
+            WaitOutcome::Completed
+        );
+        assert_eq!(
+            classify_wait_result("vkWaitSemaphores", Err(vk::Result::ERROR_DEVICE_LOST)),
+            WaitOutcome::DeviceLost
+        );
+        assert_eq!(
+            classify_wait_result(
+                "vkWaitSemaphores",
+                Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+            ),
+            WaitOutcome::StillInFlight(VkBackendError::VulkanApi {
+                op: "vkWaitSemaphores",
+                code: vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw(),
+            })
+        );
+        assert_eq!(
+            classify_wait_result(
+                "vkDeviceWaitIdle",
+                Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+            ),
+            WaitOutcome::StillInFlight(VkBackendError::VulkanApi {
+                op: "vkDeviceWaitIdle",
+                code: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.as_raw(),
+            })
+        );
     }
 }

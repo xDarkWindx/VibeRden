@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ash::vk;
 
+use crate::cmd_ops::{WaitOutcome, classify_wait_result};
 use crate::context_probe::{
     InstanceAvail, ValidationSinkInner, build_device_facts, check_instance_api_version,
     check_validation_report, cstr_str, debug_messenger_info, is_graphics_queue_family,
@@ -52,19 +53,26 @@ impl VkContextHandles {
         self.device.as_ref().ok_or_else(destroyed_err)
     }
 
-    fn destroy(self) {
+    pub(crate) fn destroy_with_wait(
+        self,
+        wait_device: impl FnOnce(&ash::Device) -> Result<(), vk::Result>,
+    ) -> Result<(), E> {
+        let mut device_lost = false;
         if let Some(dev) = self.device {
-            // SAFETY: Single-owner shutdown drain (`DrainingBackend`) before child teardown.
-            let _ = unsafe { dev.device_wait_idle() };
+            match classify_wait_result("vkDeviceWaitIdle", wait_device(&dev)) {
+                WaitOutcome::Completed => {}
+                WaitOutcome::DeviceLost => device_lost = true,
+                WaitOutcome::StillInFlight(err) => return Err(err),
+            }
             if self.timeline_semaphore != vk::Semaphore::null() {
-                // SAFETY: Device is idle and `timeline_semaphore` belongs to `dev`.
+                // SAFETY: Device is idle (or lost) and `timeline_semaphore` belongs to `dev`.
                 unsafe { dev.destroy_semaphore(self.timeline_semaphore, None) };
             }
             if self.command_pool != vk::CommandPool::null() {
-                // SAFETY: Device is idle; destroying `command_pool` frees `command_buffer`.
+                // SAFETY: Device is idle (or lost); destroying `command_pool` frees `command_buffer`.
                 unsafe { dev.destroy_command_pool(self.command_pool, None) };
             }
-            // SAFETY: All child handles created on `dev` have been destroyed.
+            // SAFETY: All child handles created on `dev` have been destroyed and device is idle (or lost).
             unsafe { dev.destroy_device(None) };
         }
         if self.surface != vk::SurfaceKHR::null() {
@@ -77,6 +85,10 @@ impl VkContextHandles {
         }
         // SAFETY: All child handles of `self.instance` are destroyed; `validation_sink` stays alive.
         unsafe { self.instance.destroy_instance(None) };
+        if device_lost {
+            return Err(vk_err("vkDeviceWaitIdle", vk::Result::ERROR_DEVICE_LOST));
+        }
+        Ok(())
     }
 }
 
@@ -85,7 +97,10 @@ struct InitGuard(Option<VkContextHandles>);
 impl Drop for InitGuard {
     fn drop(&mut self) {
         if let Some(h) = self.0.take() {
-            h.destroy();
+            let _ = h.destroy_with_wait(|dev| {
+                // SAFETY: Single-owner init-rollback drain before destroying handles.
+                unsafe { dev.device_wait_idle() }
+            });
         }
     }
 }
@@ -397,17 +412,32 @@ impl VkHeadlessContext {
     }
 
     /// Destroys all Vulkan handles in reverse order and fails closed on teardown errors/leaks.
-    pub fn finish(mut self) -> Res<ValidationReport> {
-        self.destroy_handles();
+    pub fn finish(self) -> Result<ValidationReport, E> {
+        self.finish_with_wait(|dev| {
+            // SAFETY: Single-owner shutdown drain before destroying device and instance.
+            unsafe { dev.device_wait_idle() }
+        })
+    }
+
+    pub(crate) fn finish_with_wait(
+        mut self,
+        wait_device: impl FnOnce(&ash::Device) -> Result<(), vk::Result>,
+    ) -> Result<ValidationReport, E> {
+        let destroy_res = self.destroy_handles_with_wait(wait_device);
         let (report, first_err) = self.sink_snapshot();
+        destroy_res?;
         check_validation_report(&report, first_err.as_deref())?;
         Ok(report)
     }
 
-    fn destroy_handles(&mut self) {
-        if let Some(h) = self.handles.take() {
-            h.destroy();
-        }
+    pub(crate) fn destroy_handles_with_wait(
+        &mut self,
+        wait_device: impl FnOnce(&ash::Device) -> Result<(), vk::Result>,
+    ) -> Result<(), E> {
+        let Some(h) = self.handles.take() else {
+            return Ok(());
+        };
+        h.destroy_with_wait(wait_device)
     }
 
     pub(crate) fn handles(&self) -> Res<&VkContextHandles> {
@@ -434,7 +464,10 @@ impl fmt::Debug for VkHeadlessContext {
 
 impl Drop for VkHeadlessContext {
     fn drop(&mut self) {
-        self.destroy_handles();
+        let _ = self.destroy_handles_with_wait(|dev| {
+            // SAFETY: Single-owner shutdown drain before destroying device and instance.
+            unsafe { dev.device_wait_idle() }
+        });
     }
 }
 
@@ -574,7 +607,11 @@ mod tests {
         live_h.device = saved_dev;
         ctx.handles = Some(live_h);
 
-        ctx.destroy_handles();
+        ctx.destroy_handles_with_wait(|dev| {
+            // SAFETY: Single-owner shutdown drain in test before verifying destroyed handle state.
+            unsafe { dev.device_wait_idle() }
+        })
+        .unwrap();
         assert_eq!(ctx.handles().err(), Some(destroyed_err()));
         assert!(format!("{ctx:?}").contains("active: false"));
 
@@ -666,5 +703,52 @@ mod tests {
             VkHeadlessContext::new(&invalid_name).unwrap_err(),
             VkBackendError::InvalidExtensionName(s("VK_BAD-NAME"))
         );
+    }
+
+    #[test]
+    fn destroy_with_wait_skips_teardown_on_in_flight_and_tears_down_on_device_lost() {
+        // 1. DeviceLost destroys all handles in reverse order cleanly and propagates ERROR_DEVICE_LOST.
+        let ctx_lost = VkHeadlessContext::new(&base_config(true)).unwrap();
+        let sink_lost = Arc::clone(&ctx_lost.validation_sink);
+        let lost_err = ctx_lost
+            .finish_with_wait(|dev| {
+                // SAFETY: Real idle drain before returning synthetic `ERROR_DEVICE_LOST` in test.
+                unsafe { dev.device_wait_idle() }.unwrap();
+                Err(vk::Result::ERROR_DEVICE_LOST)
+            })
+            .unwrap_err();
+        assert_eq!(
+            lost_err,
+            VkBackendError::VulkanApi {
+                op: "vkDeviceWaitIdle",
+                code: vk::Result::ERROR_DEVICE_LOST.as_raw(),
+            }
+        );
+        assert_eq!(sink_lost.lock().unwrap().error_count, 0);
+
+        // 2. StillInFlight skips vkDestroyDevice/vkDestroyInstance so a live child fence causes 0 VUID errors.
+        let ctx_busy = VkHeadlessContext::new(&base_config(true)).unwrap();
+        let sink_busy = Arc::clone(&ctx_busy.validation_sink);
+        // SAFETY: Intentional live child fence; if `destroy_device` were called, validation would error.
+        let _live_fence = unsafe {
+            ctx_busy
+                .handles()
+                .unwrap()
+                .device()
+                .unwrap()
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        }
+        .unwrap();
+        let busy_err = ctx_busy
+            .finish_with_wait(|_| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY))
+            .unwrap_err();
+        assert_eq!(
+            busy_err,
+            VkBackendError::VulkanApi {
+                op: "vkDeviceWaitIdle",
+                code: vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw(),
+            }
+        );
+        assert_eq!(sink_busy.lock().unwrap().error_count, 0);
     }
 }

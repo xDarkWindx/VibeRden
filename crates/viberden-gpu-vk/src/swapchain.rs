@@ -7,6 +7,7 @@
 use ash::vk;
 use viberden_gpu_core::PixelFormat;
 
+use crate::cmd_ops::{WaitOutcome, classify_wait_result};
 use crate::context::VkHeadlessContext;
 use crate::context_probe::vk_err;
 use crate::resources::dev_handles;
@@ -115,23 +116,49 @@ pub(crate) struct HeadlessSwapchain {
 impl HeadlessSwapchain {
     fn destroy_handles(self, dev: &ash::Device) {
         if self.acquire_fence != vk::Fence::null() {
-            // SAFETY: Queue is idle and `self.acquire_fence` was created on `dev`.
+            // SAFETY: Queue/device is idle (or lost) and `self.acquire_fence` was created on `dev`.
             unsafe { dev.destroy_fence(self.acquire_fence, None) };
         }
         for sem in self.render_finished {
-            // SAFETY: Queue is idle and each `render_finished` semaphore was created on `dev`.
+            // SAFETY: Queue/device is idle (or lost) and each semaphore was created on `dev`.
             unsafe { dev.destroy_semaphore(sem, None) };
         }
-        // SAFETY: Queue is idle and `self.swapchain` was created on `dev` via `self.loader`.
+        // SAFETY: Queue/device is idle (or lost) and `self.swapchain` was created on `dev`.
         unsafe { self.loader.destroy_swapchain(self.swapchain, None) };
     }
 
-    pub(crate) fn destroy(self, ctx: &VkHeadlessContext) {
-        if let Ok((h, dev)) = dev_handles(ctx) {
-            // SAFETY: Single-owner teardown drain on `h.queue` before destroying swapchain/syncs.
-            let _ = unsafe { dev.queue_wait_idle(h.queue) };
-            self.destroy_handles(dev);
+    /// Destroys swapchain handles after the caller already confirmed `vkDeviceWaitIdle`
+    /// returned `Completed` or `DeviceLost`.
+    pub(crate) fn destroy_after_device_idle(self, dev: &ash::Device) {
+        self.destroy_handles(dev);
+    }
+
+    /// Drains the graphics queue via `wait_queue` and destroys swapchain/sync handles only on
+    /// `Completed | DeviceLost`; on `StillInFlight`, returns `Err(Box::new((self, err)))` untouched.
+    pub(crate) fn try_destroy_with_wait(
+        self,
+        ctx: &VkHeadlessContext,
+        wait_queue: impl FnOnce(&ash::Device, vk::Queue) -> Result<(), vk::Result>,
+    ) -> Result<(), Box<(Self, E)>> {
+        let (h, dev) = match dev_handles(ctx) {
+            Ok(pair) => pair,
+            Err(err) => return Err(Box::new((self, err))),
+        };
+        match classify_wait_result("vkQueueWaitIdle", wait_queue(dev, h.queue)) {
+            WaitOutcome::Completed | WaitOutcome::DeviceLost => {
+                self.destroy_handles(dev);
+                Ok(())
+            }
+            WaitOutcome::StillInFlight(err) => Err(Box::new((self, err))),
         }
+    }
+
+    /// Drains the graphics queue via `vkQueueWaitIdle` and destroys swapchain/sync handles.
+    pub(crate) fn try_destroy(self, ctx: &VkHeadlessContext) -> Result<(), Box<(Self, E)>> {
+        self.try_destroy_with_wait(ctx, |dev, queue| {
+            // SAFETY: Single-owner teardown drain on `queue` before destroying swapchain/syncs.
+            unsafe { dev.queue_wait_idle(queue) }
+        })
     }
 }
 
@@ -636,7 +663,11 @@ mod tests {
         ensure_swapchain(&ctx, &mut slot, &mut hook, 128, 96, PixelFormat::Rgba8Unorm).unwrap();
         assert_eq!(hook.create_count(), 4);
 
-        slot.take().unwrap().destroy(&ctx);
+        slot.take()
+            .unwrap()
+            .try_destroy(&ctx)
+            .map_err(|b| b.1)
+            .unwrap();
         hook.suspend();
         hook.detach().unwrap();
 
@@ -713,7 +744,11 @@ mod tests {
         assert_eq!(slot.as_ref().unwrap().swapchain, active_handle);
 
         // Destroy + Active hook with empty slot rejects (`SwapchainNotSuspended`); suspend + recreate passes.
-        slot.take().unwrap().destroy(&ctx);
+        slot.take()
+            .unwrap()
+            .try_destroy(&ctx)
+            .map_err(|b| b.1)
+            .unwrap();
         assert_eq!(
             ensure_swapchain(&ctx, &mut slot, &mut hook, 48, 48, PixelFormat::Rgba8Unorm),
             Err(VkBackendError::SwapchainNotSuspended)
@@ -723,11 +758,59 @@ mod tests {
         ensure_swapchain(&ctx, &mut slot, &mut hook, 48, 48, PixelFormat::Rgba8Unorm).unwrap();
         assert_eq!(hook.create_count(), 2);
 
-        slot.take().unwrap().destroy(&ctx);
+        slot.take()
+            .unwrap()
+            .try_destroy(&ctx)
+            .map_err(|b| b.1)
+            .unwrap();
         hook.suspend();
         hook.detach().unwrap();
 
         let report = ctx.finish().unwrap();
         assert_eq!(report.error_count, 0);
+    }
+
+    #[test]
+    fn try_destroy_with_wait_retains_on_in_flight_and_destroys_on_device_lost_and_idle() {
+        let ctx = val_ctx();
+        let mut slot: Option<HeadlessSwapchain> = None;
+        let mut hook = SwapchainHookState::new();
+
+        ensure_swapchain(&ctx, &mut slot, &mut hook, 64, 64, PixelFormat::Rgba8Unorm).unwrap();
+        let sc = slot.take().unwrap();
+        let orig_handle = sc.swapchain;
+
+        // StillInFlight returns `Err(Box::new((sc, err)))` without destroying the swapchain.
+        let (sc_kept, err) = *sc
+            .try_destroy_with_wait(&ctx, |_, _| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY))
+            .err()
+            .unwrap();
+        assert_eq!(sc_kept.swapchain, orig_handle);
+        assert_eq!(
+            err,
+            VkBackendError::VulkanApi {
+                op: "vkQueueWaitIdle",
+                code: vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw(),
+            }
+        );
+
+        // Subsequent real `try_destroy` drains and frees all swapchain handles cleanly.
+        sc_kept.try_destroy(&ctx).map_err(|b| b.1).unwrap();
+        hook.suspend();
+
+        // DeviceLost destroys swapchain handles cleanly (permitted by Vulkan spec).
+        ensure_swapchain(&ctx, &mut slot, &mut hook, 64, 64, PixelFormat::Rgba8Unorm).unwrap();
+        let sc2 = slot.take().unwrap();
+        sc2.try_destroy_with_wait(&ctx, |dev, q| {
+            // SAFETY: Real queue idle before returning synthetic `ERROR_DEVICE_LOST` in test.
+            unsafe { dev.queue_wait_idle(q) }.unwrap();
+            Err(vk::Result::ERROR_DEVICE_LOST)
+        })
+        .map_err(|b| b.1)
+        .unwrap();
+        hook.suspend();
+        hook.detach().unwrap();
+
+        assert_eq!(ctx.finish().unwrap().error_count, 0);
     }
 }

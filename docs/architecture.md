@@ -577,8 +577,8 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
     de donos diferentes, coexistem;
   - `page_landings`: fences de pouso em voo indexados por `(página, dono)`, permitindo esperar
     apenas os donos ativos no pouso (`effective_wait_fence_seq`) e limpar por dono/fence;
-  - `landed_work_seq`: por faixa de bytes, o maior `WorkSeq` cujos bytes já pousaram na RAM do
-    guest — é o que impede um pouso velho de sobrescrever um novo (§7.3, regra 1);
+  - `landed_work_seq`: por faixa de bytes, o maior `WorkSeq` **de extensão** cujos bytes já
+    pousaram na RAM do guest — é o que impede um pouso velho de sobrescrever um novo (§7.3, regra 1);
   - `live_resources`: contagem/presença de recursos vivos por domínio (`register_live_resource` /
     `unregister_live_resource` e `set_read_trap_mode` devolvem `ProtectionBatch` para que
     `ReadTrapMode::Verify` rebaixe/restaure páginas com recursos vivos para `NoAccess`);
@@ -668,10 +668,14 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
 - **Invariante de pouso seguro (mata corridas `SB2-B2` e `D1-B1` pela raiz):** todo readback
   carrega o par `(source_work_seq: WorkSeq, guest_content_epoch: ContentEpoch)` capturado na
   emissão:
-  1. **Por byte, não por página:** os bytes do readback pousam numa sub-faixa somente se nenhuma
-     extensão viva sobre **aqueles bytes** tem `WorkSeq > source_work_seq` e se o
-     `landed_work_seq` daqueles bytes não é maior que `source_work_seq` (nova escrita GPU venceu a
-     cópia em voo, ainda no ar ou já pousada; evidência: `Vibeden 384a544d`, `07291c61`). Escrita
+  1. **Por byte, não por página:** cada sub-faixa pousa com o `WorkSeq` **da extensão do dono que
+     produziu aqueles bytes**, nunca com um valor único do ticket (um ticket cobre extensões de
+     `WorkSeq` diferentes e o chamador não decide a ordem). Os bytes pousam somente se nenhuma
+     extensão viva sobre **aqueles bytes** tem `WorkSeq` maior que o da extensão e se o
+     `landed_work_seq` daqueles bytes também não é maior; ao pousar, `landed_work_seq` grava o
+     `WorkSeq` da extensão (nova escrita GPU venceu a cópia em voo, ainda no ar ou já pousada;
+     evidência: `Vibeden 384a544d`, `07291c61`; contraexemplo: buffer A em `ws5` e imagem B
+     aliasada em `ws7`, ambos com `source=7` — A pousa por cima de B). Escrita
      nova da GPU em outra parte da mesma página não descarta estes bytes; pouso fora de ordem é
      correto por construção, sem a API supor ordem de fence. Bytes pulados contam por motivo
      (`newer_gpu_write`, `newer_landing`, `inactive_owner`, `cpu_write`).

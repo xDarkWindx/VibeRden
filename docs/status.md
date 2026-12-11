@@ -10,21 +10,18 @@ Atualizado: 2026-12-11 · branch `dev`
 
 ## 1. Marco atual e fila
 
-**Marco atual (Fase 0 — Fundação fechada na `dev`):** Lotes 0.1–0.6 concluídos na `dev`
-(`cargo xtask check` verde com 401 testes em 19 suítes, 7 crates puros cross-checked em Windows e
-Android + 3 crates Rust não-puros sem ponte C++ em Windows com `clippy -D warnings`, estágio `[6/6] replay`
-obrigatório executando `.vrtrace` sintético clear + quad sobre `VK_EXT_headless_surface` +
-`VK_LAYER_KHRONOS_validation` com round-trip `--record-from 2` no llvmpipe; revisões externas
-`81ace2b` e auditorias `07830b6` e `197676d` — todos os 9 achados — fechadas com 0 mutantes
-sobreviventes e revisões independentes aprovadas).
-Próximo passo: porta para `main` (quando solicitada) e **Fase 1 — Andaime Switch 1 (64-bit)**.
+**Marco atual (Fase 0 — Fundação reaberta na `dev`):** Lotes 0.1–0.6 implementados e
+`cargo xtask check` verde (401 testes em 19 suítes, `[6/6] replay` no llvmpipe com validação), mas a
+revisão de `e5a80ad..bc35bfd` achou 3 bloqueantes (pouso de readback, present além da área
+inicializada, `opt` confirmado diferente do aplicado) e pendências de imagem, contrato e desempenho — lista em [`docs/tasks/fase0-review2-fixes.md`](tasks/fase0-review2-fixes.md).
+Próximo passo: fechar B1–B3 e a seção Imagem; só então porta para `main` e **Fase 1**.
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Desenho arquitetural (`docs/architecture.md`)** | **Fechado e promovido para `main`** (costuras e contratos da Fase 0 atualizados na `dev`) | Concluído; Fase 0 fechada na `dev` |
-| **2** | **Fase 0 / Lotes 0.1–0.4 — Fundação base (`build-info`, `types`, `policy`, `session`, `control`, `xtask`)** | **Fechado na `dev`** (auditorias encerradas: `BuildIdentity` confirmado no binário final via `OUT_DIR` com `rustflags` em `argv` exato, `--codegen` e `--cfg debug_assertions` sticky; `SessionLifecycle` atômico com `Unclean` em `remaining_armed > 0` invalidando benchmark; `SurfacePlan` vinculado a revisão e `SessionId`; `QuiescentPoint` obrigatório sem `policies_mut`; `xtask` fail-closed exigindo `binary_confirmed=true`; 0 mutantes sobreviventes) | Pronto para porta `main` / Fase 1 |
-| **3** | **Fase 0 / Lote 0.5 — `viberden-memory-model`** | **Fechado na `dev`** (auditorias encerradas: `AddressSpace::map` coalescido, `ContentEpochClock`, `watch_write_ranges`, `page_landings` por dono, `ReadTrapMode::Verify`, pouso transacional `complete_readback_landing_with` preservando retry em falha de staging e desarme parcial com `completed_fence_seq`; 0 mutantes sobreviventes) | Pronto para porta `main` / Fase 1 |
-| **4** | **Fase 0 / Lote 0.6 — `.vrtrace` + `viberden-gpu-vk` mínimo (headless) + `viberden-cli replay`** | **Fechado na `dev`** (`viberden-gpu-core` `.vrtrace` v1 `lz4_flex` + `XXH3-128` + `TraceReplaySession` + `--record-from K` com chave física e rejeição fail-closed de imagem não inicializada, pré-corte ou suja por `CpuWrite` sem re-clear; `viberden-gpu-vk` Vulkan 1.3 `dynamicRendering`/`timelineSemaphore`/`VK_EXT_headless_surface` + Validation Layers rejeitando `LOAD` em imagem `UNDEFINED`, com retenção em falha de espera/idle e rollback de handles abortados; `viberden-cli replay` rejeitando políticas não-padrão não implementadas na Fase 0, com checagem de colisões + publicação atômica pós-round-trip e `[6/6] replay` obrigatório; 0 mutantes sobreviventes; cross-check Windows `clippy -D warnings` verde em todos os 10 crates Rust) | Validação em GPU física Windows (NVIDIA + AMD) quando disponível |
+| **1** | **Desenho arquitetural (`docs/architecture.md`)** | **Fechado e promovido para `main`** (§7.3 regra 1 corrigida na `dev`) | Podar nomes de símbolo que envelhecem (`AGENTS.md` §5) |
+| **2** | **Fase 0 / Lotes 0.1–0.4 — Fundação base (`build-info`, `types`, `policy`, `session`, `control`, `xtask`)** | **Pendências na `dev`** (0 mutantes sobreviventes; ponto quiescente forjável, saúde não monotônica, `&mut PolicySet` no `Runtime`, `opt` confirmado errado — B3, C3–C5) | Corrigir B3 e C3–C5 |
+| **3** | **Fase 0 / Lote 0.5 — `viberden-memory-model`** | **Bloqueado na `dev`** (B1: pouso compara o `WorkSeq` do ticket em vez do da extensão; desenho corrigido em §7.3; C8 e P1) | Corrigir B1 com teste de alias entre donos |
+| **4** | **Fase 0 / Lote 0.6 — `.vrtrace` + `viberden-gpu-vk` mínimo (headless) + `viberden-cli replay`** | **Pendências na `dev`** (present além da área inicializada — B2; log de `present_filter` diverge do blit, imagem apresentada sem hash, sync validation desligada, `PassTracker` descartado, quirk 535 sem evidência — I1–I6, C1–C2, C6–C7, C9) | Corrigir seção Imagem; depois GPU física Windows (NVIDIA + AMD) |
 | **5** | **Fase 1 — Andaime Switch 1 (64-bit)** | **Próximo da fila** | `InterpA64` + FFI `dynarmic-base` (`verify-base`) + kernel HOS mínimo + `nxdiag.nro` + `amberlith.nro` + 1 jogo 64-bit simples (`dynarmic-fast` só entra na Fase 2 atrás da porta de §6.2) |
 
 **Decisões da revisão cruzada:**

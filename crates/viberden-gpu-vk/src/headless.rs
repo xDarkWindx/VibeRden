@@ -16,10 +16,10 @@ use viberden_gpu_core::{PipelineKind, PresentPacket, RenderPacket, ReplayOutcome
 use viberden_types::{BufferHandle, FrameId, GpuFenceSeq, ImageHandle, PipelineHandle};
 
 use crate::cmd_ops::{
-    QuadDrawArgs, ValidatedPresentPlan, cmd_begin_color_rendering, cmd_copy_buffer_with_barriers,
-    cmd_copy_or_blit_and_readback, cmd_draw_quad, cmd_image_barrier, validate_draw_vb_range,
-    validate_frame_present_multiplicity, validate_present_bounds, validate_upload_range,
-    wait_timeline_semaphore,
+    QuadDrawArgs, ValidatedPresentPlan as Plan, cmd_begin_color_rendering,
+    cmd_copy_buffer_with_barriers, cmd_copy_or_blit_and_readback, cmd_draw_quad, cmd_image_barrier,
+    validate_draw_vb_range, validate_frame_present_multiplicity, validate_present_bounds,
+    validate_upload_range, wait_timeline_semaphore,
 };
 use crate::context_probe::vk_err;
 use crate::resources::{
@@ -31,15 +31,10 @@ use crate::{
     VkBackendError as E, VkHeadlessContext,
 };
 
-type Res<T> = Result<T, E>;
 type PendingLayouts = BTreeMap<ImageHandle, Lay>;
-type PrepOut = (
-    vk::Image,
-    Lay,
-    ValidatedPresentPlan,
-    VkBufferEntry,
-    GpuFenceSeq,
-);
+type PrepOut = (vk::Image, Lay, Plan, VkBufferEntry, GpuFenceSeq);
+
+struct SubmittedPresent(u32, vk::Semaphore);
 
 /// Single rendered headless frame with deterministic RGBA8 pixels and XXH3-128 hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +62,10 @@ const fn viol(reason: &'static str) -> E {
     E::RecorderStateViolation(reason)
 }
 
+const fn unk(kind: &'static str) -> E {
+    E::UnknownResourceHandle(kind)
+}
+
 const fn finished_err() -> E {
     vk_err("renderer_finished", vk::Result::ERROR_DEVICE_LOST)
 }
@@ -92,7 +91,7 @@ pub struct VkHeadlessRenderer {
 
 impl VkHeadlessRenderer {
     /// Creates a headless renderer owning `context` and a shared quad `VkPipelineLayout`.
-    pub fn new(context: VkHeadlessContext) -> Res<Self> {
+    pub fn new(context: VkHeadlessContext) -> Result<Self, E> {
         let pipeline_layout = create_quad_pipeline_layout(&context)?;
         let pol = context.policy();
         let recorder = RecorderState::new(pol.caps, pol.force_strict_vb_rebind);
@@ -146,7 +145,7 @@ impl VkHeadlessRenderer {
         self.abort_pre_acquire(stagings);
     }
 
-    fn destroy_resources(&mut self) -> Res<()> {
+    fn destroy_resources(&mut self) -> Result<(), E> {
         let Some(ctx) = self.context.as_ref() else {
             return Ok(());
         };
@@ -178,7 +177,7 @@ impl VkHeadlessRenderer {
     }
 
     /// Destroys all child Vulkan resources, closes `VkHeadlessContext`, and fails closed on leaks.
-    pub fn finish(mut self) -> Res<ValidationReport> {
+    pub fn finish(mut self) -> Result<ValidationReport, E> {
         let wait_res = self.destroy_resources();
         let ctx_res = self.context.take().ok_or_else(finished_err)?.finish();
         wait_res?;
@@ -191,7 +190,7 @@ impl VkHeadlessRenderer {
         off: u64,
         data: &[u8],
         stagings: &mut Vec<VkBufferEntry>,
-    ) -> Res<()> {
+    ) -> Result<(), E> {
         let sz = validate_upload_range(off, data.len(), dst.size_bytes)?;
         let (h, dev) = dev_handles(ctx)?;
         let host = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
@@ -212,7 +211,7 @@ impl VkHeadlessRenderer {
         action: &A<'_>,
         pending: &mut PendingLayouts,
         stagings: &mut Vec<VkBufferEntry>,
-    ) -> Res<()> {
+    ) -> Result<(), E> {
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
         let cb = h.command_buffer;
@@ -256,7 +255,7 @@ impl VkHeadlessRenderer {
                 offset_bytes: off,
                 data,
             } => {
-                let dst = self.buffers.get(&id).ok_or(viol("unknown_buffer_handle"))?;
+                let dst = self.buffers.get(&id).ok_or(unk("BufferHandle"))?;
                 Self::apply_upload(ctx, dst, off, data, stagings)?;
             }
             A::BeginDynamicRendering {
@@ -265,7 +264,7 @@ impl VkHeadlessRenderer {
                 height: ht,
                 clear_color: cc,
             } => {
-                let img = self.images.get(&t).ok_or(viol("unknown_image_handle"))?;
+                let img = self.images.get(&t).ok_or(unk("ImageHandle"))?;
                 let old = pending.get(&t).copied().unwrap_or(img.layout);
                 cmd_image_barrier(dev, cb, img.image, old, Lay::COLOR_ATTACHMENT_OPTIMAL)?;
                 cmd_begin_color_rendering(dev, cb, img, w, ht, cc)?;
@@ -278,14 +277,8 @@ impl VkHeadlessRenderer {
                 vertex_count: vc,
                 binds,
             } => {
-                let &pipe = self
-                    .pipelines
-                    .get(&p)
-                    .ok_or(viol("unknown_pipeline_handle"))?;
-                let vb = self
-                    .buffers
-                    .get(&vb_id)
-                    .ok_or(viol("unknown_buffer_handle"))?;
+                let &pipe = self.pipelines.get(&p).ok_or(unk("PipelineHandle"))?;
+                let vb = self.buffers.get(&vb_id).ok_or(unk("BufferHandle"))?;
                 validate_draw_vb_range(off, vc, vb.size_bytes)?;
                 let pass = self
                     .recorder
@@ -310,11 +303,12 @@ impl VkHeadlessRenderer {
         Ok(())
     }
 
-    fn prepare_present(&mut self, pkt: &PresentPacket, pending: &PendingLayouts) -> Res<PrepOut> {
-        let img = self
-            .images
-            .get(&pkt.target)
-            .ok_or(viol("unknown_image_handle"))?;
+    fn prepare_present(
+        &mut self,
+        pkt: &PresentPacket,
+        pending: &PendingLayouts,
+    ) -> Result<PrepOut, E> {
+        let img = self.images.get(&pkt.target).ok_or(unk("ImageHandle"))?;
         if img.format != pkt.swapchain_format {
             return Err(E::UnsupportedSwapchainFormat(pkt.swapchain_format));
         }
@@ -356,7 +350,7 @@ impl VkHeadlessRenderer {
         pkt: &PresentPacket,
         prep: &PrepOut,
         pending: &mut PendingLayouts,
-    ) -> Res<(u32, vk::Semaphore)> {
+    ) -> Result<SubmittedPresent, E> {
         let (target_vk, old_lay, ref plan, ref readback, next_fence) = *prep;
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
@@ -401,7 +395,7 @@ impl VkHeadlessRenderer {
         // SAFETY: `h.queue`, `cb`, `timeline_semaphore`, and `render_done` belong to live `dev`.
         unsafe { dev.queue_submit(h.queue, &[sub], vk::Fence::null()) }
             .map_err(|e| vk_err("vkQueueSubmit", e))?;
-        Ok((img_idx, render_done))
+        Ok(SubmittedPresent(img_idx, render_done))
     }
 
     fn execute_present(
@@ -409,7 +403,7 @@ impl VkHeadlessRenderer {
         pkt: &PresentPacket,
         pending: &mut PendingLayouts,
         stagings: Vec<VkBufferEntry>,
-    ) -> Res<RenderedFrame> {
+    ) -> Result<RenderedFrame, E> {
         let prep = match self.prepare_present(pkt, pending) {
             Ok(p) => p,
             Err(e) => {
@@ -417,13 +411,14 @@ impl VkHeadlessRenderer {
                 return Err(e);
             }
         };
-        let (img_idx, render_done) = match self.acquire_and_submit(pkt, &prep, pending) {
-            Ok(v) => v,
-            Err(e) => {
-                self.abort_post_acquire(prep.3, stagings);
-                return Err(e);
-            }
-        };
+        let SubmittedPresent(img_idx, render_done) =
+            match self.acquire_and_submit(pkt, &prep, pending) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.abort_post_acquire(prep.3, stagings);
+                    return Err(e);
+                }
+            };
         for (&handle, &lay) in pending.iter() {
             if let Some(img) = self.images.get_mut(&handle) {
                 img.layout = lay;
@@ -473,7 +468,7 @@ impl VkHeadlessRenderer {
     }
 
     /// Executes a single presented frame's [`RenderPacket`] sequence headlessly.
-    pub fn render_frame_packets(&mut self, packets: &[RenderPacket]) -> Res<RenderedFrame> {
+    pub fn render_frame_packets(&mut self, packets: &[RenderPacket]) -> Result<RenderedFrame, E> {
         validate_frame_present_multiplicity(packets)?;
         let (cb, dev_begin) = {
             let (h, dev) = dev_handles(self.context.as_ref().ok_or_else(finished_err)?)?;
@@ -518,7 +513,10 @@ impl VkHeadlessRenderer {
     }
 
     /// Renders every frame in a Layer 1 [`ReplayOutcome`], enforcing `frame_id` parity.
-    pub fn render_replay_outcome(&mut self, outcome: &ReplayOutcome) -> Res<HeadlessRenderSummary> {
+    pub fn render_replay_outcome(
+        &mut self,
+        outcome: &ReplayOutcome,
+    ) -> Result<HeadlessRenderSummary, E> {
         let mut frames = Vec::with_capacity(outcome.frames.len());
         for frame in &outcome.frames {
             let rendered = self.render_frame_packets(&frame.packets)?;
@@ -838,36 +836,12 @@ mod tests {
 
     #[test]
     fn drop_without_finish_destroys_all_child_handles_cleanly() {
-        let ctx_drop = val_ctx();
-        let sink = ctx_drop.validation_sink_handle();
-        let mut r_drop = VkHeadlessRenderer::new(ctx_drop).unwrap();
-        let (img, rect32) = (
-            ih(0),
-            SurfaceRect {
-                x: 0,
-                y: 0,
-                width: 32,
-                height: 32,
-            },
-        );
-        r_drop
-            .render_frame_packets(&[
-                RP::CreateImage {
-                    handle: img,
-                    width: 32,
-                    height: 32,
-                    format: PixelFormat::Rgba8Unorm,
-                },
-                RP::BeginRenderPass {
-                    target: img,
-                    width: 32,
-                    height: 32,
-                    clear_color: Some([1.0, 1.0, 0.0, 1.0]),
-                },
-                RP::EndRenderPass,
-                mk_present(1, img, rect32, 32, 32),
-            ])
-            .unwrap();
+        let (r_drop, _, _, _) = seed_32x32_renderer();
+        let sink = r_drop.context().unwrap().validation_sink_handle();
+        assert!(!r_drop.buffers.is_empty());
+        assert!(!r_drop.images.is_empty());
+        assert!(!r_drop.pipelines.is_empty());
+        assert!(r_drop.swapchain.is_some());
         drop(r_drop);
         assert_eq!(sink.lock().unwrap().error_count, 0);
     }
@@ -915,19 +889,26 @@ mod tests {
         (r, img, pipe, vb)
     }
 
+    const fn r32(x: u32, y: u32, w: u32, h: u32) -> SurfaceRect {
+        SurfaceRect {
+            x,
+            y,
+            width: w,
+            height: h,
+        }
+    }
+
     #[test]
     fn fail_closed_create_and_multiplicity_errors_recover_cleanly() {
-        let (mut r, img, pipe, vb) = seed_32x32_renderer();
-        let full32 = SurfaceRect {
-            x: 0,
-            y: 0,
-            width: 32,
-            height: 32,
+        use VkBackendError::{
+            RecorderStateViolation as V, UnknownResourceHandle as U, UnsupportedPacket as P,
         };
+        let (mut r, img, pipe, vb) = seed_32x32_renderer();
+        let full32 = r32(0, 0, 32, 32);
         let pres = mk_present(2, img, full32, 32, 32);
-        let up = |buffer, data: &[u8]| RP::UploadBuffer {
+        let up = |buffer, offset_bytes, data: &[u8]| RP::UploadBuffer {
             buffer,
-            offset_bytes: 0,
+            offset_bytes,
             data: data.to_vec().into_boxed_slice(),
         };
         let begin = |target, width| RP::BeginRenderPass {
@@ -942,34 +923,55 @@ mod tests {
             height: 32,
             format,
         };
-        let cases: Vec<Vec<RP>> = vec![
-            vec![],
-            vec![pres.clone(), pres.clone()],
-            vec![pres.clone(), RP::EndRenderPass],
-            vec![
-                RP::CreateBuffer {
-                    handle: vb,
-                    size_bytes: 24,
-                    usage: BufferUsage::Vertex,
-                },
-                pres.clone(),
-            ],
-            vec![mk_img(img, PixelFormat::Rgba8Unorm), pres.clone()],
-            vec![
-                RP::CreatePipeline {
-                    handle: pipe,
-                    kind: PipelineKind::SyntheticColoredQuad,
-                },
-                pres.clone(),
-            ],
-            vec![mk_img(ih(1), PixelFormat::Bgra8Unorm), pres.clone()],
-            vec![up(vb, &[]), pres.clone()],
-            vec![up(bh(9), &[1, 2, 3, 4]), pres.clone()],
-            vec![begin(ih(9), 32), RP::EndRenderPass, pres.clone()],
-            vec![begin(img, 64), RP::EndRenderPass, pres],
+        let dup_buf = RP::CreateBuffer {
+            handle: vb,
+            size_bytes: 24,
+            usage: BufferUsage::Vertex,
+        };
+        let dup_pipe = RP::CreatePipeline {
+            handle: pipe,
+            kind: PipelineKind::SyntheticColoredQuad,
+        };
+        let cases = [
+            (vec![], V("frame_missing_present")),
+            (
+                vec![pres.clone(), pres.clone()],
+                V("frame_multiple_presents"),
+            ),
+            (
+                vec![pres.clone(), RP::EndRenderPass],
+                V("packet_after_present"),
+            ),
+            (vec![dup_buf, pres.clone()], V("duplicate_buffer_handle")),
+            (
+                vec![mk_img(img, PixelFormat::Rgba8Unorm), pres.clone()],
+                V("duplicate_image_handle"),
+            ),
+            (vec![dup_pipe, pres.clone()], V("duplicate_pipeline_handle")),
+            (
+                vec![mk_img(ih(1), PixelFormat::Bgra8Unorm), pres.clone()],
+                P("non_rgba8_image_format"),
+            ),
+            (vec![up(vb, 0, &[]), pres.clone()], V("upload_buffer_empty")),
+            (
+                vec![up(vb, 140, &[1, 2, 3, 4, 5]), pres.clone()],
+                V("upload_buffer_range_oob"),
+            ),
+            (
+                vec![up(bh(9), 0, &[1, 2, 3, 4]), pres.clone()],
+                U("BufferHandle"),
+            ),
+            (
+                vec![begin(ih(9), 32), RP::EndRenderPass, pres.clone()],
+                U("ImageHandle"),
+            ),
+            (
+                vec![begin(img, 64), RP::EndRenderPass, pres],
+                V("render_area_exceeds_image"),
+            ),
         ];
-        for packets in &cases {
-            assert!(r.render_frame_packets(packets).is_err());
+        for (packets, expected) in &cases {
+            assert_eq!(r.render_frame_packets(packets), Err(expected.clone()));
         }
         assert_eq!(
             r.images.get(&img).unwrap().layout,
@@ -994,13 +996,12 @@ mod tests {
 
     #[test]
     fn fail_closed_draw_present_and_replay_id_errors_recover_cleanly() {
-        let (mut r, img, pipe, vb) = seed_32x32_renderer();
-        let full32 = SurfaceRect {
-            x: 0,
-            y: 0,
-            width: 32,
-            height: 32,
+        use VkBackendError::{
+            RecorderStateViolation as V, UnknownResourceHandle as U,
+            UnsupportedSwapchainFormat as F,
         };
+        let (mut r, img, pipe, vb) = seed_32x32_renderer();
+        let full32 = r32(0, 0, 32, 32);
         let pres = mk_present(2, img, full32, 32, 32);
         let begin = RP::BeginRenderPass {
             target: img,
@@ -1021,43 +1022,44 @@ mod tests {
             swapchain_format: PixelFormat::Bgra8Unorm,
             free_present_slots: 2,
         }));
-
-        let cases: Vec<Vec<RP>> = vec![
-            vec![
-                RP::UploadBuffer {
-                    buffer: vb,
-                    offset_bytes: 0,
-                    data: quad,
-                },
-                begin.clone(),
-                mk_draw(ph(9), vb, 0, 6),
-                RP::EndRenderPass,
-                pres.clone(),
-            ],
-            vec![
-                begin.clone(),
-                mk_draw(pipe, bh(9), 0, 6),
-                RP::EndRenderPass,
-                pres.clone(),
-            ],
-            vec![begin, mk_draw(pipe, vb, 24, 6), RP::EndRenderPass, pres],
-            vec![mk_present(2, ih(9), full32, 32, 32)],
-            vec![mk_present(
-                2,
-                img,
-                SurfaceRect {
-                    x: 16,
-                    y: 0,
-                    width: 32,
-                    height: 32,
-                },
-                32,
-                32,
-            )],
-            vec![bad_fmt_pres],
+        let up_quad = RP::UploadBuffer {
+            buffer: vb,
+            offset_bytes: 0,
+            data: quad,
+        };
+        let cases = [
+            (
+                vec![
+                    up_quad,
+                    begin.clone(),
+                    mk_draw(ph(9), vb, 0, 6),
+                    RP::EndRenderPass,
+                    pres.clone(),
+                ],
+                U("PipelineHandle"),
+            ),
+            (
+                vec![
+                    begin.clone(),
+                    mk_draw(pipe, bh(9), 0, 6),
+                    RP::EndRenderPass,
+                    pres.clone(),
+                ],
+                U("BufferHandle"),
+            ),
+            (
+                vec![begin, mk_draw(pipe, vb, 24, 6), RP::EndRenderPass, pres],
+                V("draw_vertex_buffer_oob"),
+            ),
+            (vec![mk_present(2, ih(9), full32, 32, 32)], U("ImageHandle")),
+            (
+                vec![mk_present(2, img, r32(16, 0, 32, 32), 32, 32)],
+                V("present_guest_rect_oob"),
+            ),
+            (vec![bad_fmt_pres], F(PixelFormat::Bgra8Unorm)),
         ];
-        for packets in &cases {
-            assert!(r.render_frame_packets(packets).is_err());
+        for (packets, expected) in &cases {
+            assert_eq!(r.render_frame_packets(packets), Err(expected.clone()));
         }
         assert_eq!(
             r.images.get(&img).unwrap().layout,
@@ -1074,12 +1076,70 @@ mod tests {
         };
         assert_eq!(
             r.render_replay_outcome(&bad_outcome),
-            Err(VkBackendError::RecorderStateViolation(
-                "replay_frame_id_mismatch"
-            ))
+            Err(V("replay_frame_id_mismatch"))
         );
         assert!(matches!(finished_err(), VkBackendError::VulkanApi { .. }));
         assert_eq!(r.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn validation_leak_warning_and_frame_error_surface_from_renderer() {
+        use ash::vk;
+
+        // (a) Leaked child Vulkan handle on renderer's device makes `finish()` fail closed.
+        let (r_leak, _, _, _) = seed_32x32_renderer();
+        {
+            let dev = r_leak
+                .context()
+                .unwrap()
+                .handles()
+                .unwrap()
+                .device()
+                .unwrap();
+            let info = vk::BufferCreateInfo::default()
+                .size(64)
+                .usage(vk::BufferUsageFlags::TRANSFER_SRC);
+            // SAFETY: Intentionally creates an unfreed child buffer on live `dev` to prove leak detection.
+            let leaked = unsafe { dev.create_buffer(&info, None) }.unwrap();
+            assert_ne!(leaked, vk::Buffer::null());
+        }
+        assert!(matches!(
+            r_leak.finish(),
+            Err(VkBackendError::ValidationError(_))
+        ));
+
+        // (b) Warning recorded in validation sink is preserved in `finish()`'s `ValidationReport`.
+        let (r_warn, _, _, _) = seed_32x32_renderer();
+        {
+            let sink = r_warn.context().unwrap().validation_sink_handle();
+            sink.lock().unwrap().warning_count = 1;
+        }
+        let report = r_warn.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 1);
+
+        // (c) Validation error recorded in sink makes `render_frame_packets()` fail closed.
+        let (mut r_err, img, _, _) = seed_32x32_renderer();
+        {
+            let sink = r_err.context().unwrap().validation_sink_handle();
+            let mut guard = sink.lock().unwrap();
+            guard.error_count = 1;
+            guard.first_error = Some(String::from("synthetic_vuid_error"));
+        }
+        let full32 = SurfaceRect {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 32,
+        };
+        assert!(matches!(
+            r_err.render_frame_packets(&[mk_present(2, img, full32, 32, 32)]),
+            Err(VkBackendError::ValidationError(msg)) if msg.contains("synthetic_vuid_error")
+        ));
+        assert!(matches!(
+            r_err.finish(),
+            Err(VkBackendError::ValidationError(_))
+        ));
     }
 
     #[test]

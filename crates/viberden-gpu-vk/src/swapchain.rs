@@ -27,7 +27,11 @@ pub(crate) struct SwapchainSurfaceParams {
     pub(crate) present_mode: vk::PresentModeKHR,
 }
 
-/// Validates requested swapchain parameters against queried Vulkan surface capabilities/modes.
+/// Validates requested swapchain parameters against queried Vulkan surface capabilities/modes (`I6`).
+///
+/// Separates logical guest `PixelFormat::Rgba8Unorm` from the negotiated WSI pair: prefers
+/// `(R8G8B8A8_UNORM, SRGB_NONLINEAR)`, falls back to `(B8G8R8A8_UNORM, SRGB_NONLINEAR)`, rejects
+/// other color spaces, and requires only `TRANSFER_DST` usage on the surface.
 pub(crate) fn select_swapchain_surface_params(
     caps: &vk::SurfaceCapabilitiesKHR,
     formats: &[vk::SurfaceFormatKHR],
@@ -43,9 +47,13 @@ pub(crate) fn select_swapchain_surface_params(
     if format != PixelFormat::Rgba8Unorm {
         return Err(E::UnsupportedSwapchainFormat(format));
     }
-    let surf_fmt = formats
-        .iter()
-        .find(|f| f.format == vk::Format::R8G8B8A8_UNORM)
+    let find_srgb = |vk_fmt: vk::Format| {
+        formats
+            .iter()
+            .find(|f| f.format == vk_fmt && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
+    };
+    let surf_fmt = find_srgb(vk::Format::R8G8B8A8_UNORM)
+        .or_else(|| find_srgb(vk::Format::B8G8R8A8_UNORM))
         .ok_or(E::UnsupportedSwapchainFormat(format))?;
     if !caps
         .supported_usage_flags
@@ -101,6 +109,40 @@ pub(crate) fn select_swapchain_surface_params(
     })
 }
 
+/// Validates physical-device optimal-tiling format features required by the selected present op (`I6`).
+pub(crate) fn validate_present_format_features(
+    use_copy: bool,
+    needs_crop_aux: bool,
+    filter: vk::Filter,
+    guest_optimal: vk::FormatFeatureFlags,
+    dst_optimal: vk::FormatFeatureFlags,
+) -> Res<()> {
+    use vk::FormatFeatureFlags as Ff;
+
+    if !guest_optimal.contains(Ff::TRANSFER_SRC) {
+        return Err(E::MissingBaselineFeature("guest_format_transfer_src"));
+    }
+    if !dst_optimal.contains(Ff::TRANSFER_DST) || !dst_optimal.contains(Ff::TRANSFER_SRC) {
+        return Err(E::MissingBaselineFeature("present_format_transfer"));
+    }
+    if !use_copy {
+        if !guest_optimal.contains(Ff::BLIT_SRC) {
+            return Err(E::MissingBaselineFeature("guest_format_blit_src"));
+        }
+        if !dst_optimal.contains(Ff::BLIT_DST) {
+            return Err(E::MissingBaselineFeature("present_format_blit_dst"));
+        }
+        if filter == vk::Filter::LINEAR && !guest_optimal.contains(Ff::SAMPLED_IMAGE_FILTER_LINEAR)
+        {
+            return Err(E::MissingBaselineFeature("guest_format_linear_filter"));
+        }
+        if needs_crop_aux && !guest_optimal.contains(Ff::TRANSFER_DST) {
+            return Err(E::MissingBaselineFeature("guest_format_transfer_dst"));
+        }
+    }
+    Ok(())
+}
+
 /// Active `VK_KHR_swapchain` over `VK_EXT_headless_surface` with per-image present semaphores.
 pub(crate) struct HeadlessSwapchain {
     pub(crate) loader: ash::khr::swapchain::Device,
@@ -111,6 +153,7 @@ pub(crate) struct HeadlessSwapchain {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) format: PixelFormat,
+    pub(crate) vk_format: vk::Format,
 }
 
 impl HeadlessSwapchain {
@@ -344,6 +387,7 @@ pub(crate) fn ensure_swapchain(
         width,
         height,
         format,
+        vk_format: p.format,
     });
     Ok(())
 }
@@ -357,7 +401,7 @@ mod tests {
 
     use super::{
         HeadlessSwapchain, SwapchainSurfaceParams, ensure_swapchain,
-        select_swapchain_surface_params,
+        select_swapchain_surface_params, validate_present_format_features,
     };
     use crate::{
         SwapchainHookPhase, SwapchainHookState, VkBackendError, VkHeadlessConfig, VkHeadlessContext,
@@ -415,6 +459,7 @@ mod tests {
             select_swapchain_surface_params(c, f, &modes, w, h, fmt, 8192)
         };
 
+        // Pure negotiation: prefers RGBA8_UNORM + SRGB_NONLINEAR when both RGBA8 and BGRA8 exist.
         assert_eq!(
             sel(&caps, &fmts, 64, 32, PixelFormat::Rgba8Unorm).unwrap(),
             SwapchainSurfaceParams {
@@ -430,36 +475,25 @@ mod tests {
                 present_mode: vk::PresentModeKHR::FIFO,
             }
         );
-        // Even if a minimized/quirky surface reports `min_image_extent = (0, 0)`, zero fails closed.
+
         let mut zero_min = caps;
         zero_min.min_image_extent = vk::Extent2D {
             width: 0,
             height: 0,
         };
-        assert_eq!(
-            sel(&zero_min, &fmts, 0, 32, PixelFormat::Rgba8Unorm),
-            Err(VkBackendError::InvalidSwapchainExtent {
-                width: 0,
-                height: 32
-            })
-        );
-        assert_eq!(
-            sel(&zero_min, &fmts, 32, 0, PixelFormat::Rgba8Unorm),
-            Err(VkBackendError::InvalidSwapchainExtent {
-                width: 32,
-                height: 0
-            })
-        );
+        for (w, h) in [(0, 32), (32, 0)] {
+            assert_eq!(
+                sel(&zero_min, &fmts, w, h, PixelFormat::Rgba8Unorm),
+                Err(VkBackendError::InvalidSwapchainExtent {
+                    width: w,
+                    height: h
+                })
+            );
+        }
         assert_eq!(
             sel(&caps, &fmts, 32, 32, PixelFormat::Bgra8Unorm),
             Err(VkBackendError::UnsupportedSwapchainFormat(
                 PixelFormat::Bgra8Unorm
-            ))
-        );
-        assert_eq!(
-            sel(&caps, &fmts[..1], 32, 32, PixelFormat::Rgba8Unorm),
-            Err(VkBackendError::UnsupportedSwapchainFormat(
-                PixelFormat::Rgba8Unorm
             ))
         );
 
@@ -492,6 +526,130 @@ mod tests {
         }
         assert!(sel(&tight, &fmts, 16, 128, PixelFormat::Rgba8Unorm).is_ok());
         assert!(sel(&tight, &fmts, 128, 16, PixelFormat::Rgba8Unorm).is_ok());
+    }
+
+    #[test]
+    fn pure_select_swapchain_negotiates_bgra_srgb_and_transfer_dst_only() {
+        let caps = base_caps();
+        let modes = [vk::PresentModeKHR::FIFO];
+        let sel = |c: &vk::SurfaceCapabilitiesKHR, f: &[vk::SurfaceFormatKHR]| {
+            select_swapchain_surface_params(c, f, &modes, 32, 32, PixelFormat::Rgba8Unorm, 8192)
+        };
+        let bgra_srgb = [vk::SurfaceFormatKHR {
+            format: vk::Format::B8G8R8A8_UNORM,
+            color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        }];
+        let mut transfer_dst_only = caps;
+        transfer_dst_only.supported_usage_flags = vk::ImageUsageFlags::TRANSFER_DST;
+        let bgra_ok = sel(&transfer_dst_only, &bgra_srgb).unwrap();
+        assert_eq!(bgra_ok.format, vk::Format::B8G8R8A8_UNORM);
+        assert_eq!(bgra_ok.color_space, vk::ColorSpaceKHR::SRGB_NONLINEAR);
+
+        let bad_cs = [
+            vk::SurfaceFormatKHR {
+                format: vk::Format::R8G8B8A8_UNORM,
+                color_space: vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT,
+            },
+            vk::SurfaceFormatKHR {
+                format: vk::Format::B8G8R8A8_UNORM,
+                color_space: vk::ColorSpaceKHR::HDR10_ST2084_EXT,
+            },
+        ];
+        assert_eq!(
+            sel(&caps, &bad_cs),
+            Err(VkBackendError::UnsupportedSwapchainFormat(
+                PixelFormat::Rgba8Unorm
+            ))
+        );
+        let srgb_only = [vk::SurfaceFormatKHR {
+            format: vk::Format::R8G8B8A8_SRGB,
+            color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        }];
+        assert_eq!(
+            sel(&caps, &srgb_only),
+            Err(VkBackendError::UnsupportedSwapchainFormat(
+                PixelFormat::Rgba8Unorm
+            ))
+        );
+    }
+
+    #[test]
+    fn pure_validate_present_format_features_enforces_required_bits_per_operation() {
+        use VkBackendError::MissingBaselineFeature as Miss;
+        use vk::FormatFeatureFlags as Ff;
+
+        let copy_src = Ff::TRANSFER_SRC;
+        let copy_dst = Ff::TRANSFER_DST.bitor(Ff::TRANSFER_SRC);
+        assert_eq!(
+            validate_present_format_features(true, false, vk::Filter::LINEAR, copy_src, copy_dst),
+            Ok(())
+        );
+        assert_eq!(
+            validate_present_format_features(
+                true,
+                false,
+                vk::Filter::LINEAR,
+                Ff::empty(),
+                copy_dst
+            ),
+            Err(Miss("guest_format_transfer_src"))
+        );
+        assert_eq!(
+            validate_present_format_features(
+                true,
+                false,
+                vk::Filter::LINEAR,
+                copy_src,
+                Ff::TRANSFER_DST
+            ),
+            Err(Miss("present_format_transfer"))
+        );
+        assert_eq!(
+            validate_present_format_features(
+                true,
+                false,
+                vk::Filter::LINEAR,
+                copy_src,
+                Ff::TRANSFER_SRC
+            ),
+            Err(Miss("present_format_transfer"))
+        );
+
+        // Nearest blit requires BLIT_SRC + BLIT_DST, not SAMPLED_IMAGE_FILTER_LINEAR or TRANSFER_DST.
+        let blit_src = copy_src.bitor(Ff::BLIT_SRC);
+        let blit_dst = copy_dst.bitor(Ff::BLIT_DST);
+        assert_eq!(
+            validate_present_format_features(false, false, vk::Filter::NEAREST, blit_src, blit_dst),
+            Ok(())
+        );
+        assert_eq!(
+            validate_present_format_features(false, false, vk::Filter::NEAREST, copy_src, blit_dst),
+            Err(Miss("guest_format_blit_src"))
+        );
+        assert_eq!(
+            validate_present_format_features(false, false, vk::Filter::NEAREST, blit_src, copy_dst),
+            Err(Miss("present_format_blit_dst"))
+        );
+
+        // Linear blit additionally requires SAMPLED_IMAGE_FILTER_LINEAR; crop-aux requires TRANSFER_DST.
+        assert_eq!(
+            validate_present_format_features(false, false, vk::Filter::LINEAR, blit_src, blit_dst),
+            Err(Miss("guest_format_linear_filter"))
+        );
+        let lin_src = blit_src.bitor(Ff::SAMPLED_IMAGE_FILTER_LINEAR);
+        assert_eq!(
+            validate_present_format_features(false, false, vk::Filter::LINEAR, lin_src, blit_dst),
+            Ok(())
+        );
+        assert_eq!(
+            validate_present_format_features(false, true, vk::Filter::LINEAR, lin_src, blit_dst),
+            Err(Miss("guest_format_transfer_dst"))
+        );
+        let aux_src = lin_src.bitor(Ff::TRANSFER_DST);
+        assert_eq!(
+            validate_present_format_features(false, true, vk::Filter::LINEAR, aux_src, blit_dst),
+            Ok(())
+        );
     }
 
     #[test]

@@ -56,3 +56,54 @@ fn binary_entrypoint_rejects_unimplemented_phase0_policy() {
     assert!(!out_dir.join("summary.txt").exists());
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn binary_entrypoint_supports_present_filter_nearest_and_rejects_lanczos() {
+    let base = std::env::temp_dir().join(format!("viberden-cli-filter-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+
+    let ok_dir = base.join("nearest");
+    let ok = cli_cmd()
+        .env("VIBERDEN_POLICY", "present_filter=nearest")
+        .args([
+            "replay",
+            "--synthetic-clear-quad",
+            "--frames",
+            "1",
+            "--validation",
+            "--out",
+        ])
+        .arg(&ok_dir)
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let stdout = String::from_utf8(ok.stdout).unwrap();
+    assert!(
+        stdout.contains("present_filter=nearest(env)"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout
+            .contains("present_reference: pre_wsi_presented_rgba8 (does not verify OS compositor)"),
+        "stdout: {stdout}"
+    );
+
+    let bad_dir = base.join("lanczos");
+    let bad = cli_cmd()
+        .env("VIBERDEN_POLICY", "present_filter=lanczos")
+        .args(["replay", "--synthetic-clear-quad", "--frames", "1", "--out"])
+        .arg(&bad_dir)
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("present_filter=lanczos") && stderr.contains("not supported"),
+        "stderr: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

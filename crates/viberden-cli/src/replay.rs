@@ -390,9 +390,13 @@ pub(crate) fn resolve_cli_policy(
     for &id in PolicyId::ALL {
         let selected = res.effective.mode_name(id);
         let default = id.spec().default_mode;
-        if selected != default {
+        let supported = match id {
+            PolicyId::PresentFilter => matches!(selected, "bilinear" | "nearest"),
+            _ => selected == default,
+        };
+        if !supported {
             return Err(format!(
-                "VIBERDEN_POLICY: {}={} is not supported by Phase 0 headless replay (only default `{}` is implemented)",
+                "VIBERDEN_POLICY: {}={} is not supported by Phase 0 headless replay (default `{}`)",
                 id.spec().name,
                 selected,
                 default,
@@ -489,6 +493,10 @@ pub(crate) fn format_replay_report(
         run.validation_report.error_count,
         run.validation_report.warning_count,
     );
+    let _ = writeln!(
+        out,
+        "present_reference: pre_wsi_presented_rgba8 (does not verify OS compositor)"
+    );
     for q in &run.quirk_logs {
         let _ = writeln!(out, "quirk: {}", q.replace(['\r', '\n'], " "));
     }
@@ -527,9 +535,14 @@ fn load_trace(path: &Path, limits: &VrTraceLimits) -> Result<VrTraceDocument, St
     decode_trace(&bytes, limits).map_err(|e| err_ctx("decode trace", e))
 }
 
-fn replay_doc(doc: &VrTraceDocument, from: Option<NonZeroU64>) -> Result<ReplayOutcome, String> {
+fn replay_doc(
+    doc: &VrTraceDocument,
+    present_filter: viberden_policy::PresentFilterMode,
+    from: Option<NonZeroU64>,
+) -> Result<ReplayOutcome, String> {
     let sess = TraceReplaySession::new(ReplayLimits::default())
-        .map_err(|e| err_ctx("replay session", e))?;
+        .map_err(|e| err_ctx("replay session", e))?
+        .with_present_filter(present_filter);
     let res = match from {
         Some(from_frame) => sess.replay_document_from(
             doc,
@@ -594,6 +607,7 @@ pub(crate) fn run_replay(
     env_policy: Result<Option<String>, PolicyProblem>,
 ) -> Result<String, String> {
     let policies = resolve_cli_policy(env_policy)?;
+    let present_filter = policies.present_filter_mode();
     let input_file = match &args.input {
         TraceInput::File(p) => Some(p.as_path()),
         TraceInput::SyntheticClearQuad { .. } => None,
@@ -613,7 +627,11 @@ pub(crate) fn run_replay(
         } => build_synthetic_clear_quad_trace(frames.get(), width.get(), height.get())
             .map_err(|e| err_ctx("synthetic trace", e))?,
     };
-    let mut outcome_a = replay_doc(&doc_a, args.record.as_ref().map(|r| r.from_frame))?;
+    let mut outcome_a = replay_doc(
+        &doc_a,
+        present_filter,
+        args.record.as_ref().map(|r| r.from_frame),
+    )?;
     if let Some(limit) = args.frame_limit {
         let lim = usize::try_from(limit.get()).unwrap_or(usize::MAX);
         if lim > outcome_a.frames.len() {
@@ -639,7 +657,7 @@ pub(crate) fn run_replay(
             .map_err(|e| err_ctx("encode recorded trace", e))?;
         let (merged_report, cmp) =
             verify_and_publish_record_with(rec, &encoded, &run_a, |tmp_path| {
-                replay_doc(&load_trace(tmp_path, &limits)?, None)
+                replay_doc(&load_trace(tmp_path, &limits)?, present_filter, None)
                     .and_then(|outcome_b| render_outcome_digests(&outcome_b, args.validation))
             })?;
         run_a.validation_report = merged_report;
@@ -796,6 +814,9 @@ mod tests {
         assert!(rep.contains(
             "vulkan: device=\"gpu \\\"pro\\\" \\\\ line\\nnext\\rend\" driver=25.0.7.0 software=true validation=true validation_errors=0 validation_warnings=1\n"
         ));
+        assert!(rep.contains(
+            "present_reference: pre_wsi_presented_rgba8 (does not verify OS compositor)\n"
+        ));
         assert!(rep.contains("quirk: llvmpipe software oracle\n"));
         assert!(rep.contains("validation_warning: warn line1 line2 line3\n"));
         assert!(rep.contains("frames: 2\n"));
@@ -823,24 +844,37 @@ mod tests {
         assert_eq!(def, PolicySet::defaults());
 
         let explicit_defaults = resolve_cli_policy(Ok(Some(String::from(
-            "gpu_threading=exact,memory_layout=auto",
+            "gpu_threading=exact,memory_layout=auto,present_filter=nearest",
         ))))
         .unwrap();
         assert_eq!(explicit_defaults.mode_name(PolicyId::GpuThreading), "exact");
         assert_eq!(explicit_defaults.mode_name(PolicyId::MemoryLayout), "auto");
         assert_eq!(
+            explicit_defaults.present_filter_mode(),
+            viberden_policy::PresentFilterMode::Nearest
+        );
+        assert_eq!(
             explicit_defaults.origin(PolicyId::GpuThreading),
             viberden_policy::PolicyOrigin::EnvOrCli
         );
         assert_eq!(
-            explicit_defaults.origin(PolicyId::MemoryLayout),
+            explicit_defaults.origin(PolicyId::PresentFilter),
             viberden_policy::PolicyOrigin::EnvOrCli
+        );
+
+        let bilinear =
+            resolve_cli_policy(Ok(Some(String::from("present_filter=bilinear")))).unwrap();
+        assert_eq!(
+            bilinear.present_filter_mode(),
+            viberden_policy::PresentFilterMode::Bilinear
         );
 
         // Non-default modes unimplemented by Phase 0 headless replay fail closed (never log a lie).
         for (raw, expected) in [
             ("gpu_threading=split", "gpu_threading=split"),
             ("memory_layout=12gb", "memory_layout=12gb"),
+            ("present_filter=lanczos", "present_filter=lanczos"),
+            ("present_filter=fsr1", "present_filter=fsr1"),
             ("gpu_threading=verify,frame_gen=optical_flow", "frame_gen"),
             ("bogus_key=1", "bogus_key"),
         ] {

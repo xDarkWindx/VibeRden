@@ -751,14 +751,17 @@ fn parse_round_trip_line(rest: &str) -> Option<(u64, u64)> {
     (ok && f.next().is_none()).then_some((from, cmp))
 }
 
+const EXPECTED_PRESENT_REFERENCE_LINE: &str =
+    "present_reference: pre_wsi_presented_rgba8 (does not verify OS compositor)";
+
 pub(crate) fn parse_replay_stage_output(
     stdout: &str,
     min_frames: u64,
     expected_from_frame: u64,
     min_compared: u64,
 ) -> Result<ReplayStageSummary, String> {
-    let (mut build, mut policy, mut device, mut frames, mut round_trip) =
-        (None, None, None, None, None);
+    let (mut build, mut policy, mut device, mut present_ref, mut frames, mut round_trip) =
+        (None, None, None, None, None, None);
     let (mut count, mut prev_id, mut prev_seq) = (0u64, 0u64, 0u64);
     for line in stdout.lines() {
         if let Some(r) = line.strip_prefix("VibeRden build=") {
@@ -772,6 +775,9 @@ pub(crate) fn parse_replay_stage_output(
             set_once(&mut policy, (!r.trim().is_empty()).then_some(()), "policy")?;
         } else if let Some(r) = line.strip_prefix("vulkan: ") {
             set_once(&mut device, parse_vulkan_line(r), "vulkan:")?;
+        } else if line.starts_with("present_reference: ") {
+            let ok = (line == EXPECTED_PRESENT_REFERENCE_LINE).then_some(());
+            set_once(&mut present_ref, ok, "present_reference:")?;
         } else if let Some(r) = line.strip_prefix("frames: ") {
             let n = r.parse::<u64>().ok().filter(|&n| n > 0 && n >= min_frames);
             set_once(&mut frames, n, "frames:")?;
@@ -791,8 +797,8 @@ pub(crate) fn parse_replay_stage_output(
             return Err(format!("unexpected replay output line: {line}"));
         }
     }
-    let (Some(()), Some(()), Some(device_name), Some(frames), Some((from, compared))) =
-        (build, policy, device, frames, round_trip)
+    let (Some(()), Some(()), Some(device_name), Some(()), Some(frames), Some((from, compared))) =
+        (build, policy, device, present_ref, frames, round_trip)
     else {
         return Err(String::from("missing required replay summary line"));
     };
@@ -1566,6 +1572,9 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             String::from(
                 "vulkan: device=\"llvmpipe (LLVM 20.1.8, 256 bits)\" driver=0.0.1 software=true validation=true validation_errors=0 validation_warnings=0",
             ),
+            String::from(
+                "present_reference: pre_wsi_presented_rgba8 (does not verify OS compositor)",
+            ),
             String::from("frames: 3"),
             String::from("frame=1 extent=64x64 fence=1 xxh3=0123456789abcdef0123456789abcdef"),
             String::from("frame=2 extent=64x64 fence=2 xxh3=fedcba9876543210fedcba9876543210"),
@@ -1591,8 +1600,8 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             3,
             String::from("[Policy] safe_downgrade: read_trap=exact: host"),
         );
-        lines.insert(5, String::from("quirk: llvmpipe software renderer"));
-        lines.insert(6, String::from("validation_warning: benign loader warning"));
+        lines.insert(6, String::from("quirk: llvmpipe software renderer"));
+        lines.insert(7, String::from("validation_warning: benign loader warning"));
         let summary = parse_replay_stage_output(&join_lines(&lines), 3, 2, 2).unwrap();
         assert_eq!(
             summary,
@@ -1614,7 +1623,7 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         );
 
         let mut boundary = valid_replay_lines();
-        boundary[7] = String::from("round_trip: status=ok from_frame=3 compared=1");
+        boundary[8] = String::from("round_trip: status=ok from_frame=3 compared=1");
         let boundary_summary = parse_replay_stage_output(&join_lines(&boundary), 3, 3, 1).unwrap();
         assert_eq!(boundary_summary.round_trip_compared, 1);
     }
@@ -1653,7 +1662,7 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert!(parse_replay_stage_output("", 3, 2, 2).is_err());
         assert!(parse_replay_stage_output("   \n", 3, 2, 2).is_err());
 
-        for remove_idx in [0usize, 1, 2, 3, 7] {
+        for remove_idx in [0usize, 1, 2, 3, 4, 8] {
             let mut lines = valid_replay_lines();
             lines.remove(remove_idx);
             assert!(
@@ -1662,7 +1671,7 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             );
         }
 
-        for dup_idx in [0usize, 1, 2, 3, 7] {
+        for dup_idx in [0usize, 1, 2, 3, 4, 8] {
             let mut lines = valid_replay_lines();
             let dup = lines[dup_idx].clone();
             lines.push(dup);
@@ -1671,6 +1680,10 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                 "duplicate line at index {dup_idx} must fail"
             );
         }
+
+        let mut bad_ref = valid_replay_lines();
+        bad_ref[3] = String::from("present_reference: spoofed");
+        assert!(parse_replay_stage_output(&join_lines(&bad_ref), 3, 2, 2).is_err());
 
         for bad_build in [
             "VibeRden build=   ",
@@ -1695,31 +1708,31 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert!(err.contains("unexpected replay output line:"));
 
         let mut blank_line = valid_replay_lines();
-        blank_line.insert(3, String::new());
+        blank_line.insert(4, String::new());
         assert!(parse_replay_stage_output(&join_lines(&blank_line), 3, 2, 2).is_err());
     }
 
     #[test]
     fn parse_replay_stage_output_rejects_bad_frames_and_round_trip_invariants() {
         let mut zero_frames = valid_replay_lines();
-        zero_frames[3] = String::from("frames: 0");
-        zero_frames.drain(4..7);
+        zero_frames[4] = String::from("frames: 0");
+        zero_frames.drain(5..8);
         let zero_err = parse_replay_stage_output(&join_lines(&zero_frames), 0, 1, 0).unwrap_err();
         assert!(zero_err.contains("frames:"), "unexpected err: {zero_err}");
 
         let mut non_num_frames = valid_replay_lines();
-        non_num_frames[3] = String::from("frames: three");
+        non_num_frames[4] = String::from("frames: three");
         assert!(parse_replay_stage_output(&join_lines(&non_num_frames), 3, 2, 2).is_err());
 
         assert!(parse_replay_stage_output(&join_lines(&valid_replay_lines()), 4, 2, 2).is_err());
 
         let mut too_few_frame_lines = valid_replay_lines();
-        too_few_frame_lines.remove(6);
+        too_few_frame_lines.remove(7);
         assert!(parse_replay_stage_output(&join_lines(&too_few_frame_lines), 3, 2, 2).is_err());
 
         let mut too_many_frame_lines = valid_replay_lines();
         too_many_frame_lines.insert(
-            7,
+            8,
             String::from("frame=4 extent=64x64 fence=4 xxh3=0123456789abcdef0123456789abcdef"),
         );
         assert!(parse_replay_stage_output(&join_lines(&too_many_frame_lines), 3, 2, 2).is_err());
@@ -1740,7 +1753,7 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         ];
         for bad in bad_first_frames {
             let mut lines = valid_replay_lines();
-            lines[4] = String::from(bad);
+            lines[5] = String::from(bad);
             assert!(
                 parse_replay_stage_output(&join_lines(&lines), 3, 2, 2).is_err(),
                 "expected frame rejection for `{bad}`"
@@ -1767,8 +1780,8 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         ];
         for (f1, f2) in bad_monotonic_pairs {
             let mut lines = valid_replay_lines();
-            lines[4] = String::from(f1);
-            lines[5] = String::from(f2);
+            lines[5] = String::from(f1);
+            lines[6] = String::from(f2);
             assert!(
                 parse_replay_stage_output(&join_lines(&lines), 3, 2, 2).is_err(),
                 "expected monotonicity rejection for `{f1}` -> `{f2}`"
@@ -1793,7 +1806,7 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         ];
         for &(rt, exp_from, min_cmp) in bad_round_trips {
             let mut lines = valid_replay_lines();
-            lines[7] = String::from(rt);
+            lines[8] = String::from(rt);
             assert!(
                 parse_replay_stage_output(&join_lines(&lines), 3, exp_from, min_cmp).is_err(),
                 "expected round_trip rejection for `{rt}` (from={exp_from}, min_cmp={min_cmp})"

@@ -16,17 +16,18 @@ use viberden_gpu_core::{PipelineKind, PresentPacket, RenderPacket, ReplayOutcome
 use viberden_types::{BufferHandle, FrameId, GpuFenceSeq, ImageHandle, PipelineHandle};
 
 use crate::cmd_ops::{
-    QuadDrawArgs, ValidatedPresentPlan as Plan, WaitOutcome, classify_wait_result,
-    cmd_begin_color_rendering, cmd_copy_buffer_with_barriers, cmd_copy_or_blit_and_readback,
-    cmd_draw_quad, cmd_image_barrier, validate_draw_vb_range, validate_frame_present_multiplicity,
-    validate_present_bounds, validate_render_pass_init, validate_upload_range,
-    wait_timeline_semaphore_raw,
+    PresentTransferArgs, QuadDrawArgs, ValidatedPresentPlan as Plan, WaitOutcome,
+    classify_wait_result, cmd_begin_color_rendering, cmd_copy_buffer_with_barriers, cmd_draw_quad,
+    cmd_image_barrier, cmd_present_via_intermediate, normalize_present_readback_rgba8,
+    validate_draw_vb_range, validate_frame_present_multiplicity, validate_present_bounds,
+    validate_render_pass_init, validate_upload_range, wait_timeline_semaphore_raw,
 };
 use crate::context_probe::vk_err;
 use crate::resources::{
-    VkBufferEntry, VkImageEntry, create_quad_pipeline, create_quad_pipeline_layout, dev_handles,
+    VkBufferEntry, VkImageEntry, VkTransferImage, create_quad_pipeline,
+    create_quad_pipeline_layout, dev_handles,
 };
-use crate::swapchain::{HeadlessSwapchain, ensure_swapchain};
+use crate::swapchain::{HeadlessSwapchain, ensure_swapchain, validate_present_format_features};
 use crate::{
     DriverVersion, RecordedAction as A, RecorderState, SwapchainHookState, ValidationReport,
     VkBackendError as E, VkHeadlessContext,
@@ -128,6 +129,32 @@ fn destroy_buffers(ctx: &VkHeadlessContext, bufs: Vec<VkBufferEntry>) {
     }
 }
 
+fn destroy_transfer_images(ctx: &VkHeadlessContext, imgs: Vec<VkTransferImage>) {
+    for img in imgs {
+        img.destroy(ctx);
+    }
+}
+
+fn ensure_transfer_image(
+    ctx: &VkHeadlessContext,
+    slot: &mut Option<VkTransferImage>,
+    width: u32,
+    height: u32,
+    vk_format: vk::Format,
+) -> Result<(), E> {
+    if slot
+        .as_ref()
+        .is_some_and(|t| t.matches(width, height, vk_format))
+    {
+        return Ok(());
+    }
+    let next = VkTransferImage::create(ctx, width, height, vk_format)?;
+    if let Some(old) = slot.replace(next) {
+        old.destroy(ctx);
+    }
+    Ok(())
+}
+
 fn wait_in_flight(
     dev: &ash::Device,
     timeline: vk::Semaphore,
@@ -150,11 +177,14 @@ pub struct VkHeadlessRenderer {
     recorder: RecorderState,
     swapchain_hook: SwapchainHookState,
     swapchain: Option<HeadlessSwapchain>,
+    present_intermediate: Option<VkTransferImage>,
+    present_crop_aux: Option<VkTransferImage>,
     buffers: BTreeMap<BufferHandle, VkBufferEntry>,
     images: BTreeMap<ImageHandle, VkImageEntry>,
     pipelines: BTreeMap<PipelineHandle, vk::Pipeline>,
     pipeline_layout: vk::PipelineLayout,
     retained_buffers: Vec<VkBufferEntry>,
+    retained_transfer_images: Vec<VkTransferImage>,
     retained_swapchains: Vec<HeadlessSwapchain>,
     pending_in_flight: Option<GpuFenceSeq>,
     _not_sync: PhantomData<Cell<()>>,
@@ -171,11 +201,14 @@ impl VkHeadlessRenderer {
             recorder,
             swapchain_hook: SwapchainHookState::new(),
             swapchain: None,
+            present_intermediate: None,
+            present_crop_aux: None,
             buffers: BTreeMap::new(),
             images: BTreeMap::new(),
             pipelines: BTreeMap::new(),
             pipeline_layout,
             retained_buffers: Vec::new(),
+            retained_transfer_images: Vec::new(),
             retained_swapchains: Vec::new(),
             pending_in_flight: None,
             _not_sync: PhantomData,
@@ -277,6 +310,13 @@ impl VkHeadlessRenderer {
             // SAFETY: All pipelines are destroyed and device is idle (or lost).
             unsafe { dev.destroy_pipeline_layout(lay, None) };
         }
+        if let Some(img) = self.present_intermediate.take() {
+            img.destroy(ctx);
+        }
+        if let Some(img) = self.present_crop_aux.take() {
+            img.destroy(ctx);
+        }
+        destroy_transfer_images(ctx, std::mem::take(&mut self.retained_transfer_images));
         for (_, img) in std::mem::take(&mut self.images) {
             img.destroy(ctx);
         }
@@ -468,28 +508,69 @@ impl VkHeadlessRenderer {
         if !pending.is_initialized(pkt.target, img.initialized) {
             return Err(viol("present_uninitialized_image"));
         }
-        let (target_vk, old_lay) = (img.image, pending.layout(pkt.target, img.layout));
-        let plan = validate_present_bounds(pkt, img.width, img.height)?;
-        let rb_sz = u64::try_from(plan.readback_bytes)
-            .map_err(|_| E::ReadbackError(String::from("readback_size_overflow")))?;
+        let (target_vk, old_lay, src_w, src_h) = (
+            img.image,
+            pending.layout(pkt.target, img.layout),
+            img.width,
+            img.height,
+        );
+        // Validate packet fields fail-closed before creating or resizing the swapchain.
+        validate_present_bounds(pkt, src_w, src_h, vk::Format::R8G8B8A8_UNORM)?;
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-        let host = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
-        let rb = VkBufferEntry::create(ctx, rb_sz, BufUse::TRANSFER_DST, host, false)?;
         let (sw, sh, fmt) = (
             pkt.swapchain_width,
             pkt.swapchain_height,
             pkt.swapchain_format,
         );
-        let r = ensure_swapchain(
+        ensure_swapchain(
             ctx,
             &mut self.swapchain,
             &mut self.swapchain_hook,
             sw,
             sh,
             fmt,
-        )
-        .and_then(|()| self.recorder.prepare_submit());
-        match r {
+        )?;
+        let sc_vk_fmt = self
+            .swapchain
+            .as_ref()
+            .ok_or(E::SwapchainNotSuspended)?
+            .vk_format;
+        let plan = validate_present_bounds(pkt, src_w, src_h, sc_vk_fmt)?;
+        let (h, _) = dev_handles(ctx)?;
+        // SAFETY: `h.instance` and `h.physical_device` are live handles.
+        let guest_props = unsafe {
+            h.instance.get_physical_device_format_properties(
+                h.physical_device,
+                vk::Format::R8G8B8A8_UNORM,
+            )
+        };
+        // SAFETY: `h.instance` and `h.physical_device` are live handles.
+        let dst_props = unsafe {
+            h.instance
+                .get_physical_device_format_properties(h.physical_device, sc_vk_fmt)
+        };
+        validate_present_format_features(
+            plan.use_copy,
+            plan.needs_crop_aux,
+            plan.vk_filter,
+            guest_props.optimal_tiling_features,
+            dst_props.optimal_tiling_features,
+        )?;
+        ensure_transfer_image(ctx, &mut self.present_intermediate, sw, sh, sc_vk_fmt)?;
+        if plan.needs_crop_aux {
+            ensure_transfer_image(
+                ctx,
+                &mut self.present_crop_aux,
+                plan.rect_extent[0],
+                plan.rect_extent[1],
+                vk::Format::R8G8B8A8_UNORM,
+            )?;
+        }
+        let rb_sz = u64::try_from(plan.readback_bytes)
+            .map_err(|_| E::ReadbackError(String::from("readback_size_overflow")))?;
+        let host = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let rb = VkBufferEntry::create(ctx, rb_sz, BufUse::TRANSFER_DST, host, false)?;
+        match self.recorder.prepare_submit() {
             Ok(next_fence) => Ok((target_vk, old_lay, plan, rb, next_fence)),
             Err(e) => {
                 rb.destroy(ctx);
@@ -528,16 +609,36 @@ impl VkHeadlessRenderer {
         let idx = usize::try_from(img_idx).map_err(|_| ood())?;
         let sc_img = sc.images.get(idx).copied().ok_or_else(ood)?;
         let render_done = sc.render_finished.get(idx).copied().ok_or_else(ood)?;
-        let (t_src, t_dst, p_lay) = (
-            Lay::TRANSFER_SRC_OPTIMAL,
-            Lay::TRANSFER_DST_OPTIMAL,
-            Lay::PRESENT_SRC_KHR,
-        );
-        cmd_image_barrier(dev, cb, target_vk, old_lay, t_src)?;
-        pending.layouts.insert(pkt.target, t_src);
-        cmd_image_barrier(dev, cb, sc_img, Lay::UNDEFINED, t_dst)?;
-        cmd_copy_or_blit_and_readback(dev, cb, target_vk, sc_img, readback, plan)?;
-        cmd_image_barrier(dev, cb, sc_img, t_dst, p_lay)?;
+        let inter = self
+            .present_intermediate
+            .as_ref()
+            .ok_or(viol("missing_present_intermediate"))?;
+        let aux_crop = if plan.needs_crop_aux {
+            let aux = self
+                .present_crop_aux
+                .as_ref()
+                .ok_or(viol("missing_present_crop_aux"))?;
+            Some((aux.image, aux.layout))
+        } else {
+            None
+        };
+        cmd_image_barrier(dev, cb, target_vk, old_lay, Lay::TRANSFER_SRC_OPTIMAL)?;
+        pending
+            .layouts
+            .insert(pkt.target, Lay::TRANSFER_SRC_OPTIMAL);
+        cmd_present_via_intermediate(
+            dev,
+            cb,
+            PresentTransferArgs {
+                src_img: target_vk,
+                aux_crop,
+                inter_img: inter.image,
+                inter_old_layout: inter.layout,
+                sc_img,
+                rb_buf: readback,
+                plan,
+            },
+        )?;
         // SAFETY: `cb` is recording outside any render pass.
         unsafe { dev.end_command_buffer(cb) }.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
         let (vals, sems, cbs) = (
@@ -575,6 +676,10 @@ impl VkHeadlessRenderer {
             ) {
                 WaitOutcome::Completed => {
                     destroy_buffers(ctx, std::mem::take(&mut self.retained_buffers));
+                    destroy_transfer_images(
+                        ctx,
+                        std::mem::take(&mut self.retained_transfer_images),
+                    );
                     self.pending_in_flight = None;
                 }
                 WaitOutcome::DeviceLost => {
@@ -582,6 +687,10 @@ impl VkHeadlessRenderer {
                         sc.destroy_after_device_idle(dev);
                     }
                     destroy_buffers(ctx, std::mem::take(&mut self.retained_buffers));
+                    destroy_transfer_images(
+                        ctx,
+                        std::mem::take(&mut self.retained_transfer_images),
+                    );
                     self.pending_in_flight = None;
                     return Err(vk_err("vkWaitSemaphores", vk::Result::ERROR_DEVICE_LOST));
                 }
@@ -620,6 +729,12 @@ impl VkHeadlessRenderer {
             WaitOutcome::StillInFlight(err) => {
                 self.retained_buffers.push(sub.readback);
                 self.retained_buffers.extend(sub.stagings);
+                if let Some(inter) = self.present_intermediate.take() {
+                    self.retained_transfer_images.push(inter);
+                }
+                if let Some(aux) = self.present_crop_aux.take() {
+                    self.retained_transfer_images.push(aux);
+                }
                 self.pending_in_flight = Some(sub.fence_seq);
                 if sub.pres_res.is_err() {
                     if let Some(old_sc) = self.swapchain.take() {
@@ -656,7 +771,11 @@ impl VkHeadlessRenderer {
                     Ok(_) => self
                         .swapchain_hook
                         .record_present()
-                        .and_then(|()| sub.readback.read_host(ctx, sub.plan.readback_bytes)),
+                        .and_then(|()| sub.readback.read_host(ctx, sub.plan.readback_bytes))
+                        .and_then(|mut bytes| {
+                            normalize_present_readback_rgba8(&mut bytes, sub.plan.dst_vk_format)?;
+                            Ok(bytes)
+                        }),
                 };
                 sub.readback.destroy(ctx);
                 destroy_buffers(ctx, sub.stagings);
@@ -664,8 +783,8 @@ impl VkHeadlessRenderer {
                 ctx.assert_no_validation_errors()?;
                 Ok(RenderedFrame {
                     frame_id: sub.pkt.frame_id,
-                    width: sub.plan.rect_extent[0],
-                    height: sub.plan.rect_extent[1],
+                    width: sub.plan.swapchain_dims[0],
+                    height: sub.plan.swapchain_dims[1],
                     fence_seq: sub.fence_seq,
                     pixel_hash: Xxh3Hash128::of(&rgba_bytes),
                     rgba_bytes,
@@ -702,6 +821,14 @@ impl VkHeadlessRenderer {
                 }
             };
         rec.pending.commit_into(&mut self.images);
+        if let Some(inter) = self.present_intermediate.as_mut() {
+            inter.layout = Lay::TRANSFER_SRC_OPTIMAL;
+        }
+        if prep.2.needs_crop_aux
+            && let Some(aux) = self.present_crop_aux.as_mut()
+        {
+            aux.layout = Lay::TRANSFER_SRC_OPTIMAL;
+        }
         let fence_seq = self.recorder.finish_and_advance_fence()?;
         let (_, _, plan, readback, _) = prep;
         let pres_res = {
@@ -1135,9 +1262,13 @@ mod tests {
                 mk_present(2, img, full64, 96, 64),
             ])
             .unwrap();
-        assert_eq!(px(&f2.rgba_bytes, 64, 16, 32), &[255, 0, 0, 255]);
-        assert_eq!(px(&f2.rgba_bytes, 64, 48, 32), &[0, 0, 255, 255]);
-        assert_eq!(px(&f2.rgba_bytes, 64, 0, 0), &[0, 0, 0, 255]);
+        assert_eq!(
+            (f2.width, f2.height, f2.rgba_bytes.len()),
+            (96, 64, 96 * 64 * 4)
+        );
+        assert_eq!(px(&f2.rgba_bytes, 96, 24, 32), &[255, 0, 0, 255]);
+        assert_eq!(px(&f2.rgba_bytes, 96, 72, 32), &[0, 0, 255, 255]);
+        assert_eq!(px(&f2.rgba_bytes, 96, 0, 0), &[0, 0, 0, 255]);
         assert_eq!(r.swapchain_hook().create_count(), 2);
 
         let crop = SurfaceRect {
@@ -1151,9 +1282,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             (f3.width, f3.height, f3.rgba_bytes.len()),
-            (32, 32, 32 * 32 * 4)
+            (64, 64, 64 * 64 * 4)
         );
-        assert_eq!(px(&f3.rgba_bytes, 32, 16, 16), &[255, 0, 0, 255]);
+        assert_eq!(px(&f3.rgba_bytes, 64, 32, 32), &[255, 0, 0, 255]);
         assert_eq!(r.finish().unwrap().error_count, 0);
     }
 
@@ -1792,7 +1923,7 @@ mod tests {
 
         let (mut r, img, _, _) = seed_32x32_renderer();
         let pkt = mk_present_pkt(2, img, r32(0, 0, 32, 32), 32, 32);
-        let plan = validate_present_bounds(&pkt, 32, 32).unwrap();
+        let plan = validate_present_bounds(&pkt, 32, 32, vk::Format::R8G8B8A8_UNORM).unwrap();
         let host = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let ood = || vk_err("vkQueuePresentKHR", vk::Result::ERROR_OUT_OF_DATE_KHR);
         let mk_sub = |ctx: &VkHeadlessContext| SubmittedFrame {
@@ -1996,7 +2127,7 @@ mod tests {
             filter: viberden_gpu_core::PresentFilterMode::Bilinear,
             free_present_slots: 2,
         };
-        let plan = validate_present_bounds(&pkt, 32, 32).unwrap();
+        let plan = validate_present_bounds(&pkt, 32, 32, vk::Format::R8G8B8A8_UNORM).unwrap();
         let host = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let ood = vk_err("vkQueuePresentKHR", vk::Result::ERROR_OUT_OF_DATE_KHR);
         let oom = VkBackendError::VulkanApi {
@@ -2365,5 +2496,242 @@ mod tests {
         );
         assert!(pending.is_initialized(a, false));
         assert!(!pending.is_initialized(b, false));
+    }
+
+    fn i2_crop_texel(cx: usize, cy: usize) -> [u8; 4] {
+        // 5x5 crop inside 8x8 target: 4 asymmetric-R/B quadrants completely distinct from outer border.
+        match (cx < 2, cy < 2) {
+            (true, true) => [240, 20, 40, 255],
+            (false, true) => [20, 220, 60, 255],
+            (true, false) => [40, 60, 240, 255],
+            (false, false) => [200, 180, 20, 255],
+        }
+    }
+
+    fn i2_linear_axis(coord: u32, dst_len: u32) -> (usize, usize, u64, u64) {
+        let dst = u64::from(dst_len);
+        let den = dst.saturating_mul(2);
+        let raw = u64::from(coord)
+            .saturating_mul(2)
+            .saturating_add(1)
+            .saturating_mul(5);
+        if raw <= dst {
+            return (0, 0, 0, den);
+        }
+        let shifted = raw.saturating_sub(dst);
+        if shifted >= den.saturating_mul(4) {
+            return (4, 4, 0, den);
+        }
+        let i0 = usize::try_from(shifted.checked_div(den).unwrap()).unwrap();
+        let frac = shifted.checked_rem(den).unwrap();
+        (i0, i0.saturating_add(1).min(4), frac, den)
+    }
+
+    fn i2_ref_scaled_pixel(dx: u32, dy: u32, dst_w: u32, dst_h: u32, linear: bool) -> [u8; 4] {
+        if !linear {
+            let horiz_num = u64::from(dx)
+                .saturating_mul(2)
+                .saturating_add(1)
+                .saturating_mul(5);
+            let vert_num = u64::from(dy)
+                .saturating_mul(2)
+                .saturating_add(1)
+                .saturating_mul(5);
+            let sx = usize::try_from(
+                horiz_num
+                    .checked_div(u64::from(dst_w).saturating_mul(2))
+                    .unwrap()
+                    .min(4),
+            )
+            .unwrap();
+            let sy = usize::try_from(
+                vert_num
+                    .checked_div(u64::from(dst_h).saturating_mul(2))
+                    .unwrap()
+                    .min(4),
+            )
+            .unwrap();
+            return i2_crop_texel(sx, sy);
+        }
+        let (x0, x1, frac_x, scale_x) = i2_linear_axis(dx, dst_w);
+        let (y0, y1, frac_y, scale_y) = i2_linear_axis(dy, dst_h);
+        let (c00, c10, c01, c11) = (
+            i2_crop_texel(x0, y0),
+            i2_crop_texel(x1, y0),
+            i2_crop_texel(x0, y1),
+            i2_crop_texel(x1, y1),
+        );
+        let (inv_x, inv_y) = (
+            scale_x.saturating_sub(frac_x),
+            scale_y.saturating_sub(frac_y),
+        );
+        let (w00, w10, w01, w11) = (
+            inv_x.saturating_mul(inv_y),
+            frac_x.saturating_mul(inv_y),
+            inv_x.saturating_mul(frac_y),
+            frac_x.saturating_mul(frac_y),
+        );
+        let denom = scale_x.saturating_mul(scale_y);
+        let half = denom.checked_div(2).unwrap();
+        let mut out = [0_u8; 4];
+        for ch in 0..4 {
+            let sum = u64::from(c00[ch])
+                .saturating_mul(w00)
+                .saturating_add(u64::from(c10[ch]).saturating_mul(w10))
+                .saturating_add(u64::from(c01[ch]).saturating_mul(w01))
+                .saturating_add(u64::from(c11[ch]).saturating_mul(w11));
+            let rounded = sum.saturating_add(half).checked_div(denom).unwrap();
+            out[ch] = u8::try_from(rounded).unwrap();
+        }
+        out
+    }
+
+    fn i2_seed_two_targets(r: &mut VkHeadlessRenderer) -> (ImageHandle, ImageHandle) {
+        let (img_a, img_b, pipe, vb) = (ih(10), ih(11), ph(10), bh(10));
+        let ndc = |px_edge: f32| px_edge / 4.0 - 1.0;
+        let q = |x0, y0, x1, y1, rgb: [u8; 4]| {
+            let c = [
+                f32::from(rgb[0]) / 255.0,
+                f32::from(rgb[1]) / 255.0,
+                f32::from(rgb[2]) / 255.0,
+                1.0,
+            ];
+            solid_quad_bytes(ndc(x0), ndc(y0), ndc(x1), ndc(y1), c)
+        };
+        let mut verts = Vec::with_capacity(4 * 144);
+        verts.extend_from_slice(&q(2.0, 1.0, 4.0, 3.0, i2_crop_texel(0, 0)));
+        verts.extend_from_slice(&q(4.0, 1.0, 7.0, 3.0, i2_crop_texel(2, 0)));
+        verts.extend_from_slice(&q(2.0, 3.0, 4.0, 6.0, i2_crop_texel(0, 2)));
+        verts.extend_from_slice(&q(4.0, 3.0, 7.0, 6.0, i2_crop_texel(2, 2)));
+        let crop5 = r32(2, 1, 5, 5);
+        let setup = [
+            RP::CreateImage {
+                handle: img_a,
+                width: 8,
+                height: 8,
+                format: PixelFormat::Rgba8Unorm,
+            },
+            RP::CreateImage {
+                handle: img_b,
+                width: 8,
+                height: 8,
+                format: PixelFormat::Rgba8Unorm,
+            },
+            RP::CreatePipeline {
+                handle: pipe,
+                kind: PipelineKind::SyntheticColoredQuad,
+            },
+            RP::CreateBuffer {
+                handle: vb,
+                size_bytes: 576,
+                usage: BufferUsage::Vertex,
+            },
+            RP::UploadBuffer {
+                buffer: vb,
+                offset_bytes: 0,
+                data: verts.into_boxed_slice(),
+            },
+            // Target A: distinct magenta outer border [255, 0, 200, 255] + 4 asymmetric quads in [2..7, 1..6).
+            RP::BeginRenderPass {
+                target: img_a,
+                width: 8,
+                height: 8,
+                clear_color: Some([1.0, 0.0, 200.0 / 255.0, 1.0]),
+            },
+            mk_draw(pipe, vb, 0, 24),
+            RP::EndRenderPass,
+            // Target B: distinct solid teal [10, 240, 180, 255].
+            RP::BeginRenderPass {
+                target: img_b,
+                width: 8,
+                height: 8,
+                clear_color: Some([10.0 / 255.0, 240.0 / 255.0, 180.0 / 255.0, 1.0]),
+            },
+            RP::EndRenderPass,
+            mk_present(1, img_a, crop5, 5, 5),
+        ];
+        let copy_frame = r.render_frame_packets(&setup).unwrap();
+        assert_eq!((copy_frame.width, copy_frame.height), (5, 5));
+        for y in 0..5_u32 {
+            for x in 0..5_u32 {
+                let got = px(&copy_frame.rgba_bytes, 5, x, y);
+                let exp = i2_crop_texel(usize::try_from(x).unwrap(), usize::try_from(y).unwrap());
+                assert_eq!(got, &exp, "1:1 copy mismatch at ({x},{y})");
+            }
+        }
+        (img_a, img_b)
+    }
+
+    #[test]
+    fn i1_i2_i6_acceptance_two_targets_crop_isolation_filters_reference_and_resize_on_llvmpipe() {
+        use viberden_gpu_core::PresentFilterMode as Fm;
+
+        let mut r = VkHeadlessRenderer::new(val_ctx()).unwrap();
+        let (img_a, img_b) = i2_seed_two_targets(&mut r);
+        let crop5 = r32(2, 1, 5, 5);
+        let pres = |fid, target, w, h, filter| {
+            let mut pkt = mk_present_pkt(fid, target, crop5, w, h);
+            pkt.filter = filter;
+            RP::Present(Box::new(pkt))
+        };
+
+        // 1. Non-tie scaling 5x5 -> 8x6 with Nearest: exact match against independent CPU reference.
+        let near = r
+            .render_frame_packets(&[pres(2, img_a, 8, 6, Fm::Nearest)])
+            .unwrap();
+        assert_eq!((near.width, near.height), (8, 6));
+        for y in 0..6_u32 {
+            for x in 0..8_u32 {
+                let got = px(&near.rgba_bytes, 8, x, y);
+                let exp = i2_ref_scaled_pixel(x, y, 8, 6, false);
+                assert_eq!(got, &exp, "nearest mismatch at ({x},{y})");
+            }
+        }
+
+        // 2. Non-tie scaling 5x5 -> 8x6 with Bilinear: isolated crop (zero outer magenta bleed) + <= 1/ch.
+        let lin = r
+            .render_frame_packets(&[pres(3, img_a, 8, 6, Fm::Bilinear)])
+            .unwrap();
+        assert_eq!((lin.width, lin.height), (8, 6));
+        assert_ne!(lin.pixel_hash, near.pixel_hash);
+        // Corners sample near crop edges (u=0.3125, v=0.4167 and u=4.6875, v=4.5833): zero outer bleed.
+        assert_eq!(px(&lin.rgba_bytes, 8, 0, 0), &[240, 20, 40, 255]);
+        assert_eq!(px(&lin.rgba_bytes, 8, 7, 5), &[200, 180, 20, 255]);
+        for y in 0..6_u32 {
+            for x in 0..8_u32 {
+                let got = px(&lin.rgba_bytes, 8, x, y);
+                let exp = i2_ref_scaled_pixel(x, y, 8, 6, true);
+                for ch in 0..4 {
+                    assert!(
+                        got[ch].abs_diff(exp[ch]) <= 1,
+                        "bilinear mismatch at ({x},{y}) ch={ch}: got={got:?} exp={exp:?}"
+                    );
+                }
+            }
+        }
+
+        // 3. Same-config repeat produces identical hash; inverted target (B instead of A) differs.
+        let lin_repeat = r
+            .render_frame_packets(&[pres(4, img_a, 8, 6, Fm::Bilinear)])
+            .unwrap();
+        assert_eq!(lin_repeat.pixel_hash, lin.pixel_hash);
+        let inverted = r
+            .render_frame_packets(&[pres(5, img_b, 8, 6, Fm::Bilinear)])
+            .unwrap();
+        assert_ne!(inverted.pixel_hash, lin.pixel_hash);
+        assert_eq!(px(&inverted.rgba_bytes, 8, 4, 3), &[10, 240, 180, 255]);
+
+        // 4. Unsupported filters fail closed without breaking subsequent resize & present.
+        assert_eq!(
+            r.render_frame_packets(&[pres(6, img_a, 8, 6, Fm::Lanczos)])
+                .unwrap_err(),
+            VkBackendError::UnsupportedPacket("unsupported_present_filter")
+        );
+        let resized = r
+            .render_frame_packets(&[pres(6, img_a, 10, 8, Fm::Bilinear)])
+            .unwrap();
+        assert_eq!((resized.width, resized.height), (10, 8));
+        assert_eq!(resized.rgba_bytes.len(), 10 * 8 * 4);
+        assert_eq!(r.finish().unwrap().error_count, 0);
     }
 }

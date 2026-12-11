@@ -8,7 +8,8 @@ use std::ops::BitOr;
 
 use ash::vk::{self, AccessFlags as Acc, ImageLayout as Lay, PipelineStageFlags as Stg};
 use viberden_gpu_core::{
-    PixelFormat, PresentPacket, PresentTransform, QUAD_VERTEX_STRIDE_BYTES, RenderPacket,
+    PixelFormat, PresentFilterMode, PresentPacket, PresentTransform, QUAD_VERTEX_STRIDE_BYTES,
+    RenderPacket,
 };
 use viberden_types::GpuFenceSeq;
 
@@ -89,22 +90,61 @@ pub(crate) fn validate_draw_vb_range(offset: u64, vertex_count: u32, vb_size: u6
     Ok(())
 }
 
-/// Pre-validated present copy/blit and RGBA8 readback plan (all coordinates fit `i32`).
+/// Maps a typed [`PresentFilterMode`] to the Vulkan blit filter (`I1`), failing closed on unsupported modes.
+pub(crate) const fn map_present_filter(filter: PresentFilterMode) -> Res<vk::Filter> {
+    match filter {
+        PresentFilterMode::Bilinear => Ok(vk::Filter::LINEAR),
+        PresentFilterMode::Nearest => Ok(vk::Filter::NEAREST),
+        PresentFilterMode::Lanczos | PresentFilterMode::Fsr1 => {
+            Err(E::UnsupportedPacket("unsupported_present_filter"))
+        }
+    }
+}
+
+/// Normalizes tight-row readback bytes from the negotiated intermediate `VkFormat` to canonical RGBA8 (`I2`/`I6`).
+pub(crate) fn normalize_present_readback_rgba8(
+    bytes: &mut [u8],
+    src_vk_format: vk::Format,
+) -> Res<()> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err(E::ReadbackError(String::from("readback_unaligned_rgba8")));
+    }
+    match src_vk_format {
+        vk::Format::R8G8B8A8_UNORM => Ok(()),
+        vk::Format::B8G8R8A8_UNORM => {
+            for px in bytes.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            Ok(())
+        }
+        _ => Err(E::ReadbackError(String::from(
+            "unsupported_readback_vk_format",
+        ))),
+    }
+}
+
+/// Pre-validated present copy/blit, crop isolation, and destination-sized readback plan (`I1`/`I2`/`I6`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ValidatedPresentPlan {
     pub(crate) src_off: [i32; 2],
     pub(crate) src_end: [i32; 2],
     pub(crate) rect_extent: [u32; 2],
     pub(crate) swapchain_extent: [i32; 2],
+    pub(crate) swapchain_dims: [u32; 2],
+    pub(crate) vk_filter: vk::Filter,
+    pub(crate) dst_vk_format: vk::Format,
     pub(crate) readback_bytes: usize,
     pub(crate) use_copy: bool,
+    pub(crate) needs_crop_aux: bool,
 }
 
-/// Validates present transform, format, swapchain extent, `guest_rect` bounds, and readback size.
+/// Validates present transform, format, filter, swapchain extent, `guest_rect` bounds, and
+/// destination readback size against `dst_vk_format` (`I1`/`I2`/`I6`).
 pub(crate) fn validate_present_bounds(
     pkt: &PresentPacket,
     src_w: u32,
     src_h: u32,
+    dst_vk_format: vk::Format,
 ) -> Res<ValidatedPresentPlan> {
     if pkt.transform != PresentTransform::Identity {
         return Err(E::UnsupportedPacket("present_non_identity_transform"));
@@ -112,6 +152,10 @@ pub(crate) fn validate_present_bounds(
     if pkt.swapchain_format != PixelFormat::Rgba8Unorm {
         return Err(E::UnsupportedSwapchainFormat(pkt.swapchain_format));
     }
+    if dst_vk_format != vk::Format::R8G8B8A8_UNORM && dst_vk_format != vk::Format::B8G8R8A8_UNORM {
+        return Err(E::UnsupportedSwapchainFormat(pkt.swapchain_format));
+    }
+    let vk_filter = map_present_filter(pkt.filter)?;
     let (sw, sh) = (pkt.swapchain_width, pkt.swapchain_height);
     let ext_err = || E::InvalidSwapchainExtent {
         width: sw,
@@ -136,17 +180,26 @@ pub(crate) fn validate_present_bounds(
     }
     let to_i = |v| i32::try_from(v).map_err(|_| oob());
     let rb_err = || E::ReadbackError(String::from("readback_size_overflow"));
-    let rb_u64 = u64::from(r.width)
-        .checked_mul(u64::from(r.height))
+    let rb_u64 = u64::from(sw)
+        .checked_mul(u64::from(sh))
         .and_then(|px| px.checked_mul(4))
         .ok_or_else(rb_err)?;
+    let use_copy = dst_vk_format == vk::Format::R8G8B8A8_UNORM && r.width == sw && r.height == sh;
+    // `r.x + r.width <= src_w` and `r.y + r.height <= src_h` already guarantee that any
+    // non-zero origin implies strictly smaller width or height.
+    let is_subrect = r.width != src_w || r.height != src_h;
+    let needs_crop_aux = !use_copy && vk_filter == vk::Filter::LINEAR && is_subrect;
     Ok(ValidatedPresentPlan {
         src_off: [to_i(r.x)?, to_i(r.y)?],
         src_end: [to_i(x_end)?, to_i(y_end)?],
         rect_extent: [r.width, r.height],
         swapchain_extent,
+        swapchain_dims: [sw, sh],
+        vk_filter,
+        dst_vk_format,
         readback_bytes: usize::try_from(rb_u64).map_err(|_| rb_err())?,
-        use_copy: r.width == sw && r.height == sh,
+        use_copy,
+        needs_crop_aux,
     })
 }
 
@@ -187,6 +240,8 @@ pub(crate) fn layout_transition_sync(old: Lay, new: Lay) -> Res<LayoutSyncSpec> 
         (Lay::COLOR_ATTACHMENT_OPTIMAL, Lay::TRANSFER_SRC_OPTIMAL) => sp(ca, cw, tr, rd),
         (Lay::TRANSFER_SRC_OPTIMAL, Lay::TRANSFER_SRC_OPTIMAL) => sp(tr, rd, tr, rd),
         (Lay::UNDEFINED, Lay::TRANSFER_DST_OPTIMAL) => sp(top, none, tr, tw),
+        (Lay::TRANSFER_DST_OPTIMAL, Lay::TRANSFER_SRC_OPTIMAL) => sp(tr, tw, tr, rd),
+        (Lay::TRANSFER_SRC_OPTIMAL, Lay::TRANSFER_DST_OPTIMAL) => sp(tr, rd, tr, tw),
         (Lay::TRANSFER_DST_OPTIMAL, Lay::PRESENT_SRC_KHR) => sp(tr, tw, bot, none),
         _ => {
             return Err(E::RecorderStateViolation(
@@ -402,49 +457,136 @@ pub(crate) fn cmd_draw_quad(
     Ok(())
 }
 
-/// Copies or nearest-blits `src_img` into `dst_img`, copies `guest_rect` to `rb_buf`,
-/// and inserts the `TRANSFER_WRITE -> HOST_READ` barrier.
-pub(crate) fn cmd_copy_or_blit_and_readback(
+/// Parameters for [`cmd_present_via_intermediate`].
+#[derive(Clone, Copy)]
+pub(crate) struct PresentTransferArgs<'a> {
+    pub(crate) src_img: vk::Image,
+    pub(crate) aux_crop: Option<(vk::Image, Lay)>,
+    pub(crate) inter_img: vk::Image,
+    pub(crate) inter_old_layout: Lay,
+    pub(crate) sc_img: vk::Image,
+    pub(crate) rb_buf: &'a VkBufferEntry,
+    pub(crate) plan: &'a ValidatedPresentPlan,
+}
+
+/// Executes present via an intermediate image (`I1`/`I2`/`I6`):
+/// optional crop isolation (`src -> aux`) -> copy or filtered blit into `inter` ->
+/// `TRANSFER_DST -> TRANSFER_SRC` barrier -> identical copy (`inter -> sc_img`) and tight-row
+/// destination readback (`inter -> rb_buf`) with pre/post buffer synchronization.
+pub(crate) fn cmd_present_via_intermediate(
     dev: &ash::Device,
     cb: vk::CommandBuffer,
-    src_img: vk::Image,
-    dst_img: vk::Image,
-    rb_buf: &VkBufferEntry,
-    plan: &ValidatedPresentPlan,
+    args: PresentTransferArgs<'_>,
 ) -> Res<()> {
+    let plan = args.plan;
     let rb_u64 = u64::try_from(plan.readback_bytes)
         .map_err(|_| E::ReadbackError(String::from("readback_size_overflow")))?;
-    if rb_buf.size_bytes < rb_u64 {
+    if args.rb_buf.size_bytes < rb_u64 {
         return Err(E::ReadbackError(String::from("readback_buffer_too_small")));
     }
+    if args.aux_crop.is_some() != plan.needs_crop_aux {
+        return Err(E::RecorderStateViolation("present_crop_aux_mismatch"));
+    }
     let (s_lay, d_lay) = (Lay::TRANSFER_SRC_OPTIMAL, Lay::TRANSFER_DST_OPTIMAL);
-    let src_off = off3(plan.src_off[0], plan.src_off[1], 0);
-    let rect_ext = ext3(plan.rect_extent[0], plan.rect_extent[1]);
     let zero = off3(0, 0, 0);
-    if plan.use_copy {
-        let r = [vk::ImageCopy {
+    let rect_ext = ext3(plan.rect_extent[0], plan.rect_extent[1]);
+    let sw_ext = ext3(plan.swapchain_dims[0], plan.swapchain_dims[1]);
+    let (blit_src, blit_off, blit_end) = if let Some((aux_img, aux_old)) = args.aux_crop {
+        cmd_image_barrier(dev, cb, aux_img, aux_old, d_lay)?;
+        let crop_copy = [vk::ImageCopy {
             src_subresource: COLOR_LAYERS,
-            src_offset: src_off,
+            src_offset: off3(plan.src_off[0], plan.src_off[1], 0),
             dst_subresource: COLOR_LAYERS,
             dst_offset: zero,
             extent: rect_ext,
         }];
-        // SAFETY: `cb` is outside a render pass; `src_img`/`dst_img` layouts and matching extents are valid.
-        unsafe { dev.cmd_copy_image(cb, src_img, s_lay, dst_img, d_lay, &r) };
+        // SAFETY: `cb` is outside a render pass; `src_img` is `TRANSFER_SRC_OPTIMAL`, `aux_img` is
+        // `TRANSFER_DST_OPTIMAL` with exact `rect_extent`, isolating `guest_rect` before linear blit.
+        unsafe { dev.cmd_copy_image(cb, args.src_img, s_lay, aux_img, d_lay, &crop_copy) };
+        cmd_image_barrier(dev, cb, aux_img, d_lay, s_lay)?;
+        let aux_w = i32::try_from(plan.rect_extent[0])
+            .map_err(|_| E::RecorderStateViolation("present_guest_rect_oob"))?;
+        let aux_h = i32::try_from(plan.rect_extent[1])
+            .map_err(|_| E::RecorderStateViolation("present_guest_rect_oob"))?;
+        (aux_img, zero, off3(aux_w, aux_h, 1))
+    } else {
+        (
+            args.src_img,
+            off3(plan.src_off[0], plan.src_off[1], 0),
+            off3(plan.src_end[0], plan.src_end[1], 1),
+        )
+    };
+
+    cmd_image_barrier(dev, cb, args.inter_img, args.inter_old_layout, d_lay)?;
+    if plan.use_copy {
+        let r = [vk::ImageCopy {
+            src_subresource: COLOR_LAYERS,
+            src_offset: blit_off,
+            dst_subresource: COLOR_LAYERS,
+            dst_offset: zero,
+            extent: rect_ext,
+        }];
+        // SAFETY: `cb` is outside a render pass; `blit_src` and `inter_img` share RGBA8 and `rect_ext`.
+        unsafe { dev.cmd_copy_image(cb, blit_src, s_lay, args.inter_img, d_lay, &r) };
     } else {
         let r = [vk::ImageBlit {
             src_subresource: COLOR_LAYERS,
-            src_offsets: [src_off, off3(plan.src_end[0], plan.src_end[1], 1)],
+            src_offsets: [blit_off, blit_end],
             dst_subresource: COLOR_LAYERS,
             dst_offsets: [
                 zero,
                 off3(plan.swapchain_extent[0], plan.swapchain_extent[1], 1),
             ],
         }];
-        let near = vk::Filter::NEAREST;
-        // SAFETY: `cb` is outside a render pass; `src_img`/`dst_img` layouts and bounds are valid.
-        unsafe { dev.cmd_blit_image(cb, src_img, s_lay, dst_img, d_lay, &r, near) };
+        // SAFETY: `cb` is outside a render pass; bounds, layouts, and format features were validated.
+        unsafe {
+            dev.cmd_blit_image(
+                cb,
+                blit_src,
+                s_lay,
+                args.inter_img,
+                d_lay,
+                &r,
+                plan.vk_filter,
+            );
+        }
     }
+    cmd_image_barrier(dev, cb, args.inter_img, d_lay, s_lay)?;
+    cmd_present_output_copies(
+        dev,
+        cb,
+        args.inter_img,
+        args.sc_img,
+        args.rb_buf,
+        sw_ext,
+        rb_u64,
+    )
+}
+
+fn cmd_present_output_copies(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    inter_img: vk::Image,
+    sc_img: vk::Image,
+    rb_buf: &VkBufferEntry,
+    sw_ext: vk::Extent3D,
+    rb_u64: u64,
+) -> Res<()> {
+    let (s_lay, d_lay) = (Lay::TRANSFER_SRC_OPTIMAL, Lay::TRANSFER_DST_OPTIMAL);
+    let zero = off3(0, 0, 0);
+    cmd_image_barrier(dev, cb, sc_img, Lay::UNDEFINED, d_lay)?;
+    let sc_copy = [vk::ImageCopy {
+        src_subresource: COLOR_LAYERS,
+        src_offset: zero,
+        dst_subresource: COLOR_LAYERS,
+        dst_offset: zero,
+        extent: sw_ext,
+    }];
+    // SAFETY: `inter_img` (`TRANSFER_SRC_OPTIMAL`) and `sc_img` (`TRANSFER_DST_OPTIMAL`) share
+    // the negotiated swapchain extent and `VkFormat`.
+    unsafe { dev.cmd_copy_image(cb, inter_img, s_lay, sc_img, d_lay, &sc_copy) };
+    cmd_image_barrier(dev, cb, sc_img, d_lay, Lay::PRESENT_SRC_KHR)?;
+
     let rb = rb_buf.buffer;
     let pre_rb = [buf_bar(
         rb,
@@ -453,7 +595,7 @@ pub(crate) fn cmd_copy_or_blit_and_readback(
         Acc::HOST_READ.bitor(Acc::TRANSFER_WRITE),
         Acc::TRANSFER_WRITE,
     )];
-    // SAFETY: `cb` is outside a render pass; synchronizes prior host read and transfer write on `rb` reuse.
+    // SAFETY: `cb` is outside a render pass; synchronizes prior host read and transfer write on `rb`.
     unsafe {
         dev.cmd_pipeline_barrier(
             cb,
@@ -464,18 +606,17 @@ pub(crate) fn cmd_copy_or_blit_and_readback(
             &pre_rb,
             &[],
         );
-    };
+    }
     let b_copy = [vk::BufferImageCopy {
         image_subresource: COLOR_LAYERS,
-        image_offset: src_off,
-        image_extent: rect_ext,
+        image_extent: sw_ext,
         ..Default::default()
     }];
-    // SAFETY: `src_img` is `TRANSFER_SRC_OPTIMAL` and `rb_buf.size_bytes >= rb_u64`.
-    unsafe { dev.cmd_copy_image_to_buffer(cb, src_img, s_lay, rb, &b_copy) };
-    let bar = [buf_bar(rb, 0, rb_u64, Acc::TRANSFER_WRITE, Acc::HOST_READ)];
-    // SAFETY: `cb` is outside a render pass; makes readback copy visible to host reads.
-    unsafe { dev.cmd_pipeline_barrier(cb, Stg::TRANSFER, Stg::HOST, DEP, &[], &bar, &[]) };
+    // SAFETY: `inter_img` is `TRANSFER_SRC_OPTIMAL` and `rb_buf.size_bytes >= rb_u64` (tight rows).
+    unsafe { dev.cmd_copy_image_to_buffer(cb, inter_img, s_lay, rb, &b_copy) };
+    let post_rb = [buf_bar(rb, 0, rb_u64, Acc::TRANSFER_WRITE, Acc::HOST_READ)];
+    // SAFETY: `cb` is outside a render pass; makes destination readback visible to host reads.
+    unsafe { dev.cmd_pipeline_barrier(cb, Stg::TRANSFER, Stg::HOST, DEP, &[], &post_rb, &[]) };
     Ok(())
 }
 
@@ -526,20 +667,22 @@ mod tests {
 
     use ash::vk::{self, AccessFlags as Acc, ImageLayout as Lay, PipelineStageFlags as Stg};
     use viberden_gpu_core::{
-        PixelFormat, PresentPacket, PresentTransform, QuadVertex, RenderPacket, SurfaceRect,
-        encode_quad_vertices_le,
+        PixelFormat, PresentFilterMode, PresentPacket, PresentTransform, QuadVertex, RenderPacket,
+        SurfaceRect, encode_quad_vertices_le,
     };
     use viberden_types::{FrameId, GpuFenceSeq, ImageHandle};
 
     use super::{
-        LayoutSyncSpec, QuadDrawArgs, ValidatedPresentPlan, WaitOutcome, buf_bar,
-        classify_wait_result, cmd_begin_color_rendering, cmd_copy_buffer_with_barriers,
-        cmd_copy_or_blit_and_readback, cmd_draw_quad, cmd_image_barrier, layout_transition_sync,
-        validate_draw_vb_range, validate_frame_present_multiplicity, validate_present_bounds,
-        validate_render_pass_init, validate_upload_range, wait_timeline_semaphore,
+        LayoutSyncSpec, PresentTransferArgs, QuadDrawArgs, ValidatedPresentPlan, WaitOutcome,
+        buf_bar, classify_wait_result, cmd_begin_color_rendering, cmd_copy_buffer_with_barriers,
+        cmd_draw_quad, cmd_image_barrier, cmd_present_via_intermediate, layout_transition_sync,
+        map_present_filter, normalize_present_readback_rgba8, validate_draw_vb_range,
+        validate_frame_present_multiplicity, validate_present_bounds, validate_render_pass_init,
+        validate_upload_range, wait_timeline_semaphore,
     };
     use crate::resources::{
-        VkBufferEntry, VkImageEntry, create_quad_pipeline, create_quad_pipeline_layout,
+        VkBufferEntry, VkImageEntry, VkTransferImage, create_quad_pipeline,
+        create_quad_pipeline_layout,
     };
     use crate::swapchain::{HeadlessSwapchain, ensure_swapchain};
     use crate::{
@@ -563,7 +706,7 @@ mod tests {
             swapchain_width: sw_w,
             swapchain_height: sw_h,
             swapchain_format: fmt,
-            filter: viberden_gpu_core::PresentFilterMode::Bilinear,
+            filter: PresentFilterMode::Bilinear,
             free_present_slots: 2,
         }
     }
@@ -660,7 +803,9 @@ mod tests {
     }
 
     #[test]
-    fn pure_present_bounds_accepts_copy_and_blit() {
+    fn pure_present_bounds_accepts_copy_blit_filters_crop_aux_and_bgra() {
+        let rgba_vk = vk::Format::R8G8B8A8_UNORM;
+        let bgra_vk = vk::Format::B8G8R8A8_UNORM;
         let rect = SurfaceRect {
             x: 8,
             y: 4,
@@ -675,16 +820,27 @@ mod tests {
             PresentTransform::Identity,
         );
         assert_eq!(
-            validate_present_bounds(&copy, 40, 20),
+            validate_present_bounds(&copy, 40, 20, rgba_vk),
             Ok(ValidatedPresentPlan {
                 src_off: [8, 4],
                 src_end: [40, 20],
                 rect_extent: [32, 16],
                 swapchain_extent: [32, 16],
+                swapchain_dims: [32, 16],
+                vk_filter: vk::Filter::LINEAR,
+                dst_vk_format: rgba_vk,
                 readback_bytes: 32 * 16 * 4,
                 use_copy: true,
+                needs_crop_aux: false,
             })
         );
+        // BGRA8 swapchain at 1:1 size forces blit (channel swizzle) and isolates linear subrect.
+        let bgra_plan = validate_present_bounds(&copy, 40, 20, bgra_vk).unwrap();
+        assert!(!bgra_plan.use_copy);
+        assert!(bgra_plan.needs_crop_aux);
+        assert_eq!(bgra_plan.dst_vk_format, bgra_vk);
+
+        // Scaling computes readback_bytes from destination swapchain extent (I2).
         let blit_w = sample_present(
             rect,
             64,
@@ -692,19 +848,97 @@ mod tests {
             PixelFormat::Rgba8Unorm,
             PresentTransform::Identity,
         );
-        let blit_h = sample_present(
-            rect,
-            32,
+        let plan_w = validate_present_bounds(&blit_w, 40, 20, rgba_vk).unwrap();
+        assert!(!plan_w.use_copy);
+        assert!(plan_w.needs_crop_aux);
+        assert_eq!(plan_w.readback_bytes, 64 * 16 * 4);
+        assert_eq!(plan_w.swapchain_dims, [64, 16]);
+
+        // Full-frame linear blit does not need crop aux; subrect nearest blit does not need crop aux.
+        let full = sample_present(
+            SurfaceRect {
+                x: 0,
+                y: 0,
+                width: 40,
+                height: 20,
+            },
+            64,
             32,
             PixelFormat::Rgba8Unorm,
             PresentTransform::Identity,
         );
-        assert!(!validate_present_bounds(&blit_w, 40, 20).unwrap().use_copy);
-        assert!(!validate_present_bounds(&blit_h, 40, 20).unwrap().use_copy);
+        let full_plan = validate_present_bounds(&full, 40, 20, rgba_vk).unwrap();
+        assert!(!full_plan.use_copy && !full_plan.needs_crop_aux);
+
+        let mut nearest = blit_w;
+        nearest.filter = PresentFilterMode::Nearest;
+        let near_plan = validate_present_bounds(&nearest, 40, 20, rgba_vk).unwrap();
+        assert_eq!(near_plan.vk_filter, vk::Filter::NEAREST);
+        assert!(!near_plan.needs_crop_aux);
+
+        // Height-only scaling and every subrect boundary (x!=0, y!=0, w!=src_w, h!=src_h) trigger crop aux.
+        let blit_h = sample_present(
+            SurfaceRect {
+                x: 0,
+                y: 0,
+                width: 40,
+                height: 16,
+            },
+            40,
+            32,
+            PixelFormat::Rgba8Unorm,
+            PresentTransform::Identity,
+        );
+        let plan_h = validate_present_bounds(&blit_h, 40, 20, rgba_vk).unwrap();
+        assert!(!plan_h.use_copy && plan_h.needs_crop_aux);
+        assert_eq!(plan_h.readback_bytes, 40 * 32 * 4);
     }
 
     #[test]
-    fn pure_present_bounds_rejects_invalid_transform_format_extents_and_rects() {
+    fn pure_present_filter_and_bgra_readback_normalization() {
+        assert_eq!(
+            map_present_filter(PresentFilterMode::Bilinear),
+            Ok(vk::Filter::LINEAR)
+        );
+        assert_eq!(
+            map_present_filter(PresentFilterMode::Nearest),
+            Ok(vk::Filter::NEAREST)
+        );
+        for unsupported in [PresentFilterMode::Lanczos, PresentFilterMode::Fsr1] {
+            assert_eq!(
+                map_present_filter(unsupported),
+                Err(VkBackendError::UnsupportedPacket(
+                    "unsupported_present_filter"
+                ))
+            );
+        }
+
+        let mut rgba = vec![10, 20, 30, 255, 200, 100, 50, 128];
+        normalize_present_readback_rgba8(&mut rgba, vk::Format::R8G8B8A8_UNORM).unwrap();
+        assert_eq!(rgba, vec![10, 20, 30, 255, 200, 100, 50, 128]);
+
+        let mut bgra = vec![30, 20, 10, 255, 50, 100, 200, 128];
+        normalize_present_readback_rgba8(&mut bgra, vk::Format::B8G8R8A8_UNORM).unwrap();
+        assert_eq!(bgra, vec![10, 20, 30, 255, 200, 100, 50, 128]);
+
+        let mut unaligned = vec![1, 2, 3];
+        assert_eq!(
+            normalize_present_readback_rgba8(&mut unaligned, vk::Format::B8G8R8A8_UNORM),
+            Err(VkBackendError::ReadbackError(String::from(
+                "readback_unaligned_rgba8"
+            )))
+        );
+        assert_eq!(
+            normalize_present_readback_rgba8(&mut rgba, vk::Format::R8G8B8A8_SRGB),
+            Err(VkBackendError::ReadbackError(String::from(
+                "unsupported_readback_vk_format"
+            )))
+        );
+    }
+
+    #[test]
+    fn pure_present_bounds_rejects_invalid_transform_format_filter_extents_and_rects() {
+        let rgba_vk = vk::Format::R8G8B8A8_UNORM;
         let rect = SurfaceRect {
             x: 8,
             y: 4,
@@ -717,7 +951,8 @@ mod tests {
             validate_present_bounds(
                 &sample_present(rect, 32, 16, rgba, PresentTransform::Rotate90),
                 40,
-                20
+                20,
+                rgba_vk
             ),
             Err(VkBackendError::UnsupportedPacket(
                 "present_non_identity_transform"
@@ -727,15 +962,33 @@ mod tests {
             validate_present_bounds(
                 &sample_present(rect, 32, 16, PixelFormat::Bgra8Unorm, id),
                 40,
-                20
+                20,
+                rgba_vk
             ),
             Err(VkBackendError::UnsupportedSwapchainFormat(
                 PixelFormat::Bgra8Unorm
             ))
         );
+        assert_eq!(
+            validate_present_bounds(
+                &sample_present(rect, 32, 16, rgba, id),
+                40,
+                20,
+                vk::Format::R8G8B8A8_SRGB
+            ),
+            Err(VkBackendError::UnsupportedSwapchainFormat(rgba))
+        );
+        let mut bad_filter = sample_present(rect, 32, 16, rgba, id);
+        bad_filter.filter = PresentFilterMode::Lanczos;
+        assert_eq!(
+            validate_present_bounds(&bad_filter, 40, 20, rgba_vk),
+            Err(VkBackendError::UnsupportedPacket(
+                "unsupported_present_filter"
+            ))
+        );
         for (sw, sh) in [(0, 16), (16, 0), (u32::MAX, 16), (16, u32::MAX)] {
             assert_eq!(
-                validate_present_bounds(&sample_present(rect, sw, sh, rgba, id), 40, 20),
+                validate_present_bounds(&sample_present(rect, sw, sh, rgba, id), 40, 20, rgba_vk),
                 Err(VkBackendError::InvalidSwapchainExtent {
                     width: sw,
                     height: sh
@@ -757,15 +1010,15 @@ mod tests {
             },
         ] {
             assert_eq!(
-                validate_present_bounds(&sample_present(bad, 32, 16, rgba, id), 40, 20),
+                validate_present_bounds(&sample_present(bad, 32, 16, rgba, id), 40, 20, rgba_vk),
                 Err(VkBackendError::RecorderStateViolation(
                     "present_zero_guest_rect"
                 ))
             );
         }
         let ok = sample_present(rect, 32, 16, rgba, id);
-        assert!(validate_present_bounds(&ok, 39, 20).is_err());
-        assert!(validate_present_bounds(&ok, 40, 19).is_err());
+        assert!(validate_present_bounds(&ok, 39, 20, rgba_vk).is_err());
+        assert!(validate_present_bounds(&ok, 40, 19, rgba_vk).is_err());
         for bad_rect in [
             SurfaceRect {
                 x: u32::MAX,
@@ -781,106 +1034,57 @@ mod tests {
             },
         ] {
             let p = sample_present(bad_rect, 2, 1, rgba, id);
-            assert!(validate_present_bounds(&p, u32::MAX, u32::MAX).is_err());
+            assert!(validate_present_bounds(&p, u32::MAX, u32::MAX, rgba_vk).is_err());
         }
     }
 
     #[test]
     fn pure_layout_transition_sync_covers_all_transitions() {
-        let color_rw = Acc::COLOR_ATTACHMENT_READ.bitor(Acc::COLOR_ATTACHMENT_WRITE);
-        let mk = |a, b, c, d| LayoutSyncSpec {
-            src_stage: a,
-            src_access: b,
-            dst_stage: c,
-            dst_access: d,
-        };
+        let crw = Acc::COLOR_ATTACHMENT_READ.bitor(Acc::COLOR_ATTACHMENT_WRITE);
+        let (cw, tr, tw, none) = (
+            Acc::COLOR_ATTACHMENT_WRITE,
+            Acc::TRANSFER_READ,
+            Acc::TRANSFER_WRITE,
+            Acc::empty(),
+        );
+        let (top, color, xfer, bot) = (
+            Stg::TOP_OF_PIPE,
+            Stg::COLOR_ATTACHMENT_OUTPUT,
+            Stg::TRANSFER,
+            Stg::BOTTOM_OF_PIPE,
+        );
+        let (undef, col, tsrc, tdst, pres) = (
+            Lay::UNDEFINED,
+            Lay::COLOR_ATTACHMENT_OPTIMAL,
+            Lay::TRANSFER_SRC_OPTIMAL,
+            Lay::TRANSFER_DST_OPTIMAL,
+            Lay::PRESENT_SRC_KHR,
+        );
         let table = [
-            (
-                Lay::UNDEFINED,
-                Lay::COLOR_ATTACHMENT_OPTIMAL,
-                mk(
-                    Stg::TOP_OF_PIPE,
-                    Acc::empty(),
-                    Stg::COLOR_ATTACHMENT_OUTPUT,
-                    color_rw,
-                ),
-            ),
-            (
-                Lay::COLOR_ATTACHMENT_OPTIMAL,
-                Lay::COLOR_ATTACHMENT_OPTIMAL,
-                mk(
-                    Stg::COLOR_ATTACHMENT_OUTPUT,
-                    Acc::COLOR_ATTACHMENT_WRITE,
-                    Stg::COLOR_ATTACHMENT_OUTPUT,
-                    color_rw,
-                ),
-            ),
-            (
-                Lay::TRANSFER_SRC_OPTIMAL,
-                Lay::COLOR_ATTACHMENT_OPTIMAL,
-                mk(
-                    Stg::TRANSFER,
-                    Acc::TRANSFER_READ,
-                    Stg::COLOR_ATTACHMENT_OUTPUT,
-                    color_rw,
-                ),
-            ),
-            (
-                Lay::UNDEFINED,
-                Lay::TRANSFER_SRC_OPTIMAL,
-                mk(
-                    Stg::TOP_OF_PIPE,
-                    Acc::empty(),
-                    Stg::TRANSFER,
-                    Acc::TRANSFER_READ,
-                ),
-            ),
-            (
-                Lay::COLOR_ATTACHMENT_OPTIMAL,
-                Lay::TRANSFER_SRC_OPTIMAL,
-                mk(
-                    Stg::COLOR_ATTACHMENT_OUTPUT,
-                    Acc::COLOR_ATTACHMENT_WRITE,
-                    Stg::TRANSFER,
-                    Acc::TRANSFER_READ,
-                ),
-            ),
-            (
-                Lay::TRANSFER_SRC_OPTIMAL,
-                Lay::TRANSFER_SRC_OPTIMAL,
-                mk(
-                    Stg::TRANSFER,
-                    Acc::TRANSFER_READ,
-                    Stg::TRANSFER,
-                    Acc::TRANSFER_READ,
-                ),
-            ),
-            (
-                Lay::UNDEFINED,
-                Lay::TRANSFER_DST_OPTIMAL,
-                mk(
-                    Stg::TOP_OF_PIPE,
-                    Acc::empty(),
-                    Stg::TRANSFER,
-                    Acc::TRANSFER_WRITE,
-                ),
-            ),
-            (
-                Lay::TRANSFER_DST_OPTIMAL,
-                Lay::PRESENT_SRC_KHR,
-                mk(
-                    Stg::TRANSFER,
-                    Acc::TRANSFER_WRITE,
-                    Stg::BOTTOM_OF_PIPE,
-                    Acc::empty(),
-                ),
-            ),
+            (undef, col, top, none, color, crw),
+            (col, col, color, cw, color, crw),
+            (tsrc, col, xfer, tr, color, crw),
+            (undef, tsrc, top, none, xfer, tr),
+            (col, tsrc, color, cw, xfer, tr),
+            (tsrc, tsrc, xfer, tr, xfer, tr),
+            (undef, tdst, top, none, xfer, tw),
+            (tdst, tsrc, xfer, tw, xfer, tr),
+            (tsrc, tdst, xfer, tr, xfer, tw),
+            (tdst, pres, xfer, tw, bot, none),
         ];
-        for (old, new, spec) in table {
-            assert_eq!(layout_transition_sync(old, new), Ok(spec));
+        for (old, new, src_stage, src_access, dst_stage, dst_access) in table {
+            assert_eq!(
+                layout_transition_sync(old, new),
+                Ok(LayoutSyncSpec {
+                    src_stage,
+                    src_access,
+                    dst_stage,
+                    dst_access,
+                })
+            );
         }
         assert_eq!(
-            layout_transition_sync(Lay::PRESENT_SRC_KHR, Lay::COLOR_ATTACHMENT_OPTIMAL),
+            layout_transition_sync(pres, col),
             Err(VkBackendError::RecorderStateViolation(
                 "unsupported_image_layout_transition"
             ))
@@ -917,6 +1121,8 @@ mod tests {
         vb: VkBufferEntry,
         vb_sz: u64,
         img: VkImageEntry,
+        inter: VkTransferImage,
+        aux: VkTransferImage,
         layout: vk::PipelineLayout,
         pipeline: vk::Pipeline,
         rb_full: VkBufferEntry,
@@ -951,6 +1157,20 @@ mod tests {
             )
             .unwrap();
             let img = VkImageEntry::create_color(&ctx, 64, 64, PixelFormat::Rgba8Unorm).unwrap();
+            let mut sc_slot: Option<HeadlessSwapchain> = None;
+            let mut hook = SwapchainHookState::new();
+            ensure_swapchain(
+                &ctx,
+                &mut sc_slot,
+                &mut hook,
+                64,
+                64,
+                PixelFormat::Rgba8Unorm,
+            )
+            .unwrap();
+            let sc_vk_fmt = sc_slot.as_ref().unwrap().vk_format;
+            let inter = VkTransferImage::create(&ctx, 64, 64, sc_vk_fmt).unwrap();
+            let aux = VkTransferImage::create(&ctx, 32, 32, vk::Format::R8G8B8A8_UNORM).unwrap();
             let layout = create_quad_pipeline_layout(&ctx).unwrap();
             let pipeline = create_quad_pipeline(&ctx, layout).unwrap();
             let rb_full = VkBufferEntry::create(
@@ -964,23 +1184,14 @@ mod tests {
             let rb_small =
                 VkBufferEntry::create(&ctx, 16, vk::BufferUsageFlags::TRANSFER_DST, host, false)
                     .unwrap();
-            let mut sc_slot: Option<HeadlessSwapchain> = None;
-            let mut hook = SwapchainHookState::new();
-            ensure_swapchain(
-                &ctx,
-                &mut sc_slot,
-                &mut hook,
-                64,
-                64,
-                PixelFormat::Rgba8Unorm,
-            )
-            .unwrap();
             Self {
                 ctx,
                 staging,
                 vb,
                 vb_sz,
                 img,
+                inter,
+                aux,
                 layout,
                 pipeline,
                 rb_full,
@@ -1092,15 +1303,18 @@ mod tests {
                 Lay::TRANSFER_SRC_OPTIMAL,
             )
             .unwrap();
-            cmd_image_barrier(dev, cb, sc_img, Lay::UNDEFINED, Lay::TRANSFER_DST_OPTIMAL).unwrap();
-            cmd_copy_or_blit_and_readback(dev, cb, self.img.image, sc_img, &self.rb_full, plan)
-                .unwrap();
-            cmd_image_barrier(
+            cmd_present_via_intermediate(
                 dev,
                 cb,
-                sc_img,
-                Lay::TRANSFER_DST_OPTIMAL,
-                Lay::PRESENT_SRC_KHR,
+                PresentTransferArgs {
+                    src_img: self.img.image,
+                    aux_crop: None,
+                    inter_img: self.inter.image,
+                    inter_old_layout: self.inter.layout,
+                    sc_img,
+                    rb_buf: &self.rb_full,
+                    plan,
+                },
             )
             .unwrap();
         }
@@ -1120,6 +1334,8 @@ mod tests {
             for b in [self.rb_small, self.rb_full, self.vb, self.staging] {
                 b.destroy(&self.ctx);
             }
+            self.aux.destroy(&self.ctx);
+            self.inter.destroy(&self.ctx);
             self.img.destroy(&self.ctx);
             assert_eq!(self.ctx.finish().unwrap().error_count, 0);
         }
@@ -1178,91 +1394,191 @@ mod tests {
 
     #[test]
     fn llvmpipe_upload_render_copy_blit_readback_and_timeline_wait() {
-        let scene = TestScene::new();
+        let mut scene = TestScene::new();
         scene.assert_recording_guards();
         let h = scene.ctx.handles().unwrap();
         let (dev, cb) = (h.device().unwrap(), h.command_buffer);
-
-        let (idx1, sc_img1) = scene.acquire_image();
-        let copy_plan = validate_present_bounds(
-            &sample_present(
+        let sc_vk_fmt = scene.sc_slot.as_ref().unwrap().vk_format;
+        let mk_plan = |x, y, w, h_px| {
+            let p = sample_present(
                 SurfaceRect {
-                    x: 0,
-                    y: 0,
-                    width: 64,
-                    height: 64,
+                    x,
+                    y,
+                    width: w,
+                    height: h_px,
                 },
                 64,
                 64,
                 PixelFormat::Rgba8Unorm,
                 PresentTransform::Identity,
-            ),
-            64,
-            64,
-        )
-        .unwrap();
-        assert!(
-            cmd_copy_or_blit_and_readback(
-                dev,
-                cb,
-                scene.img.image,
-                sc_img1,
-                &scene.rb_small,
-                &copy_plan
-            )
-            .is_err()
+            );
+            validate_present_bounds(&p, 64, 64, sc_vk_fmt).unwrap()
+        };
+
+        let (idx1, sc_img1) = scene.acquire_image();
+        let copy_plan = mk_plan(0, 0, 64, 64);
+        let err_small = cmd_present_via_intermediate(
+            dev,
+            cb,
+            PresentTransferArgs {
+                src_img: scene.img.image,
+                aux_crop: None,
+                inter_img: scene.inter.image,
+                inter_old_layout: scene.inter.layout,
+                sc_img: sc_img1,
+                rb_buf: &scene.rb_small,
+                plan: &copy_plan,
+            },
+        );
+        assert_eq!(
+            err_small,
+            Err(VkBackendError::ReadbackError(String::from(
+                "readback_buffer_too_small"
+            )))
         );
         scene.record_copy_pass(sc_img1, &copy_plan);
         scene.submit_present_and_wait(idx1, GpuFenceSeq::new(1));
-        let rgba = scene.rb_full.read_host(&scene.ctx, 64 * 64 * 4).unwrap();
+        scene.inter.layout = Lay::TRANSFER_SRC_OPTIMAL;
+        let mut rgba = scene.rb_full.read_host(&scene.ctx, 64 * 64 * 4).unwrap();
+        normalize_present_readback_rgba8(&mut rgba, sc_vk_fmt).unwrap();
         assert_eq!(&rgba[0..4], &[0, 0, 255, 255]);
         let center = (32 * 64 + 32) * 4;
         assert_eq!(&rgba[center..center + 4], &[255, 0, 0, 255]);
 
         let (idx2, sc_img2) = scene.acquire_image();
-        let blit_plan = validate_present_bounds(
-            &sample_present(
-                SurfaceRect {
-                    x: 16,
-                    y: 16,
-                    width: 32,
-                    height: 32,
-                },
-                64,
-                64,
-                PixelFormat::Rgba8Unorm,
-                PresentTransform::Identity,
-            ),
-            64,
-            64,
-        )
-        .unwrap();
+        let blit_plan = mk_plan(16, 16, 32, 32);
+        assert!(blit_plan.needs_crop_aux);
+        let mk_blit_args = |aux_crop| PresentTransferArgs {
+            src_img: scene.img.image,
+            aux_crop,
+            inter_img: scene.inter.image,
+            inter_old_layout: scene.inter.layout,
+            sc_img: sc_img2,
+            rb_buf: &scene.rb_full,
+            plan: &blit_plan,
+        };
+        assert_eq!(
+            cmd_present_via_intermediate(dev, cb, mk_blit_args(None)),
+            Err(VkBackendError::RecorderStateViolation(
+                "present_crop_aux_mismatch"
+            ))
+        );
         begin_cb(dev, cb);
-        cmd_image_barrier(dev, cb, sc_img2, Lay::UNDEFINED, Lay::TRANSFER_DST_OPTIMAL).unwrap();
-        cmd_copy_or_blit_and_readback(
+        cmd_present_via_intermediate(
             dev,
             cb,
-            scene.img.image,
-            sc_img2,
-            &scene.rb_full,
-            &blit_plan,
-        )
-        .unwrap();
-        cmd_image_barrier(
-            dev,
-            cb,
-            sc_img2,
-            Lay::TRANSFER_DST_OPTIMAL,
-            Lay::PRESENT_SRC_KHR,
+            mk_blit_args(Some((scene.aux.image, scene.aux.layout))),
         )
         .unwrap();
         scene.submit_present_and_wait(idx2, GpuFenceSeq::new(2));
-        let cropped = scene.rb_full.read_host(&scene.ctx, 32 * 32 * 4).unwrap();
-        assert_eq!(&cropped[0..4], &[255, 0, 0, 255]);
-        let crop_center = (16 * 32 + 16) * 4;
-        assert_eq!(&cropped[crop_center..crop_center + 4], &[255, 0, 0, 255]);
-
+        let mut scaled = scene.rb_full.read_host(&scene.ctx, 64 * 64 * 4).unwrap();
+        normalize_present_readback_rgba8(&mut scaled, sc_vk_fmt).unwrap();
+        assert_eq!(&scaled[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&scaled[center..center + 4], &[255, 0, 0, 255]);
         scene.finish();
+    }
+
+    #[test]
+    fn llvmpipe_bgra8_intermediate_blit_swizzles_channels_and_cpu_normalizes_to_rgba8() {
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap();
+        let host =
+            vk::MemoryPropertyFlags::HOST_VISIBLE.bitor(vk::MemoryPropertyFlags::HOST_COHERENT);
+        let src = VkImageEntry::create_color(&ctx, 4, 4, PixelFormat::Rgba8Unorm).unwrap();
+        let bgra_inter = VkTransferImage::create(&ctx, 4, 4, vk::Format::B8G8R8A8_UNORM).unwrap();
+        let bgra_dst = VkTransferImage::create(&ctx, 4, 4, vk::Format::B8G8R8A8_UNORM).unwrap();
+        let rb = VkBufferEntry::create(&ctx, 64, vk::BufferUsageFlags::TRANSFER_DST, host, false)
+            .unwrap();
+        let pkt = sample_present(
+            SurfaceRect {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+            },
+            4,
+            4,
+            PixelFormat::Rgba8Unorm,
+            PresentTransform::Identity,
+        );
+        let plan = validate_present_bounds(&pkt, 4, 4, vk::Format::B8G8R8A8_UNORM).unwrap();
+        assert!(!plan.use_copy);
+
+        {
+            let h = ctx.handles().unwrap();
+            let (dev, cb) = (h.device().unwrap(), h.command_buffer);
+            begin_cb(dev, cb);
+            cmd_image_barrier(
+                dev,
+                cb,
+                src.image,
+                Lay::UNDEFINED,
+                Lay::COLOR_ATTACHMENT_OPTIMAL,
+            )
+            .unwrap();
+            // Asymmetric R/B clear: R=240, G=120, B=30, A=255.
+            cmd_begin_color_rendering(
+                dev,
+                cb,
+                &src,
+                4,
+                4,
+                Some([240.0 / 255.0, 120.0 / 255.0, 30.0 / 255.0, 1.0]),
+            )
+            .unwrap();
+            // SAFETY: `cb` has an open dynamic rendering pass.
+            unsafe { dev.cmd_end_rendering(cb) };
+            cmd_image_barrier(
+                dev,
+                cb,
+                src.image,
+                Lay::COLOR_ATTACHMENT_OPTIMAL,
+                Lay::TRANSFER_SRC_OPTIMAL,
+            )
+            .unwrap();
+            cmd_present_via_intermediate(
+                dev,
+                cb,
+                PresentTransferArgs {
+                    src_img: src.image,
+                    aux_crop: None,
+                    inter_img: bgra_inter.image,
+                    inter_old_layout: bgra_inter.layout,
+                    sc_img: bgra_dst.image,
+                    rb_buf: &rb,
+                    plan: &plan,
+                },
+            )
+            .unwrap();
+            // SAFETY: `cb` is recording outside a render pass.
+            unsafe { dev.end_command_buffer(cb) }.unwrap();
+            let (sig_vals, sig_sems, cbs) = ([1_u64], [h.timeline_semaphore], [cb]);
+            let mut tl =
+                vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&sig_vals);
+            let sub = vk::SubmitInfo::default()
+                .command_buffers(&cbs)
+                .signal_semaphores(&sig_sems)
+                .push_next(&mut tl);
+            // SAFETY: `h.queue`, `cb`, and `timeline_semaphore` belong to live `dev`.
+            unsafe { dev.queue_submit(h.queue, &[sub], vk::Fence::null()) }.unwrap();
+            wait_timeline_semaphore(dev, h.timeline_semaphore, GpuFenceSeq::new(1)).unwrap();
+        }
+        let mut raw = rb.read_host(&ctx, 64).unwrap();
+        // Raw BGRA8 bytes from GPU have B=30, G=120, R=240, A=255.
+        assert_eq!(&raw[0..4], &[30, 120, 240, 255]);
+        normalize_present_readback_rgba8(&mut raw, vk::Format::B8G8R8A8_UNORM).unwrap();
+        // Normalized canonical RGBA8 bytes restore R=240, G=120, B=30, A=255.
+        assert_eq!(&raw[0..4], &[240, 120, 30, 255]);
+
+        rb.destroy(&ctx);
+        bgra_dst.destroy(&ctx);
+        bgra_inter.destroy(&ctx);
+        src.destroy(&ctx);
+        assert_eq!(ctx.finish().unwrap().error_count, 0);
     }
 
     #[test]

@@ -228,6 +228,56 @@ impl VkBufferEntry {
     }
 }
 
+fn create_2d_image_and_mem(
+    ctx: &VkHeadlessContext,
+    width: u32,
+    height: u32,
+    vk_format: vk::Format,
+    usage: vk::ImageUsageFlags,
+) -> Res<(vk::Image, vk::DeviceMemory)> {
+    if !valid_image_extent(width, height, ctx.policy().caps.max_image_dimension_2d) {
+        return Err(E::RecorderStateViolation("create_image_invalid_extent"));
+    }
+    let (h, dev) = dev_handles(ctx)?;
+    let img_info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(vk_format)
+        .extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    // SAFETY: `dev` is live and extent/format/usage satisfy Vulkan 1.3 image creation rules.
+    let image =
+        unsafe { dev.create_image(&img_info, None) }.map_err(|e| vk_err("vkCreateImage", e))?;
+    // SAFETY: `dev` and `image` are live handles.
+    let req = unsafe { dev.get_image_memory_requirements(image) };
+    let (memory, _) = match alloc_mem(h, dev, req, vk::MemoryPropertyFlags::DEVICE_LOCAL, true) {
+        Ok(pair) => pair,
+        Err(e) => {
+            // SAFETY: `image` is unbound and unreferenced.
+            unsafe { dev.destroy_image(image, None) };
+            return Err(e);
+        }
+    };
+    // SAFETY: `image` and `memory` were allocated on `dev` with matching requirements.
+    if let Err(e) = unsafe { dev.bind_image_memory(image, memory, 0) } {
+        // SAFETY: Binding failed; `memory` is unreferenced.
+        unsafe { dev.free_memory(memory, None) };
+        // SAFETY: Binding failed; `image` is unreferenced.
+        unsafe { dev.destroy_image(image, None) };
+        return Err(vk_err("vkBindImageMemory", e));
+    }
+    Ok((image, memory))
+}
+
 /// Device RGBA8 color attachment image paired with its memory, `VkImageView`, and tracked state.
 pub(crate) struct VkImageEntry {
     pub(crate) image: vk::Image,
@@ -250,48 +300,10 @@ impl VkImageEntry {
         if format != PixelFormat::Rgba8Unorm {
             return Err(E::UnsupportedPacket("non_rgba8_image_format"));
         }
-        if !valid_image_extent(width, height, ctx.policy().caps.max_image_dimension_2d) {
-            return Err(E::RecorderStateViolation("create_image_invalid_extent"));
-        }
-        let (h, dev) = dev_handles(ctx)?;
         let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT.bitor(vk::ImageUsageFlags::TRANSFER_SRC);
-        let img_info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(vk::Format::R8G8B8A8_UNORM)
-            .extent(vk::Extent3D {
-                width,
-                height,
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
-        // SAFETY: `dev` is live and extent/format/usage satisfy Vulkan 1.3 image creation rules.
-        let image =
-            unsafe { dev.create_image(&img_info, None) }.map_err(|e| vk_err("vkCreateImage", e))?;
-        // SAFETY: `dev` and `image` are live handles.
-        let req = unsafe { dev.get_image_memory_requirements(image) };
-        let (memory, _) = match alloc_mem(h, dev, req, vk::MemoryPropertyFlags::DEVICE_LOCAL, true)
-        {
-            Ok(pair) => pair,
-            Err(e) => {
-                // SAFETY: `image` is unbound and unreferenced.
-                unsafe { dev.destroy_image(image, None) };
-                return Err(e);
-            }
-        };
-        // SAFETY: `image` and `memory` were allocated on `dev` with matching requirements.
-        if let Err(e) = unsafe { dev.bind_image_memory(image, memory, 0) } {
-            // SAFETY: Binding failed; `memory` is unreferenced.
-            unsafe { dev.free_memory(memory, None) };
-            // SAFETY: Binding failed; `image` is unreferenced.
-            unsafe { dev.destroy_image(image, None) };
-            return Err(vk_err("vkBindImageMemory", e));
-        }
+        let (image, memory) =
+            create_2d_image_and_mem(ctx, width, height, vk::Format::R8G8B8A8_UNORM, usage)?;
+        let (_, dev) = dev_handles(ctx)?;
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(vk::ImageViewType::TYPE_2D)
@@ -331,6 +343,49 @@ impl VkImageEntry {
             // SAFETY: Caller ensures GPU work referencing `self.view` has completed.
             unsafe { dev.destroy_image_view(self.view, None) };
             // SAFETY: `self.view` is destroyed and no GPU work references `self.image`.
+            unsafe { dev.destroy_image(self.image, None) };
+            // SAFETY: `self.image` is destroyed and `self.memory` belongs to `dev`.
+            unsafe { dev.free_memory(self.memory, None) };
+        }
+    }
+}
+
+/// Offscreen `TRANSFER_DST | TRANSFER_SRC` image used for intermediate present and linear crop isolation (`I2`).
+pub(crate) struct VkTransferImage {
+    pub(crate) image: vk::Image,
+    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) vk_format: vk::Format,
+    pub(crate) layout: vk::ImageLayout,
+}
+
+impl VkTransferImage {
+    pub(crate) fn create(
+        ctx: &VkHeadlessContext,
+        width: u32,
+        height: u32,
+        vk_format: vk::Format,
+    ) -> Res<Self> {
+        let usage = vk::ImageUsageFlags::TRANSFER_DST.bitor(vk::ImageUsageFlags::TRANSFER_SRC);
+        let (image, memory) = create_2d_image_and_mem(ctx, width, height, vk_format, usage)?;
+        Ok(Self {
+            image,
+            memory,
+            width,
+            height,
+            vk_format,
+            layout: vk::ImageLayout::UNDEFINED,
+        })
+    }
+
+    pub(crate) fn matches(&self, width: u32, height: u32, vk_format: vk::Format) -> bool {
+        self.width == width && self.height == height && self.vk_format == vk_format
+    }
+
+    pub(crate) fn destroy(self, ctx: &VkHeadlessContext) {
+        if let Ok((_, dev)) = dev_handles(ctx) {
+            // SAFETY: Caller ensures GPU work referencing `self.image` has completed.
             unsafe { dev.destroy_image(self.image, None) };
             // SAFETY: `self.image` is destroyed and `self.memory` belongs to `dev`.
             unsafe { dev.free_memory(self.memory, None) };
@@ -696,5 +751,31 @@ mod tests {
 
         let report = ctx.finish().unwrap();
         assert_eq!(report.error_count, 0);
+    }
+
+    #[test]
+    fn transfer_image_lifecycle_and_matches_pass_validation_on_llvmpipe() {
+        use super::VkTransferImage;
+
+        let ctx = val_ctx();
+        assert_eq!(
+            VkTransferImage::create(&ctx, 0, 16, vk::Format::R8G8B8A8_UNORM).err(),
+            Some(VkBackendError::RecorderStateViolation(
+                "create_image_invalid_extent"
+            ))
+        );
+        let rgba = VkTransferImage::create(&ctx, 32, 16, vk::Format::R8G8B8A8_UNORM).unwrap();
+        assert!(rgba.matches(32, 16, vk::Format::R8G8B8A8_UNORM));
+        assert!(!rgba.matches(64, 16, vk::Format::R8G8B8A8_UNORM));
+        assert!(!rgba.matches(32, 32, vk::Format::R8G8B8A8_UNORM));
+        assert!(!rgba.matches(32, 16, vk::Format::B8G8R8A8_UNORM));
+        assert_eq!(rgba.layout, vk::ImageLayout::UNDEFINED);
+        rgba.destroy(&ctx);
+
+        let bgra = VkTransferImage::create(&ctx, 16, 16, vk::Format::B8G8R8A8_UNORM).unwrap();
+        assert!(bgra.matches(16, 16, vk::Format::B8G8R8A8_UNORM));
+        bgra.destroy(&ctx);
+
+        assert_eq!(ctx.finish().unwrap().error_count, 0);
     }
 }

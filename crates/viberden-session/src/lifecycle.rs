@@ -382,11 +382,20 @@ impl SessionLifecycle {
         }
     }
 
-    /// Gate consulted by producers before enqueuing new work into the session.
+    /// Fast advisory gate consulted by producers before enqueuing new work into the session.
     ///
     /// - Returns `true` only while [`SessionState::Running`].
     /// - Rejects submissions during shutdown phases with [`SessionDiscard::RejectedSubmissions`].
     /// - Rejects submissions in `Idle` or `Stopped` with both a discard and a violation.
+    ///
+    /// # Concurrency contract
+    ///
+    /// This method reads the atomic state with `Acquire` ordering and does **not** hold an
+    /// in-flight submission refcount. A producer that observes `true` may still enqueue work while
+    /// shutdown enters [`SessionState::StoppingProducers`]. Callers therefore rely on the
+    /// `stop_producers` phase of [`Self::shutdown_with_clock`] to join all producer threads (or
+    /// close/fence submission channels) before returning and advancing to [`SessionState::StoppingGpu`]
+    /// (`docs/architecture.md` §3).
     pub fn accept_producer_submission(&self) -> bool {
         match self.state() {
             SessionState::Running => true,
@@ -416,6 +425,16 @@ impl SessionLifecycle {
     /// - Re-entry during an active stopping phase records [`SessionViolation::InvalidTransition`]
     ///   and returns `None`.
     /// - Allowed from `Idle` (e.g. failed load before `begin()`) or `Running`.
+    ///
+    /// # Phase synchronization contract (`docs/architecture.md` §3)
+    ///
+    /// - `stop_producers` **must** signal and `join` every producer thread (or close/fence every
+    ///   submission channel) before returning, ensuring no producer that previously passed
+    ///   [`Self::accept_producer_submission`] can enqueue new work once [`SessionState::StoppingGpu`]
+    ///   starts.
+    /// - `stop_gpu` **must** drain/discard queued GPU commands and join GPU/shader workers before
+    ///   returning.
+    /// - `drain_backend` runs only after all producers and GPU workers have stopped.
     pub fn shutdown_with_clock<C, P, G, B>(
         &self,
         quit_requested: bool,

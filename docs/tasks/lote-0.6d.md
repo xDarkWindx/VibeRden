@@ -1,4 +1,4 @@
-# Lote 0.6d (fatiado em `0.6d1a` + `0.6d1b` + `0.6d2a` + `0.6d2b` + `0.6d3`) — Ilha `unsafe` Vulkan 1.3 headless em `viberden-gpu-vk`
+# Lote 0.6d (fatiado em `0.6d1a` + `0.6d1b` + `0.6d2a` + `0.6d2b` + `0.6d3a` + `0.6d3b`) — Ilha `unsafe` Vulkan 1.3 headless em `viberden-gpu-vk`
 
 **Classe:** Contrato (`docs/roles/orchestrator.md` §1) — introduz a primeira ilha `unsafe` da
 Camada 2 (`ash = "0.38.0"`, resolvido para `0.38.0+1.3.281` em `Cargo.lock`, `loaded`, zero script
@@ -7,7 +7,7 @@ sobre `VK_EXT_headless_surface` + `VK_KHR_swapchain` com `VK_LAYER_KHRONOS_valid
 semaphore 1:1 com `GpuFenceSeq` e readback RGBA com hash `Xxh3Hash128`. Nenhum tipo `ash::vk::*`
 vaza na API pública do crate.
 
-Fatiado em cinco sub-lotes independentes, verdes, mutados e revisados na `dev`, cada um
+Fatiado em seis sub-lotes independentes, verdes, mutados e revisados na `dev`, cada um
 respeitando o teto `≤ ~400` linhas de produção (fora testes e arrays SPIR-V gerados por `spirv-as`,
 conforme `docs/roles/orchestrator.md` §3):
 - **`0.6d1a`** (`≤ ~320` LOC produção, fora testes e arrays SPIR-V): `shaders.rs`
@@ -28,12 +28,15 @@ conforme `docs/roles/orchestrator.md` §3):
   `ensure_swapchain` com consulta completa de superfície, `SwapchainHookState` atômico,
   `acquire_fence`, 1 `render_finished` por imagem e teardown seguro de `old_swapchain`, validado no
   llvmpipe com `finish().is_ok()`).
-- **`0.6d3`** (`≤ ~380` LOC produção, fora testes): `headless.rs` (`RenderedFrame`,
+- **`0.6d3a`** (`≤ ~360` LOC produção, fora testes): `cmd_ops.rs` (módulo `pub(crate)` com
+  validadores puros de multiplicidade de `Present`, bounds de `Present`/upload/draw VB, tabela pura
+  de barreiras de layout, e primitivas Vulkan 1.3 de gravação/cópia/blit/readback/espera timeline,
+  validado no llvmpipe com `finish().is_ok()`).
+- **`0.6d3b`** (`≤ ~360` LOC produção, fora testes): `headless.rs` (`RenderedFrame`,
   `HeadlessRenderSummary`, `VkHeadlessRenderer` com `render_frame_packets`,
   `render_replay_outcome`, `finish(self) -> Result<ValidationReport, VkBackendError>`, `Drop`
   idempotente, `RecorderState`, commit transacional de `VkImageLayout`, staging dedicado por
-  `UploadBuffer`, barreiras intra/inter-pass, readback RGBA + `Xxh3Hash128` e teste end-to-end
-  `--record-from 2` no llvmpipe).
+  `UploadBuffer`, readback RGBA + `Xxh3Hash128` e suíte end-to-end `--record-from 2` no llvmpipe).
 
 ---
 
@@ -41,7 +44,7 @@ conforme `docs/roles/orchestrator.md` §3):
 
 ### Sub-lote `0.6d1a` (`≤ ~320` LOC produção, fora testes e arrays SPIR-V)
 Arquivos:
-- `docs/tasks/lote-0.6d.md` (este desenho; `git rm` ao encerrar `0.6d3`)
+- `docs/tasks/lote-0.6d.md` (este desenho; `git rm` ao encerrar `0.6d3b`)
 - `Cargo.lock` + `crates/viberden-gpu-vk/Cargo.toml` (adiciona `ash = { version = "0.38.0", default-features = false, features = ["loaded", "debug", "std"] }`, travando `0.38.0+1.3.281` em `Cargo.lock`)
 - `crates/viberden-gpu-vk/src/lib.rs` (expõe `pub mod shaders;`, `pub(crate) mod context_probe;` e re-exports `VkHeadlessConfig`, `ValidationReport` e itens de `shaders`)
 - `crates/viberden-gpu-vk/src/shaders.rs` (`#![forbid(unsafe_code)]`)
@@ -71,12 +74,18 @@ Arquivos:
 - `crates/viberden-gpu-vk/src/lib.rs` (declara `pub(crate) mod swapchain;`)
 - `crates/viberden-gpu-vk/src/swapchain.rs` (ilha `unsafe`: 1 op `unsafe` por bloco, `// SAFETY:` exato; zero novos itens `pub` externos)
 
-### Sub-lote `0.6d3` (`≤ ~380` LOC produção, fora testes)
+### Sub-lote `0.6d3a` (`≤ ~360` LOC produção, fora testes)
+Arquivos:
+- `crates/viberden-gpu-vk/src/lib.rs` (declara `pub(crate) mod cmd_ops;`)
+- `crates/viberden-gpu-vk/src/cmd_ops.rs` (ilha `unsafe`: 1 op `unsafe` por bloco, `// SAFETY:` exato; zero novos itens `pub` externos)
+
+### Sub-lote `0.6d3b` (`≤ ~360` LOC produção, fora testes)
 Arquivos:
 - `crates/viberden-gpu-vk/src/lib.rs` (expõe `pub mod headless;` e re-exports)
+- `crates/viberden-gpu-vk/src/{resources.rs,swapchain.rs,cmd_ops.rs}` (remove `expect(dead_code)` agora consumidos por `headless.rs`)
 - `crates/viberden-gpu-vk/src/headless.rs` (ilha `unsafe`: 1 op `unsafe` por bloco, `// SAFETY:` exato)
 
-Itens `pub` adicionais do `0.6d3`:
+Itens `pub` adicionais do `0.6d3b`:
 - `headless::{RenderedFrame, HeadlessRenderSummary, VkHeadlessRenderer}` (inclui `VkHeadlessRenderer::new`, `context`, `swapchain_hook`, `recorder`, `render_frame_packets`, `render_replay_outcome`, `finish(self) -> Result<ValidationReport, VkBackendError>`, e `fmt::Debug` manual)
 
 ---

@@ -31,6 +31,10 @@ const MAX_STAGE_BASE_CHARS: usize = 32;
 const MAX_SYMLINK_HOPS: usize = 40;
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn format_build_info_line() -> String {
+    format!("{}\n", BINARY_BUILD_INFO.format_header_line())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FrameDigest {
     pub(crate) frame_id: FrameId,
@@ -764,6 +768,7 @@ mod tests {
             target: "x86_64-unknown-linux-gnu",
             target_features: "sse2",
             rustflags: &[],
+            observed_rustc_argv: None,
             binary_build_confirmed: true,
         };
         let policies = PolicySet::defaults();
@@ -1421,9 +1426,11 @@ mod tests {
     }
 
     #[test]
-    fn cli_binary_build_info_is_confirmed_on_cli_crate() {
+    fn cli_standalone_build_info_fails_closed_without_controlled_wrapper() {
         let info = std::hint::black_box(super::BINARY_BUILD_INFO);
-        assert!(info.binary_build_confirmed);
+        assert!(!info.binary_build_confirmed);
+        assert_eq!(info.effective_opt_level(), "unknown");
+        assert!(!info.is_benchmark_clean());
         assert_ne!(info.profile, "unknown");
         assert_ne!(info.opt_level, "unknown");
         assert_ne!(info.target, "unknown");

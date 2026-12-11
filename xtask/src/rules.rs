@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 pub(crate) enum CliCommand {
     Help,
     Check(CheckOptions),
+    BuildCli(BuildCliOptions),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +17,16 @@ pub(crate) struct CheckOptions {
     pub(crate) windows_only: bool,
     pub(crate) mutants: bool,
     pub(crate) mutants_base: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BuildCliOptions {
+    pub(crate) release: bool,
+    pub(crate) target: Option<String>,
+    pub(crate) out_dir: Option<String>,
+    pub(crate) target_dir: Option<String>,
+    pub(crate) workspace_root: Option<String>,
+    pub(crate) rustc_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,11 +77,69 @@ impl TestSummary {
 pub(crate) const fn usage() -> &'static str {
     "Usage:\n  \
      cargo xtask check [--windows-only] [--mutants] [--mutants-base <git-ref>]\n  \
+     cargo xtask build-cli [--release] [--target <triple>] [--out-dir <dir>] [-- <rustc-args>...]\n  \
      cargo xtask --help\n\n\
      Options:\n  \
      --windows-only          Run pure-crate guard + x86_64-pc-windows-msvc check (pure + non-bridge Rust crates)\n  \
      --mutants               Run cargo-mutants on diff (fails if 0 mutants or any survive)\n  \
-     --mutants-base <ref>    Git base ref for --mutants (default: HEAD if dirty, HEAD~1 if clean)"
+     --mutants-base <ref>    Git base ref for --mutants (default: HEAD if dirty, HEAD~1 if clean)\n  \
+     --release               Build controlled viberden-cli in release profile\n  \
+     --target <triple>       Target triple for controlled viberden-cli build\n  \
+     --out-dir <dir>         Fresh output directory for controlled viberden-cli binary"
+}
+
+fn parse_flag_value<'a>(
+    iter: &mut std::slice::Iter<'a, String>,
+    flag: &str,
+) -> Result<&'a str, String> {
+    let Some(val) = iter.next() else {
+        return Err(format!("{flag} requires an argument"));
+    };
+    if val.is_empty() || val.starts_with('-') {
+        return Err(format!("invalid {flag} value `{val}`"));
+    }
+    Ok(val.as_str())
+}
+
+fn parse_build_cli_args(rest: &[String]) -> Result<CliCommand, String> {
+    let mut release = false;
+    let mut target = None;
+    let mut out_dir = None;
+    let mut target_dir = None;
+    let mut workspace_root = None;
+    let mut rustc_args = Vec::new();
+
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--release" => release = true,
+            "--target" => target = Some(parse_flag_value(&mut iter, "--target")?.to_owned()),
+            "--out-dir" => out_dir = Some(parse_flag_value(&mut iter, "--out-dir")?.to_owned()),
+            "--target-dir" => {
+                target_dir = Some(parse_flag_value(&mut iter, "--target-dir")?.to_owned());
+            }
+            "--workspace-root" => {
+                workspace_root = Some(parse_flag_value(&mut iter, "--workspace-root")?.to_owned());
+            }
+            "--" => {
+                rustc_args.extend(iter.cloned());
+                break;
+            }
+            other => {
+                return Err(format!("unknown flag `{other}`.\n\n{}", usage()));
+            }
+        }
+    }
+
+    Ok(CliCommand::BuildCli(BuildCliOptions {
+        release,
+        target,
+        out_dir,
+        target_dir,
+        workspace_root,
+        rustc_args,
+    }))
 }
 
 pub(crate) fn parse_args(args: &[String]) -> Result<CliCommand, String> {
@@ -85,6 +154,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CliCommand, String> {
             }
             return Err(format!("unexpected arguments after `{first}`"));
         }
+        "build-cli" => return parse_build_cli_args(rest),
         "check" => {}
         other => {
             return Err(format!("unknown subcommand `{other}`.\n\n{}", usage()));
@@ -102,13 +172,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CliCommand, String> {
             "--windows-only" => windows_only = true,
             "--mutants" => mutants = true,
             "--mutants-base" => {
-                let Some(val) = iter.next() else {
-                    return Err(String::from("--mutants-base requires a git ref argument"));
-                };
-                if val.is_empty() || val.starts_with('-') {
-                    return Err(format!("invalid --mutants-base value `{val}`"));
-                }
-                mutants_base = Some(val.clone());
+                mutants_base = Some(parse_flag_value(&mut iter, "--mutants-base")?.to_owned());
             }
             other => {
                 return Err(format!("unknown flag `{other}`.\n\n{}", usage()));
@@ -698,9 +762,11 @@ pub(crate) fn parse_replay_stage_output(
     let (mut count, mut prev_id, mut prev_seq) = (0u64, 0u64, 0u64);
     for line in stdout.lines() {
         if let Some(r) = line.strip_prefix("VibeRden build=") {
+            let confirmed_tail = r.ends_with(" binary_confirmed=true benchmark_clean=false")
+                || r.ends_with(" binary_confirmed=true benchmark_clean=true");
             let valid = !r.starts_with(char::is_whitespace)
-                && r.split_whitespace()
-                    .any(|tok| tok == "binary_confirmed=true");
+                && !r.contains(" opt=unknown ")
+                && confirmed_tail;
             set_once(&mut build, valid.then_some(()), "build")?;
         } else if let Some(r) = line.strip_prefix("[Policy] effective:") {
             set_once(&mut policy, (!r.trim().is_empty()).then_some(()), "policy")?;
@@ -797,6 +863,213 @@ pub(crate) fn format_test_stage_failure(pkg: &str, is_linux: bool) -> String {
         msg.push_str(LINUX_HEADLESS_VULKAN_HINT);
     }
     msg
+}
+
+/// Environment variables that configure an external `rustc` wrapper chain.
+pub(crate) const EXTERNAL_WRAPPER_ENV_VARS: &[&str] = &[
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+];
+
+/// Rejects any non-empty external `rustc` wrapper env var so controlled builds never run behind
+/// an unobservable wrapper chain.
+pub(crate) fn check_external_wrapper_env(vars: &[(&str, Option<&str>)]) -> Result<(), String> {
+    for &(name, value) in vars {
+        if let Some(raw) = value
+            && !raw.trim().is_empty()
+        {
+            return Err(format!(
+                "refusing controlled build under external wrapper env `{name}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates that the wrapped compiler executable is `rustc` (or `rustc.exe`) directly, refusing
+/// wrapper chains such as `sccache`, `clippy-driver`, or custom shims.
+pub(crate) fn validate_direct_rustc_program(program: &str) -> Result<(), String> {
+    let file_name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if stem != "rustc" {
+        return Err(format!(
+            "controlled wrapper requires direct `rustc` compiler, got `{program}`"
+        ));
+    }
+    Ok(())
+}
+
+/// Extracts the `host: <triple>` line from `rustc -vV` output.
+pub(crate) fn parse_rustc_host_triple(verbose_stdout: &str) -> Result<String, String> {
+    for line in verbose_stdout.lines() {
+        if let Some(rest) = line.strip_prefix("host:") {
+            let triple = rest.trim();
+            if !triple.is_empty() {
+                return Ok(triple.to_owned());
+            }
+        }
+    }
+    Err(String::from(
+        "failed to parse `host:` triple from `rustc -vV`",
+    ))
+}
+
+fn is_rustc_two_token_skip_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-C" | "--codegen"
+            | "--cfg"
+            | "--check-cfg"
+            | "-L"
+            | "-l"
+            | "--edition"
+            | "--emit"
+            | "--target"
+            | "-o"
+            | "--out-dir"
+            | "-A"
+            | "--allow"
+            | "-W"
+            | "--warn"
+            | "--force-warn"
+            | "-D"
+            | "--deny"
+            | "-F"
+            | "--forbid"
+            | "--cap-lints"
+            | "--extern"
+            | "--sysroot"
+            | "--error-format"
+            | "--json"
+            | "--color"
+            | "--diagnostic-width"
+            | "--remap-path-prefix"
+            | "--remap-path-scope"
+    )
+}
+
+/// Identifies whether a wrapped `rustc` invocation is compiling the target binary crate itself
+/// (excluding `rustc -vV`, `--print`, `build.rs`, unit tests `--test`, and dependency crates).
+pub(crate) fn is_target_binary_rustc_invocation(
+    args: &[&str],
+    pkg_name: Option<&str>,
+    bin_name: Option<&str>,
+    expected_pkg: &str,
+    expected_crate: &str,
+) -> bool {
+    if pkg_name != Some(expected_pkg) || bin_name != Some(expected_pkg) {
+        return false;
+    }
+    let mut matched_crate_name = false;
+    let mut saw_bin_type = false;
+    let mut expect_crate_name = false;
+    let mut expect_crate_type = false;
+    let mut skip_next = false;
+
+    for &tok in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if expect_crate_name {
+            expect_crate_name = false;
+            matched_crate_name = tok == expected_crate;
+            continue;
+        }
+        if expect_crate_type {
+            expect_crate_type = false;
+            if tok.split(',').any(|t| t == "bin") {
+                saw_bin_type = true;
+            }
+            continue;
+        }
+        if tok == "--" {
+            break;
+        }
+        if matches!(
+            tok,
+            "--test" | "--print" | "-V" | "--version" | "-h" | "--help"
+        ) || tok.starts_with("--print=")
+        {
+            return false;
+        }
+        if tok == "--crate-name" {
+            expect_crate_name = true;
+        } else if let Some(name) = tok.strip_prefix("--crate-name=") {
+            matched_crate_name = name == expected_crate;
+        } else if tok == "--crate-type" {
+            expect_crate_type = true;
+        } else if let Some(types) = tok.strip_prefix("--crate-type=") {
+            if types.split(',').any(|t| t == "bin") {
+                saw_bin_type = true;
+            }
+        } else if is_rustc_two_token_skip_flag(tok) {
+            skip_next = true;
+        }
+    }
+    matched_crate_name && saw_bin_type
+}
+
+/// Encodes observed `rustc` argv tokens with `ARGV_SEPARATOR` (`\x1f`), returning `None` if empty
+/// or if any token contains `\x1f` or `\0` (which would break unambiguous token framing).
+pub(crate) fn encode_observed_rustc_argv(args: &[&str]) -> Option<String> {
+    if args.is_empty() {
+        return None;
+    }
+    let sep = viberden_build_info::ARGV_SEPARATOR;
+    if args.iter().any(|a| a.contains(sep) || a.contains('\0')) {
+        return None;
+    }
+    let mut encoded = String::new();
+    for (idx, &arg) in args.iter().enumerate() {
+        if idx > 0 {
+            encoded.push(sep);
+        }
+        encoded.push_str(arg);
+    }
+    Some(encoded)
+}
+
+/// Formats one controlled-wrapper invocation receipt line.
+pub(crate) fn format_wrapper_receipt_line(nonce: &str, pkg: &str, crate_name: &str) -> String {
+    format!("ok\t{nonce}\t{pkg}\t{crate_name}\n")
+}
+
+/// Validates that the controlled wrapper observed **exactly one** matching final binary compilation
+/// during this run (rejecting stale cache reuse with 0 invocations or unexpected extra builds).
+pub(crate) fn validate_wrapper_receipt(
+    receipt: &str,
+    expected_nonce: &str,
+    expected_pkg: &str,
+    expected_crate: &str,
+) -> Result<(), String> {
+    let lines: Vec<&str> = receipt.lines().filter(|l| !l.trim().is_empty()).collect();
+    let expected = format!("ok\t{expected_nonce}\t{expected_pkg}\t{expected_crate}");
+    match lines.as_slice() {
+        [only] if *only == expected => Ok(()),
+        [] => Err(String::from(
+            "controlled build observed 0 final binary rustc invocations (refusing unconfirmed/cached artifact)",
+        )),
+        [_] => Err(format!(
+            "controlled build wrapper receipt mismatch (expected `{expected}`)"
+        )),
+        many => Err(format!(
+            "controlled build observed {} binary invocations (expected exactly 1)",
+            many.len()
+        )),
+    }
+}
+
+/// Returns the platform-appropriate binary filename for `viberden-cli` targeting `target`.
+pub(crate) fn binary_filename_for_target(base_name: &str, target: &str) -> String {
+    if target.contains("windows") {
+        format!("{base_name}.exe")
+    } else {
+        base_name.to_owned()
+    }
 }
 
 #[cfg(test)]
@@ -1600,5 +1873,280 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             !pure_test.contains("mesa-vulkan-drivers"),
             "got: {pure_test}"
         );
+    }
+
+    #[test]
+    fn parse_args_handles_build_cli_options_and_passthrough_rustc_args() {
+        assert_eq!(
+            parse_args(&args(&["build-cli"])),
+            Ok(CliCommand::BuildCli(super::BuildCliOptions {
+                release: false,
+                target: None,
+                out_dir: None,
+                target_dir: None,
+                workspace_root: None,
+                rustc_args: Vec::new(),
+            }))
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "build-cli",
+                "--release",
+                "--target",
+                "x86_64-pc-windows-msvc",
+                "--out-dir",
+                "/tmp/out",
+                "--target-dir",
+                "/tmp/ctrl",
+                "--workspace-root",
+                "/tmp/ws",
+                "--",
+                "-C",
+                "opt-level=0",
+                "-O",
+            ])),
+            Ok(CliCommand::BuildCli(super::BuildCliOptions {
+                release: true,
+                target: Some(String::from("x86_64-pc-windows-msvc")),
+                out_dir: Some(String::from("/tmp/out")),
+                target_dir: Some(String::from("/tmp/ctrl")),
+                workspace_root: Some(String::from("/tmp/ws")),
+                rustc_args: args(&["-C", "opt-level=0", "-O"]),
+            }))
+        );
+        assert_eq!(
+            parse_args(&args(&["build-cli", "--help"])),
+            Ok(CliCommand::Help)
+        );
+        for bad in [
+            &["build-cli", "--bogus"][..],
+            &["build-cli", "--target"][..],
+            &["build-cli", "--target", ""][..],
+            &["build-cli", "--target", "-bad"][..],
+            &["build-cli", "--out-dir"][..],
+            &["build-cli", "--target-dir"][..],
+            &["build-cli", "--workspace-root"][..],
+        ] {
+            assert!(parse_args(&args(bad)).is_err(), "expected err for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn controlled_wrapper_guards_validate_env_compiler_invocation_argv_and_receipt() {
+        assert!(
+            super::check_external_wrapper_env(&[
+                ("RUSTC_WRAPPER", None),
+                ("RUSTC_WORKSPACE_WRAPPER", Some("")),
+                ("CARGO_BUILD_RUSTC_WRAPPER", Some("   ")),
+            ])
+            .is_ok()
+        );
+        for name in super::EXTERNAL_WRAPPER_ENV_VARS {
+            let err =
+                super::check_external_wrapper_env(&[(name, Some("/usr/bin/sccache"))]).unwrap_err();
+            assert!(err.contains(name), "got: {err}");
+        }
+
+        for good_rustc in [
+            "rustc",
+            "/opt/rustup/toolchains/1.100.0/bin/rustc",
+            "C:\\Users\\dev\\.rustup\\bin\\rustc.exe",
+            "C:\\Bin\\RUSTC.EXE",
+        ] {
+            assert_eq!(super::validate_direct_rustc_program(good_rustc), Ok(()));
+        }
+        for bad_rustc in [
+            "sccache",
+            "/usr/bin/clippy-driver",
+            "rustc-wrapper",
+            "C:\\tools\\my_rustc.exe",
+            "",
+        ] {
+            assert!(super::validate_direct_rustc_program(bad_rustc).is_err());
+        }
+
+        let vv = "rustc 1.100.0 (test)\nbinary: rustc\nhost: x86_64-unknown-linux-gnu\n";
+        assert_eq!(
+            super::parse_rustc_host_triple(vv).as_deref(),
+            Ok("x86_64-unknown-linux-gnu")
+        );
+        assert!(super::parse_rustc_host_triple("host:   \n").is_err());
+        assert!(super::parse_rustc_host_triple("rustc 1.100.0\n").is_err());
+    }
+
+    #[test]
+    fn controlled_wrapper_target_invocation_argv_receipt_and_replay_header_guards() {
+        assert!(super::is_target_binary_rustc_invocation(
+            &[
+                "--crate-name",
+                "viberden_cli",
+                "--crate-type",
+                "bin",
+                "-C",
+                "opt-level=3",
+                "src/main.rs",
+            ],
+            Some("viberden-cli"),
+            Some("viberden-cli"),
+            "viberden-cli",
+            "viberden_cli",
+        ));
+        assert!(super::is_target_binary_rustc_invocation(
+            &[
+                "--crate-name=viberden_cli",
+                "--crate-type=bin",
+                "src/main.rs"
+            ],
+            Some("viberden-cli"),
+            Some("viberden-cli"),
+            "viberden-cli",
+            "viberden_cli",
+        ));
+        assert!(super::is_target_binary_rustc_invocation(
+            &[
+                "--crate-name",
+                "viberden_cli",
+                "--crate-type",
+                "bin",
+                "-o",
+                "--test",
+                "--",
+                "--test",
+            ],
+            Some("viberden-cli"),
+            Some("viberden-cli"),
+            "viberden-cli",
+            "viberden_cli",
+        ));
+        // Single-token flag or input before `--crate-name` must not skip `--crate-name`.
+        assert!(super::is_target_binary_rustc_invocation(
+            &[
+                "crates/viberden-cli/src/main.rs",
+                "--crate-name",
+                "viberden_cli",
+                "-O",
+                "--crate-type",
+                "bin",
+            ],
+            Some("viberden-cli"),
+            Some("viberden-cli"),
+            "viberden-cli",
+            "viberden_cli",
+        ));
+    }
+
+    #[test]
+    fn controlled_wrapper_rejects_non_target_invocations() {
+        for non_target in [
+            (
+                &[
+                    "--crate-name",
+                    "viberden_cli",
+                    "--crate-type",
+                    "bin",
+                    "--test",
+                ][..],
+                Some("viberden-cli"),
+                Some("viberden-cli"),
+            ),
+            (
+                &[
+                    "-O",
+                    "--test",
+                    "--crate-name",
+                    "viberden_cli",
+                    "--crate-type",
+                    "bin",
+                ][..],
+                Some("viberden-cli"),
+                Some("viberden-cli"),
+            ),
+            (
+                &[
+                    "--crate-name",
+                    "viberden_cli",
+                    "--crate-type",
+                    "bin",
+                    "--print=cfg",
+                ][..],
+                Some("viberden-cli"),
+                Some("viberden-cli"),
+            ),
+            (
+                &["--crate-name", "build_script_build", "--crate-type", "bin"][..],
+                Some("viberden-cli"),
+                Some("viberden-cli"),
+            ),
+            (
+                &["--crate-name", "viberden_cli", "--crate-type", "lib"][..],
+                Some("viberden-cli"),
+                Some("viberden-cli"),
+            ),
+            (
+                &["--crate-name", "viberden_cli", "--crate-type", "bin"][..],
+                Some("other"),
+                Some("viberden-cli"),
+            ),
+            (
+                &["--crate-name", "viberden_cli", "--crate-type", "bin"][..],
+                Some("viberden-cli"),
+                None,
+            ),
+        ] {
+            assert!(!super::is_target_binary_rustc_invocation(
+                non_target.0,
+                non_target.1,
+                non_target.2,
+                "viberden-cli",
+                "viberden_cli",
+            ));
+        }
+    }
+
+    #[test]
+    fn controlled_wrapper_argv_receipt_filename_and_replay_header_guards() {
+        assert_eq!(super::encode_observed_rustc_argv(&[]), None);
+        assert_eq!(super::encode_observed_rustc_argv(&["a\x1fb"]), None);
+        assert_eq!(super::encode_observed_rustc_argv(&["a\0b"]), None);
+        assert_eq!(
+            super::encode_observed_rustc_argv(&["-C", "opt-level=3"]),
+            Some(String::from("-C\x1fopt-level=3"))
+        );
+
+        let line = super::format_wrapper_receipt_line("n1", "viberden-cli", "viberden_cli");
+        assert_eq!(
+            super::validate_wrapper_receipt(&line, "n1", "viberden-cli", "viberden_cli"),
+            Ok(())
+        );
+        assert!(super::validate_wrapper_receipt("", "n1", "viberden-cli", "viberden_cli").is_err());
+        assert!(
+            super::validate_wrapper_receipt(&line, "n2", "viberden-cli", "viberden_cli").is_err()
+        );
+        let dup = format!("{line}{line}");
+        assert!(
+            super::validate_wrapper_receipt(&dup, "n1", "viberden-cli", "viberden_cli").is_err()
+        );
+
+        assert_eq!(
+            super::binary_filename_for_target("viberden-cli", "x86_64-pc-windows-msvc"),
+            "viberden-cli.exe"
+        );
+        assert_eq!(
+            super::binary_filename_for_target("viberden-cli", "x86_64-unknown-linux-gnu"),
+            "viberden-cli"
+        );
+
+        // Spoofed `binary_confirmed=true` inside `rustflags` or `opt=unknown` must fail replay parser.
+        for bad_hdr in [
+            "VibeRden build=ccb2668 profile=debug opt=0 debug_assertions=true target=t target_features=\"\" rustc=\"r\" rustflags=\"binary_confirmed=true\" binary_confirmed=false benchmark_clean=false",
+            "VibeRden build=ccb2668 profile=debug opt=unknown debug_assertions=true target=t target_features=\"\" rustc=\"r\" rustflags=\"\" binary_confirmed=true benchmark_clean=false",
+        ] {
+            let mut lines = valid_replay_lines();
+            lines[0] = String::from(bad_hdr);
+            assert!(
+                parse_replay_stage_output(&join_lines(&lines), 3, 2, 2).is_err(),
+                "expected rejection for `{bad_hdr}`"
+            );
+        }
     }
 }

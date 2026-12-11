@@ -4,6 +4,22 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
+const OBSERVED_BLOCK: &str = "\
+    viberden_build_info::ControlledBuildObservation {\n\
+        protocol_version: option_env!(\"VIBERDEN_OBSERVED_CTRL_VERSION\"),\n\
+        pkg_name: option_env!(\"VIBERDEN_OBSERVED_PKG\"),\n\
+        crate_name: option_env!(\"VIBERDEN_OBSERVED_CRATE\"),\n\
+        profile: option_env!(\"VIBERDEN_OBSERVED_PROFILE\"),\n\
+        target: option_env!(\"VIBERDEN_OBSERVED_TARGET\"),\n\
+        host_target: option_env!(\"VIBERDEN_OBSERVED_HOST_TARGET\"),\n\
+        git_sha: option_env!(\"VIBERDEN_OBSERVED_GIT_SHA\"),\n\
+        git_dirty: option_env!(\"VIBERDEN_OBSERVED_GIT_DIRTY\"),\n\
+        rustc_version: option_env!(\"VIBERDEN_OBSERVED_RUSTC_VERSION\"),\n\
+        nonce: option_env!(\"VIBERDEN_OBSERVED_NONCE\"),\n\
+        rustc_argv: option_env!(\"VIBERDEN_OBSERVED_RUSTC_ARGV\"),\n\
+    },\n\
+)\n";
+
 #[expect(
     clippy::disallowed_methods,
     reason = "Cargo passes build script metadata through environment variables"
@@ -54,16 +70,31 @@ fn main() {
         "viberden_build_info::BuildIdentity::from_binary_env("
     );
     let _ = writeln!(generated, "    &viberden_build_info::CURRENT,");
-    let _ = writeln!(generated, "    Some({pkg_name:?}),");
-    let _ = writeln!(generated, "    env!(\"CARGO_PKG_NAME\"),");
-    let _ = writeln!(generated, "    Some({profile:?}),");
-    let _ = writeln!(generated, "    Some({opt_level:?}),");
-    let _ = writeln!(generated, "    Some({target:?}),");
-    let _ = writeln!(generated, "    Some({target_features:?}),");
-    let _ = writeln!(generated, "    Some(&{rustflags:?}),");
-    let _ = writeln!(generated, "    Some({debug_assertions:?}),");
-    let _ = writeln!(generated, "    cfg!(debug_assertions),");
-    let _ = writeln!(generated, ")");
+    let _ = writeln!(generated, "    viberden_build_info::DeclaredBinaryEnv {{");
+    let _ = writeln!(generated, "        script_pkg_name: Some({pkg_name:?}),");
+    let _ = writeln!(
+        generated,
+        "        crate_pkg_name: env!(\"CARGO_PKG_NAME\"),"
+    );
+    let _ = writeln!(generated, "        crate_name: env!(\"CARGO_CRATE_NAME\"),");
+    let _ = writeln!(generated, "        profile: Some({profile:?}),");
+    let _ = writeln!(generated, "        opt_level: Some({opt_level:?}),");
+    let _ = writeln!(generated, "        target: Some({target:?}),");
+    let _ = writeln!(
+        generated,
+        "        target_features: Some({target_features:?}),"
+    );
+    let _ = writeln!(generated, "        rustflags: Some(&{rustflags:?}),");
+    let _ = writeln!(
+        generated,
+        "        build_script_debug_assertions: Some({debug_assertions:?}),"
+    );
+    let _ = writeln!(
+        generated,
+        "        cfg_debug_assertions: cfg!(debug_assertions),"
+    );
+    let _ = writeln!(generated, "    }},");
+    generated.push_str(OBSERVED_BLOCK);
 
     let out_dir = PathBuf::from(cargo_env("OUT_DIR"));
     let dest = out_dir.join("viberden_binary_build_info.rs");

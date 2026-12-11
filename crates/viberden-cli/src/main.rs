@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use viberden_policy::{PolicyProblem, read_env_policy};
 
 use args::{CliCommand, parse_args, usage};
-use replay::run_replay;
+use replay::{format_build_info_line, run_replay};
 
 pub(crate) fn run_cli(
     args: &[String],
@@ -22,6 +22,7 @@ pub(crate) fn run_cli(
 ) -> ExitCode {
     let text = match parse_args(args) {
         Ok(CliCommand::Help) => Ok(String::from(usage())),
+        Ok(CliCommand::BuildInfo) => Ok(format_build_info_line()),
         Ok(CliCommand::Replay(replay_args)) => run_replay(&replay_args, env_policy),
         Err(msg) => Err(msg),
     };
@@ -126,6 +127,17 @@ mod tests {
                 .unwrap()
                 .contains("viberden-cli replay")
         );
+        assert_eq!(err, b"");
+
+        let mut info_out = Vec::new();
+        assert_eq!(
+            run_cli(&s_args(&["build-info"]), Ok(None), &mut info_out, &mut err),
+            ExitCode::SUCCESS
+        );
+        let info_str = String::from_utf8(info_out).unwrap();
+        assert!(info_str.starts_with("VibeRden build="));
+        assert!(info_str.contains("opt=unknown"));
+        assert!(info_str.contains("binary_confirmed=false benchmark_clean=false\n"));
         assert_eq!(err, b"");
 
         let mut fail_out = FailingWriter;

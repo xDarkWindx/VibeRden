@@ -15,6 +15,7 @@ pub(crate) const MAX_SYNTHETIC_FRAMES: u32 = 64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CliCommand {
     Help,
+    BuildInfo,
     Replay(ReplayArgs),
 }
 
@@ -48,6 +49,7 @@ pub(crate) const fn usage() -> &'static str {
      viberden-cli replay (<trace.vrtrace> | --synthetic-clear-quad) --out <dir> \\\n    \
      [--frames N] [--width W] [--height H] [--validation] \\\n    \
      [--record <out.vrtrace>] [--record-from K]\n  \
+     viberden-cli build-info\n  \
      viberden-cli --help\n"
 }
 
@@ -105,6 +107,12 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CliCommand, String> {
             return rest
                 .is_empty()
                 .then_some(CliCommand::Help)
+                .ok_or_else(|| format!("unexpected arguments after `{first}`"));
+        }
+        "build-info" | "--version" | "-V" => {
+            return rest
+                .is_empty()
+                .then_some(CliCommand::BuildInfo)
                 .ok_or_else(|| format!("unexpected arguments after `{first}`"));
         }
         "replay" => {}
@@ -218,12 +226,18 @@ mod tests {
         ] {
             assert_eq!(parse_args(&args(help)), Ok(CliCommand::Help));
         }
+        for info in [&["build-info"][..], &["--version"], &["-V"]] {
+            assert_eq!(parse_args(&args(info)), Ok(CliCommand::BuildInfo));
+        }
         for bad in [
             &[][..],
             &["unknown"],
             &["help", "extra"],
             &["--help", "extra"],
             &["-h", "extra"],
+            &["build-info", "extra"],
+            &["--version", "extra"],
+            &["-V", "extra"],
             &["replay", "--help", "extra"],
         ] {
             assert!(parse_args(&args(bad)).is_err(), "expected err for {bad:?}");

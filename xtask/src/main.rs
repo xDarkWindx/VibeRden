@@ -7,6 +7,7 @@
 //! on Layer 1 pure crates, cross-checks Windows and Android targets, and blocks forbidden
 //! tracked files in git.
 
+mod controlled_build;
 mod rules;
 
 use std::env;
@@ -15,9 +16,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 
+use controlled_build::{build_controlled_cli, clear_confirmation_env, maybe_run_as_rustc_wrapper};
 use rules::{
-    CheckOptions, CliCommand, CrateLayer, CrateManifestInfo, ReplayStageSummary, TestSummary,
-    check_mutants_outcomes, check_tracked_paths_nul, find_forbidden_pure_deps,
+    BuildCliOptions, CheckOptions, CliCommand, CrateLayer, CrateManifestInfo, ReplayStageSummary,
+    TestSummary, check_mutants_outcomes, check_tracked_paths_nul, find_forbidden_pure_deps,
     find_untracked_rust_or_workspace_files, format_replay_stage_failure, format_test_stage_failure,
     has_tracked_or_workspace_changes, parse_args, parse_cargo_test_counts, parse_crate_manifest,
     parse_replay_stage_output, parse_workspace_members, select_mutants_diff_args,
@@ -93,9 +95,10 @@ fn cargo_bin() -> String {
 }
 
 fn run_status(program: &str, args: &[&str], cwd: &Path) -> Result<(), String> {
-    let status = ProcessCommand::new(program)
-        .args(args)
-        .current_dir(cwd)
+    let mut cmd = ProcessCommand::new(program);
+    cmd.args(args).current_dir(cwd);
+    clear_confirmation_env(&mut cmd);
+    let status = cmd
         .status()
         .map_err(|err| format!("failed to launch `{program} {}`: {err}", args.join(" ")))?;
 
@@ -109,11 +112,13 @@ fn run_status(program: &str, args: &[&str], cwd: &Path) -> Result<(), String> {
 }
 
 fn run_capture(program: &str, args: &[&str], cwd: &Path) -> Result<(bool, String, String), String> {
-    let output = ProcessCommand::new(program)
-        .args(args)
+    let mut cmd = ProcessCommand::new(program);
+    cmd.args(args)
         .current_dir(cwd)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    clear_confirmation_env(&mut cmd);
+    let output = cmd
         .output()
         .map_err(|err| format!("failed to launch `{program} {}`: {err}", args.join(" ")))?;
 
@@ -322,18 +327,39 @@ fn run_cross_check_non_pure(
 
 fn run_replay_stage(root: &Path, cargo: &str) -> Result<ReplayStageSummary, String> {
     let tmp = TempDirGuard::new(root)?;
+    let bin_dir = tmp.0.join("cli-bin");
+    let cli_bin = build_controlled_cli(
+        root,
+        cargo,
+        &BuildCliOptions {
+            release: false,
+            target: None,
+            out_dir: Some(bin_dir.to_string_lossy().into_owned()),
+            target_dir: None,
+            workspace_root: None,
+            rustc_args: Vec::new(),
+        },
+    )?;
     let (recorded, out_dir) = (tmp.0.join("recorded.vrtrace"), tmp.0.join("out"));
-    let output = ProcessCommand::new(cargo)
-        .args(["run", "--locked", "-p", "viberden-cli", "--", "replay"])
-        .args(["--synthetic-clear-quad", "--frames", "3", "--width", "64"])
-        .args(["--height", "64", "--validation", "--record"])
-        .arg(&recorded)
-        .args(["--record-from", "2", "--out"])
-        .arg(&out_dir)
-        .current_dir(root)
-        .env_remove("VIBERDEN_POLICY")
+    let mut cmd = ProcessCommand::new(&cli_bin);
+    cmd.args([
+        "replay",
+        "--synthetic-clear-quad",
+        "--frames",
+        "3",
+        "--width",
+        "64",
+    ])
+    .args(["--height", "64", "--validation", "--record"])
+    .arg(&recorded)
+    .args(["--record-from", "2", "--out"])
+    .arg(&out_dir)
+    .current_dir(root)
+    .env_remove("VIBERDEN_POLICY");
+    clear_confirmation_env(&mut cmd);
+    let output = cmd
         .output()
-        .map_err(|e| format!("failed to launch `{cargo} run -p viberden-cli`: {e}"))?;
+        .map_err(|e| format!("failed to launch `{}`: {e}", cli_bin.display()))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format_replay_stage_failure(
@@ -618,7 +644,18 @@ fn emit_stage_statuses(members: &[WorkspaceMember], windows_only: bool) -> Resul
     Ok(())
 }
 
+fn run_build_cli(opts: &BuildCliOptions) -> Result<(), String> {
+    let root = workspace_root()?;
+    let cargo = cargo_bin();
+    let bin_path = build_controlled_cli(&root, &cargo, opts)?;
+    out_line(&format!("binary={}", bin_path.display()));
+    Ok(())
+}
+
 fn main() -> ExitCode {
+    if let Some(code) = maybe_run_as_rustc_wrapper() {
+        return code;
+    }
     let args: Vec<String> = env::args().skip(1).collect();
     match parse_args(&args) {
         Ok(CliCommand::Help) => {
@@ -632,6 +669,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Ok(CliCommand::BuildCli(opts)) => match run_build_cli(&opts) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                err_line(&format!("xtask build-cli FAILED: {err}"));
+                ExitCode::FAILURE
+            }
+        },
         Err(err) => {
             err_line(&format!("xtask argument error: {err}"));
             ExitCode::FAILURE
@@ -642,9 +686,11 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn xtask_binary_build_info_is_confirmed() {
+    fn xtask_standalone_build_info_fails_closed_without_controlled_wrapper() {
         let info = std::hint::black_box(super::BINARY_BUILD_INFO);
-        assert!(info.binary_build_confirmed);
+        assert!(!info.binary_build_confirmed);
+        assert_eq!(info.effective_opt_level(), "unknown");
+        assert!(!info.is_benchmark_clean());
         assert_ne!(info.profile, "unknown");
         assert_ne!(info.opt_level, "unknown");
         assert_ne!(info.target, "unknown");

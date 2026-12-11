@@ -619,13 +619,139 @@ pub(crate) fn check_mutants_outcomes(
     Ok(outcomes)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReplayStageSummary {
+    pub(crate) device_name: String,
+    pub(crate) frames: u64,
+    pub(crate) round_trip_compared: u64,
+}
+
+fn next_u64(f: &mut std::str::Split<'_, char>, prefix: &str) -> Option<u64> {
+    f.next()?.strip_prefix(prefix)?.parse().ok()
+}
+
+fn parse_vulkan_line(rest: &str) -> Option<String> {
+    let mut chars = rest.strip_prefix("device=\"")?.chars();
+    let mut device = String::new();
+    loop {
+        match chars.next()? {
+            '\\' => device.push(match chars.next()? {
+                '\\' => '\\',
+                '"' => '"',
+                'n' => '\n',
+                'r' => '\r',
+                _ => return None,
+            }),
+            '"' => break,
+            other => device.push(other),
+        }
+    }
+    let mut f = chars.as_str().strip_prefix(' ')?.split(' ');
+    let valid = !device.is_empty()
+        && !f.next()?.strip_prefix("driver=")?.is_empty()
+        && matches!(f.next(), Some("software=true" | "software=false"))
+        && f.next() == Some("validation=true")
+        && f.next() == Some("validation_errors=0")
+        && next_u64(&mut f, "validation_warnings=").is_some()
+        && f.next().is_none();
+    valid.then_some(device)
+}
+
+fn parse_frame_line(line: &str) -> Option<(u64, u64)> {
+    let mut f = line.split(' ');
+    let id = next_u64(&mut f, "frame=")?;
+    let (w, h) = f.next()?.strip_prefix("extent=")?.split_once('x')?;
+    let seq = next_u64(&mut f, "fence=")?;
+    let hash = f.next()?.strip_prefix("xxh3=")?;
+    let valid = w.parse::<u32>().is_ok_and(|n| n > 0)
+        && h.parse::<u32>().is_ok_and(|n| n > 0)
+        && hash.len() == 32
+        && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && f.next().is_none();
+    valid.then_some((id, seq))
+}
+
+fn set_once<T>(slot: &mut Option<T>, val: Option<T>, label: &str) -> Result<(), String> {
+    let Some(v) = val.filter(|_| slot.is_none()) else {
+        return Err(format!("invalid or duplicate `{label}` line"));
+    };
+    *slot = Some(v);
+    Ok(())
+}
+
+fn parse_round_trip_line(rest: &str) -> Option<(u64, u64)> {
+    let mut f = rest.split(' ');
+    let ok = f.next() == Some("status=ok");
+    let from = next_u64(&mut f, "from_frame=")?;
+    let cmp = next_u64(&mut f, "compared=")?;
+    (ok && f.next().is_none()).then_some((from, cmp))
+}
+
+pub(crate) fn parse_replay_stage_output(
+    stdout: &str,
+    min_frames: u64,
+    expected_from_frame: u64,
+    min_compared: u64,
+) -> Result<ReplayStageSummary, String> {
+    let (mut build, mut policy, mut device, mut frames, mut round_trip) =
+        (None, None, None, None, None);
+    let (mut count, mut prev_id, mut prev_seq) = (0u64, 0u64, 0u64);
+    for line in stdout.lines() {
+        if let Some(r) = line.strip_prefix("VibeRden build=") {
+            set_once(&mut build, (!r.trim().is_empty()).then_some(()), "build")?;
+        } else if let Some(r) = line.strip_prefix("[Policy] effective:") {
+            set_once(&mut policy, (!r.trim().is_empty()).then_some(()), "policy")?;
+        } else if let Some(r) = line.strip_prefix("vulkan: ") {
+            set_once(&mut device, parse_vulkan_line(r), "vulkan:")?;
+        } else if let Some(r) = line.strip_prefix("frames: ") {
+            let n = r.parse::<u64>().ok().filter(|&n| n > 0 && n >= min_frames);
+            set_once(&mut frames, n, "frames:")?;
+        } else if line.starts_with("frame=") {
+            let (id, seq) = parse_frame_line(line).ok_or_else(|| format!("bad frame: {line}"))?;
+            if id <= prev_id || seq <= prev_seq {
+                return Err(format!("non-monotonic frame/fence: {line}"));
+            }
+            (prev_id, prev_seq, count) = (id, seq, count.saturating_add(1));
+        } else if let Some(r) = line.strip_prefix("round_trip: ") {
+            set_once(&mut round_trip, parse_round_trip_line(r), "round_trip:")?;
+        } else if !(line.starts_with("quirk: ")
+            || line.starts_with("validation_warning: ")
+            || line.starts_with("[Policy] mitigation: ")
+            || line.starts_with("[Policy] safe_downgrade: "))
+        {
+            return Err(format!("unexpected replay output line: {line}"));
+        }
+    }
+    let (Some(()), Some(()), Some(device_name), Some(frames), Some((from, compared))) =
+        (build, policy, device, frames, round_trip)
+    else {
+        return Err(String::from("missing required replay summary line"));
+    };
+    let expected = frames.saturating_sub(from).saturating_add(1);
+    if count != frames
+        || from == 0
+        || from > frames
+        || from != expected_from_frame
+        || compared < min_compared
+        || compared != expected
+    {
+        return Err(format!("replay summary mismatch for `{device_name}`"));
+    }
+    Ok(ReplayStageSummary {
+        device_name,
+        frames,
+        round_trip_compared: compared,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        CheckOptions, CliCommand, CrateLayer, CrateManifestInfo, MutantOutcomes, TestSummary,
-        check_mutants_outcomes, check_tracked_paths_nul, find_forbidden_pure_deps,
-        find_untracked_rust_or_workspace_files, has_tracked_or_workspace_changes,
-        is_forbidden_tracked_path, parse_args, parse_cargo_test_counts, parse_crate_manifest,
+        CheckOptions, CliCommand, CrateLayer, CrateManifestInfo, MutantOutcomes,
+        ReplayStageSummary, TestSummary, check_mutants_outcomes, check_tracked_paths_nul,
+        find_forbidden_pure_deps, find_untracked_rust_or_workspace_files,
+        has_tracked_or_workspace_changes, is_forbidden_tracked_path, parse_args,
+        parse_cargo_test_counts, parse_crate_manifest, parse_replay_stage_output,
         parse_workspace_members, select_mutants_diff_args, strip_toml_comment, usage,
     };
 
@@ -1097,5 +1223,242 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert!(check_mutants_outcomes("", "", "", "u1\nu2\n").is_err());
         assert!(check_mutants_outcomes("m1\n", "m2\n", "", "").is_err());
         assert!(check_mutants_outcomes("m1\n", "", "t1\n", "").is_err());
+    }
+
+    fn valid_replay_lines() -> Vec<String> {
+        vec![
+            String::from(
+                "VibeRden build=ccb2668 profile=debug opt=0 debug_assertions=true target=x86_64-unknown-linux-gnu target_features=\"\" rustc=\"rustc 1.100.0\" rustflags=\"\" benchmark_clean=false",
+            ),
+            String::from(
+                "[Policy] effective: memory_layout=switch1_4gb(default) safe_downgrades=0 benchmark_compatible=true shader_policy_bits=0x0000000000000000",
+            ),
+            String::from(
+                "vulkan: device=\"llvmpipe (LLVM 20.1.8, 256 bits)\" driver=0.0.1 software=true validation=true validation_errors=0 validation_warnings=0",
+            ),
+            String::from("frames: 3"),
+            String::from("frame=1 extent=64x64 fence=1 xxh3=0123456789abcdef0123456789abcdef"),
+            String::from("frame=2 extent=64x64 fence=2 xxh3=fedcba9876543210fedcba9876543210"),
+            String::from("frame=3 extent=64x64 fence=3 xxh3=00112233445566778899aabbccddeeff"),
+            String::from("round_trip: status=ok from_frame=2 compared=2"),
+        ]
+    }
+
+    fn join_lines(lines: &[String]) -> String {
+        let mut out = lines.join("\n");
+        out.push('\n');
+        out
+    }
+
+    #[test]
+    fn parse_replay_stage_output_accepts_full_output_escapes_and_optional_lines() {
+        let mut lines = valid_replay_lines();
+        lines.insert(
+            2,
+            String::from("[Policy] mitigation: read_trap=verify: note"),
+        );
+        lines.insert(
+            3,
+            String::from("[Policy] safe_downgrade: read_trap=exact: host"),
+        );
+        lines.insert(5, String::from("quirk: llvmpipe software renderer"));
+        lines.insert(6, String::from("validation_warning: benign loader warning"));
+        let summary = parse_replay_stage_output(&join_lines(&lines), 3, 2, 2).unwrap();
+        assert_eq!(
+            summary,
+            ReplayStageSummary {
+                device_name: String::from("llvmpipe (LLVM 20.1.8, 256 bits)"),
+                frames: 3,
+                round_trip_compared: 2,
+            }
+        );
+
+        let mut escaped = valid_replay_lines();
+        escaped[2] = String::from(
+            "vulkan: device=\"gpu \\\"pro\\\" \\\\ line\\nnext\\rend\" driver=25.0.7 software=false validation=true validation_errors=0 validation_warnings=2",
+        );
+        let escaped_summary = parse_replay_stage_output(&join_lines(&escaped), 3, 2, 2).unwrap();
+        assert_eq!(
+            escaped_summary.device_name,
+            "gpu \"pro\" \\ line\nnext\rend"
+        );
+
+        let mut boundary = valid_replay_lines();
+        boundary[7] = String::from("round_trip: status=ok from_frame=3 compared=1");
+        let boundary_summary = parse_replay_stage_output(&join_lines(&boundary), 3, 3, 1).unwrap();
+        assert_eq!(boundary_summary.round_trip_compared, 1);
+    }
+
+    #[test]
+    fn parse_replay_stage_output_blocks_vulkan_injection_and_malformed_fields() {
+        let bad_vulkan_lines = [
+            "vulkan: device=\"\\\" validation=true validation_errors=0\" driver=1.0 software=true validation=false validation_errors=0 validation_warnings=0",
+            "vulkan: device=\"foo\\\\\" validation=true validation_errors=0\" driver=1.0 software=true validation=false validation_errors=0 validation_warnings=0",
+            "vulkan: driver=1.0 software=true validation=true validation_errors=0 validation_warnings=0",
+            "vulkan: device=\"\" driver=1.0 software=true validation=true validation_errors=0 validation_warnings=0",
+            "vulkan: device=\"unterminated driver=1.0 software=true validation=true validation_errors=0 validation_warnings=0",
+            "vulkan: device=\"bad\\escape\" driver=1.0 software=true validation=true validation_errors=0 validation_warnings=0",
+            "vulkan: device=\"trailing\\",
+            "vulkan: device=\"gpu\"driver=1.0 software=true validation=true validation_errors=0 validation_warnings=0",
+            "vulkan: device=\"gpu\" driver= software=true validation=true validation_errors=0 validation_warnings=0",
+            "vulkan: device=\"gpu\" driver=1.0 software=maybe validation=true validation_errors=0 validation_warnings=0",
+            "vulkan: device=\"gpu\" driver=1.0 software=true validation=false validation_errors=0 validation_warnings=0",
+            "vulkan: device=\"gpu\" driver=1.0 software=true validation=true validation_errors=1 validation_warnings=0",
+            "vulkan: device=\"gpu\" driver=1.0 software=true validation=true validation_errors=0 validation_warnings=nan",
+            "vulkan: device=\"gpu\" driver=1.0 software=true validation=true validation_errors=0 validation_warnings=0 extra=1",
+            "vulkan: device=\"gpu\" driver=1.0 software=true validation=true validation_errors=0 validation_warnings=0 ",
+        ];
+        for bad in bad_vulkan_lines {
+            let mut lines = valid_replay_lines();
+            lines[2] = String::from(bad);
+            assert!(
+                parse_replay_stage_output(&join_lines(&lines), 3, 2, 2).is_err(),
+                "expected rejection for `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_replay_stage_output_rejects_missing_duplicate_and_unexpected_lines() {
+        assert!(parse_replay_stage_output("", 3, 2, 2).is_err());
+        assert!(parse_replay_stage_output("   \n", 3, 2, 2).is_err());
+
+        for remove_idx in [0usize, 1, 2, 3, 7] {
+            let mut lines = valid_replay_lines();
+            lines.remove(remove_idx);
+            assert!(
+                parse_replay_stage_output(&join_lines(&lines), 3, 2, 2).is_err(),
+                "missing line at index {remove_idx} must fail"
+            );
+        }
+
+        for dup_idx in [0usize, 1, 2, 3, 7] {
+            let mut lines = valid_replay_lines();
+            let dup = lines[dup_idx].clone();
+            lines.push(dup);
+            assert!(
+                parse_replay_stage_output(&join_lines(&lines), 3, 2, 2).is_err(),
+                "duplicate line at index {dup_idx} must fail"
+            );
+        }
+
+        let mut empty_build = valid_replay_lines();
+        empty_build[0] = String::from("VibeRden build=   ");
+        assert!(parse_replay_stage_output(&join_lines(&empty_build), 3, 2, 2).is_err());
+
+        let mut empty_policy = valid_replay_lines();
+        empty_policy[1] = String::from("[Policy] effective:   ");
+        assert!(parse_replay_stage_output(&join_lines(&empty_policy), 3, 2, 2).is_err());
+
+        let mut extra_line = valid_replay_lines();
+        extra_line.push(String::from("unexpected: debug noise"));
+        let err = parse_replay_stage_output(&join_lines(&extra_line), 3, 2, 2).unwrap_err();
+        assert!(err.contains("unexpected replay output line:"));
+
+        let mut blank_line = valid_replay_lines();
+        blank_line.insert(3, String::new());
+        assert!(parse_replay_stage_output(&join_lines(&blank_line), 3, 2, 2).is_err());
+    }
+
+    #[test]
+    fn parse_replay_stage_output_rejects_bad_frames_and_round_trip_invariants() {
+        let mut zero_frames = valid_replay_lines();
+        zero_frames[3] = String::from("frames: 0");
+        zero_frames.drain(4..7);
+        let zero_err = parse_replay_stage_output(&join_lines(&zero_frames), 0, 1, 0).unwrap_err();
+        assert!(zero_err.contains("frames:"), "unexpected err: {zero_err}");
+
+        let mut non_num_frames = valid_replay_lines();
+        non_num_frames[3] = String::from("frames: three");
+        assert!(parse_replay_stage_output(&join_lines(&non_num_frames), 3, 2, 2).is_err());
+
+        assert!(parse_replay_stage_output(&join_lines(&valid_replay_lines()), 4, 2, 2).is_err());
+
+        let mut too_few_frame_lines = valid_replay_lines();
+        too_few_frame_lines.remove(6);
+        assert!(parse_replay_stage_output(&join_lines(&too_few_frame_lines), 3, 2, 2).is_err());
+
+        let mut too_many_frame_lines = valid_replay_lines();
+        too_many_frame_lines.insert(
+            7,
+            String::from("frame=4 extent=64x64 fence=4 xxh3=0123456789abcdef0123456789abcdef"),
+        );
+        assert!(parse_replay_stage_output(&join_lines(&too_many_frame_lines), 3, 2, 2).is_err());
+
+        let bad_first_frames = [
+            "frame=0 extent=64x64 fence=1 xxh3=0123456789abcdef0123456789abcdef",
+            "frame=1 extent=64x64 fence=0 xxh3=0123456789abcdef0123456789abcdef",
+            "frame=x extent=64x64 fence=1 xxh3=0123456789abcdef0123456789abcdef",
+            "frame=1 extent=0x64 fence=1 xxh3=0123456789abcdef0123456789abcdef",
+            "frame=1 extent=64x0 fence=1 xxh3=0123456789abcdef0123456789abcdef",
+            "frame=1 extent=64 fence=1 xxh3=0123456789abcdef0123456789abcdef",
+            "frame=1 extent=64x64 fence=bad xxh3=0123456789abcdef0123456789abcdef",
+            "frame=1 extent=64x64 fence=1 xxh3=0123456789abcdef0123456789abcde",
+            "frame=1 extent=64x64 fence=1 xxh3=0123456789abcdef0123456789abcdef0",
+            "frame=1 extent=64x64 fence=1 xxh3=0123456789ABCDEF0123456789abcdef",
+            "frame=1 extent=64x64 fence=1 xxh3=0123456789abcdeg0123456789abcdef",
+            "frame=1 extent=64x64 fence=1 xxh3=0123456789abcdef0123456789abcdef extra",
+        ];
+        for bad in bad_first_frames {
+            let mut lines = valid_replay_lines();
+            lines[4] = String::from(bad);
+            assert!(
+                parse_replay_stage_output(&join_lines(&lines), 3, 2, 2).is_err(),
+                "expected frame rejection for `{bad}`"
+            );
+        }
+
+        let bad_monotonic_pairs = [
+            (
+                "frame=1 extent=64x64 fence=1 xxh3=0123456789abcdef0123456789abcdef",
+                "frame=1 extent=64x64 fence=2 xxh3=fedcba9876543210fedcba9876543210",
+            ),
+            (
+                "frame=2 extent=64x64 fence=1 xxh3=0123456789abcdef0123456789abcdef",
+                "frame=1 extent=64x64 fence=2 xxh3=fedcba9876543210fedcba9876543210",
+            ),
+            (
+                "frame=1 extent=64x64 fence=1 xxh3=0123456789abcdef0123456789abcdef",
+                "frame=2 extent=64x64 fence=1 xxh3=fedcba9876543210fedcba9876543210",
+            ),
+            (
+                "frame=1 extent=64x64 fence=2 xxh3=0123456789abcdef0123456789abcdef",
+                "frame=2 extent=64x64 fence=1 xxh3=fedcba9876543210fedcba9876543210",
+            ),
+        ];
+        for (f1, f2) in bad_monotonic_pairs {
+            let mut lines = valid_replay_lines();
+            lines[4] = String::from(f1);
+            lines[5] = String::from(f2);
+            assert!(
+                parse_replay_stage_output(&join_lines(&lines), 3, 2, 2).is_err(),
+                "expected monotonicity rejection for `{f1}` -> `{f2}`"
+            );
+        }
+
+        let bad_round_trips: &[(&str, u64, u64)] = &[
+            ("round_trip: status=fail from_frame=2 compared=2", 2, 2),
+            ("round_trip: status=ok from_frame=x compared=2", 2, 2),
+            ("round_trip: status=ok from_frame=2 compared=x", 2, 2),
+            (
+                "round_trip: status=ok from_frame=2 compared=2 extra=1",
+                2,
+                2,
+            ),
+            ("round_trip: status=ok from_frame=0 compared=4", 0, 1),
+            ("round_trip: status=ok from_frame=4 compared=1", 4, 1),
+            ("round_trip: status=ok from_frame=1 compared=3", 2, 2),
+            ("round_trip: status=ok from_frame=3 compared=1", 3, 2),
+            ("round_trip: status=ok from_frame=2 compared=3", 2, 2),
+            ("round_trip: status=ok from_frame=2 compared=1", 2, 1),
+        ];
+        for &(rt, exp_from, min_cmp) in bad_round_trips {
+            let mut lines = valid_replay_lines();
+            lines[7] = String::from(rt);
+            assert!(
+                parse_replay_stage_output(&join_lines(&lines), 3, exp_from, min_cmp).is_err(),
+                "expected round_trip rejection for `{rt}` (from={exp_from}, min_cmp={min_cmp})"
+            );
+        }
     }
 }

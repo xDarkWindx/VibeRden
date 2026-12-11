@@ -11,13 +11,15 @@ mod rules;
 
 use std::env;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 
 use rules::{
-    CheckOptions, CliCommand, CrateLayer, CrateManifestInfo, TestSummary, check_mutants_outcomes,
-    check_tracked_paths_nul, find_forbidden_pure_deps, find_untracked_rust_or_workspace_files,
-    has_tracked_or_workspace_changes, parse_args, parse_cargo_test_counts, parse_crate_manifest,
+    CheckOptions, CliCommand, CrateLayer, CrateManifestInfo, ReplayStageSummary, TestSummary,
+    check_mutants_outcomes, check_tracked_paths_nul, find_forbidden_pure_deps,
+    find_untracked_rust_or_workspace_files, has_tracked_or_workspace_changes, parse_args,
+    parse_cargo_test_counts, parse_crate_manifest, parse_replay_stage_output,
     parse_workspace_members, select_mutants_diff_args, usage,
 };
 
@@ -27,6 +29,30 @@ const ANDROID_TARGET: &str = "aarch64-linux-android";
 struct WorkspaceMember {
     rel_path: String,
     manifest: CrateManifestInfo,
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(root: &Path) -> Result<Self, String> {
+        let path = root
+            .join("target")
+            .join(format!("xtask-replay-{}", std::process::id()));
+        if let Err(err) = fs::remove_dir_all(&path)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            return Err(format!("failed to clean {}: {err}", path.display()));
+        }
+        fs::create_dir_all(&path)
+            .map_err(|err| format!("failed to create {}: {err}", path.display()))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 #[expect(
@@ -267,6 +293,42 @@ fn run_cross_check(
     run_status(cargo, &args, root)
 }
 
+fn run_replay_stage(root: &Path, cargo: &str) -> Result<ReplayStageSummary, String> {
+    let tmp = TempDirGuard::new(root)?;
+    let (recorded, out_dir) = (tmp.0.join("recorded.vrtrace"), tmp.0.join("out"));
+    let output = ProcessCommand::new(cargo)
+        .args(["run", "--locked", "-p", "viberden-cli", "--", "replay"])
+        .args(["--synthetic-clear-quad", "--frames", "3", "--width", "64"])
+        .args(["--height", "64", "--validation", "--record"])
+        .arg(&recorded)
+        .args(["--record-from", "2", "--out"])
+        .arg(&out_dir)
+        .current_dir(root)
+        .env_remove("VIBERDEN_POLICY")
+        .output()
+        .map_err(|e| format!("failed to launch `{cargo} run -p viberden-cli`: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "viberden-cli replay failed ({}):\n{stderr}",
+            output.status
+        ));
+    }
+    let stdout =
+        String::from_utf8(output.stdout).map_err(|e| format!("replay stdout not UTF-8: {e}"))?;
+    let summary = parse_replay_stage_output(&stdout, 3, 2, 2)?;
+    let sum_ok = fs::read_to_string(out_dir.join("summary.txt")).is_ok_and(|s| s == stdout);
+    let hash_ok =
+        fs::read_to_string(out_dir.join("hashes.txt")).is_ok_and(|s| !s.trim().is_empty());
+    let trace_ok = fs::metadata(&recorded).is_ok_and(|m| m.is_file() && m.len() > 0);
+    if !sum_ok || !hash_ok || !trace_ok {
+        return Err(format!(
+            "replay artifact check failed (summary_eq={sum_ok}, hashes_nonempty={hash_ok}, trace_nonempty={trace_ok})"
+        ));
+    }
+    Ok(summary)
+}
+
 fn emit_bridge_status(has_dynarmic: bool, windows_only: bool) {
     let note = if windows_only {
         "bridge: windows-only checks pure crates only"
@@ -427,7 +489,7 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
     };
 
     out_line(&format!(
-        "[1/5] hygiene: checking {} workspace crate(s) ({} pure)...",
+        "[1/6] hygiene: checking {} workspace crate(s) ({} pure)...",
         members.len(),
         pure_crates.len()
     ));
@@ -447,26 +509,37 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
         return Ok(());
     }
 
-    out_line("[2/5] fmt: checking rustfmt...");
+    out_line("[2/6] fmt: checking rustfmt...");
     run_status(&cargo, &["fmt", "--all", "--", "--check"], &root)?;
 
-    out_line("[3/5] clippy: checking workspace (-D warnings) and pure crates (-F unsafe_code)...");
+    out_line("[3/6] clippy: checking workspace (-D warnings) and pure crates (-F unsafe_code)...");
     run_clippy_guards(&root, &cargo, &pure_crates, &non_pure_crates)?;
 
-    out_line("[4/5] test: running per-crate workspace tests...");
+    out_line("[4/6] test: running per-crate workspace tests...");
     let summary = run_tests_with_count_guard(&root, &cargo, &members)?;
     out_line(&format!(
         "      tests ok: {} passed, {} failed, {} ignored across {} test suite(s)",
         summary.passed, summary.failed, summary.ignored, summary.suites
     ));
 
-    out_line("[5/5] cross-check: validating pure crates (lib + tests) for Windows and Android...");
+    out_line("[5/6] cross-check: validating pure crates (lib + tests) for Windows and Android...");
     run_cross_check(&root, &cargo, WINDOWS_TARGET, &pure_crates)?;
     run_cross_check(&root, &cargo, ANDROID_TARGET, &pure_crates)?;
     out_line(&format!(
         "      cross-check ok: {} pure crate(s) checked for {WINDOWS_TARGET} and {ANDROID_TARGET}",
         pure_crates.len()
     ));
+
+    if members.iter().any(|m| m.manifest.name == "viberden-cli") {
+        out_line("[6/6] replay: running headless synthetic .vrtrace replay + round-trip...");
+        let r = run_replay_stage(&root, &cargo)?;
+        out_line(&format!(
+            "      replay ok: device=\"{}\", validation=true, frames={}, round_trip=ok compared={}",
+            r.device_name, r.frames, r.round_trip_compared
+        ));
+    } else {
+        out_line("[6/6] replay: viberden-cli not yet present (headless .vrtrace replay pending)");
+    }
 
     emit_stage_statuses(&members, false)?;
 
@@ -490,7 +563,6 @@ fn emit_stage_statuses(members: &[WorkspaceMember], windows_only: bool) -> Resul
         .any(|m| m.manifest.name == "viberden-cpu-dynarmic");
     let has_policy = members.iter().any(|m| m.manifest.name == "viberden-policy");
     let has_shader = members.iter().any(|m| m.manifest.name == "viberden-shader");
-    let has_cli = members.iter().any(|m| m.manifest.name == "viberden-cli");
 
     emit_bridge_status(has_dynarmic, windows_only);
     if has_policy {
@@ -506,12 +578,6 @@ fn emit_stage_statuses(members: &[WorkspaceMember], windows_only: bool) -> Resul
         ));
     }
     out_line("shader: viberden-shader not yet present (spirv-val stage pending)");
-    if has_cli {
-        return Err(String::from(
-            "viberden-cli is in the workspace, but headless .vrtrace replay stage is not wired in xtask yet",
-        ));
-    }
-    out_line("replay: viberden-cli not yet present (headless .vrtrace replay pending)");
     out_line("doc-hashes: reference commit hash audit pending (tools.md §1 item 6)");
     Ok(())
 }

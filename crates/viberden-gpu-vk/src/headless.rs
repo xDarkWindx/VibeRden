@@ -252,20 +252,35 @@ impl VkHeadlessRenderer {
         outcome
     }
 
+    fn drop_with_wait(&mut self, wait_device: impl FnOnce(&ash::Device) -> Result<(), vk::Result>) {
+        let outcome = self.destroy_resources_with_wait(wait_device);
+        if let Some(ctx) = self.context.as_mut() {
+            match outcome {
+                WaitOutcome::Completed | WaitOutcome::DeviceLost => {
+                    ctx.destroy_handles_after_idle();
+                }
+                WaitOutcome::StillInFlight(_) => ctx.abandon_in_flight(),
+            }
+        }
+    }
+
     pub(crate) fn finish_with_wait(
         mut self,
-        mut wait_device: impl FnMut(&ash::Device) -> Result<(), vk::Result>,
+        wait_device: impl FnOnce(&ash::Device) -> Result<(), vk::Result>,
     ) -> Result<ValidationReport, E> {
-        let res_outcome = self.destroy_resources_with_wait(&mut wait_device);
+        let res_outcome = self.destroy_resources_with_wait(wait_device);
         let mut ctx = self.context.take().ok_or_else(finished_err)?;
         match res_outcome {
-            WaitOutcome::Completed => ctx.finish_with_wait(wait_device),
+            WaitOutcome::Completed => {
+                ctx.destroy_handles_after_idle();
+                ctx.finish()
+            }
             WaitOutcome::DeviceLost => {
-                let _ = ctx.finish_with_wait(wait_device);
+                ctx.destroy_handles_after_idle();
                 Err(vk_err("vkDeviceWaitIdle", vk::Result::ERROR_DEVICE_LOST))
             }
             WaitOutcome::StillInFlight(err) => {
-                let _ = ctx.destroy_handles_with_wait(wait_device);
+                ctx.abandon_in_flight();
                 Err(err)
             }
         }
@@ -503,51 +518,53 @@ impl VkHeadlessRenderer {
     fn try_reclaim_in_flight_with_wait(
         &mut self,
         wait_tl: impl FnOnce(&ash::Device, vk::Semaphore, GpuFenceSeq) -> Result<(), vk::Result>,
-        wait_q: impl FnOnce(&ash::Device, vk::Queue) -> Result<(), vk::Result>,
+        mut wait_q: impl FnMut(&ash::Device, vk::Queue) -> Result<(), vk::Result>,
     ) -> Result<(), E> {
-        let Some(fence_seq) = self.pending_in_flight else {
+        if self.pending_in_flight.is_none() && self.retained_swapchains.is_empty() {
             return Ok(());
-        };
+        }
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
-        match wait_in_flight(
-            dev,
-            h.timeline_semaphore,
-            h.queue,
-            fence_seq,
-            wait_tl,
-            wait_q,
-        ) {
-            WaitOutcome::Completed => {
-                destroy_buffers(ctx, std::mem::take(&mut self.retained_buffers));
-                let mut remaining = std::mem::take(&mut self.retained_swapchains).into_iter();
-                while let Some(sc) = remaining.next() {
-                    if let Err(kept) = sc.try_destroy(ctx) {
-                        self.retained_swapchains.push(kept.0);
-                        self.retained_swapchains.extend(remaining);
-                        return Err(kept.1);
+        if let Some(fence_seq) = self.pending_in_flight {
+            match wait_in_flight(
+                dev,
+                h.timeline_semaphore,
+                h.queue,
+                fence_seq,
+                wait_tl,
+                &mut wait_q,
+            ) {
+                WaitOutcome::Completed => {
+                    destroy_buffers(ctx, std::mem::take(&mut self.retained_buffers));
+                    self.pending_in_flight = None;
+                }
+                WaitOutcome::DeviceLost => {
+                    for sc in std::mem::take(&mut self.retained_swapchains) {
+                        sc.destroy_after_device_idle(dev);
                     }
+                    destroy_buffers(ctx, std::mem::take(&mut self.retained_buffers));
+                    self.pending_in_flight = None;
+                    return Err(vk_err("vkWaitSemaphores", vk::Result::ERROR_DEVICE_LOST));
                 }
-                self.pending_in_flight = None;
-                Ok(())
+                WaitOutcome::StillInFlight(err) => return Err(err),
             }
-            WaitOutcome::DeviceLost => {
-                for sc in std::mem::take(&mut self.retained_swapchains) {
-                    sc.destroy_after_device_idle(dev);
-                }
-                destroy_buffers(ctx, std::mem::take(&mut self.retained_buffers));
-                self.pending_in_flight = None;
-                Err(vk_err("vkWaitSemaphores", vk::Result::ERROR_DEVICE_LOST))
-            }
-            WaitOutcome::StillInFlight(err) => Err(err),
         }
+        let mut remaining = std::mem::take(&mut self.retained_swapchains).into_iter();
+        while let Some(sc) = remaining.next() {
+            if let Err(kept) = sc.try_destroy_with_wait(ctx, &mut wait_q) {
+                self.retained_swapchains.push(kept.0);
+                self.retained_swapchains.extend(remaining);
+                return Err(kept.1);
+            }
+        }
+        Ok(())
     }
 
     fn complete_submitted_present_with_wait(
         &mut self,
         sub: SubmittedFrame<'_>,
         wait_tl: impl FnOnce(&ash::Device, vk::Semaphore, GpuFenceSeq) -> Result<(), vk::Result>,
-        wait_q: impl FnOnce(&ash::Device, vk::Queue) -> Result<(), vk::Result>,
+        mut wait_q: impl FnMut(&ash::Device, vk::Queue) -> Result<(), vk::Result>,
     ) -> Result<RenderedFrame, E> {
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
@@ -558,7 +575,7 @@ impl VkHeadlessRenderer {
             h.queue,
             sub.fence_seq,
             wait_tl,
-            wait_q,
+            &mut wait_q,
         );
         match wait_outcome {
             WaitOutcome::StillInFlight(err) => {
@@ -590,7 +607,7 @@ impl VkHeadlessRenderer {
                 let outcome = match sub.pres_res {
                     Err(e) => {
                         if let Some(old_sc) = self.swapchain.take() {
-                            if let Err(kept) = old_sc.try_destroy(ctx) {
+                            if let Err(kept) = old_sc.try_destroy_with_wait(ctx, &mut wait_q) {
                                 self.retained_swapchains.push(kept.0);
                             }
                             self.swapchain_hook.suspend();
@@ -625,7 +642,7 @@ impl VkHeadlessRenderer {
         stagings: Vec<VkBufferEntry>,
         created: FrameCreatedHandles,
         wait_tl: impl FnOnce(&ash::Device, vk::Semaphore, GpuFenceSeq) -> Result<(), vk::Result>,
-        wait_q: impl FnOnce(&ash::Device, vk::Queue) -> Result<(), vk::Result>,
+        wait_q: impl FnMut(&ash::Device, vk::Queue) -> Result<(), vk::Result>,
     ) -> Result<RenderedFrame, E> {
         let prep = match self.prepare_present(pkt, pending) {
             Ok(p) => p,
@@ -785,8 +802,8 @@ impl fmt::Debug for VkHeadlessRenderer {
 
 impl Drop for VkHeadlessRenderer {
     fn drop(&mut self) {
-        let _ = self.destroy_resources_with_wait(|dev| {
-            // SAFETY: Single-owner shutdown drain before destroying child Vulkan handles.
+        self.drop_with_wait(|dev| {
+            // SAFETY: Single-owner shutdown drain before destroying all Vulkan handles.
             unsafe { dev.device_wait_idle() }
         });
     }
@@ -1632,8 +1649,6 @@ mod tests {
     fn device_lost_wait_frees_submitted_buffers_and_propagates_error() {
         use ash::vk;
 
-        use crate::cmd_ops::wait_timeline_semaphore_raw;
-
         let mut r = VkHeadlessRenderer::new(val_ctx()).unwrap();
         let (img, vb) = (ih(0), bh(0));
         let full32 = r32(0, 0, 32, 32);
@@ -1665,12 +1680,13 @@ mod tests {
             mk_present(1, img, full32, 32, 32),
         ];
 
-        // Inject ERROR_DEVICE_LOST (after real timeline drain so llvmpipe has no false VUID).
+        // Inject ERROR_DEVICE_LOST (after real device idle so llvmpipe present/submit has no false VUID).
         let err = r
             .render_frame_packets_with_waits(
                 &frame1,
-                |dev, sem, val| {
-                    wait_timeline_semaphore_raw(dev, sem, val).unwrap();
+                |dev, _, _| {
+                    // SAFETY: Real idle drain in test before returning synthetic `ERROR_DEVICE_LOST`.
+                    unsafe { dev.device_wait_idle() }.unwrap();
                     Err(vk::Result::ERROR_DEVICE_LOST)
                 },
                 |_, _| Err(vk::Result::ERROR_DEVICE_LOST),
@@ -1728,8 +1744,9 @@ mod tests {
                 VkBufferEntry::create(ctx, 64, BufUse::TRANSFER_SRC, host, false).unwrap(),
             ],
         };
-        let lost_tl = |dev: &ash::Device, sem: vk::Semaphore, val: GpuFenceSeq| {
-            wait_timeline_semaphore_raw(dev, sem, val).unwrap();
+        let lost_tl = |dev: &ash::Device, _sem: vk::Semaphore, _val: GpuFenceSeq| {
+            // SAFETY: Real idle drain in test before returning synthetic `ERROR_DEVICE_LOST`.
+            unsafe { dev.device_wait_idle() }.unwrap();
             Err(vk::Result::ERROR_DEVICE_LOST)
         };
         let lost_err = VkBackendError::VulkanApi {
@@ -1847,12 +1864,21 @@ mod tests {
         );
         assert_eq!(sink_lost.lock().unwrap().error_count, 0);
 
-        // 3. finish_with_wait under OUT_OF_HOST_MEMORY skips both child and device teardown (0 VUID errors).
+        // 3. finish_with_wait calls wait_device EXACTLY ONCE even if a 2nd call would return Ok(()).
         let (r_busy, _, _, _) = seed_32x32_renderer();
         let sink_busy = r_busy.context().unwrap().validation_sink_handle();
+        let mut finish_calls = 0_u32;
         let err_busy = r_busy
-            .finish_with_wait(|_| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY))
+            .finish_with_wait(|_| {
+                finish_calls = finish_calls.saturating_add(1);
+                if finish_calls == 1 {
+                    Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+                } else {
+                    Ok(())
+                }
+            })
             .unwrap_err();
+        assert_eq!(finish_calls, 1);
         assert_eq!(
             err_busy,
             VkBackendError::VulkanApi {
@@ -1861,5 +1887,110 @@ mod tests {
             }
         );
         assert_eq!(sink_busy.lock().unwrap().error_count, 0);
+
+        // 4. Drop path (`drop_with_wait`) under StillInFlight calls wait_device once and abandons
+        //    context handles so subsequent Drop does not run a second wait or destroy VkDevice.
+        let (mut r_drop, _, _, _) = seed_32x32_renderer();
+        let sink_drop = r_drop.context().unwrap().validation_sink_handle();
+        let mut drop_calls = 0_u32;
+        r_drop.drop_with_wait(|_| {
+            drop_calls = drop_calls.saturating_add(1);
+            if drop_calls == 1 {
+                Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(drop_calls, 1);
+        assert!(r_drop.context.as_ref().unwrap().handles().is_err());
+        assert!(!r_drop.buffers.is_empty());
+        drop(r_drop);
+        assert_eq!(sink_drop.lock().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn retained_swapchain_drains_even_without_pending_in_flight_before_recreate() {
+        use std::ops::BitOr;
+
+        use ash::vk::{self, BufferUsageFlags as BufUse, MemoryPropertyFlags as Mpf};
+
+        use super::SubmittedFrame;
+        use crate::SwapchainHookPhase;
+        use crate::cmd_ops::{validate_present_bounds, wait_timeline_semaphore_raw};
+        use crate::context_probe::vk_err;
+        use crate::resources::VkBufferEntry;
+
+        let (mut r, img, _, _) = seed_32x32_renderer();
+        let full32 = r32(0, 0, 32, 32);
+        let pkt = PresentPacket {
+            frame_id: FrameId::new(2),
+            target: img,
+            has_temporal_inputs: false,
+            reset: false,
+            guest_rect: full32,
+            transform: PresentTransform::Identity,
+            swapchain_width: 32,
+            swapchain_height: 32,
+            swapchain_format: PixelFormat::Rgba8Unorm,
+            free_present_slots: 2,
+        };
+        let plan = validate_present_bounds(&pkt, 32, 32).unwrap();
+        let host = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let ood = vk_err("vkQueuePresentKHR", vk::Result::ERROR_OUT_OF_DATE_KHR);
+        let oom = VkBackendError::VulkanApi {
+            op: "vkQueueWaitIdle",
+            code: vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw(),
+        };
+        let sub = SubmittedFrame {
+            pkt: &pkt,
+            plan,
+            fence_seq: GpuFenceSeq::new(1),
+            pres_res: Err(ood.clone()),
+            readback: VkBufferEntry::create(
+                r.context().unwrap(),
+                4096,
+                BufUse::TRANSFER_DST,
+                host,
+                false,
+            )
+            .unwrap(),
+            stagings: Vec::new(),
+        };
+
+        // 1. pres_res = Err + wait_tl = Ok + wait_q = OOM -> retains swapchain with pending_in_flight = None.
+        assert_eq!(
+            r.complete_submitted_present_with_wait(sub, wait_timeline_semaphore_raw, |_, _| Err(
+                vk::Result::ERROR_OUT_OF_HOST_MEMORY
+            ),)
+                .unwrap_err(),
+            ood
+        );
+        assert_eq!(r.retained_swapchains.len(), 1);
+        assert_eq!(r.pending_in_flight, None);
+        assert!(r.swapchain.is_none());
+        assert_eq!(r.swapchain_hook().phase(), SwapchainHookPhase::Suspended);
+
+        // 2. Next frame with failing wait_q rejects BEFORE recreating swapchain.
+        let next_frame = [mk_present(2, img, full32, 32, 32)];
+        assert_eq!(
+            r.render_frame_packets_with_waits(
+                &next_frame,
+                wait_timeline_semaphore_raw,
+                |_, _| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
+            )
+            .unwrap_err(),
+            oom
+        );
+        assert_eq!(r.retained_swapchains.len(), 1);
+        assert!(r.swapchain.is_none());
+        assert_eq!(r.swapchain_hook().create_count(), 1);
+
+        // 3. Once wait_q succeeds, retained swapchain drains before swapchain recreation & frame renders.
+        let rendered = r.render_frame_packets(&next_frame).unwrap();
+        assert!(r.retained_swapchains.is_empty());
+        assert!(r.swapchain.is_some());
+        assert_eq!(r.swapchain_hook().create_count(), 2);
+        assert_eq!(rendered.fence_seq, GpuFenceSeq::new(2));
+        assert_eq!(r.finish().unwrap().error_count, 0);
     }
 }

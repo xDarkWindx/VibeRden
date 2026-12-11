@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::ffi::c_char;
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ash::vk;
 
@@ -32,6 +32,19 @@ const fn destroyed_err() -> E {
     vk_err("context_destroyed", vk::Result::ERROR_DEVICE_LOST)
 }
 
+fn load_vulkan_entry() -> Result<ash::Entry, E> {
+    static VULKAN_ENTRY: OnceLock<ash::Entry> = OnceLock::new();
+    if let Some(entry) = VULKAN_ENTRY.get() {
+        return Ok(entry.clone());
+    }
+    // SAFETY: Loading the Vulkan ICD loader has no Rust aliasing preconditions; retaining the
+    // library handle for the process lifetime prevents `dlclose` from unmapping loader/ICD code
+    // while an abandoned `StillInFlight` Vulkan instance or device remains live.
+    let loaded = unsafe { ash::Entry::load() }
+        .map_err(|_| vk_err("Entry::load", vk::Result::ERROR_INITIALIZATION_FAILED))?;
+    Ok(VULKAN_ENTRY.get_or_init(|| loaded).clone())
+}
+
 pub(crate) struct VkContextHandles {
     entry: ash::Entry,
     pub(crate) instance: ash::Instance,
@@ -53,17 +66,17 @@ impl VkContextHandles {
         self.device.as_ref().ok_or_else(destroyed_err)
     }
 
-    pub(crate) fn destroy_with_wait(
-        self,
-        wait_device: impl FnOnce(&ash::Device) -> Result<(), vk::Result>,
-    ) -> Result<(), E> {
-        let mut device_lost = false;
-        if let Some(dev) = self.device {
-            match classify_wait_result("vkDeviceWaitIdle", wait_device(&dev)) {
-                WaitOutcome::Completed => {}
-                WaitOutcome::DeviceLost => device_lost = true,
-                WaitOutcome::StillInFlight(err) => return Err(err),
-            }
+    fn destroy_debug_messenger(&mut self) {
+        if let Some((loader, messenger)) = self.debug_utils.take() {
+            // SAFETY: `messenger` belongs to `self.instance`; `vkDestroyDebugUtilsMessengerEXT`
+            // requires only host synchronization and unregisters the `validation_sink` callback
+            // pointer before `validation_sink` can drop (on normal teardown and `StillInFlight`).
+            unsafe { loader.destroy_debug_utils_messenger(messenger, None) };
+        }
+    }
+
+    fn destroy_after_idle(mut self) {
+        if let Some(dev) = self.device.take() {
             if self.timeline_semaphore != vk::Semaphore::null() {
                 // SAFETY: Device is idle (or lost) and `timeline_semaphore` belongs to `dev`.
                 unsafe { dev.destroy_semaphore(self.timeline_semaphore, None) };
@@ -79,12 +92,33 @@ impl VkContextHandles {
             // SAFETY: Device is destroyed and `surface` belongs to `self.instance`.
             unsafe { self.surface_loader.destroy_surface(self.surface, None) };
         }
-        if let Some((loader, messenger)) = self.debug_utils {
-            // SAFETY: `messenger` belongs to `self.instance` and is destroyed before it.
-            unsafe { loader.destroy_debug_utils_messenger(messenger, None) };
-        }
-        // SAFETY: All child handles of `self.instance` are destroyed; `validation_sink` stays alive.
+        self.destroy_debug_messenger();
+        // SAFETY: All child handles of `self.instance` are destroyed; debug messenger is unregistered.
         unsafe { self.instance.destroy_instance(None) };
+    }
+
+    fn abandon_in_flight(mut self) {
+        // Unregister the debug messenger so Vulkan cannot call back into a dropped `validation_sink`,
+        // while leaving device/surface/instance untouched because work may still be in flight.
+        self.destroy_debug_messenger();
+    }
+
+    pub(crate) fn destroy_with_wait(
+        self,
+        wait_device: impl FnOnce(&ash::Device) -> Result<(), vk::Result>,
+    ) -> Result<(), E> {
+        let mut device_lost = false;
+        if let Some(dev) = self.device.as_ref() {
+            match classify_wait_result("vkDeviceWaitIdle", wait_device(dev)) {
+                WaitOutcome::Completed => {}
+                WaitOutcome::DeviceLost => device_lost = true,
+                WaitOutcome::StillInFlight(err) => {
+                    self.abandon_in_flight();
+                    return Err(err);
+                }
+            }
+        }
+        self.destroy_after_idle();
         if device_lost {
             return Err(vk_err("vkDeviceWaitIdle", vk::Result::ERROR_DEVICE_LOST));
         }
@@ -149,7 +183,8 @@ fn create_instance_and_surface(
     let h = guard.0.as_mut().ok_or_else(destroyed_err)?;
     if val {
         let loader = ash::ext::debug_utils::Instance::new(&h.entry, &h.instance);
-        // SAFETY: `VK_EXT_debug_utils` is enabled on `h.instance` and `sink` outlives `h.instance`.
+        // SAFETY: `VK_EXT_debug_utils` is enabled on `h.instance`; `destroy_debug_messenger` always
+        // destroys the messenger before `sink` drops (both on normal teardown and `StillInFlight`).
         let msgr = unsafe { loader.create_debug_utils_messenger(&dbg, None) }
             .map_err(|e| vk_err("vkCreateDebugUtilsMessengerEXT", e))?;
         h.debug_utils = Some((loader, msgr));
@@ -293,9 +328,7 @@ pub struct VkHeadlessContext {
 impl VkHeadlessContext {
     /// Initializes a Vulkan 1.3 headless context over `VK_EXT_headless_surface`.
     pub fn new(config: &VkHeadlessConfig) -> Res<Self> {
-        // SAFETY: Loading the Vulkan ICD loader has no Rust aliasing preconditions.
-        let entry = unsafe { ash::Entry::load() }
-            .map_err(|_| vk_err("Entry::load", vk::Result::ERROR_INITIALIZATION_FAILED))?;
+        let entry = load_vulkan_entry()?;
         // SAFETY: `entry` is a valid loaded Vulkan entry point table.
         let ver = unsafe { entry.try_enumerate_instance_version() }
             .map_err(|e| vk_err("vkEnumerateInstanceVersion", e))?;
@@ -438,6 +471,22 @@ impl VkHeadlessContext {
             return Ok(());
         };
         h.destroy_with_wait(wait_device)
+    }
+
+    /// Destroys all Vulkan handles assuming the caller already confirmed `vkDeviceWaitIdle`
+    /// returned `Completed` or `DeviceLost` (does not invoke `vkDeviceWaitIdle` a second time).
+    pub(crate) fn destroy_handles_after_idle(&mut self) {
+        if let Some(h) = self.handles.take() {
+            h.destroy_after_idle();
+        }
+    }
+
+    /// Abandons in-flight device/surface/instance handles without calling `vkDeviceWaitIdle` or
+    /// `vkDestroyDevice`, while unregistering `VkDebugUtilsMessengerEXT` to prevent callback UAF.
+    pub(crate) fn abandon_in_flight(&mut self) {
+        if let Some(h) = self.handles.take() {
+            h.abandon_in_flight();
+        }
     }
 
     pub(crate) fn handles(&self) -> Res<&VkContextHandles> {
@@ -750,5 +799,93 @@ mod tests {
             }
         );
         assert_eq!(sink_busy.lock().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn still_in_flight_and_abandon_unregister_debug_messenger_before_sink_drop() {
+        let emit_msg = |loader: &ash::ext::debug_utils::Instance,
+                        sev: vk::DebugUtilsMessageSeverityFlagsEXT,
+                        msg: &std::ffi::CStr| {
+            let data = vk::DebugUtilsMessengerCallbackDataEXT::default().message(msg);
+            // SAFETY: `loader` targets a live `VkInstance`; `data` and `msg` live across the call.
+            unsafe {
+                loader.submit_debug_utils_message(
+                    sev,
+                    vk::DebugUtilsMessageTypeFlagsEXT::GENERAL,
+                    &data,
+                );
+            }
+        };
+
+        // 1. `finish_with_wait` returning `StillInFlight` destroys the debug messenger.
+        let ctx1 = VkHeadlessContext::new(&base_config(true)).unwrap();
+        let sink1 = Arc::clone(&ctx1.validation_sink);
+        let loader1 = ctx1
+            .handles()
+            .unwrap()
+            .debug_utils
+            .as_ref()
+            .unwrap()
+            .0
+            .clone();
+        emit_msg(
+            &loader1,
+            vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+            c"pre_still_in_flight",
+        );
+        assert_eq!(sink1.lock().unwrap().warning_count, 1);
+        let err1 = ctx1
+            .finish_with_wait(|_| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY))
+            .unwrap_err();
+        assert_eq!(
+            err1,
+            VkBackendError::VulkanApi {
+                op: "vkDeviceWaitIdle",
+                code: vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw(),
+            }
+        );
+        emit_msg(
+            &loader1,
+            vk::DebugUtilsMessageSeverityFlagsEXT::ERROR,
+            c"post_still_in_flight",
+        );
+        assert_eq!(sink1.lock().unwrap().error_count, 0);
+        assert_eq!(sink1.lock().unwrap().warning_count, 1);
+
+        // 2. Direct `abandon_in_flight` unregisters the debug messenger without calling wait/destroy_device.
+        let mut ctx2 = VkHeadlessContext::new(&base_config(true)).unwrap();
+        let sink2 = Arc::clone(&ctx2.validation_sink);
+        let loader2 = ctx2
+            .handles()
+            .unwrap()
+            .debug_utils
+            .as_ref()
+            .unwrap()
+            .0
+            .clone();
+        emit_msg(
+            &loader2,
+            vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+            c"pre_abandon",
+        );
+        assert_eq!(sink2.lock().unwrap().warning_count, 1);
+        ctx2.abandon_in_flight();
+        assert_eq!(ctx2.handles().err(), Some(destroyed_err()));
+        drop(ctx2);
+        emit_msg(
+            &loader2,
+            vk::DebugUtilsMessageSeverityFlagsEXT::ERROR,
+            c"post_abandon",
+        );
+        assert_eq!(sink2.lock().unwrap().error_count, 0);
+        assert_eq!(sink2.lock().unwrap().warning_count, 1);
+
+        // 3. `destroy_handles_after_idle` destroys all handles immediately without a second wait.
+        let mut ctx3 = VkHeadlessContext::new(&base_config(true)).unwrap();
+        // SAFETY: Real idle drain before testing `destroy_handles_after_idle`.
+        unsafe { ctx3.handles().unwrap().device().unwrap().device_wait_idle() }.unwrap();
+        ctx3.destroy_handles_after_idle();
+        assert_eq!(ctx3.handles().err(), Some(destroyed_err()));
+        assert_eq!(ctx3.finish().unwrap().error_count, 0);
     }
 }

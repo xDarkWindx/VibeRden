@@ -114,7 +114,8 @@ pub(crate) unsafe extern "system" fn debug_utils_callback(
     if p_user.is_null() {
         return vk::FALSE;
     }
-    // SAFETY: `p_user` is `Arc::as_ptr(&validation_sink)`, which outlives `vkDestroyInstance`.
+    // SAFETY: `p_user` is `Arc::as_ptr(&validation_sink)`; `VkDebugUtilsMessengerEXT` is always
+    // destroyed before `validation_sink` drops (both on normal teardown and `StillInFlight` abandon).
     let sink = unsafe { &*p_user.cast::<Mutex<ValidationSinkInner>>() };
     let msg = if p_cb.is_null() {
         Cow::Borrowed("<null callback data>")
@@ -146,6 +147,8 @@ pub(crate) fn debug_messenger_info(
                 .bitor(MsgTy::PERFORMANCE),
         )
         .pfn_user_callback(Some(debug_utils_callback))
+        // `VkContextHandles::destroy_debug_messenger` always unregisters the messenger before
+        // `sink` can drop, including when `vkDeviceWaitIdle` fails with `StillInFlight`.
         .user_data(Arc::as_ptr(sink).cast_mut().cast::<c_void>())
 }
 

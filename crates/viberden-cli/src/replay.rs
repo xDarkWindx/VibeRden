@@ -1,11 +1,13 @@
 //! Streaming headless `.vrtrace` replay, round-trip verification, and report formatting (`0.6e2`).
 
 use std::env;
+use std::ffi::OsStr;
 use std::fmt::{Display, Write as _};
-use std::fs::{self, File};
-use std::io::Read as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read as _, Write as _};
 use std::num::NonZeroU64;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use viberden_build_info::{BuildIdentity, CURRENT};
 use viberden_gpu_core::{
@@ -19,9 +21,11 @@ use viberden_gpu_vk::{
 use viberden_policy::{PolicyProblem, PolicySet, ProblemSeverity};
 use viberden_types::{FrameId, GpuFenceSeq};
 
-use crate::args::{ReplayArgs, TraceInput};
+use crate::args::{RecordArgs, ReplayArgs, TraceInput};
 
 const MAX_MERGED_MESSAGES: usize = 64;
+const MAX_STAGE_ATTEMPTS: u32 = 64;
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FrameDigest {
@@ -169,6 +173,100 @@ pub(crate) fn check_all_path_collisions(
         }
     }
     Ok(())
+}
+
+/// RAII guard that deletes a staged temporary file on drop unless disarmed after publish.
+pub(crate) struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    pub(crate) fn path(&self) -> &Path {
+        self.path.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn stage_sibling_temp_file_with_seq(
+    dst: &Path,
+    bytes: &[u8],
+    seq_gen: &AtomicU64,
+) -> Result<TempFileGuard, String> {
+    let dir = match parent_dir_to_create(dst) {
+        Some(parent) => {
+            fs::create_dir_all(parent).map_err(|e| err_ctx("create record dir", e))?;
+            parent
+        }
+        None => Path::new("."),
+    };
+    let base = dst
+        .file_name()
+        .and_then(OsStr::to_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("record");
+    let pid = std::process::id();
+    for _ in 0..MAX_STAGE_ATTEMPTS {
+        let seq = seq_gen.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{base}.viberden-tmp-{pid}-{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                let guard = TempFileGuard {
+                    path: Some(candidate),
+                };
+                file.write_all(bytes)
+                    .and_then(|()| file.flush())
+                    .map_err(|e| err_ctx("write staged recorded trace", e))?;
+                return Ok(guard);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(err_ctx("create staged recorded trace", e)),
+        }
+    }
+    Err(String::from(
+        "failed to allocate unique staging file for recorded trace",
+    ))
+}
+
+/// Writes `bytes` to a unique sibling temporary file next to `dst`, guarded by [`TempFileGuard`].
+pub(crate) fn stage_sibling_temp_file(dst: &Path, bytes: &[u8]) -> Result<TempFileGuard, String> {
+    stage_sibling_temp_file_with_seq(dst, bytes, &STAGE_SEQ)
+}
+
+/// Stages `encoded` in a sibling temp file, validates round-trip via `verify_fn`, and publishes
+/// atomically to `rec.out_trace` only after round-trip verification succeeds.
+pub(crate) fn verify_and_publish_record_with<F>(
+    rec: &RecordArgs,
+    encoded: &[u8],
+    run_a: &RenderRunDigest,
+    verify_fn: F,
+) -> Result<(ValidationReport, usize), String>
+where
+    F: FnOnce(&Path) -> Result<RenderRunDigest, String>,
+{
+    let mut tmp = stage_sibling_temp_file(&rec.out_trace, encoded)?;
+    let run_b = verify_fn(tmp.path())?;
+    let cmp = verify_round_trip_hashes(&run_a.frames, &run_b.frames, rec.from_frame)?;
+    fs::rename(tmp.path(), &rec.out_trace).map_err(|e| err_ctx("publish recorded trace", e))?;
+    tmp.disarm();
+    Ok((
+        merge_validation_reports(&run_a.validation_report, &run_b.validation_report),
+        cmp,
+    ))
 }
 
 pub(crate) fn resolve_cli_policy(
@@ -421,15 +519,12 @@ pub(crate) fn run_replay(
             .ok_or_else(|| String::from("missing recorded trace"))?;
         let encoded = encode_trace(rec_doc, VrTraceCodec::Lz4Chunks, &limits)
             .map_err(|e| err_ctx("encode recorded trace", e))?;
-        if let Some(parent) = parent_dir_to_create(&rec.out_trace) {
-            fs::create_dir_all(parent).map_err(|e| err_ctx("create record dir", e))?;
-        }
-        fs::write(&rec.out_trace, &encoded).map_err(|e| err_ctx("write recorded trace", e))?;
-        let outcome_b = replay_doc(&load_trace(&rec.out_trace, &limits)?, None)?;
-        let run_b = render_outcome_digests(&outcome_b, args.validation)?;
-        let cmp = verify_round_trip_hashes(&run_a.frames, &run_b.frames, rec.from_frame)?;
-        run_a.validation_report =
-            merge_validation_reports(&run_a.validation_report, &run_b.validation_report);
+        let (merged_report, cmp) =
+            verify_and_publish_record_with(rec, &encoded, &run_a, |tmp_path| {
+                replay_doc(&load_trace(tmp_path, &limits)?, None)
+                    .and_then(|outcome_b| render_outcome_digests(&outcome_b, args.validation))
+            })?;
+        run_a.validation_report = merged_report;
         round_trip = Some((rec.from_frame, cmp));
     }
 
@@ -461,8 +556,10 @@ mod tests {
         FrameDigest, RenderRunDigest, canonicalize_for_collision, check_all_path_collisions,
         format_hashes_file, format_replay_report, max_trace_file_bytes, merge_validation_reports,
         parent_dir_to_create, paths_refer_to_same_file, read_bounded_file, resolve_cli_policy,
+        stage_sibling_temp_file, stage_sibling_temp_file_with_seq, verify_and_publish_record_with,
         verify_round_trip_hashes,
     };
+    use crate::args::RecordArgs;
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -812,5 +909,167 @@ mod tests {
                 paths_refer_to_same_file(&in_file, &other_file.join("child")).unwrap_err();
             assert!(not_dir_err.contains("metadata:"), "got: {not_dir_err}");
         }
+    }
+
+    fn count_staging_temps(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".viberden-tmp-"))
+            .count()
+    }
+
+    fn sample_run(frames: Vec<FrameDigest>, warning_count: u64) -> RenderRunDigest {
+        RenderRunDigest {
+            device_name: String::from("llvmpipe"),
+            driver_version: DriverVersion::new(25, 0, 7, 0),
+            is_software_renderer: true,
+            validation_enabled: true,
+            quirk_logs: Vec::new(),
+            frames,
+            validation_report: ValidationReport {
+                error_count: 0,
+                warning_count,
+                messages: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn temp_file_guard_and_stage_sibling_handle_drop_disarm_and_already_exists_retry() {
+        let tmp = TestTempDir::new("stage_guard");
+        let dst = tmp.0.join("nested").join("b.vrtrace");
+
+        // 1. Dropping armed guard removes the sibling temp file.
+        let staged_path = {
+            let guard = stage_sibling_temp_file(&dst, b"staged-bytes").unwrap();
+            let p = guard.path().to_path_buf();
+            assert!(
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".b.vrtrace.viberden-tmp-")
+            );
+            assert_eq!(fs::read(&p).unwrap(), b"staged-bytes");
+            p
+        };
+        assert!(!staged_path.exists());
+        assert_eq!(count_staging_temps(dst.parent().unwrap()), 0);
+
+        // 2. Disarming guard preserves the file across drop.
+        let kept_path = {
+            let mut guard = stage_sibling_temp_file(&dst, b"keep-me").unwrap();
+            let p = guard.path().to_path_buf();
+            guard.disarm();
+            p
+        };
+        assert!(kept_path.exists());
+        fs::remove_file(&kept_path).unwrap();
+
+        // 3. AlreadyExists retries with the next sequence number without clobbering pre-existing temp.
+        let local_seq = AtomicU64::new(0);
+        let blocker = dst
+            .parent()
+            .unwrap()
+            .join(format!(".b.vrtrace.viberden-tmp-{}-0", std::process::id()));
+        fs::write(&blocker, b"pre-existing").unwrap();
+        let retried = stage_sibling_temp_file_with_seq(&dst, b"new-payload", &local_seq).unwrap();
+        assert_ne!(retried.path(), blocker.as_path());
+        assert_eq!(fs::read(&blocker).unwrap(), b"pre-existing");
+        assert_eq!(fs::read(retried.path()).unwrap(), b"new-payload");
+        drop(retried);
+        fs::remove_file(&blocker).unwrap();
+
+        // 4. Non-AlreadyExists I/O errors fail closed immediately (without burning retry attempts).
+        let regular_parent = tmp.0.join("not_a_dir");
+        fs::write(&regular_parent, b"file").unwrap();
+        assert!(stage_sibling_temp_file(&regular_parent.join("child.vrtrace"), b"x").is_err());
+        let overlong = dst.parent().unwrap().join("a".repeat(300));
+        let open_err = stage_sibling_temp_file(&overlong, b"x").err().unwrap();
+        assert!(
+            open_err.contains("create staged recorded trace:"),
+            "got: {open_err}"
+        );
+    }
+
+    #[test]
+    fn verify_and_publish_record_preserves_destination_on_error_and_publishes_on_success() {
+        let tmp = TestTempDir::new("publish");
+        let f1 = digest(1, 32, 32, b"frame1");
+        let f2 = digest(2, 32, 32, b"frame2");
+        let f3 = digest(3, 32, 32, b"frame3");
+        let run_a = sample_run(vec![f1, f2, f3], 1);
+        let run_b_ok = sample_run(vec![f2, f3], 2);
+        let run_b_bad = sample_run(vec![f2, digest(3, 32, 32, b"diverged")], 0);
+        let encoded = b"validated-vrtrace-bytes";
+
+        // 1. Existing destination: replay failure & hash mismatch preserve original bytes and leave 0 temps.
+        let existing_dst = tmp.0.join("existing.vrtrace");
+        fs::write(&existing_dst, b"original-capture").unwrap();
+        let rec_existing = RecordArgs {
+            out_trace: existing_dst.clone(),
+            from_frame: NonZeroU64::new(2).unwrap(),
+        };
+        assert!(
+            verify_and_publish_record_with(&rec_existing, encoded, &run_a, |staged| {
+                assert_ne!(staged, existing_dst.as_path());
+                assert_eq!(fs::read(staged).unwrap(), encoded);
+                Err(String::from("replay B failed"))
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&existing_dst).unwrap(), b"original-capture");
+        assert_eq!(count_staging_temps(&tmp.0), 0);
+
+        assert!(
+            verify_and_publish_record_with(&rec_existing, encoded, &run_a, |_| Ok(
+                run_b_bad.clone()
+            ))
+            .is_err()
+        );
+        assert_eq!(fs::read(&existing_dst).unwrap(), b"original-capture");
+        assert_eq!(count_staging_temps(&tmp.0), 0);
+
+        // Existing destination replaced atomically only when round-trip succeeds.
+        let (merged, cmp) =
+            verify_and_publish_record_with(
+                &rec_existing,
+                encoded,
+                &run_a,
+                |_| Ok(run_b_ok.clone()),
+            )
+            .unwrap();
+        assert_eq!(cmp, 2);
+        assert_eq!(merged.warning_count, 3);
+        assert_eq!(fs::read(&existing_dst).unwrap(), encoded);
+        assert_eq!(count_staging_temps(&tmp.0), 0);
+
+        // 2. New (absent) destination: errors keep destination absent and leave 0 temps; success creates it.
+        let fresh_dir = tmp.0.join("fresh");
+        let fresh_dst = fresh_dir.join("new.vrtrace");
+        let rec_fresh = RecordArgs {
+            out_trace: fresh_dst.clone(),
+            from_frame: NonZeroU64::new(2).unwrap(),
+        };
+        assert!(
+            verify_and_publish_record_with(&rec_fresh, encoded, &run_a, |_| {
+                Err(String::from("decode B failed"))
+            })
+            .is_err()
+        );
+        assert!(!fresh_dst.exists());
+        assert_eq!(count_staging_temps(&fresh_dir), 0);
+
+        assert!(
+            verify_and_publish_record_with(&rec_fresh, encoded, &run_a, |_| Ok(run_b_bad)).is_err()
+        );
+        assert!(!fresh_dst.exists());
+        assert_eq!(count_staging_temps(&fresh_dir), 0);
+
+        let (merged2, cmp2) =
+            verify_and_publish_record_with(&rec_fresh, encoded, &run_a, |_| Ok(run_b_ok)).unwrap();
+        assert_eq!((cmp2, merged2.warning_count), (2, 3));
+        assert_eq!(fs::read(&fresh_dst).unwrap(), encoded);
+        assert_eq!(count_staging_temps(&fresh_dir), 0);
     }
 }

@@ -1,7 +1,8 @@
 //! Streaming headless `.vrtrace` replay, round-trip verification, and report formatting (`0.6e2`).
 
+use std::collections::VecDeque;
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::{Display, Write as _};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
@@ -25,6 +26,8 @@ use crate::args::{RecordArgs, ReplayArgs, TraceInput};
 
 const MAX_MERGED_MESSAGES: usize = 64;
 const MAX_STAGE_ATTEMPTS: u32 = 64;
+const MAX_STAGE_BASE_CHARS: usize = 32;
+const MAX_SYMLINK_HOPS: usize = 40;
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,51 +76,89 @@ pub(crate) fn parent_dir_to_create(path: &Path) -> Option<&Path> {
     path.parent().filter(|p| !p.as_os_str().is_empty())
 }
 
-pub(crate) fn canonicalize_for_collision(path: &Path) -> Result<PathBuf, String> {
-    if path.exists() {
-        return fs::canonicalize(path).map_err(|e| err_ctx("canonicalize", e));
-    }
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        env::current_dir()
-            .map_err(|e| err_ctx("current_dir", e))?
-            .join(path)
-    };
-    let mut norm = PathBuf::new();
-    for comp in abs.components() {
+enum PendingComp {
+    Prefix(OsString),
+    RootDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+fn push_path_front(queue: &mut VecDeque<PendingComp>, p: &Path) {
+    let mut items = Vec::new();
+    for comp in p.components() {
         match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                let _ = norm.pop();
+            Component::Prefix(pre) => {
+                items.push(PendingComp::Prefix(pre.as_os_str().to_os_string()));
             }
-            other => norm.push(other),
+            Component::RootDir => items.push(PendingComp::RootDir),
+            Component::CurDir => {}
+            Component::ParentDir => items.push(PendingComp::ParentDir),
+            Component::Normal(seg) => items.push(PendingComp::Normal(seg.to_os_string())),
         }
     }
-    let (mut cur, mut tail) = (norm.as_path(), Vec::new());
-    while !cur.exists() {
-        let (Some(name), Some(parent)) = (cur.file_name(), cur.parent()) else {
-            return Ok(norm);
-        };
-        tail.push(name.to_os_string());
-        cur = parent;
+    for item in items.into_iter().rev() {
+        queue.push_front(item);
     }
-    let mut canon = fs::canonicalize(cur).map_err(|e| err_ctx("canonicalize", e))?;
-    tail.into_iter().rev().for_each(|p| canon.push(p));
-    Ok(canon)
+}
+
+/// Resolves `path` component-by-component left-to-right, expanding live and dangling symlinks
+/// before collapsing any subsequent `..` components, with an explicit hop cap against loops.
+pub(crate) fn canonicalize_for_collision(path: &Path) -> Result<PathBuf, String> {
+    let mut queue = VecDeque::new();
+    push_path_front(&mut queue, path);
+    if !path.is_absolute() {
+        let cwd = env::current_dir().map_err(|e| err_ctx("current_dir", e))?;
+        push_path_front(&mut queue, &cwd);
+    }
+    let mut resolved = PathBuf::new();
+    let mut hops: usize = 0;
+    while let Some(comp) = queue.pop_front() {
+        match comp {
+            PendingComp::Prefix(pre) => resolved = PathBuf::from(pre),
+            PendingComp::RootDir => resolved.push(Component::RootDir.as_os_str()),
+            PendingComp::ParentDir => {
+                let _ = resolved.pop();
+            }
+            PendingComp::Normal(seg) => {
+                let cand = resolved.join(seg);
+                match fs::symlink_metadata(&cand) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if hops == MAX_SYMLINK_HOPS {
+                            return Err(format!("symlink loop resolving {}", path.display()));
+                        }
+                        hops = hops.saturating_add(1);
+                        let target = fs::read_link(&cand).map_err(|e| err_ctx("read_link", e))?;
+                        if target.is_absolute() {
+                            resolved.clear();
+                        }
+                        push_path_front(&mut queue, &target);
+                    }
+                    Ok(_) => resolved = cand,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => resolved = cand,
+                    Err(e) => return Err(err_ctx("canonicalize", e)),
+                }
+            }
+        }
+    }
+    Ok(resolved)
 }
 
 #[cfg(unix)]
 fn existing_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
     match fs::metadata(path) {
         Ok(m) => Ok(Some(m)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(err_ctx("metadata", e)),
     }
 }
 
 /// Returns `true` when `a` and `b` resolve to the same canonical path or (on Unix) the same
-/// existing `(dev, ino)` file identity (catching hard links as well as symlinks).
+/// existing `(dev, ino)` file identity (catching hard links as well as live/dangling symlinks).
+///
+/// On Windows, `MetadataExt::{volume_serial_number, file_index}` remain unstable under
+/// `windows_by_handle` in `rustc 1.100.0`; hard-linked input bytes are still protected from
+/// in-place truncation because all output files (`--record`, `summary.txt`, `hashes.txt`) are
+/// published atomically via a sibling temp file + `fs::rename`.
 pub(crate) fn paths_refer_to_same_file(a: &Path, b: &Path) -> Result<bool, String> {
     if canonicalize_for_collision(a)? == canonicalize_for_collision(b)? {
         return Ok(true);
@@ -151,6 +192,14 @@ pub(crate) fn check_all_path_collisions(
     }
     let sum = out_dir.join("summary.txt");
     let hash = out_dir.join("hashes.txt");
+    for (label, path) in [
+        ("summary.txt", sum.as_path()),
+        ("hashes.txt", hash.as_path()),
+    ] {
+        if path.is_dir() {
+            return Err(format!("`{label}` path is a directory: {}", path.display()));
+        }
+    }
     let mut paths: Vec<(&str, &Path)> = Vec::with_capacity(5);
     if let Some(input) = input_file {
         paths.push(("input", input));
@@ -198,6 +247,22 @@ impl Drop for TempFileGuard {
     }
 }
 
+fn staging_base_prefix(dst: &Path) -> String {
+    let prefix: String = dst
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(MAX_STAGE_BASE_CHARS)
+        .collect();
+    if prefix.is_empty() {
+        String::from("record")
+    } else {
+        prefix
+    }
+}
+
 fn stage_sibling_temp_file_with_seq(
     dst: &Path,
     bytes: &[u8],
@@ -210,13 +275,11 @@ fn stage_sibling_temp_file_with_seq(
         }
         None => Path::new("."),
     };
-    let base = dst
-        .file_name()
-        .and_then(OsStr::to_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("record");
+    let base = staging_base_prefix(dst);
     let pid = std::process::id();
     for _ in 0..MAX_STAGE_ATTEMPTS {
+        // Relaxed ordering suffices: this counter only allocates process-unique suffixes and does
+        // not synchronize memory across threads.
         let seq = seq_gen.fetch_add(1, Ordering::Relaxed);
         let candidate = dir.join(format!(".{base}.viberden-tmp-{pid}-{seq}"));
         match OpenOptions::new()
@@ -228,9 +291,10 @@ fn stage_sibling_temp_file_with_seq(
                 let guard = TempFileGuard {
                     path: Some(candidate),
                 };
-                file.write_all(bytes)
-                    .and_then(|()| file.flush())
-                    .map_err(|e| err_ctx("write staged recorded trace", e))?;
+                let write_res = file.write_all(bytes).and_then(|()| file.flush());
+                // Close handle before returning Err so Windows allows TempFileGuard to unlink it.
+                drop(file);
+                write_res.map_err(|e| err_ctx("write staged recorded trace", e))?;
                 return Ok(guard);
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -245,6 +309,15 @@ fn stage_sibling_temp_file_with_seq(
 /// Writes `bytes` to a unique sibling temporary file next to `dst`, guarded by [`TempFileGuard`].
 pub(crate) fn stage_sibling_temp_file(dst: &Path, bytes: &[u8]) -> Result<TempFileGuard, String> {
     stage_sibling_temp_file_with_seq(dst, bytes, &STAGE_SEQ)
+}
+
+/// Atomically publishes `bytes` to `dst` via a sibling temp file + `fs::rename`, avoiding
+/// in-place truncation of hard links, symlink following on open, or partial files on error.
+pub(crate) fn publish_atomic_file(dst: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut tmp = stage_sibling_temp_file(dst, bytes)?;
+    fs::rename(tmp.path(), dst).map_err(|e| err_ctx("publish output file", e))?;
+    tmp.disarm();
+    Ok(())
 }
 
 /// Stages `encoded` in a sibling temp file, validates round-trip via `verify_fn`, and publishes
@@ -530,11 +603,11 @@ pub(crate) fn run_replay(
 
     let report = format_replay_report(&CURRENT, &policies, &run_a, round_trip);
     fs::create_dir_all(&args.out_dir).map_err(|e| err_ctx("create out_dir", e))?;
-    let write_out = |name: &str, body: &str| {
-        fs::write(args.out_dir.join(name), body).map_err(|e| err_ctx(name, e))
-    };
-    write_out("summary.txt", &report)?;
-    write_out("hashes.txt", &format_hashes_file(&run_a.frames))?;
+    publish_atomic_file(&args.out_dir.join("summary.txt"), report.as_bytes())?;
+    publish_atomic_file(
+        &args.out_dir.join("hashes.txt"),
+        format_hashes_file(&run_a.frames).as_bytes(),
+    )?;
     Ok(report)
 }
 
@@ -552,12 +625,14 @@ mod tests {
     use viberden_policy::{PolicyId, PolicyProblem, PolicySet, ProblemSeverity};
     use viberden_types::{FrameId, GpuFenceSeq};
 
+    #[cfg(unix)]
+    use super::existing_metadata;
     use super::{
         FrameDigest, RenderRunDigest, canonicalize_for_collision, check_all_path_collisions,
         format_hashes_file, format_replay_report, max_trace_file_bytes, merge_validation_reports,
-        parent_dir_to_create, paths_refer_to_same_file, read_bounded_file, resolve_cli_policy,
-        stage_sibling_temp_file, stage_sibling_temp_file_with_seq, verify_and_publish_record_with,
-        verify_round_trip_hashes,
+        parent_dir_to_create, paths_refer_to_same_file, publish_atomic_file, read_bounded_file,
+        resolve_cli_policy, stage_sibling_temp_file, stage_sibling_temp_file_with_seq,
+        staging_base_prefix, verify_and_publish_record_with, verify_round_trip_hashes,
     };
     use crate::args::RecordArgs;
 
@@ -763,7 +838,12 @@ mod tests {
 
         let rel_a = canonicalize_for_collision(Path::new("rel_test_file.vrtrace")).unwrap();
         let rel_b = canonicalize_for_collision(Path::new("./rel_test_file.vrtrace")).unwrap();
+        let abs_rel =
+            canonicalize_for_collision(&env::current_dir().unwrap().join("rel_test_file.vrtrace"))
+                .unwrap();
+        assert!(rel_a.is_absolute());
         assert_eq!(rel_a, rel_b);
+        assert_eq!(rel_a, abs_rel);
 
         let nested = canonicalize_for_collision(&out_dir.join("sub1/sub2/file.txt")).unwrap();
         assert!(nested.ends_with(Path::new("nonexistent_out/sub1/sub2/file.txt")));
@@ -904,11 +984,95 @@ mod tests {
             assert!(check_all_path_collisions(None, &rec_hl_out, Some(&rec_sum_hl)).is_err());
             assert!(check_all_path_collisions(None, &rec_hl_out, Some(&rec_hash_hl)).is_err());
 
-            // Non-NotFound metadata error (ENOTDIR via file-as-parent) must fail closed, not return Ok(false).
-            let not_dir_err =
+            // Non-NotFound metadata errors (ENOTDIR via file-as-parent) fail closed in both helpers.
+            let canon_err =
                 paths_refer_to_same_file(&in_file, &other_file.join("child")).unwrap_err();
-            assert!(not_dir_err.contains("metadata:"), "got: {not_dir_err}");
+            assert!(canon_err.contains("canonicalize:"), "got: {canon_err}");
+            let meta_err = existing_metadata(&other_file.join("child")).unwrap_err();
+            assert!(meta_err.contains("metadata:"), "got: {meta_err}");
         }
+
+        // [D2] Upfront rejection when summary.txt or hashes.txt already exists as a directory.
+        for dir_name in ["summary.txt", "hashes.txt"] {
+            let bad_out = tmp.0.join(format!("dir_as_{dir_name}"));
+            fs::create_dir_all(bad_out.join(dir_name)).unwrap();
+            let err = check_all_path_collisions(Some(&in_file), &bad_out, None).unwrap_err();
+            assert!(err.contains("is a directory"), "got: {err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_expands_dangling_symlinks_before_parent_traversal_and_blocks_loops() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TestTempDir::new("sym_b1");
+        let real_dir = tmp.0.join("real");
+        let real_sub = real_dir.join("sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        let link_sub = tmp.0.join("link_sub");
+        symlink(&real_sub, &link_sub).unwrap();
+
+        let assert_collides = |res: Result<(), String>| {
+            let err = res.unwrap_err();
+            assert!(err.contains("path collision"), "got: {err}");
+        };
+
+        // (a) Nonexistent `link_sub/../summary.txt` (link_sub -> real/sub) vs `--out real`;
+        //     sibling `link_sub/../other.vrtrace` resolves cleanly without colliding.
+        assert_eq!(
+            canonicalize_for_collision(&link_sub.join("../summary.txt")).unwrap(),
+            canonicalize_for_collision(&real_dir.join("summary.txt")).unwrap()
+        );
+        assert!(
+            check_all_path_collisions(None, &real_dir, Some(&link_sub.join("../other.vrtrace")))
+                .is_ok()
+        );
+        assert_collides(check_all_path_collisions(
+            None,
+            &real_dir,
+            Some(&link_sub.join("../summary.txt")),
+        ));
+        assert_collides(check_all_path_collisions(
+            Some(&link_sub.join("../summary.txt")),
+            &real_dir,
+            None,
+        ));
+
+        // (b) Dangling relative symlink `out/summary.txt -> hashes.txt` without `--record`.
+        let dang_out = tmp.0.join("dang_out");
+        fs::create_dir_all(&dang_out).unwrap();
+        symlink(Path::new("hashes.txt"), dang_out.join("summary.txt")).unwrap();
+        assert_collides(check_all_path_collisions(None, &dang_out, None));
+
+        // (c1) Dangling absolute symlink `out/summary.txt -> <new record>`.
+        let dang_rec_out = tmp.0.join("dang_rec_out");
+        fs::create_dir_all(&dang_rec_out).unwrap();
+        let new_rec = tmp.0.join("future_record.vrtrace");
+        symlink(&new_rec, dang_rec_out.join("summary.txt")).unwrap();
+        assert_collides(check_all_path_collisions(
+            None,
+            &dang_rec_out,
+            Some(&new_rec),
+        ));
+
+        // (c2) Dangling `--out` symlink `<dangling_out> -> <real_out>` vs `--record <real_out>/summary.txt`.
+        let future_real_out = tmp.0.join("future_real_out");
+        let dangling_out_link = tmp.0.join("dangling_out_link");
+        symlink(&future_real_out, &dangling_out_link).unwrap();
+        assert_collides(check_all_path_collisions(
+            None,
+            &dangling_out_link,
+            Some(&future_real_out.join("summary.txt")),
+        ));
+
+        // (d) Symlink loop `a -> b`, `b -> a` fails closed.
+        let loop_a = tmp.0.join("loop_a");
+        let loop_b = tmp.0.join("loop_b");
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+        let loop_err = canonicalize_for_collision(&loop_a).unwrap_err();
+        assert!(loop_err.contains("symlink loop"), "got: {loop_err}");
     }
 
     fn count_staging_temps(dir: &Path) -> usize {
@@ -966,7 +1130,16 @@ mod tests {
         assert!(kept_path.exists());
         fs::remove_file(&kept_path).unwrap();
 
-        // 3. AlreadyExists retries with the next sequence number without clobbering pre-existing temp.
+        // 3. [D3] Long destination names (240 bytes) truncate safely without hitting NAME_MAX.
+        let long_name = format!("{}.vrtrace", "a".repeat(232));
+        let long_dst = dst.parent().unwrap().join(&long_name);
+        let long_guard = stage_sibling_temp_file(&long_dst, b"long-ok").unwrap();
+        assert!(long_guard.path().file_name().unwrap().len() <= 80);
+        assert_eq!(fs::read(long_guard.path()).unwrap(), b"long-ok");
+        drop(long_guard);
+        assert_eq!(staging_base_prefix(Path::new("???")), "record");
+
+        // 4. AlreadyExists retries with the next sequence number without clobbering pre-existing temp.
         let local_seq = AtomicU64::new(0);
         let blocker = dst
             .parent()
@@ -980,16 +1153,51 @@ mod tests {
         drop(retried);
         fs::remove_file(&blocker).unwrap();
 
-        // 4. Non-AlreadyExists I/O errors fail closed immediately (without burning retry attempts).
+        // 5. Non-AlreadyExists I/O errors fail closed immediately (without burning retry attempts).
         let regular_parent = tmp.0.join("not_a_dir");
         fs::write(&regular_parent, b"file").unwrap();
         assert!(stage_sibling_temp_file(&regular_parent.join("child.vrtrace"), b"x").is_err());
-        let overlong = dst.parent().unwrap().join("a".repeat(300));
-        let open_err = stage_sibling_temp_file(&overlong, b"x").err().unwrap();
-        assert!(
-            open_err.contains("create staged recorded trace:"),
-            "got: {open_err}"
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let ro_dir = tmp.0.join("ro_dir");
+            fs::create_dir_all(&ro_dir).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let open_err = stage_sibling_temp_file(&ro_dir.join("child.vrtrace"), b"x")
+                .err()
+                .unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                open_err.contains("create staged recorded trace:"),
+                "got: {open_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn publish_atomic_file_replaces_without_truncating_hard_link_and_cleans_temp_on_error() {
+        let tmp = TestTempDir::new("atomic_pub");
+        let dst = tmp.0.join("summary.txt");
+        fs::write(&dst, b"old-report").unwrap();
+        #[cfg(unix)]
+        let alias = {
+            let p = tmp.0.join("alias.txt");
+            fs::hard_link(&dst, &p).unwrap();
+            p
+        };
+
+        publish_atomic_file(&dst, b"new-report").unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"new-report");
+        assert_eq!(count_staging_temps(&tmp.0), 0);
+        #[cfg(unix)]
+        assert_eq!(fs::read(&alias).unwrap(), b"old-report");
+
+        // Publish over an existing directory fails closed and leaves zero staging temp files.
+        let dir_dst = tmp.0.join("existing_dir");
+        fs::create_dir_all(&dir_dst).unwrap();
+        let err = publish_atomic_file(&dir_dst, b"fail").unwrap_err();
+        assert!(err.contains("publish output file:"), "got: {err}");
+        assert_eq!(count_staging_temps(&tmp.0), 0);
     }
 
     #[test]

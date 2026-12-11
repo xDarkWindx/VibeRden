@@ -212,6 +212,14 @@ mod tests {
             ""
         );
         assert!(fs::metadata(&rec_b).unwrap().len() > 0);
+        for dir in [&out_a, rec_b.parent().unwrap()] {
+            let leftovers = fs::read_dir(dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().contains(".viberden-tmp-"))
+                .count();
+            assert_eq!(leftovers, 0);
+        }
         assert!(text_a.contains("frames: 3\n"));
         assert!(text_a.contains("validation=true validation_errors=0 "));
         assert!(text_a.contains("round_trip: status=ok from_frame=2 compared=2\n"));

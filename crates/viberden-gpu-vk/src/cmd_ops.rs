@@ -445,13 +445,32 @@ pub(crate) fn cmd_copy_or_blit_and_readback(
         // SAFETY: `cb` is outside a render pass; `src_img`/`dst_img` layouts and bounds are valid.
         unsafe { dev.cmd_blit_image(cb, src_img, s_lay, dst_img, d_lay, &r, near) };
     }
+    let rb = rb_buf.buffer;
+    let pre_rb = [buf_bar(
+        rb,
+        0,
+        rb_u64,
+        Acc::HOST_READ.bitor(Acc::TRANSFER_WRITE),
+        Acc::TRANSFER_WRITE,
+    )];
+    // SAFETY: `cb` is outside a render pass; synchronizes prior host read and transfer write on `rb` reuse.
+    unsafe {
+        dev.cmd_pipeline_barrier(
+            cb,
+            Stg::HOST.bitor(Stg::TRANSFER),
+            Stg::TRANSFER,
+            DEP,
+            &[],
+            &pre_rb,
+            &[],
+        );
+    };
     let b_copy = [vk::BufferImageCopy {
         image_subresource: COLOR_LAYERS,
         image_offset: src_off,
         image_extent: rect_ext,
         ..Default::default()
     }];
-    let rb = rb_buf.buffer;
     // SAFETY: `src_img` is `TRANSFER_SRC_OPTIMAL` and `rb_buf.size_bytes >= rb_u64`.
     unsafe { dev.cmd_copy_image_to_buffer(cb, src_img, s_lay, rb, &b_copy) };
     let bar = [buf_bar(rb, 0, rb_u64, Acc::TRANSFER_WRITE, Acc::HOST_READ)];

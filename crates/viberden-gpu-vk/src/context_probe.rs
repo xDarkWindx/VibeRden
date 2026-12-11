@@ -192,6 +192,19 @@ pub(crate) struct InstanceAvail {
     pub(crate) headless: bool,
 }
 
+/// Appends validation-layer instance extensions (such as `VK_EXT_validation_features`) only when
+/// `VK_LAYER_KHRONOS_validation` is present in `layers`.
+pub(crate) fn merge_layer_extensions(
+    layers: &[String],
+    mut base_exts: Vec<String>,
+    query_val_layer_exts: impl FnOnce() -> Res<Vec<String>>,
+) -> Res<Vec<String>> {
+    if has_name(layers, VALIDATION_LAYER_NAME) {
+        base_exts.extend(query_val_layer_exts()?);
+    }
+    Ok(base_exts)
+}
+
 pub(crate) fn verify_instance_reqs(
     layers: &[String],
     exts: &[String],
@@ -208,6 +221,9 @@ pub(crate) fn verify_instance_reqs(
     }
     if val && !avail.debug {
         return Err(E::ValidationLayerUnavailable("VK_EXT_debug_utils"));
+    }
+    if val && !has_name(exts, "VK_EXT_validation_features") {
+        return Err(E::ValidationLayerUnavailable("VK_EXT_validation_features"));
     }
     for ext in &reqs.instance_extensions {
         if !has_name(exts, ext) {
@@ -345,9 +361,9 @@ mod tests {
         InstanceAvail, MAX_CAPTURED_VALIDATION_MESSAGES, MAX_VALIDATION_MESSAGE_BYTES,
         ValidationReport, ValidationSinkInner, VkHeadlessConfig, build_device_facts,
         check_instance_api_version, check_validation_report, cstr_str, debug_messenger_info,
-        debug_utils_callback, is_graphics_queue_family, physical_device_rank,
-        select_physical_device, to_cstrings, truncate_utf8, verify_device_exts,
-        verify_instance_reqs, vk_err,
+        debug_utils_callback, is_graphics_queue_family, merge_layer_extensions,
+        physical_device_rank, select_physical_device, to_cstrings, truncate_utf8,
+        verify_device_exts, verify_instance_reqs, vk_err,
     };
     use crate::{
         DeviceFacts, DeviceFeatureBits, DeviceType, DriverId, VALIDATION_LAYER_NAME,
@@ -465,16 +481,23 @@ mod tests {
             VkExtensionRequests::for_session(true, true, &["VK_EXT_custom"], &[]).unwrap();
         let reqs_noval = VkExtensionRequests::for_session(true, false, &[], &[]).unwrap();
         let all_layers = vec![s(VALIDATION_LAYER_NAME)];
-        let all_exts = vec![
+        let (surf, head, dbg, vfeat, custom) = (
             s("VK_KHR_surface"),
             s("VK_EXT_headless_surface"),
             s("VK_EXT_debug_utils"),
+            s("VK_EXT_validation_features"),
             s("VK_EXT_custom"),
+        );
+        let all_exts = vec![
+            surf.clone(),
+            head.clone(),
+            dbg.clone(),
+            vfeat.clone(),
+            custom,
         ];
 
         let ok = verify_instance_reqs(&all_layers, &all_exts, &reqs_val, true).unwrap();
         assert!(ok.val_layer && ok.debug && ok.headless);
-
         assert_eq!(
             verify_instance_reqs(&[], &all_exts, &reqs_val, true).err(),
             Some(VkBackendError::ValidationLayerUnavailable(
@@ -484,7 +507,7 @@ mod tests {
         assert_eq!(
             verify_instance_reqs(
                 &all_layers,
-                &[s("VK_KHR_surface"), s("VK_EXT_headless_surface")],
+                &[surf.clone(), head.clone(), vfeat.clone()],
                 &reqs_val,
                 true
             )
@@ -494,13 +517,25 @@ mod tests {
             ))
         );
         assert_eq!(
-            verify_instance_reqs(&all_layers, &[s("VK_EXT_debug_utils")], &reqs_val, true).err(),
+            verify_instance_reqs(
+                &all_layers,
+                &[surf.clone(), head.clone(), dbg.clone()],
+                &reqs_val,
+                true
+            )
+            .err(),
+            Some(VkBackendError::ValidationLayerUnavailable(
+                "VK_EXT_validation_features"
+            ))
+        );
+        assert_eq!(
+            verify_instance_reqs(&all_layers, &[dbg.clone(), vfeat.clone()], &reqs_val, true).err(),
             Some(VkBackendError::MissingBaselineFeature("VK_KHR_surface"))
         );
         assert_eq!(
             verify_instance_reqs(
                 &all_layers,
-                &[s("VK_KHR_surface"), s("VK_EXT_debug_utils")],
+                &[surf.clone(), dbg.clone(), vfeat.clone()],
                 &reqs_val,
                 true
             )
@@ -512,11 +547,7 @@ mod tests {
         assert_eq!(
             verify_instance_reqs(
                 &all_layers,
-                &[
-                    s("VK_KHR_surface"),
-                    s("VK_EXT_headless_surface"),
-                    s("VK_EXT_debug_utils"),
-                ],
+                &[surf.clone(), head.clone(), dbg, vfeat],
                 &reqs_val,
                 true
             )
@@ -526,13 +557,7 @@ mod tests {
             ))
         );
 
-        let no_val = verify_instance_reqs(
-            &[],
-            &[s("VK_KHR_surface"), s("VK_EXT_headless_surface")],
-            &reqs_noval,
-            false,
-        )
-        .unwrap();
+        let no_val = verify_instance_reqs(&[], &[surf, head], &reqs_noval, false).unwrap();
         assert!(!no_val.val_layer && !no_val.debug && no_val.headless);
 
         assert_eq!(
@@ -554,6 +579,25 @@ mod tests {
             Err(VkBackendError::MissingBaselineFeature(
                 "extra_device_extension"
             ))
+        );
+    }
+
+    #[test]
+    fn merge_layer_extensions_queries_validation_layer_only_when_present() {
+        let skipped = merge_layer_extensions(&[], vec![s("VK_KHR_surface")], || {
+            Err(VkBackendError::ValidationLayerUnavailable("must_not_run"))
+        })
+        .unwrap();
+        assert_eq!(skipped, vec![s("VK_KHR_surface")]);
+
+        let layers = vec![s(VALIDATION_LAYER_NAME)];
+        let merged = merge_layer_extensions(&layers, vec![s("VK_KHR_surface")], || {
+            Ok(vec![s("VK_EXT_validation_features")])
+        })
+        .unwrap();
+        assert_eq!(
+            merged,
+            vec![s("VK_KHR_surface"), s("VK_EXT_validation_features")]
         );
     }
 

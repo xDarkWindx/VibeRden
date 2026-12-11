@@ -16,7 +16,7 @@ use crate::cmd_ops::{WaitOutcome, classify_wait_result};
 use crate::context_probe::{
     InstanceAvail, ValidationSinkInner, build_device_facts, check_instance_api_version,
     check_validation_report, cstr_str, debug_messenger_info, is_graphics_queue_family,
-    select_physical_device, to_cstrings, verify_instance_reqs, vk_err,
+    merge_layer_extensions, select_physical_device, to_cstrings, verify_instance_reqs, vk_err,
 };
 use crate::{
     DeviceFacts, DevicePolicy, QuirkLogEntry, VkBackendError as E, VkExtensionRequests,
@@ -154,14 +154,18 @@ fn create_instance_and_surface(
         .engine_name(c"VibeRden")
         .api_version(vk::make_api_version(0, 1, 3, 0));
     let mut dbg = debug_messenger_info(sink);
+    let enabled_val_features = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
+    let mut val_features =
+        vk::ValidationFeaturesEXT::default().enabled_validation_features(&enabled_val_features);
     let mut info = vk::InstanceCreateInfo::default()
         .application_info(&app)
         .enabled_layer_names(&l_ptrs)
         .enabled_extension_names(&e_ptrs);
     if val {
-        info = info.push_next(&mut dbg);
+        info = info.push_next(&mut dbg).push_next(&mut val_features);
     }
-    // SAFETY: `entry` is loaded; `app`, `l_cs`, `e_cs`, and `dbg` stay alive across the call.
+    // SAFETY: `entry` is loaded; `app`, `l_cs`, `e_cs`, `dbg`, `enabled_val_features`, and
+    // `val_features` stay alive across `vkCreateInstance`.
     let instance =
         unsafe { entry.create_instance(&info, None) }.map_err(|e| vk_err("vkCreateInstance", e))?;
     let surface_loader = ash::khr::surface::Instance::new(&entry, &instance);
@@ -359,10 +363,21 @@ impl VkHeadlessContext {
             .iter()
             .map(|l| cstr_str(l.layer_name_as_c_str()))
             .collect();
-        let exts: Vec<String> = raw_exts
+        let base_exts: Vec<String> = raw_exts
             .iter()
             .map(|e| cstr_str(e.extension_name_as_c_str()))
             .collect();
+        let exts = merge_layer_extensions(&layers, base_exts, || {
+            // SAFETY: `entry` is valid and `VK_LAYER_KHRONOS_validation` was enumerated above.
+            let raw_val_exts = unsafe {
+                entry.enumerate_instance_extension_properties(Some(c"VK_LAYER_KHRONOS_validation"))
+            }
+            .map_err(|e| vk_err("vkEnumerateInstanceExtensionProperties", e))?;
+            Ok(raw_val_exts
+                .iter()
+                .map(|e| cstr_str(e.extension_name_as_c_str()))
+                .collect())
+        })?;
         let inst_avail = verify_instance_reqs(&layers, &exts, &reqs, config.require_validation)?;
         let validation_sink = Arc::new(Mutex::new(ValidationSinkInner::default()));
         let mut guard =
@@ -887,5 +902,58 @@ mod tests {
         ctx3.destroy_handles_after_idle();
         assert_eq!(ctx3.handles().err(), Some(destroyed_err()));
         assert_eq!(ctx3.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn sync_validation_catches_unbarriered_buffer_write_after_write_hazard() {
+        use std::ops::BitOr;
+
+        use crate::resources::VkBufferEntry;
+
+        let ctx = VkHeadlessContext::new(&base_config(true)).unwrap();
+        let host =
+            vk::MemoryPropertyFlags::HOST_VISIBLE.bitor(vk::MemoryPropertyFlags::HOST_COHERENT);
+        let src = VkBufferEntry::create(&ctx, 64, vk::BufferUsageFlags::TRANSFER_SRC, host, false)
+            .unwrap();
+        let dst = VkBufferEntry::create(&ctx, 64, vk::BufferUsageFlags::TRANSFER_DST, host, false)
+            .unwrap();
+        {
+            let h = ctx.handles().unwrap();
+            let (dev, cb) = (h.device().unwrap(), h.command_buffer);
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            // SAFETY: `cb` is freshly allocated and idle.
+            unsafe { dev.begin_command_buffer(cb, &begin) }.unwrap();
+            let region = [vk::BufferCopy {
+                src_offset: 0,
+                dst_offset: 0,
+                size: 64,
+            }];
+            // SAFETY: Intentionally records two overlapping copies to `dst` with no barrier to prove
+            // `VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT` is active.
+            unsafe { dev.cmd_copy_buffer(cb, src.buffer, dst.buffer, &region) };
+            // SAFETY: Second unbarriered write to `dst` triggers `SYNC-HAZARD-WRITE-AFTER-WRITE`.
+            unsafe { dev.cmd_copy_buffer(cb, src.buffer, dst.buffer, &region) };
+            // SAFETY: `cb` is recording outside a render pass.
+            unsafe { dev.end_command_buffer(cb) }.unwrap();
+            let cbs = [cb];
+            let sub = vk::SubmitInfo::default().command_buffers(&cbs);
+            // SAFETY: `h.queue` and `cb` belong to `dev`.
+            unsafe { dev.queue_submit(h.queue, &[sub], vk::Fence::null()) }.unwrap();
+            // SAFETY: Drain queue before destroying test buffers.
+            unsafe { dev.queue_wait_idle(h.queue) }.unwrap();
+        }
+        src.destroy(&ctx);
+        dst.destroy(&ctx);
+        let err = ctx.finish().unwrap_err();
+        match err {
+            VkBackendError::ValidationError(msg) => {
+                assert!(
+                    msg.contains("SYNC-HAZARD-WRITE-AFTER-WRITE"),
+                    "expected sync hazard message, got: {msg}"
+                );
+            }
+            other => panic!("expected ValidationError(SYNC-HAZARD), got: {other:?}"),
+        }
     }
 }

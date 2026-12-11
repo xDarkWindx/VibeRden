@@ -23,7 +23,8 @@ pub const BASELINE_INSTANCE_EXTENSIONS: &[&str] = &["VK_KHR_surface"];
 /// Additional instance extensions required for headless replay (`VK_EXT_headless_surface`).
 pub const HEADLESS_INSTANCE_EXTENSIONS: &[&str] = &["VK_EXT_headless_surface"];
 /// Additional instance extensions required when validation layers are requested.
-pub const VALIDATION_INSTANCE_EXTENSIONS: &[&str] = &["VK_EXT_debug_utils"];
+pub const VALIDATION_INSTANCE_EXTENSIONS: &[&str] =
+    &["VK_EXT_debug_utils", "VK_EXT_validation_features"];
 /// Baseline device extensions (omits Vulkan 1.2/1.3 core-promoted features).
 pub const BASELINE_DEVICE_EXTENSIONS: &[&str] = &["VK_KHR_swapchain"];
 
@@ -266,7 +267,10 @@ mod tests {
         assert_eq!(VALIDATION_LAYER_NAME, "VK_LAYER_KHRONOS_validation");
         assert_eq!(BASELINE_INSTANCE_EXTENSIONS, &["VK_KHR_surface"]);
         assert_eq!(HEADLESS_INSTANCE_EXTENSIONS, &["VK_EXT_headless_surface"]);
-        assert_eq!(VALIDATION_INSTANCE_EXTENSIONS, &["VK_EXT_debug_utils"]);
+        assert_eq!(
+            VALIDATION_INSTANCE_EXTENSIONS,
+            &["VK_EXT_debug_utils", "VK_EXT_validation_features"]
+        );
         assert_eq!(BASELINE_DEVICE_EXTENSIONS, &["VK_KHR_swapchain"]);
 
         for promoted in [
@@ -295,7 +299,11 @@ mod tests {
         let validation_only = VkExtensionRequests::for_session(false, true, &[], &[]).unwrap();
         assert_eq!(
             validation_only.instance_extensions,
-            vec!["VK_KHR_surface", "VK_EXT_debug_utils"]
+            vec![
+                "VK_KHR_surface",
+                "VK_EXT_debug_utils",
+                "VK_EXT_validation_features",
+            ]
         );
         assert_eq!(validation_only.layers, vec![VALIDATION_LAYER_NAME]);
 
@@ -323,6 +331,7 @@ mod tests {
                 String::from("VK_KHR_surface"),
                 String::from("VK_EXT_headless_surface"),
                 String::from("VK_EXT_debug_utils"),
+                String::from("VK_EXT_validation_features"),
                 String::from("VK_KHR_win32_surface"),
                 max_len_name,
             ]

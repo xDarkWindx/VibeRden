@@ -68,7 +68,7 @@ pub(crate) const fn usage() -> &'static str {
      cargo xtask check [--windows-only] [--mutants] [--mutants-base <git-ref>]\n  \
      cargo xtask --help\n\n\
      Options:\n  \
-     --windows-only          Run pure-crate guard + x86_64-pc-windows-msvc check only\n  \
+     --windows-only          Run pure-crate guard + x86_64-pc-windows-msvc check (pure + non-bridge Rust crates)\n  \
      --mutants               Run cargo-mutants on diff (fails if 0 mutants or any survive)\n  \
      --mutants-base <ref>    Git base ref for --mutants (default: HEAD if dirty, HEAD~1 if clean)"
 }
@@ -744,15 +744,61 @@ pub(crate) fn parse_replay_stage_output(
     })
 }
 
+/// Workspace crates that are permanently required once Phase 0 landed; missing or renaming any of
+/// them must fail closed rather than silently skipping their verification stage.
+const REQUIRED_WORKSPACE_CRATES: [&str; 2] = ["viberden-policy", "viberden-cli"];
+
+/// Non-pure workspace crates whose C/C++ build bridge cannot be cross-checked from Linux to
+/// `x86_64-pc-windows-msvc` without a native MSVC toolchain (`docs/tools.md` §1 item 3).
+const WINDOWS_BRIDGE_EXCLUDED_CRATES: [&str; 1] = ["viberden-cpu-dynarmic"];
+
+pub(crate) fn select_windows_non_pure_cross_check_crates<'a>(
+    non_pure_crates: &[&'a str],
+) -> Vec<&'a str> {
+    non_pure_crates
+        .iter()
+        .copied()
+        .filter(|name| !WINDOWS_BRIDGE_EXCLUDED_CRATES.contains(name))
+        .collect()
+}
+
+pub(crate) fn validate_required_workspace_crates(member_names: &[&str]) -> Result<(), String> {
+    let missing: Vec<&str> = REQUIRED_WORKSPACE_CRATES
+        .iter()
+        .copied()
+        .filter(|req| !member_names.contains(req))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "missing required workspace crate(s): {} (refusing to silently skip mandatory check stages)",
+        missing.join(", ")
+    ))
+}
+
+pub(crate) fn format_replay_stage_failure(status: &str, stderr: &str, is_linux: bool) -> String {
+    let mut msg = format!("viberden-cli replay failed ({status}):\n{stderr}");
+    if is_linux {
+        msg.push_str(
+            "\nhint: on headless Linux ensure Vulkan software driver and layers are installed \
+             (mesa-vulkan-drivers, vulkan-validationlayers, spirv-tools; see docs/tools.md)",
+        );
+    }
+    msg
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         CheckOptions, CliCommand, CrateLayer, CrateManifestInfo, MutantOutcomes,
         ReplayStageSummary, TestSummary, check_mutants_outcomes, check_tracked_paths_nul,
         find_forbidden_pure_deps, find_untracked_rust_or_workspace_files,
-        has_tracked_or_workspace_changes, is_forbidden_tracked_path, parse_args,
-        parse_cargo_test_counts, parse_crate_manifest, parse_replay_stage_output,
-        parse_workspace_members, select_mutants_diff_args, strip_toml_comment, usage,
+        format_replay_stage_failure, has_tracked_or_workspace_changes, is_forbidden_tracked_path,
+        parse_args, parse_cargo_test_counts, parse_crate_manifest, parse_replay_stage_output,
+        parse_workspace_members, select_mutants_diff_args,
+        select_windows_non_pure_cross_check_crates, strip_toml_comment, usage,
+        validate_required_workspace_crates,
     };
 
     fn args(items: &[&str]) -> Vec<String> {
@@ -1460,5 +1506,62 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                 "expected round_trip rejection for `{rt}` (from={exp_from}, min_cmp={min_cmp})"
             );
         }
+    }
+
+    #[test]
+    fn windows_cross_check_filter_required_crates_and_replay_failure_hint() {
+        assert_eq!(
+            select_windows_non_pure_cross_check_crates(&[
+                "viberden-gpu-vk",
+                "viberden-cpu-dynarmic",
+                "viberden-cli",
+                "xtask",
+            ]),
+            vec!["viberden-gpu-vk", "viberden-cli", "xtask"]
+        );
+        assert_eq!(
+            select_windows_non_pure_cross_check_crates(&["viberden-cpu-dynarmic"]),
+            Vec::<&str>::new()
+        );
+
+        assert_eq!(
+            validate_required_workspace_crates(&[
+                "viberden-types",
+                "viberden-policy",
+                "viberden-cli",
+            ]),
+            Ok(())
+        );
+        let missing_cli = validate_required_workspace_crates(&["viberden-policy"]).unwrap_err();
+        assert!(missing_cli.contains("viberden-cli"), "got: {missing_cli}");
+        assert!(
+            !missing_cli.contains("viberden-policy"),
+            "got: {missing_cli}"
+        );
+        let missing_policy = validate_required_workspace_crates(&["viberden-cli"]).unwrap_err();
+        assert!(
+            missing_policy.contains("viberden-policy"),
+            "got: {missing_policy}"
+        );
+        let missing_both = validate_required_workspace_crates(&["xtask"]).unwrap_err();
+        assert!(
+            missing_both.contains("viberden-policy") && missing_both.contains("viberden-cli"),
+            "got: {missing_both}"
+        );
+
+        let linux_msg = format_replay_stage_failure("exit status: 1", "no vulkan ICD", true);
+        assert!(linux_msg.contains("exit status: 1"), "got: {linux_msg}");
+        assert!(linux_msg.contains("no vulkan ICD"), "got: {linux_msg}");
+        assert!(
+            linux_msg.contains("mesa-vulkan-drivers")
+                && linux_msg.contains("vulkan-validationlayers")
+                && linux_msg.contains("spirv-tools"),
+            "got: {linux_msg}"
+        );
+
+        let win_msg = format_replay_stage_failure("exit status: 1", "device lost", false);
+        assert!(win_msg.contains("exit status: 1"), "got: {win_msg}");
+        assert!(win_msg.contains("device lost"), "got: {win_msg}");
+        assert!(!win_msg.contains("mesa-vulkan-drivers"), "got: {win_msg}");
     }
 }

@@ -18,9 +18,10 @@ use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use rules::{
     CheckOptions, CliCommand, CrateLayer, CrateManifestInfo, ReplayStageSummary, TestSummary,
     check_mutants_outcomes, check_tracked_paths_nul, find_forbidden_pure_deps,
-    find_untracked_rust_or_workspace_files, has_tracked_or_workspace_changes, parse_args,
-    parse_cargo_test_counts, parse_crate_manifest, parse_replay_stage_output,
-    parse_workspace_members, select_mutants_diff_args, usage,
+    find_untracked_rust_or_workspace_files, format_replay_stage_failure,
+    has_tracked_or_workspace_changes, parse_args, parse_cargo_test_counts, parse_crate_manifest,
+    parse_replay_stage_output, parse_workspace_members, select_mutants_diff_args,
+    select_windows_non_pure_cross_check_crates, usage, validate_required_workspace_crates,
 };
 
 const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
@@ -272,7 +273,7 @@ fn run_tests_with_count_guard(
     Ok(total)
 }
 
-fn run_cross_check(
+fn run_cross_check_pure(
     root: &Path,
     cargo: &str,
     target: &str,
@@ -293,6 +294,30 @@ fn run_cross_check(
     run_status(cargo, &args, root)
 }
 
+fn run_cross_check_non_pure(
+    root: &Path,
+    cargo: &str,
+    target: &str,
+    non_pure_crates: &[&str],
+) -> Result<(), String> {
+    if non_pure_crates.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec![
+        "clippy",
+        "--all-targets",
+        "--all-features",
+        "--target",
+        target,
+    ];
+    for pkg in non_pure_crates {
+        args.push("-p");
+        args.push(pkg);
+    }
+    args.extend(["--", "-D", "warnings"]);
+    run_status(cargo, &args, root)
+}
+
 fn run_replay_stage(root: &Path, cargo: &str) -> Result<ReplayStageSummary, String> {
     let tmp = TempDirGuard::new(root)?;
     let (recorded, out_dir) = (tmp.0.join("recorded.vrtrace"), tmp.0.join("out"));
@@ -309,9 +334,10 @@ fn run_replay_stage(root: &Path, cargo: &str) -> Result<ReplayStageSummary, Stri
         .map_err(|e| format!("failed to launch `{cargo} run -p viberden-cli`: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "viberden-cli replay failed ({}):\n{stderr}",
-            output.status
+        return Err(format_replay_stage_failure(
+            &output.status.to_string(),
+            &stderr,
+            cfg!(target_os = "linux"),
         ));
     }
     let stdout =
@@ -331,7 +357,11 @@ fn run_replay_stage(root: &Path, cargo: &str) -> Result<ReplayStageSummary, Stri
 
 fn emit_bridge_status(has_dynarmic: bool, windows_only: bool) {
     let note = if windows_only {
-        "bridge: windows-only checks pure crates only"
+        if has_dynarmic {
+            "bridge: windows-only skips C++ dynarmic bridge (requires native Windows build)"
+        } else {
+            "bridge: windows-only checked pure + non-bridge Rust crates (viberden-cpu-dynarmic not yet present)"
+        }
     } else if cfg!(target_os = "windows") {
         if has_dynarmic {
             "bridge: native Windows build checked in workspace"
@@ -462,6 +492,7 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
 
     let members = load_workspace_members(&root)?;
     let member_paths: Vec<&str> = members.iter().map(|m| m.rel_path.as_str()).collect();
+    let member_names: Vec<&str> = members.iter().map(|m| m.manifest.name.as_str()).collect();
     let pure_crates: Vec<&str> = members
         .iter()
         .filter(|m| m.manifest.layer == CrateLayer::Pure)
@@ -477,6 +508,8 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
             "no Layer 1 `layer = \"pure\"` crates found in workspace",
         ));
     }
+    validate_required_workspace_crates(&member_names)?;
+    let win_non_pure_crates = select_windows_non_pure_cross_check_crates(&non_pure_crates);
 
     let has_dynarmic = members
         .iter()
@@ -502,8 +535,13 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
     ));
 
     if opts.windows_only {
-        out_line("[windows-only] running x86_64-pc-windows-msvc check on pure crates...");
-        run_cross_check(&root, &cargo, WINDOWS_TARGET, &pure_crates)?;
+        out_line(&format!(
+            "[windows-only] running {WINDOWS_TARGET} clippy (-D warnings) on {} pure + {} non-pure Rust crate(s)...",
+            pure_crates.len(),
+            win_non_pure_crates.len()
+        ));
+        run_cross_check_pure(&root, &cargo, WINDOWS_TARGET, &pure_crates)?;
+        run_cross_check_non_pure(&root, &cargo, WINDOWS_TARGET, &win_non_pure_crates)?;
         emit_bridge_status(has_dynarmic, true);
         out_line("GREEN (windows-only)");
         return Ok(());
@@ -522,24 +560,24 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
         summary.passed, summary.failed, summary.ignored, summary.suites
     ));
 
-    out_line("[5/6] cross-check: validating pure crates (lib + tests) for Windows and Android...");
-    run_cross_check(&root, &cargo, WINDOWS_TARGET, &pure_crates)?;
-    run_cross_check(&root, &cargo, ANDROID_TARGET, &pure_crates)?;
+    out_line(
+        "[5/6] cross-check: validating pure crates (Windows + Android) and non-bridge Rust crates (Windows)...",
+    );
+    run_cross_check_pure(&root, &cargo, WINDOWS_TARGET, &pure_crates)?;
+    run_cross_check_non_pure(&root, &cargo, WINDOWS_TARGET, &win_non_pure_crates)?;
+    run_cross_check_pure(&root, &cargo, ANDROID_TARGET, &pure_crates)?;
     out_line(&format!(
-        "      cross-check ok: {} pure crate(s) checked for {WINDOWS_TARGET} and {ANDROID_TARGET}",
-        pure_crates.len()
+        "      cross-check ok: {} pure crate(s) checked for {WINDOWS_TARGET} and {ANDROID_TARGET}, {} non-pure Rust crate(s) checked for {WINDOWS_TARGET}",
+        pure_crates.len(),
+        win_non_pure_crates.len()
     ));
 
-    if members.iter().any(|m| m.manifest.name == "viberden-cli") {
-        out_line("[6/6] replay: running headless synthetic .vrtrace replay + round-trip...");
-        let r = run_replay_stage(&root, &cargo)?;
-        out_line(&format!(
-            "      replay ok: device=\"{}\", validation=true, frames={}, round_trip=ok compared={}",
-            r.device_name, r.frames, r.round_trip_compared
-        ));
-    } else {
-        out_line("[6/6] replay: viberden-cli not yet present (headless .vrtrace replay pending)");
-    }
+    out_line("[6/6] replay: running headless synthetic .vrtrace replay + round-trip...");
+    let r = run_replay_stage(&root, &cargo)?;
+    out_line(&format!(
+        "      replay ok: device=\"{}\", validation=true, frames={}, round_trip=ok compared={}",
+        r.device_name, r.frames, r.round_trip_compared
+    ));
 
     emit_stage_statuses(&members, false)?;
 
@@ -549,10 +587,11 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
     }
 
     out_line(&format!(
-        "GREEN: {} test(s) passed across {} suite(s), {} pure crate(s) cross-checked",
+        "GREEN: {} test(s) passed across {} suite(s), {} pure + {} non-pure Rust crate(s) cross-checked",
         summary.passed,
         summary.suites,
-        pure_crates.len()
+        pure_crates.len(),
+        win_non_pure_crates.len()
     ));
     Ok(())
 }
@@ -561,17 +600,12 @@ fn emit_stage_statuses(members: &[WorkspaceMember], windows_only: bool) -> Resul
     let has_dynarmic = members
         .iter()
         .any(|m| m.manifest.name == "viberden-cpu-dynarmic");
-    let has_policy = members.iter().any(|m| m.manifest.name == "viberden-policy");
     let has_shader = members.iter().any(|m| m.manifest.name == "viberden-shader");
 
     emit_bridge_status(has_dynarmic, windows_only);
-    if has_policy {
-        out_line(
-            "policy: viberden-policy active (registry + experimental key expiry checked in workspace tests)",
-        );
-    } else {
-        out_line("policy: viberden-policy not yet present (experimental key expiry check pending)");
-    }
+    out_line(
+        "policy: viberden-policy active (registry + experimental key expiry checked in workspace tests)",
+    );
     if has_shader {
         return Err(String::from(
             "viberden-shader is in the workspace, but spirv-val stage is not wired in xtask yet",

@@ -1,0 +1,1156 @@
+//! Vulkan 1.3+ pure frame/draw/present validators, barrier specs, command-buffer recording
+//! primitives, and named timeline-semaphore waits (`0.6d3a`, `docs/tasks/lote-0.6d.md` §3.4).
+//!
+//! All handles (`ash::vk::*`) remain `pub(crate)`; every `unsafe` block holds at most one
+//! operation with an explicit `// SAFETY:` invariant.
+
+#![cfg_attr(
+    not(test),
+    expect(dead_code, reason = "consumed by 0.6d3b headless.rs")
+)]
+
+use std::ops::BitOr;
+
+use ash::vk::{self, AccessFlags as Acc, ImageLayout as Lay, PipelineStageFlags as Stg};
+use viberden_gpu_core::{
+    PixelFormat, PresentPacket, PresentTransform, QUAD_VERTEX_STRIDE_BYTES, RenderPacket,
+};
+use viberden_types::GpuFenceSeq;
+
+use crate::context_probe::vk_err;
+use crate::resources::{VkBufferEntry, VkImageEntry};
+use crate::{DrawBindMask, VkBackendError as E};
+
+type Res<T> = Result<T, E>;
+
+const DEP: vk::DependencyFlags = vk::DependencyFlags::empty();
+const Q_IGN: u32 = vk::QUEUE_FAMILY_IGNORED;
+const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
+    aspect_mask: vk::ImageAspectFlags::COLOR,
+    base_mip_level: 0,
+    level_count: 1,
+    base_array_layer: 0,
+    layer_count: 1,
+};
+const COLOR_LAYERS: vk::ImageSubresourceLayers = vk::ImageSubresourceLayers {
+    aspect_mask: vk::ImageAspectFlags::COLOR,
+    mip_level: 0,
+    base_array_layer: 0,
+    layer_count: 1,
+};
+
+const fn off3(x: i32, y: i32, z: i32) -> vk::Offset3D {
+    vk::Offset3D { x, y, z }
+}
+
+const fn ext3(w: u32, h: u32) -> vk::Extent3D {
+    vk::Extent3D {
+        width: w,
+        height: h,
+        depth: 1,
+    }
+}
+
+/// Validates that `packets` contains exactly one `Present` and that it is the final packet.
+pub(crate) fn validate_frame_present_multiplicity(packets: &[RenderPacket]) -> Res<()> {
+    let count = packets
+        .iter()
+        .filter(|p| matches!(p, RenderPacket::Present(_)))
+        .count();
+    if count == 0 {
+        return Err(E::RecorderStateViolation("frame_missing_present"));
+    }
+    if count > 1 {
+        return Err(E::RecorderStateViolation("frame_multiple_presents"));
+    }
+    if !matches!(packets.last(), Some(RenderPacket::Present(_))) {
+        return Err(E::RecorderStateViolation("packet_after_present"));
+    }
+    Ok(())
+}
+
+/// Validates an upload byte range `[offset_bytes, offset_bytes + data_len)` against `buf_size`.
+pub(crate) fn validate_upload_range(offset_bytes: u64, data_len: usize, buf_size: u64) -> Res<u64> {
+    let oob = || E::RecorderStateViolation("upload_buffer_range_oob");
+    let size = u64::try_from(data_len).map_err(|_| oob())?;
+    if offset_bytes.checked_add(size).ok_or_else(oob)? > buf_size {
+        return Err(oob());
+    }
+    Ok(size)
+}
+
+/// Validates vertex-buffer bounds for `DrawQuad` (`VUID-00626`: `offset + count * 24 <= vb_size`).
+pub(crate) fn validate_draw_vb_range(offset: u64, vertex_count: u32, vb_size: u64) -> Res<()> {
+    if vertex_count == 0 {
+        return Err(E::RecorderStateViolation("draw_zero_vertices"));
+    }
+    let oob = || E::RecorderStateViolation("draw_vertex_buffer_oob");
+    let span = u64::from(vertex_count)
+        .checked_mul(u64::from(QUAD_VERTEX_STRIDE_BYTES))
+        .ok_or_else(oob)?;
+    if offset.checked_add(span).ok_or_else(oob)? > vb_size {
+        return Err(oob());
+    }
+    Ok(())
+}
+
+/// Pre-validated present copy/blit and RGBA8 readback plan (all coordinates fit `i32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ValidatedPresentPlan {
+    pub(crate) src_off: [i32; 2],
+    pub(crate) src_end: [i32; 2],
+    pub(crate) rect_extent: [u32; 2],
+    pub(crate) swapchain_extent: [i32; 2],
+    pub(crate) readback_bytes: usize,
+    pub(crate) use_copy: bool,
+}
+
+/// Validates present transform, format, swapchain extent, `guest_rect` bounds, and readback size.
+pub(crate) fn validate_present_bounds(
+    pkt: &PresentPacket,
+    src_w: u32,
+    src_h: u32,
+) -> Res<ValidatedPresentPlan> {
+    if pkt.transform != PresentTransform::Identity {
+        return Err(E::UnsupportedPacket("present_non_identity_transform"));
+    }
+    if pkt.swapchain_format != PixelFormat::Rgba8Unorm {
+        return Err(E::UnsupportedSwapchainFormat(pkt.swapchain_format));
+    }
+    let (sw, sh) = (pkt.swapchain_width, pkt.swapchain_height);
+    let ext_err = || E::InvalidSwapchainExtent {
+        width: sw,
+        height: sh,
+    };
+    if sw == 0 || sh == 0 {
+        return Err(ext_err());
+    }
+    let swapchain_extent = [
+        i32::try_from(sw).map_err(|_| ext_err())?,
+        i32::try_from(sh).map_err(|_| ext_err())?,
+    ];
+    let r = pkt.guest_rect;
+    if r.width == 0 || r.height == 0 {
+        return Err(E::RecorderStateViolation("present_zero_guest_rect"));
+    }
+    let oob = || E::RecorderStateViolation("present_guest_rect_oob");
+    let x_end = r.x.checked_add(r.width).ok_or_else(oob)?;
+    let y_end = r.y.checked_add(r.height).ok_or_else(oob)?;
+    if x_end > src_w || y_end > src_h {
+        return Err(oob());
+    }
+    let to_i = |v| i32::try_from(v).map_err(|_| oob());
+    let rb_err = || E::ReadbackError(String::from("readback_size_overflow"));
+    let rb_u64 = u64::from(r.width)
+        .checked_mul(u64::from(r.height))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(rb_err)?;
+    Ok(ValidatedPresentPlan {
+        src_off: [to_i(r.x)?, to_i(r.y)?],
+        src_end: [to_i(x_end)?, to_i(y_end)?],
+        rect_extent: [r.width, r.height],
+        swapchain_extent,
+        readback_bytes: usize::try_from(rb_u64).map_err(|_| rb_err())?,
+        use_copy: r.width == sw && r.height == sh,
+    })
+}
+
+/// Pipeline stages and access masks for a supported `VkImageLayout` transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LayoutSyncSpec {
+    pub(crate) src_stage: Stg,
+    pub(crate) src_access: Acc,
+    pub(crate) dst_stage: Stg,
+    pub(crate) dst_access: Acc,
+}
+
+const fn sp(a: Stg, b: Acc, c: Stg, d: Acc) -> LayoutSyncSpec {
+    LayoutSyncSpec {
+        src_stage: a,
+        src_access: b,
+        dst_stage: c,
+        dst_access: d,
+    }
+}
+
+/// Pure synchronization table for all image layout transitions emitted by `VkHeadlessRenderer`.
+pub(crate) fn layout_transition_sync(old: Lay, new: Lay) -> Res<LayoutSyncSpec> {
+    let ca = Stg::COLOR_ATTACHMENT_OUTPUT;
+    let rw = Acc::COLOR_ATTACHMENT_READ.bitor(Acc::COLOR_ATTACHMENT_WRITE);
+    let (cw, tr, tw, rd) = (
+        Acc::COLOR_ATTACHMENT_WRITE,
+        Stg::TRANSFER,
+        Acc::TRANSFER_WRITE,
+        Acc::TRANSFER_READ,
+    );
+    let (top, bot, none) = (Stg::TOP_OF_PIPE, Stg::BOTTOM_OF_PIPE, Acc::empty());
+    Ok(match (old, new) {
+        (Lay::UNDEFINED, Lay::COLOR_ATTACHMENT_OPTIMAL) => sp(top, none, ca, rw),
+        (Lay::COLOR_ATTACHMENT_OPTIMAL, Lay::COLOR_ATTACHMENT_OPTIMAL) => sp(ca, cw, ca, rw),
+        (Lay::TRANSFER_SRC_OPTIMAL, Lay::COLOR_ATTACHMENT_OPTIMAL) => sp(tr, rd, ca, rw),
+        (Lay::UNDEFINED, Lay::TRANSFER_SRC_OPTIMAL) => sp(top, none, tr, rd),
+        (Lay::COLOR_ATTACHMENT_OPTIMAL, Lay::TRANSFER_SRC_OPTIMAL) => sp(ca, cw, tr, rd),
+        (Lay::TRANSFER_SRC_OPTIMAL, Lay::TRANSFER_SRC_OPTIMAL) => sp(tr, rd, tr, rd),
+        (Lay::UNDEFINED, Lay::TRANSFER_DST_OPTIMAL) => sp(top, none, tr, tw),
+        (Lay::TRANSFER_DST_OPTIMAL, Lay::PRESENT_SRC_KHR) => sp(tr, tw, bot, none),
+        _ => {
+            return Err(E::RecorderStateViolation(
+                "unsupported_image_layout_transition",
+            ));
+        }
+    })
+}
+
+fn buf_bar(
+    buffer: vk::Buffer,
+    offset: u64,
+    size: u64,
+    src: Acc,
+    dst: Acc,
+) -> vk::BufferMemoryBarrier<'static> {
+    vk::BufferMemoryBarrier {
+        src_access_mask: src,
+        dst_access_mask: dst,
+        src_queue_family_index: Q_IGN,
+        dst_queue_family_index: Q_IGN,
+        buffer,
+        offset,
+        size,
+        ..Default::default()
+    }
+}
+
+/// Records an image layout transition barrier on recording command buffer `cb`.
+pub(crate) fn cmd_image_barrier(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    image: vk::Image,
+    old_layout: Lay,
+    new_layout: Lay,
+) -> Res<()> {
+    let s = layout_transition_sync(old_layout, new_layout)?;
+    let bar = [vk::ImageMemoryBarrier::default()
+        .src_access_mask(s.src_access)
+        .dst_access_mask(s.dst_access)
+        .old_layout(old_layout)
+        .new_layout(new_layout)
+        .src_queue_family_index(Q_IGN)
+        .dst_queue_family_index(Q_IGN)
+        .image(image)
+        .subresource_range(COLOR_RANGE)];
+    // SAFETY: `cb` is recording outside a render pass and `image` belongs to `dev`.
+    unsafe { dev.cmd_pipeline_barrier(cb, s.src_stage, s.dst_stage, DEP, &[], &[], &bar) };
+    Ok(())
+}
+
+/// Records pre-copy barrier, `vkCmdCopyBuffer` (`size > 0`), and post-copy VB read barrier.
+pub(crate) fn cmd_copy_buffer_with_barriers(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    src: vk::Buffer,
+    dst: vk::Buffer,
+    dst_offset: u64,
+    size: u64,
+) -> Res<()> {
+    if size == 0 {
+        return Err(E::RecorderStateViolation("copy_buffer_zero_size"));
+    }
+    let (tr, vi) = (Stg::TRANSFER, Stg::VERTEX_INPUT);
+    let pre = [buf_bar(
+        dst,
+        dst_offset,
+        size,
+        Acc::TRANSFER_WRITE,
+        Acc::TRANSFER_WRITE,
+    )];
+    let pre_src = vi.bitor(tr);
+    // SAFETY: `cb` is recording outside a render pass; `dst` belongs to `dev` with validated range.
+    unsafe { dev.cmd_pipeline_barrier(cb, pre_src, tr, DEP, &[], &pre, &[]) };
+    let copy = [vk::BufferCopy {
+        src_offset: 0,
+        dst_offset,
+        size,
+    }];
+    // SAFETY: `cb` is recording outside a render pass; `src`/`dst` belong to `dev` and `size > 0`.
+    unsafe { dev.cmd_copy_buffer(cb, src, dst, &copy) };
+    let post = [buf_bar(
+        dst,
+        dst_offset,
+        size,
+        Acc::TRANSFER_WRITE,
+        Acc::VERTEX_ATTRIBUTE_READ,
+    )];
+    // SAFETY: `cb` is recording outside a render pass; makes copied bytes visible to vertex input.
+    unsafe { dev.cmd_pipeline_barrier(cb, tr, vi, DEP, &[], &post, &[]) };
+    Ok(())
+}
+
+/// Begins a Vulkan 1.3 dynamic color rendering pass after checking `VUID-06067` extent bounds.
+pub(crate) fn cmd_begin_color_rendering(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    img: &VkImageEntry,
+    width: u32,
+    height: u32,
+    clear_color: Option<[f32; 4]>,
+) -> Res<()> {
+    if width == 0 || height == 0 || width > img.width || height > img.height {
+        return Err(E::RecorderStateViolation("render_area_exceeds_image"));
+    }
+    let (load_op, float32) = match clear_color {
+        Some(c) => (vk::AttachmentLoadOp::CLEAR, c),
+        None => (vk::AttachmentLoadOp::LOAD, [0.0; 4]),
+    };
+    let att = [vk::RenderingAttachmentInfo::default()
+        .image_view(img.view)
+        .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
+        .load_op(load_op)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .clear_value(vk::ClearValue {
+            color: vk::ClearColorValue { float32 },
+        })];
+    let area = vk::Rect2D {
+        offset: vk::Offset2D::default(),
+        extent: vk::Extent2D { width, height },
+    };
+    let info = vk::RenderingInfo::default()
+        .render_area(area)
+        .layer_count(1)
+        .color_attachments(&att);
+    // SAFETY: `dev` has `dynamicRendering`, `cb` is recording, `img.view` is `COLOR_ATTACHMENT_OPTIMAL`,
+    // and `width/height <= img.{width,height}` satisfies VUID-06067.
+    unsafe { dev.cmd_begin_rendering(cb, &info) };
+    Ok(())
+}
+
+/// Draw parameters for [`cmd_draw_quad`].
+#[derive(Clone, Copy)]
+pub(crate) struct QuadDrawArgs {
+    pub(crate) pipeline: vk::Pipeline,
+    pub(crate) vb: vk::Buffer,
+    pub(crate) offset_bytes: u64,
+    pub(crate) vertex_count: u32,
+    pub(crate) binds: DrawBindMask,
+    pub(crate) extent: [u32; 2],
+}
+
+/// Applies `DrawBindMask` (pipeline, vertex buffer, 5 dynamic states) and records `vkCmdDraw`.
+pub(crate) fn cmd_draw_quad(dev: &ash::Device, cb: vk::CommandBuffer, args: QuadDrawArgs) {
+    if args.binds.bind_pipeline {
+        // SAFETY: `cb` is inside dynamic rendering and `args.pipeline` belongs to `dev`.
+        unsafe { dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, args.pipeline) };
+    }
+    if args.binds.bind_vertex_buffer {
+        // SAFETY: `cb` is recording and `args.vb` belongs to `dev` with validated `offset_bytes`.
+        unsafe { dev.cmd_bind_vertex_buffers(cb, 0, &[args.vb], &[args.offset_bytes]) };
+    }
+    if args.binds.emit_dynamic_state {
+        let [w, h] = args.extent;
+        let vp = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: f32::from(u16::try_from(w).unwrap_or(u16::MAX)),
+            height: f32::from(u16::try_from(h).unwrap_or(u16::MAX)),
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let sc = [vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: vk::Extent2D {
+                width: w,
+                height: h,
+            },
+        }];
+        // SAFETY: `cb` is recording and pipeline enables `VIEWPORT_WITH_COUNT`.
+        unsafe { dev.cmd_set_viewport_with_count(cb, &vp) };
+        // SAFETY: `cb` is recording and pipeline enables `SCISSOR_WITH_COUNT`.
+        unsafe { dev.cmd_set_scissor_with_count(cb, &sc) };
+        // SAFETY: `cb` is recording and pipeline enables `PRIMITIVE_TOPOLOGY` (triangle class).
+        unsafe { dev.cmd_set_primitive_topology(cb, vk::PrimitiveTopology::TRIANGLE_LIST) };
+        // SAFETY: `cb` is recording and pipeline enables `CULL_MODE`.
+        unsafe { dev.cmd_set_cull_mode(cb, vk::CullModeFlags::NONE) };
+        // SAFETY: `cb` is recording and pipeline enables `FRONT_FACE`.
+        unsafe { dev.cmd_set_front_face(cb, vk::FrontFace::COUNTER_CLOCKWISE) };
+    }
+    // SAFETY: `cb` is inside dynamic rendering with bound quad pipeline, VB, and dynamic states.
+    unsafe { dev.cmd_draw(cb, args.vertex_count, 1, 0, 0) };
+}
+
+/// Copies or nearest-blits `src_img` into `dst_img`, copies `guest_rect` to `rb_buf`,
+/// and inserts the `TRANSFER_WRITE -> HOST_READ` barrier.
+pub(crate) fn cmd_copy_or_blit_and_readback(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    src_img: vk::Image,
+    dst_img: vk::Image,
+    rb_buf: &VkBufferEntry,
+    plan: &ValidatedPresentPlan,
+) -> Res<()> {
+    let rb_u64 = u64::try_from(plan.readback_bytes)
+        .map_err(|_| E::ReadbackError(String::from("readback_size_overflow")))?;
+    if rb_buf.size_bytes < rb_u64 {
+        return Err(E::ReadbackError(String::from("readback_buffer_too_small")));
+    }
+    let (s_lay, d_lay) = (Lay::TRANSFER_SRC_OPTIMAL, Lay::TRANSFER_DST_OPTIMAL);
+    let src_off = off3(plan.src_off[0], plan.src_off[1], 0);
+    let rect_ext = ext3(plan.rect_extent[0], plan.rect_extent[1]);
+    let zero = off3(0, 0, 0);
+    if plan.use_copy {
+        let r = [vk::ImageCopy {
+            src_subresource: COLOR_LAYERS,
+            src_offset: src_off,
+            dst_subresource: COLOR_LAYERS,
+            dst_offset: zero,
+            extent: rect_ext,
+        }];
+        // SAFETY: `cb` is outside a render pass; `src_img`/`dst_img` layouts and matching extents are valid.
+        unsafe { dev.cmd_copy_image(cb, src_img, s_lay, dst_img, d_lay, &r) };
+    } else {
+        let r = [vk::ImageBlit {
+            src_subresource: COLOR_LAYERS,
+            src_offsets: [src_off, off3(plan.src_end[0], plan.src_end[1], 1)],
+            dst_subresource: COLOR_LAYERS,
+            dst_offsets: [
+                zero,
+                off3(plan.swapchain_extent[0], plan.swapchain_extent[1], 1),
+            ],
+        }];
+        let near = vk::Filter::NEAREST;
+        // SAFETY: `cb` is outside a render pass; `src_img`/`dst_img` layouts and bounds are valid.
+        unsafe { dev.cmd_blit_image(cb, src_img, s_lay, dst_img, d_lay, &r, near) };
+    }
+    let b_copy = [vk::BufferImageCopy {
+        image_subresource: COLOR_LAYERS,
+        image_offset: src_off,
+        image_extent: rect_ext,
+        ..Default::default()
+    }];
+    let rb = rb_buf.buffer;
+    // SAFETY: `src_img` is `TRANSFER_SRC_OPTIMAL` and `rb_buf.size_bytes >= rb_u64`.
+    unsafe { dev.cmd_copy_image_to_buffer(cb, src_img, s_lay, rb, &b_copy) };
+    let bar = [buf_bar(rb, 0, rb_u64, Acc::TRANSFER_WRITE, Acc::HOST_READ)];
+    // SAFETY: `cb` is outside a render pass; makes readback copy visible to host reads.
+    unsafe { dev.cmd_pipeline_barrier(cb, Stg::TRANSFER, Stg::HOST, DEP, &[], &bar, &[]) };
+    Ok(())
+}
+
+/// Performs a named timeline-semaphore wait (`vkWaitSemaphores`, zero `vkDeviceWaitIdle`).
+pub(crate) fn wait_timeline_semaphore(
+    dev: &ash::Device,
+    timeline: vk::Semaphore,
+    value: GpuFenceSeq,
+) -> Res<()> {
+    let (sems, vals) = ([timeline], [value.get()]);
+    let info = vk::SemaphoreWaitInfo::default()
+        .semaphores(&sems)
+        .values(&vals);
+    // SAFETY: `dev` has `timelineSemaphore` enabled and `timeline` is a live timeline semaphore.
+    unsafe { dev.wait_semaphores(&info, u64::MAX) }.map_err(|e| vk_err("vkWaitSemaphores", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::BitOr;
+
+    use ash::vk::{self, AccessFlags as Acc, ImageLayout as Lay, PipelineStageFlags as Stg};
+    use viberden_gpu_core::{
+        PixelFormat, PresentPacket, PresentTransform, QuadVertex, RenderPacket, SurfaceRect,
+        encode_quad_vertices_le,
+    };
+    use viberden_types::{FrameId, GpuFenceSeq, ImageHandle};
+
+    use super::{
+        LayoutSyncSpec, QuadDrawArgs, ValidatedPresentPlan, buf_bar, cmd_begin_color_rendering,
+        cmd_copy_buffer_with_barriers, cmd_copy_or_blit_and_readback, cmd_draw_quad,
+        cmd_image_barrier, layout_transition_sync, validate_draw_vb_range,
+        validate_frame_present_multiplicity, validate_present_bounds, validate_upload_range,
+        wait_timeline_semaphore,
+    };
+    use crate::resources::{
+        VkBufferEntry, VkImageEntry, create_quad_pipeline, create_quad_pipeline_layout,
+    };
+    use crate::swapchain::{HeadlessSwapchain, ensure_swapchain};
+    use crate::{
+        DrawBindMask, SwapchainHookState, VkBackendError, VkHeadlessConfig, VkHeadlessContext,
+    };
+
+    fn sample_present(
+        rect: SurfaceRect,
+        sw_w: u32,
+        sw_h: u32,
+        fmt: PixelFormat,
+        transform: PresentTransform,
+    ) -> PresentPacket {
+        PresentPacket {
+            frame_id: FrameId::new(1),
+            target: ImageHandle::from_raw_parts(0, 1).unwrap(),
+            has_temporal_inputs: false,
+            reset: false,
+            guest_rect: rect,
+            transform,
+            swapchain_width: sw_w,
+            swapchain_height: sw_h,
+            swapchain_format: fmt,
+            free_present_slots: 2,
+        }
+    }
+
+    #[test]
+    fn pure_multiplicity_upload_draw_and_buffer_barrier_validators() {
+        let p = RenderPacket::Present(Box::new(sample_present(
+            SurfaceRect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+            },
+            64,
+            64,
+            PixelFormat::Rgba8Unorm,
+            PresentTransform::Identity,
+        )));
+
+        assert_eq!(
+            validate_frame_present_multiplicity(&[]),
+            Err(VkBackendError::RecorderStateViolation(
+                "frame_missing_present"
+            ))
+        );
+        assert_eq!(
+            validate_frame_present_multiplicity(&[RenderPacket::EndRenderPass]),
+            Err(VkBackendError::RecorderStateViolation(
+                "frame_missing_present"
+            ))
+        );
+        assert_eq!(
+            validate_frame_present_multiplicity(&[p.clone(), p.clone()]),
+            Err(VkBackendError::RecorderStateViolation(
+                "frame_multiple_presents"
+            ))
+        );
+        assert_eq!(
+            validate_frame_present_multiplicity(&[p.clone(), RenderPacket::EndRenderPass]),
+            Err(VkBackendError::RecorderStateViolation(
+                "packet_after_present"
+            ))
+        );
+        assert_eq!(
+            validate_frame_present_multiplicity(&[RenderPacket::EndRenderPass, p]),
+            Ok(())
+        );
+
+        assert_eq!(validate_upload_range(8, 4, 12), Ok(4));
+        assert_eq!(
+            validate_upload_range(8, 5, 12),
+            Err(VkBackendError::RecorderStateViolation(
+                "upload_buffer_range_oob"
+            ))
+        );
+        assert_eq!(
+            validate_upload_range(u64::MAX, 1, u64::MAX),
+            Err(VkBackendError::RecorderStateViolation(
+                "upload_buffer_range_oob"
+            ))
+        );
+
+        assert_eq!(
+            validate_draw_vb_range(0, 0, 144),
+            Err(VkBackendError::RecorderStateViolation("draw_zero_vertices"))
+        );
+        assert_eq!(validate_draw_vb_range(24, 5, 144), Ok(()));
+        assert_eq!(
+            validate_draw_vb_range(24, 6, 144),
+            Err(VkBackendError::RecorderStateViolation(
+                "draw_vertex_buffer_oob"
+            ))
+        );
+        assert_eq!(
+            validate_draw_vb_range(u64::MAX, 1, u64::MAX),
+            Err(VkBackendError::RecorderStateViolation(
+                "draw_vertex_buffer_oob"
+            ))
+        );
+
+        let bar = buf_bar(
+            vk::Buffer::null(),
+            16,
+            64,
+            Acc::TRANSFER_WRITE,
+            Acc::HOST_READ,
+        );
+        assert_eq!(bar.offset, 16);
+        assert_eq!(bar.size, 64);
+        assert_eq!(bar.src_access_mask, Acc::TRANSFER_WRITE);
+        assert_eq!(bar.dst_access_mask, Acc::HOST_READ);
+        assert_eq!(bar.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(bar.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+    }
+
+    #[test]
+    fn pure_present_bounds_accepts_copy_and_blit() {
+        let rect = SurfaceRect {
+            x: 8,
+            y: 4,
+            width: 32,
+            height: 16,
+        };
+        let copy = sample_present(
+            rect,
+            32,
+            16,
+            PixelFormat::Rgba8Unorm,
+            PresentTransform::Identity,
+        );
+        assert_eq!(
+            validate_present_bounds(&copy, 40, 20),
+            Ok(ValidatedPresentPlan {
+                src_off: [8, 4],
+                src_end: [40, 20],
+                rect_extent: [32, 16],
+                swapchain_extent: [32, 16],
+                readback_bytes: 32 * 16 * 4,
+                use_copy: true,
+            })
+        );
+        let blit_w = sample_present(
+            rect,
+            64,
+            16,
+            PixelFormat::Rgba8Unorm,
+            PresentTransform::Identity,
+        );
+        let blit_h = sample_present(
+            rect,
+            32,
+            32,
+            PixelFormat::Rgba8Unorm,
+            PresentTransform::Identity,
+        );
+        assert!(!validate_present_bounds(&blit_w, 40, 20).unwrap().use_copy);
+        assert!(!validate_present_bounds(&blit_h, 40, 20).unwrap().use_copy);
+    }
+
+    #[test]
+    fn pure_present_bounds_rejects_invalid_transform_format_extents_and_rects() {
+        let rect = SurfaceRect {
+            x: 8,
+            y: 4,
+            width: 32,
+            height: 16,
+        };
+        let id = PresentTransform::Identity;
+        let rgba = PixelFormat::Rgba8Unorm;
+        assert_eq!(
+            validate_present_bounds(
+                &sample_present(rect, 32, 16, rgba, PresentTransform::Rotate90),
+                40,
+                20
+            ),
+            Err(VkBackendError::UnsupportedPacket(
+                "present_non_identity_transform"
+            ))
+        );
+        assert_eq!(
+            validate_present_bounds(
+                &sample_present(rect, 32, 16, PixelFormat::Bgra8Unorm, id),
+                40,
+                20
+            ),
+            Err(VkBackendError::UnsupportedSwapchainFormat(
+                PixelFormat::Bgra8Unorm
+            ))
+        );
+        for (sw, sh) in [(0, 16), (16, 0), (u32::MAX, 16), (16, u32::MAX)] {
+            assert_eq!(
+                validate_present_bounds(&sample_present(rect, sw, sh, rgba, id), 40, 20),
+                Err(VkBackendError::InvalidSwapchainExtent {
+                    width: sw,
+                    height: sh
+                })
+            );
+        }
+        for bad in [
+            SurfaceRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 8,
+            },
+            SurfaceRect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 0,
+            },
+        ] {
+            assert_eq!(
+                validate_present_bounds(&sample_present(bad, 32, 16, rgba, id), 40, 20),
+                Err(VkBackendError::RecorderStateViolation(
+                    "present_zero_guest_rect"
+                ))
+            );
+        }
+        let ok = sample_present(rect, 32, 16, rgba, id);
+        assert!(validate_present_bounds(&ok, 39, 20).is_err());
+        assert!(validate_present_bounds(&ok, 40, 19).is_err());
+        for bad_rect in [
+            SurfaceRect {
+                x: u32::MAX,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            SurfaceRect {
+                x: i32::MAX.cast_unsigned(),
+                y: 0,
+                width: 2,
+                height: 1,
+            },
+        ] {
+            let p = sample_present(bad_rect, 2, 1, rgba, id);
+            assert!(validate_present_bounds(&p, u32::MAX, u32::MAX).is_err());
+        }
+    }
+
+    #[test]
+    fn pure_layout_transition_sync_covers_all_transitions() {
+        let color_rw = Acc::COLOR_ATTACHMENT_READ.bitor(Acc::COLOR_ATTACHMENT_WRITE);
+        let mk = |a, b, c, d| LayoutSyncSpec {
+            src_stage: a,
+            src_access: b,
+            dst_stage: c,
+            dst_access: d,
+        };
+        let table = [
+            (
+                Lay::UNDEFINED,
+                Lay::COLOR_ATTACHMENT_OPTIMAL,
+                mk(
+                    Stg::TOP_OF_PIPE,
+                    Acc::empty(),
+                    Stg::COLOR_ATTACHMENT_OUTPUT,
+                    color_rw,
+                ),
+            ),
+            (
+                Lay::COLOR_ATTACHMENT_OPTIMAL,
+                Lay::COLOR_ATTACHMENT_OPTIMAL,
+                mk(
+                    Stg::COLOR_ATTACHMENT_OUTPUT,
+                    Acc::COLOR_ATTACHMENT_WRITE,
+                    Stg::COLOR_ATTACHMENT_OUTPUT,
+                    color_rw,
+                ),
+            ),
+            (
+                Lay::TRANSFER_SRC_OPTIMAL,
+                Lay::COLOR_ATTACHMENT_OPTIMAL,
+                mk(
+                    Stg::TRANSFER,
+                    Acc::TRANSFER_READ,
+                    Stg::COLOR_ATTACHMENT_OUTPUT,
+                    color_rw,
+                ),
+            ),
+            (
+                Lay::UNDEFINED,
+                Lay::TRANSFER_SRC_OPTIMAL,
+                mk(
+                    Stg::TOP_OF_PIPE,
+                    Acc::empty(),
+                    Stg::TRANSFER,
+                    Acc::TRANSFER_READ,
+                ),
+            ),
+            (
+                Lay::COLOR_ATTACHMENT_OPTIMAL,
+                Lay::TRANSFER_SRC_OPTIMAL,
+                mk(
+                    Stg::COLOR_ATTACHMENT_OUTPUT,
+                    Acc::COLOR_ATTACHMENT_WRITE,
+                    Stg::TRANSFER,
+                    Acc::TRANSFER_READ,
+                ),
+            ),
+            (
+                Lay::TRANSFER_SRC_OPTIMAL,
+                Lay::TRANSFER_SRC_OPTIMAL,
+                mk(
+                    Stg::TRANSFER,
+                    Acc::TRANSFER_READ,
+                    Stg::TRANSFER,
+                    Acc::TRANSFER_READ,
+                ),
+            ),
+            (
+                Lay::UNDEFINED,
+                Lay::TRANSFER_DST_OPTIMAL,
+                mk(
+                    Stg::TOP_OF_PIPE,
+                    Acc::empty(),
+                    Stg::TRANSFER,
+                    Acc::TRANSFER_WRITE,
+                ),
+            ),
+            (
+                Lay::TRANSFER_DST_OPTIMAL,
+                Lay::PRESENT_SRC_KHR,
+                mk(
+                    Stg::TRANSFER,
+                    Acc::TRANSFER_WRITE,
+                    Stg::BOTTOM_OF_PIPE,
+                    Acc::empty(),
+                ),
+            ),
+        ];
+        for (old, new, spec) in table {
+            assert_eq!(layout_transition_sync(old, new), Ok(spec));
+        }
+        assert_eq!(
+            layout_transition_sync(Lay::PRESENT_SRC_KHR, Lay::COLOR_ATTACHMENT_OPTIMAL),
+            Err(VkBackendError::RecorderStateViolation(
+                "unsupported_image_layout_transition"
+            ))
+        );
+    }
+
+    fn begin_cb(dev: &ash::Device, cb: vk::CommandBuffer) {
+        let info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `cb` is idle and allocated from a resettable pool on `dev`.
+        unsafe { dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()) }.unwrap();
+        // SAFETY: `cb` is in initial state after reset.
+        unsafe { dev.begin_command_buffer(cb, &info) }.unwrap();
+    }
+
+    fn end_submit_wait(
+        dev: &ash::Device,
+        queue: vk::Queue,
+        cb: vk::CommandBuffer,
+        timeline: vk::Semaphore,
+        fence: GpuFenceSeq,
+    ) {
+        // SAFETY: `cb` is recording outside any render pass.
+        unsafe { dev.end_command_buffer(cb) }.unwrap();
+        let (sig_vals, sig_sems, cbs) = ([fence.get()], [timeline], [cb]);
+        let mut tl = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&sig_vals);
+        let sub = vk::SubmitInfo::default()
+            .command_buffers(&cbs)
+            .signal_semaphores(&sig_sems)
+            .push_next(&mut tl);
+        // SAFETY: `queue`, `cb`, and `timeline` belong to live `dev`.
+        unsafe { dev.queue_submit(queue, &[sub], vk::Fence::null()) }.unwrap();
+        wait_timeline_semaphore(dev, timeline, fence).unwrap();
+    }
+
+    fn red_quad_bytes() -> Vec<u8> {
+        let q = |pos_ndc| QuadVertex {
+            pos_ndc,
+            color_rgba: [1.0, 0.0, 0.0, 1.0],
+        };
+        encode_quad_vertices_le(&[
+            q([-0.5, -0.5]),
+            q([0.5, -0.5]),
+            q([0.5, 0.5]),
+            q([-0.5, -0.5]),
+            q([0.5, 0.5]),
+            q([-0.5, 0.5]),
+        ])
+    }
+
+    struct TestScene {
+        ctx: VkHeadlessContext,
+        staging: VkBufferEntry,
+        vb: VkBufferEntry,
+        vb_sz: u64,
+        img: VkImageEntry,
+        layout: vk::PipelineLayout,
+        pipeline: vk::Pipeline,
+        rb_full: VkBufferEntry,
+        rb_small: VkBufferEntry,
+        sc_slot: Option<HeadlessSwapchain>,
+    }
+
+    impl TestScene {
+        fn new() -> Self {
+            let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+                require_validation: true,
+                extra_instance_extensions: Vec::new(),
+                extra_device_extensions: Vec::new(),
+            })
+            .unwrap();
+            let host =
+                vk::MemoryPropertyFlags::HOST_VISIBLE.bitor(vk::MemoryPropertyFlags::HOST_COHERENT);
+            let verts = red_quad_bytes();
+            let vb_sz = u64::try_from(verts.len()).unwrap();
+            let staging =
+                VkBufferEntry::create(&ctx, vb_sz, vk::BufferUsageFlags::TRANSFER_SRC, host, false)
+                    .unwrap();
+            staging.write_host(&ctx, &verts).unwrap();
+            let vb_use =
+                vk::BufferUsageFlags::VERTEX_BUFFER.bitor(vk::BufferUsageFlags::TRANSFER_DST);
+            let vb = VkBufferEntry::create(
+                &ctx,
+                vb_sz,
+                vb_use,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                true,
+            )
+            .unwrap();
+            let img = VkImageEntry::create_color(&ctx, 64, 64, PixelFormat::Rgba8Unorm).unwrap();
+            let layout = create_quad_pipeline_layout(&ctx).unwrap();
+            let pipeline = create_quad_pipeline(&ctx, layout).unwrap();
+            let rb_full = VkBufferEntry::create(
+                &ctx,
+                64 * 64 * 4,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                host,
+                false,
+            )
+            .unwrap();
+            let rb_small =
+                VkBufferEntry::create(&ctx, 16, vk::BufferUsageFlags::TRANSFER_DST, host, false)
+                    .unwrap();
+            let mut sc_slot: Option<HeadlessSwapchain> = None;
+            let mut hook = SwapchainHookState::new();
+            ensure_swapchain(
+                &ctx,
+                &mut sc_slot,
+                &mut hook,
+                64,
+                64,
+                PixelFormat::Rgba8Unorm,
+            )
+            .unwrap();
+            Self {
+                ctx,
+                staging,
+                vb,
+                vb_sz,
+                img,
+                layout,
+                pipeline,
+                rb_full,
+                rb_small,
+                sc_slot,
+            }
+        }
+
+        fn sc_img(&self) -> vk::Image {
+            self.sc_slot.as_ref().unwrap().images[0]
+        }
+
+        fn record_copy_pass(&self, plan: &ValidatedPresentPlan) {
+            let h = self.ctx.handles().unwrap();
+            let (dev, cb, sc_img) = (h.device().unwrap(), h.command_buffer, self.sc_img());
+            begin_cb(dev, cb);
+            cmd_copy_buffer_with_barriers(
+                dev,
+                cb,
+                self.staging.buffer,
+                self.vb.buffer,
+                0,
+                self.vb_sz,
+            )
+            .unwrap();
+            cmd_image_barrier(
+                dev,
+                cb,
+                self.img.image,
+                Lay::UNDEFINED,
+                Lay::COLOR_ATTACHMENT_OPTIMAL,
+            )
+            .unwrap();
+            cmd_begin_color_rendering(dev, cb, &self.img, 64, 64, Some([0.0, 0.0, 1.0, 1.0]))
+                .unwrap();
+            cmd_draw_quad(
+                dev,
+                cb,
+                QuadDrawArgs {
+                    pipeline: self.pipeline,
+                    vb: self.vb.buffer,
+                    offset_bytes: 0,
+                    vertex_count: 6,
+                    binds: DrawBindMask {
+                        bind_pipeline: true,
+                        bind_vertex_buffer: true,
+                        emit_dynamic_state: true,
+                    },
+                    extent: [64, 64],
+                },
+            );
+            // SAFETY: `cb` has an open dynamic rendering pass.
+            unsafe { dev.cmd_end_rendering(cb) };
+            cmd_image_barrier(
+                dev,
+                cb,
+                self.img.image,
+                Lay::COLOR_ATTACHMENT_OPTIMAL,
+                Lay::COLOR_ATTACHMENT_OPTIMAL,
+            )
+            .unwrap();
+            cmd_begin_color_rendering(dev, cb, &self.img, 64, 64, None).unwrap();
+            // SAFETY: `cb` has an open dynamic rendering pass.
+            unsafe { dev.cmd_end_rendering(cb) };
+            cmd_image_barrier(
+                dev,
+                cb,
+                self.img.image,
+                Lay::COLOR_ATTACHMENT_OPTIMAL,
+                Lay::TRANSFER_SRC_OPTIMAL,
+            )
+            .unwrap();
+            cmd_image_barrier(dev, cb, sc_img, Lay::UNDEFINED, Lay::TRANSFER_DST_OPTIMAL).unwrap();
+            cmd_copy_or_blit_and_readback(dev, cb, self.img.image, sc_img, &self.rb_full, plan)
+                .unwrap();
+            cmd_image_barrier(
+                dev,
+                cb,
+                sc_img,
+                Lay::TRANSFER_DST_OPTIMAL,
+                Lay::PRESENT_SRC_KHR,
+            )
+            .unwrap();
+        }
+
+        fn finish(mut self) {
+            let dev = self.ctx.handles().unwrap().device().unwrap();
+            self.sc_slot.take().unwrap().destroy(&self.ctx);
+            // SAFETY: Timeline fence completed; destroys test pipeline before layout.
+            unsafe { dev.destroy_pipeline(self.pipeline, None) };
+            // SAFETY: Pipeline destroyed; destroys test layout.
+            unsafe { dev.destroy_pipeline_layout(self.layout, None) };
+            for b in [self.rb_small, self.rb_full, self.vb, self.staging] {
+                b.destroy(&self.ctx);
+            }
+            self.img.destroy(&self.ctx);
+            assert_eq!(self.ctx.finish().unwrap().error_count, 0);
+        }
+    }
+
+    #[test]
+    fn llvmpipe_upload_render_copy_blit_readback_and_timeline_wait() {
+        let scene = TestScene::new();
+        let h = scene.ctx.handles().unwrap();
+        let (dev, cb, sc_img) = (h.device().unwrap(), h.command_buffer, scene.sc_img());
+
+        assert_eq!(
+            cmd_copy_buffer_with_barriers(dev, cb, scene.staging.buffer, scene.vb.buffer, 0, 0),
+            Err(VkBackendError::RecorderStateViolation(
+                "copy_buffer_zero_size"
+            ))
+        );
+        for (w, h_px) in [(0, 64), (64, 0), (65, 64), (64, 65)] {
+            assert_eq!(
+                cmd_begin_color_rendering(dev, cb, &scene.img, w, h_px, None),
+                Err(VkBackendError::RecorderStateViolation(
+                    "render_area_exceeds_image"
+                ))
+            );
+        }
+        let copy_plan = validate_present_bounds(
+            &sample_present(
+                SurfaceRect {
+                    x: 0,
+                    y: 0,
+                    width: 64,
+                    height: 64,
+                },
+                64,
+                64,
+                PixelFormat::Rgba8Unorm,
+                PresentTransform::Identity,
+            ),
+            64,
+            64,
+        )
+        .unwrap();
+        assert!(
+            cmd_copy_or_blit_and_readback(
+                dev,
+                cb,
+                scene.img.image,
+                sc_img,
+                &scene.rb_small,
+                &copy_plan
+            )
+            .is_err()
+        );
+
+        scene.record_copy_pass(&copy_plan);
+        end_submit_wait(dev, h.queue, cb, h.timeline_semaphore, GpuFenceSeq::new(1));
+        let rgba = scene.rb_full.read_host(&scene.ctx, 64 * 64 * 4).unwrap();
+        assert_eq!(&rgba[0..4], &[0, 0, 255, 255]);
+        let center = (32 * 64 + 32) * 4;
+        assert_eq!(&rgba[center..center + 4], &[255, 0, 0, 255]);
+
+        let blit_plan = validate_present_bounds(
+            &sample_present(
+                SurfaceRect {
+                    x: 16,
+                    y: 16,
+                    width: 32,
+                    height: 32,
+                },
+                64,
+                64,
+                PixelFormat::Rgba8Unorm,
+                PresentTransform::Identity,
+            ),
+            64,
+            64,
+        )
+        .unwrap();
+        begin_cb(dev, cb);
+        cmd_image_barrier(dev, cb, sc_img, Lay::UNDEFINED, Lay::TRANSFER_DST_OPTIMAL).unwrap();
+        cmd_copy_or_blit_and_readback(dev, cb, scene.img.image, sc_img, &scene.rb_full, &blit_plan)
+            .unwrap();
+        cmd_image_barrier(
+            dev,
+            cb,
+            sc_img,
+            Lay::TRANSFER_DST_OPTIMAL,
+            Lay::PRESENT_SRC_KHR,
+        )
+        .unwrap();
+        end_submit_wait(dev, h.queue, cb, h.timeline_semaphore, GpuFenceSeq::new(2));
+        let cropped = scene.rb_full.read_host(&scene.ctx, 32 * 32 * 4).unwrap();
+        // Origin (0, 0) of the (16, 16, 32, 32) crop sits inside the red quad, not the blue corner.
+        assert_eq!(&cropped[0..4], &[255, 0, 0, 255]);
+        let crop_center = (16 * 32 + 16) * 4;
+        assert_eq!(&cropped[crop_center..crop_center + 4], &[255, 0, 0, 255]);
+
+        scene.finish();
+    }
+
+    #[test]
+    fn wait_timeline_semaphore_blocks_until_host_signal() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap();
+        let h = ctx.handles().unwrap();
+        let dev = h.device().unwrap().clone();
+        let sem = h.timeline_semaphore;
+        let signaled = Arc::new(AtomicBool::new(false));
+        let sig_flag = Arc::clone(&signaled);
+        let dev_tx = dev.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            sig_flag.store(true, Ordering::Release);
+            let info = vk::SemaphoreSignalInfo::default().semaphore(sem).value(1);
+            // SAFETY: `dev_tx` has `timelineSemaphore` enabled and `sem` outlives this thread.
+            unsafe { dev_tx.signal_semaphore(&info) }.unwrap();
+        });
+        wait_timeline_semaphore(&dev, sem, GpuFenceSeq::new(1)).unwrap();
+        assert!(signaled.load(Ordering::Acquire));
+        handle.join().unwrap();
+        assert_eq!(ctx.finish().unwrap().error_count, 0);
+    }
+}

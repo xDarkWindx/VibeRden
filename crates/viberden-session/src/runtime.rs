@@ -323,6 +323,7 @@ impl Runtime {
             verify_stats: VerifyStats::new(),
             log_budgets: SessionLogBudgets::default(),
             last_frame_id: FrameId::ZERO,
+            active_frame_boundary: None,
             presented_frames: 0,
             publish_seq: PublishSeq::ZERO,
             surface: SurfaceController::new(),
@@ -353,6 +354,7 @@ pub struct Session {
     verify_stats: VerifyStats,
     log_budgets: SessionLogBudgets,
     last_frame_id: FrameId,
+    active_frame_boundary: Option<FrameId>,
     presented_frames: u64,
     publish_seq: PublishSeq,
     surface: SurfaceController,
@@ -404,10 +406,11 @@ impl Session {
         &self.policies
     }
 
-    /// Mutable access for runtime `downgrade_to_exact` / `set_quiescent` calls.
-    #[must_use]
-    pub const fn policies_mut(&mut self) -> &mut PolicySet {
-        &mut self.policies
+    /// Safely downgrades a policy to its exact default mode (e.g. on fallback/mitigation)
+    /// without exposing unrestricted `&mut PolicySet` access that could bypass `QuiescentPoint`
+    /// or `Process`/`Session` boundaries.
+    pub fn downgrade_policy_to_exact(&mut self, id: PolicyId, reason: &str) -> Vec<PolicyProblem> {
+        self.policies.downgrade_to_exact(id, reason)
     }
 
     /// Non-silent policy resolution warnings/errors produced when opening this session.
@@ -552,7 +555,9 @@ impl Session {
                 actual_revision: self.surface.revision(),
             });
         }
-        self.surface.commit_plan(plan)
+        self.surface.commit_plan(plan)?;
+        self.active_frame_boundary = None;
+        Ok(())
     }
 
     /// Reconciles surface controller state after a prepared transition fails in the backend,
@@ -568,7 +573,10 @@ impl Session {
                 actual_revision: self.surface.revision(),
             });
         }
-        self.surface.abort_after_failure(plan, detached_old_surface)
+        self.surface
+            .abort_after_failure(plan, detached_old_surface)?;
+        self.active_frame_boundary = None;
+        Ok(())
     }
 
     /// Attaches or reparents the session's presentation surface, returning ordered backend actions.
@@ -579,7 +587,9 @@ impl Session {
         if self.lifecycle.state().is_stopping_or_stopped() {
             return Err(SurfaceError::SessionNotActive);
         }
-        self.surface.attach(target)
+        let actions = self.surface.attach(target)?;
+        self.active_frame_boundary = None;
+        Ok(actions)
     }
 
     /// Resizes the active presentation surface, emitting mandatory `FrameGen` `suspend()` first.
@@ -590,11 +600,14 @@ impl Session {
         if self.lifecycle.state().is_stopping_or_stopped() {
             return Err(SurfaceError::SessionNotActive);
         }
-        self.surface.resize(new_extent)
+        let actions = self.surface.resize(new_extent)?;
+        self.active_frame_boundary = None;
+        Ok(actions)
     }
 
     /// Detaches the active presentation surface, enabling `detached_surface` policy handling.
     pub fn detach_surface(&mut self) -> Vec<SurfaceAction> {
+        self.active_frame_boundary = None;
         self.surface.detach()
     }
 
@@ -655,8 +668,8 @@ impl Session {
 
     /// Returns `true` iff no surface is attached and effective `detached_surface` policy is `pause`.
     ///
-    /// Derived directly from live state + `PolicySet` so boot state and `policies_mut()` mutations
-    /// can never desynchronize from the effective policy (`PRINCIPLES.md`).
+    /// Derived directly from live state + `PolicySet` so boot state, `downgrade_policy_to_exact`,
+    /// and `set_quiescent_policy` can never desynchronize from the effective policy (`PRINCIPLES.md`).
     #[must_use]
     pub fn is_detached_paused(&self) -> bool {
         !self.is_surface_attached()
@@ -681,9 +694,7 @@ impl Session {
                 state == SessionState::Idle || (state == SessionState::Running && self.is_paused())
             }
             QuiescentPoint::FrameBoundary(frame_id) => {
-                state == SessionState::Running
-                    && frame_id != FrameId::ZERO
-                    && frame_id == self.last_frame_id
+                state == SessionState::Running && self.active_frame_boundary == Some(frame_id)
             }
         }
     }
@@ -730,6 +741,7 @@ impl Session {
             .last_frame_id
             .checked_next()
             .unwrap_or(self.last_frame_id);
+        self.active_frame_boundary = Some(self.last_frame_id);
         self.presented_frames = self.presented_frames.saturating_add(1);
         PresentDisposition::Presented(self.last_frame_id)
     }
@@ -1212,22 +1224,25 @@ mod tests {
         assert!(header.contains(r#"title="Evil \"Title\"\n[Session] fake""#));
         assert_eq!(header.matches("\n[Session] ").count(), 1);
 
-        // Direct `policies_mut().downgrade_to_exact` pauses immediately while detached ([B1]).
+        // Safe `downgrade_policy_to_exact` pauses immediately while detached ([B1]/[B4]).
         assert_eq!(
             session
-                .policies_mut()
-                .downgrade_to_exact(PolicyId::DetachedSurface, "test fallback")
+                .downgrade_policy_to_exact(PolicyId::DetachedSurface, "test fallback")
                 .len(),
             1
         );
         assert!(session.is_detached_paused());
         assert!(session.is_paused());
 
-        // Direct `policies_mut().set_quiescent(..., "discard")` unpauses immediately while detached ([B1]).
+        // `set_quiescent_policy(..., "discard")` while Idle unpauses immediately while detached.
         assert!(
             session
-                .policies_mut()
-                .set_quiescent(PolicyId::DetachedSurface, "discard", PolicyOrigin::EnvOrCli)
+                .set_quiescent_policy(
+                    PolicyId::DetachedSurface,
+                    "discard",
+                    PolicyOrigin::EnvOrCli,
+                    QuiescentPoint::IdleOrPaused,
+                )
                 .is_ok()
         );
         assert!(!session.is_detached_paused());
@@ -1307,8 +1322,12 @@ mod tests {
         assert_eq!(session.last_error(), Some("vkQueueSubmit failed"));
         assert!(
             session
-                .policies_mut()
-                .set_quiescent(PolicyId::FrameGen, "optical_flow", PolicyOrigin::EnvOrCli)
+                .set_quiescent_policy(
+                    PolicyId::FrameGen,
+                    "optical_flow",
+                    PolicyOrigin::EnvOrCli,
+                    QuiescentPoint::IdleOrPaused,
+                )
                 .is_ok()
         );
 
@@ -1939,6 +1958,145 @@ mod tests {
                     QuiescentPoint::FrameBoundary(FrameId::new(1)),
                 )
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn session_detach_while_detached_invalidates_pending_attach_plan() {
+        let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let mut session = rt
+            .open_session(SessionConfig {
+                title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+                title_name: String::from("DetachPendingAttach"),
+                platform: Platform::Switch2,
+                title_profile: vec![],
+                has_user_profile: false,
+                intrusive_tools: IntrusiveTools::none(),
+                storage_roots: SessionStorageRoots::default_virtual(),
+                host_fs: Arc::new(MemoryHostFs::new()),
+            })
+            .unwrap();
+        let target = PresentTargetSpec::HeadlessTarget {
+            extent: Extent2D::new(1280, 720),
+        };
+        let plan = session.begin_attach_surface(target).unwrap();
+        assert!(!session.is_surface_attached());
+
+        assert_eq!(session.detach_surface(), Vec::new());
+        assert_eq!(session.surface().detach_count(), 0);
+        assert_eq!(
+            session.commit_surface_plan(&plan),
+            Err(crate::surface::SurfaceError::StalePlan {
+                expected_revision: 0,
+                actual_revision: 1,
+            })
+        );
+        assert_eq!(
+            session.abort_surface_plan(&plan, true),
+            Err(crate::surface::SurfaceError::StalePlan {
+                expected_revision: 0,
+                actual_revision: 1,
+            })
+        );
+        assert!(!session.is_surface_attached());
+        assert_eq!(session.surface().detach_count(), 0);
+        let _ = session.lifecycle().shutdown_with_clock(
+            false,
+            || 0,
+            PhaseReport::default,
+            PhaseReport::default,
+            PhaseReport::default,
+        );
+    }
+
+    #[test]
+    fn frame_boundary_invalidates_across_surface_transitions_and_detached_presents() {
+        let mut rt = Runtime::new(
+            &CLEAN_RELEASE_BUILD,
+            Some(String::from("detached_surface=discard")),
+        );
+        let mut session = rt
+            .open_session(SessionConfig {
+                title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+                title_name: String::from("BoundarySurface"),
+                platform: Platform::Switch2,
+                title_profile: vec![],
+                has_user_profile: false,
+                intrusive_tools: IntrusiveTools::none(),
+                storage_roots: SessionStorageRoots::default_virtual(),
+                host_fs: Arc::new(MemoryHostFs::new()),
+            })
+            .unwrap();
+        assert!(session.lifecycle().begin());
+        let t1 = PresentTargetSpec::HeadlessTarget {
+            extent: Extent2D::new(1280, 720),
+        };
+        let t2 = PresentTargetSpec::HeadlessTarget {
+            extent: Extent2D::new(1920, 1080),
+        };
+        session.attach_surface(t1).unwrap();
+
+        // 1. detach_surface + DroppedDetached + re-attach all keep old FrameBoundary invalid.
+        assert_eq!(
+            session.on_guest_present(),
+            PresentDisposition::Presented(FrameId::new(1))
+        );
+        assert!(session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(1))));
+        assert_eq!(session.detach_surface().len(), 2);
+        assert!(!session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(1))));
+        assert!(matches!(
+            session.on_guest_present(),
+            PresentDisposition::DroppedDetached { .. }
+        ));
+        assert!(!session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(1))));
+        session.attach_surface(t1).unwrap();
+        assert!(!session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(1))));
+
+        // 2. Direct attach_surface (reparent) invalidates active boundary.
+        assert_eq!(
+            session.on_guest_present(),
+            PresentDisposition::Presented(FrameId::new(2))
+        );
+        assert!(session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(2))));
+        session.attach_surface(t2).unwrap();
+        assert!(!session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(2))));
+
+        // 3. Direct resize_surface invalidates active boundary.
+        assert_eq!(
+            session.on_guest_present(),
+            PresentDisposition::Presented(FrameId::new(3))
+        );
+        assert!(session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(3))));
+        session.resize_surface(Extent2D::new(800, 600)).unwrap();
+        assert!(!session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(3))));
+
+        // 4. Two-phase commit_surface_plan and abort_surface_plan each invalidate active boundary.
+        assert_eq!(
+            session.on_guest_present(),
+            PresentDisposition::Presented(FrameId::new(4))
+        );
+        let p4 = session
+            .begin_resize_surface(Extent2D::new(640, 480))
+            .unwrap();
+        assert!(session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(4))));
+        session.commit_surface_plan(&p4).unwrap();
+        assert!(!session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(4))));
+
+        assert_eq!(
+            session.on_guest_present(),
+            PresentDisposition::Presented(FrameId::new(5))
+        );
+        let p5 = session.begin_attach_surface(t1).unwrap();
+        assert!(session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(5))));
+        session.abort_surface_plan(&p5, false).unwrap();
+        assert!(!session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(5))));
+
+        let _ = session.lifecycle().shutdown_with_clock(
+            false,
+            || 0,
+            PhaseReport::default,
+            PhaseReport::default,
+            PhaseReport::default,
         );
     }
 }

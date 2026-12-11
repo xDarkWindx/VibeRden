@@ -390,14 +390,14 @@ impl SurfaceController {
 
     /// Detaches the active presentation surface, emitting `SuspendFrameGen -> DetachSurface` (§8.6.3).
     ///
-    /// Idempotent when already detached. Advances [`Self::revision`] whenever an active surface is
-    /// removed so pending plans prepared against the detached surface fail closed.
+    /// Idempotent when already detached, while always advancing [`Self::revision`] so any pending
+    /// two-phase `begin_attach` or `begin_resize` plan prepared before `detach` fails closed.
     pub fn detach(&mut self) -> Vec<SurfaceAction> {
+        self.advance_revision();
         if self.active.take().is_none() {
             return Vec::new();
         }
         self.detach_count = self.detach_count.saturating_add(1);
-        self.advance_revision();
         vec![SurfaceAction::SuspendFrameGen, SurfaceAction::DetachSurface]
     }
 }
@@ -708,5 +708,38 @@ mod tests {
             let e: &dyn std::error::Error = &err;
             assert_ne!(e.to_string(), "");
         }
+    }
+
+    #[test]
+    fn detach_while_detached_invalidates_pending_begin_attach_plan() {
+        let mut ctrl = SurfaceController::new();
+        let target = PresentTargetSpec::HeadlessTarget {
+            extent: Extent2D::new(1280, 720),
+        };
+        let plan = ctrl.begin_attach(target).unwrap();
+        assert_eq!(ctrl.active(), None);
+        assert_eq!(plan.base_revision(), 0);
+
+        // Detach while active is None returns no actions and preserves detach_count,
+        // yet still advances revision so the pending attach plan fails closed.
+        assert_eq!(ctrl.detach(), Vec::new());
+        assert_eq!(ctrl.detach_count(), 0);
+        assert_eq!(ctrl.revision(), 1);
+        assert_eq!(
+            ctrl.commit_plan(&plan),
+            Err(SurfaceError::StalePlan {
+                expected_revision: 0,
+                actual_revision: 1,
+            })
+        );
+        assert_eq!(
+            ctrl.abort_after_failure(&plan, true),
+            Err(SurfaceError::StalePlan {
+                expected_revision: 0,
+                actual_revision: 1,
+            })
+        );
+        assert_eq!(ctrl.active(), None);
+        assert_eq!(ctrl.detach_count(), 0);
     }
 }

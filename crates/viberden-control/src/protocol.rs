@@ -2208,4 +2208,94 @@ mod tests {
             reject(SessionState::Stopped)
         );
     }
+
+    #[test]
+    fn control_queue_invalidates_frame_boundary_after_detach_and_reattach() {
+        use std::sync::Arc;
+
+        use viberden_session::{
+            MemoryHostFs, PhaseReport, PresentDisposition, QuiescentPoint, SessionStorageRoots,
+        };
+        use viberden_types::FrameId;
+
+        let mut rt = Runtime::new(
+            &CLEAN_RELEASE_BUILD,
+            Some(String::from("detached_surface=discard")),
+        );
+        let mut sess = rt
+            .open_session(SessionConfig {
+                title_id: TitleId::new(9),
+                title_name: String::from("BoundaryReset"),
+                platform: Platform::Switch2,
+                title_profile: vec![],
+                has_user_profile: false,
+                intrusive_tools: IntrusiveTools::none(),
+                storage_roots: SessionStorageRoots::default_virtual(),
+                host_fs: Arc::new(MemoryHostFs::new()),
+            })
+            .unwrap();
+        let mut queue = ControlQueue::default();
+        let req = QueuedControlRequest {
+            target_session: Some(sess.id()),
+            request: ControlRequest::SetQuiescentPolicy {
+                policy: String::from("frame_gen"),
+                mode: String::from("optical_flow"),
+            },
+        };
+        let fb1 = Some(QuiescentPoint::FrameBoundary(FrameId::new(1)));
+        let reject_running = Err(ControlError::InvalidSessionState {
+            current: SessionState::Running,
+            action: "set_quiescent_policy",
+        });
+
+        assert!(sess.lifecycle().begin());
+        let target = PresentTargetSpec::HeadlessTarget {
+            extent: Extent2D::new(1280, 720),
+        };
+        sess.attach_surface(target).unwrap();
+        assert_eq!(
+            sess.on_guest_present(),
+            PresentDisposition::Presented(FrameId::new(1))
+        );
+        assert_eq!(queue.authorize_for_session_at(&req, &sess, fb1), Ok(()));
+
+        // Detach + DroppedDetached + re-attach all keep FrameBoundary(1) invalid until a new present.
+        assert_eq!(sess.detach_surface().len(), 2);
+        assert_eq!(
+            queue.authorize_for_session_at(&req, &sess, fb1),
+            reject_running
+        );
+        assert!(matches!(
+            sess.on_guest_present(),
+            PresentDisposition::DroppedDetached { .. }
+        ));
+        assert_eq!(
+            queue.authorize_for_session_at(&req, &sess, fb1),
+            reject_running
+        );
+        sess.attach_surface(target).unwrap();
+        assert_eq!(
+            queue.authorize_for_session_at(&req, &sess, fb1),
+            reject_running
+        );
+        assert_eq!(
+            sess.on_guest_present(),
+            PresentDisposition::Presented(FrameId::new(2))
+        );
+        assert_eq!(
+            queue.authorize_for_session_at(
+                &req,
+                &sess,
+                Some(QuiescentPoint::FrameBoundary(FrameId::new(2))),
+            ),
+            Ok(())
+        );
+        let _ = sess.lifecycle().shutdown_with_clock(
+            false,
+            || 0,
+            PhaseReport::default,
+            PhaseReport::default,
+            PhaseReport::default,
+        );
+    }
 }

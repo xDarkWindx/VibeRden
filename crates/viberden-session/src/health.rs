@@ -281,11 +281,14 @@ pub fn benchmark_invalidation_reasons(
             verify_stats.mismatches()
         ));
     }
+    // Read `exit_marker` (Acquire) before `total_violations` (Relaxed) so any concurrent reader
+    // observing `Stopped | Unclean` also observes violations recorded prior to the Release store.
+    let exit_marker = lifecycle.exit_marker();
     let violations = lifecycle.total_violations();
     if violations > 0 {
         reasons.push(format!("lifecycle:violations={violations}"));
     }
-    if lifecycle.exit_marker() == SessionExitMarker::Unclean {
+    if exit_marker == SessionExitMarker::Unclean {
         reasons.push(String::from("lifecycle:exit=unclean"));
     }
     if tools.trace_recording() {

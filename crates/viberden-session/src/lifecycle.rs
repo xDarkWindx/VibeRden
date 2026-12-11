@@ -4,7 +4,7 @@
 //! - States advance strictly forward: `Idle -> Running -> StoppingProducers -> StoppingGpu ->
 //!   DrainingBackend -> Stopped`. Opening a new game drops the old `Session` and builds a fresh one.
 //! - Zero mutable globals: every [`SessionLifecycle`] belongs exclusively to one `Session`.
-//! - Every discard, violation, and exit marker (`clean` / `quit_requested` / `absent`) is explicit.
+//! - Every discard, violation, and exit marker (`clean` / `quit_requested` / `unclean` / `absent`) is explicit.
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -293,7 +293,7 @@ impl ShutdownPhaseTimings {
 }
 
 const fn pack_state_and_marker(state: SessionState, marker: SessionExitMarker) -> u8 {
-    // State occupies bits 0..=2 (values 0..=4) and marker occupies bits 4..=6 (values 0..=4),
+    // State occupies bits 0..=2 (values 0..=5) and marker occupies bits 4..=5 (values 0..=3),
     // so disjoint-nibble addition is bit-identical to bitwise OR without an equivalent `^` mutant.
     ((marker as u8) << 4).wrapping_add(state as u8)
 }
@@ -857,6 +857,20 @@ mod tests {
         assert_eq!(lc.repeated_shutdowns(), 0);
         assert_eq!(lc.total_violations(), 0);
         assert_eq!(lc.total_discards(), 0);
+
+        // Unclean takes precedence over QuitRequested when remaining_armed > 0.
+        let lc_unclean = SessionLifecycle::new();
+        let unclean_timings = lc_unclean
+            .shutdown_with_clock(
+                true,
+                || 1,
+                || PhaseReport { remaining_armed: 0 },
+                || PhaseReport { remaining_armed: 1 },
+                || PhaseReport { remaining_armed: 0 },
+            )
+            .unwrap();
+        assert!(!unclean_timings.is_clean());
+        assert_eq!(lc_unclean.exit_marker(), SessionExitMarker::Unclean);
     }
 
     #[test]

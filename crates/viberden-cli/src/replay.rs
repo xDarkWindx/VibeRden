@@ -180,17 +180,15 @@ fn existing_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
 /// in-place truncation because all output files (`--record`, `summary.txt`, `hashes.txt`) are
 /// published atomically via a sibling temp file + `fs::rename`.
 pub(crate) fn paths_refer_to_same_file(a: &Path, b: &Path) -> Result<bool, String> {
-    if canonicalize_for_collision(a)? == canonicalize_for_collision(b)? {
-        return Ok(true);
-    }
+    let same_canon = canonicalize_for_collision(a)? == canonicalize_for_collision(b)?;
     #[cfg(unix)]
-    {
+    if !same_canon {
         use std::os::unix::fs::MetadataExt as _;
         if let (Some(ma), Some(mb)) = (existing_metadata(a)?, existing_metadata(b)?) {
             return Ok((ma.dev(), ma.ino()) == (mb.dev(), mb.ino()));
         }
     }
-    Ok(false)
+    Ok(same_canon)
 }
 
 /// Fail-closed collision check across all input and output paths (with or without `--record`).

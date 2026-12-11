@@ -1,4 +1,4 @@
-//! Pure fail-closed CLI argument parser for `viberden-cli` (`docs/tasks/lote-0.6e.md` §3.2).
+//! Pure fail-closed CLI argument parser for `viberden-cli`.
 
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;

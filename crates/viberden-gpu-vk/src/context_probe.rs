@@ -46,21 +46,26 @@ pub struct ValidationReport {
 pub(crate) struct ValidationSinkInner {
     pub(crate) error_count: u64,
     pub(crate) warning_count: u64,
+    pub(crate) first_error: Option<String>,
     pub(crate) messages: Vec<String>,
 }
 
 impl ValidationSinkInner {
     pub(crate) fn record(&mut self, sev: Sev, raw: &str) {
-        if sev.contains(Sev::ERROR) {
+        let is_err = sev.contains(Sev::ERROR);
+        if is_err {
             self.error_count = self.error_count.saturating_add(1);
         } else if sev.contains(Sev::WARNING) {
             self.warning_count = self.warning_count.saturating_add(1);
         } else {
             return;
         }
+        let truncated = truncate_utf8(raw, MAX_VALIDATION_MESSAGE_BYTES);
+        if is_err && self.first_error.is_none() {
+            self.first_error = Some(truncated.clone());
+        }
         if self.messages.len() < MAX_CAPTURED_VALIDATION_MESSAGES {
-            self.messages
-                .push(truncate_utf8(raw, MAX_VALIDATION_MESSAGE_BYTES));
+            self.messages.push(truncated);
         }
     }
 
@@ -70,6 +75,10 @@ impl ValidationSinkInner {
             warning_count: self.warning_count,
             messages: self.messages.clone(),
         }
+    }
+
+    pub(crate) fn snapshot_with_first_error(&self) -> (ValidationReport, Option<String>) {
+        (self.snapshot(), self.first_error.clone())
     }
 }
 
@@ -84,12 +93,14 @@ pub(crate) fn truncate_utf8(msg: &str, max_bytes: usize) -> String {
     out
 }
 
-pub(crate) fn check_validation_report(report: &ValidationReport) -> Res<()> {
+pub(crate) fn check_validation_report(
+    report: &ValidationReport,
+    first_error: Option<&str>,
+) -> Res<()> {
     if report.error_count > 0 {
-        let msg = report
-            .messages
-            .first()
-            .cloned()
+        let msg = first_error
+            .map(str::to_owned)
+            .or_else(|| report.messages.first().cloned())
             .unwrap_or_else(|| format!("{} Vulkan validation error(s)", report.error_count));
         return Err(E::ValidationError(msg));
     }
@@ -102,19 +113,23 @@ pub(crate) unsafe extern "system" fn debug_utils_callback(
     p_cb: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
     p_user: *mut c_void,
 ) -> vk::Bool32 {
-    if p_user.is_null() || p_cb.is_null() {
+    if p_user.is_null() {
         return vk::FALSE;
     }
     // SAFETY: `p_user` is `Arc::as_ptr(&validation_sink)`, which outlives `vkDestroyInstance`.
     let sink = unsafe { &*p_user.cast::<Mutex<ValidationSinkInner>>() };
-    // SAFETY: `p_cb` is non-null and valid for the duration of this Vulkan callback invocation.
-    let p_msg = unsafe { (*p_cb).p_message };
-    let msg = if p_msg.is_null() {
-        Cow::Borrowed("<null validation message>")
+    let msg = if p_cb.is_null() {
+        Cow::Borrowed("<null callback data>")
     } else {
-        // SAFETY: `p_msg` is a non-null NUL-terminated C string valid for this callback.
-        let cstr = unsafe { CStr::from_ptr(p_msg) };
-        cstr.to_string_lossy()
+        // SAFETY: `p_cb` is non-null and valid for the duration of this Vulkan callback invocation.
+        let p_msg = unsafe { (*p_cb).p_message };
+        if p_msg.is_null() {
+            Cow::Borrowed("<null validation message>")
+        } else {
+            // SAFETY: `p_msg` is a non-null NUL-terminated C string valid for this callback.
+            let cstr = unsafe { CStr::from_ptr(p_msg) };
+            cstr.to_string_lossy()
+        }
     };
     sink.lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -734,18 +749,6 @@ mod tests {
         assert!(!info.p_user_data.is_null());
 
         let cb_null_msg = vk::DebugUtilsMessengerCallbackDataEXT::default();
-        let r_null_cb =
-            // SAFETY: Direct unit test of null `p_callback_data` guard.
-            unsafe {
-                cb_fn(
-                    vk::DebugUtilsMessageSeverityFlagsEXT::ERROR,
-                    vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION,
-                    ptr::null(),
-                    info.p_user_data,
-                )
-            };
-        assert_eq!(r_null_cb, vk::FALSE);
-
         let r_null_user =
             // SAFETY: Direct unit test of null `p_user_data` guard.
             unsafe {
@@ -769,6 +772,19 @@ mod tests {
                 )
             };
         assert_eq!(r_null_msg, vk::FALSE);
+        assert_eq!(sink.lock().unwrap().first_error, None);
+
+        let r_null_cb =
+            // SAFETY: Direct unit test of null `p_callback_data` recording severity.
+            unsafe {
+                cb_fn(
+                    vk::DebugUtilsMessageSeverityFlagsEXT::ERROR,
+                    vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION,
+                    ptr::null(),
+                    info.p_user_data,
+                )
+            };
+        assert_eq!(r_null_cb, vk::FALSE);
 
         let cb_info = vk::DebugUtilsMessengerCallbackDataEXT::default().message(c"ignored info");
         let r_info =
@@ -799,39 +815,67 @@ mod tests {
             assert_eq!(rc, vk::FALSE);
         }
 
-        let report = sink.lock().unwrap().snapshot();
+        let (report, first_err) = sink.lock().unwrap().snapshot_with_first_error();
         assert_eq!(report.warning_count, 1);
         assert_eq!(
             report.error_count,
-            u64::try_from(MAX_CAPTURED_VALIDATION_MESSAGES + 5).unwrap()
+            u64::try_from(MAX_CAPTURED_VALIDATION_MESSAGES + 6).unwrap()
         );
         assert_eq!(report.messages.len(), MAX_CAPTURED_VALIDATION_MESSAGES);
         assert_eq!(report.messages[0], "<null validation message>");
-        assert_eq!(report.messages[1].len(), MAX_VALIDATION_MESSAGE_BYTES);
+        assert_eq!(report.messages[1], "<null callback data>");
+        assert_eq!(report.messages[2].len(), MAX_VALIDATION_MESSAGE_BYTES);
+        assert_eq!(first_err.as_deref(), Some("<null callback data>"));
         assert_eq!(
-            check_validation_report(&report),
-            Err(VkBackendError::ValidationError(s(
-                "<null validation message>"
-            )))
+            check_validation_report(&report, first_err.as_deref()),
+            Err(VkBackendError::ValidationError(s("<null callback data>")))
         );
     }
 
     #[test]
     fn validation_report_and_poisoned_mutex_recovery() {
         assert_eq!(
-            check_validation_report(&ValidationReport {
-                error_count: 0,
-                warning_count: 3,
-                messages: vec![s("warn")],
-            }),
+            check_validation_report(
+                &ValidationReport {
+                    error_count: 0,
+                    warning_count: 3,
+                    messages: vec![s("warn")],
+                },
+                None,
+            ),
             Ok(())
         );
         assert_eq!(
-            check_validation_report(&ValidationReport {
-                error_count: 2,
-                warning_count: 0,
-                messages: Vec::new(),
-            }),
+            check_validation_report(
+                &ValidationReport {
+                    error_count: 1,
+                    warning_count: 1,
+                    messages: vec![s("warn"), s("first_err")],
+                },
+                Some("first_err"),
+            ),
+            Err(VkBackendError::ValidationError(s("first_err")))
+        );
+        assert_eq!(
+            check_validation_report(
+                &ValidationReport {
+                    error_count: 1,
+                    warning_count: 0,
+                    messages: vec![s("fallback_msg")],
+                },
+                None,
+            ),
+            Err(VkBackendError::ValidationError(s("fallback_msg")))
+        );
+        assert_eq!(
+            check_validation_report(
+                &ValidationReport {
+                    error_count: 2,
+                    warning_count: 0,
+                    messages: Vec::new(),
+                },
+                None,
+            ),
             Err(VkBackendError::ValidationError(s(
                 "2 Vulkan validation error(s)"
             )))
@@ -855,11 +899,12 @@ mod tests {
             )
         };
         assert_eq!(rc, vk::FALSE);
-        let p_rep = poisoned
+        let (p_rep, p_first) = poisoned
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot();
+            .snapshot_with_first_error();
         assert_eq!(p_rep.error_count, 1);
         assert_eq!(p_rep.messages, vec![s("after poison")]);
+        assert_eq!(p_first.as_deref(), Some("after poison"));
     }
 }

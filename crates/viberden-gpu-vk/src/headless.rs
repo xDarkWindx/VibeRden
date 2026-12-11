@@ -36,6 +36,13 @@ type PrepOut = (vk::Image, Lay, Plan, VkBufferEntry, GpuFenceSeq);
 
 struct SubmittedPresent(u32, vk::Semaphore);
 
+#[derive(Default)]
+struct FrameCreatedHandles {
+    buffers: Vec<BufferHandle>,
+    images: Vec<ImageHandle>,
+    pipelines: Vec<PipelineHandle>,
+}
+
 /// Single rendered headless frame with deterministic RGBA8 pixels and XXH3-128 hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedFrame {
@@ -123,14 +130,44 @@ impl VkHeadlessRenderer {
         &self.recorder
     }
 
-    fn abort_pre_acquire(&mut self, stagings: Vec<VkBufferEntry>) {
+    fn rollback_created(&mut self, created: FrameCreatedHandles) {
+        let Some(ctx) = self.context.as_ref() else {
+            return;
+        };
+        if let Ok((_, dev)) = dev_handles(ctx) {
+            for id in created.pipelines {
+                if let Some(pipe) = self.pipelines.remove(&id) {
+                    // SAFETY: Frame aborted before `vkQueueSubmit`; `pipe` was never submitted and belongs to `dev`.
+                    unsafe { dev.destroy_pipeline(pipe, None) };
+                }
+            }
+        }
+        for id in created.images {
+            if let Some(img) = self.images.remove(&id) {
+                img.destroy(ctx);
+            }
+        }
+        for id in created.buffers {
+            if let Some(buf) = self.buffers.remove(&id) {
+                buf.destroy(ctx);
+            }
+        }
+    }
+
+    fn abort_pre_acquire(&mut self, stagings: Vec<VkBufferEntry>, created: FrameCreatedHandles) {
+        self.rollback_created(created);
         self.recorder.abort_recording();
         if let Some(ctx) = self.context.as_ref() {
             destroy_stagings(ctx, stagings);
         }
     }
 
-    fn abort_post_acquire(&mut self, readback: VkBufferEntry, stagings: Vec<VkBufferEntry>) {
+    fn abort_post_acquire(
+        &mut self,
+        readback: VkBufferEntry,
+        stagings: Vec<VkBufferEntry>,
+        created: FrameCreatedHandles,
+    ) {
         if let Some(ctx) = self.context.as_ref() {
             if let Ok((h, dev)) = dev_handles(ctx) {
                 // SAFETY: Single-owner queue drain before discarding acquired swapchain on error.
@@ -142,7 +179,7 @@ impl VkHeadlessRenderer {
             }
             readback.destroy(ctx);
         }
-        self.abort_pre_acquire(stagings);
+        self.abort_pre_acquire(stagings, created);
     }
 
     fn destroy_resources(&mut self) -> Result<(), E> {
@@ -211,6 +248,7 @@ impl VkHeadlessRenderer {
         action: &A<'_>,
         pending: &mut PendingLayouts,
         stagings: &mut Vec<VkBufferEntry>,
+        created: &mut FrameCreatedHandles,
     ) -> Result<(), E> {
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
@@ -227,6 +265,7 @@ impl VkHeadlessRenderer {
                 let u = BufUse::VERTEX_BUFFER.bitor(BufUse::TRANSFER_DST);
                 let buf = VkBufferEntry::create(ctx, sz, u, Mpf::DEVICE_LOCAL, true)?;
                 self.buffers.insert(id, buf);
+                created.buffers.push(id);
             }
             A::CreateImage {
                 handle: id,
@@ -239,6 +278,7 @@ impl VkHeadlessRenderer {
                 }
                 let img = VkImageEntry::create_color(ctx, w, ht, fmt)?;
                 self.images.insert(id, img);
+                created.images.push(id);
             }
             A::CreatePipeline {
                 handle: id,
@@ -249,6 +289,7 @@ impl VkHeadlessRenderer {
                 }
                 let pipe = create_quad_pipeline(ctx, self.pipeline_layout)?;
                 self.pipelines.insert(id, pipe);
+                created.pipelines.push(id);
             }
             A::UploadBuffer {
                 buffer: id,
@@ -316,6 +357,9 @@ impl VkHeadlessRenderer {
             img.image,
             pending.get(&pkt.target).copied().unwrap_or(img.layout),
         );
+        if old_lay == Lay::UNDEFINED {
+            return Err(viol("present_uninitialized_image"));
+        }
         let plan = validate_present_bounds(pkt, img.width, img.height)?;
         let rb_sz = u64::try_from(plan.readback_bytes)
             .map_err(|_| E::ReadbackError(String::from("readback_size_overflow")))?;
@@ -403,11 +447,12 @@ impl VkHeadlessRenderer {
         pkt: &PresentPacket,
         pending: &mut PendingLayouts,
         stagings: Vec<VkBufferEntry>,
+        created: FrameCreatedHandles,
     ) -> Result<RenderedFrame, E> {
         let prep = match self.prepare_present(pkt, pending) {
             Ok(p) => p,
             Err(e) => {
-                self.abort_pre_acquire(stagings);
+                self.abort_pre_acquire(stagings, created);
                 return Err(e);
             }
         };
@@ -415,7 +460,7 @@ impl VkHeadlessRenderer {
             match self.acquire_and_submit(pkt, &prep, pending) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.abort_post_acquire(prep.3, stagings);
+                    self.abort_post_acquire(prep.3, stagings, created);
                     return Err(e);
                 }
             };
@@ -490,25 +535,31 @@ impl VkHeadlessRenderer {
             self.recorder.abort_recording();
             return Err(e);
         }
-        let (mut pending, mut stagings) = (PendingLayouts::new(), Vec::new());
+        let (mut pending, mut stagings, mut created) = (
+            PendingLayouts::new(),
+            Vec::new(),
+            FrameCreatedHandles::default(),
+        );
         for pkt in packets {
             match self.recorder.record_packet(pkt) {
                 Ok(A::Present(present_pkt)) => {
-                    return self.execute_present(present_pkt, &mut pending, stagings);
+                    return self.execute_present(present_pkt, &mut pending, stagings, created);
                 }
                 Ok(ref action) => {
-                    if let Err(e) = self.apply_non_present(action, &mut pending, &mut stagings) {
-                        self.abort_pre_acquire(stagings);
+                    if let Err(e) =
+                        self.apply_non_present(action, &mut pending, &mut stagings, &mut created)
+                    {
+                        self.abort_pre_acquire(stagings, created);
                         return Err(e);
                     }
                 }
                 Err(e) => {
-                    self.abort_pre_acquire(stagings);
+                    self.abort_pre_acquire(stagings, created);
                     return Err(e);
                 }
             }
         }
-        self.abort_pre_acquire(stagings);
+        self.abort_pre_acquire(stagings, created);
         Err(viol("frame_missing_present"))
     }
 
@@ -1148,23 +1199,38 @@ mod tests {
 
         use ash::vk::{BufferUsageFlags as BufUse, MemoryPropertyFlags as Mpf};
 
+        use super::FrameCreatedHandles;
         use crate::SwapchainHookPhase;
-        use crate::resources::VkBufferEntry;
+        use crate::resources::{VkBufferEntry, VkImageEntry, create_quad_pipeline};
 
         let (mut r, img, _, _) = seed_32x32_renderer();
         assert!(r.swapchain.is_some());
         let host = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
-        let (rb, stg) = {
+        let (rb, stg, extra_buf, extra_img, extra_pipe) = {
             let ctx = r.context().unwrap();
             let rb = VkBufferEntry::create(ctx, 64, BufUse::TRANSFER_DST, host, false).unwrap();
             let stg = VkBufferEntry::create(ctx, 64, BufUse::TRANSFER_SRC, host, false).unwrap();
-            (rb, stg)
+            let eb = VkBufferEntry::create(ctx, 64, BufUse::VERTEX_BUFFER, host, false).unwrap();
+            let ei = VkImageEntry::create_color(ctx, 16, 16, PixelFormat::Rgba8Unorm).unwrap();
+            let ep = create_quad_pipeline(ctx, r.pipeline_layout).unwrap();
+            (rb, stg, eb, ei, ep)
+        };
+        r.buffers.insert(bh(7), extra_buf);
+        r.images.insert(ih(7), extra_img);
+        r.pipelines.insert(ph(7), extra_pipe);
+        let created = FrameCreatedHandles {
+            buffers: vec![bh(7)],
+            images: vec![ih(7)],
+            pipelines: vec![ph(7)],
         };
         r.recorder.begin().unwrap();
-        r.abort_post_acquire(rb, vec![stg]);
+        r.abort_post_acquire(rb, vec![stg], created);
         assert!(r.swapchain.is_none());
         assert_eq!(r.swapchain_hook().phase(), SwapchainHookPhase::Suspended);
         assert!(!r.recorder().is_recording());
+        assert!(!r.buffers.contains_key(&bh(7)));
+        assert!(!r.images.contains_key(&ih(7)));
+        assert!(!r.pipelines.contains_key(&ph(7)));
 
         let full32 = SurfaceRect {
             x: 0,
@@ -1176,6 +1242,103 @@ mod tests {
             .render_frame_packets(&[mk_present(2, img, full32, 32, 32)])
             .unwrap();
         assert_eq!(ok.fence_seq, GpuFenceSeq::new(2));
+        assert_eq!(r.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn aborted_frame_rolls_back_created_handles_and_rejects_undefined_present() {
+        use VkBackendError::RecorderStateViolation as V;
+
+        let mut r = VkHeadlessRenderer::new(val_ctx()).unwrap();
+        let (img, vb, pipe) = (ih(0), bh(0), ph(0));
+        let full32 = r32(0, 0, 32, 32);
+        let create_all = || {
+            vec![
+                RP::CreateImage {
+                    handle: img,
+                    width: 32,
+                    height: 32,
+                    format: PixelFormat::Rgba8Unorm,
+                },
+                RP::CreateBuffer {
+                    handle: vb,
+                    size_bytes: 144,
+                    usage: BufferUsage::Vertex,
+                },
+                RP::CreatePipeline {
+                    handle: pipe,
+                    kind: PipelineKind::SyntheticColoredQuad,
+                },
+            ]
+        };
+        let clear_pass = RP::BeginRenderPass {
+            target: img,
+            width: 32,
+            height: 32,
+            clear_color: Some([0.0, 0.0, 1.0, 1.0]),
+        };
+        let quad = solid_quad_bytes(-0.5, -0.5, 0.5, 0.5, [1.0, 0.0, 0.0, 1.0]);
+
+        // 1. Presenting a freshly created UNDEFINED image fails closed and rolls back handles.
+        let mut undef_frame = create_all();
+        undef_frame.push(mk_present(1, img, full32, 32, 32));
+        assert_eq!(
+            r.render_frame_packets(&undef_frame),
+            Err(V("present_uninitialized_image"))
+        );
+        assert!(r.buffers.is_empty() && r.images.is_empty() && r.pipelines.is_empty());
+
+        // 2. Pre-submit DrawQuad OOB rolls back all newly created Buffer/Image/Pipeline handles.
+        let mut bad_draw = create_all();
+        bad_draw.extend([
+            RP::UploadBuffer {
+                buffer: vb,
+                offset_bytes: 0,
+                data: quad.clone(),
+            },
+            clear_pass.clone(),
+            mk_draw(pipe, vb, 24, 6),
+            RP::EndRenderPass,
+            mk_present(1, img, full32, 32, 32),
+        ]);
+        assert_eq!(
+            r.render_frame_packets(&bad_draw),
+            Err(V("draw_vertex_buffer_oob"))
+        );
+        assert!(r.buffers.is_empty() && r.images.is_empty() && r.pipelines.is_empty());
+
+        // 3. Pre-submit Present guest_rect OOB rolls back all newly created handles.
+        let mut bad_present = create_all();
+        bad_present.extend([
+            clear_pass.clone(),
+            RP::EndRenderPass,
+            mk_present(1, img, r32(16, 0, 32, 32), 32, 32),
+        ]);
+        assert_eq!(
+            r.render_frame_packets(&bad_present),
+            Err(V("present_guest_rect_oob"))
+        );
+        assert!(r.buffers.is_empty() && r.images.is_empty() && r.pipelines.is_empty());
+
+        // 4. Resubmitting the corrected frame with the EXACT same handles succeeds on submit #1.
+        let mut fixed = create_all();
+        fixed.extend([
+            RP::UploadBuffer {
+                buffer: vb,
+                offset_bytes: 0,
+                data: quad,
+            },
+            clear_pass,
+            mk_draw(pipe, vb, 0, 6),
+            RP::EndRenderPass,
+            mk_present(1, img, full32, 32, 32),
+        ]);
+        let rendered = r.render_frame_packets(&fixed).unwrap();
+        assert_eq!(rendered.fence_seq, GpuFenceSeq::new(1));
+        assert_eq!(r.swapchain_hook().present_count(), 1);
+        assert_eq!(r.recorder().submits(), 1);
+        assert_eq!(px(&rendered.rgba_bytes, 32, 0, 0), &[0, 0, 255, 255]);
+        assert_eq!(px(&rendered.rgba_bytes, 32, 16, 16), &[255, 0, 0, 255]);
         assert_eq!(r.finish().unwrap().error_count, 0);
     }
 }

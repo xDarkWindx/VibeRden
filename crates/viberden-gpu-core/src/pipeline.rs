@@ -155,7 +155,7 @@ pub struct TemporalUpscaleInputs {
     pub camera: Option<TemporalCameraParams>,
 }
 
-/// Out-of-line presentation packet carrying `FrameId`, crop/transform, and backpressure state (§8.4, §8.6.3).
+/// Out-of-line presentation packet carrying `FrameId`, crop/transform, filter, and backpressure state (§8.4, §8.6.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PresentPacket {
     pub frame_id: FrameId,
@@ -167,6 +167,7 @@ pub struct PresentPacket {
     pub swapchain_width: u32,
     pub swapchain_height: u32,
     pub swapchain_format: PixelFormat,
+    pub filter: viberden_policy::PresentFilterMode,
     pub free_present_slots: u32,
 }
 
@@ -812,6 +813,7 @@ mod tests {
                 swapchain_width: 2560,
                 swapchain_height: 1440,
                 swapchain_format: PixelFormat::Rgba8Unorm,
+                filter: viberden_policy::PresentFilterMode::Bilinear,
                 free_present_slots: 2,
             })),
         ];

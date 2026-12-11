@@ -267,16 +267,59 @@ const TEMPORAL_UPSCALER_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
-const PRESENT_FILTER_EXACT: PolicyModeSpec = PolicyModeSpec::exact("bilinear");
+/// Typed modes declared for `PolicyId::PresentFilter` (`docs/architecture.md` §8.4, §10.1).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PresentFilterMode {
+    /// Hardware linear interpolation (`VK_FILTER_LINEAR`, default exact present filter).
+    #[default]
+    Bilinear,
+    /// Nearest-neighbor point sampling (`VK_FILTER_NEAREST`).
+    Nearest,
+    /// Lanczos resampling filter (reserved for future phases).
+    Lanczos,
+    /// AMD FSR 1.0 spatial edge-adaptive upscaler (reserved for future phases).
+    Fsr1,
+}
+
+impl PresentFilterMode {
+    /// Every declared `present_filter` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Bilinear, Self::Nearest, Self::Lanczos, Self::Fsr1];
+
+    /// Canonical lowercase mode token matching `PolicyId::PresentFilter`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bilinear => "bilinear",
+            Self::Nearest => "nearest",
+            Self::Lanczos => "lanczos",
+            Self::Fsr1 => "fsr1",
+        }
+    }
+
+    /// Parses a `present_filter` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+}
+
+impl fmt::Display for PresentFilterMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const PRESENT_FILTER_EXACT: PolicyModeSpec =
+    PolicyModeSpec::exact(PresentFilterMode::Bilinear.as_str());
 const PRESENT_FILTER_SPEC: PolicySpec = PolicySpec {
     name: "present_filter",
     modes: &[
         PRESENT_FILTER_EXACT,
-        PolicyModeSpec::alternative("nearest", false),
-        PolicyModeSpec::alternative("lanczos", false),
-        PolicyModeSpec::alternative("fsr1", false),
+        PolicyModeSpec::alternative(PresentFilterMode::Nearest.as_str(), false),
+        PolicyModeSpec::alternative(PresentFilterMode::Lanczos.as_str(), false),
+        PolicyModeSpec::alternative(PresentFilterMode::Fsr1.as_str(), false),
     ],
-    default_mode: "bilinear",
+    default_mode: PresentFilterMode::Bilinear.as_str(),
     boundary: PolicyBoundary::Quiescent,
     requirements: &[],
     affects_shader_cache: false,
@@ -707,6 +750,13 @@ impl PolicySet {
     #[must_use]
     pub fn read_trap_mode(&self) -> ReadTrapMode {
         ReadTrapMode::from_mode_name(self.mode_name(PolicyId::ReadTrap)).unwrap_or_default()
+    }
+
+    /// Returns the typed [`PresentFilterMode`] selected for `PolicyId::PresentFilter`.
+    #[must_use]
+    pub fn present_filter_mode(&self) -> PresentFilterMode {
+        PresentFilterMode::from_mode_name(self.mode_name(PolicyId::PresentFilter))
+            .unwrap_or_default()
     }
 
     /// Returns the [`PolicyOrigin`] for `id`.
@@ -1296,7 +1346,7 @@ mod tests {
 
     use super::{
         DetachedSurfaceMode, ENV_POLICY_VAR, FNV1A_OFFSET_BASIS, MemoryLayoutMode, PolicyId,
-        PolicySelection, PolicySet, ReadTrapMode, RequirementResolutionAction,
+        PolicySelection, PolicySet, PresentFilterMode, ReadTrapMode, RequirementResolutionAction,
         apply_downgrade_and_enforce, decide_requirement_action, enforce_requirements_on_specs,
         fnv1a_update, read_env_policy,
     };
@@ -1886,6 +1936,36 @@ mod tests {
             assert_eq!(problems, Vec::new());
             assert_eq!(set.read_trap_mode(), mode);
             assert_eq!(ReadTrapMode::from_policy(&set), mode);
+        }
+    }
+
+    #[test]
+    fn present_filter_mode_enum_covers_every_declared_spec_mode() {
+        let spec_modes: Vec<&str> = PolicyId::PresentFilter
+            .spec()
+            .modes
+            .iter()
+            .map(|m| m.name)
+            .collect();
+        let enum_modes: Vec<&str> = PresentFilterMode::ALL.iter().map(|m| m.as_str()).collect();
+        assert_eq!(enum_modes, spec_modes);
+        assert_eq!(PresentFilterMode::default(), PresentFilterMode::Bilinear);
+        assert_eq!(PresentFilterMode::from_mode_name("unknown"), None);
+
+        let mut policies = PolicySet::default();
+        assert_eq!(policies.present_filter_mode(), PresentFilterMode::Bilinear);
+        for &mode in PresentFilterMode::ALL {
+            assert_eq!(mode.to_string(), mode.as_str());
+            assert_eq!(PresentFilterMode::from_mode_name(mode.as_str()), Some(mode));
+            let problems = policies
+                .set_quiescent(
+                    PolicyId::PresentFilter,
+                    mode.as_str(),
+                    PolicyOrigin::TitleProfile,
+                )
+                .unwrap();
+            assert_eq!(problems, Vec::new());
+            assert_eq!(policies.present_filter_mode(), mode);
         }
     }
 

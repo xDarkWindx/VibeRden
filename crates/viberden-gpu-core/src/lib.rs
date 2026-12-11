@@ -7,6 +7,8 @@ pub mod replay;
 pub mod synthetic;
 pub mod vrtrace;
 
+pub use viberden_policy::PresentFilterMode;
+
 pub use pipeline::{
     AttachmentKind, AttachmentUse, BufferUsage, ColorSpace, DepthConvention, GpuOp, GpuOpKind,
     GpuVAddrRange, LateOperand, MAX_TARGET_DIMENSION, PassEndCounters, PassEndReason,

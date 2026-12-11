@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 viberden-memory-model = { path = "../viberden-memory-model" }
+viberden-policy = { path = "../viberden-policy" }
 viberden-types = { path = "../viberden-types" }
 xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh3"] }
 

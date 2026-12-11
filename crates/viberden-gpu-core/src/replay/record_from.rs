@@ -177,11 +177,13 @@ impl TraceRecorder {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::num::NonZeroU64;
 
+    use viberden_policy::PresentFilterMode;
     use viberden_types::{
         AddressSpaceHandle, ByteLen, ChannelHandle, FrameId, GUEST_PAGE_SIZE, GpuVAddr, GuestPAddr,
-        Platform, TitleId, WorkSeq,
+        ImageHandle, Platform, TitleId, WorkSeq,
     };
 
     use super::{RecordFromConfig, TraceRecorder};
@@ -197,27 +199,83 @@ mod tests {
         VrTraceLimits, VrTraceMetadata, VrTraceRecord, VrTraceWriter, decode_trace, encode_trace,
     };
 
-    type FrameSignature = (Vec<Option<[f32; 4]>>, Vec<Vec<u8>>, Vec<u32>);
+    type CanonicalBacking = Vec<(GuestPAddr, ByteLen)>;
+
+    #[derive(Debug, PartialEq)]
+    struct PassSignature {
+        target_backing: CanonicalBacking,
+        width: u32,
+        height: u32,
+        clear_color: Option<[f32; 4]>,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct PresentSignature {
+        target_backing: CanonicalBacking,
+        guest_rect: SurfaceRect,
+        transform: PresentTransform,
+        swapchain_width: u32,
+        swapchain_height: u32,
+        swapchain_format: PixelFormat,
+        filter: PresentFilterMode,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct FrameSignature {
+        passes: Vec<PassSignature>,
+        uploads: Vec<Vec<u8>>,
+        draws: Vec<u32>,
+        presents: Vec<PresentSignature>,
+    }
 
     fn nz(v: u64) -> NonZeroU64 {
         NonZeroU64::new(v).unwrap()
     }
 
-    /// Extracts observable rendering semantics (clears, uploads, draw counts) independent of
-    /// local handle numbers and `frame_id` numbering so trace `A[K..]` and trace `B` compare cleanly.
-    fn frame_signature(frame: &ReplayFramePackets) -> FrameSignature {
-        let mut clears = Vec::new();
+    /// Extracts observable rendering semantics (pass target identity/extent/clear, uploads, draws,
+    /// and present target identity/crop/transform/extent/format/filter) independent of local handle
+    /// numbering and `frame_id` so trace `A[K..]` and trace `B` compare cleanly (`I4`).
+    fn frame_signature(
+        frame: &ReplayFramePackets,
+        backings: &BTreeMap<ImageHandle, CanonicalBacking>,
+    ) -> FrameSignature {
+        let mut passes = Vec::new();
         let mut uploads = Vec::new();
         let mut draws = Vec::new();
+        let mut presents = Vec::new();
         for pkt in &frame.packets {
             match pkt {
-                RenderPacket::BeginRenderPass { clear_color, .. } => clears.push(*clear_color),
+                RenderPacket::BeginRenderPass {
+                    target,
+                    width,
+                    height,
+                    clear_color,
+                } => passes.push(PassSignature {
+                    target_backing: backings.get(target).unwrap().clone(),
+                    width: *width,
+                    height: *height,
+                    clear_color: *clear_color,
+                }),
                 RenderPacket::UploadBuffer { data, .. } => uploads.push(data.to_vec()),
                 RenderPacket::DrawQuad { vertex_count, .. } => draws.push(*vertex_count),
+                RenderPacket::Present(p) => presents.push(PresentSignature {
+                    target_backing: backings.get(&p.target).unwrap().clone(),
+                    guest_rect: p.guest_rect,
+                    transform: p.transform,
+                    swapchain_width: p.swapchain_width,
+                    swapchain_height: p.swapchain_height,
+                    swapchain_format: p.swapchain_format,
+                    filter: p.filter,
+                }),
                 _ => {}
             }
         }
-        (clears, uploads, draws)
+        FrameSignature {
+            passes,
+            uploads,
+            draws,
+            presents,
+        }
     }
 
     fn add_map(w: &mut VrTraceWriter, space: AddressSpaceHandle, va: u64, pa: u64) {
@@ -429,12 +487,12 @@ mod tests {
         assert_eq!(out_b.frames[0].frame_id, FrameId::new(1));
         assert_eq!(out_b.frames[1].frame_id, FrameId::new(2));
         assert_eq!(
-            frame_signature(&out_b.frames[0]),
-            frame_signature(&out_a.frames[1])
+            frame_signature(&out_b.frames[0], &out_b.image_backings),
+            frame_signature(&out_a.frames[1], &out_a.image_backings)
         );
         assert_eq!(
-            frame_signature(&out_b.frames[1]),
-            frame_signature(&out_a.frames[2])
+            frame_signature(&out_b.frames[1], &out_b.image_backings),
+            frame_signature(&out_a.frames[2], &out_a.image_backings)
         );
     }
 
@@ -457,12 +515,12 @@ mod tests {
             .unwrap();
         assert_eq!(out_b.frames.len(), 2);
         assert_eq!(
-            frame_signature(&out_b.frames[0]),
-            frame_signature(&out_a.frames[0])
+            frame_signature(&out_b.frames[0], &out_b.image_backings),
+            frame_signature(&out_a.frames[0], &out_a.image_backings)
         );
         assert_eq!(
-            frame_signature(&out_b.frames[1]),
-            frame_signature(&out_a.frames[1])
+            frame_signature(&out_b.frames[1], &out_b.image_backings),
+            frame_signature(&out_a.frames[1], &out_a.image_backings)
         );
 
         let cfg2 = RecordFromConfig {
@@ -544,8 +602,8 @@ mod tests {
             .unwrap();
         assert_eq!(out_b.frames.len(), 1);
         assert_eq!(
-            frame_signature(&out_b.frames[0]),
-            frame_signature(&out_a.frames[1])
+            frame_signature(&out_b.frames[0], &out_b.image_backings),
+            frame_signature(&out_a.frames[1], &out_a.image_backings)
         );
 
         // [D1] forward_record accepts End as no-op and fails closed on non-stream/unsupported records.
@@ -734,8 +792,149 @@ mod tests {
             .unwrap();
         assert_eq!(out_b.frames.len(), 1);
         assert_eq!(
-            frame_signature(&out_b.frames[0]),
-            frame_signature(&out_a.frames[1])
+            frame_signature(&out_b.frames[0], &out_b.image_backings),
+            frame_signature(&out_a.frames[1], &out_a.image_backings)
+        );
+    }
+
+    fn build_two_target_i4_doc(present_va: u64, crop: SurfaceRect) -> VrTraceDocument {
+        let sp0 = AddressSpaceHandle::from_raw_parts(0, 1).unwrap();
+        let ch0 = ChannelHandle::from_raw_parts(0, 1).unwrap();
+        let mut w = VrTraceWriter::new(test_meta("i4-targets"), VrTraceLimits::default()).unwrap();
+        w.push_record(VrTraceRecord::AddressSpaceCreate {
+            space: sp0,
+            kind: AddressSpaceKind::Gmmu,
+            address_bits: 40,
+        })
+        .unwrap();
+        add_map(&mut w, sp0, 0x20_0000, 0x1_0000);
+        add_map(&mut w, sp0, 0x21_0000, 0x2_0000);
+        w.push_record(VrTraceRecord::ChannelCreate {
+            channel: ch0,
+            address_space: sp0,
+        })
+        .unwrap();
+        w.end_snapshot().unwrap();
+
+        // Frame 1 (pre-cut): initializes target A (0x1_0000 -> handle 0), then B (0x2_0000 -> handle 1).
+        let mut f1 = encode_set_target_words(GpuVAddr::new(0x20_0000), 8, 8).to_vec();
+        f1.extend_from_slice(&encode_clear_color_words([0.1, 0.2, 0.3, 1.0]));
+        f1.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x21_0000), 8, 8));
+        f1.extend_from_slice(&encode_clear_color_words([0.4, 0.5, 0.6, 1.0]));
+        w.push_record(VrTraceRecord::GpuSubmit {
+            channel: ch0,
+            work_seq: WorkSeq::new(1),
+            gpfifo_entries: Vec::new(),
+            inline_words: f1,
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::Present {
+            frame_id: FrameId::new(1),
+            layers: vec![make_layer(sp0, GpuVAddr::new(0x20_0000))],
+            fences: Vec::new(),
+        })
+        .unwrap();
+
+        // Frame 2 (post-cut): clears B first, then A -> in recorded trace B handles swap (B=0, A=1).
+        let mut f2 = encode_set_target_words(GpuVAddr::new(0x21_0000), 8, 8).to_vec();
+        f2.extend_from_slice(&encode_clear_color_words([1.0, 0.0, 0.0, 1.0]));
+        f2.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x20_0000), 8, 8));
+        f2.extend_from_slice(&encode_clear_color_words([0.0, 0.0, 1.0, 1.0]));
+        w.push_record(VrTraceRecord::GpuSubmit {
+            channel: ch0,
+            work_seq: WorkSeq::new(2),
+            gpfifo_entries: Vec::new(),
+            inline_words: f2,
+        })
+        .unwrap();
+        let mut layer = make_layer(sp0, GpuVAddr::new(present_va));
+        layer.crop = crop;
+        w.push_record(VrTraceRecord::Present {
+            frame_id: FrameId::new(2),
+            layers: vec![layer],
+            fences: Vec::new(),
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::End).unwrap();
+        w.finish().unwrap()
+    }
+
+    #[test]
+    fn i4_frame_signature_tracks_canonical_target_across_pre_cut_handles_and_rejects_inversion() {
+        let crop_a = SurfaceRect {
+            x: 1,
+            y: 2,
+            width: 5,
+            height: 4,
+        };
+        let crop_b = SurfaceRect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+        };
+        let cfg = RecordFromConfig {
+            from_frame: nz(2),
+            producer_build: String::from("i4-cut"),
+        };
+
+        let doc_a = build_two_target_i4_doc(0x20_0000, crop_a);
+        let out_a = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document_from(&doc_a, &cfg)
+            .unwrap();
+        let rec_b = out_a.recorded_trace.as_ref().unwrap();
+        let out_b = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document(rec_b)
+            .unwrap();
+
+        let presented_handle = |frame: &ReplayFramePackets| {
+            frame
+                .packets
+                .iter()
+                .find_map(|p| match p {
+                    RenderPacket::Present(pkt) => Some(pkt.target),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        // Pre-cut target A has different local ImageHandle in A vs B, yet canonical signature matches.
+        assert_ne!(
+            presented_handle(&out_a.frames[1]),
+            presented_handle(&out_b.frames[0])
+        );
+        let sig_a = frame_signature(&out_a.frames[1], &out_a.image_backings);
+        let sig_b = frame_signature(&out_b.frames[0], &out_b.image_backings);
+        assert_eq!(sig_a, sig_b);
+
+        // Presenting the other rendered target (B instead of A) with identical passes must fail signature.
+        let out_inverted = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document(&build_two_target_i4_doc(0x21_0000, crop_a))
+            .unwrap();
+        assert_ne!(
+            sig_a,
+            frame_signature(&out_inverted.frames[1], &out_inverted.image_backings)
+        );
+
+        // Changing crop or present filter must also fail signature.
+        let out_diff_crop = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document(&build_two_target_i4_doc(0x20_0000, crop_b))
+            .unwrap();
+        assert_ne!(
+            sig_a,
+            frame_signature(&out_diff_crop.frames[1], &out_diff_crop.image_backings)
+        );
+        let out_nearest = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .with_present_filter(PresentFilterMode::Nearest)
+            .replay_document(rec_b)
+            .unwrap();
+        assert_ne!(
+            sig_a,
+            frame_signature(&out_nearest.frames[0], &out_nearest.image_backings)
         );
     }
 }

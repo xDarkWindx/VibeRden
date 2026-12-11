@@ -904,14 +904,14 @@ mod tests {
         PipelineHandle::from_raw_parts(i, 1).unwrap()
     }
 
-    fn mk_present(
+    fn mk_present_pkt(
         frame_id: u64,
         target: ImageHandle,
         guest_rect: SurfaceRect,
         sw_w: u32,
         sw_h: u32,
-    ) -> RP {
-        RP::Present(Box::new(PresentPacket {
+    ) -> PresentPacket {
+        PresentPacket {
             frame_id: FrameId::new(frame_id),
             target,
             has_temporal_inputs: false,
@@ -921,8 +921,21 @@ mod tests {
             swapchain_width: sw_w,
             swapchain_height: sw_h,
             swapchain_format: PixelFormat::Rgba8Unorm,
+            filter: viberden_gpu_core::PresentFilterMode::Bilinear,
             free_present_slots: 2,
-        }))
+        }
+    }
+
+    fn mk_present(
+        frame_id: u64,
+        target: ImageHandle,
+        guest_rect: SurfaceRect,
+        sw_w: u32,
+        sw_h: u32,
+    ) -> RP {
+        RP::Present(Box::new(mk_present_pkt(
+            frame_id, target, guest_rect, sw_w, sw_h,
+        )))
     }
 
     fn solid_quad_bytes(x0: f32, y0: f32, x1: f32, y1: f32, color: [f32; 4]) -> Box<[u8]> {
@@ -1330,6 +1343,7 @@ mod tests {
             swapchain_width: 32,
             swapchain_height: 32,
             swapchain_format: PixelFormat::Bgra8Unorm,
+            filter: viberden_gpu_core::PresentFilterMode::Bilinear,
             free_present_slots: 2,
         }));
         let up_quad = RP::UploadBuffer {
@@ -1777,18 +1791,7 @@ mod tests {
         use crate::swapchain::ensure_swapchain;
 
         let (mut r, img, _, _) = seed_32x32_renderer();
-        let pkt = PresentPacket {
-            frame_id: FrameId::new(2),
-            target: img,
-            has_temporal_inputs: false,
-            reset: false,
-            guest_rect: r32(0, 0, 32, 32),
-            transform: PresentTransform::Identity,
-            swapchain_width: 32,
-            swapchain_height: 32,
-            swapchain_format: PixelFormat::Rgba8Unorm,
-            free_present_slots: 2,
-        };
+        let pkt = mk_present_pkt(2, img, r32(0, 0, 32, 32), 32, 32);
         let plan = validate_present_bounds(&pkt, 32, 32).unwrap();
         let host = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let ood = || vk_err("vkQueuePresentKHR", vk::Result::ERROR_OUT_OF_DATE_KHR);
@@ -1990,6 +1993,7 @@ mod tests {
             swapchain_width: 32,
             swapchain_height: 32,
             swapchain_format: PixelFormat::Rgba8Unorm,
+            filter: viberden_gpu_core::PresentFilterMode::Bilinear,
             free_present_slots: 2,
         };
         let plan = validate_present_bounds(&pkt, 32, 32).unwrap();

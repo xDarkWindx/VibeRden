@@ -423,6 +423,7 @@ mod tests {
             swapchain_width: sw_w,
             swapchain_height: sw_h,
             swapchain_format: PixelFormat::Rgba8Unorm,
+            filter: viberden_gpu_core::PresentFilterMode::Bilinear,
             free_present_slots: 2,
         }))
     }

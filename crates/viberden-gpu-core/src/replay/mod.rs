@@ -11,6 +11,7 @@ mod record_from;
 use std::collections::{BTreeMap, BTreeSet};
 
 use viberden_memory_model::{DEFAULT_MAX_MAPPINGS, GmmuAddressSpace, MappingEpochClock};
+use viberden_policy::PresentFilterMode;
 use viberden_types::{
     AddressSpaceDomain, AddressSpaceHandle, BufferDomain, ByteLen, ChannelDomain, ChannelHandle,
     DepTicket, FrameId, GpuVAddr, GuestPAddr, Handle, ImageDomain, ImageHandle, PipelineDomain,
@@ -49,6 +50,8 @@ pub struct ReplayOutcome {
     pub frames: Vec<ReplayFramePackets>,
     pub pass_counters: PassEndCounters,
     pub recorded_trace: Option<VrTraceDocument>,
+    #[cfg(test)]
+    pub(crate) image_backings: BTreeMap<ImageHandle, Vec<(GuestPAddr, ByteLen)>>,
 }
 
 fn new_slot_map<D, T>(max_slots: u32) -> Result<SlotMap<D, T>, E> {
@@ -165,6 +168,7 @@ struct ReplayState {
 #[derive(Debug)]
 pub struct TraceReplaySession {
     limits: ReplayLimits,
+    present_filter: PresentFilterMode,
     clock: MappingEpochClock,
     ram: GuestSparseRam,
     spaces: SlotMap<AddressSpaceDomain, Option<GmmuAddressSpace>>,
@@ -181,6 +185,7 @@ impl TraceReplaySession {
         limits.validate()?;
         Ok(Self {
             limits,
+            present_filter: PresentFilterMode::default(),
             clock: MappingEpochClock::new(),
             ram: GuestSparseRam::new(limits.max_guest_ram_bytes),
             spaces: new_slot_map(limits.max_address_spaces)?,
@@ -190,6 +195,19 @@ impl TraceReplaySession {
             pipelines: HandleCache::new(limits.max_pipelines, "max_pipelines")?,
             st: ReplayState::default(),
         })
+    }
+
+    /// Configures the effective [`PresentFilterMode`] carried by emitted [`PresentPacket`] values.
+    #[must_use]
+    pub const fn with_present_filter(mut self, filter: PresentFilterMode) -> Self {
+        self.present_filter = filter;
+        self
+    }
+
+    /// Returns the effective [`PresentFilterMode`] configured on this session.
+    #[must_use]
+    pub const fn present_filter(&self) -> PresentFilterMode {
+        self.present_filter
     }
 
     /// Returns the validated [`ReplayLimits`] configured on this session.
@@ -255,10 +273,19 @@ impl TraceReplaySession {
         } else {
             None
         };
+        #[cfg(test)]
+        let image_backings = self
+            .images
+            .by_key
+            .into_iter()
+            .map(|(key, handle)| (handle, key.segments))
+            .collect();
         Ok(ReplayOutcome {
             frames: self.st.completed_frames,
             pass_counters: self.st.pass_tracker.counters(),
             recorded_trace,
+            #[cfg(test)]
+            image_backings,
         })
     }
 
@@ -764,6 +791,7 @@ impl TraceReplaySession {
             swapchain_width: layer.width,
             swapchain_height: layer.height,
             swapchain_format: layer.format,
+            filter: self.present_filter,
             free_present_slots: 1,
         }));
         if let Err(err) = self.push_packet(pkt) {
@@ -784,12 +812,13 @@ impl TraceReplaySession {
 mod tests {
     use std::collections::BTreeMap;
 
+    use viberden_policy::PresentFilterMode;
     use viberden_types::{
         AddressSpaceHandle, ByteLen, ChannelHandle, DepKind, DepTicket, DeviceAddr, FrameId,
         GUEST_PAGE_SIZE, GpuVAddr, GuestPAddr, Platform, TitleId, WorkSeq,
     };
 
-    use super::{ReplayLimits, TraceReplaySession};
+    use super::{ReplayLimits, ReplayOutcome, TraceReplaySession};
     use crate::pipeline::{MAX_TARGET_DIMENSION, PipelineError, QuadVertex, RenderPacket};
     use crate::synthetic::{
         SYNTHETIC_ENGINE_CLASS, build_synthetic_clear_quad_trace, encode_clear_color_words,
@@ -2402,5 +2431,33 @@ mod tests {
             })
             .collect();
         assert_eq!(uploads, vec![quad.as_slice(), quad.as_slice()]);
+    }
+
+    #[test]
+    fn replay_session_carries_present_filter_by_value_into_present_packet() {
+        let doc = build_synthetic_clear_quad_trace(1, 16, 16).unwrap();
+
+        let default_sess = TraceReplaySession::new(ReplayLimits::default()).unwrap();
+        assert_eq!(default_sess.present_filter(), PresentFilterMode::Bilinear);
+        let default_out = default_sess.replay_document(&doc).unwrap();
+
+        let nearest_sess = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .with_present_filter(PresentFilterMode::Nearest);
+        assert_eq!(nearest_sess.present_filter(), PresentFilterMode::Nearest);
+        let nearest_out = nearest_sess.replay_document(&doc).unwrap();
+
+        let extract_filter = |out: &ReplayOutcome| {
+            out.frames[0]
+                .packets
+                .iter()
+                .find_map(|p| match p {
+                    RenderPacket::Present(pkt) => Some(pkt.filter),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(extract_filter(&default_out), PresentFilterMode::Bilinear);
+        assert_eq!(extract_filter(&nearest_out), PresentFilterMode::Nearest);
     }
 }

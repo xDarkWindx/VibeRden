@@ -17,6 +17,9 @@ da área inicializada, `opt` confirmado diferente do aplicado e sobreposição f
 imagem). Evidências e pendências de imagem, contrato e desempenho em [`docs/tasks/fase0-review2-fixes.md`](tasks/fase0-review2-fixes.md).
 Seguir o [desenho de implementação](tasks/fase0-review2-fixes.md#desenho-para-implementação-na-dev)
 para fechar B1–B4 e Imagem antes de avaliar a promoção à `main` e a **Fase 1**.
+Os contratos de [buffers e texturas](architecture.md#74-buffers-texturas-e-views-sobre-os-mesmos-bytes)
+e [testes de cache](architecture.md#131-aceite-de-caches-e-custo-do-quadro) orientam as próximas
+implementações. A integração com caches reais continua pendente.
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |

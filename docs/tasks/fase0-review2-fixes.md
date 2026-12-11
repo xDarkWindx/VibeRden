@@ -13,6 +13,14 @@ commits separados por efeito. P1–P3 ficam para medição com traces representa
 para a Fase 1 continua sujeita à revisão dos resultados. Atualizar a partir da ponta de
 `origin/dev` por fast-forward quando possível, preservando alterações locais.
 
+**Cuidados com buffers e texturas.** Aplicar [§7.4](../architecture.md#74-buffers-texturas-e-views-sobre-os-mesmos-bytes)
+em B1/C8, B4/I3 e C1. Nesta fase testar a recusa de alias não suportado antes de alterar
+estado, inclusive entre duas VAs distintas com uma única página física comum. Em C1,
+a reutilização de upload não autoriza omitir o bind em um novo command buffer. Testar a
+mesma VA remapeada e a mesma VA com bytes alterados entre draws. A integração das views,
+residência e testes de §13.1 acompanha os consumidores reais. Manter a compilação assíncrona
+desligada até alinhar a política de `graphics` ao contrato sem descarte de §8.6.1.
+
 ### 1. B1 e C8 — decidir por extensão, concluir por ticket (§7.2–7.3)
 
 - Manter `source_work_seq` como teto da captura. Na emissão, o ledger gera fatias contendo

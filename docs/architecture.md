@@ -212,7 +212,7 @@ de políticas `Quiescent` exigem prova explícita (`QuiescentPoint::IdleOrPaused
 ### 4.1 O guest é a verdade
 Todo objeto mantido pelo emulador no host declara explicitamente um de dois papéis:
 - **`HostRole::Cache`:** cópia acelerada de bytes cuja verdade está na RAM do guest. Pode ser
-  descartado e reconstruído a qualquer momento sem perda de corretude.
+  retirado do cache e reconstruído sem perda de dados. A liberação física respeita §7.4.
 - **`HostRole::Producer`:** contém dados escritos pela GPU (render target, storage image, storage
   buffer, query result) ainda não devolvidos à RAM do guest. **Possui obrigatoriamente um caminho
   de devolução (readback).** Descartar um `Producer` sem devolver bytes só é permitido atrás de
@@ -706,6 +706,64 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
 - Aliasing (múltiplos `GpuVAddr` ou views de formatos/dimensões diferentes sobre o mesmo
   `GuestPAddr`) resolve sempre via verdade em `GuestPAddr` no modo `exact`.
 
+### 7.4 Buffers, texturas e views sobre os mesmos bytes
+
+**Contrato para os consumidores do ledger.** Na Fase 0 valem as recusas de §9. A integração
+com caches reais começa com o primeiro consumidor. O Back é o único dono das decisões.
+Buffer, texel buffer (textura sobre buffer), imagem e render target consultam a mesma
+autoridade por intervalo físico no ledger. Cada cache mantém sua representação derivada.
+
+**Antes de consumir um recurso**
+
+1. Resolver as faixas virtuais na ordem de leitura (§7.1). Conservar deslocamentos, lacunas
+   e identidade do espaço. Um índice por página só seleciona candidatos. Confirmar a
+   interseção em bytes, inclusive entre tipos diferentes e entre views com handles distintos.
+   Tratar regiões esparsas segundo a semântica conhecida do guest. Recusar a operação se
+   essa semântica faltar.
+2. Separar os bytes de origem da interpretação. Para buffers, considerar offset e tamanho.
+   Para texel buffers, incluir formato e alinhamento da view. Para imagens, considerar
+   formato, dimensões, amostras, aspecto, mip, camada, stride, layout e blocos físicos
+   tocados. Swizzle de canais e demais parâmetros da view integram a chave que os consome.
+   Recriar uma view invalida seus descritores dependentes mesmo quando os bytes coincidem.
+3. Reutilizar somente se todas as dependências lidas continuarem válidas. Conferir mapeamento,
+   cobertura inicializada, versão de conteúdo de cada faixa, produtor pendente, geração da
+   representação e visibilidade para o próximo acesso. Um máximo de épocas só serve se provar
+   a validade do conjunto inteiro. Ausência de notificação, endereço igual ou hash isolado
+   não bastam. Um acerto de conteúdo ainda pode exigir uma barreira ou novo bind.
+4. Para leitura com produtor estrangeiro, resolver o último escritor de cada intervalo.
+   Em `exact`, pousar pela regra de §7.3 e reconstruir as partes necessárias. Uma transferência
+   direta GPU → GPU só substitui esse caminho quando preservar os bytes observáveis pelo guest,
+   suas dependências e o caminho de devolução. Revalidar após espera. Views incompatíveis
+   exigem reinterpretação fiel dos bits, inclusive padding observável. Uma conversão de cores
+   usada para apresentação não serve como cópia de memória.
+5. Publicar uma escrita como produtora só nas faixas realmente definidas. Registrar a intenção
+   durante a preparação. Os comandos seguintes do lote consultam as escritas provisórias
+   em ordem, inclusive clears pendentes. Se uma leitura exigir pouso desse lote, submetê-lo
+   antes da espera. Vincular as escritas à fence no submit e reverter as provisórias em caso
+   de aborto anterior a ele. A conclusão física e a disponibilidade na RAM seguem separadas.
+   Invalidar também as representações sobrepostas do outro cache. Se a cobertura da escrita
+   for incerta, preservar o conteúdo prévio de todo o conjunto potencialmente afetado antes
+   de executar. Só uma sobrescrita integral comprovada dispensa carregar os bytes antigos.
+
+**Escritas parciais.** Um store da CPU de 4 bytes em um bloco de textura cujo restante
+pertence à GPU exige preservar o resto do bloco. Em `exact`, pousar antes do store, aplicar
+os 4 bytes e reconstruir o bloco a partir do resultado. Respeitar as unidades de compressão,
+tiling e cópia do host. Ampliar a região de transferência exige recompor também os vizinhos
+que ela cobre. Nunca arredondar a propriedade dos bytes para o tamanho da transferência.
+Se o caminho de volta perder informação, conservar o original necessário ou recusar antes
+da primeira escrita. A otimização por camada depende de prova de independência física.
+
+**Residência e descarte.** Contabilizar separadamente tamanho lógico do guest, alocações
+reais do host, staging e bytes aguardando aposentadoria. Contar alocação compartilhada
+uma vez e separar cópias escaladas e transcodificadas. Reutilizar o valor registrado na
+alocação ao liberar, inclusive se o conjunto de mips residentes mudou. Detectar débito
+duplicado e subtração inválida. Em pressão, preferir cópias reconstruíveis. Preservar
+produtores vivos até devolução segura. Remover do índice impede novas consultas, mas o
+storage, as views e os descritores já referenciados permanecem vivos até o último uso
+concluir, inclusive em comandos gravados ainda sem fence. Só então liberar ou reciclar.
+Sem candidato seguro, aguardar a condição identificada ou reportar falta de memória.
+Evidências no Vibeden em `834736d` (tamanho residente e camadas) e `7c93c0e` (remap).
+
 ---
 
 ## 8. Contrato de GPU, Shaders, Desempenho Estrutural e Apresentação
@@ -752,13 +810,22 @@ e permitindo inserir anéis SPSC depois sem reescrever os estágios:
   `Vibeden 9fca3e8f` (rajada escrita antes das palavras avulsas anteriores), `8dcbeb8d` (fim de
   laço instanciado desenhando de novo).
 - **Laço de realimentação nos dois sentidos:** draw que amostra um attachment ligado **encerra** o
-  pass se esse attachment foi escrito desde a abertura (cor e depth), e **não encerra** se só foi
-  carregado. O sentido "não encerra" é o `27d5598`; o sentido "encerra" faltava para cor e deu
+  pass se esse attachment foi escrito desde a abertura (cor e depth), e pode preservar o pass se houve
+  apenas carga e o acesso for legal no layout atual. O sentido "não encerra" é o `27d5598`; o sentido "encerra" faltava para cor e deu
   leitura não ordenada — a AMD devolveu 0 em blocos de 64×64 (`Vibeden 10145453`, Bananza).
   São três riscos, cada um com contador próprio de fim de pass: draw que amostra alvo que o pass já
   escreveu; draw que escreve alvo que um draw anterior do mesmo pass amostrou; e clear depois de
   draws, que ganha pass próprio (`Longshot/gpu/vk/vk_draw.cpp:8245-8250, 8303-8307, 8342-8344`).
-  Auto-realimentação pedida pelo guest (amostra e escreve o mesmo alvo no mesmo draw) não encerra.
+  Amostragem e escrita no mesmo draw seguem a regra de auto-realimentação abaixo.
+
+**Acessos usados pelo Back (§7.4).** Preservar no Front as faixas e a natureza do
+acesso. No Back, resolver também a interseção física e o intervalo de aspectos, mips e
+camadas que o shader pode acessar. Uma view dinâmica sem limite conhecido cobre todos
+os sub-recursos possíveis. Para cada conflito de leitura/escrita ou escrita/escrita,
+verificar ordem, visibilidade e layouts exigidos. Mesmo draw com auto-realimentação
+exige suporte Vulkan válido ou caminho equivalente. Encerrar o pass sozinho não resolve
+esse caso. Começar com granularidade de imagem inteira. Se a independência for incerta,
+sincronizar conservadoramente e contar o motivo. Recusar os aliases ainda sem suporte. Não criar listas por draw para a análise detalhada antes de medir.
 
 ### 8.2 Costuras anti-remendo (Dia 1) vs Lições de desempenho pós-trace
 
@@ -980,7 +1047,7 @@ Referência de estudo (implementação no `VibeRden` 100% *clean-room* em Rust �
 de `xFritchx/src/video_core/nx2_precompile.{h,cpp}`, que carregam termos adicionais GPLv3 §7 em
 `LICENSES/Fritchii-Additional-Terms.txt`): `xFritchx/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp:1924-2050`,
 `xFritchx/src/video_core/renderer_vulkan/vk_precompiled_kept.h` e `xFritchx/src/video_core/nx2_precompile.h`:
-- **O que funciona em 100% dos jogos (sem depender de receita externa):**
+- **Estratégia geral proposta, a medir sem receita externa.**
   1. **Isolamento de CPU e prioridade (`QuietPrebuild`):** workers de compilação em background
      nascem pelo ponto único de threads (§5.3) em **prioridade `idle`**, afinidade **fora dos
      núcleos das threads quentes da GPU/CPU** (E-cores em CPUs híbridas; fora do CCX quente), com
@@ -989,17 +1056,21 @@ de `xFritchx/src/video_core/nx2_precompile.{h,cpp}`, que carregam termos adicion
      No `xFritchx` isso ainda é experimento desligado por padrão (`EDEN_NX2_EXP5`), justificado
      pelo Ocarina a 49 FPS em vez de 60 durante os 45–80 s de compilação em background
      (`vk_pipeline_cache.cpp:1946-1951`; relato no comentário, não medido aqui).
-  2. **Ordem obrigatória: Compute primeiro, depois gráficos mais recentes (LRU).** Um draw gráfico
-     pode ser pulado enquanto compila no modo assíncrono, mas **um dispatch compute nunca pode ser
-     pulado** (ele produz dados para draws seguintes e trava o quadro por segundos se esperar em
-     runtime).
+  2. **Prioridade de pré-compilação.** Começar por compute e depois gráficos recentes.
+     Priorizar dependências já solicitadas no quadro. A ordem de emissão do guest permanece
+     intacta. Nenhum draw ou dispatch pode ser descartado por compilação pendente. Um draw
+     pode preencher um atlas de glifos uma única vez para toda a sessão (Vibeden `b3fa250`).
   3. **Cache em disco com índice compacto em RAM + leitura posicional + `PageCacheWarmer`:** o
      cache persistente guarda `(PipelineKey, ShaderEnvFacts, SPIR-V/Info comprimidos)` e mantém em
      RAM apenas o índice ordenado por chave, lendo blobs por offset sob demanda; uma thread em
      prioridade de CPU e I/O `idle` aquece o cache de páginas do OS apenas enquanto couber com folga
      na RAM física livre.
-  4. **Política `async_pipeline_compile=off|graphics`** (`exact` = `off`): em `graphics`, draws
-     gráficos cujo pipeline ainda compila em background são pulados com contador (nunca compute).
+  4. **Política `async_pipeline_compile`.** Manter `off` na Fase 0. A descrição atual
+     de `graphics` no registro prevê descarte e deve ser revista antes de habilitar esse modo.
+     O contrato futuro permite preparar pipelines em paralelo. No ponto de uso, empregar uma
+     variante equivalente validada ou aguardar a chave específica sem reter travas necessárias
+     ao compilador. Falha definitiva produz erro identificado. Medir esperas com cache frio
+     e quente e verificar a persistência de todas as variantes (§8.2.1).
   5. **Pré-tradução estática + `VK_EXT_graphics_pipeline_library` (GPL, pós-trace):** em qualquer
      jogo, o `viberden-shader` pode extrair e traduzir os shaders do título para SPIR-V em
      background (`idle`) e, com GPL disponível no driver, pré-compilar os estágios de shader antes
@@ -1134,6 +1205,16 @@ formato v1.
 - **Privacidade e testes:** traces de jogos comerciais ficam fora do repositório; traces sintéticos
   e casos mínimos de regressão vivem nos testes e rodam headless em lavapipe na nuvem.
 
+### 9.1 Comparação visual e primeira divergência
+
+Usar o mesmo recorte e estado inicial para comparar `exact` e o caminho rápido. Comparar
+saída pré-WSI, extensão, sequência de frames e conteúdo persistente lido nos frames seguintes.
+O round-trip prova repetibilidade. Para verificar o resultado, usar pixels esperados calculados
+de forma independente ou uma referência externa identificada. Guardar movimento de câmera e
+transições junto das cenas estáticas. Declarar regiões, tolerâncias e motivos antes da comparação.
+No primeiro desvio, localizar o primeiro pass divergente e seguir as entradas até o escritor
+responsável (§10). Capturas intrusivas rodam em execução diagnóstica separada.
+
 ---
 
 ## 10. Tabela Única de Políticas, Perfis por Título e Observabilidade
@@ -1230,6 +1311,21 @@ Inspirada em `Vibeden/src/common/policy.h`, com validação automática em teste
   - Ferramentas intrusivas (`verify`, `trace_record`, `frame_dump`, Validation Layers) e modos que
     sintetizam quadros (`frame_gen != off`) declaram interferência no log e marcam
     `benchmark_valid = false` no snapshot.
+
+### 10.3 Histórico seletivo e comparação de sessões
+
+A partir do primeiro consumidor real, correlacionar por sessão, quadro, canal, `WorkSeq` e
+ordinal da operação dentro do submit. Para um recurso selecionado, registrar intervalos,
+gerações, origem dos bytes, decisão de cache e motivo, transição de layout, barreira e fence
+quando existirem. Associar aliases pelo intervalo físico resolvido à época. Usar buffers
+circulares limitados por thread, sinalizar eventos perdidos e reconstruir o histórico fora
+do quadro. Desligado, dispensar alocações, formatação e leitura adicional da GPU.
+
+Na comparação de partidas, conferir primeiro build, versão do título, mods, layout de memória,
+políticas efetivas, dispositivo, driver e estado inicial dos caches. Comparar depois os marcos
+de loader, CPU, serviços, canal GPU, primeiro submit, primeiro present e entrada em gameplay.
+Um present não certifica imagem correta. Relacionar a primeira diferença aos relatórios de
+§14. Uma chamada próxima de uma falha é candidata até confirmação por teste ou reprodução.
 
 ---
 
@@ -1331,6 +1427,34 @@ regra de conduta de agente pertence a `AGENTS.md`. *Grau: os hashes foram confer
 | "Passou" que pulou | Pulo não é verde (`Longshot/docs/dev/standards.md:90`): caso pulado falha o comando único, e o replay em lavapipe prova que rodou — dispositivo, validação ligada e contagem > 0 (`Longshot/tests/run_vulkan_fixtures.py:1-5`). |
 | Logs dentro do git (branch de 408 MiB) e regra de retenção que apagava a sessão em curso | Logs ficam fora do repositório, com retenção definida desde o primeiro dia. |
 | Tabelas mantidas à mão envelhecem (índice de código tocado 73 vezes, tabela de sites de estatística vermelha) | Tabela é gerada do código ou não existe — vale também para as citações de commit deste documento nos repositórios conectados (`VibeRden`, `Vibeden`, `xLichx`, `xFritchx`): um check confirma que cada hash resolve (excluindo explicitamente builds locais sujos marcados como tal, ex. `da30d06`, e terceiros externos não montados). |
+
+### 13.1 Aceite de caches e custo do quadro
+
+Em `verify`, comparar a decisão otimizada com a derivação completa sobre a mesma entrada
+antes do efeito. Conferir resultado observável e dependências, permitindo planos equivalentes
+com quantidades distintas de cópias. Executar o efeito uma vez. Na primeira divergência,
+preservar a evidência, invalidar o benchmark e usar a referência se ainda for seguro.
+
+Casos mínimos no componente real, conforme cada consumidor entrar em uso:
+
+- Buffer → textura e imagem → buffer com overlap parcial, aliases virtuais e duas views
+  de formatos distintos. Comparar bytes e pixels com um modelo independente em RAM.
+- Escrita CPU no meio de um bloco produzido pela GPU, com sentinelas nos dois lados.
+  Repetir com remapeamento durante espera e upload de uma única camada.
+- Handles distintos sobre bytes comuns e camadas disjuntas da mesma imagem. Verificar tanto
+  o conflito detectado quanto a ausência de cópia desnecessária no caminho granular.
+- Evicção com produtor vivo, descritor em uso, cancelamento antes do submit e reciclagem
+  após fence. Conferir saldo de memória ao fim da sessão e rejeição da geração antiga.
+- Atlas gravado uma vez com pipeline atrasado e lido vários quadros depois. Conferir a
+  primeira utilização e a reutilização após aquecimento, inclusive sob pressão de VRAM.
+
+Para avaliar desempenho, separar compilação fria e execução aquecida. Correlacionar esperas
+com o trabalho que as satisfez até o present. Medir o caminho crítico sem somar tempos
+sobrepostos entre threads nem subtrair relógios de CPU e GPU sem calibração. Sem evidência
+suficiente, declarar o trecho desconhecido. Registrar por cena bytes reenviados, lidos de
+volta e aposentados, pico residente, misses por motivo, custo por draw, p95/p99 e 1% low.
+Uma queda local de barreiras ou misses só justifica promoção com ganho acima do ruído e
+imagem validada nas duas famílias de GPU.
 
 ---
 

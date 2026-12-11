@@ -1078,6 +1078,36 @@ pub(crate) fn binary_filename_for_target(base_name: &str, target: &str) -> Strin
     }
 }
 
+/// Resolves `raw` relative to `base` when `raw` is not already absolute.
+pub(crate) fn resolve_path_against(
+    base: &std::path::Path,
+    raw: &std::path::Path,
+) -> std::path::PathBuf {
+    if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        base.join(raw)
+    }
+}
+
+/// Returns an isolated `--target-dir` for `cargo test -p xtask` so testing `xtask` inside
+/// `cargo xtask check` never overwrites or unlinks the currently executing `xtask` binary.
+pub(crate) fn self_test_target_dir(
+    pkg: &str,
+    workspace_root: &std::path::Path,
+    caller_cwd: &std::path::Path,
+    cargo_target_dir_env: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    if pkg != "xtask" {
+        return None;
+    }
+    let base = cargo_target_dir_env.filter(|s| !s.is_empty()).map_or_else(
+        || workspace_root.join("target"),
+        |raw| resolve_path_against(caller_cwd, std::path::Path::new(raw)),
+    );
+    Some(base.join("xtask-self-test"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2161,5 +2191,42 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                 "expected rejection for `{bad_hdr}`"
             );
         }
+    }
+
+    #[test]
+    fn resolve_path_against_and_self_test_target_dir_isolate_xtask_builds() {
+        use std::path::{Path, PathBuf};
+
+        let root = Path::new("/ws/repo");
+        let cwd = Path::new("/caller/sub");
+        assert_eq!(
+            super::resolve_path_against(cwd, Path::new("./dist")),
+            PathBuf::from("/caller/sub/dist")
+        );
+        assert_eq!(
+            super::resolve_path_against(cwd, Path::new("/abs/out")),
+            PathBuf::from("/abs/out")
+        );
+
+        assert_eq!(
+            super::self_test_target_dir("viberden-cli", root, cwd, None),
+            None
+        );
+        assert_eq!(
+            super::self_test_target_dir("xtask", root, cwd, None),
+            Some(PathBuf::from("/ws/repo/target/xtask-self-test"))
+        );
+        assert_eq!(
+            super::self_test_target_dir("xtask", root, cwd, Some("")),
+            Some(PathBuf::from("/ws/repo/target/xtask-self-test"))
+        );
+        assert_eq!(
+            super::self_test_target_dir("xtask", root, cwd, Some("custom-target")),
+            Some(PathBuf::from("/caller/sub/custom-target/xtask-self-test"))
+        );
+        assert_eq!(
+            super::self_test_target_dir("xtask", root, cwd, Some("/ext/target")),
+            Some(PathBuf::from("/ext/target/xtask-self-test"))
+        );
     }
 }

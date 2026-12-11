@@ -23,7 +23,8 @@ use rules::{
     find_untracked_rust_or_workspace_files, format_replay_stage_failure, format_test_stage_failure,
     has_tracked_or_workspace_changes, parse_args, parse_cargo_test_counts, parse_crate_manifest,
     parse_replay_stage_output, parse_workspace_members, select_mutants_diff_args,
-    select_windows_non_pure_cross_check_crates, usage, validate_required_workspace_crates,
+    select_windows_non_pure_cross_check_crates, self_test_target_dir, usage,
+    validate_required_workspace_crates,
 };
 
 const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
@@ -241,14 +242,30 @@ fn run_tests_with_count_guard(
     cargo: &str,
     members: &[WorkspaceMember],
 ) -> Result<TestSummary, String> {
+    let cwd = env::current_dir()
+        .map_err(|e| format!("failed to resolve current working directory: {e}"))?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "xtask preserves CARGO_TARGET_DIR isolation when spawning self-tests"
+    )]
+    let cargo_target_dir = env::var("CARGO_TARGET_DIR").ok();
     let mut total = TestSummary::default();
     for member in members {
         let pkg = member.manifest.name.as_str();
-        let (ok, stdout, stderr) = run_capture(
-            cargo,
-            &["test", "--locked", "--color=never", "-p", pkg],
-            root,
-        )?;
+        let isolated = self_test_target_dir(pkg, root, &cwd, cargo_target_dir.as_deref());
+        let isolated_str = isolated
+            .as_deref()
+            .map(|p| {
+                p.to_str()
+                    .ok_or_else(|| format!("non-UTF-8 self-test target dir `{}`", p.display()))
+            })
+            .transpose()?;
+        let mut args = vec!["test", "--locked", "--color=never", "-p", pkg];
+        if let Some(dir) = isolated_str {
+            args.push("--target-dir");
+            args.push(dir);
+        }
+        let (ok, stdout, stderr) = run_capture(cargo, &args, root)?;
         if !stdout.is_empty() {
             out_line(stdout.trim_end());
         }

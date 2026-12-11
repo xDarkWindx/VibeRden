@@ -23,8 +23,8 @@ use viberden_build_info::{
 use crate::rules::{
     BuildCliOptions, EXTERNAL_WRAPPER_ENV_VARS, binary_filename_for_target,
     check_external_wrapper_env, encode_observed_rustc_argv, format_wrapper_receipt_line,
-    is_target_binary_rustc_invocation, parse_rustc_host_triple, validate_direct_rustc_program,
-    validate_wrapper_receipt,
+    is_target_binary_rustc_invocation, parse_rustc_host_triple, resolve_path_against,
+    validate_direct_rustc_program, validate_wrapper_receipt,
 };
 
 const CLI_PKG_NAME: &str = "viberden-cli";
@@ -405,10 +405,12 @@ pub(crate) fn build_controlled_cli(
 ) -> Result<PathBuf, String> {
     ensure_no_external_wrapper_env()?;
 
-    let root = opts
-        .workspace_root
-        .as_deref()
-        .map_or_else(|| default_root.to_path_buf(), PathBuf::from);
+    let cwd = env::current_dir()
+        .map_err(|e| format!("failed to resolve current working directory: {e}"))?;
+    let root = opts.workspace_root.as_deref().map_or_else(
+        || default_root.to_path_buf(),
+        |raw| resolve_path_against(&cwd, Path::new(raw)),
+    );
     let rustc_bin = read_env_opt("RUSTC").unwrap_or_else(|| String::from("rustc"));
     validate_direct_rustc_program(&rustc_bin)?;
     let rustc_version = capture_stdout(&rustc_bin, &["--version"], None, None)?;
@@ -418,10 +420,10 @@ pub(crate) fn build_controlled_cli(
     let profile = if opts.release { "release" } else { "debug" };
     let (git_sha, git_dirty) = collect_git_state(&root)?;
 
-    let ctrl_target_dir = opts
-        .target_dir
-        .as_deref()
-        .map_or_else(|| root.join("target").join("controlled"), PathBuf::from);
+    let ctrl_target_dir = opts.target_dir.as_deref().map_or_else(
+        || root.join("target").join("controlled"),
+        |raw| resolve_path_against(&cwd, Path::new(raw)),
+    );
     let nonce = next_unique_nonce();
     let out_dir = opts.out_dir.as_deref().map_or_else(
         || {
@@ -429,7 +431,7 @@ pub(crate) fn build_controlled_cli(
                 .join("controlled-out")
                 .join(format!("cli-{profile}-{nonce}"))
         },
-        PathBuf::from,
+        |raw| resolve_path_against(&cwd, Path::new(raw)),
     );
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("failed to create output dir {}: {e}", out_dir.display()))?;
@@ -446,6 +448,12 @@ pub(crate) fn build_controlled_cli(
     let _receipt_guard = ReceiptFileGuard(receipt_path.clone());
     let wrapper_exe = env::current_exe()
         .map_err(|e| format!("failed to resolve current xtask executable: {e}"))?;
+    if !wrapper_exe.is_file() {
+        return Err(format!(
+            "current xtask executable `{}` is missing or was replaced on disk",
+            wrapper_exe.display()
+        ));
+    }
     let cfg = WrapperConfig {
         receipt_path: receipt_path.to_string_lossy().into_owned(),
         nonce: nonce.clone(),

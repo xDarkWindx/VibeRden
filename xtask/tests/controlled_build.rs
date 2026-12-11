@@ -325,6 +325,44 @@ fn verify_debug_dirty_and_refusals(ws: &Path, out_root: &Path) -> Res<()> {
         "controlled debug header: {h_dbg}"
     );
 
+    // 10b. Relative `--out-dir` and `--target-dir` resolve against caller cwd (not workspace_root).
+    let caller_cwd = out_root.join("nested_caller");
+    fs::create_dir_all(&caller_cwd).map_err(|e| format!("create caller cwd: {e}"))?;
+    let mut rel_cmd = Command::new(xtask_bin());
+    rel_cmd
+        .current_dir(&caller_cwd)
+        .args(["build-cli", "--workspace-root"])
+        .arg(ws)
+        .args([
+            "--out-dir",
+            "./rel_dbg",
+            "--target-dir",
+            "../../ws/target/controlled",
+        ]);
+    for key in [
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    ] {
+        rel_cmd.env_remove(key);
+    }
+    let rel_stdout = run_ok(&mut rel_cmd)?;
+    let rel_bin = PathBuf::from(
+        rel_stdout
+            .trim()
+            .strip_prefix("binary=")
+            .ok_or_else(|| format!("expected `binary=<path>`, got `{rel_stdout}`"))?,
+    );
+    assert_eq!(rel_bin, caller_cwd.join("rel_dbg").join(cli_exe_name()));
+    assert!(!ws.join("rel_dbg").exists());
+    let h_rel = read_cli_header(&rel_bin)?;
+    assert!(
+        h_rel.contains("profile=debug opt=0 debug_assertions=true")
+            && h_rel.ends_with(" binary_confirmed=true benchmark_clean=false"),
+        "controlled relative-path header: {h_rel}"
+    );
+
     // 11. Reusing a non-fresh output directory or running under an external wrapper fails closed.
     let reuse = Command::new(xtask_bin())
         .args(["build-cli", "--workspace-root"])

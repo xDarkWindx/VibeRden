@@ -4,8 +4,6 @@
 //! All handles (`ash::vk::*`) remain `pub(crate)`; every `unsafe` block holds at most one
 //! operation with an explicit `// SAFETY:` invariant.
 
-#![cfg_attr(not(test), expect(dead_code, reason = "consumed by 0.6d3 headless.rs"))]
-
 use ash::vk;
 use viberden_gpu_core::PixelFormat;
 

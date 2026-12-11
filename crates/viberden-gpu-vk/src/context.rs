@@ -413,6 +413,11 @@ impl VkHeadlessContext {
     pub(crate) fn handles(&self) -> Res<&VkContextHandles> {
         self.handles.as_ref().ok_or_else(destroyed_err)
     }
+
+    #[cfg(test)]
+    pub(crate) fn validation_sink_handle(&self) -> Arc<Mutex<ValidationSinkInner>> {
+        Arc::clone(&self.validation_sink)
+    }
 }
 
 impl fmt::Debug for VkHeadlessContext {

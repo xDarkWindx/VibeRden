@@ -70,6 +70,9 @@ pub(crate) fn parent_dir_to_create(path: &Path) -> Option<&Path> {
 }
 
 pub(crate) fn canonicalize_for_collision(path: &Path) -> Result<PathBuf, String> {
+    if path.exists() {
+        return fs::canonicalize(path).map_err(|e| err_ctx("canonicalize", e));
+    }
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -641,6 +644,21 @@ mod tests {
             check_record_path_collisions(&tmp.0.join("B.vrtrace"), Some(&in_file), &out_dir)
                 .is_ok()
         );
+        #[cfg(unix)]
+        {
+            let real_dir = tmp.0.join("real");
+            let real_sub = real_dir.join("sub");
+            fs::create_dir_all(&real_sub).unwrap();
+            let real_target = real_dir.join("target.vrtrace");
+            fs::write(&real_target, b"z").unwrap();
+            let link_sub = tmp.0.join("link_sub");
+            std::os::unix::fs::symlink(&real_sub, &link_sub).unwrap();
+            let via_symlink_parent = link_sub.join("../target.vrtrace");
+            assert!(
+                check_record_path_collisions(&via_symlink_parent, Some(&real_target), &out_dir)
+                    .is_err()
+            );
+        }
         assert!(!out_dir.exists());
     }
 }

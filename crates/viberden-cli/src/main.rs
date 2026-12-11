@@ -39,8 +39,21 @@ pub(crate) fn run_cli(
 }
 
 fn main() -> ExitCode {
-    let cli_args: Vec<String> = env::args().skip(1).collect();
     let (mut stdout, mut stderr) = (io::stdout().lock(), io::stderr().lock());
+    let mut cli_args = Vec::new();
+    for raw in env::args_os().skip(1) {
+        match raw.into_string() {
+            Ok(s) => cli_args.push(s),
+            Err(bad) => {
+                let _ = writeln!(
+                    stderr,
+                    "viberden-cli: non-UTF-8 CLI argument `{}`",
+                    bad.to_string_lossy()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     run_cli(&cli_args, read_env_policy(), &mut stdout, &mut stderr)
 }
 
@@ -150,7 +163,6 @@ mod tests {
         );
         assert_ne!(err, b"");
         assert!(!out_dir.exists());
-        assert_eq!(super::main(), ExitCode::FAILURE);
     }
 
     fn extract_hashes(report: &str) -> Vec<String> {

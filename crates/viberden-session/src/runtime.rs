@@ -160,6 +160,17 @@ impl ThreadRole {
     }
 }
 
+/// Explicit proof that a [`Session`] is at a quiescent point safe for `PolicyBoundary::Quiescent`
+/// mutations (`docs/architecture.md` §10.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuiescentPoint {
+    /// Session is `Idle` (before `begin()`) or currently paused (`Session::is_paused()`).
+    IdleOrPaused,
+    /// Session owner is executing at the frame boundary immediately after presenting `frame_id`
+    /// (must be non-zero and match `Session::last_frame_id()` while `Running`).
+    FrameBoundary(FrameId),
+}
+
 /// Outcome of submitting one guest present to [`Session::on_guest_present`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PresentDisposition {
@@ -655,19 +666,45 @@ impl Session {
             )
     }
 
-    /// Updates a `Quiescent` policy on this session while lifecycle is `Idle` or `Running`.
+    /// Returns the monotonic [`FrameId`] of the last presented frame (`FrameId::ZERO` before any present).
+    #[must_use]
+    pub const fn last_frame_id(&self) -> FrameId {
+        self.last_frame_id
+    }
+
+    /// Returns `true` iff this session satisfies the given [`QuiescentPoint`] proof.
+    #[must_use]
+    pub fn is_at_quiescent_point(&self, point: QuiescentPoint) -> bool {
+        let state = self.lifecycle.state();
+        match point {
+            QuiescentPoint::IdleOrPaused => {
+                state == SessionState::Idle || (state == SessionState::Running && self.is_paused())
+            }
+            QuiescentPoint::FrameBoundary(frame_id) => {
+                state == SessionState::Running
+                    && frame_id != FrameId::ZERO
+                    && frame_id == self.last_frame_id
+            }
+        }
+    }
+
+    /// Updates a `Quiescent` policy on this session only when the caller holds a valid
+    /// [`QuiescentPoint`] (`Idle`, paused, or matching frame boundary; `docs/architecture.md` §10.1).
     pub fn set_quiescent_policy(
         &mut self,
         id: PolicyId,
         mode_name: &str,
         origin: PolicyOrigin,
+        point: QuiescentPoint,
     ) -> Result<Vec<PolicyProblem>, PolicyProblem> {
         let state = self.lifecycle.state();
-        if state.is_stopping_or_stopped() {
+        if !self.is_at_quiescent_point(point) {
             return Err(PolicyProblem {
                 severity: ProblemSeverity::Error,
                 policy: String::from(id.spec().name),
-                message: format!("cannot change policy while session state is {state}"),
+                message: format!(
+                    "cannot change quiescent policy while session state is {state} (requires Idle, pause, or matching frame boundary)"
+                ),
             });
         }
         self.policies.set_quiescent(id, mode_name, origin)
@@ -830,7 +867,9 @@ mod tests {
     use viberden_policy::{PolicyId, PolicyOrigin};
     use viberden_types::{FrameId, Platform, PublishSeq, TitleId};
 
-    use super::{PresentDisposition, Runtime, SessionConfig, ThreadPriorityClass, ThreadRole};
+    use super::{
+        PresentDisposition, QuiescentPoint, Runtime, SessionConfig, ThreadPriorityClass, ThreadRole,
+    };
     use crate::health::{FrameLedger, FrameTelemetryInput, IntrusiveTools};
     use crate::lifecycle::{PhaseReport, SessionDiscard, SessionExitMarker, SessionState};
     use crate::source::{HostFsError, MemoryHostFs, SessionStorageRoots, StorageRootKind};
@@ -1118,7 +1157,12 @@ mod tests {
         assert!(session.is_detached_paused());
         assert_eq!(
             session
-                .set_quiescent_policy(PolicyId::DetachedSurface, "discard", PolicyOrigin::EnvOrCli)
+                .set_quiescent_policy(
+                    PolicyId::DetachedSurface,
+                    "discard",
+                    PolicyOrigin::EnvOrCli,
+                    QuiescentPoint::IdleOrPaused,
+                )
                 .unwrap(),
             Vec::new()
         );
@@ -1635,7 +1679,12 @@ mod tests {
             Err(crate::surface::SurfaceError::SessionNotActive)
         );
         let err = session
-            .set_quiescent_policy(PolicyId::DetachedSurface, "discard", PolicyOrigin::EnvOrCli)
+            .set_quiescent_policy(
+                PolicyId::DetachedSurface,
+                "discard",
+                PolicyOrigin::EnvOrCli,
+                QuiescentPoint::IdleOrPaused,
+            )
             .unwrap_err();
         assert_eq!(err.severity, viberden_policy::ProblemSeverity::Error);
         assert!(err.message.contains("Stopped"));
@@ -1783,6 +1832,112 @@ mod tests {
                 .benchmark_invalidation_reasons
                 .iter()
                 .any(|r| r == "lifecycle:exit=unclean")
+        );
+    }
+
+    #[test]
+    fn quiescent_policy_requires_idle_pause_or_matching_frame_boundary() {
+        let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let host_fs = Arc::new(MemoryHostFs::new());
+        let mut session = rt
+            .open_session(SessionConfig {
+                title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+                title_name: String::from("QuiescentSession"),
+                platform: Platform::Switch2,
+                title_profile: vec![],
+                has_user_profile: false,
+                intrusive_tools: IntrusiveTools::none(),
+                storage_roots: SessionStorageRoots::default_virtual(),
+                host_fs: Arc::clone(&host_fs) as Arc<dyn crate::source::HostFs>,
+            })
+            .unwrap();
+
+        // Idle permits IdleOrPaused, rejects FrameBoundary(ZERO).
+        assert_eq!(session.last_frame_id(), FrameId::ZERO);
+        assert!(session.is_at_quiescent_point(QuiescentPoint::IdleOrPaused));
+        assert!(!session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::ZERO)));
+        assert_eq!(
+            session
+                .set_quiescent_policy(
+                    PolicyId::FrameGen,
+                    "optical_flow",
+                    PolicyOrigin::EnvOrCli,
+                    QuiescentPoint::IdleOrPaused,
+                )
+                .unwrap(),
+            Vec::new()
+        );
+
+        // Running unpaused rejects IdleOrPaused and FrameBoundary(ZERO).
+        assert!(session.lifecycle().begin());
+        assert!(session.is_at_quiescent_point(QuiescentPoint::IdleOrPaused));
+        session
+            .attach_surface(PresentTargetSpec::HeadlessTarget {
+                extent: Extent2D::new(1280, 720),
+            })
+            .unwrap();
+        assert!(!session.is_at_quiescent_point(QuiescentPoint::IdleOrPaused));
+        let err_run = session
+            .set_quiescent_policy(
+                PolicyId::FrameGen,
+                "off",
+                PolicyOrigin::EnvOrCli,
+                QuiescentPoint::IdleOrPaused,
+            )
+            .unwrap_err();
+        assert!(err_run.message.contains("Running"));
+        assert!(
+            session
+                .set_quiescent_policy(
+                    PolicyId::FrameGen,
+                    "off",
+                    PolicyOrigin::EnvOrCli,
+                    QuiescentPoint::FrameBoundary(FrameId::ZERO),
+                )
+                .is_err()
+        );
+
+        // Matching FrameBoundary accepts while unpaused; mismatched rejects.
+        assert_eq!(
+            session.on_guest_present(),
+            PresentDisposition::Presented(FrameId::new(1))
+        );
+        assert_eq!(session.last_frame_id(), FrameId::new(1));
+        assert!(!session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(2))));
+        assert!(session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(1))));
+        assert_eq!(
+            session
+                .set_quiescent_policy(
+                    PolicyId::FrameGen,
+                    "off",
+                    PolicyOrigin::EnvOrCli,
+                    QuiescentPoint::FrameBoundary(FrameId::new(1)),
+                )
+                .unwrap(),
+            Vec::new()
+        );
+
+        // User pause permits IdleOrPaused; after shutdown both witnesses reject even while paused.
+        session.pause_by_user();
+        assert!(session.is_at_quiescent_point(QuiescentPoint::IdleOrPaused));
+        let _ = session.lifecycle().shutdown_with_clock(
+            false,
+            || 0,
+            PhaseReport::default,
+            PhaseReport::default,
+            PhaseReport::default,
+        );
+        assert!(!session.is_at_quiescent_point(QuiescentPoint::IdleOrPaused));
+        assert!(!session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(1))));
+        assert!(
+            session
+                .set_quiescent_policy(
+                    PolicyId::FrameGen,
+                    "optical_flow",
+                    PolicyOrigin::EnvOrCli,
+                    QuiescentPoint::FrameBoundary(FrameId::new(1)),
+                )
+                .is_err()
         );
     }
 }

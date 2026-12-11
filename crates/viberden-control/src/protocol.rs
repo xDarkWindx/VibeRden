@@ -12,7 +12,8 @@ use std::fmt;
 
 use viberden_policy::PolicyProblem;
 use viberden_session::{
-    GuestHealth, Session, SessionExitMarker, SessionId, SessionState, TelemetrySnapshot,
+    GuestHealth, QuiescentPoint, Session, SessionExitMarker, SessionId, SessionState,
+    TelemetrySnapshot,
 };
 use viberden_types::{ByteLen, GpuVAddr, GuestVAddr, Platform, TitleId};
 
@@ -196,7 +197,6 @@ const fn active_command_action(request: &ControlRequest) -> Option<&'static str>
         ControlRequest::SendInput(_) => Some("send_input"),
         ControlRequest::AttachSurface(_) => Some("attach_surface"),
         ControlRequest::ResizeSurface(_) => Some("resize_surface"),
-        ControlRequest::SetQuiescentPolicy { .. } => Some("set_quiescent_policy"),
         ControlRequest::Screenshot => Some("screenshot"),
         ControlRequest::DumpShader(_) => Some("dump_shader"),
         ControlRequest::CaptureRdc => Some("capture_rdc"),
@@ -209,6 +209,7 @@ const fn active_command_action(request: &ControlRequest) -> Option<&'static str>
         | ControlRequest::Stop { .. }
         | ControlRequest::Reset
         | ControlRequest::DetachSurface
+        | ControlRequest::SetQuiescentPolicy { .. }
         | ControlRequest::Status
         | ControlRequest::TelemetrySnapshot
         | ControlRequest::EffectivePolicies
@@ -695,11 +696,24 @@ impl ControlQueue {
 
     /// Re-validates a queued [`QueuedControlRequest`] against the active session ID and lifecycle state (§11.1).
     ///
-    /// Prevents `[LoadTitle(B), Pause|SetQuiescentPolicy|ReadMem(A)]` races and post-stop command execution.
+    /// Prevents `[LoadTitle(B), Pause|SetQuiescentPolicy|ReadMem(A)]` races, post-stop execution,
+    /// and `SetQuiescentPolicy` while `Running` without being paused. Callers executing at a
+    /// confirmed frame boundary should use [`Self::authorize_for_session_at`].
     pub fn authorize_for_session(
         &mut self,
         queued: &QueuedControlRequest,
         session: &Session,
+    ) -> Result<(), ControlError> {
+        self.authorize_for_session_at(queued, session, Some(QuiescentPoint::IdleOrPaused))
+    }
+
+    /// Re-validates a queued [`QueuedControlRequest`] at an explicit [`QuiescentPoint`] witness
+    /// (e.g. `IdleOrPaused` or `FrameBoundary(frame_id)`).
+    pub fn authorize_for_session_at(
+        &mut self,
+        queued: &QueuedControlRequest,
+        session: &Session,
+        quiescent_point: Option<QuiescentPoint>,
     ) -> Result<(), ControlError> {
         if let Some(target) = queued.target_session
             && target != session.id()
@@ -759,6 +773,16 @@ impl ControlQueue {
                     return Err(ControlError::InvalidSessionState {
                         current: state,
                         action: "start",
+                    });
+                }
+                Ok(())
+            }
+            ControlRequest::SetQuiescentPolicy { .. } => {
+                if !quiescent_point.is_some_and(|p| session.is_at_quiescent_point(p)) {
+                    self.rejected_count = self.rejected_count.saturating_add(1);
+                    return Err(ControlError::InvalidSessionState {
+                        current: state,
+                        action: "set_quiescent_policy",
                     });
                 }
                 Ok(())
@@ -1343,13 +1367,16 @@ mod tests {
         assert_eq!(status.verify_mismatches, 0);
 
         // Mutating a quiescent policy after publishing `snap` must not make `snap`-projected status incoherent.
+        session.pause_by_user();
         session
             .set_quiescent_policy(
                 viberden_policy::PolicyId::FrameGen,
                 "optical_flow",
                 viberden_policy::PolicyOrigin::EnvOrCli,
+                viberden_session::QuiescentPoint::IdleOrPaused,
             )
             .unwrap();
+        session.resume_by_user();
         let coherent_status = ControlStatus::from_session(&session, &snap).unwrap();
         assert_eq!(coherent_status.non_default_policies, "present_filter=fsr1");
         assert!(coherent_status.benchmark_valid);
@@ -2093,5 +2120,91 @@ mod tests {
         assert!(req.estimated_payload_bytes_capped(22) > 22);
         assert!(req.estimated_payload_bytes_capped(26) > 26);
         assert_eq!(req.estimated_payload_bytes_capped(30), 30);
+    }
+
+    #[test]
+    fn control_queue_enforces_quiescent_point_for_set_quiescent_policy() {
+        use viberden_session::{PhaseReport, PresentDisposition, QuiescentPoint};
+        use viberden_types::FrameId;
+
+        let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let mut sess = open_test_session(&mut rt, 1, "Quiescent");
+        let mut queue = ControlQueue::default();
+        let req = QueuedControlRequest {
+            target_session: Some(sess.id()),
+            request: ControlRequest::SetQuiescentPolicy {
+                policy: String::from("frame_gen"),
+                mode: String::from("optical_flow"),
+            },
+        };
+        let reject = |current| {
+            Err(ControlError::InvalidSessionState {
+                current,
+                action: "set_quiescent_policy",
+            })
+        };
+
+        // Idle accepts IdleOrPaused via authorize_for_session, rejects missing witness (None).
+        assert_eq!(queue.authorize_for_session(&req, &sess), Ok(()));
+        assert_eq!(queue.rejected_count(), 0);
+        assert_eq!(
+            queue.authorize_for_session_at(&req, &sess, None),
+            reject(SessionState::Idle)
+        );
+        assert_eq!(queue.rejected_count(), 1);
+
+        // Running + detached-paused accepts IdleOrPaused; once surface attaches (unpaused), rejects.
+        assert!(sess.lifecycle().begin());
+        assert_eq!(queue.authorize_for_session(&req, &sess), Ok(()));
+        sess.attach_surface(PresentTargetSpec::HeadlessTarget {
+            extent: Extent2D::new(1280, 720),
+        })
+        .unwrap();
+        assert_eq!(
+            queue.authorize_for_session(&req, &sess),
+            reject(SessionState::Running)
+        );
+        assert_eq!(queue.rejected_count(), 2);
+        let fb = |n| Some(QuiescentPoint::FrameBoundary(FrameId::new(n)));
+        assert_eq!(
+            queue.authorize_for_session_at(&req, &sess, fb(0)),
+            reject(SessionState::Running)
+        );
+        assert_eq!(queue.rejected_count(), 3);
+
+        // Matching frame boundary accepts while Running unpaused; stale frame boundary rejects.
+        assert_eq!(
+            sess.on_guest_present(),
+            PresentDisposition::Presented(FrameId::new(1))
+        );
+        assert_eq!(queue.authorize_for_session_at(&req, &sess, fb(1)), Ok(()));
+        assert_eq!(
+            sess.on_guest_present(),
+            PresentDisposition::Presented(FrameId::new(2))
+        );
+        assert_eq!(
+            queue.authorize_for_session_at(&req, &sess, fb(1)),
+            reject(SessionState::Running)
+        );
+        assert_eq!(queue.authorize_for_session_at(&req, &sess, fb(2)), Ok(()));
+
+        // User pause accepts IdleOrPaused; after Stopped both IdleOrPaused and FrameBoundary reject.
+        sess.pause_by_user();
+        assert_eq!(queue.authorize_for_session(&req, &sess), Ok(()));
+        let _ = sess.lifecycle().shutdown_with_clock(
+            false,
+            || 0,
+            PhaseReport::default,
+            PhaseReport::default,
+            PhaseReport::default,
+        );
+        assert_eq!(
+            queue.authorize_for_session(&req, &sess),
+            reject(SessionState::Stopped)
+        );
+        assert_eq!(
+            queue.authorize_for_session_at(&req, &sess, fb(2)),
+            reject(SessionState::Stopped)
+        );
     }
 }

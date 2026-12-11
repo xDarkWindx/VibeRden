@@ -514,7 +514,9 @@ impl Session {
         if self.lifecycle.state().is_stopping_or_stopped() {
             return Err(SurfaceError::SessionNotActive);
         }
-        self.surface.begin_attach(target)
+        let mut plan = self.surface.begin_attach(target)?;
+        plan.bind_session(self.id);
+        Ok(plan)
     }
 
     /// Prepares a surface resize plan without updating [`Session::surface`] yet.
@@ -522,21 +524,40 @@ impl Session {
         if self.lifecycle.state().is_stopping_or_stopped() {
             return Err(SurfaceError::SessionNotActive);
         }
-        self.surface.begin_resize(new_extent)
+        let mut plan = self.surface.begin_resize(new_extent)?;
+        plan.bind_session(self.id);
+        Ok(plan)
     }
 
-    /// Commits a previously prepared [`SurfacePlan`] while the session is still active.
+    /// Commits a previously prepared [`SurfacePlan`] while the session is still active, rejecting
+    /// plans from a different session or an obsolete surface revision.
     pub fn commit_surface_plan(&mut self, plan: &SurfacePlan) -> Result<(), SurfaceError> {
         if self.lifecycle.state().is_stopping_or_stopped() {
             return Err(SurfaceError::SessionNotActive);
         }
-        self.surface.commit_plan(plan);
-        Ok(())
+        if plan.session_id() != Some(self.id) {
+            return Err(SurfaceError::StalePlan {
+                expected_revision: plan.base_revision(),
+                actual_revision: self.surface.revision(),
+            });
+        }
+        self.surface.commit_plan(plan)
     }
 
-    /// Reconciles surface controller state after a prepared transition fails in the backend.
-    pub fn abort_surface_plan(&mut self, detached_old_surface: bool) {
-        self.surface.abort_after_failure(detached_old_surface);
+    /// Reconciles surface controller state after a prepared transition fails in the backend,
+    /// rejecting plans from a different session or an obsolete surface revision.
+    pub fn abort_surface_plan(
+        &mut self,
+        plan: &SurfacePlan,
+        detached_old_surface: bool,
+    ) -> Result<(), SurfaceError> {
+        if plan.session_id() != Some(self.id) {
+            return Err(SurfaceError::StalePlan {
+                expected_revision: plan.base_revision(),
+                actual_revision: self.surface.revision(),
+            });
+        }
+        self.surface.abort_after_failure(plan, detached_old_surface)
     }
 
     /// Attaches or reparents the session's presentation surface, returning ordered backend actions.
@@ -1561,10 +1582,15 @@ mod tests {
                 extent: Extent2D::new(1920, 1080),
             })
             .unwrap();
-        session.abort_surface_plan(false);
+        assert_eq!(session.abort_surface_plan(&reparent, false), Ok(()));
         assert!(session.is_surface_attached());
         assert_eq!(session.surface().reparent_count(), 0);
-        session.abort_surface_plan(true);
+        let reparent2 = session
+            .begin_attach_surface(PresentTargetSpec::HeadlessTarget {
+                extent: Extent2D::new(1920, 1080),
+            })
+            .unwrap();
+        assert_eq!(session.abort_surface_plan(&reparent2, true), Ok(()));
         assert!(!session.is_surface_attached());
         assert_eq!(session.surface().detach_count(), 1);
         assert_eq!(session.attach_surface(target).unwrap().len(), 1);
@@ -1617,5 +1643,79 @@ mod tests {
             vec![SurfaceAction::SuspendFrameGen, SurfaceAction::DetachSurface]
         );
         assert!(!session.is_surface_attached());
+    }
+
+    #[test]
+    fn session_rejects_stale_and_foreign_surface_plans() {
+        let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let host_fs = Arc::new(MemoryHostFs::new());
+        let open_cfg = |name: &str| SessionConfig {
+            title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+            title_name: String::from(name),
+            platform: Platform::Switch2,
+            title_profile: vec![],
+            has_user_profile: false,
+            intrusive_tools: IntrusiveTools::none(),
+            storage_roots: SessionStorageRoots::default_virtual(),
+            host_fs: Arc::clone(&host_fs) as Arc<dyn crate::source::HostFs>,
+        };
+        let mut session_a = rt.open_session(open_cfg("StaleA")).unwrap();
+        let target = PresentTargetSpec::HeadlessTarget {
+            extent: Extent2D::new(1280, 720),
+        };
+        assert_eq!(session_a.attach_surface(target).unwrap().len(), 1);
+
+        // Audit scenario: prepare resize, detach surface, then attempt to commit stale resize plan.
+        let pending_resize = session_a
+            .begin_resize_surface(Extent2D::new(1920, 1080))
+            .unwrap();
+        assert_eq!(session_a.detach_surface().len(), 2);
+        assert!(!session_a.is_surface_attached());
+        assert!(matches!(
+            session_a.commit_surface_plan(&pending_resize),
+            Err(crate::surface::SurfaceError::StalePlan { .. })
+        ));
+        assert!(!session_a.is_surface_attached());
+        assert!(matches!(
+            session_a.abort_surface_plan(&pending_resize, true),
+            Err(crate::surface::SurfaceError::StalePlan { .. })
+        ));
+
+        // Cross-session plan (session_b) and unbound SurfaceController plan are rejected.
+        let raw_plan = crate::surface::SurfaceController::new()
+            .begin_attach(target)
+            .unwrap();
+        assert!(matches!(
+            session_a.commit_surface_plan(&raw_plan),
+            Err(crate::surface::SurfaceError::StalePlan { .. })
+        ));
+        assert!(matches!(
+            session_a.abort_surface_plan(&raw_plan, true),
+            Err(crate::surface::SurfaceError::StalePlan { .. })
+        ));
+        let session_b = rt.open_session(open_cfg("StaleB")).unwrap();
+        let plan_b = session_b.begin_attach_surface(target).unwrap();
+        assert!(matches!(
+            session_a.commit_surface_plan(&plan_b),
+            Err(crate::surface::SurfaceError::StalePlan { .. })
+        ));
+        assert!(matches!(
+            session_a.abort_surface_plan(&plan_b, true),
+            Err(crate::surface::SurfaceError::StalePlan { .. })
+        ));
+        let _ = session_a.lifecycle().shutdown_with_clock(
+            false,
+            || 0,
+            PhaseReport::default,
+            PhaseReport::default,
+            PhaseReport::default,
+        );
+        let _ = session_b.lifecycle().shutdown_with_clock(
+            false,
+            || 0,
+            PhaseReport::default,
+            PhaseReport::default,
+            PhaseReport::default,
+        );
     }
 }

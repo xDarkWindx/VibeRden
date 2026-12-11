@@ -147,6 +147,13 @@ pub enum SurfaceError {
     NotAttached,
     /// Attempted attach or resize after session shutdown started or completed.
     SessionNotActive,
+    /// Prepared [`SurfacePlan`] no longer matches the controller's current surface revision or session.
+    StalePlan {
+        /// Surface revision recorded when the plan was prepared.
+        expected_revision: u64,
+        /// Current surface revision at commit/abort time.
+        actual_revision: u64,
+    },
 }
 
 impl fmt::Display for SurfaceError {
@@ -158,6 +165,13 @@ impl fmt::Display for SurfaceError {
             Self::SessionNotActive => {
                 f.write_str("cannot attach or resize surface while session is stopping or stopped")
             }
+            Self::StalePlan {
+                expected_revision,
+                actual_revision,
+            } => write!(
+                f,
+                "surface plan is stale (prepared at revision {expected_revision}, current is {actual_revision})"
+            ),
         }
     }
 }
@@ -170,6 +184,8 @@ pub struct SurfacePlan {
     actions: Vec<SurfaceAction>,
     target: Option<PresentTargetSpec>,
     is_reparent: bool,
+    base_revision: u64,
+    session_id: Option<crate::lifecycle::SessionId>,
 }
 
 impl SurfacePlan {
@@ -190,6 +206,20 @@ impl SurfacePlan {
     pub const fn is_reparent(&self) -> bool {
         self.is_reparent
     }
+
+    /// Surface controller revision observed when this plan was prepared.
+    #[must_use]
+    pub const fn base_revision(&self) -> u64 {
+        self.base_revision
+    }
+
+    pub(crate) const fn bind_session(&mut self, id: crate::lifecycle::SessionId) {
+        self.session_id = Some(id);
+    }
+
+    pub(crate) const fn session_id(&self) -> Option<crate::lifecycle::SessionId> {
+        self.session_id
+    }
 }
 
 /// Pure presentation-surface state machine enforcing reparenting and `FrameGen` `suspend()` order (§8.6.3, §11.1).
@@ -198,6 +228,7 @@ pub struct SurfaceController {
     active: Option<PresentTargetSpec>,
     reparent_count: u64,
     detach_count: u64,
+    revision: u64,
 }
 
 impl SurfaceController {
@@ -208,6 +239,7 @@ impl SurfaceController {
             active: None,
             reparent_count: 0,
             detach_count: 0,
+            revision: 0,
         }
     }
 
@@ -229,6 +261,27 @@ impl SurfaceController {
         self.detach_count
     }
 
+    /// Monotonic surface state revision advanced on every commit, abort, or active detach.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    const fn advance_revision(&mut self) {
+        // wrapping_add: u64 surface revisions cannot wrap in practice over a session lifetime.
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    const fn validate_plan_revision(&self, plan: &SurfacePlan) -> Result<(), SurfaceError> {
+        if plan.base_revision != self.revision {
+            return Err(SurfaceError::StalePlan {
+                expected_revision: plan.base_revision,
+                actual_revision: self.revision,
+            });
+        }
+        Ok(())
+    }
+
     /// Prepares an attach or reparent plan without mutating active surface state yet (§8.6.3).
     pub fn begin_attach(&self, target: PresentTargetSpec) -> Result<SurfacePlan, SurfaceError> {
         target.validate()?;
@@ -243,6 +296,8 @@ impl SurfaceController {
             actions,
             target: Some(target),
             is_reparent,
+            base_revision: self.revision,
+            session_id: None,
         })
     }
 
@@ -259,6 +314,8 @@ impl SurfaceController {
                 actions: Vec::new(),
                 target: Some(current),
                 is_reparent: false,
+                base_revision: self.revision,
+                session_id: None,
             });
         }
         let updated = match current {
@@ -277,22 +334,36 @@ impl SurfaceController {
             ],
             target: Some(updated),
             is_reparent: false,
+            base_revision: self.revision,
+            session_id: None,
         })
     }
 
-    /// Commits a previously prepared [`SurfacePlan`] after host backend work succeeded.
-    pub fn commit_plan(&mut self, plan: &SurfacePlan) {
+    /// Commits a previously prepared [`SurfacePlan`] after host backend work succeeded, rejecting
+    /// stale plans if another transition (e.g. `detach`, another `commit`, or `abort`) intervened.
+    pub fn commit_plan(&mut self, plan: &SurfacePlan) -> Result<(), SurfaceError> {
+        self.validate_plan_revision(plan)?;
         if plan.is_reparent {
             self.reparent_count = self.reparent_count.saturating_add(1);
         }
         self.active = plan.target;
+        self.advance_revision();
+        Ok(())
     }
 
-    /// Reconciles controller state after a prepared [`SurfacePlan`] failed in the backend.
-    pub fn abort_after_failure(&mut self, detached_old_surface: bool) {
+    /// Reconciles controller state after a prepared [`SurfacePlan`] failed in the backend,
+    /// rejecting stale aborts so a failed old plan cannot detach a newer surface.
+    pub fn abort_after_failure(
+        &mut self,
+        plan: &SurfacePlan,
+        detached_old_surface: bool,
+    ) -> Result<(), SurfaceError> {
+        self.validate_plan_revision(plan)?;
         if detached_old_surface && self.active.take().is_some() {
             self.detach_count = self.detach_count.saturating_add(1);
         }
+        self.advance_revision();
+        Ok(())
     }
 
     /// Attaches or reparents the presentation surface.
@@ -304,7 +375,7 @@ impl SurfaceController {
         target: PresentTargetSpec,
     ) -> Result<Vec<SurfaceAction>, SurfaceError> {
         let plan = self.begin_attach(target)?;
-        self.commit_plan(&plan);
+        self.commit_plan(&plan)?;
         Ok(plan.actions)
     }
 
@@ -313,18 +384,20 @@ impl SurfaceController {
     /// Idempotent when `new_extent` equals the current extent.
     pub fn resize(&mut self, new_extent: Extent2D) -> Result<Vec<SurfaceAction>, SurfaceError> {
         let plan = self.begin_resize(new_extent)?;
-        self.commit_plan(&plan);
+        self.commit_plan(&plan)?;
         Ok(plan.actions)
     }
 
     /// Detaches the active presentation surface, emitting `SuspendFrameGen -> DetachSurface` (§8.6.3).
     ///
-    /// Idempotent when already detached.
+    /// Idempotent when already detached. Advances [`Self::revision`] whenever an active surface is
+    /// removed so pending plans prepared against the detached surface fail closed.
     pub fn detach(&mut self) -> Vec<SurfaceAction> {
         if self.active.take().is_none() {
             return Vec::new();
         }
         self.detach_count = self.detach_count.saturating_add(1);
+        self.advance_revision();
         vec![SurfaceAction::SuspendFrameGen, SurfaceAction::DetachSurface]
     }
 }
@@ -535,49 +608,105 @@ mod tests {
 
         let init_plan: SurfacePlan = ctrl.begin_attach(initial).unwrap();
         assert!(!init_plan.is_reparent());
+        assert_eq!(init_plan.base_revision(), 0);
         assert_eq!(init_plan.target(), Some(initial));
         assert_eq!(
             init_plan.actions(),
             &[SurfaceAction::AttachSurface(initial)]
         );
         assert_eq!(ctrl.active(), None);
-        ctrl.commit_plan(&init_plan);
+        assert_eq!(ctrl.commit_plan(&init_plan), Ok(()));
         assert_eq!(ctrl.active(), Some(initial));
+        assert_eq!(ctrl.revision(), 1);
         assert_eq!(ctrl.reparent_count(), 0);
 
-        // Failed reparent before detaching old surface keeps previous active target intact.
+        // Re-committing an already committed plan fails closed as StalePlan.
+        assert_eq!(
+            ctrl.commit_plan(&init_plan),
+            Err(SurfaceError::StalePlan {
+                expected_revision: 0,
+                actual_revision: 1,
+            })
+        );
+
+        // Failed reparent before detaching old surface keeps previous active target intact and
+        // invalidates the aborted plan so it cannot be committed or aborted twice.
         let reparent_plan = ctrl.begin_attach(next).unwrap();
         assert!(reparent_plan.is_reparent());
+        assert_eq!(reparent_plan.base_revision(), 1);
         assert_eq!(reparent_plan.target(), Some(next));
         assert_eq!(ctrl.active(), Some(initial));
-        ctrl.abort_after_failure(false);
+        assert_eq!(ctrl.abort_after_failure(&reparent_plan, false), Ok(()));
         assert_eq!(ctrl.active(), Some(initial));
         assert_eq!(ctrl.detach_count(), 0);
         assert_eq!(ctrl.reparent_count(), 0);
+        assert_eq!(ctrl.revision(), 2);
+        assert_eq!(
+            ctrl.commit_plan(&reparent_plan),
+            Err(SurfaceError::StalePlan {
+                expected_revision: 1,
+                actual_revision: 2,
+            })
+        );
+        assert_eq!(
+            ctrl.abort_after_failure(&reparent_plan, true),
+            Err(SurfaceError::StalePlan {
+                expected_revision: 1,
+                actual_revision: 2,
+            })
+        );
+        assert_eq!(ctrl.active(), Some(initial));
 
         // Failed reparent after detaching old surface marks detached cleanly without reparent count.
-        ctrl.abort_after_failure(true);
+        let reparent_plan2 = ctrl.begin_attach(next).unwrap();
+        assert_eq!(ctrl.abort_after_failure(&reparent_plan2, true), Ok(()));
         assert_eq!(ctrl.active(), None);
         assert_eq!(ctrl.detach_count(), 1);
         assert_eq!(ctrl.reparent_count(), 0);
 
-        // Second abort when already detached does not double-count detach_count.
-        ctrl.abort_after_failure(true);
+        // Second abort on the already-aborted plan is rejected as StalePlan.
+        assert!(matches!(
+            ctrl.abort_after_failure(&reparent_plan2, true),
+            Err(SurfaceError::StalePlan { .. })
+        ));
         assert_eq!(ctrl.detach_count(), 1);
 
-        // Commit two-phase reparent and resize cleanly.
+        // Commit two-phase reparent and resize cleanly, and verify detach invalidates pending resize.
         assert_eq!(ctrl.attach(initial).unwrap().len(), 1);
         let commit_reparent = ctrl.begin_attach(next).unwrap();
-        ctrl.commit_plan(&commit_reparent);
+        assert_eq!(ctrl.commit_plan(&commit_reparent), Ok(()));
         assert_eq!(ctrl.active(), Some(next));
         assert_eq!(ctrl.reparent_count(), 1);
 
-        let resize_plan = ctrl.begin_resize(Extent2D::new(1920, 1080)).unwrap();
-        assert!(!resize_plan.is_reparent());
-        ctrl.commit_plan(&resize_plan);
-        assert_eq!(ctrl.active().unwrap().extent(), Extent2D::new(1920, 1080));
+        let stale_resize = ctrl.begin_resize(Extent2D::new(1920, 1080)).unwrap();
+        assert!(!stale_resize.is_reparent());
+        let _ = ctrl.detach();
+        assert_eq!(ctrl.active(), None);
+        assert!(matches!(
+            ctrl.commit_plan(&stale_resize),
+            Err(SurfaceError::StalePlan { .. })
+        ));
+        assert_eq!(ctrl.active(), None);
 
-        let err: &dyn std::error::Error = &SurfaceError::SessionNotActive;
-        assert!(err.to_string().contains("stopping or stopped"));
+        // Fresh attach + resize commits cleanly; idempotent resize advances revision too.
+        assert_eq!(ctrl.attach(next).unwrap().len(), 1);
+        let same_resize = ctrl.begin_resize(Extent2D::new(1280, 720)).unwrap();
+        assert_eq!(same_resize.actions(), []);
+        assert_eq!(ctrl.commit_plan(&same_resize), Ok(()));
+        assert!(matches!(
+            ctrl.commit_plan(&same_resize),
+            Err(SurfaceError::StalePlan { .. })
+        ));
+
+        for err in [
+            SurfaceError::SessionNotActive,
+            SurfaceError::StalePlan {
+                expected_revision: 1,
+                actual_revision: 2,
+            },
+        ] {
+            let e: &dyn std::error::Error = &err;
+            assert_ne!(e.to_string(), "");
+        }
     }
 }

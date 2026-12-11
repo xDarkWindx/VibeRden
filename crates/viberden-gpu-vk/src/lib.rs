@@ -10,6 +10,7 @@ pub mod recorder;
 pub(crate) mod resources;
 pub mod seams;
 pub mod shaders;
+pub(crate) mod swapchain;
 
 use std::{error::Error, fmt};
 

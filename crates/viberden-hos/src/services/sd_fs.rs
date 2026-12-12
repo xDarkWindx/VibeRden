@@ -1,0 +1,1129 @@
+//! Pure Layer 1 virtual SD card filesystem contract ([`VirtualSdFs`]), canonical path validator
+//! ([`NormalizedSdPath`]), and deterministic in-memory implementation ([`MemorySdFs`]).
+//!
+//! Zero OS/I/O dependencies (`#![forbid(unsafe_code)]`); `HostSdFs` in `viberden-cli` shares
+//! [`NormalizedSdPath`] so guest path validation and traversal containment live in one place.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use crate::result::ResultCode;
+
+/// Horizon OS CMIF path buffer length (`0x301` bytes = `0x300` UTF-8 bytes + NUL terminator).
+pub const FS_MAX_PATH: usize = 0x301;
+/// Maximum useful path byte length excluding the NUL terminator (`0x300` bytes).
+pub const FS_MAX_PATH_LEN: usize = FS_MAX_PATH - 1;
+/// Default finite cap on simultaneously open SD files.
+pub const DEFAULT_MAX_OPEN_FILES: usize = 256;
+/// Default finite cap on simultaneously open SD directory iterators.
+pub const DEFAULT_MAX_OPEN_DIRS: usize = 128;
+/// Default capacity of [`MemorySdFs`] (`64 MiB`).
+pub const DEFAULT_MEMORY_SD_CAPACITY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Canonical, validated `/`-rooted SD card path shared by [`MemorySdFs`] and `HostSdFs`.
+///
+/// Guarantees:
+/// - Always starts with `'/'` (`"/"` or `"/a/b/c"` with no trailing `'/'` and no `"//"`).
+/// - Valid UTF-8, `<= 0x300` bytes, zero NUL/control/Unicode line-separator characters.
+/// - No `'.'`, `'..'`, `'\\'`, Win32 forbidden characters (`: < > " | ? *`), trailing `'.'` or
+///   space on any segment, or Win32 reserved device stems (`CON`/`PRN`/`AUX`/`NUL`/`COM*`/`LPT*`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NormalizedSdPath(String);
+
+impl NormalizedSdPath {
+    /// Returns the canonical SD card root path `"/"`.
+    #[must_use]
+    pub fn root() -> Self {
+        Self(String::from("/"))
+    }
+
+    /// Parses and validates a NUL-terminated Horizon OS path buffer (up to [`FS_MAX_PATH`] bytes).
+    pub fn parse(raw: &[u8]) -> Result<Self, ResultCode> {
+        let Some(nul_pos) = raw.iter().position(|&b| b == 0) else {
+            return Err(ResultCode::FS_TOO_LONG_PATH);
+        };
+        if nul_pos > FS_MAX_PATH_LEN {
+            return Err(ResultCode::FS_TOO_LONG_PATH);
+        }
+        let useful = raw.get(..nul_pos).ok_or(ResultCode::FS_TOO_LONG_PATH)?;
+        let text = std::str::from_utf8(useful).map_err(|_| ResultCode::FS_INVALID_CHARACTER)?;
+        Self::parse_str_inner(text)
+    }
+
+    /// Parses and validates a Rust `&str` SD path using the exact same rules as [`Self::parse`].
+    pub fn parse_str(text: &str) -> Result<Self, ResultCode> {
+        if text.len() > FS_MAX_PATH_LEN {
+            return Err(ResultCode::FS_TOO_LONG_PATH);
+        }
+        if text.as_bytes().contains(&0) {
+            return Err(ResultCode::FS_INVALID_CHARACTER);
+        }
+        Self::parse_str_inner(text)
+    }
+
+    fn parse_str_inner(text: &str) -> Result<Self, ResultCode> {
+        if text.chars().any(is_forbidden_sd_char) {
+            return Err(ResultCode::FS_INVALID_CHARACTER);
+        }
+        if !text.starts_with('/') {
+            return Err(ResultCode::FS_INVALID_PATH_FORMAT);
+        }
+        if text == "/" {
+            return Ok(Self::root());
+        }
+
+        let rest = text.get(1..).ok_or(ResultCode::FS_INVALID_PATH_FORMAT)?;
+        let mut canonical = String::with_capacity(text.len());
+        for seg in rest.split('/') {
+            if seg.is_empty() {
+                return Err(ResultCode::FS_INVALID_PATH_FORMAT);
+            }
+            if seg == "." || seg == ".." || seg.ends_with('.') || seg.ends_with(' ') {
+                return Err(ResultCode::FS_INVALID_PATH);
+            }
+            if is_win32_reserved_device_stem(seg) {
+                return Err(ResultCode::FS_INVALID_PATH);
+            }
+            canonical.push('/');
+            canonical.push_str(seg);
+        }
+        Ok(Self(canonical))
+    }
+
+    /// Returns the canonical path string (`"/"` or `"/a/b/c"`).
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns `true` when this path is the SD root `"/"`.
+    #[must_use]
+    pub fn is_root(&self) -> bool {
+        self.0 == "/"
+    }
+
+    /// Iterates over validated path segments (`[]` for `"/"`, `["a", "b"]` for `"/a/b"`).
+    pub fn segments(&self) -> impl Iterator<Item = &str> {
+        let trimmed = self.0.strip_prefix('/').unwrap_or("");
+        trimmed.split('/').filter(|s| !s.is_empty())
+    }
+
+    /// Returns the parent directory path, or `None` for `"/"`.
+    #[must_use]
+    pub fn parent(&self) -> Option<Self> {
+        if self.is_root() {
+            return None;
+        }
+        let slash_idx = self.0.rfind('/')?;
+        if slash_idx == 0 {
+            Some(Self::root())
+        } else {
+            self.0.get(..slash_idx).map(|s| Self(String::from(s)))
+        }
+    }
+
+    /// Returns the final segment name, or `None` for `"/"`.
+    #[must_use]
+    pub fn file_name(&self) -> Option<&str> {
+        if self.is_root() {
+            return None;
+        }
+        let slash_idx = self.0.rfind('/')?;
+        self.0.get(slash_idx.checked_add(1)?..)
+    }
+
+    /// Returns `true` when `self` is strictly below `ancestor` in the directory tree.
+    #[must_use]
+    pub fn is_descendant_of(&self, ancestor: &Self) -> bool {
+        if ancestor.is_root() {
+            return !self.is_root();
+        }
+        self.0.starts_with(ancestor.0.as_str())
+            && self.0.as_bytes().get(ancestor.0.len()) == Some(&b'/')
+    }
+
+    /// Returns `true` when `self == ancestor` or `self` is strictly below `ancestor`.
+    #[must_use]
+    pub fn is_same_or_descendant_of(&self, ancestor: &Self) -> bool {
+        self == ancestor || self.is_descendant_of(ancestor)
+    }
+
+    fn rebase_prefix(&self, old_prefix: &Self, new_prefix: &Self) -> Result<Self, ResultCode> {
+        if self == old_prefix {
+            return Ok(new_prefix.clone());
+        }
+        let suffix = self
+            .0
+            .strip_prefix(old_prefix.0.as_str())
+            .ok_or(ResultCode::FS_INVALID_PATH)?;
+        let mut combined = String::with_capacity(new_prefix.0.len().saturating_add(suffix.len()));
+        combined.push_str(&new_prefix.0);
+        combined.push_str(suffix);
+        Self::parse_str(&combined)
+    }
+}
+
+impl fmt::Display for NormalizedSdPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+const fn is_forbidden_sd_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*' | '\u{2028}' | '\u{2029}'
+        )
+}
+
+fn is_win32_reserved_device_stem(segment: &str) -> bool {
+    let raw_stem = segment.split('.').next().unwrap_or(segment);
+    let stem = raw_stem.trim_end_matches(' ');
+    let mut chars = stem.chars();
+    let Some((c0, c1, c2)) = chars
+        .next()
+        .and_then(|a| chars.next().and_then(|b| chars.next().map(|c| (a, b, c))))
+    else {
+        return false;
+    };
+    let prefix = [
+        c0.to_ascii_uppercase(),
+        c1.to_ascii_uppercase(),
+        c2.to_ascii_uppercase(),
+    ];
+    match (prefix, chars.next(), chars.next()) {
+        (['C', 'O', 'N'] | ['P', 'R', 'N'] | ['A', 'U', 'X'] | ['N', 'U', 'L'], None, _) => true,
+        (['C', 'O', 'M'] | ['L', 'P', 'T'], Some(unit), None) => {
+            unit.is_ascii_digit() || matches!(unit, '\u{00B9}' | '\u{00B2}' | '\u{00B3}')
+        }
+        _ => false,
+    }
+}
+
+/// Horizon OS filesystem entry type (`IFileSystem::GetEntryType`).
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SdEntryType {
+    /// Directory (`0`).
+    Directory = 0,
+    /// Regular file (`1`).
+    File = 1,
+}
+
+/// Validated Horizon OS file open mode bitflags (`Read | Write | AllowAppend`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SdOpenMode(u32);
+
+impl SdOpenMode {
+    /// `OpenMode::Read` (`1`).
+    pub const READ: u32 = 1 << 0;
+    /// `OpenMode::Write` (`2`).
+    pub const WRITE: u32 = 1 << 1;
+    /// `OpenMode::AllowAppend` (`4`).
+    pub const ALLOW_APPEND: u32 = 1 << 2;
+    /// Mask of all valid bits.
+    pub const VALID_MASK: u32 = Self::READ | Self::WRITE | Self::ALLOW_APPEND;
+
+    /// Validates raw HOS open mode bits, rejecting unknown bits or modes without `Read | Write`.
+    pub const fn from_raw(raw: u32) -> Result<Self, ResultCode> {
+        if (raw & !Self::VALID_MASK) != 0 || (raw & (Self::READ | Self::WRITE)) == 0 {
+            return Err(ResultCode::FS_INVALID_OPEN_MODE);
+        }
+        Ok(Self(raw))
+    }
+
+    /// Returns the raw bitflags.
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// Returns `true` if `Read` is enabled.
+    #[must_use]
+    pub const fn can_read(self) -> bool {
+        (self.0 & Self::READ) != 0
+    }
+
+    /// Returns `true` if `Write` is enabled.
+    #[must_use]
+    pub const fn can_write(self) -> bool {
+        (self.0 & Self::WRITE) != 0
+    }
+
+    /// Returns `true` if `AllowAppend` is enabled.
+    #[must_use]
+    pub const fn allow_append(self) -> bool {
+        (self.0 & Self::ALLOW_APPEND) != 0
+    }
+}
+
+/// Validated Horizon OS directory open mode bitflags (`Directory | File | NotRequireFileSize`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SdOpenDirMode(u32);
+
+impl SdOpenDirMode {
+    /// Include subdirectories (`1`).
+    pub const DIRECTORY: u32 = 1 << 0;
+    /// Include files (`2`).
+    pub const FILE: u32 = 1 << 1;
+    /// Omit file sizes (`1 << 31`).
+    pub const NOT_REQUIRE_FILE_SIZE: u32 = 1 << 31;
+    /// Mask of all valid bits.
+    pub const VALID_MASK: u32 = Self::DIRECTORY | Self::FILE | Self::NOT_REQUIRE_FILE_SIZE;
+
+    /// Validates raw HOS directory open mode bits.
+    pub const fn from_raw(raw: u32) -> Result<Self, ResultCode> {
+        if (raw & !Self::VALID_MASK) != 0 || (raw & (Self::DIRECTORY | Self::FILE)) == 0 {
+            return Err(ResultCode::FS_INVALID_OPEN_MODE);
+        }
+        Ok(Self(raw))
+    }
+
+    /// Returns the raw bitflags.
+    #[must_use]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// Returns `true` if subdirectories should be listed.
+    #[must_use]
+    pub const fn include_dirs(self) -> bool {
+        (self.0 & Self::DIRECTORY) != 0
+    }
+
+    /// Returns `true` if files should be listed.
+    #[must_use]
+    pub const fn include_files(self) -> bool {
+        (self.0 & Self::FILE) != 0
+    }
+
+    /// Returns `true` if `NotRequireFileSize` is set.
+    #[must_use]
+    pub const fn not_require_file_size(self) -> bool {
+        (self.0 & Self::NOT_REQUIRE_FILE_SIZE) != 0
+    }
+}
+
+/// Opaque handle identifying an open file inside a [`VirtualSdFs`] implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SdFileId(u64);
+
+impl SdFileId {
+    /// Wraps a raw numeric identifier.
+    #[must_use]
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the raw numeric identifier.
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// Single directory entry returned by [`VirtualSdFs::list_dir`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SdDirEntry {
+    /// Entry filename (single segment, no leading `'/'`).
+    pub name: String,
+    /// Directory or regular file.
+    pub entry_type: SdEntryType,
+    /// File size in bytes (`0` for directories or when `NotRequireFileSize` is set).
+    pub file_size: u64,
+}
+
+/// Pure Layer 1 virtual SD card filesystem trait.
+///
+/// Implemented in Layer 1 by [`MemorySdFs`] and in Layer 3 (`viberden-cli`) by `HostSdFs`.
+pub trait VirtualSdFs: fmt::Debug + Send + Sync {
+    /// Creates a new zero-filled file of `size` bytes; parent directory must exist.
+    fn create_file(&mut self, path: &NormalizedSdPath, size: u64) -> Result<(), ResultCode>;
+    /// Deletes an existing regular file (fails with `FS_TARGET_LOCKED` if open).
+    fn delete_file(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode>;
+    /// Creates a new empty directory; parent directory must exist.
+    fn create_dir(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode>;
+    /// Deletes an empty directory (fails on root, non-empty, or open descendant).
+    fn delete_dir(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode>;
+    /// Recursively deletes a directory and its subtree (fails on root or open descendant).
+    fn delete_dir_recursively(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode>;
+    /// Renames a file (fails if source missing/open, target exists, or target parent missing).
+    fn rename_file(
+        &mut self,
+        old: &NormalizedSdPath,
+        new: &NormalizedSdPath,
+    ) -> Result<(), ResultCode>;
+    /// Renames a directory (fails on root, cycle `new` inside `old`, open descendant, or target exists).
+    fn rename_dir(
+        &mut self,
+        old: &NormalizedSdPath,
+        new: &NormalizedSdPath,
+    ) -> Result<(), ResultCode>;
+    /// Queries whether `path` is a directory or regular file.
+    fn entry_type(&self, path: &NormalizedSdPath) -> Result<SdEntryType, ResultCode>;
+    /// Opens an existing regular file with `mode`, returning an [`SdFileId`].
+    fn open_file(
+        &mut self,
+        path: &NormalizedSdPath,
+        mode: SdOpenMode,
+    ) -> Result<SdFileId, ResultCode>;
+    /// Closes an open file handle (idempotent if already closed).
+    fn close_file(&mut self, id: SdFileId);
+    /// Reads up to `dst.len()` bytes starting at `offset`.
+    ///
+    /// Returns `FS_OUT_OF_RANGE` when `offset > file_size`, and `Ok(0)` when `offset == file_size`.
+    fn read_file(&self, id: SdFileId, offset: u64, dst: &mut [u8]) -> Result<usize, ResultCode>;
+    /// Writes `src` at `offset`, extending the file only if opened with `AllowAppend`.
+    fn write_file(
+        &mut self,
+        id: SdFileId,
+        offset: u64,
+        src: &[u8],
+        flush: bool,
+    ) -> Result<(), ResultCode>;
+    /// Flushes buffered writes for `id`.
+    fn flush_file(&mut self, id: SdFileId) -> Result<(), ResultCode>;
+    /// Resizes an open writable file to `size` bytes (zero-extending when growing).
+    fn set_file_size(&mut self, id: SdFileId, size: u64) -> Result<(), ResultCode>;
+    /// Returns the current byte length of an open file.
+    fn get_file_size(&self, id: SdFileId) -> Result<u64, ResultCode>;
+    /// Lists direct children of `path` matching `mode` in deterministic lexicographical order.
+    fn list_dir(
+        &self,
+        path: &NormalizedSdPath,
+        mode: SdOpenDirMode,
+    ) -> Result<Vec<SdDirEntry>, ResultCode>;
+    /// Returns remaining free bytes available on the virtual SD card.
+    fn free_space(&self, path: &NormalizedSdPath) -> Result<u64, ResultCode>;
+    /// Returns total capacity in bytes of the virtual SD card.
+    fn total_space(&self, path: &NormalizedSdPath) -> Result<u64, ResultCode>;
+}
+
+#[derive(Debug, Clone)]
+enum MemoryNode {
+    Directory,
+    File(Vec<u8>),
+}
+
+#[derive(Debug, Clone)]
+struct OpenFileEntry {
+    path: NormalizedSdPath,
+    mode: SdOpenMode,
+}
+
+/// Deterministic, bounded in-memory [`VirtualSdFs`] backed by [`BTreeMap`].
+#[derive(Debug, Clone)]
+pub struct MemorySdFs {
+    nodes: BTreeMap<NormalizedSdPath, MemoryNode>,
+    open_files: BTreeMap<SdFileId, OpenFileEntry>,
+    next_file_id: u64,
+    used_bytes: u64,
+    capacity_bytes: u64,
+    max_open_files: usize,
+    open_file_cap_rejections: u64,
+}
+
+impl Default for MemorySdFs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MemorySdFs {
+    /// Creates an empty [`MemorySdFs`] with default capacity (`64 MiB`) and open-file cap (`256`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_limits(DEFAULT_MEMORY_SD_CAPACITY_BYTES, DEFAULT_MAX_OPEN_FILES)
+    }
+
+    /// Creates an empty [`MemorySdFs`] with explicit capacity and open-file limits.
+    #[must_use]
+    pub fn with_limits(capacity_bytes: u64, max_open_files: usize) -> Self {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(NormalizedSdPath::root(), MemoryNode::Directory);
+        Self {
+            nodes,
+            open_files: BTreeMap::new(),
+            next_file_id: 1,
+            used_bytes: 0,
+            capacity_bytes,
+            max_open_files,
+            open_file_cap_rejections: 0,
+        }
+    }
+
+    /// Returns the number of currently open file descriptors.
+    #[must_use]
+    pub fn open_file_count(&self) -> usize {
+        self.open_files.len()
+    }
+
+    /// Returns the count of `open_file` rejections caused by reaching `max_open_files`.
+    #[must_use]
+    pub const fn open_file_cap_rejections(&self) -> u64 {
+        self.open_file_cap_rejections
+    }
+
+    fn require_parent_dir(&self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
+        let Some(parent) = path.parent() else {
+            return Err(ResultCode::FS_INVALID_PATH);
+        };
+        match self.nodes.get(&parent) {
+            Some(MemoryNode::Directory) => Ok(()),
+            _ => Err(ResultCode::FS_PATH_NOT_FOUND),
+        }
+    }
+
+    fn has_open_file_at(&self, path: &NormalizedSdPath) -> bool {
+        self.open_files.values().any(|entry| entry.path == *path)
+    }
+
+    fn has_open_descendant(&self, dir: &NormalizedSdPath) -> bool {
+        self.open_files
+            .values()
+            .any(|entry| entry.path.is_same_or_descendant_of(dir))
+    }
+
+    fn check_capacity_add(&self, delta: u64) -> Result<u64, ResultCode> {
+        let next = self
+            .used_bytes
+            .checked_add(delta)
+            .ok_or(ResultCode::FS_INVALID_SIZE)?;
+        if next > self.capacity_bytes {
+            return Err(ResultCode::FS_INVALID_SIZE);
+        }
+        Ok(next)
+    }
+}
+
+impl VirtualSdFs for MemorySdFs {
+    fn create_file(&mut self, path: &NormalizedSdPath, size: u64) -> Result<(), ResultCode> {
+        if path.is_root() || self.nodes.contains_key(path) {
+            return Err(ResultCode::FS_PATH_ALREADY_EXISTS);
+        }
+        self.require_parent_dir(path)?;
+        let next_used = self.check_capacity_add(size)?;
+        let len_usize = usize::try_from(size).map_err(|_| ResultCode::FS_INVALID_SIZE)?;
+        self.nodes
+            .insert(path.clone(), MemoryNode::File(vec![0u8; len_usize]));
+        self.used_bytes = next_used;
+        Ok(())
+    }
+
+    fn delete_file(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
+        let Some(MemoryNode::File(data)) = self.nodes.get(path) else {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        };
+        if self.has_open_file_at(path) {
+            return Err(ResultCode::FS_TARGET_LOCKED);
+        }
+        let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        let _ = self.nodes.remove(path);
+        self.used_bytes = self.used_bytes.saturating_sub(len);
+        Ok(())
+    }
+
+    fn create_dir(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
+        if path.is_root() || self.nodes.contains_key(path) {
+            return Err(ResultCode::FS_PATH_ALREADY_EXISTS);
+        }
+        self.require_parent_dir(path)?;
+        self.nodes.insert(path.clone(), MemoryNode::Directory);
+        Ok(())
+    }
+
+    fn delete_dir(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
+        if path.is_root() {
+            return Err(ResultCode::FS_INVALID_PATH);
+        }
+        if !matches!(self.nodes.get(path), Some(MemoryNode::Directory)) {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        if self.has_open_descendant(path) {
+            return Err(ResultCode::FS_TARGET_LOCKED);
+        }
+        let has_children = self.nodes.keys().any(|k| k.is_descendant_of(path));
+        if has_children {
+            return Err(ResultCode::FS_TARGET_LOCKED);
+        }
+        let _ = self.nodes.remove(path);
+        Ok(())
+    }
+
+    fn delete_dir_recursively(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
+        if path.is_root() {
+            return Err(ResultCode::FS_INVALID_PATH);
+        }
+        if !matches!(self.nodes.get(path), Some(MemoryNode::Directory)) {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        if self.has_open_descendant(path) {
+            return Err(ResultCode::FS_TARGET_LOCKED);
+        }
+        let to_remove: Vec<NormalizedSdPath> = self
+            .nodes
+            .keys()
+            .filter(|k| k.is_same_or_descendant_of(path))
+            .cloned()
+            .collect();
+        for key in to_remove {
+            if let Some(MemoryNode::File(data)) = self.nodes.remove(&key) {
+                let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                self.used_bytes = self.used_bytes.saturating_sub(len);
+            }
+        }
+        Ok(())
+    }
+
+    fn rename_file(
+        &mut self,
+        old: &NormalizedSdPath,
+        new: &NormalizedSdPath,
+    ) -> Result<(), ResultCode> {
+        if new.is_root() {
+            return Err(ResultCode::FS_INVALID_PATH);
+        }
+        if !matches!(self.nodes.get(old), Some(MemoryNode::File(_))) {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        if self.nodes.contains_key(new) {
+            return Err(ResultCode::FS_PATH_ALREADY_EXISTS);
+        }
+        self.require_parent_dir(new)?;
+        if self.has_open_file_at(old) {
+            return Err(ResultCode::FS_TARGET_LOCKED);
+        }
+        if let Some(node) = self.nodes.remove(old) {
+            self.nodes.insert(new.clone(), node);
+        }
+        Ok(())
+    }
+
+    fn rename_dir(
+        &mut self,
+        old: &NormalizedSdPath,
+        new: &NormalizedSdPath,
+    ) -> Result<(), ResultCode> {
+        if old.is_root() || new.is_root() || new.is_descendant_of(old) {
+            return Err(ResultCode::FS_INVALID_PATH);
+        }
+        if !matches!(self.nodes.get(old), Some(MemoryNode::Directory)) {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        if self.nodes.contains_key(new) {
+            return Err(ResultCode::FS_PATH_ALREADY_EXISTS);
+        }
+        self.require_parent_dir(new)?;
+        if self.has_open_descendant(old) {
+            return Err(ResultCode::FS_TARGET_LOCKED);
+        }
+
+        let keys: Vec<NormalizedSdPath> = self
+            .nodes
+            .keys()
+            .filter(|k| k.is_same_or_descendant_of(old))
+            .cloned()
+            .collect();
+        let mut rebased = Vec::with_capacity(keys.len());
+        for key in &keys {
+            rebased.push(key.rebase_prefix(old, new)?);
+        }
+
+        let mut moved = Vec::with_capacity(keys.len());
+        for (old_key, new_key) in keys.into_iter().zip(rebased) {
+            if let Some(node) = self.nodes.remove(&old_key) {
+                moved.push((new_key, node));
+            }
+        }
+        for (new_key, node) in moved {
+            self.nodes.insert(new_key, node);
+        }
+        Ok(())
+    }
+
+    fn entry_type(&self, path: &NormalizedSdPath) -> Result<SdEntryType, ResultCode> {
+        match self.nodes.get(path) {
+            Some(MemoryNode::Directory) => Ok(SdEntryType::Directory),
+            Some(MemoryNode::File(_)) => Ok(SdEntryType::File),
+            None => Err(ResultCode::FS_PATH_NOT_FOUND),
+        }
+    }
+
+    fn open_file(
+        &mut self,
+        path: &NormalizedSdPath,
+        mode: SdOpenMode,
+    ) -> Result<SdFileId, ResultCode> {
+        if !matches!(self.nodes.get(path), Some(MemoryNode::File(_))) {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        if self.open_files.len() >= self.max_open_files {
+            self.open_file_cap_rejections = self.open_file_cap_rejections.saturating_add(1);
+            return Err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+        }
+        let conflict = self
+            .open_files
+            .values()
+            .any(|entry| entry.path == *path && (entry.mode.can_write() || mode.can_write()));
+        if conflict {
+            return Err(ResultCode::FS_TARGET_LOCKED);
+        }
+        let id = SdFileId::new(self.next_file_id);
+        self.next_file_id = self
+            .next_file_id
+            .checked_add(1)
+            .ok_or(ResultCode::KERNEL_OUT_OF_RESOURCE)?;
+        self.open_files.insert(
+            id,
+            OpenFileEntry {
+                path: path.clone(),
+                mode,
+            },
+        );
+        Ok(id)
+    }
+
+    fn close_file(&mut self, id: SdFileId) {
+        let _ = self.open_files.remove(&id);
+    }
+
+    fn read_file(&self, id: SdFileId, offset: u64, dst: &mut [u8]) -> Result<usize, ResultCode> {
+        let entry = self
+            .open_files
+            .get(&id)
+            .ok_or(ResultCode::KERNEL_INVALID_HANDLE)?;
+        if !entry.mode.can_read() {
+            return Err(ResultCode::FS_READ_NOT_PERMITTED);
+        }
+        let Some(MemoryNode::File(data)) = self.nodes.get(&entry.path) else {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        };
+        let file_len = u64::try_from(data.len()).map_err(|_| ResultCode::FS_OUT_OF_RANGE)?;
+        if offset > file_len {
+            return Err(ResultCode::FS_OUT_OF_RANGE);
+        }
+        if offset == file_len || dst.is_empty() {
+            return Ok(0);
+        }
+        let off = usize::try_from(offset).map_err(|_| ResultCode::FS_OUT_OF_RANGE)?;
+        let avail = data.len().saturating_sub(off);
+        let to_copy = avail.min(dst.len());
+        let src_slice = data
+            .get(off..off.saturating_add(to_copy))
+            .ok_or(ResultCode::FS_OUT_OF_RANGE)?;
+        let dst_slice = dst.get_mut(..to_copy).ok_or(ResultCode::FS_INVALID_SIZE)?;
+        dst_slice.copy_from_slice(src_slice);
+        Ok(to_copy)
+    }
+
+    fn write_file(
+        &mut self,
+        id: SdFileId,
+        offset: u64,
+        src: &[u8],
+        _flush: bool,
+    ) -> Result<(), ResultCode> {
+        let entry = self
+            .open_files
+            .get(&id)
+            .ok_or(ResultCode::KERNEL_INVALID_HANDLE)?
+            .clone();
+        if !entry.mode.can_write() {
+            return Err(ResultCode::FS_WRITE_NOT_PERMITTED);
+        }
+        let src_len_u64 = u64::try_from(src.len()).map_err(|_| ResultCode::FS_INVALID_SIZE)?;
+        let end_u64 = offset
+            .checked_add(src_len_u64)
+            .ok_or(ResultCode::FS_INVALID_SIZE)?;
+
+        let cur_len_u64 = match self.nodes.get(&entry.path) {
+            Some(MemoryNode::File(data)) => {
+                u64::try_from(data.len()).map_err(|_| ResultCode::FS_INVALID_SIZE)?
+            }
+            _ => return Err(ResultCode::FS_PATH_NOT_FOUND),
+        };
+
+        let next_used = if end_u64 > cur_len_u64 {
+            if !entry.mode.allow_append() {
+                return Err(ResultCode::FS_FILE_EXTENSION_WITHOUT_ALLOW_APPEND);
+            }
+            let delta = end_u64.saturating_sub(cur_len_u64);
+            Some(self.check_capacity_add(delta)?)
+        } else {
+            None
+        };
+
+        let off = usize::try_from(offset).map_err(|_| ResultCode::FS_INVALID_OFFSET)?;
+        let end = usize::try_from(end_u64).map_err(|_| ResultCode::FS_INVALID_SIZE)?;
+        let Some(MemoryNode::File(data)) = self.nodes.get_mut(&entry.path) else {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        };
+        if let Some(new_used) = next_used {
+            data.resize(end, 0);
+            self.used_bytes = new_used;
+        }
+        let dst = data.get_mut(off..end).ok_or(ResultCode::FS_INVALID_SIZE)?;
+        dst.copy_from_slice(src);
+        Ok(())
+    }
+
+    fn flush_file(&mut self, id: SdFileId) -> Result<(), ResultCode> {
+        if !self.open_files.contains_key(&id) {
+            return Err(ResultCode::KERNEL_INVALID_HANDLE);
+        }
+        Ok(())
+    }
+
+    fn set_file_size(&mut self, id: SdFileId, size: u64) -> Result<(), ResultCode> {
+        let entry = self
+            .open_files
+            .get(&id)
+            .ok_or(ResultCode::KERNEL_INVALID_HANDLE)?
+            .clone();
+        if !entry.mode.can_write() {
+            return Err(ResultCode::FS_WRITE_NOT_PERMITTED);
+        }
+        let new_len_usize = usize::try_from(size).map_err(|_| ResultCode::FS_INVALID_SIZE)?;
+        let cur_len_u64 = match self.nodes.get(&entry.path) {
+            Some(MemoryNode::File(data)) => {
+                u64::try_from(data.len()).map_err(|_| ResultCode::FS_INVALID_SIZE)?
+            }
+            _ => return Err(ResultCode::FS_PATH_NOT_FOUND),
+        };
+
+        let new_used = if size > cur_len_u64 {
+            self.check_capacity_add(size.saturating_sub(cur_len_u64))?
+        } else {
+            self.used_bytes
+                .saturating_sub(cur_len_u64.saturating_sub(size))
+        };
+
+        let Some(MemoryNode::File(data)) = self.nodes.get_mut(&entry.path) else {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        };
+        data.resize(new_len_usize, 0);
+        self.used_bytes = new_used;
+        Ok(())
+    }
+
+    fn get_file_size(&self, id: SdFileId) -> Result<u64, ResultCode> {
+        let entry = self
+            .open_files
+            .get(&id)
+            .ok_or(ResultCode::KERNEL_INVALID_HANDLE)?;
+        match self.nodes.get(&entry.path) {
+            Some(MemoryNode::File(data)) => {
+                u64::try_from(data.len()).map_err(|_| ResultCode::FS_OUT_OF_RANGE)
+            }
+            _ => Err(ResultCode::FS_PATH_NOT_FOUND),
+        }
+    }
+
+    fn list_dir(
+        &self,
+        path: &NormalizedSdPath,
+        mode: SdOpenDirMode,
+    ) -> Result<Vec<SdDirEntry>, ResultCode> {
+        if !matches!(self.nodes.get(path), Some(MemoryNode::Directory)) {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        let mut entries = Vec::new();
+        for (candidate, node) in &self.nodes {
+            if candidate.parent().as_ref() != Some(path) {
+                continue;
+            }
+            let Some(name) = candidate.file_name() else {
+                continue;
+            };
+            match node {
+                MemoryNode::Directory if mode.include_dirs() => {
+                    entries.push(SdDirEntry {
+                        name: String::from(name),
+                        entry_type: SdEntryType::Directory,
+                        file_size: 0,
+                    });
+                }
+                MemoryNode::File(data) if mode.include_files() => {
+                    let file_size = if mode.not_require_file_size() {
+                        0
+                    } else {
+                        u64::try_from(data.len()).unwrap_or(u64::MAX)
+                    };
+                    entries.push(SdDirEntry {
+                        name: String::from(name),
+                        entry_type: SdEntryType::File,
+                        file_size,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(entries)
+    }
+
+    fn free_space(&self, path: &NormalizedSdPath) -> Result<u64, ResultCode> {
+        if !self.nodes.contains_key(path) {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        Ok(self.capacity_bytes.saturating_sub(self.used_bytes))
+    }
+
+    fn total_space(&self, path: &NormalizedSdPath) -> Result<u64, ResultCode> {
+        if !self.nodes.contains_key(path) {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        Ok(self.capacity_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DEFAULT_MAX_OPEN_FILES, FS_MAX_PATH, FS_MAX_PATH_LEN, MemorySdFs, NormalizedSdPath,
+        SdDirEntry, SdEntryType, SdOpenDirMode, SdOpenMode, VirtualSdFs,
+    };
+    use crate::result::ResultCode;
+
+    fn nul_bytes(s: &str) -> Vec<u8> {
+        let mut v = s.as_bytes().to_vec();
+        v.push(0);
+        v
+    }
+
+    #[test]
+    fn normalized_sd_path_accepts_valid_and_rejects_traversal_and_win32_reserved() {
+        let root = NormalizedSdPath::parse(&nul_bytes("/")).unwrap();
+        assert!(root.is_root());
+        assert_eq!(root.as_str(), "/");
+        assert_eq!(root.parent(), None);
+        assert_eq!(root.file_name(), None);
+        assert_eq!(root.segments().count(), 0);
+
+        let report = NormalizedSdPath::parse(&nul_bytes("/nxdiag/report.json")).unwrap();
+        assert_eq!(report.as_str(), "/nxdiag/report.json");
+        assert_eq!(report.file_name(), Some("report.json"));
+        assert_eq!(report.parent().unwrap().as_str(), "/nxdiag");
+        let segs: Vec<&str> = report.segments().collect();
+        assert_eq!(segs, vec!["nxdiag", "report.json"]);
+
+        // Exact max length 0x300 + NUL accepted; 0x301 without NUL rejected
+        let mut max_buf = vec![b'a'; FS_MAX_PATH];
+        max_buf[0] = b'/';
+        max_buf[FS_MAX_PATH_LEN] = 0;
+        assert!(NormalizedSdPath::parse(&max_buf).is_ok());
+
+        let no_nul = vec![b'a'; FS_MAX_PATH];
+        assert_eq!(
+            NormalizedSdPath::parse(&no_nul),
+            Err(ResultCode::FS_TOO_LONG_PATH)
+        );
+
+        let too_long = vec![b'a'; FS_MAX_PATH + 1];
+        assert_eq!(
+            NormalizedSdPath::parse(&too_long),
+            Err(ResultCode::FS_TOO_LONG_PATH)
+        );
+
+        // Invalid UTF-8
+        assert_eq!(
+            NormalizedSdPath::parse(&[b'/', 0xFF, 0xFE, 0]),
+            Err(ResultCode::FS_INVALID_CHARACTER)
+        );
+
+        // Format errors (missing leading '/', '//', trailing '/')
+        for bad_fmt in ["", "nxdiag/a", "//nxdiag", "/a//b", "/a/"] {
+            assert_eq!(
+                NormalizedSdPath::parse(&nul_bytes(bad_fmt)),
+                Err(ResultCode::FS_INVALID_PATH_FORMAT),
+                "expected FS_INVALID_PATH_FORMAT for {bad_fmt:?}"
+            );
+        }
+
+        // Forbidden characters
+        for bad_char in [
+            "/a\\b",
+            "/a:b",
+            "/a<b",
+            "/a>b",
+            "/a\"b",
+            "/a|b",
+            "/a?b",
+            "/a*b",
+            "/a\nb",
+            "/a\u{2028}b",
+            "/a\u{2029}b",
+        ] {
+            assert_eq!(
+                NormalizedSdPath::parse(&nul_bytes(bad_char)),
+                Err(ResultCode::FS_INVALID_CHARACTER),
+                "expected FS_INVALID_CHARACTER for {bad_char:?}"
+            );
+        }
+
+        // Traversal, trailing dot/space, and Win32 reserved stems (including space-before-dot)
+        for bad_path in [
+            "/.",
+            "/..",
+            "/a/../b",
+            "/a/./b",
+            "/trailing.",
+            "/trailing ",
+            "/CON",
+            "/prn.txt",
+            "/aux",
+            "/NUL.bin",
+            "/COM1 .txt",
+            "/lpt0",
+            "/COM\u{00B2}.log",
+            "/LPT\u{00B3}",
+        ] {
+            assert_eq!(
+                NormalizedSdPath::parse(&nul_bytes(bad_path)),
+                Err(ResultCode::FS_INVALID_PATH),
+                "expected FS_INVALID_PATH for {bad_path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn memory_sd_fs_4mib_round_trip_modes_set_size_and_read_boundaries() {
+        let mut fs = MemorySdFs::new();
+        let dir = NormalizedSdPath::parse_str("/nxdiag").unwrap();
+        let file = NormalizedSdPath::parse_str("/nxdiag/blob.bin").unwrap();
+
+        // Parent directory must exist before create_file
+        assert_eq!(
+            fs.create_file(&file, 16),
+            Err(ResultCode::FS_PATH_NOT_FOUND)
+        );
+        fs.create_dir(&dir).unwrap();
+        assert_eq!(fs.entry_type(&dir), Ok(SdEntryType::Directory));
+
+        // 4 MiB round-trip with AllowAppend
+        let payload: Vec<u8> = (0..(4 * 1024 * 1024))
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        fs.create_file(&file, 0).unwrap();
+        assert_eq!(fs.entry_type(&file), Ok(SdEntryType::File));
+
+        let rw_no_append = SdOpenMode::from_raw(SdOpenMode::READ | SdOpenMode::WRITE).unwrap();
+        let rw_append =
+            SdOpenMode::from_raw(SdOpenMode::READ | SdOpenMode::WRITE | SdOpenMode::ALLOW_APPEND)
+                .unwrap();
+
+        let id1 = fs.open_file(&file, rw_no_append).unwrap();
+        assert_eq!(
+            fs.write_file(id1, 0, &[1, 2, 3], false),
+            Err(ResultCode::FS_FILE_EXTENSION_WITHOUT_ALLOW_APPEND)
+        );
+        fs.close_file(id1);
+
+        let id2 = fs.open_file(&file, rw_append).unwrap();
+        fs.write_file(id2, 0, &payload, true).unwrap();
+        fs.flush_file(id2).unwrap();
+        assert_eq!(fs.get_file_size(id2), Ok(4 * 1024 * 1024));
+
+        // Read back full 4 MiB
+        let mut read_back = vec![0u8; payload.len()];
+        assert_eq!(fs.read_file(id2, 0, &mut read_back), Ok(payload.len()));
+        assert_eq!(read_back, payload);
+
+        // offset == file_size -> Ok(0); offset > file_size -> FS_OUT_OF_RANGE
+        let mut tiny = [0u8; 8];
+        assert_eq!(fs.read_file(id2, 4 * 1024 * 1024, &mut tiny), Ok(0));
+        assert_eq!(
+            fs.read_file(id2, 4 * 1024 * 1024 + 1, &mut tiny),
+            Err(ResultCode::FS_OUT_OF_RANGE)
+        );
+
+        // SetSize shrink and zero-extending grow
+        fs.set_file_size(id2, 4).unwrap();
+        assert_eq!(fs.get_file_size(id2), Ok(4));
+        fs.set_file_size(id2, 8).unwrap();
+        let mut extended = [0xFFu8; 8];
+        assert_eq!(fs.read_file(id2, 0, &mut extended), Ok(8));
+        assert_eq!(&extended[..4], &payload[..4]);
+        assert_eq!(&extended[4..], &[0, 0, 0, 0]);
+        fs.close_file(id2);
+    }
+
+    #[test]
+    fn memory_sd_fs_locks_tree_invariants_list_dir_and_open_cap() {
+        let mut fs = MemorySdFs::new();
+        let root = NormalizedSdPath::root();
+        let a = NormalizedSdPath::parse_str("/a").unwrap();
+        let ab = NormalizedSdPath::parse_str("/a/b").unwrap();
+        let af = NormalizedSdPath::parse_str("/a/b/f.txt").unwrap();
+        let c = NormalizedSdPath::parse_str("/c").unwrap();
+
+        fs.create_dir(&a).unwrap();
+        fs.create_dir(&ab).unwrap();
+        fs.create_file(&af, 10).unwrap();
+
+        // Root & cycle rejections
+        assert_eq!(fs.delete_dir(&root), Err(ResultCode::FS_INVALID_PATH));
+        assert_eq!(
+            fs.delete_dir_recursively(&root),
+            Err(ResultCode::FS_INVALID_PATH)
+        );
+        assert_eq!(fs.rename_dir(&root, &c), Err(ResultCode::FS_INVALID_PATH));
+        assert_eq!(fs.rename_dir(&a, &ab), Err(ResultCode::FS_INVALID_PATH));
+
+        // Open file locks file AND ancestor directories against delete/rename
+        let ro = SdOpenMode::from_raw(SdOpenMode::READ).unwrap();
+        let wr = SdOpenMode::from_raw(SdOpenMode::WRITE).unwrap();
+        let fid = fs.open_file(&af, wr).unwrap();
+        assert_eq!(fs.open_file(&af, ro), Err(ResultCode::FS_TARGET_LOCKED));
+        assert_eq!(fs.delete_file(&af), Err(ResultCode::FS_TARGET_LOCKED));
+        assert_eq!(fs.delete_dir(&ab), Err(ResultCode::FS_TARGET_LOCKED));
+        assert_eq!(
+            fs.delete_dir_recursively(&a),
+            Err(ResultCode::FS_TARGET_LOCKED)
+        );
+        assert_eq!(fs.rename_dir(&a, &c), Err(ResultCode::FS_TARGET_LOCKED));
+        fs.close_file(fid);
+
+        // Non-empty delete_dir rejected, rename_dir succeeds, list_dir deterministic
+        assert_eq!(fs.delete_dir(&ab), Err(ResultCode::FS_TARGET_LOCKED));
+        fs.rename_dir(&a, &c).unwrap();
+        assert_eq!(fs.entry_type(&a), Err(ResultCode::FS_PATH_NOT_FOUND));
+        let cb = NormalizedSdPath::parse_str("/c/b").unwrap();
+        let cf = NormalizedSdPath::parse_str("/c/b/f.txt").unwrap();
+        assert_eq!(fs.entry_type(&cf), Ok(SdEntryType::File));
+
+        let dir_mode =
+            SdOpenDirMode::from_raw(SdOpenDirMode::DIRECTORY | SdOpenDirMode::FILE).unwrap();
+        assert_eq!(
+            fs.list_dir(&cb, dir_mode).unwrap(),
+            vec![SdDirEntry {
+                name: String::from("f.txt"),
+                entry_type: SdEntryType::File,
+                file_size: 10,
+            }]
+        );
+
+        // Unified KERNEL_OUT_OF_RESOURCE cap at DEFAULT_MAX_OPEN_FILES + >256 open/close cycles
+        let mut ids = Vec::with_capacity(DEFAULT_MAX_OPEN_FILES);
+        for _ in 0..DEFAULT_MAX_OPEN_FILES {
+            ids.push(fs.open_file(&cf, ro).unwrap());
+        }
+        assert_eq!(
+            fs.open_file(&cf, ro),
+            Err(ResultCode::KERNEL_OUT_OF_RESOURCE)
+        );
+        assert_eq!(fs.open_file_cap_rejections(), 1);
+        for id in ids {
+            fs.close_file(id);
+        }
+        assert_eq!(fs.open_file_count(), 0);
+
+        for _ in 0..300 {
+            let id = fs.open_file(&cf, ro).unwrap();
+            fs.close_file(id);
+        }
+        assert_eq!(fs.open_file_count(), 0);
+        fs.delete_dir_recursively(&c).unwrap();
+        assert_eq!(fs.free_space(&root), fs.total_space(&root));
+    }
+}

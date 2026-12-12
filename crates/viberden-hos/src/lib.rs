@@ -13,6 +13,7 @@ pub mod page_table;
 pub mod published_table;
 pub mod result;
 pub mod scheduler;
+pub mod services;
 pub mod svc;
 pub mod user_mutex;
 

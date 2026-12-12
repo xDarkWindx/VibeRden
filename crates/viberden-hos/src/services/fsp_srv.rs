@@ -1,0 +1,1285 @@
+//! Horizon OS `fsp-srv` pure Layer 1 service (`#![forbid(unsafe_code)]`).
+//!
+//! Implements:
+//! - [`FileSystemProxy`] (`fsp-srv::IFileSystemProxy`): `SetCurrentProcess` (1),
+//!   `OpenSdCardFileSystem` (18), `GetGlobalAccessLogMode` (1005), `OutputAccessLogToSdCard` (1006).
+//! - [`FileSystem`] (`fsp-srv::IFileSystem`): commands `0..=12` delegating to [`VirtualSdFs`].
+//! - [`FileHandle`] (`fsp-srv::IFile`): `Read` (0), `Write` (1), `Flush` (2), `SetSize` (3),
+//!   `GetSize` (4), plus `on_close` releasing [`SdFileId`].
+//! - [`DirectoryHandle`] (`fsp-srv::IDirectory`): `Read` (0) (`0x310`-byte `DirectoryEntry`),
+//!   `GetEntryCount` (1), plus `on_close` releasing the open-directory slot.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::ipc::{
+    IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta, ServiceCmdStatus,
+    ServiceHandler,
+};
+use crate::result::ResultCode;
+use crate::services::sd_fs::{
+    DEFAULT_MAX_OPEN_DIRS, FS_MAX_PATH_LEN, NormalizedSdPath, SdDirEntry, SdEntryType, SdFileId,
+    SdOpenDirMode, SdOpenMode,
+};
+
+/// Wire byte size of a single Horizon OS `FsDirectoryEntry` (`0x310` bytes).
+pub const DIRECTORY_ENTRY_SIZE: usize = 0x310;
+/// Offset of `entry_type: u8` inside `FsDirectoryEntry`.
+pub const DIRECTORY_ENTRY_TYPE_OFFSET: usize = 0x304;
+/// Offset of `file_size: i64` inside `FsDirectoryEntry`.
+pub const DIRECTORY_ENTRY_SIZE_OFFSET: usize = 0x308;
+
+/// Static command table for `fsp-srv::IFileSystemProxy`.
+pub const FSP_PROXY_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "SetCurrentProcess",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 18,
+        name: "OpenSdCardFileSystem",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1005,
+        name: "GetGlobalAccessLogMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1006,
+        name: "OutputAccessLogToSdCard",
+        status: ServiceCmdStatus::StubOk,
+    },
+];
+
+/// Static command table for `fsp-srv::IFileSystem`.
+pub const FSP_FILESYSTEM_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "CreateFile",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "DeleteFile",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "CreateDirectory",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "DeleteDirectory",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 4,
+        name: "DeleteDirectoryRecursively",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 5,
+        name: "RenameFile",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 6,
+        name: "RenameDirectory",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 7,
+        name: "GetEntryType",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 8,
+        name: "OpenFile",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 9,
+        name: "OpenDirectory",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 10,
+        name: "Commit",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 11,
+        name: "GetFreeSpaceSize",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 12,
+        name: "GetTotalSpaceSize",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `fsp-srv::IFile`.
+pub const FSP_FILE_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "Read",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "Write",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "Flush",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "SetSize",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 4,
+        name: "GetSize",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `fsp-srv::IDirectory`.
+pub const FSP_DIRECTORY_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "Read",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "GetEntryCount",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Per-session tracker enforcing the finite open-directory cap (`DEFAULT_MAX_OPEN_DIRS`).
+#[derive(Debug)]
+pub struct OpenDirTracker {
+    open_dirs: AtomicUsize,
+    max_open_dirs: usize,
+}
+
+impl Default for OpenDirTracker {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_OPEN_DIRS)
+    }
+}
+
+impl OpenDirTracker {
+    /// Creates a new tracker with an explicit finite cap on live `IDirectory` objects.
+    #[must_use]
+    pub const fn new(max_open_dirs: usize) -> Self {
+        Self {
+            open_dirs: AtomicUsize::new(0),
+            max_open_dirs,
+        }
+    }
+
+    /// Returns the number of currently open directory iterators.
+    #[must_use]
+    pub fn open_count(&self) -> usize {
+        self.open_dirs.load(Ordering::Relaxed)
+    }
+
+    /// Reserves one open-directory slot, returning `KERNEL_OUT_OF_RESOURCE` if at capacity.
+    pub fn try_acquire(&self) -> Result<(), ResultCode> {
+        let mut current = self.open_dirs.load(Ordering::Relaxed);
+        loop {
+            if current >= self.max_open_dirs {
+                return Err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+            }
+            let Some(next) = current.checked_add(1) else {
+                return Err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+            };
+            match self.open_dirs.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Releases one previously acquired open-directory slot.
+    pub fn release(&self) {
+        let mut current = self.open_dirs.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_sub(1);
+            match self.open_dirs.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+/// Horizon OS `fsp-srv::IFileSystemProxy` service handler.
+#[derive(Debug)]
+pub struct FileSystemProxy {
+    current_process_id: Option<u64>,
+    dir_tracker: Arc<OpenDirTracker>,
+}
+
+impl Default for FileSystemProxy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FileSystemProxy {
+    /// Creates a new `fsp-srv::IFileSystemProxy` session with a fresh open-directory tracker.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_dir_tracker(Arc::new(OpenDirTracker::default()))
+    }
+
+    /// Creates a new `fsp-srv::IFileSystemProxy` sharing `dir_tracker` across the session.
+    #[must_use]
+    pub const fn with_dir_tracker(dir_tracker: Arc<OpenDirTracker>) -> Self {
+        Self {
+            current_process_id: None,
+            dir_tracker,
+        }
+    }
+
+    /// Returns the caller PID registered via `SetCurrentProcess`, if set.
+    #[must_use]
+    pub const fn current_process_id(&self) -> Option<u64> {
+        self.current_process_id
+    }
+}
+
+impl ServiceHandler for FileSystemProxy {
+    fn service_name(&self) -> &'static str {
+        "fsp-srv"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "fsp-srv::IFileSystemProxy"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        FSP_PROXY_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            1 => {
+                let Some(pid) = req.caller_pid else {
+                    return IpcResponse::err(ResultCode::FS_INVALID_ARGUMENT);
+                };
+                self.current_process_id = Some(pid);
+                IpcResponse::ok()
+            }
+            18 => IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: Vec::new(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::Interface(Box::new(FileSystem::new(Arc::clone(
+                    &self.dir_tracker,
+                ))))],
+                always_move_handles: false,
+            },
+            1005 => {
+                // AccessLogMode::None = 0.
+                IpcResponse::ok_raw(0_u32.to_le_bytes().to_vec())
+            }
+            1006 => {
+                ctx.record_stub_ok(self.interface_name(), req.cmd_id);
+                IpcResponse::ok()
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+/// Horizon OS `fsp-srv::IFileSystem` sub-interface bound to the session's [`VirtualSdFs`].
+#[derive(Debug)]
+pub struct FileSystem {
+    dir_tracker: Arc<OpenDirTracker>,
+}
+
+impl FileSystem {
+    /// Creates a new `IFileSystem` sub-interface sharing `dir_tracker`.
+    #[must_use]
+    pub const fn new(dir_tracker: Arc<OpenDirTracker>) -> Self {
+        Self { dir_tracker }
+    }
+
+    fn handle_create_file(ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        let path = match parse_path_x(req, 0) {
+            Ok(p) => p,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+        let Some(option) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(raw_size) = read_i64_le(req.raw_in, 8) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        // HOS CreateOption: 0 (None) or 1 (BigFile). Reject unknown option bits.
+        if option > 1 {
+            return IpcResponse::err(ResultCode::FS_INVALID_ARGUMENT);
+        }
+        let Ok(size) = u64::try_from(raw_size) else {
+            return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+        };
+        match ctx.sd_fs().create_file(&path, size) {
+            Ok(()) => IpcResponse::ok(),
+            Err(rc) => IpcResponse::err(rc),
+        }
+    }
+
+    fn handle_open_file(ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        let path = match parse_path_x(req, 0) {
+            Ok(p) => p,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+        let Some(raw_mode) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let mode = match SdOpenMode::from_raw(raw_mode) {
+            Ok(m) => m,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+        match ctx.sd_fs().open_file(&path, mode) {
+            Ok(file_id) => IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: Vec::new(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::Interface(Box::new(FileHandle::new(
+                    file_id, mode,
+                )))],
+                always_move_handles: false,
+            },
+            Err(rc) => IpcResponse::err(rc),
+        }
+    }
+
+    fn handle_open_directory(&self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        let path = match parse_path_x(req, 0) {
+            Ok(p) => p,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+        let Some(raw_mode) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let mode = match SdOpenDirMode::from_raw(raw_mode) {
+            Ok(m) => m,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+        if let Err(rc) = self.dir_tracker.try_acquire() {
+            return IpcResponse::err(rc);
+        }
+        match ctx.sd_fs().list_dir(&path, mode) {
+            Ok(entries) => IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: Vec::new(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::Interface(Box::new(DirectoryHandle::new(
+                    entries,
+                    Arc::clone(&self.dir_tracker),
+                )))],
+                always_move_handles: false,
+            },
+            Err(rc) => {
+                self.dir_tracker.release();
+                IpcResponse::err(rc)
+            }
+        }
+    }
+}
+
+impl ServiceHandler for FileSystem {
+    fn service_name(&self) -> &'static str {
+        "fsp-srv"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "fsp-srv::IFileSystem"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        FSP_FILESYSTEM_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => Self::handle_create_file(ctx, req),
+            1 => match parse_path_x(req, 0).and_then(|p| ctx.sd_fs().delete_file(&p)) {
+                Ok(()) => IpcResponse::ok(),
+                Err(rc) => IpcResponse::err(rc),
+            },
+            2 => match parse_path_x(req, 0).and_then(|p| ctx.sd_fs().create_dir(&p)) {
+                Ok(()) => IpcResponse::ok(),
+                Err(rc) => IpcResponse::err(rc),
+            },
+            3 => match parse_path_x(req, 0).and_then(|p| ctx.sd_fs().delete_dir(&p)) {
+                Ok(()) => IpcResponse::ok(),
+                Err(rc) => IpcResponse::err(rc),
+            },
+            4 => match parse_path_x(req, 0).and_then(|p| ctx.sd_fs().delete_dir_recursively(&p)) {
+                Ok(()) => IpcResponse::ok(),
+                Err(rc) => IpcResponse::err(rc),
+            },
+            5 => {
+                let res = parse_path_x(req, 0).and_then(|old| {
+                    let new = parse_path_x(req, 1)?;
+                    ctx.sd_fs().rename_file(&old, &new)
+                });
+                match res {
+                    Ok(()) => IpcResponse::ok(),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            6 => {
+                let res = parse_path_x(req, 0).and_then(|old| {
+                    let new = parse_path_x(req, 1)?;
+                    ctx.sd_fs().rename_dir(&old, &new)
+                });
+                match res {
+                    Ok(()) => IpcResponse::ok(),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            7 => match parse_path_x(req, 0).and_then(|p| ctx.sd_fs().entry_type(&p)) {
+                Ok(ty) => IpcResponse::ok_raw((ty as u32).to_le_bytes().to_vec()),
+                Err(rc) => IpcResponse::err(rc),
+            },
+            8 => Self::handle_open_file(ctx, req),
+            9 => self.handle_open_directory(ctx, req),
+            10 => IpcResponse::ok(),
+            11 => match parse_path_x(req, 0).and_then(|p| ctx.sd_fs().free_space(&p)) {
+                Ok(bytes) => {
+                    let signed = i64::try_from(bytes).unwrap_or(i64::MAX);
+                    IpcResponse::ok_raw(signed.to_le_bytes().to_vec())
+                }
+                Err(rc) => IpcResponse::err(rc),
+            },
+            12 => match parse_path_x(req, 0).and_then(|p| ctx.sd_fs().total_space(&p)) {
+                Ok(bytes) => {
+                    let signed = i64::try_from(bytes).unwrap_or(i64::MAX);
+                    IpcResponse::ok_raw(signed.to_le_bytes().to_vec())
+                }
+                Err(rc) => IpcResponse::err(rc),
+            },
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+/// Horizon OS `fsp-srv::IFile` sub-interface owning a single open [`SdFileId`].
+#[derive(Debug)]
+pub struct FileHandle {
+    file_id: SdFileId,
+    mode: SdOpenMode,
+    closed: bool,
+}
+
+impl FileHandle {
+    /// Wraps an already-opened [`SdFileId`] and its validated [`SdOpenMode`].
+    #[must_use]
+    pub const fn new(file_id: SdFileId, mode: SdOpenMode) -> Self {
+        Self {
+            file_id,
+            mode,
+            closed: false,
+        }
+    }
+
+    fn handle_read(&self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        if !self.mode.can_read() {
+            return IpcResponse::err(ResultCode::FS_READ_NOT_PERMITTED);
+        }
+        // Raw layout: option: u32 (0..4), pad: u32 (4..8), offset: i64 (8..16), size: i64 (16..24).
+        let Some(_option) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(raw_offset) = read_i64_le(req.raw_in, 8) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(raw_size) = read_i64_le(req.raw_in, 16) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(&out_cap) = req.buffer_b_lens.first() else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+
+        let Ok(offset) = u64::try_from(raw_offset) else {
+            return IpcResponse::err(ResultCode::FS_INVALID_OFFSET);
+        };
+        let Ok(size_u64) = u64::try_from(raw_size) else {
+            return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+        };
+        let Ok(size) = usize::try_from(size_u64) else {
+            return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+        };
+        if size > out_cap {
+            return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+        }
+
+        let mut buf = vec![0u8; size];
+        match ctx.sd_fs().read_file(self.file_id, offset, &mut buf) {
+            Ok(bytes_read) => {
+                buf.truncate(bytes_read);
+                let Ok(read_i64) = i64::try_from(bytes_read) else {
+                    return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+                };
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: read_i64.to_le_bytes().to_vec(),
+                    out_buffers_b: vec![(0, buf)],
+                    out_buffers_c: Vec::new(),
+                    out_objects: Vec::new(),
+                    always_move_handles: false,
+                }
+            }
+            Err(rc) => IpcResponse::err(rc),
+        }
+    }
+
+    fn handle_write(&self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        if !self.mode.can_write() {
+            return IpcResponse::err(ResultCode::FS_WRITE_NOT_PERMITTED);
+        }
+        // Raw layout: option: u32 (0..4, bit 0 = Flush), pad (4..8), offset: i64 (8..16), size: i64 (16..24).
+        let Some(option) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(raw_offset) = read_i64_le(req.raw_in, 8) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(raw_size) = read_i64_le(req.raw_in, 16) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(in_buf) = req.buffers_a.first() else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+
+        let Ok(offset) = u64::try_from(raw_offset) else {
+            return IpcResponse::err(ResultCode::FS_INVALID_OFFSET);
+        };
+        let Ok(size_u64) = u64::try_from(raw_size) else {
+            return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+        };
+        if offset.checked_add(size_u64).is_none() {
+            return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+        }
+        let Ok(size) = usize::try_from(size_u64) else {
+            return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+        };
+        let Some(src) = in_buf.get(..size) else {
+            return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+        };
+
+        let flush = (option & 1) != 0;
+        match ctx.sd_fs().write_file(self.file_id, offset, src, flush) {
+            Ok(()) => IpcResponse::ok(),
+            Err(rc) => IpcResponse::err(rc),
+        }
+    }
+
+    fn handle_set_size(&self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        if !self.mode.can_write() {
+            return IpcResponse::err(ResultCode::FS_WRITE_NOT_PERMITTED);
+        }
+        let Some(raw_size) = read_i64_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(size) = u64::try_from(raw_size) else {
+            return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+        };
+        match ctx.sd_fs().set_file_size(self.file_id, size) {
+            Ok(()) => IpcResponse::ok(),
+            Err(rc) => IpcResponse::err(rc),
+        }
+    }
+
+    fn handle_get_size(&self, ctx: &mut IpcContext<'_>) -> IpcResponse {
+        match ctx.sd_fs().get_file_size(self.file_id) {
+            Ok(size) => {
+                let Ok(signed) = i64::try_from(size) else {
+                    return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+                };
+                IpcResponse::ok_raw(signed.to_le_bytes().to_vec())
+            }
+            Err(rc) => IpcResponse::err(rc),
+        }
+    }
+}
+
+impl ServiceHandler for FileHandle {
+    fn service_name(&self) -> &'static str {
+        "fsp-srv"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "fsp-srv::IFile"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        FSP_FILE_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => self.handle_read(ctx, req),
+            1 => self.handle_write(ctx, req),
+            2 => match ctx.sd_fs().flush_file(self.file_id) {
+                Ok(()) => IpcResponse::ok(),
+                Err(rc) => IpcResponse::err(rc),
+            },
+            3 => self.handle_set_size(ctx, req),
+            4 => self.handle_get_size(ctx),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        if !self.closed {
+            self.closed = true;
+            ctx.sd_fs().close_file(self.file_id);
+        }
+    }
+}
+
+/// Horizon OS `fsp-srv::IDirectory` sub-interface holding an immutable snapshot and cursor.
+#[derive(Debug)]
+pub struct DirectoryHandle {
+    entries: Vec<SdDirEntry>,
+    next_idx: usize,
+    dir_tracker: Arc<OpenDirTracker>,
+    closed: bool,
+}
+
+impl DirectoryHandle {
+    /// Creates a new `IDirectory` snapshot cursor bound to `dir_tracker`.
+    #[must_use]
+    pub const fn new(entries: Vec<SdDirEntry>, dir_tracker: Arc<OpenDirTracker>) -> Self {
+        Self {
+            entries,
+            next_idx: 0,
+            dir_tracker,
+            closed: false,
+        }
+    }
+
+    fn handle_read(&mut self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(&out_cap) = req.buffer_b_lens.first() else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let max_entries = out_cap / DIRECTORY_ENTRY_SIZE;
+        let remaining = self.entries.len().saturating_sub(self.next_idx);
+        let count = max_entries.min(remaining);
+
+        let Some(total_bytes) = count.checked_mul(DIRECTORY_ENTRY_SIZE) else {
+            return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+        };
+        let mut out_bytes = vec![0u8; total_bytes];
+
+        let Some(end_idx) = self.next_idx.checked_add(count) else {
+            return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+        };
+        if let Some(slice) = self.entries.get(self.next_idx..end_idx) {
+            for (slot_idx, entry) in slice.iter().enumerate() {
+                if let Some(base) = slot_idx.checked_mul(DIRECTORY_ENTRY_SIZE)
+                    && let Some(slot) =
+                        out_bytes.get_mut(base..base.saturating_add(DIRECTORY_ENTRY_SIZE))
+                {
+                    encode_directory_entry(entry, slot);
+                }
+            }
+        }
+        self.next_idx = end_idx;
+
+        let Ok(count_i64) = i64::try_from(count) else {
+            return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+        };
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: count_i64.to_le_bytes().to_vec(),
+            out_buffers_b: vec![(0, out_bytes)],
+            out_buffers_c: Vec::new(),
+            out_objects: Vec::new(),
+            always_move_handles: false,
+        }
+    }
+}
+
+impl ServiceHandler for DirectoryHandle {
+    fn service_name(&self) -> &'static str {
+        "fsp-srv"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "fsp-srv::IDirectory"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        FSP_DIRECTORY_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => self.handle_read(req),
+            1 => {
+                let remaining = self.entries.len().saturating_sub(self.next_idx);
+                let Ok(count_i64) = i64::try_from(remaining) else {
+                    return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+                };
+                IpcResponse::ok_raw(count_i64.to_le_bytes().to_vec())
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, _ctx: &mut IpcContext<'_>) {
+        if !self.closed {
+            self.closed = true;
+            self.dir_tracker.release();
+        }
+    }
+}
+
+/// Encodes one [`SdDirEntry`] into its `0x310`-byte Horizon OS wire representation.
+fn encode_directory_entry(entry: &SdDirEntry, dst: &mut [u8]) {
+    let name_bytes = entry.name.as_bytes();
+    let copy_len = name_bytes.len().min(FS_MAX_PATH_LEN);
+    if let (Some(src), Some(name_dst)) = (name_bytes.get(..copy_len), dst.get_mut(..copy_len)) {
+        name_dst.copy_from_slice(src);
+    }
+    if let Some(ty_byte) = dst.get_mut(DIRECTORY_ENTRY_TYPE_OFFSET) {
+        *ty_byte = match entry.entry_type {
+            SdEntryType::Directory => 0,
+            SdEntryType::File => 1,
+        };
+    }
+    let file_size_i64 = i64::try_from(entry.file_size).unwrap_or(i64::MAX);
+    if let Some(sz_dst) =
+        dst.get_mut(DIRECTORY_ENTRY_SIZE_OFFSET..DIRECTORY_ENTRY_SIZE_OFFSET.saturating_add(8))
+    {
+        sz_dst.copy_from_slice(&file_size_i64.to_le_bytes());
+    }
+}
+
+fn parse_path_x(req: &IpcRequest<'_>, index: usize) -> Result<NormalizedSdPath, ResultCode> {
+    let raw = req
+        .buffers_x
+        .get(index)
+        .ok_or(ResultCode::CMIF_INVALID_IN_RAW_SIZE)?;
+    NormalizedSdPath::parse(raw)
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+fn read_i64_le(bytes: &[u8], offset: usize) -> Option<i64> {
+    let end = offset.checked_add(8)?;
+    let slice = bytes.get(offset..end)?;
+    let arr: [u8; 8] = slice.try_into().ok()?;
+    Some(i64::from_le_bytes(arr))
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "unit tests exercise multi-step end-to-end CMIF file/dir sequences"
+)]
+mod tests {
+    use std::sync::Arc;
+
+    use viberden_hw_spec::PlatformFacts;
+
+    use super::*;
+    use crate::ipc::wire::{BufferDescriptorABW, BufferDescriptorX};
+    use crate::ipc::{IpcBridge, IpcRouter, ServiceGapKind};
+    use crate::services::sd_fs::{FS_MAX_PATH, SdOpenDirMode, SdOpenMode};
+    use crate::services::test_harness::{
+        BUF_A0_VA, BUF_B0_VA, BUF_X0_VA, BUF_X1_VA, MockGuestMem, build_cmif_req, make_kernel,
+        open_direct_session, resolve_move_session, send_cmif,
+    };
+
+    fn write_path_x(mem: &mut MockGuestMem, va: u64, path: &str) -> BufferDescriptorX {
+        let mut buf = vec![0u8; FS_MAX_PATH];
+        buf[..path.len()].copy_from_slice(path.as_bytes());
+        mem.write_raw(va, &buf);
+        BufferDescriptorX {
+            counter: 0,
+            address: va,
+            size: u16::try_from(FS_MAX_PATH).expect("FS_MAX_PATH fits u16"),
+        }
+    }
+
+    fn setup_fsp() -> (
+        crate::svc::KernelState,
+        viberden_types::KernelObjectHandle,
+        IpcRouter,
+        MockGuestMem,
+        viberden_types::KernelObjectHandle,
+    ) {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let tracker = Arc::new(OpenDirTracker::default());
+        router
+            .registry_mut()
+            .register("fsp-srv", move || {
+                Box::new(FileSystemProxy::with_dir_tracker(Arc::clone(&tracker)))
+            })
+            .expect("register fsp-srv");
+        let (_gh, sess) = open_direct_session(&mut kernel, &mut router, "fsp-srv");
+        let mem = MockGuestMem::new();
+        (kernel, caller, router, mem, sess)
+    }
+
+    #[test]
+    fn fsp_proxy_set_process_access_log_and_unimplemented() {
+        let (mut kernel, caller, mut router, mut mem, fsp_sess) = setup_fsp();
+
+        // SetCurrentProcess without send_pid fails.
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]);
+        let resp = send_cmif(&mut router, &mut kernel, caller, fsp_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::FS_INVALID_ARGUMENT);
+
+        // SetCurrentProcess with send_pid succeeds.
+        let req = build_cmif_req(true, &[], &[], &[], &[], &[], 1, &[0u8; 8]);
+        let resp = send_cmif(&mut router, &mut kernel, caller, fsp_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+
+        // GetGlobalAccessLogMode (1005) -> 0.
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 1005, &[]);
+        let resp = send_cmif(&mut router, &mut kernel, caller, fsp_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            u32::from_le_bytes(resp.raw_out[..4].try_into().expect("u32")),
+            0
+        );
+
+        // OutputAccessLogToSdCard (1006) -> StubOk recorded in ServiceGapReport.
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 1006, &[]);
+        let resp = send_cmif(&mut router, &mut kernel, caller, fsp_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        let stub_entry = router
+            .gaps()
+            .ranked_entries()
+            .into_iter()
+            .find(|e| e.key.cmd_id == 1006 && e.key.gap_kind == ServiceGapKind::StubOkCommand);
+        assert!(stub_entry.is_some());
+
+        // Unknown command -> KERNEL_NOT_IMPLEMENTED + recorded.
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 9999, &[]);
+        let resp = send_cmif(&mut router, &mut kernel, caller, fsp_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::KERNEL_NOT_IMPLEMENTED);
+        let unimpl = router.gaps().ranked_entries().into_iter().find(|e| {
+            e.key.cmd_id == 9999 && e.key.gap_kind == ServiceGapKind::UnimplementedCommand
+        });
+        assert!(unimpl.is_some());
+    }
+
+    #[test]
+    fn fsp_sd_file_full_roundtrip_and_directory_entry_layout() {
+        let (mut kernel, caller, mut router, mut mem, proxy_sess) = setup_fsp();
+
+        // OpenSdCardFileSystem (18)
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 18, &[]);
+        let resp = send_cmif(&mut router, &mut kernel, caller, proxy_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        assert_eq!(resp.move_handles.len(), 1);
+        let fs_sess = resolve_move_session(&kernel, resp.move_handles[0]);
+
+        // CreateFile in nonexistent parent fails with FS_PATH_NOT_FOUND.
+        let x0 = write_path_x(&mut mem, BUF_X0_VA, "/nxdiag/report.json");
+        let mut create_raw = Vec::new();
+        create_raw.extend_from_slice(&0_u32.to_le_bytes()); // option = 0
+        create_raw.extend_from_slice(&0xDEAD_BEEF_u32.to_le_bytes()); // pad ignored
+        create_raw.extend_from_slice(&16_i64.to_le_bytes()); // size = 16
+        let req = build_cmif_req(false, &[], &[x0], &[], &[], &[], 0, &create_raw);
+        let resp = send_cmif(&mut router, &mut kernel, caller, fs_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::FS_PATH_NOT_FOUND);
+
+        // CreateDirectory "/nxdiag" (2)
+        let x0 = write_path_x(&mut mem, BUF_X0_VA, "/nxdiag");
+        let req = build_cmif_req(false, &[], &[x0], &[], &[], &[], 2, &[]);
+        let resp = send_cmif(&mut router, &mut kernel, caller, fs_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+
+        // CreateFile with invalid option (> 1) fails.
+        let x0 = write_path_x(&mut mem, BUF_X0_VA, "/nxdiag/report.json");
+        let mut bad_opt = Vec::new();
+        bad_opt.extend_from_slice(&2_u32.to_le_bytes());
+        bad_opt.extend_from_slice(&0_u32.to_le_bytes());
+        bad_opt.extend_from_slice(&16_i64.to_le_bytes());
+        let req = build_cmif_req(false, &[], &[x0], &[], &[], &[], 0, &bad_opt);
+        let resp = send_cmif(&mut router, &mut kernel, caller, fs_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::FS_INVALID_ARGUMENT);
+
+        // CreateFile with negative size fails.
+        let mut neg_sz = Vec::new();
+        neg_sz.extend_from_slice(&0_u32.to_le_bytes());
+        neg_sz.extend_from_slice(&0_u32.to_le_bytes());
+        neg_sz.extend_from_slice(&(-1_i64).to_le_bytes());
+        let req = build_cmif_req(false, &[], &[x0], &[], &[], &[], 0, &neg_sz);
+        let resp = send_cmif(&mut router, &mut kernel, caller, fs_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::FS_INVALID_SIZE);
+
+        // CreateFile "/nxdiag/report.json" size 16 succeeds.
+        let req = build_cmif_req(false, &[], &[x0], &[], &[], &[], 0, &create_raw);
+        let resp = send_cmif(&mut router, &mut kernel, caller, fs_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+
+        // GetEntryType (7) -> Directory (0) for "/nxdiag", File (1) for "/nxdiag/report.json".
+        let x_dir = write_path_x(&mut mem, BUF_X0_VA, "/nxdiag");
+        let req = build_cmif_req(false, &[], &[x_dir], &[], &[], &[], 7, &[]);
+        let resp = send_cmif(&mut router, &mut kernel, caller, fs_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            u32::from_le_bytes(resp.raw_out[..4].try_into().expect("u32")),
+            0
+        );
+        let x_file = write_path_x(&mut mem, BUF_X0_VA, "/nxdiag/report.json");
+        let req = build_cmif_req(false, &[], &[x_file], &[], &[], &[], 7, &[]);
+        let resp = send_cmif(&mut router, &mut kernel, caller, fs_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            u32::from_le_bytes(resp.raw_out[..4].try_into().expect("u32")),
+            1
+        );
+
+        // OpenFile (8) with Read | Write | AllowAppend.
+        let open_mode = SdOpenMode::READ | SdOpenMode::WRITE | SdOpenMode::ALLOW_APPEND;
+        let req = build_cmif_req(
+            false,
+            &[],
+            &[x_file],
+            &[],
+            &[],
+            &[],
+            8,
+            &open_mode.to_le_bytes(),
+        );
+        let resp = send_cmif(&mut router, &mut kernel, caller, fs_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        let file_sess = resolve_move_session(&kernel, resp.move_handles[0]);
+
+        // Write (1) 20 bytes at offset 0 (extends from 16 -> 20 via AllowAppend).
+        let payload = b"{\"status\":\"ok-1234\"}";
+        assert_eq!(payload.len(), 20);
+        mem.write_raw(BUF_A0_VA, payload);
+        let desc_a = BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: 20,
+            flags: 0,
+        };
+        let mut write_raw = Vec::new();
+        write_raw.extend_from_slice(&1_u32.to_le_bytes()); // option = Flush
+        write_raw.extend_from_slice(&0_u32.to_le_bytes());
+        write_raw.extend_from_slice(&0_i64.to_le_bytes()); // offset = 0
+        write_raw.extend_from_slice(&20_i64.to_le_bytes()); // size = 20
+        let req = build_cmif_req(false, &[], &[], &[desc_a], &[], &[], 1, &write_raw);
+        let resp = send_cmif(&mut router, &mut kernel, caller, file_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+
+        // Flush (2) & GetSize (4) == 20.
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, file_sess, &mut mem, &req).result,
+            ResultCode::SUCCESS
+        );
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]);
+        let resp = send_cmif(&mut router, &mut kernel, caller, file_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i64::from_le_bytes(resp.raw_out[..8].try_into().expect("i64")),
+            20
+        );
+
+        // Read (0) 20 bytes at offset 0 -> matches payload.
+        let desc_b = BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 32,
+            flags: 0,
+        };
+        let mut read_raw = Vec::new();
+        read_raw.extend_from_slice(&0_u32.to_le_bytes());
+        read_raw.extend_from_slice(&0_u32.to_le_bytes());
+        read_raw.extend_from_slice(&0_i64.to_le_bytes());
+        read_raw.extend_from_slice(&20_i64.to_le_bytes());
+        let req = build_cmif_req(false, &[], &[], &[], &[desc_b], &[], 0, &read_raw);
+        let resp = send_cmif(&mut router, &mut kernel, caller, file_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i64::from_le_bytes(resp.raw_out[..8].try_into().expect("i64")),
+            20
+        );
+        assert_eq!(mem.read_raw(BUF_B0_VA, 20), payload);
+
+        // Read at offset == file_size -> Ok(0); offset > file_size -> FS_OUT_OF_RANGE.
+        let mut eof_raw = Vec::new();
+        eof_raw.extend_from_slice(&0_u32.to_le_bytes());
+        eof_raw.extend_from_slice(&0_u32.to_le_bytes());
+        eof_raw.extend_from_slice(&20_i64.to_le_bytes());
+        eof_raw.extend_from_slice(&8_i64.to_le_bytes());
+        let req = build_cmif_req(false, &[], &[], &[], &[desc_b], &[], 0, &eof_raw);
+        let resp = send_cmif(&mut router, &mut kernel, caller, file_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i64::from_le_bytes(resp.raw_out[..8].try_into().expect("i64")),
+            0
+        );
+
+        let mut past_raw = Vec::new();
+        past_raw.extend_from_slice(&0_u32.to_le_bytes());
+        past_raw.extend_from_slice(&0_u32.to_le_bytes());
+        past_raw.extend_from_slice(&21_i64.to_le_bytes());
+        past_raw.extend_from_slice(&8_i64.to_le_bytes());
+        let req = build_cmif_req(false, &[], &[], &[], &[desc_b], &[], 0, &past_raw);
+        let resp = send_cmif(&mut router, &mut kernel, caller, file_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::FS_OUT_OF_RANGE);
+
+        // SetSize (3) -> 24 bytes (zero-extended).
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 3, &24_i64.to_le_bytes());
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, file_sess, &mut mem, &req).result,
+            ResultCode::SUCCESS
+        );
+
+        // Deleting while open fails with FS_TARGET_LOCKED.
+        let req = build_cmif_req(false, &[], &[x_file], &[], &[], &[], 1, &[]);
+        let resp = send_cmif(&mut router, &mut kernel, caller, fs_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::FS_TARGET_LOCKED);
+
+        // Reclaim file_sess triggers IFile::on_close -> releases SdFileId!
+        router.reclaim_session(&mut kernel, file_sess);
+
+        // OpenDirectory "/nxdiag" (9) and verify DirectoryEntry layout (0x310 B).
+        let dir_mode = SdOpenDirMode::DIRECTORY | SdOpenDirMode::FILE;
+        let x_dir = write_path_x(&mut mem, BUF_X0_VA, "/nxdiag");
+        let req = build_cmif_req(
+            false,
+            &[],
+            &[x_dir],
+            &[],
+            &[],
+            &[],
+            9,
+            &dir_mode.to_le_bytes(),
+        );
+        let resp = send_cmif(&mut router, &mut kernel, caller, fs_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        let dir_sess = resolve_move_session(&kernel, resp.move_handles[0]);
+
+        // GetEntryCount (1) == 1.
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]);
+        let resp = send_cmif(&mut router, &mut kernel, caller, dir_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i64::from_le_bytes(resp.raw_out[..8].try_into().expect("i64")),
+            1
+        );
+
+        // Read (0) into 2 * 0x310 buffer -> count == 1, exact offsets 0x304 and 0x308.
+        let desc_dir_b = BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: u64::try_from(DIRECTORY_ENTRY_SIZE * 2).expect("size"),
+            flags: 0,
+        };
+        let req = build_cmif_req(false, &[], &[], &[], &[desc_dir_b], &[], 0, &[]);
+        let resp = send_cmif(&mut router, &mut kernel, caller, dir_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i64::from_le_bytes(resp.raw_out[..8].try_into().expect("i64")),
+            1
+        );
+        let entry_bytes = mem.read_raw(BUF_B0_VA, DIRECTORY_ENTRY_SIZE);
+        assert_eq!(&entry_bytes[..11], b"report.json");
+        assert_eq!(entry_bytes[11], 0);
+        assert_eq!(entry_bytes[DIRECTORY_ENTRY_TYPE_OFFSET], 1); // File
+        assert_eq!(
+            i64::from_le_bytes(
+                entry_bytes[DIRECTORY_ENTRY_SIZE_OFFSET..DIRECTORY_ENTRY_SIZE_OFFSET + 8]
+                    .try_into()
+                    .expect("i64")
+            ),
+            24
+        );
+
+        // GetEntryCount (1) now == 0.
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]);
+        let resp = send_cmif(&mut router, &mut kernel, caller, dir_sess, &mut mem, &req);
+        assert_eq!(
+            i64::from_le_bytes(resp.raw_out[..8].try_into().expect("i64")),
+            0
+        );
+        router.reclaim_session(&mut kernel, dir_sess);
+
+        // RenameFile (5), Commit (10), GetFreeSpaceSize (11), GetTotalSpaceSize (12),
+        // DeleteFile (1), RenameDirectory (6), DeleteDirectory (3), DeleteDirectoryRecursively (4).
+        let x_old = write_path_x(&mut mem, BUF_X0_VA, "/nxdiag/report.json");
+        let x_new = write_path_x(&mut mem, BUF_X1_VA, "/nxdiag/final.json");
+        let req = build_cmif_req(false, &[], &[x_old, x_new], &[], &[], &[], 5, &[]);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, fs_sess, &mut mem, &req).result,
+            ResultCode::SUCCESS
+        );
+
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 10, &[]);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, fs_sess, &mut mem, &req).result,
+            ResultCode::SUCCESS
+        );
+
+        let x_root = write_path_x(&mut mem, BUF_X0_VA, "/");
+        let req = build_cmif_req(false, &[], &[x_root], &[], &[], &[], 11, &[]);
+        let free_resp = send_cmif(&mut router, &mut kernel, caller, fs_sess, &mut mem, &req);
+        assert_eq!(free_resp.result, ResultCode::SUCCESS);
+        let free_bytes = i64::from_le_bytes(free_resp.raw_out[..8].try_into().expect("i64"));
+
+        let req = build_cmif_req(false, &[], &[x_root], &[], &[], &[], 12, &[]);
+        let total_resp = send_cmif(&mut router, &mut kernel, caller, fs_sess, &mut mem, &req);
+        assert_eq!(total_resp.result, ResultCode::SUCCESS);
+        let total_bytes = i64::from_le_bytes(total_resp.raw_out[..8].try_into().expect("i64"));
+        assert_eq!(total_bytes - free_bytes, 24);
+
+        let x_final = write_path_x(&mut mem, BUF_X0_VA, "/nxdiag/final.json");
+        let req = build_cmif_req(false, &[], &[x_final], &[], &[], &[], 1, &[]);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, fs_sess, &mut mem, &req).result,
+            ResultCode::SUCCESS
+        );
+
+        let x_dir_src = write_path_x(&mut mem, BUF_X0_VA, "/nxdiag");
+        let x_dir_dst = write_path_x(&mut mem, BUF_X1_VA, "/nxdiag2");
+        let req = build_cmif_req(false, &[], &[x_dir_src, x_dir_dst], &[], &[], &[], 6, &[]);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, fs_sess, &mut mem, &req).result,
+            ResultCode::SUCCESS
+        );
+
+        let x_d2 = write_path_x(&mut mem, BUF_X0_VA, "/nxdiag2");
+        let req = build_cmif_req(false, &[], &[x_d2], &[], &[], &[], 3, &[]);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, fs_sess, &mut mem, &req).result,
+            ResultCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn fsp_open_file_and_dir_caps_release_cleanly_on_close() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let tracker = Arc::new(OpenDirTracker::new(2));
+        let tracker_check = Arc::clone(&tracker);
+        router
+            .registry_mut()
+            .register("fsp-srv", move || {
+                Box::new(FileSystemProxy::with_dir_tracker(Arc::clone(&tracker)))
+            })
+            .expect("register");
+        let (_gh, proxy_sess) = open_direct_session(&mut kernel, &mut router, "fsp-srv");
+        let mut mem = MockGuestMem::new();
+
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 18, &[]);
+        let resp = send_cmif(&mut router, &mut kernel, caller, proxy_sess, &mut mem, &req);
+        let fs_sess = resolve_move_session(&kernel, resp.move_handles[0]);
+
+        let x_root = write_path_x(&mut mem, BUF_X0_VA, "/");
+        let dir_mode = SdOpenDirMode::DIRECTORY | SdOpenDirMode::FILE;
+        let open_dir_req = build_cmif_req(
+            false,
+            &[],
+            &[x_root],
+            &[],
+            &[],
+            &[],
+            9,
+            &dir_mode.to_le_bytes(),
+        );
+
+        let r1 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fs_sess,
+            &mut mem,
+            &open_dir_req,
+        );
+        let d1 = resolve_move_session(&kernel, r1.move_handles[0]);
+        let r2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fs_sess,
+            &mut mem,
+            &open_dir_req,
+        );
+        let d2 = resolve_move_session(&kernel, r2.move_handles[0]);
+        assert_eq!(tracker_check.open_count(), 2);
+
+        // 3rd open exceeds cap of 2 -> KERNEL_OUT_OF_RESOURCE.
+        let d3_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fs_sess,
+            &mut mem,
+            &open_dir_req,
+        );
+        assert_eq!(d3_resp.result, ResultCode::KERNEL_OUT_OF_RESOURCE);
+
+        // Closing d1 frees a slot.
+        router.reclaim_session(&mut kernel, d1);
+        assert_eq!(tracker_check.open_count(), 1);
+        let d3_ok = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fs_sess,
+            &mut mem,
+            &open_dir_req,
+        );
+        assert_eq!(d3_ok.result, ResultCode::SUCCESS);
+        let d3 = resolve_move_session(&kernel, d3_ok.move_handles[0]);
+        router.reclaim_session(&mut kernel, d2);
+        router.reclaim_session(&mut kernel, d3);
+        assert_eq!(tracker_check.open_count(), 0);
+    }
+}

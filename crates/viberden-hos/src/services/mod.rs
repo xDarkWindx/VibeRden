@@ -1,7 +1,358 @@
 //! Horizon OS pure Layer 1 HLE services (`#![forbid(unsafe_code)]`).
 //!
 //! Houses the pure virtual SD card filesystem contract ([`sd_fs`]) shared by `MemorySdFs`
-//! (Layer 1) and `HostSdFs` (Layer 3), and will host `fsp-srv`, `set`, `time`, `applet`,
-//! `hid`, and `apm` in subsequent waves.
+//! (Layer 1) and `HostSdFs` (Layer 3), and the Horizon OS service implementations.
 
+pub mod fsp_srv;
 pub mod sd_fs;
+
+#[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    clippy::too_many_arguments,
+    dead_code,
+    reason = "shared unit test harness for HOS services"
+)]
+pub(crate) mod test_harness {
+    use std::collections::BTreeMap;
+
+    use viberden_hw_spec::{DramLayout, PlatformFacts};
+    use viberden_memory_model::{
+        GuestAccessError, GuestMemoryAccess, KernelZeroKind, MappingEpochClock,
+    };
+    use viberden_types::{ByteLen, GuestPAddr, GuestVAddr, KernelObjectHandle, TitleId, WriterId};
+
+    use crate::handle_table::GuestHandle;
+    use crate::ipc::wire::{
+        BufferCFlags, BufferDescriptorABW, BufferDescriptorC, BufferDescriptorX,
+        CMIF_ALIGNMENT_WORDS, CMIF_IN_MAGIC, CommandHeader, CommandType, IPC_BUFFER_SIZE,
+    };
+    use crate::ipc::{IpcBridge, IpcRouter};
+    use crate::memory_types::{AddressSpaceKind, RegionBounds};
+    use crate::page_table::{HOS_ASLR_START_39, PageTableConfig};
+    use crate::result::ResultCode;
+    use crate::svc::{KernelConfig, KernelState};
+
+    #[derive(Debug, Default)]
+    pub(crate) struct MockGuestMem {
+        pages: BTreeMap<u64, Vec<u8>>,
+    }
+
+    impl MockGuestMem {
+        pub(crate) fn new() -> Self {
+            Self::default()
+        }
+
+        pub(crate) fn write_raw(&mut self, addr: u64, data: &[u8]) {
+            for (i, &b) in data.iter().enumerate() {
+                let a = addr.wrapping_add(i as u64);
+                let page_base = a & !0xFFF;
+                let off = usize::try_from(a & 0xFFF).unwrap_or(0);
+                let page = self.pages.entry(page_base).or_insert_with(|| vec![0; 4096]);
+                if let Some(slot) = page.get_mut(off) {
+                    *slot = b;
+                }
+            }
+        }
+
+        pub(crate) fn read_raw(&self, addr: u64, len: usize) -> Vec<u8> {
+            let mut out = vec![0u8; len];
+            for (i, dst) in out.iter_mut().enumerate() {
+                let a = addr.wrapping_add(i as u64);
+                let page_base = a & !0xFFF;
+                let off = usize::try_from(a & 0xFFF).unwrap_or(0);
+                if let Some(page) = self.pages.get(&page_base)
+                    && let Some(&b) = page.get(off)
+                {
+                    *dst = b;
+                }
+            }
+            out
+        }
+    }
+
+    impl GuestMemoryAccess for MockGuestMem {
+        fn read_bytes(&mut self, va: GuestVAddr, dst: &mut [u8]) -> Result<(), GuestAccessError> {
+            let data = self.read_raw(va.get(), dst.len());
+            dst.copy_from_slice(&data);
+            Ok(())
+        }
+
+        fn write_bytes(
+            &mut self,
+            va: GuestVAddr,
+            _writer: WriterId,
+            src: &[u8],
+        ) -> Result<(), GuestAccessError> {
+            self.write_raw(va.get(), src);
+            Ok(())
+        }
+
+        fn zero_range(
+            &mut self,
+            va: GuestVAddr,
+            len: ByteLen,
+            _writer: WriterId,
+        ) -> Result<(), GuestAccessError> {
+            let n = usize::try_from(len.get()).unwrap_or(0);
+            self.write_raw(va.get(), &vec![0u8; n]);
+            Ok(())
+        }
+
+        fn kernel_zero_range(
+            &mut self,
+            va: GuestVAddr,
+            len: ByteLen,
+            writer: WriterId,
+            _kind: KernelZeroKind,
+        ) -> Result<(), GuestAccessError> {
+            self.zero_range(va, len, writer)
+        }
+    }
+
+    pub(crate) const TLS_VA: GuestVAddr = GuestVAddr::new(0x1000_0000);
+    pub(crate) const BUF_X0_VA: u64 = 0x2000_0000;
+    pub(crate) const BUF_X1_VA: u64 = 0x2001_0000;
+    pub(crate) const BUF_A0_VA: u64 = 0x2010_0000;
+    pub(crate) const BUF_B0_VA: u64 = 0x2020_0000;
+    pub(crate) const BUF_C0_VA: u64 = 0x2030_0000;
+    pub(crate) const HID_SHM_PADDR: GuestPAddr = GuestPAddr::new(0x8000_0000);
+    pub(crate) const TIME_SHM_PADDR: GuestPAddr = GuestPAddr::new(0x8004_0000);
+
+    pub(crate) fn make_kernel(platform: PlatformFacts) -> (KernelState, KernelObjectHandle) {
+        let config = KernelConfig {
+            page_table: PageTableConfig {
+                address_space_kind: AddressSpaceKind::Bit64,
+                platform,
+                dram_layout: DramLayout::Gb4,
+                code_range: RegionBounds::new(
+                    GuestVAddr::new(HOS_ASLR_START_39),
+                    ByteLen::new(0x20_0000),
+                ),
+                max_regions: 256,
+            },
+            handle_table_size: 256,
+            max_kernel_objects: 512,
+            max_threads: 32,
+            program_id: TitleId::new(0x0100_0000_0000_1234),
+            process_id: 0x0000_0000_0000_0042,
+        };
+        let mut kernel = KernelState::new(config, MappingEpochClock::new()).expect("kernel init");
+        let caller = kernel
+            .create_event_object(false)
+            .expect("dummy caller object");
+        (kernel, caller)
+    }
+
+    pub(crate) fn open_direct_session(
+        kernel: &mut KernelState,
+        router: &mut IpcRouter,
+        service_name: &str,
+    ) -> (GuestHandle, KernelObjectHandle) {
+        let sess = kernel
+            .create_ipc_session(service_name)
+            .expect("create_ipc_session");
+        let gh = kernel.insert_ipc_handle(sess).expect("insert_ipc_handle");
+        router.attach_port_session(sess, service_name);
+        (gh, sess)
+    }
+
+    pub(crate) fn build_cmif_req(
+        send_pid: bool,
+        copy_handles: &[u32],
+        buffers_x: &[BufferDescriptorX],
+        buffers_a: &[BufferDescriptorABW],
+        buffers_b: &[BufferDescriptorABW],
+        buffers_c: &[BufferDescriptorC],
+        cmd_id: u32,
+        raw_in: &[u8],
+    ) -> [u8; IPC_BUFFER_SIZE] {
+        let mut words = Vec::<u32>::new();
+        let has_handle_desc = send_pid || !copy_handles.is_empty();
+        words.push(0);
+        words.push(0);
+
+        if has_handle_desc {
+            let copy_n = u32::try_from(copy_handles.len()).expect("copy_count");
+            let hd_word = u32::from(send_pid) | (copy_n << 1);
+            words.push(hd_word);
+            if send_pid {
+                words.push(0);
+                words.push(0);
+            }
+            words.extend_from_slice(copy_handles);
+        }
+
+        for x in buffers_x {
+            let enc = x.encode();
+            words.extend_from_slice(&enc);
+        }
+        for a in buffers_a {
+            let enc = a.encode();
+            words.extend_from_slice(&enc);
+        }
+        for b in buffers_b {
+            let enc = b.encode();
+            words.extend_from_slice(&enc);
+        }
+
+        let raw_start = words.len();
+        let pad_words =
+            (CMIF_ALIGNMENT_WORDS - (raw_start % CMIF_ALIGNMENT_WORDS)) % CMIF_ALIGNMENT_WORDS;
+        words.extend(std::iter::repeat_n(0, pad_words));
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&CMIF_IN_MAGIC.to_le_bytes());
+        payload.extend_from_slice(&0_u32.to_le_bytes());
+        payload.extend_from_slice(&cmd_id.to_le_bytes());
+        payload.extend_from_slice(&0_u32.to_le_bytes());
+        payload.extend_from_slice(raw_in);
+        while payload.len() % 4 != 0 {
+            payload.push(0);
+        }
+        for chunk in payload.as_chunks::<4>().0 {
+            words.push(u32::from_le_bytes(*chunk));
+        }
+        let post_pad = CMIF_ALIGNMENT_WORDS.saturating_sub(pad_words);
+        words.extend(std::iter::repeat_n(0, post_pad));
+        let data_size_words = u16::try_from(words.len().saturating_sub(raw_start)).expect("words");
+
+        for c in buffers_c {
+            let enc = c.encode();
+            words.extend_from_slice(&enc);
+        }
+
+        let c_flags = match buffers_c.len() {
+            0 => BufferCFlags::Disabled,
+            1 => BufferCFlags::Single,
+            n => BufferCFlags::Multi(u8::try_from(n).expect("c_count")),
+        };
+        let header = CommandHeader {
+            command_type: CommandType::Request,
+            num_buf_x: u8::try_from(buffers_x.len()).expect("x_count"),
+            num_buf_a: u8::try_from(buffers_a.len()).expect("a_count"),
+            num_buf_b: u8::try_from(buffers_b.len()).expect("b_count"),
+            num_buf_w: 0,
+            data_words: data_size_words,
+            c_descriptor_flags: c_flags,
+            enable_handle_descriptor: has_handle_desc,
+        };
+        let [w0, w1] = header.encode();
+        words[0] = w0;
+        words[1] = w1;
+
+        let mut buf = [0u8; IPC_BUFFER_SIZE];
+        for (i, &w) in words.iter().enumerate() {
+            let off = i * 4;
+            buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        buf
+    }
+
+    pub(crate) struct DecodedCmifResp {
+        pub(crate) result: ResultCode,
+        pub(crate) raw_out: Vec<u8>,
+        pub(crate) copy_handles: Vec<u32>,
+        pub(crate) move_handles: Vec<u32>,
+    }
+
+    pub(crate) fn decode_cmif_resp(tls: &[u8]) -> DecodedCmifResp {
+        let w0 = u32::from_le_bytes([tls[0], tls[1], tls[2], tls[3]]);
+        let w1 = u32::from_le_bytes([tls[4], tls[5], tls[6], tls[7]]);
+        let has_hd = (w1 >> 31) != 0;
+        let data_words = usize::try_from(w1 & 0x3FF).unwrap_or(0);
+        let mut word_idx = 2usize;
+        let mut copy_handles = Vec::new();
+        let mut move_handles = Vec::new();
+        if has_hd {
+            let hd = u32::from_le_bytes([
+                tls[word_idx * 4],
+                tls[word_idx * 4 + 1],
+                tls[word_idx * 4 + 2],
+                tls[word_idx * 4 + 3],
+            ]);
+            word_idx += 1;
+            let send_pid = (hd & 1) != 0;
+            let copy_count = usize::try_from((hd >> 1) & 0xF).unwrap_or(0);
+            let move_count = usize::try_from((hd >> 5) & 0xF).unwrap_or(0);
+            if send_pid {
+                word_idx += 2;
+            }
+            for _ in 0..copy_count {
+                let h = u32::from_le_bytes([
+                    tls[word_idx * 4],
+                    tls[word_idx * 4 + 1],
+                    tls[word_idx * 4 + 2],
+                    tls[word_idx * 4 + 3],
+                ]);
+                copy_handles.push(h);
+                word_idx += 1;
+            }
+            for _ in 0..move_count {
+                let h = u32::from_le_bytes([
+                    tls[word_idx * 4],
+                    tls[word_idx * 4 + 1],
+                    tls[word_idx * 4 + 2],
+                    tls[word_idx * 4 + 3],
+                ]);
+                move_handles.push(h);
+                word_idx += 1;
+            }
+        }
+        let x_count = usize::try_from((w0 >> 16) & 0xF).unwrap_or(0);
+        let a_count = usize::try_from((w0 >> 20) & 0xF).unwrap_or(0);
+        let b_count = usize::try_from((w0 >> 24) & 0xF).unwrap_or(0);
+        let w_count = usize::try_from((w0 >> 28) & 0xF).unwrap_or(0);
+        word_idx += x_count * 2 + (a_count + b_count + w_count) * 3;
+        let pad = (CMIF_ALIGNMENT_WORDS - (word_idx % CMIF_ALIGNMENT_WORDS)) % CMIF_ALIGNMENT_WORDS;
+        let sfco_word = word_idx + pad;
+        let off = sfco_word * 4;
+        let result = ResultCode::from_raw(u32::from_le_bytes([
+            tls[off + 8],
+            tls[off + 9],
+            tls[off + 10],
+            tls[off + 11],
+        ]));
+        let total_data_end = (word_idx + data_words) * 4;
+        let raw_start = off + 16;
+        let raw_out = if raw_start <= total_data_end && total_data_end <= tls.len() {
+            tls[raw_start..total_data_end].to_vec()
+        } else {
+            Vec::new()
+        };
+        DecodedCmifResp {
+            result,
+            raw_out,
+            copy_handles,
+            move_handles,
+        }
+    }
+
+    pub(crate) fn send_cmif(
+        router: &mut IpcRouter,
+        kernel: &mut KernelState,
+        caller: KernelObjectHandle,
+        session: KernelObjectHandle,
+        mem: &mut MockGuestMem,
+        frame: &[u8; IPC_BUFFER_SIZE],
+    ) -> DecodedCmifResp {
+        mem.write_raw(TLS_VA.get(), frame);
+        let svc_rc = router.execute_sync_request(kernel, caller, TLS_VA, session, mem);
+        assert_eq!(svc_rc, ResultCode::SUCCESS);
+        decode_cmif_resp(&mem.read_raw(TLS_VA.get(), IPC_BUFFER_SIZE))
+    }
+
+    pub(crate) fn resolve_move_session(
+        kernel: &KernelState,
+        move_handle_raw: u32,
+    ) -> KernelObjectHandle {
+        match kernel
+            .handle_table()
+            .resolve(move_handle_raw)
+            .expect("resolve move handle")
+        {
+            crate::handle_table::ResolvedHandle::Object(obj) => obj,
+            other => panic!("expected Object handle, got {other:?}"),
+        }
+    }
+}

@@ -136,7 +136,7 @@ impl<const WORDS: usize> DirtyMask<WORDS> {
 }
 
 fn bit_mask_u64(index: usize) -> u64 {
-    let [low_byte, ..] = (index & 63).to_le_bytes();
+    let [low_byte, ..] = index.to_le_bytes();
     1_u64.wrapping_shl(u32::from(low_byte))
 }
 

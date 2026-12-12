@@ -119,16 +119,16 @@ impl<const WORDS: usize> DirtyMask<WORDS> {
     pub fn take_dirty_indices(&mut self) -> Vec<usize> {
         let mut indices = Vec::new();
         for (word_idx, word) in self.words.iter_mut().enumerate() {
-            let mut bits = *word;
+            let bits = *word;
             if bits == 0 {
                 continue;
             }
             *word = 0;
             let base = word_idx.wrapping_mul(64);
-            while bits != 0 {
-                let tz = usize::try_from(bits.trailing_zeros()).unwrap_or(0);
-                indices.push(base.wrapping_add(tz));
-                bits &= bits.wrapping_sub(1);
+            for bit in 0..64usize {
+                if (bits & bit_mask_u64(bit)) != 0 {
+                    indices.push(base.wrapping_add(bit));
+                }
             }
         }
         indices
@@ -724,6 +724,19 @@ mod tests {
         assert!(bank.generation() > base_gen);
         assert!(bank.dirty().is_dirty(0x0200));
         assert!(bank.dirty().is_dirty(usize::from(SHADOW_SCRATCH_BASE)));
+        Ok(())
+    }
+
+    #[test]
+    fn provisional_view_rollback_discards_buffered_writes() -> Result<(), MaxwellFrontError> {
+        let mut bank: RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS> =
+            RegisterBank::new();
+        bank.write(0x0200, 0x1111)?;
+        let mut view = Maxwell3dProvisionalView::new(&bank);
+        view.write_provisional(0x0200, 0x2222);
+        assert_eq!(view.read_reg(0x0200), 0x2222);
+        view.rollback();
+        assert_eq!(view.read_reg(0x0200), 0x1111);
         Ok(())
     }
 }

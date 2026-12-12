@@ -894,6 +894,59 @@ mod tests {
     }
 
     #[test]
+    fn fail_closed_on_zero_dst_height_and_surface_dims() -> Result<(), MaxwellFrontError> {
+        let mut eng = Fermi2dEngine::new();
+        let valid_surface = SurfaceSpec {
+            format: 0xD5,
+            linear: 1,
+            block_size: 0,
+            depth: 1,
+            layer: 0,
+            pitch: 256,
+            width: 64,
+            height: 32,
+            va: 0x0010_0000,
+        };
+        write_surface(&mut eng, fermi2d_reg::SRC_BASE, valid_surface)?;
+        write_surface(
+            &mut eng,
+            fermi2d_reg::DST_BASE,
+            SurfaceSpec {
+                va: 0x0020_0000,
+                ..valid_surface
+            },
+        )?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH, 16)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, 0)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_INT, 1)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT, 1)?;
+        assert_eq!(
+            call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0),
+            Err(MaxwellFrontError::InvalidEngineConfig(
+                "2D blit destination rect must be non-negative and non-empty"
+            ))
+        );
+
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, 16)?;
+        call(&mut eng, fermi2d_reg::SRC_BASE.wrapping_add(7), 0)?;
+        assert_eq!(
+            call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0),
+            Err(MaxwellFrontError::InvalidEngineConfig(
+                "2D surface format or dimension is zero"
+            ))
+        );
+        call(&mut eng, fermi2d_reg::SRC_BASE.wrapping_add(7), 32)?;
+        call(&mut eng, fermi2d_reg::SRC_BASE.wrapping_add(3), 0)?;
+        assert_eq!(
+            call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0),
+            Err(MaxwellFrontError::InvalidEngineConfig(
+                "2D surface format or dimension is zero"
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn send_sync_static_assert() {
         fn assert_send_sync<T: Send + Sync + 'static>() {}
         assert_send_sync::<Maxwell2dBlitOp>();

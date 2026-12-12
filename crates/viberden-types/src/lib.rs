@@ -11,9 +11,12 @@
 //! - [`Handle<D>`] (8-byte generational handles for all 9 resource domains) and bounded
 //!   [`SlotMap<D, T>`] with non-wrapping retirement and `ControlFlow` scans.
 //! - [`CachePadded`] for false-sharing isolation without hardcoded alignment literals.
+//! - Pure AArch64 CPU contract types ([`cpu`]): [`CpuContext`], [`Pstate`], [`Fpcr`], [`Fpsr`],
+//!   [`InterruptMask`], [`ActiveInterrupts`], [`CpuMemoryFault`], and [`HaltReason`].
 
 pub mod addr;
 pub mod cache_padded;
+pub mod cpu;
 pub mod facts;
 pub mod handle;
 
@@ -22,6 +25,11 @@ pub use addr::{
     GuestVAddr, HostPageIndex, HostPageSize, PageIndex, SpanSegment, WORD_BYTES, WordCount,
 };
 pub use cache_padded::CachePadded;
+pub use cpu::{
+    ActiveInterrupts, CpuContext, CpuMemoryFault, FpRoundingMode, Fpcr, Fpsr, GPR_COUNT,
+    HaltReason, InternalFaultKind, InterruptMask, MemoryAccessKind, MemoryFaultKind, Pstate,
+    SIMD_COUNT, u128_from_le_u64_pair, u128_to_le_u64_pair,
+};
 pub use facts::{
     ContentEpoch, DepKind, DepTicket, FrameId, GpuFenceSeq, GpuLifetimeEpoch, HostRole,
     InvalidationEvent, InvalidationReason, InvalidationSeq, MappingEpoch, Platform, PublishSeq,

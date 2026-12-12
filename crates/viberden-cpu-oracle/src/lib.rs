@@ -1,0 +1,809 @@
+//! Pure Layer 1 differential CPU verification oracle (`viberden-cpu-oracle`).
+//!
+//! Compares a reference [`CpuCore`](viberden_types::cpu::CpuCore) (typically
+//! [`InterpA64`](viberden_cpu_interp::InterpA64)) against any candidate `CpuCore<OracleEnv>`
+//! over deterministic 4 KiB paged memory with an explicit comparable domain (`Pstate::nzcv_bits`,
+//! x64 `FPCR`/`FPSR` masks `[D1]`, `HaltReason`, and byte-exact RAM write diffs).
+//!
+//! Keeps `#![forbid(unsafe_code)]` with zero C/OS/JIT dependencies.
+
+#![forbid(unsafe_code)]
+
+mod harness;
+mod memory;
+
+pub use crate::harness::{
+    ComparePolicy, DEFAULT_NOT_COMPARED, DifferentialHarness, DivergenceReport, FPCR_X64_MASK,
+    FPSR_X64_MASK, InterpOracleHarness, NotComparedEntry, OracleError, OracleRunSummary,
+    StateMismatch,
+};
+pub use crate::memory::{
+    DEFAULT_CNTFRQ_HZ, EXCLUSIVE_GRANULE_BYTES, ORACLE_PAGE_SIZE, OracleEnv, OracleMemory,
+    PagePerms,
+};
+
+#[cfg(test)]
+mod tests {
+    use viberden_cpu_interp::InterpA64;
+    use viberden_types::addr::{ByteLen, GuestVAddr};
+    use viberden_types::cpu::{
+        ActiveInterrupts, CpuContext, CpuControlError, CpuCore, CpuEnv, CpuInterruptController,
+        CpuInterruptHandle, CpuMemoryFault, CpuStateError, DataCacheOp, Fpcr, Fpsr, HaltReason,
+        InstructionCacheOp, InternalFaultKind, InterruptControlError, InterruptMask,
+        MemoryAccessKind, MemoryFaultKind, Pstate,
+    };
+
+    use super::*;
+
+    const BASE_PC: GuestVAddr = GuestVAddr::new(0x0000_0000_0000_1000);
+    // ADD X0, X0, #1
+    const OP_ADD_X0_1: u32 = 0x9100_0400;
+    // SVC #0x21
+    const OP_SVC_21: u32 = 0xD400_0421;
+    // BRK #0x55
+    const OP_BRK_55: u32 = 0xD420_0AA0;
+    // UDF #0
+    const OP_UDF_0: u32 = 0x0000_0000;
+
+    type CtxMutator = Box<dyn Fn(&mut CpuContext)>;
+
+    struct InjectCore {
+        inner: InterpA64,
+        override_halt: Option<HaltReason>,
+        mutate_ctx: Option<CtxMutator>,
+        extra_tick_drain: u64,
+        extra_ram_write: Option<(GuestVAddr, u8)>,
+        fail_set_context: Option<CpuStateError>,
+        fail_get_context: Option<CpuStateError>,
+        interrupts: CpuInterruptController,
+    }
+
+    impl std::fmt::Debug for InjectCore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("InjectCore").finish_non_exhaustive()
+        }
+    }
+
+    impl InjectCore {
+        fn new() -> Self {
+            Self {
+                inner: InterpA64::new(),
+                override_halt: None,
+                mutate_ctx: None,
+                extra_tick_drain: 0,
+                extra_ram_write: None,
+                fail_set_context: None,
+                fail_get_context: None,
+                interrupts: CpuInterruptController::new(None),
+            }
+        }
+    }
+
+    impl CpuCore<OracleEnv> for InjectCore {
+        fn run(&mut self, env: &mut OracleEnv) -> HaltReason {
+            let h = self.inner.run(env);
+            if self.extra_tick_drain > 0 {
+                env.add_ticks(self.extra_tick_drain);
+            }
+            if let Some((addr, val)) = self.extra_ram_write {
+                let _ = env.write_u8(addr, val);
+            }
+            self.override_halt.unwrap_or(h)
+        }
+
+        fn step(&mut self, env: &mut OracleEnv) -> HaltReason {
+            let h = self.inner.step(env);
+            if self.extra_tick_drain > 0 {
+                env.add_ticks(self.extra_tick_drain);
+            }
+            if let Some((addr, val)) = self.extra_ram_write {
+                let _ = env.write_u8(addr, val);
+            }
+            self.override_halt.unwrap_or(h)
+        }
+
+        fn context(&self) -> Result<CpuContext, CpuStateError> {
+            if let Some(err) = self.fail_get_context {
+                return Err(err);
+            }
+            let mut ctx = <InterpA64 as CpuCore<OracleEnv>>::context(&self.inner)?;
+            if let Some(ref f) = self.mutate_ctx {
+                f(&mut ctx);
+            }
+            Ok(ctx)
+        }
+
+        fn set_context(&mut self, ctx: &CpuContext) -> Result<(), CpuStateError> {
+            if let Some(err) = self.fail_set_context {
+                return Err(err);
+            }
+            <InterpA64 as CpuCore<OracleEnv>>::set_context(&mut self.inner, ctx)
+        }
+
+        fn set_tpidrro_el0(&mut self, val: u64) -> Result<(), CpuStateError> {
+            <InterpA64 as CpuCore<OracleEnv>>::set_tpidrro_el0(&mut self.inner, val)
+        }
+
+        fn interrupt_handle(&self) -> CpuInterruptHandle {
+            self.interrupts.handle()
+        }
+
+        fn take_interrupt(
+            &mut self,
+            mask: InterruptMask,
+        ) -> Result<InterruptMask, InterruptControlError> {
+            self.interrupts.take(mask)
+        }
+
+        fn invalidate_cache_range(
+            &mut self,
+            addr: GuestVAddr,
+            len: ByteLen,
+        ) -> Result<(), CpuControlError> {
+            <InterpA64 as CpuCore<OracleEnv>>::invalidate_cache_range(&mut self.inner, addr, len)
+        }
+
+        fn clear_cache(&mut self) -> Result<(), CpuControlError> {
+            <InterpA64 as CpuCore<OracleEnv>>::clear_cache(&mut self.inner)
+        }
+
+        fn clear_exclusive_state(&mut self, env: &mut OracleEnv) -> Result<(), CpuControlError> {
+            self.inner.clear_exclusive_state(env)
+        }
+    }
+
+    fn simple_code_mem(insns: &[u32]) -> OracleMemory {
+        let mut mem = OracleMemory::new();
+        mem.map_page(BASE_PC, PagePerms::RX);
+        mem.map_page(GuestVAddr::new(0x4000), PagePerms::RW);
+        mem.load_insns(BASE_PC, insns).ok();
+        mem
+    }
+
+    #[test]
+    fn oracle_memory_pages_perms_write_log_and_dc_ic_ops() {
+        assert_eq!(ORACLE_PAGE_SIZE, 4096);
+        assert_eq!(EXCLUSIVE_GRANULE_BYTES, 64);
+        assert_eq!(DEFAULT_CNTFRQ_HZ, 19_200_000);
+
+        let mut mem = OracleMemory::new();
+        assert_eq!(mem.peek_byte(BASE_PC), None);
+        assert!(!mem.set_page_perms(BASE_PC, PagePerms::RW));
+        assert!(!mem.unmap_page(BASE_PC));
+        assert!(mem.load_bytes(BASE_PC, &[1, 2, 3]).is_err());
+
+        mem.map_page(BASE_PC, PagePerms::RO);
+        assert!(mem.load_bytes(BASE_PC, &[0x11, 0x22]).is_ok());
+        assert_eq!(mem.peek_byte(BASE_PC), Some(0x11));
+        assert_eq!(
+            mem.peek_byte(GuestVAddr::new(BASE_PC.get() + 1)),
+            Some(0x22)
+        );
+        assert!(mem.written_bytes().is_empty());
+
+        let mut env = OracleEnv::new(mem, 50);
+        assert_eq!(env.cntfrq_el0(), DEFAULT_CNTFRQ_HZ);
+        assert_eq!(env.cntpct_el0(), 0);
+        env.set_cntpct_el0(0xCAFE);
+        assert_eq!(env.cntpct_el0(), 0xCAFE);
+        assert_eq!(env.ticks_remaining(), 50);
+        assert_eq!(env.ticks_added(), 0);
+        env.add_ticks(7);
+        assert_eq!(env.ticks_remaining(), 43);
+        assert_eq!(env.ticks_added(), 7);
+        env.set_ticks_remaining(100);
+        assert_eq!(env.ticks_remaining(), 100);
+
+        // RO page rejects execute and write, allows read.
+        assert_eq!(env.read_u8(BASE_PC), Ok(0x11));
+        assert_eq!(
+            env.read_code(BASE_PC),
+            Err(CpuMemoryFault {
+                addr: BASE_PC,
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Execute,
+                kind: MemoryFaultKind::PermissionDenied,
+            })
+        );
+        assert_eq!(
+            env.write_u8(BASE_PC, 0xFF),
+            Err(CpuMemoryFault {
+                addr: BASE_PC,
+                size: ByteLen::new(1),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::PermissionDenied,
+            })
+        );
+        // Misaligned read_code returns Alignment.
+        assert_eq!(
+            env.read_code(GuestVAddr::new(BASE_PC.get() + 2)),
+            Err(CpuMemoryFault {
+                addr: GuestVAddr::new(BASE_PC.get() + 2),
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Execute,
+                kind: MemoryFaultKind::Alignment,
+            })
+        );
+
+        // Grant RWX and test all widths + write log + written_pages + clear_write_log.
+        assert!(env.memory_mut().set_page_perms(BASE_PC, PagePerms::RWX));
+        assert_eq!(env.write_u8(BASE_PC, 0xAA), Ok(()));
+        assert_eq!(env.read_u8(BASE_PC), Ok(0xAA));
+        assert_eq!(env.write_u16(GuestVAddr::new(0x1002), 0xBEEF), Ok(()));
+        assert_eq!(env.read_u16(GuestVAddr::new(0x1002)), Ok(0xBEEF));
+        assert_eq!(env.write_u32(GuestVAddr::new(0x1004), OP_ADD_X0_1), Ok(()));
+        assert_eq!(env.read_u32(GuestVAddr::new(0x1004)), Ok(OP_ADD_X0_1));
+        assert_eq!(env.read_code(GuestVAddr::new(0x1004)), Ok(OP_ADD_X0_1));
+        assert_eq!(
+            env.write_u64(GuestVAddr::new(0x1008), 0x0102_0304_0506_0708),
+            Ok(())
+        );
+        assert_eq!(
+            env.read_u64(GuestVAddr::new(0x1008)),
+            Ok(0x0102_0304_0506_0708)
+        );
+        assert_eq!(
+            env.write_u128(
+                GuestVAddr::new(0x1010),
+                0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            env.read_u128(GuestVAddr::new(0x1010)),
+            Ok(0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00)
+        );
+        assert!(env.memory().written_pages().contains(&0x1000));
+        assert_eq!(env.memory().written_bytes().get(&0x1000), Some(&0xAA));
+        env.memory_mut().clear_write_log();
+        assert!(env.memory().written_bytes().is_empty());
+    }
+
+    #[test]
+    fn oracle_env_dc_zva_ic_ops_and_unmap_faults() {
+        let mut mem = OracleMemory::new();
+        mem.map_page(BASE_PC, PagePerms::RWX);
+        let mut env = OracleEnv::new(mem, 50);
+        assert_eq!(
+            env.write_u64(GuestVAddr::new(0x1008), 0x0102_0304_0506_0708),
+            Ok(())
+        );
+        env.memory_mut().clear_write_log();
+
+        // DC ZVA zeroes 64-byte aligned line; non-ZVA DC op is a no-op.
+        assert_eq!(
+            env.data_cache_op(DataCacheOp::CleanByVaToPoU, GuestVAddr::new(0x1008)),
+            Ok(())
+        );
+        assert_eq!(
+            env.read_u64(GuestVAddr::new(0x1008)),
+            Ok(0x0102_0304_0506_0708)
+        );
+        assert_eq!(
+            env.data_cache_op(DataCacheOp::ZeroByVa, GuestVAddr::new(0x1018)),
+            Ok(())
+        );
+        assert_eq!(env.read_u64(GuestVAddr::new(0x1000)), Ok(0));
+        assert_eq!(env.read_u64(GuestVAddr::new(0x1038)), Ok(0));
+        assert_eq!(env.memory().written_bytes().len(), 64);
+
+        // IC ops queue and counter.
+        assert_eq!(env.ic_op_count(), 0);
+        env.instruction_cache_op(
+            InstructionCacheOp::InvalidateByVaToPoU,
+            GuestVAddr::new(0x1040),
+        );
+        env.instruction_cache_op(InstructionCacheOp::InvalidateAllToPoU, GuestVAddr::ZERO);
+        assert_eq!(env.ic_op_count(), 2);
+        assert_eq!(
+            env.drain_ic_ops(),
+            vec![
+                (
+                    InstructionCacheOp::InvalidateByVaToPoU,
+                    GuestVAddr::new(0x1040)
+                ),
+                (InstructionCacheOp::InvalidateAllToPoU, GuestVAddr::ZERO),
+            ]
+        );
+        assert_eq!(env.drain_ic_ops().len(), 0);
+        assert_eq!(env.ic_op_count(), 2);
+
+        // Unmap causes Unmapped faults on read & write.
+        assert!(env.memory_mut().unmap_page(BASE_PC));
+        assert_eq!(
+            env.read_u8(BASE_PC),
+            Err(CpuMemoryFault {
+                addr: BASE_PC,
+                size: ByteLen::new(1),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        );
+        assert_eq!(
+            env.write_u8(BASE_PC, 1),
+            Err(CpuMemoryFault {
+                addr: BASE_PC,
+                size: ByteLen::new(1),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        );
+    }
+
+    #[test]
+    fn oracle_env_exclusive_monitor_alignment_granule_and_invalidation() {
+        let mut mem = OracleMemory::new();
+        mem.map_page(GuestVAddr::new(0x2000), PagePerms::RW);
+        let mut env = OracleEnv::new(mem, 100);
+
+        // Misaligned exclusive reads and writes return Alignment fault.
+        assert_eq!(
+            env.read_exclusive_u16(GuestVAddr::new(0x2001)),
+            Err(CpuMemoryFault {
+                addr: GuestVAddr::new(0x2001),
+                size: ByteLen::new(2),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Alignment,
+            })
+        );
+        assert_eq!(
+            env.read_exclusive_u32(GuestVAddr::new(0x2002)),
+            Err(CpuMemoryFault {
+                addr: GuestVAddr::new(0x2002),
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Alignment,
+            })
+        );
+        assert_eq!(
+            env.read_exclusive_u64(GuestVAddr::new(0x2004)),
+            Err(CpuMemoryFault {
+                addr: GuestVAddr::new(0x2004),
+                size: ByteLen::new(8),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Alignment,
+            })
+        );
+        assert_eq!(
+            env.read_exclusive_u128(GuestVAddr::new(0x2008)),
+            Err(CpuMemoryFault {
+                addr: GuestVAddr::new(0x2008),
+                size: ByteLen::new(16),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Alignment,
+            })
+        );
+        assert_eq!(
+            env.write_exclusive_u32(GuestVAddr::new(0x2002), 1, 0),
+            Err(CpuMemoryFault {
+                addr: GuestVAddr::new(0x2002),
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::Alignment,
+            })
+        );
+
+        // Unreserved write_exclusive returns Ok(false) with zero write-log entries.
+        assert_eq!(
+            env.write_exclusive_u8(GuestVAddr::new(0x2000), 9, 0),
+            Ok(false)
+        );
+        assert!(env.memory().written_bytes().is_empty());
+
+        // Exclusive 8/16/32/64/128 commit on matching expected, reject on mismatch or different granule.
+        assert_eq!(env.read_exclusive_u8(GuestVAddr::new(0x2005)), Ok(0));
+        assert_eq!(env.exclusive_granule(), Some(0x2000));
+        assert_eq!(
+            env.write_exclusive_u8(GuestVAddr::new(0x2005), 0x42, 0),
+            Ok(true)
+        );
+        assert_eq!(env.exclusive_granule(), None);
+        assert_eq!(env.read_u8(GuestVAddr::new(0x2005)), Ok(0x42));
+
+        assert_eq!(env.read_exclusive_u16(GuestVAddr::new(0x2010)), Ok(0));
+        assert_eq!(
+            env.write_exclusive_u16(GuestVAddr::new(0x2010), 0x1234, 0),
+            Ok(true)
+        );
+        assert_eq!(env.read_u16(GuestVAddr::new(0x2010)), Ok(0x1234));
+
+        assert_eq!(env.read_exclusive_u32(GuestVAddr::new(0x2020)), Ok(0));
+        assert_eq!(
+            env.write_exclusive_u32(GuestVAddr::new(0x2020), 0xABCD_1234, 0),
+            Ok(true)
+        );
+        assert_eq!(env.read_u32(GuestVAddr::new(0x2020)), Ok(0xABCD_1234));
+
+        assert_eq!(env.read_exclusive_u64(GuestVAddr::new(0x2030)), Ok(0));
+        assert_eq!(
+            env.write_exclusive_u64(GuestVAddr::new(0x2030), 0xDEAD_BEEF, 99),
+            Ok(false)
+        );
+        assert_eq!(env.read_u64(GuestVAddr::new(0x2030)), Ok(0));
+        assert_eq!(env.read_exclusive_u64(GuestVAddr::new(0x2030)), Ok(0));
+        assert_eq!(
+            env.write_exclusive_u64(GuestVAddr::new(0x2030), 0xDEAD_BEEF, 0),
+            Ok(true)
+        );
+        assert_eq!(env.read_u64(GuestVAddr::new(0x2030)), Ok(0xDEAD_BEEF));
+
+        assert_eq!(env.read_exclusive_u128(GuestVAddr::new(0x2040)), Ok(0));
+        assert_eq!(env.exclusive_granule(), Some(0x2040));
+        assert_eq!(
+            env.write_exclusive_u128(GuestVAddr::new(0x2040), 0x55AA_u128, 0),
+            Ok(true)
+        );
+        assert_eq!(env.read_u128(GuestVAddr::new(0x2040)), Ok(0x55AA_u128));
+    }
+
+    #[test]
+    fn oracle_env_exclusive_granule_invalidation_and_clear() {
+        let mut mem = OracleMemory::new();
+        mem.map_page(GuestVAddr::new(0x2000), PagePerms::RW);
+        let mut env = OracleEnv::new(mem, 100);
+
+        // Regular write to same 64B granule invalidates reservation; write to other granule preserves it.
+        assert_eq!(env.read_exclusive_u64(GuestVAddr::new(0x2080)), Ok(0));
+        assert_eq!(env.write_u8(GuestVAddr::new(0x20C0), 1), Ok(()));
+        assert_eq!(env.exclusive_granule(), Some(0x2080));
+        assert_eq!(env.write_u8(GuestVAddr::new(0x20BF), 2), Ok(()));
+        assert_eq!(env.exclusive_granule(), None);
+
+        // Cross-granule write (0x20BC..0x20C4) invalidates reservation in either granule.
+        assert_eq!(env.read_exclusive_u64(GuestVAddr::new(0x2080)), Ok(0));
+        assert_eq!(env.write_u64(GuestVAddr::new(0x20BC), 0x1111), Ok(()));
+        assert_eq!(env.exclusive_granule(), None);
+        assert_eq!(env.read_exclusive_u64(GuestVAddr::new(0x20C0)), Ok(0));
+        assert_eq!(env.write_u64(GuestVAddr::new(0x20BC), 0x2222), Ok(()));
+        assert_eq!(env.exclusive_granule(), None);
+
+        // clear_exclusive disarms reservation.
+        assert_eq!(env.read_exclusive_u64(GuestVAddr::new(0x2080)), Ok(0));
+        env.clear_exclusive();
+        assert_eq!(env.exclusive_granule(), None);
+    }
+
+    #[test]
+    fn compare_policy_masks_not_compared_and_trap_classification() {
+        let policy = ComparePolicy::default();
+        assert_eq!(policy, ComparePolicy::x64_verify());
+        assert_eq!(policy.fpcr_mask, FPCR_X64_MASK);
+        assert_eq!(policy.fpsr_mask, FPSR_X64_MASK);
+        assert!(policy.compare_ticks_on_step);
+        assert_eq!(policy.not_compared().len(), 4);
+        assert_eq!(policy.not_compared()[0].field, "PSTATE[27:0]");
+
+        assert!(!ComparePolicy::is_trap_halt(HaltReason::StepComplete));
+        assert!(!ComparePolicy::is_trap_halt(HaltReason::TicksExhausted));
+        let active_irq = ActiveInterrupts::new(InterruptMask::IRQ).unwrap();
+        assert!(!ComparePolicy::is_trap_halt(HaltReason::Interrupt(
+            active_irq
+        )));
+        assert!(!ComparePolicy::is_trap_halt(HaltReason::InternalFault(
+            InternalFaultKind::BackendError
+        )));
+
+        assert!(ComparePolicy::is_trap_halt(HaltReason::Svc { imm: 1 }));
+        assert!(ComparePolicy::is_trap_halt(HaltReason::Breakpoint {
+            pc: BASE_PC,
+            imm: 1
+        }));
+        assert!(ComparePolicy::is_trap_halt(
+            HaltReason::UndefinedInstruction {
+                pc: BASE_PC,
+                opcode: 0
+            }
+        ));
+        assert!(ComparePolicy::is_trap_halt(
+            HaltReason::UnsupportedInstruction {
+                pc: BASE_PC,
+                opcode: 0
+            }
+        ));
+        assert!(ComparePolicy::is_trap_halt(HaltReason::MemoryFault {
+            pc: BASE_PC,
+            fault: CpuMemoryFault {
+                addr: BASE_PC,
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Execute,
+                kind: MemoryFaultKind::Unmapped,
+            },
+        }));
+    }
+
+    #[test]
+    fn harness_interp_vs_interp_steps_run_budget_and_zero_step_floor() {
+        let mem = simple_code_mem(&[OP_ADD_X0_1, OP_ADD_X0_1, OP_SVC_21]);
+        let ctx = CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        };
+        let mut h = DifferentialHarness::new(
+            InterpA64::new(),
+            InterpA64::new(),
+            mem.clone(),
+            &ctx,
+            100,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+
+        assert_eq!(h.compared_steps(), 0);
+        assert_eq!(h.policy(), &ComparePolicy::x64_verify());
+        assert_eq!(h.run_steps(0), Err(OracleError::ZeroStepsCompared));
+        assert_eq!(h.run_budget(0), Err(OracleError::ZeroStepsCompared));
+        assert_eq!(
+            OracleError::ZeroStepsCompared.to_string(),
+            "oracle compared zero steps"
+        );
+
+        let summary = h.run_steps(10).unwrap();
+        assert_eq!(summary.compared_steps, 3);
+        assert_eq!(summary.final_halt, HaltReason::Svc { imm: 0x21 });
+        assert_eq!(summary.final_pc, GuestVAddr::new(BASE_PC.get() + 12));
+        assert_eq!(h.compared_steps(), 3);
+        assert_eq!(
+            <InterpA64 as CpuCore<OracleEnv>>::context(h.reference())
+                .unwrap()
+                .x[0],
+            2
+        );
+        assert_eq!(
+            <InterpA64 as CpuCore<OracleEnv>>::context(h.candidate())
+                .unwrap()
+                .x[0],
+            2
+        );
+
+        // Also test run_budget() path via with_interp convenience constructor.
+        let mut h2 = InterpOracleHarness::with_interp(
+            InterpA64::new(),
+            mem,
+            &ctx,
+            10,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        let sum2 = h2.run_budget(50).unwrap();
+        assert_eq!(sum2.compared_steps, 1);
+        assert_eq!(sum2.final_halt, HaltReason::Svc { imm: 0x21 });
+        assert_eq!(sum2.final_pc, GuestVAddr::new(BASE_PC.get() + 12));
+    }
+
+    #[test]
+    fn harness_ignores_masked_bits_and_trap_ticks() {
+        let base_ctx = CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        };
+
+        // 1. Non-NZCV PSTATE bits and masked-out FPCR/FPSR bits must NOT diverge.
+        let mut cand = InjectCore::new();
+        cand.mutate_ctx = Some(Box::new(|c| {
+            c.pstate = Pstate::new(c.pstate.nzcv_bits() | 0x0000_03C0);
+            c.fpcr = Fpcr::new(!FPCR_X64_MASK);
+            c.fpsr = Fpsr::new(!FPSR_X64_MASK);
+        }));
+        let mut h = DifferentialHarness::new(
+            InterpA64::new(),
+            cand,
+            simple_code_mem(&[OP_ADD_X0_1]),
+            &base_ctx,
+            10,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        assert_eq!(h.step_once(), Ok(HaltReason::StepComplete));
+
+        // 2. Trap halts (SVC/BRK/UDF) ignore tick differences.
+        for trap_op in [OP_SVC_21, OP_BRK_55, OP_UDF_0] {
+            let mut cand_trap = InjectCore::new();
+            cand_trap.extra_tick_drain = 5;
+            let mut ht = DifferentialHarness::new(
+                InterpA64::new(),
+                cand_trap,
+                simple_code_mem(&[trap_op]),
+                &base_ctx,
+                20,
+                ComparePolicy::x64_verify(),
+            )
+            .unwrap();
+            assert!(ht.step_once().is_ok());
+        }
+    }
+
+    fn run_ctx_mutation(mutate: CtxMutator) -> DivergenceReport {
+        let base_ctx = CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        };
+        let mut c = InjectCore::new();
+        c.mutate_ctx = Some(mutate);
+        let mut harness = DifferentialHarness::new(
+            InterpA64::new(),
+            c,
+            simple_code_mem(&[OP_ADD_X0_1]),
+            &base_ctx,
+            10,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        match harness.step_once() {
+            Err(OracleError::Divergence(rep)) => *rep,
+            other => panic!("expected divergence, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn harness_detects_divergence_in_every_compared_field() {
+        let rep_gpr = run_ctx_mutation(Box::new(|c| c.x[30] = 0xDEAD));
+        assert_eq!(
+            rep_gpr.mismatches,
+            vec![StateMismatch::Gpr {
+                reg: 30,
+                reference: 0,
+                candidate: 0xDEAD,
+            }]
+        );
+        assert!(rep_gpr.to_string().contains("X30:"));
+
+        let rep_sp = run_ctx_mutation(Box::new(|c| c.sp = 0x9000));
+        assert_eq!(
+            rep_sp.mismatches,
+            vec![StateMismatch::Sp {
+                reference: 0,
+                candidate: 0x9000,
+            }]
+        );
+        assert!(rep_sp.to_string().contains("SP:"));
+
+        let rep_pc = run_ctx_mutation(Box::new(|c| c.pc = GuestVAddr::new(0x2000)));
+        assert!(matches!(
+            rep_pc.mismatches.as_slice(),
+            [StateMismatch::Pc { .. }]
+        ));
+        assert!(rep_pc.to_string().contains("PC:"));
+
+        let rep_pstate = run_ctx_mutation(Box::new(|c| c.pstate = Pstate::new(Pstate::Z_BIT)));
+        assert_eq!(
+            rep_pstate.mismatches,
+            vec![StateMismatch::PstateNzcv {
+                reference: 0,
+                candidate: Pstate::Z_BIT,
+            }]
+        );
+        assert!(rep_pstate.to_string().contains("PSTATE.NZCV:"));
+
+        let rep_simd = run_ctx_mutation(Box::new(|c| c.v[31] = 0x1234_u128));
+        assert_eq!(
+            rep_simd.mismatches,
+            vec![StateMismatch::Simd {
+                reg: 31,
+                reference: 0,
+                candidate: 0x1234,
+            }]
+        );
+        assert!(rep_simd.to_string().contains("V31:"));
+
+        let rep_fp_ctrl = run_ctx_mutation(Box::new(|c| c.fpcr = Fpcr::new(Fpcr::FZ_BIT)));
+        assert_eq!(
+            rep_fp_ctrl.mismatches,
+            vec![StateMismatch::Fpcr {
+                mask: FPCR_X64_MASK,
+                reference: 0,
+                candidate: Fpcr::FZ_BIT,
+            }]
+        );
+        assert!(rep_fp_ctrl.to_string().contains("FPCR("));
+
+        let rep_fp_status = run_ctx_mutation(Box::new(|c| c.fpsr = Fpsr::new(Fpsr::QC_BIT)));
+        assert_eq!(
+            rep_fp_status.mismatches,
+            vec![StateMismatch::Fpsr {
+                mask: FPSR_X64_MASK,
+                reference: 0,
+                candidate: Fpsr::QC_BIT,
+            }]
+        );
+        assert!(rep_fp_status.to_string().contains("FPSR("));
+
+        let rep_tpidr = run_ctx_mutation(Box::new(|c| c.tpidr_el0 = 0x55));
+        assert_eq!(
+            rep_tpidr.mismatches,
+            vec![StateMismatch::TpidrEl0 {
+                reference: 0,
+                candidate: 0x55,
+            }]
+        );
+        assert!(rep_tpidr.to_string().contains("TPIDR_EL0:"));
+
+        let rep_tpidrro = run_ctx_mutation(Box::new(|c| c.tpidrro_el0 = 0x66));
+        assert_eq!(
+            rep_tpidrro.mismatches,
+            vec![StateMismatch::TpidrroEl0 {
+                reference: 0,
+                candidate: 0x66,
+            }]
+        );
+        assert!(rep_tpidrro.to_string().contains("TPIDRRO_EL0:"));
+    }
+
+    #[test]
+    fn harness_detects_halt_ticks_and_ram_divergences() {
+        let base_ctx = CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        };
+        let mut c_multi = InjectCore::new();
+        c_multi.override_halt = Some(HaltReason::TicksExhausted);
+        c_multi.extra_tick_drain = 3;
+        c_multi.extra_ram_write = Some((GuestVAddr::new(0x4000), 0x77));
+        let mut hm = DifferentialHarness::new(
+            InterpA64::new(),
+            c_multi,
+            simple_code_mem(&[OP_ADD_X0_1]),
+            &base_ctx,
+            20,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        let err = hm.step_once().unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("HaltReason:"));
+        assert!(msg.contains("ticks_remaining:"));
+        assert!(msg.contains("RAM[0x0000000000004000]:"));
+        assert_eq!(msg.matches("; ").count(), 2);
+        assert!(!msg.contains(": ; "));
+    }
+
+    #[test]
+    fn harness_propagates_reference_and_candidate_state_errors() {
+        let ctx = CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        };
+        let mut bad_ref = InjectCore::new();
+        bad_ref.fail_set_context = Some(CpuStateError::InvalidState);
+        let err = DifferentialHarness::new(
+            bad_ref,
+            InterpA64::new(),
+            simple_code_mem(&[OP_ADD_X0_1]),
+            &ctx,
+            10,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            OracleError::ReferenceState(CpuStateError::InvalidState)
+        );
+        assert!(err.to_string().contains("reference core state error"));
+
+        let mut bad_cand = InjectCore::new();
+        bad_cand.fail_get_context = Some(CpuStateError::BackendFailure { code: -3 });
+        let mut h = DifferentialHarness::new(
+            InterpA64::new(),
+            bad_cand,
+            simple_code_mem(&[OP_ADD_X0_1]),
+            &ctx,
+            10,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        let err2 = h.step_once().unwrap_err();
+        assert_eq!(
+            err2,
+            OracleError::CandidateState(CpuStateError::BackendFailure { code: -3 })
+        );
+        assert!(err2.to_string().contains("candidate core state error"));
+
+        // Exercise mutable accessors cleanly.
+        assert_eq!(h.ref_env().ticks_remaining(), 9);
+        h.ref_env_mut().set_ticks_remaining(15);
+        assert_eq!(h.ref_env().ticks_remaining(), 15);
+        h.cand_env_mut().set_ticks_remaining(15);
+        assert_eq!(h.cand_env().ticks_remaining(), 15);
+        let _ = h.reference_mut();
+        let _ = h.candidate_mut();
+    }
+}

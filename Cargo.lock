@@ -298,6 +298,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "viberden-cpu-oracle"
+version = "0.1.0"
+dependencies = [
+ "viberden-cpu-interp",
+ "viberden-types",
+]
+
+[[package]]
 name = "viberden-gpu-core"
 version = "0.1.0"
 dependencies = [

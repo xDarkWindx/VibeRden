@@ -707,7 +707,6 @@ mod tests {
             swapchain_height: sw_h,
             swapchain_format: fmt,
             filter: PresentFilterMode::Bilinear,
-            free_present_slots: 2,
         }
     }
 

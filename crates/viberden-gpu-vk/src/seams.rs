@@ -8,6 +8,7 @@
 //! fail-closed swapchain suspension before resize, recreate, or detach.
 
 use viberden_gpu_core::PixelFormat;
+use viberden_types::{FrameId, GpuFenceSeq};
 
 use crate::VkBackendError;
 
@@ -240,6 +241,353 @@ impl SwapchainHookState {
         }
         self.present_count = self.present_count.saturating_add(1);
         Ok(())
+    }
+}
+
+/// Pre-submit reservation for one guest presentation backpressure slot (`docs/architecture.md` §8.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PresentSlotReservation {
+    slot_id: u32,
+    generation: u64,
+    frame_id: FrameId,
+    free_slots_after_reserve: u32,
+}
+
+impl PresentSlotReservation {
+    #[must_use]
+    pub const fn slot_id(self) -> u32 {
+        self.slot_id
+    }
+
+    #[must_use]
+    pub const fn generation(self) -> u64 {
+        self.generation
+    }
+
+    #[must_use]
+    pub const fn frame_id(self) -> FrameId {
+        self.frame_id
+    }
+
+    /// Number of free present slots remaining immediately after this reservation was acquired.
+    #[must_use]
+    pub const fn free_slots_after_reserve(self) -> u32 {
+        self.free_slots_after_reserve
+    }
+}
+
+/// Post-submit ownership token binding `(slot_id, generation, frame_id, fence_seq)` until the GPU
+/// proves completion of the read or an explicit recovery drain runs (`docs/architecture.md` §8.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PresentSlotToken {
+    slot_id: u32,
+    generation: u64,
+    frame_id: FrameId,
+    fence_seq: GpuFenceSeq,
+}
+
+impl PresentSlotToken {
+    #[must_use]
+    pub const fn slot_id(self) -> u32 {
+        self.slot_id
+    }
+
+    #[must_use]
+    pub const fn generation(self) -> u64 {
+        self.generation
+    }
+
+    #[must_use]
+    pub const fn frame_id(self) -> FrameId {
+        self.frame_id
+    }
+
+    #[must_use]
+    pub const fn fence_seq(self) -> GpuFenceSeq {
+        self.fence_seq
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresentSlotState {
+    Free,
+    Reserved {
+        frame_id: FrameId,
+    },
+    Bound {
+        frame_id: FrameId,
+        fence_seq: GpuFenceSeq,
+    },
+    Retained {
+        frame_id: FrameId,
+        fence_seq: GpuFenceSeq,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PresentSlotEntry {
+    generation: u64,
+    state: PresentSlotState,
+}
+
+/// Execution-owned backpressure queue for guest present slots (`docs/architecture.md` §8.4).
+///
+/// Enforces:
+/// - reserve before submit (yielding live `free_slots_after_reserve`),
+/// - pre-submit abort releases the slot immediately,
+/// - submit binds `(slot, generation, frame_id, fence_seq)`,
+/// - release requires matching generation and `completed_fence >= fence_seq`,
+/// - post-submit errors retain the slot until fence completion or explicit drain recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentSlotQueue {
+    slots: Vec<PresentSlotEntry>,
+    last_submitted_frame: FrameId,
+    last_submitted_fence: GpuFenceSeq,
+    completed_releases: u64,
+    recovered_releases: u64,
+}
+
+impl PresentSlotQueue {
+    /// Creates a present slot queue with `capacity` slots (`>= 1`).
+    pub fn new(capacity: u32) -> Res<Self> {
+        let len = usize::try_from(capacity)
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or(E::PresentSlotViolation("zero_present_slot_capacity"))?;
+        Ok(Self {
+            slots: vec![
+                PresentSlotEntry {
+                    generation: 1,
+                    state: PresentSlotState::Free,
+                };
+                len
+            ],
+            last_submitted_frame: FrameId::ZERO,
+            last_submitted_fence: GpuFenceSeq::ZERO,
+            completed_releases: 0,
+            recovered_releases: 0,
+        })
+    }
+
+    /// Creates the synchronous `exact`-mode present slot queue (`capacity = 1`).
+    #[must_use]
+    pub fn exact_sync() -> Self {
+        Self {
+            slots: vec![PresentSlotEntry {
+                generation: 1,
+                state: PresentSlotState::Free,
+            }],
+            last_submitted_frame: FrameId::ZERO,
+            last_submitted_fence: GpuFenceSeq::ZERO,
+            completed_releases: 0,
+            recovered_releases: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn capacity(&self) -> u32 {
+        u32::try_from(self.slots.len()).unwrap_or(u32::MAX)
+    }
+
+    #[must_use]
+    pub fn free_slots(&self) -> u32 {
+        let count = self
+            .slots
+            .iter()
+            .filter(|s| matches!(s.state, PresentSlotState::Free))
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    #[must_use]
+    pub fn retained_slots(&self) -> u32 {
+        let count = self
+            .slots
+            .iter()
+            .filter(|s| matches!(s.state, PresentSlotState::Retained { .. }))
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    #[must_use]
+    pub const fn completed_releases(&self) -> u64 {
+        self.completed_releases
+    }
+
+    #[must_use]
+    pub const fn recovered_releases(&self) -> u64 {
+        self.recovered_releases
+    }
+
+    fn slot_mut(&mut self, slot_id: u32) -> Res<&mut PresentSlotEntry> {
+        let idx = usize::try_from(slot_id)
+            .map_err(|_| E::PresentSlotViolation("invalid_present_slot_id"))?;
+        self.slots
+            .get_mut(idx)
+            .ok_or(E::PresentSlotViolation("invalid_present_slot_id"))
+    }
+
+    /// Reserves one free present slot before submission, failing closed if the queue is full or
+    /// `frame_id` is zero / not strictly greater than the last submitted frame.
+    pub fn reserve(&mut self, frame_id: FrameId) -> Res<PresentSlotReservation> {
+        if frame_id <= self.last_submitted_frame {
+            return Err(E::PresentSlotViolation("non_monotonic_present_frame_id"));
+        }
+        let Some((idx, entry)) = self
+            .slots
+            .iter_mut()
+            .enumerate()
+            .find(|(_, s)| matches!(s.state, PresentSlotState::Free))
+        else {
+            return Err(E::PresentQueueFull {
+                capacity: self.capacity(),
+            });
+        };
+        let slot_id =
+            u32::try_from(idx).map_err(|_| E::PresentSlotViolation("invalid_present_slot_id"))?;
+        let generation = entry.generation;
+        entry.state = PresentSlotState::Reserved { frame_id };
+        Ok(PresentSlotReservation {
+            slot_id,
+            generation,
+            frame_id,
+            free_slots_after_reserve: self.free_slots(),
+        })
+    }
+
+    /// Releases a pre-submit reservation immediately, advancing the slot's generation.
+    pub fn abort_reservation(&mut self, res: PresentSlotReservation) -> Res<()> {
+        let entry = self.slot_mut(res.slot_id)?;
+        if entry.generation != res.generation {
+            return Err(E::PresentSlotViolation("stale_present_slot_generation"));
+        }
+        match entry.state {
+            PresentSlotState::Reserved { frame_id } if frame_id == res.frame_id => {
+                entry.state = PresentSlotState::Free;
+                entry.generation = entry.generation.saturating_add(1);
+                Ok(())
+            }
+            _ => Err(E::PresentSlotViolation("present_slot_not_reserved")),
+        }
+    }
+
+    /// Binds a reserved slot to its submitted `fence_seq` on submit success.
+    pub fn bind_submit(
+        &mut self,
+        res: PresentSlotReservation,
+        fence_seq: GpuFenceSeq,
+    ) -> Res<PresentSlotToken> {
+        if fence_seq <= self.last_submitted_fence {
+            return Err(E::PresentSlotViolation("non_monotonic_present_fence"));
+        }
+        let entry = self.slot_mut(res.slot_id)?;
+        if entry.generation != res.generation {
+            return Err(E::PresentSlotViolation("stale_present_slot_generation"));
+        }
+        match entry.state {
+            PresentSlotState::Reserved { frame_id } if frame_id == res.frame_id => {
+                entry.state = PresentSlotState::Bound {
+                    frame_id,
+                    fence_seq,
+                };
+                self.last_submitted_frame = frame_id;
+                self.last_submitted_fence = fence_seq;
+                Ok(PresentSlotToken {
+                    slot_id: res.slot_id,
+                    generation: res.generation,
+                    frame_id,
+                    fence_seq,
+                })
+            }
+            _ => Err(E::PresentSlotViolation("present_slot_not_reserved")),
+        }
+    }
+
+    /// Marks a submitted slot as retained after a post-submit error/timeout so it remains occupied
+    /// until fence completion or explicit recovery.
+    pub fn retain_on_error(&mut self, token: PresentSlotToken) -> Res<()> {
+        let entry = self.slot_mut(token.slot_id)?;
+        if entry.generation != token.generation {
+            return Err(E::PresentSlotViolation("stale_present_slot_generation"));
+        }
+        match entry.state {
+            PresentSlotState::Bound {
+                frame_id,
+                fence_seq,
+            } if frame_id == token.frame_id && fence_seq == token.fence_seq => {
+                entry.state = PresentSlotState::Retained {
+                    frame_id,
+                    fence_seq,
+                };
+                Ok(())
+            }
+            _ => Err(E::PresentSlotViolation("present_slot_not_bound")),
+        }
+    }
+
+    /// Releases a bound or retained slot only when `token.generation` matches and
+    /// `completed_fence >= token.fence_seq` proves the GPU finished reading that slot.
+    pub fn release_on_fence(
+        &mut self,
+        token: PresentSlotToken,
+        completed_fence: GpuFenceSeq,
+    ) -> Res<()> {
+        let entry = self.slot_mut(token.slot_id)?;
+        if matches!(entry.state, PresentSlotState::Free) {
+            return Err(E::PresentSlotViolation("present_slot_already_released"));
+        }
+        if entry.generation != token.generation {
+            return Err(E::PresentSlotViolation("stale_present_slot_generation"));
+        }
+        let expected_fence = match entry.state {
+            PresentSlotState::Bound {
+                frame_id,
+                fence_seq,
+            }
+            | PresentSlotState::Retained {
+                frame_id,
+                fence_seq,
+            } if frame_id == token.frame_id && fence_seq == token.fence_seq => fence_seq,
+            _ => return Err(E::PresentSlotViolation("present_slot_state_mismatch")),
+        };
+        if completed_fence < expected_fence {
+            return Err(E::PresentSlotViolation("present_fence_not_completed"));
+        }
+        entry.state = PresentSlotState::Free;
+        entry.generation = entry.generation.saturating_add(1);
+        self.completed_releases = self.completed_releases.saturating_add(1);
+        Ok(())
+    }
+
+    /// Releases every retained slot whose bound fence is `<= completed_fence`.
+    pub fn release_retained_up_to(&mut self, completed_fence: GpuFenceSeq) -> u32 {
+        let mut released = 0_u32;
+        for entry in &mut self.slots {
+            if let PresentSlotState::Retained { fence_seq, .. } = entry.state
+                && completed_fence >= fence_seq
+            {
+                entry.state = PresentSlotState::Free;
+                entry.generation = entry.generation.saturating_add(1);
+                self.completed_releases = self.completed_releases.saturating_add(1);
+                released = released.saturating_add(1);
+            }
+        }
+        released
+    }
+
+    /// Explicit recovery after device-lost or shutdown/reset drain: frees every occupied slot and
+    /// advances its generation so old tokens remain permanently invalid.
+    pub fn recover_all_after_drain(&mut self) -> u32 {
+        let mut recovered = 0_u32;
+        for entry in &mut self.slots {
+            if !matches!(entry.state, PresentSlotState::Free) {
+                entry.state = PresentSlotState::Free;
+                entry.generation = entry.generation.saturating_add(1);
+                self.recovered_releases = self.recovered_releases.saturating_add(1);
+                recovered = recovered.saturating_add(1);
+            }
+        }
+        recovered
     }
 }
 
@@ -557,5 +905,291 @@ mod tests {
         assert_eq!(sc.detach_count(), 1);
         assert_eq!(sc.detach(), Ok(()));
         assert_eq!(sc.detach_count(), 1);
+    }
+
+    #[test]
+    fn present_slot_queue_enforces_capacity_pre_submit_abort_and_fence_proof() {
+        use super::{PresentSlotQueue, PresentSlotReservation, PresentSlotToken};
+        use viberden_types::{FrameId, GpuFenceSeq};
+
+        assert_send_sync::<PresentSlotQueue>();
+        assert_send_sync::<PresentSlotReservation>();
+        assert_send_sync::<PresentSlotToken>();
+        assert_eq!(
+            PresentSlotQueue::new(0),
+            Err(VkBackendError::PresentSlotViolation(
+                "zero_present_slot_capacity"
+            ))
+        );
+
+        let mut q = PresentSlotQueue::exact_sync();
+        assert_eq!(q.capacity(), 1);
+        assert_eq!(q.free_slots(), 1);
+        assert_eq!(q.retained_slots(), 0);
+        assert_eq!(q.completed_releases(), 0);
+        assert_eq!(q.recovered_releases(), 0);
+
+        // Zero FrameId rejected without consuming a slot.
+        assert_eq!(
+            q.reserve(FrameId::ZERO),
+            Err(VkBackendError::PresentSlotViolation(
+                "non_monotonic_present_frame_id"
+            ))
+        );
+
+        // Reserve -> full queue rejected -> pre-submit abort returns slot and bumps generation.
+        let r1 = q.reserve(FrameId::new(1)).unwrap();
+        assert_eq!(
+            (
+                r1.slot_id(),
+                r1.generation(),
+                r1.frame_id(),
+                r1.free_slots_after_reserve()
+            ),
+            (0, 1, FrameId::new(1), 0)
+        );
+        assert_eq!(q.free_slots(), 0);
+        assert_eq!(
+            q.reserve(FrameId::new(2)),
+            Err(VkBackendError::PresentQueueFull { capacity: 1 })
+        );
+        assert_eq!(q.abort_reservation(r1), Ok(()));
+        assert_eq!(q.free_slots(), 1);
+        // Re-aborting or binding a stale aborted reservation fails closed.
+        assert_eq!(
+            q.abort_reservation(r1),
+            Err(VkBackendError::PresentSlotViolation(
+                "stale_present_slot_generation"
+            ))
+        );
+        assert_eq!(
+            q.bind_submit(r1, GpuFenceSeq::new(1)),
+            Err(VkBackendError::PresentSlotViolation(
+                "stale_present_slot_generation"
+            ))
+        );
+
+        // Retrying FrameId(1) after pre-submit abort succeeds with bumped generation (2).
+        let r1_retry = q.reserve(FrameId::new(1)).unwrap();
+        assert_eq!(r1_retry.generation(), 2);
+        assert_eq!(
+            q.bind_submit(r1_retry, GpuFenceSeq::ZERO),
+            Err(VkBackendError::PresentSlotViolation(
+                "non_monotonic_present_fence"
+            ))
+        );
+        let tok1 = q.bind_submit(r1_retry, GpuFenceSeq::new(5)).unwrap();
+        assert_eq!(
+            (
+                tok1.slot_id(),
+                tok1.generation(),
+                tok1.frame_id(),
+                tok1.fence_seq()
+            ),
+            (0, 2, FrameId::new(1), GpuFenceSeq::new(5))
+        );
+        // Aborting or re-binding an already-bound reservation fails closed.
+        assert_eq!(
+            q.abort_reservation(r1_retry),
+            Err(VkBackendError::PresentSlotViolation(
+                "present_slot_not_reserved"
+            ))
+        );
+        assert_eq!(
+            q.bind_submit(r1_retry, GpuFenceSeq::new(6)),
+            Err(VkBackendError::PresentSlotViolation(
+                "present_slot_not_reserved"
+            ))
+        );
+
+        // Earlier fence cannot release the slot.
+        assert_eq!(
+            q.release_on_fence(tok1, GpuFenceSeq::new(4)),
+            Err(VkBackendError::PresentSlotViolation(
+                "present_fence_not_completed"
+            ))
+        );
+        assert_eq!(q.free_slots(), 0);
+        // Exact fence releases the slot; double release on Free slot fails closed.
+        assert_eq!(q.release_on_fence(tok1, GpuFenceSeq::new(5)), Ok(()));
+        assert_eq!((q.free_slots(), q.completed_releases()), (1, 1));
+        assert_eq!(
+            q.release_on_fence(tok1, GpuFenceSeq::new(5)),
+            Err(VkBackendError::PresentSlotViolation(
+                "present_slot_already_released"
+            ))
+        );
+    }
+
+    #[test]
+    fn present_slot_queue_rejects_stale_generation_and_non_monotonic_rebinds() {
+        use super::PresentSlotQueue;
+        use viberden_types::{FrameId, GpuFenceSeq};
+
+        let mut q = PresentSlotQueue::exact_sync();
+        let r1 = q.reserve(FrameId::new(1)).unwrap();
+        let tok1 = q.bind_submit(r1, GpuFenceSeq::new(5)).unwrap();
+        assert_eq!(q.release_on_fence(tok1, GpuFenceSeq::new(5)), Ok(()));
+
+        // Non-monotonic FrameId and non-monotonic submit fence fail closed after frame 1 submitted.
+        assert_eq!(
+            q.reserve(FrameId::new(1)),
+            Err(VkBackendError::PresentSlotViolation(
+                "non_monotonic_present_frame_id"
+            ))
+        );
+        let r2 = q.reserve(FrameId::new(2)).unwrap();
+        assert_eq!(r2.generation(), 2);
+        assert_eq!(
+            q.bind_submit(r2, GpuFenceSeq::new(5)),
+            Err(VkBackendError::PresentSlotViolation(
+                "non_monotonic_present_fence"
+            ))
+        );
+        let tok2 = q.bind_submit(r2, GpuFenceSeq::new(8)).unwrap();
+        // Stale token from frame 1 (generation 1) rejected while frame 2 owns slot 0 (generation 2).
+        assert_eq!(
+            q.release_on_fence(tok1, GpuFenceSeq::new(8)),
+            Err(VkBackendError::PresentSlotViolation(
+                "stale_present_slot_generation"
+            ))
+        );
+        assert_eq!(
+            q.retain_on_error(tok1),
+            Err(VkBackendError::PresentSlotViolation(
+                "stale_present_slot_generation"
+            ))
+        );
+        // Later fence (>= bound fence) releases cleanly.
+        assert_eq!(q.release_on_fence(tok2, GpuFenceSeq::new(10)), Ok(()));
+        assert_eq!((q.free_slots(), q.completed_releases()), (1, 2));
+    }
+
+    #[test]
+    fn present_slot_queue_retains_on_error_and_recovers_after_drain() {
+        use super::PresentSlotQueue;
+        use viberden_types::{FrameId, GpuFenceSeq};
+
+        let mut q = PresentSlotQueue::new(2).unwrap();
+        assert_eq!((q.capacity(), q.free_slots()), (2, 2));
+        let r1 = q.reserve(FrameId::new(1)).unwrap();
+        assert_eq!(r1.free_slots_after_reserve(), 1);
+        let tok1 = q.bind_submit(r1, GpuFenceSeq::new(3)).unwrap();
+        let r2 = q.reserve(FrameId::new(2)).unwrap();
+        assert_eq!((r2.slot_id(), r2.free_slots_after_reserve()), (1, 0));
+        let tok2 = q.bind_submit(r2, GpuFenceSeq::new(7)).unwrap();
+        assert_eq!(tok2.slot_id(), 1);
+        assert_eq!(
+            q.reserve(FrameId::new(3)),
+            Err(VkBackendError::PresentQueueFull { capacity: 2 })
+        );
+
+        // Post-submit error retains slot 0; duplicate retain fails; earlier fence keeps it retained.
+        assert_eq!(q.retain_on_error(tok1), Ok(()));
+        assert_eq!((q.free_slots(), q.retained_slots()), (0, 1));
+        assert_eq!(
+            q.retain_on_error(tok1),
+            Err(VkBackendError::PresentSlotViolation(
+                "present_slot_not_bound"
+            ))
+        );
+        assert_eq!(q.release_retained_up_to(GpuFenceSeq::new(2)), 0);
+        assert_eq!(q.retained_slots(), 1);
+        assert_eq!(q.release_retained_up_to(GpuFenceSeq::new(3)), 1);
+        assert_eq!(
+            (q.free_slots(), q.retained_slots(), q.completed_releases()),
+            (1, 0, 1)
+        );
+
+        // Direct release_on_fence also works on a Retained slot once fence completes.
+        assert_eq!(q.retain_on_error(tok2), Ok(()));
+        assert_eq!(q.release_on_fence(tok2, GpuFenceSeq::new(7)), Ok(()));
+        assert_eq!(
+            (q.free_slots(), q.retained_slots(), q.completed_releases()),
+            (2, 0, 2)
+        );
+
+        // Explicit recovery frees Bound/Retained/Reserved slots and bumps generations.
+        let r3 = q.reserve(FrameId::new(3)).unwrap();
+        let tok3 = q.bind_submit(r3, GpuFenceSeq::new(9)).unwrap();
+        assert_eq!(q.retain_on_error(tok3), Ok(()));
+        let r4 = q.reserve(FrameId::new(4)).unwrap();
+        assert_eq!(q.free_slots(), 0);
+        assert_eq!(q.recover_all_after_drain(), 2);
+        assert_eq!((q.free_slots(), q.recovered_releases()), (2, 2));
+        assert_eq!(q.recover_all_after_drain(), 0);
+        assert_eq!(
+            q.abort_reservation(r4),
+            Err(VkBackendError::PresentSlotViolation(
+                "stale_present_slot_generation"
+            ))
+        );
+    }
+
+    #[test]
+    fn present_slot_queue_rejects_foreign_and_out_of_bounds_tokens() {
+        use super::PresentSlotQueue;
+        use viberden_types::{FrameId, GpuFenceSeq};
+
+        let mut q_small = PresentSlotQueue::exact_sync();
+        let rs = q_small.reserve(FrameId::new(1)).unwrap();
+        let _ts = q_small.bind_submit(rs, GpuFenceSeq::new(1)).unwrap();
+        let mut q_other = PresentSlotQueue::new(2).unwrap();
+        let ro0 = q_other.reserve(FrameId::new(1)).unwrap();
+        let to_bad_fence = q_other.bind_submit(ro0, GpuFenceSeq::new(99)).unwrap();
+        let ro1 = q_other.reserve(FrameId::new(2)).unwrap();
+        let to_oob_slot = q_other.bind_submit(ro1, GpuFenceSeq::new(100)).unwrap();
+        assert_eq!(
+            q_small.release_on_fence(to_oob_slot, GpuFenceSeq::new(100)),
+            Err(VkBackendError::PresentSlotViolation(
+                "invalid_present_slot_id"
+            ))
+        );
+        assert_eq!(
+            q_small.release_on_fence(to_bad_fence, GpuFenceSeq::new(100)),
+            Err(VkBackendError::PresentSlotViolation(
+                "present_slot_state_mismatch"
+            ))
+        );
+        assert_eq!(
+            q_small.retain_on_error(to_bad_fence),
+            Err(VkBackendError::PresentSlotViolation(
+                "present_slot_not_bound"
+            ))
+        );
+        let mut q_frame_mismatch = PresentSlotQueue::exact_sync();
+        let rf = q_frame_mismatch.reserve(FrameId::new(9)).unwrap();
+        let tf = q_frame_mismatch
+            .bind_submit(rf, GpuFenceSeq::new(1))
+            .unwrap();
+        assert_eq!(
+            q_small.release_on_fence(tf, GpuFenceSeq::new(1)),
+            Err(VkBackendError::PresentSlotViolation(
+                "present_slot_state_mismatch"
+            ))
+        );
+        assert_eq!(
+            q_small.retain_on_error(tf),
+            Err(VkBackendError::PresentSlotViolation(
+                "present_slot_not_bound"
+            ))
+        );
+        let mut q_res_mismatch = PresentSlotQueue::exact_sync();
+        let r_a = q_res_mismatch.reserve(FrameId::new(1)).unwrap();
+        let mut q_res_other = PresentSlotQueue::exact_sync();
+        let r_b = q_res_other.reserve(FrameId::new(2)).unwrap();
+        assert_eq!(
+            q_res_mismatch.abort_reservation(r_b),
+            Err(VkBackendError::PresentSlotViolation(
+                "present_slot_not_reserved"
+            ))
+        );
+        assert_eq!(
+            q_res_mismatch.bind_submit(r_b, GpuFenceSeq::new(1)),
+            Err(VkBackendError::PresentSlotViolation(
+                "present_slot_not_reserved"
+            ))
+        );
+        assert_eq!(q_res_mismatch.abort_reservation(r_a), Ok(()));
     }
 }

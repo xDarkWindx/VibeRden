@@ -7,7 +7,8 @@
 use std::{collections::BTreeSet, error::Error, fmt};
 
 use viberden_types::{
-    BufferHandle, ByteLen, ChannelHandle, FrameId, GpuVAddr, ImageHandle, PipelineHandle, WorkSeq,
+    BufferHandle, ByteLen, ChannelHandle, FrameId, GpuFenceSeq, GpuVAddr, ImageHandle,
+    PipelineHandle, WorkSeq,
 };
 
 use crate::vrtrace::{PixelFormat, PresentTransform, SurfaceRect, VrTraceError};
@@ -155,7 +156,7 @@ pub struct TemporalUpscaleInputs {
     pub camera: Option<TemporalCameraParams>,
 }
 
-/// Out-of-line presentation packet carrying `FrameId`, crop/transform, filter, and backpressure state (§8.4, §8.6.3).
+/// Out-of-line presentation intent packet carrying `FrameId`, crop/transform, and filter (§8.4, §8.6.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PresentPacket {
     pub frame_id: FrameId,
@@ -168,7 +169,6 @@ pub struct PresentPacket {
     pub swapchain_height: u32,
     pub swapchain_format: PixelFormat,
     pub filter: viberden_policy::PresentFilterMode,
-    pub free_present_slots: u32,
 }
 
 /// Observable lifecycle phase for a presented guest frame (§8.6.3).
@@ -185,15 +185,18 @@ pub enum PresentPhase {
 use PipelineError as E;
 use PresentPhase as P;
 
-/// Strict `FrameId` present-lifecycle state machine (§8.6.3).
+/// Strict `FrameId` + `GpuFenceSeq` present-lifecycle state machine (§8.4, §8.6.3).
 ///
-/// Enforces `Idle -> BeginFrame -> EndFrame -> BeforePresent -> AfterPresent -> ClosePresent -> Idle`
-/// with monotonic `FrameId >= 1` and safe `abort_to_close()` cleanup on discarded frames.
+/// Enforces `Idle -> BeginFrame -> EndFrame -> BeforePresent -> AfterPresent(submit_fence) ->
+/// ClosePresent(completed_fence >= submit_fence) -> Idle` with monotonic `FrameId >= 1` and
+/// `GpuFenceSeq >= 1`, plus safe `abort_to_close()` cleanup on discarded frames.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PresentLifecycleTracker {
     phase: PresentPhase,
     active_frame: Option<FrameId>,
+    active_submit_fence: Option<GpuFenceSeq>,
     last_closed: FrameId,
+    last_submit_fence: GpuFenceSeq,
     completed_frames: u64,
     aborted_frames: u64,
 }
@@ -212,6 +215,11 @@ impl PresentLifecycleTracker {
     #[must_use]
     pub const fn active_frame(&self) -> Option<FrameId> {
         self.active_frame
+    }
+
+    #[must_use]
+    pub const fn active_submit_fence(&self) -> Option<GpuFenceSeq> {
+        self.active_submit_fence
     }
 
     #[must_use]
@@ -240,6 +248,7 @@ impl PresentLifecycleTracker {
         }
         self.phase = P::BeginFrame;
         self.active_frame = Some(frame_id);
+        self.active_submit_fence = None;
         Ok(())
     }
 
@@ -251,14 +260,44 @@ impl PresentLifecycleTracker {
         self.step(P::EndFrame, P::BeforePresent, frame_id)
     }
 
-    pub fn after_present(&mut self, frame_id: FrameId) -> Result<(), PipelineError> {
-        self.step(P::BeforePresent, P::AfterPresent, frame_id)
+    /// Records GPU submission of `frame_id` with monotonic non-zero `submit_fence`.
+    pub fn after_present(
+        &mut self,
+        frame_id: FrameId,
+        submit_fence: GpuFenceSeq,
+    ) -> Result<(), PipelineError> {
+        self.check_step(P::BeforePresent, frame_id)?;
+        if submit_fence <= self.last_submit_fence {
+            return Err(E::NonMonotonicPresentFence(
+                submit_fence,
+                self.last_submit_fence,
+            ));
+        }
+        self.phase = P::AfterPresent;
+        self.active_submit_fence = Some(submit_fence);
+        Ok(())
     }
 
-    pub fn close_present(&mut self, frame_id: FrameId) -> Result<(), PipelineError> {
-        self.step(P::AfterPresent, P::Idle, frame_id)?;
+    /// Closes the guest present cycle only after `completed_fence` proves completion of the
+    /// submitted read (`completed_fence >= submit_fence`, §8.4).
+    pub fn close_present(
+        &mut self,
+        frame_id: FrameId,
+        completed_fence: GpuFenceSeq,
+    ) -> Result<(), PipelineError> {
+        self.check_step(P::AfterPresent, frame_id)?;
+        let required = self.active_submit_fence.unwrap_or(GpuFenceSeq::ZERO);
+        if completed_fence < required {
+            return Err(E::IncompletePresentFence {
+                completed: completed_fence,
+                required,
+            });
+        }
+        self.phase = P::Idle;
         self.active_frame = None;
+        self.active_submit_fence = None;
         self.last_closed = frame_id;
+        self.last_submit_fence = required;
         self.completed_frames = self.completed_frames.saturating_add(1);
         Ok(())
     }
@@ -266,13 +305,16 @@ impl PresentLifecycleTracker {
     /// Closes any active frame back to `Idle` without leaking token state (`None` when `Idle`).
     pub fn abort_to_close(&mut self) -> Option<FrameId> {
         let frame_id = self.active_frame.take()?;
+        if let Some(fence) = self.active_submit_fence.take() {
+            self.last_submit_fence = fence;
+        }
         self.phase = P::Idle;
         self.last_closed = frame_id;
         self.aborted_frames = self.aborted_frames.saturating_add(1);
         Some(frame_id)
     }
 
-    fn step(&mut self, exp: P, next: P, id: FrameId) -> Result<(), PipelineError> {
+    fn check_step(&self, exp: P, id: FrameId) -> Result<(), PipelineError> {
         if self.phase != exp {
             return Err(E::InvalidPresentTransition(self.phase, exp));
         }
@@ -281,6 +323,11 @@ impl PresentLifecycleTracker {
         {
             return Err(E::FrameIdMismatch(active, id));
         }
+        Ok(())
+    }
+
+    fn step(&mut self, exp: P, next: P, id: FrameId) -> Result<(), PipelineError> {
+        self.check_step(exp, id)?;
         self.phase = next;
         Ok(())
     }
@@ -761,6 +808,13 @@ pub enum PipelineError {
     NonMonotonicFrameId(FrameId, FrameId),
     /// Active frame mismatch `(expected, actual)`.
     FrameIdMismatch(FrameId, FrameId),
+    /// Non-monotonic or zero `GpuFenceSeq` bound to present `(actual, previous)`.
+    NonMonotonicPresentFence(GpuFenceSeq, GpuFenceSeq),
+    /// Attempted to close present before the bound `GpuFenceSeq` completed.
+    IncompletePresentFence {
+        completed: GpuFenceSeq,
+        required: GpuFenceSeq,
+    },
     /// Draw declared a write to an attachment not covered by `bound_attachments`.
     UnboundAttachmentWrite(ImageHandle),
     /// Render target dimensions `(width, height)` outside `1..=MAX_TARGET_DIMENSION`.
@@ -787,6 +841,18 @@ impl fmt::Display for PipelineError {
             Self::InvalidPresentTransition(c, e) => write!(f, "present transition {c:?} != {e:?}"),
             Self::NonMonotonicFrameId(a, p) => write!(f, "frame {} <= {}", a.get(), p.get()),
             Self::FrameIdMismatch(e, a) => write!(f, "frame {} != {}", e.get(), a.get()),
+            Self::NonMonotonicPresentFence(a, p) => {
+                write!(f, "present fence {} <= {}", a.get(), p.get())
+            }
+            Self::IncompletePresentFence {
+                completed,
+                required,
+            } => write!(
+                f,
+                "present fence incomplete ({} < {})",
+                completed.get(),
+                required.get()
+            ),
             Self::UnboundAttachmentWrite(img) => {
                 write!(f, "attachment write without matching binding for {img:?}")
             }
@@ -1055,7 +1121,6 @@ mod tests {
                 swapchain_height: 1440,
                 swapchain_format: PixelFormat::Rgba8Unorm,
                 filter: viberden_policy::PresentFilterMode::Bilinear,
-                free_present_slots: 2,
             })),
         ];
         assert_eq!(packets.len(), 11);
@@ -1068,7 +1133,7 @@ mod tests {
 
     #[test]
     fn pipeline_error_display_and_source_cover_all_variants() {
-        let cases: [(PipelineError, &str); 15] = [
+        let cases: [(PipelineError, &str); 17] = [
             (
                 PipelineError::InvalidRange(GpuVAddr::new(0x1000), ByteLen::ZERO),
                 "invalid GPU range (0x0000000000001000, 0 B)",
@@ -1087,6 +1152,20 @@ mod tests {
             (
                 PipelineError::FrameIdMismatch(FrameId::new(3), FrameId::new(4)),
                 "frame 3 != 4",
+            ),
+            (
+                PipelineError::NonMonotonicPresentFence(
+                    viberden_types::GpuFenceSeq::new(2),
+                    viberden_types::GpuFenceSeq::new(5),
+                ),
+                "present fence 2 <= 5",
+            ),
+            (
+                PipelineError::IncompletePresentFence {
+                    completed: viberden_types::GpuFenceSeq::new(4),
+                    required: viberden_types::GpuFenceSeq::new(5),
+                },
+                "present fence incomplete (4 < 5)",
             ),
             (
                 PipelineError::InvalidTargetDimensions(0, 5000),
@@ -1522,10 +1601,13 @@ mod tests {
 
     #[test]
     fn present_lifecycle_rejects_idle_errors_and_non_monotonic_frame_ids() {
+        use viberden_types::GpuFenceSeq;
+
         let mut tracker = PresentLifecycleTracker::new();
         assert_eq!(tracker, PresentLifecycleTracker::default());
         assert_eq!(tracker.phase(), PresentPhase::Idle);
         assert_eq!(tracker.active_frame(), None);
+        assert_eq!(tracker.active_submit_fence(), None);
         assert_eq!(tracker.last_closed_frame(), None);
         assert_eq!(tracker.completed_frames(), 0);
         assert_eq!(tracker.aborted_frames(), 0);
@@ -1552,14 +1634,14 @@ mod tests {
             ))
         );
         assert_eq!(
-            tracker.after_present(FrameId::new(1)),
+            tracker.after_present(FrameId::new(1), GpuFenceSeq::new(1)),
             Err(PipelineError::InvalidPresentTransition(
                 PresentPhase::Idle,
                 PresentPhase::BeforePresent
             ))
         );
         assert_eq!(
-            tracker.close_present(FrameId::new(1)),
+            tracker.close_present(FrameId::new(1), GpuFenceSeq::new(1)),
             Err(PipelineError::InvalidPresentTransition(
                 PresentPhase::Idle,
                 PresentPhase::AfterPresent
@@ -1570,8 +1652,28 @@ mod tests {
         tracker.begin_frame(f5).unwrap();
         tracker.end_frame(f5).unwrap();
         tracker.before_present(f5).unwrap();
-        tracker.after_present(f5).unwrap();
-        tracker.close_present(f5).unwrap();
+        // Zero submit fence is rejected without advancing phase.
+        assert_eq!(
+            tracker.after_present(f5, GpuFenceSeq::ZERO),
+            Err(PipelineError::NonMonotonicPresentFence(
+                GpuFenceSeq::ZERO,
+                GpuFenceSeq::ZERO
+            ))
+        );
+        assert_eq!(tracker.phase(), PresentPhase::BeforePresent);
+        tracker.after_present(f5, GpuFenceSeq::new(10)).unwrap();
+        assert_eq!(tracker.active_submit_fence(), Some(GpuFenceSeq::new(10)));
+        // Earlier completed fence cannot close the guest present cycle.
+        assert_eq!(
+            tracker.close_present(f5, GpuFenceSeq::new(9)),
+            Err(PipelineError::IncompletePresentFence {
+                completed: GpuFenceSeq::new(9),
+                required: GpuFenceSeq::new(10),
+            })
+        );
+        assert_eq!(tracker.phase(), PresentPhase::AfterPresent);
+        tracker.close_present(f5, GpuFenceSeq::new(10)).unwrap();
+        assert_eq!(tracker.active_submit_fence(), None);
         assert_eq!(tracker.last_closed_frame(), Some(f5));
         assert_eq!(tracker.completed_frames(), 1);
 
@@ -1586,6 +1688,8 @@ mod tests {
 
     #[test]
     fn present_lifecycle_enforces_phase_order_and_active_frame_id_match() {
+        use viberden_types::GpuFenceSeq;
+
         let mut tracker = PresentLifecycleTracker::new();
         let f = FrameId::new(3);
         let wrong = FrameId::new(99);
@@ -1629,18 +1733,18 @@ mod tests {
         assert_eq!(tracker.before_present(f), Ok(()));
         assert_eq!(tracker.phase(), PresentPhase::BeforePresent);
         assert_eq!(
-            tracker.close_present(f),
+            tracker.close_present(f, GpuFenceSeq::new(1)),
             Err(PipelineError::InvalidPresentTransition(
                 PresentPhase::BeforePresent,
                 PresentPhase::AfterPresent
             ))
         );
         assert_eq!(
-            tracker.after_present(wrong),
+            tracker.after_present(wrong, GpuFenceSeq::new(1)),
             Err(PipelineError::FrameIdMismatch(f, wrong))
         );
 
-        assert_eq!(tracker.after_present(f), Ok(()));
+        assert_eq!(tracker.after_present(f, GpuFenceSeq::new(4)), Ok(()));
         assert_eq!(tracker.phase(), PresentPhase::AfterPresent);
         assert_eq!(
             tracker.before_present(f),
@@ -1650,11 +1754,11 @@ mod tests {
             ))
         );
         assert_eq!(
-            tracker.close_present(wrong),
+            tracker.close_present(wrong, GpuFenceSeq::new(4)),
             Err(PipelineError::FrameIdMismatch(f, wrong))
         );
 
-        assert_eq!(tracker.close_present(f), Ok(()));
+        assert_eq!(tracker.close_present(f, GpuFenceSeq::new(5)), Ok(()));
         assert_eq!(tracker.phase(), PresentPhase::Idle);
         assert_eq!(tracker.active_frame(), None);
         assert_eq!(tracker.last_closed_frame(), Some(f));
@@ -1663,6 +1767,8 @@ mod tests {
 
     #[test]
     fn present_lifecycle_abort_to_close_handles_idle_and_all_active_phases() {
+        use viberden_types::GpuFenceSeq;
+
         let mut tracker = PresentLifecycleTracker::new();
         assert_eq!(tracker.abort_to_close(), None);
         assert_eq!(tracker.phase(), PresentPhase::Idle);
@@ -1698,10 +1804,13 @@ mod tests {
         tracker.begin_frame(FrameId::new(4)).unwrap();
         tracker.end_frame(FrameId::new(4)).unwrap();
         tracker.before_present(FrameId::new(4)).unwrap();
-        tracker.after_present(FrameId::new(4)).unwrap();
+        tracker
+            .after_present(FrameId::new(4), GpuFenceSeq::new(4))
+            .unwrap();
         assert_eq!(tracker.abort_to_close(), Some(FrameId::new(4)));
         assert_eq!(tracker.aborted_frames(), 4);
         assert_eq!(tracker.last_closed_frame(), Some(FrameId::new(4)));
+        assert_eq!(tracker.active_submit_fence(), None);
 
         assert_eq!(tracker.abort_to_close(), None);
         assert_eq!(tracker.aborted_frames(), 4);
@@ -1709,8 +1818,16 @@ mod tests {
         tracker.begin_frame(f5).unwrap();
         tracker.end_frame(f5).unwrap();
         tracker.before_present(f5).unwrap();
-        tracker.after_present(f5).unwrap();
-        tracker.close_present(f5).unwrap();
+        // Aborting after_present(fence=4) preserved fence monotonicity (4 is now rejected).
+        assert_eq!(
+            tracker.after_present(f5, GpuFenceSeq::new(4)),
+            Err(PipelineError::NonMonotonicPresentFence(
+                GpuFenceSeq::new(4),
+                GpuFenceSeq::new(4)
+            ))
+        );
+        tracker.after_present(f5, GpuFenceSeq::new(5)).unwrap();
+        tracker.close_present(f5, GpuFenceSeq::new(5)).unwrap();
         assert_eq!(tracker.completed_frames(), 1);
         assert_eq!(tracker.aborted_frames(), 4);
         assert_eq!(tracker.last_closed_frame(), Some(f5));
@@ -1719,8 +1836,8 @@ mod tests {
         tracker.begin_frame(f6).unwrap();
         tracker.end_frame(f6).unwrap();
         tracker.before_present(f6).unwrap();
-        tracker.after_present(f6).unwrap();
-        tracker.close_present(f6).unwrap();
+        tracker.after_present(f6, GpuFenceSeq::new(6)).unwrap();
+        tracker.close_present(f6, GpuFenceSeq::new(6)).unwrap();
         assert_eq!(tracker.completed_frames(), 2);
         assert_eq!(tracker.last_closed_frame(), Some(f6));
     }

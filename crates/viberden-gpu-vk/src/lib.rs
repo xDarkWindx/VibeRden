@@ -29,9 +29,9 @@ pub use headless::{HeadlessRenderSummary, RenderedFrame, VkHeadlessRenderer};
 pub use recorder::{DrawBindMask, OpenPassState, RecordedAction, RecorderState};
 pub use seams::{
     BASELINE_DEVICE_EXTENSIONS, BASELINE_INSTANCE_EXTENSIONS, HEADLESS_INSTANCE_EXTENSIONS,
-    MAX_VK_EXTENSION_NAME_BYTES, SwapchainHookPhase, SwapchainHookState,
-    VALIDATION_INSTANCE_EXTENSIONS, VALIDATION_LAYER_NAME, VkExtensionRequests,
-    validate_swapchain_format,
+    MAX_VK_EXTENSION_NAME_BYTES, PresentSlotQueue, PresentSlotReservation, PresentSlotToken,
+    SwapchainHookPhase, SwapchainHookState, VALIDATION_INSTANCE_EXTENSIONS, VALIDATION_LAYER_NAME,
+    VkExtensionRequests, validate_swapchain_format,
 };
 pub use shaders::{QUAD_FRAG_SPV, QUAD_VERT_SPV, SPIRV_MAGIC, validate_spirv_words};
 
@@ -56,6 +56,10 @@ pub enum VkBackendError {
     SwapchainStateViolation(&'static str),
     /// Swapchain extent had zero width or height.
     InvalidSwapchainExtent { width: u32, height: u32 },
+    /// Present backpressure slot queue has no free slot available (`docs/architecture.md` §8.4).
+    PresentQueueFull { capacity: u32 },
+    /// Present slot reservation/bind/release contract violation (stale generation, incomplete fence, or double release).
+    PresentSlotViolation(&'static str),
     /// Command-buffer recorder rejected a packet or lifecycle transition (VUID / bounds guard).
     RecorderStateViolation(&'static str),
     /// Packet variant or operand kind is unsupported by the current backend stage.
@@ -85,6 +89,10 @@ impl fmt::Display for VkBackendError {
             } => {
                 write!(f, "invalid swapchain extent: {w}x{h}")
             }
+            Self::PresentQueueFull { capacity } => {
+                write!(f, "present slot queue full (capacity {capacity})")
+            }
+            Self::PresentSlotViolation(r) => write!(f, "present slot violation: {r}"),
             Self::RecorderStateViolation(r) => write!(f, "recorder state violation: {r}"),
             Self::UnsupportedPacket(k) => write!(f, "unsupported render packet: {k}"),
             Self::FenceExhausted => write!(f, "GPU fence sequence exhausted"),
@@ -110,7 +118,7 @@ mod tests {
     fn vk_backend_error_display_and_traits_cover_all_variants() {
         assert_send_sync::<VkBackendError>();
 
-        let cases: [(VkBackendError, &[&str]); 14] = [
+        let cases: [(VkBackendError, &[&str]); 16] = [
             (
                 VkBackendError::MissingBaselineFeature("dynamic_rendering"),
                 &["missing Vulkan 1.3 baseline", "dynamic_rendering"],
@@ -152,6 +160,14 @@ mod tests {
                     height: 720,
                 },
                 &["invalid swapchain extent", "0x720"],
+            ),
+            (
+                VkBackendError::PresentQueueFull { capacity: 1 },
+                &["present slot queue full", "capacity 1"],
+            ),
+            (
+                VkBackendError::PresentSlotViolation("stale_present_slot_generation"),
+                &["present slot violation", "stale_present_slot_generation"],
             ),
             (
                 VkBackendError::RecorderStateViolation("draw_outside_pass"),

@@ -23,8 +23,7 @@ pub use record_from::RecordFromConfig;
 
 use crate::pipeline::{
     AttachmentUse, BufferUsage, GpuOp, GpuOpKind, GpuVAddrRange, PassEndCounters, PassTracker,
-    PipelineError as E, PipelineKind, PresentLifecycleTracker, PresentPacket,
-    QUAD_VERTEX_STRIDE_BYTES, RenderPacket as P,
+    PipelineError as E, PipelineKind, PresentPacket, QUAD_VERTEX_STRIDE_BYTES, RenderPacket as P,
 };
 use crate::synthetic::{BoundTarget, FrontDecoder};
 use crate::vrtrace::{
@@ -193,7 +192,7 @@ struct ReplayState {
     channel_map: BTreeMap<ChannelHandle, ChannelHandle>,
     channel_order: Vec<ChannelHandle>,
     pass_tracker: PassTracker,
-    present_lifecycle: PresentLifecycleTracker,
+    last_presented_frame: FrameId,
     pending_clear: Option<(ImageHandle, BoundTarget, [f32; 4])>,
     initialized_images: BTreeSet<ImageHandle>,
     cpu_dirty_images: BTreeSet<ImageHandle>,
@@ -955,14 +954,16 @@ impl TraceReplaySession {
             ));
         }
 
+        if frame_id <= self.st.last_presented_frame {
+            return Err(E::NonMonotonicFrameId(
+                frame_id,
+                self.st.last_presented_frame,
+            ));
+        }
         self.flush_pending_clear_packets()?;
         self.close_open_pass_packets()?;
         self.st.pass_tracker.end_pass_explicit();
         self.st.active_upload = None;
-        let pl = &mut self.st.present_lifecycle;
-        pl.begin_frame(frame_id)?;
-        pl.end_frame(frame_id)?;
-        pl.before_present(frame_id)?;
         let pkt = P::Present(Box::new(PresentPacket {
             frame_id,
             target,
@@ -974,14 +975,9 @@ impl TraceReplaySession {
             swapchain_height: layer.height,
             swapchain_format: layer.format,
             filter: self.present_filter,
-            free_present_slots: 1,
         }));
-        if let Err(err) = self.push_packet(pkt) {
-            let _ = self.st.present_lifecycle.abort_to_close();
-            return Err(err);
-        }
-        self.st.present_lifecycle.after_present(frame_id)?;
-        self.st.present_lifecycle.close_present(frame_id)?;
+        let _ = self.push_packet(pkt)?;
+        self.st.last_presented_frame = frame_id;
         let packets = std::mem::take(&mut self.st.frame_packets);
         self.st
             .completed_frames

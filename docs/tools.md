@@ -175,8 +175,8 @@ buffer, descritor ou shader.
 
 - **Lista canônica de métodos e payload:** mantida num único lugar em
   [`docs/architecture.md`](architecture.md) §11.1 (e gerada diretamente do código via
-  `viberden-cli control --schema` assim que o crate `viberden-control` existir — sem tabela manual
-  duplicada).
+  `viberden-cli control --schema` sobre `viberden-control` assim que o subcomando existir — sem
+  tabela manual duplicada).
 - **Regras de uso:** `status` sempre expõe saúde do guest (`svc_breaks`, `oom_alloc_failures`,
   `benchmark_valid`, além de `real_fps` vs `shown_fps` quando Frame Generation estiver ligado);
   `input`/`input_sequence` exigem unidade explícita (`ms` ou `frames`) e suportam `hold` e

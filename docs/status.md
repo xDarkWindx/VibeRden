@@ -4,43 +4,30 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-12 · branch `dev`
+Atualizado: 2026-12-12 · branch `dev` (base `main` em `5a49aac`)
 
 ---
 
 ## 1. Marco atual e fila
 
-**Marco atual (Fase 0 — Blocos 1 e 2 fechados na `dev`, pendente apenas validação em GPU física
-Windows):** todos os bloqueantes (**B1** incluindo `(WorkSeq, op_ordinal)` no mesmo submit,
-**B2–B4**), toda a seção **Imagem (I1–I6)**, todos os contratos do Bloco 2 (**C1–C9**, **P4**,
-alinhamento de `async_pipeline_compile` a §8.6.1 e menores) em
-[`docs/tasks/fase0-review2-fixes.md`](tasks/fase0-review2-fixes.md) foram fechados na `dev` com
-mutação limpa (`cargo-mutants`: 0 sobreviventes no código tocado) e `cargo xtask check` verde
-(testes do workspace + cross-checks Windows/Android + `[6/6] replay` no llvmpipe com
-`VK_LAYER_KHRONOS_validation` + `SYNCHRONIZATION_VALIDATION`). Resta apenas a validação em GPU
-física Windows (NVIDIA + AMD) antes de promover `dev` → `main` (`--ff-only`) e abrir a **Fase 1**.
-O desenho de [reutilização entre draws](architecture.md#741-o-que-um-acerto-de-cache-permite-economizar)
-e de [residência](architecture.md#742-residência-e-descarte) passou por revisão de contrato
-na `dev`. O [aceite](architecture.md#131-aceite-de-caches-e-custo-do-quadro) acompanha cada
-consumidor real. Nenhum cache adicional é requisito da Fase 0.
+**Marco atual:** **Fase 0 promovida para `main` (`5a49aac`)** — fundação verde na nuvem
+(`cargo xtask check`: 510 testes, cross-checks Windows/Android e `[6/6] replay` em llvmpipe com
+`VK_LAYER_KHRONOS_validation` + `SYNCHRONIZATION_VALIDATION`) e em GPU física Windows
+(`NVIDIA GeForce RTX 5060 Ti`, `VK_KHR_win32_surface`, `validation_errors=0`, `round_trip=ok`).
+Próximo marco: abrir a **Fase 1 — Andaime Switch 1 (64-bit)**.
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Desenho arquitetural (`docs/architecture.md`)** | **Base promovida para `main`**. Revisões consolidadas na `dev` (§2, §3–§3.2, §4.2–§4.4, §5.3, §7.2–§7.4, §8.1, §8.4–§8.6.3, §9–§9.2, §10.1–§10.3, §11.1, §12–§13.1, §15) | Congelado até os primeiros traces reais (contratos do Bloco 2 sincronizados) |
-| **2** | **Fase 0 / Lotes 0.1–0.4 — Fundação base (`build-info`, `types`, `policy`, `session`, `control`, `xtask`)** | **Fechado na `dev`** (B3 wrapper controlado do `rustc`, C3–C5 escopo quiescente/pausa observada/saúde monotônica/downgrade-only, `async_pipeline_compile` alinhado a §8.6.1) | Promover com a Fase 0 após validação Windows |
-| **3** | **Fase 0 / Lote 0.5 — `viberden-memory-model`** | **Fechado na `dev`** (B1 com `(WorkSeq, op_ordinal)`, C8 completo: revalidação em `watch_write_span`, guarda de remoção de produtor vivo e poda de pousos superados); **P1** adiado pós-trace | Re-medir P1 apenas com traces representativos |
-| **4** | **Fase 0 / Lote 0.6 — `.vrtrace` + `viberden-gpu-vk` mínimo (headless) + `viberden-cli replay`** | **Fechado na `dev`** (B2, B4, I1–I6, C1 `PassTracker` + reuso verificado, C2 quirk sem evidência removido, C6 zero `queue_wait_idle` no quadro + aposentadoria com prova, C7 posse de slots na execução, C9 + P4 tetos totais e prefixo `--frames N`); **P2–P3** adiados pós-trace | Validar saída real em GPU física Windows (NVIDIA + AMD) e promover `dev` → `main` |
-| **5** | **Fase 1 — Andaime Switch 1 (64-bit)** | **Próximo da fila** | `InterpA64` + FFI `dynarmic-base` (`verify-base`) + kernel HOS mínimo + `nxdiag.nro` + `amberlith.nro` + 1 jogo 64-bit simples (`dynarmic-fast` só entra na Fase 2 atrás da porta de §6.2) |
+| **1** | **Fase 1 — Andaime Switch 1 (64-bit)** | **Próximo da fila** | `InterpA64` + FFI `dynarmic-base` (`verify-base`) + kernel HOS mínimo + `nxdiag.nro` + `amberlith.nro` + 1 jogo 64-bit simples + `.vrtrace` com round-trip (`dynarmic-fast` só entra na Fase 2 atrás da porta de §6.2) |
+| **2** | **Validação física AMD (Windows)** | **Aberto (paralelo, não bloqueia Fase 1 em `exact`)** | Rodar `tools/windows/viberden.ps1 gate -Gpu amd` quando houver GPU AMD disponível; obrigatório pela porta de dois fabricantes antes de qualquer padrão relaxado |
+| **3** | **Fase 2 — Switch 2 (NX2)** | **Após critério de saída da Fase 1** | Famílias não-gráficas de `amberlith-ounce` (NPDM `0x300`, 12 GB, serviços NX2) → Pokopia → Ocarina → FE → Bananza; re-medição de otimizações adiadas (P1–P3, consolidação de pousos, residência/caches) apenas sobre traces representativos (§13.1) |
 
-**Decisões da revisão cruzada:**
+**Decisões em aberto:**
 
-| # | Ponto | Estado | Decisão registrada |
+| # | Ponto | Estado | Decisão pendente |
 | --- | --- | --- | --- |
-| **D1** | Base do `dynarmic` (§1.1, §6.2) | **Fechada** | Duas bibliotecas dinâmicas sob a mesma ABI C plana (`viberden_dynarmic_base` pré-`5531e8c5` + `viberden_dynarmic_fast` otimizado do `Vibeden`), no máximo uma por processo (`cpu_backend=interp\|dynarmic-base\|dynarmic-fast\|verify-base\|verify-fast`): `dynarmic-base` na Fase 1 e fallback permanente; `dynarmic-fast` só na Fase 2 após oráculo verde nas duas ABIs e fechamento das 4 correções de `289b7bc0`. |
-| **D2** | Coluna "Fixado AGORA" (§12, §8.2) | **Fechada** | Separada em corretude/costuras estruturais (§8.2.1, fixas na Fase 0) vs ferramentas de bring-up (junto ao 1º consumidor na Fase 1/2) e lições de desempenho do `Vibeden` (§8.2.2, re-medidas nos primeiros traces reais). |
-| **D3** | Layout de memória padrão (§6.3) | **Fechada** | Deriva da plataforma do título (Switch 1 / Switch 2), trocável via política e registrado no bloco fixo do log. |
-| **D4** | Onde rodam os traces reais (§9, §13) | **Aberta (não bloqueia Fase 0/1)** | Fechar antes do primeiro trace comercial (fim da Fase 1 / Pokopia): armazenamento privado acessível às sessões na nuvem vs runner na máquina Windows do usuário, mais teto para itens aguardando validação no alvo. |
-| **D5** | Lastro de buffer do guest na GPU (§8.5) | **Aberta (não bloqueia Fase 0/1)** | Manter a cópia no consumo como referência. Medir custo por draw no primeiro trace pesado. Só testar espelho ou importação se houver ganho plausível e prova de estabilidade até a última leitura (§8.5 e §9). |
+| **D4** | Onde rodam os traces reais (§9, §13) | **Aberta (não bloqueia Fase 1)** | Fechar antes do primeiro trace comercial (fim da Fase 1 / Pokopia): armazenamento privado acessível às sessões na nuvem vs runner na máquina Windows do usuário, mais teto para itens aguardando validação no alvo. |
+| **D5** | Lastro de buffer do guest na GPU (§8.5) | **Aberta (não bloqueia Fase 1)** | Manter a cópia no consumo como referência. Medir custo por draw no primeiro trace pesado. Só testar espelho ou importação se houver ganho plausível e prova de estabilidade até a última leitura (§8.5 e §9). |
 
 ---
 

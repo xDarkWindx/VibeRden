@@ -606,12 +606,16 @@ fn exec_cas<E: CpuEnv>(
     rt: u8,
 ) -> Result<(), HaltReason> {
     let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
-    check_align(pc, addr, width_bytes(width), MemoryAccessKind::Write)?;
+    // First architectural phase of atomic RMW/CAS is the exclusive read
+    // (aligned with CpuEnv::read_exclusive_* and DynarmicA64).
+    check_align(pc, addr, width_bytes(width), MemoryAccessKind::Read)?;
     let expected = mask_width(core.read_gpr_or_zr(rs), width);
     let desired = mask_width(core.read_gpr_or_zr(rt), width);
     loop {
-        let observed = read_excl_width(env, addr, width)
-            .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+        let observed = read_excl_width(env, addr, width).map_err(|fault| {
+            core.clear_local_exclusive();
+            HaltReason::MemoryFault { pc, fault }
+        })?;
         let replacement = if observed == expected {
             desired
         } else {
@@ -647,7 +651,9 @@ fn exec_casp<E: CpuEnv>(
     rt: u8,
 ) -> Result<(), HaltReason> {
     let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
-    check_align(pc, addr, pair_bytes(width), MemoryAccessKind::Write)?;
+    // First architectural phase of atomic RMW/CAS is the exclusive read
+    // (aligned with CpuEnv::read_exclusive_* and DynarmicA64).
+    check_align(pc, addr, pair_bytes(width), MemoryAccessKind::Read)?;
     let rs2 = rs.wrapping_add(1);
     let rt2 = rt.wrapping_add(1);
     let exp_lo = core.read_gpr_or_zr(rs);
@@ -660,9 +666,10 @@ fn exec_casp<E: CpuEnv>(
             PairWidth::W64 => {
                 let expected = join_u64(low_u32_64(exp_lo), low_u32_64(exp_hi));
                 let desired = join_u64(low_u32_64(des_lo), low_u32_64(des_hi));
-                let observed = env
-                    .read_exclusive_u64(addr)
-                    .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+                let observed = env.read_exclusive_u64(addr).map_err(|fault| {
+                    core.clear_local_exclusive();
+                    HaltReason::MemoryFault { pc, fault }
+                })?;
                 let replacement = if observed == expected {
                     desired
                 } else {
@@ -680,9 +687,10 @@ fn exec_casp<E: CpuEnv>(
             PairWidth::X128 => {
                 let expected = join_u128(exp_lo, exp_hi);
                 let desired = join_u128(des_lo, des_hi);
-                let observed = env
-                    .read_exclusive_u128(addr)
-                    .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+                let observed = env.read_exclusive_u128(addr).map_err(|fault| {
+                    core.clear_local_exclusive();
+                    HaltReason::MemoryFault { pc, fault }
+                })?;
                 let replacement = if observed == expected {
                     desired
                 } else {
@@ -723,11 +731,15 @@ fn exec_lse_rmw<E: CpuEnv>(
     (rs, rn, rt): (u8, u8, u8),
 ) -> Result<(), HaltReason> {
     let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
-    check_align(pc, addr, width_bytes(width), MemoryAccessKind::Write)?;
+    // First architectural phase of atomic RMW/CAS is the exclusive read
+    // (aligned with CpuEnv::read_exclusive_* and DynarmicA64).
+    check_align(pc, addr, width_bytes(width), MemoryAccessKind::Read)?;
     let operand = core.read_gpr_or_zr(rs);
     loop {
-        let observed = read_excl_width(env, addr, width)
-            .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+        let observed = read_excl_width(env, addr, width).map_err(|fault| {
+            core.clear_local_exclusive();
+            HaltReason::MemoryFault { pc, fault }
+        })?;
         let replacement = apply_lse_op(op, width, observed, operand);
         let committed =
             write_excl_width(env, addr, width, replacement, observed).map_err(|fault| {
@@ -1319,22 +1331,34 @@ mod tests {
                 MemoryAccessKind::Write,
             ),
             (
+                DATA_BASE.wrapping_add(2),
+                enc_excl!(2, true, false, false, 31, true, 31, 0, 1), // STLR 32b
+                4,
+                MemoryAccessKind::Write,
+            ),
+            (
                 DATA_BASE.wrapping_add(4),
                 enc_excl!(3, true, true, true, 2, false, 31, 0, 1), // CAS 64b
                 8,
-                MemoryAccessKind::Write,
+                MemoryAccessKind::Read,
             ),
             (
                 DATA_BASE.wrapping_add(8),
                 enc_excl!(1, false, true, true, 2, false, 31, 0, 4), // CASP 128b
                 16,
-                MemoryAccessKind::Write,
+                MemoryAccessKind::Read,
+            ),
+            (
+                DATA_BASE.wrapping_add(4),
+                enc_lse!(3, false, false, 1, true, 0, 0, 2), // SWP 64b
+                8,
+                MemoryAccessKind::Read,
             ),
             (
                 DATA_BASE.wrapping_add(2),
                 enc_lse!(2, false, false, 1, false, 0, 0, 2), // LDADD 32b
                 4,
-                MemoryAccessKind::Write,
+                MemoryAccessKind::Read,
             ),
         ] {
             core.ctx_mut().x[0] = addr;
@@ -1356,6 +1380,96 @@ mod tests {
         }
         assert_eq!(env.read_excl_calls, reads_before);
         assert_eq!(env.write_excl_calls, writes_before);
+        assert!(env.ram.is_empty());
+    }
+
+    #[test]
+    fn misaligned_ldadd_repro_encoding_faults_as_read_with_zero_writes() {
+        let mut core = InterpA64::with_context(CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        });
+        let mut env = AtomicEnv::new();
+        core.ctx_mut().x[0] = 0x55;
+        core.ctx_mut().x[1] = 0x2001;
+        core.ctx_mut().x[2] = 0xDEAD_BEEF;
+        // Exact repro encoding: LDADD X0, X2, [X1] (0xf820_0022) at unaligned 0x2001.
+        let op_ldadd_repro: u32 = 0xf820_0022;
+        assert_eq!(
+            step_op(&mut core, &mut env, op_ldadd_repro),
+            HaltReason::MemoryFault {
+                pc: BASE_PC,
+                fault: CpuMemoryFault {
+                    addr: GuestVAddr::new(0x2001),
+                    size: ByteLen::new(8),
+                    access: MemoryAccessKind::Read,
+                    kind: MemoryFaultKind::Alignment,
+                },
+            }
+        );
+        assert_eq!(core.ctx().pc, BASE_PC);
+        assert_eq!(core.ctx().x[2], 0xDEAD_BEEF);
+        assert_eq!(env.read_excl_calls, 0);
+        assert_eq!(env.write_excl_calls, 0);
+        assert!(env.ram.is_empty());
+    }
+
+    #[test]
+    fn atomic_rmw_and_cas_read_fault_clears_local_exclusive() {
+        let mut core = InterpA64::with_context(CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        });
+        let mut env = AtomicEnv::new();
+        let fault_addr = DATA_BASE.wrapping_add(0x100);
+        let ldxr64 = enc_excl!(3, false, true, false, 31, false, 31, 0, 1);
+
+        let ops = [
+            (
+                enc_excl!(3, true, true, true, 2, false, 31, 9, 3), // CAS 64b [X9]
+                8u64,
+            ),
+            (
+                enc_excl!(0, false, true, true, 2, false, 31, 9, 4), // CASP 64b [X9]
+                8u64,
+            ),
+            (
+                enc_excl!(1, false, true, true, 2, false, 31, 9, 4), // CASP 128b [X9]
+                16u64,
+            ),
+            (
+                enc_lse!(3, false, false, 1, false, 0, 9, 2), // LDADD 64b [X9]
+                8u64,
+            ),
+        ];
+
+        for (op, expected_size) in ops {
+            core.ctx_mut().x[0] = DATA_BASE;
+            core.ctx_mut().x[9] = fault_addr;
+            env.fault_read_addr = None;
+            assert_eq!(
+                step_op(&mut core, &mut env, ldxr64),
+                HaltReason::StepComplete
+            );
+            assert!(core.exclusive().is_some());
+
+            env.fault_read_addr = Some(fault_addr);
+            let pc_before = core.ctx().pc;
+            assert_eq!(
+                step_op(&mut core, &mut env, op),
+                HaltReason::MemoryFault {
+                    pc: pc_before,
+                    fault: CpuMemoryFault {
+                        addr: GuestVAddr::new(fault_addr),
+                        size: ByteLen::new(expected_size),
+                        access: MemoryAccessKind::Read,
+                        kind: MemoryFaultKind::Unmapped,
+                    },
+                }
+            );
+            assert_eq!(core.ctx().pc, pc_before);
+            assert!(core.exclusive().is_none());
+        }
     }
 
     #[test]

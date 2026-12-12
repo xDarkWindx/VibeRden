@@ -14,6 +14,12 @@ pub const DCZID_EL0_64B: u64 = 0x0000_0004;
 /// Cortex-A57/A78C (`IminLine = 4`, `DminLine = 4`, `L1Ip = PIPT`, `ERG = 4`, `CWG = 4`).
 pub const CTR_EL0_64B: u64 = 0x8444_C004;
 
+/// Writable architectural `FPCR` bit mask (matching `Dynarmic`).
+pub(crate) const FPCR_WRITE_MASK: u32 = 0x07C8_9F00;
+
+/// Writable architectural `FPSR` bit mask (matching `Dynarmic`).
+pub(crate) const FPSR_WRITE_MASK: u32 = 0x0800_009F;
+
 /// Evaluates an A64 4-bit condition code (`0..=15`) against `pstate` (`NZCV`).
 pub(crate) const fn cond_holds(pstate: Pstate, cond: u8) -> bool {
     let base = match cond >> 1 {
@@ -145,11 +151,13 @@ fn execute_msr(core: &mut InterpA64, rt: u8, reg: WritableSysReg) {
         }
         WritableSysReg::Fpcr => {
             let [b0, b1, b2, b3, ..] = val.to_le_bytes();
-            core.ctx_mut().fpcr = Fpcr::new(u32::from_le_bytes([b0, b1, b2, b3]));
+            let masked = u32::from_le_bytes([b0, b1, b2, b3]) & FPCR_WRITE_MASK;
+            core.ctx_mut().fpcr = Fpcr::new(masked);
         }
         WritableSysReg::Fpsr => {
             let [b0, b1, b2, b3, ..] = val.to_le_bytes();
-            core.ctx_mut().fpsr = Fpsr::new(u32::from_le_bytes([b0, b1, b2, b3]));
+            let masked = u32::from_le_bytes([b0, b1, b2, b3]) & FPSR_WRITE_MASK;
+            core.ctx_mut().fpsr = Fpsr::new(masked);
         }
     }
 }
@@ -195,5 +203,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn msr_fpcr_and_fpsr_mask_writable_architectural_bits_d48() {
+        let mut core = InterpA64::new();
+        core.ctx_mut().x[0] = 0xFFFF_FFFF_FFFF_FFFF;
+
+        execute_msr(&mut core, 0, WritableSysReg::Fpcr);
+        assert_eq!(core.ctx().fpcr.raw(), FPCR_WRITE_MASK);
+        assert_eq!(core.ctx().fpcr.raw(), 0x07C8_9F00);
+
+        execute_msr(&mut core, 0, WritableSysReg::Fpsr);
+        assert_eq!(core.ctx().fpsr.raw(), FPSR_WRITE_MASK);
+        assert_eq!(core.ctx().fpsr.raw(), 0x0800_009F);
     }
 }

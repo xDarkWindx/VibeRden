@@ -1069,4 +1069,25 @@ mod tests {
         assert_eq!(CTR_EL0_64B, 0x8444_C004);
         assert_eq!(core.ctx().x[15], env.cntpct);
     }
+
+    #[test]
+    fn msr_all_ones_followed_by_mrs_masks_fpcr_and_fpsr_d48() {
+        let mut env = TestEnv::new(10);
+        let mut core = core_at(BASE_PC);
+        let prog = [
+            enc_msr(4, 4, 0, 1), // MSR FPCR, X1
+            enc_mrs(4, 4, 0, 2), // MRS X2, FPCR
+            enc_msr(4, 4, 1, 1), // MSR FPSR, X1
+            enc_mrs(4, 4, 1, 3), // MRS X3, FPSR
+        ];
+        env.load_program(BASE_PC, &prog);
+        core.ctx_mut().x[1] = 0xFFFF_FFFF;
+        for _ in 0..prog.len() {
+            assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+        }
+        assert_eq!(core.ctx().fpcr.raw(), 0x07C8_9F00);
+        assert_eq!(core.ctx().x[2], 0x07C8_9F00);
+        assert_eq!(core.ctx().fpsr.raw(), 0x0800_009F);
+        assert_eq!(core.ctx().x[3], 0x0800_009F);
+    }
 }

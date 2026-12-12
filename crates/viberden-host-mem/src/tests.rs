@@ -7,15 +7,16 @@ use std::time::Duration;
 use viberden_hw_spec::{DramLayout, PlatformFacts};
 use viberden_memory_model::{
     CoherenceFaultKind, CpuSubrangeWrite, GuestAccessError, GuestMemoryAccess, GuestPod, GuestPtr,
-    KernelZeroKind, PageProtectionState, PageRewatchConfig, ProducerOwner, ReadTrapMode,
-    ReadbackRange, ResourceDomain, ResourceOwner, WriteLogEntry, build_readback_ticket,
+    KernelZeroKind, PageLedger, PageLedgerError, PageProtectionState, PageRewatchConfig,
+    ProducerOwner, ReadTrapMode, ReadbackRange, ResourceDomain, ResourceOwner, WriteLogEntry,
+    build_readback_ticket,
 };
 use viberden_types::{
     BufferHandle, ByteLen, ContentEpoch, FrameId, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
     GuestVAddr, HostPageSize, MappingEpoch, PageIndex, Platform, WorkSeq, WriterId,
 };
 
-use crate::host_memory::has_content_epoch_headroom;
+use crate::host_memory::{has_content_epoch_headroom, prevalidate_ledger_range};
 use crate::{
     AdmissionState, DeviceMemory, FlatGuestMap, GuestAddressTranslator, GuestPagePerms, HostMemory,
     HostMemoryConfig, HostMemoryError, LandOutcome, LandRequest, NoopProducerLander,
@@ -1317,4 +1318,219 @@ fn b3_apply_mapping_change_atomic_shutdown_and_concurrent_readers() {
         Err(HostMemoryError::SessionClosing)
     );
     assert_eq!(host.counters().shutdown_rejected_ops, 1);
+}
+
+#[test]
+fn spsc_writer_mismatch_rejected_before_phase1() {
+    let host = HostMemory::new(
+        small_config(2, 4, 8, 2),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let cpu0 = WriterId::CpuCore(0);
+    let hle0 = WriterId::HleService(0);
+    host.register_writer(cpu0).unwrap();
+    host.register_writer(hle0).unwrap();
+
+    let v0 = GuestVAddr::new(0x90_0000);
+    let p0 = GuestPAddr::new(0);
+    host.translator()
+        .map_pages(v0, p0, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    host.device_memory().write_physical(p0, &[0x5A; 8]).unwrap();
+    let epoch_before = host.with_ledger_mut(|l| l.current_content_epoch()).unwrap();
+
+    let mut guard = host.open_producer_view(cpu0).unwrap();
+    assert_eq!(
+        guard.write_bytes(v0, hle0, &[0xFF; 8]),
+        Err(GuestAccessError::CoherenceFault {
+            addr: v0,
+            len: ByteLen::new(8),
+            kind: CoherenceFaultKind::UnknownWriter,
+        })
+    );
+    assert_eq!(
+        guard.zero_range(v0, ByteLen::new(8), hle0),
+        Err(GuestAccessError::CoherenceFault {
+            addr: v0,
+            len: ByteLen::new(8),
+            kind: CoherenceFaultKind::UnknownWriter,
+        })
+    );
+    assert_eq!(
+        guard.kernel_zero_range(v0, ByteLen::new(8), hle0, KernelZeroKind::HeapGrowthZero),
+        Err(GuestAccessError::CoherenceFault {
+            addr: v0,
+            len: ByteLen::new(8),
+            kind: CoherenceFaultKind::UnknownWriter,
+        })
+    );
+    drop(guard);
+
+    assert_eq!(read_phys_vec(host.device_memory(), p0, 8), vec![0x5A; 8]);
+    assert_eq!(
+        host.with_ledger_mut(|l| l.current_content_epoch()).unwrap(),
+        epoch_before
+    );
+    assert_eq!(drain_entries(&host).len(), 0);
+}
+
+#[test]
+fn scratch_pool_enforces_max_writers_and_rejects_unregister_while_borrowed() {
+    let mut pool = ProducerScratchPool::new(2);
+    let cpu0 = WriterId::CpuCore(0);
+    let hle1 = WriterId::HleService(1);
+    let hle2 = WriterId::HleService(2);
+
+    assert_eq!(pool.register(cpu0), Ok(()));
+    assert_eq!(pool.register(hle1), Ok(()));
+    let borrowed = pool.take_slot(cpu0).unwrap();
+
+    assert_eq!(pool.register(cpu0), Ok(()));
+    assert_eq!(
+        pool.register(hle2),
+        Err(HostMemoryError::ProducerScratchFull { limit: 2 })
+    );
+    assert_eq!(
+        pool.take_slot(cpu0).unwrap_err(),
+        HostMemoryError::ProducerAlreadyOpen(cpu0)
+    );
+    assert_eq!(
+        pool.unregister(cpu0),
+        Err(HostMemoryError::ProducerAlreadyOpen(cpu0))
+    );
+
+    pool.return_slot(cpu0, borrowed);
+    assert_eq!(pool.unregister(cpu0), Ok(()));
+    assert_eq!(pool.register(hle2), Ok(()));
+
+    pool.return_slot(cpu0, crate::ProducerScratchSlot::default());
+    assert_eq!(
+        pool.take_slot(cpu0).unwrap_err(),
+        HostMemoryError::WriterNotRegistered(cpu0)
+    );
+}
+
+#[test]
+fn landing_admission_accepts_closing_and_rejects_drained_plus_lock_free_counters() {
+    let host = HostMemory::new(
+        small_config(2, 2, 8, 2),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let p0 = GuestPAddr::new(0);
+    let owner = ProducerOwner::Buffer(make_buffer_handle(50));
+
+    // Counters snapshot must never acquire SessionCoherenceGate (no deadlock under with_ledger_mut).
+    let snap = host.with_ledger_mut(|_| host.counters()).unwrap();
+    assert_eq!(snap.shutdown_rejected_ops, 0);
+
+    let ticket = host
+        .with_ledger_mut(|l| {
+            l.mark_gpu_producer(
+                owner,
+                p0,
+                ByteLen::new(64),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+            let epoch = l.current_content_epoch();
+            build_readback_ticket(
+                l,
+                owner,
+                &[ReadbackRange {
+                    paddr: p0,
+                    len: ByteLen::new(64),
+                    staging_offset: ByteLen::ZERO,
+                }],
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+                epoch,
+            )
+        })
+        .unwrap()
+        .unwrap();
+
+    host.begin_shutdown();
+    assert_eq!(host.admission_state(), AdmissionState::Closing);
+    let staging = [0xAB_u8; 64];
+    host.commit_readback_landing(&ticket, GpuFenceSeq::new(1), &[], &staging)
+        .unwrap();
+    assert_eq!(read_phys_vec(host.device_memory(), p0, 64), vec![0xAB; 64]);
+
+    host.drain_and_close();
+    assert_eq!(host.admission_state(), AdmissionState::Drained);
+    assert_eq!(
+        host.commit_readback_landing(&ticket, GpuFenceSeq::new(1), &[], &staging),
+        Err(HostMemoryError::SessionClosing)
+    );
+    assert_eq!(host.counters().shutdown_rejected_ops, 1);
+}
+
+#[test]
+fn prevalidate_ledger_range_and_flat_guest_map_overflow_atomicity() {
+    let ledger = PageLedger::new(2, host_page_4k(), PageRewatchConfig::Always).unwrap();
+    assert_eq!(
+        prevalidate_ledger_range(&ledger, GuestPAddr::new(0), ByteLen::new(PAGE)),
+        Ok(())
+    );
+    assert_eq!(
+        prevalidate_ledger_range(&ledger, GuestPAddr::new(0), ByteLen::ZERO),
+        Err(PageLedgerError::EmptyRange)
+    );
+    assert_eq!(
+        prevalidate_ledger_range(&ledger, GuestPAddr::new(u64::MAX), ByteLen::new(1)),
+        Err(PageLedgerError::RangeOverflow {
+            paddr: GuestPAddr::new(u64::MAX),
+            len: ByteLen::new(1),
+        })
+    );
+    assert!(matches!(
+        prevalidate_ledger_range(
+            &ledger,
+            GuestPAddr::new(PAGE.saturating_mul(2)),
+            ByteLen::new(1)
+        ),
+        Err(PageLedgerError::PageOutOfBounds { .. })
+    ));
+
+    let map = FlatGuestMap::new();
+    let e0 = map.current_mapping_epoch();
+    let high_v = GuestVAddr::new(u64::MAX.saturating_sub(0xFFF));
+    let high_p = GuestPAddr::new(u64::MAX.saturating_sub(0xFFF));
+    assert!(matches!(
+        map.map_pages(
+            GuestVAddr::new(0x1000),
+            high_p,
+            2,
+            GuestPagePerms::READ_WRITE
+        ),
+        Err(HostMemoryError::PhysicalRangeOverflow { .. })
+    ));
+    assert!(matches!(
+        map.map_pages(high_v, GuestPAddr::new(0), 2, GuestPagePerms::READ_WRITE),
+        Err(HostMemoryError::PhysicalRangeOverflow { .. })
+    ));
+    assert!(matches!(
+        map.map_pages(
+            GuestVAddr::new(0x1000),
+            GuestPAddr::new(0),
+            u64::MAX,
+            GuestPagePerms::READ_WRITE
+        ),
+        Err(HostMemoryError::PhysicalRangeOverflow { .. })
+    ));
+    assert_eq!(map.current_mapping_epoch(), e0);
+    let mut segs = Vec::new();
+    assert!(
+        map.translate_range(GuestVAddr::new(0x1000), ByteLen::new(4), &mut segs)
+            .is_err()
+    );
+    assert!(
+        map.translate_range(high_v, ByteLen::new(4), &mut segs)
+            .is_err()
+    );
 }

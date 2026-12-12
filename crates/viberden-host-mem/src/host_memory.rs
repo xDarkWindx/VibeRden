@@ -9,8 +9,9 @@ use viberden_memory_model::{
     CoherenceFaultKind, CpuReadAction, CpuReadDecisionInput, CpuSubrangeWrite, CpuWriteAction,
     CpuWriteDecisionInput, CpuWriteLogBank, CpuWriteOutcome, DrainStats, EmulatorWriteKind,
     GuestAccessError, GuestMemoryAccess, GuestPod, GuestPtr, KernelZeroKind, PageLedger,
-    ReadTrapMode, ReadbackError, ReadbackLandingResult, ReadbackTicket, WriteLogEntry,
-    WriteLogError, complete_readback_landing_with, decide_cpu_read, decide_cpu_write,
+    PageLedgerError, ReadTrapMode, ReadbackError, ReadbackLandingResult, ReadbackTicket,
+    WriteLogEntry, WriteLogError, complete_readback_landing_with, decide_cpu_read,
+    decide_cpu_write,
 };
 use viberden_types::{
     ByteLen, ContentEpoch, FrameId, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
@@ -69,6 +70,22 @@ fn page_span_for_range(paddr: GuestPAddr, len: ByteLen) -> Option<(u64, u64)> {
         paddr.page_index().get(),
         end.get().div_ceil(GUEST_PAGE_SIZE),
     ))
+}
+
+pub(crate) fn prevalidate_ledger_range(
+    ledger: &PageLedger,
+    paddr: GuestPAddr,
+    len: ByteLen,
+) -> Result<(), PageLedgerError> {
+    if len.is_zero() {
+        return Err(PageLedgerError::EmptyRange);
+    }
+    let Some((_, end_page)) = page_span_for_range(paddr, len) else {
+        return Err(PageLedgerError::RangeOverflow { paddr, len });
+    };
+    let last_page = PageIndex::new(end_page.saturating_sub(1));
+    let _ = ledger.page_snapshot(last_page)?;
+    Ok(())
 }
 
 fn scan_write_producers(
@@ -162,6 +179,7 @@ pub struct HostMemory<T, L> {
     gate_poison_errors: AtomicU64,
     land_first_retries: AtomicU64,
     remap_revalidations: AtomicU64,
+    write_log_full_rejections: AtomicU64,
     max_revalidation_retries_exceeded: AtomicU64,
     oversized_pod_heap_allocs: AtomicU64,
 }
@@ -201,7 +219,6 @@ impl<T, L> HostMemory<T, L> {
             current_frame_id: None,
             scratch_pool: ProducerScratchPool::new(config.write_log_max_writers),
             open_producers: BTreeSet::new(),
-            write_log_full_rejections: 0,
         };
         Ok(Self {
             device_memory,
@@ -214,6 +231,7 @@ impl<T, L> HostMemory<T, L> {
             gate_poison_errors: AtomicU64::new(0),
             land_first_retries: AtomicU64::new(0),
             remap_revalidations: AtomicU64::new(0),
+            write_log_full_rejections: AtomicU64::new(0),
             max_revalidation_retries_exceeded: AtomicU64::new(0),
             oversized_pod_heap_allocs: AtomicU64::new(0),
         })
@@ -269,19 +287,15 @@ impl<T, L> HostMemory<T, L> {
         state.scratch_pool.unregister(writer)
     }
 
-    /// Returns a snapshot of all [`HostMemoryCounters`].
+    /// Returns a lock-free snapshot of all [`HostMemoryCounters`].
     #[must_use]
     pub fn counters(&self) -> HostMemoryCounters {
-        let write_log_full_rejections = self
-            .gate
-            .lock_state()
-            .map_or(0, |s| s.write_log_full_rejections);
         HostMemoryCounters {
             shutdown_rejected_ops: self.shutdown_rejected_ops.load(Ordering::Relaxed),
             gate_poison_errors: self.gate_poison_errors.load(Ordering::Relaxed),
             land_first_retries: self.land_first_retries.load(Ordering::Relaxed),
             remap_revalidations: self.remap_revalidations.load(Ordering::Relaxed),
-            write_log_full_rejections,
+            write_log_full_rejections: self.write_log_full_rejections.load(Ordering::Relaxed),
             max_revalidation_retries_exceeded: self
                 .max_revalidation_retries_exceeded
                 .load(Ordering::Relaxed),
@@ -374,6 +388,7 @@ impl<T, L> HostMemory<T, L> {
                 return Err(HostMemoryError::EmptyPhysicalRange);
             }
             let _ = self.device_memory.validate_physical_range(paddr, len)?;
+            prevalidate_ledger_range(&state.ledger, paddr, len)?;
         }
         for &(paddr, len) in physical_stamps {
             state.ledger.record_mapping_change(paddr, len, new_epoch)?;
@@ -389,10 +404,10 @@ impl<T, L> HostMemory<T, L> {
         cpu_writes: &[CpuSubrangeWrite],
         staging: &[u8],
     ) -> Result<ReadbackLandingResult, HostMemoryError> {
-        if self.admission.state() == AdmissionState::Drained {
+        let Some(_admission) = self.admission.try_enter_landing() else {
             self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
             return Err(HostMemoryError::SessionClosing);
-        }
+        };
         let mut state = self.lock_gate()?;
         let frame_id = state.current_frame_id;
         let dram_len = usize::try_from(self.device_memory.len().get()).unwrap_or(usize::MAX);
@@ -523,7 +538,8 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                 other => HostMemoryError::WriteLog(other),
             })?;
             if state.write_log_capacity_per_writer.saturating_sub(queued) < 1 {
-                state.write_log_full_rejections = state.write_log_full_rejections.saturating_add(1);
+                self.write_log_full_rejections
+                    .fetch_add(1, Ordering::Relaxed);
                 return Err(HostMemoryError::WriteLogFull { writer });
             }
 
@@ -761,7 +777,8 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 _ => fault(addr, len, CoherenceFaultKind::Other),
             })?;
             if state.write_log_capacity_per_writer.saturating_sub(queued) < seg_count {
-                state.write_log_full_rejections = state.write_log_full_rejections.saturating_add(1);
+                self.write_log_full_rejections
+                    .fetch_add(1, Ordering::Relaxed);
                 return Err(fault(addr, len, CoherenceFaultKind::WriteLogFull));
             }
             if self.translator.current_mapping_epoch() != epoch {
@@ -795,6 +812,10 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         write_kind: EmulatorWriteKind,
         segments: &[GuestMappedSegment],
     ) -> Result<(), GuestAccessError> {
+        for &seg in segments {
+            prevalidate_ledger_range(&state.ledger, seg.paddr, seg.len)
+                .map_err(|_| fault(addr, len, CoherenceFaultKind::LedgerError))?;
+        }
         let frame_id = state.current_frame_id;
         let mut offset = 0_usize;
         for &seg in segments {
@@ -924,6 +945,9 @@ impl<T: GuestAddressTranslator, L: ProducerLander> GuestMemoryAccess
                 len: ByteLen::new(u64::MAX),
             }
         })?);
+        if writer != self.writer {
+            return Err(fault(addr, len, CoherenceFaultKind::UnknownWriter));
+        }
         let mut slot = self.slot.take().unwrap_or_default();
         let res = self.host.write_two_phase(
             addr,
@@ -944,6 +968,9 @@ impl<T: GuestAddressTranslator, L: ProducerLander> GuestMemoryAccess
         len: ByteLen,
         writer: WriterId,
     ) -> Result<(), GuestAccessError> {
+        if writer != self.writer {
+            return Err(fault(addr, len, CoherenceFaultKind::UnknownWriter));
+        }
         let mut slot = self.slot.take().unwrap_or_default();
         let res = self.host.write_two_phase(
             addr,
@@ -965,6 +992,9 @@ impl<T: GuestAddressTranslator, L: ProducerLander> GuestMemoryAccess
         writer: WriterId,
         kind: KernelZeroKind,
     ) -> Result<(), GuestAccessError> {
+        if writer != self.writer {
+            return Err(fault(addr, len, CoherenceFaultKind::UnknownWriter));
+        }
         let mut slot = self.slot.take().unwrap_or_default();
         let res = self.host.write_two_phase(
             addr,

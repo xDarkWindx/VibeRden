@@ -202,31 +202,31 @@ impl FlatGuestMap {
                 len: ByteLen::new(page_count.saturating_mul(GUEST_PAGE_SIZE)),
             });
         }
+        let last_idx = page_count.saturating_sub(1);
+        let last_offset = last_idx.checked_mul(GUEST_PAGE_SIZE).ok_or(
+            HostMemoryError::PhysicalRangeOverflow {
+                paddr,
+                len: ByteLen::new(u64::MAX),
+            },
+        )?;
+        let last_offset_len = ByteLen::new(last_offset);
+        if paddr.checked_add(last_offset_len).is_none()
+            || vaddr.checked_add(last_offset_len).is_none()
+        {
+            return Err(HostMemoryError::PhysicalRangeOverflow {
+                paddr,
+                len: last_offset_len,
+            });
+        }
         let mut table = self
             .pages
             .write()
             .map_err(|_| HostMemoryError::GatePoisoned)?;
         let start_vpage = vaddr.get() / GUEST_PAGE_SIZE;
         for idx in 0..page_count {
-            let offset =
-                idx.checked_mul(GUEST_PAGE_SIZE)
-                    .ok_or(HostMemoryError::PhysicalRangeOverflow {
-                        paddr,
-                        len: ByteLen::new(GUEST_PAGE_SIZE),
-                    })?;
-            let page_paddr = paddr.checked_add(ByteLen::new(offset)).ok_or(
-                HostMemoryError::PhysicalRangeOverflow {
-                    paddr,
-                    len: ByteLen::new(offset),
-                },
-            )?;
-            let vpage =
-                start_vpage
-                    .checked_add(idx)
-                    .ok_or(HostMemoryError::PhysicalRangeOverflow {
-                        paddr,
-                        len: ByteLen::new(GUEST_PAGE_SIZE),
-                    })?;
+            let offset = idx.saturating_mul(GUEST_PAGE_SIZE);
+            let page_paddr = GuestPAddr::new(paddr.get().saturating_add(offset));
+            let vpage = start_vpage.saturating_add(idx);
             let _ = table.insert(vpage, (page_paddr, perms));
         }
         self.epoch
@@ -389,7 +389,6 @@ pub(crate) struct CoherenceState {
     pub(crate) current_frame_id: Option<FrameId>,
     pub(crate) scratch_pool: ProducerScratchPool,
     pub(crate) open_producers: BTreeSet<WriterId>,
-    pub(crate) write_log_full_rejections: u64,
 }
 
 /// Session-owned coherence serialization gate (never acquires any GPU cache mutex).

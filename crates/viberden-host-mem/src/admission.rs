@@ -178,6 +178,29 @@ impl<S: AdmissionSync> AdmissionGateCore<S> {
         }
     }
 
+    pub(crate) fn try_enter_landing(&self) -> Option<AdmissionGuard<'_, S>> {
+        let mut cur = self.state_and_count.load(Ordering::Acquire);
+        loop {
+            let state = decode_state(cur);
+            if state == AdmissionState::Drained {
+                return None;
+            }
+            let next = cur.checked_add(1)?;
+            if decode_state(next) != state {
+                return None;
+            }
+            match self.state_and_count.compare_exchange(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(AdmissionGuard { gate: self }),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
     pub(crate) fn begin_shutdown(&self) {
         let mut cur = self.state_and_count.load(Ordering::Acquire);
         loop {
@@ -199,21 +222,25 @@ impl<S: AdmissionSync> AdmissionGateCore<S> {
 
     pub(crate) fn drain_and_close(&self) {
         self.begin_shutdown();
-        self.drain
-            .wait_while(|| (self.state_and_count.load(Ordering::Acquire) & COUNT_MASK) != 0);
-        let mut cur = self.state_and_count.load(Ordering::Acquire);
         loop {
+            self.drain
+                .wait_while(|| (self.state_and_count.load(Ordering::Acquire) & COUNT_MASK) != 0);
+            let cur = self.state_and_count.load(Ordering::Acquire);
             if decode_state(cur) == AdmissionState::Drained {
                 return;
             }
-            match self.state_and_count.compare_exchange(
-                cur,
-                STATE_DRAINED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(observed) => cur = observed,
+            if cur == STATE_CLOSING
+                && self
+                    .state_and_count
+                    .compare_exchange(
+                        STATE_CLOSING,
+                        STATE_DRAINED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+            {
+                return;
             }
         }
     }
@@ -337,6 +364,51 @@ mod tests {
             assert!(!gate.is_accepting());
             assert!(!uaf_detected.load(Ordering::SeqCst));
             assert!(gate.try_enter().is_none());
+        });
+    }
+
+    #[test]
+    fn loom_landing_admission_blocks_drained_transition() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let gate = loom::sync::Arc::new(AdmissionGateCore::<LoomAdmissionSync>::new());
+            let torn_down = loom::sync::Arc::new(loom::sync::atomic::AtomicBool::new(false));
+            let violation = loom::sync::Arc::new(loom::sync::atomic::AtomicBool::new(false));
+
+            let g1 = loom::sync::Arc::clone(&gate);
+            let td1 = loom::sync::Arc::clone(&torn_down);
+            let v1 = loom::sync::Arc::clone(&violation);
+            let t1 = loom::thread::spawn(move || {
+                if let Some(_guard) = g1.try_enter_landing()
+                    && (td1.load(Ordering::Acquire) || g1.state() == AdmissionState::Drained)
+                {
+                    v1.store(true, Ordering::SeqCst);
+                }
+            });
+
+            gate.begin_shutdown();
+
+            let g2 = loom::sync::Arc::clone(&gate);
+            let td2 = loom::sync::Arc::clone(&torn_down);
+            let v2 = loom::sync::Arc::clone(&violation);
+            let t2 = loom::thread::spawn(move || {
+                if let Some(_guard) = g2.try_enter_landing()
+                    && (td2.load(Ordering::Acquire) || g2.state() == AdmissionState::Drained)
+                {
+                    v2.store(true, Ordering::SeqCst);
+                }
+            });
+
+            gate.drain_and_close();
+            torn_down.store(true, Ordering::Release);
+
+            t1.join().unwrap_or_else(|_| panic!("t1 panicked"));
+            t2.join().unwrap_or_else(|_| panic!("t2 panicked"));
+
+            assert_eq!(gate.state(), AdmissionState::Drained);
+            assert!(!violation.load(Ordering::SeqCst));
+            assert!(gate.try_enter_landing().is_none());
         });
     }
 }

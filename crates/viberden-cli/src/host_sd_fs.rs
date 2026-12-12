@@ -414,8 +414,15 @@ impl VirtualSdFs for HostSdFs {
             .lock()
             .map_err(|_| ResultCode::FS_PERMISSION_DENIED)?;
         let cur_len = file.metadata().map_err(|e| map_io_error(&e))?.len();
-        if end_u64 > cur_len && !entry.mode.allow_append() {
-            return Err(ResultCode::FS_FILE_EXTENSION_WITHOUT_ALLOW_APPEND);
+        if end_u64 > cur_len {
+            if !entry.mode.allow_append() {
+                return Err(ResultCode::FS_FILE_EXTENSION_WITHOUT_ALLOW_APPEND);
+            }
+            if src.is_empty() {
+                // Match `MemorySdFs`: an empty write past EOF with `AllowAppend` zero-extends
+                // the file to `offset` (OS `seek` + 0-byte `write` alone would leave length unchanged).
+                file.set_len(end_u64).map_err(|e| map_io_error(&e))?;
+            }
         }
         file.seek(SeekFrom::Start(offset))
             .map_err(|e| map_io_error(&e))?;
@@ -546,7 +553,7 @@ mod tests {
         SdOpenMode, VirtualSdFs,
     };
 
-    use super::HostSdFs;
+    use super::{DEFAULT_HOST_SD_FREE_BYTES, DEFAULT_HOST_SD_TOTAL_BYTES, HostSdFs, map_io_error};
 
     static SD_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -644,10 +651,13 @@ mod tests {
         host_fs.flush_file(id1).unwrap();
         host_fs.close_file(id1);
 
-        // With AllowAppend, extending write + read boundaries + set_file_size shrink/grow work.
+        // With AllowAppend, extending write + empty-write-past-EOF + read boundaries + set_file_size.
         let id2 = host_fs.open_file(&file, rw_append).unwrap();
         host_fs.write_file(id2, 4, &[50, 60, 70], true).unwrap();
         assert_eq!(host_fs.get_file_size(id2), Ok(7));
+        host_fs.write_file(id2, 9, &[], false).unwrap();
+        assert_eq!(host_fs.get_file_size(id2), Ok(9));
+        host_fs.set_file_size(id2, 7).unwrap();
 
         let mut buf = [0u8; 16];
         assert_eq!(host_fs.read_file(id2, 0, &mut buf), Ok(7));
@@ -712,7 +722,25 @@ mod tests {
 
         let sub = sd_path("/nxdiag/aa_sub");
         host_fs.create_dir(&sub).unwrap();
+        let d_only = SdOpenDirMode::from_raw(SdOpenDirMode::DIRECTORY).unwrap();
+        let f_only = SdOpenDirMode::from_raw(SdOpenDirMode::FILE).unwrap();
         let both = SdOpenDirMode::from_raw(SdOpenDirMode::DIRECTORY | SdOpenDirMode::FILE).unwrap();
+        assert_eq!(
+            host_fs.list_dir(&dir, d_only).unwrap(),
+            vec![SdDirEntry {
+                name: String::from("aa_sub"),
+                entry_type: SdEntryType::Directory,
+                file_size: 0,
+            }]
+        );
+        assert_eq!(
+            host_fs.list_dir(&dir, f_only).unwrap(),
+            vec![SdDirEntry {
+                name: String::from("moved.bin"),
+                entry_type: SdEntryType::File,
+                file_size: 6,
+            }]
+        );
         assert_eq!(
             host_fs.list_dir(&dir, both).unwrap(),
             vec![
@@ -740,13 +768,37 @@ mod tests {
             }]
         );
 
-        let free = host_fs.free_space(&root).unwrap();
-        let total = host_fs.total_space(&root).unwrap();
-        assert!(free > 0 && free <= total);
+        assert_eq!(host_fs.free_space(&root), Ok(DEFAULT_HOST_SD_FREE_BYTES));
+        assert_eq!(host_fs.total_space(&root), Ok(DEFAULT_HOST_SD_TOTAL_BYTES));
         assert_eq!(
             host_fs.free_space(&sd_path("/missing")),
             Err(ResultCode::FS_PATH_NOT_FOUND)
         );
+        assert_eq!(
+            host_fs.total_space(&sd_path("/missing")),
+            Err(ResultCode::FS_PATH_NOT_FOUND)
+        );
+
+        // Zero-size file creation and rename_dir collisions against existing file/dir.
+        let zero = sd_path("/zero.bin");
+        host_fs.create_file(&zero, 0).unwrap();
+        let ro = SdOpenMode::from_raw(SdOpenMode::READ).unwrap();
+        let zid = host_fs.open_file(&zero, ro).unwrap();
+        assert_eq!(host_fs.get_file_size(zid), Ok(0));
+        host_fs.close_file(zid);
+
+        let d2 = sd_path("/d2");
+        host_fs.create_dir(&d2).unwrap();
+        assert_eq!(
+            host_fs.rename_dir(&dir, &zero),
+            Err(ResultCode::FS_PATH_ALREADY_EXISTS)
+        );
+        assert_eq!(
+            host_fs.rename_dir(&dir, &d2),
+            Err(ResultCode::FS_PATH_ALREADY_EXISTS)
+        );
+        host_fs.delete_dir(&d2).unwrap();
+        host_fs.delete_file(&zero).unwrap();
 
         // Non-empty delete_dir fails, delete_file + delete_dir succeeds.
         assert_eq!(host_fs.delete_dir(&dir), Err(ResultCode::FS_TARGET_LOCKED));
@@ -754,6 +806,31 @@ mod tests {
         host_fs.delete_dir(&sub).unwrap();
         host_fs.delete_dir(&dir).unwrap();
         assert_eq!(host_fs.entry_type(&dir), Err(ResultCode::FS_PATH_NOT_FOUND));
+    }
+
+    #[test]
+    fn map_io_error_maps_standard_kinds_to_hos_result_codes() {
+        use std::io;
+        assert_eq!(
+            map_io_error(&io::Error::from(io::ErrorKind::NotFound)),
+            ResultCode::FS_PATH_NOT_FOUND
+        );
+        assert_eq!(
+            map_io_error(&io::Error::from(io::ErrorKind::AlreadyExists)),
+            ResultCode::FS_PATH_ALREADY_EXISTS
+        );
+        assert_eq!(
+            map_io_error(&io::Error::from(io::ErrorKind::DirectoryNotEmpty)),
+            ResultCode::FS_TARGET_LOCKED
+        );
+        assert_eq!(
+            map_io_error(&io::Error::from(io::ErrorKind::PermissionDenied)),
+            ResultCode::FS_PERMISSION_DENIED
+        );
+        assert_eq!(
+            map_io_error(&io::Error::other("unexpected")),
+            ResultCode::FS_PERMISSION_DENIED
+        );
     }
 
     #[test]

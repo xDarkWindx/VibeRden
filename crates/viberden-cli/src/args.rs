@@ -803,6 +803,9 @@ mod tests {
         let too_long_argv = "a".repeat(MAX_ARGV_BYTES + 1);
         assert!(parse_args(&args(&["run", "a.nro", "--argv", &too_long_argv])).is_err());
 
+        let unk_err = parse_args(&args(&["run", "a.nro", "--bogus"])).unwrap_err();
+        assert!(unk_err.contains("unknown flag"), "got: {unk_err}");
+
         assert_bad_cases(&[
             &["run"],
             &["run", "--help", "extra"],
@@ -855,6 +858,8 @@ mod tests {
                 json: true,
             }))
         );
+        let unk_err = parse_args(&args(&["inspect", "a.nro", "--bogus"])).unwrap_err();
+        assert!(unk_err.contains("unknown flag"), "got: {unk_err}");
         assert_bad_cases(&[
             &["inspect"],
             &["inspect", "--help", "extra"],

@@ -8,7 +8,9 @@ use viberden_types::cpu::{
 };
 
 use crate::decode::{self, DecodeOutcome, DecodedInst};
-use crate::{exec_atomic, exec_branch_sys, exec_dp_imm, exec_dp_reg, exec_fp_simd, exec_ldst};
+use crate::{
+    exec_atomic, exec_branch_sys, exec_dp_imm, exec_dp_reg, exec_fp_simd, exec_ldst, exec_neon,
+};
 
 /// Local LL/SC exclusive monitor reservation owned by [`InterpA64`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +193,7 @@ impl InterpA64 {
                 .map_err(|fault| HaltReason::MemoryFault { pc, fault })?,
             DecodedInst::Atomic(at) => exec_atomic::execute(self, env, pc, at)?,
             DecodedInst::FpSimd(fp) => exec_fp_simd::execute(self, pc, fp),
+            DecodedInst::Neon(neon) => exec_neon::execute(self, pc, neon),
         })
     }
 }

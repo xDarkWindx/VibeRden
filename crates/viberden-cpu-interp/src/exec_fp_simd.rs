@@ -165,6 +165,10 @@ pub(crate) fn decode_fp_simd(op: u32) -> DecodeOutcome {
     if (op & 0x7F20_0000) == 0x1E20_0000 {
         return decode_fp_1e(op);
     }
+    // Advanced SIMD (NEON): bits[28:25] == 0b0111.
+    if (op & 0x1E00_0000) == 0x0E00_0000 {
+        return crate::exec_neon::decode_neon(op);
+    }
     DecodeOutcome::Unsupported
 }
 
@@ -435,7 +439,7 @@ const fn read_d_bits(v: u128) -> u64 {
     u128_to_le_u64_pair(v)[0]
 }
 
-const fn canon_f32(val: f32) -> u32 {
+pub(crate) const fn canon_f32(val: f32) -> u32 {
     if val.is_nan() {
         DEFAULT_NAN_F32
     } else {
@@ -443,7 +447,7 @@ const fn canon_f32(val: f32) -> u32 {
     }
 }
 
-const fn canon_f64(val: f64) -> u64 {
+pub(crate) const fn canon_f64(val: f64) -> u64 {
     if val.is_nan() {
         DEFAULT_NAN_F64
     } else {
@@ -451,7 +455,7 @@ const fn canon_f64(val: f64) -> u64 {
     }
 }
 
-fn expand_imm_f32(imm8: u8) -> u32 {
+pub(crate) fn expand_imm_f32(imm8: u8) -> u32 {
     let sign = u32::from((imm8 >> 7) & 1) << 31;
     let b = (imm8 >> 6) & 1;
     let not_b = u32::from(b ^ 1) << 30;
@@ -460,7 +464,7 @@ fn expand_imm_f32(imm8: u8) -> u32 {
     sign | not_b | rep_b | rest
 }
 
-fn expand_imm_f64(imm8: u8) -> u64 {
+pub(crate) fn expand_imm_f64(imm8: u8) -> u64 {
     let sign = u64::from((imm8 >> 7) & 1) << 63;
     let b = (imm8 >> 6) & 1;
     let not_b = u64::from(b ^ 1) << 62;

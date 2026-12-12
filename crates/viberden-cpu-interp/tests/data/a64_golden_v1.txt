@@ -1,0 +1,98 @@
+# VibeRden A64 Golden Vectors v1 (Layer 1 pure interpreter reference suite)
+# Format:
+#   case <name> <group>
+#   init x<n>=<hex> | sp=<hex> | v<n>=<hex32> | nzcv=<hex> | fpcr=<hex> | mem <addr>=<hex16>
+#   code <u32_hex> [u32_hex ...]
+#   steps <count>
+#   expect x<n>=<hex> | sp=<hex> | pc=<hex> | v<n>=<hex32> | nzcv=<hex> | fpcr=<hex> | mem <addr>=<hex16>
+#   end
+#
+# Base PC for every case is 0x0000000800010000; scratch RAM base is 0x0000000800020000.
+
+case branch_bl_ret_and_sysregs branches
+init x1=0x0000000003c00000
+# BL +8 (skip 1 insn), NOP, MRS X2, CTR_EL0, MSR FPCR, X1, MRS X3, FPCR
+code 94000002 d503201f d53b0022 d51b4401 d53b4403
+steps 4
+expect x30=0x0000000800010004
+expect x2=0x000000008444c004
+expect x3=0x0000000003c00000
+expect fpcr=0x03c00000
+expect pc=0x0000000800010014
+end
+
+case branch_cond_cbz_tbz branches
+init x0=0x0000000000000000 x1=0x0000000000000010
+# CBZ X0, +8; MOVZ X2, #0xFF; TBNZ X1, #4, +8; MOVZ X2, #0xEE; MOVZ X2, #0x42
+code b4000040 d2801fe2 37200041 d2801dc2 d2800842
+steps 3
+expect x2=0x0000000000000042
+expect pc=0x0000000800010014
+end
+
+case dp_imm_arith_mov_and_bitfield dp_imm
+init x1=0x0000000000000010
+# ADD X2, X1, #0x25; SUBS X3, X2, #0x35; MOVZ X4, #0x1234, LSL #16; MOVK X4, #0x5678
+code 91009422 f100d443 d2a24684 f28acf04
+steps 4
+expect x2=0x0000000000000035
+expect x3=0x0000000000000000
+expect nzcv=0x60000000
+expect x4=0x0000000012345678
+end
+
+case dp_reg_alu_mul_div_csel dp_reg
+init x1=0x0000000000000007 x2=0x0000000000000006 x3=0x0000000000000003
+# MADD X4, X1, X2, X3 (45); UDIV X5, X4, X3 (15); SUBS XZR, X5, X5 (Z=1); CSEL X6, X4, X5, EQ
+code 9b020c24 9ac30885 eb0500bf 9a850086
+steps 4
+expect x4=0x000000000000002d
+expect x5=0x000000000000000f
+expect x6=0x000000000000002d
+expect nzcv=0x60000000
+end
+
+case ldst_int_and_simd_pair_and_ld1 ldst
+init sp=0x0000000800020100 x1=0x1122334455667788 x2=0x99aabbccddeeff00 v0=0x01020304050607081122334455667788
+# STP X1, X2, [SP, #-16]!; LDP X3, X4, [SP], #16; STR Q0, [SP]; LDR Q1, [SP]; ST1 {V0.16B}, [SP, #16] -> no-off via X5
+# Use X5=0x800020200 via ADD X5, SP, #0x100; ST1 {V0.16B}, [X5], #16; SUB X5, X5, #16; LD1 {V2.16B}, [X5]
+code a9bf0be1 a8c113e3 3d8003e0 3dc003e1 910403e5 4c9f70a0 d10040a5 4c4070a2
+steps 8
+expect x3=0x1122334455667788
+expect x4=0x99aabbccddeeff00
+expect sp=0x0000000800020100
+expect v1=0x01020304050607081122334455667788
+expect v2=0x01020304050607081122334455667788
+end
+
+case atomic_llsc_and_lse_ldadd_cas atomic
+init x1=0x0000000800020040 x2=0x000000000000000a x3=0x000000000000001e mem 0x0000000800020040=0x0000000000000014
+# LDADDAL X2, X4, [X1] (old=20, mem=30); CASAL X3, X2, [X1] (match 30->10, X3 stays 30); LDXR X5, [X1]; STXR W6, X4, [X1]
+code f8e20024 c8e3fc22 c85f7c25 c8067c24
+steps 4
+expect x4=0x0000000000000014
+expect x3=0x000000000000001e
+expect x5=0x000000000000000a
+expect x6=0x0000000000000000
+expect mem 0x0000000800020040=0x0000000000000014
+end
+
+case scalar_fp_arith_fma_cmp_and_conv scalar_fp
+init x1=0x0000000000000003 x2=0x0000000000000004
+# SCVTF D0, X1 (3.0); SCVTF D1, X2 (4.0); FMOV D2, #2.0 (imm8=0x00); FMADD D3, D0, D1, D2 (14.0); FCVTZS X3, D3 (14); FCMP D3, D2 (gt -> C=1)
+code 9e620020 9e620041 1e601002 1f410803 9e780063 1e622060
+steps 6
+expect x3=0x000000000000000e
+expect v3=0x0000000000000000402c000000000000
+expect nzcv=0x20000000
+end
+
+case neon_int_permute_and_vec_fp neon
+init x1=0x0000000000000003 x2=0x0000000000000005
+# DUP V0.4S, W1; DUP V1.4S, W2; ADD V2.4S, V0.4S, V1.4S (all 8); ADDV S3, V2.4S (32); FMOV V4.2D, #1.0; FMOV V5.2D, #2.0; FADD V6.2D, V4.2D, V5.2D (3.0, 3.0)
+code 4e040c20 4e040c41 4ea18402 4eb1b843 6f03f604 6f00f405 4e65d486
+steps 7
+expect v2=0x00000008000000080000000800000008
+expect v3=0x00000000000000000000000000000020
+expect v6=0x40080000000000004008000000000000
+end

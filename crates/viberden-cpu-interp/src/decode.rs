@@ -8,6 +8,7 @@ use crate::exec_dp_imm::DpImmInst;
 use crate::exec_dp_reg::DpRegInst;
 use crate::exec_fp_simd::FpSimdInst;
 use crate::exec_ldst::LdStInst;
+use crate::exec_neon::NeonInst;
 
 /// EL0 system registers readable via `MRS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +97,7 @@ pub(crate) enum DecodedInst {
     LdSt(LdStInst),
     Atomic(AtomicInst),
     FpSimd(FpSimdInst),
+    Neon(NeonInst),
 }
 
 /// Classification produced by [`decode_a64`].

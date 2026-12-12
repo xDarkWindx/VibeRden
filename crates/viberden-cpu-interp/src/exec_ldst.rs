@@ -120,6 +120,14 @@ pub(crate) enum LdStInst {
         offset: i64,
         mode: PairMode,
     },
+    SimdStruct {
+        is_load: bool,
+        is_q: bool,
+        regs: u8,
+        rt: u8,
+        rn: u8,
+        post_index_rm: Option<u8>,
+    },
     PrefetchNop,
 }
 
@@ -179,12 +187,40 @@ const fn decode_excl_or_simd_struct(op: u32) -> DecodeOutcome {
         }
         return DecodeOutcome::Undefined;
     }
-    // Advanced SIMD load/store multiple/single structures (bit[31] == 0); deferred to 1.1.1d.
-    if (op >> 31) == 0 {
-        DecodeOutcome::Unsupported
-    } else {
-        DecodeOutcome::Undefined
+    if (op >> 31) != 0 {
+        return DecodeOutcome::Undefined;
     }
+    // Advanced SIMD load/store multiple structures: bits[29:23] == 0b001100.
+    let is_no_off = (op & 0xBFBF_0000) == 0x0C00_0000;
+    let is_post = (op & 0xBFA0_0000) == 0x0C80_0000;
+    if is_no_off || is_post {
+        let is_q = ((op >> 30) & 1) != 0;
+        let is_load = ((op >> 22) & 1) != 0;
+        let opcode = (op >> 12) & 0xF;
+        let regs = match opcode {
+            0b0111 => 1u8,
+            0b1010 => 2,
+            0b0110 => 3,
+            0b0010 => 4,
+            0b0000 | 0b0100 | 0b1000 => return DecodeOutcome::Unsupported, // LD2/LD3/LD4
+            _ => return DecodeOutcome::Undefined,
+        };
+        let post_index_rm = if is_post {
+            Some(low_u8((op >> 16) & 0x1F))
+        } else {
+            None
+        };
+        return DecodeOutcome::Decoded(DecodedInst::LdSt(LdStInst::SimdStruct {
+            is_load,
+            is_q,
+            regs,
+            rt: low_u8(op & 0x1F),
+            rn: low_u8((op >> 5) & 0x1F),
+            post_index_rm,
+        }));
+    }
+    // Other valid SIMD single-structure encodings (bit[24] == 1).
+    DecodeOutcome::Unsupported
 }
 
 fn decode_literal(op: u32) -> DecodeOutcome {
@@ -536,6 +572,14 @@ pub(crate) fn execute<E: CpuEnv>(
             offset,
             mode,
         } => execute_simd_pair(core, env, width, is_load, rt, rt2, rn, offset, mode)?,
+        LdStInst::SimdStruct {
+            is_load,
+            is_q,
+            regs,
+            rt,
+            rn,
+            post_index_rm,
+        } => execute_simd_struct(core, env, is_load, is_q, regs, rt, rn, post_index_rm)?,
         LdStInst::PrefetchNop => {}
     }
     Ok(ExecStep::NextPc(next_seq))
@@ -780,6 +824,62 @@ fn execute_simd_pair<E: CpuEnv>(
     }
     if let Some(wb) = writeback {
         core.write_gpr_or_sp(rn, wb);
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches decoded SimdStruct instruction fields directly"
+)]
+fn execute_simd_struct<E: CpuEnv>(
+    core: &mut InterpA64,
+    env: &mut E,
+    is_load: bool,
+    is_q: bool,
+    regs: u8,
+    rt: u8,
+    rn: u8,
+    post_index_rm: Option<u8>,
+) -> Result<(), CpuMemoryFault> {
+    let base = core.read_gpr_or_sp(rn);
+    let chunk: u64 = if is_q { 16 } else { 8 };
+    let count = usize::from(regs);
+    if is_load {
+        let mut loaded = [0u128; 4];
+        for (idx, slot) in loaded.iter_mut().take(count).enumerate() {
+            let offset = u64::try_from(idx).unwrap_or(0).wrapping_mul(chunk);
+            let addr = GuestVAddr::new(base.wrapping_add(offset));
+            *slot = if is_q {
+                env.read_u128(addr)?
+            } else {
+                u128::from(env.read_u64(addr)?)
+            };
+        }
+        for (idx, &val) in loaded.iter().take(count).enumerate() {
+            let reg = rt.wrapping_add(u8::try_from(idx).unwrap_or(0)) & 31;
+            core.write_simd(reg, val);
+        }
+    } else {
+        for idx in 0..count {
+            let offset = u64::try_from(idx).unwrap_or(0).wrapping_mul(chunk);
+            let addr = GuestVAddr::new(base.wrapping_add(offset));
+            let reg = rt.wrapping_add(u8::try_from(idx).unwrap_or(0)) & 31;
+            let val = core.read_simd(reg);
+            if is_q {
+                env.write_u128(addr, val)?;
+            } else {
+                write_simd_width(env, addr, SimdWidth::D, val)?;
+            }
+        }
+    }
+    if let Some(rm) = post_index_rm {
+        let inc = if rm == 31 {
+            u64::from(regs).wrapping_mul(chunk)
+        } else {
+            core.read_gpr_or_zr(rm)
+        };
+        core.write_gpr_or_sp(rn, base.wrapping_add(inc));
     }
     Ok(())
 }
@@ -1525,7 +1625,12 @@ mod tests {
         )); // LDXR X0, [X1]
         assert_eq!(decode_a64(0x0900_0000), DecodeOutcome::Undefined); // bits[29:24] = 0b00_1001
         assert_eq!(decode_a64(0xC95F_7C20), DecodeOutcome::Undefined); // LDXR with bit 24 = 1
-        assert_eq!(decode_a64(0x0C40_7021), DecodeOutcome::Unsupported); // LD1 {V1.8B}, [X1]
+        assert!(matches!(
+            decode_a64(0x0C40_7021),
+            DecodeOutcome::Decoded(DecodedInst::LdSt(_))
+        )); // LD1 {V1.8B}, [X1]
+        assert_eq!(decode_a64(0x0C40_8021), DecodeOutcome::Unsupported); // LD2 {V1.8B, V2.8B}, [X1]
+        assert_eq!(decode_a64(0x0C40_1021), DecodeOutcome::Undefined); // invalid SIMD struct opcode
         assert_eq!(decode_a64(0x8C40_7021), DecodeOutcome::Undefined); // SIMD struct bit31=1
 
         // Literal: bit24=1 -> Undefined; SIMD valid -> Decoded; SIMD opc=3 -> Undefined
@@ -1893,5 +1998,125 @@ mod tests {
         assert_eq!(core.ctx().v[21], 0xAA);
         assert_eq!(core.ctx().v[22], 0xBB);
         assert_eq!(core.ctx().sp, DATA_BASE.wrapping_add(128));
+    }
+
+    const fn enc_ldst1(
+        is_q: bool,
+        is_load: bool,
+        post_rm: Option<u32>,
+        opcode: u32,
+        size: u32,
+        rn: u32,
+        rt: u32,
+    ) -> u32 {
+        let q = if is_q { 1 << 30 } else { 0 };
+        let l = if is_load { 1 << 22 } else { 0 };
+        let post = match post_rm {
+            Some(rm) => (1 << 23) | ((rm & 0x1F) << 16),
+            None => 0,
+        };
+        0x0C00_0000 | q | l | post | (opcode << 12) | (size << 10) | (rn << 5) | rt
+    }
+
+    #[test]
+    fn simd_ld1_st1_multi_regs_and_post_index() {
+        let mut core = InterpA64::with_context(CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        });
+        let mut env = MemEnv::new();
+        core.ctx_mut().x[1] = DATA_BASE;
+
+        // ST1 4x 128-bit regs (V30, V31, V0, V1 wrap modulo 32) with post-index imm (+64)
+        let vals = [
+            0x1111_2222_3333_4444_5555_6666_7777_8888u128,
+            0x9999_AAAA_BBBB_CCCC_DDDD_EEEE_FFFF_0000u128,
+            0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10u128,
+            0xF1F2_F3F4_F5F6_F7F8_F9FA_FBFC_FDFE_FF01u128,
+        ];
+        core.ctx_mut().v[30] = vals[0];
+        core.ctx_mut().v[31] = vals[1];
+        core.ctx_mut().v[0] = vals[2];
+        core.ctx_mut().v[1] = vals[3];
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_ldst1(true, false, Some(31), 0b0010, 0, 1, 30)
+            ),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().x[1], DATA_BASE.wrapping_add(64));
+
+        // LD1 4x 128-bit regs no-offset into V4..V7
+        core.ctx_mut().x[1] = DATA_BASE;
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_ldst1(true, true, None, 0b0010, 2, 1, 4)
+            ),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().v[4], vals[0]);
+        assert_eq!(core.ctx().v[5], vals[1]);
+        assert_eq!(core.ctx().v[6], vals[2]);
+        assert_eq!(core.ctx().v[7], vals[3]);
+        assert_eq!(core.ctx().x[1], DATA_BASE);
+
+        // ST1 / LD1 2x 64-bit regs (1D) with post-index register X2 = 24, verifying upper-64 zeroing
+        core.ctx_mut().x[1] = DATA_BASE.wrapping_add(128);
+        core.ctx_mut().x[2] = 24;
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_ldst1(false, false, Some(2), 0b1010, 3, 1, 4)
+            ),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().x[1], DATA_BASE.wrapping_add(152));
+        core.ctx_mut().x[1] = DATA_BASE.wrapping_add(128);
+        core.ctx_mut().v[8] = u128::MAX;
+        core.ctx_mut().v[9] = u128::MAX;
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_ldst1(false, true, Some(31), 0b1010, 3, 1, 8)
+            ),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().v[8], vals[0] & u128::from(u64::MAX));
+        assert_eq!(core.ctx().v[9], vals[1] & u128::from(u64::MAX));
+        assert_eq!(core.ctx().x[1], DATA_BASE.wrapping_add(144));
+
+        // 1-reg and 3-reg LD1 + precise fault on 2nd reg leaves V10..V12 & X1 unchanged
+        core.ctx_mut().x[1] = DATA_BASE;
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_ldst1(true, true, None, 0b0111, 1, 1, 10)
+            ),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().v[10], vals[0]);
+
+        env.fault_addr = Some(DATA_BASE.wrapping_add(16));
+        core.ctx_mut().v[11] = 0xAA;
+        core.ctx_mut().v[12] = 0xBB;
+        assert!(matches!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_ldst1(true, true, Some(31), 0b0110, 0, 1, 10)
+            ),
+            HaltReason::MemoryFault { .. }
+        ));
+        assert_eq!(core.ctx().v[10], vals[0]);
+        assert_eq!(core.ctx().v[11], 0xAA);
+        assert_eq!(core.ctx().v[12], 0xBB);
+        assert_eq!(core.ctx().x[1], DATA_BASE);
     }
 }

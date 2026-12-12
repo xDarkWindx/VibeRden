@@ -34,7 +34,29 @@ dívida estrutural:
 - **Não faz:** reabrir desenho fechado sem novo mecanismo/dono/thread/contrato; repetir bateria já
   rodada e conferível sem motivo; commitar código de produção (só docs/parecer).
 
-## 2. Ciclo sem pingue-pongue e formato do parecer
+## 2. Critérios e reaproveitamento de evidências
+
+Em cada revisão, avalie os quatro critérios conforme o efeito do diff e a fase do projeto.
+Marque como **não aplicável** o que o diff não afeta.
+
+- **Corretude** — confira o comportamento observável, inclusive em limites, falhas parciais e
+  novas tentativas. Compare com o oráculo ou a referência quando houver.
+- **Imagem** — identifique o caminho gráfico exercitado. Em defeito visual, localize a primeira
+  divergência contra a referência. Hashes iguais entre replays demonstram determinismo apenas
+  no caminho coberto. Para afirmar fidelidade visual, compare a saída com uma referência válida.
+- **Desempenho** — identifique trabalho adicional no caminho quente. Separe custo de microteste
+  de impacto em FPS ou tempo de quadro. Em A/B, informe carga, hardware, configuração, N e ruído
+  conforme as regras de medição do projeto.
+- **Aderência à arquitetura** — confronte o diff com `PRINCIPLES.md` e as seções pertinentes de
+  [`docs/architecture.md`](../architecture.md). Confira os contratos entre componentes, incluindo
+  posse, ordem de execução, coerência, ciclo de vida e tratamento de falhas.
+
+Antes de rodar testes, confira a revisão do código, a configuração, os casos executados e os
+resultados disponíveis. Reaproveite evidência verificável que cubra o caminho em análise.
+Execute apenas o necessário para cobrir uma lacuna, investigar uma divergência ou revalidar
+uma correção e seus efeitos. Se precisar repetir a bateria completa, indique o motivo.
+
+## 3. Ciclo sem pingue-pongue e formato do parecer
 
 - **Só `[B]` prático volta**, apenas como delta (o bloqueante e o que a correção toca). `[D]` fica
   para decisão do planejador no fechamento.
@@ -43,5 +65,7 @@ dívida estrutural:
 - **Parecer curto** (em `docs/tasks/<item>.md` sobrescrevendo o anterior, ou direto na resposta):
   - **Veredito:** `aprovado` ou `bloqueado` + lista de `[B]`.
   - Cada `[B]` traz `arquivo:linha`, caminho alcançável e **condição verificável de fechamento**.
-  - Lista de `[D]`, achados fora do diff (se houver), o que você verificou e o que não rodou.
+  - Liste os `[D]` e eventuais achados fora do diff. Para cada critério, distinga **medido**,
+    **verificado em arquivo:linha**, **hipótese**, **não testado** ou **não aplicável**.
+    Identifique a origem das evidências reaproveitadas e o que você executou diretamente.
   - **Não resuma o diff em prosa.**

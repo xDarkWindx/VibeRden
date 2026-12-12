@@ -1470,3 +1470,117 @@ fn verify_base_fma_qnan_inf_zero_b1() {
     assert_eq!(final_ctx.v[19], pack_2u64(0x7FF8_0000_0000_0000, qnan_f64));
     assert_eq!(final_ctx.v[14], 0x7FC0_0000);
 }
+
+#[test]
+fn verify_base_frinta_frintx_and_non_exact_ixc_b7_d50() {
+    // Reproduces [B7] (FRINTA S/D ties + FRINTX S/D across all 4 FPCR.RMode) and [D50]
+    // (non-exact FRINTN/P/M/Z/A must NOT set FPSR.IXC) under DEFAULT ComparePolicy::x64_verify(),
+    // comparing FPSR.IXC bit-for-bit in both lock-step and budget mode against real DynarmicA64.
+    #[rustfmt::skip]
+    let insns: [u32; 41] = [
+        // [B7] FRINTA S/D positive & negative half-way ties (must leave FPSR.IXC == 0):
+        0x1E26_4020, // 0x1000: FRINTA S0, S1          (+2.5 -> +3.0)
+        0x1E26_4062, // 0x1004: FRINTA S2, S3          (-2.5 -> -3.0)
+        0x1E26_40A4, // 0x1008: FRINTA S4, S5          (+1.5 -> +2.0)
+        0x1E26_40E6, // 0x100C: FRINTA S6, S7          (-1.5 -> -2.0)
+        0x1E66_4128, // 0x1010: FRINTA D8, D9          (+2.5 -> +3.0)
+        0x1E66_416A, // 0x1014: FRINTA D10, D11        (-2.5 -> -3.0)
+        // [D50] Non-exact FRINTN/P/M/Z S/D on +2.5 (must leave FPSR.IXC == 0):
+        0x1E24_402C, // 0x1018: FRINTN S12, S1         (+2.0)
+        0x1E24_C02D, // 0x101C: FRINTP S13, S1         (+3.0)
+        0x1E25_402E, // 0x1020: FRINTM S14, S1         (+2.0)
+        0x1E25_C02F, // 0x1024: FRINTZ S15, S1         (+2.0)
+        0x1E64_4130, // 0x1028: FRINTN D16, D9         (+2.0)
+        0x1E64_C131, // 0x102C: FRINTP D17, D9         (+3.0)
+        0x1E65_4132, // 0x1030: FRINTM D18, D9         (+2.0)
+        0x1E65_C133, // 0x1034: FRINTZ D19, D9         (+2.0)
+        0xD53B_442A, // 0x1038: MRS    X10, FPSR       (expect 0)
+        // [B7] FRINTX S/D across all 4 FPCR.RMode with IXC == 0x10:
+        0xD51B_4401, // 0x103C: MSR    FPCR, X1        (RN)
+        0x1E27_4314, // 0x1040: FRINTX S20, S24        (1.25 -> 1.0, IXC=1)
+        0x1E67_4335, // 0x1044: FRINTX D21, D25        (1.75 -> 2.0, IXC=1)
+        0xD53B_442B, // 0x1048: MRS    X11, FPSR       (expect 0x10)
+        0xD51B_443F, // 0x104C: MSR    FPSR, XZR
+        0xD51B_4402, // 0x1050: MSR    FPCR, X2        (RP)
+        0x1E27_4316, // 0x1054: FRINTX S22, S24        (1.25 -> 2.0, IXC=1)
+        0x1E67_4357, // 0x1058: FRINTX D23, D26        (-0.25 -> -0.0, IXC=1)
+        0xD53B_442C, // 0x105C: MRS    X12, FPSR       (expect 0x10)
+        0xD51B_443F, // 0x1060: MSR    FPSR, XZR
+        0xD51B_4403, // 0x1064: MSR    FPCR, X3        (RM)
+        0x1E27_439B, // 0x1068: FRINTX S27, S28        (1.75 -> 1.0, IXC=1)
+        0xD53B_442D, // 0x106C: MRS    X13, FPSR       (expect 0x10)
+        0xD51B_443F, // 0x1070: MSR    FPSR, XZR
+        0xD51B_4404, // 0x1074: MSR    FPCR, X4        (RZ)
+        0x1E67_43DD, // 0x1078: FRINTX D29, D30        (-1.75 -> -1.0, IXC=1)
+        0xD53B_442E, // 0x107C: MRS    X14, FPSR       (expect 0x10)
+        // Exact integer + qNaN (DN=0/1) on FRINTX must leave FPSR.IXC == 0:
+        0xD51B_443F, // 0x1080: MSR    FPSR, XZR
+        0xD51B_4401, // 0x1084: MSR    FPCR, X1        (RN, DN=0)
+        0x1E27_4080, // 0x1088: FRINTX S0, S4          (2.0 -> 2.0, IXC=0)
+        0x1E67_4208, // 0x108C: FRINTX D8, D16         (2.0 -> 2.0, IXC=0)
+        0x1E27_43E2, // 0x1090: FRINTX S2, S31         (qNaN DN=0 -> preserves payload, IXC=0)
+        0xD51B_4405, // 0x1094: MSR    FPCR, X5        (RN, DN=1)
+        0x1E27_43E3, // 0x1098: FRINTX S3, S31         (qNaN DN=1 -> DefaultNaN, IXC=0)
+        0xD53B_442F, // 0x109C: MRS    X15, FPSR       (expect 0)
+        0xD400_0881, // 0x10A0: SVC    #0x44
+    ];
+
+    let mut mem = OracleMemory::new();
+    mem.map_page(BASE_PC, PagePerms::RX);
+    mem.load_insns(BASE_PC, &insns)
+        .expect("load FRINTA/FRINTX/IXC program");
+
+    let mut ctx = CpuContext {
+        pc: BASE_PC,
+        ..CpuContext::default()
+    };
+    ctx.x[1] = 0x0000_0000; // RN, DN=0
+    ctx.x[2] = 0x0040_0000; // RP
+    ctx.x[3] = 0x0080_0000; // RM
+    ctx.x[4] = 0x00C0_0000; // RZ
+    ctx.x[5] = u64::from(Fpcr::DN_BIT); // RN, DN=1
+    ctx.v[1] = u128::from(2.5_f32.to_bits());
+    ctx.v[3] = u128::from((-2.5_f32).to_bits());
+    ctx.v[5] = u128::from(1.5_f32.to_bits());
+    ctx.v[7] = u128::from((-1.5_f32).to_bits());
+    ctx.v[9] = u128::from(2.5_f64.to_bits());
+    ctx.v[11] = u128::from((-2.5_f64).to_bits());
+    ctx.v[24] = u128::from(1.25_f32.to_bits());
+    ctx.v[25] = u128::from(1.75_f64.to_bits());
+    ctx.v[26] = u128::from((-0.25_f64).to_bits());
+    ctx.v[28] = u128::from(1.75_f32.to_bits());
+    ctx.v[30] = u128::from((-1.75_f64).to_bits());
+    ctx.v[31] = 0x7FC1_2345; // qNaN with payload
+
+    // Default ComparePolicy::x64_verify() includes FPSR.IXC (0x10) bit-for-bit!
+    let (_mon_step, mut h_step) = make_program_harness(mem.clone(), &ctx, 0, 500);
+    let (_mon_budget, mut h_budget) = make_program_harness(mem, &ctx, 0, 500);
+
+    let (step_sum, budget_sum) =
+        verify_step_vs_budget_equivalence(&mut h_step, &mut h_budget, 100, 500, |halt| {
+            matches!(halt, HaltReason::Svc { .. })
+        })
+        .expect("FRINTA/FRINTX/IXC lock-step and budget runs must match identically");
+
+    assert_eq!(step_sum.compared_steps, 41);
+    assert_eq!(step_sum.final_halt, HaltReason::Svc { imm: 0x44 });
+    assert_eq!(budget_sum.final_halt, HaltReason::Svc { imm: 0x44 });
+    let final_ctx = h_step.candidate().context().unwrap();
+    assert_eq!(final_ctx.x[10], 0);
+    assert_eq!(final_ctx.x[11], 0x10);
+    assert_eq!(final_ctx.x[12], 0x10);
+    assert_eq!(final_ctx.x[13], 0x10);
+    assert_eq!(final_ctx.x[14], 0x10);
+    assert_eq!(final_ctx.x[15], 0);
+    assert_eq!(final_ctx.v[2], 0x7FC1_2345);
+    assert_eq!(final_ctx.v[3], 0x7FC0_0000);
+    assert_eq!(final_ctx.v[4], u128::from(2.0_f32.to_bits()));
+    assert_eq!(final_ctx.v[6], u128::from((-2.0_f32).to_bits()));
+    assert_eq!(final_ctx.v[10], u128::from((-3.0_f64).to_bits()));
+    assert_eq!(final_ctx.v[20], u128::from(1.0_f32.to_bits()));
+    assert_eq!(final_ctx.v[21], u128::from(2.0_f64.to_bits()));
+    assert_eq!(final_ctx.v[22], u128::from(2.0_f32.to_bits()));
+    assert_eq!(final_ctx.v[23], u128::from((-0.0_f64).to_bits()));
+    assert_eq!(final_ctx.v[27], u128::from(1.0_f32.to_bits()));
+    assert_eq!(final_ctx.v[29], u128::from((-1.0_f64).to_bits()));
+}

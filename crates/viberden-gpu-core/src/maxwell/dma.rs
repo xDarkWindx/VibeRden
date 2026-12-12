@@ -105,6 +105,10 @@ pub enum I2mLayout {
         x: u32,
         /// Destination Y offset in rows.
         y: u32,
+        /// Bytes per line (`LINE_LENGTH_IN`).
+        line_length: u32,
+        /// Number of lines (`LINE_COUNT`).
+        line_count: u32,
     },
 }
 
@@ -219,8 +223,37 @@ impl MaxwellI2mState {
         }
 
         let dst_va = combine_gpu_va_40(self.dst_addr_high, self.dst_addr_low, "i2m_dst")?;
-        let is_linear = (arg & 1) != 0;
-        let (layout, write_range) = if is_linear {
+        let (layout, write_range) = self.decode_layout_and_range(dst_va, (arg & 1) != 0)?;
+
+        let rounded_bytes =
+            expected_bytes
+                .checked_next_multiple_of(4)
+                .ok_or(MaxwellFrontError::LimitExceeded {
+                    field: "max_i2m_upload_bytes",
+                    actual: usize::MAX,
+                    limit: max_upload_bytes,
+                })?;
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(rounded_bytes)
+            .map_err(|_| MaxwellFrontError::InvalidDmaConfig("I2M upload allocation failed"))?;
+
+        self.active = Some(ActiveI2mUpload {
+            dst_va,
+            layout,
+            write_range,
+            expected_bytes,
+            buffer,
+        });
+        Ok(())
+    }
+
+    fn decode_layout_and_range(
+        &self,
+        dst_va: GpuVAddr,
+        is_linear: bool,
+    ) -> Result<(I2mLayout, GpuVAddrRange), MaxwellFrontError> {
+        if is_linear {
             let span = if self.line_count == 1 {
                 u64::from(self.line_length_in)
             } else {
@@ -237,15 +270,25 @@ impl MaxwellI2mState {
                     ))?
             };
             let range = make_gpu_range("i2m_linear_dst", dst_va, ByteLen::new(span))?;
-            (
+            Ok((
                 I2mLayout::Linear {
                     pitch: self.dst_pitch,
                     line_length: self.line_length_in,
                     line_count: self.line_count,
                 },
                 range,
-            )
+            ))
         } else {
+            validate_block_linear_bounds(BlockLinearBounds {
+                width: self.dst_width,
+                height: self.dst_height,
+                depth: self.dst_depth,
+                layer: self.dst_layer,
+                origin_x: self.dst_x,
+                origin_y: self.dst_y,
+                line_length: self.line_length_in,
+                line_count: self.line_count,
+            })?;
             let block_size = DmaBlockSize::decode(self.dst_block_size);
             let footprint = block_linear_footprint_bytes(
                 self.dst_width,
@@ -255,7 +298,7 @@ impl MaxwellI2mState {
                 block_size.depth_log2,
             )?;
             let range = make_gpu_range("i2m_block_linear_dst", dst_va, footprint)?;
-            (
+            Ok((
                 I2mLayout::BlockLinear {
                     block_size,
                     width: self.dst_width,
@@ -264,19 +307,12 @@ impl MaxwellI2mState {
                     layer: self.dst_layer,
                     x: self.dst_x,
                     y: self.dst_y,
+                    line_length: self.line_length_in,
+                    line_count: self.line_count,
                 },
                 range,
-            )
-        };
-
-        self.active = Some(ActiveI2mUpload {
-            dst_va,
-            layout,
-            write_range,
-            expected_bytes,
-            buffer: Vec::with_capacity(expected_bytes),
-        });
-        Ok(())
+            ))
+        }
     }
 
     fn push_inline_word(
@@ -322,6 +358,46 @@ pub enum DmaCopyKind {
     BlockLinearToBlockLinear,
 }
 
+/// Complete value-boundary layout geometry for a Maxwell DMA (`0xB0B5`) source or destination operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DmaOperandLayout {
+    /// Single-line 1D linear transfer (`!multi_line`).
+    Linear1D,
+    /// Multi-line 2D pitch-linear surface (`multi_line && Pitch`).
+    Pitch2D {
+        /// Row stride in bytes (`PITCH_IN` / `PITCH_OUT`).
+        pitch: u32,
+    },
+    /// Multi-line Tegra block-linear tiled surface (`multi_line && BlockLinear`).
+    BlockLinear {
+        /// Decoded `SRC_BLOCK_SIZE` / `DST_BLOCK_SIZE`.
+        block_size: DmaBlockSize,
+        /// Surface width in elements (or bytes when remap is disabled).
+        width: u32,
+        /// Surface height in rows.
+        height: u32,
+        /// Surface depth in slices.
+        depth: u32,
+        /// Target layer/slice index (`SRC_LAYER` / `DST_LAYER`).
+        layer: u32,
+        /// X origin offset in elements/bytes (`origin_raw & 0xFFFF`).
+        origin_x: u16,
+        /// Y origin offset in rows (`(origin_raw >> 16) & 0xFFFF`).
+        origin_y: u16,
+    },
+}
+
+/// Complete component remap configuration and fill constants captured by value for a DMA copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DmaRemapPayload {
+    /// Decoded `REMAP_COMPONENTS` control.
+    pub control: DmaRemapControl,
+    /// `REMAP_CONST_A` fill value.
+    pub const_a: u32,
+    /// `REMAP_CONST_B` fill value.
+    pub const_b: u32,
+}
+
 /// Decoded Maxwell DMA (`0xB0B5`) memory copy operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DmaCopyOp {
@@ -335,8 +411,16 @@ pub struct DmaCopyOp {
     pub src_byte_len: ByteLen,
     /// Exact destination byte footprint covered in `guest_memory_writes`.
     pub dst_byte_len: ByteLen,
-    /// Optional component remap control when `remap_enable` is set.
-    pub remap: Option<DmaRemapControl>,
+    /// Elements per line (or bytes when remap is disabled), captured from `LINE_LENGTH_IN`.
+    pub line_length_in: u32,
+    /// Number of lines (`1` when `!multi_line`, otherwise `LINE_COUNT`).
+    pub line_count: u32,
+    /// Complete source operand layout geometry.
+    pub src_layout: DmaOperandLayout,
+    /// Complete destination operand layout geometry.
+    pub dst_layout: DmaOperandLayout,
+    /// Optional component remap control and fill constants when `remap_enable` is set.
+    pub remap: Option<DmaRemapPayload>,
     /// Multi-line transfer mode flag.
     pub multi_line: bool,
 }
@@ -346,10 +430,14 @@ pub struct DmaCopyOp {
 pub struct DmaClearOp {
     /// Destination 40-bit GPU virtual address.
     pub dst_va: GpuVAddr,
-    /// Destination surface layout.
-    pub layout: DmaMemoryLayout,
+    /// Complete destination operand layout geometry (`Linear1D` when `!multi_line`).
+    pub dst_layout: DmaOperandLayout,
     /// Exact destination byte footprint covered in `guest_memory_writes`.
     pub byte_len: ByteLen,
+    /// Elements per line, captured from `LINE_LENGTH_IN`.
+    pub line_length_in: u32,
+    /// Number of lines (`1` when `!multi_line`, otherwise `LINE_COUNT`).
+    pub line_count: u32,
     /// `REMAP_CONST_A` fill value.
     pub const_a: u32,
     /// `REMAP_CONST_B` fill value.
@@ -521,13 +609,20 @@ impl MaxwellDmaState {
         dst_bpp: u64,
     ) -> Result<DmaTransferOutcome, MaxwellFrontError> {
         let dst_va = combine_gpu_va_40(self.offset_out_high, self.offset_out_low, "dma_clear_dst")?;
-        let byte_len = self.dst_footprint(launch, dst_bpp)?;
+        let (dst_layout, byte_len) = self.decode_dst_operand(launch, dst_bpp)?;
         let write_range = make_gpu_range("dma_clear_dst", dst_va, byte_len)?;
+        let line_count = if launch.multi_line_enable {
+            self.line_count
+        } else {
+            1
+        };
         Ok(DmaTransferOutcome::Clear(
             DmaClearOp {
                 dst_va,
-                layout: launch.dst_layout,
+                dst_layout,
                 byte_len,
+                line_length_in: self.line_length_in,
+                line_count,
                 const_a: self.remap_const_a,
                 const_b: self.remap_const_b,
                 remap,
@@ -546,8 +641,8 @@ impl MaxwellDmaState {
     ) -> Result<DmaTransferOutcome, MaxwellFrontError> {
         let src_va = combine_gpu_va_40(self.offset_in_high, self.offset_in_low, "dma_copy_src")?;
         let dst_va = combine_gpu_va_40(self.offset_out_high, self.offset_out_low, "dma_copy_dst")?;
-        let src_byte_len = self.src_footprint(launch, src_bpp)?;
-        let dst_byte_len = self.dst_footprint(launch, dst_bpp)?;
+        let (src_layout, src_byte_len) = self.decode_src_operand(launch, src_bpp)?;
+        let (dst_layout, dst_byte_len) = self.decode_dst_operand(launch, dst_bpp)?;
         let read_range = make_gpu_range("dma_copy_src", src_va, src_byte_len)?;
         let write_range = make_gpu_range("dma_copy_dst", dst_va, dst_byte_len)?;
         let kind = if launch.multi_line_enable {
@@ -566,6 +661,11 @@ impl MaxwellDmaState {
         } else {
             DmaCopyKind::LinearToLinear
         };
+        let line_count = if launch.multi_line_enable {
+            self.line_count
+        } else {
+            1
+        };
         Ok(DmaTransferOutcome::Copy(
             DmaCopyOp {
                 kind,
@@ -573,7 +673,15 @@ impl MaxwellDmaState {
                 dst_va,
                 src_byte_len,
                 dst_byte_len,
-                remap,
+                line_length_in: self.line_length_in,
+                line_count,
+                src_layout,
+                dst_layout,
+                remap: remap.map(|control| DmaRemapPayload {
+                    control,
+                    const_a: self.remap_const_a,
+                    const_b: self.remap_const_b,
+                }),
                 multi_line: launch.multi_line_enable,
             },
             read_range,
@@ -581,75 +689,111 @@ impl MaxwellDmaState {
         ))
     }
 
-    fn src_footprint(&self, launch: LaunchDma, bpp: u64) -> Result<ByteLen, MaxwellFrontError> {
-        self.operand_footprint(
+    fn decode_src_operand(
+        &self,
+        launch: LaunchDma,
+        bpp: u64,
+    ) -> Result<(DmaOperandLayout, ByteLen), MaxwellFrontError> {
+        self.decode_operand(
             launch.multi_line_enable,
-            launch.src_layout,
             bpp,
-            self.pitch_in,
-            self.src_block_size,
-            self.src_width,
-            self.src_height,
-            self.src_depth,
+            DmaOperandRegs {
+                layout: launch.src_layout,
+                pitch: self.pitch_in,
+                block_size_raw: self.src_block_size,
+                width: self.src_width,
+                height: self.src_height,
+                depth: self.src_depth,
+                layer: self.src_layer,
+                origin_raw: self.src_origin,
+            },
         )
     }
 
-    fn dst_footprint(&self, launch: LaunchDma, bpp: u64) -> Result<ByteLen, MaxwellFrontError> {
-        self.operand_footprint(
+    fn decode_dst_operand(
+        &self,
+        launch: LaunchDma,
+        bpp: u64,
+    ) -> Result<(DmaOperandLayout, ByteLen), MaxwellFrontError> {
+        self.decode_operand(
             launch.multi_line_enable,
-            launch.dst_layout,
             bpp,
-            self.pitch_out,
-            self.dst_block_size,
-            self.dst_width,
-            self.dst_height,
-            self.dst_depth,
+            DmaOperandRegs {
+                layout: launch.dst_layout,
+                pitch: self.pitch_out,
+                block_size_raw: self.dst_block_size,
+                width: self.dst_width,
+                height: self.dst_height,
+                depth: self.dst_depth,
+                layer: self.dst_layer,
+                origin_raw: self.dst_origin,
+            },
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shared src/dst footprint helper avoids duplicating multi-line and block-linear math"
-    )]
-    fn operand_footprint(
+    fn decode_operand(
         &self,
         multi_line: bool,
-        layout: DmaMemoryLayout,
         bpp: u64,
-        pitch: i32,
-        block_size_raw: u32,
-        width: u32,
-        height: u32,
-        depth: u32,
-    ) -> Result<ByteLen, MaxwellFrontError> {
+        regs: DmaOperandRegs,
+    ) -> Result<(DmaOperandLayout, ByteLen), MaxwellFrontError> {
         if !multi_line {
             let bytes = u64::from(self.line_length_in)
                 .checked_mul(bpp)
                 .ok_or(MaxwellFrontError::InvalidDmaConfig("DMA size overflow"))?;
-            return Ok(ByteLen::new(bytes));
+            return Ok((DmaOperandLayout::Linear1D, ByteLen::new(bytes)));
         }
         if self.line_count == 0 {
             return Err(MaxwellFrontError::InvalidDmaConfig(
                 "DMA line_count must be non-zero in multi-line mode",
             ));
         }
-        match layout {
+        match regs.layout {
             DmaMemoryLayout::Pitch => {
                 let line_bytes = u64::from(self.line_length_in)
                     .checked_mul(bpp)
                     .ok_or(MaxwellFrontError::InvalidDmaConfig("DMA line overflow"))?;
-                linear_multiline_span(line_bytes, self.line_count, pitch)
+                let pitch = u32::try_from(regs.pitch).map_err(|_| {
+                    MaxwellFrontError::InvalidDmaConfig("negative or under-sized DMA pitch")
+                })?;
+                let span = linear_multiline_span(line_bytes, self.line_count, pitch)?;
+                Ok((DmaOperandLayout::Pitch2D { pitch }, span))
             }
             DmaMemoryLayout::BlockLinear => {
-                let bs = DmaBlockSize::decode(block_size_raw);
-                let width_bytes = scaled_block_width_bytes(width, bpp)?;
-                block_linear_footprint_bytes(
+                let [lo0, lo1, hi0, hi1] = regs.origin_raw.to_le_bytes();
+                let origin_x = u16::from_le_bytes([lo0, lo1]);
+                let origin_y = u16::from_le_bytes([hi0, hi1]);
+                validate_block_linear_bounds(BlockLinearBounds {
+                    width: regs.width,
+                    height: regs.height,
+                    depth: regs.depth,
+                    layer: regs.layer,
+                    origin_x: u32::from(origin_x),
+                    origin_y: u32::from(origin_y),
+                    line_length: self.line_length_in,
+                    line_count: self.line_count,
+                })?;
+                let block_size = DmaBlockSize::decode(regs.block_size_raw);
+                let width_bytes = scaled_block_width_bytes(regs.width, bpp)?;
+                let footprint = block_linear_footprint_bytes(
                     width_bytes,
-                    height,
-                    depth,
-                    bs.height_log2,
-                    bs.depth_log2,
-                )
+                    regs.height,
+                    regs.depth,
+                    block_size.height_log2,
+                    block_size.depth_log2,
+                )?;
+                Ok((
+                    DmaOperandLayout::BlockLinear {
+                        block_size,
+                        width: regs.width,
+                        height: regs.height,
+                        depth: regs.depth,
+                        layer: regs.layer,
+                        origin_x,
+                        origin_y,
+                    },
+                    footprint,
+                ))
             }
         }
     }
@@ -675,6 +819,59 @@ impl MaxwellDmaState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DmaOperandRegs {
+    layout: DmaMemoryLayout,
+    pitch: i32,
+    block_size_raw: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    layer: u32,
+    origin_raw: u32,
+}
+
+#[derive(Clone, Copy)]
+struct BlockLinearBounds {
+    width: u32,
+    height: u32,
+    depth: u32,
+    layer: u32,
+    origin_x: u32,
+    origin_y: u32,
+    line_length: u32,
+    line_count: u32,
+}
+
+fn validate_block_linear_bounds(bounds: BlockLinearBounds) -> Result<(), MaxwellFrontError> {
+    if bounds.layer >= bounds.depth {
+        return Err(MaxwellFrontError::InvalidDmaConfig(
+            "block-linear layer >= depth",
+        ));
+    }
+    let x_end = u64::from(bounds.origin_x)
+        .checked_add(u64::from(bounds.line_length))
+        .ok_or(MaxwellFrontError::InvalidDmaConfig(
+            "block-linear x bounds overflow",
+        ))?;
+    if x_end > u64::from(bounds.width) {
+        return Err(MaxwellFrontError::InvalidDmaConfig(
+            "block-linear origin_x + line_length exceeds width",
+        ));
+    }
+    let y_end = u64::from(bounds.origin_y)
+        .checked_add(u64::from(bounds.line_count))
+        .ok_or(MaxwellFrontError::InvalidDmaConfig(
+            "block-linear y bounds overflow",
+        ))?;
+    if y_end > u64::from(bounds.height) {
+        return Err(MaxwellFrontError::InvalidDmaConfig(
+            "block-linear origin_y + line_count exceeds height",
+        ));
+    }
+    Ok(())
+}
+
 fn is_constant_clear(remap: DmaRemapControl) -> bool {
     remap
         .dst_components
@@ -691,13 +888,12 @@ fn is_constant_clear(remap: DmaRemapControl) -> bool {
 fn linear_multiline_span(
     line_bytes: u64,
     line_count: u32,
-    signed_pitch: i32,
+    pitch: u32,
 ) -> Result<ByteLen, MaxwellFrontError> {
     if line_count == 1 {
         return Ok(ByteLen::new(line_bytes));
     }
-    let pitch_u64 = u64::try_from(signed_pitch)
-        .map_err(|_| MaxwellFrontError::InvalidDmaConfig("negative or under-sized DMA pitch"))?;
+    let pitch_u64 = u64::from(pitch);
     if pitch_u64 < line_bytes {
         return Err(MaxwellFrontError::InvalidDmaConfig(
             "negative or under-sized DMA pitch",
@@ -726,15 +922,19 @@ fn scaled_block_width_bytes(width_elements: u32, bpp: u64) -> Result<u32, Maxwel
 #[cfg(test)]
 mod tests {
     use viberden_hw_spec::maxwell::{
-        DmaMemoryLayout, DmaRemapControl, DmaRemapSwizzle, MaxwellEngineClass, dma_reg, i2m_reg,
+        DmaBlockSize, DmaRemapControl, DmaRemapSwizzle, MaxwellEngineClass, dma_reg, i2m_reg,
     };
     use viberden_types::{ByteLen, GpuVAddr};
 
     use super::{
-        DmaCopyKind, DmaTransferOutcome, I2mLayout, MaxwellDmaState, MaxwellI2mState,
-        block_linear_footprint_bytes, remap_bytes_per_element,
+        DmaCopyKind, DmaOperandLayout, DmaRemapPayload, DmaTransferOutcome, I2mLayout,
+        MaxwellDmaState, MaxwellI2mState, block_linear_footprint_bytes, remap_bytes_per_element,
     };
     use crate::maxwell::MaxwellFrontError;
+
+    fn pack_origin(x: u16, y: u16) -> u32 {
+        u32::from(x) | (u32::from(y) << 16)
+    }
 
     fn pack_remap(swz: [u32; 4], comp_size_bytes: u32, src_comps: u32, dst_comps: u32) -> u32 {
         swz[0]
@@ -972,6 +1172,9 @@ mod tests {
                 outcome.transfer,
                 Some(DmaTransferOutcome::Clear(clear, range))
                     if clear.byte_len == ByteLen::new(64)
+                        && clear.dst_layout == DmaOperandLayout::Linear1D
+                        && clear.line_length_in == 16
+                        && clear.line_count == 1
                         && clear.const_a == 0xDEAD_BEEF
                         && clear.const_b == 0xCAFE_BABE
                         && !clear.multi_line
@@ -990,7 +1193,9 @@ mod tests {
                 outcome.transfer,
                 Some(DmaTransferOutcome::Clear(clear, range))
                     if clear.byte_len == ByteLen::new(320)
-                        && clear.layout == DmaMemoryLayout::Pitch
+                        && clear.dst_layout == DmaOperandLayout::Pitch2D { pitch: 128 }
+                        && clear.line_length_in == 16
+                        && clear.line_count == 3
                         && clear.multi_line
                         && range.len() == ByteLen::new(320)
             )
@@ -1010,15 +1215,28 @@ mod tests {
             dma.call_method(dma_reg::LAUNCH_DMA, launch_2d),
             Err(MaxwellFrontError::InvalidDmaConfig(_))
         ));
+    }
 
-        // Block-linear multi-line clear uses block_linear_footprint_bytes.
+    #[test]
+    fn dma_block_linear_clear_geometry_and_bounds() {
+        let mut dma = MaxwellDmaState::default();
+        let remap_const_a = pack_remap([4, 6, 6, 6], 4, 1, 1);
         for (reg, val) in [
+            (dma_reg::OFFSET_OUT_HIGH, 0),
+            (dma_reg::OFFSET_OUT_LOW, 0x4000),
+            (dma_reg::LINE_LENGTH_IN, 16),
+            (dma_reg::LINE_COUNT, 3),
+            (dma_reg::REMAP_CONST_A, 0xDEAD_BEEF),
+            (dma_reg::REMAP_CONST_B, 0xCAFE_BABE),
+            (dma_reg::REMAP_COMPONENTS, remap_const_a),
             (dma_reg::DST_BLOCK_SIZE, 0),
             (dma_reg::DST_WIDTH, 16),
             (dma_reg::DST_HEIGHT, 8),
-            (dma_reg::DST_DEPTH, 1),
+            (dma_reg::DST_DEPTH, 2),
+            (dma_reg::DST_LAYER, 1),
+            (dma_reg::DST_ORIGIN, pack_origin(0, 5)),
         ] {
-            let _ = dma.call_method(reg, val);
+            assert!(dma.call_method(reg, val).is_ok());
         }
         let launch_bl = 1 | (1 << 9) | (1 << 10);
         let out_bl = dma.call_method(dma_reg::LAUNCH_DMA, launch_bl);
@@ -1027,11 +1245,36 @@ mod tests {
             Ok(outcome) if matches!(
                 outcome.transfer,
                 Some(DmaTransferOutcome::Clear(clear, range))
-                    if clear.byte_len == ByteLen::new(512)
-                        && clear.layout == DmaMemoryLayout::BlockLinear
-                        && range.len() == ByteLen::new(512)
+                    if clear.byte_len == ByteLen::new(1024)
+                        && clear.dst_layout
+                            == DmaOperandLayout::BlockLinear {
+                                block_size: DmaBlockSize::decode(0),
+                                width: 16,
+                                height: 8,
+                                depth: 2,
+                                layer: 1,
+                                origin_x: 0,
+                                origin_y: 5,
+                            }
+                        && clear.line_length_in == 16
+                        && clear.line_count == 3
+                        && range.len() == ByteLen::new(1024)
             )
         ));
+
+        // Block-linear clear bounds rejections: layer >= depth, origin_x/y out of bounds.
+        for (bad_reg, bad_val, restore_val) in [
+            (dma_reg::DST_LAYER, 2, 1),
+            (dma_reg::DST_ORIGIN, pack_origin(1, 5), pack_origin(0, 5)),
+            (dma_reg::DST_ORIGIN, pack_origin(0, 6), pack_origin(0, 5)),
+        ] {
+            assert!(dma.call_method(bad_reg, bad_val).is_ok());
+            assert!(matches!(
+                dma.call_method(dma_reg::LAUNCH_DMA, launch_bl),
+                Err(MaxwellFrontError::InvalidDmaConfig(_))
+            ));
+            assert!(dma.call_method(bad_reg, restore_val).is_ok());
+        }
     }
 
     #[test]
@@ -1136,5 +1379,336 @@ mod tests {
                 method: 0x01FF,
             })
         );
+    }
+
+    #[test]
+    fn dma_pitch2d_distinct_geometry_and_mixed_remap_constants() {
+        let mut dma = MaxwellDmaState::default();
+        for (reg, val) in [
+            (dma_reg::OFFSET_IN_HIGH, 0),
+            (dma_reg::OFFSET_IN_LOW, 0x1_0000),
+            (dma_reg::OFFSET_OUT_HIGH, 0),
+            (dma_reg::OFFSET_OUT_LOW, 0x2_0000),
+            (dma_reg::LINE_COUNT, 2),
+        ] {
+            assert!(dma.call_method(reg, val).is_ok());
+        }
+        // transfer=Pipelined(1), src=Pitch(bit 7), dst=Pitch(bit 8), multi_line=1(bit 9).
+        let launch_pitch_2d = 1 | (1 << 7) | (1 << 8) | (1 << 9);
+
+        // Case A: (line_length_in=4, pitch_in=12, pitch_out=12) => span = 12 + 4 = 16 B.
+        for (reg, val) in [
+            (dma_reg::LINE_LENGTH_IN, 4),
+            (dma_reg::PITCH_IN, 12),
+            (dma_reg::PITCH_OUT, 12),
+        ] {
+            assert!(dma.call_method(reg, val).is_ok());
+        }
+        let out_a = dma.call_method(dma_reg::LAUNCH_DMA, launch_pitch_2d);
+        let Ok(out_a) = out_a else {
+            assert!(out_a.is_ok());
+            return;
+        };
+
+        // Case B: (line_length_in=8, pitch_in=8, pitch_out=8) => span = 8 + 8 = 16 B (same footprint!).
+        for (reg, val) in [
+            (dma_reg::LINE_LENGTH_IN, 8),
+            (dma_reg::PITCH_IN, 8),
+            (dma_reg::PITCH_OUT, 8),
+        ] {
+            assert!(dma.call_method(reg, val).is_ok());
+        }
+        let out_b = dma.call_method(dma_reg::LAUNCH_DMA, launch_pitch_2d);
+        let Ok(out_b) = out_b else {
+            assert!(out_b.is_ok());
+            return;
+        };
+
+        assert_ne!(out_a.transfer, out_b.transfer);
+        assert!(matches!(
+            out_a.transfer,
+            Some(DmaTransferOutcome::Copy(copy, _, _))
+                if copy.src_byte_len == ByteLen::new(16)
+                    && copy.dst_byte_len == ByteLen::new(16)
+                    && copy.line_length_in == 4
+                    && copy.line_count == 2
+                    && copy.src_layout == DmaOperandLayout::Pitch2D { pitch: 12 }
+                    && copy.dst_layout == DmaOperandLayout::Pitch2D { pitch: 12 }
+                    && copy.remap.is_none()
+        ));
+        assert!(matches!(
+            out_b.transfer,
+            Some(DmaTransferOutcome::Copy(copy, _, _))
+                if copy.src_byte_len == ByteLen::new(16)
+                    && copy.dst_byte_len == ByteLen::new(16)
+                    && copy.line_length_in == 8
+                    && copy.line_count == 2
+                    && copy.src_layout == DmaOperandLayout::Pitch2D { pitch: 8 }
+                    && copy.dst_layout == DmaOperandLayout::Pitch2D { pitch: 8 }
+                    && copy.remap.is_none()
+        ));
+
+        // Mixed remap (SRC_X + CONST_A + CONST_B) preserves const_a and const_b in DmaRemapPayload.
+        let mixed_remap_raw = pack_remap([0, 4, 5, 6], 4, 1, 3);
+        let expected_ctrl = DmaRemapControl::decode(mixed_remap_raw);
+        assert!(expected_ctrl.is_ok());
+        for (reg, val) in [
+            (dma_reg::REMAP_CONST_A, 0xAAAA_1111),
+            (dma_reg::REMAP_CONST_B, 0xBBBB_2222),
+            (dma_reg::REMAP_COMPONENTS, mixed_remap_raw),
+            (dma_reg::LINE_LENGTH_IN, 4),
+        ] {
+            assert!(dma.call_method(reg, val).is_ok());
+        }
+        // 1D copy with remap enabled (bit 10).
+        let launch_1d_remap = 1 | (1 << 7) | (1 << 8) | (1 << 10);
+        let out_remap = dma.call_method(dma_reg::LAUNCH_DMA, launch_1d_remap);
+        assert!(matches!(
+            (out_remap, expected_ctrl),
+            (
+                Ok(outcome),
+                Ok(ctrl),
+            ) if matches!(
+                outcome.transfer,
+                Some(DmaTransferOutcome::Copy(copy, _, _))
+                    if copy.line_length_in == 4
+                        && copy.line_count == 1
+                        && copy.src_layout == DmaOperandLayout::Linear1D
+                        && copy.dst_layout == DmaOperandLayout::Linear1D
+                        && copy.remap
+                            == Some(DmaRemapPayload {
+                                control: ctrl,
+                                const_a: 0xAAAA_1111,
+                                const_b: 0xBBBB_2222,
+                            })
+            )
+        ));
+    }
+
+    #[test]
+    fn dma_block_linear_copy_geometry_and_bounds_validation() {
+        let mut dma = MaxwellDmaState::default();
+        for (reg, val) in [
+            (dma_reg::OFFSET_IN_HIGH, 0),
+            (dma_reg::OFFSET_IN_LOW, 0x1_0000),
+            (dma_reg::OFFSET_OUT_HIGH, 0),
+            (dma_reg::OFFSET_OUT_LOW, 0x2_0000),
+            (dma_reg::LINE_LENGTH_IN, 16),
+            (dma_reg::LINE_COUNT, 4),
+            (dma_reg::SRC_BLOCK_SIZE, 1 << 4),
+            (dma_reg::SRC_WIDTH, 32),
+            (dma_reg::SRC_HEIGHT, 16),
+            (dma_reg::SRC_DEPTH, 3),
+            (dma_reg::SRC_LAYER, 2),
+            (dma_reg::SRC_ORIGIN, pack_origin(16, 12)),
+            (dma_reg::DST_BLOCK_SIZE, 0),
+            (dma_reg::DST_WIDTH, 20),
+            (dma_reg::DST_HEIGHT, 8),
+            (dma_reg::DST_DEPTH, 2),
+            (dma_reg::DST_LAYER, 1),
+            (dma_reg::DST_ORIGIN, pack_origin(4, 4)),
+        ] {
+            assert!(dma.call_method(reg, val).is_ok());
+        }
+        // Exact boundary: src 16+16==32, 12+4==16, layer 2<3; dst 4+16==20, 4+4==8, layer 1<2.
+        let launch_bl = 1 | (1 << 9);
+        let ok = dma.call_method(dma_reg::LAUNCH_DMA, launch_bl);
+        assert!(matches!(
+            ok,
+            Ok(outcome) if matches!(
+                outcome.transfer,
+                Some(DmaTransferOutcome::Copy(copy, _, _))
+                    if copy.kind == DmaCopyKind::BlockLinearToBlockLinear
+                        && copy.line_length_in == 16
+                        && copy.line_count == 4
+                        && copy.src_layout
+                            == DmaOperandLayout::BlockLinear {
+                                block_size: DmaBlockSize::decode(1 << 4),
+                                width: 32,
+                                height: 16,
+                                depth: 3,
+                                layer: 2,
+                                origin_x: 16,
+                                origin_y: 12,
+                            }
+                        && copy.dst_layout
+                            == DmaOperandLayout::BlockLinear {
+                                block_size: DmaBlockSize::decode(0),
+                                width: 20,
+                                height: 8,
+                                depth: 2,
+                                layer: 1,
+                                origin_x: 4,
+                                origin_y: 4,
+                            }
+            )
+        ));
+
+        // Reject src and dst layer >= depth, origin_x + line_length > width, origin_y + line_count > height.
+        for (bad_reg, bad_val, restore_val) in [
+            (dma_reg::SRC_LAYER, 3, 2),
+            (
+                dma_reg::SRC_ORIGIN,
+                pack_origin(17, 12),
+                pack_origin(16, 12),
+            ),
+            (
+                dma_reg::SRC_ORIGIN,
+                pack_origin(16, 13),
+                pack_origin(16, 12),
+            ),
+            (dma_reg::DST_LAYER, 2, 1),
+            (dma_reg::DST_ORIGIN, pack_origin(5, 4), pack_origin(4, 4)),
+            (dma_reg::DST_ORIGIN, pack_origin(4, 5), pack_origin(4, 4)),
+        ] {
+            assert!(dma.call_method(bad_reg, bad_val).is_ok());
+            assert!(matches!(
+                dma.call_method(dma_reg::LAUNCH_DMA, launch_bl),
+                Err(MaxwellFrontError::InvalidDmaConfig(_))
+            ));
+            assert!(dma.call_method(bad_reg, restore_val).is_ok());
+        }
+    }
+
+    #[test]
+    fn i2m_block_linear_distinct_line_geometry_and_bounds() {
+        let mut i2m = MaxwellI2mState::default();
+        for (reg, val) in [
+            (i2m_reg::DST_ADDR_HIGH, 0),
+            (i2m_reg::DST_ADDR_LOW, 0x0002_0000),
+            (i2m_reg::DST_BLOCK_SIZE, 0),
+            (i2m_reg::DST_WIDTH, 64),
+            (i2m_reg::DST_HEIGHT, 8),
+            (i2m_reg::DST_DEPTH, 1),
+            (i2m_reg::DST_LAYER, 0),
+            (i2m_reg::DST_X, 0),
+            (i2m_reg::DST_Y, 0),
+        ] {
+            assert_eq!(i2m.call_method(reg, val, 1024), Ok(None));
+        }
+
+        // Upload 4x2 (8 bytes) into 64x8x1.
+        assert_eq!(i2m.call_method(i2m_reg::LINE_LENGTH_IN, 4, 1024), Ok(None));
+        assert_eq!(i2m.call_method(i2m_reg::LINE_COUNT, 2, 1024), Ok(None));
+        assert_eq!(i2m.call_method(i2m_reg::LAUNCH_EXEC, 0, 1024), Ok(None));
+        assert_eq!(
+            i2m.call_method(i2m_reg::LOAD_INLINE_DATA, 0x1111_1111, 1024),
+            Ok(None)
+        );
+        let op_4x2 = i2m.call_method(i2m_reg::LOAD_INLINE_DATA, 0x2222_2222, 1024);
+
+        // Upload 8x1 (same 8 bytes) into 64x8x1.
+        assert_eq!(i2m.call_method(i2m_reg::LINE_LENGTH_IN, 8, 1024), Ok(None));
+        assert_eq!(i2m.call_method(i2m_reg::LINE_COUNT, 1, 1024), Ok(None));
+        assert_eq!(i2m.call_method(i2m_reg::LAUNCH_EXEC, 0, 1024), Ok(None));
+        assert_eq!(
+            i2m.call_method(i2m_reg::LOAD_INLINE_DATA, 0x1111_1111, 1024),
+            Ok(None)
+        );
+        let op_8x1 = i2m.call_method(i2m_reg::LOAD_INLINE_DATA, 0x2222_2222, 1024);
+
+        let (Ok(Some((op_a, _))), Ok(Some((op_b, _)))) = (op_4x2, op_8x1) else {
+            assert_eq!(i2m.active_progress(), Some((1, 0)));
+            return;
+        };
+        assert_ne!(op_a, op_b);
+        assert_eq!(
+            op_a.layout,
+            I2mLayout::BlockLinear {
+                block_size: DmaBlockSize::decode(0),
+                width: 64,
+                height: 8,
+                depth: 1,
+                layer: 0,
+                x: 0,
+                y: 0,
+                line_length: 4,
+                line_count: 2,
+            }
+        );
+        assert_eq!(
+            op_b.layout,
+            I2mLayout::BlockLinear {
+                block_size: DmaBlockSize::decode(0),
+                width: 64,
+                height: 8,
+                depth: 1,
+                layer: 0,
+                x: 0,
+                y: 0,
+                line_length: 8,
+                line_count: 1,
+            }
+        );
+
+        // Exact bounds succeed: x=56 + line_length=8 == 64, y=7 + line_count=1 == 8, layer=0 < 1.
+        assert_eq!(i2m.call_method(i2m_reg::DST_X, 56, 1024), Ok(None));
+        assert_eq!(i2m.call_method(i2m_reg::DST_Y, 7, 1024), Ok(None));
+        assert_eq!(i2m.call_method(i2m_reg::LAUNCH_EXEC, 0, 1024), Ok(None));
+        assert_eq!(
+            i2m.call_method(i2m_reg::LOAD_INLINE_DATA, 0, 1024),
+            Ok(None)
+        );
+        assert!(matches!(
+            i2m.call_method(i2m_reg::LOAD_INLINE_DATA, 0, 1024),
+            Ok(Some(_))
+        ));
+
+        // Out-of-bounds rejections: layer >= depth, x + line_length > width, y + line_count > height.
+        assert_eq!(i2m.call_method(i2m_reg::DST_LAYER, 1, 1024), Ok(None));
+        assert!(matches!(
+            i2m.call_method(i2m_reg::LAUNCH_EXEC, 0, 1024),
+            Err(MaxwellFrontError::InvalidDmaConfig(_))
+        ));
+        assert_eq!(i2m.call_method(i2m_reg::DST_LAYER, 0, 1024), Ok(None));
+
+        assert_eq!(i2m.call_method(i2m_reg::DST_X, 57, 1024), Ok(None));
+        assert!(matches!(
+            i2m.call_method(i2m_reg::LAUNCH_EXEC, 0, 1024),
+            Err(MaxwellFrontError::InvalidDmaConfig(_))
+        ));
+        assert_eq!(i2m.call_method(i2m_reg::DST_X, 56, 1024), Ok(None));
+
+        assert_eq!(i2m.call_method(i2m_reg::DST_Y, 8, 1024), Ok(None));
+        assert!(matches!(
+            i2m.call_method(i2m_reg::LAUNCH_EXEC, 0, 1024),
+            Err(MaxwellFrontError::InvalidDmaConfig(_))
+        ));
+        assert_eq!(i2m.active_progress(), None);
+    }
+
+    #[test]
+    fn i2m_fallible_allocation_rejects_huge_payload_without_panic() {
+        let mut i2m = MaxwellI2mState::default();
+        for (reg, val) in [
+            (i2m_reg::DST_ADDR_HIGH, 0),
+            (i2m_reg::DST_ADDR_LOW, 0x0001_0000),
+            (i2m_reg::LINE_LENGTH_IN, u32::MAX),
+            (i2m_reg::LINE_COUNT, u32::MAX),
+            (i2m_reg::DST_PITCH, u32::MAX),
+            (i2m_reg::DST_BLOCK_SIZE, 0),
+            (i2m_reg::DST_WIDTH, u32::MAX),
+            (i2m_reg::DST_HEIGHT, u32::MAX),
+            (i2m_reg::DST_DEPTH, 1),
+            (i2m_reg::DST_LAYER, 0),
+            (i2m_reg::DST_X, 0),
+            (i2m_reg::DST_Y, 0),
+        ] {
+            assert_eq!(i2m.call_method(reg, val, usize::MAX), Ok(None));
+        }
+
+        // Block-linear huge upload fails with typed error, no panic, active_progress == None.
+        assert!(
+            i2m.call_method(i2m_reg::LAUNCH_EXEC, 0, usize::MAX)
+                .is_err()
+        );
+        assert_eq!(i2m.active_progress(), None);
+
+        // Linear huge upload fails with typed error, no panic, active_progress == None.
+        assert!(
+            i2m.call_method(i2m_reg::LAUNCH_EXEC, 1, usize::MAX)
+                .is_err()
+        );
+        assert_eq!(i2m.active_progress(), None);
     }
 }

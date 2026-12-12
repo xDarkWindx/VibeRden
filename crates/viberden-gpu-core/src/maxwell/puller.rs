@@ -112,6 +112,7 @@ pub struct Puller {
     syncpoint_payload: u32,
     i2m: MaxwellI2mState,
     dma: MaxwellDmaState,
+    faulted: bool,
 }
 
 impl Puller {
@@ -131,7 +132,32 @@ impl Puller {
             syncpoint_payload: 0,
             i2m: MaxwellI2mState::default(),
             dma: MaxwellDmaState::default(),
+            faulted: false,
         })
+    }
+
+    /// Returns `true` if a prior error faulted this channel and [`Self::reset`] has not yet been
+    /// called.
+    #[must_use]
+    pub const fn is_faulted(&self) -> bool {
+        self.faulted
+    }
+
+    /// Clears channel protocol state (subchannel bindings, pending packet, I2M/DMA register
+    /// state, active `WorkSeq`/ordinal, and faulted flag) while preserving `limits` and
+    /// `counters`.
+    pub fn reset(&mut self) {
+        self.subchannels = [None; 8];
+        self.pending = None;
+        self.active_work_seq = None;
+        self.next_ordinal = 0;
+        self.semaphore_addr_high = 0;
+        self.semaphore_addr_low = 0;
+        self.semaphore_sequence = 0;
+        self.syncpoint_payload = 0;
+        self.i2m = MaxwellI2mState::default();
+        self.dma = MaxwellDmaState::default();
+        self.faulted = false;
     }
 
     /// Returns a snapshot of deterministic puller counters.
@@ -187,6 +213,9 @@ impl Puller {
 
     /// Validates a GPFIFO entry, verifies `words.len() == entry.word_count`, and decodes `words`
     /// into caller-owned `out`.
+    ///
+    /// On error, marks the channel faulted and increments `errors_rejected`. Subsequent calls fail
+    /// with [`MaxwellFrontError::ChannelFaulted`] until [`Self::reset`] is called.
     pub fn push_gpfifo_entry(
         &mut self,
         channel: ChannelHandle,
@@ -195,8 +224,19 @@ impl Puller {
         words: &[u32],
         out: &mut Vec<MaxwellOp>,
     ) -> Result<GpfifoEntry, MaxwellFrontError> {
-        let entry = self.validate_gpfifo_entry(raw_entry)?;
+        if self.faulted {
+            self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
+            return Err(MaxwellFrontError::ChannelFaulted);
+        }
+        let entry = match self.validate_gpfifo_entry(raw_entry) {
+            Ok(entry) => entry,
+            Err(err) => {
+                self.faulted = true;
+                return Err(err);
+            }
+        };
         if u64::try_from(words.len()) != Ok(entry.word_count.get()) {
+            self.faulted = true;
             self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
             return Err(MaxwellFrontError::InvalidDmaConfig(
                 "GPFIFO entry word_count mismatch",
@@ -207,9 +247,11 @@ impl Puller {
     }
 
     /// Consumes a slice of pushbuffer words for `(channel, work_seq)`, appending decoded
-    /// [`MaxwellOp`]s to caller-owned `out` (zero per-push heap allocation when `out` has capacity).
+    /// [`MaxwellOp`]s to caller-owned `out`.
     ///
-    /// On error, truncates `out` back to its starting length and increments `errors_rejected`.
+    /// On error, marks the channel faulted, truncates `out` back to its starting length, and
+    /// increments `errors_rejected`. Subsequent calls fail with [`MaxwellFrontError::ChannelFaulted`]
+    /// until [`Self::reset`] is called.
     pub fn push_words(
         &mut self,
         channel: ChannelHandle,
@@ -217,9 +259,14 @@ impl Puller {
         words: &[u32],
         out: &mut Vec<MaxwellOp>,
     ) -> Result<(), MaxwellFrontError> {
+        if self.faulted {
+            self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
+            return Err(MaxwellFrontError::ChannelFaulted);
+        }
         // Validate work_seq monotonicity before mutating any state.
         if let Some(previous) = self.active_work_seq {
             if work_seq < previous {
+                self.faulted = true;
                 self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
                 return Err(MaxwellFrontError::NonMonotonicWorkSeq {
                     actual: work_seq,
@@ -239,6 +286,7 @@ impl Puller {
         for &word in words {
             if let Err(err) = self.process_word(channel, work_seq, word, start_len, out) {
                 out.truncate(start_len);
+                self.faulted = true;
                 self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
                 return Err(err);
             }
@@ -248,14 +296,23 @@ impl Puller {
 
     /// Asserts that no multi-word method packet or inline I2M upload was left truncated at the
     /// end of a submission.
+    ///
+    /// On error, marks the channel faulted and increments `errors_rejected`. Subsequent calls fail
+    /// with [`MaxwellFrontError::ChannelFaulted`] until [`Self::reset`] is called.
     pub fn finish_submit(&mut self) -> Result<(), MaxwellFrontError> {
+        if self.faulted {
+            self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
+            return Err(MaxwellFrontError::ChannelFaulted);
+        }
         if let Some(pending) = self.pending {
+            self.faulted = true;
             self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
             return Err(MaxwellFrontError::TruncatedCommand {
                 remaining_words: pending.remaining_words,
             });
         }
         if let Some((written_bytes, expected_bytes)) = self.i2m.active_progress() {
+            self.faulted = true;
             self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
             return Err(MaxwellFrontError::TruncatedI2mUpload {
                 written_bytes,
@@ -754,16 +811,20 @@ mod tests {
         EngineMethodDispatch, Puller, SemaphoreAcquireOp, SemaphoreAction, SyncpointAction,
     };
     use crate::maxwell::{
-        DmaClearOp, DmaCopyKind, DmaCopyOp, DmaQueryReport, I2mLayout, I2mUploadOp,
-        MaxwellFrontError, MaxwellOp, MaxwellOpKind, PullerCounters, PullerLimits, TextureHandle,
-        TicDescriptor, TscDescriptor,
+        DmaClearOp, DmaCopyKind, DmaCopyOp, DmaOperandLayout, DmaQueryReport, DmaRemapPayload,
+        I2mLayout, I2mUploadOp, MaxwellFrontError, MaxwellOp, MaxwellOpKind, PullerLimits,
+        TextureHandle, TicDescriptor, TscDescriptor,
     };
     use crate::pipeline::GpuVAddrRange;
 
     fn assert_send_sync<T: Send + Sync + 'static>() {}
 
-    fn test_channel(index: u32) -> Option<ChannelHandle> {
-        ChannelHandle::from_raw_parts(index, 1)
+    fn new_test_puller(limits: PullerLimits) -> Puller {
+        Puller::new(limits).expect("valid test puller limits")
+    }
+
+    fn test_channel(index: u32) -> ChannelHandle {
+        ChannelHandle::from_raw_parts(index, 1).expect("valid test channel handle")
     }
 
     fn hdr(mode: SubmissionMode, subchannel: u8, method: u16, arg_or_count: u16) -> u32 {
@@ -948,110 +1009,98 @@ mod tests {
     #[test]
     fn fragmentation_invariance_burst_chunks_and_mid_i2m_split() {
         let (stream, mid_split) = build_mixed_stream();
-        let Some(ch) = test_channel(1) else {
-            return;
-        };
+        let ch = test_channel(1);
         let seq = WorkSeq::new(10);
 
         // Reference burst via push_gpfifo_entry.
-        let mut p_burst = Puller::new(PullerLimits::default()).ok();
-        assert!(p_burst.is_some());
+        let mut puller = new_test_puller(PullerLimits::default());
         let mut ops_burst = Vec::new();
-        let mut counters_burst = PullerCounters::default();
-        if let Some(ref mut puller) = p_burst {
-            let entry_raw = GpfifoEntry {
-                addr: GpuVAddr::new(0x0000_0001_0000_1000),
-                allow_flush: true,
-                is_push_buffer: false,
-                word_count: WordCount::new(u64::try_from(stream.len()).unwrap_or(0)),
-                sync: true,
-            }
-            .encode()
-            .unwrap_or(0);
-            assert!(
-                puller
-                    .push_gpfifo_entry(ch, seq, entry_raw, &stream, &mut ops_burst)
-                    .is_ok()
-            );
-            assert_eq!(puller.finish_submit(), Ok(()));
-            counters_burst = puller.counters();
-            assert_eq!(counters_burst.gpfifo_entries_processed, 1);
-            assert_eq!(counters_burst.subchannel_binds, 5);
-            assert_eq!(counters_burst.i2m_uploads, 2);
-            assert_eq!(counters_burst.dma_copies, 1);
-            assert_eq!(counters_burst.dma_clears, 1);
-            assert_eq!(counters_burst.dma_queries, 1);
-            assert_eq!(counters_burst.syncpoint_increments, 1);
-            assert_eq!(counters_burst.syncpoint_acquires, 1);
-            assert_eq!(counters_burst.wfi_ops, 1);
-            assert_eq!(counters_burst.errors_rejected, 0);
-            // Verify legacy semaphore acquire/release and is_last_call transitions explicitly.
-            assert!(ops_burst.iter().any(|op| matches!(
-                op.kind,
-                MaxwellOpKind::Semaphore(SemaphoreAction::Acquire { payload: 77, .. })
-            )));
-            assert!(ops_burst.iter().any(|op| matches!(
-                op.kind,
-                MaxwellOpKind::Semaphore(SemaphoreAction::Release {
-                    payload: 88,
-                    byte_len,
-                    ..
-                }) if byte_len == ByteLen::new(4)
-            )));
-            assert!(ops_burst.iter().any(|op| matches!(
-                op.kind,
-                MaxwellOpKind::EngineMethod(EngineMethodDispatch {
-                    method: 0x0040,
-                    argument: 0xAA,
-                    is_last_call: false,
-                    ..
-                })
-            )));
-            assert!(ops_burst.iter().any(|op| matches!(
-                op.kind,
-                MaxwellOpKind::EngineMethod(EngineMethodDispatch {
-                    method: 0x0041,
-                    argument: 0xBB,
-                    is_last_call: true,
-                    ..
-                })
-            )));
+        let entry_raw = GpfifoEntry {
+            addr: GpuVAddr::new(0x0000_0001_0000_1000),
+            allow_flush: true,
+            is_push_buffer: false,
+            word_count: WordCount::new(u64::try_from(stream.len()).unwrap_or(0)),
+            sync: true,
         }
+        .encode()
+        .unwrap_or(0);
+        assert!(
+            puller
+                .push_gpfifo_entry(ch, seq, entry_raw, &stream, &mut ops_burst)
+                .is_ok()
+        );
+        assert_eq!(puller.finish_submit(), Ok(()));
+        let counters_burst = puller.counters();
+        assert_eq!(counters_burst.gpfifo_entries_processed, 1);
+        assert_eq!(counters_burst.subchannel_binds, 5);
+        assert_eq!(counters_burst.i2m_uploads, 2);
+        assert_eq!(counters_burst.dma_copies, 1);
+        assert_eq!(counters_burst.dma_clears, 1);
+        assert_eq!(counters_burst.dma_queries, 1);
+        assert_eq!(counters_burst.syncpoint_increments, 1);
+        assert_eq!(counters_burst.syncpoint_acquires, 1);
+        assert_eq!(counters_burst.wfi_ops, 1);
+        assert_eq!(counters_burst.errors_rejected, 0);
+        // Verify legacy semaphore acquire/release and is_last_call transitions explicitly.
+        assert!(ops_burst.iter().any(|op| matches!(
+            op.kind,
+            MaxwellOpKind::Semaphore(SemaphoreAction::Acquire { payload: 77, .. })
+        )));
+        assert!(ops_burst.iter().any(|op| matches!(
+            op.kind,
+            MaxwellOpKind::Semaphore(SemaphoreAction::Release {
+                payload: 88,
+                byte_len,
+                ..
+            }) if byte_len == ByteLen::new(4)
+        )));
+        assert!(ops_burst.iter().any(|op| matches!(
+            op.kind,
+            MaxwellOpKind::EngineMethod(EngineMethodDispatch {
+                method: 0x0040,
+                argument: 0xAA,
+                is_last_call: false,
+                ..
+            })
+        )));
+        assert!(ops_burst.iter().any(|op| matches!(
+            op.kind,
+            MaxwellOpKind::EngineMethod(EngineMethodDispatch {
+                method: 0x0041,
+                argument: 0xBB,
+                is_last_call: true,
+                ..
+            })
+        )));
 
         // Chunked deliveries (1, 2, 3, 5, 7 words) must match burst bit-for-bit.
         for chunk_size in [1_usize, 2, 3, 5, 7] {
-            if let Ok(mut puller) = Puller::new(PullerLimits::default()) {
-                let mut ops = Vec::new();
-                for chunk in stream.chunks(chunk_size) {
-                    assert_eq!(puller.push_words(ch, seq, chunk, &mut ops), Ok(()));
-                }
-                assert_eq!(puller.finish_submit(), Ok(()));
-                assert_eq!(ops, ops_burst);
-                let mut c = puller.counters();
-                c.gpfifo_entries_processed = 1;
-                assert_eq!(c, counters_burst);
+            let mut puller = new_test_puller(PullerLimits::default());
+            let mut ops = Vec::new();
+            for chunk in stream.chunks(chunk_size) {
+                assert_eq!(puller.push_words(ch, seq, chunk, &mut ops), Ok(()));
             }
+            assert_eq!(puller.finish_submit(), Ok(()));
+            assert_eq!(ops, ops_burst);
+            let mut c = puller.counters();
+            c.gpfifo_entries_processed = 1;
+            assert_eq!(c, counters_burst);
         }
 
         // Explicit split right in the middle of I2M::LOAD_INLINE_DATA.
-        if let Ok(mut puller) = Puller::new(PullerLimits::default()) {
-            let mut ops = Vec::new();
-            let (left, right) = stream.split_at(mid_split);
-            assert_eq!(puller.push_words(ch, seq, left, &mut ops), Ok(()));
-            assert_eq!(puller.push_words(ch, seq, right, &mut ops), Ok(()));
-            assert_eq!(puller.finish_submit(), Ok(()));
-            assert_eq!(ops, ops_burst);
-        }
+        let mut puller = new_test_puller(PullerLimits::default());
+        let mut ops = Vec::new();
+        let (left, right) = stream.split_at(mid_split);
+        assert_eq!(puller.push_words(ch, seq, left, &mut ops), Ok(()));
+        assert_eq!(puller.push_words(ch, seq, right, &mut ops), Ok(()));
+        assert_eq!(puller.finish_submit(), Ok(()));
+        assert_eq!(ops, ops_burst);
     }
 
     #[test]
     fn write_pos_monotonicity_ordinal_reset_and_overflow() {
-        let Ok(mut puller) = Puller::new(PullerLimits::default()) else {
-            return;
-        };
-        let Some(ch) = test_channel(2) else {
-            return;
-        };
+        let mut puller = new_test_puller(PullerLimits::default());
+        let ch = test_channel(2);
         let mut ops = Vec::new();
         let wfi = [hdr(
             SubmissionMode::Inline,
@@ -1085,7 +1134,7 @@ mod tests {
             ]
         );
 
-        // Regressive WorkSeq fails closed without mutating out.
+        // Regressive WorkSeq fails closed without mutating out and faults the channel.
         assert_eq!(
             puller.push_words(ch, WorkSeq::new(5), &wfi, &mut ops),
             Err(MaxwellFrontError::NonMonotonicWorkSeq {
@@ -1094,24 +1143,28 @@ mod tests {
             })
         );
         assert_eq!(ops.len(), 3);
+        assert!(puller.is_faulted());
 
-        // OrdinalOverflow truncates out back to start_len.
-        puller.set_next_ordinal_for_test(u32::MAX);
+        // OrdinalOverflow truncates out back to start_len on a fresh/reset puller.
+        let mut puller_ovf = new_test_puller(PullerLimits::default());
         assert_eq!(
-            puller.push_words(ch, WorkSeq::new(6), &wfi, &mut ops),
+            puller_ovf.push_words(ch, WorkSeq::new(6), &wfi, &mut ops),
+            Ok(())
+        );
+        let len_before = ops.len();
+        puller_ovf.set_next_ordinal_for_test(u32::MAX);
+        assert_eq!(
+            puller_ovf.push_words(ch, WorkSeq::new(6), &wfi, &mut ops),
             Err(MaxwellFrontError::OrdinalOverflow(WorkSeq::new(6)))
         );
-        assert_eq!(ops.len(), 3);
+        assert_eq!(ops.len(), len_before);
+        assert!(puller_ovf.is_faulted());
     }
 
     #[test]
     fn semaphore_trigger_write_long_4b_vs_16b_and_acquires() {
-        let Ok(mut puller) = Puller::new(PullerLimits::default()) else {
-            return;
-        };
-        let Some(ch) = test_channel(3) else {
-            return;
-        };
+        let mut puller = new_test_puller(PullerLimits::default());
+        let ch = test_channel(3);
         let seq = WorkSeq::new(1);
         let mut ops = Vec::new();
         let mut words = Vec::new();
@@ -1197,57 +1250,52 @@ mod tests {
 
     #[test]
     fn semaphore_trigger_invalid_op_and_address_wrap_rejected() {
-        let Some(ch) = test_channel(3) else {
-            return;
-        };
+        let ch = test_channel(3);
         let seq = WorkSeq::new(1);
         let mut ops = Vec::new();
 
         // Reserved trigger op fails closed.
-        if let Ok(mut puller) = Puller::new(PullerLimits::default()) {
-            let mut bad_op = Vec::new();
-            push_inc(&mut bad_op, 0, puller_method::SEMAPHORE_TRIGGER, &[0x3]);
-            assert!(matches!(
-                puller.push_words(ch, seq, &bad_op, &mut ops),
-                Err(MaxwellFrontError::Spec(
-                    MaxwellSpecError::InvalidEnumField {
-                        field: "semaphore_trigger_op",
-                        raw: 3,
-                    }
-                ))
-            ));
-        }
+        let mut puller = new_test_puller(PullerLimits::default());
+        let mut bad_op = Vec::new();
+        push_inc(&mut bad_op, 0, puller_method::SEMAPHORE_TRIGGER, &[0x3]);
+        assert!(matches!(
+            puller.push_words(ch, seq, &bad_op, &mut ops),
+            Err(MaxwellFrontError::Spec(
+                MaxwellSpecError::InvalidEnumField {
+                    field: "semaphore_trigger_op",
+                    raw: 3,
+                }
+            ))
+        ));
 
         // Wrap at u64::MAX - 8 (high > 0xFF) and 40-bit ceiling (0xFF_FFFF_FFF8 + 16) fail closed.
-        if let Ok(mut puller) = Puller::new(PullerLimits::default()) {
-            let mut wrap_u64 = Vec::new();
-            push_inc(
-                &mut wrap_u64,
-                0,
-                puller_method::SEMAPHORE_ADDRESS_HIGH,
-                &[u32::MAX, 0xFFFF_FFF8],
-            );
-            push_inc(&mut wrap_u64, 0, puller_method::SEMAPHORE_TRIGGER, &[0x2]);
-            assert!(matches!(
-                puller.push_words(ch, seq, &wrap_u64, &mut ops),
-                Err(MaxwellFrontError::InvalidAddressRange { .. })
-            ));
-        }
+        let mut puller = new_test_puller(PullerLimits::default());
+        let mut wrap_u64 = Vec::new();
+        push_inc(
+            &mut wrap_u64,
+            0,
+            puller_method::SEMAPHORE_ADDRESS_HIGH,
+            &[u32::MAX, 0xFFFF_FFF8],
+        );
+        push_inc(&mut wrap_u64, 0, puller_method::SEMAPHORE_TRIGGER, &[0x2]);
+        assert!(matches!(
+            puller.push_words(ch, seq, &wrap_u64, &mut ops),
+            Err(MaxwellFrontError::InvalidAddressRange { .. })
+        ));
 
-        if let Ok(mut puller) = Puller::new(PullerLimits::default()) {
-            let mut wrap_40 = Vec::new();
-            push_inc(
-                &mut wrap_40,
-                0,
-                puller_method::SEMAPHORE_ADDRESS_HIGH,
-                &[0xFF, 0xFFFF_FFF8],
-            );
-            push_inc(&mut wrap_40, 0, puller_method::SEMAPHORE_TRIGGER, &[0x2]);
-            assert!(matches!(
-                puller.push_words(ch, seq, &wrap_40, &mut ops),
-                Err(MaxwellFrontError::InvalidAddressRange { .. })
-            ));
-        }
+        let mut puller = new_test_puller(PullerLimits::default());
+        let mut wrap_40 = Vec::new();
+        push_inc(
+            &mut wrap_40,
+            0,
+            puller_method::SEMAPHORE_ADDRESS_HIGH,
+            &[0xFF, 0xFFFF_FFF8],
+        );
+        push_inc(&mut wrap_40, 0, puller_method::SEMAPHORE_TRIGGER, &[0x2]);
+        assert!(matches!(
+            puller.push_words(ch, seq, &wrap_40, &mut ops),
+            Err(MaxwellFrontError::InvalidAddressRange { .. })
+        ));
     }
 
     #[test]
@@ -1290,9 +1338,7 @@ mod tests {
             max_i2m_upload_bytes: 16,
             max_ops_per_push: 2,
         };
-        let Ok(mut puller) = Puller::new(limits) else {
-            return;
-        };
+        let mut puller = new_test_puller(limits);
         assert_eq!(puller.limits(), limits);
         assert_eq!(puller.subchannel_class(0), Ok(None));
         assert_eq!(
@@ -1300,9 +1346,7 @@ mod tests {
             Err(MaxwellFrontError::SubchannelOutOfRange(8))
         );
 
-        let Some(ch) = test_channel(4) else {
-            return;
-        };
+        let ch = test_channel(4);
         let seq = WorkSeq::new(1);
         let mut ops = Vec::new();
 
@@ -1319,6 +1363,7 @@ mod tests {
                 method: 0x0040,
             })
         );
+        puller.reset();
         assert_eq!(
             puller.push_words(
                 ch,
@@ -1330,6 +1375,7 @@ mod tests {
                 puller_method::ILLEGAL
             ))
         );
+        puller.reset();
         assert_eq!(
             puller.push_words(ch, seq, &[6_u32 << 29], &mut ops),
             Err(MaxwellFrontError::Spec(
@@ -1337,22 +1383,21 @@ mod tests {
             ))
         );
         let bad_set_obj = (1_u32 << 21) | (MaxwellEngineClass::Maxwell3d as u32);
-        if let Ok(mut p_bad) = Puller::new(limits) {
-            assert_eq!(
-                p_bad.push_words(
-                    ch,
-                    seq,
-                    &[
-                        hdr(SubmissionMode::Increasing, 0, puller_method::SET_OBJECT, 1),
-                        bad_set_obj
-                    ],
-                    &mut ops
-                ),
-                Err(MaxwellFrontError::Spec(
-                    MaxwellSpecError::UnknownEngineClass(bad_set_obj)
-                ))
-            );
-        }
+        let mut p_bad = new_test_puller(limits);
+        assert_eq!(
+            p_bad.push_words(
+                ch,
+                seq,
+                &[
+                    hdr(SubmissionMode::Increasing, 0, puller_method::SET_OBJECT, 1),
+                    bad_set_obj
+                ],
+                &mut ops
+            ),
+            Err(MaxwellFrontError::Spec(
+                MaxwellSpecError::UnknownEngineClass(bad_set_obj)
+            ))
+        );
     }
 
     #[test]
@@ -1362,12 +1407,8 @@ mod tests {
             max_i2m_upload_bytes: 16,
             max_ops_per_push: 2,
         };
-        let Ok(mut puller) = Puller::new(limits) else {
-            return;
-        };
-        let Some(ch) = test_channel(4) else {
-            return;
-        };
+        let mut puller = new_test_puller(limits);
+        let ch = test_channel(4);
         let seq = WorkSeq::new(1);
         let mut ops = Vec::new();
 
@@ -1400,6 +1441,7 @@ mod tests {
                 limit: 4,
             })
         );
+        puller.reset();
         let three_wfi = [
             hdr(SubmissionMode::Inline, 0, puller_method::WAIT_FOR_IDLE, 0),
             hdr(SubmissionMode::Inline, 0, puller_method::WAIT_FOR_IDLE, 0),
@@ -1418,12 +1460,8 @@ mod tests {
 
     #[test]
     fn gpfifo_validation_and_truncated_command_rejected() {
-        let Ok(mut puller) = Puller::new(PullerLimits::default()) else {
-            return;
-        };
-        let Some(ch) = test_channel(4) else {
-            return;
-        };
+        let mut puller = new_test_puller(PullerLimits::default());
+        let ch = test_channel(4);
         let seq = WorkSeq::new(1);
         let mut ops = Vec::new();
 
@@ -1475,8 +1513,10 @@ mod tests {
             puller.push_gpfifo_entry(ch, seq, ok_entry, &[0], &mut ops),
             Err(MaxwellFrontError::InvalidDmaConfig(_))
         ));
+        assert!(puller.is_faulted());
+        puller.reset();
 
-        // Truncated command and truncated I2M upload fail closed on finish_submit().
+        // Truncated command fails closed on finish_submit() and faults the channel.
         assert_eq!(
             puller.push_words(
                 ch,
@@ -1490,16 +1530,13 @@ mod tests {
             puller.finish_submit(),
             Err(MaxwellFrontError::TruncatedCommand { remaining_words: 1 })
         );
+        assert!(puller.is_faulted());
     }
 
     #[test]
     fn truncated_i2m_method_overflow_send_sync_and_error_display() {
-        let Ok(mut puller) = Puller::new(PullerLimits::default()) else {
-            return;
-        };
-        let Some(ch) = test_channel(5) else {
-            return;
-        };
+        let mut puller = new_test_puller(PullerLimits::default());
+        let ch = test_channel(5);
         let seq = WorkSeq::new(1);
         let mut ops = Vec::new();
         let mut words = Vec::new();
@@ -1532,56 +1569,220 @@ mod tests {
                 expected_bytes: 8,
             })
         );
+        assert!(puller.is_faulted());
 
         // Increasing and IncreasingOnce overflow past 0x1FFF fail closed.
-        let mut p2 = Puller::new(PullerLimits::default()).ok();
-        if let Some(ref mut p) = p2 {
-            assert_eq!(
-                p.push_words(
-                    ch,
-                    seq,
-                    &[
-                        hdr(SubmissionMode::Increasing, 0, puller_method::SET_OBJECT, 1),
-                        MaxwellEngineClass::Maxwell3d as u32,
-                    ],
-                    &mut ops
-                ),
-                Ok(())
-            );
-            assert!(matches!(
-                p.push_words(
-                    ch,
-                    seq,
-                    &[hdr(SubmissionMode::Increasing, 0, 0x1FFF, 2), 0, 0],
-                    &mut ops
-                ),
-                Err(MaxwellFrontError::InvalidDmaConfig(_))
-            ));
+        let mut p2 = new_test_puller(PullerLimits::default());
+        assert_eq!(
+            p2.push_words(
+                ch,
+                seq,
+                &[
+                    hdr(SubmissionMode::Increasing, 0, puller_method::SET_OBJECT, 1),
+                    MaxwellEngineClass::Maxwell3d as u32,
+                ],
+                &mut ops
+            ),
+            Ok(())
+        );
+        assert!(matches!(
+            p2.push_words(
+                ch,
+                seq,
+                &[hdr(SubmissionMode::Increasing, 0, 0x1FFF, 2), 0, 0],
+                &mut ops
+            ),
+            Err(MaxwellFrontError::InvalidDmaConfig(_))
+        ));
+
+        let mut p3 = new_test_puller(PullerLimits::default());
+        assert_eq!(
+            p3.push_words(
+                ch,
+                seq,
+                &[
+                    hdr(SubmissionMode::Increasing, 0, puller_method::SET_OBJECT, 1),
+                    MaxwellEngineClass::Maxwell3d as u32,
+                ],
+                &mut ops
+            ),
+            Ok(())
+        );
+        assert!(matches!(
+            p3.push_words(
+                ch,
+                seq,
+                &[hdr(SubmissionMode::IncreasingOnce, 0, 0x1FFF, 2), 0, 0],
+                &mut ops
+            ),
+            Err(MaxwellFrontError::InvalidDmaConfig(_))
+        ));
+    }
+
+    #[test]
+    fn puller_faulted_state_rejects_until_reset_and_recovers() {
+        let limits = PullerLimits {
+            max_method_words: 16,
+            max_i2m_upload_bytes: 1024,
+            max_ops_per_push: 64,
+        };
+        let mut puller = new_test_puller(limits);
+        let ch = test_channel(6);
+        let mut ops = Vec::new();
+        let wfi = [hdr(
+            SubmissionMode::Inline,
+            0,
+            puller_method::WAIT_FOR_IDLE,
+            0,
+        )];
+        assert!(!puller.is_faulted());
+
+        // Bind subchannel 0 and set WorkSeq(10) + register state before faulting.
+        let mut setup = Vec::new();
+        push_inc(
+            &mut setup,
+            0,
+            puller_method::SET_OBJECT,
+            &[MaxwellEngineClass::Maxwell3d as u32],
+        );
+        push_inc(
+            &mut setup,
+            0,
+            puller_method::SEMAPHORE_ADDRESS_HIGH,
+            &[0, 0x5000, 0x77],
+        );
+        push_inc(&mut setup, 0, puller_method::SYNCPOINT_PAYLOAD, &[0x55]);
+        assert_eq!(
+            puller.push_words(ch, WorkSeq::new(10), &setup, &mut ops),
+            Ok(())
+        );
+        assert_eq!(
+            puller.subchannel_class(0),
+            Ok(Some(MaxwellEngineClass::Maxwell3d))
+        );
+
+        // Fault via push_words (illegal puller method).
+        let bad = [hdr(SubmissionMode::Inline, 0, puller_method::ILLEGAL, 0)];
+        assert_eq!(
+            puller.push_words(ch, WorkSeq::new(10), &bad, &mut ops),
+            Err(MaxwellFrontError::IllegalPullerMethod(
+                puller_method::ILLEGAL
+            ))
+        );
+        assert!(puller.is_faulted());
+        assert_eq!(puller.counters().errors_rejected, 1);
+
+        // Subsequent push_words, push_gpfifo_entry, and finish_submit return ChannelFaulted.
+        let entry_raw = GpfifoEntry {
+            addr: GpuVAddr::new(0x1000),
+            allow_flush: false,
+            is_push_buffer: false,
+            word_count: WordCount::new(1),
+            sync: false,
         }
-        let mut p3 = Puller::new(PullerLimits::default()).ok();
-        if let Some(ref mut p) = p3 {
-            assert_eq!(
-                p.push_words(
-                    ch,
-                    seq,
-                    &[
-                        hdr(SubmissionMode::Increasing, 0, puller_method::SET_OBJECT, 1),
-                        MaxwellEngineClass::Maxwell3d as u32,
-                    ],
-                    &mut ops
-                ),
-                Ok(())
-            );
-            assert!(matches!(
-                p.push_words(
-                    ch,
-                    seq,
-                    &[hdr(SubmissionMode::IncreasingOnce, 0, 0x1FFF, 2), 0, 0],
-                    &mut ops
-                ),
-                Err(MaxwellFrontError::InvalidDmaConfig(_))
-            ));
-        }
+        .encode()
+        .unwrap_or(0);
+        assert_eq!(
+            puller.push_words(ch, WorkSeq::new(10), &wfi, &mut ops),
+            Err(MaxwellFrontError::ChannelFaulted)
+        );
+        assert_eq!(
+            puller.push_gpfifo_entry(ch, WorkSeq::new(10), entry_raw, &wfi, &mut ops),
+            Err(MaxwellFrontError::ChannelFaulted)
+        );
+        assert_eq!(
+            puller.finish_submit(),
+            Err(MaxwellFrontError::ChannelFaulted)
+        );
+        assert_eq!(puller.counters().errors_rejected, 4);
+
+        // reset() clears protocol/fault state while preserving limits and counters.
+        puller.reset();
+        assert!(!puller.is_faulted());
+        assert_eq!(puller.limits(), limits);
+        assert_eq!(puller.counters().errors_rejected, 4);
+        assert_eq!(puller.subchannel_class(0), Ok(None));
+
+        // Faulting via push_gpfifo_entry invalid address also faults the channel.
+        assert_eq!(
+            puller.push_gpfifo_entry(ch, WorkSeq::new(0), 0x1002, &wfi, &mut ops),
+            Err(MaxwellFrontError::MisalignedGpfifoAddress(GpuVAddr::new(
+                0x1002
+            )))
+        );
+        assert!(puller.is_faulted());
+        assert_eq!(
+            puller.push_words(ch, WorkSeq::new(0), &wfi, &mut ops),
+            Err(MaxwellFrontError::ChannelFaulted)
+        );
+        assert_eq!(puller.counters().errors_rejected, 6);
+
+        // After reset(), channel operates normally from WorkSeq(0), ordinal 0.
+        puller.reset();
+        assert!(!puller.is_faulted());
+        ops.clear();
+        assert_eq!(
+            puller.push_words(ch, WorkSeq::new(0), &wfi, &mut ops),
+            Ok(())
+        );
+        assert_eq!(puller.finish_submit(), Ok(()));
+        assert_eq!(
+            ops.first().map(|o| o.pos),
+            Some(WritePos::new(WorkSeq::new(0), 0))
+        );
+    }
+
+    #[test]
+    fn puller_emits_distinct_dma_pitch2d_ops_by_value() {
+        let mut puller = new_test_puller(PullerLimits::default());
+        let ch = test_channel(7);
+        let seq = WorkSeq::new(1);
+        let mut stream = Vec::new();
+        push_inc(
+            &mut stream,
+            2,
+            puller_method::SET_OBJECT,
+            &[MaxwellEngineClass::MaxwellDma as u32],
+        );
+        // Copy A: 2 lines, (line_length=4, pitch_in=12, pitch_out=12) => 16 B footprint.
+        push_inc(
+            &mut stream,
+            2,
+            dma_reg::OFFSET_IN_HIGH,
+            &[0, 0x1_0000, 0, 0x2_0000, 12, 12, 4, 2],
+        );
+        let launch_pitch_2d = 1 | (1 << 7) | (1 << 8) | (1 << 9);
+        push_inc(&mut stream, 2, dma_reg::LAUNCH_DMA, &[launch_pitch_2d]);
+
+        // Copy B: 2 lines, (line_length=8, pitch_in=8, pitch_out=8) => same 16 B footprint.
+        push_inc(&mut stream, 2, dma_reg::PITCH_IN, &[8, 8, 8, 2]);
+        push_inc(&mut stream, 2, dma_reg::LAUNCH_DMA, &[launch_pitch_2d]);
+
+        let mut ops = Vec::new();
+        assert_eq!(puller.push_words(ch, seq, &stream, &mut ops), Ok(()));
+        assert_eq!(puller.finish_submit(), Ok(()));
+        assert_eq!(ops.len(), 3);
+        let (Some(op_a), Some(op_b)) = (ops.get(1), ops.get(2)) else {
+            assert_eq!(ops.len(), 3);
+            return;
+        };
+        assert_ne!(op_a.kind, op_b.kind);
+        assert!(matches!(
+            &op_a.kind,
+            MaxwellOpKind::DmaCopy(copy)
+                if copy.line_length_in == 4
+                    && copy.line_count == 2
+                    && copy.src_layout == DmaOperandLayout::Pitch2D { pitch: 12 }
+                    && copy.dst_layout == DmaOperandLayout::Pitch2D { pitch: 12 }
+        ));
+        assert!(matches!(
+            &op_b.kind,
+            MaxwellOpKind::DmaCopy(copy)
+                if copy.line_length_in == 8
+                    && copy.line_count == 2
+                    && copy.src_layout == DmaOperandLayout::Pitch2D { pitch: 8 }
+                    && copy.dst_layout == DmaOperandLayout::Pitch2D { pitch: 8 }
+        ));
     }
 
     #[test]
@@ -1595,6 +1796,8 @@ mod tests {
         assert_send_sync::<I2mLayout>();
         assert_send_sync::<I2mUploadOp>();
         assert_send_sync::<DmaCopyKind>();
+        assert_send_sync::<DmaOperandLayout>();
+        assert_send_sync::<DmaRemapPayload>();
         assert_send_sync::<DmaCopyOp>();
         assert_send_sync::<DmaClearOp>();
         assert_send_sync::<DmaQueryReport>();
@@ -1640,6 +1843,7 @@ mod tests {
                 limit: 2,
             },
             MaxwellFrontError::InvalidDmaConfig("cfg"),
+            MaxwellFrontError::ChannelFaulted,
         ];
         for err in errors {
             assert_ne!(err.to_string(), "");

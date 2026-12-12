@@ -16,8 +16,8 @@ pub mod dma;
 pub mod puller;
 
 pub use dma::{
-    DmaClearOp, DmaCopyKind, DmaCopyOp, DmaQueryReport, I2mLayout, I2mUploadOp, MaxwellDmaState,
-    MaxwellI2mState, block_linear_footprint_bytes,
+    DmaClearOp, DmaCopyKind, DmaCopyOp, DmaOperandLayout, DmaQueryReport, DmaRemapPayload,
+    I2mLayout, I2mUploadOp, MaxwellDmaState, MaxwellI2mState, block_linear_footprint_bytes,
 };
 pub use puller::{
     EngineMethodDispatch, Puller, SemaphoreAcquireOp, SemaphoreAction, SyncpointAction,
@@ -94,6 +94,8 @@ pub enum MaxwellFrontError {
     },
     /// Invalid or unsupported I2M / DMA register configuration.
     InvalidDmaConfig(&'static str),
+    /// Channel previously faulted on a malformed command and must be reset before further use.
+    ChannelFaulted,
 }
 
 impl From<MaxwellSpecError> for MaxwellFrontError {
@@ -161,6 +163,9 @@ impl fmt::Display for MaxwellFrontError {
                 limit,
             } => write!(f, "puller limit {field} exceeded: {actual} > {limit}"),
             Self::InvalidDmaConfig(msg) => write!(f, "invalid DMA/I2M configuration: {msg}"),
+            Self::ChannelFaulted => {
+                write!(f, "Maxwell channel is faulted and must be reset")
+            }
         }
     }
 }

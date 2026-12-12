@@ -2610,6 +2610,34 @@ mod tests {
         assert_eq!(over_limit.result, ResultCode::KERNEL_OUT_OF_MEMORY);
         assert_eq!(over_limit.effect, SvcEffect::None);
 
+        // Exact boundary size == effective_limit succeeds with HeapGrowthRequired on a 2 MiB-aligned pool.
+        let (mut k2, t2) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb6);
+        let effective_limit = k2
+            .page_table()
+            .heap_region()
+            .size
+            .min(k2.page_table().application_memory_limit());
+        assert!(
+            effective_limit
+                .get()
+                .is_multiple_of(super::HOS_REGION_ALIGNMENT)
+        );
+        let exact = k2.dispatch_svc(
+            t2,
+            SvcRequest::SetHeapSize {
+                size: effective_limit,
+            },
+            None,
+        );
+        assert_eq!(exact.result, ResultCode::SUCCESS);
+        assert_eq!(
+            exact.effect,
+            SvcEffect::HeapGrowthRequired {
+                target_size: effective_limit,
+                delta_bytes: effective_limit,
+            }
+        );
+
         // Aligned valid growth returns HeapGrowthRequired.
         let valid = k.dispatch_svc(
             t,

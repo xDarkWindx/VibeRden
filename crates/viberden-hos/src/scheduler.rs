@@ -1261,4 +1261,40 @@ mod tests {
             Err(ResultCode::KERNEL_INVALID_COMBINATION)
         );
     }
+
+    #[test]
+    fn equal_priority_preserves_fifo_condvar_waiter_and_does_not_preempt() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+
+        // Fill all 4 cores with prio-20 threads, then start a 5th prio-20 thread:
+        // equal priority must NOT preempt running threads.
+        let mut running = Vec::new();
+        for core in 0..4 {
+            let t = sched
+                .create_thread(&mut objects, make_params(20, core, 1u64 << core))
+                .unwrap();
+            sched.start_thread(&mut objects, t).unwrap();
+            running.push(t);
+        }
+        let extra = sched
+            .create_thread(&mut objects, make_params(20, 0, 0b1111))
+            .unwrap();
+        sched.start_thread(&mut objects, extra).unwrap();
+        for (core, &t) in running.iter().enumerate() {
+            assert_eq!(sched.running_thread(u8::try_from(core).unwrap()), Some(t));
+        }
+
+        // Two equal-priority condvar waiters: FIFO tie-break must pick the first enqueued.
+        let cv = GuestVAddr::new(0x2000_5000);
+        let mtx = GuestVAddr::new(0x2000_5004);
+        sched
+            .block_on_condvar(&mut objects, running[0], cv, mtx, 1, None)
+            .unwrap();
+        sched
+            .block_on_condvar(&mut objects, running[1], cv, mtx, 2, None)
+            .unwrap();
+        assert_eq!(sched.peek_condvar_waiter(&objects, cv), Some(running[0]));
+    }
 }

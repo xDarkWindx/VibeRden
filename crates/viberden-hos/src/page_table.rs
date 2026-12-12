@@ -3629,5 +3629,32 @@ mod tests {
         );
         assert_eq!(pt.epoch(), epoch_mapped);
         assert_eq!(pt.query_memory(va).0.state(), Some(MemoryState::Shared));
+
+        // Non-Shared region with MemoryAttribute::NONE and matching paddr must fail closed.
+        let normal_va = GuestVAddr::new(va.get() + 0x10_0000);
+        let normal_paddr = GuestPAddr::new(0x60_0000);
+        let pending = pt
+            .reserve_fresh_pages(
+                normal_va,
+                normal_paddr,
+                size,
+                MemoryState::Normal,
+                MemoryPermission::READ_WRITE,
+                KernelZeroKind::FreshAllocationZero,
+            )
+            .unwrap();
+        let receipt = ZeroedPhysicalReceipt {
+            paddr: pending.paddr,
+            len: pending.len,
+            kind: pending.zero_kind,
+        };
+        let _ = pt.commit_fresh_pages(pending, receipt).unwrap();
+        assert_eq!(
+            pt.unmap_shared_memory(normal_va, normal_paddr, size),
+            Err(PageTableError::InvalidCurrentMemory {
+                addr: normal_va,
+                len: size,
+            })
+        );
     }
 }

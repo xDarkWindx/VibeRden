@@ -99,11 +99,10 @@ pub fn arbitrate_unlock(
                 .as_thread()
                 .ok_or(ResultCode::KERNEL_INVALID_HANDLE)?
                 .mutex_owner_handle;
-            let clean_tag = tag & !HANDLE_WAIT_MASK;
             if has_more {
-                clean_tag | HANDLE_WAIT_MASK
+                tag | HANDLE_WAIT_MASK
             } else {
-                clean_tag
+                tag & !HANDLE_WAIT_MASK
             }
         }
         None => 0,
@@ -774,6 +773,43 @@ mod tests {
             Ok(Some(t_wait))
         );
         assert_eq!(mem.load_u32(mutex_addr), Ok(0x0002_0002));
+
+        // When a second waiter remains and the winner tag already carries HANDLE_WAIT_MASK,
+        // arbitrate_unlock must keep HANDLE_WAIT_MASK set (kills | -> ^ mutation).
+        let t_wait2 = sched
+            .create_thread(&mut objects, make_params(40, 0))
+            .unwrap();
+        sched.start_thread(&mut objects, t_wait2).unwrap();
+        mem.set(mutex_addr, 0x0001_0001);
+        assert_eq!(
+            arbitrate_lock(
+                &mut sched,
+                &mut objects,
+                &mut mem,
+                t_wait,
+                0x0001_0001,
+                mutex_addr,
+                0x0002_0002 | HANDLE_WAIT_MASK,
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            arbitrate_lock(
+                &mut sched,
+                &mut objects,
+                &mut mem,
+                t_wait2,
+                0x0001_0001,
+                mutex_addr,
+                0x0003_0003,
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            arbitrate_unlock(&mut sched, &mut objects, &mut mem, mutex_addr),
+            Ok(Some(t_wait))
+        );
+        assert_eq!(mem.load_u32(mutex_addr), Ok(0x0002_0002 | HANDLE_WAIT_MASK));
     }
 
     #[test]

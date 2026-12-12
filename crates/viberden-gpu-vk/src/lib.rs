@@ -13,12 +13,14 @@ pub(crate) mod resources;
 pub mod seams;
 pub mod shaders;
 pub(crate) mod swapchain;
+#[cfg(windows)]
+pub(crate) mod win32_headless;
 
 use std::{error::Error, fmt};
 
 use viberden_gpu_core::PixelFormat;
 
-pub use context::{ValidationReport, VkHeadlessConfig, VkHeadlessContext};
+pub use context::{HeadlessSurfaceKind, ValidationReport, VkHeadlessConfig, VkHeadlessContext};
 pub use device_policy::{
     DRIVER_QUIRKS, DeviceCaps, DeviceFacts, DeviceFeatureBits, DevicePolicy, DeviceType, DriverId,
     DriverQuirkSpec, DriverVersion, QuirkEffect, QuirkLogEntry, QuirkMatch, VENDOR_AMD, VENDOR_ARM,

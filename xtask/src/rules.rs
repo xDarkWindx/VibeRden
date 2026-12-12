@@ -686,6 +686,7 @@ pub(crate) fn check_mutants_outcomes(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReplayStageSummary {
     pub(crate) device_name: String,
+    pub(crate) surface: String,
     pub(crate) frames: u64,
     pub(crate) round_trip_compared: u64,
 }
@@ -694,7 +695,7 @@ fn next_u64(f: &mut std::str::Split<'_, char>, prefix: &str) -> Option<u64> {
     f.next()?.strip_prefix(prefix)?.parse().ok()
 }
 
-fn parse_vulkan_line(rest: &str) -> Option<String> {
+fn parse_vulkan_line(rest: &str) -> Option<(String, String)> {
     let mut chars = rest.strip_prefix("device=\"")?.chars();
     let mut device = String::new();
     loop {
@@ -711,14 +712,20 @@ fn parse_vulkan_line(rest: &str) -> Option<String> {
         }
     }
     let mut f = chars.as_str().strip_prefix(' ')?.split(' ');
+    let driver_ok = !f.next()?.strip_prefix("driver=")?.is_empty();
+    let surface = match f.next()? {
+        "surface=VK_EXT_headless_surface" => String::from("VK_EXT_headless_surface"),
+        "surface=VK_KHR_win32_surface" => String::from("VK_KHR_win32_surface"),
+        _ => return None,
+    };
     let valid = !device.is_empty()
-        && !f.next()?.strip_prefix("driver=")?.is_empty()
+        && driver_ok
         && matches!(f.next(), Some("software=true" | "software=false"))
         && f.next() == Some("validation=true")
         && f.next() == Some("validation_errors=0")
         && next_u64(&mut f, "validation_warnings=").is_some()
         && f.next().is_none();
-    valid.then_some(device)
+    valid.then_some((device, surface))
 }
 
 fn parse_frame_line(line: &str) -> Option<(u64, u64)> {
@@ -797,8 +804,14 @@ pub(crate) fn parse_replay_stage_output(
             return Err(format!("unexpected replay output line: {line}"));
         }
     }
-    let (Some(()), Some(()), Some(device_name), Some(()), Some(frames), Some((from, compared))) =
-        (build, policy, device, present_ref, frames, round_trip)
+    let (
+        Some(()),
+        Some(()),
+        Some((device_name, surface)),
+        Some(()),
+        Some(frames),
+        Some((from, compared)),
+    ) = (build, policy, device, present_ref, frames, round_trip)
     else {
         return Err(String::from("missing required replay summary line"));
     };
@@ -814,6 +827,7 @@ pub(crate) fn parse_replay_stage_output(
     }
     Ok(ReplayStageSummary {
         device_name,
+        surface,
         frames,
         round_trip_compared: compared,
     })
@@ -1600,7 +1614,7 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                 "[Policy] effective: memory_layout=switch1_4gb(default) safe_downgrades=0 benchmark_compatible=true shader_policy_bits=0x0000000000000000",
             ),
             String::from(
-                "vulkan: device=\"llvmpipe (LLVM 20.1.8, 256 bits)\" driver=0.0.1 software=true validation=true validation_errors=0 validation_warnings=0",
+                "vulkan: device=\"llvmpipe (LLVM 20.1.8, 256 bits)\" driver=0.0.1 surface=VK_EXT_headless_surface software=true validation=true validation_errors=0 validation_warnings=0",
             ),
             String::from(
                 "present_reference: pre_wsi_presented_rgba8 (does not verify OS compositor)",
@@ -1637,6 +1651,7 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             summary,
             ReplayStageSummary {
                 device_name: String::from("llvmpipe (LLVM 20.1.8, 256 bits)"),
+                surface: String::from("VK_EXT_headless_surface"),
                 frames: 3,
                 round_trip_compared: 2,
             }
@@ -1644,13 +1659,14 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
         let mut escaped = valid_replay_lines();
         escaped[2] = String::from(
-            "vulkan: device=\"gpu \\\"pro\\\" \\\\ line\\nnext\\rend\" driver=25.0.7 software=false validation=true validation_errors=0 validation_warnings=2",
+            "vulkan: device=\"gpu \\\"pro\\\" \\\\ line\\nnext\\rend\" driver=25.0.7 surface=VK_KHR_win32_surface software=false validation=true validation_errors=0 validation_warnings=2",
         );
         let escaped_summary = parse_replay_stage_output(&join_lines(&escaped), 3, 2, 2).unwrap();
         assert_eq!(
             escaped_summary.device_name,
             "gpu \"pro\" \\ line\nnext\rend"
         );
+        assert_eq!(escaped_summary.surface, "VK_KHR_win32_surface");
 
         let mut boundary = valid_replay_lines();
         boundary[8] = String::from("round_trip: status=ok from_frame=3 compared=1");
@@ -1661,21 +1677,23 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
     #[test]
     fn parse_replay_stage_output_blocks_vulkan_injection_and_malformed_fields() {
         let bad_vulkan_lines = [
-            "vulkan: device=\"\\\" validation=true validation_errors=0\" driver=1.0 software=true validation=false validation_errors=0 validation_warnings=0",
-            "vulkan: device=\"foo\\\\\" validation=true validation_errors=0\" driver=1.0 software=true validation=false validation_errors=0 validation_warnings=0",
-            "vulkan: driver=1.0 software=true validation=true validation_errors=0 validation_warnings=0",
-            "vulkan: device=\"\" driver=1.0 software=true validation=true validation_errors=0 validation_warnings=0",
-            "vulkan: device=\"unterminated driver=1.0 software=true validation=true validation_errors=0 validation_warnings=0",
-            "vulkan: device=\"bad\\escape\" driver=1.0 software=true validation=true validation_errors=0 validation_warnings=0",
+            "vulkan: device=\"\\\" validation=true validation_errors=0\" driver=1.0 surface=VK_EXT_headless_surface software=true validation=false validation_errors=0 validation_warnings=0",
+            "vulkan: device=\"foo\\\\\" validation=true validation_errors=0\" driver=1.0 surface=VK_EXT_headless_surface software=true validation=false validation_errors=0 validation_warnings=0",
+            "vulkan: driver=1.0 surface=VK_EXT_headless_surface software=true validation=true validation_errors=0 validation_warnings=0",
+            "vulkan: device=\"\" driver=1.0 surface=VK_EXT_headless_surface software=true validation=true validation_errors=0 validation_warnings=0",
+            "vulkan: device=\"unterminated driver=1.0 surface=VK_EXT_headless_surface software=true validation=true validation_errors=0 validation_warnings=0",
+            "vulkan: device=\"bad\\escape\" driver=1.0 surface=VK_EXT_headless_surface software=true validation=true validation_errors=0 validation_warnings=0",
             "vulkan: device=\"trailing\\",
-            "vulkan: device=\"gpu\"driver=1.0 software=true validation=true validation_errors=0 validation_warnings=0",
-            "vulkan: device=\"gpu\" driver= software=true validation=true validation_errors=0 validation_warnings=0",
-            "vulkan: device=\"gpu\" driver=1.0 software=maybe validation=true validation_errors=0 validation_warnings=0",
-            "vulkan: device=\"gpu\" driver=1.0 software=true validation=false validation_errors=0 validation_warnings=0",
-            "vulkan: device=\"gpu\" driver=1.0 software=true validation=true validation_errors=1 validation_warnings=0",
-            "vulkan: device=\"gpu\" driver=1.0 software=true validation=true validation_errors=0 validation_warnings=nan",
-            "vulkan: device=\"gpu\" driver=1.0 software=true validation=true validation_errors=0 validation_warnings=0 extra=1",
-            "vulkan: device=\"gpu\" driver=1.0 software=true validation=true validation_errors=0 validation_warnings=0 ",
+            "vulkan: device=\"gpu\"driver=1.0 surface=VK_EXT_headless_surface software=true validation=true validation_errors=0 validation_warnings=0",
+            "vulkan: device=\"gpu\" driver= surface=VK_EXT_headless_surface software=true validation=true validation_errors=0 validation_warnings=0",
+            "vulkan: device=\"gpu\" driver=1.0 software=true validation=true validation_errors=0 validation_warnings=0",
+            "vulkan: device=\"gpu\" driver=1.0 surface=VK_KHR_xcb_surface software=true validation=true validation_errors=0 validation_warnings=0",
+            "vulkan: device=\"gpu\" driver=1.0 surface=VK_EXT_headless_surface software=maybe validation=true validation_errors=0 validation_warnings=0",
+            "vulkan: device=\"gpu\" driver=1.0 surface=VK_EXT_headless_surface software=true validation=false validation_errors=0 validation_warnings=0",
+            "vulkan: device=\"gpu\" driver=1.0 surface=VK_EXT_headless_surface software=true validation=true validation_errors=1 validation_warnings=0",
+            "vulkan: device=\"gpu\" driver=1.0 surface=VK_EXT_headless_surface software=true validation=true validation_errors=0 validation_warnings=nan",
+            "vulkan: device=\"gpu\" driver=1.0 surface=VK_EXT_headless_surface software=true validation=true validation_errors=0 validation_warnings=0 extra=1",
+            "vulkan: device=\"gpu\" driver=1.0 surface=VK_EXT_headless_surface software=true validation=true validation_errors=0 validation_warnings=0 ",
         ];
         for bad in bad_vulkan_lines {
             let mut lines = valid_replay_lines();

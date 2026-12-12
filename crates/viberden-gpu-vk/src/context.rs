@@ -4,7 +4,6 @@
 //! physical/logical device, graphics queue, command pool/buffer, and timeline semaphore.
 //! No `ash::vk::*` types leak into `pub` items.
 
-use std::cell::Cell;
 use std::ffi::c_char;
 use std::fmt;
 use std::marker::PhantomData;
@@ -18,15 +17,18 @@ use crate::context_probe::{
     ValidationSinkInner, append_unique_ext, build_device_facts, check_instance_api_version,
     check_validation_report, cstr_str, debug_messenger_info,
     has_surface_maintenance1_instance_exts, has_swapchain_maintenance1_device_ext,
-    is_graphics_queue_family, merge_layer_extensions, select_physical_device,
-    swapchain_maintenance1_feature_ready, to_cstrings, verify_instance_reqs, vk_err,
+    is_graphics_queue_family, merge_layer_extensions, select_headless_surface_kind,
+    select_physical_device, swapchain_maintenance1_feature_ready, to_cstrings,
+    verify_instance_reqs, vk_err,
 };
+#[cfg(windows)]
+use crate::win32_headless::{ThreadDpiScope, Win32HiddenWindow};
 use crate::{
     DeviceFacts, DevicePolicy, QuirkLogEntry, VkBackendError as E, VkExtensionRequests,
     VulkanApiVersion,
 };
 
-pub use crate::context_probe::{ValidationReport, VkHeadlessConfig};
+pub use crate::context_probe::{HeadlessSurfaceKind, ValidationReport, VkHeadlessConfig};
 
 type Res<T> = Result<T, E>;
 type QueriedCandidate = ((vk::PhysicalDevice, u32, bool), DeviceFacts, Vec<String>);
@@ -48,12 +50,21 @@ fn load_vulkan_entry() -> Result<ash::Entry, E> {
     Ok(VULKAN_ENTRY.get_or_init(|| loaded).clone())
 }
 
+/// Stack-lexical DPI awareness guard held across Win32 WSI sizing, capability queries, and
+/// swapchain creation (no-op when not backed by `Win32HiddenWindow`).
+pub(crate) struct SurfaceDpiScope {
+    #[cfg(windows)]
+    _inner: Option<ThreadDpiScope>,
+}
+
 pub(crate) struct VkContextHandles {
     entry: ash::Entry,
     pub(crate) instance: ash::Instance,
     debug_utils: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     pub(crate) surface_loader: ash::khr::surface::Instance,
     pub(crate) surface: vk::SurfaceKHR,
+    #[cfg(windows)]
+    win32_window: Option<Win32HiddenWindow>,
     pub(crate) physical_device: vk::PhysicalDevice,
     pub(crate) queue_family_index: u32,
     pub(crate) memory_properties: vk::PhysicalDeviceMemoryProperties,
@@ -67,6 +78,52 @@ pub(crate) struct VkContextHandles {
 impl VkContextHandles {
     pub(crate) fn device(&self) -> Res<&ash::Device> {
         self.device.as_ref().ok_or_else(destroyed_err)
+    }
+
+    /// Enters `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` on Windows when backed by a hidden
+    /// `Win32HiddenWindow` so Win32 sizing calls and Vulkan ICD `GetClientRect` queries observe
+    /// exact 1:1 physical pixels.
+    #[cfg_attr(
+        not(windows),
+        expect(
+            clippy::unused_self,
+            reason = "Windows checks self.win32_window to scope Per-Monitor-V2 DPI awareness"
+        )
+    )]
+    pub(crate) fn enter_surface_dpi_scope(&self) -> SurfaceDpiScope {
+        #[cfg(windows)]
+        {
+            SurfaceDpiScope {
+                _inner: self
+                    .win32_window
+                    .as_ref()
+                    .map(|_| ThreadDpiScope::enter_per_monitor_v2()),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            SurfaceDpiScope {}
+        }
+    }
+
+    /// Resizes the backing hidden Win32 `HWND` when running over `VK_KHR_win32_surface` so the
+    /// subsequent `vkGetPhysicalDeviceSurfaceCapabilitiesKHR` reports exact `(width, height)`.
+    #[cfg_attr(
+        not(windows),
+        expect(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            reason = "Windows resize mutates self.win32_window and returns Win32/bounds errors"
+        )
+    )]
+    pub(crate) fn prepare_surface_extent(&self, width: u32, height: u32, max_dim: u32) -> Res<()> {
+        #[cfg(windows)]
+        if let Some(win) = self.win32_window.as_ref() {
+            win.resize(width, height, max_dim)?;
+        }
+        #[cfg(not(windows))]
+        let _ = (width, height, max_dim);
+        Ok(())
     }
 
     fn destroy_debug_messenger(&mut self) {
@@ -95,6 +152,11 @@ impl VkContextHandles {
             // SAFETY: Device is destroyed and `surface` belongs to `self.instance`.
             unsafe { self.surface_loader.destroy_surface(self.surface, None) };
         }
+        // Destroy any hidden Win32 HWND strictly after `vkDestroySurfaceKHR` (Vulkan Win32 WSI rule).
+        #[cfg(windows)]
+        if let Some(win) = self.win32_window.take() {
+            win.destroy();
+        }
         self.destroy_debug_messenger();
         // SAFETY: All child handles of `self.instance` are destroyed; debug messenger is unregistered.
         unsafe { self.instance.destroy_instance(None) };
@@ -102,7 +164,7 @@ impl VkContextHandles {
 
     fn abandon_in_flight(mut self) {
         // Unregister the debug messenger so Vulkan cannot call back into a dropped `validation_sink`,
-        // while leaving device/surface/instance untouched because work may still be in flight.
+        // while leaving device/surface/HWND/instance untouched because work may still be in flight.
         self.destroy_debug_messenger();
     }
 
@@ -142,10 +204,43 @@ impl Drop for InitGuard {
     }
 }
 
+fn create_headless_surface(h: &mut VkContextHandles, surface_kind: HeadlessSurfaceKind) -> Res<()> {
+    match surface_kind {
+        HeadlessSurfaceKind::ExtHeadlessSurface => {
+            let headless = ash::ext::headless_surface::Instance::new(&h.entry, &h.instance);
+            // SAFETY: `VK_KHR_surface` and `VK_EXT_headless_surface` are enabled on `h.instance`.
+            h.surface = unsafe {
+                headless.create_headless_surface(&vk::HeadlessSurfaceCreateInfoEXT::default(), None)
+            }
+            .map_err(|e| vk_err("vkCreateHeadlessSurfaceEXT", e))?;
+            Ok(())
+        }
+        HeadlessSurfaceKind::Win32HiddenWindow => {
+            #[cfg(windows)]
+            {
+                // Hold Per-Monitor-V2 across both `CreateWindowExW` and `vkCreateWin32SurfaceKHR`
+                // so the ICD observes 1:1 physical pixels on high-DPI displays.
+                let _dpi = ThreadDpiScope::enter_per_monitor_v2();
+                // Store `win32_window` before surface creation so `InitGuard` destroys the HWND
+                // cleanly if `vkCreateWin32SurfaceKHR` fails.
+                let win = Win32HiddenWindow::create()?;
+                let win_ref = h.win32_window.insert(win);
+                h.surface = win_ref.create_vk_surface(&h.entry, &h.instance)?;
+                Ok(())
+            }
+            #[cfg(not(windows))]
+            {
+                Err(E::MissingBaselineFeature(surface_kind.as_str()))
+            }
+        }
+    }
+}
+
 fn create_instance_and_surface(
     entry: ash::Entry,
     reqs: &VkExtensionRequests,
     val: bool,
+    surface_kind: HeadlessSurfaceKind,
     sink: &Arc<Mutex<ValidationSinkInner>>,
 ) -> Res<InitGuard> {
     let l_cs = to_cstrings(&reqs.layers)?;
@@ -178,6 +273,8 @@ fn create_instance_and_surface(
         debug_utils: None,
         surface_loader,
         surface: vk::SurfaceKHR::null(),
+        #[cfg(windows)]
+        win32_window: None,
         physical_device: vk::PhysicalDevice::null(),
         queue_family_index: 0,
         memory_properties: vk::PhysicalDeviceMemoryProperties::default(),
@@ -196,12 +293,7 @@ fn create_instance_and_surface(
             .map_err(|e| vk_err("vkCreateDebugUtilsMessengerEXT", e))?;
         h.debug_utils = Some((loader, msgr));
     }
-    let headless = ash::ext::headless_surface::Instance::new(&h.entry, &h.instance);
-    // SAFETY: `VK_KHR_surface` and `VK_EXT_headless_surface` are enabled on `h.instance`.
-    h.surface = unsafe {
-        headless.create_headless_surface(&vk::HeadlessSurfaceCreateInfoEXT::default(), None)
-    }
-    .map_err(|e| vk_err("vkCreateHeadlessSurfaceEXT", e))?;
+    create_headless_surface(h, surface_kind)?;
     Ok(guard)
 }
 
@@ -341,18 +433,20 @@ fn init_logical_device(
     Ok(())
 }
 
-/// Single-owner Vulkan 1.3 headless context (`!Sync`, belongs to the GPU Reference Thread).
+/// Single-owner Vulkan 1.3 headless context (`!Send + !Sync`, belongs to the GPU Reference Thread).
 pub struct VkHeadlessContext {
     handles: Option<VkContextHandles>,
     validation_sink: Arc<Mutex<ValidationSinkInner>>,
     facts: DeviceFacts,
     policy: DevicePolicy,
+    surface_kind: HeadlessSurfaceKind,
     swapchain_maintenance1: bool,
-    _not_sync: PhantomData<Cell<()>>,
+    _not_send_or_sync: PhantomData<*const ()>,
 }
 
 impl VkHeadlessContext {
-    /// Initializes a Vulkan 1.3 headless context over `VK_EXT_headless_surface`.
+    /// Initializes a Vulkan 1.3 headless context (preferring `VK_EXT_headless_surface` and falling
+    /// back to a hidden borderless `VK_KHR_win32_surface` window on Windows).
     pub fn new(config: &VkHeadlessConfig) -> Res<Self> {
         Self::new_internal(config, true)
     }
@@ -382,7 +476,7 @@ impl VkHeadlessContext {
             .map(String::as_str)
             .collect();
         let mut reqs = VkExtensionRequests::for_session(
-            true,
+            false,
             config.require_validation,
             &extra_inst,
             &extra_dev,
@@ -412,15 +506,28 @@ impl VkHeadlessContext {
                 .map(|e| cstr_str(e.extension_name_as_c_str()))
                 .collect())
         })?;
-        let inst_avail = verify_instance_reqs(&layers, &exts, &reqs, config.require_validation)?;
+        let surface_kind = select_headless_surface_kind(&exts, cfg!(windows))?;
+        append_unique_ext(&mut reqs.instance_extensions, surface_kind.as_str());
+        let inst_avail = verify_instance_reqs(
+            &layers,
+            &exts,
+            &reqs,
+            config.require_validation,
+            surface_kind,
+        )?;
         let inst_maint1 = allow_maintenance1 && has_surface_maintenance1_instance_exts(&exts);
         if inst_maint1 {
             append_unique_ext(&mut reqs.instance_extensions, EXT_GET_SURFACE_CAPS2);
             append_unique_ext(&mut reqs.instance_extensions, EXT_SURFACE_MAINTENANCE1);
         }
         let validation_sink = Arc::new(Mutex::new(ValidationSinkInner::default()));
-        let mut guard =
-            create_instance_and_surface(entry, &reqs, config.require_validation, &validation_sink)?;
+        let mut guard = create_instance_and_surface(
+            entry,
+            &reqs,
+            config.require_validation,
+            surface_kind,
+            &validation_sink,
+        )?;
         let candidates = {
             let h = guard.0.as_ref().ok_or_else(destroyed_err)?;
             // SAFETY: `h.instance` is a valid `VkInstance`.
@@ -451,9 +558,15 @@ impl VkHeadlessContext {
             validation_sink,
             facts,
             policy,
+            surface_kind,
             swapchain_maintenance1,
-            _not_sync: PhantomData,
+            _not_send_or_sync: PhantomData,
         })
+    }
+
+    #[must_use]
+    pub const fn headless_surface_kind(&self) -> HeadlessSurfaceKind {
+        self.surface_kind
     }
 
     #[must_use]
@@ -566,6 +679,7 @@ impl fmt::Debug for VkHeadlessContext {
             .field("device_name", &self.facts.device_name)
             .field("driver_id", &self.policy.driver_id)
             .field("driver_version", &self.policy.driver_version)
+            .field("surface_kind", &self.surface_kind)
             .field("validation_enabled", &self.policy.validation_enabled)
             .field("active", &self.handles.is_some())
             .finish_non_exhaustive()
@@ -587,7 +701,9 @@ mod tests {
 
     use ash::vk;
 
-    use super::{InitGuard, VkHeadlessConfig, VkHeadlessContext, destroyed_err};
+    use super::{
+        HeadlessSurfaceKind, InitGuard, VkHeadlessConfig, VkHeadlessContext, destroyed_err,
+    };
     use crate::{DeviceFeatureBits, VkBackendError};
 
     fn s(text: &str) -> String {
@@ -622,6 +738,17 @@ mod tests {
         assert!(ctx.policy().validation_enabled);
         assert_ne!(ctx.device_name(), "");
         assert_eq!(ctx.device_name(), ctx.facts().device_name);
+        if cfg!(not(windows)) {
+            assert_eq!(
+                ctx.headless_surface_kind(),
+                HeadlessSurfaceKind::ExtHeadlessSurface
+            );
+        } else {
+            assert!(matches!(
+                ctx.headless_surface_kind(),
+                HeadlessSurfaceKind::ExtHeadlessSurface | HeadlessSurfaceKind::Win32HiddenWindow
+            ));
+        }
         assert_ne!(ctx.quirk_logs().len(), 0);
         assert!(ctx.quirk_logs().iter().any(|l| l.starts_with("[VkQuirk] ")));
         assert!(
@@ -635,6 +762,7 @@ mod tests {
         let dbg = format!("{ctx:?}");
         assert!(dbg.contains("VkHeadlessContext"));
         assert!(dbg.contains(ctx.device_name()));
+        assert!(dbg.contains("surface_kind:"));
         assert!(dbg.contains("validation_enabled: true"));
         assert!(dbg.contains("active: true"));
 

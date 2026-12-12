@@ -17,8 +17,8 @@ use viberden_gpu_core::{
     encode_trace,
 };
 use viberden_gpu_vk::{
-    DriverVersion, ValidationReport, VkBackendError, VkHeadlessConfig, VkHeadlessContext,
-    VkHeadlessRenderer,
+    DriverVersion, HeadlessSurfaceKind, ValidationReport, VkBackendError, VkHeadlessConfig,
+    VkHeadlessContext, VkHeadlessRenderer,
 };
 use viberden_policy::{PolicyId, PolicyProblem, PolicySet};
 use viberden_types::{FrameId, GpuFenceSeq};
@@ -49,6 +49,7 @@ pub(crate) struct FrameDigest {
 pub(crate) struct RenderRunDigest {
     pub(crate) device_name: String,
     pub(crate) driver_version: DriverVersion,
+    pub(crate) surface_kind: HeadlessSurfaceKind,
     pub(crate) is_software_renderer: bool,
     pub(crate) validation_enabled: bool,
     pub(crate) quirk_logs: Vec<String>,
@@ -493,9 +494,10 @@ pub(crate) fn format_replay_report(
     let _ = writeln!(out, "{}", policies.format_effective_log());
     let _ = writeln!(
         out,
-        "vulkan: device=\"{}\" driver={} software={} validation={} validation_errors={} validation_warnings={}",
+        "vulkan: device=\"{}\" driver={} surface={} software={} validation={} validation_errors={} validation_warnings={}",
         escape_quoted(&run.device_name),
         run.driver_version,
+        run.surface_kind,
         run.is_software_renderer,
         run.validation_enabled,
         run.validation_report.error_count,
@@ -554,13 +556,14 @@ pub(crate) fn format_vulkan_init_error(ctx: &str, err: &VkBackendError) -> Strin
         | VkBackendError::MissingBaselineFeature(
             "physical_device_vulkan_1_3"
             | "VK_EXT_headless_surface"
+            | "VK_KHR_win32_surface"
             | "VK_KHR_surface"
             | "vulkan_1_3",
         ) => format!(
-            "{ctx}: {err} (environment error: no Vulkan 1.3+ headless ICD available; on Linux install mesa-vulkan-drivers vulkan-validationlayers)"
+            "{ctx}: {err} (environment error: no Vulkan 1.3+ headless ICD available; on Linux install mesa-vulkan-drivers vulkan-validationlayers; on Windows install a Vulkan 1.3+ GPU driver and LunarG Vulkan SDK)"
         ),
         VkBackendError::ValidationLayerUnavailable(_) => format!(
-            "{ctx}: {err} (environment error: Vulkan validation layer unavailable; on Linux install vulkan-validationlayers)"
+            "{ctx}: {err} (environment error: Vulkan validation layer unavailable; on Linux install vulkan-validationlayers; on Windows install the LunarG Vulkan SDK)"
         ),
         _ => err_ctx(ctx, err),
     }
@@ -612,6 +615,7 @@ fn render_outcome_digests(
         RenderRunDigest {
             device_name: c.device_name().to_owned(),
             driver_version: p.driver_version,
+            surface_kind: c.headless_surface_kind(),
             is_software_renderer: p.is_software_renderer,
             validation_enabled: p.validation_enabled,
             quirk_logs: c.quirk_logs(),
@@ -716,7 +720,7 @@ mod tests {
 
     use viberden_build_info::BuildIdentity;
     use viberden_gpu_core::{VrTraceLimits, Xxh3Hash128};
-    use viberden_gpu_vk::{DriverVersion, ValidationReport};
+    use viberden_gpu_vk::{DriverVersion, HeadlessSurfaceKind, ValidationReport};
     use viberden_policy::{PolicyId, PolicyProblem, PolicySet, ProblemSeverity};
     use viberden_types::{FrameId, GpuFenceSeq};
 
@@ -826,6 +830,7 @@ mod tests {
         let mut run = RenderRunDigest {
             device_name: String::from("gpu \"pro\" \\ line\nnext\rend"),
             driver_version: DriverVersion::new(25, 0, 7, 0),
+            surface_kind: HeadlessSurfaceKind::Win32HiddenWindow,
             is_software_renderer: true,
             validation_enabled: true,
             quirk_logs: vec![String::from("llvmpipe\nsoftware\roracle")],
@@ -844,7 +849,7 @@ mod tests {
             Some((NonZeroU64::new(2).unwrap(), 1)),
         );
         assert!(rep.contains(
-            "vulkan: device=\"gpu \\\"pro\\\" \\\\ line\\nnext\\rend\" driver=25.0.7.0 software=true validation=true validation_errors=0 validation_warnings=1\n"
+            "vulkan: device=\"gpu \\\"pro\\\" \\\\ line\\nnext\\rend\" driver=25.0.7.0 surface=VK_KHR_win32_surface software=true validation=true validation_errors=0 validation_warnings=1\n"
         ));
         assert!(rep.contains(
             "present_reference: pre_wsi_presented_rgba8 (does not verify OS compositor)\n"
@@ -1256,6 +1261,7 @@ mod tests {
         RenderRunDigest {
             device_name: String::from("llvmpipe"),
             driver_version: DriverVersion::new(25, 0, 7, 0),
+            surface_kind: HeadlessSurfaceKind::ExtHeadlessSurface,
             is_software_renderer: true,
             validation_enabled: true,
             quirk_logs: Vec::new(),
@@ -1532,6 +1538,7 @@ mod tests {
             },
             VkBackendError::MissingBaselineFeature("physical_device_vulkan_1_3"),
             VkBackendError::MissingBaselineFeature("VK_EXT_headless_surface"),
+            VkBackendError::MissingBaselineFeature("VK_KHR_win32_surface"),
             VkBackendError::MissingBaselineFeature("VK_KHR_surface"),
             VkBackendError::MissingBaselineFeature("vulkan_1_3"),
         ] {
@@ -1539,6 +1546,7 @@ mod tests {
             assert!(msg.contains("Vulkan context:"), "got: {msg}");
             assert!(msg.contains("environment error:"), "got: {msg}");
             assert!(msg.contains("mesa-vulkan-drivers"), "got: {msg}");
+            assert!(msg.contains("LunarG Vulkan SDK"), "got: {msg}");
         }
 
         // Different error codes on the same ops are not misclassified as missing ICD.

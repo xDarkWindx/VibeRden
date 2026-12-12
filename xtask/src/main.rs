@@ -620,8 +620,8 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
     out_line("[6/6] replay: running headless synthetic .vrtrace replay + round-trip...");
     let r = run_replay_stage(&root, &cargo)?;
     out_line(&format!(
-        "      replay ok: device=\"{}\", validation=true, frames={}, round_trip=ok compared={}",
-        r.device_name, r.frames, r.round_trip_compared
+        "      replay ok: device=\"{}\", surface={}, validation=true, frames={}, round_trip=ok compared={}",
+        r.device_name, r.surface, r.frames, r.round_trip_compared
     ));
 
     emit_stage_statuses(&members, false)?;

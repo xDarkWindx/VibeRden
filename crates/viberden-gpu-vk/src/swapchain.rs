@@ -276,9 +276,14 @@ impl HeadlessSwapchain {
         }
     }
 
-    /// Non-blocking poll of every pending `VK_EXT_swapchain_maintenance1` present fence.
-    /// Returns `Ok(true)` iff all pending present fences have signaled.
-    pub(crate) fn poll_present_fences_complete(&mut self, dev: &ash::Device) -> Res<bool> {
+    /// Non-blocking poll (`timeout_ns == 0`) or bounded wait (`timeout_ns > 0`) on every pending
+    /// `VK_EXT_swapchain_maintenance1` present fence. Returns `Ok(true)` iff all pending present
+    /// fences have signaled.
+    pub(crate) fn poll_or_wait_present_fences_complete(
+        &mut self,
+        dev: &ash::Device,
+        timeout_ns: u64,
+    ) -> Res<bool> {
         for (&fence, pending) in self
             .present_fences
             .iter()
@@ -287,16 +292,27 @@ impl HeadlessSwapchain {
             if !*pending {
                 continue;
             }
-            // Non-blocking `vkWaitForFences(timeout = 0)` polls fence completion while ensuring
-            // host/validation-layer submission retirement completes before destroying semaphores.
             // SAFETY: `fence` belongs to `dev` and was associated with a submitted presentation.
-            match unsafe { dev.wait_for_fences(&[fence], true, 0) } {
+            match unsafe { dev.wait_for_fences(&[fence], true, timeout_ns) } {
                 Ok(()) => *pending = false,
                 Err(vk::Result::TIMEOUT) => {}
                 Err(e) => return Err(vk_err("vkWaitForFences", e)),
             }
         }
         Ok(!self.present_fence_pending.iter().any(|&p| p))
+    }
+
+    /// Non-blocking poll of every pending `VK_EXT_swapchain_maintenance1` present fence.
+    /// Returns `Ok(true)` iff all pending present fences have signaled.
+    pub(crate) fn poll_present_fences_complete(&mut self, dev: &ash::Device) -> Res<bool> {
+        self.poll_or_wait_present_fences_complete(dev, 0)
+    }
+
+    /// Bounded wait on pending `VK_EXT_swapchain_maintenance1` present fences (zero
+    /// `vkQueueWaitIdle`/`vkDeviceWaitIdle`, §5.3) used only when the retired swapchain cap is hit
+    /// on rapid resize sequences while an async compositor (e.g. Windows DWM) is still retiring.
+    pub(crate) fn wait_present_fences_complete(&mut self, dev: &ash::Device) -> Res<bool> {
+        self.poll_or_wait_present_fences_complete(dev, Self::PRESENT_FENCE_WAIT_TIMEOUT_NS)
     }
 }
 
@@ -340,6 +356,44 @@ pub(crate) fn reap_retired_swapchains(
         }
     }
     Ok(reaped)
+}
+
+/// Performs a bounded named `vkWaitForFences` on the oldest retired `PresentFences` swapchain
+/// whose submission fence has already retired (`completed_fence > retired_after_fence`), reaping
+/// it if signaled so rapid resizes under async compositors (DWM) do not spuriously hit the cap.
+fn try_wait_reap_oldest_present_fences(
+    dev: &ash::Device,
+    retired: &mut VecDeque<RetiredSwapchain>,
+    completed_fence: GpuFenceSeq,
+) -> Res<bool> {
+    let candidate_idx = retired.iter().position(|entry| {
+        matches!(
+            entry.proof,
+            RetirementProof::PresentFences {
+                retired_after_fence,
+            } if completed_fence > retired_after_fence
+        )
+    });
+    let Some(idx) = candidate_idx else {
+        return Ok(false);
+    };
+    let Some(mut entry) = retired.remove(idx) else {
+        return Ok(false);
+    };
+    match entry.swapchain.wait_present_fences_complete(dev) {
+        Ok(true) => {
+            entry.swapchain.destroy_handles(dev);
+            Ok(true)
+        }
+        Ok(false) => {
+            retired.insert(idx, entry);
+            Ok(false)
+        }
+        Err(err) => {
+            retired.insert(idx, entry);
+            Err(err)
+        }
+    }
 }
 
 fn destroy_sync_handles(
@@ -555,13 +609,36 @@ fn create_headless_swapchain(
     })
 }
 
+fn validate_swapchain_request_prelim(
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    max_image_dimension_2d: u32,
+) -> Res<()> {
+    if width == 0 || height == 0 {
+        return Err(E::InvalidSwapchainExtent { width, height });
+    }
+    if format != PixelFormat::Rgba8Unorm {
+        return Err(E::UnsupportedSwapchainFormat(format));
+    }
+    if width > max_image_dimension_2d || height > max_image_dimension_2d {
+        return Err(E::InvalidSwapchainExtent { width, height });
+    }
+    Ok(())
+}
+
 /// Ensures `slot` holds an active swapchain matching `(width, height, format)` atomically with `hook`,
 /// retiring any prior swapchain under bounded completion proofs without calling `vkQueueWaitIdle`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal swapchain transition helper keeps explicit mutable state without hidden globals"
+)]
 pub(crate) fn ensure_swapchain(
     ctx: &VkHeadlessContext,
     slot: &mut Option<HeadlessSwapchain>,
     retired: &mut VecDeque<RetiredSwapchain>,
     hook: &mut SwapchainHookState,
+    completed_fence: GpuFenceSeq,
     width: u32,
     height: u32,
     format: PixelFormat,
@@ -580,7 +657,7 @@ pub(crate) fn ensure_swapchain(
     }
     let (h, dev) = dev_handles(ctx)?;
     let max_dim = ctx.policy().caps.max_image_dimension_2d;
-    let p = query_surface_params(h, width, height, format, max_dim)?;
+    validate_swapchain_request_prelim(width, height, format, max_dim)?;
 
     let mut next_hook = *hook;
     let had_old = slot.is_some();
@@ -595,10 +672,27 @@ pub(crate) fn ensure_swapchain(
         .as_ref()
         .is_some_and(|s| s.has_presented || s.acquire_fence_in_flight);
     if old_needs_retirement && retired.len() >= MAX_RETIRED_SWAPCHAINS {
-        return Err(E::SwapchainStateViolation(
-            "retired_swapchain_limit_exceeded",
-        ));
+        let _ = try_wait_reap_oldest_present_fences(dev, retired, completed_fence)?;
+        if retired.len() >= MAX_RETIRED_SWAPCHAINS {
+            return Err(E::SwapchainStateViolation(
+                "retired_swapchain_limit_exceeded",
+            ));
+        }
     }
+
+    // Hold Per-Monitor-V2 DPI scope across HWND resize, capability query, and swapchain creation
+    // so Windows Vulkan ICDs calling `GetClientRect` observe exact 1:1 physical pixels.
+    let _dpi = h.enter_surface_dpi_scope();
+    h.prepare_surface_extent(width, height, max_dim)?;
+    let p = match query_surface_params(h, width, height, format, max_dim) {
+        Ok(params) => params,
+        Err(err) => {
+            if let Some(active) = slot.as_ref() {
+                let _ = h.prepare_surface_extent(active.width, active.height, max_dim);
+            }
+            return Err(err);
+        }
+    };
 
     let old = slot.take();
     let old_handle = old
@@ -634,11 +728,43 @@ mod tests {
         HeadlessSwapchain, MAX_RETIRED_SWAPCHAINS, RetiredSwapchain, RetirementProof,
         SwapchainSurfaceParams, ensure_swapchain, reap_retired_swapchains,
         select_swapchain_surface_params, validate_present_format_features,
+        validate_swapchain_request_prelim,
     };
     use crate::resources::dev_handles;
     use crate::{
         SwapchainHookPhase, SwapchainHookState, VkBackendError, VkHeadlessConfig, VkHeadlessContext,
     };
+
+    #[test]
+    fn pure_validate_swapchain_request_prelim_enforces_extent_and_format_bounds() {
+        assert_eq!(
+            validate_swapchain_request_prelim(1, 1, PixelFormat::Rgba8Unorm, 8192),
+            Ok(())
+        );
+        assert_eq!(
+            validate_swapchain_request_prelim(8192, 64, PixelFormat::Rgba8Unorm, 8192),
+            Ok(())
+        );
+        assert_eq!(
+            validate_swapchain_request_prelim(64, 8192, PixelFormat::Rgba8Unorm, 8192),
+            Ok(())
+        );
+        for (w, h) in [(0, 64), (64, 0), (8193, 64), (64, 8193)] {
+            assert_eq!(
+                validate_swapchain_request_prelim(w, h, PixelFormat::Rgba8Unorm, 8192),
+                Err(VkBackendError::InvalidSwapchainExtent {
+                    width: w,
+                    height: h
+                })
+            );
+        }
+        assert_eq!(
+            validate_swapchain_request_prelim(64, 64, PixelFormat::Bgra8Unorm, 8192),
+            Err(VkBackendError::UnsupportedSwapchainFormat(
+                PixelFormat::Bgra8Unorm
+            ))
+        );
+    }
 
     fn val_ctx() -> VkHeadlessContext {
         VkHeadlessContext::new(&VkHeadlessConfig {
@@ -1012,7 +1138,16 @@ mod tests {
         h: u32,
         fmt: PixelFormat,
     ) -> Result<(), VkBackendError> {
-        ensure_swapchain(ctx, slot, retired, hook, w, h, fmt)
+        ensure_swapchain(
+            ctx,
+            slot,
+            retired,
+            hook,
+            viberden_types::GpuFenceSeq::ZERO,
+            w,
+            h,
+            fmt,
+        )
     }
 
     #[test]
@@ -1326,10 +1461,15 @@ mod tests {
         .unwrap();
         let sc = slot.as_mut().unwrap();
         assert_eq!(sc.pending_present_fence(0), None);
-        sc.on_present_succeeded(0, 0, true, seq);
-        assert_eq!(sc.pending_present_fence(0), Some(sc.present_fences[0]));
-        sc.present_fence_pending[0] = false;
-        assert_eq!(sc.pending_present_fence(0), None);
+        sc.on_present_succeeded(0, 0, ctx.swapchain_maintenance1_enabled(), seq);
+        if ctx.swapchain_maintenance1_enabled() {
+            assert_eq!(sc.pending_present_fence(0), Some(sc.present_fences[0]));
+            sc.present_fence_pending[0] = false;
+            assert_eq!(sc.pending_present_fence(0), None);
+        } else {
+            assert_eq!(sc.present_fences.len(), 0);
+            assert_eq!(sc.pending_present_fence(0), None);
+        }
 
         retired.push_back(RetiredSwapchain {
             swapchain: slot.take().unwrap(),
@@ -1352,6 +1492,88 @@ mod tests {
         );
         assert_eq!(retired.len(), 0);
 
+        hook.suspend();
+        hook.detach().unwrap();
+        assert_eq!(ctx.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn ensure_swapchain_reaps_oldest_present_fences_when_retired_cap_is_hit() {
+        use viberden_types::GpuFenceSeq;
+
+        let ctx = val_ctx();
+        let (_, dev) = dev_handles(&ctx).unwrap();
+        let mut slot: Option<HeadlessSwapchain> = None;
+        let mut retired: VecDeque<RetiredSwapchain> = VecDeque::new();
+        let mut hook = SwapchainHookState::new();
+        let rgba = PixelFormat::Rgba8Unorm;
+
+        ensure_sc(&ctx, &mut slot, &mut retired, &mut hook, 32, 32, rgba).unwrap();
+        // Fill retired queue to MAX_RETIRED_SWAPCHAINS with PresentFences entries.
+        for i in 1..=MAX_RETIRED_SWAPCHAINS {
+            let seq = GpuFenceSeq::new(u64::try_from(i).unwrap());
+            slot.as_mut()
+                .unwrap()
+                .on_present_succeeded(0, 0, false, seq);
+            let old = slot.take().unwrap();
+            retired.push_back(RetiredSwapchain {
+                swapchain: old,
+                proof: RetirementProof::PresentFences {
+                    retired_after_fence: seq,
+                },
+            });
+            hook.suspend();
+            let w = 32_u32.saturating_add(u32::try_from(i).unwrap().saturating_mul(8));
+            ensure_sc(&ctx, &mut slot, &mut retired, &mut hook, w, 32, rgba).unwrap();
+        }
+        assert_eq!(retired.len(), MAX_RETIRED_SWAPCHAINS);
+        slot.as_mut()
+            .unwrap()
+            .on_present_succeeded(0, 0, false, GpuFenceSeq::new(5));
+
+        // While completed_fence <= oldest retired_after_fence (1), cap still fails closed.
+        assert_eq!(
+            ensure_swapchain(
+                &ctx,
+                &mut slot,
+                &mut retired,
+                &mut hook,
+                GpuFenceSeq::new(1),
+                96,
+                32,
+                rgba,
+            ),
+            Err(VkBackendError::SwapchainStateViolation(
+                "retired_swapchain_limit_exceeded"
+            ))
+        );
+        assert_eq!(retired.len(), MAX_RETIRED_SWAPCHAINS);
+
+        // Once completed_fence > oldest retired_after_fence (2 > 1), ensure_swapchain reaps the
+        // oldest entry and succeeds while preserving the bounded retired count.
+        ensure_swapchain(
+            &ctx,
+            &mut slot,
+            &mut retired,
+            &mut hook,
+            GpuFenceSeq::new(2),
+            96,
+            32,
+            rgba,
+        )
+        .unwrap();
+        assert_eq!(retired.len(), MAX_RETIRED_SWAPCHAINS);
+        assert_eq!(
+            retired.front().unwrap().proof,
+            RetirementProof::PresentFences {
+                retired_after_fence: GpuFenceSeq::new(2),
+            }
+        );
+
+        slot.take().unwrap().destroy_after_device_idle(dev);
+        for entry in retired {
+            entry.swapchain.destroy_after_device_idle(dev);
+        }
         hook.suspend();
         hook.detach().unwrap();
         assert_eq!(ctx.finish().unwrap().error_count, 0);

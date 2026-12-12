@@ -34,8 +34,9 @@ use crate::swapchain::{
     reap_retired_swapchains, retire_old_swapchain, validate_present_format_features,
 };
 use crate::{
-    DriverVersion, GlobalDrainReason, PresentSlotQueue, PresentSlotToken, RecordedAction as A,
-    RecorderState, SwapchainHookState, ValidationReport, VkBackendError as E, VkHeadlessContext,
+    DriverVersion, GlobalDrainReason, HeadlessSurfaceKind, PresentSlotQueue, PresentSlotToken,
+    RecordedAction as A, RecorderState, SwapchainHookState, ValidationReport, VkBackendError as E,
+    VkHeadlessContext,
 };
 
 #[derive(Default)]
@@ -111,6 +112,7 @@ pub struct RenderedFrame {
 pub struct HeadlessRenderSummary {
     pub device_name: String,
     pub driver_version: DriverVersion,
+    pub surface_kind: HeadlessSurfaceKind,
     pub is_software_renderer: bool,
     pub validation_enabled: bool,
     pub quirk_logs: Vec<String>,
@@ -161,7 +163,7 @@ fn ensure_transfer_image(
     Ok(())
 }
 
-/// Single-owner Vulkan 1.3 headless renderer (`!Sync`, belongs to the GPU Reference Thread).
+/// Single-owner Vulkan 1.3 headless renderer (`!Send + !Sync`, belongs to the GPU Reference Thread).
 pub struct VkHeadlessRenderer {
     context: Option<VkHeadlessContext>,
     recorder: RecorderState,
@@ -621,6 +623,7 @@ impl VkHeadlessRenderer {
             &mut self.swapchain,
             &mut self.retired_swapchains,
             &mut self.swapchain_hook,
+            self.last_completed_fence,
             sw,
             sh,
             fmt,
@@ -1171,6 +1174,7 @@ impl VkHeadlessRenderer {
         Ok(HeadlessRenderSummary {
             device_name: ctx.device_name().to_owned(),
             driver_version: pol.driver_version,
+            surface_kind: ctx.headless_surface_kind(),
             is_software_renderer: pol.is_software_renderer,
             validation_enabled: pol.validation_enabled,
             quirk_logs: ctx.quirk_logs(),
@@ -2154,6 +2158,7 @@ mod tests {
             &mut r.swapchain,
             &mut r.retired_swapchains,
             &mut r.swapchain_hook,
+            r.last_completed_fence,
             32,
             32,
             PixelFormat::Rgba8Unorm,
@@ -3317,9 +3322,14 @@ mod tests {
 
     #[test]
     fn c6_consecutive_resizes_under_swapchain_maintenance1_use_zero_global_drains() {
+        use std::time::Duration;
+
+        use crate::cmd_ops::wait_timeline_semaphore_raw;
+
         let ctx = val_ctx();
         let maint1 = ctx.swapchain_maintenance1_enabled();
-        if ctx.policy().is_software_renderer {
+        let is_sw = ctx.policy().is_software_renderer;
+        if is_sw {
             assert!(maint1);
         }
         let mut r = VkHeadlessRenderer::new(ctx).unwrap();
@@ -3346,8 +3356,9 @@ mod tests {
             .unwrap();
         assert_eq!((f1.width, f1.height, r.global_drain_count()), (16, 16, 0));
 
-        // 8 consecutive resizes (> MAX_RETIRED_SWAPCHAINS) succeed with 0 drains; on GPUs without
-        // optional maintenance1, present a second steady frame per size so SuccessorReacquire reaps.
+        // 8 consecutive resizes (> MAX_RETIRED_SWAPCHAINS) succeed with 0 drains; on GPUs with
+        // maintenance1, production `ensure_swapchain` waits bounded present fences if cap is hit;
+        // without maintenance1, steady frames per size reap via SuccessorReacquire.
         let mut fid = 2_u64;
         for step in 2_u32..=9 {
             let dim = 16_u32.saturating_add(step.saturating_mul(4));
@@ -3359,18 +3370,33 @@ mod tests {
             assert_eq!(r.last_global_drain_reason(), None);
             fid = fid.saturating_add(1);
             if !maint1 {
-                let reacquired = r
-                    .render_frame_packets(&[mk_present(fid, img, full16, dim, dim)])
-                    .unwrap();
-                assert_eq!((reacquired.width, reacquired.height), (dim, dim));
-                assert_eq!(r.global_drain_count(), 0);
-                fid = fid.saturating_add(1);
+                for _ in 0..8 {
+                    if r.retired_swapchain_count() == 0 {
+                        break;
+                    }
+                    let reacquired = r
+                        .render_frame_packets(&[mk_present(fid, img, full16, dim, dim)])
+                        .unwrap();
+                    assert_eq!((reacquired.width, reacquired.height), (dim, dim));
+                    assert_eq!(r.global_drain_count(), 0);
+                    fid = fid.saturating_add(1);
+                }
             }
         }
         let steady = r
             .render_frame_packets(&[mk_present(fid, img, full16, 52, 52)])
             .unwrap();
         assert_eq!((steady.width, steady.height), (52, 52));
+        if maint1 && !is_sw {
+            for _ in 0..40 {
+                if r.retired_swapchain_count() == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                r.try_reclaim_in_flight_with_wait(wait_timeline_semaphore_raw)
+                    .unwrap();
+            }
+        }
         assert_eq!(r.global_drain_count(), 0);
         assert_eq!(r.retired_swapchain_count(), 0);
         assert_eq!(r.finish().unwrap().error_count, 0);
@@ -3443,7 +3469,7 @@ mod tests {
                 .unwrap()
                 .saturating_mul(8),
         );
-        for _ in 0..4 {
+        for _ in 0..8 {
             r.render_frame_packets(&[mk_present(fid, img, full16, steady_dim, steady_dim)])
                 .unwrap();
             fid = fid.saturating_add(1);
@@ -3529,12 +3555,16 @@ mod tests {
 
     #[test]
     fn c6_reclaim_and_recovery_respect_retired_swapchains_and_fence_progress() {
+        use std::time::Duration;
+
         use ash::vk;
 
         use crate::GlobalDrainReason;
         use crate::cmd_ops::wait_timeline_semaphore_raw;
 
         let (mut r, img, _, _) = seed_32x32_renderer();
+        let maint1 = r.context().unwrap().swapchain_maintenance1_enabled();
+        let is_sw = r.context().unwrap().policy().is_software_renderer;
         let full32 = r32(0, 0, 32, 32);
 
         // Idle renderer (no pending work, no retired swapchains) allows slot recovery cleanly.
@@ -3557,13 +3587,24 @@ mod tests {
         r.try_reclaim_in_flight_with_wait(wait_timeline_semaphore_raw)
             .unwrap();
         assert_eq!(
-            (
-                r.last_completed_fence,
-                r.pending_in_flight,
-                r.retired_swapchain_count()
-            ),
-            (GpuFenceSeq::new(2), None, 0)
+            (r.last_completed_fence, r.pending_in_flight),
+            (GpuFenceSeq::new(2), None)
         );
+        if maint1 {
+            if !is_sw {
+                for _ in 0..40 {
+                    if r.retired_swapchain_count() == 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                    r.try_reclaim_in_flight_with_wait(wait_timeline_semaphore_raw)
+                        .unwrap();
+                }
+            }
+            assert_eq!(r.retired_swapchain_count(), 0);
+        } else {
+            assert_eq!(r.retired_swapchain_count(), 1);
+        }
         assert_eq!(r.finish().unwrap().error_count, 0);
 
         // Without maintenance1, resize leaves pending_in_flight=None and retired=1:

@@ -211,12 +211,79 @@ pub(crate) fn to_cstrings(names: &[String]) -> Res<Vec<CString>> {
         .collect()
 }
 
+pub(crate) const EXT_HEADLESS_SURFACE: &str = "VK_EXT_headless_surface";
+pub(crate) const EXT_WIN32_SURFACE: &str = "VK_KHR_win32_surface";
 pub(crate) const EXT_GET_SURFACE_CAPS2: &str = "VK_KHR_get_surface_capabilities2";
 pub(crate) const EXT_SURFACE_MAINTENANCE1: &str = "VK_EXT_surface_maintenance1";
 pub(crate) const EXT_SWAPCHAIN_MAINTENANCE1: &str = "VK_EXT_swapchain_maintenance1";
 
+/// Backing Vulkan WSI surface selected for [`VkHeadlessContext`](crate::VkHeadlessContext).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HeadlessSurfaceKind {
+    /// Direct `VK_EXT_headless_surface` (preferred whenever exposed by the ICD, e.g. Mesa/llvmpipe).
+    ExtHeadlessSurface,
+    /// Hidden borderless Per-Monitor-V2 Win32 `HWND` over `VK_KHR_win32_surface`
+    /// (Windows fallback for physical GPU drivers that omit `VK_EXT_headless_surface`).
+    Win32HiddenWindow,
+}
+
+impl HeadlessSurfaceKind {
+    /// Canonical Vulkan instance extension name required by this headless surface backend.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExtHeadlessSurface => EXT_HEADLESS_SURFACE,
+            Self::Win32HiddenWindow => EXT_WIN32_SURFACE,
+        }
+    }
+}
+
+impl std::fmt::Display for HeadlessSurfaceKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 fn has_name(list: &[String], needle: &str) -> bool {
     list.iter().any(|s| s == needle)
+}
+
+/// Selects the headless Vulkan surface extension, preferring `VK_EXT_headless_surface` and
+/// falling back to `VK_KHR_win32_surface` only when `allow_win32_fallback` is enabled.
+pub(crate) fn select_headless_surface_kind(
+    exts: &[String],
+    allow_win32_fallback: bool,
+) -> Res<HeadlessSurfaceKind> {
+    if has_name(exts, EXT_HEADLESS_SURFACE) {
+        Ok(HeadlessSurfaceKind::ExtHeadlessSurface)
+    } else if allow_win32_fallback {
+        if has_name(exts, EXT_WIN32_SURFACE) {
+            Ok(HeadlessSurfaceKind::Win32HiddenWindow)
+        } else {
+            Err(E::MissingBaselineFeature(EXT_WIN32_SURFACE))
+        }
+    } else {
+        Err(E::MissingBaselineFeature(EXT_HEADLESS_SURFACE))
+    }
+}
+
+/// Validates and narrows `(width, height)` to Win32 `i32` pixel coordinates (`1..=max_dim`).
+#[cfg(any(windows, test))]
+pub(crate) fn validate_win32_window_extent(
+    width: u32,
+    height: u32,
+    max_dim: u32,
+) -> Res<(i32, i32)> {
+    if width == 0 || height == 0 || width > max_dim || height > max_dim {
+        return Err(E::InvalidSwapchainExtent { width, height });
+    }
+    let Ok(w) = i32::try_from(width) else {
+        return Err(E::InvalidSwapchainExtent { width, height });
+    };
+    let Ok(h) = i32::try_from(height) else {
+        return Err(E::InvalidSwapchainExtent { width, height });
+    };
+    Ok((w, h))
 }
 
 pub(crate) fn has_surface_maintenance1_instance_exts(exts: &[String]) -> bool {
@@ -276,11 +343,12 @@ pub(crate) fn verify_instance_reqs(
     exts: &[String],
     reqs: &VkExtensionRequests,
     val: bool,
+    surface_kind: HeadlessSurfaceKind,
 ) -> Res<InstanceAvail> {
     let avail = InstanceAvail {
         val_layer: has_name(layers, VALIDATION_LAYER_NAME),
         debug: has_name(exts, "VK_EXT_debug_utils"),
-        headless: has_name(exts, "VK_EXT_headless_surface"),
+        headless: has_name(exts, surface_kind.as_str()),
     };
     if val && !avail.val_layer {
         return Err(E::ValidationLayerUnavailable(VALIDATION_LAYER_NAME));
@@ -295,7 +363,8 @@ pub(crate) fn verify_instance_reqs(
         if !has_name(exts, ext) {
             let tag = match ext.as_str() {
                 "VK_KHR_surface" => "VK_KHR_surface",
-                "VK_EXT_headless_surface" => "VK_EXT_headless_surface",
+                EXT_HEADLESS_SURFACE => EXT_HEADLESS_SURFACE,
+                EXT_WIN32_SURFACE => EXT_WIN32_SURFACE,
                 _ => "extra_instance_extension",
             };
             return Err(E::MissingBaselineFeature(tag));
@@ -424,11 +493,12 @@ mod tests {
     use viberden_gpu_core::MAX_TARGET_DIMENSION;
 
     use super::{
-        InstanceAvail, MAX_CAPTURED_VALIDATION_MESSAGES, MAX_VALIDATION_MESSAGE_BYTES,
-        ValidationReport, ValidationSinkInner, VkHeadlessConfig, build_device_facts,
-        check_instance_api_version, check_validation_report, cstr_str, debug_messenger_info,
-        debug_utils_callback, is_graphics_queue_family, merge_layer_extensions,
-        physical_device_rank, select_physical_device, to_cstrings, truncate_utf8,
+        HeadlessSurfaceKind, InstanceAvail, MAX_CAPTURED_VALIDATION_MESSAGES,
+        MAX_VALIDATION_MESSAGE_BYTES, ValidationReport, ValidationSinkInner, VkHeadlessConfig,
+        build_device_facts, check_instance_api_version, check_validation_report, cstr_str,
+        debug_messenger_info, debug_utils_callback, is_graphics_queue_family,
+        merge_layer_extensions, physical_device_rank, select_headless_surface_kind,
+        select_physical_device, to_cstrings, truncate_utf8, validate_win32_window_extent,
         verify_device_exts, verify_instance_reqs, vk_err,
     };
     use crate::{
@@ -542,6 +612,102 @@ mod tests {
     }
 
     #[test]
+    fn headless_surface_selection_and_win32_extent_validation_fail_closed() {
+        let head = s("VK_EXT_headless_surface");
+        let win32 = s("VK_KHR_win32_surface");
+        let surf = s("VK_KHR_surface");
+
+        assert_eq!(
+            HeadlessSurfaceKind::ExtHeadlessSurface.as_str(),
+            "VK_EXT_headless_surface"
+        );
+        assert_eq!(
+            HeadlessSurfaceKind::Win32HiddenWindow.as_str(),
+            "VK_KHR_win32_surface"
+        );
+        assert_eq!(
+            HeadlessSurfaceKind::ExtHeadlessSurface.to_string(),
+            "VK_EXT_headless_surface"
+        );
+        assert_eq!(
+            HeadlessSurfaceKind::Win32HiddenWindow.to_string(),
+            "VK_KHR_win32_surface"
+        );
+
+        // Prefers VK_EXT_headless_surface whenever exposed, even when Win32 fallback is allowed.
+        for allow_win32 in [false, true] {
+            assert_eq!(
+                select_headless_surface_kind(
+                    &[surf.clone(), head.clone(), win32.clone()],
+                    allow_win32,
+                ),
+                Ok(HeadlessSurfaceKind::ExtHeadlessSurface)
+            );
+        }
+        // Falls back to Win32 hidden window only when allow_win32_fallback is enabled.
+        assert_eq!(
+            select_headless_surface_kind(&[surf.clone(), win32.clone()], true),
+            Ok(HeadlessSurfaceKind::Win32HiddenWindow)
+        );
+        assert_eq!(
+            select_headless_surface_kind(&[surf.clone(), win32], false),
+            Err(VkBackendError::MissingBaselineFeature(
+                "VK_EXT_headless_surface"
+            ))
+        );
+        // Neither surface available fails closed with the platform-appropriate missing tag.
+        assert_eq!(
+            select_headless_surface_kind(std::slice::from_ref(&surf), true),
+            Err(VkBackendError::MissingBaselineFeature(
+                "VK_KHR_win32_surface"
+            ))
+        );
+        assert_eq!(
+            select_headless_surface_kind(&[surf], false),
+            Err(VkBackendError::MissingBaselineFeature(
+                "VK_EXT_headless_surface"
+            ))
+        );
+
+        // Win32 window extent validation enforces 1..=min(max_dim, i32::MAX).
+        assert_eq!(validate_win32_window_extent(1, 1, 8192), Ok((1, 1)));
+        assert_eq!(
+            validate_win32_window_extent(8192, 4096, 8192),
+            Ok((8192, 4096))
+        );
+        assert_eq!(
+            validate_win32_window_extent(4096, 8192, 8192),
+            Ok((4096, 8192))
+        );
+        let max_i32 = u32::try_from(i32::MAX).unwrap();
+        assert_eq!(
+            validate_win32_window_extent(max_i32, 64, u32::MAX),
+            Ok((i32::MAX, 64))
+        );
+        assert_eq!(
+            validate_win32_window_extent(64, max_i32, u32::MAX),
+            Ok((64, i32::MAX))
+        );
+        let over_i32 = max_i32.saturating_add(1);
+        for (w, h, max_d) in [
+            (0, 64, 8192),
+            (64, 0, 8192),
+            (8193, 64, 8192),
+            (64, 8193, 8192),
+            (over_i32, 64, u32::MAX),
+            (64, over_i32, u32::MAX),
+        ] {
+            assert_eq!(
+                validate_win32_window_extent(w, h, max_d),
+                Err(VkBackendError::InvalidSwapchainExtent {
+                    width: w,
+                    height: h
+                })
+            );
+        }
+    }
+
+    #[test]
     fn verify_instance_and_device_requirements_fail_closed() {
         let reqs_val =
             VkExtensionRequests::for_session(true, true, &["VK_EXT_custom"], &[]).unwrap();
@@ -561,11 +727,12 @@ mod tests {
             vfeat.clone(),
             custom,
         ];
+        let k_head = HeadlessSurfaceKind::ExtHeadlessSurface;
 
-        let ok = verify_instance_reqs(&all_layers, &all_exts, &reqs_val, true).unwrap();
+        let ok = verify_instance_reqs(&all_layers, &all_exts, &reqs_val, true, k_head).unwrap();
         assert!(ok.val_layer && ok.debug && ok.headless);
         assert_eq!(
-            verify_instance_reqs(&[], &all_exts, &reqs_val, true).err(),
+            verify_instance_reqs(&[], &all_exts, &reqs_val, true, k_head).err(),
             Some(VkBackendError::ValidationLayerUnavailable(
                 VALIDATION_LAYER_NAME
             ))
@@ -575,7 +742,8 @@ mod tests {
                 &all_layers,
                 &[surf.clone(), head.clone(), vfeat.clone()],
                 &reqs_val,
-                true
+                true,
+                k_head,
             )
             .err(),
             Some(VkBackendError::ValidationLayerUnavailable(
@@ -587,7 +755,8 @@ mod tests {
                 &all_layers,
                 &[surf.clone(), head.clone(), dbg.clone()],
                 &reqs_val,
-                true
+                true,
+                k_head,
             )
             .err(),
             Some(VkBackendError::ValidationLayerUnavailable(
@@ -595,7 +764,14 @@ mod tests {
             ))
         );
         assert_eq!(
-            verify_instance_reqs(&all_layers, &[dbg.clone(), vfeat.clone()], &reqs_val, true).err(),
+            verify_instance_reqs(
+                &all_layers,
+                &[dbg.clone(), vfeat.clone()],
+                &reqs_val,
+                true,
+                k_head,
+            )
+            .err(),
             Some(VkBackendError::MissingBaselineFeature("VK_KHR_surface"))
         );
         assert_eq!(
@@ -603,7 +779,8 @@ mod tests {
                 &all_layers,
                 &[surf.clone(), dbg.clone(), vfeat.clone()],
                 &reqs_val,
-                true
+                true,
+                k_head,
             )
             .err(),
             Some(VkBackendError::MissingBaselineFeature(
@@ -615,7 +792,8 @@ mod tests {
                 &all_layers,
                 &[surf.clone(), head.clone(), dbg, vfeat],
                 &reqs_val,
-                true
+                true,
+                k_head,
             )
             .err(),
             Some(VkBackendError::MissingBaselineFeature(
@@ -623,8 +801,26 @@ mod tests {
             ))
         );
 
-        let no_val = verify_instance_reqs(&[], &[surf, head], &reqs_noval, false).unwrap();
+        let no_val = verify_instance_reqs(&[], &[surf, head], &reqs_noval, false, k_head).unwrap();
         assert!(!no_val.val_layer && !no_val.debug && no_val.headless);
+    }
+
+    #[test]
+    fn verify_win32_instance_and_device_requirements_fail_closed() {
+        let reqs_win32 =
+            VkExtensionRequests::for_session(false, false, &["VK_KHR_win32_surface"], &[]).unwrap();
+        let (surf, win32) = (s("VK_KHR_surface"), s("VK_KHR_win32_surface"));
+        let k_win = HeadlessSurfaceKind::Win32HiddenWindow;
+
+        let ok_win32 =
+            verify_instance_reqs(&[], &[surf.clone(), win32], &reqs_win32, false, k_win).unwrap();
+        assert!(!ok_win32.val_layer && !ok_win32.debug && ok_win32.headless);
+        assert_eq!(
+            verify_instance_reqs(&[], std::slice::from_ref(&surf), &reqs_win32, false, k_win).err(),
+            Some(VkBackendError::MissingBaselineFeature(
+                "VK_KHR_win32_surface"
+            ))
+        );
 
         assert_eq!(
             verify_device_exts(

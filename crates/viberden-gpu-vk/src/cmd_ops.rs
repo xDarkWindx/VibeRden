@@ -1164,6 +1164,7 @@ mod tests {
                 &mut sc_slot,
                 &mut retired,
                 &mut hook,
+                GpuFenceSeq::ZERO,
                 64,
                 64,
                 PixelFormat::Rgba8Unorm,

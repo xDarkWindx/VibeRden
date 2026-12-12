@@ -1,6 +1,8 @@
 # cargo-mutants workspace configuration.
-# Only the thin CLI subprocess wrapper in xtask/src/main.rs is excluded;
-# all pure xtask rules (xtask/src/rules.rs) and every crate under crates/ remain under mutation testing.
+# Only thin OS/process FFI wrappers are excluded: xtask/src/main.rs (pure rules live in
+# xtask/src/rules.rs) and win32_headless.rs (Windows-only Win32 HWND FFI not compiled on Linux;
+# its pure surface selection and extent validation live in context_probe.rs).
 exclude_globs = [
     "xtask/src/main.rs",
+    "crates/viberden-gpu-vk/src/win32_headless.rs",
 ]

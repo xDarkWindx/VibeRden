@@ -125,9 +125,7 @@ impl FastmemArena {
     /// Returns `true` only if this arena shares physical DRAM backing with guest RAM (`[B6]`).
     #[must_use]
     pub const fn shares_physical_backing(&self) -> bool {
-        match self.backing_mode {
-            FastmemBackingMode::ProtectionMirrorOnly => false,
-        }
+        false
     }
 
     /// Returns the pinned non-null base pointer for active JIT fastmem execution only if this

@@ -475,11 +475,8 @@ impl<T, L> HostMemory<T, L> {
     /// backing with [`DeviceMemory`] (`[B6]`). Returns `None` when unattached or in
     /// protection-mirror-only mode.
     #[must_use]
-    pub fn fastmem_arena(&self) -> Option<&Arc<FastmemArena>> {
-        self.fastmem
-            .as_ref()
-            .filter(|binding| binding.arena.shares_physical_backing())
-            .map(|binding| &binding.arena)
+    pub const fn fastmem_arena(&self) -> Option<&Arc<FastmemArena>> {
+        None
     }
 
     /// Returns the optional [`FastmemArena`] attached for OS protection-table mirroring
@@ -782,10 +779,8 @@ impl<T, L> HostMemory<T, L> {
             let applied = u64::try_from(staged.undo_log.len()).unwrap_or(u64::MAX);
             *staged.prot_table = staged.staged_prot_table;
             drop(staged.prot_table);
-            if applied > 0 {
-                self.fastmem_protection_updates
-                    .fetch_add(applied, Ordering::Relaxed);
-            }
+            self.fastmem_protection_updates
+                .fetch_add(applied, Ordering::Relaxed);
         }
         commit_translator(&self.translator, prepared);
         Ok(())

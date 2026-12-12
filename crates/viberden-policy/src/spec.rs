@@ -426,11 +426,6 @@ impl VerifyStats {
     pub const fn is_clean(&self) -> bool {
         self.compared > 0 && self.mismatches == 0 && self.uncovered == 0
     }
-
-    /// Clears all counters back to zero.
-    pub const fn reset(&mut self) {
-        *self = Self::new();
-    }
 }
 
 impl fmt::Display for VerifyStats {
@@ -875,16 +870,22 @@ mod tests {
         assert_eq!(stats.uncovered(), 1);
         assert!(!stats.is_clean());
 
-        // Fresh reset and mismatch also breaks cleanliness and increments compared.
-        stats.reset();
-        assert_eq!(stats.compared(), 0);
-        assert_eq!(stats.total_not_compared(), 0);
+        // Monotonic mismatch also keeps cleanliness false and increments compared.
+        stats.record_mismatch();
+        assert_eq!(stats.compared(), 2);
+        assert_eq!(stats.mismatches(), 1);
+        assert_eq!(stats.uncovered(), 1);
         assert!(!stats.is_clean());
 
-        stats.record_mismatch();
-        assert_eq!(stats.compared(), 1);
-        assert_eq!(stats.mismatches(), 1);
-        assert!(!stats.is_clean());
+        // A fresh VerifyStats instance starts clean-zeroed for the next session.
+        let mut fresh = VerifyStats::new();
+        assert_eq!(fresh.compared(), 0);
+        assert_eq!(fresh.total_not_compared(), 0);
+        assert!(!fresh.is_clean());
+        fresh.record_mismatch();
+        assert_eq!(fresh.compared(), 1);
+        assert_eq!(fresh.mismatches(), 1);
+        assert!(!fresh.is_clean());
     }
 
     #[test]

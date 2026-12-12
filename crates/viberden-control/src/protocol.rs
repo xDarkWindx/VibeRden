@@ -1459,7 +1459,7 @@ mod tests {
         assert_eq!(coherent_status.non_default_policies, "present_filter=fsr1");
         assert!(coherent_status.benchmark_valid);
 
-        session.verify_stats_mut().record_mismatch();
+        session.record_verify_mismatch();
         let snap2 = session.publish_telemetry(FrameTelemetryInput::default());
         let status2 = ControlStatus::from_session(&session, &snap2).unwrap();
         assert_eq!(status2.verify_mismatches, 1);

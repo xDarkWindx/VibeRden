@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use viberden_build_info::BuildIdentity;
 use viberden_policy::{
     DetachedSurfaceMode, LogBudget, MemoryLayoutMode, PolicyId, PolicyOrigin, PolicyProblem,
-    PolicySet, ProblemSeverity, VerifyStats,
+    PolicySet, ProblemSeverity, VerifySkipReason, VerifyStats,
 };
 use viberden_types::{FrameId, Platform, PublishSeq, TitleId};
 
@@ -507,16 +507,34 @@ impl Session {
         &self.lifecycle
     }
 
-    /// Guest health counters owned by this session.
+    /// Guest health counters owned by this session (read-only snapshot; mutated only via monotonic
+    /// `record_*` methods so health faults cannot be cleared within a session).
     #[must_use]
     pub const fn health(&self) -> &GuestHealth {
         &self.health
     }
 
-    /// Mutable access to guest health counters.
-    #[must_use]
-    pub const fn health_mut(&mut self) -> &mut GuestHealth {
-        &mut self.health
+    /// Monotonically records one guest `svcBreak` occurrence (permanently invalidating benchmarks
+    /// for this session).
+    pub const fn record_svc_break(&mut self) {
+        self.health.record_svc_break();
+    }
+
+    /// Monotonically records one guest unmapped memory fault.
+    pub const fn record_unmapped_fault(&mut self) {
+        self.health.record_unmapped_fault();
+    }
+
+    /// Monotonically records one session out-of-memory allocation failure (permanently invalidating
+    /// benchmarks for this session).
+    pub const fn record_oom_alloc_failure(&mut self) {
+        self.health.record_oom_alloc_failure();
+    }
+
+    /// Monotonically records one host GPU device error (permanently invalidating benchmarks for
+    /// this session).
+    pub const fn record_gpu_device_error(&mut self) {
+        self.health.record_gpu_device_error();
     }
 
     /// Returns `true` iff no fatal guest faults or `verify` mismatches occurred.
@@ -542,16 +560,32 @@ impl Session {
         &self.intrusive_tools
     }
 
-    /// Session `verify` coverage statistics.
+    /// Session `verify` coverage statistics (read-only snapshot; mutated only via monotonic
+    /// `record_verify_*` methods).
     #[must_use]
     pub const fn verify_stats(&self) -> &VerifyStats {
         &self.verify_stats
     }
 
-    /// Mutable access to session `verify` coverage statistics.
-    #[must_use]
-    pub const fn verify_stats_mut(&mut self) -> &mut VerifyStats {
-        &mut self.verify_stats
+    /// Monotonically records one matching `verify` comparison against `exact`.
+    pub const fn record_verify_match(&mut self) {
+        self.verify_stats.record_compared_match();
+    }
+
+    /// Monotonically records one `verify` mismatch against `exact` (permanently invalidating
+    /// benchmarks for this session).
+    pub const fn record_verify_mismatch(&mut self) {
+        self.verify_stats.record_mismatch();
+    }
+
+    /// Monotonically records one fast-path operation outside the covered `verify` domain.
+    pub const fn record_verify_uncovered(&mut self) {
+        self.verify_stats.record_uncovered();
+    }
+
+    /// Monotonically records one eligible operation skipped from `verify` comparison, by reason.
+    pub const fn record_verify_not_compared(&mut self, reason: VerifySkipReason) {
+        self.verify_stats.record_not_compared(reason);
     }
 
     /// Session-owned log throttle budgets.
@@ -1188,11 +1222,11 @@ mod tests {
         assert_eq!(s1.effective_memory_layout_gib(), 12);
         assert_eq!(s1.guest_app_core_count(), 6);
 
-        // Mutate s1 counters and verify startup header block includes all §10.2 fields.
-        s1.health_mut().record_svc_break();
-        s1.health_mut().record_svc_break();
+        // Mutate s1 counters monotonically and verify startup header block includes all §10.2 fields.
+        s1.record_svc_break();
+        s1.record_svc_break();
         assert_eq!(s1.health().svc_breaks(), 2);
-        s1.verify_stats_mut().record_compared_match();
+        s1.record_verify_match();
         let _ = s1.log_budgets_mut().unmapped_access.record();
         assert_eq!(s1.verify_stats().compared(), 1);
         assert_eq!(s1.log_budgets().unmapped_access.total(), 1);
@@ -1574,7 +1608,7 @@ mod tests {
         );
 
         assert!(session.is_healthy());
-        session.verify_stats_mut().record_mismatch();
+        session.record_verify_mismatch();
         assert!(!session.is_healthy());
         let snap2 = session.publish_telemetry(FrameTelemetryInput::default());
         assert_eq!(snap2.verify_stats.mismatches(), 1);
@@ -2501,6 +2535,96 @@ mod tests {
         assert_eq!(session.current_quiescent_kind(), None);
 
         let _ = session.lifecycle().shutdown_with_clock(
+            false,
+            || 0,
+            PhaseReport::default,
+            PhaseReport::default,
+            PhaseReport::default,
+        );
+    }
+
+    #[test]
+    fn c4_invalidated_session_stays_invalid_until_shutdown_and_next_starts_clean() {
+        use viberden_policy::VerifySkipReason;
+
+        let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let open_cfg = |name: &str| SessionConfig {
+            title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+            title_name: String::from(name),
+            platform: Platform::Switch2,
+            title_profile: vec![],
+            has_user_profile: false,
+            intrusive_tools: IntrusiveTools::none(),
+            storage_roots: SessionStorageRoots::default_virtual(),
+            host_fs: Arc::new(MemoryHostFs::new()),
+        };
+
+        let mut s1 = rt.open_session(open_cfg("Invalidated")).unwrap();
+        assert!(s1.lifecycle().begin());
+        assert!(s1.is_healthy());
+        assert!(
+            s1.publish_telemetry(FrameTelemetryInput::default())
+                .benchmark_valid
+        );
+
+        s1.record_svc_break();
+        s1.record_unmapped_fault();
+        s1.record_oom_alloc_failure();
+        s1.record_gpu_device_error();
+        s1.record_verify_match();
+        s1.record_verify_mismatch();
+        s1.record_verify_uncovered();
+        s1.record_verify_not_compared(VerifySkipReason::SampledOut);
+
+        assert!(!s1.is_healthy());
+        assert_eq!(s1.health().svc_breaks(), 1);
+        assert_eq!(s1.health().unmapped_faults(), 1);
+        assert_eq!(s1.health().oom_alloc_failures(), 1);
+        assert_eq!(s1.health().gpu_device_errors(), 1);
+        assert_eq!(s1.verify_stats().compared(), 2);
+        assert_eq!(s1.verify_stats().mismatches(), 1);
+        assert_eq!(s1.verify_stats().uncovered(), 1);
+        assert_eq!(
+            s1.verify_stats().not_compared(VerifySkipReason::SampledOut),
+            1
+        );
+
+        // Session stays invalidated across subsequent publishes and through shutdown.
+        let snap1 = s1.publish_telemetry(FrameTelemetryInput::default());
+        assert!(!snap1.benchmark_valid);
+        let timings = s1
+            .lifecycle()
+            .shutdown_with_clock(
+                false,
+                || 0,
+                PhaseReport::default,
+                PhaseReport::default,
+                PhaseReport::default,
+            )
+            .unwrap();
+        assert!(
+            s1.format_shutdown_log_line(&timings)
+                .contains("benchmark_valid=false")
+        );
+        drop(s1);
+
+        // Next session starts 100% clean.
+        let mut s2 = rt.open_session(open_cfg("Fresh")).unwrap();
+        assert!(s2.lifecycle().begin());
+        assert!(s2.is_healthy());
+        assert_eq!(s2.health().svc_breaks(), 0);
+        assert_eq!(s2.health().unmapped_faults(), 0);
+        assert_eq!(s2.health().oom_alloc_failures(), 0);
+        assert_eq!(s2.health().gpu_device_errors(), 0);
+        assert_eq!(s2.verify_stats().compared(), 0);
+        assert_eq!(s2.verify_stats().mismatches(), 0);
+        assert_eq!(s2.verify_stats().uncovered(), 0);
+        assert_eq!(s2.verify_stats().total_not_compared(), 0);
+        assert!(
+            s2.publish_telemetry(FrameTelemetryInput::default())
+                .benchmark_valid
+        );
+        let _ = s2.lifecycle().shutdown_with_clock(
             false,
             || 0,
             PhaseReport::default,

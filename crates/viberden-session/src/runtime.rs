@@ -6,6 +6,7 @@
 //!   [`VerifyStats`], and [`SessionLogBudgets`], starting 100% clean on every title launch.
 //! - [`ThreadRole::placement`] centralizes thread naming, priority, and `QuietPrebuild` isolation.
 
+use std::error::Error;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,7 +18,7 @@ use viberden_policy::{
     DetachedSurfaceMode, LogBudget, MemoryLayoutMode, PolicyBoundary, PolicyId, PolicyOrigin,
     PolicyProblem, PolicySet, ProblemSeverity, VerifySkipReason, VerifyStats,
 };
-use viberden_types::{FrameId, Platform, PublishSeq, TitleId};
+use viberden_types::{ByteLen, FrameId, Platform, PublishSeq, TitleId};
 
 use crate::health::{
     FrameTelemetryInput, GuestHealth, IntrusiveTools, TelemetrySnapshot,
@@ -302,6 +303,44 @@ pub struct SessionConfig {
     pub host_fs: Arc<dyn HostFs>,
 }
 
+/// Error returned when [`Runtime::open_session`] rejects invalid session configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenSessionError {
+    /// Required host storage root validation failed (`§15`).
+    StorageRoot(HostFsError),
+    /// Requested guest DRAM layout is unsupported on the target console platform (`§6.3`).
+    UnsupportedMemoryLayout {
+        /// Target console platform (`Switch1` or `Switch2`).
+        platform: Platform,
+        /// Resolved concrete DRAM layout requested for the session.
+        requested: DramLayout,
+    },
+}
+
+impl fmt::Display for OpenSessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StorageRoot(err) => write!(f, "invalid session storage root: {err}"),
+            Self::UnsupportedMemoryLayout {
+                platform,
+                requested,
+            } => write!(
+                f,
+                "unsupported guest memory layout {requested:?} for platform {platform:?}"
+            ),
+        }
+    }
+}
+
+impl Error for OpenSessionError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::StorageRoot(err) => Some(err),
+            Self::UnsupportedMemoryLayout { .. } => None,
+        }
+    }
+}
+
 /// Process-level owner (`docs/architecture.md` §3). Holds zero per-game or per-session state.
 #[derive(Debug)]
 pub struct Runtime {
@@ -393,18 +432,37 @@ impl Runtime {
             .clone()
     }
 
-    /// Constructs a brand-new, zero-initialized [`Session`] inheriting locked `Process` policies
-    /// and validated host storage roots/filesystem handles (`§15`).
-    pub fn open_session(&mut self, config: SessionConfig) -> Result<Session, HostFsError> {
-        config.storage_roots.validate()?;
-
-        let next_num = self.sessions_opened.saturating_add(1);
-        self.sessions_opened = next_num;
-        let id = SessionId::new(NonZeroU64::new(next_num).unwrap_or(NonZeroU64::MIN));
+    /// Constructs a brand-new, zero-initialized [`Session`] inheriting locked `Process` policies,
+    /// validated host storage roots/filesystem handles (`§15`), and a platform-validated guest DRAM
+    /// layout + application memory pool (`§6.3`).
+    pub fn open_session(&mut self, config: SessionConfig) -> Result<Session, OpenSessionError> {
+        config
+            .storage_roots
+            .validate()
+            .map_err(OpenSessionError::StorageRoot)?;
 
         let resolution = self
             .process_policies
             .resolve_session(&config.title_profile, self.env_policy_raw.as_deref());
+
+        let facts = PlatformFacts::for_platform(config.platform);
+        let dram_layout = match resolution.effective.memory_layout_mode() {
+            MemoryLayoutMode::Gb4 => DramLayout::Gb4,
+            MemoryLayoutMode::Gb6 => DramLayout::Gb6,
+            MemoryLayoutMode::Gb8 => DramLayout::Gb8,
+            MemoryLayoutMode::Gb12 => DramLayout::Gb12,
+            MemoryLayoutMode::Auto => facts.default_dram_layout,
+        };
+        let Some(application_memory_bytes) = facts.application_memory_bytes(dram_layout) else {
+            return Err(OpenSessionError::UnsupportedMemoryLayout {
+                platform: config.platform,
+                requested: dram_layout,
+            });
+        };
+
+        let next_num = self.sessions_opened.saturating_add(1);
+        self.sessions_opened = next_num;
+        let id = SessionId::new(NonZeroU64::new(next_num).unwrap_or(NonZeroU64::MIN));
 
         Ok(Session {
             id,
@@ -412,6 +470,8 @@ impl Runtime {
             title_id: config.title_id,
             title_name: config.title_name,
             platform: config.platform,
+            dram_layout,
+            application_memory_bytes,
             has_user_profile: config.has_user_profile,
             policies: resolution.effective,
             policy_problems: resolution.problems,
@@ -445,6 +505,8 @@ pub struct Session {
     title_id: TitleId,
     title_name: String,
     platform: Platform,
+    dram_layout: DramLayout,
+    application_memory_bytes: ByteLen,
     has_user_profile: bool,
     policies: PolicySet,
     policy_problems: Vec<PolicyProblem>,
@@ -681,19 +743,23 @@ impl Session {
         &mut self.log_budgets
     }
 
-    /// Effective guest RAM layout in GiB, derived from `viberden-hw-spec` when `memory_layout=auto` (D3, §6.3).
+    /// Validated concrete guest DRAM layout resolved at [`Runtime::open_session`] (`§6.3`).
     #[must_use]
-    pub fn effective_memory_layout_gib(&self) -> u8 {
-        let layout = match self.policies.memory_layout_mode() {
-            MemoryLayoutMode::Gb4 => DramLayout::Gb4,
-            MemoryLayoutMode::Gb6 => DramLayout::Gb6,
-            MemoryLayoutMode::Gb8 => DramLayout::Gb8,
-            MemoryLayoutMode::Gb12 => DramLayout::Gb12,
-            MemoryLayoutMode::Auto => {
-                PlatformFacts::for_platform(self.platform).default_dram_layout
-            }
-        };
-        match layout {
+    pub const fn effective_dram_layout(&self) -> DramLayout {
+        self.dram_layout
+    }
+
+    /// Validated guest application memory pool size in bytes resolved together with
+    /// [`Self::effective_dram_layout`] at [`Runtime::open_session`] (`§6.3`).
+    #[must_use]
+    pub const fn application_memory_bytes(&self) -> ByteLen {
+        self.application_memory_bytes
+    }
+
+    /// Effective guest RAM layout in GiB, derived from the validated [`Self::effective_dram_layout`] (D3, §6.3).
+    #[must_use]
+    pub const fn effective_memory_layout_gib(&self) -> u8 {
+        match self.dram_layout {
             DramLayout::Gb4 => 4,
             DramLayout::Gb6 => 6,
             DramLayout::Gb8 => 8,
@@ -1215,15 +1281,17 @@ impl Drop for Session {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error as _;
     use std::sync::Arc;
 
     use viberden_build_info::BuildIdentity;
+    use viberden_hw_spec::DramLayout;
     use viberden_policy::{PolicyId, PolicyOrigin};
-    use viberden_types::{FrameId, Platform, PublishSeq, TitleId};
+    use viberden_types::{ByteLen, FrameId, Platform, PublishSeq, TitleId};
 
     use super::{
-        PauseState, PresentDisposition, QuiescentBoundaryKind, Runtime, SessionConfig,
-        ThreadPriorityClass, ThreadRole,
+        OpenSessionError, PauseState, PresentDisposition, QuiescentBoundaryKind, Runtime,
+        SessionConfig, ThreadPriorityClass, ThreadRole,
     };
     use crate::health::{FrameLedger, FrameTelemetryInput, IntrusiveTools};
     use crate::lifecycle::{PhaseReport, SessionDiscard, SessionExitMarker, SessionState};
@@ -1412,12 +1480,12 @@ mod tests {
             .unwrap();
         assert_eq!(noisy_sess.policy_problems().len(), 2);
 
-        // Explicit memory_layout overrides differ from each platform's `auto` fallback (Switch1=4, Switch2=12).
-        for (platform, mode, expected_gib) in [
-            (Platform::Switch2, "4gb", 4_u8),
-            (Platform::Switch2, "6gb", 6),
-            (Platform::Switch2, "8gb", 8),
-            (Platform::Switch1, "12gb", 12),
+        // Valid explicit memory_layout overrides are accepted and reflected in effective layout/pool.
+        for (platform, mode, expected_layout, expected_gib) in [
+            (Platform::Switch1, "4gb", DramLayout::Gb4, 4_u8),
+            (Platform::Switch1, "6gb", DramLayout::Gb6, 6),
+            (Platform::Switch1, "8gb", DramLayout::Gb8, 8),
+            (Platform::Switch2, "12gb", DramLayout::Gb12, 12),
         ] {
             let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
             let sess = rt
@@ -1432,8 +1500,109 @@ mod tests {
                     host_fs: Arc::new(MemoryHostFs::new()),
                 })
                 .unwrap();
+            assert_eq!(sess.effective_dram_layout(), expected_layout);
             assert_eq!(sess.effective_memory_layout_gib(), expected_gib);
         }
+    }
+
+    #[test]
+    fn open_session_validates_full_platform_dram_layout_matrix() {
+        const MIB: u64 = 1_048_576;
+        let mk_cfg = |platform, mode: &str| SessionConfig {
+            title_id: TitleId::new(1),
+            title_name: String::from("matrix"),
+            platform,
+            title_profile: vec![(String::from("memory_layout"), String::from(mode))],
+            has_user_profile: true,
+            intrusive_tools: IntrusiveTools::default(),
+            storage_roots: SessionStorageRoots::default_virtual(),
+            host_fs: Arc::new(MemoryHostFs::new()),
+        };
+
+        let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let mut expected_opened = 0_u64;
+
+        // All 6 valid (platform, memory_layout) combinations succeed and expose consistent layout,
+        // GiB, application memory pool, startup log, and telemetry snapshot values.
+        for (platform, mode, expected_layout, expected_gib, expected_pool) in [
+            (Platform::Switch1, "auto", DramLayout::Gb4, 4_u8, 3285 * MIB),
+            (Platform::Switch1, "4gb", DramLayout::Gb4, 4, 3285 * MIB),
+            (Platform::Switch1, "6gb", DramLayout::Gb6, 6, 4916 * MIB),
+            (Platform::Switch1, "8gb", DramLayout::Gb8, 8, 6547 * MIB),
+            (Platform::Switch2, "auto", DramLayout::Gb12, 12, 9809 * MIB),
+            (Platform::Switch2, "12gb", DramLayout::Gb12, 12, 9809 * MIB),
+        ] {
+            let mut session = rt.open_session(mk_cfg(platform, mode)).unwrap();
+            expected_opened = expected_opened.saturating_add(1);
+            assert_eq!(rt.sessions_opened(), expected_opened);
+            assert_eq!(session.effective_dram_layout(), expected_layout);
+            assert_eq!(session.effective_memory_layout_gib(), expected_gib);
+            assert_eq!(
+                session.application_memory_bytes(),
+                ByteLen::new(expected_pool)
+            );
+            assert!(
+                session
+                    .format_startup_log_block()
+                    .contains(&format!("mem_gib={expected_gib}"))
+            );
+            let telemetry = session.publish_telemetry(FrameTelemetryInput::default());
+            assert_eq!(telemetry.effective_memory_layout_gib, expected_gib);
+
+            assert!(session.lifecycle().begin());
+            assert!(
+                session
+                    .lifecycle()
+                    .shutdown_with_clock(
+                        false,
+                        || 0,
+                        PhaseReport::default,
+                        PhaseReport::default,
+                        PhaseReport::default,
+                    )
+                    .is_some()
+            );
+        }
+
+        // All 4 invalid (platform, memory_layout) combinations fail closed without incrementing
+        // `sessions_opened()`.
+        for (platform, mode, requested) in [
+            (Platform::Switch1, "12gb", DramLayout::Gb12),
+            (Platform::Switch2, "4gb", DramLayout::Gb4),
+            (Platform::Switch2, "6gb", DramLayout::Gb6),
+            (Platform::Switch2, "8gb", DramLayout::Gb8),
+        ] {
+            assert_eq!(
+                rt.open_session(mk_cfg(platform, mode)).unwrap_err(),
+                OpenSessionError::UnsupportedMemoryLayout {
+                    platform,
+                    requested,
+                }
+            );
+            assert_eq!(rt.sessions_opened(), expected_opened);
+        }
+    }
+
+    #[test]
+    fn open_session_error_display_and_source() {
+        let root_err = OpenSessionError::StorageRoot(HostFsError::InvalidRoot("save_root"));
+        let root_msg = root_err.to_string();
+        assert!(root_msg.contains("save_root"));
+        let root_source = root_err.source().unwrap();
+        assert_eq!(
+            root_source.to_string(),
+            HostFsError::InvalidRoot("save_root").to_string()
+        );
+
+        let layout_err = OpenSessionError::UnsupportedMemoryLayout {
+            platform: Platform::Switch1,
+            requested: DramLayout::Gb12,
+        };
+        let layout_msg = layout_err.to_string();
+        assert!(layout_msg.contains("Switch1"));
+        assert!(layout_msg.contains("Gb12"));
+        assert_ne!(root_msg, layout_msg);
+        assert!(layout_err.source().is_none());
     }
 
     #[test]
@@ -1811,7 +1980,7 @@ mod tests {
                     host_fs: Arc::clone(&host_fs) as Arc<dyn crate::source::HostFs>,
                 })
                 .unwrap_err(),
-            HostFsError::InvalidRoot("save_root")
+            OpenSessionError::StorageRoot(HostFsError::InvalidRoot("save_root"))
         );
         assert_eq!(runtime.sessions_opened(), 0);
 

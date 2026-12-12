@@ -374,6 +374,24 @@ núcleo" ao mesmo tempo corrompe estado do jogo sem nenhum erro do emulador.
     atrás de política (`gpu_threading=exact|split|verify`).
   - Se gravação Vulkan virar teto medido, uma `GpuRender` thread consome pacotes imutáveis de
     `Handle<Domain>` + parâmetros copiados emitidos por `GpuBack` — **nunca ponteiros para caches**.
+- **Trabalho de quadro em 1..N executores.** Em `exact`, executar na chamadora, sem fila.
+  Medir o custo serial em trace real antes de experimentar lotes independentes (§8.5).
+  Reservar capacidade para o quadro, separada da pré-compilação em `idle` (§8.6.1).
+  Só o Back altera caches e `PageLedger`, atribui handles e decide LRU e evicção.
+  Publicar efeitos na ordem do guest (§7.3), mesmo se os lotes terminarem fora de ordem.
+  Entregar saídas exclusivas e entradas copiadas ou protegidas contra escrita até o fim
+  da leitura. Revalidar depois não torna seguro ler RAM mutável. O Recorder segue §8.1.
+  Na gravação paralela, resolver objetos Vulkan antes de distribuir ou consultar tabela
+  estável e imutável durante a leitura. Reter recursos até a última fence (§7.4.2).
+  Cada executor usa arenas e pools Vulkan de comandos e descritores exclusivos, sob demanda
+  e com orçamento conjunto (§15). Testar primeiro command buffers primários entre passes.
+  Um dono por fila submete em ordem, preservando barreiras. Só avaliar secundários com
+  estado inicial explícito e cortes válidos para renderização, queries e sincronização.
+  Na captura, aguardar os lotes do corte por condição nomeada (§9.2). Em `StoppingGpu`,
+  encerrar os executores antes de liberar pools em `DrainingBackend`. Comparar o mesmo
+  `.vrtrace` com 1 e 2..N executores sob Validation Layers e `SYNCHRONIZATION_VALIDATION`.
+  Injetar atrasos com semente registrada, forçar conclusões invertidas e conferir ordem
+  dos efeitos, bytes e pixels (§13.1).
 - **O custo do split não é a fila, é cada consumidor que precisa de resultado visível ao guest na
   ordem.** No `Vibeden` isso virou ~10 políticas em 2 dias (`posted_blit`, `posted_buffer_ops`,
   `posted_fence`, `wfi_guest_sync`, `list_cut_*`, `coalesced_signal_wait`, `compute_sides`,
@@ -1573,7 +1591,7 @@ contra traces reais. Antes do trace, fixe só o barato e difícil de retroajusta
 
 | Fixado AGORA (Fase 0 — corretude e costuras difíceis de retroajustar) | Deliberadamente ABERTO (só após traces reais + teto medido) |
 | --- | --- |
-| Workspace Rust (`#![forbid(unsafe_code)]` vs ilhas `unsafe`), `miri`/`loom`/TSan e toolchain fixada (§2) | Ligar anéis SPSC / threads separadas (`GpuFront`, `GpuBack`, `GpuRender`) |
+| Workspace Rust (`#![forbid(unsafe_code)]` vs ilhas `unsafe`), `miri`/`loom`/TSan e toolchain fixada (§2) | Ligar anéis SPSC / threads separadas (`GpuFront`, `GpuBack`, `GpuRender`). Decidir por trace se vale distribuir lotes (§5.3), quantos executores usar e como dividir e gravar o trabalho |
 | Estado lógico explícito, esperas interrompíveis e identidade do guest (§3.1) | Implementação de save states (§9.2), formato, compressão opcional, versões, overlay de armazenamento, checkpoints em RAM, deltas e rewind. Sem vigilância permanente de escritas para esse fim antes de medir (§7.2) |
 | `Session` como dono único sem globais mutáveis + shutdown em fases (§3) | Tamanhos de tabelas/pacotes para L1D/L2, memos L1D, `UniformPool` e `const assert` numérico fino (§8.2.2) |
 | Os 10 fatos separados, unidades tipadas, chaves sem padding, `Handle<Domain>` com geração, decisão no pacote e dirty por consumidor (§2, §4) | Bitmap resumo de 2 níveis, `RangeSet` plano, `SmallVec`, bit-mixing 256 B, arenas lineares customizadas e `#[repr(align(64))]` seletivo (§8.2.2) |

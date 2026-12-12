@@ -817,6 +817,21 @@ impl PolicySet {
                 message: format!("unknown mode `{mode_name}`"),
             });
         };
+        let current = self.selections.get(id);
+        if current.origin == PolicyOrigin::SafeDowngrade {
+            let reason = current
+                .downgrade_reason
+                .as_deref()
+                .unwrap_or("unspecified safe downgrade");
+            return Err(PolicyProblem {
+                severity: ProblemSeverity::Error,
+                policy: String::from(spec.name),
+                message: format!(
+                    "cannot override safe-downgraded policy `{}` (downgraded: {reason})",
+                    spec.name
+                ),
+            });
+        }
 
         *self.selections.get_mut(id) = PolicySelection {
             mode,
@@ -1649,24 +1664,73 @@ mod tests {
                 .all(|p| p.severity == ProblemSeverity::Warning)
         );
 
-        // Trying to enable frame_gen at a quiescent boundary while gpu_threading=verify is active
-        // triggers immediate safe downgrade back to `off`.
-        let warnings = res
+        // Already safe-downgraded frame_gen refuses re-promotion via set_quiescent.
+        let err_repromote = res
             .effective
             .set_quiescent(PolicyId::FrameGen, "optical_flow", PolicyOrigin::EnvOrCli)
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(err_repromote.severity, ProblemSeverity::Error);
+        assert_eq!(err_repromote.policy, "frame_gen");
+        assert!(err_repromote.message.contains("safe-downgraded"));
         assert_eq!(res.effective.mode_name(PolicyId::FrameGen), "off");
         assert_eq!(
             res.effective.origin(PolicyId::FrameGen),
             PolicyOrigin::SafeDowngrade
         );
-        assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].policy, "frame_gen");
+        assert_eq!(res.effective.safe_downgrades(), 3);
 
-        // When required targets are already `off`, zero downgrades occur.
-        let clean = PolicySet::resolve(&[], Some("gpu_threading=verify"));
+        // When required targets are already `off(default)`, zero downgrades occur, and trying to
+        // enable frame_gen at a quiescent boundary while gpu_threading=verify is active triggers
+        // immediate safe downgrade back to `off(safe_downgrade)`.
+        let mut clean = PolicySet::resolve(&[], Some("gpu_threading=verify"));
         assert_eq!(clean.effective.safe_downgrades(), 0);
         assert_eq!(clean.problems, Vec::new());
+        let warnings = clean
+            .effective
+            .set_quiescent(PolicyId::FrameGen, "optical_flow", PolicyOrigin::EnvOrCli)
+            .unwrap();
+        assert_eq!(clean.effective.mode_name(PolicyId::FrameGen), "off");
+        assert_eq!(
+            clean.effective.origin(PolicyId::FrameGen),
+            PolicyOrigin::SafeDowngrade
+        );
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].policy, "frame_gen");
+        // Subsequent set_quiescent on the newly safe-downgraded policy is rejected without erasing downgrade.
+        assert!(
+            clean
+                .effective
+                .set_quiescent(
+                    PolicyId::FrameGen,
+                    "optical_flow",
+                    PolicyOrigin::RuntimeControl
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn set_quiescent_refuses_overriding_safe_downgraded_policy() {
+        let mut set = PolicySet::resolve(&[], Some("frame_gen=optical_flow")).effective;
+        assert_eq!(set.downgrade_to_exact(PolicyId::FrameGen, "   ").len(), 1);
+        let err = set
+            .set_quiescent(
+                PolicyId::FrameGen,
+                "optical_flow",
+                PolicyOrigin::RuntimeControl,
+            )
+            .unwrap_err();
+        assert_eq!(err.severity, ProblemSeverity::Error);
+        assert_eq!(err.policy, "frame_gen");
+        assert!(err.message.contains("unspecified safe downgrade"));
+        assert_eq!(set.mode_name(PolicyId::FrameGen), "off");
+        assert_eq!(set.origin(PolicyId::FrameGen), PolicyOrigin::SafeDowngrade);
+        // Even re-setting the exact mode cannot erase SafeDowngrade origin/reason.
+        assert!(
+            set.set_quiescent(PolicyId::FrameGen, "off", PolicyOrigin::RuntimeControl)
+                .is_err()
+        );
+        assert_eq!(set.origin(PolicyId::FrameGen), PolicyOrigin::SafeDowngrade);
     }
 
     #[test]

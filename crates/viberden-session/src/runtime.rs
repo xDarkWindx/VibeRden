@@ -160,15 +160,95 @@ impl ThreadRole {
     }
 }
 
-/// Explicit proof that a [`Session`] is at a quiescent point safe for `PolicyBoundary::Quiescent`
-/// mutations (`docs/architecture.md` §10.1).
+/// User pause lifecycle separating a pause request from observed quiescence (`docs/architecture.md` §3, §10.1).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PauseState {
+    /// Guest execution is not user-paused.
+    #[default]
+    Running,
+    /// User pause has been requested; new work admissions are blocked until all active producers
+    /// acknowledge pause and active synchronous operations return to the session owner.
+    PauseRequested {
+        /// Active producers that have not yet acknowledged the pause barrier.
+        pending_producers: u32,
+    },
+    /// Every active producer and synchronous operation has reached the pause barrier.
+    PausedObserved,
+}
+
+/// Live quiescent boundary kind observed when entering [`Session::with_quiescent_boundary`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum QuiescentPoint {
-    /// Session is `Idle` (before `begin()`) or currently paused (`Session::is_paused()`).
-    IdleOrPaused,
-    /// Session owner is executing at the frame boundary immediately after presenting `frame_id`
-    /// (must be non-zero and match `Session::last_frame_id()` while `Running`).
+pub enum QuiescentBoundaryKind {
+    /// Session is `Idle` (before `begin()`) with no pending pause or active synchronous operation.
+    Idle,
+    /// Session is `Running` and pause has been observed (user observed pause or detached-surface
+    /// pause with no pending user pause or active synchronous operation).
+    ObservedPause,
+    /// Session owner is executing at the single-use frame boundary immediately after presenting
+    /// `FrameId`, before admitting the next frame.
     FrameBoundary(FrameId),
+}
+
+/// Non-forgeable, non-`Clone`, non-`Copy` scoped capability proving the session owner is inside a
+/// validated quiescent boundary (`docs/architecture.md` §3, §10.1).
+///
+/// Can only be obtained inside [`Session::with_quiescent_boundary`]. Exiting a
+/// [`QuiescentBoundaryKind::FrameBoundary`] scope automatically expires that boundary.
+#[derive(Debug)]
+pub struct QuiescentScope<'a> {
+    session: &'a mut Session,
+    kind: QuiescentBoundaryKind,
+    _private: (),
+}
+
+impl QuiescentScope<'_> {
+    /// Returns the owning session's identifier.
+    #[must_use]
+    pub const fn session_id(&self) -> SessionId {
+        self.session.id
+    }
+
+    /// Returns the quiescent boundary kind that opened this scope.
+    #[must_use]
+    pub const fn kind(&self) -> QuiescentBoundaryKind {
+        self.kind
+    }
+
+    /// Read-only view of the owning [`Session`].
+    #[must_use]
+    pub const fn session(&self) -> &Session {
+        self.session
+    }
+
+    /// Applies one `PolicyBoundary::Quiescent` policy update after revalidating live session state
+    /// (rejecting shutdown, active synchronous ops, or mid-batch loss of quiescence).
+    pub fn set_quiescent_policy(
+        &mut self,
+        id: PolicyId,
+        mode_name: &str,
+        origin: PolicyOrigin,
+    ) -> Result<Vec<PolicyProblem>, PolicyProblem> {
+        if self.session.current_quiescent_kind() != Some(self.kind) {
+            let state = self.session.lifecycle.state();
+            return Err(PolicyProblem {
+                severity: ProblemSeverity::Error,
+                policy: String::from(id.spec().name),
+                message: format!(
+                    "quiescent boundary {:?} is no longer valid while session state is {state}",
+                    self.kind
+                ),
+            });
+        }
+        self.session.policies.set_quiescent(id, mode_name, origin)
+    }
+}
+
+impl Drop for QuiescentScope<'_> {
+    fn drop(&mut self) {
+        if matches!(self.kind, QuiescentBoundaryKind::FrameBoundary(_)) {
+            self.session.active_frame_boundary = None;
+        }
+    }
 }
 
 /// Outcome of submitting one guest present to [`Session::on_guest_present`].
@@ -329,7 +409,8 @@ impl Runtime {
             surface: SurfaceController::new(),
             storage_roots: config.storage_roots,
             host_fs: config.host_fs,
-            user_paused: false,
+            user_pause: PauseState::Running,
+            active_sync_ops: 0,
         })
     }
 }
@@ -360,7 +441,8 @@ pub struct Session {
     surface: SurfaceController,
     storage_roots: SessionStorageRoots,
     host_fs: Arc<dyn HostFs>,
-    user_paused: bool,
+    user_pause: PauseState,
+    active_sync_ops: u32,
 }
 
 impl Session {
@@ -407,7 +489,7 @@ impl Session {
     }
 
     /// Safely downgrades a policy to its exact default mode (e.g. on fallback/mitigation)
-    /// without exposing unrestricted `&mut PolicySet` access that could bypass `QuiescentPoint`
+    /// without exposing unrestricted `&mut PolicySet` access that could bypass [`QuiescentScope`]
     /// or `Process`/`Session` boundaries.
     pub fn downgrade_policy_to_exact(&mut self, id: PolicyId, reason: &str) -> Vec<PolicyProblem> {
         self.policies.downgrade_to_exact(id, reason)
@@ -644,32 +726,126 @@ impl Session {
         self.host_fs.write_root_file(root, valid, data)
     }
 
-    /// Pauses guest execution on explicit user/control request (independent of surface detach pause).
-    pub const fn pause_by_user(&mut self) {
-        self.user_paused = true;
+    /// Requests guest pause from user/control, blocking new work admissions immediately while
+    /// awaiting `active_producers` acknowledgments and synchronous owner return (`docs/architecture.md` §3).
+    pub const fn request_pause_by_user(&mut self, active_producers: u32) {
+        self.active_frame_boundary = None;
+        if matches!(self.user_pause, PauseState::Running) {
+            self.user_pause = PauseState::PauseRequested {
+                pending_producers: active_producers,
+            };
+        }
     }
 
-    /// Clears user-requested pause (session remains paused if surface is detached under `detached_surface=pause`).
+    /// Records one active producer reaching the pause barrier; returns `true` iff this transitions
+    /// the session into [`PauseState::PausedObserved`].
+    pub const fn acknowledge_producer_pause(&mut self) -> bool {
+        if let PauseState::PauseRequested { pending_producers } = self.user_pause
+            && pending_producers > 0
+        {
+            let remaining = pending_producers.saturating_sub(1);
+            if remaining == 0 && self.active_sync_ops == 0 {
+                self.user_pause = PauseState::PausedObserved;
+                return true;
+            }
+            self.user_pause = PauseState::PauseRequested {
+                pending_producers: remaining,
+            };
+        }
+        false
+    }
+
+    /// Confirms observed pause on synchronous owner return once `pending_producers == 0` and
+    /// `active_sync_ops == 0`; returns `true` iff the session transitioned to [`PauseState::PausedObserved`].
+    pub const fn confirm_pause_observed(&mut self) -> bool {
+        if matches!(
+            self.user_pause,
+            PauseState::PauseRequested {
+                pending_producers: 0
+            }
+        ) && self.active_sync_ops == 0
+        {
+            self.user_pause = PauseState::PausedObserved;
+            return true;
+        }
+        false
+    }
+
+    /// Clears user-requested/observed pause and invalidates any stale frame boundary (`docs/architecture.md` §3).
+    ///
+    /// Session remains paused if no surface is attached under `detached_surface=pause`.
     pub const fn resume_by_user(&mut self) {
-        self.user_paused = false;
+        self.user_pause = PauseState::Running;
+        self.active_frame_boundary = None;
     }
 
-    /// Returns `true` iff guest execution is currently paused (for either user or detached-surface reason).
+    /// Marks entry into a synchronous owner operation affected by quiescent policy changes,
+    /// invalidating any active frame boundary until [`Self::leave_sync_op`].
+    pub const fn enter_sync_op(&mut self) {
+        self.active_sync_ops = self.active_sync_ops.saturating_add(1);
+        self.active_frame_boundary = None;
+    }
+
+    /// Marks completion of a synchronous owner operation started via [`Self::enter_sync_op`].
+    pub const fn leave_sync_op(&mut self) {
+        self.active_sync_ops = self.active_sync_ops.saturating_sub(1);
+    }
+
+    /// Number of active synchronous owner operations currently in progress.
+    #[must_use]
+    pub const fn active_sync_ops(&self) -> u32 {
+        self.active_sync_ops
+    }
+
+    /// Current user pause state (`Running`, `PauseRequested`, or `PausedObserved`).
+    #[must_use]
+    pub const fn pause_state(&self) -> PauseState {
+        self.user_pause
+    }
+
+    /// Returns `true` iff a user pause has been requested or observed.
+    #[must_use]
+    pub const fn is_user_pause_requested(&self) -> bool {
+        !matches!(self.user_pause, PauseState::Running)
+    }
+
+    /// Returns `true` iff user pause has been observed by all active producers and the owner.
+    #[must_use]
+    pub const fn is_user_pause_observed(&self) -> bool {
+        matches!(self.user_pause, PauseState::PausedObserved)
+    }
+
+    /// Returns `true` iff the session is currently admitting new guest frames/work.
+    #[must_use]
+    pub fn admits_new_work(&self) -> bool {
+        self.lifecycle.state() == SessionState::Running
+            && matches!(self.user_pause, PauseState::Running)
+            && !self.is_detached_paused()
+    }
+
+    /// Admits the next guest frame when [`Self::admits_new_work`] holds, expiring any unused
+    /// frame boundary from the previous present.
+    pub fn begin_frame(&mut self) -> bool {
+        if !self.admits_new_work() {
+            return false;
+        }
+        self.active_frame_boundary = None;
+        true
+    }
+
+    /// Returns `true` iff guest execution is currently observed paused (for user or detached-surface reason).
     #[must_use]
     pub fn is_paused(&self) -> bool {
-        self.user_paused || self.is_detached_paused()
-    }
-
-    /// Returns `true` iff user-requested pause is active.
-    #[must_use]
-    pub const fn is_user_paused(&self) -> bool {
-        self.user_paused
+        self.is_user_pause_observed()
+            || (self.is_detached_paused()
+                && matches!(self.user_pause, PauseState::Running)
+                && self.active_sync_ops == 0)
     }
 
     /// Returns `true` iff no surface is attached and effective `detached_surface` policy is `pause`.
     ///
     /// Derived directly from live state + `PolicySet` so boot state, `downgrade_policy_to_exact`,
-    /// and `set_quiescent_policy` can never desynchronize from the effective policy (`PRINCIPLES.md`).
+    /// and quiescent policy updates can never desynchronize from the effective policy (`PRINCIPLES.md`).
     #[must_use]
     pub fn is_detached_paused(&self) -> bool {
         !self.is_surface_attached()
@@ -685,40 +861,57 @@ impl Session {
         self.last_frame_id
     }
 
-    /// Returns `true` iff this session satisfies the given [`QuiescentPoint`] proof.
+    /// Returns the currently active quiescent boundary kind, or `None` if work or pause drain is active.
     #[must_use]
-    pub fn is_at_quiescent_point(&self, point: QuiescentPoint) -> bool {
-        let state = self.lifecycle.state();
-        match point {
-            QuiescentPoint::IdleOrPaused => {
-                state == SessionState::Idle || (state == SessionState::Running && self.is_paused())
+    pub fn current_quiescent_kind(&self) -> Option<QuiescentBoundaryKind> {
+        if self.active_sync_ops > 0 {
+            return None;
+        }
+        if matches!(self.user_pause, PauseState::PauseRequested { .. }) {
+            return None;
+        }
+        match self.lifecycle.state() {
+            SessionState::Idle => Some(QuiescentBoundaryKind::Idle),
+            SessionState::Running => {
+                if self.is_user_pause_observed() || self.is_detached_paused() {
+                    Some(QuiescentBoundaryKind::ObservedPause)
+                } else {
+                    self.active_frame_boundary
+                        .map(QuiescentBoundaryKind::FrameBoundary)
+                }
             }
-            QuiescentPoint::FrameBoundary(frame_id) => {
-                state == SessionState::Running && self.active_frame_boundary == Some(frame_id)
-            }
+            SessionState::StoppingProducers
+            | SessionState::StoppingGpu
+            | SessionState::DrainingBackend
+            | SessionState::Stopped => None,
         }
     }
 
-    /// Updates a `Quiescent` policy on this session only when the caller holds a valid
-    /// [`QuiescentPoint`] (`Idle`, paused, or matching frame boundary; `docs/architecture.md` §10.1).
-    pub fn set_quiescent_policy(
+    /// Runs `f` with a non-forgeable [`QuiescentScope`] iff this session is currently at a live
+    /// quiescent boundary (`Idle`, `ObservedPause`, or active single-use `FrameBoundary`).
+    ///
+    /// Exiting a `FrameBoundary` scope automatically expires that boundary.
+    pub fn with_quiescent_boundary<R>(
         &mut self,
-        id: PolicyId,
-        mode_name: &str,
-        origin: PolicyOrigin,
-        point: QuiescentPoint,
-    ) -> Result<Vec<PolicyProblem>, PolicyProblem> {
-        let state = self.lifecycle.state();
-        if !self.is_at_quiescent_point(point) {
+        f: impl FnOnce(&mut QuiescentScope<'_>) -> R,
+    ) -> Result<R, PolicyProblem> {
+        let Some(kind) = self.current_quiescent_kind() else {
+            let state = self.lifecycle.state();
             return Err(PolicyProblem {
                 severity: ProblemSeverity::Error,
-                policy: String::from(id.spec().name),
+                policy: String::from("quiescent_boundary"),
                 message: format!(
-                    "cannot change quiescent policy while session state is {state} (requires Idle, pause, or matching frame boundary)"
+                    "cannot open quiescent boundary while session state is {state} (pause={:?}, active_sync_ops={})",
+                    self.user_pause, self.active_sync_ops
                 ),
             });
-        }
-        self.policies.set_quiescent(id, mode_name, origin)
+        };
+        let mut scope = QuiescentScope {
+            session: self,
+            kind,
+            _private: (),
+        };
+        Ok(f(&mut scope))
     }
 
     /// Handles one guest present without ever stalling when no presentation surface is attached (§15).
@@ -741,7 +934,12 @@ impl Session {
             .last_frame_id
             .checked_next()
             .unwrap_or(self.last_frame_id);
-        self.active_frame_boundary = Some(self.last_frame_id);
+        self.active_frame_boundary =
+            if matches!(self.user_pause, PauseState::Running) && self.active_sync_ops == 0 {
+                Some(self.last_frame_id)
+            } else {
+                None
+            };
         self.presented_frames = self.presented_frames.saturating_add(1);
         PresentDisposition::Presented(self.last_frame_id)
     }
@@ -880,7 +1078,8 @@ mod tests {
     use viberden_types::{FrameId, Platform, PublishSeq, TitleId};
 
     use super::{
-        PresentDisposition, QuiescentPoint, Runtime, SessionConfig, ThreadPriorityClass, ThreadRole,
+        PauseState, PresentDisposition, QuiescentBoundaryKind, Runtime, SessionConfig,
+        ThreadPriorityClass, ThreadRole,
     };
     use crate::health::{FrameLedger, FrameTelemetryInput, IntrusiveTools};
     use crate::lifecycle::{PhaseReport, SessionDiscard, SessionExitMarker, SessionState};
@@ -1107,7 +1306,8 @@ mod tests {
             .unwrap();
 
         assert!(!session.is_surface_attached());
-        assert!(!session.is_user_paused());
+        assert!(!session.is_user_pause_requested());
+        assert!(!session.is_user_pause_observed());
         assert!(session.is_detached_paused());
         assert!(session.is_paused());
 
@@ -1130,12 +1330,15 @@ mod tests {
         );
 
         assert!(session.lifecycle().begin());
-        session.pause_by_user();
-        assert!(session.is_user_paused());
+        session.request_pause_by_user(0);
+        assert!(session.is_user_pause_requested());
+        assert!(!session.is_user_pause_observed());
+        assert!(session.confirm_pause_observed());
+        assert!(session.is_user_pause_observed());
         assert!(session.is_detached_paused());
         assert!(session.is_paused());
 
-        // Attaching surface via unified SurfaceController lifts detached_paused ONLY; user_paused stays active.
+        // Attaching surface via unified SurfaceController lifts detached_paused ONLY; observed user pause stays active.
         let target = PresentTargetSpec::HeadlessTarget {
             extent: Extent2D::new(1280, 720),
         };
@@ -1146,11 +1349,11 @@ mod tests {
         assert_eq!(session.surface().active(), Some(target));
         assert!(session.is_surface_attached());
         assert!(!session.is_detached_paused());
-        assert!(session.is_user_paused());
+        assert!(session.is_user_pause_observed());
         assert!(session.is_paused());
 
         session.resume_by_user();
-        assert!(!session.is_user_paused());
+        assert!(!session.is_user_pause_requested());
         assert!(!session.is_paused());
 
         assert_eq!(
@@ -1162,7 +1365,7 @@ mod tests {
             PresentDisposition::Presented(FrameId::new(2))
         );
 
-        // Detach again via SurfaceController, then switch quiescent policy to `discard`.
+        // Detach again via SurfaceController, then switch non-downgraded quiescent policy to `discard`.
         assert_eq!(
             session.detach_surface(),
             vec![SurfaceAction::SuspendFrameGen, SurfaceAction::DetachSurface]
@@ -1171,17 +1374,19 @@ mod tests {
         assert!(session.is_detached_paused());
         assert_eq!(
             session
-                .set_quiescent_policy(
-                    PolicyId::DetachedSurface,
-                    "discard",
-                    PolicyOrigin::EnvOrCli,
-                    QuiescentPoint::IdleOrPaused,
-                )
+                .with_quiescent_boundary(|scope| {
+                    assert_eq!(scope.kind(), QuiescentBoundaryKind::ObservedPause);
+                    scope.set_quiescent_policy(
+                        PolicyId::DetachedSurface,
+                        "discard",
+                        PolicyOrigin::EnvOrCli,
+                    )
+                })
+                .unwrap()
                 .unwrap(),
             Vec::new()
         );
-        assert!(!session.is_detached_paused());
-        assert!(!session.is_paused());
+        assert!(!session.is_detached_paused() && !session.is_paused());
 
         for i in 1..=9_u64 {
             assert_eq!(
@@ -1225,7 +1430,8 @@ mod tests {
         assert!(header.contains(r#"title="Evil \"Title\"\n[Session] fake""#));
         assert_eq!(header.matches("\n[Session] ").count(), 1);
 
-        // Safe `downgrade_policy_to_exact` pauses immediately while detached ([B1]/[B4]).
+        // Safe `downgrade_policy_to_exact` pauses immediately while detached ([B1]/[B4])
+        // and refuses silent re-promotion via `QuiescentScope::set_quiescent_policy`.
         assert_eq!(
             session
                 .downgrade_policy_to_exact(PolicyId::DetachedSurface, "test fallback")
@@ -1234,20 +1440,19 @@ mod tests {
         );
         assert!(session.is_detached_paused());
         assert!(session.is_paused());
-
-        // `set_quiescent_policy(..., "discard")` while Idle unpauses immediately while detached.
-        assert!(
-            session
-                .set_quiescent_policy(
+        let repromote = session
+            .with_quiescent_boundary(|scope| {
+                scope.set_quiescent_policy(
                     PolicyId::DetachedSurface,
                     "discard",
                     PolicyOrigin::EnvOrCli,
-                    QuiescentPoint::IdleOrPaused,
                 )
-                .is_ok()
-        );
-        assert!(!session.is_detached_paused());
-        assert!(!session.is_paused());
+            })
+            .unwrap()
+            .unwrap_err();
+        assert!(repromote.message.contains("safe-downgraded"));
+        assert!(session.is_detached_paused());
+        assert!(session.is_paused());
 
         // Shutdown cleanly: Stopping* rejects with discard only; Stopped present records PostStopSubmission ([B2]).
         assert!(session.lifecycle().begin());
@@ -1317,18 +1522,21 @@ mod tests {
             session.on_guest_present(),
             PresentDisposition::Presented(FrameId::new(1))
         );
-        session.pause_by_user();
+        session.request_pause_by_user(0);
+        assert!(session.confirm_pause_observed());
         assert_eq!(session.last_error(), None);
         session.record_error("vkQueueSubmit failed");
         assert_eq!(session.last_error(), Some("vkQueueSubmit failed"));
         assert!(
             session
-                .set_quiescent_policy(
-                    PolicyId::FrameGen,
-                    "optical_flow",
-                    PolicyOrigin::EnvOrCli,
-                    QuiescentPoint::IdleOrPaused,
-                )
+                .with_quiescent_boundary(|scope| {
+                    scope.set_quiescent_policy(
+                        PolicyId::FrameGen,
+                        "optical_flow",
+                        PolicyOrigin::EnvOrCli,
+                    )
+                })
+                .unwrap()
                 .is_ok()
         );
 
@@ -1700,12 +1908,13 @@ mod tests {
             Err(crate::surface::SurfaceError::SessionNotActive)
         );
         let err = session
-            .set_quiescent_policy(
-                PolicyId::DetachedSurface,
-                "discard",
-                PolicyOrigin::EnvOrCli,
-                QuiescentPoint::IdleOrPaused,
-            )
+            .with_quiescent_boundary(|scope| {
+                scope.set_quiescent_policy(
+                    PolicyId::DetachedSurface,
+                    "discard",
+                    PolicyOrigin::EnvOrCli,
+                )
+            })
             .unwrap_err();
         assert_eq!(err.severity, viberden_policy::ProblemSeverity::Error);
         assert!(err.message.contains("Stopped"));
@@ -1857,7 +2066,7 @@ mod tests {
     }
 
     #[test]
-    fn quiescent_policy_requires_idle_pause_or_matching_frame_boundary() {
+    fn quiescent_policy_requires_idle_observed_pause_or_single_use_frame_boundary() {
         let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
         let host_fs = Arc::new(MemoryHostFs::new());
         let mut session = rt
@@ -1873,74 +2082,82 @@ mod tests {
             })
             .unwrap();
 
-        // Idle permits IdleOrPaused, rejects FrameBoundary(ZERO).
+        // Idle permits Idle scope.
         assert_eq!(session.last_frame_id(), FrameId::ZERO);
-        assert!(session.is_at_quiescent_point(QuiescentPoint::IdleOrPaused));
-        assert!(!session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::ZERO)));
+        assert_eq!(
+            session.current_quiescent_kind(),
+            Some(QuiescentBoundaryKind::Idle)
+        );
+        let expected_id = session.id();
         assert_eq!(
             session
-                .set_quiescent_policy(
-                    PolicyId::FrameGen,
-                    "optical_flow",
-                    PolicyOrigin::EnvOrCli,
-                    QuiescentPoint::IdleOrPaused,
-                )
+                .with_quiescent_boundary(|scope| {
+                    assert_eq!(scope.session_id(), expected_id);
+                    assert_eq!(scope.kind(), QuiescentBoundaryKind::Idle);
+                    assert_eq!(scope.session().title_name(), "QuiescentSession");
+                    scope.set_quiescent_policy(
+                        PolicyId::FrameGen,
+                        "optical_flow",
+                        PolicyOrigin::EnvOrCli,
+                    )
+                })
+                .unwrap()
                 .unwrap(),
             Vec::new()
         );
 
-        // Running unpaused rejects IdleOrPaused and FrameBoundary(ZERO).
+        // Running unpaused rejects quiescent boundary until a frame presents.
         assert!(session.lifecycle().begin());
-        assert!(session.is_at_quiescent_point(QuiescentPoint::IdleOrPaused));
+        assert_eq!(
+            session.current_quiescent_kind(),
+            Some(QuiescentBoundaryKind::ObservedPause)
+        );
         session
             .attach_surface(PresentTargetSpec::HeadlessTarget {
                 extent: Extent2D::new(1280, 720),
             })
             .unwrap();
-        assert!(!session.is_at_quiescent_point(QuiescentPoint::IdleOrPaused));
+        assert_eq!(session.current_quiescent_kind(), None);
         let err_run = session
-            .set_quiescent_policy(
-                PolicyId::FrameGen,
-                "off",
-                PolicyOrigin::EnvOrCli,
-                QuiescentPoint::IdleOrPaused,
-            )
+            .with_quiescent_boundary(|scope| {
+                scope.set_quiescent_policy(PolicyId::FrameGen, "off", PolicyOrigin::EnvOrCli)
+            })
             .unwrap_err();
         assert!(err_run.message.contains("Running"));
-        assert!(
-            session
-                .set_quiescent_policy(
-                    PolicyId::FrameGen,
-                    "off",
-                    PolicyOrigin::EnvOrCli,
-                    QuiescentPoint::FrameBoundary(FrameId::ZERO),
-                )
-                .is_err()
-        );
 
-        // Matching FrameBoundary accepts while unpaused; mismatched rejects.
+        // Present opens a single-use FrameBoundary(1); exiting the scope expires it immediately.
         assert_eq!(
             session.on_guest_present(),
             PresentDisposition::Presented(FrameId::new(1))
         );
         assert_eq!(session.last_frame_id(), FrameId::new(1));
-        assert!(!session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(2))));
-        assert!(session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(1))));
+        assert_eq!(
+            session.current_quiescent_kind(),
+            Some(QuiescentBoundaryKind::FrameBoundary(FrameId::new(1)))
+        );
         assert_eq!(
             session
-                .set_quiescent_policy(
-                    PolicyId::FrameGen,
-                    "off",
-                    PolicyOrigin::EnvOrCli,
-                    QuiescentPoint::FrameBoundary(FrameId::new(1)),
-                )
+                .with_quiescent_boundary(|scope| {
+                    assert_eq!(
+                        scope.kind(),
+                        QuiescentBoundaryKind::FrameBoundary(FrameId::new(1))
+                    );
+                    scope.set_quiescent_policy(PolicyId::FrameGen, "off", PolicyOrigin::EnvOrCli)
+                })
+                .unwrap()
                 .unwrap(),
             Vec::new()
         );
+        assert_eq!(session.current_quiescent_kind(), None);
+        assert!(session.with_quiescent_boundary(|_| ()).is_err());
 
-        // User pause permits IdleOrPaused; after shutdown both witnesses reject even while paused.
-        session.pause_by_user();
-        assert!(session.is_at_quiescent_point(QuiescentPoint::IdleOrPaused));
+        // After shutdown, even observed pause rejects opening a quiescent boundary.
+        session.request_pause_by_user(0);
+        assert!(session.confirm_pause_observed());
+        assert_eq!(
+            session.current_quiescent_kind(),
+            Some(QuiescentBoundaryKind::ObservedPause)
+        );
         let _ = session.lifecycle().shutdown_with_clock(
             false,
             || 0,
@@ -1948,18 +2165,208 @@ mod tests {
             PhaseReport::default,
             PhaseReport::default,
         );
-        assert!(!session.is_at_quiescent_point(QuiescentPoint::IdleOrPaused));
-        assert!(!session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(1))));
-        assert!(
-            session
-                .set_quiescent_policy(
-                    PolicyId::FrameGen,
-                    "optical_flow",
-                    PolicyOrigin::EnvOrCli,
-                    QuiescentPoint::FrameBoundary(FrameId::new(1)),
-                )
-                .is_err()
+        assert_eq!(session.current_quiescent_kind(), None);
+        assert!(session.with_quiescent_boundary(|_| ()).is_err());
+    }
+
+    #[test]
+    fn c3_pause_request_requires_producer_acks_and_sync_op_drain_before_quiescence() {
+        let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let mut session = rt
+            .open_session(SessionConfig {
+                title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+                title_name: String::from("PauseHandshake"),
+                platform: Platform::Switch2,
+                title_profile: vec![],
+                has_user_profile: false,
+                intrusive_tools: IntrusiveTools::none(),
+                storage_roots: SessionStorageRoots::default_virtual(),
+                host_fs: Arc::new(MemoryHostFs::new()),
+            })
+            .unwrap();
+        assert!(!session.admits_new_work());
+        assert!(!session.begin_frame());
+        assert!(session.lifecycle().begin());
+        assert!(!session.admits_new_work());
+        session
+            .attach_surface(PresentTargetSpec::HeadlessTarget {
+                extent: Extent2D::new(1280, 720),
+            })
+            .unwrap();
+        assert!(session.admits_new_work());
+        assert_eq!(session.pause_state(), PauseState::Running);
+
+        // Request pause with 2 active producers + 1 active sync op: admissions stop immediately,
+        // but pause is NOT observed until both producers ack AND the sync op finishes.
+        session.enter_sync_op();
+        assert_eq!(session.active_sync_ops(), 1);
+        session.request_pause_by_user(2);
+        assert_eq!(
+            session.pause_state(),
+            PauseState::PauseRequested {
+                pending_producers: 2
+            }
         );
+        assert!(!session.admits_new_work());
+        assert!(!session.begin_frame());
+        assert!(!session.is_paused());
+        assert_eq!(session.current_quiescent_kind(), None);
+        assert!(session.with_quiescent_boundary(|_| ()).is_err());
+        // Duplicate request does not clobber progress.
+        assert!(!session.acknowledge_producer_pause());
+        session.request_pause_by_user(99);
+        assert_eq!(
+            session.pause_state(),
+            PauseState::PauseRequested {
+                pending_producers: 1
+            }
+        );
+        // Second producer acks while sync op is still active -> still PauseRequested(0), not observed!
+        assert!(!session.acknowledge_producer_pause());
+        assert_eq!(
+            session.pause_state(),
+            PauseState::PauseRequested {
+                pending_producers: 0
+            }
+        );
+        assert!(!session.confirm_pause_observed());
+        assert_eq!(session.current_quiescent_kind(), None);
+
+        // Once sync op completes, confirm_pause_observed enters PausedObserved and opens quiescent scope.
+        session.leave_sync_op();
+        assert_eq!(session.active_sync_ops(), 0);
+        assert!(session.confirm_pause_observed());
+        assert_eq!(session.pause_state(), PauseState::PausedObserved);
+        assert!(!session.confirm_pause_observed());
+        assert!(session.is_paused());
+        assert_eq!(
+            session.current_quiescent_kind(),
+            Some(QuiescentBoundaryKind::ObservedPause)
+        );
+        // Sync op starting even while PausedObserved blocks quiescent boundary until it leaves.
+        session.enter_sync_op();
+        assert_eq!(session.current_quiescent_kind(), None);
+        session.leave_sync_op();
+        assert_eq!(
+            session.current_quiescent_kind(),
+            Some(QuiescentBoundaryKind::ObservedPause)
+        );
+
+        // Zero-producer request requires confirm_pause_observed(), not acknowledge_producer_pause().
+        session.resume_by_user();
+        assert!(session.admits_new_work());
+        session.request_pause_by_user(0);
+        assert!(!session.acknowledge_producer_pause());
+        assert_eq!(
+            session.pause_state(),
+            PauseState::PauseRequested {
+                pending_producers: 0
+            }
+        );
+        assert!(session.confirm_pause_observed());
+
+        // Also verify direct 2-producer transition when active_sync_ops == 0.
+        session.resume_by_user();
+        assert!(session.admits_new_work());
+        session.request_pause_by_user(2);
+        assert!(!session.acknowledge_producer_pause());
+        assert!(session.acknowledge_producer_pause());
+        assert_eq!(session.pause_state(), PauseState::PausedObserved);
+        let _ = session.lifecycle().shutdown_with_clock(
+            false,
+            || 0,
+            PhaseReport::default,
+            PhaseReport::default,
+            PhaseReport::default,
+        );
+    }
+
+    #[test]
+    fn c3_frame_boundary_expires_on_begin_frame_resume_sync_op_and_mid_scope_shutdown() {
+        let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let mut session = rt
+            .open_session(SessionConfig {
+                title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+                title_name: String::from("BoundaryExpiry"),
+                platform: Platform::Switch2,
+                title_profile: vec![],
+                has_user_profile: false,
+                intrusive_tools: IntrusiveTools::none(),
+                storage_roots: SessionStorageRoots::default_virtual(),
+                host_fs: Arc::new(MemoryHostFs::new()),
+            })
+            .unwrap();
+        assert!(session.lifecycle().begin());
+        session
+            .attach_surface(PresentTargetSpec::HeadlessTarget {
+                extent: Extent2D::new(1280, 720),
+            })
+            .unwrap();
+
+        // begin_frame() expires unused FrameBoundary(1).
+        assert_eq!(
+            session.on_guest_present(),
+            PresentDisposition::Presented(FrameId::new(1))
+        );
+        assert_eq!(
+            session.current_quiescent_kind(),
+            Some(QuiescentBoundaryKind::FrameBoundary(FrameId::new(1)))
+        );
+        assert!(session.begin_frame());
+        assert_eq!(session.current_quiescent_kind(), None);
+
+        // resume_by_user() invalidates any pre-existing FrameBoundary (audit 0530b45).
+        assert_eq!(
+            session.on_guest_present(),
+            PresentDisposition::Presented(FrameId::new(2))
+        );
+        assert_eq!(
+            session.current_quiescent_kind(),
+            Some(QuiescentBoundaryKind::FrameBoundary(FrameId::new(2)))
+        );
+        session.resume_by_user();
+        assert_eq!(session.current_quiescent_kind(), None);
+
+        // Present while PauseRequested or sync op is active does NOT open a FrameBoundary.
+        session.enter_sync_op();
+        assert_eq!(
+            session.on_guest_present(),
+            PresentDisposition::Presented(FrameId::new(3))
+        );
+        session.leave_sync_op();
+        assert_eq!(session.current_quiescent_kind(), None);
+
+        session.request_pause_by_user(1);
+        assert_eq!(
+            session.on_guest_present(),
+            PresentDisposition::Presented(FrameId::new(4))
+        );
+        session.resume_by_user();
+        assert_eq!(session.current_quiescent_kind(), None);
+
+        // Mid-scope shutdown invalidates live revalidation inside QuiescentScope::set_quiescent_policy.
+        assert_eq!(
+            session.on_guest_present(),
+            PresentDisposition::Presented(FrameId::new(5))
+        );
+        let mid_err = session
+            .with_quiescent_boundary(|scope| {
+                let _ = scope.session().lifecycle().shutdown_with_clock(
+                    false,
+                    || 0,
+                    PhaseReport::default,
+                    PhaseReport::default,
+                    PhaseReport::default,
+                );
+                scope.set_quiescent_policy(
+                    PolicyId::PresentFilter,
+                    "nearest",
+                    PolicyOrigin::RuntimeControl,
+                )
+            })
+            .unwrap()
+            .unwrap_err();
+        assert!(mid_err.message.contains("Stopped"));
     }
 
     #[test]
@@ -2036,40 +2443,41 @@ mod tests {
             extent: Extent2D::new(1920, 1080),
         };
         session.attach_surface(t1).unwrap();
+        let fb = |n| Some(QuiescentBoundaryKind::FrameBoundary(FrameId::new(n)));
 
         // 1. detach_surface + DroppedDetached + re-attach all keep old FrameBoundary invalid.
         assert_eq!(
             session.on_guest_present(),
             PresentDisposition::Presented(FrameId::new(1))
         );
-        assert!(session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(1))));
+        assert_eq!(session.current_quiescent_kind(), fb(1));
         assert_eq!(session.detach_surface().len(), 2);
-        assert!(!session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(1))));
+        assert_eq!(session.current_quiescent_kind(), None);
         assert!(matches!(
             session.on_guest_present(),
             PresentDisposition::DroppedDetached { .. }
         ));
-        assert!(!session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(1))));
+        assert_eq!(session.current_quiescent_kind(), None);
         session.attach_surface(t1).unwrap();
-        assert!(!session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(1))));
+        assert_eq!(session.current_quiescent_kind(), None);
 
         // 2. Direct attach_surface (reparent) invalidates active boundary.
         assert_eq!(
             session.on_guest_present(),
             PresentDisposition::Presented(FrameId::new(2))
         );
-        assert!(session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(2))));
+        assert_eq!(session.current_quiescent_kind(), fb(2));
         session.attach_surface(t2).unwrap();
-        assert!(!session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(2))));
+        assert_eq!(session.current_quiescent_kind(), None);
 
         // 3. Direct resize_surface invalidates active boundary.
         assert_eq!(
             session.on_guest_present(),
             PresentDisposition::Presented(FrameId::new(3))
         );
-        assert!(session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(3))));
+        assert_eq!(session.current_quiescent_kind(), fb(3));
         session.resize_surface(Extent2D::new(800, 600)).unwrap();
-        assert!(!session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(3))));
+        assert_eq!(session.current_quiescent_kind(), None);
 
         // 4. Two-phase commit_surface_plan and abort_surface_plan each invalidate active boundary.
         assert_eq!(
@@ -2079,18 +2487,18 @@ mod tests {
         let p4 = session
             .begin_resize_surface(Extent2D::new(640, 480))
             .unwrap();
-        assert!(session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(4))));
+        assert_eq!(session.current_quiescent_kind(), fb(4));
         session.commit_surface_plan(&p4).unwrap();
-        assert!(!session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(4))));
+        assert_eq!(session.current_quiescent_kind(), None);
 
         assert_eq!(
             session.on_guest_present(),
             PresentDisposition::Presented(FrameId::new(5))
         );
         let p5 = session.begin_attach_surface(t1).unwrap();
-        assert!(session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(5))));
+        assert_eq!(session.current_quiescent_kind(), fb(5));
         session.abort_surface_plan(&p5, false).unwrap();
-        assert!(!session.is_at_quiescent_point(QuiescentPoint::FrameBoundary(FrameId::new(5))));
+        assert_eq!(session.current_quiescent_kind(), None);
 
         let _ = session.lifecycle().shutdown_with_clock(
             false,

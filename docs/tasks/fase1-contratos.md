@@ -36,8 +36,9 @@ Tanto o interpretador puro (`viberden-cpu-interp`, Camada 1), o JIT (`viberden-c
   - Constantes ARMv8: `AHP_BIT = 1 << 26` (`0x0400_0000`), `DN_BIT = 1 << 25` (`0x0200_0000`), `FZ_BIT = 1 << 24` (`0x0100_0000`, `docs/architecture.md` §6.2), `RMODE_MASK = 0x00C0_0000`, `FZ16_BIT = 1 << 19` (`0x0008_0000`, ARMv8.2-FP16).
   - Métodos `const`: `new(raw: u32)`, `raw(self) -> u32`, `ahp/dn/fz/fz16(self) -> bool`, `rounding_mode(self) -> FpRoundingMode`. Preserva todos os bits brutos em `raw()` para o oráculo diferencial.
 - `Fpsr(u32)` (`#[repr(transparent)]`, `Debug`, `Default`, `Clone`, `Copy`, `PartialEq`, `Eq`, `Hash`):
-  - Constantes ARMv8: `QC_BIT = 1 << 27` (`0x0800_0000`), `IDC_BIT = 1 << 7` (`0x0000_0080`), `IXC_BIT = 1 << 4` (`0x0000_0010`), `UFC_BIT = 1 << 3` (`0x0000_0008`), `OFC_BIT = 1 << 2` (`0x0000_0004`), `DZC_BIT = 1 << 1` (`0x0000_0002`), `IOC_BIT = 1 << 0` (`0x0000_0001`), `CUMULATIVE_MASK = QC|IDC|IXC|UFC|OFC|DZC|IOC`.
-  - Métodos `const`: `new(raw: u32)`, `raw(self) -> u32`, `qc/idc/ixc/ufc/ofc/dzc/ioc(self) -> bool`, `has_any_exception(self) -> bool`, `union_flags(self, other: Self) -> Self`. Preserva bits brutos para comparação de `FPSR` no `viberden-cpu-oracle` (§6.2).
+  - Constantes ARMv8: `QC_BIT = 1 << 27` (`0x0800_0000`, saturação cumulativa SIMD), `IDC_BIT = 1 << 7` (`0x0000_0080`), `IXC_BIT = 1 << 4` (`0x0000_0010`), `UFC_BIT = 1 << 3` (`0x0000_0008`), `OFC_BIT = 1 << 2` (`0x0000_0004`), `DZC_BIT = 1 << 1` (`0x0000_0002`), `IOC_BIT = 1 << 0` (`0x0000_0001`).
+  - Máscaras distintas (`[D1]`): `EXCEPTION_MASK = IDC|IXC|UFC|OFC|DZC|IOC` (`0x0000_009F`, as 6 flags IEEE-754) e `CUMULATIVE_MASK = QC | EXCEPTION_MASK` (`0x0800_009F`).
+  - Métodos `const`: `new(raw: u32)`, `raw(self) -> u32`, `qc/idc/ixc/ufc/ofc/dzc/ioc(self) -> bool`, `has_any_exception(self) -> bool` (`EXCEPTION_MASK`), `has_any_cumulative_flag(self) -> bool` (`CUMULATIVE_MASK`), `union_cumulative(self, other: Self) -> Self` (faz OR apenas dos bits em `CUMULATIVE_MASK`, preservando bits reservados de `self`). Preserva todos os bits brutos em `raw()` para comparação de `FPSR` no `viberden-cpu-oracle` (§6.2).
 - `CpuContext` (`#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]`):
   - Campos públicos: `x: [u64; GPR_COUNT]`, `sp: u64`, `pc: GuestVAddr`, `pstate: Pstate`, `v: [u128; SIMD_COUNT]` (little-endian: lane 0 = 64 bits baixos, lane 1 = 64 bits altos), `fpcr: Fpcr`, `fpsr: Fpsr`, `tpidr_el0: u64`, `tpidrro_el0: u64`.
   - Acessores checados (sem indexação que possa dar panic): `gpr(&self, index: u8) -> Option<u64>`, `set_gpr(&mut self, index: u8, value: u64) -> bool`, `simd(&self, index: u8) -> Option<u128>`, `set_simd(&mut self, index: u8, value: u128) -> bool`, `simd_u64_pair(&self, index: u8) -> Option<[u64; 2]>`, `set_simd_u64_pair(&mut self, index: u8, pair: [u64; 2]) -> bool`.
@@ -45,7 +46,13 @@ Tanto o interpretador puro (`viberden-cpu-interp`, Camada 1), o JIT (`viberden-c
 
 #### 2. `viberden_types::cpu::halt`
 - `InterruptMask(u32)` (`#[repr(transparent)]`, `Debug`, `Default`, `Clone`, `Copy`, `PartialEq`, `Eq`, `Hash`, `Display`):
-  - Bits fechados: `NONE (0)`, `IRQ (1 << 0)`, `PAUSE (1 << 1)`, `STOP (1 << 2)`, `BREAK_LOOP (1 << 3)`, `ALL_KNOWN (0x0000_000F)`.
+  - Bits fechados e donos (`[D2]`):
+    - `NONE (0)`: nenhum sinal pendente;
+    - `IRQ (1 << 0)`: produtor = kernel/timer/IPI → consumidor = scheduler / loop do núcleo;
+    - `PAUSE (1 << 1)`: produtor = `SessionCoordinator` → consumidor = fronteira de pausa observada (§3.1, §9.2);
+    - `STOP (1 << 2)`: produtor = `SessionCoordinator` → consumidor = encerramento `StoppingProducers` (§3);
+    - `BREAK_LOOP (1 << 3)`: produtor = scheduler/debugger → consumidor = quebra local da fatia de `run()` sem IRQ externo;
+    - `ALL_KNOWN (0x0000_000F)`.
   - `from_bits(bits: u32) -> Option<Self>` falha fechado (`None`) para qualquer bit desconhecido (`PRINCIPLES.md`: nada falha em silêncio).
   - `bits(self) -> u32`, `is_empty(self) -> bool`, `contains(self, other: Self) -> bool`, `intersects(self, other: Self) -> bool`, `union(self, other: Self) -> Self`, `difference(self, other: Self) -> Self`.
 - `ActiveInterrupts(NonZeroU32)` (`#[repr(transparent)]`, `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `Hash`, `Display`):
@@ -55,13 +62,17 @@ Tanto o interpretador puro (`viberden-cpu-interp`, Camada 1), o JIT (`viberden-c
 - `InternalFaultKind` (`FfiCallbackPanic | BackendError | InvalidState`) — `Copy`, `Eq`, `Hash`, `Display`.
 - `HaltReason` (`#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]`, `Display`):
   - `StepComplete` — `step()` aposentou 1 instrução normalmente.
+  - `TicksExhausted` (`[B1]`) — término normal de orçamento determinístico de ciclos/ticks em `run()` (`InterpA64::run()` por quantum, `Dynarmic::A64::Jit::Run()` devolvendo `Dynarmic::HaltReason(0)`, relógio virtual §3.1 e `viberden-cpu-oracle` §6.2). Distinto de `StepComplete` e de `Interrupt(ActiveInterrupts)`.
   - `Interrupt(ActiveInterrupts)` — parada por sinal assíncrono/externo não-vazio.
-  - `Svc { imm: u16 }` — `SVC #imm16` (imediato arquitetural de 16 bits). **Convenção de PC:** `context.pc` já aponta para a próxima instrução (`svc_pc + 4`, igual a ARMv8 ELR_EL1 / HOS / `dynarmic`).
-  - `Breakpoint { pc: GuestVAddr, imm: u16 }` — `BRK #imm16`; `pc` é o endereço da própria instrução `BRK` (`context.pc == pc` até o kernel/debugger avançar).
-  - `UndefinedInstruction { pc: GuestVAddr, opcode: u32 }` — codificação definida pela arquitetura como indefinida/não alocada (§6.2: separada de `UnsupportedInstruction`); `pc` é o endereço da instrução faltosa.
-  - `UnsupportedInstruction { pc: GuestVAddr, opcode: u32 }` — codificação AArch64 válida ainda não implementada pelo backend (§6.2, lacuna contada); `pc` é o endereço da instrução faltosa.
-  - `MemoryFault { pc: GuestVAddr, fault: CpuMemoryFault }` — falta estruturada de memória (§6.3 item 4); `pc` é o endereço da instrução faltosa (igual a `fault.addr` em falta de fetch/NoExecute).
+  - `Svc { imm: u16 }` — `SVC #imm16` (imediato arquitetural de 16 bits). **Convenção de PC:** `context.pc == svc_pc + 4` (próxima instrução, igual a ARMv8 ELR_EL1 / HOS / `dynarmic`).
+  - `Breakpoint { pc: GuestVAddr, imm: u16 }` — `BRK #imm16`. **Convenção de PC (`[B2]`):** `context.pc == pc` (endereço da própria instrução `BRK`, até o kernel/debugger avançar; na ponte `dynarmic` do Lote 1.0.3, rebobinar `PC` para `pc` e extrair `imm16 = (opcode >> 5) & 0xFFFF` lendo o código em `pc`, `[D3]`).
+  - `UndefinedInstruction { pc: GuestVAddr, opcode: u32 }` — codificação definida pela arquitetura como indefinida/não alocada (§6.2: separada de `UnsupportedInstruction`). **Convenção de PC (`[B2]`):** `context.pc == pc` (endereço da instrução faltosa; a ponte `dynarmic` rebobina `PC` para `pc`, já que `TranslatorVisitor::RaiseException` avança `pc + 4` antes do callback).
+  - `UnsupportedInstruction { pc: GuestVAddr, opcode: u32 }` — codificação AArch64 válida ainda não implementada pelo backend (§6.2, lacuna contada). **Convenção de PC (`[B2]`):** `context.pc == pc` (endereço da instrução faltosa; mesma regra de rebobinamento na ponte `dynarmic`).
+  - `MemoryFault { pc: GuestVAddr, fault: CpuMemoryFault }` — falta estruturada de memória (§6.3 item 4). **Convenção de PC (`[B2]`):** no modo preciso — obrigatório em `exact`, `verify-base`, `verify-fast`, `InterpA64`, `NoExecuteFault` e `dynarmic` com `check_halt_on_memory_access = true` — vale `context.pc == pc` (endereço da instrução faltosa; igual a `fault.addr` em falta de fetch/NoExecute). Em eventual modo rápido futuro com `check_halt_on_memory_access = false` (proibido em `verify`), `pc` reporta a fronteira do bloco.
   - `InternalFault(InternalFaultKind)` — erro fatal interno de backend/FFI (§6.3 item 2, sem panic cruzando FFI).
+- **Regras de fronteira 1.0.1 → 1.0.3 (`[D3]`):**
+  - `Dynarmic::HaltReason::CacheInvalidation` (`IC IVAU`/`IC IALLU`) é consumido internamente em `CpuCore::run()` sem virar variante de `HaltReason` (e em `step()` resulta em `StepComplete`).
+  - Quando um `Interrupt` assíncrono concorre com parada síncrona (`Svc`, `Breakpoint`, `UndefinedInstruction`, `UnsupportedInstruction`, `MemoryFault`, `InternalFault`), `CpuCore::run()` devolve a parada síncrona preservando o bit pendente no `CpuInterruptHandle` para a próxima fronteira.
 
 ### Dono, threads e ciclo de vida
 Todos os tipos são valores puros (`Send + Sync`, sem mutabilidade interior, sem ponteiros). A posse do contexto vive na própria Guest CPU Thread; snapshots para controle/oráculo são copiados por valor (`docs/architecture.md` §5.2).

@@ -4,18 +4,18 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-12 · branch `dev` (base `main` em `fde51d3`, Etapa 1.0 + Rodada 1 Waves 1–4 integradas)
+Atualizado: 2026-12-12 · branch `dev` (base `main` em `d5f069c`, Rodada 2 Wave 1 integrada)
 
 ---
 
 ## 1. Marco atual e fila
 
-**Marco atual:** **Fase 0 em `main` (`fde51d3`) + Etapa 1.0 + Rodada 1 Waves 1–4 (`61a0afb`) 100% concluídas e aprovadas pelos dois revisores externos (`0 [B]`, 982 testes em 34 suítes, `verify_base_oracle` 20/20, `cargo xtask check` 6/6 GREEN no Windows MSVC).**
-Próximo marco: **Rodada 2 — Degrau 1A (primeiro homebrew real `nxdiag.nro`)** — em desenho paralelo (`R2-A` IPC/CMIF/TIPC/`sm:`/`ServiceGapReport`, `R2-B` serviços mínimos `fsp-srv`/`set:sys`/`time`/`applet`/`hid`, `R2-C` ABI `hbloader` + `GuestMachine` puro + `viberden-cli run`/`inspect`, `R2-D` catálogo HOS `hw-spec` + micro-NRO sintético + `[D55]`).
+**Marco atual:** **Fase 0 + Etapa 1.0 + Rodada 1 Waves 1–4 promovidas para `main` (`d5f069c`); desenhos da Rodada 2 (`revisar/fase1-rodada2-desenhos@125757b`) aprovados pelos dois revisores externos (`0 [B]`); Rodada 2 — Wave 1 integrada na `dev` (`d52f8b3`: 1034 testes em 34 suítes, `verify_base_oracle` 21/21 incluindo `[D55]`, `cargo xtask check` 6/6 GREEN no Windows MSVC).**
+Próximo marco: **Rodada 2 — Waves 2–3 (Degrau 1A: primeiro homebrew real `nxdiag.nro`)** — `ipc/{domain,gap_report,sm}`, serviços `fsp-srv`/`set:sys`/`time`/`applet`/`hid`, `svc_abi`/`runner`, `[D64]`, `viberden-cli run`/`inspect` + `HostSdFs` + `verify-base` dual-CPU.
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Fase 1 — Rodada 2 (Degrau 1A `nxdiag.nro`)** | **Em desenho paralelo (`revisar/fase1-rodada2-desenhos`)** | Revisão interna + externa dos 4 desenhos (`R2-A`–`R2-D`), seguida de implementação paralela em worktrees para executar `nxdiag.nro` (`report.json` no SD virtual) |
+| **1** | **Fase 1 — Rodada 2 (Degrau 1A `nxdiag.nro`)** | **Wave 1 na `dev` (em revisão externa); Wave 2 em andamento** | Integrar Wave 2 (`ipc`, `[D64]`, `HostSdFs`/`args`, depois `services` + `svc_abi`/`runner`) e Wave 3 (`viberden-cli run`/`inspect` + micro-NROs + `nxdiag.nro` real) |
 | **2** | **Validação física AMD (Windows)** | **Aberto (paralelo, não bloqueia Fase 1 em `exact`)** | Rodar `tools/windows/viberden.ps1 gate -Gpu amd` quando houver GPU AMD disponível; obrigatório pela porta de dois fabricantes antes de qualquer padrão relaxado |
 | **3** | **Fase 2 — Switch 2 (NX2)** | **Após critério de saída da Fase 1** | Famílias não-gráficas de `amberlith-ounce` (NPDM `0x300`, 12 GB, serviços NX2) → Pokopia → Ocarina → FE → Bananza; re-medição de otimizações adiadas (P1–P3, consolidação de pousos, residência/caches) apenas sobre traces representativos (§13.1) |
 
@@ -37,7 +37,7 @@ de escopo nesta fase: A32, desempenho em Switch 1 e compatibilidade ampla de Swi
       `svcQueryMemory`, serviços básicos, FS e bring-up `deko3d`).
 - [ ] `scarletnx/amberlith` (NRO Switch 1 / `deko3d`) passando (`cpu`, `kernel`, `display`,
       `service`, `graphics`, `blit2d`) com conferência diferencial `InterpA64` vs `dynarmic-base`
-      (`verify-base`).
+      (`verify-base`). *Refs de consulta em `Vibeden` (Degrau 1B): `e7749e51` (NEON `SQRSHL/SQDMLAL/SQRSHRN`), `bb3f4cc8` (TCS/PRET/ClipDistance), `e6822ae5` (MaxwellDMA linhas pitched invertidas e slices de volume).*
 - [ ] 1 jogo 64-bit simples de Switch 1 abrindo com imagem certa no modo `exact` (Windows + Vulkan).
 - [ ] Captura e replay determinístico (`.vrtrace`) funcionando com round-trip validado
       (`replay --record --record-from N` com hashes idênticos).

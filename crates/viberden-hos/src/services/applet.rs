@@ -343,9 +343,8 @@ impl ServiceHandler for ApplicationProxyService {
                 if let Err(rc) = validate_process_handle(req) {
                     return IpcResponse::err(rc);
                 }
-                // Raw payload: u64 reserved/pid placeholder + u32 flags (0 or 2) or u32 flags at 0..4.
-                let Some(flags) = read_u32_le(req.raw_in, 8).or_else(|| read_u32_le(req.raw_in, 0))
-                else {
+                // Raw payload: u64 reserved/pid placeholder (0..8) + u32 flags (8..12, 0 or 2).
+                let Some(flags) = read_u32_le(req.raw_in, 8) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
                 if flags != 0 && flags != 2 {
@@ -1119,5 +1118,152 @@ mod tests {
         );
         router.reclaim_session(&mut kernel, csg);
         assert!(kernel.objects().get(ev_obj1).is_err());
+
+        // Test OpenApplicationProxyWithFlags (cmd 10): flags 0 and 2 succeed, flags 1 rejected,
+        // missing handle / truncated payload rejected.
+        let mut flags2_raw = [0u8; 12];
+        flags2_raw[8..12].copy_from_slice(&2_u32.to_le_bytes());
+        let ok_flags2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            oe_sess,
+            &mut mem,
+            &build_cmif_req(
+                true,
+                &[PSEUDO_HANDLE_CURRENT_PROCESS],
+                &[],
+                &[],
+                &[],
+                &[],
+                10,
+                &flags2_raw,
+            ),
+        );
+        assert_eq!(ok_flags2.result, ResultCode::SUCCESS);
+
+        let mut bad_flags_raw = [0u8; 12];
+        bad_flags_raw[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                oe_sess,
+                &mut mem,
+                &build_cmif_req(
+                    true,
+                    &[PSEUDO_HANDLE_CURRENT_PROCESS],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    10,
+                    &bad_flags_raw,
+                ),
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                oe_sess,
+                &mut mem,
+                &build_cmif_req(true, &[], &[], &[], &[], &[], 10, &flags2_raw),
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_HANDLE
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                oe_sess,
+                &mut mem,
+                &build_cmif_req(
+                    true,
+                    &[PSEUDO_HANDLE_CURRENT_PROCESS],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    10,
+                    &[],
+                ),
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+
+        // Verify non-default OperationMode (Docked = 1) and PerformanceMode (Boost = 1).
+        {
+            let mut guard = state.lock().expect("lock");
+            guard.operation_mode = OperationMode::Docked;
+            guard.performance_mode = AppletPerformanceMode::Boost;
+        }
+        let r_csg2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        let csg2 = resolve_move_session(&kernel, r_csg2.move_handles[0]);
+        let op2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            csg2,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 5, &[]),
+        );
+        assert_eq!(op2.raw_out[0], OperationMode::Docked as u8);
+        let perf2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            csg2,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 6, &[]),
+        );
+        assert_eq!(
+            i32::from_le_bytes(perf2.raw_out[..4].try_into().expect("i32")),
+            AppletPerformanceMode::Boost as i32
+        );
+
+        // Verify empty-table sub-interfaces (3 Audio, 4 Display, 11 LibraryAppletCreator, 1000 Debug).
+        for cmd_id in [3_u32, 4, 11, 1000] {
+            let sub_resp = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                proxy,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], cmd_id, &[]),
+            );
+            assert_eq!(sub_resp.result, ResultCode::SUCCESS);
+            let sub_sess = resolve_move_session(&kernel, sub_resp.move_handles[0]);
+            let call_resp = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sub_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+            );
+            assert_eq!(call_resp.result, ResultCode::KERNEL_NOT_IMPLEMENTED);
+        }
+
+        // Direct read_u32_le boundary checks.
+        assert_eq!(
+            read_u32_le(&0x1234_5678_u32.to_le_bytes(), 0),
+            Some(0x1234_5678)
+        );
+        assert_eq!(read_u32_le(&[1, 2, 3], 0), None);
     }
 }

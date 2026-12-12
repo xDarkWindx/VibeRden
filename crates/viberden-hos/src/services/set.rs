@@ -105,7 +105,7 @@ impl Default for FirmwareVersion {
             revision_major: 1,
             revision_minor: 0,
             platform: "NX",
-            version_hash: "0000000000000000000000000000000000000000000000000000000000000000",
+            version_hash: "00000000000000000000000000000000",
             display_version: "19.0.1",
             display_title: "NintendoSDK Firmware for NX 19.0.1-1.0",
         }
@@ -419,6 +419,7 @@ mod tests {
         assert_eq!(fw1[0x04], 1);
         assert_eq!(fw1[0x05], 0);
         assert_eq!(&fw1[0x08..0x0B], b"NX\0");
+        assert_eq!(fw1[0x48], 0);
         assert_eq!(&fw1[0x68..0x6F], b"19.0.1\0");
 
         // Cmd 4 GetFirmwareVersion2 preserves revision_minor (byte 0x05 == 7).

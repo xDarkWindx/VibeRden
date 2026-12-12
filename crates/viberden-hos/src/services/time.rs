@@ -855,6 +855,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers UTC calendar conversions across epoch, leap centuries, and overflow"
+    )]
     fn timezone_location_and_calendar_conversions_and_overflow() {
         let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
         let mut router = IpcRouter::new().expect("router");
@@ -870,10 +874,72 @@ mod tests {
 
         // Permission distinction sanity check.
         assert!(!TimeServiceKind::User.can_write_local_clock());
+        assert!(!TimeServiceKind::User.can_write_timezone());
+        assert!(!TimeServiceKind::User.is_system());
         assert!(TimeServiceKind::Admin.can_write_local_clock());
         assert!(TimeServiceKind::Admin.can_write_timezone());
+        assert!(!TimeServiceKind::Admin.is_system());
+        assert!(!TimeServiceKind::System.can_write_local_clock());
+        assert!(!TimeServiceKind::System.can_write_timezone());
         assert!(TimeServiceKind::System.is_system());
-        assert!(!TimeServiceKind::User.is_system());
+        assert_eq!(
+            TimeStaticService::new(TimeServiceKind::Admin, clock).kind(),
+            TimeServiceKind::Admin
+        );
+
+        // Leap-year century boundary checks (non-leap 1900/2100 vs leap 2000 vs regular leap 2024).
+        // 1900-03-01T00:00:00Z = -2_203_891_200 -> day_of_year == 59 (not 60).
+        let y1900 = posix_to_utc_calendar_bytes(-2_203_891_200).expect("1900-03-01");
+        assert_eq!(
+            i16::from_le_bytes(y1900[0..2].try_into().expect("i16")),
+            1900
+        );
+        assert_eq!(y1900[2], 3);
+        assert_eq!(y1900[3], 1);
+        assert_eq!(
+            i32::from_le_bytes(y1900[12..16].try_into().expect("i32")),
+            59
+        );
+
+        // 2100-03-01T00:00:00Z = 4_107_542_400 -> day_of_year == 59 (not 60).
+        let y2100 = posix_to_utc_calendar_bytes(4_107_542_400).expect("2100-03-01");
+        assert_eq!(
+            i16::from_le_bytes(y2100[0..2].try_into().expect("i16")),
+            2100
+        );
+        assert_eq!(y2100[2], 3);
+        assert_eq!(y2100[3], 1);
+        assert_eq!(
+            i32::from_le_bytes(y2100[12..16].try_into().expect("i32")),
+            59
+        );
+
+        // 2000-02-29T00:00:00Z = 951_782_400 (divisible by 400 -> leap year).
+        let y2000_feb29 = posix_to_utc_calendar_bytes(951_782_400).expect("2000-02-29");
+        assert_eq!(
+            i16::from_le_bytes(y2000_feb29[0..2].try_into().expect("i16")),
+            2000
+        );
+        assert_eq!(y2000_feb29[2], 2);
+        assert_eq!(y2000_feb29[3], 29);
+        assert_eq!(
+            i32::from_le_bytes(y2000_feb29[12..16].try_into().expect("i32")),
+            59
+        );
+
+        // 2000-03-01T00:00:00Z = 951_868_800 -> day_of_year == 60.
+        let y2000_mar1 = posix_to_utc_calendar_bytes(951_868_800).expect("2000-03-01");
+        assert_eq!(
+            i32::from_le_bytes(y2000_mar1[12..16].try_into().expect("i32")),
+            60
+        );
+
+        // 2024-03-01T00:00:00Z = 1_709_251_200 -> day_of_year == 60.
+        let y2024_mar1 = posix_to_utc_calendar_bytes(1_709_251_200).expect("2024-03-01");
+        assert_eq!(
+            i32::from_le_bytes(y2024_mar1[12..16].try_into().expect("i32")),
+            60
+        );
 
         // GetTimeZoneService (cmd 3)
         let req = build_cmif_req(false, &[], &[], &[], &[], &[], 3, &[]);

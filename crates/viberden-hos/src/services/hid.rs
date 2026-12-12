@@ -226,6 +226,10 @@ mod tests {
     };
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end HID shmem lifecycle and padConfigureInput stub coverage"
+    )]
     fn hid_applet_resource_shmem_lifecycle_and_pad_configure_stubs() {
         let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
         let mut router = IpcRouter::new().expect("router");
@@ -237,8 +241,40 @@ mod tests {
         let (_gh, hid_sess) = open_direct_session(&mut kernel, &mut router, "hid");
         let mut mem = MockGuestMem::new();
 
+        // CreateAppletResource (0) validation: missing send_pid and truncated raw_in fail.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &0x42_u64.to_le_bytes()),
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                hid_sess,
+                &mut mem,
+                &build_cmif_req(true, &[], &[], &[], &[], &[], 0, &[]),
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+        assert_eq!(
+            read_u64_le(&0x1122_3344_5566_7788_u64.to_le_bytes(), 0),
+            Some(0x1122_3344_5566_7788)
+        );
+        assert_eq!(read_u64_le(&[0u8; 7], 0), None);
+        assert_eq!(AppletResource::new(0x42).aruid(), 0x42);
+
         // CreateAppletResource (0) -> IAppletResource
-        let create_req = build_cmif_req(true, &[], &[], &[], &[], &[], 0, &1_u64.to_le_bytes());
+        let create_req = build_cmif_req(true, &[], &[], &[], &[], &[], 0, &0x42_u64.to_le_bytes());
         let resp = send_cmif(
             &mut router,
             &mut kernel,

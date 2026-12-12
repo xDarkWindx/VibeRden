@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ipc::{
-    IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta, ServiceCmdStatus,
-    ServiceHandler,
+    IpcContext, IpcRequest, IpcResponse, MAX_BUFFER_COPY_BYTES_PER_DESC, OutObject, ServiceCmdMeta,
+    ServiceCmdStatus, ServiceHandler,
 };
 use crate::result::ResultCode;
 use crate::services::sd_fs::{
@@ -268,6 +268,14 @@ impl FileSystemProxy {
     pub const fn current_process_id(&self) -> Option<u64> {
         self.current_process_id
     }
+
+    fn apply_set_current_process(&mut self, caller_pid: Option<u64>) -> ResultCode {
+        let Some(pid) = caller_pid else {
+            return ResultCode::FS_INVALID_ARGUMENT;
+        };
+        self.current_process_id = Some(pid);
+        ResultCode::SUCCESS
+    }
 }
 
 impl ServiceHandler for FileSystemProxy {
@@ -286,11 +294,12 @@ impl ServiceHandler for FileSystemProxy {
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
             1 => {
-                let Some(pid) = req.caller_pid else {
-                    return IpcResponse::err(ResultCode::FS_INVALID_ARGUMENT);
-                };
-                self.current_process_id = Some(pid);
-                IpcResponse::ok()
+                let rc = self.apply_set_current_process(req.caller_pid);
+                if rc.is_success() {
+                    IpcResponse::ok()
+                } else {
+                    IpcResponse::err(rc)
+                }
             }
             18 => IpcResponse {
                 result: ResultCode::SUCCESS,
@@ -547,8 +556,24 @@ impl FileHandle {
         if size > out_cap {
             return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
         }
+        if size > MAX_BUFFER_COPY_BYTES_PER_DESC {
+            return IpcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
+        }
 
-        let mut buf = vec![0u8; size];
+        let file_size = match ctx.sd_fs().get_file_size(self.file_id) {
+            Ok(sz) => sz,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+        if offset > file_size {
+            return IpcResponse::err(ResultCode::FS_OUT_OF_RANGE);
+        }
+        if offset == file_size || size == 0 {
+            return IpcResponse::ok_raw(0_i64.to_le_bytes().to_vec());
+        }
+        let remaining = usize::try_from(file_size.saturating_sub(offset)).unwrap_or(usize::MAX);
+        let alloc_len = size.min(remaining);
+
+        let mut buf = vec![0u8; alloc_len];
         match ctx.sd_fs().read_file(self.file_id, offset, &mut buf) {
             Ok(bytes_read) => {
                 buf.truncate(bytes_read);
@@ -1281,5 +1306,382 @@ mod tests {
         router.reclaim_session(&mut kernel, d2);
         router.reclaim_session(&mut kernel, d3);
         assert_eq!(tracker_check.open_count(), 0);
+    }
+
+    #[derive(Debug)]
+    struct FlushRecordingSdFs {
+        inner: crate::services::sd_fs::MemorySdFs,
+        flushes: Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    impl crate::services::sd_fs::VirtualSdFs for FlushRecordingSdFs {
+        fn create_file(&mut self, path: &NormalizedSdPath, size: u64) -> Result<(), ResultCode> {
+            self.inner.create_file(path, size)
+        }
+        fn delete_file(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
+            self.inner.delete_file(path)
+        }
+        fn create_dir(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
+            self.inner.create_dir(path)
+        }
+        fn delete_dir(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
+            self.inner.delete_dir(path)
+        }
+        fn delete_dir_recursively(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
+            self.inner.delete_dir_recursively(path)
+        }
+        fn rename_file(
+            &mut self,
+            old: &NormalizedSdPath,
+            new: &NormalizedSdPath,
+        ) -> Result<(), ResultCode> {
+            self.inner.rename_file(old, new)
+        }
+        fn rename_dir(
+            &mut self,
+            old: &NormalizedSdPath,
+            new: &NormalizedSdPath,
+        ) -> Result<(), ResultCode> {
+            self.inner.rename_dir(old, new)
+        }
+        fn entry_type(&self, path: &NormalizedSdPath) -> Result<SdEntryType, ResultCode> {
+            self.inner.entry_type(path)
+        }
+        fn open_file(
+            &mut self,
+            path: &NormalizedSdPath,
+            mode: SdOpenMode,
+        ) -> Result<SdFileId, ResultCode> {
+            self.inner.open_file(path, mode)
+        }
+        fn close_file(&mut self, id: SdFileId) {
+            self.inner.close_file(id);
+        }
+        fn read_file(
+            &self,
+            id: SdFileId,
+            offset: u64,
+            dst: &mut [u8],
+        ) -> Result<usize, ResultCode> {
+            self.inner.read_file(id, offset, dst)
+        }
+        fn write_file(
+            &mut self,
+            id: SdFileId,
+            offset: u64,
+            src: &[u8],
+            flush: bool,
+        ) -> Result<(), ResultCode> {
+            self.flushes.lock().expect("lock").push(flush);
+            self.inner.write_file(id, offset, src, flush)
+        }
+        fn flush_file(&mut self, id: SdFileId) -> Result<(), ResultCode> {
+            self.inner.flush_file(id)
+        }
+        fn set_file_size(&mut self, id: SdFileId, size: u64) -> Result<(), ResultCode> {
+            self.inner.set_file_size(id, size)
+        }
+        fn get_file_size(&self, id: SdFileId) -> Result<u64, ResultCode> {
+            self.inner.get_file_size(id)
+        }
+        fn list_dir(
+            &self,
+            path: &NormalizedSdPath,
+            mode: SdOpenDirMode,
+        ) -> Result<Vec<SdDirEntry>, ResultCode> {
+            self.inner.list_dir(path, mode)
+        }
+        fn free_space(&self, path: &NormalizedSdPath) -> Result<u64, ResultCode> {
+            self.inner.free_space(path)
+        }
+        fn total_space(&self, path: &NormalizedSdPath) -> Result<u64, ResultCode> {
+            self.inner.total_space(path)
+        }
+    }
+
+    #[test]
+    fn fsp_b1_read_cap_option_flush_recursive_delete_and_dir_pagination() {
+        // Direct check of FileSystemProxy::current_process_id() before/after SetCurrentProcess.
+        let mut direct_proxy = FileSystemProxy::new();
+        assert_eq!(direct_proxy.current_process_id(), None);
+        assert_eq!(
+            direct_proxy.apply_set_current_process(None),
+            ResultCode::FS_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            direct_proxy.apply_set_current_process(Some(0x42)),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(direct_proxy.current_process_id(), Some(0x42));
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let flushes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut reg = crate::ipc::ServiceRegistry::new();
+        reg.register("fsp-srv", || Box::new(FileSystemProxy::new()))
+            .expect("register");
+        let mut router = IpcRouter::with_registry_and_sd(
+            reg,
+            Box::new(FlushRecordingSdFs {
+                inner: crate::services::sd_fs::MemorySdFs::new(),
+                flushes: Arc::clone(&flushes),
+            }),
+        )
+        .expect("router");
+        let (_gh, proxy_sess) = open_direct_session(&mut kernel, &mut router, "fsp-srv");
+        let mut mem = MockGuestMem::new();
+
+        let open_fs = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 18, &[]),
+        );
+        let fs_sess = resolve_move_session(&kernel, open_fs.move_handles[0]);
+
+        // CreateDirectory "/sub" and CreateFile with option == 1 (BigFile) accepted.
+        let x_sub = write_path_x(&mut mem, BUF_X0_VA, "/sub");
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fs_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[x_sub], &[], &[], &[], 2, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        let x_a = write_path_x(&mut mem, BUF_X0_VA, "/sub/a.bin");
+        let mut opt1_raw = Vec::new();
+        opt1_raw.extend_from_slice(&1_u32.to_le_bytes()); // option = 1 accepted
+        opt1_raw.extend_from_slice(&0_u32.to_le_bytes());
+        opt1_raw.extend_from_slice(&16_i64.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fs_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[x_a], &[], &[], &[], 0, &opt1_raw),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        let x_b = write_path_x(&mut mem, BUF_X0_VA, "/sub/b.bin");
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fs_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[x_b], &[], &[], &[], 0, &opt1_raw),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        // Open "/sub/a.bin" and test write flush bit (option 0 -> false, 1 -> true, 2 -> false).
+        let x_a = write_path_x(&mut mem, BUF_X0_VA, "/sub/a.bin");
+        let open_mode = SdOpenMode::READ | SdOpenMode::WRITE;
+        let open_file_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fs_sess,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[x_a],
+                &[],
+                &[],
+                &[],
+                8,
+                &open_mode.to_le_bytes(),
+            ),
+        );
+        let file_sess = resolve_move_session(&kernel, open_file_resp.move_handles[0]);
+
+        mem.write_raw(BUF_A0_VA, b"abcd");
+        let desc_a = BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: 4,
+            flags: 0,
+        };
+        for opt in [0_u32, 1, 2] {
+            let mut wraw = Vec::new();
+            wraw.extend_from_slice(&opt.to_le_bytes());
+            wraw.extend_from_slice(&0_u32.to_le_bytes());
+            wraw.extend_from_slice(&0_i64.to_le_bytes());
+            wraw.extend_from_slice(&4_i64.to_le_bytes());
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    file_sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[desc_a], &[], &[], 1, &wraw),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+        }
+        assert_eq!(*flushes.lock().expect("lock"), vec![false, true, false]);
+
+        // Read boundary: size == out_cap (4 == 4) accepted; size == out_cap + 1 (5 > 4) rejected.
+        let exact_b = BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 4,
+            flags: 0,
+        };
+        let mut r_ok = Vec::new();
+        r_ok.extend_from_slice(&0_u32.to_le_bytes());
+        r_ok.extend_from_slice(&0_u32.to_le_bytes());
+        r_ok.extend_from_slice(&0_i64.to_le_bytes());
+        r_ok.extend_from_slice(&4_i64.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                file_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[exact_b], &[], 0, &r_ok),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let mut r_over = Vec::new();
+        r_over.extend_from_slice(&0_u32.to_le_bytes());
+        r_over.extend_from_slice(&0_u32.to_le_bytes());
+        r_over.extend_from_slice(&0_i64.to_le_bytes());
+        r_over.extend_from_slice(&5_i64.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                file_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[exact_b], &[], 0, &r_over),
+            )
+            .result,
+            ResultCode::FS_INVALID_SIZE
+        );
+
+        // [B1] Read with size > MAX_BUFFER_COPY_BYTES_PER_DESC (17 MiB) returns KERNEL_OUT_OF_MEMORY
+        // cleanly without allocating.
+        let huge_size = i64::try_from(MAX_BUFFER_COPY_BYTES_PER_DESC).expect("fits i64") + 1;
+        let huge_b = BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: u64::try_from(huge_size).expect("fits u64"),
+            flags: 0,
+        };
+        let mut r_huge = Vec::new();
+        r_huge.extend_from_slice(&0_u32.to_le_bytes());
+        r_huge.extend_from_slice(&0_u32.to_le_bytes());
+        r_huge.extend_from_slice(&0_i64.to_le_bytes());
+        r_huge.extend_from_slice(&huge_size.to_le_bytes());
+        let huge_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            file_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[huge_b], &[], 0, &r_huge),
+        );
+        assert_eq!(huge_resp.result, ResultCode::KERNEL_OUT_OF_MEMORY);
+
+        router.reclaim_session(&mut kernel, file_sess);
+
+        // Directory pagination: "/sub" has 2 entries; reading into exact 1-entry buffer (0x310 B)
+        // returns 1 entry first, then 1 entry on second read.
+        let x_sub = write_path_x(&mut mem, BUF_X0_VA, "/sub");
+        let dir_mode = SdOpenDirMode::DIRECTORY | SdOpenDirMode::FILE;
+        let open_dir_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fs_sess,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[x_sub],
+                &[],
+                &[],
+                &[],
+                9,
+                &dir_mode.to_le_bytes(),
+            ),
+        );
+        let dir_sess = resolve_move_session(&kernel, open_dir_resp.move_handles[0]);
+        let one_entry_b = BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: u64::try_from(DIRECTORY_ENTRY_SIZE).expect("fits u64"),
+            flags: 0,
+        };
+        let p1 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            dir_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[one_entry_b], &[], 0, &[]),
+        );
+        assert_eq!(p1.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i64::from_le_bytes(p1.raw_out[..8].try_into().expect("i64")),
+            1
+        );
+        let p2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            dir_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[one_entry_b], &[], 0, &[]),
+        );
+        assert_eq!(p2.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i64::from_le_bytes(p2.raw_out[..8].try_into().expect("i64")),
+            1
+        );
+        router.reclaim_session(&mut kernel, dir_sess);
+
+        // DeleteDirectoryRecursively (cmd 4) removes non-empty "/sub".
+        let x_sub = write_path_x(&mut mem, BUF_X0_VA, "/sub");
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fs_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[x_sub], &[], &[], &[], 4, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fs_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[x_sub], &[], &[], &[], 7, &[]),
+            )
+            .result,
+            ResultCode::FS_PATH_NOT_FOUND
+        );
     }
 }

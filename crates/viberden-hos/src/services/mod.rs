@@ -689,4 +689,203 @@ mod tests {
         assert_eq!(fsp_resp.result, ResultCode::SUCCESS);
         assert_eq!(fsp_resp.move_handles.len(), 1);
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies metadata across all 24 HOS service/sub-interface handlers"
+    )]
+    fn all_service_handlers_expose_exact_metadata_and_service_set_shares_state() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::ipc::ServiceHandler;
+        use crate::services::sd_fs::{SdFileId, SdOpenMode};
+
+        type HandlerSpec = (
+            Box<dyn ServiceHandler>,
+            &'static str,
+            &'static str,
+            &'static [ServiceCmdMeta],
+        );
+
+        let set = ServiceSet::new();
+        assert_eq!(set.clock(), SessionClock::new());
+        // Verify dir_tracker(), applet_state(), and apm_state() return the exact shared Arcs
+        // (not fresh clones/defaults).
+        assert!(Arc::ptr_eq(&set.dir_tracker(), &set.dir_tracker()));
+        assert!(Arc::ptr_eq(&set.applet_state(), &set.applet_state()));
+        assert!(Arc::ptr_eq(&set.apm_state(), &set.apm_state()));
+
+        let dir_tracker = set.dir_tracker();
+        let applet_state = set.applet_state();
+        let apm_state = set.apm_state();
+        let clock = set.clock();
+        let rw_mode = SdOpenMode::from_raw(SdOpenMode::READ | SdOpenMode::WRITE).expect("mode");
+
+        let handlers: Vec<HandlerSpec> = vec![
+            (
+                Box::new(FileSystemProxy::with_dir_tracker(Arc::clone(&dir_tracker))),
+                "fsp-srv",
+                "fsp-srv::IFileSystemProxy",
+                fsp_srv::FSP_PROXY_COMMANDS,
+            ),
+            (
+                Box::new(FileSystem::new(Arc::clone(&dir_tracker))),
+                "fsp-srv",
+                "fsp-srv::IFileSystem",
+                fsp_srv::FSP_FILESYSTEM_COMMANDS,
+            ),
+            (
+                Box::new(FileHandle::new(SdFileId::new(1), rw_mode)),
+                "fsp-srv",
+                "fsp-srv::IFile",
+                fsp_srv::FSP_FILE_COMMANDS,
+            ),
+            (
+                Box::new(DirectoryHandle::new(Vec::new(), Arc::clone(&dir_tracker))),
+                "fsp-srv",
+                "fsp-srv::IDirectory",
+                fsp_srv::FSP_DIRECTORY_COMMANDS,
+            ),
+            (
+                Box::new(SystemSettingsServer::new()),
+                "set:sys",
+                "set:sys::ISystemSettingsServer",
+                set::SET_SYS_COMMANDS,
+            ),
+            (
+                Box::new(SettingsServer::new()),
+                "set",
+                "set::ISettingsServer",
+                set::SET_COMMANDS,
+            ),
+            (
+                Box::new(TimeStaticService::new(TimeServiceKind::User, clock)),
+                "time:u",
+                "time::IStaticService",
+                time::TIME_STATIC_COMMANDS,
+            ),
+            (
+                Box::new(TimeStaticService::new(TimeServiceKind::Admin, clock)),
+                "time:a",
+                "time::IStaticService",
+                time::TIME_STATIC_COMMANDS,
+            ),
+            (
+                Box::new(TimeStaticService::new(TimeServiceKind::System, clock)),
+                "time:s",
+                "time::IStaticService",
+                time::TIME_STATIC_COMMANDS,
+            ),
+            (
+                Box::new(SystemClock::new(TimeServiceKind::User, clock)),
+                "time:u",
+                "time::ISystemClock",
+                time::TIME_SYSTEM_CLOCK_COMMANDS,
+            ),
+            (
+                Box::new(SteadyClock::new(TimeServiceKind::User, clock)),
+                "time:u",
+                "time::ISteadyClock",
+                time::TIME_STEADY_CLOCK_COMMANDS,
+            ),
+            (
+                Box::new(TimeZoneService::new(TimeServiceKind::User)),
+                "time:u",
+                "time::ITimeZoneService",
+                time::TIME_ZONE_COMMANDS,
+            ),
+            (
+                Box::new(ApplicationProxyService::with_state(Arc::clone(
+                    &applet_state,
+                ))),
+                "appletOE",
+                "appletOE::IApplicationProxyService",
+                applet::APPLET_OE_COMMANDS,
+            ),
+            (
+                Box::new(AllSystemAppletProxiesService::with_state(Arc::clone(
+                    &applet_state,
+                ))),
+                "appletAE",
+                "appletAE::IAllSystemAppletProxiesService",
+                applet::APPLET_AE_COMMANDS,
+            ),
+            (
+                Box::new(ApplicationProxy::new("appletOE", Arc::clone(&applet_state))),
+                "appletOE",
+                "am::IApplicationProxy",
+                applet::APPLICATION_PROXY_COMMANDS,
+            ),
+            (
+                Box::new(CommonStateGetter::new(
+                    "appletOE",
+                    Arc::clone(&applet_state),
+                )),
+                "appletOE",
+                "am::ICommonStateGetter",
+                applet::COMMON_STATE_GETTER_COMMANDS,
+            ),
+            (
+                Box::new(SelfController::new("appletOE", Arc::clone(&applet_state))),
+                "appletOE",
+                "am::ISelfController",
+                applet::SELF_CONTROLLER_COMMANDS,
+            ),
+            (
+                Box::new(WindowController::new("appletOE", Arc::clone(&applet_state))),
+                "appletOE",
+                "am::IWindowController",
+                applet::WINDOW_CONTROLLER_COMMANDS,
+            ),
+            (
+                Box::new(ApplicationFunctions::new(
+                    "appletOE",
+                    Arc::clone(&applet_state),
+                )),
+                "appletOE",
+                "am::IApplicationFunctions",
+                applet::APPLICATION_FUNCTIONS_COMMANDS,
+            ),
+            (
+                Box::new(EmptyAppletSubInterface::new(
+                    "appletOE",
+                    "am::IAudioController",
+                )),
+                "appletOE",
+                "am::IAudioController",
+                &[],
+            ),
+            (
+                Box::new(HidServer::new()),
+                "hid",
+                "hid::IHidServer",
+                hid::HID_SERVER_COMMANDS,
+            ),
+            (
+                Box::new(AppletResource::new(7)),
+                "hid",
+                "hid::IAppletResource",
+                hid::HID_APPLET_RESOURCE_COMMANDS,
+            ),
+            (
+                Box::new(ApmManager::with_state(Arc::clone(&apm_state))),
+                "apm",
+                "apm::IManager",
+                stubs::APM_MANAGER_COMMANDS,
+            ),
+            (
+                Box::new(ApmSession::new(Arc::new(Mutex::new(ApmState::new())))),
+                "apm",
+                "apm::ISession",
+                stubs::APM_SESSION_COMMANDS,
+            ),
+        ];
+
+        for (handler, expected_svc, expected_iface, expected_cmds) in handlers {
+            assert_eq!(handler.service_name(), expected_svc);
+            assert_eq!(handler.interface_name(), expected_iface);
+            assert_eq!(handler.command_table(), expected_cmds);
+        }
+    }
 }

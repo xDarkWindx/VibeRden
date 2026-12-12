@@ -4077,3 +4077,457 @@ fn b2_apply_va_mapping_change_multi_item_failure_rolls_back_prior_pages() {
         Err(HostMemoryError::FastmemMirrorFaulted)
     );
 }
+
+/// `[B2]` + `[B4]` `write_physical_bytes` and `read_physical_bytes` round-trip (including a
+/// `0x1000`-byte `time` shared memory page, unaligned sub-page offsets, and cross-page writes),
+/// write-log attribution to `WriterId::HleService(0)`, ledger epoch advancement, and exclusive
+/// reservation invalidation.
+#[test]
+fn write_and_read_physical_bytes_round_trip_and_unaligned() {
+    let host = HostMemory::new(
+        small_config(4, 4, 8, 4),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let hle = WriterId::HleService(0);
+    host.register_writer(hle).unwrap();
+    host.set_current_frame_id(Some(FrameId::new(7))).unwrap();
+
+    // 1. Full 0x1000-byte `time` shared memory page written before any virtual mapping exists.
+    let time_paddr = GuestPAddr::new(PAGE.saturating_mul(2));
+    let mut time_img = vec![0_u8; usize::try_from(PAGE).unwrap()];
+    for (idx, byte) in time_img.iter_mut().enumerate() {
+        *byte = u8::try_from(idx % 251).unwrap();
+    }
+    let epoch_before = host.with_ledger_mut(|l| l.current_content_epoch()).unwrap();
+    host.write_physical_bytes(time_paddr, &time_img, hle)
+        .unwrap();
+    let mut read_back = vec![0_u8; usize::try_from(PAGE).unwrap()];
+    host.read_physical_bytes(time_paddr, &mut read_back)
+        .unwrap();
+    assert_eq!(read_back, time_img);
+    let epoch_after_time = host.with_ledger_mut(|l| l.current_content_epoch()).unwrap();
+    assert!(epoch_after_time.get() > epoch_before.get());
+
+    // 2. Unaligned sub-page write + exclusive reservation invalidation.
+    let sub_paddr = GuestPAddr::new(0x123);
+    let sub_data = [0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE, 0x42];
+    assert!(host.exclusive_monitor().mark_granule(0, sub_paddr));
+    assert!(host.exclusive_monitor().reservation_of(0).is_some());
+    host.write_physical_bytes(sub_paddr, &sub_data, hle)
+        .unwrap();
+    assert_eq!(host.exclusive_monitor().reservation_of(0), None);
+    let mut sub_out = [0_u8; 9];
+    host.read_physical_bytes(sub_paddr, &mut sub_out).unwrap();
+    assert_eq!(sub_out, sub_data);
+
+    // 3. Cross-page unaligned write spanning page 0 -> page 1.
+    let cross_paddr = GuestPAddr::new(PAGE.saturating_sub(3));
+    let cross_data = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77];
+    host.write_physical_bytes(cross_paddr, &cross_data, hle)
+        .unwrap();
+    let mut cross_out = [0_u8; 7];
+    host.read_physical_bytes(cross_paddr, &mut cross_out)
+        .unwrap();
+    assert_eq!(cross_out, cross_data);
+
+    // 4. `drain_write_log` confirms exact `(writer, paddr, len)` attribution and epochs.
+    let entries = drain_entries(&host);
+    assert_eq!(entries.len(), 3);
+    let expected = [
+        (time_paddr, ByteLen::new(PAGE)),
+        (sub_paddr, ByteLen::new(9)),
+        (cross_paddr, ByteLen::new(7)),
+    ];
+    let mut prev_epoch = epoch_before.get();
+    for (entry, (exp_paddr, exp_len)) in entries.iter().zip(expected.iter()) {
+        assert_eq!(entry.writer, hle);
+        assert_eq!(entry.paddr, *exp_paddr);
+        assert_eq!(entry.len, *exp_len);
+        assert!(entry.content_epoch.get() > prev_epoch);
+        prev_epoch = entry.content_epoch.get();
+    }
+}
+
+/// `[B2]` + `[B4]` fail-closed edge cases for `write_physical_bytes` and `read_physical_bytes`:
+/// empty slices, OOB, `u64` overflow, unregistered writer, `WriteLogFull`, and `Drained` shutdown.
+#[test]
+fn write_and_read_physical_bytes_fail_closed_edges() {
+    let dram_bytes = ByteLen::new(PAGE.saturating_mul(2));
+    let host = HostMemory::new(
+        small_config(2, 4, 1, 4),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let hle = WriterId::HleService(0);
+    let unregistered = WriterId::HleService(9);
+    host.register_writer(hle).unwrap();
+
+    // Empty slice with registered writer succeeds without touching ledger or write_log.
+    let epoch_before = host.with_ledger_mut(|l| l.current_content_epoch()).unwrap();
+    assert_eq!(
+        host.write_physical_bytes(GuestPAddr::new(0), &[], hle),
+        Ok(())
+    );
+    assert_eq!(
+        host.with_ledger_mut(|l| l.current_content_epoch()).unwrap(),
+        epoch_before
+    );
+    assert_eq!(drain_entries(&host).len(), 0);
+
+    // Empty slice with unregistered writer fails closed.
+    assert_eq!(
+        host.write_physical_bytes(GuestPAddr::new(0), &[], unregistered),
+        Err(HostMemoryError::WriterNotRegistered(unregistered))
+    );
+    // Non-empty slice with unregistered writer fails closed without modifying RAM.
+    assert_eq!(
+        host.write_physical_bytes(GuestPAddr::new(0), &[0xAA], unregistered),
+        Err(HostMemoryError::WriterNotRegistered(unregistered))
+    );
+    let mut check = [0xFF_u8; 1];
+    host.read_physical_bytes(GuestPAddr::new(0), &mut check)
+        .unwrap();
+    assert_eq!(check, [0]);
+
+    // Empty read succeeds in bounds, fails OOB past dram_bytes.
+    assert_eq!(
+        host.read_physical_bytes(GuestPAddr::new(0), &mut []),
+        Ok(())
+    );
+    assert_eq!(
+        host.read_physical_bytes(GuestPAddr::new(dram_bytes.get()), &mut []),
+        Ok(())
+    );
+    let past_end = GuestPAddr::new(dram_bytes.get().saturating_add(1));
+    assert_eq!(
+        host.read_physical_bytes(past_end, &mut []),
+        Err(HostMemoryError::PhysicalRangeOutOfBounds {
+            paddr: past_end,
+            len: ByteLen::ZERO,
+            dram_bytes,
+        })
+    );
+
+    // Non-empty OOB and u64::MAX overflow fail closed on both write and read.
+    let near_end = GuestPAddr::new(dram_bytes.get().saturating_sub(2));
+    assert_eq!(
+        host.write_physical_bytes(near_end, &[1, 2, 3], hle),
+        Err(HostMemoryError::PhysicalRangeOutOfBounds {
+            paddr: near_end,
+            len: ByteLen::new(3),
+            dram_bytes,
+        })
+    );
+    let mut oob_buf = [0_u8; 3];
+    assert_eq!(
+        host.read_physical_bytes(near_end, &mut oob_buf),
+        Err(HostMemoryError::PhysicalRangeOutOfBounds {
+            paddr: near_end,
+            len: ByteLen::new(3),
+            dram_bytes,
+        })
+    );
+    assert_eq!(
+        host.write_physical_bytes(GuestPAddr::new(u64::MAX), &[1], hle),
+        Err(HostMemoryError::PhysicalRangeOverflow {
+            paddr: GuestPAddr::new(u64::MAX),
+            len: ByteLen::new(1),
+        })
+    );
+    let mut ovf_buf = [0_u8; 1];
+    assert_eq!(
+        host.read_physical_bytes(GuestPAddr::new(u64::MAX), &mut ovf_buf),
+        Err(HostMemoryError::PhysicalRangeOverflow {
+            paddr: GuestPAddr::new(u64::MAX),
+            len: ByteLen::new(1),
+        })
+    );
+}
+
+/// `[B2]` `write_physical_bytes` fails closed on `WriteLogFull` before mutating RAM, and both
+/// `write_physical_bytes` and `read_physical_bytes` fail closed with `SessionClosing` when drained.
+#[test]
+fn write_and_read_physical_bytes_write_log_full_and_drained_fail_closed() {
+    let host = HostMemory::new(
+        small_config(2, 4, 1, 4),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let hle = WriterId::HleService(0);
+    host.register_writer(hle).unwrap();
+
+    // WriteLogFull rejects second write before mutating RAM and increments counter.
+    host.write_physical_bytes(GuestPAddr::new(0), &[0x11], hle)
+        .unwrap();
+    assert_eq!(
+        host.write_physical_bytes(GuestPAddr::new(1), &[0x22], hle),
+        Err(HostMemoryError::WriteLogFull { writer: hle })
+    );
+    assert_eq!(host.counters().write_log_full_rejections, 1);
+    let mut verify = [0_u8; 2];
+    host.read_physical_bytes(GuestPAddr::new(0), &mut verify)
+        .unwrap();
+    assert_eq!(verify, [0x11, 0x00]);
+    let _ = drain_entries(&host);
+
+    // Drained session fails closed for both empty and non-empty reads and writes.
+    host.begin_shutdown();
+    host.drain_and_close();
+    assert_eq!(host.admission_state(), AdmissionState::Drained);
+    assert_eq!(
+        host.write_physical_bytes(GuestPAddr::new(0), &[], hle),
+        Err(HostMemoryError::SessionClosing)
+    );
+    assert_eq!(
+        host.write_physical_bytes(GuestPAddr::new(0), &[0x33], hle),
+        Err(HostMemoryError::SessionClosing)
+    );
+    assert_eq!(
+        host.read_physical_bytes(GuestPAddr::new(0), &mut []),
+        Err(HostMemoryError::SessionClosing)
+    );
+    let mut drained_buf = [0_u8; 1];
+    assert_eq!(
+        host.read_physical_bytes(GuestPAddr::new(0), &mut drained_buf),
+        Err(HostMemoryError::SessionClosing)
+    );
+    assert_eq!(host.counters().shutdown_rejected_ops, 4);
+}
+
+/// `[B2]` `write_physical_bytes` triggers GPU producer land-first outside `SessionCoherenceGate`
+/// when writing across an overlapping physical page, and fails closed on retry exhaustion.
+#[test]
+fn write_physical_bytes_triggers_gpu_producer_land_first_outside_gate() {
+    let p1 = GuestPAddr::new(PAGE);
+    let hle = WriterId::HleService(0);
+    let owner = ProducerOwner::Buffer(make_buffer_handle(77));
+    let gate_was_free = Arc::new(AtomicBool::new(false));
+    let gate_free_cb = Arc::clone(&gate_was_free);
+    let host_slot: HookHostSlot = Arc::new(Mutex::new(None));
+    let host_slot_cb = Arc::clone(&host_slot);
+
+    let lander = HookLander::new(move |req| {
+        let host = host_slot_cb.lock().unwrap().clone().unwrap();
+        gate_free_cb.store(host.try_lock_gate_free(), Ordering::SeqCst);
+        let ticket = host
+            .with_ledger_mut(|l| {
+                let epoch = l.current_content_epoch();
+                build_readback_ticket(
+                    l,
+                    owner,
+                    &[ReadbackRange {
+                        paddr: GuestPAddr::new(req.page.get().saturating_mul(PAGE)),
+                        len: ByteLen::new(PAGE),
+                        staging_offset: ByteLen::ZERO,
+                    }],
+                    req.work_seq,
+                    req.fence_seq,
+                    epoch,
+                )
+            })
+            .unwrap()
+            .unwrap();
+        let staging = vec![0xAB_u8; usize::try_from(PAGE).unwrap()];
+        host.commit_readback_landing(&ticket, req.fence_seq, &[], &staging)
+            .unwrap();
+        Ok(LandOutcome::Landed)
+    });
+
+    let host =
+        Arc::new(HostMemory::new(small_config(4, 4, 8, 4), FlatGuestMap::new(), lander).unwrap());
+    *host_slot.lock().unwrap() = Some(Arc::clone(&host));
+    host.register_writer(hle).unwrap();
+
+    host.with_ledger_mut(|l| {
+        l.mark_gpu_producer(
+            owner,
+            p1,
+            ByteLen::new(PAGE),
+            WorkSeq::new(9),
+            GpuFenceSeq::new(9),
+        )
+    })
+    .unwrap()
+    .unwrap();
+
+    // Cross-page unaligned write overlapping page 0 tail and page 1 head triggers land-first.
+    let write_paddr = GuestPAddr::new(PAGE.saturating_sub(2));
+    let payload = [0x51, 0x52, 0x53, 0x54, 0x55, 0x56];
+    host.write_physical_bytes(write_paddr, &payload, hle)
+        .unwrap();
+    assert!(gate_was_free.load(Ordering::SeqCst));
+    assert_eq!(host.counters().land_first_retries, 1);
+
+    // Verify landed bytes on untouched part of page 1 (0xAB) and overwritten subrange (payload).
+    let mut out = [0_u8; 6];
+    host.read_physical_bytes(write_paddr, &mut out).unwrap();
+    assert_eq!(out, payload);
+    let mut tail = [0_u8; 4];
+    host.read_physical_bytes(GuestPAddr::new(PAGE.saturating_add(4)), &mut tail)
+        .unwrap();
+    assert_eq!(tail, [0xAB; 4]);
+
+    let entries = drain_entries(&host);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries.first().map(|e| e.writer), Some(hle));
+    assert_eq!(entries.first().map(|e| e.paddr), Some(write_paddr));
+    assert_eq!(entries.first().map(|e| e.len), Some(ByteLen::new(6)));
+
+    // Retry exhaustion when GPU producer is never cleared fails closed with ReadbackFailed.
+    let stuck_host = HostMemory::new(
+        small_config(2, 4, 8, 2),
+        FlatGuestMap::new(),
+        HookLander::new(|_| Ok(LandOutcome::Landed)),
+    )
+    .unwrap();
+    stuck_host.register_writer(hle).unwrap();
+    stuck_host
+        .with_ledger_mut(|l| {
+            l.mark_gpu_producer(
+                owner,
+                GuestPAddr::new(0),
+                ByteLen::new(PAGE),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stuck_host.write_physical_bytes(GuestPAddr::new(0), &[0x99], hle),
+        Err(HostMemoryError::CoherenceFault(
+            CoherenceFaultKind::ReadbackFailed
+        ))
+    );
+    assert_eq!(stuck_host.counters().max_revalidation_retries_exceeded, 1);
+}
+
+/// `#47 [B4]` concurrent registration of `WriterId::CpuCore(0)` and `WriterId::HleService(0)` with
+/// two distinct `HostMemoryAccessGuard`s writing CPU data, TLS, IPC B-buffer, user mutex, and
+/// `READ_ONLY` `time` shared memory cleanly with zero `WriterMismatch`/`UnknownWriter`.
+#[test]
+fn concurrent_cpu_core_and_hle_service_guards_write_without_mismatch() {
+    let host = HostMemory::new(
+        small_config(6, 4, 16, 4),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let cpu = WriterId::CpuCore(0);
+    let hle = WriterId::HleService(0);
+    host.register_writer(cpu).unwrap();
+    host.register_writer(hle).unwrap();
+
+    let cpu_va = GuestVAddr::new(0x0010_0000);
+    let tls_va = GuestVAddr::new(0x0020_0000);
+    let bbuf_va = GuestVAddr::new(0x0030_0000);
+    let mutex_va = GuestVAddr::new(0x0040_0000);
+    let time_va = GuestVAddr::new(0x0050_0000);
+
+    let cpu_paddr = GuestPAddr::new(0);
+    let tls_paddr = GuestPAddr::new(PAGE);
+    let bbuf_paddr = GuestPAddr::new(PAGE.saturating_mul(2));
+    let mutex_paddr = GuestPAddr::new(PAGE.saturating_mul(3));
+    let time_paddr = GuestPAddr::new(PAGE.saturating_mul(4));
+
+    for (va, paddr, perms) in [
+        (cpu_va, cpu_paddr, GuestPagePerms::READ_WRITE),
+        (tls_va, tls_paddr, GuestPagePerms::READ_WRITE),
+        (bbuf_va, bbuf_paddr, GuestPagePerms::READ_WRITE),
+        (mutex_va, mutex_paddr, GuestPagePerms::READ_WRITE),
+        (time_va, time_paddr, GuestPagePerms::READ_ONLY),
+    ] {
+        host.translator().map_pages(va, paddr, 1, perms).unwrap();
+    }
+
+    // Open both SPSC guards simultaneously — distinct writers never conflict.
+    let mut cpu_guard = host.open_producer_view(cpu).unwrap();
+    let mut hle_guard = host.open_producer_view(hle).unwrap();
+
+    // Initialize `time` shmem page via `write_physical_bytes` despite guest `READ_ONLY` mapping.
+    let time_page = vec![0x5A_u8; usize::try_from(PAGE).unwrap()];
+    host.write_physical_bytes(time_paddr, &time_page, hle)
+        .unwrap();
+
+    // CPU writes guest data under `CpuCore(0)`.
+    cpu_guard
+        .write_bytes(cpu_va, cpu, &[0x10, 0x20, 0x30, 0x40])
+        .unwrap();
+
+    // HLE writes TLS, IPC B-buffer, and user-mutex word under `HleService(0)`.
+    hle_guard
+        .write_bytes(tls_va, hle, &[0xA1, 0xA2, 0xA3, 0xA4])
+        .unwrap();
+    hle_guard
+        .write_bytes(bbuf_va, hle, &[0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6])
+        .unwrap();
+    hle_guard
+        .write_bytes(mutex_va, hle, &0x4000_0001_u32.to_le_bytes())
+        .unwrap();
+
+    // Negative check: mismatched writer on `hle_guard` still fails closed.
+    assert_eq!(
+        hle_guard.write_bytes(tls_va, cpu, &[0xFF]),
+        Err(GuestAccessError::CoherenceFault {
+            addr: tls_va,
+            len: ByteLen::new(1),
+            kind: CoherenceFaultKind::UnknownWriter,
+        })
+    );
+
+    // Guest can read `time` shmem page via `cpu_guard` and sees exact initialized bytes.
+    let mut guest_time_head = [0_u8; 8];
+    cpu_guard.read_bytes(time_va, &mut guest_time_head).unwrap();
+    assert_eq!(guest_time_head, [0x5A; 8]);
+
+    // `read_physical_bytes` matches every written region byte-for-byte.
+    let mut check_cpu = [0_u8; 4];
+    let mut check_tls = [0_u8; 4];
+    let mut check_bbuf = [0_u8; 6];
+    let mut check_mutex = [0_u8; 4];
+    host.read_physical_bytes(cpu_paddr, &mut check_cpu).unwrap();
+    host.read_physical_bytes(tls_paddr, &mut check_tls).unwrap();
+    host.read_physical_bytes(bbuf_paddr, &mut check_bbuf)
+        .unwrap();
+    host.read_physical_bytes(mutex_paddr, &mut check_mutex)
+        .unwrap();
+    assert_eq!(check_cpu, [0x10, 0x20, 0x30, 0x40]);
+    assert_eq!(check_tls, [0xA1, 0xA2, 0xA3, 0xA4]);
+    assert_eq!(check_bbuf, [0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6]);
+    assert_eq!(check_mutex, 0x4000_0001_u32.to_le_bytes());
+
+    // `drain_write_log` confirms deterministic attribution per writer.
+    let entries = drain_entries(&host);
+    assert_eq!(entries.len(), 5);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.writer == cpu)
+            .map(|e| (e.paddr, e.len))
+            .collect::<Vec<_>>(),
+        vec![(cpu_paddr, ByteLen::new(4))]
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.writer == hle)
+            .map(|e| (e.paddr, e.len))
+            .collect::<Vec<_>>(),
+        vec![
+            (time_paddr, ByteLen::new(PAGE)),
+            (tls_paddr, ByteLen::new(4)),
+            (bbuf_paddr, ByteLen::new(6)),
+            (mutex_paddr, ByteLen::new(4)),
+        ]
+    );
+
+    // Clean drop + unregister of both writers at session shutdown.
+    drop(cpu_guard);
+    drop(hle_guard);
+    host.unregister_writer(cpu).unwrap();
+    host.unregister_writer(hle).unwrap();
+}

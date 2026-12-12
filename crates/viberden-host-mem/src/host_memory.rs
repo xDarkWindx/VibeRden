@@ -851,6 +851,23 @@ impl<T, L> HostMemory<T, L> {
         Ok(result)
     }
 
+    /// Reads exact raw bytes from physical guest DRAM `[paddr, paddr + dst.len())`.
+    ///
+    /// Acquires an [`AdmissionGate`] operation guard (failing closed with
+    /// [`HostMemoryError::SessionClosing`] when closing or drained) and validates bounds against
+    /// [`DeviceMemory`]. An empty `dst` succeeds after the admission and bounds checks.
+    pub fn read_physical_bytes(
+        &self,
+        paddr: GuestPAddr,
+        dst: &mut [u8],
+    ) -> Result<(), HostMemoryError> {
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        self.device_memory.read_physical(paddr, dst)
+    }
+
     fn lock_gate(&self) -> Result<std::sync::MutexGuard<'_, CoherenceState>, HostMemoryError> {
         self.gate.lock_state().inspect_err(|_| {
             self.gate_poison_errors.fetch_add(1, Ordering::Relaxed);
@@ -944,6 +961,95 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                 paddr,
                 len,
                 kind.to_emulator_write_kind(),
+                frame_id,
+            )?;
+            let CpuWriteOutcome::Applied {
+                latest_content_epoch,
+                ..
+            } = outcome
+            else {
+                return Err(HostMemoryError::CoherenceFault(
+                    CoherenceFaultKind::LedgerError,
+                ));
+            };
+            state
+                .write_log
+                .push(writer, paddr, len, latest_content_epoch)?;
+            return Ok(());
+        }
+        self.max_revalidation_retries_exceeded
+            .fetch_add(1, Ordering::Relaxed);
+        Err(HostMemoryError::CoherenceFault(
+            CoherenceFaultKind::ReadbackFailed,
+        ))
+    }
+
+    /// Coherently writes raw bytes `src` to physical guest DRAM `[paddr, paddr + src.len())`
+    /// attributed to `writer`, strictly callable **outside `KernelLock`** (`[B2]`, `[B4]`).
+    ///
+    /// Unlike virtual `GuestMemoryAccess::write_bytes`, this bypasses guest page permissions and
+    /// works before virtual publication (e.g., initializing `time` shared memory mapped read-only
+    /// to the guest). Reuses the admission, bounded land-first outside `SessionCoherenceGate`,
+    /// `PageLedger`, `CpuWriteLog`, and exclusive-reservation invalidation discipline.
+    pub fn write_physical_bytes(
+        &self,
+        paddr: GuestPAddr,
+        src: &[u8],
+        writer: WriterId,
+    ) -> Result<(), HostMemoryError> {
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        let len = ByteLen::new(u64::try_from(src.len()).map_err(|_| {
+            HostMemoryError::PhysicalRangeOverflow {
+                paddr,
+                len: ByteLen::new(u64::MAX),
+            }
+        })?);
+        let _ = self.device_memory.validate_physical_range(paddr, len)?;
+        if src.is_empty() {
+            let state = self.lock_gate()?;
+            let _ = state.write_log.queue_len(writer).map_err(|err| match err {
+                WriteLogError::UnknownWriter(w) => HostMemoryError::WriterNotRegistered(w),
+                other => HostMemoryError::WriteLog(other),
+            })?;
+            return Ok(());
+        }
+        let (start_page, end_page) = page_span_for_range(paddr, len)
+            .ok_or(HostMemoryError::PhysicalRangeOverflow { paddr, len })?;
+
+        let mut retries: u32 = 0;
+        for _attempt in 0..=self.max_land_revalidation_retries {
+            let mut state = self.lock_gate()?;
+            if let Some(req) = scan_write_producers(&state.ledger, start_page, end_page)? {
+                drop(state);
+                self.wait_and_land_outside_gate(req, &mut retries)?;
+                continue;
+            }
+            if !has_content_epoch_headroom(state.ledger.current_content_epoch(), 1) {
+                return Err(HostMemoryError::CoherenceFault(
+                    CoherenceFaultKind::LedgerError,
+                ));
+            }
+            let queued = state.write_log.queue_len(writer).map_err(|err| match err {
+                WriteLogError::UnknownWriter(w) => HostMemoryError::WriterNotRegistered(w),
+                other => HostMemoryError::WriteLog(other),
+            })?;
+            if state.write_log_capacity_per_writer.saturating_sub(queued) < 1 {
+                self.write_log_full_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(HostMemoryError::WriteLogFull { writer });
+            }
+
+            // Phase 2: indivisible commit under SessionCoherenceGate.
+            self.device_memory.write_physical(paddr, src)?;
+            self.exclusive_monitor.invalidate_physical_range(paddr, len);
+            let frame_id = state.current_frame_id;
+            let outcome = state.ledger.record_guest_ram_write(
+                paddr,
+                len,
+                emulator_write_kind_for_writer(writer),
                 frame_id,
             )?;
             let CpuWriteOutcome::Applied {

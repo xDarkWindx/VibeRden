@@ -1,6 +1,8 @@
 //! Top-level AArch64 (`A64`) instruction decoder separating `Undefined` vs `Unsupported`
 //! encodings and decoding the Branches, Exception Generating & System group.
 
+use crate::exec_dp_imm::DpImmInst;
+
 /// EL0 system registers readable via `MRS` in `1.1.1a`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SysReg {
@@ -19,9 +21,9 @@ pub(crate) enum WritableSysReg {
     Nzcv,
 }
 
-/// Decoded A64 instruction handled in `1.1.1a`.
+/// Decoded A64 Branches, Exception Generating & System instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DecodedInst {
+pub(crate) enum BranchSysInst {
     BranchImm {
         offset: i64,
         link: bool,
@@ -65,6 +67,13 @@ pub(crate) enum DecodedInst {
     },
 }
 
+/// Top-level decoded A64 instruction dispatched by [`crate::core::InterpA64`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecodedInst {
+    BranchSys(BranchSysInst),
+    DpImm(DpImmInst),
+}
+
 /// Classification produced by [`decode_a64`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DecodeOutcome {
@@ -82,12 +91,12 @@ pub(crate) fn sign_extend(raw: u32, bits: u32) -> i64 {
     i64::from(raw).wrapping_shl(shift).wrapping_shr(shift)
 }
 
-const fn low_u8(val: u32) -> u8 {
+pub(crate) const fn low_u8(val: u32) -> u8 {
     let [b0, _, _, _] = val.to_le_bytes();
     b0
 }
 
-const fn low_u16(val: u32) -> u16 {
+pub(crate) const fn low_u16(val: u32) -> u16 {
     let [b0, b1, _, _] = val.to_le_bytes();
     u16::from_le_bytes([b0, b1])
 }
@@ -97,14 +106,8 @@ pub(crate) fn decode_a64(opcode: u32) -> DecodeOutcome {
     match (opcode >> 25) & 0xF {
         // 0b0000 Reserved (UDF/SME), 0b0001/0b0011 Unallocated, 0b0010 SVE (absent on A78C).
         0x0..=0x3 => DecodeOutcome::Undefined,
-        // Data Processing — Immediate (op0 = 0x8 with op0_dp == 0b011 is unallocated MTE).
-        0x8 => {
-            if ((opcode >> 23) & 0x3) == 0b11 {
-                DecodeOutcome::Undefined
-            } else {
-                DecodeOutcome::Unsupported
-            }
-        }
+        // Data Processing — Immediate.
+        0x8 | 0x9 => crate::exec_dp_imm::decode_dp_imm(opcode),
         // Branches, Exception Generating & System.
         0xA | 0xB => decode_branch_sys(opcode),
         // Loads/Stores (0x4/0x6/0xC/0xE), DP-Reg (0x5/0xD), Scalar FP & SIMD (0x7/0xF).
@@ -117,13 +120,19 @@ fn decode_branch_sys(op: u32) -> DecodeOutcome {
     if (op & 0x7C00_0000) == 0x1400_0000 {
         let offset = sign_extend(op & 0x03FF_FFFF, 26).wrapping_shl(2);
         let link = (op >> 31) != 0;
-        return DecodeOutcome::Decoded(DecodedInst::BranchImm { offset, link });
+        return DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::BranchImm {
+            offset,
+            link,
+        }));
     }
     // B.cond
     if (op & 0xFF00_0010) == 0x5400_0000 {
         let offset = sign_extend((op >> 5) & 0x7_FFFF, 19).wrapping_shl(2);
         let cond = low_u8(op & 0xF);
-        return DecodeOutcome::Decoded(DecodedInst::BranchCond { offset, cond });
+        return DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::BranchCond {
+            offset,
+            cond,
+        }));
     }
     // CBZ / CBNZ
     if (op & 0x7E00_0000) == 0x3400_0000 {
@@ -131,12 +140,12 @@ fn decode_branch_sys(op: u32) -> DecodeOutcome {
         let rt = low_u8(op & 0x1F);
         let is_64 = (op >> 31) != 0;
         let is_nz = ((op >> 24) & 1) != 0;
-        return DecodeOutcome::Decoded(DecodedInst::CompareBranch {
+        return DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::CompareBranch {
             offset,
             rt,
             is_64,
             is_nz,
-        });
+        }));
     }
     // TBZ / TBNZ
     if (op & 0x7E00_0000) == 0x3600_0000 {
@@ -145,21 +154,21 @@ fn decode_branch_sys(op: u32) -> DecodeOutcome {
         let high_bit = if (op & 0x8000_0000) != 0 { 32u32 } else { 0u32 };
         let bit = high_bit.wrapping_add((op >> 19) & 0x1F);
         let is_nz = ((op >> 24) & 1) != 0;
-        return DecodeOutcome::Decoded(DecodedInst::TestBranch {
+        return DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::TestBranch {
             offset,
             rt,
             bit,
             is_nz,
-        });
+        }));
     }
     // Exception generation (SVC / BRK / HLT)
     if (op & 0xFF00_0000) == 0xD400_0000 {
         let imm = low_u16((op >> 5) & 0xFFFF);
         if (op & 0xFFE0_001F) == 0xD400_0001 {
-            return DecodeOutcome::Decoded(DecodedInst::Svc { imm });
+            return DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Svc { imm }));
         }
         if (op & 0xFFE0_001F) == 0xD420_0000 {
-            return DecodeOutcome::Decoded(DecodedInst::Brk { imm });
+            return DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Brk { imm }));
         }
         if (op & 0xFFE0_001F) == 0xD440_0000 {
             return DecodeOutcome::Unsupported;
@@ -186,8 +195,16 @@ const fn decode_branch_reg(op: u32) -> DecodeOutcome {
     }
     if op3 == 0 && op4 == 0 {
         return match opc {
-            0b0000 | 0b0010 => DecodeOutcome::Decoded(DecodedInst::BranchReg { rn, link: false }),
-            0b0001 => DecodeOutcome::Decoded(DecodedInst::BranchReg { rn, link: true }),
+            0b0000 | 0b0010 => {
+                DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::BranchReg {
+                    rn,
+                    link: false,
+                }))
+            }
+            0b0001 => DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::BranchReg {
+                rn,
+                link: true,
+            })),
             _ => DecodeOutcome::Undefined,
         };
     }
@@ -209,20 +226,21 @@ const fn decode_branch_reg(op: u32) -> DecodeOutcome {
 
 const fn decode_system(op: u32) -> DecodeOutcome {
     // Phase 1 (Switch 1 / Cortex-A57): entire Hint space executes as NOP.
+    // Phase 2 (Switch 2 / Cortex-A78C): PACIASP/AUTIASP modify LR and must switch with PAuth ([D9]).
     if (op & 0xFFFF_F01F) == 0xD503_201F {
-        return DecodeOutcome::Decoded(DecodedInst::Nop);
+        return DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Nop));
     }
     // CLREX
     if (op & 0xFFFF_F0FF) == 0xD503_305F {
-        return DecodeOutcome::Decoded(DecodedInst::Clrex);
+        return DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Clrex));
     }
     // DSB / DMB (sequential interpreter no-op)
     if (op & 0xFFFF_F0FF) == 0xD503_309F || (op & 0xFFFF_F0FF) == 0xD503_30BF {
-        return DecodeOutcome::Decoded(DecodedInst::Nop);
+        return DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Nop));
     }
     // ISB
     if (op & 0xFFFF_F0FF) == 0xD503_30DF {
-        return DecodeOutcome::Decoded(DecodedInst::Isb);
+        return DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Isb));
     }
     // EL0 SYS cache ops: (op1=3, CRn=7), exact (CRm, op2) list.
     if (op & 0xFFF8_0000) == 0xD508_0000 {
@@ -255,38 +273,38 @@ const fn decode_sysreg(op: u32) -> DecodeOutcome {
         return DecodeOutcome::Undefined;
     }
     match (crn, crm, op2, is_read) {
-        (13, 0, 2, true) => DecodeOutcome::Decoded(DecodedInst::Mrs {
+        (13, 0, 2, true) => DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Mrs {
             rt,
             reg: SysReg::TpidrEl0,
-        }),
-        (13, 0, 2, false) => DecodeOutcome::Decoded(DecodedInst::Msr {
+        })),
+        (13, 0, 2, false) => DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Msr {
             rt,
             reg: WritableSysReg::TpidrEl0,
-        }),
-        (13, 0, 3, true) => DecodeOutcome::Decoded(DecodedInst::Mrs {
+        })),
+        (13, 0, 3, true) => DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Mrs {
             rt,
             reg: SysReg::TpidrroEl0,
-        }),
-        (14, 0, 1, true) => DecodeOutcome::Decoded(DecodedInst::Mrs {
+        })),
+        (14, 0, 1, true) => DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Mrs {
             rt,
             reg: SysReg::CntpctEl0,
-        }),
-        (14, 0, 0, true) => DecodeOutcome::Decoded(DecodedInst::Mrs {
+        })),
+        (14, 0, 0, true) => DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Mrs {
             rt,
             reg: SysReg::CntfrqEl0,
-        }),
-        (0, 0, 7, true) => DecodeOutcome::Decoded(DecodedInst::Mrs {
+        })),
+        (0, 0, 7, true) => DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Mrs {
             rt,
             reg: SysReg::DczidEl0,
-        }),
-        (4, 2, 0, true) => DecodeOutcome::Decoded(DecodedInst::Mrs {
+        })),
+        (4, 2, 0, true) => DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Mrs {
             rt,
             reg: SysReg::Nzcv,
-        }),
-        (4, 2, 0, false) => DecodeOutcome::Decoded(DecodedInst::Msr {
+        })),
+        (4, 2, 0, false) => DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Msr {
             rt,
             reg: WritableSysReg::Nzcv,
-        }),
+        })),
         // Valid EL0 registers deferred to 1.1.1d / later batches.
         (4, 4, 0 | 1, _) | (0, 0, 1, true) | (14, 0, 2, true) => DecodeOutcome::Unsupported,
         _ => DecodeOutcome::Undefined,
@@ -346,9 +364,18 @@ mod tests {
         // Data Processing - Immediate (op0 = 0x8 | 0x9)
         assert_eq!(decode_a64(0x1180_0000), DecodeOutcome::Undefined); // op0=8, op0_dp=0b011 (32b MTE)
         assert_eq!(decode_a64(0x9180_0000), DecodeOutcome::Undefined); // op0=8, op0_dp=0b011 (64b MTE)
-        assert_eq!(decode_a64(0x1380_0000), DecodeOutcome::Unsupported); // op0=9, op0_dp=0b111 (EXTR)
-        assert_eq!(decode_a64(0x9100_0400), DecodeOutcome::Unsupported); // ADD X0, X0, #1
-        assert_eq!(decode_a64(0x9200_0000), DecodeOutcome::Unsupported); // AND imm
+        assert!(matches!(
+            decode_a64(0x1380_0000),
+            DecodeOutcome::Decoded(DecodedInst::DpImm(_))
+        )); // EXTR W0, W0, W0, #0
+        assert!(matches!(
+            decode_a64(0x9100_0400),
+            DecodeOutcome::Decoded(DecodedInst::DpImm(_))
+        )); // ADD X0, X0, #1
+        assert!(matches!(
+            decode_a64(0x9240_0000),
+            DecodeOutcome::Decoded(DecodedInst::DpImm(_))
+        )); // AND X0, X0, #1
 
         // Loads/Stores, DP-Reg, Scalar FP & SIMD -> Unsupported
         assert_eq!(decode_a64(0xF940_0020), DecodeOutcome::Unsupported); // LDR X0, [X1]
@@ -365,11 +392,11 @@ mod tests {
         // Exception generation
         assert_eq!(
             decode_a64(0xD400_0421),
-            DecodeOutcome::Decoded(DecodedInst::Svc { imm: 0x0021 })
+            DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Svc { imm: 0x0021 }))
         );
         assert_eq!(
             decode_a64(0xD420_0840),
-            DecodeOutcome::Decoded(DecodedInst::Brk { imm: 0x0042 })
+            DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Brk { imm: 0x0042 }))
         );
         assert_eq!(decode_a64(0xD440_0000), DecodeOutcome::Unsupported); // HLT #0
         assert_eq!(decode_a64(0xD400_0002), DecodeOutcome::Undefined); // HVC #0
@@ -379,18 +406,24 @@ mod tests {
         // Standard BR / BLR / RET
         assert_eq!(
             decode_a64(0xD61F_0040),
-            DecodeOutcome::Decoded(DecodedInst::BranchReg { rn: 2, link: false })
+            DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::BranchReg {
+                rn: 2,
+                link: false
+            }))
         );
         assert_eq!(
             decode_a64(0xD63F_03C0),
-            DecodeOutcome::Decoded(DecodedInst::BranchReg { rn: 30, link: true })
+            DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::BranchReg {
+                rn: 30,
+                link: true
+            }))
         );
         assert_eq!(
             decode_a64(0xD65F_03C0),
-            DecodeOutcome::Decoded(DecodedInst::BranchReg {
+            DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::BranchReg {
                 rn: 30,
                 link: false
-            })
+            }))
         );
 
         // Valid EL0 PAuth branches -> Unsupported
@@ -430,24 +463,22 @@ mod tests {
             0xD503_23BF, // AUTIASP (NOP space)
             0xD503_20FF, // XPACLRI (NOP space)
         ] {
-            assert_eq!(decode_a64(hint), DecodeOutcome::Decoded(DecodedInst::Nop));
+            assert_eq!(
+                decode_a64(hint),
+                DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Nop))
+            );
         }
-        assert_eq!(
-            decode_a64(0xD503_3F5F),
-            DecodeOutcome::Decoded(DecodedInst::Clrex)
-        );
-        assert_eq!(
-            decode_a64(0xD503_3F9F),
-            DecodeOutcome::Decoded(DecodedInst::Nop)
-        ); // DSB SY
-        assert_eq!(
-            decode_a64(0xD503_3FBF),
-            DecodeOutcome::Decoded(DecodedInst::Nop)
-        ); // DMB SY
-        assert_eq!(
-            decode_a64(0xD503_3FDF),
-            DecodeOutcome::Decoded(DecodedInst::Isb)
-        );
+        for (op, expected) in [
+            (0xD503_3F5F, BranchSysInst::Clrex),
+            (0xD503_3F9F, BranchSysInst::Nop), // DSB SY
+            (0xD503_3FBF, BranchSysInst::Nop), // DMB SY
+            (0xD503_3FDF, BranchSysInst::Isb),
+        ] {
+            assert_eq!(
+                decode_a64(op),
+                DecodeOutcome::Decoded(DecodedInst::BranchSys(expected))
+            );
+        }
 
         // Exact EL0 SYS cache ops -> Unsupported
         for crm in [4u32, 5, 10, 11, 12, 14] {

@@ -4,7 +4,7 @@ use viberden_types::addr::GuestVAddr;
 use viberden_types::cpu::{CpuEnv, Pstate};
 
 use crate::core::{ExecStep, InterpA64};
-use crate::decode::{DecodedInst, SysReg, WritableSysReg};
+use crate::decode::{BranchSysInst, SysReg, WritableSysReg};
 
 /// Architectural `DCZID_EL0` value advertising 64-byte `DC ZVA` blocks (`BS = 4` -> `4 << 4 = 64 B`,
 /// `DZP = 0` -> `DC ZVA` permitted; aligned with `viberden_types::cpu::DataCacheOp::ZeroByVa`).
@@ -30,24 +30,24 @@ pub(crate) fn execute<E: CpuEnv>(
     core: &mut InterpA64,
     env: &mut E,
     pc: GuestVAddr,
-    inst: DecodedInst,
+    inst: BranchSysInst,
 ) -> ExecStep {
     let next_seq = GuestVAddr::new(pc.get().wrapping_add(4));
     match inst {
-        DecodedInst::BranchImm { offset, link } => {
+        BranchSysInst::BranchImm { offset, link } => {
             if link {
                 core.write_gpr_or_zr(30, next_seq.get());
             }
             ExecStep::NextPc(GuestVAddr::new(pc.get().wrapping_add_signed(offset)))
         }
-        DecodedInst::BranchCond { offset, cond } => {
+        BranchSysInst::BranchCond { offset, cond } => {
             if cond_holds(core.ctx().pstate, cond) {
                 ExecStep::NextPc(GuestVAddr::new(pc.get().wrapping_add_signed(offset)))
             } else {
                 ExecStep::NextPc(next_seq)
             }
         }
-        DecodedInst::CompareBranch {
+        BranchSysInst::CompareBranch {
             offset,
             rt,
             is_64,
@@ -61,7 +61,7 @@ pub(crate) fn execute<E: CpuEnv>(
                 ExecStep::NextPc(GuestVAddr::new(pc.get().wrapping_add_signed(offset)))
             }
         }
-        DecodedInst::TestBranch {
+        BranchSysInst::TestBranch {
             offset,
             rt,
             bit,
@@ -74,7 +74,7 @@ pub(crate) fn execute<E: CpuEnv>(
                 ExecStep::NextPc(next_seq)
             }
         }
-        DecodedInst::BranchReg { rn, link } => {
+        BranchSysInst::BranchReg { rn, link } => {
             // Read target BEFORE writing X30 so `BLR X30` branches to the original X30.
             let target = core.read_gpr_or_zr(rn);
             if link {
@@ -82,18 +82,18 @@ pub(crate) fn execute<E: CpuEnv>(
             }
             ExecStep::NextPc(GuestVAddr::new(target))
         }
-        DecodedInst::Svc { imm } => ExecStep::Svc { imm },
-        DecodedInst::Brk { imm } => ExecStep::Breakpoint { imm },
-        DecodedInst::Nop => ExecStep::NextPc(next_seq),
-        DecodedInst::Clrex => {
+        BranchSysInst::Svc { imm } => ExecStep::Svc { imm },
+        BranchSysInst::Brk { imm } => ExecStep::Breakpoint { imm },
+        BranchSysInst::Nop => ExecStep::NextPc(next_seq),
+        BranchSysInst::Clrex => {
             env.clear_exclusive();
             ExecStep::NextPc(next_seq)
         }
-        DecodedInst::Isb => {
+        BranchSysInst::Isb => {
             env.instruction_barrier();
             ExecStep::NextPc(next_seq)
         }
-        DecodedInst::Mrs { rt, reg } => {
+        BranchSysInst::Mrs { rt, reg } => {
             let val = match reg {
                 SysReg::TpidrEl0 => core.ctx().tpidr_el0,
                 SysReg::TpidrroEl0 => core.ctx().tpidrro_el0,
@@ -105,7 +105,7 @@ pub(crate) fn execute<E: CpuEnv>(
             core.write_gpr_or_zr(rt, val);
             ExecStep::NextPc(next_seq)
         }
-        DecodedInst::Msr { rt, reg } => {
+        BranchSysInst::Msr { rt, reg } => {
             let val = core.read_gpr_or_zr(rt);
             match reg {
                 WritableSysReg::TpidrEl0 => core.ctx_mut().tpidr_el0 = val,

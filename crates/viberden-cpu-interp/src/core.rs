@@ -7,8 +7,8 @@ use viberden_types::cpu::{
     InterruptMask, MemoryAccessKind, MemoryFaultKind,
 };
 
-use crate::decode::{self, DecodeOutcome};
-use crate::exec_branch_sys;
+use crate::decode::{self, DecodeOutcome, DecodedInst};
+use crate::{exec_branch_sys, exec_dp_imm};
 
 /// Internal outcome of executing a single decoded A64 instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +88,24 @@ impl InterpA64 {
         let _ = self.ctx.set_gpr(reg, val);
     }
 
+    /// Reads general-purpose register `X[reg]`, returning `SP` when `reg == 31`.
+    pub(crate) fn read_gpr_or_sp(&self, reg: u8) -> u64 {
+        if reg == 31 {
+            self.ctx.sp
+        } else {
+            self.read_gpr_or_zr(reg)
+        }
+    }
+
+    /// Writes general-purpose register `X[reg]`, writing `SP` when `reg == 31`.
+    pub(crate) fn write_gpr_or_sp(&mut self, reg: u8, val: u64) {
+        if reg == 31 {
+            self.ctx.sp = val;
+        } else {
+            self.write_gpr_or_zr(reg, val);
+        }
+    }
+
     fn execute_one<E: CpuEnv>(
         &mut self,
         env: &mut E,
@@ -117,7 +135,10 @@ impl InterpA64 {
                 return Err(HaltReason::UnsupportedInstruction { pc, opcode });
             }
         };
-        Ok(exec_branch_sys::execute(self, env, pc, inst))
+        Ok(match inst {
+            DecodedInst::BranchSys(bs) => exec_branch_sys::execute(self, env, pc, bs),
+            DecodedInst::DpImm(dp) => exec_dp_imm::execute(self, pc, dp),
+        })
     }
 }
 
@@ -584,7 +605,7 @@ mod tests {
 
         // Undefined & Unsupported -> 0 ticks, PC preserved, exclusive preserved.
         let mut env2 = TestEnv::new(10);
-        env2.load_program(BASE_PC, &[0x0000_0000, 0x9100_0400]);
+        env2.load_program(BASE_PC, &[0x0000_0000, 0xF940_0020]);
         let mut core_u = core_at(BASE_PC);
         assert_eq!(
             core_u.step(&mut env2),
@@ -602,7 +623,7 @@ mod tests {
             core_u.run(&mut env2),
             HaltReason::UnsupportedInstruction {
                 pc: next_pc,
-                opcode: 0x9100_0400,
+                opcode: 0xF940_0020,
             }
         );
         assert_eq!(env2.ticks_added, 0);

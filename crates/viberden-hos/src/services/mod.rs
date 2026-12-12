@@ -3,16 +3,179 @@
 //! Houses the pure virtual SD card filesystem contract ([`sd_fs`]) shared by `MemorySdFs`
 //! (Layer 1) and `HostSdFs` (Layer 3), and the Horizon OS service implementations.
 
+pub mod applet;
 pub mod fsp_srv;
+pub mod hid;
 pub mod sd_fs;
 pub mod set;
+pub mod stubs;
 pub mod time;
+
+use std::sync::{Arc, Mutex};
+
+pub use applet::{
+    AllSystemAppletProxiesService, AppletNotificationFlags, AppletPerformanceMode, AppletState,
+    ApplicationFunctions, ApplicationProxy, ApplicationProxyService, CommonStateGetter,
+    DEFAULT_SESSION_ARUID, EmptyAppletSubInterface, FocusHandlingMode, FocusState, OperationMode,
+    SelfController, WindowController,
+};
+pub use fsp_srv::{
+    DIRECTORY_ENTRY_SIZE, DIRECTORY_ENTRY_SIZE_OFFSET, DIRECTORY_ENTRY_TYPE_OFFSET,
+    DirectoryHandle, FileHandle, FileSystem, FileSystemProxy, OpenDirTracker,
+};
+pub use hid::{AppletResource, HID_SHARED_MEMORY_SIZE, HidServer};
+pub use set::{
+    AVAILABLE_LANGUAGE_CODES, ColorSetId, FIRMWARE_VERSION_SIZE, FirmwareVersion, LANG_EN_US,
+    PRE_4_0_MAX_LANGUAGE_CODES, SERIAL_NUMBER_SIZE, SettingsServer, SystemRegionCode,
+    SystemSettingsServer,
+};
+pub use stubs::{
+    ApmManager, ApmSession, ApmState, DECLARED_SERVICES, DEFAULT_BOOST_PERF_CONFIG,
+    DEFAULT_NORMAL_PERF_CONFIG, DeclaredServiceEntry, ServiceSupportStatus, service_status,
+};
+pub use time::{
+    DEFAULT_BASE_POSIX_SECS, LOCATION_NAME_SIZE, SESSION_CLOCK_SOURCE_ID, SessionClock,
+    SteadyClock, SystemClock, TIME_SHARED_MEMORY_SIZE, TimeServiceKind, TimeStaticService,
+    TimeZoneService, posix_to_utc_calendar_bytes,
+};
+
+use crate::ipc::ServiceRegistry;
+use crate::result::ResultCode;
+
+/// Per-session state owner for all pure Layer 1 HOS services.
+///
+/// Dropping [`ServiceSet`] (along with its [`ServiceRegistry`]) releases 100% of session service
+/// state with zero global state.
+#[derive(Debug, Clone)]
+pub struct ServiceSet {
+    clock: SessionClock,
+    dir_tracker: Arc<OpenDirTracker>,
+    applet_state: Arc<Mutex<AppletState>>,
+    apm_state: Arc<Mutex<ApmState>>,
+    firmware: FirmwareVersion,
+    color_set: ColorSetId,
+    serial_number: String,
+    language_code: u64,
+    region_code: SystemRegionCode,
+}
+
+impl Default for ServiceSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ServiceSet {
+    /// Creates a deterministic default [`ServiceSet`] for a fresh emulator session.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            clock: SessionClock::new(),
+            dir_tracker: Arc::new(OpenDirTracker::default()),
+            applet_state: Arc::new(Mutex::new(AppletState::new())),
+            apm_state: Arc::new(Mutex::new(ApmState::new())),
+            firmware: FirmwareVersion::default(),
+            color_set: ColorSetId::BasicBlack,
+            serial_number: String::from("XAW10000000000"),
+            language_code: LANG_EN_US,
+            region_code: SystemRegionCode::Usa,
+        }
+    }
+
+    /// Returns the deterministic [`SessionClock`] owned by this session.
+    #[must_use]
+    pub const fn clock(&self) -> SessionClock {
+        self.clock
+    }
+
+    /// Returns a shared handle to the per-session [`OpenDirTracker`].
+    #[must_use]
+    pub fn dir_tracker(&self) -> Arc<OpenDirTracker> {
+        Arc::clone(&self.dir_tracker)
+    }
+
+    /// Returns a shared handle to the per-session [`AppletState`].
+    #[must_use]
+    pub fn applet_state(&self) -> Arc<Mutex<AppletState>> {
+        Arc::clone(&self.applet_state)
+    }
+
+    /// Returns a shared handle to the per-session [`ApmState`].
+    #[must_use]
+    pub fn apm_state(&self) -> Arc<Mutex<ApmState>> {
+        Arc::clone(&self.apm_state)
+    }
+
+    /// Registers all implemented Phase 1 HOS services into `registry`, sharing this session's
+    /// state across every opened client session.
+    pub fn register_into(&self, registry: &mut ServiceRegistry) -> Result<(), ResultCode> {
+        let dir_tracker = Arc::clone(&self.dir_tracker);
+        registry.register("fsp-srv", move || {
+            Box::new(FileSystemProxy::with_dir_tracker(Arc::clone(&dir_tracker)))
+        })?;
+
+        let firmware = self.firmware.clone();
+        let color_set = self.color_set;
+        let serial = self.serial_number.clone();
+        registry.register("set:sys", move || {
+            Box::new(SystemSettingsServer::with_config(
+                firmware.clone(),
+                color_set,
+                &serial,
+            ))
+        })?;
+
+        let lang = self.language_code;
+        let region = self.region_code;
+        registry.register("set", move || {
+            Box::new(SettingsServer::with_config(lang, region))
+        })?;
+
+        let clock = self.clock;
+        registry.register("time:u", move || {
+            Box::new(TimeStaticService::new(TimeServiceKind::User, clock))
+        })?;
+        registry.register("time:a", move || {
+            Box::new(TimeStaticService::new(TimeServiceKind::Admin, clock))
+        })?;
+        registry.register("time:s", move || {
+            Box::new(TimeStaticService::new(TimeServiceKind::System, clock))
+        })?;
+
+        let oe_state = Arc::clone(&self.applet_state);
+        registry.register("appletOE", move || {
+            Box::new(ApplicationProxyService::with_state(Arc::clone(&oe_state)))
+        })?;
+        let ae_state = Arc::clone(&self.applet_state);
+        registry.register("appletAE", move || {
+            Box::new(AllSystemAppletProxiesService::with_state(Arc::clone(
+                &ae_state,
+            )))
+        })?;
+
+        registry.register("hid", || Box::new(HidServer::new()))?;
+
+        let apm_state = Arc::clone(&self.apm_state);
+        registry.register("apm", move || {
+            Box::new(ApmManager::with_state(Arc::clone(&apm_state)))
+        })?;
+
+        Ok(())
+    }
+}
+
+/// Registers the default Phase 1 HOS service set into `registry` and returns the owning
+/// [`ServiceSet`].
+pub fn register_default_services(registry: &mut ServiceRegistry) -> Result<ServiceSet, ResultCode> {
+    let set = ServiceSet::new();
+    set.register_into(registry)?;
+    Ok(set)
+}
 
 #[cfg(test)]
 #[expect(
     clippy::arithmetic_side_effects,
     clippy::too_many_arguments,
-    dead_code,
     reason = "shared unit test harness for HOS services"
 )]
 pub(crate) mod test_harness {
@@ -361,5 +524,169 @@ pub(crate) mod test_harness {
             crate::handle_table::ResolvedHandle::Object(obj) => obj,
             other => panic!("expected Object handle, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_hw_spec::{PlatformFacts, hos_catalog};
+
+    use super::*;
+    use crate::ipc::sm::{SM_COMMANDS, encode_service_name};
+    use crate::ipc::{IpcBridge, IpcRouter, ServiceCmdMeta, ServiceGapKind, ServiceRegistry};
+    use crate::services::test_harness::{
+        MockGuestMem, build_cmif_req, make_kernel, open_direct_session, send_cmif,
+    };
+
+    #[test]
+    fn declared_services_and_all_command_tables_match_hos_catalog_1_to_1() {
+        // 1. DECLARED_SERVICES must be strictly sorted and match hos_catalog::SERVICES 1:1.
+        for pair in DECLARED_SERVICES.windows(2) {
+            if let [prev, next] = pair {
+                assert!(
+                    prev.name < next.name,
+                    "DECLARED_SERVICES out of order: {:?} >= {:?}",
+                    prev.name,
+                    next.name
+                );
+            }
+        }
+        assert_eq!(DECLARED_SERVICES.len(), hos_catalog::SERVICES.len());
+        for (decl, cat) in DECLARED_SERVICES.iter().zip(hos_catalog::SERVICES.iter()) {
+            assert_eq!(decl.name, cat.name);
+        }
+
+        // 2. Every service registered by register_default_services is marked Implemented and
+        //    its root ServiceHandler::interface_name() matches hos_catalog::lookup_service().
+        let mut reg = ServiceRegistry::new();
+        let _service_set = register_default_services(&mut reg).expect("register_default_services");
+        let registered_names = [
+            "fsp-srv", "set:sys", "set", "time:u", "time:a", "time:s", "appletOE", "appletAE",
+            "hid", "apm",
+        ];
+        assert_eq!(reg.len(), registered_names.len());
+        for name in registered_names {
+            assert_eq!(service_status(name), ServiceSupportStatus::Implemented);
+            let handler = reg.create(name).expect("registered service factory");
+            assert_eq!(handler.service_name(), name);
+            let cat = hos_catalog::lookup_service(name).expect("service in hos_catalog");
+            assert_eq!(handler.interface_name(), cat.root_interface);
+        }
+
+        // 3. Every (interface, cmd_id, name) across every HOS service and sub-interface matches
+        //    viberden_hw_spec::hos_catalog::lookup_command() with zero drift.
+        let tables: &[(&str, &[ServiceCmdMeta])] = &[
+            ("sm::IUserInterface", SM_COMMANDS),
+            ("fsp-srv::IFileSystemProxy", fsp_srv::FSP_PROXY_COMMANDS),
+            ("fsp-srv::IFileSystem", fsp_srv::FSP_FILESYSTEM_COMMANDS),
+            ("fsp-srv::IFile", fsp_srv::FSP_FILE_COMMANDS),
+            ("fsp-srv::IDirectory", fsp_srv::FSP_DIRECTORY_COMMANDS),
+            ("set:sys::ISystemSettingsServer", set::SET_SYS_COMMANDS),
+            ("set::ISettingsServer", set::SET_COMMANDS),
+            ("time::IStaticService", time::TIME_STATIC_COMMANDS),
+            ("time::ISystemClock", time::TIME_SYSTEM_CLOCK_COMMANDS),
+            ("time::ISteadyClock", time::TIME_STEADY_CLOCK_COMMANDS),
+            ("time::ITimeZoneService", time::TIME_ZONE_COMMANDS),
+            (
+                "appletOE::IApplicationProxyService",
+                applet::APPLET_OE_COMMANDS,
+            ),
+            (
+                "appletAE::IAllSystemAppletProxiesService",
+                applet::APPLET_AE_COMMANDS,
+            ),
+            ("am::IApplicationProxy", applet::APPLICATION_PROXY_COMMANDS),
+            (
+                "am::ICommonStateGetter",
+                applet::COMMON_STATE_GETTER_COMMANDS,
+            ),
+            ("am::ISelfController", applet::SELF_CONTROLLER_COMMANDS),
+            ("am::IWindowController", applet::WINDOW_CONTROLLER_COMMANDS),
+            (
+                "am::IApplicationFunctions",
+                applet::APPLICATION_FUNCTIONS_COMMANDS,
+            ),
+            ("hid::IHidServer", hid::HID_SERVER_COMMANDS),
+            ("hid::IAppletResource", hid::HID_APPLET_RESOURCE_COMMANDS),
+            ("apm::IManager", stubs::APM_MANAGER_COMMANDS),
+            ("apm::ISession", stubs::APM_SESSION_COMMANDS),
+        ];
+
+        for &(iface, cmds) in tables {
+            assert!(!cmds.is_empty(), "command table for {iface} is empty");
+            for cmd in cmds {
+                assert_eq!(
+                    hos_catalog::lookup_command(iface, cmd.cmd_id),
+                    Some(cmd.name),
+                    "catalog drift for {iface} cmd {}: expected {}",
+                    cmd.cmd_id,
+                    cmd.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sm_get_service_records_unimplemented_services_in_gap_report() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let _service_set =
+            register_default_services(router.registry_mut()).expect("register defaults");
+        let (_gh, sm_sess) = open_direct_session(&mut kernel, &mut router, "sm:");
+        let mut mem = MockGuestMem::new();
+
+        // Initialize sm: (cmd 0) with send_pid.
+        let init_req = build_cmif_req(true, &[], &[], &[], &[], &[], 0, &[0u8; 8]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sm_sess,
+                &mut mem,
+                &init_req
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        // Requesting unimplemented catalog services returns SM_NOT_REGISTERED and logs MissingService.
+        for name in ["nvdrv", "vi:u", "pl:u", "spsm", "bpc", "pcv", "clkrst"] {
+            assert_eq!(service_status(name), ServiceSupportStatus::Unimplemented);
+            let encoded = encode_service_name(name).expect("encode name");
+            let get_req = build_cmif_req(false, &[], &[], &[], &[], &[], 1, &encoded);
+            let resp = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sm_sess,
+                &mut mem,
+                &get_req,
+            );
+            assert_eq!(resp.result, ResultCode::SM_NOT_REGISTERED);
+            assert!(
+                router
+                    .gaps()
+                    .ranked_entries()
+                    .into_iter()
+                    .any(|e| e.key.service_name == name
+                        && e.key.gap_kind == ServiceGapKind::MissingService),
+                "missing service {name} must be recorded in ServiceGapReport"
+            );
+        }
+
+        // Requesting an implemented service (fsp-srv) succeeds via sm::GetService!
+        let fsp_name = encode_service_name("fsp-srv").expect("encode fsp-srv");
+        let fsp_req = build_cmif_req(false, &[], &[], &[], &[], &[], 1, &fsp_name);
+        let fsp_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sm_sess,
+            &mut mem,
+            &fsp_req,
+        );
+        assert_eq!(fsp_resp.result, ResultCode::SUCCESS);
+        assert_eq!(fsp_resp.move_handles.len(), 1);
     }
 }

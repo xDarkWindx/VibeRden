@@ -1,0 +1,452 @@
+//! Horizon OS `apm` service and declarative service support classification (`#![forbid(unsafe_code)]`).
+//!
+//! Implements:
+//! - [`ApmManager`] (`apm::IManager`): `OpenSession` (0), `GetPerformanceMode` (1).
+//! - [`ApmSession`] (`apm::ISession`): `SetPerformanceConfiguration` (0),
+//!   `GetPerformanceConfiguration` (1).
+//! - Single declarative [`DECLARED_SERVICES`] table backing [`ServiceSupportStatus`] and
+//!   [`service_status`] (used by `viberden-cli inspect` and validated 1:1 against `hos_catalog`).
+
+use std::sync::{Arc, Mutex};
+
+use crate::ipc::{
+    IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta, ServiceCmdStatus,
+    ServiceHandler,
+};
+use crate::result::ResultCode;
+
+/// Default Horizon OS performance configuration value for `Normal` mode (`0`).
+pub const DEFAULT_NORMAL_PERF_CONFIG: u32 = 0x0002_0003;
+/// Default Horizon OS performance configuration value for `Boost` mode (`1`).
+pub const DEFAULT_BOOST_PERF_CONFIG: u32 = 0x0002_0004;
+
+/// Static command table for `apm::IManager`.
+pub const APM_MANAGER_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "OpenSession",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "GetPerformanceMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `apm::ISession`.
+pub const APM_SESSION_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "SetPerformanceConfiguration",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "GetPerformanceConfiguration",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Per-session mutable APM state shared between `apm::IManager` and `apm::ISession`.
+#[derive(Debug, Clone)]
+pub struct ApmState {
+    /// Current performance mode (`0` = Normal, `1` = Boost).
+    pub performance_mode: i32,
+    /// Performance configuration words indexed by mode (`0` = Normal, `1` = Boost).
+    pub configs: [u32; 2],
+}
+
+impl Default for ApmState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ApmState {
+    /// Creates a deterministic default [`ApmState`] in `Normal` mode (`0`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            performance_mode: 0,
+            configs: [DEFAULT_NORMAL_PERF_CONFIG, DEFAULT_BOOST_PERF_CONFIG],
+        }
+    }
+}
+
+/// Horizon OS `apm::IManager` service handler.
+#[derive(Debug)]
+pub struct ApmManager {
+    state: Arc<Mutex<ApmState>>,
+}
+
+impl Default for ApmManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ApmManager {
+    /// Creates an `apm::IManager` with fresh per-session [`ApmState`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_state(Arc::new(Mutex::new(ApmState::new())))
+    }
+
+    /// Creates an `apm::IManager` sharing `state` across the session.
+    #[must_use]
+    pub const fn with_state(state: Arc<Mutex<ApmState>>) -> Self {
+        Self { state }
+    }
+}
+
+impl ServiceHandler for ApmManager {
+    fn service_name(&self) -> &'static str {
+        "apm"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "apm::IManager"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        APM_MANAGER_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: Vec::new(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::Interface(Box::new(ApmSession::new(Arc::clone(
+                    &self.state,
+                ))))],
+                always_move_handles: false,
+            },
+            1 => {
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                IpcResponse::ok_raw(guard.performance_mode.to_le_bytes().to_vec())
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+/// Horizon OS `apm::ISession` sub-interface.
+#[derive(Debug)]
+pub struct ApmSession {
+    state: Arc<Mutex<ApmState>>,
+}
+
+impl ApmSession {
+    /// Creates an `apm::ISession` bound to `state`.
+    #[must_use]
+    pub const fn new(state: Arc<Mutex<ApmState>>) -> Self {
+        Self { state }
+    }
+}
+
+impl ServiceHandler for ApmSession {
+    fn service_name(&self) -> &'static str {
+        "apm"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "apm::ISession"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        APM_SESSION_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => {
+                let (Some(mode), Some(config)) =
+                    (read_i32_le(req.raw_in, 0), read_u32_le(req.raw_in, 4))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(idx) = usize::try_from(mode) else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let Some(slot) = guard.configs.get_mut(idx) else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+                };
+                *slot = config;
+                IpcResponse::ok()
+            }
+            1 => {
+                let Some(mode) = read_i32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(idx) = usize::try_from(mode) else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+                };
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let Some(&config) = guard.configs.get(idx) else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+                };
+                IpcResponse::ok_raw(config.to_le_bytes().to_vec())
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+/// Declarative support classification for a named Horizon OS service (`viberden-cli inspect`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ServiceSupportStatus {
+    /// Service is implemented with functional HOS semantics.
+    Implemented,
+    /// Service is registered only as a declared `StubOk` surface.
+    StubOk,
+    /// Service is known in `hos_catalog` and intentionally unimplemented (`ServiceGapReport`).
+    Unimplemented,
+    /// Service name is not present in the declarative service table.
+    Unknown,
+}
+
+/// Single entry in the canonical declarative service support table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeclaredServiceEntry {
+    /// Registered HOS service name (matches `viberden_hw_spec::hos_catalog::SERVICES`).
+    pub name: &'static str,
+    /// Support classification.
+    pub status: ServiceSupportStatus,
+}
+
+/// Canonical, strictly sorted declarative table of all known HOS services.
+///
+/// Single source of truth for [`service_status`] — never duplicated.
+pub const DECLARED_SERVICES: &[DeclaredServiceEntry] = &[
+    DeclaredServiceEntry {
+        name: "apm",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "appletAE",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "appletOE",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "bpc",
+        status: ServiceSupportStatus::Unimplemented,
+    },
+    DeclaredServiceEntry {
+        name: "clkrst",
+        status: ServiceSupportStatus::Unimplemented,
+    },
+    DeclaredServiceEntry {
+        name: "fsp-srv",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "hid",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "nvdrv",
+        status: ServiceSupportStatus::Unimplemented,
+    },
+    DeclaredServiceEntry {
+        name: "nvdrv:a",
+        status: ServiceSupportStatus::Unimplemented,
+    },
+    DeclaredServiceEntry {
+        name: "nvdrv:s",
+        status: ServiceSupportStatus::Unimplemented,
+    },
+    DeclaredServiceEntry {
+        name: "nvdrv:t",
+        status: ServiceSupportStatus::Unimplemented,
+    },
+    DeclaredServiceEntry {
+        name: "pcv",
+        status: ServiceSupportStatus::Unimplemented,
+    },
+    DeclaredServiceEntry {
+        name: "pl:u",
+        status: ServiceSupportStatus::Unimplemented,
+    },
+    DeclaredServiceEntry {
+        name: "set",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "set:sys",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "sm:",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "spsm",
+        status: ServiceSupportStatus::Unimplemented,
+    },
+    DeclaredServiceEntry {
+        name: "time:a",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "time:s",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "time:u",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "vi:m",
+        status: ServiceSupportStatus::Unimplemented,
+    },
+    DeclaredServiceEntry {
+        name: "vi:s",
+        status: ServiceSupportStatus::Unimplemented,
+    },
+    DeclaredServiceEntry {
+        name: "vi:u",
+        status: ServiceSupportStatus::Unimplemented,
+    },
+];
+
+/// Returns the declarative [`ServiceSupportStatus`] for a Horizon OS service name.
+#[must_use]
+pub fn service_status(name: &str) -> ServiceSupportStatus {
+    DECLARED_SERVICES
+        .binary_search_by_key(&name, |entry| entry.name)
+        .ok()
+        .and_then(|idx| DECLARED_SERVICES.get(idx))
+        .map_or(ServiceSupportStatus::Unknown, |entry| entry.status)
+}
+
+fn read_i32_le(bytes: &[u8], offset: usize) -> Option<i32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(i32::from_le_bytes(arr))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_hw_spec::PlatformFacts;
+
+    use super::*;
+    use crate::ipc::IpcRouter;
+    use crate::services::test_harness::{
+        MockGuestMem, build_cmif_req, make_kernel, open_direct_session, resolve_move_session,
+        send_cmif,
+    };
+
+    #[test]
+    fn apm_manager_and_session_performance_configuration_roundtrip() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        router
+            .registry_mut()
+            .register("apm", || Box::new(ApmManager::new()))
+            .expect("register apm");
+        let (_gh, apm_sess) = open_direct_session(&mut kernel, &mut router, "apm");
+        let mut mem = MockGuestMem::new();
+
+        // GetPerformanceMode (1) -> Normal (0).
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]);
+        let resp = send_cmif(&mut router, &mut kernel, caller, apm_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i32::from_le_bytes(resp.raw_out[..4].try_into().expect("i32")),
+            0
+        );
+
+        // OpenSession (0) -> apm::ISession.
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]);
+        let resp = send_cmif(&mut router, &mut kernel, caller, apm_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        let sess = resolve_move_session(&kernel, resp.move_handles[0]);
+
+        // SetPerformanceConfiguration (0) for mode 1 = 0x1234_5678.
+        let mut set_raw = Vec::new();
+        set_raw.extend_from_slice(&1_i32.to_le_bytes());
+        set_raw.extend_from_slice(&0x1234_5678_u32.to_le_bytes());
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 0, &set_raw);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, sess, &mut mem, &req).result,
+            ResultCode::SUCCESS
+        );
+
+        // GetPerformanceConfiguration (1) for mode 1 -> 0x1234_5678.
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 1, &1_i32.to_le_bytes());
+        let resp = send_cmif(&mut router, &mut kernel, caller, sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            u32::from_le_bytes(resp.raw_out[..4].try_into().expect("u32")),
+            0x1234_5678
+        );
+
+        // Invalid performance mode rejected with KERNEL_INVALID_ENUM_VALUE.
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 1, &9_i32.to_le_bytes());
+        let resp = send_cmif(&mut router, &mut kernel, caller, sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::KERNEL_INVALID_ENUM_VALUE);
+    }
+
+    #[test]
+    fn service_status_covers_all_declared_and_unknown_services() {
+        assert_eq!(service_status("fsp-srv"), ServiceSupportStatus::Implemented);
+        assert_eq!(service_status("set:sys"), ServiceSupportStatus::Implemented);
+        assert_eq!(service_status("set"), ServiceSupportStatus::Implemented);
+        assert_eq!(service_status("time:u"), ServiceSupportStatus::Implemented);
+        assert_eq!(service_status("time:a"), ServiceSupportStatus::Implemented);
+        assert_eq!(service_status("time:s"), ServiceSupportStatus::Implemented);
+        assert_eq!(
+            service_status("appletOE"),
+            ServiceSupportStatus::Implemented
+        );
+        assert_eq!(
+            service_status("appletAE"),
+            ServiceSupportStatus::Implemented
+        );
+        assert_eq!(service_status("hid"), ServiceSupportStatus::Implemented);
+        assert_eq!(service_status("apm"), ServiceSupportStatus::Implemented);
+        assert_eq!(service_status("sm:"), ServiceSupportStatus::Implemented);
+
+        for name in [
+            "nvdrv", "nvdrv:a", "nvdrv:s", "nvdrv:t", "vi:u", "vi:m", "vi:s", "pl:u", "spsm",
+            "bpc", "pcv", "clkrst",
+        ] {
+            assert_eq!(
+                service_status(name),
+                ServiceSupportStatus::Unimplemented,
+                "expected Unimplemented for {name}"
+            );
+        }
+
+        assert_eq!(service_status("no:such"), ServiceSupportStatus::Unknown);
+        assert_eq!(service_status(""), ServiceSupportStatus::Unknown);
+    }
+}

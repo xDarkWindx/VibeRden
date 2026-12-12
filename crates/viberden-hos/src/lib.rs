@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod handle_table;
+pub mod ipc;
 pub mod kernel_objects;
 pub mod loader;
 pub mod memory_types;

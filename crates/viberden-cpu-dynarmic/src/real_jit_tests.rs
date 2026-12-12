@@ -1698,3 +1698,179 @@ fn real_jit_fp_simd_regalloc_guard_and_host_feature_mask_1_2_1d() {
         );
     }
 }
+
+fn run_frint_step(
+    core: &mut DynarmicA64<TestJitEnv>,
+    env: &mut TestJitEnv,
+    pc: u64,
+    fpcr: u32,
+    v1: u128,
+) -> CpuContext {
+    let mut ctx = CpuContext {
+        pc: GuestVAddr::new(pc),
+        fpcr: Fpcr::new(fpcr),
+        fpsr: Fpsr::new(0),
+        ..CpuContext::default()
+    };
+    ctx.v[1] = v1;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.step(env), HaltReason::StepComplete);
+    core.context().unwrap()
+}
+
+fn assert_frintx_rmodes(core: &mut DynarmicA64<TestJitEnv>, env: &mut TestJitEnv) {
+    let rmode_cases: [(u32, [(f64, f64); 4]); 4] = [
+        (
+            0x0000_0000,
+            [(1.25, 1.0), (1.75, 2.0), (-1.25, -1.0), (-1.75, -2.0)],
+        ), // RN
+        (
+            0x0040_0000,
+            [(1.25, 2.0), (1.75, 2.0), (-1.25, -1.0), (-1.75, -1.0)],
+        ), // RP
+        (
+            0x0080_0000,
+            [(1.25, 1.0), (1.75, 1.0), (-1.25, -2.0), (-1.75, -2.0)],
+        ), // RM
+        (
+            0x00C0_0000,
+            [(1.25, 1.0), (1.75, 1.0), (-1.25, -1.0), (-1.75, -1.0)],
+        ), // RZ
+    ];
+    for (fpcr_rmode, samples) in rmode_cases {
+        for (input, expected) in samples {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "test inputs are exact binary fractions representable in f32"
+            )]
+            let input_f32 = input as f32;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "test expected integers are exact in f32"
+            )]
+            let expected_f32 = expected as f32;
+
+            let after_s = run_frint_step(
+                core,
+                env,
+                0x1008,
+                fpcr_rmode,
+                u128::from(input_f32.to_bits()),
+            );
+            assert_eq!(after_s.v[0], u128::from(expected_f32.to_bits()));
+            assert_eq!(after_s.fpsr.raw() & Fpsr::IXC_BIT, Fpsr::IXC_BIT);
+
+            let after_d =
+                run_frint_step(core, env, 0x100C, fpcr_rmode, u128::from(input.to_bits()));
+            assert_eq!(after_d.v[0], u128::from(expected.to_bits()));
+            assert_eq!(after_d.fpsr.raw() & Fpsr::IXC_BIT, Fpsr::IXC_BIT);
+        }
+
+        // Exact integer 2.0 must not raise IXC in any rounding mode.
+        let exact_s = run_frint_step(core, env, 0x1008, fpcr_rmode, u128::from(2.0_f32.to_bits()));
+        assert_eq!(exact_s.v[0], u128::from(2.0_f32.to_bits()));
+        assert_eq!(exact_s.fpsr.raw() & Fpsr::IXC_BIT, 0);
+
+        let exact_d = run_frint_step(core, env, 0x100C, fpcr_rmode, u128::from(2.0_f64.to_bits()));
+        assert_eq!(exact_d.v[0], u128::from(2.0_f64.to_bits()));
+        assert_eq!(exact_d.fpsr.raw() & Fpsr::IXC_BIT, 0);
+    }
+}
+
+#[test]
+fn real_jit_b7_d50_frint_rounding_and_inexact_flag() {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, 0);
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+
+    let mut env = TestJitEnv::new(500);
+    env.map_page(0x1000, PagePerms::RWX);
+    #[rustfmt::skip]
+    let insns: [u32; 7] = [
+        0x1E26_4020, // 0x1000: FRINTA S0, S1
+        0x1E66_4020, // 0x1004: FRINTA D0, D1
+        0x1E27_4020, // 0x1008: FRINTX S0, S1
+        0x1E67_4020, // 0x100C: FRINTX D0, D1
+        0x1E24_4020, // 0x1010: FRINTN S0, S1
+        0x1E64_4020, // 0x1014: FRINTN D0, D1
+        0x4E21_8820, // 0x1018: FRINTN V0.4S, V1.4S
+    ];
+    env.write_insns(0x1000, &insns);
+
+    // 1. [B7] FRINTA S/D: tie away from zero with FPSR.IXC == 0.
+    let frinta_cases: [(f64, f64); 4] = [(2.5, 3.0), (-2.5, -3.0), (1.5, 2.0), (-1.5, -2.0)];
+    for (input, expected) in frinta_cases {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "test inputs are exact binary fractions representable in f32"
+        )]
+        let input_f32 = input as f32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "test expected integers are exact in f32"
+        )]
+        let expected_f32 = expected as f32;
+
+        let after_s = run_frint_step(
+            &mut core,
+            &mut env,
+            0x1000,
+            0,
+            u128::from(input_f32.to_bits()),
+        );
+        assert_eq!(after_s.v[0], u128::from(expected_f32.to_bits()));
+        assert_eq!(after_s.fpsr.raw() & Fpsr::IXC_BIT, 0);
+
+        let after_d = run_frint_step(&mut core, &mut env, 0x1004, 0, u128::from(input.to_bits()));
+        assert_eq!(after_d.v[0], u128::from(expected.to_bits()));
+        assert_eq!(after_d.fpsr.raw() & Fpsr::IXC_BIT, 0);
+    }
+
+    // 2. [B7] FRINTX S/D across all 4 FPCR.RMode (RN, RP, RM, RZ):
+    //    inexact inputs set FPSR.IXC == 0x10; exact integer 2.0 leaves FPSR.IXC == 0.
+    assert_frintx_rmodes(&mut core, &mut env);
+
+    // 3. [D50] Non-exact SSE4.1 fast paths (FRINTN S/D and vector FRINTN V0.4S, V1.4S)
+    //    must suppress host precision exception (_MM_FROUND_NO_EXC) so FPSR.IXC stays 0.
+    let after_frintn_s = run_frint_step(
+        &mut core,
+        &mut env,
+        0x1010,
+        0,
+        u128::from(2.5_f32.to_bits()),
+    );
+    assert_eq!(after_frintn_s.v[0], u128::from(2.0_f32.to_bits()));
+    assert_eq!(after_frintn_s.fpsr.raw() & Fpsr::IXC_BIT, 0);
+
+    let after_frintn_d = run_frint_step(
+        &mut core,
+        &mut env,
+        0x1014,
+        0,
+        u128::from(2.5_f64.to_bits()),
+    );
+    assert_eq!(after_frintn_d.v[0], u128::from(2.0_f64.to_bits()));
+    assert_eq!(after_frintn_d.fpsr.raw() & Fpsr::IXC_BIT, 0);
+
+    let mut vec_in_bytes = [0_u8; 16];
+    let vec_in = [2.5_f32, -2.5_f32, 1.5_f32, -1.5_f32];
+    for (lane, val) in vec_in.iter().enumerate() {
+        vec_in_bytes[lane * 4..(lane + 1) * 4].copy_from_slice(&val.to_le_bytes());
+    }
+    let mut vec_expected_bytes = [0_u8; 16];
+    let vec_expected = [2.0_f32, -2.0_f32, 2.0_f32, -2.0_f32];
+    for (lane, val) in vec_expected.iter().enumerate() {
+        vec_expected_bytes[lane * 4..(lane + 1) * 4].copy_from_slice(&val.to_le_bytes());
+    }
+    let after_frintn_v = run_frint_step(
+        &mut core,
+        &mut env,
+        0x1018,
+        0,
+        u128::from_le_bytes(vec_in_bytes),
+    );
+    assert_eq!(after_frintn_v.v[0], u128::from_le_bytes(vec_expected_bytes));
+    assert_eq!(after_frintn_v.fpsr.raw() & Fpsr::IXC_BIT, 0);
+}

@@ -5,6 +5,23 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
+fn emit_rerun_directives() {
+    println!("cargo:rerun-if-changed=include/viberden_dynarmic_v1.h");
+    println!("cargo:rerun-if-changed=bridge/CMakeLists.txt");
+    println!("cargo:rerun-if-changed=bridge/smoke/viberden_dynarmic_smoke.cpp");
+    println!("cargo:rerun-if-changed=bridge/dynarmic_bridge.cpp");
+    println!("cargo:rerun-if-changed=bridge/compat");
+    println!("cargo:rerun-if-changed=third_party/dynarmic-base");
+    println!(
+        "cargo:rerun-if-changed=third_party/dynarmic-base/dynarmic/backend/x64/emit_x64_floating_point.cpp"
+    );
+    println!(
+        "cargo:rerun-if-changed=third_party/dynarmic-base/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp"
+    );
+    println!("cargo:rerun-if-changed=third_party/xbyak");
+    println!("cargo:rerun-if-changed=third_party/fmt");
+}
+
 #[expect(
     clippy::print_stderr,
     reason = "Cargo build script reports configuration and CMake failure diagnostics to stderr"
@@ -14,14 +31,7 @@ use std::process::{Command, ExitCode};
     reason = "Cargo build scripts receive OUT_DIR, CARGO_MANIFEST_DIR, and PROFILE via std::env"
 )]
 fn main() -> ExitCode {
-    println!("cargo:rerun-if-changed=include/viberden_dynarmic_v1.h");
-    println!("cargo:rerun-if-changed=bridge/CMakeLists.txt");
-    println!("cargo:rerun-if-changed=bridge/smoke/viberden_dynarmic_smoke.cpp");
-    println!("cargo:rerun-if-changed=bridge/dynarmic_bridge.cpp");
-    println!("cargo:rerun-if-changed=bridge/compat");
-    println!("cargo:rerun-if-changed=third_party/dynarmic-base");
-    println!("cargo:rerun-if-changed=third_party/xbyak");
-    println!("cargo:rerun-if-changed=third_party/fmt");
+    emit_rerun_directives();
 
     let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR").map(PathBuf::from) else {
         eprintln!("viberden-cpu-dynarmic build.rs: missing CARGO_MANIFEST_DIR");

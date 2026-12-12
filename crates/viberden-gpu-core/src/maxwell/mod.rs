@@ -13,11 +13,17 @@ use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 use crate::pipeline::GpuVAddrRange;
 
 pub mod dma;
+pub mod mme;
 pub mod puller;
 
 pub use dma::{
     DmaClearOp, DmaCopyKind, DmaCopyOp, DmaOperandLayout, DmaQueryReport, DmaRemapPayload,
     I2mLayout, I2mUploadOp, MaxwellDmaState, MaxwellI2mState, block_linear_footprint_bytes,
+};
+pub use mme::{
+    LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
+    LOAD_MME_START_ADDRESS_RAM_POINTER, MME_CODE_WORDS, MME_MACRO_COUNT, MaxwellMmeState,
+    MmeCounters, MmeEmittedMethod, MmeError, MmeLimits, MmeMethodAddress,
 };
 pub use puller::{
     EngineMethodDispatch, Puller, SemaphoreAcquireOp, SemaphoreAction, SyncpointAction,

@@ -1,0 +1,1425 @@
+//! Pure Maxwell Method Macro Expander (MME, class `0xB197`) loader and deterministic interpreter.
+//!
+//! Reference semantics verified against `Vibeden/src/video_core/macro.h` and `macro.cpp`
+//! and `NVIDIA/open-gpu-doc/classes/3d/clb197.h` (`LOAD_MME_*` at `0x0114..=0x0120`).
+
+use std::fmt;
+
+use crate::vrtrace::MacroPosition;
+
+/// Maxwell 3D (`0xB197`) MME instruction RAM capacity in 32-bit words (`0x2000`).
+pub const MME_CODE_WORDS: usize = 0x2000;
+/// Number of Maxwell MME macro entry-point slots (`128`).
+pub const MME_MACRO_COUNT: usize = 128;
+/// Number of general-purpose 32-bit MME registers (`r0..r7`, with `r0` hardwired to `0`).
+const MME_REGISTER_COUNT: usize = 8;
+
+/// `NVB197_LOAD_MME_INSTRUCTION_RAM_POINTER` word offset (`0x0114 / 4`).
+pub const LOAD_MME_INSTRUCTION_RAM_POINTER: u16 = 0x0045;
+/// `NVB197_LOAD_MME_INSTRUCTION_RAM` word offset (`0x0118 / 4`).
+pub const LOAD_MME_INSTRUCTION_RAM: u16 = 0x0046;
+/// `NVB197_LOAD_MME_START_ADDRESS_RAM_POINTER` word offset (`0x011C / 4`).
+pub const LOAD_MME_START_ADDRESS_RAM_POINTER: u16 = 0x0047;
+/// `NVB197_LOAD_MME_START_ADDRESS_RAM` word offset (`0x0120 / 4`).
+pub const LOAD_MME_START_ADDRESS_RAM: u16 = 0x0048;
+
+/// Configurable execution ceilings preventing guest infinite loops and method floods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MmeLimits {
+    /// Maximum MME instructions executed in a single macro invocation (default: `65_536`).
+    pub max_steps: u32,
+    /// Maximum GPU engine methods emitted in a single macro invocation (default: `16_384`).
+    pub max_emitted_methods: usize,
+}
+
+impl Default for MmeLimits {
+    fn default() -> Self {
+        Self {
+            max_steps: 65_536,
+            max_emitted_methods: 16_384,
+        }
+    }
+}
+
+impl MmeLimits {
+    /// Validates that all MME ceilings are non-zero.
+    pub const fn validate(self) -> Result<(), MmeError> {
+        if self.max_steps == 0 {
+            return Err(MmeError::InvalidLimit("max_steps must be > 0"));
+        }
+        if self.max_emitted_methods == 0 {
+            return Err(MmeError::InvalidLimit("max_emitted_methods must be > 0"));
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic execution and fault counters owned by [`MaxwellMmeState`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MmeCounters {
+    /// Successful macro invocations completed.
+    pub macros_executed: u64,
+    /// Total MME instructions executed (including delay slots).
+    pub steps_executed: u64,
+    /// Total GPU engine methods emitted by MME `Send` operations.
+    pub methods_emitted: u64,
+    /// Invocations aborted due to exceeding `MmeLimits::max_steps`.
+    pub step_budget_exceeded: u64,
+    /// Invocations aborted due to exceeding `MmeLimits::max_emitted_methods`.
+    pub emitted_method_budget_exceeded: u64,
+    /// Total malformed uploads or execution errors rejected.
+    pub errors_rejected: u64,
+}
+
+/// Decoded MME `MethodAddress` register (12-bit method offset + 6-bit auto-increment).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MmeMethodAddress {
+    /// 12-bit target method word offset (`bits [0..12)`).
+    pub address: u16,
+    /// 6-bit auto-increment added to `address` after each `Send` (`bits [12..18)`).
+    pub increment: u8,
+}
+
+impl MmeMethodAddress {
+    /// Decodes a raw 32-bit MME method address word.
+    #[must_use]
+    pub const fn decode(raw: u32) -> Self {
+        let [b0, b1, _, _] = (raw & 0x0FFF).to_le_bytes();
+        let [inc, _, _, _] = (raw.wrapping_shr(12) & 0x3F).to_le_bytes();
+        Self {
+            address: u16::from_le_bytes([b0, b1]),
+            increment: inc,
+        }
+    }
+
+    fn advance(&mut self) {
+        self.address = self.address.wrapping_add(u16::from(self.increment)) & 0x0FFF;
+    }
+}
+
+/// One GPU engine method emitted by MME execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MmeEmittedMethod {
+    /// 12-bit target method word offset.
+    pub method: u16,
+    /// 32-bit method argument word.
+    pub arg: u32,
+}
+
+/// Fail-closed error returned by [`MaxwellMmeState`] on malformed uploads or guest bytecode faults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MmeError {
+    /// Caller supplied an invalid [`MmeLimits`] configuration.
+    InvalidLimit(&'static str),
+    /// Unrecognized upload method word offset (not one of `LOAD_MME_*`).
+    UnsupportedUploadMethod(u16),
+    /// Instruction RAM pointer or snapshot length exceeded [`MME_CODE_WORDS`].
+    InstructionRamOutOfBounds(usize),
+    /// Macro slot index exceeded [`MME_MACRO_COUNT`].
+    MacroIndexOutOfBounds(u16),
+    /// Duplicate macro slot index in an imported snapshot.
+    DuplicateMacroPosition(u16),
+    /// Requested macro slot has no start address bound.
+    MacroNotLoaded(usize),
+    /// Macro program counter landed outside instruction RAM bounds.
+    ProgramCounterOutOfBounds(i64),
+    /// Encoded opcode used reserved `Operation::Unused (6)`.
+    InvalidOperation(u8),
+    /// Encoded ALU opcode used a reserved ALU operation (`4..=7` or `>= 13`).
+    InvalidAluOperation(u8),
+    /// Guest placed a `Branch` instruction inside a delay slot.
+    BranchInDelaySlot,
+    /// Macro attempted to fetch more parameters than supplied by the invocation.
+    ParameterUnderflow,
+    /// Macro exceeded [`MmeLimits::max_steps`].
+    StepBudgetExceeded {
+        /// Configured instruction step ceiling.
+        limit: u32,
+    },
+    /// Macro exceeded [`MmeLimits::max_emitted_methods`].
+    EmittedMethodBudgetExceeded {
+        /// Configured emitted-method ceiling.
+        limit: usize,
+    },
+}
+
+impl fmt::Display for MmeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLimit(msg) => write!(f, "invalid MME limit: {msg}"),
+            Self::UnsupportedUploadMethod(m) => {
+                write!(f, "unsupported MME upload method 0x{m:04x}")
+            }
+            Self::InstructionRamOutOfBounds(idx) => {
+                write!(f, "MME instruction RAM index {idx} out of bounds")
+            }
+            Self::MacroIndexOutOfBounds(idx) => {
+                write!(f, "MME macro slot index {idx} out of bounds")
+            }
+            Self::DuplicateMacroPosition(idx) => {
+                write!(f, "duplicate MME macro slot index {idx} in snapshot")
+            }
+            Self::MacroNotLoaded(idx) => write!(f, "MME macro slot {idx} is not loaded"),
+            Self::ProgramCounterOutOfBounds(pc) => {
+                write!(f, "MME program counter {pc} out of bounds")
+            }
+            Self::InvalidOperation(op) => write!(f, "invalid MME operation code {op}"),
+            Self::InvalidAluOperation(op) => write!(f, "invalid MME ALU operation code {op}"),
+            Self::BranchInDelaySlot => write!(f, "MME branch instruction in delay slot"),
+            Self::ParameterUnderflow => write!(f, "MME macro parameter underflow"),
+            Self::StepBudgetExceeded { limit } => {
+                write!(f, "MME step budget exceeded (limit {limit})")
+            }
+            Self::EmittedMethodBudgetExceeded { limit } => {
+                write!(f, "MME emitted method budget exceeded (limit {limit})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for MmeError {}
+
+/// Pure Maxwell 3D (`0xB197`) MME instruction RAM, macro table, and deterministic interpreter.
+#[derive(Debug, Clone)]
+pub struct MaxwellMmeState {
+    limits: MmeLimits,
+    counters: MmeCounters,
+    code_ram: Box<[u32]>,
+    loaded_words: usize,
+    positions: [Option<u32>; MME_MACRO_COUNT],
+    instruction_ptr: usize,
+    start_address_ptr: usize,
+}
+
+impl MaxwellMmeState {
+    /// Creates a zeroed MME state with validated execution ceilings.
+    pub fn new(limits: MmeLimits) -> Result<Self, MmeError> {
+        limits.validate()?;
+        Ok(Self {
+            limits,
+            counters: MmeCounters::default(),
+            code_ram: vec![0_u32; MME_CODE_WORDS].into_boxed_slice(),
+            loaded_words: 0,
+            positions: [None; MME_MACRO_COUNT],
+            instruction_ptr: 0,
+            start_address_ptr: 0,
+        })
+    }
+
+    /// Returns the active MME execution limits.
+    #[must_use]
+    pub const fn limits(&self) -> MmeLimits {
+        self.limits
+    }
+
+    /// Returns a snapshot of deterministic MME counters.
+    #[must_use]
+    pub const fn counters(&self) -> MmeCounters {
+        self.counters
+    }
+
+    /// Returns the bound start word in instruction RAM for `macro_index`, if loaded.
+    #[must_use]
+    pub fn macro_start_word(&self, macro_index: usize) -> Option<u32> {
+        self.positions.get(macro_index).copied().flatten()
+    }
+
+    /// Processes one of the four `LOAD_MME_*` upload methods (`0x0045..=0x0048`).
+    pub fn write_upload_method(&mut self, method: u16, arg: u32) -> Result<(), MmeError> {
+        let res = match method {
+            LOAD_MME_INSTRUCTION_RAM_POINTER => self.set_instruction_ptr(arg),
+            LOAD_MME_INSTRUCTION_RAM => self.push_instruction_word(arg),
+            LOAD_MME_START_ADDRESS_RAM_POINTER => self.set_start_address_ptr(arg),
+            LOAD_MME_START_ADDRESS_RAM => self.bind_start_address(arg),
+            _ => Err(MmeError::UnsupportedUploadMethod(method)),
+        };
+        if res.is_err() {
+            self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
+        }
+        res
+    }
+
+    fn set_instruction_ptr(&mut self, arg: u32) -> Result<(), MmeError> {
+        let ptr =
+            usize::try_from(arg).map_err(|_| MmeError::InstructionRamOutOfBounds(usize::MAX))?;
+        if ptr >= MME_CODE_WORDS {
+            return Err(MmeError::InstructionRamOutOfBounds(ptr));
+        }
+        self.instruction_ptr = ptr;
+        Ok(())
+    }
+
+    fn push_instruction_word(&mut self, arg: u32) -> Result<(), MmeError> {
+        let Some(slot) = self.code_ram.get_mut(self.instruction_ptr) else {
+            return Err(MmeError::InstructionRamOutOfBounds(self.instruction_ptr));
+        };
+        *slot = arg;
+        self.instruction_ptr = self.instruction_ptr.saturating_add(1);
+        self.loaded_words = self.loaded_words.max(self.instruction_ptr);
+        Ok(())
+    }
+
+    fn set_start_address_ptr(&mut self, arg: u32) -> Result<(), MmeError> {
+        let idx = u16::try_from(arg).unwrap_or(u16::MAX);
+        if usize::from(idx) >= MME_MACRO_COUNT {
+            return Err(MmeError::MacroIndexOutOfBounds(idx));
+        }
+        self.start_address_ptr = usize::from(idx);
+        Ok(())
+    }
+
+    fn bind_start_address(&mut self, arg: u32) -> Result<(), MmeError> {
+        let ptr_u16 = u16::try_from(self.start_address_ptr).unwrap_or(u16::MAX);
+        let Some(slot) = self.positions.get_mut(self.start_address_ptr) else {
+            return Err(MmeError::MacroIndexOutOfBounds(ptr_u16));
+        };
+        let start =
+            usize::try_from(arg).map_err(|_| MmeError::InstructionRamOutOfBounds(usize::MAX))?;
+        if start >= MME_CODE_WORDS {
+            return Err(MmeError::InstructionRamOutOfBounds(start));
+        }
+        *slot = Some(arg);
+        self.start_address_ptr = self.start_address_ptr.saturating_add(1);
+        let needed_words = start.saturating_add(1);
+        self.loaded_words = self.loaded_words.max(needed_words);
+        Ok(())
+    }
+
+    /// Atomically imports instruction RAM and macro entry points from a `.vrtrace`
+    /// [`crate::vrtrace::EngineState`] snapshot.
+    pub fn import_snapshot(
+        &mut self,
+        macro_ram: &[u32],
+        macro_positions: &[MacroPosition],
+    ) -> Result<(), MmeError> {
+        if macro_ram.len() > MME_CODE_WORDS {
+            self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
+            return Err(MmeError::InstructionRamOutOfBounds(macro_ram.len()));
+        }
+        let mut next_positions = [None; MME_MACRO_COUNT];
+        for pos in macro_positions {
+            let Some(slot) = next_positions.get_mut(usize::from(pos.index)) else {
+                self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
+                return Err(MmeError::MacroIndexOutOfBounds(pos.index));
+            };
+            if slot.is_some() {
+                self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
+                return Err(MmeError::DuplicateMacroPosition(pos.index));
+            }
+            let start = usize::try_from(pos.start_word).unwrap_or(usize::MAX);
+            if start >= macro_ram.len() {
+                self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
+                return Err(MmeError::ProgramCounterOutOfBounds(i64::from(
+                    pos.start_word,
+                )));
+            }
+            *slot = Some(pos.start_word);
+        }
+
+        self.code_ram.fill(0);
+        if let Some(dst) = self.code_ram.get_mut(..macro_ram.len()) {
+            dst.copy_from_slice(macro_ram);
+        }
+        self.loaded_words = macro_ram.len();
+        self.positions = next_positions;
+        self.instruction_ptr = 0;
+        self.start_address_ptr = 0;
+        Ok(())
+    }
+
+    /// Exports instruction RAM and bound macro entry points in `.vrtrace`
+    /// [`crate::vrtrace::EngineState`] format (`macro_ram`, `macro_positions`).
+    #[must_use]
+    pub fn export_snapshot(&self) -> (Vec<u32>, Vec<MacroPosition>) {
+        let ram = self
+            .code_ram
+            .get(..self.loaded_words)
+            .map_or_else(Vec::new, <[u32]>::to_vec);
+        let mut positions = Vec::new();
+        for (idx, maybe_start) in self.positions.iter().enumerate() {
+            if let Some(start_word) = *maybe_start
+                && let Ok(index) = u16::try_from(idx)
+            {
+                positions.push(MacroPosition { index, start_word });
+            }
+        }
+        (ram, positions)
+    }
+
+    /// Executes the macro bound at `macro_index` with `params`, reading engine registers via
+    /// `read_reg` and appending emitted GPU methods into caller-owned `out`.
+    ///
+    /// On error, truncates `out` back to its initial length and increments fault counters.
+    pub fn execute_macro<F>(
+        &mut self,
+        macro_index: usize,
+        params: &[u32],
+        mut read_reg: F,
+        out: &mut Vec<MmeEmittedMethod>,
+    ) -> Result<(), MmeError>
+    where
+        F: FnMut(u16) -> u32,
+    {
+        let start_out_len = out.len();
+        let res = self.execute_macro_inner(macro_index, params, &mut read_reg, out);
+        match res {
+            Ok(()) => {
+                self.counters.macros_executed = self.counters.macros_executed.saturating_add(1);
+                Ok(())
+            }
+            Err(err) => {
+                out.truncate(start_out_len);
+                self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
+                if matches!(err, MmeError::StepBudgetExceeded { .. }) {
+                    self.counters.step_budget_exceeded =
+                        self.counters.step_budget_exceeded.saturating_add(1);
+                } else if matches!(err, MmeError::EmittedMethodBudgetExceeded { .. }) {
+                    self.counters.emitted_method_budget_exceeded = self
+                        .counters
+                        .emitted_method_budget_exceeded
+                        .saturating_add(1);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn execute_macro_inner<F>(
+        &mut self,
+        macro_index: usize,
+        params: &[u32],
+        read_reg: &mut F,
+        out: &mut Vec<MmeEmittedMethod>,
+    ) -> Result<(), MmeError>
+    where
+        F: FnMut(u16) -> u32,
+    {
+        let Some(slot) = self.positions.get(macro_index) else {
+            let idx = u16::try_from(macro_index).unwrap_or(u16::MAX);
+            return Err(MmeError::MacroIndexOutOfBounds(idx));
+        };
+        let Some(start_word) = *slot else {
+            return Err(MmeError::MacroNotLoaded(macro_index));
+        };
+        let Some(&first_param) = params.first() else {
+            return Err(MmeError::ParameterUnderflow);
+        };
+        let start_pc = usize::try_from(start_word)
+            .map_err(|_| MmeError::ProgramCounterOutOfBounds(i64::from(start_word)))?;
+        let mut exec = MmeExecState {
+            code_ram: &self.code_ram,
+            limits: self.limits,
+            registers: [0, first_param, 0, 0, 0, 0, 0, 0],
+            params,
+            next_param: 1,
+            pc: start_pc,
+            delayed_pc: None,
+            method_address: MmeMethodAddress::default(),
+            carry_flag: false,
+            steps_executed: 0,
+            methods_emitted: 0,
+        };
+        let run_res = exec.run(read_reg, out);
+        self.counters.steps_executed = self
+            .counters
+            .steps_executed
+            .saturating_add(u64::from(exec.steps_executed));
+        self.counters.methods_emitted = self
+            .counters
+            .methods_emitted
+            .saturating_add(u64::try_from(exec.methods_emitted).unwrap_or(u64::MAX));
+        run_res
+    }
+}
+
+struct MmeExecState<'a> {
+    code_ram: &'a [u32],
+    limits: MmeLimits,
+    registers: [u32; MME_REGISTER_COUNT],
+    params: &'a [u32],
+    next_param: usize,
+    pc: usize,
+    delayed_pc: Option<usize>,
+    method_address: MmeMethodAddress,
+    carry_flag: bool,
+    steps_executed: u32,
+    methods_emitted: usize,
+}
+
+impl MmeExecState<'_> {
+    fn run<F>(&mut self, read_reg: &mut F, out: &mut Vec<MmeEmittedMethod>) -> Result<(), MmeError>
+    where
+        F: FnMut(u16) -> u32,
+    {
+        for _ in 0..self.limits.max_steps {
+            if !self.step(false, read_reg, out)? {
+                return Ok(());
+            }
+        }
+        Err(MmeError::StepBudgetExceeded {
+            limit: self.limits.max_steps,
+        })
+    }
+
+    fn step<F>(
+        &mut self,
+        is_delay_slot: bool,
+        read_reg: &mut F,
+        out: &mut Vec<MmeEmittedMethod>,
+    ) -> Result<bool, MmeError>
+    where
+        F: FnMut(u16) -> u32,
+    {
+        if self.steps_executed >= self.limits.max_steps {
+            return Err(MmeError::StepBudgetExceeded {
+                limit: self.limits.max_steps,
+            });
+        }
+        let base_pc = self.pc;
+        let pc_i64 = i64::try_from(base_pc).unwrap_or(i64::MAX);
+        let word = self
+            .code_ram
+            .get(base_pc)
+            .copied()
+            .ok_or(MmeError::ProgramCounterOutOfBounds(pc_i64))?;
+        self.steps_executed = self.steps_executed.saturating_add(1);
+        self.pc = base_pc.saturating_add(1);
+        if let Some(target) = self.delayed_pc.take() {
+            self.pc = target;
+        }
+
+        let op = u8_low(word & 0x7);
+        let res_op = u8_low(word.wrapping_shr(4) & 0x7);
+        let is_exit = (word.wrapping_shr(7) & 1) != 0;
+        let dst = usize::from(u8_low(word.wrapping_shr(8) & 0x7));
+        let src_a = self.get_reg(usize::from(u8_low(word.wrapping_shr(11) & 0x7)));
+        let src_b = self.get_reg(usize::from(u8_low(word.wrapping_shr(14) & 0x7)));
+
+        match op {
+            0 => {
+                let alu_op = u8_low(word.wrapping_shr(17) & 0x1F);
+                let result = self.eval_alu(alu_op, src_a, src_b)?;
+                self.process_result(res_op, dst, result, out)?;
+            }
+            1 => {
+                let imm = sign_extend_imm18_u32(word);
+                self.process_result(res_op, dst, src_a.wrapping_add(imm), out)?;
+            }
+            2 => {
+                let bf_src = word.wrapping_shr(17) & 0x1F;
+                let mask = bitfield_mask(word.wrapping_shr(22) & 0x1F);
+                let bf_dst = word.wrapping_shr(27) & 0x1F;
+                let extracted = src_b.wrapping_shr(bf_src) & mask;
+                let cleared = src_a & !(mask.wrapping_shl(bf_dst));
+                // Cleared bits and shifted extracted bits are disjoint, so add == bitwise OR.
+                let result = cleared.wrapping_add(extracted.wrapping_shl(bf_dst));
+                self.process_result(res_op, dst, result, out)?;
+            }
+            3 => {
+                let mask = bitfield_mask(word.wrapping_shr(22) & 0x1F);
+                let bf_dst = word.wrapping_shr(27) & 0x1F;
+                let result = (src_b.wrapping_shr(src_a) & mask).wrapping_shl(bf_dst);
+                self.process_result(res_op, dst, result, out)?;
+            }
+            4 => {
+                let bf_src = word.wrapping_shr(17) & 0x1F;
+                let mask = bitfield_mask(word.wrapping_shr(22) & 0x1F);
+                let result = (src_b.wrapping_shr(bf_src) & mask).wrapping_shl(src_a);
+                self.process_result(res_op, dst, result, out)?;
+            }
+            5 => {
+                let addr = src_a.wrapping_add(sign_extend_imm18_u32(word));
+                let [b0, b1, _, _] = (addr & 0x1FFF).to_le_bytes();
+                let result = read_reg(u16::from_le_bytes([b0, b1]));
+                self.process_result(res_op, dst, result, out)?;
+            }
+            7 => {
+                if is_delay_slot {
+                    return Err(MmeError::BranchInDelaySlot);
+                }
+                let cond_not_zero = (word.wrapping_shr(4) & 1) != 0;
+                let taken = if cond_not_zero {
+                    src_a != 0
+                } else {
+                    src_a == 0
+                };
+                if taken {
+                    let target = compute_branch_target(base_pc, sign_extend_imm18(word))?;
+                    let annul = (word.wrapping_shr(5) & 1) != 0;
+                    if annul {
+                        self.pc = target;
+                        return Ok(true);
+                    }
+                    self.delayed_pc = Some(target);
+                    return self.step(true, read_reg, out);
+                }
+            }
+            _ => return Err(MmeError::InvalidOperation(op)),
+        }
+
+        if is_exit && !is_delay_slot {
+            let _ = self.step(true, read_reg, out)?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn eval_alu(&mut self, alu_op: u8, src_a: u32, src_b: u32) -> Result<u32, MmeError> {
+        let result = match alu_op {
+            0 => {
+                let (res, carry) = src_a.overflowing_add(src_b);
+                self.carry_flag = carry;
+                res
+            }
+            1 => {
+                let (res1, c1) = src_a.overflowing_add(src_b);
+                let (res2, c2) = res1.overflowing_add(u32::from(self.carry_flag));
+                self.carry_flag = c1 || c2;
+                res2
+            }
+            2 => {
+                let (res, borrow) = src_a.overflowing_sub(src_b);
+                self.carry_flag = !borrow;
+                res
+            }
+            3 => {
+                let (res1, b1) = src_a.overflowing_sub(src_b);
+                let (res2, b2) = res1.overflowing_sub(u32::from(!self.carry_flag));
+                self.carry_flag = !(b1 || b2);
+                res2
+            }
+            8 => src_a ^ src_b,
+            9 => src_a | src_b,
+            10 => src_a & src_b,
+            11 => src_a & !src_b,
+            12 => !(src_a & src_b),
+            _ => return Err(MmeError::InvalidAluOperation(alu_op)),
+        };
+        Ok(result)
+    }
+
+    fn process_result(
+        &mut self,
+        res_op: u8,
+        dst: usize,
+        result: u32,
+        out: &mut Vec<MmeEmittedMethod>,
+    ) -> Result<(), MmeError> {
+        match res_op {
+            0 => {
+                let param = self.fetch_param()?;
+                self.set_reg(dst, param);
+            }
+            1 => self.set_reg(dst, result),
+            2 => {
+                self.set_reg(dst, result);
+                self.method_address = MmeMethodAddress::decode(result);
+            }
+            3 => {
+                let param = self.fetch_param()?;
+                self.set_reg(dst, param);
+                self.send(result, out)?;
+            }
+            4 => {
+                self.set_reg(dst, result);
+                self.send(result, out)?;
+            }
+            5 => {
+                let param = self.fetch_param()?;
+                self.set_reg(dst, param);
+                self.method_address = MmeMethodAddress::decode(result);
+            }
+            6 => {
+                self.set_reg(dst, result);
+                self.method_address = MmeMethodAddress::decode(result);
+                let param = self.fetch_param()?;
+                self.send(param, out)?;
+            }
+            _ => {
+                self.set_reg(dst, result);
+                self.method_address = MmeMethodAddress::decode(result);
+                self.send(result.wrapping_shr(12) & 0x3F, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn get_reg(&self, id: usize) -> u32 {
+        if id == 0 {
+            return 0;
+        }
+        self.registers.get(id).copied().unwrap_or(0)
+    }
+
+    fn set_reg(&mut self, id: usize, value: u32) {
+        if id == 0 {
+            return;
+        }
+        if let Some(slot) = self.registers.get_mut(id) {
+            *slot = value;
+        }
+    }
+
+    fn fetch_param(&mut self) -> Result<u32, MmeError> {
+        let Some(&value) = self.params.get(self.next_param) else {
+            return Err(MmeError::ParameterUnderflow);
+        };
+        self.next_param = self.next_param.saturating_add(1);
+        Ok(value)
+    }
+
+    fn send(&mut self, arg: u32, out: &mut Vec<MmeEmittedMethod>) -> Result<(), MmeError> {
+        if self.methods_emitted >= self.limits.max_emitted_methods {
+            return Err(MmeError::EmittedMethodBudgetExceeded {
+                limit: self.limits.max_emitted_methods,
+            });
+        }
+        out.push(MmeEmittedMethod {
+            method: self.method_address.address,
+            arg,
+        });
+        self.methods_emitted = self.methods_emitted.saturating_add(1);
+        self.method_address.advance();
+        Ok(())
+    }
+}
+
+const fn u8_low(val: u32) -> u8 {
+    let [b0, _, _, _] = val.to_le_bytes();
+    b0
+}
+
+const fn bitfield_mask(size: u32) -> u32 {
+    1_u32.wrapping_shl(size).wrapping_sub(1)
+}
+
+const fn sign_extend_imm18(word: u32) -> i32 {
+    i32::from_le_bytes(word.to_le_bytes()).wrapping_shr(14)
+}
+
+const fn sign_extend_imm18_u32(word: u32) -> u32 {
+    u32::from_le_bytes(sign_extend_imm18(word).to_le_bytes())
+}
+
+fn compute_branch_target(base_pc: usize, offset: i32) -> Result<usize, MmeError> {
+    let base_i64 = i64::try_from(base_pc).unwrap_or(i64::MAX);
+    let target_i64 = base_i64.saturating_add(i64::from(offset));
+    let target =
+        usize::try_from(target_i64).map_err(|_| MmeError::ProgramCounterOutOfBounds(target_i64))?;
+    if target >= MME_CODE_WORDS {
+        return Err(MmeError::ProgramCounterOutOfBounds(target_i64));
+    }
+    Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::vrtrace::MacroPosition;
+
+    use super::{
+        LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
+        LOAD_MME_START_ADDRESS_RAM_POINTER, MME_CODE_WORDS, MME_MACRO_COUNT, MaxwellMmeState,
+        MmeCounters, MmeEmittedMethod, MmeError, MmeLimits, MmeMethodAddress,
+    };
+
+    fn assert_send_sync<T: Send + Sync + 'static>() {}
+
+    const fn enc_base(op: u32, res_op: u32, exit: bool, dst: u32, src_a: u32) -> u32 {
+        (op & 0x7)
+            | ((res_op & 0x7) << 4)
+            | (if exit { 1 << 7 } else { 0 })
+            | ((dst & 0x7) << 8)
+            | ((src_a & 0x7) << 11)
+    }
+
+    const fn enc_alu(
+        alu_op: u32,
+        res_op: u32,
+        exit: bool,
+        dst: u32,
+        src_a: u32,
+        src_b: u32,
+    ) -> u32 {
+        enc_base(0, res_op, exit, dst, src_a) | ((src_b & 0x7) << 14) | ((alu_op & 0x1F) << 17)
+    }
+
+    const fn enc_addi(res_op: u32, exit: bool, dst: u32, src_a: u32, imm: i32) -> u32 {
+        let imm_u32 = u32::from_le_bytes(imm.to_le_bytes());
+        enc_base(1, res_op, exit, dst, src_a) | ((imm_u32 & 0x3_FFFF) << 14)
+    }
+
+    const fn enc_bf(
+        op: u32,
+        res_op: u32,
+        exit: bool,
+        dst: u32,
+        src_a: u32,
+        src_b: u32,
+        bits: [u32; 3],
+    ) -> u32 {
+        enc_base(op, res_op, exit, dst, src_a)
+            | ((src_b & 0x7) << 14)
+            | ((bits[0] & 0x1F) << 17)
+            | ((bits[1] & 0x1F) << 22)
+            | ((bits[2] & 0x1F) << 27)
+    }
+
+    const fn enc_read(res_op: u32, exit: bool, dst: u32, src_a: u32, imm: i32) -> u32 {
+        let imm_u32 = u32::from_le_bytes(imm.to_le_bytes());
+        enc_base(5, res_op, exit, dst, src_a) | ((imm_u32 & 0x3_FFFF) << 14)
+    }
+
+    const fn enc_branch(not_zero: bool, annul: bool, exit: bool, src_a: u32, offset: i32) -> u32 {
+        let off_u32 = u32::from_le_bytes(offset.to_le_bytes());
+        7 | (if not_zero { 1 << 4 } else { 0 })
+            | (if annul { 1 << 5 } else { 0 })
+            | (if exit { 1 << 7 } else { 0 })
+            | ((src_a & 0x7) << 11)
+            | ((off_u32 & 0x3_FFFF) << 14)
+    }
+
+    fn nop_exit() -> u32 {
+        enc_addi(1, true, 0, 0, 0)
+    }
+
+    fn nop() -> u32 {
+        enc_addi(1, false, 0, 0, 0)
+    }
+
+    fn upload_macro(mme: &mut MaxwellMmeState, slot: u32, start: u32, words: &[u32]) {
+        assert_eq!(
+            mme.write_upload_method(LOAD_MME_INSTRUCTION_RAM_POINTER, start),
+            Ok(())
+        );
+        for &w in words {
+            assert_eq!(mme.write_upload_method(LOAD_MME_INSTRUCTION_RAM, w), Ok(()));
+        }
+        assert_eq!(
+            mme.write_upload_method(LOAD_MME_START_ADDRESS_RAM_POINTER, slot),
+            Ok(())
+        );
+        assert_eq!(
+            mme.write_upload_method(LOAD_MME_START_ADDRESS_RAM, start),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn limits_validation_and_loader_bounds() -> Result<(), MmeError> {
+        assert_eq!(
+            MaxwellMmeState::new(MmeLimits {
+                max_steps: 0,
+                max_emitted_methods: 1,
+            })
+            .err(),
+            Some(MmeError::InvalidLimit("max_steps must be > 0"))
+        );
+        assert_eq!(
+            MaxwellMmeState::new(MmeLimits {
+                max_steps: 1,
+                max_emitted_methods: 0,
+            })
+            .err(),
+            Some(MmeError::InvalidLimit("max_emitted_methods must be > 0"))
+        );
+
+        let mut mme = MaxwellMmeState::new(MmeLimits::default())?;
+        assert_eq!(mme.limits(), MmeLimits::default());
+        assert_eq!(mme.macro_start_word(0), None);
+        assert_eq!(mme.macro_start_word(MME_MACRO_COUNT), None);
+
+        assert_eq!(
+            mme.write_upload_method(0x0044, 0),
+            Err(MmeError::UnsupportedUploadMethod(0x0044))
+        );
+        assert_eq!(
+            mme.write_upload_method(
+                LOAD_MME_INSTRUCTION_RAM_POINTER,
+                u32::try_from(MME_CODE_WORDS).unwrap_or(0)
+            ),
+            Err(MmeError::InstructionRamOutOfBounds(MME_CODE_WORDS))
+        );
+        assert_eq!(
+            mme.write_upload_method(
+                LOAD_MME_START_ADDRESS_RAM_POINTER,
+                u32::try_from(MME_MACRO_COUNT).unwrap_or(0)
+            ),
+            Err(MmeError::MacroIndexOutOfBounds(128))
+        );
+        assert_eq!(
+            mme.write_upload_method(
+                LOAD_MME_START_ADDRESS_RAM,
+                u32::try_from(MME_CODE_WORDS).unwrap_or(0)
+            ),
+            Err(MmeError::InstructionRamOutOfBounds(MME_CODE_WORDS))
+        );
+        assert_eq!(mme.counters().errors_rejected, 4);
+
+        // Filling the last instruction word works; writing one past the end fails closed.
+        let last_word = u32::try_from(MME_CODE_WORDS - 1).unwrap_or(0);
+        assert_eq!(
+            mme.write_upload_method(LOAD_MME_INSTRUCTION_RAM_POINTER, last_word),
+            Ok(())
+        );
+        assert_eq!(
+            mme.write_upload_method(LOAD_MME_INSTRUCTION_RAM, nop_exit()),
+            Ok(())
+        );
+        assert_eq!(
+            mme.write_upload_method(LOAD_MME_INSTRUCTION_RAM, nop()),
+            Err(MmeError::InstructionRamOutOfBounds(MME_CODE_WORDS))
+        );
+
+        // Binding the last macro slot works; binding one past the end fails closed.
+        let last_slot = u32::try_from(MME_MACRO_COUNT - 1).unwrap_or(0);
+        assert_eq!(
+            mme.write_upload_method(LOAD_MME_START_ADDRESS_RAM_POINTER, last_slot),
+            Ok(())
+        );
+        assert_eq!(
+            mme.write_upload_method(LOAD_MME_START_ADDRESS_RAM, last_word),
+            Ok(())
+        );
+        assert_eq!(mme.macro_start_word(MME_MACRO_COUNT - 1), Some(last_word));
+        assert_eq!(
+            mme.write_upload_method(LOAD_MME_START_ADDRESS_RAM, 0),
+            Err(MmeError::MacroIndexOutOfBounds(128))
+        );
+        assert_eq!(mme.counters().errors_rejected, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn all_nine_alu_ops_carry_borrow_and_r0_hardwired_zero() -> Result<(), MmeError> {
+        let mut mme = MaxwellMmeState::new(MmeLimits::default())?;
+        // Program tests all 9 ALU ops + carry/borrow propagation + r0 immutability.
+        // Set method address = 0x100 with increment 1 -> emits consecutive results.
+        let code = [
+            // r2 = fetch(param1), r3 = fetch(param2), method = 0x100 inc 1
+            enc_addi(0, false, 2, 0, 0),
+            enc_addi(0, false, 3, 0, 0),
+            enc_addi(2, false, 4, 0, 0x1100), // addr=0x100, inc=1
+            // Attempt to write r0 via Move -> must remain 0.
+            enc_addi(1, false, 0, 0, 0x1234),
+            enc_addi(4, false, 5, 0, 0), // send r0 + 0 == 0
+            // 0: Add (0xFFFF_FFFF + 2 = 1, carry = 1)
+            enc_alu(0, 4, false, 5, 1, 2),
+            // 1: AddWithCarry (10 + 20 + carry(1) = 31, carry = 0)
+            enc_addi(1, false, 6, 0, 10),
+            enc_addi(1, false, 7, 0, 20),
+            enc_alu(1, 4, false, 5, 6, 7),
+            // 1 again with carry = 0: AddWithCarry (10 + 20 + 0 = 30)
+            enc_alu(1, 4, false, 5, 6, 7),
+            // 1 carry propagation on c1 (0xFFFF_FFFF + 2 + 0 = 1, carry = 1)
+            enc_alu(1, 4, false, 5, 1, 2),
+            // 1 carry propagation on c2 (0xFFFF_FFFF + 0 + carry(1) = 0, carry = 1)
+            enc_alu(1, 4, false, 5, 1, 0),
+            // 1 confirm carry == 1 (0 + 0 + 1 = 1, carry = 0)
+            enc_alu(1, 4, false, 5, 0, 0),
+            // 2: Subtract (5 - 10 = -5 = 0xFFFF_FFFB, carry = 0 / borrow)
+            enc_addi(1, false, 6, 0, 5),
+            enc_addi(1, false, 7, 0, 10),
+            enc_alu(2, 4, false, 5, 6, 7),
+            // 3: SubtractWithBorrow b2 (0 - 0 - borrow(1) = 0xFFFF_FFFF, carry = 0 / borrow)
+            enc_alu(3, 4, false, 5, 0, 0),
+            // 3: SubtractWithBorrow b1 (5 - 10 - borrow(1) = 0xFFFF_FFFA, carry = 0 / borrow)
+            enc_alu(3, 4, false, 5, 6, 7),
+            // 3: SubtractWithBorrow (10 - 5 - borrow(1) = 4, carry = 1 / no borrow)
+            enc_alu(3, 4, false, 5, 7, 6),
+            // 3 again with carry = 1: SubtractWithBorrow (10 - 5 - 0 = 5, carry = 1)
+            enc_alu(3, 4, false, 5, 7, 6),
+            // 2: Subtract no borrow (10 - 10 = 0, carry = 1)
+            enc_alu(2, 4, false, 5, 7, 7),
+            // Bitwise ops on r2=0xF0F0, r3=0x0FF0
+            enc_addi(1, false, 6, 0, 0x0F0F),
+            // 8: Xor (0x0F0F ^ 0x00FF = 0x0FF0)
+            enc_alu(8, 4, false, 5, 6, 3),
+            // 9: Or (0x0F0F | 0x00FF = 0x0FFF)
+            enc_alu(9, 4, false, 5, 6, 3),
+            // 10: And (0x0F0F & 0x00FF = 0x000F)
+            enc_alu(10, 4, false, 5, 6, 3),
+            // 11: AndNot (0x0F0F & !0x00FF = 0x0F00)
+            enc_alu(11, 4, false, 5, 6, 3),
+            // 12: Nand (!(0x0F0F & 0x00FF) = 0xFFFF_FFF0), exit on this instruction
+            enc_alu(12, 4, true, 5, 6, 3),
+            // Delay slot: AddImmediate negative (-4) on r0 -> 0xFFFF_FFFC
+            enc_addi(4, false, 5, 0, -4),
+        ];
+        upload_macro(&mut mme, 0, 0, &code);
+
+        let mut out = Vec::new();
+        assert_eq!(
+            mme.execute_macro(0, &[0xFFFF_FFFF, 2, 0x00FF], |_| 0, &mut out),
+            Ok(())
+        );
+        let expected: Vec<(u16, u32)> = vec![
+            (0x100, 0),
+            (0x101, 1),
+            (0x102, 31),
+            (0x103, 30),
+            (0x104, 1),
+            (0x105, 0),
+            (0x106, 1),
+            (0x107, 0xFFFF_FFFB),
+            (0x108, 0xFFFF_FFFF),
+            (0x109, 0xFFFF_FFFA),
+            (0x10A, 4),
+            (0x10B, 5),
+            (0x10C, 0),
+            (0x10D, 0x0FF0),
+            (0x10E, 0x0FFF),
+            (0x10F, 0x000F),
+            (0x110, 0x0F00),
+            (0x111, 0xFFFF_FFF0),
+            (0x112, 0xFFFF_FFFC),
+        ];
+        let actual: Vec<(u16, u32)> = out.iter().map(|e| (e.method, e.arg)).collect();
+        assert_eq!(actual, expected);
+        assert_eq!(mme.counters().macros_executed, 1);
+        assert_eq!(mme.counters().steps_executed, 28);
+        assert_eq!(mme.counters().methods_emitted, 19);
+        Ok(())
+    }
+
+    #[test]
+    fn bitfield_ops_read_and_all_eight_result_operations() -> Result<(), MmeError> {
+        let mut mme = MaxwellMmeState::new(MmeLimits::default())?;
+        // params:
+        // [0] -> r1 = 0xABCD_1234
+        // [1] -> fetched by IgnoreAndFetch -> r2 = 0x1122_3344
+        // [2] -> fetched by FetchAndSend -> r3 = 4 (shift amount)
+        // [3] -> fetched by FetchAndSetMethod -> r4 = 0x200
+        // [4] -> fetched by MoveAndSetMethodFetchAndSend -> sent to method 0x300
+        let code = [
+            // res_op 0: IgnoreAndFetch -> r2 = params[1]
+            enc_addi(0, false, 2, 0, 999),
+            // res_op 1: Move -> r5 = 0x2200 (method 0x200, inc 2)
+            enc_addi(1, false, 5, 0, 0x2200),
+            // res_op 2: MoveAndSetMethod -> r5 = 0x2200, method=0x200 inc=2
+            enc_addi(2, false, 5, 5, 0),
+            // op 2: ExtractInsert: extract bits [8..16) of r1 (0x12) into bits [16..24) of r2 (0x1122_3344 -> 0x1112_3344)
+            // res_op 3: FetchAndSend -> r3 = params[2] (4), send 0x1112_3344 to 0x200 (advances to 0x202)
+            enc_bf(2, 3, false, 3, 2, 1, [8, 8, 16]),
+            // op 3: ExtractShiftLeftImmediate: ((r1 >> r3(4)) & 0xFF) << 8 = ((0x0ABC_D123) & 0xFF) << 8 = 0x2300
+            // res_op 4: MoveAndSend -> r6 = 0x2300, send to 0x202 (advances to 0x204)
+            enc_bf(3, 4, false, 6, 3, 1, [0, 8, 8]),
+            // op 4: ExtractShiftLeftRegister: ((r1 >> 16) & 0xF) << r3(4) = 0xD << 4 = 0xD0
+            // res_op 4: MoveAndSend -> r6 = 0xD0, send to 0x204 (advances to 0x206)
+            enc_bf(4, 4, false, 6, 3, 1, [16, 4, 0]),
+            // op 5: Read(r3(4) + 0x10 = 0x14) -> callback returns 0xCAFE_0014
+            // res_op 4: MoveAndSend -> send 0xCAFE_0014 to 0x206
+            enc_read(4, false, 7, 3, 0x10),
+            // res_op 5: FetchAndSetMethod -> r4 = params[3] (0x99), method = 0x1300 (addr=0x300, inc=1)
+            enc_addi(5, false, 4, 0, 0x1300),
+            // Send r4 via MoveAndSend to 0x300 (advances to 0x301)
+            enc_addi(4, false, 4, 4, 0),
+            // res_op 6: MoveAndSetMethodFetchAndSend -> r5 = 0x1310 (addr=0x310, inc=1), send params[4] (0xDEAD_BEEF)
+            enc_addi(6, false, 5, 0, 0x1310),
+            // res_op 7: MoveAndSetMethodSend -> r5 = 0x5320 (addr=0x320, inc=5), send bits[12..18] == 5; EXIT!
+            enc_addi(7, true, 5, 0, 0x5320),
+            // Delay slot: send r5 to 0x325 (0x320 + 5)
+            enc_addi(4, false, 0, 5, 0),
+        ];
+        upload_macro(&mut mme, 3, 16, &code);
+
+        let mut out = Vec::new();
+        let mut read_calls = Vec::new();
+        assert_eq!(
+            mme.execute_macro(
+                3,
+                &[0xABCD_1234, 0x1122_3344, 4, 0x99, 0xDEAD_BEEF],
+                |reg| {
+                    read_calls.push(reg);
+                    0xCAFE_0000 | u32::from(reg)
+                },
+                &mut out,
+            ),
+            Ok(())
+        );
+        assert_eq!(read_calls, vec![0x14]);
+        let expected = vec![
+            MmeEmittedMethod {
+                method: 0x200,
+                arg: 0x1112_3344,
+            },
+            MmeEmittedMethod {
+                method: 0x202,
+                arg: 0x2300,
+            },
+            MmeEmittedMethod {
+                method: 0x204,
+                arg: 0xD0,
+            },
+            MmeEmittedMethod {
+                method: 0x206,
+                arg: 0xCAFE_0014,
+            },
+            MmeEmittedMethod {
+                method: 0x300,
+                arg: 0x99,
+            },
+            MmeEmittedMethod {
+                method: 0x310,
+                arg: 0xDEAD_BEEF,
+            },
+            MmeEmittedMethod {
+                method: 0x320,
+                arg: 5,
+            },
+            MmeEmittedMethod {
+                method: 0x325,
+                arg: 0x5320,
+            },
+        ];
+        assert_eq!(out, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn branch_zero_not_zero_delay_slot_and_annul_semantics() -> Result<(), MmeError> {
+        let mut mme = MaxwellMmeState::new(MmeLimits::default())?;
+        // Countdown loop with non-annulled branch delay slot + annulled branch skipping delay slot.
+        // r1 = initial counter (3).
+        let code = [
+            // 0: set method = 0x400, inc = 1
+            enc_addi(2, false, 2, 0, 0x1400),
+            // 1 (loop): branch NotZero(r1) to +2 (addr 3) WITHOUT annul
+            enc_branch(true, false, false, 1, 2),
+            // 2 (delay slot of branch at 1): send r1 (executed even when taken!)
+            enc_addi(4, false, 0, 1, 0),
+            // 3: decrement r1 by 1
+            enc_addi(1, false, 1, 1, -1),
+            // 4: branch NotZero(r1) back to 1 (offset -3) WITH annul (skips 5 when taken!)
+            enc_branch(true, true, false, 1, -3),
+            // 5: reached only when loop finishes (r1 == 0); send 0xAA
+            enc_addi(4, false, 0, 0, 0xAA),
+            // 6: branch Zero(r1) to +2 (addr 8) WITH annul AND exit bit set -> annul suppresses exit!
+            enc_branch(false, true, true, 1, 2),
+            // 7: skipped because branch at 6 was annulled
+            enc_addi(4, false, 0, 0, 0xEE),
+            // 8: send 0xBB and exit
+            enc_addi(4, true, 0, 0, 0xBB),
+            // 9: exit delay slot -> send 0xCC (is_exit inside delay slot must not trigger another slot)
+            enc_addi(4, true, 0, 0, 0xCC),
+            // 10: must never execute
+            enc_addi(4, false, 0, 0, 0xDD),
+        ];
+        upload_macro(&mut mme, 1, 0, &code);
+
+        let mut out = Vec::new();
+        assert_eq!(mme.execute_macro(1, &[3], |_| 0, &mut out), Ok(()));
+        let args: Vec<u32> = out.iter().map(|m| m.arg).collect();
+        // Loop sends 3, 2, 1; then 0xAA; then 0xBB; then 0xCC (never 0xEE or 0xDD).
+        assert_eq!(args, vec![3, 2, 1, 0xAA, 0xBB, 0xCC]);
+
+        // Also test non-taken Branch Zero (r1 = 1) falling through normally.
+        let code_not_taken = [
+            enc_addi(2, false, 2, 0, 0x1500),
+            enc_branch(false, false, false, 1, 3), // not taken since r1 == 1
+            enc_addi(4, true, 0, 0, 0x11),
+            enc_addi(4, false, 0, 0, 0x22),
+        ];
+        upload_macro(&mut mme, 2, 32, &code_not_taken);
+        out.clear();
+        assert_eq!(mme.execute_macro(2, &[1], |_| 0, &mut out), Ok(()));
+        assert_eq!(
+            out,
+            vec![
+                MmeEmittedMethod {
+                    method: 0x500,
+                    arg: 0x11
+                },
+                MmeEmittedMethod {
+                    method: 0x501,
+                    arg: 0x22
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fail_closed_on_invalid_opcodes_budgets_underflow_and_oob() -> Result<(), MmeError> {
+        let mut mme = MaxwellMmeState::new(MmeLimits {
+            max_steps: 10,
+            max_emitted_methods: 3,
+        })?;
+        let mut out = vec![MmeEmittedMethod {
+            method: 0x1,
+            arg: 0x2,
+        }];
+
+        // 1. MacroNotLoaded and MacroIndexOutOfBounds.
+        assert_eq!(
+            mme.execute_macro(0, &[1], |_| 0, &mut out),
+            Err(MmeError::MacroNotLoaded(0))
+        );
+        assert_eq!(
+            mme.execute_macro(MME_MACRO_COUNT, &[1], |_| 0, &mut out),
+            Err(MmeError::MacroIndexOutOfBounds(128))
+        );
+
+        // 2. Empty params -> ParameterUnderflow.
+        upload_macro(&mut mme, 0, 0, &[nop_exit(), nop()]);
+        assert_eq!(
+            mme.execute_macro(0, &[], |_| 0, &mut out),
+            Err(MmeError::ParameterUnderflow)
+        );
+
+        // 3. Operation::Unused (6) fails closed.
+        upload_macro(&mut mme, 1, 10, &[enc_base(6, 1, false, 1, 0)]);
+        assert_eq!(
+            mme.execute_macro(1, &[1], |_| 0, &mut out),
+            Err(MmeError::InvalidOperation(6))
+        );
+
+        // 4. Invalid ALU operations (4..=7 and 13..=31) fail closed.
+        for bad_alu in [4_u32, 5, 6, 7, 13, 31] {
+            upload_macro(&mut mme, 2, 20, &[enc_alu(bad_alu, 1, false, 1, 1, 1)]);
+            assert_eq!(
+                mme.execute_macro(2, &[1], |_| 0, &mut out),
+                Err(MmeError::InvalidAluOperation(
+                    u8::try_from(bad_alu).unwrap_or(0)
+                ))
+            );
+        }
+
+        // 5. Branch in delay slot fails closed.
+        upload_macro(
+            &mut mme,
+            3,
+            30,
+            &[
+                enc_branch(false, false, false, 0, 2),
+                enc_branch(false, false, false, 0, 2),
+            ],
+        );
+        assert_eq!(
+            mme.execute_macro(3, &[0], |_| 0, &mut out),
+            Err(MmeError::BranchInDelaySlot)
+        );
+
+        // 6. Infinite loop hits StepBudgetExceeded and increments counter.
+        Ok(())
+    }
+
+    #[test]
+    fn fail_closed_on_budgets_and_pc_oob() -> Result<(), MmeError> {
+        let mut mme = MaxwellMmeState::new(MmeLimits {
+            max_steps: 10,
+            max_emitted_methods: 3,
+        })?;
+        let mut out = vec![MmeEmittedMethod {
+            method: 0x1,
+            arg: 0x2,
+        }];
+        // Infinite loop hits StepBudgetExceeded and increments counter.
+        upload_macro(&mut mme, 4, 40, &[enc_branch(false, true, false, 0, 0)]);
+        assert_eq!(
+            mme.execute_macro(4, &[0], |_| 0, &mut out),
+            Err(MmeError::StepBudgetExceeded { limit: 10 })
+        );
+        assert_eq!(mme.counters().step_budget_exceeded, 1);
+
+        // 7. Method flood hits EmittedMethodBudgetExceeded, increments counter, and truncates out.
+        upload_macro(
+            &mut mme,
+            5,
+            50,
+            &[
+                enc_addi(2, false, 2, 0, 0x1600),
+                enc_addi(4, false, 0, 0, 1),
+                enc_addi(4, false, 0, 0, 2),
+                enc_addi(4, false, 0, 0, 3),
+                enc_addi(4, true, 0, 0, 4),
+                nop(),
+            ],
+        );
+        assert_eq!(
+            mme.execute_macro(5, &[0], |_| 0, &mut out),
+            Err(MmeError::EmittedMethodBudgetExceeded { limit: 3 })
+        );
+        assert_eq!(mme.counters().emitted_method_budget_exceeded, 1);
+        // Existing element in `out` preserved, partial emitted methods rolled back.
+        assert_eq!(
+            out,
+            vec![MmeEmittedMethod {
+                method: 0x1,
+                arg: 0x2
+            }]
+        );
+
+        // 8. Negative and upper-bound branch targets out of bounds fail closed.
+        upload_macro(&mut mme, 6, 0, &[enc_branch(false, true, false, 0, -1)]);
+        assert_eq!(
+            mme.execute_macro(6, &[0], |_| 0, &mut out),
+            Err(MmeError::ProgramCounterOutOfBounds(-1))
+        );
+        let last = u32::try_from(MME_CODE_WORDS - 1).unwrap_or(0);
+        upload_macro(&mut mme, 9, last, &[enc_branch(false, true, false, 0, 1)]);
+        assert_eq!(
+            mme.execute_macro(9, &[0], |_| 0, &mut out),
+            Err(MmeError::ProgramCounterOutOfBounds(
+                i64::try_from(MME_CODE_WORDS).unwrap_or(0)
+            ))
+        );
+
+        // 9. Running off the end of instruction RAM fails closed.
+        upload_macro(&mut mme, 7, last, &[nop()]);
+        assert_eq!(
+            mme.execute_macro(7, &[0], |_| 0, &mut out),
+            Err(MmeError::ProgramCounterOutOfBounds(
+                i64::try_from(MME_CODE_WORDS).unwrap_or(0)
+            ))
+        );
+
+        // 10. ParameterUnderflow when fetching past params.len().
+        upload_macro(&mut mme, 8, 70, &[enc_addi(0, true, 2, 0, 0), nop()]);
+        assert_eq!(
+            mme.execute_macro(8, &[42], |_| 0, &mut out),
+            Err(MmeError::ParameterUnderflow)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_import_export_round_trip_and_atomicity() -> Result<(), MmeError> {
+        let mut src = MaxwellMmeState::new(MmeLimits::default())?;
+        let code = [
+            enc_addi(2, false, 2, 0, 0x1700),
+            enc_addi(4, true, 0, 1, 5),
+            nop(),
+        ];
+        upload_macro(&mut src, 4, 2, &code);
+        let (ram, positions) = src.export_snapshot();
+        assert_eq!(ram.len(), 5);
+        assert_eq!(
+            positions,
+            vec![MacroPosition {
+                index: 4,
+                start_word: 2,
+            }]
+        );
+
+        let mut dst = MaxwellMmeState::new(MmeLimits::default())?;
+        assert_eq!(dst.import_snapshot(&ram, &positions), Ok(()));
+        assert_eq!(dst.export_snapshot(), (ram.clone(), positions.clone()));
+
+        let mut out = Vec::new();
+        assert_eq!(dst.execute_macro(4, &[10], |_| 0, &mut out), Ok(()));
+        assert_eq!(
+            out,
+            vec![MmeEmittedMethod {
+                method: 0x700,
+                arg: 15,
+            }]
+        );
+
+        // Invalid imports fail closed atomically without corrupting existing state.
+        let oversized = vec![0_u32; MME_CODE_WORDS + 1];
+        assert_eq!(
+            dst.import_snapshot(&oversized, &[]),
+            Err(MmeError::InstructionRamOutOfBounds(MME_CODE_WORDS + 1))
+        );
+        assert_eq!(
+            dst.import_snapshot(
+                &[0_u32; 4],
+                &[MacroPosition {
+                    index: 128,
+                    start_word: 0,
+                }]
+            ),
+            Err(MmeError::MacroIndexOutOfBounds(128))
+        );
+        assert_eq!(
+            dst.import_snapshot(
+                &[0_u32; 4],
+                &[
+                    MacroPosition {
+                        index: 1,
+                        start_word: 0,
+                    },
+                    MacroPosition {
+                        index: 1,
+                        start_word: 1,
+                    },
+                ]
+            ),
+            Err(MmeError::DuplicateMacroPosition(1))
+        );
+        assert_eq!(
+            dst.import_snapshot(
+                &[0_u32; 4],
+                &[MacroPosition {
+                    index: 1,
+                    start_word: 4,
+                }]
+            ),
+            Err(MmeError::ProgramCounterOutOfBounds(4))
+        );
+        // State remained intact after all rejected imports.
+        assert_eq!(dst.export_snapshot(), (ram, positions));
+
+        // Exact MME_CODE_WORDS snapshot succeeds, and bind_start_address expands loaded_words.
+        let full_ram = vec![nop_exit(); MME_CODE_WORDS];
+        let mut full = MaxwellMmeState::new(MmeLimits::default())?;
+        assert_eq!(
+            full.import_snapshot(
+                &full_ram,
+                &[MacroPosition {
+                    index: 0,
+                    start_word: u32::try_from(MME_CODE_WORDS - 1).unwrap_or(0),
+                }]
+            ),
+            Ok(())
+        );
+        assert_eq!(full.export_snapshot().0.len(), MME_CODE_WORDS);
+
+        let mut sparse = MaxwellMmeState::new(MmeLimits::default())?;
+        assert_eq!(
+            sparse.write_upload_method(LOAD_MME_START_ADDRESS_RAM_POINTER, 0),
+            Ok(())
+        );
+        assert_eq!(
+            sparse.write_upload_method(LOAD_MME_START_ADDRESS_RAM, 5),
+            Ok(())
+        );
+        assert_eq!(sparse.export_snapshot().0.len(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn send_sync_method_address_and_error_display() {
+        assert_send_sync::<MaxwellMmeState>();
+        assert_send_sync::<MmeLimits>();
+        assert_send_sync::<MmeCounters>();
+        assert_send_sync::<MmeMethodAddress>();
+        assert_send_sync::<MmeEmittedMethod>();
+        assert_send_sync::<MmeError>();
+
+        let mut addr = MmeMethodAddress::decode(0x0003_FFFF);
+        assert_eq!(addr.address, 0x0FFF);
+        assert_eq!(addr.increment, 0x3F);
+        addr.advance();
+        assert_eq!(addr.address, 0x003E);
+
+        let errors = [
+            MmeError::InvalidLimit("x"),
+            MmeError::UnsupportedUploadMethod(1),
+            MmeError::InstructionRamOutOfBounds(9),
+            MmeError::MacroIndexOutOfBounds(9),
+            MmeError::DuplicateMacroPosition(2),
+            MmeError::MacroNotLoaded(3),
+            MmeError::ProgramCounterOutOfBounds(-1),
+            MmeError::InvalidOperation(6),
+            MmeError::InvalidAluOperation(5),
+            MmeError::BranchInDelaySlot,
+            MmeError::ParameterUnderflow,
+            MmeError::StepBudgetExceeded { limit: 10 },
+            MmeError::EmittedMethodBudgetExceeded { limit: 4 },
+        ];
+        for err in errors {
+            assert_ne!(err.to_string(), "");
+        }
+    }
+}

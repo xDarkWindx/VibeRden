@@ -94,17 +94,37 @@ impl Error for DynarmicLoadError {
 /// Validated, immutable descriptor for the single Dynarmic image loaded in a process.
 #[derive(Debug, Clone, Copy)]
 pub struct LoadedDynarmicImage {
-    /// Registered library variant.
-    pub kind: DynarmicImageKind,
-    /// Host JIT backend architecture reported by the library.
-    pub arch: DynarmicBackendArch,
-    /// Validated `ViberdenDynarmicAbiInfo` returned by the handshake.
-    pub abi_info: ViberdenDynarmicAbiInfo,
-    /// Resolved 18-symbol C ABI v1 vtable.
-    pub vtable: ViberdenDynarmicVtable,
+    kind: DynarmicImageKind,
+    arch: DynarmicBackendArch,
+    abi_info: ViberdenDynarmicAbiInfo,
+    vtable: ViberdenDynarmicVtable,
 }
 
 impl LoadedDynarmicImage {
+    /// Returns the registered library image variant.
+    #[must_use]
+    pub const fn kind(&self) -> DynarmicImageKind {
+        self.kind
+    }
+
+    /// Returns the host JIT backend architecture reported by the library.
+    #[must_use]
+    pub const fn arch(&self) -> DynarmicBackendArch {
+        self.arch
+    }
+
+    /// Returns the validated `ViberdenDynarmicAbiInfo` returned by the handshake.
+    #[must_use]
+    pub const fn abi_info(&self) -> &ViberdenDynarmicAbiInfo {
+        &self.abi_info
+    }
+
+    /// Returns the resolved 18-symbol C ABI v1 vtable (crate-internal only).
+    #[must_use]
+    pub(crate) const fn vtable(&self) -> &ViberdenDynarmicVtable {
+        &self.vtable
+    }
+
     /// Resolves a `cpu_jit_off` optimization name to its bit index (`0..=63`) via
     /// `viberden_dynarmic_opt_bit_by_name`, returning `None` for unknown names.
     #[must_use]
@@ -508,10 +528,11 @@ mod tests {
             })
             .unwrap();
         assert_eq!(resolver_calls, 1);
-        assert_eq!(img1.kind, DynarmicImageKind::Base);
-        assert_eq!(img1.arch, DynarmicBackendArch::X86_64);
+        assert_eq!(img1.kind(), DynarmicImageKind::Base);
+        assert_eq!(img1.arch(), DynarmicBackendArch::X86_64);
+        assert_eq!(img1.abi_info().struct_size, 128);
         assert_eq!(
-            registry.loaded().unwrap().map(|i| i.kind),
+            registry.loaded().unwrap().map(|i| i.kind()),
             Some(DynarmicImageKind::Base)
         );
 
@@ -523,7 +544,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(resolver_calls, 1);
-        assert_eq!(img2.kind, DynarmicImageKind::Base);
+        assert_eq!(img2.kind(), DynarmicImageKind::Base);
 
         // Requesting a different variant fails closed without invoking resolver.
         let err = registry

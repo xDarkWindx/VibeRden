@@ -16,19 +16,23 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use viberden_types::cpu::{InterruptMask, InterruptWake};
 
-use crate::abi::{CoreDestroyFn, CoreHaltExecutionFn, ViberdenDynarmicHandle};
+use crate::abi::{CoreDestroyFn, CoreHaltExecutionFn, VIBERDEN_STATUS_OK, ViberdenDynarmicHandle};
 
 const CLOSING_BIT: u64 = 0x8000_0000_0000_0000;
 const IN_FLIGHT_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF;
 const LAST_CLOSING_IN_FLIGHT: u64 = 0x8000_0000_0000_0001;
 
 /// Lifetime-guarded wake hook shared between `DynarmicA64` and all `CpuInterruptHandle` clones.
-pub struct DynarmicWakeState {
+///
+/// Kept `pub(crate)` so external safe code cannot construct or tear down raw C handles out-of-band
+/// (`[B3]`).
+pub(crate) struct DynarmicWakeState {
     handle: AtomicPtr<ViberdenDynarmicHandle>,
     state: AtomicU64,
     halt_fn: CoreHaltExecutionFn,
     destroy_fn: CoreDestroyFn,
     drop_wait: (Mutex<bool>, Condvar),
+    wake_failures: AtomicU64,
 }
 
 // SAFETY: `handle` and `state` are atomic, `halt_fn` is thread-safe per C ABI v1 Section 4,
@@ -41,7 +45,7 @@ unsafe impl Sync for DynarmicWakeState {}
 impl DynarmicWakeState {
     /// Creates a new `Arc<DynarmicWakeState>` guarding `handle` until [`Self::close_and_destroy`].
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         handle: *mut ViberdenDynarmicHandle,
         halt_fn: CoreHaltExecutionFn,
         destroy_fn: CoreDestroyFn,
@@ -52,6 +56,7 @@ impl DynarmicWakeState {
             halt_fn,
             destroy_fn,
             drop_wait: (Mutex::new(true), Condvar::new()),
+            wake_failures: AtomicU64::new(0),
         })
     }
 
@@ -59,13 +64,20 @@ impl DynarmicWakeState {
     ///
     /// Used by the exclusive guest CPU thread owning `DynarmicA64`.
     #[must_use]
-    pub fn raw_handle(&self) -> *mut ViberdenDynarmicHandle {
+    pub(crate) fn raw_handle(&self) -> *mut ViberdenDynarmicHandle {
         self.handle.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of `viberden_dynarmic_halt_execution` calls that returned a non-OK
+    /// C ABI status (`[D2]`).
+    #[must_use]
+    pub(crate) fn wake_failures(&self) -> u64 {
+        self.wake_failures.load(Ordering::Relaxed)
     }
 
     /// Closes wake admission, waits for all in-flight `halt_execution` calls to complete, nulls
     /// `handle`, and destroys the underlying C handle exactly once.
-    pub fn close_and_destroy(&self) {
+    pub(crate) fn close_and_destroy(&self) {
         let prev = self.state.fetch_or(CLOSING_BIT, Ordering::SeqCst);
         if (prev & CLOSING_BIT) != 0 {
             return;
@@ -121,7 +133,10 @@ impl InterruptWake for DynarmicWakeState {
         if !raw.is_null() {
             // SAFETY: `in_flight >= 1` was acquired while `CLOSING_BIT == 0`, so `close_and_destroy`
             // cannot null or destroy `raw` until after our `fetch_sub(1, AcqRel)` below.
-            let _ = unsafe { (self.halt_fn)(raw) };
+            let status = unsafe { (self.halt_fn)(raw) };
+            if status != VIBERDEN_STATUS_OK {
+                self.wake_failures.fetch_add(1, Ordering::Relaxed);
+            }
         }
 
         let prev = self.state.fetch_sub(1, Ordering::AcqRel);
@@ -270,6 +285,26 @@ mod tests {
         assert!(dbg_closed.contains("closing: true"));
         assert!(dbg_closed.contains("in_flight: 0"));
         assert!(dbg_closed.contains("handle_non_null: false"));
+        assert_eq!(wake.wake_failures(), 0);
+    }
+
+    unsafe extern "C" fn failing_halt(_: *mut ViberdenDynarmicHandle) -> u32 {
+        crate::abi::VIBERDEN_STATUS_INTERNAL_ERROR
+    }
+
+    unsafe extern "C" fn noop_destroy(_: *mut ViberdenDynarmicHandle) {}
+
+    #[test]
+    fn wake_records_non_ok_halt_status_without_failing_silently() {
+        let mut dummy = 0_u64;
+        let raw = (&raw mut dummy).cast::<ViberdenDynarmicHandle>();
+        let wake = DynarmicWakeState::new(raw, failing_halt, noop_destroy);
+        assert_eq!(wake.wake_failures(), 0);
+        wake.wake_core(InterruptMask::IRQ);
+        assert_eq!(wake.wake_failures(), 1);
+        wake.wake_core(InterruptMask::PAUSE);
+        assert_eq!(wake.wake_failures(), 2);
+        wake.close_and_destroy();
     }
 
     struct StressHandle {

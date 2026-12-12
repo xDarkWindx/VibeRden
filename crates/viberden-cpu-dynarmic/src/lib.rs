@@ -7,11 +7,13 @@ pub mod abi;
 pub mod convert;
 pub mod library;
 pub mod trampoline;
-pub mod wake;
+pub(crate) mod wake;
 
+use std::cell::Cell;
 use std::error::Error;
 use std::ffi::c_void;
 use std::fmt;
+use std::marker::PhantomData;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,10 +41,10 @@ pub use library::{
     DynarmicLoadError, ExclusiveMonitor, ImageRegistry, LoadedDynarmicImage, process_image_registry,
 };
 pub use trampoline::build_callbacks;
-pub use wake::DynarmicWakeState;
 
 use abi::VIBERDEN_STATUS_OK;
 use library::ExclusiveMonitorInner;
+use wake::DynarmicWakeState;
 
 /// Error returned when creating a [`DynarmicA64`] core instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -91,20 +93,32 @@ fn status_to_i32(status: u32) -> i32 {
 /// Dynarmic A64 CPU backend implementing [`CpuCore`] over C ABI v1.
 ///
 /// Exclusively owns its [`CpuInterruptController`] (`[B2]`), guards cross-thread wakes via
-/// [`DynarmicWakeState`], and retains `Arc<ExclusiveMonitorInner>` so the core handle is always
-/// destroyed strictly before the shared [`ExclusiveMonitor`] (`[B1]`).
+/// `DynarmicWakeState`, retains `Arc<ExclusiveMonitorInner>` so the core handle is always
+/// destroyed strictly before the shared [`ExclusiveMonitor`] (`[B1]`), and is intentionally
+/// `Send + !Sync` so non-thread-safe handle queries such as `viberden_dynarmic_get_context` can
+/// never be called concurrently across threads (`[B2]`).
 pub struct DynarmicA64 {
     vtable: ViberdenDynarmicVtable,
     wake_state: Arc<DynarmicWakeState>,
     interrupt_controller: CpuInterruptController,
     _monitor: Arc<ExclusiveMonitorInner>,
     state_op_failures: AtomicU64,
+    control_op_failures: AtomicU64,
+    _not_sync: PhantomData<Cell<()>>,
 }
 
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<DynarmicA64>();
+};
+
 impl DynarmicA64 {
-    /// Creates a new [`DynarmicA64`] core bound to `image`, `monitor`, and callbacks
-    /// monomorphized for `E`.
-    pub fn new<E: CpuEnv>(
+    /// Creates a new [`DynarmicA64`] core bound to `image` and `monitor`.
+    ///
+    /// Callbacks dispatch through a per-call stack-local `&mut dyn CpuEnv` slot so any concrete
+    /// `CpuEnv` implementation may be passed to [`CpuCore::run`] and [`CpuCore::step`] without
+    /// type-confusion risk (`[B1]`).
+    pub fn new(
         image: LoadedDynarmicImage,
         monitor: &ExclusiveMonitor,
         config: &ViberdenCpuConfig,
@@ -115,20 +129,20 @@ impl DynarmicA64 {
         }
         validate_cpu_config(
             config,
-            &image.abi_info,
+            image.abi_info(),
             monitor.processor_count(),
             supported_config_flags,
         )
         .map_err(DynarmicCoreError::Validation)?;
 
-        let callbacks = build_callbacks::<E>();
+        let callbacks = build_callbacks();
         validate_callbacks(&callbacks).map_err(DynarmicCoreError::Validation)?;
 
+        let vtable = *image.vtable();
         let mut raw_handle: *mut ViberdenDynarmicHandle = ptr::null_mut();
         // SAFETY: `config`, `callbacks`, and `raw_handle` are valid aligned pointers for the
         // duration of `viberden_dynarmic_create`.
-        let status =
-            unsafe { (image.vtable.create)(config, &raw const callbacks, &raw mut raw_handle) };
+        let status = unsafe { (vtable.create)(config, &raw const callbacks, &raw mut raw_handle) };
         if status != VIBERDEN_STATUS_OK {
             return Err(DynarmicCoreError::CreateFailed { status });
         }
@@ -136,20 +150,18 @@ impl DynarmicA64 {
             return Err(DynarmicCoreError::NullHandle);
         }
 
-        let wake_state = DynarmicWakeState::new(
-            raw_handle,
-            image.vtable.halt_execution,
-            image.vtable.destroy,
-        );
+        let wake_state = DynarmicWakeState::new(raw_handle, vtable.halt_execution, vtable.destroy);
         let interrupt_controller =
             CpuInterruptController::new(Some(Arc::clone(&wake_state) as Arc<dyn InterruptWake>));
 
         Ok(Self {
-            vtable: image.vtable,
+            vtable,
             wake_state,
             interrupt_controller,
             _monitor: monitor.inner(),
             state_op_failures: AtomicU64::new(0),
+            control_op_failures: AtomicU64::new(0),
+            _not_sync: PhantomData,
         })
     }
 
@@ -159,8 +171,26 @@ impl DynarmicA64 {
         self.state_op_failures.load(Ordering::Relaxed)
     }
 
+    /// Returns the number of failed cache/exclusive control calls (`invalidate_cache_range`,
+    /// `clear_cache`, `clear_exclusive_state`) (`[D2]`).
+    #[must_use]
+    pub fn control_op_failures(&self) -> u64 {
+        self.control_op_failures.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of `viberden_dynarmic_halt_execution` wake calls that returned a non-OK
+    /// status (`[D2]`).
+    #[must_use]
+    pub fn wake_failures(&self) -> u64 {
+        self.wake_state.wake_failures()
+    }
+
     fn record_state_failure(&self) {
         self.state_op_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_control_failure(&self) {
+        self.control_op_failures.fetch_add(1, Ordering::Relaxed);
     }
 
     fn execute_loop<E: CpuEnv>(&mut self, env: &mut E, is_step: bool) -> HaltReason {
@@ -190,12 +220,14 @@ impl DynarmicA64 {
                 return HaltReason::Interrupt(active);
             }
 
-            // C3: invoke JIT `run` or `step`.
+            // C3: invoke JIT `run` or `step` with a stack-local `&mut dyn CpuEnv` slot ([B1]).
             let mut halt_info = ViberdenHaltInfo::default();
-            let env_ptr = ptr::from_mut(env).cast::<c_void>();
+            let mut env_ref: &mut dyn CpuEnv = env;
+            let env_ptr = ptr::from_mut(&mut env_ref).cast::<c_void>();
             let status = if is_step {
                 // SAFETY: `handle` is exclusively owned by `&mut self`, `env_ptr` points to the
-                // active `&mut E` for the duration of this call, and `halt_info` is a valid out-ptr.
+                // stack-local `&mut dyn CpuEnv` slot for the duration of this call, and `halt_info`
+                // is a valid out-pointer.
                 unsafe { (self.vtable.step)(handle, env_ptr, &raw mut halt_info) }
             } else {
                 // SAFETY: Same invariants as `step` above.
@@ -331,7 +363,10 @@ impl CpuCore for DynarmicA64 {
             return;
         }
         // SAFETY: `handle` is exclusively owned by `&mut self`.
-        let _ = unsafe { (self.vtable.invalidate_cache_range)(handle, addr.get(), clamped) };
+        let status = unsafe { (self.vtable.invalidate_cache_range)(handle, addr.get(), clamped) };
+        if status != VIBERDEN_STATUS_OK {
+            self.record_control_failure();
+        }
     }
 
     fn clear_cache(&mut self) {
@@ -340,7 +375,10 @@ impl CpuCore for DynarmicA64 {
             return;
         }
         // SAFETY: `handle` is exclusively owned by `&mut self`.
-        let _ = unsafe { (self.vtable.clear_cache)(handle) };
+        let status = unsafe { (self.vtable.clear_cache)(handle) };
+        if status != VIBERDEN_STATUS_OK {
+            self.record_control_failure();
+        }
     }
 
     fn clear_exclusive_state(&mut self) {
@@ -349,7 +387,10 @@ impl CpuCore for DynarmicA64 {
             return;
         }
         // SAFETY: `handle` is exclusively owned by `&mut self`.
-        let _ = unsafe { (self.vtable.clear_exclusive_state)(handle) };
+        let status = unsafe { (self.vtable.clear_exclusive_state)(handle) };
+        if status != VIBERDEN_STATUS_OK {
+            self.record_control_failure();
+        }
     }
 }
 
@@ -371,11 +412,16 @@ mod tests {
 
     struct MockBackendState {
         ctx: ViberdenCpuContext,
+        callbacks: ViberdenDynarmicCallbacks,
+        invoke_callbacks_on_exec: bool,
+        last_callback_read64: u64,
         inject_get_ctx_status: u32,
         inject_get_ctx_reserved: u32,
         inject_set_ctx_status: u32,
         inject_set_tpidrro_status: u32,
         inject_clear_halt_status: u32,
+        inject_halt_status: u32,
+        inject_control_status: u32,
         clear_halt_calls: u32,
         run_calls: u32,
         step_calls: u32,
@@ -460,7 +506,7 @@ mod tests {
 
     unsafe extern "C" fn mock_core_create(
         _: *const ViberdenCpuConfig,
-        _: *const ViberdenDynarmicCallbacks,
+        callbacks: *const ViberdenDynarmicCallbacks,
         out: *mut *mut ViberdenDynarmicHandle,
     ) -> u32 {
         let log = NEXT_DROP_LOG
@@ -468,13 +514,20 @@ mod tests {
             .unwrap()
             .clone()
             .unwrap_or_else(|| Arc::new(Mutex::new(Vec::new())));
+        // SAFETY: `DynarmicA64::new` passes a valid `ViberdenDynarmicCallbacks` pointer.
+        let saved_callbacks = unsafe { *callbacks };
         let boxed = Box::new(Mutex::new(MockBackendState {
             ctx: ViberdenCpuContext::default(),
+            callbacks: saved_callbacks,
+            invoke_callbacks_on_exec: false,
+            last_callback_read64: 0,
             inject_get_ctx_status: VIBERDEN_STATUS_OK,
             inject_get_ctx_reserved: 0,
             inject_set_ctx_status: VIBERDEN_STATUS_OK,
             inject_set_tpidrro_status: VIBERDEN_STATUS_OK,
             inject_clear_halt_status: VIBERDEN_STATUS_OK,
+            inject_halt_status: VIBERDEN_STATUS_OK,
+            inject_control_status: VIBERDEN_STATUS_OK,
             clear_halt_calls: 0,
             run_calls: 0,
             step_calls: 0,
@@ -525,20 +578,34 @@ mod tests {
 
     unsafe extern "C" fn mock_core_run(
         handle: *mut ViberdenDynarmicHandle,
-        _: *mut c_void,
+        call_user_data: *mut c_void,
         out_halt: *mut ViberdenHaltInfo,
     ) -> u32 {
         // SAFETY: `handle` points to a live `Mutex<MockBackendState>`.
         let state_mtx = unsafe { &*handle.cast::<Mutex<MockBackendState>>() };
-        let mut st = state_mtx.lock().unwrap();
-        st.run_calls = st.run_calls.saturating_add(1);
-        let (status, info) = st.scripted_halts.pop_front().unwrap_or((
-            VIBERDEN_STATUS_OK,
-            ViberdenHaltInfo {
-                kind: crate::abi::VIBERDEN_HALT_TICKS_EXHAUSTED,
-                ..ViberdenHaltInfo::default()
-            },
-        ));
+        let (invoke, cb, status, info) = {
+            let mut st = state_mtx.lock().unwrap();
+            st.run_calls = st.run_calls.saturating_add(1);
+            let (status, info) = st.scripted_halts.pop_front().unwrap_or((
+                VIBERDEN_STATUS_OK,
+                ViberdenHaltInfo {
+                    kind: crate::abi::VIBERDEN_HALT_TICKS_EXHAUSTED,
+                    ..ViberdenHaltInfo::default()
+                },
+            ));
+            (st.invoke_callbacks_on_exec, st.callbacks, status, info)
+        };
+        if invoke {
+            let mut val = 0_u64;
+            let mut fault = ViberdenMemoryFaultOut::default();
+            // SAFETY: `call_user_data` is the active `&mut dyn CpuEnv` stack slot.
+            let _ = unsafe {
+                (cb.memory_read_64.unwrap())(call_user_data, 0x100, &raw mut val, &raw mut fault)
+            };
+            // SAFETY: `call_user_data` is the active `&mut dyn CpuEnv` stack slot.
+            let _ = unsafe { (cb.add_ticks.unwrap())(call_user_data, 5) };
+            state_mtx.lock().unwrap().last_callback_read64 = val;
+        }
         // SAFETY: Valid out-pointer.
         unsafe {
             *out_halt = info;
@@ -548,20 +615,34 @@ mod tests {
 
     unsafe extern "C" fn mock_core_step(
         handle: *mut ViberdenDynarmicHandle,
-        _: *mut c_void,
+        call_user_data: *mut c_void,
         out_halt: *mut ViberdenHaltInfo,
     ) -> u32 {
         // SAFETY: `handle` points to a live `Mutex<MockBackendState>`.
         let state_mtx = unsafe { &*handle.cast::<Mutex<MockBackendState>>() };
-        let mut st = state_mtx.lock().unwrap();
-        st.step_calls = st.step_calls.saturating_add(1);
-        let (status, info) = st.scripted_halts.pop_front().unwrap_or((
-            VIBERDEN_STATUS_OK,
-            ViberdenHaltInfo {
-                kind: VIBERDEN_HALT_STEP_COMPLETE,
-                ..ViberdenHaltInfo::default()
-            },
-        ));
+        let (invoke, cb, status, info) = {
+            let mut st = state_mtx.lock().unwrap();
+            st.step_calls = st.step_calls.saturating_add(1);
+            let (status, info) = st.scripted_halts.pop_front().unwrap_or((
+                VIBERDEN_STATUS_OK,
+                ViberdenHaltInfo {
+                    kind: VIBERDEN_HALT_STEP_COMPLETE,
+                    ..ViberdenHaltInfo::default()
+                },
+            ));
+            (st.invoke_callbacks_on_exec, st.callbacks, status, info)
+        };
+        if invoke {
+            let mut val = 0_u64;
+            let mut fault = ViberdenMemoryFaultOut::default();
+            // SAFETY: `call_user_data` is the active `&mut dyn CpuEnv` stack slot.
+            let _ = unsafe {
+                (cb.memory_read_64.unwrap())(call_user_data, 0x200, &raw mut val, &raw mut fault)
+            };
+            // SAFETY: `call_user_data` is the active `&mut dyn CpuEnv` stack slot.
+            let _ = unsafe { (cb.add_ticks.unwrap())(call_user_data, 1) };
+            state_mtx.lock().unwrap().last_callback_read64 = val;
+        }
         // SAFETY: Valid out-pointer.
         unsafe {
             *out_halt = info;
@@ -574,7 +655,7 @@ mod tests {
         let state_mtx = unsafe { &*handle.cast::<Mutex<MockBackendState>>() };
         let mut st = state_mtx.lock().unwrap();
         st.halt_calls = st.halt_calls.saturating_add(1);
-        VIBERDEN_STATUS_OK
+        st.inject_halt_status
     }
 
     unsafe extern "C" fn mock_core_clear_halt(handle: *mut ViberdenDynarmicHandle) -> u32 {
@@ -646,12 +727,9 @@ mod tests {
     ) -> u32 {
         // SAFETY: `handle` points to a live `Mutex<MockBackendState>`.
         let state_mtx = unsafe { &*handle.cast::<Mutex<MockBackendState>>() };
-        state_mtx
-            .lock()
-            .unwrap()
-            .invalidated_ranges
-            .push((addr, size));
-        VIBERDEN_STATUS_OK
+        let mut st = state_mtx.lock().unwrap();
+        st.invalidated_ranges.push((addr, size));
+        st.inject_control_status
     }
 
     unsafe extern "C" fn mock_core_clear_cache(handle: *mut ViberdenDynarmicHandle) -> u32 {
@@ -659,7 +737,7 @@ mod tests {
         let state_mtx = unsafe { &*handle.cast::<Mutex<MockBackendState>>() };
         let mut st = state_mtx.lock().unwrap();
         st.clear_cache_calls = st.clear_cache_calls.saturating_add(1);
-        VIBERDEN_STATUS_OK
+        st.inject_control_status
     }
 
     unsafe extern "C" fn mock_core_clear_exclusive(handle: *mut ViberdenDynarmicHandle) -> u32 {
@@ -667,7 +745,7 @@ mod tests {
         let state_mtx = unsafe { &*handle.cast::<Mutex<MockBackendState>>() };
         let mut st = state_mtx.lock().unwrap();
         st.clear_exclusive_calls = st.clear_exclusive_calls.saturating_add(1);
-        VIBERDEN_STATUS_OK
+        st.inject_control_status
     }
 
     fn mock_vtable() -> ViberdenDynarmicVtable {
@@ -852,8 +930,7 @@ mod tests {
         let mut bad_mon_cfg = cfg;
         bad_mon_cfg.exclusive_monitor = ptr::null_mut();
         assert_eq!(
-            DynarmicA64::new::<DummyEnv>(img, &mon, &bad_mon_cfg, CONFIG_FLAGS_ALL_KNOWN)
-                .unwrap_err(),
+            DynarmicA64::new(img, &mon, &bad_mon_cfg, CONFIG_FLAGS_ALL_KNOWN).unwrap_err(),
             DynarmicCoreError::MonitorHandleMismatch
         );
 
@@ -861,28 +938,38 @@ mod tests {
         let mut bad_cfg = cfg;
         bad_cfg.cntfrq_el0 = 0;
         assert!(matches!(
-            DynarmicA64::new::<DummyEnv>(img, &mon, &bad_cfg, CONFIG_FLAGS_ALL_KNOWN),
+            DynarmicA64::new(img, &mon, &bad_cfg, CONFIG_FLAGS_ALL_KNOWN),
             Err(DynarmicCoreError::Validation(_))
         ));
 
         // Create failure & null handle propagated.
-        let mut img_fail = img;
-        img_fail.vtable.create = mock_core_create_fail;
+        let img_fail = ImageRegistry::new()
+            .get_or_register(DynarmicImageKind::Base, |_| {
+                let mut vt = mock_vtable();
+                vt.create = mock_core_create_fail;
+                Ok(vt)
+            })
+            .unwrap();
         assert_eq!(
-            DynarmicA64::new::<DummyEnv>(img_fail, &mon, &cfg, CONFIG_FLAGS_ALL_KNOWN).unwrap_err(),
+            DynarmicA64::new(img_fail, &mon, &cfg, CONFIG_FLAGS_ALL_KNOWN).unwrap_err(),
             DynarmicCoreError::CreateFailed {
                 status: VIBERDEN_STATUS_INTERNAL_ERROR
             }
         );
-        let mut img_null = img;
-        img_null.vtable.create = mock_core_create_null;
+        let img_null = ImageRegistry::new()
+            .get_or_register(DynarmicImageKind::Base, |_| {
+                let mut vt = mock_vtable();
+                vt.create = mock_core_create_null;
+                Ok(vt)
+            })
+            .unwrap();
         assert_eq!(
-            DynarmicA64::new::<DummyEnv>(img_null, &mon, &cfg, CONFIG_FLAGS_ALL_KNOWN).unwrap_err(),
+            DynarmicA64::new(img_null, &mon, &cfg, CONFIG_FLAGS_ALL_KNOWN).unwrap_err(),
             DynarmicCoreError::NullHandle
         );
 
         // Drop monitor BEFORE core: core must still destroy strictly before monitor ([B1]).
-        let core = DynarmicA64::new::<DummyEnv>(img, &mon, &cfg, CONFIG_FLAGS_ALL_KNOWN).unwrap();
+        let core = DynarmicA64::new(img, &mon, &cfg, CONFIG_FLAGS_ALL_KNOWN).unwrap();
         assert!(format!("{core:?}").contains("DynarmicA64"));
         drop(mon);
         assert!(log.lock().unwrap().is_empty());
@@ -894,8 +981,7 @@ mod tests {
     fn b1_state_accessors_propagate_errors_and_preserve_last_valid_state() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let (img, mon, cfg) = make_image_and_monitor(log);
-        let mut core =
-            DynarmicA64::new::<DummyEnv>(img, &mon, &cfg, CONFIG_FLAGS_ALL_KNOWN).unwrap();
+        let mut core = DynarmicA64::new(img, &mon, &cfg, CONFIG_FLAGS_ALL_KNOWN).unwrap();
 
         let mut valid_ctx = CpuContext {
             pc: GuestVAddr::new(0x0000_0000_0040_0000),
@@ -960,8 +1046,7 @@ mod tests {
     fn b2_c0_to_c4_protocol_ticks_spurious_ext_and_sync_precedence() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let (img, mon, cfg) = make_image_and_monitor(log);
-        let mut core =
-            DynarmicA64::new::<DummyEnv>(img, &mon, &cfg, CONFIG_FLAGS_ALL_KNOWN).unwrap();
+        let mut core = DynarmicA64::new(img, &mon, &cfg, CONFIG_FLAGS_ALL_KNOWN).unwrap();
         let handle = core.interrupt_handle();
 
         // C0: run() with ticks_remaining() == 0 returns TicksExhausted without entering JIT.
@@ -1052,8 +1137,7 @@ mod tests {
     fn backend_errors_and_invalid_halt_info_return_internal_fault() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let (img, mon, cfg) = make_image_and_monitor(log);
-        let mut core =
-            DynarmicA64::new::<DummyEnv>(img, &mon, &cfg, CONFIG_FLAGS_ALL_KNOWN).unwrap();
+        let mut core = DynarmicA64::new(img, &mon, &cfg, CONFIG_FLAGS_ALL_KNOWN).unwrap();
         let mut env = DummyEnv { ticks_left: 100 };
 
         // Backend errors and invalid halt payload return InternalFault.
@@ -1101,8 +1185,7 @@ mod tests {
     fn cache_and_exclusive_control_methods_saturate_and_delegate() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let (img, mon, cfg) = make_image_and_monitor(log);
-        let mut core =
-            DynarmicA64::new::<DummyEnv>(img, &mon, &cfg, CONFIG_FLAGS_ALL_KNOWN).unwrap();
+        let mut core = DynarmicA64::new(img, &mon, &cfg, CONFIG_FLAGS_ALL_KNOWN).unwrap();
 
         // Zero-length range is a no-op.
         core.invalidate_cache_range(GuestVAddr::new(0x1000), ByteLen::ZERO);
@@ -1123,6 +1206,279 @@ mod tests {
         );
         assert_eq!(st.clear_cache_calls, 1);
         assert_eq!(st.clear_exclusive_calls, 1);
+        drop(st);
+        assert_eq!(core.control_op_failures(), 0);
+        assert_eq!(core.wake_failures(), 0);
+
+        // [D2] Non-OK status from control ops and wake increments failure counters.
+        backend_state(&core).lock().unwrap().inject_control_status = VIBERDEN_STATUS_INTERNAL_ERROR;
+        core.invalidate_cache_range(GuestVAddr::new(0x1000), ByteLen::new(0x40));
+        assert_eq!(core.control_op_failures(), 1);
+        core.clear_cache();
+        assert_eq!(core.control_op_failures(), 2);
+        core.clear_exclusive_state();
+        assert_eq!(core.control_op_failures(), 3);
+
+        backend_state(&core).lock().unwrap().inject_halt_status = VIBERDEN_STATUS_INTERNAL_ERROR;
+        core.interrupt_handle().request(InterruptMask::IRQ);
+        assert_eq!(core.wake_failures(), 1);
+    }
+
+    struct EnvA {
+        ticks_added: u64,
+    }
+    impl CpuEnv for EnvA {
+        fn read_code(&mut self, _: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_u8(&mut self, _: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_u16(&mut self, _: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_u32(&mut self, _: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_u64(&mut self, _: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+            Ok(0xAAAA_BBBB_CCCC_DDDD)
+        }
+        fn read_u128(&mut self, _: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn write_u8(&mut self, _: GuestVAddr, _: u8) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn write_u16(&mut self, _: GuestVAddr, _: u16) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn write_u32(&mut self, _: GuestVAddr, _: u32) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn write_u64(&mut self, _: GuestVAddr, _: u64) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn write_u128(&mut self, _: GuestVAddr, _: u128) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn read_exclusive_u8(&mut self, _: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_exclusive_u16(&mut self, _: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_exclusive_u32(&mut self, _: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_exclusive_u64(&mut self, _: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_exclusive_u128(&mut self, _: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn write_exclusive_u8(
+            &mut self,
+            _: GuestVAddr,
+            _: u8,
+            _: u8,
+        ) -> Result<bool, CpuMemoryFault> {
+            Ok(false)
+        }
+        fn write_exclusive_u16(
+            &mut self,
+            _: GuestVAddr,
+            _: u16,
+            _: u16,
+        ) -> Result<bool, CpuMemoryFault> {
+            Ok(false)
+        }
+        fn write_exclusive_u32(
+            &mut self,
+            _: GuestVAddr,
+            _: u32,
+            _: u32,
+        ) -> Result<bool, CpuMemoryFault> {
+            Ok(false)
+        }
+        fn write_exclusive_u64(
+            &mut self,
+            _: GuestVAddr,
+            _: u64,
+            _: u64,
+        ) -> Result<bool, CpuMemoryFault> {
+            Ok(false)
+        }
+        fn write_exclusive_u128(
+            &mut self,
+            _: GuestVAddr,
+            _: u128,
+            _: u128,
+        ) -> Result<bool, CpuMemoryFault> {
+            Ok(false)
+        }
+        fn clear_exclusive(&mut self) {}
+        fn data_cache_op(&mut self, _: DataCacheOp, _: GuestVAddr) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn instruction_cache_op(&mut self, _: InstructionCacheOp, _: GuestVAddr) {}
+        fn add_ticks(&mut self, ticks: u64) {
+            self.ticks_added = self.ticks_added.saturating_add(ticks);
+        }
+        fn ticks_remaining(&self) -> u64 {
+            10
+        }
+        fn cntpct_el0(&self) -> u64 {
+            0
+        }
+        fn cntfrq_el0(&self) -> u32 {
+            19_200_000
+        }
+    }
+
+    // Non-'static borrowed environment type to verify lifetime safety through `&mut dyn CpuEnv`.
+    struct EnvB<'a> {
+        sink: &'a mut u64,
+        magic: u64,
+    }
+    impl CpuEnv for EnvB<'_> {
+        fn read_code(&mut self, _: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_u8(&mut self, _: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_u16(&mut self, _: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_u32(&mut self, _: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_u64(&mut self, _: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+            Ok(self.magic)
+        }
+        fn read_u128(&mut self, _: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn write_u8(&mut self, _: GuestVAddr, _: u8) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn write_u16(&mut self, _: GuestVAddr, _: u16) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn write_u32(&mut self, _: GuestVAddr, _: u32) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn write_u64(&mut self, _: GuestVAddr, _: u64) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn write_u128(&mut self, _: GuestVAddr, _: u128) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn read_exclusive_u8(&mut self, _: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_exclusive_u16(&mut self, _: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_exclusive_u32(&mut self, _: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_exclusive_u64(&mut self, _: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_exclusive_u128(&mut self, _: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn write_exclusive_u8(
+            &mut self,
+            _: GuestVAddr,
+            _: u8,
+            _: u8,
+        ) -> Result<bool, CpuMemoryFault> {
+            Ok(false)
+        }
+        fn write_exclusive_u16(
+            &mut self,
+            _: GuestVAddr,
+            _: u16,
+            _: u16,
+        ) -> Result<bool, CpuMemoryFault> {
+            Ok(false)
+        }
+        fn write_exclusive_u32(
+            &mut self,
+            _: GuestVAddr,
+            _: u32,
+            _: u32,
+        ) -> Result<bool, CpuMemoryFault> {
+            Ok(false)
+        }
+        fn write_exclusive_u64(
+            &mut self,
+            _: GuestVAddr,
+            _: u64,
+            _: u64,
+        ) -> Result<bool, CpuMemoryFault> {
+            Ok(false)
+        }
+        fn write_exclusive_u128(
+            &mut self,
+            _: GuestVAddr,
+            _: u128,
+            _: u128,
+        ) -> Result<bool, CpuMemoryFault> {
+            Ok(false)
+        }
+        fn clear_exclusive(&mut self) {}
+        fn data_cache_op(&mut self, _: DataCacheOp, _: GuestVAddr) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn instruction_cache_op(&mut self, _: InstructionCacheOp, _: GuestVAddr) {}
+        fn add_ticks(&mut self, ticks: u64) {
+            *self.sink = self.sink.saturating_add(ticks);
+        }
+        fn ticks_remaining(&self) -> u64 {
+            10
+        }
+        fn cntpct_el0(&self) -> u64 {
+            0
+        }
+        fn cntfrq_el0(&self) -> u32 {
+            19_200_000
+        }
+    }
+
+    #[test]
+    fn b1_same_core_runs_and_steps_with_two_distinct_cpu_env_types() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (img, mon, cfg) = make_image_and_monitor(log);
+        let mut core = DynarmicA64::new(img, &mon, &cfg, CONFIG_FLAGS_ALL_KNOWN).unwrap();
+        backend_state(&core)
+            .lock()
+            .unwrap()
+            .invoke_callbacks_on_exec = true;
+
+        let mut env_a = EnvA { ticks_added: 0 };
+        assert_eq!(core.run(&mut env_a), HaltReason::TicksExhausted);
+        assert_eq!(env_a.ticks_added, 5);
+        assert_eq!(
+            backend_state(&core).lock().unwrap().last_callback_read64,
+            0xAAAA_BBBB_CCCC_DDDD
+        );
+
+        let mut borrowed_ticks = 0_u64;
+        {
+            let mut env_b = EnvB {
+                sink: &mut borrowed_ticks,
+                magic: 0x1122_3344_5566_7788,
+            };
+            assert_eq!(core.step(&mut env_b), HaltReason::StepComplete);
+        }
+        assert_eq!(borrowed_ticks, 1);
+        assert_eq!(
+            backend_state(&core).lock().unwrap().last_callback_read64,
+            0x1122_3344_5566_7788
+        );
     }
 
     #[test]

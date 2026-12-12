@@ -1,8 +1,11 @@
-//! Non-unwinding `extern "C"` callback trampolines bridging C ABI v1 into `CpuEnv`.
+//! Non-unwinding `extern "C"` callback trampolines bridging C ABI v1 into `dyn CpuEnv`.
 //!
-//! Every trampoline catches Rust panics via `catch_unwind` (never unwinding across FFI) and
-//! explicitly zero-initializes all out-parameters on both `VIBERDEN_CB_FAULT` and
-//! `VIBERDEN_CB_PANIC` (`[B5]`).
+//! Each `DynarmicA64::run` / `DynarmicA64::step` call creates a stack-local `&mut dyn CpuEnv`
+//! slot and passes its address as `call_user_data`. Trampolines recover `&mut dyn CpuEnv` from
+//! that slot, eliminating any possibility of type-confusion UB across distinct `CpuEnv` types
+//! (`[B1]`). Every trampoline catches Rust panics via `catch_unwind` and explicitly
+//! zero-initializes all out-parameters via `ptr::write` on `VIBERDEN_CB_FAULT` and
+//! `VIBERDEN_CB_PANIC` (`[B5]`, `[D3]`).
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -16,29 +19,30 @@ use crate::abi::{
 };
 use crate::convert::{data_cache_op_from_raw, instruction_cache_op_from_raw};
 
-/// Writes `value` into `ptr` if `ptr` is non-null.
+/// Initializes `ptr` with `value` via `ptr::write` if `ptr` is non-null (`[D3]`).
 ///
 /// # Safety
 /// If `ptr` is non-null, it must be valid, properly aligned, and exclusively writable for `T`.
-unsafe fn write_if_non_null<T>(ptr: *mut T, value: T) {
+unsafe fn write_if_non_null<T: Copy>(ptr: *mut T, value: T) {
     if !ptr.is_null() {
-        // SAFETY: Caller guarantees `ptr` is valid, aligned, and writable when non-null.
+        // SAFETY: Caller guarantees `ptr` is valid, aligned, and writable when non-null;
+        // `ptr.write` avoids reading/dropping potentially uninitialized C out-param storage.
         unsafe {
-            *ptr = value;
+            ptr.write(value);
         }
     }
 }
 
 /// Runs a fallible read-like trampoline returning `T`, zeroing `out_val` on fault/panic and
 /// zeroing `out_fault` on panic (`[B5]`).
-unsafe fn run_read_scalar<E: CpuEnv, T: Default, F>(
+unsafe fn run_read_scalar<T: Copy + Default, F>(
     user_data: *mut c_void,
     out_val: *mut T,
     out_fault: *mut ViberdenMemoryFaultOut,
     op: F,
 ) -> u32
 where
-    F: FnOnce(&mut E) -> Result<T, CpuMemoryFault>,
+    F: FnOnce(&mut dyn CpuEnv) -> Result<T, CpuMemoryFault>,
 {
     if user_data.is_null() || out_val.is_null() || out_fault.is_null() {
         // SAFETY: Any non-null out-pointer provided by the C caller is valid and writable.
@@ -49,29 +53,30 @@ where
     }
 
     let result = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `user_data` is non-null and points to the active `&mut E` passed into `run`/`step`.
-        let env = unsafe { &mut *user_data.cast::<E>() };
-        op(env)
+        // SAFETY: `user_data` is non-null and points to the stack-local `&mut dyn CpuEnv` slot
+        // created by `DynarmicA64::execute_loop` for the duration of this C ABI call.
+        let env_slot = unsafe { &mut *user_data.cast::<&mut dyn CpuEnv>() };
+        op(*env_slot)
     }));
 
     match result {
         Ok(Ok(val)) => {
             // SAFETY: `out_val` was checked non-null and is valid for the duration of the callback.
-            unsafe { *out_val = val };
+            unsafe { out_val.write(val) };
             VIBERDEN_CB_OK
         }
         Ok(Err(fault)) => {
             // SAFETY: `out_val` was checked non-null; zero-initialize on fault ([B5]).
-            unsafe { *out_val = T::default() };
+            unsafe { out_val.write(T::default()) };
             // SAFETY: `out_fault` was checked non-null.
-            unsafe { *out_fault = ViberdenMemoryFaultOut::from(&fault) };
+            unsafe { out_fault.write(ViberdenMemoryFaultOut::from(&fault)) };
             VIBERDEN_CB_FAULT
         }
         Err(_) => {
             // SAFETY: `out_val` was checked non-null; zero-initialize on panic ([B5]).
-            unsafe { *out_val = T::default() };
+            unsafe { out_val.write(T::default()) };
             // SAFETY: `out_fault` was checked non-null; zero-initialize on panic ([B5]).
-            unsafe { *out_fault = ViberdenMemoryFaultOut::default() };
+            unsafe { out_fault.write(ViberdenMemoryFaultOut::default()) };
             VIBERDEN_CB_PANIC
         }
     }
@@ -79,7 +84,7 @@ where
 
 /// Runs a fallible 128-bit read trampoline, zeroing `out_lo`/`out_hi` on fault/panic and
 /// `out_fault` on panic (`[B5]`).
-unsafe fn run_read_128<E: CpuEnv, F>(
+unsafe fn run_read_128<F>(
     user_data: *mut c_void,
     out_lo: *mut u64,
     out_hi: *mut u64,
@@ -87,7 +92,7 @@ unsafe fn run_read_128<E: CpuEnv, F>(
     op: F,
 ) -> u32
 where
-    F: FnOnce(&mut E) -> Result<u128, CpuMemoryFault>,
+    F: FnOnce(&mut dyn CpuEnv) -> Result<u128, CpuMemoryFault>,
 {
     if user_data.is_null() || out_lo.is_null() || out_hi.is_null() || out_fault.is_null() {
         // SAFETY: Any non-null out-pointer provided by the C caller is valid and writable.
@@ -100,49 +105,49 @@ where
     }
 
     let result = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `user_data` is non-null and points to the active `&mut E` passed into `run`/`step`.
-        let env = unsafe { &mut *user_data.cast::<E>() };
-        op(env)
+        // SAFETY: `user_data` is non-null and points to the active `&mut dyn CpuEnv` stack slot.
+        let env_slot = unsafe { &mut *user_data.cast::<&mut dyn CpuEnv>() };
+        op(*env_slot)
     }));
 
     match result {
         Ok(Ok(val)) => {
             let [lo, hi] = u128_to_le_u64_pair(val);
             // SAFETY: `out_lo` was checked non-null.
-            unsafe { *out_lo = lo };
+            unsafe { out_lo.write(lo) };
             // SAFETY: `out_hi` was checked non-null.
-            unsafe { *out_hi = hi };
+            unsafe { out_hi.write(hi) };
             VIBERDEN_CB_OK
         }
         Ok(Err(fault)) => {
             // SAFETY: `out_lo` was checked non-null; zero-initialize on fault ([B5]).
-            unsafe { *out_lo = 0 };
+            unsafe { out_lo.write(0) };
             // SAFETY: `out_hi` was checked non-null; zero-initialize on fault ([B5]).
-            unsafe { *out_hi = 0 };
+            unsafe { out_hi.write(0) };
             // SAFETY: `out_fault` was checked non-null.
-            unsafe { *out_fault = ViberdenMemoryFaultOut::from(&fault) };
+            unsafe { out_fault.write(ViberdenMemoryFaultOut::from(&fault)) };
             VIBERDEN_CB_FAULT
         }
         Err(_) => {
             // SAFETY: `out_lo` was checked non-null; zero-initialize on panic ([B5]).
-            unsafe { *out_lo = 0 };
+            unsafe { out_lo.write(0) };
             // SAFETY: `out_hi` was checked non-null; zero-initialize on panic ([B5]).
-            unsafe { *out_hi = 0 };
+            unsafe { out_hi.write(0) };
             // SAFETY: `out_fault` was checked non-null; zero-initialize on panic ([B5]).
-            unsafe { *out_fault = ViberdenMemoryFaultOut::default() };
+            unsafe { out_fault.write(ViberdenMemoryFaultOut::default()) };
             VIBERDEN_CB_PANIC
         }
     }
 }
 
 /// Runs a fallible write-like trampoline, zeroing `out_fault` on panic (`[B5]`).
-unsafe fn run_write_op<E: CpuEnv, F>(
+unsafe fn run_write_op<F>(
     user_data: *mut c_void,
     out_fault: *mut ViberdenMemoryFaultOut,
     op: F,
 ) -> u32
 where
-    F: FnOnce(&mut E) -> Result<(), CpuMemoryFault>,
+    F: FnOnce(&mut dyn CpuEnv) -> Result<(), CpuMemoryFault>,
 {
     if user_data.is_null() || out_fault.is_null() {
         // SAFETY: Any non-null out-pointer provided by the C caller is valid and writable.
@@ -151,21 +156,21 @@ where
     }
 
     let result = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `user_data` is non-null and points to the active `&mut E` passed into `run`/`step`.
-        let env = unsafe { &mut *user_data.cast::<E>() };
-        op(env)
+        // SAFETY: `user_data` is non-null and points to the active `&mut dyn CpuEnv` stack slot.
+        let env_slot = unsafe { &mut *user_data.cast::<&mut dyn CpuEnv>() };
+        op(*env_slot)
     }));
 
     match result {
         Ok(Ok(())) => VIBERDEN_CB_OK,
         Ok(Err(fault)) => {
             // SAFETY: `out_fault` was checked non-null.
-            unsafe { *out_fault = ViberdenMemoryFaultOut::from(&fault) };
+            unsafe { out_fault.write(ViberdenMemoryFaultOut::from(&fault)) };
             VIBERDEN_CB_FAULT
         }
         Err(_) => {
             // SAFETY: `out_fault` was checked non-null; zero-initialize on panic ([B5]).
-            unsafe { *out_fault = ViberdenMemoryFaultOut::default() };
+            unsafe { out_fault.write(ViberdenMemoryFaultOut::default()) };
             VIBERDEN_CB_PANIC
         }
     }
@@ -173,23 +178,23 @@ where
 
 /// Runs a fallible exclusive-write trampoline, zeroing `out_ok` on fault/panic and `out_fault` on
 /// panic (`[B5]`).
-unsafe fn run_write_exclusive<E: CpuEnv, F>(
+unsafe fn run_write_exclusive<F>(
     user_data: *mut c_void,
     out_ok: *mut u8,
     out_fault: *mut ViberdenMemoryFaultOut,
     op: F,
 ) -> u32
 where
-    F: FnOnce(&mut E) -> Result<bool, CpuMemoryFault>,
+    F: FnOnce(&mut dyn CpuEnv) -> Result<bool, CpuMemoryFault>,
 {
     // SAFETY: Delegates directly to `run_read_scalar` with `u8::from(committed)` (`0` or `1`).
     unsafe { run_read_scalar(user_data, out_ok, out_fault, |env| op(env).map(u8::from)) }
 }
 
 /// Runs an infallible query trampoline writing `T`, zeroing `out_val` on panic (`[B5]`).
-unsafe fn run_query<E: CpuEnv, T: Default, F>(user_data: *mut c_void, out_val: *mut T, op: F) -> u32
+unsafe fn run_query<T: Copy + Default, F>(user_data: *mut c_void, out_val: *mut T, op: F) -> u32
 where
-    F: FnOnce(&E) -> T,
+    F: FnOnce(&dyn CpuEnv) -> T,
 {
     if user_data.is_null() || out_val.is_null() {
         // SAFETY: Any non-null out-pointer provided by the C caller is valid and writable.
@@ -198,34 +203,34 @@ where
     }
 
     let result = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `user_data` is non-null and points to the active `E` passed into `run`/`step`.
-        let env = unsafe { &*user_data.cast::<E>() };
-        op(env)
+        // SAFETY: `user_data` is non-null and points to the active `&mut dyn CpuEnv` stack slot.
+        let env_slot = unsafe { &*user_data.cast::<&mut dyn CpuEnv>() };
+        op(&**env_slot)
     }));
 
     if let Ok(val) = result {
         // SAFETY: `out_val` was checked non-null.
-        unsafe { *out_val = val };
+        unsafe { out_val.write(val) };
         VIBERDEN_CB_OK
     } else {
         // SAFETY: `out_val` was checked non-null; zero-initialize on panic ([B5]).
-        unsafe { *out_val = T::default() };
+        unsafe { out_val.write(T::default()) };
         VIBERDEN_CB_PANIC
     }
 }
 
 /// Runs an infallible void trampoline catching panics (`[B5]`).
-unsafe fn run_void<E: CpuEnv, F>(user_data: *mut c_void, op: F) -> u32
+unsafe fn run_void<F>(user_data: *mut c_void, op: F) -> u32
 where
-    F: FnOnce(&mut E),
+    F: FnOnce(&mut dyn CpuEnv),
 {
     if user_data.is_null() {
         return VIBERDEN_CB_PANIC;
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `user_data` is non-null and points to the active `&mut E` passed into `run`/`step`.
-        let env = unsafe { &mut *user_data.cast::<E>() };
-        op(env);
+        // SAFETY: `user_data` is non-null and points to the active `&mut dyn CpuEnv` stack slot.
+        let env_slot = unsafe { &mut *user_data.cast::<&mut dyn CpuEnv>() };
+        op(*env_slot);
     }));
     match result {
         Ok(()) => VIBERDEN_CB_OK,
@@ -233,7 +238,7 @@ where
     }
 }
 
-unsafe extern "C" fn cb_read_8<E: CpuEnv>(
+unsafe extern "C" fn cb_read_8(
     user_data: *mut c_void,
     vaddr: u64,
     out_val: *mut u8,
@@ -241,13 +246,13 @@ unsafe extern "C" fn cb_read_8<E: CpuEnv>(
 ) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts for `user_data`, `out_val`, `out_fault`.
     unsafe {
-        run_read_scalar::<E, _, _>(user_data, out_val, out_fault, |e| {
+        run_read_scalar(user_data, out_val, out_fault, |e| {
             e.read_u8(GuestVAddr::new(vaddr))
         })
     }
 }
 
-unsafe extern "C" fn cb_read_16<E: CpuEnv>(
+unsafe extern "C" fn cb_read_16(
     user_data: *mut c_void,
     vaddr: u64,
     out_val: *mut u16,
@@ -255,13 +260,13 @@ unsafe extern "C" fn cb_read_16<E: CpuEnv>(
 ) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_read_scalar::<E, _, _>(user_data, out_val, out_fault, |e| {
+        run_read_scalar(user_data, out_val, out_fault, |e| {
             e.read_u16(GuestVAddr::new(vaddr))
         })
     }
 }
 
-unsafe extern "C" fn cb_read_32<E: CpuEnv>(
+unsafe extern "C" fn cb_read_32(
     user_data: *mut c_void,
     vaddr: u64,
     out_val: *mut u32,
@@ -269,13 +274,13 @@ unsafe extern "C" fn cb_read_32<E: CpuEnv>(
 ) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_read_scalar::<E, _, _>(user_data, out_val, out_fault, |e| {
+        run_read_scalar(user_data, out_val, out_fault, |e| {
             e.read_u32(GuestVAddr::new(vaddr))
         })
     }
 }
 
-unsafe extern "C" fn cb_read_64<E: CpuEnv>(
+unsafe extern "C" fn cb_read_64(
     user_data: *mut c_void,
     vaddr: u64,
     out_val: *mut u64,
@@ -283,13 +288,13 @@ unsafe extern "C" fn cb_read_64<E: CpuEnv>(
 ) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_read_scalar::<E, _, _>(user_data, out_val, out_fault, |e| {
+        run_read_scalar(user_data, out_val, out_fault, |e| {
             e.read_u64(GuestVAddr::new(vaddr))
         })
     }
 }
 
-unsafe extern "C" fn cb_read_128<E: CpuEnv>(
+unsafe extern "C" fn cb_read_128(
     user_data: *mut c_void,
     vaddr: u64,
     out_lo: *mut u64,
@@ -298,13 +303,13 @@ unsafe extern "C" fn cb_read_128<E: CpuEnv>(
 ) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_read_128::<E, _>(user_data, out_lo, out_hi, out_fault, |e| {
+        run_read_128(user_data, out_lo, out_hi, out_fault, |e| {
             e.read_u128(GuestVAddr::new(vaddr))
         })
     }
 }
 
-unsafe extern "C" fn cb_read_code<E: CpuEnv>(
+unsafe extern "C" fn cb_read_code(
     user_data: *mut c_void,
     vaddr: u64,
     out_opcode: *mut u32,
@@ -312,13 +317,13 @@ unsafe extern "C" fn cb_read_code<E: CpuEnv>(
 ) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_read_scalar::<E, _, _>(user_data, out_opcode, out_fault, |e| {
+        run_read_scalar(user_data, out_opcode, out_fault, |e| {
             e.read_code(GuestVAddr::new(vaddr))
         })
     }
 }
 
-unsafe extern "C" fn cb_read_exclusive_8<E: CpuEnv>(
+unsafe extern "C" fn cb_read_exclusive_8(
     user_data: *mut c_void,
     vaddr: u64,
     out_val: *mut u8,
@@ -326,13 +331,13 @@ unsafe extern "C" fn cb_read_exclusive_8<E: CpuEnv>(
 ) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_read_scalar::<E, _, _>(user_data, out_val, out_fault, |e| {
+        run_read_scalar(user_data, out_val, out_fault, |e| {
             e.read_exclusive_u8(GuestVAddr::new(vaddr))
         })
     }
 }
 
-unsafe extern "C" fn cb_read_exclusive_16<E: CpuEnv>(
+unsafe extern "C" fn cb_read_exclusive_16(
     user_data: *mut c_void,
     vaddr: u64,
     out_val: *mut u16,
@@ -340,13 +345,13 @@ unsafe extern "C" fn cb_read_exclusive_16<E: CpuEnv>(
 ) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_read_scalar::<E, _, _>(user_data, out_val, out_fault, |e| {
+        run_read_scalar(user_data, out_val, out_fault, |e| {
             e.read_exclusive_u16(GuestVAddr::new(vaddr))
         })
     }
 }
 
-unsafe extern "C" fn cb_read_exclusive_32<E: CpuEnv>(
+unsafe extern "C" fn cb_read_exclusive_32(
     user_data: *mut c_void,
     vaddr: u64,
     out_val: *mut u32,
@@ -354,13 +359,13 @@ unsafe extern "C" fn cb_read_exclusive_32<E: CpuEnv>(
 ) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_read_scalar::<E, _, _>(user_data, out_val, out_fault, |e| {
+        run_read_scalar(user_data, out_val, out_fault, |e| {
             e.read_exclusive_u32(GuestVAddr::new(vaddr))
         })
     }
 }
 
-unsafe extern "C" fn cb_read_exclusive_64<E: CpuEnv>(
+unsafe extern "C" fn cb_read_exclusive_64(
     user_data: *mut c_void,
     vaddr: u64,
     out_val: *mut u64,
@@ -368,13 +373,13 @@ unsafe extern "C" fn cb_read_exclusive_64<E: CpuEnv>(
 ) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_read_scalar::<E, _, _>(user_data, out_val, out_fault, |e| {
+        run_read_scalar(user_data, out_val, out_fault, |e| {
             e.read_exclusive_u64(GuestVAddr::new(vaddr))
         })
     }
 }
 
-unsafe extern "C" fn cb_read_exclusive_128<E: CpuEnv>(
+unsafe extern "C" fn cb_read_exclusive_128(
     user_data: *mut c_void,
     vaddr: u64,
     out_lo: *mut u64,
@@ -383,13 +388,13 @@ unsafe extern "C" fn cb_read_exclusive_128<E: CpuEnv>(
 ) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_read_128::<E, _>(user_data, out_lo, out_hi, out_fault, |e| {
+        run_read_128(user_data, out_lo, out_hi, out_fault, |e| {
             e.read_exclusive_u128(GuestVAddr::new(vaddr))
         })
     }
 }
 
-unsafe extern "C" fn cb_write_8<E: CpuEnv>(
+unsafe extern "C" fn cb_write_8(
     user_data: *mut c_void,
     vaddr: u64,
     val: u8,
@@ -397,13 +402,13 @@ unsafe extern "C" fn cb_write_8<E: CpuEnv>(
 ) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_write_op::<E, _>(user_data, out_fault, |e| {
+        run_write_op(user_data, out_fault, |e| {
             e.write_u8(GuestVAddr::new(vaddr), val)
         })
     }
 }
 
-unsafe extern "C" fn cb_write_16<E: CpuEnv>(
+unsafe extern "C" fn cb_write_16(
     user_data: *mut c_void,
     vaddr: u64,
     val: u16,
@@ -411,13 +416,13 @@ unsafe extern "C" fn cb_write_16<E: CpuEnv>(
 ) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_write_op::<E, _>(user_data, out_fault, |e| {
+        run_write_op(user_data, out_fault, |e| {
             e.write_u16(GuestVAddr::new(vaddr), val)
         })
     }
 }
 
-unsafe extern "C" fn cb_write_32<E: CpuEnv>(
+unsafe extern "C" fn cb_write_32(
     user_data: *mut c_void,
     vaddr: u64,
     val: u32,
@@ -425,13 +430,13 @@ unsafe extern "C" fn cb_write_32<E: CpuEnv>(
 ) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_write_op::<E, _>(user_data, out_fault, |e| {
+        run_write_op(user_data, out_fault, |e| {
             e.write_u32(GuestVAddr::new(vaddr), val)
         })
     }
 }
 
-unsafe extern "C" fn cb_write_64<E: CpuEnv>(
+unsafe extern "C" fn cb_write_64(
     user_data: *mut c_void,
     vaddr: u64,
     val: u64,
@@ -439,13 +444,13 @@ unsafe extern "C" fn cb_write_64<E: CpuEnv>(
 ) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_write_op::<E, _>(user_data, out_fault, |e| {
+        run_write_op(user_data, out_fault, |e| {
             e.write_u64(GuestVAddr::new(vaddr), val)
         })
     }
 }
 
-unsafe extern "C" fn cb_write_128<E: CpuEnv>(
+unsafe extern "C" fn cb_write_128(
     user_data: *mut c_void,
     vaddr: u64,
     lo: u64,
@@ -455,13 +460,13 @@ unsafe extern "C" fn cb_write_128<E: CpuEnv>(
     let val = u128_from_le_u64_pair([lo, hi]);
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_write_op::<E, _>(user_data, out_fault, |e| {
+        run_write_op(user_data, out_fault, |e| {
             e.write_u128(GuestVAddr::new(vaddr), val)
         })
     }
 }
 
-unsafe extern "C" fn cb_write_exclusive_8<E: CpuEnv>(
+unsafe extern "C" fn cb_write_exclusive_8(
     user_data: *mut c_void,
     vaddr: u64,
     val: u8,
@@ -471,13 +476,13 @@ unsafe extern "C" fn cb_write_exclusive_8<E: CpuEnv>(
 ) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_write_exclusive::<E, _>(user_data, out_ok, out_fault, |e| {
+        run_write_exclusive(user_data, out_ok, out_fault, |e| {
             e.write_exclusive_u8(GuestVAddr::new(vaddr), val, expected)
         })
     }
 }
 
-unsafe extern "C" fn cb_write_exclusive_16<E: CpuEnv>(
+unsafe extern "C" fn cb_write_exclusive_16(
     user_data: *mut c_void,
     vaddr: u64,
     val: u16,
@@ -487,13 +492,13 @@ unsafe extern "C" fn cb_write_exclusive_16<E: CpuEnv>(
 ) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_write_exclusive::<E, _>(user_data, out_ok, out_fault, |e| {
+        run_write_exclusive(user_data, out_ok, out_fault, |e| {
             e.write_exclusive_u16(GuestVAddr::new(vaddr), val, expected)
         })
     }
 }
 
-unsafe extern "C" fn cb_write_exclusive_32<E: CpuEnv>(
+unsafe extern "C" fn cb_write_exclusive_32(
     user_data: *mut c_void,
     vaddr: u64,
     val: u32,
@@ -503,13 +508,13 @@ unsafe extern "C" fn cb_write_exclusive_32<E: CpuEnv>(
 ) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_write_exclusive::<E, _>(user_data, out_ok, out_fault, |e| {
+        run_write_exclusive(user_data, out_ok, out_fault, |e| {
             e.write_exclusive_u32(GuestVAddr::new(vaddr), val, expected)
         })
     }
 }
 
-unsafe extern "C" fn cb_write_exclusive_64<E: CpuEnv>(
+unsafe extern "C" fn cb_write_exclusive_64(
     user_data: *mut c_void,
     vaddr: u64,
     val: u64,
@@ -519,13 +524,13 @@ unsafe extern "C" fn cb_write_exclusive_64<E: CpuEnv>(
 ) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_write_exclusive::<E, _>(user_data, out_ok, out_fault, |e| {
+        run_write_exclusive(user_data, out_ok, out_fault, |e| {
             e.write_exclusive_u64(GuestVAddr::new(vaddr), val, expected)
         })
     }
 }
 
-unsafe extern "C" fn cb_write_exclusive_128<E: CpuEnv>(
+unsafe extern "C" fn cb_write_exclusive_128(
     user_data: *mut c_void,
     vaddr: u64,
     val_lo: u64,
@@ -539,31 +544,31 @@ unsafe extern "C" fn cb_write_exclusive_128<E: CpuEnv>(
     let expected = u128_from_le_u64_pair([exp_lo, exp_hi]);
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_write_exclusive::<E, _>(user_data, out_ok, out_fault, |e| {
+        run_write_exclusive(user_data, out_ok, out_fault, |e| {
             e.write_exclusive_u128(GuestVAddr::new(vaddr), val, expected)
         })
     }
 }
 
-unsafe extern "C" fn cb_clear_exclusive<E: CpuEnv>(user_data: *mut c_void) -> u32 {
+unsafe extern "C" fn cb_clear_exclusive(user_data: *mut c_void) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
-    unsafe { run_void::<E, _>(user_data, CpuEnv::clear_exclusive) }
+    unsafe { run_void(user_data, |e| e.clear_exclusive()) }
 }
 
-unsafe extern "C" fn cb_is_read_only_memory<E: CpuEnv>(
+unsafe extern "C" fn cb_is_read_only_memory(
     user_data: *mut c_void,
     vaddr: u64,
     out_is_ro: *mut u8,
 ) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_query::<E, _, _>(user_data, out_is_ro, |e| {
+        run_query(user_data, out_is_ro, |e| {
             u8::from(e.is_read_only_memory(GuestVAddr::new(vaddr)))
         })
     }
 }
 
-unsafe extern "C" fn cb_data_cache_op<E: CpuEnv>(
+unsafe extern "C" fn cb_data_cache_op(
     user_data: *mut c_void,
     raw_op: u32,
     value: u64,
@@ -576,13 +581,13 @@ unsafe extern "C" fn cb_data_cache_op<E: CpuEnv>(
     };
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_write_op::<E, _>(user_data, out_fault, |e| {
+        run_write_op(user_data, out_fault, |e| {
             e.data_cache_op(op, GuestVAddr::new(value))
         })
     }
 }
 
-unsafe extern "C" fn cb_instruction_cache_op<E: CpuEnv>(
+unsafe extern "C" fn cb_instruction_cache_op(
     user_data: *mut c_void,
     raw_op: u32,
     value: u64,
@@ -592,70 +597,68 @@ unsafe extern "C" fn cb_instruction_cache_op<E: CpuEnv>(
     };
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
     unsafe {
-        run_void::<E, _>(user_data, |e| {
+        run_void(user_data, |e| {
             e.instruction_cache_op(op, GuestVAddr::new(value));
         })
     }
 }
 
-unsafe extern "C" fn cb_isb_raised<E: CpuEnv>(user_data: *mut c_void) -> u32 {
+unsafe extern "C" fn cb_isb_raised(user_data: *mut c_void) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
-    unsafe { run_void::<E, _>(user_data, CpuEnv::instruction_barrier) }
+    unsafe { run_void(user_data, |e| e.instruction_barrier()) }
 }
 
-unsafe extern "C" fn cb_add_ticks<E: CpuEnv>(user_data: *mut c_void, ticks: u64) -> u32 {
+unsafe extern "C" fn cb_add_ticks(user_data: *mut c_void, ticks: u64) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
-    unsafe { run_void::<E, _>(user_data, |e| e.add_ticks(ticks)) }
+    unsafe { run_void(user_data, |e| e.add_ticks(ticks)) }
 }
 
-unsafe extern "C" fn cb_get_ticks_remaining<E: CpuEnv>(
-    user_data: *mut c_void,
-    out_ticks: *mut u64,
-) -> u32 {
+unsafe extern "C" fn cb_get_ticks_remaining(user_data: *mut c_void, out_ticks: *mut u64) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
-    unsafe { run_query::<E, _, _>(user_data, out_ticks, CpuEnv::ticks_remaining) }
+    unsafe { run_query(user_data, out_ticks, |e| e.ticks_remaining()) }
 }
 
-unsafe extern "C" fn cb_get_cntpct<E: CpuEnv>(user_data: *mut c_void, out_cntpct: *mut u64) -> u32 {
+unsafe extern "C" fn cb_get_cntpct(user_data: *mut c_void, out_cntpct: *mut u64) -> u32 {
     // SAFETY: Caller upholds C ABI v1 pointer contracts.
-    unsafe { run_query::<E, _, _>(user_data, out_cntpct, CpuEnv::cntpct_el0) }
+    unsafe { run_query(user_data, out_cntpct, |e| e.cntpct_el0()) }
 }
 
-/// Builds the complete 29-callback `ViberdenDynarmicCallbacks` table monomorphized for `E`.
+/// Builds the complete 29-callback `ViberdenDynarmicCallbacks` table dispatching into
+/// `&mut dyn CpuEnv` (`[B1]`).
 #[must_use]
-pub fn build_callbacks<E: CpuEnv>() -> ViberdenDynarmicCallbacks {
+pub fn build_callbacks() -> ViberdenDynarmicCallbacks {
     ViberdenDynarmicCallbacks {
         abi_version: VIBERDEN_DYNARMIC_ABI_VERSION,
         struct_size: 240,
-        memory_read_8: Some(cb_read_8::<E>),
-        memory_read_16: Some(cb_read_16::<E>),
-        memory_read_32: Some(cb_read_32::<E>),
-        memory_read_64: Some(cb_read_64::<E>),
-        memory_read_128: Some(cb_read_128::<E>),
-        memory_read_code: Some(cb_read_code::<E>),
-        memory_read_exclusive_8: Some(cb_read_exclusive_8::<E>),
-        memory_read_exclusive_16: Some(cb_read_exclusive_16::<E>),
-        memory_read_exclusive_32: Some(cb_read_exclusive_32::<E>),
-        memory_read_exclusive_64: Some(cb_read_exclusive_64::<E>),
-        memory_read_exclusive_128: Some(cb_read_exclusive_128::<E>),
-        memory_write_8: Some(cb_write_8::<E>),
-        memory_write_16: Some(cb_write_16::<E>),
-        memory_write_32: Some(cb_write_32::<E>),
-        memory_write_64: Some(cb_write_64::<E>),
-        memory_write_128: Some(cb_write_128::<E>),
-        memory_write_exclusive_8: Some(cb_write_exclusive_8::<E>),
-        memory_write_exclusive_16: Some(cb_write_exclusive_16::<E>),
-        memory_write_exclusive_32: Some(cb_write_exclusive_32::<E>),
-        memory_write_exclusive_64: Some(cb_write_exclusive_64::<E>),
-        memory_write_exclusive_128: Some(cb_write_exclusive_128::<E>),
-        memory_clear_exclusive: Some(cb_clear_exclusive::<E>),
-        is_read_only_memory: Some(cb_is_read_only_memory::<E>),
-        data_cache_op: Some(cb_data_cache_op::<E>),
-        instruction_cache_op: Some(cb_instruction_cache_op::<E>),
-        isb_raised: Some(cb_isb_raised::<E>),
-        add_ticks: Some(cb_add_ticks::<E>),
-        get_ticks_remaining: Some(cb_get_ticks_remaining::<E>),
-        get_cntpct: Some(cb_get_cntpct::<E>),
+        memory_read_8: Some(cb_read_8),
+        memory_read_16: Some(cb_read_16),
+        memory_read_32: Some(cb_read_32),
+        memory_read_64: Some(cb_read_64),
+        memory_read_128: Some(cb_read_128),
+        memory_read_code: Some(cb_read_code),
+        memory_read_exclusive_8: Some(cb_read_exclusive_8),
+        memory_read_exclusive_16: Some(cb_read_exclusive_16),
+        memory_read_exclusive_32: Some(cb_read_exclusive_32),
+        memory_read_exclusive_64: Some(cb_read_exclusive_64),
+        memory_read_exclusive_128: Some(cb_read_exclusive_128),
+        memory_write_8: Some(cb_write_8),
+        memory_write_16: Some(cb_write_16),
+        memory_write_32: Some(cb_write_32),
+        memory_write_64: Some(cb_write_64),
+        memory_write_128: Some(cb_write_128),
+        memory_write_exclusive_8: Some(cb_write_exclusive_8),
+        memory_write_exclusive_16: Some(cb_write_exclusive_16),
+        memory_write_exclusive_32: Some(cb_write_exclusive_32),
+        memory_write_exclusive_64: Some(cb_write_exclusive_64),
+        memory_write_exclusive_128: Some(cb_write_exclusive_128),
+        memory_clear_exclusive: Some(cb_clear_exclusive),
+        is_read_only_memory: Some(cb_is_read_only_memory),
+        data_cache_op: Some(cb_data_cache_op),
+        instruction_cache_op: Some(cb_instruction_cache_op),
+        isb_raised: Some(cb_isb_raised),
+        add_ticks: Some(cb_add_ticks),
+        get_ticks_remaining: Some(cb_get_ticks_remaining),
+        get_cntpct: Some(cb_get_cntpct),
     }
 }
 
@@ -878,16 +881,17 @@ mod tests {
 
     #[test]
     fn build_callbacks_passes_validation_and_dispatches_reads_and_writes() {
-        let cb = build_callbacks::<TestEnv>();
+        let cb = build_callbacks();
         assert_eq!(validate_callbacks(&cb), Ok(()));
 
         let mut env = TestEnv::default();
-        let ud = ptr::from_mut(&mut env).cast::<c_void>();
+        let mut env_ref: &mut dyn CpuEnv = &mut env;
+        let ud = ptr::from_mut(&mut env_ref).cast::<c_void>();
         let mut fault = ViberdenMemoryFaultOut::default();
 
         let (mut v8, mut v16, mut v32, mut v64, mut lo, mut hi, mut code) =
             (0_u8, 0_u16, 0_u32, 0_u64, 0_u64, 0_u64, 0_u32);
-        // SAFETY: Valid pointers to stack variables and live `env`.
+        // SAFETY: Valid pointers to stack variables and live `&mut dyn CpuEnv` slot.
         let r8 = unsafe { (cb.memory_read_8.unwrap())(ud, 0x10, &raw mut v8, &raw mut fault) };
         // SAFETY: Valid pointers.
         let r16 = unsafe { (cb.memory_read_16.unwrap())(ud, 0x10, &raw mut v16, &raw mut fault) };
@@ -930,14 +934,15 @@ mod tests {
 
     #[test]
     fn callbacks_dispatch_cache_ops_timers_and_read_only_hint() {
-        let cb = build_callbacks::<TestEnv>();
+        let cb = build_callbacks();
         let mut env = TestEnv {
             ticks_remaining: 42,
             cntpct: 9001,
             read_only: true,
             ..TestEnv::default()
         };
-        let ud = ptr::from_mut(&mut env).cast::<c_void>();
+        let mut env_ref: &mut dyn CpuEnv = &mut env;
+        let ud = ptr::from_mut(&mut env_ref).cast::<c_void>();
         let mut fault = ViberdenMemoryFaultOut::default();
         let (mut is_ro, mut ticks, mut cnt) = (0_u8, 0_u64, 0_u64);
 
@@ -978,9 +983,10 @@ mod tests {
 
     #[test]
     fn exclusive_callbacks_delegate_reads_writes_and_clear() {
-        let cb = build_callbacks::<TestEnv>();
+        let cb = build_callbacks();
         let mut env = TestEnv::default();
-        let ud = ptr::from_mut(&mut env).cast::<c_void>();
+        let mut env_ref: &mut dyn CpuEnv = &mut env;
+        let ud = ptr::from_mut(&mut env_ref).cast::<c_void>();
         let mut fault = ViberdenMemoryFaultOut::default();
 
         let (mut v8, mut v16, mut v32, mut v64, mut lo, mut hi, mut ok) =
@@ -1070,7 +1076,7 @@ mod tests {
 
     #[test]
     fn fault_zeros_value_out_params_and_populates_fault() {
-        let cb = build_callbacks::<TestEnv>();
+        let cb = build_callbacks();
         let expected_fault = CpuMemoryFault {
             addr: GuestVAddr::new(0x5000),
             size: ByteLen::new(8),
@@ -1081,7 +1087,8 @@ mod tests {
             fail_with: Some(expected_fault),
             ..TestEnv::default()
         };
-        let ud = ptr::from_mut(&mut env).cast::<c_void>();
+        let mut env_ref: &mut dyn CpuEnv = &mut env;
+        let ud = ptr::from_mut(&mut env_ref).cast::<c_void>();
 
         let mut out_val = 0xDEAD_BEEF_CAFE_BABE_u64;
         let mut out_lo = 0xAAAA_u64;
@@ -1129,7 +1136,7 @@ mod tests {
 
     #[test]
     fn panic_null_and_invalid_enum_zero_all_out_params_and_never_unwind() {
-        let cb = build_callbacks::<TestEnv>();
+        let cb = build_callbacks();
         let expected_fault = CpuMemoryFault {
             addr: GuestVAddr::new(0x5000),
             size: ByteLen::new(8),
@@ -1140,7 +1147,8 @@ mod tests {
             panic_on_call: true,
             ..TestEnv::default()
         };
-        let ud = ptr::from_mut(&mut env).cast::<c_void>();
+        let mut env_ref: &mut dyn CpuEnv = &mut env;
+        let ud = ptr::from_mut(&mut env_ref).cast::<c_void>();
 
         let mut out_val = 0x1111_u64;
         let mut out_lo = 0x2222_u64;

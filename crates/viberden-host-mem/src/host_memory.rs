@@ -25,7 +25,10 @@ use crate::coherence::{
 };
 use crate::device_memory::DeviceMemory;
 use crate::error::HostMemoryError;
+use crate::exclusive::PhysicalExclusiveMonitor;
 use crate::scratch::{ProducerScratchPool, ProducerScratchSlot};
+
+const DEFAULT_EXCLUSIVE_PROCESSORS: u32 = 8;
 
 #[derive(Clone, Copy)]
 enum WritePayload<'a> {
@@ -172,6 +175,7 @@ pub struct HostMemory<T, L> {
     device_memory: DeviceMemory,
     admission: AdmissionGate,
     gate: SessionCoherenceGate,
+    exclusive_monitor: PhysicalExclusiveMonitor,
     translator: T,
     lander: L,
     max_land_revalidation_retries: u32,
@@ -224,6 +228,7 @@ impl<T, L> HostMemory<T, L> {
             device_memory,
             admission: AdmissionGate::new(),
             gate: SessionCoherenceGate::new(state),
+            exclusive_monitor: PhysicalExclusiveMonitor::new(DEFAULT_EXCLUSIVE_PROCESSORS),
             translator,
             lander,
             max_land_revalidation_retries: config.max_land_revalidation_retries,
@@ -321,10 +326,22 @@ impl<T, L> HostMemory<T, L> {
         &self.lander
     }
 
+    /// Returns a shared reference to the session [`PhysicalExclusiveMonitor`].
+    #[must_use]
+    pub const fn exclusive_monitor(&self) -> &PhysicalExclusiveMonitor {
+        &self.exclusive_monitor
+    }
+
     /// Returns `true` when `SessionCoherenceGate` is currently unlocked (for wait-path checks).
     #[must_use]
     pub fn try_lock_gate_free(&self) -> bool {
         self.gate.try_lock_is_free()
+    }
+
+    /// Returns `true` when `PhysicalExclusiveMonitor` (rank `3b`) is currently unlocked.
+    #[must_use]
+    pub fn try_lock_exclusive_free(&self) -> bool {
+        self.exclusive_monitor.try_lock_is_free()
     }
 
     /// Executes a closure with mutable access to [`PageLedger`] under `SessionCoherenceGate`.
@@ -443,13 +460,16 @@ impl<T, L> HostMemory<T, L> {
                 }
                 for (paddr, src_start, src_end) in bounds {
                     if let Some(src) = staging.get(src_start..src_end) {
+                        let copy_len = ByteLen::new(u64::try_from(src.len()).unwrap_or(u64::MAX));
                         self.device_memory.write_physical(paddr, src).map_err(|_| {
                             ReadbackError::GuestRamOutOfBounds {
                                 paddr,
-                                len: ByteLen::new(u64::try_from(src.len()).unwrap_or(u64::MAX)),
+                                len: copy_len,
                                 guest_ram_len: dram_len,
                             }
                         })?;
+                        self.exclusive_monitor
+                            .invalidate_physical_range(paddr, copy_len);
                     }
                 }
                 Ok(())
@@ -545,6 +565,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
 
             // Phase 2: indivisible commit under SessionCoherenceGate.
             self.device_memory.zero_physical(paddr, len)?;
+            self.exclusive_monitor.invalidate_physical_range(paddr, len);
             let frame_id = state.current_frame_id;
             let outcome = state.ledger.record_guest_ram_write(
                 paddr,
@@ -582,6 +603,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         segments: &[GuestMappedSegment],
         require_read: bool,
         require_write: bool,
+        require_execute: bool,
     ) -> Result<(), GuestAccessError> {
         let mut total = 0_u64;
         for seg in segments {
@@ -591,7 +613,10 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             total = total
                 .checked_add(seg.len.get())
                 .ok_or_else(|| fault(addr, expected_len, CoherenceFaultKind::Other))?;
-            if (require_read && !seg.perms.read) || (require_write && !seg.perms.write) {
+            if (require_read && !seg.perms.read)
+                || (require_write && !seg.perms.write)
+                || (require_execute && !seg.perms.execute)
+            {
                 return Err(GuestAccessError::PermissionDenied {
                     addr,
                     len: expected_len,
@@ -624,6 +649,37 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         dst: &mut [u8],
         segments: &mut Vec<GuestMappedSegment>,
     ) -> Result<(), GuestAccessError> {
+        self.read_bytes_internal(addr, dst, true, false, None, segments)
+    }
+
+    pub(crate) fn read_code_with_scratch(
+        &self,
+        addr: GuestVAddr,
+        dst: &mut [u8; 4],
+        segments: &mut Vec<GuestMappedSegment>,
+    ) -> Result<(), GuestAccessError> {
+        self.read_bytes_internal(addr, dst, false, true, None, segments)
+    }
+
+    pub(crate) fn read_exclusive_with_scratch(
+        &self,
+        core_id: u32,
+        addr: GuestVAddr,
+        dst: &mut [u8],
+        segments: &mut Vec<GuestMappedSegment>,
+    ) -> Result<(), GuestAccessError> {
+        self.read_bytes_internal(addr, dst, true, false, Some(core_id), segments)
+    }
+
+    fn read_bytes_internal(
+        &self,
+        addr: GuestVAddr,
+        dst: &mut [u8],
+        require_read: bool,
+        require_execute: bool,
+        mark_exclusive_core: Option<u32>,
+        segments: &mut Vec<GuestMappedSegment>,
+    ) -> Result<(), GuestAccessError> {
         if dst.is_empty() {
             return Ok(());
         }
@@ -648,7 +704,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 .lock_gate()
                 .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
             let epoch = self.translator.translate_range(addr, len, segments)?;
-            self.validate_segments(addr, len, segments, true, false)?;
+            self.validate_segments(addr, len, segments, require_read, false, require_execute)?;
 
             let (land_req, shadow_verify) =
                 scan_read_producers(&state.ledger, state.read_trap_mode, segments)
@@ -676,6 +732,14 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 self.device_memory
                     .read_physical(seg.paddr, slice)
                     .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+            }
+            if let Some(core_id) = mark_exclusive_core {
+                let first = segments
+                    .first()
+                    .ok_or_else(|| fault(addr, len, CoherenceFaultKind::Other))?;
+                if !self.exclusive_monitor.mark_granule(core_id, first.paddr) {
+                    return Err(fault(addr, len, CoherenceFaultKind::Other));
+                }
             }
             needs_shadow_verify = Some(shadow_verify);
             break;
@@ -712,38 +776,21 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Shared internal two-phase write path unifying write_bytes, zero_range, and kernel_zero_range."
-    )]
-    fn write_two_phase(
-        &self,
+    fn prepare_write_phase1<'a>(
+        &'a self,
         addr: GuestVAddr,
         len: ByteLen,
         writer: WriterId,
-        payload: WritePayload<'_>,
-        write_kind: EmulatorWriteKind,
         require_write_perm: bool,
         segments: &mut Vec<GuestMappedSegment>,
-    ) -> Result<(), GuestAccessError> {
-        if len.is_zero() {
-            return Ok(());
-        }
-        if addr.checked_add(len).is_none() {
-            return Err(GuestAccessError::AddressOverflow { addr, len });
-        }
-        let Some(_admission) = self.admission.try_enter() else {
-            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
-            return Err(fault(addr, len, CoherenceFaultKind::Other));
-        };
-
+    ) -> Result<std::sync::MutexGuard<'a, CoherenceState>, GuestAccessError> {
         let mut retries: u32 = 0;
         for _attempt in 0..=self.max_land_revalidation_retries {
-            let mut state = self
+            let state = self
                 .lock_gate()
                 .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
             let epoch = self.translator.translate_range(addr, len, segments)?;
-            self.validate_segments(addr, len, segments, false, require_write_perm)?;
+            self.validate_segments(addr, len, segments, false, require_write_perm, false)?;
 
             let mut land_req = None;
             for seg in segments.iter() {
@@ -788,14 +835,44 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 self.remap_revalidations.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-
-            return self.commit_write_segments(
-                &mut state, addr, len, writer, payload, write_kind, segments,
-            );
+            for &seg in segments.iter() {
+                prevalidate_ledger_range(&state.ledger, seg.paddr, seg.len)
+                    .map_err(|_| fault(addr, len, CoherenceFaultKind::LedgerError))?;
+            }
+            return Ok(state);
         }
         self.max_revalidation_retries_exceeded
             .fetch_add(1, Ordering::Relaxed);
         Err(fault(addr, len, CoherenceFaultKind::ReadbackFailed))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Shared internal two-phase write path unifying write_bytes, zero_range, and kernel_zero_range."
+    )]
+    fn write_two_phase(
+        &self,
+        addr: GuestVAddr,
+        len: ByteLen,
+        writer: WriterId,
+        payload: WritePayload<'_>,
+        write_kind: EmulatorWriteKind,
+        require_write_perm: bool,
+        segments: &mut Vec<GuestMappedSegment>,
+    ) -> Result<(), GuestAccessError> {
+        if len.is_zero() {
+            return Ok(());
+        }
+        if addr.checked_add(len).is_none() {
+            return Err(GuestAccessError::AddressOverflow { addr, len });
+        }
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(fault(addr, len, CoherenceFaultKind::Other));
+        };
+        let mut state =
+            self.prepare_write_phase1(addr, len, writer, require_write_perm, segments)?;
+        self.commit_write_segments(&mut state, addr, len, writer, payload, write_kind, segments)
     }
 
     #[expect(
@@ -835,6 +912,8 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                         .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
                 }
             }
+            self.exclusive_monitor
+                .invalidate_physical_range(seg.paddr, seg.len);
             let outcome = state
                 .ledger
                 .record_guest_ram_write(seg.paddr, seg.len, write_kind, frame_id)
@@ -852,6 +931,89 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 .map_err(|_| fault(addr, len, CoherenceFaultKind::WriteLogFull))?;
         }
         Ok(())
+    }
+
+    pub(crate) fn write_exclusive_with_scratch(
+        &self,
+        core_id: u32,
+        writer: WriterId,
+        addr: GuestVAddr,
+        value: &[u8],
+        expected: &[u8],
+        segments: &mut Vec<GuestMappedSegment>,
+    ) -> Result<bool, GuestAccessError> {
+        let len_usize = value.len();
+        let len = ByteLen::new(u64::try_from(len_usize).unwrap_or(u64::MAX));
+        if len_usize == 0 || len_usize > 16 || expected.len() != len_usize {
+            return Err(fault(addr, len, CoherenceFaultKind::Other));
+        }
+        if addr.checked_add(len).is_none() {
+            return Err(GuestAccessError::AddressOverflow { addr, len });
+        }
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(fault(addr, len, CoherenceFaultKind::Other));
+        };
+
+        let mut state = self.prepare_write_phase1(addr, len, writer, true, segments)?;
+        let committed =
+            self.exclusive_monitor
+                .commit_segments_with_lock(core_id, segments, || {
+                    let mut current = [0_u8; 16];
+                    let mut offset = 0_usize;
+                    for &seg in segments.iter() {
+                        let range = next_segment_range(&mut offset, seg, addr, len)?;
+                        let dst_slice = current
+                            .get_mut(range)
+                            .ok_or_else(|| fault(addr, len, CoherenceFaultKind::Other))?;
+                        self.device_memory
+                            .read_physical(seg.paddr, dst_slice)
+                            .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+                    }
+                    if current.get(..len_usize) != Some(expected) {
+                        return Ok(false);
+                    }
+                    let mut write_off = 0_usize;
+                    for &seg in segments.iter() {
+                        let range = next_segment_range(&mut write_off, seg, addr, len)?;
+                        let src_slice = value
+                            .get(range)
+                            .ok_or_else(|| fault(addr, len, CoherenceFaultKind::Other))?;
+                        self.device_memory
+                            .write_physical(seg.paddr, src_slice)
+                            .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+                    }
+                    Ok(true)
+                })?;
+
+        if !committed {
+            return Ok(false);
+        }
+
+        let frame_id = state.current_frame_id;
+        for &seg in segments.iter() {
+            let outcome = state
+                .ledger
+                .record_guest_ram_write(
+                    seg.paddr,
+                    seg.len,
+                    EmulatorWriteKind::CpuTrapWrite,
+                    frame_id,
+                )
+                .map_err(|_| fault(addr, len, CoherenceFaultKind::LedgerError))?;
+            let CpuWriteOutcome::Applied {
+                latest_content_epoch,
+                ..
+            } = outcome
+            else {
+                return Err(fault(addr, len, CoherenceFaultKind::LedgerError));
+            };
+            state
+                .write_log
+                .push(writer, seg.paddr, seg.len, latest_content_epoch)
+                .map_err(|_| fault(addr, len, CoherenceFaultKind::WriteLogFull))?;
+        }
+        Ok(true)
     }
 }
 
@@ -874,11 +1036,25 @@ pub struct HostMemoryAccessGuard<'a, T, L> {
     slot: Option<ProducerScratchSlot>,
 }
 
-impl<T, L> HostMemoryAccessGuard<'_, T, L> {
+impl<'a, T, L> HostMemoryAccessGuard<'a, T, L> {
     /// Returns the [`WriterId`] owning this SPSC view.
     #[must_use]
     pub const fn writer(&self) -> WriterId {
         self.writer
+    }
+
+    pub(crate) const fn host(&self) -> &'a HostMemory<T, L> {
+        self.host
+    }
+
+    pub(crate) fn with_segment_scratch<R, F>(&mut self, f: F) -> R
+    where
+        F: FnOnce(&HostMemory<T, L>, WriterId, &mut Vec<GuestMappedSegment>) -> R,
+    {
+        let mut slot = self.slot.take().unwrap_or_default();
+        let res = f(self.host, self.writer, &mut slot.segment_scratch);
+        self.slot = Some(slot);
+        res
     }
 
     #[cfg(test)]

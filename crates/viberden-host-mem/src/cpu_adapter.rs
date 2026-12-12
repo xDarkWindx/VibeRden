@@ -1,0 +1,347 @@
+//! [`HostCpuMemoryAdapter`] implementing [`viberden_types::cpu::CpuEnv`] (`1.3.1b`).
+//!
+//! Routes all data loads/stores, code fetches (`Execute`), `DC ZVA` (`[B4]`), and physical
+//! 64-byte granule exclusive operations (`LDXR`/`STXR`/`CLREX`, `[B3]`) through an exclusive
+//! SPSC [`HostMemoryAccessGuard`] owned by a single `WriterId::CpuCore(core_id)`.
+
+use std::fmt;
+
+use viberden_memory_model::{GuestAccessError, GuestMemoryAccess};
+use viberden_types::cpu::{
+    CpuEnv, CpuMemoryFault, DataCacheOp, InstructionCacheOp, MemoryAccessKind, MemoryFaultKind,
+};
+use viberden_types::{ByteLen, GuestVAddr, WriterId};
+
+use crate::coherence::{GuestAddressTranslator, ProducerLander};
+use crate::error::HostMemoryError;
+use crate::exclusive::EXCLUSIVE_GRANULE_BYTES;
+use crate::host_memory::{HostMemory, HostMemoryAccessGuard};
+
+const DC_ZVA_MASK: u64 = !63_u64;
+
+const fn map_access_err(
+    err: GuestAccessError,
+    fallback_addr: GuestVAddr,
+    fallback_size: ByteLen,
+    access: MemoryAccessKind,
+) -> CpuMemoryFault {
+    match err {
+        GuestAccessError::Unmapped { addr, len }
+        | GuestAccessError::AddressOverflow { addr, len } => CpuMemoryFault {
+            addr,
+            size: len,
+            access,
+            kind: MemoryFaultKind::Unmapped,
+        },
+        GuestAccessError::PermissionDenied { addr, len } => CpuMemoryFault {
+            addr,
+            size: len,
+            access,
+            kind: MemoryFaultKind::PermissionDenied,
+        },
+        GuestAccessError::Alignment { addr, .. } => CpuMemoryFault {
+            addr,
+            size: fallback_size,
+            access,
+            kind: MemoryFaultKind::Alignment,
+        },
+        GuestAccessError::CoherenceFault { addr, len, .. } => CpuMemoryFault {
+            addr,
+            size: len,
+            access,
+            kind: MemoryFaultKind::HostArenaFault,
+        },
+        GuestAccessError::BufferLengthMismatch { .. } => CpuMemoryFault {
+            addr: fallback_addr,
+            size: fallback_size,
+            access,
+            kind: MemoryFaultKind::HostArenaFault,
+        },
+    }
+}
+
+/// Per-core [`CpuEnv`] adapter backed by [`HostMemory`] and [`crate::PhysicalExclusiveMonitor`].
+pub struct HostCpuMemoryAdapter<'a, T, L> {
+    guard: HostMemoryAccessGuard<'a, T, L>,
+    core_id: u32,
+    ticks_remaining: u64,
+    cntpct_el0: u64,
+    cntfrq_el0: u32,
+    icache_invalidations: u64,
+}
+
+impl<'a, T, L> HostCpuMemoryAdapter<'a, T, L> {
+    /// Opens an exclusive SPSC [`HostMemoryAccessGuard`] for `WriterId::CpuCore(core_id)` and
+    /// wraps it as a [`CpuEnv`] adapter.
+    pub fn new(
+        host: &'a HostMemory<T, L>,
+        core_id: u8,
+        ticks_remaining: u64,
+        cntfrq_el0: u32,
+    ) -> Result<Self, HostMemoryError> {
+        let guard = host.open_producer_view(WriterId::CpuCore(core_id))?;
+        Ok(Self {
+            guard,
+            core_id: u32::from(core_id),
+            ticks_remaining,
+            cntpct_el0: 0,
+            cntfrq_el0,
+            icache_invalidations: 0,
+        })
+    }
+
+    /// Returns the virtual CPU core identifier owning this adapter.
+    #[must_use]
+    pub const fn core_id(&self) -> u32 {
+        self.core_id
+    }
+
+    /// Updates the remaining deterministic tick budget.
+    pub const fn set_ticks_remaining(&mut self, ticks: u64) {
+        self.ticks_remaining = ticks;
+    }
+
+    /// Updates the virtual generic timer counter (`CNTPCT_EL0`).
+    pub const fn set_cntpct_el0(&mut self, cntpct: u64) {
+        self.cntpct_el0 = cntpct;
+    }
+
+    /// Returns the number of `IC *` invalidation calls observed by this adapter.
+    #[must_use]
+    pub const fn icache_invalidations(&self) -> u64 {
+        self.icache_invalidations
+    }
+
+    /// Returns a shared reference to the underlying [`HostMemoryAccessGuard`].
+    #[must_use]
+    pub const fn guard(&self) -> &HostMemoryAccessGuard<'a, T, L> {
+        &self.guard
+    }
+
+    /// Returns a mutable reference to the underlying [`HostMemoryAccessGuard`].
+    #[must_use]
+    pub const fn guard_mut(&mut self) -> &mut HostMemoryAccessGuard<'a, T, L> {
+        &mut self.guard
+    }
+}
+
+impl<T: GuestAddressTranslator, L: ProducerLander> HostCpuMemoryAdapter<'_, T, L> {
+    fn read_fixed<const N: usize>(&mut self, addr: GuestVAddr) -> Result<[u8; N], CpuMemoryFault> {
+        let mut buf = [0_u8; N];
+        let size = ByteLen::new(u64::try_from(N).unwrap_or(u64::MAX));
+        self.guard
+            .read_bytes(addr, &mut buf)
+            .map_err(|err| map_access_err(err, addr, size, MemoryAccessKind::Read))?;
+        Ok(buf)
+    }
+
+    fn write_fixed<const N: usize>(
+        &mut self,
+        addr: GuestVAddr,
+        bytes: [u8; N],
+    ) -> Result<(), CpuMemoryFault> {
+        let size = ByteLen::new(u64::try_from(N).unwrap_or(u64::MAX));
+        let writer = self.guard.writer();
+        self.guard
+            .write_bytes(addr, writer, &bytes)
+            .map_err(|err| map_access_err(err, addr, size, MemoryAccessKind::Write))
+    }
+
+    fn read_exclusive_fixed<const N: usize>(
+        &mut self,
+        addr: GuestVAddr,
+    ) -> Result<[u8; N], CpuMemoryFault> {
+        let mut buf = [0_u8; N];
+        let size = ByteLen::new(u64::try_from(N).unwrap_or(u64::MAX));
+        let core_id = self.core_id;
+        self.guard
+            .with_segment_scratch(|host, _writer, segs| {
+                host.read_exclusive_with_scratch(core_id, addr, &mut buf, segs)
+            })
+            .map_err(|err| map_access_err(err, addr, size, MemoryAccessKind::Read))?;
+        Ok(buf)
+    }
+
+    fn write_exclusive_fixed<const N: usize>(
+        &mut self,
+        addr: GuestVAddr,
+        value: [u8; N],
+        expected: [u8; N],
+    ) -> Result<bool, CpuMemoryFault> {
+        let size = ByteLen::new(u64::try_from(N).unwrap_or(u64::MAX));
+        let core_id = self.core_id;
+        self.guard
+            .with_segment_scratch(|host, writer, segs| {
+                host.write_exclusive_with_scratch(core_id, writer, addr, &value, &expected, segs)
+            })
+            .map_err(|err| map_access_err(err, addr, size, MemoryAccessKind::Write))
+    }
+}
+
+impl<T: GuestAddressTranslator, L: ProducerLander> CpuEnv for HostCpuMemoryAdapter<'_, T, L> {
+    fn read_code(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+        let mut buf = [0_u8; 4];
+        self.guard
+            .with_segment_scratch(|host, _writer, segs| {
+                host.read_code_with_scratch(addr, &mut buf, segs)
+            })
+            .map_err(|err| map_access_err(err, addr, ByteLen::new(4), MemoryAccessKind::Execute))?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn read_u8(&mut self, addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+        Ok(u8::from_le_bytes(self.read_fixed::<1>(addr)?))
+    }
+
+    fn read_u16(&mut self, addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+        Ok(u16::from_le_bytes(self.read_fixed::<2>(addr)?))
+    }
+
+    fn read_u32(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+        Ok(u32::from_le_bytes(self.read_fixed::<4>(addr)?))
+    }
+
+    fn read_u64(&mut self, addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+        Ok(u64::from_le_bytes(self.read_fixed::<8>(addr)?))
+    }
+
+    fn read_u128(&mut self, addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+        Ok(u128::from_le_bytes(self.read_fixed::<16>(addr)?))
+    }
+
+    fn write_u8(&mut self, addr: GuestVAddr, value: u8) -> Result<(), CpuMemoryFault> {
+        self.write_fixed(addr, value.to_le_bytes())
+    }
+
+    fn write_u16(&mut self, addr: GuestVAddr, value: u16) -> Result<(), CpuMemoryFault> {
+        self.write_fixed(addr, value.to_le_bytes())
+    }
+
+    fn write_u32(&mut self, addr: GuestVAddr, value: u32) -> Result<(), CpuMemoryFault> {
+        self.write_fixed(addr, value.to_le_bytes())
+    }
+
+    fn write_u64(&mut self, addr: GuestVAddr, value: u64) -> Result<(), CpuMemoryFault> {
+        self.write_fixed(addr, value.to_le_bytes())
+    }
+
+    fn write_u128(&mut self, addr: GuestVAddr, value: u128) -> Result<(), CpuMemoryFault> {
+        self.write_fixed(addr, value.to_le_bytes())
+    }
+
+    fn read_exclusive_u8(&mut self, addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+        Ok(u8::from_le_bytes(self.read_exclusive_fixed::<1>(addr)?))
+    }
+
+    fn read_exclusive_u16(&mut self, addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+        Ok(u16::from_le_bytes(self.read_exclusive_fixed::<2>(addr)?))
+    }
+
+    fn read_exclusive_u32(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+        Ok(u32::from_le_bytes(self.read_exclusive_fixed::<4>(addr)?))
+    }
+
+    fn read_exclusive_u64(&mut self, addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+        Ok(u64::from_le_bytes(self.read_exclusive_fixed::<8>(addr)?))
+    }
+
+    fn read_exclusive_u128(&mut self, addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+        Ok(u128::from_le_bytes(self.read_exclusive_fixed::<16>(addr)?))
+    }
+
+    fn write_exclusive_u8(
+        &mut self,
+        addr: GuestVAddr,
+        value: u8,
+        expected: u8,
+    ) -> Result<bool, CpuMemoryFault> {
+        self.write_exclusive_fixed(addr, value.to_le_bytes(), expected.to_le_bytes())
+    }
+
+    fn write_exclusive_u16(
+        &mut self,
+        addr: GuestVAddr,
+        value: u16,
+        expected: u16,
+    ) -> Result<bool, CpuMemoryFault> {
+        self.write_exclusive_fixed(addr, value.to_le_bytes(), expected.to_le_bytes())
+    }
+
+    fn write_exclusive_u32(
+        &mut self,
+        addr: GuestVAddr,
+        value: u32,
+        expected: u32,
+    ) -> Result<bool, CpuMemoryFault> {
+        self.write_exclusive_fixed(addr, value.to_le_bytes(), expected.to_le_bytes())
+    }
+
+    fn write_exclusive_u64(
+        &mut self,
+        addr: GuestVAddr,
+        value: u64,
+        expected: u64,
+    ) -> Result<bool, CpuMemoryFault> {
+        self.write_exclusive_fixed(addr, value.to_le_bytes(), expected.to_le_bytes())
+    }
+
+    fn write_exclusive_u128(
+        &mut self,
+        addr: GuestVAddr,
+        value: u128,
+        expected: u128,
+    ) -> Result<bool, CpuMemoryFault> {
+        self.write_exclusive_fixed(addr, value.to_le_bytes(), expected.to_le_bytes())
+    }
+
+    fn clear_exclusive(&mut self) {
+        self.guard
+            .host()
+            .exclusive_monitor()
+            .clear_processor(self.core_id);
+    }
+
+    fn data_cache_op(&mut self, op: DataCacheOp, addr: GuestVAddr) -> Result<(), CpuMemoryFault> {
+        if op == DataCacheOp::ZeroByVa {
+            let aligned = GuestVAddr::new(addr.get() & DC_ZVA_MASK);
+            let len = ByteLen::new(EXCLUSIVE_GRANULE_BYTES);
+            let writer = self.guard.writer();
+            self.guard
+                .zero_range(aligned, len, writer)
+                .map_err(|err| map_access_err(err, aligned, len, MemoryAccessKind::Write))?;
+        }
+        Ok(())
+    }
+
+    fn instruction_cache_op(&mut self, _op: InstructionCacheOp, _addr: GuestVAddr) {
+        self.icache_invalidations = self.icache_invalidations.saturating_add(1);
+    }
+
+    fn add_ticks(&mut self, ticks: u64) {
+        self.ticks_remaining = self.ticks_remaining.saturating_sub(ticks);
+    }
+
+    fn ticks_remaining(&self) -> u64 {
+        self.ticks_remaining
+    }
+
+    fn cntpct_el0(&self) -> u64 {
+        self.cntpct_el0
+    }
+
+    fn cntfrq_el0(&self) -> u32 {
+        self.cntfrq_el0
+    }
+}
+
+impl<T: fmt::Debug, L: fmt::Debug> fmt::Debug for HostCpuMemoryAdapter<'_, T, L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostCpuMemoryAdapter")
+            .field("core_id", &self.core_id)
+            .field("ticks_remaining", &self.ticks_remaining)
+            .field("cntpct_el0", &self.cntpct_el0)
+            .field("cntfrq_el0", &self.cntfrq_el0)
+            .field("icache_invalidations", &self.icache_invalidations)
+            .finish_non_exhaustive()
+    }
+}

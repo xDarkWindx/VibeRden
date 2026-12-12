@@ -5,8 +5,10 @@
 
 pub mod admission;
 pub mod coherence;
+pub mod cpu_adapter;
 pub mod device_memory;
 pub mod error;
+pub mod exclusive;
 pub mod host_memory;
 pub mod scratch;
 
@@ -16,8 +18,12 @@ pub use coherence::{
     HostMemoryConfig, HostMemoryCounters, LandOutcome, LandRequest, NoopProducerLander,
     ProducerLander, SessionCoherenceGate,
 };
+pub use cpu_adapter::HostCpuMemoryAdapter;
 pub use device_memory::DeviceMemory;
 pub use error::HostMemoryError;
+pub use exclusive::{
+    EXCLUSIVE_GRANULE_BYTES, ExclusiveCommitHook, ExclusiveReservation, PhysicalExclusiveMonitor,
+};
 pub use host_memory::{HostMemory, HostMemoryAccessGuard};
 pub use scratch::{ProducerScratchPool, ProducerScratchSlot};
 

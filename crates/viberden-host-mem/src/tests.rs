@@ -11,6 +11,9 @@ use viberden_memory_model::{
     ProducerOwner, ReadTrapMode, ReadbackRange, ResourceDomain, ResourceOwner, WriteLogEntry,
     build_readback_ticket,
 };
+use viberden_types::cpu::{
+    CpuEnv, CpuMemoryFault, DataCacheOp, InstructionCacheOp, MemoryAccessKind, MemoryFaultKind,
+};
 use viberden_types::{
     BufferHandle, ByteLen, ContentEpoch, FrameId, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
     GuestVAddr, HostPageSize, MappingEpoch, PageIndex, Platform, WorkSeq, WriterId,
@@ -18,9 +21,10 @@ use viberden_types::{
 
 use crate::host_memory::{has_content_epoch_headroom, prevalidate_ledger_range};
 use crate::{
-    AdmissionState, DeviceMemory, FlatGuestMap, GuestAddressTranslator, GuestPagePerms, HostMemory,
-    HostMemoryConfig, HostMemoryError, LandOutcome, LandRequest, NoopProducerLander,
-    ProducerLander, ProducerScratchPool,
+    AdmissionState, DeviceMemory, EXCLUSIVE_GRANULE_BYTES, ExclusiveCommitHook,
+    ExclusiveReservation, FlatGuestMap, GuestAddressTranslator, GuestPagePerms,
+    HostCpuMemoryAdapter, HostMemory, HostMemoryConfig, HostMemoryError, LandOutcome, LandRequest,
+    NoopProducerLander, PhysicalExclusiveMonitor, ProducerLander, ProducerScratchPool,
 };
 
 const PAGE: u64 = GUEST_PAGE_SIZE;
@@ -1532,5 +1536,700 @@ fn prevalidate_ledger_range_and_flat_guest_map_overflow_atomicity() {
     assert!(
         map.translate_range(high_v, ByteLen::new(4), &mut segs)
             .is_err()
+    );
+}
+
+/// 1.3.1b test 1: `exclusive_64b_granule_invalidation_across_all_writers`
+#[expect(
+    clippy::too_many_lines,
+    reason = "Tests PhysicalExclusiveMonitor unit surface plus all 6 invalidating writer paths."
+)]
+#[test]
+fn exclusive_64b_granule_invalidation_across_all_writers() {
+    assert_eq!(EXCLUSIVE_GRANULE_BYTES, 64);
+    let res = ExclusiveReservation::from_paddr(GuestPAddr::new(0x137));
+    assert_eq!(res.granule(), 4);
+    assert_eq!(res.base_paddr(), GuestPAddr::new(0x100));
+
+    let mon = PhysicalExclusiveMonitor::new(2);
+    assert_eq!(mon.processor_count(), 2);
+    assert!(mon.try_lock_is_free());
+    assert!(format!("{mon:?}").contains("PhysicalExclusiveMonitor"));
+    assert!(!mon.mark_granule(2, GuestPAddr::new(0)));
+    assert_eq!(mon.reservation_of(2), None);
+    assert!(mon.mark_granule(0, GuestPAddr::new(0x80)));
+    assert!(mon.mark_granule(1, GuestPAddr::new(0x88)));
+    assert_eq!(
+        mon.reservation_of(0),
+        Some(ExclusiveReservation::from_paddr(GuestPAddr::new(0x80)))
+    );
+    assert!(mon.check_and_clear_on_commit(0, GuestPAddr::new(0x80), ByteLen::new(8)));
+    assert_eq!(mon.reservation_of(0), None);
+    assert_eq!(mon.reservation_of(1), None);
+    assert!(!mon.check_and_clear_on_commit(0, GuestPAddr::new(0x80), ByteLen::new(8)));
+
+    assert!(mon.mark_granule(0, GuestPAddr::new(0x40)));
+    assert!(mon.mark_granule(1, GuestPAddr::new(0x40)));
+    mon.clear_processor(0);
+    assert_eq!(mon.reservation_of(0), None);
+    assert!(mon.reservation_of(1).is_some());
+    mon.clear_all();
+    assert_eq!(mon.reservation_of(1), None);
+    assert!(mon.mark_granule(0, GuestPAddr::new(0xC0)));
+    assert!(mon.mark_granule(1, GuestPAddr::new(0x100)));
+    mon.on_physical_write(GuestPAddr::new(0xC0), ByteLen::ZERO);
+    assert!(mon.reservation_of(0).is_some());
+    mon.on_physical_write(GuestPAddr::new(0xC0), ByteLen::new(1));
+    assert_eq!(mon.reservation_of(0), None);
+    assert!(mon.reservation_of(1).is_some());
+    let probe_seg = [crate::GuestMappedSegment {
+        paddr: GuestPAddr::new(0x100),
+        len: ByteLen::new(4),
+        perms: GuestPagePerms::READ_WRITE,
+    }];
+    let _: Result<bool, ()> = mon.commit_segments_with_lock(1, &probe_seg, || {
+        assert!(!mon.try_lock_is_free());
+        Ok(false)
+    });
+    assert!(mon.try_lock_is_free());
+
+    let host = HostMemory::new(
+        small_config(4, 6, 32, 4),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let (w0, w1, hle) = (
+        WriterId::CpuCore(0),
+        WriterId::CpuCore(1),
+        WriterId::HleService(0),
+    );
+    host.register_writer(w0).unwrap();
+    host.register_writer(w1).unwrap();
+    host.register_writer(hle).unwrap();
+
+    let v0 = GuestVAddr::new(0xA0_0000);
+    let v_alias = GuestVAddr::new(0xB0_0000);
+    let p0 = GuestPAddr::new(0);
+    host.translator()
+        .map_pages(v0, p0, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    host.translator()
+        .map_pages(v_alias, p0, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+
+    let mut cpu0 = HostCpuMemoryAdapter::new(&host, 0, 1000, 19_200_000).unwrap();
+    let mut cpu1 = HostCpuMemoryAdapter::new(&host, 1, 1000, 19_200_000).unwrap();
+    assert_eq!(cpu1.core_id(), 1);
+    let mut hle_guard = host.open_producer_view(hle).unwrap();
+
+    // Prove try_lock_exclusive_free() observes false while rank 3b lock is held.
+    assert!(host.exclusive_monitor().mark_granule(0, p0));
+    let host_probe_seg = [crate::GuestMappedSegment {
+        paddr: p0,
+        len: ByteLen::new(4),
+        perms: GuestPagePerms::READ_WRITE,
+    }];
+    let _: Result<bool, ()> =
+        host.exclusive_monitor()
+            .commit_segments_with_lock(0, &host_probe_seg, || {
+                assert!(!host.try_lock_exclusive_free());
+                Ok(false)
+            });
+    assert!(host.try_lock_exclusive_free());
+
+    let target = GuestVAddr::new(v0.get().saturating_add(8));
+    let other_granule = GuestVAddr::new(v0.get().saturating_add(64));
+
+    // Write in a different 64 B granule preserves Core 0's reservation.
+    let val = cpu0.read_exclusive_u32(target).unwrap();
+    assert_eq!(val, 0);
+    cpu1.write_u32(other_granule, 0xDEAD_BEEF).unwrap();
+    assert!(host.exclusive_monitor().reservation_of(0).is_some());
+
+    // (a) Normal CPU write within same 64 B granule invalidates Core 0.
+    cpu1.write_u8(GuestVAddr::new(v0.get().saturating_add(63)), 0x11)
+        .unwrap();
+    assert_eq!(host.exclusive_monitor().reservation_of(0), None);
+    assert_eq!(cpu0.write_exclusive_u32(target, 1, 0), Ok(false));
+
+    // (b) HLE service write within same 64 B granule invalidates Core 0.
+    let _ = cpu0.read_exclusive_u32(target).unwrap();
+    hle_guard
+        .write_bytes(
+            GuestVAddr::new(v0.get().saturating_add(32)),
+            hle,
+            &[0x22; 4],
+        )
+        .unwrap();
+    assert_eq!(host.exclusive_monitor().reservation_of(0), None);
+
+    // (c) kernel_zero_range and kernel_zero_physical_range invalidate Core 0.
+    let _ = cpu0.read_exclusive_u32(target).unwrap();
+    hle_guard
+        .kernel_zero_range(
+            GuestVAddr::new(v0.get().saturating_add(16)),
+            ByteLen::new(16),
+            hle,
+            KernelZeroKind::HeapGrowthZero,
+        )
+        .unwrap();
+    assert_eq!(host.exclusive_monitor().reservation_of(0), None);
+
+    let _ = cpu0.read_exclusive_u32(target).unwrap();
+    host.kernel_zero_physical_range(p0, ByteLen::new(PAGE), hle, KernelZeroKind::HeapGrowthZero)
+        .unwrap();
+    assert_eq!(host.exclusive_monitor().reservation_of(0), None);
+
+    // (d) Physical alias write within same 64 B granule invalidates Core 0.
+    let _ = cpu0.read_exclusive_u32(target).unwrap();
+    cpu1.write_u32(GuestVAddr::new(v_alias.get().saturating_add(16)), 0x33)
+        .unwrap();
+    assert_eq!(host.exclusive_monitor().reservation_of(0), None);
+
+    // (e) commit_readback_landing invalidates overlapping granule and preserves non-overlapping.
+    let owner = ProducerOwner::Buffer(make_buffer_handle(60));
+    let _ = cpu0.read_exclusive_u32(target).unwrap();
+    let ticket_other = host
+        .with_ledger_mut(|l| {
+            l.mark_gpu_producer(
+                owner,
+                GuestPAddr::new(64),
+                ByteLen::new(64),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+            let epoch = l.current_content_epoch();
+            build_readback_ticket(
+                l,
+                owner,
+                &[ReadbackRange {
+                    paddr: GuestPAddr::new(64),
+                    len: ByteLen::new(64),
+                    staging_offset: ByteLen::ZERO,
+                }],
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+                epoch,
+            )
+        })
+        .unwrap()
+        .unwrap();
+    host.commit_readback_landing(&ticket_other, GpuFenceSeq::new(1), &[], &[0xAA; 64])
+        .unwrap();
+    assert!(host.exclusive_monitor().reservation_of(0).is_some());
+
+    let ticket_same = host
+        .with_ledger_mut(|l| {
+            l.mark_gpu_producer(
+                owner,
+                p0,
+                ByteLen::new(64),
+                WorkSeq::new(2),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+            let epoch = l.current_content_epoch();
+            build_readback_ticket(
+                l,
+                owner,
+                &[ReadbackRange {
+                    paddr: p0,
+                    len: ByteLen::new(64),
+                    staging_offset: ByteLen::ZERO,
+                }],
+                WorkSeq::new(2),
+                GpuFenceSeq::new(2),
+                epoch,
+            )
+        })
+        .unwrap()
+        .unwrap();
+    host.commit_readback_landing(&ticket_same, GpuFenceSeq::new(2), &[], &[0x00; 64])
+        .unwrap();
+    assert_eq!(host.exclusive_monitor().reservation_of(0), None);
+
+    // (f) STXR from Core 1 invalidates Core 0 in the same granule.
+    let v_c0 = cpu0.read_exclusive_u64(target).unwrap();
+    let v_c1 = cpu1.read_exclusive_u64(target).unwrap();
+    assert_eq!(v_c0, 0);
+    assert_eq!(v_c1, 0);
+    assert_eq!(
+        cpu1.write_exclusive_u64(target, 0xCAFE_BABE_1234_5678, 0),
+        Ok(true)
+    );
+    assert_eq!(host.exclusive_monitor().reservation_of(0), None);
+    assert_eq!(cpu0.write_exclusive_u64(target, 99, 0), Ok(false));
+    assert_eq!(cpu0.read_u64(target), Ok(0xCAFE_BABE_1234_5678));
+}
+
+/// 1.3.1b test 2: `stxr_failure_and_fault_mutate_zero_state`
+#[expect(
+    clippy::too_many_lines,
+    reason = "Tests all u8..u128 read/write/exclusive widths, failed STXR zero-mutation, and faults."
+)]
+#[test]
+fn stxr_failure_and_fault_mutate_zero_state() {
+    let host = HostMemory::new(
+        small_config(4, 4, 32, 4),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let w0 = WriterId::CpuCore(0);
+    host.register_writer(w0).unwrap();
+
+    let writable_addr = GuestVAddr::new(0xC0_0000);
+    let readonly_addr = GuestVAddr::new(0xC0_1000);
+    let writable_phys = GuestPAddr::new(0);
+    let readonly_phys = GuestPAddr::new(PAGE);
+    host.translator()
+        .map_pages(writable_addr, writable_phys, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    host.translator()
+        .map_pages(readonly_addr, readonly_phys, 1, GuestPagePerms::READ_ONLY)
+        .unwrap();
+
+    let mut cpu = HostCpuMemoryAdapter::new(&host, 0, 500, 31_250_000).unwrap();
+    assert_eq!(cpu.core_id(), 0);
+    assert_eq!(cpu.guard().writer(), w0);
+    assert_eq!(cpu.guard_mut().writer(), w0);
+    assert!(format!("{cpu:?}").contains("HostCpuMemoryAdapter"));
+    assert_eq!(cpu.ticks_remaining(), 500);
+    cpu.add_ticks(120);
+    assert_eq!(cpu.ticks_remaining(), 380);
+    cpu.set_ticks_remaining(900);
+    assert_eq!(cpu.ticks_remaining(), 900);
+    assert_eq!(cpu.cntpct_el0(), 0);
+    cpu.set_cntpct_el0(42_000);
+    assert_eq!(cpu.cntpct_el0(), 42_000);
+    assert_eq!(cpu.cntfrq_el0(), 31_250_000);
+    assert_eq!(cpu.icache_invalidations(), 0);
+    cpu.instruction_cache_op(InstructionCacheOp::InvalidateAllToPoU, writable_addr);
+    assert_eq!(cpu.icache_invalidations(), 1);
+    cpu.instruction_cache_op(InstructionCacheOp::InvalidateByVaToPoU, writable_addr);
+    assert_eq!(cpu.icache_invalidations(), 2);
+
+    // Invalid slice lengths/mismatches in write_exclusive_with_scratch fail closed.
+    let mut scratch_segs = Vec::new();
+    assert!(
+        host.write_exclusive_with_scratch(0, w0, writable_addr, &[], &[], &mut scratch_segs)
+            .is_err()
+    );
+    assert!(
+        host.write_exclusive_with_scratch(
+            0,
+            w0,
+            writable_addr,
+            &[0_u8; 17],
+            &[0_u8; 17],
+            &mut scratch_segs
+        )
+        .is_err()
+    );
+    assert!(
+        host.write_exclusive_with_scratch(
+            0,
+            w0,
+            writable_addr,
+            &[0_u8; 4],
+            &[0_u8; 8],
+            &mut scratch_segs
+        )
+        .is_err()
+    );
+
+    // Regular u8..u128 round-trips.
+    cpu.write_u8(writable_addr, 0x12).unwrap();
+    assert_eq!(cpu.read_u8(writable_addr), Ok(0x12));
+    cpu.write_u16(writable_addr, 0x3456).unwrap();
+    assert_eq!(cpu.read_u16(writable_addr), Ok(0x3456));
+    cpu.write_u32(writable_addr, 0x789A_BCDE).unwrap();
+    assert_eq!(cpu.read_u32(writable_addr), Ok(0x789A_BCDE));
+    cpu.write_u64(writable_addr, 0x0123_4567_89AB_CDEF).unwrap();
+    assert_eq!(cpu.read_u64(writable_addr), Ok(0x0123_4567_89AB_CDEF));
+    let wide = 0x0102_0304_0506_0708_1112_1314_1516_1718_u128;
+    cpu.write_u128(writable_addr, wide).unwrap();
+    assert_eq!(cpu.read_u128(writable_addr), Ok(wide));
+
+    // Exclusive u8..u128 success round-trips.
+    assert_eq!(cpu.read_exclusive_u8(writable_addr), Ok(0x18));
+    assert_eq!(cpu.write_exclusive_u8(writable_addr, 0xA5, 0x18), Ok(true));
+    assert_eq!(cpu.read_u8(writable_addr), Ok(0xA5));
+
+    let cur16 = cpu.read_exclusive_u16(writable_addr).unwrap();
+    assert_eq!(
+        cpu.write_exclusive_u16(writable_addr, 0xBEEF, cur16),
+        Ok(true)
+    );
+    assert_eq!(cpu.read_u16(writable_addr), Ok(0xBEEF));
+
+    let cur32 = cpu.read_exclusive_u32(writable_addr).unwrap();
+    assert_eq!(
+        cpu.write_exclusive_u32(writable_addr, 0x1122_3344, cur32),
+        Ok(true)
+    );
+    assert_eq!(cpu.read_u32(writable_addr), Ok(0x1122_3344));
+
+    let cur64 = cpu.read_exclusive_u64(writable_addr).unwrap();
+    assert_eq!(
+        cpu.write_exclusive_u64(writable_addr, 0x5566_7788_99AA_BBCC, cur64),
+        Ok(true)
+    );
+    assert_eq!(cpu.read_u64(writable_addr), Ok(0x5566_7788_99AA_BBCC));
+
+    let cur128 = cpu.read_exclusive_u128(writable_addr).unwrap();
+    let next128 = 0xDEAD_BEEF_CAFE_BABE_1234_5678_9ABC_DEF0_u128;
+    assert_eq!(
+        cpu.write_exclusive_u128(writable_addr, next128, cur128),
+        Ok(true)
+    );
+    assert_eq!(cpu.read_u128(writable_addr), Ok(next128));
+    let _ = drain_entries(&host);
+
+    // Divergent expected -> Ok(false) with 0 RAM, 0 ContentEpoch, 0 WriteLogEntry.
+    let epoch_before = host.with_ledger_mut(|l| l.current_content_epoch()).unwrap();
+    let ram_before = read_phys_vec(host.device_memory(), writable_phys, 16);
+    assert_eq!(
+        cpu.read_exclusive_u64(writable_addr),
+        Ok(0x1234_5678_9ABC_DEF0)
+    );
+    assert_eq!(cpu.write_exclusive_u64(writable_addr, 0, 0xFFFF), Ok(false));
+    assert_eq!(
+        read_phys_vec(host.device_memory(), writable_phys, 16),
+        ram_before
+    );
+    assert_eq!(
+        host.with_ledger_mut(|l| l.current_content_epoch()).unwrap(),
+        epoch_before
+    );
+    assert_eq!(drain_entries(&host).len(), 0);
+    // Failed STXR also cleared local reservation.
+    assert_eq!(
+        cpu.write_exclusive_u64(writable_addr, 0, 0x1234_5678_9ABC_DEF0),
+        Ok(false)
+    );
+
+    // Lost reservation via clear_exclusive -> Ok(false) with 0 mutations.
+    let _ = cpu.read_exclusive_u32(writable_addr).unwrap();
+    cpu.clear_exclusive();
+    assert_eq!(
+        cpu.write_exclusive_u32(writable_addr, 0, 0x9ABC_DEF0),
+        Ok(false)
+    );
+    assert_eq!(
+        read_phys_vec(host.device_memory(), writable_phys, 16),
+        ram_before
+    );
+    assert_eq!(
+        host.with_ledger_mut(|l| l.current_content_epoch()).unwrap(),
+        epoch_before
+    );
+    assert_eq!(drain_entries(&host).len(), 0);
+
+    // Faulting STXR on RO and unmapped -> Err(CpuMemoryFault) with 0 mutations.
+    assert_eq!(
+        cpu.write_exclusive_u32(readonly_addr, 1, 0),
+        Err(CpuMemoryFault {
+            addr: readonly_addr,
+            size: ByteLen::new(4),
+            access: MemoryAccessKind::Write,
+            kind: MemoryFaultKind::PermissionDenied,
+        })
+    );
+    let unmapped = GuestVAddr::new(0xDEAD_0000);
+    assert_eq!(
+        cpu.write_exclusive_u32(unmapped, 1, 0),
+        Err(CpuMemoryFault {
+            addr: unmapped,
+            size: ByteLen::new(4),
+            access: MemoryAccessKind::Write,
+            kind: MemoryFaultKind::Unmapped,
+        })
+    );
+    assert_eq!(
+        cpu.write_exclusive_u32(GuestVAddr::new(u64::MAX), 1, 0),
+        Err(CpuMemoryFault {
+            addr: GuestVAddr::new(u64::MAX),
+            size: ByteLen::new(4),
+            access: MemoryAccessKind::Write,
+            kind: MemoryFaultKind::Unmapped,
+        })
+    );
+    assert_eq!(
+        host.with_ledger_mut(|l| l.current_content_epoch()).unwrap(),
+        epoch_before
+    );
+    assert_eq!(drain_entries(&host).len(), 0);
+}
+
+/// 1.3.1b test 3: `b3_exclusive_land_first_no_deadlock`
+#[expect(
+    clippy::too_many_lines,
+    reason = "Tests LDXR/STXR land-first outside both locks with concurrent clear_exclusive, readback landing, and mid-wait remap."
+)]
+#[test]
+fn b3_exclusive_land_first_no_deadlock() {
+    let v0 = GuestVAddr::new(0xD0_0000);
+    let p0 = GuestPAddr::new(0);
+    let p1 = GuestPAddr::new(PAGE);
+    let owner = ProducerOwner::Buffer(make_buffer_handle(70));
+    let w0 = WriterId::CpuCore(0);
+
+    let gate_free = Arc::new(AtomicBool::new(false));
+    let mon_free = Arc::new(AtomicBool::new(false));
+    let host_slot: HookHostSlot = Arc::new(Mutex::new(None));
+
+    let gate_free_cb = Arc::clone(&gate_free);
+    let mon_free_cb = Arc::clone(&mon_free);
+    let host_slot_cb = Arc::clone(&host_slot);
+    let lander = HookLander::new(move |req| {
+        let host = host_slot_cb.lock().unwrap().clone().unwrap();
+        gate_free_cb.store(host.try_lock_gate_free(), Ordering::SeqCst);
+        mon_free_cb.store(host.try_lock_exclusive_free(), Ordering::SeqCst);
+
+        // Concurrent thread calls clear_exclusive + commit_readback_landing while LDXR waits.
+        let host_bg = Arc::clone(&host);
+        thread::spawn(move || {
+            host_bg.exclusive_monitor().clear_processor(1);
+            let ticket = host_bg
+                .with_ledger_mut(|l| {
+                    let epoch = l.current_content_epoch();
+                    build_readback_ticket(
+                        l,
+                        owner,
+                        &[ReadbackRange {
+                            paddr: GuestPAddr::new(req.page.get().saturating_mul(PAGE)),
+                            len: ByteLen::new(64),
+                            staging_offset: ByteLen::ZERO,
+                        }],
+                        req.work_seq,
+                        req.fence_seq,
+                        epoch,
+                    )
+                })
+                .unwrap()
+                .unwrap();
+            let staging = [0x77_u8; 64];
+            host_bg
+                .commit_readback_landing(&ticket, req.fence_seq, &[], &staging)
+                .unwrap();
+        })
+        .join()
+        .unwrap();
+        Ok(LandOutcome::Landed)
+    });
+
+    let host =
+        Arc::new(HostMemory::new(small_config(4, 4, 16, 4), FlatGuestMap::new(), lander).unwrap());
+    *host_slot.lock().unwrap() = Some(Arc::clone(&host));
+    host.register_writer(w0).unwrap();
+    host.translator()
+        .map_pages(v0, p0, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+
+    // (a) LDXR on GPU-produced page resolves land-first outside both locks without deadlock.
+    host.with_ledger_mut(|l| {
+        l.mark_gpu_producer(
+            owner,
+            p0,
+            ByteLen::new(64),
+            WorkSeq::new(1),
+            GpuFenceSeq::new(1),
+        )
+    })
+    .unwrap()
+    .unwrap();
+    let mut cpu0 = HostCpuMemoryAdapter::new(&host, 0, 1000, 19_200_000).unwrap();
+    let loaded = cpu0.read_exclusive_u64(v0).unwrap();
+    assert_eq!(loaded, 0x7777_7777_7777_7777);
+    assert!(gate_free.load(Ordering::SeqCst));
+    assert!(mon_free.load(Ordering::SeqCst));
+    assert!(host.exclusive_monitor().reservation_of(0).is_some());
+
+    // (b) STXR on GPU-produced page: readback landing during wait invalidates reservation -> Ok(false).
+    host.with_ledger_mut(|l| {
+        l.mark_gpu_producer(
+            owner,
+            p0,
+            ByteLen::new(64),
+            WorkSeq::new(2),
+            GpuFenceSeq::new(2),
+        )
+    })
+    .unwrap()
+    .unwrap();
+    gate_free.store(false, Ordering::SeqCst);
+    mon_free.store(false, Ordering::SeqCst);
+    assert_eq!(cpu0.write_exclusive_u64(v0, 0x9999, loaded), Ok(false));
+    assert!(gate_free.load(Ordering::SeqCst));
+    assert!(mon_free.load(Ordering::SeqCst));
+    assert_eq!(read_phys_vec(host.device_memory(), p0, 8), vec![0x77; 8]);
+
+    // (c) Mid-wait remap to p1 invalidates STXR on re-entry -> Ok(false), 0 bytes written to p1.
+    let loaded2 = cpu0.read_exclusive_u64(v0).unwrap();
+    host.with_ledger_mut(|l| {
+        l.mark_gpu_producer(
+            owner,
+            p0,
+            ByteLen::new(64),
+            WorkSeq::new(3),
+            GpuFenceSeq::new(3),
+        )
+    })
+    .unwrap()
+    .unwrap();
+    {
+        let host_cb = Arc::clone(&host);
+        *host.lander().on_land.lock().unwrap() = Box::new(move |_req| {
+            let _ = host_cb
+                .translator()
+                .map_pages(v0, p1, 1, GuestPagePerms::READ_WRITE);
+            Ok(LandOutcome::Landed)
+        });
+    }
+    assert_eq!(cpu0.write_exclusive_u64(v0, 0x1234, loaded2), Ok(false));
+    assert_eq!(read_phys_vec(host.device_memory(), p1, 8), vec![0_u8; 8]);
+}
+
+/// 1.3.1b test 4: `cpu_adapter_dc_zva_and_read_code`
+#[expect(
+    clippy::too_many_lines,
+    reason = "Tests DC ZVA alignment/RO-fault/reservation-invalidation and read_code Execute checks."
+)]
+#[test]
+fn cpu_adapter_dc_zva_and_read_code() {
+    let host = HostMemory::new(
+        small_config(4, 4, 16, 4),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let (w0, w1) = (WriterId::CpuCore(0), WriterId::CpuCore(1));
+    host.register_writer(w0).unwrap();
+    host.register_writer(w1).unwrap();
+
+    let data_addr = GuestVAddr::new(0xE0_0000);
+    let readonly_addr = GuestVAddr::new(0xE0_1000);
+    let code_addr = GuestVAddr::new(0xE0_2000);
+    let (data_phys, readonly_phys, code_phys) = (
+        GuestPAddr::new(0),
+        GuestPAddr::new(PAGE),
+        GuestPAddr::new(PAGE.saturating_mul(2)),
+    );
+    host.translator()
+        .map_pages(data_addr, data_phys, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    host.translator()
+        .map_pages(readonly_addr, readonly_phys, 1, GuestPagePerms::READ_ONLY)
+        .unwrap();
+    host.translator()
+        .map_pages(code_addr, code_phys, 1, GuestPagePerms::READ_EXECUTE)
+        .unwrap();
+
+    host.device_memory()
+        .write_physical(data_phys, &[0xCC; 128])
+        .unwrap();
+    host.device_memory()
+        .write_physical(readonly_phys, &[0xDD; 64])
+        .unwrap();
+    host.device_memory()
+        .write_physical(code_phys, &0xD503_201F_u32.to_le_bytes())
+        .unwrap();
+
+    let mut cpu0 = HostCpuMemoryAdapter::new(&host, 0, 1000, 19_200_000).unwrap();
+    let mut cpu1 = HostCpuMemoryAdapter::new(&host, 1, 1000, 19_200_000).unwrap();
+
+    // Non-ZVA data cache op is a safe no-op.
+    assert_eq!(
+        cpu0.data_cache_op(DataCacheOp::CleanByVaToPoC, data_addr),
+        Ok(())
+    );
+    assert_eq!(
+        read_phys_vec(host.device_memory(), data_phys, 64),
+        vec![0xCC; 64]
+    );
+
+    // DC ZVA aligns down to 64 B (`addr & !63`), zeroes 64 B, preserves next 64 B, and invalidates reservations.
+    let _ = cpu1.read_exclusive_u32(data_addr).unwrap();
+    assert!(host.exclusive_monitor().reservation_of(1).is_some());
+    let epoch_before = host.with_ledger_mut(|l| l.current_content_epoch()).unwrap();
+    assert_eq!(
+        cpu0.data_cache_op(
+            DataCacheOp::ZeroByVa,
+            GuestVAddr::new(data_addr.get().saturating_add(37))
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        read_phys_vec(host.device_memory(), data_phys, 64),
+        vec![0_u8; 64]
+    );
+    assert_eq!(
+        read_phys_vec(host.device_memory(), GuestPAddr::new(64), 64),
+        vec![0xCC; 64]
+    );
+    assert_eq!(host.exclusive_monitor().reservation_of(1), None);
+    assert!(
+        host.with_ledger_mut(|l| l.current_content_epoch())
+            .unwrap()
+            .get()
+            > epoch_before.get()
+    );
+    assert_eq!(drain_entries(&host).len(), 1);
+
+    // DC ZVA on RO page fails closed without mutating RAM.
+    let epoch_ro = host.with_ledger_mut(|l| l.current_content_epoch()).unwrap();
+    assert_eq!(
+        cpu0.data_cache_op(
+            DataCacheOp::ZeroByVa,
+            GuestVAddr::new(readonly_addr.get().saturating_add(19))
+        ),
+        Err(CpuMemoryFault {
+            addr: readonly_addr,
+            size: ByteLen::new(64),
+            access: MemoryAccessKind::Write,
+            kind: MemoryFaultKind::PermissionDenied,
+        })
+    );
+    assert_eq!(
+        read_phys_vec(host.device_memory(), readonly_phys, 64),
+        vec![0xDD; 64]
+    );
+    assert_eq!(
+        host.with_ledger_mut(|l| l.current_content_epoch()).unwrap(),
+        epoch_ro
+    );
+    assert_eq!(drain_entries(&host).len(), 0);
+
+    // read_code requires Execute permission.
+    assert_eq!(cpu0.read_code(code_addr), Ok(0xD503_201F));
+    assert_eq!(
+        cpu0.read_code(data_addr),
+        Err(CpuMemoryFault {
+            addr: data_addr,
+            size: ByteLen::new(4),
+            access: MemoryAccessKind::Execute,
+            kind: MemoryFaultKind::PermissionDenied,
+        })
+    );
+    assert_eq!(
+        cpu0.read_code(readonly_addr),
+        Err(CpuMemoryFault {
+            addr: readonly_addr,
+            size: ByteLen::new(4),
+            access: MemoryAccessKind::Execute,
+            kind: MemoryFaultKind::PermissionDenied,
+        })
+    );
+    assert_eq!(
+        cpu0.read_code(GuestVAddr::new(0xF0_0000)),
+        Err(CpuMemoryFault {
+            addr: GuestVAddr::new(0xF0_0000),
+            size: ByteLen::new(4),
+            access: MemoryAccessKind::Execute,
+            kind: MemoryFaultKind::Unmapped,
+        })
     );
 }

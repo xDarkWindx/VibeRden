@@ -462,13 +462,32 @@ núcleo" ao mesmo tempo corrompe estado do jogo sem nenhum erro do emulador.
 
 ### 6.1 Interface única `CpuCore`
 Tanto o interpretador puro (`viberden-cpu-interp`) quanto o JIT (`viberden-cpu-dynarmic`) expõem
-exatamente o mesmo contrato (selecionado via enum fechado, sem `dyn` no caminho quente):
+exatamente o mesmo contrato em `viberden-types::cpu` (selecionado via genérico ou enum fechado;
+`CpuCore` não é *dyn-compatible* por construção, impedindo `dyn` no caminho quente):
 - `run(&mut self, env: &mut impl CpuEnv) -> HaltReason`
 - `step(&mut self, env: &mut impl CpuEnv) -> HaltReason`
-- `context(&self) -> CpuContext` / `set_context(&mut self, ctx: &CpuContext)`
-- `set_tpidrro_el0(&mut self, val: u64)`
-- `signal_interrupt(&self)` (atômico, chamável de outra thread)
-- `invalidate_cache_range(&mut self, addr: GuestVAddr, size: u64)` / `clear_cache(&mut self)`
+- `context(&self) -> Result<CpuContext, CpuStateError>` /
+  `set_context(&mut self, ctx: &CpuContext) -> Result<(), CpuStateError>` /
+  `set_tpidrro_el0(&mut self, val: u64) -> Result<(), CpuStateError>` (falíveis em erro de ABI ou
+  `_reserved != 0`, sem fallback para `CpuContext::default()`, preservando o último estado válido)
+- `interrupt_handle(&self) -> CpuInterruptHandle` (`Clone + Send + Sync`, `Arc<CachePadded<AtomicU32>>`
+  + `Option<Arc<dyn InterruptWake>>` no caminho frio; ordenação `SeqCst` sem *lost wakeup* em ARM64
+  conforme §5.3 regra 2 e §15; `PAUSE` limpo só pelo `SessionCoordinator` via `clear_pause()`,
+  `STOP` monotônico) e `take_interrupt(&mut self, mask: InterruptMask) -> Result<InterruptMask, InterruptControlError>`
+  (consumo *consume-before-drain* exclusivo das campainhas de borda `IRQ`/`BREAK_LOOP`)
+- `invalidate_cache_range(&mut self, addr: GuestVAddr, len: ByteLen)` / `clear_cache(&mut self)`
+- `clear_exclusive_state(&mut self)` (limpa reserva LL/SC no context switch, exceção e retomada §9.2)
+
+O ambiente `CpuEnv` (passado como `&mut impl CpuEnv`) é **estritamente não-reentrante**: `SVC` e
+exceções (`BRK`, `Undefined`, `Unsupported`, `MemoryFault`, `InternalFault`) retornam via
+`HaltReason` e nunca reentram no kernel de dentro de um callback JIT. Expõe apenas: `read_code`
+(busca especulativa de tradução nunca antecipa `MemoryFault(Execute)`), `read_u8..u128`,
+`write_u8..u128`, `read_exclusive_u8..u128`, `write_exclusive_u8..u128` (`Result<..., CpuMemoryFault>`,
+reserva por faixa física, esperas GPU `land-first` resolvidas fora da trava do monitor com revalidação
+de reserva + `MappingEpoch`, e `STXR` rejeitado sem mutação), `clear_exclusive`,
+`instruction_barrier`, `data_cache_op(DataCacheOp, GuestVAddr) -> Result<(), CpuMemoryFault>`,
+`instruction_cache_op(InstructionCacheOp, GuestVAddr)`, `add_ticks`, `ticks_remaining`,
+`cntpct_el0`, `cntfrq_el0() -> u32` (§14.1 item 5) e `is_read_only_memory` (padrão conservador `false`).
 
 ### 6.2 Oráculo diferencial (`cpu_backend=verify-base|verify-fast`) e fuzzer (`viberden-cpu-oracle`)
 - **Execução diferencial (`verify-base` / `verify-fast`):** em testes unitários, homebrew e

@@ -1080,3 +1080,100 @@ fn verify_base_program_atomics_and_smc_loop() {
         )]
     );
 }
+
+#[test]
+fn verify_base_fp_and_neon_1_1_1d() {
+    // Cross-front Wave 4 differential test: Scalar FP, FP/SIMD Load/Store (including LD1/ST1),
+    // and NEON vector ops verified lock-step + budget-mode against real DynarmicA64 Base Verify.
+    #[rustfmt::skip]
+    let insns: [u32; 36] = [
+        // Scalar FP:
+        0x1E20_1000, // 0x1000: FMOV   S0, #2.0
+        0x1E22_1001, // 0x1004: FMOV   S1, #4.0
+        0x1E21_2802, // 0x1008: FADD   S2, S0, S1          (6.0)
+        0x1E20_3823, // 0x100C: FSUB   S3, S1, S0          (2.0)
+        0x1E23_0844, // 0x1010: FMUL   S4, S2, S3          (12.0)
+        0x1E21_1885, // 0x1014: FDIV   S5, S4, S1          (3.0)
+        0x1E21_C026, // 0x1018: FSQRT  S6, S1              (2.0)
+        0x1F06_00A7, // 0x101C: FMADD  S7, S5, S6, S0      (8.0)
+        0x1E21_20E0, // 0x1020: FCMP   S7, S1              (GT)
+        0x1E21_CCE8, // 0x1024: FCSEL  S8, S7, S1, GT      (8.0)
+        0x9E62_0029, // 0x1028: SCVTF  D9, X1              (-12.0)
+        0x9E78_0122, // 0x102C: FCVTZS X2, D9              (-12)
+        0x9E66_0123, // 0x1030: FMOV   X3, D9
+        // FP/SIMD Load/Store (S/D/Q + ST1/LD1):
+        0xBD00_0148, // 0x1034: STR    S8, [X10, #0]
+        0xBD40_014A, // 0x1038: LDR    S10, [X10, #0]
+        0xFD00_0549, // 0x103C: STR    D9, [X10, #8]
+        0xFD40_054B, // 0x1040: LDR    D11, [X10, #8]
+        0xAD00_B54C, // 0x1044: STP    Q12, Q13, [X10, #16]
+        0xAD40_BD4E, // 0x1048: LDP    Q14, Q15, [X10, #16]
+        0x4C00_716E, // 0x104C: ST1    {V14.16B}, [X11]
+        0x4C40_7170, // 0x1050: LD1    {V16.16B}, [X11]
+        // NEON:
+        0x4E04_0C91, // 0x1054: DUP    V17.4S, W4
+        0x4E0C_1CB1, // 0x1058: INS    V17.S[1], W5
+        0x0E0C_3E26, // 0x105C: UMOV   W6, V17.S[1]
+        0x4EB1_8612, // 0x1060: ADD    V18.4S, V16.4S, V17.4S
+        0x6EB1_8653, // 0x1064: SUB    V19.4S, V18.4S, V17.4S
+        0x4E31_1E14, // 0x1068: AND    V20.16B, V16.16B, V17.16B
+        0x4EB1_1E15, // 0x106C: ORR    V21.16B, V16.16B, V17.16B
+        0x6E31_1E16, // 0x1070: EOR    V22.16B, V16.16B, V17.16B
+        0x4E20_5AD7, // 0x1074: CNT    V23.16B, V22.16B
+        0x6E11_2218, // 0x1078: EXT    V24.16B, V16.16B, V17.16B, #4
+        0x4E1A_0219, // 0x107C: TBL    V25.16B, {V16.16B}, V26.16B
+        0x4E3D_D79B, // 0x1080: FADD   V27.4S, V28.4S, V29.4S
+        0x6E3D_DF7E, // 0x1084: FMUL   V30.4S, V27.4S, V29.4S
+        0x4E3D_CF9E, // 0x1088: FMLA   V30.4S, V28.4S, V29.4S
+        0xD400_0801, // 0x108C: SVC    #0x40
+    ];
+
+    let mut mem = OracleMemory::new();
+    mem.map_page(BASE_PC, PagePerms::RX);
+    mem.map_page(GuestVAddr::new(0x2000), PagePerms::RW);
+    mem.load_insns(BASE_PC, &insns)
+        .expect("load FP/NEON program");
+
+    let mut ctx = CpuContext {
+        pc: BASE_PC,
+        ..CpuContext::default()
+    };
+    ctx.x[1] = (-12_i64).cast_unsigned();
+    ctx.x[4] = 0x0102_0304;
+    ctx.x[5] = 0x1122_3344;
+    ctx.x[10] = 0x2000;
+    ctx.x[11] = 0x2080;
+    ctx.v[12] = 0x0F0E_0D0C_0B0A_0908_0706_0504_0302_0100;
+    ctx.v[13] = 0xA1A2_A3A4_B1B2_B3B4_C1C2_C3C4_D1D2_D3D4;
+    ctx.v[26] = u128::from_le_bytes([
+        15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 20, // idx 20 -> OOB 0
+    ]);
+    let pack_4f32 = |a: f32, b: f32, c: f32, d: f32| -> u128 {
+        u128::from(a.to_bits())
+            | (u128::from(b.to_bits()) << 32)
+            | (u128::from(c.to_bits()) << 64)
+            | (u128::from(d.to_bits()) << 96)
+    };
+    ctx.v[28] = pack_4f32(1.5, -2.0, 3.25, 0.5);
+    ctx.v[29] = pack_4f32(2.0, 4.0, -2.0, 8.0);
+
+    let (_mon_step, mut h_step) = make_program_harness(mem.clone(), &ctx, 0, 500);
+    let (_mon_budget, mut h_budget) = make_program_harness(mem, &ctx, 0, 500);
+
+    let (step_sum, budget_sum) =
+        verify_step_vs_budget_equivalence(&mut h_step, &mut h_budget, 100, 500, |halt| {
+            matches!(halt, HaltReason::Svc { .. })
+        })
+        .expect("FP/SIMD/NEON lock-step and budget runs must match identically");
+
+    assert_eq!(step_sum.compared_steps, 36);
+    assert_eq!(step_sum.final_halt, HaltReason::Svc { imm: 0x40 });
+    assert_eq!(budget_sum.final_halt, HaltReason::Svc { imm: 0x40 });
+    let final_ctx = h_step.candidate().context().unwrap();
+    assert_eq!(final_ctx.x[2], (-12_i64).cast_unsigned());
+    assert_eq!(final_ctx.x[3], (-12.0_f64).to_bits());
+    assert_eq!(final_ctx.x[6], 0x1122_3344);
+    assert_eq!(final_ctx.v[10], u128::from(8.0_f32.to_bits()));
+    assert_eq!(final_ctx.v[16], ctx.v[12]);
+    assert_eq!(final_ctx.v[19], ctx.v[12]);
+}

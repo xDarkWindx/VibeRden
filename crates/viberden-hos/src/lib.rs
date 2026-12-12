@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod handle_table;
+pub mod loader;
 pub mod memory_types;
 pub mod page_table;
 pub mod published_table;
@@ -14,6 +15,12 @@ pub use handle_table::{
     GuestHandle, HandleTableError, HandleTableStats, INVALID_GUEST_HANDLE, KHandleTable,
     MAX_HANDLE_TABLE_SIZE, PSEUDO_HANDLE_CURRENT_PROCESS, PSEUDO_HANDLE_CURRENT_THREAD,
     ResolvedHandle,
+};
+pub use loader::{
+    AciHeader, AcidHeader, AcidLayout, LoaderError, MOD0_HEADER_SIZE, Mod0Header, NRO_HEADER_SIZE,
+    NSO_HEADER_SIZE, NpdmHeader, NpdmMetadata, NroHeader, NroImage, NroLoadPlan, NroLoadResult,
+    NroLoadSegment, NroSegment, NsoExtent, NsoHeader, NsoImage, NsoSegmentHeader, NsoSegmentKind,
+    SacEntry, decompress_lz4_block, load_nro_into_page_table, plan_nro_load,
 };
 pub use memory_types::{
     AddressSpaceKind, MemoryAttribute, MemoryInfo, MemoryPermission, MemoryState, PageInfo,

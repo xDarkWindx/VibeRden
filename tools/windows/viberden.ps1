@@ -1,0 +1,934 @@
+# SPDX-FileCopyrightText: Copyright 2026 VibeRden Emulator Project
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+<#
+.SYNOPSIS
+    Windows helper for VibeRden: doctor, update, check, controlled build, replay, and Phase 0 GPU gate.
+
+.DESCRIPTION
+    Single entry point for the local Windows workflow. Automatically resolves the repository root
+    relative to this script (no local config file required) and writes all logs, binaries, and
+    temporary traces outside the git repository under $env:LOCALAPPDATA\VibeRden\runs (or -OutDir).
+
+    Actions:
+      menu    (default) interactive menu for daily Windows tasks
+      doctor  inspect git state, rustc/cargo, rustup targets, Vulkan SDK, and detected Vulkan GPUs
+      status  alias for doctor
+      update  git fetch + fast-forward pull from origin/<Branch> (refuses dirty trees)
+      check   run `cargo xtask check` (optional -Gpu, -WindowsOnly, -Mutants)
+      build   run controlled `cargo xtask build-cli` (--release by default, or -DebugBuild) + `build-info`
+      replay  run headless `viberden-cli replay` (synthetic or -Trace) with validation and round-trip
+      gate    full Phase 0 Windows GPU validation (doctor + xtask check + release build + bilinear/nearest
+              replays with validation & round-trip), generating a copy-pasteable report.txt
+      runs    list recent run directories (or open the runs folder with -Open)
+
+.EXAMPLE
+    .\tools\windows\viberden.ps1
+    .\tools\windows\viberden.ps1 doctor
+    .\tools\windows\viberden.ps1 update
+    .\tools\windows\viberden.ps1 check
+    .\tools\windows\viberden.ps1 check -Gpu nvidia
+    .\tools\windows\viberden.ps1 gate
+    .\tools\windows\viberden.ps1 gate -Gpu both
+    .\tools\windows\viberden.ps1 replay -Filter nearest -Frames 3
+    .\tools\windows\viberden.ps1 replay -Trace C:\traces\sample.vrtrace
+    .\tools\windows\viberden.ps1 build -DebugBuild
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Position = 0)]
+    [ValidateSet('menu', 'doctor', 'status', 'update', 'check', 'build', 'replay', 'gate', 'runs')]
+    [string]$Action = 'menu',
+
+    [string]$Gpu = 'default',
+
+    [ValidateSet('bilinear', 'nearest')]
+    [string]$Filter = 'bilinear',
+
+    [int]$Frames = 3,
+    [int]$Width = 64,
+    [int]$Height = 64,
+    [int]$RecordFrom = 2,
+
+    [string]$Trace = '',
+    [string]$Policy = '',
+    [string]$CliExe = '',
+    [string]$Branch = 'dev',
+    [string]$OutDir = '',
+
+    [switch]$DebugBuild,
+    [switch]$NoValidation,
+    [switch]$WindowsOnly,
+    [switch]$Mutants,
+    [switch]$Open
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$script:FramesExplicit = $PSBoundParameters.ContainsKey('Frames')
+$script:RecordFromExplicit = $PSBoundParameters.ContainsKey('RecordFrom')
+
+# ---------------------------------------------------------------------------------------------- paths & helpers
+
+function Resolve-UserPath {
+    param([string]$RawPath)
+    if (-not $RawPath) { return '' }
+    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RawPath)
+}
+
+function Format-ExplorerPath {
+    param([string]$DirPath)
+    $trimmed = $DirPath.TrimEnd('\')
+    if ($trimmed -match '^[A-Za-z]:$') {
+        return ($trimmed + '\')
+    }
+    return $trimmed
+}
+
+function Test-PathInsideDir {
+    param(
+        [string]$CandidatePath,
+        [string]$BaseDir
+    )
+    $cand = [System.IO.Path]::GetFullPath($CandidatePath).TrimEnd('\') + '\'
+    $base = [System.IO.Path]::GetFullPath($BaseDir).TrimEnd('\') + '\'
+    return $cand.StartsWith($base, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-RepoRoot {
+    $toolsDir = Split-Path -Parent $PSScriptRoot
+    $root = Split-Path -Parent $toolsDir
+    if (-not (Test-Path -LiteralPath (Join-Path $root 'Cargo.toml') -PathType Leaf)) {
+        throw "Could not find Cargo.toml at expected repo root: $root"
+    }
+    return ([System.IO.Path]::GetFullPath($root))
+}
+
+function Get-RunsRoot {
+    param([string]$RepoRoot)
+    if ($script:ResolvedOutDir) {
+        if ($RepoRoot -and (Test-PathInsideDir -CandidatePath $script:ResolvedOutDir -BaseDir $RepoRoot)) {
+            throw ("Refusing -OutDir inside the git repository ({0}); pick an external folder." -f $script:ResolvedOutDir)
+        }
+        return $script:ResolvedOutDir
+    }
+    if ($env:LOCALAPPDATA) {
+        return (Join-Path $env:LOCALAPPDATA 'VibeRden\runs')
+    }
+    return (Join-Path ([System.IO.Path]::GetTempPath()) 'VibeRden\runs')
+}
+
+function New-RunDir {
+    param(
+        [string]$Prefix,
+        [string]$RepoRoot
+    )
+    $root = Get-RunsRoot -RepoRoot $RepoRoot
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $dir = Join-Path $root ("{0}-{1}" -f $Prefix, $stamp)
+    $suffix = 1
+    while (Test-Path -LiteralPath $dir) {
+        $dir = Join-Path $root ("{0}-{1}-{2}" -f $Prefix, $stamp, $suffix)
+        $suffix++
+    }
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    return $dir
+}
+
+function Write-Section {
+    param([string]$Title)
+    Write-Host ''
+    Write-Host ("=== {0} ===" -f $Title) -ForegroundColor Cyan
+}
+
+function Write-Ok {
+    param([string]$Message)
+    Write-Host ("[OK]   {0}" -f $Message) -ForegroundColor Green
+}
+
+function Write-Warn {
+    param([string]$Message)
+    Write-Host ("[WARN] {0}" -f $Message) -ForegroundColor Yellow
+}
+
+function Write-Fail {
+    param([string]$Message)
+    Write-Host ("[FAIL] {0}" -f $Message) -ForegroundColor Red
+}
+
+function Write-Utf8NoBom {
+    param(
+        [string]$Path,
+        [AllowEmptyCollection()]
+        [string[]]$Lines = @()
+    )
+    $fullPath = Resolve-UserPath -RawPath $Path
+    $parent = Split-Path -Parent $fullPath
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllLines($fullPath, $Lines, $enc)
+}
+
+function Resolve-GpuTargets {
+    param([string]$GpuSpec)
+    $trimmed = $GpuSpec.Trim()
+    if (-not $trimmed) { $trimmed = 'default' }
+    switch ($trimmed.ToLowerInvariant()) {
+        'default' { return @([PSCustomObject]@{ Label = 'default'; Pattern = $null }) }
+        'nvidia'  { return @([PSCustomObject]@{ Label = 'nvidia';  Pattern = '*nv*' }) }
+        'amd'     { return @([PSCustomObject]@{ Label = 'amd';     Pattern = '*amd*' }) }
+        'intel'   { return @([PSCustomObject]@{ Label = 'intel';   Pattern = '*igvk*,*intel*' }) }
+        'both'    {
+            return @(
+                [PSCustomObject]@{ Label = 'nvidia'; Pattern = '*nv*' },
+                [PSCustomObject]@{ Label = 'amd';    Pattern = '*amd*' }
+            )
+        }
+        default   {
+            $safeLabel = ($trimmed -replace '[^A-Za-z0-9_-]', '_').Trim('_')
+            if (-not $safeLabel) { $safeLabel = 'custom' }
+            return @([PSCustomObject]@{ Label = $safeLabel; Pattern = $trimmed })
+        }
+    }
+}
+
+function Invoke-WithScopedEnv {
+    param(
+        [hashtable]$Overrides,
+        [scriptblock]$Body
+    )
+    $saved = @{}
+    try {
+        foreach ($key in $Overrides.Keys) {
+            $existing = [System.Environment]::GetEnvironmentVariable($key, 'Process')
+            $saved[$key] = $existing
+            $nextVal = $Overrides[$key]
+            if ($null -eq $nextVal) {
+                [System.Environment]::SetEnvironmentVariable($key, $null, 'Process')
+            } else {
+                [System.Environment]::SetEnvironmentVariable($key, [string]$nextVal, 'Process')
+            }
+        }
+        return (& $Body)
+    } finally {
+        foreach ($key in $saved.Keys) {
+            [System.Environment]::SetEnvironmentVariable($key, $saved[$key], 'Process')
+        }
+    }
+}
+
+function Invoke-Captured {
+    param(
+        [string]$Exe,
+        [string[]]$CmdArgs,
+        [string]$WorkingDir,
+        [string]$LogFile = '',
+        [switch]$Quiet
+    )
+    # Fail closed if the target executable does not exist or cannot be resolved (never false-green).
+    $resolvedExe = $null
+    if (Test-Path -LiteralPath $Exe -PathType Leaf) {
+        $resolvedExe = [System.IO.Path]::GetFullPath($Exe)
+    } else {
+        $cmdInfo = Get-Command -Name $Exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $cmdInfo) {
+            throw ("Executable not found: {0}" -f $Exe)
+        }
+        $resolvedExe = $cmdInfo.Source
+    }
+
+    $prevEap = $ErrorActionPreference
+    $hasNativeEap = Test-Path -Path 'variable:PSNativeCommandUseErrorActionPreference'
+    $prevNativeEap = if ($hasNativeEap) { $PSNativeCommandUseErrorActionPreference } else { $null }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $launchErr = $null
+    $code = 1
+    Push-Location -LiteralPath $WorkingDir
+    try {
+        $ErrorActionPreference = 'Continue'
+        if ($hasNativeEap) { $PSNativeCommandUseErrorActionPreference = $false }
+        $global:LASTEXITCODE = 0
+        & $resolvedExe @CmdArgs 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                $fqid = $_.FullyQualifiedErrorId
+                if ($fqid -notin @('NativeCommandError', 'NativeCommandErrorMessage')) {
+                    $launchErr = if ($_.Exception) { $_.Exception.Message } else { "$_" }
+                }
+                $text = if ($_.Exception) { $_.Exception.Message } else { "$_" }
+            } else {
+                $text = "$_"
+            }
+            $lines.Add($text)
+            if (-not $Quiet) {
+                Write-Host $text
+            }
+        }
+        $code = if ($null -ne $launchErr) {
+            1
+        } elseif ($null -eq $LASTEXITCODE) {
+            1
+        } else {
+            [int]$LASTEXITCODE
+        }
+    } finally {
+        if ($hasNativeEap) { $PSNativeCommandUseErrorActionPreference = $prevNativeEap }
+        $ErrorActionPreference = $prevEap
+        Pop-Location
+    }
+    if ($LogFile) {
+        Write-Utf8NoBom -Path $LogFile -Lines @($lines)
+    }
+    return [PSCustomObject]@{
+        ExitCode = $code
+        Lines    = @($lines)
+        Text     = ($lines -join [Environment]::NewLine)
+    }
+}
+
+function Test-CommandExists {
+    param([string]$Name)
+    return ($null -ne (Get-Command -Name $Name -CommandType Application -ErrorAction SilentlyContinue))
+}
+
+function Get-GitState {
+    param([string]$RepoRoot)
+    $branchRes = Invoke-Captured -Exe 'git' -CmdArgs @('rev-parse', '--abbrev-ref', 'HEAD') -WorkingDir $RepoRoot -Quiet
+    $shaRes = Invoke-Captured -Exe 'git' -CmdArgs @('rev-parse', '--short=7', 'HEAD') -WorkingDir $RepoRoot -Quiet
+    $porcelainRes = Invoke-Captured -Exe 'git' -CmdArgs @('status', '--porcelain') -WorkingDir $RepoRoot -Quiet
+    if ($branchRes.ExitCode -ne 0 -or $shaRes.ExitCode -ne 0 -or $porcelainRes.ExitCode -ne 0) {
+        throw ("Failed to query git status in {0}" -f $RepoRoot)
+    }
+    $dirty = ($porcelainRes.Lines.Count -gt 0)
+    return [PSCustomObject]@{
+        Branch = ($branchRes.Text).Trim()
+        Sha    = ($shaRes.Text).Trim()
+        Dirty  = $dirty
+    }
+}
+
+function Get-VulkanSummaryInfo {
+    param([string]$RepoRoot)
+    if (-not (Test-CommandExists 'vulkaninfo')) {
+        return [PSCustomObject]@{
+            Installed     = $false
+            Available     = $false
+            ExitCode      = -1
+            Devices       = @()
+            HasValidation = $false
+        }
+    }
+    $res = Invoke-Captured -Exe 'vulkaninfo' -CmdArgs @('--summary') -WorkingDir $RepoRoot -Quiet
+    $devices = New-Object System.Collections.Generic.List[string]
+    $inGpu = $false
+    $curName = ''
+    $curApi = '?'
+    $curDrv = '?'
+    $hasVal = $false
+    foreach ($line in $res.Lines) {
+        if ($line -match 'VK_LAYER_KHRONOS_validation') {
+            $hasVal = $true
+        }
+        if ($line -match '^\s*GPU\d+:\s*$') {
+            if ($curName) {
+                $devices.Add(("{0} (api={1}, driver={2})" -f $curName, $curApi, $curDrv))
+            }
+            $inGpu = $true
+            $curName = ''
+            $curApi = '?'
+            $curDrv = '?'
+            continue
+        }
+        if ($inGpu -and $line -match '^[A-Za-z]') {
+            if ($curName) {
+                $devices.Add(("{0} (api={1}, driver={2})" -f $curName, $curApi, $curDrv))
+                $curName = ''
+            }
+            $inGpu = $false
+            continue
+        }
+        if (-not $inGpu) {
+            continue
+        }
+        if ($line -match '^\s*deviceName\s*=\s*(.+)$') {
+            $curName = $Matches[1].Trim()
+        } elseif ($line -match '^\s*apiVersion\s*=\s*(.+)$') {
+            $curApi = $Matches[1].Trim()
+        } elseif ($line -match '^\s*driverInfo\s*=\s*(.+)$') {
+            $curDrv = $Matches[1].Trim()
+        } elseif ($curDrv -eq '?' -and $line -match '^\s*driverName\s*=\s*(.+)$') {
+            $curDrv = $Matches[1].Trim()
+        }
+    }
+    if ($curName) {
+        $devices.Add(("{0} (api={1}, driver={2})" -f $curName, $curApi, $curDrv))
+    }
+    return [PSCustomObject]@{
+        Installed     = $true
+        Available     = ($res.ExitCode -eq 0)
+        ExitCode      = $res.ExitCode
+        Devices       = @($devices)
+        HasValidation = $hasVal
+    }
+}
+
+# ---------------------------------------------------------------------------------------------- actions
+
+function Invoke-Doctor {
+    param(
+        [string]$RepoRoot,
+        [switch]$Compact
+    )
+    $git = Get-GitState -RepoRoot $RepoRoot
+    $runsRoot = Get-RunsRoot -RepoRoot $RepoRoot
+    $dirtyTag = if ($git.Dirty) { 'DIRTY' } else { 'clean' }
+
+    if ($Compact) {
+        Write-Host ("Repo:   {0}  (branch={1}, head={2}, {3})" -f $RepoRoot, $git.Branch, $git.Sha, $dirtyTag) -ForegroundColor Cyan
+        Write-Host ("Runs:   {0}" -f $runsRoot)
+        if ($env:VK_LOADER_DRIVERS_SELECT) {
+            Write-Host ("VK ICD: VK_LOADER_DRIVERS_SELECT={0}" -f $env:VK_LOADER_DRIVERS_SELECT) -ForegroundColor Yellow
+        }
+        return $git
+    }
+
+    Write-Section 'VibeRden Windows Doctor'
+    Write-Host ("Repo root : {0}" -f $RepoRoot)
+    Write-Host ("Runs root : {0}" -f $runsRoot)
+    Write-Host ("Git state : branch={0} head={1} tree={2}" -f $git.Branch, $git.Sha, $dirtyTag)
+    if ($git.Dirty) {
+        Write-Warn 'Working tree has local changes (benchmark_clean will be false).'
+    } else {
+        Write-Ok 'Working tree is clean.'
+    }
+
+    foreach ($tool in @('git', 'rustc', 'cargo', 'rustup')) {
+        if (Test-CommandExists $tool) {
+            $ver = Invoke-Captured -Exe $tool -CmdArgs @('--version') -WorkingDir $RepoRoot -Quiet
+            $firstLine = ($ver.Lines | Select-Object -First 1)
+            if ($ver.ExitCode -eq 0) {
+                Write-Ok ("{0}: {1}" -f $tool, $firstLine)
+            } else {
+                Write-Fail ("{0} failed (exit={1}): {2}" -f $tool, $ver.ExitCode, $firstLine)
+            }
+        } else {
+            Write-Fail ("Missing required tool in PATH: {0}" -f $tool)
+        }
+    }
+
+    if (Test-CommandExists 'rustup') {
+        $targetsRes = Invoke-Captured -Exe 'rustup' -CmdArgs @('target', 'list', '--installed') -WorkingDir $RepoRoot -Quiet
+        if ($targetsRes.ExitCode -ne 0) {
+            Write-Warn ("rustup target list failed (exit={0})." -f $targetsRes.ExitCode)
+        } else {
+            $installed = @($targetsRes.Lines | ForEach-Object { $_.Trim() })
+            foreach ($reqTarget in @('x86_64-pc-windows-msvc', 'aarch64-linux-android')) {
+                if ($installed -contains $reqTarget) {
+                    Write-Ok ("rustup target installed: {0}" -f $reqTarget)
+                } else {
+                    Write-Warn ("rustup target missing: {0}  (run: rustup target add {0})" -f $reqTarget)
+                }
+            }
+        }
+    }
+
+    if ($env:VULKAN_SDK) {
+        Write-Ok ("VULKAN_SDK={0}" -f $env:VULKAN_SDK)
+    } else {
+        Write-Warn 'VULKAN_SDK is not set (install LunarG Vulkan SDK if VK_LAYER_KHRONOS_validation is missing).'
+    }
+
+    if (Test-CommandExists 'spirv-val') {
+        $spv = Invoke-Captured -Exe 'spirv-val' -CmdArgs @('--version') -WorkingDir $RepoRoot -Quiet
+        $spvLine = ($spv.Lines | Select-Object -First 1)
+        if ($spv.ExitCode -eq 0) {
+            Write-Ok ("spirv-val: {0}" -f $spvLine)
+        } else {
+            Write-Warn ("spirv-val exited {0}: {1}" -f $spv.ExitCode, $spvLine)
+        }
+    } else {
+        Write-Warn 'spirv-val not found in PATH (will be needed when viberden-shader lands in Phase 1/2).'
+    }
+
+    $vk = Get-VulkanSummaryInfo -RepoRoot $RepoRoot
+    if (-not $vk.Installed) {
+        Write-Warn 'vulkaninfo not found in PATH (optional, ships with LunarG Vulkan SDK).'
+    } elseif (-not $vk.Available) {
+        Write-Fail ("vulkaninfo --summary failed (exit={0}); check Vulkan driver / VK_LOADER_DRIVERS_SELECT." -f $vk.ExitCode)
+    } else {
+        if ($vk.HasValidation) {
+            Write-Ok 'VK_LAYER_KHRONOS_validation detected by vulkaninfo.'
+        } else {
+            Write-Warn 'VK_LAYER_KHRONOS_validation not reported in vulkaninfo --summary.'
+        }
+        if ($vk.Devices.Count -eq 0) {
+            Write-Warn 'vulkaninfo reported 0 Vulkan devices.'
+        } else {
+            Write-Host 'Detected Vulkan GPUs:'
+            foreach ($dev in $vk.Devices) {
+                Write-Host ("  - {0}" -f $dev)
+            }
+        }
+    }
+
+    if ($env:VK_LOADER_DRIVERS_SELECT) {
+        Write-Host ("Active VK_LOADER_DRIVERS_SELECT = {0}" -f $env:VK_LOADER_DRIVERS_SELECT) -ForegroundColor Yellow
+    } else {
+        Write-Host 'Active VK_LOADER_DRIVERS_SELECT = (unset / loader default)'
+    }
+    if ($env:VIBERDEN_POLICY) {
+        Write-Host ("Active VIBERDEN_POLICY          = {0}" -f $env:VIBERDEN_POLICY) -ForegroundColor Yellow
+    }
+    return $git
+}
+
+function Invoke-Update {
+    param([string]$RepoRoot)
+    Write-Section ("Update ({0})" -f $Branch)
+    $git = Get-GitState -RepoRoot $RepoRoot
+    if ($git.Dirty) {
+        throw 'Working tree is dirty. Commit, stash, or discard local changes before update.'
+    }
+    $fetch = Invoke-Captured -Exe 'git' -CmdArgs @('fetch', 'origin', $Branch) -WorkingDir $RepoRoot
+    if ($fetch.ExitCode -ne 0) {
+        throw ("git fetch origin {0} failed with exit code {1}" -f $Branch, $fetch.ExitCode)
+    }
+    if ($git.Branch -ne $Branch) {
+        $co = Invoke-Captured -Exe 'git' -CmdArgs @('checkout', $Branch) -WorkingDir $RepoRoot
+        if ($co.ExitCode -ne 0) {
+            throw ("git checkout {0} failed with exit code {1}" -f $Branch, $co.ExitCode)
+        }
+    }
+    $pull = Invoke-Captured -Exe 'git' -CmdArgs @('pull', '--ff-only', 'origin', $Branch) -WorkingDir $RepoRoot
+    if ($pull.ExitCode -ne 0) {
+        throw ("git pull --ff-only origin {0} failed with exit code {1}" -f $Branch, $pull.ExitCode)
+    }
+    $after = Get-GitState -RepoRoot $RepoRoot
+    Write-Ok ("Updated {0} -> {1}" -f $after.Branch, $after.Sha)
+}
+
+function Invoke-CheckSingle {
+    param(
+        [string]$RepoRoot,
+        [pscustomobject]$Target,
+        [string]$RunDir
+    )
+    Write-Section ("cargo xtask check (gpu={0})" -f $Target.Label)
+    $argsList = New-Object System.Collections.Generic.List[string]
+    $argsList.Add('xtask')
+    $argsList.Add('check')
+    if ($WindowsOnly) { $argsList.Add('--windows-only') }
+    if ($Mutants) { $argsList.Add('--mutants') }
+
+    $envMap = @{}
+    if ($null -ne $Target.Pattern) {
+        $envMap['VK_LOADER_DRIVERS_SELECT'] = $Target.Pattern
+        Write-Host ("VK_LOADER_DRIVERS_SELECT={0}" -f $Target.Pattern) -ForegroundColor DarkGray
+    }
+    $logPath = Join-Path $RunDir ("check-{0}.log" -f $Target.Label)
+    $res = Invoke-WithScopedEnv -Overrides $envMap -Body {
+        Invoke-Captured -Exe 'cargo' -CmdArgs @($argsList) -WorkingDir $RepoRoot -LogFile $logPath
+    }
+    if ($res.ExitCode -ne 0) {
+        Write-Fail ("cargo xtask check failed on gpu={0} (exit={1}). Log: {2}" -f $Target.Label, $res.ExitCode, $logPath)
+    } else {
+        Write-Ok ("cargo xtask check GREEN on gpu={0}. Log: {1}" -f $Target.Label, $logPath)
+    }
+    return [PSCustomObject]@{
+        Gpu      = $Target.Label
+        Pattern  = $Target.Pattern
+        ExitCode = $res.ExitCode
+        LogFile  = $logPath
+        Lines    = $res.Lines
+    }
+}
+
+function Invoke-BuildCli {
+    param(
+        [string]$RepoRoot,
+        [string]$RunDir,
+        [switch]$UseDebug
+    )
+    $profileLabel = if ($UseDebug) { 'debug' } else { 'release' }
+    Write-Section ("Controlled build: viberden-cli ({0})" -f $profileLabel)
+    $binDir = Join-Path $RunDir ("bin-{0}" -f $profileLabel)
+    $argsList = New-Object System.Collections.Generic.List[string]
+    $argsList.Add('xtask')
+    $argsList.Add('build-cli')
+    if (-not $UseDebug) {
+        $argsList.Add('--release')
+    }
+    $argsList.Add('--out-dir')
+    $argsList.Add($binDir)
+
+    $buildLog = Join-Path $RunDir ("build-{0}.log" -f $profileLabel)
+    $res = Invoke-Captured -Exe 'cargo' -CmdArgs @($argsList) -WorkingDir $RepoRoot -LogFile $buildLog
+    if ($res.ExitCode -ne 0) {
+        throw ("cargo xtask build-cli failed (exit={0}). Log: {1}" -f $res.ExitCode, $buildLog)
+    }
+    $exePath = Join-Path $binDir 'viberden-cli.exe'
+    if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+        throw ("Expected controlled binary not found at: {0}" -f $exePath)
+    }
+    $bi = Invoke-Captured -Exe $exePath -CmdArgs @('build-info') -WorkingDir $RepoRoot
+    if ($bi.ExitCode -ne 0) {
+        throw ("viberden-cli build-info failed (exit={0})" -f $bi.ExitCode)
+    }
+    $buildLine = ($bi.Lines | Select-Object -First 1)
+    if ($buildLine -notmatch 'binary_confirmed=true') {
+        throw ("Controlled build did not confirm binary identity: {0}" -f $buildLine)
+    }
+    Write-Ok ("Built controlled binary: {0}" -f $exePath)
+    return [PSCustomObject]@{
+        ExePath   = $exePath
+        BuildLine = $buildLine
+        LogFile   = $buildLog
+    }
+}
+
+function Resolve-CliExeForReplay {
+    param(
+        [string]$RepoRoot,
+        [string]$RunDir
+    )
+    if ($script:ResolvedCliExe) {
+        if (-not (Test-Path -LiteralPath $script:ResolvedCliExe -PathType Leaf)) {
+            throw ("-CliExe file not found: {0}" -f $script:ResolvedCliExe)
+        }
+        return $script:ResolvedCliExe
+    }
+    return (Invoke-BuildCli -RepoRoot $RepoRoot -RunDir $RunDir -UseDebug:$DebugBuild).ExePath
+}
+
+function Invoke-ReplaySingle {
+    param(
+        [string]$RepoRoot,
+        [string]$ExePath,
+        [pscustomobject]$Target,
+        [string]$FilterMode,
+        [string]$RunDir,
+        [string]$SubLabel
+    )
+    Write-Section ("Replay (gpu={0}, filter={1})" -f $Target.Label, $FilterMode)
+    $subDir = Join-Path $RunDir $SubLabel
+    $outSub = Join-Path $subDir 'out'
+    $argsList = New-Object System.Collections.Generic.List[string]
+    $argsList.Add('replay')
+
+    $effectiveFrames = $Frames
+    $effectiveRecordFrom = $RecordFrom
+    if ($script:ResolvedTrace) {
+        if (-not (Test-Path -LiteralPath $script:ResolvedTrace -PathType Leaf)) {
+            throw ("Trace file not found: {0}" -f $script:ResolvedTrace)
+        }
+        $argsList.Add($script:ResolvedTrace)
+        if ($script:FramesExplicit -and $Frames -gt 0) {
+            if ($script:RecordFromExplicit -and $RecordFrom -gt 0) {
+                throw 'On trace files, -Frames cannot be combined with -RecordFrom (viberden-cli rejects --frames with --record).'
+            }
+            $effectiveRecordFrom = 0
+        } else {
+            # Omit default -Frames when replaying a trace file so --record-from works out of the box.
+            $effectiveFrames = 0
+        }
+    } else {
+        $argsList.Add('--synthetic-clear-quad')
+        $argsList.Add('--width')
+        $argsList.Add([string]$Width)
+        $argsList.Add('--height')
+        $argsList.Add([string]$Height)
+        if ($effectiveFrames -gt 0 -and $effectiveRecordFrom -gt $effectiveFrames) {
+            if ($script:RecordFromExplicit) {
+                throw ("-RecordFrom ({0}) exceeds synthetic -Frames ({1})." -f $effectiveRecordFrom, $effectiveFrames)
+            }
+            # Adjust default record-from automatically when user requested e.g. -Frames 1.
+            $effectiveRecordFrom = 1
+        }
+    }
+    if ($effectiveFrames -gt 0) {
+        $argsList.Add('--frames')
+        $argsList.Add([string]$effectiveFrames)
+    }
+    if (-not $NoValidation) {
+        $argsList.Add('--validation')
+    }
+    if ($effectiveRecordFrom -gt 0) {
+        $recTrace = Join-Path $subDir 'recorded.vrtrace'
+        $argsList.Add('--record')
+        $argsList.Add($recTrace)
+        $argsList.Add('--record-from')
+        $argsList.Add([string]$effectiveRecordFrom)
+    }
+    $argsList.Add('--out')
+    $argsList.Add($outSub)
+
+    $policySpec = ("present_filter={0}" -f $FilterMode)
+    if ($Policy) {
+        $policySpec = ("{0},{1}" -f $policySpec, $Policy)
+    }
+    $envMap = @{ 'VIBERDEN_POLICY' = $policySpec }
+    if ($null -ne $Target.Pattern) {
+        $envMap['VK_LOADER_DRIVERS_SELECT'] = $Target.Pattern
+        Write-Host ("VK_LOADER_DRIVERS_SELECT={0}" -f $Target.Pattern) -ForegroundColor DarkGray
+    }
+    Write-Host ("VIBERDEN_POLICY={0}" -f $policySpec) -ForegroundColor DarkGray
+
+    $logPath = Join-Path $subDir 'replay.log'
+    $res = Invoke-WithScopedEnv -Overrides $envMap -Body {
+        Invoke-Captured -Exe $ExePath -CmdArgs @($argsList) -WorkingDir $RepoRoot -LogFile $logPath
+    }
+    $summaryFile = Join-Path $outSub 'summary.txt'
+    $summaryLines = if (Test-Path -LiteralPath $summaryFile -PathType Leaf) {
+        @(Get-Content -LiteralPath $summaryFile -Encoding UTF8)
+    } else {
+        @($res.Lines)
+    }
+
+    if ($res.ExitCode -ne 0) {
+        Write-Fail ("Replay failed (gpu={0}, filter={1}, exit={2}). Log: {3}" -f $Target.Label, $FilterMode, $res.ExitCode, $logPath)
+    } else {
+        Write-Ok ("Replay passed (gpu={0}, filter={1}). Out: {2}" -f $Target.Label, $FilterMode, $outSub)
+    }
+    return [PSCustomObject]@{
+        Gpu          = $Target.Label
+        Filter       = $FilterMode
+        ExitCode     = $res.ExitCode
+        LogFile      = $logPath
+        OutDir       = $outSub
+        SummaryLines = $summaryLines
+    }
+}
+
+function Invoke-Gate {
+    param(
+        [string]$RepoRoot,
+        [string]$GpuSpec
+    )
+    $targets = @(Resolve-GpuTargets -GpuSpec $GpuSpec)
+    $runDir = New-RunDir -Prefix 'gate' -RepoRoot $RepoRoot
+    $reportPath = Join-Path $runDir 'report.txt'
+    $report = New-Object System.Collections.Generic.List[string]
+
+    $git = Invoke-Doctor -RepoRoot $RepoRoot
+    $rustcRes = Invoke-Captured -Exe 'rustc' -CmdArgs @('--version') -WorkingDir $RepoRoot -Quiet
+    $rustcVer = if ($rustcRes.ExitCode -eq 0) { ($rustcRes.Lines | Select-Object -First 1) } else { '(rustc failed)' }
+    $vkInfo = Get-VulkanSummaryInfo -RepoRoot $RepoRoot
+
+    $report.Add('VibeRden Phase 0 Windows GPU Validation Report')
+    $report.Add(("Timestamp  : {0}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')))
+    $report.Add(("Repo       : {0}" -f $RepoRoot))
+    $report.Add(("Git        : branch={0} sha={1} dirty={2}" -f $git.Branch, $git.Sha, $git.Dirty))
+    $report.Add(("Rustc      : {0}" -f $rustcVer))
+    $report.Add(("PowerShell : {0}" -f $PSVersionTable.PSVersion))
+    $report.Add(("GPU Spec   : {0}" -f $GpuSpec))
+    if ($vkInfo.Devices.Count -gt 0) {
+        $report.Add('Vulkan GPUs:')
+        foreach ($d in $vkInfo.Devices) { $report.Add(("  - {0}" -f $d)) }
+    }
+    $report.Add('')
+
+    $allOk = $true
+    $buildInfo = $null
+    try {
+        $buildInfo = Invoke-BuildCli -RepoRoot $RepoRoot -RunDir $runDir -UseDebug:$DebugBuild
+        $report.Add(("Controlled CLI: {0}" -f $buildInfo.BuildLine))
+        $report.Add('')
+    } catch {
+        $allOk = $false
+        $report.Add(("Controlled CLI: FAIL ({0})" -f $_.Exception.Message))
+        $report.Add('')
+        Write-Fail $_.Exception.Message
+    }
+
+    foreach ($t in $targets) {
+        $patLabel = if ($null -eq $t.Pattern) { '<default>' } else { $t.Pattern }
+        $report.Add(("----- GPU: {0} (VK_LOADER_DRIVERS_SELECT={1}) -----" -f $t.Label, $patLabel))
+        $chk = Invoke-CheckSingle -RepoRoot $RepoRoot -Target $t -RunDir $runDir
+        $chkVerdict = if ($chk.ExitCode -eq 0) { 'PASS' } else { 'FAIL' }
+        if ($chk.ExitCode -ne 0) { $allOk = $false }
+        $report.Add(("xtask check: {0} (exit={1}, log={2})" -f $chkVerdict, $chk.ExitCode, $chk.LogFile))
+        foreach ($l in $chk.Lines) {
+            if ($l -match '^(      tests ok:|      cross-check ok:|      replay ok:|mutants ok:|GREEN:|GREEN \(windows-only\)|xtask check FAILED:)') {
+                $report.Add(("  {0}" -f $l.Trim()))
+            }
+        }
+
+        if ($null -ne $buildInfo) {
+            foreach ($fm in @('bilinear', 'nearest')) {
+                $sub = ("replay-{0}-{1}" -f $t.Label, $fm)
+                $rep = Invoke-ReplaySingle -RepoRoot $RepoRoot -ExePath $buildInfo.ExePath -Target $t -FilterMode $fm -RunDir $runDir -SubLabel $sub
+                $repVerdict = if ($rep.ExitCode -eq 0) { 'PASS' } else { 'FAIL' }
+                if ($rep.ExitCode -ne 0) { $allOk = $false }
+                $report.Add(("replay ({0}): {1} (exit={2})" -f $fm, $repVerdict, $rep.ExitCode))
+                foreach ($sl in $rep.SummaryLines) {
+                    $report.Add(("  {0}" -f $sl))
+                }
+            }
+        }
+        $report.Add('')
+    }
+
+    $overall = if ($allOk) { 'PASS' } else { 'FAIL' }
+    $report.Add(("OVERALL: {0}" -f $overall))
+    Write-Utf8NoBom -Path $reportPath -Lines @($report)
+
+    Write-Section ("Gate Complete: {0}" -f $overall)
+    Write-Host ("Report saved to: {0}" -f $reportPath) -ForegroundColor Cyan
+    if (-not $allOk) {
+        throw ("Phase 0 Windows GPU gate FAILED. See report: {0}" -f $reportPath)
+    }
+    Write-Ok 'All Windows GPU gate stages PASSED.'
+}
+
+function Invoke-Runs {
+    param(
+        [string]$RepoRoot,
+        [switch]$OpenExplorer
+    )
+    $runsRoot = Get-RunsRoot -RepoRoot $RepoRoot
+    Write-Section 'Saved Runs (Outside Git)'
+    Write-Host ("Directory: {0}" -f $runsRoot)
+    if (-not (Test-Path -LiteralPath $runsRoot -PathType Container)) {
+        Write-Host '  (no runs recorded yet)'
+        return
+    }
+    $dirs = @(Get-ChildItem -LiteralPath $runsRoot -Directory | Sort-Object LastWriteTime -Descending | Select-Object -First 15)
+    if ($dirs.Count -eq 0) {
+        Write-Host '  (empty)'
+    } else {
+        foreach ($d in $dirs) {
+            $hasRep = if (Test-Path -LiteralPath (Join-Path $d.FullName 'report.txt') -PathType Leaf) { ' [report.txt]' } else { '' }
+            Write-Host ("  {0}  {1}{2}" -f $d.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'), $d.Name, $hasRep)
+        }
+    }
+    if ($Open -or $OpenExplorer) {
+        $explorerDir = Format-ExplorerPath -DirPath $runsRoot
+        Start-Process explorer.exe -ArgumentList ('"{0}"' -f $explorerDir)
+    }
+}
+
+function Show-Menu {
+    param([string]$RepoRoot)
+    while ($true) {
+        Write-Host ''
+        [void](Invoke-Doctor -RepoRoot $RepoRoot -Compact)
+        Write-Host ''
+        Write-Host ' 1) gate (Phase 0 validation on default GPU: check + release build + bilinear/nearest)'
+        Write-Host ' 2) gate NVIDIA + AMD (-Gpu both: dual-vendor validation)'
+        Write-Host ' 3) check (cargo xtask check)'
+        Write-Host ' 4) update (git fetch + pull --ff-only origin dev)'
+        Write-Host ' 5) build (controlled Release viberden-cli + build-info)'
+        Write-Host ' 6) replay (synthetic or .vrtrace with filter & validation)'
+        Write-Host ' 7) doctor (toolchain, rustup targets, Vulkan SDK, GPUs)'
+        Write-Host ' 8) list / open saved runs folder                                    0) exit'
+        $rawChoice = Read-Host 'Choice'
+        if ($null -eq $rawChoice) {
+            return
+        }
+        $choice = $rawChoice.Trim()
+        try {
+            switch ($choice) {
+                '1' {
+                    $rawG = Read-Host 'GPU [default / nvidia / amd / intel / both] (Enter = default)'
+                    $g = if ($null -eq $rawG -or -not $rawG.Trim()) { 'default' } else { $rawG.Trim() }
+                    Invoke-Gate -RepoRoot $RepoRoot -GpuSpec $g
+                }
+                '2' { Invoke-Gate -RepoRoot $RepoRoot -GpuSpec 'both' }
+                '3' {
+                    $rawG = Read-Host 'GPU [default / nvidia / amd / both] (Enter = default)'
+                    $g = if ($null -eq $rawG -or -not $rawG.Trim()) { 'default' } else { $rawG.Trim() }
+                    $runDir = New-RunDir -Prefix 'check' -RepoRoot $RepoRoot
+                    $failed = $false
+                    foreach ($t in @(Resolve-GpuTargets -GpuSpec $g)) {
+                        $r = Invoke-CheckSingle -RepoRoot $RepoRoot -Target $t -RunDir $runDir
+                        if ($r.ExitCode -ne 0) { $failed = $true }
+                    }
+                    if ($failed) { throw ("One or more checks failed. Logs: {0}" -f $runDir) }
+                }
+                '4' { Invoke-Update -RepoRoot $RepoRoot }
+                '5' {
+                    $runDir = New-RunDir -Prefix 'build' -RepoRoot $RepoRoot
+                    [void](Invoke-BuildCli -RepoRoot $RepoRoot -RunDir $runDir -UseDebug:$DebugBuild)
+                }
+                '6' {
+                    $rawG = Read-Host 'GPU [default / nvidia / amd / both] (Enter = default)'
+                    $g = if ($null -eq $rawG -or -not $rawG.Trim()) { 'default' } else { $rawG.Trim() }
+                    $rawFm = Read-Host 'Filter [bilinear / nearest] (Enter = bilinear)'
+                    $fm = if ($null -eq $rawFm -or -not $rawFm.Trim()) { 'bilinear' } else { $rawFm.Trim() }
+                    if ($fm -notin @('bilinear', 'nearest')) { throw ("Invalid filter: {0}" -f $fm) }
+                    $runDir = New-RunDir -Prefix 'replay' -RepoRoot $RepoRoot
+                    $exe = Resolve-CliExeForReplay -RepoRoot $RepoRoot -RunDir $runDir
+                    $failed = $false
+                    foreach ($t in @(Resolve-GpuTargets -GpuSpec $g)) {
+                        $r = Invoke-ReplaySingle -RepoRoot $RepoRoot -ExePath $exe -Target $t -FilterMode $fm -RunDir $runDir -SubLabel ("gpu-{0}" -f $t.Label)
+                        if ($r.ExitCode -ne 0) { $failed = $true }
+                    }
+                    if ($failed) { throw ("Replay failed. Logs: {0}" -f $runDir) }
+                }
+                '7' { [void](Invoke-Doctor -RepoRoot $RepoRoot) }
+                '8' {
+                    Invoke-Runs -RepoRoot $RepoRoot
+                    $rawAns = Read-Host 'Open folder in Explorer? [y/N]'
+                    if ($null -ne $rawAns) {
+                        $openAns = $rawAns.Trim().ToLowerInvariant()
+                        if ($openAns -eq 'y' -or $openAns -eq 'yes') {
+                            Invoke-Runs -RepoRoot $RepoRoot -OpenExplorer
+                        }
+                    }
+                }
+                '0' { return }
+                default { Write-Warn 'Unknown choice.' }
+            }
+        } catch {
+            Write-Fail $_.Exception.Message
+            $pause = Read-Host 'Press Enter to continue'
+            if ($null -eq $pause) { return }
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------------------------- main
+
+$script:ResolvedOutDir = Resolve-UserPath -RawPath $OutDir
+$script:ResolvedTrace = Resolve-UserPath -RawPath $Trace
+$script:ResolvedCliExe = Resolve-UserPath -RawPath $CliExe
+
+$repoRoot = Get-RepoRoot
+try {
+    switch ($Action) {
+        'menu'   { Show-Menu -RepoRoot $repoRoot }
+        'doctor' { [void](Invoke-Doctor -RepoRoot $repoRoot) }
+        'status' { [void](Invoke-Doctor -RepoRoot $repoRoot) }
+        'update' { Invoke-Update -RepoRoot $repoRoot }
+        'check'  {
+            $runDir = New-RunDir -Prefix 'check' -RepoRoot $repoRoot
+            $failed = $false
+            foreach ($t in @(Resolve-GpuTargets -GpuSpec $Gpu)) {
+                $r = Invoke-CheckSingle -RepoRoot $repoRoot -Target $t -RunDir $runDir
+                if ($r.ExitCode -ne 0) { $failed = $true }
+            }
+            if ($failed) { throw ("cargo xtask check failed. Logs: {0}" -f $runDir) }
+        }
+        'build'  {
+            $runDir = New-RunDir -Prefix 'build' -RepoRoot $repoRoot
+            [void](Invoke-BuildCli -RepoRoot $repoRoot -RunDir $runDir -UseDebug:$DebugBuild)
+        }
+        'replay' {
+            $runDir = New-RunDir -Prefix 'replay' -RepoRoot $repoRoot
+            $exe = Resolve-CliExeForReplay -RepoRoot $repoRoot -RunDir $runDir
+            $failed = $false
+            foreach ($t in @(Resolve-GpuTargets -GpuSpec $Gpu)) {
+                $r = Invoke-ReplaySingle -RepoRoot $repoRoot -ExePath $exe -Target $t -FilterMode $Filter -RunDir $runDir -SubLabel ("gpu-{0}" -f $t.Label)
+                if ($r.ExitCode -ne 0) { $failed = $true }
+            }
+            if ($failed) { throw ("Replay failed. Logs: {0}" -f $runDir) }
+        }
+        'gate'   { Invoke-Gate -RepoRoot $repoRoot -GpuSpec $Gpu }
+        'runs'   { Invoke-Runs -RepoRoot $repoRoot }
+    }
+} catch {
+    Write-Fail $_.Exception.Message
+    exit 1
+}

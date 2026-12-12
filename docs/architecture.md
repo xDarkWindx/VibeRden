@@ -793,17 +793,39 @@ restabelecer o estado mesmo quando ambos os resultados ainda valem.
 
 #### 7.4.2 Residência e descarte
 
-- **Contabilizar uma vez.** Separar tamanho lógico do guest e custo alocado no host.
-  Registrar o débito na alocação e estorná-lo na liberação física. Views compartilhadas
-  não duplicam o custo. Distinguir staging, imagens escaladas e transcodificadas.
-  Bytes aguardando aposentadoria ainda integram o total. Detectar débito duplicado e
-  subtração inválida, inclusive quando o conjunto de mips residentes mudou (`834736d`).
-- **Escolher sob pressão.** Usar o orçamento disponível do heap quando confiável e um
-  limite configurável registrado quando indisponível. Contar uso por acerto de banco
-  também. Começar pela cópia reconstruível menos recentemente usada entre as elegíveis.
-  Em pressão, recuperar até obter espaço para o pedido e a margem definida pela política.
-  Sem candidato seguro, esperar a condição identificada ou informar falta de memória.
-  Ajustar margem e custo de reconstrução só com evidência de descarte seguido de recriação.
+**Alvo de Fase 2.** Rodar as cenas de referência em placa de 8 GB com a mesma imagem.
+A capacidade nominal serve para escolher a máquina de teste. A decisão de alocar depende
+do espaço disponível no heap que atenderá ao pedido. A pressão pode mudar o que fica
+residente. Preservar os bytes válidos do guest e a qualidade escolhida, inclusive precisão
+e resolução.
+
+- **Contabilizar uma vez.** O Back conhece o conteúdo e decide o que pode sair. O backend
+  Vulkan informa por valor o custo físico e o orçamento por heap (§8.1). Separar tamanho
+  lógico do guest, bytes ocupados por recursos e blocos reservados pelo alocador. Distinguir
+  buffers, staging, imagens escaladas e transcodificadas. Registrar a alocação e a liberação
+  no dono, sem consultar o driver por draw. Cada bloco conta uma vez na reserva, mesmo
+  subdividido entre imagens e buffers. Views e aliases da mesma alocação não multiplicam
+  o débito. Recursos retidos até a fence e estoque livre no pool continuam na reserva.
+  Só devolver memória ao heap reduz a reserva.
+  Detectar débito duplicado e subtração inválida mesmo ao mudar os mips residentes (`834736d`).
+- **Antes de crescer.** Reutilizar espaço compatível se houver. Para crescer, confrontar
+  o custo adicional do bloco, incluindo folga de alocação, com o orçamento e uso estimados
+  do heap, deixando a margem da política. Contar o crescimento ainda ausente da amostra
+  uma única vez. Sem estimativa confiável, aplicar limite configurável à reserva. Registrar
+  a fonte e o limite efetivo em ambos os casos. Espaço livre disperso pode ser insuficiente
+  para uma única alocação.
+- **Conter o pico de carga.** Na conversão de textura (p. ex. ASTC), considerar a coexistência
+  da origem, destino, staging e temporários nos respectivos heaps, inclusive lotes em voo.
+  Limitar trabalho simultâneo por bytes. Se necessário, fatiar onde o resultado for idêntico
+  ou concluir um lote antes de admitir o próximo. Preservar espaço para a devolução de
+  produtores (§7.3) quando ela for necessária para liberar memória.
+- **Sob pressão.** Liberar estoque ocioso e começar pela cópia reconstruível menos
+  recentemente usada entre as elegíveis. Contar uso por acerto de banco também. Reavaliar
+  o pedido após cada recuperação, distinguindo espaço reutilizável de bloco devolvido.
+  Esperar só uma condição que possa liberar espaço (§5.3). Se o pedido mínimo não couber,
+  ou a alocação falhar sem progresso possível, devolver erro explícito com heap, pedido e
+  orçamento. Desfazer reservas provisórias sem publicar recurso incompleto. Ajustar margem
+  e prioridade por custo de reconstrução somente com evidência (§13.1).
 - **Aposentar com segurança.** Remover do índice impede novas consultas. Um produtor
   conserva seus bytes até devolução ou substituição comprovada por faixa (§7.3). O Back
   retém recursos, views e descritores antes de publicar o pacote. Essa retenção acompanha
@@ -1539,6 +1561,12 @@ Casos mínimos no componente real, conforme cada consumidor entrar em uso.
   fence, saldo de memória ao fim da sessão e rejeição da geração antiga.
 - Atlas gravado uma vez com pipeline atrasado e lido vários quadros depois. Conferir a
   primeira utilização e a reutilização após aquecimento, inclusive sob pressão de VRAM.
+- Sob orçamento artificial pequeno, alternar upload de textura e uso de buffer no mesmo
+  heap. Liberar uma fatia e reutilizá-la sem alterar a reserva do bloco. Forçar falta de
+  espaço com um lote em voo, depois com um pedido mínimo que sozinho excede o limite.
+  Conferir progresso após a fence no primeiro caso e erro sem repetição
+  no segundo. Verificar saldo ao cancelar, bytes do produtor e pixels contra o replay
+  com folga. Repetir sem estimativa do driver.
 
 **Medição.** No nível de diagnóstico de §10.2, agregar no dono, sem formatar por draw.
 Por janela, separar validação gráfica por draw e compute por dispatch. Sem operações
@@ -1555,6 +1583,20 @@ suficiente, declarar o trecho desconhecido. Registrar por cena bytes reenviados,
 volta e aposentados, pico residente, misses por motivo, custo por draw, p95/p99 e 1% low.
 Uma queda local de barreiras ou misses só justifica promoção com ganho acima do ruído e
 imagem validada nas duas famílias de GPU.
+
+**Validação em 8 GB (§7.4.2).** Em dois logs de FE no Vibeden `8f45ec8666` (uma execução
+por configuração, 15.282 MiB informados pelo log), o último uso amostrado passou
+de 5.769 a 4.376 MiB com `EDEN_GC_V2` e `EDEN_TC_ASYNC_GC` registrados juntos na segunda
+execução. O censo de imagens caiu 552 MiB. Isso motiva medir a reserva além das imagens.
+Os logs não isolam as causas nem comprovam equivalência visual ou funcionamento em 8 GB.
+
+Na placa física de 8 GB, repetir a mesma carga fria, a cena aquecida e o retorno à cena
+após uma troca de área. Separar pico de carga e patamar por heap. Correlacionar crescimento
+de blocos, temporários em voo, esperas e reconstruções com a cauda do quadro. Comparar
+com a referência de mesma qualidade (§9.1), inclusive na primeira reutilização. Aceitar
+menor pressão como ganho se a redução superar o ruído, com bytes e pixels corretos e sem
+regressão de fluidez além do ruído. Se o pool ou a coleta antecipada só aumentarem o
+retrabalho, manter a solução simples. Limite simulado testa a decisão, sem validar o driver.
 
 ---
 

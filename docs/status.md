@@ -4,7 +4,7 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-11 · branch `dev`
+Atualizado: 2026-12-12 · branch `dev`
 
 ---
 
@@ -67,6 +67,10 @@ Fechando os itens acima → **Switch 2 (NX2) vira alvo de primeira classe**: fam
 
 Orçamento (definido em `PRINCIPLES.md`): por cena de referência (cauda + `1% low` + quadro), com
 âncora fixa e orçamento por item e acumulado.
+
+Incluir uma placa física de **8 GB** na validação de [residência](architecture.md#742-residência-e-descarte)
+da Fase 2. Medir carga, cena e retorno com a mesma qualidade pelo [critério de aceite](architecture.md#131-aceite-de-caches-e-custo-do-quadro).
+A escolha de alocador, pool e estratégia de coleta fica aberta até os traces reais.
 
 | Jogo | Cena de referência | Âncora | Meta inicial |
 | --- | --- | --- | --- |

@@ -172,7 +172,19 @@ impl NroImage {
                 let _ = check_bounds(u64::from(seg.file_offset), u64::from(seg.size), size_u64)?;
             }
         }
-        check_non_overlapping(&segs)?;
+        let data_mem_size = u64::from(data_seg.size)
+            .checked_add(u64::from(bss_size))
+            .ok_or(LoaderError::Overflow)?;
+        let data_virt_offset = if data_seg.size > 0 {
+            u64::from(data_seg.file_offset)
+        } else {
+            size_u64
+        };
+        check_non_overlapping_ranges(&[
+            (u64::from(text.file_offset), u64::from(text.size)),
+            (u64::from(ro.file_offset), u64::from(ro.size)),
+            (data_virt_offset, data_mem_size),
+        ])?;
 
         let mod0 = if mod_offset == 0 {
             None
@@ -351,6 +363,25 @@ where
         }
     }
 
+    // Pre-validate published epoch monotonicity and all (reservation, receipt) pairs before
+    // committing segment 0 so no partial mapping can remain in KPageTable or PublishedPageTable.
+    if published.current_epoch() > page_table.epoch() {
+        let current = published.current_epoch();
+        let proposed = page_table.epoch();
+        abort_all(page_table, reservations);
+        return Err(LoaderError::PageTable(
+            crate::page_table::PageTableError::NonMonotonicEpoch { current, proposed },
+        ));
+    }
+    for (res, receipt) in reservations.iter().zip(receipts.iter()) {
+        if receipt.paddr != res.paddr || receipt.len != res.len || receipt.kind != res.zero_kind {
+            abort_all(page_table, reservations);
+            return Err(LoaderError::PageTable(
+                crate::page_table::PageTableError::PendingZeroMismatch,
+            ));
+        }
+    }
+
     // Step 3: commit all reservations and publish MappingChangeBatches.
     let mut batches = Vec::with_capacity(reservations.len());
     let mut res_iter = reservations.into_iter();
@@ -438,23 +469,17 @@ fn require_page_aligned(value: u64) -> Result<(), LoaderError> {
     Ok(())
 }
 
-fn check_non_overlapping(segs: &[NroSegment; 3]) -> Result<(), LoaderError> {
-    for (i, a) in segs.iter().enumerate() {
-        if a.size == 0 {
+fn check_non_overlapping_ranges(ranges: &[(u64, u64); 3]) -> Result<(), LoaderError> {
+    for (i, &(a_start, a_len)) in ranges.iter().enumerate() {
+        if a_len == 0 {
             continue;
         }
-        let a_start = u64::from(a.file_offset);
-        let a_end = a_start
-            .checked_add(u64::from(a.size))
-            .ok_or(LoaderError::Overflow)?;
-        for b in segs.get(i.saturating_add(1)..).unwrap_or(&[]) {
-            if b.size == 0 {
+        let a_end = a_start.checked_add(a_len).ok_or(LoaderError::Overflow)?;
+        for &(b_start, b_len) in ranges.get(i.saturating_add(1)..).unwrap_or(&[]) {
+            if b_len == 0 {
                 continue;
             }
-            let b_start = u64::from(b.file_offset);
-            let b_end = b_start
-                .checked_add(u64::from(b.size))
-                .ok_or(LoaderError::Overflow)?;
+            let b_end = b_start.checked_add(b_len).ok_or(LoaderError::Overflow)?;
             if a_start < b_end && b_start < a_end {
                 return Err(LoaderError::OverlappingSegments);
             }
@@ -943,5 +968,118 @@ mod tests {
             LoaderError::PageTable(PageTableError::PendingZeroMismatch)
         );
         assert_eq!(pt.stats().pending_zero_count, 0);
+    }
+
+    #[test]
+    fn nro_parser_rejects_data_plus_bss_overlapping_other_segment() {
+        // Place .data at 0x0000..0x1000, .ro at 0x1000..0x2000, .text at 0x2000..0x3000.
+        let mut raw = build_synthetic_nro(false, true, 0x1000, 0);
+        write_u32(&mut raw, 0x20, 0x2000); // .text
+        write_u32(&mut raw, 0x28, 0x1000); // .ro
+        write_u32(&mut raw, 0x30, 0x0000); // .data
+        assert!(NroImage::parse(&raw).is_ok());
+
+        // Adding 0x1000 of .bss makes .data + .bss span [0x0000..0x2000), invading .ro.
+        write_u32(&mut raw, 0x38, 0x1000);
+        assert_eq!(NroImage::parse(&raw), Err(LoaderError::OverlappingSegments));
+    }
+
+    #[test]
+    fn nro_loader_aborts_all_segments_atomically_on_second_segment_receipt_mismatch() {
+        let raw = build_synthetic_nro(false, true, 0x1000, 0x1000);
+        let img = NroImage::parse(&raw).unwrap();
+        let base_va = GuestVAddr::new(HOS_ASLR_START_39);
+
+        // Test paddr mismatch, len mismatch, and zero_kind mismatch on the 2nd segment:
+        // segment 0 must NEVER be partially committed into KPageTable or PublishedPageTable.
+        for mismatch_case in 0u8..3u8 {
+            let (mut pt, mut published) = make_page_table(base_va.get(), 0x10_0000);
+            let mut next_pa = 0x1000u64;
+            let mut seg_idx = 0usize;
+            let err = load_nro_into_page_table(
+                &mut pt,
+                &mut published,
+                &img,
+                &raw,
+                base_va,
+                |len| {
+                    let pa = next_pa;
+                    next_pa = next_pa.saturating_add(len.get());
+                    Some(GuestPAddr::new(pa))
+                },
+                |paddr, len, kind, _, _| {
+                    let cur = seg_idx;
+                    seg_idx = seg_idx.saturating_add(1);
+                    if cur == 1 {
+                        let bad = match mismatch_case {
+                            0 => ZeroedPhysicalReceipt {
+                                paddr: GuestPAddr::new(0xBEEF_0000),
+                                len,
+                                kind,
+                            },
+                            1 => ZeroedPhysicalReceipt {
+                                paddr,
+                                len: ByteLen::new(len.get().saturating_add(0x1000)),
+                                kind,
+                            },
+                            _ => ZeroedPhysicalReceipt {
+                                paddr,
+                                len,
+                                kind: KernelZeroKind::HeapGrowthZero,
+                            },
+                        };
+                        Ok(bad)
+                    } else {
+                        Ok(ZeroedPhysicalReceipt { paddr, len, kind })
+                    }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                err,
+                LoaderError::PageTable(PageTableError::PendingZeroMismatch)
+            );
+            assert_eq!(pt.stats().pending_zero_count, 0);
+            assert_eq!(pt.query_memory(base_va).0.state(), Some(MemoryState::Free));
+            assert!(published.is_empty());
+        }
+    }
+
+    #[test]
+    fn nro_loader_aborts_all_segments_when_published_epoch_is_ahead() {
+        let raw = build_synthetic_nro(false, true, 0x1000, 0x1000);
+        let img = NroImage::parse(&raw).unwrap();
+        let base_va = GuestVAddr::new(HOS_ASLR_START_39);
+        let (mut pt, _) = make_page_table(base_va.get(), 0x10_0000);
+        let ahead_epoch = viberden_types::MappingEpoch::new(10);
+        let mut published = PublishedPageTable::new(ahead_epoch);
+        let mut next_pa = 0x1000u64;
+
+        let err = load_nro_into_page_table(
+            &mut pt,
+            &mut published,
+            &img,
+            &raw,
+            base_va,
+            |len| {
+                let pa = next_pa;
+                next_pa = next_pa.saturating_add(len.get());
+                Some(GuestPAddr::new(pa))
+            },
+            |paddr, len, kind, _, _| Ok(ZeroedPhysicalReceipt { paddr, len, kind }),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            LoaderError::PageTable(PageTableError::NonMonotonicEpoch {
+                current: ahead_epoch,
+                proposed: viberden_types::MappingEpoch::ZERO,
+            })
+        );
+        assert_eq!(pt.stats().pending_zero_count, 0);
+        assert_eq!(pt.query_memory(base_va).0.state(), Some(MemoryState::Free));
+        assert!(published.is_empty());
+        assert_eq!(published.current_epoch(), ahead_epoch);
     }
 }

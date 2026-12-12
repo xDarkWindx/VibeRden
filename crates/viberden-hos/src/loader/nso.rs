@@ -300,7 +300,9 @@ pub fn decompress_lz4_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, 
         };
     }
 
-    let mut out = Vec::with_capacity(expected_len);
+    // Grow incrementally with fallible reservations so an untrusted guest `expected_len`
+    // (e.g. `u32::MAX` / `usize::MAX`) can never trigger panic/OOM upfront.
+    let mut out = Vec::new();
     let mut pos: usize = 0;
 
     while pos < src.len() {
@@ -337,6 +339,8 @@ pub fn decompress_lz4_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, 
         if after_lit > expected_len {
             return Err(LoaderError::Lz4Corrupt);
         }
+        out.try_reserve(literal_len)
+            .map_err(|_| LoaderError::AllocationFailed)?;
         out.extend_from_slice(literals);
         pos = lit_end;
 
@@ -383,6 +387,8 @@ pub fn decompress_lz4_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, 
         if after_match > expected_len {
             return Err(LoaderError::Lz4Corrupt);
         }
+        out.try_reserve(match_len)
+            .map_err(|_| LoaderError::AllocationFailed)?;
 
         // Byte-wise copy handles overlapping RLE matches (e.g. offset == 1) safely.
         for _ in 0..match_len {
@@ -689,6 +695,27 @@ mod tests {
             Err(LoaderError::Lz4OutputSizeMismatch {
                 expected: 4,
                 actual: 2,
+            })
+        );
+
+        // Untrusted huge expected_len must fail closed without panic or OOM.
+        assert_eq!(
+            decompress_lz4_block(&[0x10, b'A'], usize::MAX),
+            Err(LoaderError::Lz4OutputSizeMismatch {
+                expected: usize::MAX,
+                actual: 1,
+            })
+        );
+
+        // Malformed tiny NSO declaring decompressed_size = u32::MAX fails closed without panic/OOM.
+        let huge_nso =
+            build_synthetic_nso(0x01, [(&[0x10, b'A'], u32::MAX), (b"", 0), (b"", 0)], 0);
+        let huge_img = NsoImage::parse(&huge_nso).unwrap();
+        assert_eq!(
+            huge_img.decompress_segment(&huge_nso, NsoSegmentKind::Text),
+            Err(LoaderError::Lz4OutputSizeMismatch {
+                expected: usize::try_from(u32::MAX).unwrap(),
+                actual: 1,
             })
         );
     }

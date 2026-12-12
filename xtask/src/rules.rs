@@ -593,7 +593,7 @@ pub(crate) fn parse_cargo_test_counts(output: &str) -> TestSummary {
 
     for line in output.lines() {
         let trimmed = line.trim();
-        let Some(after_prefix) = trimmed.strip_prefix("test result:") else {
+        let Some(after_prefix) = trimmed.strip_prefix("test result: ") else {
             continue;
         };
         let after_status = if let Some(rest) = after_prefix.trim_start().strip_prefix("ok.") {
@@ -1446,6 +1446,7 @@ layer = "unsafe-island"
     fn parse_cargo_test_counts_sums_suites_and_rejects_zero_or_skipped_tests() {
         let ok_out = "\
 running 4 tests
+test result::tests::result_code_pack_unpack_and_bounds ... ok
 test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

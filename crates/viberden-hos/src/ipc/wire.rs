@@ -2151,6 +2151,15 @@ mod tests {
             super::write_handle_descriptor(&mut hbuf, 2, false, None, &[], &[1; 16]),
             Err(WireError::TooManyHandles)
         );
+        // Exact boundary: 15 copy handles and 15 move handles both succeed.
+        assert_eq!(
+            super::write_handle_descriptor(&mut hbuf, 2, false, None, &[0x11; 15], &[]),
+            Ok(18)
+        );
+        assert_eq!(
+            super::write_handle_descriptor(&mut hbuf, 2, false, None, &[], &[0x22; 15]),
+            Ok(18)
+        );
     }
 
     #[test]
@@ -2210,6 +2219,22 @@ mod tests {
             parse_request(&dbuf, true, None, &mut counters),
             Err(WireError::RawDataOutOfBounds)
         );
+
+        // Domain SendMessage with trailing post-alignment padding (section.len() > total_needed) accepted.
+        let hdr_extra = CommandHeader {
+            command_type: CommandType::Request,
+            num_buf_x: 0,
+            num_buf_a: 0,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words: 12, // 2 pre-pad + 4 dom + 4 SFCI + 2 post-pad -> section.len() = 40 > 32
+            c_descriptor_flags: BufferCFlags::Disabled,
+            enable_handle_descriptor: false,
+        }
+        .encode();
+        write_words(&mut dbuf, 0, &hdr_extra);
+        dbuf[16..32].copy_from_slice(&dom);
+        assert!(parse_request(&dbuf, true, None, &mut counters).is_ok());
     }
 
     #[test]

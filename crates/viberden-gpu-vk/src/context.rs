@@ -622,10 +622,11 @@ mod tests {
         assert_eq!(counter, 0);
 
         // Recording a warning preserves warning_count through finish() without failing.
-        ctx.validation_sink
-            .lock()
-            .unwrap()
-            .record(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING, "test_warn");
+        ctx.validation_sink.lock().unwrap().record(
+            vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+            None,
+            "test_warn",
+        );
         assert_eq!(ctx.validation_report().warning_count, 1);
         assert_eq!(ctx.assert_no_validation_errors(), Ok(()));
 
@@ -638,14 +639,16 @@ mod tests {
     #[test]
     fn assert_no_validation_errors_fails_closed_when_error_recorded() {
         let ctx = VkHeadlessContext::new(&base_config(true)).unwrap();
-        ctx.validation_sink
-            .lock()
-            .unwrap()
-            .record(vk::DebugUtilsMessageSeverityFlagsEXT::WARNING, "warn_first");
-        ctx.validation_sink
-            .lock()
-            .unwrap()
-            .record(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR, "err_second");
+        ctx.validation_sink.lock().unwrap().record(
+            vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+            None,
+            "warn_first",
+        );
+        ctx.validation_sink.lock().unwrap().record(
+            vk::DebugUtilsMessageSeverityFlagsEXT::ERROR,
+            None,
+            "err_second",
+        );
 
         assert_eq!(ctx.validation_report().error_count, 1);
         assert_eq!(
@@ -945,12 +948,15 @@ mod tests {
         }
         src.destroy(&ctx);
         dst.destroy(&ctx);
+        let report = ctx.validation_report();
+        assert!(report.error_count > 0);
         let err = ctx.finish().unwrap_err();
         match err {
             VkBackendError::ValidationError(msg) => {
                 assert!(
-                    msg.contains("SYNC-HAZARD-WRITE-AFTER-WRITE"),
-                    "expected sync hazard message, got: {msg}"
+                    crate::context_probe::is_write_after_write_sync_hazard(&report, &msg),
+                    "expected WAW sync hazard, got ids={:?} msg={msg}",
+                    report.message_id_names
                 );
             }
             other => panic!("expected ValidationError(SYNC-HAZARD), got: {other:?}"),

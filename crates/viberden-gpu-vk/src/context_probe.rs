@@ -38,6 +38,10 @@ pub struct ValidationReport {
     pub error_count: u64,
     pub warning_count: u64,
     pub messages: Vec<String>,
+    /// Structured `VkDebugUtilsMessengerCallbackDataEXT::pMessageIdName` values captured alongside
+    /// errors/warnings (e.g. `SYNC-HAZARD-WRITE-AFTER-WRITE`), independent of prose wording changes
+    /// across Validation Layer versions.
+    pub message_id_names: Vec<String>,
 }
 
 #[derive(Default)]
@@ -46,10 +50,28 @@ pub(crate) struct ValidationSinkInner {
     pub(crate) warning_count: u64,
     pub(crate) first_error: Option<String>,
     pub(crate) messages: Vec<String>,
+    pub(crate) message_id_names: Vec<String>,
+}
+
+pub(crate) fn format_validation_message(id_name: Option<&str>, raw_msg: &str) -> String {
+    match id_name.filter(|s| !s.is_empty()) {
+        Some(id) if !raw_msg.contains(id) => format!("[{id}] {raw_msg}"),
+        _ => raw_msg.to_owned(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn is_write_after_write_sync_hazard(report: &ValidationReport, err_msg: &str) -> bool {
+    let id_hit = report.message_id_names.iter().any(|id| {
+        id.contains("SYNC-HAZARD")
+            && (id.contains("WRITE-AFTER-WRITE") || id.contains("WRITE_AFTER_WRITE"))
+    });
+    let msg_hit = err_msg.contains("WRITE-AFTER-WRITE") || err_msg.contains("WRITE_AFTER_WRITE");
+    id_hit || msg_hit
 }
 
 impl ValidationSinkInner {
-    pub(crate) fn record(&mut self, sev: Sev, raw: &str) {
+    pub(crate) fn record(&mut self, sev: Sev, id_name: Option<&str>, raw: &str) {
         let is_err = sev.contains(Sev::ERROR);
         if is_err {
             self.error_count = self.error_count.saturating_add(1);
@@ -58,12 +80,20 @@ impl ValidationSinkInner {
         } else {
             return;
         }
-        let truncated = truncate_utf8(raw, MAX_VALIDATION_MESSAGE_BYTES);
+        let clean_id = id_name.filter(|s| !s.is_empty());
+        let formatted = format_validation_message(clean_id, raw);
+        let truncated = truncate_utf8(&formatted, MAX_VALIDATION_MESSAGE_BYTES);
         if is_err && self.first_error.is_none() {
             self.first_error = Some(truncated.clone());
         }
         if self.messages.len() < MAX_CAPTURED_VALIDATION_MESSAGES {
             self.messages.push(truncated);
+        }
+        if let Some(id) = clean_id
+            && self.message_id_names.len() < MAX_CAPTURED_VALIDATION_MESSAGES
+        {
+            self.message_id_names
+                .push(truncate_utf8(id, MAX_VALIDATION_MESSAGE_BYTES));
         }
     }
 
@@ -72,6 +102,7 @@ impl ValidationSinkInner {
             error_count: self.error_count,
             warning_count: self.warning_count,
             messages: self.messages.clone(),
+            message_id_names: self.message_id_names.clone(),
         }
     }
 
@@ -117,22 +148,32 @@ pub(crate) unsafe extern "system" fn debug_utils_callback(
     // SAFETY: `p_user` is `Arc::as_ptr(&validation_sink)`; `VkDebugUtilsMessengerEXT` is always
     // destroyed before `validation_sink` drops (both on normal teardown and `StillInFlight` abandon).
     let sink = unsafe { &*p_user.cast::<Mutex<ValidationSinkInner>>() };
-    let msg = if p_cb.is_null() {
-        Cow::Borrowed("<null callback data>")
+    let (id_name, msg) = if p_cb.is_null() {
+        (None, Cow::Borrowed("<null callback data>"))
     } else {
         // SAFETY: `p_cb` is non-null and valid for the duration of this Vulkan callback invocation.
+        let p_id = unsafe { (*p_cb).p_message_id_name };
+        let id = if p_id.is_null() {
+            None
+        } else {
+            // SAFETY: `p_id` is a non-null NUL-terminated C string valid for this callback.
+            let cstr = unsafe { CStr::from_ptr(p_id) };
+            Some(cstr.to_string_lossy())
+        };
+        // SAFETY: `p_cb` is non-null and valid for the duration of this Vulkan callback invocation.
         let p_msg = unsafe { (*p_cb).p_message };
-        if p_msg.is_null() {
+        let body = if p_msg.is_null() {
             Cow::Borrowed("<null validation message>")
         } else {
             // SAFETY: `p_msg` is a non-null NUL-terminated C string valid for this callback.
             let cstr = unsafe { CStr::from_ptr(p_msg) };
             cstr.to_string_lossy()
-        }
+        };
+        (id, body)
     };
     sink.lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .record(sev, &msg);
+        .record(sev, id_name.as_deref(), &msg);
     vk::FALSE
 }
 
@@ -885,6 +926,7 @@ mod tests {
                     error_count: 0,
                     warning_count: 3,
                     messages: vec![s("warn")],
+                    message_id_names: Vec::new(),
                 },
                 None,
             ),
@@ -896,6 +938,7 @@ mod tests {
                     error_count: 1,
                     warning_count: 1,
                     messages: vec![s("warn"), s("first_err")],
+                    message_id_names: Vec::new(),
                 },
                 Some("first_err"),
             ),
@@ -907,6 +950,7 @@ mod tests {
                     error_count: 1,
                     warning_count: 0,
                     messages: vec![s("fallback_msg")],
+                    message_id_names: Vec::new(),
                 },
                 None,
             ),
@@ -918,6 +962,7 @@ mod tests {
                     error_count: 2,
                     warning_count: 0,
                     messages: Vec::new(),
+                    message_id_names: Vec::new(),
                 },
                 None,
             ),
@@ -951,5 +996,109 @@ mod tests {
         assert_eq!(p_rep.error_count, 1);
         assert_eq!(p_rep.messages, vec![s("after poison")]);
         assert_eq!(p_first.as_deref(), Some("after poison"));
+    }
+
+    #[test]
+    fn debug_callback_captures_message_id_name_and_classifies_waw_hazards() {
+        use super::{format_validation_message, is_write_after_write_sync_hazard};
+
+        assert_eq!(format_validation_message(None, "plain"), "plain");
+        assert_eq!(format_validation_message(Some(""), "plain"), "plain");
+        assert_eq!(
+            format_validation_message(Some("SYNC-HAZARD-WRITE-AFTER-WRITE"), "WRITE_AFTER_WRITE"),
+            "[SYNC-HAZARD-WRITE-AFTER-WRITE] WRITE_AFTER_WRITE"
+        );
+        assert_eq!(
+            format_validation_message(
+                Some("SYNC-HAZARD-WRITE-AFTER-WRITE"),
+                "[ SYNC-HAZARD-WRITE-AFTER-WRITE ] msg"
+            ),
+            "[ SYNC-HAZARD-WRITE-AFTER-WRITE ] msg"
+        );
+
+        let sink = Arc::new(Mutex::new(ValidationSinkInner::default()));
+        let info = debug_messenger_info(&sink);
+        let cb_fn = info.pfn_user_callback.unwrap();
+        let cb_with_id = vk::DebugUtilsMessengerCallbackDataEXT::default()
+            .message_id_name(c"SYNC-HAZARD-WRITE-AFTER-WRITE")
+            .message(c"WRITE_AFTER_WRITE hazard detected");
+        // SAFETY: `cb_with_id` and `info.p_user_data` are valid pointers.
+        let rc = unsafe {
+            cb_fn(
+                vk::DebugUtilsMessageSeverityFlagsEXT::ERROR,
+                vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION,
+                &raw const cb_with_id,
+                info.p_user_data,
+            )
+        };
+        assert_eq!(rc, vk::FALSE);
+
+        let cb_empty_id = vk::DebugUtilsMessengerCallbackDataEXT::default()
+            .message_id_name(c"")
+            .message(c"empty id warn");
+        // SAFETY: `cb_empty_id` and `info.p_user_data` are valid pointers.
+        let _ = unsafe {
+            cb_fn(
+                vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+                vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION,
+                &raw const cb_empty_id,
+                info.p_user_data,
+            )
+        };
+
+        let (rep, first_err) = sink.lock().unwrap().snapshot_with_first_error();
+        assert_eq!(
+            rep.message_id_names,
+            vec![s("SYNC-HAZARD-WRITE-AFTER-WRITE")]
+        );
+        assert_eq!(
+            first_err.as_deref(),
+            Some("[SYNC-HAZARD-WRITE-AFTER-WRITE] WRITE_AFTER_WRITE hazard detected")
+        );
+        assert_eq!(rep.messages[1], "empty id warn");
+
+        // Cap enforcement on `message_id_names`.
+        for _ in 0..(MAX_CAPTURED_VALIDATION_MESSAGES + 3) {
+            sink.lock().unwrap().record(
+                vk::DebugUtilsMessageSeverityFlagsEXT::ERROR,
+                Some("VUID-CAP"),
+                "cap",
+            );
+        }
+        assert_eq!(
+            sink.lock().unwrap().snapshot().message_id_names.len(),
+            MAX_CAPTURED_VALIDATION_MESSAGES
+        );
+
+        let mk_rep = |ids: &[&str]| ValidationReport {
+            error_count: 1,
+            warning_count: 0,
+            messages: Vec::new(),
+            message_id_names: ids.iter().map(|&id| s(id)).collect(),
+        };
+        assert!(is_write_after_write_sync_hazard(
+            &mk_rep(&["SYNC-HAZARD-WRITE-AFTER-WRITE"]),
+            "generic"
+        ));
+        assert!(is_write_after_write_sync_hazard(
+            &mk_rep(&["SYNC-HAZARD-WRITE_AFTER_WRITE"]),
+            "generic"
+        ));
+        assert!(is_write_after_write_sync_hazard(
+            &mk_rep(&[]),
+            "WRITE_AFTER_WRITE hazard detected"
+        ));
+        assert!(is_write_after_write_sync_hazard(
+            &mk_rep(&[]),
+            "SYNC-HAZARD-WRITE-AFTER-WRITE"
+        ));
+        assert!(!is_write_after_write_sync_hazard(
+            &mk_rep(&["SYNC-HAZARD-READ-AFTER-WRITE"]),
+            "READ_AFTER_WRITE hazard detected"
+        ));
+        assert!(!is_write_after_write_sync_hazard(
+            &mk_rep(&["VUID-WRITE-AFTER-WRITE"]),
+            "unrelated"
+        ));
     }
 }

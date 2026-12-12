@@ -420,6 +420,13 @@ pub(crate) fn merge_validation_reports(
             .take(MAX_MERGED_MESSAGES)
             .cloned()
             .collect(),
+        message_id_names: a
+            .message_id_names
+            .iter()
+            .chain(&b.message_id_names)
+            .take(MAX_MERGED_MESSAGES)
+            .cloned()
+            .collect(),
     }
 }
 
@@ -803,6 +810,7 @@ mod tests {
                 error_count: 0,
                 warning_count: 1,
                 messages: vec![String::from("warn line1\nline2\rline3")],
+                message_id_names: Vec::new(),
             },
         };
         let rep = format_replay_report(
@@ -894,11 +902,13 @@ mod tests {
             error_count: 1,
             warning_count: 2,
             messages: (0..40).map(|i| format!("a{i}")).collect(),
+            message_id_names: (0..40).map(|i| format!("ID-A-{i}")).collect(),
         };
         let b = ValidationReport {
             error_count: 3,
             warning_count: 4,
             messages: (0..40).map(|i| format!("b{i}")).collect(),
+            message_id_names: (0..40).map(|i| format!("ID-B-{i}")).collect(),
         };
         let merged = merge_validation_reports(&a, &b);
         assert_eq!(merged.error_count, 4);
@@ -906,6 +916,9 @@ mod tests {
         assert_eq!(merged.messages.len(), 64);
         assert_eq!(merged.messages[0], "a0");
         assert_eq!(merged.messages[40], "b0");
+        assert_eq!(merged.message_id_names.len(), 64);
+        assert_eq!(merged.message_id_names[0], "ID-A-0");
+        assert_eq!(merged.message_id_names[40], "ID-B-0");
     }
 
     #[test]
@@ -1227,6 +1240,7 @@ mod tests {
                 error_count: 0,
                 warning_count,
                 messages: Vec::new(),
+                message_id_names: Vec::new(),
             },
         }
     }

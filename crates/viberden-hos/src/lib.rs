@@ -16,6 +16,7 @@ pub mod result;
 pub mod scheduler;
 pub mod services;
 pub mod svc;
+pub mod svc_abi;
 pub mod user_mutex;
 
 pub use handle_table::{
@@ -74,6 +75,9 @@ pub use svc::{
     BreakEvent, InfoType, KernelConfig, KernelState, MAX_BREAK_EVENTS, MAX_DEBUG_LOG_ENTRIES,
     MAX_DEBUG_STRING_BYTES, MAX_WAIT_HANDLES, SvcEffect, SvcId, SvcPayload, SvcRequest,
     SvcResponse,
+};
+pub use svc_abi::{
+    GuestWordMemory, MAX_PORT_NAME_LEN, SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc,
 };
 pub use user_mutex::{
     HANDLE_WAIT_MASK, MAX_CAS_RETRIES, UserWordMemory, WaitProcessWideKeyParams, arbitrate_lock,

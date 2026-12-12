@@ -1,0 +1,1179 @@
+//! Pure, deterministic multi-core Horizon OS kernel scheduler (`KernelScheduler`).
+//!
+//! Enforces 1 active thread per application core (`PlatformFacts::application_cores`),
+//! deterministic priority selection (lower value = higher priority, `ideal_core` preference,
+//! FIFO tie-breaking), `affinity_mask` filtering, timer wakeups, and `WaitSynchronization`.
+
+use std::collections::VecDeque;
+
+use viberden_hw_spec::PlatformFacts;
+use viberden_types::{GuestVAddr, KernelObjectHandle};
+
+use crate::kernel_objects::{
+    IDEAL_CORE_NO_UPDATE, IDEAL_CORE_USE_PROCESS_VALUE, KObject, KThread, KernelObjectStore,
+    ThreadState, valid_core_mask, validate_core_affinity, validate_thread_priority,
+};
+use crate::result::ResultCode;
+
+/// Parameters for creating a new [`KThread`] in [`KernelScheduler::create_thread`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadCreateParams {
+    /// Guest entry point PC.
+    pub entry: GuestVAddr,
+    /// Initial `X0` argument.
+    pub arg: u64,
+    /// Initial guest stack pointer (`SP`).
+    pub stack_top: GuestVAddr,
+    /// Guest thread-local storage (`TPIDRRO_EL0`) address.
+    pub tls_addr: GuestVAddr,
+    /// Horizon priority (`0..=63`, lower = higher priority).
+    pub priority: u8,
+    /// Requested ideal core (`0..core_count` or [`crate::kernel_objects::IDEAL_CORE_DONT_CARE`]).
+    pub ideal_core: i32,
+    /// Optional explicit affinity mask (`0` defaults to all application cores).
+    pub affinity_mask: u64,
+}
+
+/// Immediate outcome of [`KernelScheduler::wait_synchronization`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitSyncOutcome {
+    /// One of the awaited handles was already signaled; carries the lowest matching index.
+    Signaled(u32),
+    /// Calling thread transitioned to [`ThreadState::WaitingSync`] and yielded its core.
+    Blocked,
+}
+
+/// Pure, deterministic HOS kernel scheduler.
+#[derive(Debug, Clone)]
+pub struct KernelScheduler {
+    core_count: u8,
+    running: Vec<Option<KernelObjectHandle>>,
+    ready_queue: VecDeque<KernelObjectHandle>,
+    sync_waiters: Vec<KernelObjectHandle>,
+    timed_waiters: Vec<KernelObjectHandle>,
+    mutex_waiters: Vec<KernelObjectHandle>,
+    condvar_waiters: Vec<KernelObjectHandle>,
+    next_thread_id: u64,
+}
+
+impl KernelScheduler {
+    /// Creates a new deterministic scheduler sized to `platform.application_cores`.
+    #[must_use]
+    pub fn new(platform: PlatformFacts) -> Self {
+        let core_count = platform.application_cores.max(1);
+        Self {
+            core_count,
+            running: vec![None; usize::from(core_count)],
+            ready_queue: VecDeque::new(),
+            sync_waiters: Vec::new(),
+            timed_waiters: Vec::new(),
+            mutex_waiters: Vec::new(),
+            condvar_waiters: Vec::new(),
+            next_thread_id: 1,
+        }
+    }
+
+    /// Returns the number of application CPU cores managed by this scheduler.
+    #[must_use]
+    pub const fn core_count(&self) -> u8 {
+        self.core_count
+    }
+
+    /// Returns the thread currently executing on `core`, if any.
+    #[must_use]
+    pub fn running_thread(&self, core: u8) -> Option<KernelObjectHandle> {
+        self.running.get(usize::from(core)).copied().flatten()
+    }
+
+    /// Creates a new [`KThread`] in [`ThreadState::Created`] and inserts it into `objects`.
+    pub fn create_thread(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        params: ThreadCreateParams,
+    ) -> Result<KernelObjectHandle, ResultCode> {
+        let priority = validate_thread_priority(params.priority)?;
+        let mask = if params.affinity_mask == 0 {
+            valid_core_mask(self.core_count)
+        } else {
+            params.affinity_mask
+        };
+        let (ideal_core, affinity_mask) =
+            validate_core_affinity(params.ideal_core, mask, self.core_count)?;
+
+        let thread_id = self.next_thread_id;
+        self.next_thread_id = self
+            .next_thread_id
+            .checked_add(1)
+            .ok_or(ResultCode::KERNEL_OUT_OF_RESOURCE)?;
+
+        let thread = KThread {
+            thread_id,
+            entry: params.entry,
+            arg: params.arg,
+            stack_top: params.stack_top,
+            tls_addr: params.tls_addr,
+            priority,
+            ideal_core,
+            current_core: None,
+            affinity_mask,
+            state: ThreadState::Created,
+            signaled: false,
+            cancel_sync: false,
+            wait_result: ResultCode::SUCCESS,
+            wait_index: None,
+            wake_tick: None,
+            wait_objects: Vec::new(),
+            waiting_mutex_addr: None,
+            waiting_condvar_addr: None,
+            mutex_owner_handle: 0,
+        };
+        objects
+            .insert(KObject::Thread(thread))
+            .map_err(|_| ResultCode::KERNEL_OUT_OF_RESOURCE)
+    }
+
+    /// Transitions a [`ThreadState::Created`] thread to runnable and reschedules.
+    pub fn start_thread(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        handle: KernelObjectHandle,
+    ) -> Result<(), ResultCode> {
+        let thread = get_thread_mut(objects, handle)?;
+        if thread.state != ThreadState::Created {
+            return Err(ResultCode::KERNEL_INVALID_STATE);
+        }
+        thread.state = ThreadState::Runnable;
+        self.ready_queue.push_back(handle);
+        self.reschedule(objects);
+        Ok(())
+    }
+
+    /// Terminates `handle`, marks it signaled, wakes any `WaitingSync` waiters, and reschedules.
+    pub fn exit_thread(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        handle: KernelObjectHandle,
+    ) -> Result<(), ResultCode> {
+        let thread = get_thread_mut(objects, handle)?;
+        thread.state = ThreadState::Terminated;
+        thread.signaled = true;
+        thread.current_core = None;
+        thread.wake_tick = None;
+        thread.wait_objects.clear();
+        thread.waiting_mutex_addr = None;
+        thread.waiting_condvar_addr = None;
+
+        self.detach_from_all_queues(handle);
+        self.wake_sync_waiters_for(objects, handle);
+        self.reschedule(objects);
+        Ok(())
+    }
+
+    /// Sleeps `handle` for `timeout_ns` nanoseconds (`<= 0` yields to the back of the ready queue).
+    pub fn sleep_thread(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        handle: KernelObjectHandle,
+        timeout_ns: i64,
+        now_tick: u64,
+        platform: PlatformFacts,
+    ) -> Result<(), ResultCode> {
+        let state = get_thread(objects, handle)?.state;
+        if matches!(state, ThreadState::Created | ThreadState::Terminated) {
+            return Err(ResultCode::KERNEL_INVALID_STATE);
+        }
+
+        self.detach_from_running_and_ready(handle);
+        if timeout_ns <= 0 {
+            let thread = get_thread_mut(objects, handle)?;
+            thread.state = ThreadState::Runnable;
+            thread.current_core = None;
+            self.ready_queue.push_back(handle);
+            self.reschedule(objects);
+            return Ok(());
+        }
+
+        let wake_tick = compute_wake_tick(now_tick, timeout_ns, platform)?;
+        let thread = get_thread_mut(objects, handle)?;
+        thread.state = ThreadState::Sleeping;
+        thread.current_core = None;
+        thread.wake_tick = Some(wake_tick);
+        self.timed_waiters.push(handle);
+        self.reschedule(objects);
+        Ok(())
+    }
+
+    /// Advances virtual kernel time to `now_tick`, waking expired sleepers and timed waiters.
+    ///
+    /// Returns the number of threads woken.
+    pub fn advance_tick(&mut self, objects: &mut KernelObjectStore, now_tick: u64) -> usize {
+        let mut remaining = Vec::with_capacity(self.timed_waiters.len());
+        let mut expired = Vec::new();
+        for handle in self.timed_waiters.drain(..) {
+            let is_expired = objects
+                .get(handle)
+                .ok()
+                .and_then(KObject::as_thread)
+                .and_then(|t| t.wake_tick)
+                .is_some_and(|deadline| deadline <= now_tick);
+            if is_expired {
+                expired.push(handle);
+            } else {
+                remaining.push(handle);
+            }
+        }
+        self.timed_waiters = remaining;
+
+        let mut woken = 0usize;
+        for handle in expired {
+            if let Ok(thread) = get_thread_mut(objects, handle) {
+                match thread.state {
+                    ThreadState::Sleeping => {
+                        thread.state = ThreadState::Runnable;
+                        thread.wake_tick = None;
+                        thread.wait_result = ResultCode::SUCCESS;
+                        self.ready_queue.push_back(handle);
+                        woken = woken.saturating_add(1);
+                    }
+                    ThreadState::WaitingSync => {
+                        thread.state = ThreadState::Runnable;
+                        thread.wake_tick = None;
+                        thread.wait_objects.clear();
+                        thread.wait_result = ResultCode::KERNEL_TIMED_OUT;
+                        thread.wait_index = None;
+                        self.sync_waiters.retain(|&h| h != handle);
+                        self.ready_queue.push_back(handle);
+                        woken = woken.saturating_add(1);
+                    }
+                    ThreadState::WaitingCondVar => {
+                        thread.state = ThreadState::Runnable;
+                        thread.wake_tick = None;
+                        thread.waiting_condvar_addr = None;
+                        thread.waiting_mutex_addr = None;
+                        thread.wait_result = ResultCode::KERNEL_TIMED_OUT;
+                        self.condvar_waiters.retain(|&h| h != handle);
+                        self.ready_queue.push_back(handle);
+                        woken = woken.saturating_add(1);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        self.reschedule(objects);
+        woken
+    }
+
+    /// Implements Horizon `svcWaitSynchronization` semantics for `caller` over `handles`.
+    pub fn wait_synchronization(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        caller: KernelObjectHandle,
+        handles: &[KernelObjectHandle],
+        timeout_ns: i64,
+        now_tick: u64,
+        platform: PlatformFacts,
+    ) -> Result<WaitSyncOutcome, ResultCode> {
+        let caller_state = get_thread(objects, caller)?.state;
+        if matches!(caller_state, ThreadState::Created | ThreadState::Terminated) {
+            return Err(ResultCode::KERNEL_INVALID_STATE);
+        }
+
+        // Validate all awaited handles up front before inspecting signal state or mutating caller.
+        let mut first_signaled: Option<u32> = None;
+        for (idx, &h) in handles.iter().enumerate() {
+            let obj = objects
+                .get(h)
+                .map_err(|_| ResultCode::KERNEL_INVALID_HANDLE)?;
+            let signaled = obj.is_signaled().ok_or(ResultCode::KERNEL_INVALID_HANDLE)?;
+            if signaled && first_signaled.is_none() {
+                first_signaled =
+                    Some(u32::try_from(idx).map_err(|_| ResultCode::KERNEL_OUT_OF_RANGE)?);
+            }
+        }
+
+        let caller_mut = get_thread_mut(objects, caller)?;
+        if caller_mut.cancel_sync {
+            caller_mut.cancel_sync = false;
+            return Err(ResultCode::KERNEL_CANCELLED);
+        }
+
+        if let Some(winning_idx) = first_signaled {
+            return Ok(WaitSyncOutcome::Signaled(winning_idx));
+        }
+
+        let wake_tick = match timeout_ns.cmp(&0) {
+            std::cmp::Ordering::Equal => return Err(ResultCode::KERNEL_TIMED_OUT),
+            std::cmp::Ordering::Less => None,
+            std::cmp::Ordering::Greater => Some(compute_wake_tick(now_tick, timeout_ns, platform)?),
+        };
+
+        self.detach_from_running_and_ready(caller);
+        let caller_mut = get_thread_mut(objects, caller)?;
+        caller_mut.state = ThreadState::WaitingSync;
+        caller_mut.current_core = None;
+        caller_mut.wait_objects = handles.to_vec();
+        caller_mut.wake_tick = wake_tick;
+        caller_mut.wait_index = None;
+        caller_mut.wait_result = ResultCode::SUCCESS;
+
+        self.sync_waiters.push(caller);
+        if wake_tick.is_some() {
+            self.timed_waiters.push(caller);
+        }
+        self.reschedule(objects);
+        Ok(WaitSyncOutcome::Blocked)
+    }
+
+    /// Signals a [`crate::kernel_objects::KEvent`] and wakes any threads awaiting it.
+    pub fn signal_event(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        event: KernelObjectHandle,
+    ) -> Result<(), ResultCode> {
+        let ev = objects
+            .get_mut(event)
+            .map_err(|_| ResultCode::KERNEL_INVALID_HANDLE)?
+            .as_event_mut()
+            .ok_or(ResultCode::KERNEL_INVALID_HANDLE)?;
+        ev.signaled = true;
+        self.wake_sync_waiters_for(objects, event);
+        self.reschedule(objects);
+        Ok(())
+    }
+
+    /// Clears a [`crate::kernel_objects::KEvent`]'s signaled state.
+    pub fn clear_event(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        event: KernelObjectHandle,
+    ) -> Result<(), ResultCode> {
+        let ev = objects
+            .get_mut(event)
+            .map_err(|_| ResultCode::KERNEL_INVALID_HANDLE)?
+            .as_event_mut()
+            .ok_or(ResultCode::KERNEL_INVALID_HANDLE)?;
+        ev.signaled = false;
+        Ok(())
+    }
+
+    /// Implements `svcResetSignal` on an event or thread, returning `KERNEL_INVALID_STATE` if not
+    /// currently signaled.
+    pub fn reset_signal(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        handle: KernelObjectHandle,
+    ) -> Result<(), ResultCode> {
+        let obj = objects
+            .get_mut(handle)
+            .map_err(|_| ResultCode::KERNEL_INVALID_HANDLE)?;
+        match obj {
+            KObject::Event(ev) => {
+                if !ev.signaled {
+                    return Err(ResultCode::KERNEL_INVALID_STATE);
+                }
+                ev.signaled = false;
+                Ok(())
+            }
+            KObject::Thread(thread) => {
+                if !thread.signaled {
+                    return Err(ResultCode::KERNEL_INVALID_STATE);
+                }
+                thread.signaled = false;
+                Ok(())
+            }
+            _ => Err(ResultCode::KERNEL_INVALID_HANDLE),
+        }
+    }
+
+    /// Cancels an active `WaitingSync` on `target` or arms `cancel_sync` for its next wait.
+    pub fn cancel_synchronization(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        target: KernelObjectHandle,
+    ) -> Result<(), ResultCode> {
+        let thread = get_thread_mut(objects, target)?;
+        if thread.state == ThreadState::WaitingSync {
+            thread.state = ThreadState::Runnable;
+            thread.wake_tick = None;
+            thread.wait_objects.clear();
+            thread.wait_result = ResultCode::KERNEL_CANCELLED;
+            thread.wait_index = None;
+            self.sync_waiters.retain(|&h| h != target);
+            self.timed_waiters.retain(|&h| h != target);
+            self.ready_queue.push_back(target);
+            self.reschedule(objects);
+        } else {
+            thread.cancel_sync = true;
+        }
+        Ok(())
+    }
+
+    /// Updates `target`'s priority (`0..=63`) and reschedules if needed.
+    pub fn set_thread_priority(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        target: KernelObjectHandle,
+        priority: u8,
+    ) -> Result<(), ResultCode> {
+        let valid = validate_thread_priority(priority)?;
+        let thread = get_thread_mut(objects, target)?;
+        thread.priority = valid;
+        self.reschedule(objects);
+        Ok(())
+    }
+
+    /// Updates `target`'s `(ideal_core, affinity_mask)` and migrates if its current core is
+    /// excluded.
+    pub fn set_thread_core_mask(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        target: KernelObjectHandle,
+        ideal_core: i32,
+        affinity_mask: u64,
+    ) -> Result<(), ResultCode> {
+        let (cur_ideal, cur_core) = {
+            let thread = get_thread(objects, target)?;
+            (thread.ideal_core, thread.current_core)
+        };
+        let resolved_ideal = if ideal_core == IDEAL_CORE_NO_UPDATE {
+            i32::from(cur_ideal)
+        } else if ideal_core == IDEAL_CORE_USE_PROCESS_VALUE {
+            0
+        } else {
+            ideal_core
+        };
+        let (new_ideal, new_mask) =
+            validate_core_affinity(resolved_ideal, affinity_mask, self.core_count)?;
+
+        let thread = get_thread_mut(objects, target)?;
+        thread.ideal_core = new_ideal;
+        thread.affinity_mask = new_mask;
+
+        if let Some(core) = cur_core
+            && (new_mask & (1u64 << core)) == 0
+        {
+            self.detach_from_running_and_ready(target);
+            if let Ok(t) = get_thread_mut(objects, target) {
+                t.state = ThreadState::Runnable;
+                t.current_core = None;
+            }
+            self.ready_queue.push_back(target);
+        }
+        self.reschedule(objects);
+        Ok(())
+    }
+
+    /// Blocks `thread` on a user-space mutex word address after `HANDLE_WAIT_MASK` has been CAS'd.
+    pub(crate) fn block_on_mutex(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        thread: KernelObjectHandle,
+        mutex_addr: GuestVAddr,
+        guest_handle: u32,
+    ) -> Result<(), ResultCode> {
+        self.detach_from_running_and_ready(thread);
+        let t = get_thread_mut(objects, thread)?;
+        t.state = ThreadState::WaitingMutex;
+        t.current_core = None;
+        t.waiting_mutex_addr = Some(mutex_addr);
+        t.waiting_condvar_addr = None;
+        t.mutex_owner_handle = guest_handle;
+        self.mutex_waiters.push(thread);
+        self.reschedule(objects);
+        Ok(())
+    }
+
+    /// Blocks `thread` on a user-space condition variable associated with `mutex_addr`.
+    pub(crate) fn block_on_condvar(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        thread: KernelObjectHandle,
+        condvar_addr: GuestVAddr,
+        mutex_addr: GuestVAddr,
+        guest_handle: u32,
+        wake_tick: Option<u64>,
+    ) -> Result<(), ResultCode> {
+        self.detach_from_running_and_ready(thread);
+        let t = get_thread_mut(objects, thread)?;
+        t.state = ThreadState::WaitingCondVar;
+        t.current_core = None;
+        t.waiting_condvar_addr = Some(condvar_addr);
+        t.waiting_mutex_addr = Some(mutex_addr);
+        t.mutex_owner_handle = guest_handle;
+        t.wake_tick = wake_tick;
+        self.condvar_waiters.push(thread);
+        if wake_tick.is_some() {
+            self.timed_waiters.push(thread);
+        }
+        self.reschedule(objects);
+        Ok(())
+    }
+
+    /// Pops the highest-priority waiter (FIFO tie-break) on `mutex_addr`, returning
+    /// `(winner, has_more_waiters)`.
+    pub(crate) fn pop_mutex_waiter(
+        &mut self,
+        objects: &KernelObjectStore,
+        mutex_addr: GuestVAddr,
+    ) -> Option<(KernelObjectHandle, bool)> {
+        let mut best_pos: Option<usize> = None;
+        let mut best_prio: u8 = u8::MAX;
+        let mut match_count: usize = 0;
+
+        for (pos, &h) in self.mutex_waiters.iter().enumerate() {
+            if let Ok(t) = get_thread(objects, h)
+                && t.waiting_mutex_addr == Some(mutex_addr)
+            {
+                match_count = match_count.saturating_add(1);
+                if t.priority < best_prio {
+                    best_prio = t.priority;
+                    best_pos = Some(pos);
+                }
+            }
+        }
+
+        let pos = best_pos?;
+        let winner = self.mutex_waiters.remove(pos);
+        Some((winner, match_count > 1))
+    }
+
+    /// Takes up to `count` highest-priority waiters on `condvar_addr` (`count <= 0` takes all).
+    pub(crate) fn take_condvar_waiters(
+        &mut self,
+        objects: &KernelObjectStore,
+        condvar_addr: GuestVAddr,
+        count: i32,
+    ) -> Vec<KernelObjectHandle> {
+        let mut matching = Vec::new();
+        let mut remaining = Vec::with_capacity(self.condvar_waiters.len());
+        for handle in self.condvar_waiters.drain(..) {
+            let is_match = get_thread(objects, handle)
+                .is_ok_and(|t| t.waiting_condvar_addr == Some(condvar_addr));
+            if is_match {
+                matching.push(handle);
+            } else {
+                remaining.push(handle);
+            }
+        }
+
+        // Stable sort by priority (lowest number = highest priority), preserving FIFO order.
+        matching.sort_by_key(|&h| get_thread(objects, h).map_or(u8::MAX, |t| t.priority));
+
+        let take_n = if count <= 0 {
+            matching.len()
+        } else {
+            usize::try_from(count)
+                .unwrap_or(matching.len())
+                .min(matching.len())
+        };
+        let rest = matching.split_off(take_n);
+        remaining.extend(rest);
+        self.condvar_waiters = remaining;
+
+        for &h in &matching {
+            self.timed_waiters.retain(|&w| w != h);
+        }
+        matching
+    }
+
+    /// Wakes `thread` to `Runnable` with `result` and reschedules.
+    pub(crate) fn wake_thread(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        thread: KernelObjectHandle,
+        result: ResultCode,
+    ) -> Result<(), ResultCode> {
+        let t = get_thread_mut(objects, thread)?;
+        t.state = ThreadState::Runnable;
+        t.wake_tick = None;
+        t.waiting_mutex_addr = None;
+        t.waiting_condvar_addr = None;
+        t.wait_objects.clear();
+        t.wait_result = result;
+        self.ready_queue.push_back(thread);
+        self.reschedule(objects);
+        Ok(())
+    }
+
+    /// Re-evaluates all cores deterministically: fills idle cores and preempts lower-priority
+    /// running threads when a strictly higher-priority eligible thread is ready.
+    pub fn reschedule(&mut self, objects: &mut KernelObjectStore) {
+        for core in 0..self.core_count {
+            let core_idx = usize::from(core);
+            let current = self.running.get(core_idx).copied().flatten();
+            if current.is_none()
+                && let Some(pos) = self.pick_best_ready_for_core(objects, core)
+                && let Some(next) = self.ready_queue.remove(pos)
+            {
+                if let Some(slot) = self.running.get_mut(core_idx) {
+                    *slot = Some(next);
+                }
+                if let Ok(t) = get_thread_mut(objects, next) {
+                    t.state = ThreadState::Running;
+                    t.current_core = Some(core);
+                }
+            }
+        }
+
+        // Preempt running threads when a strictly higher-priority eligible thread is ready.
+        for core in 0..self.core_count {
+            let core_idx = usize::from(core);
+            let Some(cur_handle) = self.running.get(core_idx).copied().flatten() else {
+                continue;
+            };
+            let cur_prio = get_thread(objects, cur_handle).map_or(u8::MAX, |t| t.priority);
+            let Some(pos) = self.pick_best_ready_for_core(objects, core) else {
+                continue;
+            };
+            let Some(&cand_handle) = self.ready_queue.get(pos) else {
+                continue;
+            };
+            let cand_prio = get_thread(objects, cand_handle).map_or(u8::MAX, |t| t.priority);
+            if cand_prio < cur_prio {
+                let Some(next) = self.ready_queue.remove(pos) else {
+                    continue;
+                };
+                if let Ok(cur_t) = get_thread_mut(objects, cur_handle) {
+                    cur_t.state = ThreadState::Runnable;
+                    cur_t.current_core = None;
+                }
+                self.ready_queue.push_front(cur_handle);
+                if let Some(slot) = self.running.get_mut(core_idx) {
+                    *slot = Some(next);
+                }
+                if let Ok(next_t) = get_thread_mut(objects, next) {
+                    next_t.state = ThreadState::Running;
+                    next_t.current_core = Some(core);
+                }
+            }
+        }
+    }
+
+    fn pick_best_ready_for_core(&self, objects: &KernelObjectStore, core: u8) -> Option<usize> {
+        let core_bit = 1u64 << core;
+        let mut best: Option<(usize, u8, bool)> = None;
+        for (pos, &handle) in self.ready_queue.iter().enumerate() {
+            let Ok(thread) = get_thread(objects, handle) else {
+                continue;
+            };
+            if (thread.affinity_mask & core_bit) == 0 {
+                continue;
+            }
+            let non_ideal = thread.ideal_core != core;
+            let is_better = match best {
+                None => true,
+                Some((_, best_prio, best_non_ideal)) => {
+                    (thread.priority, non_ideal) < (best_prio, best_non_ideal)
+                }
+            };
+            if is_better {
+                best = Some((pos, thread.priority, non_ideal));
+            }
+        }
+        best.map(|(pos, _, _)| pos)
+    }
+
+    fn wake_sync_waiters_for(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        signaled_obj: KernelObjectHandle,
+    ) {
+        let mut remaining = Vec::with_capacity(self.sync_waiters.len());
+        let mut woken = Vec::new();
+        for waiter in self.sync_waiters.drain(..) {
+            let match_idx = get_thread(objects, waiter).ok().and_then(|t| {
+                t.wait_objects
+                    .iter()
+                    .position(|&h| h == signaled_obj)
+                    .and_then(|idx| u32::try_from(idx).ok())
+            });
+            if let Some(idx) = match_idx {
+                woken.push((waiter, idx));
+            } else {
+                remaining.push(waiter);
+            }
+        }
+        self.sync_waiters = remaining;
+
+        for (waiter, idx) in woken {
+            self.timed_waiters.retain(|&h| h != waiter);
+            if let Ok(t) = get_thread_mut(objects, waiter) {
+                t.state = ThreadState::Runnable;
+                t.wake_tick = None;
+                t.wait_objects.clear();
+                t.wait_result = ResultCode::SUCCESS;
+                t.wait_index = Some(idx);
+                self.ready_queue.push_back(waiter);
+            }
+        }
+    }
+
+    fn detach_from_running_and_ready(&mut self, handle: KernelObjectHandle) {
+        for slot in &mut self.running {
+            if *slot == Some(handle) {
+                *slot = None;
+            }
+        }
+        self.ready_queue.retain(|&h| h != handle);
+    }
+
+    fn detach_from_all_queues(&mut self, handle: KernelObjectHandle) {
+        self.detach_from_running_and_ready(handle);
+        self.sync_waiters.retain(|&h| h != handle);
+        self.timed_waiters.retain(|&h| h != handle);
+        self.mutex_waiters.retain(|&h| h != handle);
+        self.condvar_waiters.retain(|&h| h != handle);
+    }
+}
+
+pub(crate) fn compute_wake_tick(
+    now_tick: u64,
+    timeout_ns: i64,
+    platform: PlatformFacts,
+) -> Result<u64, ResultCode> {
+    let ns = u64::try_from(timeout_ns).map_err(|_| ResultCode::KERNEL_OUT_OF_RANGE)?;
+    let ticks = platform
+        .nanos_to_ticks_ceil(ns)
+        .map_err(|_| ResultCode::KERNEL_OUT_OF_RANGE)?;
+    Ok(now_tick.saturating_add(ticks.max(1)))
+}
+
+fn get_thread(
+    objects: &KernelObjectStore,
+    handle: KernelObjectHandle,
+) -> Result<&KThread, ResultCode> {
+    objects
+        .get(handle)
+        .map_err(|_| ResultCode::KERNEL_INVALID_HANDLE)?
+        .as_thread()
+        .ok_or(ResultCode::KERNEL_INVALID_HANDLE)
+}
+
+fn get_thread_mut(
+    objects: &mut KernelObjectStore,
+    handle: KernelObjectHandle,
+) -> Result<&mut KThread, ResultCode> {
+    objects
+        .get_mut(handle)
+        .map_err(|_| ResultCode::KERNEL_INVALID_HANDLE)?
+        .as_thread_mut()
+        .ok_or(ResultCode::KERNEL_INVALID_HANDLE)
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_hw_spec::PlatformFacts;
+    use viberden_types::{GuestVAddr, SlotMap};
+
+    use super::{KernelScheduler, ThreadCreateParams, WaitSyncOutcome};
+    use crate::kernel_objects::{
+        DEFAULT_MAX_KERNEL_OBJECTS, IDEAL_CORE_NO_UPDATE, KEvent, KObject, KernelObjectStore,
+        ThreadState,
+    };
+    use crate::result::ResultCode;
+
+    fn make_params(priority: u8, ideal_core: i32, affinity_mask: u64) -> ThreadCreateParams {
+        ThreadCreateParams {
+            entry: GuestVAddr::new(0x800_0000),
+            arg: 0,
+            stack_top: GuestVAddr::new(0x1000_0000),
+            tls_addr: GuestVAddr::new(0x2000_0000),
+            priority,
+            ideal_core,
+            affinity_mask,
+        }
+    }
+
+    #[test]
+    fn scheduler_priority_preemption_fifo_and_multicore_affinity() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH2);
+        assert_eq!(sched.core_count(), 6);
+
+        // Pin two equal-priority threads to core 0 to verify FIFO ordering and yield.
+        let t1 = sched
+            .create_thread(&mut objects, make_params(44, 0, 0b0001))
+            .unwrap();
+        let t2 = sched
+            .create_thread(&mut objects, make_params(44, 0, 0b0001))
+            .unwrap();
+        sched.start_thread(&mut objects, t1).unwrap();
+        sched.start_thread(&mut objects, t2).unwrap();
+        assert_eq!(sched.running_thread(0), Some(t1));
+        assert_eq!(
+            objects.get(t2).unwrap().as_thread().unwrap().state,
+            ThreadState::Runnable
+        );
+
+        // Starting a higher-priority thread (priority 20 < 44) pinned to core 0 preempts t1.
+        let t_high = sched
+            .create_thread(&mut objects, make_params(20, 0, 0b0001))
+            .unwrap();
+        sched.start_thread(&mut objects, t_high).unwrap();
+        assert_eq!(sched.running_thread(0), Some(t_high));
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().state,
+            ThreadState::Runnable
+        );
+
+        // Exiting t_high resumes t1 (preempted back to front) before t2.
+        sched.exit_thread(&mut objects, t_high).unwrap();
+        assert_eq!(sched.running_thread(0), Some(t1));
+        assert!(objects.get(t_high).unwrap().as_thread().unwrap().signaled);
+
+        // sleep_thread(0) yields t1 to the back of the ready queue, scheduling t2.
+        sched
+            .sleep_thread(&mut objects, t1, 0, 0, PlatformFacts::SWITCH2)
+            .unwrap();
+        assert_eq!(sched.running_thread(0), Some(t2));
+
+        // Thread pinned to core 5 runs immediately on core 5 without disturbing core 0.
+        let t_core5 = sched
+            .create_thread(&mut objects, make_params(44, 5, 1 << 5))
+            .unwrap();
+        sched.start_thread(&mut objects, t_core5).unwrap();
+        assert_eq!(sched.running_thread(5), Some(t_core5));
+        assert_eq!(sched.running_thread(0), Some(t2));
+
+        // Changing core mask excludes current core -> migrates thread to core 4.
+        sched
+            .set_thread_core_mask(&mut objects, t_core5, 4, 1 << 4)
+            .unwrap();
+        assert_eq!(sched.running_thread(5), None);
+        assert_eq!(sched.running_thread(4), Some(t_core5));
+        sched
+            .set_thread_core_mask(
+                &mut objects,
+                t_core5,
+                IDEAL_CORE_NO_UPDATE,
+                (1 << 4) | (1 << 3),
+            )
+            .unwrap();
+        assert_eq!(
+            objects
+                .get(t_core5)
+                .unwrap()
+                .as_thread()
+                .unwrap()
+                .ideal_core,
+            4
+        );
+    }
+
+    #[test]
+    fn scheduler_wait_sync_events_timeouts_and_cancellation() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        assert_eq!(sched.core_count(), 4);
+
+        let t1 = sched
+            .create_thread(&mut objects, make_params(40, 0, 0b0001))
+            .unwrap();
+        sched.start_thread(&mut objects, t1).unwrap();
+        assert_eq!(
+            sched.start_thread(&mut objects, t1),
+            Err(ResultCode::KERNEL_INVALID_STATE)
+        );
+
+        let ev0 = objects.insert(KObject::Event(KEvent::new(false))).unwrap();
+        let ev1 = objects.insert(KObject::Event(KEvent::new(true))).unwrap();
+
+        // Immediate return with lowest signaled index.
+        assert_eq!(
+            sched.wait_synchronization(&mut objects, t1, &[ev0, ev1], 0, 0, PlatformFacts::SWITCH1),
+            Ok(WaitSyncOutcome::Signaled(1))
+        );
+
+        // Reset signal and verify timeout=0 returns KERNEL_TIMED_OUT.
+        sched.reset_signal(&mut objects, ev1).unwrap();
+        assert_eq!(
+            sched.reset_signal(&mut objects, ev1),
+            Err(ResultCode::KERNEL_INVALID_STATE)
+        );
+        assert_eq!(
+            sched.wait_synchronization(&mut objects, t1, &[ev0, ev1], 0, 0, PlatformFacts::SWITCH1),
+            Err(ResultCode::KERNEL_TIMED_OUT)
+        );
+
+        // Armed cancel_synchronization cancels the next wait immediately.
+        sched.cancel_synchronization(&mut objects, t1).unwrap();
+        assert_eq!(
+            sched.wait_synchronization(&mut objects, t1, &[ev0], -1, 0, PlatformFacts::SWITCH1,),
+            Err(ResultCode::KERNEL_CANCELLED)
+        );
+
+        // Blocking wait woken by signal_event delivers the matching index.
+        assert_eq!(
+            sched.wait_synchronization(
+                &mut objects,
+                t1,
+                &[ev0, ev1],
+                -1,
+                0,
+                PlatformFacts::SWITCH1,
+            ),
+            Ok(WaitSyncOutcome::Blocked)
+        );
+        assert_eq!(sched.running_thread(0), None);
+        sched.signal_event(&mut objects, ev0).unwrap();
+        assert_eq!(sched.running_thread(0), Some(t1));
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().wait_index,
+            Some(0)
+        );
+        sched.clear_event(&mut objects, ev0).unwrap();
+
+        // Timed wait expires on advance_tick with KERNEL_TIMED_OUT.
+        assert_eq!(
+            sched.wait_synchronization(
+                &mut objects,
+                t1,
+                &[ev0],
+                1_000_000,
+                100,
+                PlatformFacts::SWITCH1,
+            ),
+            Ok(WaitSyncOutcome::Blocked)
+        );
+        assert_eq!(sched.advance_tick(&mut objects, 100), 0);
+        assert_eq!(sched.advance_tick(&mut objects, 100_000), 1);
+        assert_eq!(sched.running_thread(0), Some(t1));
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().wait_result,
+            ResultCode::KERNEL_TIMED_OUT
+        );
+
+        // Timed sleep wakes on advance_tick with SUCCESS.
+        sched
+            .sleep_thread(&mut objects, t1, 1_000_000, 100_000, PlatformFacts::SWITCH1)
+            .unwrap();
+        assert_eq!(sched.running_thread(0), None);
+        assert_eq!(sched.advance_tick(&mut objects, 200_000), 1);
+        assert_eq!(sched.running_thread(0), Some(t1));
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().wait_result,
+            ResultCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn scheduler_reset_thread_signal_priority_preempt_and_ideal_core_tiebreak() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+
+        // Ideal core tie-break: t_other has ideal_core=0, t_ideal has ideal_core=1, both eligible
+        // for core 1 at priority 40 while core 0 is occupied by a higher-priority thread.
+        let t_busy0 = sched
+            .create_thread(&mut objects, make_params(1, 0, 0b0001))
+            .unwrap();
+        sched.start_thread(&mut objects, t_busy0).unwrap();
+
+        let t_other = sched
+            .create_thread(&mut objects, make_params(40, 0, 0b0011))
+            .unwrap();
+        let t_ideal = sched
+            .create_thread(&mut objects, make_params(40, 1, 0b0011))
+            .unwrap();
+        // Put both into ready_queue before core 1 is free by occupying core 1 temporarily.
+        let t_busy1 = sched
+            .create_thread(&mut objects, make_params(10, 1, 0b0010))
+            .unwrap();
+        sched.start_thread(&mut objects, t_busy1).unwrap();
+        sched.start_thread(&mut objects, t_other).unwrap();
+        sched.start_thread(&mut objects, t_ideal).unwrap();
+        sched.exit_thread(&mut objects, t_busy1).unwrap();
+        assert_eq!(sched.running_thread(1), Some(t_ideal));
+
+        // reset_signal on terminated thread clears signaled and rejects a second reset.
+        sched.reset_signal(&mut objects, t_busy1).unwrap();
+        assert_eq!(
+            sched.reset_signal(&mut objects, t_busy1),
+            Err(ResultCode::KERNEL_INVALID_STATE)
+        );
+
+        // set_thread_core_mask keeping current core (core 1) must NOT spuriously detach t_ideal
+        // even when an equal-priority, same-ideal-core peer is waiting in ready_queue.
+        let t_peer = sched
+            .create_thread(&mut objects, make_params(40, 1, 0b0010))
+            .unwrap();
+        sched.start_thread(&mut objects, t_peer).unwrap();
+        sched
+            .set_thread_core_mask(&mut objects, t_ideal, 1, 0b0011)
+            .unwrap();
+        assert_eq!(sched.running_thread(1), Some(t_ideal));
+
+        // set_thread_priority raises t_other to priority 5, preempting t_ideal on core 1.
+        sched.set_thread_priority(&mut objects, t_other, 5).unwrap();
+        assert_eq!(sched.running_thread(1), Some(t_other));
+        assert_eq!(
+            sched.set_thread_priority(&mut objects, t_other, 64),
+            Err(ResultCode::KERNEL_INVALID_PRIORITY)
+        );
+    }
+
+    #[test]
+    fn scheduler_multi_waiter_retention_across_timeout_cancel_signal_and_exit() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let ev = objects.insert(KObject::Event(KEvent::new(false))).unwrap();
+
+        let t1 = sched
+            .create_thread(&mut objects, make_params(40, 0, 0b1111))
+            .unwrap();
+        let t2 = sched
+            .create_thread(&mut objects, make_params(40, 1, 0b1111))
+            .unwrap();
+        let t3 = sched
+            .create_thread(&mut objects, make_params(40, 2, 0b1111))
+            .unwrap();
+        let t4 = sched
+            .create_thread(&mut objects, make_params(40, 3, 0b1111))
+            .unwrap();
+        for t in [t1, t2, t3, t4] {
+            sched.start_thread(&mut objects, t).unwrap();
+        }
+
+        // t1 & t2 wait on ev with different timeouts; t1 expires while t2 stays in sync_waiters
+        // and is woken by signal_event (proving advance_tick retained t2 in sync_waiters).
+        assert_eq!(
+            sched.wait_synchronization(&mut objects, t1, &[ev], 1000, 0, PlatformFacts::SWITCH1),
+            Ok(WaitSyncOutcome::Blocked)
+        );
+        assert_eq!(
+            sched.wait_synchronization(
+                &mut objects,
+                t2,
+                &[ev],
+                100_000_000,
+                0,
+                PlatformFacts::SWITCH1,
+            ),
+            Ok(WaitSyncOutcome::Blocked)
+        );
+        assert_eq!(sched.advance_tick(&mut objects, 100), 1);
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().wait_result,
+            ResultCode::KERNEL_TIMED_OUT
+        );
+        sched.signal_event(&mut objects, ev).unwrap();
+        assert_eq!(
+            objects.get(t2).unwrap().as_thread().unwrap().wait_index,
+            Some(0)
+        );
+        sched.clear_event(&mut objects, ev).unwrap();
+
+        // Cancel t2 while t3 is also in sync_waiters and t1 sleeps in timed_waiters; both t3 and
+        // t1 must survive cancel_synchronization's queue retention.
+        sched
+            .sleep_thread(&mut objects, t1, 50_000_000, 100, PlatformFacts::SWITCH1)
+            .unwrap();
+        assert_eq!(
+            sched.wait_synchronization(&mut objects, t2, &[ev], -1, 100, PlatformFacts::SWITCH1),
+            Ok(WaitSyncOutcome::Blocked)
+        );
+        assert_eq!(
+            sched.wait_synchronization(&mut objects, t3, &[ev], -1, 100, PlatformFacts::SWITCH1),
+            Ok(WaitSyncOutcome::Blocked)
+        );
+        sched.cancel_synchronization(&mut objects, t2).unwrap();
+        assert_eq!(
+            objects.get(t2).unwrap().as_thread().unwrap().wait_result,
+            ResultCode::KERNEL_CANCELLED
+        );
+        sched.signal_event(&mut objects, ev).unwrap();
+        assert_eq!(
+            objects.get(t3).unwrap().as_thread().unwrap().wait_index,
+            Some(0)
+        );
+        sched.clear_event(&mut objects, ev).unwrap();
+        assert_eq!(sched.advance_tick(&mut objects, 10_000_000), 1);
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().wait_result,
+            ResultCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn scheduler_mutex_condvar_and_exit_retention() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let ev = objects.insert(KObject::Event(KEvent::new(false))).unwrap();
+
+        let t1 = sched
+            .create_thread(&mut objects, make_params(40, 0, 0b1111))
+            .unwrap();
+        let t2 = sched
+            .create_thread(&mut objects, make_params(40, 1, 0b1111))
+            .unwrap();
+        let t3 = sched
+            .create_thread(&mut objects, make_params(40, 2, 0b1111))
+            .unwrap();
+        let t4 = sched
+            .create_thread(&mut objects, make_params(40, 3, 0b1111))
+            .unwrap();
+        for t in [t1, t2, t3, t4] {
+            sched.start_thread(&mut objects, t).unwrap();
+        }
+        sched
+            .sleep_thread(&mut objects, t1, 50_000_000, 100, PlatformFacts::SWITCH1)
+            .unwrap();
+
+        // Equal-priority mutex waiters preserve FIFO order (t2 before t3).
+        let m_addr = GuestVAddr::new(0x3000_0000);
+        let c_addr = GuestVAddr::new(0x3000_0004);
+        sched.block_on_mutex(&mut objects, t2, m_addr, 2).unwrap();
+        sched.block_on_mutex(&mut objects, t3, m_addr, 3).unwrap();
+        let (first_winner, has_more) = sched.pop_mutex_waiter(&objects, m_addr).unwrap();
+        assert_eq!(first_winner, t2);
+        assert!(has_more);
+
+        // Take 1 of 2 condvar waiters (count=1 leaves the 2nd), then expire a timed condvar waiter.
+        let t6 = sched
+            .create_thread(&mut objects, make_params(45, 0, 0b1111))
+            .unwrap();
+        sched.start_thread(&mut objects, t6).unwrap();
+        sched
+            .block_on_condvar(&mut objects, t2, c_addr, m_addr, 2, Some(200))
+            .unwrap();
+        sched
+            .block_on_condvar(&mut objects, t3, c_addr, m_addr, 3, Some(5_000_000))
+            .unwrap();
+        sched
+            .block_on_condvar(&mut objects, t6, c_addr, m_addr, 6, Some(5_000_000))
+            .unwrap();
+        let t5 = sched
+            .create_thread(&mut objects, make_params(40, 0, 0b1111))
+            .unwrap();
+        sched.start_thread(&mut objects, t5).unwrap();
+        assert_eq!(
+            sched.wait_synchronization(&mut objects, t5, &[ev], -1, 100, PlatformFacts::SWITCH1),
+            Ok(WaitSyncOutcome::Blocked)
+        );
+        sched.exit_thread(&mut objects, t4).unwrap();
+        assert_eq!(sched.advance_tick(&mut objects, 200), 1);
+        assert_eq!(
+            objects.get(t2).unwrap().as_thread().unwrap().wait_result,
+            ResultCode::KERNEL_TIMED_OUT
+        );
+        assert_eq!(sched.pop_mutex_waiter(&objects, m_addr), Some((t3, false)));
+        assert_eq!(sched.take_condvar_waiters(&objects, c_addr, 1), vec![t3]);
+        assert_eq!(sched.take_condvar_waiters(&objects, c_addr, -1), vec![t6]);
+        sched.signal_event(&mut objects, ev).unwrap();
+        assert_eq!(
+            objects.get(t5).unwrap().as_thread().unwrap().wait_index,
+            Some(0)
+        );
+        // t1's sleep timer survived every queue retention operation.
+        assert_eq!(sched.advance_tick(&mut objects, 10_000_000), 1);
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().wait_result,
+            ResultCode::SUCCESS
+        );
+    }
+}

@@ -5,16 +5,25 @@
 #![forbid(unsafe_code)]
 
 pub mod handle_table;
+pub mod kernel_objects;
 pub mod loader;
 pub mod memory_types;
 pub mod page_table;
 pub mod published_table;
 pub mod result;
+pub mod scheduler;
+pub mod user_mutex;
 
 pub use handle_table::{
     GuestHandle, HandleTableError, HandleTableStats, INVALID_GUEST_HANDLE, KHandleTable,
     MAX_HANDLE_TABLE_SIZE, PSEUDO_HANDLE_CURRENT_PROCESS, PSEUDO_HANDLE_CURRENT_THREAD,
     ResolvedHandle,
+};
+pub use kernel_objects::{
+    DEFAULT_MAX_KERNEL_OBJECTS, IDEAL_CORE_DONT_CARE, IDEAL_CORE_NO_UPDATE,
+    IDEAL_CORE_USE_PROCESS_VALUE, KClientPort, KClientSession, KEvent, KObject, KSharedMemory,
+    KThread, KTransferMemory, KernelObjectStore, MAX_THREAD_PRIORITY, MIN_THREAD_PRIORITY,
+    ThreadState, valid_core_mask, validate_core_affinity, validate_thread_priority,
 };
 pub use loader::{
     AciHeader, AcidHeader, AcidLayout, LoaderError, MOD0_HEADER_SIZE, Mod0Header, NRO_HEADER_SIZE,
@@ -36,3 +45,8 @@ pub use published_table::{
     MappingChangeBatch, PublishedPageTable, PublishedVaRun, VaMappingUpdate, VaTranslation,
 };
 pub use result::{ErrorModule, ResultCode};
+pub use scheduler::{KernelScheduler, ThreadCreateParams, WaitSyncOutcome};
+pub use user_mutex::{
+    HANDLE_WAIT_MASK, MAX_CAS_RETRIES, UserWordMemory, WaitProcessWideKeyParams, arbitrate_lock,
+    arbitrate_unlock, signal_process_wide_key, wait_process_wide_key_atomic,
+};

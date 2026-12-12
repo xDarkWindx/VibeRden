@@ -1,0 +1,17 @@
+[package]
+name = "viberden-hos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+viberden-memory-model = { path = "../viberden-memory-model" }
+viberden-types = { path = "../viberden-types" }
+
+[lints]
+workspace = true
+
+[package.metadata.viberden]
+layer = "pure"

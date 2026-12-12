@@ -318,6 +318,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "viberden-hos"
+version = "0.1.0"
+dependencies = [
+ "viberden-memory-model",
+ "viberden-types",
+]
+
+[[package]]
 name = "viberden-hw-spec"
 version = "0.1.0"
 dependencies = [

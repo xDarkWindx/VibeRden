@@ -8,6 +8,7 @@ members = [
     "crates/viberden-cpu-interp",
     "crates/viberden-gpu-core",
     "crates/viberden-gpu-vk",
+    "crates/viberden-hos",
     "crates/viberden-hw-spec",
     "crates/viberden-memory-model",
     "crates/viberden-policy",

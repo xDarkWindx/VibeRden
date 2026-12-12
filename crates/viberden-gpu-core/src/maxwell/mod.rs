@@ -13,6 +13,8 @@ use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 use crate::pipeline::GpuVAddrRange;
 
 pub mod dma;
+pub mod engine_2d;
+pub mod engine_3d;
 pub mod mme;
 pub mod puller;
 pub mod reg_file;
@@ -20,6 +22,15 @@ pub mod reg_file;
 pub use dma::{
     DmaClearOp, DmaCopyKind, DmaCopyOp, DmaOperandLayout, DmaQueryReport, DmaRemapPayload,
     I2mLayout, I2mUploadOp, MaxwellDmaState, MaxwellI2mState, block_linear_footprint_bytes,
+};
+pub use engine_2d::{
+    FERMI_2D_DIRTY_WORDS, FERMI_2D_REG_COUNT, Fermi2dEngine, Fermi2dFilter, Fermi2dRect,
+    Fermi2dSurface, Fermi2dSurfaceLayout, Maxwell2dBlitOp, fermi2d_reg,
+};
+pub use engine_3d::{
+    Maxwell3dDescriptorPool, Maxwell3dDrawState, Maxwell3dEngine, Maxwell3dOp, Maxwell3dOpKind,
+    Maxwell3dRenderTarget, Maxwell3dScissor, Maxwell3dSurfaceLayout, Maxwell3dViewport,
+    Maxwell3dZetaTarget, maxwell3d_reg,
 };
 pub use mme::{
     LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
@@ -42,6 +53,8 @@ const MAX_HW_METHOD_WORDS: u16 = 0x1FFF;
 pub enum MaxwellFrontError {
     /// Underlying hardware bitfield decoding error from `viberden-hw-spec`.
     Spec(MaxwellSpecError),
+    /// Underlying MME macro upload or interpreter error.
+    Mme(MmeError),
     /// Caller supplied an invalid [`PullerLimits`] configuration.
     InvalidLimit(&'static str),
     /// Subchannel index outside `0..8`.
@@ -117,10 +130,17 @@ impl From<MaxwellSpecError> for MaxwellFrontError {
     }
 }
 
+impl From<MmeError> for MaxwellFrontError {
+    fn from(err: MmeError) -> Self {
+        Self::Mme(err)
+    }
+}
+
 impl fmt::Display for MaxwellFrontError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Spec(err) => write!(f, "Maxwell spec error: {err}"),
+            Self::Mme(err) => write!(f, "Maxwell MME error: {err}"),
             Self::InvalidLimit(msg) => write!(f, "invalid puller limit: {msg}"),
             Self::SubchannelOutOfRange(sub) => write!(f, "subchannel out of range: {sub}"),
             Self::UnboundSubchannel { subchannel, method } => {

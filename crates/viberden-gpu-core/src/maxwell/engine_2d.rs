@@ -1,0 +1,890 @@
+//! Pure Fermi 2D (`0x902D`) blitter engine register decoder.
+//!
+//! Register word offsets verified against `Vibeden/src/video_core/engines/fermi_2d.h` and
+//! `fermi_2d.cpp` (`PIXELS_FROM_MEMORY` trigger at `src_y0 + 1` = `0x8DC / 4 = 0x0237`).
+
+use viberden_hw_spec::maxwell::MaxwellEngineClass;
+use viberden_memory_model::WritePos;
+use viberden_types::{ByteLen, ChannelHandle, GpuVAddr};
+
+use crate::pipeline::GpuVAddrRange;
+
+use super::{
+    EngineMethodDispatch, MaxwellFrontError, RegisterBank, block_linear_footprint_bytes,
+    combine_gpu_va_40, make_gpu_range,
+};
+
+/// Number of 32-bit registers in the Fermi 2D (`0x902D`) register bank (`0x240 = 576`).
+pub const FERMI_2D_REG_COUNT: usize = 0x0240;
+/// Number of 64-bit words in the Fermi 2D dirty bitmask (`9 * 64 = 576 == 0x240`).
+pub const FERMI_2D_DIRTY_WORDS: usize = 9;
+
+/// Fermi 2D (`0x902D`) register word offsets (`byte_offset / 4`, verified in `fermi_2d.h`).
+pub mod fermi2d_reg {
+    /// Destination surface block base (`0x200 / 4`, 10 words `0x080..=0x089`).
+    pub const DST_BASE: u16 = 0x0080;
+    /// Source surface block base (`0x230 / 4`, 10 words `0x08C..=0x095`).
+    pub const SRC_BASE: u16 = 0x008C;
+    /// Blit operation mode (`0x2AC / 4`).
+    pub const OPERATION: u16 = 0x00AB;
+    /// `PIXELS_FROM_MEMORY_SAMPLE_MODE` (`0x88C / 4`).
+    pub const PIXELS_FROM_MEMORY_SAMPLE_MODE: u16 = 0x0223;
+    /// `PIXELS_FROM_MEMORY_DST_X0` (`0x8B0 / 4`).
+    pub const PIXELS_FROM_MEMORY_DST_X0: u16 = 0x022C;
+    /// `PIXELS_FROM_MEMORY_DST_Y0` (`0x8B4 / 4`).
+    pub const PIXELS_FROM_MEMORY_DST_Y0: u16 = 0x022D;
+    /// `PIXELS_FROM_MEMORY_DST_WIDTH` (`0x8B8 / 4`).
+    pub const PIXELS_FROM_MEMORY_DST_WIDTH: u16 = 0x022E;
+    /// `PIXELS_FROM_MEMORY_DST_HEIGHT` (`0x8BC / 4`).
+    pub const PIXELS_FROM_MEMORY_DST_HEIGHT: u16 = 0x022F;
+    /// `PIXELS_FROM_MEMORY_DU_DX_FRAC` (`0x8C0 / 4`).
+    pub const PIXELS_FROM_MEMORY_DU_DX_FRAC: u16 = 0x0230;
+    /// `PIXELS_FROM_MEMORY_DU_DX_INT` (`0x8C4 / 4`).
+    pub const PIXELS_FROM_MEMORY_DU_DX_INT: u16 = 0x0231;
+    /// `PIXELS_FROM_MEMORY_DV_DY_FRAC` (`0x8C8 / 4`).
+    pub const PIXELS_FROM_MEMORY_DV_DY_FRAC: u16 = 0x0232;
+    /// `PIXELS_FROM_MEMORY_DV_DY_INT` (`0x8CC / 4`).
+    pub const PIXELS_FROM_MEMORY_DV_DY_INT: u16 = 0x0233;
+    /// `PIXELS_FROM_MEMORY_SRC_X0_FRAC` (`0x8D0 / 4`).
+    pub const PIXELS_FROM_MEMORY_SRC_X0_FRAC: u16 = 0x0234;
+    /// `PIXELS_FROM_MEMORY_SRC_X0_INT` (`0x8D4 / 4`).
+    pub const PIXELS_FROM_MEMORY_SRC_X0_INT: u16 = 0x0235;
+    /// `PIXELS_FROM_MEMORY_SRC_Y0_FRAC` (`0x8D8 / 4`).
+    pub const PIXELS_FROM_MEMORY_SRC_Y0_FRAC: u16 = 0x0236;
+    /// `PIXELS_FROM_MEMORY_SRC_Y0_INT` trigger (`0x8DC / 4`, `fermi_2d.cpp:45`).
+    pub const PIXELS_FROM_MEMORY_SRC_Y0_INT: u16 = 0x0237;
+}
+
+/// Filtering mode for Fermi 2D `PIXELS_FROM_MEMORY` blits (`sample_mode` bit 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Fermi2dFilter {
+    /// Nearest-neighbor point sampling (`0`).
+    Point,
+    /// Bilinear filtered sampling (`1`).
+    Bilinear,
+}
+
+/// Memory layout of a Fermi 2D source or destination surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Fermi2dSurfaceLayout {
+    /// Pitch-linear surface (`linear == 1`).
+    Linear {
+        /// Row stride in bytes.
+        pitch: u32,
+    },
+    /// Tegra block-linear tiled surface (`linear == 0`).
+    BlockLinear {
+        /// Log2 block height in GOBs (`0..=5`).
+        block_height_log2: u8,
+        /// Log2 block depth in slices (`0..=5`).
+        block_depth_log2: u8,
+    },
+}
+
+/// Decoded Fermi 2D source or destination surface descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Fermi2dSurface {
+    /// 40-bit GPU virtual address.
+    pub address: GpuVAddr,
+    /// Raw Maxwell `RenderTargetFormat` code.
+    pub format: u32,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Depth in slices (`>= 1`).
+    pub depth: u32,
+    /// Active layer index (`< depth`).
+    pub layer: u32,
+    /// Linear pitch or block-linear layout.
+    pub layout: Fermi2dSurfaceLayout,
+}
+
+/// Validated non-empty integer blit rectangle `[x0, x1) x [y0, y1)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Fermi2dRect {
+    /// Inclusive left X coordinate.
+    pub x0: u32,
+    /// Inclusive top Y coordinate.
+    pub y0: u32,
+    /// Exclusive right X coordinate (`> x0`).
+    pub x1: u32,
+    /// Exclusive bottom Y coordinate (`> y0`).
+    pub y1: u32,
+}
+
+/// Value-boundary 2D blit operation emitted by [`Fermi2dEngine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Maxwell2dBlitOp {
+    /// Fixed lexicographical write position `(WorkSeq, op_ordinal)`.
+    pub pos: WritePos,
+    /// Originating GPU channel.
+    pub channel: ChannelHandle,
+    /// GPU virtual address ranges read (source surface footprint).
+    pub reads: Vec<GpuVAddrRange>,
+    /// GPU virtual address ranges written (destination surface footprint).
+    pub guest_memory_writes: Vec<GpuVAddrRange>,
+    /// Decoded source surface.
+    pub src: Fermi2dSurface,
+    /// Decoded destination surface.
+    pub dst: Fermi2dSurface,
+    /// Validated source blit rectangle.
+    pub src_rect: Fermi2dRect,
+    /// Validated destination blit rectangle.
+    pub dst_rect: Fermi2dRect,
+    /// Blit filter (`Point` or `Bilinear`).
+    pub filter: Fermi2dFilter,
+}
+
+/// Pure Fermi 2D (`0x902D`) blitter engine owning its `0x240`-word [`RegisterBank`].
+#[derive(Debug, Clone)]
+pub struct Fermi2dEngine {
+    regs: RegisterBank<FERMI_2D_REG_COUNT, FERMI_2D_DIRTY_WORDS>,
+}
+
+impl Default for Fermi2dEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Fermi2dEngine {
+    /// Creates a clean Fermi 2D engine with default `src.depth = 1` and `dst.depth = 1`.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut regs = RegisterBank::new();
+        let _ = regs.write_direct(fermi2d_reg::DST_BASE.wrapping_add(3), 1);
+        let _ = regs.write_direct(fermi2d_reg::SRC_BASE.wrapping_add(3), 1);
+        let _ = regs.take_dirty_indices();
+        Self { regs }
+    }
+
+    /// Returns a shared reference to the Fermi 2D register bank.
+    #[must_use]
+    pub const fn regs(&self) -> &RegisterBank<FERMI_2D_REG_COUNT, FERMI_2D_DIRTY_WORDS> {
+        &self.regs
+    }
+
+    /// Processes a single forwarded [`EngineMethodDispatch`] for class `0x902D`, returning
+    /// `Ok(Some(Maxwell2dBlitOp))` when `PIXELS_FROM_MEMORY_SRC_Y0_INT` (`0x0237`) triggers a blit.
+    pub fn call_method(
+        &mut self,
+        pos: WritePos,
+        channel: ChannelHandle,
+        dispatch: EngineMethodDispatch,
+    ) -> Result<Option<Maxwell2dBlitOp>, MaxwellFrontError> {
+        if dispatch.class != MaxwellEngineClass::Fermi2d {
+            return Err(MaxwellFrontError::InvalidEngineConfig(
+                "dispatch class is not Fermi2d",
+            ));
+        }
+        let _ = self.regs.write(dispatch.method, dispatch.argument)?;
+        if dispatch.method == fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT {
+            return self.decode_blit(pos, channel).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn decode_blit(
+        &self,
+        pos: WritePos,
+        channel: ChannelHandle,
+    ) -> Result<Maxwell2dBlitOp, MaxwellFrontError> {
+        let (dst, dst_range) = self.decode_surface(fermi2d_reg::DST_BASE, "fermi2d_dst")?;
+        let (src, src_range) = self.decode_surface(fermi2d_reg::SRC_BASE, "fermi2d_src")?;
+
+        let sample_mode = self.regs.read(fermi2d_reg::PIXELS_FROM_MEMORY_SAMPLE_MODE);
+        let origin_corner = (sample_mode & 1) != 0;
+        let filter = if (sample_mode.wrapping_shr(4) & 1) != 0 {
+            Fermi2dFilter::Bilinear
+        } else {
+            Fermi2dFilter::Point
+        };
+
+        let (dst_rect, dst_width, dst_height) = self.decode_dst_rect(dst)?;
+        let src_rect = self.decode_src_rect(src, origin_corner, dst_width, dst_height)?;
+
+        Ok(Maxwell2dBlitOp {
+            pos,
+            channel,
+            reads: vec![src_range],
+            guest_memory_writes: vec![dst_range],
+            src,
+            dst,
+            src_rect,
+            dst_rect,
+            filter,
+        })
+    }
+
+    fn decode_dst_rect(
+        &self,
+        dst: Fermi2dSurface,
+    ) -> Result<(Fermi2dRect, u32, u32), MaxwellFrontError> {
+        let left_i = i32::from_ne_bytes(
+            self.regs
+                .read(fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0)
+                .to_ne_bytes(),
+        );
+        let top_i = i32::from_ne_bytes(
+            self.regs
+                .read(fermi2d_reg::PIXELS_FROM_MEMORY_DST_Y0)
+                .to_ne_bytes(),
+        );
+        let width_i = i32::from_ne_bytes(
+            self.regs
+                .read(fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH)
+                .to_ne_bytes(),
+        );
+        let height_i = i32::from_ne_bytes(
+            self.regs
+                .read(fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT)
+                .to_ne_bytes(),
+        );
+        if left_i < 0 || top_i < 0 || width_i <= 0 || height_i <= 0 {
+            return Err(MaxwellFrontError::InvalidEngineConfig(
+                "2D blit destination rect must be non-negative and non-empty",
+            ));
+        }
+        let left = u32::try_from(left_i).unwrap_or(0);
+        let top = u32::try_from(top_i).unwrap_or(0);
+        let width = u32::try_from(width_i).unwrap_or(0);
+        let height = u32::try_from(height_i).unwrap_or(0);
+        let right = left
+            .checked_add(width)
+            .ok_or(MaxwellFrontError::InvalidEngineConfig(
+                "2D blit destination X overflow",
+            ))?;
+        let bottom = top
+            .checked_add(height)
+            .ok_or(MaxwellFrontError::InvalidEngineConfig(
+                "2D blit destination Y overflow",
+            ))?;
+        if right > dst.width || bottom > dst.height {
+            return Err(MaxwellFrontError::InvalidEngineConfig(
+                "2D blit destination rect exceeds surface bounds",
+            ));
+        }
+        Ok((
+            Fermi2dRect {
+                x0: left,
+                y0: top,
+                x1: right,
+                y1: bottom,
+            },
+            width,
+            height,
+        ))
+    }
+
+    fn decode_src_rect(
+        &self,
+        src: Fermi2dSurface,
+        origin_corner: bool,
+        dst_width: u32,
+        dst_height: u32,
+    ) -> Result<Fermi2dRect, MaxwellFrontError> {
+        let du_dx = self.read_fixed_32_32(
+            fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_FRAC,
+            fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_INT,
+        );
+        let dv_dy = self.read_fixed_32_32(
+            fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_FRAC,
+            fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT,
+        );
+        let mut horiz_start = self.read_fixed_32_32(
+            fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_FRAC,
+            fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT,
+        );
+        let mut vert_start = self.read_fixed_32_32(
+            fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_FRAC,
+            fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT,
+        );
+        if origin_corner {
+            horiz_start = horiz_start.checked_sub((du_dx >> 33) << 32).ok_or(
+                MaxwellFrontError::InvalidEngineConfig("2D blit corner X underflow"),
+            )?;
+            vert_start = vert_start.checked_sub((dv_dy >> 33) << 32).ok_or(
+                MaxwellFrontError::InvalidEngineConfig("2D blit corner Y underflow"),
+            )?;
+        }
+
+        let horiz_end = du_dx
+            .checked_mul(i64::from(dst_width))
+            .and_then(|dx| horiz_start.checked_add(dx))
+            .ok_or(MaxwellFrontError::InvalidEngineConfig(
+                "2D blit source X overflow",
+            ))?;
+        let vert_end = dv_dy
+            .checked_mul(i64::from(dst_height))
+            .and_then(|dy| vert_start.checked_add(dy))
+            .ok_or(MaxwellFrontError::InvalidEngineConfig(
+                "2D blit source Y overflow",
+            ))?;
+
+        let left = u32::try_from(horiz_start >> 32).map_err(|_| {
+            MaxwellFrontError::InvalidEngineConfig("2D blit source X0 out of range")
+        })?;
+        let top = u32::try_from(vert_start >> 32).map_err(|_| {
+            MaxwellFrontError::InvalidEngineConfig("2D blit source Y0 out of range")
+        })?;
+        let right = u32::try_from(horiz_end >> 32).map_err(|_| {
+            MaxwellFrontError::InvalidEngineConfig("2D blit source X1 out of range")
+        })?;
+        let bottom = u32::try_from(vert_end >> 32).map_err(|_| {
+            MaxwellFrontError::InvalidEngineConfig("2D blit source Y1 out of range")
+        })?;
+        if right <= left || bottom <= top || right > src.width || bottom > src.height {
+            return Err(MaxwellFrontError::InvalidEngineConfig(
+                "2D blit source rect empty or exceeds surface bounds",
+            ));
+        }
+        Ok(Fermi2dRect {
+            x0: left,
+            y0: top,
+            x1: right,
+            y1: bottom,
+        })
+    }
+
+    fn decode_surface(
+        &self,
+        base: u16,
+        context: &'static str,
+    ) -> Result<(Fermi2dSurface, GpuVAddrRange), MaxwellFrontError> {
+        let format = self.regs.read(base);
+        let linear_raw = self.regs.read(base.wrapping_add(1));
+        let block_size = self.regs.read(base.wrapping_add(2));
+        let depth = self.regs.read(base.wrapping_add(3));
+        let layer = self.regs.read(base.wrapping_add(4));
+        let pitch = self.regs.read(base.wrapping_add(5));
+        let width = self.regs.read(base.wrapping_add(6));
+        let height = self.regs.read(base.wrapping_add(7));
+        let addr_hi = self.regs.read(base.wrapping_add(8));
+        let addr_lo = self.regs.read(base.wrapping_add(9));
+
+        if format == 0 || width == 0 || height == 0 || depth == 0 {
+            return Err(MaxwellFrontError::InvalidEngineConfig(
+                "2D surface format or dimension is zero",
+            ));
+        }
+        if layer >= depth {
+            return Err(MaxwellFrontError::InvalidEngineConfig(
+                "2D surface layer out of bounds",
+            ));
+        }
+
+        let address = combine_gpu_va_40(addr_hi, addr_lo, context)?;
+        let row_bytes = width.checked_mul(surface_bpp(format)).ok_or(
+            MaxwellFrontError::InvalidEngineConfig("2D surface row byte width overflow"),
+        )?;
+
+        let (layout, footprint) = match linear_raw {
+            0 => {
+                let [block_height_log2, _, _, _] = (block_size.wrapping_shr(4) & 0xF).to_le_bytes();
+                let [block_depth_log2, _, _, _] = (block_size.wrapping_shr(8) & 0xF).to_le_bytes();
+                let bytes = block_linear_footprint_bytes(
+                    row_bytes,
+                    height,
+                    depth,
+                    block_height_log2,
+                    block_depth_log2,
+                )?;
+                (
+                    Fermi2dSurfaceLayout::BlockLinear {
+                        block_height_log2,
+                        block_depth_log2,
+                    },
+                    bytes,
+                )
+            }
+            1 => {
+                if pitch < row_bytes {
+                    return Err(MaxwellFrontError::InvalidEngineConfig(
+                        "2D linear surface pitch smaller than row bytes",
+                    ));
+                }
+                let total = u64::from(pitch).checked_mul(u64::from(height)).ok_or(
+                    MaxwellFrontError::InvalidEngineConfig("2D linear surface footprint overflow"),
+                )?;
+                (Fermi2dSurfaceLayout::Linear { pitch }, ByteLen::new(total))
+            }
+            _ => {
+                return Err(MaxwellFrontError::InvalidEngineConfig(
+                    "invalid 2D surface memory layout",
+                ));
+            }
+        };
+
+        let range = make_gpu_range(context, address, footprint)?;
+        Ok((
+            Fermi2dSurface {
+                address,
+                format,
+                width,
+                height,
+                depth,
+                layer,
+                layout,
+            },
+            range,
+        ))
+    }
+
+    fn read_fixed_32_32(&self, frac_reg: u16, int_reg: u16) -> i64 {
+        let lo = u64::from(self.regs.read(frac_reg));
+        let hi = u64::from(self.regs.read(int_reg));
+        i64::from_ne_bytes(hi.wrapping_shl(32).wrapping_add(lo).to_ne_bytes())
+    }
+}
+
+const fn surface_bpp(format: u32) -> u32 {
+    match format {
+        0xC0..=0xC2 => 16,
+        0xCA..=0xCF => 8,
+        0xE8..=0xEA => 2,
+        0xF3..=0xF7 => 1,
+        _ => 4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_hw_spec::maxwell::MaxwellEngineClass;
+    use viberden_memory_model::WritePos;
+    use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
+
+    use super::{
+        Fermi2dEngine, Fermi2dFilter, Fermi2dRect, Fermi2dSurfaceLayout, Maxwell2dBlitOp,
+        fermi2d_reg, surface_bpp,
+    };
+    use crate::maxwell::{EngineMethodDispatch, MaxwellFrontError, block_linear_footprint_bytes};
+
+    #[derive(Clone, Copy)]
+    struct SurfaceSpec {
+        format: u32,
+        linear: u32,
+        block_size: u32,
+        depth: u32,
+        layer: u32,
+        pitch: u32,
+        width: u32,
+        height: u32,
+        va: u64,
+    }
+
+    fn ch() -> Result<ChannelHandle, MaxwellFrontError> {
+        ChannelHandle::from_raw_parts(1, 1)
+            .ok_or(MaxwellFrontError::InvalidEngineConfig("bad test channel"))
+    }
+
+    fn pos(ord: u32) -> WritePos {
+        WritePos::new(WorkSeq::new(2), ord)
+    }
+
+    fn call(
+        eng: &mut Fermi2dEngine,
+        method: u16,
+        argument: u32,
+    ) -> Result<Option<Maxwell2dBlitOp>, MaxwellFrontError> {
+        eng.call_method(
+            pos(0),
+            ch()?,
+            EngineMethodDispatch {
+                subchannel: 1,
+                class: MaxwellEngineClass::Fermi2d,
+                method,
+                argument,
+                is_last_call: true,
+            },
+        )
+    }
+
+    fn write_surface(
+        eng: &mut Fermi2dEngine,
+        base: u16,
+        spec: SurfaceSpec,
+    ) -> Result<(), MaxwellFrontError> {
+        let hi = u32::try_from(spec.va >> 32).unwrap_or(0);
+        let lo = u32::try_from(spec.va & 0xFFFF_FFFF).unwrap_or(0);
+        let words = [
+            spec.format,
+            spec.linear,
+            spec.block_size,
+            spec.depth,
+            spec.layer,
+            spec.pitch,
+            spec.width,
+            spec.height,
+            hi,
+            lo,
+        ];
+        for (i, word) in words.into_iter().enumerate() {
+            let offset = u16::try_from(i).unwrap_or(0);
+            call(eng, base.wrapping_add(offset), word)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linear_and_block_linear_blits_decode_exact_ranges_and_filters()
+    -> Result<(), MaxwellFrontError> {
+        let mut eng = Fermi2dEngine::default();
+        write_surface(
+            &mut eng,
+            fermi2d_reg::SRC_BASE,
+            SurfaceSpec {
+                format: 0xD5,
+                linear: 1,
+                block_size: 0,
+                depth: 1,
+                layer: 0,
+                pitch: 256,
+                width: 64,
+                height: 32,
+                va: 0x0010_0000,
+            },
+        )?;
+        write_surface(
+            &mut eng,
+            fermi2d_reg::DST_BASE,
+            SurfaceSpec {
+                format: 0xD5,
+                linear: 0,
+                block_size: 0x0020,
+                depth: 1,
+                layer: 0,
+                pitch: 0,
+                width: 64,
+                height: 32,
+                va: 0x0020_0000,
+            },
+        )?;
+        // Bilinear filter (bit 4) + Center origin (bit 0 = 0).
+        call(
+            &mut eng,
+            fermi2d_reg::PIXELS_FROM_MEMORY_SAMPLE_MODE,
+            1 << 4,
+        )?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 4)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_Y0, 2)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH, 32)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, 16)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_FRAC, 0)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_INT, 1)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_FRAC, 0)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT, 1)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_FRAC, 0)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 8)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_FRAC, 0)?;
+
+        let op = call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 4)?
+            .ok_or(MaxwellFrontError::InvalidEngineConfig("missing blit op"))?;
+        assert_eq!(op.filter, Fermi2dFilter::Bilinear);
+        assert_eq!(op.src.layout, Fermi2dSurfaceLayout::Linear { pitch: 256 });
+        assert_eq!(
+            op.dst.layout,
+            Fermi2dSurfaceLayout::BlockLinear {
+                block_height_log2: 2,
+                block_depth_log2: 0,
+            }
+        );
+        assert_eq!(op.reads.len(), 1);
+        assert_eq!(op.reads[0].gpu_va(), GpuVAddr::new(0x0010_0000));
+        assert_eq!(op.reads[0].len(), ByteLen::new(8192));
+        let expected_dst_bytes = block_linear_footprint_bytes(64 * 4, 32, 1, 2, 0)?;
+        assert_eq!(op.guest_memory_writes.len(), 1);
+        assert_eq!(op.guest_memory_writes[0].len(), expected_dst_bytes);
+        assert_eq!(
+            op.src_rect,
+            Fermi2dRect {
+                x0: 8,
+                y0: 4,
+                x1: 40,
+                y1: 20,
+            }
+        );
+        assert_eq!(
+            op.dst_rect,
+            Fermi2dRect {
+                x0: 4,
+                y0: 2,
+                x1: 36,
+                y1: 18,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn corner_vs_center_origin_and_full_boundary_blits() -> Result<(), MaxwellFrontError> {
+        let mut eng = Fermi2dEngine::default();
+        let spec = SurfaceSpec {
+            format: 0xD5,
+            linear: 1,
+            block_size: 0,
+            depth: 1,
+            layer: 0,
+            pitch: 256,
+            width: 64,
+            height: 32,
+            va: 0x0010_0000,
+        };
+        write_surface(&mut eng, fermi2d_reg::SRC_BASE, spec)?;
+        write_surface(
+            &mut eng,
+            fermi2d_reg::DST_BASE,
+            SurfaceSpec {
+                va: 0x0020_0000,
+                ..spec
+            },
+        )?;
+
+        // Point filter + Corner origin (bit 0 = 1, bit 4 = 0) with 2x scale (du_dx = dv_dy = 2.0):
+        // Corner origin shifts src_x/src_y by -(du_dx >> 33) = -1, testing exact bit shifts & mask.
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SAMPLE_MODE, 1)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH, 16)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, 8)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_FRAC, 0x8000)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_INT, 2)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_FRAC, 0x4000)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT, 2)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 10)?;
+        let op2 = call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 6)?
+            .ok_or(MaxwellFrontError::InvalidEngineConfig("missing blit op"))?;
+        assert_eq!(op2.filter, Fermi2dFilter::Point);
+        assert_eq!(
+            op2.src_rect,
+            Fermi2dRect {
+                x0: 9,
+                y0: 5,
+                x1: 41,
+                y1: 21,
+            }
+        );
+
+        // Same 2x scale with Center origin (bit 0 = 0, bit 4 = 1) does NOT shift src_x/src_y.
+        call(
+            &mut eng,
+            fermi2d_reg::PIXELS_FROM_MEMORY_SAMPLE_MODE,
+            1 << 4,
+        )?;
+        let op3 = call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 6)?
+            .ok_or(MaxwellFrontError::InvalidEngineConfig("missing blit op"))?;
+        assert_eq!(
+            op3.src_rect,
+            Fermi2dRect {
+                x0: 10,
+                y0: 6,
+                x1: 42,
+                y1: 22,
+            }
+        );
+
+        // Exact boundary blit covering [0..64) x [0..32) must succeed.
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 0)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_Y0, 0)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH, 64)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, 32)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_FRAC, 0)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_INT, 1)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_FRAC, 0)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT, 1)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 0)?;
+        let full = call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0)?
+            .ok_or(MaxwellFrontError::InvalidEngineConfig("missing blit op"))?;
+        assert_eq!(full.dst_rect.x1, 64);
+        assert_eq!(full.dst_rect.y1, 32);
+        assert_eq!(full.src_rect.x1, 64);
+        assert_eq!(full.src_rect.y1, 32);
+        Ok(())
+    }
+
+    #[test]
+    fn fail_closed_on_rect_edges_zero_surface_fields_and_surface_bpp()
+    -> Result<(), MaxwellFrontError> {
+        let mut eng = Fermi2dEngine::new();
+        let valid_src = SurfaceSpec {
+            format: 0xD5,
+            linear: 1,
+            block_size: 0,
+            depth: 1,
+            layer: 0,
+            pitch: 256,
+            width: 64,
+            height: 32,
+            va: 0x0010_0000,
+        };
+        let valid_dst = SurfaceSpec {
+            va: 0x0020_0000,
+            ..valid_src
+        };
+        write_surface(&mut eng, fermi2d_reg::SRC_BASE, valid_src)?;
+        write_surface(&mut eng, fermi2d_reg::DST_BASE, valid_dst)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH, 16)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, 16)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_INT, 1)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT, 1)?;
+
+        // Negative dst_x0, negative dst_y0, zero dst_width, zero dst_height, dst bottom > height.
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, u32::MAX)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 0)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_Y0, u32::MAX)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_Y0, 0)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH, 0)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH, 16)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, 0)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, 33)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, 16)?;
+
+        // Empty src X (du_dx=0), empty src Y (dv_dy=0), src right > width, src bottom > height.
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_INT, 0)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_INT, 1)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT, 0)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT, 1)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 50)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 0)?;
+        assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 20).is_err());
+
+        // Zero format, width, height, depth individually.
+        for bad in [
+            SurfaceSpec {
+                format: 0,
+                ..valid_src
+            },
+            SurfaceSpec {
+                width: 0,
+                ..valid_src
+            },
+            SurfaceSpec {
+                height: 0,
+                ..valid_src
+            },
+            SurfaceSpec {
+                depth: 0,
+                ..valid_src
+            },
+        ] {
+            write_surface(&mut eng, fermi2d_reg::SRC_BASE, bad)?;
+            assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
+        }
+
+        // Verify all surface_bpp format buckets.
+        assert_eq!(surface_bpp(0xC0), 16);
+        assert_eq!(surface_bpp(0xCA), 8);
+        assert_eq!(surface_bpp(0xE8), 2);
+        assert_eq!(surface_bpp(0xF3), 1);
+        assert_eq!(surface_bpp(0xD5), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn fail_closed_on_invalid_pitch_bounds_layout_and_class() -> Result<(), MaxwellFrontError> {
+        let mut eng = Fermi2dEngine::new();
+        // Wrong class.
+        assert_eq!(
+            eng.call_method(
+                pos(0),
+                ch()?,
+                EngineMethodDispatch {
+                    subchannel: 0,
+                    class: MaxwellEngineClass::Maxwell3d,
+                    method: fermi2d_reg::OPERATION,
+                    argument: 3,
+                    is_last_call: true,
+                },
+            ),
+            Err(MaxwellFrontError::InvalidEngineConfig(
+                "dispatch class is not Fermi2d"
+            ))
+        );
+
+        // Under-sized linear pitch (< width * bpp).
+        write_surface(
+            &mut eng,
+            fermi2d_reg::SRC_BASE,
+            SurfaceSpec {
+                format: 0xD5,
+                linear: 1,
+                block_size: 0,
+                depth: 1,
+                layer: 0,
+                pitch: 128,
+                width: 64,
+                height: 32,
+                va: 0x0010_0000,
+            },
+        )?;
+        write_surface(
+            &mut eng,
+            fermi2d_reg::DST_BASE,
+            SurfaceSpec {
+                format: 0xD5,
+                linear: 1,
+                block_size: 0,
+                depth: 1,
+                layer: 0,
+                pitch: 256,
+                width: 64,
+                height: 32,
+                va: 0x0020_0000,
+            },
+        )?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH, 16)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, 16)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_INT, 1)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT, 1)?;
+        assert_eq!(
+            call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0),
+            Err(MaxwellFrontError::InvalidEngineConfig(
+                "2D linear surface pitch smaller than row bytes"
+            ))
+        );
+
+        // Fix pitch, break layout enum (= 2).
+        call(&mut eng, fermi2d_reg::SRC_BASE.wrapping_add(5), 256)?;
+        call(&mut eng, fermi2d_reg::SRC_BASE.wrapping_add(1), 2)?;
+        assert_eq!(
+            call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0),
+            Err(MaxwellFrontError::InvalidEngineConfig(
+                "invalid 2D surface memory layout"
+            ))
+        );
+
+        // Fix layout, exceed dst bounds.
+        call(&mut eng, fermi2d_reg::SRC_BASE.wrapping_add(1), 1)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 60)?;
+        assert_eq!(
+            call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0),
+            Err(MaxwellFrontError::InvalidEngineConfig(
+                "2D blit destination rect exceeds surface bounds"
+            ))
+        );
+
+        // Fix dst_x0, test layer >= depth.
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 0)?;
+        call(&mut eng, fermi2d_reg::SRC_BASE.wrapping_add(4), 1)?; // layer 1 >= depth 1
+        assert_eq!(
+            call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0),
+            Err(MaxwellFrontError::InvalidEngineConfig(
+                "2D surface layer out of bounds"
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn send_sync_static_assert() {
+        fn assert_send_sync<T: Send + Sync + 'static>() {}
+        assert_send_sync::<Maxwell2dBlitOp>();
+        assert_send_sync::<Fermi2dEngine>();
+    }
+}

@@ -10,7 +10,7 @@
 //!   overflow-checked tick <-> nanosecond conversions.
 //! - [`maxwell`]: Reserved for Round 1 declarative Maxwell/GPU register, bitfield, format, and
 //!   macro hash tables.
-//! - [`hos_catalog`]: Reserved for Round 1 declarative HOS service, CMIF command, and SVC catalogs.
+//! - [`hos_catalog`]: Declarative HOS service, interface, and CMIF/TIPC command catalog.
 
 pub mod hos_catalog;
 pub mod maxwell;

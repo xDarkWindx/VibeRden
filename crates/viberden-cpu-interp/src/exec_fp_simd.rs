@@ -661,15 +661,16 @@ fn execute_fccmp(core: &mut InterpA64, ftype: FpType, rn: u8, rm: u8, cond: u8, 
     ctx.pstate = ctx.pstate.with_nzcv(n, z, c, v);
 }
 
-fn frint_params(op: Fp1Op, rmode: FpRoundingMode) -> (FrintMode, bool) {
+fn frint_params(op: Fp1Op, rmode: FpRoundingMode) -> Option<(FrintMode, bool)> {
     match op {
-        Fp1Op::RintN => (FrintMode::TieEven, false),
-        Fp1Op::RintP => (FrintMode::PlusInfinity, false),
-        Fp1Op::RintM => (FrintMode::MinusInfinity, false),
-        Fp1Op::RintZ => (FrintMode::Zero, false),
-        Fp1Op::RintA => (FrintMode::TieAway, false),
-        Fp1Op::RintX => (FrintMode::from(rmode), true),
-        _ => (FrintMode::from(rmode), false),
+        Fp1Op::RintN => Some((FrintMode::TieEven, false)),
+        Fp1Op::RintP => Some((FrintMode::PlusInfinity, false)),
+        Fp1Op::RintM => Some((FrintMode::MinusInfinity, false)),
+        Fp1Op::RintZ => Some((FrintMode::Zero, false)),
+        Fp1Op::RintA => Some((FrintMode::TieAway, false)),
+        Fp1Op::RintX => Some((FrintMode::from(rmode), true)),
+        Fp1Op::RintI => Some((FrintMode::from(rmode), false)),
+        Fp1Op::Mov | Fp1Op::Abs | Fp1Op::Neg | Fp1Op::Sqrt | Fp1Op::CvtToS | Fp1Op::CvtToD => None,
     }
 }
 
@@ -680,52 +681,57 @@ fn execute_fp1(core: &mut InterpA64, op: Fp1Op, ftype: FpType, rd: u8, rn: u8) {
     let src = core.read_simd(rn);
     let mut ioc = false;
     let mut inexact = false;
-    let out = match ftype {
-        FpType::S => {
-            let bits = read_s_bits(src);
-            match op {
-                Fp1Op::Mov => u128::from(bits),
-                Fp1Op::Abs => u128::from(bits & 0x7FFF_FFFF),
-                Fp1Op::Neg => u128::from(bits ^ 0x8000_0000),
-                Fp1Op::Sqrt => u128::from(softfloat::fsqrt_f32(bits, rmode, dn)),
-                Fp1Op::CvtToD => u128::from(softfloat::fcvt_f32_to_f64(bits, dn)),
-                Fp1Op::RintN
-                | Fp1Op::RintP
-                | Fp1Op::RintM
-                | Fp1Op::RintZ
-                | Fp1Op::RintA
-                | Fp1Op::RintX
-                | Fp1Op::RintI
-                | Fp1Op::CvtToS => {
-                    let (mode, exact) = frint_params(op, rmode);
-                    let res = softfloat::frint_f32(bits, mode, dn, exact);
-                    ioc = res.ioc;
-                    inexact = res.ixc;
-                    u128::from(res.bits)
-                }
+    let out = if let Some((mode, exact)) = frint_params(op, rmode) {
+        match ftype {
+            FpType::S => {
+                let res = softfloat::frint_f32(read_s_bits(src), mode, dn, exact);
+                ioc = res.ioc;
+                inexact = res.ixc;
+                u128::from(res.bits)
+            }
+            FpType::D => {
+                let res = softfloat::frint_f64(read_d_bits(src), mode, dn, exact);
+                ioc = res.ioc;
+                inexact = res.ixc;
+                u128::from(res.bits)
             }
         }
-        FpType::D => {
-            let bits = read_d_bits(src);
-            match op {
-                Fp1Op::Mov => u128::from(bits),
-                Fp1Op::Abs => u128::from(bits & 0x7FFF_FFFF_FFFF_FFFF),
-                Fp1Op::Neg => u128::from(bits ^ 0x8000_0000_0000_0000),
-                Fp1Op::Sqrt => u128::from(softfloat::fsqrt_f64(bits, rmode, dn)),
-                Fp1Op::CvtToS => u128::from(softfloat::fcvt_f64_to_f32(bits, rmode, dn)),
-                Fp1Op::RintN
-                | Fp1Op::RintP
-                | Fp1Op::RintM
-                | Fp1Op::RintZ
-                | Fp1Op::RintA
-                | Fp1Op::RintX
-                | Fp1Op::RintI
-                | Fp1Op::CvtToD => {
-                    let (mode, exact) = frint_params(op, rmode);
-                    let res = softfloat::frint_f64(bits, mode, dn, exact);
-                    ioc = res.ioc;
-                    inexact = res.ixc;
-                    u128::from(res.bits)
+    } else {
+        match ftype {
+            FpType::S => {
+                let bits = read_s_bits(src);
+                match op {
+                    Fp1Op::Abs => u128::from(bits & 0x7FFF_FFFF),
+                    Fp1Op::Neg => u128::from(bits ^ 0x8000_0000),
+                    Fp1Op::Sqrt => u128::from(softfloat::fsqrt_f32(bits, rmode, dn)),
+                    Fp1Op::CvtToD => u128::from(softfloat::fcvt_f32_to_f64(bits, dn)),
+                    Fp1Op::Mov
+                    | Fp1Op::CvtToS
+                    | Fp1Op::RintN
+                    | Fp1Op::RintP
+                    | Fp1Op::RintM
+                    | Fp1Op::RintZ
+                    | Fp1Op::RintA
+                    | Fp1Op::RintX
+                    | Fp1Op::RintI => u128::from(bits),
+                }
+            }
+            FpType::D => {
+                let bits = read_d_bits(src);
+                match op {
+                    Fp1Op::Abs => u128::from(bits & 0x7FFF_FFFF_FFFF_FFFF),
+                    Fp1Op::Neg => u128::from(bits ^ 0x8000_0000_0000_0000),
+                    Fp1Op::Sqrt => u128::from(softfloat::fsqrt_f64(bits, rmode, dn)),
+                    Fp1Op::CvtToS => u128::from(softfloat::fcvt_f64_to_f32(bits, rmode, dn)),
+                    Fp1Op::Mov
+                    | Fp1Op::CvtToD
+                    | Fp1Op::RintN
+                    | Fp1Op::RintP
+                    | Fp1Op::RintM
+                    | Fp1Op::RintZ
+                    | Fp1Op::RintA
+                    | Fp1Op::RintX
+                    | Fp1Op::RintI => u128::from(bits),
                 }
             }
         }
@@ -1767,6 +1773,23 @@ mod tests {
             core.ctx_mut().v[1] = u128::from(1.25f64.to_bits());
             run_one(&mut core, enc_fp1(1, opc, 1, 0));
             assert_eq!(core.ctx().fpsr.raw(), 0);
+        }
+    }
+
+    #[test]
+    fn scalar_frintn_and_frintz_ignore_fpcr_rmode() {
+        let mut core = InterpA64::new();
+        // Set FPCR.RMode = PlusInfinity (0b01 << 22): FRINTI(2.5) would yield 3.0,
+        // while FRINTN(2.5) and FRINTZ(2.5) must both yield 2.0.
+        core.ctx_mut().fpcr = Fpcr::new(1u32 << 22);
+        for opc in [8u32, 11] {
+            core.ctx_mut().v[1] = u128::from(2.5f32.to_bits());
+            run_one(&mut core, enc_fp1(0, opc, 1, 0));
+            assert_eq!(core.ctx().v[0], u128::from(2.0f32.to_bits()));
+
+            core.ctx_mut().v[1] = u128::from(2.5f64.to_bits());
+            run_one(&mut core, enc_fp1(1, opc, 1, 0));
+            assert_eq!(core.ctx().v[0], u128::from(2.0f64.to_bits()));
         }
     }
 }

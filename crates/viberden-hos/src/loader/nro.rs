@@ -357,6 +357,7 @@ where
         unmapped_paddrs: Vec::new(),
         abort_errors: Vec::new(),
     })?;
+    validate_plan_containment(page_table, &plan)?;
 
     // Step 1: reserve all segments as PendingZero inside KPageTable.
     let mut reservations: Vec<FreshMapReservation> = Vec::with_capacity(plan.segments.len());
@@ -411,23 +412,12 @@ where
 
     // Pre-validate published epoch monotonicity and all (reservation, receipt) pairs before
     // committing segment 0 so no partial mapping can remain in KPageTable or PublishedPageTable.
-    if published.current_epoch() > page_table.epoch() {
-        let current = published.current_epoch();
-        let proposed = page_table.epoch();
+    if let Err(err) = validate_pre_commit(page_table, published, &reservations, &receipts) {
         return Err(abort_with_error(
             page_table,
             reservations,
-            LoaderError::PageTable(PageTableError::NonMonotonicEpoch { current, proposed }),
+            LoaderError::PageTable(err),
         ));
-    }
-    for (res, receipt) in reservations.iter().zip(receipts.iter()) {
-        if receipt.paddr != res.paddr || receipt.len != res.len || receipt.kind != res.zero_kind {
-            return Err(abort_with_error(
-                page_table,
-                reservations,
-                LoaderError::PageTable(PageTableError::PendingZeroMismatch),
-            ));
-        }
     }
 
     // Step 3: commit all reservations and publish MappingChangeBatches.
@@ -505,6 +495,45 @@ fn parse_mod0(data: &[u8], mod_offset: u32, image_size: u64) -> Result<Mod0Heade
         eh_frame_hdr_end_offset,
         runtime_module_offset,
     })
+}
+
+fn validate_plan_containment(
+    page_table: &KPageTable,
+    plan: &NroLoadPlan,
+) -> Result<(), NroLoadError> {
+    for seg in &plan.segments {
+        if !page_table.can_contain(seg.va, seg.mem_size, seg.state) {
+            return Err(NroLoadError {
+                cause: LoaderError::PageTable(PageTableError::InvalidMemoryRegion {
+                    addr: seg.va,
+                    len: seg.mem_size,
+                }),
+                unmapped_paddrs: Vec::new(),
+                abort_errors: Vec::new(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_pre_commit(
+    page_table: &KPageTable,
+    published: &PublishedPageTable,
+    reservations: &[FreshMapReservation],
+    receipts: &[ZeroedPhysicalReceipt],
+) -> Result<(), PageTableError> {
+    if published.current_epoch() > page_table.epoch() {
+        return Err(PageTableError::NonMonotonicEpoch {
+            current: published.current_epoch(),
+            proposed: page_table.epoch(),
+        });
+    }
+    for (res, receipt) in reservations.iter().zip(receipts.iter()) {
+        if receipt.paddr != res.paddr || receipt.len != res.len || receipt.kind != res.zero_kind {
+            return Err(PageTableError::PendingZeroMismatch);
+        }
+    }
+    Ok(())
 }
 
 fn abort_with_error(
@@ -1292,5 +1321,84 @@ mod tests {
             vec![(GuestPAddr::new(0x9000), ByteLen::new(0x1000))]
         );
         assert_eq!(abort_errors, vec![PageTableError::PendingZeroMismatch]);
+    }
+
+    #[test]
+    fn nro_loader_rejects_bss_overflowing_code_range_before_allocation_and_accepts_exact_fit() {
+        let raw = build_synthetic_nro(false, false, 0x1000, 0x1000);
+        let img = NroImage::parse(&raw).unwrap();
+        let base_va = GuestVAddr::new(HOS_ASLR_START_39);
+        let data_va = GuestVAddr::new(base_va.get().saturating_add(0x1000));
+        let bss_va = GuestVAddr::new(base_va.get().saturating_add(0x2000));
+
+        // 0x1000 text + 0x1000 data + 0x1000 BSS = 0x3000 total; code_range of 0x2000 must fail
+        // before any allocation, epoch advance, or page-table / published-table mutation.
+        let (mut pt, mut published) = make_page_table(base_va.get(), 0x2000);
+        let epoch_before = pt.epoch();
+        let mut alloc_calls = 0usize;
+        let mut populate_calls = 0usize;
+        let err = load_nro_into_page_table(
+            &mut pt,
+            &mut published,
+            &img,
+            &raw,
+            base_va,
+            |_| {
+                alloc_calls = alloc_calls.saturating_add(1);
+                Some(GuestPAddr::new(0x1000))
+            },
+            |paddr, len, kind, _, _| {
+                populate_calls = populate_calls.saturating_add(1);
+                Ok(ZeroedPhysicalReceipt { paddr, len, kind })
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err.cause,
+            LoaderError::PageTable(PageTableError::InvalidMemoryRegion {
+                addr: data_va,
+                len: ByteLen::new(0x2000),
+            })
+        );
+        assert_eq!(err.unmapped_paddrs, Vec::new());
+        assert_eq!(err.abort_errors, Vec::new());
+        assert_eq!(alloc_calls, 0);
+        assert_eq!(populate_calls, 0);
+        assert_eq!(pt.epoch(), epoch_before);
+        assert_eq!(pt.stats().pending_zero_count, 0);
+        assert!(published.is_empty());
+        assert_eq!(published.current_epoch(), epoch_before);
+        assert_eq!(pt.query_memory(base_va).0.state(), Some(MemoryState::Free));
+        assert_eq!(pt.query_memory(bss_va).0.state(), Some(MemoryState::Free));
+
+        // Exact boundary: code_range of 0x3000 fits text (0x1000) + data (0x1000) + BSS (0x1000).
+        let (mut pt_ok, mut pub_ok) = make_page_table(base_va.get(), 0x3000);
+        let mut next_pa = 0x1000u64;
+        let res = load_nro_into_page_table(
+            &mut pt_ok,
+            &mut pub_ok,
+            &img,
+            &raw,
+            base_va,
+            |len| {
+                let pa = next_pa;
+                next_pa = next_pa.saturating_add(len.get());
+                Some(GuestPAddr::new(pa))
+            },
+            |paddr, len, kind, _, _| Ok(ZeroedPhysicalReceipt { paddr, len, kind }),
+        )
+        .unwrap();
+
+        assert_eq!(res.plan.total_size, ByteLen::new(0x3000));
+        assert_eq!(res.batches.len(), 2);
+        assert_eq!(
+            pt_ok.query_memory(base_va).0.state(),
+            Some(MemoryState::Code)
+        );
+        assert_eq!(
+            pt_ok.query_memory(bss_va).0.state(),
+            Some(MemoryState::CodeData)
+        );
     }
 }

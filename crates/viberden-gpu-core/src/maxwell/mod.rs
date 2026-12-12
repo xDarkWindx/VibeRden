@@ -20,8 +20,9 @@ pub mod puller;
 pub mod reg_file;
 
 pub use dma::{
-    DmaClearOp, DmaCopyKind, DmaCopyOp, DmaOperandLayout, DmaQueryReport, DmaRemapPayload,
-    I2mLayout, I2mUploadOp, MaxwellDmaState, MaxwellI2mState, block_linear_footprint_bytes,
+    DmaClearOp, DmaCopyKind, DmaCopyOp, DmaInterruptType, DmaOperandLayout, DmaQueryReport,
+    DmaRemapPayload, I2mLayout, I2mUploadOp, MaxwellDmaState, MaxwellI2mState,
+    block_linear_footprint_bytes,
 };
 pub use engine_2d::{
     FERMI_2D_DIRTY_WORDS, FERMI_2D_REG_COUNT, Fermi2dEngine, Fermi2dFilter, Fermi2dRect,
@@ -276,6 +277,10 @@ pub struct PullerCounters {
     pub dma_clears: u64,
     /// DMA semaphore/query report operations emitted.
     pub dma_queries: u64,
+    /// DMA interrupt operations emitted.
+    pub dma_interrupts: u64,
+    /// Standalone DMA flush operations emitted.
+    pub dma_flushes: u64,
     /// Malformed commands or invalid states rejected.
     pub errors_rejected: u64,
 }
@@ -306,6 +311,17 @@ pub enum MaxwellOpKind {
     DmaClear(Box<DmaClearOp>),
     /// Maxwell DMA (`0xB0B5`) 4-byte or 16-byte semaphore/query release.
     DmaQueryReport(DmaQueryReport),
+    /// Maxwell DMA (`0xB0B5`) blocking or non-blocking interrupt notification.
+    DmaInterrupt {
+        /// Decoded interrupt mode (`Blocking` or `NonBlocking`).
+        interrupt_type: DmaInterruptType,
+        /// Preserved `LAUNCH_DMA.flush_enable` bit (`exact` coherence already guarantees
+        /// visibility while preserving the bit for the `Back`).
+        flush_enable: bool,
+    },
+    /// Standalone Maxwell DMA (`0xB0B5`) flush (`flush_enable` without transfer, query, or
+    /// interrupt).
+    DmaFlush,
     /// Forwarded method for downstream engines (`Maxwell3d`, `Fermi2d`, `MaxwellCompute`).
     EngineMethod(EngineMethodDispatch),
 }

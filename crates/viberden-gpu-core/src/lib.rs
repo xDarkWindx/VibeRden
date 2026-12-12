@@ -11,8 +11,8 @@ pub mod vrtrace;
 pub use viberden_policy::PresentFilterMode;
 
 pub use maxwell::{
-    DirtyMask, FERMI_2D_DIRTY_WORDS, FERMI_2D_REG_COUNT, Fermi2dEngine, Fermi2dFilter, Fermi2dRect,
-    Fermi2dSurface, Fermi2dSurfaceLayout, LOAD_MME_INSTRUCTION_RAM,
+    DirtyMask, DmaInterruptType, FERMI_2D_DIRTY_WORDS, FERMI_2D_REG_COUNT, Fermi2dEngine,
+    Fermi2dFilter, Fermi2dRect, Fermi2dSurface, Fermi2dSurfaceLayout, LOAD_MME_INSTRUCTION_RAM,
     LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
     LOAD_MME_START_ADDRESS_RAM_POINTER, MAXWELL_3D_DIRTY_WORDS, MAXWELL_3D_REG_COUNT,
     MAXWELL_3D_SHADOW_RAM_CONTROL, MME_CODE_WORDS, MME_MACRO_COUNT, Maxwell2dBlitOp,

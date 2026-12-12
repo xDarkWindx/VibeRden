@@ -2,7 +2,7 @@
 
 use viberden_hw_spec::maxwell::{
     DmaBlockSize, DmaMemoryLayout, DmaRemapControl, DmaRemapSwizzle, DmaSemaphoreType,
-    DmaTransferType, LaunchDma, MaxwellEngineClass, dma_reg, i2m_reg,
+    DmaTransferType, LaunchDma, MaxwellEngineClass, MaxwellSpecError, dma_reg, i2m_reg,
 };
 use viberden_types::{ByteLen, GpuVAddr};
 
@@ -123,7 +123,7 @@ pub struct I2mUploadOp {
     pub bytes: Box<[u8]>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ActiveI2mUpload {
     dst_va: GpuVAddr,
     layout: I2mLayout,
@@ -132,8 +132,9 @@ struct ActiveI2mUpload {
     buffer: Vec<u8>,
 }
 
-/// Pure register state and fragmentation-invariant inline upload accumulator for I2M (`0xA140`).
-#[derive(Debug, Default)]
+/// Pure register state and fragmentation-invariant inline upload accumulator for I2M (`0xA140`)
+/// and Maxwell 3D (`0xB197`) inline uploads.
+#[derive(Debug, Default, Clone)]
 pub struct MaxwellI2mState {
     line_length_in: u32,
     line_count: u32,
@@ -345,6 +346,35 @@ impl MaxwellI2mState {
     }
 }
 
+/// Maxwell DMA (`0xB0B5`) interrupt mode (`LAUNCH_DMA` bits `[5..7)`, `maxwell_dma.h:154-158`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DmaInterruptType {
+    /// No interrupt (`0`).
+    None = 0,
+    /// Blocking interrupt (`1`).
+    Blocking = 1,
+    /// Non-blocking interrupt (`2`).
+    NonBlocking = 2,
+}
+
+impl DmaInterruptType {
+    /// Decodes a 2-bit `LAUNCH_DMA.interrupt_type` value, failing closed on reserved code `3`.
+    pub fn try_from_u8(raw: u8) -> Result<Self, MaxwellFrontError> {
+        match raw {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Blocking),
+            2 => Ok(Self::NonBlocking),
+            other => Err(MaxwellFrontError::Spec(
+                MaxwellSpecError::InvalidEnumField {
+                    field: "dma_interrupt_type",
+                    raw: u32::from(other),
+                },
+            )),
+        }
+    }
+}
+
 /// Transfer layout pair for a [`DmaCopyOp`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DmaCopyKind {
@@ -423,6 +453,10 @@ pub struct DmaCopyOp {
     pub remap: Option<DmaRemapPayload>,
     /// Multi-line transfer mode flag.
     pub multi_line: bool,
+    /// Preserved `LAUNCH_DMA.flush_enable` bit (`bit 2`) for the `Back`.
+    ///
+    /// `exact` coherence already guarantees visibility; this field preserves the guest bit.
+    pub flush_enable: bool,
 }
 
 /// Decoded Maxwell DMA (`0xB0B5`) constant-fill clear operation (`remap_enable` without `SRC_*`).
@@ -446,6 +480,10 @@ pub struct DmaClearOp {
     pub remap: DmaRemapControl,
     /// Multi-line transfer mode flag.
     pub multi_line: bool,
+    /// Preserved `LAUNCH_DMA.flush_enable` bit (`bit 2`) for the `Back`.
+    ///
+    /// `exact` coherence already guarantees visibility; this field preserves the guest bit.
+    pub flush_enable: bool,
 }
 
 /// Decoded Maxwell DMA (`0xB0B5`) 4-byte or 16-byte semaphore/query release.
@@ -466,11 +504,16 @@ pub(crate) enum DmaTransferOutcome {
     Clear(DmaClearOp, GpuVAddrRange),
 }
 
-/// Combined transfer + semaphore release emitted by a `LAUNCH_DMA` write.
+/// Combined transfer + semaphore release + interrupt/flush state emitted by a `LAUNCH_DMA` write.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DmaLaunchOutcome {
     pub transfer: Option<DmaTransferOutcome>,
     pub query: Option<(DmaQueryReport, GpuVAddrRange)>,
+    pub interrupt: Option<DmaInterruptType>,
+    /// Preserved `LAUNCH_DMA.flush_enable` bit (`bit 2`) for the `Back`.
+    ///
+    /// `exact` coherence already guarantees visibility; this field preserves the guest bit.
+    pub flush_enable: bool,
 }
 
 /// Pure register state for Maxwell DMA (`0xB0B5`).
@@ -562,6 +605,10 @@ impl MaxwellDmaState {
                 "DMA semaphore reduction is not supported",
             ));
         }
+        let interrupt = match DmaInterruptType::try_from_u8(launch.interrupt_type)? {
+            DmaInterruptType::None => None,
+            kind @ (DmaInterruptType::Blocking | DmaInterruptType::NonBlocking) => Some(kind),
+        };
 
         let transfer = if launch.transfer_type == DmaTransferType::None {
             None
@@ -575,7 +622,12 @@ impl MaxwellDmaState {
             DmaSemaphoreType::ReleaseFourWord => Some(self.decode_query(ByteLen::new(16))?),
         };
 
-        Ok(DmaLaunchOutcome { transfer, query })
+        Ok(DmaLaunchOutcome {
+            transfer,
+            query,
+            interrupt,
+            flush_enable: launch.flush_enable,
+        })
     }
 
     fn decode_transfer(&self, launch: LaunchDma) -> Result<DmaTransferOutcome, MaxwellFrontError> {
@@ -627,6 +679,7 @@ impl MaxwellDmaState {
                 const_b: self.remap_const_b,
                 remap,
                 multi_line: launch.multi_line_enable,
+                flush_enable: launch.flush_enable,
             },
             write_range,
         ))
@@ -683,6 +736,7 @@ impl MaxwellDmaState {
                     const_b: self.remap_const_b,
                 }),
                 multi_line: launch.multi_line_enable,
+                flush_enable: launch.flush_enable,
             },
             read_range,
             write_range,
@@ -1717,5 +1771,61 @@ mod tests {
                 .is_err()
         );
         assert_eq!(i2m.active_progress(), None);
+    }
+
+    #[test]
+    fn dma_interrupt_type_and_clear_flush_enable() {
+        use super::DmaInterruptType;
+        use viberden_hw_spec::maxwell::MaxwellSpecError;
+
+        assert_eq!(DmaInterruptType::try_from_u8(0), Ok(DmaInterruptType::None));
+        assert_eq!(
+            DmaInterruptType::try_from_u8(1),
+            Ok(DmaInterruptType::Blocking)
+        );
+        assert_eq!(
+            DmaInterruptType::try_from_u8(2),
+            Ok(DmaInterruptType::NonBlocking)
+        );
+        assert_eq!(
+            DmaInterruptType::try_from_u8(3),
+            Err(MaxwellFrontError::Spec(
+                MaxwellSpecError::InvalidEnumField {
+                    field: "dma_interrupt_type",
+                    raw: 3,
+                }
+            ))
+        );
+
+        let mut dma = MaxwellDmaState::default();
+        for (reg, val) in [
+            (dma_reg::OFFSET_OUT_HIGH, 0),
+            (dma_reg::OFFSET_OUT_LOW, 0x0001_0000),
+            (dma_reg::LINE_LENGTH_IN, 4),
+            (dma_reg::REMAP_CONST_A, 0xDEAD_BEEF),
+            (dma_reg::REMAP_COMPONENTS, pack_remap([4, 4, 4, 4], 4, 1, 1)),
+        ] {
+            assert!(dma.call_method(reg, val).is_ok());
+        }
+        let clear_no_flush = dma.call_method(dma_reg::LAUNCH_DMA, 1 | (1 << 10));
+        assert!(matches!(
+            clear_no_flush,
+            Ok(outcome)
+                if !outcome.flush_enable
+                    && matches!(
+                        outcome.transfer,
+                        Some(DmaTransferOutcome::Clear(clear, _)) if !clear.flush_enable
+                    )
+        ));
+        let clear_with_flush = dma.call_method(dma_reg::LAUNCH_DMA, 1 | (1 << 2) | (1 << 10));
+        assert!(matches!(
+            clear_with_flush,
+            Ok(outcome)
+                if outcome.flush_enable
+                    && matches!(
+                        outcome.transfer,
+                        Some(DmaTransferOutcome::Clear(clear, _)) if clear.flush_enable
+                    )
+        ));
     }
 }

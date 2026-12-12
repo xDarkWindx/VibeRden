@@ -3,7 +3,7 @@
 //! Register word offsets verified against `Vibeden/src/video_core/engines/maxwell_3d.h` and
 //! `NVIDIA/open-gpu-doc/classes/3d/clb197.h`.
 
-use viberden_hw_spec::maxwell::{MaxwellEngineClass, MaxwellSpecError};
+use viberden_hw_spec::maxwell::{MaxwellEngineClass, MaxwellSpecError, i2m_reg};
 use viberden_memory_model::WritePos;
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, ImageHandle};
 
@@ -12,10 +12,10 @@ use crate::pipeline::{
 };
 
 use super::{
-    EngineMethodDispatch, LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER,
+    EngineMethodDispatch, I2mUploadOp, LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER,
     LOAD_MME_START_ADDRESS_RAM, LOAD_MME_START_ADDRESS_RAM_POINTER, MAXWELL_3D_DIRTY_WORDS,
     MAXWELL_3D_REG_COUNT, MAXWELL_3D_SHADOW_RAM_CONTROL, MME_MACRO_COUNT, MaxwellFrontError,
-    MaxwellMmeState, MmeEmittedMethod, MmeLimits, RegisterBank, ShadowRamControl,
+    MaxwellI2mState, MaxwellMmeState, MmeEmittedMethod, MmeLimits, RegisterBank, ShadowRamControl,
     block_linear_footprint_bytes, combine_gpu_va_40, depth_format_bpp, make_gpu_range,
     reg_file::Maxwell3dProvisionalView, render_target_format_bpp,
 };
@@ -105,6 +105,7 @@ pub mod maxwell3d_reg {
 }
 
 const MAX_MACRO_PARAMS: usize = 4096;
+const DEFAULT_MAX_INLINE_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
 const NUM_RENDER_TARGETS: usize = 8;
 const NUM_VERTEX_STREAMS: usize = 32;
 const NUM_SHADER_STAGES: usize = 6;
@@ -302,6 +303,8 @@ pub enum Maxwell3dOpKind {
         /// Triggering Maxwell 3D method word offset.
         method: u16,
     },
+    /// Completed inline-to-memory upload (`0x0060..=0x006D` on Maxwell 3D `0xB197`).
+    InlineUpload(I2mUploadOp),
 }
 
 /// Value-boundary GPU operation emitted by [`Maxwell3dEngine`].
@@ -328,7 +331,7 @@ impl Maxwell3dOp {
     ///
     /// Returns `Ok(Some(decision))` for render-pass operations (`ClearSurface`, `DrawArrays`,
     /// `DrawIndexed`) and `Ok(None)` for non-render-pass operations (`SemaphoreReport`,
-    /// `Syncpoint`, `Barrier`).
+    /// `Syncpoint`, `Barrier`, `InlineUpload`).
     pub fn evaluate_pass_tracker(
         &self,
         tracker: &mut PassTracker,
@@ -369,31 +372,57 @@ impl Maxwell3dOp {
             }
             Maxwell3dOpKind::SemaphoreReport { .. }
             | Maxwell3dOpKind::Syncpoint { .. }
-            | Maxwell3dOpKind::Barrier { .. } => Ok(None),
+            | Maxwell3dOpKind::Barrier { .. }
+            | Maxwell3dOpKind::InlineUpload(_) => Ok(None),
         }
     }
 }
 
-/// Pure Maxwell 3D (`0xB197`) engine owning its shadow register bank and MME state.
+/// Pure Maxwell 3D (`0xB197`) engine owning its shadow register bank, MME state, and inline upload
+/// state.
 #[derive(Debug, Clone)]
 pub struct Maxwell3dEngine {
     regs: RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
     mme: MaxwellMmeState,
+    upload: MaxwellI2mState,
+    max_upload_bytes: usize,
     pending_macro: Option<u16>,
     macro_params: Vec<u32>,
     draw_indexed: bool,
 }
 
 impl Maxwell3dEngine {
-    /// Creates a clean Maxwell 3D engine with validated MME execution ceilings.
+    /// Creates a clean Maxwell 3D engine with validated MME execution ceilings and default 4 MiB
+    /// inline upload ceiling.
     pub fn new(mme_limits: MmeLimits) -> Result<Self, MaxwellFrontError> {
+        Self::with_max_upload_bytes(mme_limits, DEFAULT_MAX_INLINE_UPLOAD_BYTES)
+    }
+
+    /// Creates a clean Maxwell 3D engine with explicit inline upload byte ceiling.
+    pub fn with_max_upload_bytes(
+        mme_limits: MmeLimits,
+        max_upload_bytes: usize,
+    ) -> Result<Self, MaxwellFrontError> {
+        if max_upload_bytes == 0 {
+            return Err(MaxwellFrontError::InvalidLimit(
+                "max_i2m_upload_bytes must be > 0",
+            ));
+        }
         Ok(Self {
             regs: RegisterBank::new(),
             mme: MaxwellMmeState::new(mme_limits)?,
+            upload: MaxwellI2mState::default(),
+            max_upload_bytes,
             pending_macro: None,
             macro_params: Vec::new(),
             draw_indexed: false,
         })
+    }
+
+    /// Returns `Some((written_bytes, expected_bytes))` if an inline upload is still in flight.
+    #[must_use]
+    pub fn active_upload_progress(&self) -> Option<(usize, usize)> {
+        self.upload.active_progress()
     }
 
     /// Returns a shared reference to the Maxwell 3D shadow register bank.
@@ -529,6 +558,7 @@ impl Maxwell3dEngine {
         let regs_snapshot = Box::new(self.regs.clone());
         let draw_indexed_snapshot = self.draw_indexed;
         let mme_snapshot = Box::new(self.mme.clone());
+        let upload_snapshot = Box::new(self.upload.clone());
         let start_out = out.len();
         for item in emitted {
             if usize::from(item.method) >= MAXWELL_3D_REG_COUNT {
@@ -539,6 +569,7 @@ impl Maxwell3dEngine {
                 self.regs = *regs_snapshot;
                 self.draw_indexed = draw_indexed_snapshot;
                 self.mme = *mme_snapshot;
+                self.upload = *upload_snapshot;
                 out.truncate(start_out);
                 return Err(err);
             }
@@ -602,6 +633,22 @@ impl Maxwell3dEngine {
         out: &mut Vec<Maxwell3dOp>,
     ) -> Result<(), MaxwellFrontError> {
         match method {
+            i2m_reg::LINE_LENGTH_IN..=i2m_reg::LOAD_INLINE_DATA => {
+                if let Some((upload, write_range)) =
+                    self.upload
+                        .call_method(method, resolved, self.max_upload_bytes)?
+                {
+                    out.push(Maxwell3dOp {
+                        pos,
+                        channel,
+                        reads: Vec::new(),
+                        bound_attachments: Vec::new(),
+                        actually_written_attachments: Vec::new(),
+                        guest_memory_writes: vec![write_range],
+                        kind: Maxwell3dOpKind::InlineUpload(upload),
+                    });
+                }
+            }
             maxwell3d_reg::INDEX_BUFFER_COUNT => {
                 self.draw_indexed = true;
             }
@@ -2436,6 +2483,177 @@ mod tests {
                 method: maxwell3d_reg::WAIT_FOR_IDLE,
             }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn inline_upload_via_puller_and_maxwell3d_emits_exact_payload_and_write_range()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use viberden_hw_spec::maxwell::{MethodHeader, SubmissionMode, i2m_reg, puller_method};
+
+        use crate::maxwell::{I2mLayout, I2mUploadOp, MaxwellOpKind, Puller, PullerLimits};
+
+        let mut puller = Puller::new(PullerLimits::default())?;
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let channel = ch()?;
+        let hdr =
+            |mode: SubmissionMode, sub: u8, method: u16, count: u16| -> Result<u32, &'static str> {
+                MethodHeader {
+                    mode,
+                    subchannel: sub,
+                    method,
+                    arg_or_count: count,
+                }
+                .encode()
+                .ok_or("bad header")
+            };
+
+        let mut stream = Vec::new();
+        stream.push(hdr(
+            SubmissionMode::Increasing,
+            0,
+            puller_method::SET_OBJECT,
+            1,
+        )?);
+        stream.push(MaxwellEngineClass::Maxwell3d as u32);
+        // Methods 0x60..=0x64 = [4, 1, 0, 0x10000, 4]
+        stream.push(hdr(
+            SubmissionMode::Increasing,
+            0,
+            i2m_reg::LINE_LENGTH_IN,
+            5,
+        )?);
+        stream.extend_from_slice(&[4, 1, 0, 0x10000, 4]);
+        // Methods 0x6C..=0x6D = [1, 0x11223344]
+        stream.push(hdr(SubmissionMode::Increasing, 0, i2m_reg::LAUNCH_EXEC, 2)?);
+        stream.extend_from_slice(&[1, 0x1122_3344]);
+
+        let mut puller_ops = Vec::new();
+        puller.push_words(channel, WorkSeq::new(1), &stream, &mut puller_ops)?;
+        puller.finish_submit()?;
+
+        let mut ops_3d = Vec::new();
+        for op in puller_ops {
+            if let MaxwellOpKind::EngineMethod(d) = op.kind {
+                eng.call_method(op.pos, op.channel, d, &mut ops_3d)?;
+            }
+        }
+        assert_eq!(eng.active_upload_progress(), None);
+        assert_eq!(ops_3d.len(), 1);
+        let Some(op) = ops_3d.first() else {
+            return Err("expected 1 op".into());
+        };
+        let expected_range = GpuVAddrRange::new(GpuVAddr::new(0x10000), ByteLen::new(4))?;
+        assert_eq!(op.guest_memory_writes, vec![expected_range]);
+        assert_eq!(op.reads.len(), 0);
+        assert_eq!(op.bound_attachments.len(), 0);
+        assert_eq!(op.actually_written_attachments.len(), 0);
+        assert_eq!(
+            op.kind,
+            Maxwell3dOpKind::InlineUpload(I2mUploadOp {
+                dst_va: GpuVAddr::new(0x10000),
+                layout: I2mLayout::Linear {
+                    pitch: 4,
+                    line_length: 4,
+                    line_count: 1,
+                },
+                bytes: vec![0x44, 0x33, 0x22, 0x11].into_boxed_slice(),
+            })
+        );
+        let dummy_img = ImageHandle::from_raw_parts(1, 1).ok_or("bad image handle")?;
+        let mut tracker = PassTracker::new();
+        assert_eq!(op.evaluate_pass_tracker(&mut tracker, |_| dummy_img)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn inline_upload_fragmented_across_is_last_call_matches_single_packet()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use viberden_hw_spec::maxwell::i2m_reg;
+
+        let mut eng_single = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops_single = Vec::new();
+        for (m, v) in [
+            (i2m_reg::LINE_LENGTH_IN, 8),
+            (i2m_reg::LINE_COUNT, 1),
+            (i2m_reg::DST_ADDR_HIGH, 0),
+            (i2m_reg::DST_ADDR_LOW, 0x20000),
+            (i2m_reg::DST_PITCH, 8),
+            (i2m_reg::LAUNCH_EXEC, 1),
+        ] {
+            write_reg(&mut eng_single, m, v, &mut ops_single)?;
+        }
+        assert_eq!(eng_single.active_upload_progress(), Some((0, 8)));
+
+        // Non-increasing multi-word packet: first word has is_last_call = false, second has true.
+        eng_single.call_method(
+            pos(10),
+            ch()?,
+            dispatch(i2m_reg::LOAD_INLINE_DATA, 0x0403_0201, false),
+            &mut ops_single,
+        )?;
+        assert_eq!(eng_single.active_upload_progress(), Some((4, 8)));
+        assert_eq!(ops_single.len(), 0);
+
+        eng_single.call_method(
+            pos(11),
+            ch()?,
+            dispatch(i2m_reg::LOAD_INLINE_DATA, 0x0807_0605, true),
+            &mut ops_single,
+        )?;
+        assert_eq!(eng_single.active_upload_progress(), None);
+        assert_eq!(ops_single.len(), 1);
+        let Some(single_op) = ops_single.first() else {
+            return Err("expected 1 single op".into());
+        };
+        let expected_range = GpuVAddrRange::new(GpuVAddr::new(0x20000), ByteLen::new(8))?;
+        assert_eq!(single_op.guest_memory_writes, vec![expected_range]);
+        assert!(matches!(
+            &single_op.kind,
+            Maxwell3dOpKind::InlineUpload(up)
+                if up.bytes.as_ref() == [1, 2, 3, 4, 5, 6, 7, 8]
+        ));
+
+        // Split across two separate 1-word packets (both is_last_call = true) produces identical op kind.
+        let mut eng_split = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops_split = Vec::new();
+        for (m, v) in [
+            (i2m_reg::LINE_LENGTH_IN, 8),
+            (i2m_reg::LINE_COUNT, 1),
+            (i2m_reg::DST_ADDR_HIGH, 0),
+            (i2m_reg::DST_ADDR_LOW, 0x20000),
+            (i2m_reg::DST_PITCH, 8),
+            (i2m_reg::LAUNCH_EXEC, 1),
+            (i2m_reg::LOAD_INLINE_DATA, 0x0403_0201),
+            (i2m_reg::LOAD_INLINE_DATA, 0x0807_0605),
+        ] {
+            write_reg(&mut eng_split, m, v, &mut ops_split)?;
+        }
+        assert_eq!(ops_split.len(), 1);
+        let Some(split_op) = ops_split.first() else {
+            return Err("expected 1 split op".into());
+        };
+        assert_eq!(split_op.kind, single_op.kind);
+        assert_eq!(split_op.guest_memory_writes, single_op.guest_memory_writes);
+
+        // Zero upload limit fails closed, and macro rollback restores inline upload state.
+        assert!(matches!(
+            Maxwell3dEngine::with_max_upload_bytes(MmeLimits::default(), 0),
+            Err(MaxwellFrontError::InvalidLimit(
+                "max_i2m_upload_bytes must be > 0"
+            ))
+        ));
+        let failing_upload_macro = [
+            mme_set_addr_and_send_param(i2m_reg::LINE_LENGTH_IN, false),
+            mme_set_addr_and_send_param(i2m_reg::LINE_COUNT, false),
+            mme_set_addr_and_send_param(i2m_reg::DST_ADDR_LOW, false),
+            mme_set_addr_and_send_param(i2m_reg::LAUNCH_EXEC, false),
+            mme_set_addr_and_send_param(MAXWELL_3D_SHADOW_RAM_CONTROL, true),
+            mme_nop(),
+        ];
+        upload_macro(&mut eng_split, 4, 80, &failing_upload_macro, &mut ops_split)?;
+        assert!(run_macro(&mut eng_split, 4, &[0, 8, 1, 0x30000, 1, 5], &mut ops_split).is_err());
+        assert_eq!(eng_split.active_upload_progress(), None);
         Ok(())
     }
 

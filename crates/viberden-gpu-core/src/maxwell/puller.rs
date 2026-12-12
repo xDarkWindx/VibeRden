@@ -685,6 +685,8 @@ impl Puller {
         start_len: usize,
         out: &mut Vec<MaxwellOp>,
     ) -> Result<(), MaxwellFrontError> {
+        let had_transfer = outcome.transfer.is_some();
+        let had_query = outcome.query.is_some();
         if let Some(transfer) = outcome.transfer {
             match transfer {
                 DmaTransferOutcome::Copy(copy, read_range, write_range) => {
@@ -721,6 +723,32 @@ impl Puller {
                 Vec::new(),
                 vec![write_range],
                 MaxwellOpKind::DmaQueryReport(report),
+                start_len,
+                out,
+            )?;
+        }
+        if let Some(interrupt_type) = outcome.interrupt {
+            self.counters.dma_interrupts = self.counters.dma_interrupts.saturating_add(1);
+            self.emit_op(
+                channel,
+                work_seq,
+                Vec::new(),
+                Vec::new(),
+                MaxwellOpKind::DmaInterrupt {
+                    interrupt_type,
+                    flush_enable: outcome.flush_enable,
+                },
+                start_len,
+                out,
+            )?;
+        } else if !had_transfer && !had_query && outcome.flush_enable {
+            self.counters.dma_flushes = self.counters.dma_flushes.saturating_add(1);
+            self.emit_op(
+                channel,
+                work_seq,
+                Vec::new(),
+                Vec::new(),
+                MaxwellOpKind::DmaFlush,
                 start_len,
                 out,
             )?;
@@ -1871,6 +1899,152 @@ mod tests {
     }
 
     #[test]
+    fn puller_dma_interrupt_and_flush_distinguish_launch_modes() -> Result<(), MaxwellFrontError> {
+        let ch = test_channel(8);
+        let run_launch = |launch_word: u32| -> Result<
+            (Vec<MaxwellOp>, crate::maxwell::PullerCounters),
+            MaxwellFrontError,
+        > {
+            let mut puller = new_test_puller(PullerLimits::default());
+            let mut stream = Vec::new();
+            push_inc(
+                &mut stream,
+                2,
+                puller_method::SET_OBJECT,
+                &[MaxwellEngineClass::MaxwellDma as u32],
+            );
+            push_inc(
+                &mut stream,
+                2,
+                dma_reg::OFFSET_IN_HIGH,
+                &[0, 0x1000, 0, 0x2000, 0, 0, 4],
+            );
+            push_inc(&mut stream, 2, dma_reg::LAUNCH_DMA, &[launch_word]);
+            let mut ops = Vec::new();
+            puller.push_words(ch, WorkSeq::new(1), &stream, &mut ops)?;
+            puller.finish_submit()?;
+            Ok((ops, puller.counters()))
+        };
+
+        let (ops_plain, cnt_plain) = run_launch(0x181)?;
+        let (ops_blocking, cnt_blocking) = run_launch(0x1A1)?;
+        let (ops_nonblocking, cnt_nonblocking) = run_launch(0x1C1)?;
+        let (ops_flush, cnt_flush) = run_launch(0x185)?;
+
+        // All four LAUNCH_DMA encodings produce pairwise distinct MaxwellOp vectors.
+        let all = [&ops_plain, &ops_blocking, &ops_nonblocking, &ops_flush];
+        for (i, lhs) in all.iter().enumerate() {
+            for (j, rhs) in all.iter().enumerate() {
+                if i != j {
+                    assert_ne!(lhs, rhs, "launch modes {i} and {j} must differ");
+                }
+            }
+        }
+
+        assert_eq!(ops_plain.len(), 2);
+        assert!(matches!(
+            ops_plain.get(1).map(|o| &o.kind),
+            Some(MaxwellOpKind::DmaCopy(copy)) if !copy.flush_enable
+        ));
+        assert_eq!(cnt_plain.dma_copies, 1);
+        assert_eq!(cnt_plain.dma_interrupts, 0);
+        assert_eq!(cnt_plain.dma_flushes, 0);
+
+        assert_eq!(ops_blocking.len(), 3);
+        assert_eq!(
+            ops_blocking.get(2).map(|o| &o.kind),
+            Some(&MaxwellOpKind::DmaInterrupt {
+                interrupt_type: crate::maxwell::DmaInterruptType::Blocking,
+                flush_enable: false,
+            })
+        );
+        assert_eq!(cnt_blocking.dma_interrupts, 1);
+        assert_eq!(cnt_blocking.dma_flushes, 0);
+
+        assert_eq!(ops_nonblocking.len(), 3);
+        assert_eq!(
+            ops_nonblocking.get(2).map(|o| &o.kind),
+            Some(&MaxwellOpKind::DmaInterrupt {
+                interrupt_type: crate::maxwell::DmaInterruptType::NonBlocking,
+                flush_enable: false,
+            })
+        );
+        assert_eq!(cnt_nonblocking.dma_interrupts, 1);
+
+        assert_eq!(ops_flush.len(), 2);
+        assert!(matches!(
+            ops_flush.get(1).map(|o| &o.kind),
+            Some(MaxwellOpKind::DmaCopy(copy)) if copy.flush_enable
+        ));
+        assert_eq!(cnt_flush.dma_flushes, 0);
+
+        // Reserved interrupt_type == 3 fails closed.
+        assert_eq!(
+            run_launch(0x1E1),
+            Err(MaxwellFrontError::Spec(
+                MaxwellSpecError::InvalidEnumField {
+                    field: "dma_interrupt_type",
+                    raw: 3,
+                }
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn puller_dma_no_transfer_interrupt_and_flush_ops() {
+        let ch = test_channel(8);
+        let mut puller = new_test_puller(PullerLimits::default());
+        let mut stream = Vec::new();
+        push_inc(
+            &mut stream,
+            2,
+            puller_method::SET_OBJECT,
+            &[MaxwellEngineClass::MaxwellDma as u32],
+        );
+        push_inc(&mut stream, 2, dma_reg::LAUNCH_DMA, &[1 << 5]);
+        push_inc(&mut stream, 2, dma_reg::LAUNCH_DMA, &[(2 << 5) | (1 << 2)]);
+        push_inc(&mut stream, 2, dma_reg::LAUNCH_DMA, &[1 << 2]);
+        // No-transfer query + flush_enable emits DmaQueryReport only (no redundant DmaFlush).
+        push_inc(
+            &mut stream,
+            2,
+            dma_reg::SEMAPHORE_ADDR_HIGH,
+            &[0, 0x3000, 0xCAFE],
+        );
+        push_inc(&mut stream, 2, dma_reg::LAUNCH_DMA, &[(1 << 3) | (1 << 2)]);
+        let mut ops = Vec::new();
+        assert_eq!(
+            puller.push_words(ch, WorkSeq::new(2), &stream, &mut ops),
+            Ok(())
+        );
+        assert_eq!(puller.finish_submit(), Ok(()));
+        assert_eq!(ops.len(), 5);
+        assert_eq!(
+            ops.get(1).map(|o| &o.kind),
+            Some(&MaxwellOpKind::DmaInterrupt {
+                interrupt_type: crate::maxwell::DmaInterruptType::Blocking,
+                flush_enable: false,
+            })
+        );
+        assert_eq!(
+            ops.get(2).map(|o| &o.kind),
+            Some(&MaxwellOpKind::DmaInterrupt {
+                interrupt_type: crate::maxwell::DmaInterruptType::NonBlocking,
+                flush_enable: true,
+            })
+        );
+        assert_eq!(ops.get(3).map(|o| &o.kind), Some(&MaxwellOpKind::DmaFlush));
+        assert!(matches!(
+            ops.get(4).map(|o| &o.kind),
+            Some(MaxwellOpKind::DmaQueryReport(_))
+        ));
+        assert_eq!(puller.counters().dma_interrupts, 2);
+        assert_eq!(puller.counters().dma_flushes, 1);
+        assert_eq!(puller.counters().dma_queries, 1);
+    }
+
+    #[test]
     fn send_sync_reexports_and_error_display() {
         // Send + Sync + 'static compile-time assertions + canonical re-exports.
         assert_send_sync::<MaxwellOp>();
@@ -1881,6 +2055,7 @@ mod tests {
         assert_send_sync::<I2mLayout>();
         assert_send_sync::<I2mUploadOp>();
         assert_send_sync::<DmaCopyKind>();
+        assert_send_sync::<crate::maxwell::DmaInterruptType>();
         assert_send_sync::<DmaOperandLayout>();
         assert_send_sync::<DmaRemapPayload>();
         assert_send_sync::<DmaCopyOp>();

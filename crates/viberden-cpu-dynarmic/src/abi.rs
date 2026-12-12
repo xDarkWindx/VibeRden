@@ -215,6 +215,18 @@ impl fmt::Display for DynarmicBackendArch {
     }
 }
 
+/// Execution mode policy used to enforce mandatory safety flags at core creation (`R5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CoreExecutionMode {
+    /// Deterministic exact execution mode.
+    Exact,
+    /// Differential verification mode (`verify-base` / `verify-fast`): requires
+    /// `CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD` even in release builds.
+    Verify,
+    /// Performance-oriented fast execution mode.
+    Fast,
+}
+
 /// Fastmem fault-site handling mode (`ViberdenCpuConfig::fastmem_fault_site_mode`).
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -285,8 +297,10 @@ pub struct ViberdenDynarmicAbiInfo {
     pub supported_host_feature_mask: u64,
     /// NUL-padded UTF-8 build identifier (git SHA + C++ compiler).
     pub build_id: [u8; 64],
-    /// Explicit zero padding.
-    pub reserved: [u8; 8],
+    /// Bitmask of known `CONFIG_FLAG_*` bits supported by this library image (`offset 120`).
+    pub supported_config_flags: u32,
+    /// Explicit zero padding (`offset 124`).
+    pub reserved: u32,
 }
 
 impl Default for ViberdenDynarmicAbiInfo {
@@ -305,7 +319,8 @@ impl Default for ViberdenDynarmicAbiInfo {
             supported_jit_off_mask: 0,
             supported_host_feature_mask: 0,
             build_id: [0; 64],
-            reserved: [0; 8],
+            supported_config_flags: 0,
+            reserved: 0,
         }
     }
 }
@@ -575,7 +590,8 @@ const _: () = {
     assert!(offset_of!(ViberdenDynarmicAbiInfo, supported_jit_off_mask) == 40);
     assert!(offset_of!(ViberdenDynarmicAbiInfo, supported_host_feature_mask) == 48);
     assert!(offset_of!(ViberdenDynarmicAbiInfo, build_id) == 56);
-    assert!(offset_of!(ViberdenDynarmicAbiInfo, reserved) == 120);
+    assert!(offset_of!(ViberdenDynarmicAbiInfo, supported_config_flags) == 120);
+    assert!(offset_of!(ViberdenDynarmicAbiInfo, reserved) == 124);
 
     assert!(size_of::<ViberdenCpuContext>() == 808);
     assert!(align_of::<ViberdenCpuContext>() == 8);
@@ -900,20 +916,30 @@ pub fn validate_abi_info(
     if info.flags != 0 {
         return Err(AbiValidationError::NonZeroReserved { field: "flags" });
     }
-    if info.reserved != [0; 8] {
+    if (info.supported_config_flags & !CONFIG_FLAGS_ALL_KNOWN) != 0 {
+        return Err(AbiValidationError::InvalidConfig {
+            reason: "supported_config_flags contains unknown bits",
+        });
+    }
+    if info.reserved != 0 {
         return Err(AbiValidationError::NonZeroReserved { field: "reserved" });
     }
 
     Ok(arch)
 }
 
+const fn requires_regalloc_branch_guard(debug_build: bool, mode: CoreExecutionMode) -> bool {
+    debug_build || matches!(mode, CoreExecutionMode::Verify)
+}
+
 /// Validates `ViberdenCpuConfig` fail-closed against `abi_info`, the shared monitor's processor
-/// count (`[D2]`), and the loaded image's supported `config_flags` (`[B6]`, `[B8]`).
+/// count (`[D2]`), the loaded image's `abi_info.supported_config_flags`, and `mode` (`R5`, `[B6]`,
+/// `[B8]`).
 pub fn validate_cpu_config(
     config: &ViberdenCpuConfig,
     abi_info: &ViberdenDynarmicAbiInfo,
     monitor_processor_count: u32,
-    supported_config_flags: u32,
+    mode: CoreExecutionMode,
 ) -> Result<(), AbiValidationError> {
     if config.abi_version != VIBERDEN_DYNARMIC_ABI_VERSION {
         return Err(AbiValidationError::AbiVersionMismatch {
@@ -1000,12 +1026,40 @@ pub fn validate_cpu_config(
             reason: "fastmem_fault_site_mode must be 0, 1, or 2",
         });
     }
+
+    validate_config_flags(config, abi_info, mode)
+}
+
+fn validate_config_flags(
+    config: &ViberdenCpuConfig,
+    abi_info: &ViberdenDynarmicAbiInfo,
+    mode: CoreExecutionMode,
+) -> Result<(), AbiValidationError> {
     if (config.config_flags & !CONFIG_FLAGS_ALL_KNOWN) != 0 {
         return Err(AbiValidationError::InvalidConfig {
             reason: "config_flags contains unknown bits",
         });
     }
-    if (config.config_flags & !supported_config_flags) != 0 {
+    if abi_info.image_kind == DynarmicImageKind::Base as u32
+        && (config.config_flags & CONFIG_FLAG_ALLOW_UNSAFE_OPTIMIZATIONS) != 0
+    {
+        return Err(AbiValidationError::InvalidConfig {
+            reason: "ALLOW_UNSAFE_OPTIMIZATIONS is forbidden on dynarmic-base",
+        });
+    }
+    if requires_regalloc_branch_guard(cfg!(debug_assertions), mode) {
+        if (config.config_flags & CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD) == 0 {
+            return Err(AbiValidationError::InvalidConfig {
+                reason: "ENABLE_REGALLOC_BRANCH_GUARD is required in debug and verify builds",
+            });
+        }
+        if (abi_info.supported_config_flags & CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD) == 0 {
+            return Err(AbiValidationError::InvalidConfig {
+                reason: "image does not support mandatory ENABLE_REGALLOC_BRANCH_GUARD",
+            });
+        }
+    }
+    if (config.config_flags & !abi_info.supported_config_flags) != 0 {
         return Err(AbiValidationError::InvalidConfig {
             reason: "config_flags requests an unsupported mandatory flag",
         });
@@ -1173,7 +1227,8 @@ mod tests {
             supported_jit_off_mask: 0x0007_FFFF,
             supported_host_feature_mask: 0x07FF,
             build_id: [0; 64],
-            reserved: [0; 8],
+            supported_config_flags: CONFIG_FLAGS_ALL_KNOWN,
+            reserved: 0,
         }
     }
 
@@ -1509,7 +1564,14 @@ mod tests {
         );
 
         let mut bad = base;
-        bad.reserved[7] = 1;
+        bad.supported_config_flags = CONFIG_FLAGS_ALL_KNOWN | (1 << 9);
+        assert!(matches!(
+            validate_abi_info(&bad, DynarmicImageKind::Base),
+            Err(AbiValidationError::InvalidConfig { .. })
+        ));
+
+        let mut bad = base;
+        bad.reserved = 1;
         assert_eq!(
             validate_abi_info(&bad, DynarmicImageKind::Base),
             Err(AbiValidationError::NonZeroReserved { field: "reserved" })
@@ -1519,6 +1581,8 @@ mod tests {
         let def = ViberdenDynarmicAbiInfo::default();
         assert_eq!(def.abi_version, 1);
         assert_eq!(def.struct_size, 128);
+        assert_eq!(def.supported_config_flags, 0);
+        assert_eq!(def.reserved, 0);
     }
 
     #[test]
@@ -1526,22 +1590,22 @@ mod tests {
         let abi = valid_abi_info(DynarmicImageKind::Base);
         let mut monitor_dummy = 0_u64;
         let monitor_ptr = (&raw mut monitor_dummy).cast::<ViberdenExclusiveMonitorHandle>();
-        let supported = CONFIG_FLAGS_ALL_KNOWN;
+        let mode = CoreExecutionMode::Exact;
 
         let cfg = valid_config(monitor_ptr);
-        assert_eq!(validate_cpu_config(&cfg, &abi, 4, supported), Ok(()));
+        assert_eq!(validate_cpu_config(&cfg, &abi, 4, mode), Ok(()));
 
         // ABI version & struct size
         let mut bad = cfg;
         bad.abi_version = 0;
         assert!(matches!(
-            validate_cpu_config(&bad, &abi, 4, supported),
+            validate_cpu_config(&bad, &abi, 4, mode),
             Err(AbiValidationError::AbiVersionMismatch { .. })
         ));
         let mut bad = cfg;
         bad.struct_size = 76;
         assert!(matches!(
-            validate_cpu_config(&bad, &abi, 4, supported),
+            validate_cpu_config(&bad, &abi, 4, mode),
             Err(AbiValidationError::StructSizeMismatch { .. })
         ));
 
@@ -1549,7 +1613,7 @@ mod tests {
         let mut bad = cfg;
         bad.cntfrq_el0 = 0;
         assert!(matches!(
-            validate_cpu_config(&bad, &abi, 4, supported),
+            validate_cpu_config(&bad, &abi, 4, mode),
             Err(AbiValidationError::InvalidConfig { .. })
         ));
 
@@ -1557,66 +1621,66 @@ mod tests {
         for bad_bits in [11, 49] {
             let mut bad = cfg;
             bad.address_space_bits = bad_bits;
-            assert!(validate_cpu_config(&bad, &abi, 4, supported).is_err());
+            assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
         }
         for good_bits in [12, 48] {
             let mut ok = cfg;
             ok.address_space_bits = good_bits;
-            assert_eq!(validate_cpu_config(&ok, &abi, 4, supported), Ok(()));
+            assert_eq!(validate_cpu_config(&ok, &abi, 4, mode), Ok(()));
         }
 
         // code_cache_size boundaries for x86_64 and aarch64
         let mut bad = cfg;
         bad.code_cache_size = MIN_CODE_CACHE_SIZE - 1;
-        assert!(validate_cpu_config(&bad, &abi, 4, supported).is_err());
+        assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
         let mut ok = cfg;
         ok.code_cache_size = MAX_CODE_CACHE_SIZE_X64;
-        assert_eq!(validate_cpu_config(&ok, &abi, 4, supported), Ok(()));
+        assert_eq!(validate_cpu_config(&ok, &abi, 4, mode), Ok(()));
         let mut bad_x64 = cfg;
         bad_x64.code_cache_size = MAX_CODE_CACHE_SIZE_X64 + 1;
-        assert!(validate_cpu_config(&bad_x64, &abi, 4, supported).is_err());
+        assert!(validate_cpu_config(&bad_x64, &abi, 4, mode).is_err());
 
         let mut abi_arm = abi;
         abi_arm.backend_arch = DynarmicBackendArch::Aarch64 as u32;
         let mut ok_arm = cfg;
         ok_arm.code_cache_size = MAX_CODE_CACHE_SIZE_ARM64;
-        assert_eq!(validate_cpu_config(&ok_arm, &abi_arm, 4, supported), Ok(()));
+        assert_eq!(validate_cpu_config(&ok_arm, &abi_arm, 4, mode), Ok(()));
         let mut bad_arm = cfg;
         bad_arm.code_cache_size = MAX_CODE_CACHE_SIZE_ARM64 + 1;
-        assert!(validate_cpu_config(&bad_arm, &abi_arm, 4, supported).is_err());
+        assert!(validate_cpu_config(&bad_arm, &abi_arm, 4, mode).is_err());
 
         let mut abi_bad_arch = abi;
         abi_bad_arch.backend_arch = 9;
         assert!(matches!(
-            validate_cpu_config(&cfg, &abi_bad_arch, 4, supported),
+            validate_cpu_config(&cfg, &abi_bad_arch, 4, mode),
             Err(AbiValidationError::UnknownBackendArch { actual: 9 })
         ));
 
         // [D2] processor_count and processor_id vs monitor
         let mut bad = cfg;
         bad.processor_count = 0;
-        assert!(validate_cpu_config(&bad, &abi, 0, supported).is_err());
+        assert!(validate_cpu_config(&bad, &abi, 0, mode).is_err());
         let mut bad = cfg;
         bad.processor_count = MAX_PROCESSOR_COUNT + 1;
-        assert!(validate_cpu_config(&bad, &abi, MAX_PROCESSOR_COUNT + 1, supported).is_err());
+        assert!(validate_cpu_config(&bad, &abi, MAX_PROCESSOR_COUNT + 1, mode).is_err());
         let mut ok_max = cfg;
         ok_max.processor_count = MAX_PROCESSOR_COUNT;
         ok_max.processor_id = MAX_PROCESSOR_COUNT - 1;
         assert_eq!(
-            validate_cpu_config(&ok_max, &abi, MAX_PROCESSOR_COUNT, supported),
+            validate_cpu_config(&ok_max, &abi, MAX_PROCESSOR_COUNT, mode),
             Ok(())
         );
         // Mismatch with monitor count
-        assert!(validate_cpu_config(&cfg, &abi, 6, supported).is_err());
+        assert!(validate_cpu_config(&cfg, &abi, 6, mode).is_err());
         // processor_id >= monitor count
         let mut bad = cfg;
         bad.processor_id = 4;
-        assert!(validate_cpu_config(&bad, &abi, 4, supported).is_err());
+        assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
 
         // Null exclusive_monitor
         let mut bad = cfg;
         bad.exclusive_monitor = ptr::null_mut();
-        assert!(validate_cpu_config(&bad, &abi, 4, supported).is_err());
+        assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
     }
 
     #[test]
@@ -1626,81 +1690,150 @@ mod tests {
         let monitor_ptr = (&raw mut monitor_dummy).cast::<ViberdenExclusiveMonitorHandle>();
         let mut arena_dummy = 0_u64;
         let arena_ptr = (&raw mut arena_dummy).cast::<c_void>();
-        let supported = CONFIG_FLAGS_ALL_KNOWN;
+        let mode = CoreExecutionMode::Exact;
         let cfg = valid_config(monitor_ptr);
 
         // Fastmem: null ptr with non-zero bits or size
         let mut bad = cfg;
         bad.fastmem_address_space_bits = 36;
-        assert!(validate_cpu_config(&bad, &abi, 4, supported).is_err());
+        assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
         let mut bad = cfg;
         bad.fastmem_arena_size = 1 << 12;
-        assert!(validate_cpu_config(&bad, &abi, 4, supported).is_err());
+        assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
 
         // Fastmem: valid non-null
         let mut fm = cfg;
         fm.fastmem_arena_ptr = arena_ptr;
         fm.fastmem_address_space_bits = 36;
         fm.fastmem_arena_size = 1_u64 << 36;
-        assert_eq!(validate_cpu_config(&fm, &abi, 4, supported), Ok(()));
+        assert_eq!(validate_cpu_config(&fm, &abi, 4, mode), Ok(()));
 
         // Fastmem: bits < 12 or > address_space_bits
         let mut bad = fm;
         bad.fastmem_address_space_bits = 11;
         bad.fastmem_arena_size = 1_u64 << 11;
-        assert!(validate_cpu_config(&bad, &abi, 4, supported).is_err());
+        assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
         let mut bad = fm;
         bad.fastmem_address_space_bits = 40;
         bad.fastmem_arena_size = 1_u64 << 40;
-        assert!(validate_cpu_config(&bad, &abi, 4, supported).is_err());
+        assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
 
         // Fastmem: non-power-of-two or mismatch with bits
         let mut bad = fm;
         bad.fastmem_arena_size = (1_u64 << 36) + 4096;
-        assert!(validate_cpu_config(&bad, &abi, 4, supported).is_err());
+        assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
         let mut bad = fm;
         bad.fastmem_arena_size = 1_u64 << 35;
-        assert!(validate_cpu_config(&bad, &abi, 4, supported).is_err());
+        assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
 
         // Unsupported jit_off / host_feature bits
         let mut bad = cfg;
         bad.cpu_jit_off_mask = 1_u64 << 19;
-        assert!(validate_cpu_config(&bad, &abi, 4, supported).is_err());
+        assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
         let mut bad = cfg;
         bad.host_feature_mask = 1_u64 << 11;
-        assert!(validate_cpu_config(&bad, &abi, 4, supported).is_err());
+        assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
 
         // Boolean bytes > 1 and fault_site_mode > 2
         let mut bad = cfg;
         bad.enable_cycle_counting = 2;
-        assert!(validate_cpu_config(&bad, &abi, 4, supported).is_err());
+        assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
         let mut bad = cfg;
         bad.check_halt_on_memory_access = 2;
-        assert!(validate_cpu_config(&bad, &abi, 4, supported).is_err());
+        assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
         let mut bad = cfg;
         bad.detect_misaligned_vaddr = 2;
-        assert!(validate_cpu_config(&bad, &abi, 4, supported).is_err());
+        assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
         let mut bad = cfg;
         bad.fastmem_fault_site_mode = 3;
-        assert!(validate_cpu_config(&bad, &abi, 4, supported).is_err());
+        assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
 
         // Unknown config_flags bit
         let mut bad = cfg;
         bad.config_flags |= 1 << 9;
-        assert!(validate_cpu_config(&bad, &abi, 4, supported).is_err());
-
-        // [B6] Unsupported mandatory flag (ENABLE_REGALLOC_BRANCH_GUARD)
-        let supported_without_guard = supported & !CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD;
-        assert!(validate_cpu_config(&cfg, &abi, 4, supported_without_guard).is_err());
+        assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
 
         // [B8] (HOOK_DATA_CACHE_OPS && !check_halt_on_memory_access) rejected
         let mut bad = cfg;
         bad.check_halt_on_memory_access = 0;
-        assert!(validate_cpu_config(&bad, &abi, 4, supported).is_err());
+        assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
         // Allowed when HOOK_DATA_CACHE_OPS is cleared
         let mut ok_no_dc = bad;
         ok_no_dc.config_flags &= !CONFIG_FLAG_HOOK_DATA_CACHE_OPS;
-        assert_eq!(validate_cpu_config(&ok_no_dc, &abi, 4, supported), Ok(()));
+        assert_eq!(validate_cpu_config(&ok_no_dc, &abi, 4, mode), Ok(()));
+    }
+
+    #[test]
+    fn validate_cpu_config_enforces_r5_unsafe_opt_and_regalloc_guard() {
+        let abi = valid_abi_info(DynarmicImageKind::Base);
+        let mut monitor_dummy = 0_u64;
+        let monitor_ptr = (&raw mut monitor_dummy).cast::<ViberdenExclusiveMonitorHandle>();
+        let mode = CoreExecutionMode::Exact;
+        let cfg = valid_config(monitor_ptr);
+
+        // R5: ALLOW_UNSAFE_OPTIMIZATIONS forbidden on Base even when advertised in abi_info.
+        let mut unsafe_cfg = cfg;
+        unsafe_cfg.config_flags |= CONFIG_FLAG_ALLOW_UNSAFE_OPTIMIZATIONS;
+        assert_eq!(
+            validate_cpu_config(&unsafe_cfg, &abi, 4, CoreExecutionMode::Fast),
+            Err(AbiValidationError::InvalidConfig {
+                reason: "ALLOW_UNSAFE_OPTIMIZATIONS is forbidden on dynarmic-base",
+            })
+        );
+        // Allowed on Fast image when supported.
+        let abi_fast = valid_abi_info(DynarmicImageKind::Fast);
+        assert_eq!(
+            validate_cpu_config(&unsafe_cfg, &abi_fast, 4, CoreExecutionMode::Fast),
+            Ok(())
+        );
+
+        // R5 / [B6]: ENABLE_REGALLOC_BRANCH_GUARD mandatory in debug and verify builds.
+        assert!(requires_regalloc_branch_guard(
+            true,
+            CoreExecutionMode::Exact
+        ));
+        assert!(requires_regalloc_branch_guard(
+            true,
+            CoreExecutionMode::Fast
+        ));
+        assert!(requires_regalloc_branch_guard(
+            false,
+            CoreExecutionMode::Verify
+        ));
+        assert!(!requires_regalloc_branch_guard(
+            false,
+            CoreExecutionMode::Exact
+        ));
+        assert!(!requires_regalloc_branch_guard(
+            false,
+            CoreExecutionMode::Fast
+        ));
+
+        let mut missing_guard_cfg = cfg;
+        missing_guard_cfg.config_flags &= !CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD;
+        assert_eq!(
+            validate_cpu_config(&missing_guard_cfg, &abi, 4, CoreExecutionMode::Verify),
+            Err(AbiValidationError::InvalidConfig {
+                reason: "ENABLE_REGALLOC_BRANCH_GUARD is required in debug and verify builds",
+            })
+        );
+        let mut abi_no_guard = abi;
+        abi_no_guard.supported_config_flags &= !CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD;
+        assert_eq!(
+            validate_cpu_config(&cfg, &abi_no_guard, 4, CoreExecutionMode::Verify),
+            Err(AbiValidationError::InvalidConfig {
+                reason: "image does not support mandatory ENABLE_REGALLOC_BRANCH_GUARD",
+            })
+        );
+        // Unsupported non-guard flag rejected.
+        let mut abi_no_isb = abi;
+        abi_no_isb.supported_config_flags &= !CONFIG_FLAG_HOOK_ISB;
+        assert_eq!(
+            validate_cpu_config(&cfg, &abi_no_isb, 4, mode),
+            Err(AbiValidationError::InvalidConfig {
+                reason: "config_flags requests an unsupported mandatory flag",
+            })
+        );
     }
 
     #[test]

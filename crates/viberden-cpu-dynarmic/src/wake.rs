@@ -11,8 +11,8 @@
 use std::fmt;
 use std::num::NonZeroU64;
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicPtr as StdAtomicPtr, AtomicU64 as StdAtomicU64, Ordering};
+use std::sync::{Arc, Condvar as StdCondvar, Mutex as StdMutex, PoisonError};
 
 use viberden_types::cpu::{InterruptMask, InterruptWake};
 
@@ -22,42 +22,174 @@ const CLOSING_BIT: u64 = 0x8000_0000_0000_0000;
 const IN_FLIGHT_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF;
 const LAST_CLOSING_IN_FLIGHT: u64 = 0x8000_0000_0000_0001;
 
+/// Synchronization primitives abstraction so both production (`StdWakeSync`) and `loom` model
+/// checking (`LoomWakeSync` under `#[cfg(test)]`) execute the exact same state machine (`R6`).
+pub(crate) trait WakeSync {
+    type AtomicU64: WakeAtomicU64;
+    type AtomicHandlePtr: WakeAtomicPtr<ViberdenDynarmicHandle>;
+    type WaitGate: WakeWaitGate;
+}
+
+pub(crate) trait WakeAtomicU64 {
+    fn new(val: u64) -> Self;
+    fn load(&self, order: Ordering) -> u64;
+    fn fetch_or(&self, val: u64, order: Ordering) -> u64;
+    fn fetch_add(&self, val: u64, order: Ordering) -> u64;
+    fn fetch_sub(&self, val: u64, order: Ordering) -> u64;
+    fn compare_exchange(
+        &self,
+        current: u64,
+        new: u64,
+        success: Ordering,
+        failure: Ordering,
+    ) -> Result<u64, u64>;
+}
+
+pub(crate) trait WakeAtomicPtr<T> {
+    fn new(ptr: *mut T) -> Self;
+    fn load(&self, order: Ordering) -> *mut T;
+    fn swap(&self, ptr: *mut T, order: Ordering) -> *mut T;
+}
+
+pub(crate) trait WakeWaitGate {
+    fn new() -> Self;
+    fn wait_until_drained(&self);
+    fn mark_drained_and_notify(&self);
+}
+
+/// Production `std::sync` backend for [`WakeStateCore`].
+pub(crate) struct StdWakeSync;
+
+pub(crate) struct StdWaitGate {
+    waiting: StdMutex<bool>,
+    cvar: StdCondvar,
+}
+
+impl WakeAtomicU64 for StdAtomicU64 {
+    fn new(val: u64) -> Self {
+        Self::new(val)
+    }
+    fn load(&self, order: Ordering) -> u64 {
+        Self::load(self, order)
+    }
+    fn fetch_or(&self, val: u64, order: Ordering) -> u64 {
+        Self::fetch_or(self, val, order)
+    }
+    fn fetch_add(&self, val: u64, order: Ordering) -> u64 {
+        Self::fetch_add(self, val, order)
+    }
+    fn fetch_sub(&self, val: u64, order: Ordering) -> u64 {
+        Self::fetch_sub(self, val, order)
+    }
+    fn compare_exchange(
+        &self,
+        current: u64,
+        new: u64,
+        success: Ordering,
+        failure: Ordering,
+    ) -> Result<u64, u64> {
+        Self::compare_exchange(self, current, new, success, failure)
+    }
+}
+
+impl<T> WakeAtomicPtr<T> for StdAtomicPtr<T> {
+    fn new(ptr: *mut T) -> Self {
+        Self::new(ptr)
+    }
+    fn load(&self, order: Ordering) -> *mut T {
+        Self::load(self, order)
+    }
+    fn swap(&self, ptr: *mut T, order: Ordering) -> *mut T {
+        Self::swap(self, ptr, order)
+    }
+}
+
+impl WakeWaitGate for StdWaitGate {
+    fn new() -> Self {
+        Self {
+            waiting: StdMutex::new(true),
+            cvar: StdCondvar::new(),
+        }
+    }
+
+    fn wait_until_drained(&self) {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        while *waiting {
+            #[cfg(not(test))]
+            {
+                waiting = self
+                    .cvar
+                    .wait(waiting)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            #[cfg(test)]
+            {
+                let (guard, timeout) = self
+                    .cvar
+                    .wait_timeout(waiting, std::time::Duration::from_secs(3))
+                    .unwrap_or_else(PoisonError::into_inner);
+                assert!(
+                    !timeout.timed_out(),
+                    "StdWaitGate::wait_until_drained deadlocked waiting for in-flight wakes"
+                );
+                waiting = guard;
+            }
+        }
+    }
+
+    fn mark_drained_and_notify(&self) {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        *waiting = false;
+        self.cvar.notify_one();
+    }
+}
+
+impl WakeSync for StdWakeSync {
+    type AtomicU64 = StdAtomicU64;
+    type AtomicHandlePtr = StdAtomicPtr<ViberdenDynarmicHandle>;
+    type WaitGate = StdWaitGate;
+}
+
 /// Lifetime-guarded wake hook shared between `DynarmicA64` and all `CpuInterruptHandle` clones.
 ///
 /// Kept `pub(crate)` so external safe code cannot construct or tear down raw C handles out-of-band
 /// (`[B3]`).
-pub(crate) struct DynarmicWakeState {
-    handle: AtomicPtr<ViberdenDynarmicHandle>,
-    state: AtomicU64,
+pub(crate) struct WakeStateCore<S: WakeSync> {
+    handle: S::AtomicHandlePtr,
+    state: S::AtomicU64,
     halt_fn: CoreHaltExecutionFn,
     destroy_fn: CoreDestroyFn,
-    drop_wait: (Mutex<bool>, Condvar),
-    wake_failures: AtomicU64,
+    drop_wait: S::WaitGate,
+    wake_failures: S::AtomicU64,
 }
+
+/// Production wake-state type alias backed by `std::sync`.
+pub(crate) type DynarmicWakeState = WakeStateCore<StdWakeSync>;
 
 // SAFETY: `handle` and `state` are atomic, `halt_fn` is thread-safe per C ABI v1 Section 4,
 // and `destroy_fn` is called at most once after all in-flight `halt_fn` calls have drained.
-unsafe impl Send for DynarmicWakeState {}
+unsafe impl<S: WakeSync> Send for WakeStateCore<S> {}
 // SAFETY: Concurrent `wake_core` callers synchronize via `state` CAS/fetch_sub before reading
 // `handle`, preventing use-after-free or null-handle dereferences across threads.
-unsafe impl Sync for DynarmicWakeState {}
+unsafe impl<S: WakeSync> Sync for WakeStateCore<S> {}
 
-impl DynarmicWakeState {
-    /// Creates a new `Arc<DynarmicWakeState>` guarding `handle` until [`Self::close_and_destroy`].
+impl<S: WakeSync> WakeStateCore<S> {
+    /// Constructs a raw [`WakeStateCore`] instance guarding `handle` until
+    /// [`Self::close_and_destroy`].
     #[must_use]
-    pub(crate) fn new(
+    pub(crate) fn new_raw(
         handle: *mut ViberdenDynarmicHandle,
         halt_fn: CoreHaltExecutionFn,
         destroy_fn: CoreDestroyFn,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            handle: AtomicPtr::new(handle),
-            state: AtomicU64::new(0),
+    ) -> Self {
+        Self {
+            handle: S::AtomicHandlePtr::new(handle),
+            state: S::AtomicU64::new(0),
             halt_fn,
             destroy_fn,
-            drop_wait: (Mutex::new(true), Condvar::new()),
-            wake_failures: AtomicU64::new(0),
-        })
+            drop_wait: S::WaitGate::new(),
+            wake_failures: S::AtomicU64::new(0),
+        }
     }
 
     /// Loads the raw handle pointer with [`Ordering::Acquire`].
@@ -84,12 +216,7 @@ impl DynarmicWakeState {
         }
 
         if NonZeroU64::new(prev).is_some() {
-            let (lock, cvar) = &self.drop_wait;
-            let waiting = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            drop(
-                cvar.wait_while(waiting, |still_waiting| *still_waiting)
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
+            self.drop_wait.wait_until_drained();
         } else {
             // Acquire-synchronize with any preceding in-flight release before destroying.
             let _ = self.state.load(Ordering::Acquire);
@@ -107,7 +234,19 @@ impl DynarmicWakeState {
     }
 }
 
-impl InterruptWake for DynarmicWakeState {
+impl DynarmicWakeState {
+    /// Creates a new `Arc<DynarmicWakeState>` guarding `handle` until [`Self::close_and_destroy`].
+    #[must_use]
+    pub(crate) fn new(
+        handle: *mut ViberdenDynarmicHandle,
+        halt_fn: CoreHaltExecutionFn,
+        destroy_fn: CoreDestroyFn,
+    ) -> Arc<Self> {
+        Arc::new(Self::new_raw(handle, halt_fn, destroy_fn))
+    }
+}
+
+impl<S: WakeSync> InterruptWake for WakeStateCore<S> {
     fn wake_core(&self, _mask: InterruptMask) {
         let mut cur = self.state.load(Ordering::Acquire);
         loop {
@@ -122,7 +261,7 @@ impl InterruptWake for DynarmicWakeState {
             }
             match self
                 .state
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
             {
                 Ok(_) => break,
                 Err(observed) => cur = observed,
@@ -141,15 +280,12 @@ impl InterruptWake for DynarmicWakeState {
 
         let prev = self.state.fetch_sub(1, Ordering::AcqRel);
         if prev == LAST_CLOSING_IN_FLIGHT {
-            let (lock, cvar) = &self.drop_wait;
-            let mut waiting = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            *waiting = false;
-            cvar.notify_one();
+            self.drop_wait.mark_drained_and_notify();
         }
     }
 }
 
-impl fmt::Debug for DynarmicWakeState {
+impl<S: WakeSync> fmt::Debug for WakeStateCore<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let state = self.state.load(Ordering::Relaxed);
         f.debug_struct("DynarmicWakeState")
@@ -163,7 +299,7 @@ impl fmt::Debug for DynarmicWakeState {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
-    use std::sync::{Barrier, mpsc};
+    use std::sync::{Barrier, Mutex, mpsc};
     use std::thread;
     use std::time::Duration;
 
@@ -362,8 +498,19 @@ mod tests {
                 }));
             }
 
-            barrier.wait();
-            wake.close_and_destroy();
+            let (closed_tx, closed_rx) = mpsc::channel();
+            let wake_close = Arc::clone(&wake);
+            let barrier_close = Arc::clone(&barrier);
+            let closer = thread::spawn(move || {
+                barrier_close.wait();
+                wake_close.close_and_destroy();
+                let _ = closed_tx.send(());
+            });
+
+            closed_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("close_and_destroy should not deadlock under concurrent wakes");
+            closer.join().unwrap();
             for worker in workers {
                 worker.join().unwrap();
             }
@@ -373,5 +520,244 @@ mod tests {
             assert!(!handle.null_or_uaf_seen.load(Ordering::SeqCst));
             assert!(wake.raw_handle().is_null());
         }
+    }
+
+    struct LoomWakeSync;
+
+    struct LoomWaitGate {
+        waiting: loom::sync::Mutex<bool>,
+        cvar: loom::sync::Condvar,
+    }
+
+    impl WakeAtomicU64 for loom::sync::atomic::AtomicU64 {
+        fn new(val: u64) -> Self {
+            Self::new(val)
+        }
+        fn load(&self, order: Ordering) -> u64 {
+            Self::load(self, order)
+        }
+        fn fetch_or(&self, val: u64, order: Ordering) -> u64 {
+            Self::fetch_or(self, val, order)
+        }
+        fn fetch_add(&self, val: u64, order: Ordering) -> u64 {
+            Self::fetch_add(self, val, order)
+        }
+        fn fetch_sub(&self, val: u64, order: Ordering) -> u64 {
+            Self::fetch_sub(self, val, order)
+        }
+        fn compare_exchange(
+            &self,
+            current: u64,
+            new: u64,
+            success: Ordering,
+            failure: Ordering,
+        ) -> Result<u64, u64> {
+            Self::compare_exchange(self, current, new, success, failure)
+        }
+    }
+
+    impl<T> WakeAtomicPtr<T> for loom::sync::atomic::AtomicPtr<T> {
+        fn new(ptr: *mut T) -> Self {
+            Self::new(ptr)
+        }
+        fn load(&self, order: Ordering) -> *mut T {
+            Self::load(self, order)
+        }
+        fn swap(&self, ptr: *mut T, order: Ordering) -> *mut T {
+            Self::swap(self, ptr, order)
+        }
+    }
+
+    impl WakeWaitGate for LoomWaitGate {
+        fn new() -> Self {
+            Self {
+                waiting: loom::sync::Mutex::new(true),
+                cvar: loom::sync::Condvar::new(),
+            }
+        }
+
+        fn wait_until_drained(&self) {
+            let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            while *waiting {
+                waiting = self
+                    .cvar
+                    .wait(waiting)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+
+        fn mark_drained_and_notify(&self) {
+            let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            *waiting = false;
+            self.cvar.notify_one();
+        }
+    }
+
+    impl WakeSync for LoomWakeSync {
+        type AtomicU64 = loom::sync::atomic::AtomicU64;
+        type AtomicHandlePtr = loom::sync::atomic::AtomicPtr<ViberdenDynarmicHandle>;
+        type WaitGate = LoomWaitGate;
+    }
+
+    struct LoomHandle {
+        destroyed: loom::sync::atomic::AtomicBool,
+        destroy_calls: loom::sync::atomic::AtomicUsize,
+        halt_calls: loom::sync::atomic::AtomicUsize,
+        uaf_seen: loom::sync::atomic::AtomicBool,
+    }
+
+    impl LoomHandle {
+        fn new() -> Self {
+            Self {
+                destroyed: loom::sync::atomic::AtomicBool::new(false),
+                destroy_calls: loom::sync::atomic::AtomicUsize::new(0),
+                halt_calls: loom::sync::atomic::AtomicUsize::new(0),
+                uaf_seen: loom::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    unsafe extern "C" fn loom_halt(raw: *mut ViberdenDynarmicHandle) -> u32 {
+        assert!(!raw.is_null(), "loom_halt must never receive null handle");
+        // SAFETY: `LoomHandle` lives in a `Box` until after all loom threads join.
+        let h = unsafe { &*raw.cast::<LoomHandle>() };
+        if h.destroyed.load(Ordering::Acquire) {
+            h.uaf_seen.store(true, Ordering::SeqCst);
+        }
+        h.halt_calls.fetch_add(1, Ordering::Relaxed);
+        VIBERDEN_STATUS_OK
+    }
+
+    unsafe extern "C" fn loom_destroy(raw: *mut ViberdenDynarmicHandle) {
+        assert!(
+            !raw.is_null(),
+            "loom_destroy must never receive null handle"
+        );
+        // SAFETY: `LoomHandle` lives in a `Box` until after all loom threads join.
+        let h = unsafe { &*raw.cast::<LoomHandle>() };
+        h.destroyed.store(true, Ordering::Release);
+        h.destroy_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn loom_concurrent_wake_admission_vs_close_and_destroy() {
+        loom::model(|| {
+            let mut handle = Box::new(LoomHandle::new());
+            let raw = ptr::from_mut(&mut *handle).cast::<ViberdenDynarmicHandle>();
+            let wake = loom::sync::Arc::new(WakeStateCore::<LoomWakeSync>::new_raw(
+                raw,
+                loom_halt,
+                loom_destroy,
+            ));
+
+            let w = loom::sync::Arc::clone(&wake);
+            let producer = loom::thread::spawn(move || {
+                w.wake_core(InterruptMask::IRQ);
+            });
+
+            wake.close_and_destroy();
+            producer.join().unwrap();
+
+            assert!(handle.destroyed.load(Ordering::SeqCst));
+            assert_eq!(handle.destroy_calls.load(Ordering::SeqCst), 1);
+            assert!(handle.halt_calls.load(Ordering::SeqCst) <= 1);
+            assert!(!handle.uaf_seen.load(Ordering::SeqCst));
+            assert!(wake.raw_handle().is_null());
+        });
+    }
+
+    #[test]
+    fn loom_in_flight_wake_return_wakes_close_and_destroy() {
+        loom::model(|| {
+            let mut handle = Box::new(LoomHandle::new());
+            let raw = ptr::from_mut(&mut *handle).cast::<ViberdenDynarmicHandle>();
+            let wake = loom::sync::Arc::new(WakeStateCore::<LoomWakeSync>::new_raw(
+                raw,
+                loom_halt,
+                loom_destroy,
+            ));
+
+            let w_close = loom::sync::Arc::clone(&wake);
+            let closer = loom::thread::spawn(move || {
+                w_close.close_and_destroy();
+            });
+
+            wake.wake_core(InterruptMask::IRQ);
+            closer.join().unwrap();
+
+            assert!(handle.destroyed.load(Ordering::SeqCst));
+            assert_eq!(handle.destroy_calls.load(Ordering::SeqCst), 1);
+            assert!(!handle.uaf_seen.load(Ordering::SeqCst));
+            assert!(wake.raw_handle().is_null());
+        });
+    }
+
+    #[test]
+    fn loom_two_concurrent_producers_vs_close_and_destroy() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let mut handle = Box::new(LoomHandle::new());
+            let raw = ptr::from_mut(&mut *handle).cast::<ViberdenDynarmicHandle>();
+            let wake = loom::sync::Arc::new(WakeStateCore::<LoomWakeSync>::new_raw(
+                raw,
+                loom_halt,
+                loom_destroy,
+            ));
+
+            let w1 = loom::sync::Arc::clone(&wake);
+            let t1 = loom::thread::spawn(move || {
+                w1.wake_core(InterruptMask::IRQ);
+            });
+
+            let w2 = loom::sync::Arc::clone(&wake);
+            let t2 = loom::thread::spawn(move || {
+                w2.wake_core(InterruptMask::PAUSE);
+            });
+
+            wake.close_and_destroy();
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            assert!(handle.destroyed.load(Ordering::SeqCst));
+            assert_eq!(handle.destroy_calls.load(Ordering::SeqCst), 1);
+            assert!(handle.halt_calls.load(Ordering::SeqCst) <= 2);
+            assert!(!handle.uaf_seen.load(Ordering::SeqCst));
+            assert!(wake.raw_handle().is_null());
+        });
+    }
+
+    #[test]
+    fn loom_late_wake_after_close_and_double_close_idempotency() {
+        loom::model(|| {
+            let mut handle = Box::new(LoomHandle::new());
+            let raw = ptr::from_mut(&mut *handle).cast::<ViberdenDynarmicHandle>();
+            let wake = loom::sync::Arc::new(WakeStateCore::<LoomWakeSync>::new_raw(
+                raw,
+                loom_halt,
+                loom_destroy,
+            ));
+
+            wake.close_and_destroy();
+
+            let w1 = loom::sync::Arc::clone(&wake);
+            let t1 = loom::thread::spawn(move || {
+                w1.wake_core(InterruptMask::STOP);
+            });
+
+            let w2 = loom::sync::Arc::clone(&wake);
+            let t2 = loom::thread::spawn(move || {
+                w2.close_and_destroy();
+            });
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            assert!(handle.destroyed.load(Ordering::SeqCst));
+            assert_eq!(handle.destroy_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(handle.halt_calls.load(Ordering::SeqCst), 0);
+            assert!(!handle.uaf_seen.load(Ordering::SeqCst));
+            assert!(wake.raw_handle().is_null());
+        });
     }
 }

@@ -9,6 +9,9 @@ repository.workspace = true
 [dependencies]
 viberden-types = { path = "../viberden-types" }
 
+[dev-dependencies]
+loom = "0.7"
+
 [lints]
 workspace = true
 

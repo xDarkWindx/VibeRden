@@ -7,7 +7,9 @@
 use std::error::Error;
 use std::ffi::CStr;
 use std::fmt;
+use std::num::NonZeroU64;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::abi::{
@@ -91,9 +93,17 @@ impl Error for DynarmicLoadError {
     }
 }
 
+static NEXT_IMAGE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn allocate_image_id() -> NonZeroU64 {
+    let raw = NEXT_IMAGE_ID.fetch_add(1, Ordering::Relaxed);
+    NonZeroU64::new(raw).unwrap_or(NonZeroU64::MIN)
+}
+
 /// Validated, immutable descriptor for the single Dynarmic image loaded in a process.
 #[derive(Debug, Clone, Copy)]
 pub struct LoadedDynarmicImage {
+    image_id: NonZeroU64,
     kind: DynarmicImageKind,
     arch: DynarmicBackendArch,
     abi_info: ViberdenDynarmicAbiInfo,
@@ -101,6 +111,12 @@ pub struct LoadedDynarmicImage {
 }
 
 impl LoadedDynarmicImage {
+    /// Returns the process-unique monotonic identifier assigned when this image was registered.
+    #[must_use]
+    pub const fn image_id(&self) -> NonZeroU64 {
+        self.image_id
+    }
+
     /// Returns the registered library image variant.
     #[must_use]
     pub const fn kind(&self) -> DynarmicImageKind {
@@ -149,9 +165,10 @@ pub struct ImageRegistry {
 }
 
 impl ImageRegistry {
-    /// Creates an empty image registry.
+    /// Creates an empty image registry (crate-internal only; external callers must use
+    /// [`process_image_registry`] so `PolicyBoundary::Process` cannot be bypassed).
     #[must_use]
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             slot: Mutex::new(None),
         }
@@ -168,7 +185,14 @@ impl ImageRegistry {
 
     /// Registers `requested` via `resolver` on first load, reuses it idempotently on subsequent
     /// calls for the same variant, and fails closed if another variant is already registered.
-    pub fn get_or_register<F>(
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "invoked by dynamic library loader once dynarmic-base/fast binaries are wired"
+        )
+    )]
+    pub(crate) fn get_or_register<F>(
         &self,
         requested: DynarmicImageKind,
         resolver: F,
@@ -201,6 +225,7 @@ impl ImageRegistry {
         let arch =
             validate_abi_info(&abi_info, requested).map_err(DynarmicLoadError::Validation)?;
         let entry = LoadedDynarmicImage {
+            image_id: allocate_image_id(),
             kind: requested,
             arch,
             abi_info,
@@ -208,12 +233,6 @@ impl ImageRegistry {
         };
         *guard = Some(entry);
         Ok(entry)
-    }
-}
-
-impl Default for ImageRegistry {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -234,6 +253,8 @@ pub fn process_image_registry() -> &'static ImageRegistry {
 pub(crate) struct ExclusiveMonitorInner {
     raw: *mut ViberdenExclusiveMonitorHandle,
     processor_count: u32,
+    image_id: NonZeroU64,
+    image_kind: DynarmicImageKind,
     vtable: ViberdenDynarmicVtable,
     destroy_fn: MonitorDestroyFn,
 }
@@ -252,6 +273,14 @@ impl ExclusiveMonitorInner {
 
     pub(crate) const fn processor_count(&self) -> u32 {
         self.processor_count
+    }
+
+    pub(crate) const fn image_id(&self) -> NonZeroU64 {
+        self.image_id
+    }
+
+    pub(crate) const fn image_kind(&self) -> DynarmicImageKind {
+        self.image_kind
     }
 }
 
@@ -293,6 +322,8 @@ impl ExclusiveMonitor {
             inner: Arc::new(ExclusiveMonitorInner {
                 raw,
                 processor_count,
+                image_id: image.image_id,
+                image_kind: image.kind,
                 vtable: image.vtable,
                 destroy_fn: image.vtable.monitor_destroy,
             }),
@@ -303,6 +334,18 @@ impl ExclusiveMonitor {
     #[must_use]
     pub fn processor_count(&self) -> u32 {
         self.inner.processor_count()
+    }
+
+    /// Returns the process-unique identifier of the image that created this monitor (`R4`).
+    #[must_use]
+    pub fn image_id(&self) -> NonZeroU64 {
+        self.inner.image_id()
+    }
+
+    /// Returns the image variant that created this monitor (`R4`).
+    #[must_use]
+    pub fn image_kind(&self) -> DynarmicImageKind {
+        self.inner.image_kind()
     }
 
     /// Returns the raw C handle pointer for constructing `ViberdenCpuConfig`.
@@ -375,7 +418,8 @@ mod tests {
                 supported_jit_off_mask: 0,
                 supported_host_feature_mask: 0x07FF,
                 build_id: [0; 64],
-                reserved: [0; 8],
+                supported_config_flags: crate::abi::CONFIG_FLAGS_ALL_KNOWN,
+                reserved: 0,
             };
         }
         VIBERDEN_STATUS_OK
@@ -517,7 +561,7 @@ mod tests {
 
     #[test]
     fn image_registry_enforces_single_variant_and_reuses_across_sessions() {
-        let registry = ImageRegistry::default();
+        let registry = ImageRegistry::new();
         assert!(registry.loaded().unwrap().is_none());
 
         let mut resolver_calls = 0_u32;
@@ -545,6 +589,16 @@ mod tests {
             .unwrap();
         assert_eq!(resolver_calls, 1);
         assert_eq!(img2.kind(), DynarmicImageKind::Base);
+        assert_eq!(img1.image_id(), img2.image_id());
+
+        // A separate registration receives a distinct monotonic image_id.
+        let other_registry = ImageRegistry::new();
+        let img3 = other_registry
+            .get_or_register(DynarmicImageKind::Base, |_| {
+                Ok(mock_vtable(mock_abi_info_base))
+            })
+            .unwrap();
+        assert_ne!(img1.image_id(), img3.image_id());
 
         // Requesting a different variant fails closed without invoking resolver.
         let err = registry
@@ -645,6 +699,8 @@ mod tests {
         let before_clears = MONITOR_CLEARS.load(Ordering::SeqCst);
         let mon = ExclusiveMonitor::new(img, 4).unwrap();
         assert_eq!(mon.processor_count(), 4);
+        assert_eq!(mon.image_id(), img.image_id());
+        assert_eq!(mon.image_kind(), DynarmicImageKind::Base);
         assert!(!mon.raw_ptr().is_null());
         assert_eq!(mon.clear(), Ok(()));
         assert_eq!(MONITOR_CLEARS.load(Ordering::SeqCst), before_clears + 1);

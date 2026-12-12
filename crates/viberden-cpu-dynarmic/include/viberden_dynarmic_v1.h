@@ -147,12 +147,14 @@ typedef struct ViberdenDynarmicAbiInfo {
     uint64_t supported_jit_off_mask;       /*  40 */
     uint64_t supported_host_feature_mask;  /*  48 */
     uint8_t  build_id[64];                 /*  56 */
-    uint8_t  _reserved[8];                 /* 120: 0 */
+    uint32_t supported_config_flags;       /* 120: known VIBERDEN_CFG_* bits supported by image */
+    uint32_t _reserved;                    /* 124: 0 */
 } ViberdenDynarmicAbiInfo;
 
 VIBERDEN_STATIC_ASSERT(sizeof(ViberdenDynarmicAbiInfo) == 128, "ViberdenDynarmicAbiInfo size must be 128");
 VIBERDEN_STATIC_ASSERT(VIBERDEN_ALIGNOF(ViberdenDynarmicAbiInfo) == 8, "ViberdenDynarmicAbiInfo align must be 8");
-VIBERDEN_STATIC_ASSERT(offsetof(ViberdenDynarmicAbiInfo, _reserved) == 120, "ViberdenDynarmicAbiInfo._reserved offset");
+VIBERDEN_STATIC_ASSERT(offsetof(ViberdenDynarmicAbiInfo, supported_config_flags) == 120, "ViberdenDynarmicAbiInfo.supported_config_flags offset");
+VIBERDEN_STATIC_ASSERT(offsetof(ViberdenDynarmicAbiInfo, _reserved) == 124, "ViberdenDynarmicAbiInfo._reserved offset");
 
 /* 2. ViberdenCpuContext (808 bytes, align 8) */
 typedef struct ViberdenCpuContext {

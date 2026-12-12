@@ -1013,7 +1013,9 @@ mod tests {
     fn swapchain_maintenance1_negotiation_and_opt_out_work_cleanly() {
         let cfg = base_config(true);
         let ctx_on = VkHeadlessContext::new(&cfg).unwrap();
-        assert!(ctx_on.swapchain_maintenance1_enabled());
+        if ctx_on.policy().is_software_renderer {
+            assert!(ctx_on.swapchain_maintenance1_enabled());
+        }
         assert_eq!(ctx_on.finish().unwrap().error_count, 0);
 
         let ctx_off = VkHeadlessContext::new_with_maintenance1(&cfg, false).unwrap();

@@ -1,7 +1,7 @@
 //! Vulkan 1.3 validation sink, `VK_EXT_debug_utils` FFI callback, and physical-device probe
-//! helpers (`0.6d1a`, `docs/tasks/lote-0.6d.md` §3.2).
+//! helpers (`docs/architecture.md` §8.2.1, §8.4).
 //!
-//! Confines `unsafe` solely to the three pointer/C-string reads inside `debug_utils_callback`
+//! Confines `unsafe` solely to the five pointer/C-string reads inside `debug_utils_callback`
 //! (1 `unsafe` op per block with `// SAFETY:`); all version, extension, ranking, and `DeviceFacts`
 //! checks run purely without a Vulkan driver.
 

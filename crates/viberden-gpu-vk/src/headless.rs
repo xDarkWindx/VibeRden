@@ -348,8 +348,11 @@ impl VkHeadlessRenderer {
         created: FrameCreatedHandles,
     ) {
         if let Some(ctx) = self.context.as_ref() {
-            if let Some(sc) = self.swapchain.take() {
-                if let Ok((_, dev)) = dev_handles(ctx) {
+            if let Some(sc) = self.swapchain.as_ref() {
+                if sc.acquire_fence_in_flight
+                    && let Some(sc) = self.swapchain.take()
+                    && let Ok((_, dev)) = dev_handles(ctx)
+                {
                     retire_old_swapchain(
                         dev,
                         Some(sc),
@@ -845,6 +848,25 @@ impl VkHeadlessRenderer {
         }
     }
 
+    fn finalize_completed_present(
+        present_slots: &mut PresentSlotQueue,
+        present_lifecycle: &mut PresentLifecycleTracker,
+        swapchain_hook: &mut SwapchainHookState,
+        ctx: &VkHeadlessContext,
+        sub: &SubmittedFrame<'_>,
+        reap_res: Result<usize, E>,
+    ) -> Result<Vec<u8>, E> {
+        present_slots.release_on_fence(sub.slot_token, sub.fence_seq)?;
+        present_lifecycle
+            .close_present(sub.pkt.frame_id, sub.fence_seq)
+            .map_err(|_| E::PresentSlotViolation("present_lifecycle_close_failed"))?;
+        swapchain_hook.record_present()?;
+        let _ = reap_res?;
+        let mut bytes = sub.readback.read_host(ctx, sub.plan.readback_bytes)?;
+        normalize_present_readback_rgba8(&mut bytes, sub.plan.dst_vk_format)?;
+        Ok(bytes)
+    }
+
     fn complete_submitted_present_with_wait(
         &mut self,
         sub: SubmittedFrame<'_>,
@@ -914,24 +936,14 @@ impl VkHeadlessRenderer {
                         );
                         Err(e)
                     }
-                    Ok(_) => reap_res
-                        .and_then(|_| {
-                            self.present_slots
-                                .release_on_fence(sub.slot_token, sub.fence_seq)
-                        })
-                        .and_then(|()| {
-                            self.present_lifecycle
-                                .close_present(sub.pkt.frame_id, sub.fence_seq)
-                                .map_err(|_| {
-                                    E::PresentSlotViolation("present_lifecycle_close_failed")
-                                })
-                        })
-                        .and_then(|()| self.swapchain_hook.record_present())
-                        .and_then(|()| sub.readback.read_host(ctx, sub.plan.readback_bytes))
-                        .and_then(|mut bytes| {
-                            normalize_present_readback_rgba8(&mut bytes, sub.plan.dst_vk_format)?;
-                            Ok(bytes)
-                        }),
+                    Ok(_) => Self::finalize_completed_present(
+                        &mut self.present_slots,
+                        &mut self.present_lifecycle,
+                        &mut self.swapchain_hook,
+                        ctx,
+                        &sub,
+                        reap_res,
+                    ),
                 };
                 sub.readback.destroy(ctx);
                 destroy_buffers(ctx, sub.stagings);
@@ -1804,7 +1816,7 @@ mod tests {
         use crate::resources::{VkBufferEntry, VkImageEntry, create_quad_pipeline};
 
         let (mut r, img, _, _) = seed_32x32_renderer();
-        assert!(r.swapchain.is_some());
+        let old_sc_handle = r.swapchain.as_ref().unwrap().swapchain;
         let host = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let (rb, stg, extra_buf, extra_img, extra_pipe) = {
             let ctx = r.context().unwrap();
@@ -1825,7 +1837,9 @@ mod tests {
         };
         r.recorder.begin().unwrap();
         r.abort_post_acquire(rb, vec![stg], created);
-        assert!(r.swapchain.is_none());
+        // Without an in-flight acquire fence, keep `sc` in `self.swapchain` (hook Suspended) so
+        // the next `ensure_swapchain` passes it as `oldSwapchain` and enforces `MAX_RETIRED_SWAPCHAINS`.
+        assert!(r.swapchain.is_some());
         assert_eq!(r.swapchain_hook().phase(), SwapchainHookPhase::Suspended);
         assert!(!r.recorder().is_recording());
         assert!(!r.buffers.contains_key(&bh(7)));
@@ -1842,6 +1856,7 @@ mod tests {
             .render_frame_packets(&[mk_present(2, img, full32, 32, 32)])
             .unwrap();
         assert_eq!(ok.fence_seq, GpuFenceSeq::new(2));
+        assert_ne!(r.swapchain.as_ref().unwrap().swapchain, old_sc_handle);
         assert_eq!(r.finish().unwrap().error_count, 0);
     }
 
@@ -3303,7 +3318,10 @@ mod tests {
     #[test]
     fn c6_consecutive_resizes_under_swapchain_maintenance1_use_zero_global_drains() {
         let ctx = val_ctx();
-        assert!(ctx.swapchain_maintenance1_enabled());
+        let maint1 = ctx.swapchain_maintenance1_enabled();
+        if ctx.policy().is_software_renderer {
+            assert!(maint1);
+        }
         let mut r = VkHeadlessRenderer::new(ctx).unwrap();
         let img = ih(1);
         let full16 = r32(0, 0, 16, 16);
@@ -3328,19 +3346,29 @@ mod tests {
             .unwrap();
         assert_eq!((f1.width, f1.height, r.global_drain_count()), (16, 16, 0));
 
-        // 8 consecutive resizes (> MAX_RETIRED_SWAPCHAINS) succeed via present-fence reaping with 0 drains.
-        for step in 2_u64..=9 {
-            let dim = 16_u32.saturating_add(u32::try_from(step).unwrap().saturating_mul(4));
+        // 8 consecutive resizes (> MAX_RETIRED_SWAPCHAINS) succeed with 0 drains; on GPUs without
+        // optional maintenance1, present a second steady frame per size so SuccessorReacquire reaps.
+        let mut fid = 2_u64;
+        for step in 2_u32..=9 {
+            let dim = 16_u32.saturating_add(step.saturating_mul(4));
             let rendered = r
-                .render_frame_packets(&[mk_present(step, img, full16, dim, dim)])
+                .render_frame_packets(&[mk_present(fid, img, full16, dim, dim)])
                 .unwrap();
             assert_eq!((rendered.width, rendered.height), (dim, dim));
             assert_eq!(r.global_drain_count(), 0);
             assert_eq!(r.last_global_drain_reason(), None);
+            fid = fid.saturating_add(1);
+            if !maint1 {
+                let reacquired = r
+                    .render_frame_packets(&[mk_present(fid, img, full16, dim, dim)])
+                    .unwrap();
+                assert_eq!((reacquired.width, reacquired.height), (dim, dim));
+                assert_eq!(r.global_drain_count(), 0);
+                fid = fid.saturating_add(1);
+            }
         }
-        // Same-size follow-up reaps any remaining signaled present-fence swapchain and tears down cleanly.
         let steady = r
-            .render_frame_packets(&[mk_present(10, img, full16, 52, 52)])
+            .render_frame_packets(&[mk_present(fid, img, full16, 52, 52)])
             .unwrap();
         assert_eq!((steady.width, steady.height), (52, 52));
         assert_eq!(r.global_drain_count(), 0);
@@ -3588,5 +3616,217 @@ mod tests {
         );
         assert_eq!(r_fb.recover_retained_present_slots(), Ok(0));
         assert_eq!(r_fb.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn c6_submit_failure_recovers_without_maintenance1_and_enforces_retired_cap() {
+        use ash::vk;
+
+        use crate::SwapchainHookPhase;
+        use crate::cmd_ops::wait_timeline_semaphore_raw;
+        use crate::swapchain::MAX_RETIRED_SWAPCHAINS;
+
+        let ctx = VkHeadlessContext::new_with_maintenance1(
+            &VkHeadlessConfig {
+                require_validation: true,
+                extra_instance_extensions: Vec::new(),
+                extra_device_extensions: Vec::new(),
+            },
+            false,
+        )
+        .unwrap();
+        let mut r = VkHeadlessRenderer::new(ctx).unwrap();
+        let img = ih(1);
+        let full16 = r32(0, 0, 16, 16);
+        r.render_frame_packets(&[
+            RP::CreateImage {
+                handle: img,
+                width: 16,
+                height: 16,
+                format: PixelFormat::Rgba8Unorm,
+            },
+            RP::BeginRenderPass {
+                target: img,
+                width: 16,
+                height: 16,
+                clear_color: Some([0.1, 0.7, 0.3, 1.0]),
+            },
+            RP::EndRenderPass,
+            mk_present(1, img, full16, 16, 16),
+        ])
+        .unwrap();
+
+        // 1. Same-size submit failure under maint1=false keeps `sc` suspended for `oldSwapchain`
+        // handoff and recovers via `SuccessorReacquire` with 0 global drains.
+        let prev_handle = r.swapchain.as_ref().unwrap().swapchain;
+        let err = r
+            .render_frame_packets_with_hooks(
+                &[mk_present(2, img, full16, 16, 16)],
+                |_, _, _| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
+                wait_timeline_semaphore_raw,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            VkBackendError::VulkanApi {
+                op: "vkQueueSubmit",
+                code: vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw(),
+            }
+        );
+        assert!(r.swapchain.is_some());
+        assert_eq!(r.swapchain_hook().phase(), SwapchainHookPhase::Suspended);
+        let ok = r
+            .render_frame_packets(&[mk_present(2, img, full16, 16, 16)])
+            .unwrap();
+        assert_eq!(ok.frame_id, FrameId::new(2));
+        assert_ne!(r.swapchain.as_ref().unwrap().swapchain, prev_handle);
+        assert_eq!(
+            (r.retired_swapchain_count(), r.global_drain_count()),
+            (1, 0)
+        );
+
+        // 2. Fill remaining retired slots via resizes, then verify post-acquire abort still enforces
+        // MAX_RETIRED_SWAPCHAINS on the next recovery frame.
+        let mut fid = 3_u64;
+        for step in 2..=MAX_RETIRED_SWAPCHAINS {
+            let dim = 16_u32.saturating_add(u32::try_from(step).unwrap().saturating_mul(8));
+            r.render_frame_packets(&[mk_present(fid, img, full16, dim, dim)])
+                .unwrap();
+            assert_eq!(r.retired_swapchain_count(), step);
+            fid = fid.saturating_add(1);
+        }
+        let dim = 16_u32.saturating_add(
+            u32::try_from(MAX_RETIRED_SWAPCHAINS)
+                .unwrap()
+                .saturating_mul(8),
+        );
+        let rb = {
+            use ash::vk::{BufferUsageFlags as BufUse, MemoryPropertyFlags as Mpf};
+            use std::ops::BitOr;
+            let ctx = r.context().unwrap();
+            let host = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+            crate::resources::VkBufferEntry::create(ctx, 64, BufUse::TRANSFER_DST, host, false)
+                .unwrap()
+        };
+        r.recorder.begin().unwrap();
+        r.abort_post_acquire(rb, Vec::new(), super::FrameCreatedHandles::default());
+        assert!(r.swapchain.is_some());
+        assert_eq!(r.swapchain_hook().phase(), SwapchainHookPhase::Suspended);
+        assert_eq!(
+            r.render_frame_packets(&[mk_present(fid, img, full16, dim, dim)])
+                .unwrap_err(),
+            VkBackendError::SwapchainStateViolation("retired_swapchain_limit_exceeded")
+        );
+        assert_eq!(r.retired_swapchain_count(), MAX_RETIRED_SWAPCHAINS);
+        assert_eq!(r.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn c6_abort_post_acquire_with_in_flight_acquire_fence_requires_global_drain() {
+        use std::ops::BitOr;
+
+        use ash::vk::{BufferUsageFlags as BufUse, MemoryPropertyFlags as Mpf};
+
+        use super::FrameCreatedHandles;
+        use crate::resources::VkBufferEntry;
+        use crate::{GlobalDrainReason, SwapchainHookPhase};
+
+        let (mut r, img, _, _) = seed_32x32_renderer();
+        r.swapchain.as_mut().unwrap().acquire_fence_in_flight = true;
+        let rb = {
+            let ctx = r.context().unwrap();
+            let host = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+            VkBufferEntry::create(ctx, 64, BufUse::TRANSFER_DST, host, false).unwrap()
+        };
+        r.recorder.begin().unwrap();
+        r.abort_post_acquire(rb, Vec::new(), FrameCreatedHandles::default());
+        assert!(r.swapchain.is_none());
+        assert_eq!(r.swapchain_hook().phase(), SwapchainHookPhase::Suspended);
+        assert_eq!(r.retired_swapchain_count(), 1);
+        assert_eq!(
+            r.render_frame_packets(&[mk_present(2, img, r32(0, 0, 32, 32), 32, 32)])
+                .unwrap_err(),
+            VkBackendError::SwapchainStateViolation("retired_swapchain_requires_global_drain")
+        );
+        r.global_drain(GlobalDrainReason::Reset).unwrap();
+        assert_eq!(r.retired_swapchain_count(), 0);
+        let ok = r
+            .render_frame_packets(&[mk_present(2, img, r32(0, 0, 32, 32), 32, 32)])
+            .unwrap();
+        assert_eq!(ok.frame_id, FrameId::new(2));
+        assert_eq!(r.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn c6_finalize_completed_present_closes_slot_and_lifecycle_on_reap_error() {
+        use std::ops::BitOr;
+
+        use ash::vk::{self, BufferUsageFlags as BufUse, MemoryPropertyFlags as Mpf};
+        use viberden_gpu_core::PresentPhase;
+
+        use super::{SubmittedFrame, vk_err};
+        use crate::cmd_ops::validate_present_bounds;
+        use crate::resources::VkBufferEntry;
+
+        let (mut r, img, _, _) = seed_32x32_renderer();
+        let prev_presents = r.swapchain_hook().present_count();
+        let RP::Present(pkt) = mk_present(2, img, r32(0, 0, 32, 32), 32, 32) else {
+            panic!("expected Present packet");
+        };
+        let pkt = *pkt;
+        let plan = validate_present_bounds(&pkt, 32, 32, vk::Format::R8G8B8A8_UNORM).unwrap();
+        let fence = GpuFenceSeq::new(2);
+        let res = r.present_slots.reserve(pkt.frame_id).unwrap();
+        let slot_token = r.present_slots.bind_submit(res, fence).unwrap();
+        r.present_lifecycle.begin_frame(pkt.frame_id).unwrap();
+        r.present_lifecycle.end_frame(pkt.frame_id).unwrap();
+        r.present_lifecycle.before_present(pkt.frame_id).unwrap();
+        r.present_lifecycle
+            .after_present(pkt.frame_id, fence)
+            .unwrap();
+        let rb = {
+            let ctx = r.context().unwrap();
+            let host = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+            VkBufferEntry::create(
+                ctx,
+                u64::try_from(plan.readback_bytes).unwrap(),
+                BufUse::TRANSFER_DST,
+                host,
+                false,
+            )
+            .unwrap()
+        };
+        let sub = SubmittedFrame {
+            pkt: &pkt,
+            plan,
+            fence_seq: fence,
+            slot_token,
+            pres_res: Ok(false),
+            readback: rb,
+            stagings: Vec::new(),
+        };
+        let reap_err = vk_err("vkWaitForFences", vk::Result::TIMEOUT);
+        let out = {
+            let ctx = r.context.as_ref().unwrap();
+            VkHeadlessRenderer::finalize_completed_present(
+                &mut r.present_slots,
+                &mut r.present_lifecycle,
+                &mut r.swapchain_hook,
+                ctx,
+                &sub,
+                Err(reap_err.clone()),
+            )
+        };
+        sub.readback.destroy(r.context.as_ref().unwrap());
+        assert_eq!(out, Err(reap_err));
+        assert_eq!(r.present_slots.free_slots(), 1);
+        assert_eq!(r.present_slots.retained_slots(), 0);
+        assert_eq!(r.present_slots.completed_releases(), 2);
+        assert_eq!(r.present_lifecycle.phase(), PresentPhase::Idle);
+        assert_eq!(
+            r.swapchain_hook().present_count(),
+            prev_presents.saturating_add(1)
+        );
+        assert_eq!(r.finish().unwrap().error_count, 0);
     }
 }

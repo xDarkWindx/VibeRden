@@ -510,12 +510,16 @@ impl PresentSlotQueue {
         if fence_seq <= self.last_submitted_fence {
             return Err(E::PresentSlotViolation("non_monotonic_present_fence"));
         }
+        let last_submitted_frame = self.last_submitted_frame;
         let entry = self.slot_mut(res.slot_id)?;
         if entry.generation != res.generation {
             return Err(E::PresentSlotViolation("stale_present_slot_generation"));
         }
         match entry.state {
             PresentSlotState::Reserved { frame_id } if frame_id == res.frame_id => {
+                if frame_id <= last_submitted_frame {
+                    return Err(E::PresentSlotViolation("non_monotonic_present_frame_id"));
+                }
                 entry.state = PresentSlotState::Bound {
                     frame_id,
                     fence_seq,
@@ -1237,5 +1241,36 @@ mod tests {
             assert_eq!(reason.as_str(), token);
             assert_eq!(reason.to_string(), token);
         }
+    }
+
+    #[test]
+    fn multi_slot_bind_submit_enforces_monotonic_frame_id() {
+        use viberden_types::{FrameId, GpuFenceSeq};
+
+        use super::PresentSlotQueue;
+
+        let mut q = PresentSlotQueue::new(2).unwrap();
+        let r2 = q.reserve(FrameId::new(2)).unwrap();
+        let r1 = q.reserve(FrameId::new(1)).unwrap();
+        let t2 = q.bind_submit(r2, GpuFenceSeq::new(1)).unwrap();
+        assert_eq!(q.last_submitted_frame, FrameId::new(2));
+
+        // Submitting an older reserved FrameId must fail closed without regressing monotonicity.
+        assert_eq!(
+            q.bind_submit(r1, GpuFenceSeq::new(2)),
+            Err(VkBackendError::PresentSlotViolation(
+                "non_monotonic_present_frame_id"
+            ))
+        );
+        assert_eq!(q.last_submitted_frame, FrameId::new(2));
+        assert_eq!(q.abort_reservation(r1), Ok(()));
+        assert_eq!(
+            q.reserve(FrameId::new(2)),
+            Err(VkBackendError::PresentSlotViolation(
+                "non_monotonic_present_frame_id"
+            ))
+        );
+        assert_eq!(q.release_on_fence(t2, GpuFenceSeq::new(1)), Ok(()));
+        assert_eq!(q.free_slots(), 2);
     }
 }

@@ -339,10 +339,14 @@ impl Runtime {
         &self.process_policies
     }
 
-    /// Mutable reference to process-level policies (for boot-time `downgrade_to_exact`, e.g. missing DLL).
-    #[must_use]
-    pub const fn process_policies_mut(&mut self) -> &mut PolicySet {
-        &mut self.process_policies
+    /// Safely downgrades a boot-time process policy to its `Exact` mode (e.g. missing `dynarmic` DLL)
+    /// without exposing unrestricted `&mut PolicySet` access (`docs/architecture.md` §3, §10.1).
+    pub fn downgrade_process_policy_to_exact(
+        &mut self,
+        id: PolicyId,
+        reason: &str,
+    ) -> Vec<PolicyProblem> {
+        self.process_policies.downgrade_to_exact(id, reason)
     }
 
     /// Problems observed while parsing/resolving boot-time `VIBERDEN_POLICY`.
@@ -1190,13 +1194,16 @@ mod tests {
             runtime.process_policies().mode_name(PolicyId::CpuBackend),
             "dynarmic-base"
         );
-        // Simulate missing DLL boot-time fallback on Process policy.
+        // Simulate missing DLL boot-time fallback on Process policy via downgrade-only API (C5).
         assert_eq!(
             runtime
-                .process_policies_mut()
-                .downgrade_to_exact(PolicyId::CpuBackend, "dynarmic DLL missing")
+                .downgrade_process_policy_to_exact(PolicyId::CpuBackend, "dynarmic DLL missing")
                 .len(),
             1
+        );
+        assert_eq!(
+            runtime.process_policies().mode_name(PolicyId::CpuBackend),
+            "interp"
         );
 
         let mut s1 = runtime

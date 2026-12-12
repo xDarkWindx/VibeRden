@@ -83,7 +83,7 @@ pub(crate) enum DecodeOutcome {
     Decoded(DecodedInst),
     /// Architecturally unallocated / EL1+ / reserved encoding on Cortex-A78C EL0.
     Undefined,
-    /// Valid A64 EL0 encoding not yet implemented in `1.1.1a`.
+    /// Valid A64 EL0 encoding not yet implemented by the interpreter.
     Unsupported,
 }
 

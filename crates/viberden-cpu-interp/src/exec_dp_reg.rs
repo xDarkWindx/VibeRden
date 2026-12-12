@@ -244,8 +244,8 @@ fn decode_two_or_one_src(op: u32, is_64: bool, rd: u8, rn: u8, rm: u8) -> Decode
             9 => TwoSrcOp::Lsrv,
             10 => TwoSrcOp::Asrv,
             11 => TwoSrcOp::Rorv,
-            12 if is_64 => return DecodeOutcome::Unsupported, // PACGA (A78C)
-            16..=23 => return DecodeOutcome::Unsupported,     // CRC32*
+            12 | 19 | 23 if is_64 => return DecodeOutcome::Unsupported, // PACGA (A78C) & CRC32{C}X
+            16..=18 | 20..=22 if !is_64 => return DecodeOutcome::Unsupported, // CRC32{C}{B,H,W}
             _ => return DecodeOutcome::Undefined,
         };
         return DecodeOutcome::Decoded(DecodedInst::DpReg(DpRegInst::TwoSrc {
@@ -274,7 +274,7 @@ fn decode_two_or_one_src(op: u32, is_64: bool, rd: u8, rn: u8, rm: u8) -> Decode
             op: one_op,
         }));
     }
-    if rm == 1 && is_64 && opcode <= 15 {
+    if rm == 1 && is_64 && (opcode <= 7 || ((8..=17).contains(&opcode) && rn == 31)) {
         return DecodeOutcome::Unsupported; // PAuth 1-source (A78C)
     }
     DecodeOutcome::Undefined
@@ -294,12 +294,12 @@ fn decode_three_src(op: u32, is_64: bool, rd: u8, rn: u8, rm: u8) -> DecodeOutco
             signed: true,
             is_sub,
         },
-        (true, 2, false) => ThreeSrcOp::Mulh { signed: true },
+        (true, 2, false) if ra == 31 => ThreeSrcOp::Mulh { signed: true },
         (true, 5, is_sub) => ThreeSrcOp::Maddl {
             signed: false,
             is_sub,
         },
-        (true, 6, false) => ThreeSrcOp::Mulh { signed: false },
+        (true, 6, false) if ra == 31 => ThreeSrcOp::Mulh { signed: false },
         _ => return DecodeOutcome::Undefined,
     };
     DecodeOutcome::Decoded(DecodedInst::DpReg(DpRegInst::ThreeSrc {
@@ -795,15 +795,18 @@ mod tests {
     const PC: GuestVAddr = GuestVAddr::new(0x0000_0008_0000_2000);
 
     fn run_dp_reg(core: &mut InterpA64, opcode: u32) {
-        let DecodeOutcome::Decoded(DecodedInst::DpReg(inst)) = decode_a64(opcode) else {
-            assert_eq!(decode_a64(opcode), DecodeOutcome::Unsupported);
-            return;
-        };
-        let step = execute(core, PC, inst);
-        assert_eq!(
-            step,
-            ExecStep::NextPc(GuestVAddr::new(PC.get().wrapping_add(4)))
+        let decoded = decode_a64(opcode);
+        assert!(
+            matches!(decoded, DecodeOutcome::Decoded(DecodedInst::DpReg(_))),
+            "expected DpReg for opcode {opcode:#010x}, got {decoded:?}"
         );
+        if let DecodeOutcome::Decoded(DecodedInst::DpReg(inst)) = decoded {
+            let step = execute(core, PC, inst);
+            assert_eq!(
+                step,
+                ExecStep::NextPc(GuestVAddr::new(PC.get().wrapping_add(4)))
+            );
+        }
     }
 
     fn enc_logical_reg(
@@ -1184,10 +1187,27 @@ mod tests {
             decode_a64(enc_two_src(true, 1, 1, 2, 0)),
             DecodeOutcome::Undefined // unknown 2-src opcode
         );
-        assert_eq!(
-            decode_a64(enc_two_src(true, 16, 1, 2, 0)),
-            DecodeOutcome::Unsupported // CRC32
-        );
+        // CRC32*: valid sf=0 B/H/W & sf=1 X -> Unsupported; unallocated sf=1 B/H/W & sf=0 X -> Undefined
+        for opc in [16u32, 17, 18, 20, 21, 22] {
+            assert_eq!(
+                decode_a64(enc_two_src(false, opc, 1, 2, 0)),
+                DecodeOutcome::Unsupported
+            );
+            assert_eq!(
+                decode_a64(enc_two_src(true, opc, 1, 2, 0)),
+                DecodeOutcome::Undefined
+            );
+        }
+        for opc in [19u32, 23] {
+            assert_eq!(
+                decode_a64(enc_two_src(true, opc, 1, 2, 0)),
+                DecodeOutcome::Unsupported
+            );
+            assert_eq!(
+                decode_a64(enc_two_src(false, opc, 1, 2, 0)),
+                DecodeOutcome::Undefined
+            );
+        }
         assert_eq!(
             decode_a64(enc_two_src(true, 12, 1, 2, 0)),
             DecodeOutcome::Unsupported // PACGA 64b
@@ -1253,27 +1273,22 @@ mod tests {
     }
 
     #[test]
-    fn multiply_three_src_and_one_src_ops() {
-        // Unallocated & deferred checks for 1-source and 3-source
-        assert_eq!(
-            decode_a64(enc_one_src(false, 0, 3, 1, 0)),
-            DecodeOutcome::Undefined // REV64 in 32-bit is Undefined
-        );
-        assert_eq!(
-            decode_a64(enc_one_src(true, 1, 0, 1, 0)),
-            DecodeOutcome::Unsupported // PACIA (A78C)
-        );
-        assert_eq!(
-            decode_a64(enc_one_src(true, 2, 0, 1, 0)),
-            DecodeOutcome::Undefined
-        );
+    fn multiply_three_src_ops() {
         assert_eq!(
             decode_a64(enc_three_src(false, 1, false, 1, 2, 3, 0)),
             DecodeOutcome::Undefined // SMADDL with sf=0
         );
         assert_eq!(
-            decode_a64(enc_three_src(true, 2, true, 1, 2, 3, 0)),
+            decode_a64(enc_three_src(true, 2, true, 1, 31, 3, 0)),
             DecodeOutcome::Undefined // SMULH with o0=1
+        );
+        assert_eq!(
+            decode_a64(enc_three_src(true, 2, false, 1, 0, 3, 0)),
+            DecodeOutcome::Undefined // SMULH with Ra != 31
+        );
+        assert_eq!(
+            decode_a64(enc_three_src(true, 6, false, 1, 0, 3, 0)),
+            DecodeOutcome::Undefined // UMULH with Ra != 31
         );
         assert_eq!(
             decode_a64(enc_three_src(true, 0, false, 1, 2, 3, 0) | (1 << 29)),
@@ -1281,7 +1296,6 @@ mod tests {
         );
 
         let mut core = InterpA64::new();
-        // 3-source multiply family
         core.ctx_mut().x[3] = 100; // Ra
         core.ctx_mut().x[4] = (-3i64).cast_unsigned(); // Rn
         core.ctx_mut().x[5] = 7; // Rm
@@ -1310,6 +1324,45 @@ mod tests {
         assert_eq!(core.ctx().x[0], u64::MAX);
         run_dp_reg(&mut core, enc_three_src(true, 6, false, 5, 31, 4, 0)); // UMULH(u64::MAX, 2) = 1
         assert_eq!(core.ctx().x[0], 1);
+    }
+
+    #[test]
+    fn one_src_and_pauth_ops() {
+        assert_eq!(
+            decode_a64(enc_one_src(false, 0, 3, 1, 0)),
+            DecodeOutcome::Undefined // REV64 in 32-bit is Undefined
+        );
+        // PAuth 1-source (rm == 1, sf == 1): opcodes 0..=7 any Rn; 8..=17 require Rn == 31; >= 18 Undefined
+        for opc in [0u32, 7] {
+            assert_eq!(
+                decode_a64(enc_one_src(true, 1, opc, 1, 0)),
+                DecodeOutcome::Unsupported
+            );
+        }
+        for opc in [8u32, 16, 17] {
+            assert_eq!(
+                decode_a64(enc_one_src(true, 1, opc, 31, 0)),
+                DecodeOutcome::Unsupported // PACIZA, XPACI, XPACD
+            );
+            assert_eq!(
+                decode_a64(enc_one_src(true, 1, opc, 1, 0)),
+                DecodeOutcome::Undefined // Rn != 31
+            );
+        }
+        assert_eq!(
+            decode_a64(enc_one_src(true, 1, 18, 31, 0)),
+            DecodeOutcome::Undefined // opcode >= 18
+        );
+        assert_eq!(
+            decode_a64(enc_one_src(false, 1, 0, 1, 0)),
+            DecodeOutcome::Undefined // sf == 0
+        );
+        assert_eq!(
+            decode_a64(enc_one_src(true, 2, 0, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+
+        let mut core = InterpA64::new();
 
         // 1-source: RBIT, REV16, REV32, REV, CLZ, CLS (32b & 64b)
         core.ctx_mut().x[6] = 0x0123_4567_89AB_CDEF;

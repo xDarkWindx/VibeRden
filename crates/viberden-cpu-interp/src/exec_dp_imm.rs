@@ -468,15 +468,18 @@ mod tests {
     const PC: GuestVAddr = GuestVAddr::new(0x0000_0008_0000_1ABC);
 
     fn run_dp_imm(core: &mut InterpA64, pc: GuestVAddr, opcode: u32) {
-        let DecodeOutcome::Decoded(DecodedInst::DpImm(inst)) = decode_a64(opcode) else {
-            assert_eq!(decode_a64(opcode), DecodeOutcome::Unsupported);
-            return;
-        };
-        let step = execute(core, pc, inst);
-        assert_eq!(
-            step,
-            ExecStep::NextPc(GuestVAddr::new(pc.get().wrapping_add(4)))
+        let decoded = decode_a64(opcode);
+        assert!(
+            matches!(decoded, DecodeOutcome::Decoded(DecodedInst::DpImm(_))),
+            "expected DpImm for opcode {opcode:#010x}, got {decoded:?}"
         );
+        if let DecodeOutcome::Decoded(DecodedInst::DpImm(inst)) = decoded {
+            let step = execute(core, pc, inst);
+            assert_eq!(
+                step,
+                ExecStep::NextPc(GuestVAddr::new(pc.get().wrapping_add(4)))
+            );
+        }
     }
 
     fn enc_pcrel(is_page: bool, imm21: i32, rd: u8) -> u32 {

@@ -86,6 +86,19 @@ pub struct HostMemoryCounters {
     pub max_revalidation_retries_exceeded: u64,
     /// Number of sporadic `GuestPtr` transfers (`T::SIZE > 64`) that allocated a heap buffer.
     pub oversized_pod_heap_allocs: u64,
+    /// Number of host-page protection transitions applied to the attached [`crate::FastmemArena`].
+    pub fastmem_protection_updates: u64,
+}
+
+/// Virtual-address range protection update synchronized with [`crate::FastmemArena`] (`D21`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VaProtectionUpdate {
+    /// 4 KiB-aligned guest virtual start address.
+    pub va_start: GuestVAddr,
+    /// Non-zero 4 KiB-aligned byte length.
+    pub len: ByteLen,
+    /// Target guest page permissions (`None` = unmap, `Some(perms)` = map/reprotect).
+    pub perms: Option<GuestPagePerms>,
 }
 
 /// Guest virtual page access permissions.

@@ -435,4 +435,18 @@ impl HostPageProtectionTable {
             })
         }
     }
+
+    /// Clears all tracked subpage entries and returns the host pages whose effective protection
+    /// was readable or writable before clearing (`D21`).
+    pub fn clear_and_drain_active_pages(&mut self) -> Vec<HostPageIndex> {
+        let active = self
+            .pages
+            .iter()
+            .filter_map(|(&host_page, entry)| {
+                (entry.effective_protect() != VmProtect::NoAccess).then_some(host_page)
+            })
+            .collect();
+        self.pages.clear();
+        active
+    }
 }

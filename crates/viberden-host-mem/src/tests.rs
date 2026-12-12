@@ -30,7 +30,7 @@ use crate::{
     HostPageTransition, ICACHE_OP_QUEUE_CAP, LandOutcome, LandRequest, MAX_ADDRESS_SPACE_BITS,
     MIN_ADDRESS_SPACE_BITS, NoopProducerLander, OsVmError, PendingIcacheOp,
     PhysicalExclusiveMonitor, PreparedFlatMap, PreparedFlatUnmap, ProducerLander,
-    ProducerScratchPool, VmProtect, arena_release_failures, live_arena_count,
+    ProducerScratchPool, VaProtectionUpdate, VmProtect, arena_release_failures, live_arena_count,
     probe_allocation_granularity, probe_host_page_size, validate_address_space_bits,
     validate_aligned_range, validate_allocation_granularity, validate_byte_range,
     validate_probed_page_size,
@@ -3526,4 +3526,276 @@ fn d3_cpu_adapter_drain_icache_ops_alignment_all_and_overflow() {
             .saturating_add(1)
             .saturating_add(1)
     );
+}
+
+fn fastmem_test_config(dram_pages: u64, host_page_size: HostPageSize) -> HostMemoryConfig {
+    HostMemoryConfig {
+        dram_bytes: ByteLen::new(dram_pages.saturating_mul(PAGE)),
+        host_page_size,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::default(),
+        write_log_max_writers: 2,
+        write_log_capacity_per_writer: 8,
+        max_land_revalidation_retries: 2,
+    }
+}
+
+/// `D21`: `HostMemory::new` stays `fastmem: None` and `HostMemory::with_fastmem` fails closed
+/// when `arena.host_page_size()` differs from `config.host_page_size`.
+#[test]
+fn d21_with_fastmem_rejects_mismatched_host_page_size() {
+    let plain = HostMemory::new(
+        small_config(4, 2, 8, 2),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    assert!(plain.fastmem_arena().is_none());
+    assert_eq!(plain.counters().fastmem_protection_updates, 0);
+
+    let arena = Arc::new(FastmemArena::new(18).unwrap());
+    let hp = arena.host_page_size();
+    let dram_pages = hp.guest_pages_per_host_page().saturating_mul(4);
+    let mismatched_ps = if hp.get() == PAGE {
+        HostPageSize::new(16_384).unwrap()
+    } else {
+        HostPageSize::new(PAGE).unwrap()
+    };
+    let bad_cfg = fastmem_test_config(dram_pages, mismatched_ps);
+    let bad_dram = DeviceMemory::new_aligned(bad_cfg.dram_bytes, bad_cfg.host_page_size).unwrap();
+    let err = HostMemory::with_fastmem(
+        bad_cfg,
+        bad_dram,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap_err();
+    assert_eq!(err, HostMemoryError::InvalidAlignment { align: hp });
+}
+
+fn va_update(va: u64, len: u64, perms: Option<GuestPagePerms>) -> VaProtectionUpdate {
+    VaProtectionUpdate {
+        va_start: GuestVAddr::new(va),
+        len: ByteLen::new(len),
+        perms,
+    }
+}
+
+fn make_fastmem_host(
+    bits: u32,
+    host_pages_dram: u64,
+) -> (
+    HostMemory<FlatGuestMap, NoopProducerLander>,
+    Arc<FastmemArena>,
+    u64,
+) {
+    let arena = Arc::new(FastmemArena::new(bits).unwrap());
+    let hp = arena.host_page_size();
+    let dram_pages = hp
+        .guest_pages_per_host_page()
+        .saturating_mul(host_pages_dram);
+    let cfg = fastmem_test_config(dram_pages, hp);
+    let dram = DeviceMemory::new_aligned(cfg.dram_bytes, cfg.host_page_size).unwrap();
+    let host = HostMemory::with_fastmem(
+        cfg,
+        dram,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap();
+    (host, arena, hp.get())
+}
+
+fn apply_va_only_update(
+    host: &HostMemory<FlatGuestMap, NoopProducerLander>,
+    update: VaProtectionUpdate,
+    epoch: u64,
+) {
+    host.apply_va_mapping_change(
+        &[],
+        &[update],
+        MappingEpoch::new(epoch),
+        |_t| Ok(()),
+        |_t, ()| {},
+    )
+    .unwrap();
+}
+
+/// `D21`: `HostMemory::with_fastmem` + `apply_va_mapping_change` synchronizes
+/// RW -> RO -> RW -> unmap and `drain_and_close` disarms all remaining active pages.
+#[test]
+fn d21_host_memory_with_fastmem_lifecycle_and_drain_disarm() {
+    let (host, arena, hp_bytes) = make_fastmem_host(18, 4);
+    assert!(Arc::ptr_eq(host.fastmem_arena().unwrap(), &arena));
+
+    let last_va = arena.arena_size().saturating_sub(hp_bytes);
+    let pages_2hp = arena
+        .host_page_size()
+        .guest_pages_per_host_page()
+        .saturating_mul(2);
+    let rw = Some(GuestPagePerms::READ_WRITE);
+    host.apply_va_mapping_change(
+        &[(GuestPAddr::new(0), ByteLen::new(hp_bytes.saturating_mul(2)))],
+        &[
+            va_update(0, hp_bytes.saturating_mul(2), rw),
+            va_update(last_va, hp_bytes, rw),
+        ],
+        MappingEpoch::new(1),
+        |t| {
+            t.prepare_map_pages(
+                GuestVAddr::new(0),
+                GuestPAddr::new(0),
+                pages_2hp,
+                GuestPagePerms::READ_WRITE,
+            )
+        },
+        |_t, p| {
+            let _ = p.commit();
+        },
+    )
+    .unwrap();
+    assert_eq!(host.counters().fastmem_protection_updates, 3);
+
+    let pattern = [0x5A_u8; 8];
+    arena.write_committed(0, &pattern).unwrap();
+    arena.write_committed(hp_bytes, &pattern).unwrap();
+    arena.write_committed(last_va, &pattern).unwrap();
+
+    // RW -> RO: readable, not writable.
+    apply_va_only_update(
+        &host,
+        va_update(0, hp_bytes, Some(GuestPagePerms::READ_ONLY)),
+        2,
+    );
+    assert_eq!(host.counters().fastmem_protection_updates, 4);
+    let mut readback = [0_u8; 8];
+    arena.read_committed(0, &mut readback).unwrap();
+    assert_eq!(readback, pattern);
+    assert_eq!(
+        arena.write_committed(0, &pattern),
+        Err(OsVmError::ProtectionViolation { offset: 0, len: 8 })
+    );
+
+    // RO -> RW, then unmap page 0.
+    apply_va_only_update(&host, va_update(0, hp_bytes, rw), 3);
+    assert_eq!(host.counters().fastmem_protection_updates, 5);
+    arena.write_committed(0, &[0xA5_u8; 8]).unwrap();
+
+    apply_va_only_update(&host, va_update(0, hp_bytes, None), 4);
+    assert_eq!(host.counters().fastmem_protection_updates, 6);
+    assert_eq!(
+        arena.read_committed(0, &mut readback),
+        Err(OsVmError::UncommittedRange { offset: 0, len: 8 })
+    );
+    arena.read_committed(hp_bytes, &mut readback).unwrap();
+    assert_eq!(readback, pattern);
+
+    // drain_and_close disarms all remaining active pages (hp1 and boundary page).
+    host.begin_shutdown();
+    host.drain_and_close();
+    assert_eq!(host.admission_state(), AdmissionState::Drained);
+    assert_eq!(host.counters().fastmem_protection_updates, 8);
+    for off in [hp_bytes, last_va] {
+        assert_eq!(
+            arena.read_committed(off, &mut readback),
+            Err(OsVmError::UncommittedRange {
+                offset: off,
+                len: 8
+            })
+        );
+    }
+    host.drain_and_close();
+    assert_eq!(host.counters().fastmem_protection_updates, 8);
+}
+
+/// `D21`: `apply_va_mapping_change` pre-validates all `va_updates` before mutating ledger,
+/// translator, or arena (zero length, misaligned start/len, u64 overflow, out-of-bounds).
+#[test]
+fn d21_apply_va_mapping_change_prevalidates_atomically() {
+    let (host, arena, hp_bytes) = make_fastmem_host(16, 2);
+    let arena_size = arena.arena_size();
+    let rw = Some(GuestPagePerms::READ_WRITE);
+    let valid_first = va_update(0, hp_bytes, rw);
+    let max_aligned = u64::MAX - (PAGE - 1);
+    let invalid_cases = [
+        (
+            va_update(hp_bytes, 0, rw),
+            HostMemoryError::EmptyPhysicalRange,
+        ),
+        (
+            va_update(0x100, PAGE, rw),
+            HostMemoryError::MisalignedPhysicalRange {
+                paddr: GuestPAddr::new(0x100),
+                len: ByteLen::new(PAGE),
+            },
+        ),
+        (
+            va_update(hp_bytes, 0x100, rw),
+            HostMemoryError::MisalignedPhysicalRange {
+                paddr: GuestPAddr::new(hp_bytes),
+                len: ByteLen::new(0x100),
+            },
+        ),
+        (
+            va_update(max_aligned, PAGE, rw),
+            HostMemoryError::PhysicalRangeOverflow {
+                paddr: GuestPAddr::new(max_aligned),
+                len: ByteLen::new(PAGE),
+            },
+        ),
+        (
+            va_update(arena_size, PAGE, rw),
+            HostMemoryError::PhysicalRangeOutOfBounds {
+                paddr: GuestPAddr::new(arena_size),
+                len: ByteLen::new(PAGE),
+                dram_bytes: ByteLen::new(arena_size),
+            },
+        ),
+    ];
+
+    for (bad_update, expected_err) in invalid_cases {
+        let res = host.apply_va_mapping_change(
+            &[(GuestPAddr::new(0), ByteLen::new(PAGE))],
+            &[valid_first, bad_update],
+            MappingEpoch::new(9),
+            |t| {
+                t.prepare_map_pages(
+                    GuestVAddr::new(0),
+                    GuestPAddr::new(0),
+                    1,
+                    GuestPagePerms::READ_WRITE,
+                )
+            },
+            |_t, p| {
+                let _ = p.commit();
+            },
+        );
+        assert_eq!(res, Err(expected_err));
+        assert_eq!(
+            host.translator().current_mapping_epoch(),
+            MappingEpoch::new(0)
+        );
+        let snap = host
+            .with_ledger_mut(|l| l.page_snapshot(PageIndex::new(0)).unwrap())
+            .unwrap();
+        assert_eq!(snap.mapping_epoch, MappingEpoch::new(0));
+        assert_eq!(host.counters().fastmem_protection_updates, 0);
+        let mut buf = [0_u8; 4];
+        assert_eq!(
+            arena.read_committed(0, &mut buf),
+            Err(OsVmError::UncommittedRange { offset: 0, len: 4 })
+        );
+    }
+
+    let mut tbl = HostPageProtectionTable::new(HostPageSize::new(PAGE).unwrap());
+    let _ = tbl.set_subpage_protection(PageIndex::new(0), VmProtect::NoAccess);
+    let _ = tbl.set_subpage_protection(PageIndex::new(1), VmProtect::ReadOnly);
+    let _ = tbl.set_subpage_protection(PageIndex::new(2), VmProtect::ReadWrite);
+    assert_eq!(
+        tbl.clear_and_drain_active_pages(),
+        vec![HostPageIndex::new(1), HostPageIndex::new(2)]
+    );
+    assert_eq!(tbl.tracked_host_pages(), 0);
 }

@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use viberden_memory_model::{
     CoherenceFaultKind, CpuReadAction, CpuReadDecisionInput, CpuSubrangeWrite, CpuWriteAction,
@@ -22,10 +23,13 @@ use crate::admission::{AdmissionGate, AdmissionState};
 use crate::coherence::{
     CoherenceState, GuestAddressTranslator, GuestMappedSegment, HostMemoryConfig,
     HostMemoryCounters, LandOutcome, LandRequest, ProducerLander, SessionCoherenceGate,
+    VaProtectionUpdate,
 };
 use crate::device_memory::DeviceMemory;
 use crate::error::HostMemoryError;
 use crate::exclusive::PhysicalExclusiveMonitor;
+use crate::fastmem::{FastmemArena, HostPageProtectionTable};
+use crate::os_vm::VmProtect;
 use crate::scratch::{ProducerScratchPool, ProducerScratchSlot};
 
 const DEFAULT_EXCLUSIVE_PROCESSORS: u32 = 8;
@@ -193,13 +197,97 @@ fn scan_read_producers(
     Ok((None, shadow_verify))
 }
 
+struct FastmemBinding {
+    arena: Arc<FastmemArena>,
+    /// Leaf lock (`3c`) ordered strictly after `SessionCoherenceGate` (`2`) and translator (`3a`),
+    /// and strictly before `FastmemArena::committed_pages`.
+    prot_table: Mutex<HostPageProtectionTable>,
+}
+
+fn prevalidate_va_updates(
+    va_updates: &[VaProtectionUpdate],
+    arena_size: Option<u64>,
+) -> Result<(), HostMemoryError> {
+    for update in va_updates {
+        if update.len.is_zero() {
+            return Err(HostMemoryError::EmptyPhysicalRange);
+        }
+        if (update.va_start.get() & GUEST_PAGE_MASK) != 0
+            || (update.len.get() & GUEST_PAGE_MASK) != 0
+        {
+            return Err(HostMemoryError::MisalignedPhysicalRange {
+                paddr: GuestPAddr::new(update.va_start.get()),
+                len: update.len,
+            });
+        }
+        let Some(end) = update.va_start.checked_add(update.len) else {
+            return Err(HostMemoryError::PhysicalRangeOverflow {
+                paddr: GuestPAddr::new(update.va_start.get()),
+                len: update.len,
+            });
+        };
+        if let Some(limit) = arena_size
+            && end.get() > limit
+        {
+            return Err(HostMemoryError::PhysicalRangeOutOfBounds {
+                paddr: GuestPAddr::new(update.va_start.get()),
+                len: update.len,
+                dram_bytes: ByteLen::new(limit),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn apply_fastmem_va_updates(
+    binding: &FastmemBinding,
+    va_updates: &[VaProtectionUpdate],
+    counter: &AtomicU64,
+) -> Result<(), HostMemoryError> {
+    let mut prot_table = binding
+        .prot_table
+        .lock()
+        .map_err(|_| HostMemoryError::GatePoisoned)?;
+    let hp_bytes = binding.arena.host_page_size().get();
+    for update in va_updates {
+        let start_page = update.va_start.get() / GUEST_PAGE_SIZE;
+        let page_count = update.len.get() / GUEST_PAGE_SIZE;
+        for idx in 0..page_count {
+            let guest_page = PageIndex::new(start_page.saturating_add(idx));
+            let transition = match update.perms {
+                Some(perms) => prot_table.set_subpage_perms(guest_page, perms),
+                None => prot_table.unmap_subpage(guest_page),
+            };
+            if let Some(transition) = transition {
+                let offset = transition
+                    .host_page_index
+                    .get()
+                    .checked_mul(hp_bytes)
+                    .ok_or(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other))?;
+                let res = match (transition.old_protect, transition.new_protect) {
+                    (VmProtect::NoAccess, next) => {
+                        binding.arena.commit_range(offset, hp_bytes, next)
+                    }
+                    (_, VmProtect::NoAccess) => binding.arena.uncommit_range(offset, hp_bytes),
+                    (_, next) => binding.arena.protect_range(offset, hp_bytes, next),
+                };
+                res.map_err(|_| HostMemoryError::CoherenceFault(CoherenceFaultKind::Other))?;
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Session-owned host memory coordinator uniting [`DeviceMemory`], [`SessionCoherenceGate`],
-/// [`AdmissionGate`], [`GuestAddressTranslator`], and [`ProducerLander`].
+/// [`AdmissionGate`], [`GuestAddressTranslator`], [`ProducerLander`], and optional
+/// [`FastmemArena`].
 pub struct HostMemory<T, L> {
     device_memory: DeviceMemory,
     admission: AdmissionGate,
     gate: SessionCoherenceGate,
     exclusive_monitor: PhysicalExclusiveMonitor,
+    fastmem: Option<FastmemBinding>,
     translator: T,
     lander: L,
     max_land_revalidation_retries: u32,
@@ -210,6 +298,7 @@ pub struct HostMemory<T, L> {
     write_log_full_rejections: AtomicU64,
     max_revalidation_retries_exceeded: AtomicU64,
     oversized_pod_heap_allocs: AtomicU64,
+    fastmem_protection_updates: AtomicU64,
 }
 
 impl<T, L> HostMemory<T, L> {
@@ -229,6 +318,44 @@ impl<T, L> HostMemory<T, L> {
         config: HostMemoryConfig,
         translator: T,
         lander: L,
+    ) -> Result<Self, HostMemoryError> {
+        Self::build(device_memory, config, translator, lander, None)
+    }
+
+    /// Constructs a [`HostMemory`] from `config`, a pre-allocated [`DeviceMemory`], and an
+    /// attached [`FastmemArena`] (`D21`), failing closed if `arena.host_page_size()` differs
+    /// from `config.host_page_size`.
+    pub fn with_fastmem(
+        config: HostMemoryConfig,
+        device_mem: DeviceMemory,
+        translator: T,
+        lander: L,
+        arena: Arc<FastmemArena>,
+    ) -> Result<Self, HostMemoryError> {
+        if arena.host_page_size() != config.host_page_size {
+            return Err(HostMemoryError::InvalidAlignment {
+                align: arena.host_page_size(),
+            });
+        }
+        let prot_table = HostPageProtectionTable::new(config.host_page_size);
+        Self::build(
+            device_mem,
+            config,
+            translator,
+            lander,
+            Some(FastmemBinding {
+                arena,
+                prot_table: Mutex::new(prot_table),
+            }),
+        )
+    }
+
+    fn build(
+        device_memory: DeviceMemory,
+        config: HostMemoryConfig,
+        translator: T,
+        lander: L,
+        fastmem: Option<FastmemBinding>,
     ) -> Result<Self, HostMemoryError> {
         let ledger = PageLedger::new(
             device_memory.total_guest_pages(),
@@ -253,6 +380,7 @@ impl<T, L> HostMemory<T, L> {
             admission: AdmissionGate::new(),
             gate: SessionCoherenceGate::new(state),
             exclusive_monitor: PhysicalExclusiveMonitor::new(DEFAULT_EXCLUSIVE_PROCESSORS),
+            fastmem,
             translator,
             lander,
             max_land_revalidation_retries: config.max_land_revalidation_retries,
@@ -263,7 +391,14 @@ impl<T, L> HostMemory<T, L> {
             write_log_full_rejections: AtomicU64::new(0),
             max_revalidation_retries_exceeded: AtomicU64::new(0),
             oversized_pod_heap_allocs: AtomicU64::new(0),
+            fastmem_protection_updates: AtomicU64::new(0),
         })
+    }
+
+    /// Returns the optional attached [`FastmemArena`] (`D21`).
+    #[must_use]
+    pub fn fastmem_arena(&self) -> Option<&Arc<FastmemArena>> {
+        self.fastmem.as_ref().map(|binding| &binding.arena)
     }
 
     /// Returns the current [`AdmissionState`].
@@ -283,9 +418,24 @@ impl<T, L> HostMemory<T, L> {
         self.admission.begin_shutdown();
     }
 
-    /// Waits for all admitted in-flight operations to finish and transitions to `Drained`.
+    /// Waits for all admitted in-flight operations to finish, transitions to `Drained`, and
+    /// disarms any active host pages in the attached [`FastmemArena`] (`D21`).
     pub fn drain_and_close(&self) {
         self.admission.drain_and_close();
+        if let Some(binding) = &self.fastmem
+            && let Ok(mut prot_table) = binding.prot_table.lock()
+        {
+            let hp_bytes = binding.arena.host_page_size().get();
+            let active_pages = prot_table.clear_and_drain_active_pages();
+            for host_page in active_pages {
+                if let Some(offset) = host_page.get().checked_mul(hp_bytes)
+                    && binding.arena.uncommit_range(offset, hp_bytes).is_ok()
+                {
+                    self.fastmem_protection_updates
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     /// Updates the active frame identifier forwarded to `PageLedger::record_guest_ram_write`.
@@ -337,6 +487,7 @@ impl<T, L> HostMemory<T, L> {
                 .max_revalidation_retries_exceeded
                 .load(Ordering::Relaxed),
             oversized_pod_heap_allocs: self.oversized_pod_heap_allocs.load(Ordering::Relaxed),
+            fastmem_protection_updates: self.fastmem_protection_updates.load(Ordering::Relaxed),
         }
     }
 
@@ -435,6 +586,34 @@ impl<T, L> HostMemory<T, L> {
         FPrepare: FnOnce(&'a T) -> Result<P, HostMemoryError>,
         FCommit: FnOnce(&'a T, P),
     {
+        self.apply_va_mapping_change(
+            physical_stamps,
+            &[],
+            new_epoch,
+            prepare_translator,
+            commit_translator,
+        )
+    }
+
+    /// Atomically stamps `PageLedger::record_mapping_change`, publishes the translator leaf, and
+    /// synchronizes optional [`FastmemArena`] host-page protections (`[B3]`, `[B8]`, `D21`).
+    ///
+    /// Preserves strict lock order: `1. KernelLock -> 2. SessionCoherenceGate -> 3a. translator ->
+    /// 3c. fastmem prot_table -> FastmemArena::committed_pages`.
+    /// Pre-validates all `physical_stamps` and `va_updates` before mutating ledger, translator,
+    /// or arena.
+    pub fn apply_va_mapping_change<'a, P, FPrepare, FCommit>(
+        &'a self,
+        physical_stamps: &[(GuestPAddr, ByteLen)],
+        va_updates: &[VaProtectionUpdate],
+        new_epoch: MappingEpoch,
+        prepare_translator: FPrepare,
+        commit_translator: FCommit,
+    ) -> Result<(), HostMemoryError>
+    where
+        FPrepare: FnOnce(&'a T) -> Result<P, HostMemoryError>,
+        FCommit: FnOnce(&'a T, P),
+    {
         let Some(_admission) = self.admission.try_enter() else {
             self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
             return Err(HostMemoryError::SessionClosing);
@@ -447,11 +626,16 @@ impl<T, L> HostMemory<T, L> {
             let _ = self.device_memory.validate_physical_range(paddr, len)?;
             prevalidate_ledger_range(&state.ledger, paddr, len)?;
         }
+        let arena_size = self.fastmem.as_ref().map(|b| b.arena.arena_size());
+        prevalidate_va_updates(va_updates, arena_size)?;
         let prepared = prepare_translator(&self.translator)?;
         for &(paddr, len) in physical_stamps {
             state.ledger.record_mapping_change(paddr, len, new_epoch)?;
         }
         commit_translator(&self.translator, prepared);
+        if let Some(binding) = &self.fastmem {
+            apply_fastmem_va_updates(binding, va_updates, &self.fastmem_protection_updates)?;
+        }
         Ok(())
     }
 

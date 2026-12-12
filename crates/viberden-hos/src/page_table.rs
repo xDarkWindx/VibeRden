@@ -1082,6 +1082,120 @@ impl KPageTable {
         })
     }
 
+    /// Maps an existing shared-memory backing `[paddr, paddr + size)` at `[addr, addr + size)`
+    /// as [`MemoryState::Shared`], advancing [`MappingEpochClock`] and returning the
+    /// [`MappingChangeBatch`] to publish.
+    pub fn map_shared_memory(
+        &mut self,
+        addr: GuestVAddr,
+        paddr: GuestPAddr,
+        size: ByteLen,
+        permission: MemoryPermission,
+    ) -> Result<MappingChangeBatch, PageTableError> {
+        let (start, end) = self.validate_page_aligned_range(addr, size)?;
+        if (paddr.get() & GUEST_PAGE_MASK) != 0 {
+            return Err(PageTableError::MisalignedAddress {
+                addr: paddr.get(),
+                required_align: GUEST_PAGE_SIZE,
+            });
+        }
+        if paddr.checked_add(size).is_none() {
+            return Err(PageTableError::PhysicalOverflow { paddr, len: size });
+        }
+        if !self.is_range_completely_free(start, end) {
+            return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
+        }
+        self.check_capacity(self.regions.len().saturating_add(1))?;
+
+        let epoch = self.advance_epoch()?;
+        self.regions.insert(
+            start,
+            VmRegion {
+                len: size.get(),
+                paddr,
+                backing: RegionBacking::Mapped,
+                state: MemoryState::Shared,
+                permission,
+                original_permission: MemoryPermission::NONE,
+                attribute: MemoryAttribute::NONE,
+                ipc_count: 0,
+                device_count: 0,
+            },
+        );
+        self.coalesce_range(start, end);
+        self.record_high_water();
+
+        Ok(MappingChangeBatch {
+            new_epoch: epoch,
+            va_updates: vec![VaMappingUpdate::Map {
+                va_start: addr,
+                len: size,
+                paddr,
+                perms: permission,
+            }],
+            physical_stamps: vec![(paddr, size)],
+        })
+    }
+
+    /// Unmaps a previously mapped [`MemoryState::Shared`] range `[addr, addr + size)` whose
+    /// physical backing matches `[paddr, paddr + size)`, transitioning it back to
+    /// [`MemoryState::Free`], advancing [`MappingEpochClock`], and returning the
+    /// [`MappingChangeBatch`] to publish.
+    pub fn unmap_shared_memory(
+        &mut self,
+        addr: GuestVAddr,
+        paddr: GuestPAddr,
+        size: ByteLen,
+    ) -> Result<MappingChangeBatch, PageTableError> {
+        let (start, end) = self.validate_page_aligned_range(addr, size)?;
+        if (paddr.get() & GUEST_PAGE_MASK) != 0 {
+            return Err(PageTableError::MisalignedAddress {
+                addr: paddr.get(),
+                required_align: GUEST_PAGE_SIZE,
+            });
+        }
+        if paddr.checked_add(size).is_none() {
+            return Err(PageTableError::PhysicalOverflow { paddr, len: size });
+        }
+
+        let runs = self.collect_mapped_runs(start, end)?;
+        for run in &runs {
+            let expected_paddr = paddr
+                .get()
+                .saturating_add(run.va_start.saturating_sub(start));
+            if run.region.state != MemoryState::Shared
+                || run.region.attribute != MemoryAttribute::NONE
+                || run.paddr.get() != expected_paddr
+            {
+                return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
+            }
+        }
+
+        let projected = self
+            .regions
+            .len()
+            .saturating_add(self.boundary_split_growth(start, end))
+            .saturating_sub(runs.len());
+        self.check_capacity(projected)?;
+
+        let epoch = self.advance_epoch()?;
+        self.split_boundaries(start, end);
+        let mut physical_stamps = Vec::with_capacity(runs.len());
+        for run in &runs {
+            let _ = self.regions.remove(&run.va_start);
+            physical_stamps.push((run.paddr, ByteLen::new(run.len)));
+        }
+
+        Ok(MappingChangeBatch {
+            new_epoch: epoch,
+            va_updates: vec![VaMappingUpdate::Unmap {
+                va_start: addr,
+                len: size,
+            }],
+            physical_stamps,
+        })
+    }
+
     /// Step 1 of the 3-step `PendingZero` protocol: reserves `[va, va + len)` as `PendingZero`
     /// (blocking overlapping reservations while staying invisible to `PublishedPageTable`,
     /// `translate_va`, and `query_memory`).
@@ -3380,5 +3494,140 @@ mod tests {
         };
         assert!(KPageTable::can_coalesce_internal(base, matching));
         assert!(!KPageTable::can_coalesce_internal(base, mismatched_orig));
+    }
+
+    #[test]
+    fn shared_memory_map_unmap_and_remap() {
+        let mut pt = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            MappingEpochClock::new(),
+        )
+        .unwrap();
+        let mut pub_pt = PublishedPageTable::new(pt.epoch());
+        let va = pt.kernel_map_region().start;
+        let paddr = GuestPAddr::new(0x40_0000);
+        let size = ByteLen::new(0x2000);
+
+        let epoch0 = pt.epoch();
+        let map_batch = pt
+            .map_shared_memory(va, paddr, size, MemoryPermission::READ_WRITE)
+            .unwrap();
+        assert!(map_batch.new_epoch > epoch0);
+        pub_pt.apply_batch(&map_batch).unwrap();
+        let (info, _) = pt.query_memory(va);
+        assert_eq!(info.state(), Some(MemoryState::Shared));
+        assert_eq!(info.size, size);
+
+        // Overlapping map fails cleanly.
+        assert_eq!(
+            pt.map_shared_memory(va, paddr, size, MemoryPermission::READ_WRITE),
+            Err(PageTableError::InvalidCurrentMemory {
+                addr: va,
+                len: size
+            })
+        );
+
+        // Valid unmap transitions back to Free, advances epoch, and updates PublishedPageTable.
+        let epoch_mapped = pt.epoch();
+        let unmap_batch = pt.unmap_shared_memory(va, paddr, size).unwrap();
+        assert!(unmap_batch.new_epoch > epoch_mapped);
+        pub_pt.apply_batch(&unmap_batch).unwrap();
+        assert_eq!(pt.query_memory(va).0.state(), Some(MemoryState::Free));
+        assert!(pt.translate_va(va, size).is_err());
+        assert!(pub_pt.translate_range(va, size, &mut Vec::new()).is_err());
+
+        // Second unmap fails with InvalidCurrentMemory.
+        assert_eq!(
+            pt.unmap_shared_memory(va, paddr, size),
+            Err(PageTableError::InvalidCurrentMemory {
+                addr: va,
+                len: size
+            })
+        );
+
+        // Re-mapping the same VA succeeds.
+        let remap_batch = pt
+            .map_shared_memory(va, paddr, size, MemoryPermission::READ)
+            .unwrap();
+        pub_pt.apply_batch(&remap_batch).unwrap();
+        let (re_info, _) = pt.query_memory(va);
+        assert_eq!(re_info.state(), Some(MemoryState::Shared));
+        assert_eq!(re_info.permission, MemoryPermission::READ);
+    }
+
+    #[test]
+    fn shared_memory_rejects_invalid_paddr_and_partial_ranges() {
+        let mut pt = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            MappingEpochClock::new(),
+        )
+        .unwrap();
+        let va = pt.kernel_map_region().start;
+        let paddr = GuestPAddr::new(0x40_0000);
+        let size = ByteLen::new(0x2000);
+
+        // Misaligned paddr and overflowing paddr fail closed on map.
+        assert_eq!(
+            pt.map_shared_memory(
+                va,
+                GuestPAddr::new(0x40_0001),
+                size,
+                MemoryPermission::READ_WRITE,
+            ),
+            Err(PageTableError::MisalignedAddress {
+                addr: 0x40_0001,
+                required_align: super::GUEST_PAGE_SIZE,
+            })
+        );
+        assert_eq!(
+            pt.map_shared_memory(
+                va,
+                GuestPAddr::new(u64::MAX - 0xFFF),
+                size,
+                MemoryPermission::READ_WRITE,
+            ),
+            Err(PageTableError::PhysicalOverflow {
+                paddr: GuestPAddr::new(u64::MAX - 0xFFF),
+                len: size,
+            })
+        );
+
+        let _ = pt
+            .map_shared_memory(va, paddr, size, MemoryPermission::READ_WRITE)
+            .unwrap();
+        let epoch_mapped = pt.epoch();
+
+        // Misaligned, overflowing, mismatched paddr, and overrunning range fail without mutating.
+        assert_eq!(
+            pt.unmap_shared_memory(va, GuestPAddr::new(0x40_0001), size),
+            Err(PageTableError::MisalignedAddress {
+                addr: 0x40_0001,
+                required_align: super::GUEST_PAGE_SIZE,
+            })
+        );
+        assert_eq!(
+            pt.unmap_shared_memory(va, GuestPAddr::new(u64::MAX - 0xFFF), size),
+            Err(PageTableError::PhysicalOverflow {
+                paddr: GuestPAddr::new(u64::MAX - 0xFFF),
+                len: size,
+            })
+        );
+        assert_eq!(
+            pt.unmap_shared_memory(va, GuestPAddr::new(0x50_0000), size),
+            Err(PageTableError::InvalidCurrentMemory {
+                addr: va,
+                len: size
+            })
+        );
+        let shifted_va = GuestVAddr::new(va.get() + 0x1000);
+        assert_eq!(
+            pt.unmap_shared_memory(shifted_va, paddr, size),
+            Err(PageTableError::InvalidCurrentMemory {
+                addr: shifted_va,
+                len: size,
+            })
+        );
+        assert_eq!(pt.epoch(), epoch_mapped);
+        assert_eq!(pt.query_memory(va).0.state(), Some(MemoryState::Shared));
     }
 }

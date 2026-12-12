@@ -9,16 +9,17 @@
 use std::collections::BTreeMap;
 
 use viberden_hw_spec::{DramLayout, PlatformFacts};
-use viberden_memory_model::{KernelZeroKind, MappingEpochClock};
+use viberden_memory_model::MappingEpochClock;
 use viberden_types::{ByteLen, GuestVAddr, KernelObjectHandle, MappingEpoch, SlotMap, TitleId};
 
 use crate::handle_table::{GuestHandle, HandleTableError, KHandleTable, ResolvedHandle};
 use crate::kernel_objects::{
     KClientPort, KClientSession, KObject, KTransferMemory, KernelObjectStore, valid_core_mask,
 };
-use crate::memory_types::{MemoryAttribute, MemoryInfo, MemoryPermission, MemoryState, PageInfo};
+use crate::memory_types::{MemoryAttribute, MemoryInfo, MemoryPermission, PageInfo};
 use crate::page_table::{
-    HOS_ASLR_START_39, HeapResizeOutcome, KPageTable, PageTableConfig, PageTableError,
+    HOS_ASLR_START_39, HOS_REGION_ALIGNMENT, HeapResizeOutcome, KPageTable, PageTableConfig,
+    PageTableError,
 };
 use crate::published_table::PublishedPageTable;
 use crate::result::ResultCode;
@@ -955,10 +956,18 @@ impl KernelState {
     fn handle_set_heap_size(&mut self, size: ByteLen) -> SvcResponse {
         let cur = self.page_table.current_heap_size();
         if size.get() > cur.get() {
-            let delta = size.get().saturating_sub(cur.get());
-            if size.get() > self.page_table.application_memory_limit().get() {
+            if !size.get().is_multiple_of(HOS_REGION_ALIGNMENT) {
+                return SvcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+            }
+            let effective_limit = self
+                .page_table
+                .heap_region()
+                .size
+                .min(self.page_table.application_memory_limit());
+            if size > effective_limit {
                 return SvcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
             }
+            let delta = size.get().saturating_sub(cur.get());
             return SvcResponse {
                 result: ResultCode::SUCCESS,
                 payload: SvcPayload::U64(self.page_table.heap_region().start.get()),
@@ -1000,31 +1009,15 @@ impl KernelState {
         if permission != shm.user_permission && permission != shm.owner_permission {
             return SvcResponse::err(ResultCode::KERNEL_INVALID_NEW_MEMORY_PERMISSION);
         }
-        let res = match self.page_table.reserve_fresh_pages(
-            addr,
-            shm.paddr,
-            size,
-            MemoryState::Shared,
-            permission,
-            KernelZeroKind::FreshAllocationZero,
-        ) {
-            Ok(r) => r,
-            Err(e) => return SvcResponse::err(e.to_result_code()),
-        };
-        let receipt = crate::page_table::ZeroedPhysicalReceipt {
-            paddr: res.paddr,
-            len: res.len,
-            kind: res.zero_kind,
-        };
-        match self.page_table.commit_fresh_pages(res, receipt) {
+        match self
+            .page_table
+            .map_shared_memory(addr, shm.paddr, size, permission)
+        {
             Ok(batch) => match self.published_page_table.apply_batch(&batch) {
                 Ok(()) => SvcResponse::ok(SvcPayload::None),
                 Err(e) => SvcResponse::err(e.to_result_code()),
             },
-            Err((returned, e)) => {
-                let _ = self.page_table.abort_fresh_pages(returned);
-                SvcResponse::err(e.to_result_code())
-            }
+            Err(e) => SvcResponse::err(e.to_result_code()),
         }
     }
 
@@ -1043,11 +1036,13 @@ impl KernelState {
         if size != shm.size {
             return SvcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
         }
-        let (info, _) = self.page_table.query_memory(addr);
-        if info.state() != Some(MemoryState::Shared) {
-            return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+        match self.page_table.unmap_shared_memory(addr, shm.paddr, size) {
+            Ok(batch) => match self.published_page_table.apply_batch(&batch) {
+                Ok(()) => SvcResponse::ok(SvcPayload::None),
+                Err(e) => SvcResponse::err(e.to_result_code()),
+            },
+            Err(e) => SvcResponse::err(e.to_result_code()),
         }
-        SvcResponse::ok(SvcPayload::None)
     }
 
     fn handle_create_transfer_memory(
@@ -1412,12 +1407,18 @@ impl KernelState {
             port_name,
             closed: false,
         })) else {
+            if let Ok(KObject::ClientPort(port)) = self.objects.get_mut(port_h) {
+                port.active_sessions = port.active_sessions.saturating_sub(1);
+            }
             return SvcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
         };
         match self.handle_table.insert(sess_h) {
             Ok(gh) => SvcResponse::ok(SvcPayload::Handle(gh)),
             Err(e) => {
                 let _ = self.objects.remove(sess_h);
+                if let Ok(KObject::ClientPort(port)) = self.objects.get_mut(port_h) {
+                    port.active_sessions = port.active_sessions.saturating_sub(1);
+                }
                 SvcResponse::err(e.to_result_code())
             }
         }
@@ -1968,6 +1969,7 @@ mod tests {
         let (mut k, t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
         let heap_base = k.page_table().heap_region().start;
         let limit = k.page_table().application_memory_limit();
+        let aligned_limit = ByteLen::new(limit.get() & !(super::HOS_REGION_ALIGNMENT - 1));
 
         let zero = k.dispatch_svc(
             t,
@@ -1980,15 +1982,25 @@ mod tests {
         assert_eq!(zero.effect, SvcEffect::None);
         assert_eq!(zero.payload, SvcPayload::U64(heap_base.get()));
         assert_eq!(
-            k.dispatch_svc(t, SvcRequest::SetHeapSize { size: limit }, None)
-                .result,
+            k.dispatch_svc(
+                t,
+                SvcRequest::SetHeapSize {
+                    size: aligned_limit,
+                },
+                None,
+            )
+            .result,
             ResultCode::SUCCESS
         );
         assert_eq!(
             k.dispatch_svc(
                 t,
                 SvcRequest::SetHeapSize {
-                    size: ByteLen::new(limit.get().saturating_add(0x20_0000)),
+                    size: ByteLen::new(
+                        aligned_limit
+                            .get()
+                            .saturating_add(super::HOS_REGION_ALIGNMENT),
+                    ),
                 },
                 None,
             )
@@ -2474,5 +2486,249 @@ mod tests {
             k.dispatch_svc(main_t, SvcRequest::ExitThread, None).result,
             ResultCode::SUCCESS
         );
+    }
+
+    #[test]
+    fn shared_memory_unmap_frees_mapping_and_allows_remap() {
+        use crate::kernel_objects::{KObject, KSharedMemory};
+        use crate::memory_types::MemoryState;
+        use viberden_types::GuestPAddr;
+
+        let (mut k, t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let page = ByteLen::new(0x1000);
+        let insert_shm = |k: &mut KernelState, paddr: u64| {
+            let obj = k
+                .objects_mut()
+                .insert(KObject::SharedMemory(KSharedMemory {
+                    paddr: GuestPAddr::new(paddr),
+                    size: page,
+                    owner_permission: MemoryPermission::READ_WRITE,
+                    user_permission: MemoryPermission::READ,
+                }))
+                .unwrap();
+            k.handle_table_mut().insert(obj).unwrap().raw()
+        };
+        let shm_h = insert_shm(&mut k, 0x20_0000);
+        let other_shm_h = insert_shm(&mut k, 0x30_0000);
+        let shm_va = k.page_table().kernel_map_region().start;
+
+        let map_req = |handle, permission| SvcRequest::MapSharedMemory {
+            handle,
+            addr: shm_va,
+            size: page,
+            permission,
+        };
+        let unmap_req = |handle| SvcRequest::UnmapSharedMemory {
+            handle,
+            addr: shm_va,
+            size: page,
+        };
+
+        assert_eq!(
+            k.dispatch_svc(t, map_req(shm_h, MemoryPermission::READ), None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert!(
+            k.published_page_table()
+                .translate_range(shm_va, page, &mut Vec::new())
+                .is_ok()
+        );
+
+        // Unmapping with a different SharedMemory (mismatched paddr) fails without mutating.
+        assert_eq!(
+            k.dispatch_svc(t, unmap_req(other_shm_h), None).result,
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+        assert_eq!(
+            k.page_table().query_memory(shm_va).0.state(),
+            Some(MemoryState::Shared)
+        );
+
+        // Unmap transitions back to Free in both KPageTable and PublishedPageTable.
+        assert_eq!(
+            k.dispatch_svc(t, unmap_req(shm_h), None).result,
+            ResultCode::SUCCESS
+        );
+        let q = k.dispatch_svc(t, SvcRequest::QueryMemory { addr: shm_va }, None);
+        assert_eq!(q.result, ResultCode::SUCCESS);
+        assert!(matches!(
+            q.payload,
+            SvcPayload::QueryMemory { info, .. } if info.state() == Some(MemoryState::Free)
+        ));
+        assert!(
+            k.published_page_table()
+                .translate_range(shm_va, page, &mut Vec::new())
+                .is_err()
+        );
+
+        // Second unmap fails; re-mapping the same VA succeeds.
+        assert_eq!(
+            k.dispatch_svc(t, unmap_req(shm_h), None).result,
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+        assert_eq!(
+            k.dispatch_svc(t, map_req(shm_h, MemoryPermission::READ_WRITE), None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.page_table().query_memory(shm_va).0.state(),
+            Some(MemoryState::Shared)
+        );
+    }
+
+    #[test]
+    fn set_heap_size_growth_validates_alignment_and_heap_region_bounds() {
+        let (mut k, t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+
+        // Unaligned growth size fails with KERNEL_INVALID_SIZE.
+        let unaligned = k.dispatch_svc(
+            t,
+            SvcRequest::SetHeapSize {
+                size: ByteLen::new(0x1000),
+            },
+            None,
+        );
+        assert_eq!(unaligned.result, ResultCode::KERNEL_INVALID_SIZE);
+        assert_eq!(unaligned.effect, SvcEffect::None);
+
+        // Growth beyond heap_region().size (and application_memory_limit) fails with OOM.
+        let over_limit = k.dispatch_svc(
+            t,
+            SvcRequest::SetHeapSize {
+                size: ByteLen::new(
+                    k.page_table()
+                        .heap_region()
+                        .size
+                        .get()
+                        .saturating_add(super::HOS_REGION_ALIGNMENT),
+                ),
+            },
+            None,
+        );
+        assert_eq!(over_limit.result, ResultCode::KERNEL_OUT_OF_MEMORY);
+        assert_eq!(over_limit.effect, SvcEffect::None);
+
+        // Aligned valid growth returns HeapGrowthRequired.
+        let valid = k.dispatch_svc(
+            t,
+            SvcRequest::SetHeapSize {
+                size: ByteLen::new(super::HOS_REGION_ALIGNMENT),
+            },
+            None,
+        );
+        assert_eq!(valid.result, ResultCode::SUCCESS);
+        assert_eq!(
+            valid.effect,
+            SvcEffect::HeapGrowthRequired {
+                target_size: ByteLen::new(super::HOS_REGION_ALIGNMENT),
+                delta_bytes: ByteLen::new(super::HOS_REGION_ALIGNMENT),
+            }
+        );
+    }
+
+    #[test]
+    fn connect_to_named_port_rolls_back_active_sessions_on_insert_failure() {
+        use crate::kernel_objects::{KEvent, KObject};
+        use crate::page_table::DEFAULT_MAX_VM_REGIONS;
+
+        let base_pt = PageTableConfig {
+            address_space_kind: AddressSpaceKind::Bit64,
+            platform: PlatformFacts::SWITCH1,
+            dram_layout: DramLayout::Gb4,
+            code_range: RegionBounds::new(
+                GuestVAddr::new(HOS_ASLR_START_39),
+                ByteLen::new(0x20_0000),
+            ),
+            max_regions: DEFAULT_MAX_VM_REGIONS,
+        };
+        let main_params = ThreadCreateParams {
+            entry: GuestVAddr::new(HOS_ASLR_START_39),
+            arg: 0,
+            stack_top: GuestVAddr::new(0x1_0000_0000),
+            tls_addr: GuestVAddr::new(0x1_0001_0000),
+            priority: 44,
+            ideal_core: 0,
+            affinity_mask: 0,
+        };
+
+        // 1. Object arena exhaustion rolls back port.active_sessions.
+        let cfg = KernelConfig {
+            page_table: base_pt,
+            handle_table_size: 16,
+            max_kernel_objects: 3, // main_t + port + 1 filler -> session insert fails
+            max_threads: 4,
+            program_id: TitleId::new(0x0100_0000_0000_0001),
+            process_id: 1,
+        };
+        let mut k = KernelState::new(cfg, MappingEpochClock::new()).unwrap();
+        let main_t = k
+            .scheduler
+            .create_thread(&mut k.objects, main_params)
+            .unwrap();
+        k.scheduler.start_thread(&mut k.objects, main_t).unwrap();
+        k.register_named_port("lim:", 1).unwrap();
+        let filler = k
+            .objects_mut()
+            .insert(KObject::Event(KEvent::new(false)))
+            .unwrap();
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::ConnectToNamedPort {
+                    name: String::from("lim:"),
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_OUT_OF_RESOURCE
+        );
+        // Free filler: if active_sessions was rolled back (0 < max_sessions=1), connect succeeds.
+        let _ = k.objects_mut().remove(filler);
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::ConnectToNamedPort {
+                    name: String::from("lim:"),
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        // 2. Handle table exhaustion rolls back port.active_sessions.
+        let cfg2 = KernelConfig {
+            handle_table_size: 1,
+            max_kernel_objects: 16,
+            ..cfg
+        };
+        let mut k2 = KernelState::new(cfg2, MappingEpochClock::new()).unwrap();
+        let main_t2 = k2
+            .scheduler
+            .create_thread(&mut k2.objects, main_params)
+            .unwrap();
+        k2.scheduler.start_thread(&mut k2.objects, main_t2).unwrap();
+        // Occupy the single handle table slot so ConnectToNamedPort fails on handle_table.insert.
+        let _occupied = k2.handle_table_mut().insert(main_t2).unwrap();
+        k2.register_named_port("hlim:", 1).unwrap();
+        assert_eq!(
+            k2.dispatch_svc(
+                main_t2,
+                SvcRequest::ConnectToNamedPort {
+                    name: String::from("hlim:"),
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_OUT_OF_HANDLES
+        );
+        // Verify port.active_sessions is 0 after rollback.
+        let port_h = *k2.named_ports.get("hlim:").unwrap();
+        match k2.objects().get(port_h) {
+            Ok(KObject::ClientPort(port)) => assert_eq!(port.active_sessions, 0),
+            other => panic!("expected ClientPort, got {other:?}"),
+        }
     }
 }

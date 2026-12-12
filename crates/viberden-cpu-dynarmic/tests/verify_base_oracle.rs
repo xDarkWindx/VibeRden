@@ -13,7 +13,7 @@ use viberden_cpu_dynarmic::{
 use viberden_cpu_interp::InterpA64;
 use viberden_cpu_oracle::{
     ComparePolicy, DEFAULT_CNTFRQ_HZ, DifferentialHarness, FPCR_X64_MASK, FPSR_X64_MASK,
-    InterpOracleHarness, OracleEnv, OracleMemory, PagePerms,
+    InterpOracleHarness, OracleEnv, OracleMemory, PagePerms, verify_step_vs_budget_equivalence,
 };
 use viberden_types::addr::{ByteLen, GuestVAddr};
 use viberden_types::cpu::{
@@ -830,4 +830,253 @@ fn verify_base_misaligned_lse_rmw_b1() {
         assert!(h.ref_env().memory().written_bytes().is_empty());
         assert!(h.cand_env().memory().written_bytes().is_empty());
     }
+}
+
+#[expect(clippy::expect_used, reason = "integration test helper")]
+fn make_program_harness(
+    mem: OracleMemory,
+    initial_ctx: &CpuContext,
+    extra_flags: u32,
+    ticks: u64,
+) -> (
+    ExclusiveMonitor,
+    InterpOracleHarness<DynarmicA64<OracleEnv>>,
+) {
+    let (mon, jit) = make_verify_core(extra_flags);
+    let harness =
+        DifferentialHarness::with_interp(jit, mem, initial_ctx, ticks, ComparePolicy::x64_verify())
+            .expect("program harness init");
+    (mon, harness)
+}
+
+#[test]
+fn verify_base_program_fibonacci_stack_frames() {
+    // Recursive fib(6) = 8 exercising STP/LDP pre/post-index stack frames, BL/RET, CBZ/CBNZ,
+    // ADD/SUB, and final SVC #0x10.
+    #[rustfmt::skip]
+    let insns: [u32; 19] = [
+        0xD280_00C0, // 0x1000: MOVZ X0, #6
+        0x9400_0002, // 0x1004: BL   0x100C (fib)
+        0xD400_0201, // 0x1008: SVC  #0x10
+        // fib:
+        0xA9BE_7BFD, // 0x100C: STP  X29, X30, [SP, #-32]!
+        0xA901_53F3, // 0x1010: STP  X19, X20, [SP, #16]
+        0xB400_0160, // 0x1014: CBZ  X0, 0x1040 (epilogue)
+        0xD100_0401, // 0x1018: SUB  X1, X0, #1
+        0xB500_0041, // 0x101C: CBNZ X1, 0x1024 (recurse)
+        0x1400_0008, // 0x1020: B    0x1040 (epilogue)
+        // recurse:
+        0x9100_0013, // 0x1024: ADD  X19, X0, #0
+        0xD100_0660, // 0x1028: SUB  X0, X19, #1
+        0x97FF_FFF8, // 0x102C: BL   0x100C (fib)
+        0x9100_0014, // 0x1030: ADD  X20, X0, #0
+        0xD100_0A60, // 0x1034: SUB  X0, X19, #2
+        0x97FF_FFF5, // 0x1038: BL   0x100C (fib)
+        0x8B14_0000, // 0x103C: ADD  X0, X0, X20
+        // epilogue:
+        0xA941_53F3, // 0x1040: LDP  X19, X20, [SP, #16]
+        0xA8C2_7BFD, // 0x1044: LDP  X29, X30, [SP], #32
+        0xD65F_03C0, // 0x1048: RET
+    ];
+
+    let mut mem = OracleMemory::new();
+    mem.map_page(BASE_PC, PagePerms::RX);
+    mem.map_page(GuestVAddr::new(0x3000), PagePerms::RW);
+    mem.load_insns(BASE_PC, &insns).expect("load fib program");
+
+    let ctx = CpuContext {
+        pc: BASE_PC,
+        sp: 0x3800,
+        ..CpuContext::default()
+    };
+
+    let (_mon_step, mut h_step) = make_program_harness(mem.clone(), &ctx, 0, 2000);
+    let (_mon_budget, mut h_budget) = make_program_harness(mem, &ctx, 0, 2000);
+
+    let (step_sum, budget_sum) =
+        verify_step_vs_budget_equivalence(&mut h_step, &mut h_budget, 1000, 2000, |halt| {
+            matches!(halt, HaltReason::Svc { .. })
+        })
+        .expect("fibonacci lock-step and budget runs must match identically");
+
+    assert!(step_sum.compared_steps >= 50);
+    assert_eq!(step_sum.final_halt, HaltReason::Svc { imm: 0x10 });
+    assert_eq!(budget_sum.final_halt, HaltReason::Svc { imm: 0x10 });
+    assert_eq!(step_sum.final_pc, GuestVAddr::new(0x100C));
+    assert_eq!(h_step.candidate().context().unwrap().x[0], 8);
+    assert_eq!(h_step.candidate().context().unwrap().sp, 0x3800);
+}
+
+#[test]
+fn verify_base_program_memcpy_and_checksum() {
+    // 64-byte copy loop (LDRB/STRB post-index) + 8-word checksum (LDR post-index, EOR, RORV,
+    // MADD, UDIV, STR pre-index) ending in SVC #0x20.
+    #[rustfmt::skip]
+    let insns: [u32; 13] = [
+        // copy_loop:
+        0x3840_1420, // 0x1000: LDRB W0, [X1], #1
+        0x3800_1440, // 0x1004: STRB W0, [X2], #1
+        0xD100_0463, // 0x1008: SUB  X3, X3, #1
+        0xB5FF_FFA3, // 0x100C: CBNZ X3, 0x1000
+        // checksum_loop:
+        0xF840_8480, // 0x1010: LDR  X0, [X4], #8
+        0xCA00_00C6, // 0x1014: EOR  X6, X6, X0
+        0x9AC7_2CC6, // 0x1018: RORV X6, X6, X7
+        0x9B08_00C6, // 0x101C: MADD X6, X6, X8, X0
+        0xD100_04A5, // 0x1020: SUB  X5, X5, #1
+        0xB5FF_FF65, // 0x1024: CBNZ X5, 0x1010
+        0x9AC9_08CB, // 0x1028: UDIV X11, X6, X9
+        0xF81F_8D4B, // 0x102C: STR  X11, [X10, #-8]!
+        0xD400_0401, // 0x1030: SVC  #0x20
+    ];
+
+    let mut src_buf = [0_u8; 64];
+    for (idx, byte) in src_buf.iter_mut().enumerate() {
+        *byte = u8::try_from(idx.wrapping_mul(7).wrapping_add(13) & 0xFF).unwrap_or(0);
+    }
+
+    let mut mem = OracleMemory::new();
+    mem.map_page(BASE_PC, PagePerms::RX);
+    mem.map_page(GuestVAddr::new(0x2000), PagePerms::RW);
+    mem.load_insns(BASE_PC, &insns)
+        .expect("load memcpy/checksum program");
+    mem.load_bytes(GuestVAddr::new(0x2000), &src_buf)
+        .expect("load source buffer");
+
+    let mut ctx = CpuContext {
+        pc: BASE_PC,
+        ..CpuContext::default()
+    };
+    ctx.x[1] = 0x2000;
+    ctx.x[2] = 0x2080;
+    ctx.x[3] = 64;
+    ctx.x[4] = 0x2080;
+    ctx.x[5] = 8;
+    ctx.x[6] = 0;
+    ctx.x[7] = 13;
+    ctx.x[8] = 31;
+    ctx.x[9] = 7;
+    ctx.x[10] = 0x2108;
+
+    let (_mon_step, mut h_step) = make_program_harness(mem.clone(), &ctx, 0, 2000);
+    let (_mon_budget, mut h_budget) = make_program_harness(mem, &ctx, 0, 2000);
+
+    let (step_sum, budget_sum) =
+        verify_step_vs_budget_equivalence(&mut h_step, &mut h_budget, 1000, 2000, |halt| {
+            matches!(halt, HaltReason::Svc { .. })
+        })
+        .expect("memcpy/checksum lock-step and budget runs must match identically");
+
+    assert_eq!(step_sum.compared_steps, 307);
+    assert_eq!(step_sum.final_halt, HaltReason::Svc { imm: 0x20 });
+    assert_eq!(budget_sum.final_halt, HaltReason::Svc { imm: 0x20 });
+    assert_eq!(step_sum.final_pc, GuestVAddr::new(0x1034));
+    assert_eq!(h_step.candidate().context().unwrap().x[10], 0x2100);
+    for (idx, &expected) in src_buf.iter().enumerate() {
+        let va = GuestVAddr::new(0x2080 + u64::try_from(idx).unwrap());
+        assert_eq!(h_step.cand_env().memory().peek_byte(va), Some(expected));
+    }
+}
+
+#[test]
+fn verify_base_program_atomics_and_smc_loop() {
+    // Exercises LL/SC (LDXR/STXR/CLREX), CAS, LDADD, LDAR/STLR, DC ZVA, and guest SMC
+    // (warm BLR -> STR W -> DC CVAU -> IC IVAU -> ISB -> BLR patched block -> SVC #0x30).
+    #[rustfmt::skip]
+    let main_insns: [u32; 19] = [
+        0xD63F_0060, // 0x1000: BLR   X3            (warm 0x1100: X0 += 1 -> 11)
+        0xC85F_7C28, // 0x1004: LDXR  X8, [X1]      (100)
+        0x8B05_0108, // 0x1008: ADD   X8, X8, X5    (105)
+        0xC809_7C28, // 0x100C: STXR  W9, X8, [X1]  (commit 105, W9 = 0)
+        0xC85F_7C2A, // 0x1010: LDXR  X10, [X1]     (reserve 0x2000)
+        0xD503_3F5F, // 0x1014: CLREX
+        0xC80B_7C25, // 0x1018: STXR  W11, X5, [X1] (fail, W11 = 1)
+        0xC8A6_7C27, // 0x101C: CAS   X6, X7, [X1]  (105 -> 200)
+        0xF825_002C, // 0x1020: LDADD X5, X12, [X1] (X12 = 200, mem = 205)
+        0xC8DF_FC2D, // 0x1024: LDAR  X13, [X1]     (205)
+        0x9100_05AD, // 0x1028: ADD   X13, X13, #1  (206)
+        0xC89F_FC2D, // 0x102C: STLR  X13, [X1]     (mem = 206)
+        0xD50B_7422, // 0x1030: DC    ZVA, X2       (zero 0x2040..0x2080)
+        0xB900_0064, // 0x1034: STR   W4, [X3]      (patch 0x1100 -> ADD X0, X0, #9)
+        0xD50B_7B23, // 0x1038: DC    CVAU, X3
+        0xD50B_7523, // 0x103C: IC    IVAU, X3
+        0xD503_3FDF, // 0x1040: ISB
+        0xD63F_0060, // 0x1044: BLR   X3            (call patched 0x1100: X0 += 9 -> 20)
+        0xD400_0601, // 0x1048: SVC   #0x30
+    ];
+    let target_insns: [u32; 2] = [
+        0x9100_0400, // 0x1100: ADD X0, X0, #1
+        0xD65F_03C0, // 0x1104: RET
+    ];
+
+    let mut mem = OracleMemory::new();
+    mem.map_page(BASE_PC, PagePerms::RWX);
+    mem.map_page(GuestVAddr::new(0x2000), PagePerms::RW);
+    mem.load_insns(BASE_PC, &main_insns)
+        .expect("load atomics/smc main");
+    mem.load_insns(GuestVAddr::new(0x1100), &target_insns)
+        .expect("load smc target");
+    mem.load_bytes(GuestVAddr::new(0x2000), &100_u64.to_le_bytes())
+        .expect("seed atomic counter");
+    mem.load_bytes(GuestVAddr::new(0x2040), &[0xAA_u8; 64])
+        .expect("seed DC ZVA line");
+
+    let mut ctx = CpuContext {
+        pc: BASE_PC,
+        ..CpuContext::default()
+    };
+    ctx.x[0] = 10;
+    ctx.x[1] = 0x2000;
+    ctx.x[2] = 0x2040;
+    ctx.x[3] = 0x1100;
+    ctx.x[4] = 0x9100_2400; // ADD X0, X0, #9
+    ctx.x[5] = 5;
+    ctx.x[6] = 105;
+    ctx.x[7] = 200;
+
+    let (_mon_step, mut h_step) =
+        make_program_harness(mem.clone(), &ctx, CONFIG_FLAG_HOOK_DATA_CACHE_OPS, 500);
+    let (_mon_budget, mut h_budget) =
+        make_program_harness(mem, &ctx, CONFIG_FLAG_HOOK_DATA_CACHE_OPS, 500);
+
+    let (step_sum, budget_sum) =
+        verify_step_vs_budget_equivalence(&mut h_step, &mut h_budget, 100, 500, |halt| {
+            matches!(halt, HaltReason::Svc { .. })
+        })
+        .expect("atomics/smc lock-step and budget runs must match identically");
+
+    assert_eq!(step_sum.compared_steps, 23);
+    assert_eq!(step_sum.final_halt, HaltReason::Svc { imm: 0x30 });
+    assert_eq!(budget_sum.final_halt, HaltReason::Svc { imm: 0x30 });
+    assert_eq!(step_sum.final_pc, GuestVAddr::new(0x104C));
+
+    let final_ctx = h_step.candidate().context().unwrap();
+    assert_eq!(final_ctx.x[0], 20);
+    assert_eq!(final_ctx.x[9], 0);
+    assert_eq!(final_ctx.x[11], 1);
+    assert_eq!(final_ctx.x[12], 200);
+    assert_eq!(final_ctx.x[13], 206);
+    for off in 0..64_u64 {
+        assert_eq!(
+            h_step
+                .cand_env()
+                .memory()
+                .peek_byte(GuestVAddr::new(0x2040 + off)),
+            Some(0)
+        );
+    }
+    assert_eq!(
+        h_step.cand_env_mut().drain_ic_ops(),
+        vec![(
+            InstructionCacheOp::InvalidateByVaToPoU,
+            GuestVAddr::new(0x1100)
+        )]
+    );
+    assert_eq!(
+        h_budget.cand_env_mut().drain_ic_ops(),
+        vec![(
+            InstructionCacheOp::InvalidateByVaToPoU,
+            GuestVAddr::new(0x1100)
+        )]
+    );
 }

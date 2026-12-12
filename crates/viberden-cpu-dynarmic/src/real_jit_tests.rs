@@ -24,6 +24,7 @@ use crate::{
 
 const CNTFRQ_DEFAULT: u32 = 19_200_000;
 const HOST_FEATURE_AVX512F: u64 = 1 << 5;
+const HOST_FEATURE_FMA: u64 = 1 << 14;
 
 fn load_real_base_image() -> LoadedDynarmicImage {
     process_image_registry()
@@ -1595,4 +1596,105 @@ fn real_jit_b1_ordered_and_lse_alignment_faults() {
     assert_eq!(after_ldadd.x[2], 99);
     assert_eq!(env.read_raw_u64(0x2000), 0xAAAA_BBBB_CCCC_DDDD);
     assert_eq!(env.read_raw_u64(0x2008), 0x1111_2222_3333_4444);
+}
+
+#[test]
+fn real_jit_fp_simd_regalloc_guard_and_host_feature_mask_1_2_1d() {
+    let img = load_real_base_image();
+    let supported = img.abi_info().supported_host_feature_mask;
+    let disable_avx512_fma = (HOST_FEATURE_AVX512F | HOST_FEATURE_FMA) & supported;
+    assert_eq!(
+        disable_avx512_fma,
+        HOST_FEATURE_AVX512F | HOST_FEATURE_FMA,
+        "dynarmic-base must advertise both AVX512F and FMA bits in supported_host_feature_mask"
+    );
+
+    #[rustfmt::skip]
+    let insns: [u32; 17] = [
+        0x9E22_0000, // SCVTF  S0, X0                 (-12.0_f32)
+        0x9E23_0021, // UCVTF  S1, X1                 (20.0_f32)
+        0x1E21_2802, // FADD   S2, S0, S1             (8.0_f32)
+        0x1E20_3823, // FSUB   S3, S1, S0             (32.0_f32)
+        0x1E23_0844, // FMUL   S4, S2, S3             (256.0_f32)
+        0x1E22_1885, // FDIV   S5, S4, S2             (32.0_f32)
+        0x1F05_0446, // FMADD  S6, S2, S5, S1         (276.0_f32)
+        0x1E21_2000, // FCMP   S0, S1                 (-12.0 < 20.0 -> N=1)
+        0x9E38_0002, // FCVTZS X2, S0                 (-12)
+        0x9E39_00C3, // FCVTZU X3, S6                 (276)
+        0x4E01_0C8A, // DUP    V10.16B, W4            (0x5A * 16)
+        0x4E20_594B, // CNT    V11.16B, V10.16B       (0x04 * 16)
+        0x4C40_70AC, // LD1    {V12.16B}, [X5]
+        0x4E0B_018D, // TBL    V13.16B, {V12.16B}, V11.16B (0x44 * 16)
+        0x6E0D_218E, // EXT    V14.16B, V12.16B, V13.16B, #4
+        0x4C00_70CE, // ST1    {V14.16B}, [X6]
+        0xD400_1101, // SVC    #0x88
+    ];
+
+    let src_bytes: [u8; 16] = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+        0xFF,
+    ];
+    let expected_v14_bytes: [u8; 16] = [
+        0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x44, 0x44, 0x44,
+        0x44,
+    ];
+    let expected_v14 = u128::from_le_bytes(expected_v14_bytes);
+
+    for host_feature_mask in [0_u64, disable_avx512_fma] {
+        let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+        let mut cfg = base_config(&mon, 0);
+        cfg.host_feature_mask = host_feature_mask;
+        assert_ne!(
+            cfg.config_flags & CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD,
+            0
+        );
+
+        let mut core =
+            DynarmicA64::<TestJitEnv>::new(img.clone(), &mon, &cfg, CoreExecutionMode::Verify)
+                .unwrap();
+
+        let mut env = TestJitEnv::new(500);
+        env.map_page(0x1000, PagePerms::RWX);
+        env.map_page(0x4000, PagePerms::RW);
+        env.write_insns(0x1000, &insns);
+        env.write_raw_bytes(0x4000, &src_bytes);
+
+        let mut ctx = CpuContext {
+            pc: GuestVAddr::new(0x1000),
+            ..CpuContext::default()
+        };
+        ctx.x[0] = (-12_i64).cast_unsigned();
+        ctx.x[1] = 20;
+        ctx.x[4] = 0x5A;
+        ctx.x[5] = 0x4000;
+        ctx.x[6] = 0x4020;
+        core.set_context(&ctx).unwrap();
+
+        assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 0x88 });
+
+        let after = core.context().unwrap();
+        assert_eq!(after.v[0], u128::from((-12.0_f32).to_bits()));
+        assert_eq!(after.v[1], u128::from(20.0_f32.to_bits()));
+        assert_eq!(after.v[2], u128::from(8.0_f32.to_bits()));
+        assert_eq!(after.v[3], u128::from(32.0_f32.to_bits()));
+        assert_eq!(after.v[4], u128::from(256.0_f32.to_bits()));
+        assert_eq!(after.v[5], u128::from(32.0_f32.to_bits()));
+        assert_eq!(after.v[6], u128::from(276.0_f32.to_bits()));
+        assert_eq!(after.pstate.nzcv_bits(), 0x8000_0000);
+        assert_eq!(after.x[2], (-12_i64).cast_unsigned());
+        assert_eq!(after.x[3], 276);
+        assert_eq!(after.v[10], u128::from_le_bytes([0x5A; 16]));
+        assert_eq!(after.v[11], u128::from_le_bytes([0x04; 16]));
+        assert_eq!(after.v[12], u128::from_le_bytes(src_bytes));
+        assert_eq!(after.v[13], u128::from_le_bytes([0x44; 16]));
+        assert_eq!(after.v[14], expected_v14);
+        assert_eq!(
+            env.read_raw_u64(0x4020),
+            u64::from_le_bytes(expected_v14_bytes[..8].try_into().unwrap())
+        );
+        assert_eq!(
+            env.read_raw_u64(0x4028),
+            u64::from_le_bytes(expected_v14_bytes[8..].try_into().unwrap())
+        );
+    }
 }

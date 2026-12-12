@@ -377,12 +377,33 @@ impl IpcContext<'_> {
         self.kernel.create_event_object(signaled)
     }
 
+    /// Creates a persistent service-owned `KEvent` kernel object (`service_ref_count = 1`),
+    /// consuming zero guest handle slots until delivered via `OutObject::CopyHandle`.
+    pub fn create_owned_event(&mut self, signaled: bool) -> Result<KernelObjectHandle, ResultCode> {
+        self.kernel.create_owned_event_object(signaled)
+    }
+
     /// Creates a new `KSharedMemory` kernel object without inserting a guest handle yet.
     pub fn create_shared_memory(
         &mut self,
         shm: KSharedMemory,
     ) -> Result<KernelObjectHandle, ResultCode> {
         self.kernel.create_shared_memory_object(shm)
+    }
+
+    /// Creates a persistent service-owned `KSharedMemory` kernel object (`service_ref_count = 1`),
+    /// consuming zero guest handle slots until delivered via `OutObject::CopyHandle`.
+    pub fn create_owned_shared_memory(
+        &mut self,
+        shm: KSharedMemory,
+    ) -> Result<KernelObjectHandle, ResultCode> {
+        self.kernel.create_owned_shared_memory_object(shm)
+    }
+
+    /// Releases one persistent service reference on `obj_h`, reclaiming the kernel object slot
+    /// once both service and guest reference counts reach `0`.
+    pub fn release_service_ref(&mut self, obj_h: KernelObjectHandle) -> Result<bool, ResultCode> {
+        self.kernel.release_service_ref(obj_h)
     }
 
     /// Records a declared `StubOkCommand` gap in [`ServiceGapReport`].
@@ -1108,22 +1129,14 @@ impl IpcRouter {
         let sub_name = rc_handler.handler.service_name().to_owned();
         rc_handler.refcount = new_rc;
 
-        let new_sess = match kernel.create_ipc_session(sub_name) {
-            Ok(s) => s,
+        let (new_sess, gh) = match kernel.create_and_insert_ipc_session(sub_name) {
+            Ok(pair) => pair,
             Err(rc) => {
                 self.release_handler(kernel, hid);
                 return build_cmif_error_writeback(rc, false);
             }
         };
         self.sessions.insert(new_sess, SessionMode::Plain(hid));
-        let gh = match kernel.insert_ipc_handle(new_sess) {
-            Ok(gh) => gh,
-            Err(rc) => {
-                self.reclaim_session(kernel, new_sess);
-                let _ = kernel.objects_mut().remove(new_sess);
-                return build_cmif_error_writeback(rc, false);
-            }
-        };
         build_cmif_raw_writeback(
             ResultCode::SUCCESS,
             &[],
@@ -1162,8 +1175,8 @@ impl IpcRouter {
             }
         }
 
-        let new_sess = match kernel.create_ipc_session(port_name.to_owned()) {
-            Ok(s) => s,
+        let (new_sess, gh) = match kernel.create_and_insert_ipc_session(port_name.to_owned()) {
+            Ok(pair) => pair,
             Err(rc) => {
                 match session_mode {
                     SessionMode::Plain(hid) => self.release_handler(kernel, hid),
@@ -1173,14 +1186,6 @@ impl IpcRouter {
             }
         };
         self.sessions.insert(new_sess, session_mode);
-        let gh = match kernel.insert_ipc_handle(new_sess) {
-            Ok(gh) => gh,
-            Err(rc) => {
-                self.reclaim_session(kernel, new_sess);
-                let _ = kernel.objects_mut().remove(new_sess);
-                return build_cmif_error_writeback(rc, false);
-            }
-        };
         build_cmif_raw_writeback(
             ResultCode::SUCCESS,
             &[],
@@ -1474,26 +1479,17 @@ impl IpcRouter {
                 }
             }
         } else {
-            let new_sess = match kernel.create_ipc_session(sub_service_name) {
-                Ok(s) => s,
+            let (new_sess, gh) = match kernel.create_and_insert_ipc_session(sub_service_name) {
+                Ok(pair) => pair,
                 Err(rc) => {
                     self.release_handler(kernel, sub_hid);
                     return Err(rc);
                 }
             };
             self.sessions.insert(new_sess, SessionMode::Plain(sub_hid));
-            match kernel.insert_ipc_handle(new_sess) {
-                Ok(gh) => {
-                    out.created_guest_handles.push(gh);
-                    out.move_handles_out.push(gh.raw());
-                    Ok(())
-                }
-                Err(rc) => {
-                    self.reclaim_session(kernel, new_sess);
-                    let _ = kernel.objects_mut().remove(new_sess);
-                    Err(rc)
-                }
-            }
+            out.created_guest_handles.push(gh);
+            out.move_handles_out.push(gh.raw());
+            Ok(())
         }
     }
 
@@ -3821,5 +3817,274 @@ mod tests {
                 max_sessions: 11,
             })
         );
+    }
+
+    #[test]
+    fn owned_service_objects_and_transactional_session_insert_prevent_leaks() {
+        use crate::kernel_objects::KSharedMemory;
+        use crate::memory_types::MemoryPermission;
+        use viberden_types::GuestPAddr;
+
+        struct OwnedObjectsHandler {
+            owned_event: Option<KernelObjectHandle>,
+            owned_shm: Option<KernelObjectHandle>,
+            reclaimed_on_close: Arc<AtomicU32>,
+        }
+
+        impl ServiceHandler for OwnedObjectsHandler {
+            fn service_name(&self) -> &'static str {
+                "owned"
+            }
+
+            fn interface_name(&self) -> &'static str {
+                "owned::IService"
+            }
+
+            fn command_table(&self) -> &'static [ServiceCmdMeta] {
+                &[]
+            }
+
+            fn handle_request(
+                &mut self,
+                ctx: &mut IpcContext<'_>,
+                req: &IpcRequest<'_>,
+            ) -> IpcResponse {
+                match req.cmd_id {
+                    // cmd 1: lazily create persistent owned event and deliver CopyHandle
+                    1 => {
+                        let ev = *self.owned_event.get_or_insert_with(|| {
+                            ctx.create_owned_event(true).expect("owned event")
+                        });
+                        IpcResponse {
+                            result: ResultCode::SUCCESS,
+                            raw_out: Vec::new(),
+                            out_buffers_b: Vec::new(),
+                            out_buffers_c: Vec::new(),
+                            out_objects: vec![OutObject::CopyHandle(ev)],
+                            always_move_handles: false,
+                        }
+                    }
+                    // cmd 2: lazily create persistent owned shared memory and deliver CopyHandle
+                    2 => {
+                        let shm = *self.owned_shm.get_or_insert_with(|| {
+                            ctx.create_owned_shared_memory(KSharedMemory {
+                                paddr: GuestPAddr::new(0xA000_0000),
+                                size: ByteLen::new(0x1000),
+                                owner_permission: MemoryPermission::READ_WRITE,
+                                user_permission: MemoryPermission::READ,
+                            })
+                            .expect("owned shm")
+                        });
+                        IpcResponse {
+                            result: ResultCode::SUCCESS,
+                            raw_out: Vec::new(),
+                            out_buffers_b: Vec::new(),
+                            out_buffers_c: Vec::new(),
+                            out_objects: vec![OutObject::CopyHandle(shm)],
+                            always_move_handles: false,
+                        }
+                    }
+                    // cmd 3: return a new OutObject::Interface
+                    3 => IpcResponse {
+                        result: ResultCode::SUCCESS,
+                        raw_out: Vec::new(),
+                        out_buffers_b: Vec::new(),
+                        out_buffers_c: Vec::new(),
+                        out_objects: vec![OutObject::Interface(Box::new(SmUserInterface::new()))],
+                        always_move_handles: false,
+                    },
+                    _ => IpcResponse::err(ResultCode::HIPC_NOT_SUPPORTED),
+                }
+            }
+
+            fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+                if let Some(ev) = self.owned_event.take()
+                    && ctx.release_service_ref(ev).expect("release owned event")
+                {
+                    self.reclaimed_on_close.fetch_add(1, Ordering::SeqCst);
+                }
+                if let Some(shm) = self.owned_shm.take()
+                    && ctx.release_service_ref(shm).expect("release owned shm")
+                {
+                    self.reclaimed_on_close.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        // Small handle table (capacity = 2) to test exact exhaustion without leaks.
+        let config = KernelConfig {
+            page_table: PageTableConfig {
+                address_space_kind: AddressSpaceKind::Bit64,
+                platform: PlatformFacts::SWITCH1,
+                dram_layout: DramLayout::Gb4,
+                code_range: RegionBounds::new(
+                    GuestVAddr::new(HOS_ASLR_START_39),
+                    ByteLen::new(0x20_0000),
+                ),
+                max_regions: 256,
+            },
+            handle_table_size: 2,
+            max_kernel_objects: 64,
+            max_threads: 8,
+            program_id: TitleId::new(0x0100_0000_0000_9999),
+            process_id: 77,
+        };
+        let mut kernel = KernelState::new(config, MappingEpochClock::new()).expect("kernel");
+        let caller = kernel.create_event_object(false).expect("caller");
+        let mut router = IpcRouter::new().expect("router");
+        let mut mem = MockGuestMem::new();
+        let tls_va = GuestVAddr::new(0xA000_0000);
+
+        let reclaimed = Arc::new(AtomicU32::new(0));
+        router
+            .registry_mut()
+            .register("owned", {
+                let r = Arc::clone(&reclaimed);
+                move || {
+                    Box::new(OwnedObjectsHandler {
+                        owned_event: None,
+                        owned_shm: None,
+                        reclaimed_on_close: Arc::clone(&r),
+                    })
+                }
+            })
+            .expect("register");
+
+        let (sess, sess_gh) = kernel
+            .create_and_insert_ipc_session("owned")
+            .expect("owned session");
+        router.attach_port_session(sess, "owned");
+
+        // 1. Deliver owned event via CopyHandle (fills handle slot 2/2).
+        let req_ev = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            1,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &req_ev);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let hdr = CommandHeader::decode(
+            read_word(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), 0),
+            read_word(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), 1),
+        )
+        .expect("hdr");
+        assert!(hdr.enable_handle_descriptor);
+        let ev_gh1 = read_word(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), 3);
+        let ResolvedHandle::Object(ev_obj) =
+            kernel.handle_table().resolve(ev_gh1).expect("resolve ev1")
+        else {
+            panic!("expected Object");
+        };
+
+        // 2. Guest closes ev_gh1 -> object MUST stay alive because service_ref_count == 1!
+        assert_eq!(
+            kernel
+                .dispatch_svc(caller, SvcRequest::CloseHandle { handle: ev_gh1 }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert!(kernel.objects().get(ev_obj).is_ok());
+
+        // 3. Redeliver same owned event -> succeeds with fresh guest handle pointing to same KEvent.
+        mem.write_raw(tls_va.get(), &req_ev);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let ev_gh2 = read_word(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), 3);
+        assert_eq!(
+            kernel.handle_table().resolve(ev_gh2).expect("resolve ev2"),
+            ResolvedHandle::Object(ev_obj)
+        );
+
+        // 4. Handle table is now FULL (sess_gh + ev_gh2 = 2/2). Requesting OutObject::Interface
+        //    MUST fail with KERNEL_OUT_OF_HANDLES and leak ZERO KClientSession slots in objects()!
+        let objects_before = kernel.objects().len();
+        let handlers_before = router.live_handler_count();
+        let req_sub = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            3,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &req_sub);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::KERNEL_OUT_OF_HANDLES
+        );
+        assert_eq!(kernel.objects().len(), objects_before);
+        assert_eq!(router.live_handler_count(), handlers_before);
+
+        // 5. Close ev_gh2, deliver owned shared memory, close shm_gh -> both stay alive until on_close.
+        assert_eq!(
+            kernel
+                .dispatch_svc(caller, SvcRequest::CloseHandle { handle: ev_gh2 }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        let req_shm = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            2,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &req_shm);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let shm_gh = read_word(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), 3);
+        let ResolvedHandle::Object(shm_obj) =
+            kernel.handle_table().resolve(shm_gh).expect("resolve shm")
+        else {
+            panic!("expected Object");
+        };
+        assert_eq!(
+            kernel
+                .dispatch_svc(caller, SvcRequest::CloseHandle { handle: shm_gh }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert!(kernel.objects().get(shm_obj).is_ok());
+        assert_eq!(reclaimed.load(Ordering::SeqCst), 0);
+
+        // 6. Close session -> on_close calls release_service_ref on both -> both reclaimed once!
+        let close_sess = kernel.dispatch_svc(
+            caller,
+            SvcRequest::CloseHandle {
+                handle: sess_gh.raw(),
+            },
+            None,
+        );
+        assert_eq!(close_sess.result, ResultCode::SUCCESS);
+        let SvcEffect::SessionClosed { session } = close_sess.effect else {
+            panic!("expected SessionClosed");
+        };
+        router.reclaim_session(&mut kernel, session);
+        assert_eq!(reclaimed.load(Ordering::SeqCst), 2);
+        assert!(kernel.objects().get(ev_obj).is_err());
+        assert!(kernel.objects().get(shm_obj).is_err());
     }
 }

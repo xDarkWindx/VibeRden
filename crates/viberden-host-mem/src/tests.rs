@@ -3175,8 +3175,124 @@ fn fastmem_arena_os_protect_and_no_veh_sigaction() {
     assert_eq!(live_arena_count(), live_before);
 }
 
+fn assert_large_host_page_unmap_middle(bytes: u64) {
+    let host_ps = HostPageSize::new(bytes).unwrap();
+    let mut tbl = HostPageProtectionTable::new(host_ps);
+    let hp0 = HostPageIndex::new(0);
+    let hp1 = HostPageIndex::new(1);
+    let subpages_per_host = host_ps.guest_pages_per_host_page();
+
+    // Populate tail subpages [3..subpages_per_host) as ReadWrite first: hp0 stays NoAccess
+    // while subpages 0..3 remain unmapped.
+    for idx in 3..subpages_per_host {
+        assert_eq!(
+            tbl.set_subpage_protection(PageIndex::new(idx), VmProtect::ReadWrite),
+            None
+        );
+        assert_eq!(tbl.effective_protection(hp0), VmProtect::NoAccess);
+    }
+
+    // Map subpage 0 as ReadOnly and subpage 1 as ReadWrite -> still NoAccess (subpage 2 unmapped).
+    assert_eq!(
+        tbl.set_subpage_protection(PageIndex::new(0), VmProtect::ReadOnly),
+        None
+    );
+    assert_eq!(
+        tbl.set_subpage_protection(PageIndex::new(1), VmProtect::ReadWrite),
+        None
+    );
+    assert_eq!(tbl.effective_protection(hp0), VmProtect::NoAccess);
+
+    // Map final missing subpage (2) as ReadWrite -> all subpages mapped, most restrictive is
+    // subpage 0 (ReadOnly) -> NoAccess -> ReadOnly.
+    assert_eq!(
+        tbl.set_subpage_protection(PageIndex::new(2), VmProtect::ReadWrite),
+        Some(HostPageTransition {
+            host_page_index: hp0,
+            old_protect: VmProtect::NoAccess,
+            new_protect: VmProtect::ReadOnly,
+        })
+    );
+    assert_eq!(tbl.effective_protection(hp0), VmProtect::ReadOnly);
+
+    // Restrict subpage 2 to NoAccess -> ReadOnly -> NoAccess.
+    assert_eq!(
+        tbl.set_subpage_protection(PageIndex::new(2), VmProtect::NoAccess),
+        Some(HostPageTransition {
+            host_page_index: hp0,
+            old_protect: VmProtect::ReadOnly,
+            new_protect: VmProtect::NoAccess,
+        })
+    );
+    assert_eq!(tbl.effective_protection(hp0), VmProtect::NoAccess);
+
+    // Independent host page 1 transitions cleanly to ReadWrite once all its subpages are mapped.
+    for off in 0..subpages_per_host.saturating_sub(1) {
+        let guest_page = PageIndex::new(subpages_per_host.saturating_add(off));
+        assert_eq!(
+            tbl.set_subpage_protection(guest_page, VmProtect::ReadWrite),
+            None
+        );
+        assert_eq!(tbl.effective_protection(hp1), VmProtect::NoAccess);
+    }
+    let hp1_last_guest =
+        PageIndex::new(subpages_per_host.saturating_add(subpages_per_host.saturating_sub(1)));
+    assert_eq!(
+        tbl.set_subpage_protection(hp1_last_guest, VmProtect::ReadWrite),
+        Some(HostPageTransition {
+            host_page_index: hp1,
+            old_protect: VmProtect::NoAccess,
+            new_protect: VmProtect::ReadWrite,
+        })
+    );
+    assert_eq!(tbl.tracked_host_pages(), 2);
+
+    // Unmap middle subpage (1): remaining subpages are incomplete -> stays NoAccess.
+    assert_eq!(tbl.unmap_subpage(PageIndex::new(1)), None);
+    assert_eq!(tbl.effective_protection(hp0), VmProtect::NoAccess);
+
+    // Restore subpage 2 to ReadWrite while subpage 1 is still unmapped -> stays NoAccess!
+    assert_eq!(
+        tbl.set_subpage_protection(PageIndex::new(2), VmProtect::ReadWrite),
+        None
+    );
+    assert_eq!(tbl.effective_protection(hp0), VmProtect::NoAccess);
+
+    // Remap middle subpage (1) as ReadWrite -> all subpages mapped again, subpage 0 is
+    // ReadOnly -> NoAccess -> ReadOnly (never prematurely ReadWrite!).
+    assert_eq!(
+        tbl.set_subpage_protection(PageIndex::new(1), VmProtect::ReadWrite),
+        Some(HostPageTransition {
+            host_page_index: hp0,
+            old_protect: VmProtect::NoAccess,
+            new_protect: VmProtect::ReadOnly,
+        })
+    );
+    assert_eq!(tbl.effective_protection(hp0), VmProtect::ReadOnly);
+
+    // Unmap subpage 0 -> any unmapped subpage immediately drops hp0 back to NoAccess.
+    assert_eq!(
+        tbl.unmap_subpage(PageIndex::new(0)),
+        Some(HostPageTransition {
+            host_page_index: hp0,
+            old_protect: VmProtect::ReadOnly,
+            new_protect: VmProtect::NoAccess,
+        })
+    );
+    assert_eq!(tbl.effective_protection(hp0), VmProtect::NoAccess);
+
+    // Unmap remaining subpages of hp0 -> hp0 evicted, hp1 untouched.
+    for idx in 1..subpages_per_host {
+        assert_eq!(tbl.unmap_subpage(PageIndex::new(idx)), None);
+    }
+    assert_eq!(tbl.effective_protection(hp0), VmProtect::NoAccess);
+    assert_eq!(tbl.effective_protection(hp1), VmProtect::ReadWrite);
+    assert_eq!(tbl.tracked_host_pages(), 1);
+}
+
 /// `1.3.1c`: `HostPageProtectionTable` subpage aggregation at 4 KiB, 16 KiB, and 64 KiB
-/// (`f48984e9`): most-restrictive subpage wins and no-op transitions are suppressed.
+/// (`f48984e9`, `D20`): most-restrictive subpage wins, unmapped subpages count as `NoAccess`,
+/// and no-op transitions are suppressed.
 #[test]
 fn host_page_subpage_aggregation_unmap_middle_of_three() {
     // 4 KiB host pages: 1:1 with guest pages.
@@ -3214,15 +3330,59 @@ fn host_page_subpage_aggregation_unmap_middle_of_three() {
     );
     assert_eq!(tbl_4k.tracked_host_pages(), 0);
 
-    // 16 KiB and 64 KiB host pages: f48984e9 unmap-middle-of-three regression scenario.
+    // 16 KiB and 64 KiB host pages: f48984e9 + D20 full-page aggregation and unmap-middle-of-three
+    // regression scenario.
     for bytes in [16_384_u64, 65_536_u64] {
+        assert_large_host_page_unmap_middle(bytes);
+    }
+}
+
+/// `D20`: Any unmapped 4 KiB subpage within a host page larger than 4 KiB forces `NoAccess`
+/// across `HostPageSize` of 4 KiB, 16 KiB, and 64 KiB.
+#[test]
+fn d20_partial_host_page_with_unmapped_subpage_forces_no_access() {
+    for bytes in [4096_u64, 16_384_u64, 65_536_u64] {
         let host_ps = HostPageSize::new(bytes).unwrap();
         let mut tbl = HostPageProtectionTable::new(host_ps);
         let hp0 = HostPageIndex::new(0);
-        let hp1 = HostPageIndex::new(1);
-        let subpages_per_host = host_ps.guest_pages_per_host_page();
+        let subpages = host_ps.guest_pages_per_host_page();
 
-        // Map subpage 0 as ReadOnly -> NoAccess -> ReadOnly.
+        // Map all subpages except the last one as ReadWrite.
+        // For 4 KiB (`subpages == 1`), this loop runs 0 times.
+        // For 16 KiB / 64 KiB, every partial state must stay `NoAccess`.
+        for idx in 0..subpages.saturating_sub(1) {
+            assert_eq!(
+                tbl.set_subpage_protection(PageIndex::new(idx), VmProtect::ReadWrite),
+                None,
+                "partial host page ({bytes} B) with subpage {idx}/{subpages} must remain NoAccess"
+            );
+            assert_eq!(tbl.effective_protection(hp0), VmProtect::NoAccess);
+        }
+
+        // Mapping the final subpage completes the host page -> transitions NoAccess -> ReadWrite.
+        let last = PageIndex::new(subpages.saturating_sub(1));
+        assert_eq!(
+            tbl.set_subpage_protection(last, VmProtect::ReadWrite),
+            Some(HostPageTransition {
+                host_page_index: hp0,
+                old_protect: VmProtect::NoAccess,
+                new_protect: VmProtect::ReadWrite,
+            })
+        );
+        assert_eq!(tbl.effective_protection(hp0), VmProtect::ReadWrite);
+
+        // Unmapping any single subpage immediately transitions ReadWrite -> NoAccess.
+        assert_eq!(
+            tbl.unmap_subpage(PageIndex::new(0)),
+            Some(HostPageTransition {
+                host_page_index: hp0,
+                old_protect: VmProtect::ReadWrite,
+                new_protect: VmProtect::NoAccess,
+            })
+        );
+        assert_eq!(tbl.effective_protection(hp0), VmProtect::NoAccess);
+
+        // Remapping subpage 0 as ReadOnly transitions NoAccess -> ReadOnly.
         assert_eq!(
             tbl.set_subpage_protection(PageIndex::new(0), VmProtect::ReadOnly),
             Some(HostPageTransition {
@@ -3231,16 +3391,11 @@ fn host_page_subpage_aggregation_unmap_middle_of_three() {
                 new_protect: VmProtect::ReadOnly,
             })
         );
-        // Map subpage 1 as ReadWrite -> effective stays ReadOnly (no transition).
-        assert_eq!(
-            tbl.set_subpage_protection(PageIndex::new(1), VmProtect::ReadWrite),
-            None
-        );
         assert_eq!(tbl.effective_protection(hp0), VmProtect::ReadOnly);
 
-        // Map subpage 2 as NoAccess -> ReadOnly -> NoAccess.
+        // Unmapping the last subpage transitions ReadOnly -> NoAccess.
         assert_eq!(
-            tbl.set_subpage_protection(PageIndex::new(2), VmProtect::NoAccess),
+            tbl.unmap_subpage(last),
             Some(HostPageTransition {
                 host_page_index: hp0,
                 old_protect: VmProtect::ReadOnly,
@@ -3248,48 +3403,6 @@ fn host_page_subpage_aggregation_unmap_middle_of_three() {
             })
         );
         assert_eq!(tbl.effective_protection(hp0), VmProtect::NoAccess);
-
-        // Independent host page 1 transitions cleanly to ReadWrite.
-        let hp1_first_guest = PageIndex::new(subpages_per_host);
-        assert_eq!(
-            tbl.set_subpage_protection(hp1_first_guest, VmProtect::ReadWrite),
-            Some(HostPageTransition {
-                host_page_index: hp1,
-                old_protect: VmProtect::NoAccess,
-                new_protect: VmProtect::ReadWrite,
-            })
-        );
-        assert_eq!(tbl.tracked_host_pages(), 2);
-
-        // Unmap middle subpage (1): remaining {0: ReadOnly, 2: NoAccess} -> stays NoAccess.
-        assert_eq!(tbl.unmap_subpage(PageIndex::new(1)), None);
-        assert_eq!(tbl.effective_protection(hp0), VmProtect::NoAccess);
-
-        // Unmap subpage 2 (NoAccess): remaining {0: ReadOnly} -> NoAccess -> ReadOnly
-        // (never prematurely ReadWrite!).
-        assert_eq!(
-            tbl.unmap_subpage(PageIndex::new(2)),
-            Some(HostPageTransition {
-                host_page_index: hp0,
-                old_protect: VmProtect::NoAccess,
-                new_protect: VmProtect::ReadOnly,
-            })
-        );
-        assert_eq!(tbl.effective_protection(hp0), VmProtect::ReadOnly);
-
-        // Unmap subpage 0 (last mapped subpage in hp0): ReadOnly -> NoAccess.
-        assert_eq!(
-            tbl.unmap_subpage(PageIndex::new(0)),
-            Some(HostPageTransition {
-                host_page_index: hp0,
-                old_protect: VmProtect::ReadOnly,
-                new_protect: VmProtect::NoAccess,
-            })
-        );
-        assert_eq!(tbl.effective_protection(hp0), VmProtect::NoAccess);
-        // Host page 1 is untouched.
-        assert_eq!(tbl.effective_protection(hp1), VmProtect::ReadWrite);
-        assert_eq!(tbl.tracked_host_pages(), 1);
     }
 }
 

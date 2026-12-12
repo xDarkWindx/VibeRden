@@ -317,8 +317,8 @@ impl HostPageEntry {
         self.effective.unwrap_or(VmProtect::NoAccess)
     }
 
-    fn recompute_effective(&mut self) -> VmProtect {
-        let next = if self.subpages.is_empty() {
+    fn recompute_effective(&mut self, subpages_per_host_page: usize) -> VmProtect {
+        let next = if self.subpages.is_empty() || self.subpages.len() < subpages_per_host_page {
             VmProtect::NoAccess
         } else {
             self.subpages
@@ -332,11 +332,13 @@ impl HostPageEntry {
 }
 
 /// Pure subpage permission aggregator for host page sizes `>= GUEST_PAGE_SIZE` (`4 KiB`, `16 KiB`,
-/// `64 KiB` — `f48984e9`).
+/// `64 KiB` — `f48984e9`, `D20`).
 ///
-/// The effective protection of a host page is the most restrictive protection among its currently
-/// mapped 4 KiB guest subpages (no mapped subpages -> `NoAccess`; any `ReadOnly` -> `ReadOnly`;
-/// `NoAccess` dominates). Transitions are emitted only when the effective protection changes.
+/// The effective protection of a host page is the most restrictive protection across all
+/// `host_page_size / GUEST_PAGE_SIZE` guest 4 KiB subpages, where any unmapped subpage counts as
+/// `NoAccess` (partial host pages on `> 4 KiB` hosts always remain `NoAccess`; when all subpages
+/// are mapped, any `NoAccess` dominates `ReadOnly`, which dominates `ReadWrite`). Transitions are
+/// emitted only when the effective protection changes.
 #[derive(Debug, Clone)]
 pub struct HostPageProtectionTable {
     host_page_size: HostPageSize,
@@ -351,6 +353,10 @@ impl HostPageProtectionTable {
             host_page_size,
             pages: BTreeMap::new(),
         }
+    }
+
+    fn subpages_per_host_page(&self) -> usize {
+        usize::try_from(self.host_page_size.guest_pages_per_host_page()).unwrap_or(usize::MAX)
     }
 
     /// Returns the [`HostPageSize`] governing subpage-to-host-page grouping.
@@ -381,11 +387,12 @@ impl HostPageProtectionTable {
         guest_page: PageIndex,
         protect: VmProtect,
     ) -> Option<HostPageTransition> {
+        let subpages_per_host = self.subpages_per_host_page();
         let host_page = self.host_page_size.host_page_of(guest_page);
         let entry = self.pages.entry(host_page).or_default();
         let old_protect = entry.effective_protect();
         entry.subpages.insert(guest_page, protect);
-        let new_protect = entry.recompute_effective();
+        let new_protect = entry.recompute_effective(subpages_per_host);
         if old_protect == new_protect {
             None
         } else {
@@ -409,11 +416,12 @@ impl HostPageProtectionTable {
     /// Unmaps a 4 KiB `guest_page`, returning `Some(transition)` only if the containing host
     /// page's effective protection changed.
     pub fn unmap_subpage(&mut self, guest_page: PageIndex) -> Option<HostPageTransition> {
+        let subpages_per_host = self.subpages_per_host_page();
         let host_page = self.host_page_size.host_page_of(guest_page);
         let entry = self.pages.get_mut(&host_page)?;
         entry.subpages.remove(&guest_page)?;
         let old_protect = entry.effective_protect();
-        let new_protect = entry.recompute_effective();
+        let new_protect = entry.recompute_effective(subpages_per_host);
         if entry.subpages.is_empty() {
             self.pages.remove(&host_page);
         }

@@ -4,6 +4,7 @@ members = [
     "crates/viberden-build-info",
     "crates/viberden-cli",
     "crates/viberden-control",
+    "crates/viberden-cpu-dynarmic",
     "crates/viberden-gpu-core",
     "crates/viberden-gpu-vk",
     "crates/viberden-hw-spec",

@@ -1,0 +1,311 @@
+/*
+ * VibeRden Dynarmic A64 C ABI v1 (normative header)
+ *
+ * Shared by `dynarmic-base` and `dynarmic-fast` dynamic libraries and
+ * `crates/viberden-cpu-dynarmic/src/abi.rs`.
+ *
+ * Requirements:
+ * - C11 or C++20 on 64-bit hosts (`sizeof(void*) == 8`).
+ * - Explicit zero-initialized padding in every struct; zero unions.
+ * - Zero host-architecture-specific fields in guest architectural state.
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+#ifndef VIBERDEN_DYNARMIC_V1_H
+#define VIBERDEN_DYNARMIC_V1_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+#define VIBERDEN_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
+#define VIBERDEN_ALIGNOF(type) alignof(type)
+extern "C" {
+#else
+#define VIBERDEN_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
+#define VIBERDEN_ALIGNOF(type) _Alignof(type)
+#endif
+
+VIBERDEN_STATIC_ASSERT(sizeof(void*) == 8, "VibeRden Dynarmic ABI v1 requires a 64-bit host");
+
+/* ABI version */
+#define VIBERDEN_DYNARMIC_ABI_VERSION 1u
+
+/* Status codes returned by exported C ABI functions */
+typedef uint32_t ViberdenDynarmicStatus;
+#define VIBERDEN_STATUS_OK 0u
+#define VIBERDEN_STATUS_NULL_POINTER 1u
+#define VIBERDEN_STATUS_ABI_MISMATCH 2u
+#define VIBERDEN_STATUS_SIZE_MISMATCH 3u
+#define VIBERDEN_STATUS_INVALID_CONFIG 4u
+#define VIBERDEN_STATUS_INVALID_ARGUMENT 5u
+#define VIBERDEN_STATUS_ALLOCATION_FAILED 6u
+#define VIBERDEN_STATUS_REENTRANT_EXECUTION 7u
+#define VIBERDEN_STATUS_INTERNAL_ERROR 8u
+
+/* Callback return status codes */
+typedef uint32_t ViberdenCallbackStatus;
+#define VIBERDEN_CB_OK 0u
+#define VIBERDEN_CB_FAULT 1u
+#define VIBERDEN_CB_PANIC 2u
+
+/* Dynamic library image variant (`PolicyBoundary::Process`) */
+typedef uint32_t ViberdenDynarmicImageKind;
+#define VIBERDEN_IMAGE_BASE 1u
+#define VIBERDEN_IMAGE_FAST 2u
+#define VIBERDEN_IMAGE_ARM64 3u
+
+/* Host JIT backend architecture (telemetry only) */
+typedef uint32_t ViberdenDynarmicBackendArch;
+#define VIBERDEN_ARCH_X86_64 1u
+#define VIBERDEN_ARCH_AARCH64 2u
+
+/* Memory access kind (`0` invalid) */
+typedef uint32_t ViberdenMemoryAccessKind;
+#define VIBERDEN_MEM_ACCESS_READ 1u
+#define VIBERDEN_MEM_ACCESS_WRITE 2u
+#define VIBERDEN_MEM_ACCESS_EXECUTE 3u
+
+/* Memory fault kind (`0` invalid) */
+typedef uint32_t ViberdenMemoryFaultKind;
+#define VIBERDEN_MEM_FAULT_UNMAPPED 1u
+#define VIBERDEN_MEM_FAULT_PERMISSION_DENIED 2u
+#define VIBERDEN_MEM_FAULT_ALIGNMENT 3u
+#define VIBERDEN_MEM_FAULT_HOST_ARENA_FAULT 4u
+
+/* Internal fault kind (`0` invalid) */
+typedef uint32_t ViberdenInternalFaultKind;
+#define VIBERDEN_INTERNAL_FAULT_FFI_CALLBACK_PANIC 1u
+#define VIBERDEN_INTERNAL_FAULT_BACKEND_ERROR 2u
+#define VIBERDEN_INTERNAL_FAULT_INVALID_STATE 3u
+
+/* Halt kind (`0` and `>= 10` invalid) */
+typedef uint32_t ViberdenHaltKind;
+#define VIBERDEN_HALT_STEP_COMPLETE 1u
+#define VIBERDEN_HALT_TICKS_EXHAUSTED 2u
+#define VIBERDEN_HALT_EXTERNAL_INTERRUPT 3u
+#define VIBERDEN_HALT_SVC 4u
+#define VIBERDEN_HALT_BREAKPOINT 5u
+#define VIBERDEN_HALT_UNDEFINED_INSTRUCTION 6u
+#define VIBERDEN_HALT_UNSUPPORTED_INSTRUCTION 7u
+#define VIBERDEN_HALT_MEMORY_FAULT 8u
+#define VIBERDEN_HALT_INTERNAL_FAULT 9u
+
+/* Data cache operations (`0` invalid) */
+typedef uint32_t ViberdenDataCacheOp;
+#define VIBERDEN_DC_CLEAN_AND_INVALIDATE_BY_SET_WAY 1u
+#define VIBERDEN_DC_CLEAN_AND_INVALIDATE_BY_VA_TO_POC 2u
+#define VIBERDEN_DC_CLEAN_BY_SET_WAY 3u
+#define VIBERDEN_DC_CLEAN_BY_VA_TO_POC 4u
+#define VIBERDEN_DC_CLEAN_BY_VA_TO_POU 5u
+#define VIBERDEN_DC_CLEAN_BY_VA_TO_POP 6u
+#define VIBERDEN_DC_INVALIDATE_BY_SET_WAY 7u
+#define VIBERDEN_DC_INVALIDATE_BY_VA_TO_POC 8u
+#define VIBERDEN_DC_ZERO_BY_VA 9u
+
+/* Instruction cache operations (`0` invalid) */
+typedef uint32_t ViberdenInstructionCacheOp;
+#define VIBERDEN_IC_INVALIDATE_BY_VA_TO_POU 1u
+#define VIBERDEN_IC_INVALIDATE_ALL_TO_POU 2u
+#define VIBERDEN_IC_INVALIDATE_ALL_TO_POU_INNER_SHAREABLE 3u
+
+/* Fastmem fault site handling mode (`> 2` invalid) */
+typedef uint8_t ViberdenFastmemFaultSiteMode;
+#define VIBERDEN_FASTMEM_FAULT_RECOMPILE 0u
+#define VIBERDEN_FASTMEM_FAULT_KEEP 1u
+#define VIBERDEN_FASTMEM_FAULT_BY_CAUSE 2u
+
+/* Closed bitmask for `ViberdenCpuConfig::config_flags` (bits 0..=8; bits 9..=31 reserved 0) */
+#define VIBERDEN_CFG_HOOK_ISB (1u << 0)
+#define VIBERDEN_CFG_HOOK_DATA_CACHE_OPS (1u << 1)
+#define VIBERDEN_CFG_HOOK_HINT_INSTRUCTIONS (1u << 2)
+#define VIBERDEN_CFG_ENABLE_PAUTH_RETURNS (1u << 3)
+#define VIBERDEN_CFG_DEFINE_UNPREDICTABLE_BEHAVIOUR (1u << 4)
+#define VIBERDEN_CFG_ALLOW_UNSAFE_OPTIMIZATIONS (1u << 5)
+#define VIBERDEN_CFG_DISABLE_IR_OPTIMIZATIONS (1u << 6)
+#define VIBERDEN_CFG_ENABLE_REGALLOC_BRANCH_GUARD (1u << 7)
+#define VIBERDEN_CFG_FASTMEM_EXCLUSIVE_ACCESS (1u << 8)
+#define VIBERDEN_CFG_ALL_KNOWN 0x000001FFu
+
+/* Opaque handles */
+typedef struct ViberdenDynarmicHandle ViberdenDynarmicHandle;
+typedef struct ViberdenExclusiveMonitorHandle ViberdenExclusiveMonitorHandle;
+
+/* 1. ViberdenDynarmicAbiInfo (128 bytes, align 8) */
+typedef struct ViberdenDynarmicAbiInfo {
+    uint32_t abi_version;                  /*   0 */
+    uint32_t struct_size;                  /*   4: 128 */
+    uint32_t image_kind;                   /*   8 */
+    uint32_t backend_arch;                 /*  12 */
+    uint32_t config_struct_size;           /*  16: 80 */
+    uint32_t callbacks_struct_size;        /*  20: 240 */
+    uint32_t context_struct_size;          /*  24: 808 */
+    uint32_t halt_info_struct_size;        /*  28: 48 */
+    uint32_t memory_fault_out_struct_size; /*  32: 32 */
+    uint32_t flags;                        /*  36: 0 */
+    uint64_t supported_jit_off_mask;       /*  40 */
+    uint64_t supported_host_feature_mask;  /*  48 */
+    uint8_t  build_id[64];                 /*  56 */
+    uint32_t supported_config_flags;       /* 120: known VIBERDEN_CFG_* bits supported by image */
+    uint32_t _reserved;                    /* 124: 0 */
+} ViberdenDynarmicAbiInfo;
+
+VIBERDEN_STATIC_ASSERT(sizeof(ViberdenDynarmicAbiInfo) == 128, "ViberdenDynarmicAbiInfo size must be 128");
+VIBERDEN_STATIC_ASSERT(VIBERDEN_ALIGNOF(ViberdenDynarmicAbiInfo) == 8, "ViberdenDynarmicAbiInfo align must be 8");
+VIBERDEN_STATIC_ASSERT(offsetof(ViberdenDynarmicAbiInfo, supported_config_flags) == 120, "ViberdenDynarmicAbiInfo.supported_config_flags offset");
+VIBERDEN_STATIC_ASSERT(offsetof(ViberdenDynarmicAbiInfo, _reserved) == 124, "ViberdenDynarmicAbiInfo._reserved offset");
+
+/* 2. ViberdenCpuContext (808 bytes, align 8) */
+typedef struct ViberdenCpuContext {
+    uint64_t x[31];       /*   0: X0..X30 */
+    uint64_t sp;          /* 248 */
+    uint64_t pc;          /* 256 */
+    uint64_t v[32][2];    /* 264: V0..V31 little-endian [lo, hi] */
+    uint64_t tpidr_el0;   /* 776 */
+    uint64_t tpidrro_el0; /* 784 */
+    uint32_t pstate;      /* 792 */
+    uint32_t fpcr;        /* 796 */
+    uint32_t fpsr;        /* 800 */
+    uint32_t _reserved;   /* 804: must be 0 */
+} ViberdenCpuContext;
+
+VIBERDEN_STATIC_ASSERT(sizeof(ViberdenCpuContext) == 808, "ViberdenCpuContext size must be 808");
+VIBERDEN_STATIC_ASSERT(VIBERDEN_ALIGNOF(ViberdenCpuContext) == 8, "ViberdenCpuContext align must be 8");
+VIBERDEN_STATIC_ASSERT(offsetof(ViberdenCpuContext, _reserved) == 804, "ViberdenCpuContext._reserved offset");
+
+/* 3. ViberdenMemoryFaultOut (32 bytes, align 8) */
+typedef struct ViberdenMemoryFaultOut {
+    uint64_t addr;      /*  0 */
+    uint64_t size;      /*  8 */
+    uint32_t access;    /* 16 */
+    uint32_t kind;      /* 20 */
+    uint64_t _reserved; /* 24: must be 0 */
+} ViberdenMemoryFaultOut;
+
+VIBERDEN_STATIC_ASSERT(sizeof(ViberdenMemoryFaultOut) == 32, "ViberdenMemoryFaultOut size must be 32");
+VIBERDEN_STATIC_ASSERT(VIBERDEN_ALIGNOF(ViberdenMemoryFaultOut) == 8, "ViberdenMemoryFaultOut align must be 8");
+VIBERDEN_STATIC_ASSERT(offsetof(ViberdenMemoryFaultOut, _reserved) == 24, "ViberdenMemoryFaultOut._reserved offset");
+
+/* 4. ViberdenHaltInfo (48 bytes, align 8) */
+typedef struct ViberdenHaltInfo {
+    uint32_t kind;                /*  0: 1..=9 */
+    uint32_t opcode;              /*  4 */
+    uint64_t fault_pc;            /*  8 */
+    uint64_t fault_addr;          /* 16 */
+    uint64_t fault_size;          /* 24 */
+    uint32_t memory_access;       /* 32 */
+    uint32_t memory_fault_kind;   /* 36 */
+    uint32_t internal_fault_kind; /* 40 */
+    uint16_t imm16;               /* 44 */
+    uint16_t _reserved;           /* 46: must be 0 */
+} ViberdenHaltInfo;
+
+VIBERDEN_STATIC_ASSERT(sizeof(ViberdenHaltInfo) == 48, "ViberdenHaltInfo size must be 48");
+VIBERDEN_STATIC_ASSERT(VIBERDEN_ALIGNOF(ViberdenHaltInfo) == 8, "ViberdenHaltInfo align must be 8");
+VIBERDEN_STATIC_ASSERT(offsetof(ViberdenHaltInfo, _reserved) == 46, "ViberdenHaltInfo._reserved offset");
+
+/* 5. ViberdenCpuConfig (80 bytes, align 8) */
+typedef struct ViberdenCpuConfig {
+    uint32_t abi_version;                      /*  0: 1 */
+    uint32_t struct_size;                      /*  4: 80 */
+    uint32_t cntfrq_el0;                       /*  8 */
+    uint32_t address_space_bits;               /* 12: 12..=48 */
+    uint32_t fastmem_address_space_bits;       /* 16 */
+    uint32_t code_cache_size;                  /* 20 */
+    uint32_t processor_id;                     /* 24 */
+    uint32_t processor_count;                  /* 28: 1..=256 */
+    ViberdenExclusiveMonitorHandle* exclusive_monitor; /* 32 */
+    void*    fastmem_arena_ptr;                /* 40 */
+    uint64_t fastmem_arena_size;               /* 48 */
+    uint64_t cpu_jit_off_mask;                 /* 56 */
+    uint64_t host_feature_mask;                /* 64 */
+    uint8_t  enable_cycle_counting;            /* 72 */
+    uint8_t  check_halt_on_memory_access;      /* 73 */
+    uint8_t  detect_misaligned_vaddr;          /* 74 */
+    uint8_t  fastmem_fault_site_mode;          /* 75 */
+    uint32_t config_flags;                     /* 76 */
+} ViberdenCpuConfig;
+
+VIBERDEN_STATIC_ASSERT(sizeof(ViberdenCpuConfig) == 80, "ViberdenCpuConfig size must be 80");
+VIBERDEN_STATIC_ASSERT(VIBERDEN_ALIGNOF(ViberdenCpuConfig) == 8, "ViberdenCpuConfig align must be 8");
+VIBERDEN_STATIC_ASSERT(offsetof(ViberdenCpuConfig, config_flags) == 76, "ViberdenCpuConfig.config_flags offset");
+
+/* 6. ViberdenDynarmicCallbacks (240 bytes, align 8; 8 + 29 * 8) */
+typedef struct ViberdenDynarmicCallbacks {
+    uint32_t abi_version; /*   0: 1 */
+    uint32_t struct_size; /*   4: 240 */
+    uint32_t (*memory_read_8)(void* user_data, uint64_t vaddr, uint8_t* out_val, ViberdenMemoryFaultOut* out_fault);                         /*   8 */
+    uint32_t (*memory_read_16)(void* user_data, uint64_t vaddr, uint16_t* out_val, ViberdenMemoryFaultOut* out_fault);                       /*  16 */
+    uint32_t (*memory_read_32)(void* user_data, uint64_t vaddr, uint32_t* out_val, ViberdenMemoryFaultOut* out_fault);                       /*  24 */
+    uint32_t (*memory_read_64)(void* user_data, uint64_t vaddr, uint64_t* out_val, ViberdenMemoryFaultOut* out_fault);                       /*  32 */
+    uint32_t (*memory_read_128)(void* user_data, uint64_t vaddr, uint64_t* out_lo, uint64_t* out_hi, ViberdenMemoryFaultOut* out_fault);     /*  40 */
+    uint32_t (*memory_read_code)(void* user_data, uint64_t vaddr, uint32_t* out_opcode, ViberdenMemoryFaultOut* out_fault);                  /*  48 */
+    uint32_t (*memory_read_exclusive_8)(void* user_data, uint64_t vaddr, uint8_t* out_val, ViberdenMemoryFaultOut* out_fault);               /*  56 */
+    uint32_t (*memory_read_exclusive_16)(void* user_data, uint64_t vaddr, uint16_t* out_val, ViberdenMemoryFaultOut* out_fault);             /*  64 */
+    uint32_t (*memory_read_exclusive_32)(void* user_data, uint64_t vaddr, uint32_t* out_val, ViberdenMemoryFaultOut* out_fault);             /*  72 */
+    uint32_t (*memory_read_exclusive_64)(void* user_data, uint64_t vaddr, uint64_t* out_val, ViberdenMemoryFaultOut* out_fault);             /*  80 */
+    uint32_t (*memory_read_exclusive_128)(void* user_data, uint64_t vaddr, uint64_t* out_lo, uint64_t* out_hi, ViberdenMemoryFaultOut* out_fault); /* 88 */
+    uint32_t (*memory_write_8)(void* user_data, uint64_t vaddr, uint8_t val, ViberdenMemoryFaultOut* out_fault);                             /*  96 */
+    uint32_t (*memory_write_16)(void* user_data, uint64_t vaddr, uint16_t val, ViberdenMemoryFaultOut* out_fault);                           /* 104 */
+    uint32_t (*memory_write_32)(void* user_data, uint64_t vaddr, uint32_t val, ViberdenMemoryFaultOut* out_fault);                           /* 112 */
+    uint32_t (*memory_write_64)(void* user_data, uint64_t vaddr, uint64_t val, ViberdenMemoryFaultOut* out_fault);                           /* 120 */
+    uint32_t (*memory_write_128)(void* user_data, uint64_t vaddr, uint64_t lo, uint64_t hi, ViberdenMemoryFaultOut* out_fault);              /* 128 */
+    uint32_t (*memory_write_exclusive_8)(void* user_data, uint64_t vaddr, uint8_t val, uint8_t expected, uint8_t* out_ok, ViberdenMemoryFaultOut* out_fault);   /* 136 */
+    uint32_t (*memory_write_exclusive_16)(void* user_data, uint64_t vaddr, uint16_t val, uint16_t expected, uint8_t* out_ok, ViberdenMemoryFaultOut* out_fault); /* 144 */
+    uint32_t (*memory_write_exclusive_32)(void* user_data, uint64_t vaddr, uint32_t val, uint32_t expected, uint8_t* out_ok, ViberdenMemoryFaultOut* out_fault); /* 152 */
+    uint32_t (*memory_write_exclusive_64)(void* user_data, uint64_t vaddr, uint64_t val, uint64_t expected, uint8_t* out_ok, ViberdenMemoryFaultOut* out_fault); /* 160 */
+    uint32_t (*memory_write_exclusive_128)(void* user_data, uint64_t vaddr, uint64_t val_lo, uint64_t val_hi, uint64_t exp_lo, uint64_t exp_hi, uint8_t* out_ok, ViberdenMemoryFaultOut* out_fault); /* 168 */
+    uint32_t (*memory_clear_exclusive)(void* user_data);                                                                                     /* 176 */
+    uint32_t (*is_read_only_memory)(void* user_data, uint64_t vaddr, uint8_t* out_is_ro);                                                    /* 184 */
+    uint32_t (*data_cache_op)(void* user_data, uint32_t op, uint64_t value, ViberdenMemoryFaultOut* out_fault);                              /* 192 */
+    uint32_t (*instruction_cache_op)(void* user_data, uint32_t op, uint64_t value);                                                          /* 200 */
+    uint32_t (*isb_raised)(void* user_data);                                                                                                 /* 208 */
+    uint32_t (*add_ticks)(void* user_data, uint64_t ticks);                                                                                  /* 216 */
+    uint32_t (*get_ticks_remaining)(void* user_data, uint64_t* out_ticks);                                                                   /* 224 */
+    uint32_t (*get_cntpct)(void* user_data, uint64_t* out_cntpct);                                                                           /* 232 */
+} ViberdenDynarmicCallbacks;
+
+VIBERDEN_STATIC_ASSERT(sizeof(ViberdenDynarmicCallbacks) == 240, "ViberdenDynarmicCallbacks size must be 240");
+VIBERDEN_STATIC_ASSERT(VIBERDEN_ALIGNOF(ViberdenDynarmicCallbacks) == 8, "ViberdenDynarmicCallbacks align must be 8");
+VIBERDEN_STATIC_ASSERT(offsetof(ViberdenDynarmicCallbacks, get_cntpct) == 232, "ViberdenDynarmicCallbacks.get_cntpct offset");
+
+/* Exported C ABI v1 functions (18 symbols) */
+uint32_t viberden_dynarmic_abi_info(ViberdenDynarmicAbiInfo* out_info);
+int32_t  viberden_dynarmic_opt_bit_by_name(const char* name);
+
+uint32_t viberden_dynarmic_monitor_create(uint32_t processor_count,
+                                          ViberdenExclusiveMonitorHandle** out_monitor);
+void     viberden_dynarmic_monitor_destroy(ViberdenExclusiveMonitorHandle* monitor);
+uint32_t viberden_dynarmic_monitor_clear(ViberdenExclusiveMonitorHandle* monitor);
+uint32_t viberden_dynarmic_monitor_clear_processor(ViberdenExclusiveMonitorHandle* monitor,
+                                                   uint32_t processor_id);
+
+uint32_t viberden_dynarmic_create(const ViberdenCpuConfig* config,
+                                  const ViberdenDynarmicCallbacks* callbacks,
+                                  ViberdenDynarmicHandle** out_handle);
+void     viberden_dynarmic_destroy(ViberdenDynarmicHandle* handle);
+uint32_t viberden_dynarmic_run(ViberdenDynarmicHandle* handle,
+                               void* call_user_data,
+                               ViberdenHaltInfo* out_halt);
+uint32_t viberden_dynarmic_step(ViberdenDynarmicHandle* handle,
+                                void* call_user_data,
+                                ViberdenHaltInfo* out_halt);
+uint32_t viberden_dynarmic_halt_execution(ViberdenDynarmicHandle* handle);
+uint32_t viberden_dynarmic_clear_halt(ViberdenDynarmicHandle* handle);
+uint32_t viberden_dynarmic_get_context(const ViberdenDynarmicHandle* handle,
+                                       ViberdenCpuContext* out_ctx);
+uint32_t viberden_dynarmic_set_context(ViberdenDynarmicHandle* handle,
+                                       const ViberdenCpuContext* ctx);
+uint32_t viberden_dynarmic_set_tpidrro_el0(ViberdenDynarmicHandle* handle, uint64_t value);
+uint32_t viberden_dynarmic_invalidate_cache_range(ViberdenDynarmicHandle* handle,
+                                                  uint64_t addr,
+                                                  uint64_t size);
+uint32_t viberden_dynarmic_clear_cache(ViberdenDynarmicHandle* handle);
+uint32_t viberden_dynarmic_clear_exclusive_state(ViberdenDynarmicHandle* handle);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* VIBERDEN_DYNARMIC_V1_H */

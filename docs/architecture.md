@@ -74,6 +74,7 @@ tradução ou política pode depender de Vulkan, janela, OS ou FFI.**
                                 │ ferramentas offline do cli (replay/shader/oracle): núcleo direto
 ┌───────────────────────────────▼────────────────────────────────────────────┐
 │ CAMADA 1 — Crates Puros (#![forbid(unsafe_code)], testáveis em qualquer OS)│
+│   viberden-build-info     identidade de build, git -dirty, wrapper rustc   │
 │   viberden-types          endereços, 10 fatos tipados, Handle<Domain>      │
 │   viberden-policy         tabela única de políticas, constraints, log      │
 │   viberden-session        máquina de estados da sessão, descartes/erros    │
@@ -220,6 +221,27 @@ código JIT e caches do host são reconstruídos. Nenhuma serialização por qua
 - Arquivos abertos têm montagem, identidade, modo e posição quando aplicável. Distinguir
   escritas pendentes e confirmadas. O estado do sistema de arquivos faz parte do corte (§9.2).
 
+### 3.2 Serviços de rede e multiplayer
+
+Todo estado de rede da partida (`bsd`, `nifm`, `ldn`, DNS) pertence à `Session`, encerra
+em `StoppingProducers` (§3) e fica totalmente separado do servidor local de controle (§11.1).
+
+- **Transporte injetável (Camada 1 sem socket do SO):** serviços de rede em `viberden-hos`
+  recebem um transporte abstrato na criação da `Session` (como `HostFs` em §15), com padrão
+  `Offline` reproduzível. Testes puros podem conectar 2+ sessões por transporte virtual em
+  memória; adaptadores de host (`LAN` ou salas remotas futuras) ficam fora da Camada 1.
+- **Sem espera global nem pilha bloqueada:** operações bloqueantes (`poll`, `recv`, eventos
+  `ldn`) registram continuação na `KThread` e cedem à pausa e ao shutdown (§3.1). Uma thread
+  aguardando rede nunca bloqueia os demais núcleos virtuais, o quadro nem a GPU.
+- **Limites, identidade e segurança:** filas limitadas e pacotes por valor; todo pacote
+  externo passa pela mesma validação fechada que dados do guest (sem `panic!`/`unwrap()`,
+  com contadores e `LogBudget`). A identidade emulada do console (MAC, endereço local, nó
+  `ldn`) é separada das interfaces físicas do host.
+- **Offline por padrão, telemetria e save states:** nenhuma partida abre rede externa sem
+  habilitação explícita registrada no cabeçalho do log (§10.2), e transporte externo ativo
+  marca `benchmark_valid = false`. Save states (§9.2) ficam indisponíveis enquanto houver
+  sessão de rede/multiplayer ativa.
+
 ---
 
 ## 4. Verdade, Fatos Separados e Generational Handles
@@ -234,8 +256,10 @@ Todo objeto mantido pelo emulador no host declara explicitamente um de dois pap�
   uma política de mitigação declarada, com contador e alarme se a faixa for relida depois.
 
 ### 4.2 Um fato, um tipo/número (Os 10 fatos separados)
-Nunca reutilizar uma "versão genérica" para fatos distintos. Todos são newtypes `#[repr(transparent)]`
-em `viberden-types`, impossíveis de misturar acidentalmente em tempo de compilação:
+Nunca reutilizar uma "versão genérica" para fatos distintos. Todos são tipos distintos em
+`viberden-types` — newtypes `#[repr(transparent)]` para épocas/sequências `u64` e structs/enums
+dedicados para os compostos (`DepTicket`, `InvalidationEvent`, `VisibilityState`) —, impossíveis
+de misturar acidentalmente em tempo de compilação:
 
 | Fato | Tipo | O que mede / representa | Quem incrementa (dono único) |
 | --- | --- | --- | --- |
@@ -265,10 +289,11 @@ pub struct Handle<D> {
   privados lidos por acessor, com domínio estático distinto por tipo: `BufferHandle`,
   `ImageHandle`, `ImageViewHandle`, `SamplerHandle`, `PipelineHandle`, `QueryHandle`,
   `ChannelHandle`, `AddressSpaceHandle`, `KernelObjectHandle`.
-- Armazenados em arenas contíguas (`SlotMap<D, T>`) com vetor paralelo de `generation: u32`.
-- Lookup com geração vencida nunca gera UB nem ponteiro pendente: retorna `Err(StaleHandle { ... })`
-  e contabiliza evento — **todo** lookup, inclusive o de leitura (`get(&self)`), conta por um
-  contador interior; não existe variante de lookup que devolva erro sem contar.
+- Armazenados em arenas contíguas (`SlotMap<D, T>`) com vetor paralelo de `generation: NonZeroU32`.
+- Lookup com geração vencida nunca gera UB nem ponteiro pendente: retorna `Err(HandleError::...)`
+  (`StaleGeneration`, `Vacant` ou `OutOfBounds`) e contabiliza evento — **todo** lookup, inclusive o
+  de leitura (`get(&self)`), conta por um contador interior; não existe variante de lookup que
+  devolva erro sem contar.
 - **Sem wrap silencioso:** slot cuja `generation` chega a `u32::MAX` é aposentado (contado), não
   reutilizado. Qualquer sequência truncada para caber num plano por página usa aritmética serial
   com janela declarada e teste de virada (evidência: `Vibeden 54b93bbc`, carimbo `u32` comparado
@@ -284,9 +309,11 @@ pub struct Handle<D> {
   `MappingEpoch`, `ViewGen` ou hash do que efetivamente leu, nunca confiando cegamente numa
   notificação que pode não chegar.
 - **A decisão viaja com a operação:** política e configuração são lidas **uma vez por operação**,
-  de um snapshot imutável resolvido na criação da `Session`; o resultado da decisão segue como
-  campo do `GpuOp`/`RenderPacket`. Proibido reler setting entre decidir e executar e proibido
-  `static`/`OnceLock`/`thread_local` guardando política ou env. Evidência: `Vibeden c181a5e6`,
+  de um snapshot imutável válido para ela (resolvido na criação da `Session`, admitindo publicação
+  de nova versão para operações futuras apenas em pontos `Quiescent` ou em rebaixamento seguro para
+  `exact`, §3 e §10.1); o resultado da decisão segue como campo do `GpuOp`/`RenderPacket`. Proibido
+  reler setting entre decidir e executar e proibido `static`/`OnceLock`/`thread_local` guardando
+  política ou env. Evidência: `Vibeden c181a5e6`,
   `0a4f8117`, `879a7129` (quem decidiu e quem executou leram a exatidão em momentos diferentes e
   discordaram), `4fb2e022` (valor cacheado antes de carregar o perfil do jogo).
 - **Dirty por consumidor:** um bit *clear-on-read* tem exatamente um consumidor, que é quem o
@@ -1365,12 +1392,13 @@ Um save state permite continuar com entradas novas. Reaproveitar a captura coere
    comandos restantes e condição de cada canal suspenso à espera de um sinal futuro (§8.5).
    Sem progresso seguro, abortar com motivo. Manter o corte até o fim da gravação ou
    aborto e então repor a pausa anterior sem inventar sinais.
-2. **Memória.** Materializar por faixa os produtores de buffers e imagens (§7.3), sem
-   antecipar publicações ao guest. Preservar aliases, atributos e limites das regiões CPU,
-   GMMU e SMMU. Após o pouso completo, a RAM é `GuestAuthoritative`. Ao continuar jogando,
-   manter como `Cache` a cópia residente coerente do antigo `Producer` enquanto couber
-   (§7.4.2). Revalidar por faixa, inclusive após sobrescrita por outro dono. Recusar o
-   corte se faltar devolução fiel ou se houver estado opaco indispensável de vídeo.
+2. **Memória.** Materializar por faixa os produtores de buffers, imagens e queries (§7.2,
+   §7.3), sem antecipar publicações ao guest. Preservar aliases, atributos e limites das
+   regiões CPU, GMMU e SMMU. Após o pouso completo, a RAM é `GuestAuthoritative`. Ao continuar
+   jogando, manter como `Cache` a cópia residente coerente do antigo `Producer` enquanto couber
+   (§7.4.2). Revalidar por faixa, inclusive após sobrescrita por outro dono. Recusar o corte
+   se faltar devolução fiel, se houver estado opaco indispensável de vídeo ou se houver sessão
+   de rede/multiplayer ativa (§3.2).
    Percorrer as extensões físicas alocadas, mesmo sem mapa atual. Omitir dados zerados
    somente com prova, preservando os metadados. Nunca varrer a reserva virtual para testar zeros.
 3. **Continuação.** Preservar contexto arquitetural por núcleo (§6.1, incluindo TLS, FP
@@ -1461,7 +1489,9 @@ Inspirada em `Vibeden/src/common/policy.h`, com validação automática em teste
   1. o modo rápido só age no domínio que o `verify` compara; o que ficar fora é contado em
      `uncovered` e impede a promoção (evidência: `Vibeden ed7602cc` — `on` pulava faixas maiores
      que os 64 B comparados e "zero mismatches" não cobria nada disso);
-  2. o `verify` julga depois do efeito, não antes (evidência: `b0a76816`);
+  2. o `verify` julga a equivalência do resultado observável (bytes/pixels) **depois do efeito**,
+     não só antes (evidência: `b0a76816`); comparar decisões puras de cache antes da emissão (§13.1)
+     evita duplicar o efeito, mas não dispensa conferir o resultado produzido;
   3. o `verify` da política X fixa em `exact` as outras políticas relaxadas que mexem no mesmo
      dado, ou declara no log que não fixou (evidência: `3104723d`, `da0381dd`);
   4. contador de sucesso conta o efeito concluído, não o enfileirado (evidência: `f4a28852`);
@@ -1514,9 +1544,10 @@ Inspirada em `Vibeden/src/common/policy.h`, com validação automática em teste
   - Medições de caminho quente (timers por draw/pass/zona) ficam atrás de guarda barata e medida
     e **nunca podem alterar o caminho de execução** (proibido forçar sync/flush/fallback ao ligar
     estatísticas; evidência: `LendReason::Diagnostic` em `Vibeden/docs/status.md`).
-  - Ferramentas intrusivas (`verify`, `trace_record`, `frame_dump`, Validation Layers) e modos que
-    sintetizam quadros (`frame_gen != off`) declaram interferência no log e marcam
-    `benchmark_valid = false` no snapshot.
+  - Ferramentas intrusivas (`verify`, `trace_record`, `frame_dump`, Validation Layers, captura de
+    save state em §9.2), modos que sintetizam quadros (`frame_gen != off`) e transporte de rede
+    externo ativo (§3.2) declaram interferência no log e marcam `benchmark_valid = false` no
+    snapshot.
 
 ### 10.3 Histórico seletivo e comparação de sessões
 
@@ -1564,9 +1595,13 @@ servidor local JSON-RPC opcional (para CLI, automação e depuração ao vivo):
 - **Servidor local, limitado e de erro fechado:** socket Unix `0600` com conferência do par ou
   named pipe que recusa cliente remoto, nunca TCP; limites declarados (tamanho de linha, clientes,
   pedidos em espera) e, estourou, a resposta é um erro do `enum` fechado, não fila sem teto
-  (`Longshot/docs/dev/reference/control-bridge.md:54-62, 79-84, 113-118`). Todo pedido é aplicado
-  pela thread dona do dado numa fronteira de quadro; acesso à RAM do guest (`read_mem` e qualquer
-  escrita) é camada à parte, desligada por padrão e declarada no log.
+  (`Longshot/docs/dev/reference/control-bridge.md:54-62, 79-84, 113-118`). Pedidos de ciclo de
+  vida, superfície, diagnóstico e políticas `Quiescent` (`start`, `pause`, `resume`, `stop`,
+  `reset`, `attach_surface`/`resize_surface`/`detach_surface`, `status`, retomada futura) são
+  atendidos pela thread dona mesmo com a sessão em `Idle`, pausada ou sem superfície (§15);
+  pedidos acoplados à execução (`send_input`, `read_mem`, `trace_start`, `frame_dump`) entram numa
+  fronteira de quadro ou corte quiescente. Acesso à RAM do guest (`read_mem` e qualquer escrita) é
+  camada à parte, desligada por padrão e declarada no log.
 - **Vínculo de sessão, validação estrutural e ciclo de vida:** `TelemetrySnapshot` e pedidos
   enfileirados carregam o `SessionId` alvo (`authorize_for_session` recusa sessão trocada e estados
   incompatíveis — `read_mem` exige `Running` e inspeção habilitada). O cálculo de tamanho antes do
@@ -1593,6 +1628,7 @@ contra traces reais. Antes do trace, fixe só o barato e difícil de retroajusta
 | --- | --- |
 | Workspace Rust (`#![forbid(unsafe_code)]` vs ilhas `unsafe`), `miri`/`loom`/TSan e toolchain fixada (§2) | Ligar anéis SPSC / threads separadas (`GpuFront`, `GpuBack`, `GpuRender`). Decidir por trace se vale distribuir lotes (§5.3), quantos executores usar e como dividir e gravar o trabalho |
 | Estado lógico explícito, esperas interrompíveis e identidade do guest (§3.1) | Implementação de save states (§9.2), formato, compressão opcional, versões, overlay de armazenamento, checkpoints em RAM, deltas e rewind. Sem vigilância permanente de escritas para esse fim antes de medir (§7.2) |
+| Fronteira de rede injetável (`Offline` padrão), posse na `Session`, esperas interrompíveis, isolamento de identidade e recusa de save state com rede ativa (§3.2) | Implementação de `bsd`/`nifm`/`ldn`/DNS, LAN real, protocolos/servidores de sala (relay/P2P/NAT), lobby na UI, serviços de rede NX2 e netplay com rollback |
 | `Session` como dono único sem globais mutáveis + shutdown em fases (§3) | Tamanhos de tabelas/pacotes para L1D/L2, memos L1D, `UniformPool` e `const assert` numérico fino (§8.2.2) |
 | Os 10 fatos separados, unidades tipadas, chaves sem padding, `Handle<Domain>` com geração, decisão no pacote e dirty por consumidor (§2, §4) | Bitmap resumo de 2 níveis, `RangeSet` plano, `SmallVec`, bit-mixing 256 B, arenas lineares customizadas e `#[repr(align(64))]` seletivo (§8.2.2) |
 | Pipeline `Front → Back → Recorder` por valor: `GpuOp` com `reads`/`bound`/`actually_written`/`guest_memory_writes`, operando tardio no `RenderPacket`, invariância de fragmentação do `Front`, `Recorder` dono único do `VkCommandBuffer`, realimentação de cor e depth nos dois sentidos (§8.1) | Flush no meio do stream, readbacks em lote avançados, compactação de queries com 1 barreira/pacote e leitura de query sem `WAIT_BIT` (§8.2.2) |
@@ -1600,7 +1636,7 @@ contra traces reais. Antes do trace, fixe só o barato e difícil de retroajusta
 | `translate_span` consumindo os mesmos segmentos validados (`MappingEpoch`) + pouso seguro por posição da escrita e `ContentEpoch` (§7.1, §7.3) | Mitigações de descarte de imagens contidas / superseded targets e otimizações de root tables/uniformes |
 | Regras de ordem entre threads (§5.3) | JIT de macros GPU / detecção de command lists indiretos escritos pela GPU |
 | Baseline Vulkan 1.3 (`dynamic_rendering`, `extended_dynamic_state`, `timeline_semaphore`), zero variante de pipeline fora do cache, `QueryCache` (16 B + sem occlusion em clear adiado), decodificador TIC/TSC único, Validation Layers, tabela de quirks como dados e porta de dois fabricantes NVIDIA + AMD (§8.2.1) | `VK_EXT_graphics_pipeline_library` (GPL), `AsyncVkFreeQueue`, deduplicação de `vkCmdSetVertexInputEXT`, `CNTPCT` `u128`, cache de pipelines app vs driver e lista concreta de quirks |
-| Tabela única de políticas (`enum` derivado, `exact` + contrato de cobertura do `verify` + prazo de experimento cobrado por teste + padrão relaxado só com A/B), `build.rs` (`-dirty` a cada build + `rerun-if-changed`), saúde do guest (`svc_breaks`/OOM + layout derivado da plataforma do título), `LogBudget` sem linha periódica e telemetria sem interferência (§10, §13) | Políticas relaxadas de query/semaphore/acquire (derivadas do `exact`) |
+| Tabela única de políticas (`enum` derivado, `exact` + contrato de cobertura do `verify` + prazo de experimento cobrado por teste + padrão relaxado só com A/B), `viberden-build-info` + wrapper `xtask` do `rustc` (`-dirty` a cada build + `rerun-if-changed`), saúde do guest (`svc_breaks`/OOM + layout derivado da plataforma do título), `LogBudget` sem linha periódica e telemetria sem interferência (§10, §13) | Políticas relaxadas de query/semaphore/acquire (derivadas do `exact`) |
 | Interface `CpuCore` + `InterpA64` + duas libs `dynarmic` sob mesma ABI C (`dynarmic-base` pré-`5531e8c5` na Fase 1; `dynarmic-fast` na Fase 2) + `verify-base`/`verify-fast` + `viberden-cpu-oracle` nas duas ABIs + `cpu_jit_off` (§6.2, §6.3) | JIT próprio de CPU (somente se `dynarmic` for teto demonstrado) |
 | IR única de shader no superconjunto Ampere (reservando bindless, ponteiros dinâmicos e estágios mesh/task sem teto fixo silencioso) + memoização e watchdog por passe + chave com políticas/revisão + `spirv-val` + teste estrutural do emissor (§8.2.1, §8.3) | Implementação completa de mesh/task shaders (junto ao 1º consumidor Switch 2), transcodificação ASTC→BC em compute e otimizações por vendor |
 | Formato `.vrtrace` (com unmaps e `CpuWrite` no ponto de consumo `Back`, compressão em Rust puro) + replay headless + round-trip (§9) | Onde rodam traces comerciais reais (`docs/status.md`, D4 — fechar antes do 1º trace real) |
@@ -1626,7 +1662,7 @@ regra de conduta de agente pertence a `AGENTS.md`. *Grau: os hashes foram confer
 | Teste de "contrato de fonte" que procura texto em `.h`/`.cpp` e quebrou por CRLF (`f4f5f7b9`) | Proibido teste que lê código-fonte. |
 | Harness verde e jogo travado: uma peça entrou com 800+ casos e 42 mutantes mortos, e o FE pendurou na carga por uma busca quadrática (`f30b7932` → `31cb5ab2`) | Nada vira padrão sem replay de trace real; a fila "aguardando validação no alvo" tem teto. **Onde os traces reais rodam é decisão pendente (`docs/status.md`, D4).** |
 | "Verde" sem definição: suíte parcial, falha antiga tolerada, check atrás de pipe perdendo o status, relato não conferido no painel (`Vibeden/docs/status.md:31`) | Um único comando define verde: sai ≠ 0 em qualquer falha e imprime contagens. Check quebrado é consertado ou apagado no mesmo dia. |
-| Versão que mentia e build misto: `-dirty` só no configure (`3f34a7c`), dois MSVC entre os PCs, Ninja sem rastrear headers | `build.rs` reavalia `-dirty` a cada build; o cabeçalho do log traz versão do `rustc` e do compilador C++; a ponte `dynarmic` declara `rerun-if-changed`; `benchmark_valid = false` com árvore suja. |
+| Versão que mentia e build misto: `-dirty` só no configure (`3f34a7c`), dois MSVC entre os PCs, Ninja sem rastrear headers | `build.rs` reavalia `-dirty` a cada build e o wrapper `xtask` do `rustc` confirma flags efetivos do binário (§10.2); o cabeçalho do log traz versão do `rustc` e do compilador C++; a ponte `dynarmic` declara `rerun-if-changed`; `benchmark_valid = false` com árvore suja ou build avulso. |
 | Âncora frouxa: jogos "a fixar", hash de âncora que não resolve, decisão por 1 rodada, ruído de ~5% não declarado | Âncora é dado versionado: trace, máquina, build alcançável do `main`, N ≥ 3 e ruído. A ferramenta de medida recusa comparar máquina ou configuração diferentes. |
 | Jogo de referência 10 dias sem rodar; a quebra do Bananza custou 4 hipóteses (JIT, flag, 17 políticas, LTCG) e era configuração (`ea12da23`, `3cf42171`) | Todos os traces de referência rodam a cada promoção; o primeiro passo de qualquer regressão é o diff do bloco fixo de configuração entre o log bom e o ruim. |
 | Commits com 5–8 efeitos e até +4.313 linhas (`5531e8c5`, `f334540b`, `d45aa989`); o pânico do Ocarina só foi isolado porque existia chave por otimização (`56a4d2dc`) | 1 efeito por commit; toda otimização — CPU **e GPU** — nasce desligável por nome; `git bisect run` sobre replay de trace. |
@@ -1639,12 +1675,13 @@ regra de conduta de agente pertence a `AGENTS.md`. *Grau: os hashes foram confer
 
 ### 13.1 Aceite de caches e custo do quadro
 
-Em `verify`, comparar a decisão otimizada com a derivação completa sobre a mesma entrada
-antes do efeito. A referência ignora o resultado guardado. Comparar a seleção ordenada
-de recursos, os intervalos e os conteúdos necessários, incluindo a origem dos bytes.
-Aceitar quantidades distintas de cópias quando equivalentes. Executar o efeito uma vez.
-Conferir bytes produzidos e pixels em replay separado (§9.1). Na primeira divergência,
-preservar a evidência, invalidar o benchmark e usar a referência se ainda for seguro.
+Em `verify`, comparar a decisão pura otimizada com a derivação completa sobre a mesma entrada
+antes da emissão (evitando duplicar o efeito). A referência ignora o resultado guardado. Comparar
+a seleção ordenada de recursos, os intervalos e os conteúdos necessários, incluindo a origem dos
+bytes. Aceitar quantidades distintas de cópias quando equivalentes. Executar o efeito uma vez e
+conferir os bytes produzidos e os pixels depois do efeito em replay separado (§9.1, §10.1). Na
+primeira divergência, preservar a evidência, invalidar o benchmark e usar a referência se ainda for
+seguro.
 
 Casos mínimos no componente real, conforme cada consumidor entrar em uso.
 

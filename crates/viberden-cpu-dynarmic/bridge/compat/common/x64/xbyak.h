@@ -17,10 +17,30 @@ namespace Common::X64 {
 
 constexpr inline Xbyak::Reg ABI_RETURN = Xbyak::util::rax;
 
-constexpr bool IsWithin2G(uintptr_t ref, uintptr_t target) noexcept {
-    const u64 distance = target - (ref + 5);
-    return (distance & 0xffff'ffffULL) == distance;
+constexpr bool FitsSignedInt32Diff(std::uint64_t target, std::uint64_t base) noexcept {
+    if (target >= base) {
+        return (target - base) <= 0x7FFF'FFFFULL;
+    }
+    return (base - target) <= 0x8000'0000ULL;
 }
+
+constexpr bool IsWithin2G(std::uintptr_t ref, std::uintptr_t target) noexcept {
+    const std::uint64_t r = static_cast<std::uint64_t>(ref);
+    const std::uint64_t t = static_cast<std::uint64_t>(target);
+    if (r > UINT64_MAX - 5ULL) {
+        return false;
+    }
+    // Both `target - ref` (checked by Xbyak::CodeGenerator::opJmpAbs VerifyInInt32) and
+    // `target - (ref + 5)` (final x86-64 `call rel32` displacement) must fit in signed int32_t.
+    return FitsSignedInt32Diff(t, r) && FitsSignedInt32Diff(t, r + 5ULL);
+}
+
+static_assert(!IsWithin2G(0x1000ULL, 0x1000ULL + 0x8000'0000ULL));
+static_assert(!IsWithin2G(0x1000ULL, 0x1000ULL + 0xFFFF'FFFFULL));
+static_assert(IsWithin2G(0x1000ULL, 0x1000ULL + 0x7FFF'FFF0ULL));
+static_assert(IsWithin2G(0x1'0000'0000ULL, 0x1'0000'0000ULL - 0x1000ULL));
+static_assert(!IsWithin2G(0x1'0000'0000ULL, 0x1'0000'0000ULL - 0x8000'0000ULL));
+static_assert(IsWithin2G(0x1'0000'0000ULL, 0x1'0000'0000ULL - 0x7FFF'FFFBULL));
 
 template <typename T>
     requires std::is_pointer_v<T>

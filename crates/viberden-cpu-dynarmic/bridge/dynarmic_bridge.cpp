@@ -719,6 +719,11 @@ uint32_t RunOrStep(ViberdenDynarmicHandle* handle,
         return VIBERDEN_STATUS_OK;
     }
 
+    if (is_step && static_cast<uint32_t>(hr & Dynarmic::HaltReason::Step) != 0) {
+        out_halt->kind = VIBERDEN_HALT_STEP_COMPLETE;
+        return VIBERDEN_STATUS_OK;
+    }
+
     if (static_cast<uint32_t>(hr & Dynarmic::HaltReason::UserDefined1) != 0) {
         out_halt->kind = VIBERDEN_HALT_EXTERNAL_INTERRUPT;
         return VIBERDEN_STATUS_OK;
@@ -901,6 +906,7 @@ VIBERDEN_API uint32_t viberden_dynarmic_create(
         uc.hook_isb = (config->config_flags & VIBERDEN_CFG_HOOK_ISB) != 0;
         uc.hook_data_cache_operations = (config->config_flags & VIBERDEN_CFG_HOOK_DATA_CACHE_OPS) != 0;
         uc.hook_hint_instructions = (config->config_flags & VIBERDEN_CFG_HOOK_HINT_INSTRUCTIONS) != 0;
+        uc.enable_pauth_returns = (config->config_flags & VIBERDEN_CFG_ENABLE_PAUTH_RETURNS) != 0;
         uc.define_unpredictable_behaviour = (config->config_flags & VIBERDEN_CFG_DEFINE_UNPREDICTABLE_BEHAVIOUR) != 0;
         uc.unsafe_optimizations = false;
         uc.enable_regalloc_branch_guard = (config->config_flags & VIBERDEN_CFG_ENABLE_REGALLOC_BRANCH_GUARD) != 0;

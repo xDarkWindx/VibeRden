@@ -20,6 +20,8 @@ fn main() -> ExitCode {
     println!("cargo:rerun-if-changed=bridge/dynarmic_bridge.cpp");
     println!("cargo:rerun-if-changed=bridge/compat");
     println!("cargo:rerun-if-changed=third_party/dynarmic-base");
+    println!("cargo:rerun-if-changed=third_party/xbyak");
+    println!("cargo:rerun-if-changed=third_party/fmt");
 
     let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR").map(PathBuf::from) else {
         eprintln!("viberden-cpu-dynarmic build.rs: missing CARGO_MANIFEST_DIR");

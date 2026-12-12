@@ -9,7 +9,9 @@ pub mod cpu_adapter;
 pub mod device_memory;
 pub mod error;
 pub mod exclusive;
+pub mod fastmem;
 pub mod host_memory;
+pub mod os_vm;
 pub mod scratch;
 
 pub use admission::AdmissionState;
@@ -24,7 +26,17 @@ pub use error::HostMemoryError;
 pub use exclusive::{
     EXCLUSIVE_GRANULE_BYTES, ExclusiveCommitHook, ExclusiveReservation, PhysicalExclusiveMonitor,
 };
+pub use fastmem::{
+    FastmemArena, HostPageProtectionTable, HostPageTransition, arena_release_failures,
+    live_arena_count,
+};
 pub use host_memory::{HostMemory, HostMemoryAccessGuard};
+pub use os_vm::{
+    MAX_ADDRESS_SPACE_BITS, MIN_ADDRESS_SPACE_BITS, OsVmError, VmProtect,
+    probe_allocation_granularity, probe_host_page_size, validate_address_space_bits,
+    validate_aligned_range, validate_allocation_granularity, validate_byte_range,
+    validate_probed_page_size,
+};
 pub use scratch::{ProducerScratchPool, ProducerScratchSlot};
 
 #[cfg(test)]

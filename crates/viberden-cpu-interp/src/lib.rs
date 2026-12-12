@@ -1,0 +1,14 @@
+//! Pure Layer 1 AArch64 EL0 interpreter (`InterpA64`) for `VibeRden`.
+//!
+//! Serves as the reference CPU backend and differential oracle against `DynarmicA64`
+//! (`docs/architecture.md` §6.1, §6.2). Keeps `#![forbid(unsafe_code)]` with zero C/OS/host-ISA
+//! dependencies.
+
+#![forbid(unsafe_code)]
+
+mod core;
+mod decode;
+mod exec_branch_sys;
+
+pub use crate::core::InterpA64;
+pub use crate::exec_branch_sys::DCZID_EL0_64B;

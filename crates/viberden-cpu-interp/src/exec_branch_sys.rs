@@ -1,0 +1,168 @@
+//! Execution of A64 Branches, Exception Generating & System instructions.
+
+use viberden_types::addr::GuestVAddr;
+use viberden_types::cpu::{CpuEnv, Pstate};
+
+use crate::core::{ExecStep, InterpA64};
+use crate::decode::{DecodedInst, SysReg, WritableSysReg};
+
+/// Architectural `DCZID_EL0` value advertising 64-byte `DC ZVA` blocks (`BS = 4` -> `4 << 4 = 64 B`,
+/// `DZP = 0` -> `DC ZVA` permitted; aligned with `viberden_types::cpu::DataCacheOp::ZeroByVa`).
+pub const DCZID_EL0_64B: u64 = 0x0000_0004;
+
+/// Evaluates an A64 4-bit condition code (`0..=15`) against `pstate` (`NZCV`).
+pub(crate) const fn cond_holds(pstate: Pstate, cond: u8) -> bool {
+    let base = match cond >> 1 {
+        0b000 => pstate.z(),
+        0b001 => pstate.c(),
+        0b010 => pstate.n(),
+        0b011 => pstate.v(),
+        0b100 => pstate.c() && !pstate.z(),
+        0b101 => pstate.n() == pstate.v(),
+        0b110 => !pstate.z() && (pstate.n() == pstate.v()),
+        _ => return true,
+    };
+    if (cond & 1) != 0 { !base } else { base }
+}
+
+/// Executes a decoded Branches/System instruction on `core`.
+pub(crate) fn execute<E: CpuEnv>(
+    core: &mut InterpA64,
+    env: &mut E,
+    pc: GuestVAddr,
+    inst: DecodedInst,
+) -> ExecStep {
+    let next_seq = GuestVAddr::new(pc.get().wrapping_add(4));
+    match inst {
+        DecodedInst::BranchImm { offset, link } => {
+            if link {
+                core.write_gpr_or_zr(30, next_seq.get());
+            }
+            ExecStep::NextPc(GuestVAddr::new(pc.get().wrapping_add_signed(offset)))
+        }
+        DecodedInst::BranchCond { offset, cond } => {
+            if cond_holds(core.ctx().pstate, cond) {
+                ExecStep::NextPc(GuestVAddr::new(pc.get().wrapping_add_signed(offset)))
+            } else {
+                ExecStep::NextPc(next_seq)
+            }
+        }
+        DecodedInst::CompareBranch {
+            offset,
+            rt,
+            is_64,
+            is_nz,
+        } => {
+            let raw = core.read_gpr_or_zr(rt);
+            let val = if is_64 { raw } else { raw & 0xFFFF_FFFF };
+            if (val == 0) == is_nz {
+                ExecStep::NextPc(next_seq)
+            } else {
+                ExecStep::NextPc(GuestVAddr::new(pc.get().wrapping_add_signed(offset)))
+            }
+        }
+        DecodedInst::TestBranch {
+            offset,
+            rt,
+            bit,
+            is_nz,
+        } => {
+            let bit_set = ((core.read_gpr_or_zr(rt).wrapping_shr(bit)) & 1) != 0;
+            if bit_set == is_nz {
+                ExecStep::NextPc(GuestVAddr::new(pc.get().wrapping_add_signed(offset)))
+            } else {
+                ExecStep::NextPc(next_seq)
+            }
+        }
+        DecodedInst::BranchReg { rn, link } => {
+            // Read target BEFORE writing X30 so `BLR X30` branches to the original X30.
+            let target = core.read_gpr_or_zr(rn);
+            if link {
+                core.write_gpr_or_zr(30, next_seq.get());
+            }
+            ExecStep::NextPc(GuestVAddr::new(target))
+        }
+        DecodedInst::Svc { imm } => ExecStep::Svc { imm },
+        DecodedInst::Brk { imm } => ExecStep::Breakpoint { imm },
+        DecodedInst::Nop => ExecStep::NextPc(next_seq),
+        DecodedInst::Clrex => {
+            env.clear_exclusive();
+            ExecStep::NextPc(next_seq)
+        }
+        DecodedInst::Isb => {
+            env.instruction_barrier();
+            ExecStep::NextPc(next_seq)
+        }
+        DecodedInst::Mrs { rt, reg } => {
+            let val = match reg {
+                SysReg::TpidrEl0 => core.ctx().tpidr_el0,
+                SysReg::TpidrroEl0 => core.ctx().tpidrro_el0,
+                SysReg::CntpctEl0 => env.cntpct_el0(),
+                SysReg::CntfrqEl0 => u64::from(env.cntfrq_el0()),
+                SysReg::DczidEl0 => DCZID_EL0_64B,
+                SysReg::Nzcv => u64::from(core.ctx().pstate.nzcv_bits()),
+            };
+            core.write_gpr_or_zr(rt, val);
+            ExecStep::NextPc(next_seq)
+        }
+        DecodedInst::Msr { rt, reg } => {
+            let val = core.read_gpr_or_zr(rt);
+            match reg {
+                WritableSysReg::TpidrEl0 => core.ctx_mut().tpidr_el0 = val,
+                WritableSysReg::Nzcv => {
+                    let n = (val & u64::from(Pstate::N_BIT)) != 0;
+                    let z = (val & u64::from(Pstate::Z_BIT)) != 0;
+                    let c = (val & u64::from(Pstate::C_BIT)) != 0;
+                    let v = (val & u64::from(Pstate::V_BIT)) != 0;
+                    let ctx = core.ctx_mut();
+                    ctx.pstate = ctx.pstate.with_nzcv(n, z, c, v);
+                }
+            }
+            ExecStep::NextPc(next_seq)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cond_holds_matches_arm_truth_table_exhaustively() {
+        for flags in 0u8..16 {
+            let n = (flags & 8) != 0;
+            let z = (flags & 4) != 0;
+            let c = (flags & 2) != 0;
+            let v = (flags & 1) != 0;
+            let pstate = Pstate::default().with_nzcv(n, z, c, v);
+
+            let expected = [
+                z,              // 0x0 EQ
+                !z,             // 0x1 NE
+                c,              // 0x2 CS/HS
+                !c,             // 0x3 CC/LO
+                n,              // 0x4 MI
+                !n,             // 0x5 PL
+                v,              // 0x6 VS
+                !v,             // 0x7 VC
+                c && !z,        // 0x8 HI
+                !c || z,        // 0x9 LS
+                n == v,         // 0xA GE
+                n != v,         // 0xB LT
+                !z && (n == v), // 0xC GT
+                z || (n != v),  // 0xD LE
+                true,           // 0xE AL
+                true,           // 0xF NV
+            ];
+
+            for (cond, &want) in expected.iter().enumerate() {
+                let cond_u8 = u8::try_from(cond).unwrap_or(0xF);
+                assert_eq!(
+                    cond_holds(pstate, cond_u8),
+                    want,
+                    "cond={cond_u8:#x} N={n} Z={z} C={c} V={v}"
+                );
+            }
+        }
+    }
+}

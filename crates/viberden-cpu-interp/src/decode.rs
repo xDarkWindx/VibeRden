@@ -1,0 +1,531 @@
+//! Top-level AArch64 (`A64`) instruction decoder separating `Undefined` vs `Unsupported`
+//! encodings and decoding the Branches, Exception Generating & System group.
+
+/// EL0 system registers readable via `MRS` in `1.1.1a`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SysReg {
+    TpidrEl0,
+    TpidrroEl0,
+    CntpctEl0,
+    CntfrqEl0,
+    DczidEl0,
+    Nzcv,
+}
+
+/// EL0 system registers writable via `MSR` in `1.1.1a`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WritableSysReg {
+    TpidrEl0,
+    Nzcv,
+}
+
+/// Decoded A64 instruction handled in `1.1.1a`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecodedInst {
+    BranchImm {
+        offset: i64,
+        link: bool,
+    },
+    BranchCond {
+        offset: i64,
+        cond: u8,
+    },
+    CompareBranch {
+        offset: i64,
+        rt: u8,
+        is_64: bool,
+        is_nz: bool,
+    },
+    TestBranch {
+        offset: i64,
+        rt: u8,
+        bit: u32,
+        is_nz: bool,
+    },
+    BranchReg {
+        rn: u8,
+        link: bool,
+    },
+    Svc {
+        imm: u16,
+    },
+    Brk {
+        imm: u16,
+    },
+    Nop,
+    Clrex,
+    Isb,
+    Mrs {
+        rt: u8,
+        reg: SysReg,
+    },
+    Msr {
+        rt: u8,
+        reg: WritableSysReg,
+    },
+}
+
+/// Classification produced by [`decode_a64`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecodeOutcome {
+    /// Decoded into an executable instruction.
+    Decoded(DecodedInst),
+    /// Architecturally unallocated / EL1+ / reserved encoding on Cortex-A78C EL0.
+    Undefined,
+    /// Valid A64 EL0 encoding not yet implemented in `1.1.1a`.
+    Unsupported,
+}
+
+/// Sign-extends the lowest `bits` (1..=32) of `raw` to `i64`.
+pub(crate) fn sign_extend(raw: u32, bits: u32) -> i64 {
+    let shift = 64u32.wrapping_sub(bits);
+    i64::from(raw).wrapping_shl(shift).wrapping_shr(shift)
+}
+
+const fn low_u8(val: u32) -> u8 {
+    let [b0, _, _, _] = val.to_le_bytes();
+    b0
+}
+
+const fn low_u16(val: u32) -> u16 {
+    let [b0, b1, _, _] = val.to_le_bytes();
+    u16::from_le_bytes([b0, b1])
+}
+
+/// Decodes a 32-bit A64 opcode per ARMv8-A `op0 = bits[28:25]` and `docs/architecture.md` §6.2.
+pub(crate) fn decode_a64(opcode: u32) -> DecodeOutcome {
+    match (opcode >> 25) & 0xF {
+        // 0b0000 Reserved (UDF/SME), 0b0001/0b0011 Unallocated, 0b0010 SVE (absent on A78C).
+        0x0..=0x3 => DecodeOutcome::Undefined,
+        // Data Processing — Immediate (op0 = 0x8 with op0_dp == 0b011 is unallocated MTE).
+        0x8 => {
+            if ((opcode >> 23) & 0x3) == 0b11 {
+                DecodeOutcome::Undefined
+            } else {
+                DecodeOutcome::Unsupported
+            }
+        }
+        // Branches, Exception Generating & System.
+        0xA | 0xB => decode_branch_sys(opcode),
+        // Loads/Stores (0x4/0x6/0xC/0xE), DP-Reg (0x5/0xD), Scalar FP & SIMD (0x7/0xF).
+        _ => DecodeOutcome::Unsupported,
+    }
+}
+
+fn decode_branch_sys(op: u32) -> DecodeOutcome {
+    // B / BL
+    if (op & 0x7C00_0000) == 0x1400_0000 {
+        let offset = sign_extend(op & 0x03FF_FFFF, 26).wrapping_shl(2);
+        let link = (op >> 31) != 0;
+        return DecodeOutcome::Decoded(DecodedInst::BranchImm { offset, link });
+    }
+    // B.cond
+    if (op & 0xFF00_0010) == 0x5400_0000 {
+        let offset = sign_extend((op >> 5) & 0x7_FFFF, 19).wrapping_shl(2);
+        let cond = low_u8(op & 0xF);
+        return DecodeOutcome::Decoded(DecodedInst::BranchCond { offset, cond });
+    }
+    // CBZ / CBNZ
+    if (op & 0x7E00_0000) == 0x3400_0000 {
+        let offset = sign_extend((op >> 5) & 0x7_FFFF, 19).wrapping_shl(2);
+        let rt = low_u8(op & 0x1F);
+        let is_64 = (op >> 31) != 0;
+        let is_nz = ((op >> 24) & 1) != 0;
+        return DecodeOutcome::Decoded(DecodedInst::CompareBranch {
+            offset,
+            rt,
+            is_64,
+            is_nz,
+        });
+    }
+    // TBZ / TBNZ
+    if (op & 0x7E00_0000) == 0x3600_0000 {
+        let offset = sign_extend((op >> 5) & 0x3FFF, 14).wrapping_shl(2);
+        let rt = low_u8(op & 0x1F);
+        let high_bit = if (op & 0x8000_0000) != 0 { 32u32 } else { 0u32 };
+        let bit = high_bit.wrapping_add((op >> 19) & 0x1F);
+        let is_nz = ((op >> 24) & 1) != 0;
+        return DecodeOutcome::Decoded(DecodedInst::TestBranch {
+            offset,
+            rt,
+            bit,
+            is_nz,
+        });
+    }
+    // Exception generation (SVC / BRK / HLT)
+    if (op & 0xFF00_0000) == 0xD400_0000 {
+        let imm = low_u16((op >> 5) & 0xFFFF);
+        if (op & 0xFFE0_001F) == 0xD400_0001 {
+            return DecodeOutcome::Decoded(DecodedInst::Svc { imm });
+        }
+        if (op & 0xFFE0_001F) == 0xD420_0000 {
+            return DecodeOutcome::Decoded(DecodedInst::Brk { imm });
+        }
+        if (op & 0xFFE0_001F) == 0xD440_0000 {
+            return DecodeOutcome::Unsupported;
+        }
+        return DecodeOutcome::Undefined;
+    }
+    // Unconditional branch (register): BR / BLR / RET and PAuth register branches.
+    if (op & 0xFE00_0000) == 0xD600_0000 {
+        return decode_branch_reg(op);
+    }
+    // System instructions (0xD5..).
+    decode_system(op)
+}
+
+const fn decode_branch_reg(op: u32) -> DecodeOutcome {
+    let opc = (op >> 21) & 0xF;
+    let op2 = (op >> 16) & 0x1F;
+    let op3 = (op >> 10) & 0x3F;
+    let rn = low_u8((op >> 5) & 0x1F);
+    let op4 = op & 0x1F;
+
+    if op2 != 0x1F {
+        return DecodeOutcome::Undefined;
+    }
+    if op3 == 0 && op4 == 0 {
+        return match opc {
+            0b0000 | 0b0010 => DecodeOutcome::Decoded(DecodedInst::BranchReg { rn, link: false }),
+            0b0001 => DecodeOutcome::Decoded(DecodedInst::BranchReg { rn, link: true }),
+            _ => DecodeOutcome::Undefined,
+        };
+    }
+    // PAuth register branches (op3 in 0b00001x); ERET/ERETAA/ERETAB (opc=0b0100) and DRPS
+    // (opc=0b0101) remain Undefined at EL0.
+    if (op3 & 0x3E) == 0b00_0010 {
+        let valid_pauth = match opc {
+            0b0000 | 0b0001 => op4 == 0x1F,
+            0b0010 => rn == 0x1F && op4 == 0x1F,
+            0b1000 | 0b1001 => true,
+            _ => false,
+        };
+        if valid_pauth {
+            return DecodeOutcome::Unsupported;
+        }
+    }
+    DecodeOutcome::Undefined
+}
+
+const fn decode_system(op: u32) -> DecodeOutcome {
+    // Phase 1 (Switch 1 / Cortex-A57): entire Hint space executes as NOP.
+    if (op & 0xFFFF_F01F) == 0xD503_201F {
+        return DecodeOutcome::Decoded(DecodedInst::Nop);
+    }
+    // CLREX
+    if (op & 0xFFFF_F0FF) == 0xD503_305F {
+        return DecodeOutcome::Decoded(DecodedInst::Clrex);
+    }
+    // DSB / DMB (sequential interpreter no-op)
+    if (op & 0xFFFF_F0FF) == 0xD503_309F || (op & 0xFFFF_F0FF) == 0xD503_30BF {
+        return DecodeOutcome::Decoded(DecodedInst::Nop);
+    }
+    // ISB
+    if (op & 0xFFFF_F0FF) == 0xD503_30DF {
+        return DecodeOutcome::Decoded(DecodedInst::Isb);
+    }
+    // EL0 SYS cache ops: (op1=3, CRn=7), exact (CRm, op2) list.
+    if (op & 0xFFF8_0000) == 0xD508_0000 {
+        let op1 = (op >> 16) & 0x7;
+        let crn = (op >> 12) & 0xF;
+        let crm = (op >> 8) & 0xF;
+        let op2 = (op >> 5) & 0x7;
+        if op1 == 3 && crn == 7 && op2 == 1 && matches!(crm, 4 | 5 | 10 | 11 | 12 | 14) {
+            return DecodeOutcome::Unsupported;
+        }
+        return DecodeOutcome::Undefined;
+    }
+    // MRS / MSR (register)
+    if (op & 0xFFD0_0000) == 0xD510_0000 {
+        return decode_sysreg(op);
+    }
+    DecodeOutcome::Undefined
+}
+
+const fn decode_sysreg(op: u32) -> DecodeOutcome {
+    let is_read = ((op >> 21) & 1) != 0;
+    let is_op0_3 = (op & 0x0008_0000) != 0;
+    let op1 = (op >> 16) & 0x7;
+    let crn = (op >> 12) & 0xF;
+    let crm = (op >> 8) & 0xF;
+    let op2 = (op >> 5) & 0x7;
+    let rt = low_u8(op & 0x1F);
+
+    if !is_op0_3 || op1 != 3 {
+        return DecodeOutcome::Undefined;
+    }
+    match (crn, crm, op2, is_read) {
+        (13, 0, 2, true) => DecodeOutcome::Decoded(DecodedInst::Mrs {
+            rt,
+            reg: SysReg::TpidrEl0,
+        }),
+        (13, 0, 2, false) => DecodeOutcome::Decoded(DecodedInst::Msr {
+            rt,
+            reg: WritableSysReg::TpidrEl0,
+        }),
+        (13, 0, 3, true) => DecodeOutcome::Decoded(DecodedInst::Mrs {
+            rt,
+            reg: SysReg::TpidrroEl0,
+        }),
+        (14, 0, 1, true) => DecodeOutcome::Decoded(DecodedInst::Mrs {
+            rt,
+            reg: SysReg::CntpctEl0,
+        }),
+        (14, 0, 0, true) => DecodeOutcome::Decoded(DecodedInst::Mrs {
+            rt,
+            reg: SysReg::CntfrqEl0,
+        }),
+        (0, 0, 7, true) => DecodeOutcome::Decoded(DecodedInst::Mrs {
+            rt,
+            reg: SysReg::DczidEl0,
+        }),
+        (4, 2, 0, true) => DecodeOutcome::Decoded(DecodedInst::Mrs {
+            rt,
+            reg: SysReg::Nzcv,
+        }),
+        (4, 2, 0, false) => DecodeOutcome::Decoded(DecodedInst::Msr {
+            rt,
+            reg: WritableSysReg::Nzcv,
+        }),
+        // Valid EL0 registers deferred to 1.1.1d / later batches.
+        (4, 4, 0 | 1, _) | (0, 0, 1, true) | (14, 0, 2, true) => DecodeOutcome::Unsupported,
+        _ => DecodeOutcome::Undefined,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn encode_sys(op1: u32, crn: u32, crm: u32, op2: u32, rt: u32) -> u32 {
+        0xD508_0000 | (op1 << 16) | (crn << 12) | (crm << 8) | (op2 << 5) | rt
+    }
+
+    const fn encode_sysreg(
+        is_read: bool,
+        op0: u32,
+        op1: u32,
+        crn: u32,
+        crm: u32,
+        op2: u32,
+        rt: u32,
+    ) -> u32 {
+        let l_bit = if is_read { 1 << 21 } else { 0 };
+        let o0_bit = (op0 & 1) << 19;
+        0xD510_0000 | l_bit | o0_bit | (op1 << 16) | (crn << 12) | (crm << 8) | (op2 << 5) | rt
+    }
+
+    #[test]
+    fn sign_extend_handles_branch_widths() {
+        // 26-bit (B / BL)
+        assert_eq!(sign_extend(0, 26), 0);
+        assert_eq!(sign_extend(1, 26), 1);
+        assert_eq!(sign_extend(0x01FF_FFFF, 26), 33_554_431);
+        assert_eq!(sign_extend(0x0200_0000, 26), -33_554_432);
+        assert_eq!(sign_extend(0x03FF_FFFF, 26), -1);
+
+        // 19-bit (B.cond / CBZ / CBNZ)
+        assert_eq!(sign_extend(0x3_FFFF, 19), 262_143);
+        assert_eq!(sign_extend(0x4_0000, 19), -262_144);
+        assert_eq!(sign_extend(0x7_FFFF, 19), -1);
+
+        // 14-bit (TBZ / TBNZ)
+        assert_eq!(sign_extend(0x1FFF, 14), 8_191);
+        assert_eq!(sign_extend(0x2000, 14), -8_192);
+        assert_eq!(sign_extend(0x3FFF, 14), -1);
+    }
+
+    #[test]
+    fn top_level_op0_separates_undefined_from_unsupported() {
+        // Reserved / Unallocated / SVE (op0 in 0x0..=0x3) -> Undefined
+        assert_eq!(decode_a64(0x0000_0000), DecodeOutcome::Undefined); // UDF #0
+        assert_eq!(decode_a64(0x0200_0000), DecodeOutcome::Undefined); // op0 = 1
+        assert_eq!(decode_a64(0x0400_0000), DecodeOutcome::Undefined); // op0 = 2 (SVE)
+        assert_eq!(decode_a64(0x0600_0000), DecodeOutcome::Undefined); // op0 = 3
+
+        // Data Processing - Immediate (op0 = 0x8 | 0x9)
+        assert_eq!(decode_a64(0x1180_0000), DecodeOutcome::Undefined); // op0=8, op0_dp=0b011 (32b MTE)
+        assert_eq!(decode_a64(0x9180_0000), DecodeOutcome::Undefined); // op0=8, op0_dp=0b011 (64b MTE)
+        assert_eq!(decode_a64(0x1380_0000), DecodeOutcome::Unsupported); // op0=9, op0_dp=0b111 (EXTR)
+        assert_eq!(decode_a64(0x9100_0400), DecodeOutcome::Unsupported); // ADD X0, X0, #1
+        assert_eq!(decode_a64(0x9200_0000), DecodeOutcome::Unsupported); // AND imm
+
+        // Loads/Stores, DP-Reg, Scalar FP & SIMD -> Unsupported
+        assert_eq!(decode_a64(0xF940_0020), DecodeOutcome::Unsupported); // LDR X0, [X1]
+        assert_eq!(decode_a64(0x8B02_0020), DecodeOutcome::Unsupported); // ADD X0, X1, X2
+        assert_eq!(decode_a64(0x1E62_2820), DecodeOutcome::Unsupported); // FADD D0, D1, D2
+    }
+
+    #[test]
+    fn branch_exception_and_pauth_classification() {
+        // B.cond invalid bit 4 or bit 24 -> Undefined
+        assert_eq!(decode_a64(0x5400_0010), DecodeOutcome::Undefined);
+        assert_eq!(decode_a64(0x5500_0000), DecodeOutcome::Undefined);
+
+        // Exception generation
+        assert_eq!(
+            decode_a64(0xD400_0421),
+            DecodeOutcome::Decoded(DecodedInst::Svc { imm: 0x0021 })
+        );
+        assert_eq!(
+            decode_a64(0xD420_0840),
+            DecodeOutcome::Decoded(DecodedInst::Brk { imm: 0x0042 })
+        );
+        assert_eq!(decode_a64(0xD440_0000), DecodeOutcome::Unsupported); // HLT #0
+        assert_eq!(decode_a64(0xD400_0002), DecodeOutcome::Undefined); // HVC #0
+        assert_eq!(decode_a64(0xD400_0003), DecodeOutcome::Undefined); // SMC #0
+        assert_eq!(decode_a64(0xD420_0001), DecodeOutcome::Undefined); // BRK bad ll
+
+        // Standard BR / BLR / RET
+        assert_eq!(
+            decode_a64(0xD61F_0040),
+            DecodeOutcome::Decoded(DecodedInst::BranchReg { rn: 2, link: false })
+        );
+        assert_eq!(
+            decode_a64(0xD63F_03C0),
+            DecodeOutcome::Decoded(DecodedInst::BranchReg { rn: 30, link: true })
+        );
+        assert_eq!(
+            decode_a64(0xD65F_03C0),
+            DecodeOutcome::Decoded(DecodedInst::BranchReg {
+                rn: 30,
+                link: false
+            })
+        );
+
+        // Valid EL0 PAuth branches -> Unsupported
+        assert_eq!(decode_a64(0xD61F_083F), DecodeOutcome::Unsupported); // BRAAZ X1
+        assert_eq!(decode_a64(0xD61F_0C3F), DecodeOutcome::Unsupported); // BRABZ X1
+        assert_eq!(decode_a64(0xD63F_083F), DecodeOutcome::Unsupported); // BLRAAZ X1
+        assert_eq!(decode_a64(0xD63F_0C3F), DecodeOutcome::Unsupported); // BLRABZ X1
+        assert_eq!(decode_a64(0xD65F_0BFF), DecodeOutcome::Unsupported); // RETAA
+        assert_eq!(decode_a64(0xD65F_0FFF), DecodeOutcome::Unsupported); // RETAB
+        assert_eq!(decode_a64(0xD71F_0822), DecodeOutcome::Unsupported); // BRAA X1, X2
+        assert_eq!(decode_a64(0xD71F_0C22), DecodeOutcome::Unsupported); // BRAB X1, X2
+        assert_eq!(decode_a64(0xD73F_0822), DecodeOutcome::Unsupported); // BLRAA X1, X2
+        assert_eq!(decode_a64(0xD73F_0C22), DecodeOutcome::Unsupported); // BLRAB X1, X2
+
+        // EL1+ ERET/ERETAA/ERETAB/DRPS and malformed PAuth/register branches -> Undefined
+        assert_eq!(decode_a64(0xD69F_03E0), DecodeOutcome::Undefined); // ERET
+        assert_eq!(decode_a64(0xD69F_0BFF), DecodeOutcome::Undefined); // ERETAA
+        assert_eq!(decode_a64(0xD69F_0FFF), DecodeOutcome::Undefined); // ERETAB
+        assert_eq!(decode_a64(0xD6BF_03E0), DecodeOutcome::Undefined); // DRPS
+        assert_eq!(decode_a64(0xD61F_0820), DecodeOutcome::Undefined); // BRAAZ op4 != 0x1F
+        assert_eq!(decode_a64(0xD65F_081F), DecodeOutcome::Undefined); // RETAA Rn != 0x1F
+        assert_eq!(decode_a64(0xD65F_0BE0), DecodeOutcome::Undefined); // RETAA op4 != 0x1F
+        assert_eq!(decode_a64(0xD61E_0000), DecodeOutcome::Undefined); // op2 != 0x1F
+        assert_eq!(decode_a64(0xD61F_0400), DecodeOutcome::Undefined); // op3 = 1
+        assert_eq!(decode_a64(0xD61F_0001), DecodeOutcome::Undefined); // op4 = 1
+    }
+
+    #[test]
+    fn system_hints_barriers_sys_cache_ops_and_sysregs() {
+        // Switch 1 A57 Hint space -> Nop
+        for hint in [
+            0xD503_201F, // NOP
+            0xD503_203F, // YIELD
+            0xD503_205F, // WFE
+            0xD503_229F, // CSDB
+            0xD503_233F, // PACIASP (NOP space)
+            0xD503_23BF, // AUTIASP (NOP space)
+            0xD503_20FF, // XPACLRI (NOP space)
+        ] {
+            assert_eq!(decode_a64(hint), DecodeOutcome::Decoded(DecodedInst::Nop));
+        }
+        assert_eq!(
+            decode_a64(0xD503_3F5F),
+            DecodeOutcome::Decoded(DecodedInst::Clrex)
+        );
+        assert_eq!(
+            decode_a64(0xD503_3F9F),
+            DecodeOutcome::Decoded(DecodedInst::Nop)
+        ); // DSB SY
+        assert_eq!(
+            decode_a64(0xD503_3FBF),
+            DecodeOutcome::Decoded(DecodedInst::Nop)
+        ); // DMB SY
+        assert_eq!(
+            decode_a64(0xD503_3FDF),
+            DecodeOutcome::Decoded(DecodedInst::Isb)
+        );
+
+        // Exact EL0 SYS cache ops -> Unsupported
+        for crm in [4u32, 5, 10, 11, 12, 14] {
+            assert_eq!(
+                decode_a64(encode_sys(3, 7, crm, 1, 0)),
+                DecodeOutcome::Unsupported
+            );
+        }
+        // Out-of-list SYS ops -> Undefined
+        assert_eq!(
+            decode_a64(encode_sys(0, 7, 4, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(encode_sys(3, 8, 4, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(encode_sys(3, 7, 4, 0, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(encode_sys(3, 7, 6, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(decode_a64(0xD528_0000), DecodeOutcome::Undefined); // SYSL
+
+        // Deferred EL0 sysregs -> Unsupported; RO writes & EL1+ -> Undefined
+        assert_eq!(
+            decode_a64(encode_sysreg(true, 3, 3, 4, 4, 0, 0)),
+            DecodeOutcome::Unsupported // MRS FPCR
+        );
+        assert_eq!(
+            decode_a64(encode_sysreg(false, 3, 3, 4, 4, 0, 0)),
+            DecodeOutcome::Unsupported // MSR FPCR
+        );
+        assert_eq!(
+            decode_a64(encode_sysreg(true, 3, 3, 4, 4, 1, 0)),
+            DecodeOutcome::Unsupported // MRS FPSR
+        );
+        assert_eq!(
+            decode_a64(encode_sysreg(false, 3, 3, 4, 4, 1, 0)),
+            DecodeOutcome::Unsupported // MSR FPSR
+        );
+        assert_eq!(
+            decode_a64(encode_sysreg(true, 3, 3, 0, 0, 1, 0)),
+            DecodeOutcome::Unsupported // MRS CTR_EL0
+        );
+        assert_eq!(
+            decode_a64(encode_sysreg(true, 3, 3, 14, 0, 2, 0)),
+            DecodeOutcome::Unsupported // MRS CNTVCT_EL0
+        );
+        // RO writes -> Undefined
+        for (crn, crm, op2) in [
+            (13, 0, 3), // TPIDRRO_EL0
+            (14, 0, 1), // CNTPCT_EL0
+            (14, 0, 0), // CNTFRQ_EL0
+            (0, 0, 7),  // DCZID_EL0
+            (0, 0, 1),  // CTR_EL0
+            (14, 0, 2), // CNTVCT_EL0
+        ] {
+            assert_eq!(
+                decode_a64(encode_sysreg(false, 3, 3, crn, crm, op2, 0)),
+                DecodeOutcome::Undefined
+            );
+        }
+        // EL1+ (op1 != 3 or op0 != 3) and unknown -> Undefined
+        assert_eq!(
+            decode_a64(encode_sysreg(true, 3, 0, 1, 0, 0, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(encode_sysreg(true, 2, 3, 13, 0, 2, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(encode_sysreg(true, 3, 3, 15, 0, 0, 0)),
+            DecodeOutcome::Undefined
+        );
+    }
+}

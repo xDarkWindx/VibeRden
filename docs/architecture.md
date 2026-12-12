@@ -205,6 +205,21 @@ de políticas `Quiescent` exigem prova explícita (`QuiescentPoint::IdleOrPaused
 `QuiescentPoint::FrameBoundary` ativo, invalidado em transições de superfície), sem acesso irrestrito
 `&mut PolicySet` fora de `Session::downgrade_policy_to_exact`.
 
+### 3.1 Preparação para save states
+
+Cada dono mantém explícito o que altera o próximo passo do guest. Conservar identidades,
+referências compartilhadas e números visíveis ao guest (handles, fds, domínios IPC).
+Na retomada, remapear referências internas. Threads, ponteiros, handles Vulkan, proteções,
+código JIT e caches do host são reconstruídos. Nenhuma serialização por quadro.
+
+- Antes de bloquear em SVC ou IPC, registrar na thread emulada a continuação, condição
+  e prazo virtual. A espera do host deve ceder à pausa sem completar a operação do guest.
+  Eventos pendentes têm dono, ação, dados e ordem recuperáveis mesmo sem a pilha original.
+- O relógio virtual da sessão governa prazos, contadores e dispositivos. Mediar tempo
+  externo e entropia nos serviços. Em teste determinístico, controlar essas entradas.
+- Arquivos abertos têm montagem, identidade, modo e posição quando aplicável. Distinguir
+  escritas pendentes e confirmadas. O estado do sistema de arquivos faz parte do corte (§9.2).
+
 ---
 
 ## 4. Verdade, Fatos Separados e Generational Handles
@@ -350,6 +365,8 @@ núcleo" ao mesmo tempo corrompe estado do jogo sem nenhum erro do emulador.
   `wait_present_slot(PresentSlotId)`). Proibido `drain_all` durante o quadro.
 - **Dreno global (`drain_all`):** permitido **somente** em `Shutdown`, `Reset`, recuperação de
   `VK_ERROR_DEVICE_LOST` e fronteira de início de captura de trace (`TraceSnapshot`).
+- A captura de sessão (§9.2) usa esperas nomeadas. Não aguarda canais suspensos
+  em dependências futuras nem amplia as permissões de dreno global.
 - **Como o modelo evolui depois de traces reais (sem quebrar donos):**
   - Se traces reais provarem teto de CPU na GPU Reference Thread, o estágio `Puller/Motores` pode
     ser destacado para uma thread `GpuFront` enviando pacotes `GpuOp` por valor via anel SPSC para
@@ -1317,6 +1334,72 @@ transições junto das cenas estáticas. Declarar regiões, tolerâncias e motiv
 No primeiro desvio, localizar o primeiro pass divergente e seguir as entradas até o escritor
 responsável (§10). Capturas intrusivas rodam em execução diagnóstica separada.
 
+### 9.2 Retomada de sessão (desenho do primeiro protótipo offline)
+
+Um save state permite continuar com entradas novas. Reaproveitar a captura coerente de
+§9 sem alterar `.vrtrace` v1. Começar com homebrew, `exact` e armazenamento isolado.
+
+1. **Corte em `Running`.** Fechar admissões, estacionar CPU em fronteira de instrução ou
+   SVC e obter confirmação dos produtores, incluindo HLE, timers e entrada. Manter ativos
+   os consumidores necessários para liberar leituras presas na GPU e slots de present.
+   Fixar tempo virtual e eventos. Drenar `CpuWriteLog`. Esperar a `GpuFenceSeq` do último
+   submit de cada fila envolvida e as de cada lote de readback (§5.3). Guardar posição,
+   comandos restantes e condição de cada canal suspenso à espera de um sinal futuro (§8.5).
+   Sem progresso seguro, abortar com motivo. Manter o corte até o fim da gravação ou
+   aborto e então repor a pausa anterior sem inventar sinais.
+2. **Memória.** Materializar por faixa os produtores de buffers e imagens (§7.3), sem
+   antecipar publicações ao guest. Preservar aliases, atributos e limites das regiões CPU,
+   GMMU e SMMU. Após o pouso completo, a RAM é `GuestAuthoritative`. Ao continuar jogando,
+   manter como `Cache` a cópia residente coerente do antigo `Producer` enquanto couber
+   (§7.4.2). Revalidar por faixa, inclusive após sobrescrita por outro dono. Recusar o
+   corte se faltar devolução fiel ou se houver estado opaco indispensável de vídeo.
+   Percorrer as extensões físicas alocadas, mesmo sem mapa atual. Omitir dados zerados
+   somente com prova, preservando os metadados. Nunca varrer a reserva virtual para testar zeros.
+3. **Continuação.** Preservar contexto arquitetural por núcleo (§6.1, incluindo TLS, FP
+   e PAuth quando aplicável), scheduler, esperas, IPC, serviços, áudio, HID, registradores,
+   macros, syncpoints, queries e posse dos slots de vídeo. Cada efeito ocorre uma única
+   vez. Preservar ordem e dependências lógicas, sem herdar fences físicas da sessão antiga.
+   Para o primeiro teste determinístico, escolher corte sem reserva exclusiva LL/SC ativa.
+4. **Persistência limitada.** Usar o mesmo fluxo de blocos para disco via `HostFs` e
+   checkpoints opcionais em RAM, com a mesma validação e restauração. Limitar o total
+   de metadados, filas, staging e buffers do codec. Gravar em estágio isolado e publicar
+   por commit explícito após verificar integridade e conclusão. Se o provedor não garantir
+   substituição atômica (p. ex. SAF no Android), alternar gerações e recuperar a última
+   íntegra confirmada ou recusar o destino. Preservar o estado anterior mesmo se o processo
+   morrer antes do commit. Proteger a captura como dado privado. Recusar transações
+   pendentes sem suporte.
+   Vincular a captura à versão do armazenamento mutável isolado. Recusar divergência sem
+   reverter nem escrever sobre o save normal do jogador.
+5. **Carga.** Validar em blocos sobre fonte estável antes de encerrar a partida. Conferir
+   limites, integridade, vínculos, schema, build, título, conteúdo (incluindo atualizações,
+   DLC e mods), plataforma, layout, núcleos e armazenamento. Garantir que a versão validada
+   permaneça estável até a retomada, inclusive durante o shutdown. Liberar a sessão antiga
+   antes de reconstruir outra em `Idle` com novo `SessionId`. Restaurar por blocos diretamente
+   nas páginas de destino, com zeros implícitos sob demanda, sem zerar a reserva inteira.
+   Rejeitar callbacks antigos, iniciar `ExclusiveMonitor` limpo e reconstruir vínculos antes
+   de liberar produtores. Sinalizar `reset = true` no primeiro quadro para upscaling temporal
+   e FrameGen (§8.6.2–§8.6.3). Falha após encerramento deixa o sistema sem partida, com erro.
+
+**Compatibilidade.** Preservar o estado observável, inclusive `memory_layout`. Respeitar
+os requisitos e a fronteira de cada política (§10.1). Trocar `cpu_backend` exige novo
+processo e o oráculo de CPU exige ordem total (§6.2). Aplicar `present_filter` em ponto
+`Quiescent`. Registrar as políticas efetivas da captura e da retomada. Voltar em `exact`
+não corrige bytes já corrompidos antes da captura.
+
+**Prova mínima.** Comparar execução contínua, captura seguida de continuação e retomada
+a frio sob o mesmo escalonamento, tempo, entropia e entradas. Conferir RAM, pixels pré-WSI
+e um único despertar por timer. Incluir alvo pré-corte lido com `LOAD` e canal que só a CPU
+libera após a retomada. Repetir com entrada diferente e exigir o novo resultado previsto.
+Em multicore livre, conferir progresso, saúde e imagem, sem presumir ordem idêntica.
+Testar armazenamento alterado, arquivo truncado, disco cheio e interrupção durante o
+commit. Verificar que a geração anterior continua utilizável. Medir o pico ao salvar e
+restaurar dados esparsos e incompressíveis sob orçamento pequeno. Conferir que páginas
+sem alocação continuam assim e que salvar não força reupload de cópias ainda válidas.
+
+Captura é intrusiva (§10.2) e invalida o benchmark da sessão. Registrar na carga a origem,
+build e saúde da captura. Separar aquecimento de JIT e pipelines. Uma retomada
+diagnóstica em `verify` ou com trace não substitui a partida normal exigida em §13.
+
 ---
 
 ## 10. Tabela Única de Políticas, Perfis por Título e Observabilidade
@@ -1443,6 +1526,8 @@ Exposta como API Rust limpa, com ponte C opcional (para acoplar in-process ao la
 servidor local JSON-RPC opcional (para CLI, automação e depuração ao vivo):
 - **Sessão:** `load_title(source: TitleSource, profile)` (`TitleSource` = caminho, descritor de
   arquivo ou VFS do host — §15), `start()`, `pause()`, `resume()`, `stop()`, `reset()`.
+- **Retomada futura (§9.2).** Vincular pedidos à sessão de destino e estender `HostFs` para
+  leitura e gravação por blocos com publicação segura, inclusive por descritor (§15).
 - **Superfície de vídeo:** `attach_surface(NativeWindowHandle, Extent2D)`, `resize_surface(Extent2D)`,
   `detach_surface()` — o núcleo **não assume posse exclusiva da janela**, suportando reparenting
   e troca entre janela separada, layout principal e `gameSurface` (`Slot`) do sistema de temas do
@@ -1489,6 +1574,7 @@ contra traces reais. Antes do trace, fixe só o barato e difícil de retroajusta
 | Fixado AGORA (Fase 0 — corretude e costuras difíceis de retroajustar) | Deliberadamente ABERTO (só após traces reais + teto medido) |
 | --- | --- |
 | Workspace Rust (`#![forbid(unsafe_code)]` vs ilhas `unsafe`), `miri`/`loom`/TSan e toolchain fixada (§2) | Ligar anéis SPSC / threads separadas (`GpuFront`, `GpuBack`, `GpuRender`) |
+| Estado lógico explícito, esperas interrompíveis e identidade do guest (§3.1) | Implementação de save states (§9.2), formato, compressão opcional, versões, overlay de armazenamento, checkpoints em RAM, deltas e rewind. Sem vigilância permanente de escritas para esse fim antes de medir (§7.2) |
 | `Session` como dono único sem globais mutáveis + shutdown em fases (§3) | Tamanhos de tabelas/pacotes para L1D/L2, memos L1D, `UniformPool` e `const assert` numérico fino (§8.2.2) |
 | Os 10 fatos separados, unidades tipadas, chaves sem padding, `Handle<Domain>` com geração, decisão no pacote e dirty por consumidor (§2, §4) | Bitmap resumo de 2 níveis, `RangeSet` plano, `SmallVec`, bit-mixing 256 B, arenas lineares customizadas e `#[repr(align(64))]` seletivo (§8.2.2) |
 | Pipeline `Front → Back → Recorder` por valor: `GpuOp` com `reads`/`bound`/`actually_written`/`guest_memory_writes`, operando tardio no `RenderPacket`, invariância de fragmentação do `Front`, `Recorder` dono único do `VkCommandBuffer`, realimentação de cor e depth nos dois sentidos (§8.1) | Flush no meio do stream, readbacks em lote avançados, compactação de queries com 1 barreira/pacote e leitura de query sem `WAIT_BIT` (§8.2.2) |
@@ -1699,7 +1785,7 @@ reescrita. Android continua em Vulkan: é uma segunda **plataforma**, não um se
 | **Superfície e ciclo de vida**: o sistema destrói e recria a superfície quando o app sai de frente, gira a tela, pausa e mata o processo (de memória) | `viberden-control` (§11.1), `PresentTarget` (§8.4) | `NativeWindowHandle` é enum com lugar para janela Android (`Vibeden/src/video_core/vulkan_common/vulkan_surface.cpp:52`); a sessão sobrevive a `detach_surface` por tempo indefinido sob política declarada (pausar o guest ou descartar presents contados) — nunca uma espera de present sem superfície; `pause()` tem latência limitada a partir de qualquer estado | JNI e o app |
 | **Frontend Kotlin por JNI** | ponte C de `viberden-control` (já prevista para o Qt) | A ABI C é a única superfície de frontend; nada depende do servidor de depuração; a origem de sobrescrita de política é abstrata (env/CLI no desktop, configuração entregue pelo controle no Android) | O app |
 | **Arquivos por descritor**, não por caminho (armazenamento com escopo — de memória) | `load_title`, loaders de `viberden-hos`, saves, caches, logs | `TitleSource` = caminho, descritor ou VFS; o núcleo nunca abre caminho por conta própria: todo I/O de host passa por um `HostFs` entregue na criação da `Session` (caminho frio, `dyn` permitido); diretórios de cache, save e log são parâmetros | Implementação sobre o provedor de documentos do sistema |
-| **RAM e energia**: aparelho de 8–16 GB contra guest de 12 GB; núcleos desiguais e limite térmico | `GuestMemory`; ponto único de criação de threads (§5.3) | RAM do guest reservada e confirmada ao toque; posicionamento de thread por tabela de plataforma no ponto único | Medir |
+| **RAM e energia**: aparelho de 8–16 GB contra guest de 12 GB; núcleos desiguais e limite térmico | `GuestMemory`; ponto único de criação de threads (§5.3) | Preservar o layout do guest com reserva virtual e alocação ao toque. Em memória unificada, RAM do guest, JIT, recursos GPU, caches e buffers de streaming dividem o orçamento físico disponível. Contar alocações compartilhadas uma vez e respeitar também os limites por heap (§7.4.2). Posicionar threads por tabela de plataforma no ponto único | Em Android com 8 GB compartilhados, medir em aparelho real a pressão do sistema e os picos ao abrir, trocar de área, salvar e retomar (§9.2). Registrar por cena o que cabe com imagem correta. A pausa não garante tempo para concluir um save state em `onStop` |
 | **Toolchain** | comando único de verde (§13) | `cargo check --target aarch64-linux-android` sobre os crates puros desde o primeiro dia (medido: passa na nuvem sem NDK para Rust puro e falha com dependência C — §2); o alvo consta do `rust-toolchain.toml` | NDK para a ponte C++ |
 | **Trace portátil** | `.vrtrace` (§9) | O formato não carrega ponteiro nem tamanho de página do host e é little-endian fixo: um trace gravado no Windows reexecuta no aparelho — a primeira ferramenta do porte, valida o driver móvel sem CPU nem kernel | — |
 

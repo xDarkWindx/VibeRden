@@ -1,0 +1,699 @@
+//! Lock-free-readable published page table ([`PublishedPageTable`]) and atomic mapping batches
+//! ([`MappingChangeBatch`]).
+//!
+//! Decouples guest memory translation (`GuestAddressTranslator` leaf read-lock) from `KernelLock`:
+//! every live mutation of `KPageTable` produces a [`MappingChangeBatch`] that is applied to
+//! [`PublishedPageTable`] under the strict lock order (`KernelLock -> SessionCoherenceGate ->
+//! PublishedPageTable write-lock -> FastmemArena`). `PendingZero` reservations are never published.
+
+use std::error::Error;
+use std::fmt;
+
+use viberden_types::{ByteLen, GuestPAddr, GuestVAddr, MappingEpoch};
+
+use crate::memory_types::MemoryPermission;
+use crate::result::ResultCode;
+
+/// Structured error returned by page-table translation and management operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PageTableError {
+    /// Virtual range `[addr, addr + len)` overflows 64-bit address arithmetic.
+    AddressOverflow {
+        /// Starting virtual address.
+        addr: GuestVAddr,
+        /// Requested byte length.
+        len: ByteLen,
+    },
+    /// Virtual address is unmapped (or still `PendingZero` and not yet visible to the guest).
+    Unmapped {
+        /// First unmapped virtual address encountered.
+        addr: GuestVAddr,
+    },
+}
+
+impl PageTableError {
+    /// Translates this error into the exact Horizon kernel [`ResultCode`].
+    #[must_use]
+    pub const fn to_result_code(self) -> ResultCode {
+        match self {
+            Self::AddressOverflow { .. } => ResultCode::KERNEL_INVALID_ADDRESS,
+            Self::Unmapped { .. } => ResultCode::KERNEL_INVALID_CURRENT_MEMORY,
+        }
+    }
+}
+
+impl fmt::Display for PageTableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::AddressOverflow { addr, len } => {
+                write!(f, "virtual range ({addr}, {len}) overflows 64-bit space")
+            }
+            Self::Unmapped { addr } => {
+                write!(f, "virtual address {addr} is unmapped")
+            }
+        }
+    }
+}
+
+impl Error for PageTableError {}
+
+/// Single virtual-address mapping transition emitted by `KPageTable` for publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VaMappingUpdate {
+    /// Maps or replaces `[va_start, va_start + len)` to `[paddr, paddr + len)` with `perms`.
+    Map {
+        /// Starting guest virtual address.
+        va_start: GuestVAddr,
+        /// Mapping length in bytes.
+        len: ByteLen,
+        /// Starting guest physical address.
+        paddr: GuestPAddr,
+        /// Effective guest memory permissions.
+        perms: MemoryPermission,
+    },
+    /// Unmaps `[va_start, va_start + len)`, splitting any partially overlapping runs.
+    Unmap {
+        /// Starting guest virtual address.
+        va_start: GuestVAddr,
+        /// Unmap length in bytes.
+        len: ByteLen,
+    },
+}
+
+/// Atomic batch of live virtual mapping updates and affected physical ranges at `new_epoch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappingChangeBatch {
+    /// Monotonic session [`MappingEpoch`] stamped after the mutation committed.
+    pub new_epoch: MappingEpoch,
+    /// Ordered virtual-address mapping updates to apply to [`PublishedPageTable`].
+    pub va_updates: Vec<VaMappingUpdate>,
+    /// Physical ranges whose mappings changed (for coherence invalidation / fastmem updates).
+    pub physical_stamps: Vec<(GuestPAddr, ByteLen)>,
+}
+
+/// Disjoint, coalesced virtual-to-physical run stored inside [`PublishedPageTable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PublishedVaRun {
+    /// Starting guest virtual address.
+    pub va_start: GuestVAddr,
+    /// Run length in bytes (always non-zero).
+    pub len: ByteLen,
+    /// Starting guest physical address.
+    pub paddr: GuestPAddr,
+    /// Effective guest memory permissions.
+    pub perms: MemoryPermission,
+}
+
+/// Contiguous translated physical segment returned by `PublishedPageTable::translate_range`
+/// and `KPageTable::translate_va`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VaTranslation {
+    /// Starting guest physical address for this segment.
+    pub paddr: GuestPAddr,
+    /// Contiguous physical byte length.
+    pub len: ByteLen,
+    /// Effective guest memory permissions.
+    pub permission: MemoryPermission,
+    /// Session [`MappingEpoch`] at which this translation was observed.
+    pub epoch: MappingEpoch,
+}
+
+/// Sorted, disjoint, coalesced snapshot of live guest virtual mappings.
+///
+/// Designed to sit behind a leaf `RwLock<PublishedPageTable>` so memory translators read without
+/// acquiring `KernelLock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedPageTable {
+    runs: Vec<PublishedVaRun>,
+    epoch: MappingEpoch,
+}
+
+impl PublishedPageTable {
+    /// Creates an empty published table stamped with `initial_epoch`.
+    #[must_use]
+    pub const fn new(initial_epoch: MappingEpoch) -> Self {
+        Self {
+            runs: Vec::new(),
+            epoch: initial_epoch,
+        }
+    }
+
+    /// Returns the currently published [`MappingEpoch`].
+    #[must_use]
+    pub const fn current_epoch(&self) -> MappingEpoch {
+        self.epoch
+    }
+
+    /// Returns the sorted slice of currently published virtual runs.
+    #[must_use]
+    pub fn runs(&self) -> &[PublishedVaRun] {
+        &self.runs
+    }
+
+    /// Returns the number of coalesced virtual runs currently published.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.runs.len()
+    }
+
+    /// Returns `true` when no virtual runs are published.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    /// Atomically applies all updates in `batch`, splitting/replacing overlapping runs, coalescing
+    /// adjacent runs with contiguous `paddr` and equal `perms`, and advancing `current_epoch`.
+    pub fn apply_batch(&mut self, batch: &MappingChangeBatch) {
+        for &update in &batch.va_updates {
+            match update {
+                VaMappingUpdate::Map {
+                    va_start,
+                    len,
+                    paddr,
+                    perms,
+                } => self.apply_map(va_start, len, paddr, perms),
+                VaMappingUpdate::Unmap { va_start, len } => self.apply_unmap(va_start, len),
+            }
+        }
+        self.epoch = batch.new_epoch;
+    }
+
+    /// Translates `[addr, addr + len)` via binary search without acquiring `KernelLock`.
+    ///
+    /// Clears `out` before populating contiguous [`VaTranslation`] segments (reusing `out`'s
+    /// capacity across calls) and returns the [`MappingEpoch`] at which the translation was read.
+    /// Fails closed on `AddressOverflow` or any `Unmapped` gap, leaving `out` empty on error.
+    pub fn translate_range(
+        &self,
+        addr: GuestVAddr,
+        len: ByteLen,
+        out: &mut Vec<VaTranslation>,
+    ) -> Result<MappingEpoch, PageTableError> {
+        out.clear();
+        let Some(end) = addr.get().checked_add(len.get()) else {
+            return Err(PageTableError::AddressOverflow { addr, len });
+        };
+        if len.is_zero() {
+            return Ok(self.epoch);
+        }
+
+        let mut idx = self
+            .runs
+            .partition_point(|r| r.va_start.get().saturating_add(r.len.get()) <= addr.get());
+        let mut cursor = addr.get();
+
+        while cursor < end {
+            let Some(run) = self.runs.get(idx) else {
+                out.clear();
+                return Err(PageTableError::Unmapped {
+                    addr: GuestVAddr::new(cursor),
+                });
+            };
+            if run.va_start.get() > cursor {
+                out.clear();
+                return Err(PageTableError::Unmapped {
+                    addr: GuestVAddr::new(cursor),
+                });
+            }
+
+            let run_end = run.va_start.get().saturating_add(run.len.get());
+            let offset = cursor.saturating_sub(run.va_start.get());
+            let seg_end = run_end.min(end);
+            let seg_len = seg_end.saturating_sub(cursor);
+            let Some(seg_paddr) = run.paddr.get().checked_add(offset) else {
+                out.clear();
+                return Err(PageTableError::AddressOverflow {
+                    addr: GuestVAddr::new(cursor),
+                    len: ByteLen::new(seg_len),
+                });
+            };
+
+            out.push(VaTranslation {
+                paddr: GuestPAddr::new(seg_paddr),
+                len: ByteLen::new(seg_len),
+                permission: run.perms,
+                epoch: self.epoch,
+            });
+            cursor = seg_end;
+            idx = idx.saturating_add(1);
+        }
+
+        Ok(self.epoch)
+    }
+
+    fn apply_unmap(&mut self, va_start: GuestVAddr, len: ByteLen) {
+        if len.is_zero() {
+            return;
+        }
+        let start = va_start.get();
+        let Some(end) = start.checked_add(len.get()) else {
+            return;
+        };
+
+        let first = self
+            .runs
+            .partition_point(|r| r.va_start.get().saturating_add(r.len.get()) <= start);
+        let last = self.runs.partition_point(|r| r.va_start.get() < end);
+        if first >= last {
+            return;
+        }
+
+        let mut replacement = Vec::with_capacity(2);
+        if let Some(&first_run) = self.runs.get(first)
+            && first_run.va_start.get() < start
+        {
+            replacement.push(PublishedVaRun {
+                va_start: first_run.va_start,
+                len: ByteLen::new(start.saturating_sub(first_run.va_start.get())),
+                paddr: first_run.paddr,
+                perms: first_run.perms,
+            });
+        }
+
+        if let Some(&last_run) = self.runs.get(last.saturating_sub(1)) {
+            let last_end = last_run.va_start.get().saturating_add(last_run.len.get());
+            if last_end > end {
+                let right_offset = end.saturating_sub(last_run.va_start.get());
+                replacement.push(PublishedVaRun {
+                    va_start: GuestVAddr::new(end),
+                    len: ByteLen::new(last_end.saturating_sub(end)),
+                    paddr: GuestPAddr::new(last_run.paddr.get().saturating_add(right_offset)),
+                    perms: last_run.perms,
+                });
+            }
+        }
+
+        self.runs.splice(first..last, replacement);
+    }
+
+    fn apply_map(
+        &mut self,
+        va_start: GuestVAddr,
+        len: ByteLen,
+        paddr: GuestPAddr,
+        perms: MemoryPermission,
+    ) {
+        if len.is_zero() {
+            return;
+        }
+        let start = va_start.get();
+        if start.checked_add(len.get()).is_none() || paddr.get().checked_add(len.get()).is_none() {
+            return;
+        }
+
+        self.apply_unmap(va_start, len);
+
+        let idx = self.runs.partition_point(|r| r.va_start.get() < start);
+        let mut replace_start = idx;
+        let mut replace_end = idx;
+        let mut merged = PublishedVaRun {
+            va_start,
+            len,
+            paddr,
+            perms,
+        };
+
+        if idx > 0
+            && let Some(&left) = self.runs.get(idx.saturating_sub(1))
+            && Self::can_coalesce(left, merged)
+        {
+            merged = PublishedVaRun {
+                va_start: left.va_start,
+                len: ByteLen::new(left.len.get().saturating_add(merged.len.get())),
+                paddr: left.paddr,
+                perms: merged.perms,
+            };
+            replace_start = idx.saturating_sub(1);
+        }
+
+        if let Some(&right) = self.runs.get(idx)
+            && Self::can_coalesce(merged, right)
+        {
+            merged = PublishedVaRun {
+                va_start: merged.va_start,
+                len: ByteLen::new(merged.len.get().saturating_add(right.len.get())),
+                paddr: merged.paddr,
+                perms: merged.perms,
+            };
+            replace_end = idx.saturating_add(1);
+        }
+
+        self.runs.splice(replace_start..replace_end, [merged]);
+    }
+
+    const fn can_coalesce(left: PublishedVaRun, right: PublishedVaRun) -> bool {
+        if left.perms.raw() != right.perms.raw() {
+            return false;
+        }
+        let Some(left_virt_end) = left.va_start.get().checked_add(left.len.get()) else {
+            return false;
+        };
+        let Some(left_phys_end) = left.paddr.get().checked_add(left.len.get()) else {
+            return false;
+        };
+        left_virt_end == right.va_start.get() && left_phys_end == right.paddr.get()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_types::{ByteLen, GuestPAddr, GuestVAddr, MappingEpoch};
+
+    use super::{
+        MappingChangeBatch, PageTableError, PublishedPageTable, PublishedVaRun, VaMappingUpdate,
+        VaTranslation,
+    };
+    use crate::memory_types::MemoryPermission;
+    use crate::result::ResultCode;
+
+    fn batch(epoch: u64, va_updates: Vec<VaMappingUpdate>) -> MappingChangeBatch {
+        MappingChangeBatch {
+            new_epoch: MappingEpoch::new(epoch),
+            va_updates,
+            physical_stamps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn apply_batch_coalesces_adjacent_contiguous_runs_and_keeps_distinct_separate() {
+        let mut table = PublishedPageTable::new(MappingEpoch::ZERO);
+        assert_eq!(table.current_epoch(), MappingEpoch::ZERO);
+        assert!(table.is_empty());
+        assert_eq!(table.len(), 0);
+
+        // Map [0x1000, 0x2000) -> PA 0x8000 RW and [0x3000, 0x4000) -> PA 0xA000 RW.
+        table.apply_batch(&batch(
+            1,
+            vec![
+                VaMappingUpdate::Map {
+                    va_start: GuestVAddr::new(0x1000),
+                    len: ByteLen::new(0x1000),
+                    paddr: GuestPAddr::new(0x8000),
+                    perms: MemoryPermission::READ_WRITE,
+                },
+                VaMappingUpdate::Map {
+                    va_start: GuestVAddr::new(0x3000),
+                    len: ByteLen::new(0x1000),
+                    paddr: GuestPAddr::new(0xA000),
+                    perms: MemoryPermission::READ_WRITE,
+                },
+            ],
+        ));
+        assert_eq!(table.current_epoch(), MappingEpoch::new(1));
+        assert_eq!(table.len(), 2);
+        assert!(!table.is_empty());
+
+        // Fill middle [0x2000, 0x3000) -> PA 0x9000 RW: coalesces with both neighbors into 1 run.
+        table.apply_batch(&batch(
+            2,
+            vec![VaMappingUpdate::Map {
+                va_start: GuestVAddr::new(0x2000),
+                len: ByteLen::new(0x1000),
+                paddr: GuestPAddr::new(0x9000),
+                perms: MemoryPermission::READ_WRITE,
+            }],
+        ));
+        assert_eq!(table.current_epoch(), MappingEpoch::new(2));
+        assert_eq!(
+            table.runs(),
+            &[PublishedVaRun {
+                va_start: GuestVAddr::new(0x1000),
+                len: ByteLen::new(0x3000),
+                paddr: GuestPAddr::new(0x8000),
+                perms: MemoryPermission::READ_WRITE,
+            }]
+        );
+
+        // Adjacent run with different permissions must NOT coalesce.
+        table.apply_batch(&batch(
+            3,
+            vec![VaMappingUpdate::Map {
+                va_start: GuestVAddr::new(0x4000),
+                len: ByteLen::new(0x1000),
+                paddr: GuestPAddr::new(0xB000),
+                perms: MemoryPermission::READ,
+            }],
+        ));
+        assert_eq!(table.len(), 2);
+
+        // Adjacent run with discontinuous paddr must NOT coalesce.
+        table.apply_batch(&batch(
+            4,
+            vec![VaMappingUpdate::Map {
+                va_start: GuestVAddr::new(0x5000),
+                len: ByteLen::new(0x1000),
+                paddr: GuestPAddr::new(0xF000),
+                perms: MemoryPermission::READ,
+            }],
+        ));
+        assert_eq!(table.len(), 3);
+    }
+
+    #[test]
+    fn apply_batch_unmap_splits_middle_and_trims_edges() {
+        let mut table = PublishedPageTable::new(MappingEpoch::ZERO);
+        table.apply_batch(&batch(
+            1,
+            vec![VaMappingUpdate::Map {
+                va_start: GuestVAddr::new(0x1_0000),
+                len: ByteLen::new(0x5000),
+                paddr: GuestPAddr::new(0x20_0000),
+                perms: MemoryPermission::READ_WRITE,
+            }],
+        ));
+
+        // Unmap middle [0x1_2000, 0x1_3000) -> splits into two runs.
+        table.apply_batch(&batch(
+            2,
+            vec![VaMappingUpdate::Unmap {
+                va_start: GuestVAddr::new(0x1_2000),
+                len: ByteLen::new(0x1000),
+            }],
+        ));
+        assert_eq!(
+            table.runs(),
+            &[
+                PublishedVaRun {
+                    va_start: GuestVAddr::new(0x1_0000),
+                    len: ByteLen::new(0x2000),
+                    paddr: GuestPAddr::new(0x20_0000),
+                    perms: MemoryPermission::READ_WRITE,
+                },
+                PublishedVaRun {
+                    va_start: GuestVAddr::new(0x1_3000),
+                    len: ByteLen::new(0x2000),
+                    paddr: GuestPAddr::new(0x20_3000),
+                    perms: MemoryPermission::READ_WRITE,
+                },
+            ]
+        );
+
+        // Unmap spanning across both runs [0x1_1000, 0x1_4000) -> trims right of first, left of second.
+        table.apply_batch(&batch(
+            3,
+            vec![VaMappingUpdate::Unmap {
+                va_start: GuestVAddr::new(0x1_1000),
+                len: ByteLen::new(0x3000),
+            }],
+        ));
+        assert_eq!(
+            table.runs(),
+            &[
+                PublishedVaRun {
+                    va_start: GuestVAddr::new(0x1_0000),
+                    len: ByteLen::new(0x1000),
+                    paddr: GuestPAddr::new(0x20_0000),
+                    perms: MemoryPermission::READ_WRITE,
+                },
+                PublishedVaRun {
+                    va_start: GuestVAddr::new(0x1_4000),
+                    len: ByteLen::new(0x1000),
+                    paddr: GuestPAddr::new(0x20_4000),
+                    perms: MemoryPermission::READ_WRITE,
+                },
+            ]
+        );
+
+        // Overwrite permissions on a sub-range splits and replaces cleanly.
+        table.apply_batch(&batch(
+            4,
+            vec![VaMappingUpdate::Map {
+                va_start: GuestVAddr::new(0x1_0000),
+                len: ByteLen::new(0x1000),
+                paddr: GuestPAddr::new(0x20_0000),
+                perms: MemoryPermission::NONE,
+            }],
+        ));
+        assert_eq!(table.runs()[0].perms, MemoryPermission::NONE);
+
+        // Zero-length map/unmap and non-overlapping unmap are no-ops on runs, still update epoch.
+        let before = table.runs().to_vec();
+        table.apply_batch(&batch(
+            5,
+            vec![
+                VaMappingUpdate::Map {
+                    va_start: GuestVAddr::new(0x1_0000),
+                    len: ByteLen::ZERO,
+                    paddr: GuestPAddr::new(0x30_0000),
+                    perms: MemoryPermission::READ,
+                },
+                VaMappingUpdate::Unmap {
+                    va_start: GuestVAddr::new(0x1_0000),
+                    len: ByteLen::ZERO,
+                },
+                VaMappingUpdate::Unmap {
+                    va_start: GuestVAddr::new(0x9_0000),
+                    len: ByteLen::new(0x1000),
+                },
+            ],
+        ));
+        assert_eq!(table.current_epoch(), MappingEpoch::new(5));
+        assert_eq!(table.runs(), before.as_slice());
+    }
+
+    #[test]
+    fn translate_range_handles_multi_run_and_subpage() {
+        let mut table = PublishedPageTable::new(MappingEpoch::new(10));
+        table.apply_batch(&batch(
+            11,
+            vec![
+                VaMappingUpdate::Map {
+                    va_start: GuestVAddr::new(0x1_0000),
+                    len: ByteLen::new(0x2000),
+                    paddr: GuestPAddr::new(0x40_0000),
+                    perms: MemoryPermission::READ_WRITE,
+                },
+                VaMappingUpdate::Map {
+                    va_start: GuestVAddr::new(0x1_2000),
+                    len: ByteLen::new(0x1000),
+                    paddr: GuestPAddr::new(0x90_0000),
+                    perms: MemoryPermission::READ,
+                },
+            ],
+        ));
+
+        let mut out = Vec::new();
+        // Sub-page translation spanning across both runs.
+        let ep = table
+            .translate_range(GuestVAddr::new(0x1_1800), ByteLen::new(0x1000), &mut out)
+            .unwrap();
+        assert_eq!(ep, MappingEpoch::new(11));
+        assert_eq!(
+            out,
+            vec![
+                VaTranslation {
+                    paddr: GuestPAddr::new(0x40_1800),
+                    len: ByteLen::new(0x800),
+                    permission: MemoryPermission::READ_WRITE,
+                    epoch: MappingEpoch::new(11),
+                },
+                VaTranslation {
+                    paddr: GuestPAddr::new(0x90_0000),
+                    len: ByteLen::new(0x800),
+                    permission: MemoryPermission::READ,
+                    epoch: MappingEpoch::new(11),
+                },
+            ]
+        );
+
+        // Zero-length translation clears `out` and succeeds with current epoch.
+        let ep_zero = table
+            .translate_range(GuestVAddr::new(0x1_0000), ByteLen::ZERO, &mut out)
+            .unwrap();
+        assert_eq!(ep_zero, MappingEpoch::new(11));
+        assert_eq!(out, Vec::new());
+    }
+
+    #[test]
+    fn translate_range_rejects_unmapped_gaps_and_overflow() {
+        let mut table = PublishedPageTable::new(MappingEpoch::new(10));
+        table.apply_batch(&batch(
+            11,
+            vec![
+                VaMappingUpdate::Map {
+                    va_start: GuestVAddr::new(0x1_0000),
+                    len: ByteLen::new(0x2000),
+                    paddr: GuestPAddr::new(0x40_0000),
+                    perms: MemoryPermission::READ_WRITE,
+                },
+                VaMappingUpdate::Map {
+                    va_start: GuestVAddr::new(0x1_2000),
+                    len: ByteLen::new(0x1000),
+                    paddr: GuestPAddr::new(0x90_0000),
+                    perms: MemoryPermission::READ,
+                },
+            ],
+        ));
+
+        let mut out = vec![VaTranslation {
+            paddr: GuestPAddr::new(0),
+            len: ByteLen::new(1),
+            permission: MemoryPermission::NONE,
+            epoch: MappingEpoch::ZERO,
+        }];
+
+        // Gap before first run -> Unmapped, `out` cleared.
+        let err_before = table
+            .translate_range(GuestVAddr::new(0x0_F000), ByteLen::new(0x2000), &mut out)
+            .unwrap_err();
+        assert_eq!(
+            err_before,
+            PageTableError::Unmapped {
+                addr: GuestVAddr::new(0x0_F000)
+            }
+        );
+        assert_eq!(
+            err_before.to_result_code(),
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+        assert!(err_before.to_string().contains("unmapped"));
+        assert_eq!(out, Vec::new());
+
+        // Range extending past end of last run -> Unmapped at first missing byte, `out` cleared.
+        let err_tail = table
+            .translate_range(GuestVAddr::new(0x1_2000), ByteLen::new(0x1001), &mut out)
+            .unwrap_err();
+        assert_eq!(
+            err_tail,
+            PageTableError::Unmapped {
+                addr: GuestVAddr::new(0x1_3000)
+            }
+        );
+        assert_eq!(out, Vec::new());
+
+        // Unmap middle creating a gap and confirm translation fails at the gap start.
+        table.apply_batch(&batch(
+            12,
+            vec![VaMappingUpdate::Unmap {
+                va_start: GuestVAddr::new(0x1_1000),
+                len: ByteLen::new(0x1000),
+            }],
+        ));
+        let err_gap = table
+            .translate_range(GuestVAddr::new(0x1_0800), ByteLen::new(0x2000), &mut out)
+            .unwrap_err();
+        assert_eq!(
+            err_gap,
+            PageTableError::Unmapped {
+                addr: GuestVAddr::new(0x1_1000)
+            }
+        );
+        assert_eq!(out, Vec::new());
+
+        // Overflow rejected fail-closed.
+        let err_ovf = table
+            .translate_range(GuestVAddr::new(u64::MAX - 7), ByteLen::new(16), &mut out)
+            .unwrap_err();
+        assert_eq!(
+            err_ovf,
+            PageTableError::AddressOverflow {
+                addr: GuestVAddr::new(u64::MAX - 7),
+                len: ByteLen::new(16),
+            }
+        );
+        assert_eq!(err_ovf.to_result_code(), ResultCode::KERNEL_INVALID_ADDRESS);
+        assert!(err_ovf.to_string().contains("overflows"));
+        assert_eq!(out, Vec::new());
+    }
+}

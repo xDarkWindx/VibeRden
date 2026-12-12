@@ -6,6 +6,7 @@
 
 pub mod handle_table;
 pub mod memory_types;
+pub mod published_table;
 pub mod result;
 
 pub use handle_table::{
@@ -16,5 +17,9 @@ pub use handle_table::{
 pub use memory_types::{
     AddressSpaceKind, MemoryAttribute, MemoryInfo, MemoryPermission, MemoryState, PageInfo,
     RegionBounds,
+};
+pub use published_table::{
+    MappingChangeBatch, PageTableError, PublishedPageTable, PublishedVaRun, VaMappingUpdate,
+    VaTranslation,
 };
 pub use result::{ErrorModule, ResultCode};

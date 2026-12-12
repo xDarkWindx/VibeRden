@@ -256,6 +256,10 @@ pub struct KHandleTable {
 
 impl KHandleTable {
     /// Creates an empty handle table with fixed capacity `table_size` (`1..=1024`).
+    ///
+    /// Note (`[D8]`): Horizon NPDM metadata uses `handle_table_size == 0` to mean "default to
+    /// [`MAX_HANDLE_TABLE_SIZE`] (`1024`)"; that normalization belongs to the NPDM loader
+    /// (`1.4.1b`), whereas [`KHandleTable::new`] intentionally fails closed on a raw zero size.
     pub fn new(table_size: u16) -> Result<Self, HandleTableError> {
         if table_size == 0 || table_size > MAX_HANDLE_TABLE_SIZE {
             return Err(HandleTableError::InvalidTableSize {
@@ -323,6 +327,8 @@ impl KHandleTable {
         };
 
         let slot_idx = usize::from(index);
+        // Intentional anti-ABA hardening (`[D8]`): avoid reissuing the slot's previous
+        // `linear_id` on close+reopen even across a 15-bit counter wrap.
         let avoid = self.slots.get(slot_idx).map_or(0, |s| s.last_linear_id);
         let linear_id = self.alloc_linear_id(avoid);
         let Some(handle) = GuestHandle::encode(index, linear_id) else {

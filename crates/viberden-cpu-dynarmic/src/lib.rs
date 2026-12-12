@@ -1764,28 +1764,55 @@ mod tests {
     }
 
     struct TestFastmemArena {
+        backing: Option<Box<[u8]>>,
         ptr: *mut c_void,
         bits: u32,
         size: u64,
         drop_log: Arc<Mutex<Vec<&'static str>>>,
     }
 
-    // SAFETY: Test-only pinned pointer to a dummy heap allocation or null test value.
+    impl TestFastmemArena {
+        fn owned_4k(drop_log: Arc<Mutex<Vec<&'static str>>>) -> Self {
+            let mut backing = vec![0_u8; 4096].into_boxed_slice();
+            let ptr = backing.as_mut_ptr().cast::<c_void>();
+            Self {
+                backing: Some(backing),
+                ptr,
+                bits: 12,
+                size: 4096,
+                drop_log,
+            }
+        }
+
+        fn null_invalid(drop_log: Arc<Mutex<Vec<&'static str>>>) -> Self {
+            Self {
+                backing: None,
+                ptr: ptr::null_mut(),
+                bits: 12,
+                size: 4096,
+                drop_log,
+            }
+        }
+    }
+
+    // SAFETY: `backing` owns the pinned 4 KiB heap buffer (or `None` for the null negative test)
+    // for the entire lifetime of `TestFastmemArena`.
     unsafe impl Send for TestFastmemArena {}
-    // SAFETY: Test-only immutable pointer metadata + mutex-protected drop log.
+    // SAFETY: `ptr` and metadata are immutable after construction; `drop_log` is mutex-guarded.
     unsafe impl Sync for TestFastmemArena {}
 
     impl fmt::Debug for TestFastmemArena {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_struct("TestFastmemArena")
+                .field("has_backing", &self.backing.is_some())
                 .field("bits", &self.bits)
                 .field("size", &self.size)
                 .finish_non_exhaustive()
         }
     }
 
-    // SAFETY: For non-null test arenas, `ptr` points to a pinned address for the lifetime of
-    // `TestFastmemArena` and `size == 1 << bits`.
+    // SAFETY: For `owned_4k`, `ptr` points to the pinned 4 KiB `backing` allocation for the entire
+    // lifetime of `TestFastmemArena` and `size == 4096 == (1 << 12)`.
     unsafe impl FastmemArenaOwner for TestFastmemArena {
         fn arena_ptr(&self) -> *mut c_void {
             self.ptr
@@ -1807,13 +1834,13 @@ mod tests {
     #[test]
     fn r3_fastmem_requires_owner_and_drops_core_before_arena() {
         let (img, mon, mut cfg, log) = make_image_and_monitor();
-        let mut dummy_mem = 0_u64;
-        let raw_arena_ptr = (&raw mut dummy_mem).cast::<c_void>();
+        let mut raw_buf = [0_u8; 4096];
+        let raw_arena_ptr = raw_buf.as_mut_ptr().cast::<c_void>();
 
         // Safe `DynarmicA64::new` MUST reject non-null `fastmem_arena_ptr` with 0 create calls.
         cfg.fastmem_arena_ptr = raw_arena_ptr;
-        cfg.fastmem_address_space_bits = 36;
-        cfg.fastmem_arena_size = 1_u64 << 36;
+        cfg.fastmem_address_space_bits = 12;
+        cfg.fastmem_arena_size = 4096;
         assert_eq!(
             DynarmicA64::<DummyEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap_err(),
             DynarmicCoreError::FastmemRequiresOwner
@@ -1821,12 +1848,9 @@ mod tests {
         assert_eq!(monitor_create_calls(&mon), 0);
 
         // Null arena_ptr from a broken FastmemArenaOwner fails closed with 0 create calls.
-        let null_arena: Arc<dyn FastmemArenaOwner> = Arc::new(TestFastmemArena {
-            ptr: ptr::null_mut(),
-            bits: 36,
-            size: 1_u64 << 36,
-            drop_log: Arc::new(Mutex::new(Vec::new())),
-        });
+        let null_arena: Arc<dyn FastmemArenaOwner> = Arc::new(TestFastmemArena::null_invalid(
+            Arc::new(Mutex::new(Vec::new())),
+        ));
         assert!(matches!(
             DynarmicA64::<DummyEnv>::new_with_fastmem(
                 img,
@@ -1839,14 +1863,10 @@ mod tests {
         ));
         assert_eq!(monitor_create_calls(&mon), 0);
 
-        // Valid `new_with_fastmem`: keeps arena alive after caller drops its Arc and drops core
-        // strictly before arena and monitor.
-        let arena = Arc::new(TestFastmemArena {
-            ptr: raw_arena_ptr,
-            bits: 36,
-            size: 1_u64 << 36,
-            drop_log: Arc::clone(&log),
-        });
+        // Valid `new_with_fastmem` with a real 4 KiB owned arena (bits=12, size=4096): keeps arena
+        // alive after caller drops its Arc and drops core strictly before arena and monitor.
+        let arena = Arc::new(TestFastmemArena::owned_4k(Arc::clone(&log)));
+        let expected_arena_ptr = arena.arena_ptr();
         let weak_arena = Arc::downgrade(&arena);
         let base_cfg = default_config(&mon);
         let core = DynarmicA64::<DummyEnv>::new_with_fastmem(
@@ -1860,9 +1880,9 @@ mod tests {
         assert_eq!(monitor_create_calls(&mon), 1);
         {
             let st = backend_state(&core).lock().unwrap();
-            assert_eq!(st.saved_config.fastmem_arena_ptr, raw_arena_ptr);
-            assert_eq!(st.saved_config.fastmem_address_space_bits, 36);
-            assert_eq!(st.saved_config.fastmem_arena_size, 1_u64 << 36);
+            assert_eq!(st.saved_config.fastmem_arena_ptr, expected_arena_ptr);
+            assert_eq!(st.saved_config.fastmem_address_space_bits, 12);
+            assert_eq!(st.saved_config.fastmem_arena_size, 4096);
         }
         // Caller no longer holds `arena`, yet `core` keeps it alive.
         assert!(weak_arena.upgrade().is_some());
@@ -1880,6 +1900,82 @@ mod tests {
         let mon_idx = events.iter().position(|e| *e == "monitor").unwrap();
         assert!(core_idx < arena_idx);
         assert!(core_idx < mon_idx);
+    }
+
+    #[test]
+    fn r5_exact_and_verify_reject_imprecise_faults_no_cycles_and_fastmem_exclusive() {
+        let reg = ImageRegistry::new();
+        let img = reg
+            .get_or_register(DynarmicImageKind::Fast, |_| {
+                Ok(mock_vtable_with_abi(mock_abi_info_fast))
+            })
+            .unwrap();
+        let mon = ExclusiveMonitor::new(img, 4).unwrap();
+        let base_cfg = default_config(&mon);
+
+        // All 6 invalid combinations across Exact and Verify must fail before `create` (0 calls).
+        for mode in [CoreExecutionMode::Exact, CoreExecutionMode::Verify] {
+            let mut no_halt = base_cfg;
+            no_halt.config_flags &= !CONFIG_FLAG_HOOK_DATA_CACHE_OPS;
+            no_halt.check_halt_on_memory_access = 0;
+            assert!(matches!(
+                DynarmicA64::<DummyEnv>::new(img, &mon, &no_halt, mode),
+                Err(DynarmicCoreError::Validation(_))
+            ));
+
+            let mut no_cycles = base_cfg;
+            no_cycles.enable_cycle_counting = 0;
+            assert!(matches!(
+                DynarmicA64::<DummyEnv>::new(img, &mon, &no_cycles, mode),
+                Err(DynarmicCoreError::Validation(_))
+            ));
+
+            let mut fm_excl_null = base_cfg;
+            fm_excl_null.config_flags |= crate::abi::CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS;
+            assert!(matches!(
+                DynarmicA64::<DummyEnv>::new(img, &mon, &fm_excl_null, mode),
+                Err(DynarmicCoreError::Validation(_))
+            ));
+
+            // Even with a real 4 KiB arena, FASTMEM_EXCLUSIVE_ACCESS is forbidden in Exact/Verify.
+            let arena = Arc::new(TestFastmemArena::owned_4k(Arc::new(Mutex::new(Vec::new()))));
+            assert!(matches!(
+                DynarmicA64::<DummyEnv>::new_with_fastmem(img, &mon, &fm_excl_null, mode, arena),
+                Err(DynarmicCoreError::Validation(_))
+            ));
+        }
+        // FASTMEM_EXCLUSIVE_ACCESS without an arena is also rejected in Fast mode.
+        let mut fm_excl_null = base_cfg;
+        fm_excl_null.config_flags |= crate::abi::CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS;
+        assert!(matches!(
+            DynarmicA64::<DummyEnv>::new(img, &mon, &fm_excl_null, CoreExecutionMode::Fast),
+            Err(DynarmicCoreError::Validation(_))
+        ));
+        assert_eq!(monitor_create_calls(&mon), 0);
+
+        // Valid control cases: Exact default, Verify default, and Fast with relaxed flags + arena.
+        let c_exact =
+            DynarmicA64::<DummyEnv>::new(img, &mon, &base_cfg, CoreExecutionMode::Exact).unwrap();
+        let c_verify =
+            DynarmicA64::<DummyEnv>::new(img, &mon, &base_cfg, CoreExecutionMode::Verify).unwrap();
+        let mut fast_relaxed = base_cfg;
+        fast_relaxed.config_flags &= !CONFIG_FLAG_HOOK_DATA_CACHE_OPS;
+        fast_relaxed.check_halt_on_memory_access = 0;
+        fast_relaxed.enable_cycle_counting = 0;
+        fast_relaxed.config_flags |= crate::abi::CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS;
+        let arena = Arc::new(TestFastmemArena::owned_4k(Arc::new(Mutex::new(Vec::new()))));
+        let c_fast = DynarmicA64::<DummyEnv>::new_with_fastmem(
+            img,
+            &mon,
+            &fast_relaxed,
+            CoreExecutionMode::Fast,
+            arena,
+        )
+        .unwrap();
+        assert_eq!(monitor_create_calls(&mon), 3);
+        drop(c_exact);
+        drop(c_verify);
+        drop(c_fast);
     }
 
     #[test]

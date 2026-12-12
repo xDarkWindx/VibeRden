@@ -1072,6 +1072,30 @@ fn validate_config_flags(
             reason: "HOOK_DATA_CACHE_OPS requires check_halt_on_memory_access == 1",
         });
     }
+    if matches!(mode, CoreExecutionMode::Exact | CoreExecutionMode::Verify) {
+        if config.check_halt_on_memory_access == 0 {
+            return Err(AbiValidationError::InvalidConfig {
+                reason: "Exact and Verify modes require check_halt_on_memory_access == 1",
+            });
+        }
+        if config.enable_cycle_counting == 0 {
+            return Err(AbiValidationError::InvalidConfig {
+                reason: "Exact and Verify modes require enable_cycle_counting == 1",
+            });
+        }
+    }
+    if (config.config_flags & CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS) != 0 {
+        if config.fastmem_arena_ptr.is_null() {
+            return Err(AbiValidationError::InvalidConfig {
+                reason: "FASTMEM_EXCLUSIVE_ACCESS requires a valid non-null fastmem_arena_ptr",
+            });
+        }
+        if matches!(mode, CoreExecutionMode::Exact | CoreExecutionMode::Verify) {
+            return Err(AbiValidationError::InvalidConfig {
+                reason: "FASTMEM_EXCLUSIVE_ACCESS is forbidden in Exact and Verify modes",
+            });
+        }
+    }
 
     Ok(())
 }
@@ -1754,14 +1778,53 @@ mod tests {
         bad.config_flags |= 1 << 9;
         assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
 
-        // [B8] (HOOK_DATA_CACHE_OPS && !check_halt_on_memory_access) rejected
+        // [B8] (HOOK_DATA_CACHE_OPS && !check_halt_on_memory_access) rejected in all modes
         let mut bad = cfg;
         bad.check_halt_on_memory_access = 0;
         assert!(validate_cpu_config(&bad, &abi, 4, mode).is_err());
-        // Allowed when HOOK_DATA_CACHE_OPS is cleared
-        let mut ok_no_dc = bad;
-        ok_no_dc.config_flags &= !CONFIG_FLAG_HOOK_DATA_CACHE_OPS;
-        assert_eq!(validate_cpu_config(&ok_no_dc, &abi, 4, mode), Ok(()));
+        assert!(validate_cpu_config(&bad, &abi, 4, CoreExecutionMode::Fast).is_err());
+        // [R5] Clearing HOOK_DATA_CACHE_OPS still requires check_halt_on_memory_access == 1 in
+        // Exact and Verify modes; only Fast mode may disable it.
+        let mut no_dc = bad;
+        no_dc.config_flags &= !CONFIG_FLAG_HOOK_DATA_CACHE_OPS;
+        assert!(validate_cpu_config(&no_dc, &abi, 4, CoreExecutionMode::Exact).is_err());
+        assert!(validate_cpu_config(&no_dc, &abi, 4, CoreExecutionMode::Verify).is_err());
+        assert_eq!(
+            validate_cpu_config(&no_dc, &abi, 4, CoreExecutionMode::Fast),
+            Ok(())
+        );
+
+        // [R5] enable_cycle_counting == 0 rejected in Exact and Verify; allowed in Fast.
+        let mut no_cycles = cfg;
+        no_cycles.enable_cycle_counting = 0;
+        assert!(validate_cpu_config(&no_cycles, &abi, 4, CoreExecutionMode::Exact).is_err());
+        assert!(validate_cpu_config(&no_cycles, &abi, 4, CoreExecutionMode::Verify).is_err());
+        assert_eq!(
+            validate_cpu_config(&no_cycles, &abi, 4, CoreExecutionMode::Fast),
+            Ok(())
+        );
+
+        // [R5] FASTMEM_EXCLUSIVE_ACCESS rejected without arena in all modes, and rejected even
+        // with arena in Exact and Verify; allowed in Fast with valid arena.
+        let mut fast_abi = valid_abi_info(DynarmicImageKind::Fast);
+        fast_abi.supported_config_flags = CONFIG_FLAGS_ALL_KNOWN;
+        let mut fm_excl_null = cfg;
+        fm_excl_null.config_flags |= CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS;
+        assert!(
+            validate_cpu_config(&fm_excl_null, &fast_abi, 4, CoreExecutionMode::Exact).is_err()
+        );
+        assert!(
+            validate_cpu_config(&fm_excl_null, &fast_abi, 4, CoreExecutionMode::Verify).is_err()
+        );
+        assert!(validate_cpu_config(&fm_excl_null, &fast_abi, 4, CoreExecutionMode::Fast).is_err());
+        let mut fm_excl = fm;
+        fm_excl.config_flags |= CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS;
+        assert!(validate_cpu_config(&fm_excl, &fast_abi, 4, CoreExecutionMode::Exact).is_err());
+        assert!(validate_cpu_config(&fm_excl, &fast_abi, 4, CoreExecutionMode::Verify).is_err());
+        assert_eq!(
+            validate_cpu_config(&fm_excl, &fast_abi, 4, CoreExecutionMode::Fast),
+            Ok(())
+        );
     }
 
     #[test]

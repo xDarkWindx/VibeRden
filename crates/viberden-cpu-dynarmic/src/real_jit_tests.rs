@@ -1100,3 +1100,288 @@ fn real_jit_r5_validation_proofs_on_real_base_image() {
         Err(DynarmicCoreError::Validation(_))
     ));
 }
+
+fn exec_fault(addr: u64, kind: MemoryFaultKind) -> HaltReason {
+    HaltReason::MemoryFault {
+        pc: GuestVAddr::new(addr),
+        fault: CpuMemoryFault {
+            addr: GuestVAddr::new(addr),
+            size: ByteLen::new(4),
+            access: MemoryAccessKind::Execute,
+            kind,
+        },
+    }
+}
+
+#[test]
+fn real_jit_b5_misaligned_pc_fetch_cold_run_and_step() {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, 0);
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+    let mut env = TestJitEnv::new(200);
+    env.map_page(0x1000, PagePerms::RWX);
+    // 0x1000: BR X0
+    env.write_insns(0x1000, &[0xD61F_0000]);
+    // 0x1010: ADD X1, X1, #1; SVC #0x11
+    env.write_insns(0x1010, &[0x9100_0421, 0xD400_0221]);
+    // 0x1021: unaligned ADD X1, X1, #1; SVC #0x11
+    env.write_raw_bytes(0x1021, &0x9100_0421_u32.to_le_bytes());
+    env.write_raw_bytes(0x1025, &0xD400_0221_u32.to_le_bytes());
+
+    for target in [0x1011_u64, 0x1021_u64] {
+        let expected = exec_fault(target, MemoryFaultKind::Alignment);
+        let mut ctx = CpuContext {
+            pc: GuestVAddr::new(0x1000),
+            ..CpuContext::default()
+        };
+        ctx.x[0] = target;
+        ctx.x[1] = 42;
+        core.set_context(&ctx).unwrap();
+        assert_eq!(core.run(&mut env), expected);
+        let after_run = core.context().unwrap();
+        assert_eq!(after_run.pc, GuestVAddr::new(target));
+        assert_eq!(after_run.x[1], 42, "ADD must not retire on misaligned PC");
+
+        core.set_context(&ctx).unwrap();
+        assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+        assert_eq!(core.context().unwrap().pc, GuestVAddr::new(target));
+        assert_eq!(core.step(&mut env), expected);
+        let after_step = core.context().unwrap();
+        assert_eq!(after_step.pc, GuestVAddr::new(target));
+        assert_eq!(
+            after_step.x[1], 42,
+            "ADD must not retire on misaligned step"
+        );
+    }
+}
+
+#[test]
+fn real_jit_b5_misaligned_pc_fetch_hot_run_and_step() {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, 0);
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+    let mut env = TestJitEnv::new(400);
+    env.map_page(0x1000, PagePerms::RWX);
+    // 0x1000: BR X0; 0x100C: BL 0x1020 (pushes 0x1010 onto RSB)
+    env.write_insns(0x1000, &[0xD61F_0000]);
+    env.write_insns(0x100C, &[0x9400_0005]);
+    // 0x1010: ADD X1, X1, #1; SVC #0x11
+    env.write_insns(0x1010, &[0x9100_0421, 0xD400_0221]);
+    // 0x1020: MOV X30, X0; RET
+    env.write_insns(0x1020, &[0xAA00_03FE, 0xD65F_03C0]);
+    // 0x1030: ADD X1, X1, #1; SVC #0x11 (aligned control)
+    env.write_insns(0x1030, &[0x9100_0421, 0xD400_0221]);
+
+    // Warm 0x1000 -> 0x1010, 0x1000 -> 0x1030 (FastDispatch), and BL/RET -> 0x1010 (RSB).
+    let mut ctx = CpuContext {
+        pc: GuestVAddr::new(0x1000),
+        ..CpuContext::default()
+    };
+    ctx.x[0] = 0x1010;
+    ctx.x[1] = 10;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 0x11 });
+    assert_eq!(core.context().unwrap().x[1], 11);
+
+    ctx.x[0] = 0x1030;
+    ctx.x[1] = 20;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 0x11 });
+    assert_eq!(core.context().unwrap().x[1], 21);
+
+    ctx.pc = GuestVAddr::new(0x100C);
+    ctx.x[0] = 0x1010;
+    ctx.x[1] = 30;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 0x11 });
+    assert_eq!(core.context().unwrap().x[1], 31);
+
+    let expected = exec_fault(0x1011, MemoryFaultKind::Alignment);
+
+    // Hot run() via BR X0 (FastDispatch).
+    ctx.pc = GuestVAddr::new(0x1000);
+    ctx.x[0] = 0x1011;
+    ctx.x[1] = 77;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.run(&mut env), expected);
+    assert_eq!(core.context().unwrap().pc, GuestVAddr::new(0x1011));
+    assert_eq!(core.context().unwrap().x[1], 77);
+
+    // Hot run() via BL/RET (RSB).
+    ctx.pc = GuestVAddr::new(0x100C);
+    ctx.x[0] = 0x1011;
+    ctx.x[1] = 88;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.run(&mut env), expected);
+    assert_eq!(core.context().unwrap().pc, GuestVAddr::new(0x1011));
+    assert_eq!(core.context().unwrap().x[1], 88);
+
+    // Hot step() via BR X0.
+    ctx.pc = GuestVAddr::new(0x1000);
+    ctx.x[0] = 0x1011;
+    ctx.x[1] = 99;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+    assert_eq!(core.context().unwrap().pc, GuestVAddr::new(0x1011));
+    assert_eq!(core.step(&mut env), expected);
+    assert_eq!(core.context().unwrap().pc, GuestVAddr::new(0x1011));
+    assert_eq!(core.context().unwrap().x[1], 99);
+
+    // Aligned control 0x1030 still executes cleanly after misaligned faults.
+    ctx.pc = GuestVAddr::new(0x1000);
+    ctx.x[0] = 0x1030;
+    ctx.x[1] = 100;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 0x11 });
+    assert_eq!(core.context().unwrap().x[1], 101);
+}
+
+#[test]
+fn real_jit_b6_high_byte_pc_cold_run_and_step() {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, 0);
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+    let mut env = TestJitEnv::new(200);
+    env.map_page(0x1000, PagePerms::RWX);
+    // 0x1000: BR X0; 0x1010: ADD X1, X1, #1; SVC #0x11
+    env.write_insns(0x1000, &[0xD61F_0000]);
+    env.write_insns(0x1010, &[0x9100_0421, 0xD400_0221]);
+
+    let hi_aligned: u64 = 0x0100_0000_0000_1010;
+    let hi_misaligned: u64 = 0x0100_0000_0000_1011;
+    let cases = [
+        (
+            hi_aligned,
+            exec_fault(hi_aligned, MemoryFaultKind::Unmapped),
+        ),
+        (
+            hi_misaligned,
+            exec_fault(hi_misaligned, MemoryFaultKind::Alignment),
+        ),
+    ];
+
+    for (target, expected) in cases {
+        let mut ctx = CpuContext {
+            pc: GuestVAddr::new(0x1000),
+            ..CpuContext::default()
+        };
+        ctx.x[0] = target;
+        ctx.x[1] = 55;
+        core.set_context(&ctx).unwrap();
+        assert_eq!(core.run(&mut env), expected);
+        assert_eq!(core.context().unwrap().pc, GuestVAddr::new(target));
+        assert_eq!(core.context().unwrap().x[1], 55);
+
+        core.set_context(&ctx).unwrap();
+        assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+        assert_eq!(core.context().unwrap().pc, GuestVAddr::new(target));
+        assert_eq!(core.step(&mut env), expected);
+        assert_eq!(core.context().unwrap().pc, GuestVAddr::new(target));
+        assert_eq!(core.context().unwrap().x[1], 55);
+    }
+}
+
+#[test]
+fn real_jit_b6_high_byte_pc_hot_run_and_step() {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, 0);
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+    let mut env = TestJitEnv::new(400);
+    env.map_page(0x1000, PagePerms::RWX);
+    // 0x1000: BR X0; 0x100C: BL 0x1020 (pushes 0x1010 onto RSB)
+    env.write_insns(0x1000, &[0xD61F_0000]);
+    env.write_insns(0x100C, &[0x9400_0005]);
+    // 0x1010: ADD X1, X1, #1; SVC #0x11
+    env.write_insns(0x1010, &[0x9100_0421, 0xD400_0221]);
+    // 0x1020: MOV X30, X0; RET
+    env.write_insns(0x1020, &[0xAA00_03FE, 0xD65F_03C0]);
+
+    // Warm 0x1010 into block cache, FastDispatch, and RSB.
+    let mut ctx = CpuContext {
+        pc: GuestVAddr::new(0x1000),
+        ..CpuContext::default()
+    };
+    ctx.x[0] = 0x1010;
+    ctx.x[1] = 1;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 0x11 });
+    assert_eq!(core.context().unwrap().x[1], 2);
+
+    ctx.pc = GuestVAddr::new(0x100C);
+    ctx.x[0] = 0x1010;
+    ctx.x[1] = 10;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 0x11 });
+    assert_eq!(core.context().unwrap().x[1], 11);
+
+    let hi_aligned: u64 = 0x0100_0000_0000_1010;
+    let hi_misaligned: u64 = 0x0100_0000_0000_1011;
+    let cases = [
+        (
+            hi_aligned,
+            exec_fault(hi_aligned, MemoryFaultKind::Unmapped),
+        ),
+        (
+            hi_misaligned,
+            exec_fault(hi_misaligned, MemoryFaultKind::Alignment),
+        ),
+    ];
+
+    for (target, expected) in cases {
+        // Hot run() via BR X0 (FastDispatch).
+        ctx.pc = GuestVAddr::new(0x1000);
+        ctx.x[0] = target;
+        ctx.x[1] = 70;
+        core.set_context(&ctx).unwrap();
+        assert_eq!(core.run(&mut env), expected);
+        assert_eq!(core.context().unwrap().pc, GuestVAddr::new(target));
+        assert_eq!(core.context().unwrap().x[1], 70);
+
+        // Hot run() via BL/RET (RSB).
+        ctx.pc = GuestVAddr::new(0x100C);
+        ctx.x[0] = target;
+        ctx.x[1] = 80;
+        core.set_context(&ctx).unwrap();
+        assert_eq!(core.run(&mut env), expected);
+        assert_eq!(core.context().unwrap().pc, GuestVAddr::new(target));
+        assert_eq!(core.context().unwrap().x[1], 80);
+
+        // Hot step() via BR X0.
+        ctx.pc = GuestVAddr::new(0x1000);
+        ctx.x[0] = target;
+        ctx.x[1] = 90;
+        core.set_context(&ctx).unwrap();
+        assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+        assert_eq!(core.context().unwrap().pc, GuestVAddr::new(target));
+        assert_eq!(core.step(&mut env), expected);
+        assert_eq!(core.context().unwrap().pc, GuestVAddr::new(target));
+        assert_eq!(core.context().unwrap().x[1], 90);
+    }
+
+    // Direct entry to run() with high-byte PC while 0x1010 is hot.
+    ctx.pc = GuestVAddr::new(hi_aligned);
+    ctx.x[1] = 123;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(
+        core.run(&mut env),
+        exec_fault(hi_aligned, MemoryFaultKind::Unmapped)
+    );
+    assert_eq!(core.context().unwrap().pc, GuestVAddr::new(hi_aligned));
+    assert_eq!(core.context().unwrap().x[1], 123);
+
+    // 0x1010 still executes cleanly (FastDispatch / RSB were not polluted).
+    ctx.pc = GuestVAddr::new(0x1000);
+    ctx.x[0] = 0x1010;
+    ctx.x[1] = 200;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 0x11 });
+    assert_eq!(core.context().unwrap().x[1], 201);
+}

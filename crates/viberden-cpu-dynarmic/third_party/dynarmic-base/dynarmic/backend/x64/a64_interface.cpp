@@ -9,6 +9,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #include <boost/icl/interval_set.hpp>
 #include "common/assert.h"
@@ -58,6 +59,16 @@ static Optimization::PolyfillOptions GenPolyfillOptions(const BlockOfCode& code)
     };
 }
 
+static std::optional<Exception> ValidateFetchPc(u64 pc) noexcept {
+    if ((pc & 3ULL) != 0) {
+        return Exception::PcAlignmentFault;
+    }
+    if ((pc >> 56) != 0) {
+        return Exception::InvalidPc;
+    }
+    return std::nullopt;
+}
+
 struct Jit::Impl final {
 public:
     Impl(Jit* jit, UserConfig conf)
@@ -80,8 +91,15 @@ public:
     HaltReason Run() {
         ASSERT(!is_executing);
         PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
+        if (const auto pre = static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)); pre != HaltReason{}) {
+            return pre;
+        }
         ExecutingGuard guard{is_executing};
-        // TODO: Check code alignment
+        if (const auto ex = ValidateFetchPc(jit_state.pc)) {
+            conf.callbacks->ExceptionRaised(jit_state.pc, *ex);
+            HaltExecution(HaltReason::MemoryAbort);
+            return HaltReason::MemoryAbort;
+        }
         const CodePtr current_code_ptr = [this] {
             // RSB optimization
             const u32 new_rsb_ptr = (jit_state.rsb_ptr - 1) & A64JitState::RSB_PTR_MASK;
@@ -99,7 +117,15 @@ public:
     HaltReason Step() {
         ASSERT(!is_executing);
         PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
+        if (const auto pre = static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)); pre != HaltReason{}) {
+            return pre;
+        }
         ExecutingGuard guard{is_executing};
+        if (const auto ex = ValidateFetchPc(jit_state.pc)) {
+            conf.callbacks->ExceptionRaised(jit_state.pc, *ex);
+            HaltExecution(HaltReason::MemoryAbort);
+            return HaltReason::MemoryAbort;
+        }
         const HaltReason hr = block_of_code.StepCode(&jit_state, GetCurrentSingleStep());
         PerformRequestedCacheInvalidation(hr);
         return hr;
@@ -238,6 +264,11 @@ private:
     }
 
     CodePtr GetCurrentBlock() {
+        if (const auto ex = ValidateFetchPc(jit_state.pc)) {
+            conf.callbacks->ExceptionRaised(jit_state.pc, *ex);
+            HaltExecution(HaltReason::MemoryAbort);
+            return block_of_code.GetForceReturnFromRunCodeAddress();
+        }
         return GetBlock(GetCurrentLocation());
     }
 

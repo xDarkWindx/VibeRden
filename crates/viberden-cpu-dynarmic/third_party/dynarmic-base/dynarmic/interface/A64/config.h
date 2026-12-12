@@ -59,6 +59,10 @@ enum class Exception {
     /// Attempted to execute a code block at an address for which MemoryReadCode returned std::nullopt.
     /// (Intended to be used to emulate memory protection faults.)
     NoExecuteFault,
+    /// Attempted to fetch an instruction from a non-4-byte-aligned PC.
+    PcAlignmentFault,
+    /// Attempted to fetch an instruction from a PC with non-zero top byte [63:56].
+    InvalidPc,
 };
 
 enum class DataCacheOperation {

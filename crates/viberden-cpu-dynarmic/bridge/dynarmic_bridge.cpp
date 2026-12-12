@@ -577,6 +577,30 @@ struct ViberdenDynarmicHandle final : Dynarmic::A64::UserCallbacks {
             }
             return;
         }
+        case Ex::PcAlignmentFault: {
+            ViberdenMemoryFaultOut fault{};
+            fault.addr = pc;
+            fault.size = 4;
+            fault.access = VIBERDEN_MEM_ACCESS_EXECUTE;
+            fault.kind = VIBERDEN_MEM_FAULT_ALIGNMENT;
+            pending_halt.Record(kPriorityMemoryFault, MakeMemoryFaultInfo(pc, fault), false);
+            if (jit) {
+                jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+            }
+            return;
+        }
+        case Ex::InvalidPc: {
+            ViberdenMemoryFaultOut fault{};
+            fault.addr = pc;
+            fault.size = 4;
+            fault.access = VIBERDEN_MEM_ACCESS_EXECUTE;
+            fault.kind = VIBERDEN_MEM_FAULT_UNMAPPED;
+            pending_halt.Record(kPriorityMemoryFault, MakeMemoryFaultInfo(pc, fault), false);
+            if (jit) {
+                jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+            }
+            return;
+        }
         case Ex::Breakpoint:
         case Ex::UnallocatedEncoding:
         case Ex::ReservedValue:

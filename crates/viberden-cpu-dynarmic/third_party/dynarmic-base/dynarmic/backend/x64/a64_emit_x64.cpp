@@ -198,6 +198,14 @@ void A64EmitX64::GenTerminalHandlers() {
         // This calculation has to match up with A64::LocationDescriptor::UniqueHash
         // TODO: Optimization is available here based on known state of fpcr.
         code.mov(rdi, qword[code.ABI_JIT_PTR + offsetof(A64JitState, pc)]);
+        // Reject misaligned PC or non-zero top byte [63:56] before masking into LocationDescriptor
+        // or consulting RSB / FastDispatch (`[B5]`, `[B6]`). `rax` is dead on entry to both handlers.
+        code.test(edi, 3);
+        code.jnz(code.GetReturnFromRunCodeAddress());
+        code.mov(rax, rdi);
+        code.shr(rax, 56);
+        code.test(eax, eax);
+        code.jnz(code.GetReturnFromRunCodeAddress());
         code.mov(rcx, A64::LocationDescriptor::pc_mask);
         code.and_(rcx, rdi);
         code.mov(ebx, dword[code.ABI_JIT_PTR + offsetof(A64JitState, fpcr)]);

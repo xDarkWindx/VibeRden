@@ -1,0 +1,2478 @@
+//! Horizon OS 64-bit Supervisor Call (SVC) identifiers, `svcGetInfo` queries, and pure
+//! [`KernelState`] dispatcher.
+//!
+//! ABI numbers verified against `Vibeden/src/core/hle/kernel/svc.h` and `svc_types.h`.
+//! Enforces lock-free guest RAM separation (`[B2]`): SVCs that touch guest memory outside
+//! `KernelLock` operate on pre-copied buffers, explicit [`SvcEffect`] handoffs, or the 3-step
+//! `PendingZero` protocol.
+
+use std::collections::BTreeMap;
+
+use viberden_hw_spec::{DramLayout, PlatformFacts};
+use viberden_memory_model::{KernelZeroKind, MappingEpochClock};
+use viberden_types::{ByteLen, GuestVAddr, KernelObjectHandle, MappingEpoch, SlotMap, TitleId};
+
+use crate::handle_table::{GuestHandle, HandleTableError, KHandleTable, ResolvedHandle};
+use crate::kernel_objects::{
+    KClientPort, KClientSession, KObject, KTransferMemory, KernelObjectStore, valid_core_mask,
+};
+use crate::memory_types::{MemoryAttribute, MemoryInfo, MemoryPermission, MemoryState, PageInfo};
+use crate::page_table::{
+    HOS_ASLR_START_39, HeapResizeOutcome, KPageTable, PageTableConfig, PageTableError,
+};
+use crate::published_table::PublishedPageTable;
+use crate::result::ResultCode;
+use crate::scheduler::{KernelScheduler, ThreadCreateParams, WaitSyncOutcome};
+use crate::user_mutex::{
+    UserWordMemory, WaitProcessWideKeyParams, arbitrate_lock, arbitrate_unlock,
+    signal_process_wide_key, wait_process_wide_key_atomic,
+};
+
+/// Bounded maximum number of recorded `svcBreak` events retained by [`KernelState`].
+pub const MAX_BREAK_EVENTS: usize = 64;
+/// Bounded maximum number of recorded `svcOutputDebugString` messages retained by [`KernelState`].
+pub const MAX_DEBUG_LOG_ENTRIES: usize = 256;
+/// Maximum byte length accepted per `svcOutputDebugString` entry.
+pub const MAX_DEBUG_STRING_BYTES: usize = 4096;
+
+/// Horizon OS 64-bit SVC immediate numbers (`Vibeden/src/core/hle/kernel/svc.h`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SvcId {
+    /// `svcSetHeapSize` (`0x01`).
+    SetHeapSize = 0x01,
+    /// `svcSetMemoryPermission` (`0x02`).
+    SetMemoryPermission = 0x02,
+    /// `svcSetMemoryAttribute` (`0x03`).
+    SetMemoryAttribute = 0x03,
+    /// `svcMapMemory` (`0x04`).
+    MapMemory = 0x04,
+    /// `svcUnmapMemory` (`0x05`).
+    UnmapMemory = 0x05,
+    /// `svcQueryMemory` (`0x06`).
+    QueryMemory = 0x06,
+    /// `svcExitProcess` (`0x07`).
+    ExitProcess = 0x07,
+    /// `svcCreateThread` (`0x08`).
+    CreateThread = 0x08,
+    /// `svcStartThread` (`0x09`).
+    StartThread = 0x09,
+    /// `svcExitThread` (`0x0A`).
+    ExitThread = 0x0A,
+    /// `svcSleepThread` (`0x0B`).
+    SleepThread = 0x0B,
+    /// `svcGetThreadPriority` (`0x0C`).
+    GetThreadPriority = 0x0C,
+    /// `svcSetThreadPriority` (`0x0D`).
+    SetThreadPriority = 0x0D,
+    /// `svcGetThreadCoreMask` (`0x0E`).
+    GetThreadCoreMask = 0x0E,
+    /// `svcSetThreadCoreMask` (`0x0F`).
+    SetThreadCoreMask = 0x0F,
+    /// `svcGetCurrentProcessorNumber` (`0x10`).
+    GetCurrentProcessorNumber = 0x10,
+    /// `svcSignalEvent` (`0x11`).
+    SignalEvent = 0x11,
+    /// `svcClearEvent` (`0x12`).
+    ClearEvent = 0x12,
+    /// `svcMapSharedMemory` (`0x13`).
+    MapSharedMemory = 0x13,
+    /// `svcUnmapSharedMemory` (`0x14`).
+    UnmapSharedMemory = 0x14,
+    /// `svcCreateTransferMemory` (`0x15`).
+    CreateTransferMemory = 0x15,
+    /// `svcCloseHandle` (`0x16`).
+    CloseHandle = 0x16,
+    /// `svcResetSignal` (`0x17`).
+    ResetSignal = 0x17,
+    /// `svcWaitSynchronization` (`0x18`).
+    WaitSynchronization = 0x18,
+    /// `svcCancelSynchronization` (`0x19`).
+    CancelSynchronization = 0x19,
+    /// `svcArbitrateLock` (`0x1A`).
+    ArbitrateLock = 0x1A,
+    /// `svcArbitrateUnlock` (`0x1B`).
+    ArbitrateUnlock = 0x1B,
+    /// `svcWaitProcessWideKeyAtomic` (`0x1C`).
+    WaitProcessWideKeyAtomic = 0x1C,
+    /// `svcSignalProcessWideKey` (`0x1D`).
+    SignalProcessWideKey = 0x1D,
+    /// `svcGetSystemTick` (`0x1E`).
+    GetSystemTick = 0x1E,
+    /// `svcConnectToNamedPort` (`0x1F`).
+    ConnectToNamedPort = 0x1F,
+    /// `svcSendSyncRequest` (`0x21`).
+    SendSyncRequest = 0x21,
+    /// `svcGetProcessId` (`0x24`).
+    GetProcessId = 0x24,
+    /// `svcGetThreadId` (`0x25`).
+    GetThreadId = 0x25,
+    /// `svcBreak` (`0x26`).
+    Break = 0x26,
+    /// `svcOutputDebugString` (`0x27`).
+    OutputDebugString = 0x27,
+    /// `svcGetInfo` (`0x29`).
+    GetInfo = 0x29,
+}
+
+impl SvcId {
+    /// Decodes a raw 8-bit SVC immediate into a known core [`SvcId`], returning `None` for
+    /// unimplemented or unknown immediates.
+    #[must_use]
+    pub const fn from_imm(imm: u8) -> Option<Self> {
+        match imm {
+            0x01 => Some(Self::SetHeapSize),
+            0x02 => Some(Self::SetMemoryPermission),
+            0x03 => Some(Self::SetMemoryAttribute),
+            0x04 => Some(Self::MapMemory),
+            0x05 => Some(Self::UnmapMemory),
+            0x06 => Some(Self::QueryMemory),
+            0x07 => Some(Self::ExitProcess),
+            0x08 => Some(Self::CreateThread),
+            0x09 => Some(Self::StartThread),
+            0x0A => Some(Self::ExitThread),
+            0x0B => Some(Self::SleepThread),
+            0x0C => Some(Self::GetThreadPriority),
+            0x0D => Some(Self::SetThreadPriority),
+            0x0E => Some(Self::GetThreadCoreMask),
+            0x0F => Some(Self::SetThreadCoreMask),
+            0x10 => Some(Self::GetCurrentProcessorNumber),
+            0x11 => Some(Self::SignalEvent),
+            0x12 => Some(Self::ClearEvent),
+            0x13 => Some(Self::MapSharedMemory),
+            0x14 => Some(Self::UnmapSharedMemory),
+            0x15 => Some(Self::CreateTransferMemory),
+            0x16 => Some(Self::CloseHandle),
+            0x17 => Some(Self::ResetSignal),
+            0x18 => Some(Self::WaitSynchronization),
+            0x19 => Some(Self::CancelSynchronization),
+            0x1A => Some(Self::ArbitrateLock),
+            0x1B => Some(Self::ArbitrateUnlock),
+            0x1C => Some(Self::WaitProcessWideKeyAtomic),
+            0x1D => Some(Self::SignalProcessWideKey),
+            0x1E => Some(Self::GetSystemTick),
+            0x1F => Some(Self::ConnectToNamedPort),
+            0x21 => Some(Self::SendSyncRequest),
+            0x24 => Some(Self::GetProcessId),
+            0x25 => Some(Self::GetThreadId),
+            0x26 => Some(Self::Break),
+            0x27 => Some(Self::OutputDebugString),
+            0x29 => Some(Self::GetInfo),
+            _ => None,
+        }
+    }
+
+    /// Returns the raw 8-bit SVC immediate value.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Horizon OS `svcGetInfo` query identifiers (`Vibeden/src/core/hle/kernel/svc_types.h`).
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InfoType {
+    /// Application CPU core mask (`0`).
+    CoreMask = 0,
+    /// Permitted thread priority mask (`1`).
+    PriorityMask = 1,
+    /// Alias region base address (`2`).
+    AliasRegionAddress = 2,
+    /// Alias region size in bytes (`3`).
+    AliasRegionSize = 3,
+    /// Heap region base address (`4`).
+    HeapRegionAddress = 4,
+    /// Heap region size in bytes (`5`).
+    HeapRegionSize = 5,
+    /// Total application memory pool size (`6`).
+    TotalMemorySize = 6,
+    /// Currently used application memory size (`7`).
+    UsedMemorySize = 7,
+    /// Whether a debugger is attached (`8`).
+    DebuggerAttached = 8,
+    /// Process random entropy (`11`, `sub_id` in `0..=3`).
+    RandomEntropy = 11,
+    /// ASLR region base address (`12`).
+    AslrRegionAddress = 12,
+    /// ASLR region size in bytes (`13`).
+    AslrRegionSize = 13,
+    /// Stack region base address (`14`).
+    StackRegionAddress = 14,
+    /// Stack region size in bytes (`15`).
+    StackRegionSize = 15,
+    /// Title / program identifier (`18`).
+    ProgramId = 18,
+    /// Total non-system memory pool size (`21`).
+    TotalNonSystemMemorySize = 21,
+    /// Used non-system memory size (`22`).
+    UsedNonSystemMemorySize = 22,
+    /// Whether the process is an application (`23`).
+    IsApplication = 23,
+    /// Number of free thread slots remaining (`24`).
+    FreeThreadCount = 24,
+}
+
+impl InfoType {
+    /// Decodes a raw `u32` info type, failing closed (`None`) on unknown values.
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::CoreMask),
+            1 => Some(Self::PriorityMask),
+            2 => Some(Self::AliasRegionAddress),
+            3 => Some(Self::AliasRegionSize),
+            4 => Some(Self::HeapRegionAddress),
+            5 => Some(Self::HeapRegionSize),
+            6 => Some(Self::TotalMemorySize),
+            7 => Some(Self::UsedMemorySize),
+            8 => Some(Self::DebuggerAttached),
+            11 => Some(Self::RandomEntropy),
+            12 => Some(Self::AslrRegionAddress),
+            13 => Some(Self::AslrRegionSize),
+            14 => Some(Self::StackRegionAddress),
+            15 => Some(Self::StackRegionSize),
+            18 => Some(Self::ProgramId),
+            21 => Some(Self::TotalNonSystemMemorySize),
+            22 => Some(Self::UsedNonSystemMemorySize),
+            23 => Some(Self::IsApplication),
+            24 => Some(Self::FreeThreadCount),
+            _ => None,
+        }
+    }
+}
+
+/// Recorded `svcBreak` diagnostic event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BreakEvent {
+    /// Raw break reason word (`X0`).
+    pub reason: u32,
+    /// Optional guest pointer argument (`X1`).
+    pub address: u64,
+    /// Optional size argument (`X2`).
+    pub size: u64,
+}
+
+/// Configuration for initializing a pure [`KernelState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelConfig {
+    /// 39-bit process page table configuration.
+    pub page_table: PageTableConfig,
+    /// Process handle table capacity (`1..=1024`).
+    pub handle_table_size: u16,
+    /// Maximum live kernel objects in [`KernelObjectStore`].
+    pub max_kernel_objects: u32,
+    /// Maximum thread resource limit (used for `InfoType::FreeThreadCount`).
+    pub max_threads: u32,
+    /// Process title / program ID (`InfoType::ProgramId`).
+    pub program_id: TitleId,
+    /// Kernel process ID (`svcGetProcessId`).
+    pub process_id: u64,
+}
+
+/// Typed request for [`KernelState::dispatch_svc`].
+///
+/// Guest memory inputs (handle arrays, port names, debug strings) are pre-copied outside
+/// `KernelLock` by the caller so [`KernelState`] never holds a lock over guest RAM (`[B2]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SvcRequest {
+    /// `svcSetHeapSize(size)`
+    SetHeapSize {
+        /// Requested total heap size in bytes.
+        size: ByteLen,
+    },
+    /// `svcSetMemoryPermission(addr, size, perm)`
+    SetMemoryPermission {
+        /// Base virtual address.
+        addr: GuestVAddr,
+        /// Byte length.
+        size: ByteLen,
+        /// Requested permission bits.
+        permission: MemoryPermission,
+    },
+    /// `svcSetMemoryAttribute(addr, size, mask, value)`
+    SetMemoryAttribute {
+        /// Base virtual address.
+        addr: GuestVAddr,
+        /// Byte length.
+        size: ByteLen,
+        /// Attribute mask.
+        mask: MemoryAttribute,
+        /// Attribute value.
+        value: MemoryAttribute,
+    },
+    /// `svcMapMemory(dst, src, size)`
+    MapMemory {
+        /// Destination virtual address inside `stack_region`.
+        dst: GuestVAddr,
+        /// Source virtual address.
+        src: GuestVAddr,
+        /// Byte length.
+        size: ByteLen,
+    },
+    /// `svcUnmapMemory(dst, src, size)`
+    UnmapMemory {
+        /// Destination virtual address inside `stack_region`.
+        dst: GuestVAddr,
+        /// Source virtual address.
+        src: GuestVAddr,
+        /// Byte length.
+        size: ByteLen,
+    },
+    /// `svcQueryMemory(addr)`
+    QueryMemory {
+        /// Queried guest virtual address.
+        addr: GuestVAddr,
+    },
+    /// `svcExitProcess()`
+    ExitProcess,
+    /// `svcCreateThread(...)`
+    CreateThread(ThreadCreateParams),
+    /// `svcStartThread(handle)`
+    StartThread {
+        /// Raw 32-bit guest thread handle.
+        handle: u32,
+    },
+    /// `svcExitThread()`
+    ExitThread,
+    /// `svcSleepThread(ns)`
+    SleepThread {
+        /// Sleep duration in nanoseconds (`<= 0` yields).
+        timeout_ns: i64,
+    },
+    /// `svcGetThreadPriority(handle)`
+    GetThreadPriority {
+        /// Raw 32-bit guest thread handle (supports `CURRENT_THREAD`).
+        handle: u32,
+    },
+    /// `svcSetThreadPriority(handle, priority)`
+    SetThreadPriority {
+        /// Raw 32-bit guest thread handle (supports `CURRENT_THREAD`).
+        handle: u32,
+        /// New priority (`0..=63`).
+        priority: u8,
+    },
+    /// `svcGetThreadCoreMask(handle)`
+    GetThreadCoreMask {
+        /// Raw 32-bit guest thread handle (supports `CURRENT_THREAD`).
+        handle: u32,
+    },
+    /// `svcSetThreadCoreMask(handle, ideal_core, affinity_mask)`
+    SetThreadCoreMask {
+        /// Raw 32-bit guest thread handle (supports `CURRENT_THREAD`).
+        handle: u32,
+        /// New ideal core (`0..core_count` or sentinel).
+        ideal_core: i32,
+        /// New core affinity bitmask.
+        affinity_mask: u64,
+    },
+    /// `svcGetCurrentProcessorNumber()`
+    GetCurrentProcessorNumber,
+    /// `svcSignalEvent(handle)`
+    SignalEvent {
+        /// Raw 32-bit guest event handle.
+        handle: u32,
+    },
+    /// `svcClearEvent(handle)`
+    ClearEvent {
+        /// Raw 32-bit guest event handle.
+        handle: u32,
+    },
+    /// `svcMapSharedMemory(handle, addr, size, perm)`
+    MapSharedMemory {
+        /// Raw 32-bit guest shared memory handle.
+        handle: u32,
+        /// Target guest virtual address.
+        addr: GuestVAddr,
+        /// Byte length.
+        size: ByteLen,
+        /// Requested mapping permission.
+        permission: MemoryPermission,
+    },
+    /// `svcUnmapSharedMemory(handle, addr, size)`
+    UnmapSharedMemory {
+        /// Raw 32-bit guest shared memory handle.
+        handle: u32,
+        /// Mapped guest virtual address.
+        addr: GuestVAddr,
+        /// Byte length.
+        size: ByteLen,
+    },
+    /// `svcCreateTransferMemory(addr, size, perm)`
+    CreateTransferMemory {
+        /// Base guest virtual address.
+        addr: GuestVAddr,
+        /// Byte length.
+        size: ByteLen,
+        /// Permission granted to the receiver.
+        permission: MemoryPermission,
+    },
+    /// `svcCloseHandle(handle)`
+    CloseHandle {
+        /// Raw 32-bit guest handle.
+        handle: u32,
+    },
+    /// `svcResetSignal(handle)`
+    ResetSignal {
+        /// Raw 32-bit guest handle.
+        handle: u32,
+    },
+    /// `svcWaitSynchronization(handles, timeout_ns)` (handle array pre-copied outside lock).
+    WaitSynchronization {
+        /// Pre-copied guest handle array.
+        handles: Vec<u32>,
+        /// Timeout in nanoseconds (`< 0` infinite, `0` poll, `> 0` relative).
+        timeout_ns: i64,
+    },
+    /// `svcCancelSynchronization(handle)`
+    CancelSynchronization {
+        /// Raw 32-bit guest thread handle.
+        handle: u32,
+    },
+    /// `svcArbitrateLock(holding_handle, mutex_addr, requesting_handle)`
+    ArbitrateLock {
+        /// Expected current owner handle.
+        holding_handle: u32,
+        /// Guest mutex word address.
+        mutex_addr: GuestVAddr,
+        /// Requesting thread's guest handle.
+        requesting_handle: u32,
+    },
+    /// `svcArbitrateUnlock(mutex_addr)`
+    ArbitrateUnlock {
+        /// Guest mutex word address.
+        mutex_addr: GuestVAddr,
+    },
+    /// `svcWaitProcessWideKeyAtomic(mutex_addr, condvar_addr, thread_handle, timeout_ns)`
+    WaitProcessWideKeyAtomic {
+        /// Guest mutex word address.
+        mutex_addr: GuestVAddr,
+        /// Guest condition variable address.
+        condvar_addr: GuestVAddr,
+        /// Calling thread's guest handle.
+        thread_handle: u32,
+        /// Timeout in nanoseconds.
+        timeout_ns: i64,
+    },
+    /// `svcSignalProcessWideKey(condvar_addr, count)`
+    SignalProcessWideKey {
+        /// Guest condition variable address.
+        condvar_addr: GuestVAddr,
+        /// Number of waiters to wake (`<= 0` wakes all).
+        count: i32,
+    },
+    /// `svcGetSystemTick()`
+    GetSystemTick,
+    /// `svcConnectToNamedPort(name)` (port name pre-copied outside lock).
+    ConnectToNamedPort {
+        /// Pre-copied port name.
+        name: String,
+    },
+    /// `svcSendSyncRequest(session_handle)`
+    SendSyncRequest {
+        /// Raw 32-bit guest session handle.
+        session_handle: u32,
+    },
+    /// `svcGetProcessId(handle)`
+    GetProcessId {
+        /// Raw 32-bit process or thread handle.
+        handle: u32,
+    },
+    /// `svcGetThreadId(handle)`
+    GetThreadId {
+        /// Raw 32-bit thread handle.
+        handle: u32,
+    },
+    /// `svcBreak(reason, address, size)`
+    Break {
+        /// Raw break reason word.
+        reason: u32,
+        /// Optional guest address.
+        address: u64,
+        /// Optional size.
+        size: u64,
+    },
+    /// `svcOutputDebugString(bytes)` (message pre-copied outside lock).
+    OutputDebugString {
+        /// Pre-copied UTF-8/raw debug string bytes.
+        bytes: Vec<u8>,
+    },
+    /// `svcGetInfo(info_type, handle, info_sub_id)`
+    GetInfo {
+        /// Raw `InfoType` discriminant.
+        info_type: u32,
+        /// Raw handle (typically `0` or `CURRENT_PROCESS`).
+        handle: u32,
+        /// Sub-identifier (`0` for most info types; `0..=3` for `RandomEntropy`).
+        info_sub_id: u64,
+    },
+    /// Any unknown or unimplemented SVC immediate.
+    Unknown {
+        /// Raw 8-bit SVC immediate.
+        imm: u8,
+    },
+}
+
+impl SvcRequest {
+    /// Returns the raw 8-bit SVC immediate for histogram accounting.
+    #[must_use]
+    pub const fn imm(&self) -> u8 {
+        match *self {
+            Self::SetHeapSize { .. } => SvcId::SetHeapSize.as_u8(),
+            Self::SetMemoryPermission { .. } => SvcId::SetMemoryPermission.as_u8(),
+            Self::SetMemoryAttribute { .. } => SvcId::SetMemoryAttribute.as_u8(),
+            Self::MapMemory { .. } => SvcId::MapMemory.as_u8(),
+            Self::UnmapMemory { .. } => SvcId::UnmapMemory.as_u8(),
+            Self::QueryMemory { .. } => SvcId::QueryMemory.as_u8(),
+            Self::ExitProcess => SvcId::ExitProcess.as_u8(),
+            Self::CreateThread(_) => SvcId::CreateThread.as_u8(),
+            Self::StartThread { .. } => SvcId::StartThread.as_u8(),
+            Self::ExitThread => SvcId::ExitThread.as_u8(),
+            Self::SleepThread { .. } => SvcId::SleepThread.as_u8(),
+            Self::GetThreadPriority { .. } => SvcId::GetThreadPriority.as_u8(),
+            Self::SetThreadPriority { .. } => SvcId::SetThreadPriority.as_u8(),
+            Self::GetThreadCoreMask { .. } => SvcId::GetThreadCoreMask.as_u8(),
+            Self::SetThreadCoreMask { .. } => SvcId::SetThreadCoreMask.as_u8(),
+            Self::GetCurrentProcessorNumber => SvcId::GetCurrentProcessorNumber.as_u8(),
+            Self::SignalEvent { .. } => SvcId::SignalEvent.as_u8(),
+            Self::ClearEvent { .. } => SvcId::ClearEvent.as_u8(),
+            Self::MapSharedMemory { .. } => SvcId::MapSharedMemory.as_u8(),
+            Self::UnmapSharedMemory { .. } => SvcId::UnmapSharedMemory.as_u8(),
+            Self::CreateTransferMemory { .. } => SvcId::CreateTransferMemory.as_u8(),
+            Self::CloseHandle { .. } => SvcId::CloseHandle.as_u8(),
+            Self::ResetSignal { .. } => SvcId::ResetSignal.as_u8(),
+            Self::WaitSynchronization { .. } => SvcId::WaitSynchronization.as_u8(),
+            Self::CancelSynchronization { .. } => SvcId::CancelSynchronization.as_u8(),
+            Self::ArbitrateLock { .. } => SvcId::ArbitrateLock.as_u8(),
+            Self::ArbitrateUnlock { .. } => SvcId::ArbitrateUnlock.as_u8(),
+            Self::WaitProcessWideKeyAtomic { .. } => SvcId::WaitProcessWideKeyAtomic.as_u8(),
+            Self::SignalProcessWideKey { .. } => SvcId::SignalProcessWideKey.as_u8(),
+            Self::GetSystemTick => SvcId::GetSystemTick.as_u8(),
+            Self::ConnectToNamedPort { .. } => SvcId::ConnectToNamedPort.as_u8(),
+            Self::SendSyncRequest { .. } => SvcId::SendSyncRequest.as_u8(),
+            Self::GetProcessId { .. } => SvcId::GetProcessId.as_u8(),
+            Self::GetThreadId { .. } => SvcId::GetThreadId.as_u8(),
+            Self::Break { .. } => SvcId::Break.as_u8(),
+            Self::OutputDebugString { .. } => SvcId::OutputDebugString.as_u8(),
+            Self::GetInfo { .. } => SvcId::GetInfo.as_u8(),
+            Self::Unknown { imm } => imm,
+        }
+    }
+}
+
+/// Output register payload returned alongside [`ResultCode`] from an SVC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvcPayload {
+    /// No additional output values.
+    None,
+    /// Single 64-bit output value (`X1`, e.g. `GetInfo`, `GetSystemTick`, `GetProcessId`, `GetThreadId`, `SetHeapSize`).
+    U64(u64),
+    /// Single 32-bit output value (`W1`, e.g. `GetThreadPriority`, `GetCurrentProcessorNumber`, `WaitSynchronization` index).
+    U32(u32),
+    /// Newly created 32-bit guest handle (`W1`).
+    Handle(GuestHandle),
+    /// `(ideal_core, affinity_mask)` returned by `svcGetThreadCoreMask`.
+    CoreMask {
+        /// Ideal CPU core.
+        ideal_core: u32,
+        /// Core affinity bitmask.
+        affinity_mask: u64,
+    },
+    /// `(MemoryInfo, PageInfo)` returned by `svcQueryMemory` (written to guest RAM outside lock).
+    QueryMemory {
+        /// Queried memory region metadata.
+        info: MemoryInfo,
+        /// Page info flags.
+        page_info: PageInfo,
+    },
+}
+
+/// Lock-free post-SVC side effect to execute outside `KernelLock` (`[B2]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SvcEffect {
+    /// No external action needed.
+    None,
+    /// Caller must run the 3-step `PendingZero` heap growth protocol outside `KernelLock`.
+    HeapGrowthRequired {
+        /// Target total heap size in bytes.
+        target_size: ByteLen,
+        /// Additional bytes to allocate and zero.
+        delta_bytes: ByteLen,
+    },
+    /// Caller must route an IPC `SendSyncRequest` using the guest TLS outside `KernelLock`.
+    IpcSendSyncRequest {
+        /// Validated kernel session object handle.
+        session: KernelObjectHandle,
+        /// Target named port.
+        port_name: String,
+    },
+    /// Calling thread requested process termination (`svcExitProcess`).
+    ProcessExited,
+    /// Guest triggered `svcBreak`.
+    BreakTriggered(BreakEvent),
+}
+
+/// Complete response from [`KernelState::dispatch_svc`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SvcResponse {
+    /// Horizon OS 32-bit result code (`W0`).
+    pub result: ResultCode,
+    /// Optional typed output register payload.
+    pub payload: SvcPayload,
+    /// Optional lock-free post-SVC effect.
+    pub effect: SvcEffect,
+}
+
+impl SvcResponse {
+    const fn ok(payload: SvcPayload) -> Self {
+        Self {
+            result: ResultCode::SUCCESS,
+            payload,
+            effect: SvcEffect::None,
+        }
+    }
+
+    const fn err(result: ResultCode) -> Self {
+        Self {
+            result,
+            payload: SvcPayload::None,
+            effect: SvcEffect::None,
+        }
+    }
+}
+
+/// Pure Layer 1 Horizon OS kernel state (`#![forbid(unsafe_code)]`).
+///
+/// Owns `KPageTable`, `PublishedPageTable`, `KHandleTable`, `KernelObjectStore`,
+/// `KernelScheduler`, `PlatformFacts`, `DramLayout`, SVC histogram, and bounded diagnostic logs.
+#[derive(Debug)]
+pub struct KernelState {
+    page_table: KPageTable,
+    published_page_table: PublishedPageTable,
+    handle_table: KHandleTable,
+    objects: KernelObjectStore,
+    scheduler: KernelScheduler,
+    platform: PlatformFacts,
+    dram_layout: DramLayout,
+    program_id: TitleId,
+    process_id: u64,
+    process_exited: bool,
+    system_tick: u64,
+    max_threads: u32,
+    active_thread_count: u32,
+    svc_counts: [u64; 256],
+    break_events: Vec<BreakEvent>,
+    debug_log: Vec<String>,
+    named_ports: BTreeMap<String, KernelObjectHandle>,
+}
+
+impl KernelState {
+    /// Constructs a new pure [`KernelState`] from validated [`KernelConfig`] and shared clock.
+    pub fn new(config: KernelConfig, clock: MappingEpochClock) -> Result<Self, ResultCode> {
+        let page_table =
+            KPageTable::new(config.page_table, clock).map_err(PageTableError::to_result_code)?;
+        let published_page_table = PublishedPageTable::new(MappingEpoch::ZERO);
+        let handle_table = KHandleTable::new(config.handle_table_size)
+            .map_err(HandleTableError::to_result_code)?;
+        let objects = SlotMap::with_max_slots(config.max_kernel_objects)
+            .ok_or(ResultCode::KERNEL_INVALID_ARGUMENT)?;
+        let scheduler = KernelScheduler::new(config.page_table.platform);
+
+        Ok(Self {
+            page_table,
+            published_page_table,
+            handle_table,
+            objects,
+            scheduler,
+            platform: config.page_table.platform,
+            dram_layout: config.page_table.dram_layout,
+            program_id: config.program_id,
+            process_id: config.process_id,
+            process_exited: false,
+            system_tick: 0,
+            max_threads: config.max_threads,
+            active_thread_count: 0,
+            svc_counts: [0; 256],
+            break_events: Vec::new(),
+            debug_log: Vec::new(),
+            named_ports: BTreeMap::new(),
+        })
+    }
+
+    /// Returns the immutable [`PlatformFacts`] for this kernel instance.
+    #[must_use]
+    pub const fn platform(&self) -> PlatformFacts {
+        self.platform
+    }
+
+    /// Returns the configured [`DramLayout`].
+    #[must_use]
+    pub const fn dram_layout(&self) -> DramLayout {
+        self.dram_layout
+    }
+
+    /// Returns a shared reference to the 39-bit [`KPageTable`].
+    #[must_use]
+    pub const fn page_table(&self) -> &KPageTable {
+        &self.page_table
+    }
+
+    /// Returns a mutable reference to the 39-bit [`KPageTable`].
+    #[must_use]
+    pub fn page_table_mut(&mut self) -> &mut KPageTable {
+        &mut self.page_table
+    }
+
+    /// Returns a shared reference to the [`PublishedPageTable`].
+    #[must_use]
+    pub const fn published_page_table(&self) -> &PublishedPageTable {
+        &self.published_page_table
+    }
+
+    /// Returns a mutable reference to the [`PublishedPageTable`].
+    #[must_use]
+    pub fn published_page_table_mut(&mut self) -> &mut PublishedPageTable {
+        &mut self.published_page_table
+    }
+
+    /// Returns a shared reference to the process [`KHandleTable`].
+    #[must_use]
+    pub const fn handle_table(&self) -> &KHandleTable {
+        &self.handle_table
+    }
+
+    /// Returns a mutable reference to the process [`KHandleTable`].
+    #[must_use]
+    pub fn handle_table_mut(&mut self) -> &mut KHandleTable {
+        &mut self.handle_table
+    }
+
+    /// Returns a shared reference to the generational [`KernelObjectStore`].
+    #[must_use]
+    pub const fn objects(&self) -> &KernelObjectStore {
+        &self.objects
+    }
+
+    /// Returns a mutable reference to the generational [`KernelObjectStore`].
+    #[must_use]
+    pub fn objects_mut(&mut self) -> &mut KernelObjectStore {
+        &mut self.objects
+    }
+
+    /// Returns a shared reference to the deterministic [`KernelScheduler`].
+    #[must_use]
+    pub const fn scheduler(&self) -> &KernelScheduler {
+        &self.scheduler
+    }
+
+    /// Returns a mutable reference to the deterministic [`KernelScheduler`].
+    #[must_use]
+    pub fn scheduler_mut(&mut self) -> &mut KernelScheduler {
+        &mut self.scheduler
+    }
+
+    /// Returns the 256-entry SVC call histogram (`svc_counts[imm]`).
+    #[must_use]
+    pub const fn svc_counts(&self) -> &[u64; 256] {
+        &self.svc_counts
+    }
+
+    /// Returns the bounded list of recorded `svcBreak` events.
+    #[must_use]
+    pub fn break_events(&self) -> &[BreakEvent] {
+        &self.break_events
+    }
+
+    /// Returns the bounded list of recorded `svcOutputDebugString` entries.
+    #[must_use]
+    pub fn debug_log(&self) -> &[String] {
+        &self.debug_log
+    }
+
+    /// Returns `true` if `svcExitProcess` has been invoked.
+    #[must_use]
+    pub const fn is_process_exited(&self) -> bool {
+        self.process_exited
+    }
+
+    /// Advances the monotonic guest system tick and wakes expired timers/waiters.
+    pub fn set_system_tick(&mut self, tick: u64) -> usize {
+        self.system_tick = self.system_tick.max(tick);
+        self.scheduler
+            .advance_tick(&mut self.objects, self.system_tick)
+    }
+
+    /// Registers a named HOS client port (e.g. `"sm:"`) connectable via `svcConnectToNamedPort`.
+    pub fn register_named_port(
+        &mut self,
+        name: impl Into<String>,
+        max_sessions: u32,
+    ) -> Result<KernelObjectHandle, ResultCode> {
+        let port_name = name.into();
+        let handle = self
+            .objects
+            .insert(KObject::ClientPort(KClientPort {
+                name: port_name.clone(),
+                max_sessions,
+                active_sessions: 0,
+            }))
+            .map_err(|_| ResultCode::KERNEL_OUT_OF_RESOURCE)?;
+        self.named_ports.insert(port_name, handle);
+        Ok(handle)
+    }
+
+    /// Dispatches a typed [`SvcRequest`] for `caller`, updating `svc_counts[imm]` on every call.
+    ///
+    /// Pass `user_mem = Some(...)` for user-mutex CAS SVCs (`ArbitrateLock`, `ArbitrateUnlock`,
+    /// `WaitProcessWideKeyAtomic`, `SignalProcessWideKey`).
+    pub fn dispatch_svc(
+        &mut self,
+        caller: KernelObjectHandle,
+        req: SvcRequest,
+        user_mem: Option<&mut dyn UserWordMemory>,
+    ) -> SvcResponse {
+        let imm = req.imm();
+        if let Some(slot) = self.svc_counts.get_mut(usize::from(imm)) {
+            *slot = slot.saturating_add(1);
+        }
+
+        match req {
+            SvcRequest::SetHeapSize { .. }
+            | SvcRequest::SetMemoryPermission { .. }
+            | SvcRequest::SetMemoryAttribute { .. }
+            | SvcRequest::MapMemory { .. }
+            | SvcRequest::UnmapMemory { .. }
+            | SvcRequest::QueryMemory { .. }
+            | SvcRequest::MapSharedMemory { .. }
+            | SvcRequest::UnmapSharedMemory { .. }
+            | SvcRequest::CreateTransferMemory { .. } => self.dispatch_memory_svc(&req),
+            SvcRequest::CreateThread(_)
+            | SvcRequest::StartThread { .. }
+            | SvcRequest::ExitThread
+            | SvcRequest::SleepThread { .. }
+            | SvcRequest::GetThreadPriority { .. }
+            | SvcRequest::SetThreadPriority { .. }
+            | SvcRequest::GetThreadCoreMask { .. }
+            | SvcRequest::SetThreadCoreMask { .. }
+            | SvcRequest::GetCurrentProcessorNumber
+            | SvcRequest::GetThreadId { .. } => self.dispatch_thread_svc(caller, &req),
+            SvcRequest::SignalEvent { .. }
+            | SvcRequest::ClearEvent { .. }
+            | SvcRequest::ResetSignal { .. }
+            | SvcRequest::WaitSynchronization { .. }
+            | SvcRequest::CancelSynchronization { .. } => self.dispatch_sync_svc(caller, req),
+            SvcRequest::ArbitrateLock { .. }
+            | SvcRequest::ArbitrateUnlock { .. }
+            | SvcRequest::WaitProcessWideKeyAtomic { .. }
+            | SvcRequest::SignalProcessWideKey { .. } => {
+                self.dispatch_user_mutex_svc(caller, &req, user_mem)
+            }
+            SvcRequest::ExitProcess
+            | SvcRequest::CloseHandle { .. }
+            | SvcRequest::GetSystemTick
+            | SvcRequest::ConnectToNamedPort { .. }
+            | SvcRequest::SendSyncRequest { .. }
+            | SvcRequest::GetProcessId { .. }
+            | SvcRequest::Break { .. }
+            | SvcRequest::OutputDebugString { .. }
+            | SvcRequest::GetInfo { .. } => self.dispatch_misc_svc(caller, req),
+            SvcRequest::Unknown { .. } => SvcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
+        }
+    }
+
+    fn dispatch_memory_svc(&mut self, req: &SvcRequest) -> SvcResponse {
+        match *req {
+            SvcRequest::SetHeapSize { size } => self.handle_set_heap_size(size),
+            SvcRequest::SetMemoryPermission {
+                addr,
+                size,
+                permission,
+            } => match self
+                .page_table
+                .set_memory_permission(addr, size, permission)
+            {
+                Ok(batch) => match self.published_page_table.apply_batch(&batch) {
+                    Ok(()) => SvcResponse::ok(SvcPayload::None),
+                    Err(e) => SvcResponse::err(e.to_result_code()),
+                },
+                Err(e) => SvcResponse::err(e.to_result_code()),
+            },
+            SvcRequest::SetMemoryAttribute {
+                addr,
+                size,
+                mask,
+                value,
+            } => match self
+                .page_table
+                .set_memory_attribute(addr, size, mask, value)
+            {
+                Ok(batch) => match self.published_page_table.apply_batch(&batch) {
+                    Ok(()) => SvcResponse::ok(SvcPayload::None),
+                    Err(e) => SvcResponse::err(e.to_result_code()),
+                },
+                Err(e) => SvcResponse::err(e.to_result_code()),
+            },
+            SvcRequest::MapMemory { dst, src, size } => {
+                match self.page_table.map_memory_alias(dst, src, size) {
+                    Ok((_, batch)) => match self.published_page_table.apply_batch(&batch) {
+                        Ok(()) => SvcResponse::ok(SvcPayload::None),
+                        Err(e) => SvcResponse::err(e.to_result_code()),
+                    },
+                    Err(e) => SvcResponse::err(e.to_result_code()),
+                }
+            }
+            SvcRequest::UnmapMemory { dst, src, size } => {
+                match self.page_table.unmap_memory_alias(dst, src, size) {
+                    Ok((_, batch)) => match self.published_page_table.apply_batch(&batch) {
+                        Ok(()) => SvcResponse::ok(SvcPayload::None),
+                        Err(e) => SvcResponse::err(e.to_result_code()),
+                    },
+                    Err(e) => SvcResponse::err(e.to_result_code()),
+                }
+            }
+            SvcRequest::QueryMemory { addr } => {
+                let (info, page_info) = self.page_table.query_memory(addr);
+                SvcResponse::ok(SvcPayload::QueryMemory { info, page_info })
+            }
+            SvcRequest::MapSharedMemory {
+                handle,
+                addr,
+                size,
+                permission,
+            } => self.handle_map_shared_memory(handle, addr, size, permission),
+            SvcRequest::UnmapSharedMemory { handle, addr, size } => {
+                self.handle_unmap_shared_memory(handle, addr, size)
+            }
+            SvcRequest::CreateTransferMemory {
+                addr,
+                size,
+                permission,
+            } => self.handle_create_transfer_memory(addr, size, permission),
+            _ => SvcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
+        }
+    }
+
+    fn handle_set_heap_size(&mut self, size: ByteLen) -> SvcResponse {
+        let cur = self.page_table.current_heap_size();
+        if size.get() > cur.get() {
+            let delta = size.get().saturating_sub(cur.get());
+            if size.get() > self.page_table.application_memory_limit().get() {
+                return SvcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
+            }
+            return SvcResponse {
+                result: ResultCode::SUCCESS,
+                payload: SvcPayload::U64(self.page_table.heap_region().start.get()),
+                effect: SvcEffect::HeapGrowthRequired {
+                    target_size: size,
+                    delta_bytes: ByteLen::new(delta),
+                },
+            };
+        }
+        match self.page_table.shrink_heap(size) {
+            Ok((HeapResizeOutcome { heap_base, .. }, batch)) => {
+                if let Some(b) = batch
+                    && let Err(e) = self.published_page_table.apply_batch(&b)
+                {
+                    return SvcResponse::err(e.to_result_code());
+                }
+                SvcResponse::ok(SvcPayload::U64(heap_base.get()))
+            }
+            Err(e) => SvcResponse::err(e.to_result_code()),
+        }
+    }
+
+    fn handle_map_shared_memory(
+        &mut self,
+        handle: u32,
+        addr: GuestVAddr,
+        size: ByteLen,
+        permission: MemoryPermission,
+    ) -> SvcResponse {
+        let Ok(obj_h) = self.handle_table.resolve_without_pseudo(handle) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        let Some(&KObject::SharedMemory(shm)) = self.objects.get(obj_h).ok() else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        if size != shm.size {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        if permission != shm.user_permission && permission != shm.owner_permission {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_NEW_MEMORY_PERMISSION);
+        }
+        let res = match self.page_table.reserve_fresh_pages(
+            addr,
+            shm.paddr,
+            size,
+            MemoryState::Shared,
+            permission,
+            KernelZeroKind::FreshAllocationZero,
+        ) {
+            Ok(r) => r,
+            Err(e) => return SvcResponse::err(e.to_result_code()),
+        };
+        let receipt = crate::page_table::ZeroedPhysicalReceipt {
+            paddr: res.paddr,
+            len: res.len,
+            kind: res.zero_kind,
+        };
+        match self.page_table.commit_fresh_pages(res, receipt) {
+            Ok(batch) => match self.published_page_table.apply_batch(&batch) {
+                Ok(()) => SvcResponse::ok(SvcPayload::None),
+                Err(e) => SvcResponse::err(e.to_result_code()),
+            },
+            Err((returned, e)) => {
+                let _ = self.page_table.abort_fresh_pages(returned);
+                SvcResponse::err(e.to_result_code())
+            }
+        }
+    }
+
+    fn handle_unmap_shared_memory(
+        &mut self,
+        handle: u32,
+        addr: GuestVAddr,
+        size: ByteLen,
+    ) -> SvcResponse {
+        let Ok(obj_h) = self.handle_table.resolve_without_pseudo(handle) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        let Some(&KObject::SharedMemory(shm)) = self.objects.get(obj_h).ok() else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        if size != shm.size {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        let (info, _) = self.page_table.query_memory(addr);
+        if info.state() != Some(MemoryState::Shared) {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+        }
+        SvcResponse::ok(SvcPayload::None)
+    }
+
+    fn handle_create_transfer_memory(
+        &mut self,
+        addr: GuestVAddr,
+        size: ByteLen,
+        permission: MemoryPermission,
+    ) -> SvcResponse {
+        if size.get() == 0 {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        if !permission.is_valid_user_reprotect() {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_NEW_MEMORY_PERMISSION);
+        }
+        let Ok(obj_h) = self
+            .objects
+            .insert(KObject::TransferMemory(KTransferMemory {
+                address: addr,
+                size,
+                permission,
+            }))
+        else {
+            return SvcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+        };
+        match self.handle_table.insert(obj_h) {
+            Ok(gh) => SvcResponse::ok(SvcPayload::Handle(gh)),
+            Err(e) => {
+                let _ = self.objects.remove(obj_h);
+                SvcResponse::err(e.to_result_code())
+            }
+        }
+    }
+
+    fn dispatch_thread_svc(&mut self, caller: KernelObjectHandle, req: &SvcRequest) -> SvcResponse {
+        match *req {
+            SvcRequest::CreateThread(params) => self.handle_create_thread(params),
+            SvcRequest::StartThread { handle } => {
+                let Ok(obj_h) = self.handle_table.resolve_without_pseudo(handle) else {
+                    return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+                };
+                result_to_empty_response(self.scheduler.start_thread(&mut self.objects, obj_h))
+            }
+            SvcRequest::ExitThread => match self.scheduler.exit_thread(&mut self.objects, caller) {
+                Ok(()) => {
+                    self.active_thread_count = self.active_thread_count.saturating_sub(1);
+                    SvcResponse::ok(SvcPayload::None)
+                }
+                Err(rc) => SvcResponse::err(rc),
+            },
+            SvcRequest::SleepThread { timeout_ns } => {
+                result_to_empty_response(self.scheduler.sleep_thread(
+                    &mut self.objects,
+                    caller,
+                    timeout_ns,
+                    self.system_tick,
+                    self.platform,
+                ))
+            }
+            SvcRequest::GetThreadPriority { handle } => {
+                self.query_thread_field(caller, handle, |t| SvcPayload::U32(u32::from(t.priority)))
+            }
+            SvcRequest::SetThreadPriority { handle, priority } => {
+                let Ok(obj_h) = self.resolve_thread_handle(caller, handle) else {
+                    return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+                };
+                result_to_empty_response(self.scheduler.set_thread_priority(
+                    &mut self.objects,
+                    obj_h,
+                    priority,
+                ))
+            }
+            SvcRequest::GetThreadCoreMask { handle } => {
+                self.query_thread_field(caller, handle, |t| SvcPayload::CoreMask {
+                    ideal_core: u32::from(t.ideal_core),
+                    affinity_mask: t.affinity_mask,
+                })
+            }
+            SvcRequest::SetThreadCoreMask {
+                handle,
+                ideal_core,
+                affinity_mask,
+            } => {
+                let Ok(obj_h) = self.resolve_thread_handle(caller, handle) else {
+                    return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+                };
+                result_to_empty_response(self.scheduler.set_thread_core_mask(
+                    &mut self.objects,
+                    obj_h,
+                    ideal_core,
+                    affinity_mask,
+                ))
+            }
+            SvcRequest::GetCurrentProcessorNumber => {
+                let core = self
+                    .objects
+                    .get(caller)
+                    .ok()
+                    .and_then(KObject::as_thread)
+                    .and_then(|t| t.current_core)
+                    .unwrap_or(0);
+                SvcResponse::ok(SvcPayload::U32(u32::from(core)))
+            }
+            SvcRequest::GetThreadId { handle } => {
+                self.query_thread_field(caller, handle, |t| SvcPayload::U64(t.thread_id))
+            }
+            _ => SvcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
+        }
+    }
+
+    fn handle_create_thread(&mut self, params: ThreadCreateParams) -> SvcResponse {
+        if self.active_thread_count >= self.max_threads {
+            return SvcResponse::err(ResultCode::KERNEL_LIMIT_REACHED);
+        }
+        let obj_h = match self.scheduler.create_thread(&mut self.objects, params) {
+            Ok(h) => h,
+            Err(rc) => return SvcResponse::err(rc),
+        };
+        match self.handle_table.insert(obj_h) {
+            Ok(gh) => {
+                self.active_thread_count = self.active_thread_count.saturating_add(1);
+                SvcResponse::ok(SvcPayload::Handle(gh))
+            }
+            Err(e) => {
+                let _ = self.objects.remove(obj_h);
+                SvcResponse::err(e.to_result_code())
+            }
+        }
+    }
+
+    fn query_thread_field<F>(&self, caller: KernelObjectHandle, handle: u32, f: F) -> SvcResponse
+    where
+        F: FnOnce(&crate::kernel_objects::KThread) -> SvcPayload,
+    {
+        let Ok(obj_h) = self.resolve_thread_handle(caller, handle) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        match self.objects.get(obj_h).ok().and_then(KObject::as_thread) {
+            Some(t) => SvcResponse::ok(f(t)),
+            None => SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE),
+        }
+    }
+
+    fn dispatch_sync_svc(&mut self, caller: KernelObjectHandle, req: SvcRequest) -> SvcResponse {
+        match req {
+            SvcRequest::SignalEvent { handle } => {
+                let Ok(obj_h) = self.handle_table.resolve_without_pseudo(handle) else {
+                    return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+                };
+                result_to_empty_response(self.scheduler.signal_event(&mut self.objects, obj_h))
+            }
+            SvcRequest::ClearEvent { handle } => {
+                let Ok(obj_h) = self.handle_table.resolve_without_pseudo(handle) else {
+                    return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+                };
+                result_to_empty_response(self.scheduler.clear_event(&mut self.objects, obj_h))
+            }
+            SvcRequest::ResetSignal { handle } => {
+                let Ok(obj_h) = self.handle_table.resolve_without_pseudo(handle) else {
+                    return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+                };
+                result_to_empty_response(self.scheduler.reset_signal(&mut self.objects, obj_h))
+            }
+            SvcRequest::WaitSynchronization {
+                handles,
+                timeout_ns,
+            } => {
+                let mut resolved = Vec::with_capacity(handles.len());
+                for raw in handles {
+                    match self.handle_table.resolve_without_pseudo(raw) {
+                        Ok(h) => resolved.push(h),
+                        Err(e) => return SvcResponse::err(e.to_result_code()),
+                    }
+                }
+                match self.scheduler.wait_synchronization(
+                    &mut self.objects,
+                    caller,
+                    &resolved,
+                    timeout_ns,
+                    self.system_tick,
+                    self.platform,
+                ) {
+                    Ok(WaitSyncOutcome::Signaled(idx)) => SvcResponse::ok(SvcPayload::U32(idx)),
+                    Ok(WaitSyncOutcome::Blocked) => SvcResponse::ok(SvcPayload::None),
+                    Err(rc) => SvcResponse::err(rc),
+                }
+            }
+            SvcRequest::CancelSynchronization { handle } => {
+                let Ok(obj_h) = self.resolve_thread_handle(caller, handle) else {
+                    return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+                };
+                result_to_empty_response(
+                    self.scheduler
+                        .cancel_synchronization(&mut self.objects, obj_h),
+                )
+            }
+            _ => SvcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
+        }
+    }
+
+    fn dispatch_user_mutex_svc(
+        &mut self,
+        caller: KernelObjectHandle,
+        req: &SvcRequest,
+        user_mem: Option<&mut dyn UserWordMemory>,
+    ) -> SvcResponse {
+        let Some(mem) = user_mem else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        match *req {
+            SvcRequest::ArbitrateLock {
+                holding_handle,
+                mutex_addr,
+                requesting_handle,
+            } => match arbitrate_lock(
+                &mut self.scheduler,
+                &mut self.objects,
+                mem,
+                caller,
+                holding_handle,
+                mutex_addr,
+                requesting_handle,
+            ) {
+                Ok(_) => SvcResponse::ok(SvcPayload::None),
+                Err(rc) => SvcResponse::err(rc),
+            },
+            SvcRequest::ArbitrateUnlock { mutex_addr } => {
+                match arbitrate_unlock(&mut self.scheduler, &mut self.objects, mem, mutex_addr) {
+                    Ok(_) => SvcResponse::ok(SvcPayload::None),
+                    Err(rc) => SvcResponse::err(rc),
+                }
+            }
+            SvcRequest::WaitProcessWideKeyAtomic {
+                mutex_addr,
+                condvar_addr,
+                thread_handle,
+                timeout_ns,
+            } => {
+                let params = WaitProcessWideKeyParams {
+                    current_thread: caller,
+                    mutex_addr,
+                    condvar_addr,
+                    current_guest_handle: thread_handle,
+                    timeout_ns,
+                    now_tick: self.system_tick,
+                    platform: self.platform,
+                };
+                result_to_empty_response(wait_process_wide_key_atomic(
+                    &mut self.scheduler,
+                    &mut self.objects,
+                    mem,
+                    params,
+                ))
+            }
+            SvcRequest::SignalProcessWideKey {
+                condvar_addr,
+                count,
+            } => match signal_process_wide_key(
+                &mut self.scheduler,
+                &mut self.objects,
+                mem,
+                condvar_addr,
+                count,
+            ) {
+                Ok(_) => SvcResponse::ok(SvcPayload::None),
+                Err(rc) => SvcResponse::err(rc),
+            },
+            _ => SvcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
+        }
+    }
+
+    fn dispatch_misc_svc(&mut self, caller: KernelObjectHandle, req: SvcRequest) -> SvcResponse {
+        match req {
+            SvcRequest::ExitProcess => {
+                self.process_exited = true;
+                SvcResponse {
+                    result: ResultCode::SUCCESS,
+                    payload: SvcPayload::None,
+                    effect: SvcEffect::ProcessExited,
+                }
+            }
+            SvcRequest::CloseHandle { handle } => match self.handle_table.remove(handle) {
+                Ok(_) => SvcResponse::ok(SvcPayload::None),
+                Err(e) => SvcResponse::err(e.to_result_code()),
+            },
+            SvcRequest::GetSystemTick => SvcResponse::ok(SvcPayload::U64(self.system_tick)),
+            SvcRequest::ConnectToNamedPort { name } => self.handle_connect_to_named_port(&name),
+            SvcRequest::SendSyncRequest { session_handle } => {
+                self.handle_send_sync_request(session_handle)
+            }
+            SvcRequest::GetProcessId { handle } => match self.handle_table.resolve(handle) {
+                Ok(ResolvedHandle::CurrentProcess | ResolvedHandle::CurrentThread) => {
+                    SvcResponse::ok(SvcPayload::U64(self.process_id))
+                }
+                Ok(ResolvedHandle::Object(obj_h)) => {
+                    if self
+                        .objects
+                        .get(obj_h)
+                        .ok()
+                        .and_then(KObject::as_thread)
+                        .is_some()
+                    {
+                        SvcResponse::ok(SvcPayload::U64(self.process_id))
+                    } else {
+                        SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE)
+                    }
+                }
+                Err(e) => SvcResponse::err(e.to_result_code()),
+            },
+            SvcRequest::Break {
+                reason,
+                address,
+                size,
+            } => {
+                let ev = BreakEvent {
+                    reason,
+                    address,
+                    size,
+                };
+                if self.break_events.len() < MAX_BREAK_EVENTS {
+                    self.break_events.push(ev);
+                }
+                SvcResponse {
+                    result: ResultCode::SUCCESS,
+                    payload: SvcPayload::None,
+                    effect: SvcEffect::BreakTriggered(ev),
+                }
+            }
+            SvcRequest::OutputDebugString { bytes } => {
+                if self.debug_log.len() < MAX_DEBUG_LOG_ENTRIES {
+                    let capped = bytes
+                        .get(..bytes.len().min(MAX_DEBUG_STRING_BYTES))
+                        .unwrap_or(&[]);
+                    self.debug_log
+                        .push(String::from_utf8_lossy(capped).into_owned());
+                }
+                SvcResponse::ok(SvcPayload::None)
+            }
+            SvcRequest::GetInfo {
+                info_type,
+                handle,
+                info_sub_id,
+            } => self.handle_get_info(caller, info_type, handle, info_sub_id),
+            _ => SvcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
+        }
+    }
+
+    fn handle_connect_to_named_port(&mut self, name: &str) -> SvcResponse {
+        let Some(&port_h) = self.named_ports.get(name) else {
+            return SvcResponse::err(ResultCode::KERNEL_NOT_FOUND);
+        };
+        let port_name = match self.objects.get_mut(port_h) {
+            Ok(KObject::ClientPort(port)) => {
+                if port.active_sessions >= port.max_sessions {
+                    return SvcResponse::err(ResultCode::KERNEL_OUT_OF_SESSIONS);
+                }
+                port.active_sessions = port.active_sessions.saturating_add(1);
+                port.name.clone()
+            }
+            _ => return SvcResponse::err(ResultCode::KERNEL_PORT_CLOSED),
+        };
+        let Ok(sess_h) = self.objects.insert(KObject::ClientSession(KClientSession {
+            port_name,
+            closed: false,
+        })) else {
+            return SvcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+        };
+        match self.handle_table.insert(sess_h) {
+            Ok(gh) => SvcResponse::ok(SvcPayload::Handle(gh)),
+            Err(e) => {
+                let _ = self.objects.remove(sess_h);
+                SvcResponse::err(e.to_result_code())
+            }
+        }
+    }
+
+    fn handle_send_sync_request(&self, session_handle: u32) -> SvcResponse {
+        let Ok(obj_h) = self.handle_table.resolve_without_pseudo(session_handle) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        match self.objects.get(obj_h) {
+            Ok(KObject::ClientSession(sess)) if !sess.closed => SvcResponse {
+                result: ResultCode::SUCCESS,
+                payload: SvcPayload::None,
+                effect: SvcEffect::IpcSendSyncRequest {
+                    session: obj_h,
+                    port_name: sess.port_name.clone(),
+                },
+            },
+            Ok(KObject::ClientSession(_)) => SvcResponse::err(ResultCode::KERNEL_SESSION_CLOSED),
+            _ => SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE),
+        }
+    }
+
+    fn handle_get_info(
+        &self,
+        _caller: KernelObjectHandle,
+        raw_info_type: u32,
+        handle: u32,
+        info_sub_id: u64,
+    ) -> SvcResponse {
+        let Some(info_type) = InfoType::from_raw(raw_info_type) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+        };
+
+        if info_type == InfoType::RandomEntropy {
+            if handle != 0 {
+                return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+            }
+            if info_sub_id > 3 {
+                return SvcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION);
+            }
+            let entropy = 0x5649_4245_5244_454Eu64.wrapping_mul(info_sub_id.wrapping_add(1))
+                ^ self.program_id.get();
+            return SvcResponse::ok(SvcPayload::U64(entropy));
+        }
+
+        if info_sub_id != 0 {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION);
+        }
+
+        if handle != 0
+            && !matches!(
+                self.handle_table.resolve(handle),
+                Ok(ResolvedHandle::CurrentProcess)
+            )
+        {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        }
+
+        let value = match info_type {
+            InfoType::CoreMask => valid_core_mask(self.platform.application_cores),
+            InfoType::PriorityMask => u64::MAX,
+            InfoType::AliasRegionAddress => self.page_table.alias_region().start.get(),
+            InfoType::AliasRegionSize => self.page_table.alias_region().size.get(),
+            InfoType::HeapRegionAddress => self.page_table.heap_region().start.get(),
+            InfoType::HeapRegionSize => self.page_table.heap_region().size.get(),
+            InfoType::TotalMemorySize | InfoType::TotalNonSystemMemorySize => {
+                self.page_table.application_memory_limit().get()
+            }
+            InfoType::UsedMemorySize | InfoType::UsedNonSystemMemorySize => {
+                self.page_table.current_heap_size().get()
+            }
+            InfoType::DebuggerAttached | InfoType::RandomEntropy => 0,
+            InfoType::AslrRegionAddress => HOS_ASLR_START_39,
+            InfoType::AslrRegionSize => self
+                .page_table
+                .address_limit()
+                .saturating_sub(HOS_ASLR_START_39),
+            InfoType::StackRegionAddress => self.page_table.stack_region().start.get(),
+            InfoType::StackRegionSize => self.page_table.stack_region().size.get(),
+            InfoType::ProgramId => self.program_id.get(),
+            InfoType::IsApplication => 1,
+            InfoType::FreeThreadCount => {
+                u64::from(self.max_threads.saturating_sub(self.active_thread_count))
+            }
+        };
+        SvcResponse::ok(SvcPayload::U64(value))
+    }
+
+    fn resolve_thread_handle(
+        &self,
+        caller: KernelObjectHandle,
+        raw: u32,
+    ) -> Result<KernelObjectHandle, ResultCode> {
+        match self.handle_table.resolve(raw) {
+            Ok(ResolvedHandle::CurrentThread) => Ok(caller),
+            Ok(ResolvedHandle::Object(h)) => Ok(h),
+            Ok(ResolvedHandle::CurrentProcess) | Err(_) => Err(ResultCode::KERNEL_INVALID_HANDLE),
+        }
+    }
+}
+
+const fn result_to_empty_response(res: Result<(), ResultCode>) -> SvcResponse {
+    match res {
+        Ok(()) => SvcResponse::ok(SvcPayload::None),
+        Err(rc) => SvcResponse::err(rc),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_hw_spec::{DramLayout, PlatformFacts};
+    use viberden_memory_model::MappingEpochClock;
+    use viberden_types::{ByteLen, GuestVAddr, TitleId};
+
+    use super::{
+        BreakEvent, InfoType, KernelConfig, KernelState, SvcEffect, SvcId, SvcPayload, SvcRequest,
+    };
+    use crate::handle_table::{PSEUDO_HANDLE_CURRENT_PROCESS, PSEUDO_HANDLE_CURRENT_THREAD};
+    use crate::kernel_objects::DEFAULT_MAX_KERNEL_OBJECTS;
+    use crate::memory_types::{AddressSpaceKind, MemoryPermission, MemoryState, RegionBounds};
+    use crate::page_table::{DEFAULT_MAX_VM_REGIONS, HOS_ASLR_START_39, PageTableConfig};
+    use crate::result::ResultCode;
+    use crate::scheduler::ThreadCreateParams;
+
+    fn make_kernel(
+        platform: PlatformFacts,
+        dram_layout: DramLayout,
+    ) -> (KernelState, viberden_types::KernelObjectHandle) {
+        let cfg = KernelConfig {
+            page_table: PageTableConfig {
+                address_space_kind: AddressSpaceKind::Bit64,
+                platform,
+                dram_layout,
+                code_range: RegionBounds::new(
+                    GuestVAddr::new(HOS_ASLR_START_39),
+                    ByteLen::new(0x40_0000),
+                ),
+                max_regions: DEFAULT_MAX_VM_REGIONS,
+            },
+            handle_table_size: 256,
+            max_kernel_objects: DEFAULT_MAX_KERNEL_OBJECTS,
+            max_threads: 64,
+            program_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+            process_id: 42,
+        };
+        let mut kernel = KernelState::new(cfg, MappingEpochClock::new()).unwrap();
+        let main_thread = kernel
+            .scheduler
+            .create_thread(
+                &mut kernel.objects,
+                ThreadCreateParams {
+                    entry: GuestVAddr::new(HOS_ASLR_START_39),
+                    arg: 0,
+                    stack_top: GuestVAddr::new(0x1_0000_0000),
+                    tls_addr: GuestVAddr::new(0x1_0001_0000),
+                    priority: 44,
+                    ideal_core: 0,
+                    affinity_mask: 0,
+                },
+            )
+            .unwrap();
+        kernel.active_thread_count = 1;
+        kernel
+            .scheduler
+            .start_thread(&mut kernel.objects, main_thread)
+            .unwrap();
+        (kernel, main_thread)
+    }
+
+    fn get_info(
+        k: &mut KernelState,
+        t: viberden_types::KernelObjectHandle,
+        ty: u32,
+        h: u32,
+        sub: u64,
+    ) -> crate::svc::SvcResponse {
+        k.dispatch_svc(
+            t,
+            SvcRequest::GetInfo {
+                info_type: ty,
+                handle: h,
+                info_sub_id: sub,
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn svc_get_info_derives_switch1_and_switch2_values_from_platform_facts() {
+        let (mut k1, t1) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let (mut k2, t2) = make_kernel(PlatformFacts::SWITCH2, DramLayout::Gb12);
+
+        assert_eq!(
+            get_info(
+                &mut k1,
+                t1,
+                InfoType::CoreMask as u32,
+                PSEUDO_HANDLE_CURRENT_PROCESS,
+                0
+            )
+            .payload,
+            SvcPayload::U64(0x0F)
+        );
+        assert_eq!(
+            get_info(
+                &mut k2,
+                t2,
+                InfoType::CoreMask as u32,
+                PSEUDO_HANDLE_CURRENT_PROCESS,
+                0
+            )
+            .payload,
+            SvcPayload::U64(0x3F)
+        );
+        assert_eq!(
+            get_info(
+                &mut k1,
+                t1,
+                InfoType::TotalMemorySize as u32,
+                PSEUDO_HANDLE_CURRENT_PROCESS,
+                0,
+            )
+            .payload,
+            SvcPayload::U64(
+                PlatformFacts::SWITCH1
+                    .application_memory_bytes(DramLayout::Gb4)
+                    .unwrap()
+                    .get()
+            )
+        );
+        assert_eq!(
+            get_info(
+                &mut k2,
+                t2,
+                InfoType::TotalMemorySize as u32,
+                PSEUDO_HANDLE_CURRENT_PROCESS,
+                0,
+            )
+            .payload,
+            SvcPayload::U64(
+                PlatformFacts::SWITCH2
+                    .application_memory_bytes(DramLayout::Gb12)
+                    .unwrap()
+                    .get()
+            )
+        );
+        assert_eq!(
+            get_info(
+                &mut k2,
+                t2,
+                InfoType::ProgramId as u32,
+                PSEUDO_HANDLE_CURRENT_PROCESS,
+                0
+            )
+            .payload,
+            SvcPayload::U64(0x0400_A3A0_1EE4_C000)
+        );
+        assert_eq!(
+            get_info(
+                &mut k2,
+                t2,
+                InfoType::FreeThreadCount as u32,
+                PSEUDO_HANDLE_CURRENT_PROCESS,
+                0,
+            )
+            .payload,
+            SvcPayload::U64(63)
+        );
+        assert_eq!(
+            get_info(&mut k2, t2, InfoType::RandomEntropy as u32, 0, 2).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            get_info(&mut k2, t2, 999, PSEUDO_HANDLE_CURRENT_PROCESS, 0).result,
+            ResultCode::KERNEL_INVALID_ENUM_VALUE
+        );
+        assert_eq!(
+            get_info(
+                &mut k2,
+                t2,
+                InfoType::CoreMask as u32,
+                PSEUDO_HANDLE_CURRENT_PROCESS,
+                1
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_COMBINATION
+        );
+    }
+
+    #[test]
+    fn core_svc_dispatch_histogram_memory_and_unknown_svc() {
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+
+        assert_eq!(SvcId::from_imm(0x01), Some(SvcId::SetHeapSize));
+        assert_eq!(SvcId::from_imm(0x21), Some(SvcId::SendSyncRequest));
+        assert_eq!(SvcId::from_imm(0x29), Some(SvcId::GetInfo));
+        assert_eq!(SvcId::from_imm(0xFF), None);
+
+        let unk = k.dispatch_svc(main_t, SvcRequest::Unknown { imm: 0xEE }, None);
+        assert_eq!(unk.result, ResultCode::KERNEL_NOT_IMPLEMENTED);
+        assert_eq!(k.svc_counts()[0xEE], 1);
+
+        let q = k.dispatch_svc(
+            main_t,
+            SvcRequest::QueryMemory {
+                addr: GuestVAddr::new(HOS_ASLR_START_39),
+            },
+            None,
+        );
+        assert_eq!(q.result, ResultCode::SUCCESS);
+        match q.payload {
+            SvcPayload::QueryMemory { info, .. } => {
+                assert_eq!(info.state(), Some(MemoryState::Free));
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        let grow = k.dispatch_svc(
+            main_t,
+            SvcRequest::SetHeapSize {
+                size: ByteLen::new(0x20_0000),
+            },
+            None,
+        );
+        assert_eq!(grow.result, ResultCode::SUCCESS);
+        assert_eq!(
+            grow.effect,
+            SvcEffect::HeapGrowthRequired {
+                target_size: ByteLen::new(0x20_0000),
+                delta_bytes: ByteLen::new(0x20_0000),
+            }
+        );
+
+        let tmem = k.dispatch_svc(
+            main_t,
+            SvcRequest::CreateTransferMemory {
+                addr: GuestVAddr::new(0x2000_0000),
+                size: ByteLen::new(0x1000),
+                permission: MemoryPermission::READ_WRITE,
+            },
+            None,
+        );
+        let tmem_h = match tmem.payload {
+            SvcPayload::Handle(h) => h.raw(),
+            other => panic!("expected handle, got {other:?}"),
+        };
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::CloseHandle { handle: tmem_h }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn core_svc_dispatch_threads_ports_debug_break_and_exit() {
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+
+        let prio = k.dispatch_svc(
+            main_t,
+            SvcRequest::GetThreadPriority {
+                handle: PSEUDO_HANDLE_CURRENT_THREAD,
+            },
+            None,
+        );
+        assert_eq!(prio.payload, SvcPayload::U32(44));
+
+        k.set_system_tick(12_345);
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::GetSystemTick, None)
+                .payload,
+            SvcPayload::U64(12_345)
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::GetProcessId {
+                    handle: PSEUDO_HANDLE_CURRENT_PROCESS,
+                },
+                None,
+            )
+            .payload,
+            SvcPayload::U64(42)
+        );
+
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::OutputDebugString {
+                    bytes: b"hello hos".to_vec(),
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(k.debug_log(), &["hello hos"]);
+
+        let brk = k.dispatch_svc(
+            main_t,
+            SvcRequest::Break {
+                reason: 2,
+                address: 0x1000,
+                size: 4,
+            },
+            None,
+        );
+        assert_eq!(
+            brk.effect,
+            SvcEffect::BreakTriggered(BreakEvent {
+                reason: 2,
+                address: 0x1000,
+                size: 4,
+            })
+        );
+        assert_eq!(k.break_events().len(), 1);
+
+        k.register_named_port("sm:", 4).unwrap();
+        let conn = k.dispatch_svc(
+            main_t,
+            SvcRequest::ConnectToNamedPort {
+                name: String::from("sm:"),
+            },
+            None,
+        );
+        let sess_handle = match conn.payload {
+            SvcPayload::Handle(h) => h.raw(),
+            other => panic!("expected handle, got {other:?}"),
+        };
+        let ipc = k.dispatch_svc(
+            main_t,
+            SvcRequest::SendSyncRequest {
+                session_handle: sess_handle,
+            },
+            None,
+        );
+        assert_eq!(ipc.result, ResultCode::SUCCESS);
+        assert!(matches!(
+            ipc.effect,
+            SvcEffect::IpcSendSyncRequest { ref port_name, .. } if port_name == "sm:"
+        ));
+
+        assert!(!k.is_process_exited());
+        let exit = k.dispatch_svc(main_t, SvcRequest::ExitProcess, None);
+        assert_eq!(exit.effect, SvcEffect::ProcessExited);
+        assert!(k.is_process_exited());
+        assert_eq!(k.svc_counts()[SvcId::ExitProcess.as_u8() as usize], 1);
+    }
+
+    #[test]
+    fn all_svc_ids_and_info_types_round_trip_and_validate_bounds() {
+        let all_svcs = [
+            SvcId::SetHeapSize,
+            SvcId::SetMemoryPermission,
+            SvcId::SetMemoryAttribute,
+            SvcId::MapMemory,
+            SvcId::UnmapMemory,
+            SvcId::QueryMemory,
+            SvcId::ExitProcess,
+            SvcId::CreateThread,
+            SvcId::StartThread,
+            SvcId::ExitThread,
+            SvcId::SleepThread,
+            SvcId::GetThreadPriority,
+            SvcId::SetThreadPriority,
+            SvcId::GetThreadCoreMask,
+            SvcId::SetThreadCoreMask,
+            SvcId::GetCurrentProcessorNumber,
+            SvcId::SignalEvent,
+            SvcId::ClearEvent,
+            SvcId::MapSharedMemory,
+            SvcId::UnmapSharedMemory,
+            SvcId::CreateTransferMemory,
+            SvcId::CloseHandle,
+            SvcId::ResetSignal,
+            SvcId::WaitSynchronization,
+            SvcId::CancelSynchronization,
+            SvcId::ArbitrateLock,
+            SvcId::ArbitrateUnlock,
+            SvcId::WaitProcessWideKeyAtomic,
+            SvcId::SignalProcessWideKey,
+            SvcId::GetSystemTick,
+            SvcId::ConnectToNamedPort,
+            SvcId::SendSyncRequest,
+            SvcId::GetProcessId,
+            SvcId::GetThreadId,
+            SvcId::Break,
+            SvcId::OutputDebugString,
+            SvcId::GetInfo,
+        ];
+        for id in all_svcs {
+            assert_eq!(SvcId::from_imm(id.as_u8()), Some(id));
+        }
+
+        let (mut k, t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let non_entropy_infos = [
+            InfoType::CoreMask,
+            InfoType::PriorityMask,
+            InfoType::AliasRegionAddress,
+            InfoType::AliasRegionSize,
+            InfoType::HeapRegionAddress,
+            InfoType::HeapRegionSize,
+            InfoType::TotalMemorySize,
+            InfoType::UsedMemorySize,
+            InfoType::DebuggerAttached,
+            InfoType::AslrRegionAddress,
+            InfoType::AslrRegionSize,
+            InfoType::StackRegionAddress,
+            InfoType::StackRegionSize,
+            InfoType::ProgramId,
+            InfoType::TotalNonSystemMemorySize,
+            InfoType::UsedNonSystemMemorySize,
+            InfoType::IsApplication,
+            InfoType::FreeThreadCount,
+        ];
+        for ty in non_entropy_infos {
+            assert_eq!(InfoType::from_raw(ty as u32), Some(ty));
+            assert_eq!(
+                get_info(&mut k, t, ty as u32, PSEUDO_HANDLE_CURRENT_PROCESS, 0).result,
+                ResultCode::SUCCESS
+            );
+        }
+        assert_eq!(
+            get_info(&mut k, t, InfoType::IsApplication as u32, 0, 0).payload,
+            SvcPayload::U64(1)
+        );
+        assert_eq!(
+            get_info(&mut k, t, InfoType::IsApplication as u32, 0x1234, 0).result,
+            ResultCode::KERNEL_INVALID_HANDLE
+        );
+        let expected_ent3 = 0x5649_4245_5244_454Eu64.wrapping_mul(4) ^ 0x0400_A3A0_1EE4_C000;
+        assert_eq!(
+            get_info(&mut k, t, InfoType::RandomEntropy as u32, 0, 3).payload,
+            SvcPayload::U64(expected_ent3)
+        );
+        assert_eq!(
+            get_info(&mut k, t, InfoType::RandomEntropy as u32, 0, 4).result,
+            ResultCode::KERNEL_INVALID_COMBINATION
+        );
+        assert_eq!(
+            get_info(&mut k, t, InfoType::RandomEntropy as u32, 1, 0).result,
+            ResultCode::KERNEL_INVALID_HANDLE
+        );
+    }
+
+    #[test]
+    fn memory_svcs_cover_heap_limits_reprotect_and_alias() {
+        let (mut k, t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let heap_base = k.page_table().heap_region().start;
+        let limit = k.page_table().application_memory_limit();
+
+        let zero = k.dispatch_svc(
+            t,
+            SvcRequest::SetHeapSize {
+                size: ByteLen::ZERO,
+            },
+            None,
+        );
+        assert_eq!(zero.result, ResultCode::SUCCESS);
+        assert_eq!(zero.effect, SvcEffect::None);
+        assert_eq!(zero.payload, SvcPayload::U64(heap_base.get()));
+        assert_eq!(
+            k.dispatch_svc(t, SvcRequest::SetHeapSize { size: limit }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                t,
+                SvcRequest::SetHeapSize {
+                    size: ByteLen::new(limit.get().saturating_add(0x20_0000)),
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_OUT_OF_MEMORY
+        );
+    }
+
+    #[test]
+    fn memory_svcs_cover_reprotect_attribute_and_alias() {
+        use crate::memory_types::MemoryAttribute;
+        use viberden_types::GuestPAddr;
+
+        let (mut k, t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let src_va = GuestVAddr::new(HOS_ASLR_START_39);
+        let res = k
+            .page_table_mut()
+            .reserve_fresh_pages(
+                src_va,
+                GuestPAddr::new(0x10_0000),
+                ByteLen::new(0x1000),
+                MemoryState::CodeData,
+                MemoryPermission::READ_WRITE,
+                viberden_memory_model::KernelZeroKind::FreshAllocationZero,
+            )
+            .unwrap();
+        let batch = k
+            .page_table_mut()
+            .commit_fresh_pages(
+                res,
+                crate::page_table::ZeroedPhysicalReceipt {
+                    paddr: res.paddr,
+                    len: res.len,
+                    kind: res.zero_kind,
+                },
+            )
+            .unwrap();
+        k.published_page_table_mut().apply_batch(&batch).unwrap();
+
+        let dst_va = k.page_table().stack_region().start;
+        assert_eq!(
+            k.dispatch_svc(
+                t,
+                SvcRequest::MapMemory {
+                    dst: dst_va,
+                    src: src_va,
+                    size: ByteLen::new(0x1000),
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                t,
+                SvcRequest::UnmapMemory {
+                    dst: dst_va,
+                    src: src_va,
+                    size: ByteLen::new(0x1000),
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                t,
+                SvcRequest::SetMemoryPermission {
+                    addr: src_va,
+                    size: ByteLen::new(0x1000),
+                    permission: MemoryPermission::READ,
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                t,
+                SvcRequest::SetMemoryAttribute {
+                    addr: src_va,
+                    size: ByteLen::new(0x1000),
+                    mask: MemoryAttribute::UNCACHED,
+                    value: MemoryAttribute::UNCACHED,
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn shared_memory_and_bounded_log_svcs_validate_all_edges() {
+        use crate::kernel_objects::{KObject, KSharedMemory};
+        use viberden_types::GuestPAddr;
+
+        let (mut k, t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let shm_obj = k
+            .objects_mut()
+            .insert(KObject::SharedMemory(KSharedMemory {
+                paddr: GuestPAddr::new(0x20_0000),
+                size: ByteLen::new(0x1000),
+                owner_permission: MemoryPermission::READ_WRITE,
+                user_permission: MemoryPermission::READ,
+            }))
+            .unwrap();
+        let shm_h = k.handle_table_mut().insert(shm_obj).unwrap().raw();
+        let shm_va = k.page_table().kernel_map_region().start;
+
+        assert_eq!(
+            k.dispatch_svc(
+                t,
+                SvcRequest::MapSharedMemory {
+                    handle: shm_h,
+                    addr: shm_va,
+                    size: ByteLen::new(0x2000),
+                    permission: MemoryPermission::READ,
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_SIZE
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                t,
+                SvcRequest::MapSharedMemory {
+                    handle: shm_h,
+                    addr: shm_va,
+                    size: ByteLen::new(0x1000),
+                    permission: MemoryPermission::NONE,
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_NEW_MEMORY_PERMISSION
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                t,
+                SvcRequest::UnmapSharedMemory {
+                    handle: shm_h,
+                    addr: shm_va,
+                    size: ByteLen::new(0x1000),
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                t,
+                SvcRequest::MapSharedMemory {
+                    handle: shm_h,
+                    addr: shm_va,
+                    size: ByteLen::new(0x1000),
+                    permission: MemoryPermission::READ,
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                t,
+                SvcRequest::UnmapSharedMemory {
+                    handle: shm_h,
+                    addr: shm_va,
+                    size: ByteLen::new(0x2000),
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_SIZE
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                t,
+                SvcRequest::UnmapSharedMemory {
+                    handle: shm_h,
+                    addr: shm_va,
+                    size: ByteLen::new(0x1000),
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn closed_session_and_bounded_break_debug_caps_are_enforced() {
+        use crate::kernel_objects::KObject;
+
+        let (mut k, t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        k.register_named_port("closed:", 1).unwrap();
+        let conn = k.dispatch_svc(
+            t,
+            SvcRequest::ConnectToNamedPort {
+                name: String::from("closed:"),
+            },
+            None,
+        );
+        let sess_raw = match conn.payload {
+            SvcPayload::Handle(h) => h.raw(),
+            other => panic!("expected handle, got {other:?}"),
+        };
+        let sess_obj = k.handle_table().resolve_without_pseudo(sess_raw).unwrap();
+        if let Ok(KObject::ClientSession(s)) = k.objects_mut().get_mut(sess_obj) {
+            s.closed = true;
+        }
+        assert_eq!(
+            k.dispatch_svc(
+                t,
+                SvcRequest::SendSyncRequest {
+                    session_handle: sess_raw
+                },
+                None
+            )
+            .result,
+            ResultCode::KERNEL_SESSION_CLOSED
+        );
+        for _ in 0..=super::MAX_BREAK_EVENTS {
+            let _ = k.dispatch_svc(
+                t,
+                SvcRequest::Break {
+                    reason: 1,
+                    address: 0,
+                    size: 0,
+                },
+                None,
+            );
+        }
+        assert_eq!(k.break_events().len(), super::MAX_BREAK_EVENTS);
+        for _ in 0..=super::MAX_DEBUG_LOG_ENTRIES {
+            let _ = k.dispatch_svc(
+                t,
+                SvcRequest::OutputDebugString {
+                    bytes: b"x".to_vec(),
+                },
+                None,
+            );
+        }
+        assert_eq!(k.debug_log().len(), super::MAX_DEBUG_LOG_ENTRIES);
+    }
+
+    #[test]
+    fn thread_svcs_dispatch_cleanly() {
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        k.max_threads = 2;
+
+        let t_params = ThreadCreateParams {
+            entry: GuestVAddr::new(HOS_ASLR_START_39),
+            arg: 0,
+            stack_top: GuestVAddr::new(0x1_0000_0000),
+            tls_addr: GuestVAddr::new(0x1_0002_0000),
+            priority: 40,
+            ideal_core: 1,
+            affinity_mask: 0b1111,
+        };
+        let t2_h = match k
+            .dispatch_svc(main_t, SvcRequest::CreateThread(t_params), None)
+            .payload
+        {
+            SvcPayload::Handle(h) => h.raw(),
+            other => panic!("expected thread handle, got {other:?}"),
+        };
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::CreateThread(t_params), None)
+                .result,
+            ResultCode::KERNEL_LIMIT_REACHED
+        );
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::StartThread { handle: t2_h }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::SetThreadPriority {
+                    handle: t2_h,
+                    priority: 30
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::GetThreadCoreMask { handle: t2_h }, None)
+                .payload,
+            SvcPayload::CoreMask {
+                ideal_core: 1,
+                affinity_mask: 0b1111
+            }
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::SetThreadCoreMask {
+                    handle: t2_h,
+                    ideal_core: 2,
+                    affinity_mask: 0b1111
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::GetCurrentProcessorNumber, None)
+                .payload,
+            SvcPayload::U32(0)
+        );
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::GetThreadId { handle: t2_h }, None)
+                .payload,
+            SvcPayload::U64(2)
+        );
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::SleepThread { timeout_ns: 0 }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::ExitThread, None).result,
+            ResultCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn sync_svcs_dispatch_cleanly() {
+        use crate::kernel_objects::{KEvent, KObject};
+
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let t2_h = match k
+            .dispatch_svc(
+                main_t,
+                SvcRequest::CreateThread(ThreadCreateParams {
+                    entry: GuestVAddr::new(HOS_ASLR_START_39),
+                    arg: 0,
+                    stack_top: GuestVAddr::new(0x1_0000_0000),
+                    tls_addr: GuestVAddr::new(0x1_0002_0000),
+                    priority: 40,
+                    ideal_core: 1,
+                    affinity_mask: 0b1111,
+                }),
+                None,
+            )
+            .payload
+        {
+            SvcPayload::Handle(h) => h.raw(),
+            other => panic!("expected thread handle, got {other:?}"),
+        };
+
+        let ev_obj = k
+            .objects_mut()
+            .insert(KObject::Event(KEvent::new(false)))
+            .unwrap();
+        let ev_h = k.handle_table_mut().insert(ev_obj).unwrap().raw();
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::SignalEvent { handle: ev_h }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::WaitSynchronization {
+                    handles: vec![ev_h],
+                    timeout_ns: 0
+                },
+                None,
+            )
+            .payload,
+            SvcPayload::U32(0)
+        );
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::ResetSignal { handle: ev_h }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::ClearEvent { handle: ev_h }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::CancelSynchronization { handle: t2_h },
+                None
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn user_mutex_svcs_dispatch_cleanly() {
+        use crate::user_mutex::UserWordMemory;
+
+        struct SingleWordMem(u32);
+        impl UserWordMemory for SingleWordMem {
+            fn load_u32(&self, _: GuestVAddr) -> Result<u32, ResultCode> {
+                Ok(self.0)
+            }
+            fn compare_exchange_u32(
+                &mut self,
+                _: GuestVAddr,
+                expected: u32,
+                desired: u32,
+            ) -> Result<Result<u32, u32>, ResultCode> {
+                if self.0 == expected {
+                    self.0 = desired;
+                    Ok(Ok(expected))
+                } else {
+                    Ok(Err(self.0))
+                }
+            }
+        }
+
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let mut mem = SingleWordMem(1);
+        let m_va = GuestVAddr::new(0x4000_0000);
+        let c_va = GuestVAddr::new(0x4000_0004);
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::ArbitrateLock {
+                    holding_handle: 2,
+                    mutex_addr: m_va,
+                    requesting_handle: 1,
+                },
+                Some(&mut mem),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::ArbitrateUnlock { mutex_addr: m_va },
+                Some(&mut mem)
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::WaitProcessWideKeyAtomic {
+                    mutex_addr: m_va,
+                    condvar_addr: c_va,
+                    thread_handle: 1,
+                    timeout_ns: -1,
+                },
+                Some(&mut mem),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::SignalProcessWideKey {
+                    condvar_addr: c_va,
+                    count: 1
+                },
+                Some(&mut mem),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::ExitThread, None).result,
+            ResultCode::SUCCESS
+        );
+    }
+}

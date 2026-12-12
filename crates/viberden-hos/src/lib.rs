@@ -12,6 +12,7 @@ pub mod page_table;
 pub mod published_table;
 pub mod result;
 pub mod scheduler;
+pub mod svc;
 pub mod user_mutex;
 
 pub use handle_table::{
@@ -46,6 +47,10 @@ pub use published_table::{
 };
 pub use result::{ErrorModule, ResultCode};
 pub use scheduler::{KernelScheduler, ThreadCreateParams, WaitSyncOutcome};
+pub use svc::{
+    BreakEvent, InfoType, KernelConfig, KernelState, MAX_BREAK_EVENTS, MAX_DEBUG_LOG_ENTRIES,
+    MAX_DEBUG_STRING_BYTES, SvcEffect, SvcId, SvcPayload, SvcRequest, SvcResponse,
+};
 pub use user_mutex::{
     HANDLE_WAIT_MASK, MAX_CAS_RETRIES, UserWordMemory, WaitProcessWideKeyParams, arbitrate_lock,
     arbitrate_unlock, signal_process_wide_key, wait_process_wide_key_atomic,

@@ -73,7 +73,17 @@ pub(crate) struct PairArgs {
     pub(crate) mode: PairMode,
 }
 
-/// Decoded A64 integer Load/Store instruction.
+/// Access width for FP/SIMD Load/Store instructions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SimdWidth {
+    B,
+    H,
+    S,
+    D,
+    Q,
+}
+
+/// Decoded A64 integer and FP/SIMD Load/Store instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LdStInst {
     Single {
@@ -89,6 +99,27 @@ pub(crate) enum LdStInst {
         signed: bool,
     },
     Pair(PairArgs),
+    SimdSingle {
+        width: SimdWidth,
+        is_load: bool,
+        rt: u8,
+        rn: u8,
+        mode: AddrMode,
+    },
+    SimdLiteral {
+        width: SimdWidth,
+        rt: u8,
+        offset: i64,
+    },
+    SimdPair {
+        width: SimdWidth,
+        is_load: bool,
+        rt: u8,
+        rt2: u8,
+        rn: u8,
+        offset: i64,
+        mode: PairMode,
+    },
     PrefetchNop,
 }
 
@@ -162,15 +193,21 @@ fn decode_literal(op: u32) -> DecodeOutcome {
     }
     let opc = (op >> 30) & 0x3;
     let is_simd = ((op >> 26) & 1) != 0;
-    if is_simd {
-        return if opc == 0b11 {
-            DecodeOutcome::Undefined
-        } else {
-            DecodeOutcome::Unsupported
-        };
-    }
     let offset = sign_extend((op >> 5) & 0x7_FFFF, 19).wrapping_shl(2);
     let rt = low_u8(op & 0x1F);
+    if is_simd {
+        let width = match opc {
+            0b00 => SimdWidth::S,
+            0b01 => SimdWidth::D,
+            0b10 => SimdWidth::Q,
+            _ => return DecodeOutcome::Undefined,
+        };
+        return DecodeOutcome::Decoded(DecodedInst::LdSt(LdStInst::SimdLiteral {
+            width,
+            rt,
+            offset,
+        }));
+    }
     let inst = match opc {
         0b00 => LdStInst::Literal {
             rt,
@@ -198,15 +235,34 @@ fn decode_literal(op: u32) -> DecodeOutcome {
 fn decode_pair(op: u32) -> DecodeOutcome {
     let opc = (op >> 30) & 0x3;
     let is_simd = ((op >> 26) & 1) != 0;
-    if is_simd {
-        return if opc == 0b11 {
-            DecodeOutcome::Undefined
-        } else {
-            DecodeOutcome::Unsupported
-        };
-    }
     let mode_bits = (op >> 23) & 0x3;
     let is_load = ((op >> 22) & 1) != 0;
+    let mode = match mode_bits {
+        0b00 | 0b10 => PairMode::Offset,
+        0b01 => PairMode::PostIndex,
+        _ => PairMode::PreIndex,
+    };
+    let rt2 = low_u8((op >> 10) & 0x1F);
+    let rn = low_u8((op >> 5) & 0x1F);
+    let rt = low_u8(op & 0x1F);
+    if is_simd {
+        let (width, scale) = match opc {
+            0b00 => (SimdWidth::S, 2u32),
+            0b01 => (SimdWidth::D, 3u32),
+            0b10 => (SimdWidth::Q, 4u32),
+            _ => return DecodeOutcome::Undefined,
+        };
+        let offset = sign_extend((op >> 15) & 0x7F, 7).wrapping_shl(scale);
+        return DecodeOutcome::Decoded(DecodedInst::LdSt(LdStInst::SimdPair {
+            width,
+            is_load,
+            rt,
+            rt2,
+            rn,
+            offset,
+            mode,
+        }));
+    }
     let pair_op = match (opc, is_load, mode_bits == 0) {
         (0b00, false, _) => PairOp::Store { is_64: false },
         (0b00, true, _) => PairOp::Load {
@@ -224,16 +280,8 @@ fn decode_pair(op: u32) -> DecodeOutcome {
         },
         _ => return DecodeOutcome::Undefined,
     };
-    let mode = match mode_bits {
-        0b00 | 0b10 => PairMode::Offset,
-        0b01 => PairMode::PostIndex,
-        _ => PairMode::PreIndex,
-    };
     let scale = if opc == 0b10 { 3u32 } else { 2u32 };
     let offset = sign_extend((op >> 15) & 0x7F, 7).wrapping_shl(scale);
-    let rt2 = low_u8((op >> 10) & 0x1F);
-    let rn = low_u8((op >> 5) & 0x1F);
-    let rt = low_u8(op & 0x1F);
     DecodeOutcome::Decoded(DecodedInst::LdSt(LdStInst::Pair(PairArgs {
         op: pair_op,
         rt,
@@ -342,7 +390,8 @@ fn decode_single_or_atomic(op: u32) -> DecodeOutcome {
         0b00 => crate::exec_atomic::decode_lse_mem(op),
         0b10 => decode_single_reg_offset(op, size, opc, rn, rt),
         _ => {
-            if size == 0b11 && (opc & 0b10) == 0 {
+            // PAuth LDRAA (opc[1]=0) and LDRAB (opc[1]=1) both have size == 0b11.
+            if size == 0b11 {
                 DecodeOutcome::Unsupported
             } else {
                 DecodeOutcome::Undefined
@@ -368,27 +417,69 @@ const fn decode_single_reg_offset(op: u32, size: u32, opc: u32, rn: u8, rt: u8) 
     )
 }
 
-const fn decode_single_simd(op: u32, size: u32, unsigned_imm: bool, opc: u32) -> DecodeOutcome {
-    let valid = opc <= 0b01 || size == 0b00;
-    if !valid {
-        return DecodeOutcome::Undefined;
-    }
+fn decode_single_simd(op: u32, size: u32, unsigned_imm: bool, opc: u32) -> DecodeOutcome {
+    let (width, scale) = match (size, opc & 0b10) {
+        (0b00, 0) => (SimdWidth::B, 0u32),
+        (0b01, 0) => (SimdWidth::H, 1u32),
+        (0b10, 0) => (SimdWidth::S, 2u32),
+        (0b11, 0) => (SimdWidth::D, 3u32),
+        (0b00, _) => (SimdWidth::Q, 4u32),
+        _ => return DecodeOutcome::Undefined,
+    };
+    let is_load = (opc & 1) != 0;
+    let rn = low_u8((op >> 5) & 0x1F);
+    let rt = low_u8(op & 0x1F);
+
     if unsigned_imm {
-        return DecodeOutcome::Unsupported;
+        let offset = u64::from((op >> 10) & 0xFFF)
+            .wrapping_shl(scale)
+            .cast_signed();
+        return DecodeOutcome::Decoded(DecodedInst::LdSt(LdStInst::SimdSingle {
+            width,
+            is_load,
+            rt,
+            rn,
+            mode: AddrMode::Offset(offset),
+        }));
     }
+
     let bit21 = (op >> 21) & 1;
     let op2 = (op >> 10) & 0x3;
     if bit21 == 0 {
-        if op2 == 0b10 {
-            DecodeOutcome::Undefined
-        } else {
-            DecodeOutcome::Unsupported
-        }
-    } else if op2 == 0b10 && ((op >> 14) & 1) != 0 {
-        DecodeOutcome::Unsupported
-    } else {
-        DecodeOutcome::Undefined
+        let imm9 = sign_extend((op >> 12) & 0x1FF, 9);
+        let mode = match op2 {
+            0b00 => AddrMode::Offset(imm9),
+            0b01 => AddrMode::PostIndex(imm9),
+            0b11 => AddrMode::PreIndex(imm9),
+            _ => return DecodeOutcome::Undefined,
+        };
+        return DecodeOutcome::Decoded(DecodedInst::LdSt(LdStInst::SimdSingle {
+            width,
+            is_load,
+            rt,
+            rn,
+            mode,
+        }));
     }
+
+    if op2 != 0b10 {
+        return DecodeOutcome::Undefined;
+    }
+    let extend = match (op >> 13) & 0x7 {
+        0b010 => RegOffsetExtend::Uxtw,
+        0b011 | 0b111 => RegOffsetExtend::X64,
+        0b110 => RegOffsetExtend::Sxtw,
+        _ => return DecodeOutcome::Undefined,
+    };
+    let shift = if ((op >> 12) & 1) != 0 { scale } else { 0 };
+    let rm = low_u8((op >> 16) & 0x1F);
+    DecodeOutcome::Decoded(DecodedInst::LdSt(LdStInst::SimdSingle {
+        width,
+        is_load,
+        rt,
+        rn,
+        mode: AddrMode::RegOffset { rm, extend, shift },
+    }))
 }
 
 /// Executes a decoded integer Load/Store instruction.
@@ -424,21 +515,35 @@ pub(crate) fn execute<E: CpuEnv>(
             core.write_gpr_or_zr(rt, val);
         }
         LdStInst::Pair(args) => execute_pair(core, env, args)?,
+        LdStInst::SimdSingle {
+            width,
+            is_load,
+            rt,
+            rn,
+            mode,
+        } => execute_simd_single(core, env, width, is_load, rt, rn, mode)?,
+        LdStInst::SimdLiteral { width, rt, offset } => {
+            let addr = GuestVAddr::new(pc.get().wrapping_add_signed(offset));
+            let val = read_simd_width(env, addr, width)?;
+            core.write_simd(rt, val);
+        }
+        LdStInst::SimdPair {
+            width,
+            is_load,
+            rt,
+            rt2,
+            rn,
+            offset,
+            mode,
+        } => execute_simd_pair(core, env, width, is_load, rt, rt2, rn, offset, mode)?,
         LdStInst::PrefetchNop => {}
     }
     Ok(ExecStep::NextPc(next_seq))
 }
 
-fn execute_single<E: CpuEnv>(
-    core: &mut InterpA64,
-    env: &mut E,
-    op: SingleOp,
-    rt: u8,
-    rn: u8,
-    mode: AddrMode,
-) -> Result<(), CpuMemoryFault> {
+fn resolve_addr_mode(core: &InterpA64, rn: u8, mode: AddrMode) -> (GuestVAddr, Option<u64>) {
     let base = core.read_gpr_or_sp(rn);
-    let (addr, writeback) = match mode {
+    match mode {
         AddrMode::Offset(imm) => (GuestVAddr::new(base.wrapping_add_signed(imm)), None),
         AddrMode::PreIndex(imm) => {
             let wb = base.wrapping_add_signed(imm);
@@ -457,7 +562,48 @@ fn execute_single<E: CpuEnv>(
                 None,
             )
         }
-    };
+    }
+}
+
+fn read_simd_width<E: CpuEnv>(
+    env: &mut E,
+    addr: GuestVAddr,
+    width: SimdWidth,
+) -> Result<u128, CpuMemoryFault> {
+    Ok(match width {
+        SimdWidth::B => u128::from(env.read_u8(addr)?),
+        SimdWidth::H => u128::from(env.read_u16(addr)?),
+        SimdWidth::S => u128::from(env.read_u32(addr)?),
+        SimdWidth::D => u128::from(env.read_u64(addr)?),
+        SimdWidth::Q => env.read_u128(addr)?,
+    })
+}
+
+fn write_simd_width<E: CpuEnv>(
+    env: &mut E,
+    addr: GuestVAddr,
+    width: SimdWidth,
+    val: u128,
+) -> Result<(), CpuMemoryFault> {
+    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = val.to_le_bytes();
+    match width {
+        SimdWidth::B => env.write_u8(addr, b0),
+        SimdWidth::H => env.write_u16(addr, u16::from_le_bytes([b0, b1])),
+        SimdWidth::S => env.write_u32(addr, u32::from_le_bytes([b0, b1, b2, b3])),
+        SimdWidth::D => env.write_u64(addr, u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])),
+        SimdWidth::Q => env.write_u128(addr, val),
+    }
+}
+
+fn execute_single<E: CpuEnv>(
+    core: &mut InterpA64,
+    env: &mut E,
+    op: SingleOp,
+    rt: u8,
+    rn: u8,
+    mode: AddrMode,
+) -> Result<(), CpuMemoryFault> {
+    let (addr, writeback) = resolve_addr_mode(core, rn, mode);
 
     match op {
         SingleOp::Store(width) => {
@@ -559,6 +705,79 @@ fn execute_pair<E: CpuEnv>(
         }
     }
 
+    if let Some(wb) = writeback {
+        core.write_gpr_or_sp(rn, wb);
+    }
+    Ok(())
+}
+
+fn execute_simd_single<E: CpuEnv>(
+    core: &mut InterpA64,
+    env: &mut E,
+    width: SimdWidth,
+    is_load: bool,
+    rt: u8,
+    rn: u8,
+    mode: AddrMode,
+) -> Result<(), CpuMemoryFault> {
+    let (addr, writeback) = resolve_addr_mode(core, rn, mode);
+    if is_load {
+        let val = read_simd_width(env, addr, width)?;
+        core.write_simd(rt, val);
+    } else {
+        let val = core.read_simd(rt);
+        write_simd_width(env, addr, width, val)?;
+    }
+    if let Some(wb) = writeback {
+        core.write_gpr_or_sp(rn, wb);
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches decoded SimdPair instruction fields directly"
+)]
+fn execute_simd_pair<E: CpuEnv>(
+    core: &mut InterpA64,
+    env: &mut E,
+    width: SimdWidth,
+    is_load: bool,
+    rt: u8,
+    rt2: u8,
+    rn: u8,
+    offset: i64,
+    mode: PairMode,
+) -> Result<(), CpuMemoryFault> {
+    let base = core.read_gpr_or_sp(rn);
+    let (addr1, writeback) = match mode {
+        PairMode::Offset => (GuestVAddr::new(base.wrapping_add_signed(offset)), None),
+        PairMode::PreIndex => {
+            let wb = base.wrapping_add_signed(offset);
+            (GuestVAddr::new(wb), Some(wb))
+        }
+        PairMode::PostIndex => (
+            GuestVAddr::new(base),
+            Some(base.wrapping_add_signed(offset)),
+        ),
+    };
+    let stride = match width {
+        SimdWidth::S => 4u64,
+        SimdWidth::D => 8u64,
+        _ => 16u64,
+    };
+    let addr2 = GuestVAddr::new(addr1.get().wrapping_add(stride));
+    if is_load {
+        let v1 = read_simd_width(env, addr1, width)?;
+        let v2 = read_simd_width(env, addr2, width)?;
+        core.write_simd(rt, v1);
+        core.write_simd(rt2, v2);
+    } else {
+        let v1 = core.read_simd(rt);
+        let v2 = core.read_simd(rt2);
+        write_simd_width(env, addr1, width, v1)?;
+        write_simd_width(env, addr2, width, v2)?;
+    }
     if let Some(wb) = writeback {
         core.write_gpr_or_sp(rn, wb);
     }
@@ -1309,13 +1528,19 @@ mod tests {
         assert_eq!(decode_a64(0x0C40_7021), DecodeOutcome::Unsupported); // LD1 {V1.8B}, [X1]
         assert_eq!(decode_a64(0x8C40_7021), DecodeOutcome::Undefined); // SIMD struct bit31=1
 
-        // Literal: bit24=1 -> Undefined; SIMD valid -> Unsupported; SIMD opc=3 -> Undefined
+        // Literal: bit24=1 -> Undefined; SIMD valid -> Decoded; SIMD opc=3 -> Undefined
         assert_eq!(decode_a64(0x1900_0000), DecodeOutcome::Undefined);
-        assert_eq!(decode_a64(0x1C00_0000), DecodeOutcome::Unsupported); // LDR S0, lit
+        assert!(matches!(
+            decode_a64(0x1C00_0000),
+            DecodeOutcome::Decoded(DecodedInst::LdSt(_))
+        )); // LDR S0, lit
         assert_eq!(decode_a64(0xDC00_0000), DecodeOutcome::Undefined); // SIMD lit opc=3
 
         // Pair: SIMD valid/invalid; integer invalid opc=1/L=0 (STGP), opc=1/mode=0, opc=3
-        assert_eq!(decode_a64(0x2D40_0020), DecodeOutcome::Unsupported); // LDP S0, S0, [X1]
+        assert!(matches!(
+            decode_a64(0x2D40_0020),
+            DecodeOutcome::Decoded(DecodedInst::LdSt(_))
+        )); // LDP S0, S0, [X1]
         assert_eq!(decode_a64(0xED40_0020), DecodeOutcome::Undefined); // SIMD pair opc=3
         assert_eq!(
             decode_a64(enc_pair(1, 2, false, 0, 1, 2, 0)),
@@ -1368,16 +1593,305 @@ mod tests {
             DecodeOutcome::Decoded(DecodedInst::Atomic(_))
         )); // LDADD X2, X0, [X1]
         assert_eq!(decode_a64(0xF820_0420), DecodeOutcome::Unsupported); // LDRAA X0, [X1]
+        assert_eq!(decode_a64(0xF8A0_0420), DecodeOutcome::Unsupported); // LDRAB X0, [X1]
+        assert_eq!(decode_a64(0xF8E0_0C20), DecodeOutcome::Unsupported); // LDRAB X0, [X1, #-8]!
         assert_eq!(decode_a64(0xB820_0420), DecodeOutcome::Undefined); // invalid op2=1 size!=3
 
-        // Single SIMD: valid -> Unsupported, invalid -> Undefined
-        assert_eq!(decode_a64(0xFD40_0020), DecodeOutcome::Unsupported); // LDR D0, [X1]
-        assert_eq!(decode_a64(0x3DC0_0020), DecodeOutcome::Unsupported); // LDR Q0, [X1]
+        // Single SIMD: valid -> Decoded, invalid -> Undefined
+        assert!(matches!(
+            decode_a64(0xFD40_0020),
+            DecodeOutcome::Decoded(DecodedInst::LdSt(_))
+        )); // LDR D0, [X1]
+        assert!(matches!(
+            decode_a64(0x3DC0_0020),
+            DecodeOutcome::Decoded(DecodedInst::LdSt(_))
+        )); // LDR Q0, [X1]
         assert_eq!(decode_a64(0x7DC0_0020), DecodeOutcome::Undefined); // SIMD size=1 opc=3
         assert_eq!(decode_a64(0xFC40_0820), DecodeOutcome::Undefined); // SIMD op2=2 (no LDTR)
-        assert_eq!(decode_a64(0xFC40_0420), DecodeOutcome::Unsupported); // SIMD post-index
-        assert_eq!(decode_a64(0xFC62_6820), DecodeOutcome::Unsupported); // SIMD reg offset
+        assert!(matches!(
+            decode_a64(0xFC40_0420),
+            DecodeOutcome::Decoded(DecodedInst::LdSt(_))
+        )); // SIMD post-index
+        assert!(matches!(
+            decode_a64(0xFC62_6820),
+            DecodeOutcome::Decoded(DecodedInst::LdSt(_))
+        )); // SIMD reg offset
         assert_eq!(decode_a64(0xFC62_0820), DecodeOutcome::Undefined); // SIMD reg offset bad opt
         assert_eq!(decode_a64(0xFC62_0020), DecodeOutcome::Undefined); // SIMD bit21=1 op2=0
+    }
+
+    const fn enc_simd_uimm(size: u32, opc: u32, imm12: u32, rn: u32, rt: u32) -> u32 {
+        0x3D00_0000 | (size << 30) | (opc << 22) | ((imm12 & 0xFFF) << 10) | (rn << 5) | rt
+    }
+
+    const fn enc_simd_simm(size: u32, opc: u32, imm9: i32, op2: u32, rn: u32, rt: u32) -> u32 {
+        0x3C00_0000
+            | (size << 30)
+            | (opc << 22)
+            | ((imm9.cast_unsigned() & 0x1FF) << 12)
+            | (op2 << 10)
+            | (rn << 5)
+            | rt
+    }
+
+    const fn enc_simd_reg(
+        size: u32,
+        opc: u32,
+        rm: u32,
+        opt: u32,
+        s: bool,
+        rn: u32,
+        rt: u32,
+    ) -> u32 {
+        let s_bit = if s { 1 << 12 } else { 0 };
+        0x3C20_0800 | (size << 30) | (opc << 22) | (rm << 16) | (opt << 13) | s_bit | (rn << 5) | rt
+    }
+
+    const fn enc_simd_lit(opc: u32, imm19: i32, rt: u32) -> u32 {
+        0x1C00_0000 | (opc << 30) | ((imm19.cast_unsigned() & 0x7_FFFF) << 5) | rt
+    }
+
+    const fn enc_simd_pair(
+        opc: u32,
+        mode: u32,
+        is_load: bool,
+        imm7: i32,
+        rt2: u32,
+        rn: u32,
+        rt: u32,
+    ) -> u32 {
+        let l_bit = if is_load { 1 << 22 } else { 0 };
+        0x2C00_0000
+            | (opc << 30)
+            | (mode << 23)
+            | l_bit
+            | ((imm7.cast_unsigned() & 0x7F) << 15)
+            | (rt2 << 10)
+            | (rn << 5)
+            | rt
+    }
+
+    #[test]
+    fn simd_single_load_store() {
+        let mut core = InterpA64::with_context(CpuContext {
+            pc: BASE_PC,
+            sp: DATA_BASE.wrapping_add(128),
+            ..CpuContext::default()
+        });
+        let mut env = MemEnv::new();
+        core.ctx_mut().x[1] = DATA_BASE;
+        core.ctx_mut().v[0] = 0x0102_0304_0506_0708_1122_3344_5566_7788;
+
+        // Single unsigned imm store & load for B/H/S/D/Q, verifying upper-bit zeroing on B/H/S/D.
+        for (size, opc_st, opc_ld, imm12, expected) in [
+            (0u32, 0u32, 1u32, 3u32, 0x88u128),
+            (1, 0, 1, 2, 0x7788u128),
+            (2, 0, 1, 2, 0x5566_7788u128),
+            (3, 0, 1, 2, 0x1122_3344_5566_7788u128),
+            (0, 2, 3, 2, 0x0102_0304_0506_0708_1122_3344_5566_7788u128),
+        ] {
+            assert_eq!(
+                step_op(
+                    &mut core,
+                    &mut env,
+                    enc_simd_uimm(size, opc_st, imm12, 1, 0)
+                ),
+                HaltReason::StepComplete
+            );
+            core.ctx_mut().v[2] = u128::MAX;
+            assert_eq!(
+                step_op(
+                    &mut core,
+                    &mut env,
+                    enc_simd_uimm(size, opc_ld, imm12, 1, 2)
+                ),
+                HaltReason::StepComplete
+            );
+            assert_eq!(core.ctx().v[2], expected);
+        }
+
+        // Unscaled, PreIndex, PostIndex (D width)
+        core.ctx_mut().x[3] = DATA_BASE.wrapping_add(64);
+        assert_eq!(
+            step_op(&mut core, &mut env, enc_simd_simm(3, 0, -8, 3, 3, 0)), // STR D0, [X3, #-8]!
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().x[3], DATA_BASE.wrapping_add(56));
+        core.ctx_mut().v[4] = u128::MAX;
+        assert_eq!(
+            step_op(&mut core, &mut env, enc_simd_simm(3, 1, 8, 1, 3, 4)), // LDR D4, [X3], #8
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().v[4], 0x1122_3344_5566_7788);
+        assert_eq!(core.ctx().x[3], DATA_BASE.wrapping_add(64));
+        core.ctx_mut().v[5] = u128::MAX;
+        assert_eq!(
+            step_op(&mut core, &mut env, enc_simd_simm(3, 1, -8, 0, 3, 5)), // LDUR D5, [X3, #-8]
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().v[5], 0x1122_3344_5566_7788);
+
+        // Register offset (Q width, scaled vs unscaled, Uxtw/Sxtw/X64)
+        core.ctx_mut().x[6] = 0xFFFF_FFFF_0000_0002; // Uxtw -> 2, scaled by 16 -> +32
+        core.ctx_mut().v[7] = 0;
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_simd_reg(0, 3, 6, 0b010, true, 1, 7)
+            ),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().v[7], 0x0102_0304_0506_0708_1122_3344_5566_7788);
+        core.ctx_mut().x[6] = 32;
+        core.ctx_mut().v[8] = 0;
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_simd_reg(0, 3, 6, 0b011, false, 1, 8)
+            ),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().v[8], 0x0102_0304_0506_0708_1122_3344_5566_7788);
+        core.ctx_mut().x[6] = u64::from((-1i32).cast_unsigned()); // Sxtw -> -1, scaled by 8 -> -8
+        core.ctx_mut().v[9] = u128::MAX;
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_simd_reg(3, 1, 6, 0b110, true, 3, 9)
+            ),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().v[9], 0x1122_3344_5566_7788);
+    }
+
+    #[test]
+    fn simd_literal_and_pair_load_store() {
+        let mut core = InterpA64::with_context(CpuContext {
+            pc: BASE_PC,
+            sp: DATA_BASE.wrapping_add(128),
+            ..CpuContext::default()
+        });
+        let mut env = MemEnv::new();
+
+        // Literal S/D/Q
+        let lit_pc = core.ctx().pc.get();
+        let lit_val: u128 = 0xAABB_CCDD_EEFF_0011_2233_4455_6677_8899;
+        env.put_bytes(lit_pc.wrapping_add(64), &lit_val.to_le_bytes());
+        core.ctx_mut().v[10] = u128::MAX;
+        assert_eq!(
+            step_op(&mut core, &mut env, enc_simd_lit(0, 16, 10)), // LDR S10, [PC+64]
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().v[10], 0x6677_8899);
+        core.ctx_mut().v[11] = u128::MAX;
+        assert_eq!(
+            step_op(&mut core, &mut env, enc_simd_lit(1, 15, 11)), // LDR D11, [PC+60]
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().v[11], 0x2233_4455_6677_8899);
+        core.ctx_mut().v[12] = 0;
+        assert_eq!(
+            step_op(&mut core, &mut env, enc_simd_lit(2, 14, 12)), // LDR Q12, [PC+56]
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().v[12], lit_val);
+    }
+
+    #[test]
+    fn simd_pair_load_store_and_precise_fault() {
+        let mut core = InterpA64::with_context(CpuContext {
+            pc: BASE_PC,
+            sp: DATA_BASE.wrapping_add(128),
+            ..CpuContext::default()
+        });
+        let mut env = MemEnv::new();
+
+        // Pair LDP/STP/LDNP/STNP for S, D, Q + precise 2nd-word fault
+        core.ctx_mut().v[13] = 0x1111_2222_3333_4444_5555_6666_7777_8888;
+        core.ctx_mut().v[14] = 0x9999_AAAA_BBBB_CCCC_DDDD_EEEE_FFFF_0000;
+        // STP Q13, Q14, [SP, #-32]!
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_simd_pair(2, 3, false, -2, 14, 31, 13)
+            ),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().sp, DATA_BASE.wrapping_add(96));
+        // LDP Q15, Q16, [SP], #32
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_simd_pair(2, 1, true, 2, 16, 31, 15)
+            ),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().v[15], core.ctx().v[13]);
+        assert_eq!(core.ctx().v[16], core.ctx().v[14]);
+        assert_eq!(core.ctx().sp, DATA_BASE.wrapping_add(128));
+
+        // STNP/LDNP S with offset (stride 4) & D with offset (stride 8)
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_simd_pair(0, 0, false, -2, 14, 31, 13)
+            ),
+            HaltReason::StepComplete
+        );
+        core.ctx_mut().v[17] = u128::MAX;
+        core.ctx_mut().v[18] = u128::MAX;
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_simd_pair(0, 0, true, -2, 18, 31, 17)
+            ),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().v[17], 0x7777_8888);
+        assert_eq!(core.ctx().v[18], 0xFFFF_0000);
+
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_simd_pair(1, 2, false, -2, 14, 31, 13)
+            ),
+            HaltReason::StepComplete
+        );
+        core.ctx_mut().v[19] = u128::MAX;
+        core.ctx_mut().v[20] = u128::MAX;
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_simd_pair(1, 2, true, -2, 20, 31, 19)
+            ),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().v[19], 0x5555_6666_7777_8888);
+        assert_eq!(core.ctx().v[20], 0xDDDD_EEEE_FFFF_0000);
+
+        // Precise fault on 2nd register of LDP Q
+        env.fault_addr = Some(DATA_BASE.wrapping_add(112));
+        core.ctx_mut().v[21] = 0xAA;
+        core.ctx_mut().v[22] = 0xBB;
+        assert!(matches!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_simd_pair(2, 3, true, -2, 22, 31, 21)
+            ),
+            HaltReason::MemoryFault { .. }
+        ));
+        assert_eq!(core.ctx().v[21], 0xAA);
+        assert_eq!(core.ctx().v[22], 0xBB);
+        assert_eq!(core.ctx().sp, DATA_BASE.wrapping_add(128));
     }
 }

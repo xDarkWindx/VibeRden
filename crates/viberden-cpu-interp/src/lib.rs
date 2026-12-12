@@ -12,7 +12,8 @@ mod exec_atomic;
 mod exec_branch_sys;
 mod exec_dp_imm;
 mod exec_dp_reg;
+mod exec_fp_simd;
 mod exec_ldst;
 
 pub use crate::core::InterpA64;
-pub use crate::exec_branch_sys::DCZID_EL0_64B;
+pub use crate::exec_branch_sys::{CTR_EL0_64B, DCZID_EL0_64B};

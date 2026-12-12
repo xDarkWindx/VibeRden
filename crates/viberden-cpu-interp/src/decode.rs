@@ -6,24 +6,31 @@ use viberden_types::cpu::{DataCacheOp, InstructionCacheOp};
 use crate::exec_atomic::AtomicInst;
 use crate::exec_dp_imm::DpImmInst;
 use crate::exec_dp_reg::DpRegInst;
+use crate::exec_fp_simd::FpSimdInst;
 use crate::exec_ldst::LdStInst;
 
-/// EL0 system registers readable via `MRS` in `1.1.1a`.
+/// EL0 system registers readable via `MRS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SysReg {
     TpidrEl0,
     TpidrroEl0,
     CntpctEl0,
+    CntvctEl0,
     CntfrqEl0,
+    CtrEl0,
     DczidEl0,
     Nzcv,
+    Fpcr,
+    Fpsr,
 }
 
-/// EL0 system registers writable via `MSR` in `1.1.1a`.
+/// EL0 system registers writable via `MSR`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WritableSysReg {
     TpidrEl0,
     Nzcv,
+    Fpcr,
+    Fpsr,
 }
 
 /// Decoded A64 Branches, Exception Generating & System instruction.
@@ -88,6 +95,7 @@ pub(crate) enum DecodedInst {
     DpReg(DpRegInst),
     LdSt(LdStInst),
     Atomic(AtomicInst),
+    FpSimd(FpSimdInst),
 }
 
 /// Classification produced by [`decode_a64`].
@@ -131,7 +139,7 @@ pub(crate) fn decode_a64(opcode: u32) -> DecodeOutcome {
         // Branches, Exception Generating & System.
         0xA | 0xB => decode_branch_sys(opcode),
         // Scalar FP & SIMD (0x7/0xF).
-        _ => DecodeOutcome::Unsupported,
+        _ => crate::exec_fp_simd::decode_fp_simd(opcode),
     }
 }
 
@@ -337,9 +345,17 @@ const fn decode_sysreg(op: u32) -> DecodeOutcome {
             rt,
             reg: SysReg::CntpctEl0,
         })),
+        (14, 0, 2, true) => DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Mrs {
+            rt,
+            reg: SysReg::CntvctEl0,
+        })),
         (14, 0, 0, true) => DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Mrs {
             rt,
             reg: SysReg::CntfrqEl0,
+        })),
+        (0, 0, 1, true) => DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Mrs {
+            rt,
+            reg: SysReg::CtrEl0,
         })),
         (0, 0, 7, true) => DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Mrs {
             rt,
@@ -353,8 +369,22 @@ const fn decode_sysreg(op: u32) -> DecodeOutcome {
             rt,
             reg: WritableSysReg::Nzcv,
         })),
-        // Valid EL0 registers deferred to 1.1.1d / later batches.
-        (4, 4, 0 | 1, _) | (0, 0, 1, true) | (14, 0, 2, true) => DecodeOutcome::Unsupported,
+        (4, 4, 0, true) => DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Mrs {
+            rt,
+            reg: SysReg::Fpcr,
+        })),
+        (4, 4, 0, false) => DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Msr {
+            rt,
+            reg: WritableSysReg::Fpcr,
+        })),
+        (4, 4, 1, true) => DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Mrs {
+            rt,
+            reg: SysReg::Fpsr,
+        })),
+        (4, 4, 1, false) => DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Msr {
+            rt,
+            reg: WritableSysReg::Fpsr,
+        })),
         _ => DecodeOutcome::Undefined,
     }
 }
@@ -431,17 +461,24 @@ mod tests {
             DecodeOutcome::Decoded(DecodedInst::DpReg(_))
         )); // ADD X0, X1, X2
 
-        // Loads/Stores -> Decoded (integer) / Unsupported (SIMD&FP, Exclusive)
+        // Loads/Stores -> Decoded (integer & SIMD) / Unsupported (SIMD struct / PAuth)
         assert!(matches!(
             decode_a64(0xF940_0020),
             DecodeOutcome::Decoded(DecodedInst::LdSt(_))
         )); // LDR X0, [X1]
-        assert_eq!(decode_a64(0xFD40_0020), DecodeOutcome::Unsupported); // LDR D0, [X1]
+        assert!(matches!(
+            decode_a64(0xFD40_0020),
+            DecodeOutcome::Decoded(DecodedInst::LdSt(_))
+        )); // LDR D0, [X1]
         assert!(matches!(
             decode_a64(0xC85F_7C20),
             DecodeOutcome::Decoded(DecodedInst::Atomic(_))
         )); // LDXR X0, [X1]
-        assert_eq!(decode_a64(0x1E62_2820), DecodeOutcome::Unsupported); // FADD D0, D1, D2
+        assert!(matches!(
+            decode_a64(0x1E62_2820),
+            DecodeOutcome::Decoded(DecodedInst::FpSimd(_))
+        )); // FADD D0, D1, D2
+        assert_eq!(decode_a64(0x1EE2_2820), DecodeOutcome::Unsupported); // FADD H0, H1, H2 (FP16)
     }
 
     #[test]
@@ -613,30 +650,48 @@ mod tests {
 
     #[test]
     fn system_sysreg_classification() {
-        // Deferred EL0 sysregs -> Unsupported; RO writes & EL1+ -> Undefined
+        // FPCR, FPSR, CTR_EL0, CNTVCT_EL0 -> Decoded; RO writes & EL1+ -> Undefined
         assert_eq!(
             decode_a64(encode_sysreg(true, 3, 3, 4, 4, 0, 0)),
-            DecodeOutcome::Unsupported // MRS FPCR
+            DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Mrs {
+                rt: 0,
+                reg: SysReg::Fpcr,
+            }))
         );
         assert_eq!(
             decode_a64(encode_sysreg(false, 3, 3, 4, 4, 0, 0)),
-            DecodeOutcome::Unsupported // MSR FPCR
+            DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Msr {
+                rt: 0,
+                reg: WritableSysReg::Fpcr,
+            }))
         );
         assert_eq!(
             decode_a64(encode_sysreg(true, 3, 3, 4, 4, 1, 0)),
-            DecodeOutcome::Unsupported // MRS FPSR
+            DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Mrs {
+                rt: 0,
+                reg: SysReg::Fpsr,
+            }))
         );
         assert_eq!(
             decode_a64(encode_sysreg(false, 3, 3, 4, 4, 1, 0)),
-            DecodeOutcome::Unsupported // MSR FPSR
+            DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Msr {
+                rt: 0,
+                reg: WritableSysReg::Fpsr,
+            }))
         );
         assert_eq!(
             decode_a64(encode_sysreg(true, 3, 3, 0, 0, 1, 0)),
-            DecodeOutcome::Unsupported // MRS CTR_EL0
+            DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Mrs {
+                rt: 0,
+                reg: SysReg::CtrEl0,
+            }))
         );
         assert_eq!(
             decode_a64(encode_sysreg(true, 3, 3, 14, 0, 2, 0)),
-            DecodeOutcome::Unsupported // MRS CNTVCT_EL0
+            DecodeOutcome::Decoded(DecodedInst::BranchSys(BranchSysInst::Mrs {
+                rt: 0,
+                reg: SysReg::CntvctEl0,
+            }))
         );
         // RO writes -> Undefined
         for (crn, crm, op2) in [

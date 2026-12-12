@@ -1,7 +1,7 @@
 //! Execution of A64 Branches, Exception Generating & System instructions.
 
 use viberden_types::addr::GuestVAddr;
-use viberden_types::cpu::{CpuEnv, CpuMemoryFault, Pstate};
+use viberden_types::cpu::{CpuEnv, CpuMemoryFault, Fpcr, Fpsr, Pstate};
 
 use crate::core::{ExecStep, InterpA64};
 use crate::decode::{BranchSysInst, SysReg, WritableSysReg};
@@ -9,6 +9,10 @@ use crate::decode::{BranchSysInst, SysReg, WritableSysReg};
 /// Architectural `DCZID_EL0` value advertising 64-byte `DC ZVA` blocks (`BS = 4` -> `4 << 4 = 64 B`,
 /// `DZP = 0` -> `DC ZVA` permitted; aligned with `viberden_types::cpu::DataCacheOp::ZeroByVa`).
 pub const DCZID_EL0_64B: u64 = 0x0000_0004;
+
+/// Architectural `CTR_EL0` value advertising 64-byte I/D cache lines compatible with
+/// Cortex-A57/A78C (`IminLine = 4`, `DminLine = 4`, `L1Ip = PIPT`, `ERG = 4`, `CWG = 4`).
+pub const CTR_EL0_64B: u64 = 0x8444_C004;
 
 /// Evaluates an A64 4-bit condition code (`0..=15`) against `pstate` (`NZCV`).
 pub(crate) const fn cond_holds(pstate: Pstate, cond: u8) -> bool {
@@ -108,31 +112,46 @@ pub(crate) fn execute<E: CpuEnv>(
             let val = match reg {
                 SysReg::TpidrEl0 => core.ctx().tpidr_el0,
                 SysReg::TpidrroEl0 => core.ctx().tpidrro_el0,
-                SysReg::CntpctEl0 => env.cntpct_el0(),
+                SysReg::CntpctEl0 | SysReg::CntvctEl0 => env.cntpct_el0(),
                 SysReg::CntfrqEl0 => u64::from(env.cntfrq_el0()),
+                SysReg::CtrEl0 => CTR_EL0_64B,
                 SysReg::DczidEl0 => DCZID_EL0_64B,
                 SysReg::Nzcv => u64::from(core.ctx().pstate.nzcv_bits()),
+                SysReg::Fpcr => u64::from(core.ctx().fpcr.raw()),
+                SysReg::Fpsr => u64::from(core.ctx().fpsr.raw()),
             };
             core.write_gpr_or_zr(rt, val);
             ExecStep::NextPc(next_seq)
         }
         BranchSysInst::Msr { rt, reg } => {
-            let val = core.read_gpr_or_zr(rt);
-            match reg {
-                WritableSysReg::TpidrEl0 => core.ctx_mut().tpidr_el0 = val,
-                WritableSysReg::Nzcv => {
-                    let n = (val & u64::from(Pstate::N_BIT)) != 0;
-                    let z = (val & u64::from(Pstate::Z_BIT)) != 0;
-                    let c = (val & u64::from(Pstate::C_BIT)) != 0;
-                    let v = (val & u64::from(Pstate::V_BIT)) != 0;
-                    let ctx = core.ctx_mut();
-                    ctx.pstate = ctx.pstate.with_nzcv(n, z, c, v);
-                }
-            }
+            execute_msr(core, rt, reg);
             ExecStep::NextPc(next_seq)
         }
     };
     Ok(step)
+}
+
+fn execute_msr(core: &mut InterpA64, rt: u8, reg: WritableSysReg) {
+    let val = core.read_gpr_or_zr(rt);
+    match reg {
+        WritableSysReg::TpidrEl0 => core.ctx_mut().tpidr_el0 = val,
+        WritableSysReg::Nzcv => {
+            let n = (val & u64::from(Pstate::N_BIT)) != 0;
+            let z = (val & u64::from(Pstate::Z_BIT)) != 0;
+            let c = (val & u64::from(Pstate::C_BIT)) != 0;
+            let v = (val & u64::from(Pstate::V_BIT)) != 0;
+            let ctx = core.ctx_mut();
+            ctx.pstate = ctx.pstate.with_nzcv(n, z, c, v);
+        }
+        WritableSysReg::Fpcr => {
+            let [b0, b1, b2, b3, ..] = val.to_le_bytes();
+            core.ctx_mut().fpcr = Fpcr::new(u32::from_le_bytes([b0, b1, b2, b3]));
+        }
+        WritableSysReg::Fpsr => {
+            let [b0, b1, b2, b3, ..] = val.to_le_bytes();
+            core.ctx_mut().fpsr = Fpsr::new(u32::from_le_bytes([b0, b1, b2, b3]));
+        }
+    }
 }
 
 #[cfg(test)]

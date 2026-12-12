@@ -8,7 +8,7 @@ use viberden_types::cpu::{
 };
 
 use crate::decode::{self, DecodeOutcome, DecodedInst};
-use crate::{exec_atomic, exec_branch_sys, exec_dp_imm, exec_dp_reg, exec_ldst};
+use crate::{exec_atomic, exec_branch_sys, exec_dp_imm, exec_dp_reg, exec_fp_simd, exec_ldst};
 
 /// Local LL/SC exclusive monitor reservation owned by [`InterpA64`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +132,16 @@ impl InterpA64 {
         }
     }
 
+    /// Reads 128-bit SIMD/FP vector register `V[reg]`.
+    pub(crate) fn read_simd(&self, reg: u8) -> u128 {
+        self.ctx.simd(reg).unwrap_or(0)
+    }
+
+    /// Writes 128-bit SIMD/FP vector register `V[reg]`.
+    pub(crate) fn write_simd(&mut self, reg: u8, val: u128) {
+        let _ = self.ctx.set_simd(reg, val);
+    }
+
     fn execute_one<E: CpuEnv>(
         &mut self,
         env: &mut E,
@@ -180,6 +190,7 @@ impl InterpA64 {
             DecodedInst::LdSt(ls) => exec_ldst::execute(self, env, pc, ls)
                 .map_err(|fault| HaltReason::MemoryFault { pc, fault })?,
             DecodedInst::Atomic(at) => exec_atomic::execute(self, env, pc, at)?,
+            DecodedInst::FpSimd(fp) => exec_fp_simd::execute(self, pc, fp),
         })
     }
 }
@@ -297,7 +308,7 @@ mod tests {
     use viberden_types::cpu::{ActiveInterrupts, DataCacheOp, InstructionCacheOp, Pstate};
 
     use super::*;
-    use crate::DCZID_EL0_64B;
+    use crate::{CTR_EL0_64B, DCZID_EL0_64B};
 
     const BASE_PC: GuestVAddr = GuestVAddr::new(0x0000_0008_0000_1000);
     const OP_NOP: u32 = 0xD503_201F;
@@ -648,7 +659,7 @@ mod tests {
 
         // Undefined & Unsupported -> 0 ticks, PC preserved, exclusive preserved.
         let mut env2 = TestEnv::new(10);
-        env2.load_program(BASE_PC, &[0x0000_0000, 0x1E62_2820]);
+        env2.load_program(BASE_PC, &[0x0000_0000, 0x1EE2_2820]); // UDF #0, FADD H0, H1, H2 (FP16)
         let mut core_u = core_at(BASE_PC);
         assert_eq!(
             core_u.step(&mut env2),
@@ -666,7 +677,7 @@ mod tests {
             core_u.run(&mut env2),
             HaltReason::UnsupportedInstruction {
                 pc: next_pc,
-                opcode: 0x1E62_2820,
+                opcode: 0x1EE2_2820,
             }
         );
         assert_eq!(env2.ticks_added, 0);
@@ -1028,5 +1039,31 @@ mod tests {
             core.ctx().pstate.raw(),
             0x0ABC_DEF1 | Pstate::Z_BIT | Pstate::V_BIT
         );
+
+        // Test FPCR, FPSR, CTR_EL0, and CNTVCT_EL0 MRS/MSR execution
+        let fp_prog = [
+            enc_msr(4, 4, 0, 10),  // MSR FPCR, X10
+            enc_mrs(4, 4, 0, 11),  // MRS X11, FPCR
+            enc_msr(4, 4, 1, 12),  // MSR FPSR, X12
+            enc_mrs(4, 4, 1, 13),  // MRS X13, FPSR
+            enc_mrs(0, 0, 1, 14),  // MRS X14, CTR_EL0
+            enc_mrs(14, 0, 2, 15), // MRS X15, CNTVCT_EL0
+        ];
+        let fp_pc = GuestVAddr::new(BASE_PC.get().wrapping_add(0x100));
+        env.load_program(fp_pc, &fp_prog);
+        env.ticks_left = 10;
+        core.ctx_mut().pc = fp_pc;
+        core.ctx_mut().x[10] = 0xFFFF_FFFF_03C0_0000;
+        core.ctx_mut().x[12] = 0xDEAD_BEEF_0800_009F;
+        for _ in 0..fp_prog.len() {
+            assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+        }
+        assert_eq!(core.ctx().fpcr.raw(), 0x03C0_0000);
+        assert_eq!(core.ctx().x[11], 0x03C0_0000);
+        assert_eq!(core.ctx().fpsr.raw(), 0x0800_009F);
+        assert_eq!(core.ctx().x[13], 0x0800_009F);
+        assert_eq!(core.ctx().x[14], CTR_EL0_64B);
+        assert_eq!(CTR_EL0_64B, 0x8444_C004);
+        assert_eq!(core.ctx().x[15], env.cntpct);
     }
 }

@@ -8,7 +8,7 @@ use viberden_types::cpu::{
 };
 
 use crate::decode::{self, DecodeOutcome, DecodedInst};
-use crate::{exec_branch_sys, exec_dp_imm};
+use crate::{exec_branch_sys, exec_dp_imm, exec_dp_reg};
 
 /// Internal outcome of executing a single decoded A64 instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +138,7 @@ impl InterpA64 {
         Ok(match inst {
             DecodedInst::BranchSys(bs) => exec_branch_sys::execute(self, env, pc, bs),
             DecodedInst::DpImm(dp) => exec_dp_imm::execute(self, pc, dp),
+            DecodedInst::DpReg(dp) => exec_dp_reg::execute(self, pc, dp),
         })
     }
 }

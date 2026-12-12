@@ -2,6 +2,7 @@
 //! encodings and decoding the Branches, Exception Generating & System group.
 
 use crate::exec_dp_imm::DpImmInst;
+use crate::exec_dp_reg::DpRegInst;
 
 /// EL0 system registers readable via `MRS` in `1.1.1a`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +73,7 @@ pub(crate) enum BranchSysInst {
 pub(crate) enum DecodedInst {
     BranchSys(BranchSysInst),
     DpImm(DpImmInst),
+    DpReg(DpRegInst),
 }
 
 /// Classification produced by [`decode_a64`].
@@ -106,11 +108,13 @@ pub(crate) fn decode_a64(opcode: u32) -> DecodeOutcome {
     match (opcode >> 25) & 0xF {
         // 0b0000 Reserved (UDF/SME), 0b0001/0b0011 Unallocated, 0b0010 SVE (absent on A78C).
         0x0..=0x3 => DecodeOutcome::Undefined,
+        // Data Processing — Register.
+        0x5 | 0xD => crate::exec_dp_reg::decode_dp_reg(opcode),
         // Data Processing — Immediate.
         0x8 | 0x9 => crate::exec_dp_imm::decode_dp_imm(opcode),
         // Branches, Exception Generating & System.
         0xA | 0xB => decode_branch_sys(opcode),
-        // Loads/Stores (0x4/0x6/0xC/0xE), DP-Reg (0x5/0xD), Scalar FP & SIMD (0x7/0xF).
+        // Loads/Stores (0x4/0x6/0xC/0xE), Scalar FP & SIMD (0x7/0xF).
         _ => DecodeOutcome::Unsupported,
     }
 }
@@ -377,9 +381,14 @@ mod tests {
             DecodeOutcome::Decoded(DecodedInst::DpImm(_))
         )); // AND X0, X0, #1
 
-        // Loads/Stores, DP-Reg, Scalar FP & SIMD -> Unsupported
+        // Data Processing - Register -> Decoded
+        assert!(matches!(
+            decode_a64(0x8B02_0020),
+            DecodeOutcome::Decoded(DecodedInst::DpReg(_))
+        )); // ADD X0, X1, X2
+
+        // Loads/Stores, Scalar FP & SIMD -> Unsupported
         assert_eq!(decode_a64(0xF940_0020), DecodeOutcome::Unsupported); // LDR X0, [X1]
-        assert_eq!(decode_a64(0x8B02_0020), DecodeOutcome::Unsupported); // ADD X0, X1, X2
         assert_eq!(decode_a64(0x1E62_2820), DecodeOutcome::Unsupported); // FADD D0, D1, D2
     }
 

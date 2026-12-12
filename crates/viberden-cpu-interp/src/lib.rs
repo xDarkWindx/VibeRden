@@ -10,6 +10,7 @@ mod core;
 mod decode;
 mod exec_branch_sys;
 mod exec_dp_imm;
+mod exec_dp_reg;
 
 pub use crate::core::InterpA64;
 pub use crate::exec_branch_sys::DCZID_EL0_64B;

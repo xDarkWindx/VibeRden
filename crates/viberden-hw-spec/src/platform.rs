@@ -244,6 +244,20 @@ impl PlatformFacts {
     ///
     /// Required for kernel timers, `svcSleepThread`, and timeouts so a timer never wakes earlier
     /// than the requested nanosecond deadline.
+    ///
+    /// # Integer-tick vs. sub-tick deadline rule
+    ///
+    /// Virtual guest time advances in integer `CNTPCT` ticks: for a duration relative to an
+    /// integer tick `now_tick`, `now_tick.checked_add(nanos_to_ticks_ceil(delta_ns))` never wakes
+    /// early.
+    ///
+    /// If a caller starts from a nanosecond timestamp `start_ns` that may carry a sub-tick
+    /// fraction, it **must** compute the absolute deadline `deadline_ns = start_ns.checked_add(delta_ns)`
+    /// first and apply `nanos_to_ticks_ceil(deadline_ns)` (never
+    /// `nanos_to_ticks_floor(start_ns) + nanos_to_ticks_ceil(delta_ns)`), or re-check the
+    /// nanosecond deadline on wakeup. For example, on [`Self::SWITCH2`] (`32 ns/tick`),
+    /// `31 ns + 2 ns = 33 ns` requires tick `2` (`64 ns >= 33 ns`), whereas `floor(31) + ceil(2)`
+    /// yields tick `1` (`32 ns < 33 ns`, waking early).
     pub fn nanos_to_ticks_ceil(self, nanos: u64) -> Result<u64, TickConversionError> {
         let freq = u128::from(self.cntfrq_hz);
         if freq == 0 {
@@ -428,6 +442,28 @@ mod tests {
                 assert!(wake_ns >= ns);
             }
         }
+    }
+
+    #[test]
+    fn sub_tick_timestamp_deadline_requires_absolute_nanos_before_ceil() {
+        // Switch 2 (31.25 MHz = 32 ns/tick): starting at 31 ns (sub-tick fraction) + 2 ns = 33 ns.
+        let s2 = PlatformFacts::SWITCH2;
+        let start_ns = 31_u64;
+        let delta_ns = 2_u64;
+        let deadline_ns = start_ns + delta_ns;
+        assert_eq!(deadline_ns, 33);
+
+        // Correct rule: ceil on absolute nanosecond deadline -> tick 2 (64 ns >= 33 ns).
+        let abs_ticks = s2.nanos_to_ticks_ceil(deadline_ns);
+        assert_eq!(abs_ticks, Ok(2));
+        assert_eq!(s2.ticks_to_nanos_floor(2), Ok(64));
+
+        // Naive composition floor(start_ns) + ceil(delta_ns) -> tick 1 (32 ns < 33 ns, early wake).
+        let start_tick_floor = s2.nanos_to_ticks_floor(start_ns).unwrap_or(u64::MAX);
+        let delta_ticks_ceil = s2.nanos_to_ticks_ceil(delta_ns).unwrap_or(u64::MAX);
+        let naive_ticks = start_tick_floor + delta_ticks_ceil;
+        assert_eq!(naive_ticks, 1);
+        assert_eq!(s2.ticks_to_nanos_ceil(naive_ticks), Ok(32));
     }
 
     #[test]

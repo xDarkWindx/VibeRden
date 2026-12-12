@@ -767,6 +767,16 @@ uint32_t RunOrStep(ViberdenDynarmicHandle* handle,
     if (handle->pending_halt.active) {
         if (handle->pending_halt.needs_post_run_pc) {
             handle->pending_halt.info.fault_pc = handle->jit->GetPC();
+        } else {
+            const uint32_t kind = handle->pending_halt.info.kind;
+            if (kind == VIBERDEN_HALT_BREAKPOINT ||
+                kind == VIBERDEN_HALT_UNDEFINED_INSTRUCTION ||
+                kind == VIBERDEN_HALT_UNSUPPORTED_INSTRUCTION ||
+                kind == VIBERDEN_HALT_MEMORY_FAULT) {
+                // Dynarmic advances jit_state.pc by +4 before raising ExceptionRaised traps;
+                // rewind PC to fault_pc so context().pc == fault_pc per HaltReason contract.
+                handle->jit->SetPC(handle->pending_halt.info.fault_pc);
+            }
         }
         *out_halt = handle->pending_halt.info;
         return VIBERDEN_STATUS_OK;

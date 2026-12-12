@@ -11,6 +11,8 @@ viberden-types = { path = "../viberden-types" }
 
 [dev-dependencies]
 loom = "0.7"
+viberden-cpu-interp = { path = "../viberden-cpu-interp" }
+viberden-cpu-oracle = { path = "../viberden-cpu-oracle" }
 
 [lints]
 workspace = true

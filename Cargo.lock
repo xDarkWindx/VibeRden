@@ -287,6 +287,8 @@ name = "viberden-cpu-dynarmic"
 version = "0.1.0"
 dependencies = [
  "loom",
+ "viberden-cpu-interp",
+ "viberden-cpu-oracle",
  "viberden-types",
 ]
 

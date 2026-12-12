@@ -6,6 +6,7 @@ members = [
     "crates/viberden-control",
     "crates/viberden-gpu-core",
     "crates/viberden-gpu-vk",
+    "crates/viberden-hw-spec",
     "crates/viberden-memory-model",
     "crates/viberden-policy",
     "crates/viberden-session",

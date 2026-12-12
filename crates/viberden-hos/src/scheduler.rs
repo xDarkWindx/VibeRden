@@ -609,29 +609,33 @@ impl KernelScheduler {
 
     /// Re-evaluates all cores deterministically: fills idle cores and preempts lower-priority
     /// running threads when a strictly higher-priority eligible thread is ready.
+    ///
+    /// Iterates both idle-core fill and preemption to a fixed point (at most `core_count + 1`
+    /// passes) so a thread preempted on one core is immediately migrated onto an idle core or
+    /// cascades to preempt a lower-priority thread on another core.
     pub fn reschedule(&mut self, objects: &mut KernelObjectStore) {
-        for core in 0..self.core_count {
-            let core_idx = usize::from(core);
-            let current = self.running.get(core_idx).copied().flatten();
-            if current.is_none()
-                && let Some(pos) = self.pick_best_ready_for_core(objects, core)
-                && let Some(next) = self.ready_queue.remove(pos)
-            {
-                if let Some(slot) = self.running.get_mut(core_idx) {
-                    *slot = Some(next);
-                }
-                if let Ok(t) = get_thread_mut(objects, next) {
-                    t.state = ThreadState::Running;
-                    t.current_core = Some(core);
+        for _ in 0..=self.core_count {
+            let mut changed = false;
+
+            for core in 0..self.core_count {
+                let core_idx = usize::from(core);
+                let current = self.running.get(core_idx).copied().flatten();
+                if current.is_none()
+                    && let Some(pos) = self.pick_best_ready_for_core(objects, core)
+                    && let Some(next) = self.ready_queue.remove(pos)
+                {
+                    if let Some(slot) = self.running.get_mut(core_idx) {
+                        *slot = Some(next);
+                    }
+                    if let Ok(t) = get_thread_mut(objects, next) {
+                        t.state = ThreadState::Running;
+                        t.current_core = Some(core);
+                    }
+                    changed = true;
                 }
             }
-        }
 
-        // Preempt running threads when a strictly higher-priority eligible thread is ready.
-        // Iterate to a fixed point (at most `core_count` passes) so a thread preempted on a
-        // higher core can cascade and preempt a lower-priority thread on an earlier core.
-        for _ in 0..self.core_count {
-            let mut preempted = false;
+            // Preempt running threads when a strictly higher-priority eligible thread is ready.
             for core in 0..self.core_count {
                 let core_idx = usize::from(core);
                 let Some(cur_handle) = self.running.get(core_idx).copied().flatten() else {
@@ -661,10 +665,11 @@ impl KernelScheduler {
                         next_t.state = ThreadState::Running;
                         next_t.current_core = Some(core);
                     }
-                    preempted = true;
+                    changed = true;
                 }
             }
-            if !preempted {
+
+            if !changed {
                 break;
             }
         }
@@ -1296,5 +1301,56 @@ mod tests {
             .block_on_condvar(&mut objects, running[1], cv, mtx, 2, None)
             .unwrap();
         assert_eq!(sched.peek_condvar_waiter(&objects, cv), Some(running[0]));
+    }
+
+    #[test]
+    fn reschedule_migrates_preempted_thread_to_idle_core_and_preserves_ready_fifo() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+
+        // Start T1(prio 44, mask 0b11, ideal 0), then T2(prio 20, mask 0b01, ideal 0).
+        // Immediately on return from start_thread(T2) without extra reschedule, T2 preempts T1 on
+        // core 0 and T1 migrates onto idle core 1.
+        let t1 = sched
+            .create_thread(&mut objects, make_params(44, 0, 0b11))
+            .unwrap();
+        let t2 = sched
+            .create_thread(&mut objects, make_params(20, 0, 0b01))
+            .unwrap();
+        sched.start_thread(&mut objects, t1).unwrap();
+        assert_eq!(sched.running_thread(0), Some(t1));
+        assert_eq!(sched.running_thread(1), None);
+
+        sched.start_thread(&mut objects, t2).unwrap();
+        assert_eq!(sched.running_thread(0), Some(t2));
+        assert_eq!(sched.running_thread(1), Some(t1));
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().current_core,
+            Some(1)
+        );
+        assert_eq!(
+            objects.get(t2).unwrap().as_thread().unwrap().current_core,
+            Some(0)
+        );
+
+        // FIFO tie-breaking with two equal-priority ready threads pinned to core 0.
+        let t3 = sched
+            .create_thread(&mut objects, make_params(30, 0, 0b01))
+            .unwrap();
+        let t4 = sched
+            .create_thread(&mut objects, make_params(30, 0, 0b01))
+            .unwrap();
+        sched.start_thread(&mut objects, t3).unwrap();
+        sched.start_thread(&mut objects, t4).unwrap();
+        assert_eq!(sched.running_thread(0), Some(t2));
+
+        // Exiting T2 frees core 0; T3 (enqueued before T4) must win FIFO tie-break.
+        sched.exit_thread(&mut objects, t2).unwrap();
+        assert_eq!(sched.running_thread(0), Some(t3));
+        assert_eq!(
+            objects.get(t4).unwrap().as_thread().unwrap().state,
+            ThreadState::Runnable
+        );
     }
 }

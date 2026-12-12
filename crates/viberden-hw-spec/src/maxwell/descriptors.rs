@@ -317,7 +317,8 @@ pub struct TicDescriptor {
     pub res_max_mip_level: u8,
     /// Pitch in bytes (`w3[0..16] << 5`) for pitch layouts; `0` otherwise.
     pub pitch_bytes: u32,
-    /// Block-linear `[width, height, depth]` log2 sizes (`w3[0..9)`).
+    /// Block-linear `[width, height, depth]` log2 sizes (`w3[0..9)`) for block-linear layouts;
+    /// `[0, 0, 0]` otherwise.
     pub block_size_log2: [u8; 3],
     /// sRGB conversion enabled (`w4[22]`).
     pub srgb: bool,
@@ -373,6 +374,18 @@ impl TicDescriptor {
         } else {
             0
         };
+        let block_size_log2 = if matches!(
+            header_version,
+            TicHeaderVersion::BlockLinear | TicHeaderVersion::BlockLinearColorKey
+        ) {
+            [
+                u32_to_u8_masked(bits_u32::<0, 3>(w3)),
+                u32_to_u8_masked(bits_u32::<3, 3>(w3)),
+                u32_to_u8_masked(bits_u32::<6, 3>(w3)),
+            ]
+        } else {
+            [0, 0, 0]
+        };
         let base_layer = u32_to_u16_masked(
             bits_u32::<16, 3>(w4)
                 .wrapping_add(bits_u32::<16, 5>(w2) << 3)
@@ -394,11 +407,7 @@ impl TicDescriptor {
             res_min_mip_level: u32_to_u8_masked(bits_u32::<0, 4>(w7)),
             res_max_mip_level: u32_to_u8_masked(bits_u32::<4, 4>(w7)),
             pitch_bytes,
-            block_size_log2: [
-                u32_to_u8_masked(bits_u32::<0, 3>(w3)),
-                u32_to_u8_masked(bits_u32::<3, 3>(w3)),
-                u32_to_u8_masked(bits_u32::<6, 3>(w3)),
-            ],
+            block_size_log2,
             srgb: bits_u32::<22, 1>(w4) != 0,
             normalized_coords: bits_u32::<31, 1>(w5) != 0,
             is_sparse: bits_u32::<30, 1>(w5) != 0,
@@ -713,16 +722,24 @@ mod tests {
         assert_eq!(bl, Ok(expected_bl));
         assert_eq!(expected_bl.format.raw(), 0x08);
 
-        // 2. Pitch layout: pitch_bytes = w3[0..16] << 5 (32-byte aligned).
+        // BlockLinearColorKey also decodes block_size_log2 and zeroes pitch_bytes.
+        let blck = TicDescriptor::decode([valid_tic_w0(), 0, 4 << 21, w3_bl, 0, 0, 0, 0]);
+        assert_eq!(
+            blck.map(|d| (d.pitch_bytes, d.block_size_log2)),
+            Ok((0, [1, 4, 2]))
+        );
+
+        // 2. Pitch layout: pitch_bytes = w3[0..16] << 5 (32-byte aligned); block_size_log2 is zeroed.
         let w2_pitch = 2 << 21;
-        let w3_pitch = 0x0080;
+        let w3_pitch = 0x0080 | 0x0015;
         let w4_pitch = 255 | (1 << 23);
         let pitch =
             TicDescriptor::decode([valid_tic_w0(), 0, w2_pitch, w3_pitch, w4_pitch, 63, 0, 0]);
         assert!(pitch.is_ok());
         if let Ok(desc) = pitch {
             assert_eq!(desc.header_version, TicHeaderVersion::Pitch);
-            assert_eq!(desc.pitch_bytes, 0x0080 << 5);
+            assert_eq!(desc.pitch_bytes, w3_pitch << 5);
+            assert_eq!(desc.block_size_log2, [0, 0, 0]);
             assert_eq!(desc.width, 256);
             assert_eq!(desc.height, 64);
             assert!(!desc.srgb);
@@ -730,16 +747,19 @@ mod tests {
             assert!(!desc.normalized_coords);
         }
 
-        // PitchColorKey also decodes pitch_bytes.
-        let pck = TicDescriptor::decode([valid_tic_w0(), 0, 1 << 21, 0x0010, 0, 0, 0, 0]);
-        assert_eq!(pck.map(|d| d.pitch_bytes), Ok(0x0010 << 5));
+        // PitchColorKey also decodes pitch_bytes and zeroes block_size_log2.
+        let pck = TicDescriptor::decode([valid_tic_w0(), 0, 1 << 21, 0x001F, 0, 0, 0, 0]);
+        assert_eq!(
+            pck.map(|d| (d.pitch_bytes, d.block_size_log2)),
+            Ok((0x001F << 5, [0, 0, 0]))
+        );
 
-        // 3. OneDBuffer 32-bit width and u32::MAX overflow rejection.
+        // 3. OneDBuffer 32-bit width, zeroed pitch_bytes & block_size_log2, and u32::MAX overflow rejection.
         let buf_ok =
             TicDescriptor::decode([valid_tic_w0(), 0, 0, 0x0002, 0x0003 | (6 << 23), 0, 0, 0]);
         assert_eq!(
-            buf_ok.map(|d| (d.width, d.pitch_bytes)),
-            Ok((0x0002_0004, 0))
+            buf_ok.map(|d| (d.width, d.pitch_bytes, d.block_size_log2)),
+            Ok((0x0002_0004, 0, [0, 0, 0]))
         );
 
         let buf_overflow =

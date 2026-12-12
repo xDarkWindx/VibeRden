@@ -56,7 +56,7 @@ pub struct GpfifoEntry {
     pub addr: GpuVAddr,
     /// Allow flush flag (bit `40`).
     pub allow_flush: bool,
-    /// Pushbuffer indicator (bit `41`).
+    /// Hardware `LEVEL` bit (bit `41`: `false = MAIN`, `true = SUBROUTINE` pushbuffer level).
     pub is_push_buffer: bool,
     /// 21-bit count of 32-bit command words (bits `[42..63)`).
     pub word_count: WordCount,

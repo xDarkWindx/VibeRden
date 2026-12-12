@@ -21,7 +21,7 @@ pub enum MaxwellEngineClass {
     MaxwellDma = 0xB0B5,
     /// 3D graphics engine (`MAXWELL_B`).
     Maxwell3d = 0xB197,
-    /// Compute engine (`KEPLER_COMPUTE_B`).
+    /// Compute engine (`MAXWELL_COMPUTE_B`).
     MaxwellCompute = 0xB1C0,
 }
 
@@ -230,6 +230,8 @@ pub struct LaunchDma {
     pub flush_enable: bool,
     /// Semaphore release type (bits `[3..5)`).
     pub semaphore_type: DmaSemaphoreType,
+    /// Interrupt type raw code (bits `[5..7)`: `0 = NONE`, `1 = BLOCKING`, `2 = NON_BLOCKING`).
+    pub interrupt_type: u8,
     /// Source surface layout (bit `7`).
     pub src_layout: DmaMemoryLayout,
     /// Destination surface layout (bit `8`).
@@ -238,6 +240,14 @@ pub struct LaunchDma {
     pub multi_line_enable: bool,
     /// Component remap / constant fill enable (bit `10`).
     pub remap_enable: bool,
+    /// Force read-modify-write disable flag (bit `11`).
+    pub force_rmw_disable: bool,
+    /// Source address space type (bit `12`: `false = VIRTUAL`, `true = PHYSICAL`).
+    pub src_type_physical: bool,
+    /// Destination address space type (bit `13`: `false = VIRTUAL`, `true = PHYSICAL`).
+    pub dst_type_physical: bool,
+    /// Semaphore reduction enable flag (bit `19`).
+    pub semaphore_reduction_enable: bool,
     /// Bypass L2 cache flag (bit `20`).
     pub bypass_l2: bool,
 }
@@ -283,10 +293,15 @@ impl LaunchDma {
             transfer_type,
             flush_enable: bits_u32::<2, 1>(raw) != 0,
             semaphore_type,
+            interrupt_type: u32_to_u8_masked(bits_u32::<5, 2>(raw)),
             src_layout,
             dst_layout,
             multi_line_enable: bits_u32::<9, 1>(raw) != 0,
             remap_enable: bits_u32::<10, 1>(raw) != 0,
+            force_rmw_disable: bits_u32::<11, 1>(raw) != 0,
+            src_type_physical: bits_u32::<12, 1>(raw) != 0,
+            dst_type_physical: bits_u32::<13, 1>(raw) != 0,
+            semaphore_reduction_enable: bits_u32::<19, 1>(raw) != 0,
             bypass_l2: bits_u32::<20, 1>(raw) != 0,
         })
     }
@@ -417,42 +432,68 @@ mod tests {
                 transfer_type: DmaTransferType::None,
                 flush_enable: false,
                 semaphore_type: DmaSemaphoreType::None,
+                interrupt_type: 0,
                 src_layout: DmaMemoryLayout::BlockLinear,
                 dst_layout: DmaMemoryLayout::BlockLinear,
                 multi_line_enable: false,
                 remap_enable: false,
+                force_rmw_disable: false,
+                src_type_physical: false,
+                dst_type_physical: false,
+                semaphore_reduction_enable: false,
                 bypass_l2: false,
             })
         );
 
         // Isolate every bit in LaunchDma.
-        let pipelined_all =
-            1_u32 | (1 << 2) | (1 << 3) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 20);
+        let pipelined_all = 1_u32
+            | (1 << 2)
+            | (1 << 3)
+            | (2 << 5)
+            | (1 << 7)
+            | (1 << 8)
+            | (1 << 9)
+            | (1 << 10)
+            | (1 << 11)
+            | (1 << 12)
+            | (1 << 13)
+            | (1 << 19)
+            | (1 << 20);
         assert_eq!(
             LaunchDma::decode(pipelined_all),
             Ok(LaunchDma {
                 transfer_type: DmaTransferType::Pipelined,
                 flush_enable: true,
                 semaphore_type: DmaSemaphoreType::ReleaseOneWord,
+                interrupt_type: 2,
                 src_layout: DmaMemoryLayout::Pitch,
                 dst_layout: DmaMemoryLayout::Pitch,
                 multi_line_enable: true,
                 remap_enable: true,
+                force_rmw_disable: true,
+                src_type_physical: true,
+                dst_type_physical: true,
+                semaphore_reduction_enable: true,
                 bypass_l2: true,
             })
         );
 
-        let non_pipelined_four = 2_u32 | (2 << 3);
+        let non_pipelined_four = 2_u32 | (2 << 3) | (1 << 5);
         assert_eq!(
             LaunchDma::decode(non_pipelined_four),
             Ok(LaunchDma {
                 transfer_type: DmaTransferType::NonPipelined,
                 flush_enable: false,
                 semaphore_type: DmaSemaphoreType::ReleaseFourWord,
+                interrupt_type: 1,
                 src_layout: DmaMemoryLayout::BlockLinear,
                 dst_layout: DmaMemoryLayout::BlockLinear,
                 multi_line_enable: false,
                 remap_enable: false,
+                force_rmw_disable: false,
+                src_type_physical: false,
+                dst_type_physical: false,
+                semaphore_reduction_enable: false,
                 bypass_l2: false,
             })
         );
@@ -482,6 +523,48 @@ mod tests {
                 depth_log2: 3,
                 gob_height: 4,
             }
+        );
+    }
+
+    #[test]
+    fn launch_dma_extra_fields_isolated() {
+        // Verify each newly exposed bit in isolation so bit positions cannot alias.
+        assert_eq!(LaunchDma::decode(3 << 5).map(|d| d.interrupt_type), Ok(3));
+        assert_eq!(
+            LaunchDma::decode(1 << 11).map(|d| (
+                d.force_rmw_disable,
+                d.src_type_physical,
+                d.dst_type_physical,
+                d.semaphore_reduction_enable,
+            )),
+            Ok((true, false, false, false))
+        );
+        assert_eq!(
+            LaunchDma::decode(1 << 12).map(|d| (
+                d.force_rmw_disable,
+                d.src_type_physical,
+                d.dst_type_physical,
+                d.semaphore_reduction_enable,
+            )),
+            Ok((false, true, false, false))
+        );
+        assert_eq!(
+            LaunchDma::decode(1 << 13).map(|d| (
+                d.force_rmw_disable,
+                d.src_type_physical,
+                d.dst_type_physical,
+                d.semaphore_reduction_enable,
+            )),
+            Ok((false, false, true, false))
+        );
+        assert_eq!(
+            LaunchDma::decode(1 << 19).map(|d| (
+                d.force_rmw_disable,
+                d.src_type_physical,
+                d.dst_type_physical,
+                d.semaphore_reduction_enable,
+            )),
+            Ok((false, false, false, true))
         );
     }
 

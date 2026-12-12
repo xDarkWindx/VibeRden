@@ -7,4 +7,6 @@ exclude_globs = [
     "crates/viberden-gpu-vk/src/win32_headless.rs",
     "crates/viberden-cpu-dynarmic/src/os_loader_win.rs",
     "crates/viberden-cpu-dynarmic/src/os_loader_unix.rs",
+    "crates/viberden-host-mem/src/os_vm_win.rs",
+    "crates/viberden-host-mem/src/os_vm_unix.rs",
 ]

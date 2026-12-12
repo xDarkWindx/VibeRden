@@ -68,7 +68,8 @@ Verificado em `Vibeden/src/core/hle/ipc.h:90-96` e `hle_ipc.cpp:156-176`; 2ª fo
 
 Ordem estrita após `HandleDescriptor`: `X` → `A` → `B` → `W` → `raw_data[data_words]` → `C` (`verificado Vibeden/src/core/hle/service/hle_ipc.cpp:178-192, 230-251`).
 
-- **Separação explícita de cursores:**
+- **Fast-path sem corpo para `Close` (`2`) e `TipcClose` (`15`):** tanto em `preparse_descriptors` quanto no parse completo, `CommandType::Close (2)` e `CommandType::TipcClose (15)` fazem curto-circuito **antes** de `HandleDescriptor`, descritores de buffer e **antes** do alinhamento de 16 B (`verificado Vibeden/src/core/hle/service/hle_ipc.cpp:150-152`, que precede `:195`). Exigem zero descritores (`num_buf_{x,a,b,w} == 0`, `c_descriptor_flags == Disabled`, `!enable_handle_descriptor`) e `data_words == 0` (falhando fechado com `HIPC_INVALID_MESSAGE` se malformados).
+- **Separação explícita de cursores (demais comandos):**
   - `raw_section_unaligned_word`: offset (em words `u32`) imediatamente após os descritores `W`.
   - `buffer_c_offset_word = raw_section_unaligned_word.checked_add(usize::from(data_words))` — obrigatoriamente `<= 64`, e `buffer_c_offset_word.checked_add(c_count * 2) <= Some(64)`.
   - `raw_section_aligned_word`: em **CMIF**, `(raw_section_unaligned_word + 3) & !3` (alinhamento de 16 B a partir do início do TLS); em **TIPC**, igual a `raw_section_unaligned_word`. Obrigatoriamente `raw_section_aligned_word <= buffer_c_offset_word`.
@@ -102,7 +103,7 @@ Ordem estrita após `HandleDescriptor`: `X` → `A` → `B` → `W` → `raw_dat
 - `2 = CloneCurrentObject` / `4 = CloneCurrentObjectEx`: cria nova `KClientSession` compartilhando o mesmo `SessionMode::Plain(handler_id)` ou `SessionMode::Domain(domain_id)` (incrementando o `refcount` correspondente) e retorna como `MoveHandle`.
 - `3 = QueryPointerBufferSize`: retorna `SUCCESS` + `u16` (`handler.pointer_buffer_size()`, padrão `0x500`, teto `u16::MAX`).
 
-**`Close` (`2`) e `TipcClose` (`15`):** marcam `KClientSession::closed = true`, executam `reclaim_session(kernel, session)` (decrementando refcounts e chamando `on_close` quando atingir `0`), e devolvem `PreparedIpcWriteback { tls_out: None, svc_result: ResultCode::KERNEL_SESSION_CLOSED, .. }` — sem sobrescrever o buffer TLS do guest e preservando o handle na `KHandleTable` até `svcCloseHandle`.
+**`Close` (`2`) e `TipcClose` (`15`):** após o fast-path sem corpo (§2.3), marcam `KClientSession::closed = true`, executam `reclaim_session(kernel, session)` uma única vez (idempotente se `svcCloseHandle` vier em seguida, sem chamar `on_close` duas vezes), e devolvem `PreparedIpcWriteback { tls_out: None, svc_result: ResultCode::KERNEL_SESSION_CLOSED, .. }` — sem tocar o buffer TLS do guest e mantendo o handle na `KHandleTable` até `svcCloseHandle`.
 
 ---
 
@@ -138,7 +139,11 @@ pub struct IpcRequest<'a> {
     pub buffers_a: &'a [Vec<u8>],
     pub buffer_b_lens: &'a [usize],
     pub buffer_c_lens: &'a [usize],
-    pub copy_handles: &'a [u32],
+    /// Resolvidos pelo dispatcher via `KHandleTable::resolve` antes de chamar o handler
+    /// (suporta `PSEUDO_HANDLE_CURRENT_PROCESS = 0xFFFF_8001` usado em `OpenApplicationProxy`;
+    /// qualquer handle inválido/obsoleto falha fechado com `KERNEL_INVALID_HANDLE` antes do handler,
+    /// preservando a semântica de refcount do kernel).
+    pub copy_handles: &'a [ResolvedHandle],
     pub move_handles: &'a [u32],
     pub domain_in_objects: &'a [u32],
 }
@@ -182,6 +187,7 @@ pub trait ServiceHandler: Send {
 - `platform(&self) -> PlatformFacts`
 - `sd_fs(&mut self) -> &mut dyn VirtualSdFs`
 - `hid_shared_memory_paddr(&self) -> Option<GuestPAddr>`
+- `time_shared_memory_paddr(&self) -> Option<GuestPAddr>`
 
 **`ServiceRegistry`:** mapa `BTreeMap<String, Box<dyn Fn() -> Box<dyn ServiceHandler> + Send>>` (caminho frio; zero globais mutáveis, todo estado vive sob `Session`, §3).
 
@@ -189,13 +195,15 @@ pub trait ServiceHandler: Send {
 
 ```rust
 pub trait IpcBridge {
+    /// Recebe `hle_mem` vinculado exclusivamente a `WriterId::HleService(0)` — NUNCA o
+    /// adaptador da CPU (`HostCpuMemoryAdapter` / `WriterId::CpuCore`).
     fn execute_sync_request(
         &mut self,
         kernel: &mut KernelState,
         caller: KernelObjectHandle,
         tls_va: GuestVAddr,
         session: KernelObjectHandle,
-        mem: &mut dyn GuestMemoryAccess,
+        hle_mem: &mut dyn GuestMemoryAccess,
     ) -> ResultCode;
     fn attach_port_session(&mut self, session: KernelObjectHandle, port_name: &str);
     fn reclaim_session(&mut self, kernel: &mut KernelState, session: KernelObjectHandle);
@@ -239,22 +247,24 @@ Registrada via `kernel.register_named_port("sm:", 64)` (`verificado Vibeden/src/
 
 ## 6. Protocolo Lock-Free de RAM do Guest (Costura `R2-A ↔ R2-C`)
 
-Invariante `[B2]` (`crates/viberden-hos/src/svc.rs:5-7`): **`KernelLock` NUNCA é mantida durante `GuestMemoryAccess`** (`verificado crates/viberden-memory-model/src/guest_access.rs:260-275`). `IpcRouter::execute_sync_request` (e os helpers expostos `step1_precopy` / `step2_dispatch` / `step3_writeback_or_rollback` para runtime multithread) executa usando `tls_va` vindo do `ThreadExecState` da `R2-C`:
+Invariante `[B2]` (`crates/viberden-hos/src/svc.rs:5-7`): **`KernelLock` NUNCA é mantida durante `GuestMemoryAccess`** (`verificado crates/viberden-memory-model/src/guest_access.rs:260-275`). `IpcRouter::execute_sync_request` recebe o guard de memória HLE dedicado (`hle_mem: &mut dyn GuestMemoryAccess`, vinculado a `WriterId::HleService(0)` — **nunca** o `HostCpuMemoryAdapter` da CPU vinculado a `WriterId::CpuCore`) e `tls_va` vindo do `ThreadExecState` da `R2-C`, executando em 3 passos (também expostos como `step1_precopy` / `step2_dispatch` / `step3_writeback_or_rollback`):
 
 1. **Passo 1 — Pré-cópia fora de `KernelLock`:**
    - `KernelState::dispatch_svc(SendSyncRequest)` valida o handle sob `KernelLock`, retorna `SvcEffect::IpcSendSyncRequest { session, port_name }` e solta `KernelLock`.
-   - Fora de `KernelLock`, lê 256 B em `tls_va` via `mem.read_bytes(tls_va, &mut tls_in)`, chama `wire::preparse_descriptors(&tls_in)` (validando `raw_section_unaligned_word + data_words <= 64`, `num_buf_w == 0`, `c_flags != Inlined`, `MAX_BUFFER_COPY_BYTES`) e copia cada buffer `X` e `A` (`size > 0`) via `mem.read_bytes`. Falha em qualquer leitura retorna `ResultCode::KERNEL_INVALID_ADDRESS` sem readquirir `KernelLock`.
+   - Fora de `KernelLock`, lê 256 B em `tls_va` via `hle_mem.read_bytes(tls_va, &mut tls_in)`, chama `wire::preparse_descriptors(&tls_in)` — com curto-circuito imediato sem corpo para `Close (2)` / `TipcClose (15)` **antes** de alinhamento de 16 B (§2.3); para os demais comandos valida `raw_section_unaligned_word + data_words <= 64`, `num_buf_w == 0`, `c_flags != Inlined`, `MAX_BUFFER_COPY_BYTES` — e copia cada buffer `X` e `A` (`size > 0`) via `hle_mem.read_bytes` (incrementando `ipc_buffer_allocs`). Falha em qualquer leitura retorna `ResultCode::KERNEL_INVALID_ADDRESS` sem readquirir `KernelLock`.
 2. **Passo 2 — Despacho puro sob `KernelLock` (zero acesso a RAM do guest):**
-   - Adquire `KernelLock`; valida sessão aberta, faz parse completo (CMIF/Domain/Control/Close/TIPC), despacha `ServiceHandler`/`Control`/`Close`, e constrói:
+   - Adquire `KernelLock`; valida sessão aberta, aplica o mesmo fast-path de `Close`/`TipcClose` ou faz parse completo (CMIF/Domain/Control/TIPC), resolve todos os `copy_handles` via `KHandleTable::resolve` (falhando fechado com `KERNEL_INVALID_HANDLE` antes de chamar o handler), despacha `ServiceHandler`/`Control`/`Close`, e constrói:
      `PreparedIpcWriteback { tls_out: Option<[u8; 256]>, out_buffers_b, out_buffers_c, created_guest_handles: Vec<GuestHandle>, created_domain_objects: Vec<(KernelObjectHandle, DomainObjectId)>, svc_result: ResultCode }`.
    - **Solta `KernelLock`.**
 3. **Passo 3 — Escrita fora de `KernelLock` + Rollback completo em falha:**
-   - Se `tls_out` for `None` (`Close`/`TipcClose`), retorna `svc_result` (`KERNEL_SESSION_CLOSED`) sem escrever na TLS.
-   - Caso contrário, grava `out_buffers_b`, `out_buffers_c` e `tls_out` via `mem.write_bytes(addr, WriterId::HleService(service_slot), &bytes)` (caminho atômico `[B4]`, nunca indexando vetor de núcleos CPU).
+   - Se `tls_out` for `None` (`Close`/`TipcClose`), retorna `svc_result` (`KERNEL_SESSION_CLOSED`) sem tocar a TLS.
+   - Caso contrário, grava `out_buffers_b`, `out_buffers_c` e `tls_out` via `hle_mem.write_bytes(addr, WriterId::HleService(0), &bytes)` (caminho atômico `[B4]`, nunca indexando vetor de núcleos CPU).
    - **Se qualquer `write_bytes` falhar (`GuestAccessError`):** readquire `KernelLock` brevemente para:
      1. chamar `let dead_sessions = kernel.close_ipc_handles_rollback(&created_guest_handles);` e chamar `self.reclaim_session(kernel, s)` para cada `s` em `dead_sessions` (cobrindo múltiplas `KClientSession` criadas na mesma chamada);
      2. para cada `(sess_h, dom_obj_id)` em `created_domain_objects`, remover `dom_obj_id` da `DomainTable` correspondente, decrementar o refcount do `HandlerId` e invocar `handler.on_close(&mut ctx)` + drop se `refcount == 0`;
      3. retornar `ResultCode::KERNEL_INVALID_ADDRESS` em `W0`.
+
+**Delimitação cooperativa da Fase 1 e dívida medida (`PRINCIPLES.md` / §8.5):** na Fase 1 (`nxdiag.nro`), o loop de execução é cooperativo single-threaded; qualquer backend `HostSdFs` baseado em `std::fs` deve ser mantido separado antes de introduzir concorrência multithread de host (sem segurar `KernelLock` durante I/O). `IpcRouter` contabiliza `ipc_buffer_allocs: u64` para medir alocações de `Vec<u8>` em `IpcRequest`/`IpcResponse` e orientar a migração para arena reutilizável e desvirtualização de `dyn GuestMemoryAccess` na Fase 2.
 
 ---
 
@@ -278,7 +288,8 @@ Invariante `[B2]` (`crates/viberden-hos/src/svc.rs:5-7`): **`KernelLock` NUNCA �
    - `ConvertCurrentObjectToDomain` (`id = 1`; segunda chamada → `HIPC_DOMAIN_ALREADY_CONVERTED`), `SendMessage`, `CloseVirtualHandle` (chama `on_close` quando `refcount == 0`, uso posterior falha fechado), teto `MAX_DOMAIN_OBJECTS_PER_SESSION`;
    - `CloneCurrentObject`/`Ex` + fechamento da sessão original: clone permanece ativo e `on_close` dispara **apenas** quando o último clone fecha;
    - `CopyFromCurrentDomain` + `CloseVirtualHandle` no domínio original: sessão copiada permanece ativa e `on_close` dispara apenas quando ambos fecham;
-   - `Close`/`TipcClose`: `tls_out == None`, `svc_result == KERNEL_SESSION_CLOSED`, handle permanece na `KHandleTable` até `svcCloseHandle`.
+   - `Close` (`[2, 0]`) e `TipcClose` (`[15, 0]`): curto-circuito sem corpo antes do alinhamento de 16 B, `tls_out == None` (TLS intacta), `svc_result == KERNEL_SESSION_CLOSED`, `on_close` chamado exatamente uma vez e `svcCloseHandle` subsequente idempotente (sem duplo `on_close`); rejeição fail-closed se `[2, 0]`/`[15, 0]` trouxer descritores ou `data_words > 0`;
+   - Resolução de `copy_handles` no dispatcher: `PSEUDO_HANDLE_CURRENT_PROCESS` (`0xFFFF_8001`) entregue como `ResolvedHandle::CurrentProcess`, e handle inválido/obsoleto devolvendo `KERNEL_INVALID_HANDLE` antes de invocar o `ServiceHandler`.
 3. **`sm:` CMIF e TIPC (`ipc/sm.rs`):** `SessionConnected` anexando `"sm:"`; `Initialize`/`RegisterClient` exigindo `send_pid == true`; `GetService` antes de inicializar (`SM_INVALID_CLIENT`), sucesso CMIF/TIPC, ausente (`SM_NOT_REGISTERED` + `MissingService` + handle `0` em TIPC e sem handle em CMIF); validação estrita de nome 8 B; ordem distinta de `RegisterService` entre CMIF e TIPC.
 4. **`ServiceGapReport` (`ipc/gap_report.rs`):** deduplicação, teto `256` + `overflow_count`, consulta `hos_catalog::lookup_command` (por `interface_name`) e `lookup_service_command` (por `service_name`), `record_unimplemented_svc`, `LogBudget` e `mark_last_causal` promovendo ao topo de `ranked_entries()`.
 5. **Handoff lock-free (`IpcBridge` / `R2-A ↔ R2-C`):** mock de `GuestMemoryAccess` cobrindo sucesso `A`/`X`/`B`/`C`, falha em leitura `A` (estado do kernel intacto), e falha em escrita `B` ou `tls_out` verificando rollback atômico de **múltiplas `KClientSession`** (`close_ipc_handles_rollback` + `reclaim_session`) **e** de `created_domain_objects` (remoção da `DomainTable` + `on_close` quando `refcount == 0`).

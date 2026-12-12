@@ -142,9 +142,9 @@ pub(crate) fn decode_ldst(op: u32) -> DecodeOutcome {
 const fn decode_excl_or_simd_struct(op: u32) -> DecodeOutcome {
     let is_simd = ((op >> 26) & 1) != 0;
     if !is_simd {
-        // Load/store exclusive & ordered (bits[29:24] == 0b00_1000); implemented in Commit 2.
+        // Load/store exclusive, ordered, CAS/CASP (bits[29:24] == 0b00_1000).
         if ((op >> 24) & 1) == 0 {
-            return DecodeOutcome::Unsupported;
+            return crate::exec_atomic::decode_exclusive_ordered(op);
         }
         return DecodeOutcome::Undefined;
     }
@@ -339,7 +339,7 @@ fn decode_single_or_atomic(op: u32) -> DecodeOutcome {
 
     // bit21 == 1: LSE atomics (op2 == 0b00), Register offset (op2 == 0b10), PAuth LDRAA/LDRAB.
     match op2 {
-        0b00 => DecodeOutcome::Unsupported,
+        0b00 => crate::exec_atomic::decode_lse_mem(op),
         0b10 => decode_single_reg_offset(op, size, opc, rn, rt),
         _ => {
             if size == 0b11 && (opc & 0b10) == 0 {
@@ -713,43 +713,68 @@ mod tests {
         }
         fn write_exclusive_u8(
             &mut self,
-            _addr: GuestVAddr,
+            addr: GuestVAddr,
             _value: u8,
             _expected: u8,
         ) -> Result<bool, CpuMemoryFault> {
-            Ok(false)
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(1),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::Unmapped,
+            })
         }
         fn write_exclusive_u16(
             &mut self,
-            _addr: GuestVAddr,
+            addr: GuestVAddr,
             _value: u16,
             _expected: u16,
         ) -> Result<bool, CpuMemoryFault> {
-            Ok(false)
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(2),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::Unmapped,
+            })
         }
         fn write_exclusive_u32(
             &mut self,
-            _addr: GuestVAddr,
+            addr: GuestVAddr,
             _value: u32,
             _expected: u32,
         ) -> Result<bool, CpuMemoryFault> {
-            Ok(false)
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::Unmapped,
+            })
         }
         fn write_exclusive_u64(
             &mut self,
-            _addr: GuestVAddr,
+            addr: GuestVAddr,
             _value: u64,
             _expected: u64,
         ) -> Result<bool, CpuMemoryFault> {
-            Ok(false)
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(8),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::Unmapped,
+            })
         }
         fn write_exclusive_u128(
             &mut self,
-            _addr: GuestVAddr,
+            addr: GuestVAddr,
             _value: u128,
             _expected: u128,
         ) -> Result<bool, CpuMemoryFault> {
-            Ok(false)
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(16),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::Unmapped,
+            })
         }
         fn clear_exclusive(&mut self) {}
         fn data_cache_op(
@@ -1274,11 +1299,15 @@ mod tests {
 
     #[test]
     fn decode_undefined_vs_unsupported_ldst_groups() {
-        // Exclusive (Commit 2) & SIMD structures (1.1.1d) vs Unallocated
-        assert_eq!(decode_a64(0xC85F_7C20), DecodeOutcome::Unsupported); // LDXR X0, [X1]
+        // Exclusive & SIMD structures (1.1.1d) vs Unallocated
+        assert!(matches!(
+            decode_a64(0xC85F_7C20),
+            DecodeOutcome::Decoded(DecodedInst::Atomic(_))
+        )); // LDXR X0, [X1]
         assert_eq!(decode_a64(0x0900_0000), DecodeOutcome::Undefined); // bits[29:24] = 0b00_1001
-        assert_eq!(decode_a64(0x0C40_7020), DecodeOutcome::Unsupported); // LD1 {V0.8B}, [X1]
-        assert_eq!(decode_a64(0x8C40_7020), DecodeOutcome::Undefined); // SIMD struct bit31=1
+        assert_eq!(decode_a64(0xC95F_7C20), DecodeOutcome::Undefined); // LDXR with bit 24 = 1
+        assert_eq!(decode_a64(0x0C40_7021), DecodeOutcome::Unsupported); // LD1 {V1.8B}, [X1]
+        assert_eq!(decode_a64(0x8C40_7021), DecodeOutcome::Undefined); // SIMD struct bit31=1
 
         // Literal: bit24=1 -> Undefined; SIMD valid -> Unsupported; SIMD opc=3 -> Undefined
         assert_eq!(decode_a64(0x1900_0000), DecodeOutcome::Undefined);
@@ -1334,7 +1363,10 @@ mod tests {
             decode_a64(enc_reg_off(3, 1, 2, 0b100, false, 1, 0)),
             DecodeOutcome::Undefined
         );
-        assert_eq!(decode_a64(0xF822_0020), DecodeOutcome::Unsupported); // LDADD X2, X0, [X1] (Commit 2)
+        assert!(matches!(
+            decode_a64(0xF822_0020),
+            DecodeOutcome::Decoded(DecodedInst::Atomic(_))
+        )); // LDADD X2, X0, [X1]
         assert_eq!(decode_a64(0xF820_0420), DecodeOutcome::Unsupported); // LDRAA X0, [X1]
         assert_eq!(decode_a64(0xB820_0420), DecodeOutcome::Undefined); // invalid op2=1 size!=3
 

@@ -1,0 +1,1852 @@
+//! Decoding and execution of A64 LL/SC exclusives, ordered loads/stores, and LSE atomics.
+
+use viberden_types::addr::{ByteLen, GuestVAddr};
+use viberden_types::cpu::{CpuEnv, CpuMemoryFault, HaltReason, MemoryAccessKind, MemoryFaultKind};
+
+use crate::core::{ExclusiveReservation, ExecStep, InterpA64};
+use crate::decode::{DecodeOutcome, DecodedInst, low_u8};
+use crate::exec_ldst::MemWidth;
+
+/// Pair width for `LDXP`/`STXP` and `CASP*` (64-bit = 2×32b, 128-bit = 2×64b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PairWidth {
+    W64,
+    X128,
+}
+
+/// LSE atomic read-modify-write operation kind (`LDADD*`..`LDUMIN*`, `SWP*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LseOp {
+    Add,
+    Clr,
+    Eor,
+    Set,
+    Smax,
+    Smin,
+    Umax,
+    Umin,
+    Swp,
+}
+
+/// Decoded A64 Exclusive, Ordered, or LSE Atomic instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AtomicInst {
+    LoadExcl {
+        width: MemWidth,
+        rn: u8,
+        rt: u8,
+    },
+    StoreExcl {
+        width: MemWidth,
+        rs: u8,
+        rn: u8,
+        rt: u8,
+    },
+    LoadExclPair {
+        width: PairWidth,
+        rn: u8,
+        rt: u8,
+        rt2: u8,
+    },
+    StoreExclPair {
+        width: PairWidth,
+        rs: u8,
+        rn: u8,
+        rt: u8,
+        rt2: u8,
+    },
+    LoadOrdered {
+        width: MemWidth,
+        rn: u8,
+        rt: u8,
+    },
+    StoreOrdered {
+        width: MemWidth,
+        rn: u8,
+        rt: u8,
+    },
+    Cas {
+        width: MemWidth,
+        rs: u8,
+        rn: u8,
+        rt: u8,
+    },
+    Casp {
+        width: PairWidth,
+        rs: u8,
+        rn: u8,
+        rt: u8,
+    },
+    LseRmw {
+        op: LseOp,
+        width: MemWidth,
+        rs: u8,
+        rn: u8,
+        rt: u8,
+    },
+}
+
+const fn width_from_size(size: u32) -> MemWidth {
+    match size {
+        0b00 => MemWidth::B,
+        0b01 => MemWidth::H,
+        0b10 => MemWidth::W,
+        _ => MemWidth::X,
+    }
+}
+
+const fn width_bytes(width: MemWidth) -> u8 {
+    match width {
+        MemWidth::B => 1,
+        MemWidth::H => 2,
+        MemWidth::W => 4,
+        MemWidth::X => 8,
+    }
+}
+
+const fn pair_bytes(width: PairWidth) -> u8 {
+    match width {
+        PairWidth::W64 => 8,
+        PairWidth::X128 => 16,
+    }
+}
+
+const fn low_u8_64(val: u64) -> u8 {
+    let [b0, ..] = val.to_le_bytes();
+    b0
+}
+
+const fn low_u16_64(val: u64) -> u16 {
+    let [b0, b1, ..] = val.to_le_bytes();
+    u16::from_le_bytes([b0, b1])
+}
+
+const fn low_u32_64(val: u64) -> u32 {
+    let [b0, b1, b2, b3, ..] = val.to_le_bytes();
+    u32::from_le_bytes([b0, b1, b2, b3])
+}
+
+const fn split_u128(val: u128) -> (u64, u64) {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+    ] = val.to_le_bytes();
+    (
+        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+        u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]),
+    )
+}
+
+const fn join_u64(lo: u32, hi: u32) -> u64 {
+    let [a0, a1, a2, a3] = lo.to_le_bytes();
+    let [b0, b1, b2, b3] = hi.to_le_bytes();
+    u64::from_le_bytes([a0, a1, a2, a3, b0, b1, b2, b3])
+}
+
+const fn join_u128(lo: u64, hi: u64) -> u128 {
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = lo.to_le_bytes();
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = hi.to_le_bytes();
+    u128::from_le_bytes([
+        a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7,
+    ])
+}
+
+/// Decodes A64 Load/Store Exclusive, Ordered, `CAS*`, and `CASP*` (`bits[29:24] == 0b00_1000`).
+pub(crate) const fn decode_exclusive_ordered(op: u32) -> DecodeOutcome {
+    let size = (op >> 30) & 0x3;
+    let o2 = ((op >> 23) & 1) != 0;
+    let l_bit = ((op >> 22) & 1) != 0;
+    let o1 = ((op >> 21) & 1) != 0;
+    let rs = low_u8((op >> 16) & 0x1F);
+    let rt2 = low_u8((op >> 10) & 0x1F);
+    let rn = low_u8((op >> 5) & 0x1F);
+    let rt = low_u8(op & 0x1F);
+
+    let inst = match (o2, o1) {
+        // Single LL/SC: LDXR / LDAXR / STXR / STLXR
+        (false, false) => {
+            if rt2 != 31 || (l_bit && rs != 31) {
+                return DecodeOutcome::Undefined;
+            }
+            let width = width_from_size(size);
+            if l_bit {
+                AtomicInst::LoadExcl { width, rn, rt }
+            } else {
+                AtomicInst::StoreExcl { width, rs, rn, rt }
+            }
+        }
+        // Pair LL/SC (size[1]==1) or CASP* (size[1]==0)
+        (false, true) => {
+            if (size & 0b10) == 0 {
+                // CASP / CASPA / CASPL / CASPAL: Rt2 must be 31 and Rs/Rt must be even.
+                if rt2 != 31 || (rs & 1) != 0 || (rt & 1) != 0 {
+                    return DecodeOutcome::Undefined;
+                }
+                let width = if (size & 1) == 0 {
+                    PairWidth::W64
+                } else {
+                    PairWidth::X128
+                };
+                AtomicInst::Casp { width, rs, rn, rt }
+            } else {
+                if l_bit && rs != 31 {
+                    return DecodeOutcome::Undefined;
+                }
+                let width = if (size & 1) == 0 {
+                    PairWidth::W64
+                } else {
+                    PairWidth::X128
+                };
+                if l_bit {
+                    AtomicInst::LoadExclPair { width, rn, rt, rt2 }
+                } else {
+                    AtomicInst::StoreExclPair {
+                        width,
+                        rs,
+                        rn,
+                        rt,
+                        rt2,
+                    }
+                }
+            }
+        }
+        // Ordered non-exclusive: LDAR / LDLAR / STLR / STLLR
+        (true, false) => {
+            if rs != 31 || rt2 != 31 {
+                return DecodeOutcome::Undefined;
+            }
+            let width = width_from_size(size);
+            if l_bit {
+                AtomicInst::LoadOrdered { width, rn, rt }
+            } else {
+                AtomicInst::StoreOrdered { width, rn, rt }
+            }
+        }
+        // CAS / CASA / CASL / CASAL
+        (true, true) => {
+            if rt2 != 31 {
+                return DecodeOutcome::Undefined;
+            }
+            AtomicInst::Cas {
+                width: width_from_size(size),
+                rs,
+                rn,
+                rt,
+            }
+        }
+    };
+    DecodeOutcome::Decoded(DecodedInst::Atomic(inst))
+}
+
+/// Decodes A64 LSE atomic memory ops and `LDAPR` (`bits[29:24]==0b11_1000, V=0, bit21=1, op2=0`).
+pub(crate) const fn decode_lse_mem(op: u32) -> DecodeOutcome {
+    let size = (op >> 30) & 0x3;
+    let a_bit = ((op >> 23) & 1) != 0;
+    let r_bit = ((op >> 22) & 1) != 0;
+    let rs = low_u8((op >> 16) & 0x1F);
+    let o3 = ((op >> 15) & 1) != 0;
+    let opc = (op >> 12) & 0x7;
+    let rn = low_u8((op >> 5) & 0x1F);
+    let rt = low_u8(op & 0x1F);
+    let width = width_from_size(size);
+
+    if !o3 {
+        let lse_op = match opc {
+            0b000 => LseOp::Add,
+            0b001 => LseOp::Clr,
+            0b010 => LseOp::Eor,
+            0b011 => LseOp::Set,
+            0b100 => LseOp::Smax,
+            0b101 => LseOp::Smin,
+            0b110 => LseOp::Umax,
+            _ => LseOp::Umin,
+        };
+        return DecodeOutcome::Decoded(DecodedInst::Atomic(AtomicInst::LseRmw {
+            op: lse_op,
+            width,
+            rs,
+            rn,
+            rt,
+        }));
+    }
+
+    if opc == 0b000 {
+        return DecodeOutcome::Decoded(DecodedInst::Atomic(AtomicInst::LseRmw {
+            op: LseOp::Swp,
+            width,
+            rs,
+            rn,
+            rt,
+        }));
+    }
+
+    if opc == 0b100 && a_bit && !r_bit && rs == 31 {
+        return DecodeOutcome::Decoded(DecodedInst::Atomic(AtomicInst::LoadOrdered {
+            width,
+            rn,
+            rt,
+        }));
+    }
+
+    DecodeOutcome::Undefined
+}
+
+fn check_align(
+    pc: GuestVAddr,
+    addr: GuestVAddr,
+    size: u8,
+    access: MemoryAccessKind,
+) -> Result<(), HaltReason> {
+    let mask = u64::from(size).wrapping_sub(1);
+    if (addr.get() & mask) != 0 {
+        return Err(HaltReason::MemoryFault {
+            pc,
+            fault: CpuMemoryFault {
+                addr,
+                size: ByteLen::new(u64::from(size)),
+                access,
+                kind: MemoryFaultKind::Alignment,
+            },
+        });
+    }
+    Ok(())
+}
+
+fn read_excl_width<E: CpuEnv>(
+    env: &mut E,
+    addr: GuestVAddr,
+    width: MemWidth,
+) -> Result<u64, CpuMemoryFault> {
+    match width {
+        MemWidth::B => env.read_exclusive_u8(addr).map(u64::from),
+        MemWidth::H => env.read_exclusive_u16(addr).map(u64::from),
+        MemWidth::W => env.read_exclusive_u32(addr).map(u64::from),
+        MemWidth::X => env.read_exclusive_u64(addr),
+    }
+}
+
+fn write_excl_width<E: CpuEnv>(
+    env: &mut E,
+    addr: GuestVAddr,
+    width: MemWidth,
+    value: u64,
+    expected: u64,
+) -> Result<bool, CpuMemoryFault> {
+    match width {
+        MemWidth::B => env.write_exclusive_u8(addr, low_u8_64(value), low_u8_64(expected)),
+        MemWidth::H => env.write_exclusive_u16(addr, low_u16_64(value), low_u16_64(expected)),
+        MemWidth::W => env.write_exclusive_u32(addr, low_u32_64(value), low_u32_64(expected)),
+        MemWidth::X => env.write_exclusive_u64(addr, value, expected),
+    }
+}
+
+const fn mask_width(val: u64, width: MemWidth) -> u64 {
+    match width {
+        MemWidth::B => val & 0xFF,
+        MemWidth::H => val & 0xFFFF,
+        MemWidth::W => val & 0xFFFF_FFFF,
+        MemWidth::X => val,
+    }
+}
+
+fn apply_lse_op(op: LseOp, width: MemWidth, observed: u64, operand: u64) -> u64 {
+    let obs = mask_width(observed, width);
+    let opnd = mask_width(operand, width);
+    let res = match op {
+        LseOp::Add => obs.wrapping_add(opnd),
+        LseOp::Clr => obs & !opnd,
+        LseOp::Eor => obs ^ opnd,
+        LseOp::Set => obs | opnd,
+        LseOp::Swp => opnd,
+        LseOp::Umax => obs.max(opnd),
+        LseOp::Umin => obs.min(opnd),
+        LseOp::Smax => signed_cmp_select(width, obs, opnd, true),
+        LseOp::Smin => signed_cmp_select(width, obs, opnd, false),
+    };
+    mask_width(res, width)
+}
+
+fn signed_cmp_select(width: MemWidth, obs: u64, opnd: u64, take_max: bool) -> u64 {
+    match width {
+        MemWidth::B => {
+            let a = i8::from_le_bytes([low_u8_64(obs)]);
+            let b = i8::from_le_bytes([low_u8_64(opnd)]);
+            u64::from(if take_max { a.max(b) } else { a.min(b) }.cast_unsigned())
+        }
+        MemWidth::H => {
+            let a = i16::from_le_bytes(low_u16_64(obs).to_le_bytes());
+            let b = i16::from_le_bytes(low_u16_64(opnd).to_le_bytes());
+            u64::from(if take_max { a.max(b) } else { a.min(b) }.cast_unsigned())
+        }
+        MemWidth::W => {
+            let a = i32::from_le_bytes(low_u32_64(obs).to_le_bytes());
+            let b = i32::from_le_bytes(low_u32_64(opnd).to_le_bytes());
+            u64::from(if take_max { a.max(b) } else { a.min(b) }.cast_unsigned())
+        }
+        MemWidth::X => {
+            let a = obs.cast_signed();
+            let b = opnd.cast_signed();
+            if take_max { a.max(b) } else { a.min(b) }.cast_unsigned()
+        }
+    }
+}
+
+/// Executes a decoded Exclusive, Ordered, or LSE Atomic instruction.
+pub(crate) fn execute<E: CpuEnv>(
+    core: &mut InterpA64,
+    env: &mut E,
+    pc: GuestVAddr,
+    inst: AtomicInst,
+) -> Result<ExecStep, HaltReason> {
+    let next_seq = GuestVAddr::new(pc.get().wrapping_add(4));
+    match inst {
+        AtomicInst::LoadExcl { width, rn, rt } => exec_load_excl(core, env, pc, width, rn, rt)?,
+        AtomicInst::StoreExcl { width, rs, rn, rt } => {
+            exec_store_excl(core, env, pc, width, rs, rn, rt)?;
+        }
+        AtomicInst::LoadExclPair { width, rn, rt, rt2 } => {
+            exec_load_excl_pair(core, env, pc, width, rn, rt, rt2)?;
+        }
+        AtomicInst::StoreExclPair {
+            width,
+            rs,
+            rn,
+            rt,
+            rt2,
+        } => exec_store_excl_pair(core, env, pc, width, rs, rn, (rt, rt2))?,
+        AtomicInst::LoadOrdered { width, rn, rt } => {
+            let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
+            check_align(pc, addr, width_bytes(width), MemoryAccessKind::Read)?;
+            let val = match width {
+                MemWidth::B => env.read_u8(addr).map(u64::from),
+                MemWidth::H => env.read_u16(addr).map(u64::from),
+                MemWidth::W => env.read_u32(addr).map(u64::from),
+                MemWidth::X => env.read_u64(addr),
+            }
+            .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+            core.write_gpr_or_zr(rt, val);
+        }
+        AtomicInst::StoreOrdered { width, rn, rt } => {
+            let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
+            check_align(pc, addr, width_bytes(width), MemoryAccessKind::Write)?;
+            let val = core.read_gpr_or_zr(rt);
+            match width {
+                MemWidth::B => env.write_u8(addr, low_u8_64(val)),
+                MemWidth::H => env.write_u16(addr, low_u16_64(val)),
+                MemWidth::W => env.write_u32(addr, low_u32_64(val)),
+                MemWidth::X => env.write_u64(addr, val),
+            }
+            .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+        }
+        AtomicInst::Cas { width, rs, rn, rt } => exec_cas(core, env, pc, width, rs, rn, rt)?,
+        AtomicInst::Casp { width, rs, rn, rt } => exec_casp(core, env, pc, width, rs, rn, rt)?,
+        AtomicInst::LseRmw {
+            op,
+            width,
+            rs,
+            rn,
+            rt,
+        } => exec_lse_rmw(core, env, pc, op, width, (rs, rn, rt))?,
+    }
+    Ok(ExecStep::NextPc(next_seq))
+}
+
+fn exec_load_excl<E: CpuEnv>(
+    core: &mut InterpA64,
+    env: &mut E,
+    pc: GuestVAddr,
+    width: MemWidth,
+    rn: u8,
+    rt: u8,
+) -> Result<(), HaltReason> {
+    let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
+    let size = width_bytes(width);
+    check_align(pc, addr, size, MemoryAccessKind::Read)?;
+    let val =
+        read_excl_width(env, addr, width).map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+    core.set_exclusive(ExclusiveReservation {
+        addr,
+        size,
+        expected: u128::from(val),
+    });
+    core.write_gpr_or_zr(rt, val);
+    Ok(())
+}
+
+fn exec_store_excl<E: CpuEnv>(
+    core: &mut InterpA64,
+    env: &mut E,
+    pc: GuestVAddr,
+    width: MemWidth,
+    rs: u8,
+    rn: u8,
+    rt: u8,
+) -> Result<(), HaltReason> {
+    let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
+    let size = width_bytes(width);
+    check_align(pc, addr, size, MemoryAccessKind::Write)?;
+    let Some(res) = core.exclusive() else {
+        core.write_gpr_or_zr(rs, 1);
+        return Ok(());
+    };
+    if res.addr != addr || res.size != size {
+        core.clear_local_exclusive();
+        env.clear_exclusive();
+        core.write_gpr_or_zr(rs, 1);
+        return Ok(());
+    }
+    let val = core.read_gpr_or_zr(rt);
+    let (expected_lo, _) = split_u128(res.expected);
+    let committed = write_excl_width(env, addr, width, val, expected_lo)
+        .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+    core.clear_local_exclusive();
+    core.write_gpr_or_zr(rs, u64::from(!committed));
+    Ok(())
+}
+
+fn exec_load_excl_pair<E: CpuEnv>(
+    core: &mut InterpA64,
+    env: &mut E,
+    pc: GuestVAddr,
+    width: PairWidth,
+    rn: u8,
+    rt: u8,
+    rt2: u8,
+) -> Result<(), HaltReason> {
+    let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
+    let size = pair_bytes(width);
+    check_align(pc, addr, size, MemoryAccessKind::Read)?;
+    let (lo, hi, expected) = match width {
+        PairWidth::W64 => {
+            let raw = env
+                .read_exclusive_u64(addr)
+                .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+            (raw & 0xFFFF_FFFF, raw >> 32, u128::from(raw))
+        }
+        PairWidth::X128 => {
+            let raw = env
+                .read_exclusive_u128(addr)
+                .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+            let (lo, hi) = split_u128(raw);
+            (lo, hi, raw)
+        }
+    };
+    core.set_exclusive(ExclusiveReservation {
+        addr,
+        size,
+        expected,
+    });
+    core.write_gpr_or_zr(rt, lo);
+    core.write_gpr_or_zr(rt2, hi);
+    Ok(())
+}
+
+fn exec_store_excl_pair<E: CpuEnv>(
+    core: &mut InterpA64,
+    env: &mut E,
+    pc: GuestVAddr,
+    width: PairWidth,
+    rs: u8,
+    rn: u8,
+    (rt, rt2): (u8, u8),
+) -> Result<(), HaltReason> {
+    let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
+    let size = pair_bytes(width);
+    check_align(pc, addr, size, MemoryAccessKind::Write)?;
+    let Some(res) = core.exclusive() else {
+        core.write_gpr_or_zr(rs, 1);
+        return Ok(());
+    };
+    if res.addr != addr || res.size != size {
+        core.clear_local_exclusive();
+        env.clear_exclusive();
+        core.write_gpr_or_zr(rs, 1);
+        return Ok(());
+    }
+    let v1 = core.read_gpr_or_zr(rt);
+    let v2 = core.read_gpr_or_zr(rt2);
+    let committed = match width {
+        PairWidth::W64 => {
+            let packed = join_u64(low_u32_64(v1), low_u32_64(v2));
+            let (expected_lo, _) = split_u128(res.expected);
+            env.write_exclusive_u64(addr, packed, expected_lo)
+        }
+        PairWidth::X128 => {
+            let packed = join_u128(v1, v2);
+            env.write_exclusive_u128(addr, packed, res.expected)
+        }
+    }
+    .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+    core.clear_local_exclusive();
+    core.write_gpr_or_zr(rs, u64::from(!committed));
+    Ok(())
+}
+
+fn exec_cas<E: CpuEnv>(
+    core: &mut InterpA64,
+    env: &mut E,
+    pc: GuestVAddr,
+    width: MemWidth,
+    rs: u8,
+    rn: u8,
+    rt: u8,
+) -> Result<(), HaltReason> {
+    let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
+    check_align(pc, addr, width_bytes(width), MemoryAccessKind::Write)?;
+    let expected = mask_width(core.read_gpr_or_zr(rs), width);
+    let desired = mask_width(core.read_gpr_or_zr(rt), width);
+    loop {
+        let observed = read_excl_width(env, addr, width)
+            .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+        let replacement = if observed == expected {
+            desired
+        } else {
+            observed
+        };
+        let committed =
+            write_excl_width(env, addr, width, replacement, observed).map_err(|fault| {
+                core.clear_local_exclusive();
+                env.clear_exclusive();
+                HaltReason::MemoryFault { pc, fault }
+            })?;
+        if committed {
+            core.clear_local_exclusive();
+            env.clear_exclusive();
+            core.write_gpr_or_zr(rs, observed);
+            return Ok(());
+        }
+        if let Some(active) = core.active_interrupt() {
+            core.clear_local_exclusive();
+            env.clear_exclusive();
+            return Err(HaltReason::Interrupt(active));
+        }
+    }
+}
+
+fn exec_casp<E: CpuEnv>(
+    core: &mut InterpA64,
+    env: &mut E,
+    pc: GuestVAddr,
+    width: PairWidth,
+    rs: u8,
+    rn: u8,
+    rt: u8,
+) -> Result<(), HaltReason> {
+    let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
+    check_align(pc, addr, pair_bytes(width), MemoryAccessKind::Write)?;
+    let rs2 = rs.wrapping_add(1);
+    let rt2 = rt.wrapping_add(1);
+    let exp_lo = core.read_gpr_or_zr(rs);
+    let exp_hi = core.read_gpr_or_zr(rs2);
+    let des_lo = core.read_gpr_or_zr(rt);
+    let des_hi = core.read_gpr_or_zr(rt2);
+
+    loop {
+        let (committed, obs_lo, obs_hi) = match width {
+            PairWidth::W64 => {
+                let expected = join_u64(low_u32_64(exp_lo), low_u32_64(exp_hi));
+                let desired = join_u64(low_u32_64(des_lo), low_u32_64(des_hi));
+                let observed = env
+                    .read_exclusive_u64(addr)
+                    .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+                let replacement = if observed == expected {
+                    desired
+                } else {
+                    observed
+                };
+                let ok = env
+                    .write_exclusive_u64(addr, replacement, observed)
+                    .map_err(|fault| {
+                        core.clear_local_exclusive();
+                        env.clear_exclusive();
+                        HaltReason::MemoryFault { pc, fault }
+                    })?;
+                (ok, observed & 0xFFFF_FFFF, observed >> 32)
+            }
+            PairWidth::X128 => {
+                let expected = join_u128(exp_lo, exp_hi);
+                let desired = join_u128(des_lo, des_hi);
+                let observed = env
+                    .read_exclusive_u128(addr)
+                    .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+                let replacement = if observed == expected {
+                    desired
+                } else {
+                    observed
+                };
+                let ok = env
+                    .write_exclusive_u128(addr, replacement, observed)
+                    .map_err(|fault| {
+                        core.clear_local_exclusive();
+                        env.clear_exclusive();
+                        HaltReason::MemoryFault { pc, fault }
+                    })?;
+                let (lo, hi) = split_u128(observed);
+                (ok, lo, hi)
+            }
+        };
+        if committed {
+            core.clear_local_exclusive();
+            env.clear_exclusive();
+            core.write_gpr_or_zr(rs, obs_lo);
+            core.write_gpr_or_zr(rs2, obs_hi);
+            return Ok(());
+        }
+        if let Some(active) = core.active_interrupt() {
+            core.clear_local_exclusive();
+            env.clear_exclusive();
+            return Err(HaltReason::Interrupt(active));
+        }
+    }
+}
+
+fn exec_lse_rmw<E: CpuEnv>(
+    core: &mut InterpA64,
+    env: &mut E,
+    pc: GuestVAddr,
+    op: LseOp,
+    width: MemWidth,
+    (rs, rn, rt): (u8, u8, u8),
+) -> Result<(), HaltReason> {
+    let addr = GuestVAddr::new(core.read_gpr_or_sp(rn));
+    check_align(pc, addr, width_bytes(width), MemoryAccessKind::Write)?;
+    let operand = core.read_gpr_or_zr(rs);
+    loop {
+        let observed = read_excl_width(env, addr, width)
+            .map_err(|fault| HaltReason::MemoryFault { pc, fault })?;
+        let replacement = apply_lse_op(op, width, observed, operand);
+        let committed =
+            write_excl_width(env, addr, width, replacement, observed).map_err(|fault| {
+                core.clear_local_exclusive();
+                env.clear_exclusive();
+                HaltReason::MemoryFault { pc, fault }
+            })?;
+        if committed {
+            core.clear_local_exclusive();
+            env.clear_exclusive();
+            core.write_gpr_or_zr(rt, observed);
+            return Ok(());
+        }
+        if let Some(active) = core.active_interrupt() {
+            core.clear_local_exclusive();
+            env.clear_exclusive();
+            return Err(HaltReason::Interrupt(active));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use viberden_types::cpu::{
+        ActiveInterrupts, CpuContext, CpuCore, CpuInterruptHandle, DataCacheOp, InstructionCacheOp,
+        InterruptMask,
+    };
+
+    use super::*;
+    use crate::decode::decode_a64;
+
+    const BASE_PC: GuestVAddr = GuestVAddr::new(0x0000_0008_0000_3000);
+    const DATA_BASE: u64 = 0x0000_0008_0002_0000;
+    const OP_CLREX: u32 = 0xD503_3F5F;
+
+    struct AtomicEnv {
+        code: HashMap<GuestVAddr, u32>,
+        ram: HashMap<u64, u8>,
+        phys_res: Option<(GuestVAddr, u8)>,
+        fail_writes_left: u32,
+        interrupt_on_retry: Option<(CpuInterruptHandle, InterruptMask)>,
+        fault_read_addr: Option<u64>,
+        fault_write_addr: Option<u64>,
+        fault_dc: bool,
+        read_excl_calls: u32,
+        write_excl_calls: u32,
+        clear_excl_calls: u32,
+        dc_ops: Vec<(DataCacheOp, GuestVAddr)>,
+        ic_ops: Vec<(InstructionCacheOp, GuestVAddr)>,
+        ticks: u64,
+        ticks_left: u64,
+    }
+
+    impl AtomicEnv {
+        fn new() -> Self {
+            Self {
+                code: HashMap::new(),
+                ram: HashMap::new(),
+                phys_res: None,
+                fail_writes_left: 0,
+                interrupt_on_retry: None,
+                fault_read_addr: None,
+                fault_write_addr: None,
+                fault_dc: false,
+                read_excl_calls: 0,
+                write_excl_calls: 0,
+                clear_excl_calls: 0,
+                dc_ops: Vec::new(),
+                ic_ops: Vec::new(),
+                ticks: 0,
+                ticks_left: 100,
+            }
+        }
+
+        fn put_bytes(&mut self, addr: u64, bytes: &[u8]) {
+            for (idx, &b) in bytes.iter().enumerate() {
+                let off = u64::try_from(idx).unwrap_or(0);
+                self.ram.insert(addr.wrapping_add(off), b);
+            }
+        }
+
+        fn read_bytes<const N: usize>(&self, addr: GuestVAddr) -> Result<[u8; N], CpuMemoryFault> {
+            if self.fault_read_addr == Some(addr.get()) {
+                return Err(CpuMemoryFault {
+                    addr,
+                    size: ByteLen::new(u64::try_from(N).unwrap_or(1)),
+                    access: MemoryAccessKind::Read,
+                    kind: MemoryFaultKind::Unmapped,
+                });
+            }
+            let mut out = [0u8; N];
+            for (idx, slot) in out.iter_mut().enumerate() {
+                let off = u64::try_from(idx).unwrap_or(0);
+                *slot = self
+                    .ram
+                    .get(&addr.get().wrapping_add(off))
+                    .copied()
+                    .unwrap_or(0);
+            }
+            Ok(out)
+        }
+
+        fn write_bytes<const N: usize>(
+            &mut self,
+            addr: GuestVAddr,
+            bytes: [u8; N],
+        ) -> Result<(), CpuMemoryFault> {
+            if self.fault_write_addr == Some(addr.get()) {
+                return Err(CpuMemoryFault {
+                    addr,
+                    size: ByteLen::new(u64::try_from(N).unwrap_or(1)),
+                    access: MemoryAccessKind::Write,
+                    kind: MemoryFaultKind::PermissionDenied,
+                });
+            }
+            for (idx, b) in bytes.into_iter().enumerate() {
+                let off = u64::try_from(idx).unwrap_or(0);
+                self.ram.insert(addr.get().wrapping_add(off), b);
+            }
+            Ok(())
+        }
+
+        fn read_excl_bytes<const N: usize>(
+            &mut self,
+            addr: GuestVAddr,
+        ) -> Result<[u8; N], CpuMemoryFault> {
+            self.read_excl_calls = self.read_excl_calls.saturating_add(1);
+            if self.read_excl_calls > 32 {
+                return Err(CpuMemoryFault {
+                    addr,
+                    size: ByteLen::new(u64::try_from(N).unwrap_or(1)),
+                    access: MemoryAccessKind::Read,
+                    kind: MemoryFaultKind::Unmapped,
+                });
+            }
+            let bytes = self.read_bytes::<N>(addr)?;
+            self.phys_res = Some((addr, u8::try_from(N).unwrap_or(1)));
+            Ok(bytes)
+        }
+
+        fn write_excl_bytes<const N: usize>(
+            &mut self,
+            addr: GuestVAddr,
+            value: [u8; N],
+            expected: [u8; N],
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_excl_calls = self.write_excl_calls.saturating_add(1);
+            if self.write_excl_calls > 16 || self.fault_write_addr == Some(addr.get()) {
+                return Err(CpuMemoryFault {
+                    addr,
+                    size: ByteLen::new(u64::try_from(N).unwrap_or(1)),
+                    access: MemoryAccessKind::Write,
+                    kind: MemoryFaultKind::PermissionDenied,
+                });
+            }
+            if self.fail_writes_left > 0 {
+                self.fail_writes_left = self.fail_writes_left.saturating_sub(1);
+                if self.fail_writes_left == 0
+                    && let Some((handle, mask)) = self.interrupt_on_retry.take()
+                {
+                    handle.request(mask);
+                }
+                self.phys_res = None;
+                return Ok(false);
+            }
+            let current = self.read_bytes::<N>(addr)?;
+            let valid =
+                self.phys_res == Some((addr, u8::try_from(N).unwrap_or(1))) && current == expected;
+            self.phys_res = None;
+            if !valid {
+                return Ok(false);
+            }
+            self.write_bytes(addr, value)?;
+            Ok(true)
+        }
+    }
+
+    impl CpuEnv for AtomicEnv {
+        fn read_code(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            self.code.get(&addr).copied().ok_or(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Execute,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn read_u8(&mut self, addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+            Ok(self.read_bytes::<1>(addr)?[0])
+        }
+        fn read_u16(&mut self, addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+            Ok(u16::from_le_bytes(self.read_bytes::<2>(addr)?))
+        }
+        fn read_u32(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            Ok(u32::from_le_bytes(self.read_bytes::<4>(addr)?))
+        }
+        fn read_u64(&mut self, addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+            Ok(u64::from_le_bytes(self.read_bytes::<8>(addr)?))
+        }
+        fn read_u128(&mut self, addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+            Ok(u128::from_le_bytes(self.read_bytes::<16>(addr)?))
+        }
+        fn write_u8(&mut self, addr: GuestVAddr, value: u8) -> Result<(), CpuMemoryFault> {
+            self.write_bytes(addr, [value])
+        }
+        fn write_u16(&mut self, addr: GuestVAddr, value: u16) -> Result<(), CpuMemoryFault> {
+            self.write_bytes(addr, value.to_le_bytes())
+        }
+        fn write_u32(&mut self, addr: GuestVAddr, value: u32) -> Result<(), CpuMemoryFault> {
+            self.write_bytes(addr, value.to_le_bytes())
+        }
+        fn write_u64(&mut self, addr: GuestVAddr, value: u64) -> Result<(), CpuMemoryFault> {
+            self.write_bytes(addr, value.to_le_bytes())
+        }
+        fn write_u128(&mut self, addr: GuestVAddr, value: u128) -> Result<(), CpuMemoryFault> {
+            self.write_bytes(addr, value.to_le_bytes())
+        }
+        fn read_exclusive_u8(&mut self, addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+            Ok(self.read_excl_bytes::<1>(addr)?[0])
+        }
+        fn read_exclusive_u16(&mut self, addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+            Ok(u16::from_le_bytes(self.read_excl_bytes::<2>(addr)?))
+        }
+        fn read_exclusive_u32(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            Ok(u32::from_le_bytes(self.read_excl_bytes::<4>(addr)?))
+        }
+        fn read_exclusive_u64(&mut self, addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+            Ok(u64::from_le_bytes(self.read_excl_bytes::<8>(addr)?))
+        }
+        fn read_exclusive_u128(&mut self, addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+            Ok(u128::from_le_bytes(self.read_excl_bytes::<16>(addr)?))
+        }
+        fn write_exclusive_u8(
+            &mut self,
+            addr: GuestVAddr,
+            value: u8,
+            expected: u8,
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_excl_bytes(addr, [value], [expected])
+        }
+        fn write_exclusive_u16(
+            &mut self,
+            addr: GuestVAddr,
+            value: u16,
+            expected: u16,
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_excl_bytes(addr, value.to_le_bytes(), expected.to_le_bytes())
+        }
+        fn write_exclusive_u32(
+            &mut self,
+            addr: GuestVAddr,
+            value: u32,
+            expected: u32,
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_excl_bytes(addr, value.to_le_bytes(), expected.to_le_bytes())
+        }
+        fn write_exclusive_u64(
+            &mut self,
+            addr: GuestVAddr,
+            value: u64,
+            expected: u64,
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_excl_bytes(addr, value.to_le_bytes(), expected.to_le_bytes())
+        }
+        fn write_exclusive_u128(
+            &mut self,
+            addr: GuestVAddr,
+            value: u128,
+            expected: u128,
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_excl_bytes(addr, value.to_le_bytes(), expected.to_le_bytes())
+        }
+        fn clear_exclusive(&mut self) {
+            self.clear_excl_calls = self.clear_excl_calls.saturating_add(1);
+            self.phys_res = None;
+        }
+        fn data_cache_op(
+            &mut self,
+            op: DataCacheOp,
+            addr: GuestVAddr,
+        ) -> Result<(), CpuMemoryFault> {
+            self.dc_ops.push((op, addr));
+            if self.fault_dc {
+                return Err(CpuMemoryFault {
+                    addr,
+                    size: ByteLen::new(64),
+                    access: MemoryAccessKind::Write,
+                    kind: MemoryFaultKind::PermissionDenied,
+                });
+            }
+            Ok(())
+        }
+        fn instruction_cache_op(&mut self, op: InstructionCacheOp, addr: GuestVAddr) {
+            self.ic_ops.push((op, addr));
+        }
+        fn add_ticks(&mut self, ticks: u64) {
+            self.ticks = self.ticks.saturating_add(ticks);
+            self.ticks_left = self.ticks_left.saturating_sub(ticks);
+        }
+        fn ticks_remaining(&self) -> u64 {
+            self.ticks_left
+        }
+        fn cntpct_el0(&self) -> u64 {
+            0
+        }
+        fn cntfrq_el0(&self) -> u32 {
+            19_200_000
+        }
+    }
+
+    fn step_op(core: &mut InterpA64, env: &mut AtomicEnv, opcode: u32) -> HaltReason {
+        let pc = core.ctx().pc;
+        env.code.insert(pc, opcode);
+        core.step(env)
+    }
+
+    macro_rules! enc_excl {
+        ($size:expr, $o2:expr, $l:expr, $o1:expr, $rs:expr, $o0:expr, $rt2:expr, $rn:expr, $rt:expr) => {
+            (($size as u32) << 30)
+                | (0b00_1000u32 << 24)
+                | (if $o2 { 1u32 << 23 } else { 0 })
+                | (if $l { 1u32 << 22 } else { 0 })
+                | (if $o1 { 1u32 << 21 } else { 0 })
+                | ((($rs as u32) & 0x1F) << 16)
+                | (if $o0 { 1u32 << 15 } else { 0 })
+                | ((($rt2 as u32) & 0x1F) << 10)
+                | ((($rn as u32) & 0x1F) << 5)
+                | (($rt as u32) & 0x1F)
+        };
+    }
+
+    macro_rules! enc_lse {
+        ($size:expr, $a:expr, $r:expr, $rs:expr, $o3:expr, $opc:expr, $rn:expr, $rt:expr) => {
+            (($size as u32) << 30)
+                | (0b11_1000u32 << 24)
+                | (if $a { 1u32 << 23 } else { 0 })
+                | (if $r { 1u32 << 22 } else { 0 })
+                | (1u32 << 21)
+                | ((($rs as u32) & 0x1F) << 16)
+                | (if $o3 { 1u32 << 15 } else { 0 })
+                | ((($opc as u32) & 7) << 12)
+                | ((($rn as u32) & 0x1F) << 5)
+                | (($rt as u32) & 0x1F)
+        };
+    }
+
+    const fn enc_sys_cache(crm: u32, rt: u8) -> u32 {
+        0xD508_0000 | (3 << 16) | (7 << 12) | (crm << 8) | (1 << 5) | (rt as u32 & 0x1F)
+    }
+
+    #[test]
+    fn llsc_single_all_widths_preservation_r1_and_clrex() {
+        let mut core = InterpA64::with_context(CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        });
+        let mut env = AtomicEnv::new();
+        core.ctx_mut().x[0] = DATA_BASE;
+
+        // Test 8, 16, 32, 64-bit LDXR/LDAXR -> STXR/STLXR across StepComplete.
+        env.put_bytes(DATA_BASE, &0x1122_3344_5566_7788u64.to_le_bytes());
+        for (sz, expected_load, store_val) in [
+            (0u32, 0x88u64, 0xAAu64),
+            (1, 0x77AA, 0xBEEF),
+            (2, 0x5566_BEEF, 0xCAFE_BABE),
+            (3, 0x1122_3344_CAFE_BABE, 0x0102_0304_0506_0708),
+        ] {
+            let ldxr = enc_excl!(sz, false, true, false, 31, sz & 1 != 0, 31, 0, 1);
+            let stxr = enc_excl!(sz, false, false, false, 2, sz & 1 != 0, 31, 0, 3);
+            core.ctx_mut().x[1] = u64::MAX;
+            core.ctx_mut().x[2] = 99;
+            core.ctx_mut().x[3] = store_val;
+            assert_eq!(step_op(&mut core, &mut env, ldxr), HaltReason::StepComplete);
+            assert_eq!(core.ctx().x[1], expected_load);
+            assert!(core.exclusive().is_some());
+
+            // [R1] Interrupt preserves reservation; STXR still succeeds afterward.
+            let handle = <InterpA64 as CpuCore<AtomicEnv>>::interrupt_handle(&core);
+            handle.request(InterruptMask::IRQ);
+            assert_eq!(
+                core.step(&mut env),
+                ActiveInterrupts::new(InterruptMask::IRQ)
+                    .map_or(HaltReason::StepComplete, HaltReason::Interrupt)
+            );
+            assert_eq!(
+                <InterpA64 as CpuCore<AtomicEnv>>::take_interrupt(&mut core, InterruptMask::IRQ),
+                Ok(InterruptMask::IRQ)
+            );
+            assert!(core.exclusive().is_some());
+
+            assert_eq!(step_op(&mut core, &mut env, stxr), HaltReason::StepComplete);
+            assert_eq!(core.ctx().x[2], 0);
+            assert!(core.exclusive().is_none());
+        }
+        assert_eq!(
+            env.read_u64(GuestVAddr::new(DATA_BASE)),
+            Ok(0x0102_0304_0506_0708)
+        );
+
+        // CLREX clears local + physical reservation -> STXR returns 1.
+        let ldxr64 = enc_excl!(3, false, true, false, 31, false, 31, 0, 1);
+        let stxr64 = enc_excl!(3, false, false, false, 2, false, 31, 0, 3);
+        assert_eq!(
+            step_op(&mut core, &mut env, ldxr64),
+            HaltReason::StepComplete
+        );
+        assert_eq!(
+            step_op(&mut core, &mut env, OP_CLREX),
+            HaltReason::StepComplete
+        );
+        assert!(core.exclusive().is_none());
+        assert_eq!(env.clear_excl_calls, 1);
+        assert_eq!(
+            step_op(&mut core, &mut env, stxr64),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().x[2], 1);
+
+        // clear_exclusive_state clears local + physical reservation -> STXR returns 1.
+        assert_eq!(
+            step_op(&mut core, &mut env, ldxr64),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.clear_exclusive_state(&mut env), Ok(()));
+        assert!(core.exclusive().is_none());
+        assert_eq!(env.clear_excl_calls, 2);
+        assert_eq!(
+            step_op(&mut core, &mut env, stxr64),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().x[2], 1);
+
+        // Mismatched address or size clears reservation and returns 1.
+        assert_eq!(
+            step_op(&mut core, &mut env, ldxr64),
+            HaltReason::StepComplete
+        );
+        let stxr32 = enc_excl!(2, false, false, false, 2, false, 31, 0, 3);
+        assert_eq!(
+            step_op(&mut core, &mut env, stxr32),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().x[2], 1);
+        assert!(core.exclusive().is_none());
+        assert_eq!(env.clear_excl_calls, 3);
+    }
+
+    #[test]
+    fn llsc_pair_64_and_128_bit_and_ticks_exhausted_preservation() {
+        let mut core = InterpA64::with_context(CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        });
+        let mut env = AtomicEnv::new();
+        core.ctx_mut().x[0] = DATA_BASE;
+        env.put_bytes(DATA_BASE, &0xAAAA_BBBB_CCCC_DDDDu64.to_le_bytes());
+        env.put_bytes(
+            DATA_BASE.wrapping_add(8),
+            &0x1111_2222_3333_4444u64.to_le_bytes(),
+        );
+
+        // 64-bit pair (2×32b): LDXP W1, W2, [X0] -> TicksExhausted -> STXP W3, W4, W5, [X0]
+        let ldxp32 = enc_excl!(2, false, true, true, 31, false, 2, 0, 1);
+        let stxp32 = enc_excl!(2, false, false, true, 3, true, 5, 0, 4);
+        env.code.insert(BASE_PC, ldxp32);
+        env.code
+            .insert(GuestVAddr::new(BASE_PC.get().wrapping_add(4)), stxp32);
+        env.ticks_left = 1;
+        assert_eq!(core.run(&mut env), HaltReason::TicksExhausted);
+        assert_eq!(core.ctx().x[1], 0xCCCC_DDDD);
+        assert_eq!(core.ctx().x[2], 0xAAAA_BBBB);
+        assert!(core.exclusive().is_some());
+
+        core.ctx_mut().x[4] = 0xFFFF_0000_1234_5678;
+        core.ctx_mut().x[5] = 0xFFFF_0000_9ABC_DEF0;
+        env.ticks_left = 1;
+        assert_eq!(core.run(&mut env), HaltReason::TicksExhausted);
+        assert_eq!(core.ctx().x[3], 0);
+        assert_eq!(
+            env.read_u64(GuestVAddr::new(DATA_BASE)),
+            Ok(0x9ABC_DEF0_1234_5678)
+        );
+
+        // 128-bit pair (2×64b): LDAXP X1, X2, [X0] -> STLXP W3, X4, X5, [X0]
+        let ldaxp64 = enc_excl!(3, false, true, true, 31, true, 2, 0, 1);
+        let stlxp64 = enc_excl!(3, false, false, true, 3, true, 5, 0, 4);
+        assert_eq!(
+            step_op(&mut core, &mut env, ldaxp64),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().x[1], 0x9ABC_DEF0_1234_5678);
+        assert_eq!(core.ctx().x[2], 0x1111_2222_3333_4444);
+
+        core.ctx_mut().x[4] = 0xDEAD_BEEF_0000_0001;
+        core.ctx_mut().x[5] = 0xCAFE_BABE_0000_0002;
+        assert_eq!(
+            step_op(&mut core, &mut env, stlxp64),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().x[3], 0);
+        assert_eq!(
+            env.read_u128(GuestVAddr::new(DATA_BASE)),
+            Ok(join_u128(0xDEAD_BEEF_0000_0001, 0xCAFE_BABE_0000_0002))
+        );
+
+        // STXP without reservation returns 1; mismatched addr or size clears reservation without calling write_exclusive.
+        assert_eq!(
+            step_op(&mut core, &mut env, stlxp64),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().x[3], 1);
+        assert_eq!(
+            step_op(&mut core, &mut env, ldaxp64),
+            HaltReason::StepComplete
+        );
+        let writes_before = env.write_excl_calls;
+        let clears_before = env.clear_excl_calls;
+        core.ctx_mut().x[0] = DATA_BASE.wrapping_add(16);
+        assert_eq!(
+            step_op(&mut core, &mut env, stlxp64),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().x[3], 1);
+        assert!(core.exclusive().is_none());
+        assert_eq!(env.write_excl_calls, writes_before);
+        assert_eq!(env.clear_excl_calls, clears_before.wrapping_add(1));
+
+        // Mismatched size (LDXP 128b -> STXP 64b at same addr) also rejects without write_exclusive.
+        core.ctx_mut().x[0] = DATA_BASE;
+        assert_eq!(
+            step_op(&mut core, &mut env, ldaxp64),
+            HaltReason::StepComplete
+        );
+        assert_eq!(
+            step_op(&mut core, &mut env, stxp32),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().x[3], 1);
+        assert!(core.exclusive().is_none());
+        assert_eq!(env.write_excl_calls, writes_before);
+        assert_eq!(env.clear_excl_calls, clears_before.wrapping_add(2));
+    }
+
+    #[test]
+    fn strict_alignment_faults_before_env_and_preserves_reservation() {
+        let mut core = InterpA64::with_context(CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        });
+        let mut env = AtomicEnv::new();
+        core.ctx_mut().x[0] = DATA_BASE;
+        // Establish an existing reservation at DATA_BASE.
+        let ldxr64 = enc_excl!(3, false, true, false, 31, false, 31, 0, 1);
+        assert_eq!(
+            step_op(&mut core, &mut env, ldxr64),
+            HaltReason::StepComplete
+        );
+        let saved_res = core.exclusive();
+        assert!(saved_res.is_some());
+
+        let reads_before = env.read_excl_calls;
+        let writes_before = env.write_excl_calls;
+
+        // Misaligned addresses for 16b (+1), 32b (+2), 64b (+4), 128b (+8).
+        for (addr, op, expected_size, expected_access) in [
+            (
+                DATA_BASE.wrapping_add(1),
+                enc_excl!(1, false, true, false, 31, false, 31, 0, 1),
+                2u64,
+                MemoryAccessKind::Read,
+            ),
+            (
+                DATA_BASE.wrapping_add(2),
+                enc_excl!(2, false, false, false, 2, false, 31, 0, 1),
+                4,
+                MemoryAccessKind::Write,
+            ),
+            (
+                DATA_BASE.wrapping_add(4),
+                enc_excl!(2, false, true, true, 31, false, 2, 0, 1),
+                8,
+                MemoryAccessKind::Read,
+            ),
+            (
+                DATA_BASE.wrapping_add(8),
+                enc_excl!(3, false, false, true, 3, false, 2, 0, 1),
+                16,
+                MemoryAccessKind::Write,
+            ),
+            (
+                DATA_BASE.wrapping_add(4),
+                enc_excl!(3, true, true, true, 2, false, 31, 0, 1), // CAS 64b
+                8,
+                MemoryAccessKind::Write,
+            ),
+            (
+                DATA_BASE.wrapping_add(8),
+                enc_excl!(1, false, true, true, 2, false, 31, 0, 4), // CASP 128b
+                16,
+                MemoryAccessKind::Write,
+            ),
+            (
+                DATA_BASE.wrapping_add(2),
+                enc_lse!(2, false, false, 1, false, 0, 0, 2), // LDADD 32b
+                4,
+                MemoryAccessKind::Write,
+            ),
+        ] {
+            core.ctx_mut().x[0] = addr;
+            let pc_before = core.ctx().pc;
+            assert_eq!(
+                step_op(&mut core, &mut env, op),
+                HaltReason::MemoryFault {
+                    pc: pc_before,
+                    fault: CpuMemoryFault {
+                        addr: GuestVAddr::new(addr),
+                        size: ByteLen::new(expected_size),
+                        access: expected_access,
+                        kind: MemoryFaultKind::Alignment,
+                    },
+                }
+            );
+            assert_eq!(core.ctx().pc, pc_before);
+            assert_eq!(core.exclusive(), saved_res);
+        }
+        assert_eq!(env.read_excl_calls, reads_before);
+        assert_eq!(env.write_excl_calls, writes_before);
+    }
+
+    #[test]
+    fn ordered_ldar_stlr_ldapr_all_widths() {
+        let mut core = InterpA64::with_context(CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        });
+        let mut env = AtomicEnv::new();
+        core.ctx_mut().x[0] = DATA_BASE;
+        core.ctx_mut().x[1] = 0x1122_3344_5566_7788;
+
+        for (sz, expected) in [
+            (0u32, 0x88u64),
+            (1, 0x7788),
+            (2, 0x5566_7788),
+            (3, 0x1122_3344_5566_7788),
+        ] {
+            let stlr = enc_excl!(sz, true, false, false, 31, true, 31, 0, 1);
+            let ldar = enc_excl!(sz, true, true, false, 31, true, 31, 0, 2);
+            let op_ldapr = enc_lse!(sz, true, false, 31, true, 4, 0, 3);
+            assert_eq!(step_op(&mut core, &mut env, stlr), HaltReason::StepComplete);
+            core.ctx_mut().x[2] = u64::MAX;
+            core.ctx_mut().x[3] = u64::MAX;
+            assert_eq!(step_op(&mut core, &mut env, ldar), HaltReason::StepComplete);
+            assert_eq!(
+                step_op(&mut core, &mut env, op_ldapr),
+                HaltReason::StepComplete
+            );
+            assert_eq!(core.ctx().x[2], expected);
+            assert_eq!(core.ctx().x[3], expected);
+        }
+    }
+
+    #[test]
+    fn lse_cas_and_casp_match_and_mismatch() {
+        let mut core = InterpA64::with_context(CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        });
+        let mut env = AtomicEnv::new();
+        core.ctx_mut().x[0] = DATA_BASE;
+
+        // CAS 8/16/32/64-bit: mismatch then match.
+        env.put_bytes(DATA_BASE, &0x1122_3344_5566_7788u64.to_le_bytes());
+        for (sz, cur, wrong, next) in [
+            (0u32, 0x88u64, 0x00u64, 0x99u64),
+            (1, 0x7799, 0x1111, 0xBEEF),
+            (2, 0x5566_BEEF, 0x2222_2222, 0xCAFE_BABE),
+            (3, 0x1122_3344_CAFE_BABE, 0x3333, 0x0102_0304_0506_0708),
+        ] {
+            let cas = enc_excl!(sz, true, true, true, 2, true, 31, 0, 3);
+            core.ctx_mut().x[2] = wrong;
+            core.ctx_mut().x[3] = next;
+            assert_eq!(step_op(&mut core, &mut env, cas), HaltReason::StepComplete);
+            assert_eq!(core.ctx().x[2], cur);
+            // Retry with observed cur -> succeeds and stores next.
+            assert_eq!(step_op(&mut core, &mut env, cas), HaltReason::StepComplete);
+            assert_eq!(core.ctx().x[2], cur);
+        }
+        assert_eq!(
+            env.read_u64(GuestVAddr::new(DATA_BASE)),
+            Ok(0x0102_0304_0506_0708)
+        );
+
+        // CASP 64-bit (2×32b): mismatch (RAM unchanged!) then match (using non-zero Rn=9, X0 != DATA_BASE).
+        core.ctx_mut().x[0] = DATA_BASE.wrapping_add(0x400);
+        core.ctx_mut().x[9] = DATA_BASE;
+        let casp32 = enc_excl!(0, false, true, true, 2, true, 31, 9, 4);
+        core.ctx_mut().x[2] = 0;
+        core.ctx_mut().x[3] = 0;
+        core.ctx_mut().x[4] = 0xAAAA_BBBB;
+        core.ctx_mut().x[5] = 0xCCCC_DDDD;
+        assert_eq!(
+            step_op(&mut core, &mut env, casp32),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().x[2], 0x0506_0708);
+        assert_eq!(core.ctx().x[3], 0x0102_0304);
+        assert_eq!(
+            env.read_u64(GuestVAddr::new(DATA_BASE)),
+            Ok(0x0102_0304_0506_0708)
+        );
+        assert_eq!(
+            step_op(&mut core, &mut env, casp32),
+            HaltReason::StepComplete
+        );
+        assert_eq!(
+            env.read_u64(GuestVAddr::new(DATA_BASE)),
+            Ok(0xCCCC_DDDD_AAAA_BBBB)
+        );
+
+        // CASP 128-bit (2×64b): mismatch (RAM unchanged!) then match.
+        env.put_bytes(
+            DATA_BASE.wrapping_add(8),
+            &0x7777_8888_9999_0000u64.to_le_bytes(),
+        );
+        let casp64 = enc_excl!(1, false, true, true, 2, true, 31, 9, 4);
+        core.ctx_mut().x[2] = 0;
+        core.ctx_mut().x[3] = 0;
+        core.ctx_mut().x[4] = 0x1111_1111_1111_1111;
+        core.ctx_mut().x[5] = 0x2222_2222_2222_2222;
+        assert_eq!(
+            step_op(&mut core, &mut env, casp64),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().x[2], 0xCCCC_DDDD_AAAA_BBBB);
+        assert_eq!(core.ctx().x[3], 0x7777_8888_9999_0000);
+        assert_eq!(
+            env.read_u128(GuestVAddr::new(DATA_BASE)),
+            Ok(join_u128(0xCCCC_DDDD_AAAA_BBBB, 0x7777_8888_9999_0000))
+        );
+        assert_eq!(
+            step_op(&mut core, &mut env, casp64),
+            HaltReason::StepComplete
+        );
+        assert_eq!(
+            env.read_u128(GuestVAddr::new(DATA_BASE)),
+            Ok(join_u128(0x1111_1111_1111_1111, 0x2222_2222_2222_2222))
+        );
+    }
+
+    #[test]
+    fn lse_rmw_all_ops_signed_unsigned_and_st_alias() {
+        let mut core = InterpA64::with_context(CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        });
+        let mut env = AtomicEnv::new();
+        core.ctx_mut().x[0] = DATA_BASE;
+
+        // 8-bit signed/unsigned max/min: 0x80 (-128 / 128u) vs 0x01 (+1)
+        env.put_bytes(DATA_BASE, &[0x80]);
+        core.ctx_mut().x[1] = 0x01;
+        // LDSMAXB -> max(-128, 1) = 1; Rt gets 0x80 (zero-extended!)
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_lse!(0, false, false, 1, false, 4, 0, 2)
+            ),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().x[2], 0x80);
+        assert_eq!(env.read_u8(GuestVAddr::new(DATA_BASE)), Ok(0x01));
+
+        // LDSMINB with 0x80 -> min(1, -128) = -128 (0x80)
+        core.ctx_mut().x[1] = 0x80;
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_lse!(0, false, false, 1, false, 5, 0, 2)
+            ),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().x[2], 0x01);
+        assert_eq!(env.read_u8(GuestVAddr::new(DATA_BASE)), Ok(0x80));
+
+        // LDUMAXB with 0x01 -> max(128u, 1u) = 128 (0x80); LDUMINB with 0x01 -> 1
+        core.ctx_mut().x[1] = 0x01;
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_lse!(0, false, false, 1, false, 6, 0, 2)
+            ),
+            HaltReason::StepComplete
+        );
+        assert_eq!(env.read_u8(GuestVAddr::new(DATA_BASE)), Ok(0x80));
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_lse!(0, false, false, 1, false, 7, 0, 2)
+            ),
+            HaltReason::StepComplete
+        );
+        assert_eq!(env.read_u8(GuestVAddr::new(DATA_BASE)), Ok(0x01));
+
+        // 16-bit & 32-bit & 64-bit LDSMAX/LDSMIN
+        env.put_bytes(DATA_BASE, &0x8000u16.to_le_bytes());
+        core.ctx_mut().x[1] = 0x0002;
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_lse!(1, false, false, 1, false, 4, 0, 2)
+            ),
+            HaltReason::StepComplete
+        );
+        assert_eq!(env.read_u16(GuestVAddr::new(DATA_BASE)), Ok(0x0002));
+
+        env.put_bytes(DATA_BASE, &0x8000_0000u32.to_le_bytes());
+        core.ctx_mut().x[1] = 0x0000_0003;
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_lse!(2, false, false, 1, false, 4, 0, 2)
+            ),
+            HaltReason::StepComplete
+        );
+        // LDSMAX with two positive values distinguishes Smax from Umin (5 vs 10 -> 10), using Rn=9 (X0 != DATA_BASE).
+        env.put_bytes(DATA_BASE, &5u32.to_le_bytes());
+        core.ctx_mut().x[0] = DATA_BASE.wrapping_add(0x400);
+        core.ctx_mut().x[1] = 10;
+        core.ctx_mut().x[9] = DATA_BASE;
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_lse!(2, false, false, 1, false, 4, 9, 2)
+            ),
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().x[2], 5);
+        assert_eq!(env.read_u32(GuestVAddr::new(DATA_BASE)), Ok(10));
+    }
+
+    #[test]
+    fn lse_rmw_add_logic_swp_and_st_alias() {
+        let mut core = InterpA64::with_context(CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        });
+        let mut env = AtomicEnv::new();
+        core.ctx_mut().x[0] = DATA_BASE;
+
+        // 64-bit LDADD, LDSET (overlapping bits), LDCLR, LDEOR, SWP, LDSMIN, and STADD alias (Rt=31)
+        env.put_bytes(DATA_BASE, &10u64.to_le_bytes());
+        core.ctx_mut().x[1] = 5;
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_lse!(3, true, true, 1, false, 0, 0, 2)
+            ), // LDADDAL
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().x[2], 10);
+        assert_eq!(env.read_u64(GuestVAddr::new(DATA_BASE)), Ok(15));
+
+        core.ctx_mut().x[1] = 0xF1;
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_lse!(3, false, false, 1, false, 3, 0, 2)
+            ), // LDSET (0x0F | 0xF1 = 0xFF, != 0x0F ^ 0xF1)
+            HaltReason::StepComplete
+        );
+        assert_eq!(env.read_u64(GuestVAddr::new(DATA_BASE)), Ok(0xFF));
+
+        core.ctx_mut().x[1] = 0x0F;
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_lse!(3, false, false, 1, false, 1, 0, 2)
+            ), // LDCLR
+            HaltReason::StepComplete
+        );
+        assert_eq!(env.read_u64(GuestVAddr::new(DATA_BASE)), Ok(0xF0));
+
+        core.ctx_mut().x[1] = 0xAA;
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_lse!(3, false, false, 1, false, 2, 0, 2)
+            ), // LDEOR
+            HaltReason::StepComplete
+        );
+        assert_eq!(env.read_u64(GuestVAddr::new(DATA_BASE)), Ok(0x5A));
+
+        core.ctx_mut().x[1] = 0xDEAD_BEEF;
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_lse!(3, true, true, 1, true, 0, 0, 2)
+            ), // SWPAL
+            HaltReason::StepComplete
+        );
+        assert_eq!(core.ctx().x[2], 0x5A);
+        assert_eq!(env.read_u64(GuestVAddr::new(DATA_BASE)), Ok(0xDEAD_BEEF));
+
+        // 64-bit LDSMIN with negative value (i64::MIN)
+        core.ctx_mut().x[1] = i64::MIN.cast_unsigned();
+        assert_eq!(
+            step_op(
+                &mut core,
+                &mut env,
+                enc_lse!(3, false, false, 1, false, 5, 0, 31)
+            ), // STSMIN
+            HaltReason::StepComplete
+        );
+        assert_eq!(
+            env.read_u64(GuestVAddr::new(DATA_BASE)),
+            Ok(i64::MIN.cast_unsigned())
+        );
+    }
+
+    #[test]
+    fn lse_retry_d7_succeeds_without_exiting_step_and_interrupt_aborts_cleanly() {
+        let mut core = InterpA64::with_context(CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        });
+        let mut env = AtomicEnv::new();
+        core.ctx_mut().x[0] = DATA_BASE;
+        env.put_bytes(DATA_BASE, &100u64.to_le_bytes());
+
+        // [D7] LDADD retries twice internally on Ok(false) and commits on 3rd attempt in 1 step().
+        env.fail_writes_left = 2;
+        core.ctx_mut().x[1] = 7;
+        let ldadd64 = enc_lse!(3, false, false, 1, false, 0, 0, 2);
+        assert_eq!(
+            step_op(&mut core, &mut env, ldadd64),
+            HaltReason::StepComplete
+        );
+        assert_eq!(env.read_excl_calls, 3);
+        assert_eq!(env.write_excl_calls, 3);
+        assert_eq!(core.ctx().x[2], 100);
+        assert_eq!(env.read_u64(GuestVAddr::new(DATA_BASE)), Ok(107));
+        assert_eq!(env.ticks, 1);
+
+        // [B1] Interrupt arriving during retry loop aborts cleanly: PC unchanged, 0 ticks, regs/RAM unchanged.
+        let pc_before = core.ctx().pc;
+        let handle = <InterpA64 as CpuCore<AtomicEnv>>::interrupt_handle(&core);
+        env.fail_writes_left = 2;
+        env.interrupt_on_retry = Some((handle, InterruptMask::PAUSE));
+        core.ctx_mut().x[2] = 0xBEEF;
+        assert_eq!(
+            step_op(&mut core, &mut env, ldadd64),
+            ActiveInterrupts::new(InterruptMask::PAUSE)
+                .map_or(HaltReason::StepComplete, HaltReason::Interrupt)
+        );
+        assert_eq!(core.ctx().pc, pc_before);
+        assert_eq!(core.ctx().x[2], 0xBEEF);
+        assert_eq!(env.read_u64(GuestVAddr::new(DATA_BASE)), Ok(107));
+        assert_eq!(env.ticks, 1);
+
+        // Same interrupt-on-retry abort for CAS and CASP.
+        let handle2 = <InterpA64 as CpuCore<AtomicEnv>>::interrupt_handle(&core);
+        handle2.clear_pause();
+        env.fail_writes_left = 1;
+        env.interrupt_on_retry = Some((handle2, InterruptMask::IRQ));
+        core.ctx_mut().x[2] = 107;
+        core.ctx_mut().x[3] = 200;
+        let cas64 = enc_excl!(3, true, true, true, 2, true, 31, 0, 3);
+        assert_eq!(
+            step_op(&mut core, &mut env, cas64),
+            ActiveInterrupts::new(InterruptMask::IRQ)
+                .map_or(HaltReason::StepComplete, HaltReason::Interrupt)
+        );
+        assert_eq!(core.ctx().pc, pc_before);
+        assert_eq!(env.read_u64(GuestVAddr::new(DATA_BASE)), Ok(107));
+        assert_eq!(
+            <InterpA64 as CpuCore<AtomicEnv>>::take_interrupt(&mut core, InterruptMask::IRQ),
+            Ok(InterruptMask::IRQ)
+        );
+
+        let handle3 = <InterpA64 as CpuCore<AtomicEnv>>::interrupt_handle(&core);
+        env.fail_writes_left = 1;
+        env.interrupt_on_retry = Some((handle3, InterruptMask::STOP));
+        let op_casp_128 = enc_excl!(1, false, true, true, 2, true, 31, 0, 4);
+        assert_eq!(
+            step_op(&mut core, &mut env, op_casp_128),
+            ActiveInterrupts::new(InterruptMask::STOP)
+                .map_or(HaltReason::StepComplete, HaltReason::Interrupt)
+        );
+        assert_eq!(core.ctx().pc, pc_before);
+        assert_eq!(env.ticks, 1);
+    }
+
+    #[test]
+    fn cache_ops_dc_zva_cvac_cvau_cvap_civac_and_ic_ivau() {
+        let mut core = InterpA64::with_context(CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        });
+        let mut env = AtomicEnv::new();
+        core.ctx_mut().x[5] = DATA_BASE.wrapping_add(0x40);
+
+        for crm in [4u32, 10, 11, 12, 14, 5] {
+            assert_eq!(
+                step_op(&mut core, &mut env, enc_sys_cache(crm, 5)),
+                HaltReason::StepComplete
+            );
+        }
+
+        let target = GuestVAddr::new(DATA_BASE.wrapping_add(0x40));
+        assert_eq!(
+            env.dc_ops,
+            vec![
+                (DataCacheOp::ZeroByVa, target),
+                (DataCacheOp::CleanByVaToPoC, target),
+                (DataCacheOp::CleanByVaToPoU, target),
+                (DataCacheOp::CleanByVaToPoP, target),
+                (DataCacheOp::CleanAndInvalidateByVaToPoC, target),
+            ]
+        );
+        assert_eq!(
+            env.ic_ops,
+            vec![(InstructionCacheOp::InvalidateByVaToPoU, target)]
+        );
+
+        // DC ZVA fault preserves PC and adds 0 ticks.
+        let pc_before = core.ctx().pc;
+        let ticks_before = env.ticks;
+        env.fault_dc = true;
+        assert_eq!(
+            step_op(&mut core, &mut env, enc_sys_cache(4, 5)),
+            HaltReason::MemoryFault {
+                pc: pc_before,
+                fault: CpuMemoryFault {
+                    addr: target,
+                    size: ByteLen::new(64),
+                    access: MemoryAccessKind::Write,
+                    kind: MemoryFaultKind::PermissionDenied,
+                },
+            }
+        );
+        assert_eq!(core.ctx().pc, pc_before);
+        assert_eq!(env.ticks, ticks_before);
+    }
+
+    #[test]
+    fn decode_atomic_undefined_edge_cases() {
+        // LDXR with rs != 31 or rt2 != 31 -> Undefined; STXR with rt2 != 31 -> Undefined
+        assert_eq!(
+            decode_a64(enc_excl!(3, false, true, false, 0, false, 31, 0, 1)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_excl!(3, false, true, false, 31, false, 0, 0, 1)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_excl!(3, false, false, false, 2, false, 0, 0, 1)),
+            DecodeOutcome::Undefined
+        );
+        // LDXP with rs != 31 -> Undefined
+        assert_eq!(
+            decode_a64(enc_excl!(3, false, true, true, 1, false, 2, 0, 1)),
+            DecodeOutcome::Undefined
+        );
+        // CASP with rt2 != 31, odd rs, or odd rt -> Undefined
+        assert_eq!(
+            decode_a64(enc_excl!(1, false, true, true, 2, false, 0, 0, 4)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_excl!(1, false, true, true, 3, false, 31, 0, 4)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_excl!(1, false, true, true, 2, false, 31, 0, 5)),
+            DecodeOutcome::Undefined
+        );
+        // LDAR/STLR with rs != 31 or rt2 != 31 -> Undefined; CAS with rt2 != 31 -> Undefined
+        assert_eq!(
+            decode_a64(enc_excl!(3, true, true, false, 0, true, 31, 0, 1)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_excl!(3, true, false, false, 31, true, 0, 0, 1)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_excl!(3, true, true, true, 2, true, 0, 0, 1)),
+            DecodeOutcome::Undefined
+        );
+        // LSE o3=1 invalid opc / bad LDAPR fields -> Undefined
+        assert_eq!(
+            decode_a64(enc_lse!(3, false, false, 1, true, 1, 0, 2)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_lse!(3, false, false, 31, true, 4, 0, 2)), // A=0
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_lse!(3, true, true, 31, true, 4, 0, 2)), // R=1
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_lse!(3, true, false, 0, true, 4, 0, 2)), // Rs != 31
+            DecodeOutcome::Undefined
+        );
+    }
+}

@@ -1,7 +1,7 @@
 //! Execution of A64 Branches, Exception Generating & System instructions.
 
 use viberden_types::addr::GuestVAddr;
-use viberden_types::cpu::{CpuEnv, Pstate};
+use viberden_types::cpu::{CpuEnv, CpuMemoryFault, Pstate};
 
 use crate::core::{ExecStep, InterpA64};
 use crate::decode::{BranchSysInst, SysReg, WritableSysReg};
@@ -31,9 +31,9 @@ pub(crate) fn execute<E: CpuEnv>(
     env: &mut E,
     pc: GuestVAddr,
     inst: BranchSysInst,
-) -> ExecStep {
+) -> Result<ExecStep, CpuMemoryFault> {
     let next_seq = GuestVAddr::new(pc.get().wrapping_add(4));
-    match inst {
+    let step = match inst {
         BranchSysInst::BranchImm { offset, link } => {
             if link {
                 core.write_gpr_or_zr(30, next_seq.get());
@@ -86,11 +86,22 @@ pub(crate) fn execute<E: CpuEnv>(
         BranchSysInst::Brk { imm } => ExecStep::Breakpoint { imm },
         BranchSysInst::Nop => ExecStep::NextPc(next_seq),
         BranchSysInst::Clrex => {
+            core.clear_local_exclusive();
             env.clear_exclusive();
             ExecStep::NextPc(next_seq)
         }
         BranchSysInst::Isb => {
             env.instruction_barrier();
+            ExecStep::NextPc(next_seq)
+        }
+        BranchSysInst::DataCache { op, rt } => {
+            let addr = GuestVAddr::new(core.read_gpr_or_zr(rt));
+            env.data_cache_op(op, addr)?;
+            ExecStep::NextPc(next_seq)
+        }
+        BranchSysInst::InstCache { op, rt } => {
+            let addr = GuestVAddr::new(core.read_gpr_or_zr(rt));
+            env.instruction_cache_op(op, addr);
             ExecStep::NextPc(next_seq)
         }
         BranchSysInst::Mrs { rt, reg } => {
@@ -120,7 +131,8 @@ pub(crate) fn execute<E: CpuEnv>(
             }
             ExecStep::NextPc(next_seq)
         }
-    }
+    };
+    Ok(step)
 }
 
 #[cfg(test)]

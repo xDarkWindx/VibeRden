@@ -2,13 +2,21 @@
 
 use viberden_types::addr::{ByteLen, GuestVAddr};
 use viberden_types::cpu::{
-    CpuContext, CpuControlError, CpuCore, CpuEnv, CpuInterruptController, CpuInterruptHandle,
-    CpuMemoryFault, CpuStateError, HaltReason, InternalFaultKind, InterruptControlError,
-    InterruptMask, MemoryAccessKind, MemoryFaultKind,
+    ActiveInterrupts, CpuContext, CpuControlError, CpuCore, CpuEnv, CpuInterruptController,
+    CpuInterruptHandle, CpuMemoryFault, CpuStateError, HaltReason, InternalFaultKind,
+    InterruptControlError, InterruptMask, MemoryAccessKind, MemoryFaultKind,
 };
 
 use crate::decode::{self, DecodeOutcome, DecodedInst};
-use crate::{exec_branch_sys, exec_dp_imm, exec_dp_reg, exec_ldst};
+use crate::{exec_atomic, exec_branch_sys, exec_dp_imm, exec_dp_reg, exec_ldst};
+
+/// Local LL/SC exclusive monitor reservation owned by [`InterpA64`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExclusiveReservation {
+    pub(crate) addr: GuestVAddr,
+    pub(crate) size: u8,
+    pub(crate) expected: u128,
+}
 
 /// Internal outcome of executing a single decoded A64 instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +38,7 @@ pub struct InterpA64 {
     ctx: CpuContext,
     interrupts: CpuInterruptController,
     poisoned: Option<InternalFaultKind>,
+    exclusive: Option<ExclusiveReservation>,
 }
 
 impl Default for InterpA64 {
@@ -52,6 +61,7 @@ impl InterpA64 {
             ctx,
             interrupts: CpuInterruptController::new(None),
             poisoned: None,
+            exclusive: None,
         }
     }
 
@@ -76,6 +86,22 @@ impl InterpA64 {
 
     pub(crate) const fn ctx_mut(&mut self) -> &mut CpuContext {
         &mut self.ctx
+    }
+
+    pub(crate) const fn exclusive(&self) -> Option<ExclusiveReservation> {
+        self.exclusive
+    }
+
+    pub(crate) const fn set_exclusive(&mut self, res: ExclusiveReservation) {
+        self.exclusive = Some(res);
+    }
+
+    pub(crate) const fn clear_local_exclusive(&mut self) {
+        self.exclusive = None;
+    }
+
+    pub(crate) fn active_interrupt(&self) -> Option<ActiveInterrupts> {
+        self.interrupts.active()
     }
 
     /// Reads general-purpose register `X[reg]`, returning `0` for `XZR` (`reg == 31`).
@@ -147,11 +173,13 @@ impl InterpA64 {
             }
         };
         Ok(match inst {
-            DecodedInst::BranchSys(bs) => exec_branch_sys::execute(self, env, pc, bs),
+            DecodedInst::BranchSys(bs) => exec_branch_sys::execute(self, env, pc, bs)
+                .map_err(|fault| HaltReason::MemoryFault { pc, fault })?,
             DecodedInst::DpImm(dp) => exec_dp_imm::execute(self, pc, dp),
             DecodedInst::DpReg(dp) => exec_dp_reg::execute(self, pc, dp),
             DecodedInst::LdSt(ls) => exec_ldst::execute(self, env, pc, ls)
                 .map_err(|fault| HaltReason::MemoryFault { pc, fault })?,
+            DecodedInst::Atomic(at) => exec_atomic::execute(self, env, pc, at)?,
         })
     }
 }
@@ -256,6 +284,7 @@ impl<E: CpuEnv> CpuCore<E> for InterpA64 {
         if self.poisoned.is_some() {
             return Err(CpuControlError::InvalidState);
         }
+        self.exclusive = None;
         env.clear_exclusive();
         Ok(())
     }

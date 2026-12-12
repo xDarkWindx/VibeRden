@@ -8,6 +8,7 @@
 
 mod core;
 mod decode;
+mod exec_atomic;
 mod exec_branch_sys;
 mod exec_dp_imm;
 mod exec_dp_reg;

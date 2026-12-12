@@ -1,6 +1,9 @@
 //! Top-level AArch64 (`A64`) instruction decoder separating `Undefined` vs `Unsupported`
 //! encodings and decoding the Branches, Exception Generating & System group.
 
+use viberden_types::cpu::{DataCacheOp, InstructionCacheOp};
+
+use crate::exec_atomic::AtomicInst;
 use crate::exec_dp_imm::DpImmInst;
 use crate::exec_dp_reg::DpRegInst;
 use crate::exec_ldst::LdStInst;
@@ -59,6 +62,14 @@ pub(crate) enum BranchSysInst {
     Nop,
     Clrex,
     Isb,
+    DataCache {
+        op: DataCacheOp,
+        rt: u8,
+    },
+    InstCache {
+        op: InstructionCacheOp,
+        rt: u8,
+    },
     Mrs {
         rt: u8,
         reg: SysReg,
@@ -76,6 +87,7 @@ pub(crate) enum DecodedInst {
     DpImm(DpImmInst),
     DpReg(DpRegInst),
     LdSt(LdStInst),
+    Atomic(AtomicInst),
 }
 
 /// Classification produced by [`decode_a64`].
@@ -256,8 +268,36 @@ const fn decode_system(op: u32) -> DecodeOutcome {
         let crn = (op >> 12) & 0xF;
         let crm = (op >> 8) & 0xF;
         let op2 = (op >> 5) & 0x7;
-        if op1 == 3 && crn == 7 && op2 == 1 && matches!(crm, 4 | 5 | 10 | 11 | 12 | 14) {
-            return DecodeOutcome::Unsupported;
+        let rt = low_u8(op & 0x1F);
+        if op1 == 3 && crn == 7 && op2 == 1 {
+            let inst = match crm {
+                4 => BranchSysInst::DataCache {
+                    op: DataCacheOp::ZeroByVa,
+                    rt,
+                },
+                5 => BranchSysInst::InstCache {
+                    op: InstructionCacheOp::InvalidateByVaToPoU,
+                    rt,
+                },
+                10 => BranchSysInst::DataCache {
+                    op: DataCacheOp::CleanByVaToPoC,
+                    rt,
+                },
+                11 => BranchSysInst::DataCache {
+                    op: DataCacheOp::CleanByVaToPoU,
+                    rt,
+                },
+                12 => BranchSysInst::DataCache {
+                    op: DataCacheOp::CleanByVaToPoP,
+                    rt,
+                },
+                14 => BranchSysInst::DataCache {
+                    op: DataCacheOp::CleanAndInvalidateByVaToPoC,
+                    rt,
+                },
+                _ => return DecodeOutcome::Undefined,
+            };
+            return DecodeOutcome::Decoded(DecodedInst::BranchSys(inst));
         }
         return DecodeOutcome::Undefined;
     }
@@ -397,7 +437,10 @@ mod tests {
             DecodeOutcome::Decoded(DecodedInst::LdSt(_))
         )); // LDR X0, [X1]
         assert_eq!(decode_a64(0xFD40_0020), DecodeOutcome::Unsupported); // LDR D0, [X1]
-        assert_eq!(decode_a64(0xC85F_7C20), DecodeOutcome::Unsupported); // LDXR X0, [X1]
+        assert!(matches!(
+            decode_a64(0xC85F_7C20),
+            DecodeOutcome::Decoded(DecodedInst::Atomic(_))
+        )); // LDXR X0, [X1]
         assert_eq!(decode_a64(0x1E62_2820), DecodeOutcome::Unsupported); // FADD D0, D1, D2
     }
 
@@ -498,11 +541,54 @@ mod tests {
             );
         }
 
-        // Exact EL0 SYS cache ops -> Unsupported
-        for crm in [4u32, 5, 10, 11, 12, 14] {
+        // Exact EL0 SYS cache ops -> Decoded DataCache / InstCache
+        for (crm, expected) in [
+            (
+                4u32,
+                BranchSysInst::DataCache {
+                    op: DataCacheOp::ZeroByVa,
+                    rt: 0,
+                },
+            ),
+            (
+                5,
+                BranchSysInst::InstCache {
+                    op: InstructionCacheOp::InvalidateByVaToPoU,
+                    rt: 0,
+                },
+            ),
+            (
+                10,
+                BranchSysInst::DataCache {
+                    op: DataCacheOp::CleanByVaToPoC,
+                    rt: 0,
+                },
+            ),
+            (
+                11,
+                BranchSysInst::DataCache {
+                    op: DataCacheOp::CleanByVaToPoU,
+                    rt: 0,
+                },
+            ),
+            (
+                12,
+                BranchSysInst::DataCache {
+                    op: DataCacheOp::CleanByVaToPoP,
+                    rt: 0,
+                },
+            ),
+            (
+                14,
+                BranchSysInst::DataCache {
+                    op: DataCacheOp::CleanAndInvalidateByVaToPoC,
+                    rt: 0,
+                },
+            ),
+        ] {
             assert_eq!(
                 decode_a64(encode_sys(3, 7, crm, 1, 0)),
-                DecodeOutcome::Unsupported
+                DecodeOutcome::Decoded(DecodedInst::BranchSys(expected))
             );
         }
         // Out-of-list SYS ops -> Undefined
@@ -523,7 +609,10 @@ mod tests {
             DecodeOutcome::Undefined
         );
         assert_eq!(decode_a64(0xD528_0000), DecodeOutcome::Undefined); // SYSL
+    }
 
+    #[test]
+    fn system_sysreg_classification() {
         // Deferred EL0 sysregs -> Unsupported; RO writes & EL1+ -> Undefined
         assert_eq!(
             decode_a64(encode_sysreg(true, 3, 3, 4, 4, 0, 0)),

@@ -50,6 +50,7 @@ const MAX_ALIAS_REGION_SIZE: u64 = 128 * GIB;
 const STACK_REGION_SIZE_39: u64 = 2 * GIB;
 const KERNEL_MAP_REGION_SIZE_39: u64 = 64 * GIB;
 const ALLOWED_ATTR_MASK: u32 = 0x18; // UNCACHED (0x08) | PERMISSION_LOCKED (0x10)
+const ATTR_CHANGE_FORBIDDEN_ATTRS: u32 = 0x03; // LOCKED (0x01) | IPC_LOCKED (0x02)
 const HEAP_SHRINK_FORBIDDEN_ATTRS: u32 = 0x07; // LOCKED | IPC_LOCKED | DEVICE_SHARED
 
 /// Configuration for creating a 39-bit Horizon [`KPageTable`].
@@ -984,7 +985,9 @@ impl KPageTable {
         let (start, end) = self.validate_page_aligned_range(addr, size)?;
         let runs = self.collect_mapped_runs(start, end)?;
         for run in &runs {
-            if !run.region.state.can_change_attribute() {
+            if !run.region.state.can_change_attribute()
+                || (run.region.attribute.raw() & ATTR_CHANGE_FORBIDDEN_ATTRS) != 0
+            {
                 return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
             }
         }
@@ -1169,6 +1172,15 @@ impl KPageTable {
                 len: self.current_heap_size,
             });
         };
+        let (start, end) = self.validate_page_aligned_range(va, delta)?;
+        if !self.is_range_completely_free(start, end) {
+            return Err(PageTableError::InvalidCurrentMemory {
+                addr: va,
+                len: delta,
+            });
+        }
+        self.check_capacity(self.regions.len().saturating_add(1))?;
+
         let Some(paddr) = alloc_paddr(delta) else {
             return Err(PageTableError::OutOfMemory {
                 requested: delta,
@@ -1663,7 +1675,9 @@ impl KPageTable {
         {
             return false;
         }
-        if !Self::same_visible_meta(a, b) {
+        if !Self::same_visible_meta(a, b)
+            || a.original_permission.raw() != b.original_permission.raw()
+        {
             return false;
         }
         match a.paddr.get().checked_add(a.len) {
@@ -3037,5 +3051,169 @@ mod tests {
             pt.query_memory(GuestVAddr::new(base)).0.permission,
             MemoryPermission::READ_WRITE
         );
+    }
+
+    #[test]
+    fn set_memory_attribute_rejects_locked_alias_source_and_non_modifiable_state() {
+        let clock = MappingEpochClock::new();
+        let mut pt = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            clock,
+        )
+        .unwrap();
+        let mut published = PublishedPageTable::new(pt.epoch());
+        let src = pt.heap_region().start;
+        let dst = pt.stack_region().start;
+        let code_va = pt.code_region().start;
+        let len = ByteLen::new(0x4000);
+
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            src.get(),
+            0x3000_0000,
+            len.get(),
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            code_va.get(),
+            0x0100_0000,
+            0x1000,
+            MemoryState::Code,
+            MemoryPermission::READ_EXECUTE,
+        );
+
+        // Non-modifiable state (Code, attribute == NONE) fails without mutating epoch.
+        let ep_before_code = pt.epoch();
+        let code_err = pt
+            .set_memory_attribute(
+                code_va,
+                ByteLen::new(0x1000),
+                MemoryAttribute::UNCACHED,
+                MemoryAttribute::UNCACHED,
+            )
+            .unwrap_err();
+        assert_eq!(
+            code_err.to_result_code(),
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+        assert_eq!(pt.epoch(), ep_before_code);
+
+        // Lock `src` via map_memory_alias, then verify set_memory_attribute fails for both
+        // UNCACHED and PERMISSION_LOCKED without mutating state or epoch.
+        let (_, map_batch) = pt.map_memory_alias(dst, src, len).unwrap();
+        published.apply_batch(&map_batch);
+        let ep_locked = pt.epoch();
+
+        for attr in [
+            MemoryAttribute::UNCACHED,
+            MemoryAttribute::PERMISSION_LOCKED,
+        ] {
+            let err = pt.set_memory_attribute(src, len, attr, attr).unwrap_err();
+            assert_eq!(
+                err.to_result_code(),
+                ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+            );
+        }
+        assert_eq!(pt.epoch(), ep_locked);
+        assert_eq!(pt.query_memory(src).0.attribute, MemoryAttribute::LOCKED);
+
+        // Subsequent unmap_memory_alias succeeds cleanly.
+        let (_, unmap_batch) = pt.unmap_memory_alias(dst, src, len).unwrap();
+        published.apply_batch(&unmap_batch);
+        assert_eq!(
+            pt.query_memory(src).0.permission,
+            MemoryPermission::READ_WRITE
+        );
+        assert_eq!(pt.query_memory(src).0.attribute, MemoryAttribute::NONE);
+    }
+
+    #[test]
+    fn begin_heap_growth_validates_capacity_and_free_range_before_alloc_paddr() {
+        let clock = MappingEpochClock::new();
+        let mut cfg = default_config(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        cfg.max_regions = 1;
+        let mut pt = KPageTable::new(cfg, clock.clone()).unwrap();
+        let mut published = PublishedPageTable::new(pt.epoch());
+
+        // Fill the single allowed region outside heap_region so capacity is exhausted.
+        let code_va = pt.code_region().start.get();
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            code_va,
+            0x0100_0000,
+            0x1000,
+            MemoryState::Code,
+            MemoryPermission::READ_EXECUTE,
+        );
+        let mut alloc_called = false;
+        let cap_err = pt
+            .begin_heap_growth(ByteLen::new(HOS_REGION_ALIGNMENT), |_| {
+                alloc_called = true;
+                Some(GuestPAddr::new(0x1000_0000))
+            })
+            .unwrap_err();
+        assert_eq!(cap_err, PageTableError::CapacityExceeded { max_regions: 1 });
+        assert!(!alloc_called);
+
+        // Occupied range inside heap_region also rejects before invoking alloc_paddr.
+        let mut pt2 = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            clock,
+        )
+        .unwrap();
+        let mut pub2 = PublishedPageTable::new(pt2.epoch());
+        let heap_va = pt2.heap_region().start.get();
+        map_and_commit(
+            &mut pt2,
+            &mut pub2,
+            heap_va,
+            0x1000_0000,
+            0x1000,
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+        let mut alloc_called_2 = false;
+        let occ_err = pt2
+            .begin_heap_growth(ByteLen::new(HOS_REGION_ALIGNMENT), |_| {
+                alloc_called_2 = true;
+                Some(GuestPAddr::new(0x2000_0000))
+            })
+            .unwrap_err();
+        assert_eq!(
+            occ_err.to_result_code(),
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+        assert!(!alloc_called_2);
+    }
+
+    #[test]
+    fn can_coalesce_internal_requires_matching_original_permission() {
+        let base = super::VmRegion {
+            len: 0x1000,
+            paddr: GuestPAddr::new(0x1000_0000),
+            backing: super::RegionBacking::Mapped,
+            state: MemoryState::Normal,
+            permission: MemoryPermission::NONE,
+            original_permission: MemoryPermission::READ_WRITE,
+            attribute: MemoryAttribute::LOCKED,
+            ipc_count: 0,
+            device_count: 0,
+        };
+        let matching = super::VmRegion {
+            paddr: GuestPAddr::new(0x1000_1000),
+            ..base
+        };
+        let mismatched_orig = super::VmRegion {
+            paddr: GuestPAddr::new(0x1000_1000),
+            original_permission: MemoryPermission::READ,
+            ..base
+        };
+        assert!(KPageTable::can_coalesce_internal(base, matching));
+        assert!(!KPageTable::can_coalesce_internal(base, mismatched_orig));
     }
 }

@@ -1515,16 +1515,24 @@ mod tests {
             slot.as_mut()
                 .unwrap()
                 .on_present_succeeded(0, 0, false, seq);
-            let old = slot.take().unwrap();
-            retired.push_back(RetiredSwapchain {
-                swapchain: old,
-                proof: RetirementProof::PresentFences {
-                    retired_after_fence: seq,
-                },
-            });
-            hook.suspend();
+            // Win32 requires the active swapchain as oldSwapchain while it owns the HWND.
+            let previous = slot.as_ref().unwrap().swapchain;
             let w = 32_u32.saturating_add(u32::try_from(i).unwrap().saturating_mul(8));
             ensure_sc(&ctx, &mut slot, &mut retired, &mut hook, w, 32, rgba).unwrap();
+            assert_eq!(retired.len(), i);
+            let entry = retired.back_mut().unwrap();
+            assert_eq!(entry.swapchain.swapchain, previous);
+            let proof = RetirementProof::PresentFences {
+                retired_after_fence: seq,
+            };
+            if ctx.swapchain_maintenance1_enabled() {
+                assert_eq!(entry.proof, proof);
+            } else {
+                // No real presents were submitted. Model completed present fences even on
+                // devices without maintenance1 so the cap test exercises the same boundary.
+                assert_eq!(entry.proof, RetirementProof::SuccessorReacquire);
+                entry.proof = proof;
+            }
         }
         assert_eq!(retired.len(), MAX_RETIRED_SWAPCHAINS);
         slot.as_mut()

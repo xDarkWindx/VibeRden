@@ -190,15 +190,24 @@ impl Puller {
 
     /// Decodes and validates a 64-bit GPFIFO entry word (4-byte alignment and non-overflowing
     /// byte span), incrementing `gpfifo_entries_processed` on success.
+    ///
+    /// On error, marks the channel faulted and increments `errors_rejected`. Subsequent calls fail
+    /// with [`MaxwellFrontError::ChannelFaulted`] until [`Self::reset`] is called.
     pub fn validate_gpfifo_entry(&mut self, raw: u64) -> Result<GpfifoEntry, MaxwellFrontError> {
+        if self.faulted {
+            self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
+            return Err(MaxwellFrontError::ChannelFaulted);
+        }
         let entry = GpfifoEntry::decode(raw);
         if (entry.addr.get() & 3) != 0 {
+            self.faulted = true;
             self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
             return Err(MaxwellFrontError::MisalignedGpfifoAddress(entry.addr));
         }
         let byte_len = ByteLen::new(entry.word_count.get().wrapping_mul(4));
         let end = entry.addr.get().wrapping_add(byte_len.get());
         if end > MAX_GPU_VA_40_EXCLUSIVE {
+            self.faulted = true;
             self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
             return Err(MaxwellFrontError::InvalidAddressRange {
                 context: "gpfifo_entry",
@@ -224,17 +233,7 @@ impl Puller {
         words: &[u32],
         out: &mut Vec<MaxwellOp>,
     ) -> Result<GpfifoEntry, MaxwellFrontError> {
-        if self.faulted {
-            self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
-            return Err(MaxwellFrontError::ChannelFaulted);
-        }
-        let entry = match self.validate_gpfifo_entry(raw_entry) {
-            Ok(entry) => entry,
-            Err(err) => {
-                self.faulted = true;
-                return Err(err);
-            }
-        };
+        let entry = self.validate_gpfifo_entry(raw_entry)?;
         if u64::try_from(words.len()) != Ok(entry.word_count.get()) {
             self.faulted = true;
             self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
@@ -1472,6 +1471,9 @@ mod tests {
                 0x0000_1002
             )))
         );
+        assert!(puller.is_faulted());
+        puller.reset();
+
         // Exact 40-bit ceiling (end == 1 << 40) succeeds; crossing 1 << 40 fails closed.
         let exact_ceiling = GpfifoEntry {
             addr: GpuVAddr::new(0x00FF_FFFF_FFF8),
@@ -1500,6 +1502,8 @@ mod tests {
                 ..
             })
         ));
+        assert!(puller.is_faulted());
+        puller.reset();
         let ok_entry = GpfifoEntry {
             addr: GpuVAddr::new(0x1000),
             allow_flush: false,
@@ -1730,6 +1734,87 @@ mod tests {
             ops.first().map(|o| o.pos),
             Some(WritePos::new(WorkSeq::new(0), 0))
         );
+    }
+
+    #[test]
+    fn validate_gpfifo_entry_respects_and_latches_channel_fault() {
+        let mut puller = new_test_puller(PullerLimits::default());
+        let ch = test_channel(6);
+        let mut ops = Vec::new();
+        let valid_entry = GpfifoEntry {
+            addr: GpuVAddr::new(0x1000),
+            allow_flush: false,
+            is_push_buffer: false,
+            word_count: WordCount::new(1),
+            sync: false,
+        }
+        .encode()
+        .unwrap_or(0);
+        let overflow_entry = GpfifoEntry {
+            addr: GpuVAddr::new(0x00FF_FFFF_FFFC),
+            allow_flush: false,
+            is_push_buffer: false,
+            word_count: WordCount::new(2),
+            sync: false,
+        }
+        .encode()
+        .unwrap_or(0);
+
+        // 1. Channel faulted beforehand by push_words: validate_gpfifo_entry must not bypass latch.
+        let bad = [hdr(SubmissionMode::Inline, 0, puller_method::ILLEGAL, 0)];
+        assert_eq!(
+            puller.push_words(ch, WorkSeq::new(1), &bad, &mut ops),
+            Err(MaxwellFrontError::IllegalPullerMethod(
+                puller_method::ILLEGAL
+            ))
+        );
+        assert!(puller.is_faulted());
+        assert_eq!(puller.counters().errors_rejected, 1);
+        assert_eq!(
+            puller.validate_gpfifo_entry(valid_entry),
+            Err(MaxwellFrontError::ChannelFaulted)
+        );
+        assert_eq!(puller.counters().errors_rejected, 2);
+        assert_eq!(puller.counters().gpfifo_entries_processed, 0);
+
+        // 2. Misaligned GPFIFO entry latches faulted and blocks subsequent calls until reset().
+        puller.reset();
+        assert_eq!(
+            puller.validate_gpfifo_entry(0x1002),
+            Err(MaxwellFrontError::MisalignedGpfifoAddress(GpuVAddr::new(
+                0x1002
+            )))
+        );
+        assert!(puller.is_faulted());
+        assert_eq!(puller.counters().errors_rejected, 3);
+        assert_eq!(
+            puller.validate_gpfifo_entry(valid_entry),
+            Err(MaxwellFrontError::ChannelFaulted)
+        );
+        assert_eq!(puller.counters().errors_rejected, 4);
+
+        // 3. 40-bit overflow GPFIFO entry also latches faulted and blocks subsequent calls.
+        puller.reset();
+        assert!(matches!(
+            puller.validate_gpfifo_entry(overflow_entry),
+            Err(MaxwellFrontError::InvalidAddressRange {
+                context: "gpfifo_entry",
+                ..
+            })
+        ));
+        assert!(puller.is_faulted());
+        assert_eq!(puller.counters().errors_rejected, 5);
+        assert_eq!(
+            puller.validate_gpfifo_entry(valid_entry),
+            Err(MaxwellFrontError::ChannelFaulted)
+        );
+        assert_eq!(puller.counters().errors_rejected, 6);
+
+        // 4. After reset(), validate_gpfifo_entry accepts valid entries again.
+        puller.reset();
+        assert!(!puller.is_faulted());
+        assert!(puller.validate_gpfifo_entry(valid_entry).is_ok());
+        assert_eq!(puller.counters().gpfifo_entries_processed, 1);
     }
 
     #[test]

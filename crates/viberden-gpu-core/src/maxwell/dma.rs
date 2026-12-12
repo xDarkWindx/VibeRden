@@ -843,6 +843,13 @@ struct BlockLinearBounds {
     line_count: u32,
 }
 
+/// Validates block-linear surface sub-rectangle and layer bounds.
+///
+/// Hardware contract (`clb0b5.h`, `Vibeden/src/video_core/engines/maxwell_dma.cpp`):
+/// - For 3D surfaces and 2D texture arrays, guests program `depth = num_layers` and select a slice
+///   with `layer < depth`.
+/// - When the base GPU VA (`OFFSET_IN` / `OFFSET_OUT` / `DST_ADDR`) is already offset to the
+///   target slice, guests program `depth = 1` and `layer = 0`.
 fn validate_block_linear_bounds(bounds: BlockLinearBounds) -> Result<(), MaxwellFrontError> {
     if bounds.layer >= bounds.depth {
         return Err(MaxwellFrontError::InvalidDmaConfig(

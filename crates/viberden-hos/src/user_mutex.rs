@@ -29,7 +29,7 @@ pub const MAX_CAS_RETRIES: u32 = 64;
 /// Decouples kernel scheduling from raw host memory pointers while enforcing atomic CAS semantics.
 pub trait UserWordMemory {
     /// Atomically loads the 32-bit word at `addr`.
-    fn load_u32(&self, addr: GuestVAddr) -> Result<u32, ResultCode>;
+    fn load_u32(&mut self, addr: GuestVAddr) -> Result<u32, ResultCode>;
 
     /// Atomically compares `*addr` with `expected` and exchanges it with `desired`.
     ///
@@ -322,7 +322,7 @@ mod tests {
     }
 
     impl UserWordMemory for MockUserMemory {
-        fn load_u32(&self, addr: GuestVAddr) -> Result<u32, ResultCode> {
+        fn load_u32(&mut self, addr: GuestVAddr) -> Result<u32, ResultCode> {
             self.words
                 .get(&addr.get())
                 .copied()

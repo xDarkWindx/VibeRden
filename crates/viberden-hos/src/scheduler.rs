@@ -85,6 +85,21 @@ impl KernelScheduler {
         self.running.get(usize::from(core)).copied().flatten()
     }
 
+    /// Returns the earliest pending timer deadline among sleeping and timed-waiting threads.
+    #[must_use]
+    pub fn next_wake_tick(&self, objects: &KernelObjectStore) -> Option<u64> {
+        self.timed_waiters
+            .iter()
+            .filter_map(|&handle| {
+                objects
+                    .get(handle)
+                    .ok()
+                    .and_then(KObject::as_thread)
+                    .and_then(|t| t.wake_tick)
+            })
+            .min()
+    }
+
     /// Creates a new [`KThread`] in [`ThreadState::Created`] and inserts it into `objects`.
     pub fn create_thread(
         &mut self,
@@ -484,6 +499,7 @@ impl KernelScheduler {
         let t = get_thread_mut(objects, thread)?;
         t.state = ThreadState::WaitingMutex;
         t.current_core = None;
+        t.wait_index = None;
         t.waiting_mutex_addr = Some(mutex_addr);
         t.waiting_condvar_addr = None;
         t.mutex_owner_handle = guest_handle;
@@ -506,6 +522,7 @@ impl KernelScheduler {
         let t = get_thread_mut(objects, thread)?;
         t.state = ThreadState::WaitingCondVar;
         t.current_core = None;
+        t.wait_index = None;
         t.waiting_condvar_addr = Some(condvar_addr);
         t.waiting_mutex_addr = Some(mutex_addr);
         t.mutex_owner_handle = guest_handle;
@@ -1355,5 +1372,104 @@ mod tests {
             objects.get(t4).unwrap().as_thread().unwrap().state,
             ThreadState::Runnable
         );
+    }
+
+    #[test]
+    fn next_wake_tick_tracks_earliest_deadline_and_clears_after_wakeup() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let t1 = sched
+            .create_thread(&mut objects, make_params(30, 0, 0b1111))
+            .unwrap();
+        let t2 = sched
+            .create_thread(&mut objects, make_params(30, 1, 0b1111))
+            .unwrap();
+        sched.start_thread(&mut objects, t1).unwrap();
+        sched.start_thread(&mut objects, t2).unwrap();
+
+        assert_eq!(sched.next_wake_tick(&objects), None);
+
+        sched
+            .sleep_thread(&mut objects, t1, 5_000_000, 100, PlatformFacts::SWITCH1)
+            .unwrap();
+        let tick1 = objects
+            .get(t1)
+            .unwrap()
+            .as_thread()
+            .unwrap()
+            .wake_tick
+            .unwrap();
+        assert_eq!(sched.next_wake_tick(&objects), Some(tick1));
+
+        sched
+            .sleep_thread(&mut objects, t2, 1_000_000, 100, PlatformFacts::SWITCH1)
+            .unwrap();
+        let tick2 = objects
+            .get(t2)
+            .unwrap()
+            .as_thread()
+            .unwrap()
+            .wake_tick
+            .unwrap();
+        assert!(tick2 < tick1);
+        assert_eq!(sched.next_wake_tick(&objects), Some(tick2));
+
+        assert_eq!(sched.advance_tick(&mut objects, tick2), 1);
+        assert_eq!(sched.next_wake_tick(&objects), Some(tick1));
+
+        assert_eq!(sched.advance_tick(&mut objects, tick1), 1);
+        assert_eq!(sched.next_wake_tick(&objects), None);
+    }
+
+    #[test]
+    fn block_on_mutex_and_condvar_clear_stale_wait_index() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let t1 = sched
+            .create_thread(&mut objects, make_params(30, 0, 0b1111))
+            .unwrap();
+        let t2 = sched
+            .create_thread(&mut objects, make_params(30, 1, 0b1111))
+            .unwrap();
+        sched.start_thread(&mut objects, t1).unwrap();
+        sched.start_thread(&mut objects, t2).unwrap();
+
+        objects
+            .get_mut(t1)
+            .unwrap()
+            .as_thread_mut()
+            .unwrap()
+            .wait_index = Some(1);
+        sched
+            .block_on_mutex(&mut objects, t1, GuestVAddr::new(0x2000_0000), 0x0001_0001)
+            .unwrap();
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().wait_index,
+            None
+        );
+
+        objects
+            .get_mut(t2)
+            .unwrap()
+            .as_thread_mut()
+            .unwrap()
+            .wait_index = Some(2);
+        sched
+            .block_on_condvar(
+                &mut objects,
+                t2,
+                GuestVAddr::new(0x2000_0004),
+                GuestVAddr::new(0x2000_0000),
+                0x0002_0002,
+                Some(500),
+            )
+            .unwrap();
+        assert_eq!(
+            objects.get(t2).unwrap().as_thread().unwrap().wait_index,
+            None
+        );
+        assert_eq!(sched.next_wake_tick(&objects), Some(500));
     }
 }

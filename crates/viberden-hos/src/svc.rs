@@ -14,15 +14,15 @@ use viberden_types::{ByteLen, GuestVAddr, KernelObjectHandle, MappingEpoch, Slot
 
 use crate::handle_table::{GuestHandle, HandleTableError, KHandleTable, ResolvedHandle};
 use crate::kernel_objects::{
-    KClientPort, KClientSession, KObject, KTransferMemory, KernelObjectStore, ThreadState,
-    valid_core_mask,
+    KClientPort, KClientSession, KEvent, KObject, KSharedMemory, KTransferMemory,
+    KernelObjectStore, ThreadState, valid_core_mask,
 };
 use crate::memory_types::{MemoryAttribute, MemoryInfo, MemoryPermission, PageInfo};
 use crate::page_table::{
     HOS_ASLR_START_39, HOS_REGION_ALIGNMENT, HeapResizeOutcome, KPageTable, PageTableConfig,
     PageTableError,
 };
-use crate::published_table::PublishedPageTable;
+use crate::published_table::{MappingChangeBatch, PublishedPageTable};
 use crate::result::ResultCode;
 use crate::scheduler::{KernelScheduler, ThreadCreateParams, WaitSyncOutcome};
 use crate::user_mutex::{
@@ -610,6 +610,19 @@ pub enum SvcEffect {
         /// Target named port.
         port_name: String,
     },
+    /// A new client session was connected via `svcConnectToNamedPort` and must be attached to the
+    /// IPC router.
+    SessionConnected {
+        /// Newly created kernel session object handle.
+        session: KernelObjectHandle,
+        /// Connected named port.
+        port_name: String,
+    },
+    /// The final guest handle to a `KClientSession` was closed; IPC router must reclaim it.
+    SessionClosed {
+        /// Reclaimed kernel session object handle.
+        session: KernelObjectHandle,
+    },
     /// Calling thread requested process termination (`svcExitProcess`).
     ProcessExited,
     /// Guest triggered `svcBreak`.
@@ -625,6 +638,8 @@ pub struct SvcResponse {
     pub payload: SvcPayload,
     /// Optional lock-free post-SVC effect.
     pub effect: SvcEffect,
+    /// Optional page-table mapping batch produced by memory SVCs for external publication.
+    pub mapping_batch: Option<MappingChangeBatch>,
 }
 
 impl SvcResponse {
@@ -633,6 +648,16 @@ impl SvcResponse {
             result: ResultCode::SUCCESS,
             payload,
             effect: SvcEffect::None,
+            mapping_batch: None,
+        }
+    }
+
+    const fn ok_with_batch(payload: SvcPayload, batch: MappingChangeBatch) -> Self {
+        Self {
+            result: ResultCode::SUCCESS,
+            payload,
+            effect: SvcEffect::None,
+            mapping_batch: Some(batch),
         }
     }
 
@@ -641,6 +666,7 @@ impl SvcResponse {
             result,
             payload: SvcPayload::None,
             effect: SvcEffect::None,
+            mapping_batch: None,
         }
     }
 }
@@ -801,11 +827,110 @@ impl KernelState {
         self.process_exited
     }
 
+    /// Returns the current monotonic guest system tick (`CNTPCT_EL0`).
+    #[must_use]
+    pub const fn system_tick(&self) -> u64 {
+        self.system_tick
+    }
+
+    /// Returns the configured kernel process identifier (`svcGetProcessId`).
+    #[must_use]
+    pub const fn process_id(&self) -> u64 {
+        self.process_id
+    }
+
+    /// Returns the earliest pending timer deadline among sleeping and timed-waiting threads.
+    #[must_use]
+    pub fn next_wake_tick(&self) -> Option<u64> {
+        self.scheduler.next_wake_tick(&self.objects)
+    }
+
+    /// Advances the monotonic guest system tick by `delta` and wakes expired timers/waiters.
+    pub fn advance_ticks(&mut self, delta: u64) -> usize {
+        self.set_system_tick(self.system_tick.saturating_add(delta))
+    }
+
     /// Advances the monotonic guest system tick and wakes expired timers/waiters.
     pub fn set_system_tick(&mut self, tick: u64) -> usize {
         self.system_tick = self.system_tick.max(tick);
         self.scheduler
             .advance_tick(&mut self.objects, self.system_tick)
+    }
+
+    /// Creates a new [`KEvent`] kernel object in the object store without inserting a guest handle.
+    pub fn create_event_object(
+        &mut self,
+        signaled: bool,
+    ) -> Result<KernelObjectHandle, ResultCode> {
+        self.objects
+            .insert(KObject::Event(KEvent::new(signaled)))
+            .map_err(|_| ResultCode::KERNEL_OUT_OF_RESOURCE)
+    }
+
+    /// Creates a new [`KSharedMemory`] kernel object in the object store without inserting a guest
+    /// handle.
+    pub fn create_shared_memory_object(
+        &mut self,
+        shm: KSharedMemory,
+    ) -> Result<KernelObjectHandle, ResultCode> {
+        self.objects
+            .insert(KObject::SharedMemory(shm))
+            .map_err(|_| ResultCode::KERNEL_OUT_OF_RESOURCE)
+    }
+
+    /// Creates an IPC-owned [`KClientSession`] (not backed by a `KClientPort`) in the object store.
+    pub fn create_ipc_session(
+        &mut self,
+        port_name: impl Into<String>,
+    ) -> Result<KernelObjectHandle, ResultCode> {
+        self.objects
+            .insert(KObject::ClientSession(KClientSession {
+                port_handle: None,
+                port_name: port_name.into(),
+                closed: false,
+            }))
+            .map_err(|_| ResultCode::KERNEL_OUT_OF_RESOURCE)
+    }
+
+    /// Inserts a guest handle for an existing live kernel object, incrementing its reference count.
+    pub fn insert_ipc_handle(
+        &mut self,
+        obj_h: KernelObjectHandle,
+    ) -> Result<GuestHandle, ResultCode> {
+        if self.objects.get(obj_h).is_err() {
+            return Err(ResultCode::KERNEL_INVALID_HANDLE);
+        }
+        self.insert_guest_handle(obj_h)
+            .map_err(HandleTableError::to_result_code)
+    }
+
+    /// Marks an existing [`KClientSession`] as closed (used by IPC `Close`/`TipcClose`).
+    pub fn mark_session_closed(&mut self, session: KernelObjectHandle) -> Result<(), ResultCode> {
+        match self.objects.get_mut(session) {
+            Ok(KObject::ClientSession(sess)) => {
+                sess.closed = true;
+                Ok(())
+            }
+            _ => Err(ResultCode::KERNEL_INVALID_HANDLE),
+        }
+    }
+
+    /// Rolls back newly created IPC guest handles (e.g. when step-3 guest TLS writeback fails).
+    ///
+    /// Closes each handle in `handles` using standard kernel refcount semantics (without touching
+    /// `svc_counts`) and returns every [`KClientSession`] whose reference count reached `0`.
+    pub fn close_ipc_handles_rollback(
+        &mut self,
+        handles: &[GuestHandle],
+    ) -> Vec<KernelObjectHandle> {
+        let mut dead_sessions = Vec::new();
+        for &gh in handles {
+            let resp = self.handle_close_handle(gh.raw());
+            if let SvcEffect::SessionClosed { session } = resp.effect {
+                dead_sessions.push(session);
+            }
+        }
+        dead_sessions
     }
 
     /// Registers a named HOS client port (e.g. `"sm:"`) connectable via `svcConnectToNamedPort`.
@@ -927,7 +1052,7 @@ impl KernelState {
                 .set_memory_permission(addr, size, permission)
             {
                 Ok(batch) => match self.published_page_table.apply_batch(&batch) {
-                    Ok(()) => SvcResponse::ok(SvcPayload::None),
+                    Ok(()) => SvcResponse::ok_with_batch(SvcPayload::None, batch),
                     Err(e) => SvcResponse::err(e.to_result_code()),
                 },
                 Err(e) => SvcResponse::err(e.to_result_code()),
@@ -942,7 +1067,7 @@ impl KernelState {
                 .set_memory_attribute(addr, size, mask, value)
             {
                 Ok(batch) => match self.published_page_table.apply_batch(&batch) {
-                    Ok(()) => SvcResponse::ok(SvcPayload::None),
+                    Ok(()) => SvcResponse::ok_with_batch(SvcPayload::None, batch),
                     Err(e) => SvcResponse::err(e.to_result_code()),
                 },
                 Err(e) => SvcResponse::err(e.to_result_code()),
@@ -950,7 +1075,7 @@ impl KernelState {
             SvcRequest::MapMemory { dst, src, size } => {
                 match self.page_table.map_memory_alias(dst, src, size) {
                     Ok((_, batch)) => match self.published_page_table.apply_batch(&batch) {
-                        Ok(()) => SvcResponse::ok(SvcPayload::None),
+                        Ok(()) => SvcResponse::ok_with_batch(SvcPayload::None, batch),
                         Err(e) => SvcResponse::err(e.to_result_code()),
                     },
                     Err(e) => SvcResponse::err(e.to_result_code()),
@@ -959,7 +1084,7 @@ impl KernelState {
             SvcRequest::UnmapMemory { dst, src, size } => {
                 match self.page_table.unmap_memory_alias(dst, src, size) {
                     Ok((_, batch)) => match self.published_page_table.apply_batch(&batch) {
-                        Ok(()) => SvcResponse::ok(SvcPayload::None),
+                        Ok(()) => SvcResponse::ok_with_batch(SvcPayload::None, batch),
                         Err(e) => SvcResponse::err(e.to_result_code()),
                     },
                     Err(e) => SvcResponse::err(e.to_result_code()),
@@ -1009,14 +1134,16 @@ impl KernelState {
                     target_size: size,
                     delta_bytes: ByteLen::new(delta),
                 },
+                mapping_batch: None,
             };
         }
         match self.page_table.shrink_heap(size) {
             Ok((HeapResizeOutcome { heap_base, .. }, batch)) => {
-                if let Some(b) = batch
-                    && let Err(e) = self.published_page_table.apply_batch(&b)
-                {
-                    return SvcResponse::err(e.to_result_code());
+                if let Some(b) = batch {
+                    if let Err(e) = self.published_page_table.apply_batch(&b) {
+                        return SvcResponse::err(e.to_result_code());
+                    }
+                    return SvcResponse::ok_with_batch(SvcPayload::U64(heap_base.get()), b);
                 }
                 SvcResponse::ok(SvcPayload::U64(heap_base.get()))
             }
@@ -1048,7 +1175,7 @@ impl KernelState {
             .map_shared_memory(addr, shm.paddr, size, permission)
         {
             Ok(batch) => match self.published_page_table.apply_batch(&batch) {
-                Ok(()) => SvcResponse::ok(SvcPayload::None),
+                Ok(()) => SvcResponse::ok_with_batch(SvcPayload::None, batch),
                 Err(e) => SvcResponse::err(e.to_result_code()),
             },
             Err(e) => SvcResponse::err(e.to_result_code()),
@@ -1072,7 +1199,7 @@ impl KernelState {
         }
         match self.page_table.unmap_shared_memory(addr, shm.paddr, size) {
             Ok(batch) => match self.published_page_table.apply_batch(&batch) {
-                Ok(()) => SvcResponse::ok(SvcPayload::None),
+                Ok(()) => SvcResponse::ok_with_batch(SvcPayload::None, batch),
                 Err(e) => SvcResponse::err(e.to_result_code()),
             },
             Err(e) => SvcResponse::err(e.to_result_code()),
@@ -1361,6 +1488,7 @@ impl KernelState {
                     result: ResultCode::SUCCESS,
                     payload: SvcPayload::None,
                     effect: SvcEffect::ProcessExited,
+                    mapping_batch: None,
                 }
             }
             SvcRequest::CloseHandle { handle } => self.handle_close_handle(handle),
@@ -1405,6 +1533,7 @@ impl KernelState {
                     result: ResultCode::SUCCESS,
                     payload: SvcPayload::None,
                     effect: SvcEffect::BreakTriggered(ev),
+                    mapping_batch: None,
                 }
             }
             SvcRequest::OutputDebugString { bytes } => {
@@ -1448,11 +1577,13 @@ impl KernelState {
         let mut reclaim_object = false;
         let mut decrement_port = None;
         let mut decrement_thread_quota = false;
+        let mut closed_session = None;
 
         match self.objects.get(obj_h) {
             Ok(KObject::ClientSession(sess)) => {
                 reclaim_object = true;
-                decrement_port = Some(sess.port_handle);
+                decrement_port = sess.port_handle;
+                closed_session = Some(obj_h);
             }
             Ok(
                 KObject::Event(_)
@@ -1484,6 +1615,15 @@ impl KernelState {
             let _ = self.objects.remove(obj_h);
         }
 
+        if let Some(session) = closed_session {
+            return SvcResponse {
+                result: ResultCode::SUCCESS,
+                payload: SvcPayload::None,
+                effect: SvcEffect::SessionClosed { session },
+                mapping_batch: None,
+            };
+        }
+
         SvcResponse::ok(SvcPayload::None)
     }
 
@@ -1502,8 +1642,8 @@ impl KernelState {
             _ => return SvcResponse::err(ResultCode::KERNEL_PORT_CLOSED),
         };
         let Ok(sess_h) = self.objects.insert(KObject::ClientSession(KClientSession {
-            port_handle: port_h,
-            port_name,
+            port_handle: Some(port_h),
+            port_name: port_name.clone(),
             closed: false,
         })) else {
             if let Ok(KObject::ClientPort(port)) = self.objects.get_mut(port_h) {
@@ -1512,7 +1652,15 @@ impl KernelState {
             return SvcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
         };
         match self.insert_guest_handle(sess_h) {
-            Ok(gh) => SvcResponse::ok(SvcPayload::Handle(gh)),
+            Ok(gh) => SvcResponse {
+                result: ResultCode::SUCCESS,
+                payload: SvcPayload::Handle(gh),
+                effect: SvcEffect::SessionConnected {
+                    session: sess_h,
+                    port_name,
+                },
+                mapping_batch: None,
+            },
             Err(e) => {
                 let _ = self.objects.remove(sess_h);
                 if let Ok(KObject::ClientPort(port)) = self.objects.get_mut(port_h) {
@@ -1535,6 +1683,7 @@ impl KernelState {
                     session: obj_h,
                     port_name: sess.port_name.clone(),
                 },
+                mapping_batch: None,
             },
             Ok(KObject::ClientSession(_)) => SvcResponse::err(ResultCode::KERNEL_SESSION_CLOSED),
             _ => SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE),
@@ -2511,7 +2660,7 @@ mod tests {
 
         struct SingleWordMem(u32);
         impl UserWordMemory for SingleWordMem {
-            fn load_u32(&self, _: GuestVAddr) -> Result<u32, ResultCode> {
+            fn load_u32(&mut self, _: GuestVAddr) -> Result<u32, ResultCode> {
                 Ok(self.0)
             }
             fn compare_exchange_u32(
@@ -3325,5 +3474,238 @@ mod tests {
             ResultCode::SUCCESS
         );
         assert_eq!(free_thread_count(&mut k, parent), 2);
+    }
+
+    #[test]
+    fn memory_svcs_perm_attr_alias_and_shrink_populate_mapping_batch() {
+        use crate::memory_types::MemoryAttribute;
+        use crate::page_table::{HOS_REGION_ALIGNMENT, ZeroedPhysicalReceipt};
+        use viberden_memory_model::KernelZeroKind;
+        use viberden_types::GuestPAddr;
+
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+
+        let grow_target = ByteLen::new(HOS_REGION_ALIGNMENT * 2);
+        let resv = k
+            .page_table_mut()
+            .begin_heap_growth(grow_target, |_| Some(GuestPAddr::new(0x1_0000_0000)))
+            .unwrap();
+        let receipt = ZeroedPhysicalReceipt {
+            paddr: resv.inner.paddr,
+            len: resv.inner.len,
+            kind: KernelZeroKind::HeapGrowthZero,
+        };
+        let (_, grow_batch) = k
+            .page_table_mut()
+            .commit_heap_growth(resv, receipt)
+            .unwrap();
+        k.published_page_table_mut()
+            .apply_batch(&grow_batch)
+            .unwrap();
+
+        let heap_base = k.page_table().heap_region().start;
+        let stack_base = k.page_table().stack_region().start;
+        let page_size = ByteLen::new(0x1000);
+
+        // 1. SetMemoryPermission (READ, then restore READ_WRITE)
+        for perm in [MemoryPermission::READ, MemoryPermission::READ_WRITE] {
+            let r = k.dispatch_svc(
+                main_t,
+                SvcRequest::SetMemoryPermission {
+                    addr: heap_base,
+                    size: page_size,
+                    permission: perm,
+                },
+                None,
+            );
+            assert_eq!(r.result, ResultCode::SUCCESS);
+            assert!(r.mapping_batch.is_some());
+        }
+
+        // 2. SetMemoryAttribute (UNCACHED, then restore NONE)
+        for val in [MemoryAttribute::UNCACHED, MemoryAttribute::NONE] {
+            let r = k.dispatch_svc(
+                main_t,
+                SvcRequest::SetMemoryAttribute {
+                    addr: heap_base,
+                    size: page_size,
+                    mask: MemoryAttribute::UNCACHED,
+                    value: val,
+                },
+                None,
+            );
+            assert_eq!(r.result, ResultCode::SUCCESS);
+            assert!(r.mapping_batch.is_some());
+        }
+
+        // 3. MapMemory & 4. UnmapMemory
+        let map_r = k.dispatch_svc(
+            main_t,
+            SvcRequest::MapMemory {
+                dst: stack_base,
+                src: heap_base,
+                size: page_size,
+            },
+            None,
+        );
+        assert_eq!(map_r.result, ResultCode::SUCCESS);
+        assert!(map_r.mapping_batch.is_some());
+
+        let unmap_r = k.dispatch_svc(
+            main_t,
+            SvcRequest::UnmapMemory {
+                dst: stack_base,
+                src: heap_base,
+                size: page_size,
+            },
+            None,
+        );
+        assert_eq!(unmap_r.result, ResultCode::SUCCESS);
+        assert!(unmap_r.mapping_batch.is_some());
+
+        // 5. SetHeapSize (shrink vs unchanged)
+        let shrink_r = k.dispatch_svc(
+            main_t,
+            SvcRequest::SetHeapSize {
+                size: ByteLen::new(HOS_REGION_ALIGNMENT),
+            },
+            None,
+        );
+        assert_eq!(shrink_r.result, ResultCode::SUCCESS);
+        assert!(shrink_r.mapping_batch.is_some());
+
+        let same_r = k.dispatch_svc(
+            main_t,
+            SvcRequest::SetHeapSize {
+                size: ByteLen::new(HOS_REGION_ALIGNMENT),
+            },
+            None,
+        );
+        assert_eq!(same_r.result, ResultCode::SUCCESS);
+        assert!(same_r.mapping_batch.is_none());
+    }
+
+    #[test]
+    fn shared_memory_svcs_populate_mapping_batch() {
+        use crate::kernel_objects::KSharedMemory;
+        use viberden_types::GuestPAddr;
+
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let page_size = ByteLen::new(0x1000);
+        let shm_obj = k
+            .create_shared_memory_object(KSharedMemory {
+                paddr: GuestPAddr::new(0x2_0000_0000),
+                size: page_size,
+                owner_permission: MemoryPermission::READ_WRITE,
+                user_permission: MemoryPermission::READ,
+            })
+            .unwrap();
+        let shm_gh = k.insert_ipc_handle(shm_obj).unwrap();
+        let shm_va = k.page_table().kernel_map_region().start;
+
+        // 6. MapSharedMemory & 7. UnmapSharedMemory
+        let map_shm_r = k.dispatch_svc(
+            main_t,
+            SvcRequest::MapSharedMemory {
+                handle: shm_gh.raw(),
+                addr: shm_va,
+                size: page_size,
+                permission: MemoryPermission::READ,
+            },
+            None,
+        );
+        assert_eq!(map_shm_r.result, ResultCode::SUCCESS);
+        assert!(map_shm_r.mapping_batch.is_some());
+
+        let unmap_shm_r = k.dispatch_svc(
+            main_t,
+            SvcRequest::UnmapSharedMemory {
+                handle: shm_gh.raw(),
+                addr: shm_va,
+                size: page_size,
+            },
+            None,
+        );
+        assert_eq!(unmap_shm_r.result, ResultCode::SUCCESS);
+        assert!(unmap_shm_r.mapping_batch.is_some());
+    }
+
+    #[test]
+    fn named_port_session_effects_and_ipc_rollback_semantics() {
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        assert_eq!(k.platform(), PlatformFacts::SWITCH1);
+        assert_eq!(k.process_id(), 42);
+        assert_eq!(k.system_tick(), 0);
+        assert_eq!(k.advance_ticks(123), 0);
+        assert_eq!(k.system_tick(), 123);
+        assert_eq!(k.next_wake_tick(), None);
+
+        k.register_named_port("sm:", 2).unwrap();
+        let conn = k.dispatch_svc(
+            main_t,
+            SvcRequest::ConnectToNamedPort {
+                name: String::from("sm:"),
+            },
+            None,
+        );
+        assert_eq!(conn.result, ResultCode::SUCCESS);
+        let SvcPayload::Handle(gh1) = conn.payload else {
+            panic!("expected session handle");
+        };
+        let SvcEffect::SessionConnected {
+            session: sess1,
+            port_name,
+        } = conn.effect
+        else {
+            panic!("expected SessionConnected effect");
+        };
+        assert_eq!(port_name, "sm:");
+
+        // Duplicate handle: closing first handle must NOT emit SessionClosed.
+        let dup_raw = k.duplicate_handle(gh1.raw()).unwrap();
+        let close_first =
+            k.dispatch_svc(main_t, SvcRequest::CloseHandle { handle: gh1.raw() }, None);
+        assert_eq!(close_first.result, ResultCode::SUCCESS);
+        assert_eq!(close_first.effect, SvcEffect::None);
+
+        // Closing final handle emits SessionClosed.
+        let close_last = k.dispatch_svc(main_t, SvcRequest::CloseHandle { handle: dup_raw }, None);
+        assert_eq!(close_last.result, ResultCode::SUCCESS);
+        assert_eq!(
+            close_last.effect,
+            SvcEffect::SessionClosed { session: sess1 }
+        );
+
+        // Test IPC helpers + close_ipc_handles_rollback with multiple sessions + event + dup.
+        let ev_obj = k.create_event_object(true).unwrap();
+        let ev_gh = k.insert_ipc_handle(ev_obj).unwrap();
+        let ipc_s1 = k.create_ipc_session("fsp-srv").unwrap();
+        let ipc_s1_gh = k.insert_ipc_handle(ipc_s1).unwrap();
+        let ipc_s2 = k.create_ipc_session("time:u").unwrap();
+        let ipc_s2_gh = k.insert_ipc_handle(ipc_s2).unwrap();
+        let ipc_s3 = k.create_ipc_session("hid").unwrap();
+        let ipc_s3_gh_a = k.insert_ipc_handle(ipc_s3).unwrap();
+        let _ipc_s3_gh_b = k.insert_ipc_handle(ipc_s3).unwrap();
+
+        k.mark_session_closed(ipc_s2).unwrap();
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::SendSyncRequest {
+                    session_handle: ipc_s2_gh.raw(),
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_SESSION_CLOSED
+        );
+
+        let dead = k.close_ipc_handles_rollback(&[ev_gh, ipc_s1_gh, ipc_s2_gh, ipc_s3_gh_a]);
+        assert_eq!(dead, vec![ipc_s1, ipc_s2]);
+        assert!(k.objects().get(ev_obj).is_err());
+        assert!(k.objects().get(ipc_s1).is_err());
+        assert!(k.objects().get(ipc_s2).is_err());
+        // ipc_s3 still has one live guest handle (_ipc_s3_gh_b).
+        assert!(k.objects().get(ipc_s3).is_ok());
     }
 }

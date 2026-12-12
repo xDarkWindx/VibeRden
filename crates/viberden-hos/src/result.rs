@@ -26,8 +26,16 @@ pub enum ErrorModule {
     Sm = 21,
     /// TIPC IPC module (`35`).
     Tipc = 35,
+    /// System settings (`set`/`set:sys`) module (`105`).
+    Settings = 105,
     /// Visual interface (`vi`) module (`114`).
     Vi = 114,
+    /// Time service (`time:*`) module (`116`).
+    Time = 116,
+    /// Applet manager (`am`/`appletOE`/`appletAE`) module (`128`).
+    Am = 128,
+    /// Application performance manager (`apm`) module (`148`).
+    Apm = 148,
     /// Human interface device (`hid`) module (`202`).
     Hid = 202,
 }
@@ -116,9 +124,102 @@ impl ResultCode {
     /// Kernel: out of address space (`module = 1, desc = 259`).
     pub const KERNEL_OUT_OF_ADDRESS_SPACE: Self = Self::new_kernel(259);
 
+    /// FS: path not found (`module = 2, desc = 1`).
+    pub const FS_PATH_NOT_FOUND: Self = Self::new_module(ErrorModule::Fs, 1);
+    /// FS: path already exists (`module = 2, desc = 2`).
+    pub const FS_PATH_ALREADY_EXISTS: Self = Self::new_module(ErrorModule::Fs, 2);
+    /// FS: target locked (`module = 2, desc = 7`, `2002-0007`).
+    pub const FS_TARGET_LOCKED: Self = Self::new_module(ErrorModule::Fs, 7);
+    /// FS: not implemented (`module = 2, desc = 3001`).
+    pub const FS_NOT_IMPLEMENTED: Self = Self::new_module(ErrorModule::Fs, 3001);
+    /// FS: out of range (`module = 2, desc = 3005`).
+    pub const FS_OUT_OF_RANGE: Self = Self::new_module(ErrorModule::Fs, 3005);
+    /// FS: invalid argument (`module = 2, desc = 6001`).
+    pub const FS_INVALID_ARGUMENT: Self = Self::new_module(ErrorModule::Fs, 6001);
+    /// FS: invalid path (`module = 2, desc = 6002`).
+    pub const FS_INVALID_PATH: Self = Self::new_module(ErrorModule::Fs, 6002);
+    /// FS: too long path (`module = 2, desc = 6003`).
+    pub const FS_TOO_LONG_PATH: Self = Self::new_module(ErrorModule::Fs, 6003);
+    /// FS: invalid character (`module = 2, desc = 6004`).
+    pub const FS_INVALID_CHARACTER: Self = Self::new_module(ErrorModule::Fs, 6004);
+    /// FS: invalid path format (`module = 2, desc = 6005`).
+    pub const FS_INVALID_PATH_FORMAT: Self = Self::new_module(ErrorModule::Fs, 6005);
+    /// FS: invalid offset (`module = 2, desc = 6061`).
+    pub const FS_INVALID_OFFSET: Self = Self::new_module(ErrorModule::Fs, 6061);
+    /// FS: invalid size (`module = 2, desc = 6062`).
+    pub const FS_INVALID_SIZE: Self = Self::new_module(ErrorModule::Fs, 6062);
+    /// FS: invalid open mode (`module = 2, desc = 6072`).
+    pub const FS_INVALID_OPEN_MODE: Self = Self::new_module(ErrorModule::Fs, 6072);
+    /// FS: file extension without `AllowAppend` (`module = 2, desc = 6201`).
+    pub const FS_FILE_EXTENSION_WITHOUT_ALLOW_APPEND: Self =
+        Self::new_module(ErrorModule::Fs, 6201);
+    /// FS: read not permitted (`module = 2, desc = 6202`).
+    pub const FS_READ_NOT_PERMITTED: Self = Self::new_module(ErrorModule::Fs, 6202);
+    /// FS: write not permitted (`module = 2, desc = 6203`).
+    pub const FS_WRITE_NOT_PERMITTED: Self = Self::new_module(ErrorModule::Fs, 6203);
+    /// FS: permission denied (`module = 2, desc = 6400`).
+    pub const FS_PERMISSION_DENIED: Self = Self::new_module(ErrorModule::Fs, 6400);
+
+    /// CMIF: invalid header size (`module = 10, desc = 201`).
+    pub const CMIF_INVALID_HEADER_SIZE: Self = Self::new_module(ErrorModule::Cmif, 201);
+    /// CMIF: invalid header (`module = 10, desc = 202`).
+    pub const CMIF_INVALID_HEADER: Self = Self::new_module(ErrorModule::Cmif, 202);
+    /// CMIF: invalid in raw size (`module = 10, desc = 232`).
+    pub const CMIF_INVALID_IN_RAW_SIZE: Self = Self::new_module(ErrorModule::Cmif, 232);
+    /// CMIF: invalid out raw size (`module = 10, desc = 233`).
+    pub const CMIF_INVALID_OUT_RAW_SIZE: Self = Self::new_module(ErrorModule::Cmif, 233);
+    /// CMIF: invalid in object count (`module = 10, desc = 234`).
+    pub const CMIF_INVALID_IN_OBJECT_COUNT: Self = Self::new_module(ErrorModule::Cmif, 234);
+    /// CMIF: invalid out object count (`module = 10, desc = 235`).
+    pub const CMIF_INVALID_OUT_OBJECT_COUNT: Self = Self::new_module(ErrorModule::Cmif, 235);
+    /// CMIF: invalid in object (`module = 10, desc = 236`).
+    pub const CMIF_INVALID_IN_OBJECT: Self = Self::new_module(ErrorModule::Cmif, 236);
+    /// CMIF: target not found (`module = 10, desc = 261`).
+    pub const CMIF_TARGET_NOT_FOUND: Self = Self::new_module(ErrorModule::Cmif, 261);
+
+    /// HIPC: not supported (`module = 11, desc = 1`).
+    pub const HIPC_NOT_SUPPORTED: Self = Self::new_module(ErrorModule::Hipc, 1);
+    /// HIPC: invalid message (`module = 11, desc = 102`).
+    pub const HIPC_INVALID_MESSAGE: Self = Self::new_module(ErrorModule::Hipc, 102);
+    /// HIPC: domain already converted (`module = 11, desc = 201`).
+    pub const HIPC_DOMAIN_ALREADY_CONVERTED: Self = Self::new_module(ErrorModule::Hipc, 201);
+    /// HIPC: session closed (`module = 11, desc = 301`).
+    pub const HIPC_SESSION_CLOSED: Self = Self::new_module(ErrorModule::Hipc, 301);
+
+    /// SM: invalid client (`module = 21, desc = 2`).
+    pub const SM_INVALID_CLIENT: Self = Self::new_module(ErrorModule::Sm, 2);
+    /// SM: already registered (`module = 21, desc = 4`).
+    pub const SM_ALREADY_REGISTERED: Self = Self::new_module(ErrorModule::Sm, 4);
+    /// SM: invalid service name (`module = 21, desc = 6`).
+    pub const SM_INVALID_SERVICE_NAME: Self = Self::new_module(ErrorModule::Sm, 6);
+    /// SM: not registered (`module = 21, desc = 7`).
+    pub const SM_NOT_REGISTERED: Self = Self::new_module(ErrorModule::Sm, 7);
+
+    /// Time: permission denied (`module = 116, desc = 1`).
+    pub const TIME_PERMISSION_DENIED: Self = Self::new_module(ErrorModule::Time, 1);
+    /// Time: clock source ID mismatch (`module = 116, desc = 102`).
+    pub const TIME_CLOCK_MISMATCH: Self = Self::new_module(ErrorModule::Time, 102);
+    /// Time: clock uninitialized (`module = 116, desc = 103`).
+    pub const TIME_CLOCK_UNINITIALIZED: Self = Self::new_module(ErrorModule::Time, 103);
+    /// Time: arithmetic overflow (`module = 116, desc = 201`).
+    pub const TIME_OVERFLOW: Self = Self::new_module(ErrorModule::Time, 201);
+    /// Time: invalid argument (`module = 116, desc = 901`).
+    pub const TIME_INVALID_ARGUMENT: Self = Self::new_module(ErrorModule::Time, 901);
+    /// Time: time zone out of range (`module = 116, desc = 902`).
+    pub const TIME_ZONE_OUT_OF_RANGE: Self = Self::new_module(ErrorModule::Time, 902);
+
+    /// AM: no data in channel (`module = 128, desc = 2`).
+    pub const AM_NO_DATA_IN_CHANNEL: Self = Self::new_module(ErrorModule::Am, 2);
+    /// AM: no messages (`module = 128, desc = 3`).
+    pub const AM_NO_MESSAGES: Self = Self::new_module(ErrorModule::Am, 3);
+
     const fn new_kernel(description: u16) -> Self {
+        Self::new_module(ErrorModule::Kernel, description)
+    }
+
+    const fn new_module(module: ErrorModule, description: u16) -> Self {
         // Disjoint bitfields [0..9) and [9..22).
-        Self((ErrorModule::Kernel as u32).wrapping_add((description as u32) << Self::DESC_SHIFT))
+        Self((module as u32).wrapping_add((description as u32) << Self::DESC_SHIFT))
     }
 
     /// Wraps a raw 32-bit Horizon OS result code without masking.
@@ -226,7 +327,11 @@ mod tests {
         assert_eq!(ErrorModule::Hipc.as_u16(), 11);
         assert_eq!(ErrorModule::Sm.as_u16(), 21);
         assert_eq!(ErrorModule::Tipc.as_u16(), 35);
+        assert_eq!(ErrorModule::Settings.as_u16(), 105);
         assert_eq!(ErrorModule::Vi.as_u16(), 114);
+        assert_eq!(ErrorModule::Time.as_u16(), 116);
+        assert_eq!(ErrorModule::Am.as_u16(), 128);
+        assert_eq!(ErrorModule::Apm.as_u16(), 148);
         assert_eq!(ErrorModule::Hid.as_u16(), 202);
 
         let expected: &[(ResultCode, u16)] = &[
@@ -266,6 +371,84 @@ mod tests {
             assert_eq!(code.module(), ErrorModule::Kernel.as_u16());
             assert_eq!(code.description(), desc);
             assert_eq!(code.raw(), 1_u32 | (u32::from(desc) << 9));
+            assert!(code.is_error());
+        }
+    }
+
+    #[test]
+    fn round2_service_and_ipc_result_codes_match_hos_abi() {
+        let expected: &[(ResultCode, ErrorModule, u16)] = &[
+            (ResultCode::FS_PATH_NOT_FOUND, ErrorModule::Fs, 1),
+            (ResultCode::FS_PATH_ALREADY_EXISTS, ErrorModule::Fs, 2),
+            (ResultCode::FS_TARGET_LOCKED, ErrorModule::Fs, 7),
+            (ResultCode::FS_NOT_IMPLEMENTED, ErrorModule::Fs, 3001),
+            (ResultCode::FS_OUT_OF_RANGE, ErrorModule::Fs, 3005),
+            (ResultCode::FS_INVALID_ARGUMENT, ErrorModule::Fs, 6001),
+            (ResultCode::FS_INVALID_PATH, ErrorModule::Fs, 6002),
+            (ResultCode::FS_TOO_LONG_PATH, ErrorModule::Fs, 6003),
+            (ResultCode::FS_INVALID_CHARACTER, ErrorModule::Fs, 6004),
+            (ResultCode::FS_INVALID_PATH_FORMAT, ErrorModule::Fs, 6005),
+            (ResultCode::FS_INVALID_OFFSET, ErrorModule::Fs, 6061),
+            (ResultCode::FS_INVALID_SIZE, ErrorModule::Fs, 6062),
+            (ResultCode::FS_INVALID_OPEN_MODE, ErrorModule::Fs, 6072),
+            (
+                ResultCode::FS_FILE_EXTENSION_WITHOUT_ALLOW_APPEND,
+                ErrorModule::Fs,
+                6201,
+            ),
+            (ResultCode::FS_READ_NOT_PERMITTED, ErrorModule::Fs, 6202),
+            (ResultCode::FS_WRITE_NOT_PERMITTED, ErrorModule::Fs, 6203),
+            (ResultCode::FS_PERMISSION_DENIED, ErrorModule::Fs, 6400),
+            (ResultCode::CMIF_INVALID_HEADER_SIZE, ErrorModule::Cmif, 201),
+            (ResultCode::CMIF_INVALID_HEADER, ErrorModule::Cmif, 202),
+            (ResultCode::CMIF_INVALID_IN_RAW_SIZE, ErrorModule::Cmif, 232),
+            (
+                ResultCode::CMIF_INVALID_OUT_RAW_SIZE,
+                ErrorModule::Cmif,
+                233,
+            ),
+            (
+                ResultCode::CMIF_INVALID_IN_OBJECT_COUNT,
+                ErrorModule::Cmif,
+                234,
+            ),
+            (
+                ResultCode::CMIF_INVALID_OUT_OBJECT_COUNT,
+                ErrorModule::Cmif,
+                235,
+            ),
+            (ResultCode::CMIF_INVALID_IN_OBJECT, ErrorModule::Cmif, 236),
+            (ResultCode::CMIF_TARGET_NOT_FOUND, ErrorModule::Cmif, 261),
+            (ResultCode::HIPC_NOT_SUPPORTED, ErrorModule::Hipc, 1),
+            (ResultCode::HIPC_INVALID_MESSAGE, ErrorModule::Hipc, 102),
+            (
+                ResultCode::HIPC_DOMAIN_ALREADY_CONVERTED,
+                ErrorModule::Hipc,
+                201,
+            ),
+            (ResultCode::HIPC_SESSION_CLOSED, ErrorModule::Hipc, 301),
+            (ResultCode::SM_INVALID_CLIENT, ErrorModule::Sm, 2),
+            (ResultCode::SM_ALREADY_REGISTERED, ErrorModule::Sm, 4),
+            (ResultCode::SM_INVALID_SERVICE_NAME, ErrorModule::Sm, 6),
+            (ResultCode::SM_NOT_REGISTERED, ErrorModule::Sm, 7),
+            (ResultCode::TIME_PERMISSION_DENIED, ErrorModule::Time, 1),
+            (ResultCode::TIME_CLOCK_MISMATCH, ErrorModule::Time, 102),
+            (ResultCode::TIME_CLOCK_UNINITIALIZED, ErrorModule::Time, 103),
+            (ResultCode::TIME_OVERFLOW, ErrorModule::Time, 201),
+            (ResultCode::TIME_INVALID_ARGUMENT, ErrorModule::Time, 901),
+            (ResultCode::TIME_ZONE_OUT_OF_RANGE, ErrorModule::Time, 902),
+            (ResultCode::AM_NO_DATA_IN_CHANNEL, ErrorModule::Am, 2),
+            (ResultCode::AM_NO_MESSAGES, ErrorModule::Am, 3),
+        ];
+
+        assert_eq!(ResultCode::FS_TARGET_LOCKED.raw(), 0x0000_0E02);
+        for &(code, module, desc) in expected {
+            assert_eq!(code.module(), module.as_u16());
+            assert_eq!(code.description(), desc);
+            assert_eq!(
+                code.raw(),
+                u32::from(module.as_u16()) | (u32::from(desc) << 9)
+            );
             assert!(code.is_error());
         }
     }

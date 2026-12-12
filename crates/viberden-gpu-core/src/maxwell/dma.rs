@@ -495,6 +495,10 @@ pub struct DmaQueryReport {
     pub payload: u32,
     /// Exact bytes written (`4` for `ReleaseOneWord`, `16` for `ReleaseFourWord`).
     pub byte_len: ByteLen,
+    /// Preserved `LAUNCH_DMA.flush_enable` bit (`bit 2`) for the `Back`.
+    ///
+    /// `exact` coherence already guarantees visibility; this field preserves the guest bit.
+    pub flush_enable: bool,
 }
 
 /// Transfer payload produced by a single `LAUNCH_DMA` (`0x00C0`) write.
@@ -618,8 +622,12 @@ impl MaxwellDmaState {
 
         let query = match launch.semaphore_type {
             DmaSemaphoreType::None => None,
-            DmaSemaphoreType::ReleaseOneWord => Some(self.decode_query(ByteLen::new(4))?),
-            DmaSemaphoreType::ReleaseFourWord => Some(self.decode_query(ByteLen::new(16))?),
+            DmaSemaphoreType::ReleaseOneWord => {
+                Some(self.decode_query(ByteLen::new(4), launch.flush_enable)?)
+            }
+            DmaSemaphoreType::ReleaseFourWord => {
+                Some(self.decode_query(ByteLen::new(16), launch.flush_enable)?)
+            }
         };
 
         Ok(DmaLaunchOutcome {
@@ -855,6 +863,7 @@ impl MaxwellDmaState {
     fn decode_query(
         &self,
         byte_len: ByteLen,
+        flush_enable: bool,
     ) -> Result<(DmaQueryReport, GpuVAddrRange), MaxwellFrontError> {
         let addr = combine_gpu_va_40(
             self.semaphore_addr_high,
@@ -867,6 +876,7 @@ impl MaxwellDmaState {
                 addr,
                 payload: self.semaphore_payload,
                 byte_len,
+                flush_enable,
             },
             range,
         ))
@@ -1827,5 +1837,43 @@ mod tests {
                         Some(DmaTransferOutcome::Clear(clear, _)) if clear.flush_enable
                     )
         ));
+    }
+
+    #[test]
+    fn dma_query_report_preserves_flush_enable() {
+        let mut dma = MaxwellDmaState::default();
+        for (reg, val) in [
+            (dma_reg::SEMAPHORE_ADDR_HIGH, 0),
+            (dma_reg::SEMAPHORE_ADDR_LOW, 0x0001_0000),
+            (dma_reg::SEMAPHORE_PAYLOAD, 42),
+        ] {
+            assert!(dma.call_method(reg, val).is_ok());
+        }
+
+        for (launch_word, expected_len, expected_flush) in [
+            (0x08_u32, 4_u64, false),
+            (0x0C_u32, 4_u64, true),
+            (0x10_u32, 16_u64, false),
+            (0x14_u32, 16_u64, true),
+        ] {
+            let outcome = dma.call_method(dma_reg::LAUNCH_DMA, launch_word);
+            assert!(matches!(
+                outcome,
+                Ok(out)
+                    if out.transfer.is_none()
+                        && out.interrupt.is_none()
+                        && out.flush_enable == expected_flush
+                        && matches!(
+                            out.query,
+                            Some((report, _))
+                                if report == super::DmaQueryReport {
+                                    addr: GpuVAddr::new(0x0001_0000),
+                                    payload: 42,
+                                    byte_len: ByteLen::new(expected_len),
+                                    flush_enable: expected_flush,
+                                }
+                        )
+            ));
+        }
     }
 }

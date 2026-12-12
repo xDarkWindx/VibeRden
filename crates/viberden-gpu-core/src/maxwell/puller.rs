@@ -2035,13 +2035,95 @@ mod tests {
             })
         );
         assert_eq!(ops.get(3).map(|o| &o.kind), Some(&MaxwellOpKind::DmaFlush));
-        assert!(matches!(
+        assert_eq!(
             ops.get(4).map(|o| &o.kind),
-            Some(MaxwellOpKind::DmaQueryReport(_))
-        ));
+            Some(&MaxwellOpKind::DmaQueryReport(DmaQueryReport {
+                addr: GpuVAddr::new(0x3000),
+                payload: 0xCAFE,
+                byte_len: ByteLen::new(4),
+                flush_enable: true,
+            }))
+        );
         assert_eq!(puller.counters().dma_interrupts, 2);
         assert_eq!(puller.counters().dma_flushes, 1);
         assert_eq!(puller.counters().dma_queries, 1);
+    }
+
+    #[test]
+    fn puller_dma_semaphore_only_preserves_flush_enable_without_duplicate_flush() {
+        let run_launch = |launch_word: u32| {
+            let ch = test_channel(9);
+            let mut puller = new_test_puller(PullerLimits::default());
+            let mut stream = Vec::new();
+            push_inc(&mut stream, 2, puller_method::SET_OBJECT, &[0xB0B5]);
+            push_inc(&mut stream, 2, 0x90, &[0, 0x0001_0000, 42]);
+            push_inc(&mut stream, 2, 0xC0, &[launch_word]);
+            let mut ops = Vec::new();
+            assert_eq!(
+                puller.push_words(ch, WorkSeq::new(1), &stream, &mut ops),
+                Ok(())
+            );
+            assert_eq!(puller.finish_submit(), Ok(()));
+            (ops, puller.counters())
+        };
+
+        // 4-byte semaphore release: flush_enable = false (0x08) vs true (0x0C).
+        let (ops_4b_no_flush, cnt_4b_no_flush) = run_launch(0x08);
+        let (ops_4b_flush, cnt_4b_flush) = run_launch(0x0C);
+        assert_ne!(ops_4b_no_flush, ops_4b_flush);
+        assert_eq!(ops_4b_no_flush.len(), 2);
+        assert_eq!(ops_4b_flush.len(), 2);
+        assert_eq!(cnt_4b_no_flush.dma_flushes, 0);
+        assert_eq!(cnt_4b_flush.dma_flushes, 0);
+        assert_eq!(cnt_4b_no_flush.dma_queries, 1);
+        assert_eq!(cnt_4b_flush.dma_queries, 1);
+        assert_eq!(
+            ops_4b_no_flush.get(1).map(|o| &o.kind),
+            Some(&MaxwellOpKind::DmaQueryReport(DmaQueryReport {
+                addr: GpuVAddr::new(0x0001_0000),
+                payload: 42,
+                byte_len: ByteLen::new(4),
+                flush_enable: false,
+            }))
+        );
+        assert_eq!(
+            ops_4b_flush.get(1).map(|o| &o.kind),
+            Some(&MaxwellOpKind::DmaQueryReport(DmaQueryReport {
+                addr: GpuVAddr::new(0x0001_0000),
+                payload: 42,
+                byte_len: ByteLen::new(4),
+                flush_enable: true,
+            }))
+        );
+
+        // 16-byte semaphore release: flush_enable = false (0x10) vs true (0x14).
+        let (ops_16b_no_flush, cnt_16b_no_flush) = run_launch(0x10);
+        let (ops_16b_flush, cnt_16b_flush) = run_launch(0x14);
+        assert_ne!(ops_16b_no_flush, ops_16b_flush);
+        assert_eq!(ops_16b_no_flush.len(), 2);
+        assert_eq!(ops_16b_flush.len(), 2);
+        assert_eq!(cnt_16b_no_flush.dma_flushes, 0);
+        assert_eq!(cnt_16b_flush.dma_flushes, 0);
+        assert_eq!(cnt_16b_no_flush.dma_queries, 1);
+        assert_eq!(cnt_16b_flush.dma_queries, 1);
+        assert_eq!(
+            ops_16b_no_flush.get(1).map(|o| &o.kind),
+            Some(&MaxwellOpKind::DmaQueryReport(DmaQueryReport {
+                addr: GpuVAddr::new(0x0001_0000),
+                payload: 42,
+                byte_len: ByteLen::new(16),
+                flush_enable: false,
+            }))
+        );
+        assert_eq!(
+            ops_16b_flush.get(1).map(|o| &o.kind),
+            Some(&MaxwellOpKind::DmaQueryReport(DmaQueryReport {
+                addr: GpuVAddr::new(0x0001_0000),
+                payload: 42,
+                byte_len: ByteLen::new(16),
+                flush_enable: true,
+            }))
+        );
     }
 
     #[test]

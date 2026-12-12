@@ -1122,6 +1122,9 @@ impl KernelState {
             SvcRequest::ExitThread => match self.scheduler.exit_thread(&mut self.objects, caller) {
                 Ok(()) => {
                     self.active_thread_count = self.active_thread_count.saturating_sub(1);
+                    if !self.object_ref_counts.contains_key(&caller) {
+                        let _ = self.objects.remove(caller);
+                    }
                     SvcResponse::ok(SvcPayload::None)
                 }
                 Err(rc) => SvcResponse::err(rc),
@@ -1442,28 +1445,42 @@ impl KernelState {
         }
 
         let _ = self.object_ref_counts.remove(&obj_h);
-        let reclaim = match self.objects.get(obj_h) {
-            Ok(KObject::ClientSession(sess)) => Some(Some(sess.port_handle)),
+        let mut reclaim_object = false;
+        let mut decrement_port = None;
+        let mut decrement_thread_quota = false;
+
+        match self.objects.get(obj_h) {
+            Ok(KObject::ClientSession(sess)) => {
+                reclaim_object = true;
+                decrement_port = Some(sess.port_handle);
+            }
             Ok(
                 KObject::Event(_)
                 | KObject::TransferMemory(_)
                 | KObject::SharedMemory(_)
                 | KObject::ClientPort(_),
-            ) => Some(None),
-            Ok(KObject::Thread(t))
-                if matches!(t.state, ThreadState::Created | ThreadState::Terminated) =>
-            {
-                Some(None)
+            ) => {
+                reclaim_object = true;
             }
-            Ok(KObject::Thread(_)) | Err(_) => None,
-        };
+            Ok(KObject::Thread(t)) if t.state == ThreadState::Created => {
+                reclaim_object = true;
+                decrement_thread_quota = true;
+            }
+            Ok(KObject::Thread(t)) if t.state == ThreadState::Terminated => {
+                reclaim_object = true;
+            }
+            Ok(KObject::Thread(_)) | Err(_) => {}
+        }
 
-        if let Some(port_opt) = reclaim {
-            if let Some(port_h) = port_opt
-                && let Ok(KObject::ClientPort(port)) = self.objects.get_mut(port_h)
-            {
-                port.active_sessions = port.active_sessions.saturating_sub(1);
-            }
+        if let Some(port_h) = decrement_port
+            && let Ok(KObject::ClientPort(port)) = self.objects.get_mut(port_h)
+        {
+            port.active_sessions = port.active_sessions.saturating_sub(1);
+        }
+        if decrement_thread_quota {
+            self.active_thread_count = self.active_thread_count.saturating_sub(1);
+        }
+        if reclaim_object {
             let _ = self.objects.remove(obj_h);
         }
 
@@ -1620,7 +1637,7 @@ mod tests {
         BreakEvent, InfoType, KernelConfig, KernelState, SvcEffect, SvcId, SvcPayload, SvcRequest,
     };
     use crate::handle_table::{PSEUDO_HANDLE_CURRENT_PROCESS, PSEUDO_HANDLE_CURRENT_THREAD};
-    use crate::kernel_objects::DEFAULT_MAX_KERNEL_OBJECTS;
+    use crate::kernel_objects::{DEFAULT_MAX_KERNEL_OBJECTS, ThreadState};
     use crate::memory_types::{AddressSpaceKind, MemoryPermission, MemoryState, RegionBounds};
     use crate::page_table::{DEFAULT_MAX_VM_REGIONS, HOS_ASLR_START_39, PageTableConfig};
     use crate::result::ResultCode;
@@ -3087,5 +3104,226 @@ mod tests {
             None,
         );
         assert_eq!(over_resp.result, ResultCode::KERNEL_OUT_OF_RANGE);
+    }
+
+    fn make_tight_thread_kernel() -> (KernelState, viberden_types::KernelObjectHandle) {
+        let cfg = KernelConfig {
+            page_table: PageTableConfig {
+                address_space_kind: AddressSpaceKind::Bit64,
+                platform: PlatformFacts::SWITCH1,
+                dram_layout: DramLayout::Gb4,
+                code_range: RegionBounds::new(
+                    GuestVAddr::new(HOS_ASLR_START_39),
+                    ByteLen::new(0x40_0000),
+                ),
+                max_regions: DEFAULT_MAX_VM_REGIONS,
+            },
+            handle_table_size: 256,
+            max_kernel_objects: 4,
+            max_threads: 2,
+            program_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+            process_id: 42,
+        };
+        let mut kernel = KernelState::new(cfg, MappingEpochClock::new()).unwrap();
+        let caller = kernel
+            .scheduler
+            .create_thread(
+                &mut kernel.objects,
+                ThreadCreateParams {
+                    entry: GuestVAddr::new(HOS_ASLR_START_39),
+                    arg: 0,
+                    stack_top: GuestVAddr::new(0x1_0000_0000),
+                    tls_addr: GuestVAddr::new(0x1_0001_0000),
+                    priority: 44,
+                    ideal_core: 0,
+                    affinity_mask: 0,
+                },
+            )
+            .unwrap();
+        kernel
+            .scheduler
+            .start_thread(&mut kernel.objects, caller)
+            .unwrap();
+        (kernel, caller)
+    }
+
+    fn child_thread_params() -> ThreadCreateParams {
+        ThreadCreateParams {
+            entry: GuestVAddr::new(HOS_ASLR_START_39),
+            arg: 0,
+            stack_top: GuestVAddr::new(0x1_0000_0000),
+            tls_addr: GuestVAddr::new(0x1_0002_0000),
+            priority: 40,
+            ideal_core: 1,
+            affinity_mask: 0b1111,
+        }
+    }
+
+    fn free_thread_count(k: &mut KernelState, caller: viberden_types::KernelObjectHandle) -> u64 {
+        match get_info(
+            k,
+            caller,
+            InfoType::FreeThreadCount as u32,
+            PSEUDO_HANDLE_CURRENT_PROCESS,
+            0,
+        )
+        .payload
+        {
+            SvcPayload::U64(v) => v,
+            other => panic!("expected U64 FreeThreadCount, got {other:?}"),
+        }
+    }
+
+    fn create_child_handle(
+        k: &mut KernelState,
+        caller: viberden_types::KernelObjectHandle,
+        params: ThreadCreateParams,
+    ) -> u32 {
+        let resp = k.dispatch_svc(caller, SvcRequest::CreateThread(params), None);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        match resp.payload {
+            SvcPayload::Handle(gh) => gh.raw(),
+            other => panic!("expected handle, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn thread_create_then_close_without_start_reclaims_quota_and_slots() {
+        let (mut k, caller) = make_tight_thread_kernel();
+        let params = child_thread_params();
+
+        for _ in 0..6 {
+            let h = create_child_handle(&mut k, caller, params);
+            let obj_h = k.handle_table().resolve_without_pseudo(h).unwrap();
+            assert_eq!(free_thread_count(&mut k, caller), 1);
+
+            assert_eq!(
+                k.dispatch_svc(caller, SvcRequest::CloseHandle { handle: h }, None)
+                    .result,
+                ResultCode::SUCCESS
+            );
+            assert!(k.objects().get(obj_h).is_err());
+            assert_eq!(free_thread_count(&mut k, caller), 2);
+        }
+    }
+
+    #[test]
+    fn thread_start_close_then_exit_reclaims_quota_and_slots() {
+        let (mut k, caller) = make_tight_thread_kernel();
+        let params = child_thread_params();
+
+        for _ in 0..6 {
+            let h = create_child_handle(&mut k, caller, params);
+            let child_obj = k.handle_table().resolve_without_pseudo(h).unwrap();
+
+            assert_eq!(
+                k.dispatch_svc(caller, SvcRequest::StartThread { handle: h }, None)
+                    .result,
+                ResultCode::SUCCESS
+            );
+            assert_eq!(
+                k.dispatch_svc(caller, SvcRequest::CloseHandle { handle: h }, None)
+                    .result,
+                ResultCode::SUCCESS
+            );
+            // Running thread remains allocated until it exits.
+            assert!(k.objects().get(child_obj).is_ok());
+
+            assert_eq!(
+                k.dispatch_svc(child_obj, SvcRequest::ExitThread, None)
+                    .result,
+                ResultCode::SUCCESS
+            );
+            assert!(k.objects().get(child_obj).is_err());
+            assert_eq!(k.objects().len(), 1);
+            assert_eq!(free_thread_count(&mut k, caller), 2);
+        }
+    }
+
+    #[test]
+    fn thread_duplicate_handles_wait_sync_exit_and_double_exit_semantics() {
+        let (mut k, parent) = make_tight_thread_kernel();
+        let params = child_thread_params();
+
+        let h1 = create_child_handle(&mut k, parent, params);
+        let child_obj = k.handle_table().resolve_without_pseudo(h1).unwrap();
+        let h2 = k.duplicate_handle(h1).unwrap();
+
+        assert_eq!(
+            k.dispatch_svc(parent, SvcRequest::StartThread { handle: h1 }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(parent, SvcRequest::CloseHandle { handle: h1 }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+
+        // Parent waits on the remaining duplicate handle h2.
+        let wait_resp = k.dispatch_svc(
+            parent,
+            SvcRequest::WaitSynchronization {
+                handles: vec![h2],
+                timeout_ns: -1,
+            },
+            None,
+        );
+        assert_eq!(wait_resp.result, ResultCode::SUCCESS);
+        assert_eq!(wait_resp.payload, SvcPayload::None);
+        assert_eq!(
+            k.objects().get(parent).unwrap().as_thread().unwrap().state,
+            ThreadState::WaitingSync
+        );
+
+        // Child exits: wakes parent with SUCCESS, compensates quota once, keeps slot for h2.
+        assert_eq!(
+            k.dispatch_svc(child_obj, SvcRequest::ExitThread, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        let parent_t = k.objects().get(parent).unwrap().as_thread().unwrap();
+        assert_ne!(parent_t.state, ThreadState::WaitingSync);
+        assert_eq!(parent_t.wait_result, ResultCode::SUCCESS);
+        assert_eq!(parent_t.wait_index, Some(0));
+        assert!(k.objects().get(child_obj).is_ok());
+        assert_eq!(free_thread_count(&mut k, parent), 2);
+
+        // Allocate a bystander thread so active_thread_count == 1 (FreeThreadCount == 1),
+        // ensuring double-decrement bugs cannot be masked by saturating_sub at 0.
+        let bystander_h = create_child_handle(&mut k, parent, params);
+        assert_eq!(free_thread_count(&mut k, parent), 1);
+
+        // Second ExitThread on already-terminated child fails closed without touching quota.
+        assert_eq!(
+            k.dispatch_svc(child_obj, SvcRequest::ExitThread, None)
+                .result,
+            ResultCode::KERNEL_INVALID_STATE
+        );
+        assert_eq!(free_thread_count(&mut k, parent), 1);
+
+        // Closing the final handle h2 on the terminated child reclaims the slot without
+        // decrementing active_thread_count again.
+        assert_eq!(
+            k.dispatch_svc(parent, SvcRequest::CloseHandle { handle: h2 }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert!(k.objects().get(child_obj).is_err());
+        assert_eq!(free_thread_count(&mut k, parent), 1);
+
+        // Cleanup bystander.
+        assert_eq!(
+            k.dispatch_svc(
+                parent,
+                SvcRequest::CloseHandle {
+                    handle: bystander_h
+                },
+                None
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(free_thread_count(&mut k, parent), 2);
     }
 }

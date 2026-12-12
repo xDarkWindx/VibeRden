@@ -160,6 +160,9 @@ impl KernelScheduler {
         handle: KernelObjectHandle,
     ) -> Result<(), ResultCode> {
         let thread = get_thread_mut(objects, handle)?;
+        if thread.state == ThreadState::Terminated {
+            return Err(ResultCode::KERNEL_INVALID_STATE);
+        }
         thread.state = ThreadState::Terminated;
         thread.signaled = true;
         thread.current_core = None;

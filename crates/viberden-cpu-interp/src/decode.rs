@@ -3,6 +3,7 @@
 
 use crate::exec_dp_imm::DpImmInst;
 use crate::exec_dp_reg::DpRegInst;
+use crate::exec_ldst::LdStInst;
 
 /// EL0 system registers readable via `MRS` in `1.1.1a`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +75,7 @@ pub(crate) enum DecodedInst {
     BranchSys(BranchSysInst),
     DpImm(DpImmInst),
     DpReg(DpRegInst),
+    LdSt(LdStInst),
 }
 
 /// Classification produced by [`decode_a64`].
@@ -108,13 +110,15 @@ pub(crate) fn decode_a64(opcode: u32) -> DecodeOutcome {
     match (opcode >> 25) & 0xF {
         // 0b0000 Reserved (UDF/SME), 0b0001/0b0011 Unallocated, 0b0010 SVE (absent on A78C).
         0x0..=0x3 => DecodeOutcome::Undefined,
+        // Loads & Stores.
+        0x4 | 0x6 | 0xC | 0xE => crate::exec_ldst::decode_ldst(opcode),
         // Data Processing — Register.
         0x5 | 0xD => crate::exec_dp_reg::decode_dp_reg(opcode),
         // Data Processing — Immediate.
         0x8 | 0x9 => crate::exec_dp_imm::decode_dp_imm(opcode),
         // Branches, Exception Generating & System.
         0xA | 0xB => decode_branch_sys(opcode),
-        // Loads/Stores (0x4/0x6/0xC/0xE), Scalar FP & SIMD (0x7/0xF).
+        // Scalar FP & SIMD (0x7/0xF).
         _ => DecodeOutcome::Unsupported,
     }
 }
@@ -387,8 +391,13 @@ mod tests {
             DecodeOutcome::Decoded(DecodedInst::DpReg(_))
         )); // ADD X0, X1, X2
 
-        // Loads/Stores, Scalar FP & SIMD -> Unsupported
-        assert_eq!(decode_a64(0xF940_0020), DecodeOutcome::Unsupported); // LDR X0, [X1]
+        // Loads/Stores -> Decoded (integer) / Unsupported (SIMD&FP, Exclusive)
+        assert!(matches!(
+            decode_a64(0xF940_0020),
+            DecodeOutcome::Decoded(DecodedInst::LdSt(_))
+        )); // LDR X0, [X1]
+        assert_eq!(decode_a64(0xFD40_0020), DecodeOutcome::Unsupported); // LDR D0, [X1]
+        assert_eq!(decode_a64(0xC85F_7C20), DecodeOutcome::Unsupported); // LDXR X0, [X1]
         assert_eq!(decode_a64(0x1E62_2820), DecodeOutcome::Unsupported); // FADD D0, D1, D2
     }
 

@@ -8,7 +8,7 @@ use viberden_types::cpu::{
 };
 
 use crate::decode::{self, DecodeOutcome, DecodedInst};
-use crate::{exec_branch_sys, exec_dp_imm, exec_dp_reg};
+use crate::{exec_branch_sys, exec_dp_imm, exec_dp_reg, exec_ldst};
 
 /// Internal outcome of executing a single decoded A64 instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +150,8 @@ impl InterpA64 {
             DecodedInst::BranchSys(bs) => exec_branch_sys::execute(self, env, pc, bs),
             DecodedInst::DpImm(dp) => exec_dp_imm::execute(self, pc, dp),
             DecodedInst::DpReg(dp) => exec_dp_reg::execute(self, pc, dp),
+            DecodedInst::LdSt(ls) => exec_ldst::execute(self, env, pc, ls)
+                .map_err(|fault| HaltReason::MemoryFault { pc, fault })?,
         })
     }
 }
@@ -617,7 +619,7 @@ mod tests {
 
         // Undefined & Unsupported -> 0 ticks, PC preserved, exclusive preserved.
         let mut env2 = TestEnv::new(10);
-        env2.load_program(BASE_PC, &[0x0000_0000, 0xF940_0020]);
+        env2.load_program(BASE_PC, &[0x0000_0000, 0x1E62_2820]);
         let mut core_u = core_at(BASE_PC);
         assert_eq!(
             core_u.step(&mut env2),
@@ -635,7 +637,7 @@ mod tests {
             core_u.run(&mut env2),
             HaltReason::UnsupportedInstruction {
                 pc: next_pc,
-                opcode: 0xF940_0020,
+                opcode: 0x1E62_2820,
             }
         );
         assert_eq!(env2.ticks_added, 0);

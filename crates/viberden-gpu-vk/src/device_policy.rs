@@ -371,26 +371,15 @@ pub struct DevicePolicy {
 /// Built-in declarative Vulkan driver quirk table (`docs/architecture.md` §8.2.1, §12).
 ///
 /// Speculative proprietary GPU driver quirks remain absent until measured on real hardware traces.
-pub const DRIVER_QUIRKS: &[DriverQuirkSpec] = &[
-    DriverQuirkSpec {
-        name: "llvmpipe_software_oracle",
-        matcher: QuirkMatch::ByDriverId {
-            driver_id: DriverId::MesaLlvmpipe,
-            max_version_exclusive: None,
-        },
-        effect: QuirkEffect::MarkSoftwareRenderer,
-        evidence: "architecture.md §8.2.1: Mesa llvmpipe is a CPU software oracle for headless replay",
+pub const DRIVER_QUIRKS: &[DriverQuirkSpec] = &[DriverQuirkSpec {
+    name: "llvmpipe_software_oracle",
+    matcher: QuirkMatch::ByDriverId {
+        driver_id: DriverId::MesaLlvmpipe,
+        max_version_exclusive: None,
     },
-    DriverQuirkSpec {
-        name: "nvidia_pre_535_disable_gpl",
-        matcher: QuirkMatch::ByDriverId {
-            driver_id: DriverId::NvidiaProprietary,
-            max_version_exclusive: Some(DriverVersion::new(535, 0, 0, 0)),
-        },
-        effect: QuirkEffect::DisableGraphicsPipelineLibrary,
-        evidence: "architecture.md §8.2.1: disable VK_EXT_graphics_pipeline_library before NVIDIA 535.0",
-    },
-];
+    effect: QuirkEffect::MarkSoftwareRenderer,
+    evidence: "architecture.md §8.2.1: Mesa llvmpipe is a CPU software oracle for headless replay",
+}];
 
 const REQUIRED_BASELINE_FEATURES: &[(F, &str)] = &[
     (F::DYNAMIC_RENDERING, "dynamic_rendering"),
@@ -924,73 +913,31 @@ mod tests {
     }
 
     #[test]
-    fn built_in_quirks_handle_nvidia_gpl_boundary_llvmpipe_and_cpu_devices() {
-        let nv_pre = sample_facts(
-            VENDOR_NVIDIA,
-            0x2684,
-            DeviceType::DiscreteGpu,
-            DriverId::NvidiaProprietary,
-            pack_nvidia(534, 99, 0, 0),
-        );
-        let pol_pre: DevicePolicy = evaluate_device_policy(&nv_pre, true, true).unwrap();
-        assert_eq!(pol_pre.driver_id, DriverId::NvidiaProprietary);
-        assert_eq!(pol_pre.driver_version, DriverVersion::new(534, 99, 0, 0));
-        assert!(!pol_pre.is_software_renderer);
-        assert!(!pol_pre.force_strict_vb_rebind);
-        assert!(
-            !pol_pre
-                .caps
-                .features
-                .contains(DeviceFeatureBits::GRAPHICS_PIPELINE_LIBRARY)
-        );
-        assert_eq!(pol_pre.quirk_logs.len(), DRIVER_QUIRKS.len());
-        assert!(!pol_pre.quirk_logs[0].applied);
-        assert!(pol_pre.quirk_logs[1].applied);
-        assert_eq!(
-            pol_pre.quirk_logs[1].format_log_line(),
-            format!(
-                "[VkQuirk] name=nvidia_pre_535_disable_gpl applied=true driver=nvidia_proprietary version=534.99.0.0 evidence=\"{}\"",
-                DRIVER_QUIRKS[1].evidence
-            )
-        );
+    fn built_in_quirks_mark_llvmpipe_without_speculative_vendor_quirks() {
+        assert_eq!(DRIVER_QUIRKS.len(), 1);
+        assert_eq!(DRIVER_QUIRKS[0].name, "llvmpipe_software_oracle");
 
-        // Exact boundary 535.0.0.0 must NOT disable GPL (max_version_exclusive).
-        let nv_exact_535 = sample_facts(
-            VENDOR_NVIDIA,
-            0x2684,
-            DeviceType::DiscreteGpu,
-            DriverId::NvidiaProprietary,
-            pack_nvidia(535, 0, 0, 0),
-        );
-        let pol_535 = evaluate_device_policy(&nv_exact_535, true, false).unwrap();
-        assert!(
-            pol_535
-                .caps
-                .features
-                .contains(DeviceFeatureBits::GRAPHICS_PIPELINE_LIBRARY)
-        );
-        assert!(!pol_535.quirk_logs[1].applied);
-        assert_eq!(
-            pol_535.caps.shader_cache_caps_bits(),
-            pol_pre.caps.shader_cache_caps_bits()
-        );
-
-        let nv_post = sample_facts(
-            VENDOR_NVIDIA,
-            0x2684,
-            DeviceType::DiscreteGpu,
-            DriverId::NvidiaProprietary,
-            pack_nvidia(610, 88, 0, 0),
-        );
-        let pol_post = evaluate_device_policy(&nv_post, true, true).unwrap();
-        assert!(
-            pol_post
-                .caps
-                .features
-                .contains(DeviceFeatureBits::GRAPHICS_PIPELINE_LIBRARY)
-        );
-        assert!(!pol_post.quirk_logs[0].applied);
-        assert!(!pol_post.quirk_logs[1].applied);
+        for (maj, min) in [(534, 99), (535, 0), (610, 88)] {
+            let nv = sample_facts(
+                VENDOR_NVIDIA,
+                0x2684,
+                DeviceType::DiscreteGpu,
+                DriverId::NvidiaProprietary,
+                pack_nvidia(maj, min, 0, 0),
+            );
+            let pol: DevicePolicy = evaluate_device_policy(&nv, true, true).unwrap();
+            assert_eq!(pol.driver_id, DriverId::NvidiaProprietary);
+            assert_eq!(pol.driver_version, DriverVersion::new(maj, min, 0, 0));
+            assert!(!pol.is_software_renderer);
+            assert!(!pol.force_strict_vb_rebind);
+            assert!(
+                pol.caps
+                    .features
+                    .contains(DeviceFeatureBits::GRAPHICS_PIPELINE_LIBRARY)
+            );
+            assert_eq!(pol.quirk_logs.len(), DRIVER_QUIRKS.len());
+            assert!(!pol.quirk_logs[0].applied);
+        }
 
         // llvmpipe marks software renderer via quirk even if device_type were reported as Other.
         let llvmpipe_other = sample_facts(
@@ -1003,7 +950,6 @@ mod tests {
         let pol_llvm = evaluate_device_policy(&llvmpipe_other, true, true).unwrap();
         assert!(pol_llvm.is_software_renderer);
         assert!(pol_llvm.quirk_logs[0].applied);
-        assert!(!pol_llvm.quirk_logs[1].applied);
         assert!(
             pol_llvm.quirk_logs[0]
                 .format_log_line()
@@ -1021,7 +967,6 @@ mod tests {
         let pol_cpu = evaluate_device_policy(&swiftshader, true, false).unwrap();
         assert!(pol_cpu.is_software_renderer);
         assert!(!pol_cpu.quirk_logs[0].applied);
-        assert!(!pol_cpu.quirk_logs[1].applied);
     }
 
     const TEST_QUIRKS: &[DriverQuirkSpec] = &[

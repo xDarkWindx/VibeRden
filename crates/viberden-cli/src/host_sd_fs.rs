@@ -1,0 +1,960 @@
+//! Host-directory-backed [`VirtualSdFs`] strictly confined to `--sd-dir`.
+//!
+//! Every guest path is already validated by Layer 1 [`NormalizedSdPath`] (rejecting `..`, NUL,
+//! backslashes, control characters, and Win32 reserved stems). Before every `std::fs` operation,
+//! `HostSdFs` reconstructs the host path segment-by-segment from [`NormalizedSdPath::segments`]
+//! and verifies canonical containment inside `canonical_root`, returning
+//! [`ResultCode::FS_PERMISSION_DENIED`] on any escape attempt (including symlinks pointing
+//! outside `--sd-dir`).
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use viberden_hos::result::ResultCode;
+use viberden_hos::services::sd_fs::{
+    DEFAULT_MAX_OPEN_FILES, NormalizedSdPath, SdDirEntry, SdEntryType, SdFileId, SdOpenDirMode,
+    SdOpenMode, VirtualSdFs,
+};
+
+/// Reported virtual SD capacity (`16 GiB`) when querying `total_space` without OS FFI.
+const DEFAULT_HOST_SD_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Reported virtual SD free space (`8 GiB`) when querying `free_space` without OS FFI.
+const DEFAULT_HOST_SD_FREE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+#[derive(Debug)]
+struct HostOpenFile {
+    path: NormalizedSdPath,
+    mode: SdOpenMode,
+    file: Mutex<File>,
+}
+
+/// Host filesystem implementation of [`VirtualSdFs`] strictly confined to a root directory.
+#[derive(Debug)]
+pub(crate) struct HostSdFs {
+    canonical_root: PathBuf,
+    open_files: BTreeMap<SdFileId, HostOpenFile>,
+    next_file_id: u64,
+    max_open_files: usize,
+    open_file_cap_rejections: u64,
+}
+
+impl HostSdFs {
+    /// Creates a new [`HostSdFs`] rooted at an existing directory `sd_dir` with
+    /// [`DEFAULT_MAX_OPEN_FILES`] open-file limit.
+    pub(crate) fn new(sd_dir: impl AsRef<Path>) -> io::Result<Self> {
+        Self::with_max_open_files(sd_dir, DEFAULT_MAX_OPEN_FILES)
+    }
+
+    /// Creates a new [`HostSdFs`] rooted at an existing directory `sd_dir` with an explicit
+    /// open-file limit.
+    pub(crate) fn with_max_open_files(
+        sd_dir: impl AsRef<Path>,
+        max_open_files: usize,
+    ) -> io::Result<Self> {
+        let canonical_root = fs::canonicalize(sd_dir.as_ref())?;
+        let meta = fs::metadata(&canonical_root)?;
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!("SD root `{}` is not a directory", canonical_root.display()),
+            ));
+        }
+        Ok(Self {
+            canonical_root,
+            open_files: BTreeMap::new(),
+            next_file_id: 1,
+            max_open_files,
+            open_file_cap_rejections: 0,
+        })
+    }
+
+    /// Returns the canonicalized host root directory.
+    #[must_use]
+    pub(crate) fn root(&self) -> &Path {
+        &self.canonical_root
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn open_file_count(&self) -> usize {
+        self.open_files.len()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn open_file_cap_rejections(&self) -> u64 {
+        self.open_file_cap_rejections
+    }
+
+    fn ensure_contained(&self, resolved: &Path) -> Result<(), ResultCode> {
+        if resolved.starts_with(&self.canonical_root) {
+            Ok(())
+        } else {
+            Err(ResultCode::FS_PERMISSION_DENIED)
+        }
+    }
+
+    fn check_symlink_containment(&self, candidate: &Path) -> Result<(), ResultCode> {
+        let resolved = fs::canonicalize(candidate).map_err(|_| ResultCode::FS_PERMISSION_DENIED)?;
+        self.ensure_contained(&resolved)
+    }
+
+    /// Resolves an existing target path segment-by-segment from `canonical_root`, verifying that
+    /// no prefix component or final target escapes `canonical_root`.
+    fn resolve_existing(&self, path: &NormalizedSdPath) -> Result<PathBuf, ResultCode> {
+        let mut cur = self.canonical_root.clone();
+        for seg in path.segments() {
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        self.check_symlink_containment(&cur)?;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return Err(ResultCode::FS_PATH_NOT_FOUND);
+                }
+                Err(err) => return Err(map_io_error(&err)),
+            }
+        }
+        let resolved = fs::canonicalize(&cur).map_err(|e| map_io_error(&e))?;
+        self.ensure_contained(&resolved)?;
+        Ok(resolved)
+    }
+
+    /// Resolves a non-existent creation/rename destination by verifying its parent exists and is
+    /// strictly contained inside `canonical_root`, and that the target does not already exist
+    /// (nor is an escaping/dangling symlink).
+    fn resolve_for_create(&self, path: &NormalizedSdPath) -> Result<PathBuf, ResultCode> {
+        let parent = path.parent().ok_or(ResultCode::FS_INVALID_PATH)?;
+        let file_name = path.file_name().ok_or(ResultCode::FS_INVALID_PATH)?;
+        let canonical_parent = self.resolve_existing(&parent)?;
+        let parent_meta = fs::metadata(&canonical_parent).map_err(|e| map_io_error(&e))?;
+        if !parent_meta.is_dir() {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        let target = canonical_parent.join(file_name);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    self.check_symlink_containment(&target)?;
+                }
+                Err(ResultCode::FS_PATH_ALREADY_EXISTS)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(target),
+            Err(err) => Err(map_io_error(&err)),
+        }
+    }
+
+    fn has_open_file_at(&self, path: &NormalizedSdPath) -> bool {
+        self.open_files.values().any(|entry| entry.path == *path)
+    }
+
+    fn has_open_descendant(&self, dir: &NormalizedSdPath) -> bool {
+        self.open_files
+            .values()
+            .any(|entry| entry.path.is_same_or_descendant_of(dir))
+    }
+}
+
+fn map_io_error(err: &io::Error) -> ResultCode {
+    match err.kind() {
+        io::ErrorKind::NotFound => ResultCode::FS_PATH_NOT_FOUND,
+        io::ErrorKind::AlreadyExists => ResultCode::FS_PATH_ALREADY_EXISTS,
+        io::ErrorKind::DirectoryNotEmpty => ResultCode::FS_TARGET_LOCKED,
+        _ => ResultCode::FS_PERMISSION_DENIED,
+    }
+}
+
+impl VirtualSdFs for HostSdFs {
+    fn create_file(&mut self, path: &NormalizedSdPath, size: u64) -> Result<(), ResultCode> {
+        if path.is_root() {
+            return Err(ResultCode::FS_PATH_ALREADY_EXISTS);
+        }
+        let target = self.resolve_for_create(path)?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map_err(|e| map_io_error(&e))?;
+        if size > 0
+            && let Err(err) = file.set_len(size)
+        {
+            drop(file);
+            let _ = fs::remove_file(&target);
+            return Err(map_io_error(&err));
+        }
+        Ok(())
+    }
+
+    fn delete_file(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
+        if path.is_root() {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        let target = self.resolve_existing(path)?;
+        let meta = fs::metadata(&target).map_err(|e| map_io_error(&e))?;
+        if !meta.is_file() {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        if self.has_open_file_at(path) {
+            return Err(ResultCode::FS_TARGET_LOCKED);
+        }
+        fs::remove_file(&target).map_err(|e| map_io_error(&e))
+    }
+
+    fn create_dir(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
+        if path.is_root() {
+            return Err(ResultCode::FS_PATH_ALREADY_EXISTS);
+        }
+        let target = self.resolve_for_create(path)?;
+        fs::create_dir(&target).map_err(|e| map_io_error(&e))
+    }
+
+    fn delete_dir(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
+        if path.is_root() {
+            return Err(ResultCode::FS_INVALID_PATH);
+        }
+        let target = self.resolve_existing(path)?;
+        let meta = fs::metadata(&target).map_err(|e| map_io_error(&e))?;
+        if !meta.is_dir() {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        if self.has_open_descendant(path) {
+            return Err(ResultCode::FS_TARGET_LOCKED);
+        }
+        let mut rd = fs::read_dir(&target).map_err(|e| map_io_error(&e))?;
+        if rd.next().is_some() {
+            return Err(ResultCode::FS_TARGET_LOCKED);
+        }
+        fs::remove_dir(&target).map_err(|e| map_io_error(&e))
+    }
+
+    fn delete_dir_recursively(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
+        if path.is_root() {
+            return Err(ResultCode::FS_INVALID_PATH);
+        }
+        let target = self.resolve_existing(path)?;
+        let meta = fs::metadata(&target).map_err(|e| map_io_error(&e))?;
+        if !meta.is_dir() {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        if self.has_open_descendant(path) {
+            return Err(ResultCode::FS_TARGET_LOCKED);
+        }
+        fs::remove_dir_all(&target).map_err(|e| map_io_error(&e))
+    }
+
+    fn rename_file(
+        &mut self,
+        old: &NormalizedSdPath,
+        new: &NormalizedSdPath,
+    ) -> Result<(), ResultCode> {
+        if new.is_root() {
+            return Err(ResultCode::FS_INVALID_PATH);
+        }
+        if old.is_root() {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        let src = self.resolve_existing(old)?;
+        let src_meta = fs::metadata(&src).map_err(|e| map_io_error(&e))?;
+        if !src_meta.is_file() {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        let dst = self.resolve_for_create(new)?;
+        if self.has_open_file_at(old) {
+            return Err(ResultCode::FS_TARGET_LOCKED);
+        }
+        fs::rename(&src, &dst).map_err(|e| map_io_error(&e))
+    }
+
+    fn rename_dir(
+        &mut self,
+        old: &NormalizedSdPath,
+        new: &NormalizedSdPath,
+    ) -> Result<(), ResultCode> {
+        if old.is_root() || new.is_root() || new.is_descendant_of(old) {
+            return Err(ResultCode::FS_INVALID_PATH);
+        }
+        let src = self.resolve_existing(old)?;
+        let src_meta = fs::metadata(&src).map_err(|e| map_io_error(&e))?;
+        if !src_meta.is_dir() {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        let dst = self.resolve_for_create(new)?;
+        if self.has_open_descendant(old) {
+            return Err(ResultCode::FS_TARGET_LOCKED);
+        }
+        fs::rename(&src, &dst).map_err(|e| map_io_error(&e))
+    }
+
+    fn entry_type(&self, path: &NormalizedSdPath) -> Result<SdEntryType, ResultCode> {
+        let target = self.resolve_existing(path)?;
+        let meta = fs::metadata(&target).map_err(|e| map_io_error(&e))?;
+        if meta.is_dir() {
+            Ok(SdEntryType::Directory)
+        } else if meta.is_file() {
+            Ok(SdEntryType::File)
+        } else {
+            Err(ResultCode::FS_PATH_NOT_FOUND)
+        }
+    }
+
+    fn open_file(
+        &mut self,
+        path: &NormalizedSdPath,
+        mode: SdOpenMode,
+    ) -> Result<SdFileId, ResultCode> {
+        if path.is_root() {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        let target = self.resolve_existing(path)?;
+        let meta = fs::metadata(&target).map_err(|e| map_io_error(&e))?;
+        if !meta.is_file() {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        if self.open_files.len() >= self.max_open_files {
+            self.open_file_cap_rejections = self.open_file_cap_rejections.saturating_add(1);
+            return Err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+        }
+        let conflict = self
+            .open_files
+            .values()
+            .any(|entry| entry.path == *path && (entry.mode.can_write() || mode.can_write()));
+        if conflict {
+            return Err(ResultCode::FS_TARGET_LOCKED);
+        }
+        let file = OpenOptions::new()
+            .read(mode.can_read())
+            .write(mode.can_write())
+            .open(&target)
+            .map_err(|e| map_io_error(&e))?;
+        let id = SdFileId::new(self.next_file_id);
+        self.next_file_id = self
+            .next_file_id
+            .checked_add(1)
+            .ok_or(ResultCode::KERNEL_OUT_OF_RESOURCE)?;
+        self.open_files.insert(
+            id,
+            HostOpenFile {
+                path: path.clone(),
+                mode,
+                file: Mutex::new(file),
+            },
+        );
+        Ok(id)
+    }
+
+    fn close_file(&mut self, id: SdFileId) {
+        let _ = self.open_files.remove(&id);
+    }
+
+    fn read_file(&self, id: SdFileId, offset: u64, dst: &mut [u8]) -> Result<usize, ResultCode> {
+        let entry = self
+            .open_files
+            .get(&id)
+            .ok_or(ResultCode::KERNEL_INVALID_HANDLE)?;
+        if !entry.mode.can_read() {
+            return Err(ResultCode::FS_READ_NOT_PERMITTED);
+        }
+        let mut file = entry
+            .file
+            .lock()
+            .map_err(|_| ResultCode::FS_PERMISSION_DENIED)?;
+        let file_len = file.metadata().map_err(|e| map_io_error(&e))?.len();
+        if offset > file_len {
+            return Err(ResultCode::FS_OUT_OF_RANGE);
+        }
+        if offset == file_len || dst.is_empty() {
+            return Ok(0);
+        }
+        let avail_u64 = file_len.saturating_sub(offset);
+        let max_read = usize::try_from(avail_u64)
+            .unwrap_or(usize::MAX)
+            .min(dst.len());
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| map_io_error(&e))?;
+        let mut total = 0usize;
+        while total < max_read {
+            let Some(buf) = dst.get_mut(total..max_read) else {
+                break;
+            };
+            match file.read(buf) {
+                Ok(0) => break,
+                Ok(n) => total = total.saturating_add(n),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(map_io_error(&err)),
+            }
+        }
+        Ok(total)
+    }
+
+    fn write_file(
+        &mut self,
+        id: SdFileId,
+        offset: u64,
+        src: &[u8],
+        flush: bool,
+    ) -> Result<(), ResultCode> {
+        let entry = self
+            .open_files
+            .get(&id)
+            .ok_or(ResultCode::KERNEL_INVALID_HANDLE)?;
+        if !entry.mode.can_write() {
+            return Err(ResultCode::FS_WRITE_NOT_PERMITTED);
+        }
+        let src_len = u64::try_from(src.len()).map_err(|_| ResultCode::FS_INVALID_SIZE)?;
+        let end_u64 = offset
+            .checked_add(src_len)
+            .ok_or(ResultCode::FS_INVALID_SIZE)?;
+        let mut file = entry
+            .file
+            .lock()
+            .map_err(|_| ResultCode::FS_PERMISSION_DENIED)?;
+        let cur_len = file.metadata().map_err(|e| map_io_error(&e))?.len();
+        if end_u64 > cur_len && !entry.mode.allow_append() {
+            return Err(ResultCode::FS_FILE_EXTENSION_WITHOUT_ALLOW_APPEND);
+        }
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| map_io_error(&e))?;
+        file.write_all(src).map_err(|e| map_io_error(&e))?;
+        if flush {
+            file.sync_data().map_err(|e| map_io_error(&e))?;
+        }
+        Ok(())
+    }
+
+    fn flush_file(&mut self, id: SdFileId) -> Result<(), ResultCode> {
+        let entry = self
+            .open_files
+            .get(&id)
+            .ok_or(ResultCode::KERNEL_INVALID_HANDLE)?;
+        let mut file = entry
+            .file
+            .lock()
+            .map_err(|_| ResultCode::FS_PERMISSION_DENIED)?;
+        if entry.mode.can_write() {
+            file.sync_data().map_err(|e| map_io_error(&e))
+        } else {
+            // Avoid `FlushFileBuffers` (`ERROR_ACCESS_DENIED`) on read-only Windows handles.
+            file.flush().map_err(|e| map_io_error(&e))
+        }
+    }
+
+    fn set_file_size(&mut self, id: SdFileId, size: u64) -> Result<(), ResultCode> {
+        let entry = self
+            .open_files
+            .get(&id)
+            .ok_or(ResultCode::KERNEL_INVALID_HANDLE)?;
+        if !entry.mode.can_write() {
+            return Err(ResultCode::FS_WRITE_NOT_PERMITTED);
+        }
+        let file = entry
+            .file
+            .lock()
+            .map_err(|_| ResultCode::FS_PERMISSION_DENIED)?;
+        file.set_len(size).map_err(|e| map_io_error(&e))
+    }
+
+    fn get_file_size(&self, id: SdFileId) -> Result<u64, ResultCode> {
+        let entry = self
+            .open_files
+            .get(&id)
+            .ok_or(ResultCode::KERNEL_INVALID_HANDLE)?;
+        let file = entry
+            .file
+            .lock()
+            .map_err(|_| ResultCode::FS_PERMISSION_DENIED)?;
+        Ok(file.metadata().map_err(|e| map_io_error(&e))?.len())
+    }
+
+    fn list_dir(
+        &self,
+        path: &NormalizedSdPath,
+        mode: SdOpenDirMode,
+    ) -> Result<Vec<SdDirEntry>, ResultCode> {
+        let target = self.resolve_existing(path)?;
+        let dir_meta = fs::metadata(&target).map_err(|e| map_io_error(&e))?;
+        if !dir_meta.is_dir() {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        let mut entries = Vec::new();
+        for item in fs::read_dir(&target).map_err(|e| map_io_error(&e))? {
+            let item = item.map_err(|e| map_io_error(&e))?;
+            let Ok(name) = item.file_name().into_string() else {
+                continue;
+            };
+            let item_path = item.path();
+            let Ok(sym_meta) = fs::symlink_metadata(&item_path) else {
+                continue;
+            };
+            if sym_meta.file_type().is_symlink()
+                && self.check_symlink_containment(&item_path).is_err()
+            {
+                // Hide escaping/dangling symlinks so guest enumeration cannot observe outside root.
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&item_path) else {
+                continue;
+            };
+            if meta.is_dir() && mode.include_dirs() {
+                entries.push(SdDirEntry {
+                    name,
+                    entry_type: SdEntryType::Directory,
+                    file_size: 0,
+                });
+            } else if meta.is_file() && mode.include_files() {
+                let file_size = if mode.not_require_file_size() {
+                    0
+                } else {
+                    meta.len()
+                };
+                entries.push(SdDirEntry {
+                    name,
+                    entry_type: SdEntryType::File,
+                    file_size,
+                });
+            }
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
+    }
+
+    fn free_space(&self, path: &NormalizedSdPath) -> Result<u64, ResultCode> {
+        let _ = self.resolve_existing(path)?;
+        Ok(DEFAULT_HOST_SD_FREE_BYTES)
+    }
+
+    fn total_space(&self, path: &NormalizedSdPath) -> Result<u64, ResultCode> {
+        let _ = self.resolve_existing(path)?;
+        Ok(DEFAULT_HOST_SD_TOTAL_BYTES)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use viberden_hos::result::ResultCode;
+    use viberden_hos::services::sd_fs::{
+        DEFAULT_MAX_OPEN_FILES, NormalizedSdPath, SdDirEntry, SdEntryType, SdOpenDirMode,
+        SdOpenMode, VirtualSdFs,
+    };
+
+    use super::HostSdFs;
+
+    static SD_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct SdTempDir(PathBuf);
+
+    impl SdTempDir {
+        fn new(label: &str) -> Self {
+            let seq = SD_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = env::temp_dir().join(format!(
+                "viberden-hostsdfs-{}-{seq}-{label}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for SdTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sd_path(raw: &str) -> NormalizedSdPath {
+        NormalizedSdPath::parse_str(raw).unwrap()
+    }
+
+    #[test]
+    fn constructor_requires_existing_directory_and_canonicalizes_root() {
+        let tmp = SdTempDir::new("ctor");
+        let missing = tmp.0.join("does-not-exist");
+        assert!(HostSdFs::new(&missing).is_err());
+
+        let file = tmp.0.join("regular.txt");
+        fs::write(&file, b"hi").unwrap();
+        assert!(HostSdFs::new(&file).is_err());
+
+        let host_fs = HostSdFs::new(&tmp.0).unwrap();
+        assert_eq!(host_fs.root(), fs::canonicalize(&tmp.0).unwrap());
+        assert_eq!(host_fs.open_file_count(), 0);
+        assert_eq!(host_fs.open_file_cap_rejections(), 0);
+    }
+
+    #[test]
+    fn round_trip_create_write_read_flush_and_set_size() {
+        let tmp = SdTempDir::new("roundtrip");
+        let mut host_fs = HostSdFs::new(&tmp.0).unwrap();
+        let root = NormalizedSdPath::root();
+        let dir = sd_path("/nxdiag");
+        let file = sd_path("/nxdiag/report.bin");
+
+        // Parent must exist before create_file.
+        assert_eq!(
+            host_fs.create_file(&file, 8),
+            Err(ResultCode::FS_PATH_NOT_FOUND)
+        );
+        host_fs.create_dir(&dir).unwrap();
+        assert_eq!(host_fs.entry_type(&dir), Ok(SdEntryType::Directory));
+        assert_eq!(
+            host_fs.create_dir(&dir),
+            Err(ResultCode::FS_PATH_ALREADY_EXISTS)
+        );
+        assert_eq!(
+            host_fs.create_dir(&root),
+            Err(ResultCode::FS_PATH_ALREADY_EXISTS)
+        );
+        assert_eq!(
+            host_fs.create_file(&root, 0),
+            Err(ResultCode::FS_PATH_ALREADY_EXISTS)
+        );
+
+        host_fs.create_file(&file, 4).unwrap();
+        assert_eq!(host_fs.entry_type(&file), Ok(SdEntryType::File));
+        assert_eq!(
+            host_fs.create_file(&file, 4),
+            Err(ResultCode::FS_PATH_ALREADY_EXISTS)
+        );
+
+        let rw_no_append = SdOpenMode::from_raw(SdOpenMode::READ | SdOpenMode::WRITE).unwrap();
+        let rw_append =
+            SdOpenMode::from_raw(SdOpenMode::READ | SdOpenMode::WRITE | SdOpenMode::ALLOW_APPEND)
+                .unwrap();
+        let ro = SdOpenMode::from_raw(SdOpenMode::READ).unwrap();
+        let wr = SdOpenMode::from_raw(SdOpenMode::WRITE).unwrap();
+
+        // Without AllowAppend, writing past current length fails; writing within length succeeds.
+        let id1 = host_fs.open_file(&file, rw_no_append).unwrap();
+        assert_eq!(host_fs.get_file_size(id1), Ok(4));
+        assert_eq!(
+            host_fs.write_file(id1, 0, &[1, 2, 3, 4, 5], false),
+            Err(ResultCode::FS_FILE_EXTENSION_WITHOUT_ALLOW_APPEND)
+        );
+        host_fs.write_file(id1, 0, &[10, 20, 30, 40], true).unwrap();
+        host_fs.flush_file(id1).unwrap();
+        host_fs.close_file(id1);
+
+        // With AllowAppend, extending write + read boundaries + set_file_size shrink/grow work.
+        let id2 = host_fs.open_file(&file, rw_append).unwrap();
+        host_fs.write_file(id2, 4, &[50, 60, 70], true).unwrap();
+        assert_eq!(host_fs.get_file_size(id2), Ok(7));
+
+        let mut buf = [0u8; 16];
+        assert_eq!(host_fs.read_file(id2, 0, &mut buf), Ok(7));
+        assert_eq!(&buf[..7], &[10, 20, 30, 40, 50, 60, 70]);
+        assert_eq!(host_fs.read_file(id2, 0, &mut []), Ok(0));
+        assert_eq!(host_fs.read_file(id2, 7, &mut buf), Ok(0));
+        assert_eq!(
+            host_fs.read_file(id2, 8, &mut buf),
+            Err(ResultCode::FS_OUT_OF_RANGE)
+        );
+
+        host_fs.set_file_size(id2, 3).unwrap();
+        assert_eq!(host_fs.get_file_size(id2), Ok(3));
+        host_fs.set_file_size(id2, 6).unwrap();
+        let mut resized = [0xFFu8; 6];
+        assert_eq!(host_fs.read_file(id2, 0, &mut resized), Ok(6));
+        assert_eq!(resized, [10, 20, 30, 0, 0, 0]);
+        host_fs.close_file(id2);
+        assert_eq!(
+            host_fs.flush_file(id2),
+            Err(ResultCode::KERNEL_INVALID_HANDLE)
+        );
+
+        // Read-only handle rejects write/set_file_size; write-only handle rejects read.
+        let ro_id = host_fs.open_file(&file, ro).unwrap();
+        assert_eq!(
+            host_fs.write_file(ro_id, 0, &[1], false),
+            Err(ResultCode::FS_WRITE_NOT_PERMITTED)
+        );
+        assert_eq!(
+            host_fs.set_file_size(ro_id, 1),
+            Err(ResultCode::FS_WRITE_NOT_PERMITTED)
+        );
+        host_fs.flush_file(ro_id).unwrap();
+        host_fs.close_file(ro_id);
+
+        let wr_id = host_fs.open_file(&file, wr).unwrap();
+        assert_eq!(
+            host_fs.read_file(wr_id, 0, &mut buf),
+            Err(ResultCode::FS_READ_NOT_PERMITTED)
+        );
+        host_fs.close_file(wr_id);
+    }
+
+    #[test]
+    fn rename_list_dir_space_and_delete() {
+        let tmp = SdTempDir::new("rename_list");
+        let mut host_fs = HostSdFs::new(&tmp.0).unwrap();
+        let root = NormalizedSdPath::root();
+        let dir = sd_path("/nxdiag");
+        let file = sd_path("/nxdiag/report.bin");
+        let moved = sd_path("/nxdiag/moved.bin");
+
+        host_fs.create_dir(&dir).unwrap();
+        host_fs.create_file(&file, 6).unwrap();
+        host_fs.rename_file(&file, &moved).unwrap();
+        assert_eq!(
+            host_fs.entry_type(&file),
+            Err(ResultCode::FS_PATH_NOT_FOUND)
+        );
+        assert_eq!(host_fs.entry_type(&moved), Ok(SdEntryType::File));
+
+        let sub = sd_path("/nxdiag/aa_sub");
+        host_fs.create_dir(&sub).unwrap();
+        let both = SdOpenDirMode::from_raw(SdOpenDirMode::DIRECTORY | SdOpenDirMode::FILE).unwrap();
+        assert_eq!(
+            host_fs.list_dir(&dir, both).unwrap(),
+            vec![
+                SdDirEntry {
+                    name: String::from("aa_sub"),
+                    entry_type: SdEntryType::Directory,
+                    file_size: 0,
+                },
+                SdDirEntry {
+                    name: String::from("moved.bin"),
+                    entry_type: SdEntryType::File,
+                    file_size: 6,
+                },
+            ]
+        );
+        let f_no_sz =
+            SdOpenDirMode::from_raw(SdOpenDirMode::FILE | SdOpenDirMode::NOT_REQUIRE_FILE_SIZE)
+                .unwrap();
+        assert_eq!(
+            host_fs.list_dir(&dir, f_no_sz).unwrap(),
+            vec![SdDirEntry {
+                name: String::from("moved.bin"),
+                entry_type: SdEntryType::File,
+                file_size: 0,
+            }]
+        );
+
+        let free = host_fs.free_space(&root).unwrap();
+        let total = host_fs.total_space(&root).unwrap();
+        assert!(free > 0 && free <= total);
+        assert_eq!(
+            host_fs.free_space(&sd_path("/missing")),
+            Err(ResultCode::FS_PATH_NOT_FOUND)
+        );
+
+        // Non-empty delete_dir fails, delete_file + delete_dir succeeds.
+        assert_eq!(host_fs.delete_dir(&dir), Err(ResultCode::FS_TARGET_LOCKED));
+        host_fs.delete_file(&moved).unwrap();
+        host_fs.delete_dir(&sub).unwrap();
+        host_fs.delete_dir(&dir).unwrap();
+        assert_eq!(host_fs.entry_type(&dir), Err(ResultCode::FS_PATH_NOT_FOUND));
+    }
+
+    #[test]
+    fn open_file_locking_root_cycle_rejections_and_open_cap() {
+        let tmp = SdTempDir::new("locks");
+        let mut host_fs = HostSdFs::with_max_open_files(&tmp.0, 4).unwrap();
+        let root = NormalizedSdPath::root();
+        let a = sd_path("/a");
+        let ab = sd_path("/a/b");
+        let af = sd_path("/a/b/f.txt");
+        let c = sd_path("/c");
+
+        host_fs.create_dir(&a).unwrap();
+        host_fs.create_dir(&ab).unwrap();
+        host_fs.create_file(&af, 12).unwrap();
+
+        // Root and cycle rejections.
+        assert_eq!(host_fs.delete_dir(&root), Err(ResultCode::FS_INVALID_PATH));
+        assert_eq!(
+            host_fs.delete_dir_recursively(&root),
+            Err(ResultCode::FS_INVALID_PATH)
+        );
+        assert_eq!(
+            host_fs.rename_dir(&root, &c),
+            Err(ResultCode::FS_INVALID_PATH)
+        );
+        assert_eq!(
+            host_fs.rename_dir(&a, &root),
+            Err(ResultCode::FS_INVALID_PATH)
+        );
+        assert_eq!(
+            host_fs.rename_dir(&a, &ab),
+            Err(ResultCode::FS_INVALID_PATH)
+        );
+        assert_eq!(
+            host_fs.rename_file(&af, &root),
+            Err(ResultCode::FS_INVALID_PATH)
+        );
+
+        // Writable open locks file and ancestor directories.
+        let ro = SdOpenMode::from_raw(SdOpenMode::READ).unwrap();
+        let wr = SdOpenMode::from_raw(SdOpenMode::WRITE).unwrap();
+        let fid = host_fs.open_file(&af, wr).unwrap();
+        assert_eq!(
+            host_fs.open_file(&af, ro),
+            Err(ResultCode::FS_TARGET_LOCKED)
+        );
+        assert_eq!(host_fs.delete_file(&af), Err(ResultCode::FS_TARGET_LOCKED));
+        assert_eq!(
+            host_fs.rename_file(&af, &c),
+            Err(ResultCode::FS_TARGET_LOCKED)
+        );
+        assert_eq!(host_fs.delete_dir(&ab), Err(ResultCode::FS_TARGET_LOCKED));
+        assert_eq!(
+            host_fs.delete_dir_recursively(&a),
+            Err(ResultCode::FS_TARGET_LOCKED)
+        );
+        assert_eq!(
+            host_fs.rename_dir(&a, &c),
+            Err(ResultCode::FS_TARGET_LOCKED)
+        );
+        host_fs.close_file(fid);
+
+        // Multiple read-only opens allowed up to cap; writable open conflicts with read-only.
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            ids.push(host_fs.open_file(&af, ro).unwrap());
+        }
+        assert_eq!(
+            host_fs.open_file(&af, ro),
+            Err(ResultCode::KERNEL_OUT_OF_RESOURCE)
+        );
+        assert_eq!(host_fs.open_file_cap_rejections(), 1);
+        host_fs.close_file(ids.pop().unwrap());
+        assert_eq!(
+            host_fs.open_file(&af, wr),
+            Err(ResultCode::FS_TARGET_LOCKED)
+        );
+        for id in ids {
+            host_fs.close_file(id);
+        }
+        assert_eq!(host_fs.open_file_count(), 0);
+
+        // Default cap constant is respected by default constructor.
+        let default_fs = HostSdFs::new(&tmp.0).unwrap();
+        assert_eq!(default_fs.max_open_files, DEFAULT_MAX_OPEN_FILES);
+
+        // Rename dir and recursive delete succeed once closed.
+        host_fs.rename_dir(&a, &c).unwrap();
+        assert_eq!(host_fs.entry_type(&a), Err(ResultCode::FS_PATH_NOT_FOUND));
+        assert_eq!(
+            host_fs.entry_type(&sd_path("/c/b/f.txt")),
+            Ok(SdEntryType::File)
+        );
+        host_fs.delete_dir_recursively(&c).unwrap();
+        assert_eq!(host_fs.entry_type(&c), Err(ResultCode::FS_PATH_NOT_FOUND));
+    }
+
+    #[test]
+    fn containment_rejects_escape_paths_and_escaping_symlinks() {
+        let outer = SdTempDir::new("escape_outer");
+        let sd_root = outer.0.join("sd");
+        let outside_dir = outer.0.join("outside");
+        fs::create_dir_all(&sd_root).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("secret.txt");
+        fs::write(&outside_file, b"top-secret").unwrap();
+
+        let mut host_fs = HostSdFs::new(&sd_root).unwrap();
+
+        // Direct containment guard must reject any path outside canonical_root.
+        let outside_canon = fs::canonicalize(&outside_file).unwrap();
+        assert_eq!(
+            host_fs.ensure_contained(&outside_canon),
+            Err(ResultCode::FS_PERMISSION_DENIED)
+        );
+        assert_eq!(host_fs.ensure_contained(host_fs.root()), Ok(()));
+
+        // NormalizedSdPath rejects traversal / backslash / NUL before reaching HostSdFs.
+        assert_eq!(
+            NormalizedSdPath::parse_str("/../outside/secret.txt"),
+            Err(ResultCode::FS_INVALID_PATH)
+        );
+        assert_eq!(
+            NormalizedSdPath::parse_str("/a\\b"),
+            Err(ResultCode::FS_INVALID_CHARACTER)
+        );
+        assert_eq!(
+            NormalizedSdPath::parse_str("/a\0b"),
+            Err(ResultCode::FS_INVALID_CHARACTER)
+        );
+
+        // If the host OS permits creating symlinks without elevation, verify symlink escapes
+        // return FS_PERMISSION_DENIED across read/create/delete/list_dir.
+        let link_file = sd_root.join("escape_file.txt");
+        let link_dir = sd_root.join("escape_dir");
+        let created_file_link = create_file_symlink(&outside_file, &link_file).is_ok();
+        let created_dir_link = create_dir_symlink(&outside_dir, &link_dir).is_ok();
+
+        if created_file_link {
+            let p = sd_path("/escape_file.txt");
+            let ro = SdOpenMode::from_raw(SdOpenMode::READ).unwrap();
+            assert_eq!(
+                host_fs.entry_type(&p),
+                Err(ResultCode::FS_PERMISSION_DENIED)
+            );
+            assert_eq!(
+                host_fs.open_file(&p, ro),
+                Err(ResultCode::FS_PERMISSION_DENIED)
+            );
+            assert_eq!(
+                host_fs.delete_file(&p),
+                Err(ResultCode::FS_PERMISSION_DENIED)
+            );
+            assert_eq!(
+                host_fs.create_file(&p, 4),
+                Err(ResultCode::FS_PERMISSION_DENIED)
+            );
+        }
+        if created_dir_link {
+            let d = sd_path("/escape_dir");
+            let nested = sd_path("/escape_dir/pwn.txt");
+            assert_eq!(
+                host_fs.entry_type(&d),
+                Err(ResultCode::FS_PERMISSION_DENIED)
+            );
+            assert_eq!(
+                host_fs.create_file(&nested, 4),
+                Err(ResultCode::FS_PERMISSION_DENIED)
+            );
+            assert!(!outside_dir.join("pwn.txt").exists());
+        }
+        if created_file_link || created_dir_link {
+            let both =
+                SdOpenDirMode::from_raw(SdOpenDirMode::DIRECTORY | SdOpenDirMode::FILE).unwrap();
+            let listed = host_fs.list_dir(&NormalizedSdPath::root(), both).unwrap();
+            assert!(
+                listed
+                    .iter()
+                    .all(|e| e.name != "escape_file.txt" && e.name != "escape_dir")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn create_file_symlink(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(src, dst)
+    }
+
+    #[cfg(unix)]
+    fn create_dir_symlink(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(src, dst)
+    }
+
+    #[cfg(windows)]
+    fn create_file_symlink(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_file(src, dst)
+    }
+
+    #[cfg(windows)]
+    fn create_dir_symlink(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_dir(src, dst)
+    }
+}

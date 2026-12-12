@@ -224,7 +224,7 @@ const ASYNC_PIPELINE_COMPILE_SPEC: PolicySpec = PolicySpec {
         ASYNC_PIPELINE_COMPILE_EXACT,
         PolicyModeSpec::relaxed(
             "graphics",
-            "skips graphics draws while their Vulkan pipeline compiles in background (never skips compute)",
+            "compiles graphics pipelines in background, using a validated equivalent variant or waiting on the specific key at draw time (never drops draws or dispatches)",
             None,
             false,
         ),
@@ -2175,5 +2175,24 @@ mod tests {
         assert_eq!(happy_problems[0].policy, "target_pin");
         assert_eq!(happy_selections[0].mode.name, "verify");
         assert_eq!(happy_selections[1].mode.name, "off");
+    }
+
+    #[test]
+    fn async_pipeline_compile_defaults_off_and_prohibits_dropping_draws() {
+        let spec = PolicyId::AsyncPipelineCompile.spec();
+        assert_eq!(spec.default_mode, "off");
+        let exact = spec.exact_mode().unwrap();
+        assert_eq!(exact.name, "off");
+        let graphics = spec.find_mode("graphics").unwrap();
+        assert_eq!(graphics.kind, ModeKind::Relaxed { ab_evidence: None });
+        let desc = graphics.mitigation_note.unwrap();
+        assert!(
+            !desc.to_ascii_lowercase().contains("skips graphics draws"),
+            "graphics mode must not describe skipping/dropping draws (§8.6.1): {desc}"
+        );
+        assert!(
+            desc.contains("never drops draws or dispatches"),
+            "graphics mode must declare the §8.6.1 no-drop contract: {desc}"
+        );
     }
 }

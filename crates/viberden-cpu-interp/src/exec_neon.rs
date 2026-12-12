@@ -7,7 +7,8 @@ use viberden_types::cpu::{u128_from_le_u64_pair, u128_to_le_u64_pair};
 
 use crate::core::{ExecStep, InterpA64};
 use crate::decode::{DecodeOutcome, DecodedInst, low_u8};
-use crate::exec_fp_simd::{canon_f32, canon_f64, expand_imm_f32, expand_imm_f64};
+use crate::exec_fp_simd::{expand_imm_f32, expand_imm_f64};
+use crate::softfloat;
 
 /// NEON element lane width (`B=1`, `H=2`, `S=4`, `D=8` bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -961,6 +962,9 @@ fn execute_vec_fp(
     rn: u8,
     rm: u8,
 ) {
+    let fpcr = core.ctx().fpcr;
+    let rmode = fpcr.rounding_mode();
+    let dn = fpcr.dn();
     let vn = core.read_simd(rn);
     let vm = core.read_simd(rm);
     let vd = core.read_simd(rd);
@@ -971,17 +975,21 @@ fn execute_vec_fp(
         let pd = u128_to_le_u64_pair(vd);
         let mut res = [0u64; 2];
         for idx in 0..2 {
-            let a = f64::from_bits(pn.get(idx).copied().unwrap_or(0));
-            let b = f64::from_bits(pm.get(idx).copied().unwrap_or(0));
-            let c = f64::from_bits(pd.get(idx).copied().unwrap_or(0));
+            let op_n = pn.get(idx).copied().unwrap_or(0);
+            let op_m = pm.get(idx).copied().unwrap_or(0);
+            let addend = pd.get(idx).copied().unwrap_or(0);
             let lane = match op {
-                VecFpOp::Add => canon_f64(a + b),
-                VecFpOp::Sub => canon_f64(a - b),
-                VecFpOp::Mul => canon_f64(a * b),
-                VecFpOp::Div => canon_f64(a / b),
-                VecFpOp::Mla => canon_f64(a.mul_add(b, c)),
-                VecFpOp::Mls => canon_f64((-a).mul_add(b, c)),
-                VecFpOp::Cmeq | VecFpOp::Cmgt | VecFpOp::Cmge => fp_cmp_mask(a.partial_cmp(&b), op),
+                VecFpOp::Add => softfloat::fadd_f64(op_n, op_m, rmode, dn),
+                VecFpOp::Sub => softfloat::fsub_f64(op_n, op_m, rmode, dn),
+                VecFpOp::Mul => softfloat::fmul_f64(op_n, op_m, rmode, dn),
+                VecFpOp::Div => softfloat::fdiv_f64(op_n, op_m, rmode, dn),
+                VecFpOp::Mla => softfloat::fma_f64(addend, op_n, op_m, rmode, dn),
+                VecFpOp::Mls => {
+                    softfloat::fma_f64(addend, op_n ^ 0x8000_0000_0000_0000, op_m, rmode, dn)
+                }
+                VecFpOp::Cmeq | VecFpOp::Cmgt | VecFpOp::Cmge => {
+                    fp_cmp_mask(f64::from_bits(op_n).partial_cmp(&f64::from_bits(op_m)), op)
+                }
             };
             if let Some(slot) = res.get_mut(idx) {
                 *slot = lane;
@@ -991,23 +999,28 @@ fn execute_vec_fp(
     } else {
         let count = if is_q { 4 } else { 2 };
         for idx in 0..count {
-            let a = f32::from_bits(
-                u32::try_from(read_lane_u64(vn, ElemSize::S, idx) & 0xFFFF_FFFF).unwrap_or(0),
-            );
-            let b = f32::from_bits(
-                u32::try_from(read_lane_u64(vm, ElemSize::S, idx) & 0xFFFF_FFFF).unwrap_or(0),
-            );
-            let c = f32::from_bits(
-                u32::try_from(read_lane_u64(vd, ElemSize::S, idx) & 0xFFFF_FFFF).unwrap_or(0),
-            );
+            let op_n =
+                u32::try_from(read_lane_u64(vn, ElemSize::S, idx) & 0xFFFF_FFFF).unwrap_or(0);
+            let op_m =
+                u32::try_from(read_lane_u64(vm, ElemSize::S, idx) & 0xFFFF_FFFF).unwrap_or(0);
+            let addend =
+                u32::try_from(read_lane_u64(vd, ElemSize::S, idx) & 0xFFFF_FFFF).unwrap_or(0);
             let lane = match op {
-                VecFpOp::Add => u64::from(canon_f32(a + b)),
-                VecFpOp::Sub => u64::from(canon_f32(a - b)),
-                VecFpOp::Mul => u64::from(canon_f32(a * b)),
-                VecFpOp::Div => u64::from(canon_f32(a / b)),
-                VecFpOp::Mla => u64::from(canon_f32(a.mul_add(b, c))),
-                VecFpOp::Mls => u64::from(canon_f32((-a).mul_add(b, c))),
-                VecFpOp::Cmeq | VecFpOp::Cmgt | VecFpOp::Cmge => fp_cmp_mask(a.partial_cmp(&b), op),
+                VecFpOp::Add => u64::from(softfloat::fadd_f32(op_n, op_m, rmode, dn)),
+                VecFpOp::Sub => u64::from(softfloat::fsub_f32(op_n, op_m, rmode, dn)),
+                VecFpOp::Mul => u64::from(softfloat::fmul_f32(op_n, op_m, rmode, dn)),
+                VecFpOp::Div => u64::from(softfloat::fdiv_f32(op_n, op_m, rmode, dn)),
+                VecFpOp::Mla => u64::from(softfloat::fma_f32(addend, op_n, op_m, rmode, dn)),
+                VecFpOp::Mls => u64::from(softfloat::fma_f32(
+                    addend,
+                    op_n ^ 0x8000_0000,
+                    op_m,
+                    rmode,
+                    dn,
+                )),
+                VecFpOp::Cmeq | VecFpOp::Cmgt | VecFpOp::Cmge => {
+                    fp_cmp_mask(f32::from_bits(op_n).partial_cmp(&f32::from_bits(op_m)), op)
+                }
             };
             out = write_lane_u64(out, ElemSize::S, idx, lane);
         }
@@ -1769,5 +1782,51 @@ mod tests {
         assert_eq!(core.ctx().v[0], 0x0100_0302_0504_0706);
         run_one(&mut core, enc_two_reg(0, 0, 0, 0, 1, 0)); // REV64 8B (upper 64 must be 0)
         assert_eq!(core.ctx().v[0], 0x0001_0203_0405_0607);
+    }
+
+    #[test]
+    fn neon_vec_fp_respects_fpcr_rmode_and_dn() {
+        use viberden_types::cpu::Fpcr;
+
+        let mut core = InterpA64::new();
+        let pack_2s = |lo: u32, hi: u32| -> u128 { u128::from(lo) | (u128::from(hi) << 32) };
+
+        // FADD 2S with FPCR.RMode = PlusInfinity: 1.0 + 2^-24 -> 0x3F80_0001; NaN payload preserved
+        core.ctx_mut().fpcr = Fpcr::new(0x0040_0000);
+        core.ctx_mut().v[1] = pack_2s(0x3F80_0000, 0x7FC1_2345);
+        core.ctx_mut().v[2] = pack_2s(0x3380_0000, 0x3F80_0000);
+        run_one(&mut core, enc_three_same(0, 0, 0, 2, 26, 1, 0)); // FADD 2S
+        assert_eq!(core.ctx().v[0], pack_2s(0x3F80_0001, 0x7FC1_2345));
+
+        // Same FADD 2S with DN=1 canonicalizes the NaN lane
+        core.ctx_mut().fpcr = Fpcr::new(0x0040_0000 | Fpcr::DN_BIT);
+        run_one(&mut core, enc_three_same(0, 0, 0, 2, 26, 1, 0));
+        assert_eq!(core.ctx().v[0], pack_2s(0x3F80_0001, 0x7FC0_0000));
+
+        // FMUL 2S with PlusInfinity: (1 + 2^-23)^2 -> 0x3F80_0003
+        core.ctx_mut().v[1] = pack_2s(0x3F80_0001, 0xBF80_0001);
+        core.ctx_mut().v[2] = pack_2s(0x3F80_0001, 0x3F80_0001);
+        run_one(&mut core, enc_three_same(0, 1, 0, 2, 27, 1, 0)); // FMUL 2S
+        assert_eq!(core.ctx().v[0], pack_2s(0x3F80_0003, 0xBF80_0002));
+
+        // FMLA 2S with MinusInfinity: exact cancellation 1.0 + (-1.0 * 1.0) -> -0.0
+        core.ctx_mut().fpcr = Fpcr::new(0x0080_0000); // MinusInfinity
+        core.ctx_mut().v[0] = pack_2s(1.0f32.to_bits(), 1.0f32.to_bits());
+        core.ctx_mut().v[1] = pack_2s((-1.0f32).to_bits(), 0x3980_0000);
+        core.ctx_mut().v[2] = pack_2s(1.0f32.to_bits(), 0x3980_0000);
+        run_one(&mut core, enc_three_same(0, 0, 0, 2, 25, 1, 0)); // FMLA 2S
+        assert_eq!(core.ctx().v[0], pack_2s(0x8000_0000, 0x3F80_0000));
+
+        // FMLA 2D with PlusInfinity: 1.0 + (2^-27 * 2^-27) -> 1.0 + 1 ULP
+        core.ctx_mut().fpcr = Fpcr::new(0x0040_0000);
+        let tiny_d = f64::from_bits(0x3E40_0000_0000_0000).to_bits(); // 2^-27
+        core.ctx_mut().v[0] = u128_from_le_u64_pair([1.0f64.to_bits(), 0x7FF9_1234_5678_9ABC]);
+        core.ctx_mut().v[1] = u128_from_le_u64_pair([tiny_d, 1.0f64.to_bits()]);
+        core.ctx_mut().v[2] = u128_from_le_u64_pair([tiny_d, 1.0f64.to_bits()]);
+        run_one(&mut core, enc_three_same(1, 0, 1, 2, 25, 1, 0)); // FMLA 2D
+        assert_eq!(
+            core.ctx().v[0],
+            u128_from_le_u64_pair([1.0f64.to_bits().wrapping_add(1), 0x7FF9_1234_5678_9ABC])
+        );
     }
 }

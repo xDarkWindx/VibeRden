@@ -3,14 +3,12 @@
 use std::cmp::Ordering;
 
 use viberden_types::addr::GuestVAddr;
-use viberden_types::cpu::{FpRoundingMode, u128_from_le_u64_pair, u128_to_le_u64_pair};
+use viberden_types::cpu::{u128_from_le_u64_pair, u128_to_le_u64_pair};
 
 use crate::core::{ExecStep, InterpA64};
 use crate::decode::{DecodeOutcome, DecodedInst, low_u8};
 use crate::exec_branch_sys::cond_holds;
-
-const DEFAULT_NAN_F32: u32 = 0x7FC0_0000;
-const DEFAULT_NAN_F64: u64 = 0x7FF8_0000_0000_0000;
+use crate::softfloat::{self, FrintMode};
 
 /// Scalar FP precision (`S` = 32-bit, `D` = 64-bit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,22 +437,6 @@ const fn read_d_bits(v: u128) -> u64 {
     u128_to_le_u64_pair(v)[0]
 }
 
-pub(crate) const fn canon_f32(val: f32) -> u32 {
-    if val.is_nan() {
-        DEFAULT_NAN_F32
-    } else {
-        val.to_bits()
-    }
-}
-
-pub(crate) const fn canon_f64(val: f64) -> u64 {
-    if val.is_nan() {
-        DEFAULT_NAN_F64
-    } else {
-        val.to_bits()
-    }
-}
-
 pub(crate) fn expand_imm_f32(imm8: u8) -> u32 {
     let sign = u32::from((imm8 >> 7) & 1) << 31;
     let b = (imm8 >> 6) & 1;
@@ -493,74 +475,6 @@ fn read_fp_as_f64(core: &InterpA64, ftype: FpType, reg: u8) -> f64 {
     }
 }
 
-fn fmax_f64(a: f64, b: f64, num: bool) -> f64 {
-    if a.is_nan() && b.is_nan() {
-        return f64::from_bits(DEFAULT_NAN_F64);
-    }
-    if a.is_nan() {
-        return if num {
-            b
-        } else {
-            f64::from_bits(DEFAULT_NAN_F64)
-        };
-    }
-    if b.is_nan() {
-        return if num {
-            a
-        } else {
-            f64::from_bits(DEFAULT_NAN_F64)
-        };
-    }
-    if a.total_cmp(&b) == Ordering::Greater {
-        a
-    } else {
-        b
-    }
-}
-
-fn fmin_f64(a: f64, b: f64, num: bool) -> f64 {
-    if a.is_nan() && b.is_nan() {
-        return f64::from_bits(DEFAULT_NAN_F64);
-    }
-    if a.is_nan() {
-        return if num {
-            b
-        } else {
-            f64::from_bits(DEFAULT_NAN_F64)
-        };
-    }
-    if b.is_nan() {
-        return if num {
-            a
-        } else {
-            f64::from_bits(DEFAULT_NAN_F64)
-        };
-    }
-    if a.total_cmp(&b) == Ordering::Less {
-        a
-    } else {
-        b
-    }
-}
-
-fn round_f32_by_mode(v: f32, mode: FpRoundingMode) -> f32 {
-    match mode {
-        FpRoundingMode::TieEven => v.round_ties_even(),
-        FpRoundingMode::PlusInfinity => v.ceil(),
-        FpRoundingMode::MinusInfinity => v.floor(),
-        FpRoundingMode::Zero => v.trunc(),
-    }
-}
-
-fn round_f64_by_mode(v: f64, mode: FpRoundingMode) -> f64 {
-    match mode {
-        FpRoundingMode::TieEven => v.round_ties_even(),
-        FpRoundingMode::PlusInfinity => v.ceil(),
-        FpRoundingMode::MinusInfinity => v.floor(),
-        FpRoundingMode::Zero => v.trunc(),
-    }
-}
-
 fn round_f64_cvt(v: f64, round: FpCvtRound) -> f64 {
     match round {
         FpCvtRound::TieEven => v.round_ties_even(),
@@ -568,37 +482,6 @@ fn round_f64_cvt(v: f64, round: FpCvtRound) -> f64 {
         FpCvtRound::MinusInf => v.floor(),
         FpCvtRound::Zero => v.trunc(),
         FpCvtRound::TieAway => v.round(),
-    }
-}
-
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "architectural A64 SCVTF/UCVTF integer-to-float conversion"
-)]
-fn int_to_fp_bits(raw: u64, int_64: bool, signed: bool, ftype: FpType) -> u128 {
-    match (int_64, signed, ftype) {
-        (false, true, FpType::S) => {
-            let [b0, b1, b2, b3, ..] = raw.to_le_bytes();
-            let v = i32::from_le_bytes([b0, b1, b2, b3]) as f32;
-            u128::from(v.to_bits())
-        }
-        (false, false, FpType::S) => {
-            let [b0, b1, b2, b3, ..] = raw.to_le_bytes();
-            let v = u32::from_le_bytes([b0, b1, b2, b3]) as f32;
-            u128::from(v.to_bits())
-        }
-        (true, true, FpType::S) => u128::from((raw.cast_signed() as f32).to_bits()),
-        (true, false, FpType::S) => u128::from((raw as f32).to_bits()),
-        (false, true, FpType::D) => {
-            let [b0, b1, b2, b3, ..] = raw.to_le_bytes();
-            u128::from(f64::from(i32::from_le_bytes([b0, b1, b2, b3])).to_bits())
-        }
-        (false, false, FpType::D) => {
-            let [b0, b1, b2, b3, ..] = raw.to_le_bytes();
-            u128::from(f64::from(u32::from_le_bytes([b0, b1, b2, b3])).to_bits())
-        }
-        (true, true, FpType::D) => u128::from((raw.cast_signed() as f64).to_bits()),
-        (true, false, FpType::D) => u128::from((raw as f64).to_bits()),
     }
 }
 
@@ -692,7 +575,12 @@ pub(crate) fn execute(core: &mut InterpA64, pc: GuestVAddr, inst: FpSimdInst) ->
             rd,
             rn,
         } => {
-            let val = int_to_fp_bits(core.read_gpr_or_zr(rn), int_64, signed, ftype);
+            let raw = core.read_gpr_or_zr(rn);
+            let rmode = core.ctx().fpcr.rounding_mode();
+            let val = match ftype {
+                FpType::S => u128::from(softfloat::int_to_f32(raw, int_64, signed, rmode)),
+                FpType::D => u128::from(softfloat::int_to_f64(raw, int_64, signed, rmode)),
+            };
             core.write_simd(rd, val);
         }
         FpSimdInst::FpToInt {
@@ -772,51 +660,48 @@ fn execute_fccmp(core: &mut InterpA64, ftype: FpType, rn: u8, rm: u8, cond: u8, 
 }
 
 fn execute_fp1(core: &mut InterpA64, op: Fp1Op, ftype: FpType, rd: u8, rn: u8) {
-    let rmode = core.ctx().fpcr.rounding_mode();
+    let fpcr = core.ctx().fpcr;
+    let rmode = fpcr.rounding_mode();
+    let dn = fpcr.dn();
     let src = core.read_simd(rn);
     let out = match ftype {
         FpType::S => {
             let bits = read_s_bits(src);
-            let val = f32::from_bits(bits);
             match op {
                 Fp1Op::Mov => u128::from(bits),
                 Fp1Op::Abs => u128::from(bits & 0x7FFF_FFFF),
                 Fp1Op::Neg => u128::from(bits ^ 0x8000_0000),
-                Fp1Op::Sqrt => u128::from(canon_f32(val.sqrt())),
-                Fp1Op::CvtToD => u128::from(canon_f64(f64::from(val))),
-                Fp1Op::RintN => u128::from(canon_f32(val.round_ties_even())),
-                Fp1Op::RintP => u128::from(canon_f32(val.ceil())),
-                Fp1Op::RintM => u128::from(canon_f32(val.floor())),
-                Fp1Op::RintZ => u128::from(canon_f32(val.trunc())),
-                Fp1Op::RintA => u128::from(canon_f32(val.round())),
+                Fp1Op::Sqrt => u128::from(softfloat::fsqrt_f32(bits, rmode, dn)),
+                Fp1Op::CvtToD => u128::from(softfloat::fcvt_f32_to_f64(bits, dn)),
+                Fp1Op::RintN => u128::from(softfloat::frint_f32(bits, FrintMode::TieEven, dn)),
+                Fp1Op::RintP => u128::from(softfloat::frint_f32(bits, FrintMode::PlusInfinity, dn)),
+                Fp1Op::RintM => {
+                    u128::from(softfloat::frint_f32(bits, FrintMode::MinusInfinity, dn))
+                }
+                Fp1Op::RintZ => u128::from(softfloat::frint_f32(bits, FrintMode::Zero, dn)),
+                Fp1Op::RintA => u128::from(softfloat::frint_f32(bits, FrintMode::TieAway, dn)),
                 Fp1Op::RintI | Fp1Op::CvtToS => {
-                    u128::from(canon_f32(round_f32_by_mode(val, rmode)))
+                    u128::from(softfloat::frint_f32(bits, FrintMode::from(rmode), dn))
                 }
             }
         }
         FpType::D => {
             let bits = read_d_bits(src);
-            let val = f64::from_bits(bits);
             match op {
                 Fp1Op::Mov => u128::from(bits),
                 Fp1Op::Abs => u128::from(bits & 0x7FFF_FFFF_FFFF_FFFF),
                 Fp1Op::Neg => u128::from(bits ^ 0x8000_0000_0000_0000),
-                Fp1Op::Sqrt => u128::from(canon_f64(val.sqrt())),
-                Fp1Op::CvtToS => {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "architectural A64 FCVT Sd, Dn narrowing double to single"
-                    )]
-                    let narrow = val as f32;
-                    u128::from(canon_f32(narrow))
+                Fp1Op::Sqrt => u128::from(softfloat::fsqrt_f64(bits, rmode, dn)),
+                Fp1Op::CvtToS => u128::from(softfloat::fcvt_f64_to_f32(bits, rmode, dn)),
+                Fp1Op::RintN => u128::from(softfloat::frint_f64(bits, FrintMode::TieEven, dn)),
+                Fp1Op::RintP => u128::from(softfloat::frint_f64(bits, FrintMode::PlusInfinity, dn)),
+                Fp1Op::RintM => {
+                    u128::from(softfloat::frint_f64(bits, FrintMode::MinusInfinity, dn))
                 }
-                Fp1Op::RintN => u128::from(canon_f64(val.round_ties_even())),
-                Fp1Op::RintP => u128::from(canon_f64(val.ceil())),
-                Fp1Op::RintM => u128::from(canon_f64(val.floor())),
-                Fp1Op::RintZ => u128::from(canon_f64(val.trunc())),
-                Fp1Op::RintA => u128::from(canon_f64(val.round())),
+                Fp1Op::RintZ => u128::from(softfloat::frint_f64(bits, FrintMode::Zero, dn)),
+                Fp1Op::RintA => u128::from(softfloat::frint_f64(bits, FrintMode::TieAway, dn)),
                 Fp1Op::RintI | Fp1Op::CvtToD => {
-                    u128::from(canon_f64(round_f64_by_mode(val, rmode)))
+                    u128::from(softfloat::frint_f64(bits, FrintMode::from(rmode), dn))
                 }
             }
         }
@@ -825,94 +710,84 @@ fn execute_fp1(core: &mut InterpA64, op: Fp1Op, ftype: FpType, rd: u8, rn: u8) {
 }
 
 fn execute_fp2(core: &mut InterpA64, op: Fp2Op, ftype: FpType, rd: u8, rn: u8, rm: u8) {
+    let fpcr = core.ctx().fpcr;
+    let rmode = fpcr.rounding_mode();
+    let dn = fpcr.dn();
     let out = match ftype {
         FpType::S => {
-            let a = f32::from_bits(read_s_bits(core.read_simd(rn)));
-            let b = f32::from_bits(read_s_bits(core.read_simd(rm)));
+            let lhs = read_s_bits(core.read_simd(rn));
+            let rhs = read_s_bits(core.read_simd(rm));
             let res = match op {
-                Fp2Op::Mul => a * b,
-                Fp2Op::Div => a / b,
-                Fp2Op::Add => a + b,
-                Fp2Op::Sub => a - b,
-                Fp2Op::Max => {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "f32 operands widened to f64 for fmax_f64 are exact in f32"
-                    )]
-                    let r = fmax_f64(f64::from(a), f64::from(b), false) as f32;
-                    r
-                }
-                Fp2Op::Min => {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "f32 operands widened to f64 for fmin_f64 are exact in f32"
-                    )]
-                    let r = fmin_f64(f64::from(a), f64::from(b), false) as f32;
-                    r
-                }
-                Fp2Op::MaxNm => {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "f32 operands widened to f64 for fmax_f64 are exact in f32"
-                    )]
-                    let r = fmax_f64(f64::from(a), f64::from(b), true) as f32;
-                    r
-                }
-                Fp2Op::MinNm => {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "f32 operands widened to f64 for fmin_f64 are exact in f32"
-                    )]
-                    let r = fmin_f64(f64::from(a), f64::from(b), true) as f32;
-                    r
-                }
+                Fp2Op::Mul => softfloat::fmul_f32(lhs, rhs, rmode, dn),
+                Fp2Op::Div => softfloat::fdiv_f32(lhs, rhs, rmode, dn),
+                Fp2Op::Add => softfloat::fadd_f32(lhs, rhs, rmode, dn),
+                Fp2Op::Sub => softfloat::fsub_f32(lhs, rhs, rmode, dn),
+                Fp2Op::Max => softfloat::fmax_f32(lhs, rhs, false, dn),
+                Fp2Op::Min => softfloat::fmin_f32(lhs, rhs, false, dn),
+                Fp2Op::MaxNm => softfloat::fmax_f32(lhs, rhs, true, dn),
+                Fp2Op::MinNm => softfloat::fmin_f32(lhs, rhs, true, dn),
             };
-            u128::from(canon_f32(res))
+            u128::from(res)
         }
         FpType::D => {
-            let a = f64::from_bits(read_d_bits(core.read_simd(rn)));
-            let b = f64::from_bits(read_d_bits(core.read_simd(rm)));
+            let lhs = read_d_bits(core.read_simd(rn));
+            let rhs = read_d_bits(core.read_simd(rm));
             let res = match op {
-                Fp2Op::Mul => a * b,
-                Fp2Op::Div => a / b,
-                Fp2Op::Add => a + b,
-                Fp2Op::Sub => a - b,
-                Fp2Op::Max => fmax_f64(a, b, false),
-                Fp2Op::Min => fmin_f64(a, b, false),
-                Fp2Op::MaxNm => fmax_f64(a, b, true),
-                Fp2Op::MinNm => fmin_f64(a, b, true),
+                Fp2Op::Mul => softfloat::fmul_f64(lhs, rhs, rmode, dn),
+                Fp2Op::Div => softfloat::fdiv_f64(lhs, rhs, rmode, dn),
+                Fp2Op::Add => softfloat::fadd_f64(lhs, rhs, rmode, dn),
+                Fp2Op::Sub => softfloat::fsub_f64(lhs, rhs, rmode, dn),
+                Fp2Op::Max => softfloat::fmax_f64(lhs, rhs, false, dn),
+                Fp2Op::Min => softfloat::fmin_f64(lhs, rhs, false, dn),
+                Fp2Op::MaxNm => softfloat::fmax_f64(lhs, rhs, true, dn),
+                Fp2Op::MinNm => softfloat::fmin_f64(lhs, rhs, true, dn),
             };
-            u128::from(canon_f64(res))
+            u128::from(res)
         }
     };
     core.write_simd(rd, out);
 }
 
 fn execute_fp3(core: &mut InterpA64, op: Fp3Op, ftype: FpType, rd: u8, rn: u8, rm: u8, ra: u8) {
+    let fpcr = core.ctx().fpcr;
+    let rmode = fpcr.rounding_mode();
+    let dn = fpcr.dn();
     let out = match ftype {
         FpType::S => {
-            let n = f32::from_bits(read_s_bits(core.read_simd(rn)));
-            let m = f32::from_bits(read_s_bits(core.read_simd(rm)));
-            let a = f32::from_bits(read_s_bits(core.read_simd(ra)));
+            let op_n = read_s_bits(core.read_simd(rn));
+            let op_m = read_s_bits(core.read_simd(rm));
+            let addend = read_s_bits(core.read_simd(ra));
             let res = match op {
-                Fp3Op::Madd => n.mul_add(m, a),
-                Fp3Op::Msub => (-n).mul_add(m, a),
-                Fp3Op::Nmadd => (-n).mul_add(m, -a),
-                Fp3Op::Nmsub => n.mul_add(m, -a),
+                Fp3Op::Madd => softfloat::fma_f32(addend, op_n, op_m, rmode, dn),
+                Fp3Op::Msub => softfloat::fma_f32(addend, op_n ^ 0x8000_0000, op_m, rmode, dn),
+                Fp3Op::Nmadd => {
+                    softfloat::fma_f32(addend ^ 0x8000_0000, op_n ^ 0x8000_0000, op_m, rmode, dn)
+                }
+                Fp3Op::Nmsub => softfloat::fma_f32(addend ^ 0x8000_0000, op_n, op_m, rmode, dn),
             };
-            u128::from(canon_f32(res))
+            u128::from(res)
         }
         FpType::D => {
-            let n = f64::from_bits(read_d_bits(core.read_simd(rn)));
-            let m = f64::from_bits(read_d_bits(core.read_simd(rm)));
-            let a = f64::from_bits(read_d_bits(core.read_simd(ra)));
+            let op_n = read_d_bits(core.read_simd(rn));
+            let op_m = read_d_bits(core.read_simd(rm));
+            let addend = read_d_bits(core.read_simd(ra));
             let res = match op {
-                Fp3Op::Madd => n.mul_add(m, a),
-                Fp3Op::Msub => (-n).mul_add(m, a),
-                Fp3Op::Nmadd => (-n).mul_add(m, -a),
-                Fp3Op::Nmsub => n.mul_add(m, -a),
+                Fp3Op::Madd => softfloat::fma_f64(addend, op_n, op_m, rmode, dn),
+                Fp3Op::Msub => {
+                    softfloat::fma_f64(addend, op_n ^ 0x8000_0000_0000_0000, op_m, rmode, dn)
+                }
+                Fp3Op::Nmadd => softfloat::fma_f64(
+                    addend ^ 0x8000_0000_0000_0000,
+                    op_n ^ 0x8000_0000_0000_0000,
+                    op_m,
+                    rmode,
+                    dn,
+                ),
+                Fp3Op::Nmsub => {
+                    softfloat::fma_f64(addend ^ 0x8000_0000_0000_0000, op_n, op_m, rmode, dn)
+                }
             };
-            u128::from(canon_f64(res))
+            u128::from(res)
         }
     };
     core.write_simd(rd, out);
@@ -924,6 +799,7 @@ mod tests {
 
     use super::*;
     use crate::decode::decode_a64;
+    use crate::softfloat::{DEFAULT_NAN_F32, DEFAULT_NAN_F64};
 
     const PC0: GuestVAddr = GuestVAddr::new(0x0000_0008_0000_4000);
 
@@ -1431,5 +1307,152 @@ mod tests {
         core.ctx_mut().v[0] = u128::from((-7.25f64).to_bits());
         run_one(&mut core, enc_fp1(1, 2, 0, 1)); // FNEG D1, D0
         assert_eq!(core.ctx().v[1], u128::from(7.25f64.to_bits()));
+    }
+
+    #[test]
+    fn scalar_fp_rmode_and_dn_repros() {
+        let mut core = InterpA64::new();
+
+        // Exact repros: FADD S0, S1, S2 with FPCR=+inf, DN=0 payload, DN=1 canonical
+        core.ctx_mut().fpcr = Fpcr::new(0x0040_0000); // PlusInfinity
+        core.ctx_mut().v[1] = 0x3F80_0000; // 1.0f32
+        core.ctx_mut().v[2] = 0x3380_0000; // 2^-24
+        run_one(&mut core, enc_fp2(0, 2, 2, 1, 0));
+        assert_eq!(core.ctx().v[0], 0x3F80_0001);
+
+        core.ctx_mut().fpcr = Fpcr::new(0); // DN=0
+        core.ctx_mut().v[1] = 0x7FC1_2345;
+        core.ctx_mut().v[2] = 0x3F80_0000;
+        run_one(&mut core, enc_fp2(0, 2, 2, 1, 0));
+        assert_eq!(core.ctx().v[0], 0x7FC1_2345);
+
+        core.ctx_mut().fpcr = Fpcr::new(Fpcr::DN_BIT); // DN=1
+        run_one(&mut core, enc_fp2(0, 2, 2, 1, 0));
+        assert_eq!(core.ctx().v[0], u128::from(DEFAULT_NAN_F32));
+
+        // All 4 RMode values across FADD, FSUB, FMUL, FDIV, FSQRT, FMADD, FCVT, SCVTF, UCVTF
+        let modes = [
+            0x0000_0000u32, // TieEven
+            0x0040_0000,    // PlusInfinity
+            0x0080_0000,    // MinusInfinity
+            0x00C0_0000,    // Zero
+        ];
+        // FADD: 1.0 + 2^-24 (tie to even -> 0x3F80_0000; +inf -> 0x3F80_0001)
+        let add_want = [0x3F80_0000u128, 0x3F80_0001, 0x3F80_0000, 0x3F80_0000];
+        // FSUB: -1.0 - 2^-24 (tie to even -> 0xBF80_0000; -inf -> 0xBF80_0001)
+        let sub_want = [0xBF80_0000u128, 0xBF80_0000, 0xBF80_0001, 0xBF80_0000];
+        // FMUL: (1 + 2^-23) * (1 + 2^-23) = 1 + 2^-22 + 2^-46 -> +inf bumps to 0x3F80_0003
+        let mul_want = [0x3F80_0002u128, 0x3F80_0003, 0x3F80_0002, 0x3F80_0002];
+        // FDIV: 1.0 / 3.0 -> RN=0x3EAA_AAAB, RP=0x3EAA_AAAB, RM=0x3EAA_AAAA, RZ=0x3EAA_AAAA
+        let div_want = [0x3EAA_AAABu128, 0x3EAA_AAAB, 0x3EAA_AAAA, 0x3EAA_AAAA];
+        // FSQRT: sqrt(2.0) -> RN=0x3FB504F3, RP=0x3FB504F4, RM=0x3FB504F3, RZ=0x3FB504F3
+        let sqrt_want = [0x3FB5_04F3u128, 0x3FB5_04F4, 0x3FB5_04F3, 0x3FB5_04F3];
+        // FMADD: 1.0 + 2^-12 * 2^-12 = 1.0 + 2^-24
+        let fma_want = [0x3F80_0000u128, 0x3F80_0001, 0x3F80_0000, 0x3F80_0000];
+        // FCVT S<-D: (1.0 + 2^-24) in f64 -> f32
+        let cvt_want = [0x3F80_0000u128, 0x3F80_0001, 0x3F80_0000, 0x3F80_0000];
+        // SCVTF/UCVTF: 0x0100_0001 (2^24 + 1) -> f32 (tie to even -> 0x4B80_0000; +inf -> 0x4B80_0001)
+        let icvt_want = [0x4B80_0000u128, 0x4B80_0001, 0x4B80_0000, 0x4B80_0000];
+
+        for i in 0..4 {
+            core.ctx_mut().fpcr = Fpcr::new(modes[i]);
+            core.ctx_mut().v[1] = 0x3F80_0000;
+            core.ctx_mut().v[2] = 0x3380_0000;
+            run_one(&mut core, enc_fp2(0, 2, 2, 1, 0));
+            assert_eq!(core.ctx().v[0], add_want[i]);
+
+            core.ctx_mut().v[1] = 0xBF80_0000;
+            run_one(&mut core, enc_fp2(0, 2, 3, 1, 0));
+            assert_eq!(core.ctx().v[0], sub_want[i]);
+
+            core.ctx_mut().v[1] = 0x3F80_0001;
+            core.ctx_mut().v[2] = 0x3F80_0001;
+            run_one(&mut core, enc_fp2(0, 2, 0, 1, 0));
+            assert_eq!(core.ctx().v[0], mul_want[i]);
+
+            core.ctx_mut().v[1] = u128::from(1.0f32.to_bits());
+            core.ctx_mut().v[2] = u128::from(3.0f32.to_bits());
+            run_one(&mut core, enc_fp2(0, 2, 1, 1, 0));
+            assert_eq!(core.ctx().v[0], div_want[i]);
+
+            core.ctx_mut().v[1] = u128::from(2.0f32.to_bits());
+            run_one(&mut core, enc_fp1(0, 3, 1, 0));
+            assert_eq!(core.ctx().v[0], sqrt_want[i]);
+
+            core.ctx_mut().v[1] = u128::from(f32::from_bits(0x3980_0000).to_bits()); // 2^-12
+            core.ctx_mut().v[2] = u128::from(f32::from_bits(0x3980_0000).to_bits());
+            core.ctx_mut().v[3] = 0x3F80_0000;
+            run_one(&mut core, enc_fp3(0, 0, 2, 0, 3, 1, 0));
+            assert_eq!(core.ctx().v[0], fma_want[i]);
+
+            core.ctx_mut().v[1] =
+                u128::from((1.0f64 + f64::from_bits(0x3E70_0000_0000_0000)).to_bits());
+            run_one(&mut core, enc_fp1(1, 4, 1, 0));
+            assert_eq!(core.ctx().v[0], cvt_want[i]);
+
+            core.ctx_mut().x[1] = 0x0100_0001;
+            run_one(&mut core, enc_conv(0, 0, 0, 2, 1, 0)); // SCVTF S0, W1
+            assert_eq!(core.ctx().v[0], icvt_want[i]);
+            run_one(&mut core, enc_conv(1, 0, 0, 3, 1, 0)); // UCVTF S0, X1
+            assert_eq!(core.ctx().v[0], icvt_want[i]);
+        }
+    }
+
+    #[test]
+    fn scalar_fp_maxnm_minnm_snan_vs_qnan_d47() {
+        let mut core = InterpA64::new();
+        let snan_s = 0x7F80_0123u128;
+        let qnan_s = 0x7FC1_2345u128;
+        let five_s = u128::from(5.0f32.to_bits());
+
+        // DN=0: FMAXNM/FMINNM return numeric on single qNaN, but propagate quieted sNaN
+        core.ctx_mut().fpcr = Fpcr::new(0);
+        core.ctx_mut().v[1] = qnan_s;
+        core.ctx_mut().v[2] = five_s;
+        run_one(&mut core, enc_fp2(0, 2, 6, 1, 0)); // FMAXNM(qNaN, 5) -> 5
+        assert_eq!(core.ctx().v[0], five_s);
+        run_one(&mut core, enc_fp2(0, 2, 7, 1, 0)); // FMINNM(qNaN, 5) -> 5
+        assert_eq!(core.ctx().v[0], five_s);
+
+        core.ctx_mut().v[1] = snan_s;
+        run_one(&mut core, enc_fp2(0, 2, 6, 1, 0)); // FMAXNM(sNaN, 5) -> quieted sNaN
+        assert_eq!(core.ctx().v[0], snan_s | 0x0040_0000);
+        run_one(&mut core, enc_fp2(0, 2, 7, 1, 0)); // FMINNM(sNaN, 5) -> quieted sNaN
+        assert_eq!(core.ctx().v[0], snan_s | 0x0040_0000);
+        run_one(&mut core, enc_fp2(0, 1, 6, 2, 0)); // FMAXNM(5, sNaN) -> quieted sNaN
+        assert_eq!(core.ctx().v[0], snan_s | 0x0040_0000);
+
+        // DN=1: FMAXNM(sNaN, 5) -> DEFAULT_NAN; FMAXNM(qNaN, 5) -> 5
+        core.ctx_mut().fpcr = Fpcr::new(Fpcr::DN_BIT);
+        run_one(&mut core, enc_fp2(0, 2, 6, 1, 0));
+        assert_eq!(core.ctx().v[0], u128::from(DEFAULT_NAN_F32));
+        core.ctx_mut().v[1] = qnan_s;
+        run_one(&mut core, enc_fp2(0, 2, 6, 1, 0));
+        assert_eq!(core.ctx().v[0], five_s);
+
+        // Binary64 FMAXNM/FMINNM with sNaN vs qNaN
+        let snan_d = 0x7FF0_0000_0000_0777u128;
+        let qnan_d = 0x7FF8_0000_0000_0888u128;
+        let five_d = u128::from(5.0f64.to_bits());
+        core.ctx_mut().fpcr = Fpcr::new(0);
+        core.ctx_mut().v[1] = snan_d;
+        core.ctx_mut().v[2] = five_d;
+        run_one(&mut core, enc_fp2(1, 2, 6, 1, 0));
+        assert_eq!(core.ctx().v[0], snan_d | 0x0008_0000_0000_0000);
+        run_one(&mut core, enc_fp2(1, 2, 7, 1, 0));
+        assert_eq!(core.ctx().v[0], snan_d | 0x0008_0000_0000_0000);
+        core.ctx_mut().v[1] = qnan_d;
+        run_one(&mut core, enc_fp2(1, 2, 6, 1, 0));
+        assert_eq!(core.ctx().v[0], five_d);
+        run_one(&mut core, enc_fp2(1, 1, 7, 2, 0));
+        assert_eq!(core.ctx().v[0], five_d);
+
+        // FABS / FNEG / FMOV never quiet or canonicalize sNaN
+        core.ctx_mut().fpcr = Fpcr::new(Fpcr::DN_BIT);
+        core.ctx_mut().v[1] = snan_s;
+        run_one(&mut core, enc_fp1(0, 1, 1, 0)); // FABS
+        assert_eq!(core.ctx().v[0], snan_s);
+        run_one(&mut core, enc_fp1(0, 2, 1, 0)); // FNEG
+        assert_eq!(core.ctx().v[0], snan_s ^ 0x8000_0000);
     }
 }

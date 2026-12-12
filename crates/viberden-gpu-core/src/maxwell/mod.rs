@@ -23,7 +23,7 @@ pub use dma::{
 pub use mme::{
     LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
     LOAD_MME_START_ADDRESS_RAM_POINTER, MME_CODE_WORDS, MME_MACRO_COUNT, MaxwellMmeState,
-    MmeCounters, MmeEmittedMethod, MmeError, MmeLimits, MmeMethodAddress,
+    MmeCounters, MmeEmittedMethod, MmeError, MmeLimits, MmeMethodAddress, MmeRegisterFile,
 };
 pub use puller::{
     EngineMethodDispatch, Puller, SemaphoreAcquireOp, SemaphoreAction, SyncpointAction,

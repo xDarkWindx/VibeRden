@@ -3,6 +3,7 @@
 //! Reference semantics verified against `Vibeden/src/video_core/macro.h` and `macro.cpp`
 //! and `NVIDIA/open-gpu-doc/classes/3d/clb197.h` (`LOAD_MME_*` at `0x0114..=0x0120`).
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::vrtrace::MacroPosition;
@@ -22,6 +23,19 @@ pub const LOAD_MME_INSTRUCTION_RAM: u16 = 0x0046;
 pub const LOAD_MME_START_ADDRESS_RAM_POINTER: u16 = 0x0047;
 /// `NVB197_LOAD_MME_START_ADDRESS_RAM` word offset (`0x0120 / 4`).
 pub const LOAD_MME_START_ADDRESS_RAM: u16 = 0x0048;
+
+/// First Maxwell 3D method word offset reserved for macro dispatch/arguments (`Regs::NUM_REGS`).
+const MME_MACRO_REGISTERS_START: u16 = 0x0E00;
+/// `NVB197_FALCON_FIRMWARE_CALL4` word offset (`0x2310 / 4`), sets `shadow_scratch[0] = 1`.
+const MME_FALCON_FIRMWARE_CALL4: u16 = 0x08C4;
+/// `NVB197_SET_CONSTANT_BUFFER_OFFSET` word offset (`0x238C / 4`).
+const MME_CONST_BUFFER_OFFSET: u16 = 0x08E3;
+/// First `NVB197_LOAD_CONSTANT_BUFFER_DATA` word offset (`0x2390 / 4`).
+const MME_CONST_BUFFER_DATA_FIRST: u16 = 0x08E4;
+/// Last `NVB197_LOAD_CONSTANT_BUFFER_DATA` word offset (`0x23CC / 4`).
+const MME_CONST_BUFFER_DATA_LAST: u16 = 0x08F3;
+/// `NVB197_SHADOW_SCRATCH[0]` word offset (`0x3400 / 4`).
+const MME_SHADOW_SCRATCH_BASE: u16 = 0x0D00;
 
 /// Configurable execution ceilings preventing guest infinite loops and method floods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -104,6 +118,80 @@ pub struct MmeEmittedMethod {
     pub method: u16,
     /// 32-bit method argument word.
     pub arg: u32,
+}
+
+/// Transactional Maxwell 3D register file backing MME `Read` and `Send` provisional writes.
+pub trait MmeRegisterFile {
+    /// Reads the current 12-bit Maxwell 3D register value, observing provisional writes.
+    fn read_reg(&mut self, method: u16) -> u32;
+    /// Records a provisional register write (and register-visible side effects) emitted by `Send`.
+    fn write_provisional(&mut self, method: u16, arg: u32);
+    /// Commits provisional writes after successful macro completion.
+    fn commit(&mut self);
+    /// Discards provisional writes after a macro execution fault.
+    fn rollback(&mut self);
+}
+
+struct ProvisionalRegOverlay<F> {
+    read_base: F,
+    overrides: BTreeMap<u16, u32>,
+}
+
+impl<F: FnMut(u16) -> u32> ProvisionalRegOverlay<F> {
+    fn new(read_base: F) -> Self {
+        Self {
+            read_base,
+            overrides: BTreeMap::new(),
+        }
+    }
+}
+
+impl<F: FnMut(u16) -> u32> MmeRegisterFile for ProvisionalRegOverlay<F> {
+    fn read_reg(&mut self, method: u16) -> u32 {
+        self.overrides
+            .get(&method)
+            .copied()
+            .unwrap_or_else(|| (self.read_base)(method))
+    }
+
+    fn write_provisional(&mut self, method: u16, arg: u32) {
+        if method >= MME_MACRO_REGISTERS_START {
+            return;
+        }
+        self.overrides.insert(method, arg);
+        match method {
+            MME_FALCON_FIRMWARE_CALL4 => {
+                self.overrides.insert(MME_SHADOW_SCRATCH_BASE, 1);
+            }
+            MME_CONST_BUFFER_DATA_FIRST..=MME_CONST_BUFFER_DATA_LAST => {
+                let next = self.read_reg(MME_CONST_BUFFER_OFFSET).wrapping_add(4);
+                self.overrides.insert(MME_CONST_BUFFER_OFFSET, next);
+            }
+            LOAD_MME_INSTRUCTION_RAM => {
+                let next = self
+                    .read_reg(LOAD_MME_INSTRUCTION_RAM_POINTER)
+                    .wrapping_add(1);
+                self.overrides
+                    .insert(LOAD_MME_INSTRUCTION_RAM_POINTER, next);
+            }
+            LOAD_MME_START_ADDRESS_RAM => {
+                let next = self
+                    .read_reg(LOAD_MME_START_ADDRESS_RAM_POINTER)
+                    .wrapping_add(1);
+                self.overrides
+                    .insert(LOAD_MME_START_ADDRESS_RAM_POINTER, next);
+            }
+            _ => {}
+        }
+    }
+
+    fn commit(&mut self) {
+        self.overrides.clear();
+    }
+
+    fn rollback(&mut self) {
+        self.overrides.clear();
+    }
 }
 
 /// Fail-closed error returned by [`MaxwellMmeState`] on malformed uploads or guest bytecode faults.
@@ -347,28 +435,47 @@ impl MaxwellMmeState {
     }
 
     /// Executes the macro bound at `macro_index` with `params`, reading engine registers via
-    /// `read_reg` and appending emitted GPU methods into caller-owned `out`.
+    /// `read_reg` (overlaid with provisional in-macro writes) and appending emitted GPU methods
+    /// into caller-owned `out`.
     ///
     /// On error, truncates `out` back to its initial length and increments fault counters.
     pub fn execute_macro<F>(
         &mut self,
         macro_index: usize,
         params: &[u32],
-        mut read_reg: F,
+        read_reg: F,
         out: &mut Vec<MmeEmittedMethod>,
     ) -> Result<(), MmeError>
     where
         F: FnMut(u16) -> u32,
     {
+        let mut overlay = ProvisionalRegOverlay::new(read_reg);
+        self.execute_macro_with_registers(macro_index, params, &mut overlay, out)
+    }
+
+    /// Executes the macro bound at `macro_index` with `params` against a transactional
+    /// [`MmeRegisterFile`], appending emitted GPU methods into caller-owned `out`.
+    ///
+    /// On success, calls [`MmeRegisterFile::commit`]. On error, truncates `out` back to its
+    /// initial length, calls [`MmeRegisterFile::rollback`], and increments fault counters.
+    pub fn execute_macro_with_registers<R: MmeRegisterFile>(
+        &mut self,
+        macro_index: usize,
+        params: &[u32],
+        regs: &mut R,
+        out: &mut Vec<MmeEmittedMethod>,
+    ) -> Result<(), MmeError> {
         let start_out_len = out.len();
-        let res = self.execute_macro_inner(macro_index, params, &mut read_reg, out);
-        match res {
+        let outcome = self.execute_macro_inner(macro_index, params, regs, out);
+        match outcome {
             Ok(()) => {
+                regs.commit();
                 self.counters.macros_executed = self.counters.macros_executed.saturating_add(1);
                 Ok(())
             }
             Err(err) => {
                 out.truncate(start_out_len);
+                regs.rollback();
                 self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
                 if matches!(err, MmeError::StepBudgetExceeded { .. }) {
                     self.counters.step_budget_exceeded =
@@ -384,16 +491,13 @@ impl MaxwellMmeState {
         }
     }
 
-    fn execute_macro_inner<F>(
+    fn execute_macro_inner<R: MmeRegisterFile>(
         &mut self,
         macro_index: usize,
         params: &[u32],
-        read_reg: &mut F,
+        regs: &mut R,
         out: &mut Vec<MmeEmittedMethod>,
-    ) -> Result<(), MmeError>
-    where
-        F: FnMut(u16) -> u32,
-    {
+    ) -> Result<(), MmeError> {
         let Some(slot) = self.positions.get(macro_index) else {
             let idx = u16::try_from(macro_index).unwrap_or(u16::MAX);
             return Err(MmeError::MacroIndexOutOfBounds(idx));
@@ -419,7 +523,7 @@ impl MaxwellMmeState {
             steps_executed: 0,
             methods_emitted: 0,
         };
-        let run_res = exec.run(read_reg, out);
+        let run_res = exec.run(regs, out);
         self.counters.steps_executed = self
             .counters
             .steps_executed
@@ -447,12 +551,13 @@ struct MmeExecState<'a> {
 }
 
 impl MmeExecState<'_> {
-    fn run<F>(&mut self, read_reg: &mut F, out: &mut Vec<MmeEmittedMethod>) -> Result<(), MmeError>
-    where
-        F: FnMut(u16) -> u32,
-    {
+    fn run<R: MmeRegisterFile>(
+        &mut self,
+        regs: &mut R,
+        out: &mut Vec<MmeEmittedMethod>,
+    ) -> Result<(), MmeError> {
         for _ in 0..self.limits.max_steps {
-            if !self.step(false, read_reg, out)? {
+            if !self.step(false, regs, out)? {
                 return Ok(());
             }
         }
@@ -461,15 +566,12 @@ impl MmeExecState<'_> {
         })
     }
 
-    fn step<F>(
+    fn step<R: MmeRegisterFile>(
         &mut self,
         is_delay_slot: bool,
-        read_reg: &mut F,
+        regs: &mut R,
         out: &mut Vec<MmeEmittedMethod>,
-    ) -> Result<bool, MmeError>
-    where
-        F: FnMut(u16) -> u32,
-    {
+    ) -> Result<bool, MmeError> {
         if self.steps_executed >= self.limits.max_steps {
             return Err(MmeError::StepBudgetExceeded {
                 limit: self.limits.max_steps,
@@ -499,11 +601,11 @@ impl MmeExecState<'_> {
             0 => {
                 let alu_op = u8_low(word.wrapping_shr(17) & 0x1F);
                 let result = self.eval_alu(alu_op, src_a, src_b)?;
-                self.process_result(res_op, dst, result, out)?;
+                self.process_result(res_op, dst, result, regs, out)?;
             }
             1 => {
                 let imm = sign_extend_imm18_u32(word);
-                self.process_result(res_op, dst, src_a.wrapping_add(imm), out)?;
+                self.process_result(res_op, dst, src_a.wrapping_add(imm), regs, out)?;
             }
             2 => {
                 let bf_src = word.wrapping_shr(17) & 0x1F;
@@ -513,25 +615,25 @@ impl MmeExecState<'_> {
                 let cleared = src_a & !(mask.wrapping_shl(bf_dst));
                 // Cleared bits and shifted extracted bits are disjoint, so add == bitwise OR.
                 let result = cleared.wrapping_add(extracted.wrapping_shl(bf_dst));
-                self.process_result(res_op, dst, result, out)?;
+                self.process_result(res_op, dst, result, regs, out)?;
             }
             3 => {
                 let mask = bitfield_mask(word.wrapping_shr(22) & 0x1F);
                 let bf_dst = word.wrapping_shr(27) & 0x1F;
                 let result = (src_b.wrapping_shr(src_a) & mask).wrapping_shl(bf_dst);
-                self.process_result(res_op, dst, result, out)?;
+                self.process_result(res_op, dst, result, regs, out)?;
             }
             4 => {
                 let bf_src = word.wrapping_shr(17) & 0x1F;
                 let mask = bitfield_mask(word.wrapping_shr(22) & 0x1F);
                 let result = (src_b.wrapping_shr(bf_src) & mask).wrapping_shl(src_a);
-                self.process_result(res_op, dst, result, out)?;
+                self.process_result(res_op, dst, result, regs, out)?;
             }
             5 => {
                 let addr = src_a.wrapping_add(sign_extend_imm18_u32(word));
-                let [b0, b1, _, _] = (addr & 0x1FFF).to_le_bytes();
-                let result = read_reg(u16::from_le_bytes([b0, b1]));
-                self.process_result(res_op, dst, result, out)?;
+                let [b0, b1, _, _] = (addr & 0x0FFF).to_le_bytes();
+                let result = regs.read_reg(u16::from_le_bytes([b0, b1]));
+                self.process_result(res_op, dst, result, regs, out)?;
             }
             7 => {
                 if is_delay_slot {
@@ -551,14 +653,14 @@ impl MmeExecState<'_> {
                         return Ok(true);
                     }
                     self.delayed_pc = Some(target);
-                    return self.step(true, read_reg, out);
+                    return self.step(true, regs, out);
                 }
             }
             _ => return Err(MmeError::InvalidOperation(op)),
         }
 
         if is_exit && !is_delay_slot {
-            let _ = self.step(true, read_reg, out)?;
+            let _ = self.step(true, regs, out)?;
             return Ok(false);
         }
         Ok(true)
@@ -598,11 +700,12 @@ impl MmeExecState<'_> {
         Ok(result)
     }
 
-    fn process_result(
+    fn process_result<R: MmeRegisterFile>(
         &mut self,
         res_op: u8,
         dst: usize,
         result: u32,
+        regs: &mut R,
         out: &mut Vec<MmeEmittedMethod>,
     ) -> Result<(), MmeError> {
         match res_op {
@@ -618,11 +721,11 @@ impl MmeExecState<'_> {
             3 => {
                 let param = self.fetch_param()?;
                 self.set_reg(dst, param);
-                self.send(result, out)?;
+                self.send(result, regs, out)?;
             }
             4 => {
                 self.set_reg(dst, result);
-                self.send(result, out)?;
+                self.send(result, regs, out)?;
             }
             5 => {
                 let param = self.fetch_param()?;
@@ -633,12 +736,12 @@ impl MmeExecState<'_> {
                 self.set_reg(dst, result);
                 self.method_address = MmeMethodAddress::decode(result);
                 let param = self.fetch_param()?;
-                self.send(param, out)?;
+                self.send(param, regs, out)?;
             }
             _ => {
                 self.set_reg(dst, result);
                 self.method_address = MmeMethodAddress::decode(result);
-                self.send(result.wrapping_shr(12) & 0x3F, out)?;
+                self.send(result.wrapping_shr(12) & 0x3F, regs, out)?;
             }
         }
         Ok(())
@@ -668,16 +771,20 @@ impl MmeExecState<'_> {
         Ok(value)
     }
 
-    fn send(&mut self, arg: u32, out: &mut Vec<MmeEmittedMethod>) -> Result<(), MmeError> {
+    fn send<R: MmeRegisterFile>(
+        &mut self,
+        arg: u32,
+        regs: &mut R,
+        out: &mut Vec<MmeEmittedMethod>,
+    ) -> Result<(), MmeError> {
         if self.methods_emitted >= self.limits.max_emitted_methods {
             return Err(MmeError::EmittedMethodBudgetExceeded {
                 limit: self.limits.max_emitted_methods,
             });
         }
-        out.push(MmeEmittedMethod {
-            method: self.method_address.address,
-            arg,
-        });
+        let method = self.method_address.address;
+        out.push(MmeEmittedMethod { method, arg });
+        regs.write_provisional(method, arg);
         self.methods_emitted = self.methods_emitted.saturating_add(1);
         self.method_address.advance();
         Ok(())
@@ -714,12 +821,17 @@ fn compute_branch_target(base_pc: usize, offset: i32) -> Result<usize, MmeError>
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use crate::vrtrace::MacroPosition;
 
     use super::{
         LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
-        LOAD_MME_START_ADDRESS_RAM_POINTER, MME_CODE_WORDS, MME_MACRO_COUNT, MaxwellMmeState,
-        MmeCounters, MmeEmittedMethod, MmeError, MmeLimits, MmeMethodAddress,
+        LOAD_MME_START_ADDRESS_RAM_POINTER, MME_CODE_WORDS, MME_CONST_BUFFER_DATA_FIRST,
+        MME_CONST_BUFFER_DATA_LAST, MME_CONST_BUFFER_OFFSET, MME_FALCON_FIRMWARE_CALL4,
+        MME_MACRO_COUNT, MME_MACRO_REGISTERS_START, MME_SHADOW_SCRATCH_BASE, MaxwellMmeState,
+        MmeCounters, MmeEmittedMethod, MmeError, MmeLimits, MmeMethodAddress, MmeRegisterFile,
+        ProvisionalRegOverlay,
     };
 
     fn assert_send_sync<T: Send + Sync + 'static>() {}
@@ -1421,5 +1533,290 @@ mod tests {
         for err in errors {
             assert_ne!(err.to_string(), "");
         }
+    }
+
+    #[test]
+    fn read_after_provisional_write_b3_repro() -> Result<(), MmeError> {
+        let mut mme = MaxwellMmeState::new(MmeLimits::default())?;
+        let words = [
+            (0x0D00 << 14) | 0x21,
+            (42 << 14) | 0x41,
+            (0x0D00 << 14) | 0xC5,
+            0x11,
+        ];
+        upload_macro(&mut mme, 0, 0, &words);
+
+        let mut out = Vec::new();
+        assert_eq!(mme.execute_macro(0, &[0], |_| 0, &mut out), Ok(()));
+        assert_eq!(
+            out,
+            vec![
+                MmeEmittedMethod {
+                    method: 0x0D00,
+                    arg: 42,
+                },
+                MmeEmittedMethod {
+                    method: 0x0D00,
+                    arg: 42,
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn provisional_writes_rollback_on_invalid_op_and_step_budget() -> Result<(), MmeError> {
+        let mut mme = MaxwellMmeState::new(MmeLimits {
+            max_steps: 8,
+            max_emitted_methods: 16,
+        })?;
+        // Slot 0: write 42 to 0x0D00, then fault with InvalidOperation(6).
+        upload_macro(
+            &mut mme,
+            0,
+            0,
+            &[
+                enc_addi(2, false, 0, 0, i32::from(MME_SHADOW_SCRATCH_BASE)),
+                enc_addi(4, false, 0, 0, 42),
+                enc_base(6, 1, false, 1, 0),
+            ],
+        );
+        // Slot 1: write 42 to 0x0D00, then spin forever -> StepBudgetExceeded.
+        upload_macro(
+            &mut mme,
+            1,
+            16,
+            &[
+                enc_addi(2, false, 0, 0, i32::from(MME_SHADOW_SCRATCH_BASE)),
+                enc_addi(4, false, 0, 0, 42),
+                enc_branch(false, true, false, 0, 0),
+            ],
+        );
+        // Slot 2: read 0x0D00 and emit it.
+        upload_macro(
+            &mut mme,
+            2,
+            32,
+            &[
+                enc_addi(2, false, 0, 0, i32::from(MME_SHADOW_SCRATCH_BASE)),
+                enc_read(4, true, 0, 0, i32::from(MME_SHADOW_SCRATCH_BASE)),
+                nop(),
+            ],
+        );
+
+        let sentinel = MmeEmittedMethod {
+            method: 0x0001,
+            arg: 0xBEEF,
+        };
+        let mut out = vec![sentinel];
+        assert_eq!(
+            mme.execute_macro(0, &[0], |_| 0, &mut out),
+            Err(MmeError::InvalidOperation(6))
+        );
+        assert_eq!(out, vec![sentinel]);
+
+        assert_eq!(
+            mme.execute_macro(1, &[0], |_| 0, &mut out),
+            Err(MmeError::StepBudgetExceeded { limit: 8 })
+        );
+        assert_eq!(out, vec![sentinel]);
+
+        out.clear();
+        assert_eq!(mme.execute_macro(2, &[0], |_| 0, &mut out), Ok(()));
+        assert_eq!(
+            out,
+            vec![MmeEmittedMethod {
+                method: MME_SHADOW_SCRATCH_BASE,
+                arg: 0,
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn special_effect_methods_macro_space_exclusion_and_12bit_read_mask() -> Result<(), MmeError> {
+        let mut mme = MaxwellMmeState::new(MmeLimits::default())?;
+        let code = [
+            // 1. falcon[4] (0x08C4) sets shadow_scratch[0] (0x0D00) = 1.
+            enc_addi(2, false, 0, 0, i32::from(MME_FALCON_FIRMWARE_CALL4)),
+            enc_addi(4, false, 0, 0, 0x1234),
+            enc_addi(2, false, 0, 0, 0x1100), // output sink addr=0x100, inc=1
+            enc_read(4, false, 0, 0, i32::from(MME_SHADOW_SCRATCH_BASE)), // [0] -> 1
+            // 2. const_buffer.buffer first (0x08E4) increments 0x08E3 from base (16) -> 20.
+            enc_addi(2, false, 0, 0, i32::from(MME_CONST_BUFFER_DATA_FIRST)),
+            enc_addi(4, false, 0, 0, 0xAA),
+            enc_addi(2, false, 0, 0, 0x1101),
+            enc_read(4, false, 0, 0, i32::from(MME_CONST_BUFFER_OFFSET)), // [1] -> 20
+            // 3. Provisional write to 0x08E3 = 100, then write to 0x08F3 (last) -> 104.
+            enc_addi(2, false, 0, 0, i32::from(MME_CONST_BUFFER_OFFSET)),
+            enc_addi(4, false, 0, 0, 100),
+            enc_addi(2, false, 0, 0, i32::from(MME_CONST_BUFFER_DATA_LAST)),
+            enc_addi(4, false, 0, 0, 0xBB),
+            // Writing 0x08F4 (just past range) must NOT increment 0x08E3.
+            enc_addi(2, false, 0, 0, i32::from(MME_CONST_BUFFER_DATA_LAST) + 1),
+            enc_addi(4, false, 0, 0, 0xCC),
+            enc_addi(2, false, 0, 0, 0x1102),
+            enc_read(4, false, 0, 0, i32::from(MME_CONST_BUFFER_OFFSET)), // [2] -> 104
+            // 4. load_mme.instruction (0x0046) increments 0x0045 from base (7) -> 8.
+            enc_addi(2, false, 0, 0, i32::from(LOAD_MME_INSTRUCTION_RAM)),
+            enc_addi(4, false, 0, 0, 0x11),
+            enc_addi(2, false, 0, 0, 0x1103),
+            enc_read(4, false, 0, 0, i32::from(LOAD_MME_INSTRUCTION_RAM_POINTER)), // [3] -> 8
+            // 5. load_mme.start_address (0x0048) increments 0x0047 from base (3) -> 4.
+            enc_addi(2, false, 0, 0, i32::from(LOAD_MME_START_ADDRESS_RAM)),
+            enc_addi(4, false, 0, 0, 0x22),
+            enc_addi(2, false, 0, 0, 0x1104),
+            enc_read(
+                4,
+                false,
+                0,
+                0,
+                i32::from(LOAD_MME_START_ADDRESS_RAM_POINTER),
+            ), // [4] -> 4
+            // 6. 0x0DFF IS shadowed; 0x0E00 and 0x0E01 are NOT shadowed.
+            enc_addi(2, false, 0, 0, i32::from(MME_MACRO_REGISTERS_START - 1)),
+            enc_addi(4, false, 0, 0, 0x777),
+            enc_addi(2, false, 0, 0, i32::from(MME_MACRO_REGISTERS_START)),
+            enc_addi(4, false, 0, 0, 0x888),
+            enc_addi(2, false, 0, 0, i32::from(MME_MACRO_REGISTERS_START + 1)),
+            enc_addi(4, false, 0, 0, 0x999),
+            enc_addi(2, false, 0, 0, 0x1105),
+            enc_read(4, false, 0, 0, i32::from(MME_MACRO_REGISTERS_START - 1)), // [5] -> 0x777
+            enc_read(4, false, 0, 0, i32::from(MME_MACRO_REGISTERS_START)), // [6] -> base 0xE000
+            enc_read(4, false, 0, 0, i32::from(MME_MACRO_REGISTERS_START + 1)), // [7] -> base 0xE001
+            // 7. 12-bit READ mask: 0x1D00 reads 0x0D00 (currently 1 from falcon[4]).
+            enc_read(4, true, 0, 0, 0x1D00), // [8] -> 1
+            nop(),
+        ];
+        upload_macro(&mut mme, 0, 0, &code);
+
+        let mut out = Vec::new();
+        let read_base = |reg: u16| match reg {
+            MME_SHADOW_SCRATCH_BASE => 0x99,
+            MME_CONST_BUFFER_OFFSET => 16,
+            LOAD_MME_INSTRUCTION_RAM_POINTER => 7,
+            LOAD_MME_START_ADDRESS_RAM_POINTER => 3,
+            0x0E00 => 0xE000,
+            0x0E01 => 0xE001,
+            _ => 0,
+        };
+        assert_eq!(mme.execute_macro(0, &[0], read_base, &mut out), Ok(()));
+
+        let reads: Vec<(u16, u32)> = out
+            .iter()
+            .filter(|m| (0x100..=0x108).contains(&m.method))
+            .map(|m| (m.method, m.arg))
+            .collect();
+        assert_eq!(
+            reads,
+            vec![
+                (0x100, 1),
+                (0x101, 20),
+                (0x102, 104),
+                (0x103, 8),
+                (0x104, 4),
+                (0x105, 0x777),
+                (0x106, 0xE000),
+                (0x107, 0xE001),
+                (0x108, 1),
+            ]
+        );
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct TrackingRegisterFile {
+        committed: BTreeMap<u16, u32>,
+        staged: BTreeMap<u16, u32>,
+        commits: usize,
+        rollbacks: usize,
+    }
+
+    impl MmeRegisterFile for TrackingRegisterFile {
+        fn read_reg(&mut self, method: u16) -> u32 {
+            self.staged
+                .get(&method)
+                .or_else(|| self.committed.get(&method))
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn write_provisional(&mut self, method: u16, arg: u32) {
+            self.staged.insert(method, arg);
+        }
+
+        fn commit(&mut self) {
+            self.commits = self.commits.saturating_add(1);
+            for (k, v) in std::mem::take(&mut self.staged) {
+                self.committed.insert(k, v);
+            }
+        }
+
+        fn rollback(&mut self) {
+            self.rollbacks = self.rollbacks.saturating_add(1);
+            self.staged.clear();
+        }
+    }
+
+    #[test]
+    fn execute_macro_with_registers_commits_on_ok_and_rolls_back_on_err() -> Result<(), MmeError> {
+        let mut mme = MaxwellMmeState::new(MmeLimits::default())?;
+        // Slot 0: write 55 to 0x0D00, read it back, exit cleanly.
+        upload_macro(
+            &mut mme,
+            0,
+            0,
+            &[
+                enc_addi(2, false, 0, 0, i32::from(MME_SHADOW_SCRATCH_BASE)),
+                enc_addi(4, false, 0, 0, 55),
+                enc_read(4, true, 0, 0, i32::from(MME_SHADOW_SCRATCH_BASE)),
+                nop(),
+            ],
+        );
+        // Slot 1: write 99 to 0x0D00, then hit InvalidOperation(6).
+        upload_macro(
+            &mut mme,
+            1,
+            16,
+            &[
+                enc_addi(2, false, 0, 0, i32::from(MME_SHADOW_SCRATCH_BASE)),
+                enc_addi(4, false, 0, 0, 99),
+                enc_base(6, 1, false, 1, 0),
+            ],
+        );
+
+        let mut regs = TrackingRegisterFile::default();
+        let mut out = Vec::new();
+        assert_eq!(
+            mme.execute_macro_with_registers(0, &[0], &mut regs, &mut out),
+            Ok(())
+        );
+        assert_eq!(regs.commits, 1);
+        assert_eq!(regs.rollbacks, 0);
+        assert_eq!(regs.read_reg(MME_SHADOW_SCRATCH_BASE), 55);
+        assert_eq!(out.len(), 2);
+
+        let ok_len = out.len();
+        assert_eq!(
+            mme.execute_macro_with_registers(1, &[0], &mut regs, &mut out),
+            Err(MmeError::InvalidOperation(6))
+        );
+        assert_eq!(regs.commits, 1);
+        assert_eq!(regs.rollbacks, 1);
+        assert_eq!(out.len(), ok_len);
+        assert_eq!(regs.read_reg(MME_SHADOW_SCRATCH_BASE), 55);
+
+        // Directly verify ProvisionalRegOverlay commit/rollback clear overrides.
+        let mut overlay = ProvisionalRegOverlay::new(|_| 7);
+        overlay.write_provisional(MME_SHADOW_SCRATCH_BASE, 123);
+        assert_eq!(overlay.read_reg(MME_SHADOW_SCRATCH_BASE), 123);
+        overlay.commit();
+        assert_eq!(overlay.read_reg(MME_SHADOW_SCRATCH_BASE), 7);
+
+        overlay.write_provisional(MME_SHADOW_SCRATCH_BASE, 456);
+        assert_eq!(overlay.read_reg(MME_SHADOW_SCRATCH_BASE), 456);
+        overlay.rollback();
+        assert_eq!(overlay.read_reg(MME_SHADOW_SCRATCH_BASE), 7);
+        Ok(())
     }
 }

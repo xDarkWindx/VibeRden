@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 
 use viberden_types::addr::GuestVAddr;
-use viberden_types::cpu::{Fpsr, u128_from_le_u64_pair, u128_to_le_u64_pair};
+use viberden_types::cpu::{FpRoundingMode, Fpsr, u128_from_le_u64_pair, u128_to_le_u64_pair};
 
 use crate::core::{ExecStep, InterpA64};
 use crate::decode::{DecodeOutcome, DecodedInst, low_u8};
@@ -661,11 +661,24 @@ fn execute_fccmp(core: &mut InterpA64, ftype: FpType, rn: u8, rm: u8, cond: u8, 
     ctx.pstate = ctx.pstate.with_nzcv(n, z, c, v);
 }
 
+fn frint_params(op: Fp1Op, rmode: FpRoundingMode) -> (FrintMode, bool) {
+    match op {
+        Fp1Op::RintN => (FrintMode::TieEven, false),
+        Fp1Op::RintP => (FrintMode::PlusInfinity, false),
+        Fp1Op::RintM => (FrintMode::MinusInfinity, false),
+        Fp1Op::RintZ => (FrintMode::Zero, false),
+        Fp1Op::RintA => (FrintMode::TieAway, false),
+        Fp1Op::RintX => (FrintMode::from(rmode), true),
+        _ => (FrintMode::from(rmode), false),
+    }
+}
+
 fn execute_fp1(core: &mut InterpA64, op: Fp1Op, ftype: FpType, rd: u8, rn: u8) {
     let fpcr = core.ctx().fpcr;
     let rmode = fpcr.rounding_mode();
     let dn = fpcr.dn();
     let src = core.read_simd(rn);
+    let mut ioc = false;
     let mut inexact = false;
     let out = match ftype {
         FpType::S => {
@@ -676,20 +689,19 @@ fn execute_fp1(core: &mut InterpA64, op: Fp1Op, ftype: FpType, rd: u8, rn: u8) {
                 Fp1Op::Neg => u128::from(bits ^ 0x8000_0000),
                 Fp1Op::Sqrt => u128::from(softfloat::fsqrt_f32(bits, rmode, dn)),
                 Fp1Op::CvtToD => u128::from(softfloat::fcvt_f32_to_f64(bits, dn)),
-                Fp1Op::RintN => u128::from(softfloat::frint_f32(bits, FrintMode::TieEven, dn)),
-                Fp1Op::RintP => u128::from(softfloat::frint_f32(bits, FrintMode::PlusInfinity, dn)),
-                Fp1Op::RintM => {
-                    u128::from(softfloat::frint_f32(bits, FrintMode::MinusInfinity, dn))
-                }
-                Fp1Op::RintZ => u128::from(softfloat::frint_f32(bits, FrintMode::Zero, dn)),
-                Fp1Op::RintA => u128::from(softfloat::frint_f32(bits, FrintMode::TieAway, dn)),
-                Fp1Op::RintX => {
-                    let (res, ixc) = softfloat::frint_exact_f32(bits, FrintMode::from(rmode), dn);
-                    inexact = ixc;
-                    u128::from(res)
-                }
-                Fp1Op::RintI | Fp1Op::CvtToS => {
-                    u128::from(softfloat::frint_f32(bits, FrintMode::from(rmode), dn))
+                Fp1Op::RintN
+                | Fp1Op::RintP
+                | Fp1Op::RintM
+                | Fp1Op::RintZ
+                | Fp1Op::RintA
+                | Fp1Op::RintX
+                | Fp1Op::RintI
+                | Fp1Op::CvtToS => {
+                    let (mode, exact) = frint_params(op, rmode);
+                    let res = softfloat::frint_f32(bits, mode, dn, exact);
+                    ioc = res.ioc;
+                    inexact = res.ixc;
+                    u128::from(res.bits)
                 }
             }
         }
@@ -701,24 +713,27 @@ fn execute_fp1(core: &mut InterpA64, op: Fp1Op, ftype: FpType, rd: u8, rn: u8) {
                 Fp1Op::Neg => u128::from(bits ^ 0x8000_0000_0000_0000),
                 Fp1Op::Sqrt => u128::from(softfloat::fsqrt_f64(bits, rmode, dn)),
                 Fp1Op::CvtToS => u128::from(softfloat::fcvt_f64_to_f32(bits, rmode, dn)),
-                Fp1Op::RintN => u128::from(softfloat::frint_f64(bits, FrintMode::TieEven, dn)),
-                Fp1Op::RintP => u128::from(softfloat::frint_f64(bits, FrintMode::PlusInfinity, dn)),
-                Fp1Op::RintM => {
-                    u128::from(softfloat::frint_f64(bits, FrintMode::MinusInfinity, dn))
-                }
-                Fp1Op::RintZ => u128::from(softfloat::frint_f64(bits, FrintMode::Zero, dn)),
-                Fp1Op::RintA => u128::from(softfloat::frint_f64(bits, FrintMode::TieAway, dn)),
-                Fp1Op::RintX => {
-                    let (res, ixc) = softfloat::frint_exact_f64(bits, FrintMode::from(rmode), dn);
-                    inexact = ixc;
-                    u128::from(res)
-                }
-                Fp1Op::RintI | Fp1Op::CvtToD => {
-                    u128::from(softfloat::frint_f64(bits, FrintMode::from(rmode), dn))
+                Fp1Op::RintN
+                | Fp1Op::RintP
+                | Fp1Op::RintM
+                | Fp1Op::RintZ
+                | Fp1Op::RintA
+                | Fp1Op::RintX
+                | Fp1Op::RintI
+                | Fp1Op::CvtToD => {
+                    let (mode, exact) = frint_params(op, rmode);
+                    let res = softfloat::frint_f64(bits, mode, dn, exact);
+                    ioc = res.ioc;
+                    inexact = res.ixc;
+                    u128::from(res.bits)
                 }
             }
         }
     };
+    if ioc {
+        let ctx = core.ctx_mut();
+        ctx.fpsr = Fpsr::new(ctx.fpsr.raw() | Fpsr::IOC_BIT);
+    }
     if inexact {
         let ctx = core.ctx_mut();
         ctx.fpsr = Fpsr::new(ctx.fpsr.raw() | Fpsr::IXC_BIT);
@@ -1671,11 +1686,11 @@ mod tests {
         let frintx_s = 0x1E27_4020u32; // FRINTX S0, S1
         let frintx_d = 0x1E67_4020u32; // FRINTX D0, D1
 
-        // qNaN and sNaN with DN=0 and DN=1: payload vs DEFAULT_NAN, IXC=0
+        // qNaN leaves FPSR == 0; sNaN sets FPSR.IOC (and IXC == 0) with both DN=0 and DN=1
         let qnan_s = 0x7FC1_2345u128;
-        let snan_s = 0x7F80_0123u128;
+        let snan_s = 0x7F8A_F89Cu128; // #44 exact repro (f32 sNaN)
         let qnan_d = 0x7FF9_1234_5678_9ABCu128;
-        let snan_d = 0x7FF0_0000_0000_0777u128;
+        let snan_d = 0x7FF3_1006_AFDF_0BB7u128; // #44 exact repro (f64 sNaN)
 
         for (fpcr_bits, want_qs, want_ss, want_qd, want_sd) in [
             (
@@ -1694,34 +1709,54 @@ mod tests {
             ),
         ] {
             core.ctx_mut().fpcr = Fpcr::new(fpcr_bits);
-            for (opcode, src, want) in [
-                (frintx_s, qnan_s, want_qs),
-                (frintx_s, snan_s, want_ss),
-                (frintx_d, qnan_d, want_qd),
-                (frintx_d, snan_d, want_sd),
-            ] {
-                core.ctx_mut().fpsr = Fpsr::new(0);
-                core.ctx_mut().v[1] = src;
-                run_one(&mut core, opcode);
-                assert_eq!(core.ctx().v[0], want);
-                assert_eq!(core.ctx().fpsr.raw(), 0);
+            for opc in [8u32, 9, 10, 11, 12, 14, 15] {
+                let op_s = enc_fp1(0, opc, 1, 0);
+                let op_d = enc_fp1(1, opc, 1, 0);
+                for (opcode, src, want, want_fpsr) in [
+                    (op_s, qnan_s, want_qs, 0u32),
+                    (op_s, snan_s, want_ss, Fpsr::IOC_BIT),
+                    (op_d, qnan_d, want_qd, 0u32),
+                    (op_d, snan_d, want_sd, Fpsr::IOC_BIT),
+                ] {
+                    core.ctx_mut().fpsr = Fpsr::new(0);
+                    core.ctx_mut().v[1] = src;
+                    run_one(&mut core, opcode);
+                    assert_eq!(core.ctx().v[0], want);
+                    assert_eq!(core.ctx().fpsr.raw(), want_fpsr);
+                }
             }
         }
 
-        // Cumulative FPSR preservation: pre-existing QC_BIT and pre-existing IXC_BIT stay set
+        // Cumulative FPSR preservation: pre-existing QC_BIT, IOC_BIT, and IXC_BIT stay set
         core.ctx_mut().fpcr = Fpcr::new(0);
         core.ctx_mut().fpsr = Fpsr::new(Fpsr::QC_BIT);
+        core.ctx_mut().v[1] = snan_s;
+        run_one(&mut core, enc_fp1(0, 8, 1, 0)); // FRINTN S0, S1 on sNaN
+        assert_eq!(core.ctx().fpsr.raw(), Fpsr::QC_BIT | Fpsr::IOC_BIT);
+        // Second sNaN keeps IOC_BIT set (kills `|` -> `^` mutant on IOC_BIT)
+        core.ctx_mut().v[1] = snan_d;
+        run_one(&mut core, frintx_d);
+        assert_eq!(core.ctx().fpsr.raw(), Fpsr::QC_BIT | Fpsr::IOC_BIT);
         core.ctx_mut().v[1] = u128::from(1.25f32.to_bits());
         run_one(&mut core, frintx_s);
-        assert_eq!(core.ctx().fpsr.raw(), Fpsr::QC_BIT | Fpsr::IXC_BIT);
-        // Second inexact FRINTX keeps IXC_BIT set (kills `|` -> `^` mutant)
+        assert_eq!(
+            core.ctx().fpsr.raw(),
+            Fpsr::QC_BIT | Fpsr::IOC_BIT | Fpsr::IXC_BIT
+        );
+        // Second inexact FRINTX keeps IXC_BIT set (kills `|` -> `^` mutant on IXC_BIT)
         core.ctx_mut().v[1] = u128::from(1.25f64.to_bits());
         run_one(&mut core, frintx_d);
-        assert_eq!(core.ctx().fpsr.raw(), Fpsr::QC_BIT | Fpsr::IXC_BIT);
+        assert_eq!(
+            core.ctx().fpsr.raw(),
+            Fpsr::QC_BIT | Fpsr::IOC_BIT | Fpsr::IXC_BIT
+        );
         // Exact FRINTX does not clear pre-existing FPSR bits
         core.ctx_mut().v[1] = u128::from(2.0f32.to_bits());
         run_one(&mut core, frintx_s);
-        assert_eq!(core.ctx().fpsr.raw(), Fpsr::QC_BIT | Fpsr::IXC_BIT);
+        assert_eq!(
+            core.ctx().fpsr.raw(),
+            Fpsr::QC_BIT | Fpsr::IOC_BIT | Fpsr::IXC_BIT
+        );
 
         // FRINTN / FRINTA / FRINTI do NOT set FPSR.IXC on non-integers
         for opc in [8u32, 12, 15] {

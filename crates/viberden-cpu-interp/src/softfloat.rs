@@ -1271,10 +1271,22 @@ pub(crate) fn fmin_f64(lhs: u64, rhs: u64, num: bool, dn: bool) -> u64 {
     }
 }
 
-/// ARMv8-A `FRINT*` for binary32 respecting `mode` and `dn`.
-pub(crate) fn frint_f32(bits: u32, mode: FrintMode, dn: bool) -> u32 {
-    if let Some(nan) = process_nan_1_f32(bits, dn) {
-        return nan;
+/// Result of ARMv8-A `FRINT{N,P,M,Z,A,X,I}` including cumulative `FPSR` exception flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrintResult<T> {
+    pub(crate) bits: T,
+    pub(crate) ixc: bool,
+    pub(crate) ioc: bool,
+}
+
+/// ARMv8-A `FRINT{N,P,M,Z,A,X,I}` for binary32 respecting `mode`, `dn`, and `exact` (`FRINTX`).
+pub(crate) fn frint_f32(bits: u32, mode: FrintMode, dn: bool, exact: bool) -> FrintResult<u32> {
+    if is_nan_f32(bits) {
+        return FrintResult {
+            bits: quiet_nan_f32(bits, dn),
+            ixc: false,
+            ioc: is_snan_f32(bits),
+        };
     }
     let val = f32::from_bits(bits);
     let rounded = match mode {
@@ -1283,14 +1295,23 @@ pub(crate) fn frint_f32(bits: u32, mode: FrintMode, dn: bool) -> u32 {
         FrintMode::MinusInfinity => val.floor(),
         FrintMode::Zero => val.trunc(),
         FrintMode::TieAway => val.round(),
-    };
-    rounded.to_bits()
+    }
+    .to_bits();
+    FrintResult {
+        bits: rounded,
+        ixc: exact && rounded != bits,
+        ioc: false,
+    }
 }
 
-/// ARMv8-A `FRINT*` for binary64 respecting `mode` and `dn`.
-pub(crate) fn frint_f64(bits: u64, mode: FrintMode, dn: bool) -> u64 {
-    if let Some(nan) = process_nan_1_f64(bits, dn) {
-        return nan;
+/// ARMv8-A `FRINT{N,P,M,Z,A,X,I}` for binary64 respecting `mode`, `dn`, and `exact` (`FRINTX`).
+pub(crate) fn frint_f64(bits: u64, mode: FrintMode, dn: bool, exact: bool) -> FrintResult<u64> {
+    if is_nan_f64(bits) {
+        return FrintResult {
+            bits: quiet_nan_f64(bits, dn),
+            ixc: false,
+            ioc: is_snan_f64(bits),
+        };
     }
     let val = f64::from_bits(bits);
     let rounded = match mode {
@@ -1299,26 +1320,13 @@ pub(crate) fn frint_f64(bits: u64, mode: FrintMode, dn: bool) -> u64 {
         FrintMode::MinusInfinity => val.floor(),
         FrintMode::Zero => val.trunc(),
         FrintMode::TieAway => val.round(),
-    };
-    rounded.to_bits()
-}
-
-/// ARMv8-A `FRINTX` for binary32 respecting `mode` and `dn`, returning `(rounded, inexact)`.
-pub(crate) fn frint_exact_f32(bits: u32, mode: FrintMode, dn: bool) -> (u32, bool) {
-    if let Some(nan) = process_nan_1_f32(bits, dn) {
-        return (nan, false);
     }
-    let rounded = frint_f32(bits, mode, dn);
-    (rounded, rounded != bits)
-}
-
-/// ARMv8-A `FRINTX` for binary64 respecting `mode` and `dn`, returning `(rounded, inexact)`.
-pub(crate) fn frint_exact_f64(bits: u64, mode: FrintMode, dn: bool) -> (u64, bool) {
-    if let Some(nan) = process_nan_1_f64(bits, dn) {
-        return (nan, false);
+    .to_bits();
+    FrintResult {
+        bits: rounded,
+        ixc: exact && rounded != bits,
+        ioc: false,
     }
-    let rounded = frint_f64(bits, mode, dn);
-    (rounded, rounded != bits)
 }
 
 #[cfg(test)]
@@ -1959,46 +1967,43 @@ mod tests {
         ] {
             for (input, want) in cases {
                 assert_eq!(
-                    frint_exact_f32(input.to_bits(), mode, false),
-                    (want.to_bits(), true)
+                    frint_f32(input.to_bits(), mode, false, true),
+                    FrintResult {
+                        bits: want.to_bits(),
+                        ixc: true,
+                        ioc: false,
+                    }
+                );
+                assert_eq!(
+                    frint_f32(input.to_bits(), mode, false, false),
+                    FrintResult {
+                        bits: want.to_bits(),
+                        ixc: false,
+                        ioc: false,
+                    }
                 );
             }
         }
 
-        // Exact integers, signed zeros, and +/-Inf -> inexact = false
+        // Exact integers, signed zeros, and +/-Inf -> inexact = false, ioc = false
         for mode in [
             FrintMode::TieEven,
             FrintMode::PlusInfinity,
             FrintMode::MinusInfinity,
             FrintMode::Zero,
+            FrintMode::TieAway,
         ] {
             for val in [2.0f32, -3.0, 0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY] {
                 assert_eq!(
-                    frint_exact_f32(val.to_bits(), mode, false),
-                    (val.to_bits(), false)
+                    frint_f32(val.to_bits(), mode, false, true),
+                    FrintResult {
+                        bits: val.to_bits(),
+                        ixc: false,
+                        ioc: false,
+                    }
                 );
             }
         }
-
-        // qNaN and sNaN with DN=0 and DN=1 never report inexact
-        let qnan_s = 0x7FC1_2345u32;
-        let snan_s = 0x7F80_0123u32;
-        assert_eq!(
-            frint_exact_f32(qnan_s, FrintMode::TieEven, false),
-            (qnan_s, false)
-        );
-        assert_eq!(
-            frint_exact_f32(qnan_s, FrintMode::TieEven, true),
-            (DEFAULT_NAN_F32, false)
-        );
-        assert_eq!(
-            frint_exact_f32(snan_s, FrintMode::TieEven, false),
-            (snan_s | QNAN_BIT_F32, false)
-        );
-        assert_eq!(
-            frint_exact_f32(snan_s, FrintMode::TieEven, true),
-            (DEFAULT_NAN_F32, false)
-        );
     }
 
     #[test]
@@ -2048,45 +2053,119 @@ mod tests {
         ] {
             for (input, want) in cases {
                 assert_eq!(
-                    frint_exact_f64(input.to_bits(), mode, false),
-                    (want.to_bits(), true)
+                    frint_f64(input.to_bits(), mode, false, true),
+                    FrintResult {
+                        bits: want.to_bits(),
+                        ixc: true,
+                        ioc: false,
+                    }
+                );
+                assert_eq!(
+                    frint_f64(input.to_bits(), mode, false, false),
+                    FrintResult {
+                        bits: want.to_bits(),
+                        ixc: false,
+                        ioc: false,
+                    }
                 );
             }
         }
 
-        // Exact integers, signed zeros, and +/-Inf -> inexact = false
+        // Exact integers, signed zeros, and +/-Inf -> inexact = false, ioc = false
         for mode in [
             FrintMode::TieEven,
             FrintMode::PlusInfinity,
             FrintMode::MinusInfinity,
             FrintMode::Zero,
+            FrintMode::TieAway,
         ] {
             for val in [2.0f64, -3.0, 0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY] {
                 assert_eq!(
-                    frint_exact_f64(val.to_bits(), mode, false),
-                    (val.to_bits(), false)
+                    frint_f64(val.to_bits(), mode, false, true),
+                    FrintResult {
+                        bits: val.to_bits(),
+                        ixc: false,
+                        ioc: false,
+                    }
                 );
             }
         }
+    }
 
-        // qNaN and sNaN with DN=0 and DN=1 never report inexact
+    #[test]
+    fn frint_nan_ioc_and_dn_behavior() {
+        // qNaN never raises IOC or IXC; sNaN (#44 exact repros) raises IOC on both DN=0 and DN=1
+        let qnan_s = 0x7FC1_2345u32;
+        let snan_s = 0x7F8A_F89Cu32;
         let qnan_d = 0x7FF9_1234_5678_9ABCu64;
-        let snan_d = 0x7FF0_0000_0000_0777u64;
-        assert_eq!(
-            frint_exact_f64(qnan_d, FrintMode::TieEven, false),
-            (qnan_d, false)
-        );
-        assert_eq!(
-            frint_exact_f64(qnan_d, FrintMode::TieEven, true),
-            (DEFAULT_NAN_F64, false)
-        );
-        assert_eq!(
-            frint_exact_f64(snan_d, FrintMode::TieEven, false),
-            (snan_d | QNAN_BIT_F64, false)
-        );
-        assert_eq!(
-            frint_exact_f64(snan_d, FrintMode::TieEven, true),
-            (DEFAULT_NAN_F64, false)
-        );
+        let snan_d = 0x7FF3_1006_AFDF_0BB7u64;
+
+        for exact in [false, true] {
+            assert_eq!(
+                frint_f32(qnan_s, FrintMode::TieEven, false, exact),
+                FrintResult {
+                    bits: qnan_s,
+                    ixc: false,
+                    ioc: false,
+                }
+            );
+            assert_eq!(
+                frint_f32(qnan_s, FrintMode::TieEven, true, exact),
+                FrintResult {
+                    bits: DEFAULT_NAN_F32,
+                    ixc: false,
+                    ioc: false,
+                }
+            );
+            assert_eq!(
+                frint_f32(snan_s, FrintMode::TieEven, false, exact),
+                FrintResult {
+                    bits: snan_s | QNAN_BIT_F32,
+                    ixc: false,
+                    ioc: true,
+                }
+            );
+            assert_eq!(
+                frint_f32(snan_s, FrintMode::TieEven, true, exact),
+                FrintResult {
+                    bits: DEFAULT_NAN_F32,
+                    ixc: false,
+                    ioc: true,
+                }
+            );
+
+            assert_eq!(
+                frint_f64(qnan_d, FrintMode::TieEven, false, exact),
+                FrintResult {
+                    bits: qnan_d,
+                    ixc: false,
+                    ioc: false,
+                }
+            );
+            assert_eq!(
+                frint_f64(qnan_d, FrintMode::TieEven, true, exact),
+                FrintResult {
+                    bits: DEFAULT_NAN_F64,
+                    ixc: false,
+                    ioc: false,
+                }
+            );
+            assert_eq!(
+                frint_f64(snan_d, FrintMode::TieEven, false, exact),
+                FrintResult {
+                    bits: snan_d | QNAN_BIT_F64,
+                    ixc: false,
+                    ioc: true,
+                }
+            );
+            assert_eq!(
+                frint_f64(snan_d, FrintMode::TieEven, true, exact),
+                FrintResult {
+                    bits: DEFAULT_NAN_F64,
+                    ixc: false,
+                    ioc: true,
+                }
+            );
+        }
     }
 }

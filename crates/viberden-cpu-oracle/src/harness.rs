@@ -44,6 +44,10 @@ pub const DEFAULT_NOT_COMPARED: &[NotComparedEntry] = &[
         reason: "non-cumulative reserved FPSR bits masked by x64 Dynarmic ([D1])",
     },
     NotComparedEntry {
+        field: "FPSR[7,4:0] (opt-in narrowing on non-FRINT FP ops)",
+        reason: "ComparePolicy::x64_verify() keeps FPSR_X64_MASK enabled by default (covering QC, FRINTX IXC, and FRINT* sNaN IOC); tests exercising non-FRINT FP ops (FADD/FSUB/FMUL/FDIV/FMADD/FSQRT/FCVT) narrow fpsr_mask explicitly via opt-in until InterpA64 accumulates their IEEE-754 flags ([D55], owner: Frente A / viberden-cpu-interp, expiry: Fase 1 before Degrau 1B / amberlith)",
+    },
+    NotComparedEntry {
         field: "ticks_remaining (on synchronous traps)",
         reason: "trap halts (SVC/BRK/Undefined/Unsupported/MemoryFault) exclude tick comparison",
     },

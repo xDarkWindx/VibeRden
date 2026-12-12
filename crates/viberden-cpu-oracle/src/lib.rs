@@ -477,8 +477,14 @@ mod tests {
         assert_eq!(policy.fpcr_mask, FPCR_X64_MASK);
         assert_eq!(policy.fpsr_mask, FPSR_X64_MASK);
         assert!(policy.compare_ticks_on_step);
-        assert_eq!(policy.not_compared().len(), 6);
+        assert_eq!(policy.not_compared().len(), 7);
         assert_eq!(policy.not_compared()[0].field, "PSTATE[27:0]");
+        assert!(policy.not_compared().iter().any(|e| {
+            e.field == "FPSR[7,4:0] (opt-in narrowing on non-FRINT FP ops)"
+                && e.reason.contains("[D55]")
+                && e.reason.contains("Frente A / viberden-cpu-interp")
+                && e.reason.contains("amberlith")
+        }));
         assert!(
             policy
                 .not_compared()

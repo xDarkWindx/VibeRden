@@ -59,6 +59,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "viberden-cpu-dynarmic"
+version = "0.1.0"
+dependencies = [
+ "viberden-types",
+]
+
+[[package]]
 name = "viberden-gpu-core"
 version = "0.1.0"
 dependencies = [

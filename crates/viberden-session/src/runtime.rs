@@ -576,8 +576,9 @@ impl Session {
     /// Safely downgrades a `Session`/`Quiescent` policy to its exact default mode (e.g. on
     /// fallback/mitigation) without exposing unrestricted `&mut PolicySet` access.
     ///
-    /// Rejects `Process`-boundary policies with [`ProblemSeverity::Error`] without mutating the
-    /// session (`Process` policies must be downgraded on [`Runtime::downgrade_process_policy_to_exact`]).
+    /// Rejects `Process`-boundary policies and `PolicyId::MemoryLayout` (whose DRAM layout and
+    /// application memory pool are fixed for the session at [`Runtime::open_session`], `[R8]`)
+    /// with [`ProblemSeverity::Error`] without mutating the session.
     pub fn downgrade_policy_to_exact(&mut self, id: PolicyId, reason: &str) -> Vec<PolicyProblem> {
         let spec = id.spec();
         if spec.boundary == PolicyBoundary::Process {
@@ -587,6 +588,15 @@ impl Session {
                 message: format!(
                     "cannot downgrade Process policy `{}` on Session (use Runtime::downgrade_process_policy_to_exact)",
                     spec.name
+                ),
+            }];
+        }
+        if id == PolicyId::MemoryLayout {
+            return vec![PolicyProblem {
+                severity: ProblemSeverity::Error,
+                policy: String::from(spec.name),
+                message: String::from(
+                    "cannot downgrade `memory_layout` after session open (DRAM layout and application memory pool are fixed for the session)",
                 ),
             }];
         }
@@ -1603,6 +1613,60 @@ mod tests {
         assert!(layout_msg.contains("Gb12"));
         assert_ne!(root_msg, layout_msg);
         assert!(layout_err.source().is_none());
+    }
+
+    #[test]
+    fn r8_downgrade_memory_layout_rejected_without_mutating_policy_log_or_telemetry() {
+        for (mode_str, expected_mode, expected_layout, expected_gib, expected_pool_mib) in [
+            (
+                "6gb",
+                super::MemoryLayoutMode::Gb6,
+                DramLayout::Gb6,
+                6_u8,
+                4916_u64,
+            ),
+            (
+                "8gb",
+                super::MemoryLayoutMode::Gb8,
+                DramLayout::Gb8,
+                8_u8,
+                6547_u64,
+            ),
+        ] {
+            let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+            let mut sess = rt
+                .open_session(SessionConfig {
+                    title_id: TitleId::new(1),
+                    title_name: String::from("Switch1Layout"),
+                    platform: Platform::Switch1,
+                    title_profile: vec![(String::from("memory_layout"), String::from(mode_str))],
+                    has_user_profile: true,
+                    intrusive_tools: IntrusiveTools::none(),
+                    storage_roots: SessionStorageRoots::default_virtual(),
+                    host_fs: Arc::new(MemoryHostFs::new()),
+                })
+                .unwrap();
+
+            let problems = sess.downgrade_policy_to_exact(PolicyId::MemoryLayout, "test");
+            assert_eq!(problems.len(), 1);
+            assert_eq!(problems[0].severity, super::ProblemSeverity::Error);
+            assert_eq!(problems[0].policy, "memory_layout");
+
+            // Policy, DRAM layout, application pool, startup log, and telemetry stay coherent.
+            assert_eq!(sess.policies().memory_layout_mode(), expected_mode);
+            assert_eq!(sess.effective_dram_layout(), expected_layout);
+            assert_eq!(sess.effective_memory_layout_gib(), expected_gib);
+            assert_eq!(
+                sess.application_memory_bytes(),
+                ByteLen::new(expected_pool_mib * 1024 * 1024)
+            );
+            let startup = sess.format_startup_log_block();
+            assert!(!startup.contains("memory_layout=auto(safe_downgrade)"));
+            assert!(startup.contains(&format!("mem_gib={expected_gib}")));
+            let snap = sess.publish_telemetry(FrameTelemetryInput::default());
+            assert_eq!(snap.effective_memory_layout_gib, expected_gib);
+            assert!(!snap.non_default_policies.contains("memory_layout=auto"));
+        }
     }
 
     #[test]

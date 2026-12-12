@@ -1455,4 +1455,36 @@ mod tests {
         run_one(&mut core, enc_fp1(0, 2, 1, 0)); // FNEG
         assert_eq!(core.ctx().v[0], snan_s ^ 0x8000_0000);
     }
+
+    #[test]
+    fn scalar_fp3_negative_operands_flip_sign_bits() {
+        let mut core = InterpA64::new();
+        // Single-precision: addend = -10.0, op_n = -2.0, op_m = 3.0
+        core.ctx_mut().v[1] = u128::from((-2.0f32).to_bits());
+        core.ctx_mut().v[2] = u128::from(3.0f32.to_bits());
+        core.ctx_mut().v[3] = u128::from((-10.0f32).to_bits());
+        // FMSUB: -10 + (-(-2)) * 3 = -4.0
+        run_one(&mut core, enc_fp3(0, 0, 2, 1, 3, 1, 0));
+        assert_eq!(core.ctx().v[0], u128::from((-4.0f32).to_bits()));
+        // FNMADD: -(-10) + (-(-2)) * 3 = +16.0
+        run_one(&mut core, enc_fp3(0, 1, 2, 0, 3, 1, 0));
+        assert_eq!(core.ctx().v[0], u128::from(16.0f32.to_bits()));
+        // FNMSUB: -(-10) + (-2) * 3 = +4.0
+        run_one(&mut core, enc_fp3(0, 1, 2, 1, 3, 1, 0));
+        assert_eq!(core.ctx().v[0], u128::from(4.0f32.to_bits()));
+
+        // Double-precision: addend = -10.0, op_n = -2.0, op_m = 3.0
+        core.ctx_mut().v[1] = u128::from((-2.0f64).to_bits());
+        core.ctx_mut().v[2] = u128::from(3.0f64.to_bits());
+        core.ctx_mut().v[3] = u128::from((-10.0f64).to_bits());
+        // FMSUB: -10 + (-(-2)) * 3 = -4.0
+        run_one(&mut core, enc_fp3(1, 0, 2, 1, 3, 1, 0));
+        assert_eq!(core.ctx().v[0], u128::from((-4.0f64).to_bits()));
+        // FNMADD: -(-10) + (-(-2)) * 3 = +16.0
+        run_one(&mut core, enc_fp3(1, 1, 2, 0, 3, 1, 0));
+        assert_eq!(core.ctx().v[0], u128::from(16.0f64.to_bits()));
+        // FNMSUB: -(-10) + (-2) * 3 = +4.0
+        run_one(&mut core, enc_fp3(1, 1, 2, 1, 3, 1, 0));
+        assert_eq!(core.ctx().v[0], u128::from(4.0f64.to_bits()));
+    }
 }

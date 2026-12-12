@@ -66,6 +66,7 @@ enum Unpacked {
 
 /// Unsigned 192-bit integer in big-endian limb order for exact `f64` fused multiply-add.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(test, derive(Debug))]
 struct U192 {
     hi: u64,
     mid: u64,
@@ -77,7 +78,7 @@ impl U192 {
     const fn from_prod_shl85(prod: u128) -> Self {
         let [lo64, hi64] = u128_to_le_u64_pair(prod);
         Self {
-            hi: (hi64 << 21) | (lo64 >> 43),
+            hi: (hi64 << 21).wrapping_add(lo64 >> 43),
             mid: lo64 << 21,
             lo: 0,
         }
@@ -131,8 +132,8 @@ impl U192 {
             let jam = ((self.lo << inv) != 0) as u64;
             Self {
                 hi: self.hi >> shift,
-                mid: (self.mid >> shift) | (self.hi << inv),
-                lo: (self.lo >> shift) | (self.mid << inv) | jam,
+                mid: (self.mid >> shift).wrapping_add(self.hi << inv),
+                lo: (self.lo >> shift).wrapping_add(self.mid << inv) | jam,
             }
         } else if shift == 64 {
             let jam = (self.lo != 0) as u64;
@@ -148,7 +149,7 @@ impl U192 {
             Self {
                 hi: 0,
                 mid: self.hi >> k,
-                lo: (self.mid >> k) | (self.hi << inv) | jam,
+                lo: (self.mid >> k).wrapping_add(self.hi << inv) | jam,
             }
         } else if shift == 128 {
             let jam = (self.lo != 0 || self.mid != 0) as u64;
@@ -181,10 +182,10 @@ impl U192 {
 
     /// Normalizes MSB to bit 55 of a `u64`, jamming all lower shifted-out bits into bit 0.
     const fn extract_top56_jam(self, lz: u32) -> u64 {
-        if lz < 136 {
-            self.shift_right_jam(136u32.wrapping_sub(lz)).lo
+        if let Some(shift) = lz.checked_sub(136) {
+            self.lo << shift
         } else {
-            self.lo << lz.wrapping_sub(136)
+            self.shift_right_jam(136u32.wrapping_sub(lz)).lo
         }
     }
 }
@@ -356,11 +357,19 @@ const fn zero_f64(sign: bool) -> u64 {
 }
 
 const fn inf_f32(sign: bool) -> u32 {
-    if sign { SIGN_F32 | INF_F32 } else { INF_F32 }
+    if sign {
+        SIGN_F32.wrapping_add(INF_F32)
+    } else {
+        INF_F32
+    }
 }
 
 const fn inf_f64(sign: bool) -> u64 {
-    if sign { SIGN_F64 | INF_F64 } else { INF_F64 }
+    if sign {
+        SIGN_F64.wrapping_add(INF_F64)
+    } else {
+        INF_F64
+    }
 }
 
 /// Rounds and packs a normalized binary32 significand (`MSB` at bit 26, 3 GRS bits in `[2:0]`).
@@ -387,21 +396,21 @@ fn round_pack_f32(sign: bool, unbiased_exp: i32, mut sig: u64, rmode: FpRounding
             return sign_bit;
         }
     } else if mant == (1u64 << 24) {
-        mant >>= 1;
+        mant = 0;
         biased_exp = biased_exp.wrapping_add(1);
     }
 
     if biased_exp >= 255 {
         return if overflow_to_inf(sign, rmode) {
-            sign_bit | INF_F32
+            sign_bit.wrapping_add(INF_F32)
         } else {
-            sign_bit | MAX_FINITE_F32
+            sign_bit.wrapping_add(MAX_FINITE_F32)
         };
     }
 
     let exp_bits = u32::try_from(biased_exp).unwrap_or(0) << 23;
     let frac_bits = u32::try_from(mant & u64::from(FRAC_MASK_F32)).unwrap_or(0);
-    sign_bit | exp_bits | frac_bits
+    sign_bit.wrapping_add(exp_bits).wrapping_add(frac_bits)
 }
 
 /// Rounds and packs a normalized binary64 significand (`MSB` at bit 55, 3 GRS bits in `[2:0]`).
@@ -428,37 +437,36 @@ fn round_pack_f64(sign: bool, unbiased_exp: i32, mut sig: u64, rmode: FpRounding
             return sign_bit;
         }
     } else if mant == (1u64 << 53) {
-        mant >>= 1;
+        mant = 0;
         biased_exp = biased_exp.wrapping_add(1);
     }
 
     if biased_exp >= 2047 {
         return if overflow_to_inf(sign, rmode) {
-            sign_bit | INF_F64
+            sign_bit.wrapping_add(INF_F64)
         } else {
-            sign_bit | MAX_FINITE_F64
+            sign_bit.wrapping_add(MAX_FINITE_F64)
         };
     }
 
     let exp_bits = u64::try_from(biased_exp).unwrap_or(0) << 52;
     let frac_bits = mant & FRAC_MASK_F64;
-    sign_bit | exp_bits | frac_bits
+    sign_bit.wrapping_add(exp_bits).wrapping_add(frac_bits)
 }
 
 /// Normalizes a non-zero `sig` whose nominal bit 26 corresponds to `exp`, then rounds to `f32`.
 fn normalize_round_f32(sign: bool, exp: i32, sig: u64, rmode: FpRoundingMode) -> u32 {
     let lz = sig.leading_zeros();
-    let (norm_exp, norm_sig) = if lz < 37 {
+    let (norm_exp, norm_sig) = if let Some(delta) = lz.checked_sub(37) {
+        (
+            exp.wrapping_sub(i32::try_from(delta).unwrap_or(0)),
+            sig << delta,
+        )
+    } else {
         let delta = 37u32.wrapping_sub(lz);
         (
             exp.wrapping_add(i32::try_from(delta).unwrap_or(0)),
             shift_right_jam_u64(sig, delta),
-        )
-    } else {
-        let delta = lz.wrapping_sub(37);
-        (
-            exp.wrapping_sub(i32::try_from(delta).unwrap_or(0)),
-            sig << delta,
         )
     };
     round_pack_f32(sign, norm_exp, norm_sig, rmode)
@@ -467,17 +475,16 @@ fn normalize_round_f32(sign: bool, exp: i32, sig: u64, rmode: FpRoundingMode) ->
 /// Normalizes a non-zero `sig` whose nominal bit 55 corresponds to `exp`, then rounds to `f64`.
 fn normalize_round_f64(sign: bool, exp: i32, sig: u64, rmode: FpRoundingMode) -> u64 {
     let lz = sig.leading_zeros();
-    let (norm_exp, norm_sig) = if lz < 8 {
+    let (norm_exp, norm_sig) = if let Some(delta) = lz.checked_sub(8) {
+        (
+            exp.wrapping_sub(i32::try_from(delta).unwrap_or(0)),
+            sig << delta,
+        )
+    } else {
         let delta = 8u32.wrapping_sub(lz);
         (
             exp.wrapping_add(i32::try_from(delta).unwrap_or(0)),
             shift_right_jam_u64(sig, delta),
-        )
-    } else {
-        let delta = lz.wrapping_sub(8);
-        (
-            exp.wrapping_sub(i32::try_from(delta).unwrap_or(0)),
-            sig << delta,
         )
     };
     round_pack_f64(sign, norm_exp, norm_sig, rmode)
@@ -504,7 +511,7 @@ fn unpack_f32(bits: u32) -> Unpacked {
         Unpacked::Finite(Finite {
             sign,
             exp: i32::try_from(exp_raw).unwrap_or(0).wrapping_sub(127),
-            sig: u64::from(frac | 0x0080_0000),
+            sig: u64::from(frac.wrapping_add(0x0080_0000)),
         })
     }
 }
@@ -530,7 +537,7 @@ fn unpack_f64(bits: u64) -> Unpacked {
         Unpacked::Finite(Finite {
             sign,
             exp: i32::try_from(exp_raw).unwrap_or(0).wrapping_sub(1023),
-            sig: frac | 0x0010_0000_0000_0000,
+            sig: frac.wrapping_add(0x0010_0000_0000_0000),
         })
     }
 }
@@ -749,7 +756,7 @@ pub(crate) fn fdiv_f32(lhs: u32, rhs: u32, rmode: FpRoundingMode, dn: bool) -> u
         | (Unpacked::Zero(sa), Unpacked::Finite(Finite { sign: sb, .. })) => zero_f32(sa ^ sb),
         (Unpacked::Finite(mut a), Unpacked::Finite(b)) => {
             let mut exp = a.exp.wrapping_sub(b.exp);
-            if a.sig < b.sig {
+            if matches!(a.sig.cmp(&b.sig), Ordering::Less) {
                 a.sig <<= 1;
                 exp = exp.wrapping_sub(1);
             }
@@ -776,7 +783,7 @@ pub(crate) fn fdiv_f64(lhs: u64, rhs: u64, rmode: FpRoundingMode, dn: bool) -> u
         | (Unpacked::Zero(sa), Unpacked::Finite(Finite { sign: sb, .. })) => zero_f64(sa ^ sb),
         (Unpacked::Finite(mut a), Unpacked::Finite(b)) => {
             let mut exp = a.exp.wrapping_sub(b.exp);
-            if a.sig < b.sig {
+            if matches!(a.sig.cmp(&b.sig), Ordering::Less) {
                 a.sig <<= 1;
                 exp = exp.wrapping_sub(1);
             }
@@ -882,11 +889,7 @@ fn fma_finite_f32(a: Finite, n: Finite, m: Finite, rmode: FpRoundingMode) -> u32
     let res_exp = hi_exp
         .wrapping_add(1)
         .wrapping_sub(i32::try_from(lz).unwrap_or(0));
-    let sig128 = if lz < 101 {
-        shift_right_jam_u128(res, 101u32.wrapping_sub(lz))
-    } else {
-        res << lz.wrapping_sub(101)
-    };
+    let sig128 = shift_right_jam_u128(res, 101u32.wrapping_sub(lz));
     round_pack_f32(hi_sign, res_exp, u64::try_from(sig128).unwrap_or(0), rmode)
 }
 
@@ -1039,8 +1042,8 @@ pub(crate) fn fcvt_f32_to_f64(bits: u32, dn: bool) -> u64 {
             DEFAULT_NAN_F64
         } else {
             (u64::from(bits >> 31) << 63)
-                | DEFAULT_NAN_F64
-                | (u64::from(bits & PAYLOAD_MASK_F32) << 29)
+                .wrapping_add(DEFAULT_NAN_F64)
+                .wrapping_add(u64::from(bits & PAYLOAD_MASK_F32) << 29)
         };
     }
     f64::from(f32::from_bits(bits)).to_bits()
@@ -1054,7 +1057,7 @@ pub(crate) fn fcvt_f64_to_f32(bits: u64, rmode: FpRoundingMode, dn: bool) -> u32
         } else {
             let sign = if (bits & SIGN_F64) != 0 { SIGN_F32 } else { 0 };
             let payload = u32::try_from((bits >> 29) & u64::from(PAYLOAD_MASK_F32)).unwrap_or(0);
-            sign | DEFAULT_NAN_F32 | payload
+            sign.wrapping_add(DEFAULT_NAN_F32).wrapping_add(payload)
         };
     }
     match unpack_f64(bits) {
@@ -1071,10 +1074,10 @@ fn mag_to_f32(sign: bool, mag: u64, rmode: FpRoundingMode) -> u32 {
     }
     let lz = mag.leading_zeros();
     let exp = 63i32.wrapping_sub(i32::try_from(lz).unwrap_or(0));
-    let sig = if lz < 37 {
-        shift_right_jam_u64(mag, 37u32.wrapping_sub(lz))
+    let sig = if let Some(shift) = lz.checked_sub(37) {
+        mag << shift
     } else {
-        mag << lz.wrapping_sub(37)
+        shift_right_jam_u64(mag, 37u32.wrapping_sub(lz))
     };
     round_pack_f32(sign, exp, sig, rmode)
 }
@@ -1086,10 +1089,10 @@ fn mag_to_f64(sign: bool, mag: u64, rmode: FpRoundingMode) -> u64 {
     }
     let lz = mag.leading_zeros();
     let exp = 63i32.wrapping_sub(i32::try_from(lz).unwrap_or(0));
-    let sig = if lz < 8 {
-        shift_right_jam_u64(mag, 8u32.wrapping_sub(lz))
+    let sig = if let Some(shift) = lz.checked_sub(8) {
+        mag << shift
     } else {
-        mag << lz.wrapping_sub(8)
+        shift_right_jam_u64(mag, 8u32.wrapping_sub(lz))
     };
     round_pack_f64(sign, exp, sig, rmode)
 }
@@ -1100,7 +1103,7 @@ pub(crate) fn int_to_f32(raw: u64, int_64: bool, signed: bool, rmode: FpRounding
         (false, true) => {
             let [b0, b1, b2, b3, ..] = raw.to_le_bytes();
             let v = i32::from_le_bytes([b0, b1, b2, b3]);
-            mag_to_f32(v < 0, u64::from(v.unsigned_abs()), rmode)
+            mag_to_f32(v.is_negative(), u64::from(v.unsigned_abs()), rmode)
         }
         (false, false) => {
             let [b0, b1, b2, b3, ..] = raw.to_le_bytes();
@@ -1112,7 +1115,7 @@ pub(crate) fn int_to_f32(raw: u64, int_64: bool, signed: bool, rmode: FpRounding
         }
         (true, true) => {
             let v = raw.cast_signed();
-            mag_to_f32(v < 0, v.unsigned_abs(), rmode)
+            mag_to_f32(v.is_negative(), v.unsigned_abs(), rmode)
         }
         (true, false) => mag_to_f32(false, raw, rmode),
     }
@@ -1124,7 +1127,7 @@ pub(crate) fn int_to_f64(raw: u64, int_64: bool, signed: bool, rmode: FpRounding
         (false, true) => {
             let [b0, b1, b2, b3, ..] = raw.to_le_bytes();
             let v = i32::from_le_bytes([b0, b1, b2, b3]);
-            mag_to_f64(v < 0, u64::from(v.unsigned_abs()), rmode)
+            mag_to_f64(v.is_negative(), u64::from(v.unsigned_abs()), rmode)
         }
         (false, false) => {
             let [b0, b1, b2, b3, ..] = raw.to_le_bytes();
@@ -1136,7 +1139,7 @@ pub(crate) fn int_to_f64(raw: u64, int_64: bool, signed: bool, rmode: FpRounding
         }
         (true, true) => {
             let v = raw.cast_signed();
-            mag_to_f64(v < 0, v.unsigned_abs(), rmode)
+            mag_to_f64(v.is_negative(), v.unsigned_abs(), rmode)
         }
         (true, false) => mag_to_f64(false, raw, rmode),
     }
@@ -1548,5 +1551,239 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn u192_arithmetic_shifts_and_extract() {
+        let u = |hi, mid, lo| U192 { hi, mid, lo };
+        // U192::add carry from mid directly (c1a) and propagated from lo (c1b)
+        assert_eq!(u(1, u64::MAX, 0).add(u(0, 1, 0)), u(2, 0, 0));
+        assert_eq!(u(1, u64::MAX, u64::MAX).add(u(0, 0, 1)), u(2, 0, 0));
+        // U192::sub borrow from mid directly (b1a) and propagated from lo (b1b)
+        assert_eq!(u(2, 0, 0).sub(u(0, 1, 0)), u(1, u64::MAX, 0));
+        assert_eq!(u(2, 0, 0).sub(u(0, 0, 1)), u(1, u64::MAX, u64::MAX));
+
+        // shift_right_jam: shift == 0 and shift >= 192 (hi/mid/lo individually & all zero)
+        assert_eq!(u(1, 2, 3).shift_right_jam(0), u(1, 2, 3));
+        assert_eq!(u(1, 0, 0).shift_right_jam(192), u(0, 0, 1));
+        assert_eq!(u(0, 1, 0).shift_right_jam(192), u(0, 0, 1));
+        assert_eq!(u(0, 0, 1).shift_right_jam(192), u(0, 0, 1));
+        assert_eq!(u(0, 0, 0).shift_right_jam(192), u(0, 0, 0));
+
+        // shift in 1..64: jam bit with odd shifted lo, and high-only lo (jam == 0)
+        assert_eq!(
+            u(0x3, 0x5, 0x7).shift_right_jam(1),
+            u(0x1, (1u64 << 63) | 0x2, (1u64 << 63) | 0x3)
+        );
+        assert_eq!(u(0, 0, 1u64 << 63).shift_right_jam(1), u(0, 0, 1u64 << 62));
+
+        // shift == 64: lo == 0 vs lo != 0 with odd mid
+        assert_eq!(u(5, 3, 0).shift_right_jam(64), u(0, 5, 3));
+        assert_eq!(u(5, 3, 1).shift_right_jam(64), u(0, 5, 3));
+        assert_eq!(u(5, 2, 1).shift_right_jam(64), u(0, 5, 3));
+
+        // shift in 65..127: lo-only jam, mid-only non-jam, and full limb blend with odd lo + jam
+        assert_eq!(u(0, 0, 1).shift_right_jam(65), u(0, 0, 1));
+        assert_eq!(u(0, 1u64 << 63, 0).shift_right_jam(65), u(0, 0, 1u64 << 62));
+        assert_eq!(
+            u(0x3, 0x7, 0x1).shift_right_jam(65),
+            u(0, 0x1, (1u64 << 63) | 0x3)
+        );
+
+        // shift == 128: lo/mid sticky and odd hi + jam
+        assert_eq!(u(2, 0, 0).shift_right_jam(128), u(0, 0, 2));
+        assert_eq!(u(2, 1, 0).shift_right_jam(128), u(0, 0, 3));
+        assert_eq!(u(2, 0, 1).shift_right_jam(128), u(0, 0, 3));
+        assert_eq!(u(3, 0, 1).shift_right_jam(128), u(0, 0, 3));
+
+        // shift in 129..191: hi jam, hi non-jam, odd shifted hi + jam
+        assert_eq!(u(1, 0, 0).shift_right_jam(129), u(0, 0, 1));
+        assert_eq!(
+            u(1u64 << 63, 0, 0).shift_right_jam(129),
+            u(0, 0, 1u64 << 62)
+        );
+        assert_eq!(u(0x7, 0, 0).shift_right_jam(129), u(0, 0, 0x3));
+
+        // leading_zeros & extract_top56_jam across all limb positions
+        assert_eq!(u(0, 1, 0).leading_zeros(), 127);
+        assert_eq!(u(0, 0, 1).leading_zeros(), 191);
+        assert_eq!(u(0, 0, 1).extract_top56_jam(191), 1u64 << 55);
+        assert_eq!(u(0, 0, 1u64 << 55).extract_top56_jam(136), 1u64 << 55);
+
+        // shift_right_jam_u64 / u128 sticky-OR with odd shifted LSB and >=128 shift
+        assert_eq!(shift_right_jam_u64(0b11, 1), 1);
+        assert_eq!(shift_right_jam_u128(0b11, 1), 1);
+        assert_eq!(shift_right_jam_u128(1, 128), 1);
+        assert_eq!(shift_right_jam_u128(0, 128), 0);
+    }
+
+    #[test]
+    fn fma_special_values_and_finite_branches() {
+        let p0_s = 0u32;
+        let n0_s = SIGN_F32;
+        let pinf_s = INF_F32;
+        let ninf_s = SIGN_F32 | INF_F32;
+        let p2_s = 2.0f32.to_bits();
+        let n2_s = (-2.0f32).to_bits();
+
+        // Finite f32: negative * negative -> positive; raw_prod >= 2^47 branch (1.5 * 1.5)
+        assert_eq!(
+            fma_f32(1.0f32.to_bits(), n2_s, (-3.0f32).to_bits(), RN, false),
+            7.0f32.to_bits()
+        );
+        assert_eq!(
+            fma_f32(
+                1.0f32.to_bits(),
+                1.5f32.to_bits(),
+                1.5f32.to_bits(),
+                RN,
+                false
+            ),
+            3.25f32.to_bits()
+        );
+        // Inf and zero special combinations for f32
+        assert_eq!(fma_f32(p0_s, pinf_s, p0_s, RN, false), DEFAULT_NAN_F32);
+        assert_eq!(fma_f32(pinf_s, pinf_s, p2_s, RN, false), pinf_s);
+        assert_eq!(fma_f32(pinf_s, ninf_s, n2_s, RN, false), pinf_s);
+        assert_eq!(fma_f32(pinf_s, ninf_s, p2_s, RN, false), DEFAULT_NAN_F32);
+        assert_eq!(fma_f32(ninf_s, pinf_s, n2_s, RN, false), ninf_s);
+        assert_eq!(fma_f32(ninf_s, ninf_s, n2_s, RN, false), DEFAULT_NAN_F32);
+        assert_eq!(fma_f32(p2_s, ninf_s, n2_s, RN, false), pinf_s);
+        assert_eq!(fma_f32(p2_s, pinf_s, n2_s, RN, false), ninf_s);
+        assert_eq!(fma_f32(p2_s, n2_s, pinf_s, RN, false), ninf_s);
+        assert_eq!(fma_f32(n0_s, n0_s, n2_s, RN, false), p0_s);
+        assert_eq!(fma_f32(n0_s, n0_s, n2_s, RM, false), n0_s);
+        assert_eq!(fma_f32(p0_s, n0_s, p2_s, RN, false), p0_s);
+        assert_eq!(fma_f32(p0_s, n0_s, p2_s, RM, false), n0_s);
+        assert_eq!(fma_f32(n0_s, p0_s, n2_s, RN, false), n0_s);
+        assert_eq!(fma_f32(p0_s, p0_s, p2_s, RM, false), p0_s);
+
+        let p0_d = 0u64;
+        let n0_d = SIGN_F64;
+        let pinf_d = INF_F64;
+        let ninf_d = SIGN_F64 | INF_F64;
+        let p2_d = 2.0f64.to_bits();
+        let n2_d = (-2.0f64).to_bits();
+
+        // Finite f64: negative * negative -> positive
+        assert_eq!(
+            fma_f64(1.0f64.to_bits(), n2_d, (-3.0f64).to_bits(), RN, false),
+            7.0f64.to_bits()
+        );
+        // Inf and zero special combinations for f64
+        assert_eq!(fma_f64(p0_d, pinf_d, p0_d, RN, false), DEFAULT_NAN_F64);
+        assert_eq!(fma_f64(pinf_d, pinf_d, p2_d, RN, false), pinf_d);
+        assert_eq!(fma_f64(pinf_d, ninf_d, n2_d, RN, false), pinf_d);
+        assert_eq!(fma_f64(pinf_d, ninf_d, p2_d, RN, false), DEFAULT_NAN_F64);
+        assert_eq!(fma_f64(ninf_d, pinf_d, n2_d, RN, false), ninf_d);
+        assert_eq!(fma_f64(ninf_d, ninf_d, n2_d, RN, false), DEFAULT_NAN_F64);
+        assert_eq!(fma_f64(p2_d, ninf_d, n2_d, RN, false), pinf_d);
+        assert_eq!(fma_f64(p2_d, pinf_d, n2_d, RN, false), ninf_d);
+        assert_eq!(fma_f64(p2_d, n2_d, pinf_d, RN, false), ninf_d);
+        assert_eq!(fma_f64(n0_d, n0_d, n2_d, RN, false), p0_d);
+        assert_eq!(fma_f64(n0_d, n0_d, n2_d, RM, false), n0_d);
+        assert_eq!(fma_f64(p0_d, n0_d, p2_d, RN, false), p0_d);
+        assert_eq!(fma_f64(p0_d, n0_d, p2_d, RM, false), n0_d);
+        assert_eq!(fma_f64(n0_d, p0_d, n2_d, RN, false), n0_d);
+        assert_eq!(fma_f64(p0_d, p0_d, p2_d, RM, false), p0_d);
+    }
+
+    #[test]
+    fn div_sqrt_mul_sticky_and_signs() {
+        // fmul_f64: (-inf) * (-finite) == +inf and (-inf) * (-inf) == +inf
+        let ninf_d = SIGN_F64 | INF_F64;
+        assert_eq!(fmul_f64(ninf_d, (-1.0f64).to_bits(), RN, false), INF_F64);
+        assert_eq!(fmul_f64(ninf_d, ninf_d, RN, false), INF_F64);
+
+        // fdiv_f64 sticky bit: 17/9 has quot&7==1 & rem!=0; 13/9 has quot&7==0 & rem!=0
+        assert_eq!(
+            fdiv_f64(17.0f64.to_bits(), 9.0f64.to_bits(), RP, false),
+            fdiv_f64(17.0f64.to_bits(), 9.0f64.to_bits(), RZ, false).wrapping_add(1)
+        );
+        assert_eq!(
+            fdiv_f64(13.0f64.to_bits(), 9.0f64.to_bits(), RP, false),
+            fdiv_f64(13.0f64.to_bits(), 9.0f64.to_bits(), RZ, false).wrapping_add(1)
+        );
+
+        // fsqrt_f32 sticky bit (0x3F80_4000 has quot&7==0 & rem!=0) and NaN propagation
+        assert_eq!(
+            fsqrt_f32(0x3F80_4000, RP, false),
+            fsqrt_f32(0x3F80_4000, RZ, false).wrapping_add(1)
+        );
+        assert_eq!(fsqrt_f32(0x7F80_0123, RN, false), 0x7FC0_0123);
+        assert_eq!(fsqrt_f32(0x7F80_0123, RN, true), DEFAULT_NAN_F32);
+
+        // fsqrt_f64 odd exponent (2.0), sticky OR with quot&7==1 (0x3FF0_0000_0600_0001),
+        // sticky !=0 with quot&7==0 (0x3FF0_0000_1000_0000), and NaN propagation
+        assert_eq!(
+            fsqrt_f64(2.0f64.to_bits(), RN, false),
+            2.0f64.sqrt().to_bits()
+        );
+        let x_odd = 0x3FF0_0000_0600_0001u64;
+        assert_eq!(
+            fsqrt_f64(x_odd, RP, false),
+            fsqrt_f64(x_odd, RZ, false).wrapping_add(1)
+        );
+        let x_zero = 0x3FF0_0000_1000_0000u64;
+        assert_eq!(
+            fsqrt_f64(x_zero, RP, false),
+            fsqrt_f64(x_zero, RZ, false).wrapping_add(1)
+        );
+        assert_eq!(
+            fsqrt_f64(0x7FF0_0000_0000_0123, RN, false),
+            0x7FF8_0000_0000_0123
+        );
+        assert_eq!(fsqrt_f64(0x7FF0_0000_0000_0123, RN, true), DEFAULT_NAN_F64);
+    }
+
+    #[test]
+    fn fcvt_int_and_minmax_second_snan() {
+        // Positive NaN f64 -> f32 preserves sign bit == 0
+        assert_eq!(
+            fcvt_f64_to_f32(0x7FF8_2468_A000_0000, RN, false),
+            0x7FC1_2345
+        );
+
+        // int_to_f32 / int_to_f64 boundary values (0, small, lz < 37 / lz < 8, negative)
+        assert_eq!(int_to_f32(0, false, true, RN), 0);
+        assert_eq!(int_to_f32(0, true, true, RN), 0);
+        assert_eq!(int_to_f32(1u64 << 30, true, false, RN), 0x4E80_0000);
+        assert_eq!(int_to_f32((1u64 << 30) | 1, true, false, RP), 0x4E80_0001);
+        assert_eq!(
+            int_to_f32(u64::from((-5i32).cast_unsigned()), false, true, RN),
+            (-5.0f32).to_bits()
+        );
+        assert_eq!(
+            int_to_f32((-5i64).cast_unsigned(), true, true, RN),
+            (-5.0f32).to_bits()
+        );
+
+        assert_eq!(int_to_f64(0, false, true, RN), 0);
+        assert_eq!(int_to_f64(0, true, true, RN), 0);
+        assert_eq!(
+            int_to_f64(1u64 << 60, true, false, RN),
+            0x43B0_0000_0000_0000
+        );
+        assert_eq!(
+            int_to_f64((1u64 << 60) | 1, true, false, RP),
+            0x43B0_0000_0000_0001
+        );
+        assert_eq!(
+            int_to_f64(u64::from((-5i32).cast_unsigned()), false, true, RN),
+            (-5.0f64).to_bits()
+        );
+        assert_eq!(
+            int_to_f64((-5i64).cast_unsigned(), true, true, RN),
+            (-5.0f64).to_bits()
+        );
+
+        // FMINNM / FMAXNM with sNaN on 2nd operand (f32 and f64)
+        let five_s = 5.0f32.to_bits();
+        let snan_s = 0x7F80_0123u32;
+        assert_eq!(fmin_f32(five_s, snan_s, true, false), snan_s | QNAN_BIT_F32);
+        let five_d = 5.0f64.to_bits();
+        let snan_d = 0x7FF0_0000_0000_0777u64;
+        assert_eq!(fmax_f64(five_d, snan_d, true, false), snan_d | QNAN_BIT_F64);
+        assert_eq!(fmin_f64(five_d, snan_d, true, false), snan_d | QNAN_BIT_F64);
     }
 }

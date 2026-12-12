@@ -141,6 +141,8 @@ pub enum OsVmError {
     },
     /// Internal arena protection mutex was poisoned by a panicked thread.
     LockPoisoned,
+    /// Arena does not share physical DRAM backing with guest RAM (`[B6]`).
+    SharedPhysicalBackingRequired,
     /// Underlying OS virtual-memory call failed.
     OsCallFailed {
         /// Static operation name.
@@ -198,6 +200,9 @@ impl fmt::Display for OsVmError {
                 "virtual-memory access violation at offset={offset:#x} len={len:#x}"
             ),
             Self::LockPoisoned => f.write_str("fastmem arena protection lock poisoned"),
+            Self::SharedPhysicalBackingRequired => {
+                f.write_str("fastmem arena does not share physical backing with guest DRAM")
+            }
             Self::OsCallFailed { op, code } => {
                 write!(f, "OS virtual-memory call {op} failed with code {code}")
             }

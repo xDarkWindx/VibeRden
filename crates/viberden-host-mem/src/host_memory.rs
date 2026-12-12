@@ -1,6 +1,7 @@
 //! Session-owned [`HostMemory`] and SPSC [`HostMemoryAccessGuard`] (`[B1]`–`[B4]`, `[B9]`).
 
 use std::collections::BTreeSet;
+use std::ffi::c_void;
 use std::fmt;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -323,9 +324,32 @@ impl<T, L> HostMemory<T, L> {
     }
 
     /// Constructs a [`HostMemory`] from `config`, a pre-allocated [`DeviceMemory`], and an
-    /// attached [`FastmemArena`] (`D21`), failing closed if `arena.host_page_size()` differs
-    /// from `config.host_page_size`.
+    /// attached [`FastmemArena`] for active JIT fastmem execution (`[B6]`, `D21`).
+    ///
+    /// Fails closed with [`HostMemoryError::FastmemSharedBackingUnsupported`] when `arena` does
+    /// not share physical backing with [`DeviceMemory`], or [`HostMemoryError::InvalidAlignment`]
+    /// when `arena.host_page_size()` differs from `config.host_page_size`.
     pub fn with_fastmem(
+        config: HostMemoryConfig,
+        device_mem: DeviceMemory,
+        translator: T,
+        lander: L,
+        arena: Arc<FastmemArena>,
+    ) -> Result<Self, HostMemoryError> {
+        if !arena.shares_physical_backing() {
+            return Err(HostMemoryError::FastmemSharedBackingUnsupported);
+        }
+        Self::with_protection_mirror(config, device_mem, translator, lander, arena)
+    }
+
+    /// Constructs a [`HostMemory`] from `config`, a pre-allocated [`DeviceMemory`], and a
+    /// [`crate::FastmemBackingMode::ProtectionMirrorOnly`] [`FastmemArena`] for OS
+    /// protection-table mirroring while keeping all RAM access on software translation
+    /// (`DeviceMemory` + `HostCpuMemoryAdapter`, `[B6]`, `[D30]`).
+    ///
+    /// Fails closed with [`HostMemoryError::InvalidAlignment`] when `arena.host_page_size()`
+    /// differs from `config.host_page_size`.
+    pub fn with_protection_mirror(
         config: HostMemoryConfig,
         device_mem: DeviceMemory,
         translator: T,
@@ -395,10 +419,34 @@ impl<T, L> HostMemory<T, L> {
         })
     }
 
-    /// Returns the optional attached [`FastmemArena`] (`D21`).
+    /// Returns the attached active fastmem [`FastmemArena`] only when it shares physical DRAM
+    /// backing with [`DeviceMemory`] (`[B6]`). Returns `None` when unattached or in
+    /// protection-mirror-only mode.
     #[must_use]
     pub fn fastmem_arena(&self) -> Option<&Arc<FastmemArena>> {
+        self.fastmem
+            .as_ref()
+            .filter(|binding| binding.arena.shares_physical_backing())
+            .map(|binding| &binding.arena)
+    }
+
+    /// Returns the optional [`FastmemArena`] attached for OS protection-table mirroring
+    /// (`[B6]`, `[D30]`).
+    #[must_use]
+    pub fn protection_mirror(&self) -> Option<&Arc<FastmemArena>> {
         self.fastmem.as_ref().map(|binding| &binding.arena)
+    }
+
+    /// Returns the active fastmem base pointer only when a shared-backing [`FastmemArena`] is
+    /// attached (`[B6]`). Fails closed with [`HostMemoryError::FastmemSharedBackingUnsupported`]
+    /// otherwise.
+    pub fn active_fastmem_arena_ptr(&self) -> Result<*mut c_void, HostMemoryError> {
+        let Some(arena) = self.fastmem_arena() else {
+            return Err(HostMemoryError::FastmemSharedBackingUnsupported);
+        };
+        arena
+            .active_fastmem_ptr()
+            .map_err(|_| HostMemoryError::FastmemSharedBackingUnsupported)
     }
 
     /// Returns the current [`AdmissionState`].

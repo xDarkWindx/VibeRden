@@ -27,8 +27,8 @@ pub use exclusive::{
     EXCLUSIVE_GRANULE_BYTES, ExclusiveCommitHook, ExclusiveReservation, PhysicalExclusiveMonitor,
 };
 pub use fastmem::{
-    FastmemArena, HostPageProtectionTable, HostPageTransition, arena_release_failures,
-    live_arena_count,
+    FastmemArena, FastmemBackingMode, HostPageProtectionTable, HostPageTransition,
+    arena_release_failures, live_arena_count,
 };
 pub use host_memory::{HostMemory, HostMemoryAccessGuard};
 pub use os_vm::{

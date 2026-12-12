@@ -83,6 +83,9 @@ pub enum HostMemoryError {
         /// Writer whose queue lacked capacity.
         writer: WriterId,
     },
+    /// Standalone anonymous [`crate::FastmemArena`] cannot be attached as active fastmem RAM
+    /// because it does not share physical backing with [`crate::DeviceMemory`] (`[B6]`).
+    FastmemSharedBackingUnsupported,
     /// Coherence failure during `land-first` or retry exhaustion.
     CoherenceFault(CoherenceFaultKind),
     /// Underlying `PageLedger` error.
@@ -161,6 +164,9 @@ impl fmt::Display for HostMemoryError {
                 write!(f, "producer scratch pool full (limit={limit})")
             }
             Self::WriteLogFull { writer } => write!(f, "write log full for {writer:?}"),
+            Self::FastmemSharedBackingUnsupported => f.write_str(
+                "fastmem requires shared physical DRAM backing; standalone anonymous arena is unsupported",
+            ),
             Self::CoherenceFault(kind) => write!(f, "host memory coherence fault: {kind}"),
             Self::Ledger(err) => write!(f, "page ledger error: {err}"),
             Self::WriteLog(err) => write!(f, "write log error: {err}"),

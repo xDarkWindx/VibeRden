@@ -42,16 +42,27 @@ pub(crate) fn record_arena_release_failure_for_test() {
     ARENA_RELEASE_FAILURES.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Physical backing relationship between a [`FastmemArena`] and guest DRAM (`[B6]`, `[D30]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FastmemBackingMode {
+    /// Standalone anonymous virtual reservation mirroring OS page protections only; does **not**
+    /// alias [`crate::DeviceMemory`] physical RAM and therefore cannot serve as an active JIT
+    /// fastmem backing pointer.
+    ProtectionMirrorOnly,
+}
+
 /// Owned, pinned power-of-two host virtual-memory reservation backing fastmem (`[R3]`).
 ///
-/// Exposes [`Self::arena_ptr`], [`Self::address_space_bits`], and [`Self::arena_size`] matching
-/// the `FastmemArenaOwner` contract without coupling `viberden-host-mem` to
-/// `viberden-cpu-dynarmic`.
+/// Standalone arenas reserve anonymous OS virtual memory in
+/// [`FastmemBackingMode::ProtectionMirrorOnly`] mode and fail closed on
+/// [`Self::active_fastmem_ptr`] until shared physical DRAM backing is implemented (`[B6]`).
 pub struct FastmemArena {
     base: NonNull<u8>,
+    base_addr: usize,
     address_space_bits: u32,
     arena_size: u64,
     host_page_size: HostPageSize,
+    backing_mode: FastmemBackingMode,
     /// Leaf lock (`3c`) serializing commit/uncommit/protect and checked host accesses.
     /// Absent entries are uncommitted (`NoAccess`).
     committed_pages: Mutex<BTreeMap<HostPageIndex, VmProtect>>,
@@ -72,6 +83,7 @@ impl fmt::Debug for FastmemArena {
             .field("address_space_bits", &self.address_space_bits)
             .field("arena_size", &self.arena_size)
             .field("host_page_size", &self.host_page_size)
+            .field("backing_mode", &self.backing_mode)
             .finish_non_exhaustive()
     }
 }
@@ -91,20 +103,50 @@ impl FastmemArena {
         }
         let size_usize = to_usize(arena_size)?;
         let base = reserve_virtual_range(size_usize)?;
+        let base_addr = base.addr().get();
         LIVE_ARENA_COUNT.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             base,
+            base_addr,
             address_space_bits,
             arena_size,
             host_page_size,
+            backing_mode: FastmemBackingMode::ProtectionMirrorOnly,
             committed_pages: Mutex::new(BTreeMap::new()),
         })
     }
 
-    /// Returns the pinned non-null base pointer of the virtual-memory reservation (`[R3]`).
+    /// Returns the physical backing mode of this arena (`[B6]`, `[D30]`).
     #[must_use]
-    pub const fn arena_ptr(&self) -> *mut c_void {
-        self.base.as_ptr().cast::<c_void>()
+    pub const fn backing_mode(&self) -> FastmemBackingMode {
+        self.backing_mode
+    }
+
+    /// Returns `true` only if this arena shares physical DRAM backing with guest RAM (`[B6]`).
+    #[must_use]
+    pub const fn shares_physical_backing(&self) -> bool {
+        match self.backing_mode {
+            FastmemBackingMode::ProtectionMirrorOnly => false,
+        }
+    }
+
+    /// Returns the pinned non-null base pointer for active JIT fastmem execution only if this
+    /// arena shares physical DRAM backing with guest RAM (`[B6]`, `[R3]`).
+    ///
+    /// Fails closed with [`OsVmError::SharedPhysicalBackingRequired`] when
+    /// `!self.shares_physical_backing()`.
+    pub fn active_fastmem_ptr(&self) -> Result<*mut c_void, OsVmError> {
+        if !self.shares_physical_backing() {
+            return Err(OsVmError::SharedPhysicalBackingRequired);
+        }
+        Ok(self.base.as_ptr().cast::<c_void>())
+    }
+
+    /// Returns the raw base address of the virtual reservation for alignment and diagnostic checks
+    /// without handing out a dereferenceable RAM pointer (`[B6]`).
+    #[must_use]
+    pub const fn reservation_base_addr(&self) -> usize {
+        self.base_addr
     }
 
     /// Returns the virtual address-space width in bits (`12..=48`, `[R3]`).

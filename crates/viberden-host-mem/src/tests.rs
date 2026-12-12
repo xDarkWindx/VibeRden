@@ -25,10 +25,10 @@ use crate::host_memory::{has_content_epoch_headroom, prevalidate_ledger_range};
 use crate::os_vm::to_usize;
 use crate::{
     AdmissionState, DeviceMemory, EXCLUSIVE_GRANULE_BYTES, ExclusiveCommitHook,
-    ExclusiveReservation, FastmemArena, FlatGuestMap, GuestAddressTranslator, GuestPagePerms,
-    HostCpuMemoryAdapter, HostMemory, HostMemoryConfig, HostMemoryError, HostPageProtectionTable,
-    HostPageTransition, ICACHE_OP_QUEUE_CAP, LandOutcome, LandRequest, MAX_ADDRESS_SPACE_BITS,
-    MIN_ADDRESS_SPACE_BITS, NoopProducerLander, OsVmError, PendingIcacheOp,
+    ExclusiveReservation, FastmemArena, FastmemBackingMode, FlatGuestMap, GuestAddressTranslator,
+    GuestPagePerms, HostCpuMemoryAdapter, HostMemory, HostMemoryConfig, HostMemoryError,
+    HostPageProtectionTable, HostPageTransition, ICACHE_OP_QUEUE_CAP, LandOutcome, LandRequest,
+    MAX_ADDRESS_SPACE_BITS, MIN_ADDRESS_SPACE_BITS, NoopProducerLander, OsVmError, PendingIcacheOp,
     PhysicalExclusiveMonitor, PreparedFlatMap, PreparedFlatUnmap, ProducerLander,
     ProducerScratchPool, VaProtectionUpdate, VmProtect, arena_release_failures, live_arena_count,
     probe_allocation_granularity, probe_host_page_size, validate_address_space_bits,
@@ -3056,6 +3056,10 @@ fn fastmem_arena_invalid_bits_and_failure_counter() {
 
 /// `1.3.1c`: `FastmemArena` reserve, commit, RW->RO->NoAccess->RW protect, checked read/write,
 /// uncommit, bounds/alignment rejections, and clean drop without VEH/`sigaction`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Covers full FastmemArena reserve/commit/protect/uncommit/drop lifecycle."
+)]
 #[test]
 fn fastmem_arena_os_protect_and_no_veh_sigaction() {
     let live_before = live_arena_count();
@@ -3068,7 +3072,16 @@ fn fastmem_arena_os_protect_and_no_veh_sigaction() {
     assert_eq!(live_arena_count(), live_before.saturating_add(2));
     drop(arena_second);
     assert_eq!(live_arena_count(), live_before.saturating_add(1));
-    assert!(!arena.arena_ptr().is_null());
+    assert_ne!(arena.reservation_base_addr(), 0);
+    assert_eq!(
+        u64::try_from(arena.reservation_base_addr()).unwrap() % hp,
+        0
+    );
+    assert_eq!(
+        arena.active_fastmem_ptr(),
+        Err(OsVmError::SharedPhysicalBackingRequired)
+    );
+    assert_ne!(OsVmError::SharedPhysicalBackingRequired.to_string(), "");
     assert_eq!(arena.address_space_bits(), 18);
     assert_eq!(arena.arena_size(), 1_u64 << 18);
     assert_eq!(arena.host_page_size(), host_page);
@@ -3563,7 +3576,7 @@ fn d21_with_fastmem_rejects_mismatched_host_page_size() {
     };
     let bad_cfg = fastmem_test_config(dram_pages, mismatched_ps);
     let bad_dram = DeviceMemory::new_aligned(bad_cfg.dram_bytes, bad_cfg.host_page_size).unwrap();
-    let err = HostMemory::with_fastmem(
+    let err = HostMemory::with_protection_mirror(
         bad_cfg,
         bad_dram,
         FlatGuestMap::new(),
@@ -3572,6 +3585,92 @@ fn d21_with_fastmem_rejects_mismatched_host_page_size() {
     )
     .unwrap_err();
     assert_eq!(err, HostMemoryError::InvalidAlignment { align: hp });
+}
+
+/// `[B6]` + `[D30]`: `HostMemory::with_fastmem` fails closed for standalone anonymous arenas,
+/// `arena.active_fastmem_ptr()` fails closed, and `HostMemory::with_protection_mirror` keeps
+/// `fastmem_arena()` as `None` while software reads/writes via `open_producer_view` succeed.
+#[test]
+fn b6_standalone_fastmem_rejected_and_protection_mirror_uses_software_ram() {
+    let arena = Arc::new(FastmemArena::new(18).unwrap());
+    assert_eq!(
+        arena.backing_mode(),
+        FastmemBackingMode::ProtectionMirrorOnly
+    );
+    assert!(!arena.shares_physical_backing());
+    assert_eq!(
+        arena.active_fastmem_ptr(),
+        Err(OsVmError::SharedPhysicalBackingRequired)
+    );
+    assert_ne!(
+        HostMemoryError::FastmemSharedBackingUnsupported.to_string(),
+        ""
+    );
+
+    let hp = arena.host_page_size();
+    let dram_pages = hp.guest_pages_per_host_page().saturating_mul(2);
+    let cfg = fastmem_test_config(dram_pages, hp);
+    let dram = DeviceMemory::new_aligned(cfg.dram_bytes, cfg.host_page_size).unwrap();
+    let err = HostMemory::with_fastmem(
+        cfg,
+        dram,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap_err();
+    assert_eq!(err, HostMemoryError::FastmemSharedBackingUnsupported);
+
+    let dram2 = DeviceMemory::new_aligned(cfg.dram_bytes, cfg.host_page_size).unwrap();
+    let host = HostMemory::with_protection_mirror(
+        cfg,
+        dram2,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap();
+    assert!(host.fastmem_arena().is_none());
+    assert!(Arc::ptr_eq(host.protection_mirror().unwrap(), &arena));
+    assert_eq!(
+        host.active_fastmem_arena_ptr(),
+        Err(HostMemoryError::FastmemSharedBackingUnsupported)
+    );
+
+    let writer = WriterId::CpuCore(0);
+    host.register_writer(writer).unwrap();
+    let pages_1hp = hp.guest_pages_per_host_page();
+    let hp_bytes = hp.get();
+    host.apply_va_mapping_change(
+        &[(GuestPAddr::new(0), ByteLen::new(hp_bytes))],
+        &[va_update(0, hp_bytes, Some(GuestPagePerms::READ_WRITE))],
+        MappingEpoch::new(1),
+        |t| {
+            t.prepare_map_pages(
+                GuestVAddr::new(0),
+                GuestPAddr::new(0),
+                pages_1hp,
+                GuestPagePerms::READ_WRITE,
+            )
+        },
+        |_t, p| {
+            let _ = p.commit();
+        },
+    )
+    .unwrap();
+
+    let payload = [0xDE_u8, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33, 0x44];
+    let mut guard = host.open_producer_view(writer).unwrap();
+    guard
+        .write_bytes(GuestVAddr::new(0), writer, &payload)
+        .unwrap();
+    let mut readback = [0_u8; 8];
+    guard.read_bytes(GuestVAddr::new(0), &mut readback).unwrap();
+    assert_eq!(readback, payload);
+    assert_eq!(
+        read_phys_vec(host.device_memory(), GuestPAddr::new(0), 8),
+        payload
+    );
 }
 
 fn va_update(va: u64, len: u64, perms: Option<GuestPagePerms>) -> VaProtectionUpdate {
@@ -3597,7 +3696,7 @@ fn make_fastmem_host(
         .saturating_mul(host_pages_dram);
     let cfg = fastmem_test_config(dram_pages, hp);
     let dram = DeviceMemory::new_aligned(cfg.dram_bytes, cfg.host_page_size).unwrap();
-    let host = HostMemory::with_fastmem(
+    let host = HostMemory::with_protection_mirror(
         cfg,
         dram,
         FlatGuestMap::new(),
@@ -3628,7 +3727,8 @@ fn apply_va_only_update(
 #[test]
 fn d21_host_memory_with_fastmem_lifecycle_and_drain_disarm() {
     let (host, arena, hp_bytes) = make_fastmem_host(18, 4);
-    assert!(Arc::ptr_eq(host.fastmem_arena().unwrap(), &arena));
+    assert!(host.fastmem_arena().is_none());
+    assert!(Arc::ptr_eq(host.protection_mirror().unwrap(), &arena));
 
     let last_va = arena.arena_size().saturating_sub(hp_bytes);
     let pages_2hp = arena

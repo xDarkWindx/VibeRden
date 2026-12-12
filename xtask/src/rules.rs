@@ -841,14 +841,44 @@ const REQUIRED_WORKSPACE_CRATES: [&str; 2] = ["viberden-policy", "viberden-cli"]
 /// `x86_64-pc-windows-msvc` without a native MSVC toolchain (`docs/tools.md` §1 item 3).
 const WINDOWS_BRIDGE_EXCLUDED_CRATES: [&str; 1] = ["viberden-cpu-dynarmic"];
 
-pub(crate) fn select_windows_non_pure_cross_check_crates<'a>(
+/// Non-pure workspace crates that expose optional C/C++ bridge features (such as `viberden-cli`'s
+/// default `dynarmic` feature) and therefore must be cross-checked on `x86_64-pc-windows-msvc`
+/// with `--no-default-features` so Linux->Windows checks never invoke C++/MSVC `build.rs`.
+const WINDOWS_NO_DEFAULT_FEATURES_CRATES: [&str; 1] = ["viberden-cli"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowsNonPureCrossCheckPlan<'a> {
+    pub(crate) all_features: Vec<&'a str>,
+    pub(crate) no_default_features: Vec<&'a str>,
+}
+
+impl WindowsNonPureCrossCheckPlan<'_> {
+    pub(crate) fn total_count(&self) -> usize {
+        self.all_features
+            .len()
+            .saturating_add(self.no_default_features.len())
+    }
+}
+
+pub(crate) fn plan_windows_non_pure_cross_check<'a>(
     non_pure_crates: &[&'a str],
-) -> Vec<&'a str> {
-    non_pure_crates
-        .iter()
-        .copied()
-        .filter(|name| !WINDOWS_BRIDGE_EXCLUDED_CRATES.contains(name))
-        .collect()
+) -> WindowsNonPureCrossCheckPlan<'a> {
+    let mut all_features = Vec::new();
+    let mut no_default_features = Vec::new();
+    for &name in non_pure_crates {
+        if WINDOWS_BRIDGE_EXCLUDED_CRATES.contains(&name) {
+            continue;
+        }
+        if WINDOWS_NO_DEFAULT_FEATURES_CRATES.contains(&name) {
+            no_default_features.push(name);
+        } else {
+            all_features.push(name);
+        }
+    }
+    WindowsNonPureCrossCheckPlan {
+        all_features,
+        no_default_features,
+    }
 }
 
 pub(crate) fn validate_required_workspace_crates(member_names: &[&str]) -> Result<(), String> {
@@ -1130,9 +1160,8 @@ mod tests {
         find_forbidden_pure_deps, find_untracked_rust_or_workspace_files,
         format_replay_stage_failure, has_tracked_or_workspace_changes, is_forbidden_tracked_path,
         parse_args, parse_cargo_test_counts, parse_crate_manifest, parse_replay_stage_output,
-        parse_workspace_members, select_mutants_diff_args,
-        select_windows_non_pure_cross_check_crates, strip_toml_comment, usage,
-        validate_required_workspace_crates,
+        parse_workspace_members, plan_windows_non_pure_cross_check, select_mutants_diff_args,
+        strip_toml_comment, usage, validate_required_workspace_crates,
     };
 
     fn args(items: &[&str]) -> Vec<String> {
@@ -1865,19 +1894,20 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
     #[test]
     fn windows_cross_check_filter_required_crates_and_replay_failure_hint() {
-        assert_eq!(
-            select_windows_non_pure_cross_check_crates(&[
-                "viberden-gpu-vk",
-                "viberden-cpu-dynarmic",
-                "viberden-cli",
-                "xtask",
-            ]),
-            vec!["viberden-gpu-vk", "viberden-cli", "xtask"]
-        );
-        assert_eq!(
-            select_windows_non_pure_cross_check_crates(&["viberden-cpu-dynarmic"]),
-            Vec::<&str>::new()
-        );
+        let plan = plan_windows_non_pure_cross_check(&[
+            "viberden-gpu-vk",
+            "viberden-cpu-dynarmic",
+            "viberden-cli",
+            "xtask",
+        ]);
+        assert_eq!(plan.all_features, vec!["viberden-gpu-vk", "xtask"]);
+        assert_eq!(plan.no_default_features, vec!["viberden-cli"]);
+        assert_eq!(plan.total_count(), 3);
+
+        let empty_plan = plan_windows_non_pure_cross_check(&["viberden-cpu-dynarmic"]);
+        assert_eq!(empty_plan.all_features, Vec::<&str>::new());
+        assert_eq!(empty_plan.no_default_features, Vec::<&str>::new());
+        assert_eq!(empty_plan.total_count(), 0);
 
         assert_eq!(
             validate_required_workspace_crates(&[

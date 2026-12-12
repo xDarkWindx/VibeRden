@@ -6,10 +6,20 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["dynarmic"]
+dynarmic = ["dep:viberden-cpu-dynarmic"]
+
 [dependencies]
 viberden-build-info = { path = "../viberden-build-info" }
+viberden-cpu-dynarmic = { path = "../viberden-cpu-dynarmic", optional = true }
+viberden-cpu-interp = { path = "../viberden-cpu-interp" }
+viberden-cpu-oracle = { path = "../viberden-cpu-oracle" }
 viberden-gpu-core = { path = "../viberden-gpu-core" }
 viberden-gpu-vk = { path = "../viberden-gpu-vk" }
+viberden-hos = { path = "../viberden-hos" }
+viberden-host-mem = { path = "../viberden-host-mem" }
+viberden-hw-spec = { path = "../viberden-hw-spec" }
 viberden-policy = { path = "../viberden-policy" }
 viberden-types = { path = "../viberden-types" }
 

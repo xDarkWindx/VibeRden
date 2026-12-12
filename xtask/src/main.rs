@@ -19,12 +19,12 @@ use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use controlled_build::{build_controlled_cli, clear_confirmation_env, maybe_run_as_rustc_wrapper};
 use rules::{
     BuildCliOptions, CheckOptions, CliCommand, CrateLayer, CrateManifestInfo, ReplayStageSummary,
-    TestSummary, check_mutants_outcomes, check_tracked_paths_nul, find_forbidden_pure_deps,
-    find_untracked_rust_or_workspace_files, format_replay_stage_failure, format_test_stage_failure,
-    has_tracked_or_workspace_changes, parse_args, parse_cargo_test_counts, parse_crate_manifest,
-    parse_replay_stage_output, parse_workspace_members, select_mutants_diff_args,
-    select_windows_non_pure_cross_check_crates, self_test_target_dir, usage,
-    validate_required_workspace_crates,
+    TestSummary, WindowsNonPureCrossCheckPlan, check_mutants_outcomes, check_tracked_paths_nul,
+    find_forbidden_pure_deps, find_untracked_rust_or_workspace_files, format_replay_stage_failure,
+    format_test_stage_failure, has_tracked_or_workspace_changes, parse_args,
+    parse_cargo_test_counts, parse_crate_manifest, parse_replay_stage_output,
+    parse_workspace_members, plan_windows_non_pure_cross_check, select_mutants_diff_args,
+    self_test_target_dir, usage, validate_required_workspace_crates,
 };
 
 const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
@@ -318,28 +318,39 @@ fn run_cross_check_pure(
     run_status(cargo, &args, root)
 }
 
-fn run_cross_check_non_pure(
+fn run_cross_check_non_pure_group(
     root: &Path,
     cargo: &str,
     target: &str,
-    non_pure_crates: &[&str],
+    crates: &[&str],
+    feature_flag: &str,
 ) -> Result<(), String> {
-    if non_pure_crates.is_empty() {
+    if crates.is_empty() {
         return Ok(());
     }
-    let mut args = vec![
-        "clippy",
-        "--all-targets",
-        "--all-features",
-        "--target",
-        target,
-    ];
-    for pkg in non_pure_crates {
+    let mut args = vec!["clippy", "--all-targets", feature_flag, "--target", target];
+    for pkg in crates {
         args.push("-p");
         args.push(pkg);
     }
     args.extend(["--", "-D", "warnings"]);
     run_status(cargo, &args, root)
+}
+
+fn run_cross_check_non_pure(
+    root: &Path,
+    cargo: &str,
+    target: &str,
+    plan: &WindowsNonPureCrossCheckPlan<'_>,
+) -> Result<(), String> {
+    run_cross_check_non_pure_group(root, cargo, target, &plan.all_features, "--all-features")?;
+    run_cross_check_non_pure_group(
+        root,
+        cargo,
+        target,
+        &plan.no_default_features,
+        "--no-default-features",
+    )
 }
 
 fn run_replay_stage(root: &Path, cargo: &str) -> Result<ReplayStageSummary, String> {
@@ -554,7 +565,7 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
         ));
     }
     validate_required_workspace_crates(&member_names)?;
-    let win_non_pure_crates = select_windows_non_pure_cross_check_crates(&non_pure_crates);
+    let win_non_pure_plan = plan_windows_non_pure_cross_check(&non_pure_crates);
 
     let has_dynarmic = members
         .iter()
@@ -583,10 +594,10 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
         out_line(&format!(
             "[windows-only] running {WINDOWS_TARGET} clippy (-D warnings) on {} pure + {} non-pure Rust crate(s)...",
             pure_crates.len(),
-            win_non_pure_crates.len()
+            win_non_pure_plan.total_count()
         ));
         run_cross_check_pure(&root, &cargo, WINDOWS_TARGET, &pure_crates)?;
-        run_cross_check_non_pure(&root, &cargo, WINDOWS_TARGET, &win_non_pure_crates)?;
+        run_cross_check_non_pure(&root, &cargo, WINDOWS_TARGET, &win_non_pure_plan)?;
         emit_bridge_status(has_dynarmic, true);
         out_line("GREEN (windows-only)");
         return Ok(());
@@ -609,12 +620,12 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
         "[5/6] cross-check: validating pure crates (Windows + Android) and non-bridge Rust crates (Windows)...",
     );
     run_cross_check_pure(&root, &cargo, WINDOWS_TARGET, &pure_crates)?;
-    run_cross_check_non_pure(&root, &cargo, WINDOWS_TARGET, &win_non_pure_crates)?;
+    run_cross_check_non_pure(&root, &cargo, WINDOWS_TARGET, &win_non_pure_plan)?;
     run_cross_check_pure(&root, &cargo, ANDROID_TARGET, &pure_crates)?;
     out_line(&format!(
         "      cross-check ok: {} pure crate(s) checked for {WINDOWS_TARGET} and {ANDROID_TARGET}, {} non-pure Rust crate(s) checked for {WINDOWS_TARGET}",
         pure_crates.len(),
-        win_non_pure_crates.len()
+        win_non_pure_plan.total_count()
     ));
 
     out_line("[6/6] replay: running headless synthetic .vrtrace replay + round-trip...");
@@ -636,7 +647,7 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
         summary.passed,
         summary.suites,
         pure_crates.len(),
-        win_non_pure_crates.len()
+        win_non_pure_plan.total_count()
     ));
     Ok(())
 }

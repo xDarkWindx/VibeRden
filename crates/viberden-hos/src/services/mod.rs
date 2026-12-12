@@ -5,6 +5,8 @@
 
 pub mod fsp_srv;
 pub mod sd_fs;
+pub mod set;
+pub mod time;
 
 #[cfg(test)]
 #[expect(
@@ -120,11 +122,16 @@ pub(crate) mod test_harness {
     pub(crate) const TIME_SHM_PADDR: GuestPAddr = GuestPAddr::new(0x8004_0000);
 
     pub(crate) fn make_kernel(platform: PlatformFacts) -> (KernelState, KernelObjectHandle) {
+        let dram_layout = if platform == PlatformFacts::SWITCH2 {
+            DramLayout::Gb12
+        } else {
+            DramLayout::Gb4
+        };
         let config = KernelConfig {
             page_table: PageTableConfig {
                 address_space_kind: AddressSpaceKind::Bit64,
                 platform,
-                dram_layout: DramLayout::Gb4,
+                dram_layout,
                 code_range: RegionBounds::new(
                     GuestVAddr::new(HOS_ASLR_START_39),
                     ByteLen::new(0x20_0000),

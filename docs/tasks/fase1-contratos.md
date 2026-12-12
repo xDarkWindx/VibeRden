@@ -2,7 +2,7 @@
 
 Arquivo de passagem descartável da Etapa 1.0 (`git rm` ao encerrar a preparação da Fase 1).
 Branch isolada: `feat/phase1-contracts` em `E:\GitRepos\VibeRden-wt\phase1-integ` (rebasada em `origin/dev` `c4d7de9`; `E:\GitRepos\VibeRden` na `dev` intacto).
-**Estado:** Onda 1 (`1.0.1` e `1.0.5`) implementada, mutada (`0 missed`) e aprovada por revisores independentes (`0 [B]`); desenhos de `1.0.2`, `1.0.3` e `1.0.4` atualizados para fechar todos os bloqueantes **`[B1]`–`[B9]`** e observações **`[D1]`–`[D7]`** do parecer externo (`docs/tasks/fase1-contratos-parecer.md`, commits `23f1ed0` e `c4d7de9`).
+**Estado:** Todos os 6 lotes (`1.0.1`–`1.0.6`) implementados, mutados (`0 missed`), revisados por revisores independentes (`0 [B]`) e verificados no `cargo xtask check` 6/6, com todos os bloqueantes externos **`[B1]`–`[B9]`**, **`[R1]`–`[R8]`** e observações **`[D1]`–`[D7]`** fechados sobre `origin/revisar/fase1-contratos`.
 
 ## Sumário
 
@@ -149,40 +149,9 @@ pub trait CpuCore<E: CpuEnv>: Sized {
   - `add_ticks(&mut self, ticks: u64)`, `ticks_remaining(&self) -> u64`, `cntpct_el0(&self) -> u64`, `cntfrq_el0(&self) -> u32` *(constante de plataforma/sessão validada na entrada de `DynarmicA64::execute_loop` contra `ViberdenCpuConfig::cntfrq_el0: u32`, `[D4]`)*
   - `is_read_only_memory(&self, _addr: GuestVAddr) -> bool { false }` (caminho frio de tradução JIT; `false` obrigatório em `exact`/`verify`).
 
-### 3.4 Diff proposto para `docs/architecture.md` §6.1 *(aplicado somente na implementação do Lote 1.0.2)*
-```diff
- ### 6.1 Interface única `CpuCore`
- Tanto o interpretador puro (`viberden-cpu-interp`) quanto o JIT (`viberden-cpu-dynarmic`) expõem
--exatamente o mesmo contrato (selecionado via enum fechado, sem `dyn` no caminho quente):
-+exatamente o mesmo contrato em `viberden-types::cpu` (selecionado via genérico ou enum fechado;
-+`CpuCore` não é *dyn-compatible* por construção, impedindo `dyn` no caminho quente):
- - `run(&mut self, env: &mut impl CpuEnv) -> HaltReason`
- - `step(&mut self, env: &mut impl CpuEnv) -> HaltReason`
--- `context(&self) -> CpuContext` / `set_context(&mut self, ctx: &CpuContext)`
--- `set_tpidrro_el0(&mut self, val: u64)`
--- `signal_interrupt(&self)` (atômico, chamável de outra thread)
--- `invalidate_cache_range(&mut self, addr: GuestVAddr, size: u64)` / `clear_cache(&mut self)`
-+- `context(&self) -> Result<CpuContext, CpuStateError>` / `set_context(&mut self, ctx: &CpuContext) -> Result<(), CpuStateError>`
-+- `set_tpidrro_el0(&mut self, val: u64) -> Result<(), CpuStateError>`
-+- `interrupt_handle(&self) -> CpuInterruptHandle` (produtores: `Clone + Send + Sync`,
-+  `Arc<CachePadded<AtomicU32>>` + `Option<Arc<dyn InterruptWake>>` no caminho frio; `STOP`
-+  monotônico; `clear_pause` exclusivo do `SessionCoordinator` em `resume()`; `SeqCst` sem
-+  *lost wakeup* em ARM64 conforme §5.3 regra 2 e §15) e
-+  `take_interrupt(&mut self, mask: InterruptMask) -> Result<InterruptMask, InterruptControlError>`
-+  (consume-before-drain apenas para campainhas de borda `IRQ | BREAK_LOOP`)
-+- `invalidate_cache_range(&mut self, addr: GuestVAddr, len: ByteLen)` / `clear_cache(&mut self)`
-+- `clear_exclusive_state(&mut self)` (limpa reserva LL/SC no context switch, exceção e retomada §9.2)
-+
-+O ambiente `CpuEnv` (passado como `&mut impl CpuEnv`) é **estritamente não-reentrante**: `SVC` e
-+exceções (`BRK`, `Undefined`, `Unsupported`, `MemoryFault`, `InternalFault`) retornam via
-+`HaltReason` e nunca reentram no kernel de dentro de um callback JIT. Expõe apenas: `read_code`
-+(busca especulativa de tradução não antecipa `MemoryFault(Execute)`), `read_u8..u128`,
-+`read_exclusive_u8..u128`, `write_u8..u128`, `write_exclusive_u8..u128` (com esperas `land-first`
-+fora da trava do monitor físico), `clear_exclusive`, `instruction_barrier`,
-+`data_cache_op(DataCacheOp, GuestVAddr) -> Result<(), CpuMemoryFault>`,
-+`instruction_cache_op(InstructionCacheOp, GuestVAddr)`, `add_ticks`, `ticks_remaining`,
-+`cntpct_el0`, `cntfrq_el0` (`u32`, §14.1 item 5) e `is_read_only_memory` (padrão conservador `false`).
-```
+### 3.4 Resumo aplicado em `docs/architecture.md` §6.1 *(sincronizado em `cc6ae50`)*
+- `CpuCore<E: CpuEnv>: Sized` (não-*dyn-compatible* por construção, sem `dyn CpuCore` nem `dyn CpuEnv` no caminho quente): `run(&mut self, env: &mut E) -> HaltReason`, `step(&mut self, env: &mut E) -> HaltReason`, `context`/`set_context`/`set_tpidrro_el0` retornando `Result<..., CpuStateError>`, `interrupt_handle` + `take_interrupt` (`EDGE_MASK`), e `invalidate_cache_range`/`clear_cache`/`clear_exclusive_state(&mut self, env: &mut E)` retornando `Result<(), CpuControlError>` com envenenamento permanente em falha (`[R1]`/`[R2]`).
+- `CpuEnv` estritamente não-reentrante (`read_code`, `read_u8..u128`, `read_exclusive_u8..u128`, `write_u8..u128`, `write_exclusive_u8..u128`, `clear_exclusive`, `instruction_barrier`, `data_cache_op`, `instruction_cache_op`, `add_ticks`, `ticks_remaining`, `cntpct_el0`, `cntfrq_el0 -> u32`, `is_read_only_memory`).
 
 ---
 
@@ -297,7 +266,7 @@ Fechada a Etapa 1.0, abrem-se os **5 worktrees paralelos** com posse exclusiva (
 - **Frente E (`feat/phase1-maxwell`):**
   - *Rodada 1:* `crates/viberden-hw-spec/src/maxwell/` + `crates/viberden-gpu-core/` (GPFIFO/Puller, Macros, Maxwell 2D/3D/DMA, TIC/TSC único, `GpuOp` reais).
   - *Rodada 2 (antes do Degrau 1B):* **`crates/viberden-shader/`** e **integração real do `Back` Vulkan (`crates/viberden-gpu-vk/`)** substituindo o caminho sintético de `crates/viberden-gpu-core/src/pipeline.rs:57-83,707-729`.
-- **Integrador F (`feat/phase1-contracts` → `dev`):** `Cargo.toml`, `Cargo.lock`, `xtask` (ligando estágio `spirv-val` antes de `viberden-shader`), migração de `crates/viberden-session/src/runtime.rs:685-705` para `viberden_hw_spec::PlatformFacts` (`[D4]`), replay/captura `.vrtrace` e validação pré-WSI, `docs/architecture.md`, `docs/status.md`, revisões independentes e integração contínua por lotes curtos.
+- **Integrador F (`feat/phase1-contracts` → `dev`):** `Cargo.toml`, `Cargo.lock`, `xtask` (ligando estágio `spirv-val` antes de `viberden-shader`), replay/captura `.vrtrace` e validação pré-WSI, `docs/architecture.md`, `docs/status.md`, revisões independentes e integração contínua por lotes curtos *(migração de `viberden-session` para `PlatformFacts` + validação conjunta `[R8]` já concluída em `053eae0`/`a3bea1f`)*.
 
 ---
 

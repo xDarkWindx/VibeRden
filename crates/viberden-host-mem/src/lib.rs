@@ -16,7 +16,7 @@ pub use admission::AdmissionState;
 pub use coherence::{
     FlatGuestMap, GuestAddressTranslator, GuestMappedSegment, GuestPagePerms, GuestTranslation,
     HostMemoryConfig, HostMemoryCounters, LandOutcome, LandRequest, NoopProducerLander,
-    ProducerLander, SessionCoherenceGate,
+    PreparedFlatMap, PreparedFlatUnmap, ProducerLander, SessionCoherenceGate,
 };
 pub use cpu_adapter::HostCpuMemoryAdapter;
 pub use device_memory::DeviceMemory;

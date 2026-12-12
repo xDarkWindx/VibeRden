@@ -1,7 +1,7 @@
 //! Coherence gate, configuration, counters, and boundary traits for `viberden-host-mem`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard, RwLock, TryLockError};
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockWriteGuard, TryLockError};
 
 use viberden_hw_spec::{DramLayout, PlatformFacts};
 use viberden_memory_model::{
@@ -161,6 +161,64 @@ pub trait GuestAddressTranslator {
     ) -> Result<MappingEpoch, GuestAccessError>;
 }
 
+pub(crate) const fn has_mapping_epoch_headroom(current: MappingEpoch) -> bool {
+    current.get() < u64::MAX
+}
+
+/// Validated, lock-holding handle returned by [`FlatGuestMap::prepare_map_pages`].
+///
+/// Mutates zero state until [`Self::commit`] is called; dropping releases the write lock cleanly.
+#[derive(Debug)]
+pub struct PreparedFlatMap<'a> {
+    table: RwLockWriteGuard<'a, BTreeMap<u64, (GuestPAddr, GuestPagePerms)>>,
+    epoch: &'a MappingEpochClock,
+    start_vpage: u64,
+    paddr: GuestPAddr,
+    page_count: u64,
+    perms: GuestPagePerms,
+}
+
+impl PreparedFlatMap<'_> {
+    /// Applies the prepared page mapping and advances [`MappingEpoch`] infallibly.
+    #[must_use]
+    pub fn commit(mut self) -> MappingEpoch {
+        for idx in 0..self.page_count {
+            let offset = idx.saturating_mul(GUEST_PAGE_SIZE);
+            let page_paddr = GuestPAddr::new(self.paddr.get().saturating_add(offset));
+            let vpage = self.start_vpage.saturating_add(idx);
+            let _ = self.table.insert(vpage, (page_paddr, self.perms));
+        }
+        self.epoch
+            .advance()
+            .unwrap_or_else(|_| self.epoch.current())
+    }
+}
+
+/// Validated, lock-holding handle returned by [`FlatGuestMap::prepare_unmap_pages`].
+///
+/// Mutates zero state until [`Self::commit`] is called; dropping releases the write lock cleanly.
+#[derive(Debug)]
+pub struct PreparedFlatUnmap<'a> {
+    table: RwLockWriteGuard<'a, BTreeMap<u64, (GuestPAddr, GuestPagePerms)>>,
+    epoch: &'a MappingEpochClock,
+    start_vpage: u64,
+    page_count: u64,
+}
+
+impl PreparedFlatUnmap<'_> {
+    /// Applies the prepared page unmapping and advances [`MappingEpoch`] infallibly.
+    #[must_use]
+    pub fn commit(mut self) -> MappingEpoch {
+        for idx in 0..self.page_count {
+            let vpage = self.start_vpage.saturating_add(idx);
+            let _ = self.table.remove(&vpage);
+        }
+        self.epoch
+            .advance()
+            .unwrap_or_else(|_| self.epoch.current())
+    }
+}
+
 /// Simple `RwLock`-backed 4 KiB page map for unit tests and pre-HOS integration (`[B9]`).
 #[derive(Debug)]
 pub struct FlatGuestMap {
@@ -184,15 +242,15 @@ impl FlatGuestMap {
         }
     }
 
-    /// Maps `page_count` contiguous 4 KiB pages starting at `(vaddr, paddr)` with `perms`,
-    /// advancing only `MappingEpoch` (never zeroing RAM or advancing `ContentEpoch`, `[B9]`).
-    pub fn map_pages(
+    /// Validates and locks the page table for mapping `page_count` contiguous 4 KiB pages
+    /// starting at `(vaddr, paddr)` with `perms` (`[B8]`).
+    pub fn prepare_map_pages(
         &self,
         vaddr: GuestVAddr,
         paddr: GuestPAddr,
         page_count: u64,
         perms: GuestPagePerms,
-    ) -> Result<MappingEpoch, HostMemoryError> {
+    ) -> Result<PreparedFlatMap<'_>, HostMemoryError> {
         if page_count == 0 {
             return Err(HostMemoryError::EmptyPhysicalRange);
         }
@@ -218,29 +276,32 @@ impl FlatGuestMap {
                 len: last_offset_len,
             });
         }
-        let mut table = self
+        let table = self
             .pages
             .write()
             .map_err(|_| HostMemoryError::GatePoisoned)?;
-        let start_vpage = vaddr.get() / GUEST_PAGE_SIZE;
-        for idx in 0..page_count {
-            let offset = idx.saturating_mul(GUEST_PAGE_SIZE);
-            let page_paddr = GuestPAddr::new(paddr.get().saturating_add(offset));
-            let vpage = start_vpage.saturating_add(idx);
-            let _ = table.insert(vpage, (page_paddr, perms));
+        if !has_mapping_epoch_headroom(self.epoch.current()) {
+            return Err(HostMemoryError::CoherenceFault(
+                CoherenceFaultKind::LedgerError,
+            ));
         }
-        self.epoch
-            .advance()
-            .map_err(|_| HostMemoryError::CoherenceFault(CoherenceFaultKind::LedgerError))
+        Ok(PreparedFlatMap {
+            table,
+            epoch: &self.epoch,
+            start_vpage: vaddr.get() / GUEST_PAGE_SIZE,
+            paddr,
+            page_count,
+            perms,
+        })
     }
 
-    /// Unmaps `page_count` contiguous 4 KiB pages starting at `vaddr`, advancing only
-    /// `MappingEpoch` (`[B9]`).
-    pub fn unmap_pages(
+    /// Validates and locks the page table for unmapping `page_count` contiguous 4 KiB pages
+    /// starting at `vaddr` (`[B8]`, `[D]`).
+    pub fn prepare_unmap_pages(
         &self,
         vaddr: GuestVAddr,
         page_count: u64,
-    ) -> Result<MappingEpoch, HostMemoryError> {
+    ) -> Result<PreparedFlatUnmap<'_>, HostMemoryError> {
         if page_count == 0 {
             return Err(HostMemoryError::EmptyPhysicalRange);
         }
@@ -250,19 +311,59 @@ impl FlatGuestMap {
                 len: ByteLen::new(page_count.saturating_mul(GUEST_PAGE_SIZE)),
             });
         }
-        let mut table = self
+        let last_idx = page_count.saturating_sub(1);
+        let last_offset = last_idx.checked_mul(GUEST_PAGE_SIZE).ok_or(
+            HostMemoryError::PhysicalRangeOverflow {
+                paddr: GuestPAddr::new(vaddr.get()),
+                len: ByteLen::new(u64::MAX),
+            },
+        )?;
+        let last_offset_len = ByteLen::new(last_offset);
+        if vaddr.checked_add(last_offset_len).is_none() {
+            return Err(HostMemoryError::PhysicalRangeOverflow {
+                paddr: GuestPAddr::new(vaddr.get()),
+                len: last_offset_len,
+            });
+        }
+        let table = self
             .pages
             .write()
             .map_err(|_| HostMemoryError::GatePoisoned)?;
-        let start_vpage = vaddr.get() / GUEST_PAGE_SIZE;
-        for idx in 0..page_count {
-            if let Some(vpage) = start_vpage.checked_add(idx) {
-                let _ = table.remove(&vpage);
-            }
+        if !has_mapping_epoch_headroom(self.epoch.current()) {
+            return Err(HostMemoryError::CoherenceFault(
+                CoherenceFaultKind::LedgerError,
+            ));
         }
-        self.epoch
-            .advance()
-            .map_err(|_| HostMemoryError::CoherenceFault(CoherenceFaultKind::LedgerError))
+        Ok(PreparedFlatUnmap {
+            table,
+            epoch: &self.epoch,
+            start_vpage: vaddr.get() / GUEST_PAGE_SIZE,
+            page_count,
+        })
+    }
+
+    /// Maps `page_count` contiguous 4 KiB pages starting at `(vaddr, paddr)` with `perms`,
+    /// advancing only `MappingEpoch` (never zeroing RAM or advancing `ContentEpoch`, `[B9]`).
+    pub fn map_pages(
+        &self,
+        vaddr: GuestVAddr,
+        paddr: GuestPAddr,
+        page_count: u64,
+        perms: GuestPagePerms,
+    ) -> Result<MappingEpoch, HostMemoryError> {
+        Ok(self
+            .prepare_map_pages(vaddr, paddr, page_count, perms)?
+            .commit())
+    }
+
+    /// Unmaps `page_count` contiguous 4 KiB pages starting at `vaddr`, advancing only
+    /// `MappingEpoch` (`[B9]`).
+    pub fn unmap_pages(
+        &self,
+        vaddr: GuestVAddr,
+        page_count: u64,
+    ) -> Result<MappingEpoch, HostMemoryError> {
+        Ok(self.prepare_unmap_pages(vaddr, page_count)?.commit())
     }
 }
 

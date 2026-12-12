@@ -19,12 +19,14 @@ use viberden_types::{
     GuestVAddr, HostPageSize, MappingEpoch, PageIndex, Platform, WorkSeq, WriterId,
 };
 
+use crate::coherence::has_mapping_epoch_headroom;
 use crate::host_memory::{has_content_epoch_headroom, prevalidate_ledger_range};
 use crate::{
     AdmissionState, DeviceMemory, EXCLUSIVE_GRANULE_BYTES, ExclusiveCommitHook,
     ExclusiveReservation, FlatGuestMap, GuestAddressTranslator, GuestPagePerms,
     HostCpuMemoryAdapter, HostMemory, HostMemoryConfig, HostMemoryError, LandOutcome, LandRequest,
-    NoopProducerLander, PhysicalExclusiveMonitor, ProducerLander, ProducerScratchPool,
+    NoopProducerLander, PhysicalExclusiveMonitor, PreparedFlatMap, PreparedFlatUnmap,
+    ProducerLander, ProducerScratchPool,
 };
 
 const PAGE: u64 = GUEST_PAGE_SIZE;
@@ -777,7 +779,8 @@ fn shutdown_admission_gate_rejects_new_ops_and_drains_inflight() {
         host.apply_mapping_change(
             &[(p0, ByteLen::new(PAGE))],
             MappingEpoch::new(2),
-            |_| Ok(())
+            |_| Ok(()),
+            |_, ()| {}
         ),
         Err(HostMemoryError::SessionClosing)
     );
@@ -1260,14 +1263,20 @@ fn b3_apply_mapping_change_atomic_shutdown_and_concurrent_readers() {
         .unwrap();
 
     assert_eq!(
-        host.apply_mapping_change(&[(p0, ByteLen::ZERO)], MappingEpoch::new(1), |_| Ok(())),
+        host.apply_mapping_change(
+            &[(p0, ByteLen::ZERO)],
+            MappingEpoch::new(1),
+            |_| Ok(()),
+            |_, ()| {}
+        ),
         Err(HostMemoryError::EmptyPhysicalRange)
     );
     assert_eq!(
         host.apply_mapping_change(
             &[(GuestPAddr::new(PAGE.saturating_mul(10)), ByteLen::new(PAGE))],
             MappingEpoch::new(1),
-            |_| Ok(())
+            |_| Ok(()),
+            |_, ()| {}
         ),
         Err(HostMemoryError::PhysicalRangeOutOfBounds {
             paddr: GuestPAddr::new(PAGE.saturating_mul(10)),
@@ -1276,10 +1285,14 @@ fn b3_apply_mapping_change_atomic_shutdown_and_concurrent_readers() {
         })
     );
 
-    host.apply_mapping_change(&[(p0, ByteLen::new(PAGE))], MappingEpoch::new(7), |t| {
-        let _ = t.map_pages(v0, p0, 1, GuestPagePerms::READ_WRITE)?;
-        Ok(())
-    })
+    host.apply_mapping_change(
+        &[(p0, ByteLen::new(PAGE))],
+        MappingEpoch::new(7),
+        |t| t.prepare_map_pages(v0, p0, 1, GuestPagePerms::READ_WRITE),
+        |_, prepared| {
+            let _ = prepared.commit();
+        },
+    )
     .unwrap();
     let snap = host
         .with_ledger_mut(|l| {
@@ -1305,10 +1318,14 @@ fn b3_apply_mapping_change_atomic_shutdown_and_concurrent_readers() {
     for iter in 0_u64..32 {
         let target = if iter.is_multiple_of(2) { p1 } else { p0 };
         let new_epoch = MappingEpoch::new(10_u64.saturating_add(iter));
-        host.apply_mapping_change(&[(target, ByteLen::new(PAGE))], new_epoch, |t| {
-            let _ = t.map_pages(v0, target, 1, GuestPagePerms::READ_WRITE)?;
-            Ok(())
-        })
+        host.apply_mapping_change(
+            &[(target, ByteLen::new(PAGE))],
+            new_epoch,
+            |t| t.prepare_map_pages(v0, target, 1, GuestPagePerms::READ_WRITE),
+            |_, prepared| {
+                let _ = prepared.commit();
+            },
+        )
         .unwrap();
     }
     done.store(true, Ordering::Release);
@@ -1316,9 +1333,12 @@ fn b3_apply_mapping_change_atomic_shutdown_and_concurrent_readers() {
 
     host.begin_shutdown();
     assert_eq!(
-        host.apply_mapping_change(&[(p0, ByteLen::new(PAGE))], MappingEpoch::new(99), |_| Ok(
-            ()
-        )),
+        host.apply_mapping_change(
+            &[(p0, ByteLen::new(PAGE))],
+            MappingEpoch::new(99),
+            |_| Ok(()),
+            |_, ()| {}
+        ),
         Err(HostMemoryError::SessionClosing)
     );
     assert_eq!(host.counters().shutdown_rejected_ops, 1);
@@ -2496,4 +2516,252 @@ fn d6_exclusive_monitor_poison_errors_counter() {
 
     assert!(!monitor.try_lock_is_free());
     assert_eq!(monitor.poison_errors(), 8);
+}
+
+/// `[B5]` `read_code` rejects misaligned instruction addresses with `MemoryFaultKind::Alignment`.
+#[test]
+fn b5_read_code_rejects_misaligned_address() {
+    let host = HostMemory::new(
+        small_config(2, 2, 8, 2),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let w0 = WriterId::CpuCore(0);
+    host.register_writer(w0).unwrap();
+
+    let code_v = GuestVAddr::new(0x1000);
+    let code_p = GuestPAddr::new(0);
+    host.translator()
+        .map_pages(code_v, code_p, 1, GuestPagePerms::READ_EXECUTE)
+        .unwrap();
+    host.device_memory()
+        .write_physical(GuestPAddr::new(0x10), &0xD503_201F_u32.to_le_bytes())
+        .unwrap();
+
+    let mut cpu = HostCpuMemoryAdapter::new(&host, 0, 1000, 19_200_000).unwrap();
+    assert_eq!(cpu.read_code(GuestVAddr::new(0x1010)), Ok(0xD503_201F));
+
+    for unaligned in [0x1011_u64, 0x1012, 0x1013] {
+        let addr = GuestVAddr::new(unaligned);
+        assert_eq!(
+            cpu.read_code(addr),
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Execute,
+                kind: MemoryFaultKind::Alignment,
+            })
+        );
+    }
+
+    let mut raw_buf = [0_u8; 4];
+    let mut segs = Vec::new();
+    assert_eq!(
+        host.read_code_with_scratch(GuestVAddr::new(0x1011), &mut raw_buf, &mut segs),
+        Err(GuestAccessError::Alignment {
+            addr: GuestVAddr::new(0x1011),
+            required_align: 4,
+        })
+    );
+}
+
+/// `[B7]` `unregister_writer` never drops pending `CpuWriteLog` entries; succeeds only after drain.
+#[test]
+fn b7_unregister_writer_rejects_pending_write_log_until_drained() {
+    let host = HostMemory::new(
+        small_config(2, 2, 8, 2),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let cpu0 = WriterId::CpuCore(0);
+    host.register_writer(cpu0).unwrap();
+
+    let v0 = GuestVAddr::new(0x2000);
+    let p0 = GuestPAddr::new(0);
+    host.translator()
+        .map_pages(v0, p0, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+
+    {
+        let mut view = host.open_producer_view(cpu0).unwrap();
+        view.write_bytes(v0, cpu0, &[1, 2, 3, 4]).unwrap();
+    }
+
+    let err = host.unregister_writer(cpu0).unwrap_err();
+    assert_eq!(
+        err,
+        HostMemoryError::WriterHasPendingWrites {
+            writer: cpu0,
+            pending_entries: 1,
+        }
+    );
+    assert!(err.to_string().contains("pending"));
+
+    // Writer remains registered and scratch remains reusable while pending entries exist.
+    {
+        let mut view = host.open_producer_view(cpu0).unwrap();
+        let mut buf = [0_u8; 4];
+        view.read_bytes(v0, &mut buf).unwrap();
+        assert_eq!(buf, [1, 2, 3, 4]);
+    }
+
+    let drained_first = drain_entries(&host);
+    assert_eq!(drained_first.len(), 1);
+    assert_eq!(drained_first.first().map(|e| e.writer), Some(cpu0));
+    assert_eq!(drain_entries(&host).len(), 0);
+
+    assert_eq!(host.unregister_writer(cpu0), Ok(()));
+    assert_eq!(
+        host.open_producer_view(cpu0).unwrap_err(),
+        HostMemoryError::WriterNotRegistered(cpu0)
+    );
+}
+
+/// `[B8]` `apply_mapping_change` two-phase prepare/commit leaves zero partial mutations on error
+/// and commits `PageLedger` + translator coherently on success.
+#[test]
+fn b8_apply_mapping_change_two_phase_atomic_prepare_commit() {
+    assert!(has_mapping_epoch_headroom(MappingEpoch::new(
+        u64::MAX.saturating_sub(1)
+    )));
+    assert!(!has_mapping_epoch_headroom(MappingEpoch::new(u64::MAX)));
+
+    let host = HostMemory::new(
+        small_config(4, 2, 8, 2),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let p0 = GuestPAddr::new(0);
+    let p1 = GuestPAddr::new(PAGE);
+    let v0 = GuestVAddr::new(0x1000);
+    let v1 = GuestVAddr::new(0x2000);
+
+    let epoch_before = host.translator().current_mapping_epoch();
+    let fail_res = host.apply_mapping_change(
+        &[(p0, ByteLen::new(PAGE))],
+        MappingEpoch::new(2),
+        |t| -> Result<PreparedFlatMap<'_>, HostMemoryError> {
+            t.prepare_map_pages(GuestVAddr::new(0x1001), p0, 1, GuestPagePerms::READ_WRITE)
+        },
+        |_, prepared| {
+            let _ = prepared.commit();
+        },
+    );
+    assert_eq!(
+        fail_res,
+        Err(HostMemoryError::MisalignedPhysicalRange {
+            paddr: p0,
+            len: ByteLen::new(PAGE),
+        })
+    );
+    assert_eq!(host.translator().current_mapping_epoch(), epoch_before);
+    let snap_after_fail = host
+        .with_ledger_mut(|l| l.page_snapshot(PageIndex::new(0)).unwrap())
+        .unwrap();
+    assert_eq!(snap_after_fail.mapping_epoch, MappingEpoch::ZERO);
+    let mut segs = Vec::new();
+    assert!(
+        host.translator()
+            .translate_range(v0, ByteLen::new(4), &mut segs)
+            .is_err()
+    );
+
+    // Valid two-phase map of 2 contiguous pages commits both PageLedger and FlatGuestMap.
+    host.apply_mapping_change(
+        &[(p0, ByteLen::new(PAGE.saturating_mul(2)))],
+        MappingEpoch::new(2),
+        |t| t.prepare_map_pages(v0, p0, 2, GuestPagePerms::READ_WRITE),
+        |_, prepared| {
+            let _ = prepared.commit();
+        },
+    )
+    .unwrap();
+    let snap0 = host
+        .with_ledger_mut(|l| l.page_snapshot(PageIndex::new(0)).unwrap())
+        .unwrap();
+    let snap1 = host
+        .with_ledger_mut(|l| l.page_snapshot(PageIndex::new(1)).unwrap())
+        .unwrap();
+    assert_eq!(snap0.mapping_epoch, MappingEpoch::new(2));
+    assert_eq!(snap1.mapping_epoch, MappingEpoch::new(2));
+    host.translator()
+        .translate_range(v0, ByteLen::new(PAGE.saturating_mul(2)), &mut segs)
+        .unwrap();
+    assert_eq!(segs.len(), 1);
+    assert_eq!(segs.first().map(|s| s.paddr), Some(p0));
+    host.translator()
+        .translate_range(v1, ByteLen::new(4), &mut segs)
+        .unwrap();
+    assert_eq!(segs.first().map(|s| s.paddr), Some(p1));
+
+    // Valid two-phase unmap commits both PageLedger and FlatGuestMap coherently.
+    host.apply_mapping_change(
+        &[(p0, ByteLen::new(PAGE.saturating_mul(2)))],
+        MappingEpoch::new(3),
+        |t| -> Result<PreparedFlatUnmap<'_>, HostMemoryError> { t.prepare_unmap_pages(v0, 2) },
+        |_, prepared| {
+            let _ = prepared.commit();
+        },
+    )
+    .unwrap();
+    let snap0_unmapped = host
+        .with_ledger_mut(|l| l.page_snapshot(PageIndex::new(0)).unwrap())
+        .unwrap();
+    assert_eq!(snap0_unmapped.mapping_epoch, MappingEpoch::new(3));
+    assert!(
+        host.translator()
+            .translate_range(v0, ByteLen::new(4), &mut segs)
+            .is_err()
+    );
+    assert!(
+        host.translator()
+            .translate_range(v1, ByteLen::new(4), &mut segs)
+            .is_err()
+    );
+}
+
+/// `[D]` `FlatGuestMap::unmap_pages` rejects overflow before mutating the map or epoch.
+#[test]
+fn d_flat_guest_map_unmap_pages_overflow_is_atomic() {
+    let map = FlatGuestMap::new();
+    let high_v = GuestVAddr::new(u64::MAX.saturating_sub(4095));
+    let p0 = GuestPAddr::new(0);
+    map.map_pages(high_v, p0, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    let epoch_before = map.current_mapping_epoch();
+
+    assert_eq!(
+        map.map_pages(GuestVAddr::new(0x1000), p0, 0, GuestPagePerms::READ_WRITE),
+        Err(HostMemoryError::EmptyPhysicalRange)
+    );
+    assert_eq!(
+        map.unmap_pages(high_v, 0),
+        Err(HostMemoryError::EmptyPhysicalRange)
+    );
+    assert_eq!(
+        map.unmap_pages(GuestVAddr::new(0x1001), 1),
+        Err(HostMemoryError::MisalignedPhysicalRange {
+            paddr: GuestPAddr::new(0x1001),
+            len: ByteLen::new(PAGE),
+        })
+    );
+    assert!(matches!(
+        map.unmap_pages(GuestVAddr::new(0x1000), u64::MAX),
+        Err(HostMemoryError::PhysicalRangeOverflow { .. })
+    ));
+    assert!(matches!(
+        map.unmap_pages(high_v, 2),
+        Err(HostMemoryError::PhysicalRangeOverflow { .. })
+    ));
+
+    // Initial high_v mapping and MappingEpoch are completely untouched.
+    assert_eq!(map.current_mapping_epoch(), epoch_before);
+    let mut segs = Vec::new();
+    map.translate_range(high_v, ByteLen::new(4), &mut segs)
+        .unwrap();
+    assert_eq!(segs.len(), 1);
+    assert_eq!(segs.first().map(|s| s.paddr), Some(p0));
 }

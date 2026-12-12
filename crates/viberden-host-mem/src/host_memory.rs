@@ -306,11 +306,19 @@ impl<T, L> HostMemory<T, L> {
         Ok(())
     }
 
-    /// Unregisters `writer` (rejects if a producer view for `writer` is currently open).
+    /// Unregisters `writer` (rejects if a producer view for `writer` is currently open or if
+    /// unconsumed write-log entries remain for `writer`, `[B7]`).
     pub fn unregister_writer(&self, writer: WriterId) -> Result<(), HostMemoryError> {
         let mut state = self.lock_gate()?;
         if state.open_producers.contains(&writer) {
             return Err(HostMemoryError::ProducerAlreadyOpen(writer));
+        }
+        let pending = state.write_log.queue_len(writer)?;
+        if pending > 0 {
+            return Err(HostMemoryError::WriterHasPendingWrites {
+                writer,
+                pending_entries: pending,
+            });
         }
         let _ = state.write_log.unregister_writer(writer)?;
         state.scratch_pool.unregister(writer)
@@ -405,19 +413,27 @@ impl<T, L> HostMemory<T, L> {
     }
 
     /// Atomically stamps `PageLedger::record_mapping_change` and publishes the translator leaf
-    /// (`[B3]`). Strictly non-blocking: never invokes `ProducerLander` or waits on GPU fences.
+    /// (`[B3]`, `[B8]`). Strictly non-blocking: never invokes `ProducerLander` or waits on GPU
+    /// fences.
+    ///
+    /// Two-phase contract under `SessionCoherenceGate`:
+    /// 1. Pre-validates all `physical_stamps` and invokes fallible `prepare_translator`. On error,
+    ///    zero state is mutated in `PageLedger` or the translator.
+    /// 2. Infallibly stamps all `physical_stamps` in `PageLedger` and invokes `commit_translator`.
     ///
     /// For `viberden-hos` integration (`[D2]`), pass a `PublishedTranslator(RwLock<PublishedPageTable>)`
-    /// leaf write-lock closure as `publish_translator` while holding `KernelLock`, preserving the
-    /// acyclic order `KernelLock -> SessionCoherenceGate -> translator leaf`.
-    pub fn apply_mapping_change<F>(
-        &self,
+    /// leaf write-lock guard from `prepare_translator` to `commit_translator` while holding
+    /// `KernelLock`, preserving the acyclic order `KernelLock -> SessionCoherenceGate -> translator leaf`.
+    pub fn apply_mapping_change<'a, P, FPrepare, FCommit>(
+        &'a self,
         physical_stamps: &[(GuestPAddr, ByteLen)],
         new_epoch: MappingEpoch,
-        publish_translator: F,
+        prepare_translator: FPrepare,
+        commit_translator: FCommit,
     ) -> Result<(), HostMemoryError>
     where
-        F: FnOnce(&T) -> Result<(), HostMemoryError>,
+        FPrepare: FnOnce(&'a T) -> Result<P, HostMemoryError>,
+        FCommit: FnOnce(&'a T, P),
     {
         let Some(_admission) = self.admission.try_enter() else {
             self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
@@ -431,10 +447,12 @@ impl<T, L> HostMemory<T, L> {
             let _ = self.device_memory.validate_physical_range(paddr, len)?;
             prevalidate_ledger_range(&state.ledger, paddr, len)?;
         }
+        let prepared = prepare_translator(&self.translator)?;
         for &(paddr, len) in physical_stamps {
             state.ledger.record_mapping_change(paddr, len, new_epoch)?;
         }
-        publish_translator(&self.translator)
+        commit_translator(&self.translator, prepared);
+        Ok(())
     }
 
     /// Single entry point for `Back` GPU -> host safe readback landing (`cef42c45`, `f9d2d0c9`).
@@ -682,6 +700,12 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         dst: &mut [u8; 4],
         segments: &mut Vec<GuestMappedSegment>,
     ) -> Result<(), GuestAccessError> {
+        if (addr.get() & 3) != 0 {
+            return Err(GuestAccessError::Alignment {
+                addr,
+                required_align: 4,
+            });
+        }
         self.read_bytes_internal(addr, dst, false, true, None, segments)
     }
 

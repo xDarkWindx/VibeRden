@@ -66,6 +66,13 @@ pub enum HostMemoryError {
     ProducerAlreadyOpen(WriterId),
     /// `WriterId` is not registered in the session.
     WriterNotRegistered(WriterId),
+    /// Writer still has unconsumed `CpuWriteLog` entries and cannot be unregistered yet (`[B7]`).
+    WriterHasPendingWrites {
+        /// Writer with pending entries.
+        writer: WriterId,
+        /// Number of unconsumed entries remaining in the writer's FIFO.
+        pending_entries: usize,
+    },
     /// `ProducerScratchPool` reached its configured `max_writers` limit.
     ProducerScratchFull {
         /// Configured writer limit.
@@ -143,6 +150,13 @@ impl fmt::Display for HostMemoryError {
             Self::WriterNotRegistered(writer) => {
                 write!(f, "writer {writer:?} is not registered")
             }
+            Self::WriterHasPendingWrites {
+                writer,
+                pending_entries,
+            } => write!(
+                f,
+                "writer {writer:?} still has {pending_entries} pending write-log entries"
+            ),
             Self::ProducerScratchFull { limit } => {
                 write!(f, "producer scratch pool full (limit={limit})")
             }

@@ -376,7 +376,8 @@ impl TryFrom<&ViberdenHaltInfo> for RawHaltEvent {
                 match raw.kind {
                     VIBERDEN_HALT_STEP_COMPLETE => Ok(Self::Resolved(HaltReason::StepComplete)),
                     VIBERDEN_HALT_TICKS_EXHAUSTED => Ok(Self::Resolved(HaltReason::TicksExhausted)),
-                    _ => Ok(Self::ExternalInterrupt),
+                    VIBERDEN_HALT_EXTERNAL_INTERRUPT => Ok(Self::ExternalInterrupt),
+                    other => Err(AbiConversionError::InvalidHaltKind { raw: other }),
                 }
             }
             VIBERDEN_HALT_SVC => {

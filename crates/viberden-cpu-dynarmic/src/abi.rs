@@ -22,13 +22,13 @@ pub const MIN_ADDRESS_SPACE_BITS: u32 = 12;
 pub const MAX_ADDRESS_SPACE_BITS: u32 = 48;
 
 /// Minimum JIT code cache size in bytes (`8 MiB`).
-pub const MIN_CODE_CACHE_SIZE: u32 = 8 * 1024 * 1024;
+pub const MIN_CODE_CACHE_SIZE: u32 = 0x0080_0000;
 /// Maximum JIT code cache size on `aarch64` hosts (`128 MiB`).
-pub const MAX_CODE_CACHE_SIZE_ARM64: u32 = 128 * 1024 * 1024;
+pub const MAX_CODE_CACHE_SIZE_ARM64: u32 = 0x0800_0000;
 /// Maximum JIT code cache size on `x86_64` hosts (`2 GiB`).
-pub const MAX_CODE_CACHE_SIZE_X64: u32 = 2 * 1024 * 1024 * 1024;
+pub const MAX_CODE_CACHE_SIZE_X64: u32 = 0x8000_0000;
 /// Default conservative JIT code cache size (`128 MiB`).
-pub const DEFAULT_CODE_CACHE_SIZE: u32 = 128 * 1024 * 1024;
+pub const DEFAULT_CODE_CACHE_SIZE: u32 = 0x0800_0000;
 
 /// Maximum virtual processor count supported by a single exclusive monitor.
 pub const MAX_PROCESSOR_COUNT: u32 = 256;
@@ -128,24 +128,24 @@ pub const VIBERDEN_IC_INVALIDATE_ALL_TO_POU: u32 = 2;
 pub const VIBERDEN_IC_INVALIDATE_ALL_TO_POU_INNER_SHAREABLE: u32 = 3;
 
 /// `ViberdenCpuConfig::config_flags` bit 0: hook `ISB`.
-pub const CONFIG_FLAG_HOOK_ISB: u32 = 1 << 0;
+pub const CONFIG_FLAG_HOOK_ISB: u32 = 0x0000_0001;
 /// `ViberdenCpuConfig::config_flags` bit 1: hook `DC *` operations (requires
 /// `check_halt_on_memory_access == 1`).
-pub const CONFIG_FLAG_HOOK_DATA_CACHE_OPS: u32 = 1 << 1;
+pub const CONFIG_FLAG_HOOK_DATA_CACHE_OPS: u32 = 0x0000_0002;
 /// `ViberdenCpuConfig::config_flags` bit 2: hook hint instructions.
-pub const CONFIG_FLAG_HOOK_HINT_INSTRUCTIONS: u32 = 1 << 2;
+pub const CONFIG_FLAG_HOOK_HINT_INSTRUCTIONS: u32 = 0x0000_0004;
 /// `ViberdenCpuConfig::config_flags` bit 3: enable pointer authentication returns.
-pub const CONFIG_FLAG_ENABLE_PAUTH_RETURNS: u32 = 1 << 3;
+pub const CONFIG_FLAG_ENABLE_PAUTH_RETURNS: u32 = 0x0000_0008;
 /// `ViberdenCpuConfig::config_flags` bit 4: define unpredictable behaviour.
-pub const CONFIG_FLAG_DEFINE_UNPREDICTABLE_BEHAVIOUR: u32 = 1 << 4;
+pub const CONFIG_FLAG_DEFINE_UNPREDICTABLE_BEHAVIOUR: u32 = 0x0000_0010;
 /// `ViberdenCpuConfig::config_flags` bit 5: allow unsafe optimizations (forbidden in `base`/`exact`).
-pub const CONFIG_FLAG_ALLOW_UNSAFE_OPTIMIZATIONS: u32 = 1 << 5;
+pub const CONFIG_FLAG_ALLOW_UNSAFE_OPTIMIZATIONS: u32 = 0x0000_0020;
 /// `ViberdenCpuConfig::config_flags` bit 6: disable IR optimizations (`no_optimizations`).
-pub const CONFIG_FLAG_DISABLE_IR_OPTIMIZATIONS: u32 = 1 << 6;
+pub const CONFIG_FLAG_DISABLE_IR_OPTIMIZATIONS: u32 = 0x0000_0040;
 /// `ViberdenCpuConfig::config_flags` bit 7: enable `RegAlloc` open-branch guard.
-pub const CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD: u32 = 1 << 7;
+pub const CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD: u32 = 0x0000_0080;
 /// `ViberdenCpuConfig::config_flags` bit 8: enable fastmem exclusive access.
-pub const CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS: u32 = 1 << 8;
+pub const CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS: u32 = 0x0000_0100;
 /// Bitmask of all known `ViberdenCpuConfig::config_flags` bits (`0..=8`).
 pub const CONFIG_FLAGS_ALL_KNOWN: u32 = 0x0000_01FF;
 
@@ -1814,5 +1814,23 @@ mod tests {
             let dyn_err: &dyn Error = &err;
             assert!(dyn_err.source().is_none());
         }
+    }
+
+    #[test]
+    fn code_cache_and_config_flag_constants_match_spec() {
+        assert_eq!(MIN_CODE_CACHE_SIZE, 8_388_608);
+        assert_eq!(MAX_CODE_CACHE_SIZE_ARM64, 134_217_728);
+        assert_eq!(MAX_CODE_CACHE_SIZE_X64, 2_147_483_648);
+        assert_eq!(DEFAULT_CODE_CACHE_SIZE, 134_217_728);
+        let all_flags = CONFIG_FLAG_HOOK_ISB
+            | CONFIG_FLAG_HOOK_DATA_CACHE_OPS
+            | CONFIG_FLAG_HOOK_HINT_INSTRUCTIONS
+            | CONFIG_FLAG_ENABLE_PAUTH_RETURNS
+            | CONFIG_FLAG_DEFINE_UNPREDICTABLE_BEHAVIOUR
+            | CONFIG_FLAG_ALLOW_UNSAFE_OPTIMIZATIONS
+            | CONFIG_FLAG_DISABLE_IR_OPTIMIZATIONS
+            | CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD
+            | CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS;
+        assert_eq!(all_flags, CONFIG_FLAGS_ALL_KNOWN);
     }
 }

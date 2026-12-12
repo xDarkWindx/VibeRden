@@ -1487,4 +1487,79 @@ mod tests {
         run_one(&mut core, enc_fp3(1, 1, 2, 1, 3, 1, 0));
         assert_eq!(core.ctx().v[0], u128::from(4.0f64.to_bits()));
     }
+
+    #[test]
+    fn scalar_fp3_fma_qnan_addend_with_inf_zero_product() {
+        let mut core = InterpA64::new();
+
+        // Single-precision (S)
+        let qnan_s = 0x7FC1_2345u128;
+        let snan_s = 0x7F80_0123u128;
+        let inf_s = u128::from(f32::INFINITY.to_bits());
+        let zero_s = 0u128;
+        let one_s = u128::from(1.0f32.to_bits());
+        let fmadd_s = enc_fp3(0, 0, 2, 0, 3, 1, 0); // FMADD S0, S1, S2, S3
+
+        for fpcr_bits in [0u32, Fpcr::DN_BIT] {
+            core.ctx_mut().fpcr = Fpcr::new(fpcr_bits);
+            core.ctx_mut().v[3] = qnan_s;
+            // inf * 0 + qNaN -> DEFAULT_NAN_F32
+            core.ctx_mut().v[1] = inf_s;
+            core.ctx_mut().v[2] = zero_s;
+            run_one(&mut core, fmadd_s);
+            assert_eq!(core.ctx().v[0], u128::from(DEFAULT_NAN_F32));
+            // 0 * inf + qNaN -> DEFAULT_NAN_F32
+            core.ctx_mut().v[1] = zero_s;
+            core.ctx_mut().v[2] = inf_s;
+            run_one(&mut core, fmadd_s);
+            assert_eq!(core.ctx().v[0], u128::from(DEFAULT_NAN_F32));
+        }
+        // DN=0: sNaN + inf * 0 propagates quieted sNaN; control 1.0 * 0.0 + qNaN preserves payload
+        core.ctx_mut().fpcr = Fpcr::new(0);
+        core.ctx_mut().v[1] = inf_s;
+        core.ctx_mut().v[2] = zero_s;
+        core.ctx_mut().v[3] = snan_s;
+        run_one(&mut core, fmadd_s);
+        assert_eq!(core.ctx().v[0], snan_s | 0x0040_0000);
+        core.ctx_mut().v[1] = one_s;
+        core.ctx_mut().v[2] = zero_s;
+        core.ctx_mut().v[3] = qnan_s;
+        run_one(&mut core, fmadd_s);
+        assert_eq!(core.ctx().v[0], qnan_s);
+
+        // Double-precision (D)
+        let qnan_d = 0x7FF9_1234_5678_9ABCu128;
+        let snan_d = 0x7FF0_0000_0000_0777u128;
+        let inf_d = u128::from(f64::INFINITY.to_bits());
+        let zero_d = 0u128;
+        let one_d = u128::from(1.0f64.to_bits());
+        let fmadd_d = enc_fp3(1, 0, 2, 0, 3, 1, 0); // FMADD D0, D1, D2, D3
+
+        for fpcr_bits in [0u32, Fpcr::DN_BIT] {
+            core.ctx_mut().fpcr = Fpcr::new(fpcr_bits);
+            core.ctx_mut().v[3] = qnan_d;
+            // inf * 0 + qNaN -> DEFAULT_NAN_F64
+            core.ctx_mut().v[1] = inf_d;
+            core.ctx_mut().v[2] = zero_d;
+            run_one(&mut core, fmadd_d);
+            assert_eq!(core.ctx().v[0], u128::from(DEFAULT_NAN_F64));
+            // 0 * inf + qNaN -> DEFAULT_NAN_F64
+            core.ctx_mut().v[1] = zero_d;
+            core.ctx_mut().v[2] = inf_d;
+            run_one(&mut core, fmadd_d);
+            assert_eq!(core.ctx().v[0], u128::from(DEFAULT_NAN_F64));
+        }
+        // DN=0: sNaN + inf * 0 propagates quieted sNaN; control 1.0 * 0.0 + qNaN preserves payload
+        core.ctx_mut().fpcr = Fpcr::new(0);
+        core.ctx_mut().v[1] = inf_d;
+        core.ctx_mut().v[2] = zero_d;
+        core.ctx_mut().v[3] = snan_d;
+        run_one(&mut core, fmadd_d);
+        assert_eq!(core.ctx().v[0], snan_d | 0x0008_0000_0000_0000);
+        core.ctx_mut().v[1] = one_d;
+        core.ctx_mut().v[2] = zero_d;
+        core.ctx_mut().v[3] = qnan_d;
+        run_one(&mut core, fmadd_d);
+        assert_eq!(core.ctx().v[0], qnan_d);
+    }
 }

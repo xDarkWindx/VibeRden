@@ -1829,4 +1829,80 @@ mod tests {
             u128_from_le_u64_pair([1.0f64.to_bits().wrapping_add(1), 0x7FF9_1234_5678_9ABC])
         );
     }
+
+    #[test]
+    fn neon_fmla_qnan_addend_with_inf_zero_product() {
+        use viberden_types::cpu::Fpcr;
+
+        let mut core = InterpA64::new();
+        let pack_4s = |a: u32, b: u32, c: u32, d: u32| -> u128 {
+            u128::from(a) | (u128::from(b) << 32) | (u128::from(c) << 64) | (u128::from(d) << 96)
+        };
+
+        // FMLA 4S: lane0 = inf*0+qNaN, lane1 = 0*inf+qNaN, lane2 = inf*0+sNaN, lane3 = 1*0+qNaN
+        let qnan_s = 0x7FC1_2345u32;
+        let snan_s = 0x7F80_0123u32;
+        let inf_s = f32::INFINITY.to_bits();
+        let zero_s = 0u32;
+        let one_s = 1.0f32.to_bits();
+        let inst_single = enc_three_same(1, 0, 0, 2, 25, 1, 0);
+
+        core.ctx_mut().fpcr = Fpcr::new(0);
+        core.ctx_mut().v[0] = pack_4s(qnan_s, qnan_s, snan_s, qnan_s);
+        core.ctx_mut().v[1] = pack_4s(inf_s, zero_s, inf_s, one_s);
+        core.ctx_mut().v[2] = pack_4s(zero_s, inf_s, zero_s, zero_s);
+        run_one(&mut core, inst_single);
+        assert_eq!(
+            core.ctx().v[0],
+            pack_4s(
+                softfloat::DEFAULT_NAN_F32,
+                softfloat::DEFAULT_NAN_F32,
+                snan_s | 0x0040_0000,
+                qnan_s,
+            )
+        );
+
+        core.ctx_mut().fpcr = Fpcr::new(Fpcr::DN_BIT);
+        core.ctx_mut().v[0] = pack_4s(qnan_s, qnan_s, snan_s, qnan_s);
+        run_one(&mut core, inst_single);
+        assert_eq!(
+            core.ctx().v[0],
+            pack_4s(
+                softfloat::DEFAULT_NAN_F32,
+                softfloat::DEFAULT_NAN_F32,
+                softfloat::DEFAULT_NAN_F32,
+                softfloat::DEFAULT_NAN_F32,
+            )
+        );
+
+        // FMLA 2D: inf*0+qNaN & 0*inf+qNaN, then inf*0+sNaN & 1*0+qNaN
+        let qnan_d = 0x7FF9_1234_5678_9ABCu64;
+        let snan_d = 0x7FF0_0000_0000_0777u64;
+        let inf_d = f64::INFINITY.to_bits();
+        let zero_d = 0u64;
+        let one_d = 1.0f64.to_bits();
+        let inst_double = enc_three_same(1, 0, 1, 2, 25, 1, 0);
+
+        for fpcr_bits in [0u32, Fpcr::DN_BIT] {
+            core.ctx_mut().fpcr = Fpcr::new(fpcr_bits);
+            core.ctx_mut().v[0] = u128_from_le_u64_pair([qnan_d, qnan_d]);
+            core.ctx_mut().v[1] = u128_from_le_u64_pair([inf_d, zero_d]);
+            core.ctx_mut().v[2] = u128_from_le_u64_pair([zero_d, inf_d]);
+            run_one(&mut core, inst_double);
+            assert_eq!(
+                core.ctx().v[0],
+                u128_from_le_u64_pair([softfloat::DEFAULT_NAN_F64, softfloat::DEFAULT_NAN_F64])
+            );
+        }
+
+        core.ctx_mut().fpcr = Fpcr::new(0);
+        core.ctx_mut().v[0] = u128_from_le_u64_pair([snan_d, qnan_d]);
+        core.ctx_mut().v[1] = u128_from_le_u64_pair([inf_d, one_d]);
+        core.ctx_mut().v[2] = u128_from_le_u64_pair([zero_d, zero_d]);
+        run_one(&mut core, inst_double);
+        assert_eq!(
+            core.ctx().v[0],
+            u128_from_le_u64_pair([snan_d | 0x0008_0000_0000_0000, qnan_d])
+        );
+    }
 }

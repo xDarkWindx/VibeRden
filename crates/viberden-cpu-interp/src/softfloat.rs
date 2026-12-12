@@ -198,6 +198,18 @@ const fn is_snan_f32(bits: u32) -> bool {
     (bits & 0x7FC0_0000) == INF_F32 && (bits & PAYLOAD_MASK_F32) != 0
 }
 
+const fn is_qnan_f32(bits: u32) -> bool {
+    (bits & DEFAULT_NAN_F32) == DEFAULT_NAN_F32
+}
+
+const fn is_inf_f32(bits: u32) -> bool {
+    (bits & 0x7FFF_FFFF) == INF_F32
+}
+
+const fn is_zero_f32(bits: u32) -> bool {
+    bits.trailing_zeros() >= 31
+}
+
 const fn quiet_nan_f32(bits: u32, dn: bool) -> u32 {
     if dn {
         DEFAULT_NAN_F32
@@ -212,6 +224,18 @@ const fn is_nan_f64(bits: u64) -> bool {
 
 const fn is_snan_f64(bits: u64) -> bool {
     (bits & 0x7FF8_0000_0000_0000) == INF_F64 && (bits & PAYLOAD_MASK_F64) != 0
+}
+
+const fn is_qnan_f64(bits: u64) -> bool {
+    (bits & DEFAULT_NAN_F64) == DEFAULT_NAN_F64
+}
+
+const fn is_inf_f64(bits: u64) -> bool {
+    (bits & 0x7FFF_FFFF_FFFF_FFFF) == INF_F64
+}
+
+const fn is_zero_f64(bits: u64) -> bool {
+    bits.trailing_zeros() >= 63
 }
 
 const fn quiet_nan_f64(bits: u64, dn: bool) -> u64 {
@@ -895,6 +919,13 @@ fn fma_finite_f32(a: Finite, n: Finite, m: Finite, rmode: FpRoundingMode) -> u32
 
 /// Exact IEEE 754 binary32 fused multiply-add (`addend + op_n * op_m`) with single rounding.
 pub(crate) fn fma_f32(addend: u32, op_n: u32, op_m: u32, rmode: FpRoundingMode, dn: bool) -> u32 {
+    // ARMv8-A FPMulAdd: qNaN addend with an invalid Inf*Zero product returns DefaultNaN,
+    // even when FPCR.DN == 0 (sNaN addends still propagate as quieted sNaN via FPProcessNaNs3).
+    if is_qnan_f32(addend)
+        && ((is_inf_f32(op_n) && is_zero_f32(op_m)) || (is_zero_f32(op_n) && is_inf_f32(op_m)))
+    {
+        return DEFAULT_NAN_F32;
+    }
     if let Some(nan) = process_nans_3_f32(addend, op_n, op_m, dn) {
         return nan;
     }
@@ -991,6 +1022,13 @@ fn fma_finite_f64(a: Finite, n: Finite, m: Finite, rmode: FpRoundingMode) -> u64
 
 /// Exact IEEE 754 binary64 fused multiply-add (`addend + op_n * op_m`) with single rounding.
 pub(crate) fn fma_f64(addend: u64, op_n: u64, op_m: u64, rmode: FpRoundingMode, dn: bool) -> u64 {
+    // ARMv8-A FPMulAdd: qNaN addend with an invalid Inf*Zero product returns DefaultNaN,
+    // even when FPCR.DN == 0 (sNaN addends still propagate as quieted sNaN via FPProcessNaNs3).
+    if is_qnan_f64(addend)
+        && ((is_inf_f64(op_n) && is_zero_f64(op_m)) || (is_zero_f64(op_n) && is_inf_f64(op_m)))
+    {
+        return DEFAULT_NAN_F64;
+    }
     if let Some(nan) = process_nans_3_f64(addend, op_n, op_m, dn) {
         return nan;
     }
@@ -1785,5 +1823,74 @@ mod tests {
         let snan_d = 0x7FF0_0000_0000_0777u64;
         assert_eq!(fmax_f64(five_d, snan_d, true, false), snan_d | QNAN_BIT_F64);
         assert_eq!(fmin_f64(five_d, snan_d, true, false), snan_d | QNAN_BIT_F64);
+    }
+
+    #[test]
+    fn fma_qnan_addend_with_inf_zero_product() {
+        let qnan_s = 0x7FC1_2345u32;
+        let neg_qnan_s = 0xFFC1_2345u32;
+        let snan_s = 0x7F80_0123u32;
+        let pinf_s = INF_F32;
+        let ninf_s = SIGN_F32 | INF_F32;
+        let p0_s = 0u32;
+        let n0_s = SIGN_F32;
+        let one_s = 1.0f32.to_bits();
+
+        // f32: qNaN addend + inf*0 or 0*inf -> DEFAULT_NAN_F32 for both DN=0 and DN=1
+        for dn in [false, true] {
+            assert_eq!(fma_f32(qnan_s, pinf_s, p0_s, RN, dn), DEFAULT_NAN_F32);
+            assert_eq!(fma_f32(qnan_s, p0_s, pinf_s, RN, dn), DEFAULT_NAN_F32);
+            assert_eq!(fma_f32(neg_qnan_s, ninf_s, n0_s, RN, dn), DEFAULT_NAN_F32);
+            assert_eq!(fma_f32(neg_qnan_s, n0_s, ninf_s, RN, dn), DEFAULT_NAN_F32);
+        }
+        // f32: sNaN addend + inf*0 propagates quieted sNaN when DN=0, DEFAULT_NAN when DN=1
+        assert_eq!(
+            fma_f32(snan_s, pinf_s, p0_s, RN, false),
+            snan_s | QNAN_BIT_F32
+        );
+        assert_eq!(
+            fma_f32(snan_s, p0_s, pinf_s, RN, false),
+            snan_s | QNAN_BIT_F32
+        );
+        assert_eq!(fma_f32(snan_s, pinf_s, p0_s, RN, true), DEFAULT_NAN_F32);
+        // f32: control cases preserve qNaN payload when DN=0
+        assert_eq!(fma_f32(qnan_s, one_s, p0_s, RN, false), qnan_s);
+        assert_eq!(fma_f32(qnan_s, p0_s, one_s, RN, false), qnan_s);
+        assert_eq!(fma_f32(qnan_s, pinf_s, one_s, RN, false), qnan_s);
+        assert_eq!(fma_f32(qnan_s, one_s, pinf_s, RN, false), qnan_s);
+        assert_eq!(fma_f32(qnan_s, one_s, p0_s, RN, true), DEFAULT_NAN_F32);
+
+        let qnan_d = 0x7FF9_1234_5678_9ABCu64;
+        let neg_qnan_d = 0xFFF9_1234_5678_9ABCu64;
+        let snan_d = 0x7FF0_0000_0000_0777u64;
+        let pinf_d = INF_F64;
+        let ninf_d = SIGN_F64 | INF_F64;
+        let p0_d = 0u64;
+        let n0_d = SIGN_F64;
+        let one_d = 1.0f64.to_bits();
+
+        // f64: qNaN addend + inf*0 or 0*inf -> DEFAULT_NAN_F64 for both DN=0 and DN=1
+        for dn in [false, true] {
+            assert_eq!(fma_f64(qnan_d, pinf_d, p0_d, RN, dn), DEFAULT_NAN_F64);
+            assert_eq!(fma_f64(qnan_d, p0_d, pinf_d, RN, dn), DEFAULT_NAN_F64);
+            assert_eq!(fma_f64(neg_qnan_d, ninf_d, n0_d, RN, dn), DEFAULT_NAN_F64);
+            assert_eq!(fma_f64(neg_qnan_d, n0_d, ninf_d, RN, dn), DEFAULT_NAN_F64);
+        }
+        // f64: sNaN addend + inf*0 propagates quieted sNaN when DN=0, DEFAULT_NAN when DN=1
+        assert_eq!(
+            fma_f64(snan_d, pinf_d, p0_d, RN, false),
+            snan_d | QNAN_BIT_F64
+        );
+        assert_eq!(
+            fma_f64(snan_d, p0_d, pinf_d, RN, false),
+            snan_d | QNAN_BIT_F64
+        );
+        assert_eq!(fma_f64(snan_d, pinf_d, p0_d, RN, true), DEFAULT_NAN_F64);
+        // f64: control cases preserve qNaN payload when DN=0
+        assert_eq!(fma_f64(qnan_d, one_d, p0_d, RN, false), qnan_d);
+        assert_eq!(fma_f64(qnan_d, p0_d, one_d, RN, false), qnan_d);
+        assert_eq!(fma_f64(qnan_d, pinf_d, one_d, RN, false), qnan_d);
+        assert_eq!(fma_f64(qnan_d, one_d, pinf_d, RN, false), qnan_d);
+        assert_eq!(fma_f64(qnan_d, one_d, p0_d, RN, true), DEFAULT_NAN_F64);
     }
 }

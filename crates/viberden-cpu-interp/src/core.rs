@@ -122,6 +122,17 @@ impl InterpA64 {
                 },
             });
         }
+        if (pc.get() >> 56) != 0 {
+            return Err(HaltReason::MemoryFault {
+                pc,
+                fault: CpuMemoryFault {
+                    addr: pc,
+                    size: ByteLen::new(4),
+                    access: MemoryAccessKind::Execute,
+                    kind: MemoryFaultKind::Unmapped,
+                },
+            });
+        }
         let opcode = match env.read_code(pc) {
             Ok(op) => op,
             Err(fault) => return Err(HaltReason::MemoryFault { pc, fault }),
@@ -630,6 +641,76 @@ mod tests {
         assert_eq!(env2.ticks_added, 0);
         assert_eq!(core_u.ctx().pc, next_pc);
         assert_eq!(env2.clear_exclusive_calls, 0);
+    }
+
+    #[test]
+    fn high_byte_pc_fetch_faults_and_alignment_priority() {
+        const OP_BR_X0: u32 = 0xD61F_0000;
+        let low_target = GuestVAddr::new(0x0000_0000_0000_1010);
+        let high_target = GuestVAddr::new(0x0100_0000_0000_1010);
+        let high_misaligned = GuestVAddr::new(0x0100_0000_0000_1011);
+
+        let expected_unmapped = HaltReason::MemoryFault {
+            pc: high_target,
+            fault: CpuMemoryFault {
+                addr: high_target,
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Execute,
+                kind: MemoryFaultKind::Unmapped,
+            },
+        };
+
+        // BR X0 to 0x0100_0000_0000_1010 via step(): valid code at 0x1010 and high_target must
+        // never be fetched via read_code.
+        let mut env_step = TestEnv::new(10);
+        env_step.code.insert(BASE_PC, OP_BR_X0);
+        env_step.code.insert(low_target, OP_NOP);
+        env_step.code.insert(high_target, OP_NOP);
+        let mut core_step = core_at(BASE_PC);
+        core_step.ctx_mut().x[0] = high_target.get();
+        assert_eq!(core_step.step(&mut env_step), HaltReason::StepComplete);
+        assert_eq!(core_step.ctx().pc, high_target);
+        assert_eq!(env_step.read_code_calls, 1);
+        assert_eq!(env_step.ticks_added, 1);
+
+        assert_eq!(core_step.step(&mut env_step), expected_unmapped);
+        assert_eq!(core_step.ctx().pc, high_target);
+        assert_eq!(env_step.read_code_calls, 1);
+        assert_eq!(env_step.ticks_added, 1);
+
+        // Same scenario via run(): BR X0 retires, then fetch at high_target faults without read_code.
+        let mut env_run = TestEnv::new(10);
+        env_run.code.insert(BASE_PC, OP_BR_X0);
+        env_run.code.insert(low_target, OP_NOP);
+        env_run.code.insert(high_target, OP_NOP);
+        let mut core_run = core_at(BASE_PC);
+        core_run.ctx_mut().x[0] = high_target.get();
+        assert_eq!(core_run.run(&mut env_run), expected_unmapped);
+        assert_eq!(core_run.ctx().pc, high_target);
+        assert_eq!(env_run.read_code_calls, 1);
+        assert_eq!(env_run.ticks_added, 1);
+
+        // BR X0 to 0x0100_0000_0000_1011 (high byte + misaligned): Alignment takes precedence.
+        let expected_align = HaltReason::MemoryFault {
+            pc: high_misaligned,
+            fault: CpuMemoryFault {
+                addr: high_misaligned,
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Execute,
+                kind: MemoryFaultKind::Alignment,
+            },
+        };
+        let mut env_align = TestEnv::new(10);
+        env_align.code.insert(BASE_PC, OP_BR_X0);
+        env_align.code.insert(low_target, OP_NOP);
+        let mut core_align = core_at(BASE_PC);
+        core_align.ctx_mut().x[0] = high_misaligned.get();
+        assert_eq!(core_align.run(&mut env_align), expected_align);
+        assert_eq!(core_align.ctx().pc, high_misaligned);
+        assert_eq!(env_align.read_code_calls, 1);
+        assert_eq!(env_align.ticks_added, 1);
+        assert_eq!(core_align.step(&mut env_align), expected_align);
+        assert_eq!(env_align.read_code_calls, 1);
     }
 
     #[test]

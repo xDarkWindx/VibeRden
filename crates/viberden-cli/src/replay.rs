@@ -17,7 +17,8 @@ use viberden_gpu_core::{
     encode_trace,
 };
 use viberden_gpu_vk::{
-    DriverVersion, ValidationReport, VkHeadlessConfig, VkHeadlessContext, VkHeadlessRenderer,
+    DriverVersion, ValidationReport, VkBackendError, VkHeadlessConfig, VkHeadlessContext,
+    VkHeadlessRenderer,
 };
 use viberden_policy::{PolicyId, PolicyProblem, PolicySet};
 use viberden_types::{FrameId, GpuFenceSeq};
@@ -537,6 +538,23 @@ pub(crate) fn format_hashes_file(frames: &[FrameDigest]) -> String {
     out
 }
 
+pub(crate) fn format_vulkan_init_error(ctx: &str, err: &VkBackendError) -> String {
+    match err {
+        VkBackendError::VulkanApi {
+            op: "Entry::load", ..
+        }
+        | VkBackendError::MissingBaselineFeature(
+            "physical_device_vulkan_1_3" | "VK_EXT_headless_surface" | "vulkan_1_3",
+        ) => format!(
+            "{ctx}: {err} (environment error: no Vulkan 1.3+ headless ICD available; on Linux install mesa-vulkan-drivers vulkan-validationlayers)"
+        ),
+        VkBackendError::ValidationLayerUnavailable(_) => format!(
+            "{ctx}: {err} (environment error: Vulkan validation layer unavailable; on Linux install vulkan-validationlayers)"
+        ),
+        _ => err_ctx(ctx, err),
+    }
+}
+
 fn load_trace(path: &Path, limits: &VrTraceLimits) -> Result<VrTraceDocument, String> {
     let bytes = read_bounded_file(path, max_trace_file_bytes(limits))?;
     decode_trace(&bytes, limits).map_err(|e| err_ctx("decode trace", e))
@@ -546,6 +564,7 @@ fn replay_doc(
     doc: &VrTraceDocument,
     present_filter: viberden_policy::PresentFilterMode,
     from: Option<NonZeroU64>,
+    frame_limit: Option<NonZeroU64>,
 ) -> Result<ReplayOutcome, String> {
     let sess = TraceReplaySession::new(ReplayLimits::default())
         .map_err(|e| err_ctx("replay session", e))?
@@ -558,7 +577,7 @@ fn replay_doc(
                 producer_build: BINARY_BUILD_INFO.version_tag(),
             },
         ),
-        None => sess.replay_document(doc),
+        None => sess.replay_document_prefix(doc, frame_limit),
     };
     res.map_err(|e| err_ctx("trace replay", e))
 }
@@ -572,7 +591,7 @@ fn render_outcome_digests(
         extra_instance_extensions: Vec::new(),
         extra_device_extensions: Vec::new(),
     })
-    .map_err(|e| err_ctx("Vulkan context", e))?;
+    .map_err(|e| format_vulkan_init_error("Vulkan context", &e))?;
     let mut renderer = VkHeadlessRenderer::new(ctx).map_err(|e| err_ctx("Vulkan renderer", e))?;
     let mut run = {
         let c = renderer
@@ -638,34 +657,28 @@ pub(crate) fn run_replay(
         &doc_a,
         present_filter,
         args.record.as_ref().map(|r| r.from_frame),
+        args.frame_limit.map(NonZeroU64::from),
     )?;
-    if let Some(limit) = args.frame_limit {
-        let lim = usize::try_from(limit.get()).unwrap_or(usize::MAX);
-        if lim > outcome_a.frames.len() {
-            return Err(format!(
-                "--frames {lim} exceeds trace frames {}",
-                outcome_a.frames.len()
-            ));
-        }
-        outcome_a.frames.truncate(lim);
-    }
+    drop(doc_a);
     if outcome_a.frames.is_empty() {
         return Err(String::from("trace produced zero presented frames"));
     }
 
     let mut run_a = render_outcome_digests(&outcome_a, args.validation)?;
+    let recorded_trace = outcome_a.recorded_trace.take();
+    drop(outcome_a);
     let mut round_trip = None;
     if let Some(rec) = &args.record {
-        let rec_doc = outcome_a
-            .recorded_trace
-            .as_ref()
-            .ok_or_else(|| String::from("missing recorded trace"))?;
-        let encoded = encode_trace(rec_doc, VrTraceCodec::Lz4Chunks, &limits)
+        let rec_doc = recorded_trace.ok_or_else(|| String::from("missing recorded trace"))?;
+        let encoded = encode_trace(&rec_doc, VrTraceCodec::Lz4Chunks, &limits)
             .map_err(|e| err_ctx("encode recorded trace", e))?;
+        drop(rec_doc);
         let (merged_report, cmp) =
             verify_and_publish_record_with(rec, &encoded, &run_a, |tmp_path| {
-                replay_doc(&load_trace(tmp_path, &limits)?, present_filter, None)
-                    .and_then(|outcome_b| render_outcome_digests(&outcome_b, args.validation))
+                let doc_b = load_trace(tmp_path, &limits)?;
+                let outcome_b = replay_doc(&doc_b, present_filter, None, None)?;
+                drop(doc_b);
+                render_outcome_digests(&outcome_b, args.validation)
             })?;
         run_a.validation_report = merged_report;
         round_trip = Some((rec.from_frame, cmp));
@@ -1484,5 +1497,48 @@ mod tests {
         assert_ne!(info.target, "unknown");
         assert_eq!(info.debug_assertions, cfg!(debug_assertions));
         assert!(!std::hint::black_box(viberden_build_info::CURRENT).binary_build_confirmed);
+    }
+
+    #[test]
+    fn format_vulkan_init_error_distinguishes_missing_icd_and_validation_layer_environment_errors()
+    {
+        use viberden_gpu_vk::VkBackendError;
+
+        use super::format_vulkan_init_error;
+
+        for icd_err in [
+            VkBackendError::VulkanApi {
+                op: "Entry::load",
+                code: -3,
+            },
+            VkBackendError::MissingBaselineFeature("physical_device_vulkan_1_3"),
+            VkBackendError::MissingBaselineFeature("VK_EXT_headless_surface"),
+            VkBackendError::MissingBaselineFeature("vulkan_1_3"),
+        ] {
+            let msg = format_vulkan_init_error("Vulkan context", &icd_err);
+            assert!(msg.contains("Vulkan context:"), "got: {msg}");
+            assert!(msg.contains("environment error:"), "got: {msg}");
+            assert!(msg.contains("mesa-vulkan-drivers"), "got: {msg}");
+        }
+
+        let val_msg = format_vulkan_init_error(
+            "Vulkan context",
+            &VkBackendError::ValidationLayerUnavailable("VK_LAYER_KHRONOS_validation"),
+        );
+        assert!(val_msg.contains("environment error:"), "got: {val_msg}");
+        assert!(
+            val_msg.contains("vulkan-validationlayers"),
+            "got: {val_msg}"
+        );
+        assert!(!val_msg.contains("mesa-vulkan-drivers"), "got: {val_msg}");
+
+        let other = format_vulkan_init_error(
+            "Vulkan context",
+            &VkBackendError::MissingBaselineFeature("dynamic_rendering"),
+        );
+        assert_eq!(
+            other,
+            "Vulkan context: missing Vulkan 1.3 baseline: dynamic_rendering"
+        );
     }
 }

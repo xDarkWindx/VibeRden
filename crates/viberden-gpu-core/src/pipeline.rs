@@ -828,6 +828,15 @@ pub enum PipelineError {
     UnmappedSpan(&'static str, GpuVAddr, ByteLen),
     /// Replay cap exceeded `(field, actual, limit)`.
     ReplayLimitExceeded(&'static str, u64, u64),
+    /// Total replay materialization cap exceeded `(field, requested, limit, frame_ordinal)`.
+    MaterializationLimitExceeded {
+        field: &'static str,
+        requested: u64,
+        limit: u64,
+        frame_ordinal: u64,
+    },
+    /// Prefix `--frames N` limit exceeds valid presented frames `(requested, total)`.
+    FrameLimitExceedsTrace(u64, u64),
     /// `--record-from` frame out of range `(requested, replayed)`.
     RecordFromOutOfRange(u64, u64),
     ResourceError(&'static str),
@@ -864,6 +873,16 @@ impl fmt::Display for PipelineError {
             Self::UnsupportedPresentLayer(r) => write!(f, "unsupported present layer: {r}"),
             Self::UnmappedSpan(c, va, len) => write!(f, "unmapped {c} ({va}, {len})"),
             Self::ReplayLimitExceeded(k, a, l) => write!(f, "limit `{k}` exceeded ({a} > {l})"),
+            Self::MaterializationLimitExceeded {
+                field,
+                requested,
+                limit,
+                frame_ordinal,
+            } => write!(
+                f,
+                "materialization limit `{field}` exceeded at frame {frame_ordinal} ({requested} > {limit})"
+            ),
+            Self::FrameLimitExceedsTrace(r, n) => write!(f, "frame limit {r} > {n} frames"),
             Self::RecordFromOutOfRange(r, n) => write!(f, "record-from {r} > {n} frames"),
             Self::ResourceError(r) => write!(f, "resource error: {r}"),
             Self::Trace(err) => write!(f, "vrtrace error: {err}"),
@@ -1224,6 +1243,25 @@ mod tests {
                 _ => assert!(err.source().is_none()),
             }
         }
+    }
+
+    #[test]
+    fn pipeline_error_materialization_and_frame_limit_display_and_source() {
+        let mat = PipelineError::MaterializationLimitExceeded {
+            field: "max_total_packets",
+            requested: 101,
+            limit: 100,
+            frame_ordinal: 4,
+        };
+        assert_eq!(
+            mat.to_string(),
+            "materialization limit `max_total_packets` exceeded at frame 4 (101 > 100)"
+        );
+        assert!(mat.source().is_none());
+
+        let fl = PipelineError::FrameLimitExceedsTrace(5, 3);
+        assert_eq!(fl.to_string(), "frame limit 5 > 3 frames");
+        assert!(fl.source().is_none());
     }
 
     fn color(index: u32) -> AttachmentUse {

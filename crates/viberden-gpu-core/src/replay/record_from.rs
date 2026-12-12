@@ -6,18 +6,121 @@ use std::num::NonZeroU64;
 use viberden_types::{ByteLen, FrameId, GpuVAddr, SpanSegment, WorkSeq};
 
 use super::TraceReplaySession;
+use super::ram::{MaterializationBudget, to_u64};
 use crate::pipeline::PipelineError as E;
 use crate::synthetic::SYNTHETIC_ENGINE_CLASS;
 use crate::vrtrace::{
-    AddressSpaceKind, EngineState, SurfaceBacking, SyncpointState, VrTraceDocument, VrTraceLimits,
-    VrTraceMetadata, VrTraceRecord, VrTraceWriter,
+    AddressSpaceKind, EngineState, MacroPosition, PresentLayer, RegWrite, SurfaceBacking,
+    SyncpointState, VrTraceDocument, VrTraceLimits, VrTraceMetadata, VrTraceRecord, VrTraceWriter,
 };
+use viberden_types::DepTicket;
 
 /// Configuration for `--record-from K` pure trace re-recording (`from_frame` is 1-based ordinal).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordFromConfig {
     pub from_frame: NonZeroU64,
     pub producer_build: String,
+}
+
+fn vec_bytes<T>(len: usize) -> Option<u64> {
+    to_u64(len).checked_mul(to_u64(size_of::<T>()))
+}
+
+/// Computes the materialized byte footprint of one [`VrTraceRecord`] (struct + heap payload)
+/// using checked arithmetic so the recorder charges before cloning or pushing.
+pub(super) fn trace_record_materialized_bytes(rec: &VrTraceRecord) -> Option<u64> {
+    use VrTraceRecord as R;
+    let base = to_u64(size_of::<VrTraceRecord>());
+    let extra = match rec {
+        R::EngineState(es) => to_u64(size_of::<EngineState>())
+            .checked_add(vec_bytes::<RegWrite>(es.regs.len())?)?
+            .checked_add(vec_bytes::<u32>(es.macro_ram.len())?)?
+            .checked_add(vec_bytes::<MacroPosition>(es.macro_positions.len())?)?,
+        R::MemoryBlob { data, .. } => to_u64(data.len()),
+        R::SyncpointSnapshot { syncpoints } => vec_bytes::<SyncpointState>(syncpoints.len())?,
+        R::CpuWrite { bytes, .. } => to_u64(bytes.len()),
+        R::GpuSubmit {
+            gpfifo_entries,
+            inline_words,
+            ..
+        } => vec_bytes::<u64>(gpfifo_entries.len())?
+            .checked_add(vec_bytes::<u32>(inline_words.len())?)?,
+        R::Present { layers, fences, .. } => vec_bytes::<PresentLayer>(layers.len())?
+            .checked_add(vec_bytes::<DepTicket>(fences.len())?)?,
+        R::AddressSpaceCreate { .. }
+        | R::GmmuMap { .. }
+        | R::SmmuMap { .. }
+        | R::ChannelCreate { .. }
+        | R::MemoryRangeRef { .. }
+        | R::SnapshotEnd
+        | R::GmmuUnmap { .. }
+        | R::SmmuUnmap { .. }
+        | R::SemaphoreRegionChange { .. }
+        | R::ChannelResume { .. }
+        | R::End => 0,
+    };
+    base.checked_add(extra)
+}
+
+fn push_budgeted_record(
+    writer: &mut VrTraceWriter,
+    budget: &mut MaterializationBudget,
+    frame_ordinal: u64,
+    rec: VrTraceRecord,
+) -> Result<(), E> {
+    let bytes = trace_record_materialized_bytes(&rec).unwrap_or(u64::MAX);
+    budget.charge_bytes(bytes, frame_ordinal)?;
+    writer.push_record(rec)?;
+    Ok(())
+}
+
+fn export_snapshot_spaces(
+    writer: &mut VrTraceWriter,
+    sess: &mut TraceReplaySession,
+    frame_ordinal: u64,
+) -> Result<(), E> {
+    use VrTraceRecord as R;
+    let budget = &mut sess.budget;
+    for &space in &sess.st.space_order {
+        let gmmu = sess
+            .spaces
+            .get(space)
+            .ok()
+            .and_then(Option::as_ref)
+            .ok_or(E::ResourceError("unknown address_space"))?;
+        push_budgeted_record(
+            writer,
+            budget,
+            frame_ordinal,
+            R::AddressSpaceCreate {
+                space,
+                kind: AddressSpaceKind::Gmmu,
+                address_bits: gmmu.address_bits(),
+            },
+        )?;
+        let iter = gmmu
+            .translate_span(GpuVAddr::ZERO, ByteLen::new(gmmu.address_limit()))
+            .map_err(|_| E::ResourceError("snapshot translate_span failed"))?;
+        let mut cursor = 0_u64;
+        for seg in iter {
+            let len = seg.len();
+            if let SpanSegment::Mapped { paddr, .. } = seg {
+                push_budgeted_record(
+                    writer,
+                    budget,
+                    frame_ordinal,
+                    R::GmmuMap {
+                        space,
+                        gpu_va: GpuVAddr::new(cursor),
+                        paddr,
+                        len,
+                    },
+                )?;
+            }
+            cursor = cursor.saturating_add(len.get());
+        }
+    }
+    Ok(())
 }
 
 /// Active `.vrtrace` v1 re-recorder writing a self-contained trace from ordinal frame `K`.
@@ -34,40 +137,23 @@ impl TraceRecorder {
     pub(super) fn open(
         orig_meta: &VrTraceMetadata,
         cfg: &RecordFromConfig,
-        sess: &TraceReplaySession,
+        sess: &mut TraceReplaySession,
+        frame_ordinal: u64,
     ) -> Result<Self, E> {
         use VrTraceRecord as R;
+        let meta_bytes = to_u64(size_of::<VrTraceMetadata>())
+            .checked_add(to_u64(cfg.producer_build.len()))
+            .and_then(|n| n.checked_add(to_u64(orig_meta.memory_layout.len())))
+            .and_then(|n| n.checked_add(to_u64(orig_meta.effective_policies.len())))
+            .unwrap_or(u64::MAX);
+        sess.budget.charge_bytes(meta_bytes, frame_ordinal)?;
         let meta = VrTraceMetadata {
             producer_build: cfg.producer_build.clone(),
             ..orig_meta.clone()
         };
         let mut writer = VrTraceWriter::new(meta, VrTraceLimits::default())?;
-
-        for &space in &sess.st.space_order {
-            let gmmu = sess.gmmu(space)?;
-            writer.push_record(R::AddressSpaceCreate {
-                space,
-                kind: AddressSpaceKind::Gmmu,
-                address_bits: gmmu.address_bits(),
-            })?;
-            let iter = gmmu
-                .translate_span(GpuVAddr::ZERO, ByteLen::new(gmmu.address_limit()))
-                .map_err(|_| E::ResourceError("snapshot translate_span failed"))?;
-            let mut cursor = 0_u64;
-            for seg in iter {
-                let len = seg.len();
-                if let SpanSegment::Mapped { paddr, .. } = seg {
-                    let gpu_va = GpuVAddr::new(cursor);
-                    writer.push_record(R::GmmuMap {
-                        space,
-                        gpu_va,
-                        paddr,
-                        len,
-                    })?;
-                }
-                cursor = cursor.saturating_add(len.get());
-            }
-        }
+        export_snapshot_spaces(&mut writer, sess, frame_ordinal)?;
+        let budget = &mut sess.budget;
 
         for &channel in &sess.st.channel_order {
             let ch = sess
@@ -75,19 +161,29 @@ impl TraceRecorder {
                 .get(channel)
                 .map_err(|_| E::ResourceError("unknown channel"))?;
             let address_space = ch.local_space;
-            writer.push_record(R::ChannelCreate {
-                channel,
-                address_space,
-            })?;
-            writer.push_record(R::EngineState(Box::new(EngineState {
-                channel,
-                subchannel: 0,
-                engine_class: SYNTHETIC_ENGINE_CLASS,
-                qmd_addr: None,
-                regs: ch.decoder.export_regs(),
-                macro_ram: Vec::new(),
-                macro_positions: Vec::new(),
-            })))?;
+            push_budgeted_record(
+                &mut writer,
+                budget,
+                frame_ordinal,
+                R::ChannelCreate {
+                    channel,
+                    address_space,
+                },
+            )?;
+            push_budgeted_record(
+                &mut writer,
+                budget,
+                frame_ordinal,
+                R::EngineState(Box::new(EngineState {
+                    channel,
+                    subchannel: 0,
+                    engine_class: SYNTHETIC_ENGINE_CLASS,
+                    qmd_addr: None,
+                    regs: ch.decoder.export_regs(),
+                    macro_ram: Vec::new(),
+                    macro_positions: Vec::new(),
+                })),
+            )?;
         }
 
         if !sess.st.syncpoints.is_empty() {
@@ -97,11 +193,17 @@ impl TraceRecorder {
                 .iter()
                 .map(|(&id, &value)| SyncpointState { id, value })
                 .collect();
-            writer.push_record(R::SyncpointSnapshot { syncpoints })?;
+            push_budgeted_record(
+                &mut writer,
+                budget,
+                frame_ordinal,
+                R::SyncpointSnapshot { syncpoints },
+            )?;
         }
 
-        sess.ram.export_to_writer(&mut writer)?;
-        writer.end_snapshot()?;
+        sess.ram
+            .export_to_writer(&mut writer, budget, frame_ordinal)?;
+        push_budgeted_record(&mut writer, budget, frame_ordinal, R::SnapshotEnd)?;
         Ok(Self {
             writer,
             work_seq_map: BTreeMap::new(),
@@ -120,13 +222,38 @@ impl TraceRecorder {
         mapped
     }
 
-    /// Translates and records one stream record with local handles and dense `WorkSeq`/`FrameId`.
+    /// Translates and records one stream record with local handles and dense `WorkSeq`/`FrameId`,
+    /// charging `sess.budget` before cloning `rec`.
     pub(super) fn forward_record(
         &mut self,
         rec: &VrTraceRecord,
-        sess: &TraceReplaySession,
+        sess: &mut TraceReplaySession,
+        frame_ordinal: u64,
     ) -> Result<(), E> {
         use VrTraceRecord as R;
+        match rec {
+            R::End => return Ok(()),
+            R::GmmuMap { .. }
+            | R::GmmuUnmap { .. }
+            | R::CpuWrite { .. }
+            | R::GpuSubmit { .. }
+            | R::Present { .. } => {}
+            R::AddressSpaceCreate { .. }
+            | R::ChannelCreate { .. }
+            | R::EngineState(_)
+            | R::MemoryBlob { .. }
+            | R::MemoryRangeRef { .. }
+            | R::SnapshotEnd
+            | R::SyncpointSnapshot { .. }
+            | R::SmmuMap { .. }
+            | R::SmmuUnmap { .. }
+            | R::SemaphoreRegionChange { .. }
+            | R::ChannelResume { .. } => {
+                return Err(E::UnsupportedRecord("unsupported record in trace recorder"));
+            }
+        }
+        let rec_bytes = trace_record_materialized_bytes(rec).unwrap_or(u64::MAX);
+        sess.budget.charge_bytes(rec_bytes, frame_ordinal)?;
         let mut out = rec.clone();
         match &mut out {
             R::GmmuMap { space, .. } | R::GmmuUnmap { space, .. } => {
@@ -150,27 +277,18 @@ impl TraceRecorder {
                 *frame_id = FrameId::new(self.next_frame_id);
                 self.next_frame_id = self.next_frame_id.saturating_add(1);
             }
-            R::End => return Ok(()),
-            R::AddressSpaceCreate { .. }
-            | R::ChannelCreate { .. }
-            | R::EngineState(_)
-            | R::MemoryBlob { .. }
-            | R::MemoryRangeRef { .. }
-            | R::SnapshotEnd
-            | R::SyncpointSnapshot { .. }
-            | R::SmmuMap { .. }
-            | R::SmmuUnmap { .. }
-            | R::SemaphoreRegionChange { .. }
-            | R::ChannelResume { .. } => {
-                return Err(E::UnsupportedRecord("unsupported record in trace recorder"));
-            }
+            _ => {}
         }
         self.writer.push_record(out)?;
         Ok(())
     }
 
-    pub(super) fn finish(mut self) -> Result<VrTraceDocument, E> {
-        self.writer.push_record(VrTraceRecord::End)?;
+    pub(super) fn finish(
+        mut self,
+        budget: &mut MaterializationBudget,
+        frame_ordinal: u64,
+    ) -> Result<VrTraceDocument, E> {
+        push_budgeted_record(&mut self.writer, budget, frame_ordinal, VrTraceRecord::End)?;
         Ok(self.writer.finish()?)
     }
 }
@@ -607,15 +725,18 @@ mod tests {
         );
 
         // [D1] forward_record accepts End as no-op and fails closed on non-stream/unsupported records.
-        let sess = TraceReplaySession::new(ReplayLimits::default()).unwrap();
-        let mut rec = TraceRecorder::open(&test_meta("d1"), &cfg, &sess).unwrap();
-        assert_eq!(rec.forward_record(&VrTraceRecord::End, &sess), Ok(()));
+        let mut sess = TraceReplaySession::new(ReplayLimits::default()).unwrap();
+        let mut rec = TraceRecorder::open(&test_meta("d1"), &cfg, &mut sess, 1).unwrap();
+        assert_eq!(
+            rec.forward_record(&VrTraceRecord::End, &mut sess, 1),
+            Ok(())
+        );
         let bad = VrTraceRecord::ChannelResume {
             channel: ChannelHandle::from_raw_parts(0, 1).unwrap(),
             work_seq: WorkSeq::new(1),
         };
         assert_eq!(
-            rec.forward_record(&bad, &sess),
+            rec.forward_record(&bad, &mut sess, 1),
             Err(PipelineError::UnsupportedRecord(
                 "unsupported record in trace recorder"
             ))
@@ -935,6 +1056,159 @@ mod tests {
         assert_ne!(
             sig_a,
             frame_signature(&out_nearest.frames[0], &out_nearest.image_backings)
+        );
+    }
+
+    #[test]
+    fn c9_record_from_budget_enforces_exact_cap() {
+        let doc = build_synthetic_clear_quad_trace(3, 32, 32).unwrap();
+        let cfg = RecordFromConfig {
+            from_frame: nz(2),
+            producer_build: String::from("c9-cut"),
+        };
+        let full = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document_from(&doc, &cfg)
+            .unwrap();
+        let exact_bytes = usize::try_from(full.materialized_bytes).unwrap();
+        let no_rec = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document(&doc)
+            .unwrap();
+        // Recording adds snapshot + forwarded stream materialization bytes over plain replay.
+        assert!(full.materialized_bytes > no_rec.materialized_bytes);
+
+        // Exact limit succeeds cleanly; exact limit - 1 fails closed with MaterializationLimitExceeded.
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits {
+                max_total_materialized_bytes: exact_bytes,
+                ..ReplayLimits::default()
+            })
+            .unwrap()
+            .replay_document_from(&doc, &cfg)
+            .unwrap()
+            .materialized_bytes,
+            full.materialized_bytes
+        );
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits {
+                max_total_materialized_bytes: exact_bytes - 1,
+                ..ReplayLimits::default()
+            })
+            .unwrap()
+            .replay_document_from(&doc, &cfg),
+            Err(PipelineError::MaterializationLimitExceeded {
+                field: "max_total_materialized_bytes",
+                requested: full.materialized_bytes,
+                limit: full.materialized_bytes - 1,
+                frame_ordinal: 3,
+            })
+        );
+        // Tight cap that fits frame 1 replay but not the frame-2 snapshot cut rejects at frame 2.
+        let frame1_only = usize::try_from(
+            TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document_prefix(&doc, Some(nz(1)))
+                .unwrap()
+                .materialized_bytes,
+        )
+        .unwrap();
+        assert!(matches!(
+            TraceReplaySession::new(ReplayLimits {
+                max_total_materialized_bytes: frame1_only + 64,
+                ..ReplayLimits::default()
+            })
+            .unwrap()
+            .replay_document_from(&doc, &cfg),
+            Err(PipelineError::MaterializationLimitExceeded {
+                field: "max_total_materialized_bytes",
+                frame_ordinal: 2,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn c9_trace_record_materialized_bytes_sizes_every_record_variant() {
+        use super::trace_record_materialized_bytes;
+        use crate::vrtrace::{MacroPosition, RegWrite};
+        use viberden_types::{DepKind, DepTicket};
+
+        let base = u64::try_from(size_of::<VrTraceRecord>()).unwrap();
+        let sp0 = AddressSpaceHandle::from_raw_parts(0, 1).unwrap();
+        let ch0 = ChannelHandle::from_raw_parts(0, 1).unwrap();
+        let eng = VrTraceRecord::EngineState(Box::new(EngineState {
+            channel: ch0,
+            subchannel: 0,
+            engine_class: SYNTHETIC_ENGINE_CLASS,
+            qmd_addr: None,
+            regs: vec![RegWrite {
+                offset: 0,
+                value: 1,
+            }],
+            macro_ram: vec![0xAA, 0xBB],
+            macro_positions: vec![MacroPosition {
+                index: 0,
+                start_word: 0,
+            }],
+        }));
+        assert_eq!(
+            trace_record_materialized_bytes(&eng),
+            Some(
+                base + u64::try_from(
+                    size_of::<EngineState>()
+                        + size_of::<RegWrite>()
+                        + 2 * size_of::<u32>()
+                        + size_of::<MacroPosition>()
+                )
+                .unwrap()
+            )
+        );
+        assert_eq!(
+            trace_record_materialized_bytes(&VrTraceRecord::MemoryBlob {
+                hash: crate::vrtrace::Xxh3Hash128::of(b"abc"),
+                data: vec![1, 2, 3],
+            }),
+            Some(base + 3)
+        );
+        assert_eq!(
+            trace_record_materialized_bytes(&VrTraceRecord::SyncpointSnapshot {
+                syncpoints: vec![SyncpointState { id: 1, value: 2 }],
+            }),
+            Some(base + u64::try_from(size_of::<SyncpointState>()).unwrap())
+        );
+        assert_eq!(
+            trace_record_materialized_bytes(&VrTraceRecord::CpuWrite {
+                paddr: GuestPAddr::new(0x1000),
+                work_seq: WorkSeq::new(1),
+                bytes: vec![0_u8; 17],
+            }),
+            Some(base + 17)
+        );
+        assert_eq!(
+            trace_record_materialized_bytes(&VrTraceRecord::GpuSubmit {
+                channel: ch0,
+                work_seq: WorkSeq::new(1),
+                gpfifo_entries: vec![1, 2],
+                inline_words: vec![3, 4, 5],
+            }),
+            Some(base + 2 * 8 + 3 * 4)
+        );
+        assert_eq!(
+            trace_record_materialized_bytes(&VrTraceRecord::Present {
+                frame_id: FrameId::new(1),
+                layers: vec![make_layer(sp0, GpuVAddr::new(0x20_0000))],
+                fences: vec![DepTicket {
+                    kind: DepKind::Syncpoint,
+                    id: 0,
+                    value: 1,
+                }],
+            }),
+            Some(base + u64::try_from(size_of::<PresentLayer>() + size_of::<DepTicket>()).unwrap())
+        );
+        assert_eq!(
+            trace_record_materialized_bytes(&VrTraceRecord::End),
+            Some(base)
         );
     }
 }

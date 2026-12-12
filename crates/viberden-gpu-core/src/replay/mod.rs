@@ -9,6 +9,7 @@ mod ram;
 mod record_from;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 
 use viberden_memory_model::{DEFAULT_MAX_MAPPINGS, GmmuAddressSpace, MappingEpochClock};
 use viberden_policy::PresentFilterMode;
@@ -24,6 +25,7 @@ pub use record_from::RecordFromConfig;
 use crate::pipeline::{
     AttachmentUse, BufferUsage, GpuOp, GpuOpKind, GpuVAddrRange, PassEndCounters, PassTracker,
     PipelineError as E, PipelineKind, PresentPacket, QUAD_VERTEX_STRIDE_BYTES, RenderPacket as P,
+    TemporalUpscaleInputs,
 };
 use crate::synthetic::{BoundTarget, FrontDecoder};
 use crate::vrtrace::{
@@ -31,13 +33,36 @@ use crate::vrtrace::{
     SurfaceMemoryLayout, VrTraceDocument, VrTraceRecord, Xxh3Hash128,
 };
 use ram::{
-    GuestSparseRam, backing_has_internal_overlap, backings_overlap, backings_overlap_counted,
-    resolve_mapped_backing,
+    GuestSparseRam, MaterializationBudget, backing_has_internal_overlap, backings_overlap,
+    backings_overlap_counted, resolve_mapped_backing, to_u64,
 };
 use record_from::TraceRecorder;
 
 const UNKNOWN_SPACE: E = E::ResourceError("unknown address_space");
 const UNKNOWN_CHANNEL: E = E::ResourceError("unknown channel");
+
+fn packet_extra_bytes(pkt: &P) -> u64 {
+    match pkt {
+        P::UploadBuffer { data, .. } => to_u64(data.len()),
+        P::TemporalUpscale(_) => to_u64(size_of::<TemporalUpscaleInputs>()),
+        P::Present(_) => to_u64(size_of::<PresentPacket>()),
+        P::CreateBuffer { .. }
+        | P::CreateImage { .. }
+        | P::CreatePipeline { .. }
+        | P::BeginRenderPass { .. }
+        | P::DrawQuad { .. }
+        | P::EndRenderPass => 0,
+    }
+}
+
+fn count_stream_presents(doc: &VrTraceDocument) -> u64 {
+    to_u64(
+        doc.stream_records()
+            .iter()
+            .filter(|rec| matches!(rec, VrTraceRecord::Present { .. }))
+            .count(),
+    )
+}
 
 /// Diagnostic counters for vertex-buffer vs GPU-image physical alias scans.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -63,6 +88,8 @@ pub struct ReplayOutcome {
     pub frames: Vec<ReplayFramePackets>,
     pub pass_counters: PassEndCounters,
     pub vb_alias_scan_stats: VbAliasScanStats,
+    pub materialized_packets: u64,
+    pub materialized_bytes: u64,
     pub recorded_trace: Option<VrTraceDocument>,
     #[cfg(test)]
     pub(crate) image_backings: BTreeMap<ImageHandle, Vec<(GuestPAddr, ByteLen)>>,
@@ -163,6 +190,27 @@ struct ActiveUploadProof {
 }
 
 impl ActiveUploadProof {
+    fn matches_metadata(
+        &self,
+        buffer: BufferHandle,
+        offset_bytes: u64,
+        segments: &[(GuestPAddr, ByteLen)],
+        frame_packets: &[P],
+        byte_len: u64,
+    ) -> bool {
+        if self.segments.as_slice() != segments {
+            return false;
+        }
+        matches!(
+            frame_packets.get(self.packet_index),
+            Some(P::UploadBuffer {
+                buffer: pkt_buf,
+                offset_bytes: pkt_off,
+                data,
+            }) if *pkt_buf == buffer && *pkt_off == offset_bytes && to_u64(data.len()) == byte_len
+        )
+    }
+
     fn matches(
         &self,
         buffer: BufferHandle,
@@ -210,6 +258,7 @@ struct ReplayState {
 #[derive(Debug)]
 pub struct TraceReplaySession {
     limits: ReplayLimits,
+    budget: MaterializationBudget,
     present_filter: PresentFilterMode,
     clock: MappingEpochClock,
     ram: GuestSparseRam,
@@ -227,6 +276,10 @@ impl TraceReplaySession {
         limits.validate()?;
         Ok(Self {
             limits,
+            budget: MaterializationBudget::new(
+                limits.max_total_packets,
+                limits.max_total_materialized_bytes,
+            ),
             present_filter: PresentFilterMode::default(),
             clock: MappingEpochClock::new(),
             ram: GuestSparseRam::new(limits.max_guest_ram_bytes),
@@ -261,7 +314,19 @@ impl TraceReplaySession {
     /// Replays a validated [`VrTraceDocument`] through `Front -> Back` and returns per-frame
     /// [`crate::pipeline::RenderPacket`] sequences and [`PassEndCounters`].
     pub fn replay_document(self, doc: &VrTraceDocument) -> Result<ReplayOutcome, E> {
-        self.run(doc, None)
+        self.replay_document_prefix(doc, None)
+    }
+
+    /// Replays at most the first `max_frames` presented frames of a validated [`VrTraceDocument`].
+    ///
+    /// Rejects `max_frames` greater than the document's valid presented frame count before
+    /// materializing packets, and stops immediately after the `N`-th `Present` (`C9`/`P4`).
+    pub fn replay_document_prefix(
+        self,
+        doc: &VrTraceDocument,
+        max_frames: Option<NonZeroU64>,
+    ) -> Result<ReplayOutcome, E> {
+        self.run(doc, None, max_frames)
     }
 
     /// Replays a validated [`VrTraceDocument`] while recording a fresh self-contained trace
@@ -271,18 +336,29 @@ impl TraceReplaySession {
         doc: &VrTraceDocument,
         cfg: &RecordFromConfig,
     ) -> Result<ReplayOutcome, E> {
-        self.run(doc, Some(cfg))
+        self.run(doc, Some(cfg), None)
     }
 
     fn replayed_frames(&self) -> u64 {
         u64::try_from(self.st.completed_frames.len()).unwrap_or(u64::MAX)
     }
 
+    fn current_frame_ordinal(&self) -> u64 {
+        self.replayed_frames().saturating_add(1)
+    }
+
     fn run(
         mut self,
         doc: &VrTraceDocument,
         record_from: Option<&RecordFromConfig>,
+        max_frames: Option<NonZeroU64>,
     ) -> Result<ReplayOutcome, E> {
+        if let Some(limit) = max_frames {
+            let total_presents = count_stream_presents(doc);
+            if limit.get() > total_presents {
+                return Err(E::FrameLimitExceedsTrace(limit.get(), total_presents));
+            }
+        }
         let mut blobs: BTreeMap<Xxh3Hash128, &[u8]> = BTreeMap::new();
         for rec in doc.snapshot_records() {
             self.apply_record(rec, &mut blobs)?;
@@ -292,17 +368,28 @@ impl TraceReplaySession {
             if matches!(rec, VrTraceRecord::End) {
                 break;
             }
+            let record_frame_ordinal = self.current_frame_ordinal();
             if let Some(cfg) = record_from
                 && recorder.is_none()
                 && self.replayed_frames() == cfg.from_frame.get().saturating_sub(1)
             {
-                recorder = Some(TraceRecorder::open(doc.metadata(), cfg, &self)?);
+                recorder = Some(TraceRecorder::open(
+                    doc.metadata(),
+                    cfg,
+                    &mut self,
+                    record_frame_ordinal,
+                )?);
                 self.st.pre_cut_images = self.st.initialized_images.clone();
                 self.st.recorder_active = true;
             }
             self.apply_record(rec, &mut blobs)?;
             if let Some(active) = recorder.as_mut() {
-                active.forward_record(rec, &self)?;
+                active.forward_record(rec, &mut self, record_frame_ordinal)?;
+            }
+            if let Some(limit) = max_frames
+                && self.replayed_frames() >= limit.get()
+            {
+                break;
             }
         }
         let recorded_trace = if let Some(cfg) = record_from {
@@ -311,7 +398,7 @@ impl TraceReplaySession {
                 return Err(E::RecordFromOutOfRange(cfg.from_frame.get(), replayed));
             }
             let active = recorder.ok_or(E::ResourceError("missing active trace recorder"))?;
-            Some(active.finish()?)
+            Some(active.finish(&mut self.budget, replayed)?)
         } else {
             None
         };
@@ -326,6 +413,8 @@ impl TraceReplaySession {
             frames: self.st.completed_frames,
             pass_counters: self.st.pass_tracker.counters(),
             vb_alias_scan_stats: self.st.vb_alias_scan_stats,
+            materialized_packets: self.budget.total_packets(),
+            materialized_bytes: self.budget.total_bytes(),
             recorded_trace,
             #[cfg(test)]
             image_backings,
@@ -363,6 +452,14 @@ impl TraceReplaySession {
             let act = u64::try_from(next).unwrap_or(u64::MAX);
             let lim = u64::try_from(self.limits.max_packets_per_frame).unwrap_or(u64::MAX);
             return Err(E::ReplayLimitExceeded("max_packets_per_frame", act, lim));
+        }
+        let frame_ord = self.current_frame_ordinal();
+        if let Err(err) = self
+            .budget
+            .charge_packet(packet_extra_bytes(&pkt), frame_ord)
+        {
+            self.st.active_upload = None;
+            return Err(err);
         }
         let idx = self.st.frame_packets.len();
         self.st.frame_packets.push(pkt);
@@ -791,6 +888,32 @@ impl TraceReplaySession {
         Ok(())
     }
 
+    fn read_draw_vb_budgeted(
+        &self,
+        sp: AddressSpaceHandle,
+        vb_va: GpuVAddr,
+        cap: u64,
+        vb_segments: &[(GuestPAddr, ByteLen)],
+        vb_len: ByteLen,
+    ) -> Result<Vec<u8>, E> {
+        let can_reuse_meta = self
+            .buffers
+            .by_key
+            .get(&(sp, vb_va, cap))
+            .is_some_and(|&b| {
+                self.st.active_upload.as_ref().is_some_and(|proof| {
+                    proof.matches_metadata(b, 0, vb_segments, &self.st.frame_packets, vb_len.get())
+                })
+            });
+        if !can_reuse_meta {
+            let need = to_u64(size_of::<P>()).saturating_add(vb_len.get());
+            let _ = self
+                .budget
+                .check_additional_bytes(need, self.current_frame_ordinal())?;
+        }
+        self.ram.read_backing_segments(vb_segments, vb_len)
+    }
+
     fn handle_draw(
         &mut self,
         sp: AddressSpaceHandle,
@@ -813,7 +936,6 @@ impl TraceReplaySession {
                 "vertex buffer aliases gpu-produced image backing without readback support",
             ));
         }
-        let vb_data = self.ram.read_backing_segments(&vb_segments, vb_len)?;
         let key = ImageBackingKey {
             segments,
             width: t.width,
@@ -833,6 +955,7 @@ impl TraceReplaySession {
             .validate_draw_bindings(&bound, &written)?;
 
         let cap = vb_bytes.saturating_add(255) & !255;
+        let vb_data = self.read_draw_vb_budgeted(sp, vb_va, cap, &vb_segments, vb_len)?;
         let (buf, buf_new) = self.buffers.get_or_insert((sp, vb_va, cap))?;
         let (pipe, pipe_new) = self.pipelines.get_or_insert(0)?;
         let reuse_upload = self.st.active_upload.as_ref().is_some_and(|proof| {
@@ -964,6 +1087,7 @@ impl TraceReplaySession {
         self.close_open_pass_packets()?;
         self.st.pass_tracker.end_pass_explicit();
         self.st.active_upload = None;
+        let frame_ord = self.current_frame_ordinal();
         let pkt = P::Present(Box::new(PresentPacket {
             frame_id,
             target,
@@ -977,6 +1101,8 @@ impl TraceReplaySession {
             filter: self.present_filter,
         }));
         let _ = self.push_packet(pkt)?;
+        self.budget
+            .charge_bytes(to_u64(size_of::<ReplayFramePackets>()), frame_ord)?;
         self.st.last_presented_frame = frame_id;
         let packets = std::mem::take(&mut self.st.frame_packets);
         self.st
@@ -3027,5 +3153,267 @@ mod tests {
             &[1, 2, 3, 4]
         ));
         assert!(!proof.matches(buf_a, 16, &proof_segments, &[], &[1, 2, 3, 4]));
+        assert!(proof.matches_metadata(buf_a, 16, &proof_segments, &pkts, 4));
+        assert!(!proof.matches_metadata(buf_b, 16, &proof_segments, &pkts, 4));
+        assert!(!proof.matches_metadata(buf_a, 0, &proof_segments, &pkts, 4));
+        assert!(!proof.matches_metadata(buf_a, 16, &proof_segments, &pkts, 3));
+        assert!(!proof.matches_metadata(
+            buf_a,
+            16,
+            &[(GuestPAddr::new(0x2000), ByteLen::new(4))],
+            &pkts,
+            4
+        ));
+        assert!(!proof.matches_metadata(buf_a, 16, &proof_segments, &[], 4));
+    }
+
+    #[test]
+    fn c9_p4_prefix_replay_and_total_materialization_ceilings_fail_closed() {
+        use std::num::NonZeroU64;
+
+        use crate::vrtrace::{VrTraceCodec, decode_trace, encode_trace};
+
+        let doc1 = build_synthetic_clear_quad_trace(1, 32, 32).unwrap();
+        let doc10 = build_synthetic_clear_quad_trace(10, 32, 32).unwrap();
+        let nz = |v: u64| NonZeroU64::new(v).unwrap();
+
+        // 1. Prefix `--frames 1` on 10-frame trace generates identical packets & bytes as 1-frame trace,
+        //    and exact `--frames N == total` succeeds with all 10 frames.
+        let out_one = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document(&doc1)
+            .unwrap();
+        let out_prefix = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document_prefix(&doc10, Some(nz(1)))
+            .unwrap();
+        assert_eq!(out_prefix.frames, out_one.frames);
+        assert_eq!(
+            out_prefix.materialized_packets,
+            out_one.materialized_packets
+        );
+        assert_eq!(out_prefix.materialized_bytes, out_one.materialized_bytes);
+        assert!(out_one.materialized_packets > 0);
+        assert!(out_one.materialized_bytes > 0);
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document_prefix(&doc10, Some(nz(10)))
+                .unwrap()
+                .frames
+                .len(),
+            10
+        );
+
+        // 2. `--frames N > total` fails closed BEFORE materializing packets (even with max_total_packets=1).
+        let tiny_cap = ReplayLimits {
+            max_total_packets: 1,
+            max_total_materialized_bytes: 1,
+            ..ReplayLimits::default()
+        };
+        assert_eq!(
+            TraceReplaySession::new(tiny_cap)
+                .unwrap()
+                .replay_document_prefix(&doc10, Some(nz(11))),
+            Err(PipelineError::FrameLimitExceedsTrace(11, 10))
+        );
+
+        // 3. Exact limit vs limit-1 on max_total_packets across many frames.
+        let full10 = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document(&doc10)
+            .unwrap();
+        let total_pkts = usize::try_from(full10.materialized_packets).unwrap();
+        let total_bytes = usize::try_from(full10.materialized_bytes).unwrap();
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits {
+                max_total_packets: total_pkts,
+                max_total_materialized_bytes: total_bytes,
+                ..ReplayLimits::default()
+            })
+            .unwrap()
+            .replay_document(&doc10)
+            .unwrap()
+            .frames
+            .len(),
+            10
+        );
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits {
+                max_total_packets: total_pkts - 1,
+                ..ReplayLimits::default()
+            })
+            .unwrap()
+            .replay_document(&doc10),
+            Err(PipelineError::MaterializationLimitExceeded {
+                field: "max_total_packets",
+                requested: full10.materialized_packets,
+                limit: full10.materialized_packets - 1,
+                frame_ordinal: 10,
+            })
+        );
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits {
+                max_total_materialized_bytes: total_bytes - 1,
+                ..ReplayLimits::default()
+            })
+            .unwrap()
+            .replay_document(&doc10),
+            Err(PipelineError::MaterializationLimitExceeded {
+                field: "max_total_materialized_bytes",
+                requested: full10.materialized_bytes,
+                limit: full10.materialized_bytes - 1,
+                frame_ordinal: 10,
+            })
+        );
+
+        // 4. Corrupt suffix after frame 1 still fails closed during decode_trace before prefix replay.
+        let mut wire10 =
+            encode_trace(&doc10, VrTraceCodec::Lz4Chunks, &VrTraceLimits::default()).unwrap();
+        let last = wire10.last_mut().unwrap();
+        *last ^= 0xFF;
+        assert!(decode_trace(&wire10, &VrTraceLimits::default()).is_err());
+    }
+
+    #[test]
+    fn c9_packet_extra_bytes_accounts_upload_and_boxed_variants() {
+        use crate::pipeline::{ColorSpace, DepthConvention, PresentPacket, TemporalUpscaleInputs};
+
+        let dummy_img = viberden_types::ImageHandle::from_raw_parts(0, 1).unwrap();
+        let dummy_buf = viberden_types::BufferHandle::from_raw_parts(0, 1).unwrap();
+        assert_eq!(
+            super::packet_extra_bytes(&RenderPacket::UploadBuffer {
+                buffer: dummy_buf,
+                offset_bytes: 0,
+                data: vec![0_u8; 96].into_boxed_slice(),
+            }),
+            96
+        );
+        assert_eq!(
+            super::packet_extra_bytes(&RenderPacket::Present(Box::new(PresentPacket {
+                frame_id: FrameId::new(1),
+                target: dummy_img,
+                has_temporal_inputs: false,
+                reset: false,
+                guest_rect: SurfaceRect {
+                    x: 0,
+                    y: 0,
+                    width: 8,
+                    height: 8,
+                },
+                transform: PresentTransform::Identity,
+                swapchain_width: 8,
+                swapchain_height: 8,
+                swapchain_format: PixelFormat::Rgba8Unorm,
+                filter: PresentFilterMode::Bilinear,
+            }))),
+            u64::try_from(size_of::<PresentPacket>()).unwrap()
+        );
+        assert_eq!(
+            super::packet_extra_bytes(&RenderPacket::TemporalUpscale(Box::new(
+                TemporalUpscaleInputs {
+                    color: dummy_img,
+                    depth: dummy_img,
+                    motion_vectors: dummy_img,
+                    output: dummy_img,
+                    reactive_mask: None,
+                    exposure: None,
+                    render_width: 8,
+                    render_height: 8,
+                    upscale_width: 8,
+                    upscale_height: 8,
+                    jitter: [0.0, 0.0],
+                    motion_vector_scale: [1.0, 1.0],
+                    depth_convention: DepthConvention::ZeroToOne,
+                    color_space: ColorSpace::LdrTonemapped,
+                    reset: false,
+                    frame_time_ms: 16.0,
+                    camera: None,
+                }
+            ))),
+            u64::try_from(size_of::<TemporalUpscaleInputs>()).unwrap()
+        );
+        assert_eq!(super::packet_extra_bytes(&RenderPacket::EndRenderPass), 0);
+    }
+
+    #[test]
+    fn c9_large_upload_pre_read_guard_and_exact_limit_upload_reuse_behave_strictly() {
+        let mut w = VrTraceWriter::new(sample_meta(8, 8), VrTraceLimits::default()).unwrap();
+        let (s, c) = (sp(0), ch(0));
+        w.push_record(VrTraceRecord::AddressSpaceCreate {
+            space: s,
+            kind: AddressSpaceKind::Gmmu,
+            address_bits: 40,
+        })
+        .unwrap();
+        map_pages(&mut w, s, &[(0x10_0000, 0x1000), (0x20_0000, 0x1_0000)]);
+        w.push_record(VrTraceRecord::ChannelCreate {
+            channel: c,
+            address_space: s,
+        })
+        .unwrap();
+        let mut big_vb = Vec::new();
+        for _ in 0..20 {
+            big_vb.extend_from_slice(&sample_quad_bytes(0.5));
+        }
+        assert_eq!(big_vb.len(), 60 * 24);
+        w.push_snapshot_memory(GuestPAddr::new(0x1000), &big_vb)
+            .unwrap();
+        w.end_snapshot().unwrap();
+
+        let mut words = encode_set_target_words(GpuVAddr::new(0x20_0000), 8, 8).to_vec();
+        words.extend_from_slice(&encode_clear_color_words([0.1, 0.2, 0.3, 1.0]));
+        words.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x10_0000), 60));
+        words.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x10_0000), 60));
+        w.push_record(VrTraceRecord::GpuSubmit {
+            channel: c,
+            work_seq: WorkSeq::new(1),
+            gpfifo_entries: Vec::new(),
+            inline_words: words,
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::Present {
+            frame_id: FrameId::new(1),
+            layers: vec![default_layer(s, GpuVAddr::new(0x20_0000), 8, 8)],
+            fences: Vec::new(),
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::End).unwrap();
+        let doc = w.finish().unwrap();
+
+        let base = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document(&doc)
+            .unwrap();
+        // Exact limit succeeds even though draw 2 shares the 1440-byte VB via ActiveUploadProof!
+        let exact_bytes = usize::try_from(base.materialized_bytes).unwrap();
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits {
+                max_total_materialized_bytes: exact_bytes,
+                ..ReplayLimits::default()
+            })
+            .unwrap()
+            .replay_document(&doc)
+            .unwrap()
+            .materialized_bytes,
+            base.materialized_bytes
+        );
+        // Tight byte limit below the 1440-byte upload fails closed before reading VB bytes from RAM.
+        let pkt_sz = size_of::<RenderPacket>();
+        let small_limit = pkt_sz * 2 + 512;
+        assert_eq!(
+            TraceReplaySession::new(ReplayLimits {
+                max_total_materialized_bytes: small_limit,
+                ..ReplayLimits::default()
+            })
+            .unwrap()
+            .replay_document(&doc),
+            Err(PipelineError::MaterializationLimitExceeded {
+                field: "max_total_materialized_bytes",
+                requested: u64::try_from(pkt_sz * 2 + big_vb.len()).unwrap(),
+                limit: u64::try_from(small_limit).unwrap(),
+                frame_ordinal: 1,
+            })
+        );
     }
 }

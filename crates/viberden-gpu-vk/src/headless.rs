@@ -1721,6 +1721,8 @@ mod tests {
             }],
             pass_counters: PassEndCounters::default(),
             vb_alias_scan_stats: viberden_gpu_core::VbAliasScanStats::default(),
+            materialized_packets: 1,
+            materialized_bytes: 128,
             recorded_trace: None,
         };
         assert_eq!(

@@ -1,17 +1,3608 @@
 //! Horizon OS pure Layer 1 IPC subsystem (`#![forbid(unsafe_code)]`).
 //!
-//! Houses the HIPC/CMIF/TIPC wire format parser and builder ([`wire`]), CMIF domain object table
-//! ([`domain`]), and bounded service/SVC gap telemetry ([`gap_report`]).
+//! Houses:
+//! - [`wire`]: HIPC / CMIF / TIPC wire format parser and builder over the 256-byte TLS buffer.
+//! - [`domain`]: Bounded 1-based CMIF domain virtual object table (`DomainTable`).
+//! - [`gap_report`]: Deduplicated service/SVC gap telemetry with causal fault ranking.
+//! - [`sm`]: Named port `"sm:"` (`nn::sm::detail::IUserInterface`) over CMIF and TIPC.
+//! - [`IpcRouter`] / [`IpcBridge`]: Refcounted generational arenas, `Control 0..=4`,
+//!   `Close`/`TipcClose`, and the 3-step lock-free guest RAM protocol (`step1_precopy` →
+//!   `step2_dispatch` → `step3_writeback_or_rollback`).
 
-use viberden_types::Handle;
+use std::collections::BTreeMap;
+use std::fmt;
+
+use viberden_hw_spec::PlatformFacts;
+use viberden_memory_model::GuestMemoryAccess;
+use viberden_types::{GuestPAddr, GuestVAddr, Handle, KernelObjectHandle, SlotMap, WriterId};
+
+use crate::handle_table::{GuestHandle, ResolvedHandle};
+use crate::kernel_objects::{KObject, KSharedMemory};
+use crate::result::ResultCode;
+use crate::services::sd_fs::{MemorySdFs, VirtualSdFs};
+use crate::svc::KernelState;
 
 pub mod domain;
 pub mod gap_report;
+pub mod sm;
 pub mod wire;
 
-/// Generational arena marker domain for refcounted IPC `ServiceHandler` instances.
+pub use domain::{DomainObjectId, DomainTable, MAX_DOMAIN_OBJECTS_PER_SESSION};
+pub use gap_report::{
+    IpcWireSummary, LogBudget, MAX_GAP_ENTRIES, PAYLOAD_SAMPLE_CAPACITY, ServiceGapEntry,
+    ServiceGapKey, ServiceGapKind, ServiceGapReport,
+};
+pub use sm::{SM_COMMANDS, SM_SERVICE_NAME_LEN, SmUserInterface, decode_service_name};
+pub use wire::{
+    BufferCFlags, BufferDescriptorABW, BufferDescriptorC, BufferDescriptorX, CMIF_ALIGNMENT_WORDS,
+    CMIF_DOMAIN_HEADER_BYTES, CMIF_HEADER_BYTES, CMIF_IN_MAGIC, CMIF_OUT_MAGIC, CMIF_PADDING_WORDS,
+    CmifDomainCommand, CmifDomainInHeader, CmifDomainOutHeader, CmifInHeader, CmifOutHeader,
+    CmifResponseSpec, CommandHeader, CommandType, HandleDescriptor, IPC_BUFFER_SIZE,
+    IPC_BUFFER_WORDS, MAX_DESCRIPTOR_HANDLES, ParsedIpcMessage, ParsedPayload,
+    PreparsedDescriptors, TipcResponseSpec, WireCounters, WireError, build_cmif_response,
+    build_tipc_response, parse_request, preparse_descriptors,
+};
+
+/// Maximum live refcounted `ServiceHandler` instances in [`IpcRouter`].
+pub const MAX_IPC_HANDLERS: u32 = 1024;
+/// Maximum live refcounted CMIF domain tables in [`IpcRouter`].
+pub const MAX_IPC_DOMAINS: u32 = 256;
+/// Maximum byte length copied from a single guest IPC buffer descriptor (`16 MiB`).
+pub const MAX_BUFFER_COPY_BYTES_PER_DESC: usize = 16 * 1024 * 1024;
+/// Maximum aggregate byte length copied across all descriptors in one IPC request (`32 MiB`).
+pub const MAX_BUFFER_COPY_BYTES_TOTAL: usize = 32 * 1024 * 1024;
+/// Default CMIF pointer buffer size returned by `Control::QueryPointerBufferSize` (`0x500`).
+pub const DEFAULT_POINTER_BUFFER_SIZE: u16 = 0x500;
+
+/// Generational arena marker domain for refcounted IPC [`ServiceHandler`] instances.
 #[derive(Debug)]
 pub struct HandlerDomain;
 
-/// Generational handle identifying a refcounted IPC `ServiceHandler` in `IpcRouter`.
+/// Generational handle identifying a refcounted IPC [`ServiceHandler`] in [`IpcRouter`].
 pub type HandlerId = Handle<HandlerDomain>;
+
+/// Generational arena marker domain for refcounted CMIF [`DomainTable`] instances.
+#[derive(Debug)]
+pub struct IpcDomainDomain;
+
+/// Generational handle identifying a refcounted CMIF [`DomainTable`] in [`IpcRouter`].
+pub type DomainId = Handle<IpcDomainDomain>;
+
+/// Session dispatch mode bound to a live `KClientSession`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionMode {
+    /// Standard (non-domain) session routing directly to a single [`HandlerId`].
+    Plain(HandlerId),
+    /// Converted CMIF domain session routing through a refcounted [`DomainId`].
+    Domain(DomainId),
+}
+
+/// Implementation status metadata for a single HOS service command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ServiceCmdStatus {
+    /// Command is implemented with functional HOS semantics.
+    Implemented,
+    /// Command returns a declared `SUCCESS` stub and records `StubOkCommand`.
+    StubOk,
+    /// Command is not implemented and records `UnimplementedCommand`.
+    Unimplemented,
+}
+
+/// Static metadata describing one command in a [`ServiceHandler::command_table`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceCmdMeta {
+    /// Numeric CMIF or TIPC command ID.
+    pub cmd_id: u32,
+    /// Canonical HOS command name.
+    pub name: &'static str,
+    /// Implementation status.
+    pub status: ServiceCmdStatus,
+}
+
+/// Pre-copied, validated IPC request delivered to [`ServiceHandler::handle_request`].
+#[derive(Debug)]
+pub struct IpcRequest<'a> {
+    /// `true` for TIPC requests, `false` for CMIF requests.
+    pub is_tipc: bool,
+    /// Decoded CMIF or TIPC command identifier.
+    pub cmd_id: u32,
+    /// Kernel-verified caller PID when `send_pid == true` in `HandleDescriptor`.
+    pub caller_pid: Option<u64>,
+    /// Raw input payload bytes following the CMIF header (or raw TIPC body).
+    pub raw_in: &'a [u8],
+    /// Pre-copied `X` (pointer) input buffers.
+    pub buffers_x: &'a [Vec<u8>],
+    /// Pre-copied `A` (send map-alias) input buffers.
+    pub buffers_a: &'a [Vec<u8>],
+    /// Byte capacities of `B` (receive map-alias) output descriptors.
+    pub buffer_b_lens: &'a [usize],
+    /// Byte capacities of `C` (receive pointer) output descriptors.
+    pub buffer_c_lens: &'a [usize],
+    /// Copy handles pre-resolved through `KHandleTable::resolve` before invoking the handler.
+    pub copy_handles: &'a [ResolvedHandle],
+    /// Raw move handle words from `HandleDescriptor`.
+    pub move_handles: &'a [u32],
+    /// Trailing input domain object IDs (non-empty only on CMIF domain `SendMessage`).
+    pub domain_in_objects: &'a [u32],
+}
+
+/// Outgoing kernel object or HLE sub-interface returned in [`IpcResponse::out_objects`].
+pub enum OutObject {
+    /// Existing kernel object returned via a copy handle slot.
+    CopyHandle(KernelObjectHandle),
+    /// Move handle slot (`None` encodes null handle `0`, required for TIPC `sm::GetService` errors).
+    MoveHandle(Option<KernelObjectHandle>),
+    /// Newly created HLE interface (becomes a `DomainObjectId` in domain sessions unless
+    /// `always_move_handles == true`, otherwise becomes a new `KClientSession` move handle).
+    Interface(Box<dyn ServiceHandler>),
+}
+
+impl fmt::Debug for OutObject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CopyHandle(h) => f.debug_tuple("CopyHandle").field(h).finish(),
+            Self::MoveHandle(h) => f.debug_tuple("MoveHandle").field(h).finish(),
+            Self::Interface(handler) => f
+                .debug_tuple("Interface")
+                .field(&handler.interface_name())
+                .finish(),
+        }
+    }
+}
+
+/// Response returned by [`ServiceHandler::handle_request`].
+#[derive(Debug)]
+pub struct IpcResponse {
+    /// Horizon OS result code placed in `CmifOutHeader` or TIPC word 0.
+    pub result: ResultCode,
+    /// Raw output bytes placed after the response header.
+    pub raw_out: Vec<u8>,
+    /// Output payloads `(descriptor_index, bytes)` to write into guest `B` buffers.
+    pub out_buffers_b: Vec<(usize, Vec<u8>)>,
+    /// Output payloads `(descriptor_index, bytes)` to write into guest `C` buffers.
+    pub out_buffers_c: Vec<(usize, Vec<u8>)>,
+    /// Outgoing copy handles, move handles, or sub-interfaces.
+    pub out_objects: Vec<OutObject>,
+    /// When `true`, `OutObject::Interface` always allocates a new `KClientSession` move handle
+    /// even if the current session has been converted to a CMIF domain (required by `sm:`).
+    pub always_move_handles: bool,
+}
+
+impl IpcResponse {
+    /// Constructs an empty `SUCCESS` response.
+    #[must_use]
+    pub const fn ok() -> Self {
+        Self {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: Vec::new(),
+            always_move_handles: false,
+        }
+    }
+
+    /// Constructs a `SUCCESS` response carrying `raw_out` payload bytes.
+    #[must_use]
+    pub const fn ok_raw(raw_out: Vec<u8>) -> Self {
+        Self {
+            result: ResultCode::SUCCESS,
+            raw_out,
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: Vec::new(),
+            always_move_handles: false,
+        }
+    }
+
+    /// Constructs an empty error response with `result`.
+    #[must_use]
+    pub const fn err(result: ResultCode) -> Self {
+        Self {
+            result,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: Vec::new(),
+            always_move_handles: false,
+        }
+    }
+}
+
+/// Pure Layer 1 HOS service/interface handler contract.
+pub trait ServiceHandler: Send {
+    /// Registered HOS service name (e.g. `"sm:"`, `"fsp-srv"`, `"hid"`).
+    fn service_name(&self) -> &'static str;
+    /// Canonical HOS interface name (e.g. `"fsp-srv::IFileSystem"`).
+    fn interface_name(&self) -> &'static str;
+    /// Static command metadata table for diagnostics and auditing.
+    fn command_table(&self) -> &'static [ServiceCmdMeta];
+    /// Returns `true` if this handler accepts TIPC commands (`CommandType::Tipc`).
+    fn supports_tipc(&self) -> bool {
+        false
+    }
+    /// Pointer buffer size reported by `Control::QueryPointerBufferSize`.
+    fn pointer_buffer_size(&self) -> u16 {
+        DEFAULT_POINTER_BUFFER_SIZE
+    }
+    /// Dispatches a validated, pre-copied IPC request.
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse;
+    /// Invoked **exactly once** when this handler's refcount reaches `0`
+    /// (`CloseVirtualHandle`, `Close`/`TipcClose`, `reclaim_session`, or step-3 rollback).
+    fn on_close(&mut self, _ctx: &mut IpcContext<'_>) {}
+}
+
+/// Metadata recorded when a guest registers a dynamic service via `sm::RegisterService`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DynamicServiceInfo {
+    /// Whether the service was registered as a light session service.
+    pub is_light: bool,
+    /// Maximum concurrent sessions requested by the guest.
+    pub max_sessions: u32,
+}
+
+type ServiceFactory = Box<dyn Fn() -> Box<dyn ServiceHandler> + Send>;
+
+/// Cold-path registry mapping HOS service names to per-session handler factories.
+///
+/// Zero mutable globals: owned by [`IpcRouter`] under a single emulator session.
+#[derive(Default)]
+pub struct ServiceRegistry {
+    factories: BTreeMap<String, ServiceFactory>,
+    dynamic_services: BTreeMap<String, DynamicServiceInfo>,
+}
+
+impl fmt::Debug for ServiceRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.factories.keys().map(String::as_str).collect();
+        f.debug_struct("ServiceRegistry")
+            .field("factories", &names)
+            .field("dynamic_services", &self.dynamic_services)
+            .finish()
+    }
+}
+
+impl ServiceRegistry {
+    /// Creates an empty [`ServiceRegistry`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a service factory for `name`, failing closed with `SM_ALREADY_REGISTERED` if
+    /// `name` is already registered as either a built-in HLE service or dynamic service.
+    pub fn register<F>(&mut self, name: impl Into<String>, factory: F) -> Result<(), ResultCode>
+    where
+        F: Fn() -> Box<dyn ServiceHandler> + Send + 'static,
+    {
+        let key = name.into();
+        if self.contains(&key) {
+            return Err(ResultCode::SM_ALREADY_REGISTERED);
+        }
+        self.factories.insert(key, Box::new(factory));
+        Ok(())
+    }
+
+    /// Registers a guest-owned dynamic service entry (`sm::RegisterService`), failing closed on
+    /// duplicate names.
+    pub fn register_dynamic(
+        &mut self,
+        name: String,
+        is_light: bool,
+        max_sessions: u32,
+    ) -> Result<(), ResultCode> {
+        if self.contains(&name) {
+            return Err(ResultCode::SM_ALREADY_REGISTERED);
+        }
+        self.dynamic_services.insert(
+            name,
+            DynamicServiceInfo {
+                is_light,
+                max_sessions,
+            },
+        );
+        Ok(())
+    }
+
+    /// Unregisters a service by name, returning `SM_NOT_REGISTERED` if absent.
+    pub fn unregister(&mut self, name: &str) -> Result<(), ResultCode> {
+        let removed_factory = self.factories.remove(name).is_some();
+        let removed_dynamic = self.dynamic_services.remove(name).is_some();
+        if removed_factory || removed_dynamic {
+            Ok(())
+        } else {
+            Err(ResultCode::SM_NOT_REGISTERED)
+        }
+    }
+
+    /// Returns `true` if `name` is registered as either a built-in factory or dynamic service.
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.factories.contains_key(name) || self.dynamic_services.contains_key(name)
+    }
+
+    /// Instantiates a fresh [`ServiceHandler`] for `name`, if a factory is registered.
+    #[must_use]
+    pub fn create(&self, name: &str) -> Option<Box<dyn ServiceHandler>> {
+        self.factories.get(name).map(|f| f())
+    }
+
+    /// Returns metadata for a dynamically registered service, if present.
+    #[must_use]
+    pub fn dynamic_service_info(&self, name: &str) -> Option<DynamicServiceInfo> {
+        self.dynamic_services.get(name).copied()
+    }
+
+    /// Returns the total count of registered services (built-in + dynamic).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.factories
+            .len()
+            .saturating_add(self.dynamic_services.len())
+    }
+
+    /// Returns `true` when no services are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.factories.is_empty() && self.dynamic_services.is_empty()
+    }
+}
+
+/// Pure execution context passed to [`ServiceHandler::handle_request`] and
+/// [`ServiceHandler::on_close`].
+pub struct IpcContext<'a> {
+    kernel: &'a mut KernelState,
+    registry: &'a mut ServiceRegistry,
+    gaps: &'a mut ServiceGapReport,
+    sd_fs: &'a mut dyn VirtualSdFs,
+    hid_shared_memory_paddr: Option<GuestPAddr>,
+    time_shared_memory_paddr: Option<GuestPAddr>,
+    current_service_name: &'static str,
+    gap_recorded_this_call: bool,
+}
+
+impl fmt::Debug for IpcContext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IpcContext")
+            .field("current_service_name", &self.current_service_name)
+            .field("hid_shared_memory_paddr", &self.hid_shared_memory_paddr)
+            .field("time_shared_memory_paddr", &self.time_shared_memory_paddr)
+            .finish_non_exhaustive()
+    }
+}
+
+impl IpcContext<'_> {
+    /// Creates a new `KEvent` kernel object without inserting a guest handle yet.
+    pub fn create_event(&mut self, signaled: bool) -> Result<KernelObjectHandle, ResultCode> {
+        self.kernel.create_event_object(signaled)
+    }
+
+    /// Creates a new `KSharedMemory` kernel object without inserting a guest handle yet.
+    pub fn create_shared_memory(
+        &mut self,
+        shm: KSharedMemory,
+    ) -> Result<KernelObjectHandle, ResultCode> {
+        self.kernel.create_shared_memory_object(shm)
+    }
+
+    /// Records a declared `StubOkCommand` gap in [`ServiceGapReport`].
+    pub fn record_stub_ok(&mut self, interface: &'static str, cmd_id: u32) {
+        self.gap_recorded_this_call = true;
+        let _ = self.gaps.record(
+            ServiceGapKey {
+                service_name: self.current_service_name.to_owned(),
+                cmd_id,
+                gap_kind: ServiceGapKind::StubOkCommand,
+            },
+            Some(interface),
+            None,
+        );
+    }
+
+    /// Records an `UnimplementedCommand` gap with a captured [`IpcWireSummary`].
+    pub fn record_unimplemented(
+        &mut self,
+        interface: &'static str,
+        cmd_id: u32,
+        req: &IpcRequest<'_>,
+    ) {
+        self.gap_recorded_this_call = true;
+        let summary = IpcWireSummary::capture(
+            req.is_tipc,
+            req.raw_in,
+            req.buffers_x.len(),
+            req.buffers_a.len(),
+            req.buffer_b_lens.len(),
+            0,
+            req.buffer_c_lens.len(),
+            req.copy_handles.len(),
+            req.move_handles.len(),
+        );
+        let _ = self.gaps.record(
+            ServiceGapKey {
+                service_name: self.current_service_name.to_owned(),
+                cmd_id,
+                gap_kind: ServiceGapKind::UnimplementedCommand,
+            },
+            Some(interface),
+            Some(summary),
+        );
+    }
+
+    /// Returns the monotonic guest system tick (`CNTPCT_EL0`).
+    #[must_use]
+    pub const fn system_tick(&self) -> u64 {
+        self.kernel.system_tick()
+    }
+
+    /// Returns the immutable [`PlatformFacts`] for this emulator session.
+    #[must_use]
+    pub const fn platform(&self) -> PlatformFacts {
+        self.kernel.platform()
+    }
+
+    /// Returns mutable access to the virtual SD card filesystem (`MemorySdFs` or `HostSdFs`).
+    pub fn sd_fs(&mut self) -> &mut dyn VirtualSdFs {
+        self.sd_fs
+    }
+
+    /// Returns the guest physical address backing HID shared memory, if configured.
+    #[must_use]
+    pub const fn hid_shared_memory_paddr(&self) -> Option<GuestPAddr> {
+        self.hid_shared_memory_paddr
+    }
+
+    /// Returns the guest physical address backing Time shared memory, if configured.
+    #[must_use]
+    pub const fn time_shared_memory_paddr(&self) -> Option<GuestPAddr> {
+        self.time_shared_memory_paddr
+    }
+
+    pub(crate) fn record_missing_service(&mut self, service_name: &str) {
+        self.gap_recorded_this_call = true;
+        let _ = self.gaps.record_missing_service(service_name);
+    }
+
+    pub(crate) fn create_registered_service(&self, name: &str) -> Option<Box<dyn ServiceHandler>> {
+        self.registry.create(name)
+    }
+
+    pub(crate) fn register_dynamic_service(
+        &mut self,
+        name: String,
+        is_light: bool,
+        max_sessions: u32,
+    ) -> Result<(), ResultCode> {
+        self.registry.register_dynamic(name, is_light, max_sessions)
+    }
+
+    pub(crate) fn unregister_service(&mut self, name: &str) -> Result<(), ResultCode> {
+        self.registry.unregister(name)
+    }
+}
+
+/// Output of Step 1 ([`IpcRouter::step1_precopy`]) executed outside `KernelLock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrecopiedIpcRequest {
+    /// Raw 256-byte guest TLS IPC buffer snapshot.
+    pub tls_in: [u8; IPC_BUFFER_SIZE],
+    /// Preparsed command header, handle descriptor, and `X`/`A`/`B`/`C` descriptors.
+    pub descriptors: PreparsedDescriptors,
+    /// Pre-copied `X` input buffers.
+    pub buffers_x: Vec<Vec<u8>>,
+    /// Pre-copied `A` input buffers.
+    pub buffers_a: Vec<Vec<u8>>,
+}
+
+/// Output of Step 2 ([`IpcRouter::step2_dispatch`]) executed purely under `KernelLock`.
+///
+/// Consumed by Step 3 ([`IpcRouter::step3_writeback_or_rollback`]) outside `KernelLock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedIpcWriteback {
+    /// Response TLS frame to write back (`None` for bodyless `Close`/`TipcClose` or kernel errors).
+    pub tls_out: Option<[u8; IPC_BUFFER_SIZE]>,
+    /// Guest `B` output buffer writes `(addr, bytes)`.
+    pub out_buffers_b: Vec<(GuestVAddr, Vec<u8>)>,
+    /// Guest `C` output buffer writes `(addr, bytes)`.
+    pub out_buffers_c: Vec<(GuestVAddr, Vec<u8>)>,
+    /// Guest handles inserted during Step 2, rolled back if any Step 3 write fails.
+    pub created_guest_handles: Vec<GuestHandle>,
+    /// Domain objects allocated during Step 2, rolled back if any Step 3 write fails.
+    pub created_domain_objects: Vec<(KernelObjectHandle, DomainObjectId)>,
+    /// SVC return code placed in `W0` upon completion of `svcSendSyncRequest`.
+    pub svc_result: ResultCode,
+}
+
+impl PreparedIpcWriteback {
+    const fn error_only(svc_result: ResultCode) -> Self {
+        Self {
+            tls_out: None,
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            created_guest_handles: Vec::new(),
+            created_domain_objects: Vec::new(),
+            svc_result,
+        }
+    }
+}
+
+/// Lock-free seam between the CPU/SVC runner (`viberden-session`) and the pure IPC router.
+pub trait IpcBridge {
+    /// Executes a complete `svcSendSyncRequest` using the 3-step lock-free protocol.
+    ///
+    /// `hle_mem` MUST be bound exclusively to `WriterId::HleService(0)` — never the CPU adapter.
+    fn execute_sync_request(
+        &mut self,
+        kernel: &mut KernelState,
+        caller: KernelObjectHandle,
+        tls_va: GuestVAddr,
+        session: KernelObjectHandle,
+        hle_mem: &mut dyn GuestMemoryAccess,
+    ) -> ResultCode;
+
+    /// Attaches a newly connected named-port `KClientSession` (`SvcEffect::SessionConnected`).
+    fn attach_port_session(&mut self, session: KernelObjectHandle, port_name: &str);
+
+    /// Reclaims a closed `KClientSession` (`SvcEffect::SessionClosed`), decrementing refcounts
+    /// and invoking `on_close` once if zero. Idempotent if already reclaimed by `Close`/`TipcClose`.
+    fn reclaim_session(&mut self, kernel: &mut KernelState, session: KernelObjectHandle);
+
+    /// Shared access to the owned [`ServiceGapReport`].
+    fn gaps(&self) -> &ServiceGapReport;
+
+    /// Mutable access to the owned [`ServiceGapReport`].
+    fn gaps_mut(&mut self) -> &mut ServiceGapReport;
+}
+
+struct RefCountedHandler {
+    refcount: u32,
+    handler: Box<dyn ServiceHandler>,
+}
+
+impl fmt::Debug for RefCountedHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RefCountedHandler")
+            .field("refcount", &self.refcount)
+            .field("interface", &self.handler.interface_name())
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+struct RefCountedDomain {
+    refcount: u32,
+    table: DomainTable,
+}
+
+/// Pure Layer 1 HOS IPC router owning refcounted handler/domain arenas, [`ServiceRegistry`],
+/// [`ServiceGapReport`], and [`VirtualSdFs`].
+pub struct IpcRouter {
+    handlers: SlotMap<HandlerDomain, RefCountedHandler>,
+    domains: SlotMap<IpcDomainDomain, RefCountedDomain>,
+    sessions: BTreeMap<KernelObjectHandle, SessionMode>,
+    registry: ServiceRegistry,
+    gaps: ServiceGapReport,
+    wire_counters: WireCounters,
+    sd_fs: Box<dyn VirtualSdFs>,
+    hid_shared_memory_paddr: Option<GuestPAddr>,
+    time_shared_memory_paddr: Option<GuestPAddr>,
+    ipc_buffer_allocs: u64,
+    buffer_copy_limit_rejections: u64,
+}
+
+impl fmt::Debug for IpcRouter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IpcRouter")
+            .field("live_handlers", &self.handlers.len())
+            .field("live_domains", &self.domains.len())
+            .field("live_sessions", &self.sessions.len())
+            .field("registry", &self.registry)
+            .field("wire_counters", &self.wire_counters)
+            .field("ipc_buffer_allocs", &self.ipc_buffer_allocs)
+            .field(
+                "buffer_copy_limit_rejections",
+                &self.buffer_copy_limit_rejections,
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl IpcRouter {
+    /// Creates an [`IpcRouter`] with an empty [`ServiceRegistry`] and in-memory [`MemorySdFs`].
+    pub fn new() -> Result<Self, ResultCode> {
+        Self::with_registry_and_sd(ServiceRegistry::new(), Box::new(MemorySdFs::new()))
+    }
+
+    /// Creates an [`IpcRouter`] with a caller-supplied [`ServiceRegistry`] and [`VirtualSdFs`].
+    pub fn with_registry_and_sd(
+        registry: ServiceRegistry,
+        sd_fs: Box<dyn VirtualSdFs>,
+    ) -> Result<Self, ResultCode> {
+        let handlers =
+            SlotMap::with_max_slots(MAX_IPC_HANDLERS).ok_or(ResultCode::KERNEL_INVALID_ARGUMENT)?;
+        let domains =
+            SlotMap::with_max_slots(MAX_IPC_DOMAINS).ok_or(ResultCode::KERNEL_INVALID_ARGUMENT)?;
+        Ok(Self {
+            handlers,
+            domains,
+            sessions: BTreeMap::new(),
+            registry,
+            gaps: ServiceGapReport::new(),
+            wire_counters: WireCounters::default(),
+            sd_fs,
+            hid_shared_memory_paddr: None,
+            time_shared_memory_paddr: None,
+            ipc_buffer_allocs: 0,
+            buffer_copy_limit_rejections: 0,
+        })
+    }
+
+    /// Configures the guest physical address backing HID shared memory.
+    pub fn set_hid_shared_memory_paddr(&mut self, paddr: Option<GuestPAddr>) {
+        self.hid_shared_memory_paddr = paddr;
+    }
+
+    /// Configures the guest physical address backing Time shared memory.
+    pub fn set_time_shared_memory_paddr(&mut self, paddr: Option<GuestPAddr>) {
+        self.time_shared_memory_paddr = paddr;
+    }
+
+    /// Returns a shared reference to the [`ServiceRegistry`].
+    #[must_use]
+    pub const fn registry(&self) -> &ServiceRegistry {
+        &self.registry
+    }
+
+    /// Returns a mutable reference to the [`ServiceRegistry`].
+    pub fn registry_mut(&mut self) -> &mut ServiceRegistry {
+        &mut self.registry
+    }
+
+    /// Returns fail-closed wire parser diagnostic counters.
+    #[must_use]
+    pub const fn wire_counters(&self) -> WireCounters {
+        self.wire_counters
+    }
+
+    /// Returns the total number of `Vec<u8>` guest IPC buffer allocations performed in Step 1.
+    #[must_use]
+    pub const fn ipc_buffer_allocs(&self) -> u64 {
+        self.ipc_buffer_allocs
+    }
+
+    /// Returns the number of requests rejected for exceeding `MAX_BUFFER_COPY_BYTES`.
+    #[must_use]
+    pub const fn buffer_copy_limit_rejections(&self) -> u64 {
+        self.buffer_copy_limit_rejections
+    }
+
+    /// Returns the number of live refcounted handlers currently in the arena.
+    #[must_use]
+    pub const fn live_handler_count(&self) -> u32 {
+        self.handlers.len()
+    }
+
+    /// Returns the number of live refcounted domains currently in the arena.
+    #[must_use]
+    pub const fn live_domain_count(&self) -> u32 {
+        self.domains.len()
+    }
+
+    /// Returns the number of live IPC sessions currently tracked.
+    #[must_use]
+    pub fn live_session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Records an unimplemented SVC immediate in the owned [`ServiceGapReport`].
+    pub fn record_unimplemented_svc(&mut self, imm: u8) -> bool {
+        self.gaps.record_unimplemented_svc(imm)
+    }
+
+    /// Marks the most recently recorded gap as causal for a subsequent `svcBreak` or fault.
+    pub fn mark_last_causal(&mut self) -> bool {
+        self.gaps.mark_last_causal()
+    }
+
+    /// **Step 1 (outside `KernelLock`):** Reads the 256-byte TLS IPC frame, validates descriptor
+    /// bounds and `MAX_BUFFER_COPY_BYTES` before allocating, and pre-copies `X` and `A` buffers.
+    pub fn step1_precopy(
+        &mut self,
+        tls_va: GuestVAddr,
+        hle_mem: &mut dyn GuestMemoryAccess,
+    ) -> Result<PrecopiedIpcRequest, ResultCode> {
+        let mut tls_in = [0u8; IPC_BUFFER_SIZE];
+        hle_mem
+            .read_bytes(tls_va, &mut tls_in)
+            .map_err(|_| ResultCode::KERNEL_INVALID_ADDRESS)?;
+
+        let descriptors = wire::preparse_descriptors(&tls_in, &mut self.wire_counters)
+            .map_err(WireError::to_result_code)?;
+
+        // Bodyless fast-path for Close (2) and TipcClose (15) — zero buffer copies.
+        if descriptors.header.command_type.is_close() {
+            return Ok(PrecopiedIpcRequest {
+                tls_in,
+                descriptors,
+                buffers_x: Vec::new(),
+                buffers_a: Vec::new(),
+            });
+        }
+
+        // Fail-closed validation of per-descriptor and total copy limits BEFORE allocating.
+        let mut total_bytes = 0usize;
+        for desc_x in &descriptors.buffers_x {
+            let sz = usize::from(desc_x.size);
+            total_bytes = self.check_copy_budget(sz, total_bytes)?;
+        }
+        for desc_a in &descriptors.buffers_a {
+            let sz = usize::try_from(desc_a.size).map_err(|_| {
+                self.buffer_copy_limit_rejections =
+                    self.buffer_copy_limit_rejections.saturating_add(1);
+                ResultCode::KERNEL_OUT_OF_MEMORY
+            })?;
+            total_bytes = self.check_copy_budget(sz, total_bytes)?;
+        }
+
+        let mut buffers_x = Vec::with_capacity(descriptors.buffers_x.len());
+        for desc_x in &descriptors.buffers_x {
+            let sz = usize::from(desc_x.size);
+            if sz == 0 {
+                buffers_x.push(Vec::new());
+            } else {
+                self.ipc_buffer_allocs = self.ipc_buffer_allocs.saturating_add(1);
+                let mut data = vec![0u8; sz];
+                hle_mem
+                    .read_bytes(GuestVAddr::new(desc_x.address), &mut data)
+                    .map_err(|_| ResultCode::KERNEL_INVALID_ADDRESS)?;
+                buffers_x.push(data);
+            }
+        }
+
+        let mut buffers_a = Vec::with_capacity(descriptors.buffers_a.len());
+        for desc_a in &descriptors.buffers_a {
+            let sz = usize::try_from(desc_a.size).unwrap_or(0);
+            if sz == 0 {
+                buffers_a.push(Vec::new());
+            } else {
+                self.ipc_buffer_allocs = self.ipc_buffer_allocs.saturating_add(1);
+                let mut data = vec![0u8; sz];
+                hle_mem
+                    .read_bytes(GuestVAddr::new(desc_a.address), &mut data)
+                    .map_err(|_| ResultCode::KERNEL_INVALID_ADDRESS)?;
+                buffers_a.push(data);
+            }
+        }
+
+        Ok(PrecopiedIpcRequest {
+            tls_in,
+            descriptors,
+            buffers_x,
+            buffers_a,
+        })
+    }
+
+    /// **Step 2 (pure under `KernelLock`, zero `GuestMemoryAccess`):** Validates the session,
+    /// resolves `copy_handles`, dispatches `Close`/`Control`/`Domain`/`ServiceHandler`, and
+    /// prepares the atomic writeback + rollback ledger.
+    pub fn step2_dispatch(
+        &mut self,
+        kernel: &mut KernelState,
+        _caller: KernelObjectHandle,
+        session: KernelObjectHandle,
+        precopied: &PrecopiedIpcRequest,
+    ) -> PreparedIpcWriteback {
+        let port_name = match kernel.objects().get(session) {
+            Ok(KObject::ClientSession(sess)) => {
+                if sess.closed {
+                    return PreparedIpcWriteback::error_only(ResultCode::KERNEL_SESSION_CLOSED);
+                }
+                sess.port_name.clone()
+            }
+            _ => return PreparedIpcWriteback::error_only(ResultCode::KERNEL_INVALID_HANDLE),
+        };
+
+        let Some(session_mode) = self.sessions.get(&session).copied() else {
+            return PreparedIpcWriteback::error_only(ResultCode::KERNEL_SESSION_CLOSED);
+        };
+
+        // Bodyless fast-path for Close (2) and TipcClose (15): single on_close, TLS untouched.
+        if precopied.descriptors.header.command_type.is_close() {
+            let _ = kernel.mark_session_closed(session);
+            self.reclaim_session(kernel, session);
+            return PreparedIpcWriteback::error_only(ResultCode::KERNEL_SESSION_CLOSED);
+        }
+
+        let is_domain = matches!(session_mode, SessionMode::Domain(_));
+        let parsed = match wire::parse_request(
+            &precopied.tls_in,
+            is_domain,
+            Some(kernel.process_id()),
+            &mut self.wire_counters,
+        ) {
+            Ok(msg) => msg,
+            Err(err) => return PreparedIpcWriteback::error_only(err.to_result_code()),
+        };
+
+        // Resolve all copy_handles via KHandleTable::resolve BEFORE invoking any handler.
+        let incoming_handles =
+            match resolve_incoming_handles(kernel, parsed.descriptors.handle_descriptor.as_ref()) {
+                Ok(v) => v,
+                Err(rc) => return PreparedIpcWriteback::error_only(rc),
+            };
+
+        self.dispatch_parsed_payload(
+            kernel,
+            session,
+            session_mode,
+            &port_name,
+            parsed.payload,
+            incoming_handles.caller_pid,
+            precopied,
+            &incoming_handles.copy_handles,
+            incoming_handles.move_handles,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "routes decoded CMIF/Domain/Control/TIPC payload without re-allocating"
+    )]
+    fn dispatch_parsed_payload(
+        &mut self,
+        kernel: &mut KernelState,
+        session: KernelObjectHandle,
+        session_mode: SessionMode,
+        port_name: &str,
+        payload: ParsedPayload,
+        caller_pid: Option<u64>,
+        precopied: &PrecopiedIpcRequest,
+        resolved_copy_handles: &[ResolvedHandle],
+        raw_move_handles: &[u32],
+    ) -> PreparedIpcWriteback {
+        match payload {
+            ParsedPayload::Close { .. } => {
+                let _ = kernel.mark_session_closed(session);
+                self.reclaim_session(kernel, session);
+                PreparedIpcWriteback::error_only(ResultCode::KERNEL_SESSION_CLOSED)
+            }
+            ParsedPayload::Control { header, raw_in } => self.dispatch_control(
+                kernel,
+                session,
+                session_mode,
+                port_name,
+                header.cmd_id,
+                &raw_in,
+            ),
+            ParsedPayload::DomainCloseVirtualHandle { object_id } => {
+                self.dispatch_domain_close_virtual_handle(kernel, session_mode, object_id)
+            }
+            ParsedPayload::CmifRequest { header, raw_in } => {
+                let SessionMode::Plain(hid) = session_mode else {
+                    return PreparedIpcWriteback::error_only(ResultCode::HIPC_INVALID_MESSAGE);
+                };
+                self.dispatch_service_call(
+                    kernel,
+                    session,
+                    None,
+                    hid,
+                    false,
+                    header.cmd_id,
+                    caller_pid,
+                    &raw_in,
+                    precopied,
+                    resolved_copy_handles,
+                    raw_move_handles,
+                    &[],
+                )
+            }
+            ParsedPayload::DomainRequest {
+                object_id,
+                header,
+                raw_in,
+                domain_in_objects,
+            } => {
+                let SessionMode::Domain(did) = session_mode else {
+                    return PreparedIpcWriteback::error_only(ResultCode::HIPC_INVALID_MESSAGE);
+                };
+                let target_hid = DomainObjectId::new(object_id).and_then(|dom_obj| {
+                    self.domains
+                        .get(did)
+                        .ok()
+                        .and_then(|dom| dom.table.get(dom_obj))
+                });
+                let Some(hid) = target_hid else {
+                    return build_cmif_error_writeback(ResultCode::CMIF_TARGET_NOT_FOUND, true);
+                };
+                self.dispatch_service_call(
+                    kernel,
+                    session,
+                    Some(did),
+                    hid,
+                    false,
+                    header.cmd_id,
+                    caller_pid,
+                    &raw_in,
+                    precopied,
+                    resolved_copy_handles,
+                    raw_move_handles,
+                    &domain_in_objects,
+                )
+            }
+            ParsedPayload::Tipc { cmd_id, raw_in } => {
+                let SessionMode::Plain(hid) = session_mode else {
+                    return build_tipc_error_writeback(ResultCode::HIPC_NOT_SUPPORTED);
+                };
+                self.dispatch_service_call(
+                    kernel,
+                    session,
+                    None,
+                    hid,
+                    true,
+                    cmd_id,
+                    caller_pid,
+                    &raw_in,
+                    precopied,
+                    resolved_copy_handles,
+                    raw_move_handles,
+                    &[],
+                )
+            }
+        }
+    }
+
+    /// **Step 3 (outside `KernelLock`, re-acquiring only on write failure):** Writes `B`/`C`
+    /// output buffers and `tls_out` with `WriterId::HleService(0)`, rolling back all newly
+    /// created guest handles (multi-session) and domain objects atomically if any write fails.
+    pub fn step3_writeback_or_rollback(
+        &mut self,
+        kernel: &mut KernelState,
+        tls_va: GuestVAddr,
+        hle_mem: &mut dyn GuestMemoryAccess,
+        writeback: &PreparedIpcWriteback,
+    ) -> ResultCode {
+        let Some(tls_out) = writeback.tls_out else {
+            return writeback.svc_result;
+        };
+
+        let mut write_ok = true;
+        for (addr, bytes) in &writeback.out_buffers_b {
+            if hle_mem
+                .write_bytes(*addr, WriterId::HleService(0), bytes)
+                .is_err()
+            {
+                write_ok = false;
+                break;
+            }
+        }
+        if write_ok {
+            for (addr, bytes) in &writeback.out_buffers_c {
+                if hle_mem
+                    .write_bytes(*addr, WriterId::HleService(0), bytes)
+                    .is_err()
+                {
+                    write_ok = false;
+                    break;
+                }
+            }
+        }
+        if write_ok
+            && hle_mem
+                .write_bytes(tls_va, WriterId::HleService(0), &tls_out)
+                .is_err()
+        {
+            write_ok = false;
+        }
+
+        if !write_ok {
+            self.rollback_writeback(
+                kernel,
+                &writeback.created_guest_handles,
+                &writeback.created_domain_objects,
+            );
+            return ResultCode::KERNEL_INVALID_ADDRESS;
+        }
+
+        writeback.svc_result
+    }
+
+    fn check_copy_budget(
+        &mut self,
+        desc_len: usize,
+        running_total: usize,
+    ) -> Result<usize, ResultCode> {
+        if desc_len > MAX_BUFFER_COPY_BYTES_PER_DESC {
+            self.buffer_copy_limit_rejections = self.buffer_copy_limit_rejections.saturating_add(1);
+            return Err(ResultCode::KERNEL_OUT_OF_MEMORY);
+        }
+        let Some(new_total) = running_total.checked_add(desc_len) else {
+            self.buffer_copy_limit_rejections = self.buffer_copy_limit_rejections.saturating_add(1);
+            return Err(ResultCode::KERNEL_OUT_OF_MEMORY);
+        };
+        if new_total > MAX_BUFFER_COPY_BYTES_TOTAL {
+            self.buffer_copy_limit_rejections = self.buffer_copy_limit_rejections.saturating_add(1);
+            return Err(ResultCode::KERNEL_OUT_OF_MEMORY);
+        }
+        Ok(new_total)
+    }
+
+    fn dispatch_control(
+        &mut self,
+        kernel: &mut KernelState,
+        session: KernelObjectHandle,
+        session_mode: SessionMode,
+        port_name: &str,
+        cmd_id: u32,
+        raw_in: &[u8],
+    ) -> PreparedIpcWriteback {
+        match cmd_id {
+            0 => self.control_convert_to_domain(session, session_mode),
+            1 => self.control_copy_from_domain(kernel, session_mode, raw_in),
+            2 | 4 => self.control_clone_object(kernel, session_mode, port_name),
+            3 => self.control_query_pointer_buffer_size(session_mode),
+            _ => build_cmif_error_writeback(ResultCode::HIPC_NOT_SUPPORTED, false),
+        }
+    }
+
+    fn control_convert_to_domain(
+        &mut self,
+        session: KernelObjectHandle,
+        session_mode: SessionMode,
+    ) -> PreparedIpcWriteback {
+        match session_mode {
+            SessionMode::Domain(_) => {
+                build_cmif_error_writeback(ResultCode::HIPC_DOMAIN_ALREADY_CONVERTED, false)
+            }
+            SessionMode::Plain(hid) => {
+                let Ok(did) = self.domains.insert(RefCountedDomain {
+                    refcount: 1,
+                    table: DomainTable::new(hid),
+                }) else {
+                    return build_cmif_error_writeback(ResultCode::KERNEL_OUT_OF_RESOURCE, false);
+                };
+                // Ownership of `hid`'s single ref transfers from Plain to DomainTable[1].
+                self.sessions.insert(session, SessionMode::Domain(did));
+                let raw_out = DomainObjectId::ROOT.get().to_le_bytes();
+                build_cmif_raw_writeback(
+                    ResultCode::SUCCESS,
+                    &raw_out,
+                    &[],
+                    &[],
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                )
+            }
+        }
+    }
+
+    fn control_copy_from_domain(
+        &mut self,
+        kernel: &mut KernelState,
+        session_mode: SessionMode,
+        raw_in: &[u8],
+    ) -> PreparedIpcWriteback {
+        let SessionMode::Domain(did) = session_mode else {
+            return build_cmif_error_writeback(ResultCode::HIPC_INVALID_MESSAGE, false);
+        };
+        let Some(raw_obj_id) = read_u32_le(raw_in, 0) else {
+            return build_cmif_error_writeback(ResultCode::CMIF_INVALID_IN_RAW_SIZE, false);
+        };
+        let Some(dom_obj_id) = DomainObjectId::new(raw_obj_id) else {
+            return build_cmif_error_writeback(ResultCode::CMIF_INVALID_IN_OBJECT, false);
+        };
+        let Some(hid) = self
+            .domains
+            .get(did)
+            .ok()
+            .and_then(|dom| dom.table.get(dom_obj_id))
+        else {
+            return build_cmif_error_writeback(ResultCode::CMIF_INVALID_IN_OBJECT, false);
+        };
+        let Ok(rc_handler) = self.handlers.get_mut(hid) else {
+            return build_cmif_error_writeback(ResultCode::CMIF_INVALID_IN_OBJECT, false);
+        };
+        let Some(new_rc) = rc_handler.refcount.checked_add(1) else {
+            return build_cmif_error_writeback(ResultCode::KERNEL_OUT_OF_RESOURCE, false);
+        };
+        let sub_name = rc_handler.handler.service_name().to_owned();
+        rc_handler.refcount = new_rc;
+
+        let new_sess = match kernel.create_ipc_session(sub_name) {
+            Ok(s) => s,
+            Err(rc) => {
+                self.release_handler(kernel, hid);
+                return build_cmif_error_writeback(rc, false);
+            }
+        };
+        self.sessions.insert(new_sess, SessionMode::Plain(hid));
+        let gh = match kernel.insert_ipc_handle(new_sess) {
+            Ok(gh) => gh,
+            Err(rc) => {
+                self.reclaim_session(kernel, new_sess);
+                let _ = kernel.objects_mut().remove(new_sess);
+                return build_cmif_error_writeback(rc, false);
+            }
+        };
+        build_cmif_raw_writeback(
+            ResultCode::SUCCESS,
+            &[],
+            &[],
+            &[gh.raw()],
+            None,
+            vec![gh],
+            Vec::new(),
+        )
+    }
+
+    fn control_clone_object(
+        &mut self,
+        kernel: &mut KernelState,
+        session_mode: SessionMode,
+        port_name: &str,
+    ) -> PreparedIpcWriteback {
+        match session_mode {
+            SessionMode::Plain(hid) => {
+                let Ok(rc_h) = self.handlers.get_mut(hid) else {
+                    return build_cmif_error_writeback(ResultCode::KERNEL_SESSION_CLOSED, false);
+                };
+                let Some(next) = rc_h.refcount.checked_add(1) else {
+                    return build_cmif_error_writeback(ResultCode::KERNEL_OUT_OF_RESOURCE, false);
+                };
+                rc_h.refcount = next;
+            }
+            SessionMode::Domain(did) => {
+                let Ok(rc_d) = self.domains.get_mut(did) else {
+                    return build_cmif_error_writeback(ResultCode::KERNEL_SESSION_CLOSED, false);
+                };
+                let Some(next) = rc_d.refcount.checked_add(1) else {
+                    return build_cmif_error_writeback(ResultCode::KERNEL_OUT_OF_RESOURCE, false);
+                };
+                rc_d.refcount = next;
+            }
+        }
+
+        let new_sess = match kernel.create_ipc_session(port_name.to_owned()) {
+            Ok(s) => s,
+            Err(rc) => {
+                match session_mode {
+                    SessionMode::Plain(hid) => self.release_handler(kernel, hid),
+                    SessionMode::Domain(did) => self.release_domain(kernel, did),
+                }
+                return build_cmif_error_writeback(rc, false);
+            }
+        };
+        self.sessions.insert(new_sess, session_mode);
+        let gh = match kernel.insert_ipc_handle(new_sess) {
+            Ok(gh) => gh,
+            Err(rc) => {
+                self.reclaim_session(kernel, new_sess);
+                let _ = kernel.objects_mut().remove(new_sess);
+                return build_cmif_error_writeback(rc, false);
+            }
+        };
+        build_cmif_raw_writeback(
+            ResultCode::SUCCESS,
+            &[],
+            &[],
+            &[gh.raw()],
+            None,
+            vec![gh],
+            Vec::new(),
+        )
+    }
+
+    fn control_query_pointer_buffer_size(&self, session_mode: SessionMode) -> PreparedIpcWriteback {
+        let root_hid = match session_mode {
+            SessionMode::Plain(hid) => Some(hid),
+            SessionMode::Domain(did) => self
+                .domains
+                .get(did)
+                .ok()
+                .and_then(|dom| dom.table.get(DomainObjectId::ROOT)),
+        };
+        let ptr_buf_size = root_hid
+            .and_then(|hid| self.handlers.get(hid).ok())
+            .map_or(DEFAULT_POINTER_BUFFER_SIZE, |rc_h| {
+                rc_h.handler.pointer_buffer_size()
+            });
+        let raw_out = ptr_buf_size.to_le_bytes();
+        build_cmif_raw_writeback(
+            ResultCode::SUCCESS,
+            &raw_out,
+            &[],
+            &[],
+            None,
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    fn dispatch_domain_close_virtual_handle(
+        &mut self,
+        kernel: &mut KernelState,
+        session_mode: SessionMode,
+        object_id: u32,
+    ) -> PreparedIpcWriteback {
+        let SessionMode::Domain(did) = session_mode else {
+            return PreparedIpcWriteback::error_only(ResultCode::HIPC_INVALID_MESSAGE);
+        };
+        let Some(dom_obj_id) = DomainObjectId::new(object_id) else {
+            return build_cmif_error_writeback(ResultCode::CMIF_INVALID_IN_OBJECT, true);
+        };
+        let removed_hid = self
+            .domains
+            .get_mut(did)
+            .ok()
+            .and_then(|dom| dom.table.close_virtual_handle(dom_obj_id));
+        let Some(hid) = removed_hid else {
+            return build_cmif_error_writeback(ResultCode::CMIF_INVALID_IN_OBJECT, true);
+        };
+
+        self.release_handler(kernel, hid);
+        build_cmif_raw_writeback(
+            ResultCode::SUCCESS,
+            &[],
+            &[],
+            &[],
+            Some(&[]),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pure Step 2 service dispatch passes validated request fields without re-allocating"
+    )]
+    fn dispatch_service_call(
+        &mut self,
+        kernel: &mut KernelState,
+        session: KernelObjectHandle,
+        domain_id: Option<DomainId>,
+        hid: HandlerId,
+        is_tipc: bool,
+        cmd_id: u32,
+        caller_pid: Option<u64>,
+        raw_in: &[u8],
+        precopied: &PrecopiedIpcRequest,
+        resolved_copy_handles: &[ResolvedHandle],
+        raw_move_handles: &[u32],
+        domain_in_objects: &[u32],
+    ) -> PreparedIpcWriteback {
+        let is_domain = domain_id.is_some();
+
+        let map_alias_b_lens: Vec<usize> = precopied
+            .descriptors
+            .buffers_b
+            .iter()
+            .map(|b| usize::try_from(b.size).unwrap_or(usize::MAX))
+            .collect();
+        let pointer_c_lens: Vec<usize> = precopied
+            .descriptors
+            .buffers_c
+            .iter()
+            .map(|c| usize::from(c.size))
+            .collect();
+
+        let (response, gap_recorded) = {
+            let Ok(rc_handler) = self.handlers.get_mut(hid) else {
+                return if is_tipc {
+                    build_tipc_error_writeback(ResultCode::KERNEL_SESSION_CLOSED)
+                } else {
+                    build_cmif_error_writeback(ResultCode::KERNEL_SESSION_CLOSED, is_domain)
+                };
+            };
+            if is_tipc && !rc_handler.handler.supports_tipc() {
+                return build_tipc_error_writeback(ResultCode::HIPC_NOT_SUPPORTED);
+            }
+
+            let req = IpcRequest {
+                is_tipc,
+                cmd_id,
+                caller_pid,
+                raw_in,
+                buffers_x: &precopied.buffers_x,
+                buffers_a: &precopied.buffers_a,
+                buffer_b_lens: &map_alias_b_lens,
+                buffer_c_lens: &pointer_c_lens,
+                copy_handles: resolved_copy_handles,
+                move_handles: raw_move_handles,
+                domain_in_objects,
+            };
+
+            let service_name = rc_handler.handler.service_name();
+            let mut ctx = IpcContext {
+                kernel,
+                registry: &mut self.registry,
+                gaps: &mut self.gaps,
+                sd_fs: &mut *self.sd_fs,
+                hid_shared_memory_paddr: self.hid_shared_memory_paddr,
+                time_shared_memory_paddr: self.time_shared_memory_paddr,
+                current_service_name: service_name,
+                gap_recorded_this_call: false,
+            };
+            let resp = rc_handler.handler.handle_request(&mut ctx, &req);
+            (resp, ctx.gap_recorded_this_call)
+        };
+
+        if response.result.is_success() && !gap_recorded {
+            self.gaps.clear_last_recorded();
+        }
+
+        let materialized = match self.materialize_out_objects(
+            kernel,
+            session,
+            domain_id,
+            response.always_move_handles,
+            response.out_objects,
+        ) {
+            Ok(m) => m,
+            Err(rc) => return PreparedIpcWriteback::error_only(rc),
+        };
+
+        let out_buffers_b =
+            collect_out_buffers_b(&precopied.descriptors.buffers_b, response.out_buffers_b);
+        let out_buffers_c =
+            collect_out_buffers_c(&precopied.descriptors.buffers_c, response.out_buffers_c);
+
+        match encode_service_response(
+            is_tipc,
+            is_domain,
+            response.result,
+            &response.raw_out,
+            &materialized,
+        ) {
+            Ok(tls_out) => PreparedIpcWriteback {
+                tls_out: Some(tls_out),
+                out_buffers_b,
+                out_buffers_c,
+                created_guest_handles: materialized.created_guest_handles,
+                created_domain_objects: materialized.created_domain_objects,
+                svc_result: ResultCode::SUCCESS,
+            },
+            Err(err) => {
+                self.rollback_writeback(
+                    kernel,
+                    &materialized.created_guest_handles,
+                    &materialized.created_domain_objects,
+                );
+                PreparedIpcWriteback::error_only(err.to_result_code())
+            }
+        }
+    }
+
+    fn materialize_out_objects(
+        &mut self,
+        kernel: &mut KernelState,
+        session: KernelObjectHandle,
+        domain_id: Option<DomainId>,
+        always_move_handles: bool,
+        out_objects: Vec<OutObject>,
+    ) -> Result<MaterializedOutObjects, ResultCode> {
+        let mut out = MaterializedOutObjects::default();
+
+        for obj in out_objects {
+            match obj {
+                OutObject::CopyHandle(obj_h) => match kernel.insert_ipc_handle(obj_h) {
+                    Ok(gh) => {
+                        out.created_guest_handles.push(gh);
+                        out.copy_handles_out.push(gh.raw());
+                    }
+                    Err(rc) => {
+                        self.rollback_writeback(
+                            kernel,
+                            &out.created_guest_handles,
+                            &out.created_domain_objects,
+                        );
+                        return Err(rc);
+                    }
+                },
+                OutObject::MoveHandle(None) => {
+                    out.move_handles_out.push(0);
+                }
+                OutObject::MoveHandle(Some(obj_h)) => match kernel.insert_ipc_handle(obj_h) {
+                    Ok(gh) => {
+                        out.created_guest_handles.push(gh);
+                        out.move_handles_out.push(gh.raw());
+                    }
+                    Err(rc) => {
+                        self.rollback_writeback(
+                            kernel,
+                            &out.created_guest_handles,
+                            &out.created_domain_objects,
+                        );
+                        return Err(rc);
+                    }
+                },
+                OutObject::Interface(sub_handler) => {
+                    if let Err(rc) = self.materialize_interface(
+                        kernel,
+                        session,
+                        domain_id,
+                        always_move_handles,
+                        sub_handler,
+                        &mut out,
+                    ) {
+                        self.rollback_writeback(
+                            kernel,
+                            &out.created_guest_handles,
+                            &out.created_domain_objects,
+                        );
+                        return Err(rc);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn materialize_interface(
+        &mut self,
+        kernel: &mut KernelState,
+        session: KernelObjectHandle,
+        domain_id: Option<DomainId>,
+        always_move_handles: bool,
+        sub_handler: Box<dyn ServiceHandler>,
+        out: &mut MaterializedOutObjects,
+    ) -> Result<(), ResultCode> {
+        let sub_service_name = sub_handler.service_name();
+        let Ok(sub_hid) = self.handlers.insert(RefCountedHandler {
+            refcount: 1,
+            handler: sub_handler,
+        }) else {
+            return Err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+        };
+
+        if let Some(did) = domain_id
+            && !always_move_handles
+        {
+            let alloc_res = self
+                .domains
+                .get_mut(did)
+                .map_err(|_| ResultCode::KERNEL_SESSION_CLOSED)
+                .and_then(|dom| dom.table.allocate(sub_hid));
+            match alloc_res {
+                Ok(dom_obj_id) => {
+                    out.created_domain_objects.push((session, dom_obj_id));
+                    out.domain_out_objects.push(dom_obj_id.get());
+                    Ok(())
+                }
+                Err(rc) => {
+                    self.release_handler(kernel, sub_hid);
+                    Err(rc)
+                }
+            }
+        } else {
+            let new_sess = match kernel.create_ipc_session(sub_service_name) {
+                Ok(s) => s,
+                Err(rc) => {
+                    self.release_handler(kernel, sub_hid);
+                    return Err(rc);
+                }
+            };
+            self.sessions.insert(new_sess, SessionMode::Plain(sub_hid));
+            match kernel.insert_ipc_handle(new_sess) {
+                Ok(gh) => {
+                    out.created_guest_handles.push(gh);
+                    out.move_handles_out.push(gh.raw());
+                    Ok(())
+                }
+                Err(rc) => {
+                    self.reclaim_session(kernel, new_sess);
+                    let _ = kernel.objects_mut().remove(new_sess);
+                    Err(rc)
+                }
+            }
+        }
+    }
+
+    fn rollback_writeback(
+        &mut self,
+        kernel: &mut KernelState,
+        created_guest_handles: &[GuestHandle],
+        created_domain_objects: &[(KernelObjectHandle, DomainObjectId)],
+    ) {
+        let dead_sessions = kernel.close_ipc_handles_rollback(created_guest_handles);
+        for dead_sess in dead_sessions {
+            self.reclaim_session(kernel, dead_sess);
+        }
+
+        for &(sess_h, dom_obj_id) in created_domain_objects {
+            if let Some(SessionMode::Domain(did)) = self.sessions.get(&sess_h).copied() {
+                let removed = self
+                    .domains
+                    .get_mut(did)
+                    .ok()
+                    .and_then(|dom| dom.table.close_virtual_handle(dom_obj_id));
+                if let Some(hid) = removed {
+                    self.release_handler(kernel, hid);
+                }
+            }
+        }
+    }
+
+    fn release_handler(&mut self, kernel: &mut KernelState, hid: HandlerId) {
+        let should_drop = match self.handlers.get_mut(hid) {
+            Ok(rc_h) => {
+                if rc_h.refcount > 1 {
+                    rc_h.refcount = rc_h.refcount.saturating_sub(1);
+                    false
+                } else {
+                    true
+                }
+            }
+            Err(_) => false,
+        };
+        if should_drop && let Ok(mut removed) = self.handlers.remove(hid) {
+            let service_name = removed.handler.service_name();
+            let mut ctx = IpcContext {
+                kernel,
+                registry: &mut self.registry,
+                gaps: &mut self.gaps,
+                sd_fs: &mut *self.sd_fs,
+                hid_shared_memory_paddr: self.hid_shared_memory_paddr,
+                time_shared_memory_paddr: self.time_shared_memory_paddr,
+                current_service_name: service_name,
+                gap_recorded_this_call: false,
+            };
+            removed.handler.on_close(&mut ctx);
+        }
+    }
+
+    fn release_domain(&mut self, kernel: &mut KernelState, did: DomainId) {
+        let should_drop = match self.domains.get_mut(did) {
+            Ok(rc_d) => {
+                if rc_d.refcount > 1 {
+                    rc_d.refcount = rc_d.refcount.saturating_sub(1);
+                    false
+                } else {
+                    true
+                }
+            }
+            Err(_) => false,
+        };
+        if should_drop && let Ok(mut removed) = self.domains.remove(did) {
+            let live_handlers = removed.table.drain_live_handlers();
+            for hid in live_handlers {
+                self.release_handler(kernel, hid);
+            }
+        }
+    }
+}
+
+impl IpcBridge for IpcRouter {
+    fn execute_sync_request(
+        &mut self,
+        kernel: &mut KernelState,
+        caller: KernelObjectHandle,
+        tls_va: GuestVAddr,
+        session: KernelObjectHandle,
+        hle_mem: &mut dyn GuestMemoryAccess,
+    ) -> ResultCode {
+        let precopied = match self.step1_precopy(tls_va, hle_mem) {
+            Ok(p) => p,
+            Err(rc) => return rc,
+        };
+        let writeback = self.step2_dispatch(kernel, caller, session, &precopied);
+        self.step3_writeback_or_rollback(kernel, tls_va, hle_mem, &writeback)
+    }
+
+    fn attach_port_session(&mut self, session: KernelObjectHandle, port_name: &str) {
+        let handler: Option<Box<dyn ServiceHandler>> = if port_name == "sm:" {
+            Some(Box::new(SmUserInterface::new()))
+        } else {
+            self.registry.create(port_name)
+        };
+        if let Some(h) = handler
+            && let Ok(hid) = self.handlers.insert(RefCountedHandler {
+                refcount: 1,
+                handler: h,
+            })
+        {
+            self.sessions.insert(session, SessionMode::Plain(hid));
+        }
+    }
+
+    fn reclaim_session(&mut self, kernel: &mut KernelState, session: KernelObjectHandle) {
+        let Some(mode) = self.sessions.remove(&session) else {
+            return;
+        };
+        match mode {
+            SessionMode::Plain(hid) => self.release_handler(kernel, hid),
+            SessionMode::Domain(did) => self.release_domain(kernel, did),
+        }
+    }
+
+    fn gaps(&self) -> &ServiceGapReport {
+        &self.gaps
+    }
+
+    fn gaps_mut(&mut self) -> &mut ServiceGapReport {
+        &mut self.gaps
+    }
+}
+
+fn build_cmif_error_writeback(result: ResultCode, is_domain: bool) -> PreparedIpcWriteback {
+    build_cmif_raw_writeback(
+        result,
+        &[],
+        &[],
+        &[],
+        if is_domain { Some(&[]) } else { None },
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+fn build_cmif_raw_writeback(
+    result: ResultCode,
+    raw_out: &[u8],
+    copy_handles: &[u32],
+    move_handles: &[u32],
+    domain_out_objects: Option<&[u32]>,
+    created_guest_handles: Vec<GuestHandle>,
+    created_domain_objects: Vec<(KernelObjectHandle, DomainObjectId)>,
+) -> PreparedIpcWriteback {
+    match wire::build_cmif_response(&CmifResponseSpec {
+        result,
+        raw_out,
+        copy_handles,
+        move_handles,
+        domain_out_objects,
+    }) {
+        Ok(tls_out) => PreparedIpcWriteback {
+            tls_out: Some(tls_out),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            created_guest_handles,
+            created_domain_objects,
+            svc_result: ResultCode::SUCCESS,
+        },
+        Err(err) => PreparedIpcWriteback::error_only(err.to_result_code()),
+    }
+}
+
+fn build_tipc_error_writeback(result: ResultCode) -> PreparedIpcWriteback {
+    match wire::build_tipc_response(&TipcResponseSpec {
+        result,
+        raw_out: &[],
+        copy_handles: &[],
+        move_handles: &[],
+    }) {
+        Ok(tls_out) => PreparedIpcWriteback {
+            tls_out: Some(tls_out),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            created_guest_handles: Vec::new(),
+            created_domain_objects: Vec::new(),
+            svc_result: ResultCode::SUCCESS,
+        },
+        Err(err) => PreparedIpcWriteback::error_only(err.to_result_code()),
+    }
+}
+
+#[derive(Default)]
+struct MaterializedOutObjects {
+    copy_handles_out: Vec<u32>,
+    move_handles_out: Vec<u32>,
+    domain_out_objects: Vec<u32>,
+    created_guest_handles: Vec<GuestHandle>,
+    created_domain_objects: Vec<(KernelObjectHandle, DomainObjectId)>,
+}
+
+struct ResolvedIncomingHandles<'a> {
+    caller_pid: Option<u64>,
+    copy_handles: Vec<ResolvedHandle>,
+    move_handles: &'a [u32],
+}
+
+fn resolve_incoming_handles<'a>(
+    kernel: &KernelState,
+    hd: Option<&'a HandleDescriptor>,
+) -> Result<ResolvedIncomingHandles<'a>, ResultCode> {
+    let Some(hd) = hd else {
+        return Ok(ResolvedIncomingHandles {
+            caller_pid: None,
+            copy_handles: Vec::new(),
+            move_handles: &[],
+        });
+    };
+    let caller_pid = if hd.send_pid { hd.pid } else { None };
+    let mut copy_handles = Vec::with_capacity(hd.copy_handles.len());
+    for &raw_h in &hd.copy_handles {
+        let h = kernel
+            .handle_table()
+            .resolve(raw_h)
+            .map_err(|_| ResultCode::KERNEL_INVALID_HANDLE)?;
+        copy_handles.push(h);
+    }
+    Ok(ResolvedIncomingHandles {
+        caller_pid,
+        copy_handles,
+        move_handles: &hd.move_handles,
+    })
+}
+
+fn encode_service_response(
+    is_tipc: bool,
+    is_domain: bool,
+    result: ResultCode,
+    raw_out: &[u8],
+    materialized: &MaterializedOutObjects,
+) -> Result<[u8; IPC_BUFFER_SIZE], WireError> {
+    if is_tipc {
+        wire::build_tipc_response(&TipcResponseSpec {
+            result,
+            raw_out,
+            copy_handles: &materialized.copy_handles_out,
+            move_handles: &materialized.move_handles_out,
+        })
+    } else {
+        wire::build_cmif_response(&CmifResponseSpec {
+            result,
+            raw_out,
+            copy_handles: &materialized.copy_handles_out,
+            move_handles: &materialized.move_handles_out,
+            domain_out_objects: if is_domain {
+                Some(&materialized.domain_out_objects)
+            } else {
+                None
+            },
+        })
+    }
+}
+
+fn collect_out_buffers_b(
+    descriptors: &[BufferDescriptorABW],
+    outputs: Vec<(usize, Vec<u8>)>,
+) -> Vec<(GuestVAddr, Vec<u8>)> {
+    let mut out = Vec::with_capacity(outputs.len());
+    for (idx, mut data) in outputs {
+        if let Some(desc) = descriptors.get(idx) {
+            let cap = usize::try_from(desc.size)
+                .unwrap_or(MAX_BUFFER_COPY_BYTES_PER_DESC)
+                .min(MAX_BUFFER_COPY_BYTES_PER_DESC);
+            data.truncate(cap);
+            if !data.is_empty() {
+                out.push((GuestVAddr::new(desc.address), data));
+            }
+        }
+    }
+    out
+}
+
+fn collect_out_buffers_c(
+    descriptors: &[BufferDescriptorC],
+    outputs: Vec<(usize, Vec<u8>)>,
+) -> Vec<(GuestVAddr, Vec<u8>)> {
+    let mut out = Vec::with_capacity(outputs.len());
+    for (idx, mut data) in outputs {
+        if let Some(desc) = descriptors.get(idx) {
+            let cap = usize::from(desc.size).min(MAX_BUFFER_COPY_BYTES_PER_DESC);
+            data.truncate(cap);
+            if !data.is_empty() {
+                out.push((GuestVAddr::new(desc.address), data));
+            }
+        }
+    }
+    out
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "unit tests use direct arithmetic and multi-step end-to-end IPC fixtures"
+)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use viberden_hw_spec::{DramLayout, PlatformFacts};
+    use viberden_memory_model::{
+        GuestAccessError, GuestMemoryAccess, KernelZeroKind, MappingEpochClock,
+    };
+    use viberden_types::{ByteLen, GuestVAddr, TitleId, WriterId};
+
+    use super::*;
+    use crate::handle_table::{PSEUDO_HANDLE_CURRENT_PROCESS, ResolvedHandle};
+    use crate::ipc::sm::encode_service_name;
+    use crate::memory_types::{AddressSpaceKind, RegionBounds};
+    use crate::page_table::{HOS_ASLR_START_39, PageTableConfig};
+    use crate::svc::{KernelConfig, KernelState, SvcEffect, SvcPayload, SvcRequest};
+
+    // -------------------------------------------------------------------------
+    // Test helpers: mock GuestMemoryAccess, KernelState fixture, test handlers
+    // -------------------------------------------------------------------------
+
+    struct MockGuestMem {
+        bytes: BTreeMap<u64, u8>,
+        fail_read_addr: Option<u64>,
+        fail_write_addr: Option<u64>,
+        last_writer: Option<WriterId>,
+    }
+
+    impl MockGuestMem {
+        fn new() -> Self {
+            Self {
+                bytes: BTreeMap::new(),
+                fail_read_addr: None,
+                fail_write_addr: None,
+                last_writer: None,
+            }
+        }
+
+        fn write_raw(&mut self, addr: u64, data: &[u8]) {
+            for (i, &b) in data.iter().enumerate() {
+                self.bytes.insert(addr + u64::try_from(i).unwrap(), b);
+            }
+        }
+
+        fn read_raw(&self, addr: u64, len: usize) -> Vec<u8> {
+            (0..len)
+                .map(|i| {
+                    self.bytes
+                        .get(&(addr + u64::try_from(i).unwrap()))
+                        .copied()
+                        .unwrap_or(0)
+                })
+                .collect()
+        }
+    }
+
+    impl GuestMemoryAccess for MockGuestMem {
+        fn read_bytes(&mut self, addr: GuestVAddr, dst: &mut [u8]) -> Result<(), GuestAccessError> {
+            let base = addr.get();
+            if self.fail_read_addr == Some(base) {
+                return Err(GuestAccessError::Unmapped {
+                    addr,
+                    len: ByteLen::new(u64::try_from(dst.len()).unwrap()),
+                });
+            }
+            for (i, byte) in dst.iter_mut().enumerate() {
+                *byte = self
+                    .bytes
+                    .get(&(base + u64::try_from(i).unwrap()))
+                    .copied()
+                    .unwrap_or(0);
+            }
+            Ok(())
+        }
+
+        fn write_bytes(
+            &mut self,
+            addr: GuestVAddr,
+            writer: WriterId,
+            src: &[u8],
+        ) -> Result<(), GuestAccessError> {
+            self.last_writer = Some(writer);
+            let base = addr.get();
+            if self.fail_write_addr == Some(base) {
+                return Err(GuestAccessError::PermissionDenied {
+                    addr,
+                    len: ByteLen::new(u64::try_from(src.len()).unwrap()),
+                });
+            }
+            for (i, &b) in src.iter().enumerate() {
+                self.bytes.insert(base + u64::try_from(i).unwrap(), b);
+            }
+            Ok(())
+        }
+
+        fn zero_range(
+            &mut self,
+            addr: GuestVAddr,
+            len: ByteLen,
+            writer: WriterId,
+        ) -> Result<(), GuestAccessError> {
+            let zeros = vec![0u8; usize::try_from(len.get()).unwrap()];
+            self.write_bytes(addr, writer, &zeros)
+        }
+
+        fn kernel_zero_range(
+            &mut self,
+            addr: GuestVAddr,
+            len: ByteLen,
+            writer: WriterId,
+            _kind: KernelZeroKind,
+        ) -> Result<(), GuestAccessError> {
+            self.zero_range(addr, len, writer)
+        }
+    }
+
+    fn make_kernel() -> (KernelState, KernelObjectHandle) {
+        let config = KernelConfig {
+            page_table: PageTableConfig {
+                address_space_kind: AddressSpaceKind::Bit64,
+                platform: PlatformFacts::SWITCH1,
+                dram_layout: DramLayout::Gb4,
+                code_range: RegionBounds::new(
+                    GuestVAddr::new(HOS_ASLR_START_39),
+                    ByteLen::new(0x20_0000),
+                ),
+                max_regions: 256,
+            },
+            handle_table_size: 256,
+            max_kernel_objects: 512,
+            max_threads: 32,
+            program_id: TitleId::new(0x0100_0000_0000_1234),
+            process_id: 0x0000_0000_0000_0042,
+        };
+        let mut kernel = KernelState::new(config, MappingEpochClock::new()).expect("kernel");
+        kernel
+            .register_named_port("sm:", 64)
+            .expect("register sm: port");
+        let caller = kernel
+            .create_event_object(false)
+            .expect("dummy caller object");
+        (kernel, caller)
+    }
+
+    fn write_word(buf: &mut [u8; IPC_BUFFER_SIZE], idx: usize, val: u32) {
+        let off = idx * 4;
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn read_word(buf: &[u8], idx: usize) -> u32 {
+        let off = idx * 4;
+        u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+    }
+
+    fn build_cmif_req(
+        cmd_type: CommandType,
+        send_pid: bool,
+        copy_handles: &[u32],
+        buf_x: &[BufferDescriptorX],
+        buf_a: &[BufferDescriptorABW],
+        buf_b: &[BufferDescriptorABW],
+        buf_c: &[BufferDescriptorC],
+        domain_hdr: Option<CmifDomainInHeader>,
+        cmd_id: u32,
+        raw_in: &[u8],
+    ) -> [u8; IPC_BUFFER_SIZE] {
+        let mut buf = [0u8; IPC_BUFFER_SIZE];
+        let has_hd = send_pid || !copy_handles.is_empty();
+        let mut w = 2usize;
+        if has_hd {
+            let hw = u32::from(send_pid) | (u32::try_from(copy_handles.len()).unwrap() << 1);
+            write_word(&mut buf, w, hw);
+            w += 1;
+            if send_pid {
+                // Guest writes bogus PID; kernel must overwrite with kernel.process_id().
+                write_word(&mut buf, w, 0xDEAD_BEEF);
+                write_word(&mut buf, w + 1, 0xCAFE_BABE);
+                w += 2;
+            }
+            for &ch in copy_handles {
+                write_word(&mut buf, w, ch);
+                w += 1;
+            }
+        }
+        for &x in buf_x {
+            let enc = x.encode();
+            write_word(&mut buf, w, enc[0]);
+            write_word(&mut buf, w + 1, enc[1]);
+            w += 2;
+        }
+        for &a in buf_a {
+            let enc = a.encode();
+            write_word(&mut buf, w, enc[0]);
+            write_word(&mut buf, w + 1, enc[1]);
+            write_word(&mut buf, w + 2, enc[2]);
+            w += 3;
+        }
+        for &b in buf_b {
+            let enc = b.encode();
+            write_word(&mut buf, w, enc[0]);
+            write_word(&mut buf, w + 1, enc[1]);
+            write_word(&mut buf, w + 2, enc[2]);
+            w += 3;
+        }
+
+        let unaligned = w;
+        let aligned = (unaligned + 3) & !3;
+        let mut cur = aligned;
+        if let Some(dh) = domain_hdr {
+            let enc = dh.encode();
+            buf[cur * 4..cur * 4 + 16].copy_from_slice(&enc);
+            cur += 4;
+            if dh.command == CmifDomainCommand::SendMessage {
+                let sfci = CmifInHeader {
+                    magic: CMIF_IN_MAGIC,
+                    version: 0,
+                    cmd_id,
+                    token: 0,
+                }
+                .encode();
+                buf[cur * 4..cur * 4 + 16].copy_from_slice(&sfci);
+                cur += 4;
+                buf[cur * 4..cur * 4 + raw_in.len()].copy_from_slice(raw_in);
+                cur += raw_in.len().div_ceil(4);
+            }
+        } else {
+            let sfci = CmifInHeader {
+                magic: CMIF_IN_MAGIC,
+                version: 0,
+                cmd_id,
+                token: 0,
+            }
+            .encode();
+            buf[cur * 4..cur * 4 + 16].copy_from_slice(&sfci);
+            cur += 4;
+            buf[cur * 4..cur * 4 + raw_in.len()].copy_from_slice(raw_in);
+            cur += raw_in.len().div_ceil(4);
+        }
+
+        let data_words = u16::try_from(cur - unaligned).unwrap();
+        let c_flags = match buf_c.len() {
+            0 => BufferCFlags::Disabled,
+            1 => BufferCFlags::Single,
+            n => BufferCFlags::Multi(u8::try_from(n).unwrap()),
+        };
+        let hdr = CommandHeader {
+            command_type: cmd_type,
+            num_buf_x: u8::try_from(buf_x.len()).unwrap(),
+            num_buf_a: u8::try_from(buf_a.len()).unwrap(),
+            num_buf_b: u8::try_from(buf_b.len()).unwrap(),
+            num_buf_w: 0,
+            data_words,
+            c_descriptor_flags: c_flags,
+            enable_handle_descriptor: has_hd,
+        }
+        .encode();
+        write_word(&mut buf, 0, hdr[0]);
+        write_word(&mut buf, 1, hdr[1]);
+
+        let mut c_cur = unaligned + usize::from(data_words);
+        for &c in buf_c {
+            let enc = c.encode();
+            write_word(&mut buf, c_cur, enc[0]);
+            write_word(&mut buf, c_cur + 1, enc[1]);
+            c_cur += 2;
+        }
+        buf
+    }
+
+    fn build_tipc_req(tipc_cmd_id: u16, send_pid: bool, raw_in: &[u8]) -> [u8; IPC_BUFFER_SIZE] {
+        let mut buf = [0u8; IPC_BUFFER_SIZE];
+        let mut w = 2usize;
+        if send_pid {
+            write_word(&mut buf, w, 1);
+            write_word(&mut buf, w + 1, 0);
+            write_word(&mut buf, w + 2, 0);
+            w += 3;
+        }
+        let start = w * 4;
+        buf[start..start + raw_in.len()].copy_from_slice(raw_in);
+        let data_words = u16::try_from(raw_in.len().div_ceil(4)).unwrap();
+        let hdr = CommandHeader {
+            command_type: CommandType::Tipc(tipc_cmd_id),
+            num_buf_x: 0,
+            num_buf_a: 0,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words,
+            c_descriptor_flags: BufferCFlags::Disabled,
+            enable_handle_descriptor: send_pid,
+        }
+        .encode();
+        write_word(&mut buf, 0, hdr[0]);
+        write_word(&mut buf, 1, hdr[1]);
+        buf
+    }
+
+    /// Reads `(result_code, raw_out_slice, move_handles, domain_out_ids)` from a CMIF response.
+    fn decode_cmif_resp(buf: &[u8], is_domain: bool) -> (ResultCode, Vec<u8>, Vec<u32>, Vec<u32>) {
+        let hdr = CommandHeader::decode(read_word(buf, 0), read_word(buf, 1)).expect("hdr");
+        let mut w = 2usize;
+        let mut move_handles = Vec::new();
+        if hdr.enable_handle_descriptor {
+            let hw = read_word(buf, w);
+            w += 1;
+            let send_pid = (hw & 1) != 0;
+            let num_copy = usize::try_from((hw >> 1) & 0xF).unwrap();
+            let num_move = usize::try_from((hw >> 5) & 0xF).unwrap();
+            if send_pid {
+                w += 2;
+            }
+            w += num_copy;
+            for _ in 0..num_move {
+                move_handles.push(read_word(buf, w));
+                w += 1;
+            }
+        }
+        let aligned = (w + 3) & !3;
+        let mut cur = aligned;
+        let num_dom_out = if is_domain {
+            let n = usize::try_from(read_word(buf, cur)).unwrap();
+            cur += 4;
+            n
+        } else {
+            0
+        };
+        assert_eq!(read_word(buf, cur), CMIF_OUT_MAGIC);
+        let result = ResultCode::from_raw(read_word(buf, cur + 2));
+        cur += 4;
+        let pre_pad = aligned - w;
+        let post_pad = CMIF_PADDING_WORDS - pre_pad;
+        let raw_end_word = w + usize::from(hdr.data_words) - post_pad - num_dom_out;
+        let raw_out = buf[cur * 4..raw_end_word * 4].to_vec();
+        let mut dom_ids = Vec::new();
+        for i in 0..num_dom_out {
+            dom_ids.push(read_word(buf, raw_end_word + i));
+        }
+        (result, raw_out, move_handles, dom_ids)
+    }
+
+    /// Reads `(result_code, move_handles)` from a TIPC response.
+    fn decode_tipc_resp(buf: &[u8]) -> (ResultCode, Vec<u32>) {
+        let hdr = CommandHeader::decode(read_word(buf, 0), read_word(buf, 1)).expect("hdr");
+        let mut w = 2usize;
+        let mut move_handles = Vec::new();
+        if hdr.enable_handle_descriptor {
+            let hw = read_word(buf, w);
+            w += 1;
+            let num_copy = usize::try_from((hw >> 1) & 0xF).unwrap();
+            let num_move = usize::try_from((hw >> 5) & 0xF).unwrap();
+            w += num_copy;
+            for _ in 0..num_move {
+                move_handles.push(read_word(buf, w));
+                w += 1;
+            }
+        }
+        let result = ResultCode::from_raw(read_word(buf, w));
+        (result, move_handles)
+    }
+
+    /// Test handler tracking `on_close` count, supporting sub-interface creation, buffer echo,
+    /// multi-session creation, and `copy_handle` inspection.
+    struct TrackedHandler {
+        name: &'static str,
+        close_count: Arc<AtomicU32>,
+        child_close_count: Arc<AtomicU32>,
+        ptr_buf_size: u16,
+    }
+
+    const TRACKED_CMDS: &[ServiceCmdMeta] = &[
+        ServiceCmdMeta {
+            cmd_id: 1,
+            name: "Ping",
+            status: ServiceCmdStatus::Implemented,
+        },
+        ServiceCmdMeta {
+            cmd_id: 2,
+            name: "CreateChild",
+            status: ServiceCmdStatus::Implemented,
+        },
+        ServiceCmdMeta {
+            cmd_id: 3,
+            name: "CreateTwoSessionsAndChild",
+            status: ServiceCmdStatus::Implemented,
+        },
+        ServiceCmdMeta {
+            cmd_id: 4,
+            name: "EchoBuffers",
+            status: ServiceCmdStatus::Implemented,
+        },
+        ServiceCmdMeta {
+            cmd_id: 5,
+            name: "InspectCopyHandles",
+            status: ServiceCmdStatus::Implemented,
+        },
+    ];
+
+    impl ServiceHandler for TrackedHandler {
+        fn service_name(&self) -> &'static str {
+            self.name
+        }
+
+        fn interface_name(&self) -> &'static str {
+            "test::ITracked"
+        }
+
+        fn command_table(&self) -> &'static [ServiceCmdMeta] {
+            TRACKED_CMDS
+        }
+
+        fn pointer_buffer_size(&self) -> u16 {
+            self.ptr_buf_size
+        }
+
+        fn handle_request(
+            &mut self,
+            _ctx: &mut IpcContext<'_>,
+            req: &IpcRequest<'_>,
+        ) -> IpcResponse {
+            match req.cmd_id {
+                // Ping: returns caller_pid (or 0) + 0x11223344
+                1 => {
+                    let mut out = Vec::new();
+                    out.extend_from_slice(&0x1122_3344u32.to_le_bytes());
+                    out.extend_from_slice(&req.caller_pid.unwrap_or(0).to_le_bytes());
+                    IpcResponse::ok_raw(out)
+                }
+                // CreateChild: returns 1 OutObject::Interface (domain object or session)
+                2 => IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::Interface(Box::new(Self {
+                        name: "child",
+                        close_count: Arc::clone(&self.child_close_count),
+                        child_close_count: Arc::clone(&self.child_close_count),
+                        ptr_buf_size: 0x400,
+                    }))],
+                    always_move_handles: false,
+                },
+                // CreateTwoSessionsAndChild: 2 move sessions (via always_move_handles or plain)
+                // plus B buffer write so step-3 writeback can fail and trigger rollback.
+                3 => {
+                    let always_move = req.raw_in.first().copied().unwrap_or(0) != 0;
+                    IpcResponse {
+                        result: ResultCode::SUCCESS,
+                        raw_out: Vec::new(),
+                        out_buffers_b: vec![(0, vec![0xAA; 8])],
+                        out_buffers_c: Vec::new(),
+                        out_objects: vec![
+                            OutObject::Interface(Box::new(Self {
+                                name: "child-a",
+                                close_count: Arc::clone(&self.child_close_count),
+                                child_close_count: Arc::clone(&self.child_close_count),
+                                ptr_buf_size: 0x400,
+                            })),
+                            OutObject::Interface(Box::new(Self {
+                                name: "child-b",
+                                close_count: Arc::clone(&self.child_close_count),
+                                child_close_count: Arc::clone(&self.child_close_count),
+                                ptr_buf_size: 0x400,
+                            })),
+                        ],
+                        always_move_handles: always_move,
+                    }
+                }
+                // EchoBuffers: copies A[0] -> B[0] and X[0] -> C[0].
+                4 => {
+                    let mut resp = IpcResponse::ok();
+                    if let Some(a0) = req.buffers_a.first() {
+                        resp.out_buffers_b.push((0, a0.clone()));
+                    }
+                    if let Some(x0) = req.buffers_x.first() {
+                        resp.out_buffers_c.push((0, x0.clone()));
+                    }
+                    resp
+                }
+                // InspectCopyHandles: encodes 1 if first copy_handle is CurrentProcess, 2 if Object.
+                5 => {
+                    let tag: u32 = match req.copy_handles.first() {
+                        Some(ResolvedHandle::CurrentProcess) => 1,
+                        Some(ResolvedHandle::Object(_)) => 2,
+                        Some(ResolvedHandle::CurrentThread) => 3,
+                        None => 0,
+                    };
+                    IpcResponse::ok_raw(tag.to_le_bytes().to_vec())
+                }
+                _ => IpcResponse::err(ResultCode::HIPC_NOT_SUPPORTED),
+            }
+        }
+
+        fn on_close(&mut self, _ctx: &mut IpcContext<'_>) {
+            self.close_count.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn connect_sm(
+        kernel: &mut KernelState,
+        caller: KernelObjectHandle,
+        router: &mut IpcRouter,
+    ) -> (GuestHandle, KernelObjectHandle) {
+        let resp = kernel.dispatch_svc(
+            caller,
+            SvcRequest::ConnectToNamedPort {
+                name: String::from("sm:"),
+            },
+            None,
+        );
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        let SvcPayload::Handle(gh) = resp.payload else {
+            panic!("expected session handle");
+        };
+        let SvcEffect::SessionConnected { session, port_name } = resp.effect else {
+            panic!("expected SessionConnected effect");
+        };
+        assert_eq!(port_name, "sm:");
+        router.attach_port_session(session, &port_name);
+        (gh, session)
+    }
+
+    // -------------------------------------------------------------------------
+    // §7.2(2): Refcounted arenas, domain conversion, Clone, CopyFromCurrentDomain,
+    //          Close/TipcClose, and copy_handles resolution
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn domain_convert_send_close_virtual_handle_and_already_converted_error() {
+        let (mut kernel, caller) = make_kernel();
+        let mut router = IpcRouter::new().expect("router");
+        let mut mem = MockGuestMem::new();
+        let tls_va = GuestVAddr::new(0x1000_0000);
+
+        let root_closes = Arc::new(AtomicU32::new(0));
+        let child_closes = Arc::new(AtomicU32::new(0));
+        let sess = kernel.create_ipc_session("test").expect("sess");
+        let _gh = kernel.insert_ipc_handle(sess).expect("gh");
+        router
+            .registry_mut()
+            .register("test", {
+                let rc = Arc::clone(&root_closes);
+                let cc = Arc::clone(&child_closes);
+                move || {
+                    Box::new(TrackedHandler {
+                        name: "test",
+                        close_count: Arc::clone(&rc),
+                        child_close_count: Arc::clone(&cc),
+                        ptr_buf_size: 0x600,
+                    })
+                }
+            })
+            .expect("register");
+        router.attach_port_session(sess, "test");
+
+        // QueryPointerBufferSize (Control 3) returns custom 0x600.
+        let q_req = build_cmif_req(
+            CommandType::Control,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            3,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &q_req);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, raw, _, _) = decode_cmif_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), false);
+        assert_eq!(rc, ResultCode::SUCCESS);
+        assert_eq!(u16::from_le_bytes([raw[0], raw[1]]), 0x600);
+
+        // ConvertCurrentObjectToDomain (Control 0) -> object_id = 1.
+        let conv = build_cmif_req(
+            CommandType::Control,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            0,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &conv);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, raw, _, _) = decode_cmif_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), false);
+        assert_eq!(rc, ResultCode::SUCCESS);
+        assert_eq!(u32::from_le_bytes(raw[0..4].try_into().unwrap()), 1);
+
+        // Second ConvertCurrentObjectToDomain fails closed with HIPC_DOMAIN_ALREADY_CONVERTED.
+        mem.write_raw(tls_va.get(), &conv);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, _, _, _) = decode_cmif_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), false);
+        assert_eq!(rc, ResultCode::HIPC_DOMAIN_ALREADY_CONVERTED);
+
+        // Domain SendMessage cmd 2 -> creates child virtual object (object_id = 2).
+        let create_child = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            Some(CmifDomainInHeader {
+                command: CmifDomainCommand::SendMessage,
+                input_object_count: 0,
+                data_payload_size: 16,
+                object_id: 1,
+            }),
+            2,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &create_child);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, _, _, dom_out) =
+            decode_cmif_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), true);
+        assert_eq!(rc, ResultCode::SUCCESS);
+        assert_eq!(dom_out, vec![2]);
+
+        // CloseVirtualHandle on child (object_id = 2) invokes on_close once.
+        let close_child = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            Some(CmifDomainInHeader {
+                command: CmifDomainCommand::CloseVirtualHandle,
+                input_object_count: 0,
+                data_payload_size: 0,
+                object_id: 2,
+            }),
+            0,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &close_child);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(child_closes.load(Ordering::SeqCst), 1);
+        assert_eq!(root_closes.load(Ordering::SeqCst), 0);
+
+        // Subsequent SendMessage to closed virtual object_id = 2 fails closed.
+        let ping_closed = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            Some(CmifDomainInHeader {
+                command: CmifDomainCommand::SendMessage,
+                input_object_count: 0,
+                data_payload_size: 16,
+                object_id: 2,
+            }),
+            1,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &ping_closed);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, _, _, _) = decode_cmif_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), true);
+        assert_eq!(rc, ResultCode::CMIF_TARGET_NOT_FOUND);
+    }
+
+    #[test]
+    fn clone_current_object_and_copy_from_domain_refcount_lifetime() {
+        let (mut kernel, caller) = make_kernel();
+        let mut router = IpcRouter::new().expect("router");
+        let mut mem = MockGuestMem::new();
+        let tls_va = GuestVAddr::new(0x2000_0000);
+
+        let root_closes = Arc::new(AtomicU32::new(0));
+        let child_closes = Arc::new(AtomicU32::new(0));
+        router
+            .registry_mut()
+            .register("test", {
+                let rc = Arc::clone(&root_closes);
+                let cc = Arc::clone(&child_closes);
+                move || {
+                    Box::new(TrackedHandler {
+                        name: "test",
+                        close_count: Arc::clone(&rc),
+                        child_close_count: Arc::clone(&cc),
+                        ptr_buf_size: DEFAULT_POINTER_BUFFER_SIZE,
+                    })
+                }
+            })
+            .expect("register");
+
+        let sess1 = kernel.create_ipc_session("test").expect("sess1");
+        let _gh1 = kernel.insert_ipc_handle(sess1).expect("gh1");
+        router.attach_port_session(sess1, "test");
+
+        // CloneCurrentObject (Control 2) and CloneCurrentObjectEx (Control 4).
+        let clone_req = build_cmif_req(
+            CommandType::Control,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            2,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &clone_req);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess1, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, _, moves, _) =
+            decode_cmif_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), false);
+        assert_eq!(rc, ResultCode::SUCCESS);
+        assert_eq!(moves.len(), 1);
+        let ResolvedHandle::Object(sess2) = kernel
+            .handle_table()
+            .resolve(moves[0])
+            .expect("resolve clone")
+        else {
+            panic!("expected Object");
+        };
+
+        // Close original session -> clone remains active, on_close NOT called yet!
+        router.reclaim_session(&mut kernel, sess1);
+        assert_eq!(root_closes.load(Ordering::SeqCst), 0);
+
+        // Convert clone sess2 to domain, allocate child object_id = 2, then CopyFromCurrentDomain.
+        let conv = build_cmif_req(
+            CommandType::Control,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            0,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &conv);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess2, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let create_child = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            Some(CmifDomainInHeader {
+                command: CmifDomainCommand::SendMessage,
+                input_object_count: 0,
+                data_payload_size: 16,
+                object_id: 1,
+            }),
+            2,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &create_child);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess2, &mut mem),
+            ResultCode::SUCCESS
+        );
+
+        // CopyFromCurrentDomain (Control 1) for object_id = 2.
+        let copy_req = build_cmif_req(
+            CommandType::Control,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            1,
+            &2u32.to_le_bytes(),
+        );
+        mem.write_raw(tls_va.get(), &copy_req);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess2, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, _, moves, _) =
+            decode_cmif_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), false);
+        assert_eq!(rc, ResultCode::SUCCESS);
+        let ResolvedHandle::Object(copied_child_sess) = kernel
+            .handle_table()
+            .resolve(moves[0])
+            .expect("resolve copy")
+        else {
+            panic!("expected Object");
+        };
+
+        // CloseVirtualHandle on object_id = 2 in domain -> copied session still holds refcount 1!
+        let close_vh = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            Some(CmifDomainInHeader {
+                command: CmifDomainCommand::CloseVirtualHandle,
+                input_object_count: 0,
+                data_payload_size: 0,
+                object_id: 2,
+            }),
+            0,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &close_vh);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess2, &mut mem),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(child_closes.load(Ordering::SeqCst), 0);
+
+        // Copied child session still responds to Ping!
+        let ping = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            1,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &ping);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, copied_child_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, raw, _, _) = decode_cmif_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), false);
+        assert_eq!(rc, ResultCode::SUCCESS);
+        assert_eq!(
+            u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+            0x1122_3344
+        );
+
+        // Closing copied_child_sess fires child on_close once; closing sess2 fires root on_close once.
+        router.reclaim_session(&mut kernel, copied_child_sess);
+        assert_eq!(child_closes.load(Ordering::SeqCst), 1);
+        router.reclaim_session(&mut kernel, sess2);
+        assert_eq!(root_closes.load(Ordering::SeqCst), 1);
+        assert_eq!(router.live_handler_count(), 0);
+        assert_eq!(router.live_domain_count(), 0);
+    }
+
+    #[test]
+    fn close_and_tipc_close_fire_single_on_close_preserve_tls_and_stay_idempotent() {
+        for raw_cmd in [2u32, 15u32] {
+            let (mut kernel, caller) = make_kernel();
+            let mut router = IpcRouter::new().expect("router");
+            let mut mem = MockGuestMem::new();
+            let tls_va = GuestVAddr::new(0x3000_0000);
+
+            let closes = Arc::new(AtomicU32::new(0));
+            router
+                .registry_mut()
+                .register("test", {
+                    let c = Arc::clone(&closes);
+                    move || {
+                        Box::new(TrackedHandler {
+                            name: "test",
+                            close_count: Arc::clone(&c),
+                            child_close_count: Arc::clone(&c),
+                            ptr_buf_size: DEFAULT_POINTER_BUFFER_SIZE,
+                        })
+                    }
+                })
+                .expect("register");
+
+            let sess = kernel.create_ipc_session("test").expect("sess");
+            let gh = kernel.insert_ipc_handle(sess).expect("gh");
+            router.attach_port_session(sess, "test");
+
+            // Sentinel pattern in TLS beyond words 0..2 must remain untouched.
+            let mut tls = [0x5Au8; IPC_BUFFER_SIZE];
+            write_word(&mut tls, 0, raw_cmd);
+            write_word(&mut tls, 1, 0);
+            mem.write_raw(tls_va.get(), &tls);
+
+            let rc = router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem);
+            assert_eq!(rc, ResultCode::KERNEL_SESSION_CLOSED);
+            assert_eq!(closes.load(Ordering::SeqCst), 1);
+            // TLS was not overwritten.
+            assert_eq!(mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), tls.to_vec());
+
+            // Subsequent svcCloseHandle -> SessionClosed -> reclaim_session is idempotent (still 1).
+            let close_resp =
+                kernel.dispatch_svc(caller, SvcRequest::CloseHandle { handle: gh.raw() }, None);
+            assert_eq!(close_resp.result, ResultCode::SUCCESS);
+            if let SvcEffect::SessionClosed { session } = close_resp.effect {
+                router.reclaim_session(&mut kernel, session);
+            }
+            assert_eq!(closes.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn copy_handles_resolve_pseudo_process_and_reject_invalid_before_handler() {
+        let (mut kernel, caller) = make_kernel();
+        let mut router = IpcRouter::new().expect("router");
+        let mut mem = MockGuestMem::new();
+        let tls_va = GuestVAddr::new(0x4000_0000);
+
+        let closes = Arc::new(AtomicU32::new(0));
+        router
+            .registry_mut()
+            .register("test", {
+                let c = Arc::clone(&closes);
+                move || {
+                    Box::new(TrackedHandler {
+                        name: "test",
+                        close_count: Arc::clone(&c),
+                        child_close_count: Arc::clone(&c),
+                        ptr_buf_size: DEFAULT_POINTER_BUFFER_SIZE,
+                    })
+                }
+            })
+            .expect("register");
+        let sess = kernel.create_ipc_session("test").expect("sess");
+        let _gh = kernel.insert_ipc_handle(sess).expect("gh");
+        router.attach_port_session(sess, "test");
+
+        // PSEUDO_HANDLE_CURRENT_PROCESS (0xFFFF_8001) resolves to ResolvedHandle::CurrentProcess.
+        let valid_req = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[PSEUDO_HANDLE_CURRENT_PROCESS],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            5,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &valid_req);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, raw, _, _) = decode_cmif_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), false);
+        assert_eq!(rc, ResultCode::SUCCESS);
+        assert_eq!(u32::from_le_bytes(raw[0..4].try_into().unwrap()), 1);
+
+        // Invalid/stale copy handle fails closed with KERNEL_INVALID_HANDLE before handler.
+        let bad_req = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[0x1234_5678],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            5,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &bad_req);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::KERNEL_INVALID_HANDLE
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // §7.2(3): sm: CMIF + TIPC end-to-end
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn sm_cmif_and_tipc_initialize_get_service_register_order_and_detach() {
+        let (mut kernel, caller) = make_kernel();
+        let mut router = IpcRouter::new().expect("router");
+        let mut mem = MockGuestMem::new();
+        let tls_va = GuestVAddr::new(0x5000_0000);
+
+        let dummy_closes = Arc::new(AtomicU32::new(0));
+        router
+            .registry_mut()
+            .register("hid", {
+                let c = Arc::clone(&dummy_closes);
+                move || {
+                    Box::new(TrackedHandler {
+                        name: "hid",
+                        close_count: Arc::clone(&c),
+                        child_close_count: Arc::clone(&c),
+                        ptr_buf_size: DEFAULT_POINTER_BUFFER_SIZE,
+                    })
+                }
+            })
+            .expect("register hid");
+
+        let (_sm_gh, sm_sess) = connect_sm(&mut kernel, caller, &mut router);
+
+        // 1. GetService before Initialize -> SM_INVALID_CLIENT (CMIF: no move handle).
+        let hid_name = encode_service_name("hid").expect("hid");
+        let get_hid = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            1,
+            &hid_name,
+        );
+        mem.write_raw(tls_va.get(), &get_hid);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sm_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, _, moves, _) =
+            decode_cmif_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), false);
+        assert_eq!(rc, ResultCode::SM_INVALID_CLIENT);
+        assert_eq!(moves, Vec::<u32>::new());
+
+        // 2. Initialize without send_pid -> SM_INVALID_CLIENT.
+        let init_no_pid = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            0,
+            &0u64.to_le_bytes(),
+        );
+        mem.write_raw(tls_va.get(), &init_no_pid);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sm_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, _, _, _) = decode_cmif_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), false);
+        assert_eq!(rc, ResultCode::SM_INVALID_CLIENT);
+
+        // 3. Initialize WITH send_pid -> SUCCESS.
+        let init_pid = build_cmif_req(
+            CommandType::Request,
+            true,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            0,
+            &0u64.to_le_bytes(),
+        );
+        mem.write_raw(tls_va.get(), &init_pid);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sm_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, _, _, _) = decode_cmif_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), false);
+        assert_eq!(rc, ResultCode::SUCCESS);
+
+        // 4. CMIF GetService("hid") -> SUCCESS + valid move handle.
+        mem.write_raw(tls_va.get(), &get_hid);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sm_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, _, moves, _) =
+            decode_cmif_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), false);
+        assert_eq!(rc, ResultCode::SUCCESS);
+        assert_eq!(moves.len(), 1);
+        assert_ne!(moves[0], 0);
+
+        // 5. CMIF GetService("missing") -> SM_NOT_REGISTERED, no move handle, records MissingService.
+        let missing_name = encode_service_name("missing").expect("missing");
+        let get_missing_cmif = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            1,
+            &missing_name,
+        );
+        mem.write_raw(tls_va.get(), &get_missing_cmif);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sm_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, _, moves, _) =
+            decode_cmif_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), false);
+        assert_eq!(rc, ResultCode::SM_NOT_REGISTERED);
+        assert_eq!(moves, Vec::<u32>::new());
+        assert!(
+            router
+                .gaps()
+                .get(&ServiceGapKey {
+                    service_name: String::from("missing"),
+                    cmd_id: 0,
+                    gap_kind: ServiceGapKind::MissingService,
+                })
+                .is_some()
+        );
+
+        // 6. TIPC GetService("missing") -> SM_NOT_REGISTERED + MoveHandle(0)!
+        let get_missing_tipc = build_tipc_req(1, false, &missing_name);
+        mem.write_raw(tls_va.get(), &get_missing_tipc);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sm_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, moves) = decode_tipc_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE));
+        assert_eq!(rc, ResultCode::SM_NOT_REGISTERED);
+        assert_eq!(moves, vec![0]);
+
+        // 7. TIPC GetService("hid") -> SUCCESS + non-zero MoveHandle.
+        let get_hid_tipc = build_tipc_req(1, false, &hid_name);
+        mem.write_raw(tls_va.get(), &get_hid_tipc);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sm_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, moves) = decode_tipc_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE));
+        assert_eq!(rc, ResultCode::SUCCESS);
+        assert_eq!(moves.len(), 1);
+        assert_ne!(moves[0], 0);
+
+        // 8. RegisterService distinct ABI order:
+        //    CMIF: (name, is_light=1, max_sessions=17)
+        let mut cmif_reg_raw = Vec::new();
+        cmif_reg_raw.extend_from_slice(&encode_service_name("dyn:cmf").expect("name"));
+        cmif_reg_raw.extend_from_slice(&1u32.to_le_bytes());
+        cmif_reg_raw.extend_from_slice(&17u32.to_le_bytes());
+        let reg_cmif = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            2,
+            &cmif_reg_raw,
+        );
+        mem.write_raw(tls_va.get(), &reg_cmif);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sm_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            router.registry().dynamic_service_info("dyn:cmf"),
+            Some(DynamicServiceInfo {
+                is_light: true,
+                max_sessions: 17,
+            })
+        );
+
+        //    TIPC: (name, max_sessions=23, is_light=1)
+        let mut tipc_reg_raw = Vec::new();
+        tipc_reg_raw.extend_from_slice(&encode_service_name("dyn:tpc").expect("name"));
+        tipc_reg_raw.extend_from_slice(&23u32.to_le_bytes());
+        tipc_reg_raw.extend_from_slice(&1u32.to_le_bytes());
+        let reg_tipc = build_tipc_req(2, false, &tipc_reg_raw);
+        mem.write_raw(tls_va.get(), &reg_tipc);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sm_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, _) = decode_tipc_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE));
+        assert_eq!(rc, ResultCode::SUCCESS);
+        assert_eq!(
+            router.registry().dynamic_service_info("dyn:tpc"),
+            Some(DynamicServiceInfo {
+                is_light: true,
+                max_sessions: 23,
+            })
+        );
+
+        // Duplicate RegisterService fails with SM_ALREADY_REGISTERED.
+        mem.write_raw(tls_va.get(), &reg_tipc);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sm_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, _) = decode_tipc_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE));
+        assert_eq!(rc, ResultCode::SM_ALREADY_REGISTERED);
+
+        // UnregisterService removes dyn:tpc; second call returns SM_NOT_REGISTERED.
+        let unreg_tipc = build_tipc_req(3, false, &encode_service_name("dyn:tpc").expect("name"));
+        mem.write_raw(tls_va.get(), &unreg_tipc);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sm_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, _) = decode_tipc_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE));
+        assert_eq!(rc, ResultCode::SUCCESS);
+        mem.write_raw(tls_va.get(), &unreg_tipc);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sm_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, _) = decode_tipc_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE));
+        assert_eq!(rc, ResultCode::SM_NOT_REGISTERED);
+
+        // DetachClient (cmd 4) resets initialized = false.
+        let detach = build_tipc_req(4, false, &[]);
+        mem.write_raw(tls_va.get(), &detach);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sm_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        mem.write_raw(tls_va.get(), &get_hid_tipc);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sm_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, moves) = decode_tipc_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE));
+        assert_eq!(rc, ResultCode::SM_INVALID_CLIENT);
+        assert_eq!(moves, vec![0]);
+    }
+
+    // -------------------------------------------------------------------------
+    // §7.2(5): Lock-free 3-step handoff, A/X/B/C echo, read failure, and atomic
+    //          Step-3 rollback of multiple KClientSessions AND domain objects
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn lock_free_handoff_echoes_xabc_buffers_and_enforces_copy_limits() {
+        let (mut kernel, caller) = make_kernel();
+        let mut router = IpcRouter::new().expect("router");
+        let mut mem = MockGuestMem::new();
+        let tls_va = GuestVAddr::new(0x6000_0000);
+        let va_pointer_x = 0x6001_0000u64;
+        let va_send_a = 0x6002_0000u64;
+        let va_recv_b = 0x6003_0000u64;
+        let va_recv_c = 0x6004_0000u64;
+
+        let closes = Arc::new(AtomicU32::new(0));
+        router
+            .registry_mut()
+            .register("echo", {
+                let c = Arc::clone(&closes);
+                move || {
+                    Box::new(TrackedHandler {
+                        name: "echo",
+                        close_count: Arc::clone(&c),
+                        child_close_count: Arc::clone(&c),
+                        ptr_buf_size: DEFAULT_POINTER_BUFFER_SIZE,
+                    })
+                }
+            })
+            .expect("register");
+        let sess = kernel.create_ipc_session("echo").expect("sess");
+        let _gh = kernel.insert_ipc_handle(sess).expect("gh");
+        router.attach_port_session(sess, "echo");
+
+        mem.write_raw(va_pointer_x, b"hello-X!");
+        mem.write_raw(va_send_a, b"world-A!");
+
+        let req = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[BufferDescriptorX {
+                counter: 0,
+                address: va_pointer_x,
+                size: 8,
+            }],
+            &[BufferDescriptorABW {
+                address: va_send_a,
+                size: 8,
+                flags: 0,
+            }],
+            &[BufferDescriptorABW {
+                address: va_recv_b,
+                size: 8,
+                flags: 0,
+            }],
+            &[BufferDescriptorC {
+                address: va_recv_c,
+                size: 8,
+            }],
+            None,
+            4,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &req);
+
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(mem.last_writer, Some(WriterId::HleService(0)));
+        assert_eq!(mem.read_raw(va_recv_b, 8), b"world-A!");
+        assert_eq!(mem.read_raw(va_recv_c, 8), b"hello-X!");
+        assert_eq!(router.ipc_buffer_allocs(), 2);
+
+        // Read failure in A buffer leaves kernel intact and returns KERNEL_INVALID_ADDRESS.
+        mem.fail_read_addr = Some(va_send_a);
+        mem.write_raw(tls_va.get(), &req);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::KERNEL_INVALID_ADDRESS
+        );
+        mem.fail_read_addr = None;
+
+        // Oversized A buffer (> 16 MiB) rejected fail-closed BEFORE allocation.
+        let allocs_before = router.ipc_buffer_allocs();
+        let oversized = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[BufferDescriptorABW {
+                address: va_send_a,
+                size: u64::try_from(MAX_BUFFER_COPY_BYTES_PER_DESC + 1).unwrap(),
+                flags: 0,
+            }],
+            &[],
+            &[],
+            None,
+            4,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &oversized);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::KERNEL_OUT_OF_MEMORY
+        );
+        assert_eq!(router.ipc_buffer_allocs(), allocs_before);
+        assert_eq!(router.buffer_copy_limit_rejections(), 1);
+    }
+
+    #[test]
+    fn step3_write_failure_rolls_back_multiple_sessions_and_domain_objects_atomically() {
+        let (mut kernel, caller) = make_kernel();
+        let mut router = IpcRouter::new().expect("router");
+        let mut mem = MockGuestMem::new();
+        let tls_va = GuestVAddr::new(0x7000_0000);
+        let buf_b_va = 0x7001_0000u64;
+
+        let root_closes = Arc::new(AtomicU32::new(0));
+        let child_closes = Arc::new(AtomicU32::new(0));
+        router
+            .registry_mut()
+            .register("rb", {
+                let rc = Arc::clone(&root_closes);
+                let cc = Arc::clone(&child_closes);
+                move || {
+                    Box::new(TrackedHandler {
+                        name: "rb",
+                        close_count: Arc::clone(&rc),
+                        child_close_count: Arc::clone(&cc),
+                        ptr_buf_size: DEFAULT_POINTER_BUFFER_SIZE,
+                    })
+                }
+            })
+            .expect("register");
+
+        let sess = kernel.create_ipc_session("rb").expect("sess");
+        let _gh = kernel.insert_ipc_handle(sess).expect("gh");
+        router.attach_port_session(sess, "rb");
+
+        // Case A: Plain session creating TWO new KClientSessions + failing B-buffer write in Step 3.
+        let guest_handles_before = kernel.handle_table().stats().live_count;
+        let sessions_before = router.live_session_count();
+        let live_handlers_before = router.live_handler_count();
+
+        let req_two_sessions = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[BufferDescriptorABW {
+                address: buf_b_va,
+                size: 8,
+                flags: 0,
+            }],
+            &[],
+            None,
+            3,
+            &[1u8],
+        );
+        mem.write_raw(tls_va.get(), &req_two_sessions);
+        mem.fail_write_addr = Some(buf_b_va);
+
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::KERNEL_INVALID_ADDRESS
+        );
+        // Both newly created KClientSessions were rolled back and their on_close fired!
+        assert_eq!(
+            kernel.handle_table().stats().live_count,
+            guest_handles_before
+        );
+        assert_eq!(router.live_session_count(), sessions_before);
+        assert_eq!(router.live_handler_count(), live_handlers_before);
+        assert_eq!(child_closes.load(Ordering::SeqCst), 2);
+
+        // Case B: Domain session creating TWO new domain objects + failing tls_out write in Step 3.
+        mem.fail_write_addr = None;
+        let conv = build_cmif_req(
+            CommandType::Control,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            0,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &conv);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+
+        let req_two_dom_objs = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[BufferDescriptorABW {
+                address: buf_b_va,
+                size: 8,
+                flags: 0,
+            }],
+            &[],
+            Some(CmifDomainInHeader {
+                command: CmifDomainCommand::SendMessage,
+                input_object_count: 0,
+                data_payload_size: 20,
+                object_id: 1,
+            }),
+            3,
+            &[0u8, 0, 0, 0],
+        );
+        mem.write_raw(tls_va.get(), &req_two_dom_objs);
+        // Fail on tls_va writeback!
+        mem.fail_write_addr = Some(tls_va.get());
+
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::KERNEL_INVALID_ADDRESS
+        );
+        // Both domain objects were removed from DomainTable and their on_close fired (total 4)!
+        assert_eq!(router.live_handler_count(), live_handlers_before);
+        assert_eq!(child_closes.load(Ordering::SeqCst), 4);
+        assert_eq!(root_closes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn domain_clone_ex_context_helpers_total_copy_limit_and_malformed_close() {
+        use crate::kernel_objects::KSharedMemory;
+        use crate::memory_types::MemoryPermission;
+        use viberden_types::GuestPAddr;
+
+        struct CtxProbeHandler {
+            close_count: Arc<AtomicU32>,
+        }
+
+        impl ServiceHandler for CtxProbeHandler {
+            fn service_name(&self) -> &'static str {
+                "probe"
+            }
+
+            fn interface_name(&self) -> &'static str {
+                "probe::IProbe"
+            }
+
+            fn command_table(&self) -> &'static [ServiceCmdMeta] {
+                &[]
+            }
+
+            fn handle_request(
+                &mut self,
+                ctx: &mut IpcContext<'_>,
+                req: &IpcRequest<'_>,
+            ) -> IpcResponse {
+                match req.cmd_id {
+                    // cmd 1: exercise create_event, create_shared_memory, tick, platform, sd_fs, paddrs
+                    1 => {
+                        let ev = ctx.create_event(true).expect("event");
+                        let shm = ctx
+                            .create_shared_memory(KSharedMemory {
+                                paddr: GuestPAddr::new(0x8000_0000),
+                                size: ByteLen::new(0x1000),
+                                owner_permission: MemoryPermission::READ_WRITE,
+                                user_permission: MemoryPermission::READ,
+                            })
+                            .expect("shm");
+                        let mut out = Vec::new();
+                        out.extend_from_slice(&ctx.system_tick().to_le_bytes());
+                        out.extend_from_slice(
+                            &ctx.hid_shared_memory_paddr()
+                                .map_or(0u64, GuestPAddr::get)
+                                .to_le_bytes(),
+                        );
+                        out.extend_from_slice(
+                            &ctx.time_shared_memory_paddr()
+                                .map_or(0u64, GuestPAddr::get)
+                                .to_le_bytes(),
+                        );
+                        out.extend_from_slice(
+                            &u32::from(ctx.platform().application_cores).to_le_bytes(),
+                        );
+                        assert!(
+                            ctx.sd_fs()
+                                .total_space(&crate::services::sd_fs::NormalizedSdPath::root())
+                                .is_ok()
+                        );
+                        IpcResponse {
+                            result: ResultCode::SUCCESS,
+                            raw_out: out,
+                            out_buffers_b: Vec::new(),
+                            out_buffers_c: Vec::new(),
+                            out_objects: vec![
+                                OutObject::CopyHandle(ev),
+                                OutObject::MoveHandle(Some(shm)),
+                            ],
+                            always_move_handles: false,
+                        }
+                    }
+                    // cmd 2: record_stub_ok
+                    2 => {
+                        ctx.record_stub_ok(self.interface_name(), 2);
+                        IpcResponse::ok()
+                    }
+                    // cmd 3: record_unimplemented
+                    _ => {
+                        ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                        IpcResponse::err(ResultCode::HIPC_NOT_SUPPORTED)
+                    }
+                }
+            }
+
+            fn on_close(&mut self, _ctx: &mut IpcContext<'_>) {
+                self.close_count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let (mut kernel, caller) = make_kernel();
+        kernel.set_system_tick(0x1234_5678);
+        let mut router = IpcRouter::new().expect("router");
+        router.set_hid_shared_memory_paddr(Some(GuestPAddr::new(0x9000_0000)));
+        router.set_time_shared_memory_paddr(Some(GuestPAddr::new(0x9100_0000)));
+        let mut mem = MockGuestMem::new();
+        let tls_va = GuestVAddr::new(0x8000_0000);
+
+        let closes = Arc::new(AtomicU32::new(0));
+        router
+            .registry_mut()
+            .register("probe", {
+                let c = Arc::clone(&closes);
+                move || {
+                    Box::new(CtxProbeHandler {
+                        close_count: Arc::clone(&c),
+                    })
+                }
+            })
+            .expect("register");
+
+        let sess = kernel.create_ipc_session("probe").expect("sess");
+        let _gh = kernel.insert_ipc_handle(sess).expect("gh");
+        router.attach_port_session(sess, "probe");
+
+        // Exercise IpcContext helpers + CopyHandle + MoveHandle(Some) + causal clearing.
+        let req_ctx = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            1,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &req_ctx);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, raw, moves, _) =
+            decode_cmif_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), false);
+        assert_eq!(rc, ResultCode::SUCCESS);
+        assert_eq!(
+            u64::from_le_bytes(raw[0..8].try_into().unwrap()),
+            0x1234_5678
+        );
+        assert_eq!(
+            u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+            0x9000_0000
+        );
+        assert_eq!(
+            u64::from_le_bytes(raw[16..24].try_into().unwrap()),
+            0x9100_0000
+        );
+        assert_eq!(moves.len(), 1);
+
+        // record_stub_ok & record_unimplemented + mark_last_causal.
+        let req_stub = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            2,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &req_stub);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        assert!(router.mark_last_causal());
+
+        let req_unimpl = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            99,
+            &[1, 2, 3],
+        );
+        mem.write_raw(tls_va.get(), &req_unimpl);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        assert!(
+            router
+                .gaps()
+                .get(&ServiceGapKey {
+                    service_name: String::from("probe"),
+                    cmd_id: 99,
+                    gap_kind: ServiceGapKind::UnimplementedCommand,
+                })
+                .is_some()
+        );
+
+        // TIPC on non-TIPC handler returns HIPC_NOT_SUPPORTED.
+        let tipc_req = build_tipc_req(1, false, &[]);
+        mem.write_raw(tls_va.get(), &tipc_req);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, _) = decode_tipc_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE));
+        assert_eq!(rc, ResultCode::HIPC_NOT_SUPPORTED);
+
+        // Total copy budget (> 32 MiB across three 12 MiB A descriptors) rejected before allocation.
+        let allocs_before = router.ipc_buffer_allocs();
+        let twelve_mib = 12 * 1024 * 1024u64;
+        let over_total = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[
+                BufferDescriptorABW {
+                    address: 0x1000,
+                    size: twelve_mib,
+                    flags: 0,
+                },
+                BufferDescriptorABW {
+                    address: 0x2000,
+                    size: twelve_mib,
+                    flags: 0,
+                },
+                BufferDescriptorABW {
+                    address: 0x3000,
+                    size: twelve_mib,
+                    flags: 0,
+                },
+            ],
+            &[],
+            &[],
+            None,
+            1,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &over_total);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::KERNEL_OUT_OF_MEMORY
+        );
+        assert_eq!(router.ipc_buffer_allocs(), allocs_before);
+
+        // Malformed Close ([2, 1] with data_words = 1) fails closed and does NOT close session.
+        let mut bad_close = [0u8; IPC_BUFFER_SIZE];
+        write_word(&mut bad_close, 0, 2);
+        write_word(&mut bad_close, 1, 1);
+        mem.write_raw(tls_va.get(), &bad_close);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::HIPC_INVALID_MESSAGE
+        );
+        assert_eq!(closes.load(Ordering::SeqCst), 0);
+
+        // Convert to domain + CloneCurrentObjectEx (Control 4): on_close fires only when BOTH close.
+        let conv = build_cmif_req(
+            CommandType::Control,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            0,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &conv);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let clone_ex = build_cmif_req(
+            CommandType::Control,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            4,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &clone_ex);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, _, moves, _) =
+            decode_cmif_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), false);
+        assert_eq!(rc, ResultCode::SUCCESS);
+        let ResolvedHandle::Object(sess_clone) =
+            kernel.handle_table().resolve(moves[0]).expect("clone")
+        else {
+            panic!("expected Object");
+        };
+
+        router.reclaim_session(&mut kernel, sess);
+        assert_eq!(closes.load(Ordering::SeqCst), 0);
+        assert_eq!(router.live_domain_count(), 1);
+        router.reclaim_session(&mut kernel, sess_clone);
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        assert_eq!(router.live_domain_count(), 0);
+        assert_eq!(router.live_handler_count(), 0);
+    }
+}

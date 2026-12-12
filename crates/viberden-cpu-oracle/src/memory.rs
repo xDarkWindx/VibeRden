@@ -79,6 +79,7 @@ impl OraclePage {
 pub struct OracleMemory {
     pages: BTreeMap<u64, OraclePage>,
     written_bytes: BTreeMap<u64, u8>,
+    step_written_bytes: BTreeMap<u64, u8>,
 }
 
 impl OracleMemory {
@@ -163,6 +164,12 @@ impl OracleMemory {
         &self.written_bytes
     }
 
+    /// Returns the map of guest virtual addresses written during the current step or run slice.
+    #[must_use]
+    pub const fn step_written_bytes(&self) -> &BTreeMap<u64, u8> {
+        &self.step_written_bytes
+    }
+
     /// Returns the sorted set of 4 KiB page base addresses dirtied during execution.
     #[must_use]
     pub fn written_pages(&self) -> BTreeSet<u64> {
@@ -172,9 +179,15 @@ impl OracleMemory {
             .collect()
     }
 
-    /// Clears the guest write log without altering page contents.
+    /// Clears only the per-step write log, preserving the cumulative `written_bytes` history.
+    pub fn clear_step_write_log(&mut self) {
+        self.step_written_bytes.clear();
+    }
+
+    /// Clears both cumulative and per-step guest write logs without altering page contents.
     pub fn clear_write_log(&mut self) {
         self.written_bytes.clear();
+        self.step_written_bytes.clear();
     }
 
     fn read_checked<const N: usize>(
@@ -243,6 +256,7 @@ impl OracleMemory {
                 *slot = byte;
             }
             self.written_bytes.insert(va, byte);
+            self.step_written_bytes.insert(va, byte);
         }
         Ok(())
     }

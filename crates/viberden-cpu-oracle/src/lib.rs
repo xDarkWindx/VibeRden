@@ -255,8 +255,15 @@ mod tests {
         );
         assert!(env.memory().written_pages().contains(&0x1000));
         assert_eq!(env.memory().written_bytes().get(&0x1000), Some(&0xAA));
+        assert_eq!(env.memory().step_written_bytes().get(&0x1000), Some(&0xAA));
+        env.memory_mut().clear_step_write_log();
+        assert!(env.memory().step_written_bytes().is_empty());
+        assert_eq!(env.memory().written_bytes().get(&0x1000), Some(&0xAA));
+        assert_eq!(env.write_u8(BASE_PC, 0xBB), Ok(()));
+        assert_eq!(env.memory().step_written_bytes().get(&0x1000), Some(&0xBB));
         env.memory_mut().clear_write_log();
         assert!(env.memory().written_bytes().is_empty());
+        assert!(env.memory().step_written_bytes().is_empty());
     }
 
     #[test]
@@ -470,8 +477,15 @@ mod tests {
         assert_eq!(policy.fpcr_mask, FPCR_X64_MASK);
         assert_eq!(policy.fpsr_mask, FPSR_X64_MASK);
         assert!(policy.compare_ticks_on_step);
-        assert_eq!(policy.not_compared().len(), 4);
+        assert_eq!(policy.not_compared().len(), 6);
         assert_eq!(policy.not_compared()[0].field, "PSTATE[27:0]");
+        assert!(
+            policy
+                .not_compared()
+                .iter()
+                .any(|e| e.field == "exclusive_granule")
+        );
+        assert!(policy.not_compared().iter().any(|e| e.field == "ic_ops"));
 
         assert!(!ComparePolicy::is_trap_halt(HaltReason::StepComplete));
         assert!(!ComparePolicy::is_trap_halt(HaltReason::TicksExhausted));
@@ -805,5 +819,191 @@ mod tests {
         assert_eq!(h.cand_env().ticks_remaining(), 15);
         let _ = h.reference_mut();
         let _ = h.candidate_mut();
+    }
+
+    #[test]
+    fn harness_detects_zero_byte_store_vs_nop_per_step() {
+        // STR XZR, [X1] vs NOP over zeroed RAM at 0x2000 ([B2]).
+        const OP_STR_XZR_X1: u32 = 0xF900_003F;
+        const OP_NOP: u32 = 0xD503_201F;
+        const DATA_VA: GuestVAddr = GuestVAddr::new(0x2000);
+
+        let mut mem = OracleMemory::new();
+        mem.map_page(BASE_PC, PagePerms::RX);
+        mem.map_page(DATA_VA, PagePerms::RW);
+        mem.load_insns(BASE_PC, &[OP_STR_XZR_X1]).unwrap();
+
+        let mut ctx = CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        };
+        ctx.x[1] = DATA_VA.get();
+
+        let mut h = DifferentialHarness::new(
+            InterpA64::new(),
+            InterpA64::new(),
+            mem,
+            &ctx,
+            10,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        h.cand_env_mut()
+            .memory_mut()
+            .load_insns(BASE_PC, &[OP_NOP])
+            .unwrap();
+
+        let err = h.step_once().unwrap_err();
+        let OracleError::Divergence(report) = err else {
+            panic!("expected Divergence, got {err:?}");
+        };
+        let expected: Vec<StateMismatch> = (0_u64..8)
+            .map(|off| StateMismatch::RamByte {
+                addr: GuestVAddr::new(DATA_VA.get() + off),
+                reference: Some(0),
+                candidate: None,
+            })
+            .collect();
+        assert_eq!(report.mismatches, expected);
+    }
+
+    fn make_repeated_write_harness(
+        ref_insns: &[u32],
+        cand_insns: &[u32],
+    ) -> DifferentialHarness<InterpA64, InterpA64> {
+        const DATA_VA: GuestVAddr = GuestVAddr::new(0x2000);
+        let mut mem = OracleMemory::new();
+        mem.map_page(BASE_PC, PagePerms::RX);
+        mem.map_page(DATA_VA, PagePerms::RW);
+        mem.load_insns(BASE_PC, ref_insns).unwrap();
+
+        let mut ctx = CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        };
+        ctx.x[0] = 0x42;
+        ctx.x[1] = DATA_VA.get();
+
+        let mut h = DifferentialHarness::new(
+            InterpA64::new(),
+            InterpA64::new(),
+            mem,
+            &ctx,
+            100,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        h.cand_env_mut()
+            .memory_mut()
+            .load_insns(BASE_PC, cand_insns)
+            .unwrap();
+        h
+    }
+
+    #[test]
+    fn harness_detects_repeated_same_value_write_across_steps() {
+        // STRB W0, [X1]
+        const OP_STRB_W0_X1: u32 = 0x3900_0020;
+        const OP_NOP: u32 = 0xD503_201F;
+        const DATA_VA: GuestVAddr = GuestVAddr::new(0x2000);
+
+        // Step 1 writes 0x42 in both; step 2 writes 0x42 in reference vs NOP in candidate.
+        let mut h_step =
+            make_repeated_write_harness(&[OP_STRB_W0_X1, OP_STRB_W0_X1], &[OP_STRB_W0_X1, OP_NOP]);
+        assert_eq!(h_step.step_once(), Ok(HaltReason::StepComplete));
+        assert_eq!(
+            h_step
+                .ref_env()
+                .memory()
+                .written_bytes()
+                .get(&DATA_VA.get()),
+            Some(&0x42)
+        );
+        assert_eq!(
+            h_step
+                .cand_env()
+                .memory()
+                .written_bytes()
+                .get(&DATA_VA.get()),
+            Some(&0x42)
+        );
+        let Err(OracleError::Divergence(forward_rep)) = h_step.step_once() else {
+            panic!("expected Divergence on step 2");
+        };
+        assert_eq!(
+            forward_rep.mismatches,
+            vec![StateMismatch::RamByte {
+                addr: DATA_VA,
+                reference: Some(0x42),
+                candidate: None,
+            }]
+        );
+        // Cumulative write log still preserves step 1's history for both cores.
+        assert_eq!(
+            h_step
+                .cand_env()
+                .memory()
+                .written_bytes()
+                .get(&DATA_VA.get()),
+            Some(&0x42)
+        );
+
+        // Mirror direction for step_once: step 2 NOP in reference vs STRB in candidate.
+        let mut h_mirror =
+            make_repeated_write_harness(&[OP_STRB_W0_X1, OP_NOP], &[OP_STRB_W0_X1, OP_STRB_W0_X1]);
+        assert_eq!(h_mirror.step_once(), Ok(HaltReason::StepComplete));
+        let Err(OracleError::Divergence(mirror_rep)) = h_mirror.step_once() else {
+            panic!("expected Divergence on mirror step 2");
+        };
+        assert_eq!(
+            mirror_rep.mismatches,
+            vec![StateMismatch::RamByte {
+                addr: DATA_VA,
+                reference: None,
+                candidate: Some(0x42),
+            }]
+        );
+    }
+
+    #[test]
+    fn harness_detects_repeated_same_value_write_across_budgets() {
+        // STRB W0, [X1]
+        const OP_STRB_W0_X1: u32 = 0x3900_0020;
+        const OP_NOP: u32 = 0xD503_201F;
+        const DATA_VA: GuestVAddr = GuestVAddr::new(0x2000);
+
+        let mut h_budget = make_repeated_write_harness(
+            &[OP_STRB_W0_X1, OP_SVC_21, OP_STRB_W0_X1, OP_SVC_21],
+            &[OP_STRB_W0_X1, OP_SVC_21, OP_NOP, OP_SVC_21],
+        );
+        assert!(h_budget.run_budget(10).is_ok());
+        let Err(OracleError::Divergence(forward_rep)) = h_budget.run_budget(10) else {
+            panic!("expected Divergence on run_budget slice 2");
+        };
+        assert_eq!(
+            forward_rep.mismatches,
+            vec![StateMismatch::RamByte {
+                addr: DATA_VA,
+                reference: Some(0x42),
+                candidate: None,
+            }]
+        );
+
+        let mut h_mirror = make_repeated_write_harness(
+            &[OP_STRB_W0_X1, OP_SVC_21, OP_NOP, OP_SVC_21],
+            &[OP_STRB_W0_X1, OP_SVC_21, OP_STRB_W0_X1, OP_SVC_21],
+        );
+        assert!(h_mirror.run_budget(10).is_ok());
+        let Err(OracleError::Divergence(mirror_rep)) = h_mirror.run_budget(10) else {
+            panic!("expected Divergence on run_budget mirror slice 2");
+        };
+        assert_eq!(
+            mirror_rep.mismatches,
+            vec![StateMismatch::RamByte {
+                addr: DATA_VA,
+                reference: None,
+                candidate: Some(0x42),
+            }]
+        );
     }
 }

@@ -47,6 +47,14 @@ pub const DEFAULT_NOT_COMPARED: &[NotComparedEntry] = &[
         field: "ticks_remaining (on synchronous traps)",
         reason: "trap halts (SVC/BRK/Undefined/Unsupported/MemoryFault) exclude tick comparison",
     },
+    NotComparedEntry {
+        field: "exclusive_granule",
+        reason: "OracleEnv invalidates on any overlapping store whereas Dynarmic global monitor compares value on STXR",
+    },
+    NotComparedEntry {
+        field: "ic_ops",
+        reason: "instruction cache notifications are verified via explicit drain_ic_ops() assertions",
+    },
 ];
 
 /// Policy defining the exact comparable domain for [`DifferentialHarness`].
@@ -185,13 +193,13 @@ pub enum StateMismatch {
         /// Candidate remaining ticks.
         candidate: u64,
     },
-    /// A guest RAM byte written by reference or candidate differed in final value.
+    /// A guest RAM byte written during the current step or slice differed in presence or value.
     RamByte {
         /// Guest virtual address of the diverging byte.
         addr: GuestVAddr,
-        /// Final byte value in reference memory (`None` if unmapped).
+        /// Byte value written by the reference core in this step (`None` if not written in this step).
         reference: Option<u8>,
-        /// Final byte value in candidate memory (`None` if unmapped).
+        /// Byte value written by the candidate core in this step (`None` if not written in this step).
         candidate: Option<u8>,
     },
 }
@@ -418,6 +426,8 @@ where
     /// Executes one architectural instruction via `step()` on both cores and compares full
     /// architectural state, `HaltReason`, and guest RAM writes.
     pub fn step_once(&mut self) -> Result<HaltReason, OracleError> {
+        self.ref_env.memory_mut().clear_step_write_log();
+        self.cand_env.memory_mut().clear_step_write_log();
         let ref_halt = self.reference.step(&mut self.ref_env);
         let cand_halt = self.candidate.step(&mut self.cand_env);
         self.compared_steps = self.compared_steps.saturating_add(1);
@@ -458,6 +468,8 @@ where
         if budget == 0 {
             return Err(OracleError::ZeroStepsCompared);
         }
+        self.ref_env.memory_mut().clear_step_write_log();
+        self.cand_env.memory_mut().clear_step_write_log();
         self.ref_env.set_ticks_remaining(budget);
         self.cand_env.set_ticks_remaining(budget);
         let ref_halt = self.reference.run(&mut self.ref_env);
@@ -666,15 +678,14 @@ fn compare_ram_writes(
     mismatches: &mut Vec<StateMismatch>,
 ) {
     let mut touched = BTreeSet::new();
-    touched.extend(ref_mem.written_bytes().keys().copied());
-    touched.extend(cand_mem.written_bytes().keys().copied());
+    touched.extend(ref_mem.step_written_bytes().keys().copied());
+    touched.extend(cand_mem.step_written_bytes().keys().copied());
     for va in touched {
-        let addr = GuestVAddr::new(va);
-        let r = ref_mem.peek_byte(addr);
-        let c = cand_mem.peek_byte(addr);
+        let r = ref_mem.step_written_bytes().get(&va).copied();
+        let c = cand_mem.step_written_bytes().get(&va).copied();
         if r != c {
             mismatches.push(StateMismatch::RamByte {
-                addr,
+                addr: GuestVAddr::new(va),
                 reference: r,
                 candidate: c,
             });

@@ -1,8 +1,8 @@
 # Etapa 1.0 — Desenho Consolidado de Contratos da Fase 1 (1.0.1–1.0.6)
 
 Arquivo de passagem descartável da Etapa 1.0 (`git rm` ao encerrar a preparação da Fase 1).
-Branch isolada: `feat/phase1-contracts` em `E:\GitRepos\VibeRden-wt\phase1-integ` (base `a09b5ae`; `E:\GitRepos\VibeRden` na `dev` intacto).
-**Estado:** 100% desenho (zero código Rust/C ou `Cargo.toml` alterado ainda). Todos os 5 lotes individuais (1.0.1–1.0.5) foram revisados por revisores independentes e aprovados com **0 `[B]`** antes desta consolidação.
+Branch isolada: `feat/phase1-contracts` em `E:\GitRepos\VibeRden-wt\phase1-integ` (rebasada em `origin/dev` `c4d7de9`; `E:\GitRepos\VibeRden` na `dev` intacto).
+**Estado:** Onda 1 (`1.0.1` e `1.0.5`) implementada, mutada (`0 missed`) e aprovada por revisores independentes (`0 [B]`); desenhos de `1.0.2`, `1.0.3` e `1.0.4` atualizados para fechar todos os bloqueantes **`[B1]`–`[B9]`** e observações **`[D1]`–`[D7]`** do parecer externo (`docs/tasks/fase1-contratos-parecer.md`, commits `23f1ed0` e `c4d7de9`).
 
 ## Sumário
 
@@ -12,7 +12,8 @@ Branch isolada: `feat/phase1-contracts` em `E:\GitRepos\VibeRden-wt\phase1-integ
 4. [Lote 1.0.3 — `viberden-cpu-dynarmic` (ABI C v1 e ilha `unsafe`)](#4-lote-103--viberden-cpu-dynarmic-abi-c-v1-e-ilha-unsafe)
 5. [Lote 1.0.4 — `viberden-memory-model::guest_access` (`GuestMemoryAccess`, `GuestPod`, `GuestPtr<T>`)](#5-lote-104--viberden-memory-modelguest_access)
 6. [Lote 1.0.5 — `viberden-hw-spec::platform`](#6-lote-105--viberden-hw-specplatform)
-7. [Lote 1.0.6 — Checagem cruzada, posse exclusiva e abertura dos 5 worktrees da Rodada 1](#7-lote-106--checagem-cruzada-posse-exclusiva-e-abertura-dos-5-worktrees-da-rodada-1)
+7. [Lote 1.0.6 — Checagem cruzada, posse exclusiva e abertura das frentes](#7-lote-106--checagem-cruzada-posse-exclusiva-e-abertura-das-frentes)
+8. [Matriz de aceitação — Regressões históricas do Vibeden (`c4d7de9`)](#8-matriz-de-aceitação--regressões-históricas-do-vibeden-c4d7de9)
 
 ---
 
@@ -57,6 +58,7 @@ Branch isolada: `feat/phase1-contracts` em `E:\GitRepos\VibeRden-wt\phase1-integ
   - Métodos `const`: `new(raw: u32)`, `raw(self) -> u32`, `qc/idc/ixc/ufc/ofc/dzc/ioc(self) -> bool`, `has_any_exception(self) -> bool` (`EXCEPTION_MASK`), `has_any_cumulative_flag(self) -> bool` (`CUMULATIVE_MASK`), `union_cumulative(self, other: Self) -> Self` (OR apenas sobre `CUMULATIVE_MASK`, preservando bits reservados de `self`). Preserva todos os bits brutos em `raw()` para o `viberden-cpu-oracle` (§6.2).
 - `CpuContext` (`#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]`):
   - Campos públicos: `x: [u64; GPR_COUNT]`, `sp: u64`, `pc: GuestVAddr`, `pstate: Pstate`, `v: [u128; SIMD_COUNT]` (little-endian: lane 0 = bits `0..63`, lane 1 = bits `64..127`), `fpcr: Fpcr`, `fpsr: Fpsr`, `tpidr_el0: u64`, `tpidrro_el0: u64`.
+  - **Separação ABI sem perda vs backend executável x64 (`[D1]`):** `CpuContext::{fpcr, fpsr}` preservam todos os 32 bits brutos no round-trip de struct; o backend x64 do `dynarmic` mascara `SetFpcr` em `0x07C8_9F00` e `SetFpsr` em `QC | 0x9F` (`a64_jitstate.cpp:54-61,112-117`), documentado nos doc-comments para orientar o oráculo diferencial.
   - Acessores checados (sem indexação que possa dar panic): `gpr(index: u8) -> Option<u64>`, `set_gpr(index: u8, value: u64) -> bool`, `simd(index: u8) -> Option<u128>`, `set_simd(index: u8, value: u128) -> bool`, `simd_u64_pair(index: u8) -> Option<[u64; 2]>`, `set_simd_u64_pair(index: u8, pair: [u64; 2]) -> bool`.
   - Helpers `const fn`: `u128_to_le_u64_pair(u128) -> [u64; 2]` e `u128_from_le_u64_pair([u64; 2]) -> u128` via desestruturação de `to_le_bytes`/`from_le_bytes`.
 
@@ -84,53 +86,61 @@ Branch isolada: `feat/phase1-contracts` em `E:\GitRepos\VibeRden-wt\phase1-integ
 
 ## 3. Lote 1.0.2 — `viberden-types::cpu::{interrupt, core, env}` + `docs/architecture.md` §6.1
 
-- **Superfície:** `Contrato` (`pub` API em `viberden-types`, Camada 1 `#![forbid(unsafe_code)]`, ~320 LOC + sincronização de `docs/architecture.md` §6.1).
+- **Superfície:** `Contrato` (`pub` API em `viberden-types`, Camada 1 `#![forbid(unsafe_code)]`, ~360 LOC + sincronização de `docs/architecture.md` §6.1).
 - **Arquivos:** `crates/viberden-types/src/{lib.rs, cpu/{mod.rs, interrupt.rs, core.rs, env.rs}}`, `docs/architecture.md` (§6.1).
 
-### 3.1 `InterruptWake`, `CpuInterruptController` (dono único) e `CpuInterruptHandle` (produtores)
-- Separação de capacidades em tempo de compilação (elimina *split-brain*):
+### 3.1 `InterruptWake`, `InterruptControlError`, `CpuInterruptController` (dono único) e `CpuInterruptHandle` (produtores) (`[B2]`)
+- Separação de capacidades em tempo de compilação e distinção estrita entre **campainhas de borda** (*edge-triggered work doorbells*) e **estados de nível da sessão** (*level-latched*):
   - `pub trait InterruptWake: Send + Sync { fn wake_core(&self, mask: InterruptMask); }` (caminho frio; `InterpA64` usa `None`; `DynarmicA64` injeta hook UAF-free chamando `viberden_dynarmic_halt_execution`).
-  - `CpuInterruptController` (**não-`Clone`**, `Send + Sync`, posse exclusiva do backend `CpuCore`): `new(wake: Option<Arc<dyn InterruptWake>>) -> Self`, `handle(&self) -> CpuInterruptHandle`, `pending(&self) -> InterruptMask`, `active(&self) -> Option<ActiveInterrupts>`, `clear(&mut self, mask: InterruptMask)` (`fetch_and(!mask.bits(), SeqCst)`, exposto externamente apenas via `CpuCore::clear_interrupt`).
-  - `CpuInterruptHandle` (`Clone + Send + Sync`, **sem `clear`**): `request(&self, mask: InterruptMask)` (no-op se `mask.is_empty()`; caso contrário `fetch_or(mask.bits(), SeqCst)` **estritamente antes** de `wake_core(mask)`), `pending(&self) -> InterruptMask`, `active(&self) -> Option<ActiveInterrupts>`.
+  - `InterruptControlError::NotEdgeTriggered { invalid_bits: InterruptMask }` (`Copy`, `Eq`, `Hash`, `Display`, `Error`).
+  - **Classe 1 — Borda (`EDGE_MASK = IRQ | BREAK_LOOP`):** protocolo obrigatório ***consume-before-drain*** (nunca `fetch_and(!IRQ)` após tratar!): produtor grava trabalho na fonte persistente (`Release`/`SeqCst`) e chama `handle.request(...)`; consumidor chama `CpuCore::take_interrupt(&mut self, mask) -> Result<InterruptMask, InterruptControlError>` (delegado a `CpuInterruptController::take`), que consome atomicamente (`fetch_and(!mask.bits(), SeqCst)`) **antes** de drenar a fonte persistente. Rejeita bits de nível com `Err(NotEdgeTriggered)`. Teste obrigatório determinístico: `A → observação → B → take/drain` preserva `B` visível sem terceiro sinal.
+  - **Classe 2 — Nível (`LEVEL_MASK = PAUSE | STOP`):** `STOP` é estritamente monotônico (nenhum método em toda a API limpa `STOP`); `PAUSE` é limpo **somente** pelo `SessionCoordinator` em `resume()` via `CpuInterruptHandle::clear_pause(&self)`.
+  - `CpuInterruptController` (**não-`Clone`**, `Send + Sync`, posse exclusiva do backend `CpuCore`): `new`, `handle`, `pending`, `active`, `take(&mut self, mask) -> Result<InterruptMask, InterruptControlError>`.
+  - `CpuInterruptHandle` (`Clone + Send + Sync`): `request(&self, mask)` (no-op se vazio; `fetch_or(SeqCst)` **antes** de `wake_core`), `clear_pause(&self)` (somente `PAUSE`, dono `SessionCoordinator`), `pending`, `active`.
   - Isolamento de linha de cache: `Arc<CachePadded<AtomicU32>>` (`viberden_types::CachePadded`, §15).
 
-### 3.2 Protocolo `SeqCst` anti-lost-wakeup e `EXT` espúrio (§5.3 regra 2 + ARM64 §15)
+### 3.2 Protocolo `SeqCst` anti-lost-wakeup, `EXT` espúrio e orçamento (`[D5]`, `[D7]`)
 - **Produtor:** `(P1) pending.fetch_or(mask, SeqCst)` → `(P2) wake_core(mask)` → `viberden_dynarmic_halt_execution` (`Atomic::Or` `SeqCst` em `UserDefined1`).
-- **Consumidor (`DynarmicA64::run()`):**
-  - `(C0)` Checa `controller.active()`: se `Some(active)` retorna `HaltReason::Interrupt(active)`; em seguida checa `env.ticks_remaining() == 0`: se zero, retorna `HaltReason::TicksExhausted` sem entrar no JIT (alinhando `InterpA64` e `DynarmicA64` em `verify-base`).
-  - `(C1)` `viberden_dynarmic_clear_halt` (`ClearHalt(UserDefined1)`, `SeqCst`).
-  - `(C2)` Recheca `controller.active()`: se `Some(active)`, retorna `HaltReason::Interrupt(active)` sem entrar em `jit->Run()`.
-  - `(C3)` Chama `viberden_dynarmic_run`.
-  - `(C4)` Se sair apenas por `ExternalInterrupt` com `controller.active() == None` (wake atrasado/espúrio após `clear_interrupt`), **reitera a partir de `(C0)`**.
-- **Consumidor (`DynarmicA64::step()`):** executa `(C0) pending → (C1) ClearHalt(UserDefined1) → (C2) recheck pending → (C3) viberden_dynarmic_step`, com retry `(C4)` se sair apenas por `ExternalInterrupt` sem aposentar instrução e `pending == NONE`; se a instrução aposentou concorrentemente com `UserDefined1`, retorna `StepComplete` preservando `pending`.
-- **Prova (`S` = ordem total `SeqCst`):** `P1 <S P2` e `C1 <S C2`. Se `P1 <S C2`, `(C2)` observa `pending` e sai; se `C2 <S P1`, então `C1 <S P2` e `UserDefined1` permanece armado forçando `(C3)` a sair imediatamente. Zero *lost wakeup* em `x86_64` e `aarch64`.
+- **Consumidor (`DynarmicA64::run()`):** `(C0) pending` (e `ticks_remaining() == 0 → TicksExhausted`) `→ (C1) ClearHalt(UserDefined1) → (C2) recheck pending → (C3) viberden_dynarmic_run → (C4) retry` se sair apenas por `ExternalInterrupt` com `pending == NONE`.
+- **Latência de `PAUSE`/`STOP` e fronteira diferencial (`[D5]`):** com `BlockLinking` + contagem de ciclos (`a64_emit_x64.cpp:147-151,664-686`), a latência máxima de `PAUSE`/`STOP` é limitada por `<= max(remaining_ticks_in_budget, current_block_instructions)` (e exatamente 1 instrução em `step()` / `verify-base` sem `BlockLinking`). A comparação diferencial `InterpA64` vs `dynarmic-base` acontece em `step()`, fronteira de bloco ou parada explícita (`Svc`/`Break`), nunca no meio de um bloco quando `budget < block_len`. Teste obrigatório (A/B/D): injetar `PAUSE`/`STOP` em loop ligado e repetir com `budget < block_len`.
+- **Consumidor (`DynarmicA64::step()`) e LSE (`[D7]`):** executa `(C0) → (C1) → (C2) → (C3) → (C4)` com precedência de `StepComplete` sobre `UserDefined1`. Ao habilitar LSE (`CAS`/`LDADD`, `load_store_exclusive.cpp:34-45,104-113`), o retry interno quando `write_exclusive_* == Ok(false)` **não** conta como `StepComplete`: um `step()` conclui exatamente 1 instrução arquitetural com 1 atualização, distinto de `B .` que conclui em 1 `step()` com `PC` inalterado. Teste obrigatório (A/B): forçar `write_exclusive` falso→verdadeiro em `CAS`/`LDADD` vs `B .`.
 
-### 3.3 `CpuCore` e `CpuEnv` (estritamente não-reentrante)
+### 3.3 `CpuStateError`, `CpuCore` e `CpuEnv` (estritamente não-reentrante — `[B1]`, `[B2]`, `[B3]`, `[B7]`, `[D4]`)
 ```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CpuStateError {
+    InvalidAbiPayload { reserved_bits: u32 },
+    BackendFailure { code: i32 },
+    InvalidState,
+}
+
 pub trait CpuCore {
     fn run(&mut self, env: &mut impl CpuEnv) -> HaltReason;
     fn step(&mut self, env: &mut impl CpuEnv) -> HaltReason;
-    fn context(&self) -> CpuContext;
-    fn set_context(&mut self, ctx: &CpuContext);
-    fn set_tpidrro_el0(&mut self, val: u64);
+    fn context(&self) -> Result<CpuContext, CpuStateError>;
+    fn set_context(&mut self, ctx: &CpuContext) -> Result<(), CpuStateError>;
+    fn set_tpidrro_el0(&mut self, val: u64) -> Result<(), CpuStateError>;
     fn interrupt_handle(&self) -> CpuInterruptHandle;
-    fn clear_interrupt(&mut self, mask: InterruptMask);
+    fn take_interrupt(&mut self, mask: InterruptMask) -> Result<InterruptMask, InterruptControlError>;
     fn invalidate_cache_range(&mut self, addr: GuestVAddr, len: ByteLen); // satura no limite u64
     fn clear_cache(&mut self);
     fn clear_exclusive_state(&mut self);
 }
 ```
+- **`[B1]`:** `context`, `set_context` e `set_tpidrro_el0` retornam `Result<..., CpuStateError>` diretamente — **nunca** devolvem `CpuContext::default()` em falha de ABI ou `_reserved != 0`, preservando o último estado válido intacto.
 - `CpuCore` não é *dyn-compatible* por construção (`&mut impl CpuEnv` impede `dyn CpuCore` no caminho quente).
-- `DataCacheOp` (9 variantes alinhadas a `dynarmic/config.h:57-76`: `CleanAndInvalidateBySetWay`, `CleanAndInvalidateByVaToPoC`, `CleanBySetWay`, `CleanByVaToPoC`, `CleanByVaToPoU`, `CleanByVaToPoP`, `InvalidateBySetWay`, `InvalidateByVaToPoC`, `ZeroByVa`) e `InstructionCacheOp` (3 variantes: `InvalidateByVaToPoU`, `InvalidateAllToPoU`, `InvalidateAllToPoUInnerShareable`), ambos com `Display`.
+- `DataCacheOp` (9 variantes alinhadas a `dynarmic/config.h:57-76`) e `InstructionCacheOp` (3 variantes), ambos com `Display`.
 - `CpuEnv` (sem `CallSVC` nem `ExceptionRaised` — tudo retorna via `HaltReason`):
-  - `read_code(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault>`
+  - `read_code(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault>` *(busca especulativa durante tradução JIT **não** antecipa `MemoryFault(Execute)` — `[B7]`)*
   - `read_u8/u16/u32/u64/u128(&mut self, addr: GuestVAddr) -> Result<..., CpuMemoryFault>` (little-endian: `u128` = `[low64, high64]` em `[addr, addr + 8]`)
+  - `read_exclusive_u8/u16/u32/u64/u128(&mut self, addr: GuestVAddr) -> Result<..., CpuMemoryFault>` *(`[B3]` + adendo anti-deadlock: reserva por faixa física de 64 B no `PhysicalExclusiveMonitor`; esperas `land-first` da GPU resolvidas fora da trava do monitor com revalidação na reentrada, `docs/architecture.md:442`)*
   - `write_u8/u16/u32/u64/u128(&mut self, addr: GuestVAddr, value: ...) -> Result<(), CpuMemoryFault>`
-  - `write_exclusive_u8/u16/u32/u64/u128(&mut self, addr: GuestVAddr, value: ..., expected: ...) -> Result<bool, CpuMemoryFault>` (`Ok(true)`=gravou, `Ok(false)`=reserva perdida, `Err`=falta)
+  - `write_exclusive_u8/u16/u32/u64/u128(&mut self, addr: GuestVAddr, value: ..., expected: ...) -> Result<bool, CpuMemoryFault>` (`Ok(true)`=gravou e invalidou sobreposições físicas, `Ok(false)`=reserva perdida com **0 mutação em RAM/época/log**, `Err`=falta; esperas GPU fora da trava do monitor)
+  - `clear_exclusive(&mut self)` *(`[B3 addendum]`: desarma reserva e write-watch do núcleo em `CLREX`/halt/troca de contexto)*
   - `instruction_barrier(&mut self) {}`
   - `data_cache_op(&mut self, op: DataCacheOp, addr: GuestVAddr) -> Result<(), CpuMemoryFault>` (sem default silencioso; `DC ZVA` alinha `addr & !63` para baixo ao bloco de 64 B `DCZID_EL0`)
   - `instruction_cache_op(&mut self, op: InstructionCacheOp, addr: GuestVAddr)`
-  - `add_ticks(&mut self, ticks: u64)`, `ticks_remaining(&self) -> u64`, `cntpct_el0(&self) -> u64`, `cntfrq_el0(&self) -> u32` *(constante de plataforma/sessão alinhada 1:1 a `PlatformFacts::cntfrq_hz: u32` e `ViberdenCpuConfig::cntfrq_el0: u32`)*
+  - `add_ticks(&mut self, ticks: u64)`, `ticks_remaining(&self) -> u64`, `cntpct_el0(&self) -> u64`, `cntfrq_el0(&self) -> u32` *(constante de plataforma/sessão alinhada 1:1 a `PlatformFacts::cntfrq_hz: u32` e `ViberdenCpuConfig::cntfrq_el0: u32`, `[D4]`)*
   - `is_read_only_memory(&self, _addr: GuestVAddr) -> bool { false }` (caminho frio de tradução JIT; `false` obrigatório em `exact`/`verify`).
 
 ### 3.4 Diff proposto para `docs/architecture.md` §6.1 *(aplicado somente na implementação do Lote 1.0.2)*
@@ -142,22 +152,28 @@ pub trait CpuCore {
 +`CpuCore` não é *dyn-compatible* por construção, impedindo `dyn` no caminho quente):
  - `run(&mut self, env: &mut impl CpuEnv) -> HaltReason`
  - `step(&mut self, env: &mut impl CpuEnv) -> HaltReason`
- - `context(&self) -> CpuContext` / `set_context(&mut self, ctx: &CpuContext)`
- - `set_tpidrro_el0(&mut self, val: u64)`
+-- `context(&self) -> CpuContext` / `set_context(&mut self, ctx: &CpuContext)`
+-- `set_tpidrro_el0(&mut self, val: u64)`
 -- `signal_interrupt(&self)` (atômico, chamável de outra thread)
 -- `invalidate_cache_range(&mut self, addr: GuestVAddr, size: u64)` / `clear_cache(&mut self)`
-+- `interrupt_handle(&self) -> CpuInterruptHandle` (somente produtor: `Clone + Send + Sync`,
-+  `Arc<CachePadded<AtomicU32>>` + `Option<Arc<dyn InterruptWake>>` no caminho frio, sem `clear`;
-+  ordenação `SeqCst` sem *lost wakeup* em ARM64 conforme §5.3 regra 2 e §15) e
-+  `clear_interrupt(&mut self, mask: InterruptMask)` (limpeza exclusiva pelo dono via `CpuInterruptController`)
++- `context(&self) -> Result<CpuContext, CpuStateError>` / `set_context(&mut self, ctx: &CpuContext) -> Result<(), CpuStateError>`
++- `set_tpidrro_el0(&mut self, val: u64) -> Result<(), CpuStateError>`
++- `interrupt_handle(&self) -> CpuInterruptHandle` (produtores: `Clone + Send + Sync`,
++  `Arc<CachePadded<AtomicU32>>` + `Option<Arc<dyn InterruptWake>>` no caminho frio; `STOP`
++  monotônico; `clear_pause` exclusivo do `SessionCoordinator` em `resume()`; `SeqCst` sem
++  *lost wakeup* em ARM64 conforme §5.3 regra 2 e §15) e
++  `take_interrupt(&mut self, mask: InterruptMask) -> Result<InterruptMask, InterruptControlError>`
++  (consume-before-drain apenas para campainhas de borda `IRQ | BREAK_LOOP`)
 +- `invalidate_cache_range(&mut self, addr: GuestVAddr, len: ByteLen)` / `clear_cache(&mut self)`
 +- `clear_exclusive_state(&mut self)` (limpa reserva LL/SC no context switch, exceção e retomada §9.2)
 +
 +O ambiente `CpuEnv` (passado como `&mut impl CpuEnv`) é **estritamente não-reentrante**: `SVC` e
 +exceções (`BRK`, `Undefined`, `Unsupported`, `MemoryFault`, `InternalFault`) retornam via
-+`HaltReason` e nunca reentram no kernel de dentro de um callback JIT. Expõe apenas: `read_code`,
-+`read_u8..u128`, `write_u8..u128`, `write_exclusive_u8..u128` (`Result<..., CpuMemoryFault>`),
-+`instruction_barrier`, `data_cache_op(DataCacheOp, GuestVAddr) -> Result<(), CpuMemoryFault>`,
++`HaltReason` e nunca reentram no kernel de dentro de um callback JIT. Expõe apenas: `read_code`
++(busca especulativa de tradução não antecipa `MemoryFault(Execute)`), `read_u8..u128`,
++`read_exclusive_u8..u128`, `write_u8..u128`, `write_exclusive_u8..u128` (com esperas `land-first`
++fora da trava do monitor físico), `clear_exclusive`, `instruction_barrier`,
++`data_cache_op(DataCacheOp, GuestVAddr) -> Result<(), CpuMemoryFault>`,
 +`instruction_cache_op(InstructionCacheOp, GuestVAddr)`, `add_ticks`, `ticks_remaining`,
 +`cntpct_el0`, `cntfrq_el0` (`u32`, §14.1 item 5) e `is_read_only_memory` (padrão conservador `false`).
 ```
@@ -171,29 +187,31 @@ pub trait CpuCore {
 - **No máximo 1 biblioteca por processo (`PolicyBoundary::Process`):** `ImageRegistry` / `ProcessImageGuard` permite reutilizar a mesma variante entre `Session`s sequenciais e falha fechado (`AnotherImageAlreadyLoaded`) se outra variante for pedida.
 
 ### 4.1 Structs `#[repr(C)]` verificados (`const` assert + `static_assert`, align 8, zero padding implícito)
-1. **`ViberdenDynarmicAbiInfo` (128 B):** `abi_version (0)`, `struct_size=128 (4)`, `image_kind (8)`, `backend_arch (12)`, `config_struct_size=80 (16)`, `callbacks_struct_size=192 (20)`, `context_struct_size=808 (24)`, `halt_info_struct_size=48 (28)`, `memory_fault_out_struct_size=32 (32)`, `flags=0 (36)`, `supported_jit_off_mask: u64 (40)`, `supported_host_feature_mask: u64 (48)`, `build_id: [u8; 64] (56)`, `_reserved: [u8; 8] (120)`.
+1. **`ViberdenDynarmicAbiInfo` (128 B):** `abi_version (0)`, `struct_size=128 (4)`, `image_kind (8)`, `backend_arch (12)`, `config_struct_size=80 (16)`, **`callbacks_struct_size=240 (20)`**, `context_struct_size=808 (24)`, `halt_info_struct_size=48 (28)`, `memory_fault_out_struct_size=32 (32)`, `flags=0 (36)`, `supported_jit_off_mask: u64 (40)`, `supported_host_feature_mask: u64 (48)`, `build_id: [u8; 64] (56)`, `_reserved: [u8; 8] (120)`.
 2. **`ViberdenCpuContext` (808 B):** `x: [u64; 31] (0)`, `sp (248)`, `pc (256)`, `v: [[u64; 2]; 32] (264, little-endian [lo, hi])`, `tpidr_el0 (776)`, `tpidrro_el0 (784)`, `pstate (792)`, `fpcr (796)`, `fpsr (800)`, `_reserved: u32=0 (804)`.
-   - `DynarmicA64::try_context(&self) -> Result<CpuContext, DynarmicAbiError>` é a API falível; `CpuCore::context(&self)` delega sem `panic!`/`unwrap()` usando atômicos interiores (`context_read_failures: AtomicU64`, `pending_internal_fault: AtomicU8` com `0 = None, 1..=3 = InternalFaultKind`, sem `&mut self` nem `UnsafeCell`): em erro, incrementa o contador, loga, arma `BackendError` e retorna `CpuContext::default()`.
+   - **`[B1]` + `[D1]`:** `CpuCore::{context, set_context, set_tpidrro_el0}` propagam `Result<..., CpuStateError>` diretamente em qualquer erro de ABI ou `_reserved != 0` — **nunca** fazem fallback para `CpuContext::default()`, preservando o último estado válido intacto. Round-trip de struct é sem perda; o mascaramento executável x64 (`SetFpcr` `0x07C89F00`, `SetFpsr` `QC | 0x9F`, `a64_jitstate.cpp:54-61,112-117`) é declarado para o oráculo e testado na biblioteca real pela Frente B.
 3. **`ViberdenMemoryFaultOut` (32 B):** `addr: u64 (0)`, `size: u64 (8)`, `access: u32 (16, 1..=3)`, `kind: u32 (20, 1..=4)`, `_reserved: u64=0 (24)`.
 4. **`ViberdenHaltInfo` (48 B):** `kind: u32 (0, 1..=9)`, `opcode: u32 (4)`, `fault_pc: u64 (8)`, `fault_addr: u64 (16)`, `fault_size: u64 (24)`, `memory_access: u32 (32)`, `memory_fault_kind: u32 (36)`, `internal_fault_kind: u32 (40)`, `imm16: u16 (44)`, `_reserved: u16=0 (46)`.
-   - Mapeia 1:1 todas as 9 variantes de `HaltReason` (`1=StepComplete`, `2=TicksExhausted`, `3=ExternalInterrupt` sem máscara paralela, `4=Svc`, `5=Breakpoint`, `6=UndefinedInstruction`, `7=UnsupportedInstruction`, `8=MemoryFault`, `9=InternalFault`).
-   - **Ponte C++ é dona única** de `CallSVC` (`UserDefined2`), `ExceptionRaised` (`UserDefined3`), rebobinamento `jit->SetPC(pc)` em `Breakpoint`/`Undefined`/`Unsupported`, extração `BRK #imm16 = (opcode >> 5) & 0xFFFF` via `memory_read_code(pc)`, reconsulta de `memory_read_code(pc)` em `NoExecuteFault` (preservando `Unmapped` vs `PermissionDenied` mesmo em bloco cacheado), consumo interno de `CacheInvalidation` e prioridade síncrono > assíncrono.
-5. **`ViberdenCpuConfig` (80 B):** `abi_version=1 (0)`, `struct_size=80 (4)`, `cntfrq_el0: u32 (8, !=0)`, `address_space_bits: u32 (12, 12..=48)`, `fastmem_address_space_bits: u32 (16)`, `code_cache_size: u32 (20)`, `processor_id: u32 (24, < processor_count)`, `processor_count: u32 (28, 1..=256)`, `exclusive_monitor: *mut ViberdenExclusiveMonitorHandle (32, !=NULL)`, `fastmem_arena_ptr: *mut c_void (40)`, `fastmem_arena_size: u64 (48)`, `cpu_jit_off_mask: u64 (56)`, `host_feature_mask: u64 (64)`, `enable_cycle_counting: u8 (72)`, `check_halt_on_memory_access: u8 (73)`, `detect_misaligned_vaddr: u8 (74)`, `fastmem_fault_site_mode: u8 (75)`, `config_flags: u32 (76, bits 0..=8)`.
-   - **Fastmem fechado:** se `fastmem_arena_ptr == NULL`, exige `fastmem_address_space_bits == 0` e `fastmem_arena_size == 0`; se `fastmem_arena_ptr != NULL`, exige `12 <= fastmem_address_space_bits <= address_space_bits` e `fastmem_arena_size == (1u64 << fastmem_address_space_bits)` (potência de 2 exata); a ponte configura sempre `silently_mirror_fastmem = false`.
-   - **`cpu_jit_off_mask` (bits `0..=18` alinhados a `jit_opt_off.h:23-54`) e `host_feature_mask` (bits `0..=10`):** validados contra `abi_info.supported_*_mask`; `viberden_dynarmic_opt_bit_by_name(name) -> i32` resolve nome → bit ou `-1`.
-6. **`ViberdenDynarmicCallbacks` (192 B):** `abi_version=1 (0)`, `struct_size=192 (4)` + **23 ponteiros obrigatórios não-nulos** (offsets `8..192`, sem `user_data` fixo e sem `call_svc`/`exception_raised`; são 23 frente aos 24 métodos de `CpuEnv` porque `cntfrq_el0` é entregue uma vez em `ViberdenCpuConfig::cntfrq_el0` e invariante em relação a `CpuEnv::cntfrq_el0()`), todos retornando `uint32_t` (`ViberdenCallbackStatus`: `0=Ok`, `1=Fault`, `2=Panic`): `memory_read_{8,16,32,64,128,code}`, `memory_write_{8,16,32,64,128}`, `memory_write_exclusive_{8,16,32,64,128}`, `is_read_only_memory`, `data_cache_op` (`1..=9`), `instruction_cache_op` (`1..=3`), `isb_raised`, `add_ticks`, `get_ticks_remaining`, `get_cntpct`.
-   - `void* call_user_data` é passado por chamada em `viberden_dynarmic_run` / `viberden_dynarmic_step`.
-   - Trampolim `extern "C"` sem unwind usa `catch_unwind` → `VIBERDEN_CB_PANIC` → `HaltReason::InternalFault(FfiCallbackPanic)`.
+   - Mapeia 1:1 todas as 9 variantes de `HaltReason` com **prioridade estrita `InternalFault(FfiCallbackPanic) > InternalFault(*) > MemoryFault > síncrono > Interrupt`** (`[B5]`).
+   - **Ponte C++ é dona única** de `CallSVC` (`UserDefined2`), `ExceptionRaised` (`UserDefined3`), rebobinamento `jit->SetPC(pc)` em `Breakpoint`/`Undefined`/`Unsupported`, extração `BRK #imm16 = (opcode >> 5) & 0xFFFF`, consumo interno de `CacheInvalidation`, e **`[B7]` tradução vs execução em `MemoryReadCode`**: em `VIBERDEN_CB_FAULT` (guest `Unmapped`/`PermissionDenied`), a ponte retorna `std::nullopt` **sem** armar `MemoryAbort` para que `a64_translate.cpp:33` emita `Exception::NoExecuteFault` naquele `pc` exato; somente quando a execução atinge `ExceptionRaised(pc, NoExecuteFault)` a ponte reconsulta `memory_read_code(pc)` e entrega `MemoryFault(Execute, Unmapped|PermissionDenied)` (em `VIBERDEN_CB_PANIC`, arma `UserDefined4` fatal imediatamente e retorna `std::nullopt`).
+5. **`ViberdenCpuConfig` (80 B):** `abi_version=1 (0)`, `struct_size=80 (4)`, `cntfrq_el0: u32 (8, !=0)`, `address_space_bits: u32 (12, 12..=48)`, `fastmem_address_space_bits: u32 (16)`, `code_cache_size: u32 (20)`, `processor_id: u32 (24, < processor_count)`, `processor_count: u32 (28, 1..=256)`, `exclusive_monitor: *mut ViberdenExclusiveMonitorHandle (32, !=NULL)`, `fastmem_arena_ptr: *mut c_void (40)`, `fastmem_arena_size: u64 (48)`, `cpu_jit_off_mask: u64 (56)`, `host_feature_mask: u64 (64)`, `enable_cycle_counting: u8 (72)`, `check_halt_on_memory_access: u8 (73)`, `detect_misaligned_vaddr: u8 (74)`, `fastmem_fault_site_mode: u8 (75)`, `config_flags: u32 (76)`.
+   - **Validações fail-closed (`[B6]`, `[B8]`, `[D2]`):** `viberden_dynarmic_create` exige `config->processor_count == monitor->GetProcessorCount()` e `processor_id < monitor->GetProcessorCount()` (`[D2]`), rejeita `(HOOK_DATA_CACHE_OPS && !check_halt_on_memory_access)` (`[B8]`), rejeita qualquer flag obrigatória sem suporte (`ENABLE_REGALLOC_BRANCH_GUARD`, `[B6]`), e valida `fastmem_arena_ptr/size/bits` (potência de 2 exata, `silently_mirror_fastmem = false`), `cpu_jit_off_mask` e `host_feature_mask` (`block_of_code.cpp:79-96`) contra `abi_info.supported_*_mask`.
+6. **`ViberdenDynarmicCallbacks` (240 B):** `abi_version=1 (0)`, `struct_size=240 (4)` + **29 ponteiros obrigatórios não-nulos** (offsets `8..232`, `8 + 29 * 8 = 240 B`), todos retornando `uint32_t` (`ViberdenCallbackStatus`: `0=Ok`, `1=Fault`, `2=Panic`): `memory_read_{8,16,32,64,128,code}`, **`memory_read_exclusive_{8,16,32,64,128}`**, `memory_write_{8,16,32,64,128}`, `memory_write_exclusive_{8,16,32,64,128}`, **`memory_clear_exclusive`**, `is_read_only_memory`, `data_cache_op` (`1..=9`), `instruction_cache_op` (`1..=3`), `isb_raised`, `add_ticks`, `get_ticks_remaining`, `get_cntpct`.
+   - **`[B5]`:** trampolim `extern "C"` com `catch_unwind` **zera todos os out-params** em `VIBERDEN_CB_FAULT` e `VIBERDEN_CB_PANIC`; em pânico de callback de memória/DC, a ponte C++ arma **`UserDefined4 | MemoryAbort`** para que `EmitCheckMemoryAbort` aborte o bloco JIT antes de qualquer `STR` subsequente (com prioridade `FfiCallbackPanic > MemoryFault`).
+   - **`[B3]` + `[B3 addendum]`:** `dynarmic-base` **nunca** segura `Dynarmic::ExclusiveMonitor::Lock()` através de callbacks bloqueantes (`emit_x64_memory.cpp.inc:252-255,311-314`, `exclusive_monitor.h:36-44,54-64`, `docs/architecture.md:442`); cargas/escritas exclusivas e `CLREX` delegam diretamente ao `PhysicalExclusiveMonitor` via `memory_read_exclusive_*`, `memory_write_exclusive_*` e `memory_clear_exclusive`, mantendo `A64JitState::exclusive_state = 0` em `CLREX`/halt/exceção.
 
-### 4.2 Tabela de 18 símbolos C, `ExclusiveMonitor` compartilhado e `DynarmicWakeState`
+### 4.2 Patch-set obrigatório de corretude de `dynarmic-base` (`Vibeden@3c88b753` — `[B3 addendum]`, `[B6]`, `[B8]`, `[D5]`, `[D7]`)
+Ao compilar `dynarmic-base` na Rodada 1 (Frente B), aplicam-se sobre `Vibeden@3c88b753`:
+1. **`[B3 addendum]`:** ajustar `emit_x64_memory.cpp.inc:252-255,311-314` (e `CLREX`) para delegar cargas/escritas exclusivas diretamente a `memory_read_exclusive_*` / `memory_write_exclusive_*` / `memory_clear_exclusive` **sem** reter `Dynarmic::ExclusiveMonitor::Lock()` através de callbacks bloqueantes (`docs/architecture.md:442`).
+2. **`[B6]`:** cherry-pick `4bcd3ca3` (alocar `ScratchGpr` antes de branches em `EmitFPFixedU64ToSingle` + auditar `EmitVAddrLookup` na integração de tabela de páginas), cherry-pick `97e7c73d` (guarda de `RegAlloc` em debug e `verify-base`, falhando fechado se configurada sem suporte), e máscara `host_feature_mask` em `block_of_code.cpp:79-96` (permitindo forçar caminho sem AVX512F). O conjunto `289b7bc0` / `fast` fica explicitamente para a Fase 2.
+3. **`[B8]`:** em `A64EmitX64::EmitA64DataCacheOperationRaised` (`a64_emit_x64.cpp:525-529`), emitir `EmitCheckMemoryAbort(ctx, inst)` (rebobinando `PC` via `inst->GetArg(0)` `LocationDescriptor` e executando `ForceReturnFromRunCode()`), além de checagem de `halt_reason` em `EmitA64InstructionCacheOperationRaised`.
+4. **`[D5]` / `[D7]`:** fronteira de orçamento/latência sob `BlockLinking + enable_cycle_counting` (`a64_emit_x64.cpp:147-151,664-686`) e distinção de retry interno LSE `CAS`/`LDADD` vs `B .` sob `Step()` (`block_of_code.cpp:286-291`, `load_store_exclusive.cpp:34-45,104-113`).
+5. **Testes obrigatórios na Frente B (JIT real):** `[B5]` `LDR` panic + `STR [sentinela]`; `[B6]` guarda detecta emissor antigo e corrigido empata com `InterpA64` sem AVX512F sob pressão de GPRs (bit 63 = 0 e 1, Windows e Linux); `[B7]` `ADD` em `0x1FFC` + `0x2000` NX/`Unmapped` em cache frio e quente vs 2 passos de `InterpA64` + concessão de `X`/invalidação; `[B8]` `DC ZVA` em RO + `STR [sentinela]` (fault e panic) e sucesso 64 B vs `InterpA64`; `[D5]` loop ligado + `budget < block_len`; `[D7]` LSE retry vs `B .`.
+
+### 4.3 Tabela de 18 símbolos C e `DynarmicWakeState`
 - **18 símbolos:** `abi_info`, `opt_bit_by_name`, `monitor_create`, `monitor_destroy`, `monitor_clear`, `monitor_clear_processor`, `create`, `destroy`, `run`, `step`, `halt_execution` (`UserDefined1` apenas), `clear_halt` (`UserDefined1` apenas), `get_context`, `set_context`, `set_tpidrro_el0`, `invalidate_cache_range`, `clear_cache`, `clear_exclusive_state`.
-- **`monitor_create(processor_count, out_monitor)`:** falha fechado com `VIBERDEN_STATUS_INVALID_ARGUMENT` se `processor_count == 0` ou exceder a capacidade da imagem carregada (ex.: `MAX_NUM_CPU_CORES = 6` no `dynarmic` do `Vibeden`). **Divisão LL/SC:** `ViberdenExclusiveMonitorHandle` (`Dynarmic::ExclusiveMonitor` em C++) rastreia as reservas `LDXR` por núcleo do `DynarmicA64`, enquanto o CAS atômico na RAM física + coerência `PageLedger`/`CpuWriteLogBank` ocorre em `viberden-host-mem` via `CpuEnv::write_exclusive_*` (compartilhado com `InterpA64`, que mantém sua própria tabela de reservas em Rust puro).
-- **`DynarmicWakeState` (`impl InterruptWake` com `fn wake_core(&self, _mask: InterruptMask)`):**
-  - `handle: AtomicPtr`, `state: AtomicU64` (`bit 63 = CLOSING_BIT`, `bits 0..62 = in_flight`), `drop_wait: (Mutex<bool>, Condvar)` (só no caminho frio de `Drop`).
-  - `wake_core`: CAS `AcqRel` rejeita se `CLOSING_BIT != 0` ou incrementa `in_flight`, lê `handle.load(Acquire)` (garantidamente não-nulo), chama `halt_fn(ptr)` e decrementa `in_flight`; se `(prev & CLOSING_BIT) != 0 && (prev & IN_FLIGHT_MASK) == 1`, adquire `drop_wait.0` (`Mutex<bool>`), marca `true` e chama `Condvar::notify_one()` (evitando *lost wakeup* clássico contra `Drop`, coberto em `loom`).
-  - `Drop`: `prev = state.fetch_or(CLOSING_BIT, SeqCst)` → se `(prev & IN_FLIGHT_MASK) != 0`, trava `drop_wait.0` e faz `while !*done { done = cvar.wait(done) }` + `state.load(Acquire)` confirmando `in_flight == 0` → **somente após `in_flight == 0`** zera `handle.store(null_mut(), Release)` e chama `viberden_dynarmic_destroy`.
-  - `DynarmicA64` guarda `CpuInterruptController` (dono único). Na entrada de `run()` e `step()`, se `pending_internal_fault` estiver armado (ex.: falha prévia em `CpuCore::context`), devolve imediatamente `HaltReason::InternalFault(...)` sem entrar no JIT; em seguida executa `(C0) pending` (e, **apenas em `run()`**, `ticks_remaining() == 0 → TicksExhausted`) `→ (C1) clear_halt → (C2) recheck pending → (C3) run/step → (C4) retry em ExternalInterrupt espúrio` (alinhado ao Lote 1.0.2; em `step()`, `StepComplete` tem precedência sobre `UserDefined1`).
-- **Ordem estrita de destruição na `Session`:** `DynarmicA64` (todos os núcleos em `StoppingProducers`) → `viberden_dynarmic_monitor_destroy` (enforced via `Arc<ExclusiveMonitorInner>`) → `GuestMemory` (`DrainingBackend`/`Stopped`). `viberden-host-mem` não instala VEH/`sigaction` (§6.3 item 4).
+- **`DynarmicWakeState` (`impl InterruptWake`):** `handle: AtomicPtr`, `state: AtomicU64` (`bit 63 = CLOSING_BIT`, `bits 0..62 = in_flight`), `drop_wait: (Mutex<bool>, Condvar)` só no caminho frio de `Drop`; zera `handle` somente após `in_flight == 0` (coberto em `loom`).
+- **Ordem estrita de destruição na `Session`:** `DynarmicA64` (todos os núcleos em `StoppingProducers`) → `viberden_dynarmic_monitor_destroy` (`Arc<ExclusiveMonitorInner>`) → `GuestMemory` (`DrainingBackend`/`Stopped`). `viberden-host-mem` não instala VEH/`sigaction` (§6.3 item 4).
 
 ---
 
@@ -208,23 +226,24 @@ pub trait CpuCore {
 - Mapeamento determinístico `to_cpu_memory_fault(self, access, fallback_addr, access_size) -> CpuMemoryFault` (`Unmapped`/`AddressOverflow` → `Unmapped`; `PermissionDenied` → `PermissionDenied`; `Alignment` → `Alignment`; `CoherenceFault`/`BufferLengthMismatch` → `HostArenaFault`).
 - Escopo: `GuestMemoryAccess` cobre acessos de **dados** (`Read`/`Write`); busca de instruções (`Execute` / `NoExecuteFault`) passa por `CpuEnv::read_code` (Lote 1.0.2).
 
-### 5.2 `KernelZeroKind` e `GuestMemoryAccess` (§7.2)
-- `KernelZeroKind` (`Copy`, `Eq`, `Hash`): `OnMap` → `EmulatorWriteKind::KernelZeroOnMap`, `FreeOrUnmap` → `EmulatorWriteKind::KernelFreeOrUnmap` (torna variantes inválidas irrepresentáveis).
+### 5.2 `KernelZeroKind`, `GuestMemoryAccess`, `SessionCoherenceGate` e `PhysicalExclusiveMonitor` (§7.2, `[B3]`, `[B4]`, `[B9]`)
+- **`KernelZeroKind` (`Copy`, `Eq`, `Hash`, `[B9]`):** `FreshAllocationZero | HeapGrowthZero | ProcessImageBssZero` (todos mapeados para `EmulatorWriteKind::KernelZeroOnMap`). **`svcMapMemory` e `svcUnmapMemory` NUNCA chamam `kernel_zero_range`:** são operações puras de mapeamento/permissão (`MappingEpoch` apenas, 0 bytes zerados, 0 `ContentEpoch`, 0 write-log), pois o destino compartilha o mesmo grupo físico da origem (`Vibeden@8f45ec86:k_page_table_base.cpp:1074-1105,1177-1199`). Frente D (`viberden-hos`) é a única autoridade que decide obrigações reais de zeramento.
 - `pub trait GuestMemoryAccess` (consumida via `&mut impl GuestMemoryAccess`, zero `dyn` no caminho quente):
   - `read_bytes(&mut self, addr: GuestVAddr, dst: &mut [u8]) -> Result<(), GuestAccessError>` (exige `Read`)
-  - `write_bytes(&mut self, addr: GuestVAddr, writer: WriterId, src: &[u8]) -> Result<(), GuestAccessError>` (exige `Write`, registra no `PageLedger` + `CpuWriteLogBank` com `writer`)
+  - `write_bytes(&mut self, addr: GuestVAddr, writer: WriterId, src: &[u8]) -> Result<(), GuestAccessError>` (exige `Write`, caminho atômico em 2 fases)
   - `zero_range(&mut self, addr: GuestVAddr, len: ByteLen, writer: WriterId) -> Result<(), GuestAccessError>` (buffer gravável do guest/HLE, exige `Write`)
-  - `kernel_zero_range(&mut self, addr: GuestVAddr, len: ByteLen, writer: WriterId, kind: KernelZeroKind) -> Result<(), GuestAccessError>` (privilegiado do kernel em `svcMapMemory`/`svcUnmapMemory`/`svcSetHeapSize`: **não** exige permissão `Write` do guest — cobre `ReadOnly`/`ReadExecute`/`None` — passando pelo mesmo ponto único de coerência/`PageLedger`/`CpuWriteLogBank`).
+  - `kernel_zero_range(&mut self, addr: GuestVAddr, len: ByteLen, writer: WriterId, kind: KernelZeroKind) -> Result<(), GuestAccessError>` (privilegiado do kernel em alocações reais novas/crescimento de heap/BSS — **não** exige permissão `Write` do guest, publicado via protocolo `[B4]`).
+- **`SessionCoherenceGate` e escrita atômica tudo-ou-nada em 2 fases (`[B4]`):** porta dedicada (nunca mutex de cache GPU do `Back`, sempre solta durante esperas) serializando transições do `PageLedger` com o `Back` (`docs/architecture.md:383-385,415,728-730`). **Fase 1** pré-valida overflow, `MappingEpoch` estável, permissões, `land-first` com revalidação integral, folga de `ContentEpochClock`, registro de `writer` e **pré-reserva todas as `K` vagas** no `CpuWriteLogBank` ANTES de copiar 1 byte (recusando `K > capacity` ou falta de vaga com 0 mutação); **Fase 2** executa commit infalível.
+- **`PhysicalExclusiveMonitor` por grânulo físico de 64 B (`[B3]` + adendo anti-deadlock):** mantido na sessão em `viberden-host-mem` e compartilhado por `InterpA64` e `DynarmicA64`. Em `exact`, arma write-watch nas páginas reservadas para que `STR` comum via fastmem sofra trap e invalide; toda escrita (CPU/fastmem, HLE, kernel zero, DMA/readback, VA alias, `STXR`) invalida grânulos sobrepostos indivisivelmente com o commit de `STXR`; `STXR` rejeitado altera 0 RAM/época/log. **Anti-deadlock (`docs/architecture.md:442`):** nunca segura trava do monitor nem `SessionCoherenceGate` durante espera GPU (`land-first`); resolve espera fora de ambas e revalida `MappingEpoch`, produtor e reserva na reentrada.
 - Faixas vazias retornam `Ok(())` sem tocar RAM/ledger/write-log; `addr.checked_add(len).is_none()` retorna `Err(AddressOverflow)`.
 
-### 5.3 `GuestPod` e `GuestPtr<T: GuestPod>` (100% seguro, zero `unsafe`)
+### 5.3 `GuestPod`, `GuestPtr<T: GuestPod>` e buffer scratch reutilizável (`> 64 B`)
 - `GuestPod: Copy + Sized`: `const SIZE: usize; const ALIGN: usize;` (alinhamento arquitetural AArch64, não do host §15), `from_le_bytes(&[u8]) -> Result<Self, GuestAccessError>`, `write_le_bytes(self, &mut [u8]) -> Result<(), GuestAccessError>` (rejeita `len != Self::SIZE` com `BufferLengthMismatch`).
-- Implementado para `u8/u16/u32/u64/u128`, `i8/i16/i32/i64/i128`, `impl<const N: usize> GuestPod for [u8; N]` (via `try_into()`, sem literal `[0u8; N]`), `[u32; 2/4/8]` e `[u64; 2/4]`.
+- Implementado para `u8/u16/u32/u64/u128`, `i8/i16/i32/i64/i128`, `impl<const N: usize> GuestPod for [u8; N]`, `[u32; 2/4/8]` e `[u64; 2/4]`.
 - `GuestPtr<T: GuestPod>` (`#[repr(transparent)]`, `PhantomData<fn() -> T>`, `Copy`/`Eq`/`Hash`/`Debug`/`Display`/`Send`/`Sync`):
-  - **Invariante semiaberta unificada** com `AddressSpace::validate_byte_span` e `PageLedger::validate_byte_range`: `addr.checked_add(ByteLen::new(T::SIZE as u64)).is_some()` (`u64::MAX - T::SIZE + 1` → `Err(AddressOverflow)`).
-  - `new(addr)` rejeita nulo (`Unmapped`), desalinhamento ou `T::ALIGN` não-potência-de-2 (`Alignment`) e overflow (`AddressOverflow`); `new_unaligned(addr)` rejeita nulo e overflow. Para `[u8; 0]` (`SIZE == 0`, `ALIGN == 1`), `GuestPtr` segue rejeitando `GuestVAddr::ZERO`, `checked_add` é no-op (`count * 0`) e `read`/`write` delegam fatia vazia (`Ok([])`/`Ok(())`).
-  - `addr()`, `is_aligned()`, `checked_add(count: u64)` (checa `count * SIZE`, `addr + offset` e `next + SIZE`; preserva alinhamento quando `T::SIZE % T::ALIGN == 0`), `read(mem)`, `write(mem, writer, value)`.
-  - Buffer inline de 64 B via função pura testável `pod_buffer_strategy(size) -> Inline | Heap` (`64 => Inline`, `65 => Heap`, eliminando mutante equivalente no `cargo-mutants`).
+  - **Invariante semiaberta unificada** com `AddressSpace::validate_byte_span` e `PageLedger::validate_byte_range`: `addr.checked_add(ByteLen::new(T::SIZE as u64)).is_some()`.
+  - `new(addr)`, `new_unaligned(addr)`, `addr()`, `is_aligned()`, `checked_add(count: u64)`, `read(mem)`, `write(mem, writer, value)`, **`read_with_scratch(mem, scratch: &mut Vec<u8>)`**, **`write_with_scratch(mem, writer, value, scratch: &mut Vec<u8>)`**.
+  - **Buffer `> 64 B` por produtor efetivo:** `PodBufferStrategy::{Inline, ScratchOrHeap}` (`<= 64 B` inline; `> 64 B` usa buffer scratch reutilizável por `WriterId`/produtor efetivo — nunca indexando vetor de núcleos com `HleService(id)`, `09563d63`/`7d9a21e3`), restringindo fallback de heap em `read`/`write` a transferências HLE esporádicas com contador (`oversized_pod_heap_allocs`).
 
 ---
 
@@ -248,24 +267,49 @@ pub trait CpuCore {
 | `guest_page_size` | `4 KiB` (`GUEST_PAGE_SIZE`) | `4 KiB` (`GUEST_PAGE_SIZE`) | `viberden-types/src/addr.rs:15-18`, `svc_info.cpp:40`, `architecture.md` §15 |
 | `virtual_address_bits` | `39` | `39` | `k_page_table_base.h:156-160`, `program_metadata.h:21-26`, `k_process.cpp:1220-1227`, `k_address_space_info.cpp:34-39,60-65` |
 
-- **Nota de independência de fontes (§14.1 item 5):** fatos Switch 1 são corroborados por documentação pública independente (Switchbrew/Atmosphère/`libnx`); fatos Switch 2 vêm de `Vibeden` + `Longshot` (citado em `architecture.md`), **não comprovadamente independentes** — registrado explicitamente nos doc-comments de `SWITCH2`.
-- **Conversões puras `u128` (zero `arithmetic_side_effects`, zero truncamento silencioso):** `ticks_to_nanos_floor`, `ticks_to_nanos_ceil`, `nanos_to_ticks_floor`, `nanos_to_ticks_ceil` → `Result<u64, TickConversionError>` (`cntfrq_hz == 0` retorna `Err(ZeroFrequency)` nas 4 funções; timers do kernel usam `nanos_to_ticks_ceil` para nunca acordar antes do prazo; limites exatos verificados em `u64::MAX`: Switch 1 `354_177_486_215_223_391`, Switch 2 `576_460_752_303_423_487`).
+- **Nota de independência de fontes (§14.1 item 5) e ressalvas `[D3]`:** fatos Switch 1 são corroborados por documentação pública independente (Switchbrew/Atmosphère/`libnx`); fatos Switch 2 vêm de `Vibeden` + `Longshot` (citado em `architecture.md`), **não comprovadamente independentes** — registrado explicitamente nos doc-comments de `SWITCH2`. Documentadas também as ressalvas `[D3]`: 39 bits é o padrão A64 (processos A64 de 36 bits devem ser recusados explicitamente pelo loader) e `6547 MiB` em devkit 8 GiB é escolha de emulador.
+- **Conversões puras `u128` e regra de prazo `[D6]`:** `ticks_to_nanos_floor`, `ticks_to_nanos_ceil`, `nanos_to_ticks_floor`, `nanos_to_ticks_ceil` → `Result<u64, TickConversionError>` (`cntfrq_hz == 0` retorna `Err(ZeroFrequency)` nas 4 funções; limites exatos verificados em `u64::MAX`: Switch 1 `354_177_486_215_223_391`, Switch 2 `576_460_752_303_423_487`). O relógio virtual do guest avança em **ticks inteiros de `CNTPCT`** (`now_tick.checked_add(nanos_to_ticks_ceil(delta_ns))`); quando a origem for um timestamp em nanossegundos com fração de tick, o chamador DEVE calcular o prazo absoluto `start_ns.checked_add(delta_ns)` antes de aplicar `nanos_to_ticks_ceil` (nunca `floor(start_ns) + ceil(delta_ns)`, verificado pelo teste `31 ns + 2 ns` a `31,25 MHz`).
 
 ---
 
-## 7. Lote 1.0.6 — Checagem cruzada, posse exclusiva e abertura dos 5 worktrees da Rodada 1
+## 7. Lote 1.0.6 — Checagem cruzada, posse exclusiva e abertura das frentes
 
-Após o OK externo neste desenho consolidado, a codificação da Etapa 1.0 respeita o grafo real de compilação em **3 waves**:
-- **Wave 1 (em paralelo):** `1.0.1` (`viberden-types::cpu::{context, halt}`) + `1.0.5` (`viberden-hw-spec::platform`).
+A codificação da Etapa 1.0 respeita o grafo real de compilação em **3 waves**:
+- **Wave 1 (em paralelo, concluída e aprovada):** `1.0.1` (`viberden-types::cpu::{context, halt}`, `APROVADO` em `73dab29`) + `1.0.5` (`viberden-hw-spec::platform`, `APROVADO` em `3b0bbf2`).
 - **Wave 2 (em paralelo, após 1.0.1):** `1.0.2` (`viberden-types::cpu::{interrupt, core, env}` + `docs/architecture.md` §6.1) + `1.0.4` (`viberden-memory-model::guest_access`, consumindo `CpuMemoryFault` do 1.0.1).
 - **Wave 3 (após 1.0.1 + 1.0.2):** `1.0.3` (`viberden-cpu-dynarmic`, implementando `CpuCore`/`InterruptWake`/`trampoline` sobre 1.0.1 + 1.0.2).
 
-Cada lote passa por `fmt` + `clippy` (nos crates Camada 1 `pure` 1.0.1/1.0.2/1.0.4/1.0.5: host, Windows e Android com `-F unsafe_code`; no 1.0.3 `unsafe-island`: host e `x86_64-pc-windows-msvc` com `-D warnings`, já constando em `WINDOWS_BRIDGE_EXCLUDED_CRATES` em `xtask/src/rules.rs:842`) + `cargo test --locked` + `cargo-mutants` (`0 missed, 0 timeout`) + revisão independente de código, e só integra na `dev` após a outra sessão fechar e promover a Fase 0 para `main` (com `cargo xtask check` 6/6 `GREEN`).
+Cada lote passa por `fmt` + `clippy` (Camada 1 `pure`: host, Windows e Android com `-F unsafe_code`; Camada 2 `unsafe-island`: host e `x86_64-pc-windows-msvc` com `-D warnings`) + `cargo test --locked` + `cargo-mutants` (`0 missed, 0 timeout`) + revisão independente de código, e integra na `dev` (Fase 0 já promovida em `origin/main` `fde51d3`) com `cargo xtask check` 6/6 `GREEN`.
 
-Fechada a Etapa 1.0, abrem-se os **5 worktrees paralelos da Rodada 1** com posse exclusiva:
-- **Frente A (`feat/phase1-interp-a64`):** `crates/viberden-cpu-interp/` (Camada 1 pura) + vetores dourados de 3ª fonte.
-- **Frente B (`feat/phase1-dynarmic-base`):** `crates/viberden-cpu-dynarmic/` (wrapper C++ + `dynarmic-base` `3c88b753` + `cpu-oracle`).
-- **Frente C (`feat/phase1-host-mem`):** `crates/viberden-host-mem/` (Camada 2 `unsafe-island`: RAM física, fastmem+serviço, `HostPage`, CAS atômico de `write_exclusive_*`, `impl GuestMemoryAccess`, sem VEH/`sigaction`).
-- **Frente D (`feat/phase1-hos`):** `crates/viberden-hos/` (Camada 1 pura: `KPageTable`/loader NRO-NSO-NPDM, objetos/handles, scheduler 1 thread/core, SVCs, CMIF/TIPC, `ServiceGapReport`, casos-semente §14.1).
-- **Frente E (`feat/phase1-maxwell`):** `crates/viberden-hw-spec/src/maxwell/` + `crates/viberden-gpu-core/` (GPFIFO/Puller, Macros, Maxwell 2D/3D/DMA, TIC/TSC único, `GpuOp` reais).
-- **Integrador F (`feat/phase1-contracts` → `dev`):** `Cargo.toml`, `Cargo.lock`, `xtask` (ligando estágio `spirv-val` antes de `viberden-shader`), `docs/architecture.md`, `docs/status.md`, revisões independentes e integração contínua por lotes curtos.
+Fechada a Etapa 1.0, abrem-se os **5 worktrees paralelos** com posse exclusiva (Rodada 1 → Degrau 1A `nxdiag`; Rodada 2 → Degrau 1B `amberlith` e 1º jogo):
+- **Frente A (`feat/phase1-interp-a64`):** `crates/viberden-cpu-interp/` (Camada 1 pura) + vetores dourados de 3ª fonte; na Rodada 2, correções diferenciais da CPU (`[D5]`, `[D7]`).
+- **Frente B (`feat/phase1-dynarmic-base`):** `crates/viberden-cpu-dynarmic/` (wrapper C++ + `dynarmic-base` `3c88b753` com patch-set obrigatório `4bcd3ca3`/`97e7c73d`/`B8` + `cpu-oracle`, cobrindo `[B3]`/`[B5]`–`[B8]`/`[D1]`/`[D5]`/`[D7]`).
+- **Frente C (`feat/phase1-host-mem`):** `crates/viberden-host-mem/` (Camada 2 `unsafe-island`: RAM física, fastmem+serviço, `HostPage`, `SessionCoherenceGate`, `PhysicalExclusiveMonitor`, escrita em 2 fases `[B4]`, scratch por produtor efetivo, `impl GuestMemoryAccess`, sem VEH/`sigaction`).
+- **Frente D (`feat/phase1-hos`):**
+  - *Rodada 1:* `crates/viberden-hos/` (Camada 1 pura: `KPageTable`/loader NRO-NSO-NPDM com separação `[B9]` de `MappingEpoch` vs `ContentEpoch`, objetos/handles, scheduler 1 thread/core, SVCs, CMIF/TIPC, `ServiceGapReport`, casos-semente §14.1).
+  - *Rodada 2 (antes do Degrau 1B):* serviços HOS estendidos e **integração de VI (`vi` + fila de buffers de apresentação)**.
+- **Frente E (`feat/phase1-maxwell`):**
+  - *Rodada 1:* `crates/viberden-hw-spec/src/maxwell/` + `crates/viberden-gpu-core/` (GPFIFO/Puller, Macros, Maxwell 2D/3D/DMA, TIC/TSC único, `GpuOp` reais).
+  - *Rodada 2 (antes do Degrau 1B):* **`crates/viberden-shader/`** e **integração real do `Back` Vulkan (`crates/viberden-gpu-vk/`)** substituindo o caminho sintético de `crates/viberden-gpu-core/src/pipeline.rs:57-83,707-729`.
+- **Integrador F (`feat/phase1-contracts` → `dev`):** `Cargo.toml`, `Cargo.lock`, `xtask` (ligando estágio `spirv-val` antes de `viberden-shader`), migração de `crates/viberden-session/src/runtime.rs:685-705` para `viberden_hw_spec::PlatformFacts` (`[D4]`), replay/captura `.vrtrace` e validação pré-WSI, `docs/architecture.md`, `docs/status.md`, revisões independentes e integração contínua por lotes curtos.
+
+---
+
+## 8. Matriz de aceitação — Regressões históricas do Vibeden (`c4d7de9`)
+
+Os casos abaixo (hashes curtos do `Vibeden` até `8f45ec86`) são **critérios de aceitação obrigatórios nas frentes reais** conforme cada consumidor entra em uso, reaproveitando `docs/architecture.md:1719-1743` e **sem duplicá-los em mocks da Etapa 1.0**:
+
+- **Memória, concorrência e ciclo de vida:**
+  - *C + Back:* suspender operação de 2 segmentos na fence e remapear apenas o segundo; revalidar identidade, época, permissão e produtor da faixa inteira; preservar escrita nova contra pouso antigo; cobrir mapeamento descontínuo e alias (`7c93c0e7`, `6dd9ce3d`, `cef42c45`, `f9d2d0c9`).
+  - *C (Windows / página host > 4 KiB):* desmapear o meio de três regiões preservando laterais RO e sem acesso (`f48984e9`), e preservar proteção por subpágina.
+  - *C / D:* leituras concorrentes de serviço e do último núcleo com áreas temporárias próprias e fila por produtor efetivo — ID de serviço nunca indexa vetor de núcleos (`09563d63`, `7d9a21e3`); encerramento de sessão publicando `STOP` antes de acordar timer e fechando admissão de novos mapas antes de drenar aceitos e desmontar memória (`52ea15f9`, `526b31b2`).
+- **Imagem e ordem de execução (Degrau 1B em diante):**
+  - *E → Back:* envio palavra a palavra, rajadas e corte no meio do upload mantendo bytes/ordem/contagem de draws instanciados (`9fca3e8f`, `8dcbeb8d`); ordinal interno fixo preservado em retries; dois escritores sobrepostos no mesmo `WorkSeq` com leitura intermediária (`docs/architecture.md:731-742`).
+  - *C / E → Back:* clear DMA com sentinelas, relatório de consulta de 16 B atravessando página, leitura de uniforme no mesmo tick após escrita por alias, timestamp/invalidação (`5982c380`, `577b4656`, `4d29c416`), e consulta de oclusão com clear diferido (`09210ad4`).
+  - *Back Vulkan (Frente E Rodada 2):* leitura de cor após escrita estilo Bananza em AMD (blocos 64×64, `10145453`), profundidade apenas carregada sem fins de passe desnecessários (`27d55981`), e sincronização/layout legais (ou recusa explícita em `exact`) para leitura+escrita no mesmo draw.
+  - *E + Back:* alternância RT/Zeta dinâmica estilo FE (`45e54ea2`), reemissão de vertex buffer em novo submit (`b8cd8bf5`), `compute → indireto → draw` entre submits (`e901b647`), reinterpretação depth/stencil e atlas atrasado lido vários quadros depois (`b3fa2509`).
+  - *Shaders (Frente E Rodada 2 + F):* além de `spirv-val`, checagem estrutural de realimentação do laço CAS e escopo/semântica de barreiras sob contenção com timeout (`7b3e333a`, `96ba6df6`).
+  - *VI + Replay (Frente D Rodada 2 + F):* em `exact`, pixels pré-WSI contra valores independentes, tolerâncias declaradas antes do teste, e bissecção do primeiro passe divergente (`docs/architecture.md:1402-1410`).
+- **Custo e critérios de promoção:**
+  - *Fase 1:* telemetria de alocações, tempo de espera por motivo, cópias, bytes de readback, submissões, fins de passe e despertares por pacote, separando espera necessária de serialização (`2524207d`, `94a99458`), mantendo `exact` como referência.
+  - *Fase 2:* pressão de VRAM com remapeamento esparso, atualização de 1 camada e temporários ASTC em voo em GPU de 8 GB (`834736d0`, `8f45ec86`), recompilações ao reabrir jogo (`4bba193f`), avaliação de `dynarmic-fast` incluindo os 4 casos de `289b7bc0`, e promoção de padrão relaxado somente com A/B (N ≥ 3, ruído declarado, cauda e 1% low) em NVIDIA + AMD no Windows (§13.1).

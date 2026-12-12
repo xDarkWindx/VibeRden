@@ -832,7 +832,6 @@ fn verify_base_misaligned_lse_rmw_b1() {
     }
 }
 
-#[expect(clippy::expect_used, reason = "integration test helper")]
 fn make_program_harness(
     mem: OracleMemory,
     initial_ctx: &CpuContext,
@@ -842,10 +841,29 @@ fn make_program_harness(
     ExclusiveMonitor,
     InterpOracleHarness<DynarmicA64<OracleEnv>>,
 ) {
+    make_program_harness_with_policy(
+        mem,
+        initial_ctx,
+        extra_flags,
+        ticks,
+        ComparePolicy::x64_verify(),
+    )
+}
+
+#[expect(clippy::expect_used, reason = "integration test helper")]
+fn make_program_harness_with_policy(
+    mem: OracleMemory,
+    initial_ctx: &CpuContext,
+    extra_flags: u32,
+    ticks: u64,
+    policy: ComparePolicy,
+) -> (
+    ExclusiveMonitor,
+    InterpOracleHarness<DynarmicA64<OracleEnv>>,
+) {
     let (mon, jit) = make_verify_core(extra_flags);
-    let harness =
-        DifferentialHarness::with_interp(jit, mem, initial_ctx, ticks, ComparePolicy::x64_verify())
-            .expect("program harness init");
+    let harness = DifferentialHarness::with_interp(jit, mem, initial_ctx, ticks, policy)
+        .expect("program harness init");
     (mon, harness)
 }
 
@@ -1176,4 +1194,182 @@ fn verify_base_fp_and_neon_1_1_1d() {
     assert_eq!(final_ctx.v[10], u128::from(8.0_f32.to_bits()));
     assert_eq!(final_ctx.v[16], ctx.v[12]);
     assert_eq!(final_ctx.v[19], ctx.v[12]);
+}
+
+#[test]
+fn verify_base_fp_rmode_and_dn_b1() {
+    // Reproduces [B1] across all 4 FPCR.RMode values (RN/RP/RM/RZ) on scalar FP and NEON FP,
+    // verifying lock-step and budget-mode equivalence against real DynarmicA64 Base Verify.
+    #[rustfmt::skip]
+    let insns: [u32; 22] = [
+        // RP (+inf, FPCR=0x0040_0000): exact [B1] repro S1=1.0 + S2=2^-24 -> 0x3F80_0001
+        0xD51B_4401, // 0x1000: MSR   FPCR, X1          (RP)
+        0x1E22_2820, // 0x1004: FADD  S0, S1, S2        (0x3F80_0001)
+        0x1E24_1863, // 0x1008: FDIV  S3, S3, S4        (1.0 / 3.0 rounded +inf)
+        0x1E21_C0A5, // 0x100C: FSQRT S5, S5            (sqrt(2.0) rounded +inf)
+        0x1F02_0026, // 0x1010: FMADD S6, S1, S2, S0    (1.0*2^-24 + S0 rounded +inf)
+        0x1E62_40E7, // 0x1014: FCVT  S7, D7            (f64 -> f32 rounded +inf)
+        0x9E22_00C8, // 0x1018: SCVTF S8, X6            (large i64 -> f32 rounded +inf)
+        0x4E30_D5EF, // 0x101C: FADD  V15.4S, V15.4S, V16.4S (NEON +inf)
+        // RM (-inf, FPCR=0x0080_0000): negative rounding + exact cancellation x + (-x) -> -0.0
+        0xD51B_4402, // 0x1020: MSR   FPCR, X2          (RM)
+        0x1E22_3829, // 0x1024: FSUB  S9, S1, S2        (1.0 - 2^-24 rounded -inf)
+        0x1E21_382A, // 0x1028: FSUB  S10, S1, S1       (1.0 - 1.0 -> -0.0 in RM!)
+        0x6E30_DDFA, // 0x102C: FMUL  V26.4S, V15.4S, V16.4S (NEON -inf)
+        // RZ (toward zero, FPCR=0x00C0_0000)
+        0xD51B_4403, // 0x1030: MSR   FPCR, X3          (RZ)
+        0x1E22_282B, // 0x1034: FADD  S11, S1, S2       (1.0 + 2^-24 -> 0x3F80_0000)
+        0x1E24_186C, // 0x1038: FDIV  S12, S3, S4
+        0x4E30_CDFA, // 0x103C: FMLA  V26.4S, V15.4S, V16.4S (NEON RZ)
+        // RN (tie-even, FPCR=0)
+        0xD51B_4404, // 0x1040: MSR   FPCR, X4          (RN)
+        0x1E22_282D, // 0x1044: FADD  S13, S1, S2       (1.0 + 2^-24 -> 0x3F80_0000)
+        0xD400_0821, // 0x1048: SVC   #0x41
+        0xD503_201F, // padding NOPs unused
+        0xD503_201F,
+        0xD503_201F,
+    ];
+
+    let mut mem = OracleMemory::new();
+    mem.map_page(BASE_PC, PagePerms::RX);
+    mem.load_insns(BASE_PC, &insns).expect("load RMode program");
+
+    let mut ctx = CpuContext {
+        pc: BASE_PC,
+        ..CpuContext::default()
+    };
+    ctx.x[1] = 0x0040_0000; // RP
+    ctx.x[2] = 0x0080_0000; // RM
+    ctx.x[3] = 0x00C0_0000; // RZ
+    ctx.x[4] = 0x0000_0000; // RN
+    ctx.x[6] = 0x0100_0001; // not exactly representable in f32
+    ctx.v[1] = 0x3F80_0000; // 1.0f32
+    ctx.v[2] = 0x3380_0000; // 2^-24 f32
+    ctx.v[3] = u128::from(1.0_f32.to_bits());
+    ctx.v[4] = u128::from(3.0_f32.to_bits());
+    ctx.v[5] = u128::from(2.0_f32.to_bits());
+    ctx.v[7] = u128::from(0x3FF0_0000_0000_0001_u64); // 1.0 + 2^-52 f64
+    let lane = |a: u32, b: u32, c: u32, d: u32| -> u128 {
+        u128::from(a) | (u128::from(b) << 32) | (u128::from(c) << 64) | (u128::from(d) << 96)
+    };
+    ctx.v[15] = lane(0x3F80_0000, 0xBF80_0000, 0x3F80_0000, 0x4040_0000);
+    ctx.v[16] = lane(0x3380_0000, 0xB380_0000, 0x3380_0000, 0x3380_0000);
+
+    let (_mon_step, mut h_step) = make_program_harness_with_policy(
+        mem.clone(),
+        &ctx,
+        0,
+        500,
+        ComparePolicy {
+            fpsr_mask: 0x0800_0000, // QC only; FPSR.cumulative [7:0] excluded per NOT_COMPARED
+            ..ComparePolicy::x64_verify()
+        },
+    );
+    let (_mon_budget, mut h_budget) = make_program_harness_with_policy(
+        mem,
+        &ctx,
+        0,
+        500,
+        ComparePolicy {
+            fpsr_mask: 0x0800_0000,
+            ..ComparePolicy::x64_verify()
+        },
+    );
+
+    let (step_sum, budget_sum) =
+        verify_step_vs_budget_equivalence(&mut h_step, &mut h_budget, 100, 500, |halt| {
+            matches!(halt, HaltReason::Svc { .. })
+        })
+        .expect("FPCR RMode lock-step and budget runs must match identically");
+
+    assert_eq!(step_sum.compared_steps, 19);
+    assert_eq!(step_sum.final_halt, HaltReason::Svc { imm: 0x41 });
+    assert_eq!(budget_sum.final_halt, HaltReason::Svc { imm: 0x41 });
+    let final_ctx = h_step.candidate().context().unwrap();
+    assert_eq!(final_ctx.v[0], 0x3F80_0001);
+    assert_eq!(final_ctx.v[10], 0x8000_0000); // -0.0 in RM
+    assert_eq!(final_ctx.v[11], 0x3F80_0000);
+    assert_eq!(final_ctx.v[13], 0x3F80_0000);
+}
+
+#[test]
+fn verify_base_fp_nan_dn_and_msr_fpcr_mask_b1_d48() {
+    // Reproduces [B1] NaN payload preservation (DN=0) vs canonicalization (DN=1),
+    // [D47] FMAXNM/FMINNM with sNaN, and [D48] MSR FPCR/FPSR masking in step + budget mode.
+    #[rustfmt::skip]
+    let insns: [u32; 14] = [
+        // DN=0 (FPCR=0): exact [B1] repro S1=0x7FC1_2345 + S2=1.0 -> 0x7FC1_2345
+        0xD51B_4401, // 0x1000: MSR    FPCR, X1         (DN=0)
+        0x1E22_2820, // 0x1004: FADD   S0, S1, S2       (preserves qNaN 0x7FC1_2345)
+        0x1E22_286A, // 0x1008: FADD   S10, S3, S2      (quiets sNaN 0x7F81_2345 -> 0x7FC1_2345)
+        0x1E22_6864, // 0x100C: FMAXNM S4, S3, S2       (sNaN propagates -> 0x7FC1_2345, [D47])
+        0x1E22_6825, // 0x1010: FMAXNM S5, S1, S2       (qNaN returns numeric 1.0)
+        // DN=1 (FPCR=0x0200_0000): canonicalizes to DEFAULT_NAN 0x7FC0_0000
+        0xD51B_4402, // 0x1014: MSR    FPCR, X2         (DN=1)
+        0x1E22_2826, // 0x1018: FADD   S6, S1, S2       (0x7FC0_0000)
+        0x1E22_6867, // 0x101C: FMAXNM S7, S3, S2       (0x7FC0_0000)
+        // [D48]: MSR FPCR/FPSR all-ones -> MRS reads masked architectural bits
+        0xD51B_4403, // 0x1020: MSR    FPCR, X3         (0xFFFF_FFFF)
+        0xD53B_4408, // 0x1024: MRS    X8, FPCR
+        0xD51B_4423, // 0x1028: MSR    FPSR, X3         (0xFFFF_FFFF)
+        0xD53B_4429, // 0x102C: MRS    X9, FPSR
+        0xD51B_4401, // 0x1030: MSR    FPCR, X1         (restore 0)
+        0xD400_0841, // 0x1034: SVC    #0x42
+    ];
+
+    let mut mem = OracleMemory::new();
+    mem.map_page(BASE_PC, PagePerms::RX);
+    mem.load_insns(BASE_PC, &insns)
+        .expect("load DN/MSR program");
+
+    let mut ctx = CpuContext {
+        pc: BASE_PC,
+        ..CpuContext::default()
+    };
+    ctx.x[1] = 0;
+    ctx.x[2] = u64::from(Fpcr::DN_BIT);
+    ctx.x[3] = 0xFFFF_FFFF;
+    ctx.v[1] = 0x7FC1_2345; // qNaN with payload
+    ctx.v[2] = u128::from(1.0_f32.to_bits());
+    ctx.v[3] = 0x7F81_2345; // sNaN with payload
+
+    let (_mon_step, mut h_step) = make_program_harness_with_policy(
+        mem.clone(),
+        &ctx,
+        0,
+        500,
+        ComparePolicy {
+            fpsr_mask: 0x0800_0000, // QC only; FPSR.cumulative [7:0] excluded per NOT_COMPARED
+            ..ComparePolicy::x64_verify()
+        },
+    );
+    let (_mon_budget, mut h_budget) = make_program_harness_with_policy(
+        mem,
+        &ctx,
+        0,
+        500,
+        ComparePolicy {
+            fpsr_mask: 0x0800_0000,
+            ..ComparePolicy::x64_verify()
+        },
+    );
+
+    let (step_sum, budget_sum) =
+        verify_step_vs_budget_equivalence(&mut h_step, &mut h_budget, 100, 500, |halt| {
+            matches!(halt, HaltReason::Svc { .. })
+        })
+        .expect("FPCR DN / MSR masking lock-step and budget runs must match identically");
+
+    assert_eq!(step_sum.compared_steps, 14);
+    assert_eq!(step_sum.final_halt, HaltReason::Svc { imm: 0x42 });
+    assert_eq!(budget_sum.final_halt, HaltReason::Svc { imm: 0x42 });
+    let final_ctx = h_step.candidate().context().unwrap();
+    assert_eq!(final_ctx.v[0], 0x7FC1_2345);
+    assert_eq!(final_ctx.v[10], 0x7FC1_2345);
+    assert_eq!(final_ctx.v[4], 0x7FC1_2345);
+    assert_eq!(final_ctx.v[5], u128::from(1.0_f32.to_bits()));
+    assert_eq!(final_ctx.v[6], 0x7FC0_0000);
+    assert_eq!(final_ctx.v[7], 0x7FC0_0000);
+    assert_eq!(final_ctx.x[8], 0x07C8_9F00);
+    assert_eq!(final_ctx.x[9], 0x0800_009F);
 }

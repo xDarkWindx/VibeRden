@@ -1,0 +1,981 @@
+//! Real-JIT (`viberden_dynarmic_base`) integration and regression proofs (`1.2.1b`).
+//!
+//! All tests load `viberden_dynarmic_base` exclusively through [`crate::process_image_registry()`]
+//! (`[D3]`) so the real JIT image (with OS exception/signal tables) remains mapped for process life.
+
+use std::collections::BTreeMap;
+
+use viberden_types::addr::{ByteLen, GuestVAddr};
+use viberden_types::cpu::{
+    CpuContext, CpuCore, CpuEnv, CpuMemoryFault, DataCacheOp, Fpcr, Fpsr, HaltReason,
+    InstructionCacheOp, InternalFaultKind, MemoryAccessKind, MemoryFaultKind,
+};
+
+use crate::abi::{
+    CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD, CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS,
+    CONFIG_FLAG_HOOK_DATA_CACHE_OPS, CoreExecutionMode, DynarmicImageKind,
+    VIBERDEN_DYNARMIC_ABI_VERSION, ViberdenCpuConfig,
+};
+use crate::{
+    DynarmicA64, DynarmicCoreError, ExclusiveMonitor, LoadedDynarmicImage, base_library_path,
+    process_image_registry,
+};
+
+const CNTFRQ_DEFAULT: u32 = 19_200_000;
+const HOST_FEATURE_AVX512F: u64 = 1 << 5;
+
+fn load_real_base_image() -> LoadedDynarmicImage {
+    process_image_registry()
+        .load_from_path(DynarmicImageKind::Base, base_library_path())
+        .expect("viberden_dynarmic_base must load and pass C ABI v1 handshake")
+}
+
+fn base_config(monitor: &ExclusiveMonitor, extra_flags: u32) -> ViberdenCpuConfig {
+    ViberdenCpuConfig {
+        abi_version: VIBERDEN_DYNARMIC_ABI_VERSION,
+        struct_size: 80,
+        cntfrq_el0: CNTFRQ_DEFAULT,
+        address_space_bits: 36,
+        fastmem_address_space_bits: 0,
+        code_cache_size: 16 * 1024 * 1024,
+        processor_id: 0,
+        processor_count: monitor.processor_count(),
+        exclusive_monitor: monitor.raw_ptr(),
+        fastmem_arena_ptr: std::ptr::null_mut(),
+        fastmem_arena_size: 0,
+        cpu_jit_off_mask: 0,
+        host_feature_mask: 0,
+        enable_cycle_counting: 1,
+        check_halt_on_memory_access: 1,
+        detect_misaligned_vaddr: 0,
+        fastmem_fault_site_mode: 0,
+        config_flags: CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD | extra_flags,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PagePerms {
+    read: bool,
+    write: bool,
+    exec: bool,
+}
+
+impl PagePerms {
+    const RWX: Self = Self {
+        read: true,
+        write: true,
+        exec: true,
+    };
+    const RW: Self = Self {
+        read: true,
+        write: true,
+        exec: false,
+    };
+    const RO: Self = Self {
+        read: true,
+        write: false,
+        exec: false,
+    };
+}
+
+struct Page {
+    perms: PagePerms,
+    data: [u8; 4096],
+}
+
+impl Page {
+    fn new(perms: PagePerms) -> Self {
+        Self {
+            perms,
+            data: [0; 4096],
+        }
+    }
+}
+
+struct TestJitEnv {
+    pages: BTreeMap<u64, Page>,
+    ticks_remaining: u64,
+    ticks_added: u64,
+    panic_on_read_addr: Option<u64>,
+    panic_on_dc_zva: bool,
+    exclusive_reservation: Option<(u64, u64)>,
+    fail_next_write_exclusives: u32,
+    write_exclusive_attempts: u32,
+    clear_exclusive_calls: u32,
+}
+
+impl TestJitEnv {
+    fn new(ticks: u64) -> Self {
+        Self {
+            pages: BTreeMap::new(),
+            ticks_remaining: ticks,
+            ticks_added: 0,
+            panic_on_read_addr: None,
+            panic_on_dc_zva: false,
+            exclusive_reservation: None,
+            fail_next_write_exclusives: 0,
+            write_exclusive_attempts: 0,
+            clear_exclusive_calls: 0,
+        }
+    }
+
+    fn map_page(&mut self, page_base: u64, perms: PagePerms) {
+        self.pages.insert(page_base & !0xFFF, Page::new(perms));
+    }
+
+    fn set_perms(&mut self, page_base: u64, perms: PagePerms) {
+        if let Some(p) = self.pages.get_mut(&(page_base & !0xFFF)) {
+            p.perms = perms;
+        }
+    }
+
+    fn write_insns(&mut self, start_va: u64, insns: &[u32]) {
+        for (i, &word) in insns.iter().enumerate() {
+            let va = start_va.wrapping_add((i as u64).wrapping_mul(4));
+            self.write_raw_bytes(va, &word.to_le_bytes());
+        }
+    }
+
+    fn write_raw_bytes(&mut self, va: u64, bytes: &[u8]) {
+        for (i, &b) in bytes.iter().enumerate() {
+            let addr = va.wrapping_add(i as u64);
+            let page_base = addr & !0xFFF;
+            let off = usize::try_from(addr & 0xFFF).unwrap();
+            let page = self
+                .pages
+                .get_mut(&page_base)
+                .expect("write_raw_bytes target page must be mapped");
+            page.data[off] = b;
+        }
+    }
+
+    fn read_raw_u64(&self, va: u64) -> u64 {
+        let mut buf = [0_u8; 8];
+        for (i, slot) in buf.iter_mut().enumerate() {
+            let addr = va.wrapping_add(i as u64);
+            let page = self.pages.get(&(addr & !0xFFF)).unwrap();
+            *slot = page.data[usize::try_from(addr & 0xFFF).unwrap()];
+        }
+        u64::from_le_bytes(buf)
+    }
+
+    fn read_checked(
+        &self,
+        addr: GuestVAddr,
+        len: usize,
+        exec: bool,
+    ) -> Result<Vec<u8>, CpuMemoryFault> {
+        let access = if exec {
+            MemoryAccessKind::Execute
+        } else {
+            MemoryAccessKind::Read
+        };
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            let va = addr.get().wrapping_add(i as u64);
+            let Some(page) = self.pages.get(&(va & !0xFFF)) else {
+                return Err(CpuMemoryFault {
+                    addr,
+                    size: ByteLen::new(len as u64),
+                    access,
+                    kind: MemoryFaultKind::Unmapped,
+                });
+            };
+            let allowed = if exec {
+                page.perms.exec
+            } else {
+                page.perms.read
+            };
+            if !allowed {
+                return Err(CpuMemoryFault {
+                    addr,
+                    size: ByteLen::new(len as u64),
+                    access,
+                    kind: MemoryFaultKind::PermissionDenied,
+                });
+            }
+            out.push(page.data[usize::try_from(va & 0xFFF).unwrap()]);
+        }
+        Ok(out)
+    }
+
+    fn write_checked(&mut self, addr: GuestVAddr, bytes: &[u8]) -> Result<(), CpuMemoryFault> {
+        // Validate all bytes before mutating so faults are atomic.
+        for i in 0..bytes.len() {
+            let va = addr.get().wrapping_add(i as u64);
+            let Some(page) = self.pages.get(&(va & !0xFFF)) else {
+                return Err(CpuMemoryFault {
+                    addr,
+                    size: ByteLen::new(bytes.len() as u64),
+                    access: MemoryAccessKind::Write,
+                    kind: MemoryFaultKind::Unmapped,
+                });
+            };
+            if !page.perms.write {
+                return Err(CpuMemoryFault {
+                    addr,
+                    size: ByteLen::new(bytes.len() as u64),
+                    access: MemoryAccessKind::Write,
+                    kind: MemoryFaultKind::PermissionDenied,
+                });
+            }
+        }
+        for (i, &b) in bytes.iter().enumerate() {
+            let va = addr.get().wrapping_add(i as u64);
+            let page = self.pages.get_mut(&(va & !0xFFF)).unwrap();
+            page.data[usize::try_from(va & 0xFFF).unwrap()] = b;
+        }
+        Ok(())
+    }
+}
+
+impl CpuEnv for TestJitEnv {
+    fn read_code(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+        let b = self.read_checked(addr, 4, true)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u8(&mut self, addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+        assert!(
+            self.panic_on_read_addr != Some(addr.get()),
+            "injected panic on read_u8"
+        );
+        Ok(self.read_checked(addr, 1, false)?[0])
+    }
+
+    fn read_u16(&mut self, addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+        assert!(
+            self.panic_on_read_addr != Some(addr.get()),
+            "injected panic on read_u16"
+        );
+        let b = self.read_checked(addr, 2, false)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn read_u32(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+        assert!(
+            self.panic_on_read_addr != Some(addr.get()),
+            "injected panic on read_u32"
+        );
+        let b = self.read_checked(addr, 4, false)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u64(&mut self, addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+        assert!(
+            self.panic_on_read_addr != Some(addr.get()),
+            "injected panic on read_u64"
+        );
+        let b = self.read_checked(addr, 8, false)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_u128(&mut self, addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+        let b = self.read_checked(addr, 16, false)?;
+        Ok(u128::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    fn write_u8(&mut self, addr: GuestVAddr, val: u8) -> Result<(), CpuMemoryFault> {
+        self.write_checked(addr, &[val])
+    }
+
+    fn write_u16(&mut self, addr: GuestVAddr, val: u16) -> Result<(), CpuMemoryFault> {
+        self.write_checked(addr, &val.to_le_bytes())
+    }
+
+    fn write_u32(&mut self, addr: GuestVAddr, val: u32) -> Result<(), CpuMemoryFault> {
+        self.write_checked(addr, &val.to_le_bytes())
+    }
+
+    fn write_u64(&mut self, addr: GuestVAddr, val: u64) -> Result<(), CpuMemoryFault> {
+        self.write_checked(addr, &val.to_le_bytes())
+    }
+
+    fn write_u128(&mut self, addr: GuestVAddr, val: u128) -> Result<(), CpuMemoryFault> {
+        self.write_checked(addr, &val.to_le_bytes())
+    }
+
+    fn read_exclusive_u8(&mut self, addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+        let v = self.read_u8(addr)?;
+        self.exclusive_reservation = Some((addr.get(), 1));
+        Ok(v)
+    }
+
+    fn read_exclusive_u16(&mut self, addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+        let v = self.read_u16(addr)?;
+        self.exclusive_reservation = Some((addr.get(), 2));
+        Ok(v)
+    }
+
+    fn read_exclusive_u32(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+        let v = self.read_u32(addr)?;
+        self.exclusive_reservation = Some((addr.get(), 4));
+        Ok(v)
+    }
+
+    fn read_exclusive_u64(&mut self, addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+        let v = self.read_u64(addr)?;
+        self.exclusive_reservation = Some((addr.get(), 8));
+        Ok(v)
+    }
+
+    fn read_exclusive_u128(&mut self, addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+        let v = self.read_u128(addr)?;
+        self.exclusive_reservation = Some((addr.get(), 16));
+        Ok(v)
+    }
+
+    fn write_exclusive_u8(
+        &mut self,
+        addr: GuestVAddr,
+        val: u8,
+        expected: u8,
+    ) -> Result<bool, CpuMemoryFault> {
+        self.write_exclusive_attempts = self.write_exclusive_attempts.saturating_add(1);
+        let res = self.exclusive_reservation.take();
+        if self.fail_next_write_exclusives > 0 {
+            self.fail_next_write_exclusives = self.fail_next_write_exclusives.saturating_sub(1);
+            return Ok(false);
+        }
+        if res != Some((addr.get(), 1)) || self.read_u8(addr)? != expected {
+            return Ok(false);
+        }
+        self.write_u8(addr, val)?;
+        Ok(true)
+    }
+
+    fn write_exclusive_u16(
+        &mut self,
+        addr: GuestVAddr,
+        val: u16,
+        expected: u16,
+    ) -> Result<bool, CpuMemoryFault> {
+        self.write_exclusive_attempts = self.write_exclusive_attempts.saturating_add(1);
+        let res = self.exclusive_reservation.take();
+        if self.fail_next_write_exclusives > 0 {
+            self.fail_next_write_exclusives = self.fail_next_write_exclusives.saturating_sub(1);
+            return Ok(false);
+        }
+        if res != Some((addr.get(), 2)) || self.read_u16(addr)? != expected {
+            return Ok(false);
+        }
+        self.write_u16(addr, val)?;
+        Ok(true)
+    }
+
+    fn write_exclusive_u32(
+        &mut self,
+        addr: GuestVAddr,
+        val: u32,
+        expected: u32,
+    ) -> Result<bool, CpuMemoryFault> {
+        self.write_exclusive_attempts = self.write_exclusive_attempts.saturating_add(1);
+        let res = self.exclusive_reservation.take();
+        if self.fail_next_write_exclusives > 0 {
+            self.fail_next_write_exclusives = self.fail_next_write_exclusives.saturating_sub(1);
+            return Ok(false);
+        }
+        if res != Some((addr.get(), 4)) || self.read_u32(addr)? != expected {
+            return Ok(false);
+        }
+        self.write_u32(addr, val)?;
+        Ok(true)
+    }
+
+    fn write_exclusive_u64(
+        &mut self,
+        addr: GuestVAddr,
+        val: u64,
+        expected: u64,
+    ) -> Result<bool, CpuMemoryFault> {
+        self.write_exclusive_attempts = self.write_exclusive_attempts.saturating_add(1);
+        let res = self.exclusive_reservation.take();
+        if self.fail_next_write_exclusives > 0 {
+            self.fail_next_write_exclusives = self.fail_next_write_exclusives.saturating_sub(1);
+            return Ok(false);
+        }
+        if res != Some((addr.get(), 8)) || self.read_u64(addr)? != expected {
+            return Ok(false);
+        }
+        self.write_u64(addr, val)?;
+        Ok(true)
+    }
+
+    fn write_exclusive_u128(
+        &mut self,
+        addr: GuestVAddr,
+        val: u128,
+        expected: u128,
+    ) -> Result<bool, CpuMemoryFault> {
+        self.write_exclusive_attempts = self.write_exclusive_attempts.saturating_add(1);
+        let res = self.exclusive_reservation.take();
+        if self.fail_next_write_exclusives > 0 {
+            self.fail_next_write_exclusives = self.fail_next_write_exclusives.saturating_sub(1);
+            return Ok(false);
+        }
+        if res != Some((addr.get(), 16)) || self.read_u128(addr)? != expected {
+            return Ok(false);
+        }
+        self.write_u128(addr, val)?;
+        Ok(true)
+    }
+
+    fn clear_exclusive(&mut self) {
+        self.exclusive_reservation = None;
+        self.clear_exclusive_calls = self.clear_exclusive_calls.saturating_add(1);
+    }
+
+    fn instruction_barrier(&mut self) {}
+
+    fn data_cache_op(&mut self, op: DataCacheOp, addr: GuestVAddr) -> Result<(), CpuMemoryFault> {
+        if op == DataCacheOp::ZeroByVa {
+            assert!(!self.panic_on_dc_zva, "injected panic on DC ZVA");
+            let aligned = GuestVAddr::new(addr.get() & !63);
+            self.write_checked(aligned, &[0_u8; 64])?;
+        }
+        Ok(())
+    }
+
+    fn instruction_cache_op(&mut self, _op: InstructionCacheOp, _addr: GuestVAddr) {}
+
+    fn add_ticks(&mut self, ticks: u64) {
+        self.ticks_added = self.ticks_added.saturating_add(ticks);
+        self.ticks_remaining = self.ticks_remaining.saturating_sub(ticks);
+    }
+
+    fn ticks_remaining(&self) -> u64 {
+        self.ticks_remaining
+    }
+
+    fn cntpct_el0(&self) -> u64 {
+        0
+    }
+
+    fn cntfrq_el0(&self) -> u32 {
+        CNTFRQ_DEFAULT
+    }
+}
+
+#[test]
+fn real_jit_smoke_add_sub_svc_brk_undefined_and_build_id() {
+    let img = load_real_base_image();
+    let build_id_str = std::str::from_utf8(
+        &img.abi_info().build_id[..img
+            .abi_info()
+            .build_id
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(64)],
+    )
+    .unwrap();
+    assert!(
+        build_id_str.starts_with("dynarmic-base/"),
+        "build_id must identify dynarmic-base + compiler, got `{build_id_str}`"
+    );
+
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, 0);
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+
+    let mut env = TestJitEnv::new(100);
+    env.map_page(0x1000, PagePerms::RWX);
+    // 0x1000: ADD X0, X1, #7
+    // 0x1004: SUB X2, X0, #3
+    // 0x1008: SVC #0x21
+    // 0x100C: BRK #0x1234
+    // 0x1010: UDF #0 (0x0000_0000)
+    env.write_insns(
+        0x1000,
+        &[
+            0x9100_1C20,
+            0xD100_0C02,
+            0xD400_0421,
+            0xD422_4680,
+            0x0000_0000,
+        ],
+    );
+
+    let mut ctx = CpuContext {
+        pc: GuestVAddr::new(0x1000),
+        ..CpuContext::default()
+    };
+    ctx.x[1] = 100;
+    core.set_context(&ctx).unwrap();
+
+    assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 0x21 });
+    let after_svc = core.context().unwrap();
+    assert_eq!(after_svc.x[0], 107);
+    assert_eq!(after_svc.x[2], 104);
+    assert_eq!(after_svc.pc, GuestVAddr::new(0x100C));
+
+    assert_eq!(
+        core.run(&mut env),
+        HaltReason::Breakpoint {
+            pc: GuestVAddr::new(0x100C),
+            imm: 0x1234,
+        }
+    );
+
+    // Advance past BRK to UDF #0.
+    let mut ctx2 = core.context().unwrap();
+    ctx2.pc = GuestVAddr::new(0x1010);
+    core.set_context(&ctx2).unwrap();
+    assert_eq!(
+        core.run(&mut env),
+        HaltReason::UndefinedInstruction {
+            pc: GuestVAddr::new(0x1010),
+            opcode: 0x0000_0000,
+        }
+    );
+}
+
+#[test]
+fn real_jit_b3_b5_precise_memory_fault_and_callback_panic_never_execute_sentinel_store() {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, 0);
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+
+    let mut env = TestJitEnv::new(100);
+    env.map_page(0x1000, PagePerms::RWX);
+    env.map_page(0x4000, PagePerms::RW);
+    let sentinel_va = 0x4000_u64;
+    env.write_raw_bytes(sentinel_va, &0xAAAA_BBBB_CCCC_DDDD_u64.to_le_bytes());
+
+    // 0x1000: ADD X0, X0, #1
+    // 0x1004: LDR X4, [X1]   <-- faults (unmapped) or panics
+    // 0x1008: STR X2, [X3]   <-- sentinel store, MUST NOT execute!
+    env.write_insns(0x1000, &[0x9100_0400, 0xF940_0024, 0xF900_0062]);
+
+    // 1. [B3] Precise mid-block MemoryFault: fault_pc == 0x1004, sentinel untouched.
+    let mut ctx = CpuContext {
+        pc: GuestVAddr::new(0x1000),
+        ..CpuContext::default()
+    };
+    ctx.x[1] = 0x9000; // unmapped
+    ctx.x[2] = 0x1111_2222_3333_4444;
+    ctx.x[3] = sentinel_va;
+    core.set_context(&ctx).unwrap();
+
+    assert_eq!(
+        core.run(&mut env),
+        HaltReason::MemoryFault {
+            pc: GuestVAddr::new(0x1004),
+            fault: CpuMemoryFault {
+                addr: GuestVAddr::new(0x9000),
+                size: ByteLen::new(8),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Unmapped,
+            },
+        }
+    );
+    assert_eq!(core.context().unwrap().x[0], 1);
+    assert_eq!(env.read_raw_u64(sentinel_va), 0xAAAA_BBBB_CCCC_DDDD);
+
+    // 2. [B5] Callback panic on LDR + STR [sentinel]: returns FfiCallbackPanic, sentinel untouched.
+    env.map_page(0x5000, PagePerms::RW);
+    env.panic_on_read_addr = Some(0x5000);
+    ctx.x[0] = 0;
+    ctx.x[1] = 0x5000;
+    core.set_context(&ctx).unwrap();
+
+    assert_eq!(
+        core.run(&mut env),
+        HaltReason::InternalFault(InternalFaultKind::FfiCallbackPanic)
+    );
+    assert_eq!(env.read_raw_u64(sentinel_va), 0xAAAA_BBBB_CCCC_DDDD);
+}
+
+#[test]
+fn real_jit_b7_page_boundary_nx_unmapped_cold_hot_and_grant_exec_invalidation() {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, 0);
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+
+    let mut env = TestJitEnv::new(100);
+    env.map_page(0x1000, PagePerms::RWX);
+    // 0x1FFC: ADD X0, X0, #1
+    env.write_insns(0x1FFC, &[0x9100_0400]);
+
+    // 1. Cold cache: 0x2000 is Unmapped.
+    let mut ctx = CpuContext {
+        pc: GuestVAddr::new(0x1FFC),
+        ..CpuContext::default()
+    };
+    core.set_context(&ctx).unwrap();
+    assert_eq!(
+        core.run(&mut env),
+        HaltReason::MemoryFault {
+            pc: GuestVAddr::new(0x2000),
+            fault: CpuMemoryFault {
+                addr: GuestVAddr::new(0x2000),
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Execute,
+                kind: MemoryFaultKind::Unmapped,
+            },
+        }
+    );
+    assert_eq!(core.context().unwrap().x[0], 1);
+
+    // 2. Hot cache with 0x2000 mapped RW (NX -> PermissionDenied): non-speculative re-query reports PermissionDenied!
+    env.map_page(0x2000, PagePerms::RW);
+    env.write_insns(0x2000, &[0x9100_0400, 0xD400_0421]); // ADD X0, X0, #1; SVC #0x21
+    ctx.pc = GuestVAddr::new(0x1FFC);
+    ctx.x[0] = 10;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(
+        core.run(&mut env),
+        HaltReason::MemoryFault {
+            pc: GuestVAddr::new(0x2000),
+            fault: CpuMemoryFault {
+                addr: GuestVAddr::new(0x2000),
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Execute,
+                kind: MemoryFaultKind::PermissionDenied,
+            },
+        }
+    );
+    assert_eq!(core.context().unwrap().x[0], 11);
+
+    // 3. Grant Execute permission on 0x2000 + invalidate_cache_range -> executes cleanly!
+    env.set_perms(0x2000, PagePerms::RWX);
+    core.invalidate_cache_range(GuestVAddr::new(0x1FFC), ByteLen::new(16))
+        .unwrap();
+    ctx.pc = GuestVAddr::new(0x1FFC);
+    ctx.x[0] = 20;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 0x21 });
+    assert_eq!(core.context().unwrap().x[0], 22);
+}
+
+#[test]
+fn real_jit_b8_dc_zva_ro_fault_panic_and_64b_zeroing_success() {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, CONFIG_FLAG_HOOK_DATA_CACHE_OPS);
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+
+    let mut env = TestJitEnv::new(100);
+    env.map_page(0x1000, PagePerms::RWX);
+    env.map_page(0x3000, PagePerms::RO);
+    env.map_page(0x4000, PagePerms::RW);
+    let sentinel_va = 0x4100_u64;
+    env.write_raw_bytes(sentinel_va, &0xDEAD_BEEF_CAFE_BABE_u64.to_le_bytes());
+
+    // 0x1000: DC ZVA, X1
+    // 0x1004: STR X2, [X3]   (sentinel)
+    // 0x1008: SVC #0x55
+    env.write_insns(0x1000, &[0xD50B_7421, 0xF900_0062, 0xD400_0AA1]);
+
+    // 1. RO fault on DC ZVA: precise fault_pc == 0x1000, sentinel untouched.
+    let mut ctx = CpuContext {
+        pc: GuestVAddr::new(0x1000),
+        ..CpuContext::default()
+    };
+    ctx.x[1] = 0x3000;
+    ctx.x[2] = 0x1234_5678_9ABC_DEF0;
+    ctx.x[3] = sentinel_va;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(
+        core.run(&mut env),
+        HaltReason::MemoryFault {
+            pc: GuestVAddr::new(0x1000),
+            fault: CpuMemoryFault {
+                addr: GuestVAddr::new(0x3000),
+                size: ByteLen::new(64),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::PermissionDenied,
+            },
+        }
+    );
+    assert_eq!(env.read_raw_u64(sentinel_va), 0xDEAD_BEEF_CAFE_BABE);
+
+    // 2. Callback panic on DC ZVA: sentinel untouched.
+    env.panic_on_dc_zva = true;
+    ctx.x[1] = 0x4000;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(
+        core.run(&mut env),
+        HaltReason::InternalFault(InternalFaultKind::FfiCallbackPanic)
+    );
+    assert_eq!(env.read_raw_u64(sentinel_va), 0xDEAD_BEEF_CAFE_BABE);
+
+    // 3. Success: zeroes 64 bytes at 0x4000..0x4040 and executes STR + SVC.
+    env.panic_on_dc_zva = false;
+    env.write_raw_bytes(0x4000, &[0xFF_u8; 72]);
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 0x55 });
+    for off in (0..64).step_by(8) {
+        assert_eq!(env.read_raw_u64(0x4000 + off), 0);
+    }
+    // Bytes past 64B line untouched.
+    assert_eq!(env.read_raw_u64(0x4040), u64::MAX);
+    assert_eq!(env.read_raw_u64(sentinel_va), 0x1234_5678_9ABC_DEF0);
+}
+
+#[test]
+fn real_jit_b2_exclusives_ldxr_stxr_ldxp_stxp_clrex_on_nonzero_values() {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, 0);
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+
+    let mut env = TestJitEnv::new(200);
+    env.map_page(0x1000, PagePerms::RWX);
+    env.map_page(0x4000, PagePerms::RW);
+
+    // 1. LDXR X0, [X1]; STXR W4, X2, [X1]; SVC #1
+    env.write_raw_bytes(0x4000, &0x1122_3344_5566_7788_u64.to_le_bytes());
+    env.write_insns(0x1000, &[0xC85F_7C20, 0xC804_7C22, 0xD400_0021]);
+    let mut ctx = CpuContext {
+        pc: GuestVAddr::new(0x1000),
+        ..CpuContext::default()
+    };
+    ctx.x[1] = 0x4000;
+    ctx.x[2] = 0x99AA_BBCC_DDEE_FF00;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 1 });
+    let after = core.context().unwrap();
+    assert_eq!(after.x[0], 0x1122_3344_5566_7788);
+    assert_eq!(
+        after.x[4], 0,
+        "STXR with matching non-zero expected must succeed"
+    );
+    assert_eq!(env.read_raw_u64(0x4000), 0x99AA_BBCC_DDEE_FF00);
+
+    // 2. LDXR X0, [X1] (step), then concurrent external write mutates memory, then STXR fails (W4 == 1).
+    ctx.pc = GuestVAddr::new(0x1000);
+    ctx.x[2] = 0xDEAD_DEAD_DEAD_DEAD;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+    // Simulate concurrent core mutating [0x4000] between LDXR and STXR.
+    env.write_raw_bytes(0x4000, &0x5555_6666_7777_8888_u64.to_le_bytes());
+    assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+    assert_eq!(
+        core.context().unwrap().x[4],
+        1,
+        "STXR must fail when expected diverges"
+    );
+    assert_eq!(env.read_raw_u64(0x4000), 0x5555_6666_7777_8888);
+
+    // 3. LDXR X0, [X1]; CLREX; STXR W4, X2, [X1]; SVC #2 -> W4 == 1 and memory unchanged.
+    env.write_insns(
+        0x1100,
+        &[0xC85F_7C20, 0xD503_3F5F, 0xC804_7C22, 0xD400_0041],
+    );
+    ctx.pc = GuestVAddr::new(0x1100);
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 2 });
+    assert_eq!(
+        core.context().unwrap().x[4],
+        1,
+        "STXR after CLREX must fail"
+    );
+    assert!(env.clear_exclusive_calls >= 1);
+    assert_eq!(env.read_raw_u64(0x4000), 0x5555_6666_7777_8888);
+
+    // 4. 128-bit LDXP X0, X2, [X1]; STXP W4, X5, X6, [X1]; SVC #3 on non-zero 128-bit value.
+    env.write_raw_bytes(0x4010, &0x0102_0304_0506_0708_u64.to_le_bytes());
+    env.write_raw_bytes(0x4018, &0x090A_0B0C_0D0E_0F10_u64.to_le_bytes());
+    env.write_insns(0x1200, &[0xC87F_0820, 0xC824_1825, 0xD400_0061]);
+    ctx.pc = GuestVAddr::new(0x1200);
+    ctx.x[1] = 0x4010;
+    ctx.x[5] = 0xAAAA_BBBB_CCCC_DDDD;
+    ctx.x[6] = 0xEEEE_FFFF_1111_2222;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 3 });
+    let after128 = core.context().unwrap();
+    assert_eq!(after128.x[0], 0x0102_0304_0506_0708);
+    assert_eq!(after128.x[2], 0x090A_0B0C_0D0E_0F10);
+    assert_eq!(
+        after128.x[4], 0,
+        "STXP with matching non-zero 128-bit expected must succeed"
+    );
+    assert_eq!(env.read_raw_u64(0x4010), 0xAAAA_BBBB_CCCC_DDDD);
+    assert_eq!(env.read_raw_u64(0x4018), 0xEEEE_FFFF_1111_2222);
+}
+
+#[test]
+fn real_jit_d5_block_linking_cycle_budget_boundary() {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, 0);
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+
+    let mut env = TestJitEnv::new(5);
+    env.map_page(0x1000, PagePerms::RWX);
+    // 4-instruction linked loop:
+    // 0x1000: ADD X0, X0, #1
+    // 0x1004: ADD X0, X0, #1
+    // 0x1008: ADD X0, X0, #1
+    // 0x100C: B 0x1000 (offset -3 words = 0x17FF_FFFD)
+    env.write_insns(
+        0x1000,
+        &[0x9100_0400, 0x9100_0400, 0x9100_0400, 0x17FF_FFFD],
+    );
+
+    let ctx = CpuContext {
+        pc: GuestVAddr::new(0x1000),
+        ..CpuContext::default()
+    };
+    core.set_context(&ctx).unwrap();
+
+    // Budget = 5, block_len = 4: runs 2 iterations (8 ticks <= budget(5) + block_len(4) = 9) and halts.
+    assert_eq!(core.run(&mut env), HaltReason::TicksExhausted);
+    assert!(
+        env.ticks_added <= 5 + 4,
+        "ticks_added={} exceeded budget+block_len (9)",
+        env.ticks_added
+    );
+    assert!(env.ticks_added >= 4);
+
+    // Budget < block_len (budget = 2, block_len = 4): runs exactly 1 block (4 ticks) and halts.
+    env.ticks_remaining = 2;
+    env.ticks_added = 0;
+    assert_eq!(core.run(&mut env), HaltReason::TicksExhausted);
+    assert_eq!(env.ticks_added, 4);
+}
+
+#[test]
+fn real_jit_d7_lse_retry_vs_self_branch_under_step() {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, 0);
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+
+    let mut env = TestJitEnv::new(100);
+    env.map_page(0x1000, PagePerms::RWX);
+    env.map_page(0x4000, PagePerms::RW);
+
+    // 1. LSE LDADD X0, X2, [X1] with 1 transient write_exclusive contention failure:
+    //    under Step(), retries internally and completes atomically with PC = 0x1004!
+    env.write_raw_bytes(0x4000, &40_u64.to_le_bytes());
+    env.write_insns(0x1000, &[0xF820_0022]); // LDADD X0, X2, [X1]
+    env.fail_next_write_exclusives = 1;
+    let mut ctx = CpuContext {
+        pc: GuestVAddr::new(0x1000),
+        ..CpuContext::default()
+    };
+    ctx.x[0] = 2;
+    ctx.x[1] = 0x4000;
+    core.set_context(&ctx).unwrap();
+
+    assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+    let after_lse = core.context().unwrap();
+    assert_eq!(
+        after_lse.pc,
+        GuestVAddr::new(0x1004),
+        "LSE must complete and advance PC"
+    );
+    assert_eq!(after_lse.x[2], 40, "LDADD must return prior memory value");
+    assert_eq!(
+        env.read_raw_u64(0x4000),
+        42,
+        "LDADD must atomically add operand"
+    );
+    assert_eq!(
+        env.write_exclusive_attempts, 2,
+        "must have retried once after transient contention"
+    );
+
+    // 2. Architectural self-branch `B .` at 0x1010 under Step():
+    //    executes once and returns StepComplete with PC == 0x1010!
+    env.write_insns(0x1010, &[0x1400_0000]); // B .
+    ctx.pc = GuestVAddr::new(0x1010);
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+    assert_eq!(core.context().unwrap().pc, GuestVAddr::new(0x1010));
+}
+
+#[test]
+fn real_jit_d1_fpcr_fpsr_x64_masking_and_b6_ucvtf_without_avx512f() {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let mut cfg = base_config(&mon, 0);
+    // Disable AVX512F to force the non-AVX512F branch path in EmitFPFixedU64ToSingle (`[B6]`).
+    cfg.host_feature_mask = HOST_FEATURE_AVX512F;
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Verify).unwrap();
+
+    // [D1] FPCR / FPSR x64 masking round-trip.
+    let ctx = CpuContext {
+        pc: GuestVAddr::new(0x1000),
+        fpcr: Fpcr::new(0xFFFF_FFFF),
+        fpsr: Fpsr::new(0xFFFF_FFFF),
+        ..CpuContext::default()
+    };
+    core.set_context(&ctx).unwrap();
+    let got = core.context().unwrap();
+    assert_eq!(got.fpcr.raw(), 0x07C8_9F00, "x64 dynarmic FPCR mask");
+    assert_eq!(got.fpsr.raw(), 0x0800_009F, "x64 dynarmic FPSR mask");
+
+    // [B6] UCVTF S0, X0 with bit 63 = 0 and bit 63 = 1 under RegAlloc branch guard + !AVX512F.
+    let mut env = TestJitEnv::new(100);
+    env.map_page(0x1000, PagePerms::RWX);
+    // 0x1000: UCVTF S0, X0 (0x9E23_0000); UCVTF S1, X1 (0x9E23_0021); SVC #0x77
+    env.write_insns(0x1000, &[0x9E23_0000, 0x9E23_0021, 0xD400_0EE1]);
+
+    let mut ctx_fp = CpuContext {
+        pc: GuestVAddr::new(0x1000),
+        ..CpuContext::default()
+    };
+    ctx_fp.x[0] = 123_456_789_u64; // bit 63 == 0
+    ctx_fp.x[1] = 0x8000_0000_0000_0100_u64; // bit 63 == 1
+    core.set_context(&ctx_fp).unwrap();
+    assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 0x77 });
+
+    let after = core.context().unwrap();
+    let s0_bits = u32::try_from(after.v[0] & 0xFFFF_FFFF).unwrap();
+    let s1_bits = u32::try_from(after.v[1] & 0xFFFF_FFFF).unwrap();
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "UCVTF S, X intentionally converts u64 to nearest IEEE-754 f32"
+    )]
+    let expected_s0 = (123_456_789_u64 as f32).to_bits();
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "UCVTF S, X intentionally converts bit-63-set u64 to nearest IEEE-754 f32"
+    )]
+    let expected_s1 = (0x8000_0000_0000_0100_u64 as f32).to_bits();
+    assert_eq!(s0_bits, expected_s0);
+    assert_eq!(s1_bits, expected_s1);
+}
+
+#[test]
+fn real_jit_r5_validation_proofs_on_real_base_image() {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+
+    // Exact rejects check_halt_on_memory_access == 0.
+    let mut bad = base_config(&mon, 0);
+    bad.check_halt_on_memory_access = 0;
+    assert!(matches!(
+        DynarmicA64::<TestJitEnv>::new(img.clone(), &mon, &bad, CoreExecutionMode::Exact),
+        Err(DynarmicCoreError::Validation(_))
+    ));
+
+    // Verify rejects enable_cycle_counting == 0.
+    let mut bad_cycles = base_config(&mon, 0);
+    bad_cycles.enable_cycle_counting = 0;
+    assert!(matches!(
+        DynarmicA64::<TestJitEnv>::new(img.clone(), &mon, &bad_cycles, CoreExecutionMode::Verify),
+        Err(DynarmicCoreError::Validation(_))
+    ));
+
+    // Fast rejects FASTMEM_EXCLUSIVE_ACCESS with null fastmem_arena_ptr.
+    let bad_fastmem = base_config(&mon, CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS);
+    assert!(matches!(
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &bad_fastmem, CoreExecutionMode::Fast),
+        Err(DynarmicCoreError::Validation(_))
+    ));
+}

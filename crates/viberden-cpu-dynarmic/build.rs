@@ -17,6 +17,9 @@ fn main() -> ExitCode {
     println!("cargo:rerun-if-changed=include/viberden_dynarmic_v1.h");
     println!("cargo:rerun-if-changed=bridge/CMakeLists.txt");
     println!("cargo:rerun-if-changed=bridge/smoke/viberden_dynarmic_smoke.cpp");
+    println!("cargo:rerun-if-changed=bridge/dynarmic_bridge.cpp");
+    println!("cargo:rerun-if-changed=bridge/compat");
+    println!("cargo:rerun-if-changed=third_party/dynarmic-base");
 
     let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR").map(PathBuf::from) else {
         eprintln!("viberden-cpu-dynarmic build.rs: missing CARGO_MANIFEST_DIR");
@@ -55,9 +58,11 @@ fn main() -> ExitCode {
         .args([
             "--config",
             cmake_config,
+            "--parallel",
             "--target",
             "viberden_dynarmic_smoke",
             "viberden_dynarmic_smoke_broken",
+            "viberden_dynarmic_base",
         ])
         .status()
         .is_ok_and(|s| s.success());
@@ -87,25 +92,32 @@ fn main() -> ExitCode {
 
     let mut smoke_path: Option<&str> = None;
     let mut broken_path: Option<&str> = None;
+    let mut base_path: Option<&str> = None;
     for line in artifacts_raw.lines() {
         if let Some(val) = line.strip_prefix("SMOKE=") {
             smoke_path = Some(val.trim());
         } else if let Some(val) = line.strip_prefix("SMOKE_BROKEN=") {
             broken_path = Some(val.trim());
+        } else if let Some(val) = line.strip_prefix("BASE=") {
+            base_path = Some(val.trim());
         }
     }
 
-    let (Some(smoke), Some(broken)) = (smoke_path, broken_path) else {
-        eprintln!("viberden-cpu-dynarmic build.rs: missing SMOKE or SMOKE_BROKEN entries");
+    let (Some(smoke), Some(broken), Some(base)) = (smoke_path, broken_path, base_path) else {
+        eprintln!("viberden-cpu-dynarmic build.rs: missing SMOKE, SMOKE_BROKEN, or BASE entries");
         return ExitCode::FAILURE;
     };
-    if !PathBuf::from(smoke).is_file() || !PathBuf::from(broken).is_file() {
-        eprintln!("viberden-cpu-dynarmic build.rs: built smoke artifacts not found on disk");
+    if !PathBuf::from(smoke).is_file()
+        || !PathBuf::from(broken).is_file()
+        || !PathBuf::from(base).is_file()
+    {
+        eprintln!("viberden-cpu-dynarmic build.rs: built bridge artifacts not found on disk");
         return ExitCode::FAILURE;
     }
 
     println!("cargo:rustc-env=VIBERDEN_DYNARMIC_CXX_COMPILER={compiler}");
     println!("cargo:rustc-env=VIBERDEN_DYNARMIC_SMOKE_LIB={smoke}");
     println!("cargo:rustc-env=VIBERDEN_DYNARMIC_SMOKE_BROKEN_LIB={broken}");
+    println!("cargo:rustc-env=VIBERDEN_DYNARMIC_BASE_LIB={base}");
     ExitCode::SUCCESS
 }

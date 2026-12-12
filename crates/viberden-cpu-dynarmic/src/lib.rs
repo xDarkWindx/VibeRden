@@ -7,6 +7,8 @@ pub mod abi;
 pub mod convert;
 pub mod library;
 pub(crate) mod os_loader;
+#[cfg(test)]
+mod real_jit_tests;
 pub mod trampoline;
 pub(crate) mod wake;
 
@@ -15,7 +17,6 @@ use std::error::Error;
 use std::ffi::c_void;
 use std::fmt;
 use std::marker::PhantomData;
-#[cfg(test)]
 use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
@@ -60,6 +61,12 @@ use wake::DynarmicWakeState;
 #[must_use]
 pub const fn bridge_cxx_compiler() -> &'static str {
     env!("VIBERDEN_DYNARMIC_CXX_COMPILER")
+}
+
+/// Returns the absolute path to the built `viberden_dynarmic_base` shared library (`1.2.1b`).
+#[must_use]
+pub fn base_library_path() -> &'static Path {
+    Path::new(env!("VIBERDEN_DYNARMIC_BASE_LIB"))
 }
 
 #[cfg(test)]

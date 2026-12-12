@@ -710,7 +710,13 @@ bool EmitTerminalImpl(A64EmitX64& e, IR::Term::LinkBlock terminal, IR::LocationD
     return true;
 }
 
-bool EmitTerminalImpl(A64EmitX64& e, IR::Term::LinkBlockFast terminal, IR::LocationDescriptor, bool is_single_step) {
+bool EmitTerminalImpl(A64EmitX64& e, IR::Term::LinkBlockFast terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
+    // Under cycle counting or backward branches, check halt_reason and cycle budget so tight
+    // `B loop` blocks cannot spin past the budget or mask PAUSE/STOP (`[D5]`).
+    if (e.conf.enable_cycle_counting ||
+        A64::LocationDescriptor{terminal.next}.PC() <= A64::LocationDescriptor{initial_location}.PC()) {
+        return EmitTerminalImpl(e, IR::Term::LinkBlock{terminal.next}, initial_location, is_single_step);
+    }
     if (e.conf.HasOptimization(OptimizationFlag::BlockLinking) && !is_single_step) {
         e.AddPatchLocation(terminal.next, EmitX64::PatchKind::Jmp);
         if (auto next_bb = e.GetBasicBlock(terminal.next)) {

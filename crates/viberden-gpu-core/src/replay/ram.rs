@@ -252,20 +252,26 @@ pub(super) fn backings_overlap(a: &[(GuestPAddr, ByteLen)], b: &[(GuestPAddr, By
 /// Sorts a local copy of `(start, end)` intervals so the caller's virtual segment order is never
 /// mutated; touching boundaries (`prev_end == cur_start`) and empty segments do not overlap.
 pub(super) fn backing_has_internal_overlap(segments: &[(GuestPAddr, ByteLen)]) -> bool {
-    let mut intervals: Vec<(u64, u64)> = Vec::with_capacity(segments.len());
-    for &(pa, len) in segments {
-        let start = pa.get();
-        let Some(end) = start.checked_add(len.get()) else {
-            return true;
-        };
-        if start < end {
-            intervals.push((start, end));
+    match segments {
+        [] => false,
+        &[(pa, len)] => pa.get().checked_add(len.get()).is_none(),
+        many => {
+            let mut intervals: Vec<(u64, u64)> = Vec::with_capacity(many.len());
+            for &(pa, len) in many {
+                let start = pa.get();
+                let Some(end) = start.checked_add(len.get()) else {
+                    return true;
+                };
+                if start < end {
+                    intervals.push((start, end));
+                }
+            }
+            intervals.sort_unstable();
+            intervals.windows(2).any(
+                |pair| matches!(pair, [(_, prev_end), (cur_start, _)] if *prev_end > *cur_start),
+            )
         }
     }
-    intervals.sort_unstable();
-    intervals
-        .windows(2)
-        .any(|pair| matches!(pair, [(_, prev_end), (cur_start, _)] if *prev_end > *cur_start))
 }
 
 #[cfg(test)]
@@ -679,7 +685,11 @@ mod tests {
             seg(0x30800, 0x1000),
         ]));
 
-        // Arithmetic overflow in start + len fails closed as overlap.
+        // Arithmetic overflow in start + len fails closed as overlap (single and multi-segment).
         assert!(backing_has_internal_overlap(&[seg(u64::MAX, 1)]));
+        assert!(backing_has_internal_overlap(&[
+            seg(0x1000, 0x100),
+            seg(u64::MAX, 1),
+        ]));
     }
 }

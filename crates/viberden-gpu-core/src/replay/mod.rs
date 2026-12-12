@@ -325,11 +325,13 @@ impl TraceReplaySession {
     }
 
     fn lookup_image_handle(&self, key: &ImageBackingKey) -> Result<Option<ImageHandle>, E> {
-        if backing_has_internal_overlap(&key.segments) {
-            return Err(E::ResourceError("self-overlapping physical image backing"));
-        }
+        // Every entry in `self.images.by_key` passed internal/external overlap validation on insert,
+        // so exact cache hits avoid allocating and sorting backing intervals.
         if let Some(&h) = self.images.by_key.get(key) {
             return Ok(Some(h));
+        }
+        if backing_has_internal_overlap(&key.segments) {
+            return Err(E::ResourceError("self-overlapping physical image backing"));
         }
         if self
             .images

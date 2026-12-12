@@ -2,7 +2,7 @@
 
 Arquivo de passagem descartável da Etapa 1.0 (`git rm` ao encerrar a preparação da Fase 1).
 Branch isolada: `feat/phase1-contracts` em `E:\GitRepos\VibeRden-wt\phase1-integ` (rebasada em `origin/dev` `c4d7de9`; `E:\GitRepos\VibeRden` na `dev` intacto).
-**Estado:** Todos os 6 lotes (`1.0.1`–`1.0.6`) implementados, mutados (`0 missed`), revisados por revisores independentes (`0 [B]`) e verificados no `cargo xtask check` 6/6, com todos os bloqueantes externos **`[B1]`–`[B9]`**, **`[R1]`–`[R8]`** e observações **`[D1]`–`[D7]`** fechados sobre `origin/revisar/fase1-contratos`.
+**Estado:** Todos os 6 lotes (`1.0.1`–`1.0.6`) implementados, mutados (`0 missed`) e verificados em `origin/revisar/fase1-contratos`; `1.0.1`, `1.0.2`, `1.0.4`, `1.0.5` e `R1`–`R4`/`R6`/`R7` aprovados no parecer `8d5c3d8`, com os ajustes finais de `R5` e `R8` aplicados no delta sobre `6fd34bd`.
 
 ## Sumário
 
@@ -185,7 +185,7 @@ Ao compilar `dynarmic-base` na Rodada 1 (Frente B), aplicam-se sobre `Vibeden@3c
 
 ### 4.3 Tabela de 18 símbolos C e `DynarmicWakeState`
 - **18 símbolos:** `abi_info`, `opt_bit_by_name`, `monitor_create`, `monitor_destroy`, `monitor_clear`, `monitor_clear_processor`, `create`, `destroy`, `run`, `step`, `halt_execution` (`UserDefined1` apenas), `clear_halt` (`UserDefined1` apenas), `get_context`, `set_context`, `set_tpidrro_el0`, `invalidate_cache_range`, `clear_cache`, `clear_exclusive_state`.
-- **`DynarmicWakeState` (`WakeStateCore<StdWakeSync>`, `impl InterruptWake`, `[R6]`):** `handle: AtomicPtr`, `state: AtomicU64` (`bit 63 = CLOSING_BIT`, `bits 0..62 = in_flight`), `drop_wait: (Mutex<bool>, Condvar)` só no caminho frio de `Drop`; zera `handle` somente após `in_flight == 0` — **mesma máquina de estados verificada exaustivamente com 4 modelos `loom::model` (`LoomWakeSync`) em `cargo test`**.
+- **`DynarmicWakeState` (`WakeStateCore<StdWakeSync>`, `impl InterruptWake`, `[R6]`):** `handle: AtomicPtr`, `state: AtomicU64` (`bit 63 = CLOSING_BIT`, `bits 0..62 = in_flight`), `drop_wait: (Mutex<bool>, Condvar)` só no caminho frio de `Drop`; zera `handle` somente após `in_flight == 0` — **mesma máquina de estados verificada com 4 modelos `loom` (`LoomWakeSync`) em `cargo test` (3 modelos sem limite de preempções e o modelo de dois produtores com `preemption_bound = 2`, `wake.rs:696-699`)**.
 - **Ordem estrita de destruição na `Session`:** `DynarmicA64` (todos os núcleos em `StoppingProducers`) → `viberden_dynarmic_monitor_destroy` (`Arc<ExclusiveMonitorInner>`) → `GuestMemory` (`DrainingBackend`/`Stopped`). `viberden-host-mem` não instala VEH/`sigaction` (§6.3 item 4).
 
 ---

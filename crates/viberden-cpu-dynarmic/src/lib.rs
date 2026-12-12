@@ -2708,6 +2708,7 @@ mod tests {
     fn smoke_shared_library_full_lifecycle_and_compiler_metadata() {
         let compiler = bridge_cxx_compiler();
         assert_ne!(compiler.trim(), "");
+        assert_eq!(compiler, env!("VIBERDEN_DYNARMIC_CXX_COMPILER"));
 
         let registry = ImageRegistry::new();
         let img = registry

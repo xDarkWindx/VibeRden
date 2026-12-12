@@ -129,6 +129,9 @@ template<>
 
     const Xbyak::Reg64 page = ctx.reg_alloc.ScratchGpr(code);
     const Xbyak::Reg64 tmp = ctx.conf.absolute_offset_page_table && ctx.conf.page_table_pointer_mask == 0 ? page : ctx.reg_alloc.ScratchGpr(code);
+    const bool needs_bmi2_bit_count = unused_top_bits != 0 && ctx.conf.silently_mirror_page_table && valid_page_index_bits >= 32 && code.HasHostFeature(HostFeature::BMI2);
+    // Allocate scratch before EmitDetectMisalignedVAddr branches so spills never land on a conditional path (`4bcd3ca3`, `[B6]`).
+    const Xbyak::Reg64 bit_count = needs_bmi2_bit_count ? ctx.reg_alloc.ScratchGpr(code) : page;
 
     EmitDetectMisalignedVAddr(code, ctx, bitsize, abort, vaddr, tmp);
 
@@ -138,7 +141,6 @@ template<>
     } else if (ctx.conf.silently_mirror_page_table) {
         if (valid_page_index_bits >= 32) {
             if (code.HasHostFeature(HostFeature::BMI2)) {
-                const Xbyak::Reg64 bit_count = ctx.reg_alloc.ScratchGpr(code);
                 code.mov(bit_count, unused_top_bits);
                 code.bzhi(tmp, vaddr, bit_count);
                 code.shr(tmp, int(page_table_const_bits));

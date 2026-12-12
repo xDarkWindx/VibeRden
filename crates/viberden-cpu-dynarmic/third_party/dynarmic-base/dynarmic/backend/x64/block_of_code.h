@@ -39,7 +39,7 @@ struct RunCodeCallbacks {
 
 class BlockOfCode final : public Xbyak::CodeGenerator {
 public:
-    BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp);
+    BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp, u64 host_feature_mask = 0);
     BlockOfCode(const BlockOfCode&) = delete;
 
     /// Call when external emitters have finished emitting their preludes.
@@ -167,6 +167,77 @@ public:
     JitStateInfo GetJitStateInfo() const { return jsi; }
 
     bool HasHostFeature(HostFeature feature) const noexcept;
+    static u64 SupportedHostFeatureMask() noexcept;
+
+    /// Verification guard (`97e7c73d`, `[B6]`): tracks forward branches opened inside the current
+    /// IR instruction so RegAlloc throws `Dynarmic::RegAllocBranchGuardError` if any allocation,
+    /// spill, or relocation occurs while a conditional branch is open.
+    void SetOpenBranchGuard(bool enable) noexcept {
+        open_branch_guard = enable;
+        open_inst_label_count = 0;
+        open_inst_label_overflow = false;
+    }
+    [[nodiscard]] bool HasOpenInstBranch() const noexcept {
+        return open_branch_guard && (open_inst_label_count != 0 || open_inst_label_overflow);
+    }
+    void ResetInstBranchGuard() noexcept {
+        if (open_branch_guard) [[unlikely]] {
+            open_inst_label_count = 0;
+            open_inst_label_overflow = false;
+        }
+    }
+
+    using Xbyak::CodeGenerator::L;
+    void L(Xbyak::Label& label) {
+        if (open_branch_guard) [[unlikely]] {
+            NoteLabelDefined(label);
+        }
+        Xbyak::CodeGenerator::L(label);
+    }
+
+#define DYNARMIC_TRACK_JCC(name)                                                       \
+    using Xbyak::CodeGenerator::name;                                                  \
+    void name(const Xbyak::Label& label, LabelType type = T_AUTO) {                    \
+        if (open_branch_guard) [[unlikely]] {                                          \
+            const bool was_defined = label.isDefined();                                \
+            Xbyak::CodeGenerator::name(label, type);                                   \
+            NoteForwardBranch(label, was_defined);                                     \
+            return;                                                                    \
+        }                                                                              \
+        Xbyak::CodeGenerator::name(label, type);                                       \
+    }
+    DYNARMIC_TRACK_JCC(jmp)
+    DYNARMIC_TRACK_JCC(ja)
+    DYNARMIC_TRACK_JCC(jae)
+    DYNARMIC_TRACK_JCC(jb)
+    DYNARMIC_TRACK_JCC(jbe)
+    DYNARMIC_TRACK_JCC(jc)
+    DYNARMIC_TRACK_JCC(je)
+    DYNARMIC_TRACK_JCC(jg)
+    DYNARMIC_TRACK_JCC(jge)
+    DYNARMIC_TRACK_JCC(jl)
+    DYNARMIC_TRACK_JCC(jle)
+    DYNARMIC_TRACK_JCC(jna)
+    DYNARMIC_TRACK_JCC(jnae)
+    DYNARMIC_TRACK_JCC(jnb)
+    DYNARMIC_TRACK_JCC(jnbe)
+    DYNARMIC_TRACK_JCC(jnc)
+    DYNARMIC_TRACK_JCC(jne)
+    DYNARMIC_TRACK_JCC(jng)
+    DYNARMIC_TRACK_JCC(jnge)
+    DYNARMIC_TRACK_JCC(jnl)
+    DYNARMIC_TRACK_JCC(jnle)
+    DYNARMIC_TRACK_JCC(jno)
+    DYNARMIC_TRACK_JCC(jnp)
+    DYNARMIC_TRACK_JCC(jns)
+    DYNARMIC_TRACK_JCC(jnz)
+    DYNARMIC_TRACK_JCC(jo)
+    DYNARMIC_TRACK_JCC(jp)
+    DYNARMIC_TRACK_JCC(jpe)
+    DYNARMIC_TRACK_JCC(jpo)
+    DYNARMIC_TRACK_JCC(js)
+    DYNARMIC_TRACK_JCC(jz)
+#undef DYNARMIC_TRACK_JCC
 
 private:
     using RunCodeFuncType = HaltReason (*)(void*, CodePtr);
@@ -184,6 +255,44 @@ private:
     size_t committed_size = 0;
 #endif
     bool prelude_complete = false;
+    HostFeature effective_features{};
+    bool open_branch_guard = false;
+    bool open_inst_label_overflow = false;
+    size_t open_inst_label_count = 0;
+    std::array<int, 16> open_inst_labels{};
+
+    void NoteForwardBranch(const Xbyak::Label& label, bool was_defined) noexcept {
+        if (was_defined) {
+            return;
+        }
+        const int id = label.getId();
+        if (id == 0) {
+            return;
+        }
+        for (size_t i = 0; i < open_inst_label_count; ++i) {
+            if (open_inst_labels[i] == id) {
+                return;
+            }
+        }
+        if (open_inst_label_count < open_inst_labels.size()) {
+            open_inst_labels[open_inst_label_count++] = id;
+        } else {
+            open_inst_label_overflow = true;
+        }
+    }
+
+    void NoteLabelDefined(const Xbyak::Label& label) noexcept {
+        const int id = label.getId();
+        if (id == 0) {
+            return;
+        }
+        for (size_t i = 0; i < open_inst_label_count; ++i) {
+            if (open_inst_labels[i] == id) {
+                open_inst_labels[i] = open_inst_labels[--open_inst_label_count];
+                return;
+            }
+        }
+    }
 
     void GenRunCode(std::function<void(BlockOfCode&)> rcp);
 };

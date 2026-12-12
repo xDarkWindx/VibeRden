@@ -62,7 +62,7 @@ struct Jit::Impl final {
 public:
     Impl(Jit* jit, UserConfig conf)
         : conf(conf)
-        , block_of_code(GenRunCodeCallbacks(conf.callbacks, &GetCurrentBlockThunk, this, conf), JitStateInfo{jit_state}, conf.code_cache_size, GenRCP(conf))
+        , block_of_code(GenRunCodeCallbacks(conf.callbacks, &GetCurrentBlockThunk, this, conf), JitStateInfo{jit_state}, conf.code_cache_size, GenRCP(conf), conf.host_feature_mask)
         , emitter(block_of_code, conf, jit)
         , polyfill_options(GenPolyfillOptions(block_of_code))
     {
@@ -71,10 +71,16 @@ public:
 
     ~Impl() = default;
 
+    struct ExecutingGuard {
+        bool& flag;
+        explicit ExecutingGuard(bool& f) noexcept : flag(f) { flag = true; }
+        ~ExecutingGuard() noexcept { flag = false; }
+    };
+
     HaltReason Run() {
         ASSERT(!is_executing);
         PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
-        is_executing = true;
+        ExecutingGuard guard{is_executing};
         // TODO: Check code alignment
         const CodePtr current_code_ptr = [this] {
             // RSB optimization
@@ -87,17 +93,15 @@ public:
         }();
         const HaltReason hr = block_of_code.RunCode(&jit_state, current_code_ptr);
         PerformRequestedCacheInvalidation(hr);
-        is_executing = false;
         return hr;
     }
 
     HaltReason Step() {
         ASSERT(!is_executing);
         PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
-        is_executing = true;
+        ExecutingGuard guard{is_executing};
         const HaltReason hr = block_of_code.StepCode(&jit_state, GetCurrentSingleStep());
         PerformRequestedCacheInvalidation(hr);
-        is_executing = false;
         return hr;
     }
 

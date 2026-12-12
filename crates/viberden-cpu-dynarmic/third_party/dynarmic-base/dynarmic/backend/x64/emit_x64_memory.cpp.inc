@@ -250,9 +250,15 @@ void AxxEmitX64::EmitExclusiveReadMemory(AxxEmitContext& ctx, IR::Inst* inst) {
             code.mfence();
         }
         code.CallLambda([](AxxUserConfig& conf, Axx::VAddr vaddr) -> T {
-            return conf.global_monitor->ReadAndMark<T>(conf.processor_id, vaddr, [&]() -> T {
-                return (conf.callbacks->*callback)(vaddr, bitsize / CHAR_BIT);
-            });
+            if constexpr (bitsize == 8) {
+                return conf.callbacks->MemoryReadExclusive8(vaddr);
+            } else if constexpr (bitsize == 16) {
+                return conf.callbacks->MemoryReadExclusive16(vaddr);
+            } else if constexpr (bitsize == 32) {
+                return conf.callbacks->MemoryReadExclusive32(vaddr);
+            } else {
+                return conf.callbacks->MemoryReadExclusive64(vaddr);
+            }
         });
         code.ZeroExtendFrom(bitsize, code.ABI_RETURN);
     } else {
@@ -269,9 +275,7 @@ void AxxEmitX64::EmitExclusiveReadMemory(AxxEmitContext& ctx, IR::Inst* inst) {
             code.mfence();
         }
         code.CallLambda([](AxxUserConfig& conf, Axx::VAddr vaddr, Vector& ret) {
-            ret = conf.global_monitor->ReadAndMark<Vector>(conf.processor_id, vaddr, [&]() -> Vector {
-                return (conf.callbacks->*callback)(vaddr);
-            });
+            ret = conf.callbacks->MemoryReadExclusive128(vaddr);
         });
         code.movups(result, xword[rsp + ABI_SHADOW_SPACE]);
         ctx.reg_alloc.ReleaseStackSpace(code, 16 + ABI_SHADOW_SPACE);
@@ -309,9 +313,15 @@ void AxxEmitX64::EmitExclusiveWriteMemory(AxxEmitContext& ctx, IR::Inst* inst) {
     if constexpr (bitsize != 128) {
         using T = mcl::unsigned_integer_of_size<bitsize>;
         code.CallLambda([](AxxUserConfig& conf, Axx::VAddr vaddr, T value) -> u32 {
-            return conf.global_monitor->DoExclusiveOperation<T>(conf.processor_id, vaddr, [&](T expected) -> bool {
-                return (conf.callbacks->*callback)(vaddr, value, expected);
-            }) ? 0 : 1;
+            if constexpr (bitsize == 8) {
+                return conf.callbacks->MemoryWriteExclusiveDirect8(vaddr, value) ? 0 : 1;
+            } else if constexpr (bitsize == 16) {
+                return conf.callbacks->MemoryWriteExclusiveDirect16(vaddr, value) ? 0 : 1;
+            } else if constexpr (bitsize == 32) {
+                return conf.callbacks->MemoryWriteExclusiveDirect32(vaddr, value) ? 0 : 1;
+            } else {
+                return conf.callbacks->MemoryWriteExclusiveDirect64(vaddr, value) ? 0 : 1;
+            }
         });
         if (ordered) {
             code.mfence();
@@ -321,9 +331,7 @@ void AxxEmitX64::EmitExclusiveWriteMemory(AxxEmitContext& ctx, IR::Inst* inst) {
         code.lea(code.ABI_PARAM3, ptr[rsp + ABI_SHADOW_SPACE]);
         code.movaps(xword[code.ABI_PARAM3], xmm1);
         code.CallLambda([](AxxUserConfig& conf, Axx::VAddr vaddr, Vector& value) -> u32 {
-            return conf.global_monitor->DoExclusiveOperation<Vector>(conf.processor_id, vaddr, [&](Vector expected) -> bool {
-                return (conf.callbacks->*callback)(vaddr, value, expected);
-            }) ? 0 : 1;
+            return conf.callbacks->MemoryWriteExclusiveDirect128(vaddr, value) ? 0 : 1;
         });
         if (ordered) {
             code.mfence();

@@ -151,44 +151,44 @@ public:
     inline bool IsValueLive(const IR::Inst* inst) const noexcept {
         return !!ValueLocation(inst);
     }
-    inline Xbyak::Reg64 UseGpr(BlockOfCode& code, Argument& arg) noexcept {
+    inline Xbyak::Reg64 UseGpr(BlockOfCode& code, Argument& arg) {
         ASSERT(!arg.allocated);
         arg.allocated = true;
         return HostLocToReg64(UseImpl(code, arg.value, gpr_order));
     }
-    inline Xbyak::Xmm UseXmm(BlockOfCode& code, Argument& arg) noexcept {
+    inline Xbyak::Xmm UseXmm(BlockOfCode& code, Argument& arg) {
         ASSERT(!arg.allocated);
         arg.allocated = true;
         return HostLocToXmm(UseImpl(code, arg.value, xmm_order));
     }
-    inline OpArg UseOpArg(BlockOfCode& code, Argument& arg) noexcept {
+    inline OpArg UseOpArg(BlockOfCode& code, Argument& arg) {
         return UseGpr(code, arg);
     }
-    inline void Use(BlockOfCode& code, Argument& arg, const HostLoc host_loc) noexcept {
+    inline void Use(BlockOfCode& code, Argument& arg, const HostLoc host_loc) {
         ASSERT(!arg.allocated);
         arg.allocated = true;
         UseImpl(code, arg.value, BuildRegSet({host_loc}));
     }
 
-    Xbyak::Reg64 UseScratchGpr(BlockOfCode& code, Argument& arg) noexcept;
-    Xbyak::Xmm UseScratchXmm(BlockOfCode& code, Argument& arg) noexcept;
-    void UseScratch(BlockOfCode& code, Argument& arg, HostLoc host_loc) noexcept;
+    Xbyak::Reg64 UseScratchGpr(BlockOfCode& code, Argument& arg);
+    Xbyak::Xmm UseScratchXmm(BlockOfCode& code, Argument& arg);
+    void UseScratch(BlockOfCode& code, Argument& arg, HostLoc host_loc);
 
-    void DefineValue(BlockOfCode& code, IR::Inst* inst, const Xbyak::Reg& reg) noexcept;
-    void DefineValue(BlockOfCode& code, IR::Inst* inst, Argument& arg) noexcept;
+    void DefineValue(BlockOfCode& code, IR::Inst* inst, const Xbyak::Reg& reg);
+    void DefineValue(BlockOfCode& code, IR::Inst* inst, Argument& arg);
 
     void Release(const Xbyak::Reg& reg) noexcept;
 
-    inline Xbyak::Reg64 ScratchGpr(BlockOfCode& code) noexcept {
+    inline Xbyak::Reg64 ScratchGpr(BlockOfCode& code) {
         return HostLocToReg64(ScratchImpl(code, gpr_order));
     }
-    inline Xbyak::Reg64 ScratchGpr(BlockOfCode& code, const HostLoc desired_location) noexcept {
+    inline Xbyak::Reg64 ScratchGpr(BlockOfCode& code, const HostLoc desired_location) {
         return HostLocToReg64(ScratchImpl(code, BuildRegSet({desired_location})));
     }
-    inline Xbyak::Xmm ScratchXmm(BlockOfCode& code) noexcept {
+    inline Xbyak::Xmm ScratchXmm(BlockOfCode& code) {
         return HostLocToXmm(ScratchImpl(code, xmm_order));
     }
-    inline Xbyak::Xmm ScratchXmm(BlockOfCode& code, HostLoc desired_location) noexcept {
+    inline Xbyak::Xmm ScratchXmm(BlockOfCode& code, HostLoc desired_location) {
         return HostLocToXmm(ScratchImpl(code, BuildRegSet({desired_location})));
     }
 
@@ -199,7 +199,7 @@ public:
         const std::optional<Argument::copyable_reference> arg1 = {},
         const std::optional<Argument::copyable_reference> arg2 = {},
         const std::optional<Argument::copyable_reference> arg3 = {}
-    ) noexcept;
+    );
 
     // TODO: Values in host flags
     void AllocStackSpace(BlockOfCode& code, const size_t stack_space) noexcept;
@@ -225,19 +225,19 @@ private:
 
     HostLoc SelectARegister(std::bitset<32> desired_locations) const noexcept;
     std::optional<HostLoc> ValueLocation(const IR::Inst* value) const noexcept;
-    HostLoc UseImpl(BlockOfCode& code, IR::Value use_value, std::bitset<32> desired_locations) noexcept;
-    HostLoc UseScratchImpl(BlockOfCode& code, IR::Value use_value, std::bitset<32> desired_locations) noexcept;
-    HostLoc ScratchImpl(BlockOfCode& code, std::bitset<32> desired_locations) noexcept;
-    void DefineValueImpl(BlockOfCode& code, IR::Inst* def_inst, HostLoc host_loc) noexcept;
-    void DefineValueImpl(BlockOfCode& code, IR::Inst* def_inst, const IR::Value& use_inst) noexcept;
+    HostLoc UseImpl(BlockOfCode& code, IR::Value use_value, std::bitset<32> desired_locations);
+    HostLoc UseScratchImpl(BlockOfCode& code, IR::Value use_value, std::bitset<32> desired_locations);
+    HostLoc ScratchImpl(BlockOfCode& code, std::bitset<32> desired_locations);
+    void DefineValueImpl(BlockOfCode& code, IR::Inst* def_inst, HostLoc host_loc);
+    void DefineValueImpl(BlockOfCode& code, IR::Inst* def_inst, const IR::Value& use_inst);
 
     HostLoc LoadImmediate(BlockOfCode& code, IR::Value imm, HostLoc host_loc) noexcept;
-    void Move(BlockOfCode& code, HostLoc to, HostLoc from) noexcept;
+    void Move(BlockOfCode& code, HostLoc to, HostLoc from);
     void CopyToScratch(BlockOfCode& code, size_t bit_width, HostLoc to, HostLoc from) noexcept;
-    void Exchange(BlockOfCode& code, HostLoc a, HostLoc b) noexcept;
-    void MoveOutOfTheWay(BlockOfCode& code, HostLoc reg) noexcept;
+    void Exchange(BlockOfCode& code, HostLoc a, HostLoc b);
+    void MoveOutOfTheWay(BlockOfCode& code, HostLoc reg);
 
-    void SpillRegister(BlockOfCode& code, HostLoc loc) noexcept;
+    void SpillRegister(BlockOfCode& code, HostLoc loc);
     HostLoc FindFreeSpill(bool is_xmm) const noexcept;
 
     inline HostLocInfo& LocInfo(const HostLoc loc) noexcept {

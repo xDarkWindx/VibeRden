@@ -13,11 +13,18 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 
 #include "dynarmic/interface/optimization_flags.h"
 
 namespace Dynarmic {
 class ExclusiveMonitor;
+
+/// Thrown when `UserConfig::enable_regalloc_branch_guard` detects a RegAlloc allocation,
+/// spill, or relocation inside an open conditional branch (`[B6]`/`[D6]`).
+struct RegAllocBranchGuardError final : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 }  // namespace Dynarmic
 
 namespace Dynarmic {
@@ -107,6 +114,21 @@ struct UserCallbacks {
     virtual bool MemoryWriteExclusive32(VAddr /*vaddr*/, std::uint32_t /*value*/, std::uint32_t /*expected*/) { return false; }
     virtual bool MemoryWriteExclusive64(VAddr /*vaddr*/, std::uint64_t /*value*/, std::uint64_t /*expected*/) { return false; }
     virtual bool MemoryWriteExclusive128(VAddr /*vaddr*/, Vector /*value*/, Vector /*expected*/) { return false; }
+
+    // Lock-free exclusive callbacks delegating directly to the host exclusive monitor (`[B3 addendum]`).
+    virtual std::uint8_t MemoryReadExclusive8(VAddr vaddr) { return static_cast<std::uint8_t>(MemoryRead(vaddr, 1)); }
+    virtual std::uint16_t MemoryReadExclusive16(VAddr vaddr) { return static_cast<std::uint16_t>(MemoryRead(vaddr, 2)); }
+    virtual std::uint32_t MemoryReadExclusive32(VAddr vaddr) { return static_cast<std::uint32_t>(MemoryRead(vaddr, 4)); }
+    virtual std::uint64_t MemoryReadExclusive64(VAddr vaddr) { return MemoryRead(vaddr, 8); }
+    virtual Vector MemoryReadExclusive128(VAddr vaddr) { return MemoryRead128(vaddr); }
+
+    virtual bool MemoryWriteExclusiveDirect8(VAddr vaddr, std::uint8_t value) { return MemoryWriteExclusive8(vaddr, value, 0); }
+    virtual bool MemoryWriteExclusiveDirect16(VAddr vaddr, std::uint16_t value) { return MemoryWriteExclusive16(vaddr, value, 0); }
+    virtual bool MemoryWriteExclusiveDirect32(VAddr vaddr, std::uint32_t value) { return MemoryWriteExclusive32(vaddr, value, 0); }
+    virtual bool MemoryWriteExclusiveDirect64(VAddr vaddr, std::uint64_t value) { return MemoryWriteExclusive64(vaddr, value, 0); }
+    virtual bool MemoryWriteExclusiveDirect128(VAddr vaddr, Vector value) { return MemoryWriteExclusive128(vaddr, value, Vector{}); }
+
+    virtual void MemoryClearExclusive() {}
 
     // If this callback returns true, the JIT will assume MemoryRead* callbacks will always
     // return the same value at any point in time for this vaddr. The JIT may use this information
@@ -317,6 +339,12 @@ struct UserConfig {
 
     /// Internal use only
     bool very_verbose_debugging_output = false;
+
+    /// Enables the RegAlloc open-branch verification guard (`[B6]`, throws `RegAllocBranchGuardError`).
+    bool enable_regalloc_branch_guard = false;
+
+    /// Bitmask of `HostFeature` bits to disable on the x64 backend (`[B6]`).
+    std::uint64_t host_feature_mask = 0;
 
     inline bool HasOptimization(OptimizationFlag f) const {
         if (!unsafe_optimizations) {

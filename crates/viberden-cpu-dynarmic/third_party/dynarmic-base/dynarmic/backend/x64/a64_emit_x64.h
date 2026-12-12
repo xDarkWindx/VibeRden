@@ -48,7 +48,7 @@ public:
 
     /// Emit host machine code for a basic block with intermediate representation `block`.
     /// @note block is modified.
-    BlockDescriptor Emit(IR::Block& block) noexcept;
+    BlockDescriptor Emit(IR::Block& block);
 
     void ClearCache() override;
 
@@ -140,6 +140,7 @@ public:
     void (*memory_read_128)() = nullptr;
     void (*memory_write_128)() = nullptr;
     void (*memory_exclusive_write_128)() = nullptr;
+    const void* current_block_entrypoint = nullptr;
 };
 
 }  // namespace Dynarmic::Backend::X64

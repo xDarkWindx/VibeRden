@@ -57,6 +57,9 @@ FP::FPCR A64EmitContext::FPCR(bool fpcr_controlled) const {
 
 A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_interface)
         : EmitX64(code), conf(conf), jit_interface{jit_interface} {
+    if (this->conf.enable_regalloc_branch_guard) {
+        code.SetOpenBranchGuard(true);
+    }
     GenMemory128Accessors();
     GenFastmemFallbacks();
     GenTerminalHandlers();
@@ -72,7 +75,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
 
 A64EmitX64::~A64EmitX64() = default;
 
-A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) noexcept {
+A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     if (conf.very_verbose_debugging_output) [[unlikely]] {
         std::puts(IR::DumpBlock(block).c_str());
     }
@@ -92,6 +95,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) noexcept {
     // Start emitting.
     code.align();
     const auto* const entrypoint = code.getCurr();
+    current_block_entrypoint = entrypoint;
     code.mov(code.qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, abi_base_pointer)], rbp);
     code.lea(rbp, code.ptr[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, abi_base_pointer) - 8]);
 
@@ -117,6 +121,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) noexcept {
 #undef A64OPC
     };
 
+    code.ResetInstBranchGuard();
     for (auto& inst : block.instructions) {
         auto const opcode = inst.GetOpcode();
         // Call the relevant Emit* member function.
@@ -138,6 +143,7 @@ a64_branch:
         (this->*a64_handlers[size_t(opcode) - std::size(opcode_handlers)])(ctx, &inst);
 finish_this_inst:
         ctx.reg_alloc.EndOfAllocScope();
+        code.ResetInstBranchGuard();
 #ifndef NDEBUG
         if (conf.very_verbose_debugging_output)
             EmitVerboseDebuggingOutput(reg_alloc);
@@ -526,12 +532,19 @@ void A64EmitX64::EmitA64DataCacheOperationRaised(A64EmitContext& ctx, IR::Inst* 
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ctx.reg_alloc.HostCall(code, nullptr, {}, args[1], args[2]);
     Devirtualize<&A64::UserCallbacks::DataCacheOperationRaised>(conf.callbacks).EmitCall(code);
+    EmitCheckMemoryAbort(ctx, inst);
 }
 
 void A64EmitX64::EmitA64InstructionCacheOperationRaised(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ctx.reg_alloc.HostCall(code, nullptr, {}, args[0], args[1]);
     Devirtualize<&A64::UserCallbacks::InstructionCacheOperationRaised>(conf.callbacks).EmitCall(code);
+    Xbyak::Label skip;
+    code.test(dword[code.ABI_JIT_PTR + offsetof(A64JitState, halt_reason)],
+              static_cast<u32>(HaltReason::MemoryAbort) | static_cast<u32>(HaltReason::UserDefined4));
+    code.jz(skip, code.T_NEAR);
+    code.ForceReturnFromRunCode();
+    code.L(skip);
 }
 
 void A64EmitX64::EmitA64DataSynchronizationBarrier(A64EmitContext&, IR::Inst*) {
@@ -665,6 +678,10 @@ bool EmitTerminalImpl(A64EmitX64& e, IR::Term::LinkBlock terminal, IR::LocationD
     // Used for patches and linking
     if (e.conf.HasOptimization(OptimizationFlag::BlockLinking) && !is_single_step) {
         if (e.conf.enable_cycle_counting) {
+            // Check halt_reason before taking the linked block so UserDefined1..4 are never masked (`[D5]`).
+            Xbyak::Label force_exit;
+            e.code.cmp(dword[e.code.ABI_JIT_PTR + offsetof(A64JitState, halt_reason)], 0);
+            e.code.jne(force_exit);
             e.code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
             e.AddPatchLocation(terminal.next, EmitX64::PatchKind::Jg);
             if (const auto next_bb = e.GetBasicBlock(terminal.next)) {
@@ -672,6 +689,7 @@ bool EmitTerminalImpl(A64EmitX64& e, IR::Term::LinkBlock terminal, IR::LocationD
             } else {
                 e.EmitPatchJg(terminal.next);
             }
+            e.code.L(force_exit);
         } else {
             e.code.cmp(dword[e.code.ABI_JIT_PTR + offsetof(A64JitState, halt_reason)], 0);
             e.AddPatchLocation(terminal.next, EmitX64::PatchKind::Jz);
@@ -748,6 +766,30 @@ bool EmitTerminalImpl(A64EmitX64& e, IR::Term::CheckBit terminal, IR::LocationDe
     e.code.jz(fail);
     e.EmitLeafTerminal(terminal.then_, initial_location, is_single_step);
     e.code.L(fail);
+    // Distinguish internal LSE CAS/LDADD retry (CheckBit{AdvancePC(4), current_location}) from
+    // architectural self-branch `B .` under Step(): retry in-place while no non-Step halt is armed (`[D7]`).
+    if (is_single_step && e.current_block_entrypoint != nullptr) {
+        const auto* then_link = std::get_if<IR::Term::LinkBlock>(&terminal.then_);
+        const auto* else_link = std::get_if<IR::Term::LinkBlock>(&terminal.else_);
+        const u64 initial_pc = A64::LocationDescriptor{initial_location}.PC();
+        if (then_link && else_link &&
+            A64::LocationDescriptor{else_link->next}.PC() == initial_pc &&
+            A64::LocationDescriptor{then_link->next}.PC() == initial_pc + 4) {
+            Xbyak::Label abort_retry;
+            e.code.test(dword[e.code.ABI_JIT_PTR + offsetof(A64JitState, halt_reason)],
+                        ~static_cast<u32>(HaltReason::Step));
+            e.code.jnz(abort_retry);
+            if (e.conf.enable_cycle_counting) {
+                e.code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 1);
+            }
+            e.code.jmp(e.current_block_entrypoint);
+            e.code.L(abort_retry);
+            e.code.mov(rax, initial_pc);
+            e.code.mov(qword[e.code.ABI_JIT_PTR + offsetof(A64JitState, pc)], rax);
+            e.code.ForceReturnFromRunCode();
+            return true;
+        }
+    }
     e.EmitLeafTerminal(terminal.else_, initial_location, is_single_step);
     return true;
 }

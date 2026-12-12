@@ -142,7 +142,7 @@ bool IsUnderRosetta() {
 
 }  // anonymous namespace
 
-BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp)
+BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_code_size, std::function<void(BlockOfCode&)> rcp, u64 host_feature_mask)
     : Xbyak::CodeGenerator(total_code_size
 #ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
         , Xbyak::DontSetProtectRWE
@@ -153,6 +153,7 @@ BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_cod
     , constant_pool(*this, CONSTANT_POOL_SIZE)
     , jsi(jsi)
     , cb(std::move(cb))
+    , effective_features(GetHostFeatures() & ~static_cast<HostFeature>(host_feature_mask))
 {
     EnableWriting();
     EnsureMemoryCommitted(PRELUDE_COMMIT_SIZE);
@@ -160,7 +161,12 @@ BlockOfCode::BlockOfCode(RunCodeCallbacks cb, JitStateInfo jsi, size_t total_cod
 }
 
 bool BlockOfCode::HasHostFeature(HostFeature feature) const noexcept {
-    return (GetHostFeatures() & feature) == feature;
+    return (effective_features & feature) == feature;
+}
+
+u64 BlockOfCode::SupportedHostFeatureMask() noexcept {
+    // Bits 0..=23 correspond to HostFeature::SSSE3 .. HostFeature::FastBMI2.
+    return (1ULL << 24) - 1ULL;
 }
 
 void BlockOfCode::PreludeComplete() {

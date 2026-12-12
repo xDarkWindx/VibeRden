@@ -779,6 +779,18 @@ pub enum PageLedgerError {
     },
     /// Producer write position cannot be `WritePos::ZERO` (reserved as the unlanded sentinel).
     InvalidWritePos,
+    /// Same producer attempted to register an older `(WorkSeq, op_ordinal)` over bytes already
+    /// owned by a newer live write of that same producer (`§7.3`).
+    RegressedWritePos {
+        /// Producer owner attempting the out-of-order regression.
+        owner: ProducerOwner,
+        /// Newer live write position already covering the overlapping bytes.
+        existing_pos: WritePos,
+        /// Older write position attempted by the caller.
+        attempted_pos: WritePos,
+        /// First overlapping guest physical byte address.
+        paddr: GuestPAddr,
+    },
 }
 
 impl From<StaleSpanError> for PageLedgerError {
@@ -841,6 +853,15 @@ impl fmt::Display for PageLedgerError {
                     "producer write_pos cannot be WritePos::ZERO (reserved unlanded sentinel)"
                 )
             }
+            Self::RegressedWritePos {
+                owner,
+                existing_pos,
+                attempted_pos,
+                paddr,
+            } => write!(
+                f,
+                "same-producer write_pos regression at {paddr} for {owner:?}: attempted {attempted_pos} behind live {existing_pos}",
+            ),
         }
     }
 }
@@ -860,7 +881,8 @@ impl Error for PageLedgerError {
             | Self::NotProducerPage { .. }
             | Self::AmbiguousWriteOrder { .. }
             | Self::UnlandedProducerBytes { .. }
-            | Self::InvalidWritePos => None,
+            | Self::InvalidWritePos
+            | Self::RegressedWritePos { .. } => None,
         }
     }
 }
@@ -1448,8 +1470,9 @@ impl PageLedger {
     /// Marks `[paddr, paddr + len)` as a GPU producer for `owner` at lexicographical write position
     /// `write_pos = (WorkSeq, op_ordinal)` with `NoAccess` protection (`§7.2`–`§7.3`).
     ///
-    /// Fails closed with [`PageLedgerError::AmbiguousWriteOrder`] without mutating the ledger if
-    /// any live or already-landed write on overlapping bytes shares the exact same `write_pos`.
+    /// Fails closed without mutating the ledger if any overlapping live or landed write shares the
+    /// exact same `write_pos` ([`PageLedgerError::AmbiguousWriteOrder`]), or if `owner` already
+    /// holds a newer live write on overlapping bytes ([`PageLedgerError::RegressedWritePos`]).
     pub fn mark_gpu_producer_at(
         &mut self,
         owner: ProducerOwner,
@@ -1464,7 +1487,7 @@ impl PageLedger {
         let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
         let range_start = paddr.get();
         let range_end = range_start.saturating_add(len.get());
-        self.check_ambiguous_write_order(
+        self.check_write_order_conflicts(
             owner,
             start_page,
             end_page,
@@ -1510,8 +1533,11 @@ impl PageLedger {
         Ok((tokens, batch))
     }
 
-    /// Marks `[paddr, paddr + len)` as a GPU producer for `owner` at `(work_seq, 0)` with
-    /// `NoAccess` protection (`§7.2`–`§7.3`).
+    /// Marks `[paddr, paddr + len)` as a GPU producer for `owner` at `WritePos::new(work_seq, 0)`
+    /// (`op_ordinal = 0`, single-write-per-submit convenience wrapper, `§7.2`–`§7.3`).
+    ///
+    /// Prefer [`Self::mark_gpu_producer_at`] with explicit `(WorkSeq, op_ordinal)` in new
+    /// integrations that may record multiple writes within the same submit.
     pub fn mark_gpu_producer(
         &mut self,
         owner: ProducerOwner,
@@ -1523,7 +1549,7 @@ impl PageLedger {
         self.mark_gpu_producer_at(owner, paddr, len, WritePos::new(work_seq, 0), fence_seq)
     }
 
-    fn check_ambiguous_write_order(
+    fn check_write_order_conflicts(
         &self,
         owner: ProducerOwner,
         start_page: PageIndex,
@@ -1536,16 +1562,27 @@ impl PageLedger {
         for other_owner in owners {
             if let Some(extents) = self.producer_extents.get(&other_owner) {
                 for ext in extents {
-                    if ext.write_pos == write_pos
-                        && ext.paddr.get() < range_end
-                        && ext.end_paddr() > range_start
-                    {
-                        return Err(PageLedgerError::AmbiguousWriteOrder {
-                            owner,
-                            conflicting_owner: Some(other_owner),
-                            write_pos,
-                            paddr: GuestPAddr::new(ext.paddr.get().max(range_start)),
-                        });
+                    if ext.paddr.get() < range_end && ext.end_paddr() > range_start {
+                        let paddr = GuestPAddr::new(ext.paddr.get().max(range_start));
+                        match ext.write_pos.cmp(&write_pos) {
+                            std::cmp::Ordering::Equal => {
+                                return Err(PageLedgerError::AmbiguousWriteOrder {
+                                    owner,
+                                    conflicting_owner: Some(other_owner),
+                                    write_pos,
+                                    paddr,
+                                });
+                            }
+                            std::cmp::Ordering::Greater if other_owner == owner => {
+                                return Err(PageLedgerError::RegressedWritePos {
+                                    owner,
+                                    existing_pos: ext.write_pos,
+                                    attempted_pos: write_pos,
+                                    paddr,
+                                });
+                            }
+                            std::cmp::Ordering::Greater | std::cmp::Ordering::Less => {}
+                        }
                     }
                 }
             }
@@ -1600,7 +1637,10 @@ impl PageLedger {
     /// Disarms only matching extents of `token.owner` on `token.page` (`Rule 3–4`, `§7.3 Rule 1`),
     /// retiring completed `Landing` markers up to `completed_fence_seq`.
     ///
-    /// For sub-submit `(WorkSeq, op_ordinal)` cutoffs, use [`Self::disarm_gpu_producer_at`].
+    /// Interprets `confirmed_work_seq` conservatively as `WritePos::new(confirmed_work_seq, 0)`
+    /// (matching [`Self::mark_gpu_producer`]) so sub-submit writes at `op_ordinal > 0` are never
+    /// disarmed by a bare `WorkSeq` cutoff, unlike query/ticket helpers which use
+    /// [`WritePos::submit_end`]. Prefer [`Self::disarm_gpu_producer_at`] in new integrations.
     pub fn disarm_gpu_producer(
         &mut self,
         token: ProducerArmToken,
@@ -1635,7 +1675,9 @@ impl PageLedger {
     /// Disarms only matching extents of `token.owner` intersecting `ranges` within `token.page`,
     /// preserving untouched sub-ranges of the same page (`Rule 3–4`, `§7.3 Rule 1`).
     ///
-    /// For sub-submit `(WorkSeq, op_ordinal)` cutoffs, use [`Self::disarm_gpu_producer_ranges_at`].
+    /// Interprets `confirmed_work_seq` conservatively as `WritePos::new(confirmed_work_seq, 0)`
+    /// so sub-submit writes at `op_ordinal > 0` are never disarmed without an explicit [`WritePos`].
+    /// Prefer [`Self::disarm_gpu_producer_ranges_at`] in new integrations.
     pub fn disarm_gpu_producer_ranges(
         &mut self,
         token: ProducerArmToken,
@@ -1937,6 +1979,9 @@ impl PageLedger {
 
     /// Returns merged `[start, end)` intervals inside `[paddr, paddr + len)` whose already-landed
     /// GPU [`WorkSeq`] strictly exceeds `min_work_seq` (`§7.3` Rule 1).
+    ///
+    /// Maps `min_work_seq` to [`WritePos::submit_end`] (`(min_work_seq, u32::MAX)`) to span the
+    /// entire submit. Prefer [`Self::landed_write_pos_intervals_above`] for sub-submit cutoffs.
     pub fn landed_work_seq_intervals_above(
         &self,
         paddr: GuestPAddr,
@@ -1978,6 +2023,9 @@ impl PageLedger {
 
     /// Returns merged `[start, end)` intervals inside `[paddr, paddr + len)` covered by any live
     /// GPU producer extent whose [`WorkSeq`] strictly exceeds `min_work_seq` (`§7.3` Rule 1).
+    ///
+    /// Maps `min_work_seq` to [`WritePos::submit_end`] (`(min_work_seq, u32::MAX)`) to span the
+    /// entire submit. Prefer [`Self::live_producer_intervals_above_pos`] for sub-submit cutoffs.
     pub fn live_producer_intervals_above(
         &self,
         paddr: GuestPAddr,
@@ -2022,6 +2070,10 @@ impl PageLedger {
 
     /// Returns live GPU producer extents of `owner` clipped to `[paddr, paddr + len)` whose
     /// [`WorkSeq`] does not exceed `max_work_seq`, sorted by ascending physical address (`§7.3`).
+    ///
+    /// Maps `max_work_seq` to [`WritePos::submit_end`] (`(max_work_seq, u32::MAX)`) to include all
+    /// sub-submit writes in `max_work_seq`. Prefer [`Self::owner_extents_in_range_at`] for exact
+    /// sub-submit cutoffs.
     pub fn owner_extents_in_range(
         &self,
         owner: ProducerOwner,
@@ -6844,6 +6896,82 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tok_b[0].arm_gen, tok_a[0].arm_gen.saturating_add(1));
+    }
+
+    #[test]
+    fn mark_gpu_producer_at_rejects_same_owner_write_pos_regression_atomically() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(4, host_4k, PageRewatchConfig::Always).unwrap();
+        let prod_a = test_buf_prod(210);
+        let prod_b = test_img_prod(211);
+        let pos_7_2 = WritePos::new(WorkSeq::new(7), 2);
+        let pos_7_1 = WritePos::new(WorkSeq::new(7), 1);
+
+        let (tok_a, _) = ledger
+            .mark_gpu_producer_at(
+                prod_a,
+                GuestPAddr::ZERO,
+                ByteLen::new(128),
+                pos_7_2,
+                GpuFenceSeq::new(10),
+            )
+            .unwrap();
+        let exts_before = ledger
+            .owner_extents_on_page(PageIndex::ZERO, prod_a)
+            .unwrap();
+
+        // Same owner attempting an older WritePos on overlapping bytes fails closed without mutating ledger or arm_gen.
+        let err = ledger
+            .mark_gpu_producer_at(
+                prod_a,
+                GuestPAddr::new(32),
+                ByteLen::new(64),
+                pos_7_1,
+                GpuFenceSeq::new(9),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            PageLedgerError::RegressedWritePos {
+                owner: prod_a,
+                existing_pos: pos_7_2,
+                attempted_pos: pos_7_1,
+                paddr: GuestPAddr::new(32),
+            }
+        );
+        assert!(err.to_string().contains("(7, 1)"));
+        assert!(err.to_string().contains("(7, 2)"));
+        assert!(err.source().is_none());
+        assert_eq!(
+            ledger
+                .owner_extents_on_page(PageIndex::ZERO, prod_a)
+                .unwrap(),
+            exts_before
+        );
+
+        // Non-overlapping bytes of the same owner and overlapping bytes of a different owner remain allowed;
+        // arm_gen advances by only +1 proving the rejected call did not consume an arm_gen.
+        let (tok_adj, _) = ledger
+            .mark_gpu_producer_at(
+                prod_a,
+                GuestPAddr::new(128),
+                ByteLen::new(64),
+                pos_7_1,
+                GpuFenceSeq::new(9),
+            )
+            .unwrap();
+        assert_eq!(tok_adj[0].arm_gen, tok_a[0].arm_gen.saturating_add(1));
+
+        let (tok_other, _) = ledger
+            .mark_gpu_producer_at(
+                prod_b,
+                GuestPAddr::ZERO,
+                ByteLen::new(64),
+                pos_7_1,
+                GpuFenceSeq::new(9),
+            )
+            .unwrap();
+        assert_eq!(tok_other[0].arm_gen, tok_adj[0].arm_gen.saturating_add(1));
     }
 
     #[test]

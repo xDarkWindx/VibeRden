@@ -40,6 +40,30 @@ const fn fault(addr: GuestVAddr, len: ByteLen, kind: CoherenceFaultKind) -> Gues
     GuestAccessError::CoherenceFault { addr, len, kind }
 }
 
+fn validate_exclusive_access(
+    addr: GuestVAddr,
+    len_usize: usize,
+) -> Result<ByteLen, GuestAccessError> {
+    let len_u64 = match len_usize {
+        1 => 1_u64,
+        2 => 2_u64,
+        4 => 4_u64,
+        8 => 8_u64,
+        16 => 16_u64,
+        _ => {
+            let len = ByteLen::new(u64::try_from(len_usize).unwrap_or(u64::MAX));
+            return Err(fault(addr, len, CoherenceFaultKind::Other));
+        }
+    };
+    if (addr.get() & len_u64.wrapping_sub(1)) != 0 {
+        return Err(GuestAccessError::Alignment {
+            addr,
+            required_align: len_usize,
+        });
+    }
+    Ok(ByteLen::new(len_u64))
+}
+
 const fn emulator_write_kind_for_writer(writer: WriterId) -> EmulatorWriteKind {
     match writer {
         WriterId::CpuCore(_) => EmulatorWriteKind::CpuTrapWrite,
@@ -668,6 +692,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         dst: &mut [u8],
         segments: &mut Vec<GuestMappedSegment>,
     ) -> Result<(), GuestAccessError> {
+        let _ = validate_exclusive_access(addr, dst.len())?;
         self.read_bytes_internal(addr, dst, true, false, Some(core_id), segments)
     }
 
@@ -943,8 +968,8 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         segments: &mut Vec<GuestMappedSegment>,
     ) -> Result<bool, GuestAccessError> {
         let len_usize = value.len();
-        let len = ByteLen::new(u64::try_from(len_usize).unwrap_or(u64::MAX));
-        if len_usize == 0 || len_usize > 16 || expected.len() != len_usize {
+        let len = validate_exclusive_access(addr, len_usize)?;
+        if expected.len() != len_usize {
             return Err(fault(addr, len, CoherenceFaultKind::Other));
         }
         if addr.checked_add(len).is_none() {

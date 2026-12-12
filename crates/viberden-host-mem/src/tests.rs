@@ -1949,9 +1949,9 @@ fn stxr_failure_and_fault_mutate_zero_state() {
         })
     );
     assert_eq!(
-        cpu.write_exclusive_u32(GuestVAddr::new(u64::MAX), 1, 0),
+        cpu.write_exclusive_u32(GuestVAddr::new(u64::MAX - 3), 1, 0),
         Err(CpuMemoryFault {
-            addr: GuestVAddr::new(u64::MAX),
+            addr: GuestVAddr::new(u64::MAX - 3),
             size: ByteLen::new(4),
             access: MemoryAccessKind::Write,
             kind: MemoryFaultKind::Unmapped,
@@ -2232,4 +2232,268 @@ fn cpu_adapter_dc_zva_and_read_code() {
             kind: MemoryFaultKind::Unmapped,
         })
     );
+}
+
+/// `[B2]` Unaligned exclusive ops fault with `Alignment` without mutating state or reservations,
+/// while unaligned ordinary accesses remain valid and invalidate both crossed granules.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Covers all unaligned exclusive widths, invalid widths, reservation preservation, and unaligned ordinary cross-granule invalidation."
+)]
+#[test]
+fn b2_unaligned_exclusive_faults_and_unaligned_ordinary_preserved() {
+    let host = HostMemory::new(
+        small_config(4, 4, 32, 4),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let (w0, w1) = (WriterId::CpuCore(0), WriterId::CpuCore(1));
+    host.register_writer(w0).unwrap();
+    host.register_writer(w1).unwrap();
+
+    let v_base = GuestVAddr::new(0x1000);
+    let p_base = GuestPAddr::new(0x1000);
+    host.translator()
+        .map_pages(v_base, p_base, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    host.device_memory()
+        .write_physical(p_base, &[0xA5_u8; 128])
+        .unwrap();
+
+    let mut cpu0 = HostCpuMemoryAdapter::new(&host, 0, 1000, 19_200_000).unwrap();
+    let mut cpu1 = HostCpuMemoryAdapter::new(&host, 1, 1000, 19_200_000).unwrap();
+
+    // Invalid exclusive widths fail closed with CoherenceFaultKind::Other before admission/monitor.
+    let mut scratch_segs = Vec::new();
+    let mut buf0 = [0_u8; 0];
+    let mut buf3 = [0_u8; 3];
+    let mut buf17 = [0_u8; 17];
+    assert_eq!(
+        host.read_exclusive_with_scratch(0, v_base, &mut buf0, &mut scratch_segs),
+        Err(GuestAccessError::CoherenceFault {
+            addr: v_base,
+            len: ByteLen::ZERO,
+            kind: CoherenceFaultKind::Other,
+        })
+    );
+    assert_eq!(
+        host.read_exclusive_with_scratch(0, v_base, &mut buf3, &mut scratch_segs),
+        Err(GuestAccessError::CoherenceFault {
+            addr: v_base,
+            len: ByteLen::new(3),
+            kind: CoherenceFaultKind::Other,
+        })
+    );
+    assert_eq!(
+        host.read_exclusive_with_scratch(0, v_base, &mut buf17, &mut scratch_segs),
+        Err(GuestAccessError::CoherenceFault {
+            addr: v_base,
+            len: ByteLen::new(17),
+            kind: CoherenceFaultKind::Other,
+        })
+    );
+    assert_eq!(
+        host.write_exclusive_with_scratch(0, w0, v_base, &[0_u8; 3], &[0_u8; 3], &mut scratch_segs),
+        Err(GuestAccessError::CoherenceFault {
+            addr: v_base,
+            len: ByteLen::new(3),
+            kind: CoherenceFaultKind::Other,
+        })
+    );
+
+    // Unaligned read_exclusive_u16/u32/u64/u128 (including 0x103C crossing 64B granule boundary)
+    // fault with Alignment and never arm a reservation.
+    let cross_64 = GuestVAddr::new(0x103C);
+    assert_eq!(
+        cpu0.read_exclusive_u16(GuestVAddr::new(0x1001)),
+        Err(CpuMemoryFault {
+            addr: GuestVAddr::new(0x1001),
+            size: ByteLen::new(2),
+            access: MemoryAccessKind::Read,
+            kind: MemoryFaultKind::Alignment,
+        })
+    );
+    assert_eq!(
+        cpu0.read_exclusive_u16(GuestVAddr::new(0x103F)),
+        Err(CpuMemoryFault {
+            addr: GuestVAddr::new(0x103F),
+            size: ByteLen::new(2),
+            access: MemoryAccessKind::Read,
+            kind: MemoryFaultKind::Alignment,
+        })
+    );
+    assert_eq!(
+        cpu0.read_exclusive_u32(GuestVAddr::new(0x1002)),
+        Err(CpuMemoryFault {
+            addr: GuestVAddr::new(0x1002),
+            size: ByteLen::new(4),
+            access: MemoryAccessKind::Read,
+            kind: MemoryFaultKind::Alignment,
+        })
+    );
+    assert_eq!(
+        cpu0.read_exclusive_u64(cross_64),
+        Err(CpuMemoryFault {
+            addr: cross_64,
+            size: ByteLen::new(8),
+            access: MemoryAccessKind::Read,
+            kind: MemoryFaultKind::Alignment,
+        })
+    );
+    assert_eq!(
+        cpu0.read_exclusive_u128(cross_64),
+        Err(CpuMemoryFault {
+            addr: cross_64,
+            size: ByteLen::new(16),
+            access: MemoryAccessKind::Read,
+            kind: MemoryFaultKind::Alignment,
+        })
+    );
+    assert_eq!(host.exclusive_monitor().reservation_of(0), None);
+
+    // 1-byte exclusive on odd address remains valid.
+    assert_eq!(cpu0.read_exclusive_u8(GuestVAddr::new(0x103D)), Ok(0xA5));
+    assert_eq!(
+        cpu0.write_exclusive_u8(GuestVAddr::new(0x103D), 0x5A, 0xA5),
+        Ok(true)
+    );
+    let _ = drain_entries(&host);
+
+    // Arm a valid reservation on CPU0 at 0x1000, then issue unaligned write_exclusive_u16/u32/u64/u128.
+    let expected_0 = cpu0.read_exclusive_u64(v_base).unwrap();
+    let expected_res = Some(ExclusiveReservation::from_paddr(p_base));
+    assert_eq!(host.exclusive_monitor().reservation_of(0), expected_res);
+    let ram_before = read_phys_vec(host.device_memory(), p_base, 128);
+    let epoch_before = host.with_ledger_mut(|l| l.current_content_epoch()).unwrap();
+
+    assert_eq!(
+        cpu0.write_exclusive_u16(GuestVAddr::new(0x1001), 0x1234, 0xA5A5),
+        Err(CpuMemoryFault {
+            addr: GuestVAddr::new(0x1001),
+            size: ByteLen::new(2),
+            access: MemoryAccessKind::Write,
+            kind: MemoryFaultKind::Alignment,
+        })
+    );
+    assert_eq!(
+        cpu0.write_exclusive_u32(GuestVAddr::new(0x1002), 0x1234_5678, 0xA5A5_A5A5),
+        Err(CpuMemoryFault {
+            addr: GuestVAddr::new(0x1002),
+            size: ByteLen::new(4),
+            access: MemoryAccessKind::Write,
+            kind: MemoryFaultKind::Alignment,
+        })
+    );
+    assert_eq!(
+        cpu0.write_exclusive_u64(cross_64, 0xDEAD_BEEF_CAFE_BABE, 0),
+        Err(CpuMemoryFault {
+            addr: cross_64,
+            size: ByteLen::new(8),
+            access: MemoryAccessKind::Write,
+            kind: MemoryFaultKind::Alignment,
+        })
+    );
+    assert_eq!(
+        cpu0.write_exclusive_u128(cross_64, 0x1234, 0),
+        Err(CpuMemoryFault {
+            addr: cross_64,
+            size: ByteLen::new(16),
+            access: MemoryAccessKind::Write,
+            kind: MemoryFaultKind::Alignment,
+        })
+    );
+
+    // Zero RAM, WriteLog, ContentEpoch, or prior valid reservation mutation.
+    assert_eq!(read_phys_vec(host.device_memory(), p_base, 128), ram_before);
+    assert_eq!(
+        host.with_ledger_mut(|l| l.current_content_epoch()).unwrap(),
+        epoch_before
+    );
+    assert_eq!(drain_entries(&host).len(), 0);
+    assert_eq!(host.exclusive_monitor().reservation_of(0), expected_res);
+    // The preserved reservation still succeeds on a subsequent aligned STXR.
+    assert_eq!(
+        cpu0.write_exclusive_u64(v_base, 0x1111_2222_3333_4444, expected_0),
+        Ok(true)
+    );
+    let _ = drain_entries(&host);
+
+    // Ordinary unaligned read_u64/write_u64 at 0x103C still works and invalidates both 0x1000 and 0x1040 granules.
+    let v_next_granule = GuestVAddr::new(0x1040);
+    let _ = cpu0.read_exclusive_u64(v_base).unwrap();
+    let _ = cpu1.read_exclusive_u64(v_next_granule).unwrap();
+    assert_eq!(
+        host.exclusive_monitor().reservation_of(0),
+        Some(ExclusiveReservation::from_paddr(GuestPAddr::new(0x1000)))
+    );
+    assert_eq!(
+        host.exclusive_monitor().reservation_of(1),
+        Some(ExclusiveReservation::from_paddr(GuestPAddr::new(0x1040)))
+    );
+
+    let cross_val = 0x0123_4567_89AB_CDEF_u64;
+    assert_eq!(cpu0.write_u64(cross_64, cross_val), Ok(()));
+    assert_eq!(cpu0.read_u64(cross_64), Ok(cross_val));
+    assert_eq!(host.exclusive_monitor().reservation_of(0), None);
+    assert_eq!(host.exclusive_monitor().reservation_of(1), None);
+
+    // Other ordinary unaligned widths remain preserved as well.
+    assert_eq!(cpu0.write_u16(GuestVAddr::new(0x103F), 0xBEEF), Ok(()));
+    assert_eq!(cpu0.read_u16(GuestVAddr::new(0x103F)), Ok(0xBEEF));
+    assert_eq!(cpu0.write_u32(GuestVAddr::new(0x103E), 0xCAFE_BABE), Ok(()));
+    assert_eq!(cpu0.read_u32(GuestVAddr::new(0x103E)), Ok(0xCAFE_BABE));
+    let wide = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10_u128;
+    assert_eq!(cpu0.write_u128(cross_64, wide), Ok(()));
+    assert_eq!(cpu0.read_u128(cross_64), Ok(wide));
+}
+
+/// `[D6]` `PhysicalExclusiveMonitor::poison_errors()` starts at 0 and increments on every poisoned lock.
+#[test]
+fn d6_exclusive_monitor_poison_errors_counter() {
+    let monitor = PhysicalExclusiveMonitor::new(4);
+    assert_eq!(monitor.poison_errors(), 0);
+
+    let paddr = GuestPAddr::new(0x1000);
+    assert!(monitor.mark_granule(0, paddr));
+    let seg = crate::GuestMappedSegment {
+        paddr,
+        len: ByteLen::new(8),
+        perms: GuestPagePerms::READ_WRITE,
+    };
+
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = monitor.commit_segments_with_lock(0, &[seg], || -> Result<bool, ()> {
+            panic!("intentional poison for [D6] test");
+        });
+    }));
+    assert!(poisoned.is_err());
+    assert_eq!(monitor.poison_errors(), 0);
+
+    assert_eq!(monitor.reservation_of(0), None);
+    assert_eq!(monitor.poison_errors(), 1);
+
+    assert!(!monitor.mark_granule(0, paddr));
+    assert_eq!(monitor.poison_errors(), 2);
+
+    assert!(!monitor.check_and_clear_on_commit(0, paddr, ByteLen::new(8)));
+    assert_eq!(monitor.poison_errors(), 3);
+
+    assert_eq!(
+        monitor.commit_segments_with_lock(0, &[seg], || Ok::<bool, ()>(true)),
+        Ok(false)
+    );
+    assert_eq!(monitor.poison_errors(), 4);
+
+    monitor.clear_processor(0);
+    assert_eq!(monitor.poison_errors(), 5);
+
+    monitor.clear_all();
+    assert_eq!(monitor.poison_errors(), 6);
+
+    monitor.invalidate_physical_range(paddr, ByteLen::new(8));
+    assert_eq!(monitor.poison_errors(), 7);
+
+    assert!(!monitor.try_lock_is_free());
+    assert_eq!(monitor.poison_errors(), 8);
 }

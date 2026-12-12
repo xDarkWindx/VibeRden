@@ -5,7 +5,8 @@
 //! Never acquires any other lock and never blocks on GPU fences (`[B3]`).
 
 use std::fmt;
-use std::sync::{Mutex, TryLockError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use viberden_types::{ByteLen, GuestPAddr};
 
@@ -78,6 +79,7 @@ fn invalidate_slots_for_range(slots: &mut [Option<u64>], paddr: GuestPAddr, len:
 pub struct PhysicalExclusiveMonitor {
     processor_count: u32,
     reservations: Mutex<Vec<Option<u64>>>,
+    poison_errors: AtomicU64,
 }
 
 impl PhysicalExclusiveMonitor {
@@ -88,6 +90,22 @@ impl PhysicalExclusiveMonitor {
         Self {
             processor_count,
             reservations: Mutex::new(vec![None; count]),
+            poison_errors: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns the number of poisoned mutex acquisitions observed by this monitor.
+    #[must_use]
+    pub fn poison_errors(&self) -> u64 {
+        self.poison_errors.load(Ordering::Relaxed)
+    }
+
+    fn lock_reservations(&self) -> Option<MutexGuard<'_, Vec<Option<u64>>>> {
+        if let Ok(guard) = self.reservations.lock() {
+            Some(guard)
+        } else {
+            self.poison_errors.fetch_add(1, Ordering::Relaxed);
+            None
         }
     }
 
@@ -107,7 +125,7 @@ impl PhysicalExclusiveMonitor {
     #[must_use]
     pub fn reservation_of(&self, core_id: u32) -> Option<ExclusiveReservation> {
         let idx = usize::try_from(core_id).ok()?;
-        let slots = self.reservations.lock().ok()?;
+        let slots = self.lock_reservations()?;
         let granule = (*slots.get(idx)?)?;
         Some(ExclusiveReservation { granule })
     }
@@ -119,7 +137,7 @@ impl PhysicalExclusiveMonitor {
         let Ok(idx) = usize::try_from(core_id) else {
             return false;
         };
-        let Ok(mut slots) = self.reservations.lock() else {
+        let Some(mut slots) = self.lock_reservations() else {
             return false;
         };
         let Some(slot) = slots.get_mut(idx) else {
@@ -137,7 +155,7 @@ impl PhysicalExclusiveMonitor {
         let Ok(idx) = usize::try_from(core_id) else {
             return false;
         };
-        let Ok(mut slots) = self.reservations.lock() else {
+        let Some(mut slots) = self.lock_reservations() else {
             return false;
         };
         let expected = Self::granule_for_paddr(paddr);
@@ -171,7 +189,7 @@ impl PhysicalExclusiveMonitor {
         let Some(first) = segments.first() else {
             return Ok(false);
         };
-        let Ok(mut slots) = self.reservations.lock() else {
+        let Some(mut slots) = self.lock_reservations() else {
             return Ok(false);
         };
         let expected = Self::granule_for_paddr(first.paddr);
@@ -199,7 +217,7 @@ impl PhysicalExclusiveMonitor {
         let Ok(idx) = usize::try_from(core_id) else {
             return;
         };
-        if let Ok(mut slots) = self.reservations.lock()
+        if let Some(mut slots) = self.lock_reservations()
             && let Some(slot) = slots.get_mut(idx)
         {
             *slot = None;
@@ -208,7 +226,7 @@ impl PhysicalExclusiveMonitor {
 
     /// Clears every processor's exclusive reservation.
     pub fn clear_all(&self) {
-        if let Ok(mut slots) = self.reservations.lock() {
+        if let Some(mut slots) = self.lock_reservations() {
             for slot in slots.iter_mut() {
                 *slot = None;
             }
@@ -220,7 +238,7 @@ impl PhysicalExclusiveMonitor {
         if len.is_zero() {
             return;
         }
-        if let Ok(mut slots) = self.reservations.lock() {
+        if let Some(mut slots) = self.lock_reservations() {
             invalidate_slots_for_range(&mut slots, paddr, len);
         }
     }
@@ -230,7 +248,11 @@ impl PhysicalExclusiveMonitor {
     pub fn try_lock_is_free(&self) -> bool {
         match self.reservations.try_lock() {
             Ok(_guard) => true,
-            Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => false,
+            Err(TryLockError::WouldBlock) => false,
+            Err(TryLockError::Poisoned(_)) => {
+                self.poison_errors.fetch_add(1, Ordering::Relaxed);
+                false
+            }
         }
     }
 }

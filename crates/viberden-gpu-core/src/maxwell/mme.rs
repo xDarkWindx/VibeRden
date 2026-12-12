@@ -83,6 +83,10 @@ pub struct MmeCounters {
     pub emitted_method_budget_exceeded: u64,
     /// Total malformed uploads or execution errors rejected.
     pub errors_rejected: u64,
+    /// Reads in [`ProvisionalRegOverlay`] that observed a provisional in-macro write outside the
+    /// four mirrored Maxwell 3D special side-effect registers (`0x08C4`/`0x0D00`, `0x08E3..=0x08F3`,
+    /// `0x0045..=0x0046`, `0x0047..=0x0048`).
+    pub provisional_non_special_reads: u64,
 }
 
 /// Decoded MME `MethodAddress` register (12-bit method offset + 6-bit auto-increment).
@@ -132,9 +136,42 @@ pub trait MmeRegisterFile {
     fn rollback(&mut self);
 }
 
+/// Returns `true` for Maxwell 3D registers participating in the four mirrored in-macro side effects.
+const fn is_mirrored_special_reg(method: u16) -> bool {
+    matches!(
+        method,
+        MME_FALCON_FIRMWARE_CALL4
+            | MME_SHADOW_SCRATCH_BASE
+            | MME_CONST_BUFFER_OFFSET
+            | MME_CONST_BUFFER_DATA_FIRST
+            ..=MME_CONST_BUFFER_DATA_LAST
+                | LOAD_MME_INSTRUCTION_RAM_POINTER
+                | LOAD_MME_INSTRUCTION_RAM
+                | LOAD_MME_START_ADDRESS_RAM_POINTER
+                | LOAD_MME_START_ADDRESS_RAM
+    )
+}
+
+/// Read-callback overlay policy for [`MaxwellMmeState::execute_macro`].
+///
+/// Buffers provisional writes emitted by MME `Send` in `overrides` so subsequent MME `Read`
+/// instructions within the same macro observe them without mutating caller state:
+/// - Mirrors the four Maxwell 3D register-visible side effects:
+///   1. `NVB197_FALCON_FIRMWARE_CALL4` (`0x08C4`) sets `shadow_scratch[0]` (`0x0D00`) to `1`.
+///   2. `NVB197_LOAD_CONSTANT_BUFFER_DATA` (`0x08E4..=0x08F3`) advances `const_buffer.offset`
+///      (`0x08E3`) by `4`.
+///   3. `LOAD_MME_INSTRUCTION_RAM` (`0x0046`) increments `LOAD_MME_INSTRUCTION_RAM_POINTER`
+///      (`0x0045`) by `1`.
+///   4. `LOAD_MME_START_ADDRESS_RAM` (`0x0048`) increments `LOAD_MME_START_ADDRESS_RAM_POINTER`
+///      (`0x0047`) by `1`.
+/// - Transactional rollback on error: `overrides` is cleared on [`MmeRegisterFile::rollback`]
+///   without touching the caller's underlying register state.
+/// - Diagnostic accounting: reads hitting a provisional override outside the four mirrored
+///   special side-effect groups increment [`MmeCounters::provisional_non_special_reads`].
 struct ProvisionalRegOverlay<F> {
     read_base: F,
     overrides: BTreeMap<u16, u32>,
+    provisional_non_special_reads: u64,
 }
 
 impl<F: FnMut(u16) -> u32> ProvisionalRegOverlay<F> {
@@ -142,16 +179,21 @@ impl<F: FnMut(u16) -> u32> ProvisionalRegOverlay<F> {
         Self {
             read_base,
             overrides: BTreeMap::new(),
+            provisional_non_special_reads: 0,
         }
     }
 }
 
 impl<F: FnMut(u16) -> u32> MmeRegisterFile for ProvisionalRegOverlay<F> {
     fn read_reg(&mut self, method: u16) -> u32 {
-        self.overrides
-            .get(&method)
-            .copied()
-            .unwrap_or_else(|| (self.read_base)(method))
+        if let Some(&value) = self.overrides.get(&method) {
+            if !is_mirrored_special_reg(method) {
+                self.provisional_non_special_reads =
+                    self.provisional_non_special_reads.saturating_add(1);
+            }
+            return value;
+        }
+        (self.read_base)(method)
     }
 
     fn write_provisional(&mut self, method: u16, arg: u32) {
@@ -450,7 +492,12 @@ impl MaxwellMmeState {
         F: FnMut(u16) -> u32,
     {
         let mut overlay = ProvisionalRegOverlay::new(read_reg);
-        self.execute_macro_with_registers(macro_index, params, &mut overlay, out)
+        let res = self.execute_macro_with_registers(macro_index, params, &mut overlay, out);
+        self.counters.provisional_non_special_reads = self
+            .counters
+            .provisional_non_special_reads
+            .saturating_add(overlay.provisional_non_special_reads);
+        res
     }
 
     /// Executes the macro bound at `macro_index` with `params` against a transactional
@@ -1817,6 +1864,67 @@ mod tests {
         assert_eq!(overlay.read_reg(MME_SHADOW_SCRATCH_BASE), 456);
         overlay.rollback();
         assert_eq!(overlay.read_reg(MME_SHADOW_SCRATCH_BASE), 7);
+        Ok(())
+    }
+
+    #[test]
+    fn provisional_non_special_reads_counter_distinguishes_normal_from_special_and_base()
+    -> Result<(), MmeError> {
+        let mut mme = MaxwellMmeState::new(MmeLimits::default())?;
+        // Slot 0:
+        // 1) Read unwritten normal reg 0x0200 (base read -> counter stays 0).
+        // 2) Send 0x123 to normal reg 0x0200, then read 0x0200 (provisional non-special -> +1).
+        // 3) Trigger FALCON_FIRMWARE_CALL4 (0x08C4) and read shadow_scratch[0] (0x0D00)
+        //    (mirrored special -> counter stays 1).
+        // 4) Write CB_DATA (0x08E4) and read CB_OFFSET (0x08E3) (mirrored special -> counter stays 1).
+        // 5) Write LOAD_MME_INSTRUCTION_RAM (0x0046) and read pointer (0x0045) (special -> stays 1).
+        // 6) Write LOAD_MME_START_ADDRESS_RAM (0x0048) and read pointer (0x0047) (special -> stays 1).
+        upload_macro(
+            &mut mme,
+            0,
+            0,
+            &[
+                enc_read(1, false, 2, 0, 0x0200),
+                enc_addi(2, false, 0, 0, 0x0200),
+                enc_addi(4, false, 0, 0, 0x123),
+                enc_read(1, false, 3, 0, 0x0200),
+                enc_addi(2, false, 0, 0, i32::from(MME_FALCON_FIRMWARE_CALL4)),
+                enc_addi(4, false, 0, 0, 0),
+                enc_read(1, false, 4, 0, i32::from(MME_SHADOW_SCRATCH_BASE)),
+                enc_addi(2, false, 0, 0, i32::from(MME_CONST_BUFFER_DATA_FIRST)),
+                enc_addi(4, false, 0, 0, 9),
+                enc_read(1, false, 5, 0, i32::from(MME_CONST_BUFFER_OFFSET)),
+                enc_addi(2, false, 0, 0, i32::from(LOAD_MME_INSTRUCTION_RAM)),
+                enc_addi(4, false, 0, 0, 1),
+                enc_read(1, false, 6, 0, i32::from(LOAD_MME_INSTRUCTION_RAM_POINTER)),
+                enc_addi(2, false, 0, 0, i32::from(LOAD_MME_START_ADDRESS_RAM)),
+                enc_addi(4, false, 0, 0, 1),
+                enc_read(1, true, 7, 0, i32::from(LOAD_MME_START_ADDRESS_RAM_POINTER)),
+                nop(),
+            ],
+        );
+
+        let mut out = Vec::new();
+        mme.execute_macro(0, &[0], |_| 0, &mut out)?;
+        assert_eq!(mme.counters().provisional_non_special_reads, 1);
+
+        // Also verify direct reads of the special trigger registers themselves do not count.
+        let mut overlay = ProvisionalRegOverlay::new(|_| 0);
+        for special in [
+            MME_FALCON_FIRMWARE_CALL4,
+            MME_CONST_BUFFER_DATA_FIRST,
+            MME_CONST_BUFFER_DATA_LAST,
+            LOAD_MME_INSTRUCTION_RAM,
+            LOAD_MME_START_ADDRESS_RAM,
+        ] {
+            overlay.write_provisional(special, 77);
+            assert_eq!(overlay.read_reg(special), 77);
+        }
+        assert_eq!(overlay.provisional_non_special_reads, 0);
+
+        overlay.write_provisional(0x0201, 88);
+        assert_eq!(overlay.read_reg(0x0201), 88);
+        assert_eq!(overlay.provisional_non_special_reads, 1);
         Ok(())
     }
 }

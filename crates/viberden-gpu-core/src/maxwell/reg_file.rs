@@ -1,0 +1,615 @@
+//! Pure Maxwell shadow register bank, fixed dirty bitmask, and transactional MME register file.
+//!
+//! Implements single-consumer clear-on-read dirty tracking and value-compared generation counters
+//! (`docs/architecture.md` §4.4), plus atomic commit/rollback MME transactions over Maxwell 3D's
+//! `0xE00`-word register bank.
+
+use std::collections::BTreeMap;
+
+use viberden_hw_spec::maxwell::MaxwellSpecError;
+
+use super::{
+    LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
+    LOAD_MME_START_ADDRESS_RAM_POINTER, MaxwellFrontError, MmeRegisterFile,
+};
+
+/// Number of 32-bit registers in the Maxwell 3D (`0xB197`) register bank (`0xE00 = 3584`).
+pub const MAXWELL_3D_REG_COUNT: usize = 0x0E00;
+/// Number of 64-bit words in the Maxwell 3D dirty bitmask (`56 * 64 = 3584 == 0xE00`).
+pub const MAXWELL_3D_DIRTY_WORDS: usize = 56;
+/// `NVB197_SET_SHADOW_RAM_CONTROL` word offset (`0x0124 / 4`).
+pub const MAXWELL_3D_SHADOW_RAM_CONTROL: u16 = 0x0049;
+
+/// `NVB197_FALCON_FIRMWARE_CALL4` word offset (`0x2310 / 4`).
+const FALCON_FIRMWARE_CALL4: u16 = 0x08C4;
+/// `NVB197_SET_CONSTANT_BUFFER_OFFSET` word offset (`0x238C / 4`).
+const CONST_BUFFER_OFFSET: u16 = 0x08E3;
+/// First `NVB197_LOAD_CONSTANT_BUFFER_DATA` word offset (`0x2390 / 4`).
+const CONST_BUFFER_DATA_FIRST: u16 = 0x08E4;
+/// Last `NVB197_LOAD_CONSTANT_BUFFER_DATA` word offset (`0x23CC / 4`).
+const CONST_BUFFER_DATA_LAST: u16 = 0x08F3;
+/// `NVB197_SHADOW_SCRATCH[0]` word offset (`0x3400 / 4`).
+const SHADOW_SCRATCH_BASE: u16 = 0x0D00;
+
+/// Maxwell shadow RAM operating mode (`SET_SHADOW_RAM_CONTROL`, `0x0049`).
+#[repr(u32)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShadowRamControl {
+    /// Writes bypass shadow RAM and update only the active register bank (`0`).
+    #[default]
+    Disable = 0,
+    /// Writes update both shadow RAM and the active register bank (`1`).
+    Track = 1,
+    /// Writes update both shadow RAM and the active register bank with filtering (`2`).
+    TrackWithFilter = 2,
+    /// Writes ignore the incoming argument and replay the stored shadow RAM value (`3`).
+    Replay = 3,
+}
+
+impl ShadowRamControl {
+    /// Decodes a raw `SET_SHADOW_RAM_CONTROL` value, failing closed on values outside `0..=3`.
+    pub const fn decode(raw: u32) -> Result<Self, MaxwellFrontError> {
+        match raw {
+            0 => Ok(Self::Disable),
+            1 => Ok(Self::Track),
+            2 => Ok(Self::TrackWithFilter),
+            3 => Ok(Self::Replay),
+            _ => Err(MaxwellFrontError::Spec(
+                MaxwellSpecError::InvalidEnumField {
+                    field: "shadow_ram_control",
+                    raw,
+                },
+            )),
+        }
+    }
+}
+
+/// Fixed-capacity heap-free bitset tracking dirty register indices for a single consumer
+/// (`docs/architecture.md` §4.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DirtyMask<const WORDS: usize> {
+    words: [u64; WORDS],
+}
+
+impl<const WORDS: usize> Default for DirtyMask<WORDS> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const WORDS: usize> DirtyMask<WORDS> {
+    /// Creates an empty dirty mask with all bits cleared.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { words: [0; WORDS] }
+    }
+
+    /// Marks `index` dirty if within bitset capacity (`WORDS * 64`).
+    pub fn mark(&mut self, index: usize) {
+        let word_idx = index.wrapping_shr(6);
+        if let Some(word) = self.words.get_mut(word_idx) {
+            *word |= bit_mask_u64(index);
+        }
+    }
+
+    /// Returns `true` iff `index` is within capacity and currently marked dirty.
+    #[must_use]
+    pub fn is_dirty(&self, index: usize) -> bool {
+        let word_idx = index.wrapping_shr(6);
+        self.words
+            .get(word_idx)
+            .is_some_and(|&word| (word & bit_mask_u64(index)) != 0)
+    }
+
+    /// Returns `true` iff at least one bit in the mask is set.
+    #[must_use]
+    pub fn any_dirty(&self) -> bool {
+        self.words.iter().any(|&w| w != 0)
+    }
+
+    /// Clears all dirty bits.
+    pub fn clear(&mut self) {
+        self.words.fill(0);
+    }
+
+    /// Drains all set bit indices in ascending order and clears the mask (single-consumer
+    /// clear-on-read, `docs/architecture.md` §4.4).
+    pub fn take_dirty_indices(&mut self) -> Vec<usize> {
+        let mut indices = Vec::new();
+        for (word_idx, word) in self.words.iter_mut().enumerate() {
+            let mut bits = *word;
+            if bits == 0 {
+                continue;
+            }
+            *word = 0;
+            let base = word_idx.wrapping_mul(64);
+            while bits != 0 {
+                let tz = usize::try_from(bits.trailing_zeros()).unwrap_or(0);
+                indices.push(base.wrapping_add(tz));
+                bits &= bits.wrapping_sub(1);
+            }
+        }
+        indices
+    }
+}
+
+fn bit_mask_u64(index: usize) -> u64 {
+    let [low_byte, ..] = (index & 63).to_le_bytes();
+    1_u64.wrapping_shl(u32::from(low_byte))
+}
+
+/// Pure Maxwell engine register bank with shadow RAM, dirty bitmask, and change generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisterBank<const N: usize, const DIRTY_WORDS: usize> {
+    regs: [u32; N],
+    shadow: [u32; N],
+    shadow_control: ShadowRamControl,
+    generation: u64,
+    dirty: DirtyMask<DIRTY_WORDS>,
+}
+
+impl<const N: usize, const DIRTY_WORDS: usize> Default for RegisterBank<N, DIRTY_WORDS> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
+    /// Creates a zero-initialized register bank with [`ShadowRamControl::Disable`].
+    #[must_use]
+    pub const fn new() -> Self {
+        const {
+            assert!(DIRTY_WORDS * 64 >= N);
+        }
+        Self {
+            regs: [0; N],
+            shadow: [0; N],
+            shadow_control: ShadowRamControl::Disable,
+            generation: 0,
+            dirty: DirtyMask::new(),
+        }
+    }
+
+    /// Reads the active register value at `method`, returning `0` if out of bounds.
+    #[must_use]
+    pub fn read(&self, method: u16) -> u32 {
+        self.regs.get(usize::from(method)).copied().unwrap_or(0)
+    }
+
+    /// Reads the shadow RAM value at `method`, returning `0` if out of bounds.
+    #[must_use]
+    pub fn read_shadow(&self, method: u16) -> u32 {
+        self.shadow.get(usize::from(method)).copied().unwrap_or(0)
+    }
+
+    /// Returns the active [`ShadowRamControl`] mode.
+    #[must_use]
+    pub const fn shadow_control(&self) -> ShadowRamControl {
+        self.shadow_control
+    }
+
+    /// Updates the active [`ShadowRamControl`] mode.
+    pub fn set_shadow_control(&mut self, control: ShadowRamControl) {
+        self.shadow_control = control;
+    }
+
+    /// Returns the monotonic generation counter, incremented only when a register value changes.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Returns a shared reference to the dirty bitmask.
+    #[must_use]
+    pub const fn dirty(&self) -> &DirtyMask<DIRTY_WORDS> {
+        &self.dirty
+    }
+
+    /// Drains and clears all dirty register indices in ascending order.
+    pub fn take_dirty_indices(&mut self) -> Vec<usize> {
+        self.dirty.take_dirty_indices()
+    }
+
+    /// Writes `arg` to `method` applying [`ShadowRamControl`], marking dirty and advancing
+    /// `generation` only if the resolved active register value changed.
+    ///
+    /// Returns the resolved value written into `regs[method]`.
+    pub fn write(&mut self, method: u16, arg: u32) -> Result<u32, MaxwellFrontError> {
+        let idx = usize::from(method);
+        let Some(shadow_slot) = self.shadow.get_mut(idx) else {
+            return Err(MaxwellFrontError::InvalidEngineConfig(
+                "register method out of bounds",
+            ));
+        };
+        let resolved = match self.shadow_control {
+            ShadowRamControl::Disable => arg,
+            ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
+                *shadow_slot = arg;
+                arg
+            }
+            ShadowRamControl::Replay => *shadow_slot,
+        };
+        if let Some(reg_slot) = self.regs.get_mut(idx)
+            && *reg_slot != resolved
+        {
+            *reg_slot = resolved;
+            self.dirty.mark(idx);
+            self.generation = self.generation.saturating_add(1);
+        }
+        Ok(resolved)
+    }
+
+    /// Writes `value` directly to `regs[method]` bypassing shadow RAM control, marking dirty and
+    /// advancing `generation` only if the value changed.
+    pub fn write_direct(&mut self, method: u16, value: u32) -> Result<(), MaxwellFrontError> {
+        let idx = usize::from(method);
+        let Some(reg_slot) = self.regs.get_mut(idx) else {
+            return Err(MaxwellFrontError::InvalidEngineConfig(
+                "register method out of bounds",
+            ));
+        };
+        if *reg_slot != value {
+            *reg_slot = value;
+            self.dirty.mark(idx);
+            self.generation = self.generation.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn write_shadow_direct(&mut self, method: u16, value: u32) {
+        if let Some(slot) = self.shadow.get_mut(usize::from(method)) {
+            *slot = value;
+        }
+    }
+}
+
+/// Transactional [`MmeRegisterFile`] view over a Maxwell 3D [`RegisterBank`].
+///
+/// Buffers provisional register writes, shadow RAM updates, and `ShadowRamControl` transitions
+/// while mirroring the four Maxwell 3D register-visible side effects (`0x08C4`, `0x08E4..=0x08F3`,
+/// `0x0046`, `0x0048`). On [`MmeRegisterFile::commit`], all buffered changes are applied
+/// atomically to the underlying bank; on [`MmeRegisterFile::rollback`], all provisional changes
+/// are discarded leaving the bank untouched.
+#[derive(Debug)]
+pub struct Maxwell3dRegisterTransaction<'a> {
+    bank: &'a mut RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
+    pending_regs: BTreeMap<u16, u32>,
+    pending_shadow: BTreeMap<u16, u32>,
+    pending_shadow_control: ShadowRamControl,
+    shadow_control_changed: bool,
+}
+
+impl<'a> Maxwell3dRegisterTransaction<'a> {
+    /// Begins a new MME register transaction over `bank`.
+    #[must_use]
+    pub fn new(bank: &'a mut RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>) -> Self {
+        let pending_shadow_control = bank.shadow_control();
+        Self {
+            bank,
+            pending_regs: BTreeMap::new(),
+            pending_shadow: BTreeMap::new(),
+            pending_shadow_control,
+            shadow_control_changed: false,
+        }
+    }
+
+    /// Returns the provisional [`ShadowRamControl`] active inside this transaction.
+    #[must_use]
+    pub const fn pending_shadow_control(&self) -> ShadowRamControl {
+        self.pending_shadow_control
+    }
+
+    fn read_shadow_provisional(&self, method: u16) -> u32 {
+        self.pending_shadow
+            .get(&method)
+            .copied()
+            .unwrap_or_else(|| self.bank.read_shadow(method))
+    }
+}
+
+impl MmeRegisterFile for Maxwell3dRegisterTransaction<'_> {
+    fn read_reg(&mut self, method: u16) -> u32 {
+        self.pending_regs
+            .get(&method)
+            .copied()
+            .unwrap_or_else(|| self.bank.read(method))
+    }
+
+    fn write_provisional(&mut self, method: u16, arg: u32) {
+        if usize::from(method) >= MAXWELL_3D_REG_COUNT {
+            return;
+        }
+        let resolved = match self.pending_shadow_control {
+            ShadowRamControl::Disable => arg,
+            ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
+                self.pending_shadow.insert(method, arg);
+                arg
+            }
+            ShadowRamControl::Replay => self.read_shadow_provisional(method),
+        };
+        self.pending_regs.insert(method, resolved);
+
+        if method == MAXWELL_3D_SHADOW_RAM_CONTROL
+            && let Ok(next_ctrl) = ShadowRamControl::decode(arg)
+        {
+            self.pending_shadow_control = next_ctrl;
+            self.shadow_control_changed = true;
+        }
+
+        match method {
+            FALCON_FIRMWARE_CALL4 => {
+                self.pending_regs.insert(SHADOW_SCRATCH_BASE, 1);
+            }
+            CONST_BUFFER_DATA_FIRST..=CONST_BUFFER_DATA_LAST => {
+                let next = self.read_reg(CONST_BUFFER_OFFSET).wrapping_add(4);
+                self.pending_regs.insert(CONST_BUFFER_OFFSET, next);
+            }
+            LOAD_MME_INSTRUCTION_RAM => {
+                let next = self
+                    .read_reg(LOAD_MME_INSTRUCTION_RAM_POINTER)
+                    .wrapping_add(1);
+                self.pending_regs
+                    .insert(LOAD_MME_INSTRUCTION_RAM_POINTER, next);
+            }
+            LOAD_MME_START_ADDRESS_RAM => {
+                let next = self
+                    .read_reg(LOAD_MME_START_ADDRESS_RAM_POINTER)
+                    .wrapping_add(1);
+                self.pending_regs
+                    .insert(LOAD_MME_START_ADDRESS_RAM_POINTER, next);
+            }
+            _ => {}
+        }
+    }
+
+    fn commit(&mut self) {
+        for (method, value) in std::mem::take(&mut self.pending_shadow) {
+            self.bank.write_shadow_direct(method, value);
+        }
+        for (method, value) in std::mem::take(&mut self.pending_regs) {
+            let _ = self.bank.write_direct(method, value);
+        }
+        if self.shadow_control_changed {
+            self.bank.set_shadow_control(self.pending_shadow_control);
+            self.shadow_control_changed = false;
+        }
+    }
+
+    fn rollback(&mut self) {
+        self.pending_regs.clear();
+        self.pending_shadow.clear();
+        self.pending_shadow_control = self.bank.shadow_control();
+        self.shadow_control_changed = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_hw_spec::maxwell::MaxwellSpecError;
+
+    use super::{
+        CONST_BUFFER_DATA_FIRST, CONST_BUFFER_DATA_LAST, CONST_BUFFER_OFFSET, DirtyMask,
+        FALCON_FIRMWARE_CALL4, MAXWELL_3D_DIRTY_WORDS, MAXWELL_3D_REG_COUNT,
+        MAXWELL_3D_SHADOW_RAM_CONTROL, Maxwell3dRegisterTransaction, RegisterBank,
+        SHADOW_SCRATCH_BASE, ShadowRamControl,
+    };
+    use crate::maxwell::{
+        LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
+        LOAD_MME_START_ADDRESS_RAM_POINTER, MaxwellFrontError, MmeRegisterFile,
+    };
+
+    #[test]
+    fn shadow_ram_control_decode_valid_and_invalid() {
+        assert_eq!(ShadowRamControl::decode(0), Ok(ShadowRamControl::Disable));
+        assert_eq!(ShadowRamControl::decode(1), Ok(ShadowRamControl::Track));
+        assert_eq!(
+            ShadowRamControl::decode(2),
+            Ok(ShadowRamControl::TrackWithFilter)
+        );
+        assert_eq!(ShadowRamControl::decode(3), Ok(ShadowRamControl::Replay));
+        assert_eq!(
+            ShadowRamControl::decode(4),
+            Err(MaxwellFrontError::Spec(
+                MaxwellSpecError::InvalidEnumField {
+                    field: "shadow_ram_control",
+                    raw: 4,
+                }
+            ))
+        );
+        assert_eq!(
+            ShadowRamControl::decode(u32::MAX),
+            Err(MaxwellFrontError::Spec(
+                MaxwellSpecError::InvalidEnumField {
+                    field: "shadow_ram_control",
+                    raw: u32::MAX,
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn dirty_mask_mark_query_clear_and_take_indices() {
+        let mut mask = DirtyMask::<4>::default();
+        assert!(!mask.any_dirty());
+        assert!(!mask.is_dirty(0));
+        assert!(!mask.is_dirty(256)); // out of bounds
+
+        mask.mark(0);
+        mask.mark(63);
+        mask.mark(64);
+        mask.mark(130);
+        mask.mark(255);
+        mask.mark(256); // out of bounds ignored
+
+        assert!(mask.any_dirty());
+        assert!(mask.is_dirty(0));
+        assert!(mask.is_dirty(63));
+        assert!(mask.is_dirty(64));
+        assert!(mask.is_dirty(130));
+        assert!(mask.is_dirty(255));
+        assert!(!mask.is_dirty(1));
+        assert!(!mask.is_dirty(256));
+
+        let drained = mask.take_dirty_indices();
+        assert_eq!(drained, vec![0, 63, 64, 130, 255]);
+        assert!(!mask.any_dirty());
+        assert_eq!(mask.take_dirty_indices(), Vec::<usize>::new());
+
+        mask.mark(5);
+        assert!(mask.any_dirty());
+        mask.clear();
+        assert!(!mask.any_dirty());
+        assert!(!mask.is_dirty(5));
+    }
+
+    #[test]
+    fn register_bank_shadow_modes_dirty_and_generation() -> Result<(), MaxwellFrontError> {
+        let mut bank = RegisterBank::<16, 1>::default();
+        assert_eq!(bank.shadow_control(), ShadowRamControl::Disable);
+        assert_eq!(bank.generation(), 0);
+        assert_eq!(bank.read(0), 0);
+        assert_eq!(bank.read(99), 0);
+        assert_eq!(bank.read_shadow(99), 0);
+
+        // Disable: writes active reg only; same value does not mark dirty or bump generation.
+        assert_eq!(bank.write(2, 0)?, 0);
+        assert_eq!(bank.generation(), 0);
+        assert!(!bank.dirty().any_dirty());
+
+        assert_eq!(bank.write(2, 0xAAAA)?, 0xAAAA);
+        assert_eq!(bank.read(2), 0xAAAA);
+        assert_eq!(bank.read_shadow(2), 0);
+        assert_eq!(bank.generation(), 1);
+        assert!(bank.dirty().is_dirty(2));
+
+        // Same value again: no generation bump.
+        assert_eq!(bank.take_dirty_indices(), vec![2]);
+        assert_eq!(bank.write(2, 0xAAAA)?, 0xAAAA);
+        assert_eq!(bank.generation(), 1);
+        assert!(!bank.dirty().any_dirty());
+
+        // Track & TrackWithFilter: writes both shadow and active regs.
+        bank.set_shadow_control(ShadowRamControl::Track);
+        assert_eq!(bank.write(3, 0x1111)?, 0x1111);
+        assert_eq!(bank.read(3), 0x1111);
+        assert_eq!(bank.read_shadow(3), 0x1111);
+        assert_eq!(bank.generation(), 2);
+
+        bank.set_shadow_control(ShadowRamControl::TrackWithFilter);
+        assert_eq!(bank.write(4, 0x2222)?, 0x2222);
+        assert_eq!(bank.read(4), 0x2222);
+        assert_eq!(bank.read_shadow(4), 0x2222);
+        assert_eq!(bank.generation(), 3);
+
+        // Disable modifies active reg 3 without changing shadow 3.
+        bank.set_shadow_control(ShadowRamControl::Disable);
+        assert_eq!(bank.write(3, 0x9999)?, 0x9999);
+        assert_eq!(bank.read(3), 0x9999);
+        assert_eq!(bank.read_shadow(3), 0x1111);
+        assert_eq!(bank.generation(), 4);
+
+        // Replay ignores argument and restores shadow 3 (0x1111).
+        bank.set_shadow_control(ShadowRamControl::Replay);
+        assert_eq!(bank.write(3, 0xDEAD)?, 0x1111);
+        assert_eq!(bank.read(3), 0x1111);
+        assert_eq!(bank.read_shadow(3), 0x1111);
+        assert_eq!(bank.generation(), 5);
+        assert_eq!(bank.take_dirty_indices(), vec![3, 4]);
+
+        // Out-of-bounds fails closed.
+        assert_eq!(
+            bank.write(16, 1),
+            Err(MaxwellFrontError::InvalidEngineConfig(
+                "register method out of bounds"
+            ))
+        );
+        assert_eq!(
+            bank.write_direct(16, 1),
+            Err(MaxwellFrontError::InvalidEngineConfig(
+                "register method out of bounds"
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn maxwell_3d_register_transaction_commit_rollback_and_side_effects()
+    -> Result<(), MaxwellFrontError> {
+        let mut bank = RegisterBank::<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>::new();
+        bank.write_direct(CONST_BUFFER_OFFSET, 0x10)?;
+        bank.write_direct(LOAD_MME_INSTRUCTION_RAM_POINTER, 5)?;
+        bank.write_direct(LOAD_MME_START_ADDRESS_RAM_POINTER, 2)?;
+        let _ = bank.take_dirty_indices();
+        let base_gen = bank.generation();
+
+        // Rollback discards all provisional writes, shadow updates, and shadow_control changes.
+        {
+            let mut tx = Maxwell3dRegisterTransaction::new(&mut bank);
+            tx.write_provisional(
+                MAXWELL_3D_SHADOW_RAM_CONTROL,
+                ShadowRamControl::Track as u32,
+            );
+            assert_eq!(tx.pending_shadow_control(), ShadowRamControl::Track);
+            tx.write_provisional(0x0200, 0xBEEF);
+            tx.write_provisional(FALCON_FIRMWARE_CALL4, 0);
+            tx.write_provisional(CONST_BUFFER_DATA_FIRST, 0xAA);
+            tx.write_provisional(LOAD_MME_INSTRUCTION_RAM, 0x11);
+            tx.write_provisional(LOAD_MME_START_ADDRESS_RAM, 0x22);
+            // Macro-range write (>= 0x0E00) is ignored.
+            tx.write_provisional(0x0E00, 0x9999);
+            assert_eq!(tx.read_reg(0x0200), 0xBEEF);
+            assert_eq!(tx.read_reg(SHADOW_SCRATCH_BASE), 1);
+            assert_eq!(tx.read_reg(CONST_BUFFER_OFFSET), 0x14);
+            assert_eq!(tx.read_reg(LOAD_MME_INSTRUCTION_RAM_POINTER), 6);
+            assert_eq!(tx.read_reg(LOAD_MME_START_ADDRESS_RAM_POINTER), 3);
+            tx.rollback();
+            assert_eq!(tx.pending_shadow_control(), ShadowRamControl::Disable);
+        }
+        assert_eq!(bank.generation(), base_gen);
+        assert!(!bank.dirty().any_dirty());
+        assert_eq!(bank.read(0x0200), 0);
+        assert_eq!(bank.read_shadow(0x0200), 0);
+        assert_eq!(bank.read(SHADOW_SCRATCH_BASE), 0);
+        assert_eq!(bank.read(CONST_BUFFER_OFFSET), 0x10);
+        assert_eq!(bank.shadow_control(), ShadowRamControl::Disable);
+
+        // Commit applies shadow tracking, replay, and all 4 side effects atomically.
+        {
+            let mut tx = Maxwell3dRegisterTransaction::new(&mut bank);
+            tx.write_provisional(
+                MAXWELL_3D_SHADOW_RAM_CONTROL,
+                ShadowRamControl::Track as u32,
+            );
+            tx.write_provisional(0x0200, 0xCAFE);
+            tx.write_provisional(
+                MAXWELL_3D_SHADOW_RAM_CONTROL,
+                ShadowRamControl::Disable as u32,
+            );
+            tx.write_provisional(0x0200, 0x0001);
+            assert_eq!(tx.read_reg(0x0200), 0x0001);
+            tx.write_provisional(
+                MAXWELL_3D_SHADOW_RAM_CONTROL,
+                ShadowRamControl::Replay as u32,
+            );
+            tx.write_provisional(0x0200, 0x9999);
+            assert_eq!(tx.read_reg(0x0200), 0xCAFE);
+
+            tx.write_provisional(FALCON_FIRMWARE_CALL4, 0);
+            tx.write_provisional(CONST_BUFFER_DATA_LAST, 0x55);
+            tx.write_provisional(LOAD_MME_INSTRUCTION_RAM, 0x11);
+            tx.write_provisional(LOAD_MME_START_ADDRESS_RAM, 0x22);
+            tx.commit();
+        }
+        assert_eq!(bank.shadow_control(), ShadowRamControl::Replay);
+        assert_eq!(bank.read(0x0200), 0xCAFE);
+        assert_eq!(bank.read_shadow(0x0200), 0xCAFE);
+        assert_eq!(bank.read(SHADOW_SCRATCH_BASE), 1);
+        assert_eq!(bank.read(CONST_BUFFER_OFFSET), 0x14);
+        assert_eq!(bank.read(LOAD_MME_INSTRUCTION_RAM_POINTER), 6);
+        assert_eq!(bank.read(LOAD_MME_START_ADDRESS_RAM_POINTER), 3);
+        assert!(bank.generation() > base_gen);
+        assert!(bank.dirty().is_dirty(0x0200));
+        assert!(bank.dirty().is_dirty(usize::from(SHADOW_SCRATCH_BASE)));
+        Ok(())
+    }
+}

@@ -15,6 +15,7 @@ use crate::pipeline::GpuVAddrRange;
 pub mod dma;
 pub mod mme;
 pub mod puller;
+pub mod reg_file;
 
 pub use dma::{
     DmaClearOp, DmaCopyKind, DmaCopyOp, DmaOperandLayout, DmaQueryReport, DmaRemapPayload,
@@ -27,6 +28,10 @@ pub use mme::{
 };
 pub use puller::{
     EngineMethodDispatch, Puller, SemaphoreAcquireOp, SemaphoreAction, SyncpointAction,
+};
+pub use reg_file::{
+    DirtyMask, MAXWELL_3D_DIRTY_WORDS, MAXWELL_3D_REG_COUNT, MAXWELL_3D_SHADOW_RAM_CONTROL,
+    Maxwell3dRegisterTransaction, RegisterBank, ShadowRamControl,
 };
 
 /// Upper bound of a 13-bit pushbuffer method header word count (`0x1FFF`).
@@ -100,6 +105,8 @@ pub enum MaxwellFrontError {
     },
     /// Invalid or unsupported I2M / DMA register configuration.
     InvalidDmaConfig(&'static str),
+    /// Invalid or unsupported Maxwell 2D/3D engine register configuration.
+    InvalidEngineConfig(&'static str),
     /// Channel previously faulted on a malformed command and must be reset before further use.
     ChannelFaulted,
 }
@@ -169,6 +176,9 @@ impl fmt::Display for MaxwellFrontError {
                 limit,
             } => write!(f, "puller limit {field} exceeded: {actual} > {limit}"),
             Self::InvalidDmaConfig(msg) => write!(f, "invalid DMA/I2M configuration: {msg}"),
+            Self::InvalidEngineConfig(msg) => {
+                write!(f, "invalid Maxwell engine configuration: {msg}")
+            }
             Self::ChannelFaulted => {
                 write!(f, "Maxwell channel is faulted and must be reset")
             }

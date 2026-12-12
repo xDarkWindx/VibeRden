@@ -11,9 +11,11 @@ pub mod vrtrace;
 pub use viberden_policy::PresentFilterMode;
 
 pub use maxwell::{
-    LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
-    LOAD_MME_START_ADDRESS_RAM_POINTER, MME_CODE_WORDS, MME_MACRO_COUNT, MaxwellMmeState,
-    MmeCounters, MmeEmittedMethod, MmeError, MmeLimits, MmeMethodAddress, MmeRegisterFile,
+    DirtyMask, LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER,
+    LOAD_MME_START_ADDRESS_RAM, LOAD_MME_START_ADDRESS_RAM_POINTER, MAXWELL_3D_DIRTY_WORDS,
+    MAXWELL_3D_REG_COUNT, MAXWELL_3D_SHADOW_RAM_CONTROL, MME_CODE_WORDS, MME_MACRO_COUNT,
+    Maxwell3dRegisterTransaction, MaxwellMmeState, MmeCounters, MmeEmittedMethod, MmeError,
+    MmeLimits, MmeMethodAddress, MmeRegisterFile, RegisterBank, ShadowRamControl,
 };
 pub use pipeline::{
     AttachmentKind, AttachmentUse, BufferUsage, ColorSpace, DepthConvention, GpuOp, GpuOpKind,

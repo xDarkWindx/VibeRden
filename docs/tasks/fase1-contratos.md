@@ -166,7 +166,7 @@ pub trait CpuCore {
 
 ## 4. Lote 1.0.3 — `viberden-cpu-dynarmic` (ABI C v1 e ilha `unsafe`)
 
-- **Superfície:** `Contrato` (ABI C v1 `include/viberden_dynarmic_v1.h` + tipos/conversões/validações/trampolim/wake em `crates/viberden-cpu-dynarmic/src/{lib.rs, abi.rs, convert.rs, library.rs, trampoline.rs, wake.rs}`, `layer = "unsafe-island"`, **sem CMake/C++ ainda** — compilação de `dynarmic-base` fica para a Frente B na Rodada 1).
+- **Superfície:** `Contrato` (ABI C v1 `include/viberden_dynarmic_v1.h` + tipos/conversões/validações/trampolim/wake em `crates/viberden-cpu-dynarmic/src/{lib.rs, abi.rs, convert.rs, library.rs, trampoline.rs, wake.rs}`, `layer = "unsafe-island"`, dependência única `viberden-types` — **sem `libloading` nem CMake/C++ ainda**; `library.rs` testa a unicidade via vtable injetada/mock, ficando `libloading` + compilação de `dynarmic-base` para a Frente B na Rodada 1).
 - **Handshake fechado (`VIBERDEN_DYNARMIC_ABI_VERSION = 1`):** `viberden_dynarmic_abi_info` valida `abi_version`, todos os 6 tamanhos de structs, `image_kind` (`1 = Base`, `2 = Fast`, `3 = Arm64`), `backend_arch` (`1 = x86_64`, `2 = aarch64`), `flags == 0` e `_reserved == 0`.
 - **No máximo 1 biblioteca por processo (`PolicyBoundary::Process`):** `ImageRegistry` / `ProcessImageGuard` permite reutilizar a mesma variante entre `Session`s sequenciais e falha fechado (`AnotherImageAlreadyLoaded`) se outra variante for pedida.
 
@@ -190,9 +190,9 @@ pub trait CpuCore {
 - **`monitor_create(processor_count, out_monitor)`:** falha fechado com `VIBERDEN_STATUS_INVALID_ARGUMENT` se `processor_count == 0` ou exceder a capacidade da imagem carregada (ex.: `MAX_NUM_CPU_CORES = 6` no `dynarmic` do `Vibeden`).
 - **`DynarmicWakeState` (`impl InterruptWake` com `fn wake_core(&self, _mask: InterruptMask)`):**
   - `handle: AtomicPtr`, `state: AtomicU64` (`bit 63 = CLOSING_BIT`, `bits 0..62 = in_flight`), `drop_wait: (Mutex<bool>, Condvar)` (só no caminho frio de `Drop`).
-  - `wake_core`: CAS `AcqRel` rejeita se `CLOSING_BIT != 0` ou incrementa `in_flight`, lê `handle.load(Acquire)` (garantidamente não-nulo), chama `halt_fn(ptr)`, decrementa `in_flight` e notifica `drop_wait` se último em voo com `CLOSING_BIT`.
-  - `Drop`: `fetch_or(CLOSING_BIT, SeqCst)` → aguarda `in_flight == 0` → **somente após `in_flight == 0`** zera `handle.store(null_mut(), Release)` e chama `viberden_dynarmic_destroy`.
-  - `DynarmicA64` guarda `CpuInterruptController` (dono único) e executa o protocolo exato `(C0) pending + ticks_remaining == 0 → (C1) clear_halt → (C2) recheck pending → (C3) run/step → (C4) retry em ExternalInterrupt espúrio` (alinhado ao Lote 1.0.2; em `step()`, `StepComplete` tem precedência sobre `UserDefined1`).
+  - `wake_core`: CAS `AcqRel` rejeita se `CLOSING_BIT != 0` ou incrementa `in_flight`, lê `handle.load(Acquire)` (garantidamente não-nulo), chama `halt_fn(ptr)` e decrementa `in_flight`; se `(prev & CLOSING_BIT) != 0 && (prev & IN_FLIGHT_MASK) == 1`, adquire `drop_wait.0` (`Mutex<bool>`), marca `true` e chama `Condvar::notify_one()` (evitando *lost wakeup* clássico contra `Drop`, coberto em `loom`).
+  - `Drop`: `fetch_or(CLOSING_BIT, SeqCst)` → aguarda `drop_wait` até `in_flight == 0` → **somente após `in_flight == 0`** zera `handle.store(null_mut(), Release)` e chama `viberden_dynarmic_destroy`.
+  - `DynarmicA64` guarda `CpuInterruptController` (dono único). Na entrada de `run()` e `step()`, se `pending_internal_fault` estiver armado (ex.: falha prévia em `CpuCore::context`), devolve imediatamente `HaltReason::InternalFault(...)` sem entrar no JIT; em seguida executa `(C0) pending` (e, **apenas em `run()`**, `ticks_remaining() == 0 → TicksExhausted`) `→ (C1) clear_halt → (C2) recheck pending → (C3) run/step → (C4) retry em ExternalInterrupt espúrio` (alinhado ao Lote 1.0.2; em `step()`, `StepComplete` tem precedência sobre `UserDefined1`).
 - **Ordem estrita de destruição na `Session`:** `DynarmicA64` (todos os núcleos em `StoppingProducers`) → `viberden_dynarmic_monitor_destroy` (enforced via `Arc<ExclusiveMonitorInner>`) → `GuestMemory` (`DrainingBackend`/`Stopped`). `viberden-host-mem` não instala VEH/`sigaction` (§6.3 item 4).
 
 ---
@@ -255,7 +255,12 @@ pub trait CpuCore {
 
 ## 7. Lote 1.0.6 — Checagem cruzada, posse exclusiva e abertura dos 5 worktrees da Rodada 1
 
-Após o OK externo neste desenho consolidado, a codificação da Etapa 1.0 roda em paralelo (Wave 1: 1.0.1 + 1.0.4 + 1.0.5; Wave 2: 1.0.2 + 1.0.3), cada lote com `fmt` + `clippy` (host/Windows/Android `-F unsafe_code`) + `cargo test` + `cargo-mutants` (`0 missed, 0 timeout`) + revisão independente de código, e só integra na `dev` após a outra sessão fechar e promover a Fase 0 para `main` (com `cargo xtask check` 6/6 `GREEN`).
+Após o OK externo neste desenho consolidado, a codificação da Etapa 1.0 respeita o grafo real de compilação em **3 waves**:
+- **Wave 1 (em paralelo):** `1.0.1` (`viberden-types::cpu::{context, halt}`) + `1.0.5` (`viberden-hw-spec::platform`).
+- **Wave 2 (em paralelo, após 1.0.1):** `1.0.2` (`viberden-types::cpu::{interrupt, core, env}` + `docs/architecture.md` §6.1) + `1.0.4` (`viberden-memory-model::guest_access`, consumindo `CpuMemoryFault` do 1.0.1).
+- **Wave 3 (após 1.0.1 + 1.0.2):** `1.0.3` (`viberden-cpu-dynarmic`, implementando `CpuCore`/`InterruptWake`/`trampoline` sobre 1.0.1 + 1.0.2).
+
+Cada lote passa por `fmt` + `clippy` (nos crates Camada 1 `pure` 1.0.1/1.0.2/1.0.4/1.0.5: host, Windows e Android com `-F unsafe_code`; no 1.0.3 `unsafe-island`: host e `x86_64-pc-windows-msvc` com `-D warnings`, já constando em `WINDOWS_BRIDGE_EXCLUDED_CRATES` em `xtask/src/rules.rs:842`) + `cargo test --locked` + `cargo-mutants` (`0 missed, 0 timeout`) + revisão independente de código, e só integra na `dev` após a outra sessão fechar e promover a Fase 0 para `main` (com `cargo xtask check` 6/6 `GREEN`).
 
 Fechada a Etapa 1.0, abrem-se os **5 worktrees paralelos da Rodada 1** com posse exclusiva:
 - **Frente A (`feat/phase1-interp-a64`):** `crates/viberden-cpu-interp/` (Camada 1 pura) + vetores dourados de 3ª fonte.

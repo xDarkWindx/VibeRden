@@ -4,18 +4,18 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-12 · branch `dev` (base `main` em `fde51d3`, Etapa 1.0 integrada após aprovação `181dd28`)
+Atualizado: 2026-12-12 · branch `dev` (base `main` em `fde51d3`, Etapa 1.0 + Rodada 1 Wave 1 integradas)
 
 ---
 
 ## 1. Marco atual e fila
 
-**Marco atual:** **Fase 0 em `main` (`fde51d3`) + Etapa 1.0 (contratos compartilhados da Fase 1) integrada na `dev`** (`viberden-types::cpu`, `viberden-cpu-dynarmic` ABI C v1 + `loom`, `viberden-memory-model::guest_access`, `viberden-hw-spec::platform`, `viberden-session` validação conjunta de RAM; aprovado em `181dd28` sobre `93bea21`).
-Próximo marco: **Rodada 1 da Fase 1 — Andaime Switch 1 (64-bit)** em 5 frentes paralelas (`docs/tasks/fase1.md`).
+**Marco atual:** **Fase 0 em `main` (`fde51d3`) + Etapa 1.0 + Rodada 1 Wave 1 integradas na `dev`** (`viberden-cpu-interp` `1.1.1a`, `viberden-cpu-dynarmic` `1.2.1a` com loader OS + smoke C++20 MSVC, `viberden-host-mem` `1.3.1a` com `loom`, `viberden-hos` `1.4.1a1` e `viberden-hw-spec::maxwell` `1.5.1a` — 15 crates no workspace, `cargo xtask check` 6/6 GREEN com 664 testes).
+Próximo marco: **Rodada 1 Wave 2** nas 5 frentes paralelas (`1.1.1b`, `1.2.1b`, `1.3.1b`, `1.4.1a2`, `1.5.1b`; `docs/tasks/fase1.md`).
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Fase 1 — Andaime Switch 1 (64-bit)** | **Em andamento (Etapa 1.0 fechada; 5 frentes da Rodada 1 abertas)** | Desenho e implementação em paralelo nas frentes A (`InterpA64`), B (`dynarmic-base` + FFI/oráculo), C (`viberden-host-mem`), D (`viberden-hos` + NRO/SVCs/IPC) e E (`hw-spec::maxwell` + `gpu-core::maxwell`) rumo a `nxdiag.nro`, `amberlith.nro`, 1 jogo 64-bit simples e `.vrtrace` com round-trip (`dynarmic-fast` só na Fase 2 atrás da porta de §6.2) |
+| **1** | **Fase 1 — Andaime Switch 1 (64-bit)** | **Em andamento (Wave 1 integrada na `dev`; pronto para Wave 2)** | Wave 2 em paralelo: A (`1.1.1b` DP imm/reg), B (`1.2.1b` `dynarmic-base` + patch-set + ponte C++20), C (`1.3.1b` `PhysicalExclusiveMonitor` + `CpuEnv`), D (`1.4.1a2` `KPageTable` `PendingZero`/`stack_region`), E (`1.5.1b` Puller/GPFIFO + I2M/DMA) |
 | **2** | **Validação física AMD (Windows)** | **Aberto (paralelo, não bloqueia Fase 1 em `exact`)** | Rodar `tools/windows/viberden.ps1 gate -Gpu amd` quando houver GPU AMD disponível; obrigatório pela porta de dois fabricantes antes de qualquer padrão relaxado |
 | **3** | **Fase 2 — Switch 2 (NX2)** | **Após critério de saída da Fase 1** | Famílias não-gráficas de `amberlith-ounce` (NPDM `0x300`, 12 GB, serviços NX2) → Pokopia → Ocarina → FE → Bananza; re-medição de otimizações adiadas (P1–P3, consolidação de pousos, residência/caches) apenas sobre traces representativos (§13.1) |
 

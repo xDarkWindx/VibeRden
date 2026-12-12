@@ -510,10 +510,23 @@ impl Session {
         &self.policies
     }
 
-    /// Safely downgrades a policy to its exact default mode (e.g. on fallback/mitigation)
-    /// without exposing unrestricted `&mut PolicySet` access that could bypass [`QuiescentScope`]
-    /// or `Process`/`Session` boundaries.
+    /// Safely downgrades a `Session`/`Quiescent` policy to its exact default mode (e.g. on
+    /// fallback/mitigation) without exposing unrestricted `&mut PolicySet` access.
+    ///
+    /// Rejects `Process`-boundary policies with [`ProblemSeverity::Error`] without mutating the
+    /// session (`Process` policies must be downgraded on [`Runtime::downgrade_process_policy_to_exact`]).
     pub fn downgrade_policy_to_exact(&mut self, id: PolicyId, reason: &str) -> Vec<PolicyProblem> {
+        let spec = id.spec();
+        if spec.boundary == PolicyBoundary::Process {
+            return vec![PolicyProblem {
+                severity: ProblemSeverity::Error,
+                policy: String::from(spec.name),
+                message: format!(
+                    "cannot downgrade Process policy `{}` on Session (use Runtime::downgrade_process_policy_to_exact)",
+                    spec.name
+                ),
+            }];
+        }
         let problems = self.policies.downgrade_to_exact(id, reason);
         self.sync_detached_pause_state(0);
         problems
@@ -2753,6 +2766,61 @@ mod tests {
             "interp"
         );
         assert_eq!(rt.process_policies().safe_downgrades(), 1);
+    }
+
+    #[test]
+    fn c5_session_downgrade_rejects_process_policies_without_mutation() {
+        use viberden_policy::ProblemSeverity;
+
+        let mut rt = Runtime::new(
+            &CLEAN_RELEASE_BUILD,
+            Some(String::from(
+                "cpu_backend=dynarmic-base,detached_surface=discard",
+            )),
+        );
+        let mut sess = rt
+            .open_session(SessionConfig {
+                title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+                title_name: String::from("ProcessBoundaryTest"),
+                platform: Platform::Switch2,
+                title_profile: vec![],
+                has_user_profile: false,
+                intrusive_tools: IntrusiveTools::none(),
+                storage_roots: SessionStorageRoots::default_virtual(),
+                host_fs: Arc::new(MemoryHostFs::new()),
+            })
+            .unwrap();
+        let before_downgrades = sess.policies().safe_downgrades();
+        let probs = sess.downgrade_policy_to_exact(PolicyId::CpuBackend, "must fail");
+        assert_eq!(probs.len(), 1);
+        assert_eq!(probs[0].severity, ProblemSeverity::Error);
+        assert_eq!(probs[0].policy, "cpu_backend");
+        assert!(probs[0].message.contains("Process"));
+        assert_eq!(
+            sess.policies().mode_name(PolicyId::CpuBackend),
+            "dynarmic-base"
+        );
+        assert_eq!(sess.policies().safe_downgrades(), before_downgrades);
+
+        // Non-Process policies still downgrade cleanly on Session.
+        let ok = sess.downgrade_policy_to_exact(PolicyId::DetachedSurface, "safe fallback");
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].severity, ProblemSeverity::Warning);
+        assert_eq!(
+            sess.policies().mode_name(PolicyId::DetachedSurface),
+            "pause"
+        );
+        assert_eq!(
+            sess.policies().safe_downgrades(),
+            before_downgrades.saturating_add(1)
+        );
+        let _ = sess.lifecycle().shutdown_with_clock(
+            false,
+            || 0,
+            PhaseReport::default,
+            PhaseReport::default,
+            PhaseReport::default,
+        );
     }
 
     #[test]

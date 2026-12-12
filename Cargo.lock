@@ -302,6 +302,7 @@ name = "viberden-gpu-core"
 version = "0.1.0"
 dependencies = [
  "lz4_flex",
+ "viberden-hw-spec",
  "viberden-memory-model",
  "viberden-policy",
  "viberden-types",

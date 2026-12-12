@@ -2,6 +2,7 @@
 
 //! Pure GPU domain models and `.vrtrace` v1 contracts for VibeRden (Layer 1).
 
+pub mod maxwell;
 pub mod pipeline;
 pub mod replay;
 pub mod synthetic;

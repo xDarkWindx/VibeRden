@@ -1288,6 +1288,17 @@ mod tests {
             })
         );
 
+        // Exact boundary: `MAX_ARGV_BYTES - 1` chars + 1 NUL == `MAX_ARGV_BYTES` is accepted.
+        let max_valid_cfg = HomebrewBootConfig {
+            argv: "x".repeat(MAX_ARGV_BYTES - 1),
+            ..HomebrewBootConfig::default()
+        };
+        let max_req = compute_required_code_region_size(&img, &max_valid_cfg).unwrap();
+        let max_pt = make_page_table(HOS_ASLR_START_39, max_req.get());
+        let max_plan =
+            plan_homebrew_boot(&img, &max_pt, GuestHandle::from_raw(1), &max_valid_cfg).unwrap();
+        assert_eq!(max_plan.config_size, ByteLen::new(2 * GUEST_PAGE_SIZE));
+
         // Reject too-small code_region in KPageTable.
         let small_pt = make_page_table(HOS_ASLR_START_39, 0x4000);
         assert!(matches!(

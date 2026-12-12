@@ -199,15 +199,11 @@ pub fn build_synthetic_nro(
         cursor = cursor.checked_add(4).ok_or(LoaderError::Overflow)?;
     }
 
-    // Write optional .rodata and .data payloads.
-    if !spec.rodata.is_empty() {
-        let ro_off = usize::try_from(layout.rodata_offset).map_err(|_| LoaderError::Overflow)?;
-        write_bytes(&mut buf, ro_off, spec.rodata)?;
-    }
-    if !spec.data.is_empty() {
-        let data_off = usize::try_from(layout.data_offset).map_err(|_| LoaderError::Overflow)?;
-        write_bytes(&mut buf, data_off, spec.data)?;
-    }
+    // Write optional .rodata and .data payloads (empty slices are no-ops).
+    let ro_off = usize::try_from(layout.rodata_offset).map_err(|_| LoaderError::Overflow)?;
+    write_bytes(&mut buf, ro_off, spec.rodata)?;
+    let data_off = usize::try_from(layout.data_offset).map_err(|_| LoaderError::Overflow)?;
+    write_bytes(&mut buf, data_off, spec.data)?;
 
     Ok((buf, layout))
 }
@@ -443,8 +439,10 @@ mod tests {
         assert_eq!(layout.total_file_size, 0x3000);
         assert_eq!(raw.len(), 0x3000);
 
-        // Verify branch at 0x00 is `B +0x9C` (0x1400_0027).
+        // Verify branch at 0x00 is `B +0x9C` (0x1400_0027) and segment payloads are populated.
         assert_eq!(&raw[0x00..0x04], &0x1400_0027_u32.to_le_bytes());
+        assert_eq!(&raw[0x1000..0x1000 + 13], b"hello-rodata\0");
+        assert_eq!(&raw[0x2000..0x2004], &[0xDE, 0xAD, 0xBE, 0xEF]);
 
         let img = NroImage::parse(&raw).unwrap();
         assert_eq!(img.header.mod_offset, SYNTHETIC_MOD0_OFFSET);
@@ -616,13 +614,16 @@ mod tests {
     #[test]
     fn a64_instruction_encoders_match_architectural_bit_patterns() {
         assert_eq!(enc_movz(1, 0x1234, 0), 0xD282_4681);
+        assert_eq!(enc_movz(1, 0x1234, 1), 0xD2A2_4681);
         assert_eq!(enc_movk(1, 0xABCD, 1), 0xF2B5_79A1);
         assert_eq!(enc_adr(0, 0x10), 0x1000_0080);
+        assert_eq!(enc_adr(0, 5), 0x3000_0020);
         assert_eq!(enc_adr(0, -4), 0x10FF_FFE0);
         assert_eq!(enc_add_imm(2, 3, 0x10), 0x9100_4062);
         assert_eq!(enc_sub_imm(2, 3, 0x10), 0xD100_4062);
         assert_eq!(enc_svc(0x07), 0xD400_00E1);
         assert_eq!(enc_brk(0), 0xD420_0000);
+        assert_eq!(enc_brk(0x1234), 0xD422_4680);
         assert_eq!(enc_nop(), 0xD503_201F);
         assert_eq!(enc_b(0x27), 0x1400_0027);
         assert_eq!(enc_b(-1), 0x17FF_FFFF);

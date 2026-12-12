@@ -489,6 +489,34 @@ mod tests {
     }
 
     #[test]
+    fn deterministic_consume_before_drain_services_event_b_published_before_take() {
+        // [D-1.0.2a]: Event B is published + request(IRQ) AFTER owner observes IRQ,
+        // strictly BEFORE owner calls take(IRQ).
+        // Because consume-before-drain clears IRQ before draining, the single drain pass
+        // services both A and B cleanly without losing B and leaves IRQ clear.
+        let mut ctrl = CpuInterruptController::new(None);
+        let handle = ctrl.handle();
+        let mut work_queue = VecDeque::new();
+
+        // Producer publishes A + request(IRQ).
+        work_queue.push_back('A');
+        handle.request(InterruptMask::IRQ);
+
+        // Owner observes IRQ pending.
+        assert!(ctrl.pending().contains(InterruptMask::IRQ));
+
+        // Interleaved producer publishes B + request(IRQ) BEFORE owner calls take(IRQ).
+        work_queue.push_back('B');
+        handle.request(InterruptMask::IRQ);
+
+        // Owner calls take(IRQ), then drains the backing queue.
+        assert_eq!(ctrl.take(InterruptMask::IRQ), Ok(InterruptMask::IRQ));
+        let drained: Vec<char> = work_queue.drain(..).collect();
+        assert_eq!(drained, vec!['A', 'B']);
+        assert_eq!(ctrl.pending(), InterruptMask::NONE);
+    }
+
+    #[test]
     fn multithreaded_seqcst_protocol_no_lost_wakeup_or_spurious_ext_failure() {
         // Simulates the DynarmicA64 (C0 -> C1 ClearHalt -> C2 recheck -> C3 Run -> C4 retry)
         // protocol against concurrent IRQ + PAUSE/clear_pause producers.

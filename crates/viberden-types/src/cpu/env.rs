@@ -197,8 +197,19 @@ pub trait CpuEnv {
         expected: u128,
     ) -> Result<bool, CpuMemoryFault>;
 
-    /// Promptly disarms this core's physical exclusive reservation and any associated write-watch
-    /// on `CLREX`, halt, or context switch.
+    /// Promptly disarms this core's physical exclusive reservation and any associated write-watch.
+    ///
+    /// **Exact clearing events (`R1`):** must be invoked (together with clearing local backend
+    /// exclusive state) on:
+    /// 1. guest `CLREX`,
+    /// 2. `KThread` context switch,
+    /// 3. synchronous exception / `SVC` / `ERET` boundary,
+    /// 4. save-state restore / core reset (`docs/architecture.md` §9.2).
+    ///
+    /// **Preservation invariant:** [`HaltReason::StepComplete`](crate::cpu::halt::HaltReason::StepComplete),
+    /// [`HaltReason::TicksExhausted`](crate::cpu::halt::HaltReason::TicksExhausted), and
+    /// same-thread [`HaltReason::Interrupt`](crate::cpu::halt::HaltReason::Interrupt) **must**
+    /// preserve the exclusive reservation (do **not** call `clear_exclusive` on those halts).
     ///
     /// Must never hold another subsystem's guard across a blocking wait
     /// (`docs/architecture.md` §5.3 rule 4).

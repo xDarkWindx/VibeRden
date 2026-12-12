@@ -16,7 +16,7 @@ pub use context::{
     CpuContext, FpRoundingMode, Fpcr, Fpsr, GPR_COUNT, Pstate, SIMD_COUNT, u128_from_le_u64_pair,
     u128_to_le_u64_pair,
 };
-pub use core::{CpuCore, CpuStateError};
+pub use core::{CpuControlError, CpuCore, CpuStateError};
 pub use env::{CpuEnv, DataCacheOp, InstructionCacheOp};
 pub use halt::{
     ActiveInterrupts, CpuMemoryFault, HaltReason, InternalFaultKind, InterruptMask,

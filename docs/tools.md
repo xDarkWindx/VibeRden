@@ -130,6 +130,10 @@ viberden-cli build-info
 # Replay headless (lavapipe na nuvem para lógica/VUID/Sync; GPU real no Windows para driver e velocidade):
 viberden-cli replay <trace.vrtrace> --out <dir> [--frames N] [--validation]
 viberden-cli replay --synthetic-clear-quad --out <dir> [--frames N] [--width W] [--height H] [--validation]
+# `--frames N` valida checksum/estrutura/total de presents do arquivo inteiro (recusando N > total)
+# e materializa/executa pacotes apenas até o N-ésimo present, sob os tetos totais de `ReplayLimits`
+# (262.144 pacotes e 64 MiB materializados por padrão). Falta de ICD Vulkan ou Validation Layers
+# falha fechado com diagnóstico explícito de ambiente.
 # Filtro espacial na Fase 0: VIBERDEN_POLICY=present_filter=bilinear|nearest (lanczos/fsr1 falham fechado).
 # O relatório declara `present_reference: pre_wsi_presented_rgba8 (does not verify OS compositor)`.
 

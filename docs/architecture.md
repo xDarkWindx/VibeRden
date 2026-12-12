@@ -202,9 +202,12 @@ qualquer fase termina com `remaining_armed > 0`. Mutações de superfície passa
 fases (`SurfacePlan`) vinculado à `SessionId` e à revisão monotônica do `SurfaceController`
 (avançada em todo `commit`, `abort` e `detach`, rejeitando planos obsoletos como `StalePlan`),
 bloqueado a partir do início do encerramento (mantendo `detach` liberado para limpeza). Alterações
-de políticas `Quiescent` exigem prova explícita (`QuiescentPoint::IdleOrPaused` ou
-`QuiescentPoint::FrameBoundary` ativo, invalidado em transições de superfície), sem acesso irrestrito
-`&mut PolicySet` fora de `Session::downgrade_policy_to_exact`.
+de políticas `Quiescent` exigem fronteira quiescente validada em escopo emprestado não forjável
+(`QuiescentScope` em `Idle`, pausa observada `PausedObserved` após reconhecimento dos produtores
+ativos ou `FrameBoundary` de uso único expirado ao sair do escopo, retomar, trocar superfície ou
+encerrar), sem acesso irrestrito `&mut PolicySet` em `Runtime` ou `Session` (apenas rebaixamento
+seguro para `exact`, bloqueado contra re-promoção silenciosa na mesma sessão) e com `GuestHealth` e
+`VerifyStats` estritamente monotônicos (sem reset público).
 
 ### 3.1 Preparação para save states
 
@@ -389,9 +392,14 @@ núcleo" ao mesmo tempo corrompe estado do jogo sem nenhum erro do emulador.
 ### 5.3 Regras de espera e evolução pós-trace
 - **Espera sempre nomeada no caminho do quadro:** toda espera especifica a condição exata
   (`wait_work(WorkSeq)`, `wait_fence(GpuFenceSeq)`, `wait_dep(DepTicket)`,
-  `wait_present_slot(PresentSlotId)`). Proibido `drain_all` durante o quadro.
+  `wait_present_slot(PresentSlotId)`). Proibido `drain_all` (`vkQueueWaitIdle`/`vkDeviceWaitIdle`)
+  durante o quadro: em timeout ou erro, reter os recursos e propagar a falha sem fallback silencioso
+  para fila ociosa. Em resize, aposentar a swapchain antiga e seus semáforos até prova de conclusão
+  da apresentação (`VK_EXT_swapchain_maintenance1` present fence quando disponível, ou re-acquire
+  concluído da primeira imagem apresentada na sucessora na mesma fila sob retenção limitada).
 - **Dreno global (`drain_all`):** permitido **somente** em `Shutdown`, `Reset`, recuperação de
-  `VK_ERROR_DEVICE_LOST` e fronteira de início de captura de trace (`TraceSnapshot`).
+  `VK_ERROR_DEVICE_LOST` e fronteira de início de captura de trace (`TraceSnapshot`), sempre com
+  motivo (`GlobalDrainReason`) e contador explícitos.
 - A captura de sessão (§9.2) usa esperas nomeadas. Não aguarda canais suspensos
   em dependências futuras nem amplia as permissões de dreno global.
 - **Como o modelo evolui depois de traces reais (sem quebrar donos):**
@@ -627,17 +635,21 @@ Inspirado na lição do `Vibeden/src/video_core/page_ledger.h`, mas nascendo lim
 - Mantém **planos separados por fato e por domínio** (sem sobrecarregar um único inteiro):
   - `cpu_write_watch` (separado para `Buffer` e `Image` — escrita CPU que atinge somente buffers
     nunca sincroniza nem bloqueia o `TextureCache`; evidência: `Vibeden 2524207`, FE `116→0`
-    catch-ups/s e `+5,5 FPS` no `1% low`), com suporte a múltiplas faixas por dono
-    (`watch_write_ranges`) sem perda em redimensionamentos;
+    catch-ups/s e `+5,5 FPS` no `1% low`), com suporte a múltiplas faixas por dono sem perda em
+    redimensionamentos e revalidação obrigatória do span contra o `AddressSpace` atual antes de
+    alterar o ledger;
   - `gpu_producer` (separado por `BufferProducer`, `ImageProducer`, `QueryProducer`) — **fonte
     única de verdade para armar/desarmar read-traps**. Cada extensão registra dono, intervalo
     físico, posição da escrita (§7.3), fence e geração de arme. A página permanece produtora
     enquanto alguma extensão viva a cruzar. Uma escrita posterior do mesmo dono substitui
-    só a interseção. Extensões de donos diferentes coexistem.
+    só a interseção. Extensões de donos diferentes coexistem. Remover dono com extensões vivas não
+    pousadas é recusado no caminho exato (descarte só em recuperação explícita, registrando motivo,
+    dono e bytes descartados);
   - `page_landings`: fences de pouso em voo indexados por `(página, dono)`, permitindo esperar
     apenas os donos ativos no pouso e limpar por dono/fence;
   - `landed_work_seq`: por faixa de bytes, a posição mais recente das escritas que já
-    pousaram na RAM do guest — é o que impede um pouso velho de sobrescrever um novo (§7.3, regra 1);
+    pousaram na RAM do guest — é o que impede um pouso velho de sobrescrever um novo (§7.3, regra
+    1), com poda explícita até `settled_up_to` das faixas já liquidadas sem crescimento ilimitado;
   - `live_resources`: presença de recursos vivos por domínio; alterações de recursos vivos e do modo
     de read-trap devolvem um lote de proteções para que `ReadTrapMode::Verify` rebaixe ou restaure
     páginas cobertas para `NoAccess`;
@@ -924,7 +936,7 @@ e permitindo inserir anéis SPSC depois sem reescrever os estágios:
   [3. Recorder — Gravação Vulkan]     viberden-gpu-vk (`ash` direto)
     Consome `RenderPacket` sem consultar caches nem travar mutex
     → DONO ÚNICO do estado do `VkCommandBuffer` (reset automático a cada begin/submit)
-    → lookup O(1) em tabela contígua `Handle → VkObject`
+    → lookup direto em tabela contígua `Handle → VkObject`
     → grava `VkCommandBuffer`, submete com timeline semaphore (`GpuFenceSeq`), alimenta GC
 ```
 
@@ -933,6 +945,10 @@ e permitindo inserir anéis SPSC depois sem reescrever os estágios:
   **`guest_memory_writes`**: as faixas da RAM do guest que a operação escreve pela GPU ou pelo
   emulador (relatório de query, release de semaphore/QMD, DMA, inline-to-memory, WFI). É o que
   permite a quem vem depois esperar só "até o último escritor desta faixa" em vez de um dreno.
+  O `Back` valida que todo attachment escrito está vinculado e dirige abertura/fechamento de render
+  passes diretamente pelas decisões do `PassTracker` (contando cada causa de fechamento uma única
+  vez), mantendo pass compatível aberto quando um upload anterior ainda válido é reutilizado com
+  prova de mesmo recurso, offset, tamanho, segmentos físicos validados e bytes idênticos.
 - **O `Recorder` nunca lê RAM do guest.** Operando cujo valor depende de bytes que a GPU ainda vai
   escrever (tabela de handles, lista indireta, contagem) viaja como **operando tardio** no
   `RenderPacket` e é resolvido na gravação, a partir do recurso da GPU. Evidência: `Vibeden
@@ -1056,6 +1072,12 @@ estourar o L2 em `e7713307` → `346935d1`):
 - Serviços `vi` (Switch 1) e `vi2` (Switch 2) gerenciam a fila de buffers de exibição como
   contrato de backpressure: um buffer entregue pelo guest só é sinalizado como livre para reuso
   depois que o apresentador Vulkan terminou de lê-lo (`GpuFenceSeq` concluído ou cópia concluída).
+  O pacote pré-gravado (`PresentPacket`) transporta apenas a intenção de apresentação; a posse dos
+  slots vive na execução (`PresentSlotQueue` / `PresentLifecycleTracker`, iniciando com 1 slot em
+  `exact`), reservando o slot antes do submit, vinculando `(slot_id, generation, FrameId,
+  GpuFenceSeq)` ao sucesso do submit e liberando-o ao guest apenas com prova da fence de leitura
+  (aborto pré-submit devolve a reserva; erro pós-submit mantém a retenção até conclusão ou
+  recuperação explícita).
 - O mesmo contrato vale para `NVDEC` (quando implementado): memória de bitstream e frames
   decodificados nunca são liberados ao guest enquanto o decodificador ou compositor ainda os lê.
 - **Abstração mínima de destino (`PresentTarget`):**
@@ -1172,7 +1194,7 @@ escrita pela GPU 99). As duas contas não fecham; fica a faixa.
   - **Importação direta opcional.** Só avaliar `VK_EXT_external_memory_host` se houver
     ganho plausível depois de medir tráfego e tempo de GPU. Exigir alinhamento, vida e
     estabilidade dos bytes até a última leitura. Sem essa prova, usar a referência.
-- **Relatórios de contador em O(1):** o Ocarina emite 129 mil por segundo. Um destino por arranjo
+- **Relatórios de contador em tempo constante:** o Ocarina emite 129 mil por segundo. Um destino por arranjo
   contíguo e uma cópia por fence (soma-se a `949b82ff`, §8.2.2).
 - **Reciclagem de imagens.** O Vibeden registrou 83 criações e 58 destruições/s no
   Ocarina. Distinguir alvos transitórios de cópias expulsas e reconstruídas (§13.1).
@@ -1213,9 +1235,9 @@ de `xFritchx/src/video_core/nx2_precompile.{h,cpp}`, que carregam termos adicion
      RAM apenas o índice ordenado por chave, lendo blobs por offset sob demanda; uma thread em
      prioridade de CPU e I/O `idle` aquece o cache de páginas do OS apenas enquanto couber com folga
      na RAM física livre.
-  4. **Política `async_pipeline_compile`.** Manter `off` na Fase 0. A descrição atual
-     de `graphics` no registro prevê descarte e deve ser revista antes de habilitar esse modo.
-     O contrato futuro permite preparar pipelines em paralelo. No ponto de uso, empregar uma
+  4. **Política `async_pipeline_compile`.** Manter `off` na Fase 0. A descrição de `graphics` no
+     registro já segue o contrato sem descarte de draws/dispatches. O contrato futuro permite
+     preparar pipelines em paralelo. No ponto de uso, empregar uma
      variante equivalente validada ou aguardar a chave específica sem reter travas necessárias
      ao compilador. Falha definitiva produz erro identificado. Medir esperas com cache frio
      e quente e verificar a persistência de todas as variantes (§8.2.1).
@@ -1267,8 +1289,8 @@ Referências verificadas em `xLichx/src/video_core/{frame_gen_choice.h,vulkan_co
     `BeginFrame → EndFrame → BeforePresent → AfterPresent → ClosePresent` (garantindo fechamento
     de token mesmo se o quadro for descartado, sem vazar estado no Streamline/Reflex).
   - Cada `PresentPacket` sinaliza `has_temporal_inputs: bool`, `reset: bool`, `guest_rect`,
-    `swapchain_extent`, `swapchain_format` e `free_present_slots` (pausa interpolação
-    automaticamente em menus, cutscenes e telas de carga).
+    `swapchain_extent` e `swapchain_format`, enquanto a contagem viva de slots livres vem da fila
+    de execução (§8.4), pausando interpolação automaticamente em menus, cutscenes e telas de carga.
   - **Negociação de swapchain e suspensão limpa:** backends com hook de swapchain (DLSS-G / FSR 3
     FG) declaram formatos suportados (SDR e HDR10; recusam FP16 scRGB) e recebem `suspend()`
     obrigatório antes de qualquer `resize_surface` ou `detach_surface` (§11.1, §15).
@@ -1276,7 +1298,7 @@ Referências verificadas em `xLichx/src/video_core/{frame_gen_choice.h,vulkan_co
   `OCARINA_PROGRAM_ID`), DLSS-G e FSR 3.1 FG habilitam-se puramente pela **presença efetiva dos
   insumos no quadro** (`depth + motion_vectors + camera`); qualquer jogo sem esses insumos (Switch 1
   ou títulos sem passe temporal detectado) pode usar o interpolador agnóstico no nível de `Present`
-  (**Optical Flow GPU** + pacer orientado a `free_present_slots`, preservando backpressure).
+  (**Optical Flow GPU** + pacer orientado aos slots livres da fila de present, preservando backpressure).
 - **Política e disciplina de medição (`PRINCIPLES.md`):**
   - `frame_gen=off|optical_flow|fsr3_fg|dlss_g` (`exact` = `off`, desligado por padrão).
   - `TelemetrySnapshot`, `viberden-control::status()` e o log reportam sempre **`real_fps`** e
@@ -1363,7 +1385,13 @@ formato v1.
       `bilinear`) e recusa `lanczos`/`fsr1` ou qualquer outra `VIBERDEN_POLICY` que selecione modo
       efetivo diferente do padrão síncrono (`exact`/`auto`/`off`) ou produza problema de resolução,
       para nunca logar uma política não implementada como efetiva; o relatório declara a referência
-      de hash como pré-WSI (sem verificar o compositor do OS).
+      de hash como pré-WSI (sem verificar o compositor do OS);
+    - `ReplayLimits` impõe tetos configuráveis e não nulos de pacotes acumulados (`262_144` padrão)
+      e bytes materializados (`64 MiB` padrão) com aritmética verificada antes de reservar, ler ou
+      clonar (pacotes, uploads, metadados por quadro e cópias do gravador, nunca truncando em
+      silêncio); com `--frames N`, valida checksum, estrutura, referências e total de presents do
+      arquivo inteiro (recusando `N > total` antes de renderizar) e materializa pacotes apenas até
+      o `N`-ésimo present, descartando o documento decodificado antes da renderização Vulkan.
     Na Fase 1/2, quando o backend sincronizar superfícies com a memória física via `PageLedger`,
     imagens pré-corte e uploads de `CpuWrite` passam a viver na RAM do snapshot.
 - **Privacidade e testes:** traces de jogos comerciais ficam fora do repositório; traces sintéticos
@@ -1465,7 +1493,9 @@ Inspirada em `Vibeden/src/common/policy.h`, com validação automática em teste
   pelo jogador) → `Env/CLI` (`VIBERDEN_POLICY=...`).
 - **Mudança automática só para o lado seguro:** se o dispositivo/driver não suportar uma
   otimização ou detectar falha, o sistema rebaixa automaticamente para `exact`/seguro, registra
-  warning com o motivo e incrementa contador. Nunca promove para modo relaxado automaticamente.
+  warning com o motivo, incrementa contador e trava a política contra re-promoção silenciosa na
+  mesma sessão (`Quiescent` recusa voltar a modo relaxado). Nunca promove para modo relaxado
+  automaticamente.
 - **Chave temporária (experimento):** marcada como `experimental` ou env descartável com prazo;
   ou vira política formal após provar ganho e passar em testes/mutação, ou é apagada.
   **O prazo é cobrado por teste, não por promessa:** toda chave experimental é uma linha numa
@@ -1526,8 +1556,9 @@ Inspirada em `Vibeden/src/common/policy.h`, com validação automática em teste
     separar saída normal, saída pedida, drenagem incompleta e morte
     (`Longshot/host/hos_crash_record.h:4-19`).
 - **Saúde explícita do guest em `TelemetrySnapshot` e `viberden-control::status()`:**
-  - Expõe contadores monotônicos `svc_breaks`, `unmapped_faults`, `oom_alloc_failures`,
-    `gpu_device_errors` e `verify_mismatches`.
+  - Expõe contadores estritamente monotônicos `svc_breaks`, `unmapped_faults`,
+    `oom_alloc_failures`, `gpu_device_errors` e `verify_mismatches`, sem acesso mutável irrestrito
+    nem reset público (uma sessão invalidada permanece assim até encerrar; a próxima nasce limpa).
   - Ferramentas de medição e automação **abortam imediatamente** se `svc_breaks > 0` ou erro fatal
     ocorrer — um jogo morto continuando a dar `Present` a 60 Hz noutra thread nunca passa por
     benchmark válido (evidência: `Vibeden e001b02`).

@@ -7,14 +7,21 @@ B → imagem → contrato → desempenho.
 
 ## Desenho para implementação na dev
 
-**Estado na `dev`:** Bloco 1 implementado na `dev` (`209ac9c`..`3f65126`: B1 por `WorkSeq` da
-extensão + base de C8, B2–B4 e I1–I6) com testes de regressão, `cargo-mutants` (0 sobreviventes no
-código tocado), `SYNCHRONIZATION_VALIDATION` no llvmpipe e `cargo xtask check` verde (446 testes em
-20 suítes). Restam o delta novo de `5b98073` em B1 (posição `(WorkSeq, ordinal da operação)` para
-aliases no mesmo submit e corte entre operações), o Bloco 2 (seções 4–7: C8 restante, C1, C7,
-C3–C5, C6, C9 + P4, C2, alinhamento de `async_pipeline_compile` e menores restantes) e a validação
-em GPU física Windows (NVIDIA + AMD). P1–P3 ficam para medição com traces representativos. A porta
-para a Fase 1 continua sujeita à revisão dos resultados.
+**Estado na `dev`:** Blocos 1 e 2 implementados na `dev` (`209ac9c`..`3f65126` + `5b97c38`..`4ea15a1`:
+B1 completo com `(WorkSeq, op_ordinal)`, B2–B4, I1–I6, C1–C9, P4, alinhamento de
+`async_pipeline_compile` a §8.6.1, correção de portabilidade do teste de SyncVal, verificação de
+cache-hit antes da validação interna de sobreposição, correções da revisão final independente e
+todos os itens menores) com testes de regressão, `cargo-mutants` (0 sobreviventes e 0 timeouts no
+código tocado), `SYNCHRONIZATION_VALIDATION` no llvmpipe e `cargo xtask check` verde.
+- **Medição de P4 (`medido`, Linux debug `viberden-cli`, `wait4` `ru_maxrss`, 3 pares alternados,
+  traces sintéticos LZ4 64×64):** `--frames 1` materializou exatamente **8 pacotes / 672 B** tanto
+  em `1f.vrtrace` (565 B, 12 registros) quanto em `30000f.vrtrace` (1.671.833 B, 90.009 registros),
+  com mesmo hash `xxh3=df6a9a437179ba2c72e82595cdeb75b3`. Mediana de RSS do CLI: **70.768 KiB
+  (69,11 MiB)** [70.628–71.300] vs **75.836 KiB (74,06 MiB)** [75.584–76.196] → delta **+4,95 MiB
+  (+7,2%)** (caiu de +28,1 MiB / +54% em `7e74647`). Parcela residual do documento decodificado sem
+  Vulkan (descartado antes do `vkCreateInstance`): 10,12 MiB vs 25,96 MiB (+15,84 MiB).
+- **Pendente antes do `git rm` deste arquivo e da promoção `dev` → `main`:** validação em GPU física
+  Windows (NVIDIA + AMD). **P1–P3** permanecem adiados até traces representativos reais.
 
 **Recorte para a revisão de caches** ([§7.4](../architecture.md#74-buffers-texturas-e-views-sobre-os-mesmos-bytes)
 e [§13.1](../architecture.md#131-aceite-de-caches-e-custo-do-quadro)).

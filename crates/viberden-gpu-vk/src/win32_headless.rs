@@ -29,6 +29,7 @@ type FarProc = Option<unsafe extern "system" fn() -> isize>;
 type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
 type SetThreadDpiAwarenessContextFn =
     unsafe extern "system" fn(DpiAwarenessContext) -> DpiAwarenessContext;
+type SetProcessDpiAwarenessContextFn = unsafe extern "system" fn(DpiAwarenessContext) -> i32;
 
 const CS_OWNDC: u32 = 0x0020;
 const WS_POPUP: u32 = 0x8000_0000;
@@ -134,6 +135,36 @@ fn resolve_set_thread_dpi_fn() -> Option<SetThreadDpiAwarenessContextFn> {
     })
 }
 
+fn ensure_process_dpi_awareness() {
+    static DONE: OnceLock<()> = OnceLock::new();
+    DONE.get_or_init(|| {
+        let user32_name = wide_nul("user32.dll");
+        // SAFETY: `user32_name` is NUL-terminated UTF-16 and `user32.dll` is already linked.
+        let user32 = unsafe { GetModuleHandleW(user32_name.as_ptr()) };
+        if user32 == 0 {
+            return;
+        }
+        // SAFETY: `user32` is a live module handle; the symbol name is NUL-terminated ASCII.
+        let Some(raw) =
+            (unsafe { GetProcAddress(user32, c"SetProcessDpiAwarenessContext".as_ptr()) })
+        else {
+            return;
+        };
+        // SAFETY: `SetProcessDpiAwarenessContext` in `user32.dll` has the exact Win32 ABI
+        // `extern "system" fn(DPI_AWARENESS_CONTEXT) -> BOOL`.
+        let func = unsafe {
+            std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                SetProcessDpiAwarenessContextFn,
+            >(raw)
+        };
+        // SAFETY: `-4` is `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`. Returning `0` simply means
+        // the host process already locked a DPI mode (e.g. manifest), which is safe to ignore while
+        // `ThreadDpiScope` continues to guard the calling thread.
+        let _ = unsafe { func(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    });
+}
+
 /// Stack-lexical guard that switches the calling thread to `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`
 /// and restores the previous context on drop so both Win32 sizing calls and Vulkan ICD `GetClientRect`
 /// queries inside `vkGetPhysicalDeviceSurfaceCapabilitiesKHR`/`vkCreateSwapchainKHR` observe 1:1
@@ -146,6 +177,7 @@ pub(crate) struct ThreadDpiScope {
 
 impl ThreadDpiScope {
     pub(crate) fn enter_per_monitor_v2() -> Self {
+        ensure_process_dpi_awareness();
         let func = resolve_set_thread_dpi_fn();
         let prev = match func {
             Some(f) => {

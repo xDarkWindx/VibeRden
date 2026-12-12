@@ -696,6 +696,7 @@ impl VkHeadlessRenderer {
             let sc = self.swapchain.as_mut().ok_or(E::SwapchainNotSuspended)?;
             let (nil, f) = (vk::Semaphore::null(), sc.acquire_fence);
             sc.acquire_fence_in_flight = true;
+            let _dpi = h.enter_surface_dpi_scope();
             // SAFETY: `sc.swapchain` and `sc.acquire_fence` are live on `dev`.
             let acquire_res =
                 unsafe { sc.loader.acquire_next_image(sc.swapchain, u64::MAX, nil, f) };
@@ -993,6 +994,7 @@ impl VkHeadlessRenderer {
         if let Some(fi) = fence_info.as_mut() {
             p_info = p_info.push_next(fi);
         }
+        let _dpi = h.enter_surface_dpi_scope();
         // SAFETY: `img_idx` was acquired above, `render_done` is signaled by `queue_submit`,
         // and any `present_fence` is unsignaled and idle after `wait_and_reset_present_fence`.
         let res = unsafe { sc.loader.queue_present(h.queue, &p_info) }

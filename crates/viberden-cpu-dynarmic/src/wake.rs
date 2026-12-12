@@ -25,9 +25,9 @@ const LAST_CLOSING_IN_FLIGHT: u64 = 0x8000_0000_0000_0001;
 /// Synchronization primitives abstraction so both production (`StdWakeSync`) and `loom` model
 /// checking (`LoomWakeSync` under `#[cfg(test)]`) execute the exact same state machine (`R6`).
 pub(crate) trait WakeSync {
-    type AtomicU64: WakeAtomicU64;
-    type AtomicHandlePtr: WakeAtomicPtr<ViberdenDynarmicHandle>;
-    type WaitGate: WakeWaitGate;
+    type AtomicU64: WakeAtomicU64 + Send + Sync;
+    type AtomicHandlePtr: WakeAtomicPtr<ViberdenDynarmicHandle> + Send + Sync;
+    type WaitGate: WakeWaitGate + Send + Sync;
 }
 
 pub(crate) trait WakeAtomicU64 {

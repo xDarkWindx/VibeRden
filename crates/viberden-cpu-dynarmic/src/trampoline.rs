@@ -897,7 +897,7 @@ mod tests {
 
         let (mut v8, mut v16, mut v32, mut v64, mut lo, mut hi, mut code) =
             (0_u8, 0_u16, 0_u32, 0_u64, 0_u64, 0_u64, 0_u32);
-        // SAFETY: Valid pointers to stack variables and live `&mut dyn CpuEnv` slot.
+        // SAFETY: Valid pointers to stack variables and live `&mut TestEnv`.
         let r8 = unsafe { (cb.memory_read_8.unwrap())(ud, 0x10, &raw mut v8, &raw mut fault) };
         // SAFETY: Valid pointers.
         let r16 = unsafe { (cb.memory_read_16.unwrap())(ud, 0x10, &raw mut v16, &raw mut fault) };

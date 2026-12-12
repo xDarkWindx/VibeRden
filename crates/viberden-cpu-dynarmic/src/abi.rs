@@ -1040,11 +1040,12 @@ fn validate_config_flags(
             reason: "config_flags contains unknown bits",
         });
     }
-    if abi_info.image_kind == DynarmicImageKind::Base as u32
+    if (abi_info.image_kind == DynarmicImageKind::Base as u32
+        || matches!(mode, CoreExecutionMode::Exact))
         && (config.config_flags & CONFIG_FLAG_ALLOW_UNSAFE_OPTIMIZATIONS) != 0
     {
         return Err(AbiValidationError::InvalidConfig {
-            reason: "ALLOW_UNSAFE_OPTIMIZATIONS is forbidden on dynarmic-base",
+            reason: "ALLOW_UNSAFE_OPTIMIZATIONS is forbidden on dynarmic-base and Exact mode",
         });
     }
     if requires_regalloc_branch_guard(cfg!(debug_assertions), mode) {
@@ -1777,7 +1778,7 @@ mod tests {
         assert_eq!(
             validate_cpu_config(&unsafe_cfg, &abi, 4, CoreExecutionMode::Fast),
             Err(AbiValidationError::InvalidConfig {
-                reason: "ALLOW_UNSAFE_OPTIMIZATIONS is forbidden on dynarmic-base",
+                reason: "ALLOW_UNSAFE_OPTIMIZATIONS is forbidden on dynarmic-base and Exact mode",
             })
         );
         // Allowed on Fast image when supported.
@@ -1965,5 +1966,27 @@ mod tests {
             | CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD
             | CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS;
         assert_eq!(all_flags, CONFIG_FLAGS_ALL_KNOWN);
+    }
+
+    #[test]
+    fn fast_image_still_rejects_unsafe_optimizations_in_exact_mode() {
+        let mut abi_info = valid_abi_info(DynarmicImageKind::Fast);
+        abi_info.supported_config_flags = CONFIG_FLAGS_ALL_KNOWN;
+        let mut monitor_dummy = 0_u64;
+        let monitor_ptr = (&raw mut monitor_dummy).cast::<ViberdenExclusiveMonitorHandle>();
+        let mut cfg = valid_config(monitor_ptr);
+        cfg.config_flags =
+            CONFIG_FLAG_ALLOW_UNSAFE_OPTIMIZATIONS | CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD;
+
+        assert_eq!(
+            validate_cpu_config(&cfg, &abi_info, 4, CoreExecutionMode::Exact),
+            Err(AbiValidationError::InvalidConfig {
+                reason: "ALLOW_UNSAFE_OPTIMIZATIONS is forbidden on dynarmic-base and Exact mode",
+            })
+        );
+        assert_eq!(
+            validate_cpu_config(&cfg, &abi_info, 4, CoreExecutionMode::Fast),
+            Ok(())
+        );
     }
 }

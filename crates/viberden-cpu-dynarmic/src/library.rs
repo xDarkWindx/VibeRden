@@ -8,7 +8,7 @@ use std::error::Error;
 use std::ffi::CStr;
 use std::fmt;
 use std::num::NonZeroU64;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,7 +18,7 @@ use crate::abi::{
     MonitorDestroyFn, VIBERDEN_STATUS_OK, ViberdenDynarmicAbiInfo, ViberdenDynarmicVtable,
     ViberdenExclusiveMonitorHandle, validate_abi_info,
 };
-use crate::os_loader::{OsLibraryHandle, open_and_resolve};
+use crate::os_loader::{OsLibraryHandle, open_and_resolve, validate_library_path};
 
 /// Fail-closed error returned when registering a Dynarmic image or creating an exclusive monitor.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -29,6 +29,13 @@ pub enum DynarmicLoadError {
         loaded: DynarmicImageKind,
         /// Conflicting variant requested.
         requested: DynarmicImageKind,
+    },
+    /// Same library variant was requested from a different normalized path than the loaded image (`[D7]`).
+    ConflictingLibraryPath {
+        /// Normalized path of the image already loaded in this registry.
+        loaded: PathBuf,
+        /// Conflicting normalized path requested.
+        requested: PathBuf,
     },
     /// Supplied library path is empty, non-absolute, or contains an interior NUL byte.
     InvalidLibraryPath {
@@ -77,6 +84,14 @@ impl fmt::Display for DynarmicLoadError {
                 write!(
                     f,
                     "cannot load {requested}: {loaded} is already loaded in this process"
+                )
+            }
+            Self::ConflictingLibraryPath { loaded, requested } => {
+                write!(
+                    f,
+                    "cannot load Dynarmic library from `{}`: already loaded from `{}`",
+                    requested.display(),
+                    loaded.display()
                 )
             }
             Self::InvalidLibraryPath { reason } => {
@@ -203,13 +218,23 @@ impl LoadedDynarmicImage {
     }
 }
 
+#[derive(Debug)]
+struct RegisteredImage {
+    image: LoadedDynarmicImage,
+    loaded_path: Option<PathBuf>,
+}
+
+fn normalize_library_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Instantiable registry enforcing at most one Dynarmic image variant per process.
 ///
-/// Reuses the registered image across sequential sessions when the same variant is requested,
-/// and fails closed with [`DynarmicLoadError::AnotherImageAlreadyLoaded`] on any mismatch.
+/// Reuses the registered image across sequential sessions when the same variant and normalized
+/// path are requested, and fails closed on any variant or path mismatch.
 #[derive(Debug)]
 pub struct ImageRegistry {
-    slot: Mutex<Option<LoadedDynarmicImage>>,
+    slot: Mutex<Option<RegisteredImage>>,
 }
 
 impl ImageRegistry {
@@ -228,17 +253,20 @@ impl ImageRegistry {
             .slot
             .lock()
             .map_err(|_| DynarmicLoadError::RegistryPoisoned)?;
-        Ok(guard.clone())
+        Ok(guard.as_ref().map(|entry| entry.image.clone()))
     }
 
     /// Loads and validates a shared library at `path` for `requested` under
-    /// `PolicyBoundary::Process`, reusing the already-loaded image if `requested` matches.
+    /// `PolicyBoundary::Process`, reusing the already-loaded image only if both `requested` and
+    /// the normalized `path` match (`[D7]`).
     pub fn load_from_path(
         &self,
         requested: DynarmicImageKind,
         path: &Path,
     ) -> Result<LoadedDynarmicImage, DynarmicLoadError> {
-        self.get_or_register_inner(requested, |_| {
+        validate_library_path(path)?;
+        let normalized = normalize_library_path(path);
+        self.get_or_register_inner(requested, Some(normalized), |_| {
             open_and_resolve(path).map(|(handle, vtable)| (Some(Arc::new(handle)), vtable))
         })
     }
@@ -254,12 +282,13 @@ impl ImageRegistry {
     where
         F: FnOnce(DynarmicImageKind) -> Result<ViberdenDynarmicVtable, DynarmicLoadError>,
     {
-        self.get_or_register_inner(requested, |kind| resolver(kind).map(|vt| (None, vt)))
+        self.get_or_register_inner(requested, None, |kind| resolver(kind).map(|vt| (None, vt)))
     }
 
     fn get_or_register_inner<F>(
         &self,
         requested: DynarmicImageKind,
+        requested_path: Option<PathBuf>,
         resolver: F,
     ) -> Result<LoadedDynarmicImage, DynarmicLoadError>
     where
@@ -275,13 +304,21 @@ impl ImageRegistry {
             .lock()
             .map_err(|_| DynarmicLoadError::RegistryPoisoned)?;
         if let Some(existing) = guard.as_ref() {
-            if existing.kind == requested {
-                return Ok(existing.clone());
+            if existing.image.kind != requested {
+                return Err(DynarmicLoadError::AnotherImageAlreadyLoaded {
+                    loaded: existing.image.kind,
+                    requested,
+                });
             }
-            return Err(DynarmicLoadError::AnotherImageAlreadyLoaded {
-                loaded: existing.kind,
-                requested,
-            });
+            if let Some(req_path) = requested_path
+                && existing.loaded_path.as_ref() != Some(&req_path)
+            {
+                return Err(DynarmicLoadError::ConflictingLibraryPath {
+                    loaded: existing.loaded_path.clone().unwrap_or_default(),
+                    requested: req_path,
+                });
+            }
+            return Ok(existing.image.clone());
         }
 
         let (backing, vtable) = resolver(requested)?;
@@ -302,7 +339,10 @@ impl ImageRegistry {
             vtable,
             backing,
         };
-        *guard = Some(entry.clone());
+        *guard = Some(RegisteredImage {
+            image: entry.clone(),
+            loaded_path: requested_path,
+        });
         Ok(entry)
     }
 }
@@ -801,6 +841,10 @@ mod tests {
                 loaded: DynarmicImageKind::Base,
                 requested: DynarmicImageKind::Fast,
             },
+            DynarmicLoadError::ConflictingLibraryPath {
+                loaded: PathBuf::from("/a/libbase.so"),
+                requested: PathBuf::from("/b/libbase.so"),
+            },
             DynarmicLoadError::InvalidLibraryPath {
                 reason: "library path is empty",
             },
@@ -837,11 +881,26 @@ mod tests {
         assert_eq!(img1.opt_bit_by_name(c"block_linking"), Some(1));
         assert_eq!(img1.opt_bit_by_name(c"does_not_exist"), None);
 
-        // Second call with same variant reuses the loaded image idempotently.
+        // Second call with same variant and equivalent normalized path reuses idempotently.
+        let equivalent_path = smoke_path
+            .parent()
+            .unwrap()
+            .join(".")
+            .join(smoke_path.file_name().unwrap());
         let img2 = registry
-            .load_from_path(DynarmicImageKind::Base, smoke_path)
+            .load_from_path(DynarmicImageKind::Base, &equivalent_path)
             .unwrap();
         assert_eq!(img1.image_id(), img2.image_id());
+
+        // Same variant with a different path fails closed with ConflictingLibraryPath ([D7]).
+        let other_path = crate::smoke_broken_library_path();
+        let conflict_err = registry
+            .load_from_path(DynarmicImageKind::Base, other_path)
+            .unwrap_err();
+        assert!(matches!(
+            conflict_err,
+            DynarmicLoadError::ConflictingLibraryPath { .. }
+        ));
 
         // Different variant fails closed with AnotherImageAlreadyLoaded.
         let err = registry

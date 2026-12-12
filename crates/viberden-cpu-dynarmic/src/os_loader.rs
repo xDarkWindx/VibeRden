@@ -5,6 +5,7 @@ use std::ffi::{CStr, c_void};
 use std::mem::{size_of, transmute_copy};
 use std::path::Path;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::abi::{
     AbiInfoFn, CoreClearCacheFn, CoreClearExclusiveStateFn, CoreClearHaltFn, CoreCreateFn,
@@ -22,6 +23,19 @@ mod platform;
 mod platform;
 
 pub(crate) use platform::OsLibraryHandle;
+
+static LIBRARY_CLOSE_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the total number of failed OS dynamic library unload calls (`FreeLibrary` / `dlclose`)
+/// observed in this process (`[D7]`).
+#[must_use]
+pub fn library_close_failures() -> u64 {
+    LIBRARY_CLOSE_FAILURES.load(Ordering::Relaxed)
+}
+
+pub(crate) fn record_library_close_failure() {
+    LIBRARY_CLOSE_FAILURES.fetch_add(1, Ordering::Relaxed);
+}
 
 const SYM_ABI_INFO: &CStr = c"viberden_dynarmic_abi_info";
 const SYM_OPT_BIT_BY_NAME: &CStr = c"viberden_dynarmic_opt_bit_by_name";
@@ -331,5 +345,12 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn library_close_failures_counter_increments_on_record() {
+        let before = library_close_failures();
+        record_library_close_failure();
+        assert_eq!(library_close_failures(), before.saturating_add(1));
     }
 }

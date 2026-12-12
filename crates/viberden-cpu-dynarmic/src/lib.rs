@@ -44,14 +44,19 @@ pub use convert::{
 pub use library::{
     DynarmicLoadError, ExclusiveMonitor, ImageRegistry, LoadedDynarmicImage, process_image_registry,
 };
+pub use os_loader::library_close_failures;
 pub use trampoline::build_callbacks;
 
 use abi::VIBERDEN_STATUS_OK;
 use library::ExclusiveMonitorInner;
 use wake::DynarmicWakeState;
 
-/// Returns the C++ compiler ID and version used to build the Dynarmic C ABI v1 bridge libraries
-/// (for inclusion in the fixed build/session log header).
+/// Returns the C++ compiler ID and version used to build the host/smoke C++20 bridge libraries
+/// for build-time diagnostics (`[D4]`).
+///
+/// Runtime session logs MUST report [`LoadedDynarmicImage::abi_info`]'s `build_id` field instead,
+/// because the dynamically loaded `dynarmic-base` / `dynarmic-fast` shared library may have been
+/// compiled separately from the host Rust binary.
 #[must_use]
 pub const fn bridge_cxx_compiler() -> &'static str {
     env!("VIBERDEN_DYNARMIC_CXX_COMPILER")

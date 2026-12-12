@@ -110,6 +110,8 @@ impl Drop for OsLibraryHandle {
     fn drop(&mut self) {
         // SAFETY: `self.handle` was returned by `dlopen` and is closed exactly once when the final
         // strong reference to `OsLibraryHandle` drops.
-        let _ = unsafe { dlclose(self.handle.as_ptr()) };
+        if unsafe { dlclose(self.handle.as_ptr()) } != 0 {
+            crate::os_loader::record_library_close_failure();
+        }
     }
 }

@@ -91,6 +91,8 @@ impl Drop for OsLibraryHandle {
     fn drop(&mut self) {
         // SAFETY: `self.handle` was returned by `LoadLibraryExW` and is released exactly once
         // when the final strong reference to `OsLibraryHandle` drops.
-        let _ = unsafe { FreeLibrary(self.handle.as_ptr()) };
+        if unsafe { FreeLibrary(self.handle.as_ptr()) } == 0 {
+            crate::os_loader::record_library_close_failure();
+        }
     }
 }

@@ -14,8 +14,8 @@ use crate::page_table::PageTableError;
 
 pub use npdm::{AciHeader, AcidHeader, AcidLayout, NpdmHeader, NpdmMetadata, SacEntry};
 pub use nro::{
-    MOD0_HEADER_SIZE, Mod0Header, NRO_HEADER_SIZE, NroHeader, NroImage, NroLoadPlan, NroLoadResult,
-    NroLoadSegment, NroSegment, load_nro_into_page_table, plan_nro_load,
+    MOD0_HEADER_SIZE, Mod0Header, NRO_HEADER_SIZE, NroHeader, NroImage, NroLoadError, NroLoadPlan,
+    NroLoadResult, NroLoadSegment, NroSegment, load_nro_into_page_table, plan_nro_load,
 };
 pub use nso::{
     NSO_HEADER_SIZE, NsoExtent, NsoHeader, NsoImage, NsoSegmentHeader, NsoSegmentKind,

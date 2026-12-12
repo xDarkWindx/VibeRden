@@ -2,12 +2,15 @@
 //!
 //! Binary layout verified against `Vibeden/src/core/loader/nro.cpp` and Horizon NRO0/MOD0 ABI.
 
+use std::error::Error;
+use std::fmt;
+
 use viberden_memory_model::KernelZeroKind;
 use viberden_types::{ByteLen, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GuestPAddr, GuestVAddr};
 
 use crate::loader::{LoaderError, check_bounds, read_array, read_u32_le, slice_at};
 use crate::memory_types::{MemoryPermission, MemoryState};
-use crate::page_table::{FreshMapReservation, KPageTable, ZeroedPhysicalReceipt};
+use crate::page_table::{FreshMapReservation, KPageTable, PageTableError, ZeroedPhysicalReceipt};
 use crate::published_table::{MappingChangeBatch, PublishedPageTable};
 
 /// Size of the `NRO0` binary header in bytes (`0x80`).
@@ -109,6 +112,36 @@ pub struct NroLoadResult {
     pub plan: NroLoadPlan,
     /// Ordered [`MappingChangeBatch`]es committed to `KPageTable` and applied to `PublishedPageTable`.
     pub batches: Vec<MappingChangeBatch>,
+}
+
+/// Structured error returned by [`load_nro_into_page_table`], returning every uncommitted physical
+/// allocation so callers never leak physical frames and surfacing any rollback [`PageTableError`]s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NroLoadError {
+    /// Primary failure that aborted the NRO load.
+    pub cause: LoaderError,
+    /// Every `(paddr, len)` allocated by `alloc_paddr` that was not committed to `KPageTable`.
+    pub unmapped_paddrs: Vec<(GuestPAddr, ByteLen)>,
+    /// Any [`PageTableError`] returned while aborting pending `PendingZero` reservations.
+    pub abort_errors: Vec<PageTableError>,
+}
+
+impl fmt::Display for NroLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "NRO load failed: {} (unmapped_paddrs={}, abort_errors={})",
+            self.cause,
+            self.unmapped_paddrs.len(),
+            self.abort_errors.len()
+        )
+    }
+}
+
+impl Error for NroLoadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.cause)
+    }
 }
 
 impl NroImage {
@@ -296,8 +329,10 @@ pub fn plan_nro_load(image: &NroImage, base_va: GuestVAddr) -> Result<NroLoadPla
 /// Loads a validated [`NroImage`] into `page_table` and `published` using the 3-step `PendingZero`
 /// protocol (`.bss` and physical pages zeroed via `populate_physical` outside the kernel lock).
 ///
-/// If any reservation, physical zero/copy, or commit fails, all remaining `PendingZero`
-/// reservations are aborted so `page_table` never leaks pending entries.
+/// If any reservation, physical zero/copy, pre-validation, or commit fails, all remaining
+/// `PendingZero` reservations are aborted, any rollback errors are collected in
+/// [`NroLoadError::abort_errors`], and every uncommitted `(GuestPAddr, ByteLen)` allocated by
+/// `alloc_paddr` is returned in [`NroLoadError::unmapped_paddrs`] for caller reclamation.
 pub fn load_nro_into_page_table<A, P>(
     page_table: &mut KPageTable,
     published: &mut PublishedPageTable,
@@ -306,7 +341,7 @@ pub fn load_nro_into_page_table<A, P>(
     base_va: GuestVAddr,
     mut alloc_paddr: A,
     mut populate_physical: P,
-) -> Result<NroLoadResult, LoaderError>
+) -> Result<NroLoadResult, NroLoadError>
 where
     A: FnMut(ByteLen) -> Option<GuestPAddr>,
     P: FnMut(
@@ -317,14 +352,21 @@ where
         ByteLen,
     ) -> Result<ZeroedPhysicalReceipt, LoaderError>,
 {
-    let plan = plan_nro_load(image, base_va)?;
+    let plan = plan_nro_load(image, base_va).map_err(|cause| NroLoadError {
+        cause,
+        unmapped_paddrs: Vec::new(),
+        abort_errors: Vec::new(),
+    })?;
 
     // Step 1: reserve all segments as PendingZero inside KPageTable.
     let mut reservations: Vec<FreshMapReservation> = Vec::with_capacity(plan.segments.len());
     for seg in &plan.segments {
         let Some(paddr) = alloc_paddr(seg.mem_size) else {
-            abort_all(page_table, reservations);
-            return Err(LoaderError::AllocationFailed);
+            return Err(abort_with_error(
+                page_table,
+                reservations,
+                LoaderError::AllocationFailed,
+            ));
         };
         match page_table.reserve_fresh_pages(
             seg.va,
@@ -336,8 +378,10 @@ where
         ) {
             Ok(res) => reservations.push(res),
             Err(err) => {
-                abort_all(page_table, reservations);
-                return Err(LoaderError::PageTable(err));
+                let mut load_err =
+                    abort_with_error(page_table, reservations, LoaderError::PageTable(err));
+                load_err.unmapped_paddrs.push((paddr, seg.mem_size));
+                return Err(load_err);
             }
         }
     }
@@ -345,21 +389,23 @@ where
     // Step 2: zero physical pages (including .bss) and copy segment bytes outside KernelLock.
     let mut receipts: Vec<ZeroedPhysicalReceipt> = Vec::with_capacity(reservations.len());
     for (res, seg) in reservations.iter().zip(plan.segments.iter()) {
-        let file_off = usize::try_from(seg.file_offset).map_err(|_| LoaderError::Overflow)?;
-        let file_len = usize::try_from(seg.file_size).map_err(|_| LoaderError::Overflow)?;
+        let (Ok(file_off), Ok(file_len)) = (
+            usize::try_from(seg.file_offset),
+            usize::try_from(seg.file_size),
+        ) else {
+            return Err(abort_with_error(
+                page_table,
+                reservations,
+                LoaderError::Overflow,
+            ));
+        };
         let file_slice = match slice_at(raw_bytes, file_off, file_len) {
             Ok(s) => s,
-            Err(err) => {
-                abort_all(page_table, reservations);
-                return Err(err);
-            }
+            Err(cause) => return Err(abort_with_error(page_table, reservations, cause)),
         };
         match populate_physical(res.paddr, res.len, res.zero_kind, file_slice, seg.bss_size) {
             Ok(receipt) => receipts.push(receipt),
-            Err(err) => {
-                abort_all(page_table, reservations);
-                return Err(err);
-            }
+            Err(cause) => return Err(abort_with_error(page_table, reservations, cause)),
         }
     }
 
@@ -368,16 +414,18 @@ where
     if published.current_epoch() > page_table.epoch() {
         let current = published.current_epoch();
         let proposed = page_table.epoch();
-        abort_all(page_table, reservations);
-        return Err(LoaderError::PageTable(
-            crate::page_table::PageTableError::NonMonotonicEpoch { current, proposed },
+        return Err(abort_with_error(
+            page_table,
+            reservations,
+            LoaderError::PageTable(PageTableError::NonMonotonicEpoch { current, proposed }),
         ));
     }
     for (res, receipt) in reservations.iter().zip(receipts.iter()) {
         if receipt.paddr != res.paddr || receipt.len != res.len || receipt.kind != res.zero_kind {
-            abort_all(page_table, reservations);
-            return Err(LoaderError::PageTable(
-                crate::page_table::PageTableError::PendingZeroMismatch,
+            return Err(abort_with_error(
+                page_table,
+                reservations,
+                LoaderError::PageTable(PageTableError::PendingZeroMismatch),
             ));
         }
     }
@@ -390,8 +438,11 @@ where
         match page_table.commit_fresh_pages(res, receipt) {
             Ok(batch) => {
                 if let Err(err) = published.apply_batch(&batch) {
-                    abort_all(page_table, res_iter.collect());
-                    return Err(LoaderError::PageTable(err));
+                    return Err(abort_with_error(
+                        page_table,
+                        res_iter.collect(),
+                        LoaderError::PageTable(err),
+                    ));
                 }
                 batches.push(batch);
             }
@@ -399,8 +450,11 @@ where
                 let mut remaining = Vec::new();
                 remaining.push(returned_res);
                 remaining.extend(res_iter);
-                abort_all(page_table, remaining);
-                return Err(LoaderError::PageTable(err));
+                return Err(abort_with_error(
+                    page_table,
+                    remaining,
+                    LoaderError::PageTable(err),
+                ));
             }
         }
     }
@@ -453,10 +507,32 @@ fn parse_mod0(data: &[u8], mod_offset: u32, image_size: u64) -> Result<Mod0Heade
     })
 }
 
-fn abort_all(page_table: &mut KPageTable, reservations: Vec<FreshMapReservation>) {
-    for res in reservations {
-        let _ = page_table.abort_fresh_pages(res);
+fn abort_with_error(
+    page_table: &mut KPageTable,
+    reservations: Vec<FreshMapReservation>,
+    cause: LoaderError,
+) -> NroLoadError {
+    let (unmapped_paddrs, abort_errors) = abort_all(page_table, reservations);
+    NroLoadError {
+        cause,
+        unmapped_paddrs,
+        abort_errors,
     }
+}
+
+fn abort_all(
+    page_table: &mut KPageTable,
+    reservations: Vec<FreshMapReservation>,
+) -> (Vec<(GuestPAddr, ByteLen)>, Vec<PageTableError>) {
+    let mut unmapped_paddrs = Vec::with_capacity(reservations.len());
+    let mut abort_errors = Vec::new();
+    for res in reservations {
+        unmapped_paddrs.push((res.paddr, res.len));
+        if let Err(err) = page_table.abort_fresh_pages(res) {
+            abort_errors.push(err);
+        }
+    }
+    (unmapped_paddrs, abort_errors)
 }
 
 fn require_page_aligned(value: u64) -> Result<(), LoaderError> {
@@ -920,7 +996,12 @@ mod tests {
             |paddr, len, kind, _, _| Ok(ZeroedPhysicalReceipt { paddr, len, kind }),
         )
         .unwrap_err();
-        assert_eq!(alloc_err, LoaderError::AllocationFailed);
+        assert_eq!(alloc_err.cause, LoaderError::AllocationFailed);
+        assert_eq!(
+            alloc_err.unmapped_paddrs,
+            vec![(GuestPAddr::new(0x1000), ByteLen::new(0x1000))]
+        );
+        assert_eq!(alloc_err.abort_errors, Vec::new());
         assert_eq!(pt.stats().pending_zero_count, 0);
         assert!(published.is_empty());
 
@@ -939,7 +1020,14 @@ mod tests {
             |_, _, _, _, _| Err(LoaderError::AllocationFailed),
         )
         .unwrap_err();
-        assert_eq!(pop_err, LoaderError::AllocationFailed);
+        let expected_all = vec![
+            (GuestPAddr::new(0x1000), ByteLen::new(0x1000)),
+            (GuestPAddr::new(0x2000), ByteLen::new(0x1000)),
+            (GuestPAddr::new(0x3000), ByteLen::new(0x2000)),
+        ];
+        assert_eq!(pop_err.cause, LoaderError::AllocationFailed);
+        assert_eq!(pop_err.unmapped_paddrs, expected_all);
+        assert_eq!(pop_err.abort_errors, Vec::new());
         assert_eq!(pt.stats().pending_zero_count, 0);
 
         let mut pa2 = 0x1000u64;
@@ -964,9 +1052,11 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(
-            rec_err,
+            rec_err.cause,
             LoaderError::PageTable(PageTableError::PendingZeroMismatch)
         );
+        assert_eq!(rec_err.unmapped_paddrs, expected_all);
+        assert_eq!(rec_err.abort_errors, Vec::new());
         assert_eq!(pt.stats().pending_zero_count, 0);
     }
 
@@ -1036,9 +1126,11 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(
-                err,
+                err.cause,
                 LoaderError::PageTable(PageTableError::PendingZeroMismatch)
             );
+            assert_eq!(err.unmapped_paddrs.len(), 3);
+            assert_eq!(err.abort_errors, Vec::new());
             assert_eq!(pt.stats().pending_zero_count, 0);
             assert_eq!(pt.query_memory(base_va).0.state(), Some(MemoryState::Free));
             assert!(published.is_empty());
@@ -1071,15 +1163,134 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(
-            err,
+            err.cause,
             LoaderError::PageTable(PageTableError::NonMonotonicEpoch {
                 current: ahead_epoch,
                 proposed: viberden_types::MappingEpoch::ZERO,
             })
         );
+        assert_eq!(err.unmapped_paddrs.len(), 3);
+        assert_eq!(err.abort_errors, Vec::new());
         assert_eq!(pt.stats().pending_zero_count, 0);
         assert_eq!(pt.query_memory(base_va).0.state(), Some(MemoryState::Free));
         assert!(published.is_empty());
         assert_eq!(published.current_epoch(), ahead_epoch);
+    }
+
+    #[test]
+    fn nro_loader_reclaims_all_paddrs_on_second_segment_reserve_failure_and_surfaces_abort_errors()
+    {
+        use std::error::Error as _;
+
+        let raw = build_synthetic_nro(false, true, 0x1000, 0x1000);
+        let img = NroImage::parse(&raw).unwrap();
+        let base_va = GuestVAddr::new(HOS_ASLR_START_39);
+
+        // Pre-occupy the 2nd segment VA so segment 0 reserves cleanly while segment 1's
+        // reserve_fresh_pages fails AFTER alloc_paddr has already allocated physical memory.
+        let (mut pt, mut published) = make_page_table(base_va.get(), 0x10_0000);
+        let blocker_va = GuestVAddr::new(base_va.get().saturating_add(0x1000));
+        let blocker_res = pt
+            .reserve_fresh_pages(
+                blocker_va,
+                GuestPAddr::new(0x1000),
+                ByteLen::new(0x1000),
+                MemoryState::Code,
+                MemoryPermission::READ,
+                KernelZeroKind::ProcessImageBssZero,
+            )
+            .unwrap();
+        let blocker_batch = pt
+            .commit_fresh_pages(
+                blocker_res,
+                ZeroedPhysicalReceipt {
+                    paddr: blocker_res.paddr,
+                    len: blocker_res.len,
+                    kind: blocker_res.zero_kind,
+                },
+            )
+            .unwrap();
+        published.apply_batch(&blocker_batch).unwrap();
+
+        let mut allocated = Vec::new();
+        let mut next_pa = 0x5000u64;
+        let err = load_nro_into_page_table(
+            &mut pt,
+            &mut published,
+            &img,
+            &raw,
+            base_va,
+            |len| {
+                let pa = GuestPAddr::new(next_pa);
+                next_pa = next_pa.saturating_add(len.get());
+                allocated.push((pa, len));
+                Some(pa)
+            },
+            |paddr, len, kind, _, _| Ok(ZeroedPhysicalReceipt { paddr, len, kind }),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            err.cause,
+            LoaderError::PageTable(PageTableError::InvalidCurrentMemory { .. })
+        ));
+        assert_eq!(allocated.len(), 2);
+        // Zero paddr leaks: both segment 0 (reserved & aborted) and segment 1 (allocated & failed
+        // reserve) are returned in unmapped_paddrs.
+        assert_eq!(err.unmapped_paddrs, allocated);
+        assert_eq!(err.abort_errors, Vec::new());
+        assert_eq!(pt.stats().pending_zero_count, 0);
+        assert!(err.source().is_some());
+        assert!(err.to_string().contains("unmapped_paddrs=2"));
+
+        // Truncated raw_bytes during Step 2 also reclaims every reserved paddr.
+        let (mut pt2, mut pub2) = make_page_table(base_va.get(), 0x10_0000);
+        let mut next_pa2 = 0x1000u64;
+        let mut allocated2 = Vec::new();
+        let trunc_err = load_nro_into_page_table(
+            &mut pt2,
+            &mut pub2,
+            &img,
+            &raw[..0x1000],
+            base_va,
+            |len| {
+                let pa = GuestPAddr::new(next_pa2);
+                next_pa2 = next_pa2.saturating_add(len.get());
+                allocated2.push((pa, len));
+                Some(pa)
+            },
+            |paddr, len, kind, _, _| Ok(ZeroedPhysicalReceipt { paddr, len, kind }),
+        )
+        .unwrap_err();
+        assert!(matches!(trunc_err.cause, LoaderError::Truncated { .. }));
+        assert_eq!(trunc_err.unmapped_paddrs, allocated2);
+        assert_eq!(pt2.stats().pending_zero_count, 0);
+
+        // Direct test of abort_all: a stale reservation surfaces PageTableError in abort_errors
+        // instead of discarding it with `let _ =`.
+        let (mut pt3, _) = make_page_table(base_va.get(), 0x10_0000);
+        let res = pt3
+            .reserve_fresh_pages(
+                base_va,
+                GuestPAddr::new(0x9000),
+                ByteLen::new(0x1000),
+                MemoryState::Code,
+                MemoryPermission::READ_EXECUTE,
+                KernelZeroKind::ProcessImageBssZero,
+            )
+            .unwrap();
+        // Commit it first so abort_all observes a stale/mismatched reservation.
+        let receipt = ZeroedPhysicalReceipt {
+            paddr: res.paddr,
+            len: res.len,
+            kind: res.zero_kind,
+        };
+        let _ = pt3.commit_fresh_pages(res, receipt).unwrap();
+        let (unmapped, abort_errors) = super::abort_all(&mut pt3, vec![res]);
+        assert_eq!(
+            unmapped,
+            vec![(GuestPAddr::new(0x9000), ByteLen::new(0x1000))]
+        );
+        assert_eq!(abort_errors, vec![PageTableError::PendingZeroMismatch]);
     }
 }

@@ -1780,7 +1780,7 @@ mod tests {
             kind: res.zero_kind,
         };
         let batch = pt.commit_fresh_pages(res, receipt).unwrap();
-        published.apply_batch(&batch);
+        assert_eq!(published.apply_batch(&batch), Ok(()));
     }
 
     #[test]
@@ -1945,7 +1945,7 @@ mod tests {
                 MemoryPermission::READ,
             )
             .unwrap();
-        published.apply_batch(&perm_batch);
+        assert_eq!(published.apply_batch(&perm_batch), Ok(()));
 
         let (left_info, _) = pt.query_memory(GuestVAddr::new(a_start));
         assert_eq!(left_info.size, ByteLen::new(0x2_0000));
@@ -2036,7 +2036,7 @@ mod tests {
         // Step 3: commit under KernelLock and publish batch.
         let batch = pt.commit_fresh_pages(res, receipt).unwrap();
         assert_eq!(pt.stats().pending_zero_count, 0);
-        published.apply_batch(&batch);
+        assert_eq!(published.apply_batch(&batch), Ok(()));
         assert_eq!(published.current_epoch(), batch.new_epoch);
 
         let ep = published.translate_range(va, len, &mut out).unwrap();
@@ -2102,7 +2102,7 @@ mod tests {
             kind: returned_res.inner.zero_kind,
         };
         let (out1, batch1) = pt.commit_heap_growth(returned_res, good_receipt).unwrap();
-        published.apply_batch(&batch1);
+        assert_eq!(published.apply_batch(&batch1), Ok(()));
         assert_eq!(out1.old_size, ByteLen::ZERO);
         assert_eq!(out1.new_size, step);
         assert_eq!(pt.current_heap_size(), step);
@@ -2135,7 +2135,7 @@ mod tests {
             kind: res3.inner.zero_kind,
         };
         let (_, batch3) = pt.commit_heap_growth(res3, receipt3).unwrap();
-        published.apply_batch(&batch3);
+        assert_eq!(published.apply_batch(&batch3), Ok(()));
 
         let (noop_out, noop_batch) = pt
             .shrink_heap(ByteLen::new(HOS_REGION_ALIGNMENT * 2))
@@ -2145,7 +2145,7 @@ mod tests {
 
         let (shrink_out, shrink_batch) = pt.shrink_heap(step).unwrap();
         let shrink_batch = shrink_batch.unwrap();
-        published.apply_batch(&shrink_batch);
+        assert_eq!(published.apply_batch(&shrink_batch), Ok(()));
         assert_eq!(shrink_out.new_size, step);
         assert_eq!(pt.current_heap_size(), step);
 
@@ -2225,7 +2225,7 @@ mod tests {
         let (map_out, map_batch) = pt.map_memory_alias(dst, src, len).unwrap();
         assert_eq!(map_out.zeroed_bytes, ByteLen::ZERO);
         assert!(map_out.epoch > ep_before);
-        published.apply_batch(&map_batch);
+        assert_eq!(published.apply_batch(&map_batch), Ok(()));
 
         let (dst_info, _) = pt.query_memory(dst);
         assert_eq!(dst_info.state(), Some(MemoryState::Stack));
@@ -2254,7 +2254,7 @@ mod tests {
         // Map second alias to test mismatched physical backing against a locked src.
         let dst2 = GuestVAddr::new(dst.get() + 0x1_0000);
         let (_, map_batch2) = pt.map_memory_alias(dst2, other_src, len).unwrap();
-        published.apply_batch(&map_batch2);
+        assert_eq!(published.apply_batch(&map_batch2), Ok(()));
         let mismatch_err = pt.unmap_memory_alias(dst, other_src, len).unwrap_err();
         assert_eq!(
             mismatch_err.to_result_code(),
@@ -2264,7 +2264,7 @@ mod tests {
         // Valid unmap_memory_alias restores src and removes dst with 0 zeroed bytes.
         let (unmap_out, unmap_batch) = pt.unmap_memory_alias(dst, src, len).unwrap();
         assert_eq!(unmap_out.zeroed_bytes, ByteLen::ZERO);
-        published.apply_batch(&unmap_batch);
+        assert_eq!(published.apply_batch(&unmap_batch), Ok(()));
 
         assert_eq!(pt.query_memory(dst).0.state(), Some(MemoryState::Free));
         let (restored, _) = pt.query_memory(src);
@@ -2348,7 +2348,7 @@ mod tests {
                 MemoryAttribute::UNCACHED.with(MemoryAttribute::PERMISSION_LOCKED),
             )
             .unwrap();
-        published.apply_batch(&attr_batch);
+        assert_eq!(published.apply_batch(&attr_batch), Ok(()));
         assert_eq!(
             pt.query_memory(base).0.attribute,
             MemoryAttribute::UNCACHED.with(MemoryAttribute::PERMISSION_LOCKED)
@@ -2362,7 +2362,7 @@ mod tests {
                 MemoryAttribute::NONE,
             )
             .unwrap();
-        published.apply_batch(&clear_uncached);
+        assert_eq!(published.apply_batch(&clear_uncached), Ok(()));
         assert_eq!(
             pt.query_memory(base).0.attribute,
             MemoryAttribute::PERMISSION_LOCKED
@@ -2426,7 +2426,7 @@ mod tests {
         let batch = pt
             .set_memory_permission(base, ByteLen::new(0x1000), MemoryPermission::READ)
             .unwrap();
-        published.apply_batch(&batch);
+        assert_eq!(published.apply_batch(&batch), Ok(()));
 
         let cap_err = pt
             .reserve_fresh_pages(
@@ -2614,7 +2614,7 @@ mod tests {
                 },
             )
             .unwrap();
-        published.apply_batch(&batch);
+        assert_eq!(published.apply_batch(&batch), Ok(()));
 
         // Source with READ (not RW) rejected; source with UNCACHED (not NONE) rejected.
         let _ = pt
@@ -3042,11 +3042,11 @@ mod tests {
         let (_, map_b) = pt
             .map_memory_alias(dst, GuestVAddr::new(base), ByteLen::new(0x2000))
             .unwrap();
-        published.apply_batch(&map_b);
+        assert_eq!(published.apply_batch(&map_b), Ok(()));
         let (_, unmap_b) = pt
             .unmap_memory_alias(dst, GuestVAddr::new(base), ByteLen::new(0x2000))
             .unwrap();
-        published.apply_batch(&unmap_b);
+        assert_eq!(published.apply_batch(&unmap_b), Ok(()));
         assert_eq!(
             pt.query_memory(GuestVAddr::new(base)).0.permission,
             MemoryPermission::READ_WRITE
@@ -3105,7 +3105,7 @@ mod tests {
         // Lock `src` via map_memory_alias, then verify set_memory_attribute fails for both
         // UNCACHED and PERMISSION_LOCKED without mutating state or epoch.
         let (_, map_batch) = pt.map_memory_alias(dst, src, len).unwrap();
-        published.apply_batch(&map_batch);
+        assert_eq!(published.apply_batch(&map_batch), Ok(()));
         let ep_locked = pt.epoch();
 
         for attr in [
@@ -3123,7 +3123,7 @@ mod tests {
 
         // Subsequent unmap_memory_alias succeeds cleanly.
         let (_, unmap_batch) = pt.unmap_memory_alias(dst, src, len).unwrap();
-        published.apply_batch(&unmap_batch);
+        assert_eq!(published.apply_batch(&unmap_batch), Ok(()));
         assert_eq!(
             pt.query_memory(src).0.permission,
             MemoryPermission::READ_WRITE

@@ -41,7 +41,8 @@ bool TranslatorVisitor::CAS(Imm<2> sz, bool L, Reg Rs, bool o0, Reg Rn, Reg Rt) 
     ir.SetCheckBit(ir.IsZero(status));
     ir.SetTerm(IR::Term::CheckBit{
         IR::Term::LinkBlock{ir.current_location->AdvancePC(4)},
-        IR::Term::LinkBlock{*ir.current_location}});
+        IR::Term::LinkBlock{*ir.current_location},
+        /*is_lse_retry=*/true});
     return false;
 }
 
@@ -109,7 +110,8 @@ static bool AtomicRegisterOperationImpl(TranslatorVisitor& v, size_t bits, bool 
     v.ir.SetCheckBit(v.ir.IsZero(status));
     v.ir.SetTerm(IR::Term::CheckBit{
         IR::Term::LinkBlock{v.ir.current_location->AdvancePC(4)},
-        IR::Term::LinkBlock{*v.ir.current_location}});
+        IR::Term::LinkBlock{*v.ir.current_location},
+        /*is_lse_retry=*/true});
     return false;
 }
 

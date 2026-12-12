@@ -772,9 +772,10 @@ bool EmitTerminalImpl(A64EmitX64& e, IR::Term::CheckBit terminal, IR::LocationDe
     e.code.jz(fail);
     e.EmitLeafTerminal(terminal.then_, initial_location, is_single_step);
     e.code.L(fail);
-    // Distinguish internal LSE CAS/LDADD retry (CheckBit{AdvancePC(4), current_location}) from
-    // architectural self-branch `B .` under Step(): retry in-place while no non-Step halt is armed (`[D7]`).
-    if (is_single_step && e.current_block_entrypoint != nullptr) {
+    // Distinguish internal LSE CAS/LDADD retry (`terminal.is_lse_retry`) from architectural
+    // conditional self-branches (`CBNZ`/`TBZ` to `.`) under Step(): retry in-place while no
+    // non-Step halt is armed (`[D7]` / `[B1]`).
+    if (is_single_step && terminal.is_lse_retry && e.current_block_entrypoint != nullptr) {
         const auto* then_link = std::get_if<IR::Term::LinkBlock>(&terminal.then_);
         const auto* else_link = std::get_if<IR::Term::LinkBlock>(&terminal.else_);
         const u64 initial_pc = A64::LocationDescriptor{initial_location}.PC();
@@ -792,6 +793,9 @@ bool EmitTerminalImpl(A64EmitX64& e, IR::Term::CheckBit terminal, IR::LocationDe
             e.code.L(abort_retry);
             e.code.mov(rax, initial_pc);
             e.code.mov(qword[e.code.ABI_JIT_PTR + offsetof(A64JitState, pc)], rax);
+            e.code.lock();
+            e.code.and_(dword[e.code.ABI_JIT_PTR + offsetof(A64JitState, halt_reason)],
+                        ~static_cast<u32>(HaltReason::Step));
             e.code.ForceReturnFromRunCode();
             return true;
         }

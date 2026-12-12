@@ -7,8 +7,9 @@ use std::collections::BTreeMap;
 
 use viberden_types::addr::{ByteLen, GuestVAddr};
 use viberden_types::cpu::{
-    CpuContext, CpuCore, CpuEnv, CpuMemoryFault, DataCacheOp, Fpcr, Fpsr, HaltReason,
-    InstructionCacheOp, InternalFaultKind, MemoryAccessKind, MemoryFaultKind,
+    ActiveInterrupts, CpuContext, CpuCore, CpuEnv, CpuInterruptHandle, CpuMemoryFault, DataCacheOp,
+    Fpcr, Fpsr, HaltReason, InstructionCacheOp, InternalFaultKind, InterruptMask, MemoryAccessKind,
+    MemoryFaultKind,
 };
 
 use crate::abi::{
@@ -101,6 +102,7 @@ struct TestJitEnv {
     exclusive_reservation: Option<(u64, u64)>,
     fail_next_write_exclusives: u32,
     write_exclusive_attempts: u32,
+    interrupt_after_write_exclusive_attempts: Option<(u32, CpuInterruptHandle, InterruptMask)>,
     clear_exclusive_calls: u32,
 }
 
@@ -115,6 +117,7 @@ impl TestJitEnv {
             exclusive_reservation: None,
             fail_next_write_exclusives: 0,
             write_exclusive_attempts: 0,
+            interrupt_after_write_exclusive_attempts: None,
             clear_exclusive_calls: 0,
         }
     }
@@ -391,6 +394,11 @@ impl CpuEnv for TestJitEnv {
         expected: u64,
     ) -> Result<bool, CpuMemoryFault> {
         self.write_exclusive_attempts = self.write_exclusive_attempts.saturating_add(1);
+        if let Some((threshold, ref handle, mask)) = self.interrupt_after_write_exclusive_attempts
+            && self.write_exclusive_attempts >= threshold
+        {
+            handle.request(mask);
+        }
         let res = self.exclusive_reservation.take();
         if self.fail_next_write_exclusives > 0 {
             self.fail_next_write_exclusives = self.fail_next_write_exclusives.saturating_sub(1);
@@ -888,13 +896,126 @@ fn real_jit_d7_lse_retry_vs_self_branch_under_step() {
         "must have retried once after transient contention"
     );
 
-    // 2. Architectural self-branch `B .` at 0x1010 under Step():
+    // 2. LSE CAS X0, X2, [X1] with 1 transient write_exclusive contention failure:
+    //    under Step(), retries internally and completes atomically with PC = 0x1008!
+    env.write_insns(0x1004, &[0xC8A0_7C22]); // CAS X0, X2, [X1]
+    env.write_exclusive_attempts = 0;
+    env.fail_next_write_exclusives = 1;
+    ctx.pc = GuestVAddr::new(0x1004);
+    ctx.x[0] = 42; // expected
+    ctx.x[1] = 0x4000;
+    ctx.x[2] = 99; // desired
+    core.set_context(&ctx).unwrap();
+
+    assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+    let after_cas = core.context().unwrap();
+    assert_eq!(
+        after_cas.pc,
+        GuestVAddr::new(0x1008),
+        "CAS must complete and advance PC"
+    );
+    assert_eq!(after_cas.x[0], 42, "CAS must return observed memory value");
+    assert_eq!(env.read_raw_u64(0x4000), 99, "CAS must store desired value");
+    assert_eq!(
+        env.write_exclusive_attempts, 2,
+        "CAS must have retried once after transient contention"
+    );
+
+    // 3. Architectural self-branch `B .` at 0x1010 under Step():
     //    executes once and returns StepComplete with PC == 0x1010!
     env.write_insns(0x1010, &[0x1400_0000]); // B .
     ctx.pc = GuestVAddr::new(0x1010);
     core.set_context(&ctx).unwrap();
     assert_eq!(core.step(&mut env), HaltReason::StepComplete);
     assert_eq!(core.context().unwrap().pc, GuestVAddr::new(0x1010));
+}
+
+#[test]
+fn real_jit_b1_conditional_self_branch_and_interrupted_lse_retry_under_step() {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, 0);
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+
+    let mut env = TestJitEnv::new(100);
+    env.map_page(0x1000, PagePerms::RWX);
+    env.map_page(0x4000, PagePerms::RW);
+
+    // 1. [B1] Conditional self-branch `CBNZ X0, .` (`0xB500_0000`) at 0x1000 under Step():
+    //    must NOT be misclassified as an LSE retry.
+    env.write_insns(0x1000, &[0xB500_0000]); // CBNZ X0, .
+    let mut ctx = CpuContext {
+        pc: GuestVAddr::new(0x1000),
+        ..CpuContext::default()
+    };
+    ctx.x[0] = 1; // taken -> PC stays 0x1000 with StepComplete (no watchdog/interrupt needed)
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+    assert_eq!(core.context().unwrap().pc, GuestVAddr::new(0x1000));
+
+    ctx.pc = GuestVAddr::new(0x1000);
+    ctx.x[0] = 0; // not taken -> PC advances to 0x1004 with StepComplete
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+    assert_eq!(core.context().unwrap().pc, GuestVAddr::new(0x1004));
+
+    // 2. [B1] Conditional self-branch `TBZ X0, #0, .` (`0x3600_0000`) at 0x1000 under Step():
+    //    must NOT be misclassified as an LSE retry.
+    env.write_insns(0x1000, &[0x3600_0000]); // TBZ X0, #0, .
+    core.invalidate_cache_range(GuestVAddr::new(0x1000), ByteLen::new(4))
+        .unwrap();
+    ctx.pc = GuestVAddr::new(0x1000);
+    ctx.x[0] = 0; // taken -> PC stays 0x1000 with StepComplete
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+    assert_eq!(core.context().unwrap().pc, GuestVAddr::new(0x1000));
+
+    ctx.pc = GuestVAddr::new(0x1000);
+    ctx.x[0] = 1; // not taken -> PC advances to 0x1004 with StepComplete
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+    assert_eq!(core.context().unwrap().pc, GuestVAddr::new(0x1004));
+
+    // 3. [B1] LSE LDADD under perpetual contention interrupted during Step():
+    //    abort_retry atomically clears HaltReason::Step so step() returns Interrupt (NOT StepComplete),
+    //    with PC == initial_pc and RAM/destination register untouched.
+    env.write_raw_bytes(0x4000, &99_u64.to_le_bytes());
+    env.write_insns(0x1010, &[0xF820_0022]); // LDADD X0, X2, [X1]
+    let irq_handle = core.interrupt_handle();
+    env.write_exclusive_attempts = 0;
+    env.fail_next_write_exclusives = u32::MAX;
+    env.interrupt_after_write_exclusive_attempts = Some((3, irq_handle, InterruptMask::IRQ));
+    ctx.pc = GuestVAddr::new(0x1010);
+    ctx.x[0] = 5;
+    ctx.x[1] = 0x4000;
+    ctx.x[2] = 0xDEAD_BEEF;
+    core.set_context(&ctx).unwrap();
+
+    assert_eq!(
+        core.step(&mut env),
+        HaltReason::Interrupt(ActiveInterrupts::new(InterruptMask::IRQ).unwrap()),
+        "interrupted LSE retry before retirement must report ExternalInterrupt, not StepComplete"
+    );
+    let after_abort = core.context().unwrap();
+    assert_eq!(
+        after_abort.pc,
+        GuestVAddr::new(0x1010),
+        "interrupted LSE retry must preserve initial PC"
+    );
+    assert_eq!(
+        after_abort.x[2], 0xDEAD_BEEF,
+        "interrupted LSE retry must not clobber destination register"
+    );
+    assert_eq!(
+        env.read_raw_u64(0x4000),
+        99,
+        "interrupted LSE retry must leave RAM untouched"
+    );
+    assert!(
+        env.write_exclusive_attempts >= 3,
+        "must have retried before external interrupt aborted the loop"
+    );
 }
 
 #[test]

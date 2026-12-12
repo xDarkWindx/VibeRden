@@ -88,9 +88,11 @@ struct If {
 /// on the run-time state of the check bit.
 /// then_ is executed if the check bit is non-zero, otherwise else_ is executed.
 struct CheckBit {
-    explicit CheckBit(LeafTerminal then_, LeafTerminal else_) : then_(std::move(then_)), else_(std::move(else_)) {}
+    explicit CheckBit(LeafTerminal then_, LeafTerminal else_, bool is_lse_retry_ = false)
+        : then_(std::move(then_)), else_(std::move(else_)), is_lse_retry(is_lse_retry_) {}
     LeafTerminal then_;
     LeafTerminal else_;
+    bool is_lse_retry = false;
 };
 
 /// This terminal instruction checks if a halt was requested. If it wasn't, else_ is

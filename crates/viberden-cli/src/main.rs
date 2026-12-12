@@ -3,6 +3,7 @@
 //! Command-line frontend (`viberden-cli`, Layer 3) for deterministic headless `.vrtrace` replay.
 
 mod args;
+pub(crate) mod host_sd_fs;
 mod replay;
 
 use std::env;
@@ -24,6 +25,31 @@ pub(crate) fn run_cli(
         Ok(CliCommand::Help) => Ok(String::from(usage())),
         Ok(CliCommand::BuildInfo) => Ok(format_build_info_line()),
         Ok(CliCommand::Replay(replay_args)) => run_replay(&replay_args, env_policy),
+        Ok(CliCommand::Run(run_args)) => match run_args
+            .sd_dir
+            .as_deref()
+            .map(host_sd_fs::HostSdFs::new)
+            .transpose()
+        {
+            Ok(sd) => {
+                let sd_root = sd.as_ref().map(|fs| fs.root().display().to_string());
+                Err(format!(
+                    "`run` execution wired in Wave 3 (nro={}, cpu={}, platform={:?}, max_steps={}, sd_dir={sd_root:?}, argv={:?}, json={})",
+                    run_args.nro_path.display(),
+                    run_args.cpu.as_str(),
+                    run_args.platform,
+                    run_args.max_steps,
+                    run_args.argv,
+                    run_args.json,
+                ))
+            }
+            Err(e) => Err(format!("invalid `--sd-dir`: {e}")),
+        },
+        Ok(CliCommand::Inspect(inspect_args)) => Err(format!(
+            "`inspect` execution wired in Wave 3 (path={}, json={})",
+            inspect_args.path.display(),
+            inspect_args.json,
+        )),
         Err(msg) => Err(msg),
     };
     let wrote = text.and_then(|s| {
@@ -175,6 +201,48 @@ mod tests {
         );
         assert_ne!(err, b"");
         assert!(!out_dir.exists());
+
+        // `run` and `inspect` fail closed with clear Wave 3 error until wired.
+        err.clear();
+        assert_eq!(
+            run_cli(
+                &s_args(&["run", "nxdiag.nro", "--sd-dir", &tmp.0.to_string_lossy()]),
+                Ok(None),
+                &mut out2,
+                &mut err
+            ),
+            ExitCode::FAILURE
+        );
+        assert!(String::from_utf8_lossy(&err).contains("Wave 3"));
+
+        err.clear();
+        assert_eq!(
+            run_cli(
+                &s_args(&[
+                    "run",
+                    "nxdiag.nro",
+                    "--sd-dir",
+                    &tmp.0.join("missing-sd").to_string_lossy()
+                ]),
+                Ok(None),
+                &mut out2,
+                &mut err
+            ),
+            ExitCode::FAILURE
+        );
+        assert!(String::from_utf8_lossy(&err).contains("invalid `--sd-dir`"));
+
+        err.clear();
+        assert_eq!(
+            run_cli(
+                &s_args(&["inspect", "nxdiag.nro", "--json"]),
+                Ok(None),
+                &mut out2,
+                &mut err
+            ),
+            ExitCode::FAILURE
+        );
+        assert!(String::from_utf8_lossy(&err).contains("Wave 3"));
     }
 
     fn extract_hashes(report: &str) -> Vec<String> {

@@ -6,17 +6,56 @@ use std::slice;
 use std::str::FromStr;
 
 use viberden_gpu_core::MAX_TARGET_DIMENSION;
+use viberden_types::Platform;
 
 pub(crate) const DEFAULT_SYNTHETIC_FRAMES: u32 = 3;
 pub(crate) const DEFAULT_SYNTHETIC_WIDTH: u32 = 64;
 pub(crate) const DEFAULT_SYNTHETIC_HEIGHT: u32 = 64;
 pub(crate) const MAX_SYNTHETIC_FRAMES: u32 = 64;
+pub(crate) const DEFAULT_RUN_MAX_STEPS: u64 = 50_000_000;
+pub(crate) const MAX_ARGV_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CliCommand {
     Help,
     BuildInfo,
     Replay(ReplayArgs),
+    Run(RunArgs),
+    Inspect(InspectArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CpuBackend {
+    Interp,
+    Dynarmic,
+    VerifyBase,
+}
+
+impl CpuBackend {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Interp => "interp",
+            Self::Dynarmic => "dynarmic",
+            Self::VerifyBase => "verify-base",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RunArgs {
+    pub(crate) nro_path: PathBuf,
+    pub(crate) cpu: CpuBackend,
+    pub(crate) sd_dir: Option<PathBuf>,
+    pub(crate) argv: Option<String>,
+    pub(crate) max_steps: NonZeroU64,
+    pub(crate) platform: Platform,
+    pub(crate) json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InspectArgs {
+    pub(crate) path: PathBuf,
+    pub(crate) json: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +85,10 @@ pub(crate) struct ReplayArgs {
 
 pub(crate) const fn usage() -> &'static str {
     "Usage:\n  \
+     viberden-cli run <file.nro> [--cpu interp|dynarmic|verify-base] \\\n    \
+     [--sd-dir <dir>] [--argv <str>] [--max-steps <N>] \\\n    \
+     [--platform switch1|switch2] [--json]\n  \
+     viberden-cli inspect <file> [--json]\n  \
      viberden-cli replay (<trace.vrtrace> | --synthetic-clear-quad) --out <dir> \\\n    \
      [--frames N] [--width W] [--height H] [--validation] \\\n    \
      [--record <out.vrtrace>] [--record-from K]\n  \
@@ -55,6 +98,10 @@ pub(crate) const fn usage() -> &'static str {
 
 const fn nz32(v: u32) -> NonZeroU32 {
     NonZeroU32::MIN.saturating_add(v.saturating_sub(1))
+}
+
+const fn nz64(v: u64) -> NonZeroU64 {
+    NonZeroU64::MIN.saturating_add(v.saturating_sub(1))
 }
 
 fn next_arg<'a>(it: &mut slice::Iter<'a, String>, flag: &str) -> Result<&'a str, String> {
@@ -98,6 +145,98 @@ fn parse_dim(raw: &str, flag: &str) -> Result<NonZeroU32, String> {
     Ok(v)
 }
 
+fn parse_cpu_backend(raw: &str) -> Result<CpuBackend, String> {
+    match raw {
+        "interp" => Ok(CpuBackend::Interp),
+        "dynarmic" => Ok(CpuBackend::Dynarmic),
+        "verify-base" => Ok(CpuBackend::VerifyBase),
+        other => Err(format!(
+            "invalid `--cpu` `{other}` (expected interp | dynarmic | verify-base)"
+        )),
+    }
+}
+
+fn parse_platform(raw: &str) -> Result<Platform, String> {
+    match raw {
+        "switch1" => Ok(Platform::Switch1),
+        "switch2" => Ok(Platform::Switch2),
+        other => Err(format!(
+            "invalid `--platform` `{other}` (expected switch1 | switch2)"
+        )),
+    }
+}
+
+fn parse_argv(raw: &str) -> Result<String, String> {
+    if raw.contains('\0') {
+        return Err(String::from("`--argv` must not contain NUL bytes"));
+    }
+    if raw.len() > MAX_ARGV_BYTES {
+        return Err(format!("`--argv` exceeds {MAX_ARGV_BYTES} bytes"));
+    }
+    Ok(raw.to_owned())
+}
+
+fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
+    if let [only] = rest
+        && matches!(only.as_str(), "-h" | "--help")
+    {
+        return Ok(CliCommand::Help);
+    }
+
+    let (mut nro_path, mut cpu, mut sd_dir, mut argv, mut max_steps, mut platform) =
+        (None, None, None, None, None, None);
+    let mut json = false;
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--cpu" => set_once(&mut cpu, parse_cpu_backend(next_arg(&mut it, arg)?)?, arg)?,
+            "--sd-dir" => set_once(&mut sd_dir, parse_path(next_arg(&mut it, arg)?, arg)?, arg)?,
+            "--argv" => set_once(&mut argv, parse_argv(next_arg(&mut it, arg)?)?, arg)?,
+            "--max-steps" => set_once(
+                &mut max_steps,
+                parse_num(next_arg(&mut it, arg)?, arg)?,
+                arg,
+            )?,
+            "--platform" => set_once(&mut platform, parse_platform(next_arg(&mut it, arg)?)?, arg)?,
+            "--json" => set_bool(&mut json, arg)?,
+            s if s.starts_with('-') => return Err(format!("unknown flag `{s}`")),
+            pos => set_once(&mut nro_path, parse_path(pos, "<file.nro>")?, "<file.nro>")?,
+        }
+    }
+
+    let nro_path = nro_path.ok_or_else(|| String::from("missing required `<file.nro>`"))?;
+    Ok(CliCommand::Run(RunArgs {
+        nro_path,
+        cpu: cpu.unwrap_or(CpuBackend::Interp),
+        sd_dir,
+        argv,
+        max_steps: max_steps.unwrap_or(nz64(DEFAULT_RUN_MAX_STEPS)),
+        platform: platform.unwrap_or(Platform::Switch1),
+        json,
+    }))
+}
+
+fn parse_inspect_args(rest: &[String]) -> Result<CliCommand, String> {
+    if let [only] = rest
+        && matches!(only.as_str(), "-h" | "--help")
+    {
+        return Ok(CliCommand::Help);
+    }
+
+    let mut path = None;
+    let mut json = false;
+    for arg in rest {
+        match arg.as_str() {
+            "--json" => set_bool(&mut json, arg)?,
+            s if s.starts_with('-') => return Err(format!("unknown flag `{s}`")),
+            pos => set_once(&mut path, parse_path(pos, "<file>")?, "<file>")?,
+        }
+    }
+
+    let path = path.ok_or_else(|| String::from("missing required `<file>`"))?;
+    Ok(CliCommand::Inspect(InspectArgs { path, json }))
+}
+
 pub(crate) fn parse_args(args: &[String]) -> Result<CliCommand, String> {
     let Some((first, rest)) = args.split_first() else {
         return Err(format!("missing subcommand.\n\n{}", usage()));
@@ -115,6 +254,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CliCommand, String> {
                 .then_some(CliCommand::BuildInfo)
                 .ok_or_else(|| format!("unexpected arguments after `{first}`"));
         }
+        "run" => return parse_run_args(rest),
+        "inspect" => return parse_inspect_args(rest),
         "replay" => {}
         other => return Err(format!("unknown subcommand `{other}`")),
     }
@@ -203,10 +344,12 @@ mod tests {
     use std::path::PathBuf;
 
     use viberden_gpu_core::MAX_TARGET_DIMENSION;
+    use viberden_types::Platform;
 
     use super::{
-        CliCommand, DEFAULT_SYNTHETIC_FRAMES, DEFAULT_SYNTHETIC_HEIGHT, DEFAULT_SYNTHETIC_WIDTH,
-        MAX_SYNTHETIC_FRAMES, RecordArgs, ReplayArgs, TraceInput, parse_args, usage,
+        CliCommand, CpuBackend, DEFAULT_RUN_MAX_STEPS, DEFAULT_SYNTHETIC_FRAMES,
+        DEFAULT_SYNTHETIC_HEIGHT, DEFAULT_SYNTHETIC_WIDTH, InspectArgs, MAX_ARGV_BYTES,
+        MAX_SYNTHETIC_FRAMES, RecordArgs, ReplayArgs, RunArgs, TraceInput, parse_args, usage,
     };
 
     fn args(items: &[&str]) -> Vec<String> {
@@ -216,6 +359,8 @@ mod tests {
     #[test]
     fn help_forms_and_extra_argument_rejection() {
         assert!(usage().contains("viberden-cli replay"));
+        assert!(usage().contains("viberden-cli run"));
+        assert!(usage().contains("viberden-cli inspect"));
         assert!(usage().ends_with('\n'));
         for help in [
             &["-h"][..],
@@ -223,6 +368,10 @@ mod tests {
             &["help"],
             &["replay", "-h"],
             &["replay", "--help"],
+            &["run", "-h"],
+            &["run", "--help"],
+            &["inspect", "-h"],
+            &["inspect", "--help"],
         ] {
             assert_eq!(parse_args(&args(help)), Ok(CliCommand::Help));
         }
@@ -572,6 +721,148 @@ mod tests {
                 "--out",
                 "out",
             ],
+        ]);
+    }
+
+    #[test]
+    fn run_defaults_and_overrides() {
+        let def = parse_args(&args(&["run", "nxdiag.nro"])).unwrap();
+        assert_eq!(
+            def,
+            CliCommand::Run(RunArgs {
+                nro_path: PathBuf::from("nxdiag.nro"),
+                cpu: CpuBackend::Interp,
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(DEFAULT_RUN_MAX_STEPS).unwrap(),
+                platform: Platform::Switch1,
+                json: false,
+            })
+        );
+        assert_eq!(CpuBackend::Interp.as_str(), "interp");
+        assert_eq!(CpuBackend::Dynarmic.as_str(), "dynarmic");
+        assert_eq!(CpuBackend::VerifyBase.as_str(), "verify-base");
+
+        let full = parse_args(&args(&[
+            "run",
+            "nxdiag.nro",
+            "--cpu",
+            "verify-base",
+            "--sd-dir",
+            "sd_root",
+            "--argv",
+            "--diag --all",
+            "--max-steps",
+            "12345",
+            "--platform",
+            "switch2",
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            full,
+            CliCommand::Run(RunArgs {
+                nro_path: PathBuf::from("nxdiag.nro"),
+                cpu: CpuBackend::VerifyBase,
+                sd_dir: Some(PathBuf::from("sd_root")),
+                argv: Some(String::from("--diag --all")),
+                max_steps: NonZeroU64::new(12_345).unwrap(),
+                platform: Platform::Switch2,
+                json: true,
+            })
+        );
+
+        let dyn_cpu = parse_args(&args(&[
+            "run",
+            "--cpu",
+            "dynarmic",
+            "--platform",
+            "switch1",
+            "a.nro",
+        ]))
+        .unwrap();
+        assert_eq!(
+            dyn_cpu,
+            CliCommand::Run(RunArgs {
+                nro_path: PathBuf::from("a.nro"),
+                cpu: CpuBackend::Dynarmic,
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(DEFAULT_RUN_MAX_STEPS).unwrap(),
+                platform: Platform::Switch1,
+                json: false,
+            })
+        );
+
+        let exact_argv = "a".repeat(MAX_ARGV_BYTES);
+        assert!(parse_args(&args(&["run", "a.nro", "--argv", &exact_argv])).is_ok());
+    }
+
+    #[test]
+    fn run_fail_closed_rejections() {
+        let too_long_argv = "a".repeat(MAX_ARGV_BYTES + 1);
+        assert!(parse_args(&args(&["run", "a.nro", "--argv", &too_long_argv])).is_err());
+
+        assert_bad_cases(&[
+            &["run"],
+            &["run", "--help", "extra"],
+            &["run", "a.nro", "b.nro"],
+            &["run", ""],
+            &["run", "bad\0.nro"],
+            &["run", "a.nro", "--sd-dir", ""],
+            &["run", "a.nro", "--sd-dir", "bad\0dir"],
+            &["run", "a.nro", "--sd-dir", "--json"],
+            &["run", "a.nro", "--argv", "bad\0arg"],
+            &["run", "a.nro", "--cpu", "jit"],
+            &["run", "a.nro", "--platform", "switch3"],
+            &["run", "a.nro", "--max-steps", "0"],
+            &["run", "a.nro", "--max-steps", "abc"],
+            &["run", "a.nro", "--cpu"],
+            &["run", "a.nro", "--sd-dir"],
+            &["run", "a.nro", "--argv"],
+            &["run", "a.nro", "--max-steps"],
+            &["run", "a.nro", "--platform"],
+            &["run", "a.nro", "--unknown"],
+            &["run", "a.nro", "--cpu", "interp", "--cpu", "dynarmic"],
+            &["run", "a.nro", "--sd-dir", "a", "--sd-dir", "b"],
+            &["run", "a.nro", "--argv", "a", "--argv", "b"],
+            &["run", "a.nro", "--max-steps", "1", "--max-steps", "2"],
+            &[
+                "run",
+                "a.nro",
+                "--platform",
+                "switch1",
+                "--platform",
+                "switch2",
+            ],
+            &["run", "a.nro", "--json", "--json"],
+        ]);
+    }
+
+    #[test]
+    fn inspect_valid_forms_and_fail_closed_rejections() {
+        assert_eq!(
+            parse_args(&args(&["inspect", "nxdiag.nro"])),
+            Ok(CliCommand::Inspect(InspectArgs {
+                path: PathBuf::from("nxdiag.nro"),
+                json: false,
+            }))
+        );
+        assert_eq!(
+            parse_args(&args(&["inspect", "--json", "main.npdm"])),
+            Ok(CliCommand::Inspect(InspectArgs {
+                path: PathBuf::from("main.npdm"),
+                json: true,
+            }))
+        );
+        assert_bad_cases(&[
+            &["inspect"],
+            &["inspect", "--help", "extra"],
+            &["inspect", "a.nro", "b.nro"],
+            &["inspect", ""],
+            &["inspect", "bad\0.nro"],
+            &["inspect", "a.nro", "--json", "--json"],
+            &["inspect", "a.nro", "--unknown"],
         ]);
     }
 }

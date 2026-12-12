@@ -1,0 +1,3041 @@
+//! Horizon OS 39-bit A64 process page table ([`KPageTable`]).
+//!
+//! Pure Layer 1 model (`#![forbid(unsafe_code)]`) enforcing:
+//! - Fail-closed rejection of 36-bit A64 (`AddressSpaceKind::Bit64Deprecated`) and 32-bit layouts.
+//! - Strict separation (`[B9]`) between pure alias transitions (`map_memory_alias` /
+//!   `unmap_memory_alias` targeting `stack_region` with `MemoryState::Stack` and `0` zeroed bytes)
+//!   and real zeroing obligations via the 3-step `PendingZero` protocol (`reserve` -> zero outside
+//!   `KernelLock` -> `commit` | `abort`).
+//! - Full contiguous `Free` gaps and guest-visible coalescing in `query_memory`.
+//!
+//! Verified against `Vibeden/src/core/hle/kernel/{k_address_space_info.cpp,k_page_table_base.cpp,
+//! svc/svc_memory.cpp}`, Atmosphère Mesosphere `kern_svc_memory.cpp:93-94, 117-118`, and `libnx`
+//! `nx/source/kernel/thread.c:131-132`.
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+use std::num::NonZeroU64;
+
+use viberden_hw_spec::{DramLayout, PlatformFacts};
+use viberden_memory_model::{KernelZeroKind, MappingEpochClock};
+use viberden_types::{
+    ByteLen, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GuestPAddr, GuestVAddr, MappingEpoch, Platform,
+};
+
+use crate::memory_types::{
+    AddressSpaceKind, MemoryAttribute, MemoryInfo, MemoryPermission, MemoryState, PageInfo,
+    RegionBounds,
+};
+use crate::published_table::{MappingChangeBatch, VaMappingUpdate};
+use crate::result::ResultCode;
+
+pub use crate::published_table::VaTranslation;
+
+/// Architectural virtual address width in bits for standard 64-bit Horizon processes.
+pub const HOS_VA_BITS_39: u8 = 39;
+/// Exclusive upper bound of a 39-bit Horizon user address space (`512 GiB`).
+pub const HOS_VA_LIMIT_39: u64 = 1_u64 << 39;
+/// Base of the 39-bit ASLR/code space (`128 MiB`).
+pub const HOS_ASLR_START_39: u64 = 128 * 1024 * 1024;
+/// Required alignment for heap resizing and sub-region placement (`2 MiB`).
+pub const HOS_REGION_ALIGNMENT: u64 = 2 * 1024 * 1024;
+/// Default bounded cap on tracked VM regions in a single [`KPageTable`].
+pub const DEFAULT_MAX_VM_REGIONS: usize = 65_536;
+
+const GIB: u64 = 1_u64 << 30;
+const MIN_HEAP_REGION_SIZE: u64 = 8 * GIB;
+const MAX_HEAP_REGION_SIZE: u64 = 32 * GIB;
+const MAX_ALIAS_REGION_SIZE: u64 = 128 * GIB;
+const STACK_REGION_SIZE_39: u64 = 2 * GIB;
+const KERNEL_MAP_REGION_SIZE_39: u64 = 64 * GIB;
+const ALLOWED_ATTR_MASK: u32 = 0x18; // UNCACHED (0x08) | PERMISSION_LOCKED (0x10)
+const HEAP_SHRINK_FORBIDDEN_ATTRS: u32 = 0x07; // LOCKED | IPC_LOCKED | DEVICE_SHARED
+
+/// Configuration for creating a 39-bit Horizon [`KPageTable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageTableConfig {
+    /// Process address space kind decoded from NPDM (`CreateProcessFlag`).
+    pub address_space_kind: AddressSpaceKind,
+    /// Target console platform facts.
+    pub platform: PlatformFacts,
+    /// Guest DRAM layout validated against `platform.application_memory_bytes`.
+    pub dram_layout: DramLayout,
+    /// Process code region `[start, start + size)` within `[HOS_ASLR_START_39, HOS_VA_LIMIT_39)`.
+    pub code_range: RegionBounds,
+    /// Upper bound on tracked VM regions (must be `>= 1`).
+    pub max_regions: usize,
+}
+
+/// Structured error returned by [`KPageTable`] and [`crate::PublishedPageTable`] operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PageTableError {
+    /// Process requested a non-39-bit address space (e.g. 36-bit deprecated or 32-bit).
+    UnsupportedAddressSpace {
+        /// Requested address space kind.
+        kind: AddressSpaceKind,
+        /// Architectural VA width in bits.
+        bits: u8,
+    },
+    /// `(platform, layout)` pair is unsupported by [`PlatformFacts::application_memory_bytes`].
+    UnsupportedDramLayout {
+        /// Console platform.
+        platform: Platform,
+        /// Requested DRAM layout.
+        layout: DramLayout,
+    },
+    /// `max_regions` was zero.
+    InvalidMaxRegions,
+    /// `code_range` is empty, misaligned, overflowing, or outside `[HOS_ASLR_START_39, 512 GiB)`.
+    InvalidCodeRange {
+        /// Configured code start address.
+        start: GuestVAddr,
+        /// Configured code size.
+        size: ByteLen,
+    },
+    /// Operation received a zero-byte length where a non-empty range is required.
+    EmptyRange,
+    /// Virtual or physical address is not aligned to `required_align`.
+    MisalignedAddress {
+        /// Offending address value.
+        addr: u64,
+        /// Required alignment in bytes.
+        required_align: u64,
+    },
+    /// Byte length is not aligned to `required_align`.
+    MisalignedSize {
+        /// Offending byte length.
+        size: ByteLen,
+        /// Required alignment in bytes.
+        required_align: u64,
+    },
+    /// Virtual range `[addr, addr + len)` overflows `u64`.
+    AddressOverflow {
+        /// Starting virtual address.
+        addr: GuestVAddr,
+        /// Requested byte length.
+        len: ByteLen,
+    },
+    /// Physical range `[paddr, paddr + len)` overflows `u64`.
+    PhysicalOverflow {
+        /// Starting physical address.
+        paddr: GuestPAddr,
+        /// Requested byte length.
+        len: ByteLen,
+    },
+    /// Virtual range exceeds the 39-bit address-space limit.
+    OutOfAddressSpace {
+        /// Starting virtual address.
+        addr: GuestVAddr,
+        /// Requested byte length.
+        len: ByteLen,
+    },
+    /// Range falls outside the required Horizon sub-region (e.g. `dst` outside `stack_region`)
+    /// or `unmap_memory_alias` physical backing does not match `src`.
+    InvalidMemoryRegion {
+        /// Offending virtual address.
+        addr: GuestVAddr,
+        /// Requested byte length.
+        len: ByteLen,
+    },
+    /// Current mapping state/attributes/permissions disallow the requested operation.
+    InvalidCurrentMemory {
+        /// Starting virtual address.
+        addr: GuestVAddr,
+        /// Requested byte length.
+        len: ByteLen,
+    },
+    /// Permission mask violates Horizon W^X rules.
+    InvalidPermission {
+        /// Rejected permission mask.
+        permission: MemoryPermission,
+    },
+    /// Attribute `(mask, value)` violates Horizon `svcSetMemoryAttribute` rules.
+    InvalidAttributeCombination {
+        /// Requested attribute mask.
+        mask: MemoryAttribute,
+        /// Requested attribute value.
+        value: MemoryAttribute,
+    },
+    /// Requested heap or allocation size exceeds the platform/region limit.
+    OutOfMemory {
+        /// Requested size.
+        requested: ByteLen,
+        /// Applicable upper limit.
+        limit: ByteLen,
+    },
+    /// Operation would exceed `max_regions` (atomic failure, state unchanged).
+    CapacityExceeded {
+        /// Configured region cap.
+        max_regions: usize,
+    },
+    /// A `PendingZero` heap growth reservation is currently in flight in `heap_region`.
+    HeapOperationInFlight,
+    /// `commit_*` or `abort_*` token/receipt does not match the active `PendingZero` entry.
+    PendingZeroMismatch,
+    /// Virtual address is unmapped or still `PendingZero` (invisible to guest).
+    Unmapped {
+        /// First unmapped virtual address encountered.
+        addr: GuestVAddr,
+    },
+    /// Shared [`MappingEpochClock`] reached `u64::MAX`.
+    EpochExhausted,
+}
+
+impl PageTableError {
+    /// Translates this error into the exact Horizon kernel [`ResultCode`].
+    #[must_use]
+    pub const fn to_result_code(self) -> ResultCode {
+        match self {
+            Self::UnsupportedAddressSpace { .. }
+            | Self::UnsupportedDramLayout { .. }
+            | Self::InvalidAttributeCombination { .. } => ResultCode::KERNEL_INVALID_COMBINATION,
+            Self::InvalidMaxRegions | Self::EmptyRange | Self::MisalignedSize { .. } => {
+                ResultCode::KERNEL_INVALID_SIZE
+            }
+            Self::MisalignedAddress { .. }
+            | Self::AddressOverflow { .. }
+            | Self::PhysicalOverflow { .. } => ResultCode::KERNEL_INVALID_ADDRESS,
+            Self::OutOfAddressSpace { .. } => ResultCode::KERNEL_OUT_OF_ADDRESS_SPACE,
+            Self::InvalidCodeRange { .. } | Self::InvalidMemoryRegion { .. } => {
+                ResultCode::KERNEL_INVALID_MEMORY_REGION
+            }
+            Self::InvalidCurrentMemory { .. } | Self::Unmapped { .. } => {
+                ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+            }
+            Self::InvalidPermission { .. } => ResultCode::KERNEL_INVALID_NEW_MEMORY_PERMISSION,
+            Self::OutOfMemory { .. } | Self::CapacityExceeded { .. } => {
+                ResultCode::KERNEL_OUT_OF_MEMORY
+            }
+            Self::HeapOperationInFlight | Self::PendingZeroMismatch | Self::EpochExhausted => {
+                ResultCode::KERNEL_INVALID_STATE
+            }
+        }
+    }
+}
+
+impl fmt::Display for PageTableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::UnsupportedAddressSpace { kind, bits } => {
+                write!(f, "unsupported address space {kind:?} ({bits}-bit)")
+            }
+            Self::UnsupportedDramLayout { platform, layout } => {
+                write!(
+                    f,
+                    "unsupported DRAM layout {layout:?} for platform {platform:?}"
+                )
+            }
+            Self::InvalidMaxRegions => f.write_str("max_regions must be greater than zero"),
+            Self::InvalidCodeRange { start, size } => {
+                write!(f, "invalid code region ({start}, {size})")
+            }
+            Self::EmptyRange => f.write_str("range length must be non-zero"),
+            Self::MisalignedAddress {
+                addr,
+                required_align,
+            } => write!(
+                f,
+                "address 0x{addr:x} is not aligned to {required_align} bytes"
+            ),
+            Self::MisalignedSize {
+                size,
+                required_align,
+            } => write!(f, "size {size} is not aligned to {required_align} bytes"),
+            Self::AddressOverflow { addr, len } => {
+                write!(f, "virtual range ({addr}, {len}) overflows 64-bit space")
+            }
+            Self::PhysicalOverflow { paddr, len } => {
+                write!(f, "physical range ({paddr}, {len}) overflows 64-bit space")
+            }
+            Self::OutOfAddressSpace { addr, len } => {
+                write!(f, "virtual range ({addr}, {len}) exceeds 39-bit space")
+            }
+            Self::InvalidMemoryRegion { addr, len } => {
+                write!(f, "invalid memory region ({addr}, {len})")
+            }
+            Self::InvalidCurrentMemory { addr, len } => {
+                write!(f, "invalid current memory state for ({addr}, {len})")
+            }
+            Self::InvalidPermission { permission } => {
+                write!(f, "invalid memory permission 0x{:x}", permission.raw())
+            }
+            Self::InvalidAttributeCombination { mask, value } => write!(
+                f,
+                "invalid memory attribute combination (mask=0x{:x}, value=0x{:x})",
+                mask.raw(),
+                value.raw()
+            ),
+            Self::OutOfMemory { requested, limit } => {
+                write!(f, "requested {requested} exceeds limit {limit}")
+            }
+            Self::CapacityExceeded { max_regions } => {
+                write!(f, "page table region cap exceeded (max={max_regions})")
+            }
+            Self::HeapOperationInFlight => {
+                f.write_str("a heap growth PendingZero reservation is already in flight")
+            }
+            Self::PendingZeroMismatch => {
+                f.write_str("PendingZero reservation or zeroing receipt mismatch")
+            }
+            Self::Unmapped { addr } => write!(f, "virtual address {addr} is unmapped"),
+            Self::EpochExhausted => f.write_str("mapping epoch clock exhausted"),
+        }
+    }
+}
+
+impl Error for PageTableError {}
+
+/// Live gauges and monotonic diagnostic counters for [`KPageTable`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PageTableStats {
+    /// Current number of tracked VM regions (`Mapped` + `PendingZero`).
+    pub region_count: usize,
+    /// Peak `region_count` observed during the table's lifetime.
+    pub high_water_regions: usize,
+    /// Configured `max_regions` cap.
+    pub max_regions: usize,
+    /// Number of operations rejected due to `CapacityExceeded`.
+    pub capacity_rejections: u64,
+    /// Current number of active `PendingZero` reservations.
+    pub pending_zero_count: usize,
+    /// Current committed heap size in bytes.
+    pub current_heap_size: ByteLen,
+    /// Platform application memory pool limit in bytes.
+    pub application_memory_limit: ByteLen,
+}
+
+/// Linear reservation token for Step 1 -> Step 3 of fresh-page mapping (`PendingZero`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FreshMapReservation {
+    /// Reserved starting guest virtual address.
+    pub va: GuestVAddr,
+    /// Reserved starting guest physical address.
+    pub paddr: GuestPAddr,
+    /// Reserved length in bytes.
+    pub len: ByteLen,
+    /// Target [`MemoryState`] upon commit.
+    pub state: MemoryState,
+    /// Target [`MemoryPermission`] upon commit.
+    pub permission: MemoryPermission,
+    /// Required [`KernelZeroKind`] obligation to be fulfilled outside `KernelLock`.
+    pub zero_kind: KernelZeroKind,
+}
+
+/// Linear reservation token for Step 1 -> Step 3 of heap growth (`svcSetHeapSize`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HeapGrowthReservation {
+    /// Committed heap size before growth.
+    pub old_size: ByteLen,
+    /// Target heap size after commit.
+    pub new_size: ByteLen,
+    /// Underlying delta-range reservation in `heap_region`.
+    pub inner: FreshMapReservation,
+}
+
+/// Proof that `[paddr, paddr + len)` was zeroed outside `KernelLock` with `kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ZeroedPhysicalReceipt {
+    /// Zeroed physical base address.
+    pub paddr: GuestPAddr,
+    /// Zeroed byte length.
+    pub len: ByteLen,
+    /// Zeroing classification used by `HostMemory::kernel_zero_physical_range`.
+    pub kind: KernelZeroKind,
+}
+
+/// Outcome of [`KPageTable::map_memory_alias`] (`zeroed_bytes` is always `0` per `[B9]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MapAliasOutcome {
+    /// New session [`MappingEpoch`].
+    pub epoch: MappingEpoch,
+    /// Bytes zeroed by this transition (always `ByteLen::ZERO`).
+    pub zeroed_bytes: ByteLen,
+}
+
+/// Outcome of [`KPageTable::unmap_memory_alias`] (`zeroed_bytes` is always `0` per `[B9]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UnmapAliasOutcome {
+    /// New session [`MappingEpoch`].
+    pub epoch: MappingEpoch,
+    /// Bytes zeroed by this transition (always `ByteLen::ZERO`).
+    pub zeroed_bytes: ByteLen,
+}
+
+/// Outcome of [`KPageTable::commit_heap_growth`] or [`KPageTable::shrink_heap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HeapResizeOutcome {
+    /// Base virtual address of `heap_region`.
+    pub heap_base: GuestVAddr,
+    /// Heap size before the operation.
+    pub old_size: ByteLen,
+    /// Heap size after the operation.
+    pub new_size: ByteLen,
+    /// Session [`MappingEpoch`] after the operation.
+    pub epoch: MappingEpoch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegionBacking {
+    Mapped,
+    PendingZero { kind: KernelZeroKind },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VmRegion {
+    len: u64,
+    paddr: GuestPAddr,
+    backing: RegionBacking,
+    state: MemoryState,
+    permission: MemoryPermission,
+    original_permission: MemoryPermission,
+    attribute: MemoryAttribute,
+    ipc_count: u32,
+    device_count: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SubRun {
+    va_start: u64,
+    len: u64,
+    paddr: GuestPAddr,
+    region: VmRegion,
+}
+
+/// Horizon OS 39-bit A64 per-process page table (`KPageTable`).
+#[derive(Debug, Clone)]
+pub struct KPageTable {
+    clock: MappingEpochClock,
+    address_limit: u64,
+    code_region: RegionBounds,
+    alias_region: RegionBounds,
+    heap_region: RegionBounds,
+    stack_region: RegionBounds,
+    kernel_map_region: RegionBounds,
+    application_memory_limit: ByteLen,
+    current_heap_size: ByteLen,
+    max_regions: usize,
+    high_water_regions: usize,
+    capacity_rejections: u64,
+    regions: BTreeMap<u64, VmRegion>,
+}
+
+impl KPageTable {
+    /// Creates a 39-bit A64 page table, rejecting 36-bit (`Bit64Deprecated`), 32-bit, invalid
+    /// `(platform, dram_layout)`, `max_regions == 0`, and invalid `code_range` fail-closed.
+    pub fn new(config: PageTableConfig, clock: MappingEpochClock) -> Result<Self, PageTableError> {
+        if config.address_space_kind != AddressSpaceKind::Bit64 {
+            return Err(PageTableError::UnsupportedAddressSpace {
+                kind: config.address_space_kind,
+                bits: config.address_space_kind.bits(),
+            });
+        }
+        if config.max_regions == 0 {
+            return Err(PageTableError::InvalidMaxRegions);
+        }
+        let Some(application_memory_limit) =
+            config.platform.application_memory_bytes(config.dram_layout)
+        else {
+            return Err(PageTableError::UnsupportedDramLayout {
+                platform: config.platform.platform,
+                layout: config.dram_layout,
+            });
+        };
+
+        let code_start = config.code_range.start.get();
+        let code_size = config.code_range.size.get();
+        let Some(code_end) = code_start.checked_add(code_size) else {
+            return Err(PageTableError::InvalidCodeRange {
+                start: config.code_range.start,
+                size: config.code_range.size,
+            });
+        };
+        if code_size == 0
+            || (code_start & GUEST_PAGE_MASK) != 0
+            || (code_size & GUEST_PAGE_MASK) != 0
+            || code_start < HOS_ASLR_START_39
+            || code_end > HOS_VA_LIMIT_39
+        {
+            return Err(PageTableError::InvalidCodeRange {
+                start: config.code_range.start,
+                size: config.code_range.size,
+            });
+        }
+
+        let dram_clamped = config
+            .dram_layout
+            .total_bytes()
+            .get()
+            .min(MAX_HEAP_REGION_SIZE);
+        let heap_size = ByteLen::new(dram_clamped)
+            .align_up(GIB)
+            .map_or(MAX_HEAP_REGION_SIZE, ByteLen::get)
+            .clamp(MIN_HEAP_REGION_SIZE, MAX_HEAP_REGION_SIZE);
+        let alias_size = heap_size.saturating_mul(8).min(MAX_ALIAS_REGION_SIZE);
+
+        let mut cursor = HOS_ASLR_START_39;
+        let alias_region = Self::place_region(&mut cursor, alias_size, code_start, code_end)?;
+        let heap_region = Self::place_region(&mut cursor, heap_size, code_start, code_end)?;
+        let stack_region =
+            Self::place_region(&mut cursor, STACK_REGION_SIZE_39, code_start, code_end)?;
+        let kernel_map_region =
+            Self::place_region(&mut cursor, KERNEL_MAP_REGION_SIZE_39, code_start, code_end)?;
+
+        Ok(Self {
+            clock,
+            address_limit: HOS_VA_LIMIT_39,
+            code_region: config.code_range,
+            alias_region,
+            heap_region,
+            stack_region,
+            kernel_map_region,
+            application_memory_limit,
+            current_heap_size: ByteLen::ZERO,
+            max_regions: config.max_regions,
+            high_water_regions: 0,
+            capacity_rejections: 0,
+            regions: BTreeMap::new(),
+        })
+    }
+
+    /// Returns the exclusive 39-bit virtual address limit (`512 GiB`).
+    #[must_use]
+    pub const fn address_limit(&self) -> u64 {
+        self.address_limit
+    }
+
+    /// Returns the configured process code region.
+    #[must_use]
+    pub const fn code_region(&self) -> RegionBounds {
+        self.code_region
+    }
+
+    /// Returns the alias sub-region.
+    #[must_use]
+    pub const fn alias_region(&self) -> RegionBounds {
+        self.alias_region
+    }
+
+    /// Returns the heap sub-region.
+    #[must_use]
+    pub const fn heap_region(&self) -> RegionBounds {
+        self.heap_region
+    }
+
+    /// Returns the stack sub-region (target of `svcMapMemory` / `svcUnmapMemory`).
+    #[must_use]
+    pub const fn stack_region(&self) -> RegionBounds {
+        self.stack_region
+    }
+
+    /// Returns the kernel-map sub-region.
+    #[must_use]
+    pub const fn kernel_map_region(&self) -> RegionBounds {
+        self.kernel_map_region
+    }
+
+    /// Returns the currently committed heap size in bytes.
+    #[must_use]
+    pub const fn current_heap_size(&self) -> ByteLen {
+        self.current_heap_size
+    }
+
+    /// Returns the platform application memory pool limit in bytes.
+    #[must_use]
+    pub const fn application_memory_limit(&self) -> ByteLen {
+        self.application_memory_limit
+    }
+
+    /// Returns the shared session [`MappingEpochClock`].
+    #[must_use]
+    pub const fn clock(&self) -> &MappingEpochClock {
+        &self.clock
+    }
+
+    /// Returns the current monotonic [`MappingEpoch`] from the shared clock.
+    #[must_use]
+    pub fn epoch(&self) -> MappingEpoch {
+        self.clock.current()
+    }
+
+    /// Returns a snapshot of live gauges and failure counters.
+    #[must_use]
+    pub fn stats(&self) -> PageTableStats {
+        let pending_zero_count = self
+            .regions
+            .values()
+            .filter(|r| matches!(r.backing, RegionBacking::PendingZero { .. }))
+            .count();
+        PageTableStats {
+            region_count: self.regions.len(),
+            high_water_regions: self.high_water_regions,
+            max_regions: self.max_regions,
+            capacity_rejections: self.capacity_rejections,
+            pending_zero_count,
+            current_heap_size: self.current_heap_size,
+            application_memory_limit: self.application_memory_limit,
+        }
+    }
+
+    /// Returns `true` when `[addr, addr + size)` fits inside the Horizon sub-region assigned to
+    /// `state` (e.g. `MemoryState::Stack` -> `stack_region`).
+    #[must_use]
+    pub const fn can_contain(&self, addr: GuestVAddr, size: ByteLen, state: MemoryState) -> bool {
+        match state {
+            MemoryState::Stack => self.stack_region.contains_range(addr, size),
+            MemoryState::Normal => self.heap_region.contains_range(addr, size),
+            MemoryState::Code | MemoryState::CodeData => {
+                self.code_region.contains_range(addr, size)
+            }
+            MemoryState::AliasCode | MemoryState::AliasCodeData => {
+                self.alias_region.contains_range(addr, size)
+            }
+            MemoryState::ThreadLocal
+            | MemoryState::Shared
+            | MemoryState::Transferred
+            | MemoryState::SharedTransferred
+            | MemoryState::Io => self.kernel_map_region.contains_range(addr, size),
+            _ => false,
+        }
+    }
+
+    /// Queries the Horizon memory region containing `addr`, returning coalesced guest-visible
+    /// [`MemoryInfo`] (even across discontinuous `paddr`), full contiguous `Free` gaps, or
+    /// `Inaccessible` `[512 GiB, 2^64)` without overflow. `PendingZero` entries are invisible.
+    #[must_use]
+    pub fn query_memory(&self, addr: GuestVAddr) -> (MemoryInfo, PageInfo) {
+        let raw = addr.get();
+        if raw >= self.address_limit {
+            return (
+                MemoryInfo::new(
+                    GuestVAddr::new(self.address_limit),
+                    ByteLen::new(0_u64.wrapping_sub(self.address_limit)),
+                    MemoryState::Inaccessible,
+                    MemoryAttribute::NONE,
+                    MemoryPermission::NONE,
+                    0,
+                    0,
+                ),
+                PageInfo { flags: 0 },
+            );
+        }
+
+        if let Some((&r_start, &region)) = self.regions.range(..=raw).next_back()
+            && r_start.saturating_add(region.len) > raw
+            && region.backing == RegionBacking::Mapped
+        {
+            let mut vis_start = r_start;
+            for (&prev_start, &prev) in self.regions.range(..r_start).rev() {
+                if prev.backing == RegionBacking::Mapped
+                    && prev_start.saturating_add(prev.len) == vis_start
+                    && Self::same_visible_meta(prev, region)
+                {
+                    vis_start = prev_start;
+                } else {
+                    break;
+                }
+            }
+
+            let mut vis_end = r_start.saturating_add(region.len);
+            for (&next_start, &next) in self.regions.range(vis_end..) {
+                if next.backing == RegionBacking::Mapped
+                    && next_start == vis_end
+                    && Self::same_visible_meta(next, region)
+                {
+                    vis_end = next_start.saturating_add(next.len);
+                } else {
+                    break;
+                }
+            }
+
+            return (
+                MemoryInfo::new(
+                    GuestVAddr::new(vis_start),
+                    ByteLen::new(vis_end.saturating_sub(vis_start)),
+                    region.state,
+                    region.attribute,
+                    region.permission,
+                    region.ipc_count,
+                    region.device_count,
+                ),
+                PageInfo { flags: 0 },
+            );
+        }
+
+        let gap_start = self
+            .regions
+            .range(..=raw)
+            .rev()
+            .find(|(_, r)| r.backing == RegionBacking::Mapped)
+            .map_or(0, |(&s, r)| s.saturating_add(r.len));
+
+        let gap_end = self
+            .regions
+            .range(raw..)
+            .find(|(_, r)| r.backing == RegionBacking::Mapped)
+            .map_or(self.address_limit, |(&s, _)| s);
+
+        (
+            MemoryInfo::new(
+                GuestVAddr::new(gap_start),
+                ByteLen::new(gap_end.saturating_sub(gap_start)),
+                MemoryState::Free,
+                MemoryAttribute::NONE,
+                MemoryPermission::NONE,
+                0,
+                0,
+            ),
+            PageInfo { flags: 0 },
+        )
+    }
+
+    /// Maps an alias of `[src, src + size)` at `[dst, dst + size)` inside `stack_region` with
+    /// [`MemoryState::Stack`] (`0x0B`), locking `src` (`NONE | LOCKED`) and zeroing `0` bytes.
+    ///
+    /// Verified against Atmosphère Mesosphere `kern_svc_memory.cpp:93-94, 117-118` and `libnx`
+    /// `nx/source/kernel/thread.c:131-132` (`can_contain(dst, size, MemoryState::Stack)`).
+    pub fn map_memory_alias(
+        &mut self,
+        dst: GuestVAddr,
+        src: GuestVAddr,
+        size: ByteLen,
+    ) -> Result<(MapAliasOutcome, MappingChangeBatch), PageTableError> {
+        let (dst_start, dst_end) = self.validate_page_aligned_range(dst, size)?;
+        let (src_start, src_end) = self.validate_page_aligned_range(src, size)?;
+
+        if !self.can_contain(dst, size, MemoryState::Stack) {
+            return Err(PageTableError::InvalidMemoryRegion {
+                addr: dst,
+                len: size,
+            });
+        }
+        if !self.is_range_completely_free(dst_start, dst_end) {
+            return Err(PageTableError::InvalidCurrentMemory {
+                addr: dst,
+                len: size,
+            });
+        }
+
+        let src_runs = self.collect_mapped_runs(src_start, src_end)?;
+        Self::validate_alias_source_runs(&src_runs, src, size)?;
+
+        let extra_splits = self.boundary_split_growth(src_start, src_end);
+        let projected = self
+            .regions
+            .len()
+            .saturating_add(extra_splits)
+            .saturating_add(src_runs.len());
+        self.check_capacity(projected)?;
+
+        let epoch = self.advance_epoch()?;
+        self.split_boundaries(src_start, src_end);
+
+        let mut va_updates = Vec::with_capacity(src_runs.len().saturating_mul(2));
+        let mut physical_stamps = Vec::with_capacity(src_runs.len());
+        let mut dst_cursor = dst_start;
+
+        for run in &src_runs {
+            if let Some(entry) = self.regions.get_mut(&run.va_start) {
+                entry.original_permission = entry.permission;
+                entry.permission = MemoryPermission::NONE;
+                entry.attribute = entry.attribute.with(MemoryAttribute::LOCKED);
+            }
+            va_updates.push(VaMappingUpdate::Map {
+                va_start: GuestVAddr::new(run.va_start),
+                len: ByteLen::new(run.len),
+                paddr: run.paddr,
+                perms: MemoryPermission::NONE,
+            });
+
+            self.regions.insert(
+                dst_cursor,
+                VmRegion {
+                    len: run.len,
+                    paddr: run.paddr,
+                    backing: RegionBacking::Mapped,
+                    state: MemoryState::Stack,
+                    permission: MemoryPermission::READ_WRITE,
+                    original_permission: MemoryPermission::NONE,
+                    attribute: MemoryAttribute::NONE,
+                    ipc_count: 0,
+                    device_count: 0,
+                },
+            );
+            va_updates.push(VaMappingUpdate::Map {
+                va_start: GuestVAddr::new(dst_cursor),
+                len: ByteLen::new(run.len),
+                paddr: run.paddr,
+                perms: MemoryPermission::READ_WRITE,
+            });
+            physical_stamps.push((run.paddr, ByteLen::new(run.len)));
+            dst_cursor = dst_cursor.saturating_add(run.len);
+        }
+
+        self.coalesce_range(src_start, src_end);
+        self.coalesce_range(dst_start, dst_end);
+        self.record_high_water();
+
+        Ok((
+            MapAliasOutcome {
+                epoch,
+                zeroed_bytes: ByteLen::ZERO,
+            },
+            MappingChangeBatch {
+                new_epoch: epoch,
+                va_updates,
+                physical_stamps,
+            },
+        ))
+    }
+
+    /// Unmaps a `stack_region` alias `[dst, dst + size)` and restores `[src, src + size)`
+    /// permissions, zeroing `0` bytes (`[B9]`).
+    ///
+    /// Verified against Atmosphère Mesosphere `kern_svc_memory.cpp:117-118` and `libnx`
+    /// `nx/source/kernel/thread.c:131-132`.
+    pub fn unmap_memory_alias(
+        &mut self,
+        dst: GuestVAddr,
+        src: GuestVAddr,
+        size: ByteLen,
+    ) -> Result<(UnmapAliasOutcome, MappingChangeBatch), PageTableError> {
+        let (dst_start, dst_end) = self.validate_page_aligned_range(dst, size)?;
+        let (src_start, src_end) = self.validate_page_aligned_range(src, size)?;
+
+        if !self.can_contain(dst, size, MemoryState::Stack) {
+            return Err(PageTableError::InvalidMemoryRegion {
+                addr: dst,
+                len: size,
+            });
+        }
+
+        let dst_runs = self.collect_mapped_runs(dst_start, dst_end)?;
+        for run in &dst_runs {
+            if run.region.state != MemoryState::Stack
+                || run.region.attribute != MemoryAttribute::NONE
+            {
+                return Err(PageTableError::InvalidCurrentMemory {
+                    addr: dst,
+                    len: size,
+                });
+            }
+        }
+
+        let src_runs = self.collect_mapped_runs(src_start, src_end)?;
+        for run in &src_runs {
+            if !run.region.state.can_map_alias_source() {
+                return Err(PageTableError::InvalidCurrentMemory {
+                    addr: src,
+                    len: size,
+                });
+            }
+            if run.region.attribute != MemoryAttribute::LOCKED {
+                return Err(PageTableError::InvalidCurrentMemory {
+                    addr: src,
+                    len: size,
+                });
+            }
+            if run.region.permission != MemoryPermission::NONE {
+                return Err(PageTableError::InvalidCurrentMemory {
+                    addr: src,
+                    len: size,
+                });
+            }
+        }
+
+        if !Self::physical_runs_match(&dst_runs, &src_runs) {
+            return Err(PageTableError::InvalidMemoryRegion {
+                addr: src,
+                len: size,
+            });
+        }
+
+        let projected = self
+            .regions
+            .len()
+            .saturating_add(self.boundary_split_growth(dst_start, dst_end))
+            .saturating_add(self.boundary_split_growth(src_start, src_end))
+            .saturating_sub(dst_runs.len());
+        self.check_capacity(projected)?;
+
+        let epoch = self.advance_epoch()?;
+        self.split_boundaries(dst_start, dst_end);
+        self.split_boundaries(src_start, src_end);
+
+        for run in &dst_runs {
+            let _ = self.regions.remove(&run.va_start);
+        }
+
+        let mut va_updates = Vec::with_capacity(src_runs.len().saturating_add(1));
+        let mut physical_stamps = Vec::with_capacity(src_runs.len());
+        va_updates.push(VaMappingUpdate::Unmap {
+            va_start: dst,
+            len: size,
+        });
+
+        for run in &src_runs {
+            let restored = run.region.original_permission;
+            if let Some(entry) = self.regions.get_mut(&run.va_start) {
+                entry.permission = restored;
+                entry.original_permission = MemoryPermission::NONE;
+                entry.attribute = entry.attribute.without(MemoryAttribute::LOCKED);
+            }
+            va_updates.push(VaMappingUpdate::Map {
+                va_start: GuestVAddr::new(run.va_start),
+                len: ByteLen::new(run.len),
+                paddr: run.paddr,
+                perms: restored,
+            });
+            physical_stamps.push((run.paddr, ByteLen::new(run.len)));
+        }
+
+        self.coalesce_range(src_start, src_end);
+        self.record_high_water();
+
+        Ok((
+            UnmapAliasOutcome {
+                epoch,
+                zeroed_bytes: ByteLen::ZERO,
+            },
+            MappingChangeBatch {
+                new_epoch: epoch,
+                va_updates,
+                physical_stamps,
+            },
+        ))
+    }
+
+    /// Updates user memory permissions (`svcSetMemoryPermission`), enforcing Horizon W^X rules.
+    pub fn set_memory_permission(
+        &mut self,
+        addr: GuestVAddr,
+        size: ByteLen,
+        perm: MemoryPermission,
+    ) -> Result<MappingChangeBatch, PageTableError> {
+        if !perm.is_valid_user_reprotect() {
+            return Err(PageTableError::InvalidPermission { permission: perm });
+        }
+        let (start, end) = self.validate_page_aligned_range(addr, size)?;
+        let runs = self.collect_mapped_runs(start, end)?;
+
+        for run in &runs {
+            if !run.region.state.can_reprotect()
+                || run.region.attribute.contains(MemoryAttribute::LOCKED)
+                || run
+                    .region
+                    .attribute
+                    .contains(MemoryAttribute::PERMISSION_LOCKED)
+            {
+                return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
+            }
+        }
+
+        let projected = self
+            .regions
+            .len()
+            .saturating_add(self.boundary_split_growth(start, end));
+        self.check_capacity(projected)?;
+
+        let epoch = self.advance_epoch()?;
+        self.split_boundaries(start, end);
+
+        let mut va_updates = Vec::with_capacity(runs.len());
+        let mut physical_stamps = Vec::with_capacity(runs.len());
+        for run in &runs {
+            if let Some(entry) = self.regions.get_mut(&run.va_start) {
+                entry.permission = perm;
+            }
+            va_updates.push(VaMappingUpdate::Map {
+                va_start: GuestVAddr::new(run.va_start),
+                len: ByteLen::new(run.len),
+                paddr: run.paddr,
+                perms: perm,
+            });
+            physical_stamps.push((run.paddr, ByteLen::new(run.len)));
+        }
+
+        self.coalesce_range(start, end);
+        self.record_high_water();
+
+        Ok(MappingChangeBatch {
+            new_epoch: epoch,
+            va_updates,
+            physical_stamps,
+        })
+    }
+
+    /// Updates memory attributes (`svcSetMemoryAttribute`), enforcing `(value & !mask) == 0`,
+    /// allowed bits `UNCACHED | PERMISSION_LOCKED`, and one-way `PERMISSION_LOCKED`.
+    pub fn set_memory_attribute(
+        &mut self,
+        addr: GuestVAddr,
+        size: ByteLen,
+        mask: MemoryAttribute,
+        value: MemoryAttribute,
+    ) -> Result<MappingChangeBatch, PageTableError> {
+        let perm_lock = MemoryAttribute::PERMISSION_LOCKED.raw();
+        if (value.raw() & !mask.raw()) != 0
+            || (mask.raw() & !ALLOWED_ATTR_MASK) != 0
+            || (mask.raw() & perm_lock) != (value.raw() & perm_lock)
+        {
+            return Err(PageTableError::InvalidAttributeCombination { mask, value });
+        }
+
+        let (start, end) = self.validate_page_aligned_range(addr, size)?;
+        let runs = self.collect_mapped_runs(start, end)?;
+        for run in &runs {
+            if !run.region.state.can_change_attribute() {
+                return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
+            }
+        }
+
+        let projected = self
+            .regions
+            .len()
+            .saturating_add(self.boundary_split_growth(start, end));
+        self.check_capacity(projected)?;
+
+        let epoch = self.advance_epoch()?;
+        self.split_boundaries(start, end);
+
+        let mut va_updates = Vec::with_capacity(runs.len());
+        let mut physical_stamps = Vec::with_capacity(runs.len());
+        for run in &runs {
+            if let Some(entry) = self.regions.get_mut(&run.va_start) {
+                entry.attribute = entry.attribute.without(mask).with(value);
+            }
+            va_updates.push(VaMappingUpdate::Map {
+                va_start: GuestVAddr::new(run.va_start),
+                len: ByteLen::new(run.len),
+                paddr: run.paddr,
+                perms: run.region.permission,
+            });
+            physical_stamps.push((run.paddr, ByteLen::new(run.len)));
+        }
+
+        self.coalesce_range(start, end);
+        self.record_high_water();
+
+        Ok(MappingChangeBatch {
+            new_epoch: epoch,
+            va_updates,
+            physical_stamps,
+        })
+    }
+
+    /// Step 1 of the 3-step `PendingZero` protocol: reserves `[va, va + len)` as `PendingZero`
+    /// (blocking overlapping reservations while staying invisible to `PublishedPageTable`,
+    /// `translate_va`, and `query_memory`).
+    pub fn reserve_fresh_pages(
+        &mut self,
+        va: GuestVAddr,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        state: MemoryState,
+        permission: MemoryPermission,
+        zero_kind: KernelZeroKind,
+    ) -> Result<FreshMapReservation, PageTableError> {
+        let (start, end) = self.validate_page_aligned_range(va, len)?;
+        if (paddr.get() & GUEST_PAGE_MASK) != 0 {
+            return Err(PageTableError::MisalignedAddress {
+                addr: paddr.get(),
+                required_align: GUEST_PAGE_SIZE,
+            });
+        }
+        if paddr.checked_add(len).is_none() {
+            return Err(PageTableError::PhysicalOverflow { paddr, len });
+        }
+        if matches!(state, MemoryState::Free | MemoryState::Inaccessible) {
+            return Err(PageTableError::InvalidCurrentMemory { addr: va, len });
+        }
+        if !self.is_range_completely_free(start, end) {
+            return Err(PageTableError::InvalidCurrentMemory { addr: va, len });
+        }
+        self.check_capacity(self.regions.len().saturating_add(1))?;
+
+        self.regions.insert(
+            start,
+            VmRegion {
+                len: len.get(),
+                paddr,
+                backing: RegionBacking::PendingZero { kind: zero_kind },
+                state,
+                permission,
+                original_permission: MemoryPermission::NONE,
+                attribute: MemoryAttribute::NONE,
+                ipc_count: 0,
+                device_count: 0,
+            },
+        );
+        self.record_high_water();
+
+        Ok(FreshMapReservation {
+            va,
+            paddr,
+            len,
+            state,
+            permission,
+            zero_kind,
+        })
+    }
+
+    /// Step 3 (success) of the 3-step `PendingZero` protocol: validates `receipt` and promotes
+    /// the reserved `PendingZero` entry to live `Mapped`, returning `Err((reservation, err))` on
+    /// mismatch so the caller can call [`Self::abort_fresh_pages`] without leaking `PendingZero`.
+    pub fn commit_fresh_pages(
+        &mut self,
+        reservation: FreshMapReservation,
+        receipt: ZeroedPhysicalReceipt,
+    ) -> Result<MappingChangeBatch, (FreshMapReservation, PageTableError)> {
+        if receipt.paddr != reservation.paddr
+            || receipt.len != reservation.len
+            || receipt.kind != reservation.zero_kind
+            || !self.matches_pending_zero(&reservation)
+        {
+            return Err((reservation, PageTableError::PendingZeroMismatch));
+        }
+
+        let epoch = match self.advance_epoch() {
+            Ok(ep) => ep,
+            Err(err) => return Err((reservation, err)),
+        };
+
+        let start = reservation.va.get();
+        let end = start.saturating_add(reservation.len.get());
+        if let Some(entry) = self.regions.get_mut(&start) {
+            entry.backing = RegionBacking::Mapped;
+        }
+        self.coalesce_range(start, end);
+
+        Ok(MappingChangeBatch {
+            new_epoch: epoch,
+            va_updates: vec![VaMappingUpdate::Map {
+                va_start: reservation.va,
+                len: reservation.len,
+                paddr: reservation.paddr,
+                perms: reservation.permission,
+            }],
+            physical_stamps: vec![(reservation.paddr, reservation.len)],
+        })
+    }
+
+    /// Step 3 (failure) of the 3-step `PendingZero` protocol: removes the `PendingZero` entry and
+    /// advances [`MappingEpochClock`] so no stale cached translation can survive the window.
+    pub fn abort_fresh_pages(
+        &mut self,
+        reservation: FreshMapReservation,
+    ) -> Result<MappingEpoch, PageTableError> {
+        if !self.matches_pending_zero(&reservation) {
+            return Err(PageTableError::PendingZeroMismatch);
+        }
+        let epoch = self.advance_epoch()?;
+        let _ = self.regions.remove(&reservation.va.get());
+        Ok(epoch)
+    }
+
+    /// Step 1 of heap growth (`svcSetHeapSize`): reserves the delta `[heap_base + old, heap_base + new)`
+    /// as `PendingZero { kind: HeapGrowthZero }` without yet updating `current_heap_size`.
+    pub fn begin_heap_growth(
+        &mut self,
+        new_size: ByteLen,
+        alloc_paddr: impl FnOnce(ByteLen) -> Option<GuestPAddr>,
+    ) -> Result<HeapGrowthReservation, PageTableError> {
+        if self.has_pending_zero_in_heap() {
+            return Err(PageTableError::HeapOperationInFlight);
+        }
+        if !new_size.get().is_multiple_of(HOS_REGION_ALIGNMENT) {
+            return Err(PageTableError::MisalignedSize {
+                size: new_size,
+                required_align: HOS_REGION_ALIGNMENT,
+            });
+        }
+        if new_size <= self.current_heap_size {
+            return Err(PageTableError::EmptyRange);
+        }
+        let effective_limit = self.heap_region.size.min(self.application_memory_limit);
+        if new_size > effective_limit {
+            return Err(PageTableError::OutOfMemory {
+                requested: new_size,
+                limit: effective_limit,
+            });
+        }
+
+        let Some(delta) = new_size.checked_sub(self.current_heap_size) else {
+            return Err(PageTableError::EmptyRange);
+        };
+        let Some(va) = self.heap_region.start.checked_add(self.current_heap_size) else {
+            return Err(PageTableError::AddressOverflow {
+                addr: self.heap_region.start,
+                len: self.current_heap_size,
+            });
+        };
+        let Some(paddr) = alloc_paddr(delta) else {
+            return Err(PageTableError::OutOfMemory {
+                requested: delta,
+                limit: effective_limit,
+            });
+        };
+
+        let inner = self.reserve_fresh_pages(
+            va,
+            paddr,
+            delta,
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+            KernelZeroKind::HeapGrowthZero,
+        )?;
+        Ok(HeapGrowthReservation {
+            old_size: self.current_heap_size,
+            new_size,
+            inner,
+        })
+    }
+
+    /// Step 3 (success) of heap growth: validates `current_heap_size == reservation.old_size` and
+    /// `receipt`, commits the delta range, and updates `current_heap_size`.
+    pub fn commit_heap_growth(
+        &mut self,
+        reservation: HeapGrowthReservation,
+        receipt: ZeroedPhysicalReceipt,
+    ) -> Result<(HeapResizeOutcome, MappingChangeBatch), (HeapGrowthReservation, PageTableError)>
+    {
+        if self.current_heap_size != reservation.old_size {
+            return Err((reservation, PageTableError::PendingZeroMismatch));
+        }
+        let batch = match self.commit_fresh_pages(reservation.inner, receipt) {
+            Ok(b) => b,
+            Err((inner, err)) => {
+                return Err((
+                    HeapGrowthReservation {
+                        old_size: reservation.old_size,
+                        new_size: reservation.new_size,
+                        inner,
+                    },
+                    err,
+                ));
+            }
+        };
+        self.current_heap_size = reservation.new_size;
+        Ok((
+            HeapResizeOutcome {
+                heap_base: self.heap_region.start,
+                old_size: reservation.old_size,
+                new_size: reservation.new_size,
+                epoch: batch.new_epoch,
+            },
+            batch,
+        ))
+    }
+
+    /// Step 3 (failure) of heap growth: removes the `PendingZero` delta, advances
+    /// [`MappingEpochClock`], and preserves `current_heap_size`.
+    pub fn abort_heap_growth(
+        &mut self,
+        reservation: HeapGrowthReservation,
+    ) -> Result<MappingEpoch, PageTableError> {
+        if self.current_heap_size != reservation.old_size {
+            return Err(PageTableError::PendingZeroMismatch);
+        }
+        self.abort_fresh_pages(reservation.inner)
+    }
+
+    /// Shrinks (or keeps equal) the heap without zeroing preserved pages.
+    ///
+    /// Rejects with [`PageTableError::HeapOperationInFlight`] while any `PendingZero` reservation
+    /// is active inside `heap_region`.
+    pub fn shrink_heap(
+        &mut self,
+        new_size: ByteLen,
+    ) -> Result<(HeapResizeOutcome, Option<MappingChangeBatch>), PageTableError> {
+        if self.has_pending_zero_in_heap() {
+            return Err(PageTableError::HeapOperationInFlight);
+        }
+        if !new_size.get().is_multiple_of(HOS_REGION_ALIGNMENT) {
+            return Err(PageTableError::MisalignedSize {
+                size: new_size,
+                required_align: HOS_REGION_ALIGNMENT,
+            });
+        }
+        if new_size > self.current_heap_size {
+            return Err(PageTableError::OutOfMemory {
+                requested: new_size,
+                limit: self.current_heap_size,
+            });
+        }
+
+        let old_size = self.current_heap_size;
+        if new_size == old_size {
+            return Ok((
+                HeapResizeOutcome {
+                    heap_base: self.heap_region.start,
+                    old_size,
+                    new_size,
+                    epoch: self.epoch(),
+                },
+                None,
+            ));
+        }
+
+        let Some(tail_len) = old_size.checked_sub(new_size) else {
+            return Err(PageTableError::EmptyRange);
+        };
+        let Some(tail_va) = self.heap_region.start.checked_add(new_size) else {
+            return Err(PageTableError::AddressOverflow {
+                addr: self.heap_region.start,
+                len: new_size,
+            });
+        };
+        let (tail_start, tail_end) = self.validate_page_aligned_range(tail_va, tail_len)?;
+        let runs = self.collect_mapped_runs(tail_start, tail_end)?;
+        for run in &runs {
+            if run.region.state != MemoryState::Normal
+                || (run.region.attribute.raw() & HEAP_SHRINK_FORBIDDEN_ATTRS) != 0
+            {
+                return Err(PageTableError::InvalidCurrentMemory {
+                    addr: tail_va,
+                    len: tail_len,
+                });
+            }
+        }
+
+        let projected = self
+            .regions
+            .len()
+            .saturating_add(self.boundary_split_growth(tail_start, tail_end))
+            .saturating_sub(runs.len());
+        self.check_capacity(projected)?;
+
+        let epoch = self.advance_epoch()?;
+        self.split_boundaries(tail_start, tail_end);
+        let mut physical_stamps = Vec::with_capacity(runs.len());
+        for run in &runs {
+            let _ = self.regions.remove(&run.va_start);
+            physical_stamps.push((run.paddr, ByteLen::new(run.len)));
+        }
+        self.current_heap_size = new_size;
+
+        Ok((
+            HeapResizeOutcome {
+                heap_base: self.heap_region.start,
+                old_size,
+                new_size,
+                epoch,
+            },
+            Some(MappingChangeBatch {
+                new_epoch: epoch,
+                va_updates: vec![VaMappingUpdate::Unmap {
+                    va_start: tail_va,
+                    len: tail_len,
+                }],
+                physical_stamps,
+            }),
+        ))
+    }
+
+    /// Translates `[addr, addr + len)` directly against live `Mapped` regions.
+    /// Any `PendingZero` entry is treated as `Unmapped`.
+    pub fn translate_va(
+        &self,
+        addr: GuestVAddr,
+        len: ByteLen,
+    ) -> Result<Vec<VaTranslation>, PageTableError> {
+        let Some(end) = addr.get().checked_add(len.get()) else {
+            return Err(PageTableError::AddressOverflow { addr, len });
+        };
+        if len.is_zero() {
+            return Ok(Vec::new());
+        }
+
+        let epoch = self.epoch();
+        let mut out: Vec<VaTranslation> = Vec::new();
+        let mut cursor = addr.get();
+
+        while cursor < end {
+            let Some((&r_start, &region)) = self.regions.range(..=cursor).next_back() else {
+                return Err(PageTableError::Unmapped {
+                    addr: GuestVAddr::new(cursor),
+                });
+            };
+            let r_end = r_start.saturating_add(region.len);
+            if r_end <= cursor || region.backing != RegionBacking::Mapped {
+                return Err(PageTableError::Unmapped {
+                    addr: GuestVAddr::new(cursor),
+                });
+            }
+
+            let offset = cursor.saturating_sub(r_start);
+            let seg_end = r_end.min(end);
+            let seg_len = seg_end.saturating_sub(cursor);
+            let Some(seg_paddr) = region.paddr.get().checked_add(offset) else {
+                return Err(PageTableError::PhysicalOverflow {
+                    paddr: region.paddr,
+                    len: ByteLen::new(offset),
+                });
+            };
+
+            if let Some(prev) = out.last_mut()
+                && prev.permission == region.permission
+                && prev.paddr.get().checked_add(prev.len.get()) == Some(seg_paddr)
+            {
+                prev.len = ByteLen::new(prev.len.get().saturating_add(seg_len));
+            } else {
+                out.push(VaTranslation {
+                    paddr: GuestPAddr::new(seg_paddr),
+                    len: ByteLen::new(seg_len),
+                    permission: region.permission,
+                    epoch,
+                });
+            }
+            cursor = seg_end;
+        }
+
+        Ok(out)
+    }
+
+    fn place_region(
+        cursor: &mut u64,
+        size: u64,
+        code_start: u64,
+        code_end: u64,
+    ) -> Result<RegionBounds, PageTableError> {
+        let Some(mut start) = ByteLen::new(*cursor)
+            .align_up(HOS_REGION_ALIGNMENT)
+            .map(ByteLen::get)
+        else {
+            return Err(PageTableError::OutOfAddressSpace {
+                addr: GuestVAddr::new(*cursor),
+                len: ByteLen::new(size),
+            });
+        };
+        let Some(mut end) = start.checked_add(size) else {
+            return Err(PageTableError::OutOfAddressSpace {
+                addr: GuestVAddr::new(start),
+                len: ByteLen::new(size),
+            });
+        };
+        if code_end.saturating_sub(start) != 0 && end.saturating_sub(code_start) != 0 {
+            let Some(after_code) = ByteLen::new(code_end)
+                .align_up(HOS_REGION_ALIGNMENT)
+                .map(ByteLen::get)
+            else {
+                return Err(PageTableError::OutOfAddressSpace {
+                    addr: GuestVAddr::new(code_end),
+                    len: ByteLen::new(size),
+                });
+            };
+            start = after_code;
+            let Some(new_end) = start.checked_add(size) else {
+                return Err(PageTableError::OutOfAddressSpace {
+                    addr: GuestVAddr::new(start),
+                    len: ByteLen::new(size),
+                });
+            };
+            end = new_end;
+        }
+        if end > HOS_VA_LIMIT_39 {
+            return Err(PageTableError::OutOfAddressSpace {
+                addr: GuestVAddr::new(start),
+                len: ByteLen::new(size),
+            });
+        }
+        *cursor = end;
+        Ok(RegionBounds::new(
+            GuestVAddr::new(start),
+            ByteLen::new(size),
+        ))
+    }
+
+    fn validate_page_aligned_range(
+        &self,
+        addr: GuestVAddr,
+        len: ByteLen,
+    ) -> Result<(u64, u64), PageTableError> {
+        if len.is_zero() {
+            return Err(PageTableError::EmptyRange);
+        }
+        let start = addr.get();
+        if (start & GUEST_PAGE_MASK) != 0 {
+            return Err(PageTableError::MisalignedAddress {
+                addr: start,
+                required_align: GUEST_PAGE_SIZE,
+            });
+        }
+        if (len.get() & GUEST_PAGE_MASK) != 0 {
+            return Err(PageTableError::MisalignedSize {
+                size: len,
+                required_align: GUEST_PAGE_SIZE,
+            });
+        }
+        let Some(end) = start.checked_add(len.get()) else {
+            return Err(PageTableError::AddressOverflow { addr, len });
+        };
+        if end > self.address_limit {
+            return Err(PageTableError::OutOfAddressSpace { addr, len });
+        }
+        Ok((start, end))
+    }
+
+    fn is_range_completely_free(&self, start: u64, end: u64) -> bool {
+        if let Some((&r_start, &r)) = self.regions.range(..start).next_back()
+            && r_start.saturating_add(r.len) > start
+        {
+            return false;
+        }
+        self.regions.range(start..end).next().is_none()
+    }
+
+    fn has_pending_zero_in_heap(&self) -> bool {
+        let heap_start = self.heap_region.start.get();
+        let heap_end = heap_start.saturating_add(self.heap_region.size.get());
+        self.regions
+            .range(heap_start..heap_end)
+            .any(|(_, r)| matches!(r.backing, RegionBacking::PendingZero { .. }))
+    }
+
+    fn matches_pending_zero(&self, res: &FreshMapReservation) -> bool {
+        let Some(&entry) = self.regions.get(&res.va.get()) else {
+            return false;
+        };
+        entry.backing
+            == RegionBacking::PendingZero {
+                kind: res.zero_kind,
+            }
+            && entry.len == res.len.get()
+            && entry.paddr == res.paddr
+            && entry.state == res.state
+            && entry.permission == res.permission
+    }
+
+    fn collect_mapped_runs(&self, start: u64, end: u64) -> Result<Vec<SubRun>, PageTableError> {
+        let mut runs = Vec::new();
+        let mut cursor = start;
+
+        while let Some(remaining) = end.checked_sub(cursor).and_then(NonZeroU64::new) {
+            let Some((&r_start, &region)) = self.regions.range(..=cursor).next_back() else {
+                return Err(PageTableError::InvalidCurrentMemory {
+                    addr: GuestVAddr::new(start),
+                    len: ByteLen::new(end.saturating_sub(start)),
+                });
+            };
+            let r_end = r_start.saturating_add(region.len);
+            if r_end <= cursor || region.backing != RegionBacking::Mapped {
+                return Err(PageTableError::InvalidCurrentMemory {
+                    addr: GuestVAddr::new(start),
+                    len: ByteLen::new(end.saturating_sub(start)),
+                });
+            }
+
+            let offset = cursor.saturating_sub(r_start);
+            let seg_len = r_end.saturating_sub(cursor).min(remaining.get());
+            let seg_paddr = GuestPAddr::new(region.paddr.get().saturating_add(offset));
+            runs.push(SubRun {
+                va_start: cursor,
+                len: seg_len,
+                paddr: seg_paddr,
+                region,
+            });
+            cursor = cursor.saturating_add(seg_len);
+        }
+
+        Ok(runs)
+    }
+
+    fn check_capacity(&mut self, projected: usize) -> Result<(), PageTableError> {
+        if projected > self.max_regions {
+            self.capacity_rejections = self.capacity_rejections.saturating_add(1);
+            return Err(PageTableError::CapacityExceeded {
+                max_regions: self.max_regions,
+            });
+        }
+        Ok(())
+    }
+
+    fn boundary_split_growth(&self, start: u64, end: u64) -> usize {
+        let mut growth = 0_usize;
+        if let Some((&r_start, &r)) = self.regions.range(..start).next_back()
+            && r_start.saturating_add(r.len) > start
+        {
+            growth = growth.saturating_add(1);
+        }
+        if let Some((&r_start, &r)) = self.regions.range(..end).next_back()
+            && r_start.saturating_add(r.len) > end
+        {
+            growth = growth.saturating_add(1);
+        }
+        growth
+    }
+
+    fn split_boundaries(&mut self, start: u64, end: u64) {
+        self.split_at(start);
+        self.split_at(end);
+    }
+
+    fn split_at(&mut self, split: u64) {
+        let Some((&r_start, &region)) = self.regions.range(..split).next_back() else {
+            return;
+        };
+        let r_end = r_start.saturating_add(region.len);
+        if r_end <= split {
+            return;
+        }
+        let left_len = split.saturating_sub(r_start);
+        let right_len = r_end.saturating_sub(split);
+        let left = VmRegion {
+            len: left_len,
+            ..region
+        };
+        let right = VmRegion {
+            len: right_len,
+            paddr: GuestPAddr::new(region.paddr.get().saturating_add(left_len)),
+            ..region
+        };
+        self.regions.insert(r_start, left);
+        self.regions.insert(split, right);
+    }
+
+    fn coalesce_range(&mut self, start: u64, end: u64) {
+        let mut cursor = self
+            .regions
+            .range(..start)
+            .next_back()
+            .map_or(start, |(&k, _)| k);
+
+        while let Some((&a_start, &a_reg)) = self.regions.range(cursor.min(end)..end).next() {
+            let a_end = a_start.saturating_add(a_reg.len);
+            if let Some(&b_reg) = self.regions.get(&a_end)
+                && Self::can_coalesce_internal(a_reg, b_reg)
+            {
+                let merged = VmRegion {
+                    len: a_reg.len.saturating_add(b_reg.len),
+                    ..a_reg
+                };
+                self.regions.insert(a_start, merged);
+                let _ = self.regions.remove(&a_end);
+                cursor = a_start;
+                continue;
+            }
+            cursor = a_end;
+        }
+    }
+
+    fn validate_alias_source_runs(
+        src_runs: &[SubRun],
+        src: GuestVAddr,
+        size: ByteLen,
+    ) -> Result<(), PageTableError> {
+        let Some(first_state) = src_runs.first().map(|r| r.region.state) else {
+            return Err(PageTableError::InvalidCurrentMemory {
+                addr: src,
+                len: size,
+            });
+        };
+        if !first_state.can_map_alias_source() {
+            return Err(PageTableError::InvalidCurrentMemory {
+                addr: src,
+                len: size,
+            });
+        }
+        for run in src_runs {
+            if run.region.state != first_state
+                || run.region.permission != MemoryPermission::READ_WRITE
+                || run.region.attribute != MemoryAttribute::NONE
+            {
+                return Err(PageTableError::InvalidCurrentMemory {
+                    addr: src,
+                    len: size,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    const fn same_visible_meta(a: VmRegion, b: VmRegion) -> bool {
+        (a.state as u32) == (b.state as u32)
+            && a.attribute.raw() == b.attribute.raw()
+            && a.permission.raw() == b.permission.raw()
+            && a.ipc_count == b.ipc_count
+            && a.device_count == b.device_count
+    }
+
+    const fn can_coalesce_internal(a: VmRegion, b: VmRegion) -> bool {
+        if !matches!(a.backing, RegionBacking::Mapped)
+            || !matches!(b.backing, RegionBacking::Mapped)
+        {
+            return false;
+        }
+        if !Self::same_visible_meta(a, b) {
+            return false;
+        }
+        match a.paddr.get().checked_add(a.len) {
+            Some(a_phys_end) => a_phys_end == b.paddr.get(),
+            None => false,
+        }
+    }
+
+    fn physical_runs_match(dst_runs: &[SubRun], src_runs: &[SubRun]) -> bool {
+        let mut d_idx = 0_usize;
+        let mut s_idx = 0_usize;
+        let mut d_off = 0_u64;
+        let mut s_off = 0_u64;
+
+        while let (Some(d), Some(s)) = (dst_runs.get(d_idx), src_runs.get(s_idx)) {
+            let d_rem = d.len.saturating_sub(d_off);
+            let s_rem = s.len.saturating_sub(s_off);
+            let step = d_rem.min(s_rem);
+            if d.paddr.get().saturating_add(d_off) != s.paddr.get().saturating_add(s_off) {
+                return false;
+            }
+            d_off = d_off.saturating_add(step);
+            s_off = s_off.saturating_add(step);
+            if d_off == d.len {
+                d_idx = d_idx.saturating_add(1);
+                d_off = 0;
+            }
+            if s_off == s.len {
+                s_idx = s_idx.saturating_add(1);
+                s_off = 0;
+            }
+        }
+        true
+    }
+
+    fn advance_epoch(&self) -> Result<MappingEpoch, PageTableError> {
+        self.clock
+            .advance()
+            .map_err(|_| PageTableError::EpochExhausted)
+    }
+
+    fn record_high_water(&mut self) {
+        self.high_water_regions = self.high_water_regions.max(self.regions.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_hw_spec::{DramLayout, PlatformFacts};
+    use viberden_memory_model::{KernelZeroKind, MappingEpochClock};
+    use viberden_types::{ByteLen, GuestPAddr, GuestVAddr, MappingEpoch, Platform};
+
+    use super::{
+        DEFAULT_MAX_VM_REGIONS, HOS_ASLR_START_39, HOS_REGION_ALIGNMENT, HOS_VA_BITS_39,
+        HOS_VA_LIMIT_39, KPageTable, PageTableConfig, PageTableError, ZeroedPhysicalReceipt,
+    };
+    use crate::memory_types::{
+        AddressSpaceKind, MemoryAttribute, MemoryPermission, MemoryState, RegionBounds,
+    };
+    use crate::published_table::{PublishedPageTable, VaTranslation};
+    use crate::result::ResultCode;
+
+    const GIB: u64 = 1_u64 << 30;
+
+    fn default_config(platform: PlatformFacts, dram_layout: DramLayout) -> PageTableConfig {
+        PageTableConfig {
+            address_space_kind: AddressSpaceKind::Bit64,
+            platform,
+            dram_layout,
+            code_range: RegionBounds::new(
+                GuestVAddr::new(HOS_ASLR_START_39),
+                ByteLen::new(0x0040_0000),
+            ),
+            max_regions: DEFAULT_MAX_VM_REGIONS,
+        }
+    }
+
+    fn map_and_commit(
+        pt: &mut KPageTable,
+        published: &mut PublishedPageTable,
+        va: u64,
+        paddr: u64,
+        len: u64,
+        state: MemoryState,
+        perm: MemoryPermission,
+    ) {
+        let res = pt
+            .reserve_fresh_pages(
+                GuestVAddr::new(va),
+                GuestPAddr::new(paddr),
+                ByteLen::new(len),
+                state,
+                perm,
+                KernelZeroKind::FreshAllocationZero,
+            )
+            .unwrap();
+        let receipt = ZeroedPhysicalReceipt {
+            paddr: res.paddr,
+            len: res.len,
+            kind: res.zero_kind,
+        };
+        let batch = pt.commit_fresh_pages(res, receipt).unwrap();
+        published.apply_batch(&batch);
+    }
+
+    #[test]
+    fn new_accepts_39bit_switch1_and_switch2_and_rejects_36bit_32bit_and_invalid_layouts() {
+        assert_eq!(HOS_VA_BITS_39, 39);
+        let clock = MappingEpochClock::new();
+
+        // Switch 1 4/6/8 GiB accepted.
+        for layout in [DramLayout::Gb4, DramLayout::Gb6, DramLayout::Gb8] {
+            let pt = KPageTable::new(
+                default_config(PlatformFacts::SWITCH1, layout),
+                clock.clone(),
+            )
+            .unwrap();
+            assert_eq!(pt.address_limit(), HOS_VA_LIMIT_39);
+            assert_eq!(pt.heap_region().size, ByteLen::new(8 * GIB));
+            assert_eq!(pt.alias_region().size, ByteLen::new(64 * GIB));
+            assert_eq!(pt.stack_region().size, ByteLen::new(2 * GIB));
+            assert_eq!(pt.kernel_map_region().size, ByteLen::new(64 * GIB));
+            assert_eq!(
+                pt.application_memory_limit(),
+                PlatformFacts::SWITCH1
+                    .application_memory_bytes(layout)
+                    .unwrap()
+            );
+        }
+
+        // Switch 2 12 GiB accepted.
+        let s2 = KPageTable::new(
+            default_config(PlatformFacts::SWITCH2, DramLayout::Gb12),
+            clock.clone(),
+        )
+        .unwrap();
+        assert_eq!(s2.heap_region().size, ByteLen::new(12 * GIB));
+        assert_eq!(s2.alias_region().size, ByteLen::new(96 * GIB));
+        assert_eq!(s2.code_region().start, GuestVAddr::new(HOS_ASLR_START_39));
+        assert_eq!(s2.clock().current(), MappingEpoch::ZERO);
+
+        // [D3] 36-bit A64 deprecated and 32-bit rejected fail-closed.
+        for (kind, bits) in [
+            (AddressSpaceKind::Bit64Deprecated, 36_u8),
+            (AddressSpaceKind::Bit32, 32),
+            (AddressSpaceKind::Bit32WithoutAlias, 32),
+        ] {
+            let mut cfg = default_config(PlatformFacts::SWITCH1, DramLayout::Gb4);
+            cfg.address_space_kind = kind;
+            let err = KPageTable::new(cfg, clock.clone()).unwrap_err();
+            assert_eq!(err, PageTableError::UnsupportedAddressSpace { kind, bits });
+            assert_eq!(err.to_result_code(), ResultCode::KERNEL_INVALID_COMBINATION);
+            assert!(err.to_string().contains("unsupported address space"));
+        }
+
+        // Invalid (Platform, DramLayout) pairs rejected fail-closed.
+        let err_s1_12 = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb12),
+            clock.clone(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_s1_12,
+            PageTableError::UnsupportedDramLayout {
+                platform: Platform::Switch1,
+                layout: DramLayout::Gb12,
+            }
+        );
+        let err_s2_4 = KPageTable::new(
+            default_config(PlatformFacts::SWITCH2, DramLayout::Gb4),
+            clock.clone(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_s2_4,
+            PageTableError::UnsupportedDramLayout {
+                platform: Platform::Switch2,
+                layout: DramLayout::Gb4,
+            }
+        );
+
+        // max_regions == 0 and invalid code_range rejected.
+        let mut zero_cap = default_config(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        zero_cap.max_regions = 0;
+        let err_cap = KPageTable::new(zero_cap, clock.clone()).unwrap_err();
+        assert_eq!(err_cap, PageTableError::InvalidMaxRegions);
+        assert_eq!(err_cap.to_result_code(), ResultCode::KERNEL_INVALID_SIZE);
+
+        let mut bad_code = default_config(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        bad_code.code_range = RegionBounds::new(GuestVAddr::new(0x1000), ByteLen::new(0x1000));
+        let err_code = KPageTable::new(bad_code, clock).unwrap_err();
+        assert_eq!(
+            err_code.to_result_code(),
+            ResultCode::KERNEL_INVALID_MEMORY_REGION
+        );
+    }
+
+    #[test]
+    fn query_memory_returns_full_free_gap_coalesced_mapped_and_inaccessible() {
+        let clock = MappingEpochClock::new();
+        let mut pt = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            clock,
+        )
+        .unwrap();
+        let mut published = PublishedPageTable::new(pt.epoch());
+
+        // Empty table: query_memory(0) and query_memory(0x1_0000) return full [0, 512 GiB) Free.
+        for addr in [0_u64, 0x1_0000] {
+            let (info, page) = pt.query_memory(GuestVAddr::new(addr));
+            assert_eq!(info.base_address, GuestVAddr::new(0));
+            assert_eq!(info.size, ByteLen::new(HOS_VA_LIMIT_39));
+            assert_eq!(info.state(), Some(MemoryState::Free));
+            assert_eq!(page.flags, 0);
+        }
+
+        // Map two disjoint regions A and B -> query in between returns full [A.end, B.start).
+        let heap = pt.heap_region().start.get();
+        let a_start = heap;
+        let b_start = heap + 0x10_0000;
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            a_start,
+            0x1000_0000,
+            0x2_0000,
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            b_start,
+            0x2000_0000,
+            0x1_0000,
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+        let (gap, _) = pt.query_memory(GuestVAddr::new(a_start + 0x5_0000));
+        assert_eq!(gap.base_address, GuestVAddr::new(a_start + 0x2_0000));
+        assert_eq!(gap.size, ByteLen::new(b_start - (a_start + 0x2_0000)));
+        assert_eq!(gap.state(), Some(MemoryState::Free));
+
+        // Adjacent Normal RW with discontinuous paddr -> coalesced by query_memory.
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            a_start + 0x2_0000,
+            0x5000_0000,
+            0x2_0000,
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+        let (coalesced, _) = pt.query_memory(GuestVAddr::new(a_start + 0x1_0000));
+        assert_eq!(coalesced.base_address, GuestVAddr::new(a_start));
+        assert_eq!(coalesced.size, ByteLen::new(0x4_0000));
+        assert_eq!(coalesced.state(), Some(MemoryState::Normal));
+        assert_eq!(coalesced.permission, MemoryPermission::READ_WRITE);
+
+        // Changing permission on the second half splits query_memory into two MemoryInfos.
+        let perm_batch = pt
+            .set_memory_permission(
+                GuestVAddr::new(a_start + 0x2_0000),
+                ByteLen::new(0x2_0000),
+                MemoryPermission::READ,
+            )
+            .unwrap();
+        published.apply_batch(&perm_batch);
+
+        let (left_info, _) = pt.query_memory(GuestVAddr::new(a_start));
+        assert_eq!(left_info.size, ByteLen::new(0x2_0000));
+        assert_eq!(left_info.permission, MemoryPermission::READ_WRITE);
+        let (right_info, _) = pt.query_memory(GuestVAddr::new(a_start + 0x2_0000));
+        assert_eq!(right_info.base_address, GuestVAddr::new(a_start + 0x2_0000));
+        assert_eq!(right_info.size, ByteLen::new(0x2_0000));
+        assert_eq!(right_info.permission, MemoryPermission::READ);
+
+        // Out-of-bounds addresses return Inaccessible [512 GiB, 2^64) without overflow.
+        for addr in [HOS_VA_LIMIT_39, u64::MAX] {
+            let (inacc, _) = pt.query_memory(GuestVAddr::new(addr));
+            assert_eq!(inacc.base_address, GuestVAddr::new(HOS_VA_LIMIT_39));
+            assert_eq!(
+                inacc.size,
+                ByteLen::new(0_u64.wrapping_sub(HOS_VA_LIMIT_39))
+            );
+            assert_eq!(inacc.state(), Some(MemoryState::Inaccessible));
+            assert_eq!(inacc.permission, MemoryPermission::NONE);
+        }
+    }
+
+    #[test]
+    fn pending_zero_protocol_hides_pages_until_commit_and_handles_reused_gpu_memory() {
+        let clock = MappingEpochClock::new();
+        let mut pt = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            clock,
+        )
+        .unwrap();
+        let mut published = PublishedPageTable::new(pt.epoch());
+        let va = pt.heap_region().start;
+        let paddr = GuestPAddr::new(0x8000_0000);
+        let len = ByteLen::new(0x4000);
+
+        // Simulate a reused GPU-producer backing buffer filled with non-zero bytes.
+        let mut mock_phys_ram = vec![0xA5_u8; 0x4000];
+
+        // Step 1: reserve_fresh_pages under KernelLock.
+        let res = pt
+            .reserve_fresh_pages(
+                va,
+                paddr,
+                len,
+                MemoryState::Normal,
+                MemoryPermission::READ_WRITE,
+                KernelZeroKind::FreshAllocationZero,
+            )
+            .unwrap();
+        assert_eq!(pt.stats().pending_zero_count, 1);
+
+        // Overlapping reservation is blocked.
+        let overlap_err = pt
+            .reserve_fresh_pages(
+                GuestVAddr::new(va.get() + 0x1000),
+                GuestPAddr::new(0x9000_0000),
+                ByteLen::new(0x1000),
+                MemoryState::Normal,
+                MemoryPermission::READ_WRITE,
+                KernelZeroKind::FreshAllocationZero,
+            )
+            .unwrap_err();
+        assert_eq!(
+            overlap_err.to_result_code(),
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+
+        // PendingZero is invisible to translate_va, query_memory, and PublishedPageTable.
+        assert_eq!(
+            pt.translate_va(va, len),
+            Err(PageTableError::Unmapped { addr: va })
+        );
+        assert_eq!(pt.query_memory(va).0.state(), Some(MemoryState::Free));
+        let mut out = Vec::new();
+        assert_eq!(
+            published.translate_range(va, len, &mut out),
+            Err(PageTableError::Unmapped { addr: va })
+        );
+
+        // Step 2: zero physical memory OUTSIDE KernelLock.
+        mock_phys_ram.fill(0);
+        let receipt = ZeroedPhysicalReceipt {
+            paddr: res.paddr,
+            len: res.len,
+            kind: res.zero_kind,
+        };
+
+        // Step 3: commit under KernelLock and publish batch.
+        let batch = pt.commit_fresh_pages(res, receipt).unwrap();
+        assert_eq!(pt.stats().pending_zero_count, 0);
+        published.apply_batch(&batch);
+        assert_eq!(published.current_epoch(), batch.new_epoch);
+
+        let ep = published.translate_range(va, len, &mut out).unwrap();
+        assert_eq!(ep, batch.new_epoch);
+        assert_eq!(
+            out,
+            vec![VaTranslation {
+                paddr,
+                len,
+                permission: MemoryPermission::READ_WRITE,
+                epoch: batch.new_epoch,
+            }]
+        );
+        assert_eq!(pt.translate_va(va, len).unwrap(), out);
+        assert!(mock_phys_ram.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn heap_growth_shrink_abort_and_in_flight_exclusion() {
+        let clock = MappingEpochClock::new();
+        let mut pt = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            clock,
+        )
+        .unwrap();
+        let mut published = PublishedPageTable::new(pt.epoch());
+        let step = ByteLen::new(HOS_REGION_ALIGNMENT);
+
+        // Grow heap 0 -> 2 MiB.
+        let res1 = pt
+            .begin_heap_growth(step, |_| Some(GuestPAddr::new(0x1000_0000)))
+            .unwrap();
+        assert_eq!(pt.current_heap_size(), ByteLen::ZERO);
+        assert_eq!(res1.inner.zero_kind, KernelZeroKind::HeapGrowthZero);
+
+        // While PendingZero is in flight, both shrink_heap and second begin_heap_growth fail.
+        let shrink_err = pt.shrink_heap(ByteLen::ZERO).unwrap_err();
+        assert_eq!(shrink_err, PageTableError::HeapOperationInFlight);
+        assert_eq!(
+            shrink_err.to_result_code(),
+            ResultCode::KERNEL_INVALID_STATE
+        );
+        let second_err = pt
+            .begin_heap_growth(ByteLen::new(HOS_REGION_ALIGNMENT * 2), |_| {
+                Some(GuestPAddr::new(0x2000_0000))
+            })
+            .unwrap_err();
+        assert_eq!(second_err, PageTableError::HeapOperationInFlight);
+
+        // Mismatched receipt returns Err((reservation, PendingZeroMismatch)) without leaking.
+        let bad_receipt = ZeroedPhysicalReceipt {
+            paddr: GuestPAddr::new(0xDEAD_0000),
+            len: res1.inner.len,
+            kind: res1.inner.zero_kind,
+        };
+        let (returned_res, err) = pt.commit_heap_growth(res1, bad_receipt).unwrap_err();
+        assert_eq!(err, PageTableError::PendingZeroMismatch);
+
+        // Commit with valid receipt succeeds.
+        let good_receipt = ZeroedPhysicalReceipt {
+            paddr: returned_res.inner.paddr,
+            len: returned_res.inner.len,
+            kind: returned_res.inner.zero_kind,
+        };
+        let (out1, batch1) = pt.commit_heap_growth(returned_res, good_receipt).unwrap();
+        published.apply_batch(&batch1);
+        assert_eq!(out1.old_size, ByteLen::ZERO);
+        assert_eq!(out1.new_size, step);
+        assert_eq!(pt.current_heap_size(), step);
+
+        // Start a second growth 2 MiB -> 4 MiB, then abort it (zeroing failed).
+        let res2 = pt
+            .begin_heap_growth(ByteLen::new(HOS_REGION_ALIGNMENT * 2), |_| {
+                Some(GuestPAddr::new(0x2000_0000))
+            })
+            .unwrap();
+        assert_eq!(
+            res2.inner.va,
+            GuestVAddr::new(pt.heap_region().start.get() + step.get())
+        );
+        let epoch_before_abort = pt.epoch();
+        let abort_epoch = pt.abort_heap_growth(res2).unwrap();
+        assert!(abort_epoch > epoch_before_abort);
+        assert_eq!(pt.current_heap_size(), step);
+        assert_eq!(pt.stats().pending_zero_count, 0);
+
+        // Grow 2 MiB -> 4 MiB and commit, then shrink back to 2 MiB (no-op shrink does not advance epoch).
+        let res3 = pt
+            .begin_heap_growth(ByteLen::new(HOS_REGION_ALIGNMENT * 2), |_| {
+                Some(GuestPAddr::new(0x2000_0000))
+            })
+            .unwrap();
+        let receipt3 = ZeroedPhysicalReceipt {
+            paddr: res3.inner.paddr,
+            len: res3.inner.len,
+            kind: res3.inner.zero_kind,
+        };
+        let (_, batch3) = pt.commit_heap_growth(res3, receipt3).unwrap();
+        published.apply_batch(&batch3);
+
+        let (noop_out, noop_batch) = pt
+            .shrink_heap(ByteLen::new(HOS_REGION_ALIGNMENT * 2))
+            .unwrap();
+        assert_eq!(noop_out.epoch, batch3.new_epoch);
+        assert!(noop_batch.is_none());
+
+        let (shrink_out, shrink_batch) = pt.shrink_heap(step).unwrap();
+        let shrink_batch = shrink_batch.unwrap();
+        published.apply_batch(&shrink_batch);
+        assert_eq!(shrink_out.new_size, step);
+        assert_eq!(pt.current_heap_size(), step);
+
+        // Preserved first 2 MiB remains mapped; removed tail is Unmapped.
+        let mut trans = Vec::new();
+        assert!(
+            published
+                .translate_range(pt.heap_region().start, step, &mut trans)
+                .is_ok()
+        );
+        assert_eq!(
+            published.translate_range(
+                GuestVAddr::new(pt.heap_region().start.get() + step.get()),
+                step,
+                &mut trans,
+            ),
+            Err(PageTableError::Unmapped {
+                addr: GuestVAddr::new(pt.heap_region().start.get() + step.get())
+            })
+        );
+    }
+
+    #[test]
+    fn map_and_unmap_memory_alias_enforce_stack_region_zero_bytes_and_validation() {
+        let clock = MappingEpochClock::new();
+        let mut pt = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            clock,
+        )
+        .unwrap();
+        let mut published = PublishedPageTable::new(pt.epoch());
+
+        let src = pt.heap_region().start;
+        let other_src = GuestVAddr::new(src.get() + 0x1_0000);
+        let dst = pt.stack_region().start;
+        let len = ByteLen::new(0x8000);
+
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            src.get(),
+            0x3000_0000,
+            len.get(),
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            other_src.get(),
+            0x4000_0000,
+            len.get(),
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+
+        // dst in alias_region or heap_region MUST be rejected with KERNEL_INVALID_MEMORY_REGION.
+        let ep_before = pt.epoch();
+        for bad_dst in [
+            pt.alias_region().start,
+            GuestVAddr::new(pt.heap_region().start.get() + 0x4_0000),
+        ] {
+            let err = pt.map_memory_alias(bad_dst, src, len).unwrap_err();
+            assert_eq!(
+                err.to_result_code(),
+                ResultCode::KERNEL_INVALID_MEMORY_REGION
+            );
+            let unmap_err = pt.unmap_memory_alias(bad_dst, src, len).unwrap_err();
+            assert_eq!(
+                unmap_err.to_result_code(),
+                ResultCode::KERNEL_INVALID_MEMORY_REGION
+            );
+        }
+        assert_eq!(pt.epoch(), ep_before);
+
+        // Valid map_memory_alias into stack_region: State::Stack, 0 zeroed bytes, src locked.
+        let (map_out, map_batch) = pt.map_memory_alias(dst, src, len).unwrap();
+        assert_eq!(map_out.zeroed_bytes, ByteLen::ZERO);
+        assert!(map_out.epoch > ep_before);
+        published.apply_batch(&map_batch);
+
+        let (dst_info, _) = pt.query_memory(dst);
+        assert_eq!(dst_info.state(), Some(MemoryState::Stack));
+        assert_eq!(dst_info.permission, MemoryPermission::READ_WRITE);
+        assert_eq!(dst_info.attribute, MemoryAttribute::NONE);
+
+        let (src_info, _) = pt.query_memory(src);
+        assert_eq!(src_info.permission, MemoryPermission::NONE);
+        assert_eq!(src_info.attribute, MemoryAttribute::LOCKED);
+
+        // Reprotecting locked src fails; unmapping with wrong src fails atomically.
+        assert_eq!(
+            pt.set_memory_permission(src, len, MemoryPermission::READ)
+                .unwrap_err()
+                .to_result_code(),
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+        let ep_before_bad_unmap = pt.epoch();
+        let wrong_src_err = pt.unmap_memory_alias(dst, other_src, len).unwrap_err();
+        assert_eq!(
+            wrong_src_err.to_result_code(),
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+        assert_eq!(pt.epoch(), ep_before_bad_unmap);
+
+        // Map second alias to test mismatched physical backing against a locked src.
+        let dst2 = GuestVAddr::new(dst.get() + 0x1_0000);
+        let (_, map_batch2) = pt.map_memory_alias(dst2, other_src, len).unwrap();
+        published.apply_batch(&map_batch2);
+        let mismatch_err = pt.unmap_memory_alias(dst, other_src, len).unwrap_err();
+        assert_eq!(
+            mismatch_err.to_result_code(),
+            ResultCode::KERNEL_INVALID_MEMORY_REGION
+        );
+
+        // Valid unmap_memory_alias restores src and removes dst with 0 zeroed bytes.
+        let (unmap_out, unmap_batch) = pt.unmap_memory_alias(dst, src, len).unwrap();
+        assert_eq!(unmap_out.zeroed_bytes, ByteLen::ZERO);
+        published.apply_batch(&unmap_batch);
+
+        assert_eq!(pt.query_memory(dst).0.state(), Some(MemoryState::Free));
+        let (restored, _) = pt.query_memory(src);
+        assert_eq!(restored.permission, MemoryPermission::READ_WRITE);
+        assert_eq!(restored.attribute, MemoryAttribute::NONE);
+    }
+
+    #[test]
+    fn permissions_and_attributes_validation() {
+        let clock = MappingEpochClock::new();
+        let mut pt = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            clock,
+        )
+        .unwrap();
+        let mut published = PublishedPageTable::new(pt.epoch());
+
+        let base = pt.heap_region().start;
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            base.get(),
+            0x1000_0000,
+            0x4000,
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+
+        // W^X permission rejection.
+        let wx = MemoryPermission::from_raw(
+            MemoryPermission::READ_WRITE.raw() | MemoryPermission::EXECUTE.raw(),
+        );
+        assert_eq!(
+            pt.set_memory_permission(base, ByteLen::new(0x1000), wx)
+                .unwrap_err()
+                .to_result_code(),
+            ResultCode::KERNEL_INVALID_NEW_MEMORY_PERMISSION
+        );
+
+        // set_memory_attribute: invalid (value & !mask), unknown bit, clearing PERMISSION_LOCKED.
+        assert_eq!(
+            pt.set_memory_attribute(
+                base,
+                ByteLen::new(0x1000),
+                MemoryAttribute::NONE,
+                MemoryAttribute::UNCACHED,
+            )
+            .unwrap_err()
+            .to_result_code(),
+            ResultCode::KERNEL_INVALID_COMBINATION
+        );
+        assert_eq!(
+            pt.set_memory_attribute(
+                base,
+                ByteLen::new(0x1000),
+                MemoryAttribute::LOCKED,
+                MemoryAttribute::LOCKED,
+            )
+            .unwrap_err()
+            .to_result_code(),
+            ResultCode::KERNEL_INVALID_COMBINATION
+        );
+        assert_eq!(
+            pt.set_memory_attribute(
+                base,
+                ByteLen::new(0x1000),
+                MemoryAttribute::PERMISSION_LOCKED,
+                MemoryAttribute::NONE,
+            )
+            .unwrap_err()
+            .to_result_code(),
+            ResultCode::KERNEL_INVALID_COMBINATION
+        );
+
+        // Setting UNCACHED + PERMISSION_LOCKED on [base, base + 0x1000) succeeds, then blocks reprotect.
+        let attr_batch = pt
+            .set_memory_attribute(
+                base,
+                ByteLen::new(0x1000),
+                MemoryAttribute::UNCACHED.with(MemoryAttribute::PERMISSION_LOCKED),
+                MemoryAttribute::UNCACHED.with(MemoryAttribute::PERMISSION_LOCKED),
+            )
+            .unwrap();
+        published.apply_batch(&attr_batch);
+        assert_eq!(
+            pt.query_memory(base).0.attribute,
+            MemoryAttribute::UNCACHED.with(MemoryAttribute::PERMISSION_LOCKED)
+        );
+        // Clearing UNCACHED while keeping PERMISSION_LOCKED works via (attr & !mask) | value.
+        let clear_uncached = pt
+            .set_memory_attribute(
+                base,
+                ByteLen::new(0x1000),
+                MemoryAttribute::UNCACHED,
+                MemoryAttribute::NONE,
+            )
+            .unwrap();
+        published.apply_batch(&clear_uncached);
+        assert_eq!(
+            pt.query_memory(base).0.attribute,
+            MemoryAttribute::PERMISSION_LOCKED
+        );
+        assert_eq!(
+            pt.set_memory_permission(base, ByteLen::new(0x1000), MemoryPermission::READ)
+                .unwrap_err()
+                .to_result_code(),
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+    }
+
+    #[test]
+    fn alignment_overflow_and_capacity_limits() {
+        let clock = MappingEpochClock::new();
+        let mut cfg = default_config(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        cfg.max_regions = 2;
+        let mut pt = KPageTable::new(cfg, clock).unwrap();
+        let mut published = PublishedPageTable::new(pt.epoch());
+
+        let base = pt.heap_region().start;
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            base.get(),
+            0x1000_0000,
+            0x4000,
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+
+        // Alignment, size == 0, and overflow rejections.
+        assert_eq!(
+            pt.set_memory_permission(
+                GuestVAddr::new(base.get() + 1),
+                ByteLen::new(0x1000),
+                MemoryPermission::READ,
+            )
+            .unwrap_err()
+            .to_result_code(),
+            ResultCode::KERNEL_INVALID_ADDRESS
+        );
+        assert_eq!(
+            pt.set_memory_permission(base, ByteLen::ZERO, MemoryPermission::READ)
+                .unwrap_err()
+                .to_result_code(),
+            ResultCode::KERNEL_INVALID_SIZE
+        );
+        assert_eq!(
+            pt.set_memory_permission(
+                GuestVAddr::new(u64::MAX - 0xFFF),
+                ByteLen::new(0x2000),
+                MemoryPermission::READ,
+            )
+            .unwrap_err()
+            .to_result_code(),
+            ResultCode::KERNEL_INVALID_ADDRESS
+        );
+
+        // Split into 2 regions, then verify 3rd region is rejected atomically.
+        let batch = pt
+            .set_memory_permission(base, ByteLen::new(0x1000), MemoryPermission::READ)
+            .unwrap();
+        published.apply_batch(&batch);
+
+        let cap_err = pt
+            .reserve_fresh_pages(
+                GuestVAddr::new(base.get() + 0x1_0000),
+                GuestPAddr::new(0x2000_0000),
+                ByteLen::new(0x1000),
+                MemoryState::Normal,
+                MemoryPermission::READ_WRITE,
+                KernelZeroKind::FreshAllocationZero,
+            )
+            .unwrap_err();
+        assert_eq!(cap_err, PageTableError::CapacityExceeded { max_regions: 2 });
+        assert_eq!(cap_err.to_result_code(), ResultCode::KERNEL_OUT_OF_MEMORY);
+        assert_eq!(pt.stats().capacity_rejections, 1);
+        assert_eq!(pt.stats().region_count, 2);
+        assert_eq!(pt.stats().high_water_regions, 2);
+    }
+
+    #[test]
+    fn can_contain_all_subregions_and_placement_around_code() {
+        let clock = MappingEpochClock::new();
+        // Place code right at HOS_ASLR_START_39 + 64 GiB so alias_region fits before code,
+        // and heap_region collides with code and jumps past code_end.
+        let mut cfg = default_config(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        cfg.code_range = RegionBounds::new(
+            GuestVAddr::new(HOS_ASLR_START_39 + 64 * GIB),
+            ByteLen::new(0x0040_0000),
+        );
+        let pt = KPageTable::new(cfg, clock.clone()).unwrap();
+        assert_eq!(pt.alias_region().start, GuestVAddr::new(HOS_ASLR_START_39));
+        assert!(pt.heap_region().start.get() >= cfg.code_range.end().unwrap().get());
+
+        let page = ByteLen::new(0x1000);
+        assert!(pt.can_contain(pt.stack_region().start, page, MemoryState::Stack));
+        assert!(pt.can_contain(pt.heap_region().start, page, MemoryState::Normal));
+        assert!(pt.can_contain(pt.code_region().start, page, MemoryState::Code));
+        assert!(pt.can_contain(pt.code_region().start, page, MemoryState::CodeData));
+        assert!(pt.can_contain(pt.alias_region().start, page, MemoryState::AliasCode));
+        assert!(pt.can_contain(pt.alias_region().start, page, MemoryState::AliasCodeData));
+        assert!(pt.can_contain(pt.kernel_map_region().start, page, MemoryState::ThreadLocal));
+        assert!(pt.can_contain(pt.kernel_map_region().start, page, MemoryState::Shared));
+        assert!(pt.can_contain(pt.kernel_map_region().start, page, MemoryState::Transferred));
+        assert!(pt.can_contain(
+            pt.kernel_map_region().start,
+            page,
+            MemoryState::SharedTransferred
+        ));
+        assert!(pt.can_contain(pt.kernel_map_region().start, page, MemoryState::Io));
+        assert!(!pt.can_contain(pt.heap_region().start, page, MemoryState::Free));
+
+        // Code range consuming 400 GiB from HOS_ASLR_START_39 leaves < 138 GiB -> OutOfAddressSpace.
+        let mut huge_code = default_config(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        huge_code.code_range =
+            RegionBounds::new(GuestVAddr::new(HOS_ASLR_START_39), ByteLen::new(400 * GIB));
+        let err = KPageTable::new(huge_code, clock).unwrap_err();
+        assert_eq!(
+            err.to_result_code(),
+            ResultCode::KERNEL_OUT_OF_ADDRESS_SPACE
+        );
+    }
+
+    #[test]
+    fn query_memory_left_expansion_exact_boundary_and_pending_zero_invisibility() {
+        let clock = MappingEpochClock::new();
+        let mut pt = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            clock,
+        )
+        .unwrap();
+        let mut published = PublishedPageTable::new(pt.epoch());
+        let base = pt.heap_region().start.get();
+
+        // PendingZero just before two adjacent discontinuous-paddr Mapped regions.
+        let _pz = pt
+            .reserve_fresh_pages(
+                GuestVAddr::new(base),
+                GuestPAddr::new(0x0800_0000),
+                ByteLen::new(0x1000),
+                MemoryState::Normal,
+                MemoryPermission::READ_WRITE,
+                KernelZeroKind::FreshAllocationZero,
+            )
+            .unwrap();
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            base + 0x1000,
+            0x1000_0000,
+            0x2000,
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            base + 0x3000,
+            0x5000_0000,
+            0x2000,
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+
+        // Querying in the second region expands left to base + 0x1000 and stops before PendingZero.
+        let (vis, _) = pt.query_memory(GuestVAddr::new(base + 0x4000));
+        assert_eq!(vis.base_address, GuestVAddr::new(base + 0x1000));
+        assert_eq!(vis.size, ByteLen::new(0x4000));
+
+        // Querying at the exact end of the mapped region returns Free (not Mapped).
+        let (after, _) = pt.query_memory(GuestVAddr::new(base + 0x5000));
+        assert_eq!(after.state(), Some(MemoryState::Free));
+        assert_eq!(after.base_address, GuestVAddr::new(base + 0x5000));
+
+        // Exact VA upper boundary (HOS_VA_LIMIT_39 - 0x1000, 0x1000) is accepted; past it fails.
+        let top = GuestVAddr::new(HOS_VA_LIMIT_39 - 0x1000);
+        let top_res = pt
+            .reserve_fresh_pages(
+                top,
+                GuestPAddr::new(0x6000_0000),
+                ByteLen::new(0x1000),
+                MemoryState::Normal,
+                MemoryPermission::READ_WRITE,
+                KernelZeroKind::FreshAllocationZero,
+            )
+            .unwrap();
+        let _ = pt.abort_fresh_pages(top_res).unwrap();
+        let oob = pt
+            .reserve_fresh_pages(
+                GuestVAddr::new(HOS_VA_LIMIT_39),
+                GuestPAddr::new(0x6000_0000),
+                ByteLen::new(0x1000),
+                MemoryState::Normal,
+                MemoryPermission::READ_WRITE,
+                KernelZeroKind::FreshAllocationZero,
+            )
+            .unwrap_err();
+        assert_eq!(
+            oob.to_result_code(),
+            ResultCode::KERNEL_OUT_OF_ADDRESS_SPACE
+        );
+    }
+
+    #[test]
+    fn alias_source_unmap_and_shrink_heap_reject_invalid_states() {
+        let clock = MappingEpochClock::new();
+        let mut pt = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            clock,
+        )
+        .unwrap();
+        let mut published = PublishedPageTable::new(pt.epoch());
+        let dst = pt.stack_region().start;
+        let code_va = pt.code_region().start;
+        let heap = pt.heap_region().start;
+
+        // Non-aliasable state (Code) rejected as map_memory_alias source.
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            code_va.get(),
+            0x0100_0000,
+            0x2000,
+            MemoryState::Code,
+            MemoryPermission::READ_EXECUTE,
+        );
+        assert_eq!(
+            pt.map_memory_alias(dst, code_va, ByteLen::new(0x2000))
+                .unwrap_err()
+                .to_result_code(),
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+
+        // Grow heap by 4 MiB so we can test alias source perms/attrs and shrink_heap on locked tail.
+        let res = pt
+            .begin_heap_growth(ByteLen::new(HOS_REGION_ALIGNMENT * 2), |_| {
+                Some(GuestPAddr::new(0x1000_0000))
+            })
+            .unwrap();
+        let (_, batch) = pt
+            .commit_heap_growth(
+                res,
+                ZeroedPhysicalReceipt {
+                    paddr: res.inner.paddr,
+                    len: res.inner.len,
+                    kind: res.inner.zero_kind,
+                },
+            )
+            .unwrap();
+        published.apply_batch(&batch);
+
+        // Source with READ (not RW) rejected; source with UNCACHED (not NONE) rejected.
+        let _ = pt
+            .set_memory_permission(heap, ByteLen::new(0x1000), MemoryPermission::READ)
+            .unwrap();
+        assert_eq!(
+            pt.map_memory_alias(dst, heap, ByteLen::new(0x1000))
+                .unwrap_err()
+                .to_result_code(),
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+        let unc_va = GuestVAddr::new(heap.get() + 0x1000);
+        let _ = pt
+            .set_memory_attribute(
+                unc_va,
+                ByteLen::new(0x1000),
+                MemoryAttribute::UNCACHED,
+                MemoryAttribute::UNCACHED,
+            )
+            .unwrap();
+        assert_eq!(
+            pt.map_memory_alias(dst, unc_va, ByteLen::new(0x1000))
+                .unwrap_err()
+                .to_result_code(),
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+
+        // Aliasing a page in the heap tail locks it and prevents shrink_heap.
+        let tail_va = GuestVAddr::new(heap.get() + HOS_REGION_ALIGNMENT);
+        let _ = pt
+            .map_memory_alias(dst, tail_va, ByteLen::new(0x1000))
+            .unwrap();
+        assert_eq!(
+            pt.shrink_heap(ByteLen::new(HOS_REGION_ALIGNMENT))
+                .unwrap_err()
+                .to_result_code(),
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+
+        // Heap growth exceeding application_memory_limit fails OutOfMemory.
+        let over_limit = ByteLen::new(3286 * 1024 * 1024);
+        assert_eq!(
+            pt.begin_heap_growth(over_limit, |_| Some(GuestPAddr::new(0x3000_0000)))
+                .unwrap_err()
+                .to_result_code(),
+            ResultCode::KERNEL_OUT_OF_MEMORY
+        );
+    }
+
+    #[test]
+    fn unmap_memory_alias_rejects_non_stack_dst_and_invalid_src() {
+        let clock = MappingEpochClock::new();
+        let mut pt = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            clock,
+        )
+        .unwrap();
+        let mut published = PublishedPageTable::new(pt.epoch());
+        let dst = pt.stack_region().start;
+        let code_va = pt.code_region().start;
+        let heap = pt.heap_region().start;
+
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            code_va.get(),
+            0x0100_0000,
+            0x1000,
+            MemoryState::Code,
+            MemoryPermission::READ_EXECUTE,
+        );
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            heap.get(),
+            0x1000_0000,
+            0x2000,
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+        let locked_src = GuestVAddr::new(heap.get() + 0x1000);
+        let _ = pt
+            .map_memory_alias(dst, locked_src, ByteLen::new(0x1000))
+            .unwrap();
+
+        // Unmap rejects non-Stack dst in stack_region and unlocked/wrong-state src.
+        let non_stack_dst = GuestVAddr::new(dst.get() + 0x1_0000);
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            non_stack_dst.get(),
+            0x2000_0000,
+            0x1000,
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+        assert_eq!(
+            pt.unmap_memory_alias(non_stack_dst, locked_src, ByteLen::new(0x1000))
+                .unwrap_err()
+                .to_result_code(),
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+        assert_eq!(
+            pt.unmap_memory_alias(dst, code_va, ByteLen::new(0x1000))
+                .unwrap_err()
+                .to_result_code(),
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+        assert_eq!(
+            pt.unmap_memory_alias(dst, heap, ByteLen::new(0x1000))
+                .unwrap_err()
+                .to_result_code(),
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+    }
+
+    #[test]
+    fn pending_zero_receipt_and_token_mismatch_checks() {
+        let clock = MappingEpochClock::new();
+        let mut pt = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            clock,
+        )
+        .unwrap();
+        let va = pt.heap_region().start;
+        let res = pt
+            .reserve_fresh_pages(
+                va,
+                GuestPAddr::new(0x1000_0000),
+                ByteLen::new(0x2000),
+                MemoryState::Normal,
+                MemoryPermission::READ_WRITE,
+                KernelZeroKind::FreshAllocationZero,
+            )
+            .unwrap();
+
+        // Wrong len and wrong zero_kind in receipt are rejected and return reservation.
+        let (res, err_len) = pt
+            .commit_fresh_pages(
+                res,
+                ZeroedPhysicalReceipt {
+                    paddr: res.paddr,
+                    len: ByteLen::new(0x1000),
+                    kind: res.zero_kind,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err_len, PageTableError::PendingZeroMismatch);
+
+        let (res, err_kind) = pt
+            .commit_fresh_pages(
+                res,
+                ZeroedPhysicalReceipt {
+                    paddr: res.paddr,
+                    len: res.len,
+                    kind: KernelZeroKind::HeapGrowthZero,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err_kind, PageTableError::PendingZeroMismatch);
+
+        // Altered reservation fields fail matches_pending_zero in abort_fresh_pages.
+        let mut bad = res;
+        bad.len = ByteLen::new(0x1000);
+        assert_eq!(
+            pt.abort_fresh_pages(bad),
+            Err(PageTableError::PendingZeroMismatch)
+        );
+        let mut bad = res;
+        bad.paddr = GuestPAddr::new(0x2000_0000);
+        assert_eq!(
+            pt.abort_fresh_pages(bad),
+            Err(PageTableError::PendingZeroMismatch)
+        );
+        let mut bad = res;
+        bad.state = MemoryState::CodeData;
+        assert_eq!(
+            pt.abort_fresh_pages(bad),
+            Err(PageTableError::PendingZeroMismatch)
+        );
+        let mut bad = res;
+        bad.permission = MemoryPermission::READ;
+        assert_eq!(
+            pt.abort_fresh_pages(bad),
+            Err(PageTableError::PendingZeroMismatch)
+        );
+
+        // Valid abort succeeds; second abort on the removed entry fails PendingZeroMismatch.
+        let _ = pt.abort_fresh_pages(res).unwrap();
+        assert_eq!(
+            pt.abort_fresh_pages(res),
+            Err(PageTableError::PendingZeroMismatch)
+        );
+    }
+
+    #[test]
+    fn coalescing_splitting_translate_va_and_capacity_boundaries() {
+        let clock = MappingEpochClock::new();
+        let mut cfg = default_config(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        cfg.max_regions = 2;
+        let mut pt = KPageTable::new(cfg, clock).unwrap();
+        let mut published = PublishedPageTable::new(pt.epoch());
+        let base = pt.heap_region().start.get();
+
+        // Commit two adjacent contiguous runs -> internal coalescing keeps region_count == 1.
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            base,
+            0x1000_0000,
+            0x2000,
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            base + 0x2000,
+            0x1000_2000,
+            0x2000,
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+        assert_eq!(pt.stats().region_count, 1);
+
+        // Middle split [base + 0x1000, base + 0x2000) needs 1 + 2 = 3 > max_regions (2) -> rejected.
+        let mid_err = pt
+            .set_memory_permission(
+                GuestVAddr::new(base + 0x1000),
+                ByteLen::new(0x1000),
+                MemoryPermission::READ,
+            )
+            .unwrap_err();
+        assert_eq!(mid_err, PageTableError::CapacityExceeded { max_regions: 2 });
+
+        // Edge split [base, base + 0x1000) needs 1 + 1 = 2 <= max_regions (2) -> succeeds.
+        let _ = pt
+            .set_memory_permission(
+                GuestVAddr::new(base),
+                ByteLen::new(0x1000),
+                MemoryPermission::READ,
+            )
+            .unwrap();
+        assert_eq!(pt.stats().region_count, 2);
+
+        // Verify split_at updated left.len, right.len, and right.paddr via translate_va.
+        let runs = pt
+            .translate_va(GuestVAddr::new(base), ByteLen::new(0x4000))
+            .unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].paddr, GuestPAddr::new(0x1000_0000));
+        assert_eq!(runs[0].len, ByteLen::new(0x1000));
+        assert_eq!(runs[0].permission, MemoryPermission::READ);
+        assert_eq!(runs[1].paddr, GuestPAddr::new(0x1000_1000));
+        assert_eq!(runs[1].len, ByteLen::new(0x3000));
+        assert_eq!(runs[1].permission, MemoryPermission::READ_WRITE);
+
+        // Restoring permission to READ_WRITE coalesces back into 1 region (high_water stays 2).
+        let _ = pt
+            .set_memory_permission(
+                GuestVAddr::new(base),
+                ByteLen::new(0x1000),
+                MemoryPermission::READ_WRITE,
+            )
+            .unwrap();
+        assert_eq!(pt.stats().region_count, 1);
+        assert_eq!(pt.stats().high_water_regions, 2);
+
+        // Discontinuous adjacent physical backing does NOT coalesce in KPageTable or translate_va.
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            base + 0x4000,
+            0x2000_0000,
+            0x1000,
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+        assert_eq!(pt.stats().region_count, 2);
+        let disc = pt
+            .translate_va(GuestVAddr::new(base), ByteLen::new(0x5000))
+            .unwrap();
+        assert_eq!(disc.len(), 2);
+        assert_eq!(disc[1].paddr, GuestPAddr::new(0x2000_0000));
+    }
+
+    #[test]
+    fn boundary_edge_cases_exact_limits_pending_zero_and_multi_run_alias() {
+        let clock = MappingEpochClock::new();
+
+        // 1. Exact HOS_VA_LIMIT_39 upper placement boundary in place_region.
+        let mut exact_va = default_config(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        exact_va.code_range = RegionBounds::new(
+            GuestVAddr::new(HOS_ASLR_START_39),
+            ByteLen::new(HOS_VA_LIMIT_39 - 138 * GIB - HOS_ASLR_START_39),
+        );
+        let exact_pt = KPageTable::new(exact_va, clock.clone()).unwrap();
+        assert_eq!(
+            exact_pt.kernel_map_region().end(),
+            Some(GuestVAddr::new(HOS_VA_LIMIT_39))
+        );
+
+        // 2. Exact effective_limit heap growth on Switch 1 6 GiB (4916 MiB is 2 MiB-aligned).
+        let mut gb6 = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb6),
+            clock.clone(),
+        )
+        .unwrap();
+        let exact_heap = ByteLen::new(4916 * 1024 * 1024);
+        let gb6_res = gb6
+            .begin_heap_growth(exact_heap, |_| Some(GuestPAddr::new(0x1000_0000)))
+            .unwrap();
+        let _ = gb6.abort_heap_growth(gb6_res).unwrap();
+
+        // 3. Exact-boundary set_memory_permission with max_regions == 2 and two adjacent regions
+        // (tests both r_end == start and r_end == end in boundary_split_growth == 0).
+        let mut exact_cfg = default_config(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        exact_cfg.max_regions = 2;
+        let mut one_pt = KPageTable::new(exact_cfg, clock).unwrap();
+        let mut one_pub = PublishedPageTable::new(one_pt.epoch());
+        let one_base = one_pt.heap_region().start;
+        map_and_commit(
+            &mut one_pt,
+            &mut one_pub,
+            one_base.get(),
+            0x1000_0000,
+            0x1000,
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+        map_and_commit(
+            &mut one_pt,
+            &mut one_pub,
+            one_base.get() + 0x1000,
+            0x5000_0000,
+            0x1000,
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+        let _ = one_pt
+            .set_memory_permission(
+                GuestVAddr::new(one_base.get() + 0x1000),
+                ByteLen::new(0x1000),
+                MemoryPermission::READ,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn pending_zero_non_coalescing_and_multi_run_alias() {
+        let clock = MappingEpochClock::new();
+        // collect_mapped_runs on PendingZero + gap, Mapped->PendingZero non-coalescing, and multi-run alias.
+        let mut pt = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            clock,
+        )
+        .unwrap();
+        let mut published = PublishedPageTable::new(pt.epoch());
+        let base = pt.heap_region().start.get();
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            base,
+            0x1000_0000,
+            0x1000,
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+        map_and_commit(
+            &mut pt,
+            &mut published,
+            base + 0x1000,
+            0x5000_0000,
+            0x1000,
+            MemoryState::Normal,
+            MemoryPermission::READ_WRITE,
+        );
+        // PendingZero immediately after Mapped must not coalesce and must fail collect_mapped_runs.
+        let pz = pt
+            .reserve_fresh_pages(
+                GuestVAddr::new(base + 0x2000),
+                GuestPAddr::new(0x5000_1000),
+                ByteLen::new(0x1000),
+                MemoryState::Normal,
+                MemoryPermission::READ_WRITE,
+                KernelZeroKind::FreshAllocationZero,
+            )
+            .unwrap();
+        assert_eq!(pt.stats().region_count, 3);
+        // Trigger coalesce_range on the Mapped region immediately preceding PendingZero:
+        // Mapped + PendingZero must NOT coalesce.
+        let _ = pt
+            .set_memory_permission(
+                GuestVAddr::new(base + 0x1000),
+                ByteLen::new(0x1000),
+                MemoryPermission::READ_WRITE,
+            )
+            .unwrap();
+        assert_eq!(pt.stats().region_count, 3);
+        assert_eq!(
+            pt.set_memory_permission(
+                GuestVAddr::new(base + 0x2000),
+                ByteLen::new(0x1000),
+                MemoryPermission::READ,
+            )
+            .unwrap_err()
+            .to_result_code(),
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+        // Gap right after PendingZero also fails collect_mapped_runs.
+        assert_eq!(
+            pt.set_memory_permission(
+                GuestVAddr::new(base + 0x4000),
+                ByteLen::new(0x1000),
+                MemoryPermission::READ,
+            )
+            .unwrap_err()
+            .to_result_code(),
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+        let _ = pt.abort_fresh_pages(pz).unwrap();
+
+        // Multi-run (discontinuous paddr) map_memory_alias + unmap_memory_alias.
+        let dst = pt.stack_region().start;
+        let (_, map_b) = pt
+            .map_memory_alias(dst, GuestVAddr::new(base), ByteLen::new(0x2000))
+            .unwrap();
+        published.apply_batch(&map_b);
+        let (_, unmap_b) = pt
+            .unmap_memory_alias(dst, GuestVAddr::new(base), ByteLen::new(0x2000))
+            .unwrap();
+        published.apply_batch(&unmap_b);
+        assert_eq!(
+            pt.query_memory(GuestVAddr::new(base)).0.permission,
+            MemoryPermission::READ_WRITE
+        );
+    }
+}

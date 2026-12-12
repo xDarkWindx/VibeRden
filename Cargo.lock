@@ -322,6 +322,7 @@ dependencies = [
 name = "viberden-hos"
 version = "0.1.0"
 dependencies = [
+ "viberden-hw-spec",
  "viberden-memory-model",
  "viberden-types",
 ]

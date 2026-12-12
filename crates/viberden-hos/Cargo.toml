@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+viberden-hw-spec = { path = "../viberden-hw-spec" }
 viberden-memory-model = { path = "../viberden-memory-model" }
 viberden-types = { path = "../viberden-types" }
 

@@ -1373,3 +1373,100 @@ fn verify_base_fp_nan_dn_and_msr_fpcr_mask_b1_d48() {
     assert_eq!(final_ctx.x[8], 0x07C8_9F00);
     assert_eq!(final_ctx.x[9], 0x0800_009F);
 }
+
+#[test]
+fn verify_base_fma_qnan_inf_zero_b1() {
+    // Exact Codex #38 [B1] differential test: ARMv8-A FPMulAdd returns DefaultNaN when the
+    // addend is qNaN and the product operands are (inf, 0) or (0, inf) — even with DN=0 —
+    // while preserving sNaN propagation and non-invalid-product qNaN payloads.
+    #[rustfmt::skip]
+    let insns: [u32; 12] = [
+        0xD51B_4401, // 0x1000: MSR   FPCR, X1               (DN=0)
+        0x1F02_0C20, // 0x1004: FMADD S0, S1, S2, S3         (inf*0 + qNaN -> DefaultNaN f32)
+        0x1F01_0C4A, // 0x1008: FMADD S10, S2, S1, S3        (0*inf + qNaN -> DefaultNaN f32)
+        0x1F02_0C8B, // 0x100C: FMADD S11, S4, S2, S3        (1*0 + qNaN -> preserves payload)
+        0x1F02_142C, // 0x1010: FMADD S12, S1, S2, S5        (inf*0 + sNaN -> quieted sNaN)
+        0x1F48_24E6, // 0x1014: FMADD D6, D7, D8, D9         (inf*0 + qNaN -> DefaultNaN f64)
+        0x1F47_250D, // 0x1018: FMADD D13, D8, D7, D9        (0*inf + qNaN -> DefaultNaN f64)
+        0x4E32_CE30, // 0x101C: FMLA  V16.4S, V17.4S, V18.4S (NEON 4S mixed lanes)
+        0x4E75_CE93, // 0x1020: FMLA  V19.2D, V20.2D, V21.2D (NEON 2D mixed lanes)
+        0xD51B_4402, // 0x1024: MSR   FPCR, X2               (DN=1)
+        0x1F02_0C8E, // 0x1028: FMADD S14, S4, S2, S3        (1*0 + qNaN with DN=1 -> DefaultNaN)
+        0xD400_0861, // 0x102C: SVC   #0x43
+    ];
+
+    let mut mem = OracleMemory::new();
+    mem.map_page(BASE_PC, PagePerms::RX);
+    mem.load_insns(BASE_PC, &insns)
+        .expect("load FMA qNaN inf*0 program");
+
+    let qnan_f32: u32 = 0x7FC1_2345;
+    let snan_f32: u32 = 0x7F81_2345;
+    let qnan_f64: u64 = 0x7FF8_1234_5678_9ABC;
+    let pack_4u32 = |a: u32, b: u32, c: u32, d: u32| -> u128 {
+        u128::from(a) | (u128::from(b) << 32) | (u128::from(c) << 64) | (u128::from(d) << 96)
+    };
+    let pack_2u64 = |a: u64, b: u64| -> u128 { u128::from(a) | (u128::from(b) << 64) };
+
+    let mut ctx = CpuContext {
+        pc: BASE_PC,
+        ..CpuContext::default()
+    };
+    ctx.x[1] = 0; // DN=0
+    ctx.x[2] = u64::from(Fpcr::DN_BIT); // DN=1
+    ctx.v[1] = u128::from(f32::INFINITY.to_bits());
+    ctx.v[2] = u128::from(0.0_f32.to_bits());
+    ctx.v[3] = u128::from(qnan_f32);
+    ctx.v[4] = u128::from(1.0_f32.to_bits());
+    ctx.v[5] = u128::from(snan_f32);
+    ctx.v[7] = u128::from(f64::INFINITY.to_bits());
+    ctx.v[8] = u128::from(0.0_f64.to_bits());
+    ctx.v[9] = u128::from(qnan_f64);
+    ctx.v[16] = pack_4u32(qnan_f32, qnan_f32, qnan_f32, qnan_f32);
+    ctx.v[17] = pack_4u32(
+        f32::INFINITY.to_bits(),
+        0.0_f32.to_bits(),
+        1.0_f32.to_bits(),
+        f32::NEG_INFINITY.to_bits(),
+    );
+    ctx.v[18] = pack_4u32(
+        0.0_f32.to_bits(),
+        f32::NEG_INFINITY.to_bits(),
+        0.0_f32.to_bits(),
+        (-0.0_f32).to_bits(),
+    );
+    ctx.v[19] = pack_2u64(qnan_f64, qnan_f64);
+    ctx.v[20] = pack_2u64(f64::INFINITY.to_bits(), 1.0_f64.to_bits());
+    ctx.v[21] = pack_2u64(0.0_f64.to_bits(), 0.0_f64.to_bits());
+
+    let policy = ComparePolicy {
+        fpsr_mask: 0x0800_0000, // QC only; FPSR.cumulative [7:0] excluded per NOT_COMPARED
+        ..ComparePolicy::x64_verify()
+    };
+    let (_mon_step, mut h_step) =
+        make_program_harness_with_policy(mem.clone(), &ctx, 0, 500, policy);
+    let (_mon_budget, mut h_budget) = make_program_harness_with_policy(mem, &ctx, 0, 500, policy);
+
+    let (step_sum, budget_sum) =
+        verify_step_vs_budget_equivalence(&mut h_step, &mut h_budget, 100, 500, |halt| {
+            matches!(halt, HaltReason::Svc { .. })
+        })
+        .expect("FMA qNaN + inf*0 lock-step and budget runs must match identically");
+
+    assert_eq!(step_sum.compared_steps, 12);
+    assert_eq!(step_sum.final_halt, HaltReason::Svc { imm: 0x43 });
+    assert_eq!(budget_sum.final_halt, HaltReason::Svc { imm: 0x43 });
+    let final_ctx = h_step.candidate().context().unwrap();
+    assert_eq!(final_ctx.v[0], 0x7FC0_0000);
+    assert_eq!(final_ctx.v[10], 0x7FC0_0000);
+    assert_eq!(final_ctx.v[11], u128::from(qnan_f32));
+    assert_eq!(final_ctx.v[12], u128::from(qnan_f32));
+    assert_eq!(final_ctx.v[6], 0x7FF8_0000_0000_0000);
+    assert_eq!(final_ctx.v[13], 0x7FF8_0000_0000_0000);
+    assert_eq!(
+        final_ctx.v[16],
+        pack_4u32(0x7FC0_0000, 0x7FC0_0000, qnan_f32, 0x7FC0_0000)
+    );
+    assert_eq!(final_ctx.v[19], pack_2u64(0x7FF8_0000_0000_0000, qnan_f64));
+    assert_eq!(final_ctx.v[14], 0x7FC0_0000);
+}

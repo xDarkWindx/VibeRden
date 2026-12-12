@@ -695,6 +695,7 @@ pub struct KernelState {
     debug_log: Vec<String>,
     named_ports: BTreeMap<String, KernelObjectHandle>,
     object_ref_counts: BTreeMap<KernelObjectHandle, u32>,
+    service_ref_counts: BTreeMap<KernelObjectHandle, u32>,
 }
 
 impl KernelState {
@@ -728,6 +729,7 @@ impl KernelState {
             debug_log: Vec::new(),
             named_ports: BTreeMap::new(),
             object_ref_counts: BTreeMap::new(),
+            service_ref_counts: BTreeMap::new(),
         })
     }
 
@@ -857,7 +859,8 @@ impl KernelState {
             .advance_tick(&mut self.objects, self.system_tick)
     }
 
-    /// Creates a new [`KEvent`] kernel object in the object store without inserting a guest handle.
+    /// Creates a new unowned/transferred [`KEvent`] kernel object in the object store without
+    /// inserting a guest handle. Reclaimed automatically once its last guest handle closes.
     pub fn create_event_object(
         &mut self,
         signaled: bool,
@@ -867,8 +870,25 @@ impl KernelState {
             .map_err(|_| ResultCode::KERNEL_OUT_OF_RESOURCE)
     }
 
-    /// Creates a new [`KSharedMemory`] kernel object in the object store without inserting a guest
-    /// handle.
+    /// Creates a new persistent service-owned [`KEvent`] kernel object with an initial service
+    /// reference count of `1`, consuming zero guest handle slots in `KHandleTable`.
+    ///
+    /// The object remains alive across guest `CloseHandle` and IPC rollbacks until both its
+    /// guest handle count and service reference count reach `0`.
+    pub fn create_owned_event_object(
+        &mut self,
+        signaled: bool,
+    ) -> Result<KernelObjectHandle, ResultCode> {
+        let obj_h = self
+            .objects
+            .insert(KObject::Event(KEvent::new(signaled)))
+            .map_err(|_| ResultCode::KERNEL_OUT_OF_RESOURCE)?;
+        self.service_ref_counts.insert(obj_h, 1);
+        Ok(obj_h)
+    }
+
+    /// Creates a new unowned/transferred [`KSharedMemory`] kernel object in the object store
+    /// without inserting a guest handle. Reclaimed automatically once its last guest handle closes.
     pub fn create_shared_memory_object(
         &mut self,
         shm: KSharedMemory,
@@ -878,7 +898,72 @@ impl KernelState {
             .map_err(|_| ResultCode::KERNEL_OUT_OF_RESOURCE)
     }
 
+    /// Creates a new persistent service-owned [`KSharedMemory`] kernel object with an initial
+    /// service reference count of `1`, consuming zero guest handle slots in `KHandleTable`.
+    ///
+    /// The object remains alive across guest `CloseHandle` and IPC rollbacks until both its
+    /// guest handle count and service reference count reach `0`.
+    pub fn create_owned_shared_memory_object(
+        &mut self,
+        shm: KSharedMemory,
+    ) -> Result<KernelObjectHandle, ResultCode> {
+        let obj_h = self
+            .objects
+            .insert(KObject::SharedMemory(shm))
+            .map_err(|_| ResultCode::KERNEL_OUT_OF_RESOURCE)?;
+        self.service_ref_counts.insert(obj_h, 1);
+        Ok(obj_h)
+    }
+
+    /// Returns the current persistent service reference count for `obj_h` (`0` if unowned).
+    #[must_use]
+    pub fn service_ref_count(&self, obj_h: KernelObjectHandle) -> u32 {
+        self.service_ref_counts.get(&obj_h).copied().unwrap_or(0)
+    }
+
+    /// Acquires an additional persistent service reference on a live kernel object.
+    pub fn acquire_service_ref(&mut self, obj_h: KernelObjectHandle) -> Result<(), ResultCode> {
+        if self.objects.get(obj_h).is_err() {
+            return Err(ResultCode::KERNEL_INVALID_HANDLE);
+        }
+        let next = self
+            .service_ref_count(obj_h)
+            .checked_add(1)
+            .ok_or(ResultCode::KERNEL_OUT_OF_RESOURCE)?;
+        self.service_ref_counts.insert(obj_h, next);
+        Ok(())
+    }
+
+    /// Releases one persistent service reference on `obj_h`.
+    ///
+    /// Fails closed with [`ResultCode::KERNEL_INVALID_HANDLE`] if `obj_h` has no active service
+    /// reference. Reclaims the object slot exact once and returns `Ok(true)` when both service and
+    /// guest reference counts reach `0`; otherwise leaves the object alive and returns `Ok(false)`.
+    pub fn release_service_ref(&mut self, obj_h: KernelObjectHandle) -> Result<bool, ResultCode> {
+        let Some(count) = self.service_ref_counts.get_mut(&obj_h) else {
+            return Err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        let Some(remaining) = count.checked_sub(1) else {
+            return Err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        if remaining == 0 {
+            let _ = self.service_ref_counts.remove(&obj_h);
+        } else {
+            *count = remaining;
+        }
+        let guest_refs = self.object_ref_counts.get(&obj_h).copied().unwrap_or(0);
+        if remaining == 0 && guest_refs == 0 {
+            let _ = self.reclaim_unreferenced_object(obj_h);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Creates an IPC-owned [`KClientSession`] (not backed by a `KClientPort`) in the object store.
+    ///
+    /// Prefer [`Self::create_and_insert_ipc_session`] so a handle-table exhaustion failure cannot
+    /// leave an uninserted session object in the kernel object store. If inserting the handle
+    /// separately fails, call [`Self::discard_uninserted_ipc_object`] to reclaim the slot.
     pub fn create_ipc_session(
         &mut self,
         port_name: impl Into<String>,
@@ -890,6 +975,41 @@ impl KernelState {
                 closed: false,
             }))
             .map_err(|_| ResultCode::KERNEL_OUT_OF_RESOURCE)
+    }
+
+    /// Transactionally creates an IPC-owned [`KClientSession`] and inserts its guest handle.
+    ///
+    /// If `KHandleTable` insertion fails (e.g. [`ResultCode::KERNEL_OUT_OF_HANDLES`]), the newly
+    /// allocated session object is immediately removed so the kernel object arena never leaks.
+    pub fn create_and_insert_ipc_session(
+        &mut self,
+        port_name: impl Into<String>,
+    ) -> Result<(KernelObjectHandle, GuestHandle), ResultCode> {
+        let sess_h = self.create_ipc_session(port_name)?;
+        match self.insert_guest_handle(sess_h) {
+            Ok(gh) => Ok((sess_h, gh)),
+            Err(e) => {
+                let _ = self.objects.remove(sess_h);
+                Err(e.to_result_code())
+            }
+        }
+    }
+
+    /// Reclaims an uninserted kernel object that has zero guest handles and zero service
+    /// references (e.g. after a separate `insert_ipc_handle` call failed).
+    pub fn discard_uninserted_ipc_object(
+        &mut self,
+        obj_h: KernelObjectHandle,
+    ) -> Result<(), ResultCode> {
+        if self.objects.get(obj_h).is_err() {
+            return Err(ResultCode::KERNEL_INVALID_HANDLE);
+        }
+        let guest_refs = self.object_ref_counts.get(&obj_h).copied().unwrap_or(0);
+        if guest_refs > 0 || self.service_ref_count(obj_h) > 0 {
+            return Err(ResultCode::KERNEL_INVALID_STATE);
+        }
+        let _ = self.objects.remove(obj_h);
+        Ok(())
     }
 
     /// Inserts a guest handle for an existing live kernel object, incrementing its reference count.
@@ -1574,6 +1694,30 @@ impl KernelState {
         }
 
         let _ = self.object_ref_counts.remove(&obj_h);
+        if self.service_ref_count(obj_h) > 0 {
+            return SvcResponse::ok(SvcPayload::None);
+        }
+
+        if let Some(session) = self.reclaim_unreferenced_object(obj_h) {
+            return SvcResponse {
+                result: ResultCode::SUCCESS,
+                payload: SvcPayload::None,
+                effect: SvcEffect::SessionClosed { session },
+                mapping_batch: None,
+            };
+        }
+
+        SvcResponse::ok(SvcPayload::None)
+    }
+
+    /// Reclaims a kernel object once both guest handle and service reference counts reach zero.
+    ///
+    /// Returns `Some(obj_h)` when a `KClientSession` was reclaimed so callers can emit
+    /// [`SvcEffect::SessionClosed`].
+    fn reclaim_unreferenced_object(
+        &mut self,
+        obj_h: KernelObjectHandle,
+    ) -> Option<KernelObjectHandle> {
         let mut reclaim_object = false;
         let mut decrement_port = None;
         let mut decrement_thread_quota = false;
@@ -1615,16 +1759,7 @@ impl KernelState {
             let _ = self.objects.remove(obj_h);
         }
 
-        if let Some(session) = closed_session {
-            return SvcResponse {
-                result: ResultCode::SUCCESS,
-                payload: SvcPayload::None,
-                effect: SvcEffect::SessionClosed { session },
-                mapping_batch: None,
-            };
-        }
-
-        SvcResponse::ok(SvcPayload::None)
+        closed_session
     }
 
     fn handle_connect_to_named_port(&mut self, name: &str) -> SvcResponse {
@@ -3721,5 +3856,328 @@ mod tests {
         assert!(k.objects().get(ipc_s2).is_err());
         // ipc_s3 still has one live guest handle (_ipc_s3_gh_b).
         assert!(k.objects().get(ipc_s3).is_ok());
+    }
+
+    #[test]
+    fn persistent_service_owned_event_lifecycle_both_orders_and_rollback() {
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let handles_before = k.handle_table().len();
+        let objects_before = k.objects().len();
+
+        // Creating a persistent service-owned event must NOT consume any guest handle slot.
+        let ev = k.create_owned_event_object(false).unwrap();
+        assert_eq!(k.handle_table().len(), handles_before);
+        assert_eq!(k.objects().len(), objects_before + 1);
+        assert_eq!(k.service_ref_count(ev), 1);
+
+        // First IPC delivery -> SignalEvent mutates state -> IPC rollback must keep event alive.
+        let h1 = k.insert_ipc_handle(ev).unwrap();
+        assert_eq!(k.handle_table().len(), handles_before + 1);
+        let sig_r = k.dispatch_svc(main_t, SvcRequest::SignalEvent { handle: h1.raw() }, None);
+        assert_eq!(sig_r.result, ResultCode::SUCCESS);
+        let dead = k.close_ipc_handles_rollback(&[h1]);
+        assert_eq!(dead, Vec::new());
+        assert_eq!(k.handle_table().len(), handles_before);
+        assert_eq!(k.service_ref_count(ev), 1);
+        assert!(matches!(
+            k.objects().get(ev),
+            Ok(crate::kernel_objects::KObject::Event(e)) if e.signaled
+        ));
+
+        // Second delivery -> guest CloseHandle must still preserve the event and its signaled state.
+        let h2 = k.insert_ipc_handle(ev).unwrap();
+        let close_r = k.dispatch_svc(main_t, SvcRequest::CloseHandle { handle: h2.raw() }, None);
+        assert_eq!(close_r.result, ResultCode::SUCCESS);
+        assert!(matches!(
+            k.objects().get(ev),
+            Ok(crate::kernel_objects::KObject::Event(e)) if e.signaled
+        ));
+
+        // Releasing the final service ref reclaims the object slot exact once.
+        assert_eq!(k.release_service_ref(ev), Ok(true));
+        assert_eq!(k.service_ref_count(ev), 0);
+        assert!(k.objects().get(ev).is_err());
+        assert_eq!(k.objects().len(), objects_before);
+        // Second release fails closed with KERNEL_INVALID_HANDLE.
+        assert_eq!(
+            k.release_service_ref(ev),
+            Err(ResultCode::KERNEL_INVALID_HANDLE)
+        );
+        // Acquiring a service ref on a stale handle also fails closed.
+        assert_eq!(
+            k.acquire_service_ref(ev),
+            Err(ResultCode::KERNEL_INVALID_HANDLE)
+        );
+
+        // Reverse order: release service ref while guest handle is live -> guest copy stays usable
+        // until CloseHandle reclaims the slot exact once.
+        let ev2 = k.create_owned_event_object(false).unwrap();
+        let gh2 = k.insert_ipc_handle(ev2).unwrap();
+        assert_eq!(k.release_service_ref(ev2), Ok(false));
+        assert_eq!(k.service_ref_count(ev2), 0);
+        assert!(k.objects().get(ev2).is_ok());
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::SignalEvent { handle: gh2.raw() }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert!(matches!(
+            k.objects().get(ev2),
+            Ok(crate::kernel_objects::KObject::Event(e)) if e.signaled
+        ));
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::CloseHandle { handle: gh2.raw() }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert!(k.objects().get(ev2).is_err());
+        assert_eq!(k.objects().len(), objects_before);
+
+        // Multiple service refs: acquire increments to 2; first release returns Ok(false),
+        // second release returns Ok(true) and reclaims.
+        let ev3 = k.create_owned_event_object(false).unwrap();
+        assert_eq!(k.acquire_service_ref(ev3), Ok(()));
+        assert_eq!(k.service_ref_count(ev3), 2);
+        assert_eq!(k.release_service_ref(ev3), Ok(false));
+        assert_eq!(k.service_ref_count(ev3), 1);
+        assert!(k.objects().get(ev3).is_ok());
+        assert_eq!(k.release_service_ref(ev3), Ok(true));
+        assert!(k.objects().get(ev3).is_err());
+        assert_eq!(k.objects().len(), objects_before);
+
+        // Service refcount overflow fails closed with KERNEL_OUT_OF_RESOURCE.
+        let ev4 = k.create_owned_event_object(false).unwrap();
+        k.service_ref_counts.insert(ev4, u32::MAX);
+        assert_eq!(
+            k.acquire_service_ref(ev4),
+            Err(ResultCode::KERNEL_OUT_OF_RESOURCE)
+        );
+        k.service_ref_counts.insert(ev4, 1);
+        assert_eq!(k.release_service_ref(ev4), Ok(true));
+    }
+
+    #[test]
+    fn persistent_service_owned_shared_memory_lifecycle_both_orders_and_rollback() {
+        use crate::kernel_objects::KSharedMemory;
+        use viberden_types::GuestPAddr;
+
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let page_size = ByteLen::new(0x1000);
+        let shm_desc = KSharedMemory {
+            paddr: GuestPAddr::new(0x2_1000_0000),
+            size: page_size,
+            owner_permission: MemoryPermission::READ_WRITE,
+            user_permission: MemoryPermission::READ,
+        };
+        let handles_before = k.handle_table().len();
+        let objects_before = k.objects().len();
+
+        let shm = k.create_owned_shared_memory_object(shm_desc).unwrap();
+        assert_eq!(k.handle_table().len(), handles_before);
+        assert_eq!(k.service_ref_count(shm), 1);
+
+        // Delivery 1 rolled back -> shared memory remains alive.
+        let h1 = k.insert_ipc_handle(shm).unwrap();
+        assert_eq!(k.close_ipc_handles_rollback(&[h1]), Vec::new());
+        assert!(k.objects().get(shm).is_ok());
+
+        // Delivery 2 mapped, unmapped, and closed -> shared memory still remains alive.
+        let h2 = k.insert_ipc_handle(shm).unwrap();
+        let shm_va = k.page_table().kernel_map_region().start;
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::MapSharedMemory {
+                    handle: h2.raw(),
+                    addr: shm_va,
+                    size: page_size,
+                    permission: MemoryPermission::READ,
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::UnmapSharedMemory {
+                    handle: h2.raw(),
+                    addr: shm_va,
+                    size: page_size,
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::CloseHandle { handle: h2.raw() }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert!(k.objects().get(shm).is_ok());
+
+        // Release service ref -> reclaimed exact once.
+        assert_eq!(k.release_service_ref(shm), Ok(true));
+        assert!(k.objects().get(shm).is_err());
+        assert_eq!(k.objects().len(), objects_before);
+        assert_eq!(
+            k.release_service_ref(shm),
+            Err(ResultCode::KERNEL_INVALID_HANDLE)
+        );
+
+        // Reverse order: release service ref while guest handle is live -> guest still maps/unmaps
+        // and CloseHandle reclaims the slot exact once.
+        let shm2 = k.create_owned_shared_memory_object(shm_desc).unwrap();
+        let gh2 = k.insert_ipc_handle(shm2).unwrap();
+        assert_eq!(k.release_service_ref(shm2), Ok(false));
+        assert!(k.objects().get(shm2).is_ok());
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::MapSharedMemory {
+                    handle: gh2.raw(),
+                    addr: shm_va,
+                    size: page_size,
+                    permission: MemoryPermission::READ,
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::UnmapSharedMemory {
+                    handle: gh2.raw(),
+                    addr: shm_va,
+                    size: page_size,
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::CloseHandle { handle: gh2.raw() }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert!(k.objects().get(shm2).is_err());
+        assert_eq!(k.objects().len(), objects_before);
+    }
+
+    #[test]
+    fn transactional_ipc_session_creation_prevents_arena_leak_and_discard_validates_state() {
+        let cfg = KernelConfig {
+            page_table: PageTableConfig {
+                address_space_kind: AddressSpaceKind::Bit64,
+                platform: PlatformFacts::SWITCH1,
+                dram_layout: DramLayout::Gb4,
+                code_range: RegionBounds::new(
+                    GuestVAddr::new(HOS_ASLR_START_39),
+                    ByteLen::new(0x40_0000),
+                ),
+                max_regions: DEFAULT_MAX_VM_REGIONS,
+            },
+            handle_table_size: 16,
+            max_kernel_objects: 32,
+            max_threads: 8,
+            program_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+            process_id: 99,
+        };
+        let mut k = KernelState::new(cfg, MappingEpochClock::new()).unwrap();
+        let main_t = k
+            .scheduler
+            .create_thread(
+                &mut k.objects,
+                ThreadCreateParams {
+                    entry: GuestVAddr::new(HOS_ASLR_START_39),
+                    arg: 0,
+                    stack_top: GuestVAddr::new(0x1_0000_0000),
+                    tls_addr: GuestVAddr::new(0x1_0001_0000),
+                    priority: 44,
+                    ideal_core: 0,
+                    affinity_mask: 0,
+                },
+            )
+            .unwrap();
+        k.active_thread_count = 1;
+
+        // Fill all 16 guest handle slots using the transactional helper.
+        let mut live_handles = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let (sess_h, gh) = k.create_and_insert_ipc_session("svc").unwrap();
+            assert!(k.objects().get(sess_h).is_ok());
+            live_handles.push((sess_h, gh));
+        }
+        assert_eq!(k.handle_table().len(), 16);
+        let objects_full = k.objects().len();
+
+        // Repeat 40 times (> max_kernel_objects = 32): every attempt must fail with
+        // KERNEL_OUT_OF_HANDLES and leave objects.len() completely unchanged (zero arena leak).
+        for _ in 0..40 {
+            assert_eq!(
+                k.create_and_insert_ipc_session("svc"),
+                Err(ResultCode::KERNEL_OUT_OF_HANDLES)
+            );
+            assert_eq!(k.objects().len(), objects_full);
+        }
+
+        // Manual two-step flow: create_ipc_session + failed insert_ipc_handle +
+        // discard_uninserted_ipc_object must free the uninserted slot.
+        let orphan = k.create_ipc_session("orphan").unwrap();
+        assert_eq!(k.objects().len(), objects_full + 1);
+        assert_eq!(
+            k.insert_ipc_handle(orphan),
+            Err(ResultCode::KERNEL_OUT_OF_HANDLES)
+        );
+        assert_eq!(k.discard_uninserted_ipc_object(orphan), Ok(()));
+        assert_eq!(k.objects().len(), objects_full);
+        assert!(k.objects().get(orphan).is_err());
+
+        // Stale handle rejected with KERNEL_INVALID_HANDLE.
+        assert_eq!(
+            k.discard_uninserted_ipc_object(orphan),
+            Err(ResultCode::KERNEL_INVALID_HANDLE)
+        );
+
+        // Object with live guest handle rejected with KERNEL_INVALID_STATE.
+        let (first_sess, first_gh) = live_handles[0];
+        assert_eq!(
+            k.discard_uninserted_ipc_object(first_sess),
+            Err(ResultCode::KERNEL_INVALID_STATE)
+        );
+        assert!(k.objects().get(first_sess).is_ok());
+
+        // Object with live service ref rejected with KERNEL_INVALID_STATE.
+        let owned_ev = k.create_owned_event_object(false).unwrap();
+        assert_eq!(
+            k.discard_uninserted_ipc_object(owned_ev),
+            Err(ResultCode::KERNEL_INVALID_STATE)
+        );
+        assert!(k.objects().get(owned_ev).is_ok());
+        assert_eq!(k.release_service_ref(owned_ev), Ok(true));
+
+        // Closing 1 guest handle frees a handle slot so the next transactional creation succeeds.
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::CloseHandle {
+                    handle: first_gh.raw(),
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let (new_sess, new_gh) = k.create_and_insert_ipc_session("svc").unwrap();
+        assert!(k.objects().get(new_sess).is_ok());
+        assert_eq!(
+            k.handle_table().resolve_without_pseudo(new_gh.raw()),
+            Ok(new_sess)
+        );
     }
 }

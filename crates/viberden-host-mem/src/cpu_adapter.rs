@@ -19,6 +19,25 @@ use crate::host_memory::{HostMemory, HostMemoryAccessGuard};
 
 const DC_ZVA_MASK: u64 = !63_u64;
 
+/// Maximum queued per-VA instruction-cache invalidation operations before promoting to a full
+/// instruction-cache clear (`[D3]`).
+pub const ICACHE_OP_QUEUE_CAP: usize = 64;
+
+/// Pending instruction-cache invalidation recorded by [`HostCpuMemoryAdapter::instruction_cache_op`]
+/// for consumption by the JIT core via [`HostCpuMemoryAdapter::drain_icache_ops`] (`[D3]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PendingIcacheOp {
+    /// `IC IVAU` aligned down to a 64-byte cache line (`[start, start + len)`).
+    Range {
+        /// 64-byte-aligned starting guest virtual address.
+        start: GuestVAddr,
+        /// Cache-line length in bytes (`64`).
+        len: ByteLen,
+    },
+    /// `IC IALLU` / `IC IALLUIS` or bounded-queue overflow promotion requiring a full cache clear.
+    InvalidateAll,
+}
+
 const fn map_access_err(
     err: GuestAccessError,
     fallback_addr: GuestVAddr,
@@ -68,6 +87,8 @@ pub struct HostCpuMemoryAdapter<'a, T, L> {
     cntpct_el0: u64,
     cntfrq_el0: u32,
     icache_invalidations: u64,
+    pending_icache_ops: Vec<PendingIcacheOp>,
+    needs_full_icache_clear: bool,
 }
 
 impl<'a, T, L> HostCpuMemoryAdapter<'a, T, L> {
@@ -87,6 +108,8 @@ impl<'a, T, L> HostCpuMemoryAdapter<'a, T, L> {
             cntpct_el0: 0,
             cntfrq_el0,
             icache_invalidations: 0,
+            pending_icache_ops: Vec::new(),
+            needs_full_icache_clear: false,
         })
     }
 
@@ -110,6 +133,27 @@ impl<'a, T, L> HostCpuMemoryAdapter<'a, T, L> {
     #[must_use]
     pub const fn icache_invalidations(&self) -> u64 {
         self.icache_invalidations
+    }
+
+    /// Drains all pending instruction-cache invalidation operations into `out` and resets the
+    /// adapter's pending state (`[D3]`).
+    ///
+    /// Returns `true` when a full instruction-cache clear is required (either from `IC IALLU` /
+    /// `IC IALLUIS` or from promoting a full 64-entry range queue without silent drops).
+    pub fn drain_icache_ops(&mut self, out: &mut Vec<PendingIcacheOp>) -> bool {
+        out.clear();
+        out.append(&mut self.pending_icache_ops);
+        let full_clear = self.needs_full_icache_clear;
+        self.needs_full_icache_clear = false;
+        full_clear
+    }
+
+    fn promote_to_full_icache_clear(&mut self) {
+        if !self.needs_full_icache_clear {
+            self.pending_icache_ops.clear();
+            self.pending_icache_ops.push(PendingIcacheOp::InvalidateAll);
+            self.needs_full_icache_clear = true;
+        }
     }
 
     /// Returns a shared reference to the underlying [`HostMemoryAccessGuard`].
@@ -313,8 +357,28 @@ impl<T: GuestAddressTranslator, L: ProducerLander> CpuEnv for HostCpuMemoryAdapt
         Ok(())
     }
 
-    fn instruction_cache_op(&mut self, _op: InstructionCacheOp, _addr: GuestVAddr) {
+    fn instruction_cache_op(&mut self, op: InstructionCacheOp, addr: GuestVAddr) {
         self.icache_invalidations = self.icache_invalidations.saturating_add(1);
+        match op {
+            InstructionCacheOp::InvalidateByVaToPoU => {
+                if self.needs_full_icache_clear {
+                    return;
+                }
+                if self.pending_icache_ops.len() >= ICACHE_OP_QUEUE_CAP {
+                    self.promote_to_full_icache_clear();
+                } else {
+                    let start = GuestVAddr::new(addr.get() & DC_ZVA_MASK);
+                    self.pending_icache_ops.push(PendingIcacheOp::Range {
+                        start,
+                        len: ByteLen::new(EXCLUSIVE_GRANULE_BYTES),
+                    });
+                }
+            }
+            InstructionCacheOp::InvalidateAllToPoU
+            | InstructionCacheOp::InvalidateAllToPoUInnerShareable => {
+                self.promote_to_full_icache_clear();
+            }
+        }
     }
 
     fn add_ticks(&mut self, ticks: u64) {

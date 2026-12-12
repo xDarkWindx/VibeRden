@@ -20,7 +20,7 @@ pub use coherence::{
     HostMemoryConfig, HostMemoryCounters, LandOutcome, LandRequest, NoopProducerLander,
     PreparedFlatMap, PreparedFlatUnmap, ProducerLander, SessionCoherenceGate,
 };
-pub use cpu_adapter::HostCpuMemoryAdapter;
+pub use cpu_adapter::{HostCpuMemoryAdapter, ICACHE_OP_QUEUE_CAP, PendingIcacheOp};
 pub use device_memory::DeviceMemory;
 pub use error::HostMemoryError;
 pub use exclusive::{

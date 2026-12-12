@@ -16,17 +16,24 @@ use viberden_types::cpu::{
 };
 use viberden_types::{
     BufferHandle, ByteLen, ContentEpoch, FrameId, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
-    GuestVAddr, HostPageSize, MappingEpoch, PageIndex, Platform, WorkSeq, WriterId,
+    GuestVAddr, HostPageIndex, HostPageSize, MappingEpoch, PageIndex, Platform, WorkSeq, WriterId,
 };
 
 use crate::coherence::has_mapping_epoch_headroom;
+use crate::fastmem::record_arena_release_failure_for_test;
 use crate::host_memory::{has_content_epoch_headroom, prevalidate_ledger_range};
+use crate::os_vm::to_usize;
 use crate::{
     AdmissionState, DeviceMemory, EXCLUSIVE_GRANULE_BYTES, ExclusiveCommitHook,
-    ExclusiveReservation, FlatGuestMap, GuestAddressTranslator, GuestPagePerms,
-    HostCpuMemoryAdapter, HostMemory, HostMemoryConfig, HostMemoryError, LandOutcome, LandRequest,
-    NoopProducerLander, PhysicalExclusiveMonitor, PreparedFlatMap, PreparedFlatUnmap,
-    ProducerLander, ProducerScratchPool,
+    ExclusiveReservation, FastmemArena, FlatGuestMap, GuestAddressTranslator, GuestPagePerms,
+    HostCpuMemoryAdapter, HostMemory, HostMemoryConfig, HostMemoryError, HostPageProtectionTable,
+    HostPageTransition, ICACHE_OP_QUEUE_CAP, LandOutcome, LandRequest, MAX_ADDRESS_SPACE_BITS,
+    MIN_ADDRESS_SPACE_BITS, NoopProducerLander, OsVmError, PendingIcacheOp,
+    PhysicalExclusiveMonitor, PreparedFlatMap, PreparedFlatUnmap, ProducerLander,
+    ProducerScratchPool, VmProtect, arena_release_failures, live_arena_count,
+    probe_allocation_granularity, probe_host_page_size, validate_address_space_bits,
+    validate_aligned_range, validate_allocation_granularity, validate_byte_range,
+    validate_probed_page_size,
 };
 
 const PAGE: u64 = GUEST_PAGE_SIZE;
@@ -2669,27 +2676,31 @@ fn b8_apply_mapping_change_two_phase_atomic_prepare_commit() {
             .is_err()
     );
 
-    // Valid two-phase map of 2 contiguous pages commits both PageLedger and FlatGuestMap.
+    // Valid two-phase map of 2 contiguous pages commits both PageLedger and FlatGuestMap with
+    // matching MappingEpoch (0 -> 1, #14).
+    let map_epoch = MappingEpoch::new(1);
     host.apply_mapping_change(
         &[(p0, ByteLen::new(PAGE.saturating_mul(2)))],
-        MappingEpoch::new(2),
+        map_epoch,
         |t| t.prepare_map_pages(v0, p0, 2, GuestPagePerms::READ_WRITE),
-        |_, prepared| {
-            let _ = prepared.commit();
-        },
+        |_, prepared| assert_eq!(prepared.commit(), map_epoch),
     )
     .unwrap();
-    let snap0 = host
-        .with_ledger_mut(|l| l.page_snapshot(PageIndex::new(0)).unwrap())
+    let (e0, e1) = host
+        .with_ledger_mut(|l| {
+            (
+                l.page_snapshot(PageIndex::new(0)).unwrap().mapping_epoch,
+                l.page_snapshot(PageIndex::new(1)).unwrap().mapping_epoch,
+            )
+        })
         .unwrap();
-    let snap1 = host
-        .with_ledger_mut(|l| l.page_snapshot(PageIndex::new(1)).unwrap())
-        .unwrap();
-    assert_eq!(snap0.mapping_epoch, MappingEpoch::new(2));
-    assert_eq!(snap1.mapping_epoch, MappingEpoch::new(2));
-    host.translator()
+    assert_eq!((e0, e1), (map_epoch, map_epoch));
+    assert_eq!(host.translator().current_mapping_epoch(), map_epoch);
+    let tr_epoch = host
+        .translator()
         .translate_range(v0, ByteLen::new(PAGE.saturating_mul(2)), &mut segs)
         .unwrap();
+    assert_eq!(tr_epoch, map_epoch);
     assert_eq!(segs.len(), 1);
     assert_eq!(segs.first().map(|s| s.paddr), Some(p0));
     host.translator()
@@ -2697,20 +2708,25 @@ fn b8_apply_mapping_change_two_phase_atomic_prepare_commit() {
         .unwrap();
     assert_eq!(segs.first().map(|s| s.paddr), Some(p1));
 
-    // Valid two-phase unmap commits both PageLedger and FlatGuestMap coherently.
+    // Valid two-phase unmap commits both PageLedger and FlatGuestMap coherently (1 -> 2, #14).
+    let unmap_epoch = MappingEpoch::new(2);
     host.apply_mapping_change(
         &[(p0, ByteLen::new(PAGE.saturating_mul(2)))],
-        MappingEpoch::new(3),
+        unmap_epoch,
         |t| -> Result<PreparedFlatUnmap<'_>, HostMemoryError> { t.prepare_unmap_pages(v0, 2) },
-        |_, prepared| {
-            let _ = prepared.commit();
-        },
+        |_, prepared| assert_eq!(prepared.commit(), unmap_epoch),
     )
     .unwrap();
-    let snap0_unmapped = host
-        .with_ledger_mut(|l| l.page_snapshot(PageIndex::new(0)).unwrap())
+    let (u0, u1) = host
+        .with_ledger_mut(|l| {
+            (
+                l.page_snapshot(PageIndex::new(0)).unwrap().mapping_epoch,
+                l.page_snapshot(PageIndex::new(1)).unwrap().mapping_epoch,
+            )
+        })
         .unwrap();
-    assert_eq!(snap0_unmapped.mapping_epoch, MappingEpoch::new(3));
+    assert_eq!((u0, u1), (unmap_epoch, unmap_epoch));
+    assert_eq!(host.translator().current_mapping_epoch(), unmap_epoch);
     assert!(
         host.translator()
             .translate_range(v0, ByteLen::new(4), &mut segs)
@@ -2764,4 +2780,637 @@ fn d_flat_guest_map_unmap_pages_overflow_is_atomic() {
         .unwrap();
     assert_eq!(segs.len(), 1);
     assert_eq!(segs.first().map(|s| s.paddr), Some(p0));
+}
+
+fn assert_send_sync_debug_static<T: Send + Sync + std::fmt::Debug + 'static>() {}
+
+/// `1.3.1c`: OS page size and allocation granularity probing + pure `os_vm` validators.
+#[test]
+fn os_vm_probing_and_pure_validators() {
+    let page_size = probe_host_page_size().unwrap();
+    assert!(page_size.get() >= GUEST_PAGE_SIZE);
+    assert!(page_size.get().is_power_of_two());
+
+    let gran = probe_allocation_granularity().unwrap();
+    assert!(gran >= page_size.get());
+    assert!(gran.is_power_of_two());
+
+    // VmProtect predicates and lattice.
+    assert!(!VmProtect::NoAccess.is_readable());
+    assert!(!VmProtect::NoAccess.is_writable());
+    assert!(VmProtect::ReadOnly.is_readable());
+    assert!(!VmProtect::ReadOnly.is_writable());
+    assert!(VmProtect::ReadWrite.is_readable());
+    assert!(VmProtect::ReadWrite.is_writable());
+
+    assert_eq!(
+        VmProtect::NoAccess.most_restrictive(VmProtect::ReadWrite),
+        VmProtect::NoAccess
+    );
+    assert_eq!(
+        VmProtect::ReadWrite.most_restrictive(VmProtect::NoAccess),
+        VmProtect::NoAccess
+    );
+    assert_eq!(
+        VmProtect::ReadOnly.most_restrictive(VmProtect::ReadWrite),
+        VmProtect::ReadOnly
+    );
+    assert_eq!(
+        VmProtect::ReadWrite.most_restrictive(VmProtect::ReadOnly),
+        VmProtect::ReadOnly
+    );
+    assert_eq!(
+        VmProtect::ReadWrite.most_restrictive(VmProtect::ReadWrite),
+        VmProtect::ReadWrite
+    );
+
+    assert_eq!(
+        VmProtect::from_guest_perms(GuestPagePerms::NONE),
+        VmProtect::NoAccess
+    );
+    assert_eq!(
+        VmProtect::from_guest_perms(GuestPagePerms {
+            read: false,
+            write: true,
+            execute: false,
+        }),
+        VmProtect::NoAccess
+    );
+    assert_eq!(
+        VmProtect::from_guest_perms(GuestPagePerms::READ_ONLY),
+        VmProtect::ReadOnly
+    );
+    assert_eq!(
+        VmProtect::from_guest_perms(GuestPagePerms::READ_EXECUTE),
+        VmProtect::ReadOnly
+    );
+    assert_eq!(
+        VmProtect::from_guest_perms(GuestPagePerms::READ_WRITE),
+        VmProtect::ReadWrite
+    );
+
+    // Address space bit width validation.
+}
+
+/// `1.3.1c`: pure `os_vm` bit-width, page-size, and allocation granularity validators.
+#[test]
+fn os_vm_bit_width_and_page_validators() {
+    assert_eq!(
+        validate_address_space_bits(MIN_ADDRESS_SPACE_BITS.saturating_sub(1)),
+        Err(OsVmError::InvalidAddressSpaceBits { bits: 11 })
+    );
+    assert_eq!(
+        validate_address_space_bits(MIN_ADDRESS_SPACE_BITS),
+        Ok(4096)
+    );
+    assert_eq!(validate_address_space_bits(16), Ok(65_536));
+    assert_eq!(
+        validate_address_space_bits(MAX_ADDRESS_SPACE_BITS),
+        Ok(1_u64 << 48)
+    );
+    assert_eq!(
+        validate_address_space_bits(MAX_ADDRESS_SPACE_BITS.saturating_add(1)),
+        Err(OsVmError::InvalidAddressSpaceBits { bits: 49 })
+    );
+
+    // Page size and allocation granularity validators.
+    assert_eq!(
+        validate_probed_page_size(0),
+        Err(OsVmError::InvalidPageSize { reported_bytes: 0 })
+    );
+    assert_eq!(
+        validate_probed_page_size(2048),
+        Err(OsVmError::InvalidPageSize {
+            reported_bytes: 2048
+        })
+    );
+    assert_eq!(
+        validate_probed_page_size(6144),
+        Err(OsVmError::InvalidPageSize {
+            reported_bytes: 6144
+        })
+    );
+    let ps_4k = validate_probed_page_size(4096).unwrap();
+    assert_eq!(ps_4k.get(), 4096);
+    assert_eq!(validate_probed_page_size(16_384).unwrap().get(), 16_384);
+    assert_eq!(validate_probed_page_size(65_536).unwrap().get(), 65_536);
+
+    assert_eq!(
+        validate_allocation_granularity(2048, ps_4k),
+        Err(OsVmError::InvalidAllocationGranularity {
+            reported_bytes: 2048,
+            host_page_size: 4096,
+        })
+    );
+    assert_eq!(
+        validate_allocation_granularity(12_288, ps_4k),
+        Err(OsVmError::InvalidAllocationGranularity {
+            reported_bytes: 12_288,
+            host_page_size: 4096,
+        })
+    );
+    assert_eq!(validate_allocation_granularity(4096, ps_4k), Ok(4096));
+    assert_eq!(validate_allocation_granularity(65_536, ps_4k), Ok(65_536));
+}
+
+/// `1.3.1c`: `validate_aligned_range`, `validate_byte_range`, `to_usize`, and `OsVmError` Display.
+#[test]
+fn os_vm_aligned_byte_ranges_and_error_display() {
+    // Aligned range validation.
+    assert_eq!(
+        validate_aligned_range(0, 0, 4096, 65_536),
+        Err(OsVmError::ZeroLength)
+    );
+    assert_eq!(
+        validate_aligned_range(0, 4096, 0, 65_536),
+        Err(OsVmError::MisalignedRange {
+            offset: 0,
+            len: 4096,
+            align: 0,
+        })
+    );
+    assert_eq!(
+        validate_aligned_range(0, 4096, 6144, 65_536),
+        Err(OsVmError::MisalignedRange {
+            offset: 0,
+            len: 4096,
+            align: 6144,
+        })
+    );
+    assert_eq!(
+        validate_aligned_range(1, 4096, 4096, 65_536),
+        Err(OsVmError::MisalignedRange {
+            offset: 1,
+            len: 4096,
+            align: 4096,
+        })
+    );
+    assert_eq!(
+        validate_aligned_range(4096, 1024, 4096, 65_536),
+        Err(OsVmError::MisalignedRange {
+            offset: 4096,
+            len: 1024,
+            align: 4096,
+        })
+    );
+    assert_eq!(
+        validate_aligned_range(u64::MAX.saturating_sub(4095), 4096, 4096, u64::MAX),
+        Err(OsVmError::RangeOverflow {
+            offset: u64::MAX.saturating_sub(4095),
+            len: 4096,
+        })
+    );
+    assert_eq!(
+        validate_aligned_range(65_536, 4096, 4096, 65_536),
+        Err(OsVmError::OutOfBounds {
+            offset: 65_536,
+            len: 4096,
+            arena_size: 65_536,
+        })
+    );
+    assert_eq!(validate_aligned_range(0, 65_536, 4096, 65_536), Ok(65_536));
+    assert_eq!(validate_aligned_range(4096, 8192, 4096, 65_536), Ok(12_288));
+
+    // Byte range validation and usize conversion.
+    assert_eq!(validate_byte_range(65_536, 0, 65_536), Ok(65_536));
+    assert_eq!(
+        validate_byte_range(65_537, 0, 65_536),
+        Err(OsVmError::OutOfBounds {
+            offset: 65_537,
+            len: 0,
+            arena_size: 65_536,
+        })
+    );
+    assert_eq!(
+        validate_byte_range(u64::MAX, 1, u64::MAX),
+        Err(OsVmError::RangeOverflow {
+            offset: u64::MAX,
+            len: 1,
+        })
+    );
+    assert_eq!(validate_byte_range(10, 20, 30), Ok(30));
+    assert_eq!(to_usize(4096), Ok(4096));
+}
+
+/// `1.3.1c`: `OsVmError` `Display` produces non-empty diagnostics for every variant.
+#[test]
+fn os_vm_error_display_messages() {
+    let samples = [
+        OsVmError::InvalidAddressSpaceBits { bits: 8 },
+        OsVmError::InvalidPageSize { reported_bytes: 0 },
+        OsVmError::InvalidAllocationGranularity {
+            reported_bytes: 1,
+            host_page_size: 4096,
+        },
+        OsVmError::ZeroLength,
+        OsVmError::MisalignedRange {
+            offset: 1,
+            len: 4,
+            align: 4096,
+        },
+        OsVmError::RangeOverflow {
+            offset: u64::MAX,
+            len: 1,
+        },
+        OsVmError::OutOfBounds {
+            offset: 4096,
+            len: 4096,
+            arena_size: 4096,
+        },
+        OsVmError::SizeExceedsAddressSpace { size: u64::MAX },
+        OsVmError::UncommittedRange {
+            offset: 0,
+            len: 4096,
+        },
+        OsVmError::ProtectionViolation {
+            offset: 0,
+            len: 4096,
+        },
+        OsVmError::LockPoisoned,
+        OsVmError::OsCallFailed {
+            op: "test",
+            code: 5,
+        },
+    ];
+    for err in samples {
+        assert_ne!(err.to_string(), "");
+    }
+}
+
+/// `1.3.1c`: `FastmemArena` rejects out-of-range bit widths and tracks release failure counts.
+#[test]
+fn fastmem_arena_invalid_bits_and_failure_counter() {
+    assert_send_sync_debug_static::<FastmemArena>();
+    assert_eq!(
+        FastmemArena::new(11).unwrap_err(),
+        OsVmError::InvalidAddressSpaceBits { bits: 11 }
+    );
+    assert_eq!(
+        FastmemArena::new(49).unwrap_err(),
+        OsVmError::InvalidAddressSpaceBits { bits: 49 }
+    );
+    let failures_before = arena_release_failures();
+    record_arena_release_failure_for_test();
+    assert_eq!(arena_release_failures(), failures_before.saturating_add(1));
+}
+
+/// `1.3.1c`: `FastmemArena` reserve, commit, RW->RO->NoAccess->RW protect, checked read/write,
+/// uncommit, bounds/alignment rejections, and clean drop without VEH/`sigaction`.
+#[test]
+fn fastmem_arena_os_protect_and_no_veh_sigaction() {
+    let live_before = live_arena_count();
+    let host_page = probe_host_page_size().unwrap();
+    let hp = host_page.get();
+    // 256 KiB reservation: at least 4 host pages even on 64 KiB hosts.
+    let arena = FastmemArena::new(18).unwrap();
+    assert_eq!(live_arena_count(), live_before.saturating_add(1));
+    let arena_second = FastmemArena::new(18).unwrap();
+    assert_eq!(live_arena_count(), live_before.saturating_add(2));
+    drop(arena_second);
+    assert_eq!(live_arena_count(), live_before.saturating_add(1));
+    assert!(!arena.arena_ptr().is_null());
+    assert_eq!(arena.address_space_bits(), 18);
+    assert_eq!(arena.arena_size(), 1_u64 << 18);
+    assert_eq!(arena.host_page_size(), host_page);
+    assert!(format!("{arena:?}").contains("FastmemArena"));
+
+    // Uncommitted subrange rejects read, write, and protect.
+    let mut buf = [0_u8; 8];
+    assert_eq!(
+        arena.read_committed(0, &mut buf),
+        Err(OsVmError::UncommittedRange { offset: 0, len: 8 })
+    );
+    assert_eq!(
+        arena.write_committed(0, &[1, 2, 3, 4]),
+        Err(OsVmError::UncommittedRange { offset: 0, len: 4 })
+    );
+    assert_eq!(
+        arena.protect_range(0, hp, VmProtect::ReadOnly),
+        Err(OsVmError::UncommittedRange { offset: 0, len: hp })
+    );
+
+    // Alignment and bounds checks.
+    assert_eq!(
+        arena.commit_range(1, hp, VmProtect::ReadWrite),
+        Err(OsVmError::MisalignedRange {
+            offset: 1,
+            len: hp,
+            align: hp,
+        })
+    );
+    assert_eq!(
+        arena.commit_range(0, 0, VmProtect::ReadWrite),
+        Err(OsVmError::ZeroLength)
+    );
+    assert_eq!(
+        arena.commit_range(arena.arena_size(), hp, VmProtect::ReadWrite),
+        Err(OsVmError::OutOfBounds {
+            offset: arena.arena_size(),
+            len: hp,
+            arena_size: arena.arena_size(),
+        })
+    );
+
+    // Commit two contiguous host pages as ReadWrite and test cross-page read/write.
+    let two_pages = hp.saturating_mul(2);
+    arena
+        .commit_range(0, two_pages, VmProtect::ReadWrite)
+        .unwrap();
+
+    // Empty read/write are no-ops within bounds.
+    arena.read_committed(0, &mut []).unwrap();
+    arena.write_committed(0, &[]).unwrap();
+
+    let cross_off = hp.saturating_sub(4);
+    let payload = [0x11_u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    arena.write_committed(cross_off, &payload).unwrap();
+    arena.read_committed(cross_off, &mut buf).unwrap();
+    assert_eq!(buf, payload);
+
+    // Protect first page ReadOnly: cross-page read succeeds, cross-page write fails cleanly.
+    arena.protect_range(0, hp, VmProtect::ReadOnly).unwrap();
+    let mut ro_buf = [0_u8; 8];
+    arena.read_committed(cross_off, &mut ro_buf).unwrap();
+    assert_eq!(ro_buf, payload);
+    assert_eq!(
+        arena.write_committed(cross_off, &[0xAA; 8]),
+        Err(OsVmError::ProtectionViolation {
+            offset: cross_off,
+            len: 8,
+        })
+    );
+
+    // Protect first page NoAccess: read and write both fail cleanly.
+    arena.protect_range(0, hp, VmProtect::NoAccess).unwrap();
+    assert_eq!(
+        arena.read_committed(0, &mut buf),
+        Err(OsVmError::ProtectionViolation { offset: 0, len: 8 })
+    );
+    assert_eq!(
+        arena.write_committed(0, &payload),
+        Err(OsVmError::ProtectionViolation { offset: 0, len: 8 })
+    );
+
+    // Restore ReadWrite: data is preserved and writable again.
+    arena.protect_range(0, hp, VmProtect::ReadWrite).unwrap();
+    let mut restored = [0_u8; 8];
+    arena.read_committed(cross_off, &mut restored).unwrap();
+    assert_eq!(restored, payload);
+    let updated = [0x99_u8; 8];
+    arena.write_committed(cross_off, &updated).unwrap();
+    arena.read_committed(cross_off, &mut restored).unwrap();
+    assert_eq!(restored, updated);
+
+    // Uncommit first page: first page becomes uncommitted while second page remains readable.
+    arena.uncommit_range(0, hp).unwrap();
+    assert_eq!(
+        arena.read_committed(0, &mut buf),
+        Err(OsVmError::UncommittedRange { offset: 0, len: 8 })
+    );
+    let mut page1_head = [0_u8; 4];
+    arena.read_committed(hp, &mut page1_head).unwrap();
+    assert_eq!(page1_head, [0x99_u8; 4]);
+
+    drop(arena);
+    assert_eq!(live_arena_count(), live_before);
+}
+
+/// `1.3.1c`: `HostPageProtectionTable` subpage aggregation at 4 KiB, 16 KiB, and 64 KiB
+/// (`f48984e9`): most-restrictive subpage wins and no-op transitions are suppressed.
+#[test]
+fn host_page_subpage_aggregation_unmap_middle_of_three() {
+    // 4 KiB host pages: 1:1 with guest pages.
+    let ps_4k = HostPageSize::new(4096).unwrap();
+    let mut tbl_4k = HostPageProtectionTable::new(ps_4k);
+    assert_eq!(tbl_4k.host_page_size(), ps_4k);
+    assert_eq!(tbl_4k.tracked_host_pages(), 0);
+    assert_eq!(
+        tbl_4k.effective_protection(HostPageIndex::new(0)),
+        VmProtect::NoAccess
+    );
+    assert_eq!(
+        tbl_4k.set_subpage_perms(PageIndex::new(0), GuestPagePerms::READ_WRITE),
+        Some(HostPageTransition {
+            host_page_index: HostPageIndex::new(0),
+            old_protect: VmProtect::NoAccess,
+            new_protect: VmProtect::ReadWrite,
+        })
+    );
+    // Repeated same protection emits no transition.
+    assert_eq!(
+        tbl_4k.set_subpage_protection(PageIndex::new(0), VmProtect::ReadWrite),
+        None
+    );
+    assert_eq!(tbl_4k.tracked_host_pages(), 1);
+    // Unmapping an unmapped page is a no-op.
+    assert_eq!(tbl_4k.unmap_subpage(PageIndex::new(1)), None);
+    assert_eq!(
+        tbl_4k.unmap_subpage(PageIndex::new(0)),
+        Some(HostPageTransition {
+            host_page_index: HostPageIndex::new(0),
+            old_protect: VmProtect::ReadWrite,
+            new_protect: VmProtect::NoAccess,
+        })
+    );
+    assert_eq!(tbl_4k.tracked_host_pages(), 0);
+
+    // 16 KiB and 64 KiB host pages: f48984e9 unmap-middle-of-three regression scenario.
+    for bytes in [16_384_u64, 65_536_u64] {
+        let host_ps = HostPageSize::new(bytes).unwrap();
+        let mut tbl = HostPageProtectionTable::new(host_ps);
+        let hp0 = HostPageIndex::new(0);
+        let hp1 = HostPageIndex::new(1);
+        let subpages_per_host = host_ps.guest_pages_per_host_page();
+
+        // Map subpage 0 as ReadOnly -> NoAccess -> ReadOnly.
+        assert_eq!(
+            tbl.set_subpage_protection(PageIndex::new(0), VmProtect::ReadOnly),
+            Some(HostPageTransition {
+                host_page_index: hp0,
+                old_protect: VmProtect::NoAccess,
+                new_protect: VmProtect::ReadOnly,
+            })
+        );
+        // Map subpage 1 as ReadWrite -> effective stays ReadOnly (no transition).
+        assert_eq!(
+            tbl.set_subpage_protection(PageIndex::new(1), VmProtect::ReadWrite),
+            None
+        );
+        assert_eq!(tbl.effective_protection(hp0), VmProtect::ReadOnly);
+
+        // Map subpage 2 as NoAccess -> ReadOnly -> NoAccess.
+        assert_eq!(
+            tbl.set_subpage_protection(PageIndex::new(2), VmProtect::NoAccess),
+            Some(HostPageTransition {
+                host_page_index: hp0,
+                old_protect: VmProtect::ReadOnly,
+                new_protect: VmProtect::NoAccess,
+            })
+        );
+        assert_eq!(tbl.effective_protection(hp0), VmProtect::NoAccess);
+
+        // Independent host page 1 transitions cleanly to ReadWrite.
+        let hp1_first_guest = PageIndex::new(subpages_per_host);
+        assert_eq!(
+            tbl.set_subpage_protection(hp1_first_guest, VmProtect::ReadWrite),
+            Some(HostPageTransition {
+                host_page_index: hp1,
+                old_protect: VmProtect::NoAccess,
+                new_protect: VmProtect::ReadWrite,
+            })
+        );
+        assert_eq!(tbl.tracked_host_pages(), 2);
+
+        // Unmap middle subpage (1): remaining {0: ReadOnly, 2: NoAccess} -> stays NoAccess.
+        assert_eq!(tbl.unmap_subpage(PageIndex::new(1)), None);
+        assert_eq!(tbl.effective_protection(hp0), VmProtect::NoAccess);
+
+        // Unmap subpage 2 (NoAccess): remaining {0: ReadOnly} -> NoAccess -> ReadOnly
+        // (never prematurely ReadWrite!).
+        assert_eq!(
+            tbl.unmap_subpage(PageIndex::new(2)),
+            Some(HostPageTransition {
+                host_page_index: hp0,
+                old_protect: VmProtect::NoAccess,
+                new_protect: VmProtect::ReadOnly,
+            })
+        );
+        assert_eq!(tbl.effective_protection(hp0), VmProtect::ReadOnly);
+
+        // Unmap subpage 0 (last mapped subpage in hp0): ReadOnly -> NoAccess.
+        assert_eq!(
+            tbl.unmap_subpage(PageIndex::new(0)),
+            Some(HostPageTransition {
+                host_page_index: hp0,
+                old_protect: VmProtect::ReadOnly,
+                new_protect: VmProtect::NoAccess,
+            })
+        );
+        assert_eq!(tbl.effective_protection(hp0), VmProtect::NoAccess);
+        // Host page 1 is untouched.
+        assert_eq!(tbl.effective_protection(hp1), VmProtect::ReadWrite);
+        assert_eq!(tbl.tracked_host_pages(), 1);
+    }
+}
+
+/// `[D3]`: `HostCpuMemoryAdapter::instruction_cache_op` queues 64-byte-aligned ranges up to
+/// `ICACHE_OP_QUEUE_CAP` (64), promotes overflow or `IC IALLU*` to `needs_full_clear = true`
+/// without silent drops, and `drain_icache_ops` drains and resets pending state.
+#[test]
+fn d3_cpu_adapter_drain_icache_ops_alignment_all_and_overflow() {
+    let host = HostMemory::new(
+        small_config(2, 2, 8, 2),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    host.register_writer(WriterId::CpuCore(0)).unwrap();
+    let mut cpu = HostCpuMemoryAdapter::new(&host, 0, 1000, 19_200_000).unwrap();
+
+    // Empty drain returns false and empty vec.
+    let mut drained = vec![PendingIcacheOp::InvalidateAll];
+    assert!(!cpu.drain_icache_ops(&mut drained));
+    assert_eq!(drained, Vec::new());
+
+    // IC IVAU aligns down to 64-byte cache line with len = 64.
+    cpu.instruction_cache_op(
+        InstructionCacheOp::InvalidateByVaToPoU,
+        GuestVAddr::new(0x1234),
+    );
+    cpu.instruction_cache_op(
+        InstructionCacheOp::InvalidateByVaToPoU,
+        GuestVAddr::new(0x203F),
+    );
+    assert_eq!(cpu.icache_invalidations(), 2);
+    assert!(!cpu.drain_icache_ops(&mut drained));
+    assert_eq!(
+        drained,
+        vec![
+            PendingIcacheOp::Range {
+                start: GuestVAddr::new(0x1200),
+                len: ByteLen::new(EXCLUSIVE_GRANULE_BYTES),
+            },
+            PendingIcacheOp::Range {
+                start: GuestVAddr::new(0x2000),
+                len: ByteLen::new(EXCLUSIVE_GRANULE_BYTES),
+            },
+        ]
+    );
+    // Second drain is empty and clears stale entries from `drained`.
+    assert!(!cpu.drain_icache_ops(&mut drained));
+    assert_eq!(drained, Vec::new());
+
+    // IC IALLU promotes to full clear and subsequent IVAU before drain does not duplicate.
+    cpu.instruction_cache_op(
+        InstructionCacheOp::InvalidateByVaToPoU,
+        GuestVAddr::new(0x3004),
+    );
+    cpu.instruction_cache_op(InstructionCacheOp::InvalidateAllToPoU, GuestVAddr::new(0));
+    cpu.instruction_cache_op(
+        InstructionCacheOp::InvalidateByVaToPoU,
+        GuestVAddr::new(0x3080),
+    );
+    assert!(cpu.drain_icache_ops(&mut drained));
+    assert_eq!(drained, vec![PendingIcacheOp::InvalidateAll]);
+    assert!(!cpu.drain_icache_ops(&mut drained));
+    assert_eq!(drained, Vec::new());
+
+    // IC IALLUIS also promotes to full clear.
+    cpu.instruction_cache_op(
+        InstructionCacheOp::InvalidateAllToPoUInnerShareable,
+        GuestVAddr::new(0),
+    );
+    assert!(cpu.drain_icache_ops(&mut drained));
+    assert_eq!(drained, vec![PendingIcacheOp::InvalidateAll]);
+
+    // Exactly ICACHE_OP_QUEUE_CAP (64) range ops stay queued without promotion.
+    for i in 0..ICACHE_OP_QUEUE_CAP {
+        let addr = u64::try_from(i)
+            .unwrap()
+            .saturating_mul(EXCLUSIVE_GRANULE_BYTES)
+            .saturating_add(7);
+        cpu.instruction_cache_op(
+            InstructionCacheOp::InvalidateByVaToPoU,
+            GuestVAddr::new(addr),
+        );
+    }
+    assert!(!cpu.drain_icache_ops(&mut drained));
+    assert_eq!(drained.len(), ICACHE_OP_QUEUE_CAP);
+
+    // Pushing 65 range ops overflows the bounded queue and promotes to needs_full_clear = true.
+    for i in 0..=ICACHE_OP_QUEUE_CAP {
+        let addr = u64::try_from(i)
+            .unwrap()
+            .saturating_mul(EXCLUSIVE_GRANULE_BYTES);
+        cpu.instruction_cache_op(
+            InstructionCacheOp::InvalidateByVaToPoU,
+            GuestVAddr::new(addr),
+        );
+    }
+    assert!(cpu.drain_icache_ops(&mut drained));
+    assert_eq!(drained, vec![PendingIcacheOp::InvalidateAll]);
+
+    // After draining an overflowed queue, subsequent single range ops work normally again.
+    cpu.instruction_cache_op(
+        InstructionCacheOp::InvalidateByVaToPoU,
+        GuestVAddr::new(0x4010),
+    );
+    assert!(!cpu.drain_icache_ops(&mut drained));
+    assert_eq!(
+        drained,
+        vec![PendingIcacheOp::Range {
+            start: GuestVAddr::new(0x4000),
+            len: ByteLen::new(EXCLUSIVE_GRANULE_BYTES),
+        }]
+    );
+    assert_eq!(
+        cpu.icache_invalidations(),
+        2_u64
+            .saturating_add(3)
+            .saturating_add(1)
+            .saturating_add(u64::try_from(ICACHE_OP_QUEUE_CAP).unwrap())
+            .saturating_add(u64::try_from(ICACHE_OP_QUEUE_CAP).unwrap())
+            .saturating_add(1)
+            .saturating_add(1)
+    );
 }

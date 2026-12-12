@@ -256,7 +256,7 @@ pub(crate) fn decode_neon(op: u32) -> DecodeOutcome {
     if (op & 0x9FF8_0C00) == 0x0F00_0400 {
         return decode_mod_imm(op);
     }
-    if (op & 0x9F80_0400) == 0x0F00_0400 && ((op >> 19) & 0xF) != 0 {
+    if (op & 0x9F80_0400) == 0x0F00_0400 {
         return decode_shift_imm(op);
     }
     if (op & 0xBFE0_8400) == 0x2E00_0000 {
@@ -365,21 +365,19 @@ const fn decode_copy(op: u32) -> DecodeOutcome {
 }
 
 fn expand_mod_imm64(op_bit: bool, cmode: u32, imm8: u8) -> u64 {
-    let v = u64::from(imm8);
     match cmode >> 1 {
-        0 => (v << 32) | v,
-        1 => ((v << 8) << 32) | (v << 8),
-        2 => ((v << 16) << 32) | (v << 16),
-        3 => ((v << 24) << 32) | (v << 24),
-        4 => (v << 48) | (v << 32) | (v << 16) | v,
-        5 => ((v << 8) << 48) | ((v << 8) << 32) | ((v << 8) << 16) | (v << 8),
+        0 => u64::from_le_bytes([imm8, 0, 0, 0, imm8, 0, 0, 0]),
+        1 => u64::from_le_bytes([0, imm8, 0, 0, 0, imm8, 0, 0]),
+        2 => u64::from_le_bytes([0, 0, imm8, 0, 0, 0, imm8, 0]),
+        3 => u64::from_le_bytes([0, 0, 0, imm8, 0, 0, 0, imm8]),
+        4 => u64::from_le_bytes([imm8, 0, imm8, 0, imm8, 0, imm8, 0]),
+        5 => u64::from_le_bytes([0, imm8, 0, imm8, 0, imm8, 0, imm8]),
         6 => {
-            let w = if (cmode & 1) == 0 {
-                (v << 8) | 0xFF
+            if (cmode & 1) == 0 {
+                u64::from_le_bytes([0xFF, imm8, 0, 0, 0xFF, imm8, 0, 0])
             } else {
-                (v << 16) | 0xFFFF
-            };
-            (w << 32) | w
+                u64::from_le_bytes([0xFF, 0xFF, imm8, 0, 0xFF, 0xFF, imm8, 0])
+            }
         }
         _ => {
             if (cmode & 1) == 0 {
@@ -398,7 +396,7 @@ fn expand_mod_imm64(op_bit: bool, cmode: u32, imm8: u8) -> u64 {
                 expand_imm_f64(imm8)
             } else {
                 let f = u64::from(expand_imm_f32(imm8));
-                (f << 32) | f
+                (f << 32).wrapping_add(f)
             }
         }
     }
@@ -408,7 +406,7 @@ fn decode_mod_imm(op: u32) -> DecodeOutcome {
     let is_q = ((op >> 30) & 1) != 0;
     let op_bit = ((op >> 29) & 1) != 0;
     let cmode = (op >> 12) & 0xF;
-    let imm8 = low_u8((((op >> 16) & 0x7) << 5) | ((op >> 5) & 0x1F));
+    let imm8 = low_u8((((op >> 16) & 0x7) << 5).wrapping_add((op >> 5) & 0x1F));
     let rd = low_u8(op & 0x1F);
 
     if cmode == 0xF && op_bit && !is_q {
@@ -449,11 +447,11 @@ const fn decode_shift_imm(op: u32) -> DecodeOutcome {
         if !is_q {
             return DecodeOutcome::Undefined;
         }
-        (ElemSize::D, ((imm_hi & 7) << 3) | imm_lo, 64u32)
+        (ElemSize::D, ((imm_hi & 7) << 3).wrapping_add(imm_lo), 64u32)
     } else if (imm_hi & 0b0100) != 0 {
-        (ElemSize::S, ((imm_hi & 3) << 3) | imm_lo, 32u32)
+        (ElemSize::S, ((imm_hi & 3) << 3).wrapping_add(imm_lo), 32u32)
     } else if (imm_hi & 0b0010) != 0 {
-        (ElemSize::H, ((imm_hi & 1) << 3) | imm_lo, 16u32)
+        (ElemSize::H, ((imm_hi & 1) << 3).wrapping_add(imm_lo), 16u32)
     } else {
         (ElemSize::B, imm_lo, 8u32)
     };
@@ -881,9 +879,9 @@ fn execute_bitwise(core: &mut InterpA64, is_q: bool, op: BitwiseOp, rd: u8, rn: 
         BitwiseOp::Orr => n | m,
         BitwiseOp::Orn => n | !m,
         BitwiseOp::Eor => n ^ m,
-        BitwiseOp::Bsl => (d & n) | (!d & m),
-        BitwiseOp::Bit => (m & n) | (!m & d),
-        BitwiseOp::Bif => (!m & n) | (m & d),
+        BitwiseOp::Bsl => m ^ ((n ^ m) & d),
+        BitwiseOp::Bit => d ^ ((n ^ d) & m),
+        BitwiseOp::Bif => n ^ ((d ^ n) & m),
     };
     core.write_simd(rd, mask_q(out, is_q));
 }
@@ -1154,7 +1152,6 @@ fn execute_ext(core: &mut InterpA64, is_q: bool, pos: u8, rd: u8, rn: u8, rm: u8
 
 fn execute_tbl(core: &mut InterpA64, is_q: bool, regs: u8, rd: u8, rn: u8, rm: u8) {
     let out_len = if is_q { 16usize } else { 8usize };
-    let table_len = usize::from(regs).wrapping_mul(16);
     let mut table = [0u8; 64];
     for r in 0..usize::from(regs) {
         let reg_idx = rn.wrapping_add(u8::try_from(r).unwrap_or(0)) & 31;
@@ -1171,11 +1168,7 @@ fn execute_tbl(core: &mut InterpA64, is_q: bool, regs: u8, rd: u8, rn: u8, rm: u
     for i in 0..out_len {
         let idx = usize::from(indices.get(i).copied().unwrap_or(0));
         if let Some(slot) = dst.get_mut(i) {
-            *slot = if idx < table_len {
-                table.get(idx).copied().unwrap_or(0)
-            } else {
-                0
-            };
+            *slot = table.get(idx).copied().unwrap_or(0);
         }
     }
     core.write_simd(rd, u128::from_le_bytes(dst));
@@ -1245,14 +1238,18 @@ mod tests {
     const PC0: GuestVAddr = GuestVAddr::new(0x0000_0008_0000_5000);
 
     fn run_one(core: &mut InterpA64, opcode: u32) {
-        let DecodeOutcome::Decoded(DecodedInst::Neon(inst)) = decode_a64(opcode) else {
-            return;
-        };
-        let step = execute(core, PC0, inst);
-        assert_eq!(
-            step,
-            ExecStep::NextPc(GuestVAddr::new(PC0.get().wrapping_add(4)))
+        let decoded = decode_a64(opcode);
+        assert!(
+            matches!(decoded, DecodeOutcome::Decoded(DecodedInst::Neon(_))),
+            "expected Neon decode for {opcode:#010x}, got {decoded:?}"
         );
+        if let DecodeOutcome::Decoded(DecodedInst::Neon(inst)) = decoded {
+            let step = execute(core, PC0, inst);
+            assert_eq!(
+                step,
+                ExecStep::NextPc(GuestVAddr::new(PC0.get().wrapping_add(4)))
+            );
+        }
     }
 
     const fn enc_copy(q: u32, op_bit: u32, imm5: u32, imm4: u32, rn: u32, rd: u32) -> u32 {
@@ -1561,5 +1558,216 @@ mod tests {
             core.ctx().v[0],
             u128_from_le_u64_pair([(-6.0f64).to_bits(), 4.0f64.to_bits()])
         );
+    }
+
+    #[test]
+    fn neon_decode_copy_and_mod_imm_boundaries() {
+        let mut core = InterpA64::new();
+
+        // decode_copy: DupElem, DupGen, Smov, Umov valid & undefined boundaries
+        assert!(matches!(
+            decode_a64(enc_copy(0, 0, 0b00100, 0b0000, 1, 0)),
+            DecodeOutcome::Decoded(_)
+        ));
+        assert!(matches!(
+            decode_a64(enc_copy(1, 0, 0b01000, 0b0001, 1, 0)),
+            DecodeOutcome::Decoded(_)
+        ));
+        assert!(matches!(
+            decode_a64(enc_copy(0, 0, 0b00100, 0b0001, 1, 0)),
+            DecodeOutcome::Decoded(_)
+        ));
+        assert_eq!(
+            decode_a64(enc_copy(0, 0, 0b01000, 0b0001, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert!(matches!(
+            decode_a64(enc_copy(1, 0, 0b00100, 0b0101, 1, 0)),
+            DecodeOutcome::Decoded(_)
+        ));
+        assert_eq!(
+            decode_a64(enc_copy(1, 0, 0b01000, 0b0101, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert!(matches!(
+            decode_a64(enc_copy(0, 0, 0b00010, 0b0101, 1, 0)),
+            DecodeOutcome::Decoded(_)
+        ));
+        assert_eq!(
+            decode_a64(enc_copy(0, 0, 0b00100, 0b0101, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert!(matches!(
+            decode_a64(enc_copy(1, 0, 0b01000, 0b0111, 1, 0)),
+            DecodeOutcome::Decoded(_)
+        ));
+        assert_eq!(
+            decode_a64(enc_copy(1, 0, 0b00100, 0b0111, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert!(matches!(
+            decode_a64(enc_copy(0, 0, 0b00100, 0b0111, 1, 0)),
+            DecodeOutcome::Decoded(_)
+        ));
+        assert!(matches!(
+            decode_a64(enc_copy(0, 0, 0b00010, 0b0111, 1, 0)),
+            DecodeOutcome::Decoded(_)
+        ));
+        assert_eq!(
+            decode_a64(enc_copy(0, 0, 0b01000, 0b0111, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+
+        // expand_mod_imm64: all cmode shift arms (0..=6) + ORR with overlapping bits
+        for (cmode, want) in [
+            (0u32, 0x0000_00AB_0000_00ABu64),
+            (2, 0x0000_AB00_0000_AB00),
+            (4, 0x00AB_0000_00AB_0000),
+            (6, 0xAB00_0000_AB00_0000),
+            (8, 0x00AB_00AB_00AB_00AB),
+            (10, 0xAB00_AB00_AB00_AB00),
+            (12, 0x0000_ABFF_0000_ABFF),
+            (13, 0x00AB_FFFF_00AB_FFFF),
+        ] {
+            run_one(&mut core, enc_mod_imm(0, 0, cmode, 0xAB, 0));
+            assert_eq!(core.ctx().v[0], u128::from(want));
+        }
+        core.ctx_mut().v[0] = 0x0000_00FF_0000_00FF;
+        run_one(&mut core, enc_mod_imm(0, 0, 1, 0x0F, 0)); // ORR 2S #0x0F (overlapping bits)
+        assert_eq!(core.ctx().v[0], 0x0000_00FF_0000_00FF);
+    }
+
+    #[test]
+    fn neon_decode_shift_ext_tbl_permute_and_misc_boundaries() {
+        let mut core = InterpA64::new();
+        let enc_shift = |q: u32, u: u32, immh: u32, immb: u32, opc: u32, rn: u32, rd: u32| -> u32 {
+            0x0F00_0400
+                | (q << 30)
+                | (u << 29)
+                | (immh << 19)
+                | (immb << 16)
+                | (opc << 11)
+                | (rn << 5)
+                | rd
+        };
+
+        // decode_shift_imm: D (Q=1 valid, Q=0 undef), S (Q=0), H (immh=3,immb=3), B (immh=1,immb=3)
+        assert_eq!(
+            decode_a64(enc_shift(0, 0, 0b1001, 3, 0b01010, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        core.ctx_mut().v[1] = u128_from_le_u64_pair([1, 2]);
+        run_one(&mut core, enc_shift(1, 0, 0b1001, 3, 0b01010, 1, 0)); // SHL 2D #11
+        assert_eq!(core.ctx().v[0], u128_from_le_u64_pair([1 << 11, 2 << 11]));
+        core.ctx_mut().v[1] = 0x0000_0001_0000_0001_0000_0001_0000_0001;
+        run_one(&mut core, enc_shift(0, 0, 0b0100, 3, 0b01010, 1, 0)); // SHL 2S #3 (Q=0 zeros hi)
+        assert_eq!(core.ctx().v[0], 0x0000_0008_0000_0008);
+        core.ctx_mut().v[1] = 0x0001_0001_0001_0001;
+        run_one(&mut core, enc_shift(0, 0, 0b0011, 3, 0b01010, 1, 0)); // SHL 4H #11
+        assert_eq!(core.ctx().v[0], 0x0800_0800_0800_0800);
+        core.ctx_mut().v[1] = 0x0101_0101_0101_0101;
+        run_one(&mut core, enc_shift(0, 0, 0b0001, 3, 0b01010, 1, 0)); // SHL 8B #3
+        assert_eq!(core.ctx().v[0], 0x0808_0808_0808_0808);
+        // SSHR #32 on 4S with 0 lane vs negative lane (kills s < 0 -> s <= 0)
+        core.ctx_mut().v[1] = u128_from_le_u64_pair([0xFFFF_FFFF_0000_0000, 0x8000_0000_0000_0001]);
+        run_one(&mut core, enc_shift(1, 0, 0b0100, 0, 0b00000, 1, 0));
+        assert_eq!(
+            core.ctx().v[0],
+            u128_from_le_u64_pair([0xFFFF_FFFF_0000_0000, 0xFFFF_FFFF_0000_0000])
+        );
+
+        // decode_ext, decode_tbl, decode_permute, decode_two_reg, decode_across_lanes, decode_three_same
+        assert!(matches!(
+            decode_a64(0x6E02_4820), // EXT V0.16B, V1.16B, V2.16B, #9
+            DecodeOutcome::Decoded(_)
+        ));
+        assert_eq!(decode_a64(0x2E02_4020), DecodeOutcome::Undefined); // EXT 8B #8
+        assert_eq!(decode_a64(0x0E02_1020), DecodeOutcome::Unsupported); // TBX
+        core.ctx_mut().v[1] = 0x11;
+        core.ctx_mut().v[2] = 0x22;
+        core.ctx_mut().v[3] = 0x0000_0000_0000_0010; // idx 16 (OOB for 1-reg, valid for 2-reg)
+        run_one(&mut core, 0x0E03_0020); // TBL V0.8B, {V1.16B}, V3.8B
+        assert_eq!(core.ctx().v[0] & 0xFF, 0);
+        run_one(&mut core, 0x4E03_2020); // TBL V0.16B, {V1.16B, V2.16B}, V3.16B
+        assert_eq!(core.ctx().v[0] & 0xFF, 0x22);
+        assert_eq!((core.ctx().v[0] >> 64) & 0xFF, 0x11);
+        assert!(matches!(decode_a64(0x4EC2_3820), DecodeOutcome::Decoded(_))); // ZIP1 2D
+        assert_eq!(decode_a64(0x0EC2_3820), DecodeOutcome::Undefined); // ZIP1 size=3 Q=0
+        assert!(matches!(
+            decode_a64(enc_two_reg(1, 1, 3, 11, 1, 0)),
+            DecodeOutcome::Decoded(_)
+        )); // NEG 2D
+        assert_eq!(
+            decode_a64(enc_two_reg(0, 1, 3, 11, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+        assert_eq!(
+            decode_a64(enc_two_reg(0, 0, 3, 15, 1, 0)),
+            DecodeOutcome::Unsupported
+        ); // FABS size=3 Q=0
+        assert_eq!(
+            decode_a64(enc_two_reg(0, 1, 3, 15, 1, 0)),
+            DecodeOutcome::Unsupported
+        ); // FNEG size=3 Q=0
+        assert!(matches!(decode_a64(0x0E31_B820), DecodeOutcome::Decoded(_))); // ADDV 8B
+        assert!(matches!(decode_a64(0x0E71_B820), DecodeOutcome::Decoded(_))); // ADDV 4H
+        assert_eq!(decode_a64(0x0EB1_B820), DecodeOutcome::Undefined); // ADDV 2S invalid
+        assert_eq!(decode_a64(0x4EF1_B820), DecodeOutcome::Undefined); // ADDV 2D invalid
+        assert_eq!(decode_a64(0x2E31_B820), DecodeOutcome::Unsupported); // across-lanes U=1
+        assert_eq!(decode_a64(0x0E30_0820), DecodeOutcome::Unsupported); // across-lanes bad opc
+        assert!(matches!(
+            decode_a64(enc_three_same(1, 0, 3, 2, 16, 1, 0)),
+            DecodeOutcome::Decoded(_)
+        )); // ADD 2D
+        assert!(matches!(
+            decode_a64(enc_three_same(0, 0, 2, 2, 16, 1, 0)),
+            DecodeOutcome::Decoded(_)
+        )); // ADD 2S
+        assert_eq!(
+            decode_a64(enc_three_same(0, 0, 3, 2, 16, 1, 0)),
+            DecodeOutcome::Undefined
+        );
+    }
+
+    #[test]
+    fn neon_vec_fp_2d_and_rev_boundaries() {
+        let mut core = InterpA64::new();
+
+        // 2D FSUB, FMUL, FDIV, FMLA, FMLS
+        core.ctx_mut().v[1] = u128_from_le_u64_pair([6.0f64.to_bits(), (-4.0f64).to_bits()]);
+        core.ctx_mut().v[2] = u128_from_le_u64_pair([2.0f64.to_bits(), 2.0f64.to_bits()]);
+        run_one(&mut core, enc_three_same(1, 0, 3, 2, 26, 1, 0)); // FSUB 2D
+        assert_eq!(
+            core.ctx().v[0],
+            u128_from_le_u64_pair([4.0f64.to_bits(), (-6.0f64).to_bits()])
+        );
+        run_one(&mut core, enc_three_same(1, 1, 1, 2, 27, 1, 0)); // FMUL 2D
+        assert_eq!(
+            core.ctx().v[0],
+            u128_from_le_u64_pair([12.0f64.to_bits(), (-8.0f64).to_bits()])
+        );
+        run_one(&mut core, enc_three_same(1, 1, 1, 2, 31, 1, 0)); // FDIV 2D
+        assert_eq!(
+            core.ctx().v[0],
+            u128_from_le_u64_pair([3.0f64.to_bits(), (-2.0f64).to_bits()])
+        );
+        core.ctx_mut().v[0] = u128_from_le_u64_pair([10.0f64.to_bits(), 10.0f64.to_bits()]);
+        run_one(&mut core, enc_three_same(1, 0, 1, 2, 25, 1, 0)); // FMLA 2D -> 22, 2
+        assert_eq!(
+            core.ctx().v[0],
+            u128_from_le_u64_pair([22.0f64.to_bits(), 2.0f64.to_bits()])
+        );
+        run_one(&mut core, enc_three_same(1, 0, 3, 2, 25, 1, 0)); // FMLS 2D -> 10, 10
+        assert_eq!(
+            core.ctx().v[0],
+            u128_from_le_u64_pair([10.0f64.to_bits(), 10.0f64.to_bits()])
+        );
+
+        // REV64 4H (esize.shift() == 1) and REV64 8B with non-zero upper 64 bits
+        core.ctx_mut().v[1] = 0xFFFF_FFFF_FFFF_FFFF_0706_0504_0302_0100;
+        run_one(&mut core, enc_two_reg(0, 0, 1, 0, 1, 0)); // REV64 4H
+        assert_eq!(core.ctx().v[0], 0x0100_0302_0504_0706);
+        run_one(&mut core, enc_two_reg(0, 0, 0, 0, 1, 0)); // REV64 8B (upper 64 must be 0)
+        assert_eq!(core.ctx().v[0], 0x0001_0203_0405_0607);
     }
 }

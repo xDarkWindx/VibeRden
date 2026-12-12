@@ -2119,4 +2119,36 @@ mod tests {
         assert_eq!(core.ctx().v[12], 0xBB);
         assert_eq!(core.ctx().x[1], DATA_BASE);
     }
+
+    #[test]
+    fn simd_pair_s_and_d_memory_stride() {
+        let mut core = InterpA64::with_context(CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        });
+        let mut env = MemEnv::new();
+        core.ctx_mut().x[1] = DATA_BASE;
+        core.ctx_mut().v[0] = 0x1122_3344_5566_7788u128;
+        core.ctx_mut().v[1] = 0x99AA_BBCC_DDEE_FF00u128;
+
+        // STP S0, S1, [X1] must place S1 at offset +4 (not +16)
+        assert_eq!(
+            step_op(&mut core, &mut env, enc_simd_pair(0, 2, false, 0, 1, 1, 0)),
+            HaltReason::StepComplete
+        );
+        assert_eq!(
+            env.read_bytes::<4>(GuestVAddr::new(DATA_BASE.wrapping_add(4))),
+            Ok(0xDDEE_FF00u32.to_le_bytes())
+        );
+
+        // STP D0, D1, [X1, #32] must place D1 at offset +40 (not +48)
+        assert_eq!(
+            step_op(&mut core, &mut env, enc_simd_pair(1, 2, false, 4, 1, 1, 0)),
+            HaltReason::StepComplete
+        );
+        assert_eq!(
+            env.read_bytes::<8>(GuestVAddr::new(DATA_BASE.wrapping_add(40))),
+            Ok(0x99AA_BBCC_DDEE_FF00u64.to_le_bytes())
+        );
+    }
 }

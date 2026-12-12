@@ -461,7 +461,9 @@ pub(crate) fn expand_imm_f32(imm8: u8) -> u32 {
     let not_b = u32::from(b ^ 1) << 30;
     let rep_b = if b != 0 { 0x3E00_0000u32 } else { 0 };
     let rest = u32::from(imm8 & 0x3F) << 19;
-    sign | not_b | rep_b | rest
+    sign.wrapping_add(not_b)
+        .wrapping_add(rep_b)
+        .wrapping_add(rest)
 }
 
 pub(crate) fn expand_imm_f64(imm8: u8) -> u64 {
@@ -470,7 +472,9 @@ pub(crate) fn expand_imm_f64(imm8: u8) -> u64 {
     let not_b = u64::from(b ^ 1) << 62;
     let rep_b = if b != 0 { 0x3FC0_0000_0000_0000u64 } else { 0 };
     let rest = u64::from(imm8 & 0x3F) << 48;
-    sign | not_b | rep_b | rest
+    sign.wrapping_add(not_b)
+        .wrapping_add(rep_b)
+        .wrapping_add(rest)
 }
 
 fn fp_compare_f64(a: f64, b: f64) -> (bool, bool, bool, bool) {
@@ -507,13 +511,7 @@ fn fmax_f64(a: f64, b: f64, num: bool) -> f64 {
             f64::from_bits(DEFAULT_NAN_F64)
         };
     }
-    if a == 0.0 && b == 0.0 {
-        if a.is_sign_positive() || b.is_sign_positive() {
-            0.0
-        } else {
-            -0.0
-        }
-    } else if a > b {
+    if a.total_cmp(&b) == Ordering::Greater {
         a
     } else {
         b
@@ -538,13 +536,7 @@ fn fmin_f64(a: f64, b: f64, num: bool) -> f64 {
             f64::from_bits(DEFAULT_NAN_F64)
         };
     }
-    if a == 0.0 && b == 0.0 {
-        if a.is_sign_negative() || b.is_sign_negative() {
-            -0.0
-        } else {
-            0.0
-        }
-    } else if a < b {
+    if a.total_cmp(&b) == Ordering::Less {
         a
     } else {
         b
@@ -936,14 +928,18 @@ mod tests {
     const PC0: GuestVAddr = GuestVAddr::new(0x0000_0008_0000_4000);
 
     fn run_one(core: &mut InterpA64, opcode: u32) {
-        let DecodeOutcome::Decoded(DecodedInst::FpSimd(inst)) = decode_a64(opcode) else {
-            return;
-        };
-        let step = execute(core, PC0, inst);
-        assert_eq!(
-            step,
-            ExecStep::NextPc(GuestVAddr::new(PC0.get().wrapping_add(4)))
+        let decoded = decode_a64(opcode);
+        assert!(
+            matches!(decoded, DecodeOutcome::Decoded(DecodedInst::FpSimd(_))),
+            "expected FpSimd decode for {opcode:#010x}, got {decoded:?}"
         );
+        if let DecodeOutcome::Decoded(DecodedInst::FpSimd(inst)) = decoded {
+            let step = execute(core, PC0, inst);
+            assert_eq!(
+                step,
+                ExecStep::NextPc(GuestVAddr::new(PC0.get().wrapping_add(4)))
+            );
+        }
     }
 
     const fn enc_fp1(ftype: u32, opcode: u32, rn: u32, rd: u32) -> u32 {
@@ -1360,5 +1356,80 @@ mod tests {
         assert_eq!(decode_a64(0x1E20_1020), DecodeOutcome::Undefined); // FMOV imm with Rn != 0
         assert_eq!(decode_a64(0x1E20_2001), DecodeOutcome::Undefined); // FCMP with bits[2:0] != 0
         assert_eq!(decode_a64(0x1F80_0000), DecodeOutcome::Undefined); // 3src ftype=10
+    }
+
+    #[test]
+    fn scalar_fp_mutation_boundaries() {
+        let mut core = InterpA64::new();
+
+        // decode_fp_int_conv FMOV guard: H-to-GPR, GPR-to-H, FJCVTZS, and undefined rmode=11/opc=111
+        assert_eq!(
+            decode_a64(enc_conv(0, 3, 0, 7, 0, 0)),
+            DecodeOutcome::Unsupported
+        );
+        assert_eq!(
+            decode_a64(enc_conv(0, 1, 3, 6, 0, 0)),
+            DecodeOutcome::Unsupported
+        );
+        assert_eq!(
+            decode_a64(enc_conv(0, 1, 3, 7, 0, 0)),
+            DecodeOutcome::Undefined
+        );
+
+        // FCVTPS / FCVTPU distinguish PlusInf from TieEven/Zero on +2.1
+        core.ctx_mut().v[0] = u128::from(2.1f32.to_bits());
+        run_one(&mut core, enc_conv(1, 0, 1, 0, 0, 3)); // FCVTPS X3, S0 -> 3
+        assert_eq!(core.ctx().x[3], 3);
+        run_one(&mut core, enc_conv(0, 0, 1, 1, 0, 4)); // FCVTPU W4, S0 -> 3
+        assert_eq!(core.ctx().x[4], 3);
+
+        // FCMP #0.0 with non-zero V0 verifies with_zero ignores Rm=0
+        core.ctx_mut().v[0] = u128::from(99.0f32.to_bits());
+        core.ctx_mut().v[1] = u128::from(1.0f32.to_bits());
+        run_one(&mut core, enc_fcmp(0, 0, 1, 0b1000)); // FCMP S1, #0.0 -> Greater (C=1)
+        assert_eq!(
+            core.ctx().pstate,
+            Pstate::new(0).with_nzcv(false, false, true, false)
+        );
+
+        // FMAX/FMIN ordering with zeros, reversed signed zeros, and a < b
+        for (a, b, want_max, want_min) in [
+            (5.0f64, 0.0f64, 5.0f64, 0.0f64),
+            (0.0f64, 5.0f64, 5.0f64, 0.0f64),
+            (-5.0f64, 0.0f64, 0.0f64, -5.0f64),
+            (0.0f64, -5.0f64, 0.0f64, -5.0f64),
+            (0.0f64, -0.0f64, 0.0f64, -0.0f64),
+            (2.0f64, 6.0f64, 6.0f64, 2.0f64),
+        ] {
+            core.ctx_mut().v[1] = u128::from(a.to_bits());
+            core.ctx_mut().v[2] = u128::from(b.to_bits());
+            run_one(&mut core, enc_fp2(1, 2, 4, 1, 0));
+            assert_eq!(core.ctx().v[0], u128::from(want_max.to_bits()));
+            run_one(&mut core, enc_fp2(1, 2, 5, 1, 0));
+            assert_eq!(core.ctx().v[0], u128::from(want_min.to_bits()));
+        }
+
+        // FCCMP with false cond (EQ when Z=0): isolate N(8), Z(4), C(2), V(1) bits
+        for (nzcv, want) in [
+            (0b0000u32, (false, false, false, false)),
+            (0b1000, (true, false, false, false)),
+            (0b0001, (false, false, false, true)),
+            (0b0110, (false, true, true, false)),
+        ] {
+            core.ctx_mut().pstate = Pstate::new(0); // Z=0 -> EQ false
+            run_one(&mut core, enc_fccmp(0, 2, 0x0, 1, 0, nzcv));
+            assert_eq!(
+                core.ctx().pstate,
+                Pstate::new(0).with_nzcv(want.0, want.1, want.2, want.3)
+            );
+        }
+
+        // FNEG on negative inputs clears the sign bit (kills ^ -> |)
+        core.ctx_mut().v[0] = u128::from((-3.5f32).to_bits());
+        run_one(&mut core, enc_fp1(0, 2, 0, 1)); // FNEG S1, S0
+        assert_eq!(core.ctx().v[1], u128::from(3.5f32.to_bits()));
+        core.ctx_mut().v[0] = u128::from((-7.25f64).to_bits());
+        run_one(&mut core, enc_fp1(1, 2, 0, 1)); // FNEG D1, D0
+        assert_eq!(core.ctx().v[1], u128::from(7.25f64.to_bits()));
     }
 }

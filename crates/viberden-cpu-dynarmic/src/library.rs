@@ -8,6 +8,7 @@ use std::error::Error;
 use std::ffi::CStr;
 use std::fmt;
 use std::num::NonZeroU64;
+use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,9 +18,10 @@ use crate::abi::{
     MonitorDestroyFn, VIBERDEN_STATUS_OK, ViberdenDynarmicAbiInfo, ViberdenDynarmicVtable,
     ViberdenExclusiveMonitorHandle, validate_abi_info,
 };
+use crate::os_loader::{OsLibraryHandle, open_and_resolve};
 
 /// Fail-closed error returned when registering a Dynarmic image or creating an exclusive monitor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DynarmicLoadError {
     /// A different library variant is already registered in this process (`PolicyBoundary::Process`).
     AnotherImageAlreadyLoaded {
@@ -27,6 +29,23 @@ pub enum DynarmicLoadError {
         loaded: DynarmicImageKind,
         /// Conflicting variant requested.
         requested: DynarmicImageKind,
+    },
+    /// Supplied library path is empty, non-absolute, or contains an interior NUL byte.
+    InvalidLibraryPath {
+        /// Human-readable reason explaining why the path was rejected.
+        reason: &'static str,
+    },
+    /// OS dynamic loader (`LoadLibraryExW` / `dlopen`) failed to open the shared library.
+    LibraryOpenFailed {
+        /// OS diagnostic detail.
+        detail: String,
+    },
+    /// One of the 18 mandatory C ABI v1 symbols was missing or null in the shared library.
+    MissingSymbol {
+        /// Name of the missing C ABI symbol.
+        symbol: &'static str,
+        /// OS diagnostic detail.
+        detail: String,
     },
     /// `viberden_dynarmic_abi_info` returned a non-zero status code.
     AbiInfoFailed {
@@ -58,6 +77,18 @@ impl fmt::Display for DynarmicLoadError {
                 write!(
                     f,
                     "cannot load {requested}: {loaded} is already loaded in this process"
+                )
+            }
+            Self::InvalidLibraryPath { reason } => {
+                write!(f, "invalid Dynarmic library path: {reason}")
+            }
+            Self::LibraryOpenFailed { detail } => {
+                write!(f, "failed to open Dynarmic shared library: {detail}")
+            }
+            Self::MissingSymbol { symbol, detail } => {
+                write!(
+                    f,
+                    "missing required Dynarmic C ABI symbol `{symbol}`: {detail}"
                 )
             }
             Self::AbiInfoFailed { status } => {
@@ -101,13 +132,25 @@ fn allocate_image_id() -> NonZeroU64 {
 }
 
 /// Validated, immutable descriptor for the single Dynarmic image loaded in a process.
-#[derive(Debug, Clone, Copy)]
+///
+/// Retains an `Option<Arc<OsLibraryHandle>>` so any OS-loaded shared library stays mapped for at
+/// least as long as any [`LoadedDynarmicImage`], [`ExclusiveMonitor`], or `DynarmicA64` core
+/// references its function pointers.
+#[derive(Debug, Clone)]
 pub struct LoadedDynarmicImage {
     image_id: NonZeroU64,
     kind: DynarmicImageKind,
     arch: DynarmicBackendArch,
     abi_info: ViberdenDynarmicAbiInfo,
     vtable: ViberdenDynarmicVtable,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "owns the OS dynamic library handle so vtable pointers stay valid until drop"
+        )
+    )]
+    backing: Option<Arc<OsLibraryHandle>>,
 }
 
 impl LoadedDynarmicImage {
@@ -153,6 +196,11 @@ impl LoadedDynarmicImage {
         }
         u32::try_from(raw).ok()
     }
+
+    #[cfg(test)]
+    pub(crate) fn backing_weak(&self) -> Option<std::sync::Weak<OsLibraryHandle>> {
+        self.backing.as_ref().map(Arc::downgrade)
+    }
 }
 
 /// Instantiable registry enforcing at most one Dynarmic image variant per process.
@@ -180,18 +228,24 @@ impl ImageRegistry {
             .slot
             .lock()
             .map_err(|_| DynarmicLoadError::RegistryPoisoned)?;
-        Ok(*guard)
+        Ok(guard.clone())
+    }
+
+    /// Loads and validates a shared library at `path` for `requested` under
+    /// `PolicyBoundary::Process`, reusing the already-loaded image if `requested` matches.
+    pub fn load_from_path(
+        &self,
+        requested: DynarmicImageKind,
+        path: &Path,
+    ) -> Result<LoadedDynarmicImage, DynarmicLoadError> {
+        self.get_or_register_inner(requested, |_| {
+            open_and_resolve(path).map(|(handle, vtable)| (Some(Arc::new(handle)), vtable))
+        })
     }
 
     /// Registers `requested` via `resolver` on first load, reuses it idempotently on subsequent
     /// calls for the same variant, and fails closed if another variant is already registered.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "invoked by dynamic library loader once dynarmic-base/fast binaries are wired"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn get_or_register<F>(
         &self,
         requested: DynarmicImageKind,
@@ -200,13 +254,29 @@ impl ImageRegistry {
     where
         F: FnOnce(DynarmicImageKind) -> Result<ViberdenDynarmicVtable, DynarmicLoadError>,
     {
+        self.get_or_register_inner(requested, |kind| resolver(kind).map(|vt| (None, vt)))
+    }
+
+    fn get_or_register_inner<F>(
+        &self,
+        requested: DynarmicImageKind,
+        resolver: F,
+    ) -> Result<LoadedDynarmicImage, DynarmicLoadError>
+    where
+        F: FnOnce(
+            DynarmicImageKind,
+        ) -> Result<
+            (Option<Arc<OsLibraryHandle>>, ViberdenDynarmicVtable),
+            DynarmicLoadError,
+        >,
+    {
         let mut guard = self
             .slot
             .lock()
             .map_err(|_| DynarmicLoadError::RegistryPoisoned)?;
-        if let Some(existing) = *guard {
+        if let Some(existing) = guard.as_ref() {
             if existing.kind == requested {
-                return Ok(existing);
+                return Ok(existing.clone());
             }
             return Err(DynarmicLoadError::AnotherImageAlreadyLoaded {
                 loaded: existing.kind,
@@ -214,7 +284,7 @@ impl ImageRegistry {
             });
         }
 
-        let vtable = resolver(requested)?;
+        let (backing, vtable) = resolver(requested)?;
         let mut abi_info = ViberdenDynarmicAbiInfo::default();
         // SAFETY: `&raw mut abi_info` points to a valid, initialized `ViberdenDynarmicAbiInfo`
         // for the duration of the C ABI handshake call.
@@ -230,8 +300,9 @@ impl ImageRegistry {
             arch,
             abi_info,
             vtable,
+            backing,
         };
-        *guard = Some(entry);
+        *guard = Some(entry.clone());
         Ok(entry)
     }
 }
@@ -253,10 +324,9 @@ pub fn process_image_registry() -> &'static ImageRegistry {
 pub(crate) struct ExclusiveMonitorInner {
     raw: *mut ViberdenExclusiveMonitorHandle,
     processor_count: u32,
-    image_id: NonZeroU64,
-    image_kind: DynarmicImageKind,
-    vtable: ViberdenDynarmicVtable,
     destroy_fn: MonitorDestroyFn,
+    // Declared last so `Drop::drop` runs `monitor_destroy` strictly before `image` drops.
+    image: LoadedDynarmicImage,
 }
 
 // SAFETY: Per C ABI v1 Section 4, `monitor_clear*` is thread-safe, and `monitor_destroy` runs
@@ -276,11 +346,11 @@ impl ExclusiveMonitorInner {
     }
 
     pub(crate) const fn image_id(&self) -> NonZeroU64 {
-        self.image_id
+        self.image.image_id()
     }
 
     pub(crate) const fn image_kind(&self) -> DynarmicImageKind {
-        self.image_kind
+        self.image.kind()
     }
 }
 
@@ -318,14 +388,13 @@ impl ExclusiveMonitor {
         if raw.is_null() {
             return Err(DynarmicLoadError::MonitorNullHandle);
         }
+        let destroy_fn = image.vtable.monitor_destroy;
         Ok(Self {
             inner: Arc::new(ExclusiveMonitorInner {
                 raw,
                 processor_count,
-                image_id: image.image_id,
-                image_kind: image.kind,
-                vtable: image.vtable,
-                destroy_fn: image.vtable.monitor_destroy,
+                destroy_fn,
+                image,
             }),
         })
     }
@@ -357,7 +426,7 @@ impl ExclusiveMonitor {
     /// Clears exclusive reservations for all processors in the monitor.
     pub fn clear(&self) -> Result<(), u32> {
         // SAFETY: `self.inner.raw` is valid while `self.inner` is alive.
-        let status = unsafe { (self.inner.vtable.monitor_clear)(self.inner.raw) };
+        let status = unsafe { (self.inner.image.vtable().monitor_clear)(self.inner.raw) };
         if status == VIBERDEN_STATUS_OK {
             Ok(())
         } else {
@@ -368,8 +437,9 @@ impl ExclusiveMonitor {
     /// Clears the exclusive reservation for a single `processor_id`.
     pub fn clear_processor(&self, processor_id: u32) -> Result<(), u32> {
         // SAFETY: `self.inner.raw` is valid while `self.inner` is alive.
-        let status =
-            unsafe { (self.inner.vtable.monitor_clear_processor)(self.inner.raw, processor_id) };
+        let status = unsafe {
+            (self.inner.image.vtable().monitor_clear_processor)(self.inner.raw, processor_id)
+        };
         if status == VIBERDEN_STATUS_OK {
             Ok(())
         } else {
@@ -668,24 +738,24 @@ mod tests {
 
         // Invalid processor counts rejected.
         assert_eq!(
-            ExclusiveMonitor::new(img, 0).unwrap_err(),
+            ExclusiveMonitor::new(img.clone(), 0).unwrap_err(),
             DynarmicLoadError::InvalidProcessorCount { processor_count: 0 }
         );
         assert_eq!(
-            ExclusiveMonitor::new(img, MAX_PROCESSOR_COUNT + 1).unwrap_err(),
+            ExclusiveMonitor::new(img.clone(), MAX_PROCESSOR_COUNT + 1).unwrap_err(),
             DynarmicLoadError::InvalidProcessorCount {
                 processor_count: MAX_PROCESSOR_COUNT + 1
             }
         );
 
         // Null handle and create failure rejected.
-        let mut img_null = img;
+        let mut img_null = img.clone();
         img_null.vtable.monitor_create = mock_monitor_create_null;
         assert_eq!(
             ExclusiveMonitor::new(img_null, 4).unwrap_err(),
             DynarmicLoadError::MonitorNullHandle
         );
-        let mut img_fail = img;
+        let mut img_fail = img.clone();
         img_fail.vtable.monitor_create = mock_monitor_create_fail;
         assert_eq!(
             ExclusiveMonitor::new(img_fail, 4).unwrap_err(),
@@ -697,7 +767,7 @@ mod tests {
         // Valid lifecycle: clear / clear_processor / destroy only on final Arc drop.
         let before_destroys = MONITOR_DESTROYS.load(Ordering::SeqCst);
         let before_clears = MONITOR_CLEARS.load(Ordering::SeqCst);
-        let mon = ExclusiveMonitor::new(img, 4).unwrap();
+        let mon = ExclusiveMonitor::new(img.clone(), 4).unwrap();
         assert_eq!(mon.processor_count(), 4);
         assert_eq!(mon.image_id(), img.image_id());
         assert_eq!(mon.image_kind(), DynarmicImageKind::Base);
@@ -731,6 +801,16 @@ mod tests {
                 loaded: DynarmicImageKind::Base,
                 requested: DynarmicImageKind::Fast,
             },
+            DynarmicLoadError::InvalidLibraryPath {
+                reason: "library path is empty",
+            },
+            DynarmicLoadError::LibraryOpenFailed {
+                detail: String::from("not found"),
+            },
+            DynarmicLoadError::MissingSymbol {
+                symbol: "viberden_dynarmic_clear_cache",
+                detail: String::from("symbol missing"),
+            },
             DynarmicLoadError::AbiInfoFailed { status: 8 },
             DynarmicLoadError::InvalidProcessorCount { processor_count: 0 },
             DynarmicLoadError::MonitorCreateFailed { status: 6 },
@@ -741,5 +821,123 @@ mod tests {
             assert!(err.source().is_none());
             assert_ne!(err.to_string(), "");
         }
+    }
+
+    #[test]
+    fn load_from_path_loads_real_smoke_library_reuses_and_rejects_mismatch() {
+        let registry = ImageRegistry::new();
+        let smoke_path = crate::smoke_library_path();
+
+        let img1 = registry
+            .load_from_path(DynarmicImageKind::Base, smoke_path)
+            .unwrap();
+        assert_eq!(img1.kind(), DynarmicImageKind::Base);
+        assert_eq!(img1.abi_info().struct_size, 128);
+        assert_eq!(img1.opt_bit_by_name(c"superblock"), Some(0));
+        assert_eq!(img1.opt_bit_by_name(c"block_linking"), Some(1));
+        assert_eq!(img1.opt_bit_by_name(c"does_not_exist"), None);
+
+        // Second call with same variant reuses the loaded image idempotently.
+        let img2 = registry
+            .load_from_path(DynarmicImageKind::Base, smoke_path)
+            .unwrap();
+        assert_eq!(img1.image_id(), img2.image_id());
+
+        // Different variant fails closed with AnotherImageAlreadyLoaded.
+        let err = registry
+            .load_from_path(DynarmicImageKind::Fast, smoke_path)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            DynarmicLoadError::AnotherImageAlreadyLoaded {
+                loaded: DynarmicImageKind::Base,
+                requested: DynarmicImageKind::Fast,
+            }
+        );
+    }
+
+    #[test]
+    fn load_from_path_rejects_invalid_paths_nonexistent_and_missing_symbol_library() {
+        let registry = ImageRegistry::new();
+
+        // Empty and relative paths fail with InvalidLibraryPath.
+        assert_eq!(
+            registry
+                .load_from_path(DynarmicImageKind::Base, Path::new(""))
+                .unwrap_err(),
+            DynarmicLoadError::InvalidLibraryPath {
+                reason: "library path is empty",
+            }
+        );
+        assert_eq!(
+            registry
+                .load_from_path(DynarmicImageKind::Base, Path::new("relative/smoke.dll"))
+                .unwrap_err(),
+            DynarmicLoadError::InvalidLibraryPath {
+                reason: "library path must be absolute",
+            }
+        );
+        assert!(registry.loaded().unwrap().is_none());
+
+        // Non-existent absolute path fails with LibraryOpenFailed and leaves registry empty.
+        let nonexistent = crate::smoke_library_path().with_file_name("nonexistent_viberden_lib");
+        assert!(matches!(
+            registry
+                .load_from_path(DynarmicImageKind::Base, &nonexistent)
+                .unwrap_err(),
+            DynarmicLoadError::LibraryOpenFailed { .. }
+        ));
+        assert!(registry.loaded().unwrap().is_none());
+
+        // Broken smoke library missing `viberden_dynarmic_clear_cache` fails with MissingSymbol
+        // and leaves registry empty.
+        let broken_err = registry
+            .load_from_path(DynarmicImageKind::Base, crate::smoke_broken_library_path())
+            .unwrap_err();
+        assert!(matches!(
+            broken_err,
+            DynarmicLoadError::MissingSymbol {
+                symbol: "viberden_dynarmic_clear_cache",
+                ..
+            }
+        ));
+        assert!(registry.loaded().unwrap().is_none());
+
+        // Requesting Fast against Base smoke library fails validation and rolls back.
+        let mismatch_err = registry
+            .load_from_path(DynarmicImageKind::Fast, crate::smoke_library_path())
+            .unwrap_err();
+        assert!(matches!(
+            mismatch_err,
+            DynarmicLoadError::Validation(AbiValidationError::ImageKindMismatch { .. })
+        ));
+        assert!(registry.loaded().unwrap().is_none());
+    }
+
+    #[test]
+    fn cloned_image_keeps_os_library_alive_after_local_registry_drops() {
+        let registry = ImageRegistry::new();
+        let img = registry
+            .load_from_path(DynarmicImageKind::Base, crate::smoke_library_path())
+            .unwrap();
+        let weak_backing = img
+            .backing_weak()
+            .expect("OS-loaded image must retain Arc<OsLibraryHandle>");
+        assert!(weak_backing.upgrade().is_some());
+
+        // Drop the local registry; the cloned `LoadedDynarmicImage` keeps the library alive.
+        drop(registry);
+        assert!(weak_backing.upgrade().is_some());
+        assert_eq!(img.opt_bit_by_name(c"superblock"), Some(0));
+
+        // ExclusiveMonitor also retains the backing library independently.
+        let mon = ExclusiveMonitor::new(img.clone(), 2).unwrap();
+        drop(img);
+        assert!(weak_backing.upgrade().is_some());
+        assert_eq!(mon.clear(), Ok(()));
+
+        // Dropping the last owner releases the final Arc<OsLibraryHandle> and unloads the library.
+        drop(mon);
+        assert!(weak_backing.upgrade().is_none());
     }
 }

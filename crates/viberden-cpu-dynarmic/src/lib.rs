@@ -6,6 +6,7 @@
 pub mod abi;
 pub mod convert;
 pub mod library;
+pub(crate) mod os_loader;
 pub mod trampoline;
 pub(crate) mod wake;
 
@@ -14,6 +15,8 @@ use std::error::Error;
 use std::ffi::c_void;
 use std::fmt;
 use std::marker::PhantomData;
+#[cfg(test)]
+use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,6 +49,23 @@ pub use trampoline::build_callbacks;
 use abi::VIBERDEN_STATUS_OK;
 use library::ExclusiveMonitorInner;
 use wake::DynarmicWakeState;
+
+/// Returns the C++ compiler ID and version used to build the Dynarmic C ABI v1 bridge libraries
+/// (for inclusion in the fixed build/session log header).
+#[must_use]
+pub const fn bridge_cxx_compiler() -> &'static str {
+    env!("VIBERDEN_DYNARMIC_CXX_COMPILER")
+}
+
+#[cfg(test)]
+pub(crate) fn smoke_library_path() -> &'static Path {
+    Path::new(env!("VIBERDEN_DYNARMIC_SMOKE_LIB"))
+}
+
+#[cfg(test)]
+pub(crate) fn smoke_broken_library_path() -> &'static Path {
+    Path::new(env!("VIBERDEN_DYNARMIC_SMOKE_BROKEN_LIB"))
+}
 
 /// Owned, pinned host virtual-memory arena backing Dynarmic fastmem accesses (`R3`).
 ///
@@ -148,6 +168,9 @@ pub struct DynarmicA64<E: CpuEnv> {
     interrupt_controller: CpuInterruptController,
     _monitor: Arc<ExclusiveMonitorInner>,
     _fastmem_arena: Option<Arc<dyn FastmemArenaOwner>>,
+    // Declared after `_monitor` and `_fastmem_arena` so drop order is strictly
+    // `core -> monitor -> fastmem_arena -> image (OsLibraryHandle)`.
+    _image: LoadedDynarmicImage,
     configured_cntfrq_el0: u32,
     fatal_fault: Option<InternalFaultKind>,
     state_op_failures: AtomicU64,
@@ -172,7 +195,7 @@ impl<E: CpuEnv> DynarmicA64<E> {
         if !config.fastmem_arena_ptr.is_null() {
             return Err(DynarmicCoreError::FastmemRequiresOwner);
         }
-        Self::create_inner(&image, monitor, config, mode, None)
+        Self::create_inner(image, monitor, config, mode, None)
     }
 
     /// Creates a new [`DynarmicA64`] core with fastmem backed by lifetime-owning `arena` (`R3`).
@@ -199,11 +222,11 @@ impl<E: CpuEnv> DynarmicA64<E> {
         effective.fastmem_arena_ptr = arena_ptr;
         effective.fastmem_address_space_bits = arena.address_space_bits();
         effective.fastmem_arena_size = arena.arena_size();
-        Self::create_inner(&image, monitor, &effective, mode, Some(arena))
+        Self::create_inner(image, monitor, &effective, mode, Some(arena))
     }
 
     fn create_inner(
-        image: &LoadedDynarmicImage,
+        image: LoadedDynarmicImage,
         monitor: &ExclusiveMonitor,
         config: &ViberdenCpuConfig,
         mode: CoreExecutionMode,
@@ -246,6 +269,7 @@ impl<E: CpuEnv> DynarmicA64<E> {
             interrupt_controller,
             _monitor: monitor.inner(),
             _fastmem_arena: fastmem_arena,
+            _image: image,
             configured_cntfrq_el0: config.cntfrq_el0,
             fatal_fault: None,
             state_op_failures: AtomicU64::new(0),
@@ -1146,7 +1170,7 @@ mod tests {
         let img = reg
             .get_or_register(DynarmicImageKind::Base, |_| Ok(mock_vtable()))
             .unwrap();
-        let mon = ExclusiveMonitor::new(img, 4).unwrap();
+        let mon = ExclusiveMonitor::new(img.clone(), 4).unwrap();
         let log = monitor_drop_log(&mon);
         let cfg = default_config(&mon);
         (img, mon, cfg, log)
@@ -1295,7 +1319,7 @@ mod tests {
         let mut bad_mon_cfg = cfg;
         bad_mon_cfg.exclusive_monitor = ptr::null_mut();
         assert_eq!(
-            DynarmicA64::<DummyEnv>::new(img, &mon, &bad_mon_cfg, CoreExecutionMode::Exact)
+            DynarmicA64::<DummyEnv>::new(img.clone(), &mon, &bad_mon_cfg, CoreExecutionMode::Exact)
                 .unwrap_err(),
             DynarmicCoreError::MonitorHandleMismatch
         );
@@ -1304,7 +1328,7 @@ mod tests {
         let mut bad_cfg = cfg;
         bad_cfg.cntfrq_el0 = 0;
         assert!(matches!(
-            DynarmicA64::<DummyEnv>::new(img, &mon, &bad_cfg, CoreExecutionMode::Exact),
+            DynarmicA64::<DummyEnv>::new(img.clone(), &mon, &bad_cfg, CoreExecutionMode::Exact),
             Err(DynarmicCoreError::Validation(_))
         ));
 
@@ -1316,7 +1340,7 @@ mod tests {
                 Ok(vt)
             })
             .unwrap();
-        let mon_fail = ExclusiveMonitor::new(img_fail, 4).unwrap();
+        let mon_fail = ExclusiveMonitor::new(img_fail.clone(), 4).unwrap();
         let cfg_fail = default_config(&mon_fail);
         assert_eq!(
             DynarmicA64::<DummyEnv>::new(img_fail, &mon_fail, &cfg_fail, CoreExecutionMode::Exact)
@@ -1333,7 +1357,7 @@ mod tests {
                 Ok(vt)
             })
             .unwrap();
-        let mon_null = ExclusiveMonitor::new(img_null, 4).unwrap();
+        let mon_null = ExclusiveMonitor::new(img_null.clone(), 4).unwrap();
         let cfg_null = default_config(&mon_null);
         assert_eq!(
             DynarmicA64::<DummyEnv>::new(img_null, &mon_null, &cfg_null, CoreExecutionMode::Exact)
@@ -1686,7 +1710,8 @@ mod tests {
         // Test each of the 3 control operations independently on a fresh core:
         // 1. invalidate_cache_range failure
         let mut c1 =
-            DynarmicA64::<DummyEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+            DynarmicA64::<DummyEnv>::new(img.clone(), &mon, &cfg, CoreExecutionMode::Exact)
+                .unwrap();
         backend_state(&c1).lock().unwrap().inject_inv_range_status = VIBERDEN_STATUS_INTERNAL_ERROR;
         assert_eq!(
             c1.invalidate_cache_range(GuestVAddr::new(0x1000), ByteLen::new(0x40)),
@@ -1710,7 +1735,8 @@ mod tests {
 
         // 2. clear_cache failure
         let mut c2 =
-            DynarmicA64::<DummyEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+            DynarmicA64::<DummyEnv>::new(img.clone(), &mon, &cfg, CoreExecutionMode::Exact)
+                .unwrap();
         backend_state(&c2).lock().unwrap().inject_clear_cache_status =
             VIBERDEN_STATUS_INTERNAL_ERROR;
         assert_eq!(
@@ -1842,7 +1868,8 @@ mod tests {
         cfg.fastmem_address_space_bits = 12;
         cfg.fastmem_arena_size = 4096;
         assert_eq!(
-            DynarmicA64::<DummyEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap_err(),
+            DynarmicA64::<DummyEnv>::new(img.clone(), &mon, &cfg, CoreExecutionMode::Exact)
+                .unwrap_err(),
             DynarmicCoreError::FastmemRequiresOwner
         );
         assert_eq!(monitor_create_calls(&mon), 0);
@@ -1853,7 +1880,7 @@ mod tests {
         ));
         assert!(matches!(
             DynarmicA64::<DummyEnv>::new_with_fastmem(
-                img,
+                img.clone(),
                 &mon,
                 &default_config(&mon),
                 CoreExecutionMode::Exact,
@@ -1910,7 +1937,7 @@ mod tests {
                 Ok(mock_vtable_with_abi(mock_abi_info_fast))
             })
             .unwrap();
-        let mon = ExclusiveMonitor::new(img, 4).unwrap();
+        let mon = ExclusiveMonitor::new(img.clone(), 4).unwrap();
         let base_cfg = default_config(&mon);
 
         // All 6 invalid combinations across Exact and Verify must fail before `create` (0 calls).
@@ -1919,28 +1946,34 @@ mod tests {
             no_halt.config_flags &= !CONFIG_FLAG_HOOK_DATA_CACHE_OPS;
             no_halt.check_halt_on_memory_access = 0;
             assert!(matches!(
-                DynarmicA64::<DummyEnv>::new(img, &mon, &no_halt, mode),
+                DynarmicA64::<DummyEnv>::new(img.clone(), &mon, &no_halt, mode),
                 Err(DynarmicCoreError::Validation(_))
             ));
 
             let mut no_cycles = base_cfg;
             no_cycles.enable_cycle_counting = 0;
             assert!(matches!(
-                DynarmicA64::<DummyEnv>::new(img, &mon, &no_cycles, mode),
+                DynarmicA64::<DummyEnv>::new(img.clone(), &mon, &no_cycles, mode),
                 Err(DynarmicCoreError::Validation(_))
             ));
 
             let mut fm_excl_null = base_cfg;
             fm_excl_null.config_flags |= crate::abi::CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS;
             assert!(matches!(
-                DynarmicA64::<DummyEnv>::new(img, &mon, &fm_excl_null, mode),
+                DynarmicA64::<DummyEnv>::new(img.clone(), &mon, &fm_excl_null, mode),
                 Err(DynarmicCoreError::Validation(_))
             ));
 
             // Even with a real 4 KiB arena, FASTMEM_EXCLUSIVE_ACCESS is forbidden in Exact/Verify.
             let arena = Arc::new(TestFastmemArena::owned_4k(Arc::new(Mutex::new(Vec::new()))));
             assert!(matches!(
-                DynarmicA64::<DummyEnv>::new_with_fastmem(img, &mon, &fm_excl_null, mode, arena),
+                DynarmicA64::<DummyEnv>::new_with_fastmem(
+                    img.clone(),
+                    &mon,
+                    &fm_excl_null,
+                    mode,
+                    arena
+                ),
                 Err(DynarmicCoreError::Validation(_))
             ));
         }
@@ -1948,16 +1981,18 @@ mod tests {
         let mut fm_excl_null = base_cfg;
         fm_excl_null.config_flags |= crate::abi::CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS;
         assert!(matches!(
-            DynarmicA64::<DummyEnv>::new(img, &mon, &fm_excl_null, CoreExecutionMode::Fast),
+            DynarmicA64::<DummyEnv>::new(img.clone(), &mon, &fm_excl_null, CoreExecutionMode::Fast),
             Err(DynarmicCoreError::Validation(_))
         ));
         assert_eq!(monitor_create_calls(&mon), 0);
 
         // Valid control cases: Exact default, Verify default, and Fast with relaxed flags + arena.
         let c_exact =
-            DynarmicA64::<DummyEnv>::new(img, &mon, &base_cfg, CoreExecutionMode::Exact).unwrap();
+            DynarmicA64::<DummyEnv>::new(img.clone(), &mon, &base_cfg, CoreExecutionMode::Exact)
+                .unwrap();
         let c_verify =
-            DynarmicA64::<DummyEnv>::new(img, &mon, &base_cfg, CoreExecutionMode::Verify).unwrap();
+            DynarmicA64::<DummyEnv>::new(img.clone(), &mon, &base_cfg, CoreExecutionMode::Verify)
+                .unwrap();
         let mut fast_relaxed = base_cfg;
         fast_relaxed.config_flags &= !CONFIG_FLAG_HOOK_DATA_CACHE_OPS;
         fast_relaxed.check_halt_on_memory_access = 0;
@@ -1995,7 +2030,7 @@ mod tests {
             })
             .unwrap();
 
-        let mon_base1 = ExclusiveMonitor::new(img_base1, 4).unwrap();
+        let mon_base1 = ExclusiveMonitor::new(img_base1.clone(), 4).unwrap();
         let cfg = default_config(&mon_base1);
 
         // Base monitor + Fast image rejected BEFORE create (create_calls == 0).
@@ -2048,7 +2083,12 @@ mod tests {
         let mut unsafe_cfg = cfg_base;
         unsafe_cfg.config_flags |= CONFIG_FLAG_ALLOW_UNSAFE_OPTIMIZATIONS;
         assert!(matches!(
-            DynarmicA64::<DummyEnv>::new(img_base, &mon_base, &unsafe_cfg, CoreExecutionMode::Fast),
+            DynarmicA64::<DummyEnv>::new(
+                img_base.clone(),
+                &mon_base,
+                &unsafe_cfg,
+                CoreExecutionMode::Fast
+            ),
             Err(DynarmicCoreError::Validation(
                 AbiValidationError::InvalidConfig { .. }
             ))
@@ -2062,7 +2102,7 @@ mod tests {
                 Ok(mock_vtable_with_abi(mock_abi_info_fast))
             })
             .unwrap();
-        let mon_fast = ExclusiveMonitor::new(img_fast, 4).unwrap();
+        let mon_fast = ExclusiveMonitor::new(img_fast.clone(), 4).unwrap();
         let mut fast_cfg = default_config(&mon_fast);
         fast_cfg.config_flags |= CONFIG_FLAG_ALLOW_UNSAFE_OPTIMIZATIONS;
         let fast_core =
@@ -2094,7 +2134,7 @@ mod tests {
                 Ok(mock_vtable_with_abi(mock_abi_info_base_no_guard))
             })
             .unwrap();
-        let mon_no_guard = ExclusiveMonitor::new(img_no_guard, 4).unwrap();
+        let mon_no_guard = ExclusiveMonitor::new(img_no_guard.clone(), 4).unwrap();
         let cfg_no_guard = default_config(&mon_no_guard);
         assert!(matches!(
             DynarmicA64::<DummyEnv>::new(
@@ -2662,5 +2702,57 @@ mod tests {
             assert!(err.source().is_none());
             assert_ne!(err.to_string(), "");
         }
+    }
+
+    #[test]
+    fn smoke_shared_library_full_lifecycle_and_compiler_metadata() {
+        let compiler = bridge_cxx_compiler();
+        assert_ne!(compiler.trim(), "");
+
+        let registry = ImageRegistry::new();
+        let img = registry
+            .load_from_path(DynarmicImageKind::Base, smoke_library_path())
+            .unwrap();
+        let weak_backing = img
+            .backing_weak()
+            .expect("smoke library must retain Arc<OsLibraryHandle>");
+        let mon = ExclusiveMonitor::new(img.clone(), 4).unwrap();
+        let cfg = default_config(&mon);
+        let mut core =
+            DynarmicA64::<DummyEnv>::new(img.clone(), &mon, &cfg, CoreExecutionMode::Exact)
+                .unwrap();
+
+        // Drop registry, image, and monitor while core is still alive: core pins the OS library.
+        drop(registry);
+        drop(img);
+        drop(mon);
+        assert!(weak_backing.upgrade().is_some());
+
+        // Exercise real C++20 FFI context, step, run, and control ops.
+        let mut ctx = CpuContext {
+            pc: GuestVAddr::new(0x4000),
+            ..CpuContext::default()
+        };
+        ctx.x[0] = 0xDEAD_BEEF;
+        core.set_context(&ctx).unwrap();
+        core.set_tpidrro_el0(0xCAFE_BABE).unwrap();
+
+        let mut env = DummyEnv::new(10);
+        assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+        let after_step = core.context().unwrap();
+        assert_eq!(after_step.pc, GuestVAddr::new(0x4004));
+        assert_eq!(after_step.x[0], 0xDEAD_BEEF);
+        assert_eq!(after_step.tpidrro_el0, 0xCAFE_BABE);
+
+        assert_eq!(core.run(&mut env), HaltReason::TicksExhausted);
+        core.invalidate_cache_range(GuestVAddr::new(0x4000), ByteLen::new(64))
+            .unwrap();
+        core.clear_cache().unwrap();
+        core.clear_exclusive_state(&mut env).unwrap();
+        assert_eq!(env.clear_exclusive_calls, 1);
+
+        // Dropping core drops monitor and releases the last Arc<OsLibraryHandle>.
+        drop(core);
+        assert!(weak_backing.upgrade().is_none());
     }
 }

@@ -1,0 +1,335 @@
+//! OS-agnostic dynamic library path validation, 18-symbol C ABI v1 vtable resolution, and
+//! platform handle delegation (`os_loader_win` / `os_loader_unix`).
+
+use std::ffi::{CStr, c_void};
+use std::mem::{size_of, transmute_copy};
+use std::path::Path;
+use std::ptr::NonNull;
+
+use crate::abi::{
+    AbiInfoFn, CoreClearCacheFn, CoreClearExclusiveStateFn, CoreClearHaltFn, CoreCreateFn,
+    CoreDestroyFn, CoreGetContextFn, CoreHaltExecutionFn, CoreInvalidateCacheRangeFn, CoreRunFn,
+    CoreSetContextFn, CoreSetTpidrroEl0Fn, CoreStepFn, MonitorClearFn, MonitorClearProcessorFn,
+    MonitorCreateFn, MonitorDestroyFn, OptBitByNameFn, ViberdenDynarmicVtable,
+};
+use crate::library::DynarmicLoadError;
+
+#[cfg(unix)]
+#[path = "os_loader_unix.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "os_loader_win.rs"]
+mod platform;
+
+pub(crate) use platform::OsLibraryHandle;
+
+const SYM_ABI_INFO: &CStr = c"viberden_dynarmic_abi_info";
+const SYM_OPT_BIT_BY_NAME: &CStr = c"viberden_dynarmic_opt_bit_by_name";
+const SYM_MONITOR_CREATE: &CStr = c"viberden_dynarmic_monitor_create";
+const SYM_MONITOR_DESTROY: &CStr = c"viberden_dynarmic_monitor_destroy";
+const SYM_MONITOR_CLEAR: &CStr = c"viberden_dynarmic_monitor_clear";
+const SYM_MONITOR_CLEAR_PROCESSOR: &CStr = c"viberden_dynarmic_monitor_clear_processor";
+const SYM_CREATE: &CStr = c"viberden_dynarmic_create";
+const SYM_DESTROY: &CStr = c"viberden_dynarmic_destroy";
+const SYM_RUN: &CStr = c"viberden_dynarmic_run";
+const SYM_STEP: &CStr = c"viberden_dynarmic_step";
+const SYM_HALT_EXECUTION: &CStr = c"viberden_dynarmic_halt_execution";
+const SYM_CLEAR_HALT: &CStr = c"viberden_dynarmic_clear_halt";
+const SYM_GET_CONTEXT: &CStr = c"viberden_dynarmic_get_context";
+const SYM_SET_CONTEXT: &CStr = c"viberden_dynarmic_set_context";
+const SYM_SET_TPIDRRO_EL0: &CStr = c"viberden_dynarmic_set_tpidrro_el0";
+const SYM_INVALIDATE_CACHE_RANGE: &CStr = c"viberden_dynarmic_invalidate_cache_range";
+const SYM_CLEAR_CACHE: &CStr = c"viberden_dynarmic_clear_cache";
+const SYM_CLEAR_EXCLUSIVE_STATE: &CStr = c"viberden_dynarmic_clear_exclusive_state";
+
+/// Normative list of the 18 mandatory C ABI v1 symbols exported by `dynarmic-base` /
+/// `dynarmic-fast` (matching `include/viberden_dynarmic_v1.h:274-305`).
+#[cfg(test)]
+pub(crate) const REQUIRED_ABI_SYMBOLS: [&CStr; 18] = [
+    SYM_ABI_INFO,
+    SYM_OPT_BIT_BY_NAME,
+    SYM_MONITOR_CREATE,
+    SYM_MONITOR_DESTROY,
+    SYM_MONITOR_CLEAR,
+    SYM_MONITOR_CLEAR_PROCESSOR,
+    SYM_CREATE,
+    SYM_DESTROY,
+    SYM_RUN,
+    SYM_STEP,
+    SYM_HALT_EXECUTION,
+    SYM_CLEAR_HALT,
+    SYM_GET_CONTEXT,
+    SYM_SET_CONTEXT,
+    SYM_SET_TPIDRRO_EL0,
+    SYM_INVALIDATE_CACHE_RANGE,
+    SYM_CLEAR_CACHE,
+    SYM_CLEAR_EXCLUSIVE_STATE,
+];
+
+/// Abstract raw symbol lookup implemented by [`OsLibraryHandle`] and unit-test fakes.
+pub(crate) trait SymbolResolver {
+    fn resolve_raw(&self, symbol: &'static CStr) -> Result<NonNull<c_void>, DynarmicLoadError>;
+}
+
+/// Validates that `path` is non-empty, strictly absolute, and free of interior NUL bytes.
+///
+/// Enforces fail-closed rejection before invoking `LoadLibraryExW` (where relative paths are
+/// undefined under `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`) or `dlopen`.
+pub(crate) fn validate_library_path(path: &Path) -> Result<(), DynarmicLoadError> {
+    let raw = path.as_os_str();
+    if raw.is_empty() {
+        return Err(DynarmicLoadError::InvalidLibraryPath {
+            reason: "library path is empty",
+        });
+    }
+    if !path.is_absolute() {
+        return Err(DynarmicLoadError::InvalidLibraryPath {
+            reason: "library path must be absolute",
+        });
+    }
+    if raw.as_encoded_bytes().contains(&0) {
+        return Err(DynarmicLoadError::InvalidLibraryPath {
+            reason: "library path contains interior NUL byte",
+        });
+    }
+    Ok(())
+}
+
+/// # Safety
+/// `ptr` must be a valid exported `extern "C"` function pointer with the exact ABI signature `F`.
+unsafe fn cast_symbol<F: Copy>(ptr: NonNull<c_void>) -> F {
+    const {
+        assert!(
+            size_of::<F>() == size_of::<*const c_void>(),
+            "C ABI function pointer size must equal host pointer width"
+        );
+    }
+    let raw: *const c_void = ptr.as_ptr();
+    // SAFETY: Caller guarantees `raw` points to a function with exact ABI signature `F`, and the
+    // compile-time assertion above guarantees identical size.
+    unsafe { transmute_copy(&raw) }
+}
+
+/// Resolves a single typed C ABI v1 function symbol from `resolver`.
+///
+/// # Safety
+/// `resolver` must return a valid `extern "C"` function pointer matching signature `F` for `symbol`.
+unsafe fn resolve_typed<R: SymbolResolver, F: Copy>(
+    resolver: &R,
+    symbol: &'static CStr,
+) -> Result<F, DynarmicLoadError> {
+    let ptr = resolver.resolve_raw(symbol)?;
+    // SAFETY: Caller guarantees `resolver` returns a valid function pointer with signature `F`.
+    Ok(unsafe { cast_symbol::<F>(ptr) })
+}
+
+/// Resolves all 18 mandatory C ABI v1 symbols in deterministic order, failing closed on the first
+/// missing or null symbol.
+///
+/// # Safety
+/// Every symbol returned by `resolver` must match the corresponding `extern "C"` signature in
+/// `include/viberden_dynarmic_v1.h`.
+pub(crate) unsafe fn resolve_vtable<R: SymbolResolver>(
+    resolver: &R,
+) -> Result<ViberdenDynarmicVtable, DynarmicLoadError> {
+    // SAFETY: Each symbol name matches the exact `extern "C"` function pointer typedef in `abi.rs`.
+    let abi_info: AbiInfoFn = unsafe { resolve_typed(resolver, SYM_ABI_INFO) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_opt_bit_by_name`.
+    let opt_bit_by_name: OptBitByNameFn = unsafe { resolve_typed(resolver, SYM_OPT_BIT_BY_NAME) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_monitor_create`.
+    let monitor_create: MonitorCreateFn = unsafe { resolve_typed(resolver, SYM_MONITOR_CREATE) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_monitor_destroy`.
+    let monitor_destroy: MonitorDestroyFn =
+        unsafe { resolve_typed(resolver, SYM_MONITOR_DESTROY) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_monitor_clear`.
+    let monitor_clear: MonitorClearFn = unsafe { resolve_typed(resolver, SYM_MONITOR_CLEAR) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_monitor_clear_processor`.
+    let monitor_clear_processor: MonitorClearProcessorFn =
+        unsafe { resolve_typed(resolver, SYM_MONITOR_CLEAR_PROCESSOR) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_create`.
+    let create: CoreCreateFn = unsafe { resolve_typed(resolver, SYM_CREATE) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_destroy`.
+    let destroy: CoreDestroyFn = unsafe { resolve_typed(resolver, SYM_DESTROY) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_run`.
+    let run: CoreRunFn = unsafe { resolve_typed(resolver, SYM_RUN) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_step`.
+    let step: CoreStepFn = unsafe { resolve_typed(resolver, SYM_STEP) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_halt_execution`.
+    let halt_execution: CoreHaltExecutionFn =
+        unsafe { resolve_typed(resolver, SYM_HALT_EXECUTION) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_clear_halt`.
+    let clear_halt: CoreClearHaltFn = unsafe { resolve_typed(resolver, SYM_CLEAR_HALT) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_get_context`.
+    let get_context: CoreGetContextFn = unsafe { resolve_typed(resolver, SYM_GET_CONTEXT) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_set_context`.
+    let set_context: CoreSetContextFn = unsafe { resolve_typed(resolver, SYM_SET_CONTEXT) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_set_tpidrro_el0`.
+    let set_tpidrro_el0: CoreSetTpidrroEl0Fn =
+        unsafe { resolve_typed(resolver, SYM_SET_TPIDRRO_EL0) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_invalidate_cache_range`.
+    let invalidate_cache_range: CoreInvalidateCacheRangeFn =
+        unsafe { resolve_typed(resolver, SYM_INVALIDATE_CACHE_RANGE) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_clear_cache`.
+    let clear_cache: CoreClearCacheFn = unsafe { resolve_typed(resolver, SYM_CLEAR_CACHE) }?;
+    // SAFETY: Same invariant for `viberden_dynarmic_clear_exclusive_state`.
+    let clear_exclusive_state: CoreClearExclusiveStateFn =
+        unsafe { resolve_typed(resolver, SYM_CLEAR_EXCLUSIVE_STATE) }?;
+
+    Ok(ViberdenDynarmicVtable {
+        abi_info,
+        opt_bit_by_name,
+        monitor_create,
+        monitor_destroy,
+        monitor_clear,
+        monitor_clear_processor,
+        create,
+        destroy,
+        run,
+        step,
+        halt_execution,
+        clear_halt,
+        get_context,
+        set_context,
+        set_tpidrro_el0,
+        invalidate_cache_range,
+        clear_cache,
+        clear_exclusive_state,
+    })
+}
+
+/// Validates `path`, opens the shared library via the OS loader, and resolves all 18 C ABI v1
+/// symbols. If symbol resolution fails, the handle drops immediately and unloads the library.
+pub(crate) fn open_and_resolve(
+    path: &Path,
+) -> Result<(OsLibraryHandle, ViberdenDynarmicVtable), DynarmicLoadError> {
+    validate_library_path(path)?;
+    let handle = OsLibraryHandle::open(path)?;
+    // SAFETY: The shared library implements the normative C ABI v1 header
+    // `include/viberden_dynarmic_v1.h`, which is subsequently verified by `validate_abi_info`.
+    let vtable = unsafe { resolve_vtable(&handle) }?;
+    Ok((handle, vtable))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    struct FakeResolver {
+        symbols: HashMap<&'static str, NonNull<c_void>>,
+    }
+
+    impl FakeResolver {
+        fn complete() -> Self {
+            let mut symbols = HashMap::new();
+            for (idx, sym) in REQUIRED_ABI_SYMBOLS.iter().enumerate() {
+                let addr = 0x1000_usize.saturating_add(idx.saturating_mul(0x10));
+                let ptr = NonNull::new(std::ptr::without_provenance_mut(addr)).unwrap();
+                symbols.insert(sym.to_str().unwrap(), ptr);
+            }
+            Self { symbols }
+        }
+    }
+
+    impl SymbolResolver for FakeResolver {
+        fn resolve_raw(&self, symbol: &'static CStr) -> Result<NonNull<c_void>, DynarmicLoadError> {
+            let name = symbol.to_str().unwrap();
+            self.symbols
+                .get(name)
+                .copied()
+                .ok_or_else(|| DynarmicLoadError::MissingSymbol {
+                    symbol: name,
+                    detail: String::from("missing in fake resolver"),
+                })
+        }
+    }
+
+    fn absolute_sample_path() -> PathBuf {
+        #[cfg(windows)]
+        {
+            PathBuf::from(r"C:\viberden\dynarmic_base.dll")
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("/opt/viberden/libviberden_dynarmic_base.so")
+        }
+    }
+
+    #[test]
+    fn validate_library_path_rejects_empty_relative_and_interior_nul() {
+        assert_eq!(
+            validate_library_path(Path::new("")),
+            Err(DynarmicLoadError::InvalidLibraryPath {
+                reason: "library path is empty",
+            })
+        );
+        assert_eq!(
+            validate_library_path(Path::new("relative/libdynarmic.so")),
+            Err(DynarmicLoadError::InvalidLibraryPath {
+                reason: "library path must be absolute",
+            })
+        );
+
+        let mut with_nul = OsString::from(absolute_sample_path().as_os_str());
+        with_nul.push("\0tail");
+        assert_eq!(
+            validate_library_path(Path::new(&with_nul)),
+            Err(DynarmicLoadError::InvalidLibraryPath {
+                reason: "library path contains interior NUL byte",
+            })
+        );
+
+        assert_eq!(validate_library_path(&absolute_sample_path()), Ok(()));
+    }
+
+    #[test]
+    fn resolve_vtable_succeeds_for_complete_table_and_maps_each_symbol_uniquely() {
+        let resolver = FakeResolver::complete();
+        // SAFETY: Test only inspects resolved function pointer addresses without calling them.
+        let vtable = unsafe { resolve_vtable(&resolver) }.unwrap();
+        let addrs: [usize; 18] = [
+            vtable.abi_info as usize,
+            vtable.opt_bit_by_name as usize,
+            vtable.monitor_create as usize,
+            vtable.monitor_destroy as usize,
+            vtable.monitor_clear as usize,
+            vtable.monitor_clear_processor as usize,
+            vtable.create as usize,
+            vtable.destroy as usize,
+            vtable.run as usize,
+            vtable.step as usize,
+            vtable.halt_execution as usize,
+            vtable.clear_halt as usize,
+            vtable.get_context as usize,
+            vtable.set_context as usize,
+            vtable.set_tpidrro_el0 as usize,
+            vtable.invalidate_cache_range as usize,
+            vtable.clear_cache as usize,
+            vtable.clear_exclusive_state as usize,
+        ];
+        for (idx, addr) in addrs.iter().enumerate() {
+            assert_eq!(*addr, 0x1000_usize.saturating_add(idx.saturating_mul(0x10)));
+        }
+    }
+
+    #[test]
+    fn resolve_vtable_fails_closed_when_any_required_symbol_is_missing() {
+        for sym in REQUIRED_ABI_SYMBOLS {
+            let name = sym.to_str().unwrap();
+            let mut resolver = FakeResolver::complete();
+            resolver.symbols.remove(name);
+            // SAFETY: Test never calls resolved pointers.
+            let err = unsafe { resolve_vtable(&resolver) }.unwrap_err();
+            assert_eq!(
+                err,
+                DynarmicLoadError::MissingSymbol {
+                    symbol: name,
+                    detail: String::from("missing in fake resolver"),
+                }
+            );
+        }
+    }
+}

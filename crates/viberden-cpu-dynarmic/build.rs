@@ -1,0 +1,111 @@
+//! Build script compiling the C++20 Dynarmic C ABI v1 smoke shared libraries via `CMake`
+//! strictly inside `OUT_DIR` and exporting compiler/artifact metadata via `cargo:rustc-env`.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
+
+#[expect(
+    clippy::print_stderr,
+    reason = "Cargo build script reports configuration and CMake failure diagnostics to stderr"
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Cargo build scripts receive OUT_DIR, CARGO_MANIFEST_DIR, and PROFILE via std::env"
+)]
+fn main() -> ExitCode {
+    println!("cargo:rerun-if-changed=include/viberden_dynarmic_v1.h");
+    println!("cargo:rerun-if-changed=bridge/CMakeLists.txt");
+    println!("cargo:rerun-if-changed=bridge/smoke/viberden_dynarmic_smoke.cpp");
+
+    let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR").map(PathBuf::from) else {
+        eprintln!("viberden-cpu-dynarmic build.rs: missing CARGO_MANIFEST_DIR");
+        return ExitCode::FAILURE;
+    };
+    let Ok(out_dir) = std::env::var("OUT_DIR").map(PathBuf::from) else {
+        eprintln!("viberden-cpu-dynarmic build.rs: missing OUT_DIR");
+        return ExitCode::FAILURE;
+    };
+    let profile = std::env::var("PROFILE").unwrap_or_else(|_| String::from("debug"));
+    let cmake_config = if profile == "release" {
+        "Release"
+    } else {
+        "Debug"
+    };
+
+    let source_dir = manifest_dir.join("bridge");
+    let build_dir = out_dir.join("cmake-build");
+
+    let configure_ok = Command::new("cmake")
+        .args(["-S"])
+        .arg(&source_dir)
+        .args(["-B"])
+        .arg(&build_dir)
+        .arg(format!("-DCMAKE_BUILD_TYPE={cmake_config}"))
+        .status()
+        .is_ok_and(|s| s.success());
+    if !configure_ok {
+        eprintln!("viberden-cpu-dynarmic build.rs: cmake configure failed");
+        return ExitCode::FAILURE;
+    }
+
+    let build_ok = Command::new("cmake")
+        .arg("--build")
+        .arg(&build_dir)
+        .args([
+            "--config",
+            cmake_config,
+            "--target",
+            "viberden_dynarmic_smoke",
+            "viberden_dynarmic_smoke_broken",
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !build_ok {
+        eprintln!("viberden-cpu-dynarmic build.rs: cmake build failed");
+        return ExitCode::FAILURE;
+    }
+
+    let Ok(compiler_raw) = fs::read_to_string(build_dir.join("cxx_compiler.txt")) else {
+        eprintln!("viberden-cpu-dynarmic build.rs: failed to read cxx_compiler.txt");
+        return ExitCode::FAILURE;
+    };
+    let compiler = compiler_raw.trim();
+    if compiler.is_empty() {
+        eprintln!("viberden-cpu-dynarmic build.rs: cxx_compiler.txt was empty");
+        return ExitCode::FAILURE;
+    }
+
+    let artifacts_file = build_dir.join(format!("artifact_paths_{cmake_config}.txt"));
+    let Ok(artifacts_raw) = fs::read_to_string(&artifacts_file) else {
+        eprintln!(
+            "viberden-cpu-dynarmic build.rs: failed to read {}",
+            artifacts_file.display()
+        );
+        return ExitCode::FAILURE;
+    };
+
+    let mut smoke_path: Option<&str> = None;
+    let mut broken_path: Option<&str> = None;
+    for line in artifacts_raw.lines() {
+        if let Some(val) = line.strip_prefix("SMOKE=") {
+            smoke_path = Some(val.trim());
+        } else if let Some(val) = line.strip_prefix("SMOKE_BROKEN=") {
+            broken_path = Some(val.trim());
+        }
+    }
+
+    let (Some(smoke), Some(broken)) = (smoke_path, broken_path) else {
+        eprintln!("viberden-cpu-dynarmic build.rs: missing SMOKE or SMOKE_BROKEN entries");
+        return ExitCode::FAILURE;
+    };
+    if !PathBuf::from(smoke).is_file() || !PathBuf::from(broken).is_file() {
+        eprintln!("viberden-cpu-dynarmic build.rs: built smoke artifacts not found on disk");
+        return ExitCode::FAILURE;
+    }
+
+    println!("cargo:rustc-env=VIBERDEN_DYNARMIC_CXX_COMPILER={compiler}");
+    println!("cargo:rustc-env=VIBERDEN_DYNARMIC_SMOKE_LIB={smoke}");
+    println!("cargo:rustc-env=VIBERDEN_DYNARMIC_SMOKE_BROKEN_LIB={broken}");
+    ExitCode::SUCCESS
+}

@@ -33,13 +33,14 @@ pub use page_ledger::{
     HostPageAccess, PAGE_LEDGER_CHUNK_PAGES, PageLedger, PageLedgerCounters, PageLedgerError,
     PageProtectionState, PageRewatchConfig, PageSnapshot, ProducerArmToken, ProducerDomain,
     ProducerExtent, ProducerOwner, ProducerSlotSnapshot, ProtectionBatch, ProtectionTransition,
-    ResourceDomain, ResourceOwner,
+    ResourceDomain, ResourceOwner, WritePos,
 };
 pub use readback::{
     CpuSubrangeWrite, LandingCopy, LandingPlan, ReadbackError, ReadbackLandingResult,
     ReadbackRange, ReadbackSlice, ReadbackTicket, ReadbackWaitStats, apply_landing_to_buffer,
-    build_readback_ticket, complete_readback_landing, complete_readback_landing_with,
-    issue_readback_ticket, plan_safe_landing, split_produced_ranges,
+    build_readback_ticket, build_readback_ticket_at, complete_readback_landing,
+    complete_readback_landing_with, issue_readback_ticket, issue_readback_ticket_at,
+    plan_safe_landing, split_produced_ranges, split_produced_ranges_at,
 };
 pub use write_log::{
     CpuWriteLogBank, DrainStats, WriteLogEntry, WriteLogError, WriterWriteQueue,

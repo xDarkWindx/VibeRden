@@ -139,7 +139,51 @@ impl ProducerOwner {
     }
 }
 
-/// Disjoint byte-range GPU producer extent tracked per owner (`docs/architecture.md` §7.2).
+/// Internal lexicographical GPU write position `(WorkSeq, op_ordinal)` (`docs/architecture.md` §7.3).
+///
+/// Distinguishes multiple GPU operations emitted within a single `WorkSeq` submit without altering
+/// the `.vrtrace` v1 wire format.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WritePos {
+    /// Guest submission order (`WorkSeq`).
+    pub work_seq: WorkSeq,
+    /// Operation ordinal within `work_seq`.
+    pub op_ordinal: u32,
+}
+
+impl WritePos {
+    /// Sentinel zero write position `(WorkSeq(0), 0)`.
+    pub const ZERO: Self = Self {
+        work_seq: WorkSeq::ZERO,
+        op_ordinal: 0,
+    };
+
+    /// Constructs a write position `(work_seq, op_ordinal)`.
+    #[must_use]
+    pub const fn new(work_seq: WorkSeq, op_ordinal: u32) -> Self {
+        Self {
+            work_seq,
+            op_ordinal,
+        }
+    }
+
+    /// Returns the end-of-submit ceiling `(work_seq, u32::MAX)` covering all operations in `work_seq`.
+    #[must_use]
+    pub const fn submit_end(work_seq: WorkSeq) -> Self {
+        Self {
+            work_seq,
+            op_ordinal: u32::MAX,
+        }
+    }
+}
+
+impl fmt::Display for WritePos {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "({}, {})", self.work_seq.get(), self.op_ordinal)
+    }
+}
+
+/// Disjoint byte-range GPU producer extent tracked per owner (`docs/architecture.md` §7.2–§7.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ProducerExtent {
     /// Owner resource of this producer write.
@@ -148,8 +192,8 @@ pub struct ProducerExtent {
     pub paddr: GuestPAddr,
     /// Non-zero byte length of the producer extent.
     pub len: ByteLen,
-    /// GPU work order recorded when this extent was produced.
-    pub work_seq: WorkSeq,
+    /// Full lexicographical GPU write position `(WorkSeq, op_ordinal)` when produced.
+    pub write_pos: WritePos,
     /// Host fence expected to complete this extent.
     pub fence_seq: GpuFenceSeq,
     /// Monotonic ledger arm generation stamped when this extent was armed.
@@ -161,6 +205,12 @@ impl ProducerExtent {
     #[must_use]
     pub const fn domain(self) -> ProducerDomain {
         self.owner.domain()
+    }
+
+    /// Returns the submission-level [`WorkSeq`] of this extent.
+    #[must_use]
+    pub const fn work_seq(self) -> WorkSeq {
+        self.write_pos.work_seq
     }
 
     /// Returns the exclusive end guest physical byte address of this extent.
@@ -387,8 +437,8 @@ pub struct ProducerArmToken {
     pub owner: ProducerOwner,
     /// Generation stamped on `owner` at arm time.
     pub arm_gen: u64,
-    /// GPU command order at arm time.
-    pub work_seq: WorkSeq,
+    /// Full lexicographical GPU write position `(WorkSeq, op_ordinal)` at arm time.
+    pub write_pos: WritePos,
     /// Physical host fence expected to complete this write.
     pub fence_seq: GpuFenceSeq,
 }
@@ -398,6 +448,12 @@ impl ProducerArmToken {
     #[must_use]
     pub const fn domain(self) -> ProducerDomain {
         self.owner.domain()
+    }
+
+    /// Returns the submission-level [`WorkSeq`] of this token.
+    #[must_use]
+    pub const fn work_seq(self) -> WorkSeq {
+        self.write_pos.work_seq
     }
 }
 
@@ -658,6 +714,18 @@ pub enum PageLedgerError {
         /// Guest page index lacking an active producer.
         page: PageIndex,
     },
+    /// Two overlapping GPU writes shared the exact same `(WorkSeq, op_ordinal)` write position
+    /// and therefore lacked a representable order (`docs/architecture.md` §7.3).
+    AmbiguousWriteOrder {
+        /// Owner attempting the conflicting producer write.
+        owner: ProducerOwner,
+        /// Existing live owner on the overlapping bytes, or `None` if already landed.
+        conflicting_owner: Option<ProducerOwner>,
+        /// Ambiguous write position shared by both writes.
+        write_pos: WritePos,
+        /// First overlapping guest physical byte address.
+        paddr: GuestPAddr,
+    },
 }
 
 impl fmt::Display for PageLedgerError {
@@ -691,6 +759,15 @@ impl fmt::Display for PageLedgerError {
             Self::NotProducerPage { page } => {
                 write!(f, "guest page {} has no active GPU producer", page.get())
             }
+            Self::AmbiguousWriteOrder {
+                owner,
+                conflicting_owner,
+                write_pos,
+                paddr,
+            } => write!(
+                f,
+                "ambiguous GPU write order at {paddr} for {owner:?} vs {conflicting_owner:?} at write_pos {write_pos}",
+            ),
         }
     }
 }
@@ -836,7 +913,7 @@ pub struct PageLedger {
     producer_extents: BTreeMap<ProducerOwner, Vec<ProducerExtent>>,
     page_producers: BTreeMap<PageIndex, BTreeSet<ProducerOwner>>,
     page_landings: BTreeMap<PageIndex, BTreeMap<ProducerOwner, GpuFenceSeq>>,
-    landed_work_seq: BTreeMap<u64, (u64, WorkSeq)>,
+    landed_work_seq: BTreeMap<u64, (u64, WritePos)>,
     host_access: BTreeMap<HostPageIndex, HostPageAccess>,
     counters: PageLedgerCounters,
 }
@@ -1264,33 +1341,42 @@ impl PageLedger {
         }
     }
 
-    /// Marks `[paddr, paddr + len)` as a GPU producer for `owner` with `NoAccess` protection.
+    /// Marks `[paddr, paddr + len)` as a GPU producer for `owner` at lexicographical write position
+    /// `write_pos = (WorkSeq, op_ordinal)` with `NoAccess` protection (`§7.2`–`§7.3`).
     ///
-    /// Replaces/splits overlapping extents belonging to `owner` while preserving sibling owners
-    /// sharing the same pages, and returns per-page [`ProducerArmToken`] values (`§7.2` Rule 3–4).
-    pub fn mark_gpu_producer(
+    /// Fails closed with [`PageLedgerError::AmbiguousWriteOrder`] without mutating the ledger if
+    /// any live or already-landed write on overlapping bytes shares the exact same `write_pos`.
+    pub fn mark_gpu_producer_at(
         &mut self,
         owner: ProducerOwner,
         paddr: GuestPAddr,
         len: ByteLen,
-        work_seq: WorkSeq,
+        write_pos: WritePos,
         fence_seq: GpuFenceSeq,
     ) -> Result<(Vec<ProducerArmToken>, ProtectionBatch), PageLedgerError> {
         let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+        let range_start = paddr.get();
+        let range_end = range_start.saturating_add(len.get());
+        self.check_ambiguous_write_order(
+            owner,
+            start_page,
+            end_page,
+            range_start,
+            range_end,
+            write_pos,
+        )?;
         let Some(arm_gen) = self.next_arm_gen.checked_add(1) else {
             return Err(PageLedgerError::EpochExhausted);
         };
         self.next_arm_gen = arm_gen;
 
-        let range_start = paddr.get();
-        let range_end = range_start.saturating_add(len.get());
         let extents = self.producer_extents.entry(owner).or_default();
         subtract_extent_range(extents, range_start, range_end, |_| true);
         extents.push(ProducerExtent {
             owner,
             paddr,
             len,
-            work_seq,
+            write_pos,
             fence_seq,
             arm_gen,
         });
@@ -1308,13 +1394,69 @@ impl PageLedger {
                 page,
                 owner,
                 arm_gen,
-                work_seq,
+                write_pos,
                 fence_seq,
             });
         }
 
         let batch = self.recompute_host_page_range(start_page, end_page);
         Ok((tokens, batch))
+    }
+
+    /// Marks `[paddr, paddr + len)` as a GPU producer for `owner` at `(work_seq, 0)` with
+    /// `NoAccess` protection (`§7.2`–`§7.3`).
+    pub fn mark_gpu_producer(
+        &mut self,
+        owner: ProducerOwner,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        work_seq: WorkSeq,
+        fence_seq: GpuFenceSeq,
+    ) -> Result<(Vec<ProducerArmToken>, ProtectionBatch), PageLedgerError> {
+        self.mark_gpu_producer_at(owner, paddr, len, WritePos::new(work_seq, 0), fence_seq)
+    }
+
+    fn check_ambiguous_write_order(
+        &self,
+        owner: ProducerOwner,
+        start_page: PageIndex,
+        end_page: PageIndex,
+        range_start: u64,
+        range_end: u64,
+        write_pos: WritePos,
+    ) -> Result<(), PageLedgerError> {
+        let owners = self.collect_owners_in_page_range(start_page, end_page);
+        for other_owner in owners {
+            if let Some(extents) = self.producer_extents.get(&other_owner) {
+                for ext in extents {
+                    if ext.write_pos == write_pos
+                        && ext.paddr.get() < range_end
+                        && ext.end_paddr() > range_start
+                    {
+                        return Err(PageLedgerError::AmbiguousWriteOrder {
+                            owner,
+                            conflicting_owner: Some(other_owner),
+                            write_pos,
+                            paddr: GuestPAddr::new(ext.paddr.get().max(range_start)),
+                        });
+                    }
+                }
+            }
+        }
+        for (&start, &(end, landed_pos)) in self.landed_work_seq.range(..range_end).rev() {
+            if end <= range_start {
+                break;
+            }
+            if landed_pos == write_pos {
+                return Err(PageLedgerError::AmbiguousWriteOrder {
+                    owner,
+                    conflicting_owner: None,
+                    write_pos,
+                    paddr: GuestPAddr::new(start.max(range_start)),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Records an in-flight readback landing for `owner` (`fence_seq`) across `pages`, transitioning
@@ -1427,7 +1569,8 @@ impl PageLedger {
         {
             for &(cut_start, cut_end) in &clipped {
                 subtract_extent_range(extents, cut_start, cut_end, |ext| {
-                    ext.arm_gen == token.arm_gen && ext.work_seq.get() <= confirmed_work_seq.get()
+                    ext.arm_gen == token.arm_gen
+                        && ext.write_pos.work_seq.get() <= confirmed_work_seq.get()
                 });
             }
             if extents.is_empty() {
@@ -1487,15 +1630,16 @@ impl PageLedger {
         self.recompute_host_pages_slice(&pages)
     }
 
-    /// Records a monotonic `landed_work_seq` high-water mark over `[paddr, paddr + len)` (`§7.2`).
-    pub fn record_landed_work_seq(
+    /// Records a monotonic `landed_work_seq` high-water mark at `(WorkSeq, op_ordinal)` over
+    /// `[paddr, paddr + len)` (`§7.2`–`§7.3`).
+    pub fn record_landed_write_pos(
         &mut self,
         paddr: GuestPAddr,
         len: ByteLen,
-        work_seq: WorkSeq,
+        write_pos: WritePos,
     ) -> Result<(), PageLedgerError> {
         let _ = self.validate_byte_range(paddr, len)?;
-        if work_seq == WorkSeq::ZERO {
+        if write_pos == WritePos::ZERO {
             return Ok(());
         }
 
@@ -1515,8 +1659,8 @@ impl PageLedger {
         points.push(range_start);
         points.push(range_end);
         for start in overlapping_keys {
-            if let Some((end, existing_seq)) = self.landed_work_seq.remove(&start) {
-                removed.push((start, end, existing_seq));
+            if let Some((end, existing_pos)) = self.landed_work_seq.remove(&start) {
+                removed.push((start, end, existing_pos));
                 points.push(start);
                 points.push(end);
             }
@@ -1525,30 +1669,41 @@ impl PageLedger {
         points.dedup();
 
         let coalesced =
-            build_coalesced_landed_pieces(&points, &removed, range_start, range_end, work_seq);
-        for (start, end, seq) in coalesced {
-            let _ = self.landed_work_seq.insert(start, (end, seq));
+            build_coalesced_landed_pieces(&points, &removed, range_start, range_end, write_pos);
+        for (start, end, pos) in coalesced {
+            let _ = self.landed_work_seq.insert(start, (end, pos));
         }
         Ok(())
     }
 
+    /// Records a monotonic `landed_work_seq` high-water mark at `(work_seq, 0)` over
+    /// `[paddr, paddr + len)` (`§7.2`).
+    pub fn record_landed_work_seq(
+        &mut self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        work_seq: WorkSeq,
+    ) -> Result<(), PageLedgerError> {
+        self.record_landed_write_pos(paddr, len, WritePos::new(work_seq, 0))
+    }
+
     /// Returns merged `[start, end)` intervals inside `[paddr, paddr + len)` whose already-landed
-    /// GPU work order strictly exceeds `min_work_seq` (`§7.3` Rule 1).
-    pub fn landed_work_seq_intervals_above(
+    /// GPU [`WritePos`] strictly exceeds `min_write_pos` (`§7.3` Rule 1).
+    pub fn landed_write_pos_intervals_above(
         &self,
         paddr: GuestPAddr,
         len: ByteLen,
-        min_work_seq: WorkSeq,
+        min_write_pos: WritePos,
     ) -> Result<Vec<(u64, u64)>, PageLedgerError> {
         let _ = self.validate_byte_range(paddr, len)?;
         let range_start = paddr.get();
         let range_end = range_start.saturating_add(len.get());
         let mut intervals = Vec::new();
-        for (&start, &(end, seq)) in self.landed_work_seq.range(..range_end).rev() {
+        for (&start, &(end, pos)) in self.landed_work_seq.range(..range_end).rev() {
             if end <= range_start {
                 break;
             }
-            if seq.get() > min_work_seq.get() {
+            if pos > min_write_pos {
                 intervals.push((start.max(range_start), end.min(range_end)));
             }
         }
@@ -1557,13 +1712,24 @@ impl PageLedger {
         Ok(intervals)
     }
 
-    /// Returns merged `[start, end)` intervals inside `[paddr, paddr + len)` covered by any live
-    /// GPU producer extent whose `WorkSeq` strictly exceeds `min_work_seq` (`§7.3` Rule 1).
-    pub fn live_producer_intervals_above(
+    /// Returns merged `[start, end)` intervals inside `[paddr, paddr + len)` whose already-landed
+    /// GPU [`WorkSeq`] strictly exceeds `min_work_seq` (`§7.3` Rule 1).
+    pub fn landed_work_seq_intervals_above(
         &self,
         paddr: GuestPAddr,
         len: ByteLen,
         min_work_seq: WorkSeq,
+    ) -> Result<Vec<(u64, u64)>, PageLedgerError> {
+        self.landed_write_pos_intervals_above(paddr, len, WritePos::submit_end(min_work_seq))
+    }
+
+    /// Returns merged `[start, end)` intervals inside `[paddr, paddr + len)` covered by any live
+    /// GPU producer extent whose [`WritePos`] strictly exceeds `min_write_pos` (`§7.3` Rule 1).
+    pub fn live_producer_intervals_above_pos(
+        &self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        min_write_pos: WritePos,
     ) -> Result<Vec<(u64, u64)>, PageLedgerError> {
         let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
         let range_start = paddr.get();
@@ -1573,7 +1739,7 @@ impl PageLedger {
         for owner in owners {
             if let Some(extents) = self.producer_extents.get(&owner) {
                 for ext in extents {
-                    if ext.work_seq.get() > min_work_seq.get() {
+                    if ext.write_pos > min_write_pos {
                         intervals.push((
                             ext.paddr.get().max(range_start),
                             ext.end_paddr().min(range_end),
@@ -1585,6 +1751,17 @@ impl PageLedger {
         // `merge_u64_intervals` drops any clipped pair where `start >= end`.
         merge_u64_intervals(&mut intervals);
         Ok(intervals)
+    }
+
+    /// Returns merged `[start, end)` intervals inside `[paddr, paddr + len)` covered by any live
+    /// GPU producer extent whose [`WorkSeq`] strictly exceeds `min_work_seq` (`§7.3` Rule 1).
+    pub fn live_producer_intervals_above(
+        &self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        min_work_seq: WorkSeq,
+    ) -> Result<Vec<(u64, u64)>, PageLedgerError> {
+        self.live_producer_intervals_above_pos(paddr, len, WritePos::submit_end(min_work_seq))
     }
 
     /// Returns `true` if `page` still has a sibling producer owner or a newer extent of `owner`
@@ -1607,7 +1784,7 @@ impl PageLedger {
             extents.iter().any(|ext| {
                 ext.paddr.get() < page_end
                     && ext.end_paddr() > page_start
-                    && ext.work_seq.get() > work_seq.get()
+                    && ext.write_pos.work_seq.get() > work_seq.get()
             })
         });
         Ok(has_newer)
@@ -1631,7 +1808,7 @@ impl PageLedger {
         };
         let mut intervals = Vec::new();
         for ext in extents {
-            if ext.arm_gen == arm_gen && ext.work_seq.get() <= max_work_seq.get() {
+            if ext.arm_gen == arm_gen && ext.write_pos.work_seq.get() <= max_work_seq.get() {
                 intervals.push((
                     ext.paddr.get().max(range_start),
                     ext.end_paddr().min(range_end),
@@ -1674,7 +1851,9 @@ impl PageLedger {
                 if s >= e {
                     continue;
                 }
-                if ext.arm_gen == arm_gen && ext.work_seq.get() <= confirmed_work_seq.get() {
+                if ext.arm_gen == arm_gen
+                    && ext.write_pos.work_seq.get() <= confirmed_work_seq.get()
+                {
                     has_disarmable = true;
                     if !intervals_cover_range(&landed, s, e) {
                         owner_keeps = true;
@@ -1688,13 +1867,13 @@ impl PageLedger {
     }
 
     /// Returns live GPU producer extents of `owner` clipped to `[paddr, paddr + len)` whose
-    /// [`WorkSeq`] does not exceed `max_work_seq`, sorted by ascending physical address (`§7.3`).
-    pub fn owner_extents_in_range(
+    /// [`WritePos`] does not exceed `max_write_pos`, sorted by ascending physical address (`§7.3`).
+    pub fn owner_extents_in_range_at(
         &self,
         owner: ProducerOwner,
         paddr: GuestPAddr,
         len: ByteLen,
-        max_work_seq: WorkSeq,
+        max_write_pos: WritePos,
     ) -> Result<Vec<ProducerExtent>, PageLedgerError> {
         let _ = self.validate_byte_range(paddr, len)?;
         let range_start = paddr.get();
@@ -1704,7 +1883,7 @@ impl PageLedger {
         };
         let mut out = Vec::new();
         for ext in extents {
-            if ext.work_seq.get() > max_work_seq.get() {
+            if ext.write_pos > max_write_pos {
                 continue;
             }
             let s = ext.paddr.get().max(range_start);
@@ -1718,6 +1897,18 @@ impl PageLedger {
             }
         }
         Ok(out)
+    }
+
+    /// Returns live GPU producer extents of `owner` clipped to `[paddr, paddr + len)` whose
+    /// [`WorkSeq`] does not exceed `max_work_seq`, sorted by ascending physical address (`§7.3`).
+    pub fn owner_extents_in_range(
+        &self,
+        owner: ProducerOwner,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        max_work_seq: WorkSeq,
+    ) -> Result<Vec<ProducerExtent>, PageLedgerError> {
+        self.owner_extents_in_range_at(owner, paddr, len, WritePos::submit_end(max_work_seq))
     }
 
     /// Returns merged `[start, end)` intervals inside `[paddr, paddr + len)` clipped to
@@ -2357,8 +2548,9 @@ impl PageLedger {
                     if ext.paddr.get() < page_end && ext.end_paddr() > page_start {
                         touched = true;
                         slot.arm_gen = slot.arm_gen.max(ext.arm_gen);
-                        slot.latest_work_seq =
-                            WorkSeq::new(slot.latest_work_seq.get().max(ext.work_seq.get()));
+                        slot.latest_work_seq = WorkSeq::new(
+                            slot.latest_work_seq.get().max(ext.write_pos.work_seq.get()),
+                        );
                         slot.latest_fence_seq =
                             GpuFenceSeq::new(slot.latest_fence_seq.get().max(ext.fence_seq.get()));
                     }
@@ -2457,7 +2649,7 @@ fn extent_slice_intersects_range(extents: &[ProducerExtent], start: u64, end: u6
 fn extent_matches_token(ext: &ProducerExtent, token: ProducerArmToken) -> bool {
     ext.owner == token.owner
         && ext.arm_gen == token.arm_gen
-        && ext.work_seq == token.work_seq
+        && ext.write_pos == token.write_pos
         && ext.fence_seq == token.fence_seq
 }
 
@@ -2482,8 +2674,8 @@ fn summarize_owner_intervals_extents(
         if intersects {
             has_intersecting = true;
             max_gen = max_gen.max(ext.arm_gen);
-            max_work = max_work.max(ext.work_seq.get());
-            if ext.arm_gen == token_gen && ext.work_seq.get() <= confirmed_work.get() {
+            max_work = max_work.max(ext.write_pos.work_seq.get());
+            if ext.arm_gen == token_gen && ext.write_pos.work_seq.get() <= confirmed_work.get() {
                 has_matching = true;
             }
         }
@@ -2498,37 +2690,36 @@ fn summarize_owner_intervals_extents(
 
 fn build_coalesced_landed_pieces(
     points: &[u64],
-    existing: &[(u64, u64, WorkSeq)],
+    existing: &[(u64, u64, WritePos)],
     range_start: u64,
     range_end: u64,
-    work_seq: WorkSeq,
-) -> Vec<(u64, u64, WorkSeq)> {
-    let mut pieces: Vec<(u64, u64, WorkSeq)> = Vec::new();
+    write_pos: WritePos,
+) -> Vec<(u64, u64, WritePos)> {
+    let mut pieces: Vec<(u64, u64, WritePos)> = Vec::new();
     for (a, b) in points.iter().copied().zip(points.iter().copied().skip(1)) {
         if a >= b {
             continue;
         }
-        let mut chosen = 0_u64;
+        let mut chosen = WritePos::ZERO;
         if a >= range_start && b <= range_end {
-            chosen = chosen.max(work_seq.get());
+            chosen = chosen.max(write_pos);
         }
-        for &(ex_start, ex_end, ex_seq) in existing {
+        for &(ex_start, ex_end, ex_pos) in existing {
             if a >= ex_start && b <= ex_end {
-                chosen = chosen.max(ex_seq.get());
+                chosen = chosen.max(ex_pos);
             }
         }
-        if chosen == 0 {
+        if chosen == WritePos::ZERO {
             continue;
         }
-        let chosen_seq = WorkSeq::new(chosen);
         // Every interval in `existing` touches or overlaps `[range_start, range_end]`, so `(a, b)`
-        // pieces with `chosen > 0` form a single contiguous range with `last.1 == a`.
+        // pieces with `chosen > WritePos::ZERO` form a single contiguous range with `last.1 == a`.
         if let Some(last) = pieces.last_mut()
-            && last.2 == chosen_seq
+            && last.2 == chosen
         {
             last.1 = b;
         } else {
-            pieces.push((a, b, chosen_seq));
+            pieces.push((a, b, chosen));
         }
     }
     pieces
@@ -2597,7 +2788,7 @@ mod tests {
         HostMappingEligibility, HostPageAccess, PAGE_LEDGER_CHUNK_PAGES, PageLedger,
         PageLedgerError, PageProtectionState, PageRewatchConfig, PageSnapshot, ProducerExtent,
         ProducerOwner, ProducerSlotSnapshot, ProtectionBatch, ProtectionTransition, ResourceDomain,
-        ResourceOwner,
+        ResourceOwner, WritePos,
     };
 
     const PAGE: u64 = GUEST_PAGE_SIZE;
@@ -4195,7 +4386,7 @@ mod tests {
                     owner,
                     paddr: GuestPAddr::ZERO,
                     len: ByteLen::new(0x800),
-                    work_seq: WorkSeq::new(5),
+                    write_pos: WritePos::new(WorkSeq::new(5), 0),
                     fence_seq: GpuFenceSeq::new(1),
                     arm_gen: 1,
                 },
@@ -4203,7 +4394,7 @@ mod tests {
                     owner,
                     paddr: GuestPAddr::new(0x800),
                     len: ByteLen::new(0x800),
-                    work_seq: WorkSeq::new(7),
+                    write_pos: WritePos::new(WorkSeq::new(7), 0),
                     fence_seq: GpuFenceSeq::new(2),
                     arm_gen: 2,
                 },
@@ -4282,7 +4473,7 @@ mod tests {
         assert_eq!(p0.len(), 1);
         assert_eq!(p0[0].paddr, GuestPAddr::ZERO);
         assert_eq!(p0[0].len, ByteLen::new(PAGE));
-        assert_eq!(p0[0].work_seq, WorkSeq::new(10));
+        assert_eq!(p0[0].work_seq(), WorkSeq::new(10));
 
         let p1 = ledger
             .owner_extents_on_page(PageIndex::new(1), owner)
@@ -4290,7 +4481,7 @@ mod tests {
         assert_eq!(p1.len(), 1);
         assert_eq!(p1[0].paddr, GuestPAddr::new(PAGE));
         assert_eq!(p1[0].len, ByteLen::new(PAGE));
-        assert_eq!(p1[0].work_seq, WorkSeq::new(20));
+        assert_eq!(p1[0].work_seq(), WorkSeq::new(20));
 
         let p2 = ledger
             .owner_extents_on_page(PageIndex::new(2), owner)
@@ -4298,7 +4489,7 @@ mod tests {
         assert_eq!(p2.len(), 1);
         assert_eq!(p2[0].paddr, GuestPAddr::new(PAGE.saturating_mul(2)));
         assert_eq!(p2[0].len, ByteLen::new(PAGE));
-        assert_eq!(p2[0].work_seq, WorkSeq::new(10));
+        assert_eq!(p2[0].work_seq(), WorkSeq::new(10));
     }
 
     #[test]
@@ -4429,11 +4620,11 @@ mod tests {
             .unwrap();
         assert_eq!(exts1.len(), 3);
         assert_eq!(
-            (exts1[0].paddr, exts1[0].len, exts1[0].work_seq),
+            (exts1[0].paddr, exts1[0].len, exts1[0].work_seq()),
             (GuestPAddr::ZERO, ByteLen::new(0x400), WorkSeq::new(10))
         );
         assert_eq!(
-            (exts1[1].paddr, exts1[1].len, exts1[1].work_seq),
+            (exts1[1].paddr, exts1[1].len, exts1[1].work_seq()),
             (
                 GuestPAddr::new(0x600),
                 ByteLen::new(0x200),
@@ -4441,7 +4632,7 @@ mod tests {
             )
         );
         assert_eq!(
-            (exts1[2].paddr, exts1[2].len, exts1[2].work_seq),
+            (exts1[2].paddr, exts1[2].len, exts1[2].work_seq()),
             (
                 GuestPAddr::new(0xC00),
                 ByteLen::new(0x400),
@@ -4492,7 +4683,7 @@ mod tests {
                 owner3,
                 GuestPAddr::new(0x400),
                 ByteLen::new(0x800),
-                WorkSeq::new(10),
+                WorkSeq::new(30),
                 GpuFenceSeq::new(1),
             )
             .unwrap();
@@ -4501,7 +4692,7 @@ mod tests {
                 owner3,
                 GuestPAddr::new(0x800),
                 ByteLen::new(0x400),
-                WorkSeq::new(20),
+                WorkSeq::new(40),
                 GpuFenceSeq::new(2),
             )
             .unwrap();
@@ -4563,7 +4754,7 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].paddr, GuestPAddr::new(0x800));
         assert_eq!(remaining[0].len, ByteLen::new(0x800));
-        assert_eq!(remaining[0].work_seq, WorkSeq::new(10));
+        assert_eq!(remaining[0].work_seq(), WorkSeq::new(10));
     }
 
     #[test]
@@ -4629,6 +4820,11 @@ mod tests {
         assert!(
             !ledger
                 .page_would_keep_producer_after_work(PageIndex::new(2), owner, WorkSeq::new(10))
+                .unwrap()
+        );
+        assert!(
+            ledger
+                .page_would_keep_producer_after_work(PageIndex::new(2), owner, WorkSeq::new(9))
                 .unwrap()
         );
 
@@ -5780,6 +5976,30 @@ mod tests {
                 .unwrap(),
             vec![(0x200, 0x800)]
         );
+        assert!(
+            ledger
+                .owner_active_disarmable_intervals(
+                    owner,
+                    GuestPAddr::ZERO,
+                    ByteLen::new(PAGE),
+                    tok[0].arm_gen.saturating_add(1),
+                    WorkSeq::new(5),
+                )
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            ledger
+                .owner_active_disarmable_intervals(
+                    owner,
+                    GuestPAddr::ZERO,
+                    ByteLen::new(PAGE),
+                    tok[0].arm_gen,
+                    WorkSeq::new(4),
+                )
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             ledger
                 .page_would_keep_producer_after_landing(
@@ -6033,7 +6253,7 @@ mod tests {
             vec![(0x100, 0x400)]
         );
         let mut wrong_ws = tok_a[0];
-        wrong_ws.work_seq = WorkSeq::new(6);
+        wrong_ws.write_pos = WritePos::new(WorkSeq::new(6), 0);
         assert_eq!(
             ledger
                 .owner_exact_extent_intervals(owner, GuestPAddr::ZERO, ByteLen::new(PAGE), wrong_ws)
@@ -6298,7 +6518,7 @@ mod tests {
         let synthetic_tok = super::ProducerArmToken {
             page: untouched_page,
             owner,
-            work_seq: WorkSeq::new(1),
+            write_pos: WritePos::new(WorkSeq::new(1), 0),
             fence_seq: GpuFenceSeq::new(1),
             arm_gen: 1,
         };
@@ -6361,6 +6581,270 @@ mod tests {
                 .unwrap()
                 .protection_state,
             PageProtectionState::Producer
+        );
+    }
+
+    #[test]
+    fn mark_gpu_producer_at_rejects_ambiguous_write_order_without_mutating_ledger() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(4, host_4k, PageRewatchConfig::Always).unwrap();
+        let buf_a = test_buf_prod(201);
+        let img_b = test_img_prod(202);
+        let pos_7_1 = WritePos::new(WorkSeq::new(7), 1);
+
+        let (tok_a, _) = ledger
+            .mark_gpu_producer_at(
+                buf_a,
+                GuestPAddr::ZERO,
+                ByteLen::new(128),
+                pos_7_1,
+                GpuFenceSeq::new(10),
+            )
+            .unwrap();
+        assert_eq!(tok_a[0].write_pos, pos_7_1);
+        assert_eq!(tok_a[0].work_seq(), WorkSeq::new(7));
+
+        let snap_before = ledger.page_snapshot(PageIndex::ZERO).unwrap();
+        let chunks_before = ledger.allocated_chunks();
+        let err = ledger
+            .mark_gpu_producer_at(
+                img_b,
+                GuestPAddr::new(32),
+                ByteLen::new(96),
+                pos_7_1,
+                GpuFenceSeq::new(11),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            PageLedgerError::AmbiguousWriteOrder {
+                owner: img_b,
+                conflicting_owner: Some(buf_a),
+                write_pos: pos_7_1,
+                paddr: GuestPAddr::new(32),
+            }
+        );
+        assert!(err.to_string().contains("(7, 1)"));
+        // Ledger state and arm_gen must remain untouched after rejecting an ambiguous tie.
+        assert_eq!(ledger.page_snapshot(PageIndex::ZERO).unwrap(), snap_before);
+        assert_eq!(ledger.allocated_chunks(), chunks_before);
+        assert!(
+            ledger
+                .owner_extents_on_page(PageIndex::ZERO, img_b)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Same owner overwriting overlapping bytes at the exact same WritePos is also rejected.
+        let same_owner_err = ledger
+            .mark_gpu_producer_at(
+                buf_a,
+                GuestPAddr::new(64),
+                ByteLen::new(64),
+                pos_7_1,
+                GpuFenceSeq::new(12),
+            )
+            .unwrap_err();
+        assert_eq!(
+            same_owner_err,
+            PageLedgerError::AmbiguousWriteOrder {
+                owner: buf_a,
+                conflicting_owner: Some(buf_a),
+                write_pos: pos_7_1,
+                paddr: GuestPAddr::new(64),
+            }
+        );
+
+        // Disjoint bytes at the exact same WritePos (touching at offset 128) succeed, and arm_gen
+        // must only have advanced to 2 (proving rejected calls did not consume an arm_gen).
+        let (tok_b, _) = ledger
+            .mark_gpu_producer_at(
+                img_b,
+                GuestPAddr::new(128),
+                ByteLen::new(64),
+                pos_7_1,
+                GpuFenceSeq::new(11),
+            )
+            .unwrap();
+        assert_eq!(tok_b[0].arm_gen, tok_a[0].arm_gen.saturating_add(1));
+
+        // After recording a landed write at (7, 1) on [256, 320), overlapping writes at (7, 1)
+        // are also rejected without mutating the ledger.
+        ledger
+            .record_landed_write_pos(GuestPAddr::new(256), ByteLen::new(64), pos_7_1)
+            .unwrap();
+        let landed_err = ledger
+            .mark_gpu_producer_at(
+                img_b,
+                GuestPAddr::new(288),
+                ByteLen::new(64),
+                pos_7_1,
+                GpuFenceSeq::new(12),
+            )
+            .unwrap_err();
+        assert_eq!(
+            landed_err,
+            PageLedgerError::AmbiguousWriteOrder {
+                owner: img_b,
+                conflicting_owner: None,
+                write_pos: pos_7_1,
+                paddr: GuestPAddr::new(288),
+            }
+        );
+        // Touching landed interval at [320, 384) does not overlap and succeeds.
+        let (tok_c, _) = ledger
+            .mark_gpu_producer_at(
+                img_b,
+                GuestPAddr::new(320),
+                ByteLen::new(64),
+                pos_7_1,
+                GpuFenceSeq::new(12),
+            )
+            .unwrap();
+        assert_eq!(tok_c[0].arm_gen, tok_b[0].arm_gen.saturating_add(1));
+
+        // Left-touching live extent (range_end == existing.paddr) at the same WritePos succeeds.
+        let _ = ledger
+            .mark_gpu_producer_at(
+                img_b,
+                GuestPAddr::new(512),
+                ByteLen::new(64),
+                pos_7_1,
+                GpuFenceSeq::new(12),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer_at(
+                buf_a,
+                GuestPAddr::new(448),
+                ByteLen::new(64),
+                pos_7_1,
+                GpuFenceSeq::new(12),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn write_pos_intervals_distinguish_same_submit_ordinals_and_coalesce_exact_matches() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(2, host_4k, PageRewatchConfig::Always).unwrap();
+        let pos_7_1 = WritePos::new(WorkSeq::new(7), 1);
+        let pos_7_2 = WritePos::new(WorkSeq::new(7), 2);
+        let pos_0_1 = WritePos::new(WorkSeq::ZERO, 1);
+
+        // (0, 0) is ignored, while (0, 1) is a non-zero WritePos and is recorded.
+        ledger
+            .record_landed_write_pos(GuestPAddr::ZERO, ByteLen::new(64), WritePos::ZERO)
+            .unwrap();
+        assert!(
+            ledger
+                .landed_write_pos_intervals_above(
+                    GuestPAddr::ZERO,
+                    ByteLen::new(64),
+                    WritePos::ZERO
+                )
+                .unwrap()
+                .is_empty()
+        );
+        ledger
+            .record_landed_write_pos(GuestPAddr::ZERO, ByteLen::new(64), pos_0_1)
+            .unwrap();
+        assert_eq!(
+            ledger
+                .landed_write_pos_intervals_above(
+                    GuestPAddr::ZERO,
+                    ByteLen::new(64),
+                    WritePos::ZERO
+                )
+                .unwrap(),
+            vec![(0, 64)]
+        );
+
+        ledger
+            .record_landed_write_pos(GuestPAddr::ZERO, ByteLen::new(128), pos_7_1)
+            .unwrap();
+        ledger
+            .record_landed_write_pos(GuestPAddr::ZERO, ByteLen::new(64), pos_7_2)
+            .unwrap();
+        // Lower ordinal (7, 1) must not downgrade (7, 2) on [0, 64).
+        ledger
+            .record_landed_write_pos(GuestPAddr::ZERO, ByteLen::new(64), pos_7_1)
+            .unwrap();
+
+        assert_eq!(
+            ledger
+                .landed_write_pos_intervals_above(GuestPAddr::ZERO, ByteLen::new(128), pos_7_1)
+                .unwrap(),
+            vec![(0, 64)]
+        );
+        assert!(
+            ledger
+                .landed_write_pos_intervals_above(GuestPAddr::ZERO, ByteLen::new(128), pos_7_2)
+                .unwrap()
+                .is_empty()
+        );
+        // Submit-level helper uses submit_end(7) so nothing in WorkSeq(7) exceeds WorkSeq(7).
+        assert!(
+            ledger
+                .landed_work_seq_intervals_above(
+                    GuestPAddr::ZERO,
+                    ByteLen::new(128),
+                    WorkSeq::new(7)
+                )
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            ledger
+                .landed_work_seq_intervals_above(
+                    GuestPAddr::ZERO,
+                    ByteLen::new(128),
+                    WorkSeq::new(6)
+                )
+                .unwrap(),
+            vec![(0, 128)]
+        );
+
+        // Live producer intervals above pos distinguish (7, 2) > (7, 1).
+        let buf_a = test_buf_prod(205);
+        let img_b = test_img_prod(206);
+        let _ = ledger
+            .mark_gpu_producer_at(
+                buf_a,
+                GuestPAddr::new(0x100),
+                ByteLen::new(128),
+                pos_7_1,
+                GpuFenceSeq::new(10),
+            )
+            .unwrap();
+        let _ = ledger
+            .mark_gpu_producer_at(
+                img_b,
+                GuestPAddr::new(0x100),
+                ByteLen::new(64),
+                pos_7_2,
+                GpuFenceSeq::new(10),
+            )
+            .unwrap();
+        assert_eq!(
+            ledger
+                .live_producer_intervals_above_pos(
+                    GuestPAddr::new(0x100),
+                    ByteLen::new(128),
+                    pos_7_1,
+                )
+                .unwrap(),
+            vec![(0x100, 0x140)]
+        );
+        assert!(
+            ledger
+                .live_producer_intervals_above_pos(
+                    GuestPAddr::new(0x100),
+                    ByteLen::new(128),
+                    pos_7_2,
+                )
+                .unwrap()
+                .is_empty()
         );
     }
 }

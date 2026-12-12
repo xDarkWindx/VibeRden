@@ -15,7 +15,7 @@ mod memory;
 pub use crate::harness::{
     ComparePolicy, DEFAULT_NOT_COMPARED, DifferentialHarness, DivergenceReport, FPCR_X64_MASK,
     FPSR_X64_MASK, InterpOracleHarness, NotComparedEntry, OracleError, OracleRunSummary,
-    StateMismatch,
+    StateMismatch, verify_step_vs_budget_equivalence,
 };
 pub use crate::memory::{
     DEFAULT_CNTFRQ_HZ, EXCLUSIVE_GRANULE_BYTES, ORACLE_PAGE_SIZE, OracleEnv, OracleMemory,
@@ -1003,6 +1003,209 @@ mod tests {
                 addr: DATA_VA,
                 reference: None,
                 candidate: Some(0x42),
+            }]
+        );
+    }
+
+    #[test]
+    fn harness_run_until_halt_covers_zero_stop_on_trap_and_max_steps() {
+        let ctx = CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        };
+
+        // 1. max_steps == 0 returns ZeroStepsCompared.
+        let mut h_zero = InterpOracleHarness::with_interp(
+            InterpA64::new(),
+            simple_code_mem(&[OP_ADD_X0_1, OP_SVC_21]),
+            &ctx,
+            50,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        assert_eq!(
+            h_zero.run_until_halt(0, |_| false),
+            Err(OracleError::ZeroStepsCompared)
+        );
+
+        // 2. Stops early when `stop_on` accepts StepComplete (even though max_steps == 5).
+        let mut h_stop_on = InterpOracleHarness::with_interp(
+            InterpA64::new(),
+            simple_code_mem(&[OP_ADD_X0_1, OP_ADD_X0_1, OP_ADD_X0_1, OP_SVC_21]),
+            &ctx,
+            50,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        let sum_stop_on = h_stop_on
+            .run_until_halt(5, |halt| halt == HaltReason::StepComplete)
+            .unwrap();
+        assert_eq!(sum_stop_on.compared_steps, 1);
+        assert_eq!(sum_stop_on.final_halt, HaltReason::StepComplete);
+        assert_eq!(sum_stop_on.final_pc, GuestVAddr::new(BASE_PC.get() + 4));
+
+        // 3. Stops on trap even when `stop_on` returns false.
+        let mut h_trap = InterpOracleHarness::with_interp(
+            InterpA64::new(),
+            simple_code_mem(&[OP_ADD_X0_1, OP_SVC_21, OP_ADD_X0_1]),
+            &ctx,
+            50,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        let sum_trap = h_trap.run_until_halt(10, |_| false).unwrap();
+        assert_eq!(sum_trap.compared_steps, 2);
+        assert_eq!(sum_trap.final_halt, HaltReason::Svc { imm: 0x21 });
+        assert_eq!(sum_trap.final_pc, GuestVAddr::new(BASE_PC.get() + 8));
+
+        // 4. Stops at max_steps when no trap or stop_on match occurs.
+        let mut h_max = InterpOracleHarness::with_interp(
+            InterpA64::new(),
+            simple_code_mem(&[OP_ADD_X0_1, OP_ADD_X0_1, OP_ADD_X0_1, OP_SVC_21]),
+            &ctx,
+            50,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        let sum_max = h_max
+            .run_until_halt(2, |halt| matches!(halt, HaltReason::Svc { .. }))
+            .unwrap();
+        assert_eq!(sum_max.compared_steps, 2);
+        assert_eq!(sum_max.final_halt, HaltReason::StepComplete);
+        assert_eq!(sum_max.final_pc, GuestVAddr::new(BASE_PC.get() + 8));
+    }
+
+    #[test]
+    fn verify_step_vs_budget_equivalence_matches() {
+        // STRB W0, [X1]
+        const OP_STRB_W0_X1: u32 = 0x3900_0020;
+        const DATA_VA: GuestVAddr = GuestVAddr::new(0x4000);
+
+        let insns = [OP_ADD_X0_1, OP_STRB_W0_X1, OP_ADD_X0_1, OP_SVC_21];
+        let mut ctx = CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        };
+        ctx.x[1] = DATA_VA.get();
+
+        let mut h_step = InterpOracleHarness::with_interp(
+            InterpA64::new(),
+            simple_code_mem(&insns),
+            &ctx,
+            100,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        let mut h_budget = InterpOracleHarness::with_interp(
+            InterpA64::new(),
+            simple_code_mem(&insns),
+            &ctx,
+            100,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        let (step_sum, budget_sum) =
+            verify_step_vs_budget_equivalence(&mut h_step, &mut h_budget, 16, 100, |halt| {
+                matches!(halt, HaltReason::Svc { .. })
+            })
+            .unwrap();
+        assert_eq!(step_sum.compared_steps, 4);
+        assert_eq!(budget_sum.compared_steps, 1);
+        assert_eq!(step_sum.final_halt, HaltReason::Svc { imm: 0x21 });
+        assert_eq!(budget_sum.final_halt, HaltReason::Svc { imm: 0x21 });
+        assert_eq!(step_sum.final_pc, GuestVAddr::new(BASE_PC.get() + 16));
+        assert_eq!(budget_sum.final_pc, step_sum.final_pc);
+    }
+
+    #[test]
+    fn verify_step_vs_budget_equivalence_detects_divergences() {
+        // STRB W0, [X1]
+        const OP_STRB_W0_X1: u32 = 0x3900_0020;
+        const OP_NOP: u32 = 0xD503_201F;
+        const DATA_VA: GuestVAddr = GuestVAddr::new(0x4000);
+
+        let insns = [OP_ADD_X0_1, OP_STRB_W0_X1, OP_ADD_X0_1, OP_SVC_21];
+        let mut ctx = CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        };
+        ctx.x[1] = DATA_VA.get();
+
+        // 1. HaltReason / PC / RAM divergence when budget stops before SVC.
+        let mut h_step = InterpOracleHarness::with_interp(
+            InterpA64::new(),
+            simple_code_mem(&insns),
+            &ctx,
+            100,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        let mut h_budget = InterpOracleHarness::with_interp(
+            InterpA64::new(),
+            simple_code_mem(&insns),
+            &ctx,
+            100,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        let Err(OracleError::Divergence(rep_halt)) =
+            verify_step_vs_budget_equivalence(&mut h_step, &mut h_budget, 16, 1, |halt| {
+                matches!(halt, HaltReason::Svc { .. })
+            })
+        else {
+            panic!("expected Divergence when budget exhausts before SVC");
+        };
+        assert!(
+            rep_halt
+                .mismatches
+                .iter()
+                .any(|m| matches!(m, StateMismatch::HaltReason { .. }))
+        );
+        assert!(
+            rep_halt
+                .mismatches
+                .iter()
+                .any(|m| matches!(m, StateMismatch::Pc { .. }))
+        );
+        assert!(
+            rep_halt
+                .mismatches
+                .iter()
+                .any(|m| matches!(m, StateMismatch::RamByte { .. }))
+        );
+
+        // 2. Cumulative RAM divergence even when both reach the same SVC and PC.
+        let mut h_step_ram = InterpOracleHarness::with_interp(
+            InterpA64::new(),
+            simple_code_mem(&[OP_ADD_X0_1, OP_STRB_W0_X1, OP_SVC_21]),
+            &ctx,
+            100,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        let mut h_budget_ram = InterpOracleHarness::with_interp(
+            InterpA64::new(),
+            simple_code_mem(&[OP_ADD_X0_1, OP_NOP, OP_SVC_21]),
+            &ctx,
+            100,
+            ComparePolicy::x64_verify(),
+        )
+        .unwrap();
+        let Err(OracleError::Divergence(rep_ram)) = verify_step_vs_budget_equivalence(
+            &mut h_step_ram,
+            &mut h_budget_ram,
+            16,
+            100,
+            |halt| matches!(halt, HaltReason::Svc { .. }),
+        ) else {
+            panic!("expected RAM Divergence between step and budget");
+        };
+        assert_eq!(
+            rep_ram.mismatches,
+            vec![StateMismatch::RamByte {
+                addr: DATA_VA,
+                reference: Some(1),
+                candidate: None,
             }]
         );
     }

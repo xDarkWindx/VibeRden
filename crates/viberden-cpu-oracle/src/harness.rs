@@ -1,7 +1,7 @@
 //! Differential CPU verification harness (`DifferentialHarness`) and comparison policy
 //! (`ComparePolicy`) over `CpuCore<OracleEnv>`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
@@ -440,13 +440,25 @@ where
     /// Runs up to `max_steps` lock-step instructions, stopping early on any non-`StepComplete`
     /// halt. Fails with [`OracleError::ZeroStepsCompared`] if `max_steps == 0`.
     pub fn run_steps(&mut self, max_steps: u64) -> Result<OracleRunSummary, OracleError> {
+        self.run_until_halt(max_steps, |_| false)
+    }
+
+    /// Runs up to `max_steps` lock-step instructions, stopping early as soon as `stop_on(halt)`
+    /// returns `true` or any halt other than [`HaltReason::StepComplete`] occurs.
+    ///
+    /// Fails with [`OracleError::ZeroStepsCompared`] if `max_steps == 0`.
+    pub fn run_until_halt(
+        &mut self,
+        max_steps: u64,
+        stop_on: impl Fn(HaltReason) -> bool,
+    ) -> Result<OracleRunSummary, OracleError> {
         if max_steps == 0 {
             return Err(OracleError::ZeroStepsCompared);
         }
         let mut last_halt = HaltReason::StepComplete;
         for _ in 0..max_steps {
             last_halt = self.step_once()?;
-            if last_halt != HaltReason::StepComplete {
+            if stop_on(last_halt) || last_halt != HaltReason::StepComplete {
                 break;
             }
         }
@@ -575,9 +587,9 @@ where
             });
         }
 
-        compare_ram_writes(
-            self.ref_env.memory(),
-            self.cand_env.memory(),
+        compare_ram_byte_maps(
+            self.ref_env.memory().step_written_bytes(),
+            self.cand_env.memory().step_written_bytes(),
             &mut mismatches,
         );
 
@@ -672,17 +684,83 @@ fn compare_contexts(
     }
 }
 
-fn compare_ram_writes(
-    ref_mem: &OracleMemory,
-    cand_mem: &OracleMemory,
+/// Runs the same guest program in lock-step (`run_until_halt`) and in a single `run_budget` slice,
+/// verifying that both harnesses agree internally and converge to the exact same final
+/// `HaltReason`, `PC`, architectural state, and cumulative guest RAM writes.
+///
+/// The comparison policy of `step_harness` is used for architectural masking. On divergence
+/// between the lock-step and budget executions, returns [`OracleError::Divergence`] with the
+/// lock-step state as `reference` and the budget state as `candidate`.
+pub fn verify_step_vs_budget_equivalence<R1, C1, R2, C2>(
+    step_harness: &mut DifferentialHarness<R1, C1>,
+    budget_harness: &mut DifferentialHarness<R2, C2>,
+    max_steps: u64,
+    budget: u64,
+    stop_on: impl Fn(HaltReason) -> bool,
+) -> Result<(OracleRunSummary, OracleRunSummary), OracleError>
+where
+    R1: CpuCore<OracleEnv>,
+    C1: CpuCore<OracleEnv>,
+    R2: CpuCore<OracleEnv>,
+    C2: CpuCore<OracleEnv>,
+{
+    let step_summary = step_harness.run_until_halt(max_steps, stop_on)?;
+    let budget_summary = budget_harness.run_budget(budget)?;
+
+    let step_ctx = step_harness
+        .candidate()
+        .context()
+        .map_err(OracleError::ReferenceState)?;
+    let budget_ctx = budget_harness
+        .candidate()
+        .context()
+        .map_err(OracleError::CandidateState)?;
+
+    let mut mismatches = Vec::new();
+    if step_summary.final_halt != budget_summary.final_halt {
+        mismatches.push(StateMismatch::HaltReason {
+            reference: step_summary.final_halt,
+            candidate: budget_summary.final_halt,
+        });
+    }
+
+    compare_contexts(
+        &step_ctx,
+        &budget_ctx,
+        *step_harness.policy(),
+        &mut mismatches,
+    );
+    compare_ram_byte_maps(
+        step_harness.cand_env().memory().written_bytes(),
+        budget_harness.cand_env().memory().written_bytes(),
+        &mut mismatches,
+    );
+
+    if mismatches.is_empty() {
+        Ok((step_summary, budget_summary))
+    } else {
+        Err(OracleError::Divergence(Box::new(DivergenceReport {
+            step_index: step_summary.compared_steps,
+            ref_halt: step_summary.final_halt,
+            cand_halt: budget_summary.final_halt,
+            ref_pc: step_ctx.pc,
+            cand_pc: budget_ctx.pc,
+            mismatches,
+        })))
+    }
+}
+
+fn compare_ram_byte_maps(
+    ref_writes: &BTreeMap<u64, u8>,
+    cand_writes: &BTreeMap<u64, u8>,
     mismatches: &mut Vec<StateMismatch>,
 ) {
     let mut touched = BTreeSet::new();
-    touched.extend(ref_mem.step_written_bytes().keys().copied());
-    touched.extend(cand_mem.step_written_bytes().keys().copied());
+    touched.extend(ref_writes.keys().copied());
+    touched.extend(cand_writes.keys().copied());
     for va in touched {
-        let r = ref_mem.step_written_bytes().get(&va).copied();
-        let c = cand_mem.step_written_bytes().get(&va).copied();
+        let r = ref_writes.get(&va).copied();
+        let c = cand_writes.get(&va).copied();
         if r != c {
             mismatches.push(StateMismatch::RamByte {
                 addr: GuestVAddr::new(va),

@@ -173,6 +173,7 @@ struct ViberdenDynarmicHandle final : Dynarmic::A64::UserCallbacks {
     bool exclusive_armed = false;
     void* active_user_data = nullptr;
     bool executing = false;
+    bool suppress_one_trap_tick = false;
     PendingHaltRecord pending_halt{};
     std::unique_ptr<Dynarmic::A64::Jit> jit;
 
@@ -580,6 +581,9 @@ struct ViberdenDynarmicHandle final : Dynarmic::A64::UserCallbacks {
             // Architectural hint instructions are explicit no-ops when hooked (`[D4]`).
             return;
         case Ex::NoExecuteFault: {
+            // Dynarmic increments block.CycleCount() for the trapping instruction in Translate()
+            // (`a64_translate.cpp`); suppress that 1 extra tick in AddTicks() to match InterpA64 (`[D64]`).
+            suppress_one_trap_tick = true;
             // Non-speculative re-query at the exact execution point (`[B4b]`, `[B7]`).
             uint32_t opcode = 0;
             ViberdenMemoryFaultOut fault{};
@@ -631,6 +635,9 @@ struct ViberdenDynarmicHandle final : Dynarmic::A64::UserCallbacks {
         case Ex::UnallocatedEncoding:
         case Ex::ReservedValue:
         case Ex::UnpredictableInstruction: {
+            // Dynarmic increments block.CycleCount() for the trapping instruction in Translate()
+            // (`a64_translate.cpp`); suppress that 1 extra tick in AddTicks() to match InterpA64 (`[D64]`).
+            suppress_one_trap_tick = true;
             uint32_t opcode = 0;
             ViberdenMemoryFaultOut fault{};
             const uint32_t st = cb.memory_read_code(active_user_data, pc, &opcode, &fault);
@@ -707,6 +714,15 @@ struct ViberdenDynarmicHandle final : Dynarmic::A64::UserCallbacks {
     }
 
     void AddTicks(std::uint64_t ticks) override {
+        if (suppress_one_trap_tick) {
+            suppress_one_trap_tick = false;
+            if (ticks > 0) {
+                --ticks;
+            }
+            if (ticks == 0) {
+                return;
+            }
+        }
         const uint32_t st = cb.add_ticks(active_user_data, ticks);
         if (st != VIBERDEN_CB_OK) {
             SignalCallbackPanic(false);
@@ -751,6 +767,7 @@ uint32_t RunOrStep(ViberdenDynarmicHandle* handle,
     handle->executing = true;
     handle->active_user_data = call_user_data;
     handle->pending_halt.Reset();
+    handle->suppress_one_trap_tick = false;
 
     // Clear synchronous/internal halt bits; NEVER clear UserDefined1 (owned by clear_halt C1).
     handle->jit->ClearHalt(Dynarmic::HaltReason::UserDefined2 | Dynarmic::HaltReason::UserDefined3 |

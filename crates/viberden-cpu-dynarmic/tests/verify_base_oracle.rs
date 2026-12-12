@@ -17,7 +17,7 @@ use viberden_cpu_oracle::{
 };
 use viberden_types::addr::{ByteLen, GuestVAddr};
 use viberden_types::cpu::{
-    CpuContext, CpuCore, CpuMemoryFault, Fpcr, Fpsr, HaltReason, InstructionCacheOp,
+    CpuContext, CpuCore, CpuEnv, CpuMemoryFault, Fpcr, Fpsr, HaltReason, InstructionCacheOp,
     MemoryAccessKind, MemoryFaultKind, Pstate,
 };
 
@@ -1683,4 +1683,216 @@ fn verify_base_frint_snan_ioc_d55() {
     assert_eq!(final_ctx.v[29], 0x7FC0_0000);
     assert_eq!(final_ctx.v[30], 0x7FF8_0000_0000_0000);
     assert_eq!(final_ctx.v[31], 0x7FF8_0000_0000_0000);
+}
+
+struct TrapTickCase {
+    name: &'static str,
+    pc: GuestVAddr,
+    insns: &'static [u32],
+    x1: u64,
+    max_steps: usize,
+    expected_step_debit: u64,
+    expected_run_interp_debit: u64,
+    expected_run_dynarmic_debit: u64,
+}
+
+const fn trap_tick_case(
+    name: &'static str,
+    pc: GuestVAddr,
+    insns: &'static [u32],
+    x1: u64,
+    max_steps: usize,
+    expected_step_debit: u64,
+    expected_run_dynarmic_debit: u64,
+) -> TrapTickCase {
+    TrapTickCase {
+        name,
+        pc,
+        insns,
+        x1,
+        max_steps,
+        expected_step_debit,
+        expected_run_interp_debit: expected_step_debit,
+        expected_run_dynarmic_debit,
+    }
+}
+
+#[expect(clippy::expect_used, reason = "integration test helper")]
+fn assert_trap_tick_case(c: &TrapTickCase) {
+    const INITIAL_BUDGET: u64 = 100;
+
+    let mut mem = OracleMemory::new();
+    mem.map_page(BASE_PC, PagePerms::RX);
+    mem.map_page(GuestVAddr::new(0x2000), PagePerms::RW);
+    mem.load_insns(BASE_PC, c.insns).expect("load_insns");
+
+    let mut ctx = CpuContext {
+        pc: c.pc,
+        ..CpuContext::default()
+    };
+    ctx.x[1] = c.x1;
+
+    // 1. step() mode: exact parity on all 14 cases.
+    let mut interp_s = InterpA64::new();
+    let (_mon_s, mut jit_s) = make_verify_core(0);
+    let mut ref_env_s = OracleEnv::new(mem.clone(), INITIAL_BUDGET);
+    let mut cand_env_s = OracleEnv::new(mem.clone(), INITIAL_BUDGET);
+    <InterpA64 as CpuCore<OracleEnv>>::set_context(&mut interp_s, &ctx).expect("ref set_ctx");
+    jit_s.set_context(&ctx).expect("cand set_ctx");
+
+    for _ in 0..c.max_steps {
+        let ref_halt = interp_s.step(&mut ref_env_s);
+        let cand_halt = jit_s.step(&mut cand_env_s);
+        assert_eq!(ref_halt, cand_halt, "step halt mismatch on {}", c.name);
+    }
+    let ref_debit_s = INITIAL_BUDGET.saturating_sub(ref_env_s.ticks_remaining());
+    let cand_debit_s = INITIAL_BUDGET.saturating_sub(cand_env_s.ticks_remaining());
+    assert_eq!(
+        ref_debit_s, c.expected_step_debit,
+        "interp step debit mismatch on {}",
+        c.name
+    );
+    assert_eq!(
+        cand_debit_s, c.expected_step_debit,
+        "dynarmic step debit mismatch on {}",
+        c.name
+    );
+    assert_eq!(
+        cand_env_s.ticks_remaining(),
+        ref_env_s.ticks_remaining(),
+        "step ticks_remaining mismatch on {}",
+        c.name
+    );
+
+    // 2. run() mode: exact parity on ExceptionRaised traps, PC faults, SVC, and PC=0 data
+    //    faults; explicit 0-debit assertion for mid-block data MemoryFaults.
+    let mut interp_r = InterpA64::new();
+    let (_mon_r, mut jit_r) = make_verify_core(0);
+    let mut ref_env_r = OracleEnv::new(mem.clone(), INITIAL_BUDGET);
+    let mut cand_env_r = OracleEnv::new(mem, INITIAL_BUDGET);
+    <InterpA64 as CpuCore<OracleEnv>>::set_context(&mut interp_r, &ctx).expect("ref set_ctx");
+    jit_r.set_context(&ctx).expect("cand set_ctx");
+
+    let ref_halt_r = interp_r.run(&mut ref_env_r);
+    let cand_halt_r = jit_r.run(&mut cand_env_r);
+    assert_eq!(ref_halt_r, cand_halt_r, "run halt mismatch on {}", c.name);
+
+    let ref_debit_r = INITIAL_BUDGET.saturating_sub(ref_env_r.ticks_remaining());
+    let cand_debit_r = INITIAL_BUDGET.saturating_sub(cand_env_r.ticks_remaining());
+    assert_eq!(
+        ref_debit_r, c.expected_run_interp_debit,
+        "interp run debit mismatch on {}",
+        c.name
+    );
+    assert_eq!(
+        cand_debit_r, c.expected_run_dynarmic_debit,
+        "dynarmic run debit mismatch on {}",
+        c.name
+    );
+}
+
+#[test]
+fn verify_base_trap_tick_debit_d64() {
+    // Verifies [D64] trap tick-debit parity between `InterpA64` and `DynarmicA64`:
+    // - `BRK`, `UndefinedInstruction`, and `MemoryFault` debit 0 ticks for the trapping
+    //   instruction itself (while `SVC` debits 1 tick).
+    // - In `step()`, all 14 cases match `InterpA64` identically.
+    // - In `run()`, all `ExceptionRaised` traps (`BRK`, `UndefinedInstruction`, unmapped exec),
+    //   PC-alignment faults, `SVC`, and PC=0 data `MemoryFault`s match `InterpA64` identically.
+    // - Mid-block data `MemoryFault`s in `run()` (e.g. `NOP; LDR [unmapped]`) exit via Dynarmic's
+    //   `EmitCheckMemoryAbort` (`ForceReturnFromRunCode`) before end-of-block cycle subtraction,
+    //   so preceding instructions in the same basic block debit 0 ticks (partial-block under-count
+    //   on a terminal fault; never occurs in `step()` / `verify-base`).
+    const NOP: u32 = 0xD503_201F;
+    const BRK_0: u32 = 0xD420_0000;
+    const UNDEF_0: u32 = 0x0000_0000;
+    const SVC_7: u32 = 0xD400_00E1;
+    const LDR_X0_X1: u32 = 0xF940_0020; // LDR X0, [X1]
+    const STR_X0_X1: u32 = 0xF900_0020; // STR X0, [X1]
+    const LDAR_X0_X1: u32 = 0xC8DF_FC20; // LDAR X0, [X1]
+
+    let cases = [
+        trap_tick_case("brk_at_pc0", BASE_PC, &[BRK_0], 0, 1, 0, 0),
+        trap_tick_case("nop_then_brk", BASE_PC, &[NOP, BRK_0], 0, 2, 1, 1),
+        trap_tick_case(
+            "unmapped_read_at_pc0",
+            BASE_PC,
+            &[LDR_X0_X1],
+            0x5000,
+            1,
+            0,
+            0,
+        ),
+        trap_tick_case(
+            "nop_then_unmapped_read",
+            BASE_PC,
+            &[NOP, LDR_X0_X1],
+            0x5000,
+            2,
+            1,
+            0, // mid-block MemoryAbort in run()
+        ),
+        trap_tick_case(
+            "unmapped_write_at_pc0",
+            BASE_PC,
+            &[STR_X0_X1],
+            0x5000,
+            1,
+            0,
+            0,
+        ),
+        trap_tick_case(
+            "nop_then_unmapped_write",
+            BASE_PC,
+            &[NOP, STR_X0_X1],
+            0x5000,
+            2,
+            1,
+            0, // mid-block MemoryAbort in run()
+        ),
+        trap_tick_case(
+            "align_fault_data_at_pc0",
+            BASE_PC,
+            &[LDAR_X0_X1],
+            0x2001,
+            1,
+            0,
+            0,
+        ),
+        trap_tick_case(
+            "nop_then_align_fault_data",
+            BASE_PC,
+            &[NOP, LDAR_X0_X1],
+            0x2001,
+            2,
+            1,
+            0, // mid-block MemoryAbort in run()
+        ),
+        trap_tick_case(
+            "align_fault_pc_at_pc0",
+            GuestVAddr::new(BASE_PC.get() + 2),
+            &[NOP],
+            0,
+            1,
+            0,
+            0,
+        ),
+        trap_tick_case(
+            "unmapped_exec_at_pc0",
+            GuestVAddr::new(0x5000),
+            &[NOP],
+            0,
+            1,
+            0,
+            0,
+        ),
+        trap_tick_case("undef_at_pc0", BASE_PC, &[UNDEF_0], 0, 1, 0, 0),
+        trap_tick_case("nop_then_undef", BASE_PC, &[NOP, UNDEF_0], 0, 2, 1, 1),
+        trap_tick_case("svc_at_pc0", BASE_PC, &[SVC_7], 0, 1, 1, 1),
+        trap_tick_case("nop_then_svc", BASE_PC, &[NOP, SVC_7], 0, 2, 2, 2),
+    ];
+
+    for c in &cases {
+        assert_trap_tick_case(c);
+    }
 }

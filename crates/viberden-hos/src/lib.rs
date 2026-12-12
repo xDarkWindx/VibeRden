@@ -13,6 +13,7 @@ pub mod memory_types;
 pub mod page_table;
 pub mod published_table;
 pub mod result;
+pub mod runner;
 pub mod scheduler;
 pub mod services;
 pub mod svc;
@@ -70,6 +71,11 @@ pub use published_table::{
     MappingChangeBatch, PublishedPageTable, PublishedVaRun, VaMappingUpdate, VaTranslation,
 };
 pub use result::{ErrorModule, ResultCode};
+pub use runner::{
+    DEFAULT_QUANTUM_TICKS, DEFAULT_TICKS_PER_STEP, GuestMachine, GuestRunnerEnv, IcacheDrain,
+    MappingPublisher, PendingSvcWriteback, RunReport, RunnerConfig, RunnerError, StopReason,
+    ThreadExecState,
+};
 pub use scheduler::{KernelScheduler, ThreadCreateParams, WaitSyncOutcome};
 pub use svc::{
     BreakEvent, InfoType, KernelConfig, KernelState, MAX_BREAK_EVENTS, MAX_DEBUG_LOG_ENTRIES,

@@ -1,0 +1,2095 @@
+//! Pure Layer 1 multi-thread guest execution loop (`GuestMachine`), boundary traits, and
+//! deterministic `RunReport`.
+//!
+//! Pure Layer 1 module (`#![forbid(unsafe_code)]`) implementing `docs/tasks/fase1-r2-runner-cli.md`
+//! §4:
+//! - Static dispatch (`C: CpuCore<E>`, `E: GuestRunnerEnv`, `P: MappingPublisher`, `I: IpcBridge`)
+//!   with zero `dyn CpuCore` on the hot path.
+//! - Deterministic round-robin core selection, `clear_exclusive_state` on context switch and `SVC`,
+//!   unconditional typed [`PendingSvcWriteback`] (`WaitSync` vs `ResultOnly`), real tick accounting
+//!   (no phantom tick on traps), mandatory `HaltReason` dispatch before `max_steps` post-check,
+//!   timer-jump wakeup on idle, and deadlock/fault causal attribution in `ServiceGapReport`.
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+
+use viberden_memory_model::{GuestMemoryAccess, KernelZeroKind};
+use viberden_types::{
+    ActiveInterrupts, ByteLen, CpuContext, CpuControlError, CpuCore, CpuEnv, CpuMemoryFault,
+    CpuStateError, GuestPAddr, GuestVAddr, HaltReason, InternalFaultKind, InterruptControlError,
+    InterruptMask, KernelObjectHandle, WriterId,
+};
+
+use crate::ipc::{IpcBridge, ServiceGapReport};
+use crate::kernel_objects::{KObject, ThreadState};
+use crate::page_table::{PageTableError, ZeroedPhysicalReceipt};
+use crate::published_table::MappingChangeBatch;
+use crate::result::ResultCode;
+use crate::svc::{BreakEvent, KernelState};
+use crate::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc};
+
+/// Default per-thread execution quantum in ticks (`10_000`).
+pub const DEFAULT_QUANTUM_TICKS: u64 = 10_000;
+
+/// Default guest clock ticks advanced per retired instruction (`1`).
+pub const DEFAULT_TICKS_PER_STEP: u64 = 1;
+
+/// Boundary trait implemented by Layer 2/3 host memory adapters to publish page-table batches
+/// and fulfill physical allocation, zeroing, and privileged boot-time physical writes.
+pub trait MappingPublisher {
+    /// Atomically publishes `batch` to the external `PublishedPageTable` / fastmem view.
+    fn publish_batch(&mut self, batch: &MappingChangeBatch) -> Result<(), RunnerError>;
+
+    /// Allocates `len` contiguous physical bytes for fresh-page or heap-growth mappings.
+    fn alloc_physical(&mut self, len: ByteLen) -> Option<GuestPAddr>;
+
+    /// Zero-initializes `[paddr, paddr + len)` outside `KernelLock` and returns a receipt.
+    fn zero_physical(
+        &mut self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        kind: KernelZeroKind,
+    ) -> Result<ZeroedPhysicalReceipt, RunnerError>;
+
+    /// Privileged physical write (bypasses guest `Perm_R` and works pre-map at session boot, e.g.
+    /// `0x1000` B `time` shared memory under `WriterId::HleService(0)`).
+    fn write_physical(
+        &mut self,
+        paddr: GuestPAddr,
+        src: &[u8],
+        writer: WriterId,
+    ) -> Result<(), RunnerError>;
+}
+
+/// Drained guest instruction-cache invalidation work reported by [`GuestRunnerEnv`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum IcacheDrain {
+    /// No instruction cache maintenance occurred since the previous drain.
+    #[default]
+    None,
+    /// Specific virtual address ranges requiring `CpuCore::invalidate_cache_range`.
+    Ranges(Vec<(GuestVAddr, ByteLen)>),
+    /// Full instruction cache invalidation (`IC IALLU` / `IC IALLUIS`).
+    ClearAll,
+}
+
+/// Execution environment boundary combining [`CpuEnv`] with a dedicated `WriterId::HleService(0)`
+/// memory guard, tick-budget setters, and instruction-cache drain.
+pub trait GuestRunnerEnv: CpuEnv {
+    /// Dedicated `WriterId::HleService(0)` guard (distinct from the CPU core's `WriterId`) used
+    /// for all kernel/SVC/IPC TLS, B/C buffer, and user-mutex accesses.
+    fn hle_memory(&mut self) -> &mut dyn GuestMemoryAccess;
+
+    /// Sets the deterministic tick budget for the upcoming `CpuCore::run` / `CpuCore::step`.
+    fn set_ticks_remaining(&mut self, ticks: u64);
+
+    /// Updates `CNTPCT_EL0` exposed to guest `MRS ..., CNTPCT_EL0` reads.
+    fn set_cntpct_el0(&mut self, cntpct: u64);
+
+    /// Drains any pending `IC *` maintenance operations recorded during guest execution.
+    fn drain_icache_invalidation(&mut self) -> IcacheDrain;
+}
+
+/// Typed register writeback deferred until a blocked thread resumes execution.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PendingSvcWriteback {
+    /// No deferred SVC writeback pending.
+    #[default]
+    None,
+    /// `svcWaitSynchronization`: writes `W0 = wait_result` and
+    /// `W1 = wait_index.unwrap_or(u32::MAX)` (`0xFFFF_FFFF` on timeout/cancellation).
+    WaitSync,
+    /// `svcArbitrateLock` / `svcWaitProcessWideKeyAtomic`: writes **only** `W0 = wait_result`,
+    /// preserving `X1` intact (`#47 [B3]`, `#51 [D63]`).
+    ResultOnly,
+}
+
+/// Configuration parameters for [`GuestMachine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunnerConfig {
+    /// Maximum ticks executed by a single thread before rotating cores (must be `>= 1`).
+    pub quantum_ticks: u64,
+    /// Guest `CNTPCT_EL0` ticks advanced per retired instruction (`>= 1` recommended; default `1`).
+    pub ticks_per_step: u64,
+    /// When `true`, an unknown/unimplemented SVC halts with [`StopReason::UnimplementedSvc`].
+    pub halt_on_unimplemented_svc: bool,
+    /// When `true`, executes one architectural instruction per iteration via `CpuCore::step`.
+    pub single_step: bool,
+}
+
+impl Default for RunnerConfig {
+    fn default() -> Self {
+        Self {
+            quantum_ticks: DEFAULT_QUANTUM_TICKS,
+            ticks_per_step: DEFAULT_TICKS_PER_STEP,
+            halt_on_unimplemented_svc: false,
+            single_step: false,
+        }
+    }
+}
+
+/// Fail-closed host/contract error returned by [`GuestMachine`] operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunnerError {
+    /// Architectural CPU context read/write failed.
+    CpuState(CpuStateError),
+    /// CPU cache or exclusive-monitor control failed (core is now poisoned).
+    CpuControl(CpuControlError),
+    /// Edge-triggered interrupt acknowledgement failed.
+    Interrupt(InterruptControlError),
+    /// Page-table state transition failed.
+    PageTable(PageTableError),
+    /// Kernel object or handle operation failed.
+    Kernel(ResultCode),
+    /// External [`MappingPublisher`] operation failed.
+    MappingPublish(String),
+    /// Scheduler selected a `KThread` with no registered [`ThreadExecState`].
+    MissingThread(KernelObjectHandle),
+    /// Invalid [`RunnerConfig`] parameter.
+    InvalidConfig(&'static str),
+}
+
+impl From<CpuStateError> for RunnerError {
+    fn from(err: CpuStateError) -> Self {
+        Self::CpuState(err)
+    }
+}
+
+impl From<CpuControlError> for RunnerError {
+    fn from(err: CpuControlError) -> Self {
+        Self::CpuControl(err)
+    }
+}
+
+impl From<InterruptControlError> for RunnerError {
+    fn from(err: InterruptControlError) -> Self {
+        Self::Interrupt(err)
+    }
+}
+
+impl From<PageTableError> for RunnerError {
+    fn from(err: PageTableError) -> Self {
+        Self::PageTable(err)
+    }
+}
+
+impl fmt::Display for RunnerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CpuState(err) => write!(f, "CPU state error: {err}"),
+            Self::CpuControl(err) => write!(f, "CPU control error: {err}"),
+            Self::Interrupt(err) => write!(f, "CPU interrupt error: {err}"),
+            Self::PageTable(err) => write!(f, "page table error: {err}"),
+            Self::Kernel(rc) => write!(f, "kernel error: {rc}"),
+            Self::MappingPublish(msg) => write!(f, "mapping publish error: {msg}"),
+            Self::MissingThread(handle) => {
+                write!(f, "missing ThreadExecState for kernel thread {handle:?}")
+            }
+            Self::InvalidConfig(msg) => write!(f, "invalid runner config: {msg}"),
+        }
+    }
+}
+
+impl Error for RunnerError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::CpuState(err) => Some(err),
+            Self::CpuControl(err) => Some(err),
+            Self::Interrupt(err) => Some(err),
+            Self::PageTable(err) => Some(err),
+            Self::Kernel(_)
+            | Self::MappingPublish(_)
+            | Self::MissingThread(_)
+            | Self::InvalidConfig(_) => None,
+        }
+    }
+}
+
+/// Terminal reason returned by [`GuestMachine::run_until_stop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StopReason {
+    /// Guest invoked `svcExitProcess`.
+    ProcessExited,
+    /// All guest threads terminated without invoking `svcExitProcess`.
+    AllThreadsExited,
+    /// Reached caller-supplied `max_steps` budget.
+    StepLimitReached,
+    /// Guest invoked `svcBreak`.
+    GuestBreak(BreakEvent),
+    /// Guest invoked an unimplemented SVC with `halt_on_unimplemented_svc = true`.
+    UnimplementedSvc {
+        /// Raw 16-bit SVC immediate.
+        imm: u16,
+    },
+    /// No runnable threads and no pending timers, while `blocked_threads > 0` remain blocked.
+    Deadlock {
+        /// Number of threads permanently blocked without a wakeup timer.
+        blocked_threads: usize,
+    },
+    /// Guest executed `BRK #imm16`.
+    Breakpoint {
+        /// Program counter of the `BRK` instruction.
+        pc: GuestVAddr,
+        /// 16-bit immediate operand.
+        imm: u16,
+    },
+    /// Guest triggered a structured memory fault.
+    MemoryFault {
+        /// Program counter of the faulting instruction.
+        pc: GuestVAddr,
+        /// Detailed memory fault classification.
+        fault: CpuMemoryFault,
+    },
+    /// Guest executed an architecturally undefined instruction.
+    UndefinedInstruction {
+        /// Program counter of the undefined instruction.
+        pc: GuestVAddr,
+        /// Raw 32-bit instruction word.
+        opcode: u32,
+    },
+    /// Guest executed a valid A64 instruction not yet supported by the CPU backend.
+    UnsupportedInstruction {
+        /// Program counter of the unsupported instruction.
+        pc: GuestVAddr,
+        /// Raw 32-bit instruction word.
+        opcode: u32,
+    },
+    /// Fatal CPU backend or FFI internal fault.
+    InternalFault(InternalFaultKind),
+    /// External asynchronous `STOP` or `PAUSE` interrupt halted execution.
+    Interrupted(ActiveInterrupts),
+}
+
+/// Structured execution summary returned by [`GuestMachine::run_until_stop`].
+#[derive(Debug, Clone)]
+pub struct RunReport {
+    /// Terminal stop classification.
+    pub stop_reason: StopReason,
+    /// Total retired instructions / consumed ticks during this run call.
+    pub total_steps: u64,
+    /// Monotonic kernel `CNTPCT_EL0` tick count at stop.
+    pub total_ticks: u64,
+    /// Non-zero SVC call histogram (`imm -> count`).
+    pub svc_histogram: BTreeMap<u8, u64>,
+    /// Bounded guest debug messages recorded via `svcOutputDebugString`.
+    pub debug_strings: Vec<String>,
+    /// Bounded guest `svcBreak` events.
+    pub break_events: Vec<BreakEvent>,
+    /// Snapshot of deduplicated service/SVC gaps owned by the IPC bridge.
+    pub service_gaps: ServiceGapReport,
+}
+
+/// Per-thread architectural execution state tracked by [`GuestMachine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadExecState {
+    /// Saved AArch64 EL0 register context.
+    pub ctx: CpuContext,
+    /// Thread-local storage pointer (`TPIDRRO_EL0`).
+    pub tls_va: GuestVAddr,
+    /// Deferred register writeback pending upon wakeup from a blocking SVC.
+    pub pending_writeback: PendingSvcWriteback,
+    /// Remaining ticks in the current scheduling quantum.
+    pub remaining_quantum: u64,
+}
+
+/// Pure Layer 1 multi-thread Horizon guest machine (`#![forbid(unsafe_code)]`).
+///
+/// Statically parameterized over CPU core `C`, execution environment `E`, mapping publisher `P`,
+/// and IPC bridge `I` (single owner of `ServiceGapReport`).
+pub struct GuestMachine<C, E, P, I>
+where
+    C: CpuCore<E>,
+    E: GuestRunnerEnv,
+    P: MappingPublisher,
+    I: IpcBridge,
+{
+    core: C,
+    env: E,
+    publisher: P,
+    kernel: KernelState,
+    ipc: I,
+    threads: BTreeMap<KernelObjectHandle, ThreadExecState>,
+    active_thread: Option<KernelObjectHandle>,
+    next_core_cursor: u8,
+    tls_allocator: TlsSlotAllocator,
+    time_shmem_paddr: Option<GuestPAddr>,
+    config: RunnerConfig,
+}
+
+impl<C, E, P, I> fmt::Debug for GuestMachine<C, E, P, I>
+where
+    C: CpuCore<E>,
+    E: GuestRunnerEnv,
+    P: MappingPublisher,
+    I: IpcBridge,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuestMachine")
+            .field("thread_count", &self.threads.len())
+            .field("active_thread", &self.active_thread)
+            .field("next_core_cursor", &self.next_core_cursor)
+            .field("time_shmem_paddr", &self.time_shmem_paddr)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C, E, P, I> GuestMachine<C, E, P, I>
+where
+    C: CpuCore<E>,
+    E: GuestRunnerEnv,
+    P: MappingPublisher,
+    I: IpcBridge,
+{
+    /// Constructs a new [`GuestMachine`] seeded with `main_thread` and its initial context/TLS.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructor binds the 4 statically dispatched subsystems plus kernel, main thread, and config explicitly"
+    )]
+    pub fn new(
+        core: C,
+        env: E,
+        publisher: P,
+        kernel: KernelState,
+        ipc: I,
+        main_thread: KernelObjectHandle,
+        main_ctx: CpuContext,
+        main_tls_va: GuestVAddr,
+        config: RunnerConfig,
+    ) -> Result<Self, RunnerError> {
+        if config.quantum_ticks == 0 {
+            return Err(RunnerError::InvalidConfig("quantum_ticks must be non-zero"));
+        }
+
+        let mut threads = BTreeMap::new();
+        threads.insert(
+            main_thread,
+            ThreadExecState {
+                ctx: main_ctx,
+                tls_va: main_tls_va,
+                pending_writeback: PendingSvcWriteback::None,
+                remaining_quantum: config.quantum_ticks,
+            },
+        );
+
+        Ok(Self {
+            core,
+            env,
+            publisher,
+            kernel,
+            ipc,
+            threads,
+            active_thread: None,
+            next_core_cursor: 0,
+            tls_allocator: TlsSlotAllocator::with_initial_page(main_tls_va, 1),
+            time_shmem_paddr: None,
+            config,
+        })
+    }
+
+    /// Initializes the `0x1000`-byte `time:*` shared memory physical page once at session boot
+    /// via `MappingPublisher::write_physical` under `WriterId::HleService(0)`.
+    pub fn init_time_shared_memory(
+        &mut self,
+        paddr: GuestPAddr,
+        image: &[u8],
+    ) -> Result<(), RunnerError> {
+        self.publisher
+            .write_physical(paddr, image, WriterId::HleService(0))?;
+        self.time_shmem_paddr = Some(paddr);
+        Ok(())
+    }
+
+    /// Registers an additional pre-created thread (e.g. in unit tests or boot helpers).
+    pub fn register_thread(
+        &mut self,
+        handle: KernelObjectHandle,
+        ctx: CpuContext,
+        tls_va: GuestVAddr,
+    ) {
+        self.threads.insert(
+            handle,
+            ThreadExecState {
+                ctx,
+                tls_va,
+                pending_writeback: PendingSvcWriteback::None,
+                remaining_quantum: self.config.quantum_ticks,
+            },
+        );
+    }
+
+    /// Returns a shared reference to the underlying [`KernelState`].
+    #[must_use]
+    pub const fn kernel(&self) -> &KernelState {
+        &self.kernel
+    }
+
+    /// Returns a mutable reference to the underlying [`KernelState`].
+    pub fn kernel_mut(&mut self) -> &mut KernelState {
+        &mut self.kernel
+    }
+
+    /// Returns a shared reference to the CPU core.
+    #[must_use]
+    pub const fn core(&self) -> &C {
+        &self.core
+    }
+
+    /// Returns a shared reference to the execution environment.
+    #[must_use]
+    pub const fn env(&self) -> &E {
+        &self.env
+    }
+
+    /// Returns a shared reference to the [`MappingPublisher`].
+    #[must_use]
+    pub const fn publisher(&self) -> &P {
+        &self.publisher
+    }
+
+    /// Returns a shared reference to the [`IpcBridge`] (single owner of `ServiceGapReport`).
+    #[must_use]
+    pub const fn ipc(&self) -> &I {
+        &self.ipc
+    }
+
+    /// Returns a mutable reference to the [`IpcBridge`].
+    pub fn ipc_mut(&mut self) -> &mut I {
+        &mut self.ipc
+    }
+
+    /// Returns the active [`RunnerConfig`].
+    #[must_use]
+    pub const fn config(&self) -> RunnerConfig {
+        self.config
+    }
+
+    /// Toggles `single_step` mode dynamically (e.g. between `run` and `step` tests).
+    pub fn set_single_step(&mut self, single_step: bool) {
+        self.config.single_step = single_step;
+    }
+
+    /// Returns the currently loaded guest thread handle, if any.
+    #[must_use]
+    pub const fn active_thread(&self) -> Option<KernelObjectHandle> {
+        self.active_thread
+    }
+
+    /// Returns the saved [`ThreadExecState`] for `handle`, if registered.
+    #[must_use]
+    pub fn thread_state(&self, handle: KernelObjectHandle) -> Option<&ThreadExecState> {
+        self.threads.get(&handle)
+    }
+
+    /// Returns the configured physical base address of `time:*` shared memory, if initialized.
+    #[must_use]
+    pub const fn time_shmem_paddr(&self) -> Option<GuestPAddr> {
+        self.time_shmem_paddr
+    }
+
+    /// Runs the guest machine deterministically until a terminal [`StopReason`] occurs or
+    /// `max_steps` instructions/ticks have been executed.
+    pub fn run_until_stop(&mut self, max_steps: u64) -> Result<RunReport, RunnerError> {
+        let mut total_steps: u64 = 0;
+
+        loop {
+            // Step 1: Pre-check `max_steps` before executing the next instruction (`#50 [B]`).
+            if total_steps >= max_steps {
+                return Ok(self.build_report(StopReason::StepLimitReached, total_steps));
+            }
+
+            // Step 2: Deterministic round-robin core selection, idle timer jump, or exit/deadlock.
+            let Some((selected_core, next_handle)) = self.select_next_running_thread() else {
+                if let Some(deadline) = self.kernel.next_wake_tick() {
+                    let _ = self.kernel.set_system_tick(deadline);
+                    continue;
+                }
+                let blocked_threads = self.count_blocked_threads();
+                if blocked_threads > 0 {
+                    let _ = self.ipc.gaps_mut().mark_last_causal();
+                    return Ok(
+                        self.build_report(StopReason::Deadlock { blocked_threads }, total_steps)
+                    );
+                }
+                return Ok(self.build_report(StopReason::AllThreadsExited, total_steps));
+            };
+
+            // Step 3: Context switch (`clear_exclusive_state`) + unconditional typed writeback.
+            self.switch_and_apply_writeback(next_handle)?;
+
+            // Step 4: Execute quantum and account ONLY real consumed ticks (no `.max(1)`!).
+            let remaining_quantum = {
+                let ts = self
+                    .threads
+                    .get_mut(&next_handle)
+                    .ok_or(RunnerError::MissingThread(next_handle))?;
+                if ts.remaining_quantum == 0 {
+                    ts.remaining_quantum = self.config.quantum_ticks;
+                }
+                ts.remaining_quantum
+            };
+            let steps_left = max_steps.saturating_sub(total_steps);
+            let initial_budget = if self.config.single_step {
+                1
+            } else {
+                remaining_quantum.min(steps_left)
+            };
+
+            self.env.set_ticks_remaining(initial_budget);
+            self.env.set_cntpct_el0(self.kernel.system_tick());
+            let halt = if self.config.single_step {
+                self.core.step(&mut self.env)
+            } else {
+                self.core.run(&mut self.env)
+            };
+
+            let executed = initial_budget.saturating_sub(self.env.ticks_remaining());
+            total_steps = total_steps.saturating_add(executed);
+            let tick_delta = executed.saturating_mul(self.config.ticks_per_step);
+            if tick_delta > 0 {
+                let _ = self.kernel.advance_ticks(tick_delta);
+            }
+            if let Some(ts) = self.threads.get_mut(&next_handle) {
+                ts.remaining_quantum = ts.remaining_quantum.saturating_sub(executed);
+            }
+
+            // Step 5: Drain guest instruction-cache invalidations.
+            self.drain_icache()?;
+
+            // Step 6: Mandatory dispatch of already-produced `HaltReason` BEFORE post-check.
+            if let Some(stop_reason) = self.dispatch_halt(halt, next_handle)? {
+                return Ok(self.build_report(stop_reason, total_steps));
+            }
+
+            // Rotate round-robin core cursor whenever quantum reached 0 (even across `Svc`!).
+            let quantum_expired = self
+                .threads
+                .get(&next_handle)
+                .is_some_and(|ts| ts.remaining_quantum == 0);
+            if quantum_expired {
+                let core_count = self.kernel.scheduler().core_count().max(1);
+                let next_cursor = selected_core.saturating_add(1);
+                self.next_core_cursor = if next_cursor >= core_count {
+                    0
+                } else {
+                    next_cursor
+                };
+            }
+
+            // Post-check `max_steps` ONLY after dispatching the already-produced `HaltReason`.
+            if total_steps >= max_steps {
+                return Ok(self.build_report(StopReason::StepLimitReached, total_steps));
+            }
+        }
+    }
+
+    fn select_next_running_thread(&self) -> Option<(u8, KernelObjectHandle)> {
+        let core_count = self.kernel.scheduler().core_count().max(1);
+        let start = if self.next_core_cursor >= core_count {
+            0
+        } else {
+            self.next_core_cursor
+        };
+
+        for offset in 0..core_count {
+            let sum = start.saturating_add(offset);
+            let core = if sum >= core_count {
+                sum.saturating_sub(core_count)
+            } else {
+                sum
+            };
+            if let Some(handle) = self.kernel.scheduler().running_thread(core) {
+                return Some((core, handle));
+            }
+        }
+        None
+    }
+
+    fn count_blocked_threads(&self) -> usize {
+        self.threads
+            .keys()
+            .filter(|&&handle| {
+                self.kernel
+                    .objects()
+                    .get(handle)
+                    .ok()
+                    .and_then(KObject::as_thread)
+                    .is_some_and(|t| {
+                        matches!(
+                            t.state,
+                            ThreadState::WaitingSync
+                                | ThreadState::WaitingMutex
+                                | ThreadState::WaitingCondVar
+                                | ThreadState::Sleeping
+                        )
+                    })
+            })
+            .count()
+    }
+
+    fn switch_and_apply_writeback(
+        &mut self,
+        next_handle: KernelObjectHandle,
+    ) -> Result<(), RunnerError> {
+        let switching = self.active_thread != Some(next_handle);
+        if switching {
+            if let Some(prev_handle) = self.active_thread
+                && let Some(prev_state) = self.threads.get_mut(&prev_handle)
+            {
+                prev_state.ctx = self.core.context()?;
+            }
+            self.core.clear_exclusive_state(&mut self.env)?;
+        }
+
+        let pending = self
+            .threads
+            .get(&next_handle)
+            .ok_or(RunnerError::MissingThread(next_handle))?
+            .pending_writeback;
+
+        let mut need_load_ctx = switching;
+        match pending {
+            PendingSvcWriteback::None => {}
+            PendingSvcWriteback::WaitSync => {
+                let (wait_result, wait_index) = self
+                    .kernel
+                    .objects()
+                    .get(next_handle)
+                    .ok()
+                    .and_then(KObject::as_thread)
+                    .map_or((ResultCode::SUCCESS, None), |t| {
+                        (t.wait_result, t.wait_index)
+                    });
+                if let Some(ts) = self.threads.get_mut(&next_handle) {
+                    let _ = ts.ctx.set_gpr(0, u64::from(wait_result.raw()));
+                    let _ = ts.ctx.set_gpr(1, u64::from(wait_index.unwrap_or(u32::MAX)));
+                    ts.pending_writeback = PendingSvcWriteback::None;
+                }
+                need_load_ctx = true;
+            }
+            PendingSvcWriteback::ResultOnly => {
+                let wait_result = self
+                    .kernel
+                    .objects()
+                    .get(next_handle)
+                    .ok()
+                    .and_then(KObject::as_thread)
+                    .map_or(ResultCode::SUCCESS, |t| t.wait_result);
+                if let Some(ts) = self.threads.get_mut(&next_handle) {
+                    let _ = ts.ctx.set_gpr(0, u64::from(wait_result.raw()));
+                    // Intentionally preserve X1 untouched (`#47 [B3]`, `#51 [D63]`).
+                    ts.pending_writeback = PendingSvcWriteback::None;
+                }
+                need_load_ctx = true;
+            }
+        }
+
+        if need_load_ctx {
+            let ts = self
+                .threads
+                .get(&next_handle)
+                .ok_or(RunnerError::MissingThread(next_handle))?;
+            self.core.set_context(&ts.ctx)?;
+            self.core.set_tpidrro_el0(ts.tls_va.get())?;
+            self.active_thread = Some(next_handle);
+        }
+
+        Ok(())
+    }
+
+    fn drain_icache(&mut self) -> Result<(), RunnerError> {
+        match self.env.drain_icache_invalidation() {
+            IcacheDrain::None => Ok(()),
+            IcacheDrain::Ranges(ranges) => {
+                for (addr, len) in ranges {
+                    self.core.invalidate_cache_range(addr, len)?;
+                }
+                Ok(())
+            }
+            IcacheDrain::ClearAll => {
+                self.core.clear_cache()?;
+                Ok(())
+            }
+        }
+    }
+
+    fn dispatch_halt(
+        &mut self,
+        halt: HaltReason,
+        caller: KernelObjectHandle,
+    ) -> Result<Option<StopReason>, RunnerError> {
+        match halt {
+            HaltReason::TicksExhausted | HaltReason::StepComplete => Ok(None),
+            HaltReason::Svc { imm } => self.handle_svc_halt(imm, caller),
+            HaltReason::Breakpoint { pc, imm } => {
+                let _ = self.ipc.gaps_mut().mark_last_causal();
+                Ok(Some(StopReason::Breakpoint { pc, imm }))
+            }
+            HaltReason::MemoryFault { pc, fault } => {
+                let _ = self.ipc.gaps_mut().mark_last_causal();
+                Ok(Some(StopReason::MemoryFault { pc, fault }))
+            }
+            HaltReason::UndefinedInstruction { pc, opcode } => {
+                let _ = self.ipc.gaps_mut().mark_last_causal();
+                Ok(Some(StopReason::UndefinedInstruction { pc, opcode }))
+            }
+            HaltReason::UnsupportedInstruction { pc, opcode } => {
+                let _ = self.ipc.gaps_mut().mark_last_causal();
+                Ok(Some(StopReason::UnsupportedInstruction { pc, opcode }))
+            }
+            HaltReason::InternalFault(kind) => {
+                let _ = self.ipc.gaps_mut().mark_last_causal();
+                Ok(Some(StopReason::InternalFault(kind)))
+            }
+            HaltReason::Interrupt(active) => {
+                if active.contains(InterruptMask::STOP) {
+                    return Ok(Some(StopReason::Interrupted(active)));
+                }
+                let edge = active
+                    .mask()
+                    .difference(InterruptMask::PAUSE)
+                    .difference(InterruptMask::STOP);
+                if !edge.is_empty() {
+                    let _ = self.core.take_interrupt(edge)?;
+                }
+                if active.contains(InterruptMask::PAUSE) {
+                    return Ok(Some(StopReason::Interrupted(active)));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn handle_svc_halt(
+        &mut self,
+        imm: u16,
+        caller: KernelObjectHandle,
+    ) -> Result<Option<StopReason>, RunnerError> {
+        // Architectural rule 3 (`docs/architecture.md §6.1`): clear exclusive monitor on SVC.
+        self.core.clear_exclusive_state(&mut self.env)?;
+
+        let mut ctx = self.core.context()?;
+        let tls_va = self
+            .threads
+            .get(&caller)
+            .ok_or(RunnerError::MissingThread(caller))?
+            .tls_va;
+
+        let outcome = {
+            let mut host = RunnerSvcHost {
+                core: &mut self.core,
+                publisher: &mut self.publisher,
+                _env: std::marker::PhantomData,
+            };
+            handle_svc(
+                imm,
+                caller,
+                tls_va,
+                &mut ctx,
+                &mut self.kernel,
+                self.env.hle_memory(),
+                &mut host,
+                &mut self.ipc,
+                &mut self.tls_allocator,
+                self.config.halt_on_unimplemented_svc,
+            )?
+        };
+
+        if let Some(ts) = self.threads.get_mut(&caller) {
+            ts.ctx = ctx.clone();
+        }
+
+        match outcome {
+            SvcOutcome::ProcessExited => return Ok(Some(StopReason::ProcessExited)),
+            SvcOutcome::GuestBreak(ev) => return Ok(Some(StopReason::GuestBreak(ev))),
+            SvcOutcome::UnimplementedSvc { imm: raw_imm } => {
+                return Ok(Some(StopReason::UnimplementedSvc { imm: raw_imm }));
+            }
+            SvcOutcome::ThreadCreated {
+                thread_handle,
+                entry,
+                arg,
+                stack_top,
+                tls_va: child_tls,
+            } => {
+                let mut child_ctx = CpuContext {
+                    pc: entry,
+                    sp: stack_top.get(),
+                    tpidrro_el0: child_tls.get(),
+                    ..CpuContext::default()
+                };
+                let _ = child_ctx.set_gpr(0, arg);
+                let _ = child_ctx.set_gpr(30, 0);
+                self.threads.insert(
+                    thread_handle,
+                    ThreadExecState {
+                        ctx: child_ctx,
+                        tls_va: child_tls,
+                        pending_writeback: PendingSvcWriteback::None,
+                        remaining_quantum: self.config.quantum_ticks,
+                    },
+                );
+            }
+            SvcOutcome::Continue => {}
+        }
+
+        let current_state = self
+            .kernel
+            .objects()
+            .get(caller)
+            .ok()
+            .and_then(KObject::as_thread)
+            .map(|t| t.state);
+
+        if current_state == Some(ThreadState::Running) {
+            self.core.set_context(&ctx)?;
+        } else {
+            self.active_thread = None;
+            let writeback = match current_state {
+                Some(ThreadState::WaitingSync) => PendingSvcWriteback::WaitSync,
+                Some(ThreadState::WaitingMutex | ThreadState::WaitingCondVar) => {
+                    PendingSvcWriteback::ResultOnly
+                }
+                _ => PendingSvcWriteback::None,
+            };
+            if let Some(ts) = self.threads.get_mut(&caller) {
+                ts.pending_writeback = writeback;
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn build_report(&self, stop_reason: StopReason, total_steps: u64) -> RunReport {
+        let mut svc_histogram = BTreeMap::new();
+        for (imm_idx, &count) in self.kernel.svc_counts().iter().enumerate() {
+            if count > 0
+                && let Ok(imm) = u8::try_from(imm_idx)
+            {
+                svc_histogram.insert(imm, count);
+            }
+        }
+        RunReport {
+            stop_reason,
+            total_steps,
+            total_ticks: self.kernel.system_tick(),
+            svc_histogram,
+            debug_strings: self.kernel.debug_log().to_vec(),
+            break_events: self.kernel.break_events().to_vec(),
+            service_gaps: self.ipc.gaps().clone(),
+        }
+    }
+}
+
+struct RunnerSvcHost<'a, C, E, P> {
+    core: &'a mut C,
+    publisher: &'a mut P,
+    _env: std::marker::PhantomData<fn(&E)>,
+}
+
+impl<C, E, P> SvcHostOps for RunnerSvcHost<'_, C, E, P>
+where
+    C: CpuCore<E>,
+    E: CpuEnv,
+    P: MappingPublisher,
+{
+    type Error = RunnerError;
+
+    fn publish_batch(&mut self, batch: &MappingChangeBatch) -> Result<(), Self::Error> {
+        self.publisher.publish_batch(batch)
+    }
+
+    fn alloc_physical(&mut self, len: ByteLen) -> Option<GuestPAddr> {
+        self.publisher.alloc_physical(len)
+    }
+
+    fn zero_physical(
+        &mut self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        kind: KernelZeroKind,
+    ) -> Result<ZeroedPhysicalReceipt, Self::Error> {
+        self.publisher.zero_physical(paddr, len, kind)
+    }
+
+    fn invalidate_icache_range(
+        &mut self,
+        addr: GuestVAddr,
+        len: ByteLen,
+    ) -> Result<(), Self::Error> {
+        self.core
+            .invalidate_cache_range(addr, len)
+            .map_err(RunnerError::CpuControl)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use viberden_hw_spec::{DramLayout, PlatformFacts};
+    use viberden_memory_model::{
+        GuestAccessError, GuestMemoryAccess, KernelZeroKind, MappingEpochClock,
+    };
+    use viberden_types::{
+        ByteLen, CpuContext, CpuControlError, CpuCore, CpuEnv, CpuInterruptController,
+        CpuInterruptHandle, CpuMemoryFault, CpuStateError, DataCacheOp, GUEST_PAGE_SIZE,
+        GuestPAddr, GuestVAddr, HaltReason, InstructionCacheOp, InterruptControlError,
+        InterruptMask, KernelObjectHandle, MemoryAccessKind, MemoryFaultKind, TitleId, WriterId,
+    };
+
+    use super::{
+        GuestMachine, GuestRunnerEnv, IcacheDrain, MappingPublisher, PendingSvcWriteback,
+        RunnerConfig, RunnerError, StopReason,
+    };
+    use crate::homebrew::{EXIT_TRAMPOLINE_BRK_GUARD, EXIT_TRAMPOLINE_SVC_EXIT_PROCESS};
+    use crate::ipc::{IpcBridge, ServiceGapReport};
+    use crate::kernel_objects::DEFAULT_MAX_KERNEL_OBJECTS;
+    use crate::memory_types::{AddressSpaceKind, RegionBounds};
+    use crate::page_table::{
+        DEFAULT_MAX_VM_REGIONS, HOS_ASLR_START_39, PageTableConfig, ZeroedPhysicalReceipt,
+    };
+    use crate::published_table::MappingChangeBatch;
+    use crate::result::ResultCode;
+    use crate::scheduler::ThreadCreateParams;
+    use crate::svc::{KernelConfig, KernelState, SvcId, SvcPayload, SvcRequest};
+
+    // Minimal AArch64 encodings supported by our deterministic test CPU core:
+    const OP_NOP: u32 = 0xD503_201F;
+    const OP_RET: u32 = 0xD65F_03C0; // RET (pc = X30)
+    const OP_B_SELF: u32 = 0x1400_0000; // B . (infinite loop)
+    const OP_B_BACK1: u32 = 0x17FF_FFFF; // B -4 (loop to previous instruction)
+    const OP_ADD_X10_1: u32 = 0x9100_054A; // ADD X10, X10, #1
+    const OP_FAULT: u32 = 0xDEAD_0001; // Synthetic memory fault trigger in test core
+
+    const fn op_svc(imm: u16) -> u32 {
+        0xD400_0001 | ((imm as u32) << 5)
+    }
+
+    const fn op_brk(imm: u16) -> u32 {
+        0xD420_0000 | ((imm as u32) << 5)
+    }
+
+    struct MockRunnerEnv {
+        code: BTreeMap<u64, u32>,
+        ram: BTreeMap<u64, u8>,
+        ticks_remaining: u64,
+        cntpct: u64,
+        clear_exclusive_calls: u32,
+        pending_icache: IcacheDrain,
+    }
+
+    impl MockRunnerEnv {
+        fn new() -> Self {
+            Self {
+                code: BTreeMap::new(),
+                ram: BTreeMap::new(),
+                ticks_remaining: 0,
+                cntpct: 0,
+                clear_exclusive_calls: 0,
+                pending_icache: IcacheDrain::None,
+            }
+        }
+
+        fn load_code(&mut self, base: GuestVAddr, insns: &[u32]) {
+            for (i, &word) in insns.iter().enumerate() {
+                let addr = base.get().saturating_add((i as u64).saturating_mul(4));
+                self.code.insert(addr, word);
+            }
+        }
+
+        fn map_ram(&mut self, base: GuestVAddr, bytes: &[u8]) {
+            for (i, &b) in bytes.iter().enumerate() {
+                self.ram.insert(base.get().saturating_add(i as u64), b);
+            }
+        }
+
+        fn read_ram_u32(&self, addr: GuestVAddr) -> u32 {
+            let mut buf = [0_u8; 4];
+            for (i, slot) in buf.iter_mut().enumerate() {
+                *slot = *self
+                    .ram
+                    .get(&addr.get().saturating_add(i as u64))
+                    .unwrap_or(&0);
+            }
+            u32::from_le_bytes(buf)
+        }
+    }
+
+    impl GuestMemoryAccess for MockRunnerEnv {
+        fn read_bytes(&mut self, addr: GuestVAddr, dst: &mut [u8]) -> Result<(), GuestAccessError> {
+            let total = ByteLen::new(dst.len() as u64);
+            if addr.checked_add(total).is_none() {
+                return Err(GuestAccessError::AddressOverflow { addr, len: total });
+            }
+            for (i, slot) in dst.iter_mut().enumerate() {
+                let a = addr.get().saturating_add(i as u64);
+                let Some(&b) = self.ram.get(&a) else {
+                    return Err(GuestAccessError::Unmapped {
+                        addr: GuestVAddr::new(a),
+                        len: ByteLen::new(1),
+                    });
+                };
+                *slot = b;
+            }
+            Ok(())
+        }
+
+        fn write_bytes(
+            &mut self,
+            addr: GuestVAddr,
+            _writer: WriterId,
+            src: &[u8],
+        ) -> Result<(), GuestAccessError> {
+            let total = ByteLen::new(src.len() as u64);
+            if addr.checked_add(total).is_none() {
+                return Err(GuestAccessError::AddressOverflow { addr, len: total });
+            }
+            for (i, &b) in src.iter().enumerate() {
+                self.ram.insert(addr.get().saturating_add(i as u64), b);
+            }
+            Ok(())
+        }
+
+        fn zero_range(
+            &mut self,
+            addr: GuestVAddr,
+            len: ByteLen,
+            writer: WriterId,
+        ) -> Result<(), GuestAccessError> {
+            let zeros = vec![0_u8; usize::try_from(len.get()).unwrap()];
+            self.write_bytes(addr, writer, &zeros)
+        }
+
+        fn kernel_zero_range(
+            &mut self,
+            addr: GuestVAddr,
+            len: ByteLen,
+            writer: WriterId,
+            _kind: KernelZeroKind,
+        ) -> Result<(), GuestAccessError> {
+            self.zero_range(addr, len, writer)
+        }
+    }
+
+    impl CpuEnv for MockRunnerEnv {
+        fn read_code(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            self.code.get(&addr.get()).copied().ok_or(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Execute,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn read_u8(&mut self, _addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_u16(&mut self, _addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_u32(&mut self, _addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_u64(&mut self, _addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_u128(&mut self, _addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn write_u8(&mut self, _addr: GuestVAddr, _value: u8) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn write_u16(&mut self, _addr: GuestVAddr, _value: u16) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn write_u32(&mut self, _addr: GuestVAddr, _value: u32) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn write_u64(&mut self, _addr: GuestVAddr, _value: u64) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn write_u128(&mut self, _addr: GuestVAddr, _value: u128) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn read_exclusive_u8(&mut self, _addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_exclusive_u16(&mut self, _addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_exclusive_u32(&mut self, _addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_exclusive_u64(&mut self, _addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn read_exclusive_u128(&mut self, _addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+            Ok(0)
+        }
+        fn write_exclusive_u8(
+            &mut self,
+            _addr: GuestVAddr,
+            _v: u8,
+            _e: u8,
+        ) -> Result<bool, CpuMemoryFault> {
+            Ok(true)
+        }
+        fn write_exclusive_u16(
+            &mut self,
+            _addr: GuestVAddr,
+            _v: u16,
+            _e: u16,
+        ) -> Result<bool, CpuMemoryFault> {
+            Ok(true)
+        }
+        fn write_exclusive_u32(
+            &mut self,
+            _addr: GuestVAddr,
+            _v: u32,
+            _e: u32,
+        ) -> Result<bool, CpuMemoryFault> {
+            Ok(true)
+        }
+        fn write_exclusive_u64(
+            &mut self,
+            _addr: GuestVAddr,
+            _v: u64,
+            _e: u64,
+        ) -> Result<bool, CpuMemoryFault> {
+            Ok(true)
+        }
+        fn write_exclusive_u128(
+            &mut self,
+            _addr: GuestVAddr,
+            _v: u128,
+            _e: u128,
+        ) -> Result<bool, CpuMemoryFault> {
+            Ok(true)
+        }
+        fn clear_exclusive(&mut self) {
+            self.clear_exclusive_calls = self.clear_exclusive_calls.saturating_add(1);
+        }
+        fn data_cache_op(
+            &mut self,
+            _op: DataCacheOp,
+            _addr: GuestVAddr,
+        ) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn instruction_cache_op(&mut self, _op: InstructionCacheOp, _addr: GuestVAddr) {}
+        fn add_ticks(&mut self, ticks: u64) {
+            self.ticks_remaining = self.ticks_remaining.saturating_sub(ticks);
+        }
+        fn ticks_remaining(&self) -> u64 {
+            self.ticks_remaining
+        }
+        fn cntpct_el0(&self) -> u64 {
+            self.cntpct
+        }
+        fn cntfrq_el0(&self) -> u32 {
+            PlatformFacts::SWITCH1.cntfrq_hz
+        }
+    }
+
+    impl GuestRunnerEnv for MockRunnerEnv {
+        fn hle_memory(&mut self) -> &mut dyn GuestMemoryAccess {
+            self
+        }
+        fn set_ticks_remaining(&mut self, ticks: u64) {
+            self.ticks_remaining = ticks;
+        }
+        fn set_cntpct_el0(&mut self, cntpct: u64) {
+            self.cntpct = cntpct;
+        }
+        fn drain_icache_invalidation(&mut self) -> IcacheDrain {
+            std::mem::take(&mut self.pending_icache)
+        }
+    }
+
+    struct MiniA64Core {
+        ctx: CpuContext,
+        interrupts: CpuInterruptController,
+        clear_exclusive_calls: u32,
+        icache_ranges: Vec<(GuestVAddr, ByteLen)>,
+        icache_clears: u32,
+    }
+
+    impl MiniA64Core {
+        fn new() -> Self {
+            Self {
+                ctx: CpuContext::default(),
+                interrupts: CpuInterruptController::new(None),
+                clear_exclusive_calls: 0,
+                icache_ranges: Vec::new(),
+                icache_clears: 0,
+            }
+        }
+
+        fn exec_one(&mut self, env: &mut MockRunnerEnv) -> HaltReason {
+            let pc = self.ctx.pc;
+            let word = match env.read_code(pc) {
+                Ok(w) => w,
+                Err(fault) => return HaltReason::MemoryFault { pc, fault },
+            };
+            if word == OP_FAULT {
+                // Traps debit 0 ticks (matching `InterpA64` core.rs:224,249).
+                return HaltReason::MemoryFault {
+                    pc,
+                    fault: CpuMemoryFault {
+                        addr: GuestVAddr::new(0xDEAD_0000),
+                        size: ByteLen::new(4),
+                        access: MemoryAccessKind::Read,
+                        kind: MemoryFaultKind::Unmapped,
+                    },
+                };
+            }
+            if (word & 0xFFE0_001F) == 0xD420_0000 {
+                // BRK #imm16 — debits 0 ticks, preserves PC.
+                let imm = u16::try_from((word >> 5) & 0xFFFF).unwrap_or(0);
+                return HaltReason::Breakpoint { pc, imm };
+            }
+            if (word & 0xFFE0_001F) == 0xD400_0001 {
+                // SVC #imm16 — debits 1 tick, advances PC by 4.
+                let imm = u16::try_from((word >> 5) & 0xFFFF).unwrap_or(0);
+                self.ctx.pc = GuestVAddr::new(pc.get().saturating_add(4));
+                env.add_ticks(1);
+                return HaltReason::Svc { imm };
+            }
+            match word {
+                OP_NOP => {
+                    self.ctx.pc = GuestVAddr::new(pc.get().saturating_add(4));
+                    env.add_ticks(1);
+                    HaltReason::StepComplete
+                }
+                OP_RET => {
+                    self.ctx.pc = GuestVAddr::new(self.ctx.x[30]);
+                    env.add_ticks(1);
+                    HaltReason::StepComplete
+                }
+                OP_B_SELF => {
+                    env.add_ticks(1);
+                    HaltReason::StepComplete
+                }
+                OP_B_BACK1 => {
+                    self.ctx.pc = GuestVAddr::new(pc.get().saturating_sub(4));
+                    env.add_ticks(1);
+                    HaltReason::StepComplete
+                }
+                OP_ADD_X10_1 => {
+                    self.ctx.x[10] = self.ctx.x[10].saturating_add(1);
+                    self.ctx.pc = GuestVAddr::new(pc.get().saturating_add(4));
+                    env.add_ticks(1);
+                    HaltReason::StepComplete
+                }
+                _ => HaltReason::UndefinedInstruction { pc, opcode: word },
+            }
+        }
+    }
+
+    impl CpuCore<MockRunnerEnv> for MiniA64Core {
+        fn run(&mut self, env: &mut MockRunnerEnv) -> HaltReason {
+            loop {
+                if env.ticks_remaining() == 0 {
+                    return HaltReason::TicksExhausted;
+                }
+                let halt = self.exec_one(env);
+                if halt != HaltReason::StepComplete {
+                    return halt;
+                }
+            }
+        }
+
+        fn step(&mut self, env: &mut MockRunnerEnv) -> HaltReason {
+            self.exec_one(env)
+        }
+
+        fn context(&self) -> Result<CpuContext, CpuStateError> {
+            Ok(self.ctx.clone())
+        }
+
+        fn set_context(&mut self, ctx: &CpuContext) -> Result<(), CpuStateError> {
+            self.ctx = ctx.clone();
+            Ok(())
+        }
+
+        fn set_tpidrro_el0(&mut self, val: u64) -> Result<(), CpuStateError> {
+            self.ctx.tpidrro_el0 = val;
+            Ok(())
+        }
+
+        fn interrupt_handle(&self) -> CpuInterruptHandle {
+            self.interrupts.handle()
+        }
+
+        fn take_interrupt(
+            &mut self,
+            mask: InterruptMask,
+        ) -> Result<InterruptMask, InterruptControlError> {
+            self.interrupts.take(mask)
+        }
+
+        fn invalidate_cache_range(
+            &mut self,
+            addr: GuestVAddr,
+            len: ByteLen,
+        ) -> Result<(), CpuControlError> {
+            self.icache_ranges.push((addr, len));
+            Ok(())
+        }
+
+        fn clear_cache(&mut self) -> Result<(), CpuControlError> {
+            self.icache_clears = self.icache_clears.saturating_add(1);
+            Ok(())
+        }
+
+        fn clear_exclusive_state(
+            &mut self,
+            env: &mut MockRunnerEnv,
+        ) -> Result<(), CpuControlError> {
+            self.clear_exclusive_calls = self.clear_exclusive_calls.saturating_add(1);
+            env.clear_exclusive();
+            Ok(())
+        }
+    }
+
+    struct MockPublisher {
+        next_paddr: u64,
+        batches: Vec<MappingChangeBatch>,
+        physical_writes: Vec<(GuestPAddr, Vec<u8>, WriterId)>,
+    }
+
+    impl MockPublisher {
+        fn new() -> Self {
+            Self {
+                next_paddr: 0x0020_0000,
+                batches: Vec::new(),
+                physical_writes: Vec::new(),
+            }
+        }
+    }
+
+    impl MappingPublisher for MockPublisher {
+        fn publish_batch(&mut self, batch: &MappingChangeBatch) -> Result<(), RunnerError> {
+            self.batches.push(batch.clone());
+            Ok(())
+        }
+
+        fn alloc_physical(&mut self, len: ByteLen) -> Option<GuestPAddr> {
+            let aligned = self.next_paddr.saturating_add(0xFFF) & !0xFFF;
+            self.next_paddr = aligned.saturating_add(len.get());
+            Some(GuestPAddr::new(aligned))
+        }
+
+        fn zero_physical(
+            &mut self,
+            paddr: GuestPAddr,
+            len: ByteLen,
+            kind: KernelZeroKind,
+        ) -> Result<ZeroedPhysicalReceipt, RunnerError> {
+            Ok(ZeroedPhysicalReceipt { paddr, len, kind })
+        }
+
+        fn write_physical(
+            &mut self,
+            paddr: GuestPAddr,
+            src: &[u8],
+            writer: WriterId,
+        ) -> Result<(), RunnerError> {
+            self.physical_writes.push((paddr, src.to_vec(), writer));
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct MockIpc {
+        gaps: ServiceGapReport,
+    }
+
+    impl IpcBridge for MockIpc {
+        fn execute_sync_request(
+            &mut self,
+            _kernel: &mut KernelState,
+            _caller: KernelObjectHandle,
+            _tls_va: GuestVAddr,
+            _session: KernelObjectHandle,
+            _hle_mem: &mut dyn GuestMemoryAccess,
+        ) -> ResultCode {
+            ResultCode::SUCCESS
+        }
+        fn attach_port_session(&mut self, _session: KernelObjectHandle, _port_name: &str) {}
+        fn reclaim_session(&mut self, _kernel: &mut KernelState, _session: KernelObjectHandle) {}
+        fn gaps(&self) -> &ServiceGapReport {
+            &self.gaps
+        }
+        fn gaps_mut(&mut self) -> &mut ServiceGapReport {
+            &mut self.gaps
+        }
+    }
+
+    type TestMachine = GuestMachine<MiniA64Core, MockRunnerEnv, MockPublisher, MockIpc>;
+
+    fn build_machine(
+        entry_va: GuestVAddr,
+        env: MockRunnerEnv,
+        config: RunnerConfig,
+    ) -> (TestMachine, KernelObjectHandle) {
+        let cfg = KernelConfig {
+            page_table: PageTableConfig {
+                address_space_kind: AddressSpaceKind::Bit64,
+                platform: PlatformFacts::SWITCH1,
+                dram_layout: DramLayout::Gb4,
+                code_range: RegionBounds::new(
+                    GuestVAddr::new(HOS_ASLR_START_39),
+                    ByteLen::new(0x40_0000),
+                ),
+                max_regions: DEFAULT_MAX_VM_REGIONS,
+            },
+            handle_table_size: 256,
+            max_kernel_objects: DEFAULT_MAX_KERNEL_OBJECTS,
+            max_threads: 32,
+            program_id: TitleId::new(0x0100_0000_0000_0001),
+            process_id: 1,
+        };
+        let mut kernel = KernelState::new(cfg, MappingEpochClock::new()).unwrap();
+        let tls_va = kernel.page_table().kernel_map_region().start;
+        let stack_top = kernel
+            .page_table()
+            .stack_region()
+            .start
+            .checked_add(ByteLen::new(0x10000))
+            .unwrap();
+        let dummy = KernelObjectHandle::from_raw_parts(0, 1).unwrap();
+        let create = kernel.dispatch_svc(
+            dummy,
+            SvcRequest::CreateThread(ThreadCreateParams {
+                entry: entry_va,
+                arg: 0,
+                stack_top,
+                tls_addr: tls_va,
+                priority: 44,
+                ideal_core: 0,
+                affinity_mask: 0,
+            }),
+            None,
+        );
+        let SvcPayload::Handle(gh) = create.payload else {
+            panic!("main thread creation failed");
+        };
+        let main_h = kernel
+            .handle_table()
+            .resolve_without_pseudo(gh.raw())
+            .unwrap();
+        let _ = kernel.dispatch_svc(main_h, SvcRequest::StartThread { handle: gh.raw() }, None);
+
+        let ctx = CpuContext {
+            pc: entry_va,
+            sp: stack_top.get(),
+            tpidrro_el0: tls_va.get(),
+            ..CpuContext::default()
+        };
+        let machine = GuestMachine::new(
+            MiniA64Core::new(),
+            env,
+            MockPublisher::new(),
+            kernel,
+            MockIpc::default(),
+            main_h,
+            ctx,
+            tls_va,
+            config,
+        )
+        .unwrap();
+        (machine, main_h)
+    }
+
+    fn spawn_extra_thread(
+        machine: &mut TestMachine,
+        entry: GuestVAddr,
+        priority: u8,
+        ideal_core: i32,
+        ctx_init: CpuContext,
+    ) -> (KernelObjectHandle, u32) {
+        let dummy = KernelObjectHandle::from_raw_parts(0, 1).unwrap();
+        let tls = GuestVAddr::new(ctx_init.tpidrro_el0);
+        let create = machine.kernel_mut().dispatch_svc(
+            dummy,
+            SvcRequest::CreateThread(ThreadCreateParams {
+                entry,
+                arg: ctx_init.x[0],
+                stack_top: GuestVAddr::new(ctx_init.sp),
+                tls_addr: tls,
+                priority,
+                ideal_core,
+                affinity_mask: 0,
+            }),
+            None,
+        );
+        let SvcPayload::Handle(gh) = create.payload else {
+            panic!("child thread creation failed");
+        };
+        let h = machine
+            .kernel()
+            .handle_table()
+            .resolve_without_pseudo(gh.raw())
+            .unwrap();
+        machine.register_thread(h, ctx_init, tls);
+        let _ = machine.kernel_mut().dispatch_svc(
+            h,
+            SvcRequest::StartThread { handle: gh.raw() },
+            None,
+        );
+        (h, gh.raw())
+    }
+
+    #[test]
+    fn return_via_lr_hits_exit_trampoline_and_clears_exclusive_on_svc() {
+        let entry = GuestVAddr::new(HOS_ASLR_START_39);
+        let trampoline = GuestVAddr::new(HOS_ASLR_START_39 + GUEST_PAGE_SIZE);
+        let mut env = MockRunnerEnv::new();
+        env.load_code(entry, &[OP_NOP, OP_RET]);
+        env.load_code(
+            trampoline,
+            &[EXIT_TRAMPOLINE_SVC_EXIT_PROCESS, EXIT_TRAMPOLINE_BRK_GUARD],
+        );
+
+        let (mut machine, main_h) = build_machine(entry, env, RunnerConfig::default());
+        machine.threads.get_mut(&main_h).unwrap().ctx.x[30] = trampoline.get();
+
+        // Also verify boot-time time shared memory write uses WriterId::HleService(0).
+        let time_paddr = GuestPAddr::new(0x0040_0000);
+        machine
+            .init_time_shared_memory(time_paddr, &[0xAA_u8; 16])
+            .unwrap();
+        assert_eq!(machine.time_shmem_paddr(), Some(time_paddr));
+        assert_eq!(
+            machine.publisher().physical_writes[0].2,
+            WriterId::HleService(0)
+        );
+
+        let report = machine.run_until_stop(100).unwrap();
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+        assert_eq!(report.total_steps, 3); // NOP + RET + SVC #0x07
+        assert_eq!(
+            report.svc_histogram.get(&SvcId::ExitProcess.as_u8()),
+            Some(&1)
+        );
+        // 1 clear_exclusive on initial context load + 1 on SVC #0x07.
+        assert_eq!(machine.core().clear_exclusive_calls, 2);
+        assert_eq!(machine.env().clear_exclusive_calls, 2);
+    }
+
+    #[test]
+    fn two_thread_create_start_join_and_clear_exclusive_on_switch() {
+        let main_pc = GuestVAddr::new(HOS_ASLR_START_39);
+        let worker_pc = GuestVAddr::new(HOS_ASLR_START_39 + 0x100);
+        let handles_va = GuestVAddr::new(0x5000_0000);
+
+        let mut env = MockRunnerEnv::new();
+        // Main calls WaitSynchronization on worker handle, then ExitProcess.
+        env.load_code(
+            main_pc,
+            &[
+                op_svc(u16::from(SvcId::WaitSynchronization.as_u8())),
+                op_svc(u16::from(SvcId::ExitProcess.as_u8())),
+            ],
+        );
+        // Worker does 2 NOPs then ExitThread (which signals its KThread and wakes main).
+        env.load_code(
+            worker_pc,
+            &[OP_NOP, OP_NOP, op_svc(u16::from(SvcId::ExitThread.as_u8()))],
+        );
+
+        let (mut machine, main_h) = build_machine(
+            main_pc,
+            env,
+            RunnerConfig {
+                quantum_ticks: 10,
+                ..RunnerConfig::default()
+            },
+        );
+
+        let worker_ctx = CpuContext {
+            pc: worker_pc,
+            sp: 0x3000_0000,
+            tpidrro_el0: 0x4000_0200,
+            ..CpuContext::default()
+        };
+        let (_worker_h, worker_gh) = spawn_extra_thread(&mut machine, worker_pc, 44, 1, worker_ctx);
+        machine.env.map_ram(handles_va, &worker_gh.to_le_bytes());
+
+        let main_ctx = &mut machine.threads.get_mut(&main_h).unwrap().ctx;
+        main_ctx.x[1] = handles_va.get();
+        main_ctx.x[2] = 1;
+        main_ctx.x[3] = u64::MAX; // infinite timeout (-1)
+
+        let report = machine.run_until_stop(100).unwrap();
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+        assert_eq!(
+            machine.thread_state(main_h).unwrap().ctx.x[0],
+            u64::from(ResultCode::SUCCESS.raw())
+        );
+        assert_eq!(machine.thread_state(main_h).unwrap().ctx.x[1], 0);
+        assert!(machine.core().clear_exclusive_calls >= 3);
+    }
+
+    #[test]
+    fn sleep_thread_jumps_system_tick_directly_to_deadline() {
+        let entry = GuestVAddr::new(HOS_ASLR_START_39);
+        let mut env = MockRunnerEnv::new();
+        env.load_code(
+            entry,
+            &[
+                op_svc(u16::from(SvcId::SleepThread.as_u8())),
+                op_svc(u16::from(SvcId::ExitProcess.as_u8())),
+            ],
+        );
+
+        let (mut machine, main_h) = build_machine(entry, env, RunnerConfig::default());
+        machine.threads.get_mut(&main_h).unwrap().ctx.x[0] = 1_000_000; // 1 ms
+
+        let report = machine.run_until_stop(100).unwrap();
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+        assert_eq!(report.total_steps, 2);
+        // 1 ms at 19.2 MHz = 19_200 ticks (plus 1 tick for SleepThread + 1 for ExitProcess).
+        assert!(report.total_ticks >= 19_200);
+    }
+
+    #[test]
+    fn deadlock_and_faults_mark_last_service_gap_causal() {
+        // Case A: Deadlock (single thread waiting infinitely on unsignaled event).
+        let entry = GuestVAddr::new(HOS_ASLR_START_39);
+        let handles_va = GuestVAddr::new(0x5000_0000);
+        let mut env = MockRunnerEnv::new();
+        env.load_code(
+            entry,
+            &[op_svc(u16::from(SvcId::WaitSynchronization.as_u8()))],
+        );
+
+        let (mut machine, main_h) = build_machine(entry, env, RunnerConfig::default());
+        let ev_obj = machine.kernel_mut().create_event_object(false).unwrap();
+        let ev_gh = machine.kernel_mut().insert_ipc_handle(ev_obj).unwrap();
+        machine.env.map_ram(handles_va, &ev_gh.raw().to_le_bytes());
+        let ctx = &mut machine.threads.get_mut(&main_h).unwrap().ctx;
+        ctx.x[1] = handles_va.get();
+        ctx.x[2] = 1;
+        ctx.x[3] = u64::MAX;
+        let _ = machine
+            .ipc_mut()
+            .gaps_mut()
+            .record_missing_service("deadlock-svc");
+
+        let report = machine.run_until_stop(50).unwrap();
+        assert_eq!(
+            report.stop_reason,
+            StopReason::Deadlock { blocked_threads: 1 }
+        );
+        assert!(report.service_gaps.ranked_entries()[0].triggered_fault_or_break);
+
+        // Case B: MemoryFault marks last gap causal.
+        let mut env_fault = MockRunnerEnv::new();
+        env_fault.load_code(entry, &[OP_FAULT]);
+        let (mut machine_fault, _) = build_machine(entry, env_fault, RunnerConfig::default());
+        let _ = machine_fault
+            .ipc_mut()
+            .gaps_mut()
+            .record_missing_service("fault-svc");
+        let fault_report = machine_fault.run_until_stop(50).unwrap();
+        assert!(matches!(
+            fault_report.stop_reason,
+            StopReason::MemoryFault { pc, .. } if pc == entry
+        ));
+        assert!(fault_report.service_gaps.ranked_entries()[0].triggered_fault_or_break);
+    }
+
+    /// Regression `#47 [B2]` + `#50 [B]`:
+    /// (a) Tight `svcGetSystemTick` loop advances clock and wakes a sleeping thread;
+    /// (b) Worker thread on another core progresses during tight `svcGetSystemTick` loop.
+    #[test]
+    fn tight_get_system_tick_loop_advances_clock_wakes_sleeper_and_rotates_quantum() {
+        let spinner_pc = GuestVAddr::new(HOS_ASLR_START_39);
+        let sleeper_pc = GuestVAddr::new(HOS_ASLR_START_39 + 0x100);
+        let mut env = MockRunnerEnv::new();
+        // Spinner on core 0: tight loop of `svcGetSystemTick; b -4`.
+        env.load_code(
+            spinner_pc,
+            &[op_svc(u16::from(SvcId::GetSystemTick.as_u8())), OP_B_BACK1],
+        );
+        // Worker on core 1: SleepThread(500 ns -> ~10 ticks), then ADD X10,#1, then ExitProcess.
+        env.load_code(
+            sleeper_pc,
+            &[
+                op_svc(u16::from(SvcId::SleepThread.as_u8())),
+                OP_ADD_X10_1,
+                op_svc(u16::from(SvcId::ExitProcess.as_u8())),
+            ],
+        );
+
+        let (mut machine, _main_h) = build_machine(
+            spinner_pc,
+            env,
+            RunnerConfig {
+                quantum_ticks: 4,
+                ticks_per_step: 1,
+                ..RunnerConfig::default()
+            },
+        );
+        let mut worker_ctx = CpuContext {
+            pc: sleeper_pc,
+            sp: 0x3000_0000,
+            tpidrro_el0: 0x4000_0200,
+            ..CpuContext::default()
+        };
+        worker_ctx.x[0] = 500; // ~10 ticks at 19.2 MHz
+        let (worker_h, _) = spawn_extra_thread(&mut machine, sleeper_pc, 44, 1, worker_ctx);
+
+        let report = machine.run_until_stop(200).unwrap();
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+        // Worker woke up, executed ADD X10,#1, and exited the process!
+        assert_eq!(machine.thread_state(worker_h).unwrap().ctx.x[10], 1);
+        assert!(
+            report
+                .svc_histogram
+                .get(&SvcId::GetSystemTick.as_u8())
+                .copied()
+                .unwrap_or(0)
+                > 0
+        );
+    }
+
+    /// Regression `#50 [B]`: all 3 `max_steps = 1` edge cases in BOTH `run` and `step` modes.
+    #[test]
+    fn max_steps_one_edge_cases_match_in_both_run_and_step_modes() {
+        let entry = GuestVAddr::new(HOS_ASLR_START_39);
+
+        for single_step in [false, true] {
+            let cfg = RunnerConfig {
+                single_step,
+                ..RunnerConfig::default()
+            };
+
+            // (1) svcExitProcess at PC=0 -> ProcessExited with total_steps == 1.
+            let mut env1 = MockRunnerEnv::new();
+            env1.load_code(entry, &[op_svc(u16::from(SvcId::ExitProcess.as_u8()))]);
+            let (mut m1, _) = build_machine(entry, env1, cfg);
+            let r1 = m1.run_until_stop(1).unwrap();
+            assert_eq!(r1.stop_reason, StopReason::ProcessExited);
+            assert_eq!(r1.total_steps, 1);
+
+            // (2a) BRK at PC=0 -> Breakpoint with original PC and total_steps == 0 (no phantom tick).
+            let mut env_brk = MockRunnerEnv::new();
+            env_brk.load_code(entry, &[op_brk(0x42)]);
+            let (mut machine_brk, _) = build_machine(entry, env_brk, cfg);
+            let rep_brk = machine_brk.run_until_stop(1).unwrap();
+            assert_eq!(
+                rep_brk.stop_reason,
+                StopReason::Breakpoint {
+                    pc: entry,
+                    imm: 0x42,
+                }
+            );
+            assert_eq!(rep_brk.total_steps, 0);
+
+            // (2b) MemoryFault at PC=0 -> MemoryFault with original PC and total_steps == 0.
+            let mut env_fault = MockRunnerEnv::new();
+            env_fault.load_code(entry, &[OP_FAULT]);
+            let (mut machine_fault, _) = build_machine(entry, env_fault, cfg);
+            let rep_fault = machine_fault.run_until_stop(1).unwrap();
+            assert!(matches!(
+                rep_fault.stop_reason,
+                StopReason::MemoryFault { pc, .. } if pc == entry
+            ));
+            assert_eq!(rep_fault.total_steps, 0);
+
+            // (3) NOP; SVC #0x07 -> StepLimitReached with total_steps == 1 and SVC NOT executed.
+            let mut env3 = MockRunnerEnv::new();
+            env3.load_code(
+                entry,
+                &[OP_NOP, op_svc(u16::from(SvcId::ExitProcess.as_u8()))],
+            );
+            let (mut m3, _) = build_machine(entry, env3, cfg);
+            let r3 = m3.run_until_stop(1).unwrap();
+            assert_eq!(r3.stop_reason, StopReason::StepLimitReached);
+            assert_eq!(r3.total_steps, 1);
+            assert!(!m3.kernel().is_process_exited());
+            assert_eq!(r3.svc_histogram.get(&SvcId::ExitProcess.as_u8()), None);
+        }
+    }
+
+    /// Regression `#47 [B3]` + `#51 [D63]`:
+    /// `WaitSynchronization` timeout writes `W1 == 0xFFFF_FFFF` (`u32::MAX`).
+    #[test]
+    fn wait_sync_timeout_writes_u32_max_in_w1() {
+        let entry = GuestVAddr::new(HOS_ASLR_START_39);
+        let handles_va = GuestVAddr::new(0x5000_0000);
+
+        let mut env_to = MockRunnerEnv::new();
+        env_to.load_code(
+            entry,
+            &[
+                op_svc(u16::from(SvcId::WaitSynchronization.as_u8())),
+                op_svc(u16::from(SvcId::ExitProcess.as_u8())),
+            ],
+        );
+        let (mut m_to, main_to) = build_machine(entry, env_to, RunnerConfig::default());
+        let ev_unsig = m_to.kernel_mut().create_event_object(false).unwrap();
+        let ev_unsig_gh = m_to.kernel_mut().insert_ipc_handle(ev_unsig).unwrap();
+        m_to.env
+            .map_ram(handles_va, &ev_unsig_gh.raw().to_le_bytes());
+        let ctx = &mut m_to.threads.get_mut(&main_to).unwrap().ctx;
+        ctx.x[1] = handles_va.get();
+        ctx.x[2] = 1;
+        ctx.x[3] = 1_000; // 1 us relative timeout
+        let r_to = m_to.run_until_stop(50).unwrap();
+        assert_eq!(r_to.stop_reason, StopReason::ProcessExited);
+        assert_eq!(
+            m_to.thread_state(main_to).unwrap().ctx.x[0],
+            u64::from(ResultCode::KERNEL_TIMED_OUT.raw())
+        );
+        assert_eq!(
+            m_to.thread_state(main_to).unwrap().ctx.x[1],
+            u64::from(u32::MAX)
+        );
+    }
+
+    /// Regression `#47 [B3]` + `#51 [D63]`:
+    /// Sentinel `X1 = 0xDEAD_BEEF_CAFE_BABE` preserved across `WaitSync(idx=1) -> ArbitrateLock`
+    /// and `WaitSync(idx=1) -> WaitProcessWideKeyAtomic` (`PendingSvcWriteback::ResultOnly`).
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies ResultOnly X1 preservation across ArbitrateLock, WaitProcessWideKeyAtomic, and sentinel"
+    )]
+    fn result_only_writeback_preserves_x1_across_mutex_and_condvar() {
+        const SENTINEL_X1: u64 = 0xDEAD_BEEF_CAFE_BABE;
+        let entry = GuestVAddr::new(HOS_ASLR_START_39);
+        let unlocker_pc = GuestVAddr::new(HOS_ASLR_START_39 + 0x100);
+        let mutex_va = GuestVAddr::new(0x5000_1000);
+        let cv_va = GuestVAddr::new(0x5000_1004);
+
+        // Part 1: WaitSync(idx=1) -> ArbitrateLock preserves X1.
+        let mut env_mtx = MockRunnerEnv::new();
+        env_mtx.load_code(
+            entry,
+            &[
+                op_svc(u16::from(SvcId::ArbitrateLock.as_u8())),
+                op_svc(u16::from(SvcId::ExitProcess.as_u8())),
+            ],
+        );
+        env_mtx.load_code(
+            unlocker_pc,
+            &[
+                OP_NOP,
+                op_svc(u16::from(SvcId::ArbitrateUnlock.as_u8())),
+                op_svc(u16::from(SvcId::ExitThread.as_u8())),
+            ],
+        );
+        env_mtx.map_ram(mutex_va, &0x0001_0001_u32.to_le_bytes());
+
+        let (mut m_mtx, main_mtx) = build_machine(entry, env_mtx, RunnerConfig::default());
+        // Seed stale wait_index = Some(1) from a prior WaitSync(idx=1).
+        m_mtx
+            .kernel_mut()
+            .objects_mut()
+            .get_mut(main_mtx)
+            .unwrap()
+            .as_thread_mut()
+            .unwrap()
+            .wait_index = Some(1);
+        let ctx = &mut m_mtx.threads.get_mut(&main_mtx).unwrap().ctx;
+        ctx.x[0] = 0x0001_0001;
+        ctx.x[1] = mutex_va.get();
+        ctx.x[2] = 0x0002_0002;
+
+        let mut unlock_ctx = CpuContext {
+            pc: unlocker_pc,
+            sp: 0x3000_0000,
+            tpidrro_el0: 0x4000_0200,
+            ..CpuContext::default()
+        };
+        unlock_ctx.x[0] = mutex_va.get();
+        let _ = spawn_extra_thread(&mut m_mtx, unlocker_pc, 44, 1, unlock_ctx);
+
+        let r_mtx = m_mtx.run_until_stop(100).unwrap();
+        assert_eq!(r_mtx.stop_reason, StopReason::ProcessExited);
+        assert_eq!(
+            m_mtx.thread_state(main_mtx).unwrap().ctx.x[0],
+            u64::from(ResultCode::SUCCESS.raw())
+        );
+        // X1 still holds mutex_va (NOT overwritten by stale wait_index=1 or u32::MAX!).
+        assert_eq!(
+            m_mtx.thread_state(main_mtx).unwrap().ctx.x[1],
+            mutex_va.get()
+        );
+        assert_eq!(m_mtx.env().read_ram_u32(mutex_va), 0x0002_0002);
+
+        // Part 3: WaitSync(idx=1) -> WaitProcessWideKeyAtomic preserves sentinel X1 across wakeup.
+        let mut env_cv = MockRunnerEnv::new();
+        env_cv.load_code(
+            entry,
+            &[
+                op_svc(u16::from(SvcId::WaitProcessWideKeyAtomic.as_u8())),
+                op_svc(u16::from(SvcId::ExitProcess.as_u8())),
+            ],
+        );
+        env_cv.map_ram(mutex_va, &0x0002_0002_u32.to_le_bytes());
+        env_cv.map_ram(cv_va, &0_u32.to_le_bytes());
+
+        let (mut m_cv, main_cv) = build_machine(entry, env_cv, RunnerConfig::default());
+        m_cv.kernel_mut()
+            .objects_mut()
+            .get_mut(main_cv)
+            .unwrap()
+            .as_thread_mut()
+            .unwrap()
+            .wait_index = Some(1);
+        let ctx = &mut m_cv.threads.get_mut(&main_cv).unwrap().ctx;
+        ctx.x[0] = mutex_va.get();
+        ctx.x[1] = cv_va.get();
+        ctx.x[2] = 0x0002_0002;
+        ctx.x[3] = 1_000; // 1 us relative timeout -> wakes via timer with KERNEL_TIMED_OUT
+
+        let r_cv = m_cv.run_until_stop(100).unwrap();
+        assert_eq!(r_cv.stop_reason, StopReason::ProcessExited);
+        assert_eq!(
+            m_cv.thread_state(main_cv).unwrap().ctx.x[0],
+            u64::from(ResultCode::KERNEL_TIMED_OUT.raw())
+        );
+        // X1 still holds cv_va (NOT overwritten!).
+        assert_eq!(m_cv.thread_state(main_cv).unwrap().ctx.x[1], cv_va.get());
+
+        // Direct PendingSvcWriteback::ResultOnly sentinel check with 0xDEAD_BEEF_CAFE_BABE.
+        let mut env_sent = MockRunnerEnv::new();
+        env_sent.load_code(entry, &[op_svc(u16::from(SvcId::ExitProcess.as_u8()))]);
+        let (mut m_sent, main_sent) = build_machine(entry, env_sent, RunnerConfig::default());
+        {
+            let ts = m_sent.threads.get_mut(&main_sent).unwrap();
+            ts.ctx.x[1] = SENTINEL_X1;
+            ts.pending_writeback = PendingSvcWriteback::ResultOnly;
+        }
+        m_sent
+            .kernel_mut()
+            .objects_mut()
+            .get_mut(main_sent)
+            .unwrap()
+            .as_thread_mut()
+            .unwrap()
+            .wait_result = ResultCode::KERNEL_TIMED_OUT;
+        let _ = m_sent.run_until_stop(10).unwrap();
+        assert_eq!(
+            m_sent.thread_state(main_sent).unwrap().ctx.x[1],
+            SENTINEL_X1
+        );
+    }
+
+    #[test]
+    fn icache_drain_and_invalid_config_and_all_threads_exited() {
+        let entry = GuestVAddr::new(HOS_ASLR_START_39);
+        let mut env = MockRunnerEnv::new();
+        env.load_code(entry, &[op_svc(u16::from(SvcId::ExitThread.as_u8()))]);
+        env.pending_icache = IcacheDrain::Ranges(vec![(entry, ByteLen::new(64))]);
+
+        let (mut machine, _) = build_machine(entry, env, RunnerConfig::default());
+        let report = machine.run_until_stop(10).unwrap();
+        assert_eq!(report.stop_reason, StopReason::AllThreadsExited);
+        assert_eq!(
+            machine.core().icache_ranges,
+            vec![(entry, ByteLen::new(64))]
+        );
+
+        // Invalid config (quantum_ticks == 0) rejected fail-closed.
+        let env2 = MockRunnerEnv::new();
+        let cfg = KernelConfig {
+            page_table: PageTableConfig {
+                address_space_kind: AddressSpaceKind::Bit64,
+                platform: PlatformFacts::SWITCH1,
+                dram_layout: DramLayout::Gb4,
+                code_range: RegionBounds::new(
+                    GuestVAddr::new(HOS_ASLR_START_39),
+                    ByteLen::new(0x40_0000),
+                ),
+                max_regions: DEFAULT_MAX_VM_REGIONS,
+            },
+            handle_table_size: 256,
+            max_kernel_objects: DEFAULT_MAX_KERNEL_OBJECTS,
+            max_threads: 32,
+            program_id: TitleId::new(1),
+            process_id: 1,
+        };
+        let kernel = KernelState::new(cfg, MappingEpochClock::new()).unwrap();
+        let dummy = KernelObjectHandle::from_raw_parts(0, 1).unwrap();
+        let err = GuestMachine::new(
+            MiniA64Core::new(),
+            env2,
+            MockPublisher::new(),
+            kernel,
+            MockIpc::default(),
+            dummy,
+            CpuContext::default(),
+            GuestVAddr::ZERO,
+            RunnerConfig {
+                quantum_ticks: 0,
+                ..RunnerConfig::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            RunnerError::InvalidConfig("quantum_ticks must be non-zero")
+        );
+    }
+
+    #[test]
+    fn guest_svc_create_thread_registers_child_and_executes_with_arg() {
+        let main_pc = GuestVAddr::new(HOS_ASLR_START_39);
+        let child_pc = GuestVAddr::new(HOS_ASLR_START_39 + 0x100);
+        let mut env = MockRunnerEnv::new();
+        // Main invokes svcCreateThread (0x08), then svcExitThread (0x0A).
+        env.load_code(
+            main_pc,
+            &[
+                op_svc(u16::from(SvcId::CreateThread.as_u8())),
+                op_svc(u16::from(SvcId::ExitThread.as_u8())),
+            ],
+        );
+        // Child executes ADD X10, #1 then ExitProcess.
+        env.load_code(
+            child_pc,
+            &[OP_ADD_X10_1, op_svc(u16::from(SvcId::ExitProcess.as_u8()))],
+        );
+
+        let (mut machine, main_h) = build_machine(main_pc, env, RunnerConfig::default());
+        {
+            let ctx = &mut machine.threads.get_mut(&main_h).unwrap().ctx;
+            ctx.x[1] = child_pc.get();
+            ctx.x[2] = 0xCAFE_1234; // arg -> child X0
+            ctx.x[3] = 0x3000_0000; // stack_top
+            ctx.x[4] = 44; // priority
+            ctx.x[5] = 0; // core 0
+        }
+
+        // Run 1 step -> svcCreateThread creates child thread and registers ThreadExecState.
+        let r1 = machine.run_until_stop(1).unwrap();
+        assert_eq!(r1.stop_reason, StopReason::StepLimitReached);
+        let guest_handle = u32::try_from(machine.thread_state(main_h).unwrap().ctx.x[1]).unwrap();
+        assert_ne!(guest_handle, 0);
+        let child_h = machine
+            .kernel()
+            .handle_table()
+            .resolve_without_pseudo(guest_handle)
+            .unwrap();
+        assert_eq!(machine.thread_state(child_h).unwrap().ctx.x[0], 0xCAFE_1234);
+
+        // Start child and run to ExitProcess.
+        let _ = machine.kernel_mut().dispatch_svc(
+            main_h,
+            SvcRequest::StartThread {
+                handle: guest_handle,
+            },
+            None,
+        );
+        let r2 = machine.run_until_stop(50).unwrap();
+        assert_eq!(r2.stop_reason, StopReason::ProcessExited);
+        assert_eq!(machine.thread_state(child_h).unwrap().ctx.x[10], 1);
+    }
+}

@@ -14,10 +14,10 @@ use super::{
     combine_gpu_va_40, make_gpu_range,
 };
 
-/// Number of 32-bit registers in the Fermi 2D (`0x902D`) register bank (`0x240 = 576`).
-pub const FERMI_2D_REG_COUNT: usize = 0x0240;
-/// Number of 64-bit words in the Fermi 2D dirty bitmask (`9 * 64 = 576 == 0x240`).
-pub const FERMI_2D_DIRTY_WORDS: usize = 9;
+/// Number of 32-bit registers in the Fermi 2D (`0x902D`) register bank (`0x258 = 600`).
+pub const FERMI_2D_REG_COUNT: usize = 0x0258;
+/// Number of 64-bit words in the Fermi 2D dirty bitmask (`10 * 64 = 640 >= 0x258`).
+pub const FERMI_2D_DIRTY_WORDS: usize = 10;
 
 /// Fermi 2D (`0x902D`) register word offsets (`byte_offset / 4`, verified in `fermi_2d.h`).
 pub mod fermi2d_reg {
@@ -136,7 +136,7 @@ pub struct Maxwell2dBlitOp {
     pub filter: Fermi2dFilter,
 }
 
-/// Pure Fermi 2D (`0x902D`) blitter engine owning its `0x240`-word [`RegisterBank`].
+/// Pure Fermi 2D (`0x902D`) blitter engine owning its `0x258`-word [`RegisterBank`].
 #[derive(Debug, Clone)]
 pub struct Fermi2dEngine {
     regs: RegisterBank<FERMI_2D_REG_COUNT, FERMI_2D_DIRTY_WORDS>,
@@ -455,8 +455,8 @@ mod tests {
     use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 
     use super::{
-        Fermi2dEngine, Fermi2dFilter, Fermi2dRect, Fermi2dSurfaceLayout, Maxwell2dBlitOp,
-        fermi2d_reg, surface_bpp,
+        FERMI_2D_DIRTY_WORDS, FERMI_2D_REG_COUNT, Fermi2dEngine, Fermi2dFilter, Fermi2dRect,
+        Fermi2dSurfaceLayout, Maxwell2dBlitOp, fermi2d_reg, surface_bpp,
     };
     use crate::maxwell::{EngineMethodDispatch, MaxwellFrontError, block_linear_footprint_bytes};
 
@@ -876,6 +876,18 @@ mod tests {
             call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0),
             Err(MaxwellFrontError::InvalidEngineConfig(
                 "2D surface layer out of bounds"
+            ))
+        );
+
+        // Register bank covers full hardware 0x0258 words (0x0257 accepted, 0x0258 rejected).
+        assert_eq!(FERMI_2D_REG_COUNT, 0x0258);
+        assert_eq!(FERMI_2D_DIRTY_WORDS, 10);
+        assert_eq!(call(&mut eng, 0x0257, 0x1234)?, None);
+        assert_eq!(eng.regs().read(0x0257), 0x1234);
+        assert_eq!(
+            call(&mut eng, 0x0258, 0),
+            Err(MaxwellFrontError::InvalidEngineConfig(
+                "register method out of bounds"
             ))
         );
         Ok(())

@@ -12,7 +12,10 @@
 //!   [`SlotMap<D, T>`] with non-wrapping retirement and `ControlFlow` scans.
 //! - [`CachePadded`] for false-sharing isolation without hardcoded alignment literals.
 //! - Pure AArch64 CPU contract types ([`cpu`]): [`CpuContext`], [`Pstate`], [`Fpcr`], [`Fpsr`],
-//!   [`InterruptMask`], [`ActiveInterrupts`], [`CpuMemoryFault`], and [`HaltReason`].
+//!   [`InterruptMask`], [`ActiveInterrupts`], [`CpuMemoryFault`], [`HaltReason`],
+//!   [`CpuInterruptController`], [`CpuInterruptHandle`], [`InterruptWake`],
+//!   [`InterruptControlError`], [`CpuStateError`], [`CpuControlError`], [`CpuCore`], [`CpuEnv`],
+//!   [`DataCacheOp`], and [`InstructionCacheOp`].
 
 pub mod addr;
 pub mod cache_padded;
@@ -26,9 +29,11 @@ pub use addr::{
 };
 pub use cache_padded::CachePadded;
 pub use cpu::{
-    ActiveInterrupts, CpuContext, CpuMemoryFault, FpRoundingMode, Fpcr, Fpsr, GPR_COUNT,
-    HaltReason, InternalFaultKind, InterruptMask, MemoryAccessKind, MemoryFaultKind, Pstate,
-    SIMD_COUNT, u128_from_le_u64_pair, u128_to_le_u64_pair,
+    ActiveInterrupts, CpuContext, CpuControlError, CpuCore, CpuEnv, CpuInterruptController,
+    CpuInterruptHandle, CpuMemoryFault, CpuStateError, DataCacheOp, FpRoundingMode, Fpcr, Fpsr,
+    GPR_COUNT, HaltReason, InstructionCacheOp, InternalFaultKind, InterruptControlError,
+    InterruptMask, InterruptWake, MemoryAccessKind, MemoryFaultKind, Pstate, SIMD_COUNT,
+    u128_from_le_u64_pair, u128_to_le_u64_pair,
 };
 pub use facts::{
     ContentEpoch, DepKind, DepTicket, FrameId, GpuFenceSeq, GpuLifetimeEpoch, HostRole,

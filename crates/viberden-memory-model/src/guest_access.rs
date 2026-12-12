@@ -291,6 +291,14 @@ pub trait GuestMemoryAccess {
         writer: WriterId,
         kind: KernelZeroKind,
     ) -> Result<(), GuestAccessError>;
+
+    /// Telemetry hook invoked when sporadic [`GuestPtr::read`] or [`GuestPtr::write`] calls
+    /// allocate a temporary heap buffer for `T::SIZE > 64`.
+    ///
+    /// Session implementations override this hook to count `oversized_pod_heap_allocs`. Hot
+    /// callers using [`GuestPtr::read_with_scratch`] or [`GuestPtr::write_with_scratch`] reuse
+    /// caller-owned per-producer scratch buffers and never invoke this hook.
+    fn record_oversized_pod_heap_alloc(&mut self) {}
 }
 
 /// Buffer allocation strategy selected for a [`GuestPod`] transfer.
@@ -563,6 +571,7 @@ impl<T: GuestPod> GuestPtr<T> {
         match pod_buffer_strategy(T::SIZE) {
             PodBufferStrategy::Inline => read_inline(self.addr, mem),
             PodBufferStrategy::ScratchOrHeap => {
+                mem.record_oversized_pod_heap_alloc();
                 let mut heap = vec![0_u8; T::SIZE];
                 mem.read_bytes(self.addr, &mut heap)?;
                 T::from_le_bytes(&heap)
@@ -603,6 +612,7 @@ impl<T: GuestPod> GuestPtr<T> {
         match pod_buffer_strategy(T::SIZE) {
             PodBufferStrategy::Inline => write_inline(self.addr, mem, writer, value),
             PodBufferStrategy::ScratchOrHeap => {
+                mem.record_oversized_pod_heap_alloc();
                 let mut heap = vec![0_u8; T::SIZE];
                 value.write_le_bytes(&mut heap)?;
                 mem.write_bytes(self.addr, writer, &heap)
@@ -673,8 +683,9 @@ mod tests {
     use std::mem::size_of;
 
     use viberden_types::{
-        ByteLen, ContentEpoch, CpuMemoryFault, GUEST_PAGE_SIZE, GuestPAddr, GuestVAddr,
-        HostPageSize, MappingEpoch, MemoryAccessKind, MemoryFaultKind, WriterId,
+        ByteLen, ContentEpoch, CpuMemoryFault, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
+        GuestVAddr, HostPageSize, ImageHandle, MappingEpoch, MemoryAccessKind, MemoryFaultKind,
+        PageIndex, WorkSeq, WriterId,
     };
 
     use super::{
@@ -682,7 +693,10 @@ mod tests {
         KernelZeroKind, PodBufferStrategy, pod_buffer_strategy,
     };
     use crate::address_space::MappingEpochClock;
-    use crate::page_ledger::{ContentEpochClock, EmulatorWriteKind, PageLedger, PageRewatchConfig};
+    use crate::page_ledger::{
+        ContentEpochClock, CpuWriteOutcome, EmulatorWriteKind, PageLedger, PageRewatchConfig,
+        ProducerOwner,
+    };
     use crate::write_log::CpuWriteLogBank;
 
     fn assert_send_sync<T: Send + Sync>() {}
@@ -832,6 +846,7 @@ mod tests {
         kernel_zero_records: Vec<KernelZeroRecord>,
         write_calls: Vec<(WriterId, GuestVAddr, ByteLen)>,
         injected_fault: Option<CoherenceFaultKind>,
+        oversized_pod_heap_allocs: u64,
     }
 
     impl TwoPhaseMockMemory {
@@ -858,6 +873,7 @@ mod tests {
                 kernel_zero_records: Vec::new(),
                 write_calls: Vec::new(),
                 injected_fault: None,
+                oversized_pod_heap_allocs: 0,
             }
         }
 
@@ -928,6 +944,43 @@ mod tests {
             Ok(segments)
         }
 
+        fn ensure_no_active_gpu_producer(
+            &self,
+            addr: GuestVAddr,
+            len: ByteLen,
+            segments: &[(GuestPAddr, usize)],
+        ) -> Result<(), GuestAccessError> {
+            for &(paddr, seg_len) in segments {
+                let Some(end_paddr) = paddr.get().checked_add(seg_len as u64) else {
+                    return Err(GuestAccessError::CoherenceFault {
+                        addr,
+                        len,
+                        kind: CoherenceFaultKind::LedgerError,
+                    });
+                };
+                let start_page = paddr.page_index().get();
+                let end_page = end_paddr.div_ceil(GUEST_PAGE_SIZE);
+                for page_idx in start_page..end_page {
+                    let snap = self
+                        .ledger
+                        .page_snapshot(PageIndex::new(page_idx))
+                        .map_err(|_| GuestAccessError::CoherenceFault {
+                            addr,
+                            len,
+                            kind: CoherenceFaultKind::LedgerError,
+                        })?;
+                    if snap.protection_state.is_producer_or_landing() {
+                        return Err(GuestAccessError::CoherenceFault {
+                            addr,
+                            len,
+                            kind: CoherenceFaultKind::LedgerError,
+                        });
+                    }
+                }
+            }
+            Ok(())
+        }
+
         fn commit_two_phase_write(
             &mut self,
             addr: GuestVAddr,
@@ -947,10 +1000,15 @@ mod tests {
                 return Err(GuestAccessError::CoherenceFault { addr, len, kind });
             }
 
-            // Phase 1: pre-validate mapping, permissions, epoch headroom, writer registration, and
-            // pre-reserve all K queue slots before mutating a single byte of RAM/ledger/log.
+            // Phase 1: pre-validate mapping, permissions, active GPU producers, epoch headroom,
+            // writer registration, and pre-reserve all K queue slots before mutating a single byte
+            // of RAM/ledger/log.
             let segments = self.translate_segments(addr, len, false, require_guest_write)?;
             let needed_slots = segments.len();
+
+            if write_kind != EmulatorWriteKind::ReadbackLanding {
+                self.ensure_no_active_gpu_producer(addr, len, &segments)?;
+            }
 
             // Check ContentEpoch headroom for K segment commits without advancing yet.
             let remaining_epochs = u64::MAX.saturating_sub(self.content_clock.current().get());
@@ -992,14 +1050,23 @@ mod tests {
                     self.ram[ram_start..ram_end].fill(0);
                 }
                 let seg_byte_len = ByteLen::new(seg_len as u64);
-                let _ = self
+                match self
                     .ledger
                     .record_guest_ram_write(paddr, seg_byte_len, write_kind, None)
                     .map_err(|_| GuestAccessError::CoherenceFault {
                         addr,
                         len,
                         kind: CoherenceFaultKind::LedgerError,
-                    })?;
+                    })? {
+                    CpuWriteOutcome::Applied { .. } => {}
+                    CpuWriteOutcome::BlockedByProducer { .. } => {
+                        return Err(GuestAccessError::CoherenceFault {
+                            addr,
+                            len,
+                            kind: CoherenceFaultKind::LedgerError,
+                        });
+                    }
+                }
                 let epoch = self.content_clock.current();
                 self.write_log
                     .push(writer, paddr, seg_byte_len, epoch)
@@ -1090,6 +1157,10 @@ mod tests {
                 });
             }
             Ok(())
+        }
+
+        fn record_oversized_pod_heap_alloc(&mut self) {
+            self.oversized_pod_heap_allocs = self.oversized_pod_heap_allocs.saturating_add(1);
         }
     }
 
@@ -1936,5 +2007,165 @@ mod tests {
                 kind: CoherenceFaultKind::Other,
             }
         );
+    }
+
+    #[test]
+    fn oversized_pod_heap_alloc_telemetry_hook_tracks_only_fallback_paths() {
+        let mut mem = TwoPhaseMockMemory::new(8, 4, 32);
+        let hle = WriterId::HleService(3);
+        mem.register_writer(hle);
+        let _ = mem.map_page(
+            1,
+            0,
+            PagePerms {
+                read: true,
+                write: true,
+            },
+        );
+
+        // Inline transfers (<= 64 B, including exact 64 B boundary) never invoke the hook.
+        let p_u64 = GuestPtr::<u64>::new(GuestVAddr::new(0x1000)).unwrap();
+        p_u64.write(&mut mem, hle, 0x1122_3344_5566_7788).unwrap();
+        assert_eq!(p_u64.read(&mut mem).unwrap(), 0x1122_3344_5566_7788);
+
+        let p_exact64 = GuestPtr::<[u8; 64]>::new(GuestVAddr::new(0x1040)).unwrap();
+        let exact64 = [0x42_u8; 64];
+        p_exact64.write(&mut mem, hle, exact64).unwrap();
+        assert_eq!(p_exact64.read(&mut mem).unwrap(), exact64);
+        assert_eq!(mem.oversized_pod_heap_allocs, 0);
+
+        // Oversized (> 64 B) transfers via reusable scratch never invoke the hook.
+        let mut scratch = Vec::new();
+        let p_comp = GuestPtr::<OversizedComposite>::new(GuestVAddr::new(0x1100)).unwrap();
+        let val = OversizedComposite {
+            header: 0xAA,
+            payload: [0xBB; 80],
+            trailer: 0xCC,
+        };
+        p_comp
+            .write_with_scratch(&mut mem, hle, val, &mut scratch)
+            .unwrap();
+        assert_eq!(
+            p_comp.read_with_scratch(&mut mem, &mut scratch).unwrap(),
+            val
+        );
+        assert_eq!(mem.oversized_pod_heap_allocs, 0);
+
+        // Sporadic oversized (> 64 B) `write` and `read` each increment the hook exactly once.
+        p_comp.write(&mut mem, hle, val).unwrap();
+        assert_eq!(mem.oversized_pod_heap_allocs, 1);
+        assert_eq!(p_comp.read(&mut mem).unwrap(), val);
+        assert_eq!(mem.oversized_pod_heap_allocs, 2);
+    }
+
+    #[test]
+    fn two_phase_mock_rejects_active_gpu_producer_and_landing_with_zero_mutation() {
+        let mut mem = TwoPhaseMockMemory::new(8, 2, 16);
+        let cpu0 = WriterId::CpuCore(0);
+        mem.register_writer(cpu0);
+
+        // Arm an image GPU producer on PA 0 before any CPU write.
+        let image_owner = ProducerOwner::Image(ImageHandle::from_raw_parts(1, 1).unwrap());
+        let (_tokens, _batch) = mem
+            .ledger
+            .mark_gpu_producer(
+                image_owner,
+                GuestPAddr::ZERO,
+                ByteLen::new(GUEST_PAGE_SIZE),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+
+        // Map VA 0x1000 -> PA 0 (armed), VA 0x2000 -> PA 2 (clean), VA 0x3000 -> PA 0 (armed).
+        let _ = mem.map_page(
+            1,
+            0,
+            PagePerms {
+                read: true,
+                write: true,
+            },
+        );
+        let _ = mem.map_page(
+            2,
+            2,
+            PagePerms {
+                read: true,
+                write: true,
+            },
+        );
+        let _ = mem.map_page(
+            3,
+            0,
+            PagePerms {
+                read: true,
+                write: true,
+            },
+        );
+
+        let ram_before = mem.ram.clone();
+        assert_eq!(mem.content_clock.current(), ContentEpoch::ZERO);
+        assert_eq!(mem.write_log.queue_len(cpu0).unwrap(), 0);
+
+        // 1. Single-page write hitting PA 0 (Producer).
+        let single_addr = GuestVAddr::new(0x1000);
+        assert_eq!(
+            mem.write_bytes(single_addr, cpu0, &[0xAB; 16]).unwrap_err(),
+            GuestAccessError::CoherenceFault {
+                addr: single_addr,
+                len: ByteLen::new(16),
+                kind: CoherenceFaultKind::LedgerError,
+            }
+        );
+        assert_eq!(mem.ram, ram_before);
+        assert_eq!(mem.write_log.queue_len(cpu0).unwrap(), 0);
+        assert_eq!(mem.content_clock.current(), ContentEpoch::ZERO);
+
+        // 2. Two-segment write: segment 0 = PA 0 (Producer), segment 1 = PA 2 (clean).
+        let prod_first = GuestVAddr::new(0x1FFC);
+        assert_eq!(
+            mem.write_bytes(prod_first, cpu0, &[0xCD; 8]).unwrap_err(),
+            GuestAccessError::CoherenceFault {
+                addr: prod_first,
+                len: ByteLen::new(8),
+                kind: CoherenceFaultKind::LedgerError,
+            }
+        );
+        assert_eq!(mem.ram, ram_before);
+        assert_eq!(mem.write_log.queue_len(cpu0).unwrap(), 0);
+        assert_eq!(mem.content_clock.current(), ContentEpoch::ZERO);
+
+        // 3. Two-segment write: segment 0 = PA 2 (clean), segment 1 = PA 0 (Producer).
+        //    Phase 1 pre-check must reject BEFORE touching segment 0's RAM!
+        let clean_first = GuestVAddr::new(0x2FFC);
+        assert_eq!(
+            mem.write_bytes(clean_first, cpu0, &[0xEF; 8]).unwrap_err(),
+            GuestAccessError::CoherenceFault {
+                addr: clean_first,
+                len: ByteLen::new(8),
+                kind: CoherenceFaultKind::LedgerError,
+            }
+        );
+        assert_eq!(mem.ram, ram_before);
+        assert_eq!(mem.write_log.queue_len(cpu0).unwrap(), 0);
+        assert_eq!(mem.content_clock.current(), ContentEpoch::ZERO);
+
+        // 4. Transition PA 0 to Landing(fence 1) and verify 2-segment write is still rejected
+        //    with zero RAM, log, or ContentEpoch mutation.
+        let _ = mem
+            .ledger
+            .begin_landing(image_owner, &[PageIndex::new(0)], GpuFenceSeq::new(1))
+            .unwrap();
+        assert_eq!(
+            mem.write_bytes(clean_first, cpu0, &[0x99; 8]).unwrap_err(),
+            GuestAccessError::CoherenceFault {
+                addr: clean_first,
+                len: ByteLen::new(8),
+                kind: CoherenceFaultKind::LedgerError,
+            }
+        );
+        assert_eq!(mem.ram, ram_before);
+        assert_eq!(mem.write_log.queue_len(cpu0).unwrap(), 0);
+        assert_eq!(mem.content_clock.current(), ContentEpoch::ZERO);
     }
 }

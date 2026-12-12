@@ -3899,3 +3899,181 @@ fn d21_apply_va_mapping_change_prevalidates_atomically() {
     );
     assert_eq!(tbl.tracked_host_pages(), 0);
 }
+
+/// `[B2]` exact repro: when `apply_va_mapping_change` hits an OS VM error on the protection
+/// mirror, `commit_translator` is NOT called, ledger epoch stays unchanged, `prot_table` stays
+/// unchanged so retrying RO STILL fails, and `fastmem_vm_failures` increments.
+#[test]
+fn b2_apply_va_mapping_change_vm_failure_aborts_before_ledger_and_translator_commit() {
+    let (host, arena, hp_bytes) = make_fastmem_host(18, 4);
+    let pages_1hp = arena.host_page_size().guest_pages_per_host_page();
+    let rw = Some(GuestPagePerms::READ_WRITE);
+    let ro = Some(GuestPagePerms::READ_ONLY);
+
+    // Map VA 0 RW via protection mirror.
+    host.apply_va_mapping_change(
+        &[(GuestPAddr::new(0), ByteLen::new(hp_bytes))],
+        &[va_update(0, hp_bytes, rw)],
+        MappingEpoch::new(1),
+        |t| {
+            t.prepare_map_pages(
+                GuestVAddr::new(0),
+                GuestPAddr::new(0),
+                pages_1hp,
+                GuestPagePerms::READ_WRITE,
+            )
+        },
+        |_t, p| {
+            let _ = p.commit();
+        },
+    )
+    .unwrap();
+    assert_eq!(host.counters().fastmem_protection_updates, 1);
+    assert_eq!(host.counters().fastmem_vm_failures, 0);
+
+    // Externally uncommit VA 0 so the next RW -> RO protect_range fails.
+    arena.uncommit_range(0, hp_bytes).unwrap();
+
+    for expected_failures in [1_u64, 2_u64] {
+        let commit_called = AtomicBool::new(false);
+        let res = host.apply_va_mapping_change(
+            &[(GuestPAddr::new(0), ByteLen::new(hp_bytes))],
+            &[va_update(0, hp_bytes, ro)],
+            MappingEpoch::new(2),
+            |t| {
+                t.prepare_map_pages(
+                    GuestVAddr::new(0),
+                    GuestPAddr::new(0),
+                    pages_1hp,
+                    GuestPagePerms::READ_ONLY,
+                )
+            },
+            |_t, p| {
+                commit_called.store(true, Ordering::SeqCst);
+                let _ = p.commit();
+            },
+        );
+        assert_eq!(
+            res,
+            Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other))
+        );
+        assert!(!commit_called.load(Ordering::SeqCst));
+        assert_eq!(
+            host.translator().current_mapping_epoch(),
+            MappingEpoch::new(1)
+        );
+        let snap = host
+            .with_ledger_mut(|l| l.page_snapshot(PageIndex::new(0)).unwrap())
+            .unwrap();
+        assert_eq!(snap.mapping_epoch, MappingEpoch::new(1));
+        assert_eq!(host.counters().fastmem_vm_failures, expected_failures);
+        assert_eq!(host.counters().fastmem_protection_updates, 1);
+    }
+}
+
+/// `[B2]` + `[D29]` multi-item batch failure: page 0 succeeds while page 1 fails -> page 0 is
+/// rolled back across all transition kinds (`NoAccess->RW`, `RW->RO`, `RW->NoAccess`),
+/// `commit_translator` is NOT called, `prot_table` stays unchanged, and faulted mirror fails
+/// closed with `FastmemMirrorFaulted`.
+#[test]
+fn b2_apply_va_mapping_change_multi_item_failure_rolls_back_prior_pages() {
+    let (host, arena, hp_bytes) = make_fastmem_host(18, 4);
+    let pages_1hp = arena.host_page_size().guest_pages_per_host_page();
+    let rw = Some(GuestPagePerms::READ_WRITE);
+    let ro = Some(GuestPagePerms::READ_ONLY);
+
+    // Pre-map page 1 as RW, then externally uncommit page 1 so page 1 RW -> RO always fails.
+    apply_va_only_update(&host, va_update(hp_bytes, hp_bytes, rw), 1);
+    arena.uncommit_range(hp_bytes, hp_bytes).unwrap();
+    let updates_before = host.counters().fastmem_protection_updates;
+
+    // 1. Page 0 (NoAccess -> RW) succeeds, page 1 (RW -> RO) fails -> page 0 rolled back to uncommitted.
+    let commit_called = AtomicBool::new(false);
+    let res = host.apply_va_mapping_change(
+        &[(GuestPAddr::new(0), ByteLen::new(hp_bytes))],
+        &[
+            va_update(0, hp_bytes, rw),
+            va_update(hp_bytes, hp_bytes, ro),
+        ],
+        MappingEpoch::new(2),
+        |t| {
+            t.prepare_map_pages(
+                GuestVAddr::new(0),
+                GuestPAddr::new(0),
+                pages_1hp,
+                GuestPagePerms::READ_WRITE,
+            )
+        },
+        |_t, p| {
+            commit_called.store(true, Ordering::SeqCst);
+            let _ = p.commit();
+        },
+    );
+    assert_eq!(
+        res,
+        Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other))
+    );
+    assert!(!commit_called.load(Ordering::SeqCst));
+    let mut buf = [0_u8; 4];
+    assert_eq!(
+        arena.read_committed(0, &mut buf),
+        Err(OsVmError::UncommittedRange { offset: 0, len: 4 })
+    );
+    assert_eq!(host.counters().fastmem_protection_updates, updates_before);
+    assert_eq!(host.counters().fastmem_vm_failures, 1);
+
+    // Commit page 0 alone as RW (proves prot_table stayed NoAccess on page 0).
+    apply_va_only_update(&host, va_update(0, hp_bytes, rw), 3);
+    arena.write_committed(0, &[0x11; 4]).unwrap();
+
+    // 2. Page 0 (RW -> RO) succeeds, page 1 fails -> page 0 rolled back to RW (writable).
+    assert_eq!(
+        host.apply_va_mapping_change(
+            &[],
+            &[
+                va_update(0, hp_bytes, ro),
+                va_update(hp_bytes, hp_bytes, ro)
+            ],
+            MappingEpoch::new(4),
+            |_| Ok(()),
+            |_, ()| {},
+        ),
+        Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other))
+    );
+    arena.write_committed(0, &[0x22; 4]).unwrap();
+
+    // 3. Page 0 (RW -> NoAccess) succeeds, page 1 fails -> page 0 recommitted as RW (writable).
+    assert_eq!(
+        host.apply_va_mapping_change(
+            &[],
+            &[
+                va_update(0, hp_bytes, None),
+                va_update(hp_bytes, hp_bytes, ro),
+            ],
+            MappingEpoch::new(5),
+            |_| Ok(()),
+            |_, ()| {},
+        ),
+        Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other))
+    );
+    arena.write_committed(0, &[0x33; 4]).unwrap();
+    assert_eq!(host.counters().fastmem_vm_failures, 3);
+    assert_eq!(host.counters().fastmem_rollback_failures, 0);
+    assert_eq!(host.counters().fastmem_drain_failures, 0);
+    assert!(!host.is_fastmem_mirror_faulted());
+
+    // 4. Faulted protection mirror fails closed with FastmemMirrorFaulted.
+    host.mark_fastmem_mirror_faulted_for_test();
+    assert!(host.is_fastmem_mirror_faulted());
+    assert_ne!(HostMemoryError::FastmemMirrorFaulted.to_string(), "");
+    assert_eq!(
+        host.apply_va_mapping_change(
+            &[],
+            &[va_update(0, hp_bytes, ro)],
+            MappingEpoch::new(6),
+            |_| Ok(()),
+            |_, ()| {},
+        ),
+        Err(HostMemoryError::FastmemMirrorFaulted)
+    );
+}

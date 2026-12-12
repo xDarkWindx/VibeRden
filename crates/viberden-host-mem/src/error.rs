@@ -86,6 +86,9 @@ pub enum HostMemoryError {
     /// Standalone anonymous [`crate::FastmemArena`] cannot be attached as active fastmem RAM
     /// because it does not share physical backing with [`crate::DeviceMemory`] (`[B6]`).
     FastmemSharedBackingUnsupported,
+    /// Attached protection-mirror arena entered a faulted state after a failed virtual-memory
+    /// rollback (`[B2]`, `[D29]`).
+    FastmemMirrorFaulted,
     /// Coherence failure during `land-first` or retry exhaustion.
     CoherenceFault(CoherenceFaultKind),
     /// Underlying `PageLedger` error.
@@ -166,6 +169,9 @@ impl fmt::Display for HostMemoryError {
             Self::WriteLogFull { writer } => write!(f, "write log full for {writer:?}"),
             Self::FastmemSharedBackingUnsupported => f.write_str(
                 "fastmem requires shared physical DRAM backing; standalone anonymous arena is unsupported",
+            ),
+            Self::FastmemMirrorFaulted => f.write_str(
+                "fastmem protection mirror is faulted after a failed virtual-memory rollback",
             ),
             Self::CoherenceFault(kind) => write!(f, "host memory coherence fault: {kind}"),
             Self::Ledger(err) => write!(f, "page ledger error: {err}"),

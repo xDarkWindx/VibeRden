@@ -88,6 +88,12 @@ pub struct HostMemoryCounters {
     pub oversized_pod_heap_allocs: u64,
     /// Number of host-page protection transitions applied to the attached [`crate::FastmemArena`].
     pub fastmem_protection_updates: u64,
+    /// Number of OS virtual-memory failures observed during protection-mirror VA updates (`[B2]`).
+    pub fastmem_vm_failures: u64,
+    /// Number of failed OS virtual-memory rollback operations after a protection-mirror failure (`[D29]`).
+    pub fastmem_rollback_failures: u64,
+    /// Number of failed protection-mirror disarm operations during `drain_and_close` (`[D29]`).
+    pub fastmem_drain_failures: u64,
 }
 
 /// Virtual-address range protection update synchronized with [`crate::FastmemArena`] (`D21`).

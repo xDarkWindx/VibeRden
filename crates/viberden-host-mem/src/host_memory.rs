@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::fmt;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use viberden_memory_model::{
     CoherenceFaultKind, CpuReadAction, CpuReadDecisionInput, CpuSubrangeWrite, CpuWriteAction,
@@ -203,6 +203,16 @@ struct FastmemBinding {
     /// Leaf lock (`3c`) ordered strictly after `SessionCoherenceGate` (`2`) and translator (`3a`),
     /// and strictly before `FastmemArena::committed_pages`.
     prot_table: Mutex<HostPageProtectionTable>,
+    /// Latched to `true` if an OS VM rollback fails so subsequent updates fail closed (`[B2]`, `[D29]`).
+    faulted: AtomicBool,
+}
+
+struct StagedFastmemCommit<'a> {
+    binding: &'a FastmemBinding,
+    prot_table: MutexGuard<'a, HostPageProtectionTable>,
+    staged_prot_table: HostPageProtectionTable,
+    undo_log: Vec<(u64, VmProtect, VmProtect)>,
+    hp_bytes: u64,
 }
 
 fn prevalidate_va_updates(
@@ -240,15 +250,40 @@ fn prevalidate_va_updates(
     Ok(())
 }
 
-fn apply_fastmem_va_updates(
+fn rollback_fastmem_ops(
     binding: &FastmemBinding,
+    undo_log: &[(u64, VmProtect, VmProtect)],
+    hp_bytes: u64,
+    rollback_failures: &AtomicU64,
+) {
+    for &(offset, old_protect, new_protect) in undo_log.iter().rev() {
+        let res = match (old_protect, new_protect) {
+            (VmProtect::NoAccess, _) => binding.arena.uncommit_range(offset, hp_bytes),
+            (old, VmProtect::NoAccess) => binding.arena.commit_range(offset, hp_bytes, old),
+            (old, _) => binding.arena.protect_range(offset, hp_bytes, old),
+        };
+        if res.is_err() {
+            binding.faulted.store(true, Ordering::Release);
+            rollback_failures.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn apply_fastmem_va_updates<'a>(
+    binding: &'a FastmemBinding,
     va_updates: &[VaProtectionUpdate],
-    counter: &AtomicU64,
-) -> Result<(), HostMemoryError> {
-    let mut prot_table = binding
+    vm_failures: &AtomicU64,
+    rollback_failures: &AtomicU64,
+) -> Result<StagedFastmemCommit<'a>, HostMemoryError> {
+    if binding.faulted.load(Ordering::Acquire) {
+        return Err(HostMemoryError::FastmemMirrorFaulted);
+    }
+    let prot_table = binding
         .prot_table
         .lock()
         .map_err(|_| HostMemoryError::GatePoisoned)?;
+    let mut staged_prot_table = prot_table.clone();
+    let mut undo_log: Vec<(u64, VmProtect, VmProtect)> = Vec::new();
     let hp_bytes = binding.arena.host_page_size().get();
     for update in va_updates {
         let start_page = update.va_start.get() / GUEST_PAGE_SIZE;
@@ -256,15 +291,15 @@ fn apply_fastmem_va_updates(
         for idx in 0..page_count {
             let guest_page = PageIndex::new(start_page.saturating_add(idx));
             let transition = match update.perms {
-                Some(perms) => prot_table.set_subpage_perms(guest_page, perms),
-                None => prot_table.unmap_subpage(guest_page),
+                Some(perms) => staged_prot_table.set_subpage_perms(guest_page, perms),
+                None => staged_prot_table.unmap_subpage(guest_page),
             };
             if let Some(transition) = transition {
-                let offset = transition
-                    .host_page_index
-                    .get()
-                    .checked_mul(hp_bytes)
-                    .ok_or(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other))?;
+                let Some(offset) = transition.host_page_index.get().checked_mul(hp_bytes) else {
+                    rollback_fastmem_ops(binding, &undo_log, hp_bytes, rollback_failures);
+                    vm_failures.fetch_add(1, Ordering::Relaxed);
+                    return Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other));
+                };
                 let res = match (transition.old_protect, transition.new_protect) {
                     (VmProtect::NoAccess, next) => {
                         binding.arena.commit_range(offset, hp_bytes, next)
@@ -272,12 +307,22 @@ fn apply_fastmem_va_updates(
                     (_, VmProtect::NoAccess) => binding.arena.uncommit_range(offset, hp_bytes),
                     (_, next) => binding.arena.protect_range(offset, hp_bytes, next),
                 };
-                res.map_err(|_| HostMemoryError::CoherenceFault(CoherenceFaultKind::Other))?;
-                counter.fetch_add(1, Ordering::Relaxed);
+                if res.is_err() {
+                    rollback_fastmem_ops(binding, &undo_log, hp_bytes, rollback_failures);
+                    vm_failures.fetch_add(1, Ordering::Relaxed);
+                    return Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other));
+                }
+                undo_log.push((offset, transition.old_protect, transition.new_protect));
             }
         }
     }
-    Ok(())
+    Ok(StagedFastmemCommit {
+        binding,
+        prot_table,
+        staged_prot_table,
+        undo_log,
+        hp_bytes,
+    })
 }
 
 /// Session-owned host memory coordinator uniting [`DeviceMemory`], [`SessionCoherenceGate`],
@@ -300,6 +345,9 @@ pub struct HostMemory<T, L> {
     max_revalidation_retries_exceeded: AtomicU64,
     oversized_pod_heap_allocs: AtomicU64,
     fastmem_protection_updates: AtomicU64,
+    fastmem_vm_failures: AtomicU64,
+    fastmem_rollback_failures: AtomicU64,
+    fastmem_drain_failures: AtomicU64,
 }
 
 impl<T, L> HostMemory<T, L> {
@@ -370,6 +418,7 @@ impl<T, L> HostMemory<T, L> {
             Some(FastmemBinding {
                 arena,
                 prot_table: Mutex::new(prot_table),
+                faulted: AtomicBool::new(false),
             }),
         )
     }
@@ -416,6 +465,9 @@ impl<T, L> HostMemory<T, L> {
             max_revalidation_retries_exceeded: AtomicU64::new(0),
             oversized_pod_heap_allocs: AtomicU64::new(0),
             fastmem_protection_updates: AtomicU64::new(0),
+            fastmem_vm_failures: AtomicU64::new(0),
+            fastmem_rollback_failures: AtomicU64::new(0),
+            fastmem_drain_failures: AtomicU64::new(0),
         })
     }
 
@@ -449,6 +501,22 @@ impl<T, L> HostMemory<T, L> {
             .map_err(|_| HostMemoryError::FastmemSharedBackingUnsupported)
     }
 
+    /// Returns `true` if the attached protection-mirror arena entered a faulted state after a
+    /// failed virtual-memory rollback (`[B2]`, `[D29]`).
+    #[must_use]
+    pub fn is_fastmem_mirror_faulted(&self) -> bool {
+        self.fastmem
+            .as_ref()
+            .is_some_and(|binding| binding.faulted.load(Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_fastmem_mirror_faulted_for_test(&self) {
+        if let Some(binding) = &self.fastmem {
+            binding.faulted.store(true, Ordering::Release);
+        }
+    }
+
     /// Returns the current [`AdmissionState`].
     #[must_use]
     pub fn admission_state(&self) -> AdmissionState {
@@ -470,17 +538,24 @@ impl<T, L> HostMemory<T, L> {
     /// disarms any active host pages in the attached [`FastmemArena`] (`D21`).
     pub fn drain_and_close(&self) {
         self.admission.drain_and_close();
-        if let Some(binding) = &self.fastmem
-            && let Ok(mut prot_table) = binding.prot_table.lock()
-        {
-            let hp_bytes = binding.arena.host_page_size().get();
-            let active_pages = prot_table.clear_and_drain_active_pages();
-            for host_page in active_pages {
-                if let Some(offset) = host_page.get().checked_mul(hp_bytes)
-                    && binding.arena.uncommit_range(offset, hp_bytes).is_ok()
-                {
-                    self.fastmem_protection_updates
-                        .fetch_add(1, Ordering::Relaxed);
+        if let Some(binding) = &self.fastmem {
+            match binding.prot_table.lock() {
+                Ok(mut prot_table) => {
+                    let hp_bytes = binding.arena.host_page_size().get();
+                    let active_pages = prot_table.clear_and_drain_active_pages();
+                    for host_page in active_pages {
+                        if let Some(offset) = host_page.get().checked_mul(hp_bytes)
+                            && binding.arena.uncommit_range(offset, hp_bytes).is_ok()
+                        {
+                            self.fastmem_protection_updates
+                                .fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            self.fastmem_drain_failures.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Err(_) => {
+                    self.fastmem_drain_failures.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -536,6 +611,9 @@ impl<T, L> HostMemory<T, L> {
                 .load(Ordering::Relaxed),
             oversized_pod_heap_allocs: self.oversized_pod_heap_allocs.load(Ordering::Relaxed),
             fastmem_protection_updates: self.fastmem_protection_updates.load(Ordering::Relaxed),
+            fastmem_vm_failures: self.fastmem_vm_failures.load(Ordering::Relaxed),
+            fastmem_rollback_failures: self.fastmem_rollback_failures.load(Ordering::Relaxed),
+            fastmem_drain_failures: self.fastmem_drain_failures.load(Ordering::Relaxed),
         }
     }
 
@@ -677,13 +755,39 @@ impl<T, L> HostMemory<T, L> {
         let arena_size = self.fastmem.as_ref().map(|b| b.arena.arena_size());
         prevalidate_va_updates(va_updates, arena_size)?;
         let prepared = prepare_translator(&self.translator)?;
+        let staged_fastmem = if let Some(binding) = &self.fastmem {
+            Some(apply_fastmem_va_updates(
+                binding,
+                va_updates,
+                &self.fastmem_vm_failures,
+                &self.fastmem_rollback_failures,
+            )?)
+        } else {
+            None
+        };
         for &(paddr, len) in physical_stamps {
-            state.ledger.record_mapping_change(paddr, len, new_epoch)?;
+            if let Err(err) = state.ledger.record_mapping_change(paddr, len, new_epoch) {
+                if let Some(staged) = staged_fastmem {
+                    rollback_fastmem_ops(
+                        staged.binding,
+                        &staged.undo_log,
+                        staged.hp_bytes,
+                        &self.fastmem_rollback_failures,
+                    );
+                }
+                return Err(err.into());
+            }
+        }
+        if let Some(mut staged) = staged_fastmem {
+            let applied = u64::try_from(staged.undo_log.len()).unwrap_or(u64::MAX);
+            *staged.prot_table = staged.staged_prot_table;
+            drop(staged.prot_table);
+            if applied > 0 {
+                self.fastmem_protection_updates
+                    .fetch_add(applied, Ordering::Relaxed);
+            }
         }
         commit_translator(&self.translator, prepared);
-        if let Some(binding) = &self.fastmem {
-            apply_fastmem_va_updates(binding, va_updates, &self.fastmem_protection_updates)?;
-        }
         Ok(())
     }
 

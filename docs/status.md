@@ -4,21 +4,18 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-12 · branch `dev` (base `main` em `5a49aac`)
+Atualizado: 2026-12-12 · branch `dev` (base `main` em `fde51d3`, Etapa 1.0 integrada após aprovação `181dd28`)
 
 ---
 
 ## 1. Marco atual e fila
 
-**Marco atual:** **Fase 0 promovida para `main` (`5a49aac`)** — fundação verde na nuvem
-(`cargo xtask check`: 510 testes, cross-checks Windows/Android e `[6/6] replay` em llvmpipe com
-`VK_LAYER_KHRONOS_validation` + `SYNCHRONIZATION_VALIDATION`) e em GPU física Windows
-(`NVIDIA GeForce RTX 5060 Ti`, `VK_KHR_win32_surface`, `validation_errors=0`, `round_trip=ok`).
-Próximo marco: abrir a **Fase 1 — Andaime Switch 1 (64-bit)**.
+**Marco atual:** **Fase 0 em `main` (`fde51d3`) + Etapa 1.0 (contratos compartilhados da Fase 1) integrada na `dev`** (`viberden-types::cpu`, `viberden-cpu-dynarmic` ABI C v1 + `loom`, `viberden-memory-model::guest_access`, `viberden-hw-spec::platform`, `viberden-session` validação conjunta de RAM; aprovado em `181dd28` sobre `93bea21`).
+Próximo marco: **Rodada 1 da Fase 1 — Andaime Switch 1 (64-bit)** em 5 frentes paralelas (`docs/tasks/fase1.md`).
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Fase 1 — Andaime Switch 1 (64-bit)** | **Próximo da fila** | `InterpA64` + FFI `dynarmic-base` (`verify-base`) + kernel HOS mínimo + `nxdiag.nro` + `amberlith.nro` + 1 jogo 64-bit simples + `.vrtrace` com round-trip (`dynarmic-fast` só entra na Fase 2 atrás da porta de §6.2) |
+| **1** | **Fase 1 — Andaime Switch 1 (64-bit)** | **Em andamento (Etapa 1.0 fechada; 5 frentes da Rodada 1 abertas)** | Desenho e implementação em paralelo nas frentes A (`InterpA64`), B (`dynarmic-base` + FFI/oráculo), C (`viberden-host-mem`), D (`viberden-hos` + NRO/SVCs/IPC) e E (`hw-spec::maxwell` + `gpu-core::maxwell`) rumo a `nxdiag.nro`, `amberlith.nro`, 1 jogo 64-bit simples e `.vrtrace` com round-trip (`dynarmic-fast` só na Fase 2 atrás da porta de §6.2) |
 | **2** | **Validação física AMD (Windows)** | **Aberto (paralelo, não bloqueia Fase 1 em `exact`)** | Rodar `tools/windows/viberden.ps1 gate -Gpu amd` quando houver GPU AMD disponível; obrigatório pela porta de dois fabricantes antes de qualquer padrão relaxado |
 | **3** | **Fase 2 — Switch 2 (NX2)** | **Após critério de saída da Fase 1** | Famílias não-gráficas de `amberlith-ounce` (NPDM `0x300`, 12 GB, serviços NX2) → Pokopia → Ocarina → FE → Bananza; re-medição de otimizações adiadas (P1–P3, consolidação de pousos, residência/caches) apenas sobre traces representativos (§13.1) |
 

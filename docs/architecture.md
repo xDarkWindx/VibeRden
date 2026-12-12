@@ -460,15 +460,48 @@ núcleo" ao mesmo tempo corrompe estado do jogo sem nenhum erro do emulador.
 
 ## 6. CPU, Oráculo Diferencial e Fronteira FFI (`dynarmic`)
 
-### 6.1 Interface única `CpuCore`
+### 6.1 Interface única `CpuCore<E: CpuEnv>: Sized`
 Tanto o interpretador puro (`viberden-cpu-interp`) quanto o JIT (`viberden-cpu-dynarmic`) expõem
-exatamente o mesmo contrato (selecionado via enum fechado, sem `dyn` no caminho quente):
-- `run(&mut self, env: &mut impl CpuEnv) -> HaltReason`
-- `step(&mut self, env: &mut impl CpuEnv) -> HaltReason`
-- `context(&self) -> CpuContext` / `set_context(&mut self, ctx: &CpuContext)`
-- `set_tpidrro_el0(&mut self, val: u64)`
-- `signal_interrupt(&self)` (atômico, chamável de outra thread)
-- `invalidate_cache_range(&mut self, addr: GuestVAddr, size: u64)` / `clear_cache(&mut self)`
+exatamente o mesmo contrato `CpuCore<E: CpuEnv>: Sized` em `viberden-types::cpu` (selecionado via
+genérico ou enum fechado; `: Sized` mantém `CpuCore<E>` não *dyn-compatible* por construção e o
+parâmetro `E: CpuEnv` elimina `dyn CpuEnv` nos callbacks quentes de memória, impedindo *type
+confusion* em tempo de compilação):
+- `run(&mut self, env: &mut E) -> HaltReason` (com `BlockLinking` + `enable_cycle_counting`, a
+  latência observável de `PAUSE`/`STOP` é limitada a
+  `<= remaining_ticks_in_budget + last_linked_block_instructions`; sem linking,
+  `<= current_block_instructions`; em `step()`, exatamente `1` instrução)
+- `step(&mut self, env: &mut E) -> HaltReason`
+- `context(&self) -> Result<CpuContext, CpuStateError>` /
+  `set_context(&mut self, ctx: &CpuContext) -> Result<(), CpuStateError>` /
+  `set_tpidrro_el0(&mut self, val: u64) -> Result<(), CpuStateError>` (falíveis em erro de ABI ou
+  `_reserved != 0`, sem fallback para `CpuContext::default()`, preservando o último estado válido)
+- `interrupt_handle(&self) -> CpuInterruptHandle` (`Clone + Send + Sync`, `Arc<CachePadded<AtomicU32>>`
+  + `Option<Arc<dyn InterruptWake>>` no caminho frio; ordenação `SeqCst` sem *lost wakeup* em ARM64
+  conforme §5.3 regra 2 e §15; `PAUSE` limpo só pelo `SessionCoordinator` via `clear_pause()`,
+  `STOP` monotônico) e `take_interrupt(&mut self, mask: InterruptMask) -> Result<InterruptMask, InterruptControlError>`
+  (consumo *consume-before-drain* exclusivo das campainhas de borda `IRQ`/`BREAK_LOOP`)
+- `invalidate_cache_range(&mut self, addr: GuestVAddr, len: ByteLen) -> Result<(), CpuControlError>` /
+  `clear_cache(&mut self) -> Result<(), CpuControlError>` (erro do backend retorna
+  `Err(CpuControlError::...)` e **envenena permanentemente** o núcleo: todas as chamadas
+  subsequentes de `run`/`step` retornam `HaltReason::InternalFault(...)` com zero execução no
+  backend)
+- `clear_exclusive_state(&mut self, env: &mut E) -> Result<(), CpuControlError>` (falível com o
+  mesmo envenenamento permanente; preserva reservas LL/SC em `HaltReason::StepComplete`,
+  `HaltReason::TicksExhausted` e `HaltReason::Interrupt` na mesma thread, e limpa **ambos**
+  `env.clear_exclusive()` — monitor físico + write-watch — e o estado local do backend em:
+  (a) `CLREX` do guest, (b) troca de contexto de `KThread`, (c) fronteira de exceção
+  síncrona/`SVC`/`ERET` e (d) restauração de save-state/reset §9.2)
+
+O ambiente `CpuEnv` (passado como `&mut E` em `CpuCore<E>`) é **estritamente não-reentrante**: `SVC` e
+exceções (`BRK`, `Undefined`, `Unsupported`, `MemoryFault`, `InternalFault`) retornam via
+`HaltReason` e nunca reentram no kernel de dentro de um callback JIT. Expõe apenas: `read_code`
+(busca especulativa de tradução nunca antecipa `MemoryFault(Execute)`), `read_u8..u128`,
+`write_u8..u128`, `read_exclusive_u8..u128`, `write_exclusive_u8..u128` (`Result<..., CpuMemoryFault>`,
+reserva por faixa física, esperas GPU `land-first` resolvidas fora da trava do monitor com revalidação
+de reserva + `MappingEpoch`, e `STXR` rejeitado sem mutação), `clear_exclusive`,
+`instruction_barrier`, `data_cache_op(DataCacheOp, GuestVAddr) -> Result<(), CpuMemoryFault>`,
+`instruction_cache_op(InstructionCacheOp, GuestVAddr)`, `add_ticks`, `ticks_remaining`,
+`cntpct_el0`, `cntfrq_el0() -> u32` (§14.1 item 5) e `is_read_only_memory` (padrão conservador `false`).
 
 ### 6.2 Oráculo diferencial (`cpu_backend=verify-base|verify-fast`) e fuzzer (`viberden-cpu-oracle`)
 - **Execução diferencial (`verify-base` / `verify-fast`):** em testes unitários, homebrew e

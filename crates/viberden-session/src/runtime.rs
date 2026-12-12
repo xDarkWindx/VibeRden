@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use viberden_build_info::BuildIdentity;
+use viberden_hw_spec::{DramLayout, PlatformFacts};
 use viberden_policy::{
     DetachedSurfaceMode, LogBudget, MemoryLayoutMode, PolicyBoundary, PolicyId, PolicyOrigin,
     PolicyProblem, PolicySet, ProblemSeverity, VerifySkipReason, VerifyStats,
@@ -680,28 +681,30 @@ impl Session {
         &mut self.log_budgets
     }
 
-    /// Effective guest RAM layout in GiB, derived from title platform when `memory_layout=auto` (D3, §6.3).
+    /// Effective guest RAM layout in GiB, derived from `viberden-hw-spec` when `memory_layout=auto` (D3, §6.3).
     #[must_use]
     pub fn effective_memory_layout_gib(&self) -> u8 {
-        match self.policies.memory_layout_mode() {
-            MemoryLayoutMode::Gb4 => 4,
-            MemoryLayoutMode::Gb6 => 6,
-            MemoryLayoutMode::Gb8 => 8,
-            MemoryLayoutMode::Gb12 => 12,
-            MemoryLayoutMode::Auto => match self.platform {
-                Platform::Switch1 => 4,
-                Platform::Switch2 => 12,
-            },
+        let layout = match self.policies.memory_layout_mode() {
+            MemoryLayoutMode::Gb4 => DramLayout::Gb4,
+            MemoryLayoutMode::Gb6 => DramLayout::Gb6,
+            MemoryLayoutMode::Gb8 => DramLayout::Gb8,
+            MemoryLayoutMode::Gb12 => DramLayout::Gb12,
+            MemoryLayoutMode::Auto => {
+                PlatformFacts::for_platform(self.platform).default_dram_layout
+            }
+        };
+        match layout {
+            DramLayout::Gb4 => 4,
+            DramLayout::Gb6 => 6,
+            DramLayout::Gb8 => 8,
+            DramLayout::Gb12 => 12,
         }
     }
 
-    /// Virtual application CPU core count derived from title platform (`4` on Switch 1, `6` on Switch 2, §5.1).
+    /// Virtual application CPU core count derived from `viberden-hw-spec` (`4` on Switch 1, `6` on Switch 2, §5.1).
     #[must_use]
     pub const fn guest_app_core_count(&self) -> u8 {
-        match self.platform {
-            Platform::Switch1 => 4,
-            Platform::Switch2 => 6,
-        }
+        PlatformFacts::for_platform(self.platform).application_cores
     }
 
     /// Presentation surface state machine owned by this session (`§8.6.3`, `§15`).

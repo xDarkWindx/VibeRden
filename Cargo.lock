@@ -102,6 +102,7 @@ name = "viberden-session"
 version = "0.1.0"
 dependencies = [
  "viberden-build-info",
+ "viberden-hw-spec",
  "viberden-policy",
  "viberden-types",
 ]

@@ -2662,5 +2662,6 @@ mod tests {
         fn assert_send_sync<T: Send + Sync + 'static>() {}
         assert_send_sync::<Maxwell3dOp>();
         assert_send_sync::<Maxwell3dEngine>();
+        assert_eq!(super::DEFAULT_MAX_INLINE_UPLOAD_BYTES, 4_194_304);
     }
 }

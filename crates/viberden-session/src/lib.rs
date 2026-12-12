@@ -26,8 +26,9 @@ pub use lifecycle::{
     SessionViolation, ShutdownPhaseTimings,
 };
 pub use runtime::{
-    PauseState, PresentDisposition, QuiescentBoundaryKind, QuiescentScope, Runtime, Session,
-    SessionConfig, SessionLogBudgets, ThreadPlacement, ThreadPriorityClass, ThreadRole,
+    OpenSessionError, PauseState, PresentDisposition, QuiescentBoundaryKind, QuiescentScope,
+    Runtime, Session, SessionConfig, SessionLogBudgets, ThreadPlacement, ThreadPriorityClass,
+    ThreadRole,
 };
 pub use source::{
     HostFs, HostFsError, MAX_LOGICAL_FILENAME_BYTES, MemoryHostFs, SessionStorageRoots,

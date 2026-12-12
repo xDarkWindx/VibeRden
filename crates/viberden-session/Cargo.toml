@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 viberden-build-info = { path = "../viberden-build-info" }
+viberden-hw-spec = { path = "../viberden-hw-spec" }
 viberden-policy = { path = "../viberden-policy" }
 viberden-types = { path = "../viberden-types" }
 

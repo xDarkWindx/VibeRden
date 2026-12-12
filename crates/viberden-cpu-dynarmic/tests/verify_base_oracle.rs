@@ -785,3 +785,49 @@ fn verify_base_llsc_cas_and_lse_aligned_d19() {
         .expect("LSE aligned lock-step must match");
     assert_eq!(sum_lse.compared_steps, 9);
 }
+
+#[test]
+fn verify_base_misaligned_lse_rmw_b1() {
+    let cases: [(&str, u32); 3] = [
+        ("LDADD X0, X2, [X1]", 0xF820_0022),
+        ("SWP X0, X2, [X1]", 0xF820_8022),
+        ("CAS X0, X2, [X1]", 0xC8A0_7C22),
+    ];
+    for (name, insn) in cases {
+        let mut ctx = CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        };
+        ctx.x[0] = 42;
+        ctx.x[1] = 0x2001;
+        ctx.x[2] = 0xDEAD_BEEF;
+
+        let (_mon, mut h) = make_data_harness(&[insn], &ctx, None);
+        let halt = h
+            .step_once()
+            .unwrap_or_else(|e| panic!("{name} misaligned must match between interp and JIT: {e}"));
+        assert_eq!(
+            halt,
+            HaltReason::MemoryFault {
+                pc: BASE_PC,
+                fault: CpuMemoryFault {
+                    addr: GuestVAddr::new(0x2001),
+                    size: ByteLen::new(8),
+                    access: MemoryAccessKind::Read,
+                    kind: MemoryFaultKind::Alignment,
+                },
+            },
+            "{name} must report Alignment Read fault"
+        );
+        let ref_ctx = CpuCore::<OracleEnv>::context(h.reference()).unwrap();
+        let cand_ctx = h.candidate().context().unwrap();
+        assert_eq!(ref_ctx.pc, BASE_PC);
+        assert_eq!(cand_ctx.pc, BASE_PC);
+        assert_eq!(ref_ctx.x[0], 42);
+        assert_eq!(ref_ctx.x[2], 0xDEAD_BEEF);
+        assert_eq!(cand_ctx.x[0], 42);
+        assert_eq!(cand_ctx.x[2], 0xDEAD_BEEF);
+        assert!(h.ref_env().memory().written_bytes().is_empty());
+        assert!(h.cand_env().memory().written_bytes().is_empty());
+    }
+}

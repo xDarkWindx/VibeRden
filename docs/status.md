@@ -4,18 +4,18 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-12 · branch `dev` (base `main` em `fde51d3`, Etapa 1.0 + Rodada 1 Waves 1–3 integradas)
+Atualizado: 2026-12-12 · branch `dev` (base `main` em `fde51d3`, Etapa 1.0 + Rodada 1 Waves 1–4 integradas)
 
 ---
 
 ## 1. Marco atual e fila
 
-**Marco atual:** **Fase 0 em `main` (`fde51d3`) + Etapa 1.0 + Rodada 1 Waves 1–3 integradas na `dev`** (`viberden-cpu-interp` `1.1.1a`–`1.1.1c` com DP imm/reg, Load/Store, LL/SC, LSE com retry e `DC`/`IC`; `viberden-cpu-dynarmic` `1.2.1a`–`1.2.1c` + novo crate puro `viberden-cpu-oracle` com suíte diferencial real `verify_base_oracle` 12/12 + alinhamento natural em ordenadas/atômicas, escrita por passo, `IC IVAU` e rewind de `fault_pc`; `viberden-host-mem` `1.3.1a`–`1.3.1c` com `FastmemArena`, `HostPageProtectionTable`, sondagem VM OS e fila acotada de icache; `viberden-hos` `1.4.1a`–`1.4.1b` com `KPageTable`/`PublishedPageTable` e loaders puros `NRO0`/`MOD0`, `NPDM` Switch 1/2 e `NSO0`/LZ4; `viberden-hw-spec::maxwell` + `viberden-gpu-core::maxwell` `1.5.1a`–`1.5.1c` com Puller/GPFIFO, I2M/DMA e interpretador determinístico de MME com `MmeRegisterFile` transacional — 16 crates no workspace, `cargo xtask check` 6/6 GREEN com 842 testes em 33 suítes no Windows MSVC; +2 testes Unix-only em Linux x64).
-Próximo marco: **Rodada 1 Wave 4** nas frentes paralelas (fechamento do andaime da Rodada 1 após parecer externo da Wave 3).
+**Marco atual:** **Fase 0 em `main` (`fde51d3`) + Etapa 1.0 + Rodada 1 Waves 1–4 integradas na `dev`** (`viberden-cpu-interp` `1.1.1a`–`1.1.1d` com DP imm/reg, Load/Store, LL/SC, LSE com retry, `DC`/`IC`, `FPCR`/`FPSR`, Scalar FP, FP/SIMD Load/Store + `LD1`/`ST1`, NEON e golden vectors; `viberden-cpu-dynarmic` `1.2.1a`–`1.2.1d` + `viberden-cpu-oracle` com `run_until_halt`, `verify_step_vs_budget_equivalence` e suíte diferencial real `verify_base_oracle` 16/16 incluindo `verify_base_fp_and_neon_1_1_1d`; `viberden-host-mem` `1.3.1a`–`1.3.1d` com `FastmemArena`/`HostPageProtectionTable` ligados ao `HostMemory` e proteção de subpáginas >4 KiB; `viberden-hos` `1.4.1a`–`1.4.1c` com `KPageTable`/`PublishedPageTable`, `map`/`unmap_shared_memory`, loaders puros `NRO0`/`NPDM`/`NSO0`, objetos de kernel, scheduler determinístico multi-core, `user_mutex`/condvar CAS e despacho de SVCs + `GetInfo`; `viberden-hw-spec::maxwell` + `viberden-gpu-core::maxwell` `1.5.1a`–`1.5.1d` com Puller/GPFIFO, I2M/DMA, MME transacional, banco de registradores/shadow RAM, motores puros Maxwell 3D / Fermi 2D e ponte `PassTracker` — 16 crates no workspace, `cargo xtask check` 6/6 GREEN com 931 testes em 34 suítes no Windows MSVC).
+Próximo marco: **Rodada 2 — Degrau 1A (primeiro homebrew `nxdiag.nro`)** após parecer externo da Wave 4.
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Fase 1 — Andaime Switch 1 (64-bit)** | **Em andamento (Waves 1–3 integradas na `dev`; aguardando parecer externo da Wave 3)** | Wave 4 em paralelo: A (`1.1.1d` FP/SIMD), B (`1.2.1d` cobertura diferencial completa Load/Store/Atomics/FP), C (`1.3.1d` integração Fastmem/tradutor/coerência), D (`1.4.1c` scheduler/threads/SVCs/IPC), E (`1.5.1d` Maxwell 3D/Compute + estado gráfico) |
+| **1** | **Fase 1 — Andaime Switch 1 (64-bit)** | **Rodada 1 concluída (Waves 1–4 integradas na `dev`; aguardando parecer externo da Wave 4)** | Rodada 2 (Degrau 1A `nxdiag.nro`): `1.4.1d` CMIF/TIPC + `sm:` + serviços mínimos (`fsp-srv` SD virtual, `set:sys`, `hid`/`vi`) + wiring executável em `viberden-session`/`viberden-cli run <file.nro>` |
 | **2** | **Validação física AMD (Windows)** | **Aberto (paralelo, não bloqueia Fase 1 em `exact`)** | Rodar `tools/windows/viberden.ps1 gate -Gpu amd` quando houver GPU AMD disponível; obrigatório pela porta de dois fabricantes antes de qualquer padrão relaxado |
 | **3** | **Fase 2 — Switch 2 (NX2)** | **Após critério de saída da Fase 1** | Famílias não-gráficas de `amberlith-ounce` (NPDM `0x300`, 12 GB, serviços NX2) → Pokopia → Ocarina → FE → Bananza; re-medição de otimizações adiadas (P1–P3, consolidação de pousos, residência/caches) apenas sobre traces representativos (§13.1) |
 

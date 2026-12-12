@@ -190,46 +190,30 @@ struct ActiveUploadProof {
 }
 
 impl ActiveUploadProof {
-    fn matches_metadata(
+    fn uploaded_bytes<'a>(
         &self,
         buffer: BufferHandle,
         offset_bytes: u64,
         segments: &[(GuestPAddr, ByteLen)],
-        frame_packets: &[P],
+        frame_packets: &'a [P],
         byte_len: u64,
-    ) -> bool {
+    ) -> Option<&'a [u8]> {
         if self.segments.as_slice() != segments {
-            return false;
+            return None;
         }
-        matches!(
-            frame_packets.get(self.packet_index),
+        match frame_packets.get(self.packet_index) {
             Some(P::UploadBuffer {
                 buffer: pkt_buf,
                 offset_bytes: pkt_off,
                 data,
-            }) if *pkt_buf == buffer && *pkt_off == offset_bytes && to_u64(data.len()) == byte_len
-        )
-    }
-
-    fn matches(
-        &self,
-        buffer: BufferHandle,
-        offset_bytes: u64,
-        segments: &[(GuestPAddr, ByteLen)],
-        frame_packets: &[P],
-        vb_data: &[u8],
-    ) -> bool {
-        if self.segments.as_slice() != segments {
-            return false;
+            }) if *pkt_buf == buffer
+                && *pkt_off == offset_bytes
+                && to_u64(data.len()) == byte_len =>
+            {
+                Some(data.as_ref())
+            }
+            _ => None,
         }
-        matches!(
-            frame_packets.get(self.packet_index),
-            Some(P::UploadBuffer {
-                buffer: pkt_buf,
-                offset_bytes: pkt_off,
-                data,
-            }) if *pkt_buf == buffer && *pkt_off == offset_bytes && data.as_ref() == vb_data
-        )
     }
 }
 
@@ -895,23 +879,24 @@ impl TraceReplaySession {
         cap: u64,
         vb_segments: &[(GuestPAddr, ByteLen)],
         vb_len: ByteLen,
-    ) -> Result<Vec<u8>, E> {
-        let can_reuse_meta = self
-            .buffers
-            .by_key
-            .get(&(sp, vb_va, cap))
-            .is_some_and(|&b| {
-                self.st.active_upload.as_ref().is_some_and(|proof| {
-                    proof.matches_metadata(b, 0, vb_segments, &self.st.frame_packets, vb_len.get())
-                })
-            });
-        if !can_reuse_meta {
-            let need = to_u64(size_of::<P>()).saturating_add(vb_len.get());
-            let _ = self
-                .budget
-                .check_additional_bytes(need, self.current_frame_ordinal())?;
+    ) -> Result<Option<Vec<u8>>, E> {
+        let prev_bytes = self.buffers.by_key.get(&(sp, vb_va, cap)).and_then(|&b| {
+            self.st.active_upload.as_ref().and_then(|proof| {
+                proof.uploaded_bytes(b, 0, vb_segments, &self.st.frame_packets, vb_len.get())
+            })
+        });
+        if let Some(expected) = prev_bytes
+            && self.ram.backing_segments_equal(vb_segments, expected)?
+        {
+            return Ok(None);
         }
-        self.ram.read_backing_segments(vb_segments, vb_len)
+        let need = to_u64(size_of::<P>()).saturating_add(vb_len.get());
+        let _ = self
+            .budget
+            .check_additional_bytes(need, self.current_frame_ordinal())?;
+        self.ram
+            .read_backing_segments(vb_segments, vb_len)
+            .map(Some)
     }
 
     fn handle_draw(
@@ -958,9 +943,7 @@ impl TraceReplaySession {
         let vb_data = self.read_draw_vb_budgeted(sp, vb_va, cap, &vb_segments, vb_len)?;
         let (buf, buf_new) = self.buffers.get_or_insert((sp, vb_va, cap))?;
         let (pipe, pipe_new) = self.pipelines.get_or_insert(0)?;
-        let reuse_upload = self.st.active_upload.as_ref().is_some_and(|proof| {
-            proof.matches(buf, 0, &vb_segments, &self.st.frame_packets, &vb_data)
-        });
+        let reuse_upload = vb_data.is_none();
         if !reuse_upload
             && self.st.open_pass_target.is_some()
             && self
@@ -980,7 +963,7 @@ impl TraceReplaySession {
             self.flush_pending_clear_packets()?;
             self.close_open_pass_packets()?;
         }
-        if !reuse_upload {
+        if let Some(vb_data) = vb_data {
             self.emit_draw_prep((buf, buf_new, cap), (pipe, pipe_new), vb_segments, vb_data)?;
         }
         if self.st.open_pass_target.is_none() {
@@ -3140,31 +3123,36 @@ mod tests {
             segments: proof_segments.clone(),
             packet_index: 0,
         };
-        assert!(proof.matches(buf_a, 16, &proof_segments, &pkts, &[1, 2, 3, 4]));
-        assert!(!proof.matches(buf_b, 16, &proof_segments, &pkts, &[1, 2, 3, 4]));
-        assert!(!proof.matches(buf_a, 0, &proof_segments, &pkts, &[1, 2, 3, 4]));
-        assert!(!proof.matches(buf_a, 16, &proof_segments, &pkts, &[1, 2, 3]));
-        assert!(!proof.matches(buf_a, 16, &proof_segments, &pkts, &[1, 2, 3, 9]));
-        assert!(!proof.matches(
-            buf_a,
-            16,
-            &[(GuestPAddr::new(0x2000), ByteLen::new(4))],
-            &pkts,
-            &[1, 2, 3, 4]
-        ));
-        assert!(!proof.matches(buf_a, 16, &proof_segments, &[], &[1, 2, 3, 4]));
-        assert!(proof.matches_metadata(buf_a, 16, &proof_segments, &pkts, 4));
-        assert!(!proof.matches_metadata(buf_b, 16, &proof_segments, &pkts, 4));
-        assert!(!proof.matches_metadata(buf_a, 0, &proof_segments, &pkts, 4));
-        assert!(!proof.matches_metadata(buf_a, 16, &proof_segments, &pkts, 3));
-        assert!(!proof.matches_metadata(
-            buf_a,
-            16,
-            &[(GuestPAddr::new(0x2000), ByteLen::new(4))],
-            &pkts,
-            4
-        ));
-        assert!(!proof.matches_metadata(buf_a, 16, &proof_segments, &[], 4));
+        assert_eq!(
+            proof.uploaded_bytes(buf_a, 16, &proof_segments, &pkts, 4),
+            Some(&[1, 2, 3, 4][..])
+        );
+        assert_eq!(
+            proof.uploaded_bytes(buf_b, 16, &proof_segments, &pkts, 4),
+            None
+        );
+        assert_eq!(
+            proof.uploaded_bytes(buf_a, 0, &proof_segments, &pkts, 4),
+            None
+        );
+        assert_eq!(
+            proof.uploaded_bytes(buf_a, 16, &proof_segments, &pkts, 3),
+            None
+        );
+        assert_eq!(
+            proof.uploaded_bytes(
+                buf_a,
+                16,
+                &[(GuestPAddr::new(0x2000), ByteLen::new(4))],
+                &pkts,
+                4,
+            ),
+            None
+        );
+        assert_eq!(
+            proof.uploaded_bytes(buf_a, 16, &proof_segments, &[], 4),
+            None
+        );
     }
 
     #[test]

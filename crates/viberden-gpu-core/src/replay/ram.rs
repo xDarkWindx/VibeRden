@@ -241,6 +241,49 @@ impl GuestSparseRam {
         Ok(())
     }
 
+    /// Compares contiguous bytes across already-translated `(paddr, len)` backing segments against
+    /// `expected` without allocating (missing physical pages compare as zero).
+    pub(super) fn backing_segments_equal(
+        &self,
+        segments: &[(GuestPAddr, ByteLen)],
+        expected: &[u8],
+    ) -> Result<bool, E> {
+        use E::ResourceError as Res;
+        let mut exp_off = 0_usize;
+        for &(paddr, slen) in segments {
+            let seg_len = usize::try_from(slen.get()).map_err(|_| Res("seg size"))?;
+            let Some(exp_end) = exp_off.checked_add(seg_len) else {
+                return Ok(false);
+            };
+            let Some(mut exp_rem) = expected.get(exp_off..exp_end) else {
+                return Ok(false);
+            };
+            let mut cur = paddr;
+            while !exp_rem.is_empty() {
+                let (base, off) = page_parts(cur);
+                let step = PAGE_USIZE.saturating_sub(off).min(exp_rem.len());
+                let Some((exp_chunk, tail)) = exp_rem.split_at_checked(step) else {
+                    break;
+                };
+                let matches = match self
+                    .pages
+                    .get(&base)
+                    .and_then(|p| p.get(off..off.saturating_add(step)))
+                {
+                    Some(src) => src == exp_chunk,
+                    None => exp_chunk.iter().all(|&b| b == 0),
+                };
+                if !matches {
+                    return Ok(false);
+                }
+                cur = GuestPAddr::new(cur.get().saturating_add(to_u64(step)));
+                exp_rem = tail;
+            }
+            exp_off = exp_end;
+        }
+        Ok(exp_off == expected.len())
+    }
+
     /// Reads contiguous bytes from already-translated `(paddr, len)` backing segments (missing
     /// physical pages read as zero).
     pub(super) fn read_backing_segments(
@@ -966,5 +1009,51 @@ mod tests {
             seg(0x1000, 0x100),
             seg(u64::MAX, 1),
         ]));
+    }
+
+    #[test]
+    fn backing_segments_equal_compares_mapped_and_unmapped_zero_pages_without_allocation() {
+        let mut ram = GuestSparseRam::new(16 * 4096);
+        ram.write(GuestPAddr::new(0x1000 + 4094), &[0xAA, 0xBB, 0xCC, 0xDD])
+            .unwrap();
+        let segs = [
+            (GuestPAddr::new(0x1000 + 4094), ByteLen::new(4)),
+            // Unmapped physical page reads/compares as zeros.
+            (GuestPAddr::new(0x9000), ByteLen::new(3)),
+        ];
+        assert!(
+            ram.backing_segments_equal(&segs, &[0xAA, 0xBB, 0xCC, 0xDD, 0, 0, 0])
+                .unwrap()
+        );
+        // Mismatch in mapped bytes.
+        assert!(
+            !ram.backing_segments_equal(&segs, &[0xAA, 0xBB, 0xCC, 0xEE, 0, 0, 0])
+                .unwrap()
+        );
+        // Mismatch in unmapped (zero) bytes.
+        assert!(
+            !ram.backing_segments_equal(&segs, &[0xAA, 0xBB, 0xCC, 0xDD, 0, 1, 0])
+                .unwrap()
+        );
+        // Expected slice shorter or longer than segment total fails cleanly as false.
+        assert!(
+            !ram.backing_segments_equal(&segs, &[0xAA, 0xBB, 0xCC, 0xDD, 0, 0])
+                .unwrap()
+        );
+        assert!(
+            !ram.backing_segments_equal(&segs, &[0xAA, 0xBB, 0xCC, 0xDD, 0, 0, 0, 0])
+                .unwrap()
+        );
+        // Overflowing accumulated segment length fails cleanly as false.
+        assert!(
+            !ram.backing_segments_equal(
+                &[
+                    (GuestPAddr::new(0x1000), ByteLen::new(u64::MAX)),
+                    (GuestPAddr::new(0x2000), ByteLen::new(1)),
+                ],
+                &[0]
+            )
+            .unwrap()
+        );
     }
 }

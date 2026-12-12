@@ -32,16 +32,18 @@ const CONST_BUFFER_DATA_LAST: u16 = 0x08F3;
 const SHADOW_SCRATCH_BASE: u16 = 0x0D00;
 
 /// Maxwell shadow RAM operating mode (`SET_SHADOW_RAM_CONTROL`, `0x0049`).
+///
+/// Discriminants match hardware `ShadowRamControl` (`Vibeden/src/video_core/engines/maxwell_3d.h`).
 #[repr(u32)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShadowRamControl {
-    /// Writes bypass shadow RAM and update only the active register bank (`0`).
+    /// Writes update both shadow RAM and the active register bank (`0`).
     #[default]
-    Disable = 0,
-    /// Writes update both shadow RAM and the active register bank (`1`).
-    Track = 1,
-    /// Writes update both shadow RAM and the active register bank with filtering (`2`).
-    TrackWithFilter = 2,
+    Track = 0,
+    /// Writes update both shadow RAM and the active register bank with filtering (`1`).
+    TrackWithFilter = 1,
+    /// Writes bypass shadow RAM and update only the active register bank (`2`).
+    Passthrough = 2,
     /// Writes ignore the incoming argument and replay the stored shadow RAM value (`3`).
     Replay = 3,
 }
@@ -50,9 +52,9 @@ impl ShadowRamControl {
     /// Decodes a raw `SET_SHADOW_RAM_CONTROL` value, failing closed on values outside `0..=3`.
     pub const fn decode(raw: u32) -> Result<Self, MaxwellFrontError> {
         match raw {
-            0 => Ok(Self::Disable),
-            1 => Ok(Self::Track),
-            2 => Ok(Self::TrackWithFilter),
+            0 => Ok(Self::Track),
+            1 => Ok(Self::TrackWithFilter),
+            2 => Ok(Self::Passthrough),
             3 => Ok(Self::Replay),
             _ => Err(MaxwellFrontError::Spec(
                 MaxwellSpecError::InvalidEnumField {
@@ -155,7 +157,7 @@ impl<const N: usize, const DIRTY_WORDS: usize> Default for RegisterBank<N, DIRTY
 }
 
 impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
-    /// Creates a zero-initialized register bank with [`ShadowRamControl::Disable`].
+    /// Creates a zero-initialized register bank with [`ShadowRamControl::Track`].
     #[must_use]
     pub const fn new() -> Self {
         const {
@@ -164,7 +166,7 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         Self {
             regs: [0; N],
             shadow: [0; N],
-            shadow_control: ShadowRamControl::Disable,
+            shadow_control: ShadowRamControl::Track,
             generation: 0,
             dirty: DirtyMask::new(),
         }
@@ -222,11 +224,11 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
             ));
         };
         let resolved = match self.shadow_control {
-            ShadowRamControl::Disable => arg,
             ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
                 *shadow_slot = arg;
                 arg
             }
+            ShadowRamControl::Passthrough => arg,
             ShadowRamControl::Replay => *shadow_slot,
         };
         if let Some(reg_slot) = self.regs.get_mut(idx)
@@ -256,10 +258,151 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         Ok(())
     }
 
-    fn write_shadow_direct(&mut self, method: u16, value: u32) {
+    pub(crate) fn write_shadow_direct(&mut self, method: u16, value: u32) {
         if let Some(slot) = self.shadow.get_mut(usize::from(method)) {
             *slot = value;
         }
+    }
+}
+
+#[derive(Debug)]
+struct ProvisionalRegisterDelta {
+    pending_regs: BTreeMap<u16, u32>,
+    pending_shadow: BTreeMap<u16, u32>,
+    pending_shadow_control: ShadowRamControl,
+    shadow_control_changed: bool,
+}
+
+impl ProvisionalRegisterDelta {
+    fn new(initial_control: ShadowRamControl) -> Self {
+        Self {
+            pending_regs: BTreeMap::new(),
+            pending_shadow: BTreeMap::new(),
+            pending_shadow_control: initial_control,
+            shadow_control_changed: false,
+        }
+    }
+
+    fn read_reg(
+        &self,
+        bank: &RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
+        method: u16,
+    ) -> u32 {
+        self.pending_regs
+            .get(&method)
+            .copied()
+            .unwrap_or_else(|| bank.read(method))
+    }
+
+    fn read_shadow(
+        &self,
+        bank: &RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
+        method: u16,
+    ) -> u32 {
+        self.pending_shadow
+            .get(&method)
+            .copied()
+            .unwrap_or_else(|| bank.read_shadow(method))
+    }
+
+    fn write_provisional(
+        &mut self,
+        bank: &RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
+        method: u16,
+        arg: u32,
+    ) {
+        if usize::from(method) >= MAXWELL_3D_REG_COUNT {
+            return;
+        }
+        let resolved = match self.pending_shadow_control {
+            ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
+                self.pending_shadow.insert(method, arg);
+                arg
+            }
+            ShadowRamControl::Passthrough => arg,
+            ShadowRamControl::Replay => self.read_shadow(bank, method),
+        };
+        self.pending_regs.insert(method, resolved);
+
+        if method == MAXWELL_3D_SHADOW_RAM_CONTROL
+            && let Ok(next_ctrl) = ShadowRamControl::decode(arg)
+        {
+            self.pending_shadow_control = next_ctrl;
+            self.pending_shadow.insert(method, arg);
+            self.shadow_control_changed = true;
+        }
+
+        match method {
+            FALCON_FIRMWARE_CALL4 => {
+                self.pending_regs.insert(SHADOW_SCRATCH_BASE, 1);
+            }
+            CONST_BUFFER_DATA_FIRST..=CONST_BUFFER_DATA_LAST => {
+                let next = self.read_reg(bank, CONST_BUFFER_OFFSET).wrapping_add(4);
+                self.pending_regs.insert(CONST_BUFFER_OFFSET, next);
+            }
+            LOAD_MME_INSTRUCTION_RAM => {
+                let next = self
+                    .read_reg(bank, LOAD_MME_INSTRUCTION_RAM_POINTER)
+                    .wrapping_add(1);
+                self.pending_regs
+                    .insert(LOAD_MME_INSTRUCTION_RAM_POINTER, next);
+            }
+            LOAD_MME_START_ADDRESS_RAM => {
+                let next = self
+                    .read_reg(bank, LOAD_MME_START_ADDRESS_RAM_POINTER)
+                    .wrapping_add(1);
+                self.pending_regs
+                    .insert(LOAD_MME_START_ADDRESS_RAM_POINTER, next);
+            }
+            _ => {}
+        }
+    }
+
+    fn clear(&mut self, base_control: ShadowRamControl) {
+        self.pending_regs.clear();
+        self.pending_shadow.clear();
+        self.pending_shadow_control = base_control;
+        self.shadow_control_changed = false;
+    }
+}
+
+/// Non-committing provisional [`MmeRegisterFile`] view over a shared Maxwell 3D [`RegisterBank`].
+///
+/// Allows MME `READ` instructions to observe provisional in-macro writes, mirrored side effects,
+/// and provisional `ShadowRamControl` transitions without mutating the underlying register bank.
+#[derive(Debug)]
+pub(crate) struct Maxwell3dProvisionalView<'a> {
+    bank: &'a RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
+    delta: ProvisionalRegisterDelta,
+}
+
+impl<'a> Maxwell3dProvisionalView<'a> {
+    #[must_use]
+    pub(crate) fn new(
+        bank: &'a RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
+    ) -> Self {
+        Self {
+            delta: ProvisionalRegisterDelta::new(bank.shadow_control()),
+            bank,
+        }
+    }
+}
+
+impl MmeRegisterFile for Maxwell3dProvisionalView<'_> {
+    fn read_reg(&mut self, method: u16) -> u32 {
+        self.delta.read_reg(self.bank, method)
+    }
+
+    fn write_provisional(&mut self, method: u16, arg: u32) {
+        self.delta.write_provisional(self.bank, method, arg);
+    }
+
+    fn commit(&mut self) {
+        self.delta.clear(self.bank.shadow_control());
+    }
+
+    fn rollback(&mut self) {
+        self.delta.clear(self.bank.shadow_control());
     }
 }
 
@@ -273,113 +416,52 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
 #[derive(Debug)]
 pub struct Maxwell3dRegisterTransaction<'a> {
     bank: &'a mut RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
-    pending_regs: BTreeMap<u16, u32>,
-    pending_shadow: BTreeMap<u16, u32>,
-    pending_shadow_control: ShadowRamControl,
-    shadow_control_changed: bool,
+    delta: ProvisionalRegisterDelta,
 }
 
 impl<'a> Maxwell3dRegisterTransaction<'a> {
     /// Begins a new MME register transaction over `bank`.
     #[must_use]
     pub fn new(bank: &'a mut RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>) -> Self {
-        let pending_shadow_control = bank.shadow_control();
+        let initial_control = bank.shadow_control();
         Self {
             bank,
-            pending_regs: BTreeMap::new(),
-            pending_shadow: BTreeMap::new(),
-            pending_shadow_control,
-            shadow_control_changed: false,
+            delta: ProvisionalRegisterDelta::new(initial_control),
         }
     }
 
     /// Returns the provisional [`ShadowRamControl`] active inside this transaction.
     #[must_use]
     pub const fn pending_shadow_control(&self) -> ShadowRamControl {
-        self.pending_shadow_control
-    }
-
-    fn read_shadow_provisional(&self, method: u16) -> u32 {
-        self.pending_shadow
-            .get(&method)
-            .copied()
-            .unwrap_or_else(|| self.bank.read_shadow(method))
+        self.delta.pending_shadow_control
     }
 }
 
 impl MmeRegisterFile for Maxwell3dRegisterTransaction<'_> {
     fn read_reg(&mut self, method: u16) -> u32 {
-        self.pending_regs
-            .get(&method)
-            .copied()
-            .unwrap_or_else(|| self.bank.read(method))
+        self.delta.read_reg(self.bank, method)
     }
 
     fn write_provisional(&mut self, method: u16, arg: u32) {
-        if usize::from(method) >= MAXWELL_3D_REG_COUNT {
-            return;
-        }
-        let resolved = match self.pending_shadow_control {
-            ShadowRamControl::Disable => arg,
-            ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
-                self.pending_shadow.insert(method, arg);
-                arg
-            }
-            ShadowRamControl::Replay => self.read_shadow_provisional(method),
-        };
-        self.pending_regs.insert(method, resolved);
-
-        if method == MAXWELL_3D_SHADOW_RAM_CONTROL
-            && let Ok(next_ctrl) = ShadowRamControl::decode(arg)
-        {
-            self.pending_shadow_control = next_ctrl;
-            self.shadow_control_changed = true;
-        }
-
-        match method {
-            FALCON_FIRMWARE_CALL4 => {
-                self.pending_regs.insert(SHADOW_SCRATCH_BASE, 1);
-            }
-            CONST_BUFFER_DATA_FIRST..=CONST_BUFFER_DATA_LAST => {
-                let next = self.read_reg(CONST_BUFFER_OFFSET).wrapping_add(4);
-                self.pending_regs.insert(CONST_BUFFER_OFFSET, next);
-            }
-            LOAD_MME_INSTRUCTION_RAM => {
-                let next = self
-                    .read_reg(LOAD_MME_INSTRUCTION_RAM_POINTER)
-                    .wrapping_add(1);
-                self.pending_regs
-                    .insert(LOAD_MME_INSTRUCTION_RAM_POINTER, next);
-            }
-            LOAD_MME_START_ADDRESS_RAM => {
-                let next = self
-                    .read_reg(LOAD_MME_START_ADDRESS_RAM_POINTER)
-                    .wrapping_add(1);
-                self.pending_regs
-                    .insert(LOAD_MME_START_ADDRESS_RAM_POINTER, next);
-            }
-            _ => {}
-        }
+        self.delta.write_provisional(self.bank, method, arg);
     }
 
     fn commit(&mut self) {
-        for (method, value) in std::mem::take(&mut self.pending_shadow) {
+        for (method, value) in std::mem::take(&mut self.delta.pending_shadow) {
             self.bank.write_shadow_direct(method, value);
         }
-        for (method, value) in std::mem::take(&mut self.pending_regs) {
+        for (method, value) in std::mem::take(&mut self.delta.pending_regs) {
             let _ = self.bank.write_direct(method, value);
         }
-        if self.shadow_control_changed {
-            self.bank.set_shadow_control(self.pending_shadow_control);
-            self.shadow_control_changed = false;
+        if self.delta.shadow_control_changed {
+            self.bank
+                .set_shadow_control(self.delta.pending_shadow_control);
+            self.delta.shadow_control_changed = false;
         }
     }
 
     fn rollback(&mut self) {
-        self.pending_regs.clear();
-        self.pending_shadow.clear();
-        self.pending_shadow_control = self.bank.shadow_control();
-        self.shadow_control_changed = false;
+        self.delta.clear(self.bank.shadow_control());
     }
 }
 
@@ -390,8 +472,8 @@ mod tests {
     use super::{
         CONST_BUFFER_DATA_FIRST, CONST_BUFFER_DATA_LAST, CONST_BUFFER_OFFSET, DirtyMask,
         FALCON_FIRMWARE_CALL4, MAXWELL_3D_DIRTY_WORDS, MAXWELL_3D_REG_COUNT,
-        MAXWELL_3D_SHADOW_RAM_CONTROL, Maxwell3dRegisterTransaction, RegisterBank,
-        SHADOW_SCRATCH_BASE, ShadowRamControl,
+        MAXWELL_3D_SHADOW_RAM_CONTROL, Maxwell3dProvisionalView, Maxwell3dRegisterTransaction,
+        RegisterBank, SHADOW_SCRATCH_BASE, ShadowRamControl,
     };
     use crate::maxwell::{
         LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
@@ -400,11 +482,15 @@ mod tests {
 
     #[test]
     fn shadow_ram_control_decode_valid_and_invalid() {
-        assert_eq!(ShadowRamControl::decode(0), Ok(ShadowRamControl::Disable));
-        assert_eq!(ShadowRamControl::decode(1), Ok(ShadowRamControl::Track));
+        assert_eq!(ShadowRamControl::default(), ShadowRamControl::Track);
+        assert_eq!(ShadowRamControl::decode(0), Ok(ShadowRamControl::Track));
+        assert_eq!(
+            ShadowRamControl::decode(1),
+            Ok(ShadowRamControl::TrackWithFilter)
+        );
         assert_eq!(
             ShadowRamControl::decode(2),
-            Ok(ShadowRamControl::TrackWithFilter)
+            Ok(ShadowRamControl::Passthrough)
         );
         assert_eq!(ShadowRamControl::decode(3), Ok(ShadowRamControl::Replay));
         assert_eq!(
@@ -465,13 +551,14 @@ mod tests {
     #[test]
     fn register_bank_shadow_modes_dirty_and_generation() -> Result<(), MaxwellFrontError> {
         let mut bank = RegisterBank::<16, 1>::default();
-        assert_eq!(bank.shadow_control(), ShadowRamControl::Disable);
+        assert_eq!(bank.shadow_control(), ShadowRamControl::Track);
         assert_eq!(bank.generation(), 0);
         assert_eq!(bank.read(0), 0);
         assert_eq!(bank.read(99), 0);
         assert_eq!(bank.read_shadow(99), 0);
 
-        // Disable: writes active reg only; same value does not mark dirty or bump generation.
+        // Passthrough: writes active reg only; same value does not mark dirty or bump generation.
+        bank.set_shadow_control(ShadowRamControl::Passthrough);
         assert_eq!(bank.write(2, 0)?, 0);
         assert_eq!(bank.generation(), 0);
         assert!(!bank.dirty().any_dirty());
@@ -501,8 +588,8 @@ mod tests {
         assert_eq!(bank.read_shadow(4), 0x2222);
         assert_eq!(bank.generation(), 3);
 
-        // Disable modifies active reg 3 without changing shadow 3.
-        bank.set_shadow_control(ShadowRamControl::Disable);
+        // Passthrough modifies active reg 3 without changing shadow 3.
+        bank.set_shadow_control(ShadowRamControl::Passthrough);
         assert_eq!(bank.write(3, 0x9999)?, 0x9999);
         assert_eq!(bank.read(3), 0x9999);
         assert_eq!(bank.read_shadow(3), 0x1111);
@@ -547,9 +634,9 @@ mod tests {
             let mut tx = Maxwell3dRegisterTransaction::new(&mut bank);
             tx.write_provisional(
                 MAXWELL_3D_SHADOW_RAM_CONTROL,
-                ShadowRamControl::Track as u32,
+                ShadowRamControl::Passthrough as u32,
             );
-            assert_eq!(tx.pending_shadow_control(), ShadowRamControl::Track);
+            assert_eq!(tx.pending_shadow_control(), ShadowRamControl::Passthrough);
             tx.write_provisional(0x0200, 0xBEEF);
             tx.write_provisional(FALCON_FIRMWARE_CALL4, 0);
             tx.write_provisional(CONST_BUFFER_DATA_FIRST, 0xAA);
@@ -563,7 +650,7 @@ mod tests {
             assert_eq!(tx.read_reg(LOAD_MME_INSTRUCTION_RAM_POINTER), 6);
             assert_eq!(tx.read_reg(LOAD_MME_START_ADDRESS_RAM_POINTER), 3);
             tx.rollback();
-            assert_eq!(tx.pending_shadow_control(), ShadowRamControl::Disable);
+            assert_eq!(tx.pending_shadow_control(), ShadowRamControl::Track);
         }
         assert_eq!(bank.generation(), base_gen);
         assert!(!bank.dirty().any_dirty());
@@ -571,7 +658,30 @@ mod tests {
         assert_eq!(bank.read_shadow(0x0200), 0);
         assert_eq!(bank.read(SHADOW_SCRATCH_BASE), 0);
         assert_eq!(bank.read(CONST_BUFFER_OFFSET), 0x10);
-        assert_eq!(bank.shadow_control(), ShadowRamControl::Disable);
+        assert_eq!(bank.shadow_control(), ShadowRamControl::Track);
+
+        // Non-committing provisional view observes provisional writes without mutating bank.
+        {
+            let mut view = Maxwell3dProvisionalView::new(&bank);
+            view.write_provisional(0x0200, 0x1234);
+            view.write_provisional(
+                MAXWELL_3D_SHADOW_RAM_CONTROL,
+                ShadowRamControl::Passthrough as u32,
+            );
+            view.write_provisional(0x0200, 0x5678);
+            assert_eq!(view.read_reg(0x0200), 0x5678);
+            view.write_provisional(
+                MAXWELL_3D_SHADOW_RAM_CONTROL,
+                ShadowRamControl::Replay as u32,
+            );
+            view.write_provisional(0x0200, 0x9999);
+            assert_eq!(view.read_reg(0x0200), 0x1234);
+            view.commit();
+            assert_eq!(view.read_reg(0x0200), 0);
+        }
+        assert_eq!(bank.generation(), base_gen);
+        assert_eq!(bank.read(0x0200), 0);
+        assert_eq!(bank.shadow_control(), ShadowRamControl::Track);
 
         // Commit applies shadow tracking, replay, and all 4 side effects atomically.
         {
@@ -583,7 +693,7 @@ mod tests {
             tx.write_provisional(0x0200, 0xCAFE);
             tx.write_provisional(
                 MAXWELL_3D_SHADOW_RAM_CONTROL,
-                ShadowRamControl::Disable as u32,
+                ShadowRamControl::Passthrough as u32,
             );
             tx.write_provisional(0x0200, 0x0001);
             assert_eq!(tx.read_reg(0x0200), 0x0001);
@@ -603,6 +713,10 @@ mod tests {
         assert_eq!(bank.shadow_control(), ShadowRamControl::Replay);
         assert_eq!(bank.read(0x0200), 0xCAFE);
         assert_eq!(bank.read_shadow(0x0200), 0xCAFE);
+        assert_eq!(
+            bank.read_shadow(MAXWELL_3D_SHADOW_RAM_CONTROL),
+            ShadowRamControl::Replay as u32
+        );
         assert_eq!(bank.read(SHADOW_SCRATCH_BASE), 1);
         assert_eq!(bank.read(CONST_BUFFER_OFFSET), 0x14);
         assert_eq!(bank.read(LOAD_MME_INSTRUCTION_RAM_POINTER), 6);

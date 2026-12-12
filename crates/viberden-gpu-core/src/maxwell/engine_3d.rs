@@ -14,10 +14,10 @@ use crate::pipeline::{
 use super::{
     EngineMethodDispatch, LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER,
     LOAD_MME_START_ADDRESS_RAM, LOAD_MME_START_ADDRESS_RAM_POINTER, MAXWELL_3D_DIRTY_WORDS,
-    MAXWELL_3D_REG_COUNT, MAXWELL_3D_SHADOW_RAM_CONTROL, MME_MACRO_COUNT,
-    Maxwell3dRegisterTransaction, MaxwellFrontError, MaxwellMmeState, MmeEmittedMethod, MmeLimits,
-    RegisterBank, ShadowRamControl, block_linear_footprint_bytes, combine_gpu_va_40,
-    make_gpu_range,
+    MAXWELL_3D_REG_COUNT, MAXWELL_3D_SHADOW_RAM_CONTROL, MME_MACRO_COUNT, MaxwellFrontError,
+    MaxwellMmeState, MmeEmittedMethod, MmeLimits, RegisterBank, ShadowRamControl,
+    block_linear_footprint_bytes, combine_gpu_va_40, make_gpu_range,
+    reg_file::Maxwell3dProvisionalView,
 };
 
 /// Maxwell 3D (`0xB197`) register word offsets (`byte_offset / 4`, verified in `maxwell_3d.h`).
@@ -441,12 +441,29 @@ impl Maxwell3dEngine {
             ));
         }
 
-        let resolved = self.regs.write(dispatch.method, dispatch.argument)?;
-        if dispatch.method == MAXWELL_3D_SHADOW_RAM_CONTROL {
-            let ctrl = ShadowRamControl::decode(dispatch.argument)?;
+        self.apply_non_macro_method(pos, channel, dispatch.method, dispatch.argument, out)
+    }
+
+    fn apply_non_macro_method(
+        &mut self,
+        pos: WritePos,
+        channel: ChannelHandle,
+        method: u16,
+        argument: u32,
+        out: &mut Vec<Maxwell3dOp>,
+    ) -> Result<(), MaxwellFrontError> {
+        let next_shadow_control = if method == MAXWELL_3D_SHADOW_RAM_CONTROL {
+            Some(ShadowRamControl::decode(argument)?)
+        } else {
+            None
+        };
+        let resolved = self.regs.write(method, argument)?;
+        if let Some(ctrl) = next_shadow_control {
             self.regs.set_shadow_control(ctrl);
+            self.regs
+                .write_shadow_direct(MAXWELL_3D_SHADOW_RAM_CONTROL, argument);
         }
-        self.apply_side_effects_and_triggers(pos, channel, dispatch.method, resolved, out)
+        self.apply_side_effects_and_triggers(pos, channel, method, resolved, out)
     }
 
     fn process_macro_dispatch(
@@ -500,20 +517,28 @@ impl Maxwell3dEngine {
 
         let mut emitted: Vec<MmeEmittedMethod> = Vec::new();
         {
-            let mut tx = Maxwell3dRegisterTransaction::new(&mut self.regs);
-            self.mme
-                .execute_macro_with_registers(macro_index, &params, &mut tx, &mut emitted)?;
+            let mut provisional_view = Maxwell3dProvisionalView::new(&self.regs);
+            self.mme.execute_macro_with_registers(
+                macro_index,
+                &params,
+                &mut provisional_view,
+                &mut emitted,
+            )?;
         }
 
+        let regs_snapshot = Box::new(self.regs.clone());
+        let draw_indexed_snapshot = self.draw_indexed;
+        let mme_snapshot = Box::new(self.mme.clone());
         let start_out = out.len();
         for item in emitted {
             if usize::from(item.method) >= MAXWELL_3D_REG_COUNT {
                 continue;
             }
-            let resolved = self.regs.read(item.method);
-            if let Err(err) =
-                self.apply_post_commit_triggers(pos, channel, item.method, resolved, out)
+            if let Err(err) = self.apply_non_macro_method(pos, channel, item.method, item.arg, out)
             {
+                self.regs = *regs_snapshot;
+                self.draw_indexed = draw_indexed_snapshot;
+                self.mme = *mme_snapshot;
                 out.truncate(start_out);
                 return Err(err);
             }
@@ -836,10 +861,10 @@ impl Maxwell3dEngine {
             ByteLen::new(16)
         };
         let range = make_gpu_range("maxwell3d_semaphore", addr, byte_len)?;
-        let (reads, writes) = if operation == 1 {
-            (vec![range], Vec::new())
-        } else {
-            (Vec::new(), vec![range])
+        let (reads, writes) = match operation {
+            1 => (vec![range], Vec::new()),
+            0 | 2 => (Vec::new(), vec![range]),
+            _ => (Vec::new(), Vec::new()),
         };
         Ok(Maxwell3dOp {
             pos,
@@ -1142,7 +1167,7 @@ const fn high_u16(word: u32) -> u16 {
 mod tests {
     use std::collections::BTreeMap;
 
-    use viberden_hw_spec::maxwell::MaxwellEngineClass;
+    use viberden_hw_spec::maxwell::{MaxwellEngineClass, MaxwellSpecError};
     use viberden_memory_model::WritePos;
     use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, ImageHandle, WorkSeq};
 
@@ -1153,8 +1178,8 @@ mod tests {
     use crate::{
         maxwell::{
             EngineMethodDispatch, LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER,
-            LOAD_MME_START_ADDRESS_RAM, LOAD_MME_START_ADDRESS_RAM_POINTER, MaxwellFrontError,
-            MmeLimits,
+            LOAD_MME_START_ADDRESS_RAM, LOAD_MME_START_ADDRESS_RAM_POINTER,
+            MAXWELL_3D_SHADOW_RAM_CONTROL, MaxwellFrontError, MmeLimits, ShadowRamControl,
         },
         pipeline::{AttachmentUse, GpuVAddrRange, PassEndReason, PassTracker},
     };
@@ -1744,6 +1769,45 @@ mod tests {
     }
 
     #[test]
+    fn semaphore_report_only_and_trap_memory_effects() -> Result<(), Box<dyn std::error::Error>> {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::REPORT_SEMAPHORE_BASE + 1,
+            0x60_0000,
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::REPORT_SEMAPHORE_QUERY,
+            (1 << 28) | 2,
+            &mut ops,
+        )?;
+        let report_only = ops.last().ok_or("missing report_only")?;
+        assert_eq!(report_only.reads, Vec::new());
+        assert_eq!(report_only.guest_memory_writes.len(), 1);
+        assert!(matches!(
+            report_only.kind,
+            Maxwell3dOpKind::SemaphoreReport { operation: 2, .. }
+        ));
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::REPORT_SEMAPHORE_QUERY,
+            (1 << 28) | 3,
+            &mut ops,
+        )?;
+        let trap = ops.last().ok_or("missing trap")?;
+        assert_eq!(trap.reads, Vec::new());
+        assert_eq!(trap.guest_memory_writes, Vec::new());
+        assert!(matches!(
+            trap.kind,
+            Maxwell3dOpKind::SemaphoreReport { operation: 3, .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn rt_control_streams_zeta_zero_fields_and_macro_wrap() -> Result<(), Box<dyn std::error::Error>>
     {
         let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
@@ -1901,6 +1965,278 @@ mod tests {
         assert_eq!(zeta_bpp(0x19), 8);
         assert_eq!(zeta_bpp(0x0A), 4);
         assert_eq!(low_u16(0xABCD_1234), 0x1234);
+        Ok(())
+    }
+
+    fn mme_nop() -> u32 {
+        1_u32 | (1 << 4)
+    }
+
+    fn mme_set_addr_and_send_param(method: u16, exit: bool) -> u32 {
+        1_u32 | (6 << 4) | (u32::from(exit) << 7) | (u32::from(method) << 14)
+    }
+
+    fn upload_macro(
+        eng: &mut Maxwell3dEngine,
+        slot: u32,
+        start_word: u32,
+        code: &[u32],
+        ops: &mut Vec<Maxwell3dOp>,
+    ) -> Result<(), MaxwellFrontError> {
+        write_reg(eng, LOAD_MME_INSTRUCTION_RAM_POINTER, start_word, ops)?;
+        for &word in code {
+            write_reg(eng, LOAD_MME_INSTRUCTION_RAM, word, ops)?;
+        }
+        write_reg(eng, LOAD_MME_START_ADDRESS_RAM_POINTER, slot, ops)?;
+        write_reg(eng, LOAD_MME_START_ADDRESS_RAM, start_word, ops)?;
+        Ok(())
+    }
+
+    fn run_macro(
+        eng: &mut Maxwell3dEngine,
+        slot: u16,
+        params: &[u32],
+        ops: &mut Vec<Maxwell3dOp>,
+    ) -> Result<(), MaxwellFrontError> {
+        let base_method = maxwell3d_reg::MACRO_REGISTERS_START.wrapping_add(slot.wrapping_mul(2));
+        for (idx, &param) in params.iter().enumerate() {
+            let method = if idx == 0 {
+                base_method
+            } else {
+                base_method.wrapping_add(1)
+            };
+            let is_last = idx.saturating_add(1) == params.len();
+            eng.call_method(pos(10), ch()?, dispatch(method, param, is_last), ops)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shadow_ram_control_direct_validation_replay_and_slot_update() -> Result<(), MaxwellFrontError>
+    {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        assert_eq!(eng.regs().shadow_control(), ShadowRamControl::Track);
+
+        // Track (0): writes shadow and active.
+        write_reg(&mut eng, 0x0200, 0x1111, &mut ops)?;
+        assert_eq!(eng.regs().read(0x0200), 0x1111);
+        assert_eq!(eng.regs().read_shadow(0x0200), 0x1111);
+
+        // Passthrough (2): updates shadow slot 0x0049 with raw argument, subsequent reg writes bypass shadow.
+        write_reg(
+            &mut eng,
+            MAXWELL_3D_SHADOW_RAM_CONTROL,
+            ShadowRamControl::Passthrough as u32,
+            &mut ops,
+        )?;
+        assert_eq!(eng.regs().shadow_control(), ShadowRamControl::Passthrough);
+        assert_eq!(
+            eng.regs().read_shadow(MAXWELL_3D_SHADOW_RAM_CONTROL),
+            ShadowRamControl::Passthrough as u32
+        );
+        write_reg(&mut eng, 0x0200, 0x2222, &mut ops)?;
+        assert_eq!(eng.regs().read(0x0200), 0x2222);
+        assert_eq!(eng.regs().read_shadow(0x0200), 0x1111);
+
+        // Replay (3): restores shadow for 0x0200, and transitioning out of Replay uses raw argument (not replayed!).
+        write_reg(
+            &mut eng,
+            MAXWELL_3D_SHADOW_RAM_CONTROL,
+            ShadowRamControl::Replay as u32,
+            &mut ops,
+        )?;
+        assert_eq!(eng.regs().shadow_control(), ShadowRamControl::Replay);
+        assert_eq!(
+            eng.regs().read_shadow(MAXWELL_3D_SHADOW_RAM_CONTROL),
+            ShadowRamControl::Replay as u32
+        );
+        write_reg(&mut eng, 0x0200, 0xDEAD, &mut ops)?;
+        assert_eq!(eng.regs().read(0x0200), 0x1111);
+
+        write_reg(
+            &mut eng,
+            MAXWELL_3D_SHADOW_RAM_CONTROL,
+            ShadowRamControl::Track as u32,
+            &mut ops,
+        )?;
+        assert_eq!(eng.regs().shadow_control(), ShadowRamControl::Track);
+        assert_eq!(
+            eng.regs().read_shadow(MAXWELL_3D_SHADOW_RAM_CONTROL),
+            ShadowRamControl::Track as u32
+        );
+
+        // Invalid ShadowRamControl (>= 4) fails closed WITHOUT mutating regs, shadow, dirty, or generation.
+        let _ = eng.regs_mut().take_dirty_indices();
+        let gen_before = eng.regs().generation();
+        let reg_before = eng.regs().read(MAXWELL_3D_SHADOW_RAM_CONTROL);
+        let shadow_before = eng.regs().read_shadow(MAXWELL_3D_SHADOW_RAM_CONTROL);
+        assert_eq!(
+            write_reg(&mut eng, MAXWELL_3D_SHADOW_RAM_CONTROL, 4, &mut ops),
+            Err(MaxwellFrontError::Spec(
+                MaxwellSpecError::InvalidEnumField {
+                    field: "shadow_ram_control",
+                    raw: 4,
+                }
+            ))
+        );
+        assert_eq!(eng.regs().shadow_control(), ShadowRamControl::Track);
+        assert_eq!(eng.regs().read(MAXWELL_3D_SHADOW_RAM_CONTROL), reg_before);
+        assert_eq!(
+            eng.regs().read_shadow(MAXWELL_3D_SHADOW_RAM_CONTROL),
+            shadow_before
+        );
+        assert_eq!(eng.regs().generation(), gen_before);
+        assert!(!eng.regs().dirty().any_dirty());
+        Ok(())
+    }
+
+    #[test]
+    fn macro_sequential_replay_preserves_intermediate_clears_and_draws()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        setup_rt0(&mut eng, 0x0001_0000, 64, 64, &mut ops)?;
+        setup_zeta(&mut eng, 0x0008_0000, 64, 64, &mut ops)?;
+
+        // (a) Single macro emitting two distinct CLEAR_SURFACE ops with distinct intermediate state.
+        let two_clears = [
+            mme_set_addr_and_send_param(maxwell3d_reg::CLEAR_STENCIL, false),
+            mme_set_addr_and_send_param(maxwell3d_reg::CLEAR_SURFACE, false),
+            mme_set_addr_and_send_param(maxwell3d_reg::CLEAR_STENCIL, false),
+            mme_set_addr_and_send_param(maxwell3d_reg::CLEAR_SURFACE, true),
+            mme_nop(),
+        ];
+        upload_macro(&mut eng, 0, 0, &two_clears, &mut ops)?;
+        run_macro(&mut eng, 0, &[0, 0x11, 0x3C, 0x22, 0x03], &mut ops)?;
+        assert_eq!(ops.len(), 2);
+        assert!(matches!(
+            ops[0].kind,
+            Maxwell3dOpKind::ClearSurface {
+                color_mask: 0xF,
+                clear_depth: false,
+                clear_stencil: false,
+                stencil: 0x11,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ops[1].kind,
+            Maxwell3dOpKind::ClearSurface {
+                color_mask: 0,
+                clear_depth: true,
+                clear_stencil: true,
+                stencil: 0x22,
+                ..
+            }
+        ));
+
+        // (b) Single macro emitting VERTEX_BUFFER_COUNT=6 -> DRAW_END -> VERTEX_BUFFER_COUNT=3 -> DRAW_END.
+        let two_draws = [
+            mme_set_addr_and_send_param(maxwell3d_reg::VERTEX_BUFFER_COUNT, false),
+            mme_set_addr_and_send_param(maxwell3d_reg::DRAW_END, false),
+            mme_set_addr_and_send_param(maxwell3d_reg::VERTEX_BUFFER_COUNT, false),
+            mme_set_addr_and_send_param(maxwell3d_reg::DRAW_END, true),
+            mme_nop(),
+        ];
+        upload_macro(&mut eng, 1, 16, &two_draws, &mut ops)?;
+        ops.clear();
+        run_macro(&mut eng, 1, &[0, 6, 0, 3, 0], &mut ops)?;
+        assert_eq!(ops.len(), 2);
+        assert!(matches!(
+            ops[0].kind,
+            Maxwell3dOpKind::DrawArrays {
+                vertex_count: 6,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ops[1].kind,
+            Maxwell3dOpKind::DrawArrays {
+                vertex_count: 3,
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn macro_replay_rolls_back_atomically_and_supports_load_mme()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        setup_rt0(&mut eng, 0x0001_0000, 64, 64, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3, &mut ops)?;
+
+        // (c) Single macro emitting valid ops + state mutations followed by invalid ShadowRamControl
+        // must atomically roll back regs, draw_indexed, mme, and out.
+        let failing_macro = [
+            mme_set_addr_and_send_param(maxwell3d_reg::CLEAR_STENCIL, false),
+            mme_set_addr_and_send_param(maxwell3d_reg::CLEAR_SURFACE, false),
+            mme_set_addr_and_send_param(maxwell3d_reg::INDEX_BUFFER_COUNT, false),
+            mme_set_addr_and_send_param(LOAD_MME_START_ADDRESS_RAM_POINTER, false),
+            mme_set_addr_and_send_param(LOAD_MME_START_ADDRESS_RAM, false),
+            mme_set_addr_and_send_param(MAXWELL_3D_SHADOW_RAM_CONTROL, true),
+            mme_nop(),
+        ];
+        upload_macro(&mut eng, 2, 32, &failing_macro, &mut ops)?;
+        ops.clear();
+        let stencil_before = eng.regs().read(maxwell3d_reg::CLEAR_STENCIL);
+        let gen_before = eng.regs().generation();
+        assert_eq!(eng.mme().macro_start_word(9), None);
+        assert_eq!(
+            run_macro(&mut eng, 2, &[0, 0x99, 0x3C, 12, 9, 0, 5], &mut ops),
+            Err(MaxwellFrontError::Spec(
+                MaxwellSpecError::InvalidEnumField {
+                    field: "shadow_ram_control",
+                    raw: 5,
+                }
+            ))
+        );
+        assert_eq!(ops.len(), 0);
+        assert_eq!(
+            eng.regs().read(maxwell3d_reg::CLEAR_STENCIL),
+            stencil_before
+        );
+        assert_eq!(eng.regs().generation(), gen_before);
+        assert_eq!(eng.mme().macro_start_word(9), None);
+        // Verify draw_indexed was rolled back: subsequent DRAW_END emits DrawArrays, not DrawIndexed.
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        assert!(matches!(
+            ops.last().map(|o| &o.kind),
+            Some(Maxwell3dOpKind::DrawArrays {
+                vertex_count: 3,
+                ..
+            })
+        ));
+
+        // (d) Single macro emitting LOAD_MME_* updates self.mme and binds a runnable macro.
+        let load_mme_macro = [
+            mme_set_addr_and_send_param(LOAD_MME_INSTRUCTION_RAM_POINTER, false),
+            mme_set_addr_and_send_param(LOAD_MME_INSTRUCTION_RAM, false),
+            mme_set_addr_and_send_param(LOAD_MME_INSTRUCTION_RAM, false),
+            mme_set_addr_and_send_param(LOAD_MME_START_ADDRESS_RAM_POINTER, false),
+            mme_set_addr_and_send_param(LOAD_MME_START_ADDRESS_RAM, true),
+            mme_nop(),
+        ];
+        upload_macro(&mut eng, 3, 48, &load_mme_macro, &mut ops)?;
+        let dynamic_wfi = mme_set_addr_and_send_param(maxwell3d_reg::WAIT_FOR_IDLE, true);
+        run_macro(
+            &mut eng,
+            3,
+            &[0, 64, dynamic_wfi, mme_nop(), 7, 64],
+            &mut ops,
+        )?;
+        assert_eq!(eng.mme().macro_start_word(7), Some(64));
+        ops.clear();
+        run_macro(&mut eng, 7, &[0, 0], &mut ops)?;
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(
+            ops[0].kind,
+            Maxwell3dOpKind::Barrier {
+                method: maxwell3d_reg::WAIT_FOR_IDLE,
+            }
+        ));
         Ok(())
     }
 

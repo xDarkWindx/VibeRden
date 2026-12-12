@@ -97,8 +97,13 @@ impl KernelScheduler {
         } else {
             params.affinity_mask
         };
+        let resolved_ideal = if params.ideal_core == IDEAL_CORE_USE_PROCESS_VALUE {
+            0
+        } else {
+            params.ideal_core
+        };
         let (ideal_core, affinity_mask) =
-            validate_core_affinity(params.ideal_core, mask, self.core_count)?;
+            validate_core_affinity(resolved_ideal, mask, self.core_count)?;
 
         let thread_id = self.next_thread_id;
         self.next_thread_id = self
@@ -510,71 +515,77 @@ impl KernelScheduler {
         Ok(())
     }
 
-    /// Pops the highest-priority waiter (FIFO tie-break) on `mutex_addr`, returning
-    /// `(winner, has_more_waiters)`.
-    pub(crate) fn pop_mutex_waiter(
-        &mut self,
+    /// Peeks the highest-priority waiter (FIFO tie-break) on `mutex_addr` without removing it,
+    /// returning `(winner, has_more_waiters)`.
+    pub(crate) fn peek_mutex_waiter(
+        &self,
         objects: &KernelObjectStore,
         mutex_addr: GuestVAddr,
     ) -> Option<(KernelObjectHandle, bool)> {
-        let mut best_pos: Option<usize> = None;
+        let mut best: Option<KernelObjectHandle> = None;
         let mut best_prio: u8 = u8::MAX;
         let mut match_count: usize = 0;
 
-        for (pos, &h) in self.mutex_waiters.iter().enumerate() {
+        for &h in &self.mutex_waiters {
             if let Ok(t) = get_thread(objects, h)
                 && t.waiting_mutex_addr == Some(mutex_addr)
             {
                 match_count = match_count.saturating_add(1);
                 if t.priority < best_prio {
                     best_prio = t.priority;
-                    best_pos = Some(pos);
+                    best = Some(h);
                 }
             }
         }
 
-        let pos = best_pos?;
-        let winner = self.mutex_waiters.remove(pos);
+        let winner = best?;
         Some((winner, match_count > 1))
     }
 
-    /// Takes up to `count` highest-priority waiters on `condvar_addr` (`count <= 0` takes all).
-    pub(crate) fn take_condvar_waiters(
-        &mut self,
+    /// Removes `thread` from the mutex waiter queue after its CAS handover succeeds.
+    pub(crate) fn remove_mutex_waiter(&mut self, thread: KernelObjectHandle) {
+        if let Some(pos) = self.mutex_waiters.iter().position(|&h| h == thread) {
+            let _ = self.mutex_waiters.remove(pos);
+        }
+    }
+
+    /// Peeks the highest-priority waiter (FIFO tie-break) on `condvar_addr` without removing it.
+    pub(crate) fn peek_condvar_waiter(
+        &self,
         objects: &KernelObjectStore,
         condvar_addr: GuestVAddr,
-        count: i32,
-    ) -> Vec<KernelObjectHandle> {
-        let mut matching = Vec::new();
-        let mut remaining = Vec::with_capacity(self.condvar_waiters.len());
-        for handle in self.condvar_waiters.drain(..) {
-            let is_match = get_thread(objects, handle)
-                .is_ok_and(|t| t.waiting_condvar_addr == Some(condvar_addr));
-            if is_match {
-                matching.push(handle);
-            } else {
-                remaining.push(handle);
+    ) -> Option<KernelObjectHandle> {
+        let mut best: Option<KernelObjectHandle> = None;
+        let mut best_prio: u8 = u8::MAX;
+
+        for &h in &self.condvar_waiters {
+            if let Ok(t) = get_thread(objects, h)
+                && t.waiting_condvar_addr == Some(condvar_addr)
+                && t.priority < best_prio
+            {
+                best_prio = t.priority;
+                best = Some(h);
             }
         }
 
-        // Stable sort by priority (lowest number = highest priority), preserving FIFO order.
-        matching.sort_by_key(|&h| get_thread(objects, h).map_or(u8::MAX, |t| t.priority));
+        best
+    }
 
-        let take_n = if count <= 0 {
-            matching.len()
-        } else {
-            usize::try_from(count)
-                .unwrap_or(matching.len())
-                .min(matching.len())
-        };
-        let rest = matching.split_off(take_n);
-        remaining.extend(rest);
-        self.condvar_waiters = remaining;
-
-        for &h in &matching {
-            self.timed_waiters.retain(|&w| w != h);
+    /// Removes `thread` from both `condvar_waiters` and `timed_waiters` after its CAS succeeds.
+    pub(crate) fn remove_condvar_waiter(&mut self, thread: KernelObjectHandle) {
+        if let Some(pos) = self.condvar_waiters.iter().position(|&h| h == thread) {
+            let _ = self.condvar_waiters.remove(pos);
         }
-        matching
+        self.timed_waiters.retain(|&w| w != thread);
+    }
+
+    /// Returns `true` if at least one thread is currently blocked on `condvar_addr`.
+    pub(crate) fn has_condvar_waiters(
+        &self,
+        objects: &KernelObjectStore,
+        condvar_addr: GuestVAddr,
+    ) -> bool {
+        self.peek_condvar_waiter(objects, condvar_addr).is_some()
     }
 
     /// Wakes `thread` to `Runnable` with `result` and reschedules.
@@ -617,35 +628,44 @@ impl KernelScheduler {
         }
 
         // Preempt running threads when a strictly higher-priority eligible thread is ready.
-        for core in 0..self.core_count {
-            let core_idx = usize::from(core);
-            let Some(cur_handle) = self.running.get(core_idx).copied().flatten() else {
-                continue;
-            };
-            let cur_prio = get_thread(objects, cur_handle).map_or(u8::MAX, |t| t.priority);
-            let Some(pos) = self.pick_best_ready_for_core(objects, core) else {
-                continue;
-            };
-            let Some(&cand_handle) = self.ready_queue.get(pos) else {
-                continue;
-            };
-            let cand_prio = get_thread(objects, cand_handle).map_or(u8::MAX, |t| t.priority);
-            if cand_prio < cur_prio {
-                let Some(next) = self.ready_queue.remove(pos) else {
+        // Iterate to a fixed point (at most `core_count` passes) so a thread preempted on a
+        // higher core can cascade and preempt a lower-priority thread on an earlier core.
+        for _ in 0..self.core_count {
+            let mut preempted = false;
+            for core in 0..self.core_count {
+                let core_idx = usize::from(core);
+                let Some(cur_handle) = self.running.get(core_idx).copied().flatten() else {
                     continue;
                 };
-                if let Ok(cur_t) = get_thread_mut(objects, cur_handle) {
-                    cur_t.state = ThreadState::Runnable;
-                    cur_t.current_core = None;
+                let cur_prio = get_thread(objects, cur_handle).map_or(u8::MAX, |t| t.priority);
+                let Some(pos) = self.pick_best_ready_for_core(objects, core) else {
+                    continue;
+                };
+                let Some(&cand_handle) = self.ready_queue.get(pos) else {
+                    continue;
+                };
+                let cand_prio = get_thread(objects, cand_handle).map_or(u8::MAX, |t| t.priority);
+                if cand_prio < cur_prio {
+                    let Some(next) = self.ready_queue.remove(pos) else {
+                        continue;
+                    };
+                    if let Ok(cur_t) = get_thread_mut(objects, cur_handle) {
+                        cur_t.state = ThreadState::Runnable;
+                        cur_t.current_core = None;
+                    }
+                    self.ready_queue.push_front(cur_handle);
+                    if let Some(slot) = self.running.get_mut(core_idx) {
+                        *slot = Some(next);
+                    }
+                    if let Ok(next_t) = get_thread_mut(objects, next) {
+                        next_t.state = ThreadState::Running;
+                        next_t.current_core = Some(core);
+                    }
+                    preempted = true;
                 }
-                self.ready_queue.push_front(cur_handle);
-                if let Some(slot) = self.running.get_mut(core_idx) {
-                    *slot = Some(next);
-                }
-                if let Ok(next_t) = get_thread_mut(objects, next) {
-                    next_t.state = ThreadState::Running;
-                    next_t.current_core = Some(core);
-                }
+            }
+            if !preempted {
+                break;
             }
         }
     }
@@ -1129,9 +1149,10 @@ mod tests {
         let c_addr = GuestVAddr::new(0x3000_0004);
         sched.block_on_mutex(&mut objects, t2, m_addr, 2).unwrap();
         sched.block_on_mutex(&mut objects, t3, m_addr, 3).unwrap();
-        let (first_winner, has_more) = sched.pop_mutex_waiter(&objects, m_addr).unwrap();
+        let (first_winner, has_more) = sched.peek_mutex_waiter(&objects, m_addr).unwrap();
         assert_eq!(first_winner, t2);
         assert!(has_more);
+        sched.remove_mutex_waiter(first_winner);
 
         // Take 1 of 2 condvar waiters (count=1 leaves the 2nd), then expire a timed condvar waiter.
         let t6 = sched
@@ -1161,9 +1182,17 @@ mod tests {
             objects.get(t2).unwrap().as_thread().unwrap().wait_result,
             ResultCode::KERNEL_TIMED_OUT
         );
-        assert_eq!(sched.pop_mutex_waiter(&objects, m_addr), Some((t3, false)));
-        assert_eq!(sched.take_condvar_waiters(&objects, c_addr, 1), vec![t3]);
-        assert_eq!(sched.take_condvar_waiters(&objects, c_addr, -1), vec![t6]);
+        assert_eq!(sched.peek_mutex_waiter(&objects, m_addr), Some((t3, false)));
+        sched.remove_mutex_waiter(t3);
+        assert_eq!(sched.peek_mutex_waiter(&objects, m_addr), None);
+
+        assert!(sched.has_condvar_waiters(&objects, c_addr));
+        assert_eq!(sched.peek_condvar_waiter(&objects, c_addr), Some(t3));
+        sched.remove_condvar_waiter(t3);
+        assert!(sched.has_condvar_waiters(&objects, c_addr));
+        assert_eq!(sched.peek_condvar_waiter(&objects, c_addr), Some(t6));
+        sched.remove_condvar_waiter(t6);
+        assert!(!sched.has_condvar_waiters(&objects, c_addr));
         sched.signal_event(&mut objects, ev).unwrap();
         assert_eq!(
             objects.get(t5).unwrap().as_thread().unwrap().wait_index,
@@ -1174,6 +1203,62 @@ mod tests {
         assert_eq!(
             objects.get(t1).unwrap().as_thread().unwrap().wait_result,
             ResultCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn reschedule_cascades_preemption_to_fixed_point() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+
+        let t1 = sched
+            .create_thread(&mut objects, make_params(40, 0, 0b11))
+            .unwrap();
+        let t2 = sched
+            .create_thread(&mut objects, make_params(20, 1, 0b11))
+            .unwrap();
+        let t3 = sched
+            .create_thread(&mut objects, make_params(10, 1, 0b10))
+            .unwrap();
+
+        sched.start_thread(&mut objects, t1).unwrap();
+        sched.start_thread(&mut objects, t2).unwrap();
+        assert_eq!(sched.running_thread(0), Some(t1));
+        assert_eq!(sched.running_thread(1), Some(t2));
+
+        // T3(prio 10, mask 0b10) preempts T2(prio 20) on core 1, and T2 cascades to preempt
+        // T1(prio 40) on core 0 in the same reschedule call.
+        sched.start_thread(&mut objects, t3).unwrap();
+        assert_eq!(sched.running_thread(1), Some(t3));
+        assert_eq!(sched.running_thread(0), Some(t2));
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().state,
+            ThreadState::Runnable
+        );
+    }
+
+    #[test]
+    fn create_thread_resolves_ideal_core_use_process_value() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+
+        let t = sched
+            .create_thread(
+                &mut objects,
+                make_params(32, super::IDEAL_CORE_USE_PROCESS_VALUE, 0),
+            )
+            .unwrap();
+        assert_eq!(objects.get(t).unwrap().as_thread().unwrap().ideal_core, 0);
+
+        // Process default core (0) is rejected when excluded from affinity_mask.
+        assert_eq!(
+            sched.create_thread(
+                &mut objects,
+                make_params(32, super::IDEAL_CORE_USE_PROCESS_VALUE, 0b10),
+            ),
+            Err(ResultCode::KERNEL_INVALID_COMBINATION)
         );
     }
 }

@@ -18,6 +18,9 @@ use crate::scheduler::{KernelScheduler, compute_wake_tick};
 /// Horizon OS user-mutex waiter bit (`1 << 30`, `0x4000_0000`).
 pub const HANDLE_WAIT_MASK: u32 = 0x4000_0000;
 
+/// Horizon OS condition-variable waiter presence flag (`1`).
+pub const CONDVAR_HAS_WAITER_FLAG: u32 = 1;
+
 /// Upper bound on CAS retries before failing closed with [`ResultCode::KERNEL_BUSY`].
 pub const MAX_CAS_RETRIES: u32 = 64;
 
@@ -87,8 +90,8 @@ pub fn arbitrate_unlock(
 ) -> Result<Option<KernelObjectHandle>, ResultCode> {
     require_u32_aligned(mutex_addr)?;
 
-    let popped = scheduler.pop_mutex_waiter(objects, mutex_addr);
-    let desired = match popped {
+    let peeked = scheduler.peek_mutex_waiter(objects, mutex_addr);
+    let desired = match peeked {
         Some((winner, has_more)) => {
             let tag = objects
                 .get(winner)
@@ -96,10 +99,11 @@ pub fn arbitrate_unlock(
                 .as_thread()
                 .ok_or(ResultCode::KERNEL_INVALID_HANDLE)?
                 .mutex_owner_handle;
+            let clean_tag = tag & !HANDLE_WAIT_MASK;
             if has_more {
-                tag | HANDLE_WAIT_MASK
+                clean_tag | HANDLE_WAIT_MASK
             } else {
-                tag
+                clean_tag
             }
         }
         None => 0,
@@ -107,7 +111,8 @@ pub fn arbitrate_unlock(
 
     cas_store_u32(mem, mutex_addr, desired)?;
 
-    if let Some((winner, _)) = popped {
+    if let Some((winner, _)) = peeked {
+        scheduler.remove_mutex_waiter(winner);
         scheduler.wake_thread(objects, winner, ResultCode::SUCCESS)?;
         Ok(Some(winner))
     } else {
@@ -151,9 +156,11 @@ pub fn wait_process_wide_key_atomic(
         return Err(ResultCode::KERNEL_INVALID_HANDLE);
     }
 
-    let _ = arbitrate_unlock(scheduler, objects, mem, params.mutex_addr)?;
     let wake_tick = match params.timeout_ns.cmp(&0) {
-        std::cmp::Ordering::Equal => return Err(ResultCode::KERNEL_TIMED_OUT),
+        std::cmp::Ordering::Equal => {
+            let _ = arbitrate_unlock(scheduler, objects, mem, params.mutex_addr)?;
+            return Err(ResultCode::KERNEL_TIMED_OUT);
+        }
         std::cmp::Ordering::Less => None,
         std::cmp::Ordering::Greater => Some(compute_wake_tick(
             params.now_tick,
@@ -161,6 +168,11 @@ pub fn wait_process_wide_key_atomic(
             params.platform,
         )?),
     };
+
+    // Publish HasWaiterFlag via CAS before releasing the mutex so a concurrent signaller
+    // cannot miss the waiter and a fault on condvar_addr leaves the mutex untouched.
+    cas_store_u32(mem, params.condvar_addr, CONDVAR_HAS_WAITER_FLAG)?;
+    let _ = arbitrate_unlock(scheduler, objects, mem, params.mutex_addr)?;
 
     scheduler.block_on_condvar(
         objects,
@@ -177,7 +189,9 @@ pub fn wait_process_wide_key_atomic(
 /// Wakes up to `count` highest-priority waiters on `condvar_addr` (`count <= 0` wakes all).
 /// Each woken waiter attempts to re-acquire its associated mutex word via CAS (`0 -> handle`);
 /// if the mutex is currently held, [`HANDLE_WAIT_MASK`] is set via CAS and the waiter transitions
-/// to [`crate::kernel_objects::ThreadState::WaitingMutex`].
+/// to [`crate::kernel_objects::ThreadState::WaitingMutex`]. Waiters are only removed from the
+/// scheduler after their CAS succeeds, and `*condvar_addr` is cleared to `0` once no waiters
+/// remain on `condvar_addr`.
 pub fn signal_process_wide_key(
     scheduler: &mut KernelScheduler,
     objects: &mut KernelObjectStore,
@@ -187,10 +201,17 @@ pub fn signal_process_wide_key(
 ) -> Result<usize, ResultCode> {
     require_u32_aligned(condvar_addr)?;
 
-    let waiters = scheduler.take_condvar_waiters(objects, condvar_addr, count);
+    let limit = if count <= 0 {
+        usize::MAX
+    } else {
+        usize::try_from(count).unwrap_or(usize::MAX)
+    };
     let mut signaled = 0usize;
 
-    for waiter in waiters {
+    while signaled < limit {
+        let Some(waiter) = scheduler.peek_condvar_waiter(objects, condvar_addr) else {
+            break;
+        };
         let (mutex_addr, waiter_handle) = {
             let t = objects
                 .get(waiter)
@@ -198,9 +219,10 @@ pub fn signal_process_wide_key(
                 .as_thread()
                 .ok_or(ResultCode::KERNEL_INVALID_HANDLE)?;
             let Some(m_addr) = t.waiting_mutex_addr else {
+                scheduler.remove_condvar_waiter(waiter);
                 continue;
             };
-            (m_addr, t.mutex_owner_handle)
+            (m_addr, t.mutex_owner_handle & !HANDLE_WAIT_MASK)
         };
 
         let mut acquired = false;
@@ -228,12 +250,17 @@ pub fn signal_process_wide_key(
             return Err(ResultCode::KERNEL_BUSY);
         }
 
+        scheduler.remove_condvar_waiter(waiter);
         if acquired {
             scheduler.wake_thread(objects, waiter, ResultCode::SUCCESS)?;
         } else {
             scheduler.block_on_mutex(objects, waiter, mutex_addr, waiter_handle)?;
         }
         signaled = signaled.saturating_add(1);
+    }
+
+    if !scheduler.has_condvar_waiters(objects, condvar_addr) {
+        cas_store_u32(mem, condvar_addr, 0)?;
     }
 
     Ok(signaled)
@@ -593,6 +620,303 @@ mod tests {
         assert_eq!(
             objects.get(t1).unwrap().as_thread().unwrap().wait_result,
             ResultCode::KERNEL_TIMED_OUT
+        );
+    }
+
+    #[test]
+    fn condvar_wait_fault_ordering_and_zero_timeout() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let t1 = sched
+            .create_thread(&mut objects, make_params(20, 0))
+            .unwrap();
+        sched.start_thread(&mut objects, t1).unwrap();
+
+        let mutex_addr = GuestVAddr::new(0x2000_3000);
+        let condvar_addr = GuestVAddr::new(0x2000_3004);
+        let mut mem = MockUserMemory::new();
+        mem.set(mutex_addr, 0x0001_0001);
+
+        // Faulting condvar_addr returns KERNEL_INVALID_ADDRESS BEFORE releasing the mutex.
+        assert_eq!(
+            wait_process_wide_key_atomic(
+                &mut sched,
+                &mut objects,
+                &mut mem,
+                WaitProcessWideKeyParams {
+                    current_thread: t1,
+                    mutex_addr,
+                    condvar_addr,
+                    current_guest_handle: 0x0001_0001,
+                    timeout_ns: -1,
+                    now_tick: 0,
+                    platform: PlatformFacts::SWITCH1,
+                },
+            ),
+            Err(ResultCode::KERNEL_INVALID_ADDRESS)
+        );
+        assert_eq!(mem.load_u32(mutex_addr), Ok(0x0001_0001));
+
+        // Zero timeout releases mutex without leaving a stale HasWaiterFlag.
+        mem.set(condvar_addr, 0);
+        assert_eq!(
+            wait_process_wide_key_atomic(
+                &mut sched,
+                &mut objects,
+                &mut mem,
+                WaitProcessWideKeyParams {
+                    current_thread: t1,
+                    mutex_addr,
+                    condvar_addr,
+                    current_guest_handle: 0x0001_0001,
+                    timeout_ns: 0,
+                    now_tick: 0,
+                    platform: PlatformFacts::SWITCH1,
+                },
+            ),
+            Err(ResultCode::KERNEL_TIMED_OUT)
+        );
+        assert_eq!(mem.load_u32(mutex_addr), Ok(0));
+        assert_eq!(mem.load_u32(condvar_addr), Ok(0));
+    }
+
+    #[test]
+    fn condvar_has_waiter_flag_tracks_remaining_waiters() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let t1 = sched
+            .create_thread(&mut objects, make_params(20, 0))
+            .unwrap();
+        let t2 = sched
+            .create_thread(&mut objects, make_params(30, 1))
+            .unwrap();
+        sched.start_thread(&mut objects, t1).unwrap();
+        sched.start_thread(&mut objects, t2).unwrap();
+
+        let mutex_addr = GuestVAddr::new(0x2000_3000);
+        let condvar_addr = GuestVAddr::new(0x2000_3004);
+        let mut mem = MockUserMemory::new();
+        mem.set(condvar_addr, 0);
+
+        for (thread, handle) in [(t1, 0x0001_0001), (t2, 0x0002_0002)] {
+            mem.set(mutex_addr, handle);
+            wait_process_wide_key_atomic(
+                &mut sched,
+                &mut objects,
+                &mut mem,
+                WaitProcessWideKeyParams {
+                    current_thread: thread,
+                    mutex_addr,
+                    condvar_addr,
+                    current_guest_handle: handle,
+                    timeout_ns: -1,
+                    now_tick: 0,
+                    platform: PlatformFacts::SWITCH1,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                mem.load_u32(condvar_addr),
+                Ok(super::CONDVAR_HAS_WAITER_FLAG)
+            );
+        }
+
+        // Signal 1 of 2 waiters -> *condvar_addr stays 1 while t2 remains blocked.
+        assert_eq!(
+            signal_process_wide_key(&mut sched, &mut objects, &mut mem, condvar_addr, 1),
+            Ok(1)
+        );
+        assert_eq!(
+            mem.load_u32(condvar_addr),
+            Ok(super::CONDVAR_HAS_WAITER_FLAG)
+        );
+
+        // Signal last waiter -> *condvar_addr is cleared to 0.
+        assert_eq!(
+            signal_process_wide_key(&mut sched, &mut objects, &mut mem, condvar_addr, 1),
+            Ok(1)
+        );
+        assert_eq!(mem.load_u32(condvar_addr), Ok(0));
+    }
+
+    #[test]
+    fn arbitrate_unlock_masks_stale_wait_bit_on_last_waiter() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let t_wait = sched
+            .create_thread(&mut objects, make_params(30, 0))
+            .unwrap();
+        sched.start_thread(&mut objects, t_wait).unwrap();
+
+        let mutex_addr = GuestVAddr::new(0x2000_4000);
+        let mut mem = MockUserMemory::new();
+        mem.set(mutex_addr, 0x0001_0001);
+
+        // Waiter passes a tag that already has HANDLE_WAIT_MASK set; as the sole waiter,
+        // arbitrate_unlock must strip HANDLE_WAIT_MASK when handing over ownership.
+        assert_eq!(
+            arbitrate_lock(
+                &mut sched,
+                &mut objects,
+                &mut mem,
+                t_wait,
+                0x0001_0001,
+                mutex_addr,
+                0x0002_0002 | HANDLE_WAIT_MASK,
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            arbitrate_unlock(&mut sched, &mut objects, &mut mem, mutex_addr),
+            Ok(Some(t_wait))
+        );
+        assert_eq!(mem.load_u32(mutex_addr), Ok(0x0002_0002));
+    }
+
+    #[test]
+    fn cas_failures_preserve_mutex_waiters_for_retry() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let t1 = sched
+            .create_thread(&mut objects, make_params(20, 0))
+            .unwrap();
+        sched.start_thread(&mut objects, t1).unwrap();
+
+        let mutex_addr = GuestVAddr::new(0x2000_5000);
+        let mut mem = MockUserMemory::new();
+        mem.set(mutex_addr, 0x0009_0009);
+
+        assert_eq!(
+            arbitrate_lock(
+                &mut sched,
+                &mut objects,
+                &mut mem,
+                t1,
+                0x0009_0009,
+                mutex_addr,
+                0x0001_0001,
+            ),
+            Ok(true)
+        );
+
+        let _ = mem.words.remove(&mutex_addr.get());
+        assert_eq!(
+            arbitrate_unlock(&mut sched, &mut objects, &mut mem, mutex_addr),
+            Err(ResultCode::KERNEL_INVALID_ADDRESS)
+        );
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().state,
+            ThreadState::WaitingMutex
+        );
+
+        mem.set(mutex_addr, 0x0009_0009 | HANDLE_WAIT_MASK);
+        mem.fail_next_cas = usize::try_from(super::MAX_CAS_RETRIES).unwrap();
+        assert_eq!(
+            arbitrate_unlock(&mut sched, &mut objects, &mut mem, mutex_addr),
+            Err(ResultCode::KERNEL_BUSY)
+        );
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().state,
+            ThreadState::WaitingMutex
+        );
+
+        assert_eq!(
+            arbitrate_unlock(&mut sched, &mut objects, &mut mem, mutex_addr),
+            Ok(Some(t1))
+        );
+        assert_eq!(mem.load_u32(mutex_addr), Ok(0x0001_0001));
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().state,
+            ThreadState::Running
+        );
+    }
+
+    #[test]
+    fn cas_failures_preserve_condvar_waiters_for_retry() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let t1 = sched
+            .create_thread(&mut objects, make_params(20, 0))
+            .unwrap();
+        let t2 = sched
+            .create_thread(&mut objects, make_params(30, 1))
+            .unwrap();
+        sched.start_thread(&mut objects, t1).unwrap();
+        sched.start_thread(&mut objects, t2).unwrap();
+
+        let mutex_addr = GuestVAddr::new(0x2000_5000);
+        let condvar_addr = GuestVAddr::new(0x2000_5004);
+        let mut mem = MockUserMemory::new();
+        mem.set(condvar_addr, 0);
+
+        for (thread, handle) in [(t1, 0x0001_0001), (t2, 0x0002_0002)] {
+            mem.set(mutex_addr, handle);
+            wait_process_wide_key_atomic(
+                &mut sched,
+                &mut objects,
+                &mut mem,
+                WaitProcessWideKeyParams {
+                    current_thread: thread,
+                    mutex_addr,
+                    condvar_addr,
+                    current_guest_handle: handle,
+                    timeout_ns: 1_000_000,
+                    now_tick: 10,
+                    platform: PlatformFacts::SWITCH1,
+                },
+            )
+            .unwrap();
+        }
+
+        let _ = mem.words.remove(&mutex_addr.get());
+        assert_eq!(
+            signal_process_wide_key(&mut sched, &mut objects, &mut mem, condvar_addr, -1),
+            Err(ResultCode::KERNEL_INVALID_ADDRESS)
+        );
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().state,
+            ThreadState::WaitingCondVar
+        );
+        assert_eq!(
+            objects.get(t2).unwrap().as_thread().unwrap().state,
+            ThreadState::WaitingCondVar
+        );
+
+        mem.set(mutex_addr, 0);
+        mem.fail_next_cas = usize::try_from(super::MAX_CAS_RETRIES).unwrap();
+        assert_eq!(
+            signal_process_wide_key(&mut sched, &mut objects, &mut mem, condvar_addr, -1),
+            Err(ResultCode::KERNEL_BUSY)
+        );
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().state,
+            ThreadState::WaitingCondVar
+        );
+        assert_eq!(
+            objects.get(t2).unwrap().as_thread().unwrap().state,
+            ThreadState::WaitingCondVar
+        );
+
+        // Subsequent healthy signal wakes t1 (acquires mutex) and moves t2 to WaitingMutex,
+        // clearing condvar_addr to 0.
+        assert_eq!(
+            signal_process_wide_key(&mut sched, &mut objects, &mut mem, condvar_addr, -1),
+            Ok(2)
+        );
+        assert_eq!(mem.load_u32(condvar_addr), Ok(0));
+        assert_eq!(mem.load_u32(mutex_addr), Ok(0x0001_0001 | HANDLE_WAIT_MASK));
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().state,
+            ThreadState::Running
+        );
+        assert_eq!(
+            objects.get(t2).unwrap().as_thread().unwrap().state,
+            ThreadState::WaitingMutex
         );
     }
 }

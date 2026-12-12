@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+test-fixtures = []
+
 [dependencies]
 viberden-hw-spec = { path = "../viberden-hw-spec" }
 viberden-memory-model = { path = "../viberden-memory-model" }

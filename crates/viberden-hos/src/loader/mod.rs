@@ -5,6 +5,8 @@
 
 pub mod npdm;
 pub mod nro;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod nro_fixture;
 pub mod nso;
 
 use std::error::Error;
@@ -16,6 +18,10 @@ pub use npdm::{AciHeader, AcidHeader, AcidLayout, NpdmHeader, NpdmMetadata, SacE
 pub use nro::{
     MOD0_HEADER_SIZE, Mod0Header, NRO_HEADER_SIZE, NroHeader, NroImage, NroLoadError, NroLoadPlan,
     NroLoadResult, NroLoadSegment, NroSegment, load_nro_into_page_table, plan_nro_load,
+};
+#[cfg(any(test, feature = "test-fixtures"))]
+pub use nro_fixture::{
+    SyntheticNroLayout, SyntheticNroSpec, build_synthetic_nro, compute_synthetic_nro_layout,
 };
 pub use nso::{
     NSO_HEADER_SIZE, NsoExtent, NsoHeader, NsoImage, NsoSegmentHeader, NsoSegmentKind,

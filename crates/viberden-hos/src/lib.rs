@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod handle_table;
+pub mod homebrew;
 pub mod ipc;
 pub mod kernel_objects;
 pub mod loader;
@@ -21,6 +22,16 @@ pub use handle_table::{
     GuestHandle, HandleTableError, HandleTableStats, INVALID_GUEST_HANDLE, KHandleTable,
     MAX_HANDLE_TABLE_SIZE, PSEUDO_HANDLE_CURRENT_PROCESS, PSEUDO_HANDLE_CURRENT_THREAD,
     ResolvedHandle,
+};
+pub use homebrew::{
+    APPLET_TYPE_APPLICATION, CONFIG_ENTRY_SIZE, ConfigEntry, ConfigEntryKey, DEFAULT_ARGV,
+    DEFAULT_HOS_VERSION, DEFAULT_MAIN_STACK_SIZE, DEFAULT_RANDOM_SEED, ENTRY_FLAG_IS_MANDATORY,
+    EXIT_TRAMPOLINE_BRK_GUARD, EXIT_TRAMPOLINE_INSNS, EXIT_TRAMPOLINE_PAGE_SIZE,
+    EXIT_TRAMPOLINE_SVC_EXIT_PROCESS, HomebrewBootConfig, HomebrewBootError, HomebrewBootPlan,
+    LIBNX_NORMAL_BOOT_X1, MAX_ARGV_BYTES, TLS_IPC_BUFFER_OFFSET, TLS_IPC_BUFFER_SIZE,
+    TLS_MAIN_THREAD_HANDLE_OFFSET, TLS_SLOT_SIZE, TLS_THREAD_PTR_OFFSET, build_initial_cpu_context,
+    compute_required_code_region_size, encode_tls_slot, exit_trampoline_bytes, make_hos_version,
+    plan_homebrew_boot, syscall_available_hints,
 };
 pub use kernel_objects::{
     DEFAULT_MAX_KERNEL_OBJECTS, IDEAL_CORE_DONT_CARE, IDEAL_CORE_NO_UPDATE,

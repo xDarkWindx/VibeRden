@@ -1584,3 +1584,103 @@ fn verify_base_frinta_frintx_and_non_exact_ixc_b7_d50() {
     assert_eq!(final_ctx.v[27], u128::from(1.0_f32.to_bits()));
     assert_eq!(final_ctx.v[29], u128::from((-1.0_f64).to_bits()));
 }
+
+#[test]
+fn verify_base_frint_snan_ioc_d55() {
+    // Reproduces [D55] (claudao #44): scalar FRINT{N,P,M,Z,A,X,I} on signaling NaNs
+    // (0x7F8A_F89C f32, 0x7FF3_1006_AFDF_0BB7 f64) must accumulate FPSR.IOC (0x01) with IXC == 0
+    // and match quieted payload (DN=0) / DefaultNaN (DN=1) identically between InterpA64 and
+    // real DynarmicA64 in both lock-step and budget mode under default ComparePolicy::x64_verify().
+    #[rustfmt::skip]
+    let insns: [u32; 33] = [
+        // DN=0: sNaN f32 (S1) across all 7 FRINT* variants
+        0xD51B_4401, // 0x1000: MSR    FPCR, X1        (DN=0)
+        0xD51B_443F, // 0x1004: MSR    FPSR, XZR
+        0x1E24_402A, // 0x1008: FRINTN S10, S1
+        0xD53B_442A, // 0x100C: MRS    X10, FPSR       (expect 0x01 = IOC)
+        0xD51B_443F, // 0x1010: MSR    FPSR, XZR
+        0x1E24_C02B, // 0x1014: FRINTP S11, S1
+        0x1E25_402C, // 0x1018: FRINTM S12, S1
+        0x1E25_C02D, // 0x101C: FRINTZ S13, S1
+        0x1E26_402E, // 0x1020: FRINTA S14, S1
+        0x1E27_402F, // 0x1024: FRINTX S15, S1
+        0x1E27_C030, // 0x1028: FRINTI S16, S1
+        0xD53B_442B, // 0x102C: MRS    X11, FPSR       (expect 0x01 = IOC)
+        0xD51B_443F, // 0x1030: MSR    FPSR, XZR
+        // DN=0: sNaN f64 (D2) across all 7 FRINT* variants
+        0x1E64_4051, // 0x1034: FRINTN D17, D2
+        0x1E64_C052, // 0x1038: FRINTP D18, D2
+        0x1E65_4053, // 0x103C: FRINTM D19, D2
+        0x1E65_C054, // 0x1040: FRINTZ D20, D2
+        0x1E66_4055, // 0x1044: FRINTA D21, D2
+        0x1E67_4056, // 0x1048: FRINTX D22, D2
+        0x1E67_C057, // 0x104C: FRINTI D23, D2
+        0xD53B_442C, // 0x1050: MRS    X12, FPSR       (expect 0x01 = IOC)
+        0xD51B_443F, // 0x1054: MSR    FPSR, XZR
+        // DN=0: qNaN controls (S3, D4) must leave FPSR == 0
+        0x1E24_4078, // 0x1058: FRINTN S24, S3
+        0x1E27_4079, // 0x105C: FRINTX S25, S3
+        0x1E64_409A, // 0x1060: FRINTN D26, D4
+        0x1E67_409B, // 0x1064: FRINTX D27, D4
+        0xD53B_442D, // 0x1068: MRS    X13, FPSR       (expect 0x00)
+        // DN=1: sNaN f32/f64 must canonicalize to DefaultNaN AND set FPSR.IOC
+        0xD51B_4402, // 0x106C: MSR    FPCR, X2        (DN=1)
+        0x1E24_403C, // 0x1070: FRINTN S28, S1
+        0x1E27_403D, // 0x1074: FRINTX S29, S1
+        0x1E64_405E, // 0x1078: FRINTN D30, D2
+        0x1E67_405F, // 0x107C: FRINTX D31, D2
+        0xD53B_442E, // 0x1080: MRS    X14, FPSR       (expect 0x01 = IOC)
+    ];
+    let mut full_insns = Vec::with_capacity(insns.len() + 1);
+    full_insns.extend_from_slice(&insns);
+    full_insns.push(0xD400_08A1); // 0x1084: SVC #0x45
+
+    let mut mem = OracleMemory::new();
+    mem.map_page(BASE_PC, PagePerms::RX);
+    mem.load_insns(BASE_PC, &full_insns)
+        .expect("load FRINT sNaN IOC program");
+
+    let mut ctx = CpuContext {
+        pc: BASE_PC,
+        ..CpuContext::default()
+    };
+    ctx.x[1] = 0; // DN=0
+    ctx.x[2] = u64::from(Fpcr::DN_BIT); // DN=1
+    ctx.v[1] = 0x7F8A_F89C; // #44 f32 sNaN
+    ctx.v[2] = 0x7FF3_1006_AFDF_0BB7; // #44 f64 sNaN
+    ctx.v[3] = 0x7FCA_F89C; // f32 qNaN
+    ctx.v[4] = 0x7FFB_1006_AFDF_0BB7; // f64 qNaN
+
+    let (_mon_step, mut h_step) = make_program_harness(mem.clone(), &ctx, 0, 500);
+    let (_mon_budget, mut h_budget) = make_program_harness(mem, &ctx, 0, 500);
+
+    let (step_sum, budget_sum) =
+        verify_step_vs_budget_equivalence(&mut h_step, &mut h_budget, 100, 500, |halt| {
+            matches!(halt, HaltReason::Svc { .. })
+        })
+        .expect("FRINT sNaN IOC lock-step and budget runs must match identically");
+
+    assert_eq!(step_sum.compared_steps, 34);
+    assert_eq!(step_sum.final_halt, HaltReason::Svc { imm: 0x45 });
+    assert_eq!(budget_sum.final_halt, HaltReason::Svc { imm: 0x45 });
+    let final_ctx = h_step.candidate().context().unwrap();
+    assert_eq!(final_ctx.x[10], 0x01);
+    assert_eq!(final_ctx.x[11], 0x01);
+    assert_eq!(final_ctx.x[12], 0x01);
+    assert_eq!(final_ctx.x[13], 0x00);
+    assert_eq!(final_ctx.x[14], 0x01);
+    for &val in &final_ctx.v[10..=16] {
+        assert_eq!(val, 0x7FCA_F89C);
+    }
+    for &val in &final_ctx.v[17..=23] {
+        assert_eq!(val, 0x7FFB_1006_AFDF_0BB7);
+    }
+    assert_eq!(final_ctx.v[24], 0x7FCA_F89C);
+    assert_eq!(final_ctx.v[25], 0x7FCA_F89C);
+    assert_eq!(final_ctx.v[26], 0x7FFB_1006_AFDF_0BB7);
+    assert_eq!(final_ctx.v[27], 0x7FFB_1006_AFDF_0BB7);
+    assert_eq!(final_ctx.v[28], 0x7FC0_0000);
+    assert_eq!(final_ctx.v[29], 0x7FC0_0000);
+    assert_eq!(final_ctx.v[30], 0x7FF8_0000_0000_0000);
+    assert_eq!(final_ctx.v[31], 0x7FF8_0000_0000_0000);
+}

@@ -1082,8 +1082,10 @@ estourar o L2 em `e7713307` → `346935d1`):
   decodificados nunca são liberados ao guest enquanto o decodificador ou compositor ainda os lê.
 - **Abstração mínima de destino (`PresentTarget`):**
   - `WindowSurface(NativeWindowHandle)` — swapchain Vulkan na janela/slot do frontend;
-  - `HeadlessTarget` (`VK_EXT_headless_surface` / offscreen) — replay `.vrtrace`, testes na nuvem
-    e screenshots determinísticos.
+  - `HeadlessTarget` (prefere `VK_EXT_headless_surface` onde exposto — ex.: Mesa/llvmpipe na nuvem
+    — e faz fallback no Windows para uma janela Win32 oculta, sem borda e Per-Monitor-V2 DPI-aware
+    sobre `VK_KHR_win32_surface` em drivers físicos NVIDIA/AMD, registrando `surface=<extensão>` no
+    log) — replay `.vrtrace`, testes na nuvem e screenshots determinísticos.
 - **Negociação de superfície, filtragem e referência de saída:**
   - O formato lógico RGBA8 do guest é separado do par negociado da superfície WSI: o apresentador
     prefere `R8G8B8A8_UNORM`, faz fallback para `B8G8R8A8_UNORM` e exige `SRGB_NONLINEAR` em ambos,

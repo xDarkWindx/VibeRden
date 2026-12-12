@@ -40,18 +40,27 @@ O que `cargo xtask check` executa (conforme cada estágio existe no workspace):
    `caught > 0`, `missed == 0` e `timeout == 0`.
 5. Estágio `[6/6] replay` obrigatório (fail-closed): compila `viberden-cli` em debug via build
    controlado do `xtask` (wrapper final do `rustc`, diretório isolado) e executa
-   `viberden-cli replay --synthetic-clear-quad` sobre `VK_EXT_headless_surface` com
-   `VK_LAYER_KHRONOS_validation` + `SYNCHRONIZATION_VALIDATION` (`VkValidationFeaturesEXT`) e
-   round-trip `--record-from 2` (exigindo identidade binária confirmada, referência pré-WSI
-   declarada, zero erros de validação, igualdade de dimensões e hash `XXH3-128` da saída
-   apresentada normalizada para RGBA8, e > 0 quadros). Validação de `viberden-shader`
-   (`spirv-val` + testes estruturais do emissor) entra quando o crate for criado.
+   `viberden-cli replay --synthetic-clear-quad` sobre `VK_EXT_headless_surface` (ou fallback no
+   Windows para janela Win32 oculta Per-Monitor-V2 sobre `VK_KHR_win32_surface`, sempre registrado
+   em `surface=...` no log) com `VK_LAYER_KHRONOS_validation` + `SYNCHRONIZATION_VALIDATION`
+   (`VkValidationFeaturesEXT`) e round-trip `--record-from 2` (exigindo identidade binária
+   confirmada, referência pré-WSI declarada, zero erros de validação, igualdade de dimensões e hash
+   `XXH3-128` da saída apresentada normalizada para RGBA8, e > 0 quadros). Validação de
+   `viberden-shader` (`spirv-val` + testes estruturais do emissor) entra quando o crate for criado.
 6. Verificação dos hashes de referência citados nos documentos (pendente após criação dos estágios).
 
-**Pré-requisitos de ambiente Linux headless (nuvem/container limpo):** os testes de `viberden-gpu-vk`,
-de `viberden-cli` e o estágio `[6/6] replay` exigem driver Vulkan em software (llvmpipe) e Validation
-Layers instalados no sistema (em Ubuntu/Debian:
-`sudo apt-get install -y mesa-vulkan-drivers vulkan-validationlayers spirv-tools`).
+**Pré-requisitos de ambiente:**
+- **Linux headless (nuvem/container limpo):** os testes de `viberden-gpu-vk`, de `viberden-cli` e o
+  estágio `[6/6] replay` exigem driver Vulkan em software (llvmpipe) e Validation Layers instalados
+  no sistema (em Ubuntu/Debian:
+  `sudo apt-get install -y mesa-vulkan-drivers vulkan-validationlayers spirv-tools`).
+- **Windows (GPUs físicas NVIDIA/AMD):** driver Vulkan 1.3+, LunarG Vulkan SDK (para
+  `VK_LAYER_KHRONOS_validation`) e targets `rustup target add x86_64-pc-windows-msvc aarch64-linux-android`.
+  O script [`tools/windows/viberden.ps1`](../tools/windows/viberden.ps1) oferece menu interativo e
+  subcomandos (`doctor`, `update`, `check`, `build`, `replay`, `gate`, `runs`) com seleção de GPU
+  (`-Gpu default|nvidia|amd|both` via `VK_LOADER_DRIVERS_SELECT`), gravando todos os logs, binários
+  controlados e relatórios (`report.txt`) fora do repositório git (`%LOCALAPPDATA%\VibeRden\runs`
+  ou `-OutDir`).
 
 ---
 

@@ -181,6 +181,14 @@ pub enum PageTableError {
     },
     /// Shared [`MappingEpochClock`] reached `u64::MAX`.
     EpochExhausted,
+    /// `PublishedPageTable::apply_batch` received a batch whose epoch moved backwards or reused
+    /// the current epoch for a non-empty update list.
+    NonMonotonicEpoch {
+        /// Currently published epoch.
+        current: MappingEpoch,
+        /// Rejected batch epoch.
+        proposed: MappingEpoch,
+    },
 }
 
 impl PageTableError {
@@ -208,9 +216,10 @@ impl PageTableError {
             Self::OutOfMemory { .. } | Self::CapacityExceeded { .. } => {
                 ResultCode::KERNEL_OUT_OF_MEMORY
             }
-            Self::HeapOperationInFlight | Self::PendingZeroMismatch | Self::EpochExhausted => {
-                ResultCode::KERNEL_INVALID_STATE
-            }
+            Self::HeapOperationInFlight
+            | Self::PendingZeroMismatch
+            | Self::EpochExhausted
+            | Self::NonMonotonicEpoch { .. } => ResultCode::KERNEL_INVALID_STATE,
         }
     }
 }
@@ -281,11 +290,58 @@ impl fmt::Display for PageTableError {
             }
             Self::Unmapped { addr } => write!(f, "virtual address {addr} is unmapped"),
             Self::EpochExhausted => f.write_str("mapping epoch clock exhausted"),
+            Self::NonMonotonicEpoch { current, proposed } => write!(
+                f,
+                "non-monotonic mapping epoch: proposed {} for current {}",
+                proposed.get(),
+                current.get()
+            ),
         }
     }
 }
 
 impl Error for PageTableError {}
+
+/// Error returned by [`KPageTable::begin_heap_growth`], preserving any physical base address
+/// returned by `alloc_paddr` if [`KPageTable::reserve_fresh_pages`] subsequently fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HeapGrowthError {
+    /// Underlying page-table error.
+    pub error: PageTableError,
+    /// Physical base address returned by `alloc_paddr` that was not mapped and must be
+    /// reclaimed by the caller (`None` if `alloc_paddr` was not invoked or returned `None`).
+    pub unmapped_paddr: Option<GuestPAddr>,
+}
+
+impl HeapGrowthError {
+    /// Translates the underlying [`PageTableError`] into the exact Horizon [`ResultCode`].
+    #[must_use]
+    pub const fn to_result_code(self) -> ResultCode {
+        self.error.to_result_code()
+    }
+
+    const fn pre_alloc(error: PageTableError) -> Self {
+        Self {
+            error,
+            unmapped_paddr: None,
+        }
+    }
+}
+
+impl fmt::Display for HeapGrowthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.unmapped_paddr {
+            Some(paddr) => write!(f, "{} (unmapped_paddr={paddr})", self.error),
+            None => write!(f, "{}", self.error),
+        }
+    }
+}
+
+impl Error for HeapGrowthError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.error)
+    }
+}
 
 /// Live gauges and monotonic diagnostic counters for [`KPageTable`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1138,64 +1194,83 @@ impl KPageTable {
 
     /// Step 1 of heap growth (`svcSetHeapSize`): reserves the delta `[heap_base + old, heap_base + new)`
     /// as `PendingZero { kind: HeapGrowthZero }` without yet updating `current_heap_size`.
+    ///
+    /// Pre-allocation failures return `HeapGrowthError { error, unmapped_paddr: None }`. If
+    /// `alloc_paddr(delta)` succeeds with a `GuestPAddr` that is subsequently rejected by
+    /// [`Self::reserve_fresh_pages`] (e.g., misaligned or overflowing), the error carries
+    /// `unmapped_paddr: Some(paddr)` so the caller can reclaim the physical frames without leaking.
     pub fn begin_heap_growth(
         &mut self,
         new_size: ByteLen,
         alloc_paddr: impl FnOnce(ByteLen) -> Option<GuestPAddr>,
-    ) -> Result<HeapGrowthReservation, PageTableError> {
+    ) -> Result<HeapGrowthReservation, HeapGrowthError> {
         if self.has_pending_zero_in_heap() {
-            return Err(PageTableError::HeapOperationInFlight);
+            return Err(HeapGrowthError::pre_alloc(
+                PageTableError::HeapOperationInFlight,
+            ));
         }
         if !new_size.get().is_multiple_of(HOS_REGION_ALIGNMENT) {
-            return Err(PageTableError::MisalignedSize {
+            return Err(HeapGrowthError::pre_alloc(PageTableError::MisalignedSize {
                 size: new_size,
                 required_align: HOS_REGION_ALIGNMENT,
-            });
+            }));
         }
         if new_size <= self.current_heap_size {
-            return Err(PageTableError::EmptyRange);
+            return Err(HeapGrowthError::pre_alloc(PageTableError::EmptyRange));
         }
         let effective_limit = self.heap_region.size.min(self.application_memory_limit);
         if new_size > effective_limit {
-            return Err(PageTableError::OutOfMemory {
+            return Err(HeapGrowthError::pre_alloc(PageTableError::OutOfMemory {
                 requested: new_size,
                 limit: effective_limit,
-            });
+            }));
         }
 
         let Some(delta) = new_size.checked_sub(self.current_heap_size) else {
-            return Err(PageTableError::EmptyRange);
+            return Err(HeapGrowthError::pre_alloc(PageTableError::EmptyRange));
         };
         let Some(va) = self.heap_region.start.checked_add(self.current_heap_size) else {
-            return Err(PageTableError::AddressOverflow {
-                addr: self.heap_region.start,
-                len: self.current_heap_size,
-            });
+            return Err(HeapGrowthError::pre_alloc(
+                PageTableError::AddressOverflow {
+                    addr: self.heap_region.start,
+                    len: self.current_heap_size,
+                },
+            ));
         };
-        let (start, end) = self.validate_page_aligned_range(va, delta)?;
+        let (start, end) = self
+            .validate_page_aligned_range(va, delta)
+            .map_err(HeapGrowthError::pre_alloc)?;
         if !self.is_range_completely_free(start, end) {
-            return Err(PageTableError::InvalidCurrentMemory {
-                addr: va,
-                len: delta,
-            });
+            return Err(HeapGrowthError::pre_alloc(
+                PageTableError::InvalidCurrentMemory {
+                    addr: va,
+                    len: delta,
+                },
+            ));
         }
-        self.check_capacity(self.regions.len().saturating_add(1))?;
+        self.check_capacity(self.regions.len().saturating_add(1))
+            .map_err(HeapGrowthError::pre_alloc)?;
 
         let Some(paddr) = alloc_paddr(delta) else {
-            return Err(PageTableError::OutOfMemory {
+            return Err(HeapGrowthError::pre_alloc(PageTableError::OutOfMemory {
                 requested: delta,
                 limit: effective_limit,
-            });
+            }));
         };
 
-        let inner = self.reserve_fresh_pages(
-            va,
-            paddr,
-            delta,
-            MemoryState::Normal,
-            MemoryPermission::READ_WRITE,
-            KernelZeroKind::HeapGrowthZero,
-        )?;
+        let inner = self
+            .reserve_fresh_pages(
+                va,
+                paddr,
+                delta,
+                MemoryState::Normal,
+                MemoryPermission::READ_WRITE,
+                KernelZeroKind::HeapGrowthZero,
+            )
+            .map_err(|error| HeapGrowthError {
+                error,
+                unmapped_paddr: Some(paddr),
+            })?;
         Ok(HeapGrowthReservation {
             old_size: self.current_heap_size,
             new_size,
@@ -1732,7 +1807,8 @@ mod tests {
 
     use super::{
         DEFAULT_MAX_VM_REGIONS, HOS_ASLR_START_39, HOS_REGION_ALIGNMENT, HOS_VA_BITS_39,
-        HOS_VA_LIMIT_39, KPageTable, PageTableConfig, PageTableError, ZeroedPhysicalReceipt,
+        HOS_VA_LIMIT_39, HeapGrowthError, KPageTable, PageTableConfig, PageTableError,
+        ZeroedPhysicalReceipt,
     };
     use crate::memory_types::{
         AddressSpaceKind, MemoryAttribute, MemoryPermission, MemoryState, RegionBounds,
@@ -2084,7 +2160,13 @@ mod tests {
                 Some(GuestPAddr::new(0x2000_0000))
             })
             .unwrap_err();
-        assert_eq!(second_err, PageTableError::HeapOperationInFlight);
+        assert_eq!(
+            second_err,
+            HeapGrowthError {
+                error: PageTableError::HeapOperationInFlight,
+                unmapped_paddr: None,
+            }
+        );
 
         // Mismatched receipt returns Err((reservation, PendingZeroMismatch)) without leaking.
         let bad_receipt = ZeroedPhysicalReceipt {
@@ -3157,7 +3239,13 @@ mod tests {
                 Some(GuestPAddr::new(0x1000_0000))
             })
             .unwrap_err();
-        assert_eq!(cap_err, PageTableError::CapacityExceeded { max_regions: 1 });
+        assert_eq!(
+            cap_err,
+            HeapGrowthError {
+                error: PageTableError::CapacityExceeded { max_regions: 1 },
+                unmapped_paddr: None,
+            }
+        );
         assert!(!alloc_called);
 
         // Occupied range inside heap_region also rejects before invoking alloc_paddr.
@@ -3188,7 +3276,84 @@ mod tests {
             occ_err.to_result_code(),
             ResultCode::KERNEL_INVALID_CURRENT_MEMORY
         );
+        assert_eq!(occ_err.unmapped_paddr, None);
         assert!(!alloc_called_2);
+    }
+
+    #[test]
+    fn begin_heap_growth_returns_unmapped_paddr_on_post_alloc_failure() {
+        use std::error::Error as _;
+
+        let clock = MappingEpochClock::new();
+        let mut pt = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            clock,
+        )
+        .unwrap();
+        let step = ByteLen::new(HOS_REGION_ALIGNMENT);
+
+        // Pre-allocation failure (misaligned size) returns unmapped_paddr == None.
+        let pre_err = pt
+            .begin_heap_growth(ByteLen::new(0x1000), |_| Some(GuestPAddr::new(0x1000_0000)))
+            .unwrap_err();
+        assert_eq!(
+            pre_err,
+            HeapGrowthError {
+                error: PageTableError::MisalignedSize {
+                    size: ByteLen::new(0x1000),
+                    required_align: HOS_REGION_ALIGNMENT,
+                },
+                unmapped_paddr: None,
+            }
+        );
+        assert_eq!(pre_err.to_result_code(), ResultCode::KERNEL_INVALID_SIZE);
+        assert!(pre_err.source().is_some());
+        let pre_msg = pre_err.to_string();
+        assert!(pre_msg.contains("not aligned"));
+        assert!(!pre_msg.contains("unmapped_paddr"));
+
+        // Allocator returning None produces OutOfMemory with unmapped_paddr == None.
+        let oom_err = pt.begin_heap_growth(step, |_| None).unwrap_err();
+        assert_eq!(oom_err.unmapped_paddr, None);
+        assert_eq!(oom_err.to_result_code(), ResultCode::KERNEL_OUT_OF_MEMORY);
+
+        // Post-allocation misaligned paddr is returned in unmapped_paddr so caller can reclaim it.
+        let bad_paddr = GuestPAddr::new(0x1000_0100);
+        let misaligned_err = pt.begin_heap_growth(step, |_| Some(bad_paddr)).unwrap_err();
+        assert_eq!(
+            misaligned_err,
+            HeapGrowthError {
+                error: PageTableError::MisalignedAddress {
+                    addr: bad_paddr.get(),
+                    required_align: viberden_types::GUEST_PAGE_SIZE,
+                },
+                unmapped_paddr: Some(bad_paddr),
+            }
+        );
+        assert_eq!(
+            misaligned_err.to_result_code(),
+            ResultCode::KERNEL_INVALID_ADDRESS
+        );
+        let post_msg = misaligned_err.to_string();
+        assert!(post_msg.contains("unmapped_paddr="));
+        assert!(misaligned_err.source().is_some());
+        assert_eq!(pt.stats().pending_zero_count, 0);
+        assert_eq!(pt.current_heap_size(), ByteLen::ZERO);
+
+        // Post-allocation physical overflow is also returned in unmapped_paddr.
+        let ovf_paddr = GuestPAddr::new(u64::MAX - 0xFFF);
+        let ovf_err = pt.begin_heap_growth(step, |_| Some(ovf_paddr)).unwrap_err();
+        assert_eq!(
+            ovf_err,
+            HeapGrowthError {
+                error: PageTableError::PhysicalOverflow {
+                    paddr: ovf_paddr,
+                    len: step,
+                },
+                unmapped_paddr: Some(ovf_paddr),
+            }
+        );
+        assert_eq!(pt.stats().pending_zero_count, 0);
     }
 
     #[test]

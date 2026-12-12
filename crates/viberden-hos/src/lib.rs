@@ -21,9 +21,9 @@ pub use memory_types::{
 };
 pub use page_table::{
     DEFAULT_MAX_VM_REGIONS, FreshMapReservation, HOS_ASLR_START_39, HOS_REGION_ALIGNMENT,
-    HOS_VA_BITS_39, HOS_VA_LIMIT_39, HeapGrowthReservation, HeapResizeOutcome, KPageTable,
-    MapAliasOutcome, PageTableConfig, PageTableError, PageTableStats, UnmapAliasOutcome,
-    ZeroedPhysicalReceipt,
+    HOS_VA_BITS_39, HOS_VA_LIMIT_39, HeapGrowthError, HeapGrowthReservation, HeapResizeOutcome,
+    KPageTable, MapAliasOutcome, PageTableConfig, PageTableError, PageTableStats,
+    UnmapAliasOutcome, ZeroedPhysicalReceipt,
 };
 pub use published_table::{
     MappingChangeBatch, PublishedPageTable, PublishedVaRun, VaMappingUpdate, VaTranslation,

@@ -119,10 +119,19 @@ impl PublishedPageTable {
     /// Atomically applies all updates in `batch`, splitting/replacing overlapping runs, coalescing
     /// adjacent runs with contiguous `paddr` and equal `perms`, and advancing `current_epoch`.
     ///
-    /// Pre-validates every update in `batch.va_updates` before mutating `self.runs` or
-    /// `self.epoch`; fails closed with [`PageTableError::AddressOverflow`] while leaving the
-    /// table completely unchanged on any error.
+    /// Pre-validates epoch monotonicity and every update in `batch.va_updates` before mutating
+    /// `self.runs` or `self.epoch`; fails closed with [`PageTableError::NonMonotonicEpoch`] or
+    /// [`PageTableError::AddressOverflow`] while leaving the table completely unchanged on error.
     pub fn apply_batch(&mut self, batch: &MappingChangeBatch) -> Result<(), PageTableError> {
+        if batch.new_epoch < self.epoch
+            || (batch.new_epoch == self.epoch && !batch.va_updates.is_empty())
+        {
+            return Err(PageTableError::NonMonotonicEpoch {
+                current: self.epoch,
+                proposed: batch.new_epoch,
+            });
+        }
+
         for &update in &batch.va_updates {
             match update {
                 VaMappingUpdate::Unmap { va_start, len } => {
@@ -854,5 +863,92 @@ mod tests {
         assert_eq!(err_ovf.to_result_code(), ResultCode::KERNEL_INVALID_ADDRESS);
         assert!(err_ovf.to_string().contains("overflows"));
         assert_eq!(out, Vec::new());
+    }
+
+    #[test]
+    fn apply_batch_rejects_non_monotonic_epoch_without_mutating_runs_or_epoch() {
+        let mut table = PublishedPageTable::new(MappingEpoch::new(5));
+        assert_eq!(
+            table.apply_batch(&batch(
+                6,
+                vec![VaMappingUpdate::Map {
+                    va_start: GuestVAddr::new(0x1_0000),
+                    len: ByteLen::new(0x1000),
+                    paddr: GuestPAddr::new(0x20_0000),
+                    perms: MemoryPermission::READ_WRITE,
+                }],
+            )),
+            Ok(())
+        );
+        let before = table.runs().to_vec();
+
+        // Regressing epoch with empty updates is rejected.
+        let err_back_empty = table.apply_batch(&batch(5, Vec::new())).unwrap_err();
+        assert_eq!(
+            err_back_empty,
+            PageTableError::NonMonotonicEpoch {
+                current: MappingEpoch::new(6),
+                proposed: MappingEpoch::new(5),
+            }
+        );
+        assert_eq!(
+            err_back_empty.to_result_code(),
+            ResultCode::KERNEL_INVALID_STATE
+        );
+        assert!(err_back_empty.to_string().contains("non-monotonic"));
+        assert_eq!(table.current_epoch(), MappingEpoch::new(6));
+        assert_eq!(table.runs(), before.as_slice());
+
+        // Regressing epoch with non-empty updates is rejected atomically.
+        let err_back_nonempty = table
+            .apply_batch(&batch(
+                4,
+                vec![VaMappingUpdate::Map {
+                    va_start: GuestVAddr::new(0x2_0000),
+                    len: ByteLen::new(0x1000),
+                    paddr: GuestPAddr::new(0x30_0000),
+                    perms: MemoryPermission::READ,
+                }],
+            ))
+            .unwrap_err();
+        assert_eq!(
+            err_back_nonempty,
+            PageTableError::NonMonotonicEpoch {
+                current: MappingEpoch::new(6),
+                proposed: MappingEpoch::new(4),
+            }
+        );
+        assert_eq!(table.current_epoch(), MappingEpoch::new(6));
+        assert_eq!(table.runs(), before.as_slice());
+
+        // Same epoch with non-empty updates is rejected atomically.
+        let err_same_nonempty = table
+            .apply_batch(&batch(
+                6,
+                vec![VaMappingUpdate::Unmap {
+                    va_start: GuestVAddr::new(0x1_0000),
+                    len: ByteLen::new(0x1000),
+                }],
+            ))
+            .unwrap_err();
+        assert_eq!(
+            err_same_nonempty,
+            PageTableError::NonMonotonicEpoch {
+                current: MappingEpoch::new(6),
+                proposed: MappingEpoch::new(6),
+            }
+        );
+        assert_eq!(table.current_epoch(), MappingEpoch::new(6));
+        assert_eq!(table.runs(), before.as_slice());
+
+        // Same epoch with empty updates is allowed as a no-op.
+        assert_eq!(table.apply_batch(&batch(6, Vec::new())), Ok(()));
+        assert_eq!(table.current_epoch(), MappingEpoch::new(6));
+        assert_eq!(table.runs(), before.as_slice());
+
+        // Strictly advancing epoch with empty updates advances current_epoch.
+        assert_eq!(table.apply_batch(&batch(7, Vec::new())), Ok(()));
+        assert_eq!(table.current_epoch(), MappingEpoch::new(7));
+        assert_eq!(table.runs(), before.as_slice());
     }
 }

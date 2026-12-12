@@ -10,9 +10,12 @@
 //! - [`readback`]: safe GPU → host readback landing (`WorkSeq` + `ContentEpoch` sub-range guards).
 //! - [`write_log`]: isolated per-writer `CpuWriteLog` queues drained by `Back` in order.
 //! - [`decision`]: pure coherence decision functions returning typed actions and [`DecisionReason`].
+//! - [`guest_access`]: single coherent guest-memory access contract ([`GuestMemoryAccess`]), safe
+//!   little-endian [`GuestPod`] serialization, and typed [`GuestPtr`].
 
 pub mod address_space;
 pub mod decision;
+pub mod guest_access;
 pub mod page_ledger;
 pub mod readback;
 pub mod write_log;
@@ -27,6 +30,10 @@ pub use decision::{
     CpuReadDecision, CpuReadDecisionInput, CpuWriteAction, CpuWriteDecision, CpuWriteDecisionInput,
     DecisionReason, ForeignProducerOverlap, ReadTrapMode, ReadTrapVerifyOutcome,
     decide_buffer_action, decide_cpu_read, decide_cpu_write, evaluate_read_trap_verify,
+};
+pub use guest_access::{
+    CoherenceFaultKind, GuestAccessError, GuestMemoryAccess, GuestPod, GuestPtr, KernelZeroKind,
+    PodBufferStrategy, pod_buffer_strategy,
 };
 pub use page_ledger::{
     ContentEpochClock, CpuWriteOutcome, DisarmOutcome, EmulatorWriteKind, HostMappingEligibility,

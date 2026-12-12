@@ -419,14 +419,22 @@ pub struct ImageSubresourceRange {
     pub layer_count: u32,
 }
 
+const fn span_end(base: u32, count: u32) -> u64 {
+    if count == u32::MAX {
+        u64::MAX
+    } else {
+        (base as u64).saturating_add(count as u64)
+    }
+}
+
 const fn span_overlaps(a_base: u32, a_count: u32, b_base: u32, b_count: u32) -> bool {
     if a_count == 0 || b_count == 0 {
         return false;
     }
     let a0 = a_base as u64;
-    let a1 = a0.saturating_add(a_count as u64);
+    let a1 = span_end(a_base, a_count);
     let b0 = b_base as u64;
-    let b1 = b0.saturating_add(b_count as u64);
+    let b1 = span_end(b_base, b_count);
     a0 < b1 && b0 < a1
 }
 
@@ -440,9 +448,9 @@ const fn span_contains(
         return false;
     }
     let o0 = outer_base as u64;
-    let o1 = o0.saturating_add(outer_count as u64);
+    let o1 = span_end(outer_base, outer_count);
     let i0 = inner_base as u64;
-    let i1 = i0.saturating_add(inner_count as u64);
+    let i1 = span_end(inner_base, inner_count);
     i0 >= o0 && i1 <= o1
 }
 
@@ -1878,5 +1886,57 @@ mod tests {
         tracker.close_present(f6, GpuFenceSeq::new(6)).unwrap();
         assert_eq!(tracker.completed_frames(), 2);
         assert_eq!(tracker.last_closed_frame(), Some(f6));
+    }
+
+    #[test]
+    fn subresource_range_handles_unbounded_u32_max_remaining_sentinel() {
+        let whole = ImageSubresourceRange::WHOLE_COLOR;
+        let tail_mips = ImageSubresourceRange {
+            aspects: ImageAspectMask::COLOR,
+            base_mip: 1,
+            mip_count: u32::MAX,
+            base_layer: 2,
+            layer_count: u32::MAX,
+        };
+        let high_mip = ImageSubresourceRange {
+            aspects: ImageAspectMask::COLOR,
+            base_mip: u32::MAX,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+        };
+        let finite_slice = ImageSubresourceRange {
+            aspects: ImageAspectMask::COLOR,
+            base_mip: 1,
+            mip_count: 4,
+            base_layer: 2,
+            layer_count: 3,
+        };
+        assert!(whole.contains_range(tail_mips));
+        assert!(!tail_mips.contains_range(whole));
+        assert!(tail_mips.contains_range(finite_slice));
+        assert!(!finite_slice.contains_range(tail_mips));
+        assert!(whole.intersects(high_mip));
+        assert!(high_mip.intersects(whole));
+        assert!(whole.contains_range(high_mip));
+
+        // AttachmentUse::covers_binding and PassTracker treat whole-image binding as covering
+        // non-zero-base remaining-mips/layers writes without spurious UnboundAttachmentWrite.
+        let img = ImageHandle::from_raw_parts(1, 1).unwrap();
+        let bound = AttachmentUse::whole_color(img);
+        let written = AttachmentUse::with_subresource(img, AttachmentKind::Color, tail_mips);
+        assert!(bound.covers_binding(written));
+        assert!(!written.covers_binding(bound));
+
+        let mut pass_tracker = PassTracker::new();
+        let first = pass_tracker
+            .evaluate_draw(&[bound], &[], &[written])
+            .unwrap();
+        assert!(!first.end_pass);
+        let second = pass_tracker
+            .evaluate_draw(&[bound], &[], &[written])
+            .unwrap();
+        assert!(!second.end_pass);
+        assert_eq!(pass_tracker.counters(), PassEndCounters::default());
     }
 }

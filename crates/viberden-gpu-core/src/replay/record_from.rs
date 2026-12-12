@@ -187,18 +187,17 @@ impl TraceRecorder {
         }
 
         if !sess.st.syncpoints.is_empty() {
+            let syncpoint_bytes = vec_bytes::<SyncpointState>(sess.st.syncpoints.len())
+                .and_then(|extra| to_u64(size_of::<VrTraceRecord>()).checked_add(extra))
+                .unwrap_or(u64::MAX);
+            budget.charge_bytes(syncpoint_bytes, frame_ordinal)?;
             let syncpoints = sess
                 .st
                 .syncpoints
                 .iter()
                 .map(|(&id, &value)| SyncpointState { id, value })
                 .collect();
-            push_budgeted_record(
-                &mut writer,
-                budget,
-                frame_ordinal,
-                R::SyncpointSnapshot { syncpoints },
-            )?;
+            writer.push_record(R::SyncpointSnapshot { syncpoints })?;
         }
 
         sess.ram

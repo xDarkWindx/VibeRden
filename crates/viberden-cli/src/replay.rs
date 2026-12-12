@@ -543,8 +543,19 @@ pub(crate) fn format_vulkan_init_error(ctx: &str, err: &VkBackendError) -> Strin
         VkBackendError::VulkanApi {
             op: "Entry::load", ..
         }
+        | VkBackendError::VulkanApi {
+            op: "vkCreateInstance",
+            code: -9,
+        }
+        | VkBackendError::VulkanApi {
+            op: "vkEnumeratePhysicalDevices",
+            code: -3,
+        }
         | VkBackendError::MissingBaselineFeature(
-            "physical_device_vulkan_1_3" | "VK_EXT_headless_surface" | "vulkan_1_3",
+            "physical_device_vulkan_1_3"
+            | "VK_EXT_headless_surface"
+            | "VK_KHR_surface"
+            | "vulkan_1_3",
         ) => format!(
             "{ctx}: {err} (environment error: no Vulkan 1.3+ headless ICD available; on Linux install mesa-vulkan-drivers vulkan-validationlayers)"
         ),
@@ -1511,14 +1522,38 @@ mod tests {
                 op: "Entry::load",
                 code: -3,
             },
+            VkBackendError::VulkanApi {
+                op: "vkCreateInstance",
+                code: -9,
+            },
+            VkBackendError::VulkanApi {
+                op: "vkEnumeratePhysicalDevices",
+                code: -3,
+            },
             VkBackendError::MissingBaselineFeature("physical_device_vulkan_1_3"),
             VkBackendError::MissingBaselineFeature("VK_EXT_headless_surface"),
+            VkBackendError::MissingBaselineFeature("VK_KHR_surface"),
             VkBackendError::MissingBaselineFeature("vulkan_1_3"),
         ] {
             let msg = format_vulkan_init_error("Vulkan context", &icd_err);
             assert!(msg.contains("Vulkan context:"), "got: {msg}");
             assert!(msg.contains("environment error:"), "got: {msg}");
             assert!(msg.contains("mesa-vulkan-drivers"), "got: {msg}");
+        }
+
+        // Different error codes on the same ops are not misclassified as missing ICD.
+        for non_icd in [
+            VkBackendError::VulkanApi {
+                op: "vkCreateInstance",
+                code: -1,
+            },
+            VkBackendError::VulkanApi {
+                op: "vkEnumeratePhysicalDevices",
+                code: -4,
+            },
+        ] {
+            let msg = format_vulkan_init_error("Vulkan context", &non_icd);
+            assert!(!msg.contains("environment error:"), "got: {msg}");
         }
 
         let val_msg = format_vulkan_init_error(

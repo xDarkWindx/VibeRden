@@ -708,27 +708,21 @@ fn handle_break_svc<I: IpcBridge>(
     kernel: &mut KernelState,
     ipc: &mut I,
 ) -> SvcOutcome {
-    let reason = reg_w(ctx, 0);
-    let address = reg_x(ctx, 1);
-    let size = reg_x(ctx, 2);
-    let resp = kernel.dispatch_svc(
+    let ev = BreakEvent {
+        reason: reg_w(ctx, 0),
+        address: reg_x(ctx, 1),
+        size: reg_x(ctx, 2),
+    };
+    let _ = kernel.dispatch_svc(
         caller,
         SvcRequest::Break {
-            reason,
-            address,
-            size,
+            reason: ev.reason,
+            address: ev.address,
+            size: ev.size,
         },
         None,
     );
     let _ = ipc.gaps_mut().mark_last_causal();
-    let ev = match resp.effect {
-        SvcEffect::BreakTriggered(ev) => ev,
-        _ => BreakEvent {
-            reason,
-            address,
-            size,
-        },
-    };
     SvcOutcome::GuestBreak(ev)
 }
 
@@ -1205,11 +1199,10 @@ fn handle_output_debug_string(
 
 fn find_free_kernel_map_page(kernel: &KernelState) -> Option<GuestVAddr> {
     let region = kernel.page_table().kernel_map_region();
-    let region_end = region.end()?;
     let mut cursor = region.start.get();
     let page_len = ByteLen::new(GUEST_PAGE_SIZE);
 
-    while cursor < region_end.get() {
+    while region.contains_range(GuestVAddr::new(cursor), page_len) {
         let candidate = GuestVAddr::new(cursor);
         let (info, _) = kernel.page_table().query_memory(candidate);
         if info.state() == Some(MemoryState::Free)
@@ -1850,6 +1843,7 @@ mod tests {
 
         // 0x15 CreateTransferMemory (X1=addr, X2=size, W3=perm) -> W0=res, W1=handle
         let mut ctx = CpuContext::default();
+        ctx.x[0] = u64::MAX; // must be overwritten with SUCCESS (0)
         ctx.x[1] = src_page.get();
         ctx.x[2] = GUEST_PAGE_SIZE;
         ctx.x[3] = u64::from(MemoryPermission::READ_WRITE.raw());
@@ -1868,6 +1862,14 @@ mod tests {
         .unwrap();
         assert_eq!(ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
         assert_ne!(ctx.x[1], 0);
+        assert_ne!(ctx.x[1], src_page.get());
+        let tmem_gh = u32::try_from(ctx.x[1]).unwrap();
+        assert!(
+            kernel
+                .handle_table()
+                .resolve_without_pseudo(tmem_gh)
+                .is_ok()
+        );
 
         // 0x01 SetHeapSize shrink to 0 -> publishes unmap batch + invalidates icache
         let mut ctx = CpuContext::default();
@@ -2859,6 +2861,300 @@ mod tests {
         assert_eq!(
             ctx.x[0],
             u64::from(ResultCode::KERNEL_INVALID_POINTER.raw())
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers GuestWordMemory Debug, TlsSlotAllocator boundaries, and WaitSync/DebugString exact edges"
+    )]
+    fn mutant_killers_debug_tls_boundaries_and_blocking_state_preservation() {
+        let (mut kernel, main_h, tls_va) = make_kernel_and_main();
+        let mut mem = MockMemory::default();
+        let mut host = MockHost::new();
+        let mut ipc = MockIpc::default();
+
+        // GuestWordMemory Debug formatting.
+        {
+            let gwm = GuestWordMemory::new(&mut mem);
+            assert!(format!("{gwm:?}").contains("GuestWordMemory"));
+        }
+
+        // TlsSlotAllocator::with_initial_page masks unaligned page VA, handles exact boundaries
+        // (7, 8, 9), and release_slot returns the slot for immediate reuse without mapping.
+        let base_page = kernel.page_table().kernel_map_region().start;
+        let unaligned_va = base_page
+            .checked_add(ByteLen::new(TLS_SLOT_SIZE as u64))
+            .unwrap();
+        let mut alloc7 = TlsSlotAllocator::with_initial_page(unaligned_va, 7);
+        let slot7 = alloc7
+            .allocate_slot(&mut kernel, &mut host)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            slot7,
+            base_page
+                .checked_add(ByteLen::new(7_u64.saturating_mul(TLS_SLOT_SIZE as u64)))
+                .unwrap()
+        );
+        assert_eq!(host.published_batches.len(), 0);
+        alloc7.release_slot(slot7);
+        assert_eq!(
+            alloc7
+                .allocate_slot(&mut kernel, &mut host)
+                .unwrap()
+                .unwrap(),
+            slot7
+        );
+        assert_eq!(host.published_batches.len(), 0);
+
+        let mut alloc8 = TlsSlotAllocator::with_initial_page(base_page, 8);
+        let mapped_p0 = alloc8
+            .allocate_slot(&mut kernel, &mut host)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mapped_p0, base_page);
+        assert_eq!(host.published_batches.len(), 1);
+
+        let mut alloc9 = TlsSlotAllocator::with_initial_page(base_page, 9);
+        let mapped_p1 = alloc9
+            .allocate_slot(&mut kernel, &mut host)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            mapped_p1,
+            base_page
+                .checked_add(ByteLen::new(GUEST_PAGE_SIZE))
+                .unwrap()
+        );
+        assert_eq!(host.published_batches.len(), 2);
+
+        // CreateThread exact boundary priority == 63 succeeds.
+        let mut tls_alloc = alloc9;
+        let mut ctx = CpuContext::default();
+        ctx.x[1] = HOS_ASLR_START_39 + 0x300;
+        ctx.x[3] = 0x2002_0000;
+        ctx.x[4] = 63;
+        ctx.x[5] = 0;
+        let out63 = handle_svc(
+            u16::from(SvcId::CreateThread.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert!(matches!(out63, SvcOutcome::ThreadCreated { .. }));
+        assert_eq!(ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
+
+        // WaitSynchronization: count == 0 with unmapped pointer does NOT read guest RAM.
+        let mut ctx = CpuContext::default();
+        ctx.x[1] = 0xDEAD_0000;
+        ctx.x[2] = 0;
+        ctx.x[3] = 0;
+        handle_svc(
+            u16::from(SvcId::WaitSynchronization.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.x[0], u64::from(ResultCode::KERNEL_TIMED_OUT.raw()));
+
+        // WaitSynchronization: exact count == MAX_WAIT_HANDLES (0x40) succeeds.
+        let ev_obj = kernel.create_event_object(true).unwrap();
+        let ev_gh = kernel.insert_ipc_handle(ev_obj).unwrap();
+        let arr_va = GuestVAddr::new(0x6100_0000);
+        mem.map_zeroed(arr_va, MAX_WAIT_HANDLES.saturating_mul(4));
+        for i in 0..MAX_WAIT_HANDLES {
+            let off = (i as u64).saturating_mul(4);
+            mem.write_raw(
+                arr_va.checked_add(ByteLen::new(off)).unwrap(),
+                &ev_gh.raw().to_le_bytes(),
+            );
+        }
+        let mut ctx = CpuContext::default();
+        ctx.x[1] = arr_va.get();
+        ctx.x[2] = MAX_WAIT_HANDLES as u64;
+        ctx.x[3] = 0;
+        handle_svc(
+            u16::from(SvcId::WaitSynchronization.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
+        assert_eq!(ctx.x[1], 0);
+
+        // OutputDebugString: len == 0 with unmapped pointer succeeds without reading RAM.
+        let mut ctx = CpuContext::default();
+        ctx.x[0] = 0xDEAD_0000;
+        ctx.x[1] = 0;
+        handle_svc(
+            u16::from(SvcId::OutputDebugString.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers non-blocking ArbitrateLock error, blocking X0 preservation, and SignalProcessWideKey wakeup"
+    )]
+    fn mutant_killers_user_mutex_nonblocking_and_condvar_signal_wakeup() {
+        let (mut kernel, main_h, tls_va) = make_kernel_and_main();
+        let mut mem = MockMemory::default();
+        let mut host = MockHost::new();
+        let mut ipc = MockIpc::default();
+        let mut tls_alloc = TlsSlotAllocator::new();
+
+        let mutex_va = GuestVAddr::new(0x6200_0000);
+        let cv_va = GuestVAddr::new(0x6200_0004);
+        mem.map_zeroed(mutex_va, 8);
+        mem.write_raw(mutex_va, &0x0001_0001_u32.to_le_bytes());
+
+        // Non-blocking ArbitrateLock error (misaligned address) MUST write W0 = KERNEL_INVALID_ADDRESS.
+        let mut ctx = CpuContext::default();
+        ctx.x[0] = 0x0001_0001;
+        ctx.x[1] = mutex_va.get().saturating_add(1);
+        ctx.x[2] = 0x0002_0002;
+        handle_svc(
+            u16::from(SvcId::ArbitrateLock.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            ctx.x[0],
+            u64::from(ResultCode::KERNEL_INVALID_ADDRESS.raw())
+        );
+
+        // Blocking WaitProcessWideKeyAtomic preserves ctx.x[0] (not overwritten to 0),
+        // and SignalProcessWideKey actually wakes the blocked thread and clears *cv_va.
+        let mut ctx = CpuContext::default();
+        ctx.x[0] = mutex_va.get();
+        ctx.x[1] = cv_va.get();
+        ctx.x[2] = 0x0001_0001;
+        ctx.x[3] = u64::MAX; // infinite wait
+        handle_svc(
+            u16::from(SvcId::WaitProcessWideKeyAtomic.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.x[0], mutex_va.get()); // preserved while blocked!
+        assert_eq!(
+            kernel
+                .objects()
+                .get(main_h)
+                .unwrap()
+                .as_thread()
+                .unwrap()
+                .state,
+            ThreadState::WaitingCondVar
+        );
+
+        let mut sig_ctx = CpuContext::default();
+        sig_ctx.x[0] = cv_va.get();
+        sig_ctx.x[1] = 1;
+        handle_svc(
+            u16::from(SvcId::SignalProcessWideKey.as_u8()),
+            main_h,
+            tls_va,
+            &mut sig_ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(sig_ctx.x[0], cv_va.get()); // void return preserves X0
+        assert_eq!(mem.read_u32_raw(cv_va), 0);
+        assert_eq!(
+            kernel
+                .objects()
+                .get(main_h)
+                .unwrap()
+                .as_thread()
+                .unwrap()
+                .state,
+            ThreadState::Running
+        );
+
+        // Blocking ArbitrateLock preserves ctx.x[0] (not overwritten to 0).
+        mem.write_raw(mutex_va, &0x0009_0009_u32.to_le_bytes());
+        let mut lock_ctx = CpuContext::default();
+        lock_ctx.x[0] = 0x0009_0009;
+        lock_ctx.x[1] = mutex_va.get();
+        lock_ctx.x[2] = 0x0001_0001;
+        handle_svc(
+            u16::from(SvcId::ArbitrateLock.as_u8()),
+            main_h,
+            tls_va,
+            &mut lock_ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(lock_ctx.x[0], 0x0009_0009); // preserved while blocked!
+        assert_eq!(
+            kernel
+                .objects()
+                .get(main_h)
+                .unwrap()
+                .as_thread()
+                .unwrap()
+                .state,
+            ThreadState::WaitingMutex
         );
     }
 }

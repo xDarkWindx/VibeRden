@@ -547,7 +547,7 @@ where
             let executed = initial_budget.saturating_sub(self.env.ticks_remaining());
             total_steps = total_steps.saturating_add(executed);
             let tick_delta = executed.saturating_mul(self.config.ticks_per_step);
-            if tick_delta > 0 {
+            if tick_delta != 0 {
                 let _ = self.kernel.advance_ticks(tick_delta);
             }
             if let Some(ts) = self.threads.get_mut(&next_handle) {
@@ -1211,8 +1211,10 @@ mod tests {
         ctx: CpuContext,
         interrupts: CpuInterruptController,
         clear_exclusive_calls: u32,
+        take_interrupt_calls: u32,
         icache_ranges: Vec<(GuestVAddr, ByteLen)>,
         icache_clears: u32,
+        next_interrupt: Option<viberden_types::ActiveInterrupts>,
     }
 
     impl MiniA64Core {
@@ -1221,12 +1223,17 @@ mod tests {
                 ctx: CpuContext::default(),
                 interrupts: CpuInterruptController::new(None),
                 clear_exclusive_calls: 0,
+                take_interrupt_calls: 0,
                 icache_ranges: Vec::new(),
                 icache_clears: 0,
+                next_interrupt: None,
             }
         }
 
         fn exec_one(&mut self, env: &mut MockRunnerEnv) -> HaltReason {
+            if let Some(active) = self.next_interrupt.take() {
+                return HaltReason::Interrupt(active);
+            }
             let pc = self.ctx.pc;
             let word = match env.read_code(pc) {
                 Ok(w) => w,
@@ -1326,6 +1333,7 @@ mod tests {
             &mut self,
             mask: InterruptMask,
         ) -> Result<InterruptMask, InterruptControlError> {
+            self.take_interrupt_calls = self.take_interrupt_calls.saturating_add(1);
             self.interrupts.take(mask)
         }
 
@@ -2079,6 +2087,13 @@ mod tests {
             .resolve_without_pseudo(guest_handle)
             .unwrap();
         assert_eq!(machine.thread_state(child_h).unwrap().ctx.x[0], 0xCAFE_1234);
+        assert_eq!(machine.thread_state(child_h).unwrap().ctx.sp, 0x3000_0000);
+        let child_tls = machine.thread_state(child_h).unwrap().tls_va.get();
+        assert_ne!(child_tls, 0);
+        assert_eq!(
+            machine.thread_state(child_h).unwrap().ctx.tpidrro_el0,
+            child_tls
+        );
 
         // Start child and run to ExitProcess.
         let _ = machine.kernel_mut().dispatch_svc(
@@ -2091,5 +2106,151 @@ mod tests {
         let r2 = machine.run_until_stop(50).unwrap();
         assert_eq!(r2.stop_reason, StopReason::ProcessExited);
         assert_eq!(machine.thread_state(child_h).unwrap().ctx.x[10], 1);
+    }
+
+    #[test]
+    fn runner_error_display_source_and_machine_debug_accessors() {
+        use crate::page_table::PageTableError;
+        use std::error::Error as _;
+
+        let dummy = KernelObjectHandle::from_raw_parts(0, 1).unwrap();
+        let with_source = [
+            RunnerError::from(CpuStateError::InvalidState),
+            RunnerError::from(CpuControlError::InvalidState),
+            RunnerError::from(InterruptControlError::NotEdgeTriggered {
+                invalid_bits: InterruptMask::PAUSE,
+            }),
+            RunnerError::from(PageTableError::EmptyRange),
+        ];
+        for err in &with_source {
+            assert_ne!(err.to_string(), "");
+            assert!(err.source().is_some());
+        }
+
+        let without_source = [
+            RunnerError::Kernel(ResultCode::KERNEL_INVALID_HANDLE),
+            RunnerError::MappingPublish(String::from("publish failed")),
+            RunnerError::MissingThread(dummy),
+            RunnerError::InvalidConfig("bad config"),
+        ];
+        for err in &without_source {
+            assert_ne!(err.to_string(), "");
+            assert!(err.source().is_none());
+        }
+
+        let entry = GuestVAddr::new(HOS_ASLR_START_39);
+        let mut env = MockRunnerEnv::new();
+        env.load_code(entry, &[OP_NOP, OP_NOP, OP_NOP]);
+        let (mut machine, main_h) = build_machine(entry, env, RunnerConfig::default());
+        assert_eq!(machine.active_thread(), None);
+        assert!(format!("{machine:?}").contains("GuestMachine"));
+
+        machine.set_single_step(true);
+        assert!(machine.config().single_step);
+        let report = machine.run_until_stop(1).unwrap();
+        assert_eq!(report.stop_reason, StopReason::StepLimitReached);
+        assert_eq!(machine.active_thread(), Some(main_h));
+    }
+
+    #[test]
+    fn quantum_does_not_rotate_before_expiry_and_interrupt_edge_handling() {
+        use viberden_types::ActiveInterrupts;
+
+        // Two runnable threads with quantum=4 in single_step mode: running 2 steps must NOT
+        // rotate away from core 0 before remaining_quantum reaches 0.
+        let pc_a = GuestVAddr::new(HOS_ASLR_START_39);
+        let pc_b = GuestVAddr::new(HOS_ASLR_START_39 + 0x100);
+        let mut env = MockRunnerEnv::new();
+        env.load_code(pc_a, &[OP_NOP, OP_NOP, OP_NOP, OP_NOP]);
+        env.load_code(pc_b, &[OP_ADD_X10_1, OP_ADD_X10_1]);
+
+        let (mut machine, main_h) = build_machine(
+            pc_a,
+            env,
+            RunnerConfig {
+                quantum_ticks: 4,
+                single_step: true,
+                ..RunnerConfig::default()
+            },
+        );
+        let worker_ctx = CpuContext {
+            pc: pc_b,
+            sp: 0x3000_0000,
+            tpidrro_el0: 0x4000_0200,
+            ..CpuContext::default()
+        };
+        let (worker_h, _) = spawn_extra_thread(&mut machine, pc_b, 44, 1, worker_ctx);
+
+        let r = machine.run_until_stop(2).unwrap();
+        assert_eq!(r.stop_reason, StopReason::StepLimitReached);
+        assert_eq!(machine.active_thread(), Some(main_h));
+        assert_eq!(machine.thread_state(worker_h).unwrap().ctx.x[10], 0);
+
+        // Edge interrupt (IRQ) calls take_interrupt once and continues; PAUSE stops without
+        // calling take_interrupt on empty edge mask.
+        let entry = GuestVAddr::new(HOS_ASLR_START_39);
+        let mut env_irq = MockRunnerEnv::new();
+        env_irq.load_code(entry, &[op_svc(u16::from(SvcId::ExitProcess.as_u8()))]);
+        let (mut m_irq, _) = build_machine(entry, env_irq, RunnerConfig::default());
+        m_irq.core.next_interrupt = ActiveInterrupts::new(InterruptMask::IRQ);
+        let rep_irq = m_irq.run_until_stop(10).unwrap();
+        assert_eq!(rep_irq.stop_reason, StopReason::ProcessExited);
+        assert_eq!(m_irq.core().take_interrupt_calls, 1);
+
+        let mut env_pause = MockRunnerEnv::new();
+        env_pause.load_code(entry, &[OP_NOP]);
+        let (mut m_pause, _) = build_machine(entry, env_pause, RunnerConfig::default());
+        let pause = ActiveInterrupts::new(InterruptMask::PAUSE).unwrap();
+        m_pause.core.next_interrupt = Some(pause);
+        let rep_pause = m_pause.run_until_stop(10).unwrap();
+        assert_eq!(rep_pause.stop_reason, StopReason::Interrupted(pause));
+        assert_eq!(m_pause.core().take_interrupt_calls, 0);
+    }
+
+    #[test]
+    fn runner_svc_host_forwards_heap_alloc_publish_and_icache_invalidation() {
+        use crate::page_table::HOS_REGION_ALIGNMENT;
+
+        let entry = GuestVAddr::new(HOS_ASLR_START_39);
+        let mut env = MockRunnerEnv::new();
+        // Step 1: SetHeapSize(2 MiB) -> alloc_physical + zero_physical + publish_batch.
+        // Step 2: SetHeapSize(0) -> shrink -> publish_batch + invalidate_icache_range.
+        // Step 3: ExitProcess.
+        env.load_code(
+            entry,
+            &[
+                op_svc(u16::from(SvcId::SetHeapSize.as_u8())),
+                op_svc(u16::from(SvcId::SetHeapSize.as_u8())),
+                op_svc(u16::from(SvcId::ExitProcess.as_u8())),
+            ],
+        );
+
+        let (mut machine, main_h) = build_machine(
+            entry,
+            env,
+            RunnerConfig {
+                single_step: true,
+                ..RunnerConfig::default()
+            },
+        );
+        machine.threads.get_mut(&main_h).unwrap().ctx.x[1] = HOS_REGION_ALIGNMENT;
+        let r1 = machine.run_until_stop(1).unwrap();
+        assert_eq!(r1.stop_reason, StopReason::StepLimitReached);
+        assert_eq!(
+            machine.thread_state(main_h).unwrap().ctx.x[0],
+            u64::from(ResultCode::SUCCESS.raw())
+        );
+        assert_eq!(machine.publisher().batches.len(), 1);
+        let heap_base = GuestVAddr::new(machine.thread_state(main_h).unwrap().ctx.x[1]);
+
+        // Shrink heap back to 0 -> triggers publish_batch AND core.invalidate_cache_range.
+        machine.core.ctx.x[1] = 0;
+        let r2 = machine.run_until_stop(10).unwrap();
+        assert_eq!(r2.stop_reason, StopReason::ProcessExited);
+        assert_eq!(machine.publisher().batches.len(), 2);
+        assert_eq!(
+            machine.core().icache_ranges,
+            vec![(heap_base, ByteLen::new(HOS_REGION_ALIGNMENT))]
+        );
     }
 }

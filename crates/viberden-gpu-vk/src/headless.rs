@@ -1527,6 +1527,7 @@ mod tests {
                 packets: vec![mk_present(2, img, full32, 32, 32)],
             }],
             pass_counters: PassEndCounters::default(),
+            vb_alias_scan_stats: viberden_gpu_core::VbAliasScanStats::default(),
             recorded_trace: None,
         };
         assert_eq!(
@@ -2733,5 +2734,224 @@ mod tests {
         assert_eq!((resized.width, resized.height), (10, 8));
         assert_eq!(resized.rgba_bytes.len(), 10 * 8 * 4);
         assert_eq!(r.finish().unwrap().error_count, 0);
+    }
+
+    fn c1_half_tri_bytes(right_half: bool, color: [f32; 4]) -> Vec<u8> {
+        let (x0, x1) = if right_half {
+            (0.05, 0.95)
+        } else {
+            (-0.95, -0.05)
+        };
+        let v = [
+            QuadVertex {
+                pos_ndc: [x0, -0.95],
+                color_rgba: color,
+            },
+            QuadVertex {
+                pos_ndc: [x1, -0.95],
+                color_rgba: color,
+            },
+            QuadVertex {
+                pos_ndc: [x0, 0.95],
+                color_rgba: color,
+            },
+        ];
+        encode_quad_vertices_le(&v)
+    }
+
+    fn init_c1_vk_writer(
+        s: viberden_types::AddressSpaceHandle,
+        c: viberden_types::ChannelHandle,
+        both: &[u8],
+        blue_right: &[u8],
+    ) -> viberden_gpu_core::VrTraceWriter {
+        use viberden_gpu_core::{
+            AddressSpaceKind, VrTraceMetadata, VrTraceRecord, VrTraceWriter,
+            encode_clear_color_words, encode_draw_quad_words, encode_set_target_words,
+        };
+        use viberden_types::{
+            ByteLen, GUEST_PAGE_SIZE, GpuVAddr, GuestPAddr, Platform, TitleId, WorkSeq,
+        };
+        let meta = VrTraceMetadata {
+            platform: Platform::Switch1,
+            title_id: TitleId::new(0x0100_0000_0000_00C1),
+            trace_revision: 1,
+            producer_build: String::from("test-c1-vk"),
+            memory_layout: String::from("4gb"),
+            effective_policies: String::from("read_trap=exact"),
+            surface_width: 16,
+            surface_height: 16,
+        };
+        let mut w = VrTraceWriter::new(meta, VrTraceLimits::default()).unwrap();
+        w.push_record(VrTraceRecord::AddressSpaceCreate {
+            space: s,
+            kind: AddressSpaceKind::Gmmu,
+            address_bits: 40,
+        })
+        .unwrap();
+        for (va, pa) in [(0x10_0000, 0x1000), (0x20_0000, 0x1_0000)] {
+            w.push_record(VrTraceRecord::GmmuMap {
+                space: s,
+                gpu_va: GpuVAddr::new(va),
+                paddr: GuestPAddr::new(pa),
+                len: ByteLen::new(GUEST_PAGE_SIZE),
+            })
+            .unwrap();
+        }
+        w.push_record(VrTraceRecord::ChannelCreate {
+            channel: c,
+            address_space: s,
+        })
+        .unwrap();
+        w.push_snapshot_memory(GuestPAddr::new(0x1000), both)
+            .unwrap();
+        w.push_snapshot_memory(GuestPAddr::new(0x2000), blue_right)
+            .unwrap();
+        w.end_snapshot().unwrap();
+        let mut sub1 = Vec::new();
+        sub1.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x20_0000), 16, 16));
+        sub1.extend_from_slice(&encode_clear_color_words([0.0, 0.0, 0.0, 1.0]));
+        sub1.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x10_0000), 3));
+        w.push_record(VrTraceRecord::GpuSubmit {
+            channel: c,
+            work_seq: WorkSeq::new(1),
+            gpfifo_entries: Vec::new(),
+            inline_words: sub1,
+        })
+        .unwrap();
+        w
+    }
+
+    fn build_c1_vk_case(case: u8) -> viberden_gpu_core::VrTraceDocument {
+        use viberden_gpu_core::{
+            PresentLayer, SurfaceBacking, SurfaceMemoryLayout, VrTraceRecord,
+            encode_clear_color_words, encode_draw_quad_words,
+        };
+        use viberden_types::{
+            AddressSpaceHandle, ByteLen, ChannelHandle, GUEST_PAGE_SIZE, GpuVAddr, GuestPAddr,
+            WorkSeq,
+        };
+
+        let s = AddressSpaceHandle::from_raw_parts(0, 1).unwrap();
+        let c = ChannelHandle::from_raw_parts(0, 1).unwrap();
+        let red_left = c1_half_tri_bytes(false, [1.0, 0.0, 0.0, 1.0]);
+        let green_right = c1_half_tri_bytes(true, [0.0, 1.0, 0.0, 1.0]);
+        let blue_right = c1_half_tri_bytes(true, [0.0, 0.0, 1.0, 1.0]);
+        let mut both = red_left;
+        both.extend_from_slice(&green_right);
+        let mut w = init_c1_vk_writer(s, c, &both, &blue_right);
+
+        let second_vc = match case {
+            0 => 3,
+            1 => {
+                w.push_record(VrTraceRecord::CpuWrite {
+                    work_seq: WorkSeq::new(1),
+                    paddr: GuestPAddr::new(0x1000),
+                    bytes: green_right,
+                })
+                .unwrap();
+                3
+            }
+            2 => {
+                w.push_record(VrTraceRecord::GmmuMap {
+                    space: s,
+                    gpu_va: GpuVAddr::new(0x10_0000),
+                    paddr: GuestPAddr::new(0x2000),
+                    len: ByteLen::new(GUEST_PAGE_SIZE),
+                })
+                .unwrap();
+                3
+            }
+            _ => 6,
+        };
+        w.push_record(VrTraceRecord::GpuSubmit {
+            channel: c,
+            work_seq: WorkSeq::new(2),
+            gpfifo_entries: Vec::new(),
+            inline_words: encode_draw_quad_words(GpuVAddr::new(0x10_0000), second_vc).to_vec(),
+        })
+        .unwrap();
+        let layer = PresentLayer {
+            backing: SurfaceBacking::GpuVirtual {
+                address_space: s,
+                gpu_va: GpuVAddr::new(0x20_0000),
+            },
+            layout: SurfaceMemoryLayout::Linear { stride_bytes: 64 },
+            width: 16,
+            height: 16,
+            format: PixelFormat::Rgba8Unorm,
+            crop: SurfaceRect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+            },
+            transform: PresentTransform::Identity,
+        };
+        w.push_record(VrTraceRecord::Present {
+            frame_id: FrameId::new(1),
+            layers: vec![layer],
+            fences: Vec::new(),
+        })
+        .unwrap();
+        if case == 0 {
+            let mut f2 = Vec::new();
+            f2.extend_from_slice(&encode_clear_color_words([0.0, 0.0, 0.0, 1.0]));
+            f2.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x10_0000), 3));
+            w.push_record(VrTraceRecord::GpuSubmit {
+                channel: c,
+                work_seq: WorkSeq::new(3),
+                gpfifo_entries: Vec::new(),
+                inline_words: f2,
+            })
+            .unwrap();
+            w.push_record(VrTraceRecord::Present {
+                frame_id: FrameId::new(2),
+                layers: vec![layer],
+                fences: Vec::new(),
+            })
+            .unwrap();
+        }
+        w.push_record(VrTraceRecord::End).unwrap();
+        w.finish().unwrap()
+    }
+
+    #[test]
+    fn c1_vulkan_pixels_verify_upload_reuse_new_cb_rebind_cpu_write_remap_and_larger_read() {
+        let px = |rgba: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 16 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+
+        for case in 0..4_u8 {
+            let outcome = TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document(&build_c1_vk_case(case))
+                .unwrap();
+            let mut r = VkHeadlessRenderer::new(val_ctx()).unwrap();
+            let summary = r.render_replay_outcome(&outcome).unwrap();
+            let f1 = &summary.frames[0];
+            assert_eq!(px(&f1.rgba_bytes, 2, 4), [255, 0, 0, 255], "case={case}");
+            match case {
+                0 => {
+                    assert_eq!(r.recorder().rebinds_after_reset(), 2);
+                    assert_eq!(px(&f1.rgba_bytes, 10, 4), [0, 0, 0, 255]);
+                    assert_eq!(px(&summary.frames[1].rgba_bytes, 2, 4), [255, 0, 0, 255]);
+                }
+                1 | 3 => {
+                    assert_eq!(px(&f1.rgba_bytes, 10, 4), [0, 255, 0, 255], "case={case}");
+                }
+                _ => {
+                    assert_eq!(px(&f1.rgba_bytes, 10, 4), [0, 0, 255, 255]);
+                }
+            }
+            let report = r.finish().unwrap();
+            assert_eq!(report.error_count, 0, "case={case}: {:?}", report.messages);
+            assert_eq!(
+                report.warning_count, 0,
+                "case={case}: {:?}",
+                report.messages
+            );
+        }
     }
 }

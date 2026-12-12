@@ -11,13 +11,14 @@ pub use viberden_policy::PresentFilterMode;
 
 pub use pipeline::{
     AttachmentKind, AttachmentUse, BufferUsage, ColorSpace, DepthConvention, GpuOp, GpuOpKind,
-    GpuVAddrRange, LateOperand, MAX_TARGET_DIMENSION, PassEndCounters, PassEndReason,
-    PassHazardDecision, PassTracker, PipelineError, PipelineKind, PresentLifecycleTracker,
-    PresentPacket, PresentPhase, QUAD_VERTEX_STRIDE_BYTES, QuadVertex, RenderPacket,
-    TemporalCameraParams, TemporalUpscaleInputs,
+    GpuVAddrRange, ImageAspectMask, ImageSubresourceRange, LateOperand, MAX_TARGET_DIMENSION,
+    PassEndCounters, PassEndReason, PassHazardDecision, PassTracker, PipelineError, PipelineKind,
+    PresentLifecycleTracker, PresentPacket, PresentPhase, QUAD_VERTEX_STRIDE_BYTES, QuadVertex,
+    RenderPacket, TemporalCameraParams, TemporalUpscaleInputs,
 };
 pub use replay::{
     RecordFromConfig, ReplayFramePackets, ReplayLimits, ReplayOutcome, TraceReplaySession,
+    VbAliasScanStats,
 };
 pub use synthetic::{
     BoundTarget, FrontDecoder, MAX_SYNTHETIC_QUAD_VERTICES, REG_TARGET_GPU_VA_HI,

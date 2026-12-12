@@ -13,16 +13,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use viberden_memory_model::{DEFAULT_MAX_MAPPINGS, GmmuAddressSpace, MappingEpochClock};
 use viberden_policy::PresentFilterMode;
 use viberden_types::{
-    AddressSpaceDomain, AddressSpaceHandle, BufferDomain, ByteLen, ChannelDomain, ChannelHandle,
-    DepTicket, FrameId, GpuVAddr, GuestPAddr, Handle, ImageDomain, ImageHandle, PipelineDomain,
-    SlotMap, WorkSeq,
+    AddressSpaceDomain, AddressSpaceHandle, BufferDomain, BufferHandle, ByteLen, ChannelDomain,
+    ChannelHandle, DepTicket, FrameId, GpuVAddr, GuestPAddr, Handle, ImageDomain, ImageHandle,
+    PipelineDomain, SlotMap, WorkSeq,
 };
 
 pub use ram::ReplayLimits;
 pub use record_from::RecordFromConfig;
 
 use crate::pipeline::{
-    AttachmentKind, AttachmentUse, BufferUsage, GpuOpKind, PassEndCounters, PassTracker,
+    AttachmentUse, BufferUsage, GpuOp, GpuOpKind, GpuVAddrRange, PassEndCounters, PassTracker,
     PipelineError as E, PipelineKind, PresentLifecycleTracker, PresentPacket,
     QUAD_VERTEX_STRIDE_BYTES, RenderPacket as P,
 };
@@ -31,11 +31,25 @@ use crate::vrtrace::{
     AddressSpaceKind, EngineState, PixelFormat, PresentLayer, PresentTransform, SurfaceBacking,
     SurfaceMemoryLayout, VrTraceDocument, VrTraceRecord, Xxh3Hash128,
 };
-use ram::{GuestSparseRam, backing_has_internal_overlap, backings_overlap, resolve_mapped_backing};
+use ram::{
+    GuestSparseRam, backing_has_internal_overlap, backings_overlap, backings_overlap_counted,
+    resolve_mapped_backing,
+};
 use record_from::TraceRecorder;
 
 const UNKNOWN_SPACE: E = E::ResourceError("unknown address_space");
 const UNKNOWN_CHANNEL: E = E::ResourceError("unknown channel");
+
+/// Diagnostic counters for vertex-buffer vs GPU-image physical alias scans.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VbAliasScanStats {
+    /// Number of vertex-buffer alias checks executed.
+    pub checks: u64,
+    /// Total cached images examined across all checks.
+    pub images_scanned: u64,
+    /// Total physical segment pairs compared across all checks.
+    pub segments_compared: u64,
+}
 
 /// Ordered [`crate::pipeline::RenderPacket`] batch produced for a single presented frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +63,7 @@ pub struct ReplayFramePackets {
 pub struct ReplayOutcome {
     pub frames: Vec<ReplayFramePackets>,
     pub pass_counters: PassEndCounters,
+    pub vb_alias_scan_stats: VbAliasScanStats,
     pub recorded_trace: Option<VrTraceDocument>,
     #[cfg(test)]
     pub(crate) image_backings: BTreeMap<ImageHandle, Vec<(GuestPAddr, ByteLen)>>,
@@ -64,10 +79,7 @@ const fn cap_err(field: &'static str, limit: u32) -> E {
 }
 
 const fn color_att(image: ImageHandle) -> AttachmentUse {
-    AttachmentUse {
-        image,
-        kind: AttachmentKind::Color,
-    }
+    AttachmentUse::whole_color(image)
 }
 
 #[derive(Debug)]
@@ -145,6 +157,35 @@ struct ChannelState {
     decoder: FrontDecoder,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveUploadProof {
+    segments: Vec<(GuestPAddr, ByteLen)>,
+    packet_index: usize,
+}
+
+impl ActiveUploadProof {
+    fn matches(
+        &self,
+        buffer: BufferHandle,
+        offset_bytes: u64,
+        segments: &[(GuestPAddr, ByteLen)],
+        frame_packets: &[P],
+        vb_data: &[u8],
+    ) -> bool {
+        if self.segments.as_slice() != segments {
+            return false;
+        }
+        matches!(
+            frame_packets.get(self.packet_index),
+            Some(P::UploadBuffer {
+                buffer: pkt_buf,
+                offset_bytes: pkt_off,
+                data,
+            }) if *pkt_buf == buffer && *pkt_off == offset_bytes && data.as_ref() == vb_data
+        )
+    }
+}
+
 #[derive(Debug, Default)]
 struct ReplayState {
     space_map: BTreeMap<AddressSpaceHandle, AddressSpaceHandle>,
@@ -158,7 +199,9 @@ struct ReplayState {
     cpu_dirty_images: BTreeSet<ImageHandle>,
     pre_cut_images: BTreeSet<ImageHandle>,
     recorder_active: bool,
-    pass_open: bool,
+    open_pass_target: Option<ImageHandle>,
+    active_upload: Option<ActiveUploadProof>,
+    vb_alias_scan_stats: VbAliasScanStats,
     frame_packets: Vec<P>,
     completed_frames: Vec<ReplayFramePackets>,
     syncpoints: BTreeMap<u32, u64>,
@@ -283,6 +326,7 @@ impl TraceReplaySession {
         Ok(ReplayOutcome {
             frames: self.st.completed_frames,
             pass_counters: self.st.pass_tracker.counters(),
+            vb_alias_scan_stats: self.st.vb_alias_scan_stats,
             recorded_trace,
             #[cfg(test)]
             image_backings,
@@ -313,15 +357,17 @@ impl TraceReplaySession {
         self.st.channel_map.get(&h).copied().ok_or(UNKNOWN_CHANNEL)
     }
 
-    fn push_packet(&mut self, pkt: P) -> Result<(), E> {
+    fn push_packet(&mut self, pkt: P) -> Result<usize, E> {
         let next = self.st.frame_packets.len().saturating_add(1);
         if next > self.limits.max_packets_per_frame {
+            self.st.active_upload = None;
             let act = u64::try_from(next).unwrap_or(u64::MAX);
             let lim = u64::try_from(self.limits.max_packets_per_frame).unwrap_or(u64::MAX);
             return Err(E::ReplayLimitExceeded("max_packets_per_frame", act, lim));
         }
+        let idx = self.st.frame_packets.len();
         self.st.frame_packets.push(pkt);
-        Ok(())
+        Ok(idx)
     }
 
     fn lookup_image_handle(&self, key: &ImageBackingKey) -> Result<Option<ImageHandle>, E> {
@@ -351,11 +397,23 @@ impl TraceReplaySession {
         self.images.get_or_insert(key)
     }
 
-    fn backing_intersects_gpu_image(&self, segs: &[(GuestPAddr, ByteLen)]) -> bool {
-        self.images
-            .by_key
-            .keys()
-            .any(|key| backings_overlap(&key.segments, segs))
+    fn backing_intersects_gpu_image(&mut self, segs: &[(GuestPAddr, ByteLen)]) -> bool {
+        self.st.vb_alias_scan_stats.checks = self.st.vb_alias_scan_stats.checks.saturating_add(1);
+        for key in self.images.by_key.keys() {
+            self.st.vb_alias_scan_stats.images_scanned =
+                self.st.vb_alias_scan_stats.images_scanned.saturating_add(1);
+            let mut compared = 0_u64;
+            let hit = backings_overlap_counted(&key.segments, segs, &mut compared);
+            self.st.vb_alias_scan_stats.segments_compared = self
+                .st
+                .vb_alias_scan_stats
+                .segments_compared
+                .saturating_add(compared);
+            if hit {
+                return true;
+            }
+        }
+        false
     }
 
     fn mark_cpu_dirty_images(&mut self, paddr: GuestPAddr, len: usize) {
@@ -376,7 +434,7 @@ impl TraceReplaySession {
     ) -> Result<(), E> {
         if is_new {
             let (width, height, format) = (t.width, t.height, PixelFormat::Rgba8Unorm);
-            self.push_packet(P::CreateImage {
+            let _ = self.push_packet(P::CreateImage {
                 handle,
                 width,
                 height,
@@ -387,9 +445,8 @@ impl TraceReplaySession {
     }
 
     fn close_open_pass_packets(&mut self) -> Result<(), E> {
-        if self.st.pass_open {
-            self.st.pass_open = false;
-            self.push_packet(P::EndRenderPass)?;
+        if self.st.open_pass_target.take().is_some() {
+            let _ = self.push_packet(P::EndRenderPass)?;
         }
         Ok(())
     }
@@ -397,13 +454,13 @@ impl TraceReplaySession {
     fn flush_pending_clear_packets(&mut self) -> Result<(), E> {
         if let Some((target, t, color)) = self.st.pending_clear.take() {
             let (width, height, clear_color) = (t.width, t.height, Some(color));
-            self.push_packet(P::BeginRenderPass {
+            let _ = self.push_packet(P::BeginRenderPass {
                 target,
                 width,
                 height,
                 clear_color,
             })?;
-            self.push_packet(P::EndRenderPass)?;
+            let _ = self.push_packet(P::EndRenderPass)?;
         }
         Ok(())
     }
@@ -584,43 +641,105 @@ impl TraceReplaySession {
             st.decoder.finish_submit()?;
             (st.local_space, ops)
         };
-        for op in ops {
-            match op.kind {
-                GpuOpKind::ClearColor {
-                    target,
-                    width,
-                    height,
-                    color_rgba,
-                } => {
-                    let t = BoundTarget {
-                        gpu_va: target,
-                        width,
-                        height,
-                    };
-                    self.handle_clear(sp, t, color_rgba)?;
-                }
-                GpuOpKind::DrawQuad {
-                    target,
-                    width,
-                    height,
-                    vertex_gpu_va,
-                    vertex_count,
-                } => {
-                    let t = BoundTarget {
-                        gpu_va: target,
-                        width,
-                        height,
-                    };
-                    self.handle_draw(sp, t, vertex_gpu_va, vertex_count)?;
-                }
+        for op in &ops {
+            if let Err(err) = self.consume_gpu_op(sp, op) {
+                self.st.active_upload = None;
+                return Err(err);
             }
         }
         Ok(())
     }
 
+    pub(crate) fn consume_gpu_op(&mut self, sp: AddressSpaceHandle, op: &GpuOp) -> Result<(), E> {
+        match op.kind {
+            GpuOpKind::ClearColor {
+                target,
+                width,
+                height,
+                color_rgba,
+            } => {
+                let t = BoundTarget {
+                    gpu_va: target,
+                    width,
+                    height,
+                };
+                self.handle_clear(sp, op, t, color_rgba)
+            }
+            GpuOpKind::DrawQuad {
+                target,
+                width,
+                height,
+                vertex_gpu_va,
+                vertex_count,
+            } => {
+                let t = BoundTarget {
+                    gpu_va: target,
+                    width,
+                    height,
+                };
+                self.handle_draw(sp, op, t, vertex_gpu_va, vertex_count)
+            }
+        }
+    }
+
+    fn resolve_attachment_range(
+        &self,
+        sp: AddressSpaceHandle,
+        range: GpuVAddrRange,
+        primary: (GpuVAddrRange, ImageHandle),
+    ) -> Result<Option<AttachmentUse>, E> {
+        if range == primary.0 {
+            return Ok(Some(color_att(primary.1)));
+        }
+        let segs =
+            resolve_mapped_backing(self.gmmu(sp)?, "op_attachment", range.gpu_va(), range.len())?;
+        Ok(self
+            .images
+            .by_key
+            .iter()
+            .find(|(k, _)| k.segments == segs)
+            .map(|(_, &img)| color_att(img)))
+    }
+
+    fn resolve_required_attachments(
+        &self,
+        sp: AddressSpaceHandle,
+        ranges: &[GpuVAddrRange],
+        primary: (GpuVAddrRange, ImageHandle),
+    ) -> Result<Vec<AttachmentUse>, E> {
+        let mut out = Vec::with_capacity(ranges.len());
+        for &range in ranges {
+            let att = self
+                .resolve_attachment_range(sp, range, primary)?
+                .ok_or(E::ResourceError("unknown attachment target in GpuOp"))?;
+            out.push(att);
+        }
+        Ok(out)
+    }
+
+    fn resolve_sampled_attachments(
+        &self,
+        sp: AddressSpaceHandle,
+        reads: &[GpuVAddrRange],
+        vb_range: GpuVAddrRange,
+        primary: (GpuVAddrRange, ImageHandle),
+    ) -> Result<Vec<AttachmentUse>, E> {
+        let mut out = Vec::new();
+        for &range in reads {
+            if range == vb_range {
+                continue;
+            }
+            if let Some(att) = self.resolve_attachment_range(sp, range, primary)? {
+                out.push(att);
+            }
+        }
+        Ok(out)
+    }
+
     fn handle_clear(
         &mut self,
         sp: AddressSpaceHandle,
+        op: &GpuOp,
         t: BoundTarget,
         color: [f32; 4],
     ) -> Result<(), E> {
@@ -631,9 +750,14 @@ impl TraceReplaySession {
             width: t.width,
             height: t.height,
         })?;
-        let _ = self.st.pass_tracker.evaluate_clear(&[color_att(img)]);
-        self.flush_if_other_target(img)?;
-        self.close_open_pass_packets()?;
+        let primary = (t.vaddr_range()?, img);
+        let cleared =
+            self.resolve_required_attachments(sp, &op.actually_written_attachments, primary)?;
+        let decision = self.st.pass_tracker.evaluate_clear(&cleared);
+        if decision.end_pass {
+            self.flush_if_other_target(img)?;
+            self.close_open_pass_packets()?;
+        }
         self.maybe_create_image(img, is_new, t)?;
         self.st.pending_clear = Some((img, t, color));
         self.st.initialized_images.insert(img);
@@ -644,35 +768,7 @@ impl TraceReplaySession {
         Ok(())
     }
 
-    fn handle_draw(
-        &mut self,
-        sp: AddressSpaceHandle,
-        t: BoundTarget,
-        vb_va: GpuVAddr,
-        count: u32,
-    ) -> Result<(), E> {
-        let vb_bytes = u64::from(count).saturating_mul(u64::from(QUAD_VERTEX_STRIDE_BYTES));
-        let vb_len = ByteLen::new(vb_bytes);
-        let (segments, vb_segments) = {
-            let space = self.gmmu(sp)?;
-            let segments = resolve_mapped_backing(space, "draw_target", t.gpu_va, t.byte_len()?)?;
-            let vb_segments = resolve_mapped_backing(space, "vertex_buffer", vb_va, vb_len)?;
-            (segments, vb_segments)
-        };
-        if self.backing_intersects_gpu_image(&vb_segments) {
-            return Err(E::UnsupportedRecord(
-                "vertex buffer aliases gpu-produced image backing without readback support",
-            ));
-        }
-        let vb_data = self.ram.read_backing_segments(&vb_segments, vb_len)?;
-        let key = ImageBackingKey {
-            segments,
-            width: t.width,
-            height: t.height,
-        };
-        let Some(img) = self.lookup_image_handle(&key)? else {
-            return Err(E::ResourceError("draw on uninitialized target image"));
-        };
+    fn check_draw_target_ready(&self, img: ImageHandle) -> Result<(), E> {
         if self.st.cpu_dirty_images.contains(&img) {
             return Err(E::UnsupportedRecord(
                 "cpu write to cached image backing without upload support",
@@ -693,47 +789,130 @@ impl TraceReplaySession {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn handle_draw(
+        &mut self,
+        sp: AddressSpaceHandle,
+        op: &GpuOp,
+        t: BoundTarget,
+        vb_va: GpuVAddr,
+        count: u32,
+    ) -> Result<(), E> {
+        let vb_bytes = u64::from(count).saturating_mul(u64::from(QUAD_VERTEX_STRIDE_BYTES));
+        let vb_len = ByteLen::new(vb_bytes);
+        let vb_range = GpuVAddrRange::new(vb_va, vb_len)?;
+        let (segments, vb_segments) = {
+            let space = self.gmmu(sp)?;
+            let segments = resolve_mapped_backing(space, "draw_target", t.gpu_va, t.byte_len()?)?;
+            let vb_segments = resolve_mapped_backing(space, "vertex_buffer", vb_va, vb_len)?;
+            (segments, vb_segments)
+        };
+        if self.backing_intersects_gpu_image(&vb_segments) {
+            return Err(E::UnsupportedRecord(
+                "vertex buffer aliases gpu-produced image backing without readback support",
+            ));
+        }
+        let vb_data = self.ram.read_backing_segments(&vb_segments, vb_len)?;
+        let key = ImageBackingKey {
+            segments,
+            width: t.width,
+            height: t.height,
+        };
+        let Some(img) = self.lookup_image_handle(&key)? else {
+            return Err(E::ResourceError("draw on uninitialized target image"));
+        };
+        self.check_draw_target_ready(img)?;
+        let primary = (t.vaddr_range()?, img);
+        let bound = self.resolve_required_attachments(sp, &op.bound_attachments, primary)?;
+        let written =
+            self.resolve_required_attachments(sp, &op.actually_written_attachments, primary)?;
+        let sampled = self.resolve_sampled_attachments(sp, &op.reads, vb_range, primary)?;
+        self.st
+            .pass_tracker
+            .validate_draw_bindings(&bound, &written)?;
+
         let cap = vb_bytes.saturating_add(255) & !255;
         let (buf, buf_new) = self.buffers.get_or_insert((sp, vb_va, cap))?;
         let (pipe, pipe_new) = self.pipelines.get_or_insert(0)?;
-        let att = color_att(img);
-        let _ = self.st.pass_tracker.evaluate_draw(&[att], &[], &[att]);
-        self.flush_if_other_target(img)?;
-        self.close_open_pass_packets()?;
-        if buf_new {
-            let usage = BufferUsage::Vertex;
-            self.push_packet(P::CreateBuffer {
-                handle: buf,
-                size_bytes: cap,
-                usage,
+        let reuse_upload = self.st.active_upload.as_ref().is_some_and(|proof| {
+            proof.matches(buf, 0, &vb_segments, &self.st.frame_packets, &vb_data)
+        });
+        if !reuse_upload
+            && self.st.open_pass_target.is_some()
+            && self
+                .st
+                .pass_tracker
+                .peek_draw_hazard(&bound, &sampled, &written)
+                .is_none()
+        {
+            let _ = self.st.pass_tracker.end_pass_for_transfer();
+            self.close_open_pass_packets()?;
+        }
+        let decision = self
+            .st
+            .pass_tracker
+            .evaluate_draw(&bound, &sampled, &written)?;
+        if decision.end_pass {
+            self.flush_pending_clear_packets()?;
+            self.close_open_pass_packets()?;
+        }
+        if !reuse_upload {
+            self.emit_draw_prep((buf, buf_new, cap), (pipe, pipe_new), vb_segments, vb_data)?;
+        }
+        if self.st.open_pass_target.is_none() {
+            let clear_color = self.st.pending_clear.take().map(|(_, _, c)| c);
+            let _ = self.push_packet(P::BeginRenderPass {
+                target: img,
+                width: t.width,
+                height: t.height,
+                clear_color,
             })?;
+            self.st.open_pass_target = Some(img);
         }
-        if pipe_new {
-            let kind = PipelineKind::SyntheticColoredQuad;
-            self.push_packet(P::CreatePipeline { handle: pipe, kind })?;
-        }
-        let data = vb_data.into_boxed_slice();
-        self.push_packet(P::UploadBuffer {
-            buffer: buf,
-            offset_bytes: 0,
-            data,
-        })?;
-        let (width, height) = (t.width, t.height);
-        let clear_color = self.st.pending_clear.take().map(|(_, _, c)| c);
-        self.push_packet(P::BeginRenderPass {
-            target: img,
-            width,
-            height,
-            clear_color,
-        })?;
-        self.st.pass_open = true;
-        self.push_packet(P::DrawQuad {
+        let _ = self.push_packet(P::DrawQuad {
             pipeline: pipe,
             vertex_buffer: buf,
             vertex_offset_bytes: 0,
             vertex_count: count,
             late_indirect: None,
-        })
+        })?;
+        Ok(())
+    }
+
+    fn emit_draw_prep(
+        &mut self,
+        buf_spec: (BufferHandle, bool, u64),
+        pipe_spec: (viberden_types::PipelineHandle, bool),
+        vb_segments: Vec<(GuestPAddr, ByteLen)>,
+        vb_data: Vec<u8>,
+    ) -> Result<(), E> {
+        let (buf, buf_new, cap) = buf_spec;
+        let (pipe, pipe_new) = pipe_spec;
+        if buf_new {
+            let _ = self.push_packet(P::CreateBuffer {
+                handle: buf,
+                size_bytes: cap,
+                usage: BufferUsage::Vertex,
+            })?;
+        }
+        if pipe_new {
+            let _ = self.push_packet(P::CreatePipeline {
+                handle: pipe,
+                kind: PipelineKind::SyntheticColoredQuad,
+            })?;
+        }
+        let packet_index = self.push_packet(P::UploadBuffer {
+            buffer: buf,
+            offset_bytes: 0,
+            data: vb_data.into_boxed_slice(),
+        })?;
+        self.st.active_upload = Some(ActiveUploadProof {
+            segments: vb_segments,
+            packet_index,
+        });
+        Ok(())
     }
 
     fn handle_present(
@@ -779,6 +958,7 @@ impl TraceReplaySession {
         self.flush_pending_clear_packets()?;
         self.close_open_pass_packets()?;
         self.st.pass_tracker.end_pass_explicit();
+        self.st.active_upload = None;
         let pl = &mut self.st.present_lifecycle;
         pl.begin_frame(frame_id)?;
         pl.end_frame(frame_id)?;
@@ -1109,10 +1289,12 @@ mod tests {
             .unwrap();
         assert_render_pass_vuid(&res.frames[0].packets);
         // Clear(A)->Clear(B) + Clear(B)->Clear(B) = 2 repeated clears; Draw->Clear = 1 clear_after_draw;
-        // Draw(B, vb1)->Draw(B, vb2) stays on target B (target_changed == 0).
+        // Draw(B, vb1)->Draw(B, vb2) stays on target B (target_changed == 0) and splits once for
+        // the required VB upload (transfer_upload == 1).
         assert_eq!(res.pass_counters.repeated_clear, 2);
         assert_eq!(res.pass_counters.clear_after_draw, 1);
         assert_eq!(res.pass_counters.target_changed, 0);
+        assert_eq!(res.pass_counters.transfer_upload, 1);
 
         let begins: Vec<_> = res.frames[0]
             .packets
@@ -2461,5 +2643,393 @@ mod tests {
         };
         assert_eq!(extract_filter(&default_out), PresentFilterMode::Bilinear);
         assert_eq!(extract_filter(&nearest_out), PresentFilterMode::Nearest);
+    }
+
+    #[test]
+    fn c1_identical_compatible_draws_reuse_upload_and_preserve_single_pass() {
+        let mut w = VrTraceWriter::new(sample_meta(16, 16), VrTraceLimits::default()).unwrap();
+        let (s, c) = (sp(0), ch(0));
+        w.push_record(VrTraceRecord::AddressSpaceCreate {
+            space: s,
+            kind: AddressSpaceKind::Gmmu,
+            address_bits: 40,
+        })
+        .unwrap();
+        map_pages(&mut w, s, &[(0x10_0000, 0x1000), (0x20_0000, 0x1_0000)]);
+        w.push_record(VrTraceRecord::ChannelCreate {
+            channel: c,
+            address_space: s,
+        })
+        .unwrap();
+        let quad = sample_quad_bytes(0.5);
+        w.push_snapshot_memory(GuestPAddr::new(0x1000), &quad)
+            .unwrap();
+        w.end_snapshot().unwrap();
+
+        let mut words = Vec::new();
+        words.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x20_0000), 16, 16));
+        words.extend_from_slice(&encode_clear_color_words([0.0, 0.0, 0.0, 1.0]));
+        words.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x10_0000), 3));
+        words.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x10_0000), 3));
+        w.push_record(VrTraceRecord::GpuSubmit {
+            channel: c,
+            work_seq: WorkSeq::new(1),
+            gpfifo_entries: Vec::new(),
+            inline_words: words,
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::Present {
+            frame_id: FrameId::new(1),
+            layers: vec![default_layer(s, GpuVAddr::new(0x20_0000), 16, 16)],
+            fences: Vec::new(),
+        })
+        .unwrap();
+        // Frame 2 must not reuse Frame 1's upload proof across frame boundaries.
+        let mut f2 = Vec::new();
+        f2.extend_from_slice(&encode_clear_color_words([0.1, 0.1, 0.1, 1.0]));
+        f2.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x10_0000), 3));
+        w.push_record(VrTraceRecord::GpuSubmit {
+            channel: c,
+            work_seq: WorkSeq::new(2),
+            gpfifo_entries: Vec::new(),
+            inline_words: f2,
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::Present {
+            frame_id: FrameId::new(2),
+            layers: vec![default_layer(s, GpuVAddr::new(0x20_0000), 16, 16)],
+            fences: Vec::new(),
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::End).unwrap();
+
+        let res = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document(&w.finish().unwrap())
+            .unwrap();
+        assert_render_pass_vuid(&res.frames[0].packets);
+        assert_render_pass_vuid(&res.frames[1].packets);
+        assert_eq!(res.pass_counters.transfer_upload, 0);
+        assert_eq!(res.pass_counters.target_changed, 0);
+        let count_pkt = |pkts: &[RenderPacket], f: fn(&RenderPacket) -> bool| {
+            pkts.iter().filter(|p| f(p)).count()
+        };
+        assert_eq!(
+            count_pkt(&res.frames[0].packets, |p| matches!(
+                p,
+                RenderPacket::UploadBuffer { .. }
+            )),
+            1
+        );
+        assert_eq!(
+            count_pkt(&res.frames[0].packets, |p| matches!(
+                p,
+                RenderPacket::BeginRenderPass { .. }
+            )),
+            1
+        );
+        assert_eq!(
+            count_pkt(&res.frames[0].packets, |p| matches!(
+                p,
+                RenderPacket::DrawQuad { .. }
+            )),
+            2
+        );
+        assert_eq!(
+            count_pkt(&res.frames[1].packets, |p| matches!(
+                p,
+                RenderPacket::UploadBuffer { .. }
+            )),
+            1
+        );
+        // 3 draws total across 1 cached image with 1 physical segment each.
+        assert_eq!(res.vb_alias_scan_stats.checks, 3);
+        assert_eq!(res.vb_alias_scan_stats.images_scanned, 3);
+        assert_eq!(res.vb_alias_scan_stats.segments_compared, 3);
+    }
+
+    #[test]
+    fn c1_same_va_edit_remap_and_larger_read_invalidate_upload_proof_and_reupload() {
+        let make_doc = |mode: u8| {
+            let mut w = VrTraceWriter::new(sample_meta(16, 16), VrTraceLimits::default()).unwrap();
+            let (s, c) = (sp(0), ch(0));
+            w.push_record(VrTraceRecord::AddressSpaceCreate {
+                space: s,
+                kind: AddressSpaceKind::Gmmu,
+                address_bits: 40,
+            })
+            .unwrap();
+            map_pages(&mut w, s, &[(0x10_0000, 0x1000), (0x20_0000, 0x1_0000)]);
+            w.push_record(VrTraceRecord::ChannelCreate {
+                channel: c,
+                address_space: s,
+            })
+            .unwrap();
+            let q1 = sample_quad_bytes(0.2);
+            let q2 = sample_quad_bytes(0.9);
+            w.push_snapshot_memory(GuestPAddr::new(0x1000), &q1)
+                .unwrap();
+            w.push_snapshot_memory(GuestPAddr::new(0x1048), &q2)
+                .unwrap();
+            w.push_snapshot_memory(GuestPAddr::new(0x2000), &q1)
+                .unwrap();
+            w.end_snapshot().unwrap();
+
+            let mut sub1 = Vec::new();
+            sub1.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x20_0000), 16, 16));
+            sub1.extend_from_slice(&encode_clear_color_words([0.0, 0.0, 0.0, 1.0]));
+            sub1.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x10_0000), 3));
+            w.push_record(VrTraceRecord::GpuSubmit {
+                channel: c,
+                work_seq: WorkSeq::new(1),
+                gpfifo_entries: Vec::new(),
+                inline_words: sub1,
+            })
+            .unwrap();
+
+            let second_count = match mode {
+                0 => {
+                    // CpuWrite mutates bytes at same VA & physical page.
+                    w.push_record(VrTraceRecord::CpuWrite {
+                        work_seq: WorkSeq::new(1),
+                        paddr: GuestPAddr::new(0x1000),
+                        bytes: q2,
+                    })
+                    .unwrap();
+                    3
+                }
+                1 => {
+                    // GmmuMap remaps same VA to different physical page (even with identical bytes!).
+                    map_pages(&mut w, s, &[(0x10_0000, 0x2000)]);
+                    3
+                }
+                _ => {
+                    // Larger read (6 verts = 144 B, same rounded cap=256 and BufferHandle).
+                    6
+                }
+            };
+            w.push_record(VrTraceRecord::GpuSubmit {
+                channel: c,
+                work_seq: WorkSeq::new(2),
+                gpfifo_entries: Vec::new(),
+                inline_words: encode_draw_quad_words(GpuVAddr::new(0x10_0000), second_count)
+                    .to_vec(),
+            })
+            .unwrap();
+            w.push_record(VrTraceRecord::Present {
+                frame_id: FrameId::new(1),
+                layers: vec![default_layer(s, GpuVAddr::new(0x20_0000), 16, 16)],
+                fences: Vec::new(),
+            })
+            .unwrap();
+            w.push_record(VrTraceRecord::End).unwrap();
+            w.finish().unwrap()
+        };
+
+        for mode in 0..3_u8 {
+            let res = TraceReplaySession::new(ReplayLimits::default())
+                .unwrap()
+                .replay_document(&make_doc(mode))
+                .unwrap();
+            assert_render_pass_vuid(&res.frames[0].packets);
+            let uploads: Vec<usize> = res.frames[0]
+                .packets
+                .iter()
+                .filter_map(|p| match p {
+                    RenderPacket::UploadBuffer { data, .. } => Some(data.len()),
+                    _ => None,
+                })
+                .collect();
+            let expected_lens = if mode == 2 {
+                vec![72, 144]
+            } else {
+                vec![72, 72]
+            };
+            assert_eq!(uploads, expected_lens, "mode={mode}");
+            assert_eq!(res.pass_counters.transfer_upload, 1, "mode={mode}");
+            assert_eq!(res.pass_counters.target_changed, 0, "mode={mode}");
+        }
+    }
+
+    #[test]
+    fn c1_target_change_with_upload_counts_only_target_changed() {
+        let mut w = VrTraceWriter::new(sample_meta(8, 8), VrTraceLimits::default()).unwrap();
+        let (s, c) = (sp(0), ch(0));
+        w.push_record(VrTraceRecord::AddressSpaceCreate {
+            space: s,
+            kind: AddressSpaceKind::Gmmu,
+            address_bits: 40,
+        })
+        .unwrap();
+        map_pages(
+            &mut w,
+            s,
+            &[
+                (0x10_0000, 0x1000),
+                (0x10_1000, 0x2000),
+                (0x20_0000, 0x1_0000),
+                (0x21_0000, 0x2_0000),
+            ],
+        );
+        w.push_record(VrTraceRecord::ChannelCreate {
+            channel: c,
+            address_space: s,
+        })
+        .unwrap();
+        w.push_snapshot_memory(GuestPAddr::new(0x1000), &sample_quad_bytes(0.3))
+            .unwrap();
+        w.push_snapshot_memory(GuestPAddr::new(0x2000), &sample_quad_bytes(0.8))
+            .unwrap();
+        w.end_snapshot().unwrap();
+
+        let mut words = Vec::new();
+        words.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x21_0000), 8, 8));
+        words.extend_from_slice(&encode_clear_color_words([0.0, 0.0, 0.0, 1.0]));
+        words.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x20_0000), 8, 8));
+        words.extend_from_slice(&encode_clear_color_words([0.0, 0.0, 0.0, 1.0]));
+        words.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x10_0000), 3));
+        words.extend_from_slice(&encode_set_target_words(GpuVAddr::new(0x21_0000), 8, 8));
+        words.extend_from_slice(&encode_draw_quad_words(GpuVAddr::new(0x10_1000), 3));
+        w.push_record(VrTraceRecord::GpuSubmit {
+            channel: c,
+            work_seq: WorkSeq::new(1),
+            gpfifo_entries: Vec::new(),
+            inline_words: words,
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::Present {
+            frame_id: FrameId::new(1),
+            layers: vec![default_layer(s, GpuVAddr::new(0x21_0000), 8, 8)],
+            fences: Vec::new(),
+        })
+        .unwrap();
+        w.push_record(VrTraceRecord::End).unwrap();
+        let res = TraceReplaySession::new(ReplayLimits::default())
+            .unwrap()
+            .replay_document(&w.finish().unwrap())
+            .unwrap();
+        assert_render_pass_vuid(&res.frames[0].packets);
+        assert_eq!(res.pass_counters.target_changed, 1);
+        assert_eq!(res.pass_counters.transfer_upload, 0);
+    }
+
+    #[test]
+    fn c1_back_consume_gpu_op_enforces_feedback_secondary_reads_and_unbound_write() {
+        use crate::pipeline::{GpuOp, GpuOpKind, GpuVAddrRange};
+
+        let (s, c) = (sp(0), ch(0));
+        let mut sess = TraceReplaySession::new(ReplayLimits::default()).unwrap();
+        sess.handle_space_create(s, AddressSpaceKind::Gmmu, 40)
+            .unwrap();
+        let local_sp = sess.local_space(s).unwrap();
+        let g = sess.gmmu_mut(local_sp).unwrap();
+        for (va, pa) in [
+            (0x10_0000, 0x1000),
+            (0x11_0000, 0x2000),
+            (0x20_0000, 0x1_0000),
+            (0x21_0000, 0x2_0000),
+        ] {
+            g.map(
+                GpuVAddr::new(va),
+                GuestPAddr::new(pa),
+                ByteLen::new(GUEST_PAGE_SIZE),
+            )
+            .unwrap();
+        }
+        let quad = sample_quad_bytes(0.4);
+        sess.ram.write(GuestPAddr::new(0x1000), &quad).unwrap();
+        let target_rng = GpuVAddrRange::new(GpuVAddr::new(0x20_0000), ByteLen::new(256)).unwrap();
+        let other_rng = GpuVAddrRange::new(GpuVAddr::new(0x21_0000), ByteLen::new(256)).unwrap();
+        let extra_buf = GpuVAddrRange::new(GpuVAddr::new(0x11_0000), ByteLen::new(64)).unwrap();
+        let vb_rng = GpuVAddrRange::new(GpuVAddr::new(0x10_0000), ByteLen::new(72)).unwrap();
+        let mk_clear = |va, rng, ws| GpuOp {
+            work_seq: WorkSeq::new(ws),
+            channel: c,
+            reads: Vec::new(),
+            bound_attachments: vec![rng],
+            actually_written_attachments: vec![rng],
+            guest_memory_writes: vec![rng],
+            kind: GpuOpKind::ClearColor {
+                target: GpuVAddr::new(va),
+                width: 8,
+                height: 8,
+                color_rgba: [0.0, 0.0, 0.0, 1.0],
+            },
+        };
+        sess.consume_gpu_op(local_sp, &mk_clear(0x21_0000, other_rng, 1))
+            .unwrap();
+        sess.consume_gpu_op(local_sp, &mk_clear(0x20_0000, target_rng, 2))
+            .unwrap();
+
+        let draw_write = GpuOp {
+            work_seq: WorkSeq::new(3),
+            channel: c,
+            reads: vec![vb_rng, other_rng, extra_buf],
+            bound_attachments: vec![target_rng],
+            actually_written_attachments: vec![target_rng],
+            guest_memory_writes: vec![target_rng],
+            kind: GpuOpKind::DrawQuad {
+                target: GpuVAddr::new(0x20_0000),
+                width: 8,
+                height: 8,
+                vertex_gpu_va: GpuVAddr::new(0x10_0000),
+                vertex_count: 3,
+            },
+        };
+        // Reading a secondary image (`other_rng`) or non-image mapped buffer must not falsely
+        // collide with the primary written attachment (`target_rng`).
+        sess.consume_gpu_op(local_sp, &draw_write).unwrap();
+        sess.consume_gpu_op(local_sp, &draw_write).unwrap();
+        assert_eq!(sess.st.pass_tracker.counters().sample_after_write_color, 0);
+
+        // Sampling the written primary attachment breaks with `SampleAfterWriteColor`.
+        let draw_feedback = GpuOp {
+            reads: vec![vb_rng, target_rng],
+            ..draw_write.clone()
+        };
+        sess.consume_gpu_op(local_sp, &draw_feedback).unwrap();
+        assert_eq!(sess.st.pass_tracker.counters().sample_after_write_color, 1);
+        assert_eq!(sess.st.pass_tracker.counters().transfer_upload, 0);
+
+        // Writing a secondary cached image not present in `bound_attachments` fails closed.
+        let unbound_secondary = GpuOp {
+            actually_written_attachments: vec![other_rng],
+            ..draw_write
+        };
+        assert!(matches!(
+            sess.consume_gpu_op(local_sp, &unbound_secondary),
+            Err(PipelineError::UnboundAttachmentWrite(_))
+        ));
+    }
+
+    #[test]
+    fn c1_active_upload_proof_rejects_every_mismatch_axis() {
+        use viberden_types::BufferHandle;
+
+        let buf_a = BufferHandle::from_raw_parts(0, 1).unwrap();
+        let buf_b = BufferHandle::from_raw_parts(1, 1).unwrap();
+        let proof_segments = vec![(GuestPAddr::new(0x1000), ByteLen::new(4))];
+        let pkts = vec![RenderPacket::UploadBuffer {
+            buffer: buf_a,
+            offset_bytes: 16,
+            data: vec![1, 2, 3, 4].into_boxed_slice(),
+        }];
+        let proof = super::ActiveUploadProof {
+            segments: proof_segments.clone(),
+            packet_index: 0,
+        };
+        assert!(proof.matches(buf_a, 16, &proof_segments, &pkts, &[1, 2, 3, 4]));
+        assert!(!proof.matches(buf_b, 16, &proof_segments, &pkts, &[1, 2, 3, 4]));
+        assert!(!proof.matches(buf_a, 0, &proof_segments, &pkts, &[1, 2, 3, 4]));
+        assert!(!proof.matches(buf_a, 16, &proof_segments, &pkts, &[1, 2, 3]));
+        assert!(!proof.matches(buf_a, 16, &proof_segments, &pkts, &[1, 2, 3, 9]));
+        assert!(!proof.matches(
+            buf_a,
+            16,
+            &[(GuestPAddr::new(0x2000), ByteLen::new(4))],
+            &pkts,
+            &[1, 2, 3, 4]
+        ));
+        assert!(!proof.matches(buf_a, 16, &proof_segments, &[], &[1, 2, 3, 4]));
     }
 }

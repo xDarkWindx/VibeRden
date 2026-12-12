@@ -233,18 +233,36 @@ pub(super) fn resolve_mapped_backing(
 }
 
 /// Returns `true` iff any physical segment `[paddr, paddr + len)` in `a` overlaps any segment in
-/// `b` (touching boundaries `a_end == b_start` and empty segments do not overlap).
-pub(super) fn backings_overlap(a: &[(GuestPAddr, ByteLen)], b: &[(GuestPAddr, ByteLen)]) -> bool {
-    a.iter().any(|&(a_pa, a_len)| {
+/// `b` (touching boundaries `a_end == b_start` and empty segments do not overlap), counting each
+/// non-empty pair compared into `compared`.
+pub(super) fn backings_overlap_counted(
+    a: &[(GuestPAddr, ByteLen)],
+    b: &[(GuestPAddr, ByteLen)],
+    compared: &mut u64,
+) -> bool {
+    for &(a_pa, a_len) in a {
         let a0 = a_pa.get();
         let a1 = a0.saturating_add(a_len.get());
-        a0 < a1
-            && b.iter().any(|&(b_pa, b_len)| {
-                let b0 = b_pa.get();
-                let b1 = b0.saturating_add(b_len.get());
-                b0 < b1 && a0 < b1 && b0 < a1
-            })
-    })
+        if a0 >= a1 {
+            continue;
+        }
+        for &(b_pa, b_len) in b {
+            *compared = compared.saturating_add(1);
+            let b0 = b_pa.get();
+            let b1 = b0.saturating_add(b_len.get());
+            if b0 < b1 && a0 < b1 && b0 < a1 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` iff any physical segment `[paddr, paddr + len)` in `a` overlaps any segment in
+/// `b` (touching boundaries `a_end == b_start` and empty segments do not overlap).
+pub(super) fn backings_overlap(a: &[(GuestPAddr, ByteLen)], b: &[(GuestPAddr, ByteLen)]) -> bool {
+    let mut compared = 0_u64;
+    backings_overlap_counted(a, b, &mut compared)
 }
 
 /// Returns `true` iff any two non-empty physical segments within `segments` intersect.

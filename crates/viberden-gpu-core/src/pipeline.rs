@@ -332,6 +332,141 @@ pub enum RenderPacket {
 
 const _: () = assert!(size_of::<QuadVertex>() == 24 && size_of::<RenderPacket>() <= 64);
 
+/// Image aspect flags for subresource hazard tracking (`docs/architecture.md` §7.4, §8.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ImageAspectMask(u8);
+
+impl ImageAspectMask {
+    /// Color attachment / sampled color aspect.
+    pub const COLOR: Self = Self(0b0001);
+    /// Depth aspect.
+    pub const DEPTH: Self = Self(0b0010);
+    /// Stencil aspect.
+    pub const STENCIL: Self = Self(0b0100);
+    /// Combined depth + stencil aspects.
+    pub const DEPTH_STENCIL: Self = Self(0b0110);
+
+    /// Returns `true` iff both masks share at least one aspect bit.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    /// Returns `true` iff `self` contains every bit in non-empty `other`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        other.0 != 0 && (self.0 & other.0) == other.0
+    }
+}
+
+/// Subresource range covered by an image access (`docs/architecture.md` §7.4, §8.1).
+///
+/// `mip_count == u32::MAX` or `layer_count == u32::MAX` conservatively covers all remaining
+/// mips/layers (whole-image or dynamic views).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ImageSubresourceRange {
+    pub aspects: ImageAspectMask,
+    pub base_mip: u32,
+    pub mip_count: u32,
+    pub base_layer: u32,
+    pub layer_count: u32,
+}
+
+const fn span_overlaps(a_base: u32, a_count: u32, b_base: u32, b_count: u32) -> bool {
+    if a_count == 0 || b_count == 0 {
+        return false;
+    }
+    let a0 = a_base as u64;
+    let a1 = a0.saturating_add(a_count as u64);
+    let b0 = b_base as u64;
+    let b1 = b0.saturating_add(b_count as u64);
+    a0 < b1 && b0 < a1
+}
+
+const fn span_contains(
+    outer_base: u32,
+    outer_count: u32,
+    inner_base: u32,
+    inner_count: u32,
+) -> bool {
+    if outer_count == 0 || inner_count == 0 {
+        return false;
+    }
+    let o0 = outer_base as u64;
+    let o1 = o0.saturating_add(outer_count as u64);
+    let i0 = inner_base as u64;
+    let i1 = i0.saturating_add(inner_count as u64);
+    i0 >= o0 && i1 <= o1
+}
+
+impl ImageSubresourceRange {
+    /// Conservative whole-image color subresource range.
+    pub const WHOLE_COLOR: Self = Self {
+        aspects: ImageAspectMask::COLOR,
+        base_mip: 0,
+        mip_count: u32::MAX,
+        base_layer: 0,
+        layer_count: u32::MAX,
+    };
+
+    /// Conservative whole-image depth/stencil subresource range.
+    pub const WHOLE_DEPTH: Self = Self {
+        aspects: ImageAspectMask::DEPTH_STENCIL,
+        base_mip: 0,
+        mip_count: u32::MAX,
+        base_layer: 0,
+        layer_count: u32::MAX,
+    };
+
+    /// Constructs a single-mip, single-layer subresource range.
+    #[must_use]
+    pub const fn single(aspects: ImageAspectMask, mip: u32, layer: u32) -> Self {
+        Self {
+            aspects,
+            base_mip: mip,
+            mip_count: 1,
+            base_layer: layer,
+            layer_count: 1,
+        }
+    }
+
+    /// Returns `true` iff `self` and `other` intersect on aspect, mip level, and array layer.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        self.aspects.intersects(other.aspects)
+            && span_overlaps(
+                self.base_mip,
+                self.mip_count,
+                other.base_mip,
+                other.mip_count,
+            )
+            && span_overlaps(
+                self.base_layer,
+                self.layer_count,
+                other.base_layer,
+                other.layer_count,
+            )
+    }
+
+    /// Returns `true` iff `self` completely covers non-empty subresource range `other`.
+    #[must_use]
+    pub const fn contains_range(self, other: Self) -> bool {
+        self.aspects.contains(other.aspects)
+            && span_contains(
+                self.base_mip,
+                self.mip_count,
+                other.base_mip,
+                other.mip_count,
+            )
+            && span_contains(
+                self.base_layer,
+                self.layer_count,
+                other.base_layer,
+                other.layer_count,
+            )
+    }
+}
+
 /// Render-target attachment plane tracked by [`PassTracker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AttachmentKind {
@@ -339,11 +474,62 @@ pub enum AttachmentKind {
     Depth,
 }
 
-/// One render-pass attachment image paired with its color/depth plane.
+/// One render-pass attachment image paired with its color/depth plane and subresource range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AttachmentUse {
     pub image: ImageHandle,
     pub kind: AttachmentKind,
+    pub subresource: ImageSubresourceRange,
+}
+
+impl AttachmentUse {
+    /// Conservative whole-image color attachment use.
+    #[must_use]
+    pub const fn whole_color(image: ImageHandle) -> Self {
+        Self {
+            image,
+            kind: AttachmentKind::Color,
+            subresource: ImageSubresourceRange::WHOLE_COLOR,
+        }
+    }
+
+    /// Conservative whole-image depth attachment use.
+    #[must_use]
+    pub const fn whole_depth(image: ImageHandle) -> Self {
+        Self {
+            image,
+            kind: AttachmentKind::Depth,
+            subresource: ImageSubresourceRange::WHOLE_DEPTH,
+        }
+    }
+
+    /// Constructs an attachment use over an explicit subresource range.
+    #[must_use]
+    pub const fn with_subresource(
+        image: ImageHandle,
+        kind: AttachmentKind,
+        subresource: ImageSubresourceRange,
+    ) -> Self {
+        Self {
+            image,
+            kind,
+            subresource,
+        }
+    }
+
+    /// Returns `true` iff both attachment uses refer to intersecting subresources of the same image.
+    #[must_use]
+    pub fn overlaps(self, other: Self) -> bool {
+        self.image == other.image && self.subresource.intersects(other.subresource)
+    }
+
+    /// Returns `true` iff `self` binds the same image/kind covering `other`'s full subresource range.
+    #[must_use]
+    pub fn covers_binding(self, other: Self) -> bool {
+        self.image == other.image
+            && self.kind == other.kind
+            && self.subresource.contains_range(other.subresource)
+    }
 }
 
 /// Reason why [`PassTracker`] required closing the open render pass before the next operation.
@@ -355,6 +541,7 @@ pub enum PassEndReason {
     ClearAfterDraw,
     TargetChanged,
     RepeatedClear,
+    TransferUpload,
 }
 
 /// Monotonic diagnostic counters maintained by [`PassTracker`] (§8.1).
@@ -366,6 +553,7 @@ pub struct PassEndCounters {
     pub clear_after_draw: u64,
     pub target_changed: u64,
     pub repeated_clear: u64,
+    pub transfer_upload: u64,
     pub self_feedback_preserved: u64,
     pub load_only_preserved: u64,
 }
@@ -388,10 +576,10 @@ const fn decision(end_pass: bool, reason: Option<R>) -> PassHazardDecision {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PassTracker {
     pass_open: bool,
-    active: BTreeSet<ImageHandle>,
-    written_color: BTreeSet<ImageHandle>,
-    written_depth: BTreeSet<ImageHandle>,
-    sampled: BTreeSet<ImageHandle>,
+    active: BTreeSet<Att>,
+    written_color: BTreeSet<Att>,
+    written_depth: BTreeSet<Att>,
+    sampled: BTreeSet<Att>,
     draws_in_pass: u32,
     counters: PassEndCounters,
 }
@@ -429,36 +617,78 @@ impl PassTracker {
         d
     }
 
-    /// Evaluates a draw against prior pass hazards, updates counters, and records its uses.
+    /// Verifies that every attachment in `actually_written` is covered by a matching entry in
+    /// `bound` without mutating tracker state.
+    pub fn validate_draw_bindings(
+        &self,
+        bound: &[AttachmentUse],
+        actually_written: &[AttachmentUse],
+    ) -> Result<(), PipelineError> {
+        for &w in actually_written {
+            if !bound.iter().any(|&b| b.covers_binding(w)) {
+                return Err(PipelineError::UnboundAttachmentWrite(w.image));
+            }
+        }
+        Ok(())
+    }
+
+    /// Purely inspects whether a draw with `(bound, sampled, actually_written)` requires closing
+    /// the currently open pass, without mutating tracker state or counters.
+    #[must_use]
+    pub fn peek_draw_hazard(
+        &self,
+        bound: &[AttachmentUse],
+        sampled: &[AttachmentUse],
+        actually_written: &[AttachmentUse],
+    ) -> Option<PassEndReason> {
+        self.draw_hazard(bound, sampled, actually_written)
+    }
+
+    /// Evaluates a draw against binding invariants and prior pass hazards, updates counters, and
+    /// records its subresource uses.
+    ///
+    /// Fails closed with [`PipelineError::UnboundAttachmentWrite`] without mutating the tracker if
+    /// any entry in `actually_written` is not bound in `bound`.
     pub fn evaluate_draw(
         &mut self,
         bound: &[AttachmentUse],
         sampled: &[AttachmentUse],
         actually_written: &[AttachmentUse],
-    ) -> PassHazardDecision {
+    ) -> Result<PassHazardDecision, PipelineError> {
+        self.validate_draw_bindings(bound, actually_written)?;
         let w = actually_written;
         let d = if let Some(reason) = self.draw_hazard(bound, sampled, w) {
             self.end_with(reason)
         } else {
-            let has = |xs: &[Att], id| xs.iter().any(|u| u.image == id);
+            let overlaps_any = |xs: &[Att], u: Att| xs.iter().any(|&x| x.overlaps(u));
             let c = &mut self.counters;
-            if sampled.iter().any(|u| has(w, u.image)) {
+            if sampled.iter().any(|&u| overlaps_any(w, u)) {
                 c.self_feedback_preserved = c.self_feedback_preserved.saturating_add(1);
             }
             if sampled
                 .iter()
-                .any(|u| has(bound, u.image) && !has(w, u.image))
+                .any(|&u| overlaps_any(bound, u) && !overlaps_any(w, u))
             {
                 c.load_only_preserved = c.load_only_preserved.saturating_add(1);
             }
             decision(false, None)
         };
         self.pass_open = true;
-        self.active.extend(bound.iter().map(|a| a.image));
+        self.active.extend(bound.iter().copied());
         self.record_writes(w);
-        self.sampled.extend(sampled.iter().map(|a| a.image));
+        self.sampled.extend(sampled.iter().copied());
         self.draws_in_pass = self.draws_in_pass.saturating_add(1);
-        d
+        Ok(d)
+    }
+
+    /// Closes an open render pass because a required transfer/upload must execute outside the pass,
+    /// counting [`PassEndReason::TransferUpload`] exactly once when a pass was open.
+    pub fn end_pass_for_transfer(&mut self) -> PassHazardDecision {
+        if self.pass_open {
+            self.end_with(R::TransferUpload)
+        } else {
+            decision(false, None)
+        }
     }
 
     /// Explicitly closes the open render pass while retaining monotonic counters.
@@ -475,28 +705,30 @@ impl PassTracker {
         if !self.pass_open {
             return None;
         }
-        if b.iter().any(|a| !self.active.contains(&a.image)) {
+        if b.iter()
+            .any(|&att| !self.active.iter().any(|&a| a.covers_binding(att)))
+        {
             return Some(R::TargetChanged);
         }
-        for u in s {
-            if self.written_color.contains(&u.image) {
+        for &u in s {
+            if self.written_color.iter().any(|&w_att| w_att.overlaps(u)) {
                 return Some(R::SampleAfterWriteColor);
             }
-            if self.written_depth.contains(&u.image) {
+            if self.written_depth.iter().any(|&w_att| w_att.overlaps(u)) {
                 return Some(R::SampleAfterWriteDepth);
             }
         }
         w.iter()
-            .any(|u| self.sampled.contains(&u.image))
+            .any(|&u| self.sampled.iter().any(|&s_att| s_att.overlaps(u)))
             .then_some(R::WriteAfterSample)
     }
 
     fn record_writes(&mut self, written: &[Att]) {
-        for att in written {
-            self.active.insert(att.image);
+        for &att in written {
+            self.active.insert(att);
             match att.kind {
-                AttachmentKind::Color => self.written_color.insert(att.image),
-                AttachmentKind::Depth => self.written_depth.insert(att.image),
+                AttachmentKind::Color => self.written_color.insert(att),
+                AttachmentKind::Depth => self.written_depth.insert(att),
             };
         }
     }
@@ -510,6 +742,7 @@ impl PassTracker {
             R::ClearAfterDraw => &mut c.clear_after_draw,
             R::TargetChanged => &mut c.target_changed,
             R::RepeatedClear => &mut c.repeated_clear,
+            R::TransferUpload => &mut c.transfer_upload,
         };
         *slot = slot.saturating_add(1);
         self.end_pass_explicit();
@@ -528,6 +761,8 @@ pub enum PipelineError {
     NonMonotonicFrameId(FrameId, FrameId),
     /// Active frame mismatch `(expected, actual)`.
     FrameIdMismatch(FrameId, FrameId),
+    /// Draw declared a write to an attachment not covered by `bound_attachments`.
+    UnboundAttachmentWrite(ImageHandle),
     /// Render target dimensions `(width, height)` outside `1..=MAX_TARGET_DIMENSION`.
     InvalidTargetDimensions(u32, u32),
     MissingBoundTarget,
@@ -552,6 +787,9 @@ impl fmt::Display for PipelineError {
             Self::InvalidPresentTransition(c, e) => write!(f, "present transition {c:?} != {e:?}"),
             Self::NonMonotonicFrameId(a, p) => write!(f, "frame {} <= {}", a.get(), p.get()),
             Self::FrameIdMismatch(e, a) => write!(f, "frame {} != {}", e.get(), a.get()),
+            Self::UnboundAttachmentWrite(img) => {
+                write!(f, "attachment write without matching binding for {img:?}")
+            }
             Self::InvalidTargetDimensions(w, h) => write!(f, "invalid target {w}x{h}"),
             Self::MissingBoundTarget => write!(f, "missing bound render target"),
             Self::InvalidCommandWord(r) => write!(f, "invalid command word: {r}"),
@@ -593,10 +831,11 @@ mod tests {
 
     use super::{
         AttachmentKind, AttachmentUse, BufferUsage, ColorSpace, DepthConvention, GpuOp, GpuOpKind,
-        GpuVAddrRange, LateOperand, MAX_TARGET_DIMENSION, PassEndCounters, PassEndReason,
-        PassHazardDecision, PassTracker, PipelineError, PipelineKind, PresentLifecycleTracker,
-        PresentPacket, PresentPhase, QUAD_VERTEX_STRIDE_BYTES, QuadVertex, RenderPacket,
-        TemporalCameraParams, TemporalUpscaleInputs,
+        GpuVAddrRange, ImageAspectMask, ImageSubresourceRange, LateOperand, MAX_TARGET_DIMENSION,
+        PassEndCounters, PassEndReason, PassHazardDecision, PassTracker, PipelineError,
+        PipelineKind, PresentLifecycleTracker, PresentPacket, PresentPhase,
+        QUAD_VERTEX_STRIDE_BYTES, QuadVertex, RenderPacket, TemporalCameraParams,
+        TemporalUpscaleInputs,
     };
     use crate::vrtrace::{PixelFormat, PresentTransform, SurfaceRect, VrTraceError};
 
@@ -635,6 +874,8 @@ mod tests {
         assert_send_sync::<PresentPhase>();
         assert_send_sync::<PresentLifecycleTracker>();
         assert_send_sync::<RenderPacket>();
+        assert_send_sync::<ImageAspectMask>();
+        assert_send_sync::<ImageSubresourceRange>();
         assert_send_sync::<AttachmentKind>();
         assert_send_sync::<AttachmentUse>();
         assert_send_sync::<PassEndReason>();
@@ -907,17 +1148,11 @@ mod tests {
     }
 
     fn color(index: u32) -> AttachmentUse {
-        AttachmentUse {
-            image: img(index),
-            kind: AttachmentKind::Color,
-        }
+        AttachmentUse::whole_color(img(index))
     }
 
     fn depth(index: u32) -> AttachmentUse {
-        AttachmentUse {
-            image: img(index),
-            kind: AttachmentKind::Depth,
-        }
+        AttachmentUse::whole_depth(img(index))
     }
 
     #[test]
@@ -927,8 +1162,9 @@ mod tests {
         assert_eq!(tracker, PassTracker::default());
         assert!(!tracker.is_pass_open());
         assert_eq!(tracker.draws_in_pass(), 0);
+        assert_eq!(tracker.peek_draw_hazard(&[a], &[], &[a]), None);
 
-        let d1 = tracker.evaluate_draw(&[a], &[], &[a]);
+        let d1 = tracker.evaluate_draw(&[a], &[], &[a]).unwrap();
         assert_eq!(
             d1,
             PassHazardDecision {
@@ -938,8 +1174,12 @@ mod tests {
         );
         assert!(tracker.is_pass_open());
         assert_eq!(tracker.draws_in_pass(), 1);
+        assert_eq!(
+            tracker.peek_draw_hazard(&[a], &[a], &[a]),
+            Some(PassEndReason::SampleAfterWriteColor)
+        );
 
-        let d2 = tracker.evaluate_draw(&[a], &[a], &[a]);
+        let d2 = tracker.evaluate_draw(&[a], &[a], &[a]).unwrap();
         assert_eq!(
             d2,
             PassHazardDecision {
@@ -953,9 +1193,14 @@ mod tests {
 
         let d = depth(1);
         let mut depth_tracker = PassTracker::new();
-        assert!(!depth_tracker.evaluate_draw(&[d], &[], &[d]).end_pass);
+        assert!(
+            !depth_tracker
+                .evaluate_draw(&[d], &[], &[d])
+                .unwrap()
+                .end_pass
+        );
         assert_eq!(
-            depth_tracker.evaluate_draw(&[d], &[d], &[d]),
+            depth_tracker.evaluate_draw(&[d], &[d], &[d]).unwrap(),
             PassHazardDecision {
                 end_pass: true,
                 reason: Some(PassEndReason::SampleAfterWriteDepth),
@@ -965,10 +1210,10 @@ mod tests {
         assert_eq!(depth_tracker.counters().self_feedback_preserved, 0);
 
         let mut war_tracker = PassTracker::new();
-        assert!(!war_tracker.evaluate_draw(&[a], &[a], &[]).end_pass);
+        assert!(!war_tracker.evaluate_draw(&[a], &[a], &[]).unwrap().end_pass);
         assert_eq!(war_tracker.counters().load_only_preserved, 1);
         assert_eq!(
-            war_tracker.evaluate_draw(&[a], &[a], &[a]),
+            war_tracker.evaluate_draw(&[a], &[a], &[a]).unwrap(),
             PassHazardDecision {
                 end_pass: true,
                 reason: Some(PassEndReason::WriteAfterSample),
@@ -990,7 +1235,7 @@ mod tests {
         assert!(tracker.is_pass_open());
         assert_eq!(tracker.draws_in_pass(), 0);
         assert_eq!(
-            tracker.evaluate_draw(&[a], &[a], &[]),
+            tracker.evaluate_draw(&[a], &[a], &[]).unwrap(),
             PassHazardDecision {
                 end_pass: true,
                 reason: Some(PassEndReason::SampleAfterWriteColor),
@@ -1018,7 +1263,7 @@ mod tests {
         );
         assert_eq!(tracker.counters().repeated_clear, 1);
         assert_eq!(
-            tracker.evaluate_draw(&[d], &[d], &[]),
+            tracker.evaluate_draw(&[d], &[d], &[]).unwrap(),
             PassHazardDecision {
                 end_pass: true,
                 reason: Some(PassEndReason::SampleAfterWriteDepth),
@@ -1027,9 +1272,9 @@ mod tests {
         assert_eq!(tracker.counters().sample_after_write_depth, 1);
 
         let mut switch = PassTracker::new();
-        assert!(!switch.evaluate_draw(&[a], &[], &[a]).end_pass);
+        assert!(!switch.evaluate_draw(&[a], &[], &[a]).unwrap().end_pass);
         assert_eq!(
-            switch.evaluate_draw(&[b], &[], &[b]),
+            switch.evaluate_draw(&[b], &[], &[b]).unwrap(),
             PassHazardDecision {
                 end_pass: true,
                 reason: Some(PassEndReason::TargetChanged),
@@ -1037,7 +1282,7 @@ mod tests {
         );
         assert_eq!(switch.counters().target_changed, 1);
         assert_eq!(switch.draws_in_pass(), 1);
-        assert!(!switch.evaluate_draw(&[b], &[a], &[b]).end_pass);
+        assert!(!switch.evaluate_draw(&[b], &[a], &[b]).unwrap().end_pass);
         assert_eq!(switch.draws_in_pass(), 2);
 
         let before = switch.counters();
@@ -1045,9 +1290,9 @@ mod tests {
         assert!(!switch.is_pass_open());
         assert_eq!(switch.draws_in_pass(), 0);
         assert_eq!(switch.counters(), before);
-        assert!(!switch.evaluate_draw(&[d], &[d], &[]).end_pass);
+        assert!(!switch.evaluate_draw(&[d], &[d], &[]).unwrap().end_pass);
         switch.end_pass_explicit();
-        assert!(!switch.evaluate_draw(&[d], &[], &[d]).end_pass);
+        assert!(!switch.evaluate_draw(&[d], &[], &[d]).unwrap().end_pass);
         assert_eq!(switch.counters().write_after_sample, 0);
     }
 
@@ -1062,19 +1307,30 @@ mod tests {
         assert!(
             !tracker
                 .evaluate_draw(&[c0, d0, c1], &[d0, c1], &[c0])
+                .unwrap()
                 .end_pass
         );
         assert_eq!(tracker.counters().load_only_preserved, 1);
         assert_eq!(tracker.counters().self_feedback_preserved, 0);
-        assert!(!tracker.evaluate_draw(&[c0, d0], &[d0], &[c0]).end_pass);
+        assert!(
+            !tracker
+                .evaluate_draw(&[c0, d0], &[d0], &[c0])
+                .unwrap()
+                .end_pass
+        );
         assert_eq!(tracker.counters().load_only_preserved, 2);
-        assert!(!tracker.evaluate_draw(&[c0], &[unbound], &[c0]).end_pass);
+        assert!(
+            !tracker
+                .evaluate_draw(&[c0], &[unbound], &[c0])
+                .unwrap()
+                .end_pass
+        );
         assert_eq!(tracker.counters().load_only_preserved, 2);
 
         let mut mixed = PassTracker::new();
-        assert!(!mixed.evaluate_draw(&[d0, c0], &[], &[c0]).end_pass);
+        assert!(!mixed.evaluate_draw(&[d0, c0], &[], &[c0]).unwrap().end_pass);
         assert_eq!(
-            mixed.evaluate_draw(&[d0, c0], &[d0, c0], &[]),
+            mixed.evaluate_draw(&[d0, c0], &[d0, c0], &[]).unwrap(),
             PassHazardDecision {
                 end_pass: true,
                 reason: Some(PassEndReason::SampleAfterWriteColor),
@@ -1087,32 +1343,181 @@ mod tests {
         assert!(
             !feedback
                 .evaluate_draw(&[c0, c1], &[c0, c1], &[c0, c1])
+                .unwrap()
                 .end_pass
         );
         assert_eq!(feedback.counters().self_feedback_preserved, 1);
         assert_eq!(feedback.counters().load_only_preserved, 0);
         feedback.end_pass_explicit();
-        assert!(!feedback.evaluate_draw(&[c0], &[c0], &[c0]).end_pass);
+        assert!(
+            !feedback
+                .evaluate_draw(&[c0], &[c0], &[c0])
+                .unwrap()
+                .end_pass
+        );
         assert_eq!(feedback.counters().self_feedback_preserved, 2);
 
         let mut delayed = PassTracker::new();
-        assert!(!delayed.evaluate_draw(&[c0, c1], &[], &[c1]).end_pass);
-        assert!(!delayed.evaluate_draw(&[c0, c1], &[c0], &[c0]).end_pass);
+        assert!(
+            !delayed
+                .evaluate_draw(&[c0, c1], &[], &[c1])
+                .unwrap()
+                .end_pass
+        );
+        assert!(
+            !delayed
+                .evaluate_draw(&[c0, c1], &[c0], &[c0])
+                .unwrap()
+                .end_pass
+        );
         assert_eq!(delayed.counters().self_feedback_preserved, 1);
         assert_eq!(delayed.counters().load_only_preserved, 0);
         assert_eq!(
-            delayed.evaluate_draw(&[c0, c1], &[c0], &[c0]),
+            delayed.evaluate_draw(&[c0, c1], &[c0], &[c0]).unwrap(),
             PassHazardDecision {
                 end_pass: true,
                 reason: Some(PassEndReason::SampleAfterWriteColor),
             }
         );
         assert_eq!(delayed.counters().self_feedback_preserved, 1);
+    }
 
-        let mut implicit_active = PassTracker::new();
-        assert!(!implicit_active.evaluate_draw(&[], &[], &[c0]).end_pass);
-        assert!(!implicit_active.evaluate_draw(&[c0], &[], &[c0]).end_pass);
-        assert_eq!(implicit_active.counters().target_changed, 0);
+    #[test]
+    fn pass_tracker_rejects_unbound_writes_and_counts_transfer_upload_once() {
+        let c0 = color(0);
+        let d0_same_img = depth(0);
+        let mut tracker = PassTracker::new();
+
+        // Writing an attachment not present in `bound` fails closed without opening a pass.
+        let err = tracker.evaluate_draw(&[], &[], &[c0]).unwrap_err();
+        assert_eq!(err, PipelineError::UnboundAttachmentWrite(c0.image));
+        assert!(
+            err.to_string()
+                .contains("attachment write without matching binding")
+        );
+        assert!(!tracker.is_pass_open());
+        assert_eq!(tracker.draws_in_pass(), 0);
+
+        // Wrong attachment kind (Color bound vs Depth written) is also rejected atomically.
+        assert_eq!(
+            tracker.evaluate_draw(&[c0], &[], &[d0_same_img]),
+            Err(PipelineError::UnboundAttachmentWrite(d0_same_img.image))
+        );
+        assert!(!tracker.is_pass_open());
+
+        // `end_pass_for_transfer` is a no-op when closed, and counts exactly once when open.
+        assert_eq!(
+            tracker.end_pass_for_transfer(),
+            PassHazardDecision {
+                end_pass: false,
+                reason: None,
+            }
+        );
+        assert_eq!(tracker.counters().transfer_upload, 0);
+        assert!(!tracker.evaluate_draw(&[c0], &[], &[c0]).unwrap().end_pass);
+        assert_eq!(
+            tracker.end_pass_for_transfer(),
+            PassHazardDecision {
+                end_pass: true,
+                reason: Some(PassEndReason::TransferUpload),
+            }
+        );
+        assert!(!tracker.is_pass_open());
+        assert_eq!(tracker.counters().transfer_upload, 1);
+        assert!(!tracker.end_pass_for_transfer().end_pass);
+        assert_eq!(tracker.counters().transfer_upload, 1);
+    }
+
+    #[test]
+    fn pass_tracker_subresource_ranges_isolate_disjoint_layers_and_mips_but_catch_overlaps() {
+        let layer3 = AttachmentUse::with_subresource(
+            img(0),
+            AttachmentKind::Color,
+            ImageSubresourceRange::single(ImageAspectMask::COLOR, 0, 3),
+        );
+        let layer5 = AttachmentUse::with_subresource(
+            img(0),
+            AttachmentKind::Color,
+            ImageSubresourceRange::single(ImageAspectMask::COLOR, 0, 5),
+        );
+        let mip1_layer3 = AttachmentUse::with_subresource(
+            img(0),
+            AttachmentKind::Color,
+            ImageSubresourceRange::single(ImageAspectMask::COLOR, 1, 3),
+        );
+        let empty_mip = ImageSubresourceRange {
+            aspects: ImageAspectMask::COLOR,
+            base_mip: 1,
+            mip_count: 0,
+            base_layer: 0,
+            layer_count: 1,
+        };
+        let empty_layer = ImageSubresourceRange {
+            aspects: ImageAspectMask::COLOR,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 1,
+            layer_count: 0,
+        };
+        assert!(!empty_mip.intersects(ImageSubresourceRange::WHOLE_COLOR));
+        assert!(!ImageSubresourceRange::WHOLE_COLOR.intersects(empty_mip));
+        assert!(!empty_layer.intersects(ImageSubresourceRange::WHOLE_COLOR));
+        assert!(!ImageSubresourceRange::WHOLE_COLOR.intersects(empty_layer));
+        assert!(!ImageSubresourceRange::WHOLE_COLOR.contains_range(empty_mip));
+        assert!(!ImageSubresourceRange::WHOLE_COLOR.contains_range(empty_layer));
+        assert!(!empty_mip.contains_range(layer3.subresource));
+        assert!(!layer3.subresource.intersects(layer5.subresource));
+        assert!(!layer3.subresource.intersects(mip1_layer3.subresource));
+        assert!(!mip1_layer3.subresource.intersects(layer3.subresource));
+        let layer4 = ImageSubresourceRange::single(ImageAspectMask::COLOR, 0, 4);
+        assert!(!layer3.subresource.intersects(layer4));
+        assert!(!layer4.intersects(layer3.subresource));
+        assert!(ImageSubresourceRange::WHOLE_COLOR.contains_range(layer3.subresource));
+        assert!(
+            !layer3
+                .subresource
+                .contains_range(ImageSubresourceRange::WHOLE_COLOR)
+        );
+        assert!(!ImageAspectMask::COLOR.intersects(ImageAspectMask::DEPTH));
+        assert!(!ImageAspectMask::STENCIL.intersects(ImageAspectMask::COLOR));
+        assert!(!ImageAspectMask::STENCIL.intersects(ImageAspectMask::DEPTH));
+        assert!(ImageAspectMask::DEPTH_STENCIL.contains(ImageAspectMask::DEPTH));
+        assert!(ImageAspectMask::DEPTH_STENCIL.contains(ImageAspectMask::STENCIL));
+        assert!(!ImageAspectMask::DEPTH.contains(ImageAspectMask::DEPTH_STENCIL));
+
+        // Writing layer 3 while sampling disjoint layer 5 (or mip 1) does not break the pass.
+        let mut tracker = PassTracker::new();
+        assert!(
+            !tracker
+                .evaluate_draw(&[layer3], &[], &[layer3])
+                .unwrap()
+                .end_pass
+        );
+        assert!(
+            !tracker
+                .evaluate_draw(&[layer3], &[layer5, mip1_layer3], &[layer3])
+                .unwrap()
+                .end_pass
+        );
+        assert_eq!(tracker.draws_in_pass(), 2);
+        assert_eq!(tracker.counters().sample_after_write_color, 0);
+
+        // Sampling the whole image (overlapping layer 3) breaks with SampleAfterWriteColor.
+        assert_eq!(
+            tracker
+                .evaluate_draw(&[layer3], &[color(0)], &[layer3])
+                .unwrap(),
+            PassHazardDecision {
+                end_pass: true,
+                reason: Some(PassEndReason::SampleAfterWriteColor),
+            }
+        );
+
+        // Binding layer 3 does not authorize writing layer 5.
+        assert_eq!(
+            tracker.evaluate_draw(&[layer3], &[], &[layer5]),
+            Err(PipelineError::UnboundAttachmentWrite(img(0)))
+        );
     }
 
     #[test]

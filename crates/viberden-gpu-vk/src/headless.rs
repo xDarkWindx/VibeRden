@@ -1,5 +1,5 @@
-//! Vulkan 1.3+ headless frame renderer over `VK_EXT_headless_surface` + `dynamicRendering`
-//! (`0.6d3b`, `unsafe-island`, `docs/tasks/lote-0.6d.md` §3.4).
+//! Vulkan 1.3+ headless frame renderer (`VK_EXT_headless_surface` / Windows `VK_KHR_win32_surface`
+//! + `dynamicRendering`, `unsafe-island`, `docs/architecture.md` §8.4).
 //!
 //! Consumes [`RenderPacket`] batches validated by [`RecorderState`], manages GPU resources and
 //! [`HeadlessSwapchain`], synchronizes frames with named timeline-semaphore waits (zero

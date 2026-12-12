@@ -1,5 +1,5 @@
 //! Vulkan 1.3+ pure frame/draw/present validators, barrier specs, command-buffer recording
-//! primitives, and named timeline-semaphore waits (`0.6d3a`, `docs/tasks/lote-0.6d.md` §3.4).
+//! primitives, and named timeline-semaphore waits (`unsafe-island`, `docs/architecture.md` §5.3, §8.4).
 //!
 //! All handles (`ash::vk::*`) remain `pub(crate)`; every `unsafe` block holds at most one
 //! operation with an explicit `// SAFETY:` invariant.

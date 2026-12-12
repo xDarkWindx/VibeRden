@@ -1,5 +1,5 @@
-//! Headless `VK_KHR_swapchain` surface negotiation and lifecycle over `VK_EXT_headless_surface`
-//! (`0.6d2b`, `unsafe-island`, `docs/tasks/lote-0.6d.md` §3.3).
+//! Headless `VK_KHR_swapchain` surface negotiation and lifecycle (`VK_EXT_headless_surface` /
+//! Windows `VK_KHR_win32_surface`, `unsafe-island`, `docs/architecture.md` §8.4).
 //!
 //! All handles (`ash::vk::*`) remain `pub(crate)`; every `unsafe` block holds at most one
 //! operation with an explicit `// SAFETY:` invariant.

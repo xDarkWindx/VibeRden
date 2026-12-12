@@ -1,5 +1,5 @@
 //! Vulkan 1.3+ device buffers, color images, and `SyntheticColoredQuad` graphics pipeline
-//! (`0.6d2a`, `unsafe-island`, `docs/tasks/lote-0.6d.md` §3.3).
+//! (`unsafe-island`, `docs/architecture.md` §8.2, §8.4).
 //!
 //! All handles (`ash::vk::*`) remain `pub(crate)`; every `unsafe` block holds at most one
 //! operation with an explicit `// SAFETY:` invariant.

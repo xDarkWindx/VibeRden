@@ -1,4 +1,4 @@
-//! Vulkan 1.3+ headless instance/device context (`unsafe-island`, `docs/tasks/lote-0.6d.md` §3.2).
+//! Vulkan 1.3+ headless instance/device context (`unsafe-island`, `docs/architecture.md` §8.2, §8.4).
 //!
 //! Owns `ash::Entry`, `VkInstance`, optional `VK_EXT_debug_utils` messenger, headless surface,
 //! physical/logical device, graphics queue, command pool/buffer, and timeline semaphore.

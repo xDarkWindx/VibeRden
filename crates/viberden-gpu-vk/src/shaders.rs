@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Pre-assembled SPIR-V 1.0 vertex and fragment shaders for `SyntheticColoredQuad`
-//! (`docs/tasks/lote-0.6d.md` §3.1).
+//! (`docs/architecture.md` §8.4).
 //!
 //! Layout matches `viberden_gpu_core::QuadVertex` (`location 0`: `vec2 in_pos` at offset `0`;
 //! `location 1`: `vec4 in_color` at offset `8`; stride `24` bytes). Assembled with `spirv-as`

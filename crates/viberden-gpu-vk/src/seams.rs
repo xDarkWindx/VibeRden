@@ -244,6 +244,36 @@ impl SwapchainHookState {
     }
 }
 
+/// Permitted explicit boundaries for global GPU device drains (`vkDeviceWaitIdle`, §5.3).
+///
+/// Frame-path waits must use named timeline/fence/present synchronization and never invoke a global
+/// device or queue drain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GlobalDrainReason {
+    Shutdown,
+    Reset,
+    DeviceLostRecovery,
+    TraceSnapshot,
+}
+
+impl GlobalDrainReason {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shutdown => "shutdown",
+            Self::Reset => "reset",
+            Self::DeviceLostRecovery => "device_lost_recovery",
+            Self::TraceSnapshot => "trace_snapshot",
+        }
+    }
+}
+
+impl std::fmt::Display for GlobalDrainReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Pre-submit reservation for one guest presentation backpressure slot (`docs/architecture.md` §8.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PresentSlotReservation {
@@ -1191,5 +1221,21 @@ mod tests {
             ))
         );
         assert_eq!(q_res_mismatch.abort_reservation(r_a), Ok(()));
+    }
+
+    #[test]
+    fn global_drain_reason_tokens_cover_every_permitted_boundary() {
+        use super::GlobalDrainReason as R;
+
+        assert_send_sync::<R>();
+        for (reason, token) in [
+            (R::Shutdown, "shutdown"),
+            (R::Reset, "reset"),
+            (R::DeviceLostRecovery, "device_lost_recovery"),
+            (R::TraceSnapshot, "trace_snapshot"),
+        ] {
+            assert_eq!(reason.as_str(), token);
+            assert_eq!(reason.to_string(), token);
+        }
     }
 }

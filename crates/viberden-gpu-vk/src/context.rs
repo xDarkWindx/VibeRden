@@ -14,9 +14,12 @@ use ash::vk;
 
 use crate::cmd_ops::{WaitOutcome, classify_wait_result};
 use crate::context_probe::{
-    InstanceAvail, ValidationSinkInner, build_device_facts, check_instance_api_version,
-    check_validation_report, cstr_str, debug_messenger_info, is_graphics_queue_family,
-    merge_layer_extensions, select_physical_device, to_cstrings, verify_instance_reqs, vk_err,
+    EXT_GET_SURFACE_CAPS2, EXT_SURFACE_MAINTENANCE1, EXT_SWAPCHAIN_MAINTENANCE1, InstanceAvail,
+    ValidationSinkInner, append_unique_ext, build_device_facts, check_instance_api_version,
+    check_validation_report, cstr_str, debug_messenger_info,
+    has_surface_maintenance1_instance_exts, has_swapchain_maintenance1_device_ext,
+    is_graphics_queue_family, merge_layer_extensions, select_physical_device,
+    swapchain_maintenance1_feature_ready, to_cstrings, verify_instance_reqs, vk_err,
 };
 use crate::{
     DeviceFacts, DevicePolicy, QuirkLogEntry, VkBackendError as E, VkExtensionRequests,
@@ -26,7 +29,7 @@ use crate::{
 pub use crate::context_probe::{ValidationReport, VkHeadlessConfig};
 
 type Res<T> = Result<T, E>;
-type QueriedCandidate = ((vk::PhysicalDevice, u32), DeviceFacts, Vec<String>);
+type QueriedCandidate = ((vk::PhysicalDevice, u32, bool), DeviceFacts, Vec<String>);
 
 const fn destroyed_err() -> E {
     vk_err("context_destroyed", vk::Result::ERROR_DEVICE_LOST)
@@ -206,6 +209,7 @@ fn query_physical_device(
     h: &VkContextHandles,
     pdev: vk::PhysicalDevice,
     inst: InstanceAvail,
+    inst_maint1: bool,
 ) -> Res<Option<QueriedCandidate>> {
     // SAFETY: `h.instance` and `pdev` are valid handles from `enumerate_physical_devices`.
     let p10 = unsafe { h.instance.get_physical_device_properties(pdev) };
@@ -234,23 +238,6 @@ fn query_physical_device(
     let Some(qfi) = found_qfi else {
         return Ok(None);
     };
-    let mut drv = vk::PhysicalDeviceDriverProperties::default();
-    let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut drv);
-    // SAFETY: `pdev` reports Vulkan >= 1.3; chaining `PhysicalDeviceDriverProperties` is valid.
-    unsafe {
-        h.instance
-            .get_physical_device_properties2(pdev, &mut props2);
-    }
-    let mut vk12 = vk::PhysicalDeviceVulkan12Features::default();
-    let mut vk13 = vk::PhysicalDeviceVulkan13Features::default();
-    let mut features2 = vk::PhysicalDeviceFeatures2::default()
-        .push_next(&mut vk12)
-        .push_next(&mut vk13);
-    // SAFETY: `pdev` reports Vulkan >= 1.3; chaining Vulkan 1.2/1.3 feature structs is valid.
-    unsafe {
-        h.instance
-            .get_physical_device_features2(pdev, &mut features2);
-    }
     // SAFETY: `h.instance` and `pdev` are valid handles.
     let raw_exts = unsafe { h.instance.enumerate_device_extension_properties(pdev) }
         .map_err(|e| vk_err("vkEnumerateDeviceExtensionProperties", e))?;
@@ -258,8 +245,32 @@ fn query_physical_device(
         .iter()
         .map(|e| cstr_str(e.extension_name_as_c_str()))
         .collect();
+    let mut drv = vk::PhysicalDeviceDriverProperties::default();
+    let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut drv);
+    // SAFETY: `pdev` reports Vulkan >= 1.3; chaining `PhysicalDeviceDriverProperties` is valid.
+    unsafe {
+        h.instance
+            .get_physical_device_properties2(pdev, &mut props2);
+    }
+    let query_maint1 = inst_maint1 && has_swapchain_maintenance1_device_ext(&exts);
+    let mut vk12 = vk::PhysicalDeviceVulkan12Features::default();
+    let mut vk13 = vk::PhysicalDeviceVulkan13Features::default();
+    let mut maint1_feat = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default();
+    let mut features2 = vk::PhysicalDeviceFeatures2::default()
+        .push_next(&mut vk12)
+        .push_next(&mut vk13);
+    if query_maint1 {
+        features2 = features2.push_next(&mut maint1_feat);
+    }
+    // SAFETY: `pdev` reports Vulkan >= 1.3; chained feature structs live across the call.
+    unsafe {
+        h.instance
+            .get_physical_device_features2(pdev, &mut features2);
+    }
+    let maint1_ready =
+        swapchain_maintenance1_feature_ready(query_maint1, maint1_feat.swapchain_maintenance1);
     let facts = build_device_facts(&p10, &drv, &vk12, &vk13, inst, &exts);
-    Ok(Some(((pdev, qfi), facts, exts)))
+    Ok(Some(((pdev, qfi, maint1_ready), facts, exts)))
 }
 
 fn init_logical_device(
@@ -267,8 +278,13 @@ fn init_logical_device(
     pdev: vk::PhysicalDevice,
     qfi: u32,
     dev_exts: &[String],
+    enable_maint1: bool,
 ) -> Res<()> {
-    let e_cs = to_cstrings(dev_exts)?;
+    let mut final_exts = dev_exts.to_vec();
+    if enable_maint1 {
+        append_unique_ext(&mut final_exts, EXT_SWAPCHAIN_MAINTENANCE1);
+    }
+    let e_cs = to_cstrings(&final_exts)?;
     let e_ptrs: Vec<*const c_char> = e_cs.iter().map(|s| s.as_ptr()).collect();
     let prio = [1.0_f32];
     let q_info = vk::DeviceQueueCreateInfo::default()
@@ -276,12 +292,17 @@ fn init_logical_device(
         .queue_priorities(&prio);
     let mut en12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
     let mut en13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
-    let dev_info = vk::DeviceCreateInfo::default()
+    let mut en_maint1 =
+        vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default().swapchain_maintenance1(true);
+    let mut dev_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(std::slice::from_ref(&q_info))
         .enabled_extension_names(&e_ptrs)
         .push_next(&mut en12)
         .push_next(&mut en13);
-    // SAFETY: `pdev` passed 1.3 policy; `e_cs`, `q_info`, `en12`, and `en13` live across the call.
+    if enable_maint1 {
+        dev_info = dev_info.push_next(&mut en_maint1);
+    }
+    // SAFETY: `pdev` passed 1.3 policy; `e_cs`, `q_info`, `en12`, `en13`, and `en_maint1` live across the call.
     let device = unsafe { h.instance.create_device(pdev, &dev_info, None) }
         .map_err(|e| vk_err("vkCreateDevice", e))?;
     h.physical_device = pdev;
@@ -326,12 +347,25 @@ pub struct VkHeadlessContext {
     validation_sink: Arc<Mutex<ValidationSinkInner>>,
     facts: DeviceFacts,
     policy: DevicePolicy,
+    swapchain_maintenance1: bool,
     _not_sync: PhantomData<Cell<()>>,
 }
 
 impl VkHeadlessContext {
     /// Initializes a Vulkan 1.3 headless context over `VK_EXT_headless_surface`.
     pub fn new(config: &VkHeadlessConfig) -> Res<Self> {
+        Self::new_internal(config, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_maintenance1(
+        config: &VkHeadlessConfig,
+        allow_maintenance1: bool,
+    ) -> Res<Self> {
+        Self::new_internal(config, allow_maintenance1)
+    }
+
+    fn new_internal(config: &VkHeadlessConfig, allow_maintenance1: bool) -> Res<Self> {
         let entry = load_vulkan_entry()?;
         // SAFETY: `entry` is a valid loaded Vulkan entry point table.
         let ver = unsafe { entry.try_enumerate_instance_version() }
@@ -347,7 +381,7 @@ impl VkHeadlessContext {
             .iter()
             .map(String::as_str)
             .collect();
-        let reqs = VkExtensionRequests::for_session(
+        let mut reqs = VkExtensionRequests::for_session(
             true,
             config.require_validation,
             &extra_inst,
@@ -379,6 +413,11 @@ impl VkHeadlessContext {
                 .collect())
         })?;
         let inst_avail = verify_instance_reqs(&layers, &exts, &reqs, config.require_validation)?;
+        let inst_maint1 = allow_maintenance1 && has_surface_maintenance1_instance_exts(&exts);
+        if inst_maint1 {
+            append_unique_ext(&mut reqs.instance_extensions, EXT_GET_SURFACE_CAPS2);
+            append_unique_ext(&mut reqs.instance_extensions, EXT_SURFACE_MAINTENANCE1);
+        }
         let validation_sink = Arc::new(Mutex::new(ValidationSinkInner::default()));
         let mut guard =
             create_instance_and_surface(entry, &reqs, config.require_validation, &validation_sink)?;
@@ -389,13 +428,13 @@ impl VkHeadlessContext {
                 .map_err(|e| vk_err("vkEnumeratePhysicalDevices", e))?;
             let mut out = Vec::new();
             for pdev in pdevs {
-                if let Some(cand) = query_physical_device(h, pdev, inst_avail)? {
+                if let Some(cand) = query_physical_device(h, pdev, inst_avail, inst_maint1)? {
                     out.push(cand);
                 }
             }
             out
         };
-        let ((pdev, qfi), facts, policy) = select_physical_device(
+        let ((pdev, qfi, swapchain_maintenance1), facts, policy) = select_physical_device(
             candidates,
             &reqs.device_extensions,
             config.require_validation,
@@ -405,14 +444,21 @@ impl VkHeadlessContext {
             pdev,
             qfi,
             &reqs.device_extensions,
+            swapchain_maintenance1,
         )?;
         Ok(Self {
             handles: Some(guard.0.take().ok_or_else(destroyed_err)?),
             validation_sink,
             facts,
             policy,
+            swapchain_maintenance1,
             _not_sync: PhantomData,
         })
+    }
+
+    #[must_use]
+    pub const fn swapchain_maintenance1_enabled(&self) -> bool {
+        self.swapchain_maintenance1
     }
 
     #[must_use]
@@ -961,5 +1007,17 @@ mod tests {
             }
             other => panic!("expected ValidationError(SYNC-HAZARD), got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn swapchain_maintenance1_negotiation_and_opt_out_work_cleanly() {
+        let cfg = base_config(true);
+        let ctx_on = VkHeadlessContext::new(&cfg).unwrap();
+        assert!(ctx_on.swapchain_maintenance1_enabled());
+        assert_eq!(ctx_on.finish().unwrap().error_count, 0);
+
+        let ctx_off = VkHeadlessContext::new_with_maintenance1(&cfg, false).unwrap();
+        assert!(!ctx_off.swapchain_maintenance1_enabled());
+        assert_eq!(ctx_off.finish().unwrap().error_count, 0);
     }
 }

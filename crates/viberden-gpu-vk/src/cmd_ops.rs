@@ -1157,10 +1157,12 @@ mod tests {
             .unwrap();
             let img = VkImageEntry::create_color(&ctx, 64, 64, PixelFormat::Rgba8Unorm).unwrap();
             let mut sc_slot: Option<HeadlessSwapchain> = None;
+            let mut retired = std::collections::VecDeque::new();
             let mut hook = SwapchainHookState::new();
             ensure_swapchain(
                 &ctx,
                 &mut sc_slot,
+                &mut retired,
                 &mut hook,
                 64,
                 64,
@@ -1320,12 +1322,9 @@ mod tests {
 
         fn finish(mut self) {
             let dev = self.ctx.handles().unwrap().device().unwrap();
-            self.sc_slot
-                .take()
-                .unwrap()
-                .try_destroy(&self.ctx)
-                .map_err(|b| b.1)
-                .unwrap();
+            // SAFETY: Test fixture shutdown drain before destroying swapchain and child handles.
+            unsafe { dev.device_wait_idle() }.unwrap();
+            self.sc_slot.take().unwrap().destroy_after_device_idle(dev);
             // SAFETY: Timeline fence completed; destroys test pipeline before layout.
             unsafe { dev.destroy_pipeline(self.pipeline, None) };
             // SAFETY: Pipeline destroyed; destroys test layout.

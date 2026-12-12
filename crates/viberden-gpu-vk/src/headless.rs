@@ -6,7 +6,7 @@
 //! `vkDeviceWaitIdle` in the frame path), and returns deterministic RGBA8 readbacks + XXH3 hashes.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::marker::PhantomData;
 use std::ops::BitOr;
@@ -29,10 +29,13 @@ use crate::resources::{
     VkBufferEntry, VkImageEntry, VkTransferImage, create_quad_pipeline,
     create_quad_pipeline_layout, dev_handles,
 };
-use crate::swapchain::{HeadlessSwapchain, ensure_swapchain, validate_present_format_features};
+use crate::swapchain::{
+    HeadlessSwapchain, RetiredSwapchain, RetirementProof, ensure_swapchain,
+    reap_retired_swapchains, retire_old_swapchain, validate_present_format_features,
+};
 use crate::{
-    DriverVersion, PresentSlotQueue, PresentSlotToken, RecordedAction as A, RecorderState,
-    SwapchainHookState, ValidationReport, VkBackendError as E, VkHeadlessContext,
+    DriverVersion, GlobalDrainReason, PresentSlotQueue, PresentSlotToken, RecordedAction as A,
+    RecorderState, SwapchainHookState, ValidationReport, VkBackendError as E, VkHeadlessContext,
 };
 
 #[derive(Default)]
@@ -158,22 +161,6 @@ fn ensure_transfer_image(
     Ok(())
 }
 
-fn wait_in_flight(
-    dev: &ash::Device,
-    timeline: vk::Semaphore,
-    queue: vk::Queue,
-    fence_seq: GpuFenceSeq,
-    wait_tl: impl FnOnce(&ash::Device, vk::Semaphore, GpuFenceSeq) -> Result<(), vk::Result>,
-    wait_q: impl FnOnce(&ash::Device, vk::Queue) -> Result<(), vk::Result>,
-) -> WaitOutcome {
-    match classify_wait_result("vkWaitSemaphores", wait_tl(dev, timeline, fence_seq)) {
-        WaitOutcome::StillInFlight(_) => {
-            classify_wait_result("vkQueueWaitIdle", wait_q(dev, queue))
-        }
-        done => done,
-    }
-}
-
 /// Single-owner Vulkan 1.3 headless renderer (`!Sync`, belongs to the GPU Reference Thread).
 pub struct VkHeadlessRenderer {
     context: Option<VkHeadlessContext>,
@@ -190,8 +177,11 @@ pub struct VkHeadlessRenderer {
     pipeline_layout: vk::PipelineLayout,
     retained_buffers: Vec<VkBufferEntry>,
     retained_transfer_images: Vec<VkTransferImage>,
-    retained_swapchains: Vec<HeadlessSwapchain>,
+    retired_swapchains: VecDeque<RetiredSwapchain>,
     pending_in_flight: Option<GpuFenceSeq>,
+    last_completed_fence: GpuFenceSeq,
+    global_drain_count: u64,
+    last_global_drain_reason: Option<GlobalDrainReason>,
     _not_sync: PhantomData<Cell<()>>,
 }
 
@@ -216,8 +206,11 @@ impl VkHeadlessRenderer {
             pipeline_layout,
             retained_buffers: Vec::new(),
             retained_transfer_images: Vec::new(),
-            retained_swapchains: Vec::new(),
+            retired_swapchains: VecDeque::new(),
             pending_in_flight: None,
+            last_completed_fence: GpuFenceSeq::ZERO,
+            global_drain_count: 0,
+            last_global_drain_reason: None,
             _not_sync: PhantomData,
         })
     }
@@ -252,9 +245,63 @@ impl VkHeadlessRenderer {
         &self.present_lifecycle
     }
 
-    /// Explicitly recovers retained present slots once no in-flight GPU work or swapchain remains.
+    #[must_use]
+    pub const fn global_drain_count(&self) -> u64 {
+        self.global_drain_count
+    }
+
+    #[must_use]
+    pub const fn last_global_drain_reason(&self) -> Option<GlobalDrainReason> {
+        self.last_global_drain_reason
+    }
+
+    #[must_use]
+    pub fn retired_swapchain_count(&self) -> usize {
+        self.retired_swapchains.len()
+    }
+
+    /// Runs an explicit global device drain (`vkDeviceWaitIdle`) at a permitted §5.3 boundary,
+    /// recording reason and count and reclaiming retired swapchains, retained buffers, and slots.
+    pub fn global_drain(&mut self, reason: GlobalDrainReason) -> Result<(), E> {
+        self.global_drain_with_wait(reason, |dev| {
+            // SAFETY: Single-owner explicit §5.3 boundary drain (`reason` recorded).
+            unsafe { dev.device_wait_idle() }
+        })
+    }
+
+    pub(crate) fn global_drain_with_wait(
+        &mut self,
+        reason: GlobalDrainReason,
+        wait_device: impl FnOnce(&ash::Device) -> Result<(), vk::Result>,
+    ) -> Result<(), E> {
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (_, dev) = dev_handles(ctx)?;
+        self.global_drain_count = self.global_drain_count.saturating_add(1);
+        self.last_global_drain_reason = Some(reason);
+        let outcome = classify_wait_result("vkDeviceWaitIdle", wait_device(dev));
+        match outcome {
+            WaitOutcome::StillInFlight(err) => Err(err),
+            WaitOutcome::Completed | WaitOutcome::DeviceLost => {
+                for entry in std::mem::take(&mut self.retired_swapchains) {
+                    entry.swapchain.destroy_after_device_idle(dev);
+                }
+                destroy_buffers(ctx, std::mem::take(&mut self.retained_buffers));
+                destroy_transfer_images(ctx, std::mem::take(&mut self.retained_transfer_images));
+                self.pending_in_flight = None;
+                let _ = self.present_slots.recover_all_after_drain();
+                let _ = self.present_lifecycle.abort_to_close();
+                if matches!(outcome, WaitOutcome::DeviceLost) {
+                    Err(vk_err("vkDeviceWaitIdle", vk::Result::ERROR_DEVICE_LOST))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// Explicitly recovers retained present slots once no in-flight GPU work or retired swapchain remains.
     pub fn recover_retained_present_slots(&mut self) -> Result<u32, E> {
-        if self.pending_in_flight.is_some() || !self.retained_swapchains.is_empty() {
+        if self.pending_in_flight.is_some() || !self.retired_swapchains.is_empty() {
             return Err(E::PresentSlotViolation("in_flight_work_still_pending"));
         }
         let recovered = self.present_slots.recover_all_after_drain();
@@ -302,8 +349,14 @@ impl VkHeadlessRenderer {
     ) {
         if let Some(ctx) = self.context.as_ref() {
             if let Some(sc) = self.swapchain.take() {
-                if let Err(kept) = sc.try_destroy(ctx) {
-                    self.retained_swapchains.push(kept.0);
+                if let Ok((_, dev)) = dev_handles(ctx) {
+                    retire_old_swapchain(
+                        dev,
+                        Some(sc),
+                        &mut self.retired_swapchains,
+                        false,
+                        ctx.swapchain_maintenance1_enabled(),
+                    );
                 }
                 self.swapchain_hook.suspend();
             }
@@ -314,6 +367,7 @@ impl VkHeadlessRenderer {
 
     fn destroy_resources_with_wait(
         &mut self,
+        reason: GlobalDrainReason,
         wait_device: impl FnOnce(&ash::Device) -> Result<(), vk::Result>,
     ) -> WaitOutcome {
         let Some(ctx) = self.context.as_ref() else {
@@ -322,6 +376,8 @@ impl VkHeadlessRenderer {
         let Ok((_, dev)) = dev_handles(ctx) else {
             return WaitOutcome::Completed;
         };
+        self.global_drain_count = self.global_drain_count.saturating_add(1);
+        self.last_global_drain_reason = Some(reason);
         let outcome = classify_wait_result("vkDeviceWaitIdle", wait_device(dev));
         if matches!(outcome, WaitOutcome::StillInFlight(_)) {
             return outcome;
@@ -330,8 +386,8 @@ impl VkHeadlessRenderer {
             sc.destroy_after_device_idle(dev);
             self.swapchain_hook.suspend();
         }
-        for sc in std::mem::take(&mut self.retained_swapchains) {
-            sc.destroy_after_device_idle(dev);
+        for entry in std::mem::take(&mut self.retired_swapchains) {
+            entry.swapchain.destroy_after_device_idle(dev);
         }
         for (_, pipe) in std::mem::take(&mut self.pipelines) {
             // SAFETY: Device is idle (or lost) and `pipe` was created on `dev`.
@@ -363,7 +419,7 @@ impl VkHeadlessRenderer {
     }
 
     fn drop_with_wait(&mut self, wait_device: impl FnOnce(&ash::Device) -> Result<(), vk::Result>) {
-        let outcome = self.destroy_resources_with_wait(wait_device);
+        let outcome = self.destroy_resources_with_wait(GlobalDrainReason::Shutdown, wait_device);
         if let Some(ctx) = self.context.as_mut() {
             match outcome {
                 WaitOutcome::Completed | WaitOutcome::DeviceLost => {
@@ -378,7 +434,8 @@ impl VkHeadlessRenderer {
         mut self,
         wait_device: impl FnOnce(&ash::Device) -> Result<(), vk::Result>,
     ) -> Result<ValidationReport, E> {
-        let res_outcome = self.destroy_resources_with_wait(wait_device);
+        let res_outcome =
+            self.destroy_resources_with_wait(GlobalDrainReason::Shutdown, wait_device);
         let mut ctx = self.context.take().ok_or_else(finished_err)?;
         match res_outcome {
             WaitOutcome::Completed => {
@@ -559,6 +616,7 @@ impl VkHeadlessRenderer {
         ensure_swapchain(
             ctx,
             &mut self.swapchain,
+            &mut self.retired_swapchains,
             &mut self.swapchain_hook,
             sw,
             sh,
@@ -628,21 +686,41 @@ impl VkHeadlessRenderer {
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
         let cb = h.command_buffer;
-        let sc = self.swapchain.as_ref().ok_or(E::SwapchainNotSuspended)?;
-        let (nil, f) = (vk::Semaphore::null(), sc.acquire_fence);
-        // SAFETY: `sc.swapchain` and `sc.acquire_fence` are live on `dev`.
-        let (img_idx, _) = unsafe { sc.loader.acquire_next_image(sc.swapchain, u64::MAX, nil, f) }
-            .map_err(|e| vk_err("vkAcquireNextImageKHR", e))?;
-        // SAFETY: `sc.acquire_fence` was submitted to `acquire_next_image` above.
-        unsafe { dev.wait_for_fences(&[f], true, u64::MAX) }
-            .map_err(|e| vk_err("vkWaitForFences", e))?;
-        // SAFETY: `sc.acquire_fence` is signaled and idle after `wait_for_fences`.
-        unsafe { dev.reset_fences(&[f]) }.map_err(|e| vk_err("vkResetFences", e))?;
+        let (img_idx, sc_img, render_done, reacquired) = {
+            let sc = self.swapchain.as_mut().ok_or(E::SwapchainNotSuspended)?;
+            let (nil, f) = (vk::Semaphore::null(), sc.acquire_fence);
+            sc.acquire_fence_in_flight = true;
+            // SAFETY: `sc.swapchain` and `sc.acquire_fence` are live on `dev`.
+            let acquire_res =
+                unsafe { sc.loader.acquire_next_image(sc.swapchain, u64::MAX, nil, f) };
+            let (img_idx, _) = match acquire_res {
+                Ok(pair) => pair,
+                Err(e) => {
+                    sc.acquire_fence_in_flight = false;
+                    return Err(vk_err("vkAcquireNextImageKHR", e));
+                }
+            };
+            // SAFETY: `sc.acquire_fence` was submitted to `acquire_next_image` above.
+            unsafe { dev.wait_for_fences(&[f], true, u64::MAX) }
+                .map_err(|e| vk_err("vkWaitForFences", e))?;
+            sc.acquire_fence_in_flight = false;
+            // SAFETY: `sc.acquire_fence` is signaled and idle after `wait_for_fences`.
+            unsafe { dev.reset_fences(&[f]) }.map_err(|e| vk_err("vkResetFences", e))?;
+            let ood = || vk_err("vkAcquireNextImageKHR", vk::Result::ERROR_OUT_OF_DATE_KHR);
+            let idx = usize::try_from(img_idx).map_err(|_| ood())?;
+            let sc_img = sc.images.get(idx).copied().ok_or_else(ood)?;
+            let render_done = sc.render_finished.get(idx).copied().ok_or_else(ood)?;
+            sc.wait_and_reset_present_fence(dev, idx)?;
+            let reacquired = sc.on_image_acquired(img_idx);
+            (img_idx, sc_img, render_done, reacquired)
+        };
         self.swapchain_hook.record_acquire()?;
-        let ood = || vk_err("vkAcquireNextImageKHR", vk::Result::ERROR_OUT_OF_DATE_KHR);
-        let idx = usize::try_from(img_idx).map_err(|_| ood())?;
-        let sc_img = sc.images.get(idx).copied().ok_or_else(ood)?;
-        let render_done = sc.render_finished.get(idx).copied().ok_or_else(ood)?;
+        reap_retired_swapchains(
+            dev,
+            &mut self.retired_swapchains,
+            reacquired,
+            self.last_completed_fence,
+        )?;
         let inter = self
             .present_intermediate
             .as_ref()
@@ -692,22 +770,17 @@ impl VkHeadlessRenderer {
     fn try_reclaim_in_flight_with_wait(
         &mut self,
         wait_tl: impl FnOnce(&ash::Device, vk::Semaphore, GpuFenceSeq) -> Result<(), vk::Result>,
-        mut wait_q: impl FnMut(&ash::Device, vk::Queue) -> Result<(), vk::Result>,
     ) -> Result<(), E> {
-        if self.pending_in_flight.is_none() && self.retained_swapchains.is_empty() {
+        if self.pending_in_flight.is_none() && self.retired_swapchains.is_empty() {
             return Ok(());
         }
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
         let mut completed_fence = None;
         if let Some(fence_seq) = self.pending_in_flight {
-            match wait_in_flight(
-                dev,
-                h.timeline_semaphore,
-                h.queue,
-                fence_seq,
-                wait_tl,
-                &mut wait_q,
+            match classify_wait_result(
+                "vkWaitSemaphores",
+                wait_tl(dev, h.timeline_semaphore, fence_seq),
             ) {
                 WaitOutcome::Completed => {
                     destroy_buffers(ctx, std::mem::take(&mut self.retained_buffers));
@@ -716,11 +789,12 @@ impl VkHeadlessRenderer {
                         std::mem::take(&mut self.retained_transfer_images),
                     );
                     self.pending_in_flight = None;
+                    self.last_completed_fence = self.last_completed_fence.max(fence_seq);
                     completed_fence = Some(fence_seq);
                 }
                 WaitOutcome::DeviceLost => {
-                    for sc in std::mem::take(&mut self.retained_swapchains) {
-                        sc.destroy_after_device_idle(dev);
+                    for entry in std::mem::take(&mut self.retired_swapchains) {
+                        entry.swapchain.destroy_after_device_idle(dev);
                     }
                     destroy_buffers(ctx, std::mem::take(&mut self.retained_buffers));
                     destroy_transfer_images(
@@ -735,42 +809,53 @@ impl VkHeadlessRenderer {
                 WaitOutcome::StillInFlight(err) => return Err(err),
             }
         }
-        let had_retained_sc = !self.retained_swapchains.is_empty();
-        let mut remaining = std::mem::take(&mut self.retained_swapchains).into_iter();
-        while let Some(sc) = remaining.next() {
-            if let Err(kept) = sc.try_destroy_with_wait(ctx, &mut wait_q) {
-                self.retained_swapchains.push(kept.0);
-                self.retained_swapchains.extend(remaining);
-                return Err(kept.1);
-            }
+        reap_retired_swapchains(
+            dev,
+            &mut self.retired_swapchains,
+            false,
+            self.last_completed_fence,
+        )?;
+        let needs_global_drain = self
+            .retired_swapchains
+            .iter()
+            .any(|r| r.proof == RetirementProof::RequireGlobalDrain);
+        if needs_global_drain {
+            return Err(E::SwapchainStateViolation(
+                "retired_swapchain_requires_global_drain",
+            ));
         }
         if let Some(fence_seq) = completed_fence {
             let _ = self.present_slots.release_retained_up_to(fence_seq);
             let _ = self.present_lifecycle.abort_to_close();
         }
-        if had_retained_sc {
-            let _ = self.present_slots.recover_all_after_drain();
-            let _ = self.present_lifecycle.abort_to_close();
-        }
         Ok(())
+    }
+
+    fn retire_failed_present_swapchain(
+        swapchain: &mut Option<HeadlessSwapchain>,
+        retired: &mut VecDeque<RetiredSwapchain>,
+        hook: &mut SwapchainHookState,
+    ) {
+        if let Some(old_sc) = swapchain.take() {
+            retired.push_back(RetiredSwapchain {
+                swapchain: old_sc,
+                proof: RetirementProof::RequireGlobalDrain,
+            });
+            hook.suspend();
+        }
     }
 
     fn complete_submitted_present_with_wait(
         &mut self,
         sub: SubmittedFrame<'_>,
         wait_tl: impl FnOnce(&ash::Device, vk::Semaphore, GpuFenceSeq) -> Result<(), vk::Result>,
-        mut wait_q: impl FnMut(&ash::Device, vk::Queue) -> Result<(), vk::Result>,
     ) -> Result<RenderedFrame, E> {
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
-        // Wait on submitted timeline fence (or queue fallback) before freeing buffers (`VUID-00922`).
-        let wait_outcome = wait_in_flight(
-            dev,
-            h.timeline_semaphore,
-            h.queue,
-            sub.fence_seq,
-            wait_tl,
-            &mut wait_q,
+        // Named timeline wait only (zero frame-path `vkQueueWaitIdle`, §5.3).
+        let wait_outcome = classify_wait_result(
+            "vkWaitSemaphores",
+            wait_tl(dev, h.timeline_semaphore, sub.fence_seq),
         );
         match wait_outcome {
             WaitOutcome::StillInFlight(err) => {
@@ -785,10 +870,11 @@ impl VkHeadlessRenderer {
                 self.pending_in_flight = Some(sub.fence_seq);
                 let _ = self.present_slots.retain_on_error(sub.slot_token);
                 if sub.pres_res.is_err() {
-                    if let Some(old_sc) = self.swapchain.take() {
-                        self.retained_swapchains.push(old_sc);
-                        self.swapchain_hook.suspend();
-                    }
+                    Self::retire_failed_present_swapchain(
+                        &mut self.swapchain,
+                        &mut self.retired_swapchains,
+                        &mut self.swapchain_hook,
+                    );
                 } else {
                     let _ = self.swapchain_hook.record_present();
                 }
@@ -801,6 +887,9 @@ impl VkHeadlessRenderer {
                     old_sc.destroy_after_device_idle(dev);
                     self.swapchain_hook.suspend();
                 }
+                for entry in std::mem::take(&mut self.retired_swapchains) {
+                    entry.swapchain.destroy_after_device_idle(dev);
+                }
                 sub.readback.destroy(ctx);
                 destroy_buffers(ctx, sub.stagings);
                 let _ = self.present_slots.recover_all_after_drain();
@@ -808,20 +897,28 @@ impl VkHeadlessRenderer {
                 Err(vk_err("vkWaitSemaphores", vk::Result::ERROR_DEVICE_LOST))
             }
             WaitOutcome::Completed => {
+                self.last_completed_fence = self.last_completed_fence.max(sub.fence_seq);
+                let reap_res = reap_retired_swapchains(
+                    dev,
+                    &mut self.retired_swapchains,
+                    false,
+                    self.last_completed_fence,
+                );
                 let outcome = match sub.pres_res {
                     Err(e) => {
                         let _ = self.present_slots.retain_on_error(sub.slot_token);
-                        if let Some(old_sc) = self.swapchain.take() {
-                            if let Err(kept) = old_sc.try_destroy_with_wait(ctx, &mut wait_q) {
-                                self.retained_swapchains.push(kept.0);
-                            }
-                            self.swapchain_hook.suspend();
-                        }
+                        Self::retire_failed_present_swapchain(
+                            &mut self.swapchain,
+                            &mut self.retired_swapchains,
+                            &mut self.swapchain_hook,
+                        );
                         Err(e)
                     }
-                    Ok(_) => self
-                        .present_slots
-                        .release_on_fence(sub.slot_token, sub.fence_seq)
+                    Ok(_) => reap_res
+                        .and_then(|_| {
+                            self.present_slots
+                                .release_on_fence(sub.slot_token, sub.fence_seq)
+                        })
                         .and_then(|()| {
                             self.present_lifecycle
                                 .close_present(sub.pkt.frame_id, sub.fence_seq)
@@ -852,6 +949,45 @@ impl VkHeadlessRenderer {
         }
     }
 
+    fn queue_present_image(
+        &mut self,
+        img_idx: u32,
+        render_done: vk::Semaphore,
+        fence_seq: GpuFenceSeq,
+    ) -> Result<bool, E> {
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let use_maint1 = ctx.swapchain_maintenance1_enabled();
+        let (h, _) = dev_handles(ctx)?;
+        let sc = self.swapchain.as_mut().ok_or(E::SwapchainNotSuspended)?;
+        let idx = usize::try_from(img_idx)
+            .map_err(|_| vk_err("vkQueuePresentKHR", vk::Result::ERROR_OUT_OF_DATE_KHR))?;
+        let present_fence = if use_maint1 {
+            sc.present_fences.get(idx).copied()
+        } else {
+            None
+        };
+        let (wait_sems, scs, idxs) = ([render_done], [sc.swapchain], [img_idx]);
+        let fences = present_fence.map(|f| [f]);
+        let mut fence_info = fences
+            .as_ref()
+            .map(|fs| vk::SwapchainPresentFenceInfoEXT::default().fences(fs));
+        let mut p_info = vk::PresentInfoKHR::default()
+            .wait_semaphores(&wait_sems)
+            .swapchains(&scs)
+            .image_indices(&idxs);
+        if let Some(fi) = fence_info.as_mut() {
+            p_info = p_info.push_next(fi);
+        }
+        // SAFETY: `img_idx` was acquired above, `render_done` is signaled by `queue_submit`,
+        // and any `present_fence` is unsignaled and idle after `wait_and_reset_present_fence`.
+        let res = unsafe { sc.loader.queue_present(h.queue, &p_info) }
+            .map_err(|e| vk_err("vkQueuePresentKHR", e));
+        if res.is_ok() {
+            sc.on_present_succeeded(img_idx, idx, present_fence.is_some(), fence_seq);
+        }
+        res
+    }
+
     fn execute_present_with_hooks(
         &mut self,
         pkt: &PresentPacket,
@@ -862,7 +998,6 @@ impl VkHeadlessRenderer {
             &[vk::SubmitInfo<'_>],
         ) -> Result<(), vk::Result>,
         wait_tl: impl FnOnce(&ash::Device, vk::Semaphore, GpuFenceSeq) -> Result<(), vk::Result>,
-        wait_q: impl FnMut(&ash::Device, vk::Queue) -> Result<(), vk::Result>,
     ) -> Result<RenderedFrame, E> {
         let reservation = match self.present_slots.reserve(pkt.frame_id) {
             Ok(res) => res,
@@ -909,19 +1044,7 @@ impl VkHeadlessRenderer {
             })
             .map_err(|_| E::PresentSlotViolation("present_lifecycle_submit_failed"))?;
         let (_, _, plan, readback, _) = prep;
-        let pres_res = {
-            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let (h, _) = dev_handles(ctx)?;
-            let sc = self.swapchain.as_ref().ok_or(E::SwapchainNotSuspended)?;
-            let (wait_sems, scs, idxs) = ([render_done], [sc.swapchain], [img_idx]);
-            let p_info = vk::PresentInfoKHR::default()
-                .wait_semaphores(&wait_sems)
-                .swapchains(&scs)
-                .image_indices(&idxs);
-            // SAFETY: `img_idx` was acquired above and `render_done` is signaled by `queue_submit`.
-            unsafe { sc.loader.queue_present(h.queue, &p_info) }
-                .map_err(|e| vk_err("vkQueuePresentKHR", e))
-        };
+        let pres_res = self.queue_present_image(img_idx, render_done, fence_seq);
         let sub = SubmittedFrame {
             pkt,
             plan,
@@ -931,7 +1054,7 @@ impl VkHeadlessRenderer {
             readback,
             stagings: rec.stagings,
         };
-        self.complete_submitted_present_with_wait(sub, wait_tl, wait_q)
+        self.complete_submitted_present_with_wait(sub, wait_tl)
     }
 
     fn render_frame_packets_with_hooks(
@@ -943,9 +1066,8 @@ impl VkHeadlessRenderer {
             &[vk::SubmitInfo<'_>],
         ) -> Result<(), vk::Result>,
         mut wait_tl: impl FnMut(&ash::Device, vk::Semaphore, GpuFenceSeq) -> Result<(), vk::Result>,
-        mut wait_q: impl FnMut(&ash::Device, vk::Queue) -> Result<(), vk::Result>,
     ) -> Result<RenderedFrame, E> {
-        self.try_reclaim_in_flight_with_wait(&mut wait_tl, &mut wait_q)?;
+        self.try_reclaim_in_flight_with_wait(&mut wait_tl)?;
         validate_frame_present_multiplicity(packets)?;
         let (cb, dev_begin) = {
             let (h, dev) = dev_handles(self.context.as_ref().ok_or_else(finished_err)?)?;
@@ -976,7 +1098,6 @@ impl VkHeadlessRenderer {
                         rec,
                         submit_queue,
                         wait_tl,
-                        wait_q,
                     );
                 }
                 Ok(ref action) => {
@@ -1004,7 +1125,6 @@ impl VkHeadlessRenderer {
         &mut self,
         packets: &[RenderPacket],
         wait_tl: impl FnMut(&ash::Device, vk::Semaphore, GpuFenceSeq) -> Result<(), vk::Result>,
-        wait_q: impl FnMut(&ash::Device, vk::Queue) -> Result<(), vk::Result>,
     ) -> Result<RenderedFrame, E> {
         self.render_frame_packets_with_hooks(
             packets,
@@ -1013,16 +1133,12 @@ impl VkHeadlessRenderer {
                 unsafe { dev.queue_submit(queue, subs, vk::Fence::null()) }
             },
             wait_tl,
-            wait_q,
         )
     }
 
     /// Executes a single presented frame's [`RenderPacket`] sequence headlessly.
     pub fn render_frame_packets(&mut self, packets: &[RenderPacket]) -> Result<RenderedFrame, E> {
-        self.render_frame_packets_with_waits(packets, wait_timeline_semaphore_raw, |dev, queue| {
-            // SAFETY: Single-owner fallback queue drain when timeline wait fails.
-            unsafe { dev.queue_wait_idle(queue) }
-        })
+        self.render_frame_packets_with_waits(packets, wait_timeline_semaphore_raw)
     }
 
     /// Renders every frame in a Layer 1 [`ReplayOutcome`], enforcing `frame_id` parity.
@@ -1828,6 +1944,8 @@ mod tests {
     fn wait_error_retains_submitted_buffers_blocks_reset_and_reclaims_cleanly() {
         use ash::vk;
 
+        use crate::cmd_ops::wait_timeline_semaphore_raw;
+
         let mut r = VkHeadlessRenderer::new(val_ctx()).unwrap();
         let (img, vb, pipe) = (ih(0), bh(0), ph(0));
         let full32 = r32(0, 0, 32, 32);
@@ -1864,26 +1982,23 @@ mod tests {
             mk_present(1, img, full32, 32, 32),
         ];
 
-        // 1. Inject OUT_OF_HOST_MEMORY after real vkQueueSubmit -> retain readback + staging.
+        // 1. Inject TIMEOUT after real vkQueueSubmit -> retain readback + staging with zero global drain.
         let err1 = r
-            .render_frame_packets_with_waits(
-                &frame1,
-                |_, _, _| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
-                |_, _| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
-            )
+            .render_frame_packets_with_waits(&frame1, |_, _, _| Err(vk::Result::TIMEOUT))
             .unwrap_err();
         assert_eq!(
             err1,
             VkBackendError::VulkanApi {
-                op: "vkQueueWaitIdle",
-                code: vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw(),
+                op: "vkWaitSemaphores",
+                code: vk::Result::TIMEOUT.as_raw(),
             }
         );
         assert!(r.retained_buffers.len() >= 2);
         assert_eq!(r.pending_in_flight, Some(GpuFenceSeq::new(1)));
         assert_eq!(r.recorder().submits(), 1);
+        assert_eq!(r.global_drain_count(), 0);
 
-        // 2. Next frame while wait still fails refuses to reset cb or free retained buffers.
+        // 2. Next frame while timeline wait still returns StillInFlight refuses to reset cb or free buffers.
         let frame2 = vec![
             RP::BeginRenderPass {
                 target: img,
@@ -1895,34 +2010,35 @@ mod tests {
             mk_present(2, img, full32, 32, 32),
         ];
         let err2 = r
-            .render_frame_packets_with_waits(
-                &frame2,
-                |_, _, _| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
-                |_, _| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
-            )
+            .render_frame_packets_with_waits(&frame2, |_, _, _| {
+                Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+            })
             .unwrap_err();
-        assert_eq!(err2, err1);
+        assert_eq!(
+            err2,
+            VkBackendError::VulkanApi {
+                op: "vkWaitSemaphores",
+                code: vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw(),
+            }
+        );
         assert!(r.retained_buffers.len() >= 2);
         assert_eq!(r.pending_in_flight, Some(GpuFenceSeq::new(1)));
         assert_eq!(r.recorder().submits(), 1);
         assert!(!r.recorder().is_recording());
+        assert_eq!(r.global_drain_count(), 0);
 
-        // 3. Fallback queue_wait_idle succeeds when timeline wait fails -> drains and reclaims.
-        r.try_reclaim_in_flight_with_wait(
-            |_, _, _| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
-            |dev, q| {
-                // SAFETY: Real queue drain in test fallback path.
-                unsafe { dev.queue_wait_idle(q) }
-            },
-        )
-        .unwrap();
+        // 3. Named timeline semaphore wait succeeds -> reclaims retained buffers with zero global drain.
+        r.try_reclaim_in_flight_with_wait(wait_timeline_semaphore_raw)
+            .unwrap();
         assert!(r.retained_buffers.is_empty());
         assert_eq!(r.pending_in_flight, None);
+        assert_eq!(r.global_drain_count(), 0);
 
         // 4. Subsequent normal frame renders cleanly and teardown reports 0 validation errors.
         let f2 = r.render_frame_packets(&frame2).unwrap();
         assert_eq!(f2.fence_seq, GpuFenceSeq::new(2));
         assert_eq!(px(&f2.rgba_bytes, 32, 0, 0), &[0, 255, 0, 255]);
+        assert_eq!(r.global_drain_count(), 0);
         assert_eq!(r.finish().unwrap().error_count, 0);
     }
 
@@ -1963,15 +2079,11 @@ mod tests {
 
         // Inject ERROR_DEVICE_LOST (after real device idle so llvmpipe present/submit has no false VUID).
         let err = r
-            .render_frame_packets_with_waits(
-                &frame1,
-                |dev, _, _| {
-                    // SAFETY: Real idle drain in test before returning synthetic `ERROR_DEVICE_LOST`.
-                    unsafe { dev.device_wait_idle() }.unwrap();
-                    Err(vk::Result::ERROR_DEVICE_LOST)
-                },
-                |_, _| Err(vk::Result::ERROR_DEVICE_LOST),
-            )
+            .render_frame_packets_with_waits(&frame1, |dev, _, _| {
+                // SAFETY: Real idle drain in test before returning synthetic `ERROR_DEVICE_LOST`.
+                unsafe { dev.device_wait_idle() }.unwrap();
+                Err(vk::Result::ERROR_DEVICE_LOST)
+            })
             .unwrap_err();
         assert_eq!(
             err,
@@ -2019,15 +2131,27 @@ mod tests {
         }
     }
 
+    fn recreate_sc_32x32(r: &mut VkHeadlessRenderer) {
+        crate::swapchain::ensure_swapchain(
+            r.context.as_ref().unwrap(),
+            &mut r.swapchain,
+            &mut r.retired_swapchains,
+            &mut r.swapchain_hook,
+            32,
+            32,
+            PixelFormat::Rgba8Unorm,
+        )
+        .unwrap();
+    }
+
     #[test]
     fn complete_submitted_present_handles_present_error_under_in_flight_device_lost_and_completed()
     {
         use ash::vk;
 
-        use crate::SwapchainHookPhase;
         use crate::cmd_ops::{validate_present_bounds, wait_timeline_semaphore_raw};
         use crate::context_probe::vk_err;
-        use crate::swapchain::ensure_swapchain;
+        use crate::{GlobalDrainReason, SwapchainHookPhase};
 
         let (mut r, img, _, _) = seed_32x32_renderer();
         let pkt2 = mk_present_pkt(2, img, r32(0, 0, 32, 32), 32, 32);
@@ -2048,29 +2172,26 @@ mod tests {
             wait_timeline_semaphore_raw(dev, sem, GpuFenceSeq::new(1))
         };
 
-        // 1. pres_res = Err + StillInFlight -> retains swapchain, buffers & present slot, then reclaims via DeviceLost.
+        // 1. pres_res = Err + StillInFlight -> retains swapchain, buffers & slot with 0 global drain.
         let sub1 = mk_submitted_present_err(&mut r, &pkt2, plan, 2);
         assert_eq!(
-            r.complete_submitted_present_with_wait(
-                sub1,
-                |_, _, _| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
-                |_, _| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
-            )
-            .unwrap_err(),
+            r.complete_submitted_present_with_wait(sub1, |_, _, _| Err(vk::Result::TIMEOUT))
+                .unwrap_err(),
             VkBackendError::VulkanApi {
-                op: "vkQueueWaitIdle",
-                code: vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw(),
+                op: "vkWaitSemaphores",
+                code: vk::Result::TIMEOUT.as_raw(),
             }
         );
         assert_eq!(
             (
-                r.retained_swapchains.len(),
+                r.retired_swapchain_count(),
                 r.retained_buffers.len(),
                 r.swapchain_hook().phase(),
                 r.free_present_slots(),
                 r.present_slots().retained_slots(),
+                r.global_drain_count(),
             ),
-            (1, 2, SwapchainHookPhase::Suspended, 0, 1)
+            (1, 2, SwapchainHookPhase::Suspended, 0, 1, 0)
         );
         assert_eq!(
             r.recover_retained_present_slots(),
@@ -2079,57 +2200,50 @@ mod tests {
             ))
         );
         assert_eq!(
-            r.try_reclaim_in_flight_with_wait(lost_tl, |_, _| Err(vk::Result::ERROR_DEVICE_LOST)),
+            r.try_reclaim_in_flight_with_wait(lost_tl),
             Err(lost_err.clone())
         );
-        assert!(r.retained_swapchains.is_empty() && r.retained_buffers.is_empty());
+        assert!(r.retired_swapchains.is_empty() && r.retained_buffers.is_empty());
         assert_eq!(r.free_present_slots(), 1);
-
-        let recreate_sc = |r: &mut VkHeadlessRenderer| {
-            ensure_swapchain(
-                r.context.as_ref().unwrap(),
-                &mut r.swapchain,
-                &mut r.swapchain_hook,
-                32,
-                32,
-                PixelFormat::Rgba8Unorm,
-            )
-            .unwrap();
-        };
 
         // 2. pres_res = Err + DeviceLost -> destroys swapchain & buffers and recovers slot cleanly.
-        recreate_sc(&mut r);
+        recreate_sc_32x32(&mut r);
         let sub2 = mk_submitted_present_err(&mut r, &pkt3, plan, 3);
         assert_eq!(
-            r.complete_submitted_present_with_wait(sub2, lost_tl, |_, _| Err(
-                vk::Result::ERROR_DEVICE_LOST
-            ))
-            .unwrap_err(),
+            r.complete_submitted_present_with_wait(sub2, lost_tl)
+                .unwrap_err(),
             lost_err
         );
-        assert!(r.swapchain.is_none() && r.retained_swapchains.is_empty());
+        assert!(r.swapchain.is_none() && r.retired_swapchains.is_empty());
         assert_eq!(r.free_present_slots(), 1);
 
-        // 3. pres_res = Err + Completed -> retains present slot until explicit recovery (C7).
-        recreate_sc(&mut r);
+        // 3. pres_res = Err + Completed -> retains swapchain & slot without vkQueueWaitIdle until explicit global_drain.
+        recreate_sc_32x32(&mut r);
         let sub3 = mk_submitted_present_err(&mut r, &pkt4, plan, 4);
         assert_eq!(
-            r.complete_submitted_present_with_wait(sub3, wait_seeded_tl, |dev, q| {
-                // SAFETY: Real queue drain in test.
-                unsafe { dev.queue_wait_idle(q) }
-            })
-            .unwrap_err(),
+            r.complete_submitted_present_with_wait(sub3, wait_seeded_tl)
+                .unwrap_err(),
             ood()
         );
-        assert!(r.swapchain.is_none() && r.retained_swapchains.is_empty());
+        assert!(r.swapchain.is_none());
         assert_eq!(
-            (r.free_present_slots(), r.present_slots().retained_slots()),
-            (0, 1)
+            (
+                r.retired_swapchain_count(),
+                r.free_present_slots(),
+                r.present_slots().retained_slots(),
+                r.global_drain_count()
+            ),
+            (1, 0, 1, 0)
         );
-        assert_eq!(r.recover_retained_present_slots(), Ok(1));
+        assert_eq!(r.global_drain(GlobalDrainReason::Reset), Ok(()));
         assert_eq!(
-            (r.free_present_slots(), r.present_slots().retained_slots()),
-            (1, 0)
+            (
+                r.retired_swapchain_count(),
+                r.free_present_slots(),
+                r.global_drain_count(),
+                r.last_global_drain_reason()
+            ),
+            (0, 1, 1, Some(GlobalDrainReason::Reset))
         );
         assert_eq!(r.finish().unwrap().error_count, 0);
     }
@@ -2138,18 +2252,28 @@ mod tests {
     fn destroy_resources_and_finish_with_wait_honor_in_flight_and_device_lost() {
         use ash::vk;
 
+        use crate::GlobalDrainReason;
         use crate::cmd_ops::WaitOutcome;
 
         // 1. destroy_resources_with_wait with OUT_OF_HOST_MEMORY keeps all resources intact;
         //    subsequent real finish() tears down cleanly with 0 leaks.
         let (mut r_keep, _, _, _) = seed_32x32_renderer();
-        let out = r_keep.destroy_resources_with_wait(|_| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+        let out = r_keep.destroy_resources_with_wait(GlobalDrainReason::Shutdown, |_| {
+            Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+        });
         assert_eq!(
             out,
             WaitOutcome::StillInFlight(VkBackendError::VulkanApi {
                 op: "vkDeviceWaitIdle",
                 code: vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw(),
             })
+        );
+        assert_eq!(
+            (
+                r_keep.global_drain_count(),
+                r_keep.last_global_drain_reason()
+            ),
+            (1, Some(GlobalDrainReason::Shutdown))
         );
         assert!(!r_keep.buffers.is_empty());
         assert!(!r_keep.images.is_empty());
@@ -2228,32 +2352,17 @@ mod tests {
         use ash::vk::{self, BufferUsageFlags as BufUse, MemoryPropertyFlags as Mpf};
 
         use super::SubmittedFrame;
-        use crate::SwapchainHookPhase;
         use crate::cmd_ops::{validate_present_bounds, wait_timeline_semaphore_raw};
         use crate::context_probe::vk_err;
         use crate::resources::VkBufferEntry;
+        use crate::{GlobalDrainReason, SwapchainHookPhase};
 
         let (mut r, img, _, _) = seed_32x32_renderer();
         let full32 = r32(0, 0, 32, 32);
-        let pkt = PresentPacket {
-            frame_id: FrameId::new(2),
-            target: img,
-            has_temporal_inputs: false,
-            reset: false,
-            guest_rect: full32,
-            transform: PresentTransform::Identity,
-            swapchain_width: 32,
-            swapchain_height: 32,
-            swapchain_format: PixelFormat::Rgba8Unorm,
-            filter: viberden_gpu_core::PresentFilterMode::Bilinear,
-        };
+        let pkt = mk_present_pkt(2, img, full32, 32, 32);
         let plan = validate_present_bounds(&pkt, 32, 32, vk::Format::R8G8B8A8_UNORM).unwrap();
         let host = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let ood = vk_err("vkQueuePresentKHR", vk::Result::ERROR_OUT_OF_DATE_KHR);
-        let oom = VkBackendError::VulkanApi {
-            op: "vkQueueWaitIdle",
-            code: vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw(),
-        };
         r.recorder.begin().unwrap();
         let f2 = r.recorder.finish_and_advance_fence().unwrap();
         let res2 = r.present_slots.reserve(pkt.frame_id).unwrap();
@@ -2278,43 +2387,60 @@ mod tests {
             wait_timeline_semaphore_raw(dev, sem, GpuFenceSeq::new(1))
         };
 
-        // 1. pres_res = Err + wait_tl = Ok + wait_q = OOM -> retains swapchain & present slot with pending_in_flight = None.
+        // 1. pres_res = Err + wait_tl = Ok -> retains swapchain (RequireGlobalDrain) & slot with 0 global drain.
         assert_eq!(
-            r.complete_submitted_present_with_wait(sub, wait_seeded_tl, |_, _| Err(
-                vk::Result::ERROR_OUT_OF_HOST_MEMORY
-            ),)
+            r.complete_submitted_present_with_wait(sub, wait_seeded_tl)
                 .unwrap_err(),
             ood
         );
-        assert_eq!(r.retained_swapchains.len(), 1);
-        assert_eq!(r.pending_in_flight, None);
-        assert_eq!(r.free_present_slots(), 0);
+        assert_eq!(
+            (
+                r.retired_swapchain_count(),
+                r.pending_in_flight,
+                r.free_present_slots(),
+                r.global_drain_count(),
+            ),
+            (1, None, 0, 0)
+        );
         assert!(r.swapchain.is_none());
         assert_eq!(r.swapchain_hook().phase(), SwapchainHookPhase::Suspended);
 
-        // 2. Next frame with failing wait_q rejects BEFORE recreating swapchain.
+        // 2. Next frame rejects BEFORE recreating swapchain (never runs silent vkQueueWaitIdle).
         let next_frame = [mk_present(3, img, full32, 32, 32)];
         assert_eq!(
-            r.render_frame_packets_with_waits(
-                &next_frame,
-                wait_timeline_semaphore_raw,
-                |_, _| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
-            )
-            .unwrap_err(),
-            oom
+            r.render_frame_packets(&next_frame).unwrap_err(),
+            VkBackendError::SwapchainStateViolation("retired_swapchain_requires_global_drain")
         );
-        assert_eq!(r.retained_swapchains.len(), 1);
-        assert_eq!(r.free_present_slots(), 0);
+        assert_eq!(
+            (
+                r.retired_swapchain_count(),
+                r.free_present_slots(),
+                r.global_drain_count()
+            ),
+            (1, 0, 0)
+        );
         assert!(r.swapchain.is_none());
         assert_eq!(r.swapchain_hook().create_count(), 1);
 
-        // 3. Once wait_q succeeds, retained swapchain & present slot drain before swapchain recreation & frame renders.
+        // 3. Explicit §5.3 global_drain(Reset) records reason/count, frees retired swapchain & slot,
+        //    and allows subsequent swapchain recreation & frame rendering with zero VVL errors.
+        assert_eq!(r.global_drain(GlobalDrainReason::Reset), Ok(()));
+        assert_eq!(
+            (
+                r.retired_swapchain_count(),
+                r.free_present_slots(),
+                r.global_drain_count(),
+                r.last_global_drain_reason(),
+            ),
+            (0, 1, 1, Some(GlobalDrainReason::Reset))
+        );
         let rendered = r.render_frame_packets(&next_frame).unwrap();
-        assert!(r.retained_swapchains.is_empty());
+        assert!(r.retired_swapchains.is_empty());
         assert!(r.swapchain.is_some());
         assert_eq!(r.swapchain_hook().create_count(), 2);
         assert_eq!(r.free_present_slots(), 1);
         assert_eq!(rendered.fence_seq, GpuFenceSeq::new(3));
+        assert_eq!(r.global_drain_count(), 1);
         assert_eq!(r.finish().unwrap().error_count, 0);
     }
 
@@ -2545,10 +2671,6 @@ mod tests {
                 &full_clear_img2,
                 |_, _, _| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
                 wait_timeline_semaphore_raw,
-                |dev, q| {
-                    // SAFETY: Real queue drain if called.
-                    unsafe { dev.queue_wait_idle(q) }
-                },
             )
             .unwrap_err();
         assert_eq!(
@@ -3121,7 +3243,6 @@ mod tests {
                 &frame1,
                 |_, _, _| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
                 wait_timeline_semaphore_raw,
-                |_, _| Ok(()),
             )
             .is_err()
         );
@@ -3146,16 +3267,16 @@ mod tests {
         // 4. Post-submit timeout retains the slot until fence completion proves the read finished.
         let frame2 = [mk_present(2, img, full16, 16, 16)];
         assert!(
-            r.render_frame_packets_with_waits(
-                &frame2,
-                |_, _, _| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
-                |_, _| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
-            )
-            .is_err()
+            r.render_frame_packets_with_waits(&frame2, |_, _, _| Err(vk::Result::TIMEOUT))
+                .is_err()
         );
         assert_eq!(
-            (r.free_present_slots(), r.present_slots().retained_slots()),
-            (0, 1)
+            (
+                r.free_present_slots(),
+                r.present_slots().retained_slots(),
+                r.global_drain_count(),
+            ),
+            (0, 1, 0)
         );
         assert_eq!(
             r.recover_retained_present_slots(),
@@ -3163,13 +3284,307 @@ mod tests {
                 "in_flight_work_still_pending"
             ))
         );
-        r.try_reclaim_in_flight_with_wait(wait_timeline_semaphore_raw, |_, _| Ok(()))
+        r.try_reclaim_in_flight_with_wait(wait_timeline_semaphore_raw)
             .unwrap();
         assert_eq!(
-            (r.free_present_slots(), r.present_slots().retained_slots()),
-            (1, 0)
+            (
+                r.free_present_slots(),
+                r.present_slots().retained_slots(),
+                r.global_drain_count(),
+            ),
+            (1, 0, 0)
         );
         assert_eq!(r.present_slots().completed_releases(), 2);
         assert_eq!(r.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn c6_consecutive_resizes_under_swapchain_maintenance1_use_zero_global_drains() {
+        let ctx = val_ctx();
+        assert!(ctx.swapchain_maintenance1_enabled());
+        let mut r = VkHeadlessRenderer::new(ctx).unwrap();
+        let img = ih(1);
+        let full16 = r32(0, 0, 16, 16);
+
+        let f1 = r
+            .render_frame_packets(&[
+                RP::CreateImage {
+                    handle: img,
+                    width: 16,
+                    height: 16,
+                    format: PixelFormat::Rgba8Unorm,
+                },
+                RP::BeginRenderPass {
+                    target: img,
+                    width: 16,
+                    height: 16,
+                    clear_color: Some([0.2, 0.4, 0.8, 1.0]),
+                },
+                RP::EndRenderPass,
+                mk_present(1, img, full16, 16, 16),
+            ])
+            .unwrap();
+        assert_eq!((f1.width, f1.height, r.global_drain_count()), (16, 16, 0));
+
+        // 8 consecutive resizes (> MAX_RETIRED_SWAPCHAINS) succeed via present-fence reaping with 0 drains.
+        for step in 2_u64..=9 {
+            let dim = 16_u32.saturating_add(u32::try_from(step).unwrap().saturating_mul(4));
+            let rendered = r
+                .render_frame_packets(&[mk_present(step, img, full16, dim, dim)])
+                .unwrap();
+            assert_eq!((rendered.width, rendered.height), (dim, dim));
+            assert_eq!(r.global_drain_count(), 0);
+            assert_eq!(r.last_global_drain_reason(), None);
+        }
+        // Same-size follow-up reaps any remaining signaled present-fence swapchain and tears down cleanly.
+        let steady = r
+            .render_frame_packets(&[mk_present(10, img, full16, 52, 52)])
+            .unwrap();
+        assert_eq!((steady.width, steady.height), (52, 52));
+        assert_eq!(r.global_drain_count(), 0);
+        assert_eq!(r.retired_swapchain_count(), 0);
+        assert_eq!(r.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn c6_fallback_without_maintenance1_reaps_on_successor_reacquire_and_enforces_cap() {
+        use crate::swapchain::MAX_RETIRED_SWAPCHAINS;
+
+        let ctx = VkHeadlessContext::new_with_maintenance1(
+            &VkHeadlessConfig {
+                require_validation: true,
+                extra_instance_extensions: Vec::new(),
+                extra_device_extensions: Vec::new(),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(!ctx.swapchain_maintenance1_enabled());
+        let mut r = VkHeadlessRenderer::new(ctx).unwrap();
+        let img = ih(1);
+        let full16 = r32(0, 0, 16, 16);
+
+        r.render_frame_packets(&[
+            RP::CreateImage {
+                handle: img,
+                width: 16,
+                height: 16,
+                format: PixelFormat::Rgba8Unorm,
+            },
+            RP::BeginRenderPass {
+                target: img,
+                width: 16,
+                height: 16,
+                clear_color: Some([0.9, 0.2, 0.1, 1.0]),
+            },
+            RP::EndRenderPass,
+            mk_present(1, img, full16, 16, 16),
+        ])
+        .unwrap();
+        assert_eq!(
+            (r.retired_swapchain_count(), r.global_drain_count()),
+            (0, 0)
+        );
+
+        // Four consecutive resizes fill the retired swapchain chain without global drain.
+        let mut fid = 2_u64;
+        for step in 1..=MAX_RETIRED_SWAPCHAINS {
+            let dim = 16_u32.saturating_add(u32::try_from(step).unwrap().saturating_mul(8));
+            r.render_frame_packets(&[mk_present(fid, img, full16, dim, dim)])
+                .unwrap();
+            assert_eq!(r.retired_swapchain_count(), step);
+            assert_eq!(r.global_drain_count(), 0);
+            fid = fid.saturating_add(1);
+        }
+
+        // Fifth resize without re-acquiring successor's first presented image fails closed at the cap.
+        assert_eq!(
+            r.render_frame_packets(&[mk_present(fid, img, full16, 80, 80)])
+                .unwrap_err(),
+            VkBackendError::SwapchainStateViolation("retired_swapchain_limit_exceeded")
+        );
+        assert_eq!(r.retired_swapchain_count(), MAX_RETIRED_SWAPCHAINS);
+        assert_eq!(r.global_drain_count(), 0);
+        assert_eq!(r.free_present_slots(), 1);
+
+        // Steady rendering at the successor's size re-acquires its first presented image and reaps all 4!
+        let steady_dim = 16_u32.saturating_add(
+            u32::try_from(MAX_RETIRED_SWAPCHAINS)
+                .unwrap()
+                .saturating_mul(8),
+        );
+        for _ in 0..4 {
+            r.render_frame_packets(&[mk_present(fid, img, full16, steady_dim, steady_dim)])
+                .unwrap();
+            fid = fid.saturating_add(1);
+            if r.retired_swapchain_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(r.retired_swapchain_count(), 0);
+        assert_eq!(r.global_drain_count(), 0);
+
+        // Next resize succeeds again once the retired chain was reaped.
+        let resized = r
+            .render_frame_packets(&[mk_present(fid, img, full16, 80, 80)])
+            .unwrap();
+        assert_eq!((resized.width, resized.height), (80, 80));
+        assert_eq!(r.global_drain_count(), 0);
+        assert_eq!(r.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn c6_global_drain_tracks_reasons_errors_and_teardown_with_pending_work() {
+        use ash::vk;
+
+        use crate::GlobalDrainReason;
+
+        let (mut r, img, _, _) = seed_32x32_renderer();
+        let full32 = r32(0, 0, 32, 32);
+
+        // StillInFlight on global_drain keeps pending state intact while recording count/reason.
+        let frame2 = [mk_present(2, img, full32, 32, 32)];
+        assert!(
+            r.render_frame_packets_with_waits(&frame2, |_, _, _| Err(vk::Result::TIMEOUT))
+                .is_err()
+        );
+        assert_eq!(r.pending_in_flight, Some(GpuFenceSeq::new(2)));
+        assert_eq!(r.global_drain_count(), 0);
+        assert_eq!(
+            r.global_drain_with_wait(GlobalDrainReason::TraceSnapshot, |_| {
+                Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+            }),
+            Err(VkBackendError::VulkanApi {
+                op: "vkDeviceWaitIdle",
+                code: vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw(),
+            })
+        );
+        assert_eq!(
+            (r.global_drain_count(), r.last_global_drain_reason()),
+            (1, Some(GlobalDrainReason::TraceSnapshot))
+        );
+        assert_eq!(r.pending_in_flight, Some(GpuFenceSeq::new(2)));
+
+        // DeviceLost on global_drain cleans up pending state and propagates ERROR_DEVICE_LOST.
+        assert_eq!(
+            r.global_drain_with_wait(GlobalDrainReason::DeviceLostRecovery, |dev| {
+                // SAFETY: Real idle drain before returning synthetic `ERROR_DEVICE_LOST` in test.
+                unsafe { dev.device_wait_idle() }.unwrap();
+                Err(vk::Result::ERROR_DEVICE_LOST)
+            }),
+            Err(VkBackendError::VulkanApi {
+                op: "vkDeviceWaitIdle",
+                code: vk::Result::ERROR_DEVICE_LOST.as_raw(),
+            })
+        );
+        assert_eq!(
+            (
+                r.global_drain_count(),
+                r.last_global_drain_reason(),
+                r.pending_in_flight,
+                r.free_present_slots(),
+            ),
+            (2, Some(GlobalDrainReason::DeviceLostRecovery), None, 1)
+        );
+
+        // Teardown with pending timeout work drains cleanly with Shutdown and 0 VVL leaks.
+        let frame3 = [mk_present(3, img, full32, 32, 32)];
+        assert!(
+            r.render_frame_packets_with_waits(&frame3, |_, _, _| Err(vk::Result::TIMEOUT))
+                .is_err()
+        );
+        assert_eq!(r.pending_in_flight, Some(GpuFenceSeq::new(3)));
+        assert_eq!(r.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn c6_reclaim_and_recovery_respect_retired_swapchains_and_fence_progress() {
+        use ash::vk;
+
+        use crate::GlobalDrainReason;
+        use crate::cmd_ops::wait_timeline_semaphore_raw;
+
+        let (mut r, img, _, _) = seed_32x32_renderer();
+        let full32 = r32(0, 0, 32, 32);
+
+        // Idle renderer (no pending work, no retired swapchains) allows slot recovery cleanly.
+        assert_eq!(r.recover_retained_present_slots(), Ok(0));
+
+        // Resize + post-submit timeout keeps swapchain 1 retired (fence 1) until reclaim advances fence to 2.
+        let resize_f2 = [mk_present(2, img, full32, 40, 40)];
+        assert!(
+            r.render_frame_packets_with_waits(&resize_f2, |_, _, _| Err(vk::Result::TIMEOUT))
+                .is_err()
+        );
+        assert_eq!(
+            (
+                r.last_completed_fence,
+                r.pending_in_flight,
+                r.retired_swapchain_count()
+            ),
+            (GpuFenceSeq::new(1), Some(GpuFenceSeq::new(2)), 1)
+        );
+        r.try_reclaim_in_flight_with_wait(wait_timeline_semaphore_raw)
+            .unwrap();
+        assert_eq!(
+            (
+                r.last_completed_fence,
+                r.pending_in_flight,
+                r.retired_swapchain_count()
+            ),
+            (GpuFenceSeq::new(2), None, 0)
+        );
+        assert_eq!(r.finish().unwrap().error_count, 0);
+
+        // Without maintenance1, resize leaves pending_in_flight=None and retired=1:
+        // recover_retained_present_slots must fail closed until global_drain clears retired swapchains.
+        let ctx_fb = VkHeadlessContext::new_with_maintenance1(
+            &VkHeadlessConfig {
+                require_validation: true,
+                extra_instance_extensions: Vec::new(),
+                extra_device_extensions: Vec::new(),
+            },
+            false,
+        )
+        .unwrap();
+        let mut r_fb = VkHeadlessRenderer::new(ctx_fb).unwrap();
+        let img_fb = ih(1);
+        let full16 = r32(0, 0, 16, 16);
+        r_fb.render_frame_packets(&[
+            RP::CreateImage {
+                handle: img_fb,
+                width: 16,
+                height: 16,
+                format: PixelFormat::Rgba8Unorm,
+            },
+            RP::BeginRenderPass {
+                target: img_fb,
+                width: 16,
+                height: 16,
+                clear_color: Some([0.3, 0.6, 0.9, 1.0]),
+            },
+            RP::EndRenderPass,
+            mk_present(1, img_fb, full16, 16, 16),
+        ])
+        .unwrap();
+        r_fb.render_frame_packets(&[mk_present(2, img_fb, full16, 24, 24)])
+            .unwrap();
+        assert_eq!(
+            (r_fb.pending_in_flight, r_fb.retired_swapchain_count()),
+            (None, 1)
+        );
+        assert_eq!(
+            r_fb.recover_retained_present_slots(),
+            Err(VkBackendError::PresentSlotViolation(
+                "in_flight_work_still_pending"
+            ))
+        );
+        r_fb.global_drain(GlobalDrainReason::Reset).unwrap();
+        assert_eq!(
+            (r_fb.retired_swapchain_count(), r_fb.global_drain_count()),
+            (0, 1)
+        );
+        assert_eq!(r_fb.recover_retained_present_slots(), Ok(0));
+        assert_eq!(r_fb.finish().unwrap().error_count, 0);
     }
 }

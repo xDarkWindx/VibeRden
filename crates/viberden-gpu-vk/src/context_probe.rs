@@ -211,8 +211,33 @@ pub(crate) fn to_cstrings(names: &[String]) -> Res<Vec<CString>> {
         .collect()
 }
 
+pub(crate) const EXT_GET_SURFACE_CAPS2: &str = "VK_KHR_get_surface_capabilities2";
+pub(crate) const EXT_SURFACE_MAINTENANCE1: &str = "VK_EXT_surface_maintenance1";
+pub(crate) const EXT_SWAPCHAIN_MAINTENANCE1: &str = "VK_EXT_swapchain_maintenance1";
+
 fn has_name(list: &[String], needle: &str) -> bool {
     list.iter().any(|s| s == needle)
+}
+
+pub(crate) fn has_surface_maintenance1_instance_exts(exts: &[String]) -> bool {
+    has_name(exts, EXT_GET_SURFACE_CAPS2) && has_name(exts, EXT_SURFACE_MAINTENANCE1)
+}
+
+pub(crate) fn has_swapchain_maintenance1_device_ext(exts: &[String]) -> bool {
+    has_name(exts, EXT_SWAPCHAIN_MAINTENANCE1)
+}
+
+pub(crate) const fn swapchain_maintenance1_feature_ready(
+    query_maint1: bool,
+    feature_flag: vk::Bool32,
+) -> bool {
+    query_maint1 && feature_flag == vk::TRUE
+}
+
+pub(crate) fn append_unique_ext(list: &mut Vec<String>, ext: &str) {
+    if !has_name(list, ext) {
+        list.push(ext.to_owned());
+    }
 }
 
 pub(crate) fn check_instance_api_version(raw: Option<u32>) -> Res<()> {
@@ -1100,5 +1125,48 @@ mod tests {
             &mk_rep(&["VUID-WRITE-AFTER-WRITE"]),
             "unrelated"
         ));
+    }
+
+    #[test]
+    fn swapchain_maintenance1_extension_probe_and_append_unique_work() {
+        use super::{
+            EXT_GET_SURFACE_CAPS2, EXT_SURFACE_MAINTENANCE1, EXT_SWAPCHAIN_MAINTENANCE1,
+            append_unique_ext, has_surface_maintenance1_instance_exts,
+            has_swapchain_maintenance1_device_ext, swapchain_maintenance1_feature_ready,
+        };
+
+        assert!(!has_surface_maintenance1_instance_exts(&[]));
+        assert!(!has_surface_maintenance1_instance_exts(&[s(
+            EXT_GET_SURFACE_CAPS2
+        )]));
+        assert!(!has_surface_maintenance1_instance_exts(&[s(
+            EXT_SURFACE_MAINTENANCE1
+        )]));
+        assert!(has_surface_maintenance1_instance_exts(&[
+            s(EXT_GET_SURFACE_CAPS2),
+            s(EXT_SURFACE_MAINTENANCE1),
+        ]));
+
+        assert!(!has_swapchain_maintenance1_device_ext(&[s(
+            "VK_KHR_swapchain"
+        )]));
+        assert!(has_swapchain_maintenance1_device_ext(&[
+            s("VK_KHR_swapchain"),
+            s(EXT_SWAPCHAIN_MAINTENANCE1),
+        ]));
+
+        assert!(!swapchain_maintenance1_feature_ready(false, vk::FALSE));
+        assert!(!swapchain_maintenance1_feature_ready(false, vk::TRUE));
+        assert!(!swapchain_maintenance1_feature_ready(true, vk::FALSE));
+        assert!(swapchain_maintenance1_feature_ready(true, vk::TRUE));
+
+        let mut list = vec![s("VK_KHR_swapchain")];
+        append_unique_ext(&mut list, "VK_KHR_swapchain");
+        append_unique_ext(&mut list, EXT_SWAPCHAIN_MAINTENANCE1);
+        append_unique_ext(&mut list, EXT_SWAPCHAIN_MAINTENANCE1);
+        assert_eq!(
+            list,
+            vec![s("VK_KHR_swapchain"), s(EXT_SWAPCHAIN_MAINTENANCE1)]
+        );
     }
 }

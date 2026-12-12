@@ -28,10 +28,11 @@ pub use device_policy::{
 pub use headless::{HeadlessRenderSummary, RenderedFrame, VkHeadlessRenderer};
 pub use recorder::{DrawBindMask, OpenPassState, RecordedAction, RecorderState};
 pub use seams::{
-    BASELINE_DEVICE_EXTENSIONS, BASELINE_INSTANCE_EXTENSIONS, HEADLESS_INSTANCE_EXTENSIONS,
-    MAX_VK_EXTENSION_NAME_BYTES, PresentSlotQueue, PresentSlotReservation, PresentSlotToken,
-    SwapchainHookPhase, SwapchainHookState, VALIDATION_INSTANCE_EXTENSIONS, VALIDATION_LAYER_NAME,
-    VkExtensionRequests, validate_swapchain_format,
+    BASELINE_DEVICE_EXTENSIONS, BASELINE_INSTANCE_EXTENSIONS, GlobalDrainReason,
+    HEADLESS_INSTANCE_EXTENSIONS, MAX_VK_EXTENSION_NAME_BYTES, PresentSlotQueue,
+    PresentSlotReservation, PresentSlotToken, SwapchainHookPhase, SwapchainHookState,
+    VALIDATION_INSTANCE_EXTENSIONS, VALIDATION_LAYER_NAME, VkExtensionRequests,
+    validate_swapchain_format,
 };
 pub use shaders::{QUAD_FRAG_SPV, QUAD_VERT_SPV, SPIRV_MAGIC, validate_spirv_words};
 

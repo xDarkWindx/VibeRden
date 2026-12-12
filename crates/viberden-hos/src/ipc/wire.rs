@@ -1953,4 +1953,338 @@ mod tests {
             Err(WireError::TooManyHandles)
         );
     }
+
+    #[test]
+    fn command_type_variants_display_and_domain_header_boundaries() {
+        // All CommandType::from_raw / to_raw / is_control / is_tipc / is_close cases
+        let cases: &[(u16, CommandType, bool, bool, bool)] = &[
+            (0, CommandType::Invalid, false, false, false),
+            (1, CommandType::LegacyRequest, false, false, false),
+            (2, CommandType::Close, false, true, false),
+            (3, CommandType::LegacyControl, true, false, false),
+            (4, CommandType::Request, false, false, false),
+            (5, CommandType::Control, true, false, false),
+            (6, CommandType::RequestWithContext, false, false, false),
+            (7, CommandType::ControlWithContext, true, false, false),
+            (15, CommandType::TipcClose, false, true, true),
+            (16, CommandType::Tipc(0), false, false, true),
+            (25, CommandType::Tipc(9), false, false, true),
+        ];
+        for &(raw, ty, is_ctrl, is_close, is_tipc) in cases {
+            assert_eq!(CommandType::from_raw(raw), Ok(ty));
+            assert_eq!(ty.to_raw(), raw);
+            assert_eq!(ty.is_control(), is_ctrl);
+            assert_eq!(ty.is_close(), is_close);
+            assert_eq!(ty.is_tipc(), is_tipc);
+        }
+
+        // WireError Display formatting is non-empty and informative
+        let errs = [
+            WireError::UnknownCommandType(9),
+            WireError::MalformedCloseCommand,
+            WireError::UnsupportedDescriptorW,
+            WireError::UnsupportedInlineBufferC,
+            WireError::DescriptorOutOfBounds,
+            WireError::RawDataOutOfBounds,
+            WireError::InvalidBufferAddress(HOS_VA_LIMIT_39),
+            WireError::InvalidCmifMagic(0x1234),
+            WireError::TruncatedCmifHeader,
+            WireError::InvalidDomainCommand(99),
+            WireError::InvalidDomainObjectId,
+            WireError::InvalidDomainPayloadSize,
+            WireError::ResponseTooLarge,
+            WireError::TooManyHandles,
+        ];
+        for e in errs {
+            assert_ne!(e.to_string(), "");
+        }
+
+        // CmifDomainInHeader::decode exact 16 B accepted, 15 B rejected
+        let valid_dom = CmifDomainInHeader {
+            command: CmifDomainCommand::SendMessage,
+            input_object_count: 0,
+            data_payload_size: 16,
+            object_id: 1,
+        }
+        .encode();
+        assert!(CmifDomainInHeader::decode(&valid_dom).is_ok());
+        assert_eq!(
+            CmifDomainInHeader::decode(&valid_dom[..15]),
+            Err(WireError::TruncatedCmifHeader)
+        );
+    }
+
+    #[test]
+    fn preparse_body_handle_descriptor_and_domain_exact_boundaries() {
+        let mut counters = WireCounters::default();
+
+        // Exact buffer_c_offset_word == 64 accepted; 65 rejected
+        let mut b64 = [0u8; IPC_BUFFER_SIZE];
+        let hdr_62 = CommandHeader {
+            command_type: CommandType::Request,
+            num_buf_x: 0,
+            num_buf_a: 0,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words: 62, // 2 + 62 == 64
+            c_descriptor_flags: BufferCFlags::Disabled,
+            enable_handle_descriptor: false,
+        }
+        .encode();
+        write_words(&mut b64, 0, &hdr_62);
+        let p64 = preparse_descriptors(&b64, &mut counters).unwrap();
+        assert_eq!(p64.buffer_c_offset_word, 64);
+
+        // Exact c_end_word == 64 (buffer_c_offset_word = 62, 1 C desc) accepted; 65 rejected
+        let mut c64 = [0u8; IPC_BUFFER_SIZE];
+        let hdr_c_ok = CommandHeader {
+            command_type: CommandType::Request,
+            num_buf_x: 0,
+            num_buf_a: 0,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words: 60, // 2 + 60 = 62, + 2 C words = 64
+            c_descriptor_flags: BufferCFlags::Single,
+            enable_handle_descriptor: false,
+        }
+        .encode();
+        write_words(&mut c64, 0, &hdr_c_ok);
+        assert_eq!(
+            preparse_descriptors(&c64, &mut counters)
+                .unwrap()
+                .buffers_c
+                .len(),
+            1
+        );
+
+        let hdr_c_oob = CommandHeader {
+            command_type: CommandType::Request,
+            num_buf_x: 0,
+            num_buf_a: 0,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words: 61, // 2 + 61 = 63, + 2 C words = 65 > 64
+            c_descriptor_flags: BufferCFlags::Single,
+            enable_handle_descriptor: false,
+        }
+        .encode();
+        write_words(&mut c64, 0, &hdr_c_oob);
+        assert_eq!(
+            preparse_descriptors(&c64, &mut counters),
+            Err(WireError::DescriptorOutOfBounds)
+        );
+
+        // raw_section_aligned_word == buffer_c_offset_word (2 + 2 == 4) accepted; 2 + 1 < 4 rejected
+        let mut align_buf = [0u8; IPC_BUFFER_SIZE];
+        let hdr_align_ok = CommandHeader {
+            command_type: CommandType::Request,
+            num_buf_x: 0,
+            num_buf_a: 0,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words: 2,
+            c_descriptor_flags: BufferCFlags::Disabled,
+            enable_handle_descriptor: false,
+        }
+        .encode();
+        write_words(&mut align_buf, 0, &hdr_align_ok);
+        assert_eq!(
+            preparse_descriptors(&align_buf, &mut counters)
+                .unwrap()
+                .raw_section_aligned_word,
+            4
+        );
+
+        let hdr_align_bad = CommandHeader {
+            command_type: CommandType::Request,
+            num_buf_x: 0,
+            num_buf_a: 0,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words: 1,
+            c_descriptor_flags: BufferCFlags::Disabled,
+            enable_handle_descriptor: false,
+        }
+        .encode();
+        write_words(&mut align_buf, 0, &hdr_align_bad);
+        assert_eq!(
+            preparse_descriptors(&align_buf, &mut counters),
+            Err(WireError::RawDataOutOfBounds)
+        );
+    }
+
+    #[test]
+    fn handle_descriptor_round_trip_with_64bit_pid_copy_and_move_handles() {
+        let mut counters = WireCounters::default();
+        let mut hbuf = [0u8; IPC_BUFFER_SIZE];
+        let pid_val: u64 = 0x1122_3344_5566_7788;
+        let next_w = super::write_handle_descriptor(
+            &mut hbuf,
+            2,
+            true,
+            Some(pid_val),
+            &[0xA1, 0xA2],
+            &[0xB1, 0xB2, 0xB3],
+        )
+        .unwrap();
+        assert_eq!(next_w, 10);
+        let h_hdr = CommandHeader {
+            command_type: CommandType::Tipc(0),
+            num_buf_x: 0,
+            num_buf_a: 0,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words: 0,
+            c_descriptor_flags: BufferCFlags::Disabled,
+            enable_handle_descriptor: true,
+        }
+        .encode();
+        write_words(&mut hbuf, 0, &h_hdr);
+        let parsed_h = parse_request(&hbuf, false, None, &mut counters).unwrap();
+        let hd = parsed_h.descriptors.handle_descriptor.unwrap();
+        assert!(hd.send_pid);
+        assert_eq!(hd.pid, Some(pid_val));
+        assert_eq!(hd.copy_handles, vec![0xA1, 0xA2]);
+        assert_eq!(hd.move_handles, vec![0xB1, 0xB2, 0xB3]);
+
+        assert_eq!(
+            super::write_handle_descriptor(&mut hbuf, 2, false, None, &[], &[1; 16]),
+            Err(WireError::TooManyHandles)
+        );
+    }
+
+    #[test]
+    fn domain_exact_payload_16_and_response_builder_exact_fit_and_overflow() {
+        let mut counters = WireCounters::default();
+
+        // Domain SendMessage with exact data_payload_size == 16 and exact section fit
+        let mut dbuf = [0u8; IPC_BUFFER_SIZE];
+        let hdr = CommandHeader {
+            command_type: CommandType::Request,
+            num_buf_x: 0,
+            num_buf_a: 0,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words: 10, // 2 pad + 4 dom + 4 SFCI = 10 -> section.len() == 32
+            c_descriptor_flags: BufferCFlags::Disabled,
+            enable_handle_descriptor: false,
+        }
+        .encode();
+        write_words(&mut dbuf, 0, &hdr);
+        let dom = CmifDomainInHeader {
+            command: CmifDomainCommand::SendMessage,
+            input_object_count: 0,
+            data_payload_size: 16,
+            object_id: 2,
+        }
+        .encode();
+        dbuf[16..32].copy_from_slice(&dom);
+        let sfci = CmifInHeader {
+            magic: CMIF_IN_MAGIC,
+            version: 0,
+            cmd_id: 5,
+            token: 0,
+        }
+        .encode();
+        dbuf[32..48].copy_from_slice(&sfci);
+        let ok_dom = parse_request(&dbuf, true, None, &mut counters).unwrap();
+        assert!(matches!(
+            ok_dom.payload,
+            ParsedPayload::DomainRequest {
+                object_id: 2,
+                ref raw_in,
+                ..
+            } if raw_in.is_empty()
+        ));
+
+        // Domain SendMessage overflowing section by 1 byte -> RawDataOutOfBounds
+        let dom_oob = CmifDomainInHeader {
+            command: CmifDomainCommand::SendMessage,
+            input_object_count: 0,
+            data_payload_size: 17, // 16 + 17 = 33 > 32
+            object_id: 2,
+        }
+        .encode();
+        dbuf[16..32].copy_from_slice(&dom_oob);
+        assert_eq!(
+            parse_request(&dbuf, true, None, &mut counters),
+            Err(WireError::RawDataOutOfBounds)
+        );
+    }
+
+    #[test]
+    fn response_builders_cover_no_handles_single_handle_exact_fit_and_overflow() {
+        // build_cmif_response: no handles, only move handles, exact 64-word fit (216 B), overflow (217 B)
+        let cmif_no_h = build_cmif_response(&CmifResponseSpec {
+            result: ResultCode::SUCCESS,
+            raw_out: &[0x55; 216], // 2 hdr + (4 pad + 4 SFCO + 54 raw) = 64 words
+            copy_handles: &[],
+            move_handles: &[],
+            domain_out_objects: None,
+        })
+        .unwrap();
+        let no_h_hdr = CommandHeader::decode(
+            read_words(&cmif_no_h, 0, 1)[0],
+            read_words(&cmif_no_h, 1, 1)[0],
+        )
+        .unwrap();
+        assert!(!no_h_hdr.enable_handle_descriptor);
+        assert_eq!(no_h_hdr.data_words, 62);
+
+        assert_eq!(
+            build_cmif_response(&CmifResponseSpec {
+                result: ResultCode::SUCCESS,
+                raw_out: &[0x55; 217],
+                copy_handles: &[],
+                move_handles: &[],
+                domain_out_objects: None,
+            }),
+            Err(WireError::ResponseTooLarge)
+        );
+
+        let cmif_move = build_cmif_response(&CmifResponseSpec {
+            result: ResultCode::SUCCESS,
+            raw_out: &[],
+            copy_handles: &[],
+            move_handles: &[0x77],
+            domain_out_objects: None,
+        })
+        .unwrap();
+        assert_eq!(read_words(&cmif_move, 2, 2), vec![1 << 5, 0x77]);
+
+        // build_tipc_response: no handles, copy handles, exact 64-word fit (244 B), overflow (245 B)
+        let tipc_no_h = build_tipc_response(&TipcResponseSpec {
+            result: ResultCode::SUCCESS,
+            raw_out: &[0xAA; 244], // 2 hdr + 1 res + 61 raw = 64 words
+            copy_handles: &[],
+            move_handles: &[],
+        })
+        .unwrap();
+        let t_hdr = CommandHeader::decode(
+            read_words(&tipc_no_h, 0, 1)[0],
+            read_words(&tipc_no_h, 1, 1)[0],
+        )
+        .unwrap();
+        assert!(!t_hdr.enable_handle_descriptor);
+        assert_eq!(t_hdr.data_words, 62);
+
+        assert_eq!(
+            build_tipc_response(&TipcResponseSpec {
+                result: ResultCode::SUCCESS,
+                raw_out: &[0xAA; 245],
+                copy_handles: &[],
+                move_handles: &[],
+            }),
+            Err(WireError::ResponseTooLarge)
+        );
+
+        let tipc_copy = build_tipc_response(&TipcResponseSpec {
+            result: ResultCode::SUCCESS,
+            raw_out: &[],
+            copy_handles: &[0x88],
+            move_handles: &[],
+        })
+        .unwrap();
+        assert_eq!(read_words(&tipc_copy, 2, 2), vec![1 << 1, 0x88]);
+    }
 }

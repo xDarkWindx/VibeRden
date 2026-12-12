@@ -1126,4 +1126,234 @@ mod tests {
         fs.delete_dir_recursively(&c).unwrap();
         assert_eq!(fs.free_space(&root), fs.total_space(&root));
     }
+
+    #[test]
+    fn sd_path_boundaries_descendants_display_and_mode_bitflags() {
+        // Exact FS_MAX_PATH_LEN (0x300) accepted, +1 rejected, embedded NUL rejected in parse_str
+        let exact_str = format!("/{}", "a".repeat(FS_MAX_PATH_LEN - 1));
+        assert_eq!(exact_str.len(), FS_MAX_PATH_LEN);
+        let p_exact = NormalizedSdPath::parse_str(&exact_str).unwrap();
+        assert_eq!(p_exact.to_string(), exact_str);
+
+        let too_long_str = format!("/{}", "a".repeat(FS_MAX_PATH_LEN));
+        assert_eq!(
+            NormalizedSdPath::parse_str(&too_long_str),
+            Err(ResultCode::FS_TOO_LONG_PATH)
+        );
+        assert_eq!(
+            NormalizedSdPath::parse_str("/a\0b"),
+            Err(ResultCode::FS_INVALID_CHARACTER)
+        );
+
+        // is_descendant_of: root, direct child, deep child, shared-prefix sibling, self
+        let root = NormalizedSdPath::root();
+        let a = NormalizedSdPath::parse_str("/a").unwrap();
+        let ab = NormalizedSdPath::parse_str("/a/b").unwrap();
+        let abc = NormalizedSdPath::parse_str("/a/b/c").unwrap();
+        let sibling_prefix = NormalizedSdPath::parse_str("/ab").unwrap();
+
+        assert!(!root.is_descendant_of(&root));
+        assert!(a.is_descendant_of(&root));
+        assert!(ab.is_descendant_of(&a));
+        assert!(abc.is_descendant_of(&a));
+        assert!(!sibling_prefix.is_descendant_of(&a));
+        assert!(!a.is_descendant_of(&a));
+        assert_eq!(a.to_string(), "/a");
+
+        // SdOpenMode: 0, each bit, combined, unknown bit, raw(), can_read/can_write/allow_append
+        assert_eq!(
+            SdOpenMode::from_raw(0),
+            Err(ResultCode::FS_INVALID_OPEN_MODE)
+        );
+        assert_eq!(
+            SdOpenMode::from_raw(SdOpenMode::ALLOW_APPEND),
+            Err(ResultCode::FS_INVALID_OPEN_MODE)
+        );
+        assert_eq!(
+            SdOpenMode::from_raw(SdOpenMode::READ | 0x80),
+            Err(ResultCode::FS_INVALID_OPEN_MODE)
+        );
+        let r = SdOpenMode::from_raw(SdOpenMode::READ).unwrap();
+        assert_eq!(r.raw(), SdOpenMode::READ);
+        assert!(r.can_read());
+        assert!(!r.can_write());
+        assert!(!r.allow_append());
+
+        let w = SdOpenMode::from_raw(SdOpenMode::WRITE).unwrap();
+        assert_eq!(w.raw(), SdOpenMode::WRITE);
+        assert!(!w.can_read());
+        assert!(w.can_write());
+
+        let rwa =
+            SdOpenMode::from_raw(SdOpenMode::READ | SdOpenMode::WRITE | SdOpenMode::ALLOW_APPEND)
+                .unwrap();
+        assert_eq!(rwa.raw(), 7);
+        assert!(rwa.can_read() && rwa.can_write() && rwa.allow_append());
+
+        // SdOpenDirMode: 0, each bit, NotRequireFileSize, unknown bit
+        assert_eq!(
+            SdOpenDirMode::from_raw(0),
+            Err(ResultCode::FS_INVALID_OPEN_MODE)
+        );
+        assert_eq!(
+            SdOpenDirMode::from_raw(SdOpenDirMode::NOT_REQUIRE_FILE_SIZE),
+            Err(ResultCode::FS_INVALID_OPEN_MODE)
+        );
+        assert_eq!(
+            SdOpenDirMode::from_raw(SdOpenDirMode::DIRECTORY | 0x40),
+            Err(ResultCode::FS_INVALID_OPEN_MODE)
+        );
+        let d_only = SdOpenDirMode::from_raw(SdOpenDirMode::DIRECTORY).unwrap();
+        assert_eq!(d_only.raw(), SdOpenDirMode::DIRECTORY);
+        assert!(
+            d_only.include_dirs() && !d_only.include_files() && !d_only.not_require_file_size()
+        );
+
+        let f_no_sz =
+            SdOpenDirMode::from_raw(SdOpenDirMode::FILE | SdOpenDirMode::NOT_REQUIRE_FILE_SIZE)
+                .unwrap();
+        assert_eq!(
+            f_no_sz.raw(),
+            SdOpenDirMode::FILE | SdOpenDirMode::NOT_REQUIRE_FILE_SIZE
+        );
+        assert!(
+            !f_no_sz.include_dirs() && f_no_sz.include_files() && f_no_sz.not_require_file_size()
+        );
+    }
+
+    #[test]
+    fn memory_sd_fs_capacity_rename_flush_list_dir_and_open_handle_edges() {
+        let mut fs = MemorySdFs::with_limits(16, 4);
+        assert_eq!(fs.open_file_count(), 0);
+        assert_eq!(fs.open_file_cap_rejections(), 0);
+
+        let root = NormalizedSdPath::root();
+        let d1 = NormalizedSdPath::parse_str("/d1").unwrap();
+        let d2 = NormalizedSdPath::parse_str("/d2").unwrap();
+        let f1 = NormalizedSdPath::parse_str("/f1").unwrap();
+        let f2 = NormalizedSdPath::parse_str("/f2").unwrap();
+        let missing = NormalizedSdPath::parse_str("/missing").unwrap();
+
+        fs.create_dir(&d1).unwrap();
+        fs.create_dir(&d2).unwrap();
+        // Existing dir/root/file collisions
+        assert_eq!(
+            fs.create_file(&root, 0),
+            Err(ResultCode::FS_PATH_ALREADY_EXISTS)
+        );
+        assert_eq!(
+            fs.create_file(&d1, 0),
+            Err(ResultCode::FS_PATH_ALREADY_EXISTS)
+        );
+        assert_eq!(
+            fs.create_dir(&root),
+            Err(ResultCode::FS_PATH_ALREADY_EXISTS)
+        );
+        assert_eq!(fs.create_dir(&d1), Err(ResultCode::FS_PATH_ALREADY_EXISTS));
+
+        // Exact capacity boundary: 16 bytes ok, +1 rejected
+        fs.create_file(&f1, 16).unwrap();
+        assert_eq!(fs.create_dir(&f1), Err(ResultCode::FS_PATH_ALREADY_EXISTS));
+        assert_eq!(fs.create_file(&f2, 1), Err(ResultCode::FS_INVALID_SIZE));
+        assert_eq!(fs.free_space(&root), Ok(0));
+
+        // Open file & test exact-length write (no AllowAppend), read on write-only, empty dst read
+        let wr = SdOpenMode::from_raw(SdOpenMode::WRITE).unwrap();
+        let ro = SdOpenMode::from_raw(SdOpenMode::READ).unwrap();
+        let id1 = fs.open_file(&f1, wr).unwrap();
+        assert_eq!(fs.open_file_count(), 1);
+        assert!(id1.raw() > 0);
+        assert_eq!(
+            fs.read_file(id1, 0, &mut [0u8; 4]),
+            Err(ResultCode::FS_READ_NOT_PERMITTED)
+        );
+        fs.write_file(id1, 0, &[7u8; 16], false).unwrap(); // exact current len without AllowAppend
+        assert_eq!(
+            fs.write_file(id1, 16, &[1u8], false),
+            Err(ResultCode::FS_FILE_EXTENSION_WITHOUT_ALLOW_APPEND)
+        );
+        fs.flush_file(id1).unwrap();
+
+        // set_file_size: same size (16), overflow (17), shrink (8)
+        fs.set_file_size(id1, 16).unwrap();
+        assert_eq!(fs.set_file_size(id1, 17), Err(ResultCode::FS_INVALID_SIZE));
+        fs.set_file_size(id1, 8).unwrap();
+        assert_eq!(fs.free_space(&root), Ok(8));
+
+        // Other file can still be created & deleted while f1 is open (kills has_open_file_at -> true)
+        fs.create_file(&f2, 4).unwrap();
+        fs.delete_file(&f2).unwrap();
+
+        // rename_file error paths while f1 is open, then close and rename
+        assert_eq!(fs.rename_file(&f1, &root), Err(ResultCode::FS_INVALID_PATH));
+        assert_eq!(
+            fs.rename_file(&missing, &f2),
+            Err(ResultCode::FS_PATH_NOT_FOUND)
+        );
+        assert_eq!(fs.rename_file(&d1, &f2), Err(ResultCode::FS_PATH_NOT_FOUND));
+        assert_eq!(
+            fs.rename_file(&f1, &d1),
+            Err(ResultCode::FS_PATH_ALREADY_EXISTS)
+        );
+        assert_eq!(fs.rename_file(&f1, &f2), Err(ResultCode::FS_TARGET_LOCKED));
+
+        fs.close_file(id1);
+        assert_eq!(fs.flush_file(id1), Err(ResultCode::KERNEL_INVALID_HANDLE));
+
+        fs.rename_file(&f1, &f2).unwrap();
+        assert_eq!(fs.entry_type(&f1), Err(ResultCode::FS_PATH_NOT_FOUND));
+        let id2 = fs.open_file(&f2, ro).unwrap();
+        assert!(id2.raw() > id1.raw());
+        assert_eq!(fs.read_file(id2, 0, &mut []), Ok(0));
+        let mut buf = [0u8; 8];
+        assert_eq!(fs.read_file(id2, 0, &mut buf), Ok(8));
+        assert_eq!(buf, [7u8; 8]);
+        assert_eq!(
+            fs.write_file(id2, 0, &[1], false),
+            Err(ResultCode::FS_WRITE_NOT_PERMITTED)
+        );
+        fs.close_file(id2);
+
+        // rename_dir onto root, existing file, existing dir
+        assert_eq!(fs.rename_dir(&d1, &root), Err(ResultCode::FS_INVALID_PATH));
+        assert_eq!(
+            fs.rename_dir(&d1, &f2),
+            Err(ResultCode::FS_PATH_ALREADY_EXISTS)
+        );
+        assert_eq!(
+            fs.rename_dir(&d1, &d2),
+            Err(ResultCode::FS_PATH_ALREADY_EXISTS)
+        );
+    }
+
+    #[test]
+    fn memory_sd_fs_list_dir_filters_dirs_files_and_not_require_size() {
+        let mut fs = MemorySdFs::new();
+        let root = NormalizedSdPath::root();
+        fs.create_dir(&NormalizedSdPath::parse_str("/d1").unwrap())
+            .unwrap();
+        fs.create_dir(&NormalizedSdPath::parse_str("/d2").unwrap())
+            .unwrap();
+        fs.create_file(&NormalizedSdPath::parse_str("/f2").unwrap(), 8)
+            .unwrap();
+
+        let d_only = SdOpenDirMode::from_raw(SdOpenDirMode::DIRECTORY).unwrap();
+        let f_only = SdOpenDirMode::from_raw(SdOpenDirMode::FILE).unwrap();
+        let f_no_sz =
+            SdOpenDirMode::from_raw(SdOpenDirMode::FILE | SdOpenDirMode::NOT_REQUIRE_FILE_SIZE)
+                .unwrap();
+        let both = SdOpenDirMode::from_raw(SdOpenDirMode::DIRECTORY | SdOpenDirMode::FILE).unwrap();
+
+        assert_eq!(fs.list_dir(&root, d_only).unwrap().len(), 2);
+        assert_eq!(
+            fs.list_dir(&root, f_only).unwrap(),
+            vec![SdDirEntry {
+                name: String::from("f2"),
+                entry_type: SdEntryType::File,
+                file_size: 8,
+            }]
+        );
+        assert_eq!(fs.list_dir(&root, f_no_sz).unwrap()[0].file_size, 0);
+        assert_eq!(fs.list_dir(&root, both).unwrap().len(), 3);
+    }
 }

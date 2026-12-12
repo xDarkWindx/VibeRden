@@ -3640,6 +3640,20 @@ mod tests {
         assert_eq!(k.system_tick(), 123);
         assert_eq!(k.next_wake_tick(), None);
 
+        // Sleep main_t briefly to verify KernelState::next_wake_tick() surfaces the deadline.
+        let sleep_r = k.dispatch_svc(
+            main_t,
+            SvcRequest::SleepThread {
+                timeout_ns: 1_000_000,
+            },
+            None,
+        );
+        assert_eq!(sleep_r.result, ResultCode::SUCCESS);
+        let wake_deadline = k.next_wake_tick().unwrap();
+        assert!(wake_deadline > 123);
+        assert_eq!(k.set_system_tick(wake_deadline), 1);
+        assert_eq!(k.next_wake_tick(), None);
+
         k.register_named_port("sm:", 2).unwrap();
         let conn = k.dispatch_svc(
             main_t,

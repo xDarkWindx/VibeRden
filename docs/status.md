@@ -4,18 +4,18 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-12 · branch `dev` (base `main` em `fde51d3`, Etapa 1.0 + Rodada 1 Waves 1–2 integradas)
+Atualizado: 2026-12-12 · branch `dev` (base `main` em `fde51d3`, Etapa 1.0 + Rodada 1 Waves 1–3 integradas)
 
 ---
 
 ## 1. Marco atual e fila
 
-**Marco atual:** **Fase 0 em `main` (`fde51d3`) + Etapa 1.0 + Rodada 1 Waves 1–2 integradas na `dev`** (`viberden-cpu-interp` `1.1.1a`–`1.1.1b` DP imm/reg, `viberden-cpu-dynarmic` `1.2.1a`–`1.2.1b` com `viberden_dynarmic_base.dll` C++20 MSVC + patch-set + 14 testes de JIT real, `viberden-host-mem` `1.3.1a`–`1.3.1b` com `PhysicalExclusiveMonitor`/`HostCpuMemoryAdapter` + `loom`, `viberden-hos` `1.4.1a1`–`1.4.1a3` com `PublishedPageTable`/`KPageTable` `PendingZero`/`stack_region`, e `viberden-hw-spec::maxwell` + `viberden-gpu-core::maxwell` `1.5.1a`–`1.5.1b` Puller/GPFIFO + I2M/DMA; bloqueantes `[B1]`–`[B8]` e deixas `[D]` fechados — 15 crates no workspace, `cargo xtask check` 6/6 GREEN com 753 testes no Windows MSVC; +2 testes Unix-only em Linux x64).
-Próximo marco: **Rodada 1 Wave 3** nas 5 frentes paralelas (`1.1.1c`, `1.2.1c`, `1.3.1c`, `1.4.1b`, `1.5.1c`).
+**Marco atual:** **Fase 0 em `main` (`fde51d3`) + Etapa 1.0 + Rodada 1 Waves 1–3 integradas na `dev`** (`viberden-cpu-interp` `1.1.1a`–`1.1.1c` com DP imm/reg, Load/Store, LL/SC, LSE com retry e `DC`/`IC`; `viberden-cpu-dynarmic` `1.2.1a`–`1.2.1c` + novo crate puro `viberden-cpu-oracle` com suíte diferencial real `verify_base_oracle` + `IC IVAU` e rewind de `fault_pc`; `viberden-host-mem` `1.3.1a`–`1.3.1c` com `FastmemArena`, `HostPageProtectionTable`, sondagem VM OS e fila acotada de icache; `viberden-hos` `1.4.1a`–`1.4.1b` com `KPageTable`/`PublishedPageTable` e loaders puros `NRO0`/`MOD0`, `NPDM` Switch 1/2 e `NSO0`/LZ4; `viberden-hw-spec::maxwell` + `viberden-gpu-core::maxwell` `1.5.1a`–`1.5.1c` com Puller/GPFIFO, I2M/DMA e interpretador determinístico de MME — 16 crates no workspace, `cargo xtask check` 6/6 GREEN com 828 testes em 33 suítes no Windows MSVC; +2 testes Unix-only em Linux x64).
+Próximo marco: **Rodada 1 Wave 4** nas frentes paralelas (fechamento do andaime da Rodada 1 após parecer externo da Wave 3).
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Fase 1 — Andaime Switch 1 (64-bit)** | **Em andamento (Waves 1–2 integradas na `dev`; pronto para Wave 3)** | Wave 3 em paralelo: A (`1.1.1c` loads/stores + exclusivas/atomics), B (`1.2.1c` verificação diferencial + harness JIT), C (`1.3.1c` FastmemArena + tradutor + stress), D (`1.4.1b` loader NRO/NPDM + inicialização de processo), E (`1.5.1c` Maxwell 3D/Compute + estado gráfico) |
+| **1** | **Fase 1 — Andaime Switch 1 (64-bit)** | **Em andamento (Waves 1–3 integradas na `dev`; aguardando parecer externo da Wave 3)** | Wave 4 em paralelo: A (`1.1.1d` FP/SIMD), B (`1.2.1d` cobertura diferencial completa Load/Store/Atomics/FP), C (`1.3.1d` integração Fastmem/tradutor/coerência), D (`1.4.1c` scheduler/threads/SVCs/IPC), E (`1.5.1d` Maxwell 3D/Compute + estado gráfico) |
 | **2** | **Validação física AMD (Windows)** | **Aberto (paralelo, não bloqueia Fase 1 em `exact`)** | Rodar `tools/windows/viberden.ps1 gate -Gpu amd` quando houver GPU AMD disponível; obrigatório pela porta de dois fabricantes antes de qualquer padrão relaxado |
 | **3** | **Fase 2 — Switch 2 (NX2)** | **Após critério de saída da Fase 1** | Famílias não-gráficas de `amberlith-ounce` (NPDM `0x300`, 12 GB, serviços NX2) → Pokopia → Ocarina → FE → Bananza; re-medição de otimizações adiadas (P1–P3, consolidação de pousos, residência/caches) apenas sobre traces representativos (§13.1) |
 

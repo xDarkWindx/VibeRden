@@ -1448,10 +1448,26 @@ impl IpcRouter {
         session: KernelObjectHandle,
         domain_id: Option<DomainId>,
         always_move_handles: bool,
-        sub_handler: Box<dyn ServiceHandler>,
+        mut sub_handler: Box<dyn ServiceHandler>,
         out: &mut MaterializedOutObjects,
     ) -> Result<(), ResultCode> {
         let sub_service_name = sub_handler.service_name();
+        if self.handlers.len() >= MAX_IPC_HANDLERS {
+            // Invoke `on_close` before dropping so sub-handlers (e.g. `IFile`/`IDirectory`) do not
+            // leak resources when the handler arena is exhausted.
+            let mut ctx = IpcContext {
+                kernel,
+                registry: &mut self.registry,
+                gaps: &mut self.gaps,
+                sd_fs: &mut *self.sd_fs,
+                hid_shared_memory_paddr: self.hid_shared_memory_paddr,
+                time_shared_memory_paddr: self.time_shared_memory_paddr,
+                current_service_name: sub_service_name,
+                gap_recorded_this_call: false,
+            };
+            sub_handler.on_close(&mut ctx);
+            return Err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+        }
         let Ok(sub_hid) = self.handlers.insert(RefCountedHandler {
             refcount: 1,
             handler: sub_handler,

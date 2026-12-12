@@ -49,7 +49,8 @@ pub use result::{ErrorModule, ResultCode};
 pub use scheduler::{KernelScheduler, ThreadCreateParams, WaitSyncOutcome};
 pub use svc::{
     BreakEvent, InfoType, KernelConfig, KernelState, MAX_BREAK_EVENTS, MAX_DEBUG_LOG_ENTRIES,
-    MAX_DEBUG_STRING_BYTES, SvcEffect, SvcId, SvcPayload, SvcRequest, SvcResponse,
+    MAX_DEBUG_STRING_BYTES, MAX_WAIT_HANDLES, SvcEffect, SvcId, SvcPayload, SvcRequest,
+    SvcResponse,
 };
 pub use user_mutex::{
     HANDLE_WAIT_MASK, MAX_CAS_RETRIES, UserWordMemory, WaitProcessWideKeyParams, arbitrate_lock,

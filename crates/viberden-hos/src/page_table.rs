@@ -1093,6 +1093,9 @@ impl KPageTable {
         permission: MemoryPermission,
     ) -> Result<MappingChangeBatch, PageTableError> {
         let (start, end) = self.validate_page_aligned_range(addr, size)?;
+        if !self.can_contain(addr, size, MemoryState::Shared) {
+            return Err(PageTableError::InvalidMemoryRegion { addr, len: size });
+        }
         if (paddr.get() & GUEST_PAGE_MASK) != 0 {
             return Err(PageTableError::MisalignedAddress {
                 addr: paddr.get(),
@@ -3656,5 +3659,37 @@ mod tests {
                 len: size,
             })
         );
+    }
+
+    #[test]
+    fn map_shared_memory_rejects_disallowed_subregions() {
+        let mut pt = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            MappingEpochClock::new(),
+        )
+        .unwrap();
+        let paddr = GuestPAddr::new(0x40_0000);
+        let size = ByteLen::new(0x1000);
+
+        for forbidden_va in [
+            pt.heap_region().start,
+            pt.alias_region().start,
+            pt.stack_region().start,
+        ] {
+            let err = pt
+                .map_shared_memory(forbidden_va, paddr, size, MemoryPermission::READ_WRITE)
+                .unwrap_err();
+            assert_eq!(
+                err,
+                PageTableError::InvalidMemoryRegion {
+                    addr: forbidden_va,
+                    len: size,
+                }
+            );
+            assert_eq!(
+                err.to_result_code(),
+                ResultCode::KERNEL_INVALID_MEMORY_REGION
+            );
+        }
     }
 }

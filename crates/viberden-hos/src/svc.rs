@@ -14,7 +14,8 @@ use viberden_types::{ByteLen, GuestVAddr, KernelObjectHandle, MappingEpoch, Slot
 
 use crate::handle_table::{GuestHandle, HandleTableError, KHandleTable, ResolvedHandle};
 use crate::kernel_objects::{
-    KClientPort, KClientSession, KObject, KTransferMemory, KernelObjectStore, valid_core_mask,
+    KClientPort, KClientSession, KObject, KTransferMemory, KernelObjectStore, ThreadState,
+    valid_core_mask,
 };
 use crate::memory_types::{MemoryAttribute, MemoryInfo, MemoryPermission, PageInfo};
 use crate::page_table::{
@@ -35,6 +36,8 @@ pub const MAX_BREAK_EVENTS: usize = 64;
 pub const MAX_DEBUG_LOG_ENTRIES: usize = 256;
 /// Maximum byte length accepted per `svcOutputDebugString` entry.
 pub const MAX_DEBUG_STRING_BYTES: usize = 4096;
+/// Maximum handle count accepted by `svcWaitSynchronization` (`0x40`).
+pub const MAX_WAIT_HANDLES: usize = 0x40;
 
 /// Horizon OS 64-bit SVC immediate numbers (`Vibeden/src/core/hle/kernel/svc.h`).
 #[repr(u8)]
@@ -665,6 +668,7 @@ pub struct KernelState {
     break_events: Vec<BreakEvent>,
     debug_log: Vec<String>,
     named_ports: BTreeMap<String, KernelObjectHandle>,
+    object_ref_counts: BTreeMap<KernelObjectHandle, u32>,
 }
 
 impl KernelState {
@@ -697,6 +701,7 @@ impl KernelState {
             break_events: Vec::new(),
             debug_log: Vec::new(),
             named_ports: BTreeMap::new(),
+            object_ref_counts: BTreeMap::new(),
         })
     }
 
@@ -820,6 +825,35 @@ impl KernelState {
             .map_err(|_| ResultCode::KERNEL_OUT_OF_RESOURCE)?;
         self.named_ports.insert(port_name, handle);
         Ok(handle)
+    }
+
+    /// Duplicates an existing live guest handle, incrementing the target object's handle
+    /// reference count so the underlying [`KObject`] stays alive until all handles are closed.
+    pub fn duplicate_handle(&mut self, handle: u32) -> Result<u32, ResultCode> {
+        let obj_h = self
+            .handle_table
+            .resolve_without_pseudo(handle)
+            .map_err(HandleTableError::to_result_code)?;
+        if self.objects.get(obj_h).is_err() {
+            return Err(ResultCode::KERNEL_INVALID_HANDLE);
+        }
+        let gh = self
+            .handle_table
+            .insert(obj_h)
+            .map_err(HandleTableError::to_result_code)?;
+        let count = self.object_ref_counts.entry(obj_h).or_insert(1);
+        *count = count.saturating_add(1);
+        Ok(gh.raw())
+    }
+
+    fn insert_guest_handle(
+        &mut self,
+        obj_h: KernelObjectHandle,
+    ) -> Result<GuestHandle, HandleTableError> {
+        let gh = self.handle_table.insert(obj_h)?;
+        let count = self.object_ref_counts.entry(obj_h).or_insert(0);
+        *count = count.saturating_add(1);
+        Ok(gh)
     }
 
     /// Dispatches a typed [`SvcRequest`] for `caller`, updating `svc_counts[imm]` on every call.
@@ -1067,7 +1101,7 @@ impl KernelState {
         else {
             return SvcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
         };
-        match self.handle_table.insert(obj_h) {
+        match self.insert_guest_handle(obj_h) {
             Ok(gh) => SvcResponse::ok(SvcPayload::Handle(gh)),
             Err(e) => {
                 let _ = self.objects.remove(obj_h);
@@ -1160,7 +1194,7 @@ impl KernelState {
             Ok(h) => h,
             Err(rc) => return SvcResponse::err(rc),
         };
-        match self.handle_table.insert(obj_h) {
+        match self.insert_guest_handle(obj_h) {
             Ok(gh) => {
                 self.active_thread_count = self.active_thread_count.saturating_add(1);
                 SvcResponse::ok(SvcPayload::Handle(gh))
@@ -1209,6 +1243,9 @@ impl KernelState {
                 handles,
                 timeout_ns,
             } => {
+                if handles.len() > MAX_WAIT_HANDLES {
+                    return SvcResponse::err(ResultCode::KERNEL_OUT_OF_RANGE);
+                }
                 let mut resolved = Vec::with_capacity(handles.len());
                 for raw in handles {
                     match self.handle_table.resolve_without_pseudo(raw) {
@@ -1323,10 +1360,7 @@ impl KernelState {
                     effect: SvcEffect::ProcessExited,
                 }
             }
-            SvcRequest::CloseHandle { handle } => match self.handle_table.remove(handle) {
-                Ok(_) => SvcResponse::ok(SvcPayload::None),
-                Err(e) => SvcResponse::err(e.to_result_code()),
-            },
+            SvcRequest::CloseHandle { handle } => self.handle_close_handle(handle),
             SvcRequest::GetSystemTick => SvcResponse::ok(SvcPayload::U64(self.system_tick)),
             SvcRequest::ConnectToNamedPort { name } => self.handle_connect_to_named_port(&name),
             SvcRequest::SendSyncRequest { session_handle } => {
@@ -1389,6 +1423,53 @@ impl KernelState {
         }
     }
 
+    fn handle_close_handle(&mut self, handle: u32) -> SvcResponse {
+        let obj_h = match self.handle_table.remove(handle) {
+            Ok(h) => h,
+            Err(e) => return SvcResponse::err(e.to_result_code()),
+        };
+
+        let remaining = match self.object_ref_counts.get_mut(&obj_h) {
+            Some(count) => {
+                *count = count.saturating_sub(1);
+                *count
+            }
+            None => 0,
+        };
+
+        if remaining > 0 {
+            return SvcResponse::ok(SvcPayload::None);
+        }
+
+        let _ = self.object_ref_counts.remove(&obj_h);
+        let reclaim = match self.objects.get(obj_h) {
+            Ok(KObject::ClientSession(sess)) => Some(Some(sess.port_handle)),
+            Ok(
+                KObject::Event(_)
+                | KObject::TransferMemory(_)
+                | KObject::SharedMemory(_)
+                | KObject::ClientPort(_),
+            ) => Some(None),
+            Ok(KObject::Thread(t))
+                if matches!(t.state, ThreadState::Created | ThreadState::Terminated) =>
+            {
+                Some(None)
+            }
+            Ok(KObject::Thread(_)) | Err(_) => None,
+        };
+
+        if let Some(port_opt) = reclaim {
+            if let Some(port_h) = port_opt
+                && let Ok(KObject::ClientPort(port)) = self.objects.get_mut(port_h)
+            {
+                port.active_sessions = port.active_sessions.saturating_sub(1);
+            }
+            let _ = self.objects.remove(obj_h);
+        }
+
+        SvcResponse::ok(SvcPayload::None)
+    }
+
     fn handle_connect_to_named_port(&mut self, name: &str) -> SvcResponse {
         let Some(&port_h) = self.named_ports.get(name) else {
             return SvcResponse::err(ResultCode::KERNEL_NOT_FOUND);
@@ -1404,6 +1485,7 @@ impl KernelState {
             _ => return SvcResponse::err(ResultCode::KERNEL_PORT_CLOSED),
         };
         let Ok(sess_h) = self.objects.insert(KObject::ClientSession(KClientSession {
+            port_handle: port_h,
             port_name,
             closed: false,
         })) else {
@@ -1412,7 +1494,7 @@ impl KernelState {
             }
             return SvcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
         };
-        match self.handle_table.insert(sess_h) {
+        match self.insert_guest_handle(sess_h) {
             Ok(gh) => SvcResponse::ok(SvcPayload::Handle(gh)),
             Err(e) => {
                 let _ = self.objects.remove(sess_h);
@@ -2758,5 +2840,252 @@ mod tests {
             Ok(KObject::ClientPort(port)) => assert_eq!(port.active_sessions, 0),
             other => panic!("expected ClientPort, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn close_handle_reclaims_sessions_and_bounded_object_store() {
+        let base_pt = PageTableConfig {
+            address_space_kind: AddressSpaceKind::Bit64,
+            platform: PlatformFacts::SWITCH1,
+            dram_layout: DramLayout::Gb4,
+            code_range: RegionBounds::new(
+                GuestVAddr::new(HOS_ASLR_START_39),
+                ByteLen::new(0x20_0000),
+            ),
+            max_regions: DEFAULT_MAX_VM_REGIONS,
+        };
+        let max_objects = 8u32;
+        let cfg = KernelConfig {
+            page_table: base_pt,
+            handle_table_size: 16,
+            max_kernel_objects: max_objects,
+            max_threads: 4,
+            program_id: TitleId::new(0x0100_0000_0000_0002),
+            process_id: 2,
+        };
+        let mut k = KernelState::new(cfg, MappingEpochClock::new()).unwrap();
+        let main_t = k
+            .scheduler
+            .create_thread(
+                &mut k.objects,
+                ThreadCreateParams {
+                    entry: GuestVAddr::new(HOS_ASLR_START_39),
+                    arg: 0,
+                    stack_top: GuestVAddr::new(0x1_0000_0000),
+                    tls_addr: GuestVAddr::new(0x1_0001_0000),
+                    priority: 44,
+                    ideal_core: 0,
+                    affinity_mask: 0,
+                },
+            )
+            .unwrap();
+        k.scheduler.start_thread(&mut k.objects, main_t).unwrap();
+        k.register_named_port("sm:", 1).unwrap();
+
+        // sm: with max_sessions = 1: Connect -> CloseHandle -> reconnect for max_objects + 16
+        // iterations proves both active_sessions decrement and SlotMap slot reclamation.
+        for _ in 0..(max_objects + 16) {
+            let conn = k.dispatch_svc(
+                main_t,
+                SvcRequest::ConnectToNamedPort {
+                    name: String::from("sm:"),
+                },
+                None,
+            );
+            assert_eq!(conn.result, ResultCode::SUCCESS);
+            let h = match conn.payload {
+                SvcPayload::Handle(gh) => gh.raw(),
+                other => panic!("expected handle, got {other:?}"),
+            };
+            assert_eq!(
+                k.dispatch_svc(
+                    main_t,
+                    SvcRequest::ConnectToNamedPort {
+                        name: String::from("sm:"),
+                    },
+                    None,
+                )
+                .result,
+                ResultCode::KERNEL_OUT_OF_SESSIONS
+            );
+            assert_eq!(
+                k.dispatch_svc(main_t, SvcRequest::CloseHandle { handle: h }, None)
+                    .result,
+                ResultCode::SUCCESS
+            );
+            assert_eq!(
+                k.dispatch_svc(main_t, SvcRequest::CloseHandle { handle: h }, None)
+                    .result,
+                ResultCode::KERNEL_INVALID_HANDLE
+            );
+        }
+    }
+
+    #[test]
+    fn close_handle_respects_duplicate_refcounts_and_rejects_invalid_handles() {
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        k.register_named_port("sm:", 1).unwrap();
+
+        let conn = k.dispatch_svc(
+            main_t,
+            SvcRequest::ConnectToNamedPort {
+                name: String::from("sm:"),
+            },
+            None,
+        );
+        let h1 = match conn.payload {
+            SvcPayload::Handle(gh) => gh.raw(),
+            other => panic!("expected handle, got {other:?}"),
+        };
+        let h2 = k.duplicate_handle(h1).unwrap();
+
+        // Closing invalid / pseudo handles fails without disturbing live h1/h2.
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::CloseHandle { handle: 0 }, None)
+                .result,
+            ResultCode::KERNEL_INVALID_HANDLE
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::CloseHandle {
+                    handle: PSEUDO_HANDLE_CURRENT_THREAD
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_HANDLE
+        );
+
+        // Close 1st handle: 2nd stays live and port still has active_sessions == 1.
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::CloseHandle { handle: h1 }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::SendSyncRequest { session_handle: h2 },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::ConnectToNamedPort {
+                    name: String::from("sm:"),
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_OUT_OF_SESSIONS
+        );
+
+        // Close 2nd handle: session is reclaimed and reconnect succeeds.
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::CloseHandle { handle: h2 }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::ConnectToNamedPort {
+                    name: String::from("sm:"),
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn close_handle_on_thread_reclaims_created_but_keeps_running_alive() {
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let params = ThreadCreateParams {
+            entry: GuestVAddr::new(HOS_ASLR_START_39),
+            arg: 0,
+            stack_top: GuestVAddr::new(0x1_0000_0000),
+            tls_addr: GuestVAddr::new(0x1_0002_0000),
+            priority: 40,
+            ideal_core: 1,
+            affinity_mask: 0b1111,
+        };
+
+        // Created (not started) thread is reclaimed on CloseHandle.
+        let created_h = match k
+            .dispatch_svc(main_t, SvcRequest::CreateThread(params), None)
+            .payload
+        {
+            SvcPayload::Handle(gh) => gh.raw(),
+            other => panic!("expected handle, got {other:?}"),
+        };
+        let created_obj = k.handle_table().resolve_without_pseudo(created_h).unwrap();
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::CloseHandle { handle: created_h }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert!(k.objects().get(created_obj).is_err());
+
+        // Running thread stays in objects when its guest handle is closed.
+        let running_h = match k
+            .dispatch_svc(main_t, SvcRequest::CreateThread(params), None)
+            .payload
+        {
+            SvcPayload::Handle(gh) => gh.raw(),
+            other => panic!("expected handle, got {other:?}"),
+        };
+        let running_obj = k.handle_table().resolve_without_pseudo(running_h).unwrap();
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::StartThread { handle: running_h }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::CloseHandle { handle: running_h }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert!(k.objects().get(running_obj).is_ok());
+    }
+
+    #[test]
+    fn wait_synchronization_caps_handles_at_max_wait_handles() {
+        use crate::kernel_objects::{KEvent, KObject};
+
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let ev_obj = k
+            .objects_mut()
+            .insert(KObject::Event(KEvent::new(true)))
+            .unwrap();
+        let ev_h = k.handle_table_mut().insert(ev_obj).unwrap().raw();
+
+        // Exact boundary (0x40 handles) succeeds.
+        let ok_resp = k.dispatch_svc(
+            main_t,
+            SvcRequest::WaitSynchronization {
+                handles: vec![ev_h; super::MAX_WAIT_HANDLES],
+                timeout_ns: 0,
+            },
+            None,
+        );
+        assert_eq!(ok_resp.result, ResultCode::SUCCESS);
+        assert_eq!(ok_resp.payload, SvcPayload::U32(0));
+
+        // Over limit (0x41 handles) fails closed with KERNEL_OUT_OF_RANGE.
+        let over_resp = k.dispatch_svc(
+            main_t,
+            SvcRequest::WaitSynchronization {
+                handles: vec![ev_h; super::MAX_WAIT_HANDLES + 1],
+                timeout_ns: 0,
+            },
+            None,
+        );
+        assert_eq!(over_resp.result, ResultCode::KERNEL_OUT_OF_RANGE);
     }
 }

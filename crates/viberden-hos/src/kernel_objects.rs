@@ -200,6 +200,8 @@ pub struct KClientPort {
 /// Horizon OS client IPC session (`KClientSession`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct KClientSession {
+    /// Handle to the [`KClientPort`] that created this session.
+    pub port_handle: KernelObjectHandle,
     /// Name of the port that created this session.
     pub port_name: String,
     /// `true` once the session has been closed.

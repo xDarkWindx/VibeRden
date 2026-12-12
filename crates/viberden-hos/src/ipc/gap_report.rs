@@ -361,6 +361,7 @@ mod tests {
             gap_kind: ServiceGapKind::UnimplementedCommand,
         };
         assert!(report.record(fs_key.clone(), Some("fsp-srv::IFileSystem"), Some(summary)));
+        assert!(!report.is_empty());
         let entry = report.get(&fs_key).expect("fs entry recorded");
         assert_eq!(entry.catalog_name, Some("CreateFile"));
         assert_eq!(entry.hit_count, 1);

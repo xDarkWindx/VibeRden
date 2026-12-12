@@ -326,10 +326,16 @@ mod tests {
             Ok(String::from("!~"))
         );
 
-        // Round-trip encode -> decode.
+        // Round-trip encode -> decode, including exact 8-byte boundary.
         let encoded = encode_service_name("set:sys").expect("valid name");
         assert_eq!(&encoded, b"set:sys\0");
         assert_eq!(decode_service_name(&encoded), Ok(String::from("set:sys")));
+        let exact_eight = encode_service_name("fsp-srv!").expect("exact 8-byte name");
+        assert_eq!(&exact_eight, b"fsp-srv!");
+        assert_eq!(
+            decode_service_name(&exact_eight),
+            Ok(String::from("fsp-srv!"))
+        );
         assert_eq!(
             encode_service_name(""),
             Err(ResultCode::SM_INVALID_SERVICE_NAME)
@@ -338,5 +344,19 @@ mod tests {
             encode_service_name("123456789"),
             Err(ResultCode::SM_INVALID_SERVICE_NAME)
         );
+    }
+
+    #[test]
+    fn sm_metadata_and_is_initialized_state_transitions() {
+        use super::{SM_COMMANDS, SmUserInterface};
+        use crate::ipc::ServiceHandler;
+
+        let sm = SmUserInterface::new();
+        assert!(!sm.is_initialized());
+        assert_eq!(sm.service_name(), "sm:");
+        assert_eq!(sm.interface_name(), "sm::IUserInterface");
+        assert_eq!(sm.command_table(), SM_COMMANDS);
+        assert_ne!(sm.command_table(), []);
+        assert!(sm.supports_tipc());
     }
 }

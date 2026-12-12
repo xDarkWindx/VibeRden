@@ -3605,4 +3605,221 @@ mod tests {
         assert_eq!(router.live_domain_count(), 0);
         assert_eq!(router.live_handler_count(), 0);
     }
+
+    #[test]
+    fn mutant_killers_constants_debug_registry_budget_gaps_mut_and_sm_is_light_false() {
+        // 1. Exact copy-limit constants.
+        assert_eq!(MAX_BUFFER_COPY_BYTES_PER_DESC, 16 * 1024 * 1024);
+        assert_eq!(MAX_BUFFER_COPY_BYTES_TOTAL, 32 * 1024 * 1024);
+
+        // 2. Default ServiceHandler::pointer_buffer_size() == 0x500.
+        let sm_handler = SmUserInterface::new();
+        assert_eq!(sm_handler.pointer_buffer_size(), 0x500);
+
+        // 3. ServiceRegistry::len() and is_empty() across empty / static-only / dynamic-only / both.
+        let mut reg = ServiceRegistry::new();
+        assert!(reg.is_empty());
+        assert_eq!(reg.len(), 0);
+        reg.register("static-a", || Box::new(SmUserInterface::new()))
+            .expect("register static");
+        assert!(!reg.is_empty());
+        assert_eq!(reg.len(), 1);
+        reg.register_dynamic(String::from("dyn-b"), false, 4)
+            .expect("register dynamic");
+        assert!(!reg.is_empty());
+        assert_eq!(reg.len(), 2);
+        reg.unregister("static-a").expect("unregister static");
+        assert!(!reg.is_empty());
+        assert_eq!(reg.len(), 1);
+        reg.unregister("dyn-b").expect("unregister dynamic");
+        assert!(reg.is_empty());
+        assert_eq!(reg.len(), 0);
+
+        // 4. Debug impls for OutObject, ServiceRegistry, RefCountedHandler, IpcRouter, IpcContext.
+        let (mut kernel, caller) = make_kernel();
+        let mut router = IpcRouter::new().expect("router");
+        assert!(format!("{reg:?}").contains("ServiceRegistry"));
+        assert!(format!("{router:?}").contains("IpcRouter"));
+
+        let out_copy = OutObject::CopyHandle(caller);
+        let out_move = OutObject::MoveHandle(Some(caller));
+        let out_iface = OutObject::Interface(Box::new(SmUserInterface::new()));
+        assert!(format!("{out_copy:?}").contains("CopyHandle"));
+        assert!(format!("{out_move:?}").contains("MoveHandle"));
+        assert!(format!("{out_iface:?}").contains("sm::IUserInterface"));
+
+        let rc_handler = RefCountedHandler {
+            refcount: 2,
+            handler: Box::new(SmUserInterface::new()),
+        };
+        assert!(format!("{rc_handler:?}").contains("RefCountedHandler"));
+
+        // Exercise IpcContext Debug directly + SmUserInterface::is_initialized() transitions.
+        let mut sm_direct = SmUserInterface::new();
+        assert!(!sm_direct.is_initialized());
+        {
+            let mut ctx = IpcContext {
+                kernel: &mut kernel,
+                registry: &mut router.registry,
+                gaps: &mut router.gaps,
+                sd_fs: &mut *router.sd_fs,
+                hid_shared_memory_paddr: None,
+                time_shared_memory_paddr: None,
+                current_service_name: "sm:",
+                gap_recorded_this_call: false,
+            };
+            assert!(format!("{ctx:?}").contains("IpcContext"));
+            let init_req = IpcRequest {
+                is_tipc: false,
+                cmd_id: 0,
+                caller_pid: Some(42),
+                raw_in: &[],
+                buffers_x: &[],
+                buffers_a: &[],
+                buffer_b_lens: &[],
+                buffer_c_lens: &[],
+                copy_handles: &[],
+                move_handles: &[],
+                domain_in_objects: &[],
+            };
+            assert_eq!(
+                sm_direct.handle_request(&mut ctx, &init_req).result,
+                ResultCode::SUCCESS
+            );
+            assert!(sm_direct.is_initialized());
+            let detach_req = IpcRequest {
+                cmd_id: 4,
+                ..init_req
+            };
+            assert_eq!(
+                sm_direct.handle_request(&mut ctx, &detach_req).result,
+                ResultCode::SUCCESS
+            );
+            assert!(!sm_direct.is_initialized());
+        }
+
+        // 5. IpcRouter counters, live counts, record_unimplemented_svc, mark_last_causal, gaps_mut.
+        assert_eq!(router.buffer_copy_limit_rejections(), 0);
+        assert_eq!(router.live_handler_count(), 0);
+        assert_eq!(router.live_session_count(), 0);
+        assert!(!router.mark_last_causal());
+
+        for hit in 1u64..=9u64 {
+            let logged = router.record_unimplemented_svc(0x55);
+            assert_eq!(logged, hit <= 8);
+        }
+        assert!(router.mark_last_causal());
+        router.gaps_mut().record_missing_service("via-gaps-mut");
+        assert!(
+            router
+                .gaps()
+                .get(&ServiceGapKey {
+                    service_name: String::from("via-gaps-mut"),
+                    cmd_id: 0,
+                    gap_kind: ServiceGapKind::MissingService,
+                })
+                .is_some()
+        );
+
+        // 6. check_copy_budget exact boundaries (== MAX accepted, +1 rejected).
+        assert_eq!(
+            router.check_copy_budget(MAX_BUFFER_COPY_BYTES_PER_DESC, 0),
+            Ok(MAX_BUFFER_COPY_BYTES_PER_DESC)
+        );
+        assert_eq!(
+            router.check_copy_budget(
+                MAX_BUFFER_COPY_BYTES_PER_DESC,
+                MAX_BUFFER_COPY_BYTES_PER_DESC
+            ),
+            Ok(MAX_BUFFER_COPY_BYTES_TOTAL)
+        );
+        assert_eq!(router.buffer_copy_limit_rejections(), 0);
+        assert_eq!(
+            router.check_copy_budget(MAX_BUFFER_COPY_BYTES_PER_DESC + 1, 0),
+            Err(ResultCode::KERNEL_OUT_OF_MEMORY)
+        );
+        assert_eq!(router.buffer_copy_limit_rejections(), 1);
+        assert_eq!(
+            router.check_copy_budget(1, MAX_BUFFER_COPY_BYTES_TOTAL),
+            Err(ResultCode::KERNEL_OUT_OF_MEMORY)
+        );
+        assert_eq!(router.buffer_copy_limit_rejections(), 2);
+
+        // 7. sm::RegisterService with is_light = 0 (false) in BOTH CMIF and TIPC.
+        let mut mem = MockGuestMem::new();
+        let tls_va = GuestVAddr::new(0x9000_0000);
+        let (_sm_gh1, sm_sess1) = connect_sm(&mut kernel, caller, &mut router);
+        assert_eq!(router.live_session_count(), 1);
+        assert_eq!(router.live_handler_count(), 1);
+        let (_sm_gh2, _sm_sess2) = connect_sm(&mut kernel, caller, &mut router);
+        assert_eq!(router.live_session_count(), 2);
+        assert_eq!(router.live_handler_count(), 2);
+
+        let init_pid = build_cmif_req(
+            CommandType::Request,
+            true,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            0,
+            &0u64.to_le_bytes(),
+        );
+        mem.write_raw(tls_va.get(), &init_pid);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sm_sess1, &mut mem),
+            ResultCode::SUCCESS
+        );
+
+        // CMIF RegisterService(name="cmf:off", is_light=0, max_sessions=9)
+        let mut cmif_off = Vec::new();
+        cmif_off.extend_from_slice(&encode_service_name("cmf:off").expect("name"));
+        cmif_off.extend_from_slice(&0u32.to_le_bytes());
+        cmif_off.extend_from_slice(&9u32.to_le_bytes());
+        let reg_cmif_off = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            2,
+            &cmif_off,
+        );
+        mem.write_raw(tls_va.get(), &reg_cmif_off);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sm_sess1, &mut mem),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            router.registry().dynamic_service_info("cmf:off"),
+            Some(DynamicServiceInfo {
+                is_light: false,
+                max_sessions: 9,
+            })
+        );
+
+        // TIPC RegisterService(name="tpc:off", max_sessions=11, is_light=0)
+        let mut tipc_off = Vec::new();
+        tipc_off.extend_from_slice(&encode_service_name("tpc:off").expect("name"));
+        tipc_off.extend_from_slice(&11u32.to_le_bytes());
+        tipc_off.extend_from_slice(&0u32.to_le_bytes());
+        let reg_tipc_off = build_tipc_req(2, false, &tipc_off);
+        mem.write_raw(tls_va.get(), &reg_tipc_off);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sm_sess1, &mut mem),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            router.registry().dynamic_service_info("tpc:off"),
+            Some(DynamicServiceInfo {
+                is_light: false,
+                max_sessions: 11,
+            })
+        );
+    }
 }

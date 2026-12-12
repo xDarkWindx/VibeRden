@@ -1,0 +1,426 @@
+//! Coherence gate, configuration, counters, and boundary traits for `viberden-host-mem`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, MutexGuard, RwLock, TryLockError};
+
+use viberden_hw_spec::{DramLayout, PlatformFacts};
+use viberden_memory_model::{
+    CoherenceFaultKind, CpuWriteLogBank, DecisionReason, GuestAccessError, MappingEpochClock,
+    PageLedger, PageRewatchConfig, ReadTrapMode,
+};
+use viberden_types::{
+    ByteLen, FrameId, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr, GuestVAddr,
+    HostPageSize, MappingEpoch, PageIndex, WorkSeq, WriterId,
+};
+
+use crate::error::HostMemoryError;
+use crate::scratch::ProducerScratchPool;
+
+/// Session-scoped configuration for [`crate::HostMemory`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostMemoryConfig {
+    /// Total physical guest DRAM size in bytes (multiple of 4 KiB).
+    pub dram_bytes: ByteLen,
+    /// Probed or configured host page alignment.
+    pub host_page_size: HostPageSize,
+    /// `PageLedger` rewatch policy (`Always` in `exact` mode).
+    pub rewatch: PageRewatchConfig,
+    /// Active `read_trap` policy mode.
+    pub read_trap_mode: ReadTrapMode,
+    /// Maximum concurrent writers in `CpuWriteLogBank` and `ProducerScratchPool`.
+    pub write_log_max_writers: usize,
+    /// Per-writer FIFO capacity in `CpuWriteLogBank`.
+    pub write_log_capacity_per_writer: usize,
+    /// Closed upper bound on `land-first` / remap revalidation retries per access.
+    pub max_land_revalidation_retries: u32,
+}
+
+impl HostMemoryConfig {
+    /// Derives configuration from `(facts, layout)`, failing closed on unsupported pairs.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Explicit constructor mirroring all HostMemoryConfig fields without defaults."
+    )]
+    pub fn for_platform(
+        facts: PlatformFacts,
+        layout: DramLayout,
+        host_page_size: HostPageSize,
+        rewatch: PageRewatchConfig,
+        read_trap_mode: ReadTrapMode,
+        write_log_max_writers: usize,
+        write_log_capacity_per_writer: usize,
+        max_land_revalidation_retries: u32,
+    ) -> Result<Self, HostMemoryError> {
+        if facts.application_memory_bytes(layout).is_none() {
+            return Err(HostMemoryError::UnsupportedPlatformLayout {
+                platform: facts.platform,
+                layout,
+            });
+        }
+        Ok(Self {
+            dram_bytes: layout.total_bytes(),
+            host_page_size,
+            rewatch,
+            read_trap_mode,
+            write_log_max_writers,
+            write_log_capacity_per_writer,
+            max_land_revalidation_retries,
+        })
+    }
+}
+
+/// Observable counters maintained by [`crate::HostMemory`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HostMemoryCounters {
+    /// Operations rejected because `AdmissionState` was `Closing` or `Drained`.
+    pub shutdown_rejected_ops: u64,
+    /// Operations aborted because `SessionCoherenceGate` mutex was poisoned.
+    pub gate_poison_errors: u64,
+    /// Number of `land-first` waits executed outside `SessionCoherenceGate`.
+    pub land_first_retries: u64,
+    /// Number of access retries triggered by a mid-operation `MappingEpoch` change.
+    pub remap_revalidations: u64,
+    /// Number of writes rejected in Phase 1 because `CpuWriteLogBank` lacked `K` free slots.
+    pub write_log_full_rejections: u64,
+    /// Number of accesses aborted after hitting `max_land_revalidation_retries`.
+    pub max_revalidation_retries_exceeded: u64,
+    /// Number of sporadic `GuestPtr` transfers (`T::SIZE > 64`) that allocated a heap buffer.
+    pub oversized_pod_heap_allocs: u64,
+}
+
+/// Guest virtual page access permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GuestPagePerms {
+    /// Page is readable by guest data accesses.
+    pub read: bool,
+    /// Page is writable by guest data accesses.
+    pub write: bool,
+    /// Page is executable by guest instruction fetches.
+    pub execute: bool,
+}
+
+impl GuestPagePerms {
+    /// Read + write data page.
+    pub const READ_WRITE: Self = Self {
+        read: true,
+        write: true,
+        execute: false,
+    };
+    /// Read-only data page.
+    pub const READ_ONLY: Self = Self {
+        read: true,
+        write: false,
+        execute: false,
+    };
+    /// Read + execute code page.
+    pub const READ_EXECUTE: Self = Self {
+        read: true,
+        write: false,
+        execute: true,
+    };
+    /// Mapped page with no guest access permissions (`None`).
+    pub const NONE: Self = Self {
+        read: false,
+        write: false,
+        execute: false,
+    };
+}
+
+/// Contiguous physical segment yielded by [`GuestAddressTranslator::translate_range`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GuestMappedSegment {
+    /// Starting guest physical address of this segment.
+    pub paddr: GuestPAddr,
+    /// Non-zero byte length of this segment.
+    pub len: ByteLen,
+    /// Guest virtual permissions covering this segment.
+    pub perms: GuestPagePerms,
+}
+
+/// Full translation snapshot for a guest virtual range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestTranslation {
+    /// Mapping epoch observed during translation.
+    pub epoch: MappingEpoch,
+    /// Ordered physical segments covering the requested virtual range.
+    pub segments: Vec<GuestMappedSegment>,
+}
+
+/// Static-dispatch guest VA -> PA translator (leaf lock; never acquires `SessionCoherenceGate`).
+pub trait GuestAddressTranslator {
+    /// Returns the current monotonic [`MappingEpoch`].
+    fn current_mapping_epoch(&self) -> MappingEpoch;
+
+    /// Appends ordered physical segments covering `[addr, addr + len)` into `out_segments`
+    /// (clearing it first) and returns the observed [`MappingEpoch`].
+    fn translate_range(
+        &self,
+        addr: GuestVAddr,
+        len: ByteLen,
+        out_segments: &mut Vec<GuestMappedSegment>,
+    ) -> Result<MappingEpoch, GuestAccessError>;
+}
+
+/// Simple `RwLock`-backed 4 KiB page map for unit tests and pre-HOS integration (`[B9]`).
+#[derive(Debug)]
+pub struct FlatGuestMap {
+    pages: RwLock<BTreeMap<u64, (GuestPAddr, GuestPagePerms)>>,
+    epoch: MappingEpochClock,
+}
+
+impl Default for FlatGuestMap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FlatGuestMap {
+    /// Creates an empty [`FlatGuestMap`] with a fresh [`MappingEpochClock`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            pages: RwLock::new(BTreeMap::new()),
+            epoch: MappingEpochClock::new(),
+        }
+    }
+
+    /// Maps `page_count` contiguous 4 KiB pages starting at `(vaddr, paddr)` with `perms`,
+    /// advancing only `MappingEpoch` (never zeroing RAM or advancing `ContentEpoch`, `[B9]`).
+    pub fn map_pages(
+        &self,
+        vaddr: GuestVAddr,
+        paddr: GuestPAddr,
+        page_count: u64,
+        perms: GuestPagePerms,
+    ) -> Result<MappingEpoch, HostMemoryError> {
+        if page_count == 0 {
+            return Err(HostMemoryError::EmptyPhysicalRange);
+        }
+        if (vaddr.get() & GUEST_PAGE_MASK) != 0 || (paddr.get() & GUEST_PAGE_MASK) != 0 {
+            return Err(HostMemoryError::MisalignedPhysicalRange {
+                paddr,
+                len: ByteLen::new(page_count.saturating_mul(GUEST_PAGE_SIZE)),
+            });
+        }
+        let mut table = self
+            .pages
+            .write()
+            .map_err(|_| HostMemoryError::GatePoisoned)?;
+        let start_vpage = vaddr.get() / GUEST_PAGE_SIZE;
+        for idx in 0..page_count {
+            let offset =
+                idx.checked_mul(GUEST_PAGE_SIZE)
+                    .ok_or(HostMemoryError::PhysicalRangeOverflow {
+                        paddr,
+                        len: ByteLen::new(GUEST_PAGE_SIZE),
+                    })?;
+            let page_paddr = paddr.checked_add(ByteLen::new(offset)).ok_or(
+                HostMemoryError::PhysicalRangeOverflow {
+                    paddr,
+                    len: ByteLen::new(offset),
+                },
+            )?;
+            let vpage =
+                start_vpage
+                    .checked_add(idx)
+                    .ok_or(HostMemoryError::PhysicalRangeOverflow {
+                        paddr,
+                        len: ByteLen::new(GUEST_PAGE_SIZE),
+                    })?;
+            let _ = table.insert(vpage, (page_paddr, perms));
+        }
+        self.epoch
+            .advance()
+            .map_err(|_| HostMemoryError::CoherenceFault(CoherenceFaultKind::LedgerError))
+    }
+
+    /// Unmaps `page_count` contiguous 4 KiB pages starting at `vaddr`, advancing only
+    /// `MappingEpoch` (`[B9]`).
+    pub fn unmap_pages(
+        &self,
+        vaddr: GuestVAddr,
+        page_count: u64,
+    ) -> Result<MappingEpoch, HostMemoryError> {
+        if page_count == 0 {
+            return Err(HostMemoryError::EmptyPhysicalRange);
+        }
+        if (vaddr.get() & GUEST_PAGE_MASK) != 0 {
+            return Err(HostMemoryError::MisalignedPhysicalRange {
+                paddr: GuestPAddr::new(vaddr.get()),
+                len: ByteLen::new(page_count.saturating_mul(GUEST_PAGE_SIZE)),
+            });
+        }
+        let mut table = self
+            .pages
+            .write()
+            .map_err(|_| HostMemoryError::GatePoisoned)?;
+        let start_vpage = vaddr.get() / GUEST_PAGE_SIZE;
+        for idx in 0..page_count {
+            if let Some(vpage) = start_vpage.checked_add(idx) {
+                let _ = table.remove(&vpage);
+            }
+        }
+        self.epoch
+            .advance()
+            .map_err(|_| HostMemoryError::CoherenceFault(CoherenceFaultKind::LedgerError))
+    }
+}
+
+impl GuestAddressTranslator for FlatGuestMap {
+    fn current_mapping_epoch(&self) -> MappingEpoch {
+        self.epoch.current()
+    }
+
+    fn translate_range(
+        &self,
+        addr: GuestVAddr,
+        len: ByteLen,
+        out_segments: &mut Vec<GuestMappedSegment>,
+    ) -> Result<MappingEpoch, GuestAccessError> {
+        out_segments.clear();
+        if len.is_zero() {
+            return Ok(self.epoch.current());
+        }
+        let Some(end_vaddr) = addr.checked_add(len) else {
+            return Err(GuestAccessError::AddressOverflow { addr, len });
+        };
+        let table = self
+            .pages
+            .read()
+            .map_err(|_| GuestAccessError::CoherenceFault {
+                addr,
+                len,
+                kind: CoherenceFaultKind::Other,
+            })?;
+        let epoch = self.epoch.current();
+        let start_vpage = addr.get() / GUEST_PAGE_SIZE;
+        let last_vpage = end_vaddr.get().saturating_sub(1) / GUEST_PAGE_SIZE;
+        let end = end_vaddr.get();
+        let mut cur = addr.get();
+        for vpage in start_vpage..=last_vpage {
+            let page_base = vpage.saturating_mul(GUEST_PAGE_SIZE);
+            let page_off = cur.saturating_sub(page_base);
+            let page_end = page_base.saturating_add(GUEST_PAGE_SIZE);
+            let seg_end = end.min(page_end);
+            let chunk = seg_end.saturating_sub(cur);
+            let Some(&(base_paddr, perms)) = table.get(&vpage) else {
+                out_segments.clear();
+                return Err(GuestAccessError::Unmapped { addr, len });
+            };
+            let seg_paddr = base_paddr
+                .checked_add(ByteLen::new(page_off))
+                .ok_or(GuestAccessError::AddressOverflow { addr, len })?;
+            if let Some(last) = out_segments.last_mut()
+                && last.perms == perms
+                && last.paddr.checked_add(last.len) == Some(seg_paddr)
+            {
+                last.len = last
+                    .len
+                    .checked_add(ByteLen::new(chunk))
+                    .ok_or(GuestAccessError::AddressOverflow { addr, len })?;
+            } else {
+                out_segments.push(GuestMappedSegment {
+                    paddr: seg_paddr,
+                    len: ByteLen::new(chunk),
+                    perms,
+                });
+            }
+            cur = seg_end;
+        }
+        Ok(epoch)
+    }
+}
+
+/// Request handed to [`ProducerLander::wait_and_land`] strictly outside all host-memory locks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LandRequest {
+    /// Physical 4 KiB guest page with an active GPU producer.
+    pub page: PageIndex,
+    /// Host GPU fence to wait on (named wait).
+    pub fence_seq: GpuFenceSeq,
+    /// Producer GPU work sequence observed at decision time.
+    pub work_seq: WorkSeq,
+    /// Explicit coherence decision reason.
+    pub reason: DecisionReason,
+}
+
+/// Outcome returned by [`ProducerLander::wait_and_land`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LandOutcome {
+    /// Producer bytes landed (wholly or partially); caller must re-enter gate and revalidate all.
+    Landed,
+    /// Session is closing; abort the waiting access immediately.
+    SessionClosing,
+}
+
+/// Boundary hook connecting `HostMemory` `land-first` waits to the Vulkan `Back` thread.
+pub trait ProducerLander {
+    /// Waits for `req.fence_seq` and lands producer bytes via `HostMemory::commit_readback_landing`.
+    ///
+    /// Always called **strictly outside** `SessionCoherenceGate` and `PhysicalExclusiveMonitor`.
+    fn wait_and_land(&self, req: LandRequest) -> Result<LandOutcome, CoherenceFaultKind>;
+
+    /// Verification oracle hook for `ReadTrapMode::Verify` (invoked outside `SessionCoherenceGate`
+    /// per mapped physical segment).
+    fn verify_shadow_read(
+        &self,
+        _paddr: GuestPAddr,
+        _guest_bytes: &[u8],
+    ) -> Result<(), CoherenceFaultKind> {
+        Ok(())
+    }
+}
+
+/// Fail-closed lander used when no GPU backend is attached (`PRINCIPLES.md`: never fake success).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopProducerLander;
+
+impl ProducerLander for NoopProducerLander {
+    fn wait_and_land(&self, _req: LandRequest) -> Result<LandOutcome, CoherenceFaultKind> {
+        Err(CoherenceFaultKind::ReadbackFailed)
+    }
+}
+
+pub(crate) struct CoherenceState {
+    pub(crate) ledger: PageLedger,
+    pub(crate) write_log: CpuWriteLogBank,
+    pub(crate) write_log_capacity_per_writer: usize,
+    pub(crate) read_trap_mode: ReadTrapMode,
+    pub(crate) current_frame_id: Option<FrameId>,
+    pub(crate) scratch_pool: ProducerScratchPool,
+    pub(crate) open_producers: BTreeSet<WriterId>,
+    pub(crate) write_log_full_rejections: u64,
+}
+
+/// Session-owned coherence serialization gate (never acquires any GPU cache mutex).
+pub struct SessionCoherenceGate {
+    inner: Mutex<CoherenceState>,
+}
+
+impl SessionCoherenceGate {
+    pub(crate) fn new(state: CoherenceState) -> Self {
+        Self {
+            inner: Mutex::new(state),
+        }
+    }
+
+    pub(crate) fn lock_state(&self) -> Result<MutexGuard<'_, CoherenceState>, HostMemoryError> {
+        self.inner.lock().map_err(|_| HostMemoryError::GatePoisoned)
+    }
+
+    /// Returns `true` when the gate mutex is currently uncontested/unlocked.
+    #[must_use]
+    pub fn try_lock_is_free(&self) -> bool {
+        match self.inner.try_lock() {
+            Ok(_guard) => true,
+            Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => false,
+        }
+    }
+}
+
+impl std::fmt::Debug for SessionCoherenceGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionCoherenceGate")
+            .finish_non_exhaustive()
+    }
+}

@@ -1,0 +1,1320 @@
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use viberden_hw_spec::{DramLayout, PlatformFacts};
+use viberden_memory_model::{
+    CoherenceFaultKind, CpuSubrangeWrite, GuestAccessError, GuestMemoryAccess, GuestPod, GuestPtr,
+    KernelZeroKind, PageProtectionState, PageRewatchConfig, ProducerOwner, ReadTrapMode,
+    ReadbackRange, ResourceDomain, ResourceOwner, WriteLogEntry, build_readback_ticket,
+};
+use viberden_types::{
+    BufferHandle, ByteLen, ContentEpoch, FrameId, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
+    GuestVAddr, HostPageSize, MappingEpoch, PageIndex, Platform, WorkSeq, WriterId,
+};
+
+use crate::host_memory::has_content_epoch_headroom;
+use crate::{
+    AdmissionState, DeviceMemory, FlatGuestMap, GuestAddressTranslator, GuestPagePerms, HostMemory,
+    HostMemoryConfig, HostMemoryError, LandOutcome, LandRequest, NoopProducerLander,
+    ProducerLander, ProducerScratchPool,
+};
+
+const PAGE: u64 = GUEST_PAGE_SIZE;
+
+type HookHostSlot = Arc<Mutex<Option<Arc<HostMemory<FlatGuestMap, HookLander>>>>>;
+
+fn host_page_4k() -> HostPageSize {
+    HostPageSize::new(PAGE).unwrap()
+}
+
+fn small_config(pages: u64, max_writers: usize, cap: usize, retries: u32) -> HostMemoryConfig {
+    HostMemoryConfig {
+        dram_bytes: ByteLen::new(pages.saturating_mul(PAGE)),
+        host_page_size: host_page_4k(),
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::default(),
+        write_log_max_writers: max_writers,
+        write_log_capacity_per_writer: cap,
+        max_land_revalidation_retries: retries,
+    }
+}
+
+fn make_buffer_handle(index: u32) -> BufferHandle {
+    BufferHandle::from_raw_parts(index, 1).unwrap()
+}
+
+fn read_phys_vec(mem: &DeviceMemory, paddr: GuestPAddr, len: usize) -> Vec<u8> {
+    let mut buf = vec![0_u8; len];
+    mem.read_physical(paddr, &mut buf).unwrap();
+    buf
+}
+
+fn drain_entries<T, L>(host: &HostMemory<T, L>) -> Vec<WriteLogEntry> {
+    let mut out = Vec::new();
+    host.drain_write_log(|entry| {
+        out.push(entry);
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OversizedPod {
+    words: [u64; 16], // 128 bytes (> 64 B inline threshold)
+}
+
+impl GuestPod for OversizedPod {
+    const SIZE: usize = 128;
+    const ALIGN: usize = 8;
+
+    fn from_le_bytes(bytes: &[u8]) -> Result<Self, GuestAccessError> {
+        if bytes.len() != Self::SIZE {
+            return Err(GuestAccessError::BufferLengthMismatch {
+                expected: Self::SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut words = [0_u64; 16];
+        for (idx, word) in words.iter_mut().enumerate() {
+            let start = idx.saturating_mul(8);
+            let chunk = bytes.get(start..start.saturating_add(8)).unwrap();
+            *word = u64::from_le_bytes(chunk.try_into().unwrap());
+        }
+        Ok(Self { words })
+    }
+
+    fn write_le_bytes(self, dst: &mut [u8]) -> Result<(), GuestAccessError> {
+        let dst_len = dst.len();
+        if dst_len != Self::SIZE {
+            return Err(GuestAccessError::BufferLengthMismatch {
+                expected: Self::SIZE,
+                actual: dst_len,
+            });
+        }
+        for (idx, word) in self.words.iter().enumerate() {
+            let start = idx.saturating_mul(8);
+            let slot = dst.get_mut(start..start.saturating_add(8)).unwrap();
+            slot.copy_from_slice(&word.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
+type LandCallback = Box<dyn FnMut(LandRequest) -> Result<LandOutcome, CoherenceFaultKind> + Send>;
+
+struct HookLander {
+    on_land: Mutex<LandCallback>,
+}
+
+impl std::fmt::Debug for HookLander {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HookLander").finish_non_exhaustive()
+    }
+}
+
+impl HookLander {
+    fn new<F>(f: F) -> Self
+    where
+        F: FnMut(LandRequest) -> Result<LandOutcome, CoherenceFaultKind> + Send + 'static,
+    {
+        Self {
+            on_land: Mutex::new(Box::new(f)),
+        }
+    }
+}
+
+impl ProducerLander for HookLander {
+    fn wait_and_land(&self, req: LandRequest) -> Result<LandOutcome, CoherenceFaultKind> {
+        self.on_land.lock().unwrap()(req)
+    }
+}
+
+fn cfg_for_platform(
+    facts: PlatformFacts,
+    layout: DramLayout,
+) -> Result<HostMemoryConfig, HostMemoryError> {
+    HostMemoryConfig::for_platform(
+        facts,
+        layout,
+        host_page_4k(),
+        PageRewatchConfig::Always,
+        ReadTrapMode::default(),
+        8,
+        16,
+        8,
+    )
+}
+
+/// 1. `device_memory_zeroed_aligned_and_bounds_checked`
+#[expect(
+    clippy::too_many_lines,
+    reason = "Covers platform config, DeviceMemory bounds, Drop leak check, FlatGuestMap coalescing, and ProducerScratchPool."
+)]
+#[test]
+fn device_memory_zeroed_aligned_and_bounds_checked() {
+    let ok_s1 = cfg_for_platform(PlatformFacts::SWITCH1, DramLayout::Gb4).unwrap();
+    assert_eq!(ok_s1.dram_bytes, DramLayout::Gb4.total_bytes());
+    assert!(cfg_for_platform(PlatformFacts::SWITCH2, DramLayout::Gb12).is_ok());
+    assert_eq!(
+        cfg_for_platform(PlatformFacts::SWITCH1, DramLayout::Gb12),
+        Err(HostMemoryError::UnsupportedPlatformLayout {
+            platform: Platform::Switch1,
+            layout: DramLayout::Gb12,
+        })
+    );
+    assert_eq!(
+        cfg_for_platform(PlatformFacts::SWITCH2, DramLayout::Gb4),
+        Err(HostMemoryError::UnsupportedPlatformLayout {
+            platform: Platform::Switch2,
+            layout: DramLayout::Gb4,
+        })
+    );
+
+    assert_eq!(
+        DeviceMemory::new_aligned(ByteLen::ZERO, host_page_4k()).unwrap_err(),
+        HostMemoryError::InvalidDramSize {
+            bytes: ByteLen::ZERO
+        }
+    );
+    assert_eq!(
+        DeviceMemory::new_aligned(ByteLen::new(PAGE.saturating_add(1)), host_page_4k())
+            .unwrap_err(),
+        HostMemoryError::InvalidDramSize {
+            bytes: ByteLen::new(PAGE.saturating_add(1))
+        }
+    );
+
+    let mem =
+        DeviceMemory::new_aligned(ByteLen::new(PAGE.saturating_mul(4)), host_page_4k()).unwrap();
+    assert_eq!(mem.len(), ByteLen::new(PAGE.saturating_mul(4)));
+    assert_eq!(mem.total_guest_pages(), 4);
+    assert_eq!(mem.align(), usize::try_from(PAGE).unwrap());
+    assert!(format!("{mem:?}").contains("DeviceMemory"));
+    assert_ne!(HostMemoryError::SessionClosing.to_string(), "");
+    assert!(
+        read_phys_vec(&mem, GuestPAddr::new(0), 64)
+            .iter()
+            .all(|&b| b == 0)
+    );
+
+    let end_paddr = GuestPAddr::new(PAGE.saturating_mul(4).saturating_sub(4));
+    assert_eq!(mem.write_physical(end_paddr, &[1, 2, 3, 4]), Ok(()));
+    assert_eq!(read_phys_vec(&mem, end_paddr, 4), vec![1, 2, 3, 4]);
+    assert_eq!(mem.zero_physical(end_paddr, ByteLen::new(4)), Ok(()));
+    assert_eq!(read_phys_vec(&mem, end_paddr, 4), vec![0, 0, 0, 0]);
+    assert_eq!(
+        mem.validate_physical_range(end_paddr, ByteLen::new(5)),
+        Err(HostMemoryError::PhysicalRangeOutOfBounds {
+            paddr: end_paddr,
+            len: ByteLen::new(5),
+            dram_bytes: mem.len(),
+        })
+    );
+    assert_eq!(
+        mem.validate_physical_range(GuestPAddr::new(u64::MAX), ByteLen::new(1)),
+        Err(HostMemoryError::PhysicalRangeOverflow {
+            paddr: GuestPAddr::new(u64::MAX),
+            len: ByteLen::new(1),
+        })
+    );
+    let drops_before = DeviceMemory::dropped_allocations_for_test();
+    drop(mem);
+    assert!(DeviceMemory::dropped_allocations_for_test() > drops_before);
+
+    // FlatGuestMap coalesces contiguous pages with matching perms and splits differing perms.
+    let map = FlatGuestMap::new();
+    let base_v = GuestVAddr::new(0x1000);
+    map.map_pages(base_v, GuestPAddr::new(0), 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    map.map_pages(
+        GuestVAddr::new(0x2000),
+        GuestPAddr::new(PAGE),
+        1,
+        GuestPagePerms::READ_ONLY,
+    )
+    .unwrap();
+    let mut segs = Vec::new();
+    map.translate_range(base_v, ByteLen::new(PAGE.saturating_mul(2)), &mut segs)
+        .unwrap();
+    assert_eq!(segs.len(), 2);
+    map.map_pages(
+        GuestVAddr::new(0x2000),
+        GuestPAddr::new(PAGE),
+        1,
+        GuestPagePerms::READ_WRITE,
+    )
+    .unwrap();
+    map.translate_range(base_v, ByteLen::new(PAGE.saturating_mul(2)), &mut segs)
+        .unwrap();
+    assert_eq!(segs.len(), 1);
+
+    let mut pool = ProducerScratchPool::new(2);
+    assert_eq!(pool.max_writers(), 2);
+    assert_eq!(pool.register(WriterId::CpuCore(0)), Ok(()));
+    assert_eq!(pool.register(WriterId::HleService(42)), Ok(()));
+    assert_eq!(pool.high_water_writers(), 2);
+    assert_eq!(
+        pool.register(WriterId::HleService(99)),
+        Err(HostMemoryError::ProducerScratchFull { limit: 2 })
+    );
+    assert_eq!(pool.unregister(WriterId::CpuCore(0)), Ok(()));
+    assert_eq!(
+        pool.unregister(WriterId::CpuCore(0)),
+        Err(HostMemoryError::WriterNotRegistered(WriterId::CpuCore(0)))
+    );
+}
+
+/// 2. `b4_two_phase_write_atomicity_all_failure_modes`
+#[expect(
+    clippy::too_many_lines,
+    reason = "Covers all 5 two-phase write failure modes plus exact-capacity commit."
+)]
+#[test]
+fn b4_two_phase_write_atomicity_all_failure_modes() {
+    assert!(has_content_epoch_headroom(
+        ContentEpoch::new(u64::MAX.saturating_sub(2)),
+        2
+    ));
+    assert!(!has_content_epoch_headroom(
+        ContentEpoch::new(u64::MAX.saturating_sub(1)),
+        2
+    ));
+    assert!(!has_content_epoch_headroom(ContentEpoch::new(u64::MAX), 1));
+
+    let host = HostMemory::new(
+        small_config(8, 4, 2, 4),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let writer = WriterId::CpuCore(0);
+    host.register_writer(writer).unwrap();
+
+    let v0 = GuestVAddr::new(0x10_0000);
+    let v1 = GuestVAddr::new(0x10_1000);
+    let p0 = GuestPAddr::new(PAGE);
+    let p1 = GuestPAddr::new(PAGE.saturating_mul(5));
+    let p0_tail = GuestPAddr::new(p0.get().saturating_add(0xFFC));
+    let cross = GuestVAddr::new(0x10_0FFC);
+    let payload = [0xAB_u8; 8];
+
+    host.device_memory()
+        .write_physical(p0_tail, &[0x11; 4])
+        .unwrap();
+    let initial_epoch = host.with_ledger_mut(|l| l.current_content_epoch()).unwrap();
+
+    // (a) 2nd segment unmapped.
+    host.translator()
+        .map_pages(v0, p0, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    assert_eq!(
+        host.open_producer_view(writer)
+            .unwrap()
+            .write_bytes(cross, writer, &payload),
+        Err(GuestAccessError::Unmapped {
+            addr: cross,
+            len: ByteLen::new(8),
+        })
+    );
+    assert_eq!(
+        read_phys_vec(host.device_memory(), p0_tail, 4),
+        vec![0x11; 4]
+    );
+    assert_eq!(
+        host.with_ledger_mut(|l| l.current_content_epoch()).unwrap(),
+        initial_epoch
+    );
+    assert_eq!(drain_entries(&host).len(), 0);
+
+    // (b) 2nd segment ReadOnly -> PermissionDenied.
+    host.translator()
+        .map_pages(v1, p1, 1, GuestPagePerms::READ_ONLY)
+        .unwrap();
+    assert_eq!(
+        host.open_producer_view(writer)
+            .unwrap()
+            .write_bytes(cross, writer, &payload),
+        Err(GuestAccessError::PermissionDenied {
+            addr: cross,
+            len: ByteLen::new(8),
+        })
+    );
+    assert_eq!(
+        read_phys_vec(host.device_memory(), p0_tail, 4),
+        vec![0x11; 4]
+    );
+    assert_eq!(
+        host.with_ledger_mut(|l| l.current_content_epoch()).unwrap(),
+        initial_epoch
+    );
+
+    // (c) Unknown WriterId.
+    host.translator()
+        .map_pages(v1, p1, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    assert_eq!(
+        host.open_producer_view(writer).unwrap().write_bytes(
+            cross,
+            WriterId::HleService(77),
+            &payload
+        ),
+        Err(GuestAccessError::CoherenceFault {
+            addr: cross,
+            len: ByteLen::new(8),
+            kind: CoherenceFaultKind::UnknownWriter,
+        })
+    );
+    assert_eq!(
+        read_phys_vec(host.device_memory(), p0_tail, 4),
+        vec![0x11; 4]
+    );
+
+    // (d) WriteLog has capacity 2; consume 1 slot so only K - 1 = 1 slot remains.
+    let mut guard = host.open_producer_view(writer).unwrap();
+    guard.write_bytes(v0, writer, &[0x22; 4]).unwrap();
+    let epoch_before = host.with_ledger_mut(|l| l.current_content_epoch()).unwrap();
+    assert_eq!(
+        guard.write_bytes(cross, writer, &payload),
+        Err(GuestAccessError::CoherenceFault {
+            addr: cross,
+            len: ByteLen::new(8),
+            kind: CoherenceFaultKind::WriteLogFull,
+        })
+    );
+    drop(guard);
+    assert_eq!(
+        read_phys_vec(host.device_memory(), p0_tail, 4),
+        vec![0x11; 4]
+    );
+    assert_eq!(
+        host.with_ledger_mut(|l| l.current_content_epoch()).unwrap(),
+        epoch_before
+    );
+    assert_eq!(host.counters().write_log_full_rejections, 1);
+    assert_eq!(drain_entries(&host).len(), 1);
+
+    // Exact K = 2 free slots succeeds atomically across both segments.
+    host.open_producer_view(writer)
+        .unwrap()
+        .write_bytes(cross, writer, &payload)
+        .unwrap();
+    assert_eq!(drain_entries(&host).len(), 2);
+}
+
+/// 3. `b4_land_first_releases_gate_and_revalidates_mid_wait_remap`
+#[expect(
+    clippy::too_many_lines,
+    reason = "Multi-phase integration test covering remap, RO downgrade, and late landing."
+)]
+#[test]
+fn b4_land_first_releases_gate_and_revalidates_mid_wait_remap() {
+    let v0 = GuestVAddr::new(0x20_0000);
+    let v1 = GuestVAddr::new(0x20_1000);
+    let cross = GuestVAddr::new(0x20_0FFC);
+    let p0 = GuestPAddr::new(PAGE);
+    let p1 = GuestPAddr::new(PAGE.saturating_mul(3));
+    let p2 = GuestPAddr::new(PAGE.saturating_mul(5));
+    let p3 = GuestPAddr::new(PAGE.saturating_mul(6));
+    let owner1 = ProducerOwner::Buffer(make_buffer_handle(1));
+    let owner2 = ProducerOwner::Buffer(make_buffer_handle(2));
+    let writer = WriterId::CpuCore(0);
+
+    let gate_was_free = Arc::new(AtomicBool::new(false));
+    let gate_free_cb = Arc::clone(&gate_was_free);
+    let host_slot: HookHostSlot = Arc::new(Mutex::new(None));
+    let host_slot_cb = Arc::clone(&host_slot);
+
+    let lander = HookLander::new(move |_req| {
+        let host = host_slot_cb.lock().unwrap().clone().unwrap();
+        gate_free_cb.store(host.try_lock_gate_free(), Ordering::SeqCst);
+        let _ = host
+            .translator()
+            .map_pages(v1, p2, 1, GuestPagePerms::READ_WRITE);
+        Ok(LandOutcome::Landed)
+    });
+
+    let host =
+        Arc::new(HostMemory::new(small_config(8, 4, 16, 4), FlatGuestMap::new(), lander).unwrap());
+    *host_slot.lock().unwrap() = Some(Arc::clone(&host));
+    host.register_writer(writer).unwrap();
+    host.translator()
+        .map_pages(v0, p0, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    host.translator()
+        .map_pages(v1, p1, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    host.with_ledger_mut(|l| {
+        l.mark_gpu_producer(
+            owner1,
+            p1,
+            ByteLen::new(PAGE),
+            WorkSeq::new(1),
+            GpuFenceSeq::new(1),
+        )
+    })
+    .unwrap()
+    .unwrap();
+
+    host.open_producer_view(writer)
+        .unwrap()
+        .write_bytes(cross, writer, &[0x55; 8])
+        .unwrap();
+    assert!(gate_was_free.load(Ordering::SeqCst));
+    assert_eq!(host.counters().land_first_retries, 1);
+    assert_eq!(read_phys_vec(host.device_memory(), p1, 4), vec![0_u8; 4]);
+    assert_eq!(read_phys_vec(host.device_memory(), p2, 4), vec![0x55; 4]);
+
+    // Mid-wait permission downgrade to RO rejects write with 0 bytes mutated in p0.
+    host.translator()
+        .map_pages(v1, p1, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    {
+        let host_cb = Arc::clone(&host);
+        *host.lander().on_land.lock().unwrap() = Box::new(move |_req| {
+            let _ = host_cb
+                .translator()
+                .map_pages(v1, p1, 1, GuestPagePerms::READ_ONLY);
+            Ok(LandOutcome::Landed)
+        });
+    }
+    assert_eq!(
+        host.open_producer_view(writer)
+            .unwrap()
+            .write_bytes(cross, writer, &[0x99; 8]),
+        Err(GuestAccessError::PermissionDenied {
+            addr: cross,
+            len: ByteLen::new(8),
+        })
+    );
+    assert_eq!(
+        read_phys_vec(
+            host.device_memory(),
+            GuestPAddr::new(p0.get().saturating_add(0xFFC)),
+            4
+        ),
+        vec![0x55; 4]
+    );
+
+    // Late readback landing preserves newer CPU write (f9d2d0c9).
+    let ticket = host
+        .with_ledger_mut(|l| {
+            l.mark_gpu_producer(
+                owner2,
+                p3,
+                ByteLen::new(64),
+                WorkSeq::new(2),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+            let epoch = l.current_content_epoch();
+            build_readback_ticket(
+                l,
+                owner2,
+                &[ReadbackRange {
+                    paddr: p3,
+                    len: ByteLen::new(64),
+                    staging_offset: ByteLen::ZERO,
+                }],
+                WorkSeq::new(2),
+                GpuFenceSeq::new(2),
+                epoch,
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let cpu_newer_epoch = ContentEpoch::new(ticket.guest_content_epoch.get().saturating_add(1));
+    let p3_mid = GuestPAddr::new(p3.get().saturating_add(16));
+    host.device_memory()
+        .write_physical(p3_mid, &[0xCC; 16])
+        .unwrap();
+    let staging = [0xAA_u8; 64];
+    let cpu_writes = [CpuSubrangeWrite {
+        paddr: p3_mid,
+        len: ByteLen::new(16),
+        epoch: cpu_newer_epoch,
+    }];
+    host.commit_readback_landing(&ticket, GpuFenceSeq::new(2), &cpu_writes, &staging)
+        .unwrap();
+    let final_p3 = read_phys_vec(host.device_memory(), p3, 64);
+    assert_eq!(final_p3.get(0..16), Some(&[0xAA_u8; 16][..]));
+    assert_eq!(final_p3.get(16..32), Some(&[0xCC_u8; 16][..]));
+    assert_eq!(final_p3.get(32..64), Some(&[0xAA_u8; 32][..]));
+}
+
+/// 4. `b9_kernel_zero_range_vs_pure_map_unmap`
+#[test]
+fn b9_kernel_zero_range_vs_pure_map_unmap() {
+    let host = HostMemory::new(
+        small_config(4, 4, 16, 4),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let writer = WriterId::HleService(1);
+    host.register_writer(writer).unwrap();
+
+    let v0 = GuestVAddr::new(0x30_0000);
+    let v1 = GuestVAddr::new(0x30_1000);
+    let p0 = GuestPAddr::new(0);
+    let p1 = GuestPAddr::new(PAGE);
+    host.device_memory()
+        .write_physical(p0, &[0xDD; 32])
+        .unwrap();
+    host.device_memory()
+        .write_physical(p1, &[0xEE; 32])
+        .unwrap();
+
+    let epoch_before = host.with_ledger_mut(|l| l.current_content_epoch()).unwrap();
+    let e0 = host.translator().current_mapping_epoch();
+    let e1 = host
+        .translator()
+        .map_pages(v0, p0, 1, GuestPagePerms::READ_ONLY)
+        .unwrap();
+    let e2 = host
+        .translator()
+        .map_pages(v1, p1, 1, GuestPagePerms::NONE)
+        .unwrap();
+    assert!(e1.get() > e0.get());
+    assert!(e2.get() > e1.get());
+    assert_eq!(read_phys_vec(host.device_memory(), p0, 32), vec![0xDD; 32]);
+    assert_eq!(read_phys_vec(host.device_memory(), p1, 32), vec![0xEE; 32]);
+    assert_eq!(
+        host.with_ledger_mut(|l| l.current_content_epoch()).unwrap(),
+        epoch_before
+    );
+    assert_eq!(drain_entries(&host).len(), 0);
+
+    let mut guard = host.open_producer_view(writer).unwrap();
+    guard
+        .kernel_zero_range(
+            v0,
+            ByteLen::new(32),
+            writer,
+            KernelZeroKind::FreshAllocationZero,
+        )
+        .unwrap();
+    guard
+        .kernel_zero_range(
+            v1,
+            ByteLen::new(32),
+            writer,
+            KernelZeroKind::ProcessImageBssZero,
+        )
+        .unwrap();
+    drop(guard);
+    assert_eq!(read_phys_vec(host.device_memory(), p0, 32), vec![0_u8; 32]);
+    assert_eq!(read_phys_vec(host.device_memory(), p1, 32), vec![0_u8; 32]);
+    assert_eq!(drain_entries(&host).len(), 2);
+
+    let e3 = host.translator().unmap_pages(v1, 1).unwrap();
+    assert!(e3.get() > e2.get());
+    assert_eq!(drain_entries(&host).len(), 0);
+    let mut probe = [0_u8; 4];
+    assert_eq!(
+        host.open_producer_view(writer)
+            .unwrap()
+            .read_bytes(v1, &mut probe),
+        Err(GuestAccessError::Unmapped {
+            addr: v1,
+            len: ByteLen::new(4),
+        })
+    );
+    assert!(
+        host.translator()
+            .map_pages(
+                GuestVAddr::new(0x30_0001),
+                p0,
+                1,
+                GuestPagePerms::READ_WRITE
+            )
+            .is_err()
+    );
+    assert!(
+        host.translator()
+            .map_pages(v1, GuestPAddr::new(1), 1, GuestPagePerms::READ_WRITE)
+            .is_err()
+    );
+}
+
+/// 5. `concurrent_hle_service_and_last_cpu_core_scratch_and_queues`
+#[test]
+fn concurrent_hle_service_and_last_cpu_core_scratch_and_queues() {
+    let host = Arc::new(
+        HostMemory::new(
+            small_config(8, 8, 32, 4),
+            FlatGuestMap::new(),
+            NoopProducerLander,
+        )
+        .unwrap(),
+    );
+    let writers = [
+        WriterId::CpuCore(3),
+        WriterId::CpuCore(5),
+        WriterId::HleService(0),
+        WriterId::HleService(42),
+    ];
+    for (idx, &writer) in writers.iter().enumerate() {
+        host.register_writer(writer).unwrap();
+        let off = u64::try_from(idx).unwrap().saturating_mul(PAGE);
+        host.translator()
+            .map_pages(
+                GuestVAddr::new(0x40_0000_u64.saturating_add(off)),
+                GuestPAddr::new(off),
+                1,
+                GuestPagePerms::READ_WRITE,
+            )
+            .unwrap();
+    }
+
+    let barrier = Arc::new(Barrier::new(writers.len()));
+    let mut handles = Vec::new();
+    for (idx, &writer) in writers.iter().enumerate() {
+        let h = Arc::clone(&host);
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let mut guard = h.open_producer_view(writer).unwrap();
+            let off = u64::try_from(idx).unwrap().saturating_mul(PAGE);
+            let ptr =
+                GuestPtr::<OversizedPod>::new(GuestVAddr::new(0x40_0000_u64.saturating_add(off)))
+                    .unwrap();
+            b.wait();
+            for iter in 0_u64..8 {
+                let tag = u64::try_from(idx)
+                    .unwrap()
+                    .saturating_mul(1000)
+                    .saturating_add(iter);
+                let pod = OversizedPod { words: [tag; 16] };
+                guard.write_pod(ptr, pod).unwrap();
+                assert_eq!(guard.read_pod(ptr).unwrap(), pod);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(host.counters().oversized_pod_heap_allocs, 0);
+    assert_eq!(drain_entries(&host).len(), 32);
+}
+
+/// 6. `shutdown_admission_gate_rejects_new_ops_and_drains_inflight`
+#[test]
+fn shutdown_admission_gate_rejects_new_ops_and_drains_inflight() {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let lander = HookLander::new(move |_req| {
+        if let Some(tx) = entered_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let _ = release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2));
+        Ok(LandOutcome::SessionClosing)
+    });
+
+    let host =
+        Arc::new(HostMemory::new(small_config(4, 4, 16, 4), FlatGuestMap::new(), lander).unwrap());
+    let (w0, w1) = (WriterId::CpuCore(0), WriterId::CpuCore(1));
+    host.register_writer(w0).unwrap();
+    host.register_writer(w1).unwrap();
+    let v0 = GuestVAddr::new(0x50_0000);
+    let p0 = GuestPAddr::new(0);
+    host.translator()
+        .map_pages(v0, p0, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    host.with_ledger_mut(|l| {
+        l.mark_gpu_producer(
+            ProducerOwner::Buffer(make_buffer_handle(10)),
+            p0,
+            ByteLen::new(PAGE),
+            WorkSeq::new(1),
+            GpuFenceSeq::new(1),
+        )
+    })
+    .unwrap()
+    .unwrap();
+
+    assert!(host.is_accepting_ops());
+    assert_eq!(host.admission_state(), AdmissionState::Open);
+    let dbg_open = format!("{host:?}");
+    assert!(dbg_open.contains("state: Open"));
+    assert!(dbg_open.contains("in_flight: 0"));
+    assert!(dbg_open.contains("SessionCoherenceGate"));
+
+    let host_inflight = Arc::clone(&host);
+    let inflight = thread::spawn(move || {
+        let mut guard = host_inflight.open_producer_view(w0).unwrap();
+        let mut buf = [0_u8; 4];
+        assert!(guard.read_bytes(v0, &mut buf).is_err());
+    });
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    host.begin_shutdown();
+    assert!(!host.is_accepting_ops());
+    assert_eq!(host.admission_state(), AdmissionState::Closing);
+
+    let mut guard1 = host.open_producer_view(w1).unwrap();
+    assert!(guard1.write_bytes(v0, w1, &[1, 2, 3, 4]).is_err());
+    let mut dst = [0_u8; 4];
+    assert!(guard1.read_bytes(v0, &mut dst).is_err());
+    drop(guard1);
+    assert_eq!(
+        host.kernel_zero_physical_range(p0, ByteLen::new(PAGE), w1, KernelZeroKind::HeapGrowthZero),
+        Err(HostMemoryError::SessionClosing)
+    );
+    assert_eq!(
+        host.apply_mapping_change(
+            &[(p0, ByteLen::new(PAGE))],
+            MappingEpoch::new(2),
+            |_| Ok(())
+        ),
+        Err(HostMemoryError::SessionClosing)
+    );
+    assert!(host.counters().shutdown_rejected_ops >= 4);
+
+    let (drained_tx, drained_rx) = mpsc::channel();
+    let host_drain = Arc::clone(&host);
+    let drainer = thread::spawn(move || {
+        host_drain.drain_and_close();
+        let _ = drained_tx.send(());
+    });
+    assert!(drained_rx.recv_timeout(Duration::from_millis(30)).is_err());
+
+    release_tx.send(()).unwrap();
+    drained_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    inflight.join().unwrap();
+    drainer.join().unwrap();
+    assert_eq!(host.admission_state(), AdmissionState::Drained);
+}
+
+/// 7. `empty_range_and_u64_overflow_contracts`
+#[test]
+fn empty_range_and_u64_overflow_contracts() {
+    let host = HostMemory::new(
+        small_config(2, 2, 8, 2),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let w = WriterId::CpuCore(0);
+    host.register_writer(w).unwrap();
+    let epoch_before = host.with_ledger_mut(|l| l.current_content_epoch()).unwrap();
+
+    let mut guard = host.open_producer_view(w).unwrap();
+    let unmapped = GuestVAddr::new(0xDEAD_0000);
+    assert_eq!(guard.read_bytes(unmapped, &mut []), Ok(()));
+    assert_eq!(guard.write_bytes(unmapped, w, &[]), Ok(()));
+    assert_eq!(guard.zero_range(unmapped, ByteLen::ZERO, w), Ok(()));
+    assert_eq!(
+        guard.kernel_zero_range(unmapped, ByteLen::ZERO, w, KernelZeroKind::HeapGrowthZero),
+        Ok(())
+    );
+
+    let max_v = GuestVAddr::new(u64::MAX);
+    let mut one = [0_u8; 1];
+    assert_eq!(
+        guard.read_bytes(max_v, &mut one),
+        Err(GuestAccessError::AddressOverflow {
+            addr: max_v,
+            len: ByteLen::new(1),
+        })
+    );
+    assert_eq!(
+        guard.write_bytes(max_v, w, &[1]),
+        Err(GuestAccessError::AddressOverflow {
+            addr: max_v,
+            len: ByteLen::new(1),
+        })
+    );
+    assert_eq!(
+        guard.zero_range(max_v, ByteLen::new(1), w),
+        Err(GuestAccessError::AddressOverflow {
+            addr: max_v,
+            len: ByteLen::new(1),
+        })
+    );
+    drop(guard);
+    assert_eq!(
+        host.kernel_zero_physical_range(
+            GuestPAddr::new(0),
+            ByteLen::ZERO,
+            w,
+            KernelZeroKind::FreshAllocationZero
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        host.with_ledger_mut(|l| l.current_content_epoch()).unwrap(),
+        epoch_before
+    );
+    assert_eq!(drain_entries(&host).len(), 0);
+}
+
+struct VerifyLander {
+    host_ref: Mutex<Option<Arc<HostMemory<FlatGuestMap, Self>>>>,
+    calls: Mutex<Vec<(GuestPAddr, Vec<u8>, bool)>>,
+}
+
+impl ProducerLander for VerifyLander {
+    fn wait_and_land(&self, _req: LandRequest) -> Result<LandOutcome, CoherenceFaultKind> {
+        Err(CoherenceFaultKind::ReadbackFailed)
+    }
+
+    fn verify_shadow_read(
+        &self,
+        paddr: GuestPAddr,
+        guest_bytes: &[u8],
+    ) -> Result<(), CoherenceFaultKind> {
+        let free = self
+            .host_ref
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|h| h.try_lock_gate_free());
+        self.calls
+            .lock()
+            .unwrap()
+            .push((paddr, guest_bytes.to_vec(), free));
+        Ok(())
+    }
+}
+
+/// 8. `land_first_retry_exhaustion_noop_lander_and_verify_shadow`
+#[expect(
+    clippy::too_many_lines,
+    reason = "Combined test covering sub-cases (a)-(d) from design §6.1 item 8."
+)]
+#[test]
+fn land_first_retry_exhaustion_noop_lander_and_verify_shadow() {
+    let (v0, v1) = (GuestVAddr::new(0x60_0000), GuestVAddr::new(0x60_1000));
+    let (p0, p1) = (GuestPAddr::new(0), GuestPAddr::new(PAGE.saturating_mul(2)));
+    let w = WriterId::CpuCore(0);
+    let owner = ProducerOwner::Buffer(make_buffer_handle(20));
+
+    // (a) NoopProducerLander fails closed.
+    let noop_host = HostMemory::new(
+        small_config(4, 2, 8, 2),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    noop_host.register_writer(w).unwrap();
+    noop_host
+        .translator()
+        .map_pages(v0, p0, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    noop_host
+        .with_ledger_mut(|l| {
+            l.mark_gpu_producer(
+                owner,
+                p0,
+                ByteLen::new(PAGE),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let mut buf = [0_u8; 4];
+    assert_eq!(
+        noop_host
+            .open_producer_view(w)
+            .unwrap()
+            .read_bytes(v0, &mut buf),
+        Err(GuestAccessError::CoherenceFault {
+            addr: v0,
+            len: ByteLen::new(4),
+            kind: CoherenceFaultKind::ReadbackFailed,
+        })
+    );
+
+    // (b) Exhausting max_land_revalidation_retries increments counter without mutating RAM.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let retry_host = HostMemory::new(
+        small_config(4, 2, 8, 2),
+        FlatGuestMap::new(),
+        HookLander::new(move |_req| {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(LandOutcome::Landed)
+        }),
+    )
+    .unwrap();
+    retry_host.register_writer(w).unwrap();
+    retry_host
+        .translator()
+        .map_pages(v0, p0, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    retry_host
+        .with_ledger_mut(|l| {
+            l.mark_gpu_producer(
+                owner,
+                p0,
+                ByteLen::new(PAGE),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        retry_host
+            .open_producer_view(w)
+            .unwrap()
+            .write_bytes(v0, w, &[0x77; 4]),
+        Err(GuestAccessError::CoherenceFault {
+            addr: v0,
+            len: ByteLen::new(4),
+            kind: CoherenceFaultKind::ReadbackFailed,
+        })
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(retry_host.counters().max_revalidation_retries_exceeded, 1);
+    assert_eq!(
+        read_phys_vec(retry_host.device_memory(), p0, 4),
+        vec![0_u8; 4]
+    );
+
+    // (c) LandOutcome::SessionClosing increments shutdown_rejected_ops.
+    let closing_host = HostMemory::new(
+        small_config(4, 2, 8, 2),
+        FlatGuestMap::new(),
+        HookLander::new(|_req| Ok(LandOutcome::SessionClosing)),
+    )
+    .unwrap();
+    closing_host.register_writer(w).unwrap();
+    closing_host
+        .with_ledger_mut(|l| {
+            l.mark_gpu_producer(
+                owner,
+                p0,
+                ByteLen::new(PAGE),
+                WorkSeq::new(1),
+                GpuFenceSeq::new(1),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        closing_host.kernel_zero_physical_range(
+            p0,
+            ByteLen::new(PAGE),
+            w,
+            KernelZeroKind::HeapGrowthZero
+        ),
+        Err(HostMemoryError::SessionClosing)
+    );
+    assert_eq!(closing_host.counters().shutdown_rejected_ops, 1);
+
+    // (d) ReadTrapMode::Verify invokes verify_shadow_read per mapped physical segment OUTSIDE gate.
+    let mut verify_cfg = small_config(4, 2, 8, 2);
+    verify_cfg.read_trap_mode = ReadTrapMode::Verify;
+    let verify_host = Arc::new(
+        HostMemory::new(
+            verify_cfg,
+            FlatGuestMap::new(),
+            VerifyLander {
+                host_ref: Mutex::new(None),
+                calls: Mutex::new(Vec::new()),
+            },
+        )
+        .unwrap(),
+    );
+    *verify_host.lander().host_ref.lock().unwrap() = Some(Arc::clone(&verify_host));
+    verify_host.register_writer(w).unwrap();
+    verify_host
+        .translator()
+        .map_pages(v0, p0, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    verify_host
+        .translator()
+        .map_pages(v1, p1, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    verify_host
+        .device_memory()
+        .write_physical(GuestPAddr::new(0xFFC), &[1, 2, 3, 4])
+        .unwrap();
+    verify_host
+        .device_memory()
+        .write_physical(p1, &[5, 6, 7, 8])
+        .unwrap();
+    verify_host
+        .with_ledger_mut(|l| {
+            l.register_live_resource(p0, ByteLen::new(PAGE), ResourceDomain::Buffer)
+        })
+        .unwrap()
+        .unwrap();
+    let mut out = [0_u8; 8];
+    verify_host
+        .open_producer_view(w)
+        .unwrap()
+        .read_bytes(GuestVAddr::new(0x60_0FFC), &mut out)
+        .unwrap();
+    assert_eq!(out, [1, 2, 3, 4, 5, 6, 7, 8]);
+    let log = verify_host.lander().calls.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(
+        log.first(),
+        Some(&(GuestPAddr::new(0xFFC), vec![1, 2, 3, 4], true))
+    );
+    assert_eq!(log.get(1), Some(&(p1, vec![5, 6, 7, 8], true)));
+}
+
+/// 9. `open_producer_view_enforces_spsc_and_oversized_pod_counter`
+#[test]
+fn open_producer_view_enforces_spsc_and_oversized_pod_counter() {
+    let host = HostMemory::new(
+        small_config(2, 2, 8, 2),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let w = WriterId::HleService(7);
+    host.register_writer(w).unwrap();
+    let v0 = GuestVAddr::new(0x70_0000);
+    host.translator()
+        .map_pages(v0, GuestPAddr::new(0), 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+
+    let mut guard1 = host.open_producer_view(w).unwrap();
+    assert_eq!(guard1.writer(), w);
+    assert!(format!("{guard1:?}").contains("HostMemoryAccessGuard"));
+    assert_eq!(
+        host.open_producer_view(WriterId::HleService(999))
+            .unwrap_err(),
+        HostMemoryError::WriterNotRegistered(WriterId::HleService(999))
+    );
+    assert_eq!(
+        host.open_producer_view(w).unwrap_err(),
+        HostMemoryError::ProducerAlreadyOpen(w)
+    );
+    assert_eq!(
+        host.unregister_writer(w),
+        Err(HostMemoryError::ProducerAlreadyOpen(w))
+    );
+
+    let ptr = GuestPtr::<OversizedPod>::new(v0).unwrap();
+    assert!(ptr.read(&mut guard1).is_ok());
+    assert!(guard1.segment_scratch_capacity() > 0);
+    assert_eq!(host.counters().oversized_pod_heap_allocs, 1);
+    drop(guard1);
+
+    assert!(host.open_producer_view(w).is_ok());
+}
+
+/// 10. `b2_kernel_zero_physical_range_reused_gpu_producer_page`
+#[expect(
+    clippy::too_many_lines,
+    reason = "Covers recycled GPU producer page, alignment checks, learned rewatch, and WriteLogFull."
+)]
+#[test]
+fn b2_kernel_zero_physical_range_reused_gpu_producer_page() {
+    let p0 = GuestPAddr::new(PAGE);
+    let w = WriterId::HleService(3);
+    let owner = ProducerOwner::Buffer(make_buffer_handle(40));
+    let gate_was_free = Arc::new(AtomicBool::new(false));
+    let gate_free_cb = Arc::clone(&gate_was_free);
+    let host_slot: HookHostSlot = Arc::new(Mutex::new(None));
+    let host_slot_cb = Arc::clone(&host_slot);
+
+    let lander = HookLander::new(move |req| {
+        let host = host_slot_cb.lock().unwrap().clone().unwrap();
+        gate_free_cb.store(host.try_lock_gate_free(), Ordering::SeqCst);
+        let ticket = host
+            .with_ledger_mut(|l| {
+                let epoch = l.current_content_epoch();
+                build_readback_ticket(
+                    l,
+                    owner,
+                    &[ReadbackRange {
+                        paddr: GuestPAddr::new(req.page.get().saturating_mul(PAGE)),
+                        len: ByteLen::new(PAGE),
+                        staging_offset: ByteLen::ZERO,
+                    }],
+                    req.work_seq,
+                    req.fence_seq,
+                    epoch,
+                )
+            })
+            .unwrap()
+            .unwrap();
+        let staging = vec![0xFE_u8; usize::try_from(PAGE).unwrap()];
+        host.commit_readback_landing(&ticket, req.fence_seq, &[], &staging)
+            .unwrap();
+        Ok(LandOutcome::Landed)
+    });
+
+    let mut cfg = small_config(4, 4, 1, 4);
+    cfg.rewatch = PageRewatchConfig::learned(1, 1).unwrap();
+    let host = Arc::new(HostMemory::new(cfg, FlatGuestMap::new(), lander).unwrap());
+    *host_slot.lock().unwrap() = Some(Arc::clone(&host));
+    host.register_writer(w).unwrap();
+    host.set_current_frame_id(Some(FrameId::new(1))).unwrap();
+
+    assert_eq!(
+        host.kernel_zero_physical_range(
+            GuestPAddr::new(PAGE.saturating_add(1)),
+            ByteLen::new(PAGE),
+            w,
+            KernelZeroKind::HeapGrowthZero
+        ),
+        Err(HostMemoryError::MisalignedPhysicalRange {
+            paddr: GuestPAddr::new(PAGE.saturating_add(1)),
+            len: ByteLen::new(PAGE),
+        })
+    );
+    assert_eq!(
+        host.kernel_zero_physical_range(
+            p0,
+            ByteLen::new(PAGE.saturating_add(1)),
+            w,
+            KernelZeroKind::HeapGrowthZero
+        ),
+        Err(HostMemoryError::MisalignedPhysicalRange {
+            paddr: p0,
+            len: ByteLen::new(PAGE.saturating_add(1)),
+        })
+    );
+
+    host.with_ledger_mut(|l| {
+        l.mark_gpu_producer(
+            owner,
+            p0,
+            ByteLen::new(PAGE),
+            WorkSeq::new(5),
+            GpuFenceSeq::new(5),
+        )
+    })
+    .unwrap()
+    .unwrap();
+
+    let epoch_before = host.with_ledger_mut(|l| l.current_content_epoch()).unwrap();
+    host.kernel_zero_physical_range(p0, ByteLen::new(PAGE), w, KernelZeroKind::HeapGrowthZero)
+        .unwrap();
+    assert!(gate_was_free.load(Ordering::SeqCst));
+    assert_eq!(host.counters().land_first_retries, 1);
+    assert!(
+        read_phys_vec(host.device_memory(), p0, 64)
+            .iter()
+            .all(|&b| b == 0)
+    );
+    let epoch_after = host.with_ledger_mut(|l| l.current_content_epoch()).unwrap();
+    assert!(epoch_after.get() > epoch_before.get());
+    let entries = drain_entries(&host);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries.first().map(|e| e.paddr), Some(p0));
+
+    // Learned rewatch + set_current_frame_id promotes Armed page to Volatile on kernel_zero_physical_range,
+    // and exact capacity=1 rejects a second write when queue is full.
+    host.with_ledger_mut(|l| {
+        l.watch_write_ranges(
+            ResourceOwner::Buffer(make_buffer_handle(41)),
+            &[(p0, ByteLen::new(PAGE))],
+        )
+    })
+    .unwrap()
+    .unwrap();
+    host.kernel_zero_physical_range(p0, ByteLen::new(PAGE), w, KernelZeroKind::HeapGrowthZero)
+        .unwrap();
+    let snap = host
+        .with_ledger_mut(|l| l.page_snapshot(PageIndex::new(1)).unwrap())
+        .unwrap();
+    assert_eq!(snap.protection_state, PageProtectionState::Volatile);
+    assert_eq!(
+        host.kernel_zero_physical_range(p0, ByteLen::new(PAGE), w, KernelZeroKind::HeapGrowthZero),
+        Err(HostMemoryError::WriteLogFull { writer: w })
+    );
+}
+
+/// 11. `b3_apply_mapping_change_atomic_shutdown_and_concurrent_readers`
+#[test]
+fn b3_apply_mapping_change_atomic_shutdown_and_concurrent_readers() {
+    let host = Arc::new(
+        HostMemory::new(
+            small_config(4, 4, 16, 4),
+            FlatGuestMap::new(),
+            NoopProducerLander,
+        )
+        .unwrap(),
+    );
+    let v0 = GuestVAddr::new(0x80_0000);
+    let (p0, p1) = (GuestPAddr::new(0), GuestPAddr::new(PAGE));
+    let reader_w = WriterId::CpuCore(0);
+    host.register_writer(reader_w).unwrap();
+    host.device_memory()
+        .write_physical(p0, &[0x33; 16])
+        .unwrap();
+    host.device_memory()
+        .write_physical(p1, &[0x44; 16])
+        .unwrap();
+
+    assert_eq!(
+        host.apply_mapping_change(&[(p0, ByteLen::ZERO)], MappingEpoch::new(1), |_| Ok(())),
+        Err(HostMemoryError::EmptyPhysicalRange)
+    );
+    assert_eq!(
+        host.apply_mapping_change(
+            &[(GuestPAddr::new(PAGE.saturating_mul(10)), ByteLen::new(PAGE))],
+            MappingEpoch::new(1),
+            |_| Ok(())
+        ),
+        Err(HostMemoryError::PhysicalRangeOutOfBounds {
+            paddr: GuestPAddr::new(PAGE.saturating_mul(10)),
+            len: ByteLen::new(PAGE),
+            dram_bytes: host.device_memory().len(),
+        })
+    );
+
+    host.apply_mapping_change(&[(p0, ByteLen::new(PAGE))], MappingEpoch::new(7), |t| {
+        let _ = t.map_pages(v0, p0, 1, GuestPagePerms::READ_WRITE)?;
+        Ok(())
+    })
+    .unwrap();
+    let snap = host
+        .with_ledger_mut(|l| {
+            assert!(!host.try_lock_gate_free());
+            l.page_snapshot(PageIndex::new(0)).unwrap()
+        })
+        .unwrap();
+    assert!(host.try_lock_gate_free());
+    assert_eq!(snap.mapping_epoch, MappingEpoch::new(7));
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_r = Arc::clone(&done);
+    let host_r = Arc::clone(&host);
+    let reader = thread::spawn(move || {
+        let mut guard = host_r.open_producer_view(reader_w).unwrap();
+        let mut buf = [0_u8; 16];
+        while !done_r.load(Ordering::Acquire) {
+            guard.read_bytes(v0, &mut buf).unwrap();
+            assert!(buf == [0x33; 16] || buf == [0x44; 16]);
+        }
+    });
+
+    for iter in 0_u64..32 {
+        let target = if iter.is_multiple_of(2) { p1 } else { p0 };
+        let new_epoch = MappingEpoch::new(10_u64.saturating_add(iter));
+        host.apply_mapping_change(&[(target, ByteLen::new(PAGE))], new_epoch, |t| {
+            let _ = t.map_pages(v0, target, 1, GuestPagePerms::READ_WRITE)?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    done.store(true, Ordering::Release);
+    reader.join().unwrap();
+
+    host.begin_shutdown();
+    assert_eq!(
+        host.apply_mapping_change(&[(p0, ByteLen::new(PAGE))], MappingEpoch::new(99), |_| Ok(
+            ()
+        )),
+        Err(HostMemoryError::SessionClosing)
+    );
+    assert_eq!(host.counters().shutdown_rejected_ops, 1);
+}

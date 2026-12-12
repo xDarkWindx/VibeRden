@@ -1,0 +1,1006 @@
+//! Session-owned [`HostMemory`] and SPSC [`HostMemoryAccessGuard`] (`[B1]`–`[B4]`, `[B9]`).
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use viberden_memory_model::{
+    CoherenceFaultKind, CpuReadAction, CpuReadDecisionInput, CpuSubrangeWrite, CpuWriteAction,
+    CpuWriteDecisionInput, CpuWriteLogBank, CpuWriteOutcome, DrainStats, EmulatorWriteKind,
+    GuestAccessError, GuestMemoryAccess, GuestPod, GuestPtr, KernelZeroKind, PageLedger,
+    ReadTrapMode, ReadbackError, ReadbackLandingResult, ReadbackTicket, WriteLogEntry,
+    WriteLogError, complete_readback_landing_with, decide_cpu_read, decide_cpu_write,
+};
+use viberden_types::{
+    ByteLen, ContentEpoch, FrameId, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
+    GuestVAddr, MappingEpoch, PageIndex, WriterId,
+};
+
+use crate::admission::{AdmissionGate, AdmissionState};
+use crate::coherence::{
+    CoherenceState, GuestAddressTranslator, GuestMappedSegment, HostMemoryConfig,
+    HostMemoryCounters, LandOutcome, LandRequest, ProducerLander, SessionCoherenceGate,
+};
+use crate::device_memory::DeviceMemory;
+use crate::error::HostMemoryError;
+use crate::scratch::{ProducerScratchPool, ProducerScratchSlot};
+
+#[derive(Clone, Copy)]
+enum WritePayload<'a> {
+    Bytes(&'a [u8]),
+    Zero,
+}
+
+const fn fault(addr: GuestVAddr, len: ByteLen, kind: CoherenceFaultKind) -> GuestAccessError {
+    GuestAccessError::CoherenceFault { addr, len, kind }
+}
+
+const fn emulator_write_kind_for_writer(writer: WriterId) -> EmulatorWriteKind {
+    match writer {
+        WriterId::CpuCore(_) => EmulatorWriteKind::CpuTrapWrite,
+        WriterId::HleService(_) => EmulatorWriteKind::HleServiceWrite,
+    }
+}
+
+pub(crate) const fn has_content_epoch_headroom(current: ContentEpoch, required: u64) -> bool {
+    u64::MAX.saturating_sub(current.get()) >= required
+}
+
+fn next_segment_range(
+    offset: &mut usize,
+    seg: GuestMappedSegment,
+    addr: GuestVAddr,
+    len: ByteLen,
+) -> Result<std::ops::Range<usize>, GuestAccessError> {
+    let seg_len =
+        usize::try_from(seg.len.get()).map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+    let start = *offset;
+    let end = start
+        .checked_add(seg_len)
+        .ok_or_else(|| fault(addr, len, CoherenceFaultKind::Other))?;
+    *offset = end;
+    Ok(start..end)
+}
+
+fn page_span_for_range(paddr: GuestPAddr, len: ByteLen) -> Option<(u64, u64)> {
+    let end = paddr.checked_add(len)?;
+    Some((
+        paddr.page_index().get(),
+        end.get().div_ceil(GUEST_PAGE_SIZE),
+    ))
+}
+
+fn scan_write_producers(
+    ledger: &PageLedger,
+    start_page: u64,
+    end_page: u64,
+) -> Result<Option<LandRequest>, HostMemoryError> {
+    for page_idx in start_page..end_page {
+        let page = PageIndex::new(page_idx);
+        let snap = ledger.page_snapshot(page)?;
+        let decision = decide_cpu_write(CpuWriteDecisionInput {
+            protection_state: snap.protection_state,
+            producer_fence_seq: snap.max_producer_fence_seq(),
+            producer_work_seq: snap.max_producer_work_seq(),
+            watch_buffers: snap.watch_buffers,
+            watch_images: snap.watch_images,
+        })
+        .map_err(|_| HostMemoryError::CoherenceFault(CoherenceFaultKind::LedgerError))?;
+        if let CpuWriteAction::WaitAndLandBeforeWrite {
+            fence_seq,
+            work_seq,
+        } = decision.action
+        {
+            return Ok(Some(LandRequest {
+                page,
+                fence_seq,
+                work_seq,
+                reason: decision.reason,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+fn scan_read_producers(
+    ledger: &PageLedger,
+    read_trap_mode: ReadTrapMode,
+    segments: &[GuestMappedSegment],
+) -> Result<(Option<LandRequest>, bool), CoherenceFaultKind> {
+    let mut shadow_verify = false;
+    for seg in segments {
+        let Some((start_page, end_page)) = page_span_for_range(seg.paddr, seg.len) else {
+            return Err(CoherenceFaultKind::Other);
+        };
+        for page_idx in start_page..end_page {
+            let page = PageIndex::new(page_idx);
+            let snap = ledger
+                .page_snapshot(page)
+                .map_err(|_| CoherenceFaultKind::LedgerError)?;
+            let decision = decide_cpu_read(CpuReadDecisionInput {
+                protection_state: snap.protection_state,
+                producer_fence_seq: snap.max_producer_fence_seq(),
+                producer_work_seq: snap.max_producer_work_seq(),
+                has_live_resources: snap.has_live_resources(),
+                read_trap_mode,
+            })
+            .map_err(|_| CoherenceFaultKind::LedgerError)?;
+            match decision.action {
+                CpuReadAction::WaitAndLandProducer {
+                    fence_seq,
+                    work_seq,
+                } => {
+                    return Ok((
+                        Some(LandRequest {
+                            page,
+                            fence_seq,
+                            work_seq,
+                            reason: decision.reason,
+                        }),
+                        false,
+                    ));
+                }
+                CpuReadAction::ReadGuestAndVerifyShadow => shadow_verify = true,
+                CpuReadAction::ReadGuestDirect => {}
+            }
+        }
+    }
+    Ok((None, shadow_verify))
+}
+
+/// Session-owned host memory coordinator uniting [`DeviceMemory`], [`SessionCoherenceGate`],
+/// [`AdmissionGate`], [`GuestAddressTranslator`], and [`ProducerLander`].
+pub struct HostMemory<T, L> {
+    device_memory: DeviceMemory,
+    admission: AdmissionGate,
+    gate: SessionCoherenceGate,
+    translator: T,
+    lander: L,
+    max_land_revalidation_retries: u32,
+    shutdown_rejected_ops: AtomicU64,
+    gate_poison_errors: AtomicU64,
+    land_first_retries: AtomicU64,
+    remap_revalidations: AtomicU64,
+    max_revalidation_retries_exceeded: AtomicU64,
+    oversized_pod_heap_allocs: AtomicU64,
+}
+
+impl<T, L> HostMemory<T, L> {
+    /// Allocates physical guest DRAM per `config` and constructs a clean session [`HostMemory`].
+    pub fn new(
+        config: HostMemoryConfig,
+        translator: T,
+        lander: L,
+    ) -> Result<Self, HostMemoryError> {
+        let device_memory = DeviceMemory::new_aligned(config.dram_bytes, config.host_page_size)?;
+        Self::with_device_memory(device_memory, config, translator, lander)
+    }
+
+    /// Constructs a [`HostMemory`] from a pre-allocated [`DeviceMemory`] and `config`.
+    pub fn with_device_memory(
+        device_memory: DeviceMemory,
+        config: HostMemoryConfig,
+        translator: T,
+        lander: L,
+    ) -> Result<Self, HostMemoryError> {
+        let ledger = PageLedger::new(
+            device_memory.total_guest_pages(),
+            config.host_page_size,
+            config.rewatch,
+        )?;
+        let write_log = CpuWriteLogBank::new(
+            config.write_log_max_writers,
+            config.write_log_capacity_per_writer,
+        )?;
+        let state = CoherenceState {
+            ledger,
+            write_log,
+            write_log_capacity_per_writer: config.write_log_capacity_per_writer,
+            read_trap_mode: config.read_trap_mode,
+            current_frame_id: None,
+            scratch_pool: ProducerScratchPool::new(config.write_log_max_writers),
+            open_producers: BTreeSet::new(),
+            write_log_full_rejections: 0,
+        };
+        Ok(Self {
+            device_memory,
+            admission: AdmissionGate::new(),
+            gate: SessionCoherenceGate::new(state),
+            translator,
+            lander,
+            max_land_revalidation_retries: config.max_land_revalidation_retries,
+            shutdown_rejected_ops: AtomicU64::new(0),
+            gate_poison_errors: AtomicU64::new(0),
+            land_first_retries: AtomicU64::new(0),
+            remap_revalidations: AtomicU64::new(0),
+            max_revalidation_retries_exceeded: AtomicU64::new(0),
+            oversized_pod_heap_allocs: AtomicU64::new(0),
+        })
+    }
+
+    /// Returns the current [`AdmissionState`].
+    #[must_use]
+    pub fn admission_state(&self) -> AdmissionState {
+        self.admission.state()
+    }
+
+    /// Returns `true` when the admission gate is [`AdmissionState::Open`] (`[D1]`).
+    #[must_use]
+    pub fn is_accepting_ops(&self) -> bool {
+        self.admission.is_accepting()
+    }
+
+    /// Transitions `Open -> Closing`, rejecting all subsequent reads, writes, and mapping changes.
+    pub fn begin_shutdown(&self) {
+        self.admission.begin_shutdown();
+    }
+
+    /// Waits for all admitted in-flight operations to finish and transitions to `Drained`.
+    pub fn drain_and_close(&self) {
+        self.admission.drain_and_close();
+    }
+
+    /// Updates the active frame identifier forwarded to `PageLedger::record_guest_ram_write`.
+    pub fn set_current_frame_id(&self, frame_id: Option<FrameId>) -> Result<(), HostMemoryError> {
+        let mut state = self.lock_gate()?;
+        state.current_frame_id = frame_id;
+        Ok(())
+    }
+
+    /// Registers `writer` in both `CpuWriteLogBank` and `ProducerScratchPool`.
+    pub fn register_writer(&self, writer: WriterId) -> Result<(), HostMemoryError> {
+        let mut state = self.lock_gate()?;
+        state.write_log.register_writer(writer)?;
+        if let Err(err) = state.scratch_pool.register(writer) {
+            let _ = state.write_log.unregister_writer(writer);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Unregisters `writer` (rejects if a producer view for `writer` is currently open).
+    pub fn unregister_writer(&self, writer: WriterId) -> Result<(), HostMemoryError> {
+        let mut state = self.lock_gate()?;
+        if state.open_producers.contains(&writer) {
+            return Err(HostMemoryError::ProducerAlreadyOpen(writer));
+        }
+        let _ = state.write_log.unregister_writer(writer)?;
+        state.scratch_pool.unregister(writer)
+    }
+
+    /// Returns a snapshot of all [`HostMemoryCounters`].
+    #[must_use]
+    pub fn counters(&self) -> HostMemoryCounters {
+        let write_log_full_rejections = self
+            .gate
+            .lock_state()
+            .map_or(0, |s| s.write_log_full_rejections);
+        HostMemoryCounters {
+            shutdown_rejected_ops: self.shutdown_rejected_ops.load(Ordering::Relaxed),
+            gate_poison_errors: self.gate_poison_errors.load(Ordering::Relaxed),
+            land_first_retries: self.land_first_retries.load(Ordering::Relaxed),
+            remap_revalidations: self.remap_revalidations.load(Ordering::Relaxed),
+            write_log_full_rejections,
+            max_revalidation_retries_exceeded: self
+                .max_revalidation_retries_exceeded
+                .load(Ordering::Relaxed),
+            oversized_pod_heap_allocs: self.oversized_pod_heap_allocs.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Returns a shared reference to the underlying [`DeviceMemory`].
+    #[must_use]
+    pub const fn device_memory(&self) -> &DeviceMemory {
+        &self.device_memory
+    }
+
+    /// Returns a shared reference to the attached [`GuestAddressTranslator`].
+    #[must_use]
+    pub const fn translator(&self) -> &T {
+        &self.translator
+    }
+
+    /// Returns a shared reference to the attached [`ProducerLander`].
+    #[must_use]
+    pub const fn lander(&self) -> &L {
+        &self.lander
+    }
+
+    /// Returns `true` when `SessionCoherenceGate` is currently unlocked (for wait-path checks).
+    #[must_use]
+    pub fn try_lock_gate_free(&self) -> bool {
+        self.gate.try_lock_is_free()
+    }
+
+    /// Executes a closure with mutable access to [`PageLedger`] under `SessionCoherenceGate`.
+    pub fn with_ledger_mut<R, F>(&self, f: F) -> Result<R, HostMemoryError>
+    where
+        F: FnOnce(&mut PageLedger) -> R,
+    {
+        let mut state = self.lock_gate()?;
+        Ok(f(&mut state.ledger))
+    }
+
+    /// Drains all registered writer queues in deterministic [`WriterId`] order (`Back` consume).
+    pub fn drain_write_log<F>(&self, f: F) -> Result<DrainStats, HostMemoryError>
+    where
+        F: FnMut(WriteLogEntry) -> ControlFlow<()>,
+    {
+        let mut state = self.lock_gate()?;
+        Ok(state.write_log.drain_all_in_order(f))
+    }
+
+    /// Opens an exclusive SPSC [`HostMemoryAccessGuard`] for `writer` (`09563d63`).
+    pub fn open_producer_view(
+        &self,
+        writer: WriterId,
+    ) -> Result<HostMemoryAccessGuard<'_, T, L>, HostMemoryError> {
+        let mut state = self.lock_gate()?;
+        if state.open_producers.contains(&writer) {
+            return Err(HostMemoryError::ProducerAlreadyOpen(writer));
+        }
+        let slot = state.scratch_pool.take_slot(writer)?;
+        let _ = state.open_producers.insert(writer);
+        Ok(HostMemoryAccessGuard {
+            host: self,
+            writer,
+            slot: Some(slot),
+        })
+    }
+
+    /// Atomically stamps `PageLedger::record_mapping_change` and publishes the translator leaf
+    /// (`[B3]`). Strictly non-blocking: never invokes `ProducerLander` or waits on GPU fences.
+    ///
+    /// For `viberden-hos` integration (`[D2]`), pass a `PublishedTranslator(RwLock<PublishedPageTable>)`
+    /// leaf write-lock closure as `publish_translator` while holding `KernelLock`, preserving the
+    /// acyclic order `KernelLock -> SessionCoherenceGate -> translator leaf`.
+    pub fn apply_mapping_change<F>(
+        &self,
+        physical_stamps: &[(GuestPAddr, ByteLen)],
+        new_epoch: MappingEpoch,
+        publish_translator: F,
+    ) -> Result<(), HostMemoryError>
+    where
+        F: FnOnce(&T) -> Result<(), HostMemoryError>,
+    {
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        let mut state = self.lock_gate()?;
+        for &(paddr, len) in physical_stamps {
+            if len.is_zero() {
+                return Err(HostMemoryError::EmptyPhysicalRange);
+            }
+            let _ = self.device_memory.validate_physical_range(paddr, len)?;
+        }
+        for &(paddr, len) in physical_stamps {
+            state.ledger.record_mapping_change(paddr, len, new_epoch)?;
+        }
+        publish_translator(&self.translator)
+    }
+
+    /// Single entry point for `Back` GPU -> host safe readback landing (`cef42c45`, `f9d2d0c9`).
+    pub fn commit_readback_landing(
+        &self,
+        ticket: &ReadbackTicket,
+        completed_fence_seq: GpuFenceSeq,
+        cpu_writes: &[CpuSubrangeWrite],
+        staging: &[u8],
+    ) -> Result<ReadbackLandingResult, HostMemoryError> {
+        if self.admission.state() == AdmissionState::Drained {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        }
+        let mut state = self.lock_gate()?;
+        let frame_id = state.current_frame_id;
+        let dram_len = usize::try_from(self.device_memory.len().get()).unwrap_or(usize::MAX);
+        let result = complete_readback_landing_with(
+            ticket,
+            completed_fence_seq,
+            cpu_writes,
+            &mut state.ledger,
+            frame_id,
+            |plan| {
+                let mut bounds = Vec::with_capacity(plan.copies.len());
+                for &copy in &plan.copies {
+                    let staging_err = || ReadbackError::StagingOutOfBounds {
+                        offset: copy.staging_offset,
+                        len: copy.len,
+                        staging_len: staging.len(),
+                    };
+                    let src_start =
+                        usize::try_from(copy.staging_offset.get()).map_err(|_| staging_err())?;
+                    let byte_len = usize::try_from(copy.len.get()).map_err(|_| staging_err())?;
+                    let src_end = src_start.checked_add(byte_len).ok_or_else(staging_err)?;
+                    if src_end > staging.len() {
+                        return Err(staging_err());
+                    }
+                    self.device_memory
+                        .validate_physical_range(copy.paddr, copy.len)
+                        .map_err(|_| ReadbackError::GuestRamOutOfBounds {
+                            paddr: copy.paddr,
+                            len: copy.len,
+                            guest_ram_len: dram_len,
+                        })?;
+                    bounds.push((copy.paddr, src_start, src_end));
+                }
+                for (paddr, src_start, src_end) in bounds {
+                    if let Some(src) = staging.get(src_start..src_end) {
+                        self.device_memory.write_physical(paddr, src).map_err(|_| {
+                            ReadbackError::GuestRamOutOfBounds {
+                                paddr,
+                                len: ByteLen::new(u64::try_from(src.len()).unwrap_or(u64::MAX)),
+                                guest_ram_len: dram_len,
+                            }
+                        })?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(result)
+    }
+
+    fn lock_gate(&self) -> Result<std::sync::MutexGuard<'_, CoherenceState>, HostMemoryError> {
+        self.gate.lock_state().inspect_err(|_| {
+            self.gate_poison_errors.fetch_add(1, Ordering::Relaxed);
+        })
+    }
+
+    fn consume_retry_budget(&self, retries: &mut u32) -> Result<(), CoherenceFaultKind> {
+        if *retries >= self.max_land_revalidation_retries {
+            self.max_revalidation_retries_exceeded
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(CoherenceFaultKind::ReadbackFailed);
+        }
+        *retries = retries.saturating_add(1);
+        Ok(())
+    }
+}
+
+impl<T, L: ProducerLander> HostMemory<T, L> {
+    fn wait_and_land_outside_gate(
+        &self,
+        req: LandRequest,
+        retries: &mut u32,
+    ) -> Result<(), HostMemoryError> {
+        self.consume_retry_budget(retries)
+            .map_err(HostMemoryError::CoherenceFault)?;
+        self.land_first_retries.fetch_add(1, Ordering::Relaxed);
+        match self
+            .lander
+            .wait_and_land(req)
+            .map_err(HostMemoryError::CoherenceFault)?
+        {
+            LandOutcome::Landed => Ok(()),
+            LandOutcome::SessionClosing => {
+                self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+                Err(HostMemoryError::SessionClosing)
+            }
+        }
+    }
+
+    /// Zero-initializes a 4 KiB-aligned physical range `[paddr, paddr + len)` before virtual
+    /// publication (`[B2]`), strictly callable **outside `KernelLock`**.
+    pub fn kernel_zero_physical_range(
+        &self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        writer: WriterId,
+        kind: KernelZeroKind,
+    ) -> Result<(), HostMemoryError> {
+        if len.is_zero() {
+            return Ok(());
+        }
+        if (paddr.get() & GUEST_PAGE_MASK) != 0 || (len.get() & GUEST_PAGE_MASK) != 0 {
+            return Err(HostMemoryError::MisalignedPhysicalRange { paddr, len });
+        }
+        let _ = self.device_memory.validate_physical_range(paddr, len)?;
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        let (start_page, end_page) = page_span_for_range(paddr, len)
+            .ok_or(HostMemoryError::PhysicalRangeOverflow { paddr, len })?;
+
+        let mut retries: u32 = 0;
+        for _attempt in 0..=self.max_land_revalidation_retries {
+            let mut state = self.lock_gate()?;
+            if let Some(req) = scan_write_producers(&state.ledger, start_page, end_page)? {
+                drop(state);
+                self.wait_and_land_outside_gate(req, &mut retries)?;
+                continue;
+            }
+            if !has_content_epoch_headroom(state.ledger.current_content_epoch(), 1) {
+                return Err(HostMemoryError::CoherenceFault(
+                    CoherenceFaultKind::LedgerError,
+                ));
+            }
+            let queued = state.write_log.queue_len(writer).map_err(|err| match err {
+                WriteLogError::UnknownWriter(w) => HostMemoryError::WriterNotRegistered(w),
+                other => HostMemoryError::WriteLog(other),
+            })?;
+            if state.write_log_capacity_per_writer.saturating_sub(queued) < 1 {
+                state.write_log_full_rejections = state.write_log_full_rejections.saturating_add(1);
+                return Err(HostMemoryError::WriteLogFull { writer });
+            }
+
+            // Phase 2: indivisible commit under SessionCoherenceGate.
+            self.device_memory.zero_physical(paddr, len)?;
+            let frame_id = state.current_frame_id;
+            let outcome = state.ledger.record_guest_ram_write(
+                paddr,
+                len,
+                kind.to_emulator_write_kind(),
+                frame_id,
+            )?;
+            let CpuWriteOutcome::Applied {
+                latest_content_epoch,
+                ..
+            } = outcome
+            else {
+                return Err(HostMemoryError::CoherenceFault(
+                    CoherenceFaultKind::LedgerError,
+                ));
+            };
+            state
+                .write_log
+                .push(writer, paddr, len, latest_content_epoch)?;
+            return Ok(());
+        }
+        self.max_revalidation_retries_exceeded
+            .fetch_add(1, Ordering::Relaxed);
+        Err(HostMemoryError::CoherenceFault(
+            CoherenceFaultKind::ReadbackFailed,
+        ))
+    }
+}
+
+impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
+    fn validate_segments(
+        &self,
+        addr: GuestVAddr,
+        expected_len: ByteLen,
+        segments: &[GuestMappedSegment],
+        require_read: bool,
+        require_write: bool,
+    ) -> Result<(), GuestAccessError> {
+        let mut total = 0_u64;
+        for seg in segments {
+            if seg.len.is_zero() {
+                return Err(fault(addr, expected_len, CoherenceFaultKind::Other));
+            }
+            total = total
+                .checked_add(seg.len.get())
+                .ok_or_else(|| fault(addr, expected_len, CoherenceFaultKind::Other))?;
+            if (require_read && !seg.perms.read) || (require_write && !seg.perms.write) {
+                return Err(GuestAccessError::PermissionDenied {
+                    addr,
+                    len: expected_len,
+                });
+            }
+            if self
+                .device_memory
+                .validate_physical_range(seg.paddr, seg.len)
+                .is_err()
+            {
+                return Err(fault(addr, expected_len, CoherenceFaultKind::Other));
+            }
+        }
+        if total != expected_len.get() {
+            return Err(fault(addr, expected_len, CoherenceFaultKind::Other));
+        }
+        Ok(())
+    }
+
+    fn map_land_err(addr: GuestVAddr, len: ByteLen, err: HostMemoryError) -> GuestAccessError {
+        match err {
+            HostMemoryError::CoherenceFault(kind) => fault(addr, len, kind),
+            _ => fault(addr, len, CoherenceFaultKind::Other),
+        }
+    }
+
+    fn read_bytes_with_scratch(
+        &self,
+        addr: GuestVAddr,
+        dst: &mut [u8],
+        segments: &mut Vec<GuestMappedSegment>,
+    ) -> Result<(), GuestAccessError> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let len = ByteLen::new(u64::try_from(dst.len()).map_err(|_| {
+            GuestAccessError::AddressOverflow {
+                addr,
+                len: ByteLen::new(u64::MAX),
+            }
+        })?);
+        if addr.checked_add(len).is_none() {
+            return Err(GuestAccessError::AddressOverflow { addr, len });
+        }
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(fault(addr, len, CoherenceFaultKind::Other));
+        };
+
+        let mut retries: u32 = 0;
+        let mut needs_shadow_verify = None;
+        for _attempt in 0..=self.max_land_revalidation_retries {
+            let state = self
+                .lock_gate()
+                .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+            let epoch = self.translator.translate_range(addr, len, segments)?;
+            self.validate_segments(addr, len, segments, true, false)?;
+
+            let (land_req, shadow_verify) =
+                scan_read_producers(&state.ledger, state.read_trap_mode, segments)
+                    .map_err(|kind| fault(addr, len, kind))?;
+            if let Some(req) = land_req {
+                drop(state);
+                self.wait_and_land_outside_gate(req, &mut retries)
+                    .map_err(|err| Self::map_land_err(addr, len, err))?;
+                continue;
+            }
+            if self.translator.current_mapping_epoch() != epoch {
+                drop(state);
+                self.consume_retry_budget(&mut retries)
+                    .map_err(|kind| fault(addr, len, kind))?;
+                self.remap_revalidations.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+
+            let mut offset = 0_usize;
+            for &seg in segments.iter() {
+                let range = next_segment_range(&mut offset, seg, addr, len)?;
+                let slice = dst
+                    .get_mut(range)
+                    .ok_or_else(|| fault(addr, len, CoherenceFaultKind::Other))?;
+                self.device_memory
+                    .read_physical(seg.paddr, slice)
+                    .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+            }
+            needs_shadow_verify = Some(shadow_verify);
+            break;
+        }
+        let Some(needs_shadow_verify) = needs_shadow_verify else {
+            self.max_revalidation_retries_exceeded
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(fault(addr, len, CoherenceFaultKind::ReadbackFailed));
+        };
+
+        if needs_shadow_verify {
+            self.verify_shadow_segments(addr, len, segments, dst)?;
+        }
+        Ok(())
+    }
+
+    fn verify_shadow_segments(
+        &self,
+        addr: GuestVAddr,
+        len: ByteLen,
+        segments: &[GuestMappedSegment],
+        dst: &[u8],
+    ) -> Result<(), GuestAccessError> {
+        let mut offset = 0_usize;
+        for &seg in segments {
+            let range = next_segment_range(&mut offset, seg, addr, len)?;
+            let slice = dst
+                .get(range)
+                .ok_or_else(|| fault(addr, len, CoherenceFaultKind::Other))?;
+            self.lander
+                .verify_shadow_read(seg.paddr, slice)
+                .map_err(|kind| fault(addr, len, kind))?;
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Shared internal two-phase write path unifying write_bytes, zero_range, and kernel_zero_range."
+    )]
+    fn write_two_phase(
+        &self,
+        addr: GuestVAddr,
+        len: ByteLen,
+        writer: WriterId,
+        payload: WritePayload<'_>,
+        write_kind: EmulatorWriteKind,
+        require_write_perm: bool,
+        segments: &mut Vec<GuestMappedSegment>,
+    ) -> Result<(), GuestAccessError> {
+        if len.is_zero() {
+            return Ok(());
+        }
+        if addr.checked_add(len).is_none() {
+            return Err(GuestAccessError::AddressOverflow { addr, len });
+        }
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(fault(addr, len, CoherenceFaultKind::Other));
+        };
+
+        let mut retries: u32 = 0;
+        for _attempt in 0..=self.max_land_revalidation_retries {
+            let mut state = self
+                .lock_gate()
+                .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+            let epoch = self.translator.translate_range(addr, len, segments)?;
+            self.validate_segments(addr, len, segments, false, require_write_perm)?;
+
+            let mut land_req = None;
+            for seg in segments.iter() {
+                let Some((start_page, end_page)) = page_span_for_range(seg.paddr, seg.len) else {
+                    return Err(fault(addr, len, CoherenceFaultKind::Other));
+                };
+                if let Some(req) = scan_write_producers(&state.ledger, start_page, end_page)
+                    .map_err(|_| fault(addr, len, CoherenceFaultKind::LedgerError))?
+                {
+                    land_req = Some(req);
+                    break;
+                }
+            }
+            if let Some(req) = land_req {
+                drop(state);
+                self.wait_and_land_outside_gate(req, &mut retries)
+                    .map_err(|err| Self::map_land_err(addr, len, err))?;
+                continue;
+            }
+
+            let seg_count = segments.len();
+            let seg_count_u64 = u64::try_from(seg_count)
+                .map_err(|_| fault(addr, len, CoherenceFaultKind::LedgerError))?;
+            if !has_content_epoch_headroom(state.ledger.current_content_epoch(), seg_count_u64) {
+                return Err(fault(addr, len, CoherenceFaultKind::LedgerError));
+            }
+            let queued = state.write_log.queue_len(writer).map_err(|err| match err {
+                WriteLogError::UnknownWriter(_) => {
+                    fault(addr, len, CoherenceFaultKind::UnknownWriter)
+                }
+                _ => fault(addr, len, CoherenceFaultKind::Other),
+            })?;
+            if state.write_log_capacity_per_writer.saturating_sub(queued) < seg_count {
+                state.write_log_full_rejections = state.write_log_full_rejections.saturating_add(1);
+                return Err(fault(addr, len, CoherenceFaultKind::WriteLogFull));
+            }
+            if self.translator.current_mapping_epoch() != epoch {
+                drop(state);
+                self.consume_retry_budget(&mut retries)
+                    .map_err(|kind| fault(addr, len, kind))?;
+                self.remap_revalidations.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+
+            return self.commit_write_segments(
+                &mut state, addr, len, writer, payload, write_kind, segments,
+            );
+        }
+        self.max_revalidation_retries_exceeded
+            .fetch_add(1, Ordering::Relaxed);
+        Err(fault(addr, len, CoherenceFaultKind::ReadbackFailed))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Phase 2 commit helper receiving pre-validated write context under SessionCoherenceGate."
+    )]
+    fn commit_write_segments(
+        &self,
+        state: &mut CoherenceState,
+        addr: GuestVAddr,
+        len: ByteLen,
+        writer: WriterId,
+        payload: WritePayload<'_>,
+        write_kind: EmulatorWriteKind,
+        segments: &[GuestMappedSegment],
+    ) -> Result<(), GuestAccessError> {
+        let frame_id = state.current_frame_id;
+        let mut offset = 0_usize;
+        for &seg in segments {
+            match payload {
+                WritePayload::Bytes(src) => {
+                    let range = next_segment_range(&mut offset, seg, addr, len)?;
+                    let slice = src
+                        .get(range)
+                        .ok_or_else(|| fault(addr, len, CoherenceFaultKind::Other))?;
+                    self.device_memory
+                        .write_physical(seg.paddr, slice)
+                        .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+                }
+                WritePayload::Zero => {
+                    self.device_memory
+                        .zero_physical(seg.paddr, seg.len)
+                        .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+                }
+            }
+            let outcome = state
+                .ledger
+                .record_guest_ram_write(seg.paddr, seg.len, write_kind, frame_id)
+                .map_err(|_| fault(addr, len, CoherenceFaultKind::LedgerError))?;
+            let CpuWriteOutcome::Applied {
+                latest_content_epoch,
+                ..
+            } = outcome
+            else {
+                return Err(fault(addr, len, CoherenceFaultKind::LedgerError));
+            };
+            state
+                .write_log
+                .push(writer, seg.paddr, seg.len, latest_content_epoch)
+                .map_err(|_| fault(addr, len, CoherenceFaultKind::WriteLogFull))?;
+        }
+        Ok(())
+    }
+}
+
+impl<T: fmt::Debug, L: fmt::Debug> fmt::Debug for HostMemory<T, L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostMemory")
+            .field("device_memory", &self.device_memory)
+            .field("admission", &self.admission)
+            .field("gate", &self.gate)
+            .field("translator", &self.translator)
+            .field("lander", &self.lander)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Exclusive SPSC producer view implementing [`GuestMemoryAccess`] with reusable scratch buffers.
+pub struct HostMemoryAccessGuard<'a, T, L> {
+    host: &'a HostMemory<T, L>,
+    writer: WriterId,
+    slot: Option<ProducerScratchSlot>,
+}
+
+impl<T, L> HostMemoryAccessGuard<'_, T, L> {
+    /// Returns the [`WriterId`] owning this SPSC view.
+    #[must_use]
+    pub const fn writer(&self) -> WriterId {
+        self.writer
+    }
+
+    #[cfg(test)]
+    pub(crate) fn segment_scratch_capacity(&self) -> usize {
+        self.slot
+            .as_ref()
+            .map_or(0, |s| s.segment_scratch.capacity())
+    }
+}
+
+impl<T: GuestAddressTranslator, L: ProducerLander> HostMemoryAccessGuard<'_, T, L> {
+    /// Reads `ptr` reusing this producer's dedicated `pod_scratch` buffer (`T::SIZE > 64`).
+    pub fn read_pod<P: GuestPod>(&mut self, ptr: GuestPtr<P>) -> Result<P, GuestAccessError> {
+        let mut scratch = self
+            .slot
+            .as_mut()
+            .map_or_default(|s| std::mem::take(&mut s.pod_scratch));
+        let res = ptr.read_with_scratch(self, &mut scratch);
+        if let Some(slot) = self.slot.as_mut() {
+            slot.pod_scratch = scratch;
+        }
+        res
+    }
+
+    /// Writes `value` to `ptr` reusing this producer's dedicated `pod_scratch` buffer (`T::SIZE > 64`).
+    pub fn write_pod<P: GuestPod>(
+        &mut self,
+        ptr: GuestPtr<P>,
+        value: P,
+    ) -> Result<(), GuestAccessError> {
+        let mut scratch = self
+            .slot
+            .as_mut()
+            .map_or_default(|s| std::mem::take(&mut s.pod_scratch));
+        let res = ptr.write_with_scratch(self, self.writer, value, &mut scratch);
+        if let Some(slot) = self.slot.as_mut() {
+            slot.pod_scratch = scratch;
+        }
+        res
+    }
+}
+
+impl<T: GuestAddressTranslator, L: ProducerLander> GuestMemoryAccess
+    for HostMemoryAccessGuard<'_, T, L>
+{
+    fn read_bytes(&mut self, addr: GuestVAddr, dst: &mut [u8]) -> Result<(), GuestAccessError> {
+        let mut slot = self.slot.take().unwrap_or_default();
+        let res = self
+            .host
+            .read_bytes_with_scratch(addr, dst, &mut slot.segment_scratch);
+        self.slot = Some(slot);
+        res
+    }
+
+    fn write_bytes(
+        &mut self,
+        addr: GuestVAddr,
+        writer: WriterId,
+        src: &[u8],
+    ) -> Result<(), GuestAccessError> {
+        let len = ByteLen::new(u64::try_from(src.len()).map_err(|_| {
+            GuestAccessError::AddressOverflow {
+                addr,
+                len: ByteLen::new(u64::MAX),
+            }
+        })?);
+        let mut slot = self.slot.take().unwrap_or_default();
+        let res = self.host.write_two_phase(
+            addr,
+            len,
+            writer,
+            WritePayload::Bytes(src),
+            emulator_write_kind_for_writer(writer),
+            true,
+            &mut slot.segment_scratch,
+        );
+        self.slot = Some(slot);
+        res
+    }
+
+    fn zero_range(
+        &mut self,
+        addr: GuestVAddr,
+        len: ByteLen,
+        writer: WriterId,
+    ) -> Result<(), GuestAccessError> {
+        let mut slot = self.slot.take().unwrap_or_default();
+        let res = self.host.write_two_phase(
+            addr,
+            len,
+            writer,
+            WritePayload::Zero,
+            emulator_write_kind_for_writer(writer),
+            true,
+            &mut slot.segment_scratch,
+        );
+        self.slot = Some(slot);
+        res
+    }
+
+    fn kernel_zero_range(
+        &mut self,
+        addr: GuestVAddr,
+        len: ByteLen,
+        writer: WriterId,
+        kind: KernelZeroKind,
+    ) -> Result<(), GuestAccessError> {
+        let mut slot = self.slot.take().unwrap_or_default();
+        let res = self.host.write_two_phase(
+            addr,
+            len,
+            writer,
+            WritePayload::Zero,
+            kind.to_emulator_write_kind(),
+            false,
+            &mut slot.segment_scratch,
+        );
+        self.slot = Some(slot);
+        res
+    }
+
+    fn record_oversized_pod_heap_alloc(&mut self) {
+        self.host
+            .oversized_pod_heap_allocs
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl<T, L> Drop for HostMemoryAccessGuard<'_, T, L> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.host.gate.lock_state() {
+            let _ = state.open_producers.remove(&self.writer);
+            if let Some(slot) = self.slot.take() {
+                state.scratch_pool.return_slot(self.writer, slot);
+            }
+        }
+    }
+}
+
+impl<T: fmt::Debug, L: fmt::Debug> fmt::Debug for HostMemoryAccessGuard<'_, T, L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostMemoryAccessGuard")
+            .field("writer", &self.writer)
+            .finish_non_exhaustive()
+    }
+}

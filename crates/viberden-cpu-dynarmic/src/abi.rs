@@ -215,15 +215,19 @@ impl fmt::Display for DynarmicBackendArch {
     }
 }
 
-/// Execution mode policy used to enforce mandatory safety flags at core creation (`R5`).
+/// Execution mode policy used to enforce mandatory safety flags at core creation (`R5`, `[D8]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CoreExecutionMode {
-    /// Deterministic exact execution mode.
+    /// Deterministic exact execution mode: requires `check_halt_on_memory_access == 1` for
+    /// precise `fault_pc` reporting and `enable_cycle_counting == 1`.
     Exact,
     /// Differential verification mode (`verify-base` / `verify-fast`): requires
-    /// `CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD` even in release builds.
+    /// `CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD` even in release builds, plus
+    /// `check_halt_on_memory_access == 1` (precise `fault_pc`) and `enable_cycle_counting == 1`.
     Verify,
-    /// Performance-oriented fast execution mode.
+    /// Performance-oriented fast execution mode: permits `check_halt_on_memory_access == 0`
+    /// (when `CONFIG_FLAG_HOOK_DATA_CACHE_OPS` is unset) only under a relaxed policy where
+    /// `fault_pc` points to the end of the JIT block instead of the faulting instruction (`[D8]`).
     Fast,
 }
 
@@ -425,7 +429,12 @@ pub struct ViberdenCpuConfig {
     pub host_feature_mask: u64,
     /// `0` or `1`.
     pub enable_cycle_counting: u8,
-    /// `0` or `1` (required `1` when `CONFIG_FLAG_HOOK_DATA_CACHE_OPS` is set).
+    /// `0` or `1` (`[D8]` policy contract):
+    /// - `Exact` and `Verify` modes require `1` so `EmitCheckMemoryAbort` rewinds `PC` to the
+    ///   exact faulting instruction (`fault_pc` precise) and blocks subsequent stores in the block.
+    /// - `Fast` mode permits `0` (when `CONFIG_FLAG_HOOK_DATA_CACHE_OPS` is not set) only under a
+    ///   relaxed policy where `fault_pc` points to the end of the JIT block.
+    /// - Required `1` in all modes when `CONFIG_FLAG_HOOK_DATA_CACHE_OPS` is set (`[B8]`).
     pub check_halt_on_memory_access: u8,
     /// `0` or `1`.
     pub detect_misaligned_vaddr: u8,
@@ -1897,6 +1906,51 @@ mod tests {
             Err(AbiValidationError::InvalidConfig {
                 reason: "config_flags requests an unsupported mandatory flag",
             })
+        );
+    }
+
+    #[test]
+    fn d8_check_halt_on_memory_access_policy_contract() {
+        let abi = valid_abi_info(DynarmicImageKind::Base);
+        let mut monitor_dummy = 0_u64;
+        let monitor_ptr = (&raw mut monitor_dummy).cast::<ViberdenExclusiveMonitorHandle>();
+
+        let mut cfg = valid_config(monitor_ptr);
+        cfg.check_halt_on_memory_access = 0;
+
+        // With HOOK_DATA_CACHE_OPS enabled, check_halt_on_memory_access == 0 is rejected in every
+        // mode (including Fast) because DC ZVA requires precise abort checks.
+        for exec_mode in [
+            CoreExecutionMode::Exact,
+            CoreExecutionMode::Verify,
+            CoreExecutionMode::Fast,
+        ] {
+            assert_eq!(
+                validate_cpu_config(&cfg, &abi, 4, exec_mode),
+                Err(AbiValidationError::InvalidConfig {
+                    reason: "HOOK_DATA_CACHE_OPS requires check_halt_on_memory_access == 1",
+                })
+            );
+        }
+
+        // Without HOOK_DATA_CACHE_OPS, Exact and Verify still require precise fault_pc (`== 1`);
+        // only Fast permits the relaxed block-end fault_pc policy (`== 0`).
+        cfg.config_flags &= !CONFIG_FLAG_HOOK_DATA_CACHE_OPS;
+        assert_eq!(
+            validate_cpu_config(&cfg, &abi, 4, CoreExecutionMode::Exact),
+            Err(AbiValidationError::InvalidConfig {
+                reason: "Exact and Verify modes require check_halt_on_memory_access == 1",
+            })
+        );
+        assert_eq!(
+            validate_cpu_config(&cfg, &abi, 4, CoreExecutionMode::Verify),
+            Err(AbiValidationError::InvalidConfig {
+                reason: "Exact and Verify modes require check_halt_on_memory_access == 1",
+            })
+        );
+        assert_eq!(
+            validate_cpu_config(&cfg, &abi, 4, CoreExecutionMode::Fast),
+            Ok(())
         );
     }
 

@@ -104,6 +104,7 @@ struct TestJitEnv {
     write_exclusive_attempts: u32,
     interrupt_after_write_exclusive_attempts: Option<(u32, CpuInterruptHandle, InterruptMask)>,
     clear_exclusive_calls: u32,
+    ic_ops: Vec<(InstructionCacheOp, GuestVAddr)>,
 }
 
 impl TestJitEnv {
@@ -119,6 +120,7 @@ impl TestJitEnv {
             write_exclusive_attempts: 0,
             interrupt_after_write_exclusive_attempts: None,
             clear_exclusive_calls: 0,
+            ic_ops: Vec::new(),
         }
     }
 
@@ -446,7 +448,9 @@ impl CpuEnv for TestJitEnv {
         Ok(())
     }
 
-    fn instruction_cache_op(&mut self, _op: InstructionCacheOp, _addr: GuestVAddr) {}
+    fn instruction_cache_op(&mut self, op: InstructionCacheOp, addr: GuestVAddr) {
+        self.ic_ops.push((op, addr));
+    }
 
     fn add_ticks(&mut self, ticks: u64) {
         self.ticks_added = self.ticks_added.saturating_add(ticks);
@@ -1384,4 +1388,92 @@ fn real_jit_b6_high_byte_pc_hot_run_and_step() {
     core.set_context(&ctx).unwrap();
     assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 0x11 });
     assert_eq!(core.context().unwrap().x[1], 201);
+}
+
+#[test]
+fn real_jit_d3_self_modifying_code_ic_ivau_recompiles_in_run_and_step() {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, CONFIG_FLAG_HOOK_DATA_CACHE_OPS);
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+    let mut env = TestJitEnv::new(200);
+    env.map_page(0x1000, PagePerms::RWX);
+
+    // Hot target at 0x1100:
+    //   0x1100: ADD X0, X0, #1
+    //   0x1104: SVC #0x33
+    env.write_insns(0x1100, &[0x9100_0400, 0xD400_0661]);
+
+    // Self-modifying sequence at 0x1000:
+    //   0x1000: STR W2, [X1]
+    //   0x1004: DC CVAU, X1
+    //   0x1008: IC IVAU, X1
+    //   0x100C: ISB
+    //   0x1010: BR X1
+    env.write_insns(
+        0x1000,
+        &[
+            0xB900_0022,
+            0xD50B_7B21,
+            0xD50B_7521,
+            0xD503_3FDF,
+            0xD61F_0020,
+        ],
+    );
+
+    // 1. Warm 0x1100 in the JIT cache first.
+    let mut ctx = CpuContext {
+        pc: GuestVAddr::new(0x1100),
+        ..CpuContext::default()
+    };
+    ctx.x[0] = 10;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(core.run(&mut env), HaltReason::Svc { imm: 0x33 });
+    assert_eq!(core.context().unwrap().x[0], 11);
+
+    // 2. Patch 0x1100 -> `ADD X0, X0, #9` (0x9100_2400) and branch to it inside a SINGLE run().
+    ctx.pc = GuestVAddr::new(0x1000);
+    ctx.x[0] = 100;
+    ctx.x[1] = 0x1100;
+    ctx.x[2] = 0x9100_2400;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(
+        core.run(&mut env),
+        HaltReason::Svc { imm: 0x33 },
+        "IC IVAU inside run() must recompile and continue without spurious TicksExhausted"
+    );
+    assert_eq!(core.context().unwrap().x[0], 109);
+    assert_eq!(
+        env.ic_ops,
+        vec![(
+            InstructionCacheOp::InvalidateByVaToPoU,
+            GuestVAddr::new(0x1100)
+        )]
+    );
+
+    // 3. Patch 0x1100 -> `ADD X0, X0, #17` (0x9100_4400) via step() and verify new instruction runs.
+    env.ic_ops.clear();
+    ctx.pc = GuestVAddr::new(0x1000);
+    ctx.x[0] = 200;
+    ctx.x[1] = 0x1100;
+    ctx.x[2] = 0x9100_4400;
+    core.set_context(&ctx).unwrap();
+    // 5 steps: STR, DC CVAU, IC IVAU, ISB, BR X1 -> lands at 0x1100.
+    for _ in 0..5 {
+        assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+    }
+    assert_eq!(core.context().unwrap().pc, GuestVAddr::new(0x1100));
+    // 6th step executes patched `ADD X0, X0, #17`.
+    assert_eq!(core.step(&mut env), HaltReason::StepComplete);
+    assert_eq!(core.context().unwrap().x[0], 217);
+    // 7th step executes `SVC #0x33`.
+    assert_eq!(core.step(&mut env), HaltReason::Svc { imm: 0x33 });
+    assert_eq!(
+        env.ic_ops,
+        vec![(
+            InstructionCacheOp::InvalidateByVaToPoU,
+            GuestVAddr::new(0x1100)
+        )]
+    );
 }

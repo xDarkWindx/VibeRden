@@ -656,6 +656,20 @@ struct ViberdenDynarmicHandle final : Dynarmic::A64::UserCallbacks {
         const uint32_t st = cb.instruction_cache_op(active_user_data, raw_op, value);
         if (st != VIBERDEN_CB_OK) {
             SignalCallbackPanic(false);
+            return;
+        }
+        if (!jit) {
+            return;
+        }
+        using Op = Dynarmic::A64::InstructionCacheOperation;
+        switch (op) {
+        case Op::InvalidateByVAToPoU:
+            jit->InvalidateCacheRange(value & ~63ULL, 64);
+            break;
+        case Op::InvalidateAllToPoU:
+        case Op::InvalidateAllToPoUInnerSharable:
+            jit->ClearCache();
+            break;
         }
     }
 
@@ -719,7 +733,22 @@ uint32_t RunOrStep(ViberdenDynarmicHandle* handle,
 
     Dynarmic::HaltReason hr{};
     try {
-        hr = is_step ? handle->jit->Step() : handle->jit->Run();
+        while (true) {
+            hr = is_step ? handle->jit->Step() : handle->jit->Run();
+            if (!is_step && !handle->pending_halt.active &&
+                hr == Dynarmic::HaltReason::CacheInvalidation) {
+                uint64_t ticks = 0;
+                const uint32_t st = handle->cb.get_ticks_remaining(call_user_data, &ticks);
+                if (st != VIBERDEN_CB_OK) {
+                    handle->SignalCallbackPanic(false);
+                    break;
+                }
+                if (ticks > 0) {
+                    continue;
+                }
+            }
+            break;
+        }
     } catch (const Dynarmic::RegAllocBranchGuardError&) {
         handle->pending_halt.Record(
             kPriorityBackendError,

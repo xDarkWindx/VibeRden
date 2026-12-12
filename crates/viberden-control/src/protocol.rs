@@ -190,13 +190,9 @@ impl std::error::Error for ControlError {
     }
 }
 
-const fn active_command_action(request: &ControlRequest) -> Option<&'static str> {
+const fn running_only_command_action(request: &ControlRequest) -> Option<&'static str> {
     match request {
-        ControlRequest::Pause => Some("pause"),
-        ControlRequest::Resume => Some("resume"),
         ControlRequest::SendInput(_) => Some("send_input"),
-        ControlRequest::AttachSurface(_) => Some("attach_surface"),
-        ControlRequest::ResizeSurface(_) => Some("resize_surface"),
         ControlRequest::Screenshot => Some("screenshot"),
         ControlRequest::DumpShader(_) => Some("dump_shader"),
         ControlRequest::CaptureRdc => Some("capture_rdc"),
@@ -206,8 +202,12 @@ const fn active_command_action(request: &ControlRequest) -> Option<&'static str>
         ControlRequest::FrameDump { .. } => Some("frame_dump"),
         ControlRequest::LoadTitle(_)
         | ControlRequest::Start
+        | ControlRequest::Pause
+        | ControlRequest::Resume
         | ControlRequest::Stop { .. }
         | ControlRequest::Reset
+        | ControlRequest::AttachSurface(_)
+        | ControlRequest::ResizeSurface(_)
         | ControlRequest::DetachSurface
         | ControlRequest::SetQuiescentPolicy { .. }
         | ControlRequest::Status
@@ -216,6 +216,35 @@ const fn active_command_action(request: &ControlRequest) -> Option<&'static str>
         | ControlRequest::Gaps
         | ControlRequest::LogTail { .. }
         | ControlRequest::ReadMem { .. } => None,
+    }
+}
+
+const fn non_stopping_command_action(request: &ControlRequest) -> Option<&'static str> {
+    match request {
+        ControlRequest::Pause => Some("pause"),
+        ControlRequest::Resume => Some("resume"),
+        ControlRequest::AttachSurface(_) => Some("attach_surface"),
+        ControlRequest::ResizeSurface(_) => Some("resize_surface"),
+        ControlRequest::LoadTitle(_)
+        | ControlRequest::Start
+        | ControlRequest::Stop { .. }
+        | ControlRequest::Reset
+        | ControlRequest::DetachSurface
+        | ControlRequest::SendInput(_)
+        | ControlRequest::SetQuiescentPolicy { .. }
+        | ControlRequest::Status
+        | ControlRequest::TelemetrySnapshot
+        | ControlRequest::EffectivePolicies
+        | ControlRequest::Gaps
+        | ControlRequest::LogTail { .. }
+        | ControlRequest::Screenshot
+        | ControlRequest::ReadMem { .. }
+        | ControlRequest::DumpShader(_)
+        | ControlRequest::CaptureRdc
+        | ControlRequest::RejectShaders { .. }
+        | ControlRequest::TraceStart { .. }
+        | ControlRequest::TraceStop
+        | ControlRequest::FrameDump { .. } => None,
     }
 }
 
@@ -776,7 +805,16 @@ impl ControlQueue {
                 })
             }
             other => {
-                if let Some(action) = active_command_action(other)
+                if let Some(action) = running_only_command_action(other)
+                    && state != SessionState::Running
+                {
+                    self.rejected_count = self.rejected_count.saturating_add(1);
+                    return Err(ControlError::InvalidSessionState {
+                        current: state,
+                        action,
+                    });
+                }
+                if let Some(action) = non_stopping_command_action(other)
                     && state.is_stopping_or_stopped()
                 {
                     self.rejected_count = self.rejected_count.saturating_add(1);
@@ -1405,6 +1443,8 @@ mod tests {
             })
             .unwrap();
         assert!(session.lifecycle().begin());
+        assert!(session.is_detached_paused() && !session.is_paused());
+        assert!(session.confirm_pause_observed());
         assert!(session.is_paused());
         session
             .attach_surface(PresentTargetSpec::HeadlessTarget {
@@ -2419,5 +2459,193 @@ mod tests {
                 PhaseReport::default,
             );
         }
+    }
+
+    #[test]
+    fn control_queue_separates_idle_permitted_from_running_only_commands() {
+        use viberden_session::PhaseReport;
+
+        let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let sess = open_test_session(&mut rt, 1, "IdleGate");
+        let mut queue = ControlQueue::default();
+        let target = PresentTargetSpec::HeadlessTarget {
+            extent: Extent2D::new(640, 480),
+        };
+        let send_cmd = InputCommand {
+            player: 0,
+            buttons: ButtonMask::A,
+            left_stick: None,
+            right_stick: None,
+            hold: InputDuration::Frames(1),
+        };
+
+        // Lifecycle, surface, and diagnostic commands are accepted in Idle (§11.1).
+        for idle_ok in [
+            ControlRequest::Start,
+            ControlRequest::Pause,
+            ControlRequest::Resume,
+            ControlRequest::AttachSurface(target),
+            ControlRequest::ResizeSurface(target.extent()),
+            ControlRequest::DetachSurface,
+            ControlRequest::Stop {
+                quit_requested: false,
+            },
+            ControlRequest::Reset,
+            ControlRequest::Status,
+        ] {
+            let queued = QueuedControlRequest {
+                target_session: Some(sess.id()),
+                request: idle_ok,
+            };
+            assert_eq!(queue.authorize_for_session(&queued, &sess), Ok(()));
+        }
+
+        // Execution-coupled commands require Running and fail closed in Idle (§11.1).
+        let running_only = [
+            (ControlRequest::SendInput(send_cmd), "send_input"),
+            (ControlRequest::Screenshot, "screenshot"),
+            (
+                ControlRequest::DumpShader(ShaderDumpTarget::Hash(7)),
+                "dump_shader",
+            ),
+            (ControlRequest::CaptureRdc, "capture_rdc"),
+            (
+                ControlRequest::RejectShaders {
+                    hashes: vec![7],
+                    reject: true,
+                },
+                "reject_shaders",
+            ),
+            (
+                ControlRequest::TraceStart {
+                    output_label: String::from("cap.vrtrace"),
+                },
+                "trace_start",
+            ),
+            (ControlRequest::TraceStop, "trace_stop"),
+            (
+                ControlRequest::FrameDump {
+                    include_sampled: false,
+                },
+                "frame_dump",
+            ),
+        ];
+        for (req, action) in &running_only {
+            let queued = QueuedControlRequest {
+                target_session: Some(sess.id()),
+                request: req.clone(),
+            };
+            assert_eq!(
+                queue.authorize_for_session(&queued, &sess),
+                Err(ControlError::InvalidSessionState {
+                    current: SessionState::Idle,
+                    action,
+                })
+            );
+        }
+
+        // Once Running, all execution-coupled commands are authorized.
+        assert!(sess.lifecycle().begin());
+        for (req, _) in &running_only {
+            let queued = QueuedControlRequest {
+                target_session: Some(sess.id()),
+                request: req.clone(),
+            };
+            assert_eq!(queue.authorize_for_session(&queued, &sess), Ok(()));
+        }
+
+        let _ = sess.lifecycle().shutdown_with_clock(
+            false,
+            || 0,
+            PhaseReport::default,
+            PhaseReport::default,
+            PhaseReport::default,
+        );
+    }
+
+    #[test]
+    fn control_queue_drain_rejects_repromotion_mid_batch_quiescence_loss_and_stopped_session() {
+        use viberden_policy::PolicyId;
+        use viberden_session::PhaseReport;
+
+        // 1. Mid-batch quiescence loss: cmd1 switches detached_surface=discard on an observed
+        // detached-paused Running session, so cmd2 fails live revalidation inside the same batch.
+        let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let mut sess = open_test_session(&mut rt, 1, "MidBatch");
+        let mut queue = ControlQueue::default();
+        let sid = Some(sess.id());
+        assert!(sess.lifecycle().begin());
+        sess.attach_surface(PresentTargetSpec::HeadlessTarget {
+            extent: Extent2D::new(1280, 720),
+        })
+        .unwrap();
+        let _ = sess.detach_surface();
+        // Unobserved detached pause must reject drain before confirm_pause_observed.
+        queue
+            .enqueue(sid, set_policy_req("detached_surface", "discard"), false)
+            .unwrap();
+        queue
+            .enqueue(sid, set_policy_req("present_filter", "nearest"), false)
+            .unwrap();
+        assert_eq!(
+            queue.drain_quiescent_policies(&mut sess),
+            Err(ControlError::InvalidSessionState {
+                current: SessionState::Running,
+                action: "set_quiescent_policy",
+            })
+        );
+        assert_eq!(queue.pending_len(), 2);
+
+        assert!(sess.confirm_pause_observed());
+        let results = queue.drain_quiescent_policies(&mut sess).unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0], Ok(Vec::new()));
+        assert!(matches!(results[1], Err(ControlError::PolicyRejected(_))));
+        assert_eq!(
+            sess.policies().mode_name(PolicyId::DetachedSurface),
+            "discard"
+        );
+        assert_eq!(
+            sess.policies().mode_name(PolicyId::PresentFilter),
+            "bilinear"
+        );
+
+        // 2. End-to-end safe-downgrade refusal via drain_quiescent_policies.
+        assert_eq!(
+            sess.downgrade_policy_to_exact(PolicyId::DetachedSurface, "driver fallback")
+                .len(),
+            1
+        );
+        assert!(sess.confirm_pause_observed());
+        queue
+            .enqueue(sid, set_policy_req("detached_surface", "discard"), false)
+            .unwrap();
+        let repromote = queue.drain_quiescent_policies(&mut sess).unwrap();
+        assert_eq!(repromote.len(), 1);
+        assert!(matches!(repromote[0], Err(ControlError::PolicyRejected(_))));
+        assert_eq!(
+            sess.policies().mode_name(PolicyId::DetachedSurface),
+            "pause"
+        );
+
+        // 3. Stopped session rejects drain and preserves queued commands untouched.
+        let _ = sess.lifecycle().shutdown_with_clock(
+            false,
+            || 0,
+            PhaseReport::default,
+            PhaseReport::default,
+            PhaseReport::default,
+        );
+        queue
+            .enqueue(sid, set_policy_req("present_filter", "nearest"), false)
+            .unwrap();
+        assert_eq!(
+            queue.drain_quiescent_policies(&mut sess),
+            Err(ControlError::InvalidSessionState {
+                current: SessionState::Stopped,
+                action: "set_quiescent_policy",
+            })
+        );
+        assert_eq!(queue.pending_len(), 1);
     }
 }

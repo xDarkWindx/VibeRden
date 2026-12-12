@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 
 use viberden_build_info::BuildIdentity;
 use viberden_policy::{
-    DetachedSurfaceMode, LogBudget, MemoryLayoutMode, PolicyId, PolicyOrigin, PolicyProblem,
-    PolicySet, ProblemSeverity, VerifySkipReason, VerifyStats,
+    DetachedSurfaceMode, LogBudget, MemoryLayoutMode, PolicyBoundary, PolicyId, PolicyOrigin,
+    PolicyProblem, PolicySet, ProblemSeverity, VerifySkipReason, VerifyStats,
 };
 use viberden_types::{FrameId, Platform, PublishSeq, TitleId};
 
@@ -239,7 +239,9 @@ impl QuiescentScope<'_> {
                 ),
             });
         }
-        self.session.policies.set_quiescent(id, mode_name, origin)
+        let warnings = self.session.policies.set_quiescent(id, mode_name, origin)?;
+        self.session.sync_detached_pause_state(0);
+        Ok(warnings)
     }
 }
 
@@ -339,13 +341,27 @@ impl Runtime {
         &self.process_policies
     }
 
-    /// Safely downgrades a boot-time process policy to its `Exact` mode (e.g. missing `dynarmic` DLL)
-    /// without exposing unrestricted `&mut PolicySet` access (`docs/architecture.md` §3, §10.1).
+    /// Safely downgrades a boot-time `Process`-boundary policy to its `Exact` mode (e.g. missing
+    /// `dynarmic` DLL) without exposing unrestricted `&mut PolicySet` access (`docs/architecture.md` §3, §10.1).
+    ///
+    /// Rejects `Session` and `Quiescent` policies with an explicit [`ProblemSeverity::Error`]
+    /// problem without mutating `process_policies`.
     pub fn downgrade_process_policy_to_exact(
         &mut self,
         id: PolicyId,
         reason: &str,
     ) -> Vec<PolicyProblem> {
+        let spec = id.spec();
+        if spec.boundary != PolicyBoundary::Process {
+            return vec![PolicyProblem {
+                severity: ProblemSeverity::Error,
+                policy: String::from(spec.name),
+                message: format!(
+                    "cannot downgrade non-Process policy `{}` on Runtime (boundary={:?})",
+                    spec.name, spec.boundary
+                ),
+            }];
+        }
         self.process_policies.downgrade_to_exact(id, reason)
     }
 
@@ -414,6 +430,7 @@ impl Runtime {
             storage_roots: config.storage_roots,
             host_fs: config.host_fs,
             user_pause: PauseState::Running,
+            detached_pause: PauseState::Running,
             active_sync_ops: 0,
         })
     }
@@ -446,6 +463,7 @@ pub struct Session {
     storage_roots: SessionStorageRoots,
     host_fs: Arc<dyn HostFs>,
     user_pause: PauseState,
+    detached_pause: PauseState,
     active_sync_ops: u32,
 }
 
@@ -496,7 +514,52 @@ impl Session {
     /// without exposing unrestricted `&mut PolicySet` access that could bypass [`QuiescentScope`]
     /// or `Process`/`Session` boundaries.
     pub fn downgrade_policy_to_exact(&mut self, id: PolicyId, reason: &str) -> Vec<PolicyProblem> {
-        self.policies.downgrade_to_exact(id, reason)
+        let problems = self.policies.downgrade_to_exact(id, reason);
+        self.sync_detached_pause_state(0);
+        problems
+    }
+
+    fn sync_detached_pause_state(&mut self, active_producers: u32) {
+        if !self.is_detached_paused() {
+            self.detached_pause = PauseState::Running;
+        } else if self.lifecycle.state() == SessionState::Running
+            && matches!(self.detached_pause, PauseState::Running)
+        {
+            self.active_frame_boundary = None;
+            self.detached_pause = PauseState::PauseRequested {
+                pending_producers: active_producers,
+            };
+        }
+    }
+
+    const fn advance_pause_ack(state: &mut PauseState, active_sync_ops: u32) -> bool {
+        if let PauseState::PauseRequested { pending_producers } = *state
+            && pending_producers > 0
+        {
+            let remaining = pending_producers.saturating_sub(1);
+            if remaining == 0 && active_sync_ops == 0 {
+                *state = PauseState::PausedObserved;
+                return true;
+            }
+            *state = PauseState::PauseRequested {
+                pending_producers: remaining,
+            };
+        }
+        false
+    }
+
+    const fn advance_pause_confirm(state: &mut PauseState, active_sync_ops: u32) -> bool {
+        if matches!(
+            *state,
+            PauseState::PauseRequested {
+                pending_producers: 0
+            }
+        ) && active_sync_ops == 0
+        {
+            *state = PauseState::PausedObserved;
+            return true;
+        }
+        false
     }
 
     /// Non-silent policy resolution warnings/errors produced when opening this session.
@@ -677,6 +740,7 @@ impl Session {
         }
         self.surface.commit_plan(plan)?;
         self.active_frame_boundary = None;
+        self.sync_detached_pause_state(0);
         Ok(())
     }
 
@@ -696,6 +760,7 @@ impl Session {
         self.surface
             .abort_after_failure(plan, detached_old_surface)?;
         self.active_frame_boundary = None;
+        self.sync_detached_pause_state(0);
         Ok(())
     }
 
@@ -709,6 +774,7 @@ impl Session {
         }
         let actions = self.surface.attach(target)?;
         self.active_frame_boundary = None;
+        self.sync_detached_pause_state(0);
         Ok(actions)
     }
 
@@ -726,9 +792,23 @@ impl Session {
     }
 
     /// Detaches the active presentation surface, enabling `detached_surface` policy handling.
+    ///
+    /// On a `Running` session under `detached_surface=pause`, this blocks new work admissions
+    /// immediately and enters `PauseRequested { pending_producers: 0 }` until owner observation is
+    /// confirmed via [`Self::confirm_pause_observed`]. When active producers must acknowledge the
+    /// pause barrier first, call [`Self::detach_surface_with_producers`].
     pub fn detach_surface(&mut self) -> Vec<SurfaceAction> {
+        self.detach_surface_with_producers(0)
+    }
+
+    /// Detaches the active presentation surface and records `active_producers` that must
+    /// acknowledge the detached-surface pause barrier before [`QuiescentBoundaryKind::ObservedPause`]
+    /// becomes active on a `Running` session (`docs/architecture.md` §3, §15).
+    pub fn detach_surface_with_producers(&mut self, active_producers: u32) -> Vec<SurfaceAction> {
         self.active_frame_boundary = None;
-        self.surface.detach()
+        let actions = self.surface.detach();
+        self.sync_detached_pause_state(active_producers);
+        actions
     }
 
     /// Validated host storage directories delivered when opening this session (§15).
@@ -776,37 +856,28 @@ impl Session {
     }
 
     /// Records one active producer reaching the pause barrier; returns `true` iff this transitions
-    /// the session into [`PauseState::PausedObserved`].
+    /// user or detached-surface pause into [`PauseState::PausedObserved`].
     pub const fn acknowledge_producer_pause(&mut self) -> bool {
-        if let PauseState::PauseRequested { pending_producers } = self.user_pause
-            && pending_producers > 0
-        {
-            let remaining = pending_producers.saturating_sub(1);
-            if remaining == 0 && self.active_sync_ops == 0 {
-                self.user_pause = PauseState::PausedObserved;
-                return true;
-            }
-            self.user_pause = PauseState::PauseRequested {
-                pending_producers: remaining,
-            };
-        }
-        false
+        let user = Self::advance_pause_ack(&mut self.user_pause, self.active_sync_ops);
+        let detached = Self::advance_pause_ack(&mut self.detached_pause, self.active_sync_ops);
+        user || detached
     }
 
     /// Confirms observed pause on synchronous owner return once `pending_producers == 0` and
-    /// `active_sync_ops == 0`; returns `true` iff the session transitioned to [`PauseState::PausedObserved`].
-    pub const fn confirm_pause_observed(&mut self) -> bool {
-        if matches!(
-            self.user_pause,
-            PauseState::PauseRequested {
-                pending_producers: 0
-            }
-        ) && self.active_sync_ops == 0
+    /// `active_sync_ops == 0`; returns `true` iff user or detached-surface pause transitioned to
+    /// [`PauseState::PausedObserved`].
+    pub fn confirm_pause_observed(&mut self) -> bool {
+        if self.lifecycle.state() == SessionState::Running
+            && self.is_detached_paused()
+            && matches!(self.detached_pause, PauseState::Running)
         {
-            self.user_pause = PauseState::PausedObserved;
-            return true;
+            self.detached_pause = PauseState::PauseRequested {
+                pending_producers: 0,
+            };
         }
-        false
+        let user = Self::advance_pause_confirm(&mut self.user_pause, self.active_sync_ops);
+        let detached = Self::advance_pause_confirm(&mut self.detached_pause, self.active_sync_ops);
+        user || detached
     }
 
     /// Clears user-requested/observed pause and invalidates any stale frame boundary (`docs/architecture.md` §3).
@@ -841,6 +912,12 @@ impl Session {
         self.user_pause
     }
 
+    /// Current detached-surface pause state (`Running`, `PauseRequested`, or `PausedObserved`).
+    #[must_use]
+    pub const fn detached_pause_state(&self) -> PauseState {
+        self.detached_pause
+    }
+
     /// Returns `true` iff a user pause has been requested or observed.
     #[must_use]
     pub const fn is_user_pause_requested(&self) -> bool {
@@ -851,6 +928,15 @@ impl Session {
     #[must_use]
     pub const fn is_user_pause_observed(&self) -> bool {
         matches!(self.user_pause, PauseState::PausedObserved)
+    }
+
+    /// Returns `true` iff detached-surface pause is active and has been observed (always true in
+    /// `Idle` where no producers have started; requires observation handshake in `Running`).
+    #[must_use]
+    pub fn is_detached_pause_observed(&self) -> bool {
+        self.is_detached_paused()
+            && (self.lifecycle.state() == SessionState::Idle
+                || matches!(self.detached_pause, PauseState::PausedObserved))
     }
 
     /// Returns `true` iff the session is currently admitting new guest frames/work.
@@ -875,7 +961,7 @@ impl Session {
     #[must_use]
     pub fn is_paused(&self) -> bool {
         self.is_user_pause_observed()
-            || (self.is_detached_paused()
+            || (self.is_detached_pause_observed()
                 && matches!(self.user_pause, PauseState::Running)
                 && self.active_sync_ops == 0)
     }
@@ -905,14 +991,18 @@ impl Session {
         if self.active_sync_ops > 0 {
             return None;
         }
-        if matches!(self.user_pause, PauseState::PauseRequested { .. }) {
+        if matches!(self.user_pause, PauseState::PauseRequested { .. })
+            || matches!(self.detached_pause, PauseState::PauseRequested { .. })
+        {
             return None;
         }
         match self.lifecycle.state() {
             SessionState::Idle => Some(QuiescentBoundaryKind::Idle),
             SessionState::Running => {
-                if self.is_user_pause_observed() || self.is_detached_paused() {
+                if self.is_user_pause_observed() || self.is_detached_pause_observed() {
                     Some(QuiescentBoundaryKind::ObservedPause)
+                } else if self.is_detached_paused() {
+                    None
                 } else {
                     self.active_frame_boundary
                         .map(QuiescentBoundaryKind::FrameBoundary)
@@ -1406,27 +1496,22 @@ mod tests {
             PresentDisposition::Presented(FrameId::new(2))
         );
 
-        // Detach again via SurfaceController, then switch non-downgraded quiescent policy to `discard`.
-        assert_eq!(
-            session.detach_surface(),
-            vec![SurfaceAction::SuspendFrameGen, SurfaceAction::DetachSurface]
+        assert!(session.detach_surface().len() == 2 && session.surface().detach_count() == 1);
+        assert!(session.is_detached_paused() && !session.is_detached_pause_observed());
+        assert!(
+            session.with_quiescent_boundary(|_| ()).is_err() && session.confirm_pause_observed()
         );
-        assert_eq!(session.surface().detach_count(), 1);
-        assert!(session.is_detached_paused());
-        assert_eq!(
-            session
-                .with_quiescent_boundary(|scope| {
-                    assert_eq!(scope.kind(), QuiescentBoundaryKind::ObservedPause);
-                    scope.set_quiescent_policy(
-                        PolicyId::DetachedSurface,
-                        "discard",
-                        PolicyOrigin::EnvOrCli,
-                    )
-                })
-                .unwrap()
-                .unwrap(),
-            Vec::new()
-        );
+        let set_discard = session
+            .with_quiescent_boundary(|scope| {
+                assert_eq!(scope.kind(), QuiescentBoundaryKind::ObservedPause);
+                scope.set_quiescent_policy(
+                    PolicyId::DetachedSurface,
+                    "discard",
+                    PolicyOrigin::EnvOrCli,
+                )
+            })
+            .unwrap();
+        assert_eq!(set_discard, Ok(Vec::new()));
         assert!(!session.is_detached_paused() && !session.is_paused());
 
         for i in 1..=9_u64 {
@@ -2147,8 +2232,10 @@ mod tests {
             Vec::new()
         );
 
-        // Running unpaused rejects quiescent boundary until a frame presents.
+        // Running detached rejects quiescent boundary until observed pause is confirmed.
         assert!(session.lifecycle().begin());
+        assert_eq!(session.current_quiescent_kind(), None);
+        assert!(session.confirm_pause_observed());
         assert_eq!(
             session.current_quiescent_kind(),
             Some(QuiescentBoundaryKind::ObservedPause)
@@ -2638,5 +2725,198 @@ mod tests {
             PhaseReport::default,
             PhaseReport::default,
         );
+    }
+
+    #[test]
+    fn c5_runtime_downgrade_rejects_non_process_policies_without_mutation() {
+        use viberden_policy::ProblemSeverity;
+
+        let mut rt = Runtime::new(
+            &CLEAN_RELEASE_BUILD,
+            Some(String::from(
+                "cpu_backend=dynarmic-base,frame_gen=optical_flow,memory_layout=12gb",
+            )),
+        );
+        for non_proc in [PolicyId::MemoryLayout, PolicyId::FrameGen] {
+            let probs = rt.downgrade_process_policy_to_exact(non_proc, "should fail");
+            assert_eq!(probs.len(), 1);
+            assert_eq!(probs[0].severity, ProblemSeverity::Error);
+            assert!(probs[0].message.contains("non-Process"));
+        }
+        assert_eq!(rt.process_policies().safe_downgrades(), 0);
+        // Process-boundary downgrade still succeeds cleanly.
+        let ok = rt.downgrade_process_policy_to_exact(PolicyId::CpuBackend, "missing dll");
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].severity, ProblemSeverity::Warning);
+        assert_eq!(
+            rt.process_policies().mode_name(PolicyId::CpuBackend),
+            "interp"
+        );
+        assert_eq!(rt.process_policies().safe_downgrades(), 1);
+    }
+
+    #[test]
+    fn c3_detached_surface_pause_on_running_session_requires_observed_handshake() {
+        let open_cfg = |name: &str| SessionConfig {
+            title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+            title_name: String::from(name),
+            platform: Platform::Switch2,
+            title_profile: vec![],
+            has_user_profile: false,
+            intrusive_tools: IntrusiveTools::none(),
+            storage_roots: SessionStorageRoots::default_virtual(),
+            host_fs: Arc::new(MemoryHostFs::new()),
+        };
+        let target = PresentTargetSpec::HeadlessTarget {
+            extent: Extent2D::new(1280, 720),
+        };
+
+        // 1. Starting Running while already detached requires confirm_pause_observed before QuiescentScope.
+        let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let mut s = rt.open_session(open_cfg("DetachedStart")).unwrap();
+        assert_eq!(
+            s.current_quiescent_kind(),
+            Some(QuiescentBoundaryKind::Idle)
+        );
+        assert!(s.lifecycle().begin());
+        assert!(!s.admits_new_work());
+        assert!(s.is_detached_paused());
+        assert!(!s.is_detached_pause_observed());
+        assert_eq!(s.current_quiescent_kind(), None);
+        assert!(s.confirm_pause_observed());
+        assert_eq!(
+            s.current_quiescent_kind(),
+            Some(QuiescentBoundaryKind::ObservedPause)
+        );
+        assert_eq!(s.detached_pause_state(), PauseState::PausedObserved);
+
+        // 2. Attach clears detached_pause; detach_surface_with_producers(2) requires 2 acks.
+        s.attach_surface(target).unwrap();
+        assert_eq!(s.detached_pause_state(), PauseState::Running);
+        assert!(s.admits_new_work());
+        let _ = s.detach_surface_with_producers(2);
+        assert!(!s.admits_new_work());
+        assert_eq!(
+            s.detached_pause_state(),
+            PauseState::PauseRequested {
+                pending_producers: 2,
+            }
+        );
+        assert_eq!(s.current_quiescent_kind(), None);
+        assert!(!s.confirm_pause_observed());
+        assert!(!s.acknowledge_producer_pause());
+        assert_eq!(s.current_quiescent_kind(), None);
+        assert!(s.acknowledge_producer_pause());
+        assert_eq!(
+            s.current_quiescent_kind(),
+            Some(QuiescentBoundaryKind::ObservedPause)
+        );
+
+        // 3. abort_surface_plan(..., true) on Running session requires confirm_pause_observed.
+        let p = s.begin_attach_surface(target).unwrap();
+        s.commit_surface_plan(&p).unwrap();
+        assert_eq!(s.detached_pause_state(), PauseState::Running);
+        let p2 = s.begin_resize_surface(Extent2D::new(800, 600)).unwrap();
+        s.abort_surface_plan(&p2, true).unwrap();
+        assert!(!s.is_detached_pause_observed());
+        assert_eq!(s.current_quiescent_kind(), None);
+        assert!(s.confirm_pause_observed());
+        assert_eq!(
+            s.current_quiescent_kind(),
+            Some(QuiescentBoundaryKind::ObservedPause)
+        );
+
+        let _ = s.lifecycle().shutdown_with_clock(
+            false,
+            || 0,
+            PhaseReport::default,
+            PhaseReport::default,
+            PhaseReport::default,
+        );
+    }
+
+    #[test]
+    fn c3_pause_request_cross_interaction_and_downgrade_detached_pause() {
+        let open_cfg = |name: &str| SessionConfig {
+            title_id: TitleId::new(0x0400_A3A0_1EE4_C000),
+            title_name: String::from(name),
+            platform: Platform::Switch2,
+            title_profile: vec![],
+            has_user_profile: false,
+            intrusive_tools: IntrusiveTools::none(),
+            storage_roots: SessionStorageRoots::default_virtual(),
+            host_fs: Arc::new(MemoryHostFs::new()),
+        };
+        let target = PresentTargetSpec::HeadlessTarget {
+            extent: Extent2D::new(1280, 720),
+        };
+
+        // 1. Observed detached pause + pending user pause -> None until user ack.
+        //    Observed user pause + detach_surface -> None until detached confirm.
+        let mut rt = Runtime::new(&CLEAN_RELEASE_BUILD, None);
+        let mut s = rt.open_session(open_cfg("CrossPause")).unwrap();
+        assert!(s.lifecycle().begin());
+        assert!(s.confirm_pause_observed());
+        assert_eq!(
+            s.current_quiescent_kind(),
+            Some(QuiescentBoundaryKind::ObservedPause)
+        );
+        s.request_pause_by_user(1);
+        assert_eq!(s.current_quiescent_kind(), None);
+        assert!(s.acknowledge_producer_pause());
+        assert_eq!(
+            s.current_quiescent_kind(),
+            Some(QuiescentBoundaryKind::ObservedPause)
+        );
+        s.attach_surface(target).unwrap();
+        assert_eq!(
+            s.current_quiescent_kind(),
+            Some(QuiescentBoundaryKind::ObservedPause)
+        );
+        let _ = s.detach_surface();
+        assert_eq!(s.current_quiescent_kind(), None);
+        assert!(s.confirm_pause_observed());
+        assert_eq!(
+            s.current_quiescent_kind(),
+            Some(QuiescentBoundaryKind::ObservedPause)
+        );
+
+        // 2. Downgrading detached_surface=discard -> pause on a Running detached session
+        //    enters PauseRequested and requires confirm_pause_observed before ObservedPause.
+        let mut rt2 = Runtime::new(
+            &CLEAN_RELEASE_BUILD,
+            Some(String::from("detached_surface=discard")),
+        );
+        let mut s2 = rt2.open_session(open_cfg("DowngradeDetached")).unwrap();
+        assert!(s2.lifecycle().begin());
+        assert!(s2.admits_new_work());
+        assert_eq!(
+            s2.downgrade_policy_to_exact(PolicyId::DetachedSurface, "fallback")
+                .len(),
+            1
+        );
+        assert!(!s2.admits_new_work());
+        assert_eq!(
+            s2.detached_pause_state(),
+            PauseState::PauseRequested {
+                pending_producers: 0,
+            }
+        );
+        assert_eq!(s2.current_quiescent_kind(), None);
+        assert!(s2.confirm_pause_observed());
+        assert_eq!(
+            s2.current_quiescent_kind(),
+            Some(QuiescentBoundaryKind::ObservedPause)
+        );
+
+        for sess in [&s, &s2] {
+            let _ = sess.lifecycle().shutdown_with_clock(
+                false,
+                || 0,
+                PhaseReport::default,
+                PhaseReport::default,
+                PhaseReport::default,
+            );
+        }
     }
 }

@@ -1310,7 +1310,8 @@ mod tests {
     use crate::decision::{CpuReadAction, CpuReadDecisionInput, ReadTrapMode, decide_cpu_read};
     use crate::page_ledger::{
         EmulatorWriteKind, HostPageAccess, PageLedger, PageLedgerError, PageProtectionState,
-        PageRewatchConfig, ProducerArmToken, ProducerDomain, ProducerOwner, WritePos,
+        PageRewatchConfig, ProducerArmToken, ProducerDiscardReason, ProducerDomain, ProducerOwner,
+        WritePos,
     };
     use crate::write_log::{CpuWriteLogBank, extract_cpu_writes_since};
 
@@ -3028,7 +3029,10 @@ mod tests {
                 GpuFenceSeq::new(2),
             )
             .unwrap();
-        let _ = ledger.unregister_producer_owner(test_buf_prod(1));
+        let _ = ledger.discard_producer_owner_for_recovery(
+            test_buf_prod(1),
+            ProducerDiscardReason::PolicyEvictionRecovery,
+        );
 
         let ticket = build_readback_ticket(
             &ledger,
@@ -3050,7 +3054,10 @@ mod tests {
         assert_eq!(plan.pages_kept_producer, Vec::new());
         assert_eq!(plan.pages_to_disarm, vec![PageIndex::ZERO]);
 
-        let _ = ledger.unregister_producer_owner(owner0);
+        let _ = ledger.discard_producer_owner_for_recovery(
+            owner0,
+            ProducerDiscardReason::PolicyEvictionRecovery,
+        );
         let inactive_plan = plan_safe_landing(&ticket, &[], &ledger).unwrap();
         assert_eq!(inactive_plan.landed_bytes, ByteLen::ZERO);
         assert_eq!(
@@ -3909,7 +3916,8 @@ mod tests {
             ContentEpoch::ZERO,
         )
         .unwrap();
-        let _ = ledger.unregister_producer_owner(owner);
+        let _ = ledger
+            .discard_producer_owner_for_recovery(owner, ProducerDiscardReason::DeviceLostRecovery);
 
         let page_len = usize::try_from(PAGE).unwrap();
         let staging = vec![0x99_u8; page_len];
@@ -4577,10 +4585,10 @@ mod tests {
         let pos_b = WritePos::new(WorkSeq::new(7), 2);
 
         // Order 1 (reviewer reproduction): Image B (7, 2) lands first, then Buffer A (7, 1).
-        let (mut ledger_ba, ticket_a1, ticket_b1) = setup_b1_same_submit_pair();
+        let (mut ledger_ba, buf_ticket_ba, img_ticket_ba) = setup_b1_same_submit_pair();
         let mut ram_ba = [0x00_u8; 256];
-        let res_b1 = complete_readback_landing(
-            &ticket_b1,
+        let img_res_ba = complete_readback_landing(
+            &img_ticket_ba,
             GpuFenceSeq::new(12),
             &[],
             &[0xBB_u8; 64],
@@ -4589,10 +4597,10 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(res_b1.plan.landed_bytes, ByteLen::new(64));
-        assert_eq!(res_b1.plan.copies[0].write_pos, pos_b);
-        let res_a1 = complete_readback_landing(
-            &ticket_a1,
+        assert_eq!(img_res_ba.plan.landed_bytes, ByteLen::new(64));
+        assert_eq!(img_res_ba.plan.copies[0].write_pos, pos_b);
+        let buf_res_ba = complete_readback_landing(
+            &buf_ticket_ba,
             GpuFenceSeq::new(12),
             &[],
             &[0xAA_u8; 128],
@@ -4601,11 +4609,14 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(res_a1.plan.landed_bytes, ByteLen::new(64));
-        assert_eq!(res_a1.plan.skipped_newer_landing_bytes, ByteLen::new(64));
-        assert_eq!(res_a1.plan.skipped_newer_gpu_write_bytes, ByteLen::ZERO);
+        assert_eq!(buf_res_ba.plan.landed_bytes, ByteLen::new(64));
         assert_eq!(
-            res_a1.plan.copies,
+            buf_res_ba.plan.skipped_newer_landing_bytes,
+            ByteLen::new(64)
+        );
+        assert_eq!(buf_res_ba.plan.skipped_newer_gpu_write_bytes, ByteLen::ZERO);
+        assert_eq!(
+            buf_res_ba.plan.copies,
             vec![LandingCopy {
                 paddr: GuestPAddr::new(64),
                 len: ByteLen::new(64),
@@ -4624,10 +4635,10 @@ mod tests {
         );
 
         // Order 2: Buffer A (7, 1) lands first while Image B (7, 2) is live, then Image B lands.
-        let (mut ledger_ab, ticket_a2, ticket_b2) = setup_b1_same_submit_pair();
+        let (mut ledger_ab, buf_ticket_ab, img_ticket_ab) = setup_b1_same_submit_pair();
         let mut ram_ab = [0x00_u8; 256];
-        let res_a2 = complete_readback_landing(
-            &ticket_a2,
+        let buf_res_ab = complete_readback_landing(
+            &buf_ticket_ab,
             GpuFenceSeq::new(12),
             &[],
             &[0xAA_u8; 128],
@@ -4636,11 +4647,14 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(res_a2.plan.landed_bytes, ByteLen::new(64));
-        assert_eq!(res_a2.plan.skipped_newer_gpu_write_bytes, ByteLen::new(64));
-        assert_eq!(res_a2.plan.skipped_newer_landing_bytes, ByteLen::ZERO);
-        let res_b2 = complete_readback_landing(
-            &ticket_b2,
+        assert_eq!(buf_res_ab.plan.landed_bytes, ByteLen::new(64));
+        assert_eq!(
+            buf_res_ab.plan.skipped_newer_gpu_write_bytes,
+            ByteLen::new(64)
+        );
+        assert_eq!(buf_res_ab.plan.skipped_newer_landing_bytes, ByteLen::ZERO);
+        let img_res_ab = complete_readback_landing(
+            &img_ticket_ab,
             GpuFenceSeq::new(12),
             &[],
             &[0xBB_u8; 64],
@@ -4649,7 +4663,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(res_b2.plan.landed_bytes, ByteLen::new(64));
+        assert_eq!(img_res_ab.plan.landed_bytes, ByteLen::new(64));
         assert_eq!(ram_ab, ram_ba);
     }
 
@@ -4699,10 +4713,9 @@ mod tests {
             split_produced_ranges_at(&ledger, buf_a, &range_a, pos_7_1).unwrap(),
             range_a.to_vec()
         );
-        assert!(
-            split_produced_ranges_at(&ledger, img_b, &range_b, pos_7_1)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            split_produced_ranges_at(&ledger, img_b, &range_b, pos_7_1).unwrap(),
+            Vec::new()
         );
         assert_eq!(
             build_readback_ticket_at(

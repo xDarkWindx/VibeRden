@@ -31,9 +31,10 @@ pub use decision::{
 pub use page_ledger::{
     ContentEpochClock, CpuWriteOutcome, DisarmOutcome, EmulatorWriteKind, HostMappingEligibility,
     HostPageAccess, PAGE_LEDGER_CHUNK_PAGES, PageLedger, PageLedgerCounters, PageLedgerError,
-    PageProtectionState, PageRewatchConfig, PageSnapshot, ProducerArmToken, ProducerDomain,
-    ProducerExtent, ProducerOwner, ProducerSlotSnapshot, ProtectionBatch, ProtectionTransition,
-    ResourceDomain, ResourceOwner, WritePos,
+    PageProtectionState, PageRewatchConfig, PageSnapshot, ProducerArmToken, ProducerDiscardOutcome,
+    ProducerDiscardReason, ProducerDiscardRecord, ProducerDomain, ProducerExtent, ProducerOwner,
+    ProducerSlotSnapshot, ProtectionBatch, ProtectionTransition, ResourceDomain, ResourceOwner,
+    WritePos,
 };
 pub use readback::{
     CpuSubrangeWrite, LandingCopy, LandingPlan, ReadbackError, ReadbackLandingResult,

@@ -24,7 +24,7 @@ use viberden_types::{
     VisibilityState, WorkSeq,
 };
 
-use crate::address_space::{ValidatedSpan, VirtualAddress};
+use crate::address_space::{AddressSpace, StaleSpanError, ValidatedSpan, VirtualAddress};
 
 /// Number of 4 KiB guest pages allocated per demand chunk (4 MiB guest span per chunk).
 pub const PAGE_LEDGER_CHUNK_PAGES: usize = 1024;
@@ -657,6 +657,38 @@ const fn max_active_u64(current: Option<u64>, active_count: u32, candidate: u64)
     }
 }
 
+/// Explicit lifecycle/recovery reason authorizing discarding unlanded GPU producer bytes
+/// (`PRINCIPLES.md`, `docs/architecture.md` §7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProducerDiscardReason {
+    /// Session teardown at the shutdown boundary.
+    SessionShutdown,
+    /// Recovery after unrecoverable GPU device loss.
+    DeviceLostRecovery,
+    /// Declared policy eviction mitigation with alarm.
+    PolicyEvictionRecovery,
+}
+
+/// Audit record logged when unlanded GPU producer bytes are explicitly discarded in recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProducerDiscardRecord {
+    /// Producer owner whose unlanded extents were discarded.
+    pub owner: ProducerOwner,
+    /// Authorized recovery reason.
+    pub reason: ProducerDiscardReason,
+    /// Total unlanded producer bytes discarded for `owner`.
+    pub discarded_bytes: ByteLen,
+}
+
+/// Outcome of [`PageLedger::discard_producer_owner_for_recovery`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ProducerDiscardOutcome {
+    /// Total unlanded producer bytes discarded (`ByteLen::ZERO` when `owner` had no live extents).
+    pub discarded_bytes: ByteLen,
+    /// Coalesced host-page protection updates resulting from clearing `owner`.
+    pub protection_batch: ProtectionBatch,
+}
+
 /// Diagnostic and invariant counters maintained inside [`PageLedger`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PageLedgerCounters {
@@ -672,6 +704,10 @@ pub struct PageLedgerCounters {
     pub volatile_promotions: u64,
     /// Pages demoted out of [`PageProtectionState::Volatile`] after quiet frames.
     pub volatile_demotions: u64,
+    /// Non-empty recovery discards of unlanded GPU producer owners.
+    pub recovery_producer_discards: u64,
+    /// Cumulative unlanded GPU producer bytes discarded in recovery.
+    pub recovery_discarded_bytes: u64,
 }
 
 /// Structured error returned by [`PageLedger`] operations.
@@ -726,6 +762,21 @@ pub enum PageLedgerError {
         /// First overlapping guest physical byte address.
         paddr: GuestPAddr,
     },
+    /// [`ValidatedSpan`] failed current `AddressSpace` / `MappingEpoch` revalidation (`§7.1`).
+    StaleSpan(StaleSpanError),
+    /// Exact-path producer removal was attempted while `owner` still holds unlanded GPU bytes.
+    UnlandedProducerBytes {
+        /// Producer owner that still holds live extents.
+        owner: ProducerOwner,
+        /// Sum of unlanded producer extent lengths still held by `owner`.
+        remaining_bytes: ByteLen,
+    },
+}
+
+impl From<StaleSpanError> for PageLedgerError {
+    fn from(err: StaleSpanError) -> Self {
+        Self::StaleSpan(err)
+    }
 }
 
 impl fmt::Display for PageLedgerError {
@@ -768,11 +819,36 @@ impl fmt::Display for PageLedgerError {
                 f,
                 "ambiguous GPU write order at {paddr} for {owner:?} vs {conflicting_owner:?} at write_pos {write_pos}",
             ),
+            Self::StaleSpan(err) => write!(f, "stale validated span: {err}"),
+            Self::UnlandedProducerBytes {
+                owner,
+                remaining_bytes,
+            } => write!(
+                f,
+                "cannot unregister producer {owner:?} with {remaining_bytes} unlanded bytes remaining",
+            ),
         }
     }
 }
 
-impl Error for PageLedgerError {}
+impl Error for PageLedgerError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::StaleSpan(err) => Some(err),
+            Self::ZeroTotalPages
+            | Self::InvalidRewatchThreshold
+            | Self::PageOutOfBounds { .. }
+            | Self::RangeOverflow { .. }
+            | Self::EmptyRange
+            | Self::RefCountOverflow { .. }
+            | Self::RefCountUnderflow { .. }
+            | Self::EpochExhausted
+            | Self::NotProducerPage { .. }
+            | Self::AmbiguousWriteOrder { .. }
+            | Self::UnlandedProducerBytes { .. } => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PageRecord {
@@ -916,6 +992,7 @@ pub struct PageLedger {
     landed_work_seq: BTreeMap<u64, (u64, WritePos)>,
     host_access: BTreeMap<HostPageIndex, HostPageAccess>,
     counters: PageLedgerCounters,
+    recovery_discards: Vec<ProducerDiscardRecord>,
 }
 
 impl PageLedger {
@@ -976,6 +1053,7 @@ impl PageLedger {
             landed_work_seq: BTreeMap::new(),
             host_access: BTreeMap::new(),
             counters: PageLedgerCounters::default(),
+            recovery_discards: Vec::new(),
         })
     }
 
@@ -1052,6 +1130,12 @@ impl PageLedger {
     #[must_use]
     pub const fn counters(&self) -> PageLedgerCounters {
         self.counters
+    }
+
+    /// Returns the audit trail of explicit recovery discards of unlanded GPU producer bytes.
+    #[must_use]
+    pub fn recovery_discards(&self) -> &[ProducerDiscardRecord] {
+        &self.recovery_discards
     }
 
     /// Returns the session-global monotonic [`ContentEpoch`] of the latest guest RAM write.
@@ -1277,15 +1361,20 @@ impl PageLedger {
         Ok(self.recompute_host_page_ranges(&recompute_ranges))
     }
 
-    /// Registers an idempotent multi-segment write-watch covering every [`SpanSegment::Mapped`]
-    /// run captured in `span`.
+    /// Revalidates `span` against `space` (`§7.1`) and registers an idempotent multi-segment
+    /// write-watch covering every [`SpanSegment::Mapped`] run captured in `span`.
+    ///
+    /// Fails closed with [`PageLedgerError::StaleSpan`] without mutating the ledger if `space`
+    /// changed mapping epoch or does not match the span's originating address space.
     pub fn watch_write_span<A: VirtualAddress>(
         &mut self,
         owner: ResourceOwner,
+        space: &AddressSpace<A>,
         span: &ValidatedSpan<A>,
     ) -> Result<ProtectionBatch, PageLedgerError> {
+        let segments = span.check_current(space)?;
         let mut ranges = Vec::new();
-        for &segment in span.segments_at_validation() {
+        for &segment in segments {
             if let SpanSegment::Mapped { paddr, len, .. } = segment {
                 ranges.push((paddr, len));
             }
@@ -1608,13 +1697,46 @@ impl PageLedger {
         })
     }
 
-    /// Idempotently removes all GPU producer extents belonging to `owner` (e.g. policy eviction).
-    pub fn unregister_producer_owner(&mut self, owner: ProducerOwner) -> ProtectionBatch {
+    /// Verifies that `owner` has no unlanded GPU producer extents remaining on the exact path
+    /// (`docs/architecture.md` §7.2).
+    ///
+    /// Fails closed with [`PageLedgerError::UnlandedProducerBytes`] without mutating the ledger
+    /// while `owner` still holds live producer extents. To discard unlanded GPU output under a
+    /// declared lifecycle or recovery boundary, call [`Self::discard_producer_owner_for_recovery`].
+    pub fn unregister_producer_owner(
+        &mut self,
+        owner: ProducerOwner,
+    ) -> Result<ProtectionBatch, PageLedgerError> {
+        if let Some(extents) = self.producer_extents.get(&owner) {
+            let remaining = extents
+                .iter()
+                .fold(0_u64, |acc, ext| acc.saturating_add(ext.len.get()));
+            return Err(PageLedgerError::UnlandedProducerBytes {
+                owner,
+                remaining_bytes: ByteLen::new(remaining),
+            });
+        }
+        Ok(ProtectionBatch::default())
+    }
+
+    /// Explicitly discards all unlanded GPU producer extents belonging to `owner` under a declared
+    /// lifecycle or recovery boundary (`PRINCIPLES.md`, `docs/architecture.md` §7.2).
+    ///
+    /// Non-empty discards increment [`PageLedgerCounters::recovery_producer_discards`] and
+    /// [`PageLedgerCounters::recovery_discarded_bytes`] and append an audit record visible through
+    /// [`Self::recovery_discards`]. Idempotent when `owner` has no live extents.
+    pub fn discard_producer_owner_for_recovery(
+        &mut self,
+        owner: ProducerOwner,
+        reason: ProducerDiscardReason,
+    ) -> ProducerDiscardOutcome {
         let Some(extents) = self.producer_extents.remove(&owner) else {
-            return ProtectionBatch::default();
+            return ProducerDiscardOutcome::default();
         };
+        let mut discarded_bytes = 0_u64;
         let mut affected_pages = BTreeSet::new();
         for ext in extents {
+            discarded_bytes = discarded_bytes.saturating_add(ext.len.get());
             let start = PageIndex::from_paddr(ext.paddr);
             let end = ext.end_paddr().div_ceil(GUEST_PAGE_SIZE);
             for idx in start.get()..end {
@@ -1626,8 +1748,46 @@ impl PageLedger {
             self.clear_page_landing_for_owner(page, owner, None);
             self.sync_page_producer_state(page);
         }
+        self.counters.recovery_producer_discards =
+            self.counters.recovery_producer_discards.saturating_add(1);
+        self.counters.recovery_discarded_bytes = self
+            .counters
+            .recovery_discarded_bytes
+            .saturating_add(discarded_bytes);
+        self.recovery_discards.push(ProducerDiscardRecord {
+            owner,
+            reason,
+            discarded_bytes: ByteLen::new(discarded_bytes),
+        });
         let pages: Vec<PageIndex> = affected_pages.into_iter().collect();
-        self.recompute_host_pages_slice(&pages)
+        ProducerDiscardOutcome {
+            discarded_bytes: ByteLen::new(discarded_bytes),
+            protection_batch: self.recompute_host_pages_slice(&pages),
+        }
+    }
+
+    /// Returns the number of tracked `landed_work_seq` intervals currently retained.
+    #[must_use]
+    pub fn landed_write_pos_entry_count(&self) -> usize {
+        self.landed_work_seq.len()
+    }
+
+    /// Prunes settled `landed_work_seq` high-water marks whose [`WritePos`] is `<= settled_up_to`
+    /// and whose covered guest pages have no active GPU producer (`docs/architecture.md` §7.2–§7.3).
+    ///
+    /// Returns the number of pruned interval entries. Entries covering any page that still holds
+    /// an active GPU producer (or landing in flight) are retained so late readbacks remain guarded.
+    pub fn prune_landed_write_pos_up_to(&mut self, settled_up_to: WritePos) -> usize {
+        let before = self.landed_work_seq.len();
+        self.landed_work_seq.retain(|&start, &mut (end, pos)| {
+            if pos > settled_up_to {
+                return true;
+            }
+            let start_page = PageIndex::from_paddr(GuestPAddr::new(start)).get();
+            let end_page = end.div_ceil(GUEST_PAGE_SIZE);
+            (start_page..end_page).any(|idx| self.page_producers.contains_key(&PageIndex::new(idx)))
+        });
+        before.saturating_sub(self.landed_work_seq.len())
     }
 
     /// Records a monotonic `landed_work_seq` high-water mark at `(WorkSeq, op_ordinal)` over
@@ -1762,32 +1922,6 @@ impl PageLedger {
         min_work_seq: WorkSeq,
     ) -> Result<Vec<(u64, u64)>, PageLedgerError> {
         self.live_producer_intervals_above_pos(paddr, len, WritePos::submit_end(min_work_seq))
-    }
-
-    /// Returns `true` if `page` still has a sibling producer owner or a newer extent of `owner`
-    /// (`WorkSeq > work_seq`) after an operation for `(owner, work_seq)` disarms (`§7.2`–`§7.3`).
-    pub fn page_would_keep_producer_after_work(
-        &self,
-        page: PageIndex,
-        owner: ProducerOwner,
-        work_seq: WorkSeq,
-    ) -> Result<bool, PageLedgerError> {
-        self.validate_page(page)?;
-        let Some(owners) = self.page_producers.get(&page) else {
-            return Ok(false);
-        };
-        if owners.iter().any(|&other| other != owner) {
-            return Ok(true);
-        }
-        let (page_start, page_end) = page_byte_bounds(page);
-        let has_newer = self.producer_extents.get(&owner).is_some_and(|extents| {
-            extents.iter().any(|ext| {
-                ext.paddr.get() < page_end
-                    && ext.end_paddr() > page_start
-                    && ext.write_pos.work_seq.get() > work_seq.get()
-            })
-        });
-        Ok(has_newer)
     }
 
     /// Returns merged `[start, end)` intervals inside `[paddr, paddr + len)` where `owner` holds
@@ -2776,6 +2910,8 @@ fn normalize_page_ranges(mut ranges: Vec<(PageIndex, PageIndex)>) -> Vec<(PageIn
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
+
     use viberden_policy::ReadTrapMode;
     use viberden_types::{
         AddressSpaceHandle, BufferHandle, ByteLen, ContentEpoch, FrameId, GUEST_PAGE_SIZE,
@@ -2783,12 +2919,15 @@ mod tests {
         PageIndex, QueryHandle, VisibilityState, WorkSeq,
     };
 
+    use crate::address_space::StaleSpanError;
+
     use super::{
         ContentEpochClock, CpuWriteOutcome, DisarmOutcome, EmulatorWriteKind,
         HostMappingEligibility, HostPageAccess, PAGE_LEDGER_CHUNK_PAGES, PageLedger,
-        PageLedgerError, PageProtectionState, PageRewatchConfig, PageSnapshot, ProducerExtent,
-        ProducerOwner, ProducerSlotSnapshot, ProtectionBatch, ProtectionTransition, ResourceDomain,
-        ResourceOwner, WritePos,
+        PageLedgerError, PageProtectionState, PageRewatchConfig, PageSnapshot,
+        ProducerDiscardReason, ProducerDiscardRecord, ProducerExtent, ProducerOwner,
+        ProducerSlotSnapshot, ProtectionBatch, ProtectionTransition, ResourceDomain, ResourceOwner,
+        WritePos,
     };
 
     const PAGE: u64 = GUEST_PAGE_SIZE;
@@ -3456,7 +3595,7 @@ mod tests {
     }
 
     #[test]
-    fn unregister_producer_owner_removes_only_matching_owner_and_is_idempotent() {
+    fn unregister_producer_owner_fails_closed_while_recovery_discard_clears_matching_owner() {
         let mut ledger = PageLedger::new(
             4,
             HostPageSize::new(4096).unwrap(),
@@ -3485,14 +3624,34 @@ mod tests {
             )
             .unwrap();
 
-        let still = ledger.unregister_producer_owner(qry_a);
-        assert!(still.is_empty());
+        assert_eq!(
+            ledger.unregister_producer_owner(qry_a),
+            Err(PageLedgerError::UnlandedProducerBytes {
+                owner: qry_a,
+                remaining_bytes: ByteLen::new(PAGE),
+            })
+        );
+        assert_eq!(ledger.counters().recovery_producer_discards, 0);
+        assert_eq!(ledger.counters().recovery_discarded_bytes, 0);
+        assert_eq!(ledger.recovery_discards(), []);
+
+        let still = ledger.discard_producer_owner_for_recovery(
+            qry_a,
+            ProducerDiscardReason::PolicyEvictionRecovery,
+        );
+        assert_eq!(still.discarded_bytes, ByteLen::new(PAGE));
+        assert!(still.protection_batch.is_empty());
         let snap_mid = ledger.page_snapshot(PageIndex::ZERO).unwrap();
         assert!(snap_mid.has_any_producer());
         assert_eq!(snap_mid.query_producer.active_count, 1);
 
-        let cleared = ledger.unregister_producer_owner(qry_b);
-        assert_eq!(cleared.transitions()[0].access, HostPageAccess::ReadWrite);
+        let cleared = ledger
+            .discard_producer_owner_for_recovery(qry_b, ProducerDiscardReason::SessionShutdown);
+        assert_eq!(cleared.discarded_bytes, ByteLen::new(PAGE));
+        assert_eq!(
+            cleared.protection_batch.transitions()[0].access,
+            HostPageAccess::ReadWrite
+        );
         assert_eq!(
             ledger
                 .page_snapshot(PageIndex::ZERO)
@@ -3500,7 +3659,30 @@ mod tests {
                 .protection_state,
             PageProtectionState::Untracked
         );
-        assert!(ledger.unregister_producer_owner(qry_b).is_empty());
+        assert_eq!(ledger.counters().recovery_producer_discards, 2);
+        assert_eq!(ledger.counters().recovery_discarded_bytes, 2 * PAGE);
+        assert_eq!(
+            ledger.recovery_discards(),
+            &[
+                ProducerDiscardRecord {
+                    owner: qry_a,
+                    reason: ProducerDiscardReason::PolicyEvictionRecovery,
+                    discarded_bytes: ByteLen::new(PAGE),
+                },
+                ProducerDiscardRecord {
+                    owner: qry_b,
+                    reason: ProducerDiscardReason::SessionShutdown,
+                    discarded_bytes: ByteLen::new(PAGE),
+                },
+            ]
+        );
+        // Repeating recovery discard or exact unregister after clearing is an idempotent no-op.
+        let repeat = ledger
+            .discard_producer_owner_for_recovery(qry_b, ProducerDiscardReason::SessionShutdown);
+        assert_eq!(repeat.discarded_bytes, ByteLen::ZERO);
+        assert!(repeat.protection_batch.is_empty());
+        assert_eq!(ledger.counters().recovery_producer_discards, 2);
+        assert!(ledger.unregister_producer_owner(qry_b).unwrap().is_empty());
     }
 
     #[test]
@@ -4108,7 +4290,10 @@ mod tests {
         assert_eq!(snap0.protection_state, PageProtectionState::Producer);
         assert_eq!(snap0.visibility, VisibilityState::DeviceDirty);
 
-        let _ = ledger.unregister_producer_owner(buf_owner);
+        let _ = ledger.discard_producer_owner_for_recovery(
+            buf_owner,
+            ProducerDiscardReason::PolicyEvictionRecovery,
+        );
         let snap1 = ledger.page_snapshot(PageIndex::new(1)).unwrap();
         assert_eq!(snap1.protection_state, PageProtectionState::Producer);
         assert_eq!(snap1.visibility, VisibilityState::DeviceDirty);
@@ -4336,8 +4521,20 @@ mod tests {
             Vec::new()
         );
 
-        let cleared = ledger.unregister_producer_owner(buf_a);
-        assert_eq!(cleared.transitions()[0].access, HostPageAccess::ReadWrite);
+        assert_eq!(
+            ledger.unregister_producer_owner(buf_a),
+            Err(PageLedgerError::UnlandedProducerBytes {
+                owner: buf_a,
+                remaining_bytes: ByteLen::new(0x800),
+            })
+        );
+        let cleared = ledger
+            .discard_producer_owner_for_recovery(buf_a, ProducerDiscardReason::DeviceLostRecovery);
+        assert_eq!(cleared.discarded_bytes, ByteLen::new(0x800));
+        assert_eq!(
+            cleared.protection_batch.transitions()[0].access,
+            HostPageAccess::ReadWrite
+        );
         assert_eq!(
             ledger
                 .page_snapshot(PageIndex::ZERO)
@@ -4345,7 +4542,7 @@ mod tests {
                 .protection_state,
             PageProtectionState::Untracked
         );
-        assert!(ledger.unregister_producer_owner(buf_a).is_empty());
+        assert!(ledger.unregister_producer_owner(buf_a).unwrap().is_empty());
     }
 
     #[test]
@@ -4817,16 +5014,6 @@ mod tests {
             .unwrap();
         assert_eq!(p0.len(), 1);
         assert_eq!(p0[0].paddr, GuestPAddr::ZERO);
-        assert!(
-            !ledger
-                .page_would_keep_producer_after_work(PageIndex::new(2), owner, WorkSeq::new(10))
-                .unwrap()
-        );
-        assert!(
-            ledger
-                .page_would_keep_producer_after_work(PageIndex::new(2), owner, WorkSeq::new(9))
-                .unwrap()
-        );
 
         assert!(matches!(
             ledger.disarm_gpu_producer(t2[0], WorkSeq::new(10), t2[0].fence_seq),
@@ -5272,7 +5459,7 @@ mod tests {
             .validate_span(GpuVAddr::new(0x1000), ByteLen::new(4 * PAGE))
             .unwrap();
         let batch = ledger
-            .watch_write_span(test_img_owner(93), &sparse_span)
+            .watch_write_span(test_img_owner(93), &gmmu, &sparse_span)
             .unwrap();
         assert_eq!(batch.transitions().len(), 2);
         assert_eq!(
@@ -5299,7 +5486,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             ledger
-                .watch_write_span(test_img_owner(94), &unmapped_span)
+                .watch_write_span(test_img_owner(94), &gmmu, &unmapped_span)
                 .unwrap_err(),
             PageLedgerError::EmptyRange
         );
@@ -5964,42 +6151,20 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(
+        let disarmable = |arm_gen, ws| {
             ledger
                 .owner_active_disarmable_intervals(
                     owner,
                     GuestPAddr::ZERO,
                     ByteLen::new(PAGE),
-                    tok[0].arm_gen,
-                    WorkSeq::new(5),
-                )
-                .unwrap(),
-            vec![(0x200, 0x800)]
-        );
-        assert!(
-            ledger
-                .owner_active_disarmable_intervals(
-                    owner,
-                    GuestPAddr::ZERO,
-                    ByteLen::new(PAGE),
-                    tok[0].arm_gen.saturating_add(1),
-                    WorkSeq::new(5),
+                    arm_gen,
+                    WorkSeq::new(ws),
                 )
                 .unwrap()
-                .is_empty()
-        );
-        assert!(
-            ledger
-                .owner_active_disarmable_intervals(
-                    owner,
-                    GuestPAddr::ZERO,
-                    ByteLen::new(PAGE),
-                    tok[0].arm_gen,
-                    WorkSeq::new(4),
-                )
-                .unwrap()
-                .is_empty()
-        );
+        };
+        assert_eq!(disarmable(tok[0].arm_gen, 5), vec![(0x200, 0x800)]);
+        assert_eq!(disarmable(tok[0].arm_gen.saturating_add(1), 5), Vec::new());
+        assert_eq!(disarmable(tok[0].arm_gen, 4), Vec::new());
         assert_eq!(
             ledger
                 .page_would_keep_producer_after_landing(
@@ -6585,7 +6750,7 @@ mod tests {
     }
 
     #[test]
-    fn mark_gpu_producer_at_rejects_ambiguous_write_order_without_mutating_ledger() {
+    fn mark_gpu_producer_at_rejects_ambiguous_live_ties_without_mutating_ledger() {
         let host_4k = HostPageSize::new(4096).unwrap();
         let mut ledger = PageLedger::new(4, host_4k, PageRewatchConfig::Always).unwrap();
         let buf_a = test_buf_prod(201);
@@ -6625,17 +6790,15 @@ mod tests {
             }
         );
         assert!(err.to_string().contains("(7, 1)"));
-        // Ledger state and arm_gen must remain untouched after rejecting an ambiguous tie.
         assert_eq!(ledger.page_snapshot(PageIndex::ZERO).unwrap(), snap_before);
         assert_eq!(ledger.allocated_chunks(), chunks_before);
-        assert!(
+        assert_eq!(
             ledger
                 .owner_extents_on_page(PageIndex::ZERO, img_b)
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            Vec::new()
         );
 
-        // Same owner overwriting overlapping bytes at the exact same WritePos is also rejected.
         let same_owner_err = ledger
             .mark_gpu_producer_at(
                 buf_a,
@@ -6655,8 +6818,6 @@ mod tests {
             }
         );
 
-        // Disjoint bytes at the exact same WritePos (touching at offset 128) succeed, and arm_gen
-        // must only have advanced to 2 (proving rejected calls did not consume an arm_gen).
         let (tok_b, _) = ledger
             .mark_gpu_producer_at(
                 img_b,
@@ -6667,9 +6828,16 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tok_b[0].arm_gen, tok_a[0].arm_gen.saturating_add(1));
+    }
 
-        // After recording a landed write at (7, 1) on [256, 320), overlapping writes at (7, 1)
-        // are also rejected without mutating the ledger.
+    #[test]
+    fn mark_gpu_producer_at_rejects_landed_ties_and_allows_touching_edges() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(4, host_4k, PageRewatchConfig::Always).unwrap();
+        let buf_a = test_buf_prod(201);
+        let img_b = test_img_prod(202);
+        let pos_7_1 = WritePos::new(WorkSeq::new(7), 1);
+
         ledger
             .record_landed_write_pos(GuestPAddr::new(256), ByteLen::new(64), pos_7_1)
             .unwrap();
@@ -6691,6 +6859,7 @@ mod tests {
                 paddr: GuestPAddr::new(288),
             }
         );
+
         // Touching landed interval at [320, 384) does not overlap and succeeds.
         let (tok_c, _) = ledger
             .mark_gpu_producer_at(
@@ -6701,7 +6870,7 @@ mod tests {
                 GpuFenceSeq::new(12),
             )
             .unwrap();
-        assert_eq!(tok_c[0].arm_gen, tok_b[0].arm_gen.saturating_add(1));
+        assert_eq!(tok_c[0].arm_gen, 1);
 
         // Left-touching live extent (range_end == existing.paddr) at the same WritePos succeeds.
         let _ = ledger
@@ -6732,19 +6901,18 @@ mod tests {
         let pos_7_2 = WritePos::new(WorkSeq::new(7), 2);
         let pos_0_1 = WritePos::new(WorkSeq::ZERO, 1);
 
-        // (0, 0) is ignored, while (0, 1) is a non-zero WritePos and is recorded.
         ledger
             .record_landed_write_pos(GuestPAddr::ZERO, ByteLen::new(64), WritePos::ZERO)
             .unwrap();
-        assert!(
+        assert_eq!(
             ledger
                 .landed_write_pos_intervals_above(
                     GuestPAddr::ZERO,
                     ByteLen::new(64),
                     WritePos::ZERO
                 )
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            Vec::new()
         );
         ledger
             .record_landed_write_pos(GuestPAddr::ZERO, ByteLen::new(64), pos_0_1)
@@ -6766,7 +6934,6 @@ mod tests {
         ledger
             .record_landed_write_pos(GuestPAddr::ZERO, ByteLen::new(64), pos_7_2)
             .unwrap();
-        // Lower ordinal (7, 1) must not downgrade (7, 2) on [0, 64).
         ledger
             .record_landed_write_pos(GuestPAddr::ZERO, ByteLen::new(64), pos_7_1)
             .unwrap();
@@ -6777,22 +6944,21 @@ mod tests {
                 .unwrap(),
             vec![(0, 64)]
         );
-        assert!(
+        assert_eq!(
             ledger
                 .landed_write_pos_intervals_above(GuestPAddr::ZERO, ByteLen::new(128), pos_7_2)
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            Vec::new()
         );
-        // Submit-level helper uses submit_end(7) so nothing in WorkSeq(7) exceeds WorkSeq(7).
-        assert!(
+        assert_eq!(
             ledger
                 .landed_work_seq_intervals_above(
                     GuestPAddr::ZERO,
                     ByteLen::new(128),
                     WorkSeq::new(7)
                 )
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            Vec::new()
         );
         assert_eq!(
             ledger
@@ -6804,8 +6970,14 @@ mod tests {
                 .unwrap(),
             vec![(0, 128)]
         );
+    }
 
-        // Live producer intervals above pos distinguish (7, 2) > (7, 1).
+    #[test]
+    fn live_producer_intervals_above_pos_distinguish_same_submit_ordinals() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(2, host_4k, PageRewatchConfig::Always).unwrap();
+        let pos_7_1 = WritePos::new(WorkSeq::new(7), 1);
+        let pos_7_2 = WritePos::new(WorkSeq::new(7), 2);
         let buf_a = test_buf_prod(205);
         let img_b = test_img_prod(206);
         let _ = ledger
@@ -6831,20 +7003,279 @@ mod tests {
                 .live_producer_intervals_above_pos(
                     GuestPAddr::new(0x100),
                     ByteLen::new(128),
-                    pos_7_1,
+                    pos_7_1
                 )
                 .unwrap(),
             vec![(0x100, 0x140)]
         );
-        assert!(
+        assert_eq!(
             ledger
                 .live_producer_intervals_above_pos(
                     GuestPAddr::new(0x100),
                     ByteLen::new(128),
-                    pos_7_2,
+                    pos_7_2
                 )
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            Vec::new()
         );
+    }
+
+    #[test]
+    fn watch_write_span_rejects_stale_mapping_and_wrong_address_space_without_mutation() {
+        use crate::address_space::{GmmuAddressSpace, MappingEpochClock};
+
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(8, host_4k, PageRewatchConfig::Always).unwrap();
+        let clock = MappingEpochClock::new();
+        let primary_space_id = AddressSpaceHandle::from_raw_parts(0, 1).unwrap();
+        let foreign_space_id = AddressSpaceHandle::from_raw_parts(1, 1).unwrap();
+        let mut primary_space = GmmuAddressSpace::new(primary_space_id, clock.clone());
+        let foreign_space = GmmuAddressSpace::new(foreign_space_id, clock);
+
+        primary_space
+            .map(GpuVAddr::new(0x1000), GuestPAddr::ZERO, ByteLen::new(PAGE))
+            .unwrap();
+        let span = primary_space
+            .validate_span(GpuVAddr::new(0x1000), ByteLen::new(PAGE))
+            .unwrap();
+        let owner = test_buf_owner(210);
+
+        // Wrong address space must fail closed before mutating the ledger.
+        let wrong_err = ledger
+            .watch_write_span(owner, &foreign_space, &span)
+            .unwrap_err();
+        assert!(matches!(
+            wrong_err,
+            PageLedgerError::StaleSpan(StaleSpanError::AddressSpaceMismatch {
+                expected,
+                actual,
+            }) if expected == primary_space_id && actual == foreign_space_id
+        ));
+        assert!(wrong_err.source().is_some());
+        assert!(wrong_err.to_string().contains("stale validated span"));
+        assert_eq!(
+            ledger.page_snapshot(PageIndex::ZERO).unwrap().watch_buffers,
+            0
+        );
+        assert_eq!(
+            ledger.host_page_access(HostPageIndex::ZERO),
+            HostPageAccess::ReadWrite
+        );
+
+        // Initial valid watch succeeds, then remapping primary_space invalidates `span`.
+        let armed = ledger
+            .watch_write_span(owner, &primary_space, &span)
+            .unwrap();
+        assert_eq!(armed.transitions().len(), 1);
+        assert_eq!(
+            ledger.page_snapshot(PageIndex::ZERO).unwrap().watch_buffers,
+            1
+        );
+
+        let _ = primary_space
+            .map(
+                GpuVAddr::new(0x1000),
+                GuestPAddr::new(2 * PAGE),
+                ByteLen::new(PAGE),
+            )
+            .unwrap();
+        let stale_err = ledger
+            .watch_write_span(test_buf_owner(211), &primary_space, &span)
+            .unwrap_err();
+        assert!(matches!(
+            stale_err,
+            PageLedgerError::StaleSpan(StaleSpanError::EpochMismatch { .. })
+        ));
+        assert!(stale_err.source().is_some());
+        assert_eq!(
+            ledger.page_snapshot(PageIndex::ZERO).unwrap().watch_buffers,
+            1
+        );
+        assert_eq!(
+            ledger
+                .page_snapshot(PageIndex::new(2))
+                .unwrap()
+                .watch_buffers,
+            0
+        );
+    }
+
+    #[test]
+    fn unregister_producer_owner_rejects_multi_extent_live_bytes_and_allows_post_disarm() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(8, host_4k, PageRewatchConfig::Always).unwrap();
+        let owner = test_buf_prod(215);
+
+        let (tok_a, _) = ledger
+            .mark_gpu_producer_at(
+                owner,
+                GuestPAddr::ZERO,
+                ByteLen::new(256),
+                WritePos::new(WorkSeq::new(3), 1),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+        let (tok_b, _) = ledger
+            .mark_gpu_producer_at(
+                owner,
+                GuestPAddr::new(PAGE),
+                ByteLen::new(512),
+                WritePos::new(WorkSeq::new(3), 2),
+                GpuFenceSeq::new(1),
+            )
+            .unwrap();
+
+        let err = ledger.unregister_producer_owner(owner).unwrap_err();
+        assert_eq!(
+            err,
+            PageLedgerError::UnlandedProducerBytes {
+                owner,
+                remaining_bytes: ByteLen::new(768),
+            }
+        );
+        assert!(err.source().is_none());
+        assert!(err.to_string().contains("768 B"));
+        assert_eq!(
+            ledger.host_page_access(HostPageIndex::ZERO),
+            HostPageAccess::NoAccess
+        );
+        assert_eq!(
+            ledger.host_page_access(HostPageIndex::new(1)),
+            HostPageAccess::NoAccess
+        );
+
+        let _ = ledger
+            .disarm_gpu_producer(tok_a[0], WorkSeq::new(3), GpuFenceSeq::new(1))
+            .unwrap();
+        assert_eq!(
+            ledger.unregister_producer_owner(owner).unwrap_err(),
+            PageLedgerError::UnlandedProducerBytes {
+                owner,
+                remaining_bytes: ByteLen::new(512),
+            }
+        );
+
+        let _ = ledger
+            .disarm_gpu_producer(tok_b[0], WorkSeq::new(3), GpuFenceSeq::new(1))
+            .unwrap();
+        assert!(ledger.unregister_producer_owner(owner).unwrap().is_empty());
+        assert_eq!(ledger.counters().recovery_producer_discards, 0);
+        assert_eq!(ledger.recovery_discards(), []);
+    }
+
+    #[test]
+    fn prune_landed_write_pos_up_to_prunes_settled_idle_entries_and_retains_active_or_newer() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(8, host_4k, PageRewatchConfig::Always).unwrap();
+        let owner = test_img_prod(220);
+
+        ledger
+            .record_landed_write_pos(
+                GuestPAddr::ZERO,
+                ByteLen::new(128),
+                WritePos::new(WorkSeq::new(5), 1),
+            )
+            .unwrap();
+        ledger
+            .record_landed_write_pos(
+                GuestPAddr::new(PAGE),
+                ByteLen::new(128),
+                WritePos::new(WorkSeq::new(5), 2),
+            )
+            .unwrap();
+        ledger
+            .record_landed_write_pos(
+                GuestPAddr::new(2 * PAGE),
+                ByteLen::new(2 * PAGE),
+                WritePos::new(WorkSeq::new(4), 0),
+            )
+            .unwrap();
+        let (tok_p3, _) = ledger
+            .mark_gpu_producer_at(
+                owner,
+                GuestPAddr::new(3 * PAGE),
+                ByteLen::new(64),
+                WritePos::new(WorkSeq::new(6), 0),
+                GpuFenceSeq::new(2),
+            )
+            .unwrap();
+        assert_eq!(ledger.landed_write_pos_entry_count(), 3);
+
+        assert_eq!(
+            ledger.prune_landed_write_pos_up_to(WritePos::new(WorkSeq::new(5), 1)),
+            1
+        );
+        assert_eq!(ledger.landed_write_pos_entry_count(), 2);
+        assert_eq!(
+            ledger
+                .landed_write_pos_intervals_above(
+                    GuestPAddr::ZERO,
+                    ByteLen::new(128),
+                    WritePos::ZERO
+                )
+                .unwrap(),
+            Vec::new()
+        );
+        assert_eq!(
+            ledger
+                .landed_write_pos_intervals_above(
+                    GuestPAddr::new(PAGE),
+                    ByteLen::new(128),
+                    WritePos::new(WorkSeq::new(5), 1),
+                )
+                .unwrap(),
+            vec![(PAGE, PAGE + 128)]
+        );
+        assert_eq!(
+            ledger
+                .landed_write_pos_intervals_above(
+                    GuestPAddr::new(2 * PAGE),
+                    ByteLen::new(2 * PAGE),
+                    WritePos::ZERO,
+                )
+                .unwrap(),
+            vec![(2 * PAGE, 4 * PAGE)]
+        );
+
+        let _ = ledger
+            .disarm_gpu_producer(tok_p3[0], WorkSeq::new(6), GpuFenceSeq::new(2))
+            .unwrap();
+        assert_eq!(
+            ledger.prune_landed_write_pos_up_to(WritePos::new(WorkSeq::new(5), 2)),
+            2
+        );
+        assert_eq!(ledger.landed_write_pos_entry_count(), 0);
+        assert_eq!(
+            ledger.prune_landed_write_pos_up_to(WritePos::new(WorkSeq::new(9), 0)),
+            0
+        );
+    }
+
+    #[test]
+    fn prune_landed_write_pos_up_to_ignores_producers_on_other_pages() {
+        let host_4k = HostPageSize::new(4096).unwrap();
+        let mut ledger = PageLedger::new(8, host_4k, PageRewatchConfig::Always).unwrap();
+        let owner = test_img_prod(221);
+        let _ = ledger
+            .mark_gpu_producer_at(
+                owner,
+                GuestPAddr::ZERO,
+                ByteLen::new(64),
+                WritePos::new(WorkSeq::new(7), 0),
+                GpuFenceSeq::new(3),
+            )
+            .unwrap();
+        ledger
+            .record_landed_write_pos(
+                GuestPAddr::new(5 * PAGE),
+                ByteLen::new(64),
+                WritePos::new(WorkSeq::new(7), 1),
+            )
+            .unwrap();
+        assert_eq!(
+            ledger.prune_landed_write_pos_up_to(WritePos::new(WorkSeq::new(7), 1)),
+            1
+        );
+        assert_eq!(ledger.landed_write_pos_entry_count(), 0);
     }
 }

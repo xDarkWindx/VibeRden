@@ -27,7 +27,7 @@ const QNAN_BIT_F64: u64 = 0x0008_0000_0000_0000;
 const FRAC_MASK_F64: u64 = 0x000F_FFFF_FFFF_FFFF;
 const PAYLOAD_MASK_F64: u64 = 0x0007_FFFF_FFFF_FFFF;
 
-/// Rounding mode for `FRINT{N,P,M,Z,A,I}`.
+/// Rounding mode for `FRINT{N,P,M,Z,A,X,I}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FrintMode {
     TieEven,
@@ -1303,6 +1303,24 @@ pub(crate) fn frint_f64(bits: u64, mode: FrintMode, dn: bool) -> u64 {
     rounded.to_bits()
 }
 
+/// ARMv8-A `FRINTX` for binary32 respecting `mode` and `dn`, returning `(rounded, inexact)`.
+pub(crate) fn frint_exact_f32(bits: u32, mode: FrintMode, dn: bool) -> (u32, bool) {
+    if let Some(nan) = process_nan_1_f32(bits, dn) {
+        return (nan, false);
+    }
+    let rounded = frint_f32(bits, mode, dn);
+    (rounded, rounded != bits)
+}
+
+/// ARMv8-A `FRINTX` for binary64 respecting `mode` and `dn`, returning `(rounded, inexact)`.
+pub(crate) fn frint_exact_f64(bits: u64, mode: FrintMode, dn: bool) -> (u64, bool) {
+    if let Some(nan) = process_nan_1_f64(bits, dn) {
+        return (nan, false);
+    }
+    let rounded = frint_f64(bits, mode, dn);
+    (rounded, rounded != bits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1892,5 +1910,183 @@ mod tests {
         assert_eq!(fma_f64(qnan_d, pinf_d, one_d, RN, false), qnan_d);
         assert_eq!(fma_f64(qnan_d, one_d, pinf_d, RN, false), qnan_d);
         assert_eq!(fma_f64(qnan_d, one_d, p0_d, RN, true), DEFAULT_NAN_F64);
+    }
+
+    #[test]
+    fn frint_exact_f32_rounding_inexact_and_nan() {
+        // Non-integers across all 4 IEEE rounding modes -> inexact = true
+        for (mode, cases) in [
+            (
+                FrintMode::TieEven,
+                [
+                    (1.25f32, 1.0f32),
+                    (1.75, 2.0),
+                    (-1.25, -1.0),
+                    (-1.75, -2.0),
+                    (-0.25, -0.0),
+                ],
+            ),
+            (
+                FrintMode::PlusInfinity,
+                [
+                    (1.25, 2.0),
+                    (1.75, 2.0),
+                    (-1.25, -1.0),
+                    (-1.75, -1.0),
+                    (-0.25, -0.0),
+                ],
+            ),
+            (
+                FrintMode::MinusInfinity,
+                [
+                    (1.25, 1.0),
+                    (1.75, 1.0),
+                    (-1.25, -2.0),
+                    (-1.75, -2.0),
+                    (-0.25, -1.0),
+                ],
+            ),
+            (
+                FrintMode::Zero,
+                [
+                    (1.25, 1.0),
+                    (1.75, 1.0),
+                    (-1.25, -1.0),
+                    (-1.75, -1.0),
+                    (-0.25, -0.0),
+                ],
+            ),
+        ] {
+            for (input, want) in cases {
+                assert_eq!(
+                    frint_exact_f32(input.to_bits(), mode, false),
+                    (want.to_bits(), true)
+                );
+            }
+        }
+
+        // Exact integers, signed zeros, and +/-Inf -> inexact = false
+        for mode in [
+            FrintMode::TieEven,
+            FrintMode::PlusInfinity,
+            FrintMode::MinusInfinity,
+            FrintMode::Zero,
+        ] {
+            for val in [2.0f32, -3.0, 0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY] {
+                assert_eq!(
+                    frint_exact_f32(val.to_bits(), mode, false),
+                    (val.to_bits(), false)
+                );
+            }
+        }
+
+        // qNaN and sNaN with DN=0 and DN=1 never report inexact
+        let qnan_s = 0x7FC1_2345u32;
+        let snan_s = 0x7F80_0123u32;
+        assert_eq!(
+            frint_exact_f32(qnan_s, FrintMode::TieEven, false),
+            (qnan_s, false)
+        );
+        assert_eq!(
+            frint_exact_f32(qnan_s, FrintMode::TieEven, true),
+            (DEFAULT_NAN_F32, false)
+        );
+        assert_eq!(
+            frint_exact_f32(snan_s, FrintMode::TieEven, false),
+            (snan_s | QNAN_BIT_F32, false)
+        );
+        assert_eq!(
+            frint_exact_f32(snan_s, FrintMode::TieEven, true),
+            (DEFAULT_NAN_F32, false)
+        );
+    }
+
+    #[test]
+    fn frint_exact_f64_rounding_inexact_and_nan() {
+        // Non-integers across all 4 IEEE rounding modes -> inexact = true
+        for (mode, cases) in [
+            (
+                FrintMode::TieEven,
+                [
+                    (1.25f64, 1.0f64),
+                    (1.75, 2.0),
+                    (-1.25, -1.0),
+                    (-1.75, -2.0),
+                    (-0.25, -0.0),
+                ],
+            ),
+            (
+                FrintMode::PlusInfinity,
+                [
+                    (1.25, 2.0),
+                    (1.75, 2.0),
+                    (-1.25, -1.0),
+                    (-1.75, -1.0),
+                    (-0.25, -0.0),
+                ],
+            ),
+            (
+                FrintMode::MinusInfinity,
+                [
+                    (1.25, 1.0),
+                    (1.75, 1.0),
+                    (-1.25, -2.0),
+                    (-1.75, -2.0),
+                    (-0.25, -1.0),
+                ],
+            ),
+            (
+                FrintMode::Zero,
+                [
+                    (1.25, 1.0),
+                    (1.75, 1.0),
+                    (-1.25, -1.0),
+                    (-1.75, -1.0),
+                    (-0.25, -0.0),
+                ],
+            ),
+        ] {
+            for (input, want) in cases {
+                assert_eq!(
+                    frint_exact_f64(input.to_bits(), mode, false),
+                    (want.to_bits(), true)
+                );
+            }
+        }
+
+        // Exact integers, signed zeros, and +/-Inf -> inexact = false
+        for mode in [
+            FrintMode::TieEven,
+            FrintMode::PlusInfinity,
+            FrintMode::MinusInfinity,
+            FrintMode::Zero,
+        ] {
+            for val in [2.0f64, -3.0, 0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(
+                    frint_exact_f64(val.to_bits(), mode, false),
+                    (val.to_bits(), false)
+                );
+            }
+        }
+
+        // qNaN and sNaN with DN=0 and DN=1 never report inexact
+        let qnan_d = 0x7FF9_1234_5678_9ABCu64;
+        let snan_d = 0x7FF0_0000_0000_0777u64;
+        assert_eq!(
+            frint_exact_f64(qnan_d, FrintMode::TieEven, false),
+            (qnan_d, false)
+        );
+        assert_eq!(
+            frint_exact_f64(qnan_d, FrintMode::TieEven, true),
+            (DEFAULT_NAN_F64, false)
+        );
+        assert_eq!(
+            frint_exact_f64(snan_d, FrintMode::TieEven, false),
+            (snan_d | QNAN_BIT_F64, false)
+        );
+        assert_eq!(
+            frint_exact_f64(snan_d, FrintMode::TieEven, true),
+            (DEFAULT_NAN_F64, false)
+        );
     }
 }

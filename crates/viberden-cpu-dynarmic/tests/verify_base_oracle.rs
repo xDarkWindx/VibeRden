@@ -558,3 +558,230 @@ fn verify_base_ic_ivau_and_cache_invalidation_d3() {
     );
     assert_eq!(env.memory().written_bytes().len(), 4);
 }
+
+#[expect(clippy::expect_used, reason = "integration test helper")]
+fn make_data_harness(
+    insns: &[u32],
+    initial_ctx: &CpuContext,
+    initial_data: Option<(GuestVAddr, &[u8])>,
+) -> (
+    ExclusiveMonitor,
+    InterpOracleHarness<DynarmicA64<OracleEnv>>,
+) {
+    let mut mem = OracleMemory::new();
+    mem.map_page(BASE_PC, PagePerms::RX);
+    mem.map_page(GuestVAddr::new(0x2000), PagePerms::RW);
+    mem.load_insns(BASE_PC, insns).expect("load_insns");
+    if let Some((addr, bytes)) = initial_data {
+        mem.load_bytes(addr, bytes).expect("load_bytes");
+    }
+    let (mon, jit) = make_verify_core(0);
+    let harness =
+        DifferentialHarness::with_interp(jit, mem, initial_ctx, 500, ComparePolicy::x64_verify())
+            .expect("harness init");
+    (mon, harness)
+}
+
+#[test]
+fn verify_base_ordered_load_store_alignment_b1() {
+    // All ordered loads/stores at misaligned X1 = 0x2001 MUST fault Alignment with PC = 0x1000,
+    // X0 = 42 intact, and 0 bytes written.
+    let misaligned_cases: [(u32, u64, MemoryAccessKind); 9] = [
+        (0xC89F_FC20, 8, MemoryAccessKind::Write), // STLR  X0, [X1]
+        (0xC8DF_FC20, 8, MemoryAccessKind::Read),  // LDAR  X0, [X1]
+        (0x489F_FC20, 2, MemoryAccessKind::Write), // STLRH W0, [X1]
+        (0x889F_FC20, 4, MemoryAccessKind::Write), // STLR  W0, [X1]
+        (0x48DF_FC20, 2, MemoryAccessKind::Read),  // LDARH W0, [X1]
+        (0x88DF_FC20, 4, MemoryAccessKind::Read),  // LDAR  W0, [X1]
+        (0xC89F_7C20, 8, MemoryAccessKind::Write), // STLLR X0, [X1]
+        (0xC8DF_7C20, 8, MemoryAccessKind::Read),  // LDLAR X0, [X1]
+        (0xF8BF_C020, 8, MemoryAccessKind::Read),  // LDAPR X0, [X1]
+    ];
+
+    for (opcode, size, access) in misaligned_cases {
+        let mut ctx = CpuContext {
+            pc: BASE_PC,
+            ..CpuContext::default()
+        };
+        ctx.x[0] = 42;
+        ctx.x[1] = 0x2001;
+        let (_mon, mut h) = make_data_harness(&[opcode], &ctx, None);
+        let halt = h.step_once().expect("ordered misaligned fault must match");
+        assert_eq!(
+            halt,
+            HaltReason::MemoryFault {
+                pc: BASE_PC,
+                fault: CpuMemoryFault {
+                    addr: GuestVAddr::new(0x2001),
+                    size: ByteLen::new(size),
+                    access,
+                    kind: MemoryFaultKind::Alignment,
+                },
+            }
+        );
+        let cand_ctx = h.candidate().context().expect("cand context");
+        assert_eq!(cand_ctx.pc, BASE_PC);
+        assert_eq!(cand_ctx.x[0], 42);
+        assert!(h.ref_env().memory().written_bytes().is_empty());
+        assert!(h.cand_env().memory().written_bytes().is_empty());
+    }
+
+    // Aligned ordered loads/stores: STLR/LDAR (16/32/64), STLLR/LDLAR, and LDAPR.
+    #[rustfmt::skip]
+    let aligned_insns: [u32; 9] = [
+        0xC89F_FC20, // STLR  X0, [X1]
+        0xC8DF_FC22, // LDAR  X2, [X1]
+        0x889F_FC23, // STLR  W3, [X1]
+        0x88DF_FC24, // LDAR  W4, [X1]
+        0x489F_FC25, // STLRH W5, [X1]
+        0x48DF_FC26, // LDARH W6, [X1]
+        0xC89F_7C27, // STLLR X7, [X1]
+        0xC8DF_7C28, // LDLAR X8, [X1]
+        0xF8BF_C029, // LDAPR X9, [X1]
+    ];
+    let mut aligned_ctx = CpuContext {
+        pc: BASE_PC,
+        ..CpuContext::default()
+    };
+    aligned_ctx.x[0] = 0x0123_4567_89AB_CDEF;
+    aligned_ctx.x[1] = 0x2008;
+    aligned_ctx.x[3] = 0xDEAD_BEEF;
+    aligned_ctx.x[5] = 0xCAFE;
+    aligned_ctx.x[7] = 0x1122_3344_5566_7788;
+    let (_mon2, mut h_aligned) = make_data_harness(&aligned_insns, &aligned_ctx, None);
+    let sum = h_aligned
+        .run_steps(9)
+        .expect("aligned ordered loads/stores must match");
+    assert_eq!(sum.compared_steps, 9);
+    assert_eq!(sum.final_halt, HaltReason::StepComplete);
+}
+
+#[test]
+fn verify_base_load_store_and_unaligned_normal_d19() {
+    // Aligned STR/LDR/STP/LDP + unaligned normal STR/LDR at 0x2001 (must NOT fault).
+    #[rustfmt::skip]
+    let insns: [u32; 6] = [
+        0xF900_0020, // STR X0, [X1]         (aligned 0x2010)
+        0xF940_0022, // LDR X2, [X1]
+        0xA900_0820, // STP X0, X2, [X1]
+        0xA940_1023, // LDP X3, X4, [X1]
+        0xF900_00A0, // STR X0, [X5]         (unaligned 0x2001 -> must NOT fault)
+        0xF940_00A6, // LDR X6, [X5]
+    ];
+    let mut ctx = CpuContext {
+        pc: BASE_PC,
+        ..CpuContext::default()
+    };
+    ctx.x[0] = 0x1122_3344_5566_7788;
+    ctx.x[1] = 0x2010;
+    ctx.x[5] = 0x2001;
+
+    let (_mon, mut h) = make_data_harness(&insns, &ctx, None);
+    let sum = h
+        .run_steps(6)
+        .expect("normal aligned and unaligned load/store must match");
+    assert_eq!(sum.compared_steps, 6);
+    assert_eq!(sum.final_halt, HaltReason::StepComplete);
+    assert_eq!(h.candidate().context().unwrap().x[6], 0x1122_3344_5566_7788);
+}
+
+#[test]
+fn verify_base_llsc_cas_and_lse_aligned_d19() {
+    // 1. LL/SC: LDXR/STXR (commit), LDXR/CLREX/STXR (fail), LDXP/STXP (128-bit commit).
+    #[rustfmt::skip]
+    let llsc_insns: [u32; 7] = [
+        0xC85F_7C20, // LDXR X0, [X1]
+        0xC804_7C22, // STXR W4, X2, [X1]    -> succeeds (W4 == 0)
+        0xC85F_7C20, // LDXR X0, [X1]
+        0xD503_3F5F, // CLREX
+        0xC807_7C23, // STXR W7, X3, [X1]    -> fails (W7 == 1)
+        0xC87F_0820, // LDXP X0, X2, [X1]
+        0xC824_1825, // STXP W4, X5, X6, [X1] -> succeeds (W4 == 0)
+    ];
+    let mut llsc_ctx = CpuContext {
+        pc: BASE_PC,
+        ..CpuContext::default()
+    };
+    llsc_ctx.x[1] = 0x2010;
+    llsc_ctx.x[2] = 0xAAAA_BBBB_CCCC_DDDD;
+    llsc_ctx.x[3] = 0x9999_8888_7777_6666;
+    llsc_ctx.x[5] = 0x0102_0304_0506_0708;
+    llsc_ctx.x[6] = 0x090A_0B0C_0D0E_0F10;
+    let init_16 = [
+        0x11_u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+        0xFF, 0x00,
+    ];
+    let (_mon1, mut h_llsc) = make_data_harness(
+        &llsc_insns,
+        &llsc_ctx,
+        Some((GuestVAddr::new(0x2010), &init_16)),
+    );
+    let sum_llsc = h_llsc.run_steps(7).expect("LL/SC lock-step must match");
+    assert_eq!(sum_llsc.compared_steps, 7);
+
+    // 2. CAS match and mismatch.
+    let mut cas_ctx = CpuContext {
+        pc: BASE_PC,
+        ..CpuContext::default()
+    };
+    cas_ctx.x[0] = 0x1122_3344_5566_7788; // matches initial memory
+    cas_ctx.x[1] = 0x2020;
+    cas_ctx.x[2] = 0xCAFE_BABE_DEAD_BEEF;
+    cas_ctx.x[3] = 0x0000_0000_0000_0001; // mismatches after swap
+    cas_ctx.x[4] = 0xFFFF_FFFF_FFFF_FFFF;
+    let (_mon2, mut h_cas) = make_data_harness(
+        &[
+            0xC8A0_7C22, // CAS X0, X2, [X1] (match -> writes X2)
+            0xC8A3_7C24, // CAS X3, X4, [X1] (mismatch -> X3 receives old, no write)
+        ],
+        &cas_ctx,
+        Some((
+            GuestVAddr::new(0x2020),
+            &0x1122_3344_5566_7788_u64.to_le_bytes(),
+        )),
+    );
+    let sum_cas = h_cas
+        .run_steps(2)
+        .expect("CAS match/mismatch lock-step must match");
+    assert_eq!(sum_cas.compared_steps, 2);
+
+    // 3. LSE aligned: SWP, LDADD, LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN.
+    #[rustfmt::skip]
+    let lse_insns: [u32; 9] = [
+        0xF820_8022, // SWP    X0, X2, [X1]
+        0xF823_0024, // LDADD  X3, X4, [X1]
+        0xF825_1026, // LDCLR  X5, X6, [X1]
+        0xF827_2028, // LDEOR  X7, X8, [X1]
+        0xF829_302A, // LDSET  X9, X10, [X1]
+        0xF82B_402C, // LDSMAX X11, X12, [X1]
+        0xF82D_502E, // LDSMIN X13, X14, [X1]
+        0xF82F_6030, // LDUMAX X15, X16, [X1]
+        0xF831_7032, // LDUMIN X17, X18, [X1]
+    ];
+    let mut lse_ctx = CpuContext {
+        pc: BASE_PC,
+        ..CpuContext::default()
+    };
+    lse_ctx.x[0] = 0x0000_0000_0000_00F0;
+    lse_ctx.x[1] = 0x2030;
+    lse_ctx.x[3] = 0x15;
+    lse_ctx.x[5] = 0x0F;
+    lse_ctx.x[7] = 0xAA;
+    lse_ctx.x[9] = 0x05;
+    lse_ctx.x[11] = (-10_i64).cast_unsigned();
+    lse_ctx.x[13] = (-20_i64).cast_unsigned();
+    lse_ctx.x[15] = 0x8000_0000_0000_0000;
+    lse_ctx.x[17] = 0x0000_0000_0000_0077;
+    let (_mon3, mut h_lse) = make_data_harness(
+        &lse_insns,
+        &lse_ctx,
+        Some((
+            GuestVAddr::new(0x2030),
+            &0x0102_0304_0506_0708_u64.to_le_bytes(),
+        )),
+    );
+    let sum_lse = h_lse
+        .run_steps(9)
+        .expect("LSE aligned lock-step must match");
+    assert_eq!(sum_lse.compared_steps, 9);
+}

@@ -309,24 +309,56 @@ impl CpuEnv for TestJitEnv {
     }
 
     fn read_exclusive_u16(&mut self, addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+        if (addr.get() & 1) != 0 {
+            return Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(2),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Alignment,
+            });
+        }
         let v = self.read_u16(addr)?;
         self.exclusive_reservation = Some((addr.get(), 2));
         Ok(v)
     }
 
     fn read_exclusive_u32(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+        if (addr.get() & 3) != 0 {
+            return Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Alignment,
+            });
+        }
         let v = self.read_u32(addr)?;
         self.exclusive_reservation = Some((addr.get(), 4));
         Ok(v)
     }
 
     fn read_exclusive_u64(&mut self, addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+        if (addr.get() & 7) != 0 {
+            return Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(8),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Alignment,
+            });
+        }
         let v = self.read_u64(addr)?;
         self.exclusive_reservation = Some((addr.get(), 8));
         Ok(v)
     }
 
     fn read_exclusive_u128(&mut self, addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+        if (addr.get() & 15) != 0 {
+            return Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(16),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Alignment,
+            });
+        }
         let v = self.read_u128(addr)?;
         self.exclusive_reservation = Some((addr.get(), 16));
         Ok(v)
@@ -1476,4 +1508,91 @@ fn real_jit_d3_self_modifying_code_ic_ivau_recompiles_in_run_and_step() {
             GuestVAddr::new(0x1100)
         )]
     );
+}
+
+#[test]
+fn real_jit_b1_ordered_and_lse_alignment_faults() {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, 0);
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+
+    let mut env = TestJitEnv::new(200);
+    env.map_page(0x1000, PagePerms::RWX);
+    env.map_page(0x2000, PagePerms::RW);
+    env.write_raw_bytes(0x2000, &0xAAAA_BBBB_CCCC_DDDD_u64.to_le_bytes());
+    env.write_raw_bytes(0x2008, &0x1111_2222_3333_4444_u64.to_le_bytes());
+
+    // 1. STLR X0, [X1] (0xC89F_FC20) at X1 = 0x2001 -> MemoryFault(Alignment, Write), PC intact, 0 bytes written.
+    env.write_insns(0x1000, &[0xC89F_FC20]);
+    let mut ctx = CpuContext {
+        pc: GuestVAddr::new(0x1000),
+        ..CpuContext::default()
+    };
+    ctx.x[0] = 42;
+    ctx.x[1] = 0x2001;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(
+        core.step(&mut env),
+        HaltReason::MemoryFault {
+            pc: GuestVAddr::new(0x1000),
+            fault: CpuMemoryFault {
+                addr: GuestVAddr::new(0x2001),
+                size: ByteLen::new(8),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::Alignment,
+            },
+        }
+    );
+    assert_eq!(core.context().unwrap().pc, GuestVAddr::new(0x1000));
+    assert_eq!(env.read_raw_u64(0x2000), 0xAAAA_BBBB_CCCC_DDDD);
+    assert_eq!(env.read_raw_u64(0x2008), 0x1111_2222_3333_4444);
+
+    // 2. LDAR X0, [X1] (0xC8DF_FC20) at X1 = 0x2001 -> MemoryFault(Alignment, Read), PC and X0 intact.
+    env.write_insns(0x1010, &[0xC8DF_FC20]);
+    ctx.pc = GuestVAddr::new(0x1010);
+    ctx.x[0] = 42;
+    ctx.x[1] = 0x2001;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(
+        core.step(&mut env),
+        HaltReason::MemoryFault {
+            pc: GuestVAddr::new(0x1010),
+            fault: CpuMemoryFault {
+                addr: GuestVAddr::new(0x2001),
+                size: ByteLen::new(8),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Alignment,
+            },
+        }
+    );
+    let after_ldar = core.context().unwrap();
+    assert_eq!(after_ldar.pc, GuestVAddr::new(0x1010));
+    assert_eq!(after_ldar.x[0], 42);
+
+    // 3. LDADD X0, X2, [X1] (0xF820_0022) at X1 = 0x2001 -> MemoryFault(Alignment, Read), PC intact, 0 bytes written.
+    env.write_insns(0x1020, &[0xF820_0022]);
+    ctx.pc = GuestVAddr::new(0x1020);
+    ctx.x[0] = 7;
+    ctx.x[1] = 0x2001;
+    ctx.x[2] = 99;
+    core.set_context(&ctx).unwrap();
+    assert_eq!(
+        core.step(&mut env),
+        HaltReason::MemoryFault {
+            pc: GuestVAddr::new(0x1020),
+            fault: CpuMemoryFault {
+                addr: GuestVAddr::new(0x2001),
+                size: ByteLen::new(8),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Alignment,
+            },
+        }
+    );
+    let after_ldadd = core.context().unwrap();
+    assert_eq!(after_ldadd.pc, GuestVAddr::new(0x1020));
+    assert_eq!(after_ldadd.x[2], 99);
+    assert_eq!(env.read_raw_u64(0x2000), 0xAAAA_BBBB_CCCC_DDDD);
+    assert_eq!(env.read_raw_u64(0x2008), 0x1111_2222_3333_4444);
 }

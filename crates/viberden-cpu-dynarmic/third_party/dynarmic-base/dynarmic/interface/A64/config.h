@@ -112,6 +112,10 @@ struct UserCallbacks {
     virtual void MemoryWrite(VAddr vaddr, std::uint64_t value, std::size_t size) = 0;
     virtual void MemoryWrite128(VAddr vaddr, Vector value) = 0;
 
+    // Ordered loads/stores (LDAR/STLR/LDLAR/STLLR/LDAPR): require natural alignment per ARMv8-A.
+    virtual std::uint64_t MemoryReadOrdered(VAddr vaddr, std::size_t size) { return MemoryRead(vaddr, size); }
+    virtual void MemoryWriteOrdered(VAddr vaddr, std::uint64_t value, std::size_t size) { MemoryWrite(vaddr, value, size); }
+
     // Writes through these callbacks may not be aligned.
     virtual bool MemoryWriteExclusive8(VAddr /*vaddr*/, std::uint8_t /*value*/, std::uint8_t /*expected*/) { return false; }
     virtual bool MemoryWriteExclusive16(VAddr /*vaddr*/, std::uint16_t /*value*/, std::uint16_t /*expected*/) { return false; }

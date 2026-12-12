@@ -99,7 +99,15 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
             ctx.reg_alloc.HostCall(code, inst, {}, args[1]);
             code.mov(code.ABI_PARAM3.cvt32(), bitsize / CHAR_BIT);
             if (ordered) code.mfence();
-            Devirtualize<callback>(conf.callbacks).EmitCall(code);
+            if constexpr (std::is_same_v<AxxUserConfig, A64::UserConfig>) {
+                if (ordered) {
+                    Devirtualize<&A64::UserCallbacks::MemoryReadOrdered>(conf.callbacks).EmitCall(code);
+                } else {
+                    Devirtualize<callback>(conf.callbacks).EmitCall(code);
+                }
+            } else {
+                Devirtualize<callback>(conf.callbacks).EmitCall(code);
+            }
             code.ZeroExtendFrom(bitsize, code.ABI_RETURN);
         }
         EmitCheckMemoryAbort(ctx, inst);
@@ -126,6 +134,13 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         bool require_abort_handling = false;
         const auto src_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
 
+        if constexpr (std::is_same_v<AxxUserConfig, A64::UserConfig> && bitsize > 8) {
+            if (ordered) {
+                code.test(vaddr, static_cast<u32>((bitsize / CHAR_BIT) - 1));
+                code.jnz(*abort, code.T_NEAR);
+            }
+        }
+
         const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
 
         ctx.deferred_emits.emplace_back([=, this, &ctx] {
@@ -141,6 +156,12 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         // Use page table
         ASSERT(conf.page_table);
         const auto src_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
+        if constexpr (std::is_same_v<AxxUserConfig, A64::UserConfig> && bitsize > 8) {
+            if (ordered) {
+                code.test(vaddr, static_cast<u32>((bitsize / CHAR_BIT) - 1));
+                code.jnz(*abort, code.T_NEAR);
+            }
+        }
         EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
 
         ctx.deferred_emits.emplace_back([=, this, &ctx] {
@@ -177,7 +198,15 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
             // { this, vaddr, value, size }
             ctx.reg_alloc.HostCall(code, nullptr, {}, args[1], args[2]);
             code.mov(code.ABI_PARAM4.cvt32(), bitsize / CHAR_BIT);
-            Devirtualize<callback>(conf.callbacks).EmitCall(code);
+            if constexpr (std::is_same_v<AxxUserConfig, A64::UserConfig>) {
+                if (ordered) {
+                    Devirtualize<&A64::UserCallbacks::MemoryWriteOrdered>(conf.callbacks).EmitCall(code);
+                } else {
+                    Devirtualize<callback>(conf.callbacks).EmitCall(code);
+                }
+            } else {
+                Devirtualize<callback>(conf.callbacks).EmitCall(code);
+            }
         }
         if (ordered) code.mfence();
         EmitCheckMemoryAbort(ctx, inst);
@@ -206,6 +235,13 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
         bool require_abort_handling = false;
         const auto dest_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling);
 
+        if constexpr (std::is_same_v<AxxUserConfig, A64::UserConfig> && bitsize > 8) {
+            if (ordered) {
+                code.test(vaddr, static_cast<u32>((bitsize / CHAR_BIT) - 1));
+                code.jnz(*abort, code.T_NEAR);
+            }
+        }
+
         const auto location = EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
 
         ctx.deferred_emits.emplace_back([=, this, &ctx] {
@@ -221,6 +257,12 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
         // Use page table
         ASSERT(conf.page_table);
         const auto dest_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
+        if constexpr (std::is_same_v<AxxUserConfig, A64::UserConfig> && bitsize > 8) {
+            if (ordered) {
+                code.test(vaddr, static_cast<u32>((bitsize / CHAR_BIT) - 1));
+                code.jnz(*abort, code.T_NEAR);
+            }
+        }
         EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
 
         ctx.deferred_emits.emplace_back([=, this, &ctx] {

@@ -9,6 +9,7 @@
 #include <array>
 #include <initializer_list>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 #include <fmt/format.h>
@@ -120,11 +121,23 @@ void A64EmitX64::GenFastmemFallbacks() {
         {32, Devirtualize<&A64::UserCallbacks::MemoryRead>(conf.callbacks)},
         {64, Devirtualize<&A64::UserCallbacks::MemoryRead>(conf.callbacks)},
     }};
+    const std::array<std::pair<size_t, ArgCallback>, 4> read_ordered_callbacks{{
+        {8, Devirtualize<&A64::UserCallbacks::MemoryReadOrdered>(conf.callbacks)},
+        {16, Devirtualize<&A64::UserCallbacks::MemoryReadOrdered>(conf.callbacks)},
+        {32, Devirtualize<&A64::UserCallbacks::MemoryReadOrdered>(conf.callbacks)},
+        {64, Devirtualize<&A64::UserCallbacks::MemoryReadOrdered>(conf.callbacks)},
+    }};
     const std::array<std::pair<size_t, ArgCallback>, 4> write_callbacks{{
         {8, Devirtualize<&A64::UserCallbacks::MemoryWrite>(conf.callbacks)},
         {16, Devirtualize<&A64::UserCallbacks::MemoryWrite>(conf.callbacks)},
         {32, Devirtualize<&A64::UserCallbacks::MemoryWrite>(conf.callbacks)},
         {64, Devirtualize<&A64::UserCallbacks::MemoryWrite>(conf.callbacks)},
+    }};
+    const std::array<std::pair<size_t, ArgCallback>, 4> write_ordered_callbacks{{
+        {8, Devirtualize<&A64::UserCallbacks::MemoryWriteOrdered>(conf.callbacks)},
+        {16, Devirtualize<&A64::UserCallbacks::MemoryWriteOrdered>(conf.callbacks)},
+        {32, Devirtualize<&A64::UserCallbacks::MemoryWriteOrdered>(conf.callbacks)},
+        {64, Devirtualize<&A64::UserCallbacks::MemoryWriteOrdered>(conf.callbacks)},
     }};
     const std::array<std::pair<size_t, ArgCallback>, 4> exclusive_write_callbacks{{
         {8, Devirtualize<&A64::UserCallbacks::MemoryWriteExclusive8>(conf.callbacks)},
@@ -200,7 +213,7 @@ void A64EmitX64::GenFastmemFallbacks() {
                     continue;
                 }
 
-                for (const auto& [bitsize, callback] : read_callbacks) {
+                for (const auto& [bitsize, callback] : (ordered ? read_ordered_callbacks : read_callbacks)) {
                     code.align();
                     read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
                     ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(value_idx));
@@ -220,7 +233,7 @@ void A64EmitX64::GenFastmemFallbacks() {
                     PerfMapRegister(read_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)], code.getCurr(), fmt::format("a64_read_fallback_{}", bitsize));
                 }
 
-                for (const auto& [bitsize, callback] : write_callbacks) {
+                for (const auto& [bitsize, callback] : (ordered ? write_ordered_callbacks : write_callbacks)) {
                     code.align();
                     write_fallbacks[std::make_tuple(ordered, bitsize, vaddr_idx, value_idx)] = code.getCurr<void (*)()>();
                     ABI_PushCallerSaveRegistersAndAdjustStack(code);

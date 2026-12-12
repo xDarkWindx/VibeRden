@@ -316,6 +316,32 @@ struct ViberdenDynarmicHandle final : Dynarmic::A64::UserCallbacks {
         }
     }
 
+    std::uint64_t MemoryReadOrdered(Dynarmic::A64::VAddr vaddr, std::size_t size) override {
+        if (size > 1 && (vaddr & (size - 1)) != 0) {
+            ViberdenMemoryFaultOut fault{};
+            fault.addr = vaddr;
+            fault.size = static_cast<uint64_t>(size);
+            fault.access = VIBERDEN_MEM_ACCESS_READ;
+            fault.kind = VIBERDEN_MEM_FAULT_ALIGNMENT;
+            SignalMemoryFault(fault);
+            return 0;
+        }
+        return MemoryRead(vaddr, size);
+    }
+
+    void MemoryWriteOrdered(Dynarmic::A64::VAddr vaddr, std::uint64_t value, std::size_t size) override {
+        if (size > 1 && (vaddr & (size - 1)) != 0) {
+            ViberdenMemoryFaultOut fault{};
+            fault.addr = vaddr;
+            fault.size = static_cast<uint64_t>(size);
+            fault.access = VIBERDEN_MEM_ACCESS_WRITE;
+            fault.kind = VIBERDEN_MEM_FAULT_ALIGNMENT;
+            SignalMemoryFault(fault);
+            return;
+        }
+        MemoryWrite(vaddr, value, size);
+    }
+
     std::uint8_t MemoryReadExclusive8(Dynarmic::A64::VAddr vaddr) override {
         uint8_t v = 0;
         ViberdenMemoryFaultOut fault{};

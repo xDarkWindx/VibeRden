@@ -3,7 +3,7 @@
 //! Register word offsets verified against `Vibeden/src/video_core/engines/maxwell_3d.h` and
 //! `NVIDIA/open-gpu-doc/classes/3d/clb197.h`.
 
-use viberden_hw_spec::maxwell::MaxwellEngineClass;
+use viberden_hw_spec::maxwell::{MaxwellEngineClass, MaxwellSpecError};
 use viberden_memory_model::WritePos;
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, ImageHandle};
 
@@ -16,8 +16,8 @@ use super::{
     LOAD_MME_START_ADDRESS_RAM, LOAD_MME_START_ADDRESS_RAM_POINTER, MAXWELL_3D_DIRTY_WORDS,
     MAXWELL_3D_REG_COUNT, MAXWELL_3D_SHADOW_RAM_CONTROL, MME_MACRO_COUNT, MaxwellFrontError,
     MaxwellMmeState, MmeEmittedMethod, MmeLimits, RegisterBank, ShadowRamControl,
-    block_linear_footprint_bytes, combine_gpu_va_40, make_gpu_range,
-    reg_file::Maxwell3dProvisionalView,
+    block_linear_footprint_bytes, combine_gpu_va_40, depth_format_bpp, make_gpu_range,
+    reg_file::Maxwell3dProvisionalView, render_target_format_bpp,
 };
 
 /// Maxwell 3D (`0xB197`) register word offsets (`byte_offset / 4`, verified in `maxwell_3d.h`).
@@ -615,7 +615,8 @@ impl Maxwell3dEngine {
                 } else {
                     let first = self.regs.read(maxwell3d_reg::VERTEX_BUFFER_FIRST);
                     let count = self.regs.read(maxwell3d_reg::VERTEX_BUFFER_COUNT);
-                    self.decode_draw_arrays(pos, channel, first, count, self.active_topology())?
+                    let topology = self.active_topology()?;
+                    self.decode_draw_arrays(pos, channel, first, count, topology)?
                 };
                 out.push(op);
             }
@@ -666,14 +667,24 @@ impl Maxwell3dEngine {
         Ok(())
     }
 
-    fn active_topology(&self) -> u32 {
+    fn active_topology(&self) -> Result<u32, MaxwellFrontError> {
         let control = self.regs.read(maxwell3d_reg::PRIMITIVE_TOPOLOGY_CONTROL);
-        let override_topo = self.regs.read(maxwell3d_reg::TOPOLOGY_OVERRIDE);
-        if control == 1 && override_topo != 0 {
-            override_topo
-        } else {
-            self.regs.read(maxwell3d_reg::DRAW_BEGIN) & 0xFFFF
+        if control == 1 {
+            let override_topo = self.regs.read(maxwell3d_reg::TOPOLOGY_OVERRIDE);
+            return match override_topo {
+                0x0 => Ok(self.regs.read(maxwell3d_reg::DRAW_BEGIN) & 0xFFFF),
+                0x1 => Ok(0x0),
+                0x2 => Ok(0x1),
+                0x3..=0x5 | 0xA..=0xE => Ok(override_topo),
+                _ => Err(MaxwellFrontError::Spec(
+                    MaxwellSpecError::InvalidEnumField {
+                        field: "topology_override",
+                        raw: override_topo,
+                    },
+                )),
+            };
         }
+        Ok(self.regs.read(maxwell3d_reg::DRAW_BEGIN) & 0xFFFF)
     }
 
     fn decode_clear_surface(
@@ -818,7 +829,7 @@ impl Maxwell3dEngine {
         let index_buffer =
             make_gpu_range("maxwell3d_index_buffer", start_va, ByteLen::new(ib_len))?;
 
-        let state = self.capture_draw_state(self.active_topology())?;
+        let state = self.capture_draw_state(self.active_topology()?)?;
         let mut reads = state.vertex_buffers.clone();
         reads.push(index_buffer);
         let bound = collect_attachments(&state);
@@ -888,17 +899,11 @@ impl Maxwell3dEngine {
             .unwrap_or(0)
             .min(NUM_RENDER_TARGETS);
         let mut render_targets = Vec::new();
-        if rt_count == 0 {
-            if let Some(rt0) = self.decode_rt(0)? {
-                render_targets.push(rt0);
-            }
-        } else {
-            for i in 0..rt_count {
-                let shift = 4_u32.wrapping_add(u32::try_from(i).unwrap_or(0).wrapping_mul(3));
-                let [slot, _, _, _] = (rt_ctrl.wrapping_shr(shift) & 0x7).to_le_bytes();
-                if let Some(rt) = self.decode_rt(slot)? {
-                    render_targets.push(rt);
-                }
+        for i in 0..rt_count {
+            let shift = 4_u32.wrapping_add(u32::try_from(i).unwrap_or(0).wrapping_mul(3));
+            let [slot, _, _, _] = (rt_ctrl.wrapping_shr(shift) & 0x7).to_le_bytes();
+            if let Some(rt) = self.decode_rt(slot)? {
+                render_targets.push(rt);
             }
         }
 
@@ -1034,10 +1039,16 @@ impl Maxwell3dEngine {
         if address.get() == 0 || format == 0 || width == 0 || height == 0 {
             return Ok(None);
         }
+        let bpp = render_target_format_bpp(format).ok_or(MaxwellFrontError::Spec(
+            MaxwellSpecError::InvalidEnumField {
+                field: "render_target_format",
+                raw: format,
+            },
+        ))?;
         let tile_mode = self.regs.read(base.wrapping_add(5));
         let depth = low_u16(self.regs.read(base.wrapping_add(6))).max(1);
         let (layout, byte_len) =
-            decode_surface_footprint(tile_mode, width, height, u32::from(depth), rt_bpp(format))?;
+            decode_surface_footprint(tile_mode, width, height, u32::from(depth), bpp)?;
         let range = make_gpu_range("maxwell3d_rt", address, byte_len)?;
         Ok(Some(Maxwell3dRenderTarget {
             slot,
@@ -1074,8 +1085,14 @@ impl Maxwell3dEngine {
         if address.get() == 0 || format == 0 || width == 0 || height == 0 {
             return Ok(None);
         }
+        let bpp = depth_format_bpp(format).ok_or(MaxwellFrontError::Spec(
+            MaxwellSpecError::InvalidEnumField {
+                field: "depth_format",
+                raw: format,
+            },
+        ))?;
         let (layout, byte_len) =
-            decode_surface_footprint(tile_mode, width, height, u32::from(depth), zeta_bpp(format))?;
+            decode_surface_footprint(tile_mode, width, height, u32::from(depth), bpp)?;
         let range = make_gpu_range("maxwell3d_zeta", address, byte_len)?;
         Ok(Some(Maxwell3dZetaTarget {
             address,
@@ -1135,24 +1152,6 @@ fn decode_surface_footprint(
     ))
 }
 
-const fn rt_bpp(format: u32) -> u32 {
-    match format {
-        0xC0..=0xC2 => 16, // RGBA32
-        0xCA..=0xCF => 8,  // RGBA16 / RG32
-        0xE8..=0xEA => 2,  // R16 / RG8 / RGB565
-        0xF3..=0xF7 => 1,  // R8
-        _ => 4,            // RGBA8 / BGRA8 / R32 / default
-    }
-}
-
-const fn zeta_bpp(format: u32) -> u32 {
-    match format {
-        0x13 => 2, // Z16_UNORM
-        0x19 => 8, // Z32_FLOAT_X24S8_UINT
-        _ => 4,    // Z32_FLOAT / S8_Z24 / Z24_S8
-    }
-}
-
 const fn low_u16(word: u32) -> u16 {
     let [b0, b1, _, _] = word.to_le_bytes();
     u16::from_le_bytes([b0, b1])
@@ -1173,7 +1172,7 @@ mod tests {
 
     use super::{
         Maxwell3dEngine, Maxwell3dOp, Maxwell3dOpKind, Maxwell3dSurfaceLayout, low_u16,
-        maxwell3d_reg, rt_bpp, zeta_bpp,
+        maxwell3d_reg,
     };
     use crate::{
         maxwell::{
@@ -1815,9 +1814,10 @@ mod tests {
         setup_rt0(&mut eng, 0x0001_0000, 64, 64, &mut ops)?;
         setup_zeta(&mut eng, 0x0008_0000, 64, 64, &mut ops)?;
 
-        // RT_CONTROL = 0 falls back to RT0; pipeline stage 4 with bit 4=1, bit 0=0 stays None;
-        // vertex stream with bit 13=1, bit 12=0 skipped; stream with end==start succeeds; end<start errors;
-        // ZETA_ENABLE = 2 (bit 0=0, bit 1=1) disables zeta on draw.
+        // RT_CONTROL = 0 binds zero color RTs (depth-only pass); pipeline stage 4 with bit 4=1,
+        // bit 0=0 stays None; vertex stream with bit 13=1, bit 12=0 skipped; stream with
+        // end==start succeeds; end<start errors; ZETA_ENABLE = 2 (bit 0=0, bit 1=1) disables zeta
+        // on draw.
         write_reg(&mut eng, maxwell3d_reg::RT_CONTROL, 0, &mut ops)?;
         write_reg(
             &mut eng,
@@ -1858,7 +1858,7 @@ mod tests {
         write_reg(&mut eng, maxwell3d_reg::ZETA_ENABLE, 2, &mut ops)?;
         write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
         if let Some(Maxwell3dOpKind::DrawArrays { state, .. }) = ops.last().map(|o| &o.kind) {
-            assert_eq!(state.render_targets.len(), 1);
+            assert_eq!(state.render_targets.len(), 0);
             assert_eq!(state.shader_offsets[4], None);
             assert_eq!(state.vertex_buffers.len(), 1);
             assert_eq!(state.vertex_buffers[0].len(), ByteLen::new(1));
@@ -1954,17 +1954,216 @@ mod tests {
             &mut ops,
         )?;
         assert_eq!(ops.len(), before + 1);
-
-        // Helper coverage: rt_bpp, zeta_bpp, low_u16.
-        assert_eq!(rt_bpp(0xC0), 16);
-        assert_eq!(rt_bpp(0xCA), 8);
-        assert_eq!(rt_bpp(0xE8), 2);
-        assert_eq!(rt_bpp(0xF3), 1);
-        assert_eq!(rt_bpp(0xD5), 4);
-        assert_eq!(zeta_bpp(0x13), 2);
-        assert_eq!(zeta_bpp(0x19), 8);
-        assert_eq!(zeta_bpp(0x0A), 4);
         assert_eq!(low_u16(0xABCD_1234), 0x1234);
+        Ok(())
+    }
+
+    #[test]
+    fn clear_surface_format_bpp_footprints_and_fail_closed_formats()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        // RT0: 64x8x1 block-linear (tile_mode = 0 -> block_height_log2 = 0, block_depth_log2 = 0).
+        setup_rt0(&mut eng, 0x0001_0000, 64, 8, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::RT_BASE + 5, 0, &mut ops)?;
+
+        let rt_cases: &[(u32, u64)] = &[
+            (0xD5, 2048),
+            (0xCF, 2048),
+            (0xC6, 4096),
+            (0xC7, 4096),
+            (0xC8, 4096),
+            (0xC9, 4096),
+            (0xF2, 1024),
+            (0xEB, 1024),
+            (0xEC, 1024),
+            (0xED, 1024),
+            (0xEE, 1024),
+            (0xEF, 1024),
+            (0xF0, 1024),
+            (0xF1, 1024),
+            (0xF8, 1024),
+            (0xC3, 8192),
+            (0xC4, 8192),
+            (0xC5, 8192),
+            (0xF3, 512),
+        ];
+        for &(format, expected_bytes) in rt_cases {
+            ops.clear();
+            write_reg(&mut eng, maxwell3d_reg::RT_BASE + 4, format, &mut ops)?;
+            write_reg(&mut eng, maxwell3d_reg::CLEAR_SURFACE, 0x3C, &mut ops)?;
+            assert_eq!(ops.len(), 1);
+            assert_eq!(ops[0].actually_written_attachments.len(), 1);
+            assert_eq!(
+                ops[0].actually_written_attachments[0].len(),
+                ByteLen::new(expected_bytes),
+                "rt format=0x{format:02x}"
+            );
+        }
+
+        // Unsupported RT formats fail closed with InvalidEnumField; 0x0 is unbound RT.
+        for bad_format in [0xD3, 0xE1, 0xF7, 0xFF] {
+            write_reg(&mut eng, maxwell3d_reg::RT_BASE + 4, bad_format, &mut ops)?;
+            assert_eq!(
+                write_reg(&mut eng, maxwell3d_reg::CLEAR_SURFACE, 0x3C, &mut ops),
+                Err(MaxwellFrontError::Spec(
+                    MaxwellSpecError::InvalidEnumField {
+                        field: "render_target_format",
+                        raw: bad_format,
+                    }
+                ))
+            );
+        }
+        write_reg(&mut eng, maxwell3d_reg::RT_BASE + 4, 0x0, &mut ops)?;
+        assert_eq!(
+            write_reg(&mut eng, maxwell3d_reg::CLEAR_SURFACE, 0x3C, &mut ops),
+            Err(MaxwellFrontError::InvalidEngineConfig(
+                "CLEAR_SURFACE targets unbound RT"
+            ))
+        );
+
+        // ZETA: 64x8x1 block-linear (tile_mode = 0).
+        setup_zeta(&mut eng, 0x0008_0000, 64, 8, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::ZETA_BASE + 3, 0, &mut ops)?;
+        let zeta_cases: &[(u32, u64)] = &[
+            (0x17, 512),
+            (0x13, 1024),
+            (0x0A, 2048),
+            (0x14, 2048),
+            (0x15, 2048),
+            (0x16, 2048),
+            (0x18, 2048),
+            (0x19, 4096),
+        ];
+        for &(format, expected_bytes) in zeta_cases {
+            ops.clear();
+            write_reg(&mut eng, maxwell3d_reg::ZETA_BASE + 2, format, &mut ops)?;
+            write_reg(&mut eng, maxwell3d_reg::CLEAR_SURFACE, 0x03, &mut ops)?;
+            assert_eq!(ops.len(), 1);
+            assert_eq!(ops[0].actually_written_attachments.len(), 1);
+            assert_eq!(
+                ops[0].actually_written_attachments[0].len(),
+                ByteLen::new(expected_bytes),
+                "zeta format=0x{format:02x}"
+            );
+        }
+
+        // Unsupported depth formats fail closed with InvalidEnumField; 0x0 is unbound ZETA.
+        for bad_depth in [0x12, 0x1A] {
+            write_reg(&mut eng, maxwell3d_reg::ZETA_BASE + 2, bad_depth, &mut ops)?;
+            assert_eq!(
+                write_reg(&mut eng, maxwell3d_reg::CLEAR_SURFACE, 0x03, &mut ops),
+                Err(MaxwellFrontError::Spec(
+                    MaxwellSpecError::InvalidEnumField {
+                        field: "depth_format",
+                        raw: bad_depth,
+                    }
+                ))
+            );
+        }
+        write_reg(&mut eng, maxwell3d_reg::ZETA_BASE + 2, 0x0, &mut ops)?;
+        assert_eq!(
+            write_reg(&mut eng, maxwell3d_reg::CLEAR_SURFACE, 0x03, &mut ops),
+            Err(MaxwellFrontError::InvalidEngineConfig(
+                "CLEAR_SURFACE targets unbound ZETA"
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn topology_override_translation_and_depth_only_rt_control_zero()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        setup_rt0(&mut eng, 0x0001_0000, 64, 8, &mut ops)?;
+        setup_zeta(&mut eng, 0x0008_0000, 64, 8, &mut ops)?;
+
+        // [D37]: PrimitiveTopologyOverride -> DRAW_BEGIN PrimitiveTopology translation.
+        // Set bit 16 on DRAW_BEGIN to verify the 16-bit topology mask on both fallback paths.
+        write_reg(&mut eng, maxwell3d_reg::DRAW_BEGIN, (1 << 16) | 6, &mut ops)?; // TriangleFan
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::PRIMITIVE_TOPOLOGY_CONTROL,
+            1,
+            &mut ops,
+        )?;
+        let valid_overrides: &[(u32, u32)] = &[
+            (0x0, 0x6), // None -> fallback to DRAW_BEGIN
+            (0x1, 0x0), // Points
+            (0x2, 0x1), // Lines
+            (0x3, 0x3), // LineStrip
+            (0x4, 0x4), // Triangles
+            (0x5, 0x5), // TriangleStrip
+            (0xA, 0xA), // LinesAdjacency
+            (0xB, 0xB), // LineStripAdjacency
+            (0xC, 0xC), // TrianglesAdjacency
+            (0xD, 0xD), // TriangleStripAdjacency
+            (0xE, 0xE), // Patches
+        ];
+        for &(override_val, expected_topo) in valid_overrides {
+            ops.clear();
+            write_reg(
+                &mut eng,
+                maxwell3d_reg::TOPOLOGY_OVERRIDE,
+                override_val,
+                &mut ops,
+            )?;
+            write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+            assert!(
+                matches!(
+                    ops.last().map(|o| &o.kind),
+                    Some(Maxwell3dOpKind::DrawArrays { state, .. }) if state.topology == expected_topo
+                ),
+                "override=0x{override_val:x} expected=0x{expected_topo:x}"
+            );
+        }
+
+        // Invalid PrimitiveTopologyOverride values fail closed when control == 1.
+        for bad_override in [0x6, 0x9, 0xF, 0x1001] {
+            write_reg(
+                &mut eng,
+                maxwell3d_reg::TOPOLOGY_OVERRIDE,
+                bad_override,
+                &mut ops,
+            )?;
+            assert_eq!(
+                write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops),
+                Err(MaxwellFrontError::Spec(
+                    MaxwellSpecError::InvalidEnumField {
+                        field: "topology_override",
+                        raw: bad_override,
+                    }
+                ))
+            );
+        }
+        // When control == 0 (UseInBeginMethods), invalid TOPOLOGY_OVERRIDE is ignored.
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::PRIMITIVE_TOPOLOGY_CONTROL,
+            0,
+            &mut ops,
+        )?;
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        assert!(matches!(
+            ops.last().map(|o| &o.kind),
+            Some(Maxwell3dOpKind::DrawArrays { state, .. }) if state.topology == 6
+        ));
+
+        // [D39]: RT_CONTROL.count == 0 binds zero color RTs (depth-only pass) even when RT0 is valid.
+        write_reg(&mut eng, maxwell3d_reg::RT_CONTROL, 0, &mut ops)?;
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let op = ops.last().ok_or("missing depth-only draw")?;
+        if let Maxwell3dOpKind::DrawArrays { state, .. } = &op.kind {
+            assert_eq!(state.render_targets.len(), 0);
+            let zeta = state.zeta.ok_or("expected bound zeta")?;
+            assert_eq!(op.bound_attachments, vec![zeta.range]);
+            assert_eq!(op.actually_written_attachments, vec![zeta.range]);
+        } else {
+            return Err("expected DrawArrays".into());
+        }
         Ok(())
     }
 

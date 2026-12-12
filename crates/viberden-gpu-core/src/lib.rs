@@ -20,7 +20,7 @@ pub use maxwell::{
     Maxwell3dRegisterTransaction, Maxwell3dRenderTarget, Maxwell3dScissor, Maxwell3dSurfaceLayout,
     Maxwell3dViewport, Maxwell3dZetaTarget, MaxwellMmeState, MmeCounters, MmeEmittedMethod,
     MmeError, MmeLimits, MmeMethodAddress, MmeRegisterFile, RegisterBank, ShadowRamControl,
-    fermi2d_reg, maxwell3d_reg,
+    depth_format_bpp, fermi2d_reg, maxwell3d_reg, render_target_format_bpp,
 };
 pub use pipeline::{
     AttachmentKind, AttachmentUse, BufferUsage, ColorSpace, DepthConvention, GpuOp, GpuOpKind,

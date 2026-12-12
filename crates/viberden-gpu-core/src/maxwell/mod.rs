@@ -362,3 +362,77 @@ pub(crate) const fn make_gpu_range(
         }),
     }
 }
+
+/// Returns the bytes-per-pixel for a Maxwell `RenderTargetFormat` code (shared by Fermi 2D
+/// `0x902D` and Maxwell 3D `0xB197`), or `None` if the format is `NONE` (`0x0`) or unsupported.
+///
+/// Format codes verified against `Vibeden/src/video_core/gpu.h` (`RenderTargetFormat`).
+#[must_use]
+pub const fn render_target_format_bpp(format: u32) -> Option<u32> {
+    match format {
+        0xC0..=0xC5 => Some(16),
+        0xC6..=0xCE => Some(8),
+        0xCF..=0xD2 | 0xD5..=0xE0 | 0xE3..=0xE7 | 0xF9..=0xFA => Some(4),
+        0xE8..=0xF2 | 0xF8 => Some(2),
+        0xF3..=0xF6 => Some(1),
+        _ => None,
+    }
+}
+
+/// Returns the bytes-per-pixel for a Maxwell 3D `DepthFormat` code, or `None` if unsupported.
+///
+/// Format codes verified against `Vibeden/src/video_core/gpu.h` (`DepthFormat`).
+#[must_use]
+pub const fn depth_format_bpp(format: u32) -> Option<u32> {
+    match format {
+        0x17 => Some(1),
+        0x13 => Some(2),
+        0x0A | 0x14..=0x16 | 0x18 => Some(4),
+        0x19 => Some(8),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{depth_format_bpp, render_target_format_bpp};
+
+    #[test]
+    fn render_target_format_bpp_covers_all_supported_ranges_and_rejects_gaps() {
+        for fmt in 0xC0..=0xC5 {
+            assert_eq!(render_target_format_bpp(fmt), Some(16), "fmt=0x{fmt:02x}");
+        }
+        for fmt in 0xC6..=0xCE {
+            assert_eq!(render_target_format_bpp(fmt), Some(8), "fmt=0x{fmt:02x}");
+        }
+        for fmt in (0xCF..=0xD2)
+            .chain(0xD5..=0xE0)
+            .chain(0xE3..=0xE7)
+            .chain(0xF9..=0xFA)
+        {
+            assert_eq!(render_target_format_bpp(fmt), Some(4), "fmt=0x{fmt:02x}");
+        }
+        for fmt in (0xE8..=0xF2).chain(std::iter::once(0xF8)) {
+            assert_eq!(render_target_format_bpp(fmt), Some(2), "fmt=0x{fmt:02x}");
+        }
+        for fmt in 0xF3..=0xF6 {
+            assert_eq!(render_target_format_bpp(fmt), Some(1), "fmt=0x{fmt:02x}");
+        }
+        for bad in [0x0, 0xBF, 0xD3, 0xD4, 0xE1, 0xE2, 0xF7, 0xFB, 0xFF] {
+            assert_eq!(render_target_format_bpp(bad), None, "bad=0x{bad:02x}");
+        }
+    }
+
+    #[test]
+    fn depth_format_bpp_covers_all_supported_codes_and_rejects_gaps() {
+        assert_eq!(depth_format_bpp(0x17), Some(1));
+        assert_eq!(depth_format_bpp(0x13), Some(2));
+        for fmt in [0x0A, 0x14, 0x15, 0x16, 0x18] {
+            assert_eq!(depth_format_bpp(fmt), Some(4), "fmt=0x{fmt:02x}");
+        }
+        assert_eq!(depth_format_bpp(0x19), Some(8));
+        for bad in [0x0, 0x09, 0x0B, 0x12, 0x1A, 0xFF] {
+            assert_eq!(depth_format_bpp(bad), None, "bad=0x{bad:02x}");
+        }
+    }
+}

@@ -3,7 +3,7 @@
 //! Register word offsets verified against `Vibeden/src/video_core/engines/fermi_2d.h` and
 //! `fermi_2d.cpp` (`PIXELS_FROM_MEMORY` trigger at `src_y0 + 1` = `0x8DC / 4 = 0x0237`).
 
-use viberden_hw_spec::maxwell::MaxwellEngineClass;
+use viberden_hw_spec::maxwell::{MaxwellEngineClass, MaxwellSpecError};
 use viberden_memory_model::WritePos;
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr};
 
@@ -11,7 +11,7 @@ use crate::pipeline::GpuVAddrRange;
 
 use super::{
     EngineMethodDispatch, MaxwellFrontError, RegisterBank, block_linear_footprint_bytes,
-    combine_gpu_va_40, make_gpu_range,
+    combine_gpu_va_40, make_gpu_range, render_target_format_bpp,
 };
 
 /// Number of 32-bit registers in the Fermi 2D (`0x902D`) register bank (`0x258 = 600`).
@@ -363,11 +363,17 @@ impl Fermi2dEngine {
         let addr_hi = self.regs.read(base.wrapping_add(8));
         let addr_lo = self.regs.read(base.wrapping_add(9));
 
-        if format == 0 || width == 0 || height == 0 || depth == 0 {
+        if width == 0 || height == 0 || depth == 0 {
             return Err(MaxwellFrontError::InvalidEngineConfig(
                 "2D surface format or dimension is zero",
             ));
         }
+        let bpp = render_target_format_bpp(format).ok_or(MaxwellFrontError::Spec(
+            MaxwellSpecError::InvalidEnumField {
+                field: "render_target_format",
+                raw: format,
+            },
+        ))?;
         if layer >= depth {
             return Err(MaxwellFrontError::InvalidEngineConfig(
                 "2D surface layer out of bounds",
@@ -375,9 +381,11 @@ impl Fermi2dEngine {
         }
 
         let address = combine_gpu_va_40(addr_hi, addr_lo, context)?;
-        let row_bytes = width.checked_mul(surface_bpp(format)).ok_or(
-            MaxwellFrontError::InvalidEngineConfig("2D surface row byte width overflow"),
-        )?;
+        let row_bytes = width
+            .checked_mul(bpp)
+            .ok_or(MaxwellFrontError::InvalidEngineConfig(
+                "2D surface row byte width overflow",
+            ))?;
 
         let (layout, footprint) = match linear_raw {
             0 => {
@@ -438,25 +446,15 @@ impl Fermi2dEngine {
     }
 }
 
-const fn surface_bpp(format: u32) -> u32 {
-    match format {
-        0xC0..=0xC2 => 16,
-        0xCA..=0xCF => 8,
-        0xE8..=0xEA => 2,
-        0xF3..=0xF7 => 1,
-        _ => 4,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use viberden_hw_spec::maxwell::MaxwellEngineClass;
+    use viberden_hw_spec::maxwell::{MaxwellEngineClass, MaxwellSpecError};
     use viberden_memory_model::WritePos;
     use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 
     use super::{
         FERMI_2D_DIRTY_WORDS, FERMI_2D_REG_COUNT, Fermi2dEngine, Fermi2dFilter, Fermi2dRect,
-        Fermi2dSurfaceLayout, Maxwell2dBlitOp, fermi2d_reg, surface_bpp,
+        Fermi2dSurfaceLayout, Maxwell2dBlitOp, fermi2d_reg,
     };
     use crate::maxwell::{EngineMethodDispatch, MaxwellFrontError, block_linear_footprint_bytes};
 
@@ -776,13 +774,88 @@ mod tests {
             write_surface(&mut eng, fermi2d_reg::SRC_BASE, bad)?;
             assert!(call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0).is_err());
         }
+        Ok(())
+    }
 
-        // Verify all surface_bpp format buckets.
-        assert_eq!(surface_bpp(0xC0), 16);
-        assert_eq!(surface_bpp(0xCA), 8);
-        assert_eq!(surface_bpp(0xE8), 2);
-        assert_eq!(surface_bpp(0xF3), 1);
-        assert_eq!(surface_bpp(0xD5), 4);
+    #[test]
+    fn linear_pitch_validation_uses_authoritative_format_bpp_and_fails_closed()
+    -> Result<(), MaxwellFrontError> {
+        let mut eng = Fermi2dEngine::new();
+        let dst_spec = SurfaceSpec {
+            format: 0xD5,
+            linear: 1,
+            block_size: 0,
+            depth: 1,
+            layer: 0,
+            pitch: 256,
+            width: 64,
+            height: 8,
+            va: 0x0020_0000,
+        };
+        write_surface(&mut eng, fermi2d_reg::DST_BASE, dst_spec)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH, 16)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, 8)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_INT, 1)?;
+        call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT, 1)?;
+
+        // Linear width 64: exact row-byte boundary accepted, pitch - 4 rejected.
+        for (format, min_pitch) in [(0xCF, 256_u32), (0xF2, 128), (0xC6, 512), (0xC3, 1024)] {
+            let base_src = SurfaceSpec {
+                format,
+                linear: 1,
+                block_size: 0,
+                depth: 1,
+                layer: 0,
+                pitch: min_pitch,
+                width: 64,
+                height: 8,
+                va: 0x0010_0000,
+            };
+            write_surface(&mut eng, fermi2d_reg::SRC_BASE, base_src)?;
+            let op = call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0)?
+                .ok_or(MaxwellFrontError::InvalidEngineConfig("missing blit op"))?;
+            assert_eq!(
+                op.reads[0].len(),
+                ByteLen::new(u64::from(min_pitch).wrapping_mul(8))
+            );
+
+            write_surface(
+                &mut eng,
+                fermi2d_reg::SRC_BASE,
+                SurfaceSpec {
+                    pitch: min_pitch.wrapping_sub(4),
+                    ..base_src
+                },
+            )?;
+            assert_eq!(
+                call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0),
+                Err(MaxwellFrontError::InvalidEngineConfig(
+                    "2D linear surface pitch smaller than row bytes"
+                ))
+            );
+        }
+
+        // Unsupported formats (including 0x0) fail closed with InvalidEnumField.
+        for bad_format in [0x0, 0xD3, 0xE1, 0xF7, 0xFF] {
+            write_surface(
+                &mut eng,
+                fermi2d_reg::SRC_BASE,
+                SurfaceSpec {
+                    format: bad_format,
+                    pitch: 1024,
+                    ..dst_spec
+                },
+            )?;
+            assert_eq!(
+                call(&mut eng, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0),
+                Err(MaxwellFrontError::Spec(
+                    MaxwellSpecError::InvalidEnumField {
+                        field: "render_target_format",
+                        raw: bad_format,
+                    }
+                ))
+            );
+        }
         Ok(())
     }
 

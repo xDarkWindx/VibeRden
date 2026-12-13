@@ -114,13 +114,42 @@ impl Maxwell3dTopology {
     }
 }
 
-/// Vertex attribute formats supported by Maxwell 3D `ALD` generic inputs (`vec4<f32>` in SPIR-V).
+/// Vertex attribute formats supported by Maxwell 3D `ALD` generic inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Maxwell3dVertexFormat {
+    // Float (type = 7)
     Float1,
     Float2,
     Float3,
     Float4,
+    Half2,
+    Half4,
+    // UNorm (type = 2)
+    Unorm8x1,
+    Unorm8x2,
+    Unorm8x4,
+    Bgra8Unorm,
+    Unorm16x1,
+    Unorm16x2,
+    Unorm16x4,
+    // SNorm (type = 1)
+    Snorm8x4,
+    Snorm16x2,
+    Snorm16x4,
+    // UInt (type = 4)
+    Uint32x1,
+    Uint32x2,
+    Uint32x4,
+    Uint8x4,
+    Uint16x2,
+    Uint16x4,
+    // SInt (type = 3)
+    Sint32x1,
+    Sint32x2,
+    Sint32x4,
+    Sint8x4,
+    Sint16x2,
+    Sint16x4,
 }
 
 impl Maxwell3dVertexFormat {
@@ -128,10 +157,31 @@ impl Maxwell3dVertexFormat {
     #[must_use]
     pub const fn byte_size(self) -> u32 {
         match self {
-            Self::Float1 => 4,
-            Self::Float2 => 8,
+            Self::Unorm8x1 => 1,
+            Self::Unorm8x2 | Self::Unorm16x1 => 2,
+            Self::Float1
+            | Self::Half2
+            | Self::Unorm8x4
+            | Self::Bgra8Unorm
+            | Self::Unorm16x2
+            | Self::Snorm8x4
+            | Self::Snorm16x2
+            | Self::Uint32x1
+            | Self::Uint8x4
+            | Self::Uint16x2
+            | Self::Sint32x1
+            | Self::Sint8x4
+            | Self::Sint16x2 => 4,
+            Self::Float2
+            | Self::Half4
+            | Self::Unorm16x4
+            | Self::Snorm16x4
+            | Self::Uint32x2
+            | Self::Uint16x4
+            | Self::Sint32x2
+            | Self::Sint16x4 => 8,
             Self::Float3 => 12,
-            Self::Float4 => 16,
+            Self::Float4 | Self::Uint32x4 | Self::Sint32x4 => 16,
         }
     }
 
@@ -141,14 +191,46 @@ impl Maxwell3dVertexFormat {
             Self::Float2 => vk::Format::R32G32_SFLOAT,
             Self::Float3 => vk::Format::R32G32B32_SFLOAT,
             Self::Float4 => vk::Format::R32G32B32A32_SFLOAT,
+            Self::Half2 => vk::Format::R16G16_SFLOAT,
+            Self::Half4 => vk::Format::R16G16B16A16_SFLOAT,
+            Self::Unorm8x1 => vk::Format::R8_UNORM,
+            Self::Unorm8x2 => vk::Format::R8G8_UNORM,
+            Self::Unorm8x4 => vk::Format::R8G8B8A8_UNORM,
+            Self::Bgra8Unorm => vk::Format::B8G8R8A8_UNORM,
+            Self::Unorm16x1 => vk::Format::R16_UNORM,
+            Self::Unorm16x2 => vk::Format::R16G16_UNORM,
+            Self::Unorm16x4 => vk::Format::R16G16B16A16_UNORM,
+            Self::Snorm8x4 => vk::Format::R8G8B8A8_SNORM,
+            Self::Snorm16x2 => vk::Format::R16G16_SNORM,
+            Self::Snorm16x4 => vk::Format::R16G16B16A16_SNORM,
+            Self::Uint32x1 => vk::Format::R32_UINT,
+            Self::Uint32x2 => vk::Format::R32G32_UINT,
+            Self::Uint32x4 => vk::Format::R32G32B32A32_UINT,
+            Self::Uint8x4 => vk::Format::R8G8B8A8_UINT,
+            Self::Uint16x2 => vk::Format::R16G16_UINT,
+            Self::Uint16x4 => vk::Format::R16G16B16A16_UINT,
+            Self::Sint32x1 => vk::Format::R32_SINT,
+            Self::Sint32x2 => vk::Format::R32G32_SINT,
+            Self::Sint32x4 => vk::Format::R32G32B32A32_SINT,
+            Self::Sint8x4 => vk::Format::R8G8B8A8_SINT,
+            Self::Sint16x2 => vk::Format::R16G16_SINT,
+            Self::Sint16x4 => vk::Format::R16G16B16A16_SINT,
         }
     }
+}
+
+/// Single vertex buffer binding descriptor (`binding`, `stride`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dVertexStreamLayout {
+    pub binding: u32,
+    pub stride: u32,
 }
 
 /// Single vertex attribute mapping to `viberden-shader` `ALD` `Generic(location)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Maxwell3dVertexAttribute {
     pub location: u32,
+    pub binding: u32,
     pub format: Maxwell3dVertexFormat,
     pub offset: u32,
 }
@@ -206,29 +288,54 @@ impl Maxwell3dDeviceLimits {
     }
 }
 
-/// Vertex buffer layout for binding 0 (enters [`Maxwell3dPipelineKey`]).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Multi-stream vertex buffer layout (enters [`Maxwell3dPipelineKey`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 pub struct Maxwell3dVertexLayout {
-    pub stride: u32,
+    pub streams: Vec<Maxwell3dVertexStreamLayout>,
     pub attributes: Vec<Maxwell3dVertexAttribute>,
 }
 
 impl Maxwell3dVertexLayout {
-    /// Validates stride, attribute bounds, and unique attribute locations.
-    pub fn validate(&self) -> Res<()> {
-        if self.stride == 0 && !self.attributes.is_empty() {
-            return Err(E::RecorderStateViolation("vertex_layout_zero_stride"));
+    /// Convenience constructor for a single-stream (binding 0) vertex layout.
+    #[must_use]
+    pub fn single_stream(stride: u32, attributes: Vec<Maxwell3dVertexAttribute>) -> Self {
+        let streams = if stride == 0 && attributes.is_empty() {
+            Vec::new()
+        } else {
+            vec![Maxwell3dVertexStreamLayout { binding: 0, stride }]
+        };
+        Self {
+            streams,
+            attributes,
         }
-        let mut seen = HashSet::with_capacity(self.attributes.len());
+    }
+
+    /// Validates streams, strides, attribute bounds, and unique binding/location indices.
+    pub fn validate(&self) -> Res<()> {
+        let mut seen_bindings = HashSet::with_capacity(self.streams.len());
+        for stream in &self.streams {
+            if !seen_bindings.insert(stream.binding) {
+                return Err(E::RecorderStateViolation("duplicate_vertex_stream_binding"));
+            }
+        }
+        let mut seen_locs = HashSet::with_capacity(self.attributes.len());
         for attr in &self.attributes {
-            if !seen.insert(attr.location) {
+            if !seen_locs.insert(attr.location) {
                 return Err(E::RecorderStateViolation("duplicate_vertex_attr_location"));
+            }
+            let stream = self
+                .streams
+                .iter()
+                .find(|s| s.binding == attr.binding)
+                .ok_or(E::RecorderStateViolation("vertex_attr_missing_stream"))?;
+            if stream.stride == 0 {
+                return Err(E::RecorderStateViolation("vertex_layout_zero_stride"));
             }
             let end = attr
                 .offset
                 .checked_add(attr.format.byte_size())
                 .ok_or(E::RecorderStateViolation("vertex_attr_offset_overflow"))?;
-            if end > self.stride {
+            if end > stream.stride {
                 return Err(E::RecorderStateViolation("vertex_attr_exceeds_stride"));
             }
         }
@@ -242,13 +349,21 @@ impl Maxwell3dVertexLayout {
         if self.attributes.len() > max_attrs {
             return Err(E::RecorderStateViolation("vertex_attr_count_exceeds_limit"));
         }
-        if !self.attributes.is_empty() && limits.max_vertex_input_bindings == 0 {
+        let max_bindings = usize::try_from(limits.max_vertex_input_bindings).unwrap_or(usize::MAX);
+        if self.streams.len() > max_bindings {
             return Err(E::RecorderStateViolation(
                 "vertex_binding_count_exceeds_limit",
             ));
         }
-        if self.stride > limits.max_vertex_input_binding_stride {
-            return Err(E::RecorderStateViolation("vertex_stride_exceeds_limit"));
+        for stream in &self.streams {
+            if stream.binding >= limits.max_vertex_input_bindings {
+                return Err(E::RecorderStateViolation(
+                    "vertex_binding_count_exceeds_limit",
+                ));
+            }
+            if stream.stride > limits.max_vertex_input_binding_stride {
+                return Err(E::RecorderStateViolation("vertex_stride_exceeds_limit"));
+            }
         }
         for attr in &self.attributes {
             if attr.location >= limits.max_vertex_input_attributes {
@@ -536,7 +651,7 @@ pub struct Maxwell3dDrawDesc<'a> {
     pub fs_bytecode: &'a [u8],
     pub topology: Maxwell3dTopology,
     pub vertex_layout: &'a Maxwell3dVertexLayout,
-    pub vertex_data: &'a [u8],
+    pub vertex_buffers: &'a [(u32, &'a [u8])],
     pub cbufs: &'a [(ShaderStage, u32, &'a [u8])],
     pub viewport: Maxwell3dViewport,
     pub scissor: Maxwell3dScissor,
@@ -758,7 +873,7 @@ impl MaxwellColorTarget {
 }
 
 struct DrawTransient {
-    vb: Option<VkBufferEntry>,
+    vbs: Vec<(u32, VkBufferEntry)>,
     ib: Option<VkBufferEntry>,
     ubos: Vec<VkBufferEntry>,
     desc_pool: vk::DescriptorPool,
@@ -767,7 +882,7 @@ struct DrawTransient {
 impl DrawTransient {
     const fn empty() -> Self {
         Self {
-            vb: None,
+            vbs: Vec::new(),
             ib: None,
             ubos: Vec::new(),
             desc_pool: vk::DescriptorPool::null(),
@@ -787,7 +902,7 @@ impl DrawTransient {
         if let Some(ib) = self.ib {
             ib.destroy(ctx);
         }
-        if let Some(vb) = self.vb {
+        for (_, vb) in self.vbs {
             vb.destroy(ctx);
         }
     }
@@ -1162,12 +1277,16 @@ fn build_graphics_pipeline(
     let bindings: Vec<vk::VertexInputBindingDescription> = if vertex_layout.attributes.is_empty() {
         Vec::new()
     } else {
-        vec![
-            vk::VertexInputBindingDescription::default()
-                .binding(0)
-                .stride(vertex_layout.stride)
-                .input_rate(vk::VertexInputRate::VERTEX),
-        ]
+        vertex_layout
+            .streams
+            .iter()
+            .map(|s| {
+                vk::VertexInputBindingDescription::default()
+                    .binding(s.binding)
+                    .stride(s.stride)
+                    .input_rate(vk::VertexInputRate::VERTEX)
+            })
+            .collect()
     };
     let attrs: Vec<vk::VertexInputAttributeDescription> = vertex_layout
         .attributes
@@ -1175,7 +1294,7 @@ fn build_graphics_pipeline(
         .map(|a| {
             vk::VertexInputAttributeDescription::default()
                 .location(a.location)
-                .binding(0)
+                .binding(a.binding)
                 .format(a.format.to_vk())
                 .offset(a.offset)
         })
@@ -1249,9 +1368,19 @@ fn create_vk_pipeline_cache(
         .map_err(|e| vk_err("vkCreatePipelineCache", e))
 }
 
+fn find_vertex_buffer_bytes<'a>(
+    vertex_buffers: &'a [(u32, &'a [u8])],
+    binding: u32,
+) -> Option<&'a [u8]> {
+    vertex_buffers
+        .iter()
+        .find(|(b, _)| *b == binding)
+        .map(|(_, bytes)| *bytes)
+}
+
 fn validate_vertex_bounds(
     vertex_layout: &Maxwell3dVertexLayout,
-    vertex_data_len: usize,
+    vertex_buffers: &[(u32, &[u8])],
     first_vertex: u32,
     vertex_count: u32,
 ) -> Res<()> {
@@ -1265,12 +1394,15 @@ fn validate_vertex_bounds(
     let end_v = u64::from(first_vertex)
         .checked_add(u64::from(vertex_count))
         .ok_or_else(oob)?;
-    let required = end_v
-        .checked_mul(u64::from(vertex_layout.stride))
-        .ok_or_else(oob)?;
-    let actual = u64::try_from(vertex_data_len).map_err(|_| oob())?;
-    if required > actual {
-        return Err(oob());
+    for stream in &vertex_layout.streams {
+        let bytes = find_vertex_buffer_bytes(vertex_buffers, stream.binding).ok_or_else(oob)?;
+        let required = end_v
+            .checked_mul(u64::from(stream.stride))
+            .ok_or_else(oob)?;
+        let actual = u64::try_from(bytes.len()).map_err(|_| oob())?;
+        if required > actual {
+            return Err(oob());
+        }
     }
     Ok(())
 }
@@ -1300,7 +1432,7 @@ fn validate_index_bounds(
 
 fn validate_indexed_vertex_bounds(
     vertex_layout: &Maxwell3dVertexLayout,
-    vertex_data_len: usize,
+    vertex_buffers: &[(u32, &[u8])],
     indices: &[u8],
     index_type: Maxwell3dIndexType,
     first_index: u32,
@@ -1311,10 +1443,15 @@ fn validate_indexed_vertex_bounds(
         return Ok(());
     }
     let oob = || E::RecorderStateViolation("draw_vertex_buffer_oob");
-    let stride_u64 = u64::from(vertex_layout.stride);
-    let vb_len_u64 = u64::try_from(vertex_data_len).map_err(|_| oob())?;
-    if vb_len_u64 < stride_u64 {
-        return Err(oob());
+    let mut stream_bounds: Vec<(u64, u64)> = Vec::with_capacity(vertex_layout.streams.len());
+    for stream in &vertex_layout.streams {
+        let bytes = find_vertex_buffer_bytes(vertex_buffers, stream.binding).ok_or_else(oob)?;
+        let stride_u64 = u64::from(stream.stride);
+        let vb_len_u64 = u64::try_from(bytes.len()).map_err(|_| oob())?;
+        if vb_len_u64 < stride_u64 {
+            return Err(oob());
+        }
+        stream_bounds.push((stride_u64, vb_len_u64));
     }
     let elem_sz = index_type.byte_size();
     let start_u64 = u64::from(first_index)
@@ -1333,12 +1470,12 @@ fn validate_indexed_vertex_bounds(
             .checked_add(i64::from(vertex_offset))
             .ok_or_else(oob)?;
         let eff_u64 = u64::try_from(effective).map_err(|_| oob())?;
-        let required = eff_u64
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(stride_u64))
-            .ok_or_else(oob)?;
-        if required > vb_len_u64 {
-            return Err(oob());
+        let count_u64 = eff_u64.checked_add(1).ok_or_else(oob)?;
+        for &(stride_u64, vb_len_u64) in &stream_bounds {
+            let required = count_u64.checked_mul(stride_u64).ok_or_else(oob)?;
+            if required > vb_len_u64 {
+                return Err(oob());
+            }
         }
         Ok(())
     };
@@ -1509,6 +1646,31 @@ fn prepare_descriptors(
     // SAFETY: `desc_set`, UBO buffers, and sampled texture views/samplers are valid and idle.
     unsafe { dev.update_descriptor_sets(&writes, &[]) };
     Ok(Some(desc_set))
+}
+
+fn upload_transient_vertex_buffers(
+    ctx: &VkHeadlessContext,
+    layout: &Maxwell3dVertexLayout,
+    vertex_buffers: &[(u32, &[u8])],
+    host_flags: Mpf,
+    transient: &mut DrawTransient,
+) -> Res<()> {
+    if layout.attributes.is_empty() {
+        return Ok(());
+    }
+    for stream in &layout.streams {
+        let bytes = find_vertex_buffer_bytes(vertex_buffers, stream.binding)
+            .ok_or(E::RecorderStateViolation("draw_vertex_buffer_oob"))?;
+        let vb_len = u64::try_from(bytes.len())
+            .map_err(|_| E::RecorderStateViolation("draw_vertex_buffer_oob"))?;
+        let vb = VkBufferEntry::create(ctx, vb_len, BufUse::VERTEX_BUFFER, host_flags, false)?;
+        if let Err(e) = vb.write_host(ctx, bytes) {
+            vb.destroy(ctx);
+            return Err(e);
+        }
+        transient.vbs.push((stream.binding, vb));
+    }
+    Ok(())
 }
 
 fn host_readback_buffer_barrier(buffer: vk::Buffer, size: u64) -> vk::BufferMemoryBarrier<'static> {
@@ -2462,7 +2624,7 @@ impl Maxwell3dVkSession {
                 }
                 validate_vertex_bounds(
                     desc.vertex_layout,
-                    desc.vertex_data.len(),
+                    desc.vertex_buffers,
                     first_vertex,
                     vertex_count,
                 )?;
@@ -2482,7 +2644,7 @@ impl Maxwell3dVkSession {
                 validate_index_bounds(indices.len(), index_type, first_index, index_count)?;
                 validate_indexed_vertex_bounds(
                     desc.vertex_layout,
-                    desc.vertex_data.len(),
+                    desc.vertex_buffers,
                     indices,
                     index_type,
                     first_index,
@@ -2537,17 +2699,13 @@ impl Maxwell3dVkSession {
         let desc_set = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (_, dev) = dev_handles(ctx)?;
-            if !desc.vertex_layout.attributes.is_empty() {
-                let vb_len = u64::try_from(desc.vertex_data.len())
-                    .map_err(|_| E::RecorderStateViolation("draw_vertex_buffer_oob"))?;
-                let vb =
-                    VkBufferEntry::create(ctx, vb_len, BufUse::VERTEX_BUFFER, host_flags, false)?;
-                if let Err(e) = vb.write_host(ctx, desc.vertex_data) {
-                    vb.destroy(ctx);
-                    return Err(e);
-                }
-                transient.vb = Some(vb);
-            }
+            upload_transient_vertex_buffers(
+                ctx,
+                desc.vertex_layout,
+                desc.vertex_buffers,
+                host_flags,
+                transient,
+            )?;
             if let DrawKind::Indexed { indices, .. } = kind {
                 let ib_len = u64::try_from(indices.len())
                     .map_err(|_| E::RecorderStateViolation("draw_index_buffer_oob"))?;
@@ -2614,9 +2772,9 @@ impl Maxwell3dVkSession {
                     );
                 }
             }
-            if let Some(vb) = transient.vb.as_ref() {
-                // SAFETY: `vb.buffer` belongs to `dev` and covers the validated vertex range.
-                unsafe { dev.cmd_bind_vertex_buffers(cb, 0, &[vb.buffer], &[0]) };
+            for (binding, vb) in &transient.vbs {
+                // SAFETY: `vb.buffer` belongs to `dev` and covers the validated vertex range for `binding`.
+                unsafe { dev.cmd_bind_vertex_buffers(cb, *binding, &[vb.buffer], &[0]) };
             }
             match kind {
                 DrawKind::Arrays {
@@ -2887,10 +3045,11 @@ mod tests {
         AsyncPipelineCompileMode, BlendState, DepthState, Maxwell3dClearColor,
         Maxwell3dDeviceLimits, Maxwell3dDrawDesc, Maxwell3dIndexType, Maxwell3dScissor,
         Maxwell3dSessionConfig, Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat,
-        Maxwell3dVertexLayout, Maxwell3dViewport, Maxwell3dVkSession, PipelineCompileRequest,
-        blend_reads_dst_alpha, compute_pipeline_key, merge_cbuf_bindings, validate_and_index_cbufs,
-        validate_cbuf_upload_range, validate_indexed_vertex_bounds, validate_rt_blend_support,
-        validate_vs_inputs_against_layout, verify_color_target_format_supported,
+        Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession,
+        PipelineCompileRequest, blend_reads_dst_alpha, compute_pipeline_key, merge_cbuf_bindings,
+        validate_and_index_cbufs, validate_cbuf_upload_range, validate_indexed_vertex_bounds,
+        validate_rt_blend_support, validate_vs_inputs_against_layout,
+        verify_color_target_format_supported,
     };
     use crate::maxwell_3d_state::{
         BlendFactor, BlendOp, CompareOp, CullMode, FrontFace, MAX_TEXTURE_2D_SLOTS,
@@ -3104,32 +3263,35 @@ mod tests {
     }
 
     fn pos_only_layout() -> Maxwell3dVertexLayout {
-        Maxwell3dVertexLayout {
-            stride: 16,
-            attributes: vec![Maxwell3dVertexAttribute {
+        Maxwell3dVertexLayout::single_stream(
+            16,
+            vec![Maxwell3dVertexAttribute {
                 location: 0,
+                binding: 0,
                 format: Maxwell3dVertexFormat::Float4,
                 offset: 0,
             }],
-        }
+        )
     }
 
     fn pos_color_layout() -> Maxwell3dVertexLayout {
-        Maxwell3dVertexLayout {
-            stride: 32,
-            attributes: vec![
+        Maxwell3dVertexLayout::single_stream(
+            32,
+            vec![
                 Maxwell3dVertexAttribute {
                     location: 0,
+                    binding: 0,
                     format: Maxwell3dVertexFormat::Float4,
                     offset: 0,
                 },
                 Maxwell3dVertexAttribute {
                     location: 1,
+                    binding: 0,
                     format: Maxwell3dVertexFormat::Float4,
                     offset: 16,
                 },
             ],
-        }
+        )
     }
 
     #[test]
@@ -3152,7 +3314,7 @@ mod tests {
                 fs_bytecode: &fs,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: &layout,
-                vertex_data: &verts,
+                vertex_buffers: &[(0, &verts)],
                 cbufs: &[],
                 viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
                 scissor: Maxwell3dScissor::full_target(16, 16),
@@ -3204,7 +3366,7 @@ mod tests {
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &verts,
+            vertex_buffers: &[(0, &verts)],
             cbufs: &[(ShaderStage::Vertex, 0, &cbuf_right)],
             viewport: Maxwell3dViewport::full_target(32, 32).unwrap(),
             scissor: Maxwell3dScissor::full_target(32, 32),
@@ -3275,7 +3437,7 @@ mod tests {
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &verts,
+            vertex_buffers: &[(0, &verts)],
             cbufs: &[(ShaderStage::Vertex, 0, &cbuf)],
             viewport: Maxwell3dViewport::full_target(32, 32).unwrap(),
             scissor: Maxwell3dScissor::full_target(32, 32),
@@ -3324,7 +3486,7 @@ mod tests {
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &verts,
+            vertex_buffers: &[(0, &verts)],
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
@@ -3364,7 +3526,7 @@ mod tests {
             fs_bytecode: &bad_fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &verts,
+            vertex_buffers: &[(0, &verts)],
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
@@ -3414,7 +3576,7 @@ mod tests {
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &verts,
+            vertex_buffers: &[(0, &verts)],
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
@@ -3460,14 +3622,15 @@ mod tests {
             ))
         );
 
-        let bad_layout = Maxwell3dVertexLayout {
-            stride: 8,
-            attributes: vec![Maxwell3dVertexAttribute {
+        let bad_layout = Maxwell3dVertexLayout::single_stream(
+            8,
+            vec![Maxwell3dVertexAttribute {
                 location: 0,
+                binding: 0,
                 format: Maxwell3dVertexFormat::Float4,
                 offset: 0,
             }],
-        };
+        );
         assert_eq!(
             bad_layout.validate(),
             Err(VkBackendError::RecorderStateViolation(
@@ -3542,7 +3705,7 @@ mod tests {
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &verts,
+            vertex_buffers: &[(0, &verts)],
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
@@ -3591,7 +3754,7 @@ mod tests {
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &verts,
+            vertex_buffers: &[(0, &verts)],
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
@@ -3667,10 +3830,12 @@ mod tests {
         let u32_bytes =
             |vals: &[u32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
         // Valid U16 with negative vertex_offset keeping effective indices in [0..=2].
+        let vb48 = vec![0u8; 48];
+        let short_vb = vec![0u8; 8];
         assert_eq!(
             validate_indexed_vertex_bounds(
                 &layout,
-                48,
+                &[(0, &vb48)],
                 &u16_bytes(&[1, 2, 3]),
                 Maxwell3dIndexType::U16,
                 0,
@@ -3683,7 +3848,7 @@ mod tests {
         assert_eq!(
             validate_indexed_vertex_bounds(
                 &layout,
-                48,
+                &[(0, &vb48)],
                 &u16_bytes(&[0, 1, 2]),
                 Maxwell3dIndexType::U16,
                 0,
@@ -3697,7 +3862,7 @@ mod tests {
         assert_eq!(
             validate_indexed_vertex_bounds(
                 &layout,
-                48,
+                &[(0, &vb48)],
                 &u32_bytes(&[1, 2, 3]),
                 Maxwell3dIndexType::U32,
                 0,
@@ -3712,7 +3877,7 @@ mod tests {
         assert_eq!(
             validate_indexed_vertex_bounds(
                 &layout,
-                48,
+                &[(0, &vb48)],
                 &u16_bytes(&[0, 1, 3]),
                 Maxwell3dIndexType::U16,
                 0,
@@ -3726,7 +3891,7 @@ mod tests {
         assert_eq!(
             validate_indexed_vertex_bounds(
                 &layout,
-                48,
+                &[(0, &vb48)],
                 &u32_bytes(&[0, 1, 3]),
                 Maxwell3dIndexType::U32,
                 0,
@@ -3741,7 +3906,7 @@ mod tests {
         assert_eq!(
             validate_indexed_vertex_bounds(
                 &layout,
-                8,
+                &[(0, &short_vb)],
                 &u16_bytes(&[0]),
                 Maxwell3dIndexType::U16,
                 0,
@@ -3842,7 +4007,7 @@ mod tests {
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &verts,
+            vertex_buffers: &[(0, &verts)],
             cbufs: &[(ShaderStage::Vertex, 0, &oversized_cbuf)],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
@@ -4035,7 +4200,7 @@ mod tests {
                 fs_bytecode: fs,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: &layout,
-                vertex_data: &verts,
+                vertex_buffers: &[(0, &verts)],
                 cbufs: &[],
                 viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
                 scissor: Maxwell3dScissor::full_target(16, 16),
@@ -4071,7 +4236,7 @@ mod tests {
             fs_bytecode: &fs_texs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &verts,
+            vertex_buffers: &[(0, &verts)],
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
@@ -4209,7 +4374,7 @@ mod tests {
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &verts,
+            vertex_buffers: &[(0, &verts)],
             cbufs: &[
                 (ShaderStage::Vertex, 0, &vs_cbuf),
                 (ShaderStage::Fragment, 0, &fs_cbuf),
@@ -4271,14 +4436,15 @@ mod tests {
         );
 
         // Location == max (location 2 >= 2) -> Err.
-        let bad_loc = Maxwell3dVertexLayout {
-            stride: 16,
-            attributes: vec![Maxwell3dVertexAttribute {
+        let bad_loc = Maxwell3dVertexLayout::single_stream(
+            16,
+            vec![Maxwell3dVertexAttribute {
                 location: 2,
+                binding: 0,
                 format: Maxwell3dVertexFormat::Float4,
                 offset: 0,
             }],
-        };
+        );
         assert_eq!(
             bad_loc.validate_against(&lim),
             Err(VkBackendError::RecorderStateViolation(
@@ -4289,14 +4455,15 @@ mod tests {
         // Offset == max + 1 (17 > 16) -> Err.
         let mut lim_big_stride = lim;
         lim_big_stride.max_vertex_input_binding_stride = 64;
-        let bad_off = Maxwell3dVertexLayout {
-            stride: 40,
-            attributes: vec![Maxwell3dVertexAttribute {
+        let bad_off = Maxwell3dVertexLayout::single_stream(
+            40,
+            vec![Maxwell3dVertexAttribute {
                 location: 0,
+                binding: 0,
                 format: Maxwell3dVertexFormat::Float4,
                 offset: 17,
             }],
-        };
+        );
         assert_eq!(
             bad_off.validate_against(&lim_big_stride),
             Err(VkBackendError::RecorderStateViolation(
@@ -4305,14 +4472,15 @@ mod tests {
         );
 
         // Stride == max + 1 (33 > 32) -> Err.
-        let bad_stride = Maxwell3dVertexLayout {
-            stride: 33,
-            attributes: vec![Maxwell3dVertexAttribute {
+        let bad_stride = Maxwell3dVertexLayout::single_stream(
+            33,
+            vec![Maxwell3dVertexAttribute {
                 location: 0,
+                binding: 0,
                 format: Maxwell3dVertexFormat::Float4,
                 offset: 0,
             }],
-        };
+        );
         assert_eq!(
             bad_stride.validate_against(&lim),
             Err(VkBackendError::RecorderStateViolation(
@@ -4323,10 +4491,7 @@ mod tests {
         // max_vertex_input_bindings == 0: empty attrs ok, non-empty attrs err.
         let mut zero_bind = lim;
         zero_bind.max_vertex_input_bindings = 0;
-        let empty_layout = Maxwell3dVertexLayout {
-            stride: 0,
-            attributes: Vec::new(),
-        };
+        let empty_layout = Maxwell3dVertexLayout::default();
         assert_eq!(empty_layout.validate_against(&zero_bind), Ok(()));
         assert_eq!(
             pos_only_layout().validate_against(&zero_bind),
@@ -4517,7 +4682,7 @@ mod tests {
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &verts,
+            vertex_buffers: &[(0, &verts)],
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
@@ -4561,7 +4726,7 @@ mod tests {
                 fs_bytecode: &fs_signed,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: &layout,
-                vertex_data: &verts,
+                vertex_buffers: &[(0, &verts)],
                 cbufs: &[(ShaderStage::Fragment, 0, &cbuf)],
                 viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
                 scissor: Maxwell3dScissor::full_target(4, 4),
@@ -4593,7 +4758,7 @@ mod tests {
                 fs_bytecode: &fs_unsigned,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: &layout,
-                vertex_data: &verts,
+                vertex_buffers: &[(0, &verts)],
                 cbufs: &[(ShaderStage::Fragment, 0, &cbuf)],
                 viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
                 scissor: Maxwell3dScissor::full_target(4, 4),
@@ -4654,7 +4819,7 @@ mod tests {
                     fs_bytecode: fs,
                     topology: Maxwell3dTopology::TriangleList,
                     vertex_layout: &layout,
-                    vertex_data: &verts,
+                    vertex_buffers: &[(0, &verts)],
                     cbufs: &[(ShaderStage::Fragment, 0, &cbuf)],
                     viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
                     scissor: Maxwell3dScissor::full_target(4, 4),
@@ -4686,7 +4851,7 @@ mod tests {
                 fs_bytecode: &fs_bfi,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: &layout,
-                vertex_data: &verts,
+                vertex_buffers: &[(0, &verts)],
                 cbufs: &[(ShaderStage::Fragment, 0, &cbuf)],
                 viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
                 scissor: Maxwell3dScissor::full_target(4, 4),
@@ -4753,7 +4918,7 @@ mod tests {
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &verts,
+            vertex_buffers: &[(0, &verts)],
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
@@ -4812,21 +4977,23 @@ mod tests {
     }
 
     fn pos_uv_layout() -> Maxwell3dVertexLayout {
-        Maxwell3dVertexLayout {
-            stride: 24,
-            attributes: vec![
+        Maxwell3dVertexLayout::single_stream(
+            24,
+            vec![
                 Maxwell3dVertexAttribute {
                     location: 0,
+                    binding: 0,
                     format: Maxwell3dVertexFormat::Float4,
                     offset: 0,
                 },
                 Maxwell3dVertexAttribute {
                     location: 1,
+                    binding: 0,
                     format: Maxwell3dVertexFormat::Float2,
                     offset: 16,
                 },
             ],
-        }
+        )
     }
 
     #[test]
@@ -4876,7 +5043,7 @@ mod tests {
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &verts,
+            vertex_buffers: &[(0, &verts)],
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
@@ -4979,7 +5146,7 @@ mod tests {
             fs_bytecode: &fs_red,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &near_verts,
+            vertex_buffers: &[(0, &near_verts)],
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(32, 32).unwrap(),
             scissor: Maxwell3dScissor::full_target(32, 32),
@@ -4997,7 +5164,7 @@ mod tests {
         ]);
         let desc_far = Maxwell3dDrawDesc {
             fs_bytecode: &fs_blue,
-            vertex_data: &far_verts,
+            vertex_buffers: &[(0, &far_verts)],
             ..desc_near
         };
         session.draw_arrays(&desc_far, 3, 0).unwrap();
@@ -5024,7 +5191,7 @@ mod tests {
         };
         let desc_blend = Maxwell3dDrawDesc {
             fs_bytecode: &fs_green_half,
-            vertex_data: &blend_verts,
+            vertex_buffers: &[(0, &blend_verts)],
             depth_state: depth_less_readonly,
             blend_state,
             ..desc_near
@@ -5146,7 +5313,7 @@ mod tests {
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &verts,
+            vertex_buffers: &[(0, &verts)],
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
@@ -5178,7 +5345,7 @@ mod tests {
             fs_bytecode: &fs_tex,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &uv_layout,
-            vertex_data: &uv_verts,
+            vertex_buffers: &[(0, &uv_verts)],
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
@@ -5282,7 +5449,7 @@ mod tests {
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &verts,
+            vertex_buffers: &[(0, &verts)],
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
@@ -5345,7 +5512,7 @@ mod tests {
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &verts,
+            vertex_buffers: &[(0, &verts)],
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
             scissor: Maxwell3dScissor::full_target(4, 4),
@@ -5485,7 +5652,7 @@ mod tests {
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &verts,
+            vertex_buffers: &[(0, &verts)],
             cbufs: &[],
             viewport: Maxwell3dViewport {
                 x: 0.0,
@@ -5738,7 +5905,7 @@ mod tests {
             fs_bytecode: &fs_u,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &verts,
+            vertex_buffers: &[(0, &verts)],
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(8, 8).unwrap(),
             scissor: Maxwell3dScissor::full_target(8, 8),
@@ -5952,7 +6119,7 @@ mod tests {
                 fs_bytecode: &fs,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: &layout,
-                vertex_data: &verts,
+                vertex_buffers: &[(0, &verts)],
                 cbufs: &[],
                 viewport: vp,
                 scissor: sc,
@@ -5982,7 +6149,7 @@ mod tests {
                 fs_bytecode: &fs,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: &layout,
-                vertex_data: &verts,
+                vertex_buffers: &[(0, &verts)],
                 cbufs: &[],
                 viewport: vp,
                 scissor: sc,
@@ -6000,7 +6167,7 @@ mod tests {
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &verts,
+            vertex_buffers: &[(0, &verts)],
             cbufs: &[],
             viewport: vp,
             scissor: sc,
@@ -6050,7 +6217,7 @@ mod tests {
             fs_bytecode: &fs,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: &layout,
-            vertex_data: &verts,
+            vertex_buffers: &[(0, &verts)],
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
             scissor: Maxwell3dScissor::full_target(4, 4),
@@ -6104,5 +6271,152 @@ mod tests {
         let report = session.finish().unwrap();
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn vertex_format_table_and_multi_stream_layout_validation() {
+        use Maxwell3dVertexFormat as V;
+        let expected: [(V, u32, vk::Format); 28] = [
+            (V::Float1, 4, vk::Format::R32_SFLOAT),
+            (V::Float2, 8, vk::Format::R32G32_SFLOAT),
+            (V::Float3, 12, vk::Format::R32G32B32_SFLOAT),
+            (V::Float4, 16, vk::Format::R32G32B32A32_SFLOAT),
+            (V::Half2, 4, vk::Format::R16G16_SFLOAT),
+            (V::Half4, 8, vk::Format::R16G16B16A16_SFLOAT),
+            (V::Unorm8x1, 1, vk::Format::R8_UNORM),
+            (V::Unorm8x2, 2, vk::Format::R8G8_UNORM),
+            (V::Unorm8x4, 4, vk::Format::R8G8B8A8_UNORM),
+            (V::Bgra8Unorm, 4, vk::Format::B8G8R8A8_UNORM),
+            (V::Unorm16x1, 2, vk::Format::R16_UNORM),
+            (V::Unorm16x2, 4, vk::Format::R16G16_UNORM),
+            (V::Unorm16x4, 8, vk::Format::R16G16B16A16_UNORM),
+            (V::Snorm8x4, 4, vk::Format::R8G8B8A8_SNORM),
+            (V::Snorm16x2, 4, vk::Format::R16G16_SNORM),
+            (V::Snorm16x4, 8, vk::Format::R16G16B16A16_SNORM),
+            (V::Uint32x1, 4, vk::Format::R32_UINT),
+            (V::Uint32x2, 8, vk::Format::R32G32_UINT),
+            (V::Uint32x4, 16, vk::Format::R32G32B32A32_UINT),
+            (V::Uint8x4, 4, vk::Format::R8G8B8A8_UINT),
+            (V::Uint16x2, 4, vk::Format::R16G16_UINT),
+            (V::Uint16x4, 8, vk::Format::R16G16B16A16_UINT),
+            (V::Sint32x1, 4, vk::Format::R32_SINT),
+            (V::Sint32x2, 8, vk::Format::R32G32_SINT),
+            (V::Sint32x4, 16, vk::Format::R32G32B32A32_SINT),
+            (V::Sint8x4, 4, vk::Format::R8G8B8A8_SINT),
+            (V::Sint16x2, 4, vk::Format::R16G16_SINT),
+            (V::Sint16x4, 8, vk::Format::R16G16B16A16_SINT),
+        ];
+        for (fmt, sz, vk_fmt) in expected {
+            assert_eq!(fmt.byte_size(), sz, "{fmt:?}");
+            assert_eq!(fmt.to_vk(), vk_fmt, "{fmt:?}");
+        }
+
+        // single_stream(0, []) produces empty streams; single_stream(16, []) keeps binding 0.
+        assert_eq!(
+            Maxwell3dVertexLayout::single_stream(0, Vec::new()),
+            Maxwell3dVertexLayout::default()
+        );
+        assert_eq!(
+            Maxwell3dVertexLayout::single_stream(16, Vec::new()).streams,
+            vec![Maxwell3dVertexStreamLayout {
+                binding: 0,
+                stride: 16
+            }]
+        );
+
+        // Duplicate stream binding fails closed.
+        let dup_stream = Maxwell3dVertexLayout {
+            streams: vec![
+                Maxwell3dVertexStreamLayout {
+                    binding: 0,
+                    stride: 8,
+                },
+                Maxwell3dVertexStreamLayout {
+                    binding: 0,
+                    stride: 8,
+                },
+            ],
+            attributes: Vec::new(),
+        };
+        assert_eq!(
+            dup_stream.validate(),
+            Err(VkBackendError::RecorderStateViolation(
+                "duplicate_vertex_stream_binding"
+            ))
+        );
+
+        // Attribute referencing missing stream fails closed.
+        let missing_stream = Maxwell3dVertexLayout {
+            streams: vec![Maxwell3dVertexStreamLayout {
+                binding: 0,
+                stride: 8,
+            }],
+            attributes: vec![Maxwell3dVertexAttribute {
+                location: 0,
+                binding: 1,
+                format: V::Half2,
+                offset: 0,
+            }],
+        };
+        assert_eq!(
+            missing_stream.validate(),
+            Err(VkBackendError::RecorderStateViolation(
+                "vertex_attr_missing_stream"
+            ))
+        );
+
+        // Zero-stride stream referenced by attribute fails closed.
+        let zero_stride = Maxwell3dVertexLayout::single_stream(
+            0,
+            vec![Maxwell3dVertexAttribute {
+                location: 0,
+                binding: 0,
+                format: V::Half2,
+                offset: 0,
+            }],
+        );
+        assert_eq!(
+            zero_stride.validate(),
+            Err(VkBackendError::RecorderStateViolation(
+                "vertex_layout_zero_stride"
+            ))
+        );
+
+        // Binding index >= max_vertex_input_bindings fails closed.
+        let mut lim = test_device_limits();
+        lim.max_vertex_input_bindings = 2;
+        let oob_binding = Maxwell3dVertexLayout {
+            streams: vec![Maxwell3dVertexStreamLayout {
+                binding: 2,
+                stride: 4,
+            }],
+            attributes: vec![Maxwell3dVertexAttribute {
+                location: 0,
+                binding: 2,
+                format: V::Half2,
+                offset: 0,
+            }],
+        };
+        assert_eq!(
+            oob_binding.validate_against(&lim),
+            Err(VkBackendError::RecorderStateViolation(
+                "vertex_binding_count_exceeds_limit"
+            ))
+        );
+
+        // Exact 1-vertex VB (vb_len == stride == 16) is valid for index 0.
+        let pos_layout = pos_only_layout();
+        assert_eq!(
+            validate_indexed_vertex_bounds(
+                &pos_layout,
+                &[(0, &[0u8; 16])],
+                &0u16.to_le_bytes(),
+                Maxwell3dIndexType::U16,
+                0,
+                1,
+                0
+            ),
+            Ok(())
+        );
     }
 }

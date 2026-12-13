@@ -37,16 +37,18 @@ pub use maxwell_3d::{
     AsyncPipelineCompileMode, Maxwell3dClearColor, Maxwell3dDeviceLimits, Maxwell3dDrawDesc,
     Maxwell3dIndexType, Maxwell3dPipelineKey, Maxwell3dScissor, Maxwell3dSessionConfig,
     Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexLayout,
-    Maxwell3dViewport, Maxwell3dVkPipeline, Maxwell3dVkSession, PipelineCompileRequest,
-    color_output_type_for_rt, map_rt_format_to_vk, pixel_format_to_maxwell_rt,
+    Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkPipeline, Maxwell3dVkSession,
+    PipelineCompileRequest, color_output_type_for_rt, map_rt_format_to_vk,
+    pixel_format_to_maxwell_rt,
 };
 pub use maxwell_3d_pool::MAX_PREFETCH_QUEUE_DEPTH;
 pub use maxwell_3d_sink::{
     MAX_SHADER_CODE_BYTES, VkMaxwell3dSink, VkMaxwell3dSinkConfig, fetch_maxwell_shader_bytecode,
     fetch_maxwell_textures_2d, map_maxwell_blend_factor, map_maxwell_blend_op,
     map_maxwell_compare_op, map_maxwell_cull_face, map_maxwell_front_face, map_maxwell_rt_format,
-    map_maxwell_topology, map_maxwell_vertex_layout, map_maxwell_viewport, read_rt_pixels_from_bus,
-    read_zeta_d32_from_bus, write_rt_readback_to_bus, write_zeta_d32_to_bus,
+    map_maxwell_topology, map_maxwell_vertex_format, map_maxwell_vertex_layout,
+    map_maxwell_viewport, read_rt_pixels_from_bus, read_zeta_d32_from_bus,
+    write_rt_readback_to_bus, write_zeta_d32_to_bus,
 };
 pub use maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthState, FrontFace,

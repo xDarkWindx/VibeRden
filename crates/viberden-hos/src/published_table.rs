@@ -43,6 +43,9 @@ pub struct MappingChangeBatch {
     pub va_updates: Vec<VaMappingUpdate>,
     /// Physical ranges whose mappings changed (for coherence invalidation / fastmem updates).
     pub physical_stamps: Vec<(GuestPAddr, ByteLen)>,
+    /// Physical ranges whose ownership was released back to the host allocator (populated only
+    /// by `KPageTable::shrink_heap`; alias and shared-memory unmaps leave this empty).
+    pub released_physical: Vec<(GuestPAddr, ByteLen)>,
 }
 
 /// Disjoint, coalesced virtual-to-physical run stored inside [`PublishedPageTable`].
@@ -364,6 +367,7 @@ mod tests {
             new_epoch: MappingEpoch::new(epoch),
             va_updates,
             physical_stamps: Vec::new(),
+            released_physical: Vec::new(),
         }
     }
 

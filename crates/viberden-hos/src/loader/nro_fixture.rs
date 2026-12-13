@@ -427,6 +427,30 @@ pub const fn enc_bic_w(rd: u8, rn: u8, rm: u8) -> u32 {
     0x0A20_0000 | (((rm & 0x1F) as u32) << 16) | (((rn & 0x1F) as u32) << 5) | ((rd & 0x1F) as u32)
 }
 
+/// Encodes 64-bit `ADD Xd, Xn, Xm` (shifted register, shift=0).
+#[must_use]
+pub const fn enc_add_reg(rd: u8, rn: u8, rm: u8) -> u32 {
+    0x8B00_0000 | (((rm & 0x1F) as u32) << 16) | (((rn & 0x1F) as u32) << 5) | ((rd & 0x1F) as u32)
+}
+
+/// Encodes 64-bit `SUB Xd, Xn, Xm` (shifted register, shift=0).
+#[must_use]
+pub const fn enc_sub_reg(rd: u8, rn: u8, rm: u8) -> u32 {
+    0xCB00_0000 | (((rm & 0x1F) as u32) << 16) | (((rn & 0x1F) as u32) << 5) | ((rd & 0x1F) as u32)
+}
+
+/// Encodes 64-bit `BIC Xd, Xn, Xm` (`Xd = Xn & !Xm`).
+#[must_use]
+pub const fn enc_bic_x(rd: u8, rn: u8, rm: u8) -> u32 {
+    0x8A20_0000 | (((rm & 0x1F) as u32) << 16) | (((rn & 0x1F) as u32) << 5) | ((rd & 0x1F) as u32)
+}
+
+/// Encodes 64-bit `EOR Xd, Xn, Xm`.
+#[must_use]
+pub const fn enc_eor_x(rd: u8, rn: u8, rm: u8) -> u32 {
+    0xCA00_0000 | (((rm & 0x1F) as u32) << 16) | (((rn & 0x1F) as u32) << 5) | ((rd & 0x1F) as u32)
+}
+
 /// Builds a deterministic E2E micro-NRO that exercises `svcGetInfo`, `svcQueryMemory`,
 /// `svcGetSystemTick`, and `svcOutputDebugString("ok")` before returning cleanly via `RET`
 /// into the `hbloader` exit trampoline (`svcExitProcess`).
@@ -1051,6 +1075,267 @@ fn patch_insn(insns: &mut [u32], idx: usize, insn: u32) -> Result<(), LoaderErro
     Ok(())
 }
 
+/// Reproduces `libnx`'s `__libnx_initheap` sequence:
+/// - Queries `TotalMemorySize` (`6`) and `UsedMemorySize` (`7`) via `svcGetInfo`.
+/// - Computes `size = (total - used - 0x20_0000) & !0x1F_FFFF`.
+/// - Calls `svcSetHeapSize(size)` (on non-zero `W0`, stores `W0` on the stack and invokes
+///   `svcBreak(0, sp, 4)` just like `libnx::diagAbortWithResult`).
+/// - Writes and reads back the 64-bit sentinel `0x1122_3344_5566_7788` at `heap_base` and
+///   `heap_base + size - 8` (invoking `svcBreak` on mismatch), then returns cleanly via `RET`.
+pub fn micro_nro_libnx_initheap() -> Result<Vec<u8>, LoaderError> {
+    let mut insns = Vec::with_capacity(64);
+
+    // 1. svcGetInfo(TotalMemorySize = 6, CURRENT_PROCESS, 0) -> X19 = total
+    insns.push(enc_movz(1, InfoType::TotalMemorySize as u16, 0));
+    emit_mov_u32(&mut insns, 2, PSEUDO_HANDLE_CURRENT_PROCESS);
+    insns.push(enc_movz(3, 0, 0));
+    insns.push(enc_svc(u16::from(SvcId::GetInfo as u8)));
+    let br_getinfo_total_err = insns.len();
+    insns.push(enc_nop()); // patched: CBNZ W0, abort_with_result
+    insns.push(enc_mov_reg(19, 1));
+
+    // 2. svcGetInfo(UsedMemorySize = 7, CURRENT_PROCESS, 0) -> X20 = used
+    insns.push(enc_movz(1, InfoType::UsedMemorySize as u16, 0));
+    emit_mov_u32(&mut insns, 2, PSEUDO_HANDLE_CURRENT_PROCESS);
+    insns.push(enc_movz(3, 0, 0));
+    insns.push(enc_svc(u16::from(SvcId::GetInfo as u8)));
+    let br_getinfo_used_err = insns.len();
+    insns.push(enc_nop()); // patched: CBNZ W0, abort_with_result
+    insns.push(enc_mov_reg(20, 1));
+
+    // 3. X21 = (total - used - 0x20_0000) & !0x1F_FFFF
+    insns.push(enc_sub_reg(21, 19, 20));
+    insns.push(enc_movz(9, 0x0020, 1)); // 0x20_0000 (2 MiB)
+    insns.push(enc_sub_reg(21, 21, 9));
+    insns.push(enc_movz(10, 0xFFFF, 0));
+    insns.push(enc_movk(10, 0x001F, 1)); // 0x1F_FFFF
+    insns.push(enc_bic_x(21, 21, 10));
+
+    // 4. svcSetHeapSize(X1 = size) -> X22 = heap_base
+    insns.push(enc_mov_reg(1, 21));
+    insns.push(enc_svc(u16::from(SvcId::SetHeapSize as u8)));
+    let br_setheap_err = insns.len();
+    insns.push(enc_nop()); // patched: CBNZ W0, abort_with_result
+    insns.push(enc_mov_reg(22, 1));
+
+    // 5. X23 = 0x1122_3344_5566_7788
+    insns.push(enc_movz(23, 0x7788, 0));
+    insns.push(enc_movk(23, 0x5566, 1));
+    insns.push(enc_movk(23, 0x3344, 2));
+    insns.push(enc_movk(23, 0x1122, 3));
+
+    // 6. Write and read back sentinel at heap_base
+    insns.push(enc_str_u64(23, 22, 0));
+    insns.push(enc_ldr_u64(9, 22, 0));
+    insns.push(enc_eor_x(10, 9, 23));
+    let br_first_mismatch = insns.len();
+    insns.push(enc_nop()); // patched: CBNZ X10, mismatch_break
+
+    // 7. Write and read back sentinel at heap_base + size - 8
+    insns.push(enc_add_reg(24, 22, 21));
+    insns.push(enc_sub_imm(24, 24, 8));
+    insns.push(enc_str_u64(23, 24, 0));
+    insns.push(enc_ldr_u64(9, 24, 0));
+    insns.push(enc_eor_x(10, 9, 23));
+    let br_last_mismatch = insns.len();
+    insns.push(enc_nop()); // patched: CBNZ X10, mismatch_break
+
+    // 8. Clean return via hbloader exit trampoline.
+    insns.push(enc_ret(30));
+
+    // abort_with_result: store W0 on 16-byte aligned stack slot and call svcBreak(0, sp, 4)
+    let abort_with_result_idx = insns.len();
+    insns.push(enc_sub_imm(31, 31, 16));
+    insns.push(enc_str_u32(0, 31, 0));
+    insns.push(enc_movz(0, 0, 0));
+    insns.push(enc_add_imm(1, 31, 0));
+    insns.push(enc_movz(2, 4, 0));
+    insns.push(enc_svc(u16::from(SvcId::Break as u8)));
+    insns.push(enc_brk(0x00B1));
+
+    // mismatch_break: call svcBreak(1, 0, 0)
+    let mismatch_break_idx = insns.len();
+    insns.push(enc_movz(0, 1, 0));
+    insns.push(enc_movz(1, 0, 0));
+    insns.push(enc_movz(2, 0, 0));
+    insns.push(enc_svc(u16::from(SvcId::Break as u8)));
+    insns.push(enc_brk(0x00B2));
+
+    for br_idx in [br_getinfo_total_err, br_getinfo_used_err, br_setheap_err] {
+        patch_insn(
+            &mut insns,
+            br_idx,
+            enc_cbnz(0, branch_delta_words(br_idx, abort_with_result_idx)?, false),
+        )?;
+    }
+    for br_idx in [br_first_mismatch, br_last_mismatch] {
+        patch_insn(
+            &mut insns,
+            br_idx,
+            enc_cbnz(10, branch_delta_words(br_idx, mismatch_break_idx)?, true),
+        )?;
+    }
+
+    let (raw, _layout) = build_synthetic_nro(&SyntheticNroSpec {
+        text_insns: &insns,
+        rodata: &[],
+        data: &[],
+        bss_size: 0,
+        include_mod0: true,
+        build_id: [0xB1; 32],
+    })?;
+    Ok(raw)
+}
+
+/// Exercises heap physical reclamation and re-zeroing across 4 grow/dirty/shrink cycles plus a
+/// final grow/verify cycle (`[B2]`):
+/// - Each cycle: `svcSetHeapSize(32 MiB)` -> checks `W0 == 0` -> verifies first & last 64-bit
+///   words are `0` (`BRK` on stale data) -> stores `0xDEAD_BEEF_CAFE_BABE` to both ->
+///   `svcSetHeapSize(0)` -> checks `W0 == 0`.
+/// - Final cycle: `svcSetHeapSize(32 MiB)` -> checks `W0 == 0` -> verifies first & last words
+///   are `0` -> returns cleanly via `RET`.
+pub fn micro_nro_heap_shrink_reuse() -> Result<Vec<u8>, LoaderError> {
+    let mut insns = Vec::with_capacity(48);
+
+    // X19 = 32 MiB (0x0200_0000)
+    insns.push(enc_movz(19, 0x0200, 1));
+    // X20 = 0xDEAD_BEEF_CAFE_BABE
+    insns.push(enc_movz(20, 0xBABE, 0));
+    insns.push(enc_movk(20, 0xCAFE, 1));
+    insns.push(enc_movk(20, 0xBEEF, 2));
+    insns.push(enc_movk(20, 0xDEAD, 3));
+    // X21 = 4 loop cycles
+    insns.push(enc_movz(21, 4, 0));
+
+    let loop_head_idx = insns.len();
+    // Grow heap to 32 MiB.
+    insns.push(enc_mov_reg(1, 19));
+    insns.push(enc_svc(u16::from(SvcId::SetHeapSize as u8)));
+    let br_grow_err = insns.len();
+    insns.push(enc_nop()); // patched: CBNZ W0, fail_svc
+    insns.push(enc_mov_reg(22, 1));
+
+    // Verify first and last 64-bit words are zero.
+    insns.push(enc_ldr_u64(9, 22, 0));
+    let br_loop_first_stale = insns.len();
+    insns.push(enc_nop()); // patched: CBNZ X9, fail_stale
+    insns.push(enc_add_reg(23, 22, 19));
+    insns.push(enc_sub_imm(23, 23, 8));
+    insns.push(enc_ldr_u64(9, 23, 0));
+    let br_loop_last_stale = insns.len();
+    insns.push(enc_nop()); // patched: CBNZ X9, fail_stale
+
+    // Dirty first and last 64-bit words with sentinel.
+    insns.push(enc_str_u64(20, 22, 0));
+    insns.push(enc_str_u64(20, 23, 0));
+
+    // Shrink heap back to 0.
+    insns.push(enc_movz(1, 0, 0));
+    insns.push(enc_svc(u16::from(SvcId::SetHeapSize as u8)));
+    let br_shrink_err = insns.len();
+    insns.push(enc_nop()); // patched: CBNZ W0, fail_svc
+
+    // Decrement loop counter and branch back if non-zero.
+    insns.push(enc_sub_imm(21, 21, 1));
+    let br_loop_back = insns.len();
+    insns.push(enc_cbnz(
+        21,
+        branch_delta_words(br_loop_back, loop_head_idx)?,
+        true,
+    ));
+
+    // Final grow to 32 MiB and verify both ends are zero.
+    insns.push(enc_mov_reg(1, 19));
+    insns.push(enc_svc(u16::from(SvcId::SetHeapSize as u8)));
+    let br_final_grow_err = insns.len();
+    insns.push(enc_nop()); // patched: CBNZ W0, fail_svc
+    insns.push(enc_mov_reg(22, 1));
+
+    insns.push(enc_ldr_u64(9, 22, 0));
+    let br_final_first_stale = insns.len();
+    insns.push(enc_nop()); // patched: CBNZ X9, fail_stale
+    insns.push(enc_add_reg(23, 22, 19));
+    insns.push(enc_sub_imm(23, 23, 8));
+    insns.push(enc_ldr_u64(9, 23, 0));
+    let br_final_last_stale = insns.len();
+    insns.push(enc_nop()); // patched: CBNZ X9, fail_stale
+
+    insns.push(enc_ret(30));
+
+    let fail_svc_idx = insns.len();
+    insns.push(enc_brk(0x0001));
+    let fail_stale_idx = insns.len();
+    insns.push(enc_brk(0x0002));
+
+    for br_idx in [br_grow_err, br_shrink_err, br_final_grow_err] {
+        patch_insn(
+            &mut insns,
+            br_idx,
+            enc_cbnz(0, branch_delta_words(br_idx, fail_svc_idx)?, false),
+        )?;
+    }
+    for br_idx in [
+        br_loop_first_stale,
+        br_loop_last_stale,
+        br_final_first_stale,
+        br_final_last_stale,
+    ] {
+        patch_insn(
+            &mut insns,
+            br_idx,
+            enc_cbnz(9, branch_delta_words(br_idx, fail_stale_idx)?, true),
+        )?;
+    }
+
+    let (raw, _layout) = build_synthetic_nro(&SyntheticNroSpec {
+        text_insns: &insns,
+        rodata: &[],
+        data: &[],
+        bss_size: 0,
+        include_mod0: true,
+        build_id: [0xB2; 32],
+    })?;
+    Ok(raw)
+}
+
+/// Builds a minimal NRO with entry branch (from `build_synthetic_nro`) followed by
+/// `NOP; NOP; NOP; svc #0x07` (`codex #68 [B3]` `max_steps` block-tail overshoot reproducer).
+pub fn micro_nro_max_steps_block_tail() -> Result<Vec<u8>, LoaderError> {
+    let insns = [
+        enc_nop(),
+        enc_nop(),
+        enc_nop(),
+        enc_svc(u16::from(SvcId::ExitProcess as u8)),
+    ];
+    let (raw, _layout) = build_synthetic_nro(&SyntheticNroSpec {
+        text_insns: &insns,
+        rodata: &[],
+        data: &[],
+        bss_size: 0,
+        include_mod0: true,
+        build_id: [0xB3; 32],
+    })?;
+    Ok(raw)
+}
+
+/// Builds a minimal NRO with `nop_count` consecutive `NOP` instructions followed by `svc #0x07`
+/// for testing straight-line basic blocks longer than the overshoot guard window (`> 64` insns).
+pub fn micro_nro_long_block_then_exit(nop_count: usize) -> Result<Vec<u8>, LoaderError> {
+    let total_insns = nop_count.checked_add(1).ok_or(LoaderError::Overflow)?;
+    let mut insns = Vec::with_capacity(total_insns);
+    insns.resize(nop_count, enc_nop());
+    insns.push(enc_svc(u16::from(SvcId::ExitProcess as u8)));
+    let (raw, _layout) = build_synthetic_nro(&SyntheticNroSpec {
+        text_insns: &insns,
+        rodata: &[],
+        data: &[],
+        bss_size: 0,
+        include_mod0: true,
+        build_id: [0xB4; 32],
+    })?;
+    Ok(raw)
+}
+
 fn align_up_page_u32(value: u32) -> Result<u32, LoaderError> {
     let mask = u32::try_from(GUEST_PAGE_MASK).map_err(|_| LoaderError::Overflow)?;
     value
@@ -1079,10 +1364,11 @@ mod tests {
     use super::{
         SYNTHETIC_ENTRY_OFFSET_WITH_MOD0, SYNTHETIC_ENTRY_OFFSET_WITHOUT_MOD0,
         SYNTHETIC_MOD0_OFFSET, SyntheticNroSpec, build_synthetic_nro, compute_synthetic_nro_layout,
-        enc_add_imm, enc_adr, enc_b, enc_bic_w, enc_bl, enc_blr, enc_brk, enc_cbnz, enc_cbz,
-        enc_eor_w, enc_ldaxr_u32, enc_ldr_u32, enc_ldr_u64, enc_mov_reg, enc_movk, enc_movn,
-        enc_movz, enc_mrs_cntpct, enc_mrs_tpidrro, enc_nop, enc_orr_x_lsl, enc_ret, enc_stlxr_u32,
-        enc_str_u32, enc_str_u64, enc_sub_imm, enc_svc, enc_ubfm_x,
+        enc_add_imm, enc_add_reg, enc_adr, enc_b, enc_bic_w, enc_bic_x, enc_bl, enc_blr, enc_brk,
+        enc_cbnz, enc_cbz, enc_eor_w, enc_eor_x, enc_ldaxr_u32, enc_ldr_u32, enc_ldr_u64,
+        enc_mov_reg, enc_movk, enc_movn, enc_movz, enc_mrs_cntpct, enc_mrs_tpidrro, enc_nop,
+        enc_orr_x_lsl, enc_ret, enc_stlxr_u32, enc_str_u32, enc_str_u64, enc_sub_imm, enc_sub_reg,
+        enc_svc, enc_ubfm_x,
     };
     use crate::loader::{LoaderError, NroImage, load_nro_into_page_table};
     use crate::memory_types::{AddressSpaceKind, MemoryPermission, MemoryState, RegionBounds};
@@ -1100,6 +1386,7 @@ mod tests {
             dram_layout: DramLayout::Gb4,
             code_range: RegionBounds::new(GuestVAddr::new(code_start), ByteLen::new(code_size)),
             max_regions: DEFAULT_MAX_VM_REGIONS,
+            application_memory_cap: None,
         };
         let pt = KPageTable::new(cfg, clock).unwrap();
         let published = PublishedPageTable::new(pt.epoch());
@@ -1338,6 +1625,10 @@ mod tests {
         assert_eq!(enc_ubfm_x(0, 1, 36, 38), 0xD364_9820);
         assert_eq!(enc_eor_w(0, 1, 2), 0x4A02_0020);
         assert_eq!(enc_bic_w(0, 1, 2), 0x0A22_0020);
+        assert_eq!(enc_add_reg(0, 1, 2), 0x8B02_0020);
+        assert_eq!(enc_sub_reg(0, 1, 2), 0xCB02_0020);
+        assert_eq!(enc_bic_x(0, 1, 2), 0x8A22_0020);
+        assert_eq!(enc_eor_x(0, 1, 2), 0xCA02_0020);
     }
 
     fn text_words_of(raw: &[u8], img: &NroImage) -> Vec<u32> {
@@ -1553,5 +1844,46 @@ mod tests {
         assert!(words.contains(&enc_stlxr_u32(1, 31, 19)));
         assert!(words.contains(&enc_ret(28)));
         assert!(words.contains(&enc_ret(30)));
+    }
+
+    #[test]
+    fn wave3_delta_micro_nros_parse_cleanly_and_encode_expected_svcs() {
+        let initheap = super::micro_nro_libnx_initheap().unwrap();
+        let img_initheap = NroImage::parse(&initheap).unwrap();
+        let words_initheap = text_words_of(&initheap, &img_initheap);
+        assert!(words_initheap.contains(&enc_svc(u16::from(super::SvcId::GetInfo as u8))));
+        assert!(words_initheap.contains(&enc_svc(u16::from(super::SvcId::SetHeapSize as u8))));
+        assert!(words_initheap.contains(&enc_svc(u16::from(super::SvcId::Break as u8))));
+        assert!(words_initheap.contains(&enc_ret(30)));
+
+        let reuse = super::micro_nro_heap_shrink_reuse().unwrap();
+        let img_reuse = NroImage::parse(&reuse).unwrap();
+        let words_reuse = text_words_of(&reuse, &img_reuse);
+        assert!(words_reuse.contains(&enc_svc(u16::from(super::SvcId::SetHeapSize as u8))));
+        assert!(words_reuse.contains(&enc_brk(0x0001)));
+        assert!(words_reuse.contains(&enc_brk(0x0002)));
+        assert!(words_reuse.contains(&enc_ret(30)));
+
+        let tail = super::micro_nro_max_steps_block_tail().unwrap();
+        let img_tail = NroImage::parse(&tail).unwrap();
+        let words_tail = text_words_of(&tail, &img_tail);
+        assert_eq!(
+            &words_tail[0..4],
+            &[
+                enc_nop(),
+                enc_nop(),
+                enc_nop(),
+                enc_svc(u16::from(super::SvcId::ExitProcess as u8)),
+            ]
+        );
+
+        let long = super::micro_nro_long_block_then_exit(80).unwrap();
+        let img_long = NroImage::parse(&long).unwrap();
+        let words_long = text_words_of(&long, &img_long);
+        assert!(words_long[0..80].iter().all(|&w| w == enc_nop()));
+        assert_eq!(
+            words_long[80],
+            enc_svc(u16::from(super::SvcId::ExitProcess as u8))
+        );
     }
 }

@@ -66,6 +66,9 @@ pub struct PageTableConfig {
     pub code_range: RegionBounds,
     /// Upper bound on tracked VM regions (must be `>= 1`).
     pub max_regions: usize,
+    /// Optional tighter application memory pool cap (must be non-zero, 2 MiB aligned, and
+    /// `<= platform.application_memory_bytes(dram_layout)`). When `None`, uses the platform limit.
+    pub application_memory_cap: Option<ByteLen>,
 }
 
 /// Structured error returned by [`KPageTable`] and [`crate::PublishedPageTable`] operations.
@@ -87,6 +90,13 @@ pub enum PageTableError {
     },
     /// `max_regions` was zero.
     InvalidMaxRegions,
+    /// `application_memory_cap` was zero, not 2 MiB aligned, or exceeded `platform_limit`.
+    InvalidApplicationMemoryCap {
+        /// Caller-supplied cap.
+        requested: ByteLen,
+        /// Platform upper bound for `(platform, dram_layout)`.
+        platform_limit: ByteLen,
+    },
     /// `code_range` is empty, misaligned, overflowing, or outside `[HOS_ASLR_START_39, 512 GiB)`.
     InvalidCodeRange {
         /// Configured code start address.
@@ -199,9 +209,10 @@ impl PageTableError {
             Self::UnsupportedAddressSpace { .. }
             | Self::UnsupportedDramLayout { .. }
             | Self::InvalidAttributeCombination { .. } => ResultCode::KERNEL_INVALID_COMBINATION,
-            Self::InvalidMaxRegions | Self::EmptyRange | Self::MisalignedSize { .. } => {
-                ResultCode::KERNEL_INVALID_SIZE
-            }
+            Self::InvalidMaxRegions
+            | Self::InvalidApplicationMemoryCap { .. }
+            | Self::EmptyRange
+            | Self::MisalignedSize { .. } => ResultCode::KERNEL_INVALID_SIZE,
             Self::MisalignedAddress { .. }
             | Self::AddressOverflow { .. }
             | Self::PhysicalOverflow { .. } => ResultCode::KERNEL_INVALID_ADDRESS,
@@ -237,6 +248,13 @@ impl fmt::Display for PageTableError {
                 )
             }
             Self::InvalidMaxRegions => f.write_str("max_regions must be greater than zero"),
+            Self::InvalidApplicationMemoryCap {
+                requested,
+                platform_limit,
+            } => write!(
+                f,
+                "invalid application memory cap {requested} (must be non-zero, 2 MiB aligned, and <= {platform_limit})"
+            ),
             Self::InvalidCodeRange { start, size } => {
                 write!(f, "invalid code region ({start}, {size})")
             }
@@ -490,13 +508,27 @@ impl KPageTable {
         if config.max_regions == 0 {
             return Err(PageTableError::InvalidMaxRegions);
         }
-        let Some(application_memory_limit) =
-            config.platform.application_memory_bytes(config.dram_layout)
+        let Some(platform_app_limit) = config.platform.application_memory_bytes(config.dram_layout)
         else {
             return Err(PageTableError::UnsupportedDramLayout {
                 platform: config.platform.platform,
                 layout: config.dram_layout,
             });
+        };
+        let application_memory_limit = match config.application_memory_cap {
+            Some(cap) => {
+                if cap.is_zero()
+                    || !cap.get().is_multiple_of(HOS_REGION_ALIGNMENT)
+                    || cap > platform_app_limit
+                {
+                    return Err(PageTableError::InvalidApplicationMemoryCap {
+                        requested: cap,
+                        platform_limit: platform_app_limit,
+                    });
+                }
+                cap
+            }
+            None => platform_app_limit,
         };
 
         let code_start = config.code_range.start.get();
@@ -841,6 +873,7 @@ impl KPageTable {
                 new_epoch: epoch,
                 va_updates,
                 physical_stamps,
+                released_physical: Vec::new(),
             },
         ))
     }
@@ -958,6 +991,7 @@ impl KPageTable {
                 new_epoch: epoch,
                 va_updates,
                 physical_stamps,
+                released_physical: Vec::new(),
             },
         ))
     }
@@ -1018,6 +1052,7 @@ impl KPageTable {
             new_epoch: epoch,
             va_updates,
             physical_stamps,
+            released_physical: Vec::new(),
         })
     }
 
@@ -1079,6 +1114,7 @@ impl KPageTable {
             new_epoch: epoch,
             va_updates,
             physical_stamps,
+            released_physical: Vec::new(),
         })
     }
 
@@ -1137,6 +1173,7 @@ impl KPageTable {
                 perms: permission,
             }],
             physical_stamps: vec![(paddr, size)],
+            released_physical: Vec::new(),
         })
     }
 
@@ -1196,6 +1233,7 @@ impl KPageTable {
                 len: size,
             }],
             physical_stamps,
+            released_physical: Vec::new(),
         })
     }
 
@@ -1292,6 +1330,7 @@ impl KPageTable {
                 perms: reservation.permission,
             }],
             physical_stamps: vec![(reservation.paddr, reservation.len)],
+            released_physical: Vec::new(),
         })
     }
 
@@ -1512,9 +1551,12 @@ impl KPageTable {
         let epoch = self.advance_epoch()?;
         self.split_boundaries(tail_start, tail_end);
         let mut physical_stamps = Vec::with_capacity(runs.len());
+        let mut released_physical = Vec::with_capacity(runs.len());
         for run in &runs {
             let _ = self.regions.remove(&run.va_start);
-            physical_stamps.push((run.paddr, ByteLen::new(run.len)));
+            let range = (run.paddr, ByteLen::new(run.len));
+            physical_stamps.push(range);
+            released_physical.push(range);
         }
         self.current_heap_size = new_size;
 
@@ -1532,6 +1574,7 @@ impl KPageTable {
                     len: tail_len,
                 }],
                 physical_stamps,
+                released_physical,
             }),
         ))
     }
@@ -1945,6 +1988,7 @@ mod tests {
                 ByteLen::new(0x0040_0000),
             ),
             max_regions: DEFAULT_MAX_VM_REGIONS,
+            application_memory_cap: None,
         }
     }
 
@@ -3691,5 +3735,161 @@ mod tests {
                 ResultCode::KERNEL_INVALID_MEMORY_REGION
             );
         }
+    }
+
+    #[test]
+    fn application_memory_cap_overrides_limit_and_rejects_invalid_values() {
+        let platform = PlatformFacts::SWITCH1;
+        let layout = DramLayout::Gb4;
+        let platform_limit = platform.application_memory_bytes(layout).unwrap();
+
+        // Valid 2 MiB-aligned cap <= platform_limit succeeds and overrides application_memory_limit.
+        let valid_cap = ByteLen::new(64 * 1024 * 1024);
+        let mut cfg = default_config(platform, layout);
+        cfg.application_memory_cap = Some(valid_cap);
+        let pt = KPageTable::new(cfg, MappingEpochClock::new()).unwrap();
+        assert_eq!(pt.application_memory_limit(), valid_cap);
+        assert_eq!(pt.stats().application_memory_limit, valid_cap);
+
+        // Largest 2 MiB-aligned cap <= platform_limit is also valid.
+        let aligned_max = ByteLen::new(platform_limit.get() & !(HOS_REGION_ALIGNMENT - 1));
+        cfg.application_memory_cap = Some(aligned_max);
+        let pt_exact = KPageTable::new(cfg, MappingEpochClock::new()).unwrap();
+        assert_eq!(pt_exact.application_memory_limit(), aligned_max);
+
+        // Zero cap fails closed with InvalidApplicationMemoryCap -> KERNEL_INVALID_SIZE.
+        cfg.application_memory_cap = Some(ByteLen::ZERO);
+        let err_zero = KPageTable::new(cfg, MappingEpochClock::new()).unwrap_err();
+        assert_eq!(
+            err_zero,
+            PageTableError::InvalidApplicationMemoryCap {
+                requested: ByteLen::ZERO,
+                platform_limit,
+            }
+        );
+        assert_eq!(err_zero.to_result_code(), ResultCode::KERNEL_INVALID_SIZE);
+        assert!(
+            err_zero
+                .to_string()
+                .contains("invalid application memory cap")
+        );
+
+        // Misaligned cap (0x1000) fails closed.
+        let misaligned = ByteLen::new(0x1000);
+        cfg.application_memory_cap = Some(misaligned);
+        let err_misaligned = KPageTable::new(cfg, MappingEpochClock::new()).unwrap_err();
+        assert_eq!(
+            err_misaligned,
+            PageTableError::InvalidApplicationMemoryCap {
+                requested: misaligned,
+                platform_limit,
+            }
+        );
+        assert_eq!(
+            err_misaligned.to_result_code(),
+            ResultCode::KERNEL_INVALID_SIZE
+        );
+
+        // 2 MiB-aligned cap exceeding platform_limit fails closed specifically on `cap > platform_limit`.
+        let over_limit = ByteLen::new(aligned_max.get() + 2 * HOS_REGION_ALIGNMENT);
+        assert!(over_limit.get().is_multiple_of(HOS_REGION_ALIGNMENT));
+        assert!(over_limit > platform_limit);
+        cfg.application_memory_cap = Some(over_limit);
+        let err_over = KPageTable::new(cfg, MappingEpochClock::new()).unwrap_err();
+        assert_eq!(
+            err_over,
+            PageTableError::InvalidApplicationMemoryCap {
+                requested: over_limit,
+                platform_limit,
+            }
+        );
+        assert_eq!(err_over.to_result_code(), ResultCode::KERNEL_INVALID_SIZE);
+    }
+
+    #[test]
+    fn shrink_heap_populates_released_physical_while_alias_and_shared_unmaps_do_not() {
+        let mut pt = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            MappingEpochClock::new(),
+        )
+        .unwrap();
+        let mut published = PublishedPageTable::new(pt.epoch());
+
+        // Grow heap in two non-contiguous physical chunks: 2 MiB at 0x1000_0000, then +4 MiB at 0x2000_0000.
+        let chunk1 = ByteLen::new(HOS_REGION_ALIGNMENT);
+        let chunk2 = ByteLen::new(HOS_REGION_ALIGNMENT * 2);
+        let pa1 = GuestPAddr::new(0x1000_0000);
+        let pa2 = GuestPAddr::new(0x2000_0000);
+
+        let res1 = pt.begin_heap_growth(chunk1, |_| Some(pa1)).unwrap();
+        let (_, b1) = pt
+            .commit_heap_growth(
+                res1,
+                ZeroedPhysicalReceipt {
+                    paddr: pa1,
+                    len: chunk1,
+                    kind: KernelZeroKind::HeapGrowthZero,
+                },
+            )
+            .unwrap();
+        assert_eq!(b1.released_physical, Vec::new());
+        published.apply_batch(&b1).unwrap();
+
+        let total = ByteLen::new(chunk1.get() + chunk2.get());
+        let res2 = pt.begin_heap_growth(total, |_| Some(pa2)).unwrap();
+        let (_, b2) = pt
+            .commit_heap_growth(
+                res2,
+                ZeroedPhysicalReceipt {
+                    paddr: pa2,
+                    len: chunk2,
+                    kind: KernelZeroKind::HeapGrowthZero,
+                },
+            )
+            .unwrap();
+        assert_eq!(b2.released_physical, Vec::new());
+        published.apply_batch(&b2).unwrap();
+
+        // Map and unmap a stack alias over a page of heap -> released_physical MUST be empty.
+        let alias_src = pt.heap_region().start;
+        let alias_dst = pt.stack_region().start;
+        let page = ByteLen::new(0x1000);
+        let (_, map_alias_batch) = pt.map_memory_alias(alias_dst, alias_src, page).unwrap();
+        assert_eq!(map_alias_batch.released_physical, Vec::new());
+        published.apply_batch(&map_alias_batch).unwrap();
+
+        let (_, unmap_alias_batch) = pt.unmap_memory_alias(alias_dst, alias_src, page).unwrap();
+        assert_eq!(
+            unmap_alias_batch.released_physical,
+            Vec::new(),
+            "alias unmap does not release physical ownership"
+        );
+        published.apply_batch(&unmap_alias_batch).unwrap();
+
+        // Map and unmap shared memory -> released_physical MUST be empty.
+        let shared_va = pt.kernel_map_region().start;
+        let backing_pa = GuestPAddr::new(0x3000_0000);
+        let map_shm_batch = pt
+            .map_shared_memory(shared_va, backing_pa, page, MemoryPermission::READ_WRITE)
+            .unwrap();
+        assert_eq!(map_shm_batch.released_physical, Vec::new());
+        published.apply_batch(&map_shm_batch).unwrap();
+
+        let unmap_shm_batch = pt.unmap_shared_memory(shared_va, backing_pa, page).unwrap();
+        assert_eq!(
+            unmap_shm_batch.released_physical,
+            Vec::new(),
+            "shared memory unmap does not release physical ownership"
+        );
+        published.apply_batch(&unmap_shm_batch).unwrap();
+
+        // Shrink heap all the way to 0 -> released_physical MUST contain both exact physical runs.
+        let (_, shrink_opt) = pt.shrink_heap(ByteLen::ZERO).unwrap();
+        let shrink_batch = shrink_opt.unwrap();
+        assert_eq!(
+            shrink_batch.released_physical,
+            vec![(pa1, chunk1), (pa2, chunk2)]
+        );
+        assert_eq!(shrink_batch.released_physical, shrink_batch.physical_stamps);
     }
 }

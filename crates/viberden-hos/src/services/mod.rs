@@ -300,6 +300,7 @@ pub(crate) mod test_harness {
                     ByteLen::new(0x20_0000),
                 ),
                 max_regions: 256,
+                application_memory_cap: None,
             },
             handle_table_size: 256,
             max_kernel_objects: 512,

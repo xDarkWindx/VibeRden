@@ -697,7 +697,7 @@ fn dispatch_misc_abi<I: IpcBridge>(
             }
             SvcOutcome::Continue
         }
-        SvcId::Break => handle_break_svc(caller, ctx, kernel, ipc),
+        SvcId::Break => handle_break_svc(caller, ctx, kernel, hle_mem, ipc),
         SvcId::OutputDebugString => {
             handle_output_debug_string(caller, ctx, kernel, hle_mem);
             SvcOutcome::Continue
@@ -726,12 +726,29 @@ fn handle_break_svc<I: IpcBridge>(
     caller: KernelObjectHandle,
     ctx: &CpuContext,
     kernel: &mut KernelState,
+    hle_mem: &mut dyn GuestMemoryAccess,
     ipc: &mut I,
 ) -> SvcOutcome {
+    let address = reg_x(ctx, 1);
+    let size = reg_x(ctx, 2);
+    let payload_u32 = if size == 4 {
+        let mut buf = [0_u8; 4];
+        if hle_mem
+            .read_bytes(GuestVAddr::new(address), &mut buf)
+            .is_ok()
+        {
+            Some(u32::from_le_bytes(buf))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let ev = BreakEvent {
         reason: reg_w(ctx, 0),
-        address: reg_x(ctx, 1),
-        size: reg_x(ctx, 2),
+        address,
+        size,
+        payload_u32,
     };
     let _ = kernel.dispatch_svc(
         caller,
@@ -739,6 +756,7 @@ fn handle_break_svc<I: IpcBridge>(
             reason: ev.reason,
             address: ev.address,
             size: ev.size,
+            payload_u32: ev.payload_u32,
         },
         None,
     );
@@ -1579,6 +1597,7 @@ mod tests {
                     ByteLen::new(0x40_0000),
                 ),
                 max_regions: DEFAULT_MAX_VM_REGIONS,
+                application_memory_cap: None,
             },
             handle_table_size: 256,
             max_kernel_objects: DEFAULT_MAX_KERNEL_OBJECTS,
@@ -2781,6 +2800,7 @@ mod tests {
                 reason: 0x5,
                 address: 0x1000,
                 size: 0x20,
+                payload_u32: None,
             })
         );
         let ranked = ipc.gaps().ranked_entries();
@@ -3577,5 +3597,102 @@ mod tests {
         assert_eq!(retry_ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
         assert_ne!(retry_ctx.x[1], name_va.get());
         assert_eq!(ipc.attached_sessions.len(), 1);
+    }
+
+    #[test]
+    fn break_svc_captures_payload_u32_when_size_is_4_and_readable() {
+        let (mut kernel, main_h, tls_va) = make_kernel_and_main();
+        let mut mem = MockMemory::default();
+        let mut host = MockHost::new();
+        let mut ipc = MockIpc::default();
+        let mut tls_alloc = TlsSlotAllocator::new();
+
+        let payload_va = GuestVAddr::new(0x0000_0001_0000_2000);
+        let expected_word: u32 = ResultCode::KERNEL_OUT_OF_MEMORY.raw();
+        mem.write_raw(payload_va, &expected_word.to_le_bytes());
+
+        // 1. size == 4 and readable -> captures Some(expected_word).
+        let mut ctx = CpuContext::default();
+        ctx.x[0] = 0;
+        ctx.x[1] = payload_va.get();
+        ctx.x[2] = 4;
+        let out = handle_svc(
+            u16::from(SvcId::Break.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        let expected_ev = BreakEvent {
+            reason: 0,
+            address: payload_va.get(),
+            size: 4,
+            payload_u32: Some(expected_word),
+        };
+        assert_eq!(out, SvcOutcome::GuestBreak(expected_ev));
+        assert_eq!(kernel.break_events(), &[expected_ev]);
+
+        // 2. size == 4 and unmapped -> fail-soft None.
+        let unmapped_va = GuestVAddr::new(0x0000_0001_0000_9000);
+        let mut ctx_unmapped = CpuContext::default();
+        ctx_unmapped.x[0] = 1;
+        ctx_unmapped.x[1] = unmapped_va.get();
+        ctx_unmapped.x[2] = 4;
+        let out_unmapped = handle_svc(
+            u16::from(SvcId::Break.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx_unmapped,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            out_unmapped,
+            SvcOutcome::GuestBreak(BreakEvent {
+                reason: 1,
+                address: unmapped_va.get(),
+                size: 4,
+                payload_u32: None,
+            })
+        );
+
+        // 3. size != 4 (even on readable address) -> None.
+        let mut ctx_wrong_size = CpuContext::default();
+        ctx_wrong_size.x[0] = 2;
+        ctx_wrong_size.x[1] = payload_va.get();
+        ctx_wrong_size.x[2] = 8;
+        let out_wrong_size = handle_svc(
+            u16::from(SvcId::Break.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx_wrong_size,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            out_wrong_size,
+            SvcOutcome::GuestBreak(BreakEvent {
+                reason: 2,
+                address: payload_va.get(),
+                size: 8,
+                payload_u32: None,
+            })
+        );
     }
 }

@@ -916,6 +916,7 @@ mod tests {
             dram_layout: DramLayout::Gb4,
             code_range: RegionBounds::new(GuestVAddr::new(code_start), ByteLen::new(code_size)),
             max_regions: DEFAULT_MAX_VM_REGIONS,
+            application_memory_cap: None,
         };
         KPageTable::new(cfg, clock).unwrap()
     }

@@ -255,6 +255,9 @@ pub struct BreakEvent {
     pub address: u64,
     /// Optional size argument (`X2`).
     pub size: u64,
+    /// Optional 32-bit little-endian payload read from `address` when `size == 4` (e.g. Horizon
+    /// `ResultCode` passed by `libnx::diagAbortWithResult`).
+    pub payload_u32: Option<u32>,
 }
 
 /// Configuration for initializing a pure [`KernelState`].
@@ -495,6 +498,8 @@ pub enum SvcRequest {
         address: u64,
         /// Optional size.
         size: u64,
+        /// Optional 32-bit payload pre-copied from `address` when `size == 4`.
+        payload_u32: Option<u32>,
     },
     /// `svcOutputDebugString(bytes)` (message pre-copied outside lock).
     OutputDebugString {
@@ -815,6 +820,11 @@ impl KernelState {
     #[must_use]
     pub const fn svc_counts(&self) -> &[u64; 256] {
         &self.svc_counts
+    }
+
+    /// Resets all 256 SVC call histogram counters back to zero.
+    pub fn reset_svc_counts(&mut self) {
+        self.svc_counts = [0; 256];
     }
 
     /// Returns the bounded list of recorded `svcBreak` events.
@@ -1646,11 +1656,13 @@ impl KernelState {
                 reason,
                 address,
                 size,
+                payload_u32,
             } => {
                 let ev = BreakEvent {
                     reason,
                     address,
                     size,
+                    payload_u32,
                 };
                 if self.break_events.len() < MAX_BREAK_EVENTS {
                     self.break_events.push(ev);
@@ -1943,6 +1955,7 @@ mod tests {
                     ByteLen::new(0x40_0000),
                 ),
                 max_regions: DEFAULT_MAX_VM_REGIONS,
+                application_memory_cap: None,
             },
             handle_table_size: 256,
             max_kernel_objects: DEFAULT_MAX_KERNEL_OBJECTS,
@@ -2208,6 +2221,7 @@ mod tests {
                 reason: 2,
                 address: 0x1000,
                 size: 4,
+                payload_u32: Some(0x1234),
             },
             None,
         );
@@ -2217,6 +2231,7 @@ mod tests {
                 reason: 2,
                 address: 0x1000,
                 size: 4,
+                payload_u32: Some(0x1234),
             })
         );
         assert_eq!(k.break_events().len(), 1);
@@ -2621,6 +2636,7 @@ mod tests {
                     reason: 1,
                     address: 0,
                     size: 0,
+                    payload_u32: None,
                 },
                 None,
             );
@@ -3055,6 +3071,7 @@ mod tests {
                 ByteLen::new(0x20_0000),
             ),
             max_regions: DEFAULT_MAX_VM_REGIONS,
+            application_memory_cap: None,
         };
         let main_params = ThreadCreateParams {
             entry: GuestVAddr::new(HOS_ASLR_START_39),
@@ -3156,6 +3173,7 @@ mod tests {
                 ByteLen::new(0x20_0000),
             ),
             max_regions: DEFAULT_MAX_VM_REGIONS,
+            application_memory_cap: None,
         };
         let max_objects = 8u32;
         let cfg = KernelConfig {
@@ -3403,6 +3421,7 @@ mod tests {
                     ByteLen::new(0x40_0000),
                 ),
                 max_regions: DEFAULT_MAX_VM_REGIONS,
+                application_memory_cap: None,
             },
             handle_table_size: 256,
             max_kernel_objects: 4,
@@ -4083,6 +4102,7 @@ mod tests {
                     ByteLen::new(0x40_0000),
                 ),
                 max_regions: DEFAULT_MAX_VM_REGIONS,
+                application_memory_cap: None,
             },
             handle_table_size: 16,
             max_kernel_objects: 32,
@@ -4289,5 +4309,20 @@ mod tests {
             .payload,
             SvcPayload::U64(free_before)
         );
+    }
+
+    #[test]
+    fn reset_svc_counts_zeroes_histogram() {
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let _ = k.dispatch_svc(main_t, SvcRequest::GetSystemTick, None);
+        let _ = k.dispatch_svc(main_t, SvcRequest::GetCurrentProcessorNumber, None);
+        assert_eq!(k.svc_counts()[usize::from(SvcId::GetSystemTick.as_u8())], 1);
+        assert_eq!(
+            k.svc_counts()[usize::from(SvcId::GetCurrentProcessorNumber.as_u8())],
+            1
+        );
+
+        k.reset_svc_counts();
+        assert!(k.svc_counts().iter().all(|&c| c == 0));
     }
 }

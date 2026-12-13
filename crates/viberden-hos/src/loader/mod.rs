@@ -24,7 +24,9 @@ pub use nro_fixture::{
     MICRO_NRO_MUTEX_ITERATIONS, MICRO_NRO_NXDIAG_REPORT_BYTES, MICRO_NRO_NXDIAG_REPORT_DIR,
     MICRO_NRO_NXDIAG_REPORT_PATH, MICRO_NRO_SYSINFO_DEBUG_MSG, SyntheticNroLayout,
     SyntheticNroSpec, build_synthetic_nro, compute_synthetic_nro_layout,
-    micro_nro_multithread_mutex, micro_nro_nxdiag_sd_export, micro_nro_sysinfo_debug,
+    micro_nro_heap_shrink_reuse, micro_nro_libnx_initheap, micro_nro_long_block_then_exit,
+    micro_nro_max_steps_block_tail, micro_nro_multithread_mutex, micro_nro_nxdiag_sd_export,
+    micro_nro_sysinfo_debug,
 };
 pub use nso::{
     NSO_HEADER_SIZE, NsoExtent, NsoHeader, NsoImage, NsoSegmentHeader, NsoSegmentKind,

@@ -683,6 +683,7 @@ mod tests {
                 size: ByteLen::new(code_size),
             },
             max_regions: DEFAULT_MAX_VM_REGIONS,
+            application_memory_cap: None,
         };
         let pt = KPageTable::new(cfg, clock).unwrap();
         let published = PublishedPageTable::new(pt.epoch());

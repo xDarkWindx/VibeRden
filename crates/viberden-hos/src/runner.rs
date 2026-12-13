@@ -84,6 +84,10 @@ pub trait GuestRunnerEnv: CpuEnv {
     /// Sets the deterministic tick budget for the upcoming `CpuCore::run` / `CpuCore::step`.
     fn set_ticks_remaining(&mut self, ticks: u64);
 
+    /// Returns the un-saturated number of ticks debited via `CpuEnv::add_ticks` since the most
+    /// recent `set_ticks_remaining` call.
+    fn ticks_executed(&self) -> u64;
+
     /// Updates `CNTPCT_EL0` exposed to guest `MRS ..., CNTPCT_EL0` reads.
     fn set_cntpct_el0(&mut self, cntpct: u64);
 
@@ -116,6 +120,11 @@ pub struct RunnerConfig {
     pub halt_on_unimplemented_svc: bool,
     /// When `true`, executes one architectural instruction per iteration via `CpuCore::step`.
     pub single_step: bool,
+    /// Step-tail guard for block-granular JIT backends (`CpuCore::run` may overshoot a small
+    /// tick budget by up to one translated basic block): whenever `steps_left <= guard`, the
+    /// runner switches to `CpuCore::step` (budget `1`), and otherwise caps `run()` budget to
+    /// `steps_left - guard`. Default `0` (exact single-instruction interpreter backends).
+    pub max_run_overshoot_guard: u64,
 }
 
 impl Default for RunnerConfig {
@@ -125,6 +134,7 @@ impl Default for RunnerConfig {
             ticks_per_step: DEFAULT_TICKS_PER_STEP,
             halt_on_unimplemented_svc: false,
             single_step: false,
+            max_run_overshoot_guard: 0,
         }
     }
 }
@@ -530,21 +540,24 @@ where
                 ts.remaining_quantum
             };
             let steps_left = max_steps.saturating_sub(total_steps);
-            let initial_budget = if self.config.single_step {
+            let use_step =
+                self.config.single_step || steps_left <= self.config.max_run_overshoot_guard;
+            let initial_budget = if use_step {
                 1
             } else {
-                remaining_quantum.min(steps_left)
+                remaining_quantum
+                    .min(steps_left.saturating_sub(self.config.max_run_overshoot_guard))
             };
 
             self.env.set_ticks_remaining(initial_budget);
             self.env.set_cntpct_el0(self.kernel.system_tick());
-            let halt = if self.config.single_step {
+            let halt = if use_step {
                 self.core.step(&mut self.env)
             } else {
                 self.core.run(&mut self.env)
             };
 
-            let executed = initial_budget.saturating_sub(self.env.ticks_remaining());
+            let executed = self.env.ticks_executed();
             total_steps = total_steps.saturating_add(executed);
             let tick_delta = executed.saturating_mul(self.config.ticks_per_step);
             if tick_delta != 0 {
@@ -984,6 +997,7 @@ mod tests {
         code: BTreeMap<u64, u32>,
         ram: BTreeMap<u64, u8>,
         ticks_remaining: u64,
+        ticks_executed: u64,
         cntpct: u64,
         clear_exclusive_calls: u32,
         pending_icache: IcacheDrain,
@@ -995,6 +1009,7 @@ mod tests {
                 code: BTreeMap::new(),
                 ram: BTreeMap::new(),
                 ticks_remaining: 0,
+                ticks_executed: 0,
                 cntpct: 0,
                 clear_exclusive_calls: 0,
                 pending_icache: IcacheDrain::None,
@@ -1189,6 +1204,7 @@ mod tests {
         fn instruction_cache_op(&mut self, _op: InstructionCacheOp, _addr: GuestVAddr) {}
         fn add_ticks(&mut self, ticks: u64) {
             self.ticks_remaining = self.ticks_remaining.saturating_sub(ticks);
+            self.ticks_executed = self.ticks_executed.saturating_add(ticks);
         }
         fn ticks_remaining(&self) -> u64 {
             self.ticks_remaining
@@ -1207,6 +1223,10 @@ mod tests {
         }
         fn set_ticks_remaining(&mut self, ticks: u64) {
             self.ticks_remaining = ticks;
+            self.ticks_executed = 0;
+        }
+        fn ticks_executed(&self) -> u64 {
+            self.ticks_executed
         }
         fn set_cntpct_el0(&mut self, cntpct: u64) {
             self.cntpct = cntpct;
@@ -1467,6 +1487,7 @@ mod tests {
                     ByteLen::new(0x40_0000),
                 ),
                 max_regions: DEFAULT_MAX_VM_REGIONS,
+                application_memory_cap: None,
             },
             handle_table_size: 256,
             max_kernel_objects: DEFAULT_MAX_KERNEL_OBJECTS,
@@ -2032,6 +2053,7 @@ mod tests {
                     ByteLen::new(0x40_0000),
                 ),
                 max_regions: DEFAULT_MAX_VM_REGIONS,
+                application_memory_cap: None,
             },
             handle_table_size: 256,
             max_kernel_objects: DEFAULT_MAX_KERNEL_OBJECTS,
@@ -2622,5 +2644,245 @@ mod tests {
             close_pc,
             child_pc,
         );
+    }
+
+    /// Mock CPU core simulating a block-granular JIT backend (like `dynarmic`): `run()` executes
+    /// 4-instruction basic blocks atomically (debiting 4 ticks even when `ticks_remaining < 4`),
+    /// while `step()` retires exactly 1 instruction.
+    struct BlockOvershootCore {
+        inner: MiniA64Core,
+        run_calls: u64,
+        step_calls: u64,
+    }
+
+    impl BlockOvershootCore {
+        fn new() -> Self {
+            Self {
+                inner: MiniA64Core::new(),
+                run_calls: 0,
+                step_calls: 0,
+            }
+        }
+    }
+
+    impl CpuCore<MockRunnerEnv> for BlockOvershootCore {
+        fn run(&mut self, env: &mut MockRunnerEnv) -> HaltReason {
+            self.run_calls = self.run_calls.saturating_add(1);
+            loop {
+                if env.ticks_remaining() == 0 {
+                    return HaltReason::TicksExhausted;
+                }
+                // Execute an atomic 4-instruction block regardless of remaining budget < 4.
+                for _ in 0..4 {
+                    let halt = self.inner.exec_one(env);
+                    if halt != HaltReason::StepComplete {
+                        return halt;
+                    }
+                }
+            }
+        }
+
+        fn step(&mut self, env: &mut MockRunnerEnv) -> HaltReason {
+            self.step_calls = self.step_calls.saturating_add(1);
+            self.inner.exec_one(env)
+        }
+
+        fn context(&self) -> Result<CpuContext, CpuStateError> {
+            self.inner.context()
+        }
+
+        fn set_context(&mut self, ctx: &CpuContext) -> Result<(), CpuStateError> {
+            self.inner.set_context(ctx)
+        }
+
+        fn set_tpidrro_el0(&mut self, val: u64) -> Result<(), CpuStateError> {
+            self.inner.set_tpidrro_el0(val)
+        }
+
+        fn interrupt_handle(&self) -> CpuInterruptHandle {
+            self.inner.interrupt_handle()
+        }
+
+        fn take_interrupt(
+            &mut self,
+            mask: InterruptMask,
+        ) -> Result<InterruptMask, InterruptControlError> {
+            self.inner.take_interrupt(mask)
+        }
+
+        fn invalidate_cache_range(
+            &mut self,
+            addr: GuestVAddr,
+            len: ByteLen,
+        ) -> Result<(), CpuControlError> {
+            self.inner.invalidate_cache_range(addr, len)
+        }
+
+        fn clear_cache(&mut self) -> Result<(), CpuControlError> {
+            self.inner.clear_cache()
+        }
+
+        fn clear_exclusive_state(
+            &mut self,
+            env: &mut MockRunnerEnv,
+        ) -> Result<(), CpuControlError> {
+            self.inner.clear_exclusive_state(env)
+        }
+    }
+
+    fn build_overshoot_machine(
+        entry_va: GuestVAddr,
+        env: MockRunnerEnv,
+        config: RunnerConfig,
+    ) -> GuestMachine<BlockOvershootCore, MockRunnerEnv, MockPublisher, MockIpc> {
+        let cfg = KernelConfig {
+            page_table: PageTableConfig {
+                address_space_kind: AddressSpaceKind::Bit64,
+                platform: PlatformFacts::SWITCH1,
+                dram_layout: DramLayout::Gb4,
+                code_range: RegionBounds::new(
+                    GuestVAddr::new(HOS_ASLR_START_39),
+                    ByteLen::new(0x40_0000),
+                ),
+                max_regions: DEFAULT_MAX_VM_REGIONS,
+                application_memory_cap: None,
+            },
+            handle_table_size: 256,
+            max_kernel_objects: DEFAULT_MAX_KERNEL_OBJECTS,
+            max_threads: 32,
+            program_id: TitleId::new(0x0100_0000_0000_0001),
+            process_id: 1,
+        };
+        let mut kernel = KernelState::new(cfg, MappingEpochClock::new()).unwrap();
+        let tls_va = kernel.page_table().kernel_map_region().start;
+        let stack_top = kernel
+            .page_table()
+            .stack_region()
+            .start
+            .checked_add(ByteLen::new(0x10000))
+            .unwrap();
+        let dummy = KernelObjectHandle::from_raw_parts(0, 1).unwrap();
+        let create = kernel.dispatch_svc(
+            dummy,
+            SvcRequest::CreateThread(ThreadCreateParams {
+                entry: entry_va,
+                arg: 0,
+                stack_top,
+                tls_addr: tls_va,
+                priority: 44,
+                ideal_core: 0,
+                affinity_mask: 0,
+            }),
+            None,
+        );
+        let SvcPayload::Handle(gh) = create.payload else {
+            panic!("main thread creation failed");
+        };
+        let main_h = kernel
+            .handle_table()
+            .resolve_without_pseudo(gh.raw())
+            .unwrap();
+        let _ = kernel.dispatch_svc(main_h, SvcRequest::StartThread { handle: gh.raw() }, None);
+        kernel.reset_svc_counts();
+
+        let main_ctx = CpuContext {
+            pc: entry_va,
+            sp: stack_top.get(),
+            tpidrro_el0: tls_va.get(),
+            ..CpuContext::default()
+        };
+
+        GuestMachine::new(
+            BlockOvershootCore::new(),
+            env,
+            MockPublisher::new(),
+            kernel,
+            MockIpc::default(),
+            main_h,
+            main_ctx,
+            tls_va,
+            config,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn max_run_overshoot_guard_enforces_exact_max_steps_and_dispatches_boundary_exit() {
+        let entry = GuestVAddr::new(HOS_ASLR_START_39);
+
+        // 1. Guard = 64, max_steps = 2 on `[NOP, NOP, NOP, SVC #0x07]`:
+        //    must step cleanly to total_steps == 2 without ever calling run() or reaching SVC 0x07.
+        let mut env1 = MockRunnerEnv::new();
+        env1.load_code(entry, &[OP_NOP, OP_NOP, OP_NOP, op_svc(0x07)]);
+        let mut m1 = build_overshoot_machine(
+            entry,
+            env1,
+            RunnerConfig {
+                max_run_overshoot_guard: 64,
+                ..RunnerConfig::default()
+            },
+        );
+        let rep1 = m1.run_until_stop(2).unwrap();
+        assert_eq!(rep1.stop_reason, StopReason::StepLimitReached);
+        assert_eq!(rep1.total_steps, 2);
+        assert!(!rep1.svc_histogram.contains_key(&0x07));
+        assert_eq!(m1.core().run_calls, 0);
+        assert_eq!(m1.core().step_calls, 2);
+
+        // 2. Guard = 64, max_steps = 66 across a quantum tail (quantum_ticks = 3 so run() hits a
+        //    quantum boundary and then crosses into the step() tail): must stop at exact 66 without
+        //    overshoot or executing SVC 0x07 placed at instruction 67.
+        let mut prog68 = vec![OP_NOP; 66];
+        prog68.push(op_svc(0x07));
+        let mut env2 = MockRunnerEnv::new();
+        env2.load_code(entry, &prog68);
+        let mut m2 = build_overshoot_machine(
+            entry,
+            env2,
+            RunnerConfig {
+                quantum_ticks: 3,
+                max_run_overshoot_guard: 64,
+                ..RunnerConfig::default()
+            },
+        );
+        let rep2 = m2.run_until_stop(66).unwrap();
+        assert_eq!(rep2.stop_reason, StopReason::StepLimitReached);
+        assert_eq!(rep2.total_steps, 66);
+        assert!(!rep2.svc_histogram.contains_key(&0x07));
+        assert!(m2.core().run_calls >= 1);
+        assert!(m2.core().step_calls >= 62);
+
+        // 3. When svcExitProcess IS at instruction `max_steps`, it still dispatches ProcessExited
+        //    at `total_steps == max_steps`.
+        let mut env3 = MockRunnerEnv::new();
+        env3.load_code(entry, &[OP_NOP, OP_NOP, OP_NOP, op_svc(0x07)]);
+        let mut m3 = build_overshoot_machine(
+            entry,
+            env3,
+            RunnerConfig {
+                max_run_overshoot_guard: 64,
+                ..RunnerConfig::default()
+            },
+        );
+        let rep3 = m3.run_until_stop(4).unwrap();
+        assert_eq!(rep3.stop_reason, StopReason::ProcessExited);
+        assert_eq!(rep3.total_steps, 4);
+        assert_eq!(rep3.svc_histogram.get(&0x07).copied(), Some(1));
+
+        // 4. Without guard (`0`), a 4-instruction block overshoot is accurately accounted via
+        //    `env.ticks_executed()` (4, not saturated to initial_budget = 2).
+        let mut env4 = MockRunnerEnv::new();
+        env4.load_code(entry, &[OP_NOP, OP_NOP, OP_NOP, OP_NOP]);
+        let mut m4 = build_overshoot_machine(
+            entry,
+            env4,
+            RunnerConfig {
+                max_run_overshoot_guard: 0,
+                ..RunnerConfig::default()
+            },
+        );
+        let rep4 = m4.run_until_stop(2).unwrap();
+        assert_eq!(rep4.stop_reason, StopReason::StepLimitReached);
+        assert_eq!(rep4.total_steps, 4);
     }
 }

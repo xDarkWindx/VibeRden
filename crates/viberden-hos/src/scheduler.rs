@@ -659,9 +659,8 @@ impl KernelScheduler {
             for &waiter_h in &self.mutex_waiters {
                 if let Ok(w) = get_thread(objects, waiter_h)
                     && w.waiting_mutex_owner == Some(cur)
-                    && w.priority < effective
                 {
-                    effective = w.priority;
+                    effective = effective.min(w.priority);
                 }
             }
             if effective == cur_prio {
@@ -752,7 +751,9 @@ impl KernelScheduler {
                 let Some(pos) = self.pick_best_ready_for_core(objects, core, true) else {
                     continue;
                 };
-                changed |= self.try_place_or_preempt(objects, core, pos);
+                if self.try_place_or_preempt(objects, core, pos) {
+                    changed = true;
+                }
             }
 
             // Phase 2: Fill remaining idle cores and preempt any lower-priority running threads.
@@ -760,7 +761,9 @@ impl KernelScheduler {
                 let Some(pos) = self.pick_best_ready_for_core(objects, core, false) else {
                     continue;
                 };
-                changed |= self.try_place_or_preempt(objects, core, pos);
+                if self.try_place_or_preempt(objects, core, pos) {
+                    changed = true;
+                }
             }
 
             if !changed {
@@ -1847,5 +1850,36 @@ mod tests {
             .sleep_thread(&mut objects, t_stay, -2, 0, PlatformFacts::SWITCH1)
             .unwrap();
         assert_eq!(sched.running_thread(0), Some(t_stay));
+    }
+
+    #[test]
+    fn reschedule_cascades_preemption_across_cores_into_lower_indexed_idle_core() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+
+        // Core 0 is idle; Core 1 runs very_low (prio 50, mask 0b0011); Core 2 runs low (prio 40,
+        // mask 0b0110). Starting high (prio 20, ideal 2, mask 0b0100) preempts low on core 2,
+        // which cascades to preempt very_low on core 1, which then migrates onto idle core 0 in
+        // the next reschedule pass.
+        let very_low = sched
+            .create_thread(&mut objects, make_params(50, 1, 0b0011))
+            .unwrap();
+        let low = sched
+            .create_thread(&mut objects, make_params(40, 2, 0b0110))
+            .unwrap();
+        let high = sched
+            .create_thread(&mut objects, make_params(20, 2, 0b0100))
+            .unwrap();
+        sched.start_thread(&mut objects, very_low).unwrap();
+        sched.start_thread(&mut objects, low).unwrap();
+        assert_eq!(sched.running_thread(0), None);
+        assert_eq!(sched.running_thread(1), Some(very_low));
+        assert_eq!(sched.running_thread(2), Some(low));
+
+        sched.start_thread(&mut objects, high).unwrap();
+        assert_eq!(sched.running_thread(2), Some(high));
+        assert_eq!(sched.running_thread(1), Some(low));
+        assert_eq!(sched.running_thread(0), Some(very_low));
     }
 }

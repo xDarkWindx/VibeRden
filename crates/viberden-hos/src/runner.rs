@@ -530,10 +530,34 @@ where
 
             // Step 2: Deterministic round-robin core selection, idle timer jump, or exit/deadlock.
             let Some((selected_core, next_handle)) = self.select_next_running_thread() else {
-                if let Some(stop_reason) = self.handle_idle_or_deadlock() {
-                    return Ok(self.build_report(stop_reason, total_steps));
+                let blocked_threads = self.count_blocked_threads();
+                if blocked_threads == 0 {
+                    return Ok(self.build_report(StopReason::AllThreadsExited, total_steps));
                 }
-                continue;
+                let now_tick = self.kernel.system_tick();
+                let kernel_wake = self.kernel.next_wake_tick();
+                let periodic_wake = self
+                    .ipc
+                    .next_periodic_event_tick(now_tick)
+                    .filter(|&t| t > now_tick);
+                let next_deadline = match (kernel_wake, periodic_wake) {
+                    (Some(kw), Some(pw)) => Some(kw.min(pw)),
+                    (Some(kw), None) => Some(kw),
+                    (None, Some(pw)) => Some(pw),
+                    (None, None) => None,
+                };
+                if let Some(deadline) = next_deadline {
+                    let _ = self.kernel.set_system_tick(deadline);
+                    self.ipc
+                        .advance_periodic_events(self.kernel.system_tick(), &mut self.kernel);
+                    if self.select_next_running_thread().is_some()
+                        || self.kernel.next_wake_tick().is_some()
+                    {
+                        continue;
+                    }
+                }
+                let _ = self.ipc.gaps_mut().mark_last_causal();
+                return Ok(self.build_report(StopReason::Deadlock { blocked_threads }, total_steps));
             };
 
             // Step 3: Context switch (`clear_exclusive_state`) + unconditional typed writeback.
@@ -584,35 +608,11 @@ where
             self.drain_icache()?;
 
             // Step 6: Mandatory dispatch of already-produced `HaltReason` BEFORE post-check.
-            if let Some(stop_reason) = self.dispatch_halt(halt, next_handle, selected_core)? {
+            if let Some(stop_reason) = self.dispatch_halt(halt, next_handle)? {
                 return Ok(self.build_report(stop_reason, total_steps));
             }
 
-            // If an SVC preempted or yielded on `selected_core` to a different running thread,
-            // immediately switch to `selected_core` on the next iteration before rotating.
-            let preempted_on_core = self
-                .kernel
-                .scheduler()
-                .running_thread(selected_core)
-                .is_some_and(|h| h != next_handle);
-            if preempted_on_core {
-                self.next_core_cursor = selected_core;
-            } else {
-                // Rotate round-robin core cursor whenever quantum reached 0 (even across `Svc`!).
-                let quantum_expired = self
-                    .threads
-                    .get(&next_handle)
-                    .is_some_and(|ts| ts.remaining_quantum == 0);
-                if quantum_expired {
-                    let core_count = self.kernel.scheduler().core_count().max(1);
-                    let next_cursor = selected_core.saturating_add(1);
-                    self.next_core_cursor = if next_cursor >= core_count {
-                        0
-                    } else {
-                        next_cursor
-                    };
-                }
-            }
+            self.update_core_cursor(selected_core, next_handle);
 
             // Post-check `max_steps` ONLY after dispatching the already-produced `HaltReason`.
             if total_steps >= max_steps {
@@ -621,34 +621,29 @@ where
         }
     }
 
-    fn handle_idle_or_deadlock(&mut self) -> Option<StopReason> {
-        let blocked_threads = self.count_blocked_threads();
-        if blocked_threads == 0 {
-            return Some(StopReason::AllThreadsExited);
+    fn update_core_cursor(&mut self, selected_core: u8, next_handle: KernelObjectHandle) {
+        let preempted_on_core = self
+            .kernel
+            .scheduler()
+            .running_thread(selected_core)
+            .is_some_and(|h| h != next_handle);
+        if preempted_on_core {
+            self.next_core_cursor = selected_core;
+            return;
         }
-        let now_tick = self.kernel.system_tick();
-        let kernel_wake = self.kernel.next_wake_tick();
-        let periodic_wake = self
-            .ipc
-            .next_periodic_event_tick(now_tick)
-            .filter(|&t| t > now_tick);
-        let next_deadline = match (kernel_wake, periodic_wake) {
-            (Some(kw), Some(pw)) => Some(kw.min(pw)),
-            (Some(kw), None) => Some(kw),
-            (None, Some(pw)) => Some(pw),
-            (None, None) => None,
-        };
-        if let Some(deadline) = next_deadline {
-            let _ = self.kernel.set_system_tick(deadline);
-            self.ipc
-                .advance_periodic_events(self.kernel.system_tick(), &mut self.kernel);
-            if self.select_next_running_thread().is_some() || self.kernel.next_wake_tick().is_some()
-            {
-                return None;
-            }
+        let quantum_expired = self
+            .threads
+            .get(&next_handle)
+            .is_some_and(|ts| ts.remaining_quantum == 0);
+        if quantum_expired {
+            let core_count = self.kernel.scheduler().core_count().max(1);
+            let next_cursor = selected_core.saturating_add(1);
+            self.next_core_cursor = if next_cursor >= core_count {
+                0
+            } else {
+                next_cursor
+            };
         }
-        let _ = self.ipc.gaps_mut().mark_last_causal();
-        Some(StopReason::Deadlock { blocked_threads })
     }
 
     fn select_next_running_thread(&self) -> Option<(u8, KernelObjectHandle)> {
@@ -785,11 +780,10 @@ where
         &mut self,
         halt: HaltReason,
         caller: KernelObjectHandle,
-        selected_core: u8,
     ) -> Result<Option<StopReason>, RunnerError> {
         match halt {
             HaltReason::TicksExhausted | HaltReason::StepComplete => Ok(None),
-            HaltReason::Svc { imm } => self.handle_svc_halt(imm, caller, selected_core),
+            HaltReason::Svc { imm } => self.handle_svc_halt(imm, caller),
             HaltReason::Breakpoint { pc, imm } => {
                 let _ = self.ipc.gaps_mut().mark_last_causal();
                 Ok(Some(StopReason::Breakpoint { pc, imm }))
@@ -833,10 +827,17 @@ where
         &mut self,
         imm: u16,
         caller: KernelObjectHandle,
-        selected_core: u8,
     ) -> Result<Option<StopReason>, RunnerError> {
         // Architectural rule 3 (`docs/architecture.md §6.1`): clear exclusive monitor on SVC.
         self.core.clear_exclusive_state(&mut self.env)?;
+
+        let caller_core = self
+            .kernel
+            .objects()
+            .get(caller)
+            .ok()
+            .and_then(KObject::as_thread)
+            .and_then(|t| t.current_core);
 
         let mut ctx = self.core.context()?;
         let tls_va = self
@@ -920,8 +921,8 @@ where
             .and_then(KObject::as_thread)
             .map(|t| t.state);
 
-        let still_on_selected_core =
-            self.kernel.scheduler().running_thread(selected_core) == Some(caller);
+        let still_on_selected_core = caller_core
+            .is_some_and(|core| self.kernel.scheduler().running_thread(core) == Some(caller));
 
         if still_on_selected_core {
             self.core.set_context(&ctx)?;
@@ -3195,5 +3196,13 @@ mod tests {
             StopReason::Deadlock { blocked_threads: 1 }
         );
         assert_eq!(m4.ipc().periodic_fires, 0);
+        // Only the single active-step tick advance should call advance_periodic_events; the stale
+        // periodic tick (`<= now_tick`) must NOT trigger an idle jump call.
+        assert_eq!(m4.ipc().periodic_advance_calls, 1);
+
+        // Default `IpcBridge::next_periodic_event_tick` on `IpcRouter` returns `None`.
+        let router = crate::ipc::IpcRouter::new().unwrap();
+        assert_eq!(router.next_periodic_event_tick(0), None);
+        assert_eq!(router.next_periodic_event_tick(1_000), None);
     }
 }

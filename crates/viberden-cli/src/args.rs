@@ -44,11 +44,11 @@ impl CpuBackend {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RunArgs {
     pub(crate) nro_path: PathBuf,
-    pub(crate) cpu: CpuBackend,
+    pub(crate) cpu: Option<CpuBackend>,
     pub(crate) sd_dir: Option<PathBuf>,
     pub(crate) argv: Option<String>,
     pub(crate) max_steps: NonZeroU64,
-    pub(crate) platform: Platform,
+    pub(crate) platform: Option<Platform>,
     pub(crate) json: bool,
 }
 
@@ -207,11 +207,11 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
     let nro_path = nro_path.ok_or_else(|| String::from("missing required `<file.nro>`"))?;
     Ok(CliCommand::Run(RunArgs {
         nro_path,
-        cpu: cpu.unwrap_or(CpuBackend::Interp),
+        cpu,
         sd_dir,
         argv,
         max_steps: max_steps.unwrap_or(nz64(DEFAULT_RUN_MAX_STEPS)),
-        platform: platform.unwrap_or(Platform::Switch1),
+        platform,
         json,
     }))
 }
@@ -731,11 +731,11 @@ mod tests {
             def,
             CliCommand::Run(RunArgs {
                 nro_path: PathBuf::from("nxdiag.nro"),
-                cpu: CpuBackend::Interp,
+                cpu: None,
                 sd_dir: None,
                 argv: None,
                 max_steps: NonZeroU64::new(DEFAULT_RUN_MAX_STEPS).unwrap(),
-                platform: Platform::Switch1,
+                platform: None,
                 json: false,
             })
         );
@@ -763,11 +763,11 @@ mod tests {
             full,
             CliCommand::Run(RunArgs {
                 nro_path: PathBuf::from("nxdiag.nro"),
-                cpu: CpuBackend::VerifyBase,
+                cpu: Some(CpuBackend::VerifyBase),
                 sd_dir: Some(PathBuf::from("sd_root")),
                 argv: Some(String::from("--diag --all")),
                 max_steps: NonZeroU64::new(12_345).unwrap(),
-                platform: Platform::Switch2,
+                platform: Some(Platform::Switch2),
                 json: true,
             })
         );
@@ -785,11 +785,11 @@ mod tests {
             dyn_cpu,
             CliCommand::Run(RunArgs {
                 nro_path: PathBuf::from("a.nro"),
-                cpu: CpuBackend::Dynarmic,
+                cpu: Some(CpuBackend::Dynarmic),
                 sd_dir: None,
                 argv: None,
                 max_steps: NonZeroU64::new(DEFAULT_RUN_MAX_STEPS).unwrap(),
-                platform: Platform::Switch1,
+                platform: Some(Platform::Switch1),
                 json: false,
             })
         );

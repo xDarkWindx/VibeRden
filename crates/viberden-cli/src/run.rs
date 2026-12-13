@@ -5,14 +5,15 @@
 //! `viberden-hw-spec`, `viberden-policy`) with Layer 2 (`viberden-host-mem`, optional
 //! `viberden-cpu-dynarmic`) while keeping `#![forbid(unsafe_code)]` in the CLI binary.
 
-#[cfg(any(test, feature = "dynarmic"))]
-use std::collections::BTreeMap;
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Read as _;
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::{RwLock, RwLockWriteGuard};
 
 use viberden_cpu_interp::InterpA64;
@@ -20,8 +21,8 @@ use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
 use viberden_hos::homebrew::{
-    DEFAULT_ARGV, HomebrewBootConfig, HomebrewBootPlan, compute_required_code_region_size,
-    exit_trampoline_bytes, plan_homebrew_boot,
+    DEFAULT_ARGV, EXIT_TRAMPOLINE_PAGE_SIZE, HomebrewBootConfig, HomebrewBootPlan,
+    compute_required_code_region_size, exit_trampoline_bytes, plan_homebrew_boot,
 };
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_hos::ipc::IpcBridge;
@@ -32,12 +33,12 @@ use viberden_hos::kernel_objects::{KObject, ThreadState};
 use viberden_hos::loader::{LoaderError, NroImage, load_nro_into_page_table, plan_nro_load};
 use viberden_hos::memory_types::{AddressSpaceKind, MemoryPermission, MemoryState, RegionBounds};
 use viberden_hos::page_table::{
-    DEFAULT_MAX_VM_REGIONS, PageTableConfig, PageTableError, ZeroedPhysicalReceipt,
+    DEFAULT_MAX_VM_REGIONS, HOS_REGION_ALIGNMENT, PageTableConfig, PageTableError,
+    ZeroedPhysicalReceipt,
 };
 use viberden_hos::published_table::{
     MappingChangeBatch, PublishedPageTable, VaMappingUpdate, VaTranslation,
 };
-#[cfg(any(test, feature = "dynarmic"))]
 use viberden_hos::result::ResultCode;
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_hos::runner::{DEFAULT_QUANTUM_TICKS, PendingSvcWriteback, ThreadExecState};
@@ -63,18 +64,20 @@ use viberden_memory_model::{
     CoherenceFaultKind, GuestAccessError, GuestMemoryAccess, KernelZeroKind, MappingEpochClock,
     PageRewatchConfig, ReadTrapMode,
 };
-use viberden_policy::{PolicyProblem, PolicySet};
+use viberden_policy::{MemoryLayoutMode, PolicyId, PolicyOrigin, PolicyProblem, PolicySet};
 use viberden_types::{
-    ByteLen, CpuCore, CpuEnv, CpuMemoryFault, DataCacheOp, GUEST_PAGE_MASK, GuestPAddr, GuestVAddr,
-    InstructionCacheOp, KernelObjectHandle, MappingEpoch, Platform, TitleId, WriterId,
+    ByteLen, CpuCore, CpuEnv, CpuMemoryFault, DataCacheOp, GUEST_PAGE_MASK, GUEST_PAGE_SIZE,
+    GuestPAddr, GuestVAddr, InstructionCacheOp, KernelObjectHandle, MappingEpoch, Platform,
+    TitleId, WriterId,
 };
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_types::{CpuContext, HaltReason, InterruptMask};
 
 #[cfg(feature = "dynarmic")]
 use viberden_cpu_dynarmic::{
-    CoreExecutionMode, DynarmicA64, DynarmicImageKind, ExclusiveMonitor,
-    VIBERDEN_DYNARMIC_ABI_VERSION, ViberdenCpuConfig, base_library_path, process_image_registry,
+    CoreExecutionMode, DYNARMIC_MAX_BLOCK_INSTRUCTIONS, DynarmicA64, DynarmicImageKind,
+    ExclusiveMonitor, VIBERDEN_DYNARMIC_ABI_VERSION, ViberdenCpuConfig, base_library_path,
+    process_image_registry,
 };
 
 use crate::args::{CpuBackend, RunArgs};
@@ -83,8 +86,12 @@ use crate::replay::format_build_info_line;
 
 /// Maximum `.nro` file size accepted by `viberden-cli run` (`256 MiB`).
 const MAX_NRO_FILE_BYTES: u64 = 256 * 1024 * 1024;
-/// Default physical guest DRAM pool allocated for Phase 1 homebrew execution (`64 MiB`).
-const DEFAULT_CLI_DRAM_BYTES: u64 = 64 * 1024 * 1024;
+/// Default physical guest DRAM pool allocated for Phase 1 homebrew execution (`128 MiB`).
+const DEFAULT_CLI_DRAM_BYTES: u64 = 128 * 1024 * 1024;
+/// Reserved headroom inside physical DRAM for dynamic TLS / `TransferMemory` pages (`4 MiB`).
+const DYNAMIC_BOOT_RESERVE_BYTES: u64 = 4 * 1024 * 1024;
+/// Bitmask for aligning byte lengths down to `HOS_REGION_ALIGNMENT` (`2 MiB`).
+const HOS_REGION_MASK: u64 = HOS_REGION_ALIGNMENT - 1;
 /// Per-writer FIFO capacity in `CpuWriteLogBank` (sufficient for a full 10k-tick quantum).
 const WRITE_LOG_CAPACITY_PER_WRITER: usize = 65_536;
 /// Maximum concurrent writers registered in `HostMemory` (`CpuCore(0)` + `HleService(0)`).
@@ -228,36 +235,103 @@ impl GuestAddressTranslator for PublishedTranslator {
     }
 }
 
-/// Deterministic page-aligned bump allocator over `[0, limit)` physical guest DRAM.
-#[derive(Debug, Clone, Copy)]
+/// Deterministic page-aligned coalescing free-list allocator over `[0, limit)` physical guest DRAM.
+#[derive(Debug, Clone)]
 struct PhysicalAllocator {
-    next: u64,
+    free_ranges: BTreeMap<u64, u64>,
     limit: u64,
 }
 
 impl PhysicalAllocator {
-    const fn new(limit: u64) -> Self {
-        Self { next: 0, limit }
+    fn new(limit: u64) -> Self {
+        let mut free_ranges = BTreeMap::new();
+        if limit > 0 {
+            free_ranges.insert(0, limit);
+        }
+        Self { free_ranges, limit }
     }
 
     fn alloc(&mut self, len: ByteLen) -> Option<GuestPAddr> {
         if len.is_zero() {
             return None;
         }
-        let aligned_start = self
-            .next
-            .checked_add(GUEST_PAGE_MASK)
-            .map(|v| v & !GUEST_PAGE_MASK)?;
         let aligned_len = len
             .get()
             .checked_add(GUEST_PAGE_MASK)
             .map(|v| v & !GUEST_PAGE_MASK)?;
-        let end = aligned_start.checked_add(aligned_len)?;
-        if end > self.limit {
-            return None;
+        let (&start, &range_len) = self
+            .free_ranges
+            .iter()
+            .find(|&(_, &rlen)| rlen >= aligned_len)?;
+        let _ = self.free_ranges.remove(&start);
+        let rem = range_len.checked_sub(aligned_len)?;
+        if rem > 0 {
+            let next_start = start.checked_add(aligned_len)?;
+            self.free_ranges.insert(next_start, rem);
         }
-        self.next = end;
-        Some(GuestPAddr::new(aligned_start))
+        Some(GuestPAddr::new(start))
+    }
+
+    fn free(&mut self, paddr: GuestPAddr, len: ByteLen) -> bool {
+        let start = paddr.get();
+        let raw_len = len.get();
+        if raw_len == 0 || (start & GUEST_PAGE_MASK) != 0 || (raw_len & GUEST_PAGE_MASK) != 0 {
+            return false;
+        }
+        let Some(end) = start.checked_add(raw_len) else {
+            return false;
+        };
+        if end > self.limit {
+            return false;
+        }
+
+        let prev = self
+            .free_ranges
+            .range(..=start)
+            .next_back()
+            .map(|(&k, &v)| (k, v));
+        if let Some((prev_start, prev_len)) = prev {
+            let Some(prev_end) = prev_start.checked_add(prev_len) else {
+                return false;
+            };
+            if prev_end > start {
+                return false;
+            }
+        }
+
+        let next = self
+            .free_ranges
+            .range(start..)
+            .next()
+            .map(|(&k, &v)| (k, v));
+        if let Some((next_start, _)) = next
+            && next_start < end
+        {
+            return false;
+        }
+
+        let mut new_start = start;
+        let mut new_end = end;
+        if let Some((prev_start, prev_len)) = prev
+            && prev_start.checked_add(prev_len) == Some(start)
+        {
+            let _ = self.free_ranges.remove(&prev_start);
+            new_start = prev_start;
+        }
+        if let Some((next_start, next_len)) = next
+            && next_start == end
+        {
+            let Some(merged_end) = next_start.checked_add(next_len) else {
+                return false;
+            };
+            let _ = self.free_ranges.remove(&next_start);
+            new_end = merged_end;
+        }
+        let Some(new_len) = new_end.checked_sub(new_start) else {
+            return false;
+        };
+        self.free_ranges.insert(new_start, new_len);
+        true
     }
 }
 
@@ -280,20 +354,37 @@ fn publish_batch_to_host(
     host: &CliHostMemory,
     batch: &MappingChangeBatch,
 ) -> Result<(), RunnerError> {
+    let mut apply_err: Option<PageTableError> = None;
     host.apply_mapping_change(
         &batch.physical_stamps,
         batch.new_epoch,
         |tr| tr.prepare_batch(batch),
         |_tr, mut guard| {
-            let _ = guard.apply_batch(batch);
+            if let Err(err) = guard.apply_batch(batch) {
+                apply_err = Some(err);
+            }
         },
     )
-    .map_err(|err| RunnerError::MappingPublish(err.to_string()))
+    .map_err(|err| RunnerError::MappingPublish(err.to_string()))?;
+    if let Some(err) = apply_err {
+        return Err(RunnerError::MappingPublish(format!(
+            "published page table apply_batch failed: {err}"
+        )));
+    }
+    Ok(())
 }
 
 impl MappingPublisher for HostMappingPublisher<'_> {
     fn publish_batch(&mut self, batch: &MappingChangeBatch) -> Result<(), RunnerError> {
-        publish_batch_to_host(self.host, batch)
+        publish_batch_to_host(self.host, batch)?;
+        for &(paddr, len) in &batch.released_physical {
+            if !self.phys_alloc.free(paddr, len) {
+                return Err(RunnerError::MappingPublish(format!(
+                    "failed to reclaim released physical range ({paddr}, {len})"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn alloc_physical(&mut self, len: ByteLen) -> Option<GuestPAddr> {
@@ -332,10 +423,15 @@ struct HostRunnerEnv<'a> {
     cpu: HostCpuMemoryAdapter<'a, PublishedTranslator, NoopProducerLander>,
     hle: HostMemoryAccessGuard<'a, PublishedTranslator, NoopProducerLander>,
     icache_scratch: Vec<PendingIcacheOp>,
+    write_log_error: Rc<RefCell<Option<String>>>,
 }
 
 impl<'a> HostRunnerEnv<'a> {
-    fn new(host: &'a CliHostMemory, cntfrq_el0: u32) -> Result<Self, HostMemoryError> {
+    fn new(
+        host: &'a CliHostMemory,
+        cntfrq_el0: u32,
+        write_log_error: Rc<RefCell<Option<String>>>,
+    ) -> Result<Self, HostMemoryError> {
         let cpu = HostCpuMemoryAdapter::new(host, 0, 0, cntfrq_el0)?;
         let hle = host.open_producer_view(WriterId::HleService(0))?;
         Ok(Self {
@@ -343,6 +439,7 @@ impl<'a> HostRunnerEnv<'a> {
             cpu,
             hle,
             icache_scratch: Vec::new(),
+            write_log_error,
         })
     }
 }
@@ -485,6 +582,10 @@ impl GuestRunnerEnv for HostRunnerEnv<'_> {
         self.cpu.set_ticks_remaining(ticks);
     }
 
+    fn ticks_executed(&self) -> u64 {
+        self.cpu.ticks_executed()
+    }
+
     fn set_cntpct_el0(&mut self, cntpct: u64) {
         self.cpu.set_cntpct_el0(cntpct);
     }
@@ -492,7 +593,12 @@ impl GuestRunnerEnv for HostRunnerEnv<'_> {
     fn drain_icache_invalidation(&mut self) -> IcacheDrain {
         // Drain accumulated write-log entries between quanta so long runs never saturate the
         // per-writer FIFO in `HostMemory`.
-        let _ = self.host.drain_write_log(|_| ControlFlow::Continue(()));
+        if let Err(err) = self.host.drain_write_log(|_| ControlFlow::Continue(())) {
+            let mut slot = self.write_log_error.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(format!("failed to drain HostMemory write log: {err}"));
+            }
+        }
         let full_clear = self.cpu.drain_icache_ops(&mut self.icache_scratch);
         convert_icache_ops(full_clear, &self.icache_scratch)
     }
@@ -545,8 +651,8 @@ struct BootedGuest {
     ipc: IpcRouter,
     main_thread: KernelObjectHandle,
     plan: HomebrewBootPlan,
+    #[cfg(test)]
     time_shmem_paddr: GuestPAddr,
-    time_shmem_image: [u8; TIME_SHARED_MEMORY_SIZE],
 }
 
 fn map_fresh_region<P: MappingPublisher>(
@@ -603,17 +709,79 @@ fn map_fresh_region<P: MappingPublisher>(
     Ok(())
 }
 
+fn compute_application_memory_cap(
+    dram_bytes: u64,
+    platform_facts: PlatformFacts,
+    dram_layout: DramLayout,
+    pre_plan: &viberden_hos::loader::NroLoadPlan,
+    code_region_size: ByteLen,
+    boot_cfg: &HomebrewBootConfig,
+) -> Result<ByteLen, String> {
+    let platform_limit = platform_facts
+        .application_memory_bytes(dram_layout)
+        .ok_or_else(|| {
+            format!(
+                "dram_layout {dram_layout:?} is incompatible with platform {}",
+                platform_str(platform_facts.platform)
+            )
+        })?;
+    let nro_segments_bytes = pre_plan
+        .segments
+        .iter()
+        .try_fold(0_u64, |acc, seg| acc.checked_add(seg.mem_size.get()))
+        .ok_or_else(|| String::from("NRO segment size sum overflow"))?;
+    let nro_span = pre_plan
+        .total_size
+        .get()
+        .checked_add(GUEST_PAGE_MASK)
+        .map(|v| v & !GUEST_PAGE_MASK)
+        .ok_or_else(|| String::from("NRO span alignment overflow"))?;
+    let config_size = code_region_size
+        .get()
+        .saturating_sub(nro_span)
+        .saturating_sub(EXIT_TRAMPOLINE_PAGE_SIZE);
+    let hid_bytes = u64::try_from(HID_SHARED_MEMORY_SIZE)
+        .map_err(|_| String::from("HID shared memory size overflow"))?;
+    let time_bytes = u64::try_from(TIME_SHARED_MEMORY_SIZE)
+        .map_err(|_| String::from("time shared memory size overflow"))?;
+    let fixed_boot_bytes = nro_segments_bytes
+        .saturating_add(EXIT_TRAMPOLINE_PAGE_SIZE)
+        .saturating_add(config_size)
+        .saturating_add(boot_cfg.main_stack_size.get())
+        .saturating_add(GUEST_PAGE_SIZE)
+        .saturating_add(hid_bytes)
+        .saturating_add(time_bytes)
+        .saturating_add(DYNAMIC_BOOT_RESERVE_BYTES);
+    let available = dram_bytes.saturating_sub(fixed_boot_bytes);
+    let aligned_available = available & !HOS_REGION_MASK;
+    let aligned_platform_limit = platform_limit.get() & !HOS_REGION_MASK;
+    let cap = aligned_available.min(aligned_platform_limit);
+    if cap == 0 {
+        return Err(String::from("DRAM pool too small for NRO and heap"));
+    }
+    Ok(ByteLen::new(cap))
+}
+
 fn create_boot_kernel_and_main_thread(
     image: &NroImage,
     platform: Platform,
+    dram_layout: DramLayout,
+    dram_bytes: u64,
     boot_cfg: &HomebrewBootConfig,
 ) -> Result<(KernelState, KernelObjectHandle, HomebrewBootPlan), String> {
     let code_region_size = compute_required_code_region_size(image, boot_cfg)
         .map_err(|err| format!("failed to compute NRO code region size: {err}"))?;
-    let (platform_facts, dram_layout) = match platform {
-        Platform::Switch1 => (PlatformFacts::SWITCH1, DramLayout::Gb4),
-        Platform::Switch2 => (PlatformFacts::SWITCH2, DramLayout::Gb12),
-    };
+    let pre_plan = plan_nro_load(image, boot_cfg.code_base_va)
+        .map_err(|err| format!("plan_nro_load failed: {err}"))?;
+    let platform_facts = PlatformFacts::for_platform(platform);
+    let app_memory_cap = compute_application_memory_cap(
+        dram_bytes,
+        platform_facts,
+        dram_layout,
+        &pre_plan,
+        code_region_size,
+        boot_cfg,
+    )?;
     let kernel_cfg = KernelConfig {
         page_table: PageTableConfig {
             address_space_kind: AddressSpaceKind::Bit64,
@@ -621,6 +789,7 @@ fn create_boot_kernel_and_main_thread(
             dram_layout,
             code_range: RegionBounds::new(boot_cfg.code_base_va, code_region_size),
             max_regions: DEFAULT_MAX_VM_REGIONS,
+            application_memory_cap: Some(app_memory_cap),
         },
         handle_table_size: 256,
         max_kernel_objects: DEFAULT_MAX_KERNEL_OBJECTS,
@@ -633,8 +802,6 @@ fn create_boot_kernel_and_main_thread(
 
     // Create the real main thread handle before planning `ConfigEntry` (which must embed a real
     // `GuestHandle`, never a pseudo-handle).
-    let pre_plan = plan_nro_load(image, boot_cfg.code_base_va)
-        .map_err(|err| format!("plan_nro_load failed: {err}"))?;
     let entry_va = pre_plan
         .segments
         .first()
@@ -686,6 +853,9 @@ fn create_boot_kernel_and_main_thread(
     if !start_resp.result.is_success() {
         return Err(format!("main thread start failed: {}", start_resp.result));
     }
+    // Clear bootstrap CreateThread/StartThread counts so guest `svc_histogram` only reflects
+    // actual guest SVC invocations.
+    kernel.reset_svc_counts();
     let plan = plan_homebrew_boot(image, kernel.page_table(), main_guest_handle, boot_cfg)
         .map_err(|err| format!("plan_homebrew_boot failed: {err}"))?;
     Ok((kernel, main_thread, plan))
@@ -788,7 +958,7 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
     kernel: &mut KernelState,
     publisher: &mut P,
     sd_fs: Box<dyn VirtualSdFs>,
-) -> Result<(IpcRouter, GuestPAddr, [u8; TIME_SHARED_MEMORY_SIZE]), String> {
+) -> Result<(IpcRouter, GuestPAddr), String> {
     let hid_len = ByteLen::new(
         u64::try_from(HID_SHARED_MEMORY_SIZE)
             .map_err(|_| String::from("HID shared memory size overflow"))?,
@@ -828,7 +998,7 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
         .write_physical(time_paddr, &time_shmem_image, WriterId::HleService(0))
         .map_err(|err| format!("failed to initialize time shared memory: {err}"))?;
 
-    Ok((ipc, time_paddr, time_shmem_image))
+    Ok((ipc, time_paddr))
 }
 
 /// Boots an NRO image into a single authoritative `KernelState` + `IpcRouter` + `ServiceSet`,
@@ -837,6 +1007,8 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
 fn boot_nro_guest<P: MappingPublisher>(
     raw_nro: &[u8],
     platform: Platform,
+    dram_layout: DramLayout,
+    dram_bytes: u64,
     argv: Option<&str>,
     sd_fs: Box<dyn VirtualSdFs>,
     publisher: &mut P,
@@ -847,18 +1019,19 @@ fn boot_nro_guest<P: MappingPublisher>(
         ..HomebrewBootConfig::default()
     };
     let (mut kernel, main_thread, plan) =
-        create_boot_kernel_and_main_thread(&image, platform, &boot_cfg)?;
+        create_boot_kernel_and_main_thread(&image, platform, dram_layout, dram_bytes, &boot_cfg)?;
     map_boot_segments_and_regions(&mut kernel, publisher, &image, raw_nro, &boot_cfg, &plan)?;
-    let (ipc, time_shmem_paddr, time_shmem_image) =
-        init_boot_services_and_shmem(&mut kernel, publisher, sd_fs)?;
+    let (ipc, time_shmem_paddr) = init_boot_services_and_shmem(&mut kernel, publisher, sd_fs)?;
+    #[cfg(not(test))]
+    let _ = time_shmem_paddr;
 
     Ok(BootedGuest {
         kernel,
         ipc,
         main_thread,
         plan,
+        #[cfg(test)]
         time_shmem_paddr,
-        time_shmem_image,
     })
 }
 
@@ -900,12 +1073,18 @@ fn create_dynarmic_base_core<E: CpuEnv>(
 }
 
 /// Runs an NRO image on a single CPU core (`InterpA64` or `DynarmicA64`) over `host`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "binds host memory, guest boot params, overshoot guard, and core factory explicitly"
+)]
 fn execute_single_cpu_on_host<'a, C>(
     host: &'a CliHostMemory,
     raw_nro: &[u8],
     platform: Platform,
+    dram_layout: DramLayout,
     argv: Option<&str>,
     max_steps: u64,
+    max_run_overshoot_guard: u64,
     sd_fs: Box<dyn VirtualSdFs>,
     make_core: impl FnOnce(PlatformFacts) -> Result<C, String>,
 ) -> Result<RunReport, String>
@@ -913,33 +1092,48 @@ where
     C: CpuCore<HostRunnerEnv<'a>>,
 {
     let mut publisher = HostMappingPublisher::new(host);
-    let booted = boot_nro_guest(raw_nro, platform, argv, sd_fs, &mut publisher)?;
+    let dram_bytes = host.device_memory().len().get();
+    let booted = boot_nro_guest(
+        raw_nro,
+        platform,
+        dram_layout,
+        dram_bytes,
+        argv,
+        sd_fs,
+        &mut publisher,
+    )?;
     let platform_facts = booted.kernel.platform();
     let core = make_core(platform_facts)?;
-    let env = HostRunnerEnv::new(host, platform_facts.cntfrq_hz)
-        .map_err(|err| format!("failed to open HostRunnerEnv: {err}"))?;
-    let mut machine = GuestMachine::new(
-        core,
-        env,
-        publisher,
-        booted.kernel,
-        booted.ipc,
-        booted.main_thread,
-        booted.plan.initial_context,
-        booted.plan.tls_va,
-        RunnerConfig::default(),
-    )
-    .map_err(|err| format!("GuestMachine::new failed: {err}"))?;
-    // Record `time` shared memory paddr on the machine as well (boot-once image is already
-    // written above; re-applying through `init_time_shared_memory` keeps `time_shmem_paddr`
-    // observable on `GuestMachine`).
-    machine
-        .init_time_shared_memory(booted.time_shmem_paddr, &booted.time_shmem_image)
-        .map_err(|err| format!("init_time_shared_memory failed: {err}"))?;
-    let _ = host.drain_write_log(|_| ControlFlow::Continue(()));
-    machine
-        .run_until_stop(max_steps)
-        .map_err(|err| format!("guest execution failed: {err}"))
+    let write_log_error = Rc::new(RefCell::new(None));
+    let report = {
+        let env = HostRunnerEnv::new(host, platform_facts.cntfrq_hz, Rc::clone(&write_log_error))
+            .map_err(|err| format!("failed to open HostRunnerEnv: {err}"))?;
+        let mut machine = GuestMachine::new(
+            core,
+            env,
+            publisher,
+            booted.kernel,
+            booted.ipc,
+            booted.main_thread,
+            booted.plan.initial_context,
+            booted.plan.tls_va,
+            RunnerConfig {
+                max_run_overshoot_guard,
+                ..RunnerConfig::default()
+            },
+        )
+        .map_err(|err| format!("GuestMachine::new failed: {err}"))?;
+        let _ = host
+            .drain_write_log(|_| ControlFlow::Continue(()))
+            .map_err(|err| format!("failed to drain HostMemory write log before run: {err}"))?;
+        machine
+            .run_until_stop(max_steps)
+            .map_err(|err| format!("guest execution failed: {err}"))?
+    };
+    if let Some(err) = write_log_error.borrow_mut().take() {
+        return Err(err);
+    }
+    Ok(report)
 }
 
 fn run_with_single_host<F>(dram_bytes: u64, f: F) -> Result<RunReport, String>
@@ -1013,7 +1207,15 @@ impl<'a> MirroringPublisher<'a> {
 impl MappingPublisher for MirroringPublisher<'_> {
     fn publish_batch(&mut self, batch: &MappingChangeBatch) -> Result<(), RunnerError> {
         publish_batch_to_host(self.host_a, batch)?;
-        publish_batch_to_host(self.host_b, batch)
+        publish_batch_to_host(self.host_b, batch)?;
+        for &(paddr, len) in &batch.released_physical {
+            if !self.phys_alloc.free(paddr, len) {
+                return Err(RunnerError::MappingPublish(format!(
+                    "failed to reclaim released physical range ({paddr}, {len})"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn alloc_physical(&mut self, len: ByteLen) -> Option<GuestPAddr> {
@@ -1638,8 +1840,14 @@ where
             .map_err(|err| format!("SVC 0x{imm:02x} handling failed: {err}"))?
         };
 
-        let _ = self.host_a.drain_write_log(|_| ControlFlow::Continue(()));
-        let _ = self.host_b.drain_write_log(|_| ControlFlow::Continue(()));
+        let _ = self
+            .host_a
+            .drain_write_log(|_| ControlFlow::Continue(()))
+            .map_err(|err| format!("failed to drain host_a write log after SVC: {err}"))?;
+        let _ = self
+            .host_b
+            .drain_write_log(|_| ControlFlow::Continue(()))
+            .map_err(|err| format!("failed to drain host_b write log after SVC: {err}"))?;
 
         if let Some(ts) = self.threads.get_mut(&caller) {
             ts.ctx = ctx.clone();
@@ -1844,6 +2052,7 @@ fn execute_verify_dual_cpu_on_hosts<'h, R, C>(
     host_b: &'h CliHostMemory,
     raw_nro: &[u8],
     platform: Platform,
+    dram_layout: DramLayout,
     argv: Option<&str>,
     max_steps: u64,
     sd_fs: Box<dyn VirtualSdFs>,
@@ -1854,7 +2063,20 @@ where
     C: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
 {
     let mut publisher = MirroringPublisher::new(host_a, host_b);
-    let booted = boot_nro_guest(raw_nro, platform, argv, sd_fs, &mut publisher)?;
+    let dram_bytes = host_a
+        .device_memory()
+        .len()
+        .get()
+        .min(host_b.device_memory().len().get());
+    let booted = boot_nro_guest(
+        raw_nro,
+        platform,
+        dram_layout,
+        dram_bytes,
+        argv,
+        sd_fs,
+        &mut publisher,
+    )?;
     let platform_facts = booted.kernel.platform();
     let (ref_core, cand_core) = make_cores(platform_facts)?;
     let cpu_a = HostCpuMemoryAdapter::new(host_a, 0, 0, platform_facts.cntfrq_hz)
@@ -1869,8 +2091,12 @@ where
         .map_err(|err| format!("failed to open cand HLE guard: {err}"))?;
 
     // Drain boot-time writes so step 1 only compares writes produced by step 1.
-    let _ = host_a.drain_write_log(|_| ControlFlow::Continue(()));
-    let _ = host_b.drain_write_log(|_| ControlFlow::Continue(()));
+    let _ = host_a
+        .drain_write_log(|_| ControlFlow::Continue(()))
+        .map_err(|err| format!("failed to drain host_a boot write log: {err}"))?;
+    let _ = host_b
+        .drain_write_log(|_| ControlFlow::Continue(()))
+        .map_err(|err| format!("failed to drain host_b boot write log: {err}"))?;
 
     let mut threads = BTreeMap::new();
     threads.insert(
@@ -1975,15 +2201,148 @@ fn count_blocked_threads(
 // CLI entry point, policy resolution, and text / JSON report formatting
 // ---------------------------------------------------------------------------
 
-fn resolve_run_policy(
+/// Resolved effective configuration for `viberden-cli run` combining CLI flags and
+/// `VIBERDEN_POLICY` (`[B4]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedRunConfig {
+    pub(crate) cpu: CpuBackend,
+    pub(crate) platform: Platform,
+    pub(crate) dram_layout: DramLayout,
+    pub(crate) policies: PolicySet,
+}
+
+/// Formatted CLI output paired with its process exit status (`[D-W3-1]`).
+#[derive(Debug)]
+pub(crate) struct RunCommandOutput {
+    pub(crate) text: String,
+    pub(crate) exit_code: ExitCode,
+}
+
+const fn cpu_backend_to_policy_mode(cpu: CpuBackend) -> &'static str {
+    match cpu {
+        CpuBackend::Interp => "interp",
+        CpuBackend::Dynarmic => "dynarmic-base",
+        CpuBackend::VerifyBase => "verify-base",
+    }
+}
+
+fn policy_mode_to_cpu_backend(mode: &str) -> Result<CpuBackend, String> {
+    match mode {
+        "interp" => Ok(CpuBackend::Interp),
+        "dynarmic-base" => Ok(CpuBackend::Dynarmic),
+        "verify-base" => Ok(CpuBackend::VerifyBase),
+        other => Err(format!(
+            "VIBERDEN_POLICY: cpu_backend={other} is not supported by Phase 1 `viberden-cli run` (supported: interp | dynarmic-base | verify-base)"
+        )),
+    }
+}
+
+const fn stop_reason_exit_code(reason: StopReason) -> ExitCode {
+    match reason {
+        StopReason::ProcessExited | StopReason::AllThreadsExited => ExitCode::SUCCESS,
+        StopReason::StepLimitReached
+        | StopReason::GuestBreak(_)
+        | StopReason::UnimplementedSvc { .. }
+        | StopReason::Deadlock { .. }
+        | StopReason::Breakpoint { .. }
+        | StopReason::MemoryFault { .. }
+        | StopReason::UndefinedInstruction { .. }
+        | StopReason::UnsupportedInstruction { .. }
+        | StopReason::InternalFault(_)
+        | StopReason::Interrupted(_) => ExitCode::FAILURE,
+    }
+}
+
+pub(crate) fn resolve_run_config(
+    args: &RunArgs,
     env_result: Result<Option<String>, PolicyProblem>,
-) -> Result<PolicySet, String> {
+) -> Result<ResolvedRunConfig, String> {
     let raw = env_result.map_err(|p| format!("VIBERDEN_POLICY: {p}"))?;
-    let res = PolicySet::resolve(&[], raw.as_deref());
-    if let Some(problem) = res.problems.first() {
+    let env_res = PolicySet::resolve(&[], raw.as_deref());
+    if let Some(problem) = env_res.problems.first() {
         return Err(format!("VIBERDEN_POLICY: {problem}"));
     }
-    Ok(res.effective)
+
+    let env_cpu_sel = env_res.effective.selection(PolicyId::CpuBackend);
+    let (cpu, policies) = if let Some(cli_cpu) = args.cpu {
+        let cli_mode = cpu_backend_to_policy_mode(cli_cpu);
+        if env_cpu_sel.origin == PolicyOrigin::EnvOrCli && env_cpu_sel.mode.name != cli_mode {
+            return Err(format!(
+                "conflicting CPU backend: `--cpu {}` conflicts with VIBERDEN_POLICY cpu_backend={}",
+                cli_cpu.as_str(),
+                env_cpu_sel.mode.name
+            ));
+        }
+        let resolved_policies = if env_cpu_sel.origin == PolicyOrigin::EnvOrCli {
+            env_res.effective
+        } else {
+            let combined = match raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(existing) => format!("{existing},cpu_backend={cli_mode}"),
+                None => format!("cpu_backend={cli_mode}"),
+            };
+            let cli_res = PolicySet::resolve(&[], Some(&combined));
+            if let Some(problem) = cli_res.problems.first() {
+                return Err(format!("VIBERDEN_POLICY: {problem}"));
+            }
+            cli_res.effective
+        };
+        (cli_cpu, resolved_policies)
+    } else {
+        let env_cpu = policy_mode_to_cpu_backend(env_cpu_sel.mode.name)?;
+        (env_cpu, env_res.effective)
+    };
+
+    for &id in PolicyId::ALL {
+        let selected = policies.mode_name(id);
+        let default = id.spec().default_mode;
+        let supported = match id {
+            PolicyId::CpuBackend => {
+                matches!(selected, "interp" | "dynarmic-base" | "verify-base")
+            }
+            PolicyId::MemoryLayout => true,
+            _ => selected == default,
+        };
+        if !supported {
+            return Err(format!(
+                "VIBERDEN_POLICY: {}={} is not supported by Phase 1 `viberden-cli run` (default `{}`)",
+                id.spec().name,
+                selected,
+                default,
+            ));
+        }
+    }
+
+    #[cfg(not(feature = "dynarmic"))]
+    if matches!(cpu, CpuBackend::Dynarmic | CpuBackend::VerifyBase) {
+        return Err(format!(
+            "`--cpu {}` requires building `viberden-cli` with the `dynarmic` feature enabled",
+            cpu.as_str()
+        ));
+    }
+
+    let platform = args.platform.unwrap_or(Platform::Switch1);
+    let facts = PlatformFacts::for_platform(platform);
+    let mem_mode = policies.memory_layout_mode();
+    let dram_layout = match mem_mode {
+        MemoryLayoutMode::Auto => facts.default_dram_layout,
+        MemoryLayoutMode::Gb4 => DramLayout::Gb4,
+        MemoryLayoutMode::Gb6 => DramLayout::Gb6,
+        MemoryLayoutMode::Gb8 => DramLayout::Gb8,
+        MemoryLayoutMode::Gb12 => DramLayout::Gb12,
+    };
+    if facts.application_memory_bytes(dram_layout).is_none() {
+        return Err(format!(
+            "memory_layout={mem_mode} is incompatible with platform {}",
+            platform_str(platform)
+        ));
+    }
+
+    Ok(ResolvedRunConfig {
+        cpu,
+        platform,
+        dram_layout,
+        policies,
+    })
 }
 
 fn read_bounded_reader<R: std::io::Read>(
@@ -2018,15 +2377,30 @@ const fn platform_str(platform: Platform) -> &'static str {
     }
 }
 
+fn format_result_code_short(word: u32) -> String {
+    let rc = ResultCode::from_raw(word);
+    format!("{}-{}", rc.module(), rc.description())
+}
+
 fn stop_reason_label(reason: StopReason) -> String {
     match reason {
         StopReason::ProcessExited => String::from("process_exited"),
         StopReason::AllThreadsExited => String::from("all_threads_exited"),
         StopReason::StepLimitReached => String::from("step_limit_reached"),
-        StopReason::GuestBreak(ev) => format!(
-            "guest_break(reason=0x{:x},addr=0x{:x},size=0x{:x})",
-            ev.reason, ev.address, ev.size
-        ),
+        StopReason::GuestBreak(ev) => match ev.payload_u32 {
+            Some(word) => format!(
+                "guest_break(reason=0x{:x},addr=0x{:x},size=0x{:x},payload_u32=0x{:08x},result_code={})",
+                ev.reason,
+                ev.address,
+                ev.size,
+                word,
+                format_result_code_short(word)
+            ),
+            None => format!(
+                "guest_break(reason=0x{:x},addr=0x{:x},size=0x{:x})",
+                ev.reason, ev.address, ev.size
+            ),
+        },
         StopReason::UnimplementedSvc { imm } => format!("unimplemented_svc(0x{imm:02x})"),
         StopReason::Deadlock { blocked_threads } => {
             format!("deadlock(blocked_threads={blocked_threads})")
@@ -2077,8 +2451,7 @@ fn json_escape(raw: &str) -> String {
 
 #[cfg(any(test, feature = "dynarmic"))]
 fn format_divergence_error(
-    args: &RunArgs,
-    policies: &PolicySet,
+    resolved: &ResolvedRunConfig,
     sd_display: &str,
     div: &VerifyDivergence,
 ) -> String {
@@ -2087,11 +2460,11 @@ fn format_divergence_error(
     let _ = writeln!(
         out,
         "session: platform={} cpu_backend={} sd_dir={}",
-        platform_str(args.platform),
-        args.cpu.as_str(),
+        platform_str(resolved.platform),
+        resolved.cpu.as_str(),
         sd_display
     );
-    let _ = writeln!(out, "{}", policies.format_effective_log());
+    let _ = writeln!(out, "{}", resolved.policies.format_effective_log());
     let opcode_str = div
         .opcode
         .map_or_else(|| String::from("unmapped"), |op| format!("0x{op:08x}"));
@@ -2113,8 +2486,7 @@ fn format_divergence_error(
 }
 
 fn format_run_report_text(
-    args: &RunArgs,
-    policies: &PolicySet,
+    resolved: &ResolvedRunConfig,
     sd_display: &str,
     report: &RunReport,
     verify_ok: bool,
@@ -2124,11 +2496,11 @@ fn format_run_report_text(
     let _ = writeln!(
         out,
         "session: platform={} cpu_backend={} sd_dir={}",
-        platform_str(args.platform),
-        args.cpu.as_str(),
+        platform_str(resolved.platform),
+        resolved.cpu.as_str(),
         sd_display
     );
-    let _ = writeln!(out, "{}", policies.format_effective_log());
+    let _ = writeln!(out, "{}", resolved.policies.format_effective_log());
     let _ = writeln!(
         out,
         "stop_reason: {}",
@@ -2159,11 +2531,26 @@ fn format_run_report_text(
     }
     let _ = writeln!(out, "break_events: {}", report.break_events.len());
     for (idx, ev) in report.break_events.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "break[{idx}]: reason=0x{:x} addr=0x{:x} size=0x{:x}",
-            ev.reason, ev.address, ev.size
-        );
+        match ev.payload_u32 {
+            Some(word) => {
+                let _ = writeln!(
+                    out,
+                    "break[{idx}]: reason=0x{:x} addr=0x{:x} size=0x{:x} payload_u32=0x{:08x} result_code={}",
+                    ev.reason,
+                    ev.address,
+                    ev.size,
+                    word,
+                    format_result_code_short(word)
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "break[{idx}]: reason=0x{:x} addr=0x{:x} size=0x{:x}",
+                    ev.reason, ev.address, ev.size
+                );
+            }
+        }
     }
     let ranked = report.service_gaps.ranked_entries();
     let _ = writeln!(
@@ -2187,8 +2574,7 @@ fn format_run_report_text(
 }
 
 fn format_run_report_json(
-    args: &RunArgs,
-    policies: &PolicySet,
+    resolved: &ResolvedRunConfig,
     sd_display: &str,
     report: &RunReport,
     verify_ok: bool,
@@ -2196,13 +2582,13 @@ fn format_run_report_json(
     let mut out = String::new();
     let build_line = format_build_info_line();
     let build_trimmed = build_line.trim_end_matches(['\r', '\n']);
-    let policy_line = policies.format_effective_log();
+    let policy_line = resolved.policies.format_effective_log();
     let _ = write!(
         out,
         "{{\"build_info\":\"{}\",\"platform\":\"{}\",\"cpu_backend\":\"{}\",\"effective_policies\":\"{}\",\"sd_dir\":\"{}\",\"stop_reason\":\"{}\",\"total_steps\":{},\"total_ticks\":{},\"svc_histogram\":{{",
         json_escape(build_trimmed),
-        platform_str(args.platform),
-        args.cpu.as_str(),
+        platform_str(resolved.platform),
+        resolved.cpu.as_str(),
         json_escape(&policy_line),
         json_escape(sd_display),
         json_escape(&stop_reason_label(report.stop_reason)),
@@ -2227,11 +2613,26 @@ fn format_run_report_json(
         if idx > 0 {
             out.push(',');
         }
-        let _ = write!(
-            out,
-            "{{\"reason\":{},\"address\":{},\"size\":{}}}",
-            ev.reason, ev.address, ev.size
-        );
+        match ev.payload_u32 {
+            Some(word) => {
+                let _ = write!(
+                    out,
+                    "{{\"reason\":{},\"address\":{},\"size\":{},\"payload_u32\":{},\"result_code\":\"{}\"}}",
+                    ev.reason,
+                    ev.address,
+                    ev.size,
+                    word,
+                    format_result_code_short(word)
+                );
+            }
+            None => {
+                let _ = write!(
+                    out,
+                    "{{\"reason\":{},\"address\":{},\"size\":{}}}",
+                    ev.reason, ev.address, ev.size
+                );
+            }
+        }
     }
     out.push_str("],\"service_gaps\":{\"overflow\":");
     let _ = write!(
@@ -2278,21 +2679,13 @@ fn format_run_report_json(
     out
 }
 
-/// Executes `viberden-cli run <file.nro> ...` and returns the formatted text or `--json` report.
+/// Executes `viberden-cli run <file.nro> ...` and returns the formatted text or `--json` report
+/// paired with its exit status.
 pub(crate) fn run_nro(
     args: &RunArgs,
     env_policy: Result<Option<String>, PolicyProblem>,
-) -> Result<String, String> {
-    let policies = resolve_run_policy(env_policy)?;
-
-    // Fail closed early if the selected CPU backend is unavailable in this build.
-    #[cfg(not(feature = "dynarmic"))]
-    if matches!(args.cpu, CpuBackend::Dynarmic | CpuBackend::VerifyBase) {
-        return Err(format!(
-            "`--cpu {}` requires building `viberden-cli` with the `dynarmic` feature enabled",
-            args.cpu.as_str()
-        ));
-    }
+) -> Result<RunCommandOutput, String> {
+    let resolved = resolve_run_config(args, env_policy)?;
 
     let (sd_fs, sd_display): (Box<dyn VirtualSdFs>, String) = match args.sd_dir.as_deref() {
         Some(dir) => {
@@ -2306,8 +2699,8 @@ pub(crate) fn run_nro(
     let raw_nro = read_bounded_nro(&args.nro_path)?;
     run_nro_bytes(
         args,
+        &resolved,
         &raw_nro,
-        &policies,
         sd_fs,
         &sd_display,
         DEFAULT_CLI_DRAM_BYTES,
@@ -2316,21 +2709,23 @@ pub(crate) fn run_nro(
 
 fn run_nro_bytes(
     args: &RunArgs,
+    resolved: &ResolvedRunConfig,
     raw_nro: &[u8],
-    policies: &PolicySet,
     sd_fs: Box<dyn VirtualSdFs>,
     sd_display: &str,
     dram_bytes: u64,
-) -> Result<String, String> {
-    let (report, verify_ok) = match args.cpu {
+) -> Result<RunCommandOutput, String> {
+    let (report, verify_ok) = match resolved.cpu {
         CpuBackend::Interp => {
             let report = run_with_single_host(dram_bytes, |host| {
                 execute_single_cpu_on_host(
                     host,
                     raw_nro,
-                    args.platform,
+                    resolved.platform,
+                    resolved.dram_layout,
                     args.argv.as_deref(),
                     args.max_steps.get(),
+                    0,
                     sd_fs,
                     |_facts| Ok(InterpA64::new()),
                 )
@@ -2344,9 +2739,11 @@ fn run_nro_bytes(
                     execute_single_cpu_on_host(
                         host,
                         raw_nro,
-                        args.platform,
+                        resolved.platform,
+                        resolved.dram_layout,
                         args.argv.as_deref(),
                         args.max_steps.get(),
+                        DYNARMIC_MAX_BLOCK_INSTRUCTIONS,
                         sd_fs,
                         |facts| create_dynarmic_base_core(facts, CoreExecutionMode::Exact),
                     )
@@ -2368,7 +2765,8 @@ fn run_nro_bytes(
                         host_a,
                         host_b,
                         raw_nro,
-                        args.platform,
+                        resolved.platform,
+                        resolved.dram_layout,
                         args.argv.as_deref(),
                         args.max_steps.get(),
                         sd_fs,
@@ -2381,7 +2779,7 @@ fn run_nro_bytes(
                 match outcome {
                     VerifyOutcome::Matched(report) => (report, true),
                     VerifyOutcome::Diverged(div) => {
-                        return Err(format_divergence_error(args, policies, sd_display, &div));
+                        return Err(format_divergence_error(resolved, sd_display, &div));
                     }
                 }
             }
@@ -2394,15 +2792,13 @@ fn run_nro_bytes(
         }
     };
 
-    if args.json {
-        Ok(format_run_report_json(
-            args, policies, sd_display, &report, verify_ok,
-        ))
+    let exit_code = stop_reason_exit_code(report.stop_reason);
+    let text = if args.json {
+        format_run_report_json(resolved, sd_display, &report, verify_ok)
     } else {
-        Ok(format_run_report_text(
-            args, policies, sd_display, &report, verify_ok,
-        ))
-    }
+        format_run_report_text(resolved, sd_display, &report, verify_ok)
+    };
+    Ok(RunCommandOutput { text, exit_code })
 }
 
 #[cfg(test)]
@@ -2412,11 +2808,13 @@ fn run_nro_bytes(
     reason = "synthetic A64 fixture builders in unit tests use concise offset arithmetic"
 )]
 mod tests {
+    use std::cell::RefCell;
     use std::env;
     use std::fs;
     use std::num::NonZeroU64;
     use std::ops::ControlFlow;
     use std::path::PathBuf;
+    use std::process::ExitCode;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use viberden_cpu_interp::InterpA64;
@@ -2434,6 +2832,7 @@ mod tests {
     use viberden_hos::svc_abi::GuestWordMemory;
     use viberden_hos::user_mutex::UserWordMemory;
     use viberden_host_mem::{HostCpuMemoryAdapter, NoopProducerLander};
+    use viberden_hw_spec::DramLayout;
     use viberden_memory_model::GuestMemoryAccess;
     use viberden_policy::PolicySet;
     use viberden_types::{
@@ -2443,8 +2842,9 @@ mod tests {
     };
 
     use super::{
-        HostMappingPublisher, PublishedTranslator, VerifyOutcome, boot_nro_guest,
-        create_host_memory, execute_single_cpu_on_host, execute_verify_dual_cpu_on_hosts, run_nro,
+        HostMappingPublisher, PublishedTranslator, ResolvedRunConfig, VerifyOutcome,
+        boot_nro_guest, create_host_memory, execute_single_cpu_on_host,
+        execute_verify_dual_cpu_on_hosts, resolve_run_config, run_nro, run_nro_bytes,
         run_with_dual_hosts, run_with_single_host, teardown_host_memory,
     };
     use crate::args::{CpuBackend, RunArgs};
@@ -2771,18 +3171,28 @@ mod tests {
 
         let args = RunArgs {
             nro_path: nro_path.clone(),
-            cpu: CpuBackend::Interp,
+            cpu: Some(CpuBackend::Interp),
             sd_dir: Some(sd_dir.clone()),
             argv: Some(String::from("diag --test")),
             max_steps: NonZeroU64::new(100_000).unwrap(),
-            platform: Platform::Switch1,
+            platform: Some(Platform::Switch1),
             json: false,
         };
-        let text = run_nro(&args, Ok(None)).unwrap();
+        let out = run_nro(&args, Ok(None)).unwrap();
+        assert_eq!(out.exit_code, ExitCode::SUCCESS);
+        let text = out.text;
         assert!(text.contains("VibeRden build="));
         assert!(text.contains("platform=switch1 cpu_backend=interp"));
         assert!(text.contains("stop_reason: process_exited\n"));
         assert!(text.contains("debug[0]: hello-viberden\n"));
+        assert!(
+            !text.contains(" 0x08="),
+            "bootstrap CreateThread must not pollute svc_histogram"
+        );
+        assert!(
+            !text.contains(" 0x09="),
+            "bootstrap StartThread must not pollute svc_histogram"
+        );
         assert_eq!(fs::read(sd_dir.join("diag.txt")).unwrap(), b"ok-from-nro");
 
         // Also verify --json output on a clean SD directory.
@@ -2793,7 +3203,9 @@ mod tests {
             json: true,
             ..args
         };
-        let json = run_nro(&json_args, Ok(None)).unwrap();
+        let json_out = run_nro(&json_args, Ok(None)).unwrap();
+        assert_eq!(json_out.exit_code, ExitCode::SUCCESS);
+        let json = json_out.text;
         assert!(json.starts_with("{\"build_info\":"));
         assert!(json.contains("\"stop_reason\":\"process_exited\""));
         assert!(json.contains("\"debug_strings\":[\"hello-viberden\"]"));
@@ -2813,14 +3225,16 @@ mod tests {
         fs::create_dir_all(&sd_dyn).unwrap();
         let dyn_args = RunArgs {
             nro_path: nro_path.clone(),
-            cpu: CpuBackend::Dynarmic,
+            cpu: Some(CpuBackend::Dynarmic),
             sd_dir: Some(sd_dyn.clone()),
             argv: None,
             max_steps: NonZeroU64::new(100_000).unwrap(),
-            platform: Platform::Switch1,
+            platform: Some(Platform::Switch1),
             json: false,
         };
-        let dyn_text = run_nro(&dyn_args, Ok(None)).unwrap();
+        let dyn_out = run_nro(&dyn_args, Ok(None)).unwrap();
+        assert_eq!(dyn_out.exit_code, ExitCode::SUCCESS);
+        let dyn_text = dyn_out.text;
         assert!(dyn_text.contains("cpu_backend=dynarmic"));
         assert!(dyn_text.contains("stop_reason: process_exited\n"));
         assert!(dyn_text.contains("debug[0]: hello-viberden\n"));
@@ -2831,14 +3245,16 @@ mod tests {
         fs::create_dir_all(&sd_ver).unwrap();
         let ver_args = RunArgs {
             nro_path,
-            cpu: CpuBackend::VerifyBase,
+            cpu: Some(CpuBackend::VerifyBase),
             sd_dir: Some(sd_ver.clone()),
             argv: None,
             max_steps: NonZeroU64::new(100_000).unwrap(),
-            platform: Platform::Switch1,
+            platform: Some(Platform::Switch1),
             json: true,
         };
-        let ver_json = run_nro(&ver_args, Ok(None)).unwrap();
+        let ver_out = run_nro(&ver_args, Ok(None)).unwrap();
+        assert_eq!(ver_out.exit_code, ExitCode::SUCCESS);
+        let ver_json = ver_out.text;
         assert!(ver_json.contains("\"cpu_backend\":\"verify-base\""));
         assert!(ver_json.contains("\"stop_reason\":\"process_exited\""));
         assert!(ver_json.contains("\"verify\":{\"status\":\"ok\""));
@@ -2854,6 +3270,8 @@ mod tests {
             let booted = boot_nro_guest(
                 &nro_bytes,
                 Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
                 None,
                 Box::new(MemorySdFs::new()),
                 &mut publisher,
@@ -3010,6 +3428,7 @@ mod tests {
                 host_b,
                 &nro_bytes,
                 Platform::Switch1,
+                DramLayout::Gb4,
                 None,
                 64,
                 Box::new(MemorySdFs::new()),
@@ -3058,6 +3477,7 @@ mod tests {
                 host_b,
                 &nro_bytes,
                 Platform::Switch1,
+                DramLayout::Gb4,
                 None,
                 64,
                 Box::new(MemorySdFs::new()),
@@ -3079,8 +3499,10 @@ mod tests {
                 host,
                 &nro_bytes,
                 Platform::Switch1,
+                DramLayout::Gb4,
                 None,
                 100_000,
+                0,
                 Box::new(MemorySdFs::new()),
                 |_facts| Ok(InterpA64::new()),
             )
@@ -3115,18 +3537,23 @@ mod tests {
         let sysinfo_out = run_nro(
             &RunArgs {
                 nro_path: sysinfo_path,
-                cpu: CpuBackend::Interp,
+                cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
                 max_steps: NonZeroU64::new(100_000).unwrap(),
-                platform: Platform::Switch1,
+                platform: Some(Platform::Switch1),
                 json: false,
             },
             Ok(None),
         )
         .unwrap();
-        assert!(sysinfo_out.contains("stop_reason: process_exited\n"));
-        assert!(sysinfo_out.contains(&format!("debug[0]: {MICRO_NRO_SYSINFO_DEBUG_MSG}\n")));
+        assert_eq!(sysinfo_out.exit_code, ExitCode::SUCCESS);
+        assert!(sysinfo_out.text.contains("stop_reason: process_exited\n"));
+        assert!(
+            sysinfo_out
+                .text
+                .contains(&format!("debug[0]: {MICRO_NRO_SYSINFO_DEBUG_MSG}\n"))
+        );
 
         // 2. micro_nro_nxdiag_sd_export (--cpu interp + empty --sd-dir + inspect cross-check)
         let nxdiag_bytes = micro_nro_nxdiag_sd_export().unwrap();
@@ -3148,17 +3575,18 @@ mod tests {
         let nxdiag_out = run_nro(
             &RunArgs {
                 nro_path: nxdiag_path,
-                cpu: CpuBackend::Interp,
+                cpu: Some(CpuBackend::Interp),
                 sd_dir: Some(sd_dir.clone()),
                 argv: None,
                 max_steps: NonZeroU64::new(200_000).unwrap(),
-                platform: Platform::Switch1,
+                platform: Some(Platform::Switch1),
                 json: false,
             },
             Ok(None),
         )
         .unwrap();
-        assert!(nxdiag_out.contains("stop_reason: process_exited\n"));
+        assert_eq!(nxdiag_out.exit_code, ExitCode::SUCCESS);
+        assert!(nxdiag_out.text.contains("stop_reason: process_exited\n"));
         let report_path = sd_dir.join("nxdiag").join("report.json");
         assert_eq!(
             fs::read(&report_path).unwrap(),
@@ -3177,17 +3605,18 @@ mod tests {
         let mt_out = run_nro(
             &RunArgs {
                 nro_path: mt_path,
-                cpu: CpuBackend::Interp,
+                cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
                 max_steps: NonZeroU64::new(200_000).unwrap(),
-                platform: Platform::Switch1,
+                platform: Some(Platform::Switch1),
                 json: false,
             },
             Ok(None),
         )
         .unwrap();
-        assert!(mt_out.contains("stop_reason: process_exited\n"));
+        assert_eq!(mt_out.exit_code, ExitCode::SUCCESS);
+        assert!(mt_out.text.contains("stop_reason: process_exited\n"));
     }
 
     #[cfg(feature = "dynarmic")]
@@ -3207,20 +3636,24 @@ mod tests {
             let out = run_nro(
                 &RunArgs {
                     nro_path: sysinfo_path.clone(),
-                    cpu: backend,
+                    cpu: Some(backend),
                     sd_dir: None,
                     argv: None,
                     max_steps: NonZeroU64::new(100_000).unwrap(),
-                    platform: Platform::Switch1,
+                    platform: Some(Platform::Switch1),
                     json: true,
                 },
                 Ok(None),
             )
             .unwrap();
-            assert!(out.contains("\"stop_reason\":\"process_exited\""));
-            assert!(out.contains(&format!("\"{MICRO_NRO_SYSINFO_DEBUG_MSG}\"")));
+            assert_eq!(out.exit_code, ExitCode::SUCCESS);
+            assert!(out.text.contains("\"stop_reason\":\"process_exited\""));
+            assert!(
+                out.text
+                    .contains(&format!("\"{MICRO_NRO_SYSINFO_DEBUG_MSG}\""))
+            );
             if backend == CpuBackend::VerifyBase {
-                assert!(out.contains("\"verify\":{\"status\":\"ok\""));
+                assert!(out.text.contains("\"verify\":{\"status\":\"ok\""));
             }
         }
 
@@ -3236,19 +3669,20 @@ mod tests {
             let out = run_nro(
                 &RunArgs {
                     nro_path: nxdiag_path.clone(),
-                    cpu: backend,
+                    cpu: Some(backend),
                     sd_dir: Some(sd_dir.clone()),
                     argv: None,
                     max_steps: NonZeroU64::new(200_000).unwrap(),
-                    platform: Platform::Switch1,
+                    platform: Some(Platform::Switch1),
                     json: true,
                 },
                 Ok(None),
             )
             .unwrap();
-            assert!(out.contains("\"stop_reason\":\"process_exited\""));
+            assert_eq!(out.exit_code, ExitCode::SUCCESS);
+            assert!(out.text.contains("\"stop_reason\":\"process_exited\""));
             if backend == CpuBackend::VerifyBase {
-                assert!(out.contains("\"verify\":{\"status\":\"ok\""));
+                assert!(out.text.contains("\"verify\":{\"status\":\"ok\""));
             }
             let report_path = sd_dir.join("nxdiag").join("report.json");
             assert_eq!(
@@ -3269,19 +3703,20 @@ mod tests {
             let out = run_nro(
                 &RunArgs {
                     nro_path: mt_path.clone(),
-                    cpu: backend,
+                    cpu: Some(backend),
                     sd_dir: None,
                     argv: None,
                     max_steps: NonZeroU64::new(200_000).unwrap(),
-                    platform: Platform::Switch1,
+                    platform: Some(Platform::Switch1),
                     json: true,
                 },
                 Ok(None),
             )
             .unwrap();
-            assert!(out.contains("\"stop_reason\":\"process_exited\""));
+            assert_eq!(out.exit_code, ExitCode::SUCCESS);
+            assert!(out.text.contains("\"stop_reason\":\"process_exited\""));
             if backend == CpuBackend::VerifyBase {
-                assert!(out.contains("\"verify\":{\"status\":\"ok\""));
+                assert!(out.text.contains("\"verify\":{\"status\":\"ok\""));
             }
         }
     }
@@ -3323,6 +3758,7 @@ mod tests {
             new_epoch: MappingEpoch::new(4),
             physical_stamps: Vec::new(),
             va_updates: Vec::new(),
+            released_physical: Vec::new(),
         };
         assert!(translator.prepare_batch(&regressed).is_err());
 
@@ -3331,6 +3767,7 @@ mod tests {
             new_epoch: MappingEpoch::new(5),
             physical_stamps: Vec::new(),
             va_updates: Vec::new(),
+            released_physical: Vec::new(),
         };
         assert!(translator.prepare_batch(&noop_same).is_ok());
 
@@ -3342,6 +3779,7 @@ mod tests {
                 va_start: GuestVAddr::new(0x1000),
                 len: ByteLen::new(0x1000),
             }],
+            released_physical: Vec::new(),
         };
         assert!(translator.prepare_batch(&non_empty_same).is_err());
 
@@ -3353,6 +3791,7 @@ mod tests {
                 va_start: GuestVAddr::new(0x1000),
                 len: ByteLen::new(0x1000),
             }],
+            released_physical: Vec::new(),
         };
         assert!(translator.prepare_batch(&ok_unmap).is_ok());
 
@@ -3363,6 +3802,7 @@ mod tests {
                 va_start: GuestVAddr::new(u64::MAX),
                 len: ByteLen::new(0x1000),
             }],
+            released_physical: Vec::new(),
         };
         assert!(translator.prepare_batch(&overflow_unmap).is_err());
 
@@ -3376,6 +3816,7 @@ mod tests {
                 len: ByteLen::new(0x1000),
                 perms: MemoryPermission::READ_WRITE,
             }],
+            released_physical: Vec::new(),
         };
         assert!(translator.prepare_batch(&va_overflow_map).is_err());
 
@@ -3388,6 +3829,7 @@ mod tests {
                 len: ByteLen::new(0x1000),
                 perms: MemoryPermission::READ_WRITE,
             }],
+            released_physical: Vec::new(),
         };
         assert!(translator.prepare_batch(&pa_overflow_map).is_err());
     }
@@ -3411,6 +3853,7 @@ mod tests {
                 len: ByteLen::new(0x2000),
                 perms: MemoryPermission::READ_WRITE,
             }],
+            released_physical: Vec::new(),
         };
         {
             let mut guard = translator.prepare_batch(&valid_map).unwrap();
@@ -3508,25 +3951,24 @@ mod tests {
 
     #[test]
     fn host_runner_env_exercises_all_cpu_and_guest_env_methods() {
-        use viberden_hos::runner::{GuestRunnerEnv, IcacheDrain};
-        use viberden_types::{DataCacheOp, InstructionCacheOp};
-
         let host = create_host_memory(TEST_DRAM_BYTES).unwrap();
         {
             let mut publisher = HostMappingPublisher::new(&host);
-            let nro_bytes = build_full_exercise_nro();
             let booted = boot_nro_guest(
-                &nro_bytes,
+                &build_full_exercise_nro(),
                 Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
                 None,
                 Box::new(MemorySdFs::new()),
                 &mut publisher,
             )
             .unwrap();
-
             let stack_va = booted.plan.stack_base_va;
             let code_va = booted.plan.nro_plan.segments[0].va;
-            let mut env = super::HostRunnerEnv::new(&host, 19_200_000).unwrap();
+            let mut env =
+                super::HostRunnerEnv::new(&host, 19_200_000, std::rc::Rc::new(RefCell::new(None)))
+                    .unwrap();
 
             // Basic read/write for u8, u16, u128.
             env.write_u8(stack_va, 0xA5).unwrap();
@@ -3600,36 +4042,49 @@ mod tests {
             assert_eq!(env.read_exclusive_u128(addr128).unwrap(), wide_val_b);
             assert!(!env.write_exclusive_u128(addr128, 3, 4).unwrap());
 
-            // Read-only memory check defaults to `false` (safe for exact/verify/interp).
-            assert!(!env.is_read_only_memory(code_va));
-            assert!(!env.is_read_only_memory(stack_va));
-
-            // Data cache ZeroByVa must zero the 64-byte line and fail on unmapped VA.
-            let zva = stack_va.checked_add(ByteLen::new(0x80)).unwrap();
-            env.write_u64(zva, 0xDEAD_BEEF_CAFE_BABE).unwrap();
-            env.data_cache_op(DataCacheOp::ZeroByVa, zva).unwrap();
-            assert_eq!(env.read_u64(zva).unwrap(), 0);
-            assert!(
-                env.data_cache_op(DataCacheOp::ZeroByVa, GuestVAddr::new(0x1000))
-                    .is_err()
-            );
-
-            // Instruction cache op + drain_icache_invalidation.
-            env.instruction_cache_op(InstructionCacheOp::InvalidateByVaToPoU, code_va);
-            assert!(matches!(
-                env.drain_icache_invalidation(),
-                IcacheDrain::Ranges(ref r) if !r.is_empty()
-            ));
-            env.instruction_cache_op(InstructionCacheOp::InvalidateAllToPoU, GuestVAddr::new(0));
-            assert_eq!(env.drain_icache_invalidation(), IcacheDrain::ClearAll);
-
-            // Ticks and CNTPCT_EL0.
-            env.set_ticks_remaining(42);
-            assert_eq!(env.ticks_remaining(), 42);
-            env.set_cntpct_el0(12_345);
-            assert_eq!(env.cntpct_el0(), 12_345);
+            assert_host_runner_env_cache_and_ticks(&mut env, code_va, stack_va);
         }
         teardown_host_memory(&host).unwrap();
+    }
+
+    fn assert_host_runner_env_cache_and_ticks(
+        env: &mut super::HostRunnerEnv<'_>,
+        code_va: GuestVAddr,
+        stack_va: GuestVAddr,
+    ) {
+        use viberden_hos::runner::{GuestRunnerEnv, IcacheDrain};
+        use viberden_types::{DataCacheOp, InstructionCacheOp};
+
+        // Read-only memory check defaults to `false` (safe for exact/verify/interp).
+        assert!(!env.is_read_only_memory(code_va));
+        assert!(!env.is_read_only_memory(stack_va));
+
+        // Data cache ZeroByVa must zero the 64-byte line and fail on unmapped VA.
+        let zva = stack_va.checked_add(ByteLen::new(0x80)).unwrap();
+        env.write_u64(zva, 0xDEAD_BEEF_CAFE_BABE).unwrap();
+        env.data_cache_op(DataCacheOp::ZeroByVa, zva).unwrap();
+        assert_eq!(env.read_u64(zva).unwrap(), 0);
+        assert!(
+            env.data_cache_op(DataCacheOp::ZeroByVa, GuestVAddr::new(0x1000))
+                .is_err()
+        );
+
+        // Instruction cache op + drain_icache_invalidation.
+        env.instruction_cache_op(InstructionCacheOp::InvalidateByVaToPoU, code_va);
+        assert!(matches!(
+            env.drain_icache_invalidation(),
+            IcacheDrain::Ranges(ref r) if !r.is_empty()
+        ));
+        env.instruction_cache_op(InstructionCacheOp::InvalidateAllToPoU, GuestVAddr::new(0));
+        assert_eq!(env.drain_icache_invalidation(), IcacheDrain::ClearAll);
+
+        // Ticks, ticks_executed, and CNTPCT_EL0.
+        env.set_ticks_remaining(42);
+        assert_eq!(env.ticks_remaining(), 42);
+        env.add_ticks(10);
+        assert_eq!(env.ticks_executed(), 10);
+        env.set_cntpct_el0(12_345);
+        assert_eq!(env.cntpct_el0(), 12_345);
     }
 
     #[test]
@@ -3649,6 +4104,8 @@ mod tests {
             let booted = boot_nro_guest(
                 &nro_bytes,
                 Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
                 Some(custom),
                 Box::new(MemorySdFs::new()),
                 &mut publisher,
@@ -3678,6 +4135,8 @@ mod tests {
             let booted = boot_nro_guest(
                 &nro_bytes,
                 Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
                 None,
                 Box::new(MemorySdFs::new()),
                 &mut publisher,
@@ -3957,6 +4416,8 @@ mod tests {
             let mut booted = boot_nro_guest(
                 &nro_bytes,
                 Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
                 None,
                 Box::new(MemorySdFs::new()),
                 &mut publisher,
@@ -3993,6 +4454,8 @@ mod tests {
         let booted = boot_nro_guest(
             &nro_bytes,
             Platform::Switch1,
+            DramLayout::Gb4,
+            TEST_DRAM_BYTES,
             None,
             Box::new(MemorySdFs::new()),
             &mut publisher,
@@ -4416,9 +4879,24 @@ mod tests {
         use viberden_cpu_oracle::DivergenceReport;
         use viberden_hos::ipc::ServiceGapKind;
 
-        // `resolve_run_policy`: rejects unknown policy key; accepts None.
-        assert!(super::resolve_run_policy(Ok(None)).is_ok());
-        assert!(super::resolve_run_policy(Ok(Some(String::from("nonexistent.policy=1")))).is_err());
+        // `resolve_run_config`: rejects unknown policy key; accepts None.
+        let default_args = RunArgs {
+            nro_path: PathBuf::from("test.nro"),
+            cpu: None,
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(100).unwrap(),
+            platform: None,
+            json: false,
+        };
+        assert!(resolve_run_config(&default_args, Ok(None)).is_ok());
+        assert!(
+            resolve_run_config(
+                &default_args,
+                Ok(Some(String::from("nonexistent.policy=1")))
+            )
+            .is_err()
+        );
 
         // `gap_kind_str`: all 5 variants.
         assert_eq!(
@@ -4449,14 +4927,11 @@ mod tests {
         );
 
         // `format_divergence_error`: structured output with both Some(opcode) and None.
-        let args = RunArgs {
-            nro_path: PathBuf::from("test.nro"),
+        let resolved = ResolvedRunConfig {
             cpu: CpuBackend::VerifyBase,
-            sd_dir: None,
-            argv: None,
-            max_steps: NonZeroU64::new(100).unwrap(),
             platform: Platform::Switch1,
-            json: false,
+            dram_layout: DramLayout::Gb4,
+            policies: PolicySet::default(),
         };
         let div = super::VerifyDivergence {
             step_index: 4,
@@ -4475,8 +4950,7 @@ mod tests {
                 }],
             },
         };
-        let err_str =
-            super::format_divergence_error(&args, &PolicySet::default(), "<memory>", &div);
+        let err_str = super::format_divergence_error(&resolved, "<memory>", &div);
         assert!(
             err_str
                 .contains("verify: status=diverged step=4 pc=0x0000000080000088 opcode=0xd2800842")
@@ -4488,17 +4962,15 @@ mod tests {
     fn format_run_report_json_places_commas_correctly_across_multi_entry_arrays() {
         use std::collections::BTreeMap;
         use viberden_hos::ipc::{ServiceGapKey, ServiceGapKind, ServiceGapReport};
+        use viberden_hos::result::ResultCode;
         use viberden_hos::runner::RunReport;
         use viberden_hos::svc::BreakEvent;
 
-        let args = RunArgs {
-            nro_path: PathBuf::from("test.nro"),
+        let resolved = ResolvedRunConfig {
             cpu: CpuBackend::VerifyBase,
-            sd_dir: None,
-            argv: None,
-            max_steps: NonZeroU64::new(100).unwrap(),
             platform: Platform::Switch1,
-            json: true,
+            dram_layout: DramLayout::Gb4,
+            policies: PolicySet::default(),
         };
 
         // `format_run_report_json`: multiple entries in every array/map verify comma placement.
@@ -4524,6 +4996,7 @@ mod tests {
             );
         }
 
+        let oom_raw = ResultCode::KERNEL_OUT_OF_MEMORY.raw();
         let report = RunReport {
             stop_reason: StopReason::ProcessExited,
             total_steps: 10,
@@ -4535,32 +5008,543 @@ mod tests {
                     reason: 1,
                     address: 2,
                     size: 3,
+                    payload_u32: None,
                 },
                 BreakEvent {
                     reason: 4,
                     address: 5,
-                    size: 6,
+                    size: 4,
+                    payload_u32: Some(oom_raw),
                 },
                 BreakEvent {
                     reason: 7,
                     address: 8,
                     size: 9,
+                    payload_u32: None,
                 },
             ],
             service_gaps,
         };
-        let json =
-            super::format_run_report_json(&args, &PolicySet::default(), "<memory>", &report, true);
+        let json = super::format_run_report_json(&resolved, "<memory>", &report, true);
         assert!(json.contains("\"svc_histogram\":{\"0x01\":2,\"0x1e\":5,\"0x27\":1}"));
         assert!(json.contains("\"debug_strings\":[\"a\",\"b\",\"c\"]"));
-        assert!(json.contains(
-            "\"break_events\":[{\"reason\":1,\"address\":2,\"size\":3},{\"reason\":4,\"address\":5,\"size\":6},{\"reason\":7,\"address\":8,\"size\":9}]"
-        ));
+        assert!(json.contains(&format!(
+            "\"break_events\":[{{\"reason\":1,\"address\":2,\"size\":3}},{{\"reason\":4,\"address\":5,\"size\":4,\"payload_u32\":{oom_raw},\"result_code\":\"1-104\"}},{{\"reason\":7,\"address\":8,\"size\":9}}]"
+        )));
+        let text = super::format_run_report_text(&resolved, "<memory>", &report, true);
+        assert!(text.contains(&format!(
+            "break[1]: reason=0x4 addr=0x5 size=0x4 payload_u32=0x{oom_raw:08x} result_code=1-104\n"
+        )));
         assert!(json.contains("\"entries\":[{\"kind\":"));
         assert!(!json.contains("\"entries\":[,"));
         assert!(!json.contains("}{\"kind\":"));
         assert!(json.contains("\"not_compared\":[{\"field\":"));
         assert!(!json.contains("\"not_compared\":[,"));
         assert!(!json.contains("}{\"field\":"));
+    }
+
+    #[test]
+    fn physical_allocator_coalesces_adjacent_frees_and_rejects_overlaps_and_bad_args() {
+        use viberden_types::GuestPAddr;
+
+        let mut alloc = super::PhysicalAllocator::new(0x4000);
+        let a = alloc.alloc(ByteLen::new(0x1000)).unwrap();
+        let b = alloc.alloc(ByteLen::new(0x1000)).unwrap();
+        let c = alloc.alloc(ByteLen::new(0x1000)).unwrap();
+        let d = alloc.alloc(ByteLen::new(0x1000)).unwrap();
+        assert_eq!(
+            (a.get(), b.get(), c.get(), d.get()),
+            (0x0000, 0x1000, 0x2000, 0x3000)
+        );
+        assert_eq!(alloc.alloc(ByteLen::new(0x1000)), None);
+
+        // Reject invalid frees: zero len, unaligned addr/len, out-of-bounds.
+        assert!(!alloc.free(GuestPAddr::new(0x0000), ByteLen::ZERO));
+        assert!(!alloc.free(GuestPAddr::new(0x0001), ByteLen::new(0x1000)));
+        assert!(!alloc.free(GuestPAddr::new(0x0000), ByteLen::new(0x0500)));
+        assert!(!alloc.free(GuestPAddr::new(0x4000), ByteLen::new(0x1000)));
+        assert!(!alloc.free(GuestPAddr::new(0x3000), ByteLen::new(0x2000)));
+
+        // Free `a` and `c` (non-adjacent), then reject double-free / partial overlap.
+        assert!(alloc.free(a, ByteLen::new(0x1000)));
+        assert!(alloc.free(c, ByteLen::new(0x1000)));
+        assert!(!alloc.free(a, ByteLen::new(0x1000)));
+        assert!(!alloc.free(a, ByteLen::new(0x2000)));
+        assert!(!alloc.free(b, ByteLen::new(0x2000)));
+
+        // Freeing `b` between `a` and `c` coalesces all three into `[0x0000, 0x3000)`.
+        assert!(alloc.free(b, ByteLen::new(0x1000)));
+        assert_eq!(alloc.alloc(ByteLen::new(0x3000)), Some(GuestPAddr::new(0)));
+        assert_eq!(alloc.alloc(ByteLen::new(0x1000)), None);
+
+        // Freeing everything restores full `[0x0000, 0x4000)` capacity.
+        assert!(alloc.free(GuestPAddr::new(0), ByteLen::new(0x3000)));
+        assert!(alloc.free(d, ByteLen::new(0x1000)));
+        assert_eq!(alloc.alloc(ByteLen::new(0x4000)), Some(GuestPAddr::new(0)));
+        assert_eq!(alloc.free_ranges.len(), 0);
+    }
+
+    #[test]
+    fn compute_application_memory_cap_enforces_reserve_and_exact_alignments() {
+        use viberden_hos::homebrew::HomebrewBootConfig;
+        use viberden_hos::loader::nro_fixture::micro_nro_sysinfo_debug;
+        use viberden_hos::loader::{NroImage, plan_nro_load};
+        use viberden_hw_spec::PlatformFacts;
+
+        let raw = micro_nro_sysinfo_debug().unwrap();
+        let image = NroImage::parse(&raw).unwrap();
+        let boot_cfg = HomebrewBootConfig::default();
+        let mut pre_plan = plan_nro_load(&image, boot_cfg.code_base_va).unwrap();
+        // Use a non-page-aligned `total_size` so `nro_span` rounding is exercised directly.
+        pre_plan.total_size = ByteLen::new(0x3001);
+        let code_region_size = ByteLen::new(0x10_0000);
+        // Fixed boot = seg_sum (0x4000) + tramp (0x1000) + config (0x10_0000 - 0x4000 - 0x1000)
+        //            + stack (1 MiB) + tls (4 KiB) + hid (256 KiB) + time (4 KiB) + reserve (4 MiB)
+        //            = 0x64_2000.
+        // Setting DRAM = 0x64_2000 + 4 MiB sits right on the 2-MiB boundary so any misrounding of
+        // `nro_span` or `DYNAMIC_BOOT_RESERVE_BYTES` changes the resulting cap.
+        let cap_small = super::compute_application_memory_cap(
+            0x0064_2000 + 4 * 1024 * 1024,
+            PlatformFacts::SWITCH1,
+            DramLayout::Gb4,
+            &pre_plan,
+            code_region_size,
+            &boot_cfg,
+        )
+        .unwrap();
+        assert_eq!(cap_small, ByteLen::new(4 * 1024 * 1024));
+
+        // With 4 GiB DRAM, cap is clamped to `platform_limit` (0xCD50_0000) rounded down to 2 MiB
+        // (`0xCD40_0000`), exercising the `aligned_platform_limit` mask.
+        let cap_clamped = super::compute_application_memory_cap(
+            4 * 1024 * 1024 * 1024,
+            PlatformFacts::SWITCH1,
+            DramLayout::Gb4,
+            &pre_plan,
+            code_region_size,
+            &boot_cfg,
+        )
+        .unwrap();
+        assert_eq!(cap_clamped, ByteLen::new(0xCD40_0000));
+    }
+
+    #[test]
+    fn e2e_b1_libnx_initheap_passes_in_interp_dynarmic_and_verify_base() {
+        use viberden_hos::loader::nro_fixture::micro_nro_libnx_initheap;
+
+        let tmp = RunTempDir::new("w3d_b1_initheap");
+        let nro_bytes = micro_nro_libnx_initheap().unwrap();
+        let nro_path = tmp.0.join("initheap.nro");
+        fs::write(&nro_path, &nro_bytes).unwrap();
+
+        let backends: &[CpuBackend] = {
+            #[cfg(feature = "dynarmic")]
+            {
+                &[
+                    CpuBackend::Interp,
+                    CpuBackend::Dynarmic,
+                    CpuBackend::VerifyBase,
+                ]
+            }
+            #[cfg(not(feature = "dynarmic"))]
+            {
+                &[CpuBackend::Interp]
+            }
+        };
+
+        for &backend in backends {
+            let out = run_nro(
+                &RunArgs {
+                    nro_path: nro_path.clone(),
+                    cpu: Some(backend),
+                    sd_dir: None,
+                    argv: None,
+                    max_steps: NonZeroU64::new(100_000).unwrap(),
+                    platform: Some(Platform::Switch1),
+                    json: true,
+                },
+                Ok(None),
+            )
+            .unwrap();
+            assert_eq!(out.exit_code, ExitCode::SUCCESS, "backend={backend:?}");
+            assert!(
+                out.text.contains("\"stop_reason\":\"process_exited\""),
+                "backend={backend:?} out={}",
+                out.text
+            );
+            if backend == CpuBackend::VerifyBase {
+                assert!(out.text.contains("\"verify\":{\"status\":\"ok\""));
+            }
+        }
+    }
+
+    #[test]
+    fn e2e_b2_heap_shrink_reuse_exceeds_dram_capacity_with_zero_stale_data() {
+        use viberden_hos::loader::nro_fixture::micro_nro_heap_shrink_reuse;
+
+        let nro_bytes = micro_nro_heap_shrink_reuse().unwrap();
+        let dram_64_mib: u64 = 64 * 1024 * 1024;
+        let backends: &[CpuBackend] = {
+            #[cfg(feature = "dynarmic")]
+            {
+                &[
+                    CpuBackend::Interp,
+                    CpuBackend::Dynarmic,
+                    CpuBackend::VerifyBase,
+                ]
+            }
+            #[cfg(not(feature = "dynarmic"))]
+            {
+                &[CpuBackend::Interp]
+            }
+        };
+
+        for &backend in backends {
+            let args = RunArgs {
+                nro_path: PathBuf::from("heap_shrink_reuse.nro"),
+                cpu: Some(backend),
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(200_000).unwrap(),
+                platform: Some(Platform::Switch1),
+                json: true,
+            };
+            let resolved = resolve_run_config(&args, Ok(None)).unwrap();
+            let out = run_nro_bytes(
+                &args,
+                &resolved,
+                &nro_bytes,
+                Box::new(MemorySdFs::new()),
+                "<memory>",
+                dram_64_mib,
+            )
+            .unwrap();
+            assert_eq!(out.exit_code, ExitCode::SUCCESS, "backend={backend:?}");
+            assert!(
+                out.text.contains("\"stop_reason\":\"process_exited\""),
+                "backend={backend:?} out={}",
+                out.text
+            );
+            if backend == CpuBackend::VerifyBase {
+                assert!(out.text.contains("\"verify\":{\"status\":\"ok\""));
+            }
+        }
+    }
+
+    const fn available_test_backends() -> &'static [CpuBackend] {
+        #[cfg(feature = "dynarmic")]
+        {
+            &[
+                CpuBackend::Interp,
+                CpuBackend::Dynarmic,
+                CpuBackend::VerifyBase,
+            ]
+        }
+        #[cfg(not(feature = "dynarmic"))]
+        {
+            &[CpuBackend::Interp]
+        }
+    }
+
+    fn run_nro_json_with_steps(
+        nro_path: &std::path::Path,
+        backend: CpuBackend,
+        max_steps: u64,
+    ) -> super::RunCommandOutput {
+        run_nro(
+            &RunArgs {
+                nro_path: nro_path.to_path_buf(),
+                cpu: Some(backend),
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(max_steps).unwrap(),
+                platform: Some(Platform::Switch1),
+                json: true,
+            },
+            Ok(None),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn e2e_b3_max_steps_matches_exact_pc_and_suppresses_overshoot_svc_across_all_modes() {
+        use viberden_hos::loader::nro_fixture::{
+            micro_nro_long_block_then_exit, micro_nro_max_steps_block_tail,
+        };
+
+        let tmp = RunTempDir::new("w3d_b3_max_steps");
+        let tail_path = tmp.0.join("block_tail.nro");
+        fs::write(&tail_path, micro_nro_max_steps_block_tail().unwrap()).unwrap();
+        let long_path = tmp.0.join("long_block.nro");
+        fs::write(&long_path, micro_nro_long_block_then_exit(80).unwrap()).unwrap();
+
+        for &backend in available_test_backends() {
+            // 1. Short block tail with `--max-steps 2`: StepLimitReached, total_steps == 2, no 0x07.
+            let out_short = run_nro_json_with_steps(&tail_path, backend, 2);
+            assert_eq!(
+                out_short.exit_code,
+                ExitCode::FAILURE,
+                "backend={backend:?}"
+            );
+            assert!(
+                out_short
+                    .text
+                    .contains("\"stop_reason\":\"step_limit_reached\"")
+            );
+            assert!(out_short.text.contains("\"total_steps\":2,"));
+            assert!(!out_short.text.contains("\"0x07\""));
+
+            // 2. Long straight-line block (80 NOPs + svcExitProcess) with `--max-steps 70`.
+            let out_long = run_nro_json_with_steps(&long_path, backend, 70);
+            assert_eq!(out_long.exit_code, ExitCode::FAILURE, "backend={backend:?}");
+            assert!(
+                out_long
+                    .text
+                    .contains("\"stop_reason\":\"step_limit_reached\"")
+            );
+            assert!(out_long.text.contains("\"total_steps\":70,"));
+            assert!(!out_long.text.contains("\"0x07\""));
+
+            // 3. Exact budget (`--max-steps 5` = B +0x80 + 3 NOPs + svcExitProcess): ProcessExited.
+            let out_exact = run_nro_json_with_steps(&tail_path, backend, 5);
+            assert_eq!(
+                out_exact.exit_code,
+                ExitCode::SUCCESS,
+                "backend={backend:?}"
+            );
+            assert!(
+                out_exact
+                    .text
+                    .contains("\"stop_reason\":\"process_exited\"")
+            );
+            assert!(out_exact.text.contains("\"0x07\":1"));
+        }
+    }
+
+    #[cfg(feature = "dynarmic")]
+    fn assert_b4_dynarmic_text_and_json_coherence(
+        nro_path: &std::path::Path,
+        cpu: Option<CpuBackend>,
+        env_policy: Option<&str>,
+    ) {
+        for json in [false, true] {
+            let out = run_nro(
+                &RunArgs {
+                    nro_path: nro_path.to_path_buf(),
+                    cpu,
+                    sd_dir: None,
+                    argv: None,
+                    max_steps: NonZeroU64::new(100_000).unwrap(),
+                    platform: None,
+                    json,
+                },
+                Ok(env_policy.map(str::to_owned)),
+            )
+            .unwrap();
+            assert_eq!(out.exit_code, ExitCode::SUCCESS);
+            assert!(out.text.contains("cpu_backend=dynarmic-base(env)"));
+            if json {
+                assert!(out.text.contains("\"cpu_backend\":\"dynarmic\""));
+            } else {
+                assert!(out.text.contains("cpu_backend=dynarmic "));
+            }
+        }
+    }
+
+    #[test]
+    fn b4_unified_cli_and_env_policy_resolution_coherence_and_conflicts() {
+        use viberden_hos::loader::nro_fixture::micro_nro_sysinfo_debug;
+
+        let base_args = RunArgs {
+            nro_path: PathBuf::from("test.nro"),
+            cpu: None,
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(100_000).unwrap(),
+            platform: None,
+            json: false,
+        };
+
+        // 1. Defaults: Switch1, Interp, Gb4, cpu_backend=interp(default).
+        let def = resolve_run_config(&base_args, Ok(None)).unwrap();
+        assert_eq!(def.cpu, CpuBackend::Interp);
+        assert_eq!(def.platform, Platform::Switch1);
+        assert_eq!(def.dram_layout, DramLayout::Gb4);
+        assert!(
+            def.policies
+                .format_effective_log()
+                .contains("cpu_backend=interp(default)")
+        );
+
+        // 2. Conflicting `--cpu interp` + `VIBERDEN_POLICY=cpu_backend=dynarmic-base` rejected.
+        let conflict_args = RunArgs {
+            cpu: Some(CpuBackend::Interp),
+            ..base_args.clone()
+        };
+        let conflict_err = resolve_run_config(
+            &conflict_args,
+            Ok(Some(String::from("cpu_backend=dynarmic-base"))),
+        )
+        .unwrap_err();
+        assert!(conflict_err.contains("conflict"), "got: {conflict_err}");
+
+        // 3. Unimplemented `cpu_backend` and Phase 2 GPU policies rejected fail-closed.
+        for bad_policy in [
+            "cpu_backend=dynarmic-fast",
+            "cpu_backend=dynarmic-arm64",
+            "cpu_backend=verify-fast",
+            "gpu_threading=split",
+            "read_trap=verify",
+            "present_filter=nearest",
+        ] {
+            assert!(
+                resolve_run_config(&base_args, Ok(Some(String::from(bad_policy)))).is_err(),
+                "expected fail-closed rejection for {bad_policy}"
+            );
+        }
+
+        // 4. `memory_layout=12gb` rejected on Switch 1 & accepted on `--platform switch2`.
+        let err_12gb_sw1 =
+            resolve_run_config(&base_args, Ok(Some(String::from("memory_layout=12gb"))))
+                .unwrap_err();
+        assert!(err_12gb_sw1.contains("incompatible"), "got: {err_12gb_sw1}");
+
+        let sw2_args = RunArgs {
+            platform: Some(Platform::Switch2),
+            ..base_args.clone()
+        };
+        let ok_12gb_sw2 =
+            resolve_run_config(&sw2_args, Ok(Some(String::from("memory_layout=12gb")))).unwrap();
+        assert_eq!(ok_12gb_sw2.platform, Platform::Switch2);
+        assert_eq!(ok_12gb_sw2.dram_layout, DramLayout::Gb12);
+
+        // 5. Dynarmic & verify-base CLI/env reconciliation and coherent text + JSON output.
+        #[cfg(feature = "dynarmic")]
+        {
+            let tmp = RunTempDir::new("w3d_b4_policy");
+            let nro_path = tmp.0.join("sysinfo.nro");
+            fs::write(&nro_path, micro_nro_sysinfo_debug().unwrap()).unwrap();
+
+            assert_b4_dynarmic_text_and_json_coherence(&nro_path, Some(CpuBackend::Dynarmic), None);
+            assert_b4_dynarmic_text_and_json_coherence(
+                &nro_path,
+                None,
+                Some("cpu_backend=dynarmic-base"),
+            );
+
+            let vb_cfg = resolve_run_config(
+                &RunArgs {
+                    cpu: Some(CpuBackend::VerifyBase),
+                    ..base_args.clone()
+                },
+                Ok(None),
+            )
+            .unwrap();
+            assert_eq!(vb_cfg.cpu, CpuBackend::VerifyBase);
+            assert_eq!(
+                vb_cfg
+                    .policies
+                    .origin(viberden_policy::PolicyId::CpuBackend),
+                viberden_policy::PolicyOrigin::EnvOrCli
+            );
+            assert!(
+                vb_cfg
+                    .policies
+                    .format_effective_log()
+                    .contains("cpu_backend=verify-base(env)")
+            );
+        }
+
+        #[cfg(not(feature = "dynarmic"))]
+        {
+            let _ = micro_nro_sysinfo_debug().unwrap();
+            assert!(
+                resolve_run_config(
+                    &base_args,
+                    Ok(Some(String::from("cpu_backend=dynarmic-base")))
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn b4_explicit_cli_cpu_preserves_non_conflicting_env_policy() {
+        let args = RunArgs {
+            nro_path: PathBuf::from("dummy.nro"),
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(1000).unwrap(),
+            platform: None,
+            json: false,
+        };
+        let preserved =
+            resolve_run_config(&args, Ok(Some(String::from("memory_layout=4gb")))).unwrap();
+        assert_eq!(preserved.cpu, CpuBackend::Interp);
+        assert_eq!(preserved.dram_layout, DramLayout::Gb4);
+        assert_eq!(
+            preserved.policies.memory_layout_mode(),
+            viberden_policy::MemoryLayoutMode::Gb4
+        );
+        assert_eq!(
+            preserved
+                .policies
+                .origin(viberden_policy::PolicyId::CpuBackend),
+            viberden_policy::PolicyOrigin::EnvOrCli
+        );
+    }
+
+    #[test]
+    fn abnormal_guest_stops_print_full_report_and_return_failure_exit_code() {
+        use viberden_hos::loader::nro_fixture::{enc_brk, micro_nro_max_steps_block_tail};
+
+        let tmp = RunTempDir::new("w3d_exit_codes");
+
+        // 1. StepLimitReached via `run_cli`: full JSON report on stdout AND ExitCode::FAILURE.
+        let tail_path = tmp.0.join("tail.nro");
+        fs::write(&tail_path, micro_nro_max_steps_block_tail().unwrap()).unwrap();
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let code = crate::run_cli(
+            &[
+                String::from("run"),
+                tail_path.to_string_lossy().into_owned(),
+                String::from("--max-steps"),
+                String::from("2"),
+                String::from("--json"),
+            ],
+            Ok(None),
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(stderr, b"");
+        let out_str = String::from_utf8(stdout).unwrap();
+        assert!(out_str.contains("\"stop_reason\":\"step_limit_reached\""));
+
+        // 2. Breakpoint (`BRK #0x42`) via `run_cli`: full text report on stdout AND ExitCode::FAILURE.
+        let (brk_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[enc_brk(0x0042)],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            include_mod0: true,
+            build_id: [0xC1; 32],
+        })
+        .unwrap();
+        let brk_path = tmp.0.join("brk.nro");
+        fs::write(&brk_path, &brk_bytes).unwrap();
+        let (mut stdout_b, mut stderr_b) = (Vec::new(), Vec::new());
+        let code_b = crate::run_cli(
+            &[String::from("run"), brk_path.to_string_lossy().into_owned()],
+            Ok(None),
+            &mut stdout_b,
+            &mut stderr_b,
+        );
+        assert_eq!(code_b, ExitCode::FAILURE);
+        assert_eq!(stderr_b, b"");
+        let out_b = String::from_utf8(stdout_b).unwrap();
+        assert!(out_b.contains("stop_reason: breakpoint("));
+        assert!(out_b.contains("imm=0x0042"));
     }
 }

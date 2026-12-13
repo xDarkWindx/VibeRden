@@ -23,22 +23,27 @@ pub(crate) fn run_cli(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> ExitCode {
-    let text = match parse_args(args) {
-        Ok(CliCommand::Help) => Ok(String::from(usage())),
-        Ok(CliCommand::BuildInfo) => Ok(format_build_info_line()),
-        Ok(CliCommand::Replay(replay_args)) => run_replay(&replay_args, env_policy),
-        Ok(CliCommand::Run(run_args)) => run::run_nro(&run_args, env_policy),
+    let outcome = match parse_args(args) {
+        Ok(CliCommand::Help) => Ok((String::from(usage()), ExitCode::SUCCESS)),
+        Ok(CliCommand::BuildInfo) => Ok((format_build_info_line(), ExitCode::SUCCESS)),
+        Ok(CliCommand::Replay(replay_args)) => {
+            run_replay(&replay_args, env_policy).map(|s| (s, ExitCode::SUCCESS))
+        }
+        Ok(CliCommand::Run(run_args)) => {
+            run::run_nro(&run_args, env_policy).map(|o| (o.text, o.exit_code))
+        }
         Ok(CliCommand::Inspect(inspect_args)) => {
-            inspect::run_inspect(&inspect_args, out).map(|()| String::new())
+            inspect::run_inspect(&inspect_args, out).map(|()| (String::new(), ExitCode::SUCCESS))
         }
         Err(msg) => Err(msg),
     };
-    let wrote = text.and_then(|s| {
+    let wrote = outcome.and_then(|(s, code)| {
         out.write_all(s.as_bytes())
+            .map(|()| code)
             .map_err(|e| format!("failed to write output: {e}"))
     });
     match wrote {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(msg) => {
             let _ = writeln!(err, "viberden-cli: {msg}");
             ExitCode::FAILURE

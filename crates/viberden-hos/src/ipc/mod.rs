@@ -24,6 +24,7 @@ use crate::handle_table::{GuestHandle, ResolvedHandle};
 use crate::kernel_objects::{KObject, KSharedMemory};
 use crate::result::ResultCode;
 use crate::runner::HeadlessGpuCounters;
+use crate::services::nvdrv::PendingGpuSubmit;
 use crate::services::sd_fs::{MemorySdFs, VirtualSdFs};
 use crate::services::time::{SessionClock, SystemClockState, TIME_SHARED_MEMORY_SIZE};
 use crate::services::{NvDrvState, ServiceSet, ViState};
@@ -406,6 +407,7 @@ pub struct IpcContext<'a> {
     current_service_name: &'static str,
     gap_recorded_this_call: bool,
     pending_time_commit: Option<PendingTimeClockCommit>,
+    pending_gpu_submit: Option<PendingGpuSubmit>,
     input_lookup: Option<InputObjectLookup<'a>>,
 }
 
@@ -458,6 +460,12 @@ impl IpcContext<'_> {
     /// (outside `KernelLock`).
     pub fn defer_time_clock_commit(&mut self, commit: PendingTimeClockCommit) {
         self.pending_time_commit = Some(commit);
+    }
+
+    /// Defers a `/dev/nvhost-gpu` `SubmitGpfifo` backend execution to IPC Step 3 (outside
+    /// `KernelLock` and outside `Mutex<NvDrvState>`).
+    pub fn defer_gpu_submit(&mut self, submit: PendingGpuSubmit) {
+        self.pending_gpu_submit = Some(submit);
     }
 
     /// Signals a [`KEvent`](crate::kernel_objects::KEvent) kernel object by internal handle.
@@ -665,7 +673,7 @@ pub struct PrecopiedIpcRequest {
 /// Output of Step 2 ([`IpcRouter::step2_dispatch`]) executed purely under `KernelLock`.
 ///
 /// Consumed by Step 3 ([`IpcRouter::step3_writeback_or_rollback`]) outside `KernelLock`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct PreparedIpcWriteback {
     /// Response TLS frame to write back (`None` for bodyless `Close`/`TipcClose` or kernel errors).
     pub tls_out: Option<[u8; IPC_BUFFER_SIZE]>,
@@ -682,6 +690,9 @@ pub struct PreparedIpcWriteback {
     pub converted_domain: Option<(KernelObjectHandle, HandlerId, DomainId)>,
     /// Deferred `time` shared-memory physical write + [`SessionClock`] commit executed in Step 3.
     pub pending_time_commit: Option<PendingTimeClockCommit>,
+    /// Deferred `/dev/nvhost-gpu` `SubmitGpfifo` executed in Step 3 outside `KernelLock` and
+    /// `Mutex<NvDrvState>`.
+    pub pending_gpu_submit: Option<PendingGpuSubmit>,
     /// SVC return code placed in `W0` upon completion of `svcSendSyncRequest`.
     pub svc_result: ResultCode,
 }
@@ -696,6 +707,7 @@ impl PreparedIpcWriteback {
             created_domain_objects: Vec::new(),
             converted_domain: None,
             pending_time_commit: None,
+            pending_gpu_submit: None,
             svc_result,
         }
     }
@@ -1200,9 +1212,53 @@ impl IpcRouter {
         phys_writer: Option<&mut dyn PhysicalMemoryWriter>,
         writeback: &PreparedIpcWriteback,
     ) -> ResultCode {
-        let Some(tls_out) = writeback.tls_out else {
+        let Some(mut tls_out) = writeback.tls_out else {
             return writeback.svc_result;
         };
+
+        let mut patched_out_b: Option<Vec<u8>> = None;
+        let mut patched_out_c: Option<Vec<u8>> = None;
+        if let Some(submit) = &writeback.pending_gpu_submit {
+            let (nv_res, out_header) = submit.execute();
+            let raw_out = nv_res.to_le_bytes();
+            let Ok(reencoded) = wire::build_cmif_response(&CmifResponseSpec {
+                result: ResultCode::SUCCESS,
+                raw_out: &raw_out,
+                copy_handles: &[],
+                move_handles: &[],
+                domain_out_objects: if submit.is_domain { Some(&[]) } else { None },
+            }) else {
+                self.rollback_writeback(
+                    kernel,
+                    &writeback.created_guest_handles,
+                    &writeback.created_domain_objects,
+                    writeback.converted_domain,
+                );
+                return ResultCode::HIPC_INVALID_MESSAGE;
+            };
+            tls_out = reencoded;
+            if submit.ioctl_is_out {
+                if let Some((_, buf)) = writeback.out_buffers_b.first() {
+                    let mut patched = buf.clone();
+                    let copy_len = patched.len().min(out_header.len());
+                    if let (Some(dst), Some(src)) =
+                        (patched.get_mut(..copy_len), out_header.get(..copy_len))
+                    {
+                        dst.copy_from_slice(src);
+                    }
+                    patched_out_b = Some(patched);
+                } else if let Some((_, buf)) = writeback.out_buffers_c.first() {
+                    let mut patched = buf.clone();
+                    let copy_len = patched.len().min(out_header.len());
+                    if let (Some(dst), Some(src)) =
+                        (patched.get_mut(..copy_len), out_header.get(..copy_len))
+                    {
+                        dst.copy_from_slice(src);
+                    }
+                    patched_out_c = Some(patched);
+                }
+            }
+        }
 
         if let Some(commit) = &writeback.pending_time_commit {
             let Some(phys) = phys_writer else {
@@ -1239,9 +1295,11 @@ impl IpcRouter {
         }
 
         let mut write_ok = true;
+        let mut first_b_override = patched_out_b.as_deref().into_iter();
         for (addr, bytes) in &writeback.out_buffers_b {
+            let src = first_b_override.next().unwrap_or(bytes.as_slice());
             if hle_mem
-                .write_bytes(*addr, WriterId::HleService(0), bytes)
+                .write_bytes(*addr, WriterId::HleService(0), src)
                 .is_err()
             {
                 write_ok = false;
@@ -1249,9 +1307,11 @@ impl IpcRouter {
             }
         }
         if write_ok {
+            let mut recv_ptr_override = patched_out_c.as_deref().into_iter();
             for (addr, bytes) in &writeback.out_buffers_c {
+                let src = recv_ptr_override.next().unwrap_or(bytes.as_slice());
                 if hle_mem
-                    .write_bytes(*addr, WriterId::HleService(0), bytes)
+                    .write_bytes(*addr, WriterId::HleService(0), src)
                     .is_err()
                 {
                     write_ok = false;
@@ -1553,22 +1613,23 @@ impl IpcRouter {
             .map(|c| usize::from(c.size))
             .collect();
 
-        let (response, gap_recorded, pending_time_commit) = match self.invoke_handler(
-            kernel,
-            domain_id,
-            hid,
-            is_tipc,
-            cmd_id,
-            caller_pid,
-            raw_in,
-            precopied,
-            &map_alias_b_lens,
-            &pointer_c_lens,
-            resolved_copy_handles,
-            raw_move_handles,
-            domain_in_objects,
-        ) {
-            Ok(triple) => triple,
+        let (response, gap_recorded, pending_time_commit, mut pending_gpu_submit) = match self
+            .invoke_handler(
+                kernel,
+                domain_id,
+                hid,
+                is_tipc,
+                cmd_id,
+                caller_pid,
+                raw_in,
+                precopied,
+                &map_alias_b_lens,
+                &pointer_c_lens,
+                resolved_copy_handles,
+                raw_move_handles,
+                domain_in_objects,
+            ) {
+            Ok(quad) => quad,
             Err(rc) => {
                 return if is_tipc {
                     build_tipc_error_writeback(rc)
@@ -1577,6 +1638,10 @@ impl IpcRouter {
                 };
             }
         };
+
+        if let Some(submit) = pending_gpu_submit.as_mut() {
+            submit.is_domain = is_domain;
+        }
 
         if response.result.is_success() && !gap_recorded {
             self.gaps.clear_last_recorded();
@@ -1617,6 +1682,11 @@ impl IpcRouter {
                 } else {
                     None
                 },
+                pending_gpu_submit: if response.result.is_success() {
+                    pending_gpu_submit
+                } else {
+                    None
+                },
                 svc_result: ResultCode::SUCCESS,
             },
             Err(err) => {
@@ -1650,7 +1720,15 @@ impl IpcRouter {
         resolved_copy_handles: &[ResolvedHandle],
         raw_move_handles: &[u32],
         domain_in_objects: &[u32],
-    ) -> Result<(IpcResponse, bool, Option<PendingTimeClockCommit>), ResultCode> {
+    ) -> Result<
+        (
+            IpcResponse,
+            bool,
+            Option<PendingTimeClockCommit>,
+            Option<PendingGpuSubmit>,
+        ),
+        ResultCode,
+    > {
         let Ok(rc_handler) = self.handlers.get_mut(hid) else {
             return Err(ResultCode::KERNEL_SESSION_CLOSED);
         };
@@ -1677,7 +1755,7 @@ impl IpcRouter {
         };
 
         let service_name = handler.service_name();
-        let (resp, gap_recorded, pending_time_commit) = {
+        let (resp, gap_recorded, pending_time_commit, pending_gpu_submit) = {
             let mut ctx = IpcContext {
                 kernel,
                 registry: &mut self.registry,
@@ -1688,6 +1766,7 @@ impl IpcRouter {
                 current_service_name: service_name,
                 gap_recorded_this_call: false,
                 pending_time_commit: None,
+                pending_gpu_submit: None,
                 input_lookup: Some(InputObjectLookup {
                     handlers: &self.handlers,
                     domains: &self.domains,
@@ -1696,12 +1775,17 @@ impl IpcRouter {
                 }),
             };
             let resp = handler.handle_request(&mut ctx, &req);
-            (resp, ctx.gap_recorded_this_call, ctx.pending_time_commit)
+            (
+                resp,
+                ctx.gap_recorded_this_call,
+                ctx.pending_time_commit,
+                ctx.pending_gpu_submit,
+            )
         };
         if let Ok(slot) = self.handlers.get_mut(hid) {
             slot.handler = Some(handler);
         }
-        Ok((resp, gap_recorded, pending_time_commit))
+        Ok((resp, gap_recorded, pending_time_commit, pending_gpu_submit))
     }
 
     fn materialize_out_objects(
@@ -1792,6 +1876,7 @@ impl IpcRouter {
                         current_service_name: service_name,
                         gap_recorded_this_call: false,
                         pending_time_commit: None,
+                        pending_gpu_submit: None,
                         input_lookup: None,
                     };
                     sub_handler.on_close(&mut ctx);
@@ -1823,6 +1908,7 @@ impl IpcRouter {
                 current_service_name: sub_service_name,
                 gap_recorded_this_call: false,
                 pending_time_commit: None,
+                pending_gpu_submit: None,
                 input_lookup: None,
             };
             sub_handler.on_close(&mut ctx);
@@ -1929,6 +2015,7 @@ impl IpcRouter {
                 current_service_name: service_name,
                 gap_recorded_this_call: false,
                 pending_time_commit: None,
+                pending_gpu_submit: None,
                 input_lookup: None,
             };
             handler.on_close(&mut ctx);
@@ -2114,6 +2201,7 @@ fn build_cmif_raw_writeback(
             created_domain_objects,
             converted_domain: None,
             pending_time_commit: None,
+            pending_gpu_submit: None,
             svc_result: ResultCode::SUCCESS,
         },
         Err(err) => PreparedIpcWriteback::error_only(err.to_result_code()),
@@ -2135,6 +2223,7 @@ fn build_tipc_error_writeback(result: ResultCode) -> PreparedIpcWriteback {
             created_domain_objects: Vec::new(),
             converted_domain: None,
             pending_time_commit: None,
+            pending_gpu_submit: None,
             svc_result: ResultCode::SUCCESS,
         },
         Err(err) => PreparedIpcWriteback::error_only(err.to_result_code()),
@@ -4144,6 +4233,7 @@ mod tests {
                 current_service_name: "sm:",
                 gap_recorded_this_call: false,
                 pending_time_commit: None,
+                pending_gpu_submit: None,
                 input_lookup: None,
             };
             assert!(format!("{ctx:?}").contains("IpcContext"));

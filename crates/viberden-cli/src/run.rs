@@ -48,7 +48,7 @@ use viberden_hos::runner::{
 use viberden_hos::scheduler::ThreadCreateParams;
 use viberden_hos::services::hid::HID_SHARED_MEMORY_SIZE;
 use viberden_hos::services::nvdrv::{
-    NvDrvState, NvGpuAsView, NvGpuChannelBackend, NvResult, SyncpointTable,
+    NvDrvState, NvGpuChannelBackend, NvResult, OwnedNvGpuAsView, SyncpointTable,
 };
 use viberden_hos::services::sd_fs::{MemorySdFs, VirtualSdFs};
 use viberden_hos::services::time::TIME_SHARED_MEMORY_SIZE;
@@ -799,11 +799,11 @@ const fn map_gpu_exec_error(err: GpuExecError) -> NvResult {
     }
 }
 
-/// Stack-local [`GpuMemoryBus`] bridging [`NvGpuAsView`] GPU VA translations and [`SyncpointTable`]
-/// to one or more [`CliHostMemory`] instances under `WriterId::HleService(1)`.
+/// Stack-local [`GpuMemoryBus`] bridging [`OwnedNvGpuAsView`] GPU VA translations and
+/// [`SyncpointTable`] to one or more [`CliHostMemory`] instances under `WriterId::HleService(1)`.
 struct CliGpuMemoryBus<'a> {
     guards: Vec<HostMemoryAccessGuard<'a, PublishedTranslator, NoopProducerLander>>,
-    as_space: &'a NvGpuAsView<'a>,
+    as_space: &'a OwnedNvGpuAsView,
     syncpoints: &'a mut SyncpointTable,
     gpu_time_ns: u64,
 }
@@ -972,7 +972,7 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
         &mut self,
         channel_fd: i32,
         entries: &[u64],
-        as_space: &NvGpuAsView<'_>,
+        as_space: &OwnedNvGpuAsView,
         syncpoints: &mut SyncpointTable,
         gpu_time_ns: u64,
     ) -> NvResult {
@@ -1025,6 +1025,10 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
         guard
             .read_bytes(va, dst)
             .map_err(|_| NvResult::InvalidAddress)
+    }
+
+    fn on_channel_close(&mut self, channel_fd: i32) {
+        let _ = self.executors.remove(&channel_fd);
     }
 }
 
@@ -7972,9 +7976,30 @@ mod tests {
                 NvResult::BadValue.as_u32()
             );
 
-            // 4. Channel cap exceeded: open MAX_GPU_CHANNELS distinct channels (channel 0 is
-            //    already tracked on `gpu_fd`), verify 64 total succeed and the 65th fails with
-            //    InsufficientMemory.
+            // 4. Channel close cleanup (`#99 [B2]`): 65 sequential open -> bind -> submit -> close
+            //    cycles must succeed cleanly without exhausting MAX_GPU_CHANNELS = 64.
+            let close_dev = |booted: &mut super::BootedGuest,
+                             hle: &mut viberden_host_mem::HostMemoryAccessGuard<
+                '_,
+                super::PublishedTranslator,
+                viberden_host_mem::NoopProducerLander,
+            >,
+                             host_ops: &mut SingleHostOps<'_, '_>,
+                             tls_alloc: &mut viberden_hos::svc_abi::TlsSlotAllocator,
+                             fd: i32|
+             -> u32 {
+                let resp = do_ipc(
+                    booted,
+                    hle,
+                    host_ops,
+                    tls_alloc,
+                    &build_nv_cmif_req(&[], &[], &[], 2, &fd.to_le_bytes()),
+                );
+                let (rc, raw_out) = parse_cmif_resp_raw_out(&resp);
+                assert_eq!(rc, 0);
+                u32::from_le_bytes(raw_out[0..4].try_into().unwrap())
+            };
+
             let mut empty_pb = Vec::new();
             push_maxwell_one(&mut empty_pb, 0, puller_method::SYNCPOINT_PAYLOAD, 0);
             let mut empty_pb_bytes = Vec::with_capacity(empty_pb.len() * 4);
@@ -7995,7 +8020,54 @@ mod tests {
                 ),
                 NvResult::Success.as_u32()
             );
-            for _ in 1..super::MAX_GPU_CHANNELS {
+            assert_eq!(
+                close_dev(&mut booted, &mut hle, &mut host_ops, &mut tls_alloc, gpu_fd),
+                NvResult::Success.as_u32()
+            );
+
+            for _ in 0..=super::MAX_GPU_CHANNELS {
+                let seq_fd = open_dev(
+                    &mut booted,
+                    &mut hle,
+                    &mut host_ops,
+                    &mut tls_alloc,
+                    "/dev/nvhost-gpu",
+                );
+                assert_eq!(
+                    ioctl1(
+                        &mut booted,
+                        &mut hle,
+                        &mut host_ops,
+                        &mut tls_alloc,
+                        as_fd,
+                        make_nv_ioctl(b'A', 0x01, 4, true, false),
+                        &seq_fd.to_le_bytes(),
+                        0,
+                    )
+                    .0,
+                    NvResult::Success.as_u32()
+                );
+                assert_eq!(
+                    submit_inline(
+                        &mut booted,
+                        &mut hle,
+                        &mut host_ops,
+                        &mut tls_alloc,
+                        seq_fd,
+                        &[noop_entry],
+                    ),
+                    NvResult::Success.as_u32()
+                );
+                assert_eq!(
+                    close_dev(&mut booted, &mut hle, &mut host_ops, &mut tls_alloc, seq_fd),
+                    NvResult::Success.as_u32()
+                );
+            }
+
+            // 5. Simultaneous channel cap: 64 simultaneous channels succeed and the 65th fails
+            //    closed at MAX_GPU_CHANNELS = 64 with InsufficientMemory.
+            let mut open_channels = Vec::with_capacity(super::MAX_GPU_CHANNELS);
+            for _ in 0..super::MAX_GPU_CHANNELS {
                 let extra_fd = open_dev(
                     &mut booted,
                     &mut hle,
@@ -8028,6 +8100,7 @@ mod tests {
                     ),
                     NvResult::Success.as_u32()
                 );
+                open_channels.push(extra_fd);
             }
             let overflow_fd = open_dev(
                 &mut booted,
@@ -8060,6 +8133,30 @@ mod tests {
                     &[noop_entry],
                 ),
                 NvResult::InsufficientMemory.as_u32()
+            );
+
+            // Closing one simultaneous channel immediately frees an executor slot for overflow_fd.
+            let freed_fd = open_channels.pop().unwrap();
+            assert_eq!(
+                close_dev(
+                    &mut booted,
+                    &mut hle,
+                    &mut host_ops,
+                    &mut tls_alloc,
+                    freed_fd,
+                ),
+                NvResult::Success.as_u32()
+            );
+            assert_eq!(
+                submit_inline(
+                    &mut booted,
+                    &mut hle,
+                    &mut host_ops,
+                    &mut tls_alloc,
+                    overflow_fd,
+                    &[noop_entry],
+                ),
+                NvResult::Success.as_u32()
             );
         }
 

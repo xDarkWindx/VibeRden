@@ -4,18 +4,18 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-13 · branch `dev` (base `main` em `d5f069c`, Rodada 2 Waves 1–7 integradas)
+Atualizado: 2026-12-13 · branch `dev` (base `main` em `d5f069c`, Rodada 2 Waves 1–8A integradas)
 
 ---
 
 ## 1. Marco atual e fila
 
-**Marco atual:** **Fase 0 + Etapa 1.0 + Rodada 1 Waves 1–4 promovidas para `main` (`d5f069c`); Rodada 2 Waves 1–6 + Deltas (`70d19b5`, `cfe260e`, `e7dd31e`, `9d5a376`, `2884816`, `1200ec4`) aprovadas por unanimidade pelos dois revisores externos (`0 [B]`); Degrau 1A (`nxdiag.nro export` -> `report.json` 7/7) concluído e aprovado; Rodada 2 — Wave 7 (7A: `hid` LIFO `state << 1`, timestamps determinísticos de `SessionClock` em `fsp-srv`/`HostSdFs`; 7B: `IpcContext` `program_id`/`signal_event`/`clear_event`/`resolve_input_object_any`, `csrng`, `aoc:u`, `apm` boost state, `appletOE` `am-*` + `IStorage`/`IStorageAccessor`; 7C + cola CLI: `MaxwellChannelExecutor` I2M/DMA/Fermi2D + `NvGpuChannelBackend` / `CliMaxwellGpuBackend` no `run.rs`) integrada na `dev` e pronta para revisão externa.**
-Próximo marco: **aprovação externa da Wave 7** + **Wave 8** (`viberden-shader` Maxwell `SM_53` SASS → IR Ampere SSA → SPIR-V + `spirv-val`, e `Maxwell3dEngine → viberden-gpu-vk` para `amberlith` `graphics`).
+**Marco atual:** **Fase 0 + Etapa 1.0 + Rodada 1 Waves 1–4 promovidas para `main` (`d5f069c`); Rodada 2 Waves 1–7 + Deltas (`70d19b5`, `cfe260e`, `e7dd31e`, `9d5a376`, `2884816`, `1200ec4`, `d5e6738`) aprovadas por unanimidade pelos dois revisores externos (`0 [B]`); `amberlith-1.31.0.nro` real em `1016 passed / 13 failed / 44 skipped / 0 crashed` (`cpu` 38/38, `svc` 22/22, `sched` 8/8, `ipc` 5/5, `fs*` 23/23, `hid` 1/1, `vi`/`binder` 7/7, `time*` 13/13, `set*` 7/7, `apm` 3/3, `aoc` 6/6, `csrng` 2/2, `am-*` 18/18, `service_gaps` 77 → 24); Rodada 2 — Wave 8A (`crates/viberden-shader` Stage 1: Camada 1 pura `#![forbid(unsafe_code)]`, SPH Maxwell 80 B, IR SSA superconjunto Ampere com memoização/budget/watchdog, frontend Maxwell `SM_53` com `OpPhi` e fail-closed, emissor SPIR-V 1.3 puro, `spirv-val.exe --target-env vulkan1.3` exit 0 nos 12 shaders + 7 fixtures Golden Corpus travadas em `TRANSLATOR_REVISION = 1`) integrada na `dev` e pronta para revisão externa.**
+Próximo marco: **aprovação externa da Wave 8A** + **Wave 8B** (`viberden-gpu-vk` pipeline 3D Maxwell consumindo `viberden-shader` na RTX 5060 Ti + `viberden-shader` Stage 2 portando instruções/texturas Maxwell do `Vibeden`).
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Fase 1 — Rodada 2 (Degrau 1A `nxdiag.nro` → 1B `amberlith.nro`)** | **Waves 1–6 aprovadas; Wave 7 (`hid`/`fs-file`/`apm`/`appletOE`/`csrng`/`aoc:u` + `MaxwellChannelExecutor` `blit2d`) na `dev` em revisão externa** | Aguardar aprovação da Wave 7 e avançar Wave 8 (`viberden-shader` + `Maxwell3dEngine -> viberden-gpu-vk`) |
+| **1** | **Fase 1 — Rodada 2 (Degrau 1A `nxdiag.nro` → 1B `amberlith.nro`)** | **Waves 1–7 aprovadas (`d5e6738`); Wave 8A (`viberden-shader` Stage 1 + `spirv-val`) na `dev` em revisão externa** | Aguardar aprovação da Wave 8A e avançar Wave 8B (`viberden-gpu-vk` 3D Maxwell na RTX 5060 Ti + `viberden-shader` Stage 2) |
 | **2** | **Validação física AMD (Windows)** | **Aberto (paralelo, não bloqueia Fase 1 em `exact`)** | Rodar `tools/windows/viberden.ps1 gate -Gpu amd` quando houver GPU AMD disponível; obrigatório pela porta de dois fabricantes antes de qualquer padrão relaxado |
 | **3** | **Fase 2 — Switch 2 (NX2)** | **Após critério de saída da Fase 1** | Famílias não-gráficas de `amberlith-ounce` (NPDM `0x300`, 12 GB, serviços NX2) → Pokopia → Ocarina → FE → Bananza; re-medição de otimizações adiadas (P1–P3, consolidação de pousos, residência/caches) apenas sobre traces representativos (§13.1). *Refs `Vibeden` (8 GB VRAM / `dynarmic-fast`): `8f45ec86` (`GC_V2` ASTC/ImagePool), `77d67f89` (present lazy), `eab623bb` (`EDEN_SIMULATE_VRAM_MIB` + VMA 64 MiB), `5531e8c5` (Fritchii v6.5 JIT).* |
 

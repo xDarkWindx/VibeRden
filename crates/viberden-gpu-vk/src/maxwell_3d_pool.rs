@@ -17,14 +17,21 @@ use viberden_shader::TranslateConfig;
 use crate::VkBackendError as E;
 use crate::context_probe::vk_err;
 use crate::maxwell_3d::{
-    AsyncPipelineCompileMode, CompilePipelineInputs, Maxwell3dPipelineKey, Maxwell3dTopology,
-    Maxwell3dVertexLayout, Maxwell3dVkPipeline, PipelineCompileRequest,
+    AsyncPipelineCompileMode, CompilePipelineInputs, Maxwell3dDeviceLimits, Maxwell3dPipelineKey,
+    Maxwell3dTopology, Maxwell3dVertexLayout, Maxwell3dVkPipeline, PipelineCompileRequest,
     compile_maxwell_pipeline_unlocked, compute_pipeline_key,
 };
 
 type Res<T> = Result<T, E>;
 
 const MAX_WORKER_THREADS: usize = 4;
+
+/// Default hard cap on pending background pipeline prefetch jobs to prevent unbounded memory growth.
+pub const MAX_PREFETCH_QUEUE_DEPTH: usize = 64;
+
+const fn is_prefetch_queue_full(depth: usize, cap: usize) -> bool {
+    depth >= cap
+}
 
 enum InFlightOutcome {
     Pending,
@@ -91,7 +98,9 @@ struct PoolShared {
     dev: ash::Device,
     vk_pipeline_cache: vk::PipelineCache,
     target_format: PixelFormat,
+    device_limits: Maxwell3dDeviceLimits,
     translate_config: TranslateConfig,
+    max_queue_depth: usize,
     cache: Mutex<HashMap<Maxwell3dPipelineKey, CacheEntry>>,
     queue: Mutex<QueueState>,
     queue_cv: Condvar,
@@ -99,6 +108,7 @@ struct PoolShared {
     cache_misses: AtomicU64,
     async_prefetches_completed: AtomicU64,
     async_waits_on_inflight: AtomicU64,
+    prefetch_queue_full_drops: AtomicU64,
 }
 
 impl PoolShared {
@@ -166,6 +176,7 @@ impl PoolShared {
                     target_format: self.target_format,
                     topology: job.req.topology,
                     vertex_layout: &job.req.vertex_layout,
+                    device_limits: &self.device_limits,
                     translate_config: &self.translate_config,
                 },
             );
@@ -181,19 +192,27 @@ pub(crate) struct PipelineCompilePool {
 }
 
 impl PipelineCompilePool {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal pool constructor receives validated Vulkan device handles and limits"
+    )]
     pub(crate) fn new(
         dev: ash::Device,
         vk_pipeline_cache: vk::PipelineCache,
         target_format: PixelFormat,
+        device_limits: Maxwell3dDeviceLimits,
         translate_config: TranslateConfig,
         mode: AsyncPipelineCompileMode,
         requested_workers: usize,
+        max_queue_depth: usize,
     ) -> Res<Self> {
         let shared = Arc::new(PoolShared {
             dev,
             vk_pipeline_cache,
             target_format,
+            device_limits,
             translate_config,
+            max_queue_depth,
             cache: Mutex::new(HashMap::new()),
             queue: Mutex::new(QueueState {
                 jobs: VecDeque::new(),
@@ -204,6 +223,7 @@ impl PipelineCompilePool {
             cache_misses: AtomicU64::new(0),
             async_prefetches_completed: AtomicU64::new(0),
             async_waits_on_inflight: AtomicU64::new(0),
+            prefetch_queue_full_drops: AtomicU64::new(0),
         });
 
         let worker_count = match mode {
@@ -215,7 +235,29 @@ impl PipelineCompilePool {
             let worker_shared = Arc::clone(&shared);
             let handle = thread::Builder::new()
                 .name(format!("vk-pipe-compile-{idx}"))
-                .spawn(move || worker_shared.worker_loop())
+                .spawn(move || {
+                    Arc::clone(&worker_shared).worker_loop();
+                    let unstarted = {
+                        let mut q = worker_shared
+                            .queue
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        q.shutdown = true;
+                        std::mem::take(&mut q.jobs)
+                    };
+                    let mut cache = worker_shared
+                        .cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    for job in unstarted {
+                        cache.remove(&job.key);
+                        job.slot.complete(Err(vk_err(
+                            "pipeline_pool_shutdown",
+                            vk::Result::ERROR_DEVICE_LOST,
+                        )));
+                    }
+                    worker_shared.queue_cv.notify_all();
+                })
                 .map_err(|_| {
                     vk_err(
                         "spawn_pipeline_compile_worker",
@@ -264,6 +306,12 @@ impl PipelineCompilePool {
         self.shared.async_waits_on_inflight.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn prefetch_queue_full_drops(&self) -> u64 {
+        self.shared
+            .prefetch_queue_full_drops
+            .load(Ordering::Relaxed)
+    }
+
     pub(crate) fn ready_pipeline_count(&self) -> usize {
         self.shared
             .cache
@@ -282,6 +330,7 @@ impl PipelineCompilePool {
             self.shared.target_format,
             req.topology,
             &req.vertex_layout,
+            &self.shared.device_limits,
             &self.shared.translate_config,
         )?;
         if self.mode == AsyncPipelineCompileMode::Off {
@@ -323,6 +372,20 @@ impl PipelineCompilePool {
                     vk::Result::ERROR_DEVICE_LOST,
                 ));
             }
+            if is_prefetch_queue_full(q.jobs.len(), self.shared.max_queue_depth) {
+                drop(q);
+                let mut guard = self
+                    .shared
+                    .cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard.remove(&key);
+                slot.complete(Err(E::RecorderStateViolation("prefetch_queue_full")));
+                self.shared
+                    .prefetch_queue_full_drops
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
             q.jobs.push_back(CompileJob { key, req, slot });
         }
         self.shared.queue_cv.notify_one();
@@ -349,6 +412,7 @@ impl PipelineCompilePool {
             self.shared.target_format,
             topology,
             vertex_layout,
+            &self.shared.device_limits,
             &self.shared.translate_config,
         )?;
         let action = {
@@ -389,6 +453,7 @@ impl PipelineCompilePool {
                         target_format: self.shared.target_format,
                         topology,
                         vertex_layout,
+                        device_limits: &self.shared.device_limits,
                         translate_config: &self.shared.translate_config,
                     },
                 );
@@ -448,5 +513,19 @@ impl PipelineCompilePool {
         for pipe in ready {
             pipe.destroy(dev);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_PREFETCH_QUEUE_DEPTH, is_prefetch_queue_full};
+
+    #[test]
+    fn prefetch_queue_full_boundary_checks() {
+        assert_eq!(MAX_PREFETCH_QUEUE_DEPTH, 64);
+        assert!(!is_prefetch_queue_full(0, 1));
+        assert!(is_prefetch_queue_full(1, 1));
+        assert!(is_prefetch_queue_full(2, 1));
+        assert!(is_prefetch_queue_full(0, 0));
     }
 }

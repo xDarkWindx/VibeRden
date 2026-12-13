@@ -32,11 +32,12 @@ pub use device_policy::{
 };
 pub use headless::{HeadlessRenderSummary, RenderedFrame, VkHeadlessRenderer};
 pub use maxwell_3d::{
-    AsyncPipelineCompileMode, Maxwell3dDrawDesc, Maxwell3dIndexType, Maxwell3dPipelineKey,
-    Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dTopology, Maxwell3dVertexAttribute,
-    Maxwell3dVertexFormat, Maxwell3dVertexLayout, Maxwell3dViewport, Maxwell3dVkPipeline,
-    Maxwell3dVkSession, PipelineCompileRequest,
+    AsyncPipelineCompileMode, Maxwell3dDeviceLimits, Maxwell3dDrawDesc, Maxwell3dIndexType,
+    Maxwell3dPipelineKey, Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dTopology,
+    Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexLayout, Maxwell3dViewport,
+    Maxwell3dVkPipeline, Maxwell3dVkSession, PipelineCompileRequest,
 };
+pub use maxwell_3d_pool::MAX_PREFETCH_QUEUE_DEPTH;
 pub use recorder::{DrawBindMask, OpenPassState, RecordedAction, RecorderState};
 pub use seams::{
     BASELINE_DEVICE_EXTENSIONS, BASELINE_INSTANCE_EXTENSIONS, GlobalDrainReason,

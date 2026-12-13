@@ -6,9 +6,9 @@
 //! `viberden-cpu-dynarmic`) while keeping `#![forbid(unsafe_code)]` in the CLI binary.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read as _;
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -23,8 +23,9 @@ use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, MaxwellChannelExecutor, SubmitStats};
 use viberden_gpu_vk::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
 use viberden_hos::homebrew::{
-    DEFAULT_ARGV, EXIT_TRAMPOLINE_PAGE_SIZE, HomebrewBootConfig, HomebrewBootPlan,
-    compute_required_code_region_size, exit_trampoline_bytes, plan_homebrew_boot,
+    DEFAULT_ARGV, DEFAULT_MAIN_STACK_SIZE, EXIT_TRAMPOLINE_PAGE_SIZE, HomebrewBootConfig,
+    HomebrewBootPlan, TLS_MAIN_THREAD_HANDLE_OFFSET, compute_required_code_region_size,
+    exit_trampoline_bytes, plan_homebrew_boot,
 };
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_hos::ipc::IpcBridge;
@@ -32,11 +33,14 @@ use viberden_hos::ipc::{IpcRouter, ServiceGapKind, ServiceRegistry};
 use viberden_hos::kernel_objects::DEFAULT_MAX_KERNEL_OBJECTS;
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_hos::kernel_objects::{KObject, ThreadState};
-use viberden_hos::loader::{LoaderError, NroImage, load_nro_into_page_table, plan_nro_load};
+use viberden_hos::loader::{
+    EXEFS_NSO_LOAD_ORDER, ExefsLoadPlan, ExefsModuleInput, LoaderError, NroImage,
+    load_exefs_into_page_table, load_nro_into_page_table, plan_exefs_load, plan_nro_load,
+};
 use viberden_hos::memory_types::{AddressSpaceKind, MemoryPermission, MemoryState, RegionBounds};
 use viberden_hos::page_table::{
-    DEFAULT_MAX_VM_REGIONS, HOS_REGION_ALIGNMENT, PageTableConfig, PageTableError,
-    ZeroedPhysicalReceipt,
+    DEFAULT_MAX_VM_REGIONS, HOS_ASLR_START_39, HOS_REGION_ALIGNMENT, PageTableConfig,
+    PageTableError, ZeroedPhysicalReceipt,
 };
 use viberden_hos::published_table::{MappingChangeBatch, PublishedPageTable, VaMappingUpdate};
 use viberden_hos::result::ResultCode;
@@ -53,7 +57,10 @@ use viberden_hos::services::nvdrv::{
 };
 use viberden_hos::services::sd_fs::{MemorySdFs, VirtualSdFs};
 use viberden_hos::services::time::TIME_SHARED_MEMORY_SIZE;
-use viberden_hos::services::{HEADLESS_BUFFER_QUEUE_MODE, ServiceSet, register_default_services};
+use viberden_hos::services::{
+    FileSystemProxy, HEADLESS_BUFFER_QUEUE_MODE, ServiceSet, VirtualStorage,
+    register_default_services,
+};
 use viberden_hos::svc::{KernelConfig, KernelState, SvcPayload, SvcRequest};
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_hos::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc};
@@ -71,12 +78,12 @@ use viberden_memory_model::{
 };
 use viberden_policy::{MemoryLayoutMode, PolicyId, PolicyOrigin, PolicyProblem, PolicySet};
 use viberden_types::{
-    ByteLen, ChannelHandle, CpuCore, CpuEnv, CpuMemoryFault, DataCacheOp, GUEST_PAGE_MASK,
-    GUEST_PAGE_SIZE, GpuVAddr, GuestPAddr, GuestVAddr, InstructionCacheOp, KernelObjectHandle,
-    MappingEpoch, Platform, TitleId, WorkSeq, WriterId,
+    ByteLen, ChannelHandle, CpuContext, CpuCore, CpuEnv, CpuMemoryFault, DataCacheOp,
+    GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GpuVAddr, GuestPAddr, GuestVAddr, InstructionCacheOp,
+    KernelObjectHandle, MappingEpoch, Platform, TitleId, WorkSeq, WriterId,
 };
 #[cfg(any(test, feature = "dynarmic"))]
-use viberden_types::{CpuContext, HaltReason, InterruptMask};
+use viberden_types::{HaltReason, InterruptMask};
 
 #[cfg(feature = "dynarmic")]
 use viberden_cpu_dynarmic::{
@@ -85,12 +92,21 @@ use viberden_cpu_dynarmic::{
     fastmem_arena_owner, process_image_registry,
 };
 
-use crate::args::{CpuBackend, RunArgs};
+use crate::args::{CpuBackend, RunArgs, RunTarget};
+use crate::host_romfs::HostDirRomFsStorage;
 use crate::host_sd_fs::HostSdFs;
 use crate::replay::format_build_info_line;
 
 /// Maximum `.nro` file size accepted by `viberden-cli run` (`256 MiB`).
 const MAX_NRO_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum `main.npdm` file size accepted in an `ExeFS` directory (`1 MiB`).
+const MAX_NPDM_FILE_BYTES: u64 = 0x0010_0000;
+/// Maximum single NSO module file size accepted in an `ExeFS` directory (`256 MiB`).
+const MAX_EXEFS_MODULE_BYTES: u64 = 0x1000_0000;
+/// Maximum cumulative raw bytes across all NSO modules in an `ExeFS` directory (`512 MiB`).
+const MAX_EXEFS_TOTAL_BYTES: u64 = 0x2000_0000;
+/// Upper bound passed to [`plan_exefs_load`] before sizing the exact `2 MiB`-aligned code region (`1 GiB`).
+const MAX_EXEFS_CODE_REGION_BYTES: u64 = 0x4000_0000;
 /// Default physical guest DRAM pool allocated for Phase 1 homebrew execution (`128 MiB`).
 const DEFAULT_CLI_DRAM_BYTES: u64 = 128 * 1024 * 1024;
 /// Reserved headroom inside physical DRAM for dynamic TLS / `TransferMemory` pages (`4 MiB`).
@@ -1227,6 +1243,39 @@ struct BootedGuest {
     vi_state: std::sync::Arc<std::sync::Mutex<viberden_hos::services::ViState>>,
 }
 
+/// Loader-agnostic bootstrapped guest process (homebrew NRO or multi-NSO `ExeFS`).
+struct BootedProcess {
+    kernel: KernelState,
+    ipc: IpcRouter,
+    main_thread: KernelObjectHandle,
+    initial_context: CpuContext,
+    tls_va: GuestVAddr,
+    nvdrv_state: Arc<Mutex<NvDrvState>>,
+}
+
+impl BootedGuest {
+    fn into_process(self) -> BootedProcess {
+        BootedProcess {
+            kernel: self.kernel,
+            ipc: self.ipc,
+            main_thread: self.main_thread,
+            initial_context: self.plan.initial_context,
+            tls_va: self.plan.tls_va,
+            nvdrv_state: self.nvdrv_state,
+        }
+    }
+}
+
+/// Guest binary image passed to single-CPU and dual-CPU execution paths.
+enum GuestImage<'a> {
+    Nro(&'a [u8]),
+    Exefs {
+        npdm_bytes: &'a [u8],
+        modules: &'a [ExefsModuleInput],
+        romfs_storage: Option<Arc<dyn VirtualStorage>>,
+    },
+}
+
 fn map_fresh_region<P: MappingPublisher>(
     kernel: &mut KernelState,
     publisher: &mut P,
@@ -1572,6 +1621,7 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
     kernel: &mut KernelState,
     publisher: &mut P,
     sd_fs: Box<dyn VirtualSdFs>,
+    romfs_storage: Option<Arc<dyn VirtualStorage>>,
 ) -> Result<BootServicesInit, String> {
     let hid_len = ByteLen::new(
         u64::try_from(HID_SHARED_MEMORY_SIZE)
@@ -1601,6 +1651,24 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
     let mut registry = ServiceRegistry::new();
     let service_set: ServiceSet = register_default_services(&mut registry)
         .map_err(|rc| format!("failed to register default HOS services: {rc}"))?;
+    if let Some(storage) = romfs_storage {
+        let _ = registry.unregister("fsp-srv");
+        let dir_tracker = service_set.dir_tracker();
+        let save_data_fs = Arc::new(Mutex::new(BTreeMap::new()));
+        let clock_fsp = service_set.clock();
+        registry
+            .register("fsp-srv", move || {
+                Box::new(
+                    FileSystemProxy::with_shared(
+                        Arc::clone(&dir_tracker),
+                        Arc::clone(&save_data_fs),
+                        clock_fsp.clone(),
+                    )
+                    .with_romfs_storage(Arc::clone(&storage)),
+                )
+            })
+            .map_err(|rc| format!("failed to register fsp-srv with RomFS storage: {rc}"))?;
+    }
     let time_shmem_image = service_set
         .clock()
         .encode_shared_memory()
@@ -1650,7 +1718,7 @@ fn boot_nro_guest<P: MappingPublisher>(
         create_boot_kernel_and_main_thread(&image, platform, dram_layout, dram_bytes, &boot_cfg)?;
     map_boot_segments_and_regions(&mut kernel, publisher, &image, raw_nro, &boot_cfg, &plan)?;
     let (ipc, hid_shmem_paddr, time_shmem_paddr, vi_state, nvdrv_state) =
-        init_boot_services_and_shmem(&mut kernel, publisher, sd_fs)?;
+        init_boot_services_and_shmem(&mut kernel, publisher, sd_fs, None)?;
     #[cfg(not(test))]
     let _ = (hid_shmem_paddr, time_shmem_paddr, vi_state);
 
@@ -1667,6 +1735,324 @@ fn boot_nro_guest<P: MappingPublisher>(
         #[cfg(test)]
         vi_state,
     })
+}
+
+fn compute_exefs_application_memory_cap(
+    dram_bytes: u64,
+    platform_facts: PlatformFacts,
+    dram_layout: DramLayout,
+    total_code_bytes: u64,
+    main_stack_size: u64,
+) -> Result<ByteLen, String> {
+    let platform_limit = platform_facts
+        .application_memory_bytes(dram_layout)
+        .ok_or_else(|| {
+            format!(
+                "dram_layout {dram_layout:?} is incompatible with platform {}",
+                platform_str(platform_facts.platform)
+            )
+        })?;
+    let hid_bytes = u64::try_from(HID_SHARED_MEMORY_SIZE)
+        .map_err(|_| String::from("HID shared memory size overflow"))?;
+    let time_bytes = u64::try_from(TIME_SHARED_MEMORY_SIZE)
+        .map_err(|_| String::from("time shared memory size overflow"))?;
+    let fixed_boot_bytes = total_code_bytes
+        .saturating_add(main_stack_size)
+        .saturating_add(GUEST_PAGE_SIZE)
+        .saturating_add(hid_bytes)
+        .saturating_add(time_bytes)
+        .saturating_add(DYNAMIC_BOOT_RESERVE_BYTES);
+    let available = dram_bytes.saturating_sub(fixed_boot_bytes);
+    let aligned_available = available & !HOS_REGION_MASK;
+    let aligned_platform_limit = platform_limit.get() & !HOS_REGION_MASK;
+    let cap = aligned_available.min(aligned_platform_limit);
+    if cap == 0 {
+        return Err(String::from("DRAM pool too small for ExeFS and heap"));
+    }
+    Ok(ByteLen::new(cap))
+}
+
+fn allocate_exefs_segment_paddrs<P: MappingPublisher>(
+    publisher: &mut P,
+    plan: &ExefsLoadPlan,
+) -> Result<VecDeque<GuestPAddr>, String> {
+    let seg_count = plan.modules.iter().map(|m| m.segments.len()).sum();
+    let mut paddrs: VecDeque<GuestPAddr> = VecDeque::with_capacity(seg_count);
+    for module in &plan.modules {
+        for seg in &module.segments {
+            let paddr = publisher.alloc_physical(seg.mem_size).ok_or_else(|| {
+                format!(
+                    "out of physical DRAM allocating {} for ExeFS `{}` segment at {}",
+                    seg.mem_size, module.name, seg.va
+                )
+            })?;
+            paddrs.push_back(paddr);
+        }
+    }
+    Ok(paddrs)
+}
+
+/// Boots a multi-NSO `ExeFS` bundle (`main.npdm` + `rtld`/`main`/`subsdk0..9`/`sdk`) with
+/// optional lazy `RomFS` storage into a single authoritative `KernelState` + `IpcRouter`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "binds ExeFS inputs, platform, DRAM layout, virtual FS/RomFS, and publisher explicitly"
+)]
+fn boot_exefs_guest<P: MappingPublisher>(
+    npdm_bytes: &[u8],
+    modules: &[ExefsModuleInput],
+    platform: Platform,
+    dram_layout: DramLayout,
+    dram_bytes: u64,
+    sd_fs: Box<dyn VirtualSdFs>,
+    romfs_storage: Option<Arc<dyn VirtualStorage>>,
+    publisher: &mut P,
+) -> Result<BootedProcess, String> {
+    let code_base_va = GuestVAddr::new(HOS_ASLR_START_39);
+    let plan = plan_exefs_load(
+        code_base_va,
+        ByteLen::new(MAX_EXEFS_CODE_REGION_BYTES),
+        npdm_bytes,
+        modules,
+    )
+    .map_err(|err| format!("plan_exefs_load failed: {err}"))?;
+    let code_region_bytes = plan
+        .total_code_bytes
+        .get()
+        .checked_add(HOS_REGION_MASK)
+        .map(|v| (v & !HOS_REGION_MASK).max(HOS_REGION_ALIGNMENT))
+        .ok_or_else(|| String::from("ExeFS code region alignment overflow"))?;
+    let raw_stack = u64::from(plan.npdm.header.main_thread_stack_size);
+    let main_stack_bytes = if raw_stack == 0 {
+        DEFAULT_MAIN_STACK_SIZE
+    } else {
+        raw_stack
+            .checked_add(GUEST_PAGE_MASK)
+            .map(|v| v & !GUEST_PAGE_MASK)
+            .ok_or_else(|| String::from("ExeFS main stack alignment overflow"))?
+    };
+    let platform_facts = PlatformFacts::for_platform(platform);
+    let app_memory_cap = compute_exefs_application_memory_cap(
+        dram_bytes,
+        platform_facts,
+        dram_layout,
+        plan.total_code_bytes.get(),
+        main_stack_bytes,
+    )?;
+    let kernel_cfg = KernelConfig {
+        page_table: PageTableConfig {
+            address_space_kind: AddressSpaceKind::Bit64,
+            platform: platform_facts,
+            dram_layout,
+            code_range: RegionBounds::new(code_base_va, ByteLen::new(code_region_bytes)),
+            max_regions: DEFAULT_MAX_VM_REGIONS,
+            application_memory_cap: Some(app_memory_cap),
+        },
+        handle_table_size: 256,
+        max_kernel_objects: DEFAULT_MAX_KERNEL_OBJECTS,
+        max_threads: 64,
+        program_id: TitleId::new(plan.npdm.aci.title_id),
+        process_id: 1,
+    };
+    let mut kernel = KernelState::new(kernel_cfg, MappingEpochClock::new())
+        .map_err(|rc| format!("KernelState::new failed: {rc}"))?;
+
+    let stack_base_va = kernel.page_table().stack_region().start;
+    let stack_top_va = stack_base_va
+        .checked_add(ByteLen::new(main_stack_bytes))
+        .ok_or_else(|| String::from("ExeFS main stack address overflow"))?;
+    let tls_va = kernel.page_table().kernel_map_region().start;
+
+    let dummy_caller = KernelObjectHandle::from_raw_parts(0, 1)
+        .ok_or_else(|| String::from("internal dummy handle error"))?;
+    let main_priority = plan.npdm.header.main_thread_priority.min(63);
+    let create_resp = kernel.dispatch_svc(
+        dummy_caller,
+        SvcRequest::CreateThread(ThreadCreateParams {
+            entry: plan.entry_va,
+            arg: 0,
+            stack_top: stack_top_va,
+            tls_addr: tls_va,
+            priority: main_priority,
+            ideal_core: 0,
+            affinity_mask: 0,
+        }),
+        None,
+    );
+    if !create_resp.result.is_success() {
+        return Err(format!(
+            "main thread creation failed: {}",
+            create_resp.result
+        ));
+    }
+    let SvcPayload::Handle(main_guest_handle) = create_resp.payload else {
+        return Err(String::from("main thread creation did not return a handle"));
+    };
+    let main_thread = kernel
+        .handle_table()
+        .resolve_without_pseudo(main_guest_handle.raw())
+        .map_err(|err| format!("failed to resolve main thread handle: {err}"))?;
+    let start_resp = kernel.dispatch_svc(
+        main_thread,
+        SvcRequest::StartThread {
+            handle: main_guest_handle.raw(),
+        },
+        None,
+    );
+    if !start_resp.result.is_success() {
+        return Err(format!("main thread start failed: {}", start_resp.result));
+    }
+    kernel.reset_svc_counts();
+
+    let mut exefs_paddrs = allocate_exefs_segment_paddrs(publisher, &plan)?;
+    map_exefs_modules_and_stack_tls(
+        &mut kernel,
+        publisher,
+        &plan,
+        modules,
+        &mut exefs_paddrs,
+        stack_base_va,
+        main_stack_bytes,
+        tls_va,
+        main_guest_handle.raw(),
+    )?;
+
+    let (ipc, _hid_paddr, _time_paddr, _vi_state, nvdrv_state) =
+        init_boot_services_and_shmem(&mut kernel, publisher, sd_fs, romfs_storage)?;
+
+    let mut initial_context = CpuContext {
+        pc: plan.entry_va,
+        sp: stack_top_va.get(),
+        tpidrro_el0: tls_va.get(),
+        ..CpuContext::default()
+    };
+    initial_context.x[1] = u64::from(main_guest_handle.raw());
+
+    Ok(BootedProcess {
+        kernel,
+        ipc,
+        main_thread,
+        initial_context,
+        tls_va,
+        nvdrv_state,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "maps ExeFS NSO segments, main stack, and initial TLS slot into kernel and publisher"
+)]
+fn map_exefs_modules_and_stack_tls<P: MappingPublisher>(
+    kernel: &mut KernelState,
+    publisher: &mut P,
+    plan: &ExefsLoadPlan,
+    modules: &[ExefsModuleInput],
+    exefs_paddrs: &mut VecDeque<GuestPAddr>,
+    stack_base_va: GuestVAddr,
+    main_stack_bytes: u64,
+    tls_va: GuestVAddr,
+    main_guest_handle_raw: u32,
+) -> Result<(), String> {
+    let mut loader_published = kernel.published_page_table().clone();
+    let exefs_result = load_exefs_into_page_table(
+        kernel.page_table_mut(),
+        &mut loader_published,
+        plan,
+        modules,
+        |_len| exefs_paddrs.pop_front(),
+        |paddr, mem_size, zero_kind, file_bytes, _bss_size| {
+            let receipt = publisher
+                .zero_physical(paddr, mem_size, zero_kind)
+                .map_err(|_| LoaderError::AllocationFailed)?;
+            if !file_bytes.is_empty() {
+                publisher
+                    .write_physical(paddr, file_bytes, WriterId::HleService(0))
+                    .map_err(|_| LoaderError::AllocationFailed)?;
+            }
+            Ok(receipt)
+        },
+    )
+    .map_err(|err| format!("load_exefs_into_page_table failed: {err}"))?;
+
+    for batch in &exefs_result.batches {
+        kernel
+            .published_page_table_mut()
+            .apply_batch(batch)
+            .map_err(|err| {
+                format!("kernel published_page_table ExeFS apply_batch failed: {err}")
+            })?;
+        publisher
+            .publish_batch(batch)
+            .map_err(|err| format!("publish_batch(ExeFS) failed: {err}"))?;
+    }
+
+    map_fresh_region(
+        kernel,
+        publisher,
+        stack_base_va,
+        ByteLen::new(main_stack_bytes),
+        MemoryState::Stack,
+        MemoryPermission::READ_WRITE,
+        None,
+    )?;
+    let mut tls_page = vec![
+        0u8;
+        usize::try_from(GUEST_PAGE_SIZE)
+            .map_err(|_| String::from("TLS page size overflow"))?
+    ];
+    let handle_end = TLS_MAIN_THREAD_HANDLE_OFFSET
+        .checked_add(4)
+        .ok_or_else(|| String::from("TLS handle offset overflow"))?;
+    let handle_slot = tls_page
+        .get_mut(TLS_MAIN_THREAD_HANDLE_OFFSET..handle_end)
+        .ok_or_else(|| String::from("TLS handle slot out of bounds"))?;
+    handle_slot.copy_from_slice(&main_guest_handle_raw.to_le_bytes());
+    map_fresh_region(
+        kernel,
+        publisher,
+        tls_va,
+        ByteLen::new(GUEST_PAGE_SIZE),
+        MemoryState::ThreadLocal,
+        MemoryPermission::READ_WRITE,
+        Some(&tls_page),
+    )
+}
+
+fn boot_guest_image<P: MappingPublisher>(
+    image: &GuestImage<'_>,
+    platform: Platform,
+    dram_layout: DramLayout,
+    dram_bytes: u64,
+    argv: Option<&str>,
+    sd_fs: Box<dyn VirtualSdFs>,
+    publisher: &mut P,
+) -> Result<BootedProcess, String> {
+    match image {
+        GuestImage::Nro(raw_nro) => boot_nro_guest(
+            raw_nro,
+            platform,
+            dram_layout,
+            dram_bytes,
+            argv,
+            sd_fs,
+            publisher,
+        )
+        .map(BootedGuest::into_process),
+        GuestImage::Exefs {
+            npdm_bytes,
+            modules,
+            romfs_storage,
+        } => boot_exefs_guest(
+            npdm_bytes,
+            modules,
+            platform,
+            dram_layout,
+            dram_bytes,
+            sd_fs,
+            romfs_storage.clone(),
+            publisher,
+        ),
+    }
 }
 
 /// Builds a `DynarmicA64<E>` instance backed by `dynarmic-base` in `mode` (`Exact` or `Verify`),
@@ -1722,14 +2108,14 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
     }
 }
 
-/// Runs an NRO image on a single CPU core (`InterpA64` or `DynarmicA64`) over `host`.
+/// Runs a guest image (`NRO` or `ExeFS`) on a single CPU core (`InterpA64` or `DynarmicA64`) over `host`.
 #[expect(
     clippy::too_many_arguments,
     reason = "binds host memory, guest boot params, overshoot guard, and core factory explicitly"
 )]
 fn execute_single_cpu_on_host<'a, C>(
     host: &'a Arc<CliHostMemory>,
-    raw_nro: &[u8],
+    image: &GuestImage<'_>,
     platform: Platform,
     dram_layout: DramLayout,
     policies: &PolicySet,
@@ -1744,8 +2130,8 @@ where
 {
     let mut publisher = HostMappingPublisher::new(host.as_ref());
     let dram_bytes = host.device_memory().len().get();
-    let booted = boot_nro_guest(
-        raw_nro,
+    let booted = boot_guest_image(
+        image,
         platform,
         dram_layout,
         dram_bytes,
@@ -1772,8 +2158,8 @@ where
             booted.kernel,
             booted.ipc,
             booted.main_thread,
-            booted.plan.initial_context,
-            booted.plan.tls_va,
+            booted.initial_context,
+            booted.tls_va,
             RunnerConfig {
                 max_run_overshoot_guard,
                 ..RunnerConfig::default()
@@ -2752,7 +3138,7 @@ where
 fn execute_verify_dual_cpu_on_hosts<'h, R, C>(
     host_a: &'h Arc<CliHostMemory>,
     host_b: &'h Arc<CliHostMemory>,
-    raw_nro: &[u8],
+    image: &GuestImage<'_>,
     platform: Platform,
     dram_layout: DramLayout,
     policies: &PolicySet,
@@ -2771,8 +3157,8 @@ where
         .len()
         .get()
         .min(host_b.device_memory().len().get());
-    let booted = boot_nro_guest(
-        raw_nro,
+    let booted = boot_guest_image(
+        image,
         platform,
         dram_layout,
         dram_bytes,
@@ -2810,8 +3196,8 @@ where
     threads.insert(
         booted.main_thread,
         ThreadExecState {
-            ctx: booted.plan.initial_context,
-            tls_va: booted.plan.tls_va,
+            ctx: booted.initial_context,
+            tls_va: booted.tls_va,
             pending_writeback: PendingSvcWriteback::None,
             remaining_quantum: DEFAULT_QUANTUM_TICKS,
         },
@@ -2831,7 +3217,7 @@ where
         threads,
         active_thread: None,
         next_core_cursor: 0,
-        tls_allocator: TlsSlotAllocator::with_initial_page(booted.plan.tls_va, 1),
+        tls_allocator: TlsSlotAllocator::with_initial_page(booted.tls_va, 1),
         icache_scratch_a: Vec::new(),
         icache_scratch_b: Vec::new(),
         policy: ComparePolicy::x64_verify(),
@@ -3077,6 +3463,116 @@ fn read_bounded_nro(path: &Path) -> Result<Vec<u8>, String> {
     let file = File::open(path)
         .map_err(|err| format!("failed to open NRO `{}`: {err}", path.display()))?;
     read_bounded_reader(file, MAX_NRO_FILE_BYTES, path)
+}
+
+fn read_bounded_regular_file(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        format!(
+            "failed to inspect ExeFS {label} `{}`: {err}",
+            path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "ExeFS {label} `{}` must not be a symlink",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "ExeFS {label} `{}` is not a regular file",
+            path.display()
+        ));
+    }
+    let file = File::open(path)
+        .map_err(|err| format!("failed to open ExeFS {label} `{}`: {err}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed to read ExeFS {label} `{}`: {err}", path.display()))?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(format!(
+            "ExeFS {label} `{}` exceeds maximum supported size of {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    Ok(buf)
+}
+
+fn read_exefs_dir(exefs_dir: &Path) -> Result<(Vec<u8>, Vec<ExefsModuleInput>), String> {
+    let root_meta = fs::symlink_metadata(exefs_dir)
+        .map_err(|err| format!("invalid `--exefs-dir` `{}`: {err}", exefs_dir.display()))?;
+    if root_meta.file_type().is_symlink() {
+        return Err(format!(
+            "invalid `--exefs-dir` `{}`: symlink directories are not allowed",
+            exefs_dir.display()
+        ));
+    }
+    if !root_meta.file_type().is_dir() {
+        return Err(format!(
+            "invalid `--exefs-dir` `{}`: path is not a directory",
+            exefs_dir.display()
+        ));
+    }
+
+    let mut present_names = BTreeSet::new();
+    let entries = fs::read_dir(exefs_dir).map_err(|err| {
+        format!(
+            "failed to read `--exefs-dir` `{}`: {err}",
+            exefs_dir.display()
+        )
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            format!(
+                "failed to enumerate `--exefs-dir` `{}`: {err}",
+                exefs_dir.display()
+            )
+        })?;
+        if let Some(name) = entry.file_name().to_str() {
+            let _ = present_names.insert(name.to_owned());
+        }
+    }
+
+    let npdm_bytes = read_bounded_regular_file(
+        &exefs_dir.join("main.npdm"),
+        MAX_NPDM_FILE_BYTES,
+        "main.npdm",
+    )?;
+    let mut modules = Vec::new();
+    let mut total_bytes = 0_u64;
+    let mut has_main = false;
+    for &name in &EXEFS_NSO_LOAD_ORDER {
+        if !present_names.contains(name) {
+            continue;
+        }
+        let candidate = exefs_dir.join(name);
+        let bytes = read_bounded_regular_file(&candidate, MAX_EXEFS_MODULE_BYTES, name)?;
+        let len_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        total_bytes = total_bytes
+            .checked_add(len_u64)
+            .filter(|&sum| sum <= MAX_EXEFS_TOTAL_BYTES)
+            .ok_or_else(|| {
+                format!(
+                    "ExeFS `{}` exceeds maximum cumulative module size of {MAX_EXEFS_TOTAL_BYTES} bytes",
+                    exefs_dir.display()
+                )
+            })?;
+        if name == "main" {
+            has_main = true;
+        }
+        modules.push(ExefsModuleInput {
+            name: String::from(name),
+            bytes,
+        });
+    }
+    if !has_main {
+        return Err(format!(
+            "ExeFS directory `{}` is missing required `main` NSO",
+            exefs_dir.display()
+        ));
+    }
+    Ok((npdm_bytes, modules))
 }
 
 const fn platform_str(platform: Platform) -> &'static str {
@@ -3471,8 +3967,8 @@ fn append_json_verify_section(out: &mut String, compared_steps: u64) {
     out.push_str("]}");
 }
 
-/// Executes `viberden-cli run <file.nro> ...` and returns the formatted text or `--json` report
-/// paired with its exit status.
+/// Executes `viberden-cli run (<file.nro> | --exefs-dir <dir> [--romfs-dir <dir>]) ...` and
+/// returns the formatted text or `--json` report paired with its exit status.
 pub(crate) fn run_nro(
     args: &RunArgs,
     env_policy: Result<Option<String>, PolicyProblem>,
@@ -3488,21 +3984,70 @@ pub(crate) fn run_nro(
         None => (Box::new(MemorySdFs::new()), String::from("<memory>")),
     };
 
-    let raw_nro = read_bounded_nro(&args.nro_path)?;
-    run_nro_bytes(
-        args,
-        &resolved,
-        &raw_nro,
-        sd_fs,
-        &sd_display,
-        DEFAULT_CLI_DRAM_BYTES,
-    )
+    match &args.target {
+        RunTarget::Nro(nro_path) => {
+            let raw_nro = read_bounded_nro(nro_path)?;
+            run_guest_image(
+                args,
+                &resolved,
+                &GuestImage::Nro(&raw_nro),
+                sd_fs,
+                &sd_display,
+                DEFAULT_CLI_DRAM_BYTES,
+            )
+        }
+        RunTarget::Exefs {
+            exefs_dir,
+            romfs_dir,
+        } => {
+            let (npdm_bytes, modules) = read_exefs_dir(exefs_dir)?;
+            let romfs_storage: Option<Arc<dyn VirtualStorage>> = match romfs_dir.as_deref() {
+                Some(dir) => {
+                    let storage = HostDirRomFsStorage::open(dir)
+                        .map_err(|err| format!("invalid `--romfs-dir`: {err}"))?;
+                    Some(Arc::new(storage))
+                }
+                None => None,
+            };
+            run_guest_image(
+                args,
+                &resolved,
+                &GuestImage::Exefs {
+                    npdm_bytes: &npdm_bytes,
+                    modules: &modules,
+                    romfs_storage,
+                },
+                sd_fs,
+                &sd_display,
+                DEFAULT_CLI_DRAM_BYTES,
+            )
+        }
+    }
 }
 
+#[cfg(test)]
 fn run_nro_bytes(
     args: &RunArgs,
     resolved: &ResolvedRunConfig,
     raw_nro: &[u8],
+    sd_fs: Box<dyn VirtualSdFs>,
+    sd_display: &str,
+    dram_bytes: u64,
+) -> Result<RunCommandOutput, String> {
+    run_guest_image(
+        args,
+        resolved,
+        &GuestImage::Nro(raw_nro),
+        sd_fs,
+        sd_display,
+        dram_bytes,
+    )
+}
+
+fn run_guest_image(
+    args: &RunArgs,
+    resolved: &ResolvedRunConfig,
+    image: &GuestImage<'_>,
     sd_fs: Box<dyn VirtualSdFs>,
     sd_display: &str,
     dram_bytes: u64,
@@ -3512,7 +4057,7 @@ fn run_nro_bytes(
             let (report, gpu_diag) = run_with_single_host(dram_bytes, |host| {
                 execute_single_cpu_on_host(
                     host,
-                    raw_nro,
+                    image,
                     resolved.platform,
                     resolved.dram_layout,
                     &resolved.policies,
@@ -3532,7 +4077,7 @@ fn run_nro_bytes(
                     let arena = host.fastmem_arena().cloned();
                     execute_single_cpu_on_host(
                         host,
-                        raw_nro,
+                        image,
                         resolved.platform,
                         resolved.dram_layout,
                         &resolved.policies,
@@ -3565,7 +4110,7 @@ fn run_nro_bytes(
                     execute_verify_dual_cpu_on_hosts(
                         host_a,
                         host_b,
-                        raw_nro,
+                        image,
                         resolved.platform,
                         resolved.dram_layout,
                         &resolved.policies,
@@ -3656,12 +4201,12 @@ mod tests {
     };
 
     use super::{
-        HostMappingPublisher, PublishedTranslator, ResolvedRunConfig, VerifyOutcome,
+        GuestImage, HostMappingPublisher, PublishedTranslator, ResolvedRunConfig, VerifyOutcome,
         boot_nro_guest, create_host_memory, execute_single_cpu_on_host,
         execute_verify_dual_cpu_on_hosts, resolve_run_config, run_nro, run_nro_bytes,
         run_with_dual_hosts, run_with_single_host, teardown_host_memory,
     };
-    use crate::args::{CpuBackend, RunArgs};
+    use crate::args::{CpuBackend, RunArgs, RunTarget};
     use crate::host_sd_fs::HostSdFs;
 
     const TEST_DRAM_BYTES: u64 = 16 * 1024 * 1024;
@@ -3984,7 +4529,7 @@ mod tests {
         fs::create_dir_all(&sd_dir).unwrap();
 
         let args = RunArgs {
-            nro_path: nro_path.clone(),
+            target: RunTarget::Nro(nro_path.clone()),
             cpu: Some(CpuBackend::Interp),
             sd_dir: Some(sd_dir.clone()),
             argv: Some(String::from("diag --test")),
@@ -4038,7 +4583,7 @@ mod tests {
         let sd_dyn = tmp.0.join("sd_dyn");
         fs::create_dir_all(&sd_dyn).unwrap();
         let dyn_args = RunArgs {
-            nro_path: nro_path.clone(),
+            target: RunTarget::Nro(nro_path.clone()),
             cpu: Some(CpuBackend::Dynarmic),
             sd_dir: Some(sd_dyn.clone()),
             argv: None,
@@ -4058,7 +4603,7 @@ mod tests {
         let sd_ver = tmp.0.join("sd_ver");
         fs::create_dir_all(&sd_ver).unwrap();
         let ver_args = RunArgs {
-            nro_path,
+            target: RunTarget::Nro(nro_path),
             cpu: Some(CpuBackend::VerifyBase),
             sd_dir: Some(sd_ver.clone()),
             argv: None,
@@ -4250,7 +4795,7 @@ mod tests {
             execute_verify_dual_cpu_on_hosts(
                 host_a,
                 host_b,
-                &nro_bytes,
+                &GuestImage::Nro(&nro_bytes),
                 Platform::Switch1,
                 DramLayout::Gb4,
                 &PolicySet::default(),
@@ -4300,7 +4845,7 @@ mod tests {
             execute_verify_dual_cpu_on_hosts(
                 host_a,
                 host_b,
-                &nro_bytes,
+                &GuestImage::Nro(&nro_bytes),
                 Platform::Switch1,
                 DramLayout::Gb4,
                 &PolicySet::default(),
@@ -4323,7 +4868,7 @@ mod tests {
         let (report, _gpu_diag) = run_with_single_host(TEST_DRAM_BYTES, |host| {
             execute_single_cpu_on_host(
                 host,
-                &nro_bytes,
+                &GuestImage::Nro(&nro_bytes),
                 Platform::Switch1,
                 DramLayout::Gb4,
                 &PolicySet::default(),
@@ -4363,7 +4908,7 @@ mod tests {
         fs::write(&sysinfo_path, &sysinfo_bytes).unwrap();
         let sysinfo_out = run_nro(
             &RunArgs {
-                nro_path: sysinfo_path,
+                target: RunTarget::Nro(sysinfo_path),
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
@@ -4401,7 +4946,7 @@ mod tests {
         fs::create_dir_all(&sd_dir).unwrap();
         let nxdiag_out = run_nro(
             &RunArgs {
-                nro_path: nxdiag_path,
+                target: RunTarget::Nro(nxdiag_path),
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: Some(sd_dir.clone()),
                 argv: None,
@@ -4431,7 +4976,7 @@ mod tests {
         fs::write(&mt_path, &mt_bytes).unwrap();
         let mt_out = run_nro(
             &RunArgs {
-                nro_path: mt_path,
+                target: RunTarget::Nro(mt_path),
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
@@ -4462,7 +5007,7 @@ mod tests {
         for backend in [CpuBackend::Dynarmic, CpuBackend::VerifyBase] {
             let out = run_nro(
                 &RunArgs {
-                    nro_path: sysinfo_path.clone(),
+                    target: RunTarget::Nro(sysinfo_path.clone()),
                     cpu: Some(backend),
                     sd_dir: None,
                     argv: None,
@@ -4495,7 +5040,7 @@ mod tests {
             fs::create_dir_all(&sd_dir).unwrap();
             let out = run_nro(
                 &RunArgs {
-                    nro_path: nxdiag_path.clone(),
+                    target: RunTarget::Nro(nxdiag_path.clone()),
                     cpu: Some(backend),
                     sd_dir: Some(sd_dir.clone()),
                     argv: None,
@@ -4529,7 +5074,7 @@ mod tests {
         for backend in [CpuBackend::Dynarmic, CpuBackend::VerifyBase] {
             let out = run_nro(
                 &RunArgs {
-                    nro_path: mt_path.clone(),
+                    target: RunTarget::Nro(mt_path.clone()),
                     cpu: Some(backend),
                     sd_dir: None,
                     argv: None,
@@ -5708,7 +6253,7 @@ mod tests {
 
         // `resolve_run_config`: rejects unknown policy key; accepts None.
         let default_args = RunArgs {
-            nro_path: PathBuf::from("test.nro"),
+            target: RunTarget::Nro(PathBuf::from("test.nro")),
             cpu: None,
             sd_dir: None,
             argv: None,
@@ -6022,7 +6567,7 @@ mod tests {
         for &backend in backends {
             let out = run_nro(
                 &RunArgs {
-                    nro_path: nro_path.clone(),
+                    target: RunTarget::Nro(nro_path.clone()),
                     cpu: Some(backend),
                     sd_dir: None,
                     argv: None,
@@ -6068,7 +6613,7 @@ mod tests {
 
         for &backend in backends {
             let args = RunArgs {
-                nro_path: PathBuf::from("heap_shrink_reuse.nro"),
+                target: RunTarget::Nro(PathBuf::from("heap_shrink_reuse.nro")),
                 cpu: Some(backend),
                 sd_dir: None,
                 argv: None,
@@ -6120,7 +6665,7 @@ mod tests {
     ) -> super::RunCommandOutput {
         run_nro(
             &RunArgs {
-                nro_path: nro_path.to_path_buf(),
+                target: RunTarget::Nro(nro_path.to_path_buf()),
                 cpu: Some(backend),
                 sd_dir: None,
                 argv: None,
@@ -6197,7 +6742,7 @@ mod tests {
         for json in [false, true] {
             let out = run_nro(
                 &RunArgs {
-                    nro_path: nro_path.to_path_buf(),
+                    target: RunTarget::Nro(nro_path.to_path_buf()),
                     cpu,
                     sd_dir: None,
                     argv: None,
@@ -6223,7 +6768,7 @@ mod tests {
         use viberden_hos::loader::nro_fixture::micro_nro_sysinfo_debug;
 
         let base_args = RunArgs {
-            nro_path: PathBuf::from("test.nro"),
+            target: RunTarget::Nro(PathBuf::from("test.nro")),
             cpu: None,
             sd_dir: None,
             argv: None,
@@ -6338,7 +6883,7 @@ mod tests {
     #[test]
     fn b4_explicit_cli_cpu_preserves_non_conflicting_env_policy() {
         let args = RunArgs {
-            nro_path: PathBuf::from("dummy.nro"),
+            target: RunTarget::Nro(PathBuf::from("dummy.nro")),
             cpu: Some(CpuBackend::Interp),
             sd_dir: None,
             argv: None,
@@ -9466,5 +10011,440 @@ mod tests {
             live_bus.resolve_backing_ranges(GpuVAddr::new(0x00FF_0000_0000), 64, &mut out),
             Err(GpuExecError::UnmappedGpuVa { .. })
         ));
+    }
+
+    fn build_synthetic_npdm_64bit(title_id: u64, stack_size: u32) -> Vec<u8> {
+        // META (0x80) + ACI0 (0x40) + ACID (0x200 prefix + 0x40 header) = 0x300 bytes.
+        let mut buf = vec![0u8; 0x300];
+        buf[0x00..0x04].copy_from_slice(b"META");
+        buf[0x0C] = 0x01 | (0x03 << 1); // 64-bit + Bit64 address space
+        buf[0x0E] = 44; // main_thread_priority
+        buf[0x1C..0x20].copy_from_slice(&stack_size.to_le_bytes());
+        buf[0x20..0x2C].copy_from_slice(b"exefs_test\0\0");
+        // ACI0 at 0x80..0xC0
+        buf[0x70..0x74].copy_from_slice(&0x80_u32.to_le_bytes());
+        buf[0x74..0x78].copy_from_slice(&0x40_u32.to_le_bytes());
+        // ACID at 0xC0..0x300 (size 0x240)
+        buf[0x78..0x7C].copy_from_slice(&0xC0_u32.to_le_bytes());
+        buf[0x7C..0x80].copy_from_slice(&0x240_u32.to_le_bytes());
+
+        // ACI0 header at 0x80
+        buf[0x80..0x84].copy_from_slice(b"ACI0");
+        buf[0x90..0x98].copy_from_slice(&title_id.to_le_bytes());
+        buf[0xA0..0xA4].copy_from_slice(&0x40_u32.to_le_bytes()); // fah_offset
+        buf[0xA8..0xAC].copy_from_slice(&0x40_u32.to_le_bytes()); // sac_offset
+        buf[0xB0..0xB4].copy_from_slice(&0x40_u32.to_le_bytes()); // kac_offset
+
+        // ACID header at 0xC0 + 0x200 = 0x2C0
+        buf[0x2C0..0x2C4].copy_from_slice(b"ACID");
+        buf[0x2C4..0x2C8].copy_from_slice(&0x40_u32.to_le_bytes()); // size
+        buf[0x2D0..0x2D8].copy_from_slice(&title_id.to_le_bytes()); // title_id_min
+        buf[0x2D8..0x2E0].copy_from_slice(&title_id.to_le_bytes()); // title_id_max
+        buf[0x2E0..0x2E4].copy_from_slice(&0x40_u32.to_le_bytes()); // fac_offset
+        buf[0x2E8..0x2EC].copy_from_slice(&0x40_u32.to_le_bytes()); // sac_offset
+        buf[0x2F0..0x2F4].copy_from_slice(&0x40_u32.to_le_bytes()); // kac_offset
+        buf
+    }
+
+    fn build_uncompressed_nso(text: &[u8], rodata: &[u8], data: &[u8], bss_size: u32) -> Vec<u8> {
+        let mut out = vec![0u8; 0x100];
+        out[0x00..0x04].copy_from_slice(b"NSO0");
+        let text_file_off = 0x100_u32;
+        let text_size = u32::try_from(text.len()).unwrap();
+        let text_mem_span = (text_size + 0xFFF) & !0xFFF;
+
+        let ro_file_off = text_file_off + text_size;
+        let ro_mem_off = text_mem_span;
+        let ro_size = u32::try_from(rodata.len()).unwrap();
+        let ro_mem_span = if ro_size == 0 {
+            0
+        } else {
+            (ro_size + 0xFFF) & !0xFFF
+        };
+
+        let data_file_off = ro_file_off + ro_size;
+        let data_mem_off = ro_mem_off + ro_mem_span;
+        let data_size = u32::try_from(data.len()).unwrap();
+
+        // .text segment header (0x10..0x1C) + file_size (0x60)
+        out[0x10..0x14].copy_from_slice(&text_file_off.to_le_bytes());
+        out[0x14..0x18].copy_from_slice(&0_u32.to_le_bytes());
+        out[0x18..0x1C].copy_from_slice(&text_size.to_le_bytes());
+        out[0x60..0x64].copy_from_slice(&text_size.to_le_bytes());
+
+        // .rodata segment header (0x20..0x2C) + file_size (0x64)
+        out[0x20..0x24].copy_from_slice(&ro_file_off.to_le_bytes());
+        out[0x24..0x28].copy_from_slice(&ro_mem_off.to_le_bytes());
+        out[0x28..0x2C].copy_from_slice(&ro_size.to_le_bytes());
+        out[0x64..0x68].copy_from_slice(&ro_size.to_le_bytes());
+
+        // .data segment header (0x30..0x3C) + bss_size (0x3C) + file_size (0x68)
+        out[0x30..0x34].copy_from_slice(&data_file_off.to_le_bytes());
+        out[0x34..0x38].copy_from_slice(&data_mem_off.to_le_bytes());
+        out[0x38..0x3C].copy_from_slice(&data_size.to_le_bytes());
+        out[0x3C..0x40].copy_from_slice(&bss_size.to_le_bytes());
+        out[0x68..0x6C].copy_from_slice(&data_size.to_le_bytes());
+
+        out.extend_from_slice(text);
+        out.extend_from_slice(rodata);
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn build_cmif_frame_with_b(
+        send_pid: bool,
+        buffers_b: &[BufferDescriptorABW],
+        cmd_id: u32,
+        raw_in: &[u8],
+    ) -> [u8; IPC_BUFFER_SIZE] {
+        let mut words = Vec::<u32>::new();
+        words.push(0);
+        words.push(0);
+        if send_pid {
+            words.push(1);
+            words.push(0);
+            words.push(0);
+        }
+        for b in buffers_b {
+            words.extend_from_slice(&b.encode());
+        }
+        let raw_start = words.len();
+        let pad =
+            (CMIF_ALIGNMENT_WORDS - (raw_start % CMIF_ALIGNMENT_WORDS)) % CMIF_ALIGNMENT_WORDS;
+        words.extend(std::iter::repeat_n(0, pad));
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&CMIF_IN_MAGIC.to_le_bytes());
+        payload.extend_from_slice(&0_u32.to_le_bytes());
+        payload.extend_from_slice(&cmd_id.to_le_bytes());
+        payload.extend_from_slice(&0_u32.to_le_bytes());
+        payload.extend_from_slice(raw_in);
+        while !payload.len().is_multiple_of(4) {
+            payload.push(0);
+        }
+        for chunk in payload.as_chunks::<4>().0 {
+            words.push(u32::from_le_bytes(*chunk));
+        }
+        let post_pad = CMIF_ALIGNMENT_WORDS.saturating_sub(pad);
+        words.extend(std::iter::repeat_n(0, post_pad));
+        let data_words = u16::try_from(words.len() - raw_start).unwrap();
+        let hdr = CommandHeader {
+            command_type: CommandType::Request,
+            num_buf_x: 0,
+            num_buf_a: 0,
+            num_buf_b: u8::try_from(buffers_b.len()).unwrap(),
+            num_buf_w: 0,
+            data_words,
+            c_descriptor_flags: viberden_hos::ipc::wire::BufferCFlags::Disabled,
+            enable_handle_descriptor: send_pid,
+        };
+        let [w0, w1] = hdr.encode();
+        words[0] = w0;
+        words[1] = w1;
+        let mut out = [0u8; IPC_BUFFER_SIZE];
+        for (i, &w) in words.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    fn build_exefs_romfs_reader_nso(
+        main_base_va: u64,
+        expected_total_size: u64,
+        file_offset: usize,
+        payload_len: usize,
+    ) -> Vec<u8> {
+        let ro_va = main_base_va + 0x1000;
+        let data_va = main_base_va + 0x2000;
+
+        let f_sm_init = build_cmif_frame_with_b(true, &[], 0, &0_u64.to_le_bytes());
+        let mut fsp_name = [0u8; 8];
+        fsp_name[..7].copy_from_slice(b"fsp-srv");
+        let f_sm_get = build_cmif_frame_with_b(false, &[], 1, &fsp_name);
+        let f_open_romfs = build_cmif_frame_with_b(false, &[], 200, &[]);
+        let f_get_size = build_cmif_frame_with_b(false, &[], 4, &[]);
+        let mut read_raw = [0u8; 16];
+        read_raw[0..8].copy_from_slice(&i64::try_from(file_offset).unwrap().to_le_bytes());
+        read_raw[8..16].copy_from_slice(&i64::try_from(payload_len).unwrap().to_le_bytes());
+        let f_read = build_cmif_frame_with_b(
+            false,
+            &[BufferDescriptorABW {
+                size: payload_len as u64,
+                address: data_va,
+                flags: 0,
+            }],
+            0,
+            &read_raw,
+        );
+
+        let mut rodata = vec![0u8; 0x600];
+        rodata[0x00..0x04].copy_from_slice(b"sm:\0");
+        rodata[0x100..0x200].copy_from_slice(&f_sm_init);
+        rodata[0x200..0x300].copy_from_slice(&f_sm_get);
+        rodata[0x300..0x400].copy_from_slice(&f_open_romfs);
+        rodata[0x400..0x500].copy_from_slice(&f_get_size);
+        rodata[0x500..0x600].copy_from_slice(&f_read);
+
+        let mut insns = Vec::<u32>::new();
+        insns.push(op_mrs_tpidrro(19)); // X19 = TLS
+        emit_load_u64(&mut insns, 1, ro_va);
+        insns.push(op_svc(0x1F));
+        insns.push(op_mov_reg(21, 1));
+        emit_copy_256_to_tls(&mut insns, ro_va + 0x100);
+        insns.push(op_mov_reg(0, 21));
+        insns.push(op_svc(0x21));
+        emit_copy_256_to_tls(&mut insns, ro_va + 0x200);
+        insns.push(op_mov_reg(0, 21));
+        insns.push(op_svc(0x21));
+        insns.push(op_ldr_u32_imm(22, 19, 12));
+        emit_copy_256_to_tls(&mut insns, ro_va + 0x300);
+        insns.push(op_mov_reg(0, 22));
+        insns.push(op_svc(0x21));
+        insns.push(op_ldr_u32_imm(23, 19, 12));
+        emit_copy_256_to_tls(&mut insns, ro_va + 0x400);
+        insns.push(op_mov_reg(0, 23));
+        insns.push(op_svc(0x21));
+        insns.push(op_ldr_u64_imm(14, 19, 0x20));
+        emit_load_u64(&mut insns, 15, expected_total_size);
+        insns.push(0xCB0F_01CE); // SUB X14, X14, X15
+        insns.push(0xB400_004E); // CBZ X14, +2 instructions (skip BRK)
+        insns.push(0xD420_0000); // BRK #0 (fail test if GetSize mismatches)
+        emit_copy_256_to_tls(&mut insns, ro_va + 0x500);
+        insns.push(op_mov_reg(0, 23));
+        insns.push(op_svc(0x21));
+        emit_load_u64(&mut insns, 0, data_va);
+        insns.push(op_movz(1, u16::try_from(payload_len).unwrap(), 0));
+        insns.push(op_svc(0x27));
+        insns.push(op_svc(0x07));
+
+        let main_text: Vec<u8> = insns.iter().flat_map(|w| w.to_le_bytes()).collect();
+        build_uncompressed_nso(&main_text, &rodata, &[0u8; 64], 0)
+    }
+
+    #[test]
+    fn e2e_multi_nso_exefs_and_lazy_romfs_run_in_interp_and_dynarmic() {
+        use viberden_hos::services::VirtualStorage as _;
+
+        let tmp = RunTempDir::new("w14_exefs_romfs_e2e");
+        let romfs_dir = tmp.0.join("romfs");
+        fs::create_dir_all(romfs_dir.join("data")).unwrap();
+        let expected_payload = b"hello-from-lazy-romfs-storage!";
+        fs::write(
+            romfs_dir.join("data").join("greeting.txt"),
+            expected_payload,
+        )
+        .unwrap();
+
+        let host_storage = crate::host_romfs::HostDirRomFsStorage::open(&romfs_dir).unwrap();
+        let expected_total_size = host_storage.size();
+        let mut full_romfs = vec![0u8; usize::try_from(expected_total_size).unwrap()];
+        host_storage.read_at(0, &mut full_romfs).unwrap();
+        let file_offset = full_romfs
+            .windows(expected_payload.len())
+            .position(|w| w == expected_payload)
+            .expect("payload must appear in RomFS image");
+
+        // Layout: `rtld` at `HOS_ASLR_START_39` (`B +0x1000` -> `main` at `+0x1000`).
+        let main_base_va = viberden_hos::HOS_ASLR_START_39 + 0x1000;
+        let rtld_insns: [u32; 1] = [0x1400_0400];
+        let rtld_text: Vec<u8> = rtld_insns.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let rtld_nso = build_uncompressed_nso(&rtld_text, &[], &[], 0);
+        let main_nso = build_exefs_romfs_reader_nso(
+            main_base_va,
+            expected_total_size,
+            file_offset,
+            expected_payload.len(),
+        );
+        let npdm = build_synthetic_npdm_64bit(0x0100_1234_5678_0000, 0x20_0000);
+
+        let exefs_dir = tmp.0.join("exefs");
+        fs::create_dir_all(&exefs_dir).unwrap();
+        fs::write(exefs_dir.join("main.npdm"), &npdm).unwrap();
+        fs::write(exefs_dir.join("rtld"), &rtld_nso).unwrap();
+        fs::write(exefs_dir.join("main"), &main_nso).unwrap();
+
+        for &backend in available_test_backends() {
+            let out = run_nro(
+                &RunArgs {
+                    target: RunTarget::Exefs {
+                        exefs_dir: exefs_dir.clone(),
+                        romfs_dir: Some(romfs_dir.clone()),
+                    },
+                    cpu: Some(backend),
+                    sd_dir: None,
+                    argv: None,
+                    max_steps: NonZeroU64::new(200_000).unwrap(),
+                    platform: Some(Platform::Switch1),
+                    json: true,
+                },
+                Ok(None),
+            )
+            .unwrap();
+            assert_eq!(
+                out.exit_code,
+                ExitCode::SUCCESS,
+                "backend={backend:?} out={}",
+                out.text
+            );
+            assert!(
+                out.text.contains("\"stop_reason\":\"process_exited\""),
+                "backend={backend:?} out={}",
+                out.text
+            );
+            assert!(
+                out.text.contains("hello-from-lazy-romfs-storage!"),
+                "backend={backend:?} out={}",
+                out.text
+            );
+            if backend == CpuBackend::VerifyBase {
+                assert!(out.text.contains("\"verify\":{\"status\":\"ok\""));
+            }
+        }
+
+        // Fail-closed checks for `--exefs-dir` and `--romfs-dir`.
+        let missing_dir = tmp.0.join("no_such_exefs");
+        assert!(super::read_exefs_dir(&missing_dir).is_err());
+
+        let file_as_dir = tmp.0.join("not_a_dir");
+        fs::write(&file_as_dir, b"x").unwrap();
+        assert!(super::read_exefs_dir(&file_as_dir).is_err());
+
+        let no_main_dir = tmp.0.join("exefs_no_main");
+        fs::create_dir_all(&no_main_dir).unwrap();
+        fs::write(no_main_dir.join("main.npdm"), &npdm).unwrap();
+        let err = super::read_exefs_dir(&no_main_dir).unwrap_err();
+        assert!(err.contains("missing required `main`"), "got: {err}");
+
+        let bad_romfs = run_nro(
+            &RunArgs {
+                target: RunTarget::Exefs {
+                    exefs_dir,
+                    romfs_dir: Some(tmp.0.join("missing_romfs")),
+                },
+                cpu: Some(CpuBackend::Interp),
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(10_000).unwrap(),
+                platform: Some(Platform::Switch1),
+                json: false,
+            },
+            Ok(None),
+        )
+        .unwrap_err();
+        assert!(
+            bad_romfs.contains("invalid `--romfs-dir`"),
+            "got: {bad_romfs}"
+        );
+    }
+
+    #[test]
+    fn exefs_boot_memory_cap_bounds_and_context_invariants() {
+        let tmp = RunTempDir::new("w14_exefs_invariants");
+        let facts_s1 = viberden_hw_spec::PlatformFacts::for_platform(Platform::Switch1);
+
+        // 1. `compute_exefs_application_memory_cap` aligns down to 2 MiB and rejects zero/invalid.
+        let unaligned_dram = 32 * 1024 * 1024 + 0x12_3000;
+        let cap = super::compute_exefs_application_memory_cap(
+            unaligned_dram,
+            facts_s1,
+            DramLayout::Gb4,
+            0x3000,
+            0x20_0000,
+        )
+        .unwrap();
+        assert_eq!(cap.get() & super::HOS_REGION_MASK, 0);
+        assert_eq!(cap.get(), 26 * 1024 * 1024);
+        let capped_by_platform = super::compute_exefs_application_memory_cap(
+            8 * 1024 * 1024 * 1024,
+            facts_s1,
+            DramLayout::Gb4,
+            0x3000,
+            0x20_0000,
+        )
+        .unwrap();
+        assert_eq!(capped_by_platform.get() & super::HOS_REGION_MASK, 0);
+        assert!(
+            capped_by_platform.get()
+                <= facts_s1
+                    .application_memory_bytes(DramLayout::Gb4)
+                    .unwrap()
+                    .get()
+        );
+        assert!(
+            super::compute_exefs_application_memory_cap(
+                4 * 1024 * 1024,
+                facts_s1,
+                DramLayout::Gb4,
+                0x3000,
+                0x20_0000,
+            )
+            .is_err()
+        );
+        assert!(
+            super::compute_exefs_application_memory_cap(
+                unaligned_dram,
+                facts_s1,
+                DramLayout::Gb12,
+                0x3000,
+                0x20_0000,
+            )
+            .is_err()
+        );
+
+        // 2. `read_bounded_regular_file` enforces exact `max_bytes` boundary.
+        let exact_file = tmp.0.join("exact.bin");
+        fs::write(&exact_file, [0xAB_u8; 16]).unwrap();
+        assert_eq!(
+            super::read_bounded_regular_file(&exact_file, 16, "exact")
+                .unwrap()
+                .len(),
+            16
+        );
+        assert!(super::read_bounded_regular_file(&exact_file, 15, "exact").is_err());
+
+        // 3. `read_exefs_dir` rejects an ExeFS dir that has `rtld` + `main.npdm` but lacks `main`.
+        let rtld_only_dir = tmp.0.join("exefs_rtld_only");
+        fs::create_dir_all(&rtld_only_dir).unwrap();
+        let npdm_zero_stack = build_synthetic_npdm_64bit(0x0100_0000_0000_0099, 0);
+        let rtld_nso = build_uncompressed_nso(&op_svc(0x07).to_le_bytes(), &[], &[], 0);
+        fs::write(rtld_only_dir.join("main.npdm"), &npdm_zero_stack).unwrap();
+        fs::write(rtld_only_dir.join("rtld"), &rtld_nso).unwrap();
+        let err = super::read_exefs_dir(&rtld_only_dir).unwrap_err();
+        assert!(err.contains("missing required `main`"), "got: {err}");
+
+        // 4. `boot_exefs_guest` checks `stack_size == 0` fallback, `code > 2 MiB` region alignment,
+        //    `initial_context.sp`, and `initial_context.tpidrro_el0`.
+        let large_main_nso =
+            build_uncompressed_nso(&op_svc(0x07).to_le_bytes(), &[], &[0u8; 4], 0x20_1000);
+        let modules = vec![viberden_hos::loader::ExefsModuleInput {
+            name: String::from("main"),
+            bytes: large_main_nso,
+        }];
+        let host = std::sync::Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        {
+            let mut publisher = HostMappingPublisher::new(host.as_ref());
+            let booted = super::boot_exefs_guest(
+                &npdm_zero_stack,
+                &modules,
+                Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
+                Box::new(MemorySdFs::new()),
+                None,
+                &mut publisher,
+            )
+            .unwrap();
+            let stack_start = booted.kernel.page_table().stack_region().start.get();
+            assert_eq!(
+                booted.initial_context.sp,
+                stack_start + viberden_hos::homebrew::DEFAULT_MAIN_STACK_SIZE
+            );
+            assert_eq!(booted.initial_context.tpidrro_el0, booted.tls_va.get());
+            assert_ne!(booted.initial_context.x[1], 0);
+            assert_eq!(
+                booted.kernel.page_table().code_region().size.get(),
+                4 * 1024 * 1024
+            );
+        }
+        teardown_host_memory(&host).unwrap();
     }
 }

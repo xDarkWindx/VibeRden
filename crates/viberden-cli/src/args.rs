@@ -42,8 +42,17 @@ impl CpuBackend {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RunTarget {
+    Nro(PathBuf),
+    Exefs {
+        exefs_dir: PathBuf,
+        romfs_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RunArgs {
-    pub(crate) nro_path: PathBuf,
+    pub(crate) target: RunTarget,
     pub(crate) cpu: Option<CpuBackend>,
     pub(crate) sd_dir: Option<PathBuf>,
     pub(crate) argv: Option<String>,
@@ -85,9 +94,9 @@ pub(crate) struct ReplayArgs {
 
 pub(crate) const fn usage() -> &'static str {
     "Usage:\n  \
-     viberden-cli run <file.nro> [--cpu interp|dynarmic|verify-base] \\\n    \
-     [--sd-dir <dir>] [--argv <str>] [--max-steps <N>] \\\n    \
-     [--platform switch1|switch2] [--json]\n  \
+     viberden-cli run (<file.nro> | --exefs-dir <dir> [--romfs-dir <dir>]) \\\n    \
+     [--cpu interp|dynarmic|verify-base] [--sd-dir <dir>] [--argv <str>] \\\n    \
+     [--max-steps <N>] [--platform switch1|switch2] [--json]\n  \
      viberden-cli inspect <file> [--json]\n  \
      viberden-cli replay (<trace.vrtrace> | --synthetic-clear-quad) --out <dir> \\\n    \
      [--frames N] [--width W] [--height H] [--validation] \\\n    \
@@ -183,12 +192,27 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
         return Ok(CliCommand::Help);
     }
 
-    let (mut nro_path, mut cpu, mut sd_dir, mut argv, mut max_steps, mut platform) =
-        (None, None, None, None, None, None);
+    let (mut nro_path, mut exefs_dir, mut romfs_dir) = (None, None, None);
+    let (mut cpu, mut sd_dir, mut argv, mut max_steps, mut platform) =
+        (None, None, None, None, None);
     let mut json = false;
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--exefs-dir" => {
+                set_once(
+                    &mut exefs_dir,
+                    parse_path(next_arg(&mut it, arg)?, arg)?,
+                    arg,
+                )?;
+            }
+            "--romfs-dir" => {
+                set_once(
+                    &mut romfs_dir,
+                    parse_path(next_arg(&mut it, arg)?, arg)?,
+                    arg,
+                )?;
+            }
             "--cpu" => set_once(&mut cpu, parse_cpu_backend(next_arg(&mut it, arg)?)?, arg)?,
             "--sd-dir" => set_once(&mut sd_dir, parse_path(next_arg(&mut it, arg)?, arg)?, arg)?,
             "--argv" => set_once(&mut argv, parse_argv(next_arg(&mut it, arg)?)?, arg)?,
@@ -204,9 +228,30 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
         }
     }
 
-    let nro_path = nro_path.ok_or_else(|| String::from("missing required `<file.nro>`"))?;
+    let target = match (nro_path, exefs_dir) {
+        (Some(path), None) => {
+            if romfs_dir.is_some() {
+                return Err(String::from("`--romfs-dir` requires `--exefs-dir`"));
+            }
+            RunTarget::Nro(path)
+        }
+        (None, Some(exefs_dir)) => RunTarget::Exefs {
+            exefs_dir,
+            romfs_dir,
+        },
+        (Some(_), Some(_)) => {
+            return Err(String::from(
+                "`--exefs-dir` cannot be combined with `<file.nro>`",
+            ));
+        }
+        (None, None) => {
+            return Err(String::from(
+                "missing required `<file.nro>` or `--exefs-dir <dir>`",
+            ));
+        }
+    };
     Ok(CliCommand::Run(RunArgs {
-        nro_path,
+        target,
         cpu,
         sd_dir,
         argv,
@@ -349,7 +394,8 @@ mod tests {
     use super::{
         CliCommand, CpuBackend, DEFAULT_RUN_MAX_STEPS, DEFAULT_SYNTHETIC_FRAMES,
         DEFAULT_SYNTHETIC_HEIGHT, DEFAULT_SYNTHETIC_WIDTH, InspectArgs, MAX_ARGV_BYTES,
-        MAX_SYNTHETIC_FRAMES, RecordArgs, ReplayArgs, RunArgs, TraceInput, parse_args, usage,
+        MAX_SYNTHETIC_FRAMES, RecordArgs, ReplayArgs, RunArgs, RunTarget, TraceInput, parse_args,
+        usage,
     };
 
     fn args(items: &[&str]) -> Vec<String> {
@@ -730,7 +776,7 @@ mod tests {
         assert_eq!(
             def,
             CliCommand::Run(RunArgs {
-                nro_path: PathBuf::from("nxdiag.nro"),
+                target: RunTarget::Nro(PathBuf::from("nxdiag.nro")),
                 cpu: None,
                 sd_dir: None,
                 argv: None,
@@ -762,7 +808,7 @@ mod tests {
         assert_eq!(
             full,
             CliCommand::Run(RunArgs {
-                nro_path: PathBuf::from("nxdiag.nro"),
+                target: RunTarget::Nro(PathBuf::from("nxdiag.nro")),
                 cpu: Some(CpuBackend::VerifyBase),
                 sd_dir: Some(PathBuf::from("sd_root")),
                 argv: Some(String::from("--diag --all")),
@@ -784,13 +830,57 @@ mod tests {
         assert_eq!(
             dyn_cpu,
             CliCommand::Run(RunArgs {
-                nro_path: PathBuf::from("a.nro"),
+                target: RunTarget::Nro(PathBuf::from("a.nro")),
                 cpu: Some(CpuBackend::Dynarmic),
                 sd_dir: None,
                 argv: None,
                 max_steps: NonZeroU64::new(DEFAULT_RUN_MAX_STEPS).unwrap(),
                 platform: Some(Platform::Switch1),
                 json: false,
+            })
+        );
+
+        let exefs_only = parse_args(&args(&["run", "--exefs-dir", "game/exefs"])).unwrap();
+        assert_eq!(
+            exefs_only,
+            CliCommand::Run(RunArgs {
+                target: RunTarget::Exefs {
+                    exefs_dir: PathBuf::from("game/exefs"),
+                    romfs_dir: None,
+                },
+                cpu: None,
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(DEFAULT_RUN_MAX_STEPS).unwrap(),
+                platform: None,
+                json: false,
+            })
+        );
+
+        let exefs_romfs = parse_args(&args(&[
+            "run",
+            "--exefs-dir",
+            "game/exefs",
+            "--romfs-dir",
+            "game/romfs",
+            "--cpu",
+            "interp",
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            exefs_romfs,
+            CliCommand::Run(RunArgs {
+                target: RunTarget::Exefs {
+                    exefs_dir: PathBuf::from("game/exefs"),
+                    romfs_dir: Some(PathBuf::from("game/romfs")),
+                },
+                cpu: Some(CpuBackend::Interp),
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(DEFAULT_RUN_MAX_STEPS).unwrap(),
+                platform: None,
+                json: true,
             })
         );
 
@@ -839,6 +929,27 @@ mod tests {
                 "switch2",
             ],
             &["run", "a.nro", "--json", "--json"],
+            &["run", "--exefs-dir"],
+            &["run", "--exefs-dir", ""],
+            &["run", "--exefs-dir", "bad\0dir"],
+            &["run", "--exefs-dir", "--json"],
+            &["run", "--exefs-dir", "a", "--exefs-dir", "b"],
+            &["run", "--exefs-dir", "a", "b.nro"],
+            &["run", "a.nro", "--romfs-dir", "romfs"],
+            &["run", "--romfs-dir", "romfs"],
+            &["run", "--exefs-dir", "a", "--romfs-dir"],
+            &["run", "--exefs-dir", "a", "--romfs-dir", ""],
+            &["run", "--exefs-dir", "a", "--romfs-dir", "bad\0dir"],
+            &["run", "--exefs-dir", "a", "--romfs-dir", "--json"],
+            &[
+                "run",
+                "--exefs-dir",
+                "a",
+                "--romfs-dir",
+                "r1",
+                "--romfs-dir",
+                "r2",
+            ],
         ]);
     }
 

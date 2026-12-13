@@ -3,6 +3,7 @@
 //! Command-line frontend (`viberden-cli`, Layer 3) for deterministic headless `.vrtrace` replay.
 
 mod args;
+mod host_romfs;
 pub(crate) mod host_sd_fs;
 mod inspect;
 mod replay;

@@ -704,7 +704,7 @@ impl ServiceHandler for SystemClock {
                 if !self.kind.can_write_local_clock() {
                     return IpcResponse::err(ResultCode::TIME_PERMISSION_DENIED);
                 }
-                if req.raw_in.len() < 0x20 {
+                if req.raw_in.get(..0x20).is_none() {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 }
                 IpcResponse::ok()
@@ -937,7 +937,7 @@ impl ServiceHandler for TimeZoneService {
                 if !self.kind.can_write_timezone() {
                     return IpcResponse::err(ResultCode::TIME_PERMISSION_DENIED);
                 }
-                if req.raw_in.len() < LOCATION_NAME_SIZE {
+                if req.raw_in.get(..LOCATION_NAME_SIZE).is_none() {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 }
                 IpcResponse::ok()
@@ -2367,7 +2367,8 @@ mod tests {
         );
 
         // CalculateStandardUserSystemClockDifferenceByUser (500) & CalculateSpanBetween (501):
-        // short buffers rejected (both a-short and b-short).
+        // 1-byte-short buffers (0xCF) rejected individually (kills || -> &&), and larger buffers
+        // (0xD0 + 16) accepted (kills < -> >).
         let x0_ok = BufferDescriptorX {
             counter: 0,
             address: BUF_X0_VA,
@@ -2381,13 +2382,25 @@ mod tests {
         let x0_short = BufferDescriptorX {
             counter: 0,
             address: BUF_X0_VA,
-            size: 16,
+            size: u16::try_from(CLOCK_SNAPSHOT_SIZE - 1).expect("u16"),
         };
         let x1_short = BufferDescriptorX {
             counter: 1,
             address: BUF_X1_VA,
-            size: 16,
+            size: u16::try_from(CLOCK_SNAPSHOT_SIZE - 1).expect("u16"),
         };
+        let x0_large = BufferDescriptorX {
+            counter: 0,
+            address: BUF_X0_VA,
+            size: u16::try_from(CLOCK_SNAPSHOT_SIZE + 16).expect("u16"),
+        };
+        let x1_large = BufferDescriptorX {
+            counter: 1,
+            address: BUF_X1_VA,
+            size: u16::try_from(CLOCK_SNAPSHOT_SIZE + 16).expect("u16"),
+        };
+        mem.write_raw(BUF_X0_VA, &base_snap);
+        mem.write_raw(BUF_X1_VA, &base_snap);
         for cmd in [500_u32, 501] {
             assert_eq!(
                 send_cmif(
@@ -2412,6 +2425,18 @@ mod tests {
                 )
                 .result,
                 ResultCode::KERNEL_INVALID_SIZE
+            );
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    u_sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[x0_large, x1_large], &[], &[], &[], cmd, &[]),
+                )
+                .result,
+                ResultCode::SUCCESS
             );
         }
 

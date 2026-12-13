@@ -1678,6 +1678,11 @@ where
                     },
                 );
             }
+            SvcOutcome::ThreadReclaimed { thread } | SvcOutcome::ThreadExited { thread } => {
+                if let Some(exec) = self.threads.remove(&thread) {
+                    self.tls_allocator.release_slot(exec.tls_va);
+                }
+            }
             SvcOutcome::Continue => {}
         }
 

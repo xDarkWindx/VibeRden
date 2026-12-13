@@ -604,6 +604,9 @@ impl<'a> SpirvBuilder<'a> {
                     OP_DECORATE,
                     &[id, DEC_BUILT_IN, builtin],
                 );
+                if self.stage == ShaderStage::Fragment {
+                    push_op(&mut self.annotations, OP_DECORATE, &[id, DEC_FLAT]);
+                }
                 push_op(
                     &mut self.types_consts_vars,
                     OP_VARIABLE,

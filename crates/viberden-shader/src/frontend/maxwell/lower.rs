@@ -8,7 +8,7 @@ use crate::contract::{ShaderError, ShaderStage, ShaderUnknownOpcodePolicy, Trans
 use crate::frontend::maxwell::bundle::{DecodedWord, decode_bundles};
 use crate::frontend::maxwell::decode::{MaxwellOpcode, MaxwellPredicate, decode_instruction};
 use crate::header::{MaxwellHeader, PixelImap};
-use crate::ir::{AttrId, BlockId, CmpOp, Inst, IrProgram, IrType, ValueId};
+use crate::ir::{AttrId, BlockId, CmpOp, Inst, IrProgram, IrType, SysVal, ValueId};
 
 /// Result of lowering Maxwell SASS bytecode into an [`IrProgram`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,7 +19,7 @@ pub struct MaxwellLowerOutput {
 }
 
 const REG_RZ: usize = 255;
-const PRED_PT: u8 = 7;
+pub(super) const PRED_PT: u8 = 7;
 
 struct PendingJoin {
     branch_blk: BlockId,
@@ -27,7 +27,7 @@ struct PendingJoin {
     saved_preds: [Option<ValueId>; 8],
 }
 
-struct LowerCtx<'a> {
+pub(super) struct LowerCtx<'a> {
     header: &'a MaxwellHeader,
     program: IrProgram,
     cur_block: BlockId,
@@ -114,15 +114,15 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn emit(&mut self, ty: Option<IrType>, inst: Inst) -> ValueId {
+    pub(super) fn emit(&mut self, ty: Option<IrType>, inst: Inst) -> ValueId {
         self.program.emit(self.cur_block, ty, inst)
     }
 
-    fn const_u32(&mut self, val: u32) -> ValueId {
+    pub(super) fn const_u32(&mut self, val: u32) -> ValueId {
         self.emit(Some(IrType::U32), Inst::ConstU32(val))
     }
 
-    fn const_f32(&mut self, val: f32) -> ValueId {
+    pub(super) fn const_f32(&mut self, val: f32) -> ValueId {
         self.emit(Some(IrType::F32), Inst::ConstF32(val.to_bits()))
     }
 
@@ -130,7 +130,7 @@ impl<'a> LowerCtx<'a> {
         self.emit(Some(IrType::U1), Inst::ConstBool(val))
     }
 
-    fn read_u32(&mut self, reg: u8) -> ValueId {
+    pub(super) fn read_u32(&mut self, reg: u8) -> ValueId {
         let idx = usize::from(reg);
         if idx == REG_RZ {
             return self.const_u32(0);
@@ -141,7 +141,7 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn read_f32(&mut self, reg: u8) -> ValueId {
+    pub(super) fn read_f32(&mut self, reg: u8) -> ValueId {
         let idx = usize::from(reg);
         if idx == REG_RZ {
             return self.const_f32(0.0);
@@ -150,7 +150,7 @@ impl<'a> LowerCtx<'a> {
         self.emit(Some(IrType::F32), Inst::BitcastU32ToF32(u))
     }
 
-    fn read_pred(&mut self, index: u8, negated: bool) -> ValueId {
+    pub(super) fn read_pred(&mut self, index: u8, negated: bool) -> ValueId {
         if index >= PRED_PT {
             return self.const_bool(!negated);
         }
@@ -173,7 +173,7 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn write_u32(&mut self, reg: u8, val: ValueId, guard: Option<ValueId>) {
+    pub(super) fn write_u32(&mut self, reg: u8, val: ValueId, guard: Option<ValueId>) {
         let idx = usize::from(reg);
         if idx == REG_RZ {
             return;
@@ -197,7 +197,7 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn write_f32(&mut self, reg: u8, val: ValueId, guard: Option<ValueId>) {
+    pub(super) fn write_f32(&mut self, reg: u8, val: ValueId, guard: Option<ValueId>) {
         let bits = self.emit(Some(IrType::U32), Inst::BitcastF32ToU32(val));
         self.write_u32(reg, bits, guard);
     }
@@ -225,7 +225,7 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn apply_fp_mods(&mut self, mut val: ValueId, abs: bool, neg: bool) -> ValueId {
+    pub(super) fn apply_fp_mods(&mut self, mut val: ValueId, abs: bool, neg: bool) -> ValueId {
         if abs {
             val = self.emit(Some(IrType::F32), Inst::FAbs(val));
         }
@@ -235,7 +235,7 @@ impl<'a> LowerCtx<'a> {
         val
     }
 
-    fn apply_fp_sat(&mut self, val: ValueId) -> ValueId {
+    pub(super) fn apply_fp_sat(&mut self, val: ValueId) -> ValueId {
         let zero = self.const_f32(0.0);
         let one = self.const_f32(1.0);
         let lt_zero = self.emit(
@@ -276,7 +276,7 @@ impl<'a> LowerCtx<'a> {
         )
     }
 
-    fn read_cbuf_u32(&mut self, raw: u64, offset: u32) -> Result<ValueId, ShaderError> {
+    pub(super) fn read_cbuf_u32(&mut self, raw: u64, offset: u32) -> Result<ValueId, ShaderError> {
         let word_off = u32::try_from((raw >> 20) & 0x3FFF).unwrap_or(0);
         let binding = u32::try_from((raw >> 34) & 0x1F).unwrap_or(0);
         if binding >= 18 {
@@ -300,7 +300,7 @@ impl<'a> LowerCtx<'a> {
         Ok(self.emit(Some(IrType::F32), Inst::BitcastU32ToF32(u)))
     }
 
-    fn read_imm20_u32(&mut self, raw: u64) -> ValueId {
+    pub(super) fn read_imm20_u32(&mut self, raw: u64) -> ValueId {
         let low19 = u32::try_from((raw >> 20) & 0x7_FFFF).unwrap_or(0);
         let neg = ((raw >> 56) & 1) != 0;
         let val = if neg {
@@ -858,7 +858,7 @@ fn check_flow_test(raw: u64, offset: u32, detail: &'static str) -> Result<bool, 
     }
 }
 
-fn reg_field(raw: u64, shift: u32) -> u8 {
+pub(super) fn reg_field(raw: u64, shift: u32) -> u8 {
     u8::try_from((raw >> shift) & 0xFF).unwrap_or(255)
 }
 
@@ -1033,23 +1033,49 @@ impl LowerCtx<'_> {
                 let elems = u32::try_from(((raw >> 47) & 3).saturating_add(1)).unwrap_or(1);
                 let dest = reg_field(raw, 0);
                 for e in 0..elems {
-                    let attr =
-                        attr_from_byte_offset(base_off.saturating_add(e.saturating_mul(4)), off)?;
-                    match (self.header.stage, attr) {
-                        (ShaderStage::Vertex, AttrId::Position(_)) => {
-                            return Err(ShaderError::UnsupportedFeature {
-                                offset: off,
-                                detail: "ALD Position not valid in vertex stage",
-                            });
-                        }
-                        (ShaderStage::Fragment, AttrId::Generic(slot, comp)) => {
-                            self.record_fragment_generic_imap(slot, comp, off)?;
-                        }
-                        _ => {}
-                    }
-                    let val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
+                    let byte_off = base_off.saturating_add(e.saturating_mul(4));
                     let reg = dest.saturating_add(u8::try_from(e).unwrap_or(0));
-                    self.write_f32(reg, val, guard);
+                    match byte_off {
+                        0x2F8 => {
+                            if self.header.stage != ShaderStage::Vertex {
+                                return Err(ShaderError::UnsupportedFeature {
+                                    offset: off,
+                                    detail: "ALD InstanceId only valid in vertex stage",
+                                });
+                            }
+                            let val = self
+                                .emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::InstanceIndex));
+                            self.write_u32(reg, val, guard);
+                        }
+                        0x2FC => {
+                            if self.header.stage != ShaderStage::Vertex {
+                                return Err(ShaderError::UnsupportedFeature {
+                                    offset: off,
+                                    detail: "ALD VertexId only valid in vertex stage",
+                                });
+                            }
+                            let val =
+                                self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::VertexIndex));
+                            self.write_u32(reg, val, guard);
+                        }
+                        _ => {
+                            let attr = attr_from_byte_offset(byte_off, off)?;
+                            match (self.header.stage, attr) {
+                                (ShaderStage::Vertex, AttrId::Position(_)) => {
+                                    return Err(ShaderError::UnsupportedFeature {
+                                        offset: off,
+                                        detail: "ALD Position not valid in vertex stage",
+                                    });
+                                }
+                                (ShaderStage::Fragment, AttrId::Generic(slot, comp)) => {
+                                    self.record_fragment_generic_imap(slot, comp, off)?;
+                                }
+                                _ => {}
+                            }
+                            let val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
+                            self.write_f32(reg, val, guard);
+                        }
+                    }
                 }
             }
             MaxwellOpcode::Ast => {
@@ -1118,13 +1144,44 @@ impl LowerCtx<'_> {
                         detail: "IPA indexed varying",
                     });
                 }
+                let sample_mode = (raw >> 52) & 3;
+                if sample_mode != 0 {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: off,
+                        detail: "IPA non-default sample_mode not supported",
+                    });
+                }
+                let interp_mode = (raw >> 54) & 3;
+                if interp_mode == 3 {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: off,
+                        detail: "IPA SC interpolation_mode not supported",
+                    });
+                }
                 let attr_word = u32::try_from((raw >> 30) & 0xFF).unwrap_or(0);
                 let attr = attr_from_byte_offset(attr_word.saturating_mul(4), off)?;
                 if let AttrId::Generic(slot, comp) = attr {
                     self.record_fragment_generic_imap(slot, comp, off)?;
                 }
                 let mut val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
-                if ((raw >> 54) & 3) == 1 {
+                if let AttrId::Generic(loc, _) = attr {
+                    let imap = self.header.ps_generic_imap(loc);
+                    let effective = imap
+                        .iter()
+                        .copied()
+                        .find(|&m| m != PixelImap::Unused)
+                        .unwrap_or(PixelImap::Unused);
+                    if matches!(effective, PixelImap::Perspective | PixelImap::Unused) {
+                        let pos_w = self.emit(
+                            Some(IrType::F32),
+                            Inst::LoadAttr {
+                                attr: AttrId::Position(3),
+                            },
+                        );
+                        val = self.emit(Some(IrType::F32), Inst::FMul(val, pos_w));
+                    }
+                }
+                if interp_mode == 1 {
                     let mult = self.read_f32(reg_field(raw, 20));
                     val = self.emit(Some(IrType::F32), Inst::FMul(val, mult));
                 }
@@ -1201,6 +1258,57 @@ impl LowerCtx<'_> {
             MaxwellOpcode::FsetpImm => {
                 let b = self.read_imm20_f32(raw);
                 self.lower_fsetp(raw, b, guard, off)?;
+            }
+            MaxwellOpcode::Mufu => self.lower_mufu(raw, guard, off)?,
+            MaxwellOpcode::FmnmxReg => {
+                let b = self.read_f32(reg_field(raw, 20));
+                self.lower_fmnmx(raw, b, guard, off)?;
+            }
+            MaxwellOpcode::FmnmxCbuf => {
+                let b = self.read_cbuf_f32(raw, off)?;
+                self.lower_fmnmx(raw, b, guard, off)?;
+            }
+            MaxwellOpcode::FmnmxImm => {
+                let b = self.read_imm20_f32(raw);
+                self.lower_fmnmx(raw, b, guard, off)?;
+            }
+            MaxwellOpcode::I2fReg => {
+                let src = self.read_u32(reg_field(raw, 20));
+                self.lower_i2f(raw, src, guard, off)?;
+            }
+            MaxwellOpcode::I2fCbuf => {
+                let src = self.read_cbuf_u32(raw, off)?;
+                self.lower_i2f(raw, src, guard, off)?;
+            }
+            MaxwellOpcode::I2fImm => {
+                let src = self.read_imm20_u32(raw);
+                self.lower_i2f(raw, src, guard, off)?;
+            }
+            MaxwellOpcode::F2iReg => {
+                let src = self.read_f32(reg_field(raw, 20));
+                self.lower_f2i(raw, src, guard, off)?;
+            }
+            MaxwellOpcode::F2iCbuf => {
+                let src = self.read_cbuf_f32(raw, off)?;
+                self.lower_f2i(raw, src, guard, off)?;
+            }
+            MaxwellOpcode::F2iImm => {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: off,
+                    detail: "F2I immediate form not supported",
+                });
+            }
+            MaxwellOpcode::F2fReg => {
+                let src = self.read_f32(reg_field(raw, 20));
+                self.lower_f2f(raw, src, guard, off)?;
+            }
+            MaxwellOpcode::F2fCbuf => {
+                let src = self.read_cbuf_f32(raw, off)?;
+                self.lower_f2f(raw, src, guard, off)?;
+            }
+            MaxwellOpcode::F2fImm => {
+                let src = self.read_imm20_f32(raw);
+                self.lower_f2f(raw, src, guard, off)?;
             }
             _ => {}
         }
@@ -1293,7 +1401,7 @@ impl LowerCtx<'_> {
                 let b = self.read_imm20_u32(raw);
                 self.lower_isetp(raw, b, guard, off)?;
             }
-            _ => {}
+            other => self.lower_stage2_int_op(other, raw, guard, off)?,
         }
         Ok(())
     }
@@ -1360,6 +1468,10 @@ impl LowerCtx<'_> {
             MaxwellOpcode::Ald | MaxwellOpcode::Ast | MaxwellOpcode::Ipa => {
                 self.lower_attr_op(opcode, raw, guard, off)
             }
+            MaxwellOpcode::S2r => self.lower_s2r(raw, guard, off),
+            MaxwellOpcode::Texs => self.lower_texs(raw, guard, off),
+            MaxwellOpcode::Tex => self.lower_tex(raw, guard, off),
+            MaxwellOpcode::Tld => self.lower_tld(raw, guard, off),
             MaxwellOpcode::FaddReg
             | MaxwellOpcode::FaddCbuf
             | MaxwellOpcode::FaddImm
@@ -1372,7 +1484,20 @@ impl LowerCtx<'_> {
             | MaxwellOpcode::FfmaImm
             | MaxwellOpcode::FsetpReg
             | MaxwellOpcode::FsetpCbuf
-            | MaxwellOpcode::FsetpImm => self.lower_fp_op(opcode, raw, guard, off),
+            | MaxwellOpcode::FsetpImm
+            | MaxwellOpcode::Mufu
+            | MaxwellOpcode::FmnmxReg
+            | MaxwellOpcode::FmnmxCbuf
+            | MaxwellOpcode::FmnmxImm
+            | MaxwellOpcode::I2fReg
+            | MaxwellOpcode::I2fCbuf
+            | MaxwellOpcode::I2fImm
+            | MaxwellOpcode::F2iReg
+            | MaxwellOpcode::F2iCbuf
+            | MaxwellOpcode::F2iImm
+            | MaxwellOpcode::F2fReg
+            | MaxwellOpcode::F2fCbuf
+            | MaxwellOpcode::F2fImm => self.lower_fp_op(opcode, raw, guard, off),
             other => self.lower_int_op(other, raw, guard, off),
         }
     }

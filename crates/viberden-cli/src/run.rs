@@ -2647,6 +2647,14 @@ fn json_escape(raw: &str) -> String {
     out
 }
 
+const fn resolved_uses_fastmem(resolved: &ResolvedRunConfig) -> bool {
+    cfg!(feature = "dynarmic") && matches!(resolved.cpu, CpuBackend::Dynarmic)
+}
+
+const fn fastmem_label(enabled: bool) -> &'static str {
+    if enabled { "on" } else { "off" }
+}
+
 #[cfg(any(test, feature = "dynarmic"))]
 fn format_divergence_error(
     resolved: &ResolvedRunConfig,
@@ -2657,9 +2665,10 @@ fn format_divergence_error(
     let _ = write!(out, "{}", format_build_info_line());
     let _ = writeln!(
         out,
-        "session: platform={} cpu_backend={} sd_dir={}",
+        "session: platform={} cpu_backend={} fastmem={} sd_dir={}",
         platform_str(resolved.platform),
         resolved.cpu.as_str(),
+        fastmem_label(resolved_uses_fastmem(resolved)),
         sd_display
     );
     let _ = writeln!(out, "{}", resolved.policies.format_effective_log());
@@ -2693,9 +2702,10 @@ fn format_run_report_text(
     let _ = write!(out, "{}", format_build_info_line());
     let _ = writeln!(
         out,
-        "session: platform={} cpu_backend={} sd_dir={}",
+        "session: platform={} cpu_backend={} fastmem={} sd_dir={}",
         platform_str(resolved.platform),
         resolved.cpu.as_str(),
+        fastmem_label(resolved_uses_fastmem(resolved)),
         sd_display
     );
     let _ = writeln!(out, "{}", resolved.policies.format_effective_log());
@@ -2791,10 +2801,11 @@ fn format_run_report_json(
     let policy_line = resolved.policies.format_effective_log();
     let _ = write!(
         out,
-        "{{\"build_info\":\"{}\",\"platform\":\"{}\",\"cpu_backend\":\"{}\",\"effective_policies\":\"{}\",\"sd_dir\":\"{}\",\"stop_reason\":\"{}\",\"total_steps\":{},\"total_ticks\":{},\"svc_histogram\":{{",
+        "{{\"build_info\":\"{}\",\"platform\":\"{}\",\"cpu_backend\":\"{}\",\"fastmem\":{},\"effective_policies\":\"{}\",\"sd_dir\":\"{}\",\"stop_reason\":\"{}\",\"total_steps\":{},\"total_ticks\":{},\"svc_histogram\":{{",
         json_escape(build_trimmed),
         platform_str(resolved.platform),
         resolved.cpu.as_str(),
+        resolved_uses_fastmem(resolved),
         json_escape(&policy_line),
         json_escape(sd_display),
         json_escape(&stop_reason_label(report.stop_reason)),
@@ -3406,7 +3417,7 @@ mod tests {
         assert_eq!(out.exit_code, ExitCode::SUCCESS);
         let text = out.text;
         assert!(text.contains("VibeRden build="));
-        assert!(text.contains("platform=switch1 cpu_backend=interp"));
+        assert!(text.contains("platform=switch1 cpu_backend=interp fastmem=off"));
         assert!(text.contains("stop_reason: process_exited\n"));
         assert!(text.contains("debug[0]: hello-viberden\n"));
         assert!(
@@ -3459,7 +3470,7 @@ mod tests {
         let dyn_out = run_nro(&dyn_args, Ok(None)).unwrap();
         assert_eq!(dyn_out.exit_code, ExitCode::SUCCESS);
         let dyn_text = dyn_out.text;
-        assert!(dyn_text.contains("cpu_backend=dynarmic"));
+        assert!(dyn_text.contains("cpu_backend=dynarmic fastmem=on"));
         assert!(dyn_text.contains("stop_reason: process_exited\n"));
         assert!(dyn_text.contains("debug[0]: hello-viberden\n"));
         assert_eq!(fs::read(sd_dyn.join("diag.txt")).unwrap(), b"ok-from-nro");
@@ -3479,7 +3490,7 @@ mod tests {
         let ver_out = run_nro(&ver_args, Ok(None)).unwrap();
         assert_eq!(ver_out.exit_code, ExitCode::SUCCESS);
         let ver_json = ver_out.text;
-        assert!(ver_json.contains("\"cpu_backend\":\"verify-base\""));
+        assert!(ver_json.contains("\"cpu_backend\":\"verify-base\",\"fastmem\":false"));
         assert!(ver_json.contains("\"stop_reason\":\"process_exited\""));
         assert!(ver_json.contains("\"verify\":{\"status\":\"ok\""));
         assert_eq!(fs::read(sd_ver.join("diag.txt")).unwrap(), b"ok-from-nro");

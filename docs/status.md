@@ -4,18 +4,18 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-13 · branch `dev` (base `main` em `d5f069c`, Rodada 2 Waves 1–8B integradas)
+Atualizado: 2026-12-13 · branch `dev` (base `main` em `d5f069c`, Rodada 2 Waves 1–9 integradas)
 
 ---
 
 ## 1. Marco atual e fila
 
-**Marco atual:** **Fase 0 + Etapa 1.0 + Rodada 1 Waves 1–4 promovidas para `main` (`d5f069c`); Rodada 2 Waves 1–8A + Deltas (`70d19b5`..`718cd77`) aprovadas por unanimidade pelos dois revisores externos (`0 [B]`); `amberlith-1.31.0.nro` real em `1016 passed / 13 failed / 44 skipped / 0 crashed` (`cpu` 38/38, `svc` 22/22, `sched` 8/8, `ipc` 5/5, `fs*` 23/23, `hid` 1/1, `vi`/`binder` 7/7, `time*` 13/13, `set*` 7/7, `apm` 3/3, `aoc` 6/6, `csrng` 2/2, `am-*` 18/18, `service_gaps` 77 → 24); Rodada 2 — Wave 8B (`viberden-gpu-vk` pipeline 3D Maxwell + `PipelineCompilePool` não-bloqueante + `VkPipelineCache` validados na RTX 5060 Ti + `viberden-shader` Stage 2 com `MUFU`/`FMNMX`/`IMNMX`/`SHL`/`SHR`/`SHF`/`BFE`/`BFI`/`I2F`/`F2I`/`F2F`/`I2I`/`XMAD`/`S2R`/`ALD`/`IPA`/`TEX`/`TEXS`/`TLD` em `TRANSLATOR_REVISION = 3` com `spirv-val.exe` exit 0) integrada na `dev` e pronta para revisão externa.**
-Próximo marco: **aprovação externa da Wave 8B** + **Wave 9** (ligar `Maxwell3dEngine` + `viberden-shader` + `Maxwell3dVkSession` no `/dev/nvhost-gpu` + `vi` + depth/blend/texturas `TIC`/`TSC` para rodar `amberlith` `blit2d` e `graphics` na RTX 5060 Ti).
+**Marco atual:** **Fase 0 + Etapa 1.0 + Rodada 1 Waves 1–4 promovidas para `main` (`d5f069c`); Rodada 2 Waves 1–8B + Deltas (`70d19b5`..`549ccf4`) aprovadas por unanimidade pelos dois revisores externos (`0 [B]`); `amberlith-1.31.0.nro` real em `1016 passed / 13 failed / 44 skipped / 0 crashed` (`cpu` 38/38, `svc` 22/22, `sched` 8/8, `ipc` 5/5, `fs*` 23/23, `hid` 1/1, `vi`/`binder` 7/7, `time*` 13/13, `set*` 7/7, `apm` 3/3, `aoc` 6/6, `csrng` 2/2, `am-*` 18/18, `service_gaps` 77 → 24); Rodada 2 — Wave 9 (`viberden-gpu-core` `Maxwell3dDrawSink` + upload inline de `CONST_BUFFER_DATA` + `BIND_GROUPS` + `viberden-gpu-vk` texturas 2D por estágio `TEXS`/`TLD`, depth `D32_SFLOAT`, alpha blending e `clear_target` validados na RTX 5060 Ti em modo `exact`) integrada na `dev` e pronta para revisão externa.**
+Próximo marco: **aprovação externa da Wave 9** + **Wave 10** (ligar `Maxwell3dVkSession` como `Maxwell3dDrawSink` no `CliMaxwellGpuBackend` `/dev/nvhost-gpu` para rodar `amberlith-1.31.0.nro` `blit2d` e `graphics` na RTX 5060 Ti).
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Fase 1 — Rodada 2 (Degrau 1A `nxdiag.nro` → 1B `amberlith.nro`)** | **Waves 1–8A aprovadas (`718cd77`); Wave 8B (`viberden-gpu-vk` 3D Maxwell + `PipelineCompilePool` + `viberden-shader` Stage 2) na `dev` em revisão externa** | Aguardar aprovação da Wave 8B e avançar Wave 9 (`Maxwell3dEngine` + `TIC`/`TSC` + `amberlith` `blit2d`/`graphics` na RTX 5060 Ti) |
+| **1** | **Fase 1 — Rodada 2 (Degrau 1A `nxdiag.nro` → 1B `amberlith.nro`)** | **Waves 1–8B aprovadas (`549ccf4`); Wave 9 (`Maxwell3dDrawSink` + `viberden-gpu-vk` texturas 2D, depth, blend, clear) na `dev` em revisão externa** | Aguardar aprovação da Wave 9 e avançar Wave 10 (ligar `Maxwell3dVkSession` no `/dev/nvhost-gpu` + `amberlith` `blit2d`/`graphics` na RTX 5060 Ti) |
 | **2** | **Validação física AMD (Windows)** | **Aberto (paralelo, não bloqueia Fase 1 em `exact`)** | Rodar `tools/windows/viberden.ps1 gate -Gpu amd` quando houver GPU AMD disponível; obrigatório pela porta de dois fabricantes antes de qualquer padrão relaxado |
 | **3** | **Fase 2 — Switch 2 (NX2)** | **Após critério de saída da Fase 1** | Famílias não-gráficas de `amberlith-ounce` (NPDM `0x300`, 12 GB, serviços NX2) → Pokopia → Ocarina → FE → Bananza; re-medição de otimizações adiadas (P1–P3, consolidação de pousos, residência/caches) apenas sobre traces representativos (§13.1). *Refs `Vibeden` (8 GB VRAM / `dynarmic-fast`): `8f45ec86` (`GC_V2` ASTC/ImagePool), `77d67f89` (present lazy), `eab623bb` (`EDEN_SIMULATE_VRAM_MIB` + VMA 64 MiB), `5531e8c5` (Fritchii v6.5 JIT).* |
 

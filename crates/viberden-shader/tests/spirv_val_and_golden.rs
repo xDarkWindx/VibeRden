@@ -2183,4 +2183,33 @@ fn spirv_val_validates_w13_c8_imul_imul32i_imad_and_pret_ret() {
     ];
     let r_pret = translate_maxwell_to_spirv(&build_stream(fs_hdr, &pret_insns), &cfg).unwrap();
     assert_spirv_val_ok("w13_c8_pret_ret_subroutine", &r_pret.spirv);
+
+    // 3. Predicated BRA and predicated BRK at slot 2 falling off end of fragment shader both validate with spirv-val.
+    let nop = (0x50B0u64 << 48) | PRED_PT;
+    let bra_falloff_stream = build_stream(
+        fs_hdr,
+        &[
+            enc_mov32i(0, 0x3F80_0000), // 0x08
+            nop,                        // 0x10
+            enc_bra_rel(-24, 0, false), // 0x18 -> 0x08 (last word; false path falls off end)
+        ],
+    );
+    let r_bra_falloff = translate_maxwell_to_spirv(&bra_falloff_stream, &cfg).unwrap();
+    assert_spirv_val_ok("w13_delta_pred_bra_falloff", &r_bra_falloff.spirv);
+
+    let pbk_8 = (0xE2A0u64 << 48) | (8u64 << 20);
+    let brk_p0 = (0xE340u64 << 48) | 0x0F;
+    let break_falloff_stream = build_stream(
+        fs_hdr,
+        &[
+            pbk_8,                     // 0x08 -> 0x18
+            enc_bra_rel(32, 7, false), // 0x10 -> 0x38
+            enc_exit(),                // 0x18 (PBK target)
+            nop,                       // 0x28
+            nop,                       // 0x30
+            brk_p0,                    // 0x38 (last word; !P0 falls off end)
+        ],
+    );
+    let r_break_falloff = translate_maxwell_to_spirv(&break_falloff_stream, &cfg).unwrap();
+    assert_spirv_val_ok("w13_delta_pred_brk_falloff", &r_break_falloff.spirv);
 }

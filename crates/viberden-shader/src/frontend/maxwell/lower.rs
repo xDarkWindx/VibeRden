@@ -794,6 +794,12 @@ impl<'a> LowerCtx<'a> {
             op_a = self.flush_subnormal_f32(op_a);
             op_b = self.flush_subnormal_f32(op_b);
         }
+        if let Some(factor) = scale_factor {
+            // Maxwell applies FMUL scale to operand A before multiplying by B (scale != 0 requires FTZ).
+            let factor_val = self.const_f32(factor);
+            op_a = self.emit(Some(IrType::F32), Inst::FMul(op_a, factor_val));
+            op_a = self.flush_subnormal_f32(op_a);
+        }
         let mut res = self.emit(Some(IrType::F32), Inst::FMul(op_a, op_b));
         if fmz == 2 && !sat {
             let zero = self.const_f32(0.0f32);
@@ -825,10 +831,6 @@ impl<'a> LowerCtx<'a> {
                     ty: IrType::F32,
                 },
             );
-        }
-        if let Some(factor) = scale_factor {
-            let factor_val = self.const_f32(factor);
-            res = self.emit(Some(IrType::F32), Inst::FMul(res, factor_val));
         }
         if fmz != 0 {
             res = self.flush_subnormal_f32(res);

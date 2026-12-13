@@ -595,5 +595,58 @@ mod tests {
                 .count(),
             4
         );
+
+        // FMUL.FTZ.D2: first FMul scales op_a by 0.5 (followed by FTZ flush), second FMul multiplies
+        // that scaled op_a by flushed op_b (not `(op_a * op_b) * 0.5`).
+        let mov32i = |dst: u64, bits: u32| {
+            (0x0100u64 << 48) | (u64::from(bits) << 20) | PT | (0xFu64 << 12) | dst
+        };
+        let fmul_d2 =
+            (0x5C68u64 << 48) | (1u64 << 44) | (1u64 << 41) | (2u64 << 20) | PT | (1u64 << 8);
+        let d2 = lower_fs(&[
+            mov32i(1, 3.0f32.to_bits()),
+            mov32i(2, 5.0f32.to_bits()),
+            fmul_d2,
+            EXIT,
+        ])
+        .unwrap();
+        let half_id = d2
+            .iter()
+            .find_map(|(id, i)| (*i == Inst::ConstF32(0.5f32.to_bits())).then_some(*id))
+            .expect("FMUL.FTZ.D2 must emit 0.5f32 constant");
+        let fmuls: Vec<(ValueId, ValueId, ValueId)> = d2
+            .iter()
+            .filter_map(|(id, i)| match *i {
+                Inst::FMul(lhs, rhs) => Some((*id, lhs, rhs)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fmuls.len(), 2);
+        let (scale_mul_id, _, scale_rhs) = fmuls[0];
+        let (_, prod_lhs, prod_rhs) = fmuls[1];
+        assert_eq!(
+            scale_rhs, half_id,
+            "first FMul must multiply op_a by scale factor 0.5"
+        );
+        assert_ne!(
+            prod_rhs, half_id,
+            "second FMul must multiply scaled op_a by op_b, not by scale factor"
+        );
+        // The first FMul's output is flushed via FTZ Select before feeding the second FMul's LHS.
+        let flushed_scaled_a = d2
+            .iter()
+            .find_map(|(id, i)| match *i {
+                Inst::Select {
+                    if_false,
+                    ty: IrType::F32,
+                    ..
+                } if if_false == scale_mul_id => Some(*id),
+                _ => None,
+            })
+            .expect("scaled op_a must be flushed via FTZ Select before second FMul");
+        assert_eq!(
+            prod_lhs, flushed_scaled_a,
+            "second FMul LHS must be the FTZ-flushed scaled op_a"
+        );
     }
 }

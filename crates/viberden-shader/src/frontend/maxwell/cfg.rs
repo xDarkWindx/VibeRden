@@ -257,6 +257,19 @@ impl CfgDiscoverer<'_> {
         Ok(Some(self.intern_block((next_idx, stack), offset)?))
     }
 
+    fn intern_fallthrough_or_exit(
+        &mut self,
+        next_idx: usize,
+        stack: Vec<ConvToken>,
+        offset: u32,
+    ) -> Result<u32, ShaderError> {
+        if next_idx >= self.words.len() {
+            // Canonical fall-off Exit block so predicated fall-off still emits fragment outputs.
+            return self.intern_block((self.words.len(), Vec::new()), offset);
+        }
+        self.intern_block((next_idx, stack), offset)
+    }
+
     fn build_one_block(
         &mut self,
         start_idx: usize,
@@ -380,9 +393,8 @@ impl CfgDiscoverer<'_> {
                 if pred.is_always_true() {
                     Ok(Some(CfgTerm::Jump(true_pc)))
                 } else {
-                    let false_pc = self
-                        .intern_fallthrough(next_idx, stack.clone(), word.offset)?
-                        .unwrap_or(u32::MAX);
+                    let false_pc =
+                        self.intern_fallthrough_or_exit(next_idx, stack.clone(), word.offset)?;
                     Ok(Some(CfgTerm::Branch {
                         pred,
                         true_pc,
@@ -490,9 +502,8 @@ impl CfgDiscoverer<'_> {
             Ok(Some(CfgTerm::Jump(true_pc)))
         } else {
             let next_idx = idx.saturating_add(1);
-            let false_pc = self
-                .intern_fallthrough(next_idx, stack.to_vec(), word.offset)?
-                .unwrap_or(u32::MAX);
+            let false_pc =
+                self.intern_fallthrough_or_exit(next_idx, stack.to_vec(), word.offset)?;
             Ok(Some(CfgTerm::Branch {
                 pred,
                 true_pc,
@@ -956,7 +967,7 @@ mod tests {
             }
         }
 
-        // Conditional BRA at end of stream (slot 2 of 3-word bundle) exercises intern_fallthrough -> None.
+        // Conditional BRA at end of stream (slot 2 of 3-word bundle) interns the canonical fall-off Exit block.
         let end_cond = pack_bundles(&[enc_pbk(0), enc_nop(), enc_bra(-8, 0, false)]);
         let r_end = lower_maxwell(&hdr, &end_cond, &cfg).unwrap();
         let end_cases = r_end
@@ -970,7 +981,7 @@ mod tests {
                 })
             })
             .unwrap();
-        assert_eq!(end_cases, 3);
+        assert_eq!(end_cases, 4);
 
         let uncond_kil = pack_bundles(&[enc_pbk(8), enc_kil(7, false), enc_exit(7, false)]);
         let r_kil = lower_maxwell(&hdr, &uncond_kil, &cfg).unwrap();
@@ -1118,5 +1129,68 @@ mod tests {
             lower_maxwell(&hdr, &pack_bundles(&[ret_insn, enc_exit(7, false)]), &cfg),
             Err(ShaderError::UnsupportedFeature { .. })
         ));
+    }
+
+    #[test]
+    fn predicated_bra_and_brk_falloff_emit_fragment_outputs() {
+        use crate::ir::AttrId;
+        let hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0xF, false)).unwrap();
+        let cfg = TranslateConfig::default();
+
+        // 1. Fragment shader ending at slot 2 (0x18, index == words.len() - 1) with predicated
+        // backward @P0 BRA (0x18 -> 0x08, rel = -24); its false path falls off end (next_idx == words.len())
+        // and must still emit ColorTarget(0, 0..4) stores.
+        let bra_falloff = pack_bundles(&[
+            enc_nop(),              // 0x08 (loop target)
+            enc_nop(),              // 0x10
+            enc_bra(-24, 0, false), // 0x18 -> 0x08 (last word; false path falls off end)
+        ]);
+        let bra_out = lower_maxwell(&hdr, &bra_falloff, &cfg).unwrap();
+        let bra_color_stores = bra_out
+            .program
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|n| {
+                matches!(
+                    n.inst,
+                    Inst::StoreAttr {
+                        attr: AttrId::ColorTarget(0, _),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(bra_color_stores, 4);
+
+        // 2. Fragment shader ending at slot 2 of bundle 1 (0x38, index == words.len() - 1) with
+        // predicated @P0 BRK whose false path falls past the last word.
+        let break_falloff_code = pack_bundles(&[
+            enc_pbk(8),            // 0x08 -> 0x18
+            enc_bra(32, 7, false), // 0x10 -> 0x38
+            enc_exit(7, false),    // 0x18 (PBK target, emits 4 color stores)
+            enc_nop(),             // 0x28
+            enc_nop(),             // 0x30
+            enc_brk(0, false), // 0x38 (last word: !P0 falls off end -> must also emit 4 color stores!)
+        ]);
+        let break_out = lower_maxwell(&hdr, &break_falloff_code, &cfg).unwrap();
+        let break_color_stores = break_out
+            .program
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|n| {
+                matches!(
+                    n.inst,
+                    Inst::StoreAttr {
+                        attr: AttrId::ColorTarget(0, _),
+                        ..
+                    }
+                )
+            })
+            .count();
+        // 4 stores in the EXIT block at 0x18 + 4 stores in the canonical fall-off Exit block.
+        assert_eq!(break_color_stores, 8);
     }
 }

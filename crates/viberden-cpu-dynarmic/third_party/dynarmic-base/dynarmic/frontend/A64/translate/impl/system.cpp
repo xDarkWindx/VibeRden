@@ -17,8 +17,12 @@ enum class SystemRegisterEncoding : u32 {
     CNTFRQ_EL0 = 0b11'1110'011'000'0000,
     // Counter-timer Physical Count register
     CNTPCT_EL0 = 0b11'1110'011'001'0000,
+    // Counter-timer Virtual Count register
+    CNTVCT_EL0 = 0b11'1110'011'010'0000,
     // Cache Type Register
     CTR_EL0 = 0b11'0000'011'001'0000,
+    // Interrupt Mask Bits
+    DAIF = 0b11'0100'011'001'0010,
     // Data Cache Zero ID register
     DCZID_EL0 = 0b11'0000'011'111'0000,
     // Floating-point Control Register
@@ -186,7 +190,7 @@ bool TranslatorVisitor::MSR_reg(Imm<1> o0, Imm<3> op1, Imm<4> CRn, Imm<4> CRm, I
     default:
         break;
     }
-    UNREACHABLE();
+    return UnallocatedEncoding();
 }
 
 bool TranslatorVisitor::MRS(Imm<1> o0, Imm<3> op1, Imm<4> CRn, Imm<4> CRm, Imm<3> op2, Reg Rt) {
@@ -196,6 +200,7 @@ bool TranslatorVisitor::MRS(Imm<1> o0, Imm<3> op1, Imm<4> CRn, Imm<4> CRm, Imm<3
         X(32, Rt, ir.GetCNTFRQ());
         return true;
     case SystemRegisterEncoding::CNTPCT_EL0:
+    case SystemRegisterEncoding::CNTVCT_EL0:
         // HACK: Ensure that this is the first instruction in the block it's emitted in, so the cycle count is most up-to-date.
         if (!ir.block.instructions.empty() && !options.wall_clock_cntpct) {
             ir.block.CycleCount()--;
@@ -206,6 +211,9 @@ bool TranslatorVisitor::MRS(Imm<1> o0, Imm<3> op1, Imm<4> CRn, Imm<4> CRm, Imm<3
         return true;
     case SystemRegisterEncoding::CTR_EL0:
         X(32, Rt, ir.GetCTR());
+        return true;
+    case SystemRegisterEncoding::DAIF:
+        X(32, Rt, ir.Imm32(0));
         return true;
     case SystemRegisterEncoding::DCZID_EL0:
         X(32, Rt, ir.GetDCZID());
@@ -225,8 +233,10 @@ bool TranslatorVisitor::MRS(Imm<1> o0, Imm<3> op1, Imm<4> CRn, Imm<4> CRm, Imm<3
     case SystemRegisterEncoding::TPIDRRO_EL0:
         X(64, Rt, ir.GetTPIDRRO());
         return true;
+    default:
+        break;
     }
-    UNREACHABLE();
+    return UnallocatedEncoding();
 }
 
 }  // namespace Dynarmic::A64

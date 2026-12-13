@@ -66,6 +66,8 @@ pub mod maxwell3d_reg {
     pub const RT_CONTROL: u16 = 0x0487;
     /// `ZETA_SIZE` base (`0x1228 / 4`: `width`, `height`, `depth`).
     pub const ZETA_SIZE_BASE: u16 = 0x048A;
+    /// `SAMPLER_BINDING` (`0x1234 / 4`: `0 = Independently`, `1 = ViaHeaderBinding`).
+    pub const SAMPLER_BINDING: u16 = 0x048D;
     /// `DEPTH_TEST_ENABLE` (`0x12CC / 4`).
     pub const DEPTH_TEST_ENABLE: u16 = 0x04B3;
     /// `BLEND_PER_TARGET_ENABLED` (`0x12E4 / 4`).
@@ -148,6 +150,8 @@ pub mod maxwell3d_reg {
     pub const BIND_GROUP_STRIDE: u16 = 0x0008;
     /// Offset of `BIND_GROUPS[stage].CONSTANT_BUFFER` (`raw_config`) in 32-bit words (`0x10 / 4`).
     pub const BIND_GROUP_CB_OFFSET: u16 = 0x0004;
+    /// `BINDLESS_TEXTURE_CONST_BUFFER_SLOT` (`0x2608 / 4`).
+    pub const BINDLESS_TEXTURE_CONST_BUFFER_SLOT: u16 = 0x0982;
     /// `SHADOW_SCRATCH[0]` (`0x3400 / 4`).
     pub const SHADOW_SCRATCH_BASE: u16 = 0x0D00;
     /// First MME macro dispatch/argument method (`0x0E00`).
@@ -406,6 +410,10 @@ pub struct Maxwell3dDrawState {
     pub stencil_enable: bool,
     /// Whether RT[0] color write mask is shared across all render targets (`COLOR_MASK_COMMON`, `0x03E4`).
     pub color_mask_common: bool,
+    /// Constant buffer slot carrying bindless texture handles (`BINDLESS_TEXTURE_CONST_BUFFER_SLOT`, `0x0982`).
+    pub bindless_texture_cb_slot: u32,
+    /// Sampler binding mode (`SAMPLER_BINDING`, `0x048D`: `0 = Independently`, `1 = ViaHeaderBinding`).
+    pub sampler_binding: u32,
 }
 
 /// Value-boundary operation kind emitted by [`Maxwell3dEngine`].
@@ -1327,6 +1335,10 @@ impl Maxwell3dEngine {
         let cull_face = self.regs.read(maxwell3d_reg::GL_CULL_FACE);
         let stencil_enable = self.regs.read(maxwell3d_reg::STENCIL_ENABLE) != 0;
         let color_mask_common = self.regs.read(maxwell3d_reg::COLOR_MASK_COMMON) != 0;
+        let bindless_texture_cb_slot = self
+            .regs
+            .read(maxwell3d_reg::BINDLESS_TEXTURE_CONST_BUFFER_SLOT);
+        let sampler_binding = self.regs.read(maxwell3d_reg::SAMPLER_BINDING);
 
         Ok(Maxwell3dDrawState {
             topology,
@@ -1354,6 +1366,8 @@ impl Maxwell3dEngine {
             cull_face,
             stencil_enable,
             color_mask_common,
+            bindless_texture_cb_slot,
+            sampler_binding,
         })
     }
 
@@ -1558,7 +1572,7 @@ impl Maxwell3dEngine {
         let tile_mode = self.regs.read(base.wrapping_add(5));
         let depth = low_u16(self.regs.read(base.wrapping_add(6))).max(1);
         let (layout, byte_len) =
-            decode_surface_footprint(tile_mode, width, height, u32::from(depth), bpp)?;
+            decode_surface_footprint(tile_mode, width, height, u32::from(depth), bpp, true)?;
         let range = make_gpu_range("maxwell3d_rt", address, byte_len)?;
         Ok(Some(Maxwell3dRenderTarget {
             slot,
@@ -1602,7 +1616,7 @@ impl Maxwell3dEngine {
             },
         ))?;
         let (layout, byte_len) =
-            decode_surface_footprint(tile_mode, width, height, u32::from(depth), bpp)?;
+            decode_surface_footprint(tile_mode, width, height, u32::from(depth), bpp, false)?;
         let range = make_gpu_range("maxwell3d_zeta", address, byte_len)?;
         Ok(Some(Maxwell3dZetaTarget {
             address,
@@ -1636,10 +1650,20 @@ fn decode_surface_footprint(
     height: u32,
     depth: u32,
     bpp: u32,
+    linear_width_is_pitch: bool,
 ) -> Result<(Maxwell3dSurfaceLayout, ByteLen), MaxwellFrontError> {
     let is_pitch_linear = (tile_mode.wrapping_shr(12) & 1) != 0;
     if is_pitch_linear {
-        let total = u64::from(width).checked_mul(u64::from(height)).ok_or(
+        let row_bytes = if linear_width_is_pitch {
+            width
+        } else {
+            width
+                .checked_mul(bpp)
+                .ok_or(MaxwellFrontError::InvalidEngineConfig(
+                    "surface row byte width overflow",
+                ))?
+        };
+        let total = u64::from(row_bytes).checked_mul(u64::from(height)).ok_or(
             MaxwellFrontError::InvalidEngineConfig("linear surface footprint overflow"),
         )?;
         return Ok((Maxwell3dSurfaceLayout::Linear, ByteLen::new(total)));

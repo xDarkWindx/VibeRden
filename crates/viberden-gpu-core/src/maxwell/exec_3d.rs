@@ -202,6 +202,10 @@ pub struct Maxwell3dDrawSnapshot {
     pub stencil_enable: bool,
     /// Whether RT[0] color write mask is shared across all render targets (`COLOR_MASK_COMMON`, `0x03E4`).
     pub color_mask_common: bool,
+    /// Constant buffer slot carrying bindless texture handles (`BINDLESS_TEXTURE_CONST_BUFFER_SLOT`, `0x0982`).
+    pub bindless_texture_cb_slot: u32,
+    /// Sampler binding mode (`SAMPLER_BINDING`, `0x048D`: `0 = Independently`, `1 = ViaHeaderBinding`).
+    pub sampler_binding: u32,
 }
 
 /// Executes an inline `CONST_BUFFER_DATA` 32-bit LE write into `bus`, failing closed on null VA,
@@ -359,6 +363,8 @@ fn build_draw_snapshot_common(
         cull_face: state.cull_face,
         stencil_enable: state.stencil_enable,
         color_mask_common: state.color_mask_common,
+        bindless_texture_cb_slot: state.bindless_texture_cb_slot,
+        sampler_binding: state.sampler_binding,
     })
 }
 
@@ -1669,5 +1675,100 @@ mod tests {
         assert_eq!(d3.cull_face, 0x0408);
         assert!(d3.stencil_enable);
         assert!(!d3.color_mask_common);
+    }
+
+    #[test]
+    fn draw_snapshot_propagates_bindless_texture_cb_slot_and_sampler_binding() {
+        let mut bus = SparseBus::default();
+        let pb_va = 0x0010_0000_u64;
+        let mut w = Vec::new();
+        bind_3d(&mut w);
+
+        // Draw 0: default register state (both 0).
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut w, 0, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_END, 0);
+
+        // Draw 1: set bindless_texture_cb_slot = 2 and sampler_binding = 1 (ViaHeaderBinding).
+        push_one(
+            &mut w,
+            0,
+            maxwell3d_reg::BINDLESS_TEXTURE_CONST_BUFFER_SLOT,
+            2,
+        );
+        push_one(&mut w, 0, maxwell3d_reg::SAMPLER_BINDING, 1);
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_END, 0);
+
+        bus.write_words(pb_va, &w);
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let mut sink = Recording3dSink::default();
+        let stats = exec
+            .submit_gpfifo_with_3d_sink(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(pb_va, w.len())],
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(stats.draws_3d, 2);
+        assert_eq!(sink.draws.len(), 2);
+
+        assert_eq!(sink.draws[0].bindless_texture_cb_slot, 0);
+        assert_eq!(sink.draws[0].sampler_binding, 0);
+
+        assert_eq!(sink.draws[1].bindless_texture_cb_slot, 2);
+        assert_eq!(sink.draws[1].sampler_binding, 1);
+    }
+
+    #[test]
+    fn linear_zeta_uses_pixel_width_times_bpp_while_linear_rt_uses_pitch_bytes() {
+        let mut bus = SparseBus::default();
+        let pb_va = 0x0010_0000_u64;
+        let mut w = Vec::new();
+        bind_3d(&mut w);
+
+        // Pitch-linear RT[0]: RGBA8 (0xD5, 4 bpp), width = 64 pitch bytes, height = 8 -> 64 * 8 = 512.
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE, 0);
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE + 1, 0x0030_0000);
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE + 2, 64);
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE + 3, 8);
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE + 4, 0xD5);
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE + 5, 1 << 12);
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE + 6, 1);
+        push_one(&mut w, 0, maxwell3d_reg::RT_CONTROL, 1);
+
+        // Pitch-linear ZETA: Z32_FLOAT (0x0A, 4 bpp), width = 16 pixels, height = 8 -> 16 * 4 * 8 = 512.
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_BASE, 0);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_BASE + 1, 0x0040_0000);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_BASE + 2, 0x0A);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_BASE + 3, 1 << 12);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_SIZE_BASE, 16);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_SIZE_BASE + 1, 8);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_SIZE_BASE + 2, 1);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_ENABLE, 1);
+
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut w, 0, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_END, 0);
+
+        bus.write_words(pb_va, &w);
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let mut sink = Recording3dSink::default();
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(pb_va, w.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+
+        assert_eq!(sink.draws.len(), 1);
+        let rt0 = sink.draws[0].rt0.unwrap();
+        assert_eq!(rt0.layout, Maxwell3dSurfaceLayout::Linear);
+        assert_eq!(rt0.range.len(), ByteLen::new(64 * 8));
+
+        let zeta = sink.draws[0].zeta.unwrap();
+        assert_eq!(zeta.layout, Maxwell3dSurfaceLayout::Linear);
+        assert_eq!(zeta.range.len(), ByteLen::new(16 * 4 * 8));
     }
 }

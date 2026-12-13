@@ -590,23 +590,34 @@ where
             self.drain_icache()?;
 
             // Step 6: Mandatory dispatch of already-produced `HaltReason` BEFORE post-check.
-            if let Some(stop_reason) = self.dispatch_halt(halt, next_handle)? {
+            if let Some(stop_reason) = self.dispatch_halt(halt, next_handle, selected_core)? {
                 return Ok(self.build_report(stop_reason, total_steps));
             }
 
-            // Rotate round-robin core cursor whenever quantum reached 0 (even across `Svc`!).
-            let quantum_expired = self
-                .threads
-                .get(&next_handle)
-                .is_some_and(|ts| ts.remaining_quantum == 0);
-            if quantum_expired {
-                let core_count = self.kernel.scheduler().core_count().max(1);
-                let next_cursor = selected_core.saturating_add(1);
-                self.next_core_cursor = if next_cursor >= core_count {
-                    0
-                } else {
-                    next_cursor
-                };
+            // If an SVC preempted or yielded on `selected_core` to a different running thread,
+            // immediately switch to `selected_core` on the next iteration before rotating.
+            let preempted_on_core = self
+                .kernel
+                .scheduler()
+                .running_thread(selected_core)
+                .is_some_and(|h| h != next_handle);
+            if preempted_on_core {
+                self.next_core_cursor = selected_core;
+            } else {
+                // Rotate round-robin core cursor whenever quantum reached 0 (even across `Svc`!).
+                let quantum_expired = self
+                    .threads
+                    .get(&next_handle)
+                    .is_some_and(|ts| ts.remaining_quantum == 0);
+                if quantum_expired {
+                    let core_count = self.kernel.scheduler().core_count().max(1);
+                    let next_cursor = selected_core.saturating_add(1);
+                    self.next_core_cursor = if next_cursor >= core_count {
+                        0
+                    } else {
+                        next_cursor
+                    };
+                }
             }
 
             // Post-check `max_steps` ONLY after dispatching the already-produced `HaltReason`.
@@ -750,10 +761,11 @@ where
         &mut self,
         halt: HaltReason,
         caller: KernelObjectHandle,
+        selected_core: u8,
     ) -> Result<Option<StopReason>, RunnerError> {
         match halt {
             HaltReason::TicksExhausted | HaltReason::StepComplete => Ok(None),
-            HaltReason::Svc { imm } => self.handle_svc_halt(imm, caller),
+            HaltReason::Svc { imm } => self.handle_svc_halt(imm, caller, selected_core),
             HaltReason::Breakpoint { pc, imm } => {
                 let _ = self.ipc.gaps_mut().mark_last_causal();
                 Ok(Some(StopReason::Breakpoint { pc, imm }))
@@ -797,6 +809,7 @@ where
         &mut self,
         imm: u16,
         caller: KernelObjectHandle,
+        selected_core: u8,
     ) -> Result<Option<StopReason>, RunnerError> {
         // Architectural rule 3 (`docs/architecture.md §6.1`): clear exclusive monitor on SVC.
         self.core.clear_exclusive_state(&mut self.env)?;
@@ -883,7 +896,10 @@ where
             .and_then(KObject::as_thread)
             .map(|t| t.state);
 
-        if current_state == Some(ThreadState::Running) {
+        let still_on_selected_core =
+            self.kernel.scheduler().running_thread(selected_core) == Some(caller);
+
+        if still_on_selected_core {
             self.core.set_context(&ctx)?;
         } else {
             self.active_thread = None;
@@ -2907,5 +2923,86 @@ mod tests {
         let rep4 = m4.run_until_stop(2).unwrap();
         assert_eq!(rep4.stop_reason, StopReason::StepLimitReached);
         assert_eq!(rep4.total_steps, 4);
+    }
+
+    #[test]
+    fn start_thread_higher_priority_preempts_caller_immediately_on_selected_core() {
+        let main_entry = GuestVAddr::new(HOS_ASLR_START_39);
+        let child_entry = GuestVAddr::new(HOS_ASLR_START_39 + 0x100);
+        let mut env = MockRunnerEnv::new();
+        // Main calls svcStartThread(X0 = child_gh), then immediately svcExitProcess.
+        env.load_code(main_entry, &[op_svc(0x09), op_svc(0x07)]);
+        // Child executes NOP then svcExitThread.
+        env.load_code(child_entry, &[OP_NOP, op_svc(0x0A)]);
+
+        let (mut m, main_h) = build_machine(main_entry, env, RunnerConfig::default());
+        // Move main thread onto core 1 with multi-core affinity (0b1111) so preemption by a
+        // higher-priority child on core 1 migrates main onto core 0.
+        assert_eq!(
+            m.kernel_mut()
+                .dispatch_svc(
+                    main_h,
+                    SvcRequest::SetThreadCoreMask {
+                        handle: crate::handle_table::PSEUDO_HANDLE_CURRENT_THREAD,
+                        ideal_core: 1,
+                        affinity_mask: 0b1111,
+                    },
+                    None,
+                )
+                .result,
+            ResultCode::SUCCESS
+        );
+        // Move main to core 1 via YieldWithCoreMigration (-1).
+        assert_eq!(
+            m.kernel_mut()
+                .dispatch_svc(main_h, SvcRequest::SleepThread { timeout_ns: -1 }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(m.kernel().scheduler().running_thread(1), Some(main_h));
+
+        let child_tls = GuestVAddr::new(m.thread_state(main_h).unwrap().tls_va.get() + 0x200);
+        let child_create = m.kernel_mut().dispatch_svc(
+            main_h,
+            SvcRequest::CreateThread(ThreadCreateParams {
+                entry: child_entry,
+                arg: 0,
+                stack_top: GuestVAddr::new(0x1000_0000),
+                tls_addr: child_tls,
+                priority: 20,
+                ideal_core: 1,
+                affinity_mask: 0,
+            }),
+            None,
+        );
+        let SvcPayload::Handle(child_gh) = child_create.payload else {
+            panic!("child creation failed");
+        };
+        let child_obj = m
+            .kernel()
+            .handle_table()
+            .resolve_without_pseudo(child_gh.raw())
+            .unwrap();
+        let child_ctx = CpuContext {
+            pc: child_entry,
+            sp: 0x1000_0000,
+            tpidrro_el0: child_tls.get(),
+            ..CpuContext::default()
+        };
+        m.register_thread(child_obj, child_ctx, child_tls);
+
+        // Pass child_gh in main's X0 for svcStartThread.
+        let mut main_ctx = m.thread_state(main_h).unwrap().ctx.clone();
+        let _ = main_ctx.set_gpr(0, u64::from(child_gh.raw()));
+        m.register_thread(main_h, main_ctx, m.thread_state(main_h).unwrap().tls_va);
+
+        // Child must run and complete svcExitThread BEFORE main executes svcExitProcess, even
+        // though main migrated to core 0 (lower core index than core 1).
+        m.kernel_mut().reset_svc_counts();
+        let report = m.run_until_stop(16).unwrap();
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+        assert_eq!(report.svc_histogram.get(&0x09).copied(), Some(1));
+        assert_eq!(report.svc_histogram.get(&0x0A).copied(), Some(1));
+        assert_eq!(report.svc_histogram.get(&0x07).copied(), Some(1));
     }
 }

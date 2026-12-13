@@ -25,6 +25,9 @@ use crate::ipc::{
 };
 use crate::result::ResultCode;
 
+/// Diagnostic mode label describing the Phase 1 headless `BufferQueue` consumer policy.
+pub const HEADLESS_BUFFER_QUEUE_MODE: &str = "headless-auto-recycle";
+
 /// Default display identifier (`"Default"`).
 pub const DEFAULT_DISPLAY_ID: u64 = 1;
 /// Byte size of Horizon OS `vi::DisplayInfo` (`0x60`).
@@ -541,10 +544,14 @@ impl BinderBufferQueue {
     /// Dispatches an `IGraphicBufferProducer` parcel transaction and returns the serialized reply.
     #[must_use]
     pub fn transact(&mut self, code: u32, parcel_data: &[u8]) -> Vec<u8> {
+        self.transact_with_status(code, parcel_data).0
+    }
+
+    fn transact_with_status(&mut self, code: u32, parcel_data: &[u8]) -> (Vec<u8>, BinderStatus) {
         let mut out = OutputParcel::new();
         let Some(mut parcel) = InputParcel::parse(parcel_data) else {
             out.write_i32(BinderStatus::BadValue as i32);
-            return out.serialize();
+            return (out.serialize(), BinderStatus::BadValue);
         };
 
         let status = match code {
@@ -562,7 +569,7 @@ impl BinderBufferQueue {
         };
 
         out.write_i32(status as i32);
-        out.serialize()
+        (out.serialize(), status)
     }
 
     fn slot_index(slot: i32) -> Option<usize> {
@@ -963,6 +970,7 @@ pub struct ViState {
     next_layer_id: u64,
     binders: BTreeMap<i32, BinderBufferQueue>,
     next_binder_id: i32,
+    total_queued_frames: u64,
 }
 
 impl Default for ViState {
@@ -992,6 +1000,7 @@ impl ViState {
             next_layer_id: 1,
             binders: BTreeMap::new(),
             next_binder_id: 1,
+            total_queued_frames: 0,
         }
     }
 
@@ -1194,6 +1203,29 @@ impl ViState {
     #[must_use]
     pub fn binder_count(&self) -> usize {
         self.binders.len()
+    }
+
+    /// Returns the monotonic count of frames queued across all layers in this session
+    /// (preserved even after layers are destroyed).
+    #[must_use]
+    pub const fn total_queued_frames(&self) -> u64 {
+        self.total_queued_frames
+    }
+
+    /// Dispatches a binder parcel transaction on `binder_id`, updating `total_queued_frames`
+    /// whenever a frame is queued.
+    pub fn transact_binder(
+        &mut self,
+        binder_id: i32,
+        code: u32,
+        parcel_data: &[u8],
+    ) -> Option<(Vec<u8>, BinderStatus)> {
+        let binder = self.binders.get_mut(&binder_id)?;
+        let before = binder.queued_frames();
+        let (reply, status) = binder.transact_with_status(code, parcel_data);
+        let delta = binder.queued_frames().saturating_sub(before);
+        self.total_queued_frames = self.total_queued_frames.saturating_add(delta);
+        Some((reply, status))
     }
 
     fn alloc_layer_id(&mut self) -> Result<u64, ResultCode> {
@@ -2068,7 +2100,21 @@ impl HosBinderDriver {
         }
     }
 
-    fn handle_transact(&self, req: &IpcRequest<'_>, auto_select: bool) -> IpcResponse {
+    fn handle_transact(
+        &self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+        auto_select: bool,
+    ) -> IpcResponse {
+        self.handle_transact_inner(Some(ctx), req, auto_select)
+    }
+
+    fn handle_transact_inner(
+        &self,
+        ctx: Option<&mut IpcContext<'_>>,
+        req: &IpcRequest<'_>,
+        auto_select: bool,
+    ) -> IpcResponse {
         let (Some(binder_id), Some(code), Some(_flags)) = (
             read_i32_le(req.raw_in, 0),
             read_u32_le(req.raw_in, 4),
@@ -2087,15 +2133,20 @@ impl HosBinderDriver {
             req.buffers_a.first().map_or(&[], Vec::as_slice)
         };
 
-        let reply = {
+        let (reply, status) = {
             let Ok(mut guard) = self.state.lock() else {
                 return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
             };
-            let Some(binder) = guard.binder_mut(binder_id) else {
+            let Some(pair) = guard.transact_binder(binder_id, code, in_parcel) else {
                 return IpcResponse::ok();
             };
-            binder.transact(code, in_parcel)
+            pair
         };
+        if status == BinderStatus::InvalidOperation
+            && let Some(ctx) = ctx
+        {
+            ctx.record_binder_unimplemented(code, req);
+        }
 
         let mut out_buffers_b = Vec::new();
         let mut out_buffers_c = Vec::new();
@@ -2205,10 +2256,10 @@ impl ServiceHandler for HosBinderDriver {
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
-            0 => self.handle_transact(req, false),
+            0 => self.handle_transact(ctx, req, false),
             1 => self.handle_adjust_refcount(req),
             2 => self.handle_get_native_handle(ctx, req),
-            3 => self.handle_transact(req, true),
+            3 => self.handle_transact(ctx, req, true),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -4031,7 +4082,7 @@ mod tests {
             move_handles: &[],
             domain_in_objects: &[],
         };
-        let resp_no_out = driver.handle_transact(&empty_out_req, true);
+        let resp_no_out = driver.handle_transact_inner(None, &empty_out_req, true);
         assert_eq!(resp_no_out.out_buffers_b.len(), 0);
         assert_eq!(resp_no_out.out_buffers_c.len(), 0);
 
@@ -4094,5 +4145,158 @@ mod tests {
 
         router.reclaim_session(&mut kernel, binder_sess);
         assert_eq!(kernel.service_ref_count(ev_obj), 0);
+    }
+
+    #[test]
+    fn unknown_binder_transaction_records_gap_and_preserves_causal_pointer() {
+        use crate::ipc::{ServiceGapKey, ServiceGapKind};
+
+        let vi_state = Arc::new(Mutex::new(ViState::new()));
+        let (_, binder_id) = vi_state
+            .lock()
+            .expect("lock")
+            .create_stray_layer(DEFAULT_DISPLAY_ID)
+            .expect("stray layer");
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let st_clone = Arc::clone(&vi_state);
+        router
+            .registry_mut()
+            .register("vi:u", move || {
+                Box::new(ViRootService::with_state(
+                    ViPermission::User,
+                    Arc::clone(&st_clone),
+                ))
+            })
+            .expect("register");
+        let (_, root_sess) = open_direct_session(&mut kernel, &mut router, "vi:u");
+        let mut mem = MockGuestMem::new();
+
+        // GetDisplayService -> GetRelayService (IHOSBinderDriver).
+        let r_ads = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            root_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &0_u32.to_le_bytes()),
+        );
+        let ads_sess = resolve_move_session(&kernel, r_ads.move_handles[0]);
+        let r_binder = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ads_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 100, &[]),
+        );
+        let binder_sess = resolve_move_session(&kernel, r_binder.move_handles[0]);
+
+        let parcel = build_input_parcel(&[]);
+        mem.write_raw(BUF_A0_VA, &parcel);
+        let desc_a = BufferDescriptorABW {
+            size: u64::try_from(parcel.len()).expect("len"),
+            address: BUF_A0_VA,
+            flags: 0,
+        };
+        let desc_b = BufferDescriptorABW {
+            size: 64,
+            address: BUF_B0_VA,
+            flags: 0,
+        };
+
+        for (cmd_id, code) in [(0_u32, 99_u32), (3_u32, 100_u32)] {
+            let mut raw = [0u8; 12];
+            write_bytes_at(&mut raw, 0, &binder_id.to_le_bytes());
+            write_bytes_at(&mut raw, 4, &code.to_le_bytes());
+            let resp = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                binder_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[desc_a], &[desc_b], &[], cmd_id, &raw),
+            );
+            assert_eq!(resp.result, ResultCode::SUCCESS);
+            let reply = mem.read_raw(BUF_B0_VA, 20);
+            assert_eq!(
+                read_i32_le(&reply, PARCEL_HEADER_SIZE),
+                Some(BinderStatus::InvalidOperation as i32)
+            );
+        }
+
+        // Causal pointer must survive CMIF ResultCode::SUCCESS and mark code 100.
+        assert!(router.mark_last_causal());
+        let key_99 = ServiceGapKey {
+            service_name: String::from("vi:u:binder"),
+            cmd_id: 99,
+            gap_kind: ServiceGapKind::UnimplementedCommand,
+        };
+        let key_100 = ServiceGapKey {
+            service_name: String::from("vi:u:binder"),
+            cmd_id: 100,
+            gap_kind: ServiceGapKind::UnimplementedCommand,
+        };
+        let e99 = router.gaps().get(&key_99).expect("gap 99");
+        assert_eq!(e99.hit_count, 1);
+        assert!(!e99.triggered_fault_or_break);
+        assert!(e99.wire_summary.is_some());
+
+        let e100 = router.gaps().get(&key_100).expect("gap 100");
+        assert_eq!(e100.hit_count, 1);
+        assert!(e100.triggered_fault_or_break);
+    }
+
+    #[test]
+    fn vi_state_total_queued_frames_preserved_across_layer_destruction() {
+        assert_eq!(HEADLESS_BUFFER_QUEUE_MODE, "headless-auto-recycle");
+
+        let mut state = ViState::new();
+        assert_eq!(state.total_queued_frames(), 0);
+        let (layer_id, binder_id) = state
+            .create_stray_layer(DEFAULT_DISPLAY_ID)
+            .expect("stray layer");
+
+        // Dequeue (code 3) -> RequestBuffer (code 1) -> QueueBuffer (code 7) twice.
+        let mut deq_body = Vec::new();
+        for w in [0_u32, 0, 0, 0, 0] {
+            deq_body.extend_from_slice(&w.to_le_bytes());
+        }
+        let deq_parcel = build_input_parcel(&deq_body);
+
+        for expected_total in 1_u64..=2 {
+            let (deq_reply, _) = state
+                .transact_binder(binder_id, 3, &deq_parcel)
+                .expect("dequeue");
+            let slot = read_i32_le(&deq_reply, PARCEL_HEADER_SIZE).expect("slot");
+
+            let req_parcel = build_input_parcel(&slot.to_le_bytes());
+            let (_, req_status) = state
+                .transact_binder(binder_id, 1, &req_parcel)
+                .expect("request");
+            assert_eq!(req_status, BinderStatus::NoError);
+
+            let mut q_body = Vec::new();
+            q_body.extend_from_slice(&slot.to_le_bytes());
+            q_body.extend_from_slice(
+                &u32::try_from(QUEUE_BUFFER_INPUT_SIZE)
+                    .expect("size")
+                    .to_le_bytes(),
+            );
+            q_body.extend_from_slice(&0_u32.to_le_bytes()); // fd_count
+            q_body.extend_from_slice(&[0u8; QUEUE_BUFFER_INPUT_SIZE]);
+            let q_parcel = build_input_parcel(&q_body);
+            let (_, q_status) = state
+                .transact_binder(binder_id, 7, &q_parcel)
+                .expect("queue");
+            assert_eq!(q_status, BinderStatus::NoError);
+            assert_eq!(state.total_queued_frames(), expected_total);
+        }
+
+        // Destroying the layer removes its binder queue, but monotonic total_queued_frames stays 2.
+        state.destroy_stray_layer(layer_id).expect("destroy");
+        assert_eq!(state.binder_count(), 0);
+        assert_eq!(state.total_queued_frames(), 2);
     }
 }

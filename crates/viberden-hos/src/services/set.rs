@@ -6,6 +6,8 @@
 //! - [`SettingsServer`] (`set::ISettingsServer`): `GetLanguageCode` (0),
 //!   `GetAvailableLanguageCodes` (1), `GetRegionCode` (4).
 
+use std::sync::{Arc, Mutex};
+
 use crate::ipc::{
     IpcContext, IpcRequest, IpcResponse, ServiceCmdMeta, ServiceCmdStatus, ServiceHandler,
 };
@@ -19,6 +21,15 @@ pub const SERIAL_NUMBER_SIZE: usize = 0x18;
 pub const PRE_4_0_MAX_LANGUAGE_CODES: usize = 15;
 /// Canonical `"en-US"` 8-byte Horizon OS language code (`0x0000_0053_552D_6E65`).
 pub const LANG_EN_US: u64 = 0x0000_0053_552D_6E65;
+/// Settings module `ResultInvalidLanguage` (`module = 105, desc = 625`).
+pub const SET_INVALID_LANGUAGE: ResultCode = match ResultCode::from_parts(105, 625) {
+    Some(rc) => rc,
+    None => ResultCode::KERNEL_INVALID_ARGUMENT,
+};
+/// Default keyboard layout (`EnglishUs = 1`).
+pub const DEFAULT_KEYBOARD_LAYOUT: u32 = 1;
+/// Maximum valid `KeyboardLayout` discriminant (`ChineseTraditional = 14`).
+const MAX_KEYBOARD_LAYOUT: u32 = 14;
 
 /// Canonical Horizon OS available language codes (first 15 match pre-4.0 `GetAvailableLanguageCodes`).
 pub const AVAILABLE_LANGUAGE_CODES: &[u64; 17] = &[
@@ -45,7 +56,7 @@ const fn encode_lang_code(bytes: [u8; 8]) -> u64 {
     u64::from_le_bytes(bytes)
 }
 
-/// Horizon OS UI color theme (`set:sys::GetColorSetId`).
+/// Horizon OS UI color theme (`set:sys::GetColorSetId` / `SetColorSetId`).
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ColorSetId {
@@ -53,6 +64,18 @@ pub enum ColorSetId {
     BasicWhite = 0,
     /// Dark theme (`1`).
     BasicBlack = 1,
+}
+
+impl ColorSetId {
+    /// Decodes a raw `u32` wire value into [`ColorSetId`].
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::BasicWhite),
+            1 => Some(Self::BasicBlack),
+            _ => None,
+        }
+    }
 }
 
 /// Horizon OS system region code (`set::GetRegionCode`).
@@ -159,13 +182,78 @@ pub const SET_SYS_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 7,
+        name: "GetLockScreenFlag",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 8,
+        name: "SetLockScreenFlag",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 23,
         name: "GetColorSetId",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 24,
+        name: "SetColorSetId",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 35,
+        name: "GetVibrationMasterVolume",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 36,
+        name: "SetVibrationMasterVolume",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 45,
+        name: "GetSpeakerAutoMuteFlag",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 46,
+        name: "SetSpeakerAutoMuteFlag",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 47,
+        name: "GetQuestFlag",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 48,
+        name: "SetQuestFlag",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 68,
         name: "GetSerialNumber",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 99,
+        name: "GetBatteryPercentageFlag",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 100,
+        name: "SetBatteryPercentageFlag",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 136,
+        name: "GetKeyboardLayout",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 137,
+        name: "SetKeyboardLayout",
         status: ServiceCmdStatus::Implemented,
     },
 ];
@@ -183,17 +271,78 @@ pub const SET_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 2,
+        name: "MakeLanguageCode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "GetAvailableLanguageCodeCount",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 4,
         name: "GetRegionCode",
         status: ServiceCmdStatus::Implemented,
     },
+    ServiceCmdMeta {
+        cmd_id: 5,
+        name: "GetAvailableLanguageCodes2",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 6,
+        name: "GetAvailableLanguageCodeCount2",
+        status: ServiceCmdStatus::Implemented,
+    },
 ];
+
+/// Mutable per-session `set:sys` settings state shared across `set:sys` client sessions.
+#[derive(Debug, Clone)]
+pub struct SystemSettingsState {
+    /// Active UI color theme (`BasicBlack` by default).
+    pub color_set: ColorSetId,
+    /// Lock screen enabled flag.
+    pub lock_screen_flag: bool,
+    /// Master vibration volume (`0.0..=1.0`, default `1.0`).
+    pub vibration_master_volume: f32,
+    /// Speaker auto-mute on headphone removal flag.
+    pub speaker_auto_mute_flag: bool,
+    /// Retail (`0`) vs kiosk (`1`) quest flag.
+    pub quest_flag: u8,
+    /// Show battery percentage flag.
+    pub battery_percentage_flag: bool,
+    /// Active keyboard layout discriminant (`DEFAULT_KEYBOARD_LAYOUT = 1`).
+    pub keyboard_layout: u32,
+}
+
+impl Default for SystemSettingsState {
+    fn default() -> Self {
+        Self::new(ColorSetId::BasicBlack)
+    }
+}
+
+impl SystemSettingsState {
+    /// Creates a deterministic default [`SystemSettingsState`] with the given initial `color_set`.
+    #[must_use]
+    pub const fn new(color_set: ColorSetId) -> Self {
+        Self {
+            color_set,
+            lock_screen_flag: false,
+            vibration_master_volume: 1.0,
+            speaker_auto_mute_flag: false,
+            quest_flag: 0,
+            battery_percentage_flag: true,
+            keyboard_layout: DEFAULT_KEYBOARD_LAYOUT,
+        }
+    }
+}
 
 /// Horizon OS `set:sys::ISystemSettingsServer` service handler.
 #[derive(Debug, Clone)]
 pub struct SystemSettingsServer {
     firmware: FirmwareVersion,
-    color_set: ColorSetId,
+    state: Arc<Mutex<SystemSettingsState>>,
     serial_number: [u8; SERIAL_NUMBER_SIZE],
 }
 
@@ -217,11 +366,25 @@ impl SystemSettingsServer {
     /// Creates a `set:sys` server with explicit firmware version, color set, and serial string.
     #[must_use]
     pub fn with_config(firmware: FirmwareVersion, color_set: ColorSetId, serial: &str) -> Self {
+        Self::with_shared_state(
+            firmware,
+            Arc::new(Mutex::new(SystemSettingsState::new(color_set))),
+            serial,
+        )
+    }
+
+    /// Creates a `set:sys` server sharing mutable `state` across sessions.
+    #[must_use]
+    pub fn with_shared_state(
+        firmware: FirmwareVersion,
+        state: Arc<Mutex<SystemSettingsState>>,
+        serial: &str,
+    ) -> Self {
         let mut serial_number = [0u8; SERIAL_NUMBER_SIZE];
         write_padded_ascii(&mut serial_number, 0, SERIAL_NUMBER_SIZE, serial);
         Self {
             firmware,
-            color_set,
+            state,
             serial_number,
         }
     }
@@ -247,6 +410,84 @@ impl SystemSettingsServer {
             always_move_handles: false,
         }
     }
+    fn handle_get_flag(&self, get: impl FnOnce(&SystemSettingsState) -> u8) -> IpcResponse {
+        let Ok(guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        IpcResponse::ok_raw(vec![get(&guard)])
+    }
+
+    fn handle_set_bool_flag(
+        &self,
+        req: &IpcRequest<'_>,
+        set: impl FnOnce(&mut SystemSettingsState, bool),
+    ) -> IpcResponse {
+        let Some(&flag) = req.raw_in.first() else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(mut guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        set(&mut guard, flag != 0);
+        IpcResponse::ok()
+    }
+
+    fn handle_set_color_set_id(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(raw) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(color_set) = ColorSetId::from_raw(raw) else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+        };
+        let Ok(mut guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        guard.color_set = color_set;
+        IpcResponse::ok()
+    }
+
+    fn handle_set_vibration_volume(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(bits) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let volume = f32::from_bits(bits);
+        if !volume.is_finite() {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_ARGUMENT);
+        }
+        let Ok(mut guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        guard.vibration_master_volume = volume;
+        IpcResponse::ok()
+    }
+
+    fn handle_set_quest_flag(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(&flag) = req.raw_in.first() else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        if flag > 1 {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+        }
+        let Ok(mut guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        guard.quest_flag = flag;
+        IpcResponse::ok()
+    }
+
+    fn handle_set_keyboard_layout(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(layout) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        if layout > MAX_KEYBOARD_LAYOUT {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+        }
+        let Ok(mut guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        guard.keyboard_layout = layout;
+        IpcResponse::ok()
+    }
 }
 
 impl ServiceHandler for SystemSettingsServer {
@@ -266,8 +507,30 @@ impl ServiceHandler for SystemSettingsServer {
         match req.cmd_id {
             3 => self.handle_get_firmware_version(req, true),
             4 => self.handle_get_firmware_version(req, false),
-            23 => IpcResponse::ok_raw((self.color_set as u32).to_le_bytes().to_vec()),
+            7 => self.handle_get_flag(|s| u8::from(s.lock_screen_flag)),
+            8 => self.handle_set_bool_flag(req, |s, v| s.lock_screen_flag = v),
+            23 => match self.state.lock() {
+                Ok(g) => IpcResponse::ok_raw((g.color_set as u32).to_le_bytes().to_vec()),
+                Err(_) => IpcResponse::err(ResultCode::KERNEL_INVALID_STATE),
+            },
+            24 => self.handle_set_color_set_id(req),
+            35 => match self.state.lock() {
+                Ok(g) => IpcResponse::ok_raw(g.vibration_master_volume.to_le_bytes().to_vec()),
+                Err(_) => IpcResponse::err(ResultCode::KERNEL_INVALID_STATE),
+            },
+            36 => self.handle_set_vibration_volume(req),
+            45 => self.handle_get_flag(|s| u8::from(s.speaker_auto_mute_flag)),
+            46 => self.handle_set_bool_flag(req, |s, v| s.speaker_auto_mute_flag = v),
+            47 => self.handle_get_flag(|s| s.quest_flag),
+            48 => self.handle_set_quest_flag(req),
             68 => IpcResponse::ok_raw(self.serial_number.to_vec()),
+            99 => self.handle_get_flag(|s| u8::from(s.battery_percentage_flag)),
+            100 => self.handle_set_bool_flag(req, |s, v| s.battery_percentage_flag = v),
+            136 => match self.state.lock() {
+                Ok(g) => IpcResponse::ok_raw(g.keyboard_layout.to_le_bytes().to_vec()),
+                Err(_) => IpcResponse::err(ResultCode::KERNEL_INVALID_STATE),
+            },
+            137 => self.handle_set_keyboard_layout(req),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -335,6 +598,47 @@ impl SettingsServer {
             always_move_handles: false,
         }
     }
+
+    fn handle_make_language_code(req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(raw_lang) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(idx) = usize::try_from(raw_lang) else {
+            return IpcResponse::err(SET_INVALID_LANGUAGE);
+        };
+        let Some(&code) = AVAILABLE_LANGUAGE_CODES.get(idx) else {
+            return IpcResponse::err(SET_INVALID_LANGUAGE);
+        };
+        IpcResponse::ok_raw(code.to_le_bytes().to_vec())
+    }
+
+    fn handle_get_available_language_codes2(req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(&cap) = req.buffer_b_lens.first() else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let max_slots = cap / 8;
+        let count = max_slots.min(AVAILABLE_LANGUAGE_CODES.len());
+        let Some(byte_len) = count.checked_mul(8) else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        };
+        let mut out_buf = Vec::with_capacity(byte_len);
+        if let Some(codes) = AVAILABLE_LANGUAGE_CODES.get(..count) {
+            for &code in codes {
+                out_buf.extend_from_slice(&code.to_le_bytes());
+            }
+        }
+        let Ok(count_i32) = i32::try_from(count) else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        };
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: count_i32.to_le_bytes().to_vec(),
+            out_buffers_b: vec![(0, out_buf)],
+            out_buffers_c: Vec::new(),
+            out_objects: Vec::new(),
+            always_move_handles: false,
+        }
+    }
 }
 
 impl ServiceHandler for SettingsServer {
@@ -354,13 +658,30 @@ impl ServiceHandler for SettingsServer {
         match req.cmd_id {
             0 => IpcResponse::ok_raw(self.language_code.to_le_bytes().to_vec()),
             1 => Self::handle_get_available_language_codes(req),
+            2 => Self::handle_make_language_code(req),
+            3 => {
+                let count = i32::try_from(PRE_4_0_MAX_LANGUAGE_CODES).unwrap_or(15);
+                IpcResponse::ok_raw(count.to_le_bytes().to_vec())
+            }
             4 => IpcResponse::ok_raw((self.region_code as u32).to_le_bytes().to_vec()),
+            5 => Self::handle_get_available_language_codes2(req),
+            6 => {
+                let count = i32::try_from(AVAILABLE_LANGUAGE_CODES.len()).unwrap_or(17);
+                IpcResponse::ok_raw(count.to_le_bytes().to_vec())
+            }
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
             }
         }
     }
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
 }
 
 #[cfg(test)]
@@ -446,6 +767,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers all set::ISettingsServer language and region commands"
+    )]
     fn set_language_available_codes_and_region() {
         let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
         let mut router = IpcRouter::new().expect("router");
@@ -501,6 +826,261 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes(resp.raw_out[..4].try_into().expect("u32")),
             SystemRegionCode::Usa as u32
+        );
+
+        // Cmd 2 MakeLanguageCode (1 -> en-US, out-of-range -> SET_INVALID_LANGUAGE).
+        let mk_ok = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &1_u32.to_le_bytes()),
+        );
+        assert_eq!(mk_ok.result, ResultCode::SUCCESS);
+        assert_eq!(
+            u64::from_le_bytes(mk_ok.raw_out[..8].try_into().expect("u64")),
+            LANG_EN_US
+        );
+        let mk_bad = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &99_u32.to_le_bytes()),
+        );
+        assert_eq!(mk_bad.result, SET_INVALID_LANGUAGE);
+
+        // Cmd 3 GetAvailableLanguageCodeCount -> 15; Cmd 6 GetAvailableLanguageCodeCount2 -> 17.
+        let cnt1 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &[]),
+        );
+        assert_eq!(cnt1.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i32::from_le_bytes(cnt1.raw_out[..4].try_into().expect("i32")),
+            15
+        );
+        let cnt2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 6, &[]),
+        );
+        assert_eq!(cnt2.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i32::from_le_bytes(cnt2.raw_out[..4].try_into().expect("i32")),
+            17
+        );
+
+        // Cmd 5 GetAvailableLanguageCodes2 uses Buffer B and returns all 17 codes.
+        let b_desc = crate::ipc::wire::BufferDescriptorABW {
+            address: crate::services::test_harness::BUF_B0_VA,
+            size: 20 * 8,
+            flags: 0,
+        };
+        let codes2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[b_desc], &[], 5, &[]),
+        );
+        assert_eq!(codes2.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i32::from_le_bytes(codes2.raw_out[..4].try_into().expect("i32")),
+            17
+        );
+        let raw_codes2 = mem.read_raw(crate::services::test_harness::BUF_B0_VA, 17 * 8);
+        assert_eq!(
+            u64::from_le_bytes(raw_codes2[8..16].try_into().expect("u64")),
+            LANG_EN_US
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers all set:sys mutable settings roundtrips and validation"
+    )]
+    fn set_sys_mutable_settings_roundtrip_and_validation() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let shared = Arc::new(Mutex::new(SystemSettingsState::default()));
+        let s = Arc::clone(&shared);
+        router
+            .registry_mut()
+            .register("set:sys", move || {
+                Box::new(SystemSettingsServer::with_shared_state(
+                    FirmwareVersion::default(),
+                    Arc::clone(&s),
+                    "XAW10000000000",
+                ))
+            })
+            .expect("register set:sys");
+        let (_gh, sess) = open_direct_session(&mut kernel, &mut router, "set:sys");
+        let mut mem = MockGuestMem::new();
+
+        // SetColorSetId (24) -> BasicWhite (0), invalid (2) rejected.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 24, &0_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let c = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 23, &[]),
+        );
+        assert_eq!(
+            u32::from_le_bytes(c.raw_out[..4].try_into().expect("u32")),
+            0
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 24, &2_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_ENUM_VALUE
+        );
+
+        // KeyboardLayout (136/137), VibrationMasterVolume (35/36), LockScreen (7/8),
+        // AutoMute (45/46), QuestFlag (47/48), BatteryPercentage (99/100).
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 137, &4_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let kb = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 136, &[]),
+        );
+        assert_eq!(
+            u32::from_le_bytes(kb.raw_out[..4].try_into().expect("u32")),
+            4
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 137, &99_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_ENUM_VALUE
+        );
+
+        let half: f32 = 0.5;
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 36, &half.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let vib = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 35, &[]),
+        );
+        assert_eq!(
+            u32::from_le_bytes(vib.raw_out[..4].try_into().expect("u32")),
+            half.to_bits()
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 36, &f32::NAN.to_le_bytes()),
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_ARGUMENT
+        );
+
+        for (get_cmd, set_cmd, val) in
+            [(7_u32, 8_u32, 1_u8), (45, 46, 1), (47, 48, 1), (99, 100, 0)]
+        {
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], set_cmd, &[val]),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+            let got = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], get_cmd, &[]),
+            );
+            assert_eq!(got.result, ResultCode::SUCCESS);
+            assert_eq!(got.raw_out[0], val);
+        }
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 48, &[2_u8]),
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_ENUM_VALUE
         );
     }
 }

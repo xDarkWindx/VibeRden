@@ -25,25 +25,34 @@ pub use fsp_srv::{
     DIRECTORY_ENTRY_SIZE, DIRECTORY_ENTRY_SIZE_OFFSET, DIRECTORY_ENTRY_TYPE_OFFSET,
     DirectoryHandle, FileHandle, FileSystem, FileSystemProxy, OpenDirTracker,
 };
-pub use hid::{AppletResource, HID_SHARED_MEMORY_SIZE, HidServer};
+pub use hid::{
+    AppletResource, HID_LIFO_TOTAL_BUFFER_COUNT, HID_NPAD_ATOMIC_STORAGE_SIZE,
+    HID_NPAD_ENTRY_COUNT, HID_NPAD_ENTRY_STRIDE, HID_NPAD_FIRST_LIFO_OFFSET,
+    HID_NPAD_GENERIC_LIFO_COUNT, HID_NPAD_GENERIC_LIFO_SIZE, HID_NPAD_SHM_OFFSET,
+    HID_SHARED_MEMORY_SIZE, HidServer, encode_hid_shared_memory, init_hid_shared_memory,
+};
 pub use nvdrv::{
     INVALID_NVDRV_FD, Ioctl, MAX_NV_EVENTS, MAX_SYNCPOINTS, NVDRV_COMMANDS, NVDRV_PAGE_SIZE,
     NvDrvService, NvDrvState, NvMapHandle, NvMapTable, NvResult, SyncpointSlot, SyncpointTable,
     ZbcColorEntry, ZbcDepthEntry, ZbcTable,
 };
 pub use set::{
-    AVAILABLE_LANGUAGE_CODES, ColorSetId, FIRMWARE_VERSION_SIZE, FirmwareVersion, LANG_EN_US,
-    PRE_4_0_MAX_LANGUAGE_CODES, SERIAL_NUMBER_SIZE, SettingsServer, SystemRegionCode,
-    SystemSettingsServer,
+    AVAILABLE_LANGUAGE_CODES, ColorSetId, DEFAULT_KEYBOARD_LAYOUT, FIRMWARE_VERSION_SIZE,
+    FirmwareVersion, LANG_EN_US, PRE_4_0_MAX_LANGUAGE_CODES, SERIAL_NUMBER_SIZE,
+    SET_INVALID_LANGUAGE, SettingsServer, SystemRegionCode, SystemSettingsServer,
+    SystemSettingsState,
 };
 pub use stubs::{
-    ApmManager, ApmSession, ApmState, DECLARED_SERVICES, DEFAULT_BOOST_PERF_CONFIG,
-    DEFAULT_NORMAL_PERF_CONFIG, DeclaredServiceEntry, ServiceSupportStatus, service_status,
+    APM_SYS_COMMANDS, ApmManager, ApmSession, ApmState, ApmSysManager, DECLARED_SERVICES,
+    DEFAULT_BOOST_PERF_CONFIG, DEFAULT_NORMAL_PERF_CONFIG, DeclaredServiceEntry,
+    PERF_CONFIG_FAST_LOAD, PERF_CONFIG_PARTIAL, ServiceSupportStatus, service_status,
 };
 pub use time::{
-    DEFAULT_BASE_POSIX_SECS, LOCATION_NAME_SIZE, SESSION_CLOCK_SOURCE_ID, SessionClock,
-    SteadyClock, SystemClock, TIME_SHARED_MEMORY_SIZE, TimeServiceKind, TimeStaticService,
-    TimeZoneService, posix_to_utc_calendar_bytes,
+    CLOCK_SNAPSHOT_SIZE, DEFAULT_BASE_POSIX_SECS, LOCATION_NAME_SIZE, RULE_VERSION_SIZE,
+    SESSION_CLOCK_SOURCE_ID, SessionClock, SteadyClock, SystemClock, TIME_SHARED_MEMORY_SIZE,
+    TIME_ZONE_LOCATION_NAMES, TIME_ZONE_RULE_SIZE, TIME_ZONE_RULE_VERSION, TimeServiceKind,
+    TimeStaticService, TimeZoneService, encode_utc_time_zone_rule, posix_to_utc_calendar_bytes,
+    utc_calendar_bytes_to_posix,
 };
 pub use vi::{
     APPLICATION_DISPLAY_SERVICE_COMMANDS, ApplicationDisplayService, BUFFER_HISTORY_CAPACITY,
@@ -75,8 +84,8 @@ pub struct ServiceSet {
     nvdrv_state: Arc<Mutex<NvDrvState>>,
     applet_state: Arc<Mutex<AppletState>>,
     apm_state: Arc<Mutex<ApmState>>,
+    system_settings_state: Arc<Mutex<SystemSettingsState>>,
     firmware: FirmwareVersion,
-    color_set: ColorSetId,
     serial_number: String,
     language_code: u64,
     region_code: SystemRegionCode,
@@ -104,8 +113,10 @@ impl ServiceSet {
             nvdrv_state: Arc::new(Mutex::new(NvDrvState::new())),
             applet_state,
             apm_state: Arc::new(Mutex::new(ApmState::new())),
+            system_settings_state: Arc::new(Mutex::new(SystemSettingsState::new(
+                ColorSetId::BasicBlack,
+            ))),
             firmware: FirmwareVersion::default(),
-            color_set: ColorSetId::BasicBlack,
             serial_number: String::from("XAW10000000000"),
             language_code: LANG_EN_US,
             region_code: SystemRegionCode::Usa,
@@ -161,12 +172,12 @@ impl ServiceSet {
         })?;
 
         let firmware = self.firmware.clone();
-        let color_set = self.color_set;
+        let sys_settings = Arc::clone(&self.system_settings_state);
         let serial = self.serial_number.clone();
         registry.register("set:sys", move || {
-            Box::new(SystemSettingsServer::with_config(
+            Box::new(SystemSettingsServer::with_shared_state(
                 firmware.clone(),
-                color_set,
+                Arc::clone(&sys_settings),
                 &serial,
             ))
         })?;
@@ -204,6 +215,10 @@ impl ServiceSet {
         let apm_state = Arc::clone(&self.apm_state);
         registry.register("apm", move || {
             Box::new(ApmManager::with_state(Arc::clone(&apm_state)))
+        })?;
+        let apm_sys_state = Arc::clone(&self.apm_state);
+        registry.register("apm:sys", move || {
+            Box::new(ApmSysManager::with_state(Arc::clone(&apm_sys_state)))
         })?;
 
         for permission in [
@@ -606,6 +621,10 @@ mod tests {
     };
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies 1:1 catalog sync across all HOS services and sub-interfaces"
+    )]
     fn declared_services_and_all_command_tables_match_hos_catalog_1_to_1() {
         // 1. DECLARED_SERVICES must be strictly sorted and match hos_catalog::SERVICES 1:1.
         for pair in DECLARED_SERVICES.windows(2) {
@@ -639,7 +658,14 @@ mod tests {
             "fsp-srv", "set:sys", "set", "time:u", "time:a", "time:s", "appletOE", "appletAE",
             "hid", "apm", "vi:u", "vi:s", "vi:m", "nvdrv", "nvdrv:a", "nvdrv:s", "nvdrv:t",
         ];
-        assert_eq!(reg.len(), registered_names.len());
+        // Plus "apm:sys" sharing ApmState with "apm".
+        assert_eq!(reg.len(), registered_names.len() + 1);
+        assert_eq!(
+            reg.create("apm:sys")
+                .expect("apm:sys factory")
+                .service_name(),
+            "apm:sys"
+        );
         for name in registered_names {
             assert_eq!(service_status(name), ServiceSupportStatus::Implemented);
             let handler = reg.create(name).expect("registered service factory");

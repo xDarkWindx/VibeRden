@@ -19,6 +19,95 @@ use crate::result::ResultCode;
 
 /// Exact Horizon OS HID shared memory size (`0x40000` bytes = 256 KiB).
 pub const HID_SHARED_MEMORY_SIZE: usize = 0x40000;
+/// Byte offset of `NpadSharedMemoryFormat` inside `SharedMemoryFormat` (`0x9A00`).
+pub const HID_NPAD_SHM_OFFSET: usize = 0x9A00;
+/// Number of `NpadSharedMemoryEntry` slots (`10`: No1..No8, Handheld, Other).
+pub const HID_NPAD_ENTRY_COUNT: usize = 10;
+/// Byte stride of each `NpadSharedMemoryEntry` (`0x5000`).
+pub const HID_NPAD_ENTRY_STRIDE: usize = 0x5000;
+/// Byte offset of `fullkey_lifo` inside `NpadInternalState` (`0x28`).
+pub const HID_NPAD_FIRST_LIFO_OFFSET: usize = 0x28;
+/// Number of generic `Lifo<NPadGenericState, 17>` rings per `NpadInternalState` (`7`).
+pub const HID_NPAD_GENERIC_LIFO_COUNT: usize = 7;
+/// Byte size of a single `Lifo<NPadGenericState, 17>` (`0x350` = `0x20` header + `17 * 0x30`).
+pub const HID_NPAD_GENERIC_LIFO_SIZE: usize = 0x350;
+/// Total ring buffer capacity of each HID LIFO (`17` entries).
+pub const HID_LIFO_TOTAL_BUFFER_COUNT: i64 = 17;
+/// Byte size of `AtomicStorage<NPadGenericState>` (`0x30` = `8` outer seq + `0x28` state).
+pub const HID_NPAD_ATOMIC_STORAGE_SIZE: usize = 0x30;
+
+/// Allocates and initializes a deterministic `0x40000`-byte Horizon OS HID shared memory image
+/// with `>= 2` consecutive valid Npad LIFO states per entry (matching outer and inner
+/// `sampling_number`, incrementing by `1`, zero torn reads).
+#[must_use]
+pub fn encode_hid_shared_memory() -> Vec<u8> {
+    let mut buf = vec![0u8; HID_SHARED_MEMORY_SIZE];
+    init_hid_shared_memory(&mut buf);
+    buf
+}
+
+/// Initializes an existing `0x40000`-byte HID shared memory buffer in place with valid Npad LIFO
+/// entries (2 consecutive states at slots `0` and `1` with `sampling_number` `1` and `2`).
+pub fn init_hid_shared_memory(buf: &mut [u8]) {
+    for entry_idx in 0..HID_NPAD_ENTRY_COUNT {
+        let Some(entry_base) =
+            HID_NPAD_SHM_OFFSET.checked_add(entry_idx.saturating_mul(HID_NPAD_ENTRY_STRIDE))
+        else {
+            continue;
+        };
+        // Mark Handheld (index 8) and Player 1 Fullkey (index 0) as connected styles.
+        let (style_tag, connected_attr): (u32, u32) = match entry_idx {
+            0 => (1 << 0, 1), // Fullkey, is_connected
+            8 => (1 << 1, 1), // Handheld, is_connected
+            _ => (0, 0),
+        };
+        write_u32_le(buf, entry_base, style_tag);
+
+        for lifo_idx in 0..HID_NPAD_GENERIC_LIFO_COUNT {
+            let lifo_base = entry_base
+                .saturating_add(HID_NPAD_FIRST_LIFO_OFFSET)
+                .saturating_add(lifo_idx.saturating_mul(HID_NPAD_GENERIC_LIFO_SIZE));
+            // Lifo header: timestamp (0), total_buffer_count (17), buffer_tail (1), buffer_count (2).
+            write_i64_le(buf, lifo_base, 0);
+            write_i64_le(
+                buf,
+                lifo_base.saturating_add(0x08),
+                HID_LIFO_TOTAL_BUFFER_COUNT,
+            );
+            write_i64_le(buf, lifo_base.saturating_add(0x10), 1);
+            write_i64_le(buf, lifo_base.saturating_add(0x18), 2);
+
+            // Populate 2 consecutive states (slot 0 -> sampling_number 1, slot 1 -> sampling_number 2).
+            for slot in 0..2_usize {
+                let seq = i64::try_from(slot.saturating_add(1)).unwrap_or(1);
+                let slot_base = lifo_base
+                    .saturating_add(0x20)
+                    .saturating_add(slot.saturating_mul(HID_NPAD_ATOMIC_STORAGE_SIZE));
+                // Outer AtomicStorage::sampling_number (+0x00) and inner NPadGenericState::sampling_number (+0x08).
+                write_i64_le(buf, slot_base, seq);
+                write_i64_le(buf, slot_base.saturating_add(0x08), seq);
+                // connection_status at +0x28 inside AtomicStorage (+0x20 inside NPadGenericState).
+                write_u32_le(buf, slot_base.saturating_add(0x28), connected_attr);
+            }
+        }
+    }
+}
+
+fn write_u32_le(dst: &mut [u8], offset: usize, val: u32) {
+    if let Some(end) = offset.checked_add(4)
+        && let Some(slice) = dst.get_mut(offset..end)
+    {
+        slice.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+fn write_i64_le(dst: &mut [u8], offset: usize, val: i64) {
+    if let Some(end) = offset.checked_add(8)
+        && let Some(slice) = dst.get_mut(offset..end)
+    {
+        slice.copy_from_slice(&val.to_le_bytes());
+    }
+}
 
 /// Static command table for `hid::IHidServer`.
 pub const HID_SERVER_COMMANDS: &[ServiceCmdMeta] = &[
@@ -362,6 +451,60 @@ mod tests {
                         && e.key.gap_kind == ServiceGapKind::StubOkCommand),
                 "cmd {cmd_id} must be recorded as StubOkCommand"
             );
+        }
+    }
+
+    #[test]
+    fn hid_npad_shared_memory_has_two_consecutive_untorn_states_per_entry() {
+        let shm = encode_hid_shared_memory();
+        assert_eq!(shm.len(), HID_SHARED_MEMORY_SIZE);
+
+        for entry_idx in 0..HID_NPAD_ENTRY_COUNT {
+            let entry_base = HID_NPAD_SHM_OFFSET + entry_idx * HID_NPAD_ENTRY_STRIDE;
+            let style =
+                u32::from_le_bytes(shm[entry_base..entry_base + 4].try_into().expect("u32"));
+            if entry_idx == 0 {
+                assert_eq!(style, 1);
+            } else if entry_idx == 8 {
+                assert_eq!(style, 2);
+            } else {
+                assert_eq!(style, 0);
+            }
+
+            for lifo_idx in 0..HID_NPAD_GENERIC_LIFO_COUNT {
+                let lifo_base =
+                    entry_base + HID_NPAD_FIRST_LIFO_OFFSET + lifo_idx * HID_NPAD_GENERIC_LIFO_SIZE;
+                let total = i64::from_le_bytes(
+                    shm[lifo_base + 0x08..lifo_base + 0x10]
+                        .try_into()
+                        .expect("i64"),
+                );
+                let tail = i64::from_le_bytes(
+                    shm[lifo_base + 0x10..lifo_base + 0x18]
+                        .try_into()
+                        .expect("i64"),
+                );
+                let count = i64::from_le_bytes(
+                    shm[lifo_base + 0x18..lifo_base + 0x20]
+                        .try_into()
+                        .expect("i64"),
+                );
+                assert_eq!(total, HID_LIFO_TOTAL_BUFFER_COUNT);
+                assert_eq!(tail, 1);
+                assert_eq!(count, 2);
+
+                let s0_base = lifo_base + 0x20;
+                let s1_base = s0_base + HID_NPAD_ATOMIC_STORAGE_SIZE;
+                let outer0 = i64::from_le_bytes(shm[s0_base..s0_base + 8].try_into().expect("i64"));
+                let inner0 =
+                    i64::from_le_bytes(shm[s0_base + 8..s0_base + 16].try_into().expect("i64"));
+                let outer1 = i64::from_le_bytes(shm[s1_base..s1_base + 8].try_into().expect("i64"));
+                let inner1 =
+                    i64::from_le_bytes(shm[s1_base + 8..s1_base + 16].try_into().expect("i64"));
+                assert_eq!(outer0, inner0);
+                assert_eq!(outer1, inner1);
+                assert_eq!(outer1 - outer0, 1);
+            }
         }
     }
 }

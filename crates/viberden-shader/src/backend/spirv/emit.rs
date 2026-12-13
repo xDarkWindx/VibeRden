@@ -56,15 +56,22 @@ const OP_SLESS_THAN: u16 = 177;
 const OP_ULESS_THAN_EQUAL: u16 = 178;
 const OP_SLESS_THAN_EQUAL: u16 = 179;
 const OP_FORD_EQUAL: u16 = 180;
+const OP_FUNORD_EQUAL: u16 = 181;
 const OP_FORD_NOT_EQUAL: u16 = 182;
+const OP_FUNORD_NOT_EQUAL: u16 = 183;
 const OP_FORD_LESS_THAN: u16 = 184;
+const OP_FUNORD_LESS_THAN: u16 = 185;
 const OP_FORD_GREATER_THAN: u16 = 186;
+const OP_FUNORD_GREATER_THAN: u16 = 187;
 const OP_FORD_LESS_THAN_EQUAL: u16 = 188;
+const OP_FUNORD_LESS_THAN_EQUAL: u16 = 189;
 const OP_FORD_GREATER_THAN_EQUAL: u16 = 190;
+const OP_FUNORD_GREATER_THAN_EQUAL: u16 = 191;
 const OP_BITWISE_OR: u16 = 197;
 const OP_BITWISE_XOR: u16 = 198;
 const OP_BITWISE_AND: u16 = 199;
 const OP_NOT: u16 = 200;
+const OP_PHI: u16 = 245;
 const OP_SELECTION_MERGE: u16 = 247;
 const OP_LABEL: u16 = 248;
 const OP_BRANCH: u16 = 249;
@@ -474,6 +481,23 @@ fn emit_unary(
     Ok(res)
 }
 
+const fn cmp_f32_opcode(op: CmpOp, ordered: bool) -> u16 {
+    match (op, ordered) {
+        (CmpOp::Eq, true) => OP_FORD_EQUAL,
+        (CmpOp::Eq, false) => OP_FUNORD_EQUAL,
+        (CmpOp::Ne, true) => OP_FORD_NOT_EQUAL,
+        (CmpOp::Ne, false) => OP_FUNORD_NOT_EQUAL,
+        (CmpOp::Lt, true) => OP_FORD_LESS_THAN,
+        (CmpOp::Lt, false) => OP_FUNORD_LESS_THAN,
+        (CmpOp::Le, true) => OP_FORD_LESS_THAN_EQUAL,
+        (CmpOp::Le, false) => OP_FUNORD_LESS_THAN_EQUAL,
+        (CmpOp::Gt, true) => OP_FORD_GREATER_THAN,
+        (CmpOp::Gt, false) => OP_FUNORD_GREATER_THAN,
+        (CmpOp::Ge, true) => OP_FORD_GREATER_THAN_EQUAL,
+        (CmpOp::Ge, false) => OP_FUNORD_GREATER_THAN_EQUAL,
+    }
+}
+
 fn emit_alu_inst(
     b: &mut SpirvBuilder,
     inst: &Inst,
@@ -534,17 +558,12 @@ fn emit_alu_inst(
             push_op(&mut b.body, OP_SELECT, &[ty_id, id, lc, lt, lf]);
             id
         }
-        Inst::CmpF32 { op, lhs, rhs } => {
-            let spv_op = match op {
-                CmpOp::Eq => OP_FORD_EQUAL,
-                CmpOp::Ne => OP_FORD_NOT_EQUAL,
-                CmpOp::Lt => OP_FORD_LESS_THAN,
-                CmpOp::Le => OP_FORD_LESS_THAN_EQUAL,
-                CmpOp::Gt => OP_FORD_GREATER_THAN,
-                CmpOp::Ge => OP_FORD_GREATER_THAN_EQUAL,
-            };
-            emit_binary(b, spv_op, b.ty_bool, lhs, rhs, val_map)?
-        }
+        Inst::CmpF32 {
+            op,
+            ordered,
+            lhs,
+            rhs,
+        } => emit_binary(b, cmp_f32_opcode(op, ordered), b.ty_bool, lhs, rhs, val_map)?,
         Inst::CmpU32 {
             op,
             signed,
@@ -637,11 +656,33 @@ fn emit_block_inst(
     if emit_terminator_inst(b, inst, block_labels, val_map)? {
         return Ok(None);
     }
-    match *inst {
-        Inst::ConstU32(val) => Ok(Some(b.const_u32(val))),
-        Inst::ConstF32(bits) => Ok(Some(b.const_f32(bits))),
-        Inst::ConstBool(val) => Ok(Some(b.const_bool(val))),
-        Inst::LoadAttr { attr } => {
+    match inst {
+        Inst::Phi { ty, incoming } => {
+            let id = b.alloc_id();
+            let ty_id = b.type_id(*ty);
+            let mut ops = Vec::with_capacity(incoming.len().saturating_mul(2).saturating_add(2));
+            ops.push(ty_id);
+            ops.push(id);
+            for &(pred_blk, val) in incoming {
+                let val_id = lookup_val(val, val_map)?;
+                let lbl =
+                    block_labels
+                        .get(&pred_blk)
+                        .copied()
+                        .ok_or(ShaderError::InvalidSpirv {
+                            word_offset: 0,
+                            reason: "missing Phi predecessor block label",
+                        })?;
+                ops.push(val_id);
+                ops.push(lbl);
+            }
+            push_op(&mut b.body, OP_PHI, &ops);
+            Ok(Some(id))
+        }
+        &Inst::ConstU32(val) => Ok(Some(b.const_u32(val))),
+        &Inst::ConstF32(bits) => Ok(Some(b.const_f32(bits))),
+        &Inst::ConstBool(val) => Ok(Some(b.const_bool(val))),
+        &Inst::LoadAttr { attr } => {
             let (key, comp) = input_var_key(attr).ok_or(ShaderError::InvalidSpirv {
                 word_offset: 0,
                 reason: "invalid input attribute",
@@ -658,7 +699,7 @@ fn emit_block_inst(
             push_op(&mut b.body, OP_LOAD, &[b.ty_f32, res_id, ptr_id]);
             Ok(Some(res_id))
         }
-        Inst::StoreAttr { attr, value } => {
+        &Inst::StoreAttr { attr, value } => {
             let (key, comp) = output_var_key(attr).ok_or(ShaderError::InvalidSpirv {
                 word_offset: 0,
                 reason: "invalid output attribute",
@@ -675,7 +716,7 @@ fn emit_block_inst(
             push_op(&mut b.body, OP_STORE, &[ptr_id, src_id]);
             Ok(None)
         }
-        Inst::LoadCbuf {
+        &Inst::LoadCbuf {
             binding,
             byte_offset,
         } => {
@@ -812,10 +853,28 @@ mod tests {
         let blk = prog.new_block();
         let a = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(3));
         let b = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(5));
-        let _mul = prog.emit(blk, Some(IrType::U32), Inst::IMul(a, b));
+        let mul = prog.emit(blk, Some(IrType::U32), Inst::IMul(a, b));
+        let cbuf = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 0,
+                byte_offset: 0,
+            },
+        );
         let t = prog.emit(blk, Some(IrType::U1), Inst::ConstBool(true));
         let f = prog.emit(blk, Some(IrType::U1), Inst::ConstBool(false));
-        let _xor = prog.emit(blk, Some(IrType::U1), Inst::LogicalXor(t, f));
+        let xor = prog.emit(blk, Some(IrType::U1), Inst::LogicalXor(t, f));
+        let _sel = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::Select {
+                cond: xor,
+                if_true: mul,
+                if_false: cbuf,
+                ty: IrType::U32,
+            },
+        );
         let px = prog.emit(
             blk,
             Some(IrType::F32),
@@ -852,12 +911,13 @@ mod tests {
         collect_resources(&mut prog, &mut budget).unwrap();
         let spv = emit_spirv(&prog, &DeviceCaps::default()).unwrap();
         validate_spirv_structure(&spv).unwrap();
-        // Verify OpIMul (132) and OpLogicalNotEqual (165) appear in emitted words.
-        assert!(spv.iter().any(|&w| (w & 0xFFFF) == u32::from(OP_IMUL)));
-        assert!(
-            spv.iter()
-                .any(|&w| (w & 0xFFFF) == u32::from(OP_LOGICAL_NOT_EQUAL))
-        );
+        // Verify OpIMul, OpLogicalNotEqual, OpSelect, OpStore, and OpLoad appear in emitted words.
+        for expected_op in [OP_IMUL, OP_LOGICAL_NOT_EQUAL, OP_SELECT, OP_STORE, OP_LOAD] {
+            assert!(
+                spv.iter().any(|&w| (w & 0xFFFF) == u32::from(expected_op)),
+                "missing SPIR-V opcode {expected_op}"
+            );
+        }
 
         // Verify OpEntryPoint lists each interface variable at most once (2 vars: in pos, out pos).
         let ep_word = spv
@@ -876,6 +936,84 @@ mod tests {
         ] {
             assert_eq!(input_var_key(bad), None);
             assert_eq!(output_var_key(bad), None);
+        }
+    }
+
+    #[test]
+    fn emit_spirv_emits_unordered_fp_compares_and_op_phi() {
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let entry = prog.new_block();
+        let fall = prog.new_block();
+        let merge = prog.new_block();
+        let f0 = prog.emit(entry, Some(IrType::F32), Inst::ConstF32(0));
+        let f1 = prog.emit(entry, Some(IrType::F32), Inst::ConstF32(1.0f32.to_bits()));
+        let u0 = prog.emit(entry, Some(IrType::U32), Inst::ConstU32(10));
+        for op in [
+            CmpOp::Eq,
+            CmpOp::Ne,
+            CmpOp::Lt,
+            CmpOp::Le,
+            CmpOp::Gt,
+            CmpOp::Ge,
+        ] {
+            let _ = prog.emit(
+                entry,
+                Some(IrType::U1),
+                Inst::CmpF32 {
+                    op,
+                    ordered: false,
+                    lhs: f0,
+                    rhs: f1,
+                },
+            );
+        }
+        let cond = prog.emit(
+            entry,
+            Some(IrType::U1),
+            Inst::CmpF32 {
+                op: CmpOp::Ne,
+                ordered: false,
+                lhs: f0,
+                rhs: f1,
+            },
+        );
+        let _ = prog.emit(
+            entry,
+            None,
+            Inst::CondBranch {
+                cond,
+                true_block: merge,
+                false_block: fall,
+                merge_block: merge,
+            },
+        );
+        let u1 = prog.emit(fall, Some(IrType::U32), Inst::ConstU32(20));
+        let _ = prog.emit(fall, None, Inst::Branch(merge));
+        let _phi = prog.emit(
+            merge,
+            Some(IrType::U32),
+            Inst::Phi {
+                ty: IrType::U32,
+                incoming: vec![(entry, u0), (fall, u1)],
+            },
+        );
+        let _ = prog.emit(merge, None, Inst::Return);
+
+        let spv = emit_spirv(&prog, &DeviceCaps::default()).unwrap();
+        validate_spirv_structure(&spv).unwrap();
+        for expected_op in [
+            OP_FUNORD_EQUAL,
+            OP_FUNORD_NOT_EQUAL,
+            OP_FUNORD_LESS_THAN,
+            OP_FUNORD_LESS_THAN_EQUAL,
+            OP_FUNORD_GREATER_THAN,
+            OP_FUNORD_GREATER_THAN_EQUAL,
+            OP_PHI,
+        ] {
+            assert!(
+                spv.iter().any(|&w| (w & 0xFFFF) == u32::from(expected_op)),
+                "missing SPIR-V opcode {expected_op}"
+            );
         }
     }
 }

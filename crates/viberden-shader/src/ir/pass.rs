@@ -196,6 +196,16 @@ pub fn trace_cbuf_origin(
                 trace_cbuf_origin(program, *if_false, budget, memo)?
             }
         }
+        Some(Inst::Phi { incoming, .. }) => {
+            let mut found = None;
+            for &(_, val) in incoming {
+                if let Some(hit) = trace_cbuf_origin(program, val, budget, memo)? {
+                    found = Some(hit);
+                    break;
+                }
+            }
+            found
+        }
         _ => None,
     };
 
@@ -268,6 +278,26 @@ mod tests {
         let origin = trace_cbuf_origin(&prog, sel, &mut budget, &mut memo).unwrap();
         assert_eq!(
             origin,
+            Some(CbufBinding {
+                binding: 2,
+                max_byte_offset: 16,
+            })
+        );
+
+        // Also trace through Inst::Phi (both miss-then-hit and direct).
+        let blk2 = prog.new_block();
+        let phi = prog.emit(
+            blk2,
+            Some(IrType::U32),
+            Inst::Phi {
+                ty: IrType::U32,
+                incoming: vec![(blk, zero), (blk2, cbuf)],
+            },
+        );
+        let mut budget2 = IrPassBudget::new(16);
+        let mut memo2 = MemoCache::default();
+        assert_eq!(
+            trace_cbuf_origin(&prog, phi, &mut budget2, &mut memo2).unwrap(),
             Some(CbufBinding {
                 binding: 2,
                 max_byte_offset: 16,

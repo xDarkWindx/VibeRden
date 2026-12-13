@@ -21,12 +21,21 @@ pub struct MaxwellLowerOutput {
 const REG_RZ: usize = 255;
 const PRED_PT: u8 = 7;
 
+struct PendingJoin {
+    branch_blk: BlockId,
+    saved_regs: [Option<ValueId>; 256],
+    saved_preds: [Option<ValueId>; 8],
+}
+
 struct LowerCtx<'a> {
     header: &'a MaxwellHeader,
     program: IrProgram,
     cur_block: BlockId,
+    zero_u32: ValueId,
+    false_u1: ValueId,
     regs: [Option<ValueId>; 256],
     preds: [Option<ValueId>; 8],
+    pending_joins: BTreeMap<u32, PendingJoin>,
     unknown_mitigated: u32,
 }
 
@@ -34,13 +43,74 @@ impl<'a> LowerCtx<'a> {
     fn new(header: &'a MaxwellHeader) -> Self {
         let mut program = IrProgram::new(header.stage);
         let entry = program.new_block();
+        let zero_u32 = program.emit(entry, Some(IrType::U32), Inst::ConstU32(0));
+        let false_u1 = program.emit(entry, Some(IrType::U1), Inst::ConstBool(false));
         Self {
             header,
             program,
             cur_block: entry,
+            zero_u32,
+            false_u1,
             regs: [None; 256],
             preds: [None; 8],
+            pending_joins: BTreeMap::new(),
             unknown_mitigated: 0,
+        }
+    }
+
+    fn enter_merge_block(&mut self, offset: u32, target_blk: BlockId) {
+        let fall_blk = self.cur_block;
+        let fall_terminated = self.program.is_block_terminated(fall_blk);
+        if !fall_terminated {
+            self.emit(None, Inst::Branch(target_blk));
+        }
+        self.program.push_block(target_blk);
+        self.cur_block = target_blk;
+
+        if let Some(join) = self.pending_joins.remove(&offset) {
+            if fall_terminated {
+                self.regs = join.saved_regs;
+                self.preds = join.saved_preds;
+            } else {
+                for r in 0..256 {
+                    let v_br = join.saved_regs.get(r).copied().flatten();
+                    let v_fl = self.regs.get(r).copied().flatten();
+                    if v_br != v_fl {
+                        let phi = self.emit(
+                            Some(IrType::U32),
+                            Inst::Phi {
+                                ty: IrType::U32,
+                                incoming: vec![
+                                    (join.branch_blk, v_br.unwrap_or(self.zero_u32)),
+                                    (fall_blk, v_fl.unwrap_or(self.zero_u32)),
+                                ],
+                            },
+                        );
+                        if let Some(slot) = self.regs.get_mut(r) {
+                            *slot = Some(phi);
+                        }
+                    }
+                }
+                for p in 0..8 {
+                    let p_br = join.saved_preds.get(p).copied().flatten();
+                    let p_fl = self.preds.get(p).copied().flatten();
+                    if p_br != p_fl {
+                        let phi = self.emit(
+                            Some(IrType::U1),
+                            Inst::Phi {
+                                ty: IrType::U1,
+                                incoming: vec![
+                                    (join.branch_blk, p_br.unwrap_or(self.false_u1)),
+                                    (fall_blk, p_fl.unwrap_or(self.false_u1)),
+                                ],
+                            },
+                        );
+                        if let Some(slot) = self.preds.get_mut(p) {
+                            *slot = Some(phi);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -172,6 +242,7 @@ impl<'a> LowerCtx<'a> {
             Some(IrType::U1),
             Inst::CmpF32 {
                 op: CmpOp::Lt,
+                ordered: true,
                 lhs: val,
                 rhs: zero,
             },
@@ -189,6 +260,7 @@ impl<'a> LowerCtx<'a> {
             Some(IrType::U1),
             Inst::CmpF32 {
                 op: CmpOp::Gt,
+                ordered: true,
                 lhs: clamped_lo,
                 rhs: one,
             },
@@ -297,32 +369,36 @@ impl<'a> LowerCtx<'a> {
         self.bit_mux(a, b1, b0)
     }
 
-    fn lower_exit(&mut self, guard: Option<ValueId>) {
-        if self.header.stage == ShaderStage::Fragment {
-            let mut reg_idx = 0u8;
-            for rt in 0u8..8u8 {
-                let mask = self.header.ps_render_target_mask(rt);
-                if mask == 0 {
-                    continue;
+    fn emit_fragment_outputs(&mut self) {
+        if self.header.stage != ShaderStage::Fragment {
+            return;
+        }
+        let mut reg_idx = 0u8;
+        for rt in 0u8..8u8 {
+            let mask = self.header.ps_render_target_mask(rt);
+            if mask == 0 {
+                continue;
+            }
+            for comp in 0u8..4u8 {
+                if ((mask >> comp) & 1) != 0 {
+                    let val = self.read_f32(reg_idx);
+                    self.emit(
+                        None,
+                        Inst::StoreAttr {
+                            attr: AttrId::ColorTarget(rt, comp),
+                            value: val,
+                        },
+                    );
                 }
-                for comp in 0u8..4u8 {
-                    if ((mask >> comp) & 1) != 0 {
-                        let val = self.read_f32(reg_idx);
-                        self.emit(
-                            None,
-                            Inst::StoreAttr {
-                                attr: AttrId::ColorTarget(rt, comp),
-                                value: val,
-                            },
-                        );
-                    }
-                    reg_idx = reg_idx.saturating_add(1);
-                }
+                reg_idx = reg_idx.saturating_add(1);
             }
         }
+    }
+
+    fn lower_exit(&mut self, guard: Option<ValueId>) {
         if let Some(cond) = guard {
             let exit_blk = self.program.new_block();
-            let cont_blk = self.program.new_block();
+            let cont_blk = self.program.reserve_block_id();
             self.emit(
                 None,
                 Inst::CondBranch {
@@ -332,9 +408,13 @@ impl<'a> LowerCtx<'a> {
                     merge_block: cont_blk,
                 },
             );
-            self.program.emit(exit_blk, None, Inst::Return);
+            self.cur_block = exit_blk;
+            self.emit_fragment_outputs();
+            self.emit(None, Inst::Return);
+            self.program.push_block(cont_blk);
             self.cur_block = cont_blk;
         } else {
+            self.emit_fragment_outputs();
             self.emit(None, Inst::Return);
         }
     }
@@ -398,10 +478,10 @@ impl<'a> LowerCtx<'a> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 47) & 1) != 0 {
+        if ((raw >> 47) & 1) != 0 || ((raw >> 41) & 7) != 0 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "FMUL CC not supported",
+                detail: "FMUL CC or scale not supported",
             });
         }
         let dest = reg_field(raw, 0);
@@ -514,10 +594,10 @@ impl<'a> LowerCtx<'a> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 43) & 1) != 0 || ((raw >> 47) & 1) != 0 {
+        if ((raw >> 43) & 1) != 0 || ((raw >> 47) & 1) != 0 || ((raw >> 48) & 7) != 7 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "LOP X/CC not supported",
+                detail: "LOP X/CC/dest_pred not supported",
             });
         }
         let dest = reg_field(raw, 0);
@@ -552,12 +632,14 @@ impl<'a> LowerCtx<'a> {
         let op_b = self.apply_fp_mods(src_b, ((raw >> 44) & 1) != 0, ((raw >> 6) & 1) != 0);
 
         let cmp_raw = (raw >> 48) & 0x0F;
+        let ordered = (cmp_raw & 8) == 0;
         let cmp_val = match cmp_raw {
             0 => self.const_bool(false),
             1 | 9 => self.emit(
                 Some(IrType::U1),
                 Inst::CmpF32 {
                     op: CmpOp::Lt,
+                    ordered,
                     lhs: op_a,
                     rhs: op_b,
                 },
@@ -566,6 +648,7 @@ impl<'a> LowerCtx<'a> {
                 Some(IrType::U1),
                 Inst::CmpF32 {
                     op: CmpOp::Eq,
+                    ordered,
                     lhs: op_a,
                     rhs: op_b,
                 },
@@ -574,6 +657,7 @@ impl<'a> LowerCtx<'a> {
                 Some(IrType::U1),
                 Inst::CmpF32 {
                     op: CmpOp::Le,
+                    ordered,
                     lhs: op_a,
                     rhs: op_b,
                 },
@@ -582,6 +666,7 @@ impl<'a> LowerCtx<'a> {
                 Some(IrType::U1),
                 Inst::CmpF32 {
                     op: CmpOp::Gt,
+                    ordered,
                     lhs: op_a,
                     rhs: op_b,
                 },
@@ -590,6 +675,7 @@ impl<'a> LowerCtx<'a> {
                 Some(IrType::U1),
                 Inst::CmpF32 {
                     op: CmpOp::Ne,
+                    ordered,
                     lhs: op_a,
                     rhs: op_b,
                 },
@@ -598,6 +684,7 @@ impl<'a> LowerCtx<'a> {
                 Some(IrType::U1),
                 Inst::CmpF32 {
                     op: CmpOp::Ge,
+                    ordered,
                     lhs: op_a,
                     rhs: op_b,
                 },
@@ -740,6 +827,13 @@ fn attr_from_byte_offset(byte_offset: u32, insn_offset: u32) -> Result<AttrId, S
 }
 
 fn bra_target_offset(word: DecodedWord) -> Result<u32, ShaderError> {
+    // Reject indirect cbuf BRA (bit 5) and non-unconditional CC flow_test ([4:0] != 0x0F = T).
+    if ((word.raw >> 5) & 1) != 0 || (word.raw & 0x1F) != 0x0F {
+        return Err(ShaderError::UnsupportedFeature {
+            offset: word.offset,
+            detail: "BRA cbuf or non-T flow_test not supported",
+        });
+    }
     let raw_off = u32::try_from((word.raw >> 20) & 0x00FF_FFFF).unwrap_or(0);
     // 24-bit signed offset relative to next instruction slot (word.offset + 8).
     let signed_off = if (raw_off & 0x0080_0000) != 0 {
@@ -898,12 +992,37 @@ impl LowerCtx<'_> {
                 let base_off = u32::try_from((raw >> 20) & 0x3FF).unwrap_or(0);
                 let elems = u32::try_from(((raw >> 47) & 3).saturating_add(1)).unwrap_or(1);
                 let src = reg_field(raw, 0);
+                let mut stores = Vec::with_capacity(usize::try_from(elems).unwrap_or(1));
                 for e in 0..elems {
                     let attr =
                         attr_from_byte_offset(base_off.saturating_add(e.saturating_mul(4)), off)?;
                     let reg = src.saturating_add(u8::try_from(e).unwrap_or(0));
                     let val = self.read_f32(reg);
-                    self.emit(None, Inst::StoreAttr { attr, value: val });
+                    stores.push((attr, val));
+                }
+                if let Some(cond) = guard {
+                    let then_blk = self.program.new_block();
+                    let merge_blk = self.program.reserve_block_id();
+                    self.emit(
+                        None,
+                        Inst::CondBranch {
+                            cond,
+                            true_block: then_blk,
+                            false_block: merge_blk,
+                            merge_block: merge_blk,
+                        },
+                    );
+                    self.cur_block = then_blk;
+                    for (attr, val) in stores {
+                        self.emit(None, Inst::StoreAttr { attr, value: val });
+                    }
+                    self.emit(None, Inst::Branch(merge_blk));
+                    self.program.push_block(merge_blk);
+                    self.cur_block = merge_blk;
+                } else {
+                    for (attr, val) in stores {
+                        self.emit(None, Inst::StoreAttr { attr, value: val });
+                    }
                 }
             }
             MaxwellOpcode::Ipa => {
@@ -1022,6 +1141,12 @@ impl LowerCtx<'_> {
                 self.lower_iadd(raw, b, guard, off)?;
             }
             MaxwellOpcode::Iadd3Reg => {
+                if ((raw >> 31) & 0xFF) != 0 {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: off,
+                        detail: "IADD3_reg shift or half-operand modifiers not supported",
+                    });
+                }
                 let b = self.read_u32(reg_field(raw, 20));
                 self.lower_iadd3(raw, b, guard, off)?;
             }
@@ -1101,6 +1226,14 @@ impl LowerCtx<'_> {
                     offset: word.offset,
                     detail: "missing BRA target block",
                 })?;
+        self.pending_joins.insert(
+            target_off,
+            PendingJoin {
+                branch_blk: self.cur_block,
+                saved_regs: self.regs,
+                saved_preds: self.preds,
+            },
+        );
         if let Some(cond) = guard {
             let fallthrough = self.program.new_block();
             self.emit(
@@ -1177,10 +1310,10 @@ impl LowerCtx<'_> {
         let c = self.read_u32(reg_field(raw, 39));
         let (b, lut) = match opcode {
             MaxwellOpcode::Lop3Reg => {
-                if ((raw >> 38) & 1) != 0 {
+                if ((raw >> 38) & 1) != 0 || ((raw >> 48) & 7) != 7 {
                     return Err(ShaderError::UnsupportedFeature {
                         offset: off,
-                        detail: "LOP3 X not supported",
+                        detail: "LOP3 X or dest_pred not supported",
                     });
                 }
                 let lut = u8::try_from((raw >> 28) & 0xFF).unwrap_or(0);
@@ -1214,17 +1347,29 @@ pub fn lower_maxwell(
     let words = decode_bundles(code)?;
     let mut ctx = LowerCtx::new(header);
 
-    // Pre-scan forward BRA targets so target offsets receive reserved BlockIds pushed in order.
+    // Pre-scan forward BRA targets; fail closed on duplicate or overlapping structured merges.
+    // For forward BRAs in ascending offset order, `word.offset < end && end <= target_off`
+    // rejects both duplicate merge targets (`end == target_off`) and crossed spans (`end < target_off`)
+    // while permitting sequential (`end <= word.offset`) and properly nested (`target_off < end`) BRAs.
     let mut branch_targets: BTreeMap<u32, BlockId> = BTreeMap::new();
+    let mut open_ends: Vec<u32> = Vec::new();
     for &word in &words {
         if let Ok(decoded) = decode_instruction(word.offset, word.raw)
             && decoded.opcode == MaxwellOpcode::Bra
             && !decoded.pred.is_always_false()
         {
             let target_off = bra_target_offset(word)?;
-            branch_targets
-                .entry(target_off)
-                .or_insert_with(|| ctx.program.reserve_block_id());
+            if open_ends
+                .iter()
+                .any(|&end| word.offset < end && end <= target_off)
+            {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: word.offset,
+                    detail: "duplicate or overlapping BRA merge target not supported",
+                });
+            }
+            open_ends.push(target_off);
+            branch_targets.insert(target_off, ctx.program.reserve_block_id());
         }
     }
 
@@ -1234,12 +1379,8 @@ pub fn lower_maxwell(
     let mut decoded_count = 0u32;
     for word in words {
         if let Some(&target_blk) = branch_targets.get(&word.offset) {
-            if !ctx.program.is_block_terminated(ctx.cur_block) {
-                ctx.emit(None, Inst::Branch(target_blk));
-            }
-            ctx.program.push_block(target_blk);
+            ctx.enter_merge_block(word.offset, target_blk);
             placed_targets.insert(word.offset, true);
-            ctx.cur_block = target_blk;
         }
         if ctx.program.is_block_terminated(ctx.cur_block) {
             continue;
@@ -1291,4 +1432,262 @@ pub fn lower_maxwell(
         instructions_decoded: decoded_count,
         unknown_opcodes_mitigated: ctx.unknown_mitigated,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontend::maxwell::pack_bundles;
+
+    const PT: u64 = 7 << 16;
+
+    fn pred(word: u64, idx: u8, neg: bool) -> u64 {
+        let f = u64::from(idx & 7) | (u64::from(neg) << 3);
+        (word & !(0x0Fu64 << 16)) | (f << 16)
+    }
+
+    fn bra_t(rel: i32, idx: u8) -> u64 {
+        let off = u64::from(rel.cast_unsigned() & 0x00FF_FFFF);
+        pred((0xE240u64 << 48) | (off << 20) | 0x0F, idx, false)
+    }
+
+    fn mov32i(dst: u8, imm: u32) -> u64 {
+        (0x0100u64 << 48) | (u64::from(imm) << 20) | PT | (0x0Fu64 << 12) | u64::from(dst)
+    }
+
+    fn exit_pt() -> u64 {
+        (0xE300u64 << 48) | PT
+    }
+
+    #[test]
+    fn bra_emits_phi_for_modified_regs_and_preds_and_rejects_dup_or_overlap() {
+        let hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0xF, false)).unwrap();
+        let cfg = TranslateConfig::default();
+
+        // @P0 BRA +16 (offset 16 -> target 40): fallthrough at 24 modifies R0 and P1.
+        let code = pack_bundles(&[
+            mov32i(0, 1.0f32.to_bits()), // 8
+            bra_t(16, 0),                // 16 -> 40
+            mov32i(0, 2.0f32.to_bits()), // 24
+            (0x3660u64 << 48) | (2u64 << 49) | (7u64 << 39) | PT | (1u64 << 3) | 7, // 40 (target)
+            exit_pt(),                   // 48
+        ]);
+        let out = lower_maxwell(&hdr, &code, &cfg).unwrap();
+        assert!(matches!(
+            out.program.blocks[1].insts.last().map(|n| &n.inst),
+            Some(Inst::Branch(_))
+        ));
+        let merge_blk = out.program.blocks.last().unwrap();
+        let phi_count = merge_blk
+            .insts
+            .iter()
+            .filter(|n| {
+                matches!(
+                    n.inst,
+                    Inst::Phi {
+                        ty: IrType::U32,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(phi_count, 1);
+
+        // Predicated BRA where fallthrough writes P1 (and R0) before merge at offset 40.
+        let code_p = pack_bundles(&[
+            bra_t(24, 0),                                                           // 8 -> 40
+            (0x3660u64 << 48) | (2u64 << 49) | (7u64 << 39) | PT | (1u64 << 3) | 7, // 16 (sets P1)
+            mov32i(0, 1),                                                           // 24
+            exit_pt(),                                                              // 40 (target)
+        ]);
+        let out_p = lower_maxwell(&hdr, &code_p, &cfg).unwrap();
+        let m_p = out_p.program.blocks.last().unwrap();
+        let pred_phi_count = m_p
+            .insts
+            .iter()
+            .filter(|n| matches!(n.inst, Inst::Phi { ty: IrType::U1, .. }))
+            .count();
+        assert_eq!(pred_phi_count, 1);
+
+        // Sequential non-overlapping BRAs (8->16, 16->40) and nested BRAs (8->48, 16->40) succeed.
+        let seq_bra = pack_bundles(&[bra_t(0, 0), bra_t(16, 1), mov32i(0, 1), exit_pt()]);
+        assert!(lower_maxwell(&hdr, &seq_bra, &cfg).is_ok());
+        let nested_bra = pack_bundles(&[
+            bra_t(32, 0), // 8 -> 48
+            bra_t(16, 1), // 16 -> 40
+            mov32i(0, 1), // 24
+            mov32i(1, 2), // 40
+            exit_pt(),    // 48
+        ]);
+        assert!(lower_maxwell(&hdr, &nested_bra, &cfg).is_ok());
+
+        // Fallthrough terminated by EXIT -> restores branch state without Phi.
+        // Bundle 0: 8 (BRA +24 -> 40), 16 (EXIT), 24 (NOP); Bundle 1: 40 (EXIT).
+        let code_term = pack_bundles(&[bra_t(24, 0), exit_pt(), mov32i(1, 5), exit_pt()]);
+        let out_t = lower_maxwell(&hdr, &code_term, &cfg).unwrap();
+        assert!(
+            !out_t
+                .program
+                .blocks
+                .iter()
+                .any(|b| { b.insts.iter().any(|n| matches!(n.inst, Inst::Phi { .. })) })
+        );
+
+        // Duplicate BRA merge target rejected fail-closed.
+        let dup_bra = pack_bundles(&[bra_t(24, 0), bra_t(16, 1), mov32i(0, 1), exit_pt()]);
+        assert!(matches!(
+            lower_maxwell(&hdr, &dup_bra, &cfg),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+
+        // Overlapping/crossed BRA spans rejected fail-closed (8->40 and 16->48).
+        let overlap_bra = pack_bundles(&[
+            bra_t(24, 0), // 8 -> 40
+            bra_t(24, 1), // 16 -> 48
+            mov32i(0, 1), // 24
+            mov32i(1, 2), // 40
+            exit_pt(),    // 48
+        ]);
+        assert!(matches!(
+            lower_maxwell(&hdr, &overlap_bra, &cfg),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+    }
+
+    #[test]
+    fn predicated_ast_and_exit_guard_stores_inside_branch() {
+        let cfg = TranslateConfig::default();
+
+        // Predicated @P0 AST in vertex shader wraps StoreAttr in CondBranch.
+        let vs_hdr = MaxwellHeader::parse(&MaxwellHeader::synthetic_vertex(&[], 0xF, &[])).unwrap();
+        let ast = pred(
+            (0xEFF0u64 << 48) | (0x70u64 << 20) | (255u64 << 8),
+            0,
+            false,
+        );
+        let vs_out = lower_maxwell(&vs_hdr, &pack_bundles(&[ast, exit_pt()]), &cfg).unwrap();
+        assert_eq!(vs_out.program.blocks.len(), 3);
+        assert!(
+            !vs_out.program.blocks[0]
+                .insts
+                .iter()
+                .any(|n| matches!(n.inst, Inst::StoreAttr { .. }))
+        );
+        assert!(
+            vs_out.program.blocks[1]
+                .insts
+                .iter()
+                .any(|n| matches!(n.inst, Inst::StoreAttr { .. }))
+        );
+
+        // Predicated @P0 EXIT in fragment shader places ColorTarget stores inside exit_blk.
+        let fs_hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0xF, false)).unwrap();
+        let p_exit = pred(0xE300u64 << 48, 0, false);
+        let fs_out = lower_maxwell(&fs_hdr, &pack_bundles(&[p_exit, exit_pt()]), &cfg).unwrap();
+        assert_eq!(fs_out.program.blocks.len(), 3);
+        assert!(
+            !fs_out.program.blocks[0]
+                .insts
+                .iter()
+                .any(|n| matches!(n.inst, Inst::StoreAttr { .. }))
+        );
+        assert!(
+            fs_out.program.blocks[1]
+                .insts
+                .iter()
+                .any(|n| matches!(n.inst, Inst::StoreAttr { .. }))
+        );
+        // Partial fragment output mask (0x5 = R and B only) emits ColorTarget(0, 0) and (0, 2).
+        let partial_hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0x5, false)).unwrap();
+        let partial_out = lower_maxwell(&partial_hdr, &pack_bundles(&[exit_pt()]), &cfg).unwrap();
+        let stored: Vec<AttrId> = partial_out.program.blocks[0]
+            .insts
+            .iter()
+            .filter_map(|n| match n.inst {
+                Inst::StoreAttr { attr, .. } => Some(attr),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stored,
+            vec![AttrId::ColorTarget(0, 0), AttrId::ColorTarget(0, 2)]
+        );
+    }
+
+    #[test]
+    fn unmodeled_bits_fail_closed_and_fsetp_preserves_ordered_vs_unordered() {
+        let fs_hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0xF, false)).unwrap();
+        let cfg = TranslateConfig::default();
+
+        // Valid baseline instructions (FMUL, IADD3_reg, LOP, LOP3_reg) must succeed.
+        let valid_words = [
+            (0x5C68u64 << 48) | PT,                // valid FMUL_reg (scale=0, cc=0)
+            (0x5CC0u64 << 48) | PT,                // valid IADD3_reg (shift/half=0)
+            (0x5C40u64 << 48) | (7u64 << 48) | PT, // valid LOP_reg (dest_pred=PT)
+            (0x5BE0u64 << 48) | (7u64 << 48) | PT, // valid LOP3_reg (dest_pred=PT)
+            exit_pt(),
+        ];
+        assert!(lower_maxwell(&fs_hdr, &pack_bundles(&valid_words), &cfg).is_ok());
+
+        // Use rel=0 (offset 8 -> next 16 + 0 = 16 = exit_pt) on BRA so only flag checks reject it.
+        let bad_words: &[u64] = &[
+            (0xE240u64 << 48) | PT | (1u64 << 5) | 0x0F, // BRA is_cbuf
+            (0xE240u64 << 48) | PT | 0x05,               // BRA flow_test != 0x0F
+            (0x5C68u64 << 48) | (1u64 << 47) | PT,       // FMUL CC
+            (0x5C68u64 << 48) | (1u64 << 41) | PT,       // FMUL scale != 0
+            (0x5CC0u64 << 48) | (1u64 << 37) | PT,       // IADD3_reg shift != 0
+            (0x5CC0u64 << 48) | (1u64 << 31) | PT,       // IADD3_reg half_c != 0
+            (0x5C40u64 << 48) | (7u64 << 48) | (1u64 << 43) | PT, // LOP X
+            (0x5C40u64 << 48) | (7u64 << 48) | (1u64 << 47) | PT, // LOP CC
+            (0x5C40u64 << 48) | (2u64 << 48) | PT,       // LOP dest_pred != 7
+            (0x5BE0u64 << 48) | (7u64 << 48) | (1u64 << 38) | PT, // LOP3_reg X
+            (0x5BE0u64 << 48) | (2u64 << 48) | PT,       // LOP3_reg dest_pred != 7
+        ];
+        for &w in bad_words {
+            assert!(
+                matches!(
+                    lower_maxwell(&fs_hdr, &pack_bundles(&[w, exit_pt()]), &cfg),
+                    Err(ShaderError::UnsupportedFeature { .. })
+                ),
+                "expected fail-closed for 0x{w:016x}"
+            );
+        }
+
+        // All 6 ordered (1..=6) and 6 unordered (9..=14) FSETP compare ops.
+        let mut fsetp_insns: Vec<u64> = [1u64, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14]
+            .into_iter()
+            .map(|c| (0x5BB0u64 << 48) | (c << 48) | (7u64 << 39) | PT | 0x07)
+            .collect();
+        fsetp_insns.push(exit_pt());
+        let out = lower_maxwell(&fs_hdr, &pack_bundles(&fsetp_insns), &cfg).unwrap();
+        let cmps: Vec<(CmpOp, bool)> = out.program.blocks[0]
+            .insts
+            .iter()
+            .filter_map(|n| match n.inst {
+                Inst::CmpF32 { op, ordered, .. } => Some((op, ordered)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cmps,
+            vec![
+                (CmpOp::Lt, true),
+                (CmpOp::Eq, true),
+                (CmpOp::Le, true),
+                (CmpOp::Gt, true),
+                (CmpOp::Ne, true),
+                (CmpOp::Ge, true),
+                (CmpOp::Lt, false),
+                (CmpOp::Eq, false),
+                (CmpOp::Le, false),
+                (CmpOp::Gt, false),
+                (CmpOp::Ne, false),
+                (CmpOp::Ge, false),
+            ]
+        );
+    }
 }

@@ -218,6 +218,7 @@ impl ShaderCacheKey {
         stage: ShaderStage,
         header_bytes: &[u8],
         translate_policy_bits: u64,
+        unknown_opcode_policy: ShaderUnknownOpcodePolicy,
         translator_revision: u32,
         device_caps: &DeviceCaps,
     ) -> Self {
@@ -226,6 +227,11 @@ impl ShaderCacheKey {
         hasher.write_u64(u64::from(stage.as_u8()));
         hasher.write_bytes(header_bytes);
         hasher.write_u64(translate_policy_bits);
+        let op_pol: u64 = match unknown_opcode_policy {
+            ShaderUnknownOpcodePolicy::Exact => 0,
+            ShaderUnknownOpcodePolicy::ZeroNop => 1,
+        };
+        hasher.write_u64(op_pol);
         hasher.write_u64(u64::from(translator_revision));
         hasher.write_u64(device_caps.caps_bits());
         Self(hasher.finish())
@@ -345,11 +351,22 @@ mod tests {
         let code = [0x10u8; 32];
         let hdr = [0x20u8; 80];
         let caps = DeviceCaps::default();
-        let base = ShaderCacheKey::compute(
+        let mk = |c: &[u8],
+                  st: ShaderStage,
+                  h: &[u8],
+                  pol: u64,
+                  op_pol: ShaderUnknownOpcodePolicy,
+                  rev: u32,
+                  dc: &DeviceCaps| {
+            ShaderCacheKey::compute(c, st, h, pol, op_pol, rev, dc)
+        };
+        let exact = ShaderUnknownOpcodePolicy::Exact;
+        let base = mk(
             &code,
             ShaderStage::Vertex,
             &hdr,
             0x1111,
+            exact,
             TRANSLATOR_REVISION,
             &caps,
         );
@@ -359,43 +376,57 @@ mod tests {
         let mut hdr2 = hdr;
         hdr2[79] ^= 1;
         let variants = [
-            ShaderCacheKey::compute(
+            mk(
                 &code2,
                 ShaderStage::Vertex,
                 &hdr,
                 0x1111,
+                exact,
                 TRANSLATOR_REVISION,
                 &caps,
             ),
-            ShaderCacheKey::compute(
+            mk(
                 &code,
                 ShaderStage::Fragment,
                 &hdr,
                 0x1111,
+                exact,
                 TRANSLATOR_REVISION,
                 &caps,
             ),
-            ShaderCacheKey::compute(
+            mk(
                 &code,
                 ShaderStage::Vertex,
                 &hdr2,
                 0x1111,
+                exact,
                 TRANSLATOR_REVISION,
                 &caps,
             ),
-            ShaderCacheKey::compute(
+            mk(
                 &code,
                 ShaderStage::Vertex,
                 &hdr,
                 0x2222,
+                exact,
                 TRANSLATOR_REVISION,
                 &caps,
             ),
-            ShaderCacheKey::compute(
+            mk(
                 &code,
                 ShaderStage::Vertex,
                 &hdr,
                 0x1111,
+                ShaderUnknownOpcodePolicy::ZeroNop,
+                TRANSLATOR_REVISION,
+                &caps,
+            ),
+            mk(
+                &code,
+                ShaderStage::Vertex,
+                &hdr,
+                0x1111,
+                exact,
                 TRANSLATOR_REVISION.saturating_add(1),
                 &caps,
             ),
@@ -403,6 +434,23 @@ mod tests {
         for key in variants {
             assert_ne!(base, key);
         }
+    }
+
+    #[test]
+    fn cache_key_changes_when_device_caps_change() {
+        let code = [0x10u8; 32];
+        let hdr = [0x20u8; 80];
+        let caps = DeviceCaps::default();
+        let exact = ShaderUnknownOpcodePolicy::Exact;
+        let base = ShaderCacheKey::compute(
+            &code,
+            ShaderStage::Vertex,
+            &hdr,
+            0x1111,
+            exact,
+            TRANSLATOR_REVISION,
+            &caps,
+        );
 
         let caps_variants = [
             DeviceCaps {
@@ -436,6 +484,7 @@ mod tests {
                 ShaderStage::Vertex,
                 &hdr,
                 0x1111,
+                exact,
                 TRANSLATOR_REVISION,
                 &mutated_caps,
             );
@@ -540,6 +589,7 @@ mod tests {
             ShaderStage::Vertex,
             &[],
             0,
+            ShaderUnknownOpcodePolicy::Exact,
             1,
             &DeviceCaps::default(),
         );
@@ -548,6 +598,7 @@ mod tests {
             ShaderStage::Vertex,
             &[],
             0,
+            ShaderUnknownOpcodePolicy::Exact,
             1,
             &DeviceCaps::default(),
         );

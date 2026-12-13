@@ -37,6 +37,7 @@ const OP_LOAD: u16 = 61;
 const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
 const OP_EXT_INST: u16 = 12;
+const OP_PHI: u16 = 245;
 const OP_LABEL: u16 = 248;
 const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
@@ -58,6 +59,7 @@ fn result_id_offset(opcode: u16) -> Option<usize> {
         | OP_LOAD
         | OP_ACCESS_CHAIN
         | OP_EXT_INST
+        | OP_PHI
         | 124..=200 => Some(2),
         _ => None,
     }

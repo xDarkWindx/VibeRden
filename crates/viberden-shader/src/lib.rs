@@ -55,6 +55,7 @@ pub fn translate_maxwell_parts(
         header.stage,
         &header.raw,
         config.translate_policy_bits,
+        config.unknown_opcode_policy,
         TRANSLATOR_REVISION,
         &config.device_caps,
     );

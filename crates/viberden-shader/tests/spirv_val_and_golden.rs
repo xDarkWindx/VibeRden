@@ -1,8 +1,9 @@
 //! End-to-end Maxwell `SM_53` -> SSA IR -> SPIR-V 1.3 tests with real `spirv-val` validation and
 //! deterministic Golden Corpus hash pinning (`docs/architecture.md` §8.3).
 
+use std::env;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use viberden_shader::frontend::maxwell::pack_bundles;
@@ -33,7 +34,8 @@ fn enc_nop() -> u64 {
 
 fn enc_bra_rel(rel_bytes: i32, pred_idx: u8, negated: bool) -> u64 {
     let off24 = u64::from(rel_bytes.cast_unsigned() & 0x00FF_FFFF);
-    with_pred((0xE240u64 << 48) | (off24 << 20), pred_idx, negated)
+    // flow_test = 0x0F (FlowTest::T, unconditional CC) in bits [4:0]
+    with_pred((0xE240u64 << 48) | (off24 << 20) | 0x0F, pred_idx, negated)
 }
 
 fn enc_mov32i(dest: u8, imm: u32) -> u64 {
@@ -173,6 +175,7 @@ fn enc_iadd3_reg(dest: u8, src_a: u8, src_b: u8, src_c: u8) -> u64 {
 
 fn enc_lop_reg(dest: u8, src_a: u8, src_b: u8, bit_op: u8) -> u64 {
     (0x5C40u64 << 48)
+        | (7u64 << 48)
         | (u64::from(bit_op & 3) << 41)
         | (u64::from(src_b) << 20)
         | PRED_PT
@@ -182,6 +185,7 @@ fn enc_lop_reg(dest: u8, src_a: u8, src_b: u8, bit_op: u8) -> u64 {
 
 fn enc_lop3_reg(dest: u8, src_a: u8, src_b: u8, src_c: u8, lut: u8) -> u64 {
     (0x5BE0u64 << 48)
+        | (7u64 << 48)
         | (u64::from(src_c) << 39)
         | (u64::from(lut) << 28)
         | (u64::from(src_b) << 20)
@@ -196,13 +200,29 @@ fn build_stream(header: [u8; 80], insns: &[u64]) -> Vec<u8> {
     out
 }
 
-fn locate_spirv_val() -> &'static str {
-    const SDK_PATH: &str = r"C:\VulkanSDK\1.4.363.0\Bin\spirv-val.exe";
-    if Path::new(SDK_PATH).exists() {
-        SDK_PATH
-    } else {
-        "spirv-val"
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test resolves optional VULKAN_SDK spirv-val tool path"
+)]
+fn locate_spirv_val() -> PathBuf {
+    if let Ok(sdk) = env::var("VULKAN_SDK") {
+        for sub in ["Bin/spirv-val.exe", "bin/spirv-val"] {
+            let candidate = Path::new(&sdk).join(sub);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
     }
+    if Command::new("spirv-val")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+    {
+        return PathBuf::from("spirv-val");
+    }
+    PathBuf::from(r"C:\VulkanSDK\1.4.363.0\Bin\spirv-val.exe")
 }
 
 fn run_spirv_val(label: &str, words: &[u32]) -> Result<(), String> {
@@ -215,13 +235,13 @@ fn run_spirv_val(label: &str, words: &[u32]) -> Result<(), String> {
     }
 
     let tool = locate_spirv_val();
-    let mut child = Command::new(tool)
+    let mut child = Command::new(&tool)
         .args(["--target-env", "vulkan1.3", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("failed to launch `{tool}` for {label}: {e}"))?;
+        .map_err(|e| format!("failed to launch `{}` for {label}: {e}", tool.display()))?;
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
@@ -411,57 +431,57 @@ const EXPECTED_GOLDEN_HASHES: [(&str, [u8; 32]); 7] = [
     (
         "vertex_passthrough",
         [
-            0x82, 0x65, 0xdd, 0x34, 0x44, 0x9f, 0xa9, 0x75, 0x54, 0x0a, 0xe5, 0xd7, 0x81, 0xf3,
-            0x37, 0x58, 0x3b, 0x0e, 0x83, 0x19, 0xa6, 0xd8, 0x19, 0x69, 0xb1, 0x22, 0xd4, 0x58,
-            0xf9, 0x20, 0xae, 0x31,
+            0xef, 0xf0, 0x70, 0x98, 0x57, 0x06, 0x44, 0x42, 0xc4, 0xf1, 0x74, 0x76, 0x16, 0x88,
+            0x0a, 0xf9, 0xe7, 0xac, 0x4d, 0xa9, 0x04, 0x36, 0xb1, 0x18, 0xe7, 0xf9, 0x51, 0xe8,
+            0x0d, 0xee, 0x3c, 0xde,
         ],
     ),
     (
         "vertex_cbuf_transform",
         [
-            0x53, 0x33, 0x0c, 0x25, 0x33, 0x18, 0xc7, 0x5d, 0x84, 0x71, 0xe3, 0xdc, 0x7b, 0xb0,
-            0x3c, 0xb1, 0xd7, 0x32, 0xc7, 0x75, 0x87, 0x5d, 0x55, 0x44, 0xb2, 0x91, 0xd1, 0xff,
-            0x6f, 0xa1, 0x49, 0x2b,
+            0x96, 0x84, 0x4b, 0xb1, 0x1b, 0x3f, 0x91, 0x6d, 0x34, 0xf1, 0x44, 0x80, 0xae, 0xab,
+            0xfc, 0x54, 0xf3, 0x56, 0xec, 0x3e, 0xc0, 0x6a, 0x8f, 0x2d, 0x98, 0x64, 0x3b, 0xb8,
+            0xb9, 0x46, 0xc2, 0xbe,
         ],
     ),
     (
         "fragment_solid_color",
         [
-            0x08, 0x43, 0xbe, 0xdb, 0xd3, 0x79, 0x83, 0xe9, 0xb4, 0x53, 0x62, 0xbc, 0x4c, 0x12,
-            0x17, 0xf1, 0x93, 0xc4, 0x30, 0xf6, 0xae, 0x9b, 0xa5, 0x44, 0x6e, 0x60, 0x03, 0x2c,
-            0x7c, 0x84, 0x40, 0xfa,
+            0x13, 0x74, 0x1e, 0xee, 0x8a, 0xed, 0x7d, 0x6a, 0xa4, 0x0f, 0xc2, 0x5b, 0x10, 0xa0,
+            0xbc, 0xf5, 0x9f, 0x0a, 0x95, 0xaa, 0x58, 0x8d, 0x6b, 0xbf, 0xb8, 0xbb, 0x14, 0x0f,
+            0x9a, 0xa0, 0x49, 0x4b,
         ],
     ),
     (
         "fragment_interpolated_kil",
         [
-            0xcf, 0x43, 0xaf, 0x35, 0x00, 0xd8, 0x95, 0x7d, 0x24, 0x2c, 0x74, 0x7c, 0x3f, 0x54,
-            0x9c, 0x1f, 0xbf, 0x79, 0x05, 0x42, 0x94, 0x9e, 0xb4, 0x99, 0xc8, 0xab, 0x7f, 0x6d,
-            0xe0, 0x62, 0x24, 0x3b,
+            0xf6, 0xa2, 0xe0, 0x60, 0xa8, 0xb5, 0x86, 0xd7, 0x54, 0xc7, 0x55, 0x75, 0xff, 0x22,
+            0xb5, 0x89, 0x7b, 0x7b, 0x06, 0x75, 0xee, 0xb1, 0x37, 0xba, 0x8e, 0x7d, 0x62, 0xa5,
+            0x34, 0xd3, 0xf4, 0xb0,
         ],
     ),
     (
         "fragment_predicated_alu_and_bra",
         [
-            0x1e, 0xba, 0xea, 0xdc, 0x0b, 0xd3, 0x39, 0x49, 0x74, 0xb2, 0xa8, 0x6e, 0xd1, 0x3a,
-            0x31, 0xb0, 0xc3, 0x42, 0x30, 0x37, 0x19, 0x7e, 0xa5, 0x2e, 0xbb, 0xea, 0x41, 0xfc,
-            0x01, 0xaa, 0x78, 0x71,
+            0xa0, 0xd7, 0x0f, 0x15, 0x51, 0x46, 0x1d, 0xc4, 0x54, 0xbf, 0xff, 0xf3, 0x39, 0x99,
+            0x41, 0x48, 0x7b, 0x89, 0xe2, 0x04, 0x37, 0xae, 0xad, 0x24, 0x47, 0xc5, 0x60, 0xfa,
+            0xff, 0x73, 0x62, 0x2c,
         ],
     ),
     (
         "comprehensive_fp_variants",
         [
-            0x2f, 0x1f, 0x06, 0xc0, 0x81, 0x48, 0x09, 0x3f, 0x14, 0x08, 0xeb, 0x47, 0xd0, 0x13,
-            0x22, 0x74, 0x2b, 0x13, 0x8c, 0xb6, 0x42, 0xca, 0x5a, 0x1d, 0x07, 0x6f, 0xd8, 0xef,
-            0x30, 0xb1, 0x47, 0xd2,
+            0x83, 0x99, 0x97, 0x2b, 0x1a, 0x1e, 0x50, 0x46, 0x14, 0x48, 0xea, 0x0d, 0xa6, 0xb3,
+            0x85, 0x09, 0x2b, 0x13, 0x8c, 0x7e, 0x8f, 0xab, 0xb8, 0x45, 0xcd, 0xd0, 0xea, 0xbe,
+            0x47, 0xd3, 0x2a, 0xf5,
         ],
     ),
     (
         "comprehensive_int_and_pred_variants",
         [
-            0xab, 0xb4, 0x42, 0x60, 0xd8, 0x50, 0x37, 0xf3, 0x24, 0x31, 0xbf, 0x47, 0x02, 0x39,
-            0x8b, 0x00, 0xff, 0x12, 0x92, 0x17, 0x54, 0x50, 0xb6, 0x0c, 0xb8, 0xbe, 0xcb, 0xf1,
-            0xac, 0xed, 0xec, 0x26,
+            0x42, 0x9e, 0xd0, 0xed, 0x8d, 0xe8, 0x74, 0x8c, 0x24, 0xd1, 0xd7, 0xa0, 0xff, 0xd9,
+            0x98, 0xf8, 0xff, 0x12, 0x92, 0x2b, 0x99, 0xe7, 0x07, 0x43, 0x32, 0xa2, 0xc7, 0x76,
+            0xf0, 0x6d, 0xf6, 0x93,
         ],
     ),
 ];
@@ -592,10 +612,28 @@ fn fixture_comprehensive_int() -> Vec<u8> {
             | (6u64 << 8)
             | 0x07,
         (0x38C0u64 << 48) | (5u64 << 39) | (3u64 << 20) | PRED_PT | (7u64 << 8) | 0x07,
-        // LOP cbuf/imm with AND/OR/PASS_B + inv_a/inv_b
-        (0x4C40u64 << 48) | (1u64 << 40) | (1u64 << 39) | PRED_PT | (6u64 << 8) | 0x08,
-        (0x3840u64 << 48) | (1u64 << 41) | (0xFFu64 << 20) | PRED_PT | (8u64 << 8) | 0x08,
-        (0x5C40u64 << 48) | (3u64 << 41) | (7u64 << 20) | PRED_PT | (8u64 << 8) | 0x08,
+        // LOP cbuf/imm with AND/OR/PASS_B + inv_a/inv_b + dest_pred=PT (7 << 48)
+        (0x4C40u64 << 48)
+            | (7u64 << 48)
+            | (1u64 << 40)
+            | (1u64 << 39)
+            | PRED_PT
+            | (6u64 << 8)
+            | 0x08,
+        (0x3840u64 << 48)
+            | (7u64 << 48)
+            | (1u64 << 41)
+            | (0xFFu64 << 20)
+            | PRED_PT
+            | (8u64 << 8)
+            | 0x08,
+        (0x5C40u64 << 48)
+            | (7u64 << 48)
+            | (3u64 << 41)
+            | (7u64 << 20)
+            | PRED_PT
+            | (8u64 << 8)
+            | 0x08,
         // LOP3 cbuf/imm
         (0x0200u64 << 48) | (0xE8u64 << 48) | (7u64 << 39) | PRED_PT | (6u64 << 8) | 0x09,
         (0x3C00u64 << 48)
@@ -729,4 +767,81 @@ fn lower_rejects_unsupported_stages_and_unmodeled_flags() {
         vec![AttrId::ColorTarget(0, 0), AttrId::ColorTarget(0, 2)]
     );
     assert_spirv_val_ok("partial_rt_mask", &partial_res.spirv);
+}
+
+#[test]
+fn spirv_val_validates_bra_phi_dominance_predicated_ast_exit_and_unordered_fsetp() {
+    let cfg = TranslateConfig::default();
+
+    // [B2a] @P0 BRA target where fallthrough writes R0 and target reads R0 for ColorTarget(0) via OpPhi!
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    let phi_res = translate_maxwell_to_spirv(
+        &build_stream(
+            fs_hdr,
+            &[
+                enc_mov32i(0, 0.25f32.to_bits()),
+                enc_mov32i(1, 0.5f32.to_bits()),
+                enc_fsetp_imm(0, 7, 0, 13, 0.5), // NEU = 13 -> OpFUnordNotEqual (183)
+                enc_bra_rel(24, 0, false),       // offset 40, next=48, +24 -> 72
+                enc_mov32i(0, 1.0f32.to_bits()), // offset 48 (fallthrough modifies R0)
+                enc_nop(),                       // offset 56
+                enc_exit(),                      // offset 72 (merge block emits R0 via OpPhi)
+            ],
+        ),
+        &cfg,
+    )
+    .unwrap();
+    assert!(
+        phi_res.spirv.iter().any(|&w| (w & 0xFFFF) == 245),
+        "expected OpPhi (245) in merge block"
+    );
+    assert!(
+        phi_res.spirv.iter().any(|&w| (w & 0xFFFF) == 183),
+        "expected OpFUnordNotEqual (183) for FSETP.NEU"
+    );
+    assert_spirv_val_ok("bra_phi_dominance_and_funord", &phi_res.spirv);
+
+    // [B2b] Two conditional BRAs targeting the same offset rejected fail-closed.
+    let dup_bra_stream = build_stream(
+        fs_hdr,
+        &[
+            enc_bra_rel(24, 0, false), // 8 -> next 16 + 24 = 40
+            enc_bra_rel(16, 1, false), // 16 -> next 24 + 16 = 40
+            enc_nop(),                 // 24
+            enc_exit(),                // 40
+        ],
+    );
+    assert!(matches!(
+        translate_maxwell_to_spirv(&dup_bra_stream, &cfg),
+        Err(ShaderError::UnsupportedFeature { .. })
+    ));
+
+    // [B3a] Predicated @P0 AST in vertex shader.
+    let vs_hdr = MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[(0, 0xF)]);
+    let pred_ast_stream = build_stream(
+        vs_hdr,
+        &[
+            enc_ald(0, 0x80, 3),
+            enc_fsetp_imm(0, 7, 0, 4, 0.0),
+            with_pred(enc_ast(0, 0x80, 3), 0, false),
+            enc_ast(0, 0x70, 3),
+            enc_exit(),
+        ],
+    );
+    let ast_res = translate_maxwell_to_spirv(&pred_ast_stream, &cfg).unwrap();
+    assert_spirv_val_ok("predicated_ast_vertex", &ast_res.spirv);
+
+    // [B3b] Predicated @P0 EXIT in fragment shader.
+    let pred_exit_stream = build_stream(
+        fs_hdr,
+        &[
+            enc_mov32i(0, 1.0f32.to_bits()),
+            enc_fsetp_imm(0, 7, 0, 2, 1.0),
+            with_pred(enc_exit(), 0, false),
+            enc_mov32i(0, 0.0f32.to_bits()),
+            enc_exit(),
+        ],
+    );
+    let exit_res = translate_maxwell_to_spirv(&pred_exit_stream, &cfg).unwrap();
+    assert_spirv_val_ok("predicated_exit_fragment", &exit_res.spirv);
 }

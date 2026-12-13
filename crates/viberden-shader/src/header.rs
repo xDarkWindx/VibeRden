@@ -196,8 +196,8 @@ impl MaxwellHeader {
         ) = match sph_type {
             MaxwellSphType::Vtg => {
                 let imap_slice = raw.get(24..40).unwrap_or(&[]);
-                let omap_sysb = raw.get(51).copied().unwrap_or(0);
-                let omap_slice = raw.get(52..68).unwrap_or(&[]);
+                let omap_sysb = raw.get(53).copied().unwrap_or(0);
+                let omap_slice = raw.get(54..70).unwrap_or(&[]);
                 (
                     omap_sysb >> 4,
                     unpack_generic_nibbles(imap_slice),
@@ -303,7 +303,7 @@ impl MaxwellHeader {
             dst.copy_from_slice(&packed_in);
         }
 
-        if let Some(sysb) = raw.get_mut(51) {
+        if let Some(sysb) = raw.get_mut(53) {
             *sysb = output_position_mask << 4;
         }
 
@@ -314,7 +314,7 @@ impl MaxwellHeader {
             }
         }
         let packed_out = pack_generic_nibbles(&omap);
-        if let Some(dst) = raw.get_mut(52..68) {
+        if let Some(dst) = raw.get_mut(54..70) {
             dst.copy_from_slice(&packed_out);
         }
         raw
@@ -365,7 +365,11 @@ mod tests {
         raw[8..12].copy_from_slice(&0xBB00_0002u32.to_le_bytes());
         raw[12..16].copy_from_slice(&0xCC00_0040u32.to_le_bytes());
         raw[23] = 0x5A;
-        assert_eq!(raw[51], 0xF0);
+        // Verify VTG SPH byte offsets per program_header.h: omap_systemb=53, omap_generic_vector=54..70.
+        assert_eq!(raw[53], 0xF0);
+        assert_eq!(raw[54], 0x05);
+        assert_eq!(raw[51], 0x00);
+        assert_eq!(raw[52], 0x00);
 
         let hdr = MaxwellHeader::parse(&raw).expect("valid vertex header");
         assert_eq!(hdr.sph_type, MaxwellSphType::Vtg);

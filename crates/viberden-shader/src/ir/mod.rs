@@ -90,6 +90,7 @@ pub enum Inst {
     },
     CmpF32 {
         op: CmpOp,
+        ordered: bool,
         lhs: ValueId,
         rhs: ValueId,
     },
@@ -101,6 +102,11 @@ pub enum Inst {
     },
     BitcastU32ToF32(ValueId),
     BitcastF32ToU32(ValueId),
+    /// SSA join node merging predecessor values at a CFG merge block (`OpPhi`).
+    Phi {
+        ty: IrType,
+        incoming: Vec<(BlockId, ValueId)>,
+    },
     /// Fragment discard (`KIL` -> SPIR-V `OpKill`; block terminator).
     Discard,
     /// Unconditional branch to `BlockId` (block terminator).

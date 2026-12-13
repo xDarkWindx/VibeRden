@@ -118,6 +118,8 @@ pub enum SvcId {
     OutputDebugString = 0x27,
     /// `svcGetInfo` (`0x29`).
     GetInfo = 0x29,
+    /// `svcCreateEvent` (`0x45`).
+    CreateEvent = 0x45,
 }
 
 impl SvcId {
@@ -163,6 +165,7 @@ impl SvcId {
             0x26 => Some(Self::Break),
             0x27 => Some(Self::OutputDebugString),
             0x29 => Some(Self::GetInfo),
+            0x45 => Some(Self::CreateEvent),
             _ => None,
         }
     }
@@ -437,6 +440,8 @@ pub enum SvcRequest {
         /// Raw 32-bit guest thread handle.
         handle: u32,
     },
+    /// `svcCreateEvent()`
+    CreateEvent,
     /// `svcArbitrateLock(holding_handle, mutex_addr, requesting_handle)`
     ArbitrateLock {
         /// Expected current owner handle.
@@ -553,6 +558,7 @@ impl SvcRequest {
             Self::ResetSignal { .. } => SvcId::ResetSignal.as_u8(),
             Self::WaitSynchronization { .. } => SvcId::WaitSynchronization.as_u8(),
             Self::CancelSynchronization { .. } => SvcId::CancelSynchronization.as_u8(),
+            Self::CreateEvent => SvcId::CreateEvent.as_u8(),
             Self::ArbitrateLock { .. } => SvcId::ArbitrateLock.as_u8(),
             Self::ArbitrateUnlock { .. } => SvcId::ArbitrateUnlock.as_u8(),
             Self::WaitProcessWideKeyAtomic { .. } => SvcId::WaitProcessWideKeyAtomic.as_u8(),
@@ -581,6 +587,13 @@ pub enum SvcPayload {
     U32(u32),
     /// Newly created 32-bit guest handle (`W1`).
     Handle(GuestHandle),
+    /// Newly created pair of 32-bit guest handles (`W1`, `W2`, e.g. `svcCreateEvent`).
+    HandlePair {
+        /// First output handle (`W1`, writable event handle).
+        first: GuestHandle,
+        /// Second output handle (`W2`, readable event handle).
+        second: GuestHandle,
+    },
     /// `(ideal_core, affinity_mask)` returned by `svcGetThreadCoreMask`.
     CoreMask {
         /// Ideal CPU core.
@@ -1157,7 +1170,8 @@ impl KernelState {
             | SvcRequest::ClearEvent { .. }
             | SvcRequest::ResetSignal { .. }
             | SvcRequest::WaitSynchronization { .. }
-            | SvcRequest::CancelSynchronization { .. } => self.dispatch_sync_svc(caller, req),
+            | SvcRequest::CancelSynchronization { .. }
+            | SvcRequest::CreateEvent => self.dispatch_sync_svc(caller, req),
             SvcRequest::ArbitrateLock { .. }
             | SvcRequest::ArbitrateUnlock { .. }
             | SvcRequest::WaitProcessWideKeyAtomic { .. }
@@ -1542,7 +1556,31 @@ impl KernelState {
                         .cancel_synchronization(&mut self.objects, obj_h),
                 )
             }
+            SvcRequest::CreateEvent => self.handle_create_event(),
             _ => SvcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
+        }
+    }
+
+    fn handle_create_event(&mut self) -> SvcResponse {
+        let Ok(obj_h) = self.objects.insert(KObject::Event(KEvent::new(false))) else {
+            return SvcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+        };
+        let write_gh = match self.insert_guest_handle(obj_h) {
+            Ok(gh) => gh,
+            Err(e) => {
+                let _ = self.objects.remove(obj_h);
+                return SvcResponse::err(e.to_result_code());
+            }
+        };
+        match self.insert_guest_handle(obj_h) {
+            Ok(read_gh) => SvcResponse::ok(SvcPayload::HandlePair {
+                first: write_gh,
+                second: read_gh,
+            }),
+            Err(e) => {
+                let _ = self.handle_close_handle(write_gh.raw());
+                SvcResponse::err(e.to_result_code())
+            }
         }
     }
 
@@ -4632,5 +4670,128 @@ mod tests {
                 .waiting_mutex_owner,
             None
         );
+    }
+
+    #[test]
+    fn create_event_full_lifecycle() {
+        assert_eq!(SvcId::from_imm(0x45), Some(SvcId::CreateEvent));
+        assert_eq!(SvcRequest::CreateEvent.imm(), 0x45);
+
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let objects_before = k.objects().len();
+
+        let r = k.dispatch_svc(main_t, SvcRequest::CreateEvent, None);
+        assert_eq!(r.result, ResultCode::SUCCESS);
+        let SvcPayload::HandlePair {
+            first: write_gh,
+            second: read_gh,
+        } = r.payload
+        else {
+            panic!("expected HandlePair");
+        };
+        assert_ne!(write_gh, read_gh);
+        assert_eq!(k.objects().len(), objects_before + 1);
+
+        let w = write_gh.raw();
+        let rd = read_gh.raw();
+        let wait0 = |k: &mut KernelState| {
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::WaitSynchronization {
+                    handles: vec![rd],
+                    timeout_ns: 0,
+                },
+                None,
+            )
+        };
+        let call = |k: &mut KernelState, req: SvcRequest| k.dispatch_svc(main_t, req, None).result;
+
+        assert_eq!(wait0(&mut k).result, ResultCode::KERNEL_TIMED_OUT);
+        assert_eq!(
+            call(&mut k, SvcRequest::ResetSignal { handle: rd }),
+            ResultCode::KERNEL_INVALID_STATE
+        );
+
+        assert_eq!(
+            call(&mut k, SvcRequest::SignalEvent { handle: w }),
+            ResultCode::SUCCESS
+        );
+        let wait_ok = wait0(&mut k);
+        assert_eq!(wait_ok.result, ResultCode::SUCCESS);
+        assert_eq!(wait_ok.payload, SvcPayload::U32(0));
+
+        assert_eq!(
+            call(&mut k, SvcRequest::ResetSignal { handle: rd }),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            call(&mut k, SvcRequest::ResetSignal { handle: rd }),
+            ResultCode::KERNEL_INVALID_STATE
+        );
+
+        assert_eq!(
+            call(&mut k, SvcRequest::SignalEvent { handle: w }),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            call(&mut k, SvcRequest::ClearEvent { handle: w }),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(wait0(&mut k).result, ResultCode::KERNEL_TIMED_OUT);
+
+        assert_eq!(
+            call(&mut k, SvcRequest::CloseHandle { handle: w }),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(k.objects().len(), objects_before + 1);
+        assert_eq!(
+            call(&mut k, SvcRequest::CloseHandle { handle: rd }),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(k.objects().len(), objects_before);
+    }
+
+    #[test]
+    fn create_event_atomic_rollback_on_handle_and_object_exhaustion() {
+        let small_cfg = KernelConfig {
+            page_table: PageTableConfig {
+                address_space_kind: AddressSpaceKind::Bit64,
+                platform: PlatformFacts::SWITCH1,
+                dram_layout: DramLayout::Gb4,
+                code_range: RegionBounds::new(
+                    GuestVAddr::new(HOS_ASLR_START_39),
+                    ByteLen::new(0x40_0000),
+                ),
+                max_regions: DEFAULT_MAX_VM_REGIONS,
+                application_memory_cap: None,
+            },
+            handle_table_size: 2,
+            max_kernel_objects: 2,
+            max_threads: 4,
+            program_id: TitleId::new(0x0100_0000_0000_0001),
+            process_id: 1,
+        };
+        let mut k2 = KernelState::new(small_cfg, MappingEpochClock::new()).unwrap();
+        let dummy = viberden_types::KernelObjectHandle::from_raw_parts(0, 1).unwrap();
+        let ev_obj = k2.create_event_object(false).unwrap();
+        let _gh1 = k2.insert_ipc_handle(ev_obj).unwrap();
+
+        // Only 1 handle slot left -> rolls back first inserted handle and newly created KEvent.
+        let fail_1_slot = k2.dispatch_svc(dummy, SvcRequest::CreateEvent, None);
+        assert_eq!(fail_1_slot.result, ResultCode::KERNEL_OUT_OF_HANDLES);
+        assert_eq!(k2.handle_table().len(), 1);
+        assert_eq!(k2.objects().len(), 1);
+
+        // 0 handle slots left -> rolls back newly created KEvent.
+        let _gh2 = k2.insert_ipc_handle(ev_obj).unwrap();
+        let fail_0_slots = k2.dispatch_svc(dummy, SvcRequest::CreateEvent, None);
+        assert_eq!(fail_0_slots.result, ResultCode::KERNEL_OUT_OF_HANDLES);
+        assert_eq!(k2.handle_table().len(), 2);
+        assert_eq!(k2.objects().len(), 1);
+
+        // 0 object slots left -> returns KERNEL_OUT_OF_RESOURCE.
+        let _ev_obj2 = k2.create_event_object(false).unwrap();
+        let fail_obj_full = k2.dispatch_svc(dummy, SvcRequest::CreateEvent, None);
+        assert_eq!(fail_obj_full.result, ResultCode::KERNEL_OUT_OF_RESOURCE);
     }
 }

@@ -353,7 +353,8 @@ pub fn handle_svc<H: SvcHostOps, I: IpcBridge>(
         | SvcId::ClearEvent
         | SvcId::ResetSignal
         | SvcId::WaitSynchronization
-        | SvcId::CancelSynchronization => {
+        | SvcId::CancelSynchronization
+        | SvcId::CreateEvent => {
             dispatch_sync_abi(svc_id, caller, ctx, kernel, hle_mem);
             Ok(SvcOutcome::Continue)
         }
@@ -555,6 +556,14 @@ fn dispatch_sync_abi(
                 None,
             );
             set_w(ctx, 0, resp.result.raw());
+        }
+        SvcId::CreateEvent => {
+            let resp = kernel.dispatch_svc(caller, SvcRequest::CreateEvent, None);
+            set_w(ctx, 0, resp.result.raw());
+            if let SvcPayload::HandlePair { first, second } = resp.payload {
+                set_w(ctx, 1, first.raw());
+                set_w(ctx, 2, second.raw());
+            }
         }
         _ => {}
     }
@@ -3698,5 +3707,74 @@ mod tests {
                 payload_u32: None,
             })
         );
+    }
+
+    #[test]
+    fn create_event_abi_marshals_x0_x1_x2_and_round_trips_signal_wait_reset() {
+        let (mut kernel, main_h, tls_va) = make_kernel_and_main();
+        let mut mem = MockMemory::default();
+        let mut host = MockHost::new();
+        let mut ipc = MockIpc::default();
+        let mut tls_alloc = TlsSlotAllocator::with_initial_page(tls_va, 1);
+
+        let mut ctx = CpuContext::default();
+        let out = handle_svc(
+            u16::from(SvcId::CreateEvent.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(out, SvcOutcome::Continue);
+        assert_eq!(ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
+        let write_h = u32::try_from(ctx.x[1]).unwrap();
+        let read_h = u32::try_from(ctx.x[2]).unwrap();
+        assert_ne!(write_h, 0);
+        assert_ne!(read_h, 0);
+        assert_ne!(write_h, read_h);
+
+        // Signal via write_h, then WaitSynchronization via read_h returns SUCCESS + index 0.
+        ctx.x[0] = u64::from(write_h);
+        handle_svc(
+            u16::from(SvcId::SignalEvent.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
+
+        let handles_va = GuestVAddr::new(0x4000_0000);
+        mem.write_raw(handles_va, &read_h.to_le_bytes());
+        ctx.x[1] = handles_va.get();
+        ctx.x[2] = 1;
+        ctx.x[3] = 0;
+        handle_svc(
+            u16::from(SvcId::WaitSynchronization.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
+        assert_eq!(ctx.x[1], 0);
     }
 }

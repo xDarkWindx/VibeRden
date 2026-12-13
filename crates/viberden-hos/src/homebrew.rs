@@ -284,52 +284,66 @@ pub const fn exit_trampoline_bytes() -> [u8; 8] {
     [a0, a1, a2, a3, b0, b1, b2, b3]
 }
 
-/// Bitmask of implemented SVCs in `0x00..=0x3F`.
-const SYSCALL_HINT_MASK0: u64 = (1_u64 << (SvcId::SetHeapSize as u8))
-    | (1_u64 << (SvcId::SetMemoryPermission as u8))
-    | (1_u64 << (SvcId::SetMemoryAttribute as u8))
-    | (1_u64 << (SvcId::MapMemory as u8))
-    | (1_u64 << (SvcId::UnmapMemory as u8))
-    | (1_u64 << (SvcId::QueryMemory as u8))
-    | (1_u64 << (SvcId::ExitProcess as u8))
-    | (1_u64 << (SvcId::CreateThread as u8))
-    | (1_u64 << (SvcId::StartThread as u8))
-    | (1_u64 << (SvcId::ExitThread as u8))
-    | (1_u64 << (SvcId::SleepThread as u8))
-    | (1_u64 << (SvcId::GetThreadPriority as u8))
-    | (1_u64 << (SvcId::SetThreadPriority as u8))
-    | (1_u64 << (SvcId::GetThreadCoreMask as u8))
-    | (1_u64 << (SvcId::SetThreadCoreMask as u8))
-    | (1_u64 << (SvcId::GetCurrentProcessorNumber as u8))
-    | (1_u64 << (SvcId::SignalEvent as u8))
-    | (1_u64 << (SvcId::ClearEvent as u8))
-    | (1_u64 << (SvcId::MapSharedMemory as u8))
-    | (1_u64 << (SvcId::UnmapSharedMemory as u8))
-    | (1_u64 << (SvcId::CreateTransferMemory as u8))
-    | (1_u64 << (SvcId::CloseHandle as u8))
-    | (1_u64 << (SvcId::ResetSignal as u8))
-    | (1_u64 << (SvcId::WaitSynchronization as u8))
-    | (1_u64 << (SvcId::CancelSynchronization as u8))
-    | (1_u64 << (SvcId::ArbitrateLock as u8))
-    | (1_u64 << (SvcId::ArbitrateUnlock as u8))
-    | (1_u64 << (SvcId::WaitProcessWideKeyAtomic as u8))
-    | (1_u64 << (SvcId::SignalProcessWideKey as u8))
-    | (1_u64 << (SvcId::GetSystemTick as u8))
-    | (1_u64 << (SvcId::ConnectToNamedPort as u8))
-    | (1_u64 << (SvcId::SendSyncRequest as u8))
-    | (1_u64 << (SvcId::GetProcessId as u8))
-    | (1_u64 << (SvcId::GetThreadId as u8))
-    | (1_u64 << (SvcId::Break as u8))
-    | (1_u64 << (SvcId::OutputDebugString as u8))
-    | (1_u64 << (SvcId::GetInfo as u8));
+const IMPLEMENTED_SVCS_LO: &[SvcId] = &[
+    SvcId::SetHeapSize,
+    SvcId::SetMemoryPermission,
+    SvcId::SetMemoryAttribute,
+    SvcId::MapMemory,
+    SvcId::UnmapMemory,
+    SvcId::QueryMemory,
+    SvcId::ExitProcess,
+    SvcId::CreateThread,
+    SvcId::StartThread,
+    SvcId::ExitThread,
+    SvcId::SleepThread,
+    SvcId::GetThreadPriority,
+    SvcId::SetThreadPriority,
+    SvcId::GetThreadCoreMask,
+    SvcId::SetThreadCoreMask,
+    SvcId::GetCurrentProcessorNumber,
+    SvcId::SignalEvent,
+    SvcId::ClearEvent,
+    SvcId::MapSharedMemory,
+    SvcId::UnmapSharedMemory,
+    SvcId::CreateTransferMemory,
+    SvcId::CloseHandle,
+    SvcId::ResetSignal,
+    SvcId::WaitSynchronization,
+    SvcId::CancelSynchronization,
+    SvcId::ArbitrateLock,
+    SvcId::ArbitrateUnlock,
+    SvcId::WaitProcessWideKeyAtomic,
+    SvcId::SignalProcessWideKey,
+    SvcId::GetSystemTick,
+    SvcId::ConnectToNamedPort,
+    SvcId::SendSyncRequest,
+    SvcId::GetProcessId,
+    SvcId::GetThreadId,
+    SvcId::Break,
+    SvcId::OutputDebugString,
+    SvcId::GetInfo,
+];
+
+const IMPLEMENTED_SVCS_HI: &[SvcId] = &[SvcId::CreateEvent];
+
+const fn svc_bitmask(mut ids: &[SvcId], base: u8) -> u64 {
+    let mut mask = 0_u64;
+    while let Some((&id, rest)) = ids.split_first() {
+        mask = mask.wrapping_add(1_u64 << ((id as u8).saturating_sub(base)));
+        ids = rest;
+    }
+    mask
+}
 
 /// Computes `(mask_0x00_0x3f, mask_0x40_0x7f, mask_0x80_0xbf)` for all SVCs implemented by
 /// `viberden-hos`.
 #[must_use]
 pub const fn syscall_available_hints() -> (u64, u64, u64) {
-    // SVCs 0x40..=0x7F live in mask1 (`bit = id - 64`).
-    let mask1 = 1_u64 << ((SvcId::CreateEvent as u8).saturating_sub(64));
-    (SYSCALL_HINT_MASK0, mask1, 0)
+    (
+        svc_bitmask(IMPLEMENTED_SVCS_LO, 0),
+        svc_bitmask(IMPLEMENTED_SVCS_HI, 64),
+        0,
+    )
 }
 
 /// Encodes the initial 512-byte TLS slot for the main thread:

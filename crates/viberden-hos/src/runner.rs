@@ -530,18 +530,10 @@ where
 
             // Step 2: Deterministic round-robin core selection, idle timer jump, or exit/deadlock.
             let Some((selected_core, next_handle)) = self.select_next_running_thread() else {
-                if let Some(deadline) = self.kernel.next_wake_tick() {
-                    let _ = self.kernel.set_system_tick(deadline);
-                    continue;
+                if let Some(stop_reason) = self.handle_idle_or_deadlock() {
+                    return Ok(self.build_report(stop_reason, total_steps));
                 }
-                let blocked_threads = self.count_blocked_threads();
-                if blocked_threads > 0 {
-                    let _ = self.ipc.gaps_mut().mark_last_causal();
-                    return Ok(
-                        self.build_report(StopReason::Deadlock { blocked_threads }, total_steps)
-                    );
-                }
-                return Ok(self.build_report(StopReason::AllThreadsExited, total_steps));
+                continue;
             };
 
             // Step 3: Context switch (`clear_exclusive_state`) + unconditional typed writeback.
@@ -581,6 +573,8 @@ where
             let tick_delta = executed.saturating_mul(self.config.ticks_per_step);
             if tick_delta != 0 {
                 let _ = self.kernel.advance_ticks(tick_delta);
+                self.ipc
+                    .advance_periodic_events(self.kernel.system_tick(), &mut self.kernel);
             }
             if let Some(ts) = self.threads.get_mut(&next_handle) {
                 ts.remaining_quantum = ts.remaining_quantum.saturating_sub(executed);
@@ -625,6 +619,36 @@ where
                 return Ok(self.build_report(StopReason::StepLimitReached, total_steps));
             }
         }
+    }
+
+    fn handle_idle_or_deadlock(&mut self) -> Option<StopReason> {
+        let blocked_threads = self.count_blocked_threads();
+        if blocked_threads == 0 {
+            return Some(StopReason::AllThreadsExited);
+        }
+        let now_tick = self.kernel.system_tick();
+        let kernel_wake = self.kernel.next_wake_tick();
+        let periodic_wake = self
+            .ipc
+            .next_periodic_event_tick(now_tick)
+            .filter(|&t| t > now_tick);
+        let next_deadline = match (kernel_wake, periodic_wake) {
+            (Some(kw), Some(pw)) => Some(kw.min(pw)),
+            (Some(kw), None) => Some(kw),
+            (None, Some(pw)) => Some(pw),
+            (None, None) => None,
+        };
+        if let Some(deadline) = next_deadline {
+            let _ = self.kernel.set_system_tick(deadline);
+            self.ipc
+                .advance_periodic_events(self.kernel.system_tick(), &mut self.kernel);
+            if self.select_next_running_thread().is_some() || self.kernel.next_wake_tick().is_some()
+            {
+                return None;
+            }
+        }
+        let _ = self.ipc.gaps_mut().mark_last_causal();
+        Some(StopReason::Deadlock { blocked_threads })
     }
 
     fn select_next_running_thread(&self) -> Option<(u8, KernelObjectHandle)> {
@@ -1477,6 +1501,12 @@ mod tests {
     #[derive(Default)]
     struct MockIpc {
         gaps: ServiceGapReport,
+        periodic_interval: Option<u64>,
+        next_periodic_tick: Option<u64>,
+        periodic_event_handle: Option<KernelObjectHandle>,
+        periodic_advance_calls: u32,
+        periodic_fires: u32,
+        return_stale_tick: bool,
     }
 
     impl IpcBridge for MockIpc {
@@ -1506,6 +1536,44 @@ mod tests {
         }
         fn gpu_counters(&self) -> super::HeadlessGpuCounters {
             super::HeadlessGpuCounters::default()
+        }
+        fn next_periodic_event_tick(&self, now_tick: u64) -> Option<u64> {
+            if self.return_stale_tick {
+                return Some(now_tick);
+            }
+            self.next_periodic_tick
+        }
+        fn advance_periodic_events(&mut self, now_tick: u64, kernel: &mut KernelState) {
+            self.periodic_advance_calls = self.periodic_advance_calls.saturating_add(1);
+            if let Some(due) = self.next_periodic_tick
+                && now_tick >= due
+            {
+                self.periodic_fires = self.periodic_fires.saturating_add(1);
+                if let Some(ev) = self.periodic_event_handle {
+                    let _ = kernel.dispatch_svc(
+                        ev,
+                        SvcRequest::SignalEvent {
+                            handle: kernel
+                                .handle_table()
+                                .try_for_each(|gh, h| {
+                                    if h == ev {
+                                        std::ops::ControlFlow::Break(gh.raw())
+                                    } else {
+                                        std::ops::ControlFlow::Continue(())
+                                    }
+                                })
+                                .break_value()
+                                .unwrap_or(0),
+                        },
+                        None,
+                    );
+                }
+                if let Some(interval) = self.periodic_interval {
+                    self.next_periodic_tick = Some(now_tick.saturating_add(interval));
+                } else {
+                    self.next_periodic_tick = None;
+                }
+            }
         }
     }
 
@@ -3004,5 +3072,128 @@ mod tests {
         assert_eq!(report.svc_histogram.get(&0x09).copied(), Some(1));
         assert_eq!(report.svc_histogram.get(&0x0A).copied(), Some(1));
         assert_eq!(report.svc_histogram.get(&0x07).copied(), Some(1));
+    }
+
+    #[test]
+    fn periodic_event_wakes_idle_waiter_and_fires_on_active_ticks() {
+        // 1. Thread waits infinitely on a VSync KEvent; runner jumps to periodic deadline,
+        //    signals VSync, wakes thread, and thread exits cleanly.
+        let entry = GuestVAddr::new(HOS_ASLR_START_39);
+        let handles_va = GuestVAddr::new(0x4000_0000);
+        let mut env = MockRunnerEnv::new();
+        env.load_code(entry, &[op_svc(0x18), op_svc(0x07)]);
+        let (mut m, main_h) = build_machine(entry, env, RunnerConfig::default());
+
+        let ev_obj = m.kernel_mut().create_event_object(false).unwrap();
+        let ev_gh = m.kernel_mut().insert_ipc_handle(ev_obj).unwrap();
+        m.env.map_ram(handles_va, &ev_gh.raw().to_le_bytes());
+
+        let mut ctx = m.thread_state(main_h).unwrap().ctx.clone();
+        let _ = ctx.set_gpr(1, handles_va.get());
+        let _ = ctx.set_gpr(2, 1);
+        let _ = ctx.set_gpr(3, u64::MAX); // timeout_ns = -1 (infinite)
+        m.register_thread(main_h, ctx, m.thread_state(main_h).unwrap().tls_va);
+
+        m.ipc_mut().periodic_interval = Some(1_000);
+        m.ipc_mut().next_periodic_tick = Some(1_000);
+        m.ipc_mut().periodic_event_handle = Some(ev_obj);
+
+        let report = m.run_until_stop(16).unwrap();
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+        assert!(report.total_ticks >= 1_000);
+        assert!(m.ipc().periodic_fires >= 1);
+        assert_eq!(m.thread_state(main_h).unwrap().ctx.x[0], 0);
+        assert_eq!(m.thread_state(main_h).unwrap().ctx.x[1], 0);
+
+        // 2. Active tick advance invokes advance_periodic_events without going idle.
+        let mut env2 = MockRunnerEnv::new();
+        env2.load_code(entry, &[OP_NOP, OP_NOP, OP_NOP, op_svc(0x07)]);
+        let (mut m2, _h2) = build_machine(entry, env2, RunnerConfig::default());
+        m2.ipc_mut().next_periodic_tick = Some(2);
+        let rep2 = m2.run_until_stop(16).unwrap();
+        assert_eq!(rep2.stop_reason, StopReason::ProcessExited);
+        assert!(m2.ipc().periodic_advance_calls >= 1);
+        assert_eq!(m2.ipc().periodic_fires, 1);
+    }
+
+    #[test]
+    fn periodic_event_coexists_with_timed_waiter_and_guards_deadlock() {
+        let entry = GuestVAddr::new(HOS_ASLR_START_39);
+        let handles_va = GuestVAddr::new(0x4000_0000);
+
+        // 1. Timed WaitSynchronization (10 ms = 192_000 ticks) with periodic VSync at 500 ticks:
+        //    VSync wakes the thread BEFORE the 192_000-tick timeout!
+        let mut env1 = MockRunnerEnv::new();
+        env1.load_code(entry, &[op_svc(0x18), op_svc(0x07)]);
+        let (mut m1, h1) = build_machine(entry, env1, RunnerConfig::default());
+        let event_obj1 = m1.kernel_mut().create_event_object(false).unwrap();
+        let gh1 = m1.kernel_mut().insert_ipc_handle(event_obj1).unwrap();
+        m1.env.map_ram(handles_va, &gh1.raw().to_le_bytes());
+        let mut ctx1 = m1.thread_state(h1).unwrap().ctx.clone();
+        let _ = ctx1.set_gpr(1, handles_va.get());
+        let _ = ctx1.set_gpr(2, 1);
+        let _ = ctx1.set_gpr(3, 10_000_000); // 10ms
+        m1.register_thread(h1, ctx1, m1.thread_state(h1).unwrap().tls_va);
+        m1.ipc_mut().next_periodic_tick = Some(500);
+        m1.ipc_mut().periodic_event_handle = Some(event_obj1);
+        let rep1 = m1.run_until_stop(16).unwrap();
+        assert_eq!(rep1.stop_reason, StopReason::ProcessExited);
+        assert!(rep1.total_ticks < 10_000);
+        assert_eq!(m1.thread_state(h1).unwrap().ctx.x[0], 0);
+
+        // 2. Periodic event fires at 100 ticks without waking a timed sleeper (10ms -> 192_000):
+        //    runner continues and wakes the sleeper at 192_000 instead of falsely deadlocking!
+        let mut env2 = MockRunnerEnv::new();
+        env2.load_code(entry, &[op_svc(0x0B), op_svc(0x07)]);
+        let (mut m2, h2) = build_machine(entry, env2, RunnerConfig::default());
+        let mut ctx2 = m2.thread_state(h2).unwrap().ctx.clone();
+        let _ = ctx2.set_gpr(0, 10_000_000); // 10ms sleep
+        m2.register_thread(h2, ctx2, m2.thread_state(h2).unwrap().tls_va);
+        m2.ipc_mut().next_periodic_tick = Some(100);
+        let rep2 = m2.run_until_stop(16).unwrap();
+        assert_eq!(rep2.stop_reason, StopReason::ProcessExited);
+        assert_eq!(m2.ipc().periodic_fires, 1);
+
+        // 3. Deadlock guard: blocked thread on unrelated event + periodic VSync that never wakes
+        //    it must terminate as Deadlock (not infinite-loop!).
+        let mut env3 = MockRunnerEnv::new();
+        env3.load_code(entry, &[op_svc(0x18), op_svc(0x07)]);
+        let (mut m3, h3) = build_machine(entry, env3, RunnerConfig::default());
+        let event_obj3 = m3.kernel_mut().create_event_object(false).unwrap();
+        let gh3 = m3.kernel_mut().insert_ipc_handle(event_obj3).unwrap();
+        m3.env.map_ram(handles_va, &gh3.raw().to_le_bytes());
+        let mut ctx3 = m3.thread_state(h3).unwrap().ctx.clone();
+        let _ = ctx3.set_gpr(1, handles_va.get());
+        let _ = ctx3.set_gpr(2, 1);
+        let _ = ctx3.set_gpr(3, u64::MAX);
+        m3.register_thread(h3, ctx3, m3.thread_state(h3).unwrap().tls_va);
+        m3.ipc_mut().periodic_interval = Some(1_000);
+        m3.ipc_mut().next_periodic_tick = Some(1_000);
+        let rep3 = m3.run_until_stop(16).unwrap();
+        assert_eq!(
+            rep3.stop_reason,
+            StopReason::Deadlock { blocked_threads: 1 }
+        );
+        assert_eq!(m3.ipc().periodic_fires, 1);
+
+        // 4. Stale periodic tick (<= now_tick) does not jump or infinite-loop.
+        let mut env4 = MockRunnerEnv::new();
+        env4.load_code(entry, &[op_svc(0x18), op_svc(0x07)]);
+        let (mut m4, h4) = build_machine(entry, env4, RunnerConfig::default());
+        let event_obj4 = m4.kernel_mut().create_event_object(false).unwrap();
+        let gh4 = m4.kernel_mut().insert_ipc_handle(event_obj4).unwrap();
+        m4.env.map_ram(handles_va, &gh4.raw().to_le_bytes());
+        let mut ctx4 = m4.thread_state(h4).unwrap().ctx.clone();
+        let _ = ctx4.set_gpr(1, handles_va.get());
+        let _ = ctx4.set_gpr(2, 1);
+        let _ = ctx4.set_gpr(3, u64::MAX);
+        m4.register_thread(h4, ctx4, m4.thread_state(h4).unwrap().tls_va);
+        m4.ipc_mut().return_stale_tick = true;
+        let rep4 = m4.run_until_stop(16).unwrap();
+        assert_eq!(
+            rep4.stop_reason,
+            StopReason::Deadlock { blocked_threads: 1 }
+        );
+        assert_eq!(m4.ipc().periodic_fires, 0);
     }
 }

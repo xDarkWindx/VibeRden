@@ -638,6 +638,16 @@ pub trait IpcBridge {
 
     /// Returns a live snapshot of headless `vi` / `nvdrv` diagnostic counters.
     fn gpu_counters(&self) -> HeadlessGpuCounters;
+
+    /// Returns the next guest system tick at which a periodic service event (e.g. `VSync`) should
+    /// fire, or `None` if no periodic events are armed.
+    fn next_periodic_event_tick(&self, _now_tick: u64) -> Option<u64> {
+        None
+    }
+
+    /// Advances any periodic service events due at or before `now_tick` (e.g. signaling `VSync`
+    /// `KEvent`s in `kernel`).
+    fn advance_periodic_events(&mut self, _now_tick: u64, _kernel: &mut KernelState) {}
 }
 
 struct RefCountedHandler {

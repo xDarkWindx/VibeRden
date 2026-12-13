@@ -164,6 +164,25 @@ pub trait GpuMemoryBus {
     fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError>;
     /// Returns the deterministic GPU timestamp in nanoseconds.
     fn timestamp_ns(&self) -> u64;
+
+    /// Resolves `[gpu_va, gpu_va + len)` into ordered non-empty backing-memory intervals
+    /// `(start, len)` in a canonical address domain where aliased GPU VAs (e.g. duplicate
+    /// `MapBufferEx` mappings of the same `nvmap` handle or mirrored guest pages) overlap.
+    fn resolve_backing_ranges(
+        &self,
+        gpu_va: GpuVAddr,
+        len: u64,
+        out: &mut Vec<(u64, u64)>,
+    ) -> Result<(), GpuExecError> {
+        if len == 0 || gpu_va.get().checked_add(len).is_none() {
+            return Err(GpuExecError::UnmappedGpuVa {
+                gpu_va,
+                len: ByteLen::new(len),
+            });
+        }
+        out.push((gpu_va.get(), len));
+        Ok(())
+    }
 }
 
 /// Deterministic execution statistics returned by [`MaxwellChannelExecutor::submit_gpfifo`].
@@ -5191,5 +5210,37 @@ mod tests {
                 op: "maxwell_compute_reg_oob"
             }
         );
+    }
+
+    #[test]
+    fn gpu_memory_bus_default_resolve_backing_ranges_validates_bounds() {
+        struct DummyBus;
+        impl GpuMemoryBus for DummyBus {
+            fn read_gpu(&mut self, _gpu_va: GpuVAddr, _dst: &mut [u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn write_gpu(&mut self, _gpu_va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn timestamp_ns(&self) -> u64 {
+                0
+            }
+        }
+        let bus = DummyBus;
+        let mut out = Vec::new();
+        bus.resolve_backing_ranges(GpuVAddr::new(0x1000), 64, &mut out)
+            .unwrap();
+        assert_eq!(out, vec![(0x1000, 64)]);
+        assert!(matches!(
+            bus.resolve_backing_ranges(GpuVAddr::new(0x1000), 0, &mut out),
+            Err(GpuExecError::UnmappedGpuVa { .. })
+        ));
+        assert!(matches!(
+            bus.resolve_backing_ranges(GpuVAddr::new(u64::MAX), 1, &mut out),
+            Err(GpuExecError::UnmappedGpuVa { .. })
+        ));
     }
 }

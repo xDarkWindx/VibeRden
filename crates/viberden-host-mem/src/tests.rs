@@ -5954,3 +5954,57 @@ fn w5d_shared_fastmem_exclusive_write_watch_fail_closed_on_vm_failure() {
     host.begin_shutdown();
     host.drain_and_close();
 }
+
+#[test]
+fn access_guard_translate_guest_range_returns_physical_segments_and_rejects_unmapped() {
+    let tr = FlatGuestMap::new();
+    let host = HostMemory::new(small_config(4, 2, 16, 1), tr, NoopProducerLander).unwrap();
+    let w = WriterId::HleService(0);
+    host.register_writer(w).unwrap();
+
+    let va0 = GuestVAddr::new(0x10_0000);
+    let pa0 = GuestPAddr::new(PAGE);
+    let pa1 = GuestPAddr::new(3 * PAGE);
+    let _ = host
+        .translator()
+        .prepare_map_pages(va0, pa0, 1, GuestPagePerms::READ_WRITE)
+        .unwrap()
+        .commit();
+    let _ = host
+        .translator()
+        .prepare_map_pages(
+            GuestVAddr::new(va0.get() + PAGE),
+            pa1,
+            1,
+            GuestPagePerms::READ_WRITE,
+        )
+        .unwrap()
+        .commit();
+
+    let guard = host.open_producer_view(w).unwrap();
+    let mut segs = Vec::new();
+    let epoch = guard
+        .translate_guest_range(
+            GuestVAddr::new(va0.get() + 0x100),
+            ByteLen::new(PAGE),
+            &mut segs,
+        )
+        .unwrap();
+    assert!(epoch.get() >= 1);
+    assert_eq!(segs.len(), 2);
+    assert_eq!(segs[0].paddr, GuestPAddr::new(pa0.get() + 0x100));
+    assert_eq!(segs[0].len, ByteLen::new(PAGE - 0x100));
+    assert_eq!(segs[1].paddr, pa1);
+    assert_eq!(segs[1].len, ByteLen::new(0x100));
+
+    // Unmapped range fails closed without panicking.
+    let err = guard
+        .translate_guest_range(GuestVAddr::new(0x50_0000), ByteLen::new(64), &mut segs)
+        .unwrap_err();
+    assert!(matches!(err, GuestAccessError::Unmapped { .. }));
+
+    drop(guard);
+    host.unregister_writer(w).unwrap();
+    host.begin_shutdown();
+    host.drain_and_close();
+}

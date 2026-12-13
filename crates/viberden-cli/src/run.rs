@@ -936,6 +936,77 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
     fn timestamp_ns(&self) -> u64 {
         self.gpu_time_ns
     }
+
+    fn resolve_backing_ranges(
+        &self,
+        gpu_va: GpuVAddr,
+        len: u64,
+        out: &mut Vec<(u64, u64)>,
+    ) -> Result<(), GpuExecError> {
+        let Some(primary) = self.guards.first() else {
+            return Err(GpuExecError::UnmappedGpuVa {
+                gpu_va,
+                len: ByteLen::new(len),
+            });
+        };
+        if len == 0 || gpu_va.get().checked_add(len).is_none() {
+            return Err(GpuExecError::UnmappedGpuVa {
+                gpu_va,
+                len: ByteLen::new(len),
+            });
+        }
+        let mut cur_gpu_va = gpu_va.get();
+        let mut rem = len;
+        let mut phys_segs = Vec::new();
+        while rem > 0 {
+            let Some((guest_va, chunk_u64)) = self.as_space.translate_gpu_va(cur_gpu_va, rem)
+            else {
+                return Err(GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(rem),
+                });
+            };
+            if chunk_u64 == 0 {
+                return Err(GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(rem),
+                });
+            }
+            let next_rem = rem
+                .checked_sub(chunk_u64)
+                .ok_or(GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(rem),
+                })?;
+            phys_segs.clear();
+            primary
+                .translate_guest_range(guest_va, ByteLen::new(chunk_u64), &mut phys_segs)
+                .map_err(|_| GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(chunk_u64),
+                })?;
+            for seg in &phys_segs {
+                let seg_start = seg.paddr.get();
+                let seg_len = seg.len.get();
+                if let Some((prev_start, prev_len)) = out.last_mut()
+                    && prev_start.checked_add(*prev_len) == Some(seg_start)
+                    && let Some(merged) = prev_len.checked_add(seg_len)
+                {
+                    *prev_len = merged;
+                } else {
+                    out.push((seg_start, seg_len));
+                }
+            }
+            cur_gpu_va = cur_gpu_va
+                .checked_add(chunk_u64)
+                .ok_or(GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(rem),
+                })?;
+            rem = next_rem;
+        }
+        Ok(())
+    }
 }
 
 /// Maximum distinct GPU execution error detail strings tracked per run before incrementing
@@ -8706,12 +8777,50 @@ mod tests {
             self.submit_inline(gpu_fd, make_gpfifo_word(pb_gpu_va, words.len()))
         }
 
+        fn map_nvmap_handle_ex(
+            &mut self,
+            as_fd: i32,
+            nvmap_handle: u32,
+            buffer_offset: u64,
+            mapping_size: u64,
+            fixed_gpu_va: Option<u64>,
+        ) -> u64 {
+            use viberden_hos::services::nvdrv::NvResult;
+            let mut map_in = [0u8; 40];
+            if let Some(gpu_va) = fixed_gpu_va {
+                map_in[0..4].copy_from_slice(&1u32.to_le_bytes()); // MAPPING_FLAG_FIXED
+                map_in[32..40].copy_from_slice(&gpu_va.to_le_bytes());
+            }
+            map_in[8..12].copy_from_slice(&nvmap_handle.to_le_bytes());
+            map_in[16..24].copy_from_slice(&buffer_offset.to_le_bytes());
+            map_in[24..32].copy_from_slice(&mapping_size.to_le_bytes());
+            let (mrc, mout) = self.ioctl1(
+                as_fd,
+                make_nv_ioctl(b'A', 0x06, 40, true, true),
+                &map_in,
+                40,
+            );
+            assert_eq!(mrc, NvResult::Success.as_u32());
+            u64::from_le_bytes(mout[32..40].try_into().unwrap())
+        }
+
         fn setup_gpu_channel_and_map(
             &mut self,
             tmem_gh: u32,
             gpu_mem_guest_va: u64,
             gpu_mem_bytes: u32,
         ) -> (i32, u64) {
+            let (_as_fd, gpu_fd, _nvmap_handle, gpu_base) =
+                self.setup_gpu_channel_and_map_ext(tmem_gh, gpu_mem_guest_va, gpu_mem_bytes);
+            (gpu_fd, gpu_base)
+        }
+
+        fn setup_gpu_channel_and_map_ext(
+            &mut self,
+            tmem_gh: u32,
+            gpu_mem_guest_va: u64,
+            gpu_mem_bytes: u32,
+        ) -> (i32, i32, u32, u64) {
             use viberden_hos::services::nvdrv::NvResult;
             let init_resp = self.do_ipc(&build_nv_cmif_req(
                 &[0xFFFF_8001, tmem_gh],
@@ -8781,18 +8890,9 @@ mod tests {
                 NvResult::Success.as_u32()
             );
 
-            let mut map_in = [0u8; 40];
-            map_in[8..12].copy_from_slice(&nvmap_handle.to_le_bytes());
-            map_in[24..32].copy_from_slice(&u64::from(gpu_mem_bytes).to_le_bytes());
-            let (mrc, mout) = self.ioctl1(
-                as_fd,
-                make_nv_ioctl(b'A', 0x06, 40, true, true),
-                &map_in,
-                40,
-            );
-            assert_eq!(mrc, NvResult::Success.as_u32());
-            let gpu_base = u64::from_le_bytes(mout[32..40].try_into().unwrap());
-            (gpu_fd, gpu_base)
+            let gpu_base =
+                self.map_nvmap_handle_ex(as_fd, nvmap_handle, 0, u64::from(gpu_mem_bytes), None);
+            (as_fd, gpu_fd, nvmap_handle, gpu_base)
         }
     }
 
@@ -9077,5 +9177,272 @@ mod tests {
             ),
             "invalid Maxwell surface configuration: other_surface_err"
         );
+    }
+
+    fn build_combined_rt_zeta_clear_pb(rt_va: u64, zeta_va: u64) -> Vec<u32> {
+        use viberden_gpu_core::maxwell::maxwell3d_reg;
+        let mut pb = Vec::new();
+        push_maxwell_one(&mut pb, 0, 0x0000, 0xB197);
+        push_maxwell_one(
+            &mut pb,
+            0,
+            maxwell3d_reg::RT_BASE,
+            u32::try_from(rt_va >> 32).unwrap(),
+        );
+        push_maxwell_one(
+            &mut pb,
+            0,
+            maxwell3d_reg::RT_BASE + 1,
+            u32::try_from(rt_va & 0xFFFF_FFFF).unwrap(),
+        );
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::RT_BASE + 2, 16);
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::RT_BASE + 3, 4);
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::RT_BASE + 4, 0xD5);
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::RT_BASE + 5, 1 << 12);
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::RT_BASE + 6, 1);
+        push_maxwell_one(
+            &mut pb,
+            0,
+            maxwell3d_reg::ZETA_BASE,
+            u32::try_from(zeta_va >> 32).unwrap(),
+        );
+        push_maxwell_one(
+            &mut pb,
+            0,
+            maxwell3d_reg::ZETA_BASE + 1,
+            u32::try_from(zeta_va & 0xFFFF_FFFF).unwrap(),
+        );
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::ZETA_BASE + 2, 0x0A);
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::ZETA_BASE + 3, 1 << 12);
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::ZETA_BASE + 4, 0);
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::ZETA_SIZE_BASE, 4);
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::ZETA_SIZE_BASE + 1, 4);
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::ZETA_SIZE_BASE + 2, 1);
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::ZETA_ENABLE, 1);
+        push_maxwell_one(
+            &mut pb,
+            0,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            1.0f32.to_bits(),
+        );
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::CLEAR_COLOR_BASE + 1, 0);
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::CLEAR_COLOR_BASE + 2, 0);
+        push_maxwell_one(
+            &mut pb,
+            0,
+            maxwell3d_reg::CLEAR_COLOR_BASE + 3,
+            1.0f32.to_bits(),
+        );
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::CLEAR_DEPTH, 0.0f32.to_bits());
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::CLEAR_SURFACE, 0x3D);
+        pb
+    }
+
+    #[test]
+    fn cli_nvdrv_b2_aliased_map_buffer_ex_rt_zeta_rejects_without_mutation() {
+        use std::sync::Arc;
+        use viberden_hos::ipc::IpcBridge;
+        use viberden_hos::services::nvdrv::NvResult;
+        use viberden_memory_model::GuestMemoryAccess;
+
+        let nro_bytes = build_full_exercise_nro();
+        let host = Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        {
+            let mut publisher = super::HostMappingPublisher::new(host.as_ref());
+            let mut booted = boot_nro_guest(
+                &nro_bytes,
+                Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
+                None,
+                Box::new(MemorySdFs::new()),
+                &mut publisher,
+            )
+            .unwrap();
+            let gpu_diag = super::attach_maxwell_gpu_backend(
+                &booted.nvdrv_state,
+                vec![Arc::clone(&host)],
+                &PolicySet::default(),
+            )
+            .unwrap();
+
+            // Map 5 guest pages: +0x0000 IPC scratch, +0x1000..+0x4000 surfaces (P0,P1,P2), +0x4000 PB.
+            let base_va =
+                booted.plan.stack_base_va.get() + booted.plan.stack_size.get() + 0x10_0000;
+            super::map_fresh_region(
+                &mut booted.kernel,
+                &mut publisher,
+                GuestVAddr::new(base_va),
+                ByteLen::new(0x5000),
+                MemoryState::Normal,
+                MemoryPermission::READ_WRITE,
+                None,
+            )
+            .unwrap();
+            let gpu_mem_guest_va = base_va + 0x1000;
+            let pb_guest_va = base_va + 0x4000;
+
+            let nv_obj = booted.kernel.create_ipc_session("nvdrv").unwrap();
+            let nv_gh = booted.kernel.insert_ipc_handle(nv_obj).unwrap().raw();
+            booted.ipc.attach_port_session(nv_obj, "nvdrv").unwrap();
+            let tmem_obj = booted.kernel.create_event_object(false).unwrap();
+            let tmem_gh = booted.kernel.insert_ipc_handle(tmem_obj).unwrap().raw();
+
+            let tls_va = booted.plan.tls_va;
+            let mut client = NvDrvTestClient {
+                booted: &mut booted,
+                hle: host.open_producer_view(WriterId::HleService(0)).unwrap(),
+                host_ops: SingleHostOps {
+                    publisher: &mut publisher,
+                },
+                tls_alloc: viberden_hos::svc_abi::TlsSlotAllocator::with_initial_page(tls_va, 1),
+                nv_gh,
+                a_addr: base_va,
+                inline_addr: base_va + 0x400,
+                b_addr: base_va + 0x800,
+            };
+
+            // Map the 4-page nvmap handle TWICE to distinct GPU VAs va_a and va_b (both offset 0).
+            let (as_fd, gpu_fd, nvmap_handle, va_a) =
+                client.setup_gpu_channel_and_map_ext(tmem_gh, gpu_mem_guest_va, 0x4000);
+            let va_b = client.map_nvmap_handle_ex(as_fd, nvmap_handle, 0, 0x4000, None);
+            assert_ne!(va_a, va_b);
+
+            // Seed guest RAM with 128 sentinel bytes (0xA5).
+            let sentinel = [0xA5u8; 128];
+            client
+                .hle
+                .write_bytes(
+                    GuestVAddr::new(gpu_mem_guest_va),
+                    WriterId::HleService(0),
+                    &sentinel,
+                )
+                .unwrap();
+
+            // 1) Aliased distinct GPU VAs (RT at va_a, ZETA at va_b, both backing offset 0) ->
+            //    rejected fail-closed with ZERO mutation to guest RAM!
+            let pb_alias = build_combined_rt_zeta_clear_pb(va_a, va_b);
+            assert_eq!(
+                client.submit_words(gpu_fd, pb_guest_va, va_a + 0x3000, &pb_alias),
+                NvResult::BadValue.as_u32()
+            );
+            let mut after_alias = [0u8; 128];
+            client
+                .hle
+                .read_bytes(GuestVAddr::new(gpu_mem_guest_va), &mut after_alias)
+                .unwrap();
+            assert_eq!(after_alias, sentinel);
+            assert_eq!(
+                client
+                    .booted
+                    .nvdrv_state
+                    .lock()
+                    .unwrap()
+                    .gpfifo_submits_rejected(),
+                1
+            );
+            let diag_after_alias = super::snapshot_gpu_exec_diag(&gpu_diag);
+            assert_eq!(diag_after_alias.submits_ok, 0);
+            assert!(
+                diag_after_alias
+                    .exec_errors
+                    .keys()
+                    .any(|k| k.contains("maxwell3d_rt_zeta_overlap")),
+                "expected maxwell3d_rt_zeta_overlap in {:?}",
+                diag_after_alias.exec_errors
+            );
+
+            // 2) Disjoint control across a 4 KiB guest page boundary (same nvmap handle:
+            //    RT at va_a + 0xFE0 [0xFE0..0x1020), ZETA at va_b + 0x1020 [0x1020..0x1060)) ->
+            //    exercises multi-page physical segment coalescing in resolve_backing_ranges,
+            //    succeeds, RT holds red, ZETA holds 0.0f32 without clobbering RT!
+            let pb_disjoint = build_combined_rt_zeta_clear_pb(va_a + 0xFE0, va_b + 0x1020);
+            assert_eq!(
+                client.submit_words(gpu_fd, pb_guest_va, va_a + 0x3000, &pb_disjoint),
+                NvResult::Success.as_u32()
+            );
+            let mut after_ok = [0u8; 128];
+            client
+                .hle
+                .read_bytes(GuestVAddr::new(gpu_mem_guest_va + 0xFE0), &mut after_ok)
+                .unwrap();
+            for px in after_ok[0..64].as_chunks::<4>().0 {
+                assert_eq!(px, &[255, 0, 0, 255]);
+            }
+            assert_eq!(&after_ok[64..128], &[0u8; 64]);
+
+            // 3) Non-contiguous physical pages P0 and P2 mapped contiguously in GPU VA space
+            //    must NOT falsely coalesce across intervening physical page P1 (ZETA)!
+            let mut alloc_sp = [0u8; 24];
+            alloc_sp[0..4].copy_from_slice(&2u32.to_le_bytes()); // 2 small pages
+            alloc_sp[4..8].copy_from_slice(&0x1000u32.to_le_bytes());
+            alloc_sp[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            let (arc, aout) = client.ioctl1(
+                as_fd,
+                make_nv_ioctl(b'A', 0x02, 24, true, true),
+                &alloc_sp,
+                24,
+            );
+            assert_eq!(arc, NvResult::Success.as_u32());
+            let split_gpu_va = u64::from_le_bytes(aout[16..24].try_into().unwrap());
+            client.map_nvmap_handle_ex(as_fd, nvmap_handle, 0, 0x1000, Some(split_gpu_va));
+            client.map_nvmap_handle_ex(
+                as_fd,
+                nvmap_handle,
+                0x2000,
+                0x1000,
+                Some(split_gpu_va + 0x1000),
+            );
+            let pb_split = build_combined_rt_zeta_clear_pb(split_gpu_va + 0xFE0, va_a + 0x1000);
+            assert_eq!(
+                client.submit_words(gpu_fd, pb_guest_va, va_a + 0x3000, &pb_split),
+                NvResult::Success.as_u32()
+            );
+            let diag_after_ok = super::snapshot_gpu_exec_diag(&gpu_diag);
+            assert_eq!(diag_after_ok.submits_ok, 2);
+            assert_eq!(diag_after_ok.clears_3d, 2);
+
+            assert_cli_bus_resolve_backing_edges(&host, va_a);
+        }
+        teardown_host_memory(&host).unwrap();
+    }
+
+    fn assert_cli_bus_resolve_backing_edges(host: &super::CliHostMemory, va_a: u64) {
+        use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus};
+        use viberden_hos::services::nvdrv::{OwnedNvGpuAsView, SyncpointTable};
+        use viberden_types::GpuVAddr;
+
+        let unbound_as = OwnedNvGpuAsView::unbound();
+        let mut sp = SyncpointTable::new();
+        let empty_bus = super::CliGpuMemoryBus {
+            guards: Vec::new(),
+            as_space: &unbound_as,
+            syncpoints: &mut sp,
+            gpu_time_ns: 0,
+        };
+        let mut out = Vec::new();
+        assert!(matches!(
+            empty_bus.resolve_backing_ranges(GpuVAddr::new(va_a), 64, &mut out),
+            Err(GpuExecError::UnmappedGpuVa { .. })
+        ));
+        drop(empty_bus);
+        let live_bus = super::CliGpuMemoryBus {
+            guards: vec![host.open_producer_view(WriterId::HleService(1)).unwrap()],
+            as_space: &unbound_as,
+            syncpoints: &mut sp,
+            gpu_time_ns: 0,
+        };
+        assert!(matches!(
+            live_bus.resolve_backing_ranges(GpuVAddr::new(va_a), 0, &mut out),
+            Err(GpuExecError::UnmappedGpuVa { .. })
+        ));
+        assert!(matches!(
+            live_bus.resolve_backing_ranges(GpuVAddr::new(u64::MAX), 1, &mut out),
+            Err(GpuExecError::UnmappedGpuVa { .. })
+        ));
+        assert!(matches!(
+            live_bus.resolve_backing_ranges(GpuVAddr::new(0x00FF_0000_0000), 64, &mut out),
+            Err(GpuExecError::UnmappedGpuVa { .. })
+        ));
     }
 }

@@ -1495,11 +1495,66 @@ fn read_bounded_gpu_buffer(
     Ok(buf)
 }
 
+fn backing_ranges_overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> Result<bool, GpuExecError> {
+    let mut left: Vec<(u64, u64)> = Vec::with_capacity(a.len());
+    for &(start, len) in a {
+        if len == 0 {
+            return Err(GpuExecError::InvalidSurface(
+                "maxwell3d_invalid_backing_range",
+            ));
+        }
+        let end = start.checked_add(len).ok_or(GpuExecError::InvalidSurface(
+            "maxwell3d_invalid_backing_range",
+        ))?;
+        left.push((start, end));
+    }
+    let mut right: Vec<(u64, u64)> = Vec::with_capacity(b.len());
+    for &(start, len) in b {
+        if len == 0 {
+            return Err(GpuExecError::InvalidSurface(
+                "maxwell3d_invalid_backing_range",
+            ));
+        }
+        let end = start.checked_add(len).ok_or(GpuExecError::InvalidSurface(
+            "maxwell3d_invalid_backing_range",
+        ))?;
+        right.push((start, end));
+    }
+    left.sort_unstable();
+    right.sort_unstable();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while let (Some(&(a_start, a_end)), Some(&(b_start, b_end))) = (left.get(i), right.get(j)) {
+        if a_start < b_end && b_start < a_end {
+            return Ok(true);
+        }
+        if a_end <= b_start {
+            i = i.saturating_add(1);
+        } else {
+            j = j.saturating_add(1);
+        }
+    }
+    Ok(false)
+}
+
+fn gpu_ranges_alias(
+    a: viberden_gpu_core::GpuVAddrRange,
+    b: viberden_gpu_core::GpuVAddrRange,
+    bus: &dyn GpuMemoryBus,
+) -> Result<bool, GpuExecError> {
+    let mut a_ranges = Vec::new();
+    let mut b_ranges = Vec::new();
+    bus.resolve_backing_ranges(a.gpu_va(), a.len().get(), &mut a_ranges)?;
+    bus.resolve_backing_ranges(b.gpu_va(), b.len().get(), &mut b_ranges)?;
+    backing_ranges_overlap(&a_ranges, &b_ranges)
+}
+
 fn validate_zeta_matches(
     zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
     width: u32,
     height: u32,
     rt_range: viberden_gpu_core::GpuVAddrRange,
+    bus: &dyn GpuMemoryBus,
 ) -> Result<(), GpuExecError> {
     let z = zeta.ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
     if z.format != MAXWELL_ZETA_Z32_FLOAT {
@@ -1510,9 +1565,7 @@ fn validate_zeta_matches(
     if z.width != width || z.height != height {
         return Err(GpuExecError::InvalidSurface("maxwell3d_zeta_dims_mismatch"));
     }
-    if rt_range.gpu_va().get() < z.range.end_exclusive().get()
-        && z.range.gpu_va().get() < rt_range.end_exclusive().get()
-    {
+    if gpu_ranges_alias(rt_range, z.range, bus)? {
         return Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"));
     }
     Ok(())
@@ -1745,6 +1798,7 @@ fn prepare_zeta_clear_bytes(
 
 fn validate_draw_preconditions(
     cmd: &Maxwell3dDrawSnapshot,
+    bus: &dyn GpuMemoryBus,
 ) -> Result<(Maxwell3dRenderTarget, u32, PixelFormat, bool), GpuExecError> {
     if cmd.cull_test_enable {
         return Err(GpuExecError::UnsupportedOp {
@@ -1789,7 +1843,7 @@ fn validate_draw_preconditions(
         .ok_or(GpuExecError::InvalidSurface("maxwell3d_draw_missing_rt"))?;
     let (pixel_width, format) = rt_pixel_width_and_format(&rt)?;
     if cmd.depth_state.test_enable || cmd.depth_state.write_enable {
-        validate_zeta_matches(cmd.zeta, pixel_width, rt.height, rt.range)?;
+        validate_zeta_matches(cmd.zeta, pixel_width, rt.height, rt.range, bus)?;
     }
     Ok((rt, pixel_width, format, via_header_index))
 }
@@ -1841,7 +1895,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_clear_missing_rt"))?;
         let (pixel_width, format) = rt_pixel_width_and_format(&rt)?;
         if cmd.clear_z {
-            validate_zeta_matches(cmd.zeta, pixel_width, rt.height, rt.range)?;
+            validate_zeta_matches(cmd.zeta, pixel_width, rt.height, rt.range, bus)?;
             if !(0.0..=1.0).contains(&cmd.clear_depth) {
                 return Err(GpuExecError::InvalidSurface(
                     "maxwell3d_invalid_clear_depth",
@@ -1898,7 +1952,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         cmd: &Maxwell3dDrawSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let (rt, pixel_width, format, via_header_index) = validate_draw_preconditions(cmd)?;
+        let (rt, pixel_width, format, via_header_index) = validate_draw_preconditions(cmd, bus)?;
 
         let topology = map_maxwell_topology(cmd.topology)?;
         let vertex_layout = map_maxwell_vertex_layout(&cmd.vertex_streams, &cmd.vertex_attribs)?;
@@ -6361,6 +6415,7 @@ mod tests {
         use super::validate_zeta_matches;
 
         // 1. validate_zeta_matches rejects overlapping RT0/ZETA ranges and accepts adjacent ones.
+        let mut bus = SparseBus::default();
         let mk_zeta = |va: u64| Maxwell3dZetaTarget {
             address: GpuVAddr::new(va),
             width: 4,
@@ -6376,22 +6431,21 @@ mod tests {
         // Exact same VA, partial overlap at start, partial overlap at end -> rejected.
         for bad_va in [0x2000u64, 0x1FC4, 0x203C] {
             assert_eq!(
-                validate_zeta_matches(Some(mk_zeta(bad_va)), 4, 4, rt_range),
+                validate_zeta_matches(Some(mk_zeta(bad_va)), 4, 4, rt_range, &bus),
                 Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"))
             );
         }
         // Adjacent non-overlapping (rt_end == zeta_start and zeta_end == rt_start) -> accepted.
         assert_eq!(
-            validate_zeta_matches(Some(mk_zeta(0x2040)), 4, 4, rt_range),
+            validate_zeta_matches(Some(mk_zeta(0x2040)), 4, 4, rt_range, &bus),
             Ok(())
         );
         assert_eq!(
-            validate_zeta_matches(Some(mk_zeta(0x1FC0)), 4, 4, rt_range),
+            validate_zeta_matches(Some(mk_zeta(0x1FC0)), 4, 4, rt_range, &bus),
             Ok(())
         );
 
         // 2. VS and FS translate_maxwell_to_spirv failures populate last_vk_error with ShaderError.
-        let mut bus = SparseBus::default();
         let rt_va = 0x0001_0000u64;
         bus.map_zero(rt_va, 16);
         let rt = Maxwell3dRenderTarget {
@@ -6586,5 +6640,155 @@ mod tests {
             assert_eq!(&pixels[off..off + 4], &expected, "row y={y}");
         }
         assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn backing_ranges_overlap_and_aliased_bus_reject_rt_zeta_alias_without_mutation() {
+        use super::{backing_ranges_overlap, validate_draw_preconditions};
+
+        struct AliasBus {
+            backing_map: BTreeMap<u64, Vec<(u64, u64)>>,
+            writes: usize,
+        }
+        impl GpuMemoryBus for AliasBus {
+            fn read_gpu(&mut self, _va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+                dst.fill(0xA5);
+                Ok(())
+            }
+            fn write_gpu(&mut self, _va: GpuVAddr, _src: &[u8]) -> Result<(), GpuExecError> {
+                self.writes = self.writes.saturating_add(1);
+                Ok(())
+            }
+            fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+            fn timestamp_ns(&self) -> u64 {
+                0
+            }
+            fn resolve_backing_ranges(
+                &self,
+                gpu_va: GpuVAddr,
+                len: u64,
+                out: &mut Vec<(u64, u64)>,
+            ) -> Result<(), GpuExecError> {
+                let segs =
+                    self.backing_map
+                        .get(&gpu_va.get())
+                        .ok_or(GpuExecError::UnmappedGpuVa {
+                            gpu_va,
+                            len: ByteLen::new(len),
+                        })?;
+                out.extend_from_slice(segs);
+                Ok(())
+            }
+        }
+
+        // 1. Pure backing_ranges_overlap boundaries (unsorted, adjacent-then-overlap, invalid).
+        assert_eq!(
+            backing_ranges_overlap(&[(100, 50), (0, 50)], &[(50, 50), (200, 10)]),
+            Ok(false)
+        );
+        // Adjacent first segment then overlapping second segment kills <= vs < mutant.
+        assert_eq!(
+            backing_ranges_overlap(&[(0, 64), (64, 64)], &[(64, 64)]),
+            Ok(true)
+        );
+        // Reversed order where right advances first (b_end <= a_start), then overlaps later.
+        assert_eq!(
+            backing_ranges_overlap(&[(64, 64)], &[(0, 64), (64, 64)]),
+            Ok(true)
+        );
+        for (a, b) in [
+            (&[(0, 0)][..], &[(0, 4)][..]),
+            (&[(0, 4)][..], &[(0, 0)][..]),
+            (&[(u64::MAX, 1)][..], &[(0, 4)][..]),
+            (&[(0, 4)][..], &[(u64::MAX, 1)][..]),
+        ] {
+            assert_eq!(
+                backing_ranges_overlap(a, b),
+                Err(GpuExecError::InvalidSurface(
+                    "maxwell3d_invalid_backing_range"
+                ))
+            );
+        }
+
+        // 2. Custom segmented/aliasing GpuMemoryBus: distinct GPU VAs resolving to overlapping
+        //    or disjoint backing segments.
+        let mut bus = AliasBus {
+            backing_map: BTreeMap::new(),
+            writes: 0,
+        };
+        // VA 0x10_0000 -> physical [0x1000..0x1020) + [0x2000..0x2020)
+        // VA 0x20_0000 -> physical [0x3000..0x3020) + [0x2000..0x2020) (only 2nd segment aliases!)
+        // VA 0x30_0000 -> physical [0x1020..0x1060) (adjacent & disjoint)
+        bus.backing_map
+            .insert(0x10_0000, vec![(0x1000, 32), (0x2000, 32)]);
+        bus.backing_map
+            .insert(0x20_0000, vec![(0x3000, 32), (0x2000, 32)]);
+        bus.backing_map.insert(0x30_0000, vec![(0x1020, 64)]);
+
+        let rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(0x10_0000),
+            width: 16,
+            height: 4,
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(0x10_0000), ByteLen::new(64)).unwrap(),
+        };
+        let aliased_zeta = Maxwell3dZetaTarget {
+            address: GpuVAddr::new(0x20_0000),
+            width: 4,
+            height: 4,
+            depth: 1,
+            format: 0x0A,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            enabled: true,
+            range: GpuVAddrRange::new(GpuVAddr::new(0x20_0000), ByteLen::new(64)).unwrap(),
+        };
+        let disjoint_zeta = Maxwell3dZetaTarget {
+            address: GpuVAddr::new(0x30_0000),
+            range: GpuVAddrRange::new(GpuVAddr::new(0x30_0000), ByteLen::new(64)).unwrap(),
+            ..aliased_zeta
+        };
+
+        // Combined clear with aliased distinct GPU VAs fails closed with ZERO writes to bus!
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+        let clear_cmd = Maxwell3dClearSnapshot {
+            rt_index: 0,
+            layer: 0,
+            rt: Some(rt),
+            zeta: Some(aliased_zeta),
+            clear_color: [1.0, 0.0, 0.0, 1.0],
+            clear_depth: 0.0,
+            clear_stencil: 0,
+            clear_r: true,
+            clear_g: true,
+            clear_b: true,
+            clear_a: true,
+            clear_z: true,
+            clear_s: false,
+            scissor: None,
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
+        };
+        assert_eq!(
+            sink.clear(&clear_cmd, &mut bus),
+            Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"))
+        );
+        assert_eq!(bus.writes, 0);
+        assert!(!sink.has_spawned_worker());
+
+        // Draw preconditions reject aliased distinct VAs and accept disjoint distinct VAs.
+        let mut draw_cmd = sample_draw_snapshot(rt);
+        draw_cmd.depth_state.test_enable = true;
+        draw_cmd.zeta = Some(aliased_zeta);
+        assert_eq!(
+            validate_draw_preconditions(&draw_cmd, &bus),
+            Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"))
+        );
+        draw_cmd.zeta = Some(disjoint_zeta);
+        assert!(validate_draw_preconditions(&draw_cmd, &bus).is_ok());
     }
 }

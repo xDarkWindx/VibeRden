@@ -2211,6 +2211,19 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemoryAccessGuard<'_, T, 
         }
         res
     }
+
+    /// Translates `[addr, addr + len)` through the session's published page table into ordered
+    /// physical segments without mutating memory or coherence state.
+    pub fn translate_guest_range(
+        &self,
+        addr: GuestVAddr,
+        len: ByteLen,
+        out_segments: &mut Vec<GuestMappedSegment>,
+    ) -> Result<MappingEpoch, GuestAccessError> {
+        self.host
+            .translator
+            .translate_range(addr, len, out_segments)
+    }
 }
 
 impl<T: GuestAddressTranslator, L: ProducerLander> GuestMemoryAccess

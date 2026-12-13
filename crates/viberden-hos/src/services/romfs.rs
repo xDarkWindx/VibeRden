@@ -30,6 +30,45 @@ pub struct RomFsEntry {
     pub data: Vec<u8>,
 }
 
+/// File path and byte length metadata supplied to [`build_romfs_layout`] without loading file
+/// payloads into RAM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RomFsFileMeta {
+    /// Forward-slash separated path relative to `RomFS` root (e.g. `"data/config.bin"` or
+    /// `"/data/config.bin"`).
+    pub path: String,
+    /// File payload byte length.
+    pub size: u64,
+}
+
+/// Absolute byte span of one file payload inside a `RomFS` level-3 image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RomFsFileSpan {
+    /// Normalized relative path without a leading `/`.
+    pub path: String,
+    /// Absolute byte offset in the `RomFS` image (`>= ROMFS_FILE_DATA_OFFSET`).
+    pub data_offset: u64,
+    /// File payload byte length.
+    pub size: u64,
+}
+
+/// Precomputed `RomFS` level-3 header, metadata tables, and file payload spans for lazy
+/// [`VirtualStorage`] implementations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RomFsLayout {
+    /// Exact `0x50`-byte `RomFS` level-3 header located at `[0..0x50)`.
+    pub header_bytes: Vec<u8>,
+    /// Absolute byte offset where `metadata_bytes` begins (`>= ROMFS_FILE_DATA_OFFSET`).
+    pub metadata_offset: u64,
+    /// Concatenated `(dir_hash, dir_meta, file_hash, file_meta)` bytes located at
+    /// `[metadata_offset..total_size)`.
+    pub metadata_bytes: Vec<u8>,
+    /// File payload spans sorted by `data_offset` within `[ROMFS_FILE_DATA_OFFSET..metadata_offset)`.
+    pub files: Vec<RomFsFileSpan>,
+    /// Total byte length of the `RomFS` image (`metadata_offset + metadata_bytes.len()`).
+    pub total_size: u64,
+}
+
 /// Pure Layer 1 read-only random-access byte storage backing `fsp-srv::IStorage`.
 pub trait VirtualStorage: Send + Sync {
     /// Returns the total byte length of the storage.
@@ -150,24 +189,24 @@ struct BuildDirNode {
     hash_next: u32,
 }
 
-struct BuildFileNode<'a> {
+struct BuildFileNode {
     parent_path: String,
     name: String,
-    data: &'a [u8],
+    size: u64,
     data_offset: u64,
     entry_offset: u32,
     sibling: u32,
     hash_next: u32,
 }
 
-type RomFsBuildTree<'a> = (
+type RomFsBuildTree = (
     BTreeMap<String, BuildDirNode>,
-    BTreeMap<String, BuildFileNode<'a>>,
+    BTreeMap<String, BuildFileNode>,
 );
 
-fn collect_romfs_tree<'a>(entries: &'a [RomFsEntry]) -> Result<RomFsBuildTree<'a>, LoaderError> {
+fn collect_romfs_tree(entries: &[RomFsFileMeta]) -> Result<RomFsBuildTree, LoaderError> {
     let mut dirs: BTreeMap<String, BuildDirNode> = BTreeMap::new();
-    let mut files: BTreeMap<String, BuildFileNode<'a>> = BTreeMap::new();
+    let mut files: BTreeMap<String, BuildFileNode> = BTreeMap::new();
     let mut dir_paths: BTreeSet<String> = BTreeSet::new();
 
     dirs.insert(
@@ -231,7 +270,7 @@ fn collect_romfs_tree<'a>(entries: &'a [RomFsEntry]) -> Result<RomFsBuildTree<'a
             BuildFileNode {
                 parent_path: cur_dir,
                 name: String::from(file_name),
-                data: &entry.data,
+                size: entry.size,
                 data_offset: 0,
                 entry_offset: 0,
                 sibling: ROMFS_ENTRY_EMPTY,
@@ -245,7 +284,7 @@ fn collect_romfs_tree<'a>(entries: &'a [RomFsEntry]) -> Result<RomFsBuildTree<'a
 
 fn assign_offsets_and_links(
     dirs: &mut BTreeMap<String, BuildDirNode>,
-    files: &mut BTreeMap<String, BuildFileNode<'_>>,
+    files: &mut BTreeMap<String, BuildFileNode>,
 ) -> Result<(u64, u32, u32), LoaderError> {
     let mut dir_table_size = 0usize;
     for node in dirs.values_mut() {
@@ -262,9 +301,8 @@ fn assign_offsets_and_links(
     for node in files.values_mut() {
         file_partition_size = align_up_u64(file_partition_size, 16)?;
         node.data_offset = file_partition_size;
-        let data_len = u64::try_from(node.data.len()).map_err(|_| LoaderError::Overflow)?;
         file_partition_size = file_partition_size
-            .checked_add(data_len)
+            .checked_add(node.size)
             .ok_or(LoaderError::Overflow)?;
         node.entry_offset = u32::try_from(file_table_size).map_err(|_| LoaderError::Overflow)?;
         let padded = align_up_usize(node.name.len(), 4)?;
@@ -363,7 +401,7 @@ fn serialize_dir_tables(
 
 fn serialize_file_tables(
     dirs: &BTreeMap<String, BuildDirNode>,
-    files: &mut BTreeMap<String, BuildFileNode<'_>>,
+    files: &mut BTreeMap<String, BuildFileNode>,
     file_table_size: usize,
 ) -> Result<(Vec<u32>, Vec<u8>), LoaderError> {
     let bucket_count = romfs_hash_table_len(files.len());
@@ -385,12 +423,11 @@ fn serialize_file_tables(
         }
 
         let off = usize::try_from(node.entry_offset).map_err(|_| LoaderError::Overflow)?;
-        let data_len = u64::try_from(node.data.len()).map_err(|_| LoaderError::Overflow)?;
         let name_len = u32::try_from(node.name.len()).map_err(|_| LoaderError::Overflow)?;
         write_u32_slice(&mut meta, off, parent_offset)?;
         write_u32_slice(&mut meta, off.saturating_add(0x04), node.sibling)?;
         write_u64_slice(&mut meta, off.saturating_add(0x08), node.data_offset)?;
-        write_u64_slice(&mut meta, off.saturating_add(0x10), data_len)?;
+        write_u64_slice(&mut meta, off.saturating_add(0x10), node.size)?;
         write_u32_slice(&mut meta, off.saturating_add(0x18), node.hash_next)?;
         write_u32_slice(&mut meta, off.saturating_add(0x1C), name_len)?;
         let name_start = off.saturating_add(FILE_ENTRY_FIXED_SIZE);
@@ -418,9 +455,9 @@ fn write_u64_slice(buf: &mut [u8], offset: usize, value: u64) -> Result<(), Load
     Ok(())
 }
 
-/// Builds a valid Horizon OS `RomFS` level-3 binary image from `entries`, failing closed on
-/// malformed, duplicate, or colliding paths.
-pub fn build_romfs_image(entries: &[RomFsEntry]) -> Result<Vec<u8>, LoaderError> {
+/// Computes a validated Horizon OS `RomFS` level-3 header, metadata tables, and sorted file
+/// payload spans from path + size metadata alone, keeping file payloads out of RAM.
+pub fn build_romfs_layout(entries: &[RomFsFileMeta]) -> Result<RomFsLayout, LoaderError> {
     let (mut dirs, mut files) = collect_romfs_tree(entries)?;
     let (file_partition_size, dir_table_size_u32, file_table_size_u32) =
         assign_offsets_and_links(&mut dirs, &mut files)?;
@@ -454,41 +491,89 @@ pub fn build_romfs_image(entries: &[RomFsEntry]) -> Result<Vec<u8>, LoaderError>
     let file_meta_ofs = file_hash_ofs
         .checked_add(file_hash_size)
         .ok_or(LoaderError::Overflow)?;
-    let total_size_u64 = file_meta_ofs
+    let total_size = file_meta_ofs
         .checked_add(u64::from(file_table_size_u32))
         .ok_or(LoaderError::Overflow)?;
-    let total_size = usize::try_from(total_size_u64).map_err(|_| LoaderError::Overflow)?;
 
-    let mut image = vec![0u8; total_size];
+    let mut header_bytes = vec![0u8; ROMFS_HEADER_SIZE];
     let hdr_size_u64 = u64::try_from(ROMFS_HEADER_SIZE).map_err(|_| LoaderError::Overflow)?;
-    write_u64_slice(&mut image, 0x00, hdr_size_u64)?;
-    write_u64_slice(&mut image, 0x08, dir_hash_ofs)?;
-    write_u64_slice(&mut image, 0x10, dir_hash_size)?;
-    write_u64_slice(&mut image, 0x18, dir_meta_ofs)?;
-    write_u64_slice(&mut image, 0x20, u64::from(dir_table_size_u32))?;
-    write_u64_slice(&mut image, 0x28, file_hash_ofs)?;
-    write_u64_slice(&mut image, 0x30, file_hash_size)?;
-    write_u64_slice(&mut image, 0x38, file_meta_ofs)?;
-    write_u64_slice(&mut image, 0x40, u64::from(file_table_size_u32))?;
-    write_u64_slice(&mut image, 0x48, ROMFS_FILE_DATA_OFFSET)?;
+    write_u64_slice(&mut header_bytes, 0x00, hdr_size_u64)?;
+    write_u64_slice(&mut header_bytes, 0x08, dir_hash_ofs)?;
+    write_u64_slice(&mut header_bytes, 0x10, dir_hash_size)?;
+    write_u64_slice(&mut header_bytes, 0x18, dir_meta_ofs)?;
+    write_u64_slice(&mut header_bytes, 0x20, u64::from(dir_table_size_u32))?;
+    write_u64_slice(&mut header_bytes, 0x28, file_hash_ofs)?;
+    write_u64_slice(&mut header_bytes, 0x30, file_hash_size)?;
+    write_u64_slice(&mut header_bytes, 0x38, file_meta_ofs)?;
+    write_u64_slice(&mut header_bytes, 0x40, u64::from(file_table_size_u32))?;
+    write_u64_slice(&mut header_bytes, 0x48, ROMFS_FILE_DATA_OFFSET)?;
 
-    for node in files.values() {
+    let metadata_len_u64 = total_size
+        .checked_sub(dir_hash_ofs)
+        .ok_or(LoaderError::Overflow)?;
+    let metadata_len = usize::try_from(metadata_len_u64).map_err(|_| LoaderError::Overflow)?;
+    let mut metadata_bytes = vec![0u8; metadata_len];
+    let dir_meta_rel = dir_meta_ofs
+        .checked_sub(dir_hash_ofs)
+        .ok_or(LoaderError::Overflow)?;
+    let file_hash_rel = file_hash_ofs
+        .checked_sub(dir_hash_ofs)
+        .ok_or(LoaderError::Overflow)?;
+    let file_meta_rel = file_meta_ofs
+        .checked_sub(dir_hash_ofs)
+        .ok_or(LoaderError::Overflow)?;
+    write_hash_table(&mut metadata_bytes, 0, &dir_hash_table)?;
+    copy_section(&mut metadata_bytes, dir_meta_rel, &dir_meta)?;
+    write_hash_table(&mut metadata_bytes, file_hash_rel, &file_hash_table)?;
+    copy_section(&mut metadata_bytes, file_meta_rel, &file_meta)?;
+
+    let mut file_spans = Vec::with_capacity(files.len());
+    for (path, node) in files {
         let abs_off = ROMFS_FILE_DATA_OFFSET
             .checked_add(node.data_offset)
             .ok_or(LoaderError::Overflow)?;
-        let start = usize::try_from(abs_off).map_err(|_| LoaderError::Overflow)?;
-        let end = start
-            .checked_add(node.data.len())
-            .ok_or(LoaderError::Overflow)?;
-        if let Some(dst) = image.get_mut(start..end) {
-            dst.copy_from_slice(node.data);
-        }
+        file_spans.push(RomFsFileSpan {
+            path,
+            data_offset: abs_off,
+            size: node.size,
+        });
     }
 
-    write_hash_table(&mut image, dir_hash_ofs, &dir_hash_table)?;
-    copy_section(&mut image, dir_meta_ofs, &dir_meta)?;
-    write_hash_table(&mut image, file_hash_ofs, &file_hash_table)?;
-    copy_section(&mut image, file_meta_ofs, &file_meta)?;
+    Ok(RomFsLayout {
+        header_bytes,
+        metadata_offset: dir_hash_ofs,
+        metadata_bytes,
+        files: file_spans,
+        total_size,
+    })
+}
+
+/// Builds a valid Horizon OS `RomFS` level-3 binary image from `entries`, failing closed on
+/// malformed, duplicate, or colliding paths.
+pub fn build_romfs_image(entries: &[RomFsEntry]) -> Result<Vec<u8>, LoaderError> {
+    let mut metas = Vec::with_capacity(entries.len());
+    let mut payloads: BTreeMap<&str, &[u8]> = BTreeMap::new();
+    for entry in entries {
+        let size = u64::try_from(entry.data.len()).map_err(|_| LoaderError::Overflow)?;
+        metas.push(RomFsFileMeta {
+            path: entry.path.clone(),
+            size,
+        });
+        let norm = entry.path.strip_prefix('/').unwrap_or(&entry.path);
+        let _ = payloads.insert(norm, entry.data.as_slice());
+    }
+
+    let layout = build_romfs_layout(&metas)?;
+    let total_size = usize::try_from(layout.total_size).map_err(|_| LoaderError::Overflow)?;
+    let mut image = vec![0u8; total_size];
+    copy_section(&mut image, 0, &layout.header_bytes)?;
+    for span in &layout.files {
+        let Some(&bytes) = payloads.get(span.path.as_str()) else {
+            return Err(LoaderError::InvalidField("missing RomFS payload"));
+        };
+        copy_section(&mut image, span.data_offset, bytes)?;
+    }
+    copy_section(&mut image, layout.metadata_offset, &layout.metadata_bytes)?;
     Ok(image)
 }
 
@@ -930,5 +1015,97 @@ mod tests {
             storage.read_at(u64::MAX, &mut dst),
             Err(ResultCode::FS_OUT_OF_RANGE)
         );
+    }
+
+    #[test]
+    fn build_romfs_layout_matches_image_handles_over_4gib_and_rejects_bad_paths() {
+        use super::{ROMFS_FILE_DATA_OFFSET, RomFsFileMeta, build_romfs_layout};
+
+        // 1. Reassembling from layout matches build_romfs_image byte-for-byte.
+        let entries = vec![
+            RomFsEntry {
+                path: String::from("alpha.bin"),
+                data: vec![1, 2, 3, 4, 5],
+            },
+            RomFsEntry {
+                path: String::from("dir/empty.dat"),
+                data: Vec::new(),
+            },
+            RomFsEntry {
+                path: String::from("/dir/beta.txt"),
+                data: b"second payload".to_vec(),
+            },
+        ];
+        let image = build_romfs_image(&entries).unwrap();
+        let metas: Vec<RomFsFileMeta> = entries
+            .iter()
+            .map(|e| RomFsFileMeta {
+                path: e.path.clone(),
+                size: u64::try_from(e.data.len()).unwrap(),
+            })
+            .collect();
+        let layout = build_romfs_layout(&metas).unwrap();
+        assert_eq!(layout.header_bytes.len(), ROMFS_HEADER_SIZE);
+        assert_eq!(layout.total_size, u64::try_from(image.len()).unwrap());
+        assert_eq!(layout.files.len(), 3);
+        assert_eq!(layout.files[0].path, "alpha.bin");
+        assert_eq!(layout.files[0].data_offset, ROMFS_FILE_DATA_OFFSET);
+        assert_eq!(layout.files[0].size, 5);
+        assert_eq!(layout.files[1].path, "dir/beta.txt");
+        assert_eq!(layout.files[1].data_offset, ROMFS_FILE_DATA_OFFSET + 0x10);
+        assert_eq!(layout.files[1].size, 14);
+        assert_eq!(layout.files[2].path, "dir/empty.dat");
+        assert_eq!(layout.files[2].data_offset, ROMFS_FILE_DATA_OFFSET + 0x20);
+        assert_eq!(layout.files[2].size, 0);
+        assert_eq!(&image[..ROMFS_HEADER_SIZE], layout.header_bytes.as_slice());
+        let meta_start = usize::try_from(layout.metadata_offset).unwrap();
+        assert_eq!(&image[meta_start..], layout.metadata_bytes.as_slice());
+
+        // 2. Large (> 4 GiB) virtual file size succeeds with checked 64-bit arithmetic and zero
+        //    payload allocation.
+        let huge = (5u64 << 30) + 3; // 5 GiB + 3 bytes
+        let big_layout = build_romfs_layout(&[
+            RomFsFileMeta {
+                path: String::from("big.pak"),
+                size: huge,
+            },
+            RomFsFileMeta {
+                path: String::from("tail.bin"),
+                size: 16,
+            },
+        ])
+        .unwrap();
+        assert_eq!(big_layout.files[0].data_offset, ROMFS_FILE_DATA_OFFSET);
+        assert_eq!(big_layout.files[0].size, huge);
+        let expected_second = ROMFS_FILE_DATA_OFFSET + ((huge + 15) & !15);
+        assert_eq!(big_layout.files[1].data_offset, expected_second);
+        assert_eq!(big_layout.files[1].size, 16);
+        assert!(big_layout.metadata_offset >= expected_second + 16);
+        assert_eq!(
+            big_layout.total_size,
+            big_layout.metadata_offset + u64::try_from(big_layout.metadata_bytes.len()).unwrap()
+        );
+
+        // 3. Overflowing file size and duplicate/invalid paths fail closed.
+        assert_eq!(
+            build_romfs_layout(&[RomFsFileMeta {
+                path: String::from("overflow.bin"),
+                size: u64::MAX,
+            }]),
+            Err(LoaderError::Overflow)
+        );
+        assert!(matches!(
+            build_romfs_layout(&[
+                RomFsFileMeta {
+                    path: String::from("dup"),
+                    size: 1,
+                },
+                RomFsFileMeta {
+                    path: String::from("/dup"),
+                    size: 2,
+                },
+            ]),
+            Err(LoaderError::InvalidField(_))
+        ));
     }
 }

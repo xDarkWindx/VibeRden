@@ -52,7 +52,8 @@ pub use nvdrv::{
 };
 pub use romfs::{
     MemoryStorage, ROMFS_ENTRY_EMPTY, ROMFS_FILE_DATA_OFFSET, ROMFS_HEADER_SIZE, RomFsEntry,
-    RomFsView, VirtualStorage, build_romfs_image, romfs_hash_name,
+    RomFsFileMeta, RomFsFileSpan, RomFsLayout, RomFsView, VirtualStorage, build_romfs_image,
+    build_romfs_layout, romfs_hash_name,
 };
 pub use set::{
     AVAILABLE_LANGUAGE_CODES, ColorSetId, DEFAULT_KEYBOARD_LAYOUT, FIRMWARE_VERSION_SIZE,

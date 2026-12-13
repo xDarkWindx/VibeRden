@@ -26,6 +26,13 @@ pub trait Maxwell3dDrawSink {
     ) -> Result<(), GpuExecError>;
 
     /// Executes a Maxwell 3D vertex-array or indexed draw command.
+    ///
+    /// # Synchronous consumption contract
+    ///
+    /// Implementations MUST read or copy any needed constant buffer, vertex buffer, and index
+    /// buffer bytes from `bus` before `draw()` returns: subsequent inline `CONST_BUFFER_DATA`
+    /// writes or DMA/I2M transfers later in the same pushbuffer overwrite guest RAM immediately
+    /// after this call returns.
     fn draw(
         &mut self,
         cmd: &Maxwell3dDrawSnapshot,
@@ -142,10 +149,10 @@ pub struct Maxwell3dIndexBufferSnapshot {
 /// Decoded Maxwell 3D draw snapshot delivered to [`Maxwell3dDrawSink::draw`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Maxwell3dDrawSnapshot {
-    /// Primary bound color render target (`render_targets[0]`), if any.
+    /// Logical color output 0 (`render_targets.first().copied().flatten()`), if bound.
     pub rt0: Option<Maxwell3dRenderTarget>,
-    /// All active bound color render targets from `RT_CONTROL`.
-    pub render_targets: Vec<Maxwell3dRenderTarget>,
+    /// Logical color output slots `0..RT_CONTROL.count` (`None` if unconfigured).
+    pub render_targets: Vec<Option<Maxwell3dRenderTarget>>,
     /// Bound depth/stencil target (`ZETA`), if enabled and valid.
     pub zeta: Option<Maxwell3dZetaTarget>,
     /// Primary viewport (`VIEWPORT_TRANSFORM[0]` + `VIEWPORTS[0]`).
@@ -181,6 +188,10 @@ pub struct Maxwell3dDrawSnapshot {
     pub vertex_count: u32,
     /// Instance count (`>= 1`).
     pub instance_count: u32,
+    /// Signed base vertex offset (`GLOBAL_BASE_VERTEX_INDEX`, `0x050D`).
+    pub base_vertex: i32,
+    /// Unsigned base instance offset (`GLOBAL_BASE_INSTANCE_INDEX`, `0x050E`).
+    pub base_instance: u32,
 }
 
 /// Executes an inline `CONST_BUFFER_DATA` 32-bit LE write into `bus`, failing closed on null VA,
@@ -296,7 +307,7 @@ fn build_draw_snapshot_common(
 ) -> Result<Maxwell3dDrawSnapshot, GpuExecError> {
     let vertex_program = resolve_shader_program(state.program_region, state.shader_offsets[1])?;
     let fragment_program = resolve_shader_program(state.program_region, state.shader_offsets[5])?;
-    let rt0 = state.render_targets.first().copied();
+    let rt0 = state.render_target_slots.first().copied().flatten();
     let viewport = Maxwell3dViewportSnapshot {
         scale: [
             f32::from_bits(state.viewport_scale_bits[0]),
@@ -313,7 +324,7 @@ fn build_draw_snapshot_common(
 
     Ok(Maxwell3dDrawSnapshot {
         rt0,
-        render_targets: state.render_targets,
+        render_targets: state.render_target_slots,
         zeta: state.zeta,
         viewport,
         scissor: state.scissor,
@@ -331,6 +342,8 @@ fn build_draw_snapshot_common(
         vertex_first,
         vertex_count,
         instance_count: 1,
+        base_vertex: state.base_vertex,
+        base_instance: state.base_instance,
     })
 }
 
@@ -679,6 +692,7 @@ mod tests {
         push_one(&mut w, 0, maxwell3d_reg::DEPTH_TEST_FUNC, 0x201); // Less_GL
         push_one(&mut w, 0, maxwell3d_reg::BLEND_PER_TARGET_ENABLED, 0);
         push_one(&mut w, 0, maxwell3d_reg::BLEND_ENABLE_BASE, 1);
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_BASE, 1); // separate_alpha = 1
         push_one(&mut w, 0, maxwell3d_reg::BLEND_BASE + 1, 0x8006); // Add_GL
         push_one(&mut w, 0, maxwell3d_reg::BLEND_BASE + 2, 0x4302); // SrcAlpha_GL
         push_one(&mut w, 0, maxwell3d_reg::BLEND_BASE + 3, 0x4303); // OneMinusSrcAlpha_GL
@@ -822,6 +836,7 @@ mod tests {
         // Switch to per-target blend + disable scissor + disable fragment shader -> Clear 2 & DrawIndexed.
         push_one(&mut w, 0, maxwell3d_reg::SCISSOR_BASE, 0);
         push_one(&mut w, 0, maxwell3d_reg::BLEND_PER_TARGET_ENABLED, 1);
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_PER_TARGET_BASE, 1); // separate_alpha = 1
         push_one(&mut w, 0, maxwell3d_reg::BLEND_PER_TARGET_BASE + 1, 1);
         push_one(&mut w, 0, maxwell3d_reg::BLEND_PER_TARGET_BASE + 2, 2);
         push_one(&mut w, 0, maxwell3d_reg::BLEND_PER_TARGET_BASE + 3, 1);
@@ -1295,5 +1310,273 @@ mod tests {
         assert!(sink.clears[2].zeta.is_none());
         let sc = sink.clears[2].scissor.unwrap();
         assert_eq!((sc.min_x, sc.max_x, sc.min_y, sc.max_y), (4, 32, 2, 16));
+    }
+
+    #[test]
+    fn draw_indexed_propagates_signed_base_vertex_and_base_instance() {
+        let mut bus = SparseBus::default();
+        let pb_va = 0x0010_0000_u64;
+        let mut w = Vec::new();
+        bind_3d(&mut w);
+        push_one(&mut w, 0, maxwell3d_reg::INDEX_BUFFER_BASE, 0);
+        push_one(&mut w, 0, maxwell3d_reg::INDEX_BUFFER_BASE + 1, 0x0090_0000);
+        push_one(&mut w, 0, maxwell3d_reg::INDEX_BUFFER_BASE + 2, 0);
+        push_one(&mut w, 0, maxwell3d_reg::INDEX_BUFFER_BASE + 3, 0x0090_0017);
+        push_one(&mut w, 0, maxwell3d_reg::INDEX_BUFFER_BASE + 4, 1); // U16
+        push_one(&mut w, 0, maxwell3d_reg::INDEX_BUFFER_BASE + 5, 4); // first=4
+
+        let cases: [(i32, u32); 4] = [(0, 0), (5, 0), (-3, 0), (0, 3)];
+        for &(bv, bi) in &cases {
+            push_one(
+                &mut w,
+                0,
+                maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX,
+                bv.cast_unsigned(),
+            );
+            push_one(&mut w, 0, maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, bi);
+            push_one(&mut w, 0, maxwell3d_reg::INDEX_BUFFER_COUNT, 6);
+            push_one(&mut w, 0, maxwell3d_reg::DRAW_BEGIN, 4);
+            push_one(&mut w, 0, maxwell3d_reg::DRAW_END, 0);
+        }
+
+        bus.write_words(pb_va, &w);
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let mut sink = Recording3dSink::default();
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(pb_va, w.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+
+        assert_eq!(sink.draws.len(), 4);
+        for (idx, &(bv, bi)) in cases.iter().enumerate() {
+            let d = &sink.draws[idx];
+            assert_eq!(d.base_vertex, bv);
+            assert_eq!(d.base_instance, bi);
+            assert_eq!(d.index_buffer.unwrap().first, 4);
+        }
+        assert_ne!(sink.draws[0], sink.draws[1]);
+        assert_ne!(sink.draws[1], sink.draws[2]);
+        assert_ne!(sink.draws[0], sink.draws[3]);
+    }
+
+    #[test]
+    fn rt_control_preserves_logical_output_slots_without_promoting_rt1_to_rt0() {
+        let mut bus = SparseBus::default();
+        let pb_va = 0x0010_0000_u64;
+        let mut w = Vec::new();
+        bind_3d(&mut w);
+
+        // Leave physical RT0 empty; configure only physical RT1 at 0x4000, pitch 256, h=32, RGBA8.
+        let rt1_base = maxwell3d_reg::RT_BASE + maxwell3d_reg::RT_STRIDE;
+        push_one(&mut w, 0, rt1_base, 0);
+        push_one(&mut w, 0, rt1_base + 1, 0x4000);
+        push_one(&mut w, 0, rt1_base + 2, 256);
+        push_one(&mut w, 0, rt1_base + 3, 32);
+        push_one(&mut w, 0, rt1_base + 4, 0xD5);
+        push_one(&mut w, 0, rt1_base + 5, 1 << 12);
+        push_one(&mut w, 0, rt1_base + 6, 1);
+
+        // Draw 1: RT_CONTROL = 0x82 (count=2, target0=0 [empty], target1=1 [RT1]).
+        push_one(&mut w, 0, maxwell3d_reg::RT_CONTROL, 0x82);
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut w, 0, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_END, 0);
+
+        // Draw 2: RT_CONTROL = 0x11 (count=1, target0=1 [RT1]).
+        push_one(&mut w, 0, maxwell3d_reg::RT_CONTROL, 0x11);
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut w, 0, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_END, 0);
+
+        bus.write_words(pb_va, &w);
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let mut sink = Recording3dSink::default();
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(pb_va, w.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+
+        assert_eq!(sink.draws.len(), 2);
+        let d0 = &sink.draws[0];
+        assert!(d0.rt0.is_none());
+        assert_eq!(d0.render_targets.len(), 2);
+        assert!(d0.render_targets[0].is_none());
+        let rt1 = d0.render_targets[1].unwrap();
+        assert_eq!(rt1.slot, 1);
+        assert_eq!(rt1.address, GpuVAddr::new(0x4000));
+
+        let d1 = &sink.draws[1];
+        assert_eq!(d1.rt0, Some(rt1));
+        assert_eq!(d1.render_targets, vec![Some(rt1)]);
+    }
+
+    #[test]
+    fn blend_state_respects_separate_alpha_in_shared_and_per_target_modes() {
+        let mut bus = SparseBus::default();
+        let pb_va = 0x0010_0000_u64;
+        let mut w = Vec::new();
+        bind_3d(&mut w);
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_ENABLE_BASE, 1);
+
+        // Shared blend registers with distinct color vs alpha ops/factors.
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_PER_TARGET_ENABLED, 0);
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_BASE + 1, 0x8006); // color_op = Add_GL
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_BASE + 2, 0x4302); // src_color = SrcAlpha_GL
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_BASE + 3, 0x4303); // dst_color = InvSrcAlpha_GL
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_BASE + 4, 0x800A); // alpha_op = Sub_GL
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_BASE + 5, 0x4001); // src_alpha = One_GL
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_BASE + 7, 0x4000); // dst_alpha = Zero_GL
+
+        // Draw 0: shared, separate_alpha = 0 -> alpha mirrors color.
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_BASE, 0);
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut w, 0, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_END, 0);
+
+        // Draw 1: shared, separate_alpha = 1 -> distinct alpha.
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_BASE, 1);
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_END, 0);
+
+        // Per-target blend registers with distinct color vs alpha ops/factors.
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_PER_TARGET_ENABLED, 1);
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_PER_TARGET_BASE + 1, 1);
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_PER_TARGET_BASE + 2, 2);
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_PER_TARGET_BASE + 3, 3);
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_PER_TARGET_BASE + 4, 4);
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_PER_TARGET_BASE + 5, 5);
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_PER_TARGET_BASE + 6, 6);
+
+        // Draw 2: per-target, separate_alpha = 0 -> alpha mirrors color.
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_PER_TARGET_BASE, 0);
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_END, 0);
+
+        // Draw 3: per-target, separate_alpha = 1 -> distinct alpha.
+        push_one(&mut w, 0, maxwell3d_reg::BLEND_PER_TARGET_BASE, 1);
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_END, 0);
+
+        bus.write_words(pb_va, &w);
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let mut sink = Recording3dSink::default();
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(pb_va, w.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+
+        assert_eq!(sink.draws.len(), 4);
+        let b0 = sink.draws[0].blend_state;
+        assert_eq!(
+            (b0.alpha_op, b0.src_alpha_factor, b0.dst_alpha_factor),
+            (0x8006, 0x4302, 0x4303)
+        );
+        let b1 = sink.draws[1].blend_state;
+        assert_eq!(
+            (b1.alpha_op, b1.src_alpha_factor, b1.dst_alpha_factor),
+            (0x800A, 0x4001, 0x4000)
+        );
+        assert_ne!(b0, b1);
+
+        let b2 = sink.draws[2].blend_state;
+        assert_eq!(
+            (b2.alpha_op, b2.src_alpha_factor, b2.dst_alpha_factor),
+            (1, 2, 3)
+        );
+        let b3 = sink.draws[3].blend_state;
+        assert_eq!(
+            (b3.alpha_op, b3.src_alpha_factor, b3.dst_alpha_factor),
+            (4, 5, 6)
+        );
+        assert_ne!(b2, b3);
+    }
+
+    #[test]
+    fn sink_draw_observes_synchronous_cbuf_memory_between_inline_updates() {
+        struct CbufSamplingSink {
+            cbuf_va: GpuVAddr,
+            observed_words: Vec<u32>,
+        }
+
+        impl Maxwell3dDrawSink for CbufSamplingSink {
+            fn clear(
+                &mut self,
+                _cmd: &Maxwell3dClearSnapshot,
+                _bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                Ok(())
+            }
+
+            fn draw(
+                &mut self,
+                _cmd: &Maxwell3dDrawSnapshot,
+                bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                let mut bytes = [0u8; 4];
+                bus.read_gpu(self.cbuf_va, &mut bytes)?;
+                self.observed_words.push(u32::from_le_bytes(bytes));
+                Ok(())
+            }
+        }
+
+        let mut bus = SparseBus::default();
+        let pb_va = 0x0010_0000_u64;
+        let cb_va = 0x0020_0000_u64;
+        bus.map_zero(cb_va, 16);
+
+        let mut w = Vec::new();
+        bind_3d(&mut w);
+        push_one(&mut w, 0, maxwell3d_reg::CONST_BUFFER_SIZE, 16);
+        push_one(&mut w, 0, maxwell3d_reg::CONST_BUFFER_ADDRESS_HIGH, 0);
+        push_one(
+            &mut w,
+            0,
+            maxwell3d_reg::CONST_BUFFER_ADDRESS_LOW,
+            u32::try_from(cb_va).unwrap(),
+        );
+        push_one(&mut w, 0, maxwell3d_reg::CONST_BUFFER_OFFSET, 0);
+        push_one(
+            &mut w,
+            0,
+            maxwell3d_reg::CONST_BUFFER_DATA_FIRST,
+            0x1111_2222,
+        );
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut w, 0, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_END, 0);
+
+        // Overwrite the exact same cbuf word before draw 2 in the same submit.
+        push_one(&mut w, 0, maxwell3d_reg::CONST_BUFFER_OFFSET, 0);
+        push_one(
+            &mut w,
+            0,
+            maxwell3d_reg::CONST_BUFFER_DATA_FIRST,
+            0x3333_4444,
+        );
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_END, 0);
+
+        bus.write_words(pb_va, &w);
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let mut sink = CbufSamplingSink {
+            cbuf_va: GpuVAddr::new(cb_va),
+            observed_words: Vec::new(),
+        };
+        let stats = exec
+            .submit_gpfifo_with_3d_sink(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(pb_va, w.len())],
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(stats.cbuf_updates, 2);
+        assert_eq!(stats.draws_3d, 2);
+        assert_eq!(sink.observed_words, vec![0x1111_2222, 0x3333_4444]);
     }
 }

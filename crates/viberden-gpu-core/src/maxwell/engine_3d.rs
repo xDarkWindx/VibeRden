@@ -76,6 +76,10 @@ pub mod maxwell3d_reg {
     pub const BLEND_BASE: u16 = 0x04CF;
     /// `BLEND.enable[0]` base (`0x1360 / 4`, `8` render targets).
     pub const BLEND_ENABLE_BASE: u16 = 0x04D8;
+    /// `GLOBAL_BASE_VERTEX_INDEX` (`0x1434 / 4`).
+    pub const GLOBAL_BASE_VERTEX_INDEX: u16 = 0x050D;
+    /// `GLOBAL_BASE_INSTANCE_INDEX` (`0x1438 / 4`).
+    pub const GLOBAL_BASE_INSTANCE_INDEX: u16 = 0x050E;
     /// `ZETA_ENABLE` (`0x1538 / 4`).
     pub const ZETA_ENABLE: u16 = 0x054E;
     /// `TEX_SAMPLER` (TSC pool) base (`0x155C / 4`: `addr_hi`, `addr_lo`, `limit`).
@@ -343,8 +347,10 @@ pub struct Maxwell3dClearTargets {
 pub struct Maxwell3dDrawState {
     /// Active primitive topology (`DRAW_BEGIN` or `TOPOLOGY_OVERRIDE`).
     pub topology: u32,
-    /// Bound active color render targets.
+    /// Bound active color render targets (compacted non-empty targets).
     pub render_targets: Vec<Maxwell3dRenderTarget>,
+    /// Logical color output slots `0..RT_CONTROL.count` (`None` if unconfigured).
+    pub render_target_slots: Vec<Option<Maxwell3dRenderTarget>>,
     /// Bound depth/stencil target, if enabled and valid.
     pub zeta: Option<Maxwell3dZetaTarget>,
     /// Primary viewport (`VIEWPORTS[0]`).
@@ -376,6 +382,10 @@ pub struct Maxwell3dDrawState {
     pub program_region: GpuVAddr,
     /// Enabled shader program offsets (`[VertexA, VertexB, TessInit, Tess, Geometry, Pixel]`).
     pub shader_offsets: [Option<u32>; NUM_SHADER_STAGES],
+    /// Signed base vertex offset (`GLOBAL_BASE_VERTEX_INDEX`, `0x050D`).
+    pub base_vertex: i32,
+    /// Unsigned base instance offset (`GLOBAL_BASE_INSTANCE_INDEX`, `0x050E`).
+    pub base_instance: u32,
 }
 
 /// Value-boundary operation kind emitted by [`Maxwell3dEngine`].
@@ -1209,14 +1219,14 @@ impl Maxwell3dEngine {
         let rt_count = usize::try_from(rt_ctrl & 0xF)
             .unwrap_or(0)
             .min(NUM_RENDER_TARGETS);
-        let mut render_targets = Vec::new();
+        let mut render_target_slots = Vec::with_capacity(rt_count);
         for i in 0..rt_count {
             let shift = 4_u32.wrapping_add(u32::try_from(i).unwrap_or(0).wrapping_mul(3));
             let [slot, _, _, _] = (rt_ctrl.wrapping_shr(shift) & 0x7).to_le_bytes();
-            if let Some(rt) = self.decode_rt(slot)? {
-                render_targets.push(rt);
-            }
+            render_target_slots.push(self.decode_rt(slot)?);
         }
+        let render_targets: Vec<Maxwell3dRenderTarget> =
+            render_target_slots.iter().flatten().copied().collect();
 
         let zeta = self.decode_zeta(false)?;
         let vp_base = maxwell3d_reg::VIEWPORT_BASE;
@@ -1287,9 +1297,16 @@ impl Maxwell3dEngine {
             }
         }
 
+        let base_vertex = self
+            .regs
+            .read(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX)
+            .cast_signed();
+        let base_instance = self.regs.read(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX);
+
         Ok(Maxwell3dDrawState {
             topology,
             render_targets,
+            render_target_slots,
             zeta,
             viewport,
             viewport_scale_bits,
@@ -1305,6 +1322,8 @@ impl Maxwell3dEngine {
             tsc_pool: sampler_pool,
             program_region,
             shader_offsets,
+            base_vertex,
+            base_instance,
         })
     }
 
@@ -1341,24 +1360,40 @@ impl Maxwell3dEngine {
             dst_alpha_factor,
         ) = if per_target {
             let b = maxwell3d_reg::BLEND_PER_TARGET_BASE;
-            (
-                self.regs.read(b.wrapping_add(1)),
-                self.regs.read(b.wrapping_add(2)),
-                self.regs.read(b.wrapping_add(3)),
-                self.regs.read(b.wrapping_add(4)),
-                self.regs.read(b.wrapping_add(5)),
-                self.regs.read(b.wrapping_add(6)),
-            )
+            let separate_alpha = self.regs.read(b) != 0;
+            let c_op = self.regs.read(b.wrapping_add(1));
+            let c_src = self.regs.read(b.wrapping_add(2));
+            let c_dst = self.regs.read(b.wrapping_add(3));
+            if separate_alpha {
+                (
+                    c_op,
+                    c_src,
+                    c_dst,
+                    self.regs.read(b.wrapping_add(4)),
+                    self.regs.read(b.wrapping_add(5)),
+                    self.regs.read(b.wrapping_add(6)),
+                )
+            } else {
+                (c_op, c_src, c_dst, c_op, c_src, c_dst)
+            }
         } else {
             let b = maxwell3d_reg::BLEND_BASE;
-            (
-                self.regs.read(b.wrapping_add(1)),
-                self.regs.read(b.wrapping_add(2)),
-                self.regs.read(b.wrapping_add(3)),
-                self.regs.read(b.wrapping_add(4)),
-                self.regs.read(b.wrapping_add(5)),
-                self.regs.read(b.wrapping_add(7)),
-            )
+            let separate_alpha = self.regs.read(b) != 0;
+            let c_op = self.regs.read(b.wrapping_add(1));
+            let c_src = self.regs.read(b.wrapping_add(2));
+            let c_dst = self.regs.read(b.wrapping_add(3));
+            if separate_alpha {
+                (
+                    c_op,
+                    c_src,
+                    c_dst,
+                    self.regs.read(b.wrapping_add(4)),
+                    self.regs.read(b.wrapping_add(5)),
+                    self.regs.read(b.wrapping_add(7)),
+                )
+            } else {
+                (c_op, c_src, c_dst, c_op, c_src, c_dst)
+            }
         };
         let cm = self.regs.read(maxwell3d_reg::COLOR_MASK_BASE);
         let mut color_write_mask = 0_u8;
@@ -1553,7 +1588,12 @@ impl Maxwell3dEngine {
 }
 
 fn collect_attachments(state: &Maxwell3dDrawState) -> Vec<GpuVAddrRange> {
-    let mut out: Vec<GpuVAddrRange> = state.render_targets.iter().map(|rt| rt.range).collect();
+    let mut out: Vec<GpuVAddrRange> = state
+        .render_target_slots
+        .iter()
+        .flatten()
+        .map(|rt| rt.range)
+        .collect();
     if let Some(zeta) = state.zeta {
         out.push(zeta.range);
     }

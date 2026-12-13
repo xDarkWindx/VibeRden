@@ -1,0 +1,1092 @@
+//! General structured Maxwell `SM_53` CFG lowering (`PBK`/`BRK`, `SSY`/`SYNC`, `PCNT`/`CONT`,
+//! loops, duplicate/overlapping `BRA`, and scheduling-word-aligned targets).
+//!
+//! Lowers arbitrary reachable Maxwell control flow into a SPIR-V 1.3 structured PC-dispatch loop
+//! backed by function-scope [`LocalVar`]s (`OpVariable Function`), so every block satisfies
+//! SPIR-V structured CFG dominance without exponential code duplication.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use crate::contract::{ShaderError, ShaderStage, ShaderUnknownOpcodePolicy, TranslateConfig};
+use crate::frontend::maxwell::bundle::DecodedWord;
+use crate::frontend::maxwell::decode::{MaxwellOpcode, MaxwellPredicate, decode_instruction};
+use crate::frontend::maxwell::lower::{LowerCtx, MaxwellLowerOutput, check_flow_test};
+use crate::header::MaxwellHeader;
+use crate::ir::{BlockId, CmpOp, Inst, IrPassBudget, IrType, LocalId};
+
+const MAX_CONV_STACK_DEPTH: usize = 32;
+const MAX_CFG_BLOCKS: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ConvTokenKind {
+    Pbk,
+    Ssy,
+    Pcnt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ConvToken {
+    kind: ConvTokenKind,
+    target_idx: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CfgTerm {
+    Jump(u32),
+    Branch {
+        pred: MaxwellPredicate,
+        true_pc: u32,
+        false_pc: u32,
+    },
+    Exit {
+        pred: Option<MaxwellPredicate>,
+        fall_pc: Option<u32>,
+    },
+    Kill,
+}
+
+struct CfgBlock {
+    body_words: Vec<DecodedWord>,
+    term: CfgTerm,
+    unknown_mitigated: u32,
+    control_insns: u32,
+}
+
+/// Returns `true` when `words` requires the general CFG lowering path rather than the
+/// straight-line / simple non-overlapping forward-`BRA` fast path.
+pub(super) fn needs_general_cfg(words: &[DecodedWord]) -> bool {
+    let mut branch_targets: BTreeSet<u32> = BTreeSet::new();
+    let mut open_ends: Vec<u32> = Vec::new();
+    let mut reachable = true;
+
+    for &word in words {
+        if branch_targets.contains(&word.offset) {
+            reachable = true;
+        }
+        if !reachable {
+            continue;
+        }
+        if let Ok(decoded) = decode_instruction(word.offset, word.raw)
+            && !decoded.pred.is_always_false()
+        {
+            match decoded.opcode {
+                MaxwellOpcode::Pbk
+                | MaxwellOpcode::Brk
+                | MaxwellOpcode::Ssy
+                | MaxwellOpcode::Sync
+                | MaxwellOpcode::Pcnt
+                | MaxwellOpcode::Cont => return true,
+                MaxwellOpcode::Bra => {
+                    if (word.raw & 0x20) != 0 {
+                        return false;
+                    }
+                    let flow = word.raw & 0x1F;
+                    if flow == 0x00 {
+                        return true;
+                    }
+                    if flow != 0x0F {
+                        return false;
+                    }
+                    let Some(target_off) = raw_bra_target_forward(word) else {
+                        return true;
+                    };
+                    if target_off.is_multiple_of(32) {
+                        return true;
+                    }
+                    if open_ends
+                        .iter()
+                        .any(|&end| word.offset < end && end <= target_off)
+                    {
+                        return true;
+                    }
+                    open_ends.push(target_off);
+                    branch_targets.insert(target_off);
+                    if decoded.pred.is_always_true() {
+                        reachable = false;
+                    }
+                }
+                MaxwellOpcode::Exit | MaxwellOpcode::Kil
+                    if decoded.pred.is_always_true() && (word.raw & 0x1F) == 0x0F =>
+                {
+                    reachable = false;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Computes `Some(target_off)` iff `word` is a strictly forward, non-negative `u32` target.
+fn raw_bra_target_forward(word: DecodedWord) -> Option<u32> {
+    let raw_off = u32::try_from((word.raw >> 20) & 0x00FF_FFFF).unwrap_or(0);
+    let signed_off = if (raw_off & 0x0080_0000) != 0 {
+        i64::from(raw_off).saturating_sub(0x0100_0000)
+    } else {
+        i64::from(raw_off)
+    };
+    let target = i64::from(word.offset)
+        .saturating_add(8)
+        .saturating_add(signed_off);
+    if target <= i64::from(word.offset) {
+        return None;
+    }
+    u32::try_from(target).ok()
+}
+
+/// Decodes a relative 24-bit branch/convergence target, rejecting `is_cbuf`, OOB/unaligned
+/// offsets, and aligning scheduling-word boundaries (`target % 32 == 0 => target += 8`).
+fn compute_branch_target(
+    word: DecodedWord,
+    offset_to_idx: &BTreeMap<u32, usize>,
+) -> Result<usize, ShaderError> {
+    if (word.raw & 0x20) != 0 {
+        return Err(ShaderError::UnsupportedFeature {
+            offset: word.offset,
+            detail: "indirect cbuf branch or convergence target not supported",
+        });
+    }
+    let raw_off = u32::try_from((word.raw >> 20) & 0x00FF_FFFF).unwrap_or(0);
+    let signed_off = if (raw_off & 0x0080_0000) != 0 {
+        i64::from(raw_off).saturating_sub(0x0100_0000)
+    } else {
+        i64::from(raw_off)
+    };
+    let target = i64::from(word.offset)
+        .saturating_add(8)
+        .saturating_add(signed_off);
+    let mut target_u32 = u32::try_from(target).map_err(|_| ShaderError::UnsupportedFeature {
+        offset: word.offset,
+        detail: "branch target out of bounds or unaligned",
+    })?;
+    if !target_u32.is_multiple_of(8) {
+        return Err(ShaderError::UnsupportedFeature {
+            offset: word.offset,
+            detail: "branch target out of bounds or unaligned",
+        });
+    }
+    if target_u32.is_multiple_of(32) {
+        target_u32 = target_u32.saturating_add(8);
+    }
+    offset_to_idx
+        .get(&target_u32)
+        .copied()
+        .ok_or(ShaderError::UnsupportedFeature {
+            offset: word.offset,
+            detail: "branch target offset did not match any instruction",
+        })
+}
+
+fn collect_leaders(words: &[DecodedWord], offset_to_idx: &BTreeMap<u32, usize>) -> BTreeSet<usize> {
+    let mut leaders = BTreeSet::new();
+    for &word in words {
+        if let Ok(decoded) = decode_instruction(word.offset, word.raw)
+            && !decoded.pred.is_always_false()
+            && matches!(
+                decoded.opcode,
+                MaxwellOpcode::Bra | MaxwellOpcode::Pbk | MaxwellOpcode::Ssy | MaxwellOpcode::Pcnt
+            )
+            && let Ok(tgt) = compute_branch_target(word, offset_to_idx)
+        {
+            leaders.insert(tgt);
+        }
+    }
+    leaders
+}
+
+type BlockKey = (usize, Vec<ConvToken>);
+
+struct CfgDiscoverer<'a> {
+    stage: ShaderStage,
+    words: &'a [DecodedWord],
+    offset_to_idx: &'a BTreeMap<u32, usize>,
+    leaders: &'a BTreeSet<usize>,
+    policy: ShaderUnknownOpcodePolicy,
+    budget: IrPassBudget,
+    key_to_pc: BTreeMap<BlockKey, u32>,
+    queue: VecDeque<(u32, BlockKey)>,
+    blocks: Vec<Option<CfgBlock>>,
+}
+
+impl CfgDiscoverer<'_> {
+    fn intern_block(&mut self, key: BlockKey, offset: u32) -> Result<u32, ShaderError> {
+        if let Some(&pc) = self.key_to_pc.get(&key) {
+            return Ok(pc);
+        }
+        if self.blocks.len() >= MAX_CFG_BLOCKS {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "CFG basic block limit exceeded",
+            });
+        }
+        let pc = u32::try_from(self.blocks.len()).unwrap_or(u32::MAX);
+        self.key_to_pc.insert(key.clone(), pc);
+        self.blocks.push(None);
+        self.queue.push_back((pc, key));
+        Ok(pc)
+    }
+
+    fn discover_all(mut self) -> Result<Vec<CfgBlock>, ShaderError> {
+        let _ = self.intern_block((0, Vec::new()), 0)?;
+        while let Some((pc, (start_idx, stack))) = self.queue.pop_front() {
+            let blk = self.build_one_block(start_idx, stack)?;
+            if let Some(slot) = self.blocks.get_mut(usize::try_from(pc).unwrap_or(0)) {
+                *slot = Some(blk);
+            }
+        }
+        let out: Vec<CfgBlock> = self.blocks.into_iter().flatten().collect();
+        Ok(out)
+    }
+
+    fn intern_fallthrough(
+        &mut self,
+        next_idx: usize,
+        stack: Vec<ConvToken>,
+        offset: u32,
+    ) -> Result<Option<u32>, ShaderError> {
+        if self.words.get(next_idx).is_none() {
+            return Ok(None);
+        }
+        Ok(Some(self.intern_block((next_idx, stack), offset)?))
+    }
+
+    fn build_one_block(
+        &mut self,
+        start_idx: usize,
+        mut stack: Vec<ConvToken>,
+    ) -> Result<CfgBlock, ShaderError> {
+        let mut body_words = Vec::new();
+        let mut unknown_mitigated = 0u32;
+        let mut control_insns = 0u32;
+        let mut idx = start_idx;
+
+        while let Some(&word) = self.words.get(idx) {
+            self.budget.visit("maxwell_cfg")?;
+            if idx > start_idx && self.leaders.contains(&idx) {
+                let dst = self.intern_block((idx, stack), word.offset)?;
+                return Ok(CfgBlock {
+                    body_words,
+                    term: CfgTerm::Jump(dst),
+                    unknown_mitigated,
+                    control_insns,
+                });
+            }
+
+            let insn = match decode_instruction(word.offset, word.raw) {
+                Ok(i) => i,
+                Err(ShaderError::UnknownOpcode { offset, word: raw }) => match self.policy {
+                    ShaderUnknownOpcodePolicy::Exact => {
+                        return Err(ShaderError::UnknownOpcode { offset, word: raw });
+                    }
+                    ShaderUnknownOpcodePolicy::ZeroNop => {
+                        unknown_mitigated = unknown_mitigated.saturating_add(1);
+                        idx = idx.saturating_add(1);
+                        continue;
+                    }
+                },
+                Err(other) => return Err(other),
+            };
+
+            if insn.pred.is_always_false() {
+                control_insns = control_insns.saturating_add(1);
+                idx = idx.saturating_add(1);
+                continue;
+            }
+
+            if let Some(term) = self.step_control_insn(
+                idx,
+                word,
+                insn.opcode,
+                insn.pred,
+                &mut stack,
+                &mut body_words,
+                &mut control_insns,
+            )? {
+                return Ok(CfgBlock {
+                    body_words,
+                    term,
+                    unknown_mitigated,
+                    control_insns,
+                });
+            }
+            idx = idx.saturating_add(1);
+        }
+
+        Ok(CfgBlock {
+            body_words,
+            term: CfgTerm::Exit {
+                pred: None,
+                fall_pc: None,
+            },
+            unknown_mitigated,
+            control_insns,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal CFG block step updates stack, body, and decoded counter in place"
+    )]
+    fn step_control_insn(
+        &mut self,
+        idx: usize,
+        word: DecodedWord,
+        opcode: MaxwellOpcode,
+        pred: MaxwellPredicate,
+        stack: &mut Vec<ConvToken>,
+        body_words: &mut Vec<DecodedWord>,
+        control_insns: &mut u32,
+    ) -> Result<Option<CfgTerm>, ShaderError> {
+        let next_idx = idx.saturating_add(1);
+        match opcode {
+            MaxwellOpcode::Pbk | MaxwellOpcode::Ssy | MaxwellOpcode::Pcnt => {
+                if !pred.is_always_true() {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: word.offset,
+                        detail: "predicated PBK/SSY/PCNT not supported",
+                    });
+                }
+                let target_idx = compute_branch_target(word, self.offset_to_idx)?;
+                if stack.len() >= MAX_CONV_STACK_DEPTH {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: word.offset,
+                        detail: "convergence stack depth exceeded",
+                    });
+                }
+                let kind = match opcode {
+                    MaxwellOpcode::Pbk => ConvTokenKind::Pbk,
+                    MaxwellOpcode::Ssy => ConvTokenKind::Ssy,
+                    _ => ConvTokenKind::Pcnt,
+                };
+                stack.push(ConvToken { kind, target_idx });
+                *control_insns = control_insns.saturating_add(1);
+                Ok(None)
+            }
+            MaxwellOpcode::Bra => {
+                if (word.raw & 0x20) != 0 {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: word.offset,
+                        detail: "indirect cbuf branch or convergence target not supported",
+                    });
+                }
+                *control_insns = control_insns.saturating_add(1);
+                if !check_flow_test(word.raw, word.offset, "BRA non-T/F flow_test not supported")? {
+                    return Ok(None);
+                }
+                let target_idx = compute_branch_target(word, self.offset_to_idx)?;
+                let true_pc = self.intern_block((target_idx, stack.clone()), word.offset)?;
+                if pred.is_always_true() {
+                    Ok(Some(CfgTerm::Jump(true_pc)))
+                } else {
+                    let false_pc = self
+                        .intern_fallthrough(next_idx, stack.clone(), word.offset)?
+                        .unwrap_or(u32::MAX);
+                    Ok(Some(CfgTerm::Branch {
+                        pred,
+                        true_pc,
+                        false_pc,
+                    }))
+                }
+            }
+            MaxwellOpcode::Brk | MaxwellOpcode::Sync | MaxwellOpcode::Cont => {
+                self.step_conv_pop(idx, word, opcode, pred, stack, control_insns)
+            }
+            MaxwellOpcode::Exit => {
+                *control_insns = control_insns.saturating_add(1);
+                if !check_flow_test(
+                    word.raw,
+                    word.offset,
+                    "EXIT non-T/F flow_test not supported",
+                )? {
+                    return Ok(None);
+                }
+                if pred.is_always_true() {
+                    Ok(Some(CfgTerm::Exit {
+                        pred: None,
+                        fall_pc: None,
+                    }))
+                } else {
+                    let fall_pc = self.intern_fallthrough(next_idx, stack.clone(), word.offset)?;
+                    Ok(Some(CfgTerm::Exit {
+                        pred: Some(pred),
+                        fall_pc,
+                    }))
+                }
+            }
+            MaxwellOpcode::Kil => {
+                if self.stage != ShaderStage::Fragment {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: word.offset,
+                        detail: "KIL outside fragment stage",
+                    });
+                }
+                if !check_flow_test(word.raw, word.offset, "KIL non-T/F flow_test not supported")? {
+                    *control_insns = control_insns.saturating_add(1);
+                    return Ok(None);
+                }
+                if pred.is_always_true() {
+                    *control_insns = control_insns.saturating_add(1);
+                    Ok(Some(CfgTerm::Kill))
+                } else {
+                    body_words.push(word);
+                    Ok(None)
+                }
+            }
+            _ => {
+                body_words.push(word);
+                Ok(None)
+            }
+        }
+    }
+
+    fn step_conv_pop(
+        &mut self,
+        idx: usize,
+        word: DecodedWord,
+        opcode: MaxwellOpcode,
+        pred: MaxwellPredicate,
+        stack: &[ConvToken],
+        control_insns: &mut u32,
+    ) -> Result<Option<CfgTerm>, ShaderError> {
+        if (word.raw & 0x20) != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: word.offset,
+                detail: "indirect cbuf BRK/SYNC/CONT not supported",
+            });
+        }
+        *control_insns = control_insns.saturating_add(1);
+        if !check_flow_test(
+            word.raw,
+            word.offset,
+            "BRK/SYNC/CONT non-T/F flow_test not supported",
+        )? {
+            return Ok(None);
+        }
+        let expected = match opcode {
+            MaxwellOpcode::Brk => ConvTokenKind::Pbk,
+            MaxwellOpcode::Sync => ConvTokenKind::Ssy,
+            _ => ConvTokenKind::Pcnt,
+        };
+        let pos = stack.iter().rposition(|t| t.kind == expected).ok_or(
+            ShaderError::UnsupportedFeature {
+                offset: word.offset,
+                detail: "BRK/SYNC/CONT without matching PBK/SSY/PCNT",
+            },
+        )?;
+        let target_idx =
+            stack
+                .get(pos)
+                .map(|t| t.target_idx)
+                .ok_or(ShaderError::UnsupportedFeature {
+                    offset: word.offset,
+                    detail: "BRK/SYNC/CONT without matching PBK/SSY/PCNT",
+                })?;
+        let popped_stack = stack.get(..pos).unwrap_or_default().to_vec();
+        let true_pc = self.intern_block((target_idx, popped_stack), word.offset)?;
+        if pred.is_always_true() {
+            Ok(Some(CfgTerm::Jump(true_pc)))
+        } else {
+            let next_idx = idx.saturating_add(1);
+            let false_pc = self
+                .intern_fallthrough(next_idx, stack.to_vec(), word.offset)?
+                .unwrap_or(u32::MAX);
+            Ok(Some(CfgTerm::Branch {
+                pred,
+                true_pc,
+                false_pc,
+            }))
+        }
+    }
+}
+
+/// Lowers `words` with arbitrary structured/looping/convergence Maxwell control flow into a
+/// SPIR-V 1.3 PC-dispatch loop backed by function-scope [`LocalVar`]s.
+pub(super) fn lower_maxwell_general_cfg(
+    header: &MaxwellHeader,
+    words: &[DecodedWord],
+    config: &TranslateConfig,
+) -> Result<MaxwellLowerOutput, ShaderError> {
+    let offset_to_idx: BTreeMap<u32, usize> = words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| (w.offset, i))
+        .collect();
+    let leaders = collect_leaders(words, &offset_to_idx);
+    let discoverer = CfgDiscoverer {
+        stage: header.stage,
+        words,
+        offset_to_idx: &offset_to_idx,
+        leaders: &leaders,
+        policy: config.unknown_opcode_policy,
+        budget: IrPassBudget::new(config.ir_visit_budget),
+        key_to_pc: BTreeMap::new(),
+        queue: VecDeque::new(),
+        blocks: Vec::new(),
+    };
+    let cfg_blocks = discoverer.discover_all()?;
+
+    let mut ctx = LowerCtx::new_for_cfg(header);
+    let entry_block = ctx.cur_block();
+    let pc_local = ctx.new_local(IrType::U32);
+
+    let loop_header = ctx.new_block();
+    let switch_header = ctx.new_block();
+    let default_block = ctx.new_block();
+    let switch_merge = ctx.reserve_block_id();
+    let loop_continue = ctx.reserve_block_id();
+    let loop_merge = ctx.reserve_block_id();
+
+    let mut switch_targets: Vec<(u32, BlockId)> = Vec::with_capacity(cfg_blocks.len());
+    let mut bb_ids: Vec<BlockId> = Vec::with_capacity(cfg_blocks.len());
+    for i in 0..cfg_blocks.len() {
+        let bb = ctx.reserve_block_id();
+        bb_ids.push(bb);
+        switch_targets.push((u32::try_from(i).unwrap_or(0), bb));
+    }
+
+    // loop_header: if pc != u32::MAX -> switch_header else loop_merge.
+    ctx.set_cur_block(loop_header);
+    let pc_val = ctx.emit(Some(IrType::U32), Inst::LoadLocal(pc_local));
+    let sentinel = ctx.const_u32(u32::MAX);
+    let keep_going = ctx.emit(
+        Some(IrType::U1),
+        Inst::CmpU32 {
+            op: CmpOp::Ne,
+            signed: false,
+            lhs: pc_val,
+            rhs: sentinel,
+        },
+    );
+    ctx.emit(
+        None,
+        Inst::LoopCondBranch {
+            cond: keep_going,
+            body_block: switch_header,
+            merge_block: loop_merge,
+            continue_block: loop_continue,
+        },
+    );
+
+    // switch_header: dispatch pc to bb_0..bb_{N-1} or default_block.
+    ctx.set_cur_block(switch_header);
+    ctx.emit(
+        None,
+        Inst::Switch {
+            selector: pc_val,
+            default_block,
+            merge_block: switch_merge,
+            targets: switch_targets,
+        },
+    );
+
+    // default_block: terminate loop cleanly.
+    ctx.set_cur_block(default_block);
+    let def_done = ctx.const_u32(u32::MAX);
+    ctx.emit(
+        None,
+        Inst::StoreLocal {
+            local: pc_local,
+            value: def_done,
+        },
+    );
+    ctx.emit(None, Inst::Branch(switch_merge));
+
+    let empty_targets = BTreeMap::new();
+    let mut decoded_count = 0u32;
+    let mut unknown_mitigated = 0u32;
+
+    for (blk, &bb_id) in cfg_blocks.iter().zip(bb_ids.iter()) {
+        unknown_mitigated = unknown_mitigated.saturating_add(blk.unknown_mitigated);
+        decoded_count = decoded_count.saturating_add(blk.control_insns);
+        ctx.push_block(bb_id);
+        ctx.set_cur_block(bb_id);
+        ctx.reset_block_cache();
+
+        for &word in &blk.body_words {
+            let insn = decode_instruction(word.offset, word.raw)?;
+            decoded_count = decoded_count.saturating_add(1);
+            let guard = ctx.guard_value(insn.pred);
+            ctx.dispatch_insn(word, insn.opcode, guard, &empty_targets)?;
+        }
+
+        emit_cfg_terminator(&mut ctx, blk.term, pc_local, switch_merge);
+    }
+
+    ctx.push_block(switch_merge);
+    ctx.set_cur_block(switch_merge);
+    ctx.emit(None, Inst::Branch(loop_continue));
+
+    ctx.push_block(loop_continue);
+    ctx.set_cur_block(loop_continue);
+    ctx.emit(None, Inst::Branch(loop_header));
+
+    ctx.push_block(loop_merge);
+    ctx.set_cur_block(loop_merge);
+    ctx.emit(None, Inst::Return);
+
+    // Populate entry_block (blocks[0]) last so only touched registers/predicates are initialized.
+    ctx.set_cur_block(entry_block);
+    ctx.init_cfg_entry_locals(pc_local, loop_header);
+
+    Ok(MaxwellLowerOutput {
+        program: ctx.into_program(),
+        instructions_decoded: decoded_count,
+        unknown_opcodes_mitigated: unknown_mitigated,
+    })
+}
+
+fn emit_cfg_terminator(
+    ctx: &mut LowerCtx<'_>,
+    term: CfgTerm,
+    pc_local: LocalId,
+    switch_merge: BlockId,
+) {
+    match term {
+        CfgTerm::Kill => {
+            ctx.emit(None, Inst::Discard);
+        }
+        CfgTerm::Jump(dst) => {
+            ctx.flush_dirty_locals();
+            let dst_val = ctx.const_u32(dst);
+            ctx.emit(
+                None,
+                Inst::StoreLocal {
+                    local: pc_local,
+                    value: dst_val,
+                },
+            );
+            ctx.emit(None, Inst::Branch(switch_merge));
+        }
+        CfgTerm::Branch {
+            pred,
+            true_pc,
+            false_pc,
+        } => {
+            let cond = ctx.read_pred(pred.index, pred.negated);
+            ctx.flush_dirty_locals();
+            let t_val = ctx.const_u32(true_pc);
+            let f_val = ctx.const_u32(false_pc);
+            let next_pc = ctx.emit(
+                Some(IrType::U32),
+                Inst::Select {
+                    cond,
+                    if_true: t_val,
+                    if_false: f_val,
+                    ty: IrType::U32,
+                },
+            );
+            ctx.emit(
+                None,
+                Inst::StoreLocal {
+                    local: pc_local,
+                    value: next_pc,
+                },
+            );
+            ctx.emit(None, Inst::Branch(switch_merge));
+        }
+        CfgTerm::Exit { pred: None, .. } => {
+            ctx.flush_dirty_locals();
+            ctx.emit_fragment_outputs();
+            let done = ctx.const_u32(u32::MAX);
+            ctx.emit(
+                None,
+                Inst::StoreLocal {
+                    local: pc_local,
+                    value: done,
+                },
+            );
+            ctx.emit(None, Inst::Branch(switch_merge));
+        }
+        CfgTerm::Exit {
+            pred: Some(p),
+            fall_pc,
+        } => {
+            let cond = ctx.read_pred(p.index, p.negated);
+            ctx.flush_dirty_locals();
+            let exit_blk = ctx.new_block();
+            let fall_blk = ctx.new_block();
+            let join_blk = ctx.reserve_block_id();
+            ctx.emit(
+                None,
+                Inst::CondBranch {
+                    cond,
+                    true_block: exit_blk,
+                    false_block: fall_blk,
+                    merge_block: join_blk,
+                },
+            );
+
+            ctx.set_cur_block(exit_blk);
+            ctx.emit_fragment_outputs();
+            let done = ctx.const_u32(u32::MAX);
+            ctx.emit(
+                None,
+                Inst::StoreLocal {
+                    local: pc_local,
+                    value: done,
+                },
+            );
+            ctx.emit(None, Inst::Branch(join_blk));
+
+            ctx.set_cur_block(fall_blk);
+            let fall_val = ctx.const_u32(fall_pc.unwrap_or(u32::MAX));
+            ctx.emit(
+                None,
+                Inst::StoreLocal {
+                    local: pc_local,
+                    value: fall_val,
+                },
+            );
+            ctx.emit(None, Inst::Branch(join_blk));
+
+            ctx.push_block(join_blk);
+            ctx.set_cur_block(join_blk);
+            ctx.emit(None, Inst::Branch(switch_merge));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::contract::{ShaderError, ShaderUnknownOpcodePolicy, TranslateConfig};
+    use crate::frontend::maxwell::{lower_maxwell, pack_bundles};
+    use crate::header::MaxwellHeader;
+    use crate::ir::Inst;
+
+    const PT: u64 = 7 << 16;
+
+    fn pred(word: u64, idx: u8, neg: bool) -> u64 {
+        let f = u64::from(idx & 7) | (u64::from(neg) << 3);
+        (word & !(0x0Fu64 << 16)) | (f << 16)
+    }
+
+    fn enc_rel(op12: u64, rel_bytes: i32, p_idx: u8, neg: bool) -> u64 {
+        let off24 = u64::from(rel_bytes.cast_unsigned() & 0x00FF_FFFF);
+        pred((op12 << 48) | (off24 << 20) | 0x0F, p_idx, neg)
+    }
+
+    fn enc_bra(rel: i32, p: u8, neg: bool) -> u64 {
+        enc_rel(0xE240, rel, p, neg)
+    }
+
+    fn enc_pbk(rel: i32) -> u64 {
+        enc_rel(0xE2A0, rel, 7, false)
+    }
+
+    fn enc_ssy(rel: i32) -> u64 {
+        enc_rel(0xE290, rel, 7, false)
+    }
+
+    fn enc_pcnt(rel: i32) -> u64 {
+        enc_rel(0xE2B0, rel, 7, false)
+    }
+
+    fn enc_brk(p: u8, neg: bool) -> u64 {
+        pred((0xE340u64 << 48) | 0x0F, p, neg)
+    }
+
+    fn enc_cont(p: u8, neg: bool) -> u64 {
+        pred((0xE350u64 << 48) | 0x0F, p, neg)
+    }
+
+    fn enc_sync(p: u8, neg: bool) -> u64 {
+        pred((0xF0F8u64 << 48) | 0x0F, p, neg)
+    }
+
+    fn enc_exit(p: u8, neg: bool) -> u64 {
+        pred((0xE300u64 << 48) | 0x0F, p, neg)
+    }
+
+    fn enc_kil(p: u8, neg: bool) -> u64 {
+        pred((0xE330u64 << 48) | 0x0F, p, neg)
+    }
+
+    fn enc_mov32i(dst: u8, imm: u32) -> u64 {
+        (0x0100u64 << 48) | (u64::from(imm) << 20) | PT | (0x0Fu64 << 12) | u64::from(dst)
+    }
+
+    fn enc_nop() -> u64 {
+        (0x50B0u64 << 48) | PT
+    }
+
+    fn fs_hdr() -> MaxwellHeader {
+        MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0xF, false)).unwrap()
+    }
+
+    #[test]
+    fn general_cfg_handles_pbk_ssy_pcnt_loops_sched_align_and_flow_test_f() {
+        let hdr = fs_hdr();
+        let cfg = TranslateConfig::default();
+
+        // 1. PBK + multi-case switch + BRK -> shared merge -> EXIT.
+        // 0x08: PBK -> 0x48 (+56), 0x10: @P0 BRA -> 0x28 (+16), 0x18: MOV32I R0, 1
+        // 0x28: BRK, 0x30: MOV32I R0, 2, 0x38: BRK
+        // 0x48: EXIT
+        let sw = pack_bundles(&[
+            enc_pbk(56),           // 0x08 -> 0x48
+            enc_bra(16, 0, false), // 0x10 -> 0x28
+            enc_mov32i(0, 1),      // 0x18
+            enc_brk(7, false),     // 0x28
+            enc_mov32i(0, 2),      // 0x30
+            enc_brk(7, false),     // 0x38
+            enc_exit(7, false),    // 0x48
+        ]);
+        let r_sw = lower_maxwell(&hdr, &sw, &cfg).unwrap();
+        assert_ne!(r_sw.program.locals.len(), 0);
+        // Verify flush_dirty_locals stores R0 to a non-PC local (LocalId != 0) inside a case block.
+        assert!(r_sw.program.blocks.iter().skip(1).any(|b| {
+            b.insts.iter().any(|n| {
+                matches!(
+                    n.inst,
+                    Inst::StoreLocal { local, .. } if local.0 > 0
+                )
+            })
+        }));
+        assert!(r_sw.program.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|n| matches!(n.inst, Inst::Switch { .. }))
+        }));
+
+        // Verify fallthrough into a loop header at idx 2 splits into separate CFG blocks (kills
+        // collect_leaders and build_one_block leader-split mutants).
+        // 0x08: MOV32I R0, 1; 0x10: NOP; 0x18: MOV32I R1, 2 (loop header, idx=2);
+        // 0x28: @P0 BRA -> 0x18 (-24); 0x30: EXIT.
+        let split_loop = pack_bundles(&[
+            enc_mov32i(0, 1),
+            enc_nop(),
+            enc_mov32i(1, 2),
+            enc_bra(-24, 0, false),
+            enc_exit(7, false),
+        ]);
+        let r_split = lower_maxwell(&hdr, &split_loop, &cfg).unwrap();
+        let switch_cases = r_split
+            .program
+            .blocks
+            .iter()
+            .find_map(|b| {
+                b.insts.iter().find_map(|n| match &n.inst {
+                    Inst::Switch { targets, .. } => Some(targets.len()),
+                    _ => None,
+                })
+            })
+            .unwrap();
+        assert_eq!(switch_cases, 3);
+
+        // 2. SSY + conditional SYNC (fallthrough keeps stack!) + unconditional SYNC.
+        // 0x08: SSY -> 0x28 (+24), 0x10: @P0 SYNC, 0x18: SYNC, 0x28: EXIT.
+        let ssy_prog = pack_bundles(&[
+            enc_ssy(24),
+            enc_sync(0, false),
+            enc_sync(7, false),
+            enc_exit(7, false),
+        ]);
+        assert!(lower_maxwell(&hdr, &ssy_prog, &cfg).is_ok());
+
+        // 3. PCNT + backward loop BRA + CONT + BRK unwinding inner SSY/PCNT.
+        // 0x08: PBK -> 0x48 (+56), 0x10: PCNT -> 0x38 (+32), 0x18: SSY -> 0x38 (+24),
+        // 0x28: @P0 BRK (unwinds SSY+PCNT+PBK -> 0x48), 0x30: CONT (unwinds SSY+PCNT -> 0x38),
+        // 0x38: BRA -> 0x10 (-48, stack = [PBK]), 0x48: EXIT.
+        let loop_prog = pack_bundles(&[
+            enc_pbk(56),            // 0x08 -> 0x48
+            enc_pcnt(32),           // 0x10 -> 0x38
+            enc_ssy(24),            // 0x18 -> 0x38
+            enc_brk(0, false),      // 0x28
+            enc_cont(7, false),     // 0x30
+            enc_bra(-48, 7, false), // 0x38 -> 0x10
+            enc_exit(7, false),     // 0x48
+        ]);
+        assert!(lower_maxwell(&hdr, &loop_prog, &cfg).is_ok());
+
+        // 4. Branch target landing on % 32 == 0 scheduling boundary (0x20 -> aligned to 0x28).
+        // 0x08: BRA +16 -> 0x20 (aligned to 0x28), 0x10: NOP, 0x18: NOP, 0x28: EXIT.
+        let sched_align = pack_bundles(&[
+            enc_bra(16, 7, false), // 0x08 + 8 + 16 = 0x20 -> 0x28
+            enc_nop(),
+            enc_nop(),
+            enc_exit(7, false),
+        ]);
+        let r_align = lower_maxwell(&hdr, &sched_align, &cfg).unwrap();
+        assert_ne!(r_align.program.locals.len(), 0);
+
+        // 5. flow_test == 0x00 (never taken) on BRA/BRK/EXIT/KIL, @!PT skip, conditional EXIT & KIL,
+        // unconditional KIL, and implicit return at end of stream.
+        let bra_never = (0xE240u64 << 48) | PT; // flow_test = 0
+        let break_never = (0xE340u64 << 48) | PT;
+        let exit_never = (0xE300u64 << 48) | PT;
+        let kil_never = (0xE330u64 << 48) | PT;
+        let pbk_never = pred(enc_pbk(0), 7, true); // @!PT skipped
+        let misc = pack_bundles(&[
+            bra_never,
+            pbk_never,
+            break_never,
+            exit_never,
+            kil_never,
+            enc_kil(0, false),
+            enc_exit(0, false),
+            enc_mov32i(0, 7),
+        ]);
+        let r_misc = lower_maxwell(&hdr, &misc, &cfg).unwrap();
+        // EXIT with flow_test == 0x00 must NOT terminate the block before MOV32I R0, 7.
+        assert!(
+            r_misc
+                .program
+                .blocks
+                .iter()
+                .skip(1)
+                .any(|b| { b.insts.iter().any(|n| matches!(n.inst, Inst::ConstU32(7))) })
+        );
+
+        // Conditional BRA at end of stream (slot 2 of 3-word bundle) exercises intern_fallthrough -> None.
+        let end_cond = pack_bundles(&[enc_pbk(0), enc_nop(), enc_bra(-8, 0, false)]);
+        let r_end = lower_maxwell(&hdr, &end_cond, &cfg).unwrap();
+        let end_cases = r_end
+            .program
+            .blocks
+            .iter()
+            .find_map(|b| {
+                b.insts.iter().find_map(|n| match &n.inst {
+                    Inst::Switch { targets, .. } => Some(targets.len()),
+                    _ => None,
+                })
+            })
+            .unwrap();
+        assert_eq!(end_cases, 3);
+
+        let uncond_kil = pack_bundles(&[enc_pbk(8), enc_kil(7, false), enc_exit(7, false)]);
+        let r_kil = lower_maxwell(&hdr, &uncond_kil, &cfg).unwrap();
+        // Unconditional KIL must be the FINAL instruction (terminator) of its block.
+        assert!(
+            r_kil
+                .program
+                .blocks
+                .iter()
+                .any(|b| { matches!(b.insts.last().map(|n| &n.inst), Some(Inst::Discard)) })
+        );
+
+        // 6. Unknown opcode policy inside general CFG: Exact fails, ZeroNop mitigates.
+        let unk = 0xFFFF_FFFF_FFFF_FFFFu64;
+        let with_unk = pack_bundles(&[enc_pbk(8), unk, enc_exit(7, false)]);
+        assert!(matches!(
+            lower_maxwell(&hdr, &with_unk, &cfg),
+            Err(ShaderError::UnknownOpcode { .. })
+        ));
+        let cfg_zn = TranslateConfig {
+            unknown_opcode_policy: ShaderUnknownOpcodePolicy::ZeroNop,
+            ..TranslateConfig::default()
+        };
+        let r_zn = lower_maxwell(&hdr, &with_unk, &cfg_zn).unwrap();
+        assert_eq!(r_zn.unknown_opcodes_mitigated, 1);
+    }
+
+    #[test]
+    fn general_cfg_fails_closed_on_invalid_convergence_targets_flags_and_limits() {
+        let hdr = fs_hdr();
+        let vs_hdr = MaxwellHeader::parse(&MaxwellHeader::synthetic_vertex(&[], 0xF, &[])).unwrap();
+        let cfg = TranslateConfig::default();
+
+        // Missing PBK / SSY / PCNT on BRK / SYNC / CONT.
+        for pop in [enc_brk(7, false), enc_sync(7, false), enc_cont(7, false)] {
+            assert!(matches!(
+                lower_maxwell(&hdr, &pack_bundles(&[pop, enc_exit(7, false)]), &cfg),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ));
+        }
+
+        // Predicated PBK / SSY / PCNT.
+        for push in [
+            pred(enc_pbk(8), 0, false),
+            pred(enc_ssy(8), 0, false),
+            pred(enc_pcnt(8), 0, false),
+        ] {
+            assert!(matches!(
+                lower_maxwell(&hdr, &pack_bundles(&[push, enc_exit(7, false)]), &cfg),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ));
+        }
+
+        // is_cbuf (bit 5) on PBK/SSY/PCNT/BRA/BRK/SYNC/CONT.
+        for cbuf_insn in [
+            enc_pbk(8) | (1u64 << 5),
+            enc_ssy(8) | (1u64 << 5),
+            enc_pcnt(8) | (1u64 << 5),
+            enc_brk(7, false) | (1u64 << 5),
+            enc_sync(7, false) | (1u64 << 5),
+            enc_cont(7, false) | (1u64 << 5),
+        ] {
+            assert!(matches!(
+                lower_maxwell(&hdr, &pack_bundles(&[cbuf_insn, enc_exit(7, false)]), &cfg),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ));
+        }
+        // BRA with is_cbuf inside general CFG.
+        let bra_cbuf_cfg = pack_bundles(&[
+            enc_pbk(8),
+            enc_bra(0, 7, false) | (1u64 << 5),
+            enc_exit(7, false),
+        ]);
+        assert!(matches!(
+            lower_maxwell(&hdr, &bra_cbuf_cfg, &cfg),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+
+        // Invalid flow_test (0x05) on BRA/BRK/SYNC/CONT/EXIT/KIL inside general CFG.
+        for bad_ft in [
+            (0xE240u64 << 48) | PT | 0x05,
+            (0xE340u64 << 48) | PT | 0x05,
+            (0xF0F8u64 << 48) | PT | 0x05,
+            (0xE350u64 << 48) | PT | 0x05,
+            (0xE300u64 << 48) | PT | 0x05,
+            (0xE330u64 << 48) | PT | 0x05,
+        ] {
+            assert!(matches!(
+                lower_maxwell(
+                    &hdr,
+                    &pack_bundles(&[enc_pbk(8), bad_ft, enc_exit(7, false)]),
+                    &cfg
+                ),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ));
+        }
+
+        // OOB negative, unaligned (% 8 != 0), and unmatched branch target.
+        for bad_tgt in [enc_pbk(-64), enc_pbk(4), enc_pbk(512)] {
+            assert!(matches!(
+                lower_maxwell(&hdr, &pack_bundles(&[bad_tgt, enc_exit(7, false)]), &cfg),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ));
+        }
+
+        // KIL outside Fragment stage in general CFG.
+        assert!(matches!(
+            lower_maxwell(
+                &vs_hdr,
+                &pack_bundles(&[enc_pbk(8), enc_kil(7, false), enc_exit(7, false)]),
+                &cfg
+            ),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+
+        // Convergence stack depth > 32 fails closed.
+        let mut deep = vec![enc_pbk(0); 33];
+        deep.push(enc_exit(7, false));
+        assert!(matches!(
+            lower_maxwell(&hdr, &pack_bundles(&deep), &cfg),
+            Err(ShaderError::UnsupportedFeature {
+                detail: "convergence stack depth exceeded",
+                ..
+            })
+        ));
+
+        // PassBudgetExceeded when ir_visit_budget is tiny.
+        let tight_cfg = TranslateConfig {
+            ir_visit_budget: 2,
+            ..TranslateConfig::default()
+        };
+        let loop_code = pack_bundles(&[enc_pbk(8), enc_nop(), enc_nop(), enc_exit(7, false)]);
+        assert!(matches!(
+            lower_maxwell(&hdr, &loop_code, &tight_cfg),
+            Err(ShaderError::PassBudgetExceeded { .. })
+        ));
+    }
+}

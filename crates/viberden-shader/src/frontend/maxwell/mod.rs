@@ -1,6 +1,7 @@
 //! Maxwell `SM_53` SASS frontend (bundle reader, decoder, and SSA IR lowering).
 
 pub mod bundle;
+mod cfg;
 pub mod decode;
 pub mod lower;
 mod lower_stage2;

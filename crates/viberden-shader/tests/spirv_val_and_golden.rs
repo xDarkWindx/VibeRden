@@ -743,7 +743,7 @@ fn lower_rejects_unsupported_stages_and_unmodeled_flags() {
         (0x5BB0u64 << 48) | (3u64 << 45) | PRED_PT,                 // FSETP invalid bop=3
         (0x5B60u64 << 48) | (1u64 << 43) | PRED_PT,                 // ISETP X
         (0x4C58u64 << 48) | (20u64 << 34) | PRED_PT,                // cbuf binding >= 18
-        enc_bra_rel(-16, 7, false),                                 // backward BRA
+        enc_bra_rel(-32, 7, false),                                 // OOB negative BRA target
         enc_bra_rel(200, 7, false),                                 // unmatched BRA target
     ];
     for &insn in bad_fs_insns {
@@ -807,7 +807,7 @@ fn spirv_val_validates_bra_phi_dominance_predicated_ast_exit_and_unordered_fsetp
     );
     assert_spirv_val_ok("bra_phi_dominance_and_funord", &phi_res.spirv);
 
-    // [B2b] Two conditional BRAs targeting the same offset rejected fail-closed.
+    // [B2b] Two conditional BRAs targeting the same offset now lower via general CFG and validate!
     let dup_bra_stream = build_stream(
         fs_hdr,
         &[
@@ -817,10 +817,8 @@ fn spirv_val_validates_bra_phi_dominance_predicated_ast_exit_and_unordered_fsetp
             enc_exit(),                // 40
         ],
     );
-    assert!(matches!(
-        translate_maxwell_to_spirv(&dup_bra_stream, &cfg),
-        Err(ShaderError::UnsupportedFeature { .. })
-    ));
+    let dup_res = translate_maxwell_to_spirv(&dup_bra_stream, &cfg).unwrap();
+    assert_spirv_val_ok("dup_bra_general_cfg", &dup_res.spirv);
 
     // [B3a] Predicated @P0 AST in vertex shader.
     let vs_hdr = MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[(0, 0xF)]);
@@ -1797,4 +1795,93 @@ fn spirv_val_validates_f2i_ftz_all_rounding_modes_signed_and_unsigned() {
     );
     let res = translate_maxwell_to_spirv(&stream, &cfg).unwrap();
     assert_spirv_val_ok("w13_c1_f2i_ftz_all_rounding_modes", &res.spirv);
+}
+
+#[test]
+fn spirv_val_validates_general_cfg_pbk_ssy_pcnt_loops_and_switch() {
+    let cfg = TranslateConfig::default();
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    let enc_rel = |op12: u64, rel: i32, p: u8, neg: bool| -> u64 {
+        let off24 = u64::from(rel.cast_unsigned() & 0x00FF_FFFF);
+        with_pred((op12 << 48) | (off24 << 20) | 0x0F, p, neg)
+    };
+    let enc_pbk = |rel: i32| enc_rel(0xE2A0, rel, 7, false);
+    let enc_ssy = |rel: i32| enc_rel(0xE290, rel, 7, false);
+    let enc_pcnt = |rel: i32| enc_rel(0xE2B0, rel, 7, false);
+    let enc_brk = |p: u8, neg: bool| with_pred((0xE340u64 << 48) | 0x0F, p, neg);
+    let enc_cont = |p: u8, neg: bool| with_pred((0xE350u64 << 48) | 0x0F, p, neg);
+    let enc_sync = |p: u8, neg: bool| with_pred((0xF0F8u64 << 48) | 0x0F, p, neg);
+
+    // 1. PBK + multi-case switch + BRK -> shared merge -> EXIT.
+    let sw_stream = build_stream(
+        fs_hdr,
+        &[
+            enc_ldc_b32(1, 0, 0),                // 0x08
+            enc_isetp_imm(0, 7, 1, 2, false, 1), // 0x10: P0 = (R1 == 1)
+            enc_pbk(56),                         // 0x18 -> 0x58 (EXIT)
+            enc_bra_rel(16, 0, false),           // 0x28 -> 0x40 -> 0x48 (sched-aligned)
+            enc_mov32i(0, 0x3F80_0000),          // 0x30
+            enc_brk(7, false),                   // 0x38
+            enc_mov32i(0, 0x3F00_0000),          // 0x48
+            enc_brk(7, false),                   // 0x50
+            enc_exit(),                          // 0x58
+        ],
+    );
+    let r_sw = translate_maxwell_to_spirv(&sw_stream, &cfg).unwrap();
+    assert_spirv_val_ok("w13_c2_pbk_switch_brk", &r_sw.spirv);
+
+    // 2. SSY + if/else + SYNC.
+    let ssy_stream = build_stream(
+        fs_hdr,
+        &[
+            enc_ldc_b32(1, 0, 0),                // 0x08
+            enc_isetp_imm(0, 7, 1, 2, false, 0), // 0x10
+            enc_ssy(48),                         // 0x18 -> 0x50
+            enc_bra_rel(16, 0, false),           // 0x28 -> 0x40 -> 0x48
+            enc_mov32i(0, 0x3F80_0000),          // 0x30
+            enc_sync(7, false),                  // 0x38
+            enc_mov32i(0, 0x0000_0000),          // 0x48
+            enc_exit(),                          // 0x50 (SYNC target)
+        ],
+    );
+    let r_ssy = translate_maxwell_to_spirv(&ssy_stream, &cfg).unwrap();
+    assert_spirv_val_ok("w13_c2_ssy_if_else_sync", &r_ssy.spirv);
+
+    // 3. PCNT + counted backward loop BRA + CONT + BRK unwinding inner SSY.
+    let loop_stream = build_stream(
+        fs_hdr,
+        &[
+            enc_mov32i(1, 4),           // 0x08: R1 = 4
+            enc_mov32i(2, 0xFFFF_FFFF), // 0x10: R2 = -1
+            enc_pbk(80),                // 0x18 -> 0x70
+            // Loop header at 0x28:
+            enc_pcnt(56),                        // 0x28 -> 0x68
+            enc_ssy(48),                         // 0x30 -> 0x68
+            enc_iadd_reg(1, 1, 2),               // 0x38: R1 -= 1
+            enc_isetp_imm(0, 1, 1, 2, false, 0), // 0x48: P0 = (R1 == 0), P1 = !P0
+            enc_brk(0, false),                   // 0x50: if R1 == 0 break (unwinds SSY, PCNT, PBK)
+            enc_cont(7, false),                  // 0x58: unwinds SSY & PCNT -> 0x68
+            enc_bra_rel(-72, 7, false),          // 0x68 -> 0x28 (stack = [PBK])
+            enc_exit(),                          // 0x70
+        ],
+    );
+    let r_loop = translate_maxwell_to_spirv(&loop_stream, &cfg).unwrap();
+    assert_spirv_val_ok("w13_c2_pcnt_loop_cont_brk_unwind", &r_loop.spirv);
+
+    // 4. Overlapping if/else BRA + conditional EXIT + conditional KIL + sched-boundary target.
+    let overlap_stream = build_stream(
+        fs_hdr,
+        &[
+            enc_ldc_b32(1, 0, 0),                // 0x08
+            enc_isetp_imm(0, 1, 1, 2, false, 0), // 0x10
+            enc_bra_rel(16, 0, false),           // 0x18 -> 0x30
+            enc_bra_rel(24, 1, false),           // 0x28 -> 0x48 (overlapping!)
+            enc_kil(0, false),                   // 0x30 (conditional KIL inline)
+            with_pred(enc_exit(), 1, false),     // 0x38 (conditional EXIT)
+            enc_mov32i(0, 0x3F80_0000),          // 0x48
+            enc_exit(),                          // 0x50
+        ],
+    );
+    let r_ov = translate_maxwell_to_spirv(&overlap_stream, &cfg).unwrap();
+    assert_spirv_val_ok("w13_c2_overlap_bra_cond_exit_kil", &r_ov.spirv);
 }

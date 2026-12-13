@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 
 use crate::contract::{ShaderError, ShaderStage, ShaderUnknownOpcodePolicy, TranslateConfig};
 use crate::frontend::maxwell::bundle::{DecodedWord, decode_bundles};
+use crate::frontend::maxwell::cfg;
 use crate::frontend::maxwell::decode::{MaxwellOpcode, MaxwellPredicate, decode_instruction};
 use crate::header::{MaxwellHeader, PixelImap};
-use crate::ir::{AttrId, BlockId, CmpOp, Inst, IrProgram, IrType, SysVal, ValueId};
+use crate::ir::{AttrId, BlockId, CmpOp, Inst, IrProgram, IrType, LocalId, SysVal, ValueId};
 
 /// Result of lowering Maxwell SASS bytecode into an [`IrProgram`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +38,11 @@ pub(super) struct LowerCtx<'a> {
     preds: [Option<ValueId>; 8],
     pending_joins: BTreeMap<u32, PendingJoin>,
     unknown_mitigated: u32,
+    use_locals: bool,
+    reg_locals: [Option<LocalId>; 256],
+    pred_locals: [Option<LocalId>; 8],
+    dirty_regs: [bool; 256],
+    dirty_preds: [bool; 8],
 }
 
 impl<'a> LowerCtx<'a> {
@@ -55,7 +61,154 @@ impl<'a> LowerCtx<'a> {
             preds: [None; 8],
             pending_joins: BTreeMap::new(),
             unknown_mitigated: 0,
+            use_locals: false,
+            reg_locals: [None; 256],
+            pred_locals: [None; 8],
+            dirty_regs: [false; 256],
+            dirty_preds: [false; 8],
         }
+    }
+
+    pub(super) fn new_for_cfg(header: &'a MaxwellHeader) -> Self {
+        let mut program = IrProgram::new(header.stage);
+        let entry = program.new_block();
+        Self {
+            header,
+            program,
+            cur_block: entry,
+            zero_u32: ValueId(0),
+            false_u1: ValueId(0),
+            regs: [None; 256],
+            preds: [None; 8],
+            pending_joins: BTreeMap::new(),
+            unknown_mitigated: 0,
+            use_locals: true,
+            reg_locals: [None; 256],
+            pred_locals: [None; 8],
+            dirty_regs: [false; 256],
+            dirty_preds: [false; 8],
+        }
+    }
+
+    pub(super) const fn cur_block(&self) -> BlockId {
+        self.cur_block
+    }
+
+    pub(super) fn set_cur_block(&mut self, block: BlockId) {
+        self.cur_block = block;
+    }
+
+    pub(super) fn new_block(&mut self) -> BlockId {
+        self.program.new_block()
+    }
+
+    pub(super) fn reserve_block_id(&mut self) -> BlockId {
+        self.program.reserve_block_id()
+    }
+
+    pub(super) fn push_block(&mut self, id: BlockId) {
+        self.program.push_block(id);
+    }
+
+    pub(super) fn new_local(&mut self, ty: IrType) -> LocalId {
+        self.program.new_local(ty)
+    }
+
+    pub(super) fn into_program(self) -> IrProgram {
+        self.program
+    }
+
+    fn ensure_reg_local(&mut self, idx: usize) -> LocalId {
+        if let Some(loc) = self.reg_locals.get(idx).copied().flatten() {
+            return loc;
+        }
+        let loc = self.program.new_local(IrType::U32);
+        if let Some(slot) = self.reg_locals.get_mut(idx) {
+            *slot = Some(loc);
+        }
+        loc
+    }
+
+    fn ensure_pred_local(&mut self, idx: usize) -> LocalId {
+        if let Some(loc) = self.pred_locals.get(idx).copied().flatten() {
+            return loc;
+        }
+        let loc = self.program.new_local(IrType::U1);
+        if let Some(slot) = self.pred_locals.get_mut(idx) {
+            *slot = Some(loc);
+        }
+        loc
+    }
+
+    pub(super) fn reset_block_cache(&mut self) {
+        self.regs = [None; 256];
+        self.preds = [None; 8];
+        self.dirty_regs = [false; 256];
+        self.dirty_preds = [false; 8];
+    }
+
+    pub(super) fn flush_dirty_locals(&mut self) {
+        for r in 0..REG_RZ {
+            if self.dirty_regs.get(r).copied().unwrap_or(false)
+                && let Some(val) = self.regs.get(r).copied().flatten()
+            {
+                let loc = self.ensure_reg_local(r);
+                self.emit(
+                    None,
+                    Inst::StoreLocal {
+                        local: loc,
+                        value: val,
+                    },
+                );
+            }
+        }
+        for p in 0..usize::from(PRED_PT) {
+            if self.dirty_preds.get(p).copied().unwrap_or(false)
+                && let Some(val) = self.preds.get(p).copied().flatten()
+            {
+                let loc = self.ensure_pred_local(p);
+                self.emit(
+                    None,
+                    Inst::StoreLocal {
+                        local: loc,
+                        value: val,
+                    },
+                );
+            }
+        }
+        self.dirty_regs = [false; 256];
+        self.dirty_preds = [false; 8];
+    }
+
+    pub(super) fn init_cfg_entry_locals(&mut self, pc_local: LocalId, loop_header: BlockId) {
+        let zero = self.const_u32(0);
+        let f_val = self.const_bool(false);
+        self.emit(
+            None,
+            Inst::StoreLocal {
+                local: pc_local,
+                value: zero,
+            },
+        );
+        for loc in self.reg_locals.into_iter().flatten() {
+            self.emit(
+                None,
+                Inst::StoreLocal {
+                    local: loc,
+                    value: zero,
+                },
+            );
+        }
+        for loc in self.pred_locals.into_iter().flatten() {
+            self.emit(
+                None,
+                Inst::StoreLocal {
+                    local: loc,
+                    value: f_val,
+                },
+            );
+        }
+        self.emit(None, Inst::Branch(loop_header));
     }
 
     fn enter_merge_block(&mut self, offset: u32, target_blk: BlockId) {
@@ -135,10 +288,18 @@ impl<'a> LowerCtx<'a> {
         if idx == REG_RZ {
             return self.const_u32(0);
         }
-        match self.regs.get(idx).copied().flatten() {
-            Some(v) => v,
-            None => self.const_u32(0),
+        if let Some(v) = self.regs.get(idx).copied().flatten() {
+            return v;
         }
+        if self.use_locals {
+            let loc = self.ensure_reg_local(idx);
+            let v = self.emit(Some(IrType::U32), Inst::LoadLocal(loc));
+            if let Some(slot) = self.regs.get_mut(idx) {
+                *slot = Some(v);
+            }
+            return v;
+        }
+        self.const_u32(0)
     }
 
     pub(super) fn read_f32(&mut self, reg: u8) -> ValueId {
@@ -154,9 +315,18 @@ impl<'a> LowerCtx<'a> {
         if index >= PRED_PT {
             return self.const_bool(!negated);
         }
-        let raw = match self.preds.get(usize::from(index)).copied().flatten() {
-            Some(v) => v,
-            None => self.const_bool(false),
+        let idx = usize::from(index);
+        let raw = if let Some(v) = self.preds.get(idx).copied().flatten() {
+            v
+        } else if self.use_locals {
+            let loc = self.ensure_pred_local(idx);
+            let v = self.emit(Some(IrType::U1), Inst::LoadLocal(loc));
+            if let Some(slot) = self.preds.get_mut(idx) {
+                *slot = Some(v);
+            }
+            v
+        } else {
+            self.const_bool(false)
         };
         if negated {
             self.emit(Some(IrType::U1), Inst::LogicalNot(raw))
@@ -165,7 +335,7 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn guard_value(&mut self, pred: MaxwellPredicate) -> Option<ValueId> {
+    pub(super) fn guard_value(&mut self, pred: MaxwellPredicate) -> Option<ValueId> {
         if pred.is_always_true() {
             None
         } else {
@@ -195,6 +365,11 @@ impl<'a> LowerCtx<'a> {
         if let Some(slot) = self.regs.get_mut(idx) {
             *slot = Some(final_val);
         }
+        if self.use_locals
+            && let Some(dirty) = self.dirty_regs.get_mut(idx)
+        {
+            *dirty = true;
+        }
     }
 
     pub(super) fn write_f32(&mut self, reg: u8, val: ValueId, guard: Option<ValueId>) {
@@ -206,6 +381,7 @@ impl<'a> LowerCtx<'a> {
         if index >= PRED_PT {
             return;
         }
+        let idx = usize::from(index);
         let final_val = if let Some(cond) = guard {
             let old = self.read_pred(index, false);
             self.emit(
@@ -220,8 +396,13 @@ impl<'a> LowerCtx<'a> {
         } else {
             val
         };
-        if let Some(slot) = self.preds.get_mut(usize::from(index)) {
+        if let Some(slot) = self.preds.get_mut(idx) {
             *slot = Some(final_val);
+        }
+        if self.use_locals
+            && let Some(dirty) = self.dirty_preds.get_mut(idx)
+        {
+            *dirty = true;
         }
     }
 
@@ -369,7 +550,7 @@ impl<'a> LowerCtx<'a> {
         self.bit_mux(a, b1, b0)
     }
 
-    fn emit_fragment_outputs(&mut self) {
+    pub(super) fn emit_fragment_outputs(&mut self) {
         if self.header.stage != ShaderStage::Fragment {
             return;
         }
@@ -850,7 +1031,11 @@ impl<'a> LowerCtx<'a> {
     }
 }
 
-fn check_flow_test(raw: u64, offset: u32, detail: &'static str) -> Result<bool, ShaderError> {
+pub(super) fn check_flow_test(
+    raw: u64,
+    offset: u32,
+    detail: &'static str,
+) -> Result<bool, ShaderError> {
     match raw & 0x1F {
         0x00 => Ok(false),
         0x0F => Ok(true),
@@ -1443,7 +1628,7 @@ impl LowerCtx<'_> {
         Ok(())
     }
 
-    fn dispatch_insn(
+    pub(super) fn dispatch_insn(
         &mut self,
         word: DecodedWord,
         opcode: MaxwellOpcode,
@@ -1560,6 +1745,9 @@ pub fn lower_maxwell(
     }
 
     let words = decode_bundles(code)?;
+    if cfg::needs_general_cfg(&words) {
+        return cfg::lower_maxwell_general_cfg(header, &words, config);
+    }
     let mut ctx = LowerCtx::new(header);
 
     // Pre-scan forward BRA targets; fail closed on duplicate or overlapping structured merges.
@@ -1741,9 +1929,16 @@ mod tests {
             .count();
         assert_eq!(pred_phi_count, 1);
 
-        // Sequential non-overlapping BRAs (8->16, 16->40) and nested BRAs (8->48, 16->40) succeed.
+        // Sequential non-overlapping BRAs (8->16, 16->40) and nested BRAs (8->48, 16->40) stay on fast path.
         let seq_bra = pack_bundles(&[bra_t(0, 0), bra_t(16, 1), mov32i(0, 1), exit_pt()]);
-        assert!(lower_maxwell(&hdr, &seq_bra, &cfg).is_ok());
+        assert_eq!(
+            lower_maxwell(&hdr, &seq_bra, &cfg)
+                .unwrap()
+                .program
+                .locals
+                .len(),
+            0
+        );
         let nested_bra = pack_bundles(&[
             bra_t(32, 0), // 8 -> 48
             bra_t(16, 1), // 16 -> 40
@@ -1751,7 +1946,14 @@ mod tests {
             mov32i(1, 2), // 40
             exit_pt(),    // 48
         ]);
-        assert!(lower_maxwell(&hdr, &nested_bra, &cfg).is_ok());
+        assert_eq!(
+            lower_maxwell(&hdr, &nested_bra, &cfg)
+                .unwrap()
+                .program
+                .locals
+                .len(),
+            0
+        );
 
         // Fallthrough terminated by EXIT -> restores branch state without Phi.
         // Bundle 0: 8 (BRA +24 -> 40), 16 (EXIT), 24 (NOP); Bundle 1: 40 (EXIT).
@@ -1765,14 +1967,11 @@ mod tests {
                 .any(|b| { b.insts.iter().any(|n| matches!(n.inst, Inst::Phi { .. })) })
         );
 
-        // Duplicate BRA merge target rejected fail-closed.
+        // Duplicate BRA merge target and overlapping/crossed BRA spans now lower via general CFG.
         let dup_bra = pack_bundles(&[bra_t(24, 0), bra_t(16, 1), mov32i(0, 1), exit_pt()]);
-        assert!(matches!(
-            lower_maxwell(&hdr, &dup_bra, &cfg),
-            Err(ShaderError::UnsupportedFeature { .. })
-        ));
+        let dup_out = lower_maxwell(&hdr, &dup_bra, &cfg).unwrap();
+        assert_ne!(dup_out.program.locals.len(), 0);
 
-        // Overlapping/crossed BRA spans rejected fail-closed (8->40 and 16->48).
         let overlap_bra = pack_bundles(&[
             bra_t(24, 0), // 8 -> 40
             bra_t(24, 1), // 16 -> 48
@@ -1780,10 +1979,8 @@ mod tests {
             mov32i(1, 2), // 40
             exit_pt(),    // 48
         ]);
-        assert!(matches!(
-            lower_maxwell(&hdr, &overlap_bra, &cfg),
-            Err(ShaderError::UnsupportedFeature { .. })
-        ));
+        let overlap_out = lower_maxwell(&hdr, &overlap_bra, &cfg).unwrap();
+        assert_ne!(overlap_out.program.locals.len(), 0);
     }
 
     #[test]
@@ -2273,92 +2470,128 @@ mod tests {
         let exit_non_t = (0xE300u64 << 48) | PT | 0x01; // flow_test != 0x0F (T)
         let nop = (0x50B0u64 << 48) | PT;
 
-        // 1. Unconditional EXIT followed by unreachable BRA . in same bundle and next bundle -> Ok.
+        // 1. Unconditional EXIT followed by unreachable BRA . in same bundle and next bundle -> fast path.
         let same_bundle = pack_bundles(&[nop, exit_pt(), bra_self]);
-        assert!(lower_maxwell(&vs_hdr, &same_bundle, &cfg).is_ok());
+        assert_eq!(
+            lower_maxwell(&vs_hdr, &same_bundle, &cfg)
+                .unwrap()
+                .program
+                .locals
+                .len(),
+            0
+        );
         let next_bundle = pack_bundles(&[nop, nop, exit_pt(), bra_self, nop, nop]);
-        assert!(lower_maxwell(&vs_hdr, &next_bundle, &cfg).is_ok());
+        assert_eq!(
+            lower_maxwell(&vs_hdr, &next_bundle, &cfg)
+                .unwrap()
+                .program
+                .locals
+                .len(),
+            0
+        );
 
-        // 2. Forward @P0 BRA target (0x08 -> 0x28: rel = +24), EXIT, dead BRA . pad, target: EXIT -> Ok.
+        // 2. Forward @P0 BRA target (0x08 -> 0x28: rel = +24), EXIT, dead BRA . pad, target: EXIT -> fast path.
         let cond_bra_with_pad = pack_bundles(&[
             enc_bra(24, 0, false), // 0x08 -> 0x28
             exit_pt(),             // 0x10
             bra_self,              // 0x18 (unreachable pad)
             exit_pt(),             // 0x28 (target)
         ]);
-        assert!(lower_maxwell(&vs_hdr, &cond_bra_with_pad, &cfg).is_ok());
+        assert_eq!(
+            lower_maxwell(&vs_hdr, &cond_bra_with_pad, &cfg)
+                .unwrap()
+                .program
+                .locals
+                .len(),
+            0
+        );
 
-        // 2b. Unconditional BRA target (0x08 -> 0x28), dead BRA . pad, target: EXIT -> Ok.
+        // 2b. Unconditional BRA target (0x08 -> 0x28), dead BRA . pad, target: EXIT -> fast path.
         let uncond_bra_with_pad = pack_bundles(&[
             enc_bra(24, 7, false), // 0x08 -> 0x28 (unconditional)
             bra_self,              // 0x10 (unreachable pad)
             nop,                   // 0x18
             exit_pt(),             // 0x28 (target)
         ]);
-        assert!(lower_maxwell(&vs_hdr, &uncond_bra_with_pad, &cfg).is_ok());
+        assert_eq!(
+            lower_maxwell(&vs_hdr, &uncond_bra_with_pad, &cfg)
+                .unwrap()
+                .program
+                .locals
+                .len(),
+            0
+        );
 
-        // 3a. Reachable backward BRA . before EXIT -> Err("backward BRA loop not supported in Stage 1").
+        // 3a. Reachable backward BRA . before EXIT -> lowers via general CFG path (non-empty locals).
         let reachable_loop = pack_bundles(&[nop, bra_self, exit_pt()]);
-        assert!(matches!(
-            lower_maxwell(&vs_hdr, &reachable_loop, &cfg),
-            Err(ShaderError::UnsupportedFeature {
-                detail: "backward BRA loop not supported in Stage 1",
-                ..
-            })
-        ));
+        assert_ne!(
+            lower_maxwell(&vs_hdr, &reachable_loop, &cfg)
+                .unwrap()
+                .program
+                .locals
+                .len(),
+            0
+        );
 
-        // 3b. Reachable backward BRA . at a forward BRA target after unconditional EXIT -> Err.
+        // 3b. Reachable backward BRA . at a forward BRA target after unconditional EXIT -> general CFG.
         let reachable_at_target = pack_bundles(&[
             enc_bra(24, 0, false), // 0x08 -> 0x28
             exit_pt(),             // 0x10
             bra_self,              // 0x18 (unreachable pad)
             bra_self,              // 0x28 (reachable target!)
         ]);
-        assert!(matches!(
-            lower_maxwell(&vs_hdr, &reachable_at_target, &cfg),
-            Err(ShaderError::UnsupportedFeature {
-                detail: "backward BRA loop not supported in Stage 1",
-                ..
-            })
-        ));
+        assert_ne!(
+            lower_maxwell(&vs_hdr, &reachable_at_target, &cfg)
+                .unwrap()
+                .program
+                .locals
+                .len(),
+            0
+        );
 
-        // 3c. Conditional @P0 BRA does NOT terminate fallthrough: backward BRA . on fallthrough -> Err.
+        // 3c. Conditional @P0 BRA does NOT terminate fallthrough: backward BRA . -> general CFG.
         let cond_bra_fallthrough_loop = pack_bundles(&[
             enc_bra(24, 0, false), // 0x08 -> 0x28 (conditional)
             bra_self,              // 0x10 (reachable fallthrough!)
             nop,                   // 0x18
             exit_pt(),             // 0x28
         ]);
-        assert!(matches!(
-            lower_maxwell(&vs_hdr, &cond_bra_fallthrough_loop, &cfg),
-            Err(ShaderError::UnsupportedFeature {
-                detail: "backward BRA loop not supported in Stage 1",
-                ..
-            })
-        ));
+        assert_ne!(
+            lower_maxwell(&vs_hdr, &cond_bra_fallthrough_loop, &cfg)
+                .unwrap()
+                .program
+                .locals
+                .len(),
+            0
+        );
 
-        // 4. Predicated @P0 EXIT does NOT terminate fallthrough: following BRA . -> Err.
+        // 4. Predicated @P0 EXIT does NOT terminate fallthrough: following BRA . -> general CFG.
         let pred_exit_then_bra = pack_bundles(&[exit_p0, bra_self, exit_pt()]);
-        assert!(matches!(
-            lower_maxwell(&vs_hdr, &pred_exit_then_bra, &cfg),
-            Err(ShaderError::UnsupportedFeature {
-                detail: "backward BRA loop not supported in Stage 1",
-                ..
-            })
-        ));
+        assert_ne!(
+            lower_maxwell(&vs_hdr, &pred_exit_then_bra, &cfg)
+                .unwrap()
+                .program
+                .locals
+                .len(),
+            0
+        );
 
-        // 5a. Unconditional KIL (Fragment stage) followed by unreachable BRA . -> Ok.
+        // 5a. Unconditional KIL (Fragment stage) followed by unreachable BRA . -> fast path.
         let kil_then_pad = pack_bundles(&[kil_pt, bra_self, nop]);
-        assert!(lower_maxwell(&fs_hdr, &kil_then_pad, &cfg).is_ok());
+        assert_eq!(
+            lower_maxwell(&fs_hdr, &kil_then_pad, &cfg)
+                .unwrap()
+                .program
+                .locals
+                .len(),
+            0
+        );
 
-        // 5b. Non-T flow_test EXIT followed by BRA . -> Err (does not terminate fallthrough).
+        // 5b. Non-T flow_test EXIT followed by BRA . -> Err (fails closed on non-T EXIT).
         let non_t_exit_then_bra = pack_bundles(&[exit_non_t, bra_self, exit_pt()]);
         assert!(matches!(
             lower_maxwell(&vs_hdr, &non_t_exit_then_bra, &cfg),
-            Err(ShaderError::UnsupportedFeature {
-                detail: "backward BRA loop not supported in Stage 1",
-                ..
-            })
+            Err(ShaderError::UnsupportedFeature { .. })
         ));
     }
 }

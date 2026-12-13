@@ -55,6 +55,7 @@ const OP_PHI: u16 = 245;
 const OP_LABEL: u16 = 248;
 const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
+const OP_SWITCH: u16 = 251;
 const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
 
@@ -104,7 +105,7 @@ fn result_id_offset(opcode: u16) -> Option<usize> {
 fn is_terminator(opcode: u16) -> bool {
     matches!(
         opcode,
-        OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_KILL | OP_RETURN
+        OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_SWITCH | OP_KILL | OP_RETURN
     )
 }
 
@@ -636,5 +637,82 @@ mod tests {
             words.extend_from_slice(tail);
             assert!(validate_spirv_structure(&words).is_err());
         }
+    }
+
+    #[test]
+    fn validator_accepts_function_locals_loop_merge_and_switch_and_rejects_unterminated_case() {
+        let op = |wc: u32, code: u16| (wc << 16) | u32::from(code);
+        let mut words = valid_prefix(14);
+        // Types: %4 = u32, %5 = ptr Function u32, %6 = const u32 0.
+        words.extend_from_slice(&[op(4, OP_TYPE_INT), 4, 32, 0]);
+        words.extend_from_slice(&[op(4, OP_TYPE_POINTER), 5, 7, 4]);
+        words.extend_from_slice(&[op(4, OP_CONSTANT), 4, 6, 0]);
+        words.extend_from_slice(&[
+            op(5, OP_FUNCTION),
+            1,
+            3,
+            0,
+            2,
+            op(2, OP_LABEL),
+            7,
+            op(4, OP_VARIABLE),
+            5,
+            8,
+            7,
+            op(3, OP_STORE),
+            8,
+            6,
+            op(4, OP_LOAD),
+            4,
+            9,
+            8,
+            op(4, 246), // OpLoopMerge %12 %11 None
+            12,
+            11,
+            0,
+            op(2, OP_BRANCH),
+            10,
+            op(2, OP_LABEL),
+            10,
+            op(3, 247), // OpSelectionMerge %11 None
+            11,
+            0,
+            op(3, OP_SWITCH),
+            9,
+            11,
+            op(2, OP_LABEL),
+            11,
+            op(2, OP_BRANCH),
+            12,
+            op(2, OP_LABEL),
+            12,
+            op(1, OP_RETURN),
+            op(1, OP_FUNCTION_END),
+        ]);
+        assert!(validate_spirv_structure(&words).is_ok());
+
+        // Missing terminator in block after OpSwitch (label %11 immediately followed by label %12).
+        let mut bad = valid_prefix(14);
+        bad.extend_from_slice(&[op(4, OP_TYPE_INT), 4, 32, 0]);
+        bad.extend_from_slice(&[op(4, OP_CONSTANT), 4, 6, 0]);
+        bad.extend_from_slice(&[
+            op(5, OP_FUNCTION),
+            1,
+            3,
+            0,
+            2,
+            op(2, OP_LABEL),
+            7,
+            op(3, OP_SWITCH),
+            6,
+            11,
+            op(2, OP_LABEL),
+            11,
+            op(2, OP_LABEL),
+            12,
+            op(1, OP_RETURN),
+            op(1, OP_FUNCTION_END),
+        ]);
+        assert!(validate_spirv_structure(&bad).is_err());
     }
 }

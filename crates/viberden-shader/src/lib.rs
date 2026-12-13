@@ -25,8 +25,8 @@ pub use contract::{
 pub use header::{MAXWELL_HEADER_BYTES, MaxwellHeader, MaxwellSphType, PixelImap};
 pub use ir::{
     AttrId, BindlessMeta, Block, BlockId, CbufBinding, CmpOp, Inst, InstNode, IrPassBudget,
-    IrPassWatchdog, IrProgram, IrType, MemoCache, ResourceInfo, SysVal, TEXTURE_2D_BINDING_BASE,
-    Texture2dBinding, ValueId, WatchdogReport,
+    IrPassWatchdog, IrProgram, IrType, LocalId, LocalVar, MemoCache, ResourceInfo, SysVal,
+    TEXTURE_2D_BINDING_BASE, Texture2dBinding, ValueId, WatchdogReport,
 };
 
 use std::time::Instant;

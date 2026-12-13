@@ -29,6 +29,17 @@ pub struct ValueId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BlockId(pub u32);
 
+/// Dense function-scope local variable identifier within an [`IrProgram`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LocalId(pub u32);
+
+/// Function-scope mutable local variable (`OpVariable Function`) declared in entry block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LocalVar {
+    pub id: LocalId,
+    pub ty: IrType,
+}
+
 /// Logical shader attribute slot and scalar component (`0..4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AttrId {
@@ -181,6 +192,13 @@ pub enum Inst {
         ty: IrType,
         incoming: Vec<(BlockId, ValueId)>,
     },
+    /// Loads the current value of a function-scope [`LocalVar`].
+    LoadLocal(LocalId),
+    /// Stores `value` into a function-scope [`LocalVar`].
+    StoreLocal {
+        local: LocalId,
+        value: ValueId,
+    },
     /// Fragment discard (`KIL` -> SPIR-V `OpKill`; block terminator).
     Discard,
     /// Unconditional branch to `BlockId` (block terminator).
@@ -192,6 +210,20 @@ pub enum Inst {
         false_block: BlockId,
         merge_block: BlockId,
     },
+    /// Structured loop header branch (`OpLoopMerge` + `OpBranchConditional`; block terminator).
+    LoopCondBranch {
+        cond: ValueId,
+        body_block: BlockId,
+        merge_block: BlockId,
+        continue_block: BlockId,
+    },
+    /// Structured multi-way switch (`OpSelectionMerge` + `OpSwitch`; block terminator).
+    Switch {
+        selector: ValueId,
+        default_block: BlockId,
+        merge_block: BlockId,
+        targets: Vec<(u32, BlockId)>,
+    },
     /// Function return (block terminator).
     Return,
 }
@@ -202,7 +234,12 @@ impl Inst {
     pub const fn is_terminator(&self) -> bool {
         matches!(
             self,
-            Self::Discard | Self::Branch(_) | Self::CondBranch { .. } | Self::Return
+            Self::Discard
+                | Self::Branch(_)
+                | Self::CondBranch { .. }
+                | Self::LoopCondBranch { .. }
+                | Self::Switch { .. }
+                | Self::Return
         )
     }
 }
@@ -274,9 +311,11 @@ pub struct ResourceInfo {
 pub struct IrProgram {
     pub stage: ShaderStage,
     pub blocks: Vec<Block>,
+    pub locals: Vec<LocalVar>,
     pub resources: ResourceInfo,
     next_value_id: u32,
     next_block_id: u32,
+    next_local_id: u32,
 }
 
 impl IrProgram {
@@ -286,10 +325,20 @@ impl IrProgram {
         Self {
             stage,
             blocks: Vec::new(),
+            locals: Vec::new(),
             resources: ResourceInfo::default(),
             next_value_id: 0,
             next_block_id: 0,
+            next_local_id: 0,
         }
+    }
+
+    /// Declares a fresh function-scope [`LocalVar`] of type `ty` and returns its [`LocalId`].
+    pub fn new_local(&mut self, ty: IrType) -> LocalId {
+        let id = LocalId(self.next_local_id);
+        self.next_local_id = self.next_local_id.saturating_add(1);
+        self.locals.push(LocalVar { id, ty });
+        id
     }
 
     /// Reserves a fresh [`BlockId`] without appending the block to `blocks` yet.

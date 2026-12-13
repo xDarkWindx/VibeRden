@@ -8,7 +8,7 @@ use crate::contract::{
     cbuf_descriptor_binding,
 };
 use crate::header::PixelImap;
-use crate::ir::{AttrId, BlockId, CmpOp, Inst, IrProgram, IrType, SysVal, ValueId};
+use crate::ir::{AttrId, BlockId, CmpOp, Inst, IrProgram, IrType, LocalId, SysVal, ValueId};
 
 // SPIR-V 1.3 opcodes.
 const OP_EXT_INST_IMPORT: u16 = 11;
@@ -94,10 +94,12 @@ const OP_BITFIELD_INSERT: u16 = 201;
 const OP_BITFIELD_S_EXTRACT: u16 = 202;
 const OP_BITFIELD_U_EXTRACT: u16 = 203;
 const OP_PHI: u16 = 245;
+const OP_LOOP_MERGE: u16 = 246;
 const OP_SELECTION_MERGE: u16 = 247;
 const OP_LABEL: u16 = 248;
 const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
+const OP_SWITCH: u16 = 251;
 const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
 
@@ -106,6 +108,7 @@ const STORAGE_UNIFORM_CONSTANT: u32 = 0;
 const STORAGE_INPUT: u32 = 1;
 const STORAGE_UNIFORM: u32 = 2;
 const STORAGE_OUTPUT: u32 = 3;
+const STORAGE_FUNCTION: u32 = 7;
 const CAP_SHADER: u32 = 1;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
 const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
@@ -209,6 +212,9 @@ struct SpirvBuilder<'a> {
     ty_ptr_out_u32: Option<u32>,
     ty_ptr_out_vec4_i32: Option<u32>,
     ty_ptr_out_i32: Option<u32>,
+    ty_ptr_fn_u32: Option<u32>,
+    ty_ptr_fn_bool: Option<u32>,
+    ty_ptr_fn_f32: Option<u32>,
     ty_vec2_f32: Option<u32>,
     ty_vec2_u32: Option<u32>,
     ty_vec3_u32: Option<u32>,
@@ -261,6 +267,9 @@ impl<'a> SpirvBuilder<'a> {
             ty_ptr_out_u32: None,
             ty_ptr_out_vec4_i32: None,
             ty_ptr_out_i32: None,
+            ty_ptr_fn_u32: None,
+            ty_ptr_fn_bool: None,
+            ty_ptr_fn_f32: None,
             ty_vec2_f32: None,
             ty_vec2_u32: None,
             ty_vec3_u32: None,
@@ -609,6 +618,32 @@ impl<'a> SpirvBuilder<'a> {
         );
         self.ty_ptr_out_i32 = Some(id);
         id
+    }
+
+    fn ty_ptr_fn(&mut self, ty: IrType) -> Result<u32, ShaderError> {
+        let (slot, pointee) = match ty {
+            IrType::U32 => (&mut self.ty_ptr_fn_u32, self.ty_u32),
+            IrType::U1 => (&mut self.ty_ptr_fn_bool, self.ty_bool),
+            IrType::F32 => (&mut self.ty_ptr_fn_f32, self.ty_f32),
+            IrType::U64 | IrType::Vec4F32 => {
+                return Err(ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "unsupported function local variable type",
+                });
+            }
+        };
+        if let Some(id) = *slot {
+            return Ok(id);
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        push_op(
+            &mut self.types_consts_vars,
+            OP_TYPE_POINTER,
+            &[id, STORAGE_FUNCTION, pointee],
+        );
+        *slot = Some(id);
+        Ok(id)
     }
 
     fn color_output_type(&self, rt: u8) -> Result<ColorOutputType, ShaderError> {
@@ -1160,8 +1195,89 @@ fn emit_terminator_inst(
             push_op(&mut b.body, OP_SELECTION_MERGE, &[ml, 0]);
             push_op(&mut b.body, OP_BRANCH_CONDITIONAL, &[lc, tl, fl]);
         }
-        _ => return Ok(false),
+        Inst::LoopCondBranch {
+            cond,
+            body_block,
+            merge_block,
+            continue_block,
+        } => {
+            let lc = lookup_val(cond, val_map)?;
+            let bl = block_labels
+                .get(&body_block)
+                .copied()
+                .ok_or(ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "missing loop body label",
+                })?;
+            let ml = block_labels
+                .get(&merge_block)
+                .copied()
+                .ok_or(ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "missing loop merge label",
+                })?;
+            let cl =
+                block_labels
+                    .get(&continue_block)
+                    .copied()
+                    .ok_or(ShaderError::InvalidSpirv {
+                        word_offset: 0,
+                        reason: "missing loop continue label",
+                    })?;
+            push_op(&mut b.body, OP_LOOP_MERGE, &[ml, cl, 0]);
+            push_op(&mut b.body, OP_BRANCH_CONDITIONAL, &[lc, bl, ml]);
+        }
+        _ => return emit_switch_terminator(b, inst, block_labels, val_map),
     }
+    Ok(true)
+}
+
+fn emit_switch_terminator(
+    b: &mut SpirvBuilder<'_>,
+    inst: &Inst,
+    block_labels: &BTreeMap<BlockId, u32>,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<bool, ShaderError> {
+    let Inst::Switch {
+        selector,
+        default_block,
+        merge_block,
+        targets,
+    } = inst
+    else {
+        return Ok(false);
+    };
+    let sel = lookup_val(*selector, val_map)?;
+    let dl = block_labels
+        .get(default_block)
+        .copied()
+        .ok_or(ShaderError::InvalidSpirv {
+            word_offset: 0,
+            reason: "missing switch default label",
+        })?;
+    let ml = block_labels
+        .get(merge_block)
+        .copied()
+        .ok_or(ShaderError::InvalidSpirv {
+            word_offset: 0,
+            reason: "missing switch merge label",
+        })?;
+    let mut ops = Vec::with_capacity(targets.len().saturating_mul(2).saturating_add(2));
+    ops.push(sel);
+    ops.push(dl);
+    for &(lit, tgt) in targets {
+        let tl = block_labels
+            .get(&tgt)
+            .copied()
+            .ok_or(ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "missing switch target label",
+            })?;
+        ops.push(lit);
+        ops.push(tl);
+    }
+    push_op(&mut b.body, OP_SELECTION_MERGE, &[ml, 0]);
+    push_op(&mut b.body, OP_SWITCH, &ops);
     Ok(true)
 }
 
@@ -1337,12 +1453,32 @@ fn emit_block_inst(
     b: &mut SpirvBuilder<'_>,
     inst: &Inst,
     block_labels: &BTreeMap<BlockId, u32>,
+    local_vars: &BTreeMap<LocalId, (u32, IrType)>,
     val_map: &BTreeMap<ValueId, u32>,
 ) -> Result<Option<u32>, ShaderError> {
     if emit_terminator_inst(b, inst, block_labels, val_map)? {
         return Ok(None);
     }
     match inst {
+        &Inst::LoadLocal(local) => {
+            let &(var_id, ty) = local_vars.get(&local).ok_or(ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "undeclared function local variable",
+            })?;
+            let res = b.alloc_id();
+            let ty_id = b.type_id(ty);
+            push_op(&mut b.body, OP_LOAD, &[ty_id, res, var_id]);
+            Ok(Some(res))
+        }
+        &Inst::StoreLocal { local, value } => {
+            let &(var_id, _) = local_vars.get(&local).ok_or(ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "undeclared function local variable",
+            })?;
+            let src = lookup_val(value, val_map)?;
+            push_op(&mut b.body, OP_STORE, &[var_id, src]);
+            Ok(None)
+        }
         Inst::Phi { ty, incoming } => {
             let id = b.alloc_id();
             let ty_id = b.type_id(*ty);
@@ -1519,6 +1655,28 @@ pub fn emit_spirv_with_outputs(
         b.declare_tex2d(tex.binding, tex.cbuf_byte_offset);
     }
 
+    if !program.locals.is_empty() && program.blocks.is_empty() {
+        return Err(ShaderError::InvalidSpirv {
+            word_offset: 0,
+            reason: "function locals require at least one basic block",
+        });
+    }
+
+    let mut local_vars: BTreeMap<LocalId, (u32, IrType)> = BTreeMap::new();
+    let mut local_decls: Vec<(u32, u32)> = Vec::with_capacity(program.locals.len());
+    for local in &program.locals {
+        if local_vars.contains_key(&local.id) {
+            return Err(ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "duplicate function local variable id",
+            });
+        }
+        let ptr_ty = b.ty_ptr_fn(local.ty)?;
+        let var_id = b.alloc_id();
+        local_vars.insert(local.id, (var_id, local.ty));
+        local_decls.push((ptr_ty, var_id));
+    }
+
     let mut block_labels: BTreeMap<BlockId, u32> = BTreeMap::new();
     for blk in &program.blocks {
         block_labels.insert(blk.id, b.alloc_id());
@@ -1531,7 +1689,7 @@ pub fn emit_spirv_with_outputs(
     );
     let mut val_map: BTreeMap<ValueId, u32> = BTreeMap::new();
 
-    for blk in &program.blocks {
+    for (blk_idx, blk) in program.blocks.iter().enumerate() {
         let label = block_labels
             .get(&blk.id)
             .copied()
@@ -1540,9 +1698,20 @@ pub fn emit_spirv_with_outputs(
                 reason: "missing block label",
             })?;
         push_op(&mut b.body, OP_LABEL, &[label]);
+        if blk_idx == 0 {
+            for &(ptr_ty, var_id) in &local_decls {
+                push_op(
+                    &mut b.body,
+                    OP_VARIABLE,
+                    &[ptr_ty, var_id, STORAGE_FUNCTION],
+                );
+            }
+        }
 
         for node in &blk.insts {
-            if let Some(id) = emit_block_inst(&mut b, &node.inst, &block_labels, &val_map)? {
+            if let Some(id) =
+                emit_block_inst(&mut b, &node.inst, &block_labels, &local_vars, &val_map)?
+            {
                 val_map.insert(node.id, id);
             }
         }
@@ -2661,5 +2830,181 @@ mod tests {
                 .any(|&(op, ops)| op == OP_TYPE_INT && ops.len() == 3 && ops[2] == 1)
         );
         assert!(!insts_float.iter().any(|&(op, _)| op == OP_BITCAST));
+    }
+
+    #[test]
+    fn emit_spirv_function_locals_loop_and_switch_plus_fail_closed_guards() {
+        // 1. Valid program using U32, U1, F32 locals + LoopCondBranch + Switch.
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let l_u32 = prog.new_local(IrType::U32);
+        let l_u32_b = prog.new_local(IrType::U32); // exercises ty_ptr_fn_u32 cache hit
+        let l_bool = prog.new_local(IrType::U1);
+        let loc_float = prog.new_local(IrType::F32);
+        let entry = prog.new_block();
+        let hdr = prog.new_block();
+        let sw = prog.new_block();
+        let def = prog.new_block();
+        let case0 = prog.new_block();
+        let sw_m = prog.new_block();
+        let cont = prog.new_block();
+        let merge = prog.new_block();
+
+        let z = prog.emit(entry, Some(IrType::U32), Inst::ConstU32(0));
+        let fb = prog.emit(entry, Some(IrType::U1), Inst::ConstBool(false));
+        let zf = prog.emit(entry, Some(IrType::F32), Inst::ConstF32(0));
+        let _ = prog.emit(
+            entry,
+            None,
+            Inst::StoreLocal {
+                local: l_u32,
+                value: z,
+            },
+        );
+        let _ = prog.emit(
+            entry,
+            None,
+            Inst::StoreLocal {
+                local: l_u32_b,
+                value: z,
+            },
+        );
+        let _ = prog.emit(
+            entry,
+            None,
+            Inst::StoreLocal {
+                local: l_bool,
+                value: fb,
+            },
+        );
+        let _ = prog.emit(
+            entry,
+            None,
+            Inst::StoreLocal {
+                local: loc_float,
+                value: zf,
+            },
+        );
+        let _ = prog.emit(entry, None, Inst::Branch(hdr));
+
+        let pc = prog.emit(hdr, Some(IrType::U32), Inst::LoadLocal(l_u32));
+        let _b = prog.emit(hdr, Some(IrType::U1), Inst::LoadLocal(l_bool));
+        let _f = prog.emit(hdr, Some(IrType::F32), Inst::LoadLocal(loc_float));
+        let sent = prog.emit(hdr, Some(IrType::U32), Inst::ConstU32(u32::MAX));
+        let keep = prog.emit(
+            hdr,
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Ne,
+                signed: false,
+                lhs: pc,
+                rhs: sent,
+            },
+        );
+        let _ = prog.emit(
+            hdr,
+            None,
+            Inst::LoopCondBranch {
+                cond: keep,
+                body_block: sw,
+                merge_block: merge,
+                continue_block: cont,
+            },
+        );
+        let _ = prog.emit(
+            sw,
+            None,
+            Inst::Switch {
+                selector: pc,
+                default_block: def,
+                merge_block: sw_m,
+                targets: vec![(0, case0)],
+            },
+        );
+        let done = prog.emit(def, Some(IrType::U32), Inst::ConstU32(u32::MAX));
+        let _ = prog.emit(
+            def,
+            None,
+            Inst::StoreLocal {
+                local: l_u32,
+                value: done,
+            },
+        );
+        let _ = prog.emit(def, None, Inst::Branch(sw_m));
+        let done0 = prog.emit(case0, Some(IrType::U32), Inst::ConstU32(u32::MAX));
+        let _ = prog.emit(
+            case0,
+            None,
+            Inst::StoreLocal {
+                local: l_u32,
+                value: done0,
+            },
+        );
+        let _ = prog.emit(case0, None, Inst::Branch(sw_m));
+        let _ = prog.emit(sw_m, None, Inst::Branch(cont));
+        let _ = prog.emit(cont, None, Inst::Branch(hdr));
+        let _ = prog.emit(merge, None, Inst::Return);
+
+        let spv = emit_spirv(&prog, &DeviceCaps::default()).unwrap();
+        validate_spirv_structure(&spv).unwrap();
+        let insts = spv_insts(&spv);
+        assert!(insts.iter().any(|&(op, _)| op == OP_LOOP_MERGE));
+        assert!(insts.iter().any(|&(op, _)| op == OP_SWITCH));
+        assert_eq!(
+            insts
+                .iter()
+                .filter(|&&(op, ops)| op == OP_VARIABLE && ops.get(2) == Some(&STORAGE_FUNCTION))
+                .count(),
+            4
+        );
+    }
+
+    #[test]
+    fn emit_spirv_function_locals_fail_closed_guards() {
+        use crate::ir::{LocalId, LocalVar};
+
+        // Fail-closed guards: locals with empty blocks, duplicate local ID, unsupported local type,
+        // undeclared local in LoadLocal/StoreLocal.
+        let mut no_blocks = IrProgram::new(ShaderStage::Fragment);
+        let _ = no_blocks.new_local(IrType::U32);
+        assert!(emit_spirv(&no_blocks, &DeviceCaps::default()).is_err());
+
+        let mut dup_local = IrProgram::new(ShaderStage::Fragment);
+        let b0 = dup_local.new_block();
+        let _ = dup_local.emit(b0, None, Inst::Return);
+        dup_local.locals.push(LocalVar {
+            id: LocalId(0),
+            ty: IrType::U32,
+        });
+        dup_local.locals.push(LocalVar {
+            id: LocalId(0),
+            ty: IrType::U32,
+        });
+        assert!(emit_spirv(&dup_local, &DeviceCaps::default()).is_err());
+
+        let mut bad_ty = IrProgram::new(ShaderStage::Fragment);
+        let b0 = bad_ty.new_block();
+        let _ = bad_ty.new_local(IrType::Vec4F32);
+        let _ = bad_ty.emit(b0, None, Inst::Return);
+        assert!(emit_spirv(&bad_ty, &DeviceCaps::default()).is_err());
+
+        let mut undecl_load = IrProgram::new(ShaderStage::Fragment);
+        let b0 = undecl_load.new_block();
+        let _ = undecl_load.emit(b0, Some(IrType::U32), Inst::LoadLocal(LocalId(9)));
+        let _ = undecl_load.emit(b0, None, Inst::Return);
+        assert!(emit_spirv(&undecl_load, &DeviceCaps::default()).is_err());
+
+        let mut undecl_store = IrProgram::new(ShaderStage::Fragment);
+        let b0 = undecl_store.new_block();
+        let v0 = undecl_store.emit(b0, Some(IrType::U32), Inst::ConstU32(1));
+        let _ = undecl_store.emit(
+            b0,
+            None,
+            Inst::StoreLocal {
+                local: LocalId(9),
+                value: v0,
+            },
+        );
+        let _ = undecl_store.emit(b0, None, Inst::Return);
+        assert!(emit_spirv(&undecl_store, &DeviceCaps::default()).is_err());
     }
 }

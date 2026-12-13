@@ -19,6 +19,10 @@ pub const DEFAULT_MAX_OPEN_FILES: usize = 256;
 pub const DEFAULT_MAX_OPEN_DIRS: usize = 128;
 /// Default capacity of [`MemorySdFs`] (`64 MiB`).
 pub const DEFAULT_MEMORY_SD_CAPACITY_BYTES: u64 = 64 * 1024 * 1024;
+/// Wire byte size of Horizon OS `FsTimeStampRaw` (`32` bytes).
+pub const FILE_TIMESTAMP_RAW_SIZE: usize = 32;
+/// Deterministic initial POSIX timestamp for [`MemorySdFs`] (`2025-01-01T00:00:00Z`).
+const DEFAULT_MEMORY_FS_BASE_TIMESTAMP: i64 = 1_735_689_600;
 
 /// Canonical, validated `/`-rooted SD card path shared by [`MemorySdFs`] and `HostSdFs`.
 ///
@@ -334,6 +338,43 @@ pub struct SdDirEntry {
     pub file_size: u64,
 }
 
+/// Raw POSIX timestamps returned by `IFileSystem::GetFileTimeStampRaw` (32 bytes on wire).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SdFileTimeStampRaw {
+    /// Creation POSIX timestamp (seconds since Unix epoch).
+    pub created: i64,
+    /// Last-modified POSIX timestamp (seconds since Unix epoch).
+    pub modified: i64,
+    /// Last-accessed POSIX timestamp (seconds since Unix epoch).
+    pub accessed: i64,
+    /// Non-zero (`true`) when timestamps are valid.
+    pub is_valid: bool,
+}
+
+impl SdFileTimeStampRaw {
+    /// Serializes into the 32-byte HOS wire layout:
+    /// `{ created: i64, modified: i64, accessed: i64, is_valid: u8, _pad: [u8; 7] }`.
+    #[must_use]
+    pub fn encode(&self) -> [u8; FILE_TIMESTAMP_RAW_SIZE] {
+        let mut out = [0u8; FILE_TIMESTAMP_RAW_SIZE];
+        write_bytes_at(&mut out, 0, &self.created.to_le_bytes());
+        write_bytes_at(&mut out, 8, &self.modified.to_le_bytes());
+        write_bytes_at(&mut out, 16, &self.accessed.to_le_bytes());
+        if let Some(flag) = out.get_mut(24) {
+            *flag = u8::from(self.is_valid);
+        }
+        out
+    }
+}
+
+fn write_bytes_at(dst: &mut [u8], offset: usize, src: &[u8]) {
+    if let Some(end) = offset.checked_add(src.len())
+        && let Some(slice) = dst.get_mut(offset..end)
+    {
+        slice.copy_from_slice(src);
+    }
+}
+
 /// Pure Layer 1 virtual SD card filesystem trait.
 ///
 /// Implemented in Layer 1 by [`MemorySdFs`] and in Layer 3 (`viberden-cli`) by `HostSdFs`.
@@ -348,6 +389,12 @@ pub trait VirtualSdFs: fmt::Debug + Send + Sync {
     fn delete_dir(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode>;
     /// Recursively deletes a directory and its subtree (fails on root or open descendant).
     fn delete_dir_recursively(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode>;
+    /// Recursively removes all children of `path` while keeping `path` itself (fails if not a dir
+    /// or if an open file exists under `path`).
+    fn clean_dir_recursively(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode>;
+    /// Returns the raw POSIX creation/modification/access timestamps for an existing file.
+    fn file_timestamp_raw(&self, path: &NormalizedSdPath)
+    -> Result<SdFileTimeStampRaw, ResultCode>;
     /// Renames a file (fails if source missing/open, target exists, or target parent missing).
     fn rename_file(
         &mut self,
@@ -403,7 +450,10 @@ pub trait VirtualSdFs: fmt::Debug + Send + Sync {
 #[derive(Debug, Clone)]
 enum MemoryNode {
     Directory,
-    File(Vec<u8>),
+    File {
+        data: Vec<u8>,
+        timestamp: SdFileTimeStampRaw,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -422,6 +472,7 @@ pub struct MemorySdFs {
     capacity_bytes: u64,
     max_open_files: usize,
     open_file_cap_rejections: u64,
+    next_timestamp: i64,
 }
 
 impl Default for MemorySdFs {
@@ -450,7 +501,14 @@ impl MemorySdFs {
             capacity_bytes,
             max_open_files,
             open_file_cap_rejections: 0,
+            next_timestamp: DEFAULT_MEMORY_FS_BASE_TIMESTAMP,
         }
+    }
+
+    fn alloc_timestamp(&mut self) -> i64 {
+        let ts = self.next_timestamp;
+        self.next_timestamp = self.next_timestamp.saturating_add(1);
+        ts
     }
 
     /// Returns the number of currently open file descriptors.
@@ -485,6 +543,12 @@ impl MemorySdFs {
             .any(|entry| entry.path.is_same_or_descendant_of(dir))
     }
 
+    fn has_open_strict_descendant(&self, dir: &NormalizedSdPath) -> bool {
+        self.open_files
+            .values()
+            .any(|entry| entry.path.is_descendant_of(dir))
+    }
+
     fn check_capacity_add(&self, delta: u64) -> Result<u64, ResultCode> {
         let next = self
             .used_bytes
@@ -505,14 +569,25 @@ impl VirtualSdFs for MemorySdFs {
         self.require_parent_dir(path)?;
         let next_used = self.check_capacity_add(size)?;
         let len_usize = usize::try_from(size).map_err(|_| ResultCode::FS_INVALID_SIZE)?;
-        self.nodes
-            .insert(path.clone(), MemoryNode::File(vec![0u8; len_usize]));
+        let ts = self.alloc_timestamp();
+        self.nodes.insert(
+            path.clone(),
+            MemoryNode::File {
+                data: vec![0u8; len_usize],
+                timestamp: SdFileTimeStampRaw {
+                    created: ts,
+                    modified: ts,
+                    accessed: ts,
+                    is_valid: true,
+                },
+            },
+        );
         self.used_bytes = next_used;
         Ok(())
     }
 
     fn delete_file(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
-        let Some(MemoryNode::File(data)) = self.nodes.get(path) else {
+        let Some(MemoryNode::File { data, .. }) = self.nodes.get(path) else {
             return Err(ResultCode::FS_PATH_NOT_FOUND);
         };
         if self.has_open_file_at(path) {
@@ -568,12 +643,44 @@ impl VirtualSdFs for MemorySdFs {
             .cloned()
             .collect();
         for key in to_remove {
-            if let Some(MemoryNode::File(data)) = self.nodes.remove(&key) {
+            if let Some(MemoryNode::File { data, .. }) = self.nodes.remove(&key) {
                 let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
                 self.used_bytes = self.used_bytes.saturating_sub(len);
             }
         }
         Ok(())
+    }
+
+    fn clean_dir_recursively(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
+        if !matches!(self.nodes.get(path), Some(MemoryNode::Directory)) {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        if self.has_open_strict_descendant(path) {
+            return Err(ResultCode::FS_TARGET_LOCKED);
+        }
+        let to_remove: Vec<NormalizedSdPath> = self
+            .nodes
+            .keys()
+            .filter(|k| k.is_descendant_of(path))
+            .cloned()
+            .collect();
+        for key in to_remove {
+            if let Some(MemoryNode::File { data, .. }) = self.nodes.remove(&key) {
+                let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                self.used_bytes = self.used_bytes.saturating_sub(len);
+            }
+        }
+        Ok(())
+    }
+
+    fn file_timestamp_raw(
+        &self,
+        path: &NormalizedSdPath,
+    ) -> Result<SdFileTimeStampRaw, ResultCode> {
+        match self.nodes.get(path) {
+            Some(MemoryNode::File { timestamp, .. }) => Ok(*timestamp),
+            _ => Err(ResultCode::FS_PATH_NOT_FOUND),
+        }
     }
 
     fn rename_file(
@@ -584,7 +691,7 @@ impl VirtualSdFs for MemorySdFs {
         if new.is_root() {
             return Err(ResultCode::FS_INVALID_PATH);
         }
-        if !matches!(self.nodes.get(old), Some(MemoryNode::File(_))) {
+        if !matches!(self.nodes.get(old), Some(MemoryNode::File { .. })) {
             return Err(ResultCode::FS_PATH_NOT_FOUND);
         }
         if self.nodes.contains_key(new) {
@@ -645,7 +752,7 @@ impl VirtualSdFs for MemorySdFs {
     fn entry_type(&self, path: &NormalizedSdPath) -> Result<SdEntryType, ResultCode> {
         match self.nodes.get(path) {
             Some(MemoryNode::Directory) => Ok(SdEntryType::Directory),
-            Some(MemoryNode::File(_)) => Ok(SdEntryType::File),
+            Some(MemoryNode::File { .. }) => Ok(SdEntryType::File),
             None => Err(ResultCode::FS_PATH_NOT_FOUND),
         }
     }
@@ -655,7 +762,7 @@ impl VirtualSdFs for MemorySdFs {
         path: &NormalizedSdPath,
         mode: SdOpenMode,
     ) -> Result<SdFileId, ResultCode> {
-        if !matches!(self.nodes.get(path), Some(MemoryNode::File(_))) {
+        if !matches!(self.nodes.get(path), Some(MemoryNode::File { .. })) {
             return Err(ResultCode::FS_PATH_NOT_FOUND);
         }
         if self.open_files.len() >= self.max_open_files {
@@ -696,7 +803,7 @@ impl VirtualSdFs for MemorySdFs {
         if !entry.mode.can_read() {
             return Err(ResultCode::FS_READ_NOT_PERMITTED);
         }
-        let Some(MemoryNode::File(data)) = self.nodes.get(&entry.path) else {
+        let Some(MemoryNode::File { data, .. }) = self.nodes.get(&entry.path) else {
             return Err(ResultCode::FS_PATH_NOT_FOUND);
         };
         let file_len = u64::try_from(data.len()).map_err(|_| ResultCode::FS_OUT_OF_RANGE)?;
@@ -738,7 +845,7 @@ impl VirtualSdFs for MemorySdFs {
             .ok_or(ResultCode::FS_INVALID_SIZE)?;
 
         let cur_len_u64 = match self.nodes.get(&entry.path) {
-            Some(MemoryNode::File(data)) => {
+            Some(MemoryNode::File { data, .. }) => {
                 u64::try_from(data.len()).map_err(|_| ResultCode::FS_INVALID_SIZE)?
             }
             _ => return Err(ResultCode::FS_PATH_NOT_FOUND),
@@ -756,7 +863,8 @@ impl VirtualSdFs for MemorySdFs {
 
         let off = usize::try_from(offset).map_err(|_| ResultCode::FS_INVALID_OFFSET)?;
         let end = usize::try_from(end_u64).map_err(|_| ResultCode::FS_INVALID_SIZE)?;
-        let Some(MemoryNode::File(data)) = self.nodes.get_mut(&entry.path) else {
+        let mod_ts = self.alloc_timestamp();
+        let Some(MemoryNode::File { data, timestamp }) = self.nodes.get_mut(&entry.path) else {
             return Err(ResultCode::FS_PATH_NOT_FOUND);
         };
         if let Some(new_used) = next_used {
@@ -765,6 +873,8 @@ impl VirtualSdFs for MemorySdFs {
         }
         let dst = data.get_mut(off..end).ok_or(ResultCode::FS_INVALID_SIZE)?;
         dst.copy_from_slice(src);
+        timestamp.modified = mod_ts;
+        timestamp.accessed = mod_ts;
         Ok(())
     }
 
@@ -786,7 +896,7 @@ impl VirtualSdFs for MemorySdFs {
         }
         let new_len_usize = usize::try_from(size).map_err(|_| ResultCode::FS_INVALID_SIZE)?;
         let cur_len_u64 = match self.nodes.get(&entry.path) {
-            Some(MemoryNode::File(data)) => {
+            Some(MemoryNode::File { data, .. }) => {
                 u64::try_from(data.len()).map_err(|_| ResultCode::FS_INVALID_SIZE)?
             }
             _ => return Err(ResultCode::FS_PATH_NOT_FOUND),
@@ -799,10 +909,13 @@ impl VirtualSdFs for MemorySdFs {
                 .saturating_sub(cur_len_u64.saturating_sub(size))
         };
 
-        let Some(MemoryNode::File(data)) = self.nodes.get_mut(&entry.path) else {
+        let mod_ts = self.alloc_timestamp();
+        let Some(MemoryNode::File { data, timestamp }) = self.nodes.get_mut(&entry.path) else {
             return Err(ResultCode::FS_PATH_NOT_FOUND);
         };
         data.resize(new_len_usize, 0);
+        timestamp.modified = mod_ts;
+        timestamp.accessed = mod_ts;
         self.used_bytes = new_used;
         Ok(())
     }
@@ -813,7 +926,7 @@ impl VirtualSdFs for MemorySdFs {
             .get(&id)
             .ok_or(ResultCode::KERNEL_INVALID_HANDLE)?;
         match self.nodes.get(&entry.path) {
-            Some(MemoryNode::File(data)) => {
+            Some(MemoryNode::File { data, .. }) => {
                 u64::try_from(data.len()).map_err(|_| ResultCode::FS_OUT_OF_RANGE)
             }
             _ => Err(ResultCode::FS_PATH_NOT_FOUND),
@@ -844,7 +957,7 @@ impl VirtualSdFs for MemorySdFs {
                         file_size: 0,
                     });
                 }
-                MemoryNode::File(data) if mode.include_files() => {
+                MemoryNode::File { data, .. } if mode.include_files() => {
                     let file_size = if mode.not_require_file_size() {
                         0
                     } else {
@@ -880,8 +993,9 @@ impl VirtualSdFs for MemorySdFs {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_MAX_OPEN_FILES, FS_MAX_PATH, FS_MAX_PATH_LEN, MemorySdFs, NormalizedSdPath,
-        SdDirEntry, SdEntryType, SdOpenDirMode, SdOpenMode, VirtualSdFs,
+        DEFAULT_MAX_OPEN_FILES, DEFAULT_MEMORY_FS_BASE_TIMESTAMP, FILE_TIMESTAMP_RAW_SIZE,
+        FS_MAX_PATH, FS_MAX_PATH_LEN, MemorySdFs, NormalizedSdPath, SdDirEntry, SdEntryType,
+        SdOpenDirMode, SdOpenMode, VirtualSdFs,
     };
     use crate::result::ResultCode;
 
@@ -1355,5 +1469,71 @@ mod tests {
         );
         assert_eq!(fs.list_dir(&root, f_no_sz).unwrap()[0].file_size, 0);
         assert_eq!(fs.list_dir(&root, both).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn memory_sd_fs_clean_dir_recursively_and_file_timestamps() {
+        let mut fs = MemorySdFs::new();
+        let dir = NormalizedSdPath::parse_str("/work").unwrap();
+        let sub = NormalizedSdPath::parse_str("/work/nested").unwrap();
+        let f1 = NormalizedSdPath::parse_str("/work/a.bin").unwrap();
+        let f2 = NormalizedSdPath::parse_str("/work/nested/b.bin").unwrap();
+
+        fs.create_dir(&dir).unwrap();
+        fs.create_dir(&sub).unwrap();
+        fs.create_file(&f1, 16).unwrap();
+        fs.create_file(&f2, 32).unwrap();
+
+        // Timestamps are populated, valid, and advance on write/resize.
+        let ts1 = fs.file_timestamp_raw(&f1).unwrap();
+        assert!(ts1.is_valid);
+        assert_eq!(ts1.created, DEFAULT_MEMORY_FS_BASE_TIMESTAMP);
+        assert_eq!(ts1.modified, ts1.created);
+        assert_eq!(ts1.accessed, ts1.created);
+        let enc = ts1.encode();
+        assert_eq!(enc.len(), FILE_TIMESTAMP_RAW_SIZE);
+        assert_eq!(enc[24], 1);
+        assert_eq!(&enc[25..32], &[0u8; 7]);
+
+        let rw = SdOpenMode::from_raw(SdOpenMode::READ | SdOpenMode::WRITE).unwrap();
+        let fid = fs.open_file(&f1, rw).unwrap();
+        fs.write_file(fid, 0, &[1, 2, 3, 4], false).unwrap();
+        let ts_after_write = fs.file_timestamp_raw(&f1).unwrap();
+        assert_eq!(ts_after_write.created, ts1.created);
+        assert!(ts_after_write.modified > ts1.modified);
+
+        // CleanDirectoryRecursively fails while a descendant file is open.
+        assert_eq!(
+            fs.clean_dir_recursively(&dir),
+            Err(ResultCode::FS_TARGET_LOCKED)
+        );
+        fs.close_file(fid);
+
+        // Fails on non-directory and missing paths.
+        assert_eq!(
+            fs.clean_dir_recursively(&f1),
+            Err(ResultCode::FS_PATH_NOT_FOUND)
+        );
+        assert_eq!(
+            fs.file_timestamp_raw(&dir),
+            Err(ResultCode::FS_PATH_NOT_FOUND)
+        );
+
+        // Cleaning /work removes children and reclaims capacity while keeping /work itself.
+        let free_before = fs.free_space(&dir).unwrap();
+        fs.clean_dir_recursively(&dir).unwrap();
+        assert_eq!(fs.entry_type(&dir), Ok(SdEntryType::Directory));
+        assert_eq!(fs.entry_type(&sub), Err(ResultCode::FS_PATH_NOT_FOUND));
+        assert_eq!(fs.entry_type(&f1), Err(ResultCode::FS_PATH_NOT_FOUND));
+        assert_eq!(fs.entry_type(&f2), Err(ResultCode::FS_PATH_NOT_FOUND));
+        assert_eq!(fs.free_space(&dir).unwrap(), free_before + 48);
+
+        // Cleaning "/" removes /work while keeping "/" intact.
+        fs.clean_dir_recursively(&NormalizedSdPath::root()).unwrap();
+        assert_eq!(
+            fs.entry_type(&NormalizedSdPath::root()),
+            Ok(SdEntryType::Directory)
+        );
+        assert_eq!(fs.entry_type(&dir), Err(ResultCode::FS_PATH_NOT_FOUND));
     }
 }

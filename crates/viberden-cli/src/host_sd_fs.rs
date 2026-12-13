@@ -12,11 +12,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use viberden_hos::result::ResultCode;
 use viberden_hos::services::sd_fs::{
-    DEFAULT_MAX_OPEN_FILES, NormalizedSdPath, SdDirEntry, SdEntryType, SdFileId, SdOpenDirMode,
-    SdOpenMode, VirtualSdFs,
+    DEFAULT_MAX_OPEN_FILES, NormalizedSdPath, SdDirEntry, SdEntryType, SdFileId,
+    SdFileTimeStampRaw, SdOpenDirMode, SdOpenMode, VirtualSdFs,
 };
 
 /// Reported virtual SD capacity (`16 GiB`) when querying `total_space` without OS FFI.
@@ -158,6 +159,25 @@ impl HostSdFs {
             .values()
             .any(|entry| entry.path.is_same_or_descendant_of(dir))
     }
+
+    fn has_open_strict_descendant(&self, dir: &NormalizedSdPath) -> bool {
+        self.open_files
+            .values()
+            .any(|entry| entry.path.is_descendant_of(dir))
+    }
+}
+
+fn system_time_to_posix_secs(time: &io::Result<SystemTime>) -> i64 {
+    let Ok(st) = time else {
+        return 0;
+    };
+    match st.duration_since(UNIX_EPOCH) {
+        Ok(dur) => i64::try_from(dur.as_secs()).unwrap_or(i64::MAX),
+        Err(err) => {
+            let secs = i64::try_from(err.duration().as_secs()).unwrap_or(i64::MAX);
+            secs.saturating_neg()
+        }
+    }
 }
 
 fn map_io_error(err: &io::Error) -> ResultCode {
@@ -245,6 +265,48 @@ impl VirtualSdFs for HostSdFs {
             return Err(ResultCode::FS_TARGET_LOCKED);
         }
         fs::remove_dir_all(&target).map_err(|e| map_io_error(&e))
+    }
+
+    fn clean_dir_recursively(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
+        let target = self.resolve_existing(path)?;
+        let meta = fs::metadata(&target).map_err(|e| map_io_error(&e))?;
+        if !meta.is_dir() {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        if self.has_open_strict_descendant(path) {
+            return Err(ResultCode::FS_TARGET_LOCKED);
+        }
+        for item in fs::read_dir(&target).map_err(|e| map_io_error(&e))? {
+            let item = item.map_err(|e| map_io_error(&e))?;
+            let child_path = item.path();
+            let sym_meta = fs::symlink_metadata(&child_path).map_err(|e| map_io_error(&e))?;
+            if sym_meta.file_type().is_dir() && !sym_meta.file_type().is_symlink() {
+                fs::remove_dir_all(&child_path).map_err(|e| map_io_error(&e))?;
+            } else {
+                fs::remove_file(&child_path).map_err(|e| map_io_error(&e))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn file_timestamp_raw(
+        &self,
+        path: &NormalizedSdPath,
+    ) -> Result<SdFileTimeStampRaw, ResultCode> {
+        if path.is_root() {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        let target = self.resolve_existing(path)?;
+        let meta = fs::metadata(&target).map_err(|e| map_io_error(&e))?;
+        if !meta.is_file() {
+            return Err(ResultCode::FS_PATH_NOT_FOUND);
+        }
+        Ok(SdFileTimeStampRaw {
+            created: system_time_to_posix_secs(&meta.created()),
+            modified: system_time_to_posix_secs(&meta.modified()),
+            accessed: system_time_to_posix_secs(&meta.accessed()),
+            is_valid: true,
+        })
     }
 
     fn rename_file(
@@ -1033,5 +1095,45 @@ mod tests {
     #[cfg(windows)]
     fn create_dir_symlink(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
         std::os::windows::fs::symlink_dir(src, dst)
+    }
+
+    #[test]
+    fn clean_dir_recursively_and_file_timestamp_raw() {
+        let tmp = SdTempDir::new("clean_ts");
+        let mut host_fs = HostSdFs::new(&tmp.0).unwrap();
+        let dir = sd_path("/work");
+        let sub = sd_path("/work/nested");
+        let f1 = sd_path("/work/a.bin");
+        let f2 = sd_path("/work/nested/b.bin");
+
+        host_fs.create_dir(&dir).unwrap();
+        host_fs.create_dir(&sub).unwrap();
+        host_fs.create_file(&f1, 8).unwrap();
+        host_fs.create_file(&f2, 16).unwrap();
+
+        let ts = host_fs.file_timestamp_raw(&f1).unwrap();
+        assert!(ts.is_valid);
+        assert!(ts.modified > 0);
+        assert_eq!(
+            host_fs.file_timestamp_raw(&dir),
+            Err(ResultCode::FS_PATH_NOT_FOUND)
+        );
+        assert_eq!(
+            host_fs.file_timestamp_raw(&NormalizedSdPath::root()),
+            Err(ResultCode::FS_PATH_NOT_FOUND)
+        );
+
+        let ro = SdOpenMode::from_raw(SdOpenMode::READ).unwrap();
+        let fid = host_fs.open_file(&f1, ro).unwrap();
+        assert_eq!(
+            host_fs.clean_dir_recursively(&dir),
+            Err(ResultCode::FS_TARGET_LOCKED)
+        );
+        host_fs.close_file(fid);
+
+        host_fs.clean_dir_recursively(&dir).unwrap();
+        assert_eq!(host_fs.entry_type(&dir), Ok(SdEntryType::Directory));
+        assert_eq!(host_fs.entry_type(&sub), Err(ResultCode::FS_PATH_NOT_FOUND));
+        assert_eq!(host_fs.entry_type(&f1), Err(ResultCode::FS_PATH_NOT_FOUND));
     }
 }

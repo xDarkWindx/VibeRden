@@ -9,8 +9,8 @@
 //! - [`DirectoryHandle`] (`fsp-srv::IDirectory`): `Read` (0) (`0x310`-byte `DirectoryEntry`),
 //!   `GetEntryCount` (1), plus `on_close` releasing the open-directory slot.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::ipc::{
     IpcContext, IpcRequest, IpcResponse, MAX_BUFFER_COPY_BYTES_PER_DESC, OutObject, ServiceCmdMeta,
@@ -18,8 +18,8 @@ use crate::ipc::{
 };
 use crate::result::ResultCode;
 use crate::services::sd_fs::{
-    DEFAULT_MAX_OPEN_DIRS, FS_MAX_PATH_LEN, NormalizedSdPath, SdDirEntry, SdEntryType, SdFileId,
-    SdOpenDirMode, SdOpenMode,
+    DEFAULT_MAX_OPEN_DIRS, FS_MAX_PATH_LEN, MemorySdFs, NormalizedSdPath, SdDirEntry, SdEntryType,
+    SdFileId, SdOpenDirMode, SdOpenMode, VirtualSdFs,
 };
 
 /// Wire byte size of a single Horizon OS `FsDirectoryEntry` (`0x310` bytes).
@@ -39,6 +39,11 @@ pub const FSP_PROXY_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 18,
         name: "OpenSdCardFileSystem",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 51,
+        name: "OpenSaveDataFileSystem",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -118,6 +123,16 @@ pub const FSP_FILESYSTEM_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 12,
         name: "GetTotalSpaceSize",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 13,
+        name: "CleanDirectoryRecursively",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 14,
+        name: "GetFileTimeStampRaw",
         status: ServiceCmdStatus::Implemented,
     },
 ];
@@ -239,6 +254,7 @@ impl OpenDirTracker {
 pub struct FileSystemProxy {
     current_process_id: Option<u64>,
     dir_tracker: Arc<OpenDirTracker>,
+    temp_fs: Arc<Mutex<MemorySdFs>>,
 }
 
 impl Default for FileSystemProxy {
@@ -256,10 +272,20 @@ impl FileSystemProxy {
 
     /// Creates a new `fsp-srv::IFileSystemProxy` sharing `dir_tracker` across the session.
     #[must_use]
-    pub const fn with_dir_tracker(dir_tracker: Arc<OpenDirTracker>) -> Self {
+    pub fn with_dir_tracker(dir_tracker: Arc<OpenDirTracker>) -> Self {
+        Self::with_shared(dir_tracker, Arc::new(Mutex::new(MemorySdFs::new())))
+    }
+
+    /// Creates a new `fsp-srv::IFileSystemProxy` sharing `dir_tracker` and ephemeral `temp_fs`.
+    #[must_use]
+    pub const fn with_shared(
+        dir_tracker: Arc<OpenDirTracker>,
+        temp_fs: Arc<Mutex<MemorySdFs>>,
+    ) -> Self {
         Self {
             current_process_id: None,
             dir_tracker,
+            temp_fs,
         }
     }
 
@@ -311,6 +337,17 @@ impl ServiceHandler for FileSystemProxy {
                 ))))],
                 always_move_handles: false,
             },
+            51 => IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: Vec::new(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::Interface(Box::new(FileSystem::new_ephemeral(
+                    Arc::clone(&self.dir_tracker),
+                    Arc::clone(&self.temp_fs),
+                )))],
+                always_move_handles: false,
+            },
             1005 => {
                 // AccessLogMode::None = 0.
                 IpcResponse::ok_raw(0_u32.to_le_bytes().to_vec())
@@ -327,20 +364,61 @@ impl ServiceHandler for FileSystemProxy {
     }
 }
 
-/// Horizon OS `fsp-srv::IFileSystem` sub-interface bound to the session's [`VirtualSdFs`].
+#[derive(Debug, Clone)]
+enum FileSystemBacking {
+    SdCard,
+    Ephemeral(Arc<Mutex<MemorySdFs>>),
+}
+
+impl FileSystemBacking {
+    fn with_fs<T>(
+        &self,
+        ctx: &mut IpcContext<'_>,
+        f: impl FnOnce(&mut dyn VirtualSdFs) -> Result<T, ResultCode>,
+    ) -> Result<T, ResultCode> {
+        match self {
+            Self::SdCard => f(ctx.sd_fs()),
+            Self::Ephemeral(mem_fs) => {
+                let Ok(mut guard) = mem_fs.lock() else {
+                    return Err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                f(&mut *guard)
+            }
+        }
+    }
+}
+
+/// Horizon OS `fsp-srv::IFileSystem` sub-interface bound to either the session's [`VirtualSdFs`]
+/// or an ephemeral in-memory [`MemorySdFs`] (for `OpenSaveDataFileSystem` / temporary storage).
 #[derive(Debug)]
 pub struct FileSystem {
     dir_tracker: Arc<OpenDirTracker>,
+    backing: FileSystemBacking,
 }
 
 impl FileSystem {
-    /// Creates a new `IFileSystem` sub-interface sharing `dir_tracker`.
+    /// Creates a new `IFileSystem` sub-interface backed by the session's SD card.
     #[must_use]
     pub const fn new(dir_tracker: Arc<OpenDirTracker>) -> Self {
-        Self { dir_tracker }
+        Self {
+            dir_tracker,
+            backing: FileSystemBacking::SdCard,
+        }
     }
 
-    fn handle_create_file(ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+    /// Creates a new `IFileSystem` sub-interface backed by an ephemeral in-memory filesystem.
+    #[must_use]
+    pub const fn new_ephemeral(
+        dir_tracker: Arc<OpenDirTracker>,
+        temp_fs: Arc<Mutex<MemorySdFs>>,
+    ) -> Self {
+        Self {
+            dir_tracker,
+            backing: FileSystemBacking::Ephemeral(temp_fs),
+        }
+    }
+
+    fn handle_create_file(&self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         let path = match parse_path_x(req, 0) {
             Ok(p) => p,
             Err(rc) => return IpcResponse::err(rc),
@@ -358,13 +436,13 @@ impl FileSystem {
         let Ok(size) = u64::try_from(raw_size) else {
             return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
         };
-        match ctx.sd_fs().create_file(&path, size) {
+        match self.backing.with_fs(ctx, |fs| fs.create_file(&path, size)) {
             Ok(()) => IpcResponse::ok(),
             Err(rc) => IpcResponse::err(rc),
         }
     }
 
-    fn handle_open_file(ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+    fn handle_open_file(&self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         let path = match parse_path_x(req, 0) {
             Ok(p) => p,
             Err(rc) => return IpcResponse::err(rc),
@@ -376,14 +454,16 @@ impl FileSystem {
             Ok(m) => m,
             Err(rc) => return IpcResponse::err(rc),
         };
-        match ctx.sd_fs().open_file(&path, mode) {
+        match self.backing.with_fs(ctx, |fs| fs.open_file(&path, mode)) {
             Ok(file_id) => IpcResponse {
                 result: ResultCode::SUCCESS,
                 raw_out: Vec::new(),
                 out_buffers_b: Vec::new(),
                 out_buffers_c: Vec::new(),
-                out_objects: vec![OutObject::Interface(Box::new(FileHandle::new(
-                    file_id, mode,
+                out_objects: vec![OutObject::Interface(Box::new(FileHandle::with_backing(
+                    file_id,
+                    mode,
+                    self.backing.clone(),
                 )))],
                 always_move_handles: false,
             },
@@ -406,7 +486,7 @@ impl FileSystem {
         if let Err(rc) = self.dir_tracker.try_acquire() {
             return IpcResponse::err(rc);
         }
-        match ctx.sd_fs().list_dir(&path, mode) {
+        match self.backing.with_fs(ctx, |fs| fs.list_dir(&path, mode)) {
             Ok(entries) => IpcResponse {
                 result: ResultCode::SUCCESS,
                 raw_out: Vec::new(),
@@ -441,27 +521,36 @@ impl ServiceHandler for FileSystem {
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
-            0 => Self::handle_create_file(ctx, req),
-            1 => match parse_path_x(req, 0).and_then(|p| ctx.sd_fs().delete_file(&p)) {
+            0 => self.handle_create_file(ctx, req),
+            1 => match parse_path_x(req, 0)
+                .and_then(|p| self.backing.with_fs(ctx, |fs| fs.delete_file(&p)))
+            {
                 Ok(()) => IpcResponse::ok(),
                 Err(rc) => IpcResponse::err(rc),
             },
-            2 => match parse_path_x(req, 0).and_then(|p| ctx.sd_fs().create_dir(&p)) {
+            2 => match parse_path_x(req, 0)
+                .and_then(|p| self.backing.with_fs(ctx, |fs| fs.create_dir(&p)))
+            {
                 Ok(()) => IpcResponse::ok(),
                 Err(rc) => IpcResponse::err(rc),
             },
-            3 => match parse_path_x(req, 0).and_then(|p| ctx.sd_fs().delete_dir(&p)) {
+            3 => match parse_path_x(req, 0)
+                .and_then(|p| self.backing.with_fs(ctx, |fs| fs.delete_dir(&p)))
+            {
                 Ok(()) => IpcResponse::ok(),
                 Err(rc) => IpcResponse::err(rc),
             },
-            4 => match parse_path_x(req, 0).and_then(|p| ctx.sd_fs().delete_dir_recursively(&p)) {
+            4 => match parse_path_x(req, 0).and_then(|p| {
+                self.backing
+                    .with_fs(ctx, |fs| fs.delete_dir_recursively(&p))
+            }) {
                 Ok(()) => IpcResponse::ok(),
                 Err(rc) => IpcResponse::err(rc),
             },
             5 => {
                 let res = parse_path_x(req, 0).and_then(|old| {
                     let new = parse_path_x(req, 1)?;
-                    ctx.sd_fs().rename_file(&old, &new)
+                    self.backing.with_fs(ctx, |fs| fs.rename_file(&old, &new))
                 });
                 match res {
                     Ok(()) => IpcResponse::ok(),
@@ -471,32 +560,50 @@ impl ServiceHandler for FileSystem {
             6 => {
                 let res = parse_path_x(req, 0).and_then(|old| {
                     let new = parse_path_x(req, 1)?;
-                    ctx.sd_fs().rename_dir(&old, &new)
+                    self.backing.with_fs(ctx, |fs| fs.rename_dir(&old, &new))
                 });
                 match res {
                     Ok(()) => IpcResponse::ok(),
                     Err(rc) => IpcResponse::err(rc),
                 }
             }
-            7 => match parse_path_x(req, 0).and_then(|p| ctx.sd_fs().entry_type(&p)) {
+            7 => match parse_path_x(req, 0)
+                .and_then(|p| self.backing.with_fs(ctx, |fs| fs.entry_type(&p)))
+            {
                 Ok(ty) => IpcResponse::ok_raw((ty as u32).to_le_bytes().to_vec()),
                 Err(rc) => IpcResponse::err(rc),
             },
-            8 => Self::handle_open_file(ctx, req),
+            8 => self.handle_open_file(ctx, req),
             9 => self.handle_open_directory(ctx, req),
             10 => IpcResponse::ok(),
-            11 => match parse_path_x(req, 0).and_then(|p| ctx.sd_fs().free_space(&p)) {
+            11 => match parse_path_x(req, 0)
+                .and_then(|p| self.backing.with_fs(ctx, |fs| fs.free_space(&p)))
+            {
                 Ok(bytes) => {
                     let signed = i64::try_from(bytes).unwrap_or(i64::MAX);
                     IpcResponse::ok_raw(signed.to_le_bytes().to_vec())
                 }
                 Err(rc) => IpcResponse::err(rc),
             },
-            12 => match parse_path_x(req, 0).and_then(|p| ctx.sd_fs().total_space(&p)) {
+            12 => match parse_path_x(req, 0)
+                .and_then(|p| self.backing.with_fs(ctx, |fs| fs.total_space(&p)))
+            {
                 Ok(bytes) => {
                     let signed = i64::try_from(bytes).unwrap_or(i64::MAX);
                     IpcResponse::ok_raw(signed.to_le_bytes().to_vec())
                 }
+                Err(rc) => IpcResponse::err(rc),
+            },
+            13 => match parse_path_x(req, 0)
+                .and_then(|p| self.backing.with_fs(ctx, |fs| fs.clean_dir_recursively(&p)))
+            {
+                Ok(()) => IpcResponse::ok(),
+                Err(rc) => IpcResponse::err(rc),
+            },
+            14 => match parse_path_x(req, 0)
+                .and_then(|p| self.backing.with_fs(ctx, |fs| fs.file_timestamp_raw(&p)))
+            {
+                Ok(ts) => IpcResponse::ok_raw(ts.encode().to_vec()),
                 Err(rc) => IpcResponse::err(rc),
             },
             _ => {
@@ -512,16 +619,27 @@ impl ServiceHandler for FileSystem {
 pub struct FileHandle {
     file_id: SdFileId,
     mode: SdOpenMode,
+    backing: FileSystemBacking,
     closed: bool,
 }
 
 impl FileHandle {
-    /// Wraps an already-opened [`SdFileId`] and its validated [`SdOpenMode`].
+    /// Wraps an already-opened [`SdFileId`] and its validated [`SdOpenMode`] on the SD card.
     #[must_use]
     pub const fn new(file_id: SdFileId, mode: SdOpenMode) -> Self {
         Self {
             file_id,
             mode,
+            backing: FileSystemBacking::SdCard,
+            closed: false,
+        }
+    }
+
+    const fn with_backing(file_id: SdFileId, mode: SdOpenMode, backing: FileSystemBacking) -> Self {
+        Self {
+            file_id,
+            mode,
+            backing,
             closed: false,
         }
     }
@@ -560,7 +678,10 @@ impl FileHandle {
             return IpcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
         }
 
-        let file_size = match ctx.sd_fs().get_file_size(self.file_id) {
+        let file_size = match self
+            .backing
+            .with_fs(ctx, |fs| fs.get_file_size(self.file_id))
+        {
             Ok(sz) => sz,
             Err(rc) => return IpcResponse::err(rc),
         };
@@ -574,7 +695,10 @@ impl FileHandle {
         let alloc_len = size.min(remaining);
 
         let mut buf = vec![0u8; alloc_len];
-        match ctx.sd_fs().read_file(self.file_id, offset, &mut buf) {
+        match self
+            .backing
+            .with_fs(ctx, |fs| fs.read_file(self.file_id, offset, &mut buf))
+        {
             Ok(bytes_read) => {
                 buf.truncate(bytes_read);
                 let Ok(read_i64) = i64::try_from(bytes_read) else {
@@ -628,7 +752,10 @@ impl FileHandle {
         };
 
         let flush = (option & 1) != 0;
-        match ctx.sd_fs().write_file(self.file_id, offset, src, flush) {
+        match self
+            .backing
+            .with_fs(ctx, |fs| fs.write_file(self.file_id, offset, src, flush))
+        {
             Ok(()) => IpcResponse::ok(),
             Err(rc) => IpcResponse::err(rc),
         }
@@ -644,14 +771,20 @@ impl FileHandle {
         let Ok(size) = u64::try_from(raw_size) else {
             return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
         };
-        match ctx.sd_fs().set_file_size(self.file_id, size) {
+        match self
+            .backing
+            .with_fs(ctx, |fs| fs.set_file_size(self.file_id, size))
+        {
             Ok(()) => IpcResponse::ok(),
             Err(rc) => IpcResponse::err(rc),
         }
     }
 
     fn handle_get_size(&self, ctx: &mut IpcContext<'_>) -> IpcResponse {
-        match ctx.sd_fs().get_file_size(self.file_id) {
+        match self
+            .backing
+            .with_fs(ctx, |fs| fs.get_file_size(self.file_id))
+        {
             Ok(size) => {
                 let Ok(signed) = i64::try_from(size) else {
                     return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
@@ -680,7 +813,7 @@ impl ServiceHandler for FileHandle {
         match req.cmd_id {
             0 => self.handle_read(ctx, req),
             1 => self.handle_write(ctx, req),
-            2 => match ctx.sd_fs().flush_file(self.file_id) {
+            2 => match self.backing.with_fs(ctx, |fs| fs.flush_file(self.file_id)) {
                 Ok(()) => IpcResponse::ok(),
                 Err(rc) => IpcResponse::err(rc),
             },
@@ -696,7 +829,10 @@ impl ServiceHandler for FileHandle {
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
         if !self.closed {
             self.closed = true;
-            ctx.sd_fs().close_file(self.file_id);
+            let _ = self.backing.with_fs(ctx, |fs| {
+                fs.close_file(self.file_id);
+                Ok(())
+            });
         }
     }
 }
@@ -1330,6 +1466,15 @@ mod tests {
         fn delete_dir_recursively(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
             self.inner.delete_dir_recursively(path)
         }
+        fn clean_dir_recursively(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
+            self.inner.clean_dir_recursively(path)
+        }
+        fn file_timestamp_raw(
+            &self,
+            path: &NormalizedSdPath,
+        ) -> Result<crate::services::sd_fs::SdFileTimeStampRaw, ResultCode> {
+            self.inner.file_timestamp_raw(path)
+        }
         fn rename_file(
             &mut self,
             old: &NormalizedSdPath,
@@ -1679,6 +1824,142 @@ mod tests {
                 fs_sess,
                 &mut mem,
                 &build_cmif_req(false, &[], &[x_sub], &[], &[], &[], 7, &[]),
+            )
+            .result,
+            ResultCode::FS_PATH_NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn clean_dir_recursively_timestamp_raw_and_ephemeral_temporary_storage() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        router
+            .registry_mut()
+            .register("fsp-srv", || Box::new(FileSystemProxy::new()))
+            .expect("register fsp-srv");
+        let (_gh, fsp_sess) = open_direct_session(&mut kernel, &mut router, "fsp-srv");
+        let mut mem = MockGuestMem::new();
+
+        // OpenTemporaryStorage / OpenSaveDataFileSystem (cmd 51) -> ephemeral IFileSystem.
+        let open_tmp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fsp_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 51, &[0u8; 0x48]),
+        );
+        assert_eq!(open_tmp.result, ResultCode::SUCCESS);
+        let tmp_fs = resolve_move_session(&kernel, open_tmp.move_handles[0]);
+
+        // Create /scratch/a.bin in ephemeral storage (must NOT leak to SD card).
+        let x_dir = write_path_x(&mut mem, BUF_X0_VA, "/scratch");
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                tmp_fs,
+                &mut mem,
+                &build_cmif_req(false, &[], &[x_dir], &[], &[], &[], 2, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let x_file = write_path_x(&mut mem, BUF_X1_VA, "/scratch/a.bin");
+        let mut create_raw = Vec::new();
+        create_raw.extend_from_slice(&0_u32.to_le_bytes());
+        create_raw.extend_from_slice(&0_u32.to_le_bytes());
+        create_raw.extend_from_slice(&12_i64.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                tmp_fs,
+                &mut mem,
+                &build_cmif_req(false, &[], &[x_file], &[], &[], &[], 0, &create_raw),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        // Verify SD card does NOT contain /scratch.
+        let open_sd = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fsp_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 18, &[]),
+        );
+        let sd_fs = resolve_move_session(&kernel, open_sd.move_handles[0]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sd_fs,
+                &mut mem,
+                &build_cmif_req(false, &[], &[x_dir], &[], &[], &[], 7, &[]),
+            )
+            .result,
+            ResultCode::FS_PATH_NOT_FOUND
+        );
+
+        // GetFileTimeStampRaw (cmd 14) on /scratch/a.bin -> 32 bytes with is_valid == 1.
+        let ts_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            tmp_fs,
+            &mut mem,
+            &build_cmif_req(false, &[], &[x_file], &[], &[], &[], 14, &[]),
+        );
+        assert_eq!(ts_resp.result, ResultCode::SUCCESS);
+        let created = i64::from_le_bytes(ts_resp.raw_out[0..8].try_into().expect("i64"));
+        let modified = i64::from_le_bytes(ts_resp.raw_out[8..16].try_into().expect("i64"));
+        let accessed = i64::from_le_bytes(ts_resp.raw_out[16..24].try_into().expect("i64"));
+        assert!(created > 0);
+        assert_eq!(modified, created);
+        assert_eq!(accessed, created);
+        assert_eq!(ts_resp.raw_out[24], 1);
+
+        // CleanDirectoryRecursively (cmd 13) on /scratch removes children but keeps /scratch!
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                tmp_fs,
+                &mut mem,
+                &build_cmif_req(false, &[], &[x_dir], &[], &[], &[], 13, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let dir_type = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            tmp_fs,
+            &mut mem,
+            &build_cmif_req(false, &[], &[x_dir], &[], &[], &[], 7, &[]),
+        );
+        assert_eq!(dir_type.result, ResultCode::SUCCESS);
+        assert_eq!(
+            u32::from_le_bytes(dir_type.raw_out[0..4].try_into().expect("u32")),
+            SdEntryType::Directory as u32
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                tmp_fs,
+                &mut mem,
+                &build_cmif_req(false, &[], &[x_file], &[], &[], &[], 7, &[]),
             )
             .result,
             ResultCode::FS_PATH_NOT_FOUND

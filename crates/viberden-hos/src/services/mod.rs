@@ -70,6 +70,7 @@ use crate::result::ResultCode;
 pub struct ServiceSet {
     clock: SessionClock,
     dir_tracker: Arc<OpenDirTracker>,
+    temp_fs: Arc<Mutex<sd_fs::MemorySdFs>>,
     vi_state: Arc<Mutex<ViState>>,
     nvdrv_state: Arc<Mutex<NvDrvState>>,
     applet_state: Arc<Mutex<AppletState>>,
@@ -98,6 +99,7 @@ impl ServiceSet {
         Self {
             clock: SessionClock::new(),
             dir_tracker: Arc::new(OpenDirTracker::default()),
+            temp_fs: Arc::new(Mutex::new(sd_fs::MemorySdFs::new())),
             vi_state,
             nvdrv_state: Arc::new(Mutex::new(NvDrvState::new())),
             applet_state,
@@ -150,8 +152,12 @@ impl ServiceSet {
     /// state across every opened client session.
     pub fn register_into(&self, registry: &mut ServiceRegistry) -> Result<(), ResultCode> {
         let dir_tracker = Arc::clone(&self.dir_tracker);
+        let temp_fs = Arc::clone(&self.temp_fs);
         registry.register("fsp-srv", move || {
-            Box::new(FileSystemProxy::with_dir_tracker(Arc::clone(&dir_tracker)))
+            Box::new(FileSystemProxy::with_shared(
+                Arc::clone(&dir_tracker),
+                Arc::clone(&temp_fs),
+            ))
         })?;
 
         let firmware = self.firmware.clone();

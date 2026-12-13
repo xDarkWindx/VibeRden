@@ -476,7 +476,7 @@ impl<'a> LowerCtx<'a> {
         ))
     }
 
-    fn read_cbuf_f32(&mut self, raw: u64, offset: u32) -> Result<ValueId, ShaderError> {
+    pub(super) fn read_cbuf_f32(&mut self, raw: u64, offset: u32) -> Result<ValueId, ShaderError> {
         let u = self.read_cbuf_u32(raw, offset)?;
         Ok(self.emit(Some(IrType::F32), Inst::BitcastU32ToF32(u)))
     }
@@ -492,7 +492,7 @@ impl<'a> LowerCtx<'a> {
         self.const_u32(val)
     }
 
-    fn read_imm20_f32(&mut self, raw: u64) -> ValueId {
+    pub(super) fn read_imm20_f32(&mut self, raw: u64) -> ValueId {
         let low19 = u32::try_from((raw >> 20) & 0x7_FFFF).unwrap_or(0);
         let sign = if ((raw >> 56) & 1) != 0 {
             1u32 << 31
@@ -506,6 +506,37 @@ impl<'a> LowerCtx<'a> {
     pub(super) fn read_imm32_u32(&mut self, raw: u64) -> ValueId {
         let imm = u32::try_from((raw >> 20) & 0xFFFF_FFFF).unwrap_or(0);
         self.const_u32(imm)
+    }
+
+    pub(super) fn read_imm32_f32(&mut self, raw: u64) -> ValueId {
+        let bits = u32::try_from((raw >> 20) & 0xFFFF_FFFF).unwrap_or(0);
+        self.emit(Some(IrType::F32), Inst::ConstF32(bits))
+    }
+
+    pub(super) fn flush_subnormal_f32(&mut self, val: ValueId) -> ValueId {
+        let raw_bits = self.emit(Some(IrType::U32), Inst::BitcastF32ToU32(val));
+        let abs_mask = self.const_u32(0x7FFF_FFFF);
+        let abs_bits = self.emit(Some(IrType::U32), Inst::BitAnd(raw_bits, abs_mask));
+        let min_normal = self.const_u32(0x0080_0000);
+        let is_subnormal = self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Lt,
+                signed: false,
+                lhs: abs_bits,
+                rhs: min_normal,
+            },
+        );
+        let zero_f = self.const_f32(0.0f32);
+        self.emit(
+            Some(IrType::F32),
+            Inst::Select {
+                cond: is_subnormal,
+                if_true: zero_f,
+                if_false: val,
+                ty: IrType::F32,
+            },
+        )
     }
 
     pub(super) fn combine_pred(
@@ -679,6 +710,28 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
+    pub(super) fn lower_fadd_core(
+        &mut self,
+        dest: u8,
+        (mut op_a, mut op_b): (ValueId, ValueId),
+        ftz: bool,
+        sat: bool,
+        guard: Option<ValueId>,
+    ) {
+        if ftz {
+            op_a = self.flush_subnormal_f32(op_a);
+            op_b = self.flush_subnormal_f32(op_b);
+        }
+        let mut res = self.emit(Some(IrType::F32), Inst::FAdd(op_a, op_b));
+        if ftz {
+            res = self.flush_subnormal_f32(res);
+        }
+        if sat {
+            res = self.apply_fp_sat(res);
+        }
+        self.write_f32(dest, res, guard);
+    }
+
     fn lower_fadd(
         &mut self,
         raw: u64,
@@ -686,18 +739,101 @@ impl<'a> LowerCtx<'a> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 39) & 3) != 0 || ((raw >> 44) & 1) != 0 || ((raw >> 47) & 1) != 0 {
+        if ((raw >> 39) & 3) != 0 || ((raw >> 47) & 1) != 0 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "FADD non-default rounding, FTZ, or CC not supported",
+                detail: "FADD non-default rounding or CC not supported",
             });
         }
         let dest = reg_field(raw, 0);
         let src_a = self.read_f32(reg_field(raw, 8));
         let op_a = self.apply_fp_mods(src_a, ((raw >> 46) & 1) != 0, ((raw >> 48) & 1) != 0);
         let op_b = self.apply_fp_mods(src_b, ((raw >> 49) & 1) != 0, ((raw >> 45) & 1) != 0);
-        let mut res = self.emit(Some(IrType::F32), Inst::FAdd(op_a, op_b));
-        if ((raw >> 50) & 1) != 0 {
+        let ftz = ((raw >> 44) & 1) != 0;
+        let sat = ((raw >> 50) & 1) != 0;
+        self.lower_fadd_core(dest, (op_a, op_b), ftz, sat, guard);
+        Ok(())
+    }
+
+    pub(super) fn lower_fmul_core(
+        &mut self,
+        dest: u8,
+        (mut op_a, mut op_b): (ValueId, ValueId),
+        (fmz, scale, sat): (u64, u64, bool),
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        if fmz == 3 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "FMUL invalid FMZ mode",
+            });
+        }
+        let scale_factor = match scale {
+            0 => None,
+            1 => Some(0.5f32),
+            2 => Some(0.25f32),
+            3 => Some(0.125f32),
+            4 => Some(8.0f32),
+            5 => Some(4.0f32),
+            6 => Some(2.0f32),
+            _ => {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset,
+                    detail: "FMUL invalid scale",
+                });
+            }
+        };
+        if scale != 0 && fmz != 1 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "FMUL scale requires FTZ mode",
+            });
+        }
+        if fmz != 0 {
+            op_a = self.flush_subnormal_f32(op_a);
+            op_b = self.flush_subnormal_f32(op_b);
+        }
+        let mut res = self.emit(Some(IrType::F32), Inst::FMul(op_a, op_b));
+        if fmz == 2 && !sat {
+            let zero = self.const_f32(0.0f32);
+            let a_zero = self.emit(
+                Some(IrType::U1),
+                Inst::CmpF32 {
+                    op: CmpOp::Eq,
+                    ordered: true,
+                    lhs: op_a,
+                    rhs: zero,
+                },
+            );
+            let b_zero = self.emit(
+                Some(IrType::U1),
+                Inst::CmpF32 {
+                    op: CmpOp::Eq,
+                    ordered: true,
+                    lhs: op_b,
+                    rhs: zero,
+                },
+            );
+            let any_zero = self.emit(Some(IrType::U1), Inst::LogicalOr(a_zero, b_zero));
+            res = self.emit(
+                Some(IrType::F32),
+                Inst::Select {
+                    cond: any_zero,
+                    if_true: zero,
+                    if_false: res,
+                    ty: IrType::F32,
+                },
+            );
+        }
+        if let Some(factor) = scale_factor {
+            let factor_val = self.const_f32(factor);
+            res = self.emit(Some(IrType::F32), Inst::FMul(res, factor_val));
+        }
+        if fmz != 0 {
+            res = self.flush_subnormal_f32(res);
+        }
+        if sat {
             res = self.apply_fp_sat(res);
         }
         self.write_f32(dest, res, guard);
@@ -711,21 +847,77 @@ impl<'a> LowerCtx<'a> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 39) & 3) != 0
-            || ((raw >> 41) & 7) != 0
-            || ((raw >> 44) & 3) != 0
-            || ((raw >> 47) & 1) != 0
-        {
+        if ((raw >> 39) & 3) != 0 || ((raw >> 47) & 1) != 0 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "FMUL non-default rounding, scale, FMZ, or CC not supported",
+                detail: "FMUL non-default rounding or CC not supported",
             });
         }
         let dest = reg_field(raw, 0);
         let op_a = self.read_f32(reg_field(raw, 8));
         let op_b = self.apply_fp_mods(src_b, false, ((raw >> 48) & 1) != 0);
-        let mut res = self.emit(Some(IrType::F32), Inst::FMul(op_a, op_b));
-        if ((raw >> 50) & 1) != 0 {
+        let scale = (raw >> 41) & 7;
+        let fmz = (raw >> 44) & 3;
+        let sat = ((raw >> 50) & 1) != 0;
+        self.lower_fmul_core(dest, (op_a, op_b), (fmz, scale, sat), guard, offset)
+    }
+
+    pub(super) fn lower_ffma_core(
+        &mut self,
+        dest: u8,
+        (mut op_a, mut op_b, mut op_c): (ValueId, ValueId, ValueId),
+        fmz: u64,
+        sat: bool,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        if fmz == 3 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "FFMA invalid FMZ mode",
+            });
+        }
+        if fmz != 0 {
+            op_a = self.flush_subnormal_f32(op_a);
+            op_b = self.flush_subnormal_f32(op_b);
+            op_c = self.flush_subnormal_f32(op_c);
+        }
+        let mut res = self.emit(Some(IrType::F32), Inst::FFma(op_a, op_b, op_c));
+        if fmz == 2 && !sat {
+            let zero = self.const_f32(0.0f32);
+            let a_zero = self.emit(
+                Some(IrType::U1),
+                Inst::CmpF32 {
+                    op: CmpOp::Eq,
+                    ordered: true,
+                    lhs: op_a,
+                    rhs: zero,
+                },
+            );
+            let b_zero = self.emit(
+                Some(IrType::U1),
+                Inst::CmpF32 {
+                    op: CmpOp::Eq,
+                    ordered: true,
+                    lhs: op_b,
+                    rhs: zero,
+                },
+            );
+            let any_zero = self.emit(Some(IrType::U1), Inst::LogicalOr(a_zero, b_zero));
+            res = self.emit(
+                Some(IrType::F32),
+                Inst::Select {
+                    cond: any_zero,
+                    if_true: op_c,
+                    if_false: res,
+                    ty: IrType::F32,
+                },
+            );
+        }
+        if fmz != 0 {
+            res = self.flush_subnormal_f32(res);
+        }
+        if sat {
             res = self.apply_fp_sat(res);
         }
         self.write_f32(dest, res, guard);
@@ -740,22 +932,19 @@ impl<'a> LowerCtx<'a> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 47) & 1) != 0 || ((raw >> 51) & 3) != 0 || ((raw >> 53) & 3) != 0 {
+        if ((raw >> 47) & 1) != 0 || ((raw >> 51) & 3) != 0 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "FFMA non-default rounding, FMZ, or CC not supported",
+                detail: "FFMA non-default rounding or CC not supported",
             });
         }
         let dest = reg_field(raw, 0);
         let op_a = self.read_f32(reg_field(raw, 8));
         let op_b = self.apply_fp_mods(src_b, false, ((raw >> 48) & 1) != 0);
         let op_c = self.apply_fp_mods(src_c, false, ((raw >> 49) & 1) != 0);
-        let mut res = self.emit(Some(IrType::F32), Inst::FFma(op_a, op_b, op_c));
-        if ((raw >> 50) & 1) != 0 {
-            res = self.apply_fp_sat(res);
-        }
-        self.write_f32(dest, res, guard);
-        Ok(())
+        let fmz = (raw >> 53) & 3;
+        let sat = ((raw >> 50) & 1) != 0;
+        self.lower_ffma_core(dest, (op_a, op_b, op_c), fmz, sat, guard, offset)
     }
 
     pub(super) fn lower_iadd_core(
@@ -882,20 +1071,13 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
-    fn lower_fsetp(
+    pub(super) fn eval_fp_cmp(
         &mut self,
-        raw: u64,
-        src_b: ValueId,
-        guard: Option<ValueId>,
+        op_a: ValueId,
+        op_b: ValueId,
+        cmp_raw: u64,
         offset: u32,
-    ) -> Result<(), ShaderError> {
-        let dest_b = u8::try_from(raw & 7).unwrap_or(PRED_PT);
-        let dest_a = u8::try_from((raw >> 3) & 7).unwrap_or(PRED_PT);
-        let src_a = self.read_f32(reg_field(raw, 8));
-        let op_a = self.apply_fp_mods(src_a, ((raw >> 7) & 1) != 0, ((raw >> 43) & 1) != 0);
-        let op_b = self.apply_fp_mods(src_b, ((raw >> 44) & 1) != 0, ((raw >> 6) & 1) != 0);
-
-        let cmp_raw = (raw >> 48) & 0x0F;
+    ) -> Result<ValueId, ShaderError> {
         let ordered = (cmp_raw & 8) == 0;
         let cmp_val = match cmp_raw {
             0 => self.const_bool(false),
@@ -957,10 +1139,26 @@ impl<'a> LowerCtx<'a> {
             _ => {
                 return Err(ShaderError::UnsupportedFeature {
                     offset,
-                    detail: "FSETP NaN/NUM compare op",
+                    detail: "FP NaN/NUM compare op not supported",
                 });
             }
         };
+        Ok(cmp_val)
+    }
+
+    fn lower_fsetp(
+        &mut self,
+        raw: u64,
+        src_b: ValueId,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        let dest_b = u8::try_from(raw & 7).unwrap_or(PRED_PT);
+        let dest_a = u8::try_from((raw >> 3) & 7).unwrap_or(PRED_PT);
+        let src_a = self.read_f32(reg_field(raw, 8));
+        let op_a = self.apply_fp_mods(src_a, ((raw >> 7) & 1) != 0, ((raw >> 43) & 1) != 0);
+        let op_b = self.apply_fp_mods(src_b, ((raw >> 44) & 1) != 0, ((raw >> 6) & 1) != 0);
+        let cmp_val = self.eval_fp_cmp(op_a, op_b, (raw >> 48) & 0x0F, offset)?;
 
         let bop_pred_idx = u8::try_from((raw >> 39) & 7).unwrap_or(PRED_PT);
         let bop_pred_neg = ((raw >> 42) & 1) != 0;
@@ -1532,7 +1730,7 @@ impl LowerCtx<'_> {
                 let src = self.read_imm20_f32(raw);
                 self.lower_f2f(raw, src, guard, off)?;
             }
-            _ => {}
+            other => self.lower_fp_ext_op(other, raw, guard, off)?,
         }
         Ok(())
     }
@@ -1697,16 +1895,28 @@ impl LowerCtx<'_> {
             MaxwellOpcode::FaddReg
             | MaxwellOpcode::FaddCbuf
             | MaxwellOpcode::FaddImm
+            | MaxwellOpcode::Fadd32i
             | MaxwellOpcode::FmulReg
             | MaxwellOpcode::FmulCbuf
             | MaxwellOpcode::FmulImm
+            | MaxwellOpcode::Fmul32i
             | MaxwellOpcode::FfmaReg
             | MaxwellOpcode::FfmaCr
             | MaxwellOpcode::FfmaRc
             | MaxwellOpcode::FfmaImm
+            | MaxwellOpcode::Ffma32i
+            | MaxwellOpcode::RroReg
+            | MaxwellOpcode::RroCbuf
             | MaxwellOpcode::FsetpReg
             | MaxwellOpcode::FsetpCbuf
             | MaxwellOpcode::FsetpImm
+            | MaxwellOpcode::FsetReg
+            | MaxwellOpcode::FsetCbuf
+            | MaxwellOpcode::FsetImm
+            | MaxwellOpcode::FcmpReg
+            | MaxwellOpcode::FcmpRc
+            | MaxwellOpcode::FcmpCr
+            | MaxwellOpcode::FcmpImm
             | MaxwellOpcode::Mufu
             | MaxwellOpcode::FmnmxReg
             | MaxwellOpcode::FmnmxCbuf
@@ -2407,21 +2617,19 @@ mod tests {
         );
 
         let bad_fp_words: &[u64] = &[
-            fadd_base | (1u64 << 39), // FADD fp_rounding = 1
-            fadd_base | (2u64 << 39), // FADD fp_rounding = 2
-            fadd_base | (1u64 << 44), // FADD ftz = 1
-            fadd_base | (1u64 << 47), // FADD cc = 1
-            fmul_base | (1u64 << 39), // FMUL fp_rounding = 1
-            fmul_base | (2u64 << 39), // FMUL fp_rounding = 2
-            fmul_base | (1u64 << 41), // FMUL scale = 1
-            fmul_base | (1u64 << 44), // FMUL fmz = 1 (FTZ)
-            fmul_base | (2u64 << 44), // FMUL fmz = 2 (FMZ)
-            fmul_base | (1u64 << 47), // FMUL cc = 1
-            ffma_base | (1u64 << 47), // FFMA cc = 1
-            ffma_base | (1u64 << 51), // FFMA fp_rounding = 1
-            ffma_base | (2u64 << 51), // FFMA fp_rounding = 2
-            ffma_base | (1u64 << 53), // FFMA fmz_mode = 1 (FTZ)
-            ffma_base | (2u64 << 53), // FFMA fmz_mode = 2 (FMZ)
+            fadd_base | (1u64 << 39),                // FADD fp_rounding = 1
+            fadd_base | (2u64 << 39),                // FADD fp_rounding = 2
+            fadd_base | (1u64 << 47),                // FADD cc = 1
+            fmul_base | (1u64 << 39),                // FMUL fp_rounding = 1
+            fmul_base | (2u64 << 39),                // FMUL fp_rounding = 2
+            fmul_base | (1u64 << 41),                // FMUL scale = 1 without FTZ
+            fmul_base | (7u64 << 41) | (1u64 << 44), // FMUL invalid scale = 7
+            fmul_base | (3u64 << 44),                // FMUL invalid fmz = 3
+            fmul_base | (1u64 << 47),                // FMUL cc = 1
+            ffma_base | (1u64 << 47),                // FFMA cc = 1
+            ffma_base | (1u64 << 51),                // FFMA fp_rounding = 1
+            ffma_base | (2u64 << 51),                // FFMA fp_rounding = 2
+            ffma_base | (3u64 << 53),                // FFMA invalid fmz_mode = 3
         ];
         for &w in bad_fp_words {
             assert!(

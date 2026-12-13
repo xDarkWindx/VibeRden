@@ -578,29 +578,7 @@ impl LowerCtx<'_> {
         let neg = ((raw >> 49) & 1) != 0;
         let op_a = self.apply_fp_mods(src, abs, neg);
         let op_a = if ftz {
-            let raw_bits = self.emit(Some(IrType::U32), Inst::BitcastF32ToU32(op_a));
-            let abs_mask = self.const_u32(0x7FFF_FFFF);
-            let abs_bits = self.emit(Some(IrType::U32), Inst::BitAnd(raw_bits, abs_mask));
-            let min_normal = self.const_u32(0x0080_0000);
-            let is_subnormal = self.emit(
-                Some(IrType::U1),
-                Inst::CmpU32 {
-                    op: CmpOp::Lt,
-                    signed: false,
-                    lhs: abs_bits,
-                    rhs: min_normal,
-                },
-            );
-            let zero_f = self.const_f32(0.0f32);
-            self.emit(
-                Some(IrType::F32),
-                Inst::Select {
-                    cond: is_subnormal,
-                    if_true: zero_f,
-                    if_false: op_a,
-                    ty: IrType::F32,
-                },
-            )
+            self.flush_subnormal_f32(op_a)
         } else {
             op_a
         };
@@ -1300,7 +1278,7 @@ impl LowerCtx<'_> {
         Ok(())
     }
 
-    fn read_pred_field(&mut self, raw: u64, idx_shift: u32, neg_shift: u32) -> ValueId {
+    pub(super) fn read_pred_field(&mut self, raw: u64, idx_shift: u32, neg_shift: u32) -> ValueId {
         let idx = u8::try_from((raw >> idx_shift) & 7).unwrap_or(PRED_PT);
         let neg = ((raw >> neg_shift) & 1) != 0;
         self.read_pred(idx, neg)

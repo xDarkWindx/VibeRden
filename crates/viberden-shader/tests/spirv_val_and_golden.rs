@@ -1040,17 +1040,18 @@ fn spirv_val_validates_fragment_interpolation_decorations_and_fp_modifier_guards
         Err(ShaderError::UnsupportedFeature { .. })
     ));
 
-    // [B5] FADD/FMUL/FFMA non-default rounding, FTZ/FMZ, and CC fail closed.
+    // [B5] FADD/FMUL/FFMA non-default rounding, invalid FMZ/scale, and CC fail closed.
     let bad_fp: &[u64] = &[
         (0x5C58u64 << 48) | (1u64 << 39) | PRED_PT, // FADD fp_rounding
-        (0x5C58u64 << 48) | (1u64 << 44) | PRED_PT, // FADD ftz
         (0x5C58u64 << 48) | (1u64 << 47) | PRED_PT, // FADD cc
         (0x5C68u64 << 48) | (1u64 << 39) | PRED_PT, // FMUL fp_rounding
-        (0x5C68u64 << 48) | (1u64 << 44) | PRED_PT, // FMUL fmz
+        (0x5C68u64 << 48) | (1u64 << 41) | PRED_PT, // FMUL scale without FTZ
+        (0x5C68u64 << 48) | (7u64 << 41) | (1u64 << 44) | PRED_PT, // FMUL invalid scale 7
+        (0x5C68u64 << 48) | (3u64 << 44) | PRED_PT, // FMUL invalid fmz 3
         (0x5C68u64 << 48) | (1u64 << 47) | PRED_PT, // FMUL cc
         (0x5980u64 << 48) | (1u64 << 47) | PRED_PT, // FFMA cc
         (0x5980u64 << 48) | (1u64 << 51) | PRED_PT, // FFMA fp_rounding
-        (0x5980u64 << 48) | (1u64 << 53) | PRED_PT, // FFMA fmz_mode
+        (0x5980u64 << 48) | (3u64 << 53) | PRED_PT, // FFMA invalid fmz_mode 3
     ];
     for &insn in bad_fp {
         assert!(
@@ -2018,4 +2019,88 @@ fn spirv_val_validates_w13_c6a_flo_popc_prmt_p2r_r2p() {
     ];
     let res = translate_maxwell_to_spirv(&build_stream(fs_hdr, &insns), &cfg).unwrap();
     assert_spirv_val_ok("w13_c6a_flo_popc_prmt_p2r_r2p", &res.spirv);
+}
+
+#[test]
+fn spirv_val_validates_w13_c6b_fset_fcmp_fp32i_rro_and_ftz_fmz_scale() {
+    let cfg = TranslateConfig::default();
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    let half_bits = u64::from(0.5f32.to_bits());
+    let two_bits = u64::from(2.0f32.to_bits());
+    let insns = [
+        enc_mov32i(1, 1.5f32.to_bits()),
+        enc_mov32i(2, (-0.25f32).to_bits()),
+        enc_mov32i(3, 3.0f32.to_bits()),
+        // FSET reg (FTZ + BF + mods), cbuf, imm
+        (0x5800u64 << 48)
+            | (1u64 << 55)
+            | (1u64 << 54)
+            | (1u64 << 53)
+            | (1u64 << 52)
+            | (1u64 << 48)
+            | (1u64 << 45)
+            | (1u64 << 44)
+            | (1u64 << 43)
+            | (7u64 << 39)
+            | (2u64 << 20)
+            | PRED_PT
+            | (1u64 << 8)
+            | 4,
+        (0x4800u64 << 48) | (2u64 << 48) | (7u64 << 39) | (1u64 << 20) | PRED_PT | (1u64 << 8) | 5,
+        (0x3000u64 << 48)
+            | (6u64 << 48)
+            | (7u64 << 39)
+            | (0x3F800u64 << 20)
+            | PRED_PT
+            | (1u64 << 8)
+            | 6,
+        // FCMP reg (FTZ), rc, cr, imm
+        (0x5BA0u64 << 48)
+            | (4u64 << 48)
+            | (1u64 << 47)
+            | (3u64 << 39)
+            | (2u64 << 20)
+            | PRED_PT
+            | (1u64 << 8)
+            | 7,
+        (0x53A0u64 << 48) | (2u64 << 48) | (3u64 << 39) | (1u64 << 20) | PRED_PT | (1u64 << 8) | 7,
+        (0x4BA0u64 << 48) | (5u64 << 48) | (3u64 << 39) | (2u64 << 20) | PRED_PT | (1u64 << 8) | 7,
+        (0x36A0u64 << 48)
+            | (1u64 << 48)
+            | (3u64 << 39)
+            | (0x3F800u64 << 20)
+            | PRED_PT
+            | (1u64 << 8)
+            | 7,
+        // FADD32I (FTZ + mods), FMUL32I (FMZ), FFMA32I (FMZ + neg_a/neg_c)
+        (0x0800u64 << 48)
+            | (1u64 << 57)
+            | (1u64 << 56)
+            | (1u64 << 55)
+            | (1u64 << 54)
+            | (1u64 << 53)
+            | (half_bits << 20)
+            | PRED_PT
+            | (1u64 << 8),
+        (0x1E00u64 << 48) | (2u64 << 53) | (two_bits << 20) | PRED_PT | 1,
+        (0x0C00u64 << 48)
+            | (1u64 << 57)
+            | (1u64 << 56)
+            | (2u64 << 53)
+            | (half_bits << 20)
+            | PRED_PT
+            | (1u64 << 8)
+            | 2,
+        // RRO reg (abs+neg) & cbuf
+        (0x5C90u64 << 48) | (1u64 << 49) | (1u64 << 45) | (2u64 << 20) | PRED_PT | 3,
+        (0x4C90u64 << 48) | (1u64 << 20) | PRED_PT | 3,
+        // FADD.FTZ, FMUL.FTZ.scale, FMUL.FMZ, FFMA.FMZ
+        (0x5C58u64 << 48) | (1u64 << 44) | (2u64 << 20) | PRED_PT | (1u64 << 8),
+        (0x5C68u64 << 48) | (1u64 << 44) | (6u64 << 41) | (2u64 << 20) | PRED_PT | (1u64 << 8) | 1,
+        (0x5C68u64 << 48) | (2u64 << 44) | (2u64 << 20) | PRED_PT | (1u64 << 8) | 2,
+        (0x5980u64 << 48) | (2u64 << 53) | (3u64 << 39) | (2u64 << 20) | PRED_PT | (1u64 << 8) | 3,
+        enc_exit(),
+    ];
+    let res = translate_maxwell_to_spirv(&build_stream(fs_hdr, &insns), &cfg).unwrap();
+    assert_spirv_val_ok("w13_c6b_fset_fcmp_fp32i_rro_ftz_fmz_scale", &res.spirv);
 }

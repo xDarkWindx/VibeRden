@@ -12,6 +12,7 @@
 //!   sub-interfaces [`AudioController`], [`DisplayController`], [`LibraryAppletCreator`], and
 //!   [`DebugFunctions`].
 
+use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -37,6 +38,15 @@ pub const MAX_ALLOWED_VOLUME: f32 = 1.0;
 pub const DEFAULT_MAIN_APPLET_VOLUME: f32 = 0.25;
 /// Horizon OS `Set::PlatformRegion::Global` (`1`, `i32` wire value).
 pub const PLATFORM_REGION_GLOBAL: i32 = 1;
+/// Maximum byte capacity of a single `am::IStorage` created via `CreateStorage` (`16 MiB`).
+pub const MAX_APPLET_STORAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum queued storages per applet channel (`UnpopToUserChannel`).
+pub const MAX_APPLET_CHANNEL_ITEMS: usize = 64;
+/// AM `ResultInvalidOffset` (`module = 128, desc = 503`).
+pub const AM_INVALID_OFFSET: ResultCode = match ResultCode::from_parts(128, 503) {
+    Some(rc) => rc,
+    None => ResultCode::KERNEL_INVALID_ARGUMENT,
+};
 
 /// Horizon OS applet operation mode (`ICommonStateGetter::GetOperationMode`).
 #[repr(u8)]
@@ -502,11 +512,101 @@ pub const WINDOW_CONTROLLER_COMMANDS: &[ServiceCmdMeta] = &[
 ];
 
 /// Static command table for `am::IApplicationFunctions`.
-pub const APPLICATION_FUNCTIONS_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
-    cmd_id: 40,
-    name: "NotifyRunning",
+pub const APPLICATION_FUNCTIONS_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "PopLaunchParameter",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 21,
+        name: "GetDesiredLanguage",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 40,
+        name: "NotifyRunning",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 121,
+        name: "ClearUserChannel",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 122,
+        name: "UnpopToUserChannel",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 123,
+        name: "GetPreviousProgramIndex",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 130,
+        name: "GetGpuErrorDetectedSystemEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 140,
+        name: "GetFriendInvitationStorageChannelEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 141,
+        name: "TryPopFromFriendInvitationStorageChannel",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 150,
+        name: "GetNotificationStorageChannelEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 151,
+        name: "TryPopFromNotificationStorageChannel",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 160,
+        name: "GetHealthWarningDisappearedSystemEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `am::ILibraryAppletCreator`.
+pub const LIBRARY_APPLET_CREATOR_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
+    cmd_id: 10,
+    name: "CreateStorage",
     status: ServiceCmdStatus::Implemented,
 }];
+
+/// Static command table for `am::IStorage`.
+pub const STORAGE_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
+    cmd_id: 0,
+    name: "Open",
+    status: ServiceCmdStatus::Implemented,
+}];
+
+/// Static command table for `am::IStorageAccessor`.
+pub const STORAGE_ACCESSOR_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "GetSize",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 10,
+        name: "Write",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 11,
+        name: "Read",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
 
 fn validate_process_handle(req: &IpcRequest<'_>) -> Result<(), ResultCode> {
     if req.caller_pid.is_none() {
@@ -712,10 +812,7 @@ impl ServiceHandler for ApplicationProxy {
                 self.service,
                 "am::IDisplayController",
             )),
-            11 => Box::new(EmptyAppletSubInterface::new(
-                self.service,
-                "am::ILibraryAppletCreator",
-            )),
+            11 => Box::new(LibraryAppletCreator::new(self.service)),
             20 => Box::new(ApplicationFunctions::new(
                 self.service,
                 Arc::clone(&self.state),
@@ -1352,13 +1449,24 @@ impl ServiceHandler for WindowController {
 pub struct ApplicationFunctions {
     service: &'static str,
     state: Arc<Mutex<AppletState>>,
+    gpu_error_event: Option<KernelObjectHandle>,
+    friend_invitation_event: Option<KernelObjectHandle>,
+    notification_event: Option<KernelObjectHandle>,
+    health_warning_event: Option<KernelObjectHandle>,
 }
 
 impl ApplicationFunctions {
     /// Creates an `am::IApplicationFunctions` bound to `state`.
     #[must_use]
     pub const fn new(service: &'static str, state: Arc<Mutex<AppletState>>) -> Self {
-        Self { service, state }
+        Self {
+            service,
+            state,
+            gpu_error_event: None,
+            friend_invitation_event: None,
+            notification_event: None,
+            health_warning_event: None,
+        }
     }
 }
 
@@ -1376,15 +1484,372 @@ impl ServiceHandler for ApplicationFunctions {
     }
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
-        if req.cmd_id == 40 {
-            let Ok(mut guard) = self.state.lock() else {
-                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-            };
-            guard.running_notified = true;
-            IpcResponse::ok_raw(vec![1])
-        } else {
+        match req.cmd_id {
+            1 => {
+                let Some(kind) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let channel = match kind {
+                    1 => &mut guard.user_channel,
+                    2 => &mut guard.preselected_user_channel,
+                    _ => return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE),
+                };
+                let Some(data) = channel.pop() else {
+                    return IpcResponse::err(ResultCode::AM_NO_DATA_IN_CHANNEL);
+                };
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::Interface(Box::new(AppletStorage::from_data(
+                        self.service,
+                        data,
+                    )))],
+                    always_move_handles: false,
+                }
+            }
+            21 => {
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                IpcResponse::ok_raw(guard.desired_language.to_le_bytes().to_vec())
+            }
+            40 => {
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.running_notified = true;
+                IpcResponse::ok_raw(vec![1])
+            }
+            121 => {
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.user_channel.clear();
+                IpcResponse::ok()
+            }
+            122 => {
+                let Some(storage) = ctx
+                    .resolve_input_object_any(req, 0)
+                    .and_then(|any| any.downcast_ref::<AppletStorage>())
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_OBJECT);
+                };
+                let Ok(data) = storage.snapshot_bytes() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                if guard.user_channel.len() >= MAX_APPLET_CHANNEL_ITEMS {
+                    return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+                }
+                guard.user_channel.push(data);
+                IpcResponse::ok()
+            }
+            123 => {
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                IpcResponse::ok_raw(guard.previous_program_index.to_le_bytes().to_vec())
+            }
+            130 => CommonStateGetter::get_or_create_event(&mut self.gpu_error_event, ctx),
+            140 => CommonStateGetter::get_or_create_event(&mut self.friend_invitation_event, ctx),
+            141 => {
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let Some(data) = guard.friend_invitation_channel.pop() else {
+                    return IpcResponse::err(ResultCode::AM_NO_DATA_IN_CHANNEL);
+                };
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::Interface(Box::new(AppletStorage::from_data(
+                        self.service,
+                        data,
+                    )))],
+                    always_move_handles: false,
+                }
+            }
+            150 => CommonStateGetter::get_or_create_event(&mut self.notification_event, ctx),
+            151 => {
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let Some(data) = guard.notification_channel.pop() else {
+                    return IpcResponse::err(ResultCode::AM_NO_DATA_IN_CHANNEL);
+                };
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::Interface(Box::new(AppletStorage::from_data(
+                        self.service,
+                        data,
+                    )))],
+                    always_move_handles: false,
+                }
+            }
+            160 => CommonStateGetter::get_or_create_event(&mut self.health_warning_event, ctx),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        for slot in [
+            &mut self.gpu_error_event,
+            &mut self.friend_invitation_event,
+            &mut self.notification_event,
+            &mut self.health_warning_event,
+        ] {
+            if let Some(obj_h) = slot.take() {
+                let _ = ctx.release_service_ref(obj_h);
+            }
+        }
+    }
+}
+
+/// Horizon OS `am::ILibraryAppletCreator` sub-interface (`CreateStorage` cmd 10).
+#[derive(Debug)]
+pub struct LibraryAppletCreator {
+    service: &'static str,
+}
+
+impl LibraryAppletCreator {
+    /// Creates an `am::ILibraryAppletCreator` bound to `service`.
+    #[must_use]
+    pub const fn new(service: &'static str) -> Self {
+        Self { service }
+    }
+}
+
+impl ServiceHandler for LibraryAppletCreator {
+    fn service_name(&self) -> &'static str {
+        self.service
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "am::ILibraryAppletCreator"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        LIBRARY_APPLET_CREATOR_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        if req.cmd_id != 10 {
             ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
-            IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            return IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED);
+        }
+        let Some(size) = read_i64_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(len) = usize::try_from(size) else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        };
+        if len == 0 || len > MAX_APPLET_STORAGE_BYTES {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::Interface(Box::new(AppletStorage::from_data(
+                self.service,
+                vec![0u8; len],
+            )))],
+            always_move_handles: false,
+        }
+    }
+}
+
+/// Horizon OS `am::IStorage` sub-interface owning a bounded byte buffer.
+#[derive(Debug)]
+pub struct AppletStorage {
+    service: &'static str,
+    data: Arc<Mutex<Vec<u8>>>,
+}
+
+impl AppletStorage {
+    /// Creates an `am::IStorage` backed by `data`.
+    #[must_use]
+    pub fn from_data(service: &'static str, data: Vec<u8>) -> Self {
+        Self {
+            service,
+            data: Arc::new(Mutex::new(data)),
+        }
+    }
+
+    /// Returns a cloned snapshot of the storage bytes.
+    pub fn snapshot_bytes(&self) -> Result<Vec<u8>, ResultCode> {
+        let Ok(guard) = self.data.lock() else {
+            return Err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        Ok(guard.clone())
+    }
+}
+
+impl ServiceHandler for AppletStorage {
+    fn service_name(&self) -> &'static str {
+        self.service
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "am::IStorage"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        STORAGE_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        if req.cmd_id != 0 {
+            ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+            return IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED);
+        }
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::Interface(Box::new(StorageAccessor::new(
+                self.service,
+                Arc::clone(&self.data),
+            )))],
+            always_move_handles: false,
+        }
+    }
+
+    fn as_any(&self) -> Option<&dyn Any> {
+        Some(self)
+    }
+}
+
+/// Horizon OS `am::IStorageAccessor` sub-interface (`GetSize`, `Write`, `Read`).
+#[derive(Debug)]
+pub struct StorageAccessor {
+    service: &'static str,
+    data: Arc<Mutex<Vec<u8>>>,
+}
+
+impl StorageAccessor {
+    /// Creates an `am::IStorageAccessor` sharing `data`.
+    #[must_use]
+    pub const fn new(service: &'static str, data: Arc<Mutex<Vec<u8>>>) -> Self {
+        Self { service, data }
+    }
+}
+
+fn checked_storage_range(offset: i64, len: usize, capacity: usize) -> Option<(usize, usize)> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(len)?;
+    if end > capacity {
+        return None;
+    }
+    Some((start, end))
+}
+
+impl ServiceHandler for StorageAccessor {
+    fn service_name(&self) -> &'static str {
+        self.service
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "am::IStorageAccessor"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        STORAGE_ACCESSOR_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => {
+                let Ok(guard) = self.data.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let Ok(size) = i64::try_from(guard.len()) else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                IpcResponse::ok_raw(size.to_le_bytes().to_vec())
+            }
+            10 => {
+                let Some(offset) = read_i64_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Some(src) = req.buffers_a.first().or_else(|| req.buffers_x.first()) else {
+                    return IpcResponse::err(ResultCode::HIPC_INVALID_MESSAGE);
+                };
+                let Ok(mut guard) = self.data.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let Some((start, end)) = checked_storage_range(offset, src.len(), guard.len())
+                else {
+                    return IpcResponse::err(AM_INVALID_OFFSET);
+                };
+                let Some(dst) = guard.get_mut(start..end) else {
+                    return IpcResponse::err(AM_INVALID_OFFSET);
+                };
+                dst.copy_from_slice(src);
+                IpcResponse::ok()
+            }
+            11 => {
+                let Some(offset) = read_i64_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let (use_b, out_len) = if let Some(&len) = req.buffer_b_lens.first() {
+                    (true, len)
+                } else if let Some(&len) = req.buffer_c_lens.first() {
+                    (false, len)
+                } else {
+                    return IpcResponse::err(ResultCode::HIPC_INVALID_MESSAGE);
+                };
+                let Ok(guard) = self.data.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let Some((start, end)) = checked_storage_range(offset, out_len, guard.len()) else {
+                    return IpcResponse::err(AM_INVALID_OFFSET);
+                };
+                let Some(slice) = guard.get(start..end) else {
+                    return IpcResponse::err(AM_INVALID_OFFSET);
+                };
+                let payload = slice.to_vec();
+                if use_b {
+                    IpcResponse {
+                        result: ResultCode::SUCCESS,
+                        raw_out: Vec::new(),
+                        out_buffers_b: vec![(0, payload)],
+                        out_buffers_c: Vec::new(),
+                        out_objects: Vec::new(),
+                        always_move_handles: false,
+                    }
+                } else {
+                    IpcResponse {
+                        result: ResultCode::SUCCESS,
+                        raw_out: Vec::new(),
+                        out_buffers_b: Vec::new(),
+                        out_buffers_c: vec![(0, payload)],
+                        out_objects: Vec::new(),
+                        always_move_handles: false,
+                    }
+                }
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
         }
     }
 }
@@ -3092,5 +3557,815 @@ mod tests {
             .result,
             ResultCode::KERNEL_INVALID_ARGUMENT
         );
+    }
+
+    fn build_domain_req_with_in_objects(
+        object_id: u32,
+        cmd_id: u32,
+        raw_in: &[u8],
+        in_objects: &[u32],
+    ) -> [u8; IPC_BUFFER_SIZE] {
+        let mut buf = [0u8; IPC_BUFFER_SIZE];
+        let unaligned = 2usize;
+        let aligned = 4usize;
+        let mut cur = aligned;
+        let payload_size = u16::try_from(16 + raw_in.len()).expect("payload_size");
+        let dh = CmifDomainInHeader {
+            command: CmifDomainCommand::SendMessage,
+            input_object_count: u8::try_from(in_objects.len()).expect("in_obj_count"),
+            data_payload_size: payload_size,
+            object_id,
+        }
+        .encode();
+        buf[cur * 4..cur * 4 + 16].copy_from_slice(&dh);
+        cur += 4;
+        let sfci = CmifInHeader {
+            magic: CMIF_IN_MAGIC,
+            version: 0,
+            cmd_id,
+            token: 0,
+        }
+        .encode();
+        buf[cur * 4..cur * 4 + 16].copy_from_slice(&sfci);
+        cur += 4;
+        buf[cur * 4..cur * 4 + raw_in.len()].copy_from_slice(raw_in);
+        cur += raw_in.len().div_ceil(4);
+        for &in_obj in in_objects {
+            write_word(&mut buf, cur, in_obj);
+            cur += 1;
+        }
+        let data_words = u16::try_from(cur - unaligned).expect("data_words");
+        let hdr = CommandHeader {
+            command_type: CommandType::Request,
+            num_buf_x: 0,
+            num_buf_a: 0,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words,
+            c_descriptor_flags: BufferCFlags::Disabled,
+            enable_handle_descriptor: false,
+        }
+        .encode();
+        write_word(&mut buf, 0, hdr[0]);
+        write_word(&mut buf, 1, hdr[1]);
+        buf
+    }
+
+    #[test]
+    fn storage_accessor_bounds_and_application_functions_lifo_channel_and_events() {
+        use crate::ipc::wire::{BufferDescriptorABW, BufferDescriptorC, BufferDescriptorX};
+        use crate::services::test_harness::{
+            BUF_A0_VA, BUF_B0_VA, BUF_C0_VA, BUF_X0_VA, resolve_move_session,
+        };
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let state = Arc::new(Mutex::new(AppletState::new()));
+        let s = Arc::clone(&state);
+        router
+            .registry_mut()
+            .register("appletOE", move || {
+                Box::new(ApplicationProxyService::with_state(Arc::clone(&s)))
+            })
+            .expect("register appletOE");
+        let mut mem = MockGuestMem::new();
+
+        // --- Part A: Plain session testing IStorage / IStorageAccessor (A/X write, B/C read, bounds) ---
+        let (_gh_oe, oe_sess) = open_direct_session(&mut kernel, &mut router, "appletOE");
+        let proxy_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            oe_sess,
+            &mut mem,
+            &build_cmif_req(
+                true,
+                &[PSEUDO_HANDLE_CURRENT_PROCESS],
+                &[],
+                &[],
+                &[],
+                &[],
+                0,
+                &[0u8; 8],
+            ),
+        );
+        let proxy_sess = resolve_move_session(&kernel, proxy_resp.move_handles[0]);
+        let lac_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 11, &[]),
+        );
+        let lac_sess = resolve_move_session(&kernel, lac_resp.move_handles[0]);
+
+        // CreateStorage rejects <= 0 and > 16 MiB.
+        for bad_size in [0_i64, -1_i64, (MAX_APPLET_STORAGE_BYTES as i64) + 1] {
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    lac_sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], 10, &bad_size.to_le_bytes()),
+                )
+                .result,
+                ResultCode::KERNEL_INVALID_SIZE
+            );
+        }
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                lac_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 99, &[]),
+            )
+            .result,
+            ResultCode::KERNEL_NOT_IMPLEMENTED
+        );
+
+        // Create 16-byte storage -> Open -> GetSize -> Write(A & X) -> Read(B & C) + OOB checks.
+        let st_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            lac_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 10, &16_i64.to_le_bytes()),
+        );
+        assert_eq!(st_resp.result, ResultCode::SUCCESS);
+        let st_sess = resolve_move_session(&kernel, st_resp.move_handles[0]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                st_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+            )
+            .result,
+            ResultCode::KERNEL_NOT_IMPLEMENTED
+        );
+        let acc_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            st_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        let acc_sess = resolve_move_session(&kernel, acc_resp.move_handles[0]);
+        let sz_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            acc_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        assert_eq!(
+            i64::from_le_bytes(sz_resp.raw_out[..8].try_into().expect("i64")),
+            16
+        );
+
+        // Write via Buffer A at offset 0 (8 bytes) and Buffer X at offset 8 (8 bytes).
+        mem.write_raw(BUF_A0_VA, b"HELLO_AM");
+        let desc_a = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: 8,
+            flags: 0,
+        }];
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &desc_a, &[], &[], 10, &0_i64.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        mem.write_raw(BUF_X0_VA, b"STORAGE!");
+        let desc_x = [BufferDescriptorX {
+            address: BUF_X0_VA,
+            size: 8,
+            counter: 0,
+        }];
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &desc_x, &[], &[], &[], 10, &8_i64.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        // Read back via Buffer B (full 16 bytes) and Buffer C (slice at offset 6, len 6).
+        let desc_b = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 16,
+            flags: 0,
+        }];
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &desc_b, &[], 11, &0_i64.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(&mem.read_raw(BUF_B0_VA, 16), b"HELLO_AMSTORAGE!");
+
+        let desc_c = [BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: 6,
+        }];
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &desc_c, 11, &6_i64.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(&mem.read_raw(BUF_C0_VA, 6), b"AMSTOR");
+
+        // OOB, negative offset, overflow, missing buffer, and unknown cmd rejected cleanly.
+        for bad_off in [-1_i64, 9_i64, i64::MAX] {
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    acc_sess,
+                    &mut mem,
+                    &build_cmif_req(
+                        false,
+                        &[],
+                        &[],
+                        &desc_a,
+                        &[],
+                        &[],
+                        10,
+                        &bad_off.to_le_bytes()
+                    ),
+                )
+                .result,
+                AM_INVALID_OFFSET
+            );
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    acc_sess,
+                    &mut mem,
+                    &build_cmif_req(
+                        false,
+                        &[],
+                        &[],
+                        &[],
+                        &desc_b,
+                        &[],
+                        11,
+                        &bad_off.to_le_bytes()
+                    ),
+                )
+                .result,
+                AM_INVALID_OFFSET
+            );
+        }
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 10, &0_i64.to_le_bytes()),
+            )
+            .result,
+            ResultCode::HIPC_INVALID_MESSAGE
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 11, &0_i64.to_le_bytes()),
+            )
+            .result,
+            ResultCode::HIPC_INVALID_MESSAGE
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 99, &[]),
+            )
+            .result,
+            ResultCode::KERNEL_NOT_IMPLEMENTED
+        );
+
+        // --- Part B: IApplicationFunctions commands, 4 owned events, and LIFO user channel ---
+        let (_gh_dom, dom_sess) = open_direct_session(&mut kernel, &mut router, "appletOE");
+        let conv = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            dom_sess,
+            &mut mem,
+            &build_control_req(0),
+        );
+        assert_eq!(conv.result, ResultCode::SUCCESS);
+        let root_id = u32::from_le_bytes(conv.raw_out[..4].try_into().expect("u32"));
+        let dom_proxy_id = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            dom_sess,
+            &mut mem,
+            &build_domain_req(
+                true,
+                &[PSEUDO_HANDLE_CURRENT_PROCESS],
+                CmifDomainCommand::SendMessage,
+                root_id,
+                0,
+                &[0u8; 8],
+            ),
+        )
+        .domain_out_ids[0];
+        let dom_lac_id = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            dom_sess,
+            &mut mem,
+            &build_domain_req(
+                false,
+                &[],
+                CmifDomainCommand::SendMessage,
+                dom_proxy_id,
+                11,
+                &[],
+            ),
+        )
+        .domain_out_ids[0];
+        let dom_af_id = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            dom_sess,
+            &mut mem,
+            &build_domain_req(
+                false,
+                &[],
+                CmifDomainCommand::SendMessage,
+                dom_proxy_id,
+                20,
+                &[],
+            ),
+        )
+        .domain_out_ids[0];
+
+        // GetDesiredLanguage (21) -> LANG_EN_US; GetPreviousProgramIndex (123) -> -1.
+        let lang = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            dom_sess,
+            &mut mem,
+            &build_domain_req(
+                false,
+                &[],
+                CmifDomainCommand::SendMessage,
+                dom_af_id,
+                21,
+                &[],
+            ),
+        );
+        assert_eq!(lang.result, ResultCode::SUCCESS);
+        assert_eq!(
+            u64::from_le_bytes(lang.raw_out[..8].try_into().expect("u64")),
+            LANG_EN_US
+        );
+        let prev_idx = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            dom_sess,
+            &mut mem,
+            &build_domain_req(
+                false,
+                &[],
+                CmifDomainCommand::SendMessage,
+                dom_af_id,
+                123,
+                &[],
+            ),
+        );
+        assert_eq!(prev_idx.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i32::from_le_bytes(prev_idx.raw_out[..4].try_into().expect("i32")),
+            -1
+        );
+
+        // 4 system events (130, 140, 150, 160) return distinct owned KEvents released on close.
+        let mut ev_objs = Vec::new();
+        for ev_cmd in [130_u32, 140, 150, 160] {
+            let er = send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                dom_sess,
+                &mut mem,
+                &build_domain_req(
+                    false,
+                    &[],
+                    CmifDomainCommand::SendMessage,
+                    dom_af_id,
+                    ev_cmd,
+                    &[],
+                ),
+            );
+            assert_eq!(er.result, ResultCode::SUCCESS);
+            let ResolvedHandle::Object(oh) = kernel
+                .handle_table()
+                .resolve(er.copy_handles[0])
+                .expect("ev")
+            else {
+                panic!("expected event");
+            };
+            assert_eq!(kernel.service_ref_count(oh), 1);
+            ev_objs.push(oh);
+        }
+
+        // Empty channels return AM_NO_DATA_IN_CHANNEL (0x480); invalid launch kind rejected.
+        for pop_cmd in [141_u32, 151] {
+            let empty = send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                dom_sess,
+                &mut mem,
+                &build_domain_req(
+                    false,
+                    &[],
+                    CmifDomainCommand::SendMessage,
+                    dom_af_id,
+                    pop_cmd,
+                    &[],
+                ),
+            );
+            assert_eq!(empty.result, ResultCode::AM_NO_DATA_IN_CHANNEL);
+            assert_eq!(empty.result.raw(), 0x480);
+        }
+        assert_eq!(
+            send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                dom_sess,
+                &mut mem,
+                &build_domain_req(
+                    false,
+                    &[],
+                    CmifDomainCommand::SendMessage,
+                    dom_af_id,
+                    1,
+                    &1_u32.to_le_bytes(),
+                ),
+            )
+            .result,
+            ResultCode::AM_NO_DATA_IN_CHANNEL
+        );
+        assert_eq!(
+            send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                dom_sess,
+                &mut mem,
+                &build_domain_req(
+                    false,
+                    &[],
+                    CmifDomainCommand::SendMessage,
+                    dom_af_id,
+                    1,
+                    &2_u32.to_le_bytes(),
+                ),
+            )
+            .result,
+            ResultCode::AM_NO_DATA_IN_CHANNEL
+        );
+        assert_eq!(
+            send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                dom_sess,
+                &mut mem,
+                &build_domain_req(
+                    false,
+                    &[],
+                    CmifDomainCommand::SendMessage,
+                    dom_af_id,
+                    1,
+                    &99_u32.to_le_bytes(),
+                ),
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_ENUM_VALUE
+        );
+
+        // Seed friend invitation (141) and notification (151) channels and pop them.
+        {
+            let mut guard = state.lock().expect("lock");
+            guard.friend_invitation_channel.push(b"INVITE".to_vec());
+            guard.notification_channel.push(b"NOTIFY".to_vec());
+        }
+        for pop_cmd in [141_u32, 151] {
+            let popped = send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                dom_sess,
+                &mut mem,
+                &build_domain_req(
+                    false,
+                    &[],
+                    CmifDomainCommand::SendMessage,
+                    dom_af_id,
+                    pop_cmd,
+                    &[],
+                ),
+            );
+            assert_eq!(popped.result, ResultCode::SUCCESS);
+            assert_eq!(popped.domain_out_ids.len(), 1);
+        }
+
+        // Create two storages in domain, push via UnpopToUserChannel (122), pop in LIFO order (1).
+        let s1_id = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            dom_sess,
+            &mut mem,
+            &build_domain_req(
+                false,
+                &[],
+                CmifDomainCommand::SendMessage,
+                dom_lac_id,
+                10,
+                &4_i64.to_le_bytes(),
+            ),
+        )
+        .domain_out_ids[0];
+        let s2_id = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            dom_sess,
+            &mut mem,
+            &build_domain_req(
+                false,
+                &[],
+                CmifDomainCommand::SendMessage,
+                dom_lac_id,
+                10,
+                &8_i64.to_le_bytes(),
+            ),
+        )
+        .domain_out_ids[0];
+
+        assert_eq!(
+            send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                dom_sess,
+                &mut mem,
+                &build_domain_req_with_in_objects(dom_af_id, 122, &[], &[s1_id]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                dom_sess,
+                &mut mem,
+                &build_domain_req_with_in_objects(dom_af_id, 122, &[], &[s2_id]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        // Non-storage input object fails closed with CMIF_INVALID_IN_OBJECT.
+        assert_eq!(
+            send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                dom_sess,
+                &mut mem,
+                &build_domain_req_with_in_objects(dom_af_id, 122, &[], &[dom_lac_id]),
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_OBJECT
+        );
+
+        // First PopLaunchParameter(UserChannel) returns s2 (size 8), second returns s1 (size 4).
+        let pop1 = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            dom_sess,
+            &mut mem,
+            &build_domain_req(
+                false,
+                &[],
+                CmifDomainCommand::SendMessage,
+                dom_af_id,
+                1,
+                &1_u32.to_le_bytes(),
+            ),
+        );
+        assert_eq!(pop1.result, ResultCode::SUCCESS);
+        let pop1_acc = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            dom_sess,
+            &mut mem,
+            &build_domain_req(
+                false,
+                &[],
+                CmifDomainCommand::SendMessage,
+                pop1.domain_out_ids[0],
+                0,
+                &[],
+            ),
+        )
+        .domain_out_ids[0];
+        let pop1_sz = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            dom_sess,
+            &mut mem,
+            &build_domain_req(false, &[], CmifDomainCommand::SendMessage, pop1_acc, 0, &[]),
+        );
+        assert_eq!(
+            i64::from_le_bytes(pop1_sz.raw_out[..8].try_into().expect("i64")),
+            8
+        );
+
+        let pop2 = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            dom_sess,
+            &mut mem,
+            &build_domain_req(
+                false,
+                &[],
+                CmifDomainCommand::SendMessage,
+                dom_af_id,
+                1,
+                &1_u32.to_le_bytes(),
+            ),
+        );
+        let pop2_acc = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            dom_sess,
+            &mut mem,
+            &build_domain_req(
+                false,
+                &[],
+                CmifDomainCommand::SendMessage,
+                pop2.domain_out_ids[0],
+                0,
+                &[],
+            ),
+        )
+        .domain_out_ids[0];
+        let pop2_sz = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            dom_sess,
+            &mut mem,
+            &build_domain_req(false, &[], CmifDomainCommand::SendMessage, pop2_acc, 0, &[]),
+        );
+        assert_eq!(
+            i64::from_le_bytes(pop2_sz.raw_out[..8].try_into().expect("i64")),
+            4
+        );
+
+        // Unpop + ClearUserChannel (121) empties stack.
+        assert_eq!(
+            send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                dom_sess,
+                &mut mem,
+                &build_domain_req_with_in_objects(dom_af_id, 122, &[], &[s1_id]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                dom_sess,
+                &mut mem,
+                &build_domain_req(
+                    false,
+                    &[],
+                    CmifDomainCommand::SendMessage,
+                    dom_af_id,
+                    121,
+                    &[]
+                ),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                dom_sess,
+                &mut mem,
+                &build_domain_req(
+                    false,
+                    &[],
+                    CmifDomainCommand::SendMessage,
+                    dom_af_id,
+                    1,
+                    &1_u32.to_le_bytes(),
+                ),
+            )
+            .result,
+            ResultCode::AM_NO_DATA_IN_CHANNEL
+        );
+
+        // Channel capacity cap enforced.
+        {
+            let mut guard = state.lock().expect("lock");
+            for _ in 0..MAX_APPLET_CHANNEL_ITEMS {
+                guard.user_channel.push(vec![0u8; 1]);
+            }
+        }
+        assert_eq!(
+            send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                dom_sess,
+                &mut mem,
+                &build_domain_req_with_in_objects(dom_af_id, 122, &[], &[s1_id]),
+            )
+            .result,
+            ResultCode::KERNEL_OUT_OF_RESOURCE
+        );
+
+        // Closing domain session releases all 4 owned KEvents on IApplicationFunctions.
+        router.reclaim_session(&mut kernel, dom_sess);
+        for oh in ev_objs {
+            assert_eq!(kernel.service_ref_count(oh), 0);
+        }
     }
 }

@@ -22,12 +22,14 @@ pub use aoc::{
     AOC_APPLICATION_RECORD_NOT_FOUND, AOC_MANAGER_COMMANDS, AddOnContentManager, aoc_base_title_id,
 };
 pub use applet::{
-    AUDIO_CONTROLLER_COMMANDS, AllSystemAppletProxiesService, AppletNotificationFlags,
-    AppletPerformanceMode, AppletState, ApplicationFunctions, ApplicationProxy,
-    ApplicationProxyService, AudioController, CommonStateGetter, DEFAULT_MAIN_APPLET_VOLUME,
-    DEFAULT_SESSION_ARUID, EmptyAppletSubInterface, FocusHandlingMode, FocusState,
-    LOCK_ACCESSOR_COMMANDS, LockAccessor, MAX_ALLOWED_VOLUME, MIN_ALLOWED_VOLUME, OperationMode,
-    PLATFORM_REGION_GLOBAL, SelfController, WindowController,
+    AM_INVALID_OFFSET, AUDIO_CONTROLLER_COMMANDS, AllSystemAppletProxiesService,
+    AppletNotificationFlags, AppletPerformanceMode, AppletState, AppletStorage,
+    ApplicationFunctions, ApplicationProxy, ApplicationProxyService, AudioController,
+    CommonStateGetter, DEFAULT_MAIN_APPLET_VOLUME, DEFAULT_SESSION_ARUID, EmptyAppletSubInterface,
+    FocusHandlingMode, FocusState, LIBRARY_APPLET_CREATOR_COMMANDS, LOCK_ACCESSOR_COMMANDS,
+    LibraryAppletCreator, LockAccessor, MAX_ALLOWED_VOLUME, MAX_APPLET_CHANNEL_ITEMS,
+    MAX_APPLET_STORAGE_BYTES, MIN_ALLOWED_VOLUME, OperationMode, PLATFORM_REGION_GLOBAL,
+    STORAGE_ACCESSOR_COMMANDS, STORAGE_COMMANDS, SelfController, StorageAccessor, WindowController,
 };
 pub use csrng::{CSRNG_COMMANDS, CsrngService, CsrngState, DEFAULT_CSRNG_SEED};
 pub use fsp_srv::{
@@ -730,7 +732,13 @@ mod tests {
                 applet::APPLICATION_FUNCTIONS_COMMANDS,
             ),
             ("am::IAudioController", applet::AUDIO_CONTROLLER_COMMANDS),
+            (
+                "am::ILibraryAppletCreator",
+                applet::LIBRARY_APPLET_CREATOR_COMMANDS,
+            ),
             ("am::ILockAccessor", applet::LOCK_ACCESSOR_COMMANDS),
+            ("am::IStorage", applet::STORAGE_COMMANDS),
+            ("am::IStorageAccessor", applet::STORAGE_ACCESSOR_COMMANDS),
             ("hid::IHidServer", hid::HID_SERVER_COMMANDS),
             ("hid::IAppletResource", hid::HID_APPLET_RESOURCE_COMMANDS),
             ("apm::IManager", stubs::APM_MANAGER_COMMANDS),
@@ -1003,6 +1011,27 @@ mod tests {
                 "appletOE",
                 "am::ILockAccessor",
                 applet::LOCK_ACCESSOR_COMMANDS,
+            ),
+            (
+                Box::new(LibraryAppletCreator::new("appletOE")),
+                "appletOE",
+                "am::ILibraryAppletCreator",
+                applet::LIBRARY_APPLET_CREATOR_COMMANDS,
+            ),
+            (
+                Box::new(AppletStorage::from_data("appletOE", vec![0u8; 4])),
+                "appletOE",
+                "am::IStorage",
+                applet::STORAGE_COMMANDS,
+            ),
+            (
+                Box::new(StorageAccessor::new(
+                    "appletOE",
+                    Arc::new(Mutex::new(vec![0u8; 4])),
+                )),
+                "appletOE",
+                "am::IStorageAccessor",
+                applet::STORAGE_ACCESSOR_COMMANDS,
             ),
             (
                 Box::new(HidServer::new()),

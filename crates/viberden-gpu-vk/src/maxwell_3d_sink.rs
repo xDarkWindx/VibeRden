@@ -992,9 +992,9 @@ pub fn read_rt_pixels_from_bus(
 enum MaxwellZetaFormat {
     /// `0x0A`: `Z32_FLOAT` (4 B/px, depth only).
     Z32Float,
-    /// `0x14`: `Z24_UNORM_S8_UINT` (4 B/px, bits `[23:0]` depth, `[31:24]` stencil).
+    /// `0x14`: `Z24_UNORM_S8_UINT` (4 B/px, NVIDIA MSB->LSB: bits `[7:0]` / byte `0` stencil, `[31:8]` / bytes `[1..4]` depth).
     Z24UnormS8Uint,
-    /// `0x16`: `S8Z24_UNORM` (4 B/px, bits `[7:0]` stencil, `[31:8]` depth).
+    /// `0x16`: `S8Z24_UNORM` (4 B/px, NVIDIA MSB->LSB: bits `[23:0]` / bytes `[0..3]` depth, `[31:24]` / byte `3` stencil).
     S8Z24Unorm,
     /// `0x17`: `S8_UINT` (1 B/px, stencil only).
     S8Uint,
@@ -1247,10 +1247,10 @@ fn unpack_zeta_depth_stencil(
                     .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_zeta_size_mismatch"))?;
                 let word = u32::from_le_bytes(bytes);
                 if let Some(d) = depth_out.as_mut() {
-                    d.extend_from_slice(&z24_to_f32(word).to_le_bytes());
+                    d.extend_from_slice(&z24_to_f32(word >> 8).to_le_bytes());
                 }
                 if let Some(s) = stencil_out.as_mut() {
-                    s.push(bytes[3]);
+                    s.push(bytes[0]);
                 }
             }
             MaxwellZetaFormat::S8Z24Unorm => {
@@ -1259,10 +1259,10 @@ fn unpack_zeta_depth_stencil(
                     .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_zeta_size_mismatch"))?;
                 let word = u32::from_le_bytes(bytes);
                 if let Some(d) = depth_out.as_mut() {
-                    d.extend_from_slice(&z24_to_f32(word >> 8).to_le_bytes());
+                    d.extend_from_slice(&z24_to_f32(word).to_le_bytes());
                 }
                 if let Some(s) = stencil_out.as_mut() {
-                    s.push(bytes[0]);
+                    s.push(bytes[3]);
                 }
             }
             MaxwellZetaFormat::S8Uint => {
@@ -1296,21 +1296,6 @@ fn write_zeta_pixel_ds(
             }
         }
         MaxwellZetaFormat::Z24UnormS8Uint => {
-            if let Some(d) = depth_f32 {
-                let [z0, z1, z2, _] = f32_to_z24(f32::from_le_bytes(d)).to_le_bytes();
-                let dst_z = dst
-                    .get_mut(0..3)
-                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_zeta_size_mismatch"))?;
-                dst_z.copy_from_slice(&[z0, z1, z2]);
-            }
-            if let Some(s) = stencil_u8 {
-                let dst_s = dst
-                    .get_mut(3)
-                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_zeta_size_mismatch"))?;
-                *dst_s = s;
-            }
-        }
-        MaxwellZetaFormat::S8Z24Unorm => {
             if let Some(s) = stencil_u8 {
                 let dst_s = dst
                     .first_mut()
@@ -1323,6 +1308,21 @@ fn write_zeta_pixel_ds(
                     .get_mut(1..4)
                     .ok_or(GpuExecError::InvalidSurface("maxwell3d_zeta_size_mismatch"))?;
                 dst_z.copy_from_slice(&[z0, z1, z2]);
+            }
+        }
+        MaxwellZetaFormat::S8Z24Unorm => {
+            if let Some(d) = depth_f32 {
+                let [z0, z1, z2, _] = f32_to_z24(f32::from_le_bytes(d)).to_le_bytes();
+                let dst_z = dst
+                    .get_mut(0..3)
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_zeta_size_mismatch"))?;
+                dst_z.copy_from_slice(&[z0, z1, z2]);
+            }
+            if let Some(s) = stencil_u8 {
+                let dst_s = dst
+                    .get_mut(3)
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_zeta_size_mismatch"))?;
+                *dst_s = s;
             }
         }
         MaxwellZetaFormat::S8Uint => {
@@ -9127,7 +9127,7 @@ mod tests {
 
     #[test]
     fn zeta_ds_pack_unpack_and_capability_guards() {
-        // Z24UnormS8Uint (0x14): depth in [23:0], stencil in [31:24].
+        // Z24UnormS8Uint (0x14, NVIDIA MSB->LSB): stencil in [7:0] (byte 0), depth in [31:8] (bytes 1..4).
         let mut z24s8 = vec![0u8; 8];
         apply_zeta_clear_rect_ds(
             MaxwellZetaFormat::Z24UnormS8Uint,
@@ -9138,6 +9138,8 @@ mod tests {
             Some(0x3C),
         )
         .unwrap();
+        assert_eq!(z24s8[0], 0x3C);
+        assert_eq!(z24s8[4], 0x3C);
         let (d, s) =
             unpack_zeta_depth_stencil(MaxwellZetaFormat::Z24UnormS8Uint, &z24s8, true, true)
                 .unwrap();
@@ -9151,13 +9153,15 @@ mod tests {
             Some(&[0x11, 0x22]),
         )
         .unwrap();
+        assert_eq!(z24s8[0], 0x11);
+        assert_eq!(z24s8[4], 0x22);
         let (d2, s2) =
             unpack_zeta_depth_stencil(MaxwellZetaFormat::Z24UnormS8Uint, &z24s8, true, true)
                 .unwrap();
         assert_eq!(s2.as_deref(), Some(&[0x11, 0x22][..]));
         assert_eq!(d2, d);
 
-        // S8Z24Unorm (0x16): stencil in [7:0], depth in [31:8].
+        // S8Z24Unorm (0x16, NVIDIA MSB->LSB): depth in [23:0] (bytes 0..3), stencil in [31:24] (byte 3).
         assert_eq!(
             MaxwellZetaFormat::from_raw(0x16),
             Ok(MaxwellZetaFormat::S8Z24Unorm)
@@ -9172,8 +9176,8 @@ mod tests {
             Some(0x9E),
         )
         .unwrap();
-        assert_eq!(s8z24[0], 0x9E);
-        assert_eq!(&s8z24[1..4], &[0xFF, 0xFF, 0xFF]);
+        assert_eq!(&s8z24[0..3], &[0xFF, 0xFF, 0xFF]);
+        assert_eq!(s8z24[3], 0x9E);
         let (ds16, ss16) =
             unpack_zeta_depth_stencil(MaxwellZetaFormat::S8Z24Unorm, &s8z24, true, true).unwrap();
         assert_eq!(ss16.as_deref(), Some(&[0x9E][..]));
@@ -9188,7 +9192,7 @@ mod tests {
             Some(&[0x5A]),
         )
         .unwrap();
-        assert_eq!(s8z24, vec![0x5A, 0x00, 0x00, 0x00]);
+        assert_eq!(s8z24, vec![0x00, 0x00, 0x00, 0x5A]);
 
         // S8Uint (0x17): stencil only.
         let mut s8 = vec![0u8; 2];
@@ -9418,8 +9422,11 @@ mod tests {
             &mut sink,
         )
         .unwrap();
-        assert_eq!(bus.read_bytes(zeta_va + 3, 1), vec![0x05]);
-        assert_eq!(bus.read_bytes(zeta_va + 5 * 4 + 3, 1), vec![0x02]);
+        assert_eq!(bus.read_bytes(zeta_va, 4), vec![0x05, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(
+            bus.read_bytes(zeta_va + 5 * 4, 4),
+            vec![0x02, 0xFF, 0xFF, 0xFF]
+        );
 
         // 3) Front-facing (CCW) red draw: front func=Equal(0x202), ref=0x05, func_mask=0x0F,
         //    write_mask=0xFF, op_zpass=IncrementAndClamp(4). Left passes (5->6), right fails (2).
@@ -9465,8 +9472,14 @@ mod tests {
         .unwrap();
         assert_eq!(bus.read_bytes(rt_va + (8 + 1) * 4, 4), vec![255, 0, 0, 255]);
         assert_eq!(bus.read_bytes(rt_va + (8 + 6) * 4, 4), vec![0, 0, 0, 255]);
-        assert_eq!(bus.read_bytes(zeta_va + (8 + 1) * 4 + 3, 1), vec![0x06]);
-        assert_eq!(bus.read_bytes(zeta_va + (8 + 6) * 4 + 3, 1), vec![0x02]);
+        assert_eq!(
+            bus.read_bytes(zeta_va + (8 + 1) * 4, 4),
+            vec![0x06, 0xFF, 0xFF, 0xFF]
+        );
+        assert_eq!(
+            bus.read_bytes(zeta_va + (8 + 6) * 4, 4),
+            vec![0x02, 0xFF, 0xFF, 0xFF]
+        );
 
         // 4) Back-facing (CW) green draw: two-sided back func=Equal(0x202), ref=0x02,
         //    op_zpass=DecrementAndWrap(8). Right passes (2->1) and turns green; left stays red/6.
@@ -9502,8 +9515,14 @@ mod tests {
         .unwrap();
         assert_eq!(bus.read_bytes(rt_va + (8 + 1) * 4, 4), vec![255, 0, 0, 255]);
         assert_eq!(bus.read_bytes(rt_va + (8 + 6) * 4, 4), vec![0, 255, 0, 255]);
-        assert_eq!(bus.read_bytes(zeta_va + (8 + 1) * 4 + 3, 1), vec![0x06]);
-        assert_eq!(bus.read_bytes(zeta_va + (8 + 6) * 4 + 3, 1), vec![0x01]);
+        assert_eq!(
+            bus.read_bytes(zeta_va + (8 + 1) * 4, 4),
+            vec![0x06, 0xFF, 0xFF, 0xFF]
+        );
+        assert_eq!(
+            bus.read_bytes(zeta_va + (8 + 6) * 4, 4),
+            vec![0x01, 0xFF, 0xFF, 0xFF]
+        );
 
         // Part B: Z32_FLOAT_X24S8_UINT (0x19) preserves [5..8] padding and updates stencil via Replace + write_mask.
         let mut z19_init = vec![0u8; 8 * 4 * 8];

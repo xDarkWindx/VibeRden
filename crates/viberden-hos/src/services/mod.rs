@@ -49,10 +49,10 @@ pub use stubs::{
 };
 pub use time::{
     CLOCK_SNAPSHOT_SIZE, DEFAULT_BASE_POSIX_SECS, LOCATION_NAME_SIZE, RULE_VERSION_SIZE,
-    SESSION_CLOCK_SOURCE_ID, SessionClock, SteadyClock, SystemClock, TIME_SHARED_MEMORY_SIZE,
-    TIME_ZONE_LOCATION_NAMES, TIME_ZONE_RULE_SIZE, TIME_ZONE_RULE_VERSION, TimeServiceKind,
-    TimeStaticService, TimeZoneService, encode_utc_time_zone_rule, posix_to_utc_calendar_bytes,
-    utc_calendar_bytes_to_posix,
+    SESSION_CLOCK_SOURCE_ID, SessionClock, SteadyClock, SystemClock, SystemClockState,
+    TIME_SHARED_MEMORY_SIZE, TIME_ZONE_LOCATION_NAMES, TIME_ZONE_RULE_SIZE, TIME_ZONE_RULE_VERSION,
+    TimeServiceKind, TimeStaticService, TimeZoneService, encode_utc_time_zone_rule,
+    posix_to_utc_calendar_bytes, utc_calendar_bytes_to_posix,
 };
 pub use vi::{
     APPLICATION_DISPLAY_SERVICE_COMMANDS, ApplicationDisplayService, BUFFER_HISTORY_CAPACITY,
@@ -125,8 +125,8 @@ impl ServiceSet {
 
     /// Returns the deterministic [`SessionClock`] owned by this session.
     #[must_use]
-    pub const fn clock(&self) -> SessionClock {
-        self.clock
+    pub fn clock(&self) -> SessionClock {
+        self.clock.clone()
     }
 
     /// Returns a shared handle to the per-session [`OpenDirTracker`].
@@ -188,15 +188,26 @@ impl ServiceSet {
             Box::new(SettingsServer::with_config(lang, region))
         })?;
 
-        let clock = self.clock;
+        let clock_u = self.clock.clone();
         registry.register("time:u", move || {
-            Box::new(TimeStaticService::new(TimeServiceKind::User, clock))
+            Box::new(TimeStaticService::new(
+                TimeServiceKind::User,
+                clock_u.clone(),
+            ))
         })?;
+        let clock_a = self.clock.clone();
         registry.register("time:a", move || {
-            Box::new(TimeStaticService::new(TimeServiceKind::Admin, clock))
+            Box::new(TimeStaticService::new(
+                TimeServiceKind::Admin,
+                clock_a.clone(),
+            ))
         })?;
+        let clock_s = self.clock.clone();
         registry.register("time:s", move || {
-            Box::new(TimeStaticService::new(TimeServiceKind::System, clock))
+            Box::new(TimeStaticService::new(
+                TimeServiceKind::System,
+                clock_s.clone(),
+            ))
         })?;
 
         let oe_state = Arc::clone(&self.applet_state);
@@ -863,25 +874,31 @@ mod tests {
                 set::SET_COMMANDS,
             ),
             (
-                Box::new(TimeStaticService::new(TimeServiceKind::User, clock)),
+                Box::new(TimeStaticService::new(TimeServiceKind::User, clock.clone())),
                 "time:u",
                 "time::IStaticService",
                 time::TIME_STATIC_COMMANDS,
             ),
             (
-                Box::new(TimeStaticService::new(TimeServiceKind::Admin, clock)),
+                Box::new(TimeStaticService::new(
+                    TimeServiceKind::Admin,
+                    clock.clone(),
+                )),
                 "time:a",
                 "time::IStaticService",
                 time::TIME_STATIC_COMMANDS,
             ),
             (
-                Box::new(TimeStaticService::new(TimeServiceKind::System, clock)),
+                Box::new(TimeStaticService::new(
+                    TimeServiceKind::System,
+                    clock.clone(),
+                )),
                 "time:s",
                 "time::IStaticService",
                 time::TIME_STATIC_COMMANDS,
             ),
             (
-                Box::new(SystemClock::new(TimeServiceKind::User, clock)),
+                Box::new(SystemClock::new(TimeServiceKind::User, clock.clone())),
                 "time:u",
                 "time::ISystemClock",
                 time::TIME_SYSTEM_CLOCK_COMMANDS,

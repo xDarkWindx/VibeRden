@@ -5,12 +5,11 @@
 //! All `ash::vk::*` handles remain private or `pub(crate)`; every `unsafe` block holds at most
 //! one Vulkan operation with an explicit `// SAFETY:` invariant.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::marker::PhantomData;
 use std::ops::BitOr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use ash::vk::{
     self, AccessFlags as Acc, BufferUsageFlags as BufUse, ImageLayout as Lay,
@@ -30,6 +29,7 @@ use crate::cmd_ops::{
     wait_timeline_semaphore_raw,
 };
 use crate::context_probe::vk_err;
+use crate::maxwell_3d_pool::PipelineCompilePool;
 use crate::resources::{VkBufferEntry, create_2d_image_and_mem, dev_handles};
 use crate::shaders::validate_spirv_words;
 use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
@@ -398,7 +398,6 @@ struct MaxwellColorTarget {
     view: vk::ImageView,
     width: u32,
     height: u32,
-    format: PixelFormat,
     vk_format: vk::Format,
     layout: Lay,
     initialized: bool,
@@ -432,7 +431,6 @@ impl MaxwellColorTarget {
             view,
             width,
             height,
-            format,
             vk_format,
             layout: Lay::UNDEFINED,
             initialized: false,
@@ -986,10 +984,7 @@ pub struct Maxwell3dVkSession {
     context: Option<VkHeadlessContext>,
     target: Option<MaxwellColorTarget>,
     vk_pipeline_cache: vk::PipelineCache,
-    translate_config: TranslateConfig,
-    pipelines: Mutex<HashMap<Maxwell3dPipelineKey, Arc<Maxwell3dVkPipeline>>>,
-    cache_hits: AtomicU64,
-    cache_misses: AtomicU64,
+    pool: PipelineCompilePool,
     fence_seq: GpuFenceSeq,
     _not_send_or_sync: PhantomData<*const ()>,
 }
@@ -1008,35 +1003,66 @@ impl Maxwell3dVkSession {
                     return Err(e);
                 }
             };
+        let pool = match PipelineCompilePool::new(
+            dev.clone(),
+            vk_pipeline_cache,
+            config.format,
+            config.translate_config,
+            config.async_compile,
+            config.worker_threads,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                // SAFETY: Pool initialization failed; no pipelines or workers reference `vk_pipeline_cache`.
+                unsafe { dev.destroy_pipeline_cache(vk_pipeline_cache, None) };
+                target.destroy(dev);
+                return Err(e);
+            }
+        };
         Ok(Self {
             context: Some(context),
             target: Some(target),
             vk_pipeline_cache,
-            translate_config: config.translate_config,
-            pipelines: Mutex::new(HashMap::new()),
-            cache_hits: AtomicU64::new(0),
-            cache_misses: AtomicU64::new(0),
+            pool,
             fence_seq: GpuFenceSeq::ZERO,
             _not_send_or_sync: PhantomData,
         })
     }
 
     #[must_use]
+    pub const fn async_compile_mode(&self) -> AsyncPipelineCompileMode {
+        self.pool.mode()
+    }
+
+    #[must_use]
     pub fn pipeline_cache_hits(&self) -> u64 {
-        self.cache_hits.load(Ordering::Relaxed)
+        self.pool.cache_hits()
     }
 
     #[must_use]
     pub fn pipeline_cache_misses(&self) -> u64 {
-        self.cache_misses.load(Ordering::Relaxed)
+        self.pool.cache_misses()
+    }
+
+    #[must_use]
+    pub fn async_prefetches_completed(&self) -> u64 {
+        self.pool.async_prefetches_completed()
+    }
+
+    #[must_use]
+    pub fn async_waits_on_inflight(&self) -> u64 {
+        self.pool.async_waits_on_inflight()
     }
 
     #[must_use]
     pub fn pipeline_cache_len(&self) -> usize {
-        self.pipelines
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
+        self.pool.ready_pipeline_count()
+    }
+
+    /// Enqueues a non-blocking background pipeline compilation when `async_pipeline_compile=graphics`.
+    pub fn prefetch_pipeline(&self, req: PipelineCompileRequest) -> Res<()> {
+        let _ = self.context.as_ref().ok_or_else(finished_err)?;
+        self.pool.prefetch(req)
     }
 
     /// Exports the driver `VkPipelineCache` binary blob for future disk-cache persistence.
@@ -1061,55 +1087,9 @@ impl Maxwell3dVkSession {
         topology: Maxwell3dTopology,
         vertex_layout: &Maxwell3dVertexLayout,
     ) -> Res<Arc<Maxwell3dVkPipeline>> {
-        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-        let target = self.target.as_ref().ok_or_else(finished_err)?;
-        let key = compute_pipeline_key(
-            vs_bytecode,
-            fs_bytecode,
-            target.format,
-            topology,
-            vertex_layout,
-            &self.translate_config,
-        )?;
-        {
-            let guard = self
-                .pipelines
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(existing) = guard.get(&key) {
-                self.cache_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(Arc::clone(existing));
-            }
-        }
-        // Compile outside the cache mutex so no lock is ever held across translation or driver compile.
-        let (_, dev) = dev_handles(ctx)?;
-        let compiled = Arc::new(compile_maxwell_pipeline_unlocked(
-            dev,
-            self.vk_pipeline_cache,
-            &CompilePipelineInputs {
-                vs_bytecode,
-                fs_bytecode,
-                target_format: target.format,
-                topology,
-                vertex_layout,
-                translate_config: &self.translate_config,
-            },
-        )?);
-        let mut guard = self
-            .pipelines
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(existing) = guard.get(&key) {
-            let existing = Arc::clone(existing);
-            drop(guard);
-            compiled.destroy(dev);
-            self.cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(existing);
-        }
-        guard.insert(key, Arc::clone(&compiled));
-        drop(guard);
-        self.cache_misses.fetch_add(1, Ordering::Relaxed);
-        Ok(compiled)
+        let _ = self.context.as_ref().ok_or_else(finished_err)?;
+        self.pool
+            .get_or_compile(vs_bytecode, fs_bytecode, topology, vertex_layout)
     }
 
     fn begin_command_buffer(&self) -> Res<vk::CommandBuffer> {
@@ -1502,6 +1482,8 @@ impl Maxwell3dVkSession {
     }
 
     fn destroy_child_handles(&mut self) -> WaitOutcome {
+        // Strictly join all background compile workers BEFORE touching any Vulkan handles.
+        self.pool.shutdown_workers();
         let Some(ctx) = self.context.as_ref() else {
             return WaitOutcome::Completed;
         };
@@ -1513,19 +1495,10 @@ impl Maxwell3dVkSession {
         if matches!(outcome, WaitOutcome::StillInFlight(_)) {
             return outcome;
         }
-        let cached: Vec<Arc<Maxwell3dVkPipeline>> = {
-            let mut guard = self
-                .pipelines
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            guard.drain().map(|(_, p)| p).collect()
-        };
-        for pipe in cached {
-            pipe.destroy(dev);
-        }
+        self.pool.destroy_cached_pipelines(dev);
         if self.vk_pipeline_cache != vk::PipelineCache::null() {
             let cache = std::mem::replace(&mut self.vk_pipeline_cache, vk::PipelineCache::null());
-            // SAFETY: Device is idle and all pipelines have been destroyed.
+            // SAFETY: Device is idle, all workers are joined, and all pipelines are destroyed.
             unsafe { dev.destroy_pipeline_cache(cache, None) };
         }
         if let Some(target) = self.target.take() {
@@ -1582,6 +1555,9 @@ impl Drop for Maxwell3dVkSession {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
     use viberden_gpu_core::PixelFormat;
     use viberden_policy::PolicySet;
     use viberden_shader::frontend::maxwell::pack_bundles;
@@ -1590,7 +1566,7 @@ mod tests {
     use super::{
         AsyncPipelineCompileMode, Maxwell3dDrawDesc, Maxwell3dIndexType, Maxwell3dScissor,
         Maxwell3dSessionConfig, Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat,
-        Maxwell3dVertexLayout, Maxwell3dViewport, Maxwell3dVkSession,
+        Maxwell3dVertexLayout, Maxwell3dViewport, Maxwell3dVkSession, PipelineCompileRequest,
     };
     use crate::{VkBackendError, VkHeadlessConfig, VkHeadlessContext};
 
@@ -2162,5 +2138,154 @@ mod tests {
             AsyncPipelineCompileMode::from_policy_set(&async_gfx),
             AsyncPipelineCompileMode::Graphics
         );
+    }
+
+    fn new_async_session(width: u32, height: u32) -> Maxwell3dVkSession {
+        let policies = PolicySet::resolve(&[], Some("async_pipeline_compile=graphics")).effective;
+        let cfg = Maxwell3dSessionConfig::from_policy_set(
+            width,
+            height,
+            PixelFormat::Rgba8Unorm,
+            &policies,
+        );
+        Maxwell3dVkSession::new(val_ctx(), &cfg).unwrap()
+    }
+
+    #[test]
+    fn rtx_async_prefetch_pipeline_hits_cache_and_renders_exact_pixels() {
+        let mut session = new_async_session(16, 16);
+        assert_eq!(
+            session.async_compile_mode(),
+            AsyncPipelineCompileMode::Graphics
+        );
+        session.clear_color([0.0, 0.0, 0.0, 1.0]).unwrap();
+
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(0.0, 1.0, 1.0, 1.0);
+        let layout = pos_only_layout();
+        session
+            .prefetch_pipeline(PipelineCompileRequest {
+                vs_bytecode: vs.clone(),
+                fs_bytecode: fs.clone(),
+                topology: Maxwell3dTopology::TriangleList,
+                vertex_layout: layout.clone(),
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.async_prefetches_completed() < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            session.async_prefetches_completed() >= 1,
+            "background worker must complete prefetched Maxwell pipeline"
+        );
+
+        let verts = encode_f32s(&[
+            -1.0, -1.0, 0.0, 1.0, //
+            3.0, -1.0, 0.0, 1.0, //
+            -1.0, 3.0, 0.0, 1.0, //
+        ]);
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_data: &verts,
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
+            scissor: Maxwell3dScissor::full_target(16, 16),
+        };
+        session.draw_arrays(&desc, 3, 0).unwrap();
+        assert!(session.pipeline_cache_hits() >= 1);
+        assert_eq!(session.pipeline_cache_misses(), 0);
+
+        let rgba = session.readback_rgba().unwrap();
+        assert_eq!(pixel_at(&rgba, 16, 8, 8), [0, 255, 255, 255]);
+        assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_async_prefetch_deduplicates_inflight_and_never_drops_draw() {
+        let mut session = new_async_session(16, 16);
+        session.clear_color([0.0, 0.0, 0.0, 1.0]).unwrap();
+
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(1.0, 0.0, 1.0, 1.0);
+        let layout = pos_only_layout();
+        let req = PipelineCompileRequest {
+            vs_bytecode: vs.clone(),
+            fs_bytecode: fs.clone(),
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: layout.clone(),
+        };
+        // Duplicate prefetches + immediate draw on the same key must compile once and never drop.
+        session.prefetch_pipeline(req.clone()).unwrap();
+        session.prefetch_pipeline(req).unwrap();
+
+        let verts = encode_f32s(&[
+            -1.0, -1.0, 0.0, 1.0, //
+            3.0, -1.0, 0.0, 1.0, //
+            -1.0, 3.0, 0.0, 1.0, //
+        ]);
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_data: &verts,
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
+            scissor: Maxwell3dScissor::full_target(16, 16),
+        };
+        session.draw_arrays(&desc, 3, 0).unwrap();
+        assert_eq!(session.pipeline_cache_len(), 1);
+        assert!(session.async_prefetches_completed() <= 1);
+        assert!(
+            session.pipeline_cache_hits() + session.async_waits_on_inflight() >= 1,
+            "draw must either hit prefetched pipeline or wait on its in-flight condvar"
+        );
+
+        let rgba = session.readback_rgba().unwrap();
+        assert_eq!(pixel_at(&rgba, 16, 8, 8), [255, 0, 255, 255]);
+        assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_async_clean_drop_and_finish_while_prefetches_in_flight_zero_leaks() {
+        let vs = vs_passthrough_pos();
+        let layout = pos_only_layout();
+
+        // 1. Implicit Drop while 6 distinct prefetches are in flight.
+        {
+            let session = new_async_session(16, 16);
+            for i in 0..6u8 {
+                let r = f32::from(i) / 6.0;
+                session
+                    .prefetch_pipeline(PipelineCompileRequest {
+                        vs_bytecode: vs.clone(),
+                        fs_bytecode: fs_solid_color(r, 0.25, 0.75, 1.0),
+                        topology: Maxwell3dTopology::TriangleList,
+                        vertex_layout: layout.clone(),
+                    })
+                    .unwrap();
+            }
+        }
+
+        // 2. Explicit finish() while 6 distinct prefetches are in flight -> 0 validation errors/leaks.
+        let session = new_async_session(16, 16);
+        for i in 0..6u8 {
+            let g = f32::from(i) / 6.0;
+            session
+                .prefetch_pipeline(PipelineCompileRequest {
+                    vs_bytecode: vs.clone(),
+                    fs_bytecode: fs_solid_color(0.5, g, 0.25, 1.0),
+                    topology: Maxwell3dTopology::TriangleList,
+                    vertex_layout: layout.clone(),
+                })
+                .unwrap();
+        }
+        let report = session.finish().unwrap();
+        assert_eq!(report.error_count, 0);
     }
 }

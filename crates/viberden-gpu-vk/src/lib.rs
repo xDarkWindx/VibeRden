@@ -9,6 +9,7 @@ pub(crate) mod context_probe;
 pub mod device_policy;
 pub mod headless;
 pub mod maxwell_3d;
+pub(crate) mod maxwell_3d_pool;
 pub mod recorder;
 pub(crate) mod resources;
 pub mod seams;

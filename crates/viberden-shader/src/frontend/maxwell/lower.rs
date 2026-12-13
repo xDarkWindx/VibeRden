@@ -377,7 +377,7 @@ impl<'a> LowerCtx<'a> {
         self.write_u32(reg, bits, guard);
     }
 
-    fn write_pred(&mut self, index: u8, val: ValueId, guard: Option<ValueId>) {
+    pub(super) fn write_pred(&mut self, index: u8, val: ValueId, guard: Option<ValueId>) {
         if index >= PRED_PT {
             return;
         }
@@ -503,7 +503,12 @@ impl<'a> LowerCtx<'a> {
         self.emit(Some(IrType::F32), Inst::ConstF32(bits))
     }
 
-    fn combine_pred(
+    pub(super) fn read_imm32_u32(&mut self, raw: u64) -> ValueId {
+        let imm = u32::try_from((raw >> 20) & 0xFFFF_FFFF).unwrap_or(0);
+        self.const_u32(imm)
+    }
+
+    pub(super) fn combine_pred(
         &mut self,
         a: ValueId,
         b: ValueId,
@@ -753,24 +758,15 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
-    fn lower_iadd(
+    pub(super) fn lower_iadd_core(
         &mut self,
-        raw: u64,
-        mut op_b: ValueId,
+        dest: u8,
+        (mut op_a, mut op_b): (ValueId, ValueId),
+        neg_a: bool,
+        neg_b: bool,
+        po: bool,
         guard: Option<ValueId>,
-        offset: u32,
-    ) -> Result<(), ShaderError> {
-        if ((raw >> 43) & 1) != 0 || ((raw >> 47) & 1) != 0 || ((raw >> 50) & 1) != 0 {
-            return Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "IADD X/CC/SAT not supported",
-            });
-        }
-        let dest = reg_field(raw, 0);
-        let mut op_a = self.read_u32(reg_field(raw, 8));
-        let neg_b = ((raw >> 48) & 1) != 0;
-        let neg_a = ((raw >> 49) & 1) != 0;
-        let po = neg_a && neg_b;
+    ) {
         let zero = self.const_u32(0);
         if !po && neg_b {
             op_b = self.emit(Some(IrType::U32), Inst::ISub(zero, op_b));
@@ -784,6 +780,27 @@ impl<'a> LowerCtx<'a> {
             res = self.emit(Some(IrType::U32), Inst::IAdd(res, one));
         }
         self.write_u32(dest, res, guard);
+    }
+
+    fn lower_iadd(
+        &mut self,
+        raw: u64,
+        op_b: ValueId,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        if ((raw >> 43) & 1) != 0 || ((raw >> 47) & 1) != 0 || ((raw >> 50) & 1) != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "IADD X/CC/SAT not supported",
+            });
+        }
+        let dest = reg_field(raw, 0);
+        let op_a = self.read_u32(reg_field(raw, 8));
+        let neg_b = ((raw >> 48) & 1) != 0;
+        let neg_a = ((raw >> 49) & 1) != 0;
+        let po = neg_a && neg_b;
+        self.lower_iadd_core(dest, (op_a, op_b), neg_a, neg_b, po, guard);
         Ok(())
     }
 
@@ -819,10 +836,34 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
+    pub(super) fn lower_lop_core(
+        &mut self,
+        dest: u8,
+        (mut op_a, mut op_b): (ValueId, ValueId),
+        inv_a: bool,
+        inv_b: bool,
+        bit_op: u64,
+        guard: Option<ValueId>,
+    ) {
+        if inv_a {
+            op_a = self.emit(Some(IrType::U32), Inst::BitNot(op_a));
+        }
+        if inv_b {
+            op_b = self.emit(Some(IrType::U32), Inst::BitNot(op_b));
+        }
+        let res = match bit_op {
+            0 => self.emit(Some(IrType::U32), Inst::BitAnd(op_a, op_b)),
+            1 => self.emit(Some(IrType::U32), Inst::BitOr(op_a, op_b)),
+            2 => self.emit(Some(IrType::U32), Inst::BitXor(op_a, op_b)),
+            _ => op_b,
+        };
+        self.write_u32(dest, res, guard);
+    }
+
     fn lower_lop(
         &mut self,
         raw: u64,
-        mut op_b: ValueId,
+        op_b: ValueId,
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
@@ -833,20 +874,11 @@ impl<'a> LowerCtx<'a> {
             });
         }
         let dest = reg_field(raw, 0);
-        let mut op_a = self.read_u32(reg_field(raw, 8));
-        if ((raw >> 39) & 1) != 0 {
-            op_a = self.emit(Some(IrType::U32), Inst::BitNot(op_a));
-        }
-        if ((raw >> 40) & 1) != 0 {
-            op_b = self.emit(Some(IrType::U32), Inst::BitNot(op_b));
-        }
-        let res = match (raw >> 41) & 3 {
-            0 => self.emit(Some(IrType::U32), Inst::BitAnd(op_a, op_b)),
-            1 => self.emit(Some(IrType::U32), Inst::BitOr(op_a, op_b)),
-            2 => self.emit(Some(IrType::U32), Inst::BitXor(op_a, op_b)),
-            _ => op_b,
-        };
-        self.write_u32(dest, res, guard);
+        let op_a = self.read_u32(reg_field(raw, 8));
+        let inv_a = ((raw >> 39) & 1) != 0;
+        let inv_b = ((raw >> 40) & 1) != 0;
+        let bit_op = (raw >> 41) & 3;
+        self.lower_lop_core(dest, (op_a, op_b), inv_a, inv_b, bit_op, guard);
         Ok(())
     }
 
@@ -942,24 +974,14 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
-    fn lower_isetp(
+    pub(super) fn eval_int_cmp(
         &mut self,
-        raw: u64,
+        op_a: ValueId,
         op_b: ValueId,
-        guard: Option<ValueId>,
-        offset: u32,
-    ) -> Result<(), ShaderError> {
-        if ((raw >> 43) & 1) != 0 {
-            return Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "ISETP extended carry not supported",
-            });
-        }
-        let dest_b = u8::try_from(raw & 7).unwrap_or(PRED_PT);
-        let dest_a = u8::try_from((raw >> 3) & 7).unwrap_or(PRED_PT);
-        let op_a = self.read_u32(reg_field(raw, 8));
-        let signed = ((raw >> 48) & 1) != 0;
-        let cmp_val = match (raw >> 49) & 7 {
+        compare_op: u64,
+        signed: bool,
+    ) -> ValueId {
+        match compare_op {
             0 => self.const_bool(false),
             1 => self.emit(
                 Some(IrType::U1),
@@ -1016,7 +1038,27 @@ impl<'a> LowerCtx<'a> {
                 },
             ),
             _ => self.const_bool(true),
-        };
+        }
+    }
+
+    fn lower_isetp(
+        &mut self,
+        raw: u64,
+        op_b: ValueId,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        if ((raw >> 43) & 1) != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "ISETP extended carry not supported",
+            });
+        }
+        let dest_b = u8::try_from(raw & 7).unwrap_or(PRED_PT);
+        let dest_a = u8::try_from((raw >> 3) & 7).unwrap_or(PRED_PT);
+        let op_a = self.read_u32(reg_field(raw, 8));
+        let signed = ((raw >> 48) & 1) != 0;
+        let cmp_val = self.eval_int_cmp(op_a, op_b, (raw >> 49) & 7, signed);
 
         let bop_pred_idx = u8::try_from((raw >> 39) & 7).unwrap_or(PRED_PT);
         let bop_pred_neg = ((raw >> 42) & 1) != 0;
@@ -1131,8 +1173,7 @@ impl LowerCtx<'_> {
                         detail: "unsupported MOV32I lane mask",
                     });
                 }
-                let imm = u32::try_from((raw >> 20) & 0xFFFF_FFFF).unwrap_or(0);
-                let src = self.const_u32(imm);
+                let src = self.read_imm32_u32(raw);
                 self.write_u32(reg_field(raw, 0), src, guard);
             }
             MaxwellOpcode::Ldc => {

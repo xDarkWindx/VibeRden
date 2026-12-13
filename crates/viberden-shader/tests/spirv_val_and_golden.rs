@@ -1885,3 +1885,102 @@ fn spirv_val_validates_general_cfg_pbk_ssy_pcnt_loops_and_switch() {
     let r_ov = translate_maxwell_to_spirv(&overlap_stream, &cfg).unwrap();
     assert_spirv_val_ok("w13_c2_overlap_bra_cond_exit_kil", &r_ov.spirv);
 }
+
+#[test]
+fn spirv_val_validates_w13_int_alu_compare_and_pred_ops() {
+    let cfg = TranslateConfig::default();
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    let insns = [
+        enc_mov32i(1, 10),
+        enc_mov32i(2, 20),
+        enc_mov32i(3, 30),
+        enc_isetp_imm(0, 1, 1, 2, false, 10),
+        enc_isetp_imm(2, 7, 2, 1, true, 25),
+        // Exact amberlith intmath ISET_cbuf word + ISET_reg (.BF) + ISET_imm
+        0x4b54_0388_0007_ff01u64,
+        (0x5B50u64 << 48)
+            | (1u64 << 49)
+            | (1u64 << 48)
+            | (1u64 << 45)
+            | (1u64 << 44)
+            | (1u64 << 42)
+            | PRED_PT
+            | (2u64 << 20)
+            | (1u64 << 8)
+            | 4,
+        (0x3650u64 << 48)
+            | (6u64 << 49)
+            | (2u64 << 45)
+            | (7u64 << 39)
+            | (5u64 << 20)
+            | PRED_PT
+            | (1u64 << 8)
+            | 4,
+        // ICMP reg, rc, cr, imm
+        (0x5B40u64 << 48)
+            | (4u64 << 49)
+            | (1u64 << 48)
+            | (3u64 << 39)
+            | (2u64 << 20)
+            | PRED_PT
+            | (1u64 << 8)
+            | 5,
+        (0x5340u64 << 48) | (5u64 << 49) | (3u64 << 39) | (1u64 << 20) | PRED_PT | (1u64 << 8) | 5,
+        (0x4B40u64 << 48) | (2u64 << 49) | (3u64 << 39) | (2u64 << 20) | PRED_PT | (1u64 << 8) | 5,
+        (0x3640u64 << 48) | (3u64 << 49) | (3u64 << 39) | (99u64 << 20) | PRED_PT | (1u64 << 8) | 5,
+        // ISCADD reg (neg_a), cbuf (neg_b), imm (po), 32i
+        (0x5C18u64 << 48) | (1u64 << 49) | (3u64 << 39) | (2u64 << 20) | PRED_PT | (1u64 << 8) | 6,
+        (0x4C18u64 << 48) | (1u64 << 48) | (2u64 << 39) | (1u64 << 20) | PRED_PT | (6u64 << 8) | 6,
+        (0x3818u64 << 48)
+            | (1u64 << 49)
+            | (1u64 << 48)
+            | (4u64 << 39)
+            | (7u64 << 20)
+            | PRED_PT
+            | (6u64 << 8)
+            | 6,
+        (0x1400u64 << 48) | (5u64 << 53) | (0x1234_5678u64 << 20) | PRED_PT | (6u64 << 8) | 6,
+        // IADD32I (normal, neg_a, po)
+        (0x1C00u64 << 48) | (0x0000_0042u64 << 20) | PRED_PT | (6u64 << 8) | 7,
+        (0x1C00u64 << 48) | (1u64 << 56) | (0x0000_0010u64 << 20) | PRED_PT | (7u64 << 8) | 7,
+        (0x1C00u64 << 48) | (3u64 << 55) | (0x0000_0020u64 << 20) | PRED_PT | (7u64 << 8) | 7,
+        // LOP32I (AND+inv_a, OR+inv_b, XOR, PASS_B)
+        (0x0400u64 << 48) | (1u64 << 55) | (0x00FF_00FFu64 << 20) | PRED_PT | (7u64 << 8) | 8,
+        (0x0400u64 << 48)
+            | (1u64 << 56)
+            | (1u64 << 53)
+            | (0x0F0F_0F0Fu64 << 20)
+            | PRED_PT
+            | (8u64 << 8)
+            | 8,
+        (0x0400u64 << 48) | (2u64 << 53) | (0xAAAA_5555u64 << 20) | PRED_PT | (8u64 << 8) | 8,
+        (0x0400u64 << 48) | (3u64 << 53) | (0x1122_3344u64 << 20) | PRED_PT | (8u64 << 8) | 8,
+        // PSETP + PSET (bf=0 & bf=1)
+        (0x5090u64 << 48)
+            | (2u64 << 45)
+            | (1u64 << 42)
+            | (2u64 << 39)
+            | (1u64 << 29)
+            | (1u64 << 24)
+            | PRED_PT
+            | (1u64 << 15)
+            | (3u64 << 3)
+            | 4,
+        (0x5088u64 << 48) | (1u64 << 45) | (4u64 << 39) | (3u64 << 29) | PRED_PT | 9,
+        (0x5088u64 << 48) | (1u64 << 44) | (7u64 << 39) | (3u64 << 29) | PRED_PT,
+        // LEA_lo reg, cbuf (neg), imm
+        (0x5BD0u64 << 48) | (7u64 << 48) | (2u64 << 39) | (8u64 << 20) | PRED_PT | (9u64 << 8) | 1,
+        (0x4BD0u64 << 48)
+            | (7u64 << 48)
+            | (1u64 << 45)
+            | (4u64 << 39)
+            | (3u64 << 20)
+            | PRED_PT
+            | (1u64 << 8)
+            | 2,
+        (0x36D0u64 << 48) | (7u64 << 48) | (3u64 << 39) | (16u64 << 20) | PRED_PT | (2u64 << 8) | 3,
+        enc_exit(),
+    ];
+    let res = translate_maxwell_to_spirv(&build_stream(fs_hdr, &insns), &cfg).unwrap();
+    assert_spirv_val_ok("w13_c5_int_alu_compare_pred_ops", &res.spirv);
+}

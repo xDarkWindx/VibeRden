@@ -189,7 +189,10 @@ struct ExceptionHandler::Impl final {
         code.cmp(code.rax, static_cast<u32>(code.GetTotalCodeSize()));
         code.ja(exception_handler_without_cb);
 
-        code.lea(code.rsp, code.ptr[code.rsp - 8]);
+        // Allocate 32 bytes of Windows x64 ABI shadow space plus 8 bytes for 16-byte RSP
+        // alignment before calling the C++ lambda (without shadow space, MSVC Debug spills
+        // RCX/RDX over the caller's return address at [rsp+8]/[rsp+16]).
+        code.lea(code.rsp, code.ptr[code.rsp - (8 + ABI_SHADOW_SPACE)]);
         code.mov(code.ABI_PARAM1, std::bit_cast<u64>(&cb));
         code.mov(code.ABI_PARAM2, code.ABI_PARAM3);
         code.CallLambda([](const std::function<FakeCall(u64)>& cb_, PCONTEXT ctx) {
@@ -198,7 +201,7 @@ struct ExceptionHandler::Impl final {
             *std::bit_cast<u64*>(ctx->Rsp) = fc.ret_rip;
             ctx->Rip = fc.call_rip;
         });
-        code.add(code.rsp, 8);
+        code.add(code.rsp, 8 + ABI_SHADOW_SPACE);
         code.mov(code.eax, u32(ExceptionContinueExecution));
         code.ret();
 

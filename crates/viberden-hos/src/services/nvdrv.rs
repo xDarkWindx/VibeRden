@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use viberden_types::KernelObjectHandle;
 
 use crate::ipc::{
-    IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta, ServiceCmdStatus,
-    ServiceHandler,
+    IpcContext, IpcRequest, IpcResponse, MAX_BUFFER_COPY_BYTES_PER_DESC,
+    MAX_BUFFER_COPY_BYTES_TOTAL, OutObject, ServiceCmdMeta, ServiceCmdStatus, ServiceHandler,
 };
 use crate::result::ResultCode;
 
@@ -1334,7 +1334,7 @@ impl NvDrvState {
                 store_fixed(output, &buf);
                 NvResult::NotSupported
             }
-            0x14 => self.as_remap(fd, input),
+            0x14 => self.as_remap(fd, input, output),
             _ => NvResult::NotImplemented,
         }
     }
@@ -1843,7 +1843,8 @@ impl NvDrvState {
         NvResult::Success
     }
 
-    fn as_remap(&mut self, fd: i32, input: &[u8]) -> NvResult {
+    fn as_remap(&mut self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
+        store_fixed(output, input);
         let mut handles_to_pin = Vec::new();
         {
             let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get(&fd) else {
@@ -2239,8 +2240,15 @@ impl NvDrvService {
         }
         let ioctl = Ioctl::decode(raw_ioctl);
         let input = read_auto_in(req, 0);
-        let out_cap = auto_out_cap(req, 0);
-        let mut out_buf = vec![0u8; out_cap];
+        let mut out_buf = if ioctl.is_out {
+            let out_cap = auto_out_cap(req, 0);
+            if out_cap > MAX_BUFFER_COPY_BYTES_PER_DESC {
+                return IpcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
+            }
+            vec![0u8; out_cap]
+        } else {
+            Vec::new()
+        };
         let gpu_time_ns = deterministic_gpu_time_ns(ctx);
 
         let nv_res = self
@@ -2264,8 +2272,15 @@ impl NvDrvService {
         let ioctl = Ioctl::decode(raw_ioctl);
         let input = read_auto_in(req, 0);
         let inline_input = read_auto_in(req, 1);
-        let out_cap = auto_out_cap(req, 0);
-        let mut out_buf = vec![0u8; out_cap];
+        let mut out_buf = if ioctl.is_out {
+            let out_cap = auto_out_cap(req, 0);
+            if out_cap > MAX_BUFFER_COPY_BYTES_PER_DESC {
+                return IpcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
+            }
+            vec![0u8; out_cap]
+        } else {
+            Vec::new()
+        };
 
         let nv_res =
             self.lock_state()
@@ -2287,10 +2302,20 @@ impl NvDrvService {
         }
         let ioctl = Ioctl::decode(raw_ioctl);
         let input = read_auto_in(req, 0);
-        let out_cap = auto_out_cap(req, 0);
-        let inl_out_cap = auto_out_cap(req, 1);
-        let mut out_buf = vec![0u8; out_cap];
-        let mut inl_out_buf = vec![0u8; inl_out_cap];
+        let (mut out_buf, mut inl_out_buf) = if ioctl.is_out {
+            let out_cap = auto_out_cap(req, 0);
+            let inl_out_cap = auto_out_cap(req, 1);
+            let total_cap = out_cap.checked_add(inl_out_cap);
+            if out_cap > MAX_BUFFER_COPY_BYTES_PER_DESC
+                || inl_out_cap > MAX_BUFFER_COPY_BYTES_PER_DESC
+                || total_cap.is_none_or(|t| t > MAX_BUFFER_COPY_BYTES_TOTAL)
+            {
+                return IpcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
+            }
+            (vec![0u8; out_cap], vec![0u8; inl_out_cap])
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         let nv_res =
             self.lock_state()
@@ -3367,21 +3392,41 @@ mod tests {
             NvResult::Success.as_u32()
         );
 
-        // Remap (0x14) into sparse big-page reservation
+        // Remap (0x14) into sparse big-page reservation (_IOWR preserves input bytes in output)
         let mut remap_entry = [0u8; 20];
         put_u32_le(&mut remap_entry, 4, h_big);
         put_u32_le(&mut remap_entry, 12, (reserved_va >> 17) as u32);
         put_u32_le(&mut remap_entry, 16, 1);
-        assert_eq!(
-            env.ioctl1(
-                as_fd,
-                make_ioctl(b'A', 0x14, 20, true, false),
-                &remap_entry,
-                0
-            )
-            .0,
-            NvResult::Success.as_u32()
+        let (remap_res, remap_out) = env.ioctl1(
+            as_fd,
+            make_ioctl(b'A', 0x14, 20, true, true),
+            &remap_entry,
+            20,
         );
+        assert_eq!(remap_res, NvResult::Success.as_u32());
+        assert_eq!(remap_out.as_slice(), &remap_entry);
+
+        // Oversized B output descriptor fails closed with KERNEL_OUT_OF_MEMORY (no OOM panic).
+        let huge_b = BufferDescriptorABW {
+            size: u64::try_from(MAX_BUFFER_COPY_BYTES_PER_DESC).expect("cap") + 1,
+            address: BUF_B0_VA,
+            flags: 0,
+        };
+        let mut raw_in = [0u8; 8];
+        put_u32_le(&mut raw_in, 0, as_fd.cast_unsigned());
+        put_u32_le(&mut raw_in, 4, make_ioctl(b'A', 0x08, 64, true, true));
+        for cmd_id in [1_u32, 11, 12] {
+            let req = build_cmif_req(false, &[], &[], &[], &[huge_b], &[], cmd_id, &raw_in);
+            let resp = send_cmif(
+                &mut env.router,
+                &mut env.kernel,
+                env.caller,
+                env.session,
+                &mut env.mem,
+                &req,
+            );
+            assert_eq!(resp.result, ResultCode::KERNEL_OUT_OF_MEMORY);
+        }
 
         // GetSyncpointShimInfo -> NotSupported
         assert_eq!(

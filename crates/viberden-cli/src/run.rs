@@ -21,6 +21,7 @@ use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
 use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, MaxwellChannelExecutor};
+use viberden_gpu_vk::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
 use viberden_hos::homebrew::{
     DEFAULT_ARGV, EXIT_TRAMPOLINE_PAGE_SIZE, HomebrewBootConfig, HomebrewBootPlan,
     compute_required_code_region_size, exit_trampoline_bytes, plan_homebrew_boot,
@@ -949,19 +950,26 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
 struct CliMaxwellGpuBackend {
     hosts: Vec<Arc<CliHostMemory>>,
     executors: BTreeMap<i32, MaxwellChannelExecutor>,
+    sink_3d: VkMaxwell3dSink,
     next_work_seq: u64,
 }
 
 impl CliMaxwellGpuBackend {
-    fn new(hosts: Vec<Arc<CliHostMemory>>) -> Result<Self, String> {
+    fn new(hosts: Vec<Arc<CliHostMemory>>, policies: PolicySet) -> Result<Self, String> {
         if hosts.is_empty() {
             return Err(String::from(
                 "CliMaxwellGpuBackend requires at least one HostMemory",
             ));
         }
+        let sink_3d = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies,
+            validation: cfg!(debug_assertions),
+            ..VkMaxwell3dSinkConfig::default()
+        });
         Ok(Self {
             hosts,
             executors: BTreeMap::new(),
+            sink_3d,
             next_work_seq: 0,
         })
     }
@@ -1011,7 +1019,7 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
             syncpoints,
             gpu_time_ns,
         };
-        match executor.submit_gpfifo(work_seq, entries, &mut bus) {
+        match executor.submit_gpfifo_with_3d_sink(work_seq, entries, &mut bus, &mut self.sink_3d) {
             Ok(_stats) => NvResult::Success,
             Err(err) => map_gpu_exec_error(err),
         }
@@ -1032,13 +1040,14 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
     }
 }
 
-/// Attaches a [`CliMaxwellGpuBackend`] to `nvdrv_state` for synchronous Maxwell I2M, DMA, and
-/// Fermi 2D execution.
+/// Attaches a [`CliMaxwellGpuBackend`] to `nvdrv_state` for synchronous Maxwell I2M, DMA,
+/// Fermi 2D, and lazy Vulkan 1.3 Maxwell 3D execution.
 fn attach_maxwell_gpu_backend(
     nvdrv_state: &Arc<Mutex<NvDrvState>>,
     hosts: Vec<Arc<CliHostMemory>>,
+    policies: &PolicySet,
 ) -> Result<(), String> {
-    let backend = CliMaxwellGpuBackend::new(hosts)?;
+    let backend = CliMaxwellGpuBackend::new(hosts, policies.clone())?;
     let mut guard = nvdrv_state
         .lock()
         .map_err(|_| String::from("nvdrv_state mutex poisoned while attaching GPU backend"))?;
@@ -1566,6 +1575,7 @@ fn execute_single_cpu_on_host<'a, C>(
     raw_nro: &[u8],
     platform: Platform,
     dram_layout: DramLayout,
+    policies: &PolicySet,
     argv: Option<&str>,
     max_steps: u64,
     max_run_overshoot_guard: u64,
@@ -1586,7 +1596,7 @@ where
         sd_fs,
         &mut publisher,
     )?;
-    attach_maxwell_gpu_backend(&booted.nvdrv_state, vec![Arc::clone(host)])?;
+    attach_maxwell_gpu_backend(&booted.nvdrv_state, vec![Arc::clone(host)], policies)?;
     let platform_facts = booted.kernel.platform();
     let core = make_core(platform_facts)?;
     let write_log_error = Rc::new(RefCell::new(None));
@@ -2587,6 +2597,7 @@ fn execute_verify_dual_cpu_on_hosts<'h, R, C>(
     raw_nro: &[u8],
     platform: Platform,
     dram_layout: DramLayout,
+    policies: &PolicySet,
     argv: Option<&str>,
     max_steps: u64,
     sd_fs: Box<dyn VirtualSdFs>,
@@ -2614,6 +2625,7 @@ where
     attach_maxwell_gpu_backend(
         &booted.nvdrv_state,
         vec![Arc::clone(host_a), Arc::clone(host_b)],
+        policies,
     )?;
     let platform_facts = booted.kernel.platform();
     let (ref_core, cand_core) = make_cores(platform_facts)?;
@@ -3294,6 +3306,7 @@ fn run_nro_bytes(
                     raw_nro,
                     resolved.platform,
                     resolved.dram_layout,
+                    &resolved.policies,
                     args.argv.as_deref(),
                     args.max_steps.get(),
                     0,
@@ -3313,6 +3326,7 @@ fn run_nro_bytes(
                         raw_nro,
                         resolved.platform,
                         resolved.dram_layout,
+                        &resolved.policies,
                         args.argv.as_deref(),
                         args.max_steps.get(),
                         DYNARMIC_MAX_BLOCK_INSTRUCTIONS,
@@ -3345,6 +3359,7 @@ fn run_nro_bytes(
                         raw_nro,
                         resolved.platform,
                         resolved.dram_layout,
+                        &resolved.policies,
                         args.argv.as_deref(),
                         args.max_steps.get(),
                         sd_fs,
@@ -4017,6 +4032,7 @@ mod tests {
                 &nro_bytes,
                 Platform::Switch1,
                 DramLayout::Gb4,
+                &PolicySet::default(),
                 None,
                 64,
                 Box::new(MemorySdFs::new()),
@@ -4066,6 +4082,7 @@ mod tests {
                 &nro_bytes,
                 Platform::Switch1,
                 DramLayout::Gb4,
+                &PolicySet::default(),
                 None,
                 64,
                 Box::new(MemorySdFs::new()),
@@ -4088,6 +4105,7 @@ mod tests {
                 &nro_bytes,
                 Platform::Switch1,
                 DramLayout::Gb4,
+                &PolicySet::default(),
                 None,
                 100_000,
                 0,
@@ -6937,7 +6955,7 @@ mod tests {
         use viberden_memory_model::GuestMemoryAccess;
 
         // Empty host list fails closed.
-        assert!(super::CliMaxwellGpuBackend::new(Vec::new()).is_err());
+        assert!(super::CliMaxwellGpuBackend::new(Vec::new(), PolicySet::default()).is_err());
 
         let nro_bytes = build_full_exercise_nro();
         let host_a = Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
@@ -6960,6 +6978,7 @@ mod tests {
             super::attach_maxwell_gpu_backend(
                 &booted.nvdrv_state,
                 vec![Arc::clone(&host_a), Arc::clone(&host_b)],
+                &PolicySet::default(),
             )
             .unwrap();
 
@@ -7557,7 +7576,9 @@ mod tests {
 
         {
             // Direct read_guest_bytes on unmapped VA fails closed with InvalidAddress.
-            let mut direct = super::CliMaxwellGpuBackend::new(vec![Arc::clone(&host)]).unwrap();
+            let mut direct =
+                super::CliMaxwellGpuBackend::new(vec![Arc::clone(&host)], PolicySet::default())
+                    .unwrap();
             let mut buf = [0u8; 8];
             assert_eq!(
                 direct.read_guest_bytes(GuestVAddr::new(0x9000_0000), &mut buf),
@@ -7575,8 +7596,12 @@ mod tests {
                 &mut publisher,
             )
             .unwrap();
-            super::attach_maxwell_gpu_backend(&booted.nvdrv_state, vec![Arc::clone(&host)])
-                .unwrap();
+            super::attach_maxwell_gpu_backend(
+                &booted.nvdrv_state,
+                vec![Arc::clone(&host)],
+                &PolicySet::default(),
+            )
+            .unwrap();
 
             let base_va =
                 booted.plan.stack_base_va.get() + booted.plan.stack_size.get() + 0x10_0000;
@@ -8170,5 +8195,599 @@ mod tests {
             }
             teardown_host_memory(&fm_host).unwrap();
         }
+    }
+
+    fn build_synthetic_maxwell3d_vs_and_fs() -> (Vec<u8>, Vec<u8>) {
+        const PRED_PT: u64 = 7 << 16;
+        let enc_nop = (0x50B0u64 << 48) | PRED_PT;
+        let enc_exit = (0xE300u64 << 48) | PRED_PT | 0x0F;
+        let enc_ald_vec4 =
+            (0xEFD8u64 << 48) | (3u64 << 47) | (0x80u64 << 20) | PRED_PT | (255u64 << 8);
+        let enc_ast_pos =
+            (0xEFF0u64 << 48) | (3u64 << 47) | (0x70u64 << 20) | PRED_PT | (255u64 << 8);
+        let enc_ldc = |dest: u8, byte_off: u16| -> u64 {
+            (0xEF90u64 << 48)
+                | (4u64 << 48)
+                | (u64::from(byte_off) << 20)
+                | PRED_PT
+                | (255u64 << 8)
+                | u64::from(dest)
+        };
+        let pack_bundles = |insns: &[u64]| -> Vec<u8> {
+            let mut out = Vec::new();
+            for chunk in insns.chunks(3) {
+                out.extend_from_slice(&0u64.to_le_bytes());
+                for i in 0..3 {
+                    let word = chunk.get(i).copied().unwrap_or(enc_nop);
+                    out.extend_from_slice(&word.to_le_bytes());
+                }
+            }
+            out
+        };
+
+        // 80-byte VTG Vertex SPH: input generic 0 xyzw, output position xyzw.
+        let mut vs_hdr = [0u8; 80];
+        let vs_common0: u32 = 1u32 | (3 << 5) | (1 << 10) | (1 << 17);
+        vs_hdr[0..4].copy_from_slice(&vs_common0.to_le_bytes());
+        vs_hdr[24] = 0x0F;
+        vs_hdr[53] = 0xF0;
+        let mut vs = Vec::from(vs_hdr);
+        vs.extend_from_slice(&pack_bundles(&[enc_ald_vec4, enc_ast_pos, enc_exit]));
+
+        // 80-byte PS Fragment SPH: output target 0 rgba.
+        let mut fs_hdr = [0u8; 80];
+        let fs_common0: u32 = 2u32 | (3 << 5) | (5 << 10) | (1 << 17);
+        fs_hdr[0..4].copy_from_slice(&fs_common0.to_le_bytes());
+        fs_hdr[72..76].copy_from_slice(&0x0Fu32.to_le_bytes());
+        let mut fs = Vec::from(fs_hdr);
+        fs.extend_from_slice(&pack_bundles(&[
+            enc_ldc(0, 0),
+            enc_ldc(1, 4),
+            enc_ldc(2, 8),
+            enc_ldc(3, 12),
+            enc_exit,
+        ]));
+        (vs, fs)
+    }
+
+    fn build_maxwell3d_clear_and_draw_pb(gpu_base: u64, vb_len: u64, w: u32, h: u32) -> Vec<u32> {
+        use viberden_gpu_core::maxwell::maxwell3d_reg;
+        use viberden_hw_spec::maxwell::{MaxwellEngineClass, puller_method};
+
+        let (prog_base, vs_off, fs_off) = (gpu_base, 0u32, 0x400u32);
+        let (vb_va, cb_va, rt_va) = (gpu_base + 0x1000, gpu_base + 0x1100, gpu_base + 0x2000);
+
+        let push_inc = |words: &mut Vec<u32>, method: u16, args: &[u32]| {
+            let count = u32::try_from(args.len()).unwrap();
+            words.push((1u32 << 29) | (count << 16) | u32::from(method));
+            words.extend_from_slice(args);
+        };
+        let push_non_inc = |words: &mut Vec<u32>, method: u16, args: &[u32]| {
+            let count = u32::try_from(args.len()).unwrap();
+            words.push((3u32 << 29) | (count << 16) | u32::from(method));
+            words.extend_from_slice(args);
+        };
+        let hi = |va: u64| u32::try_from((va >> 32) & 0xFFFF_FFFF).unwrap();
+        let lo = |va: u64| u32::try_from(va & 0xFFFF_FFFF).unwrap();
+
+        let mut pb = Vec::new();
+        push_maxwell_one(
+            &mut pb,
+            0,
+            puller_method::SET_OBJECT,
+            MaxwellEngineClass::Maxwell3d as u32,
+        );
+        // Pitch-linear Rgba8Unorm (0xD5) RT[0].
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::RT_BASE,
+            &[hi(rt_va), lo(rt_va), w * 4, h, 0xD5, 1 << 12, 1],
+        );
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::RT_CONTROL, 1);
+
+        let half_w = f32::from(u16::try_from(w).unwrap()) * 0.5;
+        let half_h = f32::from(u16::try_from(h).unwrap()) * 0.5;
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VIEWPORT_TRANSFORM_BASE,
+            &[
+                half_w.to_bits(),
+                half_h.to_bits(),
+                1.0f32.to_bits(),
+                half_w.to_bits(),
+                half_h.to_bits(),
+                0.0f32.to_bits(),
+            ],
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VIEWPORT_BASE,
+            &[w << 16, h << 16, 0.0f32.to_bits(), 1.0f32.to_bits()],
+        );
+        // Clear RT[0] to solid blue (0, 0, 1, 1).
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[0, 0, 1.0f32.to_bits(), 1.0f32.to_bits()],
+        );
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+
+        // Upload solid green (0, 1, 0, 1) into fragment constant buffer 0.
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::CONST_BUFFER_SIZE, 16);
+        push_maxwell_one(
+            &mut pb,
+            0,
+            maxwell3d_reg::CONST_BUFFER_ADDRESS_HIGH,
+            hi(cb_va),
+        );
+        push_maxwell_one(
+            &mut pb,
+            0,
+            maxwell3d_reg::CONST_BUFFER_ADDRESS_LOW,
+            lo(cb_va),
+        );
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::CONST_BUFFER_OFFSET, 0);
+        push_non_inc(
+            &mut pb,
+            maxwell3d_reg::CONST_BUFFER_DATA_FIRST,
+            &[0, 1.0f32.to_bits(), 0, 1.0f32.to_bits()],
+        );
+        let frag_bg = maxwell3d_reg::BIND_GROUPS_BASE + 4 * maxwell3d_reg::BIND_GROUP_STRIDE;
+        push_maxwell_one(&mut pb, 0, frag_bg + maxwell3d_reg::BIND_GROUP_CB_OFFSET, 1);
+
+        // Bind VS + FS programs and vertex stream 0 (vec4 f32, stride 16).
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::PROGRAM_REGION_BASE,
+            &[hi(prog_base), lo(prog_base)],
+        );
+        push_inc(&mut pb, maxwell3d_reg::PIPELINES_BASE + 0x10, &[1, vs_off]);
+        push_inc(&mut pb, maxwell3d_reg::PIPELINES_BASE + 0x50, &[1, fs_off]);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VERTEX_STREAMS_BASE,
+            &[(1 << 12) | 0x10, hi(vb_va), lo(vb_va)],
+        );
+        let vb_limit = vb_va + vb_len - 1;
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE,
+            &[hi(vb_limit), lo(vb_limit)],
+        );
+        // Location 0: stream 0, offset 0, size 0x01 (4x32), format 7 (Float).
+        let attrib0 = (0x01u32 << 21) | (7u32 << 27);
+        push_maxwell_one(
+            &mut pb,
+            0,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            attrib0,
+        );
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+
+        // DRAW_VERTEX_ARRAY: TriangleList (4), first=0, count=3.
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_maxwell_one(&mut pb, 0, maxwell3d_reg::DRAW_END, 0);
+        pb
+    }
+
+    struct NvDrvTestClient<'a, 'h> {
+        booted: &'a mut super::BootedGuest,
+        hle: viberden_host_mem::HostMemoryAccessGuard<
+            'h,
+            super::PublishedTranslator,
+            viberden_host_mem::NoopProducerLander,
+        >,
+        host_ops: SingleHostOps<'a, 'h>,
+        tls_alloc: viberden_hos::svc_abi::TlsSlotAllocator,
+        nv_gh: u32,
+        a_addr: u64,
+        inline_addr: u64,
+        b_addr: u64,
+    }
+
+    impl NvDrvTestClient<'_, '_> {
+        fn do_ipc(&mut self, req: &[u8; IPC_BUFFER_SIZE]) -> [u8; IPC_BUFFER_SIZE] {
+            use viberden_hos::svc::SvcId;
+            let tls_va = self.booted.plan.tls_va;
+            self.hle
+                .write_bytes(tls_va, WriterId::HleService(0), req)
+                .unwrap();
+            let mut ctx = CpuContext::default();
+            ctx.x[0] = u64::from(self.nv_gh);
+            viberden_hos::svc_abi::handle_svc(
+                u16::from(SvcId::SendSyncRequest.as_u8()),
+                self.booted.main_thread,
+                tls_va,
+                &mut ctx,
+                &mut self.booted.kernel,
+                &mut self.hle,
+                &mut self.host_ops,
+                &mut self.booted.ipc,
+                &mut self.tls_alloc,
+                false,
+            )
+            .unwrap();
+            assert_eq!(ctx.x[0], 0);
+            let mut resp = [0u8; IPC_BUFFER_SIZE];
+            self.hle.read_bytes(tls_va, &mut resp).unwrap();
+            resp
+        }
+
+        fn open_dev(&mut self, path: &str) -> i32 {
+            self.hle
+                .write_bytes(
+                    GuestVAddr::new(self.a_addr),
+                    WriterId::HleService(0),
+                    path.as_bytes(),
+                )
+                .unwrap();
+            let resp = self.do_ipc(&build_nv_cmif_req(
+                &[],
+                &[(self.a_addr, u64::try_from(path.len()).unwrap())],
+                &[],
+                0,
+                &[],
+            ));
+            let (rc, raw_out) = parse_cmif_resp_raw_out(&resp);
+            assert_eq!(rc, 0);
+            i32::from_le_bytes(raw_out[0..4].try_into().unwrap())
+        }
+
+        fn ioctl1(&mut self, fd: i32, code: u32, input: &[u8], out_len: usize) -> (u32, Vec<u8>) {
+            self.hle
+                .write_bytes(GuestVAddr::new(self.a_addr), WriterId::HleService(0), input)
+                .unwrap();
+            if out_len > 0 {
+                self.hle
+                    .write_bytes(
+                        GuestVAddr::new(self.b_addr),
+                        WriterId::HleService(0),
+                        &vec![0u8; out_len],
+                    )
+                    .unwrap();
+            }
+            let mut raw = [0u8; 8];
+            raw[0..4].copy_from_slice(&fd.to_le_bytes());
+            raw[4..8].copy_from_slice(&code.to_le_bytes());
+            let b_bufs = if out_len == 0 {
+                Vec::new()
+            } else {
+                vec![(self.b_addr, u64::try_from(out_len).unwrap())]
+            };
+            let resp = self.do_ipc(&build_nv_cmif_req(
+                &[],
+                &[(self.a_addr, u64::try_from(input.len()).unwrap())],
+                &b_bufs,
+                1,
+                &raw,
+            ));
+            let (rc, raw_out) = parse_cmif_resp_raw_out(&resp);
+            assert_eq!(rc, 0);
+            let nvres = u32::from_le_bytes(raw_out[0..4].try_into().unwrap());
+            let mut out_bytes = vec![0u8; out_len];
+            if out_len > 0 {
+                self.hle
+                    .read_bytes(GuestVAddr::new(self.b_addr), &mut out_bytes)
+                    .unwrap();
+            }
+            (nvres, out_bytes)
+        }
+
+        fn submit_inline(&mut self, fd: i32, entry: u64) -> u32 {
+            let mut hdr = [0u8; 24];
+            hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+            self.hle
+                .write_bytes(GuestVAddr::new(self.a_addr), WriterId::HleService(0), &hdr)
+                .unwrap();
+            self.hle
+                .write_bytes(
+                    GuestVAddr::new(self.inline_addr),
+                    WriterId::HleService(0),
+                    &entry.to_le_bytes(),
+                )
+                .unwrap();
+            self.hle
+                .write_bytes(
+                    GuestVAddr::new(self.b_addr),
+                    WriterId::HleService(0),
+                    &[0u8; 24],
+                )
+                .unwrap();
+            let mut raw = [0u8; 8];
+            raw[0..4].copy_from_slice(&fd.to_le_bytes());
+            raw[4..8].copy_from_slice(&make_nv_ioctl(b'H', 0x1B, 24, true, true).to_le_bytes());
+            let resp = self.do_ipc(&build_nv_cmif_req(
+                &[],
+                &[(self.a_addr, 24), (self.inline_addr, 8)],
+                &[(self.b_addr, 24)],
+                11,
+                &raw,
+            ));
+            let (rc, raw_out) = parse_cmif_resp_raw_out(&resp);
+            assert_eq!(rc, 0);
+            u32::from_le_bytes(raw_out[0..4].try_into().unwrap())
+        }
+
+        fn write_words(&mut self, guest_va: u64, words: &[u32]) {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            self.hle
+                .write_bytes(GuestVAddr::new(guest_va), WriterId::HleService(0), &bytes)
+                .unwrap();
+        }
+
+        fn submit_words(
+            &mut self,
+            gpu_fd: i32,
+            pb_guest_va: u64,
+            pb_gpu_va: u64,
+            words: &[u32],
+        ) -> u32 {
+            self.write_words(pb_guest_va, words);
+            self.submit_inline(gpu_fd, make_gpfifo_word(pb_gpu_va, words.len()))
+        }
+
+        fn setup_gpu_channel_and_map(
+            &mut self,
+            tmem_gh: u32,
+            gpu_mem_guest_va: u64,
+            gpu_mem_bytes: u32,
+        ) -> (i32, u64) {
+            use viberden_hos::services::nvdrv::NvResult;
+            let init_resp = self.do_ipc(&build_nv_cmif_req(
+                &[0xFFFF_8001, tmem_gh],
+                &[],
+                &[],
+                3,
+                &0x0001_0000_u32.to_le_bytes(),
+            ));
+            assert_eq!(
+                u32::from_le_bytes(
+                    parse_cmif_resp_raw_out(&init_resp).1[0..4]
+                        .try_into()
+                        .unwrap()
+                ),
+                NvResult::Success.as_u32()
+            );
+            let nvmap_fd = self.open_dev("/dev/nvmap");
+            let as_fd = self.open_dev("/dev/nvhost-as-gpu");
+            let gpu_fd = self.open_dev("/dev/nvhost-gpu");
+
+            let mut init_as = [0u8; 40];
+            init_as[0..4].copy_from_slice(&0x2_0000_u32.to_le_bytes());
+            assert_eq!(
+                self.ioctl1(
+                    as_fd,
+                    make_nv_ioctl(b'A', 0x09, 40, true, true),
+                    &init_as,
+                    40
+                )
+                .0,
+                NvResult::Success.as_u32()
+            );
+            assert_eq!(
+                self.ioctl1(
+                    as_fd,
+                    make_nv_ioctl(b'A', 0x01, 4, true, false),
+                    &gpu_fd.to_le_bytes(),
+                    0,
+                )
+                .0,
+                NvResult::Success.as_u32()
+            );
+
+            let mut create_in = [0u8; 8];
+            create_in[0..4].copy_from_slice(&gpu_mem_bytes.to_le_bytes());
+            let (crc, cout) = self.ioctl1(
+                nvmap_fd,
+                make_nv_ioctl(0x01, 0x01, 8, true, true),
+                &create_in,
+                8,
+            );
+            assert_eq!(crc, NvResult::Success.as_u32());
+            let nvmap_handle = u32::from_le_bytes(cout[4..8].try_into().unwrap());
+
+            let mut alloc_in = [0u8; 32];
+            alloc_in[0..4].copy_from_slice(&nvmap_handle.to_le_bytes());
+            alloc_in[12..16].copy_from_slice(&0x1000_u32.to_le_bytes());
+            alloc_in[24..32].copy_from_slice(&gpu_mem_guest_va.to_le_bytes());
+            assert_eq!(
+                self.ioctl1(
+                    nvmap_fd,
+                    make_nv_ioctl(0x01, 0x04, 32, true, true),
+                    &alloc_in,
+                    32
+                )
+                .0,
+                NvResult::Success.as_u32()
+            );
+
+            let mut map_in = [0u8; 40];
+            map_in[8..12].copy_from_slice(&nvmap_handle.to_le_bytes());
+            map_in[24..32].copy_from_slice(&u64::from(gpu_mem_bytes).to_le_bytes());
+            let (mrc, mout) = self.ioctl1(
+                as_fd,
+                make_nv_ioctl(b'A', 0x06, 40, true, true),
+                &map_in,
+                40,
+            );
+            assert_eq!(mrc, NvResult::Success.as_u32());
+            let gpu_base = u64::from_le_bytes(mout[32..40].try_into().unwrap());
+            (gpu_fd, gpu_base)
+        }
+    }
+
+    #[test]
+    fn cli_maxwell_gpu_backend_rtx_e2e_nvhost_gpu_3d_clear_draw_and_fail_closed() {
+        use std::sync::Arc;
+        use viberden_gpu_core::maxwell::maxwell3d_reg;
+        use viberden_hos::ipc::IpcBridge;
+        use viberden_hos::services::nvdrv::NvResult;
+
+        let nro_bytes = build_full_exercise_nro();
+        let host = Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+
+        {
+            let mut publisher = super::HostMappingPublisher::new(host.as_ref());
+            let mut booted = boot_nro_guest(
+                &nro_bytes,
+                Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
+                None,
+                Box::new(MemorySdFs::new()),
+                &mut publisher,
+            )
+            .unwrap();
+            super::attach_maxwell_gpu_backend(
+                &booted.nvdrv_state,
+                vec![Arc::clone(&host)],
+                &PolicySet::default(),
+            )
+            .unwrap();
+
+            // Map 6 contiguous guest pages:
+            // +0x0000 IPC scratch, +0x1000 shaders, +0x2000 VB+CB, +0x3000 RT0, +0x4000 PB1, +0x5000 PB2.
+            let base_va =
+                booted.plan.stack_base_va.get() + booted.plan.stack_size.get() + 0x10_0000;
+            super::map_fresh_region(
+                &mut booted.kernel,
+                &mut publisher,
+                GuestVAddr::new(base_va),
+                ByteLen::new(0x6000),
+                MemoryState::Normal,
+                MemoryPermission::READ_WRITE,
+                None,
+            )
+            .unwrap();
+
+            let gpu_mem_guest_va = base_va + 0x1000;
+            let (prog_guest_va, vb_guest_va, rt_guest_va, pb1_guest_va, pb2_guest_va) = (
+                gpu_mem_guest_va,
+                gpu_mem_guest_va + 0x1000,
+                gpu_mem_guest_va + 0x2000,
+                gpu_mem_guest_va + 0x3000,
+                gpu_mem_guest_va + 0x4000,
+            );
+
+            let nv_obj = booted.kernel.create_ipc_session("nvdrv").unwrap();
+            let nv_gh = booted.kernel.insert_ipc_handle(nv_obj).unwrap().raw();
+            booted.ipc.attach_port_session(nv_obj, "nvdrv").unwrap();
+            let tmem_obj = booted.kernel.create_event_object(false).unwrap();
+            let tmem_gh = booted.kernel.insert_ipc_handle(tmem_obj).unwrap().raw();
+
+            let tls_va = booted.plan.tls_va;
+            let mut client = NvDrvTestClient {
+                booted: &mut booted,
+                hle: host.open_producer_view(WriterId::HleService(0)).unwrap(),
+                host_ops: SingleHostOps {
+                    publisher: &mut publisher,
+                },
+                tls_alloc: viberden_hos::svc_abi::TlsSlotAllocator::with_initial_page(tls_va, 1),
+                nv_gh,
+                a_addr: base_va,
+                inline_addr: base_va + 0x400,
+                b_addr: base_va + 0x800,
+            };
+            let (gpu_fd, gpu_base) =
+                client.setup_gpu_channel_and_map(tmem_gh, gpu_mem_guest_va, 0x5000);
+
+            // Write VS + FS bytecode and half-screen triangle vertex buffer into guest RAM.
+            let (vs_bytes, fs_bytes) = build_synthetic_maxwell3d_vs_and_fs();
+            client
+                .hle
+                .write_bytes(
+                    GuestVAddr::new(prog_guest_va),
+                    WriterId::HleService(0),
+                    &vs_bytes,
+                )
+                .unwrap();
+            client
+                .hle
+                .write_bytes(
+                    GuestVAddr::new(prog_guest_va + 0x400),
+                    WriterId::HleService(0),
+                    &fs_bytes,
+                )
+                .unwrap();
+
+            let verts_f32: [f32; 12] = [
+                -1.0, -1.0, 0.0, 1.0, 1.0, -1.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0,
+            ];
+            let vertex_bytes: Vec<u8> = verts_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+            client
+                .hle
+                .write_bytes(
+                    GuestVAddr::new(vb_guest_va),
+                    WriterId::HleService(0),
+                    &vertex_bytes,
+                )
+                .unwrap();
+
+            let (w, h) = (16u32, 16u32);
+            let pb1_words = build_maxwell3d_clear_and_draw_pb(
+                gpu_base,
+                u64::try_from(vertex_bytes.len()).unwrap(),
+                w,
+                h,
+            );
+            // Submit via Ioctl2 SubmitGpfifo -> CliMaxwellGpuBackend -> VkMaxwell3dSink (RTX 5060 Ti).
+            assert_eq!(
+                client.submit_words(gpu_fd, pb1_guest_va, gpu_base + 0x3000, &pb1_words),
+                NvResult::Success.as_u32()
+            );
+
+            // Read guest RT[0] pages directly from CliHostMemory and assert exact RGBA pixels.
+            let mut rt_pixels = vec![0u8; usize::try_from(w * h * 4).unwrap()];
+            client
+                .hle
+                .read_bytes(GuestVAddr::new(rt_guest_va), &mut rt_pixels)
+                .unwrap();
+            let px_at = |x: usize, y: usize| -> [u8; 4] {
+                let off = (y * usize::try_from(w).unwrap() + x) * 4;
+                [
+                    rt_pixels[off],
+                    rt_pixels[off + 1],
+                    rt_pixels[off + 2],
+                    rt_pixels[off + 3],
+                ]
+            };
+            assert_eq!(px_at(2, 2), [0, 255, 0, 255]);
+            assert_eq!(px_at(13, 13), [0, 0, 255, 255]);
+
+            // Fail-closed 1: base_instance != 0 -> NvResult::NotImplemented.
+            let mut pb_bi = Vec::new();
+            push_maxwell_one(&mut pb_bi, 0, maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, 1);
+            push_maxwell_one(&mut pb_bi, 0, maxwell3d_reg::DRAW_BEGIN, 4);
+            push_maxwell_one(&mut pb_bi, 0, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+            push_maxwell_one(&mut pb_bi, 0, maxwell3d_reg::DRAW_END, 0);
+            assert_eq!(
+                client.submit_words(gpu_fd, pb2_guest_va, gpu_base + 0x4000, &pb_bi),
+                NvResult::NotImplemented.as_u32()
+            );
+
+            // Fail-closed 2: valid Maxwell RT format unsupported by Phase 1 sink (0xD6 = RGBA8_SRGB)
+            // -> NvResult::NotImplemented.
+            let mut pb_fmt = Vec::new();
+            push_maxwell_one(&mut pb_fmt, 0, maxwell3d_reg::RT_BASE + 4, 0xD6);
+            push_maxwell_one(&mut pb_fmt, 0, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+            assert_eq!(
+                client.submit_words(gpu_fd, pb2_guest_va, gpu_base + 0x4000, &pb_fmt),
+                NvResult::NotImplemented.as_u32()
+            );
+
+            // Fail-closed 3: invalid RT height (0) -> NvResult::BadValue.
+            let mut pb_bad_h = Vec::new();
+            push_maxwell_one(&mut pb_bad_h, 0, maxwell3d_reg::RT_BASE + 4, 0xD5);
+            push_maxwell_one(&mut pb_bad_h, 0, maxwell3d_reg::RT_BASE + 3, 0);
+            push_maxwell_one(&mut pb_bad_h, 0, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+            assert_eq!(
+                client.submit_words(gpu_fd, pb2_guest_va, gpu_base + 0x4000, &pb_bad_h),
+                NvResult::BadValue.as_u32()
+            );
+        }
+
+        teardown_host_memory(&host).unwrap();
     }
 }

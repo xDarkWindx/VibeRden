@@ -14,6 +14,8 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::ExitCode;
 use std::rc::Rc;
+#[cfg(feature = "dynarmic")]
+use std::sync::Arc;
 use std::sync::{RwLock, RwLockWriteGuard};
 
 use viberden_cpu_interp::InterpA64;
@@ -36,9 +38,7 @@ use viberden_hos::page_table::{
     DEFAULT_MAX_VM_REGIONS, HOS_REGION_ALIGNMENT, PageTableConfig, PageTableError,
     ZeroedPhysicalReceipt,
 };
-use viberden_hos::published_table::{
-    MappingChangeBatch, PublishedPageTable, VaMappingUpdate, VaTranslation,
-};
+use viberden_hos::published_table::{MappingChangeBatch, PublishedPageTable, VaMappingUpdate};
 use viberden_hos::result::ResultCode;
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_hos::runner::{DEFAULT_QUANTUM_TICKS, PendingSvcWriteback, ThreadExecState};
@@ -54,10 +54,12 @@ use viberden_hos::services::{HEADLESS_BUFFER_QUEUE_MODE, ServiceSet, register_de
 use viberden_hos::svc::{KernelConfig, KernelState, SvcPayload, SvcRequest};
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_hos::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc};
+#[cfg(feature = "dynarmic")]
+use viberden_host_mem::{DeviceMemory, FastmemArena};
 use viberden_host_mem::{
     GuestAddressTranslator, GuestMappedSegment, GuestPagePerms, HostCpuMemoryAdapter, HostMemory,
     HostMemoryAccessGuard, HostMemoryConfig, HostMemoryError, NoopProducerLander, PendingIcacheOp,
-    probe_host_page_size,
+    VaBackingUpdate, probe_host_page_size,
 };
 use viberden_hw_spec::{DramLayout, PlatformFacts};
 use viberden_memory_model::{
@@ -77,7 +79,7 @@ use viberden_types::{CpuContext, HaltReason, InterruptMask};
 use viberden_cpu_dynarmic::{
     CoreExecutionMode, DYNARMIC_MAX_BLOCK_INSTRUCTIONS, DynarmicA64, DynarmicImageKind,
     ExclusiveMonitor, VIBERDEN_DYNARMIC_ABI_VERSION, ViberdenCpuConfig, base_library_path,
-    process_image_registry,
+    fastmem_arena_owner, process_image_registry,
 };
 
 use crate::args::{CpuBackend, RunArgs};
@@ -92,6 +94,14 @@ const DEFAULT_CLI_DRAM_BYTES: u64 = 128 * 1024 * 1024;
 const DYNAMIC_BOOT_RESERVE_BYTES: u64 = 4 * 1024 * 1024;
 /// Bitmask for aligning byte lengths down to `HOS_REGION_ALIGNMENT` (`2 MiB`).
 const HOS_REGION_MASK: u64 = HOS_REGION_ALIGNMENT - 1;
+/// Alignment used for physical DRAM allocations `>= 64 KiB` so guest views align to Windows
+/// `MapViewOfFile3` allocation granularity (`Wave 5B`).
+const FASTMEM_ALIGN_BYTES: u64 = 0x1_0000;
+/// Bitmask for aligning addresses up to [`FASTMEM_ALIGN_BYTES`].
+const FASTMEM_ALIGN_MASK: u64 = FASTMEM_ALIGN_BYTES - 1;
+/// Guest virtual address-space width in bits for 64-bit Horizon processes (`512 GiB`).
+#[cfg(feature = "dynarmic")]
+const GUEST_ADDRESS_SPACE_BITS: u32 = 39;
 /// Per-writer FIFO capacity in `CpuWriteLogBank` (sufficient for a full 10k-tick quantum).
 const WRITE_LOG_CAPACITY_PER_WRITER: usize = 65_536;
 /// Maximum concurrent writers registered in `HostMemory` (`CpuCore(0)` + `HleService(0)`).
@@ -202,6 +212,9 @@ impl GuestAddressTranslator for PublishedTranslator {
         out_segments: &mut Vec<GuestMappedSegment>,
     ) -> Result<MappingEpoch, GuestAccessError> {
         out_segments.clear();
+        let Some(end) = addr.get().checked_add(len.get()) else {
+            return Err(GuestAccessError::AddressOverflow { addr, len });
+        };
         let guard = self
             .table
             .read()
@@ -210,26 +223,47 @@ impl GuestAddressTranslator for PublishedTranslator {
                 len,
                 kind: CoherenceFaultKind::Other,
             })?;
-        let mut translated: Vec<VaTranslation> = Vec::new();
-        let epoch = guard
-            .translate_range(addr, len, &mut translated)
-            .map_err(|err| match err {
-                PageTableError::AddressOverflow { addr: a, len: l } => {
-                    GuestAccessError::AddressOverflow { addr: a, len: l }
-                }
-                PageTableError::Unmapped { addr: u } => GuestAccessError::Unmapped { addr: u, len },
-                _ => GuestAccessError::CoherenceFault {
-                    addr,
+        let epoch = guard.current_epoch();
+        if len.is_zero() {
+            return Ok(epoch);
+        }
+        let runs = guard.runs();
+        let mut idx =
+            runs.partition_point(|r| r.va_start.get().saturating_add(r.len.get()) <= addr.get());
+        let mut cursor = addr.get();
+        while cursor < end {
+            let Some(run) = runs.get(idx) else {
+                out_segments.clear();
+                return Err(GuestAccessError::Unmapped {
+                    addr: GuestVAddr::new(cursor),
                     len,
-                    kind: CoherenceFaultKind::Other,
-                },
-            })?;
-        for seg in translated {
+                });
+            };
+            if run.va_start.get() > cursor {
+                out_segments.clear();
+                return Err(GuestAccessError::Unmapped {
+                    addr: GuestVAddr::new(cursor),
+                    len,
+                });
+            }
+            let run_end = run.va_start.get().saturating_add(run.len.get());
+            let offset = cursor.saturating_sub(run.va_start.get());
+            let seg_end = run_end.min(end);
+            let seg_len = seg_end.saturating_sub(cursor);
+            let Some(seg_paddr) = run.paddr.get().checked_add(offset) else {
+                out_segments.clear();
+                return Err(GuestAccessError::AddressOverflow {
+                    addr: GuestVAddr::new(cursor),
+                    len: ByteLen::new(seg_len),
+                });
+            };
             out_segments.push(GuestMappedSegment {
-                paddr: seg.paddr,
-                len: seg.len,
-                perms: memory_perm_to_guest_perms(seg.permission),
+                paddr: GuestPAddr::new(seg_paddr),
+                len: ByteLen::new(seg_len),
+                perms: memory_perm_to_guest_perms(run.perms),
             });
+            cursor = seg_end;
+            idx = idx.saturating_add(1);
         }
         Ok(epoch)
     }
@@ -259,6 +293,29 @@ impl PhysicalAllocator {
             .get()
             .checked_add(GUEST_PAGE_MASK)
             .map(|v| v & !GUEST_PAGE_MASK)?;
+        if aligned_len >= FASTMEM_ALIGN_BYTES {
+            let aligned_fit = self.free_ranges.iter().find_map(|(&start, &rlen)| {
+                let range_end = start.checked_add(rlen)?;
+                let aligned_start = start
+                    .checked_add(FASTMEM_ALIGN_MASK)
+                    .map(|v| v & !FASTMEM_ALIGN_MASK)?;
+                let alloc_end = aligned_start.checked_add(aligned_len)?;
+                (alloc_end <= range_end).then_some((start, rlen, aligned_start, alloc_end))
+            });
+            if let Some((start, rlen, aligned_start, alloc_end)) = aligned_fit {
+                let _ = self.free_ranges.remove(&start);
+                let prefix = aligned_start.saturating_sub(start);
+                if prefix > 0 {
+                    self.free_ranges.insert(start, prefix);
+                }
+                let range_end = start.checked_add(rlen)?;
+                let suffix = range_end.saturating_sub(alloc_end);
+                if suffix > 0 {
+                    self.free_ranges.insert(alloc_end, suffix);
+                }
+                return Some(GuestPAddr::new(aligned_start));
+            }
+        }
         let (&start, &range_len) = self
             .free_ranges
             .iter()
@@ -355,17 +412,55 @@ fn publish_batch_to_host(
     batch: &MappingChangeBatch,
 ) -> Result<(), RunnerError> {
     let mut apply_err: Option<PageTableError> = None;
-    host.apply_mapping_change(
-        &batch.physical_stamps,
-        batch.new_epoch,
-        |tr| tr.prepare_batch(batch),
-        |_tr, mut guard| {
-            if let Err(err) = guard.apply_batch(batch) {
-                apply_err = Some(err);
-            }
-        },
-    )
-    .map_err(|err| RunnerError::MappingPublish(err.to_string()))?;
+    if host.fastmem_arena().is_some() {
+        let backing_updates: Vec<VaBackingUpdate> = batch
+            .va_updates
+            .iter()
+            .filter_map(|&u| match u {
+                VaMappingUpdate::Map {
+                    va_start,
+                    len,
+                    paddr,
+                    perms,
+                } => (!len.is_zero()).then_some(VaBackingUpdate {
+                    va_start,
+                    len,
+                    mapping: Some((paddr, memory_perm_to_guest_perms(perms))),
+                }),
+                VaMappingUpdate::Unmap { va_start, len } => {
+                    (!len.is_zero()).then_some(VaBackingUpdate {
+                        va_start,
+                        len,
+                        mapping: None,
+                    })
+                }
+            })
+            .collect();
+        host.apply_va_backing_change(
+            &batch.physical_stamps,
+            &backing_updates,
+            batch.new_epoch,
+            |tr| tr.prepare_batch(batch),
+            |_tr, mut guard| {
+                if let Err(err) = guard.apply_batch(batch) {
+                    apply_err = Some(err);
+                }
+            },
+        )
+        .map_err(|err| RunnerError::MappingPublish(err.to_string()))?;
+    } else {
+        host.apply_mapping_change(
+            &batch.physical_stamps,
+            batch.new_epoch,
+            |tr| tr.prepare_batch(batch),
+            |_tr, mut guard| {
+                if let Err(err) = guard.apply_batch(batch) {
+                    apply_err = Some(err);
+                }
+            },
+        )
+        .map_err(|err| RunnerError::MappingPublish(err.to_string()))?;
+    }
     if let Some(err) = apply_err {
         return Err(RunnerError::MappingPublish(format!(
             "published page table apply_batch failed: {err}"
@@ -631,6 +726,42 @@ fn create_host_memory(dram_bytes: u64) -> Result<CliHostMemory, String> {
     Ok(host)
 }
 
+/// Allocates a shared-physical [`CliHostMemory`] paired with a 39-bit [`FastmemArena`] for
+/// single-CPU `--cpu dynarmic` (`Exact`) execution (`Wave 5B`).
+#[cfg(feature = "dynarmic")]
+fn create_host_memory_with_fastmem(dram_bytes: u64) -> Result<CliHostMemory, String> {
+    let host_page_size =
+        probe_host_page_size().map_err(|err| format!("failed to probe host page size: {err}"))?;
+    let config = HostMemoryConfig {
+        dram_bytes: ByteLen::new(dram_bytes),
+        host_page_size,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: WRITE_LOG_MAX_WRITERS,
+        write_log_capacity_per_writer: WRITE_LOG_CAPACITY_PER_WRITER,
+        max_land_revalidation_retries: 8,
+    };
+    let (device_mem, arena) = DeviceMemory::new_shared_with_fastmem(
+        config.dram_bytes,
+        host_page_size,
+        GUEST_ADDRESS_SPACE_BITS,
+    )
+    .map_err(|err| format!("failed to allocate shared fastmem DRAM: {err}"))?;
+    let host = HostMemory::with_fastmem(
+        config,
+        device_mem,
+        PublishedTranslator::new(MappingEpoch::ZERO),
+        NoopProducerLander,
+        arena,
+    )
+    .map_err(|err| format!("failed to initialize fastmem HostMemory: {err}"))?;
+    host.register_writer(WriterId::CpuCore(0))
+        .map_err(|err| format!("failed to register CpuCore(0) writer: {err}"))?;
+    host.register_writer(WriterId::HleService(0))
+        .map_err(|err| format!("failed to register HleService(0) writer: {err}"))?;
+    Ok(host)
+}
+
 /// Cleanly drains pending writes, unregisters both writers, and closes `HostMemory` admission.
 fn teardown_host_memory(host: &CliHostMemory) -> Result<(), String> {
     let _ = host
@@ -861,18 +992,37 @@ fn create_boot_kernel_and_main_thread(
     Ok((kernel, main_thread, plan))
 }
 
-fn map_boot_segments_and_regions<P: MappingPublisher>(
-    kernel: &mut KernelState,
+fn allocate_nro_segment_paddrs<P: MappingPublisher>(
     publisher: &mut P,
-    image: &NroImage,
-    raw_nro: &[u8],
-    boot_cfg: &HomebrewBootConfig,
     plan: &HomebrewBootPlan,
-) -> Result<(), String> {
-    // Pre-allocate physical ranges for all NRO segments so `load_nro_into_page_table`'s two
-    // closures do not alias `&mut publisher`.
+) -> Result<VecDeque<GuestPAddr>, String> {
     let mut nro_paddrs: VecDeque<GuestPAddr> =
         VecDeque::with_capacity(plan.nro_plan.segments.len());
+    let contiguous_span = (|| -> Option<(u64, u64)> {
+        let first = plan.nro_plan.segments.first()?;
+        let first_va = first.va.get();
+        let mut cursor = first_va;
+        for seg in &plan.nro_plan.segments {
+            if seg.va.get() != cursor {
+                return None;
+            }
+            cursor = cursor.checked_add(seg.mem_size.get())?;
+        }
+        let total = cursor.checked_sub(first_va)?;
+        (total > 0).then_some((first_va, total))
+    })();
+    if let Some((first_va, total_span)) = contiguous_span
+        && let Some(base_paddr) = publisher.alloc_physical(ByteLen::new(total_span))
+    {
+        for seg in &plan.nro_plan.segments {
+            let offset = seg.va.get().saturating_sub(first_va);
+            let seg_paddr = base_paddr
+                .checked_add(ByteLen::new(offset))
+                .ok_or_else(|| String::from("NRO segment physical address overflow"))?;
+            nro_paddrs.push_back(seg_paddr);
+        }
+        return Ok(nro_paddrs);
+    }
     for seg in &plan.nro_plan.segments {
         let paddr = publisher.alloc_physical(seg.mem_size).ok_or_else(|| {
             format!(
@@ -882,6 +1032,21 @@ fn map_boot_segments_and_regions<P: MappingPublisher>(
         })?;
         nro_paddrs.push_back(paddr);
     }
+    Ok(nro_paddrs)
+}
+
+fn map_boot_segments_and_regions<P: MappingPublisher>(
+    kernel: &mut KernelState,
+    publisher: &mut P,
+    image: &NroImage,
+    raw_nro: &[u8],
+    boot_cfg: &HomebrewBootConfig,
+    plan: &HomebrewBootPlan,
+) -> Result<(), String> {
+    // Pre-allocate physical ranges for all NRO segments so `load_nro_into_page_table`'s two
+    // closures do not alias `&mut publisher`, preserving `paddr % 64 KiB == va % 64 KiB` for
+    // contiguous segments (`Wave 5B`).
+    let mut nro_paddrs = allocate_nro_segment_paddrs(publisher, plan)?;
 
     let mut loader_published = kernel.published_page_table().clone();
     let nro_result = load_nro_into_page_table(
@@ -1044,6 +1209,15 @@ fn create_dynarmic_base_core<E: CpuEnv>(
     platform_facts: PlatformFacts,
     mode: CoreExecutionMode,
 ) -> Result<DynarmicA64<E>, String> {
+    create_dynarmic_base_core_opt_fastmem(platform_facts, mode, None)
+}
+
+#[cfg(feature = "dynarmic")]
+fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
+    platform_facts: PlatformFacts,
+    mode: CoreExecutionMode,
+    fastmem_arena: Option<Arc<FastmemArena>>,
+) -> Result<DynarmicA64<E>, String> {
     let image = process_image_registry()
         .load_from_path(DynarmicImageKind::Base, base_library_path())
         .map_err(|err| format!("failed to load dynarmic-base image: {err}"))?;
@@ -1053,7 +1227,7 @@ fn create_dynarmic_base_core<E: CpuEnv>(
         abi_version: VIBERDEN_DYNARMIC_ABI_VERSION,
         struct_size: 80,
         cntfrq_el0: platform_facts.cntfrq_hz,
-        address_space_bits: 39,
+        address_space_bits: GUEST_ADDRESS_SPACE_BITS,
         fastmem_address_space_bits: 0,
         code_cache_size: DYNARMIC_CODE_CACHE_BYTES,
         processor_id: 0,
@@ -1069,8 +1243,15 @@ fn create_dynarmic_base_core<E: CpuEnv>(
         fastmem_fault_site_mode: 0,
         config_flags: DYNARMIC_FLAG_HOOK_DC_OPS | DYNARMIC_FLAG_REGALLOC_GUARD,
     };
-    DynarmicA64::new(image, &monitor, &config, mode)
-        .map_err(|err| format!("failed to create DynarmicA64 core: {err}"))
+    if let Some(arena) = fastmem_arena {
+        let owner = fastmem_arena_owner(arena)
+            .map_err(|err| format!("failed to wrap FastmemArenaOwner: {err}"))?;
+        DynarmicA64::new_with_fastmem(image, &monitor, &config, mode, owner)
+            .map_err(|err| format!("failed to create DynarmicA64 core with fastmem: {err}"))
+    } else {
+        DynarmicA64::new(image, &monitor, &config, mode)
+            .map_err(|err| format!("failed to create DynarmicA64 core: {err}"))
+    }
 }
 
 /// Runs an NRO image on a single CPU core (`InterpA64` or `DynarmicA64`) over `host`.
@@ -1142,6 +1323,21 @@ where
     F: for<'a> FnOnce(&'a CliHostMemory) -> Result<RunReport, String>,
 {
     let host = create_host_memory(dram_bytes)?;
+    let run_result = f(&host);
+    let teardown_result = teardown_host_memory(&host);
+    match (run_result, teardown_result) {
+        (Ok(report), Ok(())) => Ok(report),
+        (Err(err), _) => Err(err),
+        (Ok(_), Err(td)) => Err(td),
+    }
+}
+
+#[cfg(feature = "dynarmic")]
+fn run_with_single_host_fastmem<F>(dram_bytes: u64, f: F) -> Result<RunReport, String>
+where
+    F: for<'a> FnOnce(&'a CliHostMemory) -> Result<RunReport, String>,
+{
+    let host = create_host_memory_with_fastmem(dram_bytes)?;
     let run_result = f(&host);
     let teardown_result = teardown_host_memory(&host);
     match (run_result, teardown_result) {
@@ -2756,7 +2952,8 @@ fn run_nro_bytes(
         CpuBackend::Dynarmic => {
             #[cfg(feature = "dynarmic")]
             {
-                let report = run_with_single_host(dram_bytes, |host| {
+                let report = run_with_single_host_fastmem(dram_bytes, |host| {
+                    let arena = host.fastmem_arena().cloned();
                     execute_single_cpu_on_host(
                         host,
                         raw_nro,
@@ -2766,7 +2963,13 @@ fn run_nro_bytes(
                         args.max_steps.get(),
                         DYNARMIC_MAX_BLOCK_INSTRUCTIONS,
                         sd_fs,
-                        |facts| create_dynarmic_base_core(facts, CoreExecutionMode::Exact),
+                        |facts| {
+                            create_dynarmic_base_core_opt_fastmem(
+                                facts,
+                                CoreExecutionMode::Exact,
+                                arena,
+                            )
+                        },
                     )
                 })?;
                 (report, false)

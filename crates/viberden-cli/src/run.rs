@@ -786,6 +786,8 @@ struct BootedGuest {
     hid_shmem_paddr: GuestPAddr,
     #[cfg(test)]
     time_shmem_paddr: GuestPAddr,
+    #[cfg(test)]
+    vi_state: std::sync::Arc<std::sync::Mutex<viberden_hos::services::ViState>>,
 }
 
 fn map_fresh_region<P: MappingPublisher>(
@@ -1121,11 +1123,18 @@ fn map_boot_segments_and_regions<P: MappingPublisher>(
     )
 }
 
+type BootServicesInit = (
+    IpcRouter,
+    GuestPAddr,
+    GuestPAddr,
+    std::sync::Arc<std::sync::Mutex<viberden_hos::services::ViState>>,
+);
+
 fn init_boot_services_and_shmem<P: MappingPublisher>(
     kernel: &mut KernelState,
     publisher: &mut P,
     sd_fs: Box<dyn VirtualSdFs>,
-) -> Result<(IpcRouter, GuestPAddr, GuestPAddr), String> {
+) -> Result<BootServicesInit, String> {
     let hid_len = ByteLen::new(
         u64::try_from(HID_SHARED_MEMORY_SIZE)
             .map_err(|_| String::from("HID shared memory size overflow"))?,
@@ -1170,7 +1179,7 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
         .write_physical(time_paddr, &time_shmem_image, WriterId::HleService(0))
         .map_err(|err| format!("failed to initialize time shared memory: {err}"))?;
 
-    Ok((ipc, hid_paddr, time_paddr))
+    Ok((ipc, hid_paddr, time_paddr, service_set.vi_state()))
 }
 
 /// Boots an NRO image into a single authoritative `KernelState` + `IpcRouter` + `ServiceSet`,
@@ -1193,10 +1202,10 @@ fn boot_nro_guest<P: MappingPublisher>(
     let (mut kernel, main_thread, plan) =
         create_boot_kernel_and_main_thread(&image, platform, dram_layout, dram_bytes, &boot_cfg)?;
     map_boot_segments_and_regions(&mut kernel, publisher, &image, raw_nro, &boot_cfg, &plan)?;
-    let (ipc, hid_shmem_paddr, time_shmem_paddr) =
+    let (ipc, hid_shmem_paddr, time_shmem_paddr, vi_state) =
         init_boot_services_and_shmem(&mut kernel, publisher, sd_fs)?;
     #[cfg(not(test))]
-    let _ = (hid_shmem_paddr, time_shmem_paddr);
+    let _ = (hid_shmem_paddr, time_shmem_paddr, vi_state);
 
     Ok(BootedGuest {
         kernel,
@@ -1207,6 +1216,8 @@ fn boot_nro_guest<P: MappingPublisher>(
         hid_shmem_paddr,
         #[cfg(test)]
         time_shmem_paddr,
+        #[cfg(test)]
+        vi_state,
     })
 }
 
@@ -2154,6 +2165,38 @@ where
         }
     }
 
+    fn try_idle_wakeup(&mut self) -> bool {
+        let now_tick = self.kernel.system_tick();
+        let kernel_wake = self.kernel.next_wake_tick();
+        let periodic_wake = self
+            .ipc
+            .next_periodic_event_tick(now_tick)
+            .filter(|&t| t > now_tick);
+        let next_deadline = match (kernel_wake, periodic_wake) {
+            (Some(kw), Some(pw)) => Some(kw.min(pw)),
+            (Some(kw), None) => Some(kw),
+            (None, Some(pw)) => Some(pw),
+            (None, None) => None,
+        };
+        if let Some(deadline) = next_deadline {
+            let _ = self.kernel.set_system_tick(deadline);
+            self.ipc
+                .advance_periodic_events(self.kernel.system_tick(), &mut self.kernel);
+            if select_running_thread(&self.kernel, self.next_core_cursor).is_some() {
+                return true;
+            }
+            if let Some(kw) = kernel_wake {
+                let _ = self.kernel.set_system_tick(kw);
+                self.ipc
+                    .advance_periodic_events(self.kernel.system_tick(), &mut self.kernel);
+                if select_running_thread(&self.kernel, self.next_core_cursor).is_some() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn run_until_stop(&mut self, max_steps: u64) -> Result<VerifyOutcome, String> {
         let mut total_steps: u64 = 0;
         loop {
@@ -2169,21 +2212,23 @@ where
             let Some((selected_core, next_handle)) =
                 select_running_thread(&self.kernel, self.next_core_cursor)
             else {
-                if let Some(deadline) = self.kernel.next_wake_tick() {
-                    let _ = self.kernel.set_system_tick(deadline);
+                let blocked_threads = count_blocked_threads(&self.kernel, &self.threads);
+                if blocked_threads == 0 {
+                    return Ok(VerifyOutcome::Matched(Box::new(build_run_report(
+                        &self.kernel,
+                        &self.ipc,
+                        StopReason::AllThreadsExited,
+                        total_steps,
+                    ))));
+                }
+                if self.try_idle_wakeup() {
                     continue;
                 }
-                let blocked_threads = count_blocked_threads(&self.kernel, &self.threads);
-                let reason = if blocked_threads > 0 {
-                    let _ = self.ipc.gaps_mut().mark_last_causal();
-                    StopReason::Deadlock { blocked_threads }
-                } else {
-                    StopReason::AllThreadsExited
-                };
+                let _ = self.ipc.gaps_mut().mark_last_causal();
                 return Ok(VerifyOutcome::Matched(Box::new(build_run_report(
                     &self.kernel,
                     &self.ipc,
-                    reason,
+                    StopReason::Deadlock { blocked_threads },
                     total_steps,
                 ))));
             };
@@ -2207,6 +2252,8 @@ where
             total_steps = total_steps.saturating_add(executed);
             if executed != 0 {
                 let _ = self.kernel.advance_ticks(executed);
+                self.ipc
+                    .advance_periodic_events(self.kernel.system_tick(), &mut self.kernel);
             }
             if let Some(ts) = self.threads.get_mut(&next_handle) {
                 ts.remaining_quantum = ts.remaining_quantum.saturating_sub(executed);
@@ -5941,5 +5988,354 @@ mod tests {
         assert_eq!(paddrs_nc[0], GuestPAddr::new(0x1000));
         assert_eq!(paddrs_nc[1], GuestPAddr::new(0x3_0000));
         teardown_host_memory(&host).unwrap();
+    }
+
+    fn build_interp_verify_session<'h>(
+        host_a: &'h super::CliHostMemory,
+        host_b: &'h super::CliHostMemory,
+        raw_nro: &[u8],
+    ) -> (
+        super::VerifySession<'h, InterpA64, InterpA64>,
+        viberden_types::KernelObjectHandle,
+        std::sync::Arc<std::sync::Mutex<viberden_hos::services::ViState>>,
+    ) {
+        use std::collections::BTreeMap;
+        use viberden_cpu_oracle::ComparePolicy;
+        use viberden_hos::runner::{DEFAULT_QUANTUM_TICKS, PendingSvcWriteback, ThreadExecState};
+        use viberden_hos::svc_abi::TlsSlotAllocator;
+
+        let mut publisher = super::MirroringPublisher::new(host_a, host_b);
+        let booted = boot_nro_guest(
+            raw_nro,
+            Platform::Switch1,
+            DramLayout::Gb4,
+            TEST_DRAM_BYTES,
+            None,
+            Box::new(MemorySdFs::new()),
+            &mut publisher,
+        )
+        .unwrap();
+        let facts = booted.kernel.platform();
+        let cpu_a = HostCpuMemoryAdapter::new(host_a, 0, 0, facts.cntfrq_hz).unwrap();
+        let cpu_b = HostCpuMemoryAdapter::new(host_b, 0, 0, facts.cntfrq_hz).unwrap();
+        let hle_a = host_a.open_producer_view(WriterId::HleService(0)).unwrap();
+        let hle_b = host_b.open_producer_view(WriterId::HleService(0)).unwrap();
+        let _ = host_a.drain_write_log(|_| ControlFlow::Continue(()));
+        let _ = host_b.drain_write_log(|_| ControlFlow::Continue(()));
+        let mut threads = BTreeMap::new();
+        threads.insert(
+            booted.main_thread,
+            ThreadExecState {
+                ctx: booted.plan.initial_context,
+                tls_va: booted.plan.tls_va,
+                pending_writeback: PendingSvcWriteback::None,
+                remaining_quantum: DEFAULT_QUANTUM_TICKS,
+            },
+        );
+        let session = super::VerifySession {
+            host_a,
+            host_b,
+            publisher,
+            kernel: booted.kernel,
+            ipc: booted.ipc,
+            ref_core: InterpA64::new(),
+            cand_core: InterpA64::new(),
+            cpu_a,
+            cpu_b,
+            hle_a,
+            hle_b,
+            threads,
+            active_thread: None,
+            next_core_cursor: 0,
+            tls_allocator: TlsSlotAllocator::with_initial_page(booted.plan.tls_va, 1),
+            icache_scratch_a: Vec::new(),
+            icache_scratch_b: Vec::new(),
+            policy: ComparePolicy::x64_verify(),
+        };
+        (session, booted.main_thread, booted.vi_state)
+    }
+
+    fn run_guest_machine_vsync_wait(wait_nro: &[u8], timeout_ns: u64) -> super::RunReport {
+        use std::rc::Rc;
+        use viberden_memory_model::GuestMemoryAccess;
+
+        let host_gm = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        let rep = {
+            let mut pub_gm = HostMappingPublisher::new(&host_gm);
+            let mut booted = boot_nro_guest(
+                wait_nro,
+                Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
+                None,
+                Box::new(MemorySdFs::new()),
+                &mut pub_gm,
+            )
+            .unwrap();
+            let ev_obj = booted.kernel.create_event_object(false).unwrap();
+            let ev_gh = booted.kernel.insert_ipc_handle(ev_obj).unwrap();
+            booted
+                .vi_state
+                .lock()
+                .unwrap()
+                .register_vsync_event(ev_obj, 0);
+            let handles_va = GuestVAddr::new(booted.plan.stack_top_va.get() - 16);
+            let mut hle = host_gm.open_producer_view(WriterId::HleService(0)).unwrap();
+            hle.write_bytes(
+                handles_va,
+                WriterId::HleService(0),
+                &ev_gh.raw().to_le_bytes(),
+            )
+            .unwrap();
+            drop(hle);
+            let mut ctx = booted.plan.initial_context;
+            let _ = ctx.set_gpr(1, handles_va.get());
+            let _ = ctx.set_gpr(2, 1);
+            let _ = ctx.set_gpr(3, timeout_ns);
+            let facts = booted.kernel.platform();
+            let wle = Rc::new(RefCell::new(None));
+            let env = super::HostRunnerEnv::new(&host_gm, facts.cntfrq_hz, wle).unwrap();
+            let mut machine = super::GuestMachine::new(
+                InterpA64::new(),
+                env,
+                pub_gm,
+                booted.kernel,
+                booted.ipc,
+                booted.main_thread,
+                ctx,
+                booted.plan.tls_va,
+                super::RunnerConfig::default(),
+            )
+            .unwrap();
+            let rep = machine.run_until_stop(32).unwrap();
+            assert_eq!(
+                machine.thread_state(booted.main_thread).unwrap().ctx.x[0],
+                0
+            );
+            assert_eq!(
+                machine.thread_state(booted.main_thread).unwrap().ctx.x[1],
+                0
+            );
+            rep
+        };
+        teardown_host_memory(&host_gm).unwrap();
+        rep
+    }
+
+    #[test]
+    fn verify_session_and_guest_machine_wake_on_same_vsync_edge_finite_and_infinite_timeout() {
+        use viberden_hos::loader::nro_fixture::enc_svc;
+        use viberden_hos::services::VSYNC_INTERVAL_TICKS;
+        use viberden_memory_model::GuestMemoryAccess;
+
+        let (wait_nro, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[enc_svc(0x18), enc_svc(0x07)],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            include_mod0: true,
+            build_id: [0xD1; 32],
+        })
+        .unwrap();
+
+        // Test BOTH finite timeout (100 ms = 1_920_000 ticks > 1 VSync period) and infinite (-1).
+        for timeout_ns in [100_000_000_u64, u64::MAX] {
+            let gm_report = run_guest_machine_vsync_wait(&wait_nro, timeout_ns);
+
+            let (host_a, host_b) = (
+                create_host_memory(TEST_DRAM_BYTES).unwrap(),
+                create_host_memory(TEST_DRAM_BYTES).unwrap(),
+            );
+            let vs_report = {
+                let (mut session, main_h, vi_state) =
+                    build_interp_verify_session(&host_a, &host_b, &wait_nro);
+                let ev_obj = session.kernel.create_event_object(false).unwrap();
+                let ev_gh = session.kernel.insert_ipc_handle(ev_obj).unwrap();
+                vi_state.lock().unwrap().register_vsync_event(ev_obj, 0);
+                let handles_va = GuestVAddr::new(session.threads[&main_h].ctx.sp - 16);
+                let raw = ev_gh.raw().to_le_bytes();
+                session
+                    .hle_a
+                    .write_bytes(handles_va, WriterId::HleService(0), &raw)
+                    .unwrap();
+                session
+                    .hle_b
+                    .write_bytes(handles_va, WriterId::HleService(0), &raw)
+                    .unwrap();
+                let _ = host_a.drain_write_log(|_| ControlFlow::Continue(()));
+                let _ = host_b.drain_write_log(|_| ControlFlow::Continue(()));
+                let ctx = &mut session.threads.get_mut(&main_h).unwrap().ctx;
+                let _ = ctx.set_gpr(1, handles_va.get());
+                let _ = ctx.set_gpr(2, 1);
+                let _ = ctx.set_gpr(3, timeout_ns);
+                let super::VerifyOutcome::Matched(rep) = session.run_until_stop(32).unwrap() else {
+                    panic!("expected Matched");
+                };
+                assert_eq!(session.threads[&main_h].ctx.x[0], 0);
+                assert_eq!(session.threads[&main_h].ctx.x[1], 0);
+                *rep
+            };
+            teardown_host_memory(&host_a).unwrap();
+            teardown_host_memory(&host_b).unwrap();
+
+            assert_eq!(gm_report.stop_reason, StopReason::ProcessExited);
+            assert_eq!(vs_report.stop_reason, StopReason::ProcessExited);
+            assert_eq!(vs_report.total_ticks, gm_report.total_ticks);
+            assert!(vs_report.total_ticks >= VSYNC_INTERVAL_TICKS);
+            assert!(vs_report.total_ticks < 1_920_000);
+        }
+    }
+
+    #[test]
+    fn verify_session_periodic_active_ticks_o1_sleep_fallback_and_stale_guard() {
+        use viberden_hos::ipc::IpcBridge;
+        use viberden_hos::loader::nro_fixture::enc_svc;
+        use viberden_hos::services::VSYNC_INTERVAL_TICKS;
+
+        // 1. Active ticks: NOP; svcExitProcess crossing VSYNC_INTERVAL_TICKS signals VSync.
+        let (nop_nro, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD503_201F, enc_svc(0x07)],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            include_mod0: true,
+            build_id: [0xD2; 32],
+        })
+        .unwrap();
+        let (host_a, host_b) = (
+            create_host_memory(TEST_DRAM_BYTES).unwrap(),
+            create_host_memory(TEST_DRAM_BYTES).unwrap(),
+        );
+        {
+            let (mut session, _main_h, vi_state) =
+                build_interp_verify_session(&host_a, &host_b, &nop_nro);
+            let ev_obj = session.kernel.create_event_object(false).unwrap();
+            vi_state.lock().unwrap().register_vsync_event(ev_obj, 0);
+            let _ = session.kernel.set_system_tick(VSYNC_INTERVAL_TICKS - 1);
+            let out = session.run_until_stop(16).unwrap();
+            assert!(matches!(
+                out,
+                super::VerifyOutcome::Matched(ref r) if r.stop_reason == StopReason::ProcessExited
+            ));
+            assert_eq!(
+                session.kernel.objects().get(ev_obj).unwrap().is_signaled(),
+                Some(true)
+            );
+        }
+        teardown_host_memory(&host_a).unwrap();
+        teardown_host_memory(&host_b).unwrap();
+
+        // 2. O(1) sleep fallback: SleepThread(100ms) + registered VSync jumps to kernel_wake
+        //    and advances VSync deadline past kernel_wake.
+        let (sleep_nro, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[enc_svc(0x0B), enc_svc(0x07)],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            include_mod0: true,
+            build_id: [0xD3; 32],
+        })
+        .unwrap();
+        let (host_a, host_b) = (
+            create_host_memory(TEST_DRAM_BYTES).unwrap(),
+            create_host_memory(TEST_DRAM_BYTES).unwrap(),
+        );
+        {
+            let (mut session, main_h, vi_state) =
+                build_interp_verify_session(&host_a, &host_b, &sleep_nro);
+            let ev_obj = session.kernel.create_event_object(false).unwrap();
+            vi_state.lock().unwrap().register_vsync_event(ev_obj, 0);
+            let _ = session
+                .threads
+                .get_mut(&main_h)
+                .unwrap()
+                .ctx
+                .set_gpr(0, 100_000_000);
+            let super::VerifyOutcome::Matched(rep) = session.run_until_stop(16).unwrap() else {
+                panic!("expected Matched");
+            };
+            assert_eq!(rep.stop_reason, StopReason::ProcessExited);
+            assert!(rep.total_ticks >= 1_920_000);
+            assert!(session.ipc.next_periodic_event_tick(rep.total_ticks) > Some(rep.total_ticks));
+        }
+        teardown_host_memory(&host_a).unwrap();
+        teardown_host_memory(&host_b).unwrap();
+    }
+
+    #[test]
+    fn verify_session_periodic_deadlock_and_stale_tick_guard() {
+        use viberden_hos::ipc::IpcBridge;
+        use viberden_hos::loader::nro_fixture::enc_svc;
+        use viberden_memory_model::GuestMemoryAccess;
+
+        // 3. Deadlock guard + stale periodic tick (`next_vsync_tick == now_tick`).
+        let (wait_nro, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[enc_svc(0x18), enc_svc(0x07)],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            include_mod0: true,
+            build_id: [0xD4; 32],
+        })
+        .unwrap();
+        let (host_a, host_b) = (
+            create_host_memory(TEST_DRAM_BYTES).unwrap(),
+            create_host_memory(TEST_DRAM_BYTES).unwrap(),
+        );
+        {
+            let (mut session, main_h, vi_state) =
+                build_interp_verify_session(&host_a, &host_b, &wait_nro);
+            let vsync_obj = session.kernel.create_event_object(false).unwrap();
+            let other_obj = session.kernel.create_event_object(false).unwrap();
+            let other_gh = session.kernel.insert_ipc_handle(other_obj).unwrap();
+            vi_state.lock().unwrap().register_vsync_event(vsync_obj, 0);
+            let handles_va = GuestVAddr::new(session.threads[&main_h].ctx.sp - 16);
+            let raw = other_gh.raw().to_le_bytes();
+            session
+                .hle_a
+                .write_bytes(handles_va, WriterId::HleService(0), &raw)
+                .unwrap();
+            session
+                .hle_b
+                .write_bytes(handles_va, WriterId::HleService(0), &raw)
+                .unwrap();
+            let _ = host_a.drain_write_log(|_| ControlFlow::Continue(()));
+            let _ = host_b.drain_write_log(|_| ControlFlow::Continue(()));
+            let ctx = &mut session.threads.get_mut(&main_h).unwrap().ctx;
+            let _ = ctx.set_gpr(1, handles_va.get());
+            let _ = ctx.set_gpr(2, 1);
+            let _ = ctx.set_gpr(3, u64::MAX);
+            let super::VerifyOutcome::Matched(rep) = session.run_until_stop(16).unwrap() else {
+                panic!("expected Matched");
+            };
+            assert_eq!(rep.stop_reason, StopReason::Deadlock { blocked_threads: 1 });
+
+            // Stale guard: when `now_tick == next_vsync_tick`, `try_idle_wakeup` must NOT fire.
+            let stale_tick = session
+                .ipc
+                .next_periodic_event_tick(rep.total_ticks)
+                .unwrap();
+            session
+                .kernel
+                .objects_mut()
+                .get_mut(vsync_obj)
+                .unwrap()
+                .as_event_mut()
+                .unwrap()
+                .signaled = false;
+            let _ = session.kernel.set_system_tick(stale_tick);
+            assert!(!session.try_idle_wakeup());
+            assert_eq!(
+                session
+                    .kernel
+                    .objects()
+                    .get(vsync_obj)
+                    .unwrap()
+                    .is_signaled(),
+                Some(false)
+            );
+        }
+        teardown_host_memory(&host_a).unwrap();
+        teardown_host_memory(&host_b).unwrap();
     }
 }

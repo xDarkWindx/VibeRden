@@ -9,6 +9,7 @@
 //! - [`DirectoryHandle`] (`fsp-srv::IDirectory`): `Read` (0) (`0x310`-byte `DirectoryEntry`),
 //!   `GetEntryCount` (1), plus `on_close` releasing the open-directory slot.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -21,6 +22,16 @@ use crate::services::sd_fs::{
     DEFAULT_MAX_OPEN_DIRS, FS_MAX_PATH_LEN, MemorySdFs, NormalizedSdPath, SdDirEntry, SdEntryType,
     SdFileId, SdOpenDirMode, SdOpenMode, VirtualSdFs,
 };
+
+/// Maximum number of distinct `(SaveDataSpaceId, SaveDataAttribute)` ephemeral save-data
+/// namespaces tracked per session.
+pub const MAX_EPHEMERAL_SAVE_DATA_NAMESPACES: usize = 64;
+
+/// Key identifying an isolated ephemeral save-data namespace `(space_id, attribute)`.
+pub type SaveDataKey = (u8, [u8; 0x40]);
+
+/// Bounded per-session map of isolated ephemeral save-data filesystems.
+pub type SaveDataMap = Arc<Mutex<BTreeMap<SaveDataKey, Arc<Mutex<MemorySdFs>>>>>;
 
 /// Wire byte size of a single Horizon OS `FsDirectoryEntry` (`0x310` bytes).
 pub const DIRECTORY_ENTRY_SIZE: usize = 0x310;
@@ -44,7 +55,7 @@ pub const FSP_PROXY_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 51,
         name: "OpenSaveDataFileSystem",
-        status: ServiceCmdStatus::Implemented,
+        status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
         cmd_id: 1005,
@@ -254,7 +265,7 @@ impl OpenDirTracker {
 pub struct FileSystemProxy {
     current_process_id: Option<u64>,
     dir_tracker: Arc<OpenDirTracker>,
-    temp_fs: Arc<Mutex<MemorySdFs>>,
+    save_data_fs: SaveDataMap,
 }
 
 impl Default for FileSystemProxy {
@@ -273,19 +284,16 @@ impl FileSystemProxy {
     /// Creates a new `fsp-srv::IFileSystemProxy` sharing `dir_tracker` across the session.
     #[must_use]
     pub fn with_dir_tracker(dir_tracker: Arc<OpenDirTracker>) -> Self {
-        Self::with_shared(dir_tracker, Arc::new(Mutex::new(MemorySdFs::new())))
+        Self::with_shared(dir_tracker, Arc::new(Mutex::new(BTreeMap::new())))
     }
 
-    /// Creates a new `fsp-srv::IFileSystemProxy` sharing `dir_tracker` and ephemeral `temp_fs`.
+    /// Creates a new `fsp-srv::IFileSystemProxy` sharing `dir_tracker` and ephemeral `save_data_fs`.
     #[must_use]
-    pub const fn with_shared(
-        dir_tracker: Arc<OpenDirTracker>,
-        temp_fs: Arc<Mutex<MemorySdFs>>,
-    ) -> Self {
+    pub const fn with_shared(dir_tracker: Arc<OpenDirTracker>, save_data_fs: SaveDataMap) -> Self {
         Self {
             current_process_id: None,
             dir_tracker,
-            temp_fs,
+            save_data_fs,
         }
     }
 
@@ -301,6 +309,24 @@ impl FileSystemProxy {
         };
         self.current_process_id = Some(pid);
         ResultCode::SUCCESS
+    }
+
+    fn open_or_create_save_data(
+        &self,
+        key: SaveDataKey,
+    ) -> Result<Arc<Mutex<MemorySdFs>>, ResultCode> {
+        let Ok(mut map) = self.save_data_fs.lock() else {
+            return Err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        if let Some(existing) = map.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        if map.len() >= MAX_EPHEMERAL_SAVE_DATA_NAMESPACES {
+            return Err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+        }
+        let fs = Arc::new(Mutex::new(MemorySdFs::new()));
+        map.insert(key, Arc::clone(&fs));
+        Ok(fs)
     }
 }
 
@@ -339,9 +365,19 @@ impl ServiceHandler for FileSystemProxy {
             },
             51 => {
                 // In<SaveDataSpaceId> (1 B + 7 B pad) + In<SaveDataAttribute> (0x40 B) = 0x48 B.
-                if req.raw_in.get(..0x48).is_none() {
+                let (Some(&space_id), Some(attr_slice)) =
+                    (req.raw_in.first(), req.raw_in.get(8..0x48))
+                else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
-                }
+                };
+                let Ok(attr): Result<[u8; 0x40], _> = attr_slice.try_into() else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let fs = match self.open_or_create_save_data((space_id, attr)) {
+                    Ok(fs) => fs,
+                    Err(rc) => return IpcResponse::err(rc),
+                };
+                ctx.record_stub_ok(self.interface_name(), req.cmd_id);
                 IpcResponse {
                     result: ResultCode::SUCCESS,
                     raw_out: Vec::new(),
@@ -349,7 +385,7 @@ impl ServiceHandler for FileSystemProxy {
                     out_buffers_c: Vec::new(),
                     out_objects: vec![OutObject::Interface(Box::new(FileSystem::new_ephemeral(
                         Arc::clone(&self.dir_tracker),
-                        Arc::clone(&self.temp_fs),
+                        fs,
                     )))],
                     always_move_handles: false,
                 }
@@ -1983,6 +2019,116 @@ mod tests {
             )
             .result,
             ResultCode::FS_PATH_NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn fsp_open_save_data_isolates_namespaces_records_gap_and_enforces_cap() {
+        use crate::ipc::ServiceGapKind;
+        use crate::services::ServiceSet;
+        use crate::svc::{KernelState, SvcRequest};
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        ServiceSet::new()
+            .register_into(router.registry_mut())
+            .expect("reg");
+        let (_, fsp_sess) = open_direct_session(&mut kernel, &mut router, "fsp-srv");
+        let (_, fsp_sess2) = open_direct_session(&mut kernel, &mut router, "fsp-srv");
+        let mut mem = MockGuestMem::new();
+
+        let make_key = |space_id: u8, tag: u8| {
+            let mut raw = [0u8; 0x48];
+            raw[0] = space_id;
+            raw[8] = tag;
+            raw[0x47] = tag;
+            raw
+        };
+        let open_save =
+            |r: &mut IpcRouter, k: &mut KernelState, m: &mut MockGuestMem, s, key: &[u8]| {
+                let req = build_cmif_req(false, &[], &[], &[], &[], &[], 51, key);
+                send_cmif(r, k, caller, s, m, &req)
+            };
+
+        // (a) Open namespace A = (1, tag=1) and create /save.dat.
+        let key_a = make_key(1, 1);
+        let open_a = open_save(&mut router, &mut kernel, &mut mem, fsp_sess, &key_a);
+        assert_eq!(open_a.result, ResultCode::SUCCESS);
+        let fs_a = resolve_move_session(&kernel, open_a.move_handles[0]);
+        let x_file = write_path_x(&mut mem, BUF_X0_VA, "/save.dat");
+        let mut create_raw = [0u8; 16];
+        create_raw[8..16].copy_from_slice(&8_i64.to_le_bytes());
+        let create_req = build_cmif_req(false, &[], &[x_file], &[], &[], &[], 0, &create_raw);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fs_a,
+                &mut mem,
+                &create_req
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        // Distinct space_id (2, tag=1) and distinct attr (1, tag=2) do NOT see /save.dat.
+        let stat_req = build_cmif_req(false, &[], &[x_file], &[], &[], &[], 7, &[]);
+        for other_key in [make_key(2, 1), make_key(1, 2)] {
+            let open_o = open_save(&mut router, &mut kernel, &mut mem, fsp_sess, &other_key);
+            assert_eq!(open_o.result, ResultCode::SUCCESS);
+            let fs_o = resolve_move_session(&kernel, open_o.move_handles[0]);
+            assert_eq!(
+                send_cmif(&mut router, &mut kernel, caller, fs_o, &mut mem, &stat_req).result,
+                ResultCode::FS_PATH_NOT_FOUND
+            );
+        }
+
+        // (b) Reopening the same (space_id, attr) on a separate fsp-srv session sees /save.dat.
+        let reopen_a = open_save(&mut router, &mut kernel, &mut mem, fsp_sess2, &key_a);
+        assert_eq!(reopen_a.result, ResultCode::SUCCESS);
+        let fs_a2 = resolve_move_session(&kernel, reopen_a.move_handles[0]);
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, fs_a2, &mut mem, &stat_req).result,
+            ResultCode::SUCCESS
+        );
+
+        // (c) service_gaps records fsp-srv::IFileSystemProxy cmd 51 as StubOkCommand.
+        assert!(router.gaps().ranked_entries().into_iter().any(|e| {
+            e.key.service_name == "fsp-srv"
+                && e.key.cmd_id == 51
+                && e.key.gap_kind == ServiceGapKind::StubOkCommand
+                && e.catalog_name.as_deref() == Some("OpenSaveDataFileSystem")
+        }));
+
+        // (d) Filling up to MAX_EPHEMERAL_SAVE_DATA_NAMESPACES (3 already used) succeeds,
+        //     and the next distinct key fails closed with KERNEL_OUT_OF_RESOURCE.
+        for i in 3..MAX_EPHEMERAL_SAVE_DATA_NAMESPACES {
+            let k = make_key(10, u8::try_from(i).expect("u8"));
+            let r = open_save(&mut router, &mut kernel, &mut mem, fsp_sess, &k);
+            assert_eq!(r.result, ResultCode::SUCCESS);
+            let _ = kernel.dispatch_svc(
+                caller,
+                SvcRequest::CloseHandle {
+                    handle: r.move_handles[0],
+                },
+                None,
+            );
+        }
+        assert_eq!(
+            open_save(
+                &mut router,
+                &mut kernel,
+                &mut mem,
+                fsp_sess,
+                &make_key(99, 99)
+            )
+            .result,
+            ResultCode::KERNEL_OUT_OF_RESOURCE
+        );
+        assert_eq!(
+            open_save(&mut router, &mut kernel, &mut mem, fsp_sess, &key_a).result,
+            ResultCode::SUCCESS
         );
     }
 }

@@ -30,8 +30,9 @@ use viberden_hw_spec::maxwell::{
 use viberden_policy::PolicySet;
 use viberden_shader::frontend::maxwell::{MaxwellOpcode, decode_instruction};
 use viberden_shader::{
-    CbufBinding, DeviceCaps as ShaderDeviceCaps, MAXWELL_HEADER_BYTES, MaxwellHeader, ShaderStage,
-    Texture2dBinding, TranslateConfig, texture_2d_descriptor_binding, translate_maxwell_to_spirv,
+    AttrId, CbufBinding, DeviceCaps as ShaderDeviceCaps, MAXWELL_HEADER_BYTES, MaxwellHeader,
+    ShaderStage, Texture2dBinding, TranslateConfig, texture_2d_descriptor_binding,
+    translate_maxwell_to_spirv,
 };
 use viberden_types::{ByteLen, GpuVAddr};
 
@@ -1782,6 +1783,20 @@ fn prepare_zeta_clear_bytes(
     }
 }
 
+fn validate_fs_window_origin(
+    window_origin: Maxwell3dWindowOrigin,
+    input_attrs: &[AttrId],
+) -> Result<(), GpuExecError> {
+    if window_origin.mode == Maxwell3dWindowOriginMode::LowerLeft
+        && input_attrs.iter().any(|a| matches!(a, AttrId::Position(_)))
+    {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_lower_left_frag_coord",
+        });
+    }
+    Ok(())
+}
+
 fn validate_draw_preconditions(
     cmd: &Maxwell3dDrawSnapshot,
     bus: &dyn GpuMemoryBus,
@@ -1794,6 +1809,11 @@ fn validate_draw_preconditions(
     if cmd.stencil_enable {
         return Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_stencil_test",
+        });
+    }
+    if cmd.window_origin.flip_y {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_window_origin_flip_y",
         });
     }
     let via_header_index = match cmd.sampler_binding {
@@ -2012,6 +2032,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             self.translate_stage_shader(&vs_bytecode, &vs_cfg, "maxwell3d_vs_translate_failed")?;
         let fs_tr =
             self.translate_stage_shader(&fs_bytecode, &fs_cfg, "maxwell3d_fs_translate_failed")?;
+        validate_fs_window_origin(cmd.window_origin, &fs_tr.resources.input_attrs)?;
 
         let mut cbufs = Vec::new();
         fetch_stage_cbufs(
@@ -7077,6 +7098,120 @@ mod tests {
                 op: "maxwell3d_partial_clear_format"
             })
         );
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_w12_c5_window_origin_flip_y_and_lower_left_frag_coord_fail_closed() {
+        let mut bus = SparseBus::default();
+        let (prog_va, rt_va) = (0x0010_0000u64, 0x0030_0000u64);
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[], 0xF, &[]),
+            &[
+                enc_mov32i(0, 0.0f32.to_bits()),
+                enc_mov32i(1, 0.0f32.to_bits()),
+                enc_mov32i(2, 0.0f32.to_bits()),
+                enc_mov32i(3, 1.0f32.to_bits()),
+                enc_ast(0, 0x70, 3),
+                enc_exit(),
+            ],
+        );
+        // FS reading AttrId::Position(0) (gl_FragCoord.x via IPA at byte offset 0x70 -> word 0x1C).
+        let fs_frag_coord = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_ipa(0, 0x1C),
+                enc_mov32i(1, 0),
+                enc_mov32i(2, 0),
+                enc_mov32i(3, 1.0f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        // FS NOT reading AttrId::Position.
+        let fs_solid = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 1.0f32.to_bits()),
+                enc_mov32i(1, 0),
+                enc_mov32i(2, 0),
+                enc_mov32i(3, 1.0f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(prog_va, &vs);
+        bus.write_bytes(prog_va + 0x400, &fs_frag_coord);
+        bus.write_bytes(prog_va + 0x800, &fs_solid);
+        bus.map_zero(rt_va, 4 * 4 * 4);
+
+        let rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(rt_va),
+            width: 16,
+            height: 4,
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(rt_va), ByteLen::new(64)).unwrap(),
+        };
+        let mut base = sample_draw_snapshot(rt);
+        base.vertex_program.gpu_va = GpuVAddr::new(prog_va);
+        base.fragment_program.gpu_va = GpuVAddr::new(prog_va + 0x400);
+        base.surface_clip = Maxwell3dSurfaceClip {
+            x: 0,
+            width: 4,
+            y: 0,
+            height: 4,
+        };
+
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: PolicySet::resolve(&[], None).effective,
+            validation: true,
+        });
+
+        // 1) flip_y == true rejected before worker spawn.
+        let mut flip_cmd = base.clone();
+        flip_cmd.window_origin = Maxwell3dWindowOrigin {
+            mode: Maxwell3dWindowOriginMode::UpperLeft,
+            flip_y: true,
+        };
+        assert_eq!(
+            sink.draw(&flip_cmd, &mut bus),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_window_origin_flip_y"
+            })
+        );
+        assert!(!sink.has_spawned_worker());
+
+        // 2) LowerLeft + FS reading AttrId::Position rejected before worker spawn.
+        let mut ll_fc_cmd = base.clone();
+        ll_fc_cmd.window_origin = Maxwell3dWindowOrigin {
+            mode: Maxwell3dWindowOriginMode::LowerLeft,
+            flip_y: false,
+        };
+        assert_eq!(
+            sink.draw(&ll_fc_cmd, &mut bus),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_lower_left_frag_coord"
+            })
+        );
+        assert!(!sink.has_spawned_worker());
+
+        // 3) UpperLeft + FS reading AttrId::Position passes guard and draws cleanly.
+        let mut ul_fc_cmd = base.clone();
+        ul_fc_cmd.window_origin = Maxwell3dWindowOrigin {
+            mode: Maxwell3dWindowOriginMode::UpperLeft,
+            flip_y: false,
+        };
+        sink.draw(&ul_fc_cmd, &mut bus).unwrap();
+
+        // 4) LowerLeft + FS NOT reading AttrId::Position passes guard and draws cleanly.
+        let mut ll_solid_cmd = base;
+        ll_solid_cmd.fragment_program.gpu_va = GpuVAddr::new(prog_va + 0x800);
+        ll_solid_cmd.window_origin = Maxwell3dWindowOrigin {
+            mode: Maxwell3dWindowOriginMode::LowerLeft,
+            flip_y: false,
+        };
+        sink.draw(&ll_solid_cmd, &mut bus).unwrap();
         assert_eq!(sink.finish().unwrap().error_count, 0);
     }
 }

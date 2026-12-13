@@ -337,17 +337,23 @@ impl ServiceHandler for FileSystemProxy {
                 ))))],
                 always_move_handles: false,
             },
-            51 => IpcResponse {
-                result: ResultCode::SUCCESS,
-                raw_out: Vec::new(),
-                out_buffers_b: Vec::new(),
-                out_buffers_c: Vec::new(),
-                out_objects: vec![OutObject::Interface(Box::new(FileSystem::new_ephemeral(
-                    Arc::clone(&self.dir_tracker),
-                    Arc::clone(&self.temp_fs),
-                )))],
-                always_move_handles: false,
-            },
+            51 => {
+                // In<SaveDataSpaceId> (1 B + 7 B pad) + In<SaveDataAttribute> (0x40 B) = 0x48 B.
+                if req.raw_in.get(..0x48).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::Interface(Box::new(FileSystem::new_ephemeral(
+                        Arc::clone(&self.dir_tracker),
+                        Arc::clone(&self.temp_fs),
+                    )))],
+                    always_move_handles: false,
+                }
+            }
             1005 => {
                 // AccessLogMode::None = 0.
                 IpcResponse::ok_raw(0_u32.to_le_bytes().to_vec())
@@ -1840,6 +1846,20 @@ mod tests {
             .expect("register fsp-srv");
         let (_gh, fsp_sess) = open_direct_session(&mut kernel, &mut router, "fsp-srv");
         let mut mem = MockGuestMem::new();
+
+        // Truncated raw_in (< 0x48 bytes) on cmd 51 rejected with CMIF_INVALID_IN_RAW_SIZE.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 51, &[0u8; 0x10]),
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
 
         // OpenTemporaryStorage / OpenSaveDataFileSystem (cmd 51) -> ephemeral IFileSystem.
         let open_tmp = send_cmif(

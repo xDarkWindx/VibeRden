@@ -1310,9 +1310,13 @@ impl ViState {
         Some((reply, status))
     }
 
-    /// Registers a display `VSync` event handle for periodic 60 Hz signaling.
-    pub fn register_vsync_event(&mut self, handle: KernelObjectHandle) {
+    /// Registers a display `VSync` event handle for periodic 60 Hz signaling, arming the first
+    /// deadline at `now_tick + VSYNC_INTERVAL_TICKS` if no deadline is currently pending.
+    pub fn register_vsync_event(&mut self, handle: KernelObjectHandle, now_tick: u64) {
         self.vsync_events.insert(handle);
+        if self.next_vsync_deadline.is_none() {
+            self.next_vsync_deadline = Some(now_tick.saturating_add(VSYNC_INTERVAL_TICKS));
+        }
     }
 
     /// Unregisters a display `VSync` event handle and clears the pending deadline if none remain.
@@ -1875,8 +1879,9 @@ impl ApplicationDisplayService {
             Err(rc) => return IpcResponse::err(rc),
         };
         self.vsync_events.insert(display_id, obj_h);
+        let now_tick = ctx.system_tick();
         if let Ok(mut guard) = self.state.lock() {
-            guard.register_vsync_event(obj_h);
+            guard.register_vsync_event(obj_h, now_tick);
         }
         IpcResponse {
             result: ResultCode::SUCCESS,
@@ -4726,7 +4731,8 @@ mod tests {
             assert_eq!(guard.signal_due_vsync_events(0, &mut kernel), 0);
         }
 
-        // Open display service and acquire GetDisplayVsyncEvent (cmd 5202).
+        // Open display service and acquire GetDisplayVsyncEvent (cmd 5202) at tick 100.
+        kernel.set_system_tick(100);
         let req = build_cmif_req(false, &[], &[], &[], &[], &[], 2, &0_u32.to_le_bytes());
         let resp = send_cmif(&mut router, &mut kernel, caller, vi_sess, &mut mem, &req);
         let disp_sess = resolve_move_session(&kernel, resp.move_handles[0]);
@@ -4763,22 +4769,10 @@ mod tests {
 
         {
             let mut guard = state.lock().expect("lock");
-            assert_eq!(guard.next_vsync_tick(100), Some(100 + VSYNC_INTERVAL_TICKS));
-            // Not yet due at tick 100 -> sets deadline 100 + 320_000, signals 0.
-            assert_eq!(guard.signal_due_vsync_events(100, &mut kernel), 0);
-            assert!(
-                !kernel
-                    .objects()
-                    .get(ev_obj)
-                    .expect("ev")
-                    .as_event()
-                    .expect("ev")
-                    .signaled
-            );
-            assert_eq!(guard.next_vsync_tick(200), Some(100 + VSYNC_INTERVAL_TICKS));
-
-            // Due at deadline -> signals event and advances deadline by VSYNC_INTERVAL_TICKS.
-            let due = 100 + VSYNC_INTERVAL_TICKS;
+            // Idle timer-jump: next_vsync_tick(100) -> immediately signal at `due` without any
+            // prior call to signal_due_vsync_events(100, ...) MUST signal the 1st VSync!
+            let due = guard.next_vsync_tick(100).expect("armed deadline");
+            assert_eq!(due, 100 + VSYNC_INTERVAL_TICKS);
             assert_eq!(guard.signal_due_vsync_events(due, &mut kernel), 1);
             assert!(
                 kernel
@@ -4790,6 +4784,25 @@ mod tests {
                     .signaled
             );
             assert_eq!(guard.next_vsync_tick(due), Some(due + VSYNC_INTERVAL_TICKS));
+
+            // Before the next deadline, signal_due_vsync_events returns 0 without re-signaling.
+            kernel
+                .objects_mut()
+                .get_mut(ev_obj)
+                .expect("event")
+                .as_event_mut()
+                .expect("KEvent")
+                .signaled = false;
+            assert_eq!(guard.signal_due_vsync_events(due + 100, &mut kernel), 0);
+            assert!(
+                !kernel
+                    .objects()
+                    .get(ev_obj)
+                    .expect("ev")
+                    .as_event()
+                    .expect("ev")
+                    .signaled
+            );
 
             // Jumping multiple intervals advances cleanly to the next boundary strictly after now_tick.
             let multi_due = due + VSYNC_INTERVAL_TICKS;

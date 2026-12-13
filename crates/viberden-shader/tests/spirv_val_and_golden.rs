@@ -1984,3 +1984,38 @@ fn spirv_val_validates_w13_int_alu_compare_and_pred_ops() {
     let res = translate_maxwell_to_spirv(&build_stream(fs_hdr, &insns), &cfg).unwrap();
     assert_spirv_val_ok("w13_c5_int_alu_compare_pred_ops", &res.spirv);
 }
+
+#[test]
+fn spirv_val_validates_w13_c6a_flo_popc_prmt_p2r_r2p() {
+    let cfg = TranslateConfig::default();
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    let insns = [
+        enc_mov32i(1, 0x1234_5678),
+        enc_mov32i(2, 0x9ABC_DEF0),
+        enc_mov32i(3, 0x9832),
+        // FLO reg (unsigned), cbuf (signed + tilde + shift), imm
+        (0x5C30u64 << 48) | (1u64 << 20) | PRED_PT | 4,
+        (0x4C30u64 << 48) | (1u64 << 48) | (1u64 << 41) | (1u64 << 40) | (1u64 << 20) | PRED_PT | 5,
+        (0x3830u64 << 48) | (0x400u64 << 20) | PRED_PT | 6,
+        // POPC reg, cbuf (tilde), imm
+        (0x5C08u64 << 48) | (1u64 << 20) | PRED_PT | 7,
+        (0x4C08u64 << 48) | (1u64 << 40) | (2u64 << 20) | PRED_PT | 8,
+        (0x3808u64 << 48) | (0x5555u64 << 20) | PRED_PT | 9,
+        // PRMT reg, rc, cr, imm
+        (0x5BC0u64 << 48) | (2u64 << 39) | (3u64 << 20) | PRED_PT | (1u64 << 8) | 0x0A,
+        (0x53C0u64 << 48) | (3u64 << 39) | (1u64 << 20) | PRED_PT | (1u64 << 8) | 0x0B,
+        (0x4BC0u64 << 48) | (2u64 << 39) | (2u64 << 20) | PRED_PT | (1u64 << 8) | 0x0C,
+        (0x36C0u64 << 48) | (2u64 << 39) | (0xF765u64 << 20) | PRED_PT | (1u64 << 8) | 0x0D,
+        // R2P reg, cbuf, imm + P2R imm (byte_sel=1)
+        (0x5CF0u64 << 48) | (1u64 << 41) | (3u64 << 20) | PRED_PT | (10u64 << 8),
+        (0x4CF0u64 << 48) | (2u64 << 41) | (1u64 << 20) | PRED_PT | (11u64 << 8),
+        (0x38F0u64 << 48) | (0x7Fu64 << 20) | PRED_PT | (12u64 << 8),
+        (0x38E8u64 << 48) | (1u64 << 41) | (0x7Fu64 << 20) | PRED_PT | (13u64 << 8),
+        // Consume FLO/POPC outputs so SPIR-V emission of BitCount/FindUMsb/FindSMsb is exercised.
+        enc_iadd_reg(0, 4, 5),
+        enc_iadd_reg(0, 0, 7),
+        enc_exit(),
+    ];
+    let res = translate_maxwell_to_spirv(&build_stream(fs_hdr, &insns), &cfg).unwrap();
+    assert_spirv_val_ok("w13_c6a_flo_popc_prmt_p2r_r2p", &res.spirv);
+}

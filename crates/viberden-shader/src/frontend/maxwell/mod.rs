@@ -4,6 +4,7 @@ pub mod bundle;
 mod cfg;
 pub mod decode;
 pub mod lower;
+mod lower_int_ext;
 mod lower_stage2;
 
 pub use bundle::{DecodedWord, decode_bundles, pack_bundles};

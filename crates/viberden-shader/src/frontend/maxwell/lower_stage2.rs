@@ -1295,7 +1295,7 @@ impl LowerCtx<'_> {
                 let base = self.read_imm20_u32(raw);
                 self.lower_lea_lo(raw, base, guard, off)?;
             }
-            _ => {}
+            other => self.lower_int_ext_op(other, raw, guard, off)?,
         }
         Ok(())
     }

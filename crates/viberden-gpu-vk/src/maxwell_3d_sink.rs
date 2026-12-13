@@ -172,7 +172,9 @@ pub fn map_maxwell_vertex_layout(
     vertex_streams: &[Maxwell3dVertexStream],
     vertex_attribs: &[Maxwell3dVertexAttrib],
 ) -> Result<Maxwell3dVertexLayout, GpuExecError> {
-    if vertex_attribs.is_empty() {
+    let active: Vec<&Maxwell3dVertexAttrib> =
+        vertex_attribs.iter().filter(|a| !a.constant).collect();
+    if active.is_empty() {
         return Ok(Maxwell3dVertexLayout {
             stride: 0,
             attributes: Vec::new(),
@@ -190,9 +192,9 @@ pub fn map_maxwell_vertex_layout(
             op: "maxwell3d_vertex_divisor",
         });
     }
-    let mut attributes = Vec::with_capacity(vertex_attribs.len());
-    for attr in vertex_attribs {
-        if attr.stream != 0 || attr.constant || attr.bgra {
+    let mut attributes = Vec::with_capacity(active.len());
+    for attr in active {
+        if attr.stream != 0 || attr.bgra {
             return Err(GpuExecError::UnsupportedOp {
                 op: "maxwell3d_vertex_attrib",
             });
@@ -2509,7 +2511,37 @@ mod tests {
             ]
         );
 
-        // Missing stream 0, non-zero divisor, wrong stream, constant, bgra, unsupported format/size all fail closed.
+        // Disabled (constant / is_fixed) slots are ignored, even with no bound streams or
+        // arbitrary stream/bgra/format bits; active attributes keep strict fail-closed checks.
+        let disabled = Maxwell3dVertexAttrib {
+            location: 15,
+            stream: 3,
+            offset: 0,
+            size: 0x1F,
+            format: 1,
+            constant: true,
+            bgra: true,
+        };
+        assert_eq!(
+            map_maxwell_vertex_layout(&[], &[disabled]),
+            Ok(Maxwell3dVertexLayout {
+                stride: 0,
+                attributes: Vec::new(),
+            })
+        );
+        let mixed = [attribs[0], disabled];
+        let mixed_layout = map_maxwell_vertex_layout(&[stream0], &mixed).unwrap();
+        assert_eq!(mixed_layout.stride, 40);
+        assert_eq!(
+            mixed_layout.attributes,
+            vec![Maxwell3dVertexAttribute {
+                location: 0,
+                format: Maxwell3dVertexFormat::Float1,
+                offset: 0,
+            }]
+        );
+
+        // Missing stream 0, non-zero divisor, wrong stream, bgra, unsupported format/size all fail closed.
         assert!(map_maxwell_vertex_layout(&[], &attribs).is_err());
         let mut bad_stream = stream0;
         bad_stream.divisor = 1;
@@ -2523,15 +2555,15 @@ mod tests {
         bad.stream = 1;
         assert!(map_maxwell_vertex_layout(&[stream0], &[bad]).is_err());
         bad.stream = 0;
-        bad.constant = true;
-        assert!(map_maxwell_vertex_layout(&[stream0], &[bad]).is_err());
-        bad.constant = false;
         bad.bgra = true;
         assert!(map_maxwell_vertex_layout(&[stream0], &[bad]).is_err());
         bad.bgra = false;
         bad.format = 1;
         assert!(map_maxwell_vertex_layout(&[stream0], &[bad]).is_err());
+    }
 
+    #[test]
+    fn viewport_mapping_validates_and_fails_closed() {
         let vp = Maxwell3dViewportSnapshot {
             scale: [8.0, 4.0, 1.0],
             translate: [10.0, 6.0, 0.0],

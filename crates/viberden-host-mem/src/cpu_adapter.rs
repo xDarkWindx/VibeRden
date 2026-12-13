@@ -84,6 +84,7 @@ pub struct HostCpuMemoryAdapter<'a, T, L> {
     guard: HostMemoryAccessGuard<'a, T, L>,
     core_id: u32,
     ticks_remaining: u64,
+    ticks_executed: u64,
     cntpct_el0: u64,
     cntfrq_el0: u32,
     icache_invalidations: u64,
@@ -105,6 +106,7 @@ impl<'a, T, L> HostCpuMemoryAdapter<'a, T, L> {
             guard,
             core_id: u32::from(core_id),
             ticks_remaining,
+            ticks_executed: 0,
             cntpct_el0: 0,
             cntfrq_el0,
             icache_invalidations: 0,
@@ -119,9 +121,18 @@ impl<'a, T, L> HostCpuMemoryAdapter<'a, T, L> {
         self.core_id
     }
 
-    /// Updates the remaining deterministic tick budget.
+    /// Updates the remaining deterministic tick budget and resets the un-saturated executed-tick
+    /// accumulator (`[B3]`).
     pub const fn set_ticks_remaining(&mut self, ticks: u64) {
         self.ticks_remaining = ticks;
+        self.ticks_executed = 0;
+    }
+
+    /// Returns the exact un-saturated number of ticks reported via [`CpuEnv::add_ticks`] since the
+    /// last [`Self::set_ticks_remaining`] call (`[B3]`).
+    #[must_use]
+    pub const fn ticks_executed(&self) -> u64 {
+        self.ticks_executed
     }
 
     /// Updates the virtual generic timer counter (`CNTPCT_EL0`).
@@ -382,6 +393,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> CpuEnv for HostCpuMemoryAdapt
     }
 
     fn add_ticks(&mut self, ticks: u64) {
+        self.ticks_executed = self.ticks_executed.saturating_add(ticks);
         self.ticks_remaining = self.ticks_remaining.saturating_sub(ticks);
     }
 
@@ -403,9 +415,48 @@ impl<T: fmt::Debug, L: fmt::Debug> fmt::Debug for HostCpuMemoryAdapter<'_, T, L>
         f.debug_struct("HostCpuMemoryAdapter")
             .field("core_id", &self.core_id)
             .field("ticks_remaining", &self.ticks_remaining)
+            .field("ticks_executed", &self.ticks_executed)
             .field("cntpct_el0", &self.cntpct_el0)
             .field("cntfrq_el0", &self.cntfrq_el0)
             .field("icache_invalidations", &self.icache_invalidations)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_memory_model::{PageRewatchConfig, ReadTrapMode};
+    use viberden_types::cpu::CpuEnv;
+    use viberden_types::{ByteLen, GUEST_PAGE_SIZE, HostPageSize, WriterId};
+
+    use super::HostCpuMemoryAdapter;
+    use crate::{FlatGuestMap, HostMemory, HostMemoryConfig, NoopProducerLander};
+
+    #[test]
+    fn ticks_executed_tracks_unsaturated_add_ticks_and_resets_on_set_ticks_remaining() {
+        let config = HostMemoryConfig {
+            dram_bytes: ByteLen::new(GUEST_PAGE_SIZE),
+            host_page_size: HostPageSize::new(GUEST_PAGE_SIZE).unwrap(),
+            rewatch: PageRewatchConfig::Always,
+            read_trap_mode: ReadTrapMode::default(),
+            write_log_max_writers: 2,
+            write_log_capacity_per_writer: 8,
+            max_land_revalidation_retries: 2,
+        };
+        let host = HostMemory::new(config, FlatGuestMap::default(), NoopProducerLander).unwrap();
+        host.register_writer(WriterId::CpuCore(0)).unwrap();
+        let mut adapter = HostCpuMemoryAdapter::new(&host, 0, 0, 19_200_000).unwrap();
+
+        assert_eq!(adapter.ticks_executed(), 0);
+        assert_eq!(adapter.ticks_remaining(), 0);
+
+        adapter.set_ticks_remaining(2);
+        adapter.add_ticks(5);
+        assert_eq!(adapter.ticks_remaining(), 0);
+        assert_eq!(adapter.ticks_executed(), 5);
+
+        adapter.set_ticks_remaining(10);
+        assert_eq!(adapter.ticks_remaining(), 10);
+        assert_eq!(adapter.ticks_executed(), 0);
     }
 }

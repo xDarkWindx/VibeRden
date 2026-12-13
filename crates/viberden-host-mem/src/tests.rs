@@ -5005,6 +5005,32 @@ fn w5b_shared_fastmem_cpu_trap_vm_failure_latches_faulted() {
     assert_eq!(host.counters().fastmem_vm_failures, 1);
 
     arena.set_inject_vm_failure_for_test(false);
+    // While faulted, a subsequent CPU write on an Armed page must NOT apply fastmem protection
+    // updates (`sync_shared_fastmem_for_physical_range` early-returns when `faulted == true`).
+    let updates_before = host.counters().fastmem_protection_updates;
+    host.with_ledger_mut(|ledger| {
+        ledger.watch_write_ranges(
+            ResourceOwner::Buffer(make_buffer_handle(54)),
+            &[(
+                GuestPAddr::new(GUEST_PAGE_SIZE),
+                ByteLen::new(GUEST_PAGE_SIZE),
+            )],
+        )
+    })
+    .unwrap()
+    .unwrap();
+    {
+        let mut guard = host.open_producer_view(cpu).unwrap();
+        guard
+            .write_bytes(
+                GuestVAddr::new(gran.saturating_add(GUEST_PAGE_SIZE)),
+                cpu,
+                &[0x55, 0x66, 0x77, 0x88],
+            )
+            .unwrap();
+    }
+    assert_eq!(host.counters().fastmem_protection_updates, updates_before);
+
     let err = host
         .apply_va_backing_change(
             &[(pa, ByteLen::new(gran))],
@@ -5024,4 +5050,531 @@ fn w5b_shared_fastmem_cpu_trap_vm_failure_latches_faulted() {
 
     let _ = host.drain_write_log(|_| ControlFlow::Continue(()));
     host.unregister_writer(cpu).unwrap();
+}
+
+#[test]
+fn w5b_shared_fastmem_constructor_validation_and_drop_paths() {
+    let hp = probe_host_page_size().unwrap();
+    let gran = probe_allocation_granularity().unwrap();
+    let gran_bits = gran.trailing_zeros();
+
+    // Zero length and unaligned non-zero length must both be rejected.
+    assert!(matches!(
+        DeviceMemory::new_shared_with_fastmem(ByteLen::new(0), hp, 20),
+        Err(HostMemoryError::InvalidDramSize { .. })
+    ));
+    assert!(matches!(
+        DeviceMemory::new_shared_with_fastmem(ByteLen::new(GUEST_PAGE_SIZE + 1), hp, 20),
+        Err(HostMemoryError::InvalidDramSize { .. })
+    ));
+
+    // Arena smaller than allocation granularity must fail (e.g. 4 KiB arena on 64 KiB Windows).
+    if gran_bits > 12 {
+        assert!(matches!(
+            DeviceMemory::new_shared_with_fastmem(ByteLen::new(gran), hp, gran_bits - 1),
+            Err(HostMemoryError::AllocationFailed { .. })
+        ));
+    }
+
+    let failures_before = arena_release_failures();
+
+    // 1. Exact `arena_size == gran` with single full view `[0, gran)` (must not coalesce on Drop).
+    {
+        let (dev_mem, arena) =
+            DeviceMemory::new_shared_with_fastmem(ByteLen::new(gran), hp, gran_bits).unwrap();
+        assert_eq!(arena.arena_size(), gran);
+        arena
+            .map_physical_range(0, 0, gran, VmProtect::ReadWrite)
+            .unwrap();
+        assert_eq!(arena.mapped_paddr_for_granule(0), Some(0));
+        drop(arena);
+        drop(dev_mem);
+    }
+
+    // 2. Empty shared arena (0 mapped views on Drop).
+    {
+        let (dev_mem, arena) =
+            DeviceMemory::new_shared_with_fastmem(ByteLen::new(gran), hp, gran_bits + 2).unwrap();
+        assert_eq!(arena.mapped_paddr_for_granule(0), None);
+        drop(arena);
+        drop(dev_mem);
+    }
+
+    // 3. Partial-view shared arena (1 view `[0, gran)` inside `4 * gran` arena -> coalesces on Drop).
+    {
+        let (dev_mem, arena) =
+            DeviceMemory::new_shared_with_fastmem(ByteLen::new(gran), hp, gran_bits + 2).unwrap();
+        arena
+            .map_physical_range(0, 0, gran, VmProtect::ReadWrite)
+            .unwrap();
+        drop(arena);
+        drop(dev_mem);
+    }
+
+    assert_eq!(arena_release_failures(), failures_before);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Exercises mixed 4 KiB OS protections, cross-view VirtualProtect, left/middle/right splits, and right-coalescing."
+)]
+#[test]
+fn w5b_shared_fastmem_os_protects_mixed_subpages_splits_and_adjacent_views() {
+    let hp = probe_host_page_size().unwrap();
+    let gran = probe_allocation_granularity().unwrap();
+    let pages_per_gran = usize::try_from(gran / hp.get()).unwrap();
+    let dram_bytes = ByteLen::new(gran.saturating_mul(4));
+    let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 20).unwrap();
+
+    // Map `[0, gran)` with mixed per-4KiB protections if multiple host pages fit in a granule.
+    let mut mixed = vec![VmProtect::ReadWrite; pages_per_gran];
+    if pages_per_gran >= 4 {
+        mixed[0] = VmProtect::ReadOnly;
+        mixed[1] = VmProtect::ReadWrite;
+        mixed[2] = VmProtect::NoAccess;
+        mixed[3] = VmProtect::ReadOnly;
+    } else {
+        mixed[0] = VmProtect::ReadOnly;
+    }
+    arena
+        .map_physical_range_with_protects(0, 0, gran, &mixed)
+        .unwrap();
+    if let Some(p0) = arena.query_os_protect_for_test(0) {
+        assert_eq!(p0, VmProtect::ReadOnly);
+        if pages_per_gran >= 4 {
+            assert_eq!(
+                arena.query_os_protect_for_test(hp.get()),
+                Some(VmProtect::ReadWrite)
+            );
+            assert_eq!(
+                arena.query_os_protect_for_test(hp.get() * 2),
+                Some(VmProtect::NoAccess)
+            );
+            assert_eq!(
+                arena.query_os_protect_for_test(hp.get() * 3),
+                Some(VmProtect::ReadOnly)
+            );
+        }
+    }
+
+    // Map adjacent view `[gran, 2 * gran)` -> `paddr = gran` and protect across the view boundary.
+    arena
+        .map_physical_range(gran, gran, gran, VmProtect::ReadWrite)
+        .unwrap();
+    assert_eq!(arena.mapped_paddr_for_granule(0), Some(0));
+    assert_eq!(arena.mapped_paddr_for_granule(gran), Some(gran));
+    arena
+        .protect_range(0, gran.saturating_mul(2), VmProtect::ReadOnly)
+        .unwrap();
+    if let Some(p_adj) = arena.query_os_protect_for_test(gran) {
+        assert_eq!(p_adj, VmProtect::ReadOnly);
+    }
+
+    // Unmapping `[0, gran)` must leave adjacent `[gran, 2 * gran)` mapped and readable.
+    arena.unmap_physical_range(0, gran).unwrap();
+    assert_eq!(arena.mapped_paddr_for_granule(0), None);
+    assert_eq!(arena.mapped_paddr_for_granule(gran), Some(gran));
+    arena.unmap_physical_range(gran, gran).unwrap();
+
+    // Test left-only split, right-only split, and middle split with OS protection verification.
+    arena
+        .map_physical_range(gran, 0, gran.saturating_mul(3), VmProtect::ReadWrite)
+        .unwrap();
+    arena
+        .protect_range(gran, hp.get(), VmProtect::ReadOnly)
+        .unwrap();
+    arena
+        .protect_range(gran.saturating_mul(3), hp.get(), VmProtect::ReadOnly)
+        .unwrap();
+    // Middle split: unmap `[2*gran, 3*gran)`.
+    arena
+        .unmap_physical_range(gran.saturating_mul(2), gran)
+        .unwrap();
+    if let Some(p_left) = arena.query_os_protect_for_test(gran) {
+        assert_eq!(p_left, VmProtect::ReadOnly);
+    }
+    if let Some(p_right) = arena.query_os_protect_for_test(gran.saturating_mul(3)) {
+        assert_eq!(p_right, VmProtect::ReadOnly);
+    }
+    // Left-only split and right-only split on a fresh 2-granule view.
+    arena
+        .map_physical_range(
+            gran.saturating_mul(4),
+            0,
+            gran.saturating_mul(2),
+            VmProtect::ReadOnly,
+        )
+        .unwrap();
+    arena
+        .unmap_physical_range(gran.saturating_mul(4), gran)
+        .unwrap();
+    assert_eq!(arena.mapped_paddr_for_granule(gran.saturating_mul(4)), None);
+    assert_eq!(
+        arena.mapped_paddr_for_granule(gran.saturating_mul(5)),
+        Some(gran)
+    );
+    if let Some(p_kept) = arena.query_os_protect_for_test(gran.saturating_mul(5)) {
+        assert_eq!(p_kept, VmProtect::ReadOnly);
+    }
+
+    // Unmap `[0, gran)` when `[gran, 2*gran)` is ALREADY free (`coalesce_start == cut_start`,
+    // `coalesce_end > cut_end`), then map `[0, 2*gran)` which requires right-coalescing!
+    arena.unmap_physical_range(gran, gran).unwrap();
+    arena
+        .map_physical_range(0, 0, gran, VmProtect::ReadWrite)
+        .unwrap();
+    arena.unmap_physical_range(0, gran).unwrap();
+    arena
+        .map_physical_range(0, 0, gran.saturating_mul(2), VmProtect::ReadWrite)
+        .unwrap();
+    assert_eq!(arena.mapped_paddr_for_granule(0), Some(0));
+    assert_eq!(arena.mapped_paddr_for_granule(gran), Some(gran));
+    arena
+        .unmap_physical_range(0, gran.saturating_mul(2))
+        .unwrap();
+
+    drop(arena);
+    drop(dev_mem);
+}
+
+#[test]
+fn w5b_shared_fastmem_prevalidation_edges() {
+    let hp = probe_host_page_size().unwrap();
+    let gran = probe_allocation_granularity().unwrap();
+    let arena_bits = gran.trailing_zeros() + 2;
+    let dram_bytes = ByteLen::new(gran.saturating_mul(2));
+    let (dev_mem, arena) =
+        DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, arena_bits).unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes,
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::with_fastmem(
+        cfg,
+        dev_mem,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap();
+
+    let bad_cases = [
+        (
+            VaBackingUpdate {
+                va_start: GuestVAddr::new(0),
+                len: ByteLen::new(0),
+                mapping: None,
+            },
+            HostMemoryError::EmptyPhysicalRange,
+        ),
+        (
+            VaBackingUpdate {
+                va_start: GuestVAddr::new(1),
+                len: ByteLen::new(GUEST_PAGE_SIZE),
+                mapping: None,
+            },
+            HostMemoryError::MisalignedPhysicalRange {
+                paddr: GuestPAddr::new(1),
+                len: ByteLen::new(GUEST_PAGE_SIZE),
+            },
+        ),
+        (
+            VaBackingUpdate {
+                va_start: GuestVAddr::new(0),
+                len: ByteLen::new(GUEST_PAGE_SIZE + 1),
+                mapping: None,
+            },
+            HostMemoryError::MisalignedPhysicalRange {
+                paddr: GuestPAddr::new(0),
+                len: ByteLen::new(GUEST_PAGE_SIZE + 1),
+            },
+        ),
+        (
+            VaBackingUpdate {
+                va_start: GuestVAddr::new(arena.arena_size()),
+                len: ByteLen::new(GUEST_PAGE_SIZE),
+                mapping: None,
+            },
+            HostMemoryError::PhysicalRangeOutOfBounds {
+                paddr: GuestPAddr::new(arena.arena_size()),
+                len: ByteLen::new(GUEST_PAGE_SIZE),
+                dram_bytes: ByteLen::new(arena.arena_size()),
+            },
+        ),
+        (
+            VaBackingUpdate {
+                va_start: GuestVAddr::new(0),
+                len: ByteLen::new(GUEST_PAGE_SIZE),
+                mapping: Some((GuestPAddr::new(1), GuestPagePerms::READ_WRITE)),
+            },
+            HostMemoryError::MisalignedPhysicalRange {
+                paddr: GuestPAddr::new(1),
+                len: ByteLen::new(GUEST_PAGE_SIZE),
+            },
+        ),
+        (
+            VaBackingUpdate {
+                va_start: GuestVAddr::new(0),
+                len: ByteLen::new(GUEST_PAGE_SIZE),
+                mapping: Some((
+                    GuestPAddr::new(dram_bytes.get()),
+                    GuestPagePerms::READ_WRITE,
+                )),
+            },
+            HostMemoryError::PhysicalRangeOutOfBounds {
+                paddr: GuestPAddr::new(dram_bytes.get()),
+                len: ByteLen::new(GUEST_PAGE_SIZE),
+                dram_bytes,
+            },
+        ),
+    ];
+    for (bad, expected) in bad_cases {
+        let res =
+            host.apply_va_backing_change(&[], &[bad], MappingEpoch::new(1), |_| Ok(()), |_, ()| {});
+        assert_eq!(res, Err(expected));
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Exercises boundary remap, reprotect, Armed->Quiet STXR disarm, and misaligned PA eligibility in one shared fastmem fixture."
+)]
+#[test]
+fn w5b_shared_fastmem_remap_eligibility_and_exclusive_disarm() {
+    let hp = probe_host_page_size().unwrap();
+    let gran = probe_allocation_granularity().unwrap();
+    let arena_bits = gran.trailing_zeros() + 2;
+    let dram_bytes = ByteLen::new(gran.saturating_mul(2));
+    let (dev_mem, arena) =
+        DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, arena_bits).unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes,
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::with_fastmem(
+        cfg,
+        dev_mem,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap();
+    let cpu = WriterId::CpuCore(0);
+    host.register_writer(cpu).unwrap();
+
+    // Exact boundary VA (`arena_size - gran`) -> `dram_bytes - gran` succeeds, and remapping
+    // same VA to `paddr = 0` switches the aliased physical page.
+    let va_end_gran = GuestVAddr::new(arena.arena_size() - gran);
+    let pa0 = GuestPAddr::new(0);
+    let pa1 = GuestPAddr::new(gran);
+    host.write_physical_bytes(pa0, &[0x11; 4], cpu).unwrap();
+    host.write_physical_bytes(pa1, &[0x22; 4], cpu).unwrap();
+
+    host.apply_va_backing_change(
+        &[(pa1, ByteLen::new(gran))],
+        &[VaBackingUpdate {
+            va_start: va_end_gran,
+            len: ByteLen::new(gran),
+            mapping: Some((pa1, GuestPagePerms::READ_WRITE)),
+        }],
+        MappingEpoch::new(1),
+        |tr| {
+            tr.prepare_map_pages(
+                va_end_gran,
+                pa1,
+                gran / GUEST_PAGE_SIZE,
+                GuestPagePerms::READ_WRITE,
+            )
+        },
+        |_, prep| {
+            let _ = prep.commit();
+        },
+    )
+    .unwrap();
+    let mut buf = [0_u8; 4];
+    arena.read_committed(va_end_gran.get(), &mut buf).unwrap();
+    assert_eq!(buf, [0x22; 4]);
+
+    // Remap same VA to `pa0` with `READ_ONLY`, then re-protect same `pa0` to `READ_WRITE`.
+    host.apply_va_backing_change(
+        &[(pa0, ByteLen::new(gran))],
+        &[VaBackingUpdate {
+            va_start: va_end_gran,
+            len: ByteLen::new(gran),
+            mapping: Some((pa0, GuestPagePerms::READ_ONLY)),
+        }],
+        MappingEpoch::new(2),
+        |tr| {
+            tr.prepare_map_pages(
+                va_end_gran,
+                pa0,
+                gran / GUEST_PAGE_SIZE,
+                GuestPagePerms::READ_ONLY,
+            )
+        },
+        |_, prep| {
+            let _ = prep.commit();
+        },
+    )
+    .unwrap();
+    arena.read_committed(va_end_gran.get(), &mut buf).unwrap();
+    assert_eq!(buf, [0x11; 4]);
+    if let Some(p) = arena.query_os_protect_for_test(va_end_gran.get()) {
+        assert_eq!(p, VmProtect::ReadOnly);
+    }
+
+    // Arm write-watch on `pa0`, re-protect to `READ_WRITE` (capped at `ReadOnly` while Armed),
+    // then run an exclusive write (`STXR`) to verify `Armed -> Quiet` upgrades fastmem to RW!
+    host.with_ledger_mut(|l| {
+        l.watch_write_ranges(
+            ResourceOwner::Buffer(make_buffer_handle(53)),
+            &[(pa0, ByteLen::new(GUEST_PAGE_SIZE))],
+        )
+    })
+    .unwrap()
+    .unwrap();
+    host.apply_va_backing_change(
+        &[(pa0, ByteLen::new(gran))],
+        &[VaBackingUpdate {
+            va_start: va_end_gran,
+            len: ByteLen::new(gran),
+            mapping: Some((pa0, GuestPagePerms::READ_WRITE)),
+        }],
+        MappingEpoch::new(3),
+        |tr| {
+            tr.prepare_map_pages(
+                va_end_gran,
+                pa0,
+                gran / GUEST_PAGE_SIZE,
+                GuestPagePerms::READ_WRITE,
+            )
+        },
+        |_, prep| {
+            let _ = prep.commit();
+        },
+    )
+    .unwrap();
+    if let Some(p) = arena.query_os_protect_for_test(va_end_gran.get()) {
+        assert_eq!(p, VmProtect::ReadOnly);
+    }
+    {
+        let mut adapter = HostCpuMemoryAdapter::new(&host, 0, 100, 19_200_000).unwrap();
+        let old = adapter.read_exclusive_u32(va_end_gran).unwrap();
+        assert!(
+            adapter
+                .write_exclusive_u32(va_end_gran, 0x3333_3333, old)
+                .unwrap()
+        );
+    }
+    if let Some(p) = arena.query_os_protect_for_test(va_end_gran.get()) {
+        assert_eq!(p, VmProtect::ReadWrite);
+    }
+
+    // Non-granule-aligned `paddr` (`GUEST_PAGE_SIZE`) stays cleanly unmapped when `gran > 4 KiB`.
+    if gran > GUEST_PAGE_SIZE {
+        let va_mis = GuestVAddr::new(0);
+        let pa_mis = GuestPAddr::new(GUEST_PAGE_SIZE);
+        host.apply_va_backing_change(
+            &[(pa_mis, ByteLen::new(gran))],
+            &[VaBackingUpdate {
+                va_start: va_mis,
+                len: ByteLen::new(gran),
+                mapping: Some((pa_mis, GuestPagePerms::READ_WRITE)),
+            }],
+            MappingEpoch::new(4),
+            |_| Ok(()),
+            |_, ()| {},
+        )
+        .unwrap();
+        assert_eq!(arena.mapped_paddr_for_granule(0), None);
+    }
+
+    // Batch with non-adjacent VA maps (`0 -> pa0`, `2*gran -> pa1`) AND adjacent VA maps with
+    // non-contiguous PAs (`0 -> pa1`, `gran -> pa0`) AND non-adjacent unmaps (`0`, `2*gran`
+    // while `gran` stays mapped) verifies coalescing conditions do not over-merge.
+    host.apply_va_backing_change(
+        &[],
+        &[
+            VaBackingUpdate {
+                va_start: GuestVAddr::new(0),
+                len: ByteLen::new(gran),
+                mapping: Some((pa0, GuestPagePerms::READ_WRITE)),
+            },
+            VaBackingUpdate {
+                va_start: GuestVAddr::new(gran.saturating_mul(2)),
+                len: ByteLen::new(gran),
+                mapping: Some((pa1, GuestPagePerms::READ_WRITE)),
+            },
+        ],
+        MappingEpoch::new(5),
+        |_| Ok(()),
+        |_, ()| {},
+    )
+    .unwrap();
+    assert_eq!(arena.mapped_paddr_for_granule(0), Some(pa0.get()));
+    assert_eq!(arena.mapped_paddr_for_granule(gran), None);
+    assert_eq!(
+        arena.mapped_paddr_for_granule(gran.saturating_mul(2)),
+        Some(pa1.get())
+    );
+
+    host.apply_va_backing_change(
+        &[],
+        &[
+            VaBackingUpdate {
+                va_start: GuestVAddr::new(0),
+                len: ByteLen::new(gran),
+                mapping: Some((pa1, GuestPagePerms::READ_WRITE)),
+            },
+            VaBackingUpdate {
+                va_start: GuestVAddr::new(gran),
+                len: ByteLen::new(gran),
+                mapping: Some((pa0, GuestPagePerms::READ_WRITE)),
+            },
+        ],
+        MappingEpoch::new(6),
+        |_| Ok(()),
+        |_, ()| {},
+    )
+    .unwrap();
+    assert_eq!(arena.mapped_paddr_for_granule(0), Some(pa1.get()));
+    assert_eq!(arena.mapped_paddr_for_granule(gran), Some(pa0.get()));
+
+    host.apply_va_backing_change(
+        &[],
+        &[
+            VaBackingUpdate {
+                va_start: GuestVAddr::new(0),
+                len: ByteLen::new(gran),
+                mapping: None,
+            },
+            VaBackingUpdate {
+                va_start: GuestVAddr::new(gran.saturating_mul(2)),
+                len: ByteLen::new(gran),
+                mapping: None,
+            },
+        ],
+        MappingEpoch::new(7),
+        |_| Ok(()),
+        |_, ()| {},
+    )
+    .unwrap();
+    assert_eq!(arena.mapped_paddr_for_granule(0), None);
+    assert_eq!(arena.mapped_paddr_for_granule(gran), Some(pa0.get()));
+    assert_eq!(arena.mapped_paddr_for_granule(gran.saturating_mul(2)), None);
+
+    let _ = host.drain_write_log(|_| ControlFlow::Continue(()));
+    host.unregister_writer(cpu).unwrap();
+    host.begin_shutdown();
+    host.drain_and_close();
 }

@@ -460,3 +460,8 @@ impl PlaceholderOps {
         unsafe { release_virtual_range(ptr, size) }
     }
 }
+
+#[cfg(test)]
+pub(crate) const fn query_os_protect(_ptr: NonNull<u8>) -> Option<VmProtect> {
+    None
+}

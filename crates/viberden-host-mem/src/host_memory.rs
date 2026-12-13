@@ -314,8 +314,12 @@ fn record_va_backing_updates(
 ) -> BTreeSet<u64> {
     let mut affected_granules: BTreeSet<u64> = BTreeSet::new();
     for update in va_updates {
-        let start_vpage = update.va_start.get() / GUEST_PAGE_SIZE;
-        let page_count = update.len.get() / GUEST_PAGE_SIZE;
+        let start_vpage = update
+            .va_start
+            .get()
+            .checked_div(GUEST_PAGE_SIZE)
+            .unwrap_or(0);
+        let page_count = update.len.get().checked_div(GUEST_PAGE_SIZE).unwrap_or(0);
         for idx in 0..page_count {
             let vpage = PageIndex::new(start_vpage.saturating_add(idx));
             if let Some((old_paddr, _)) = mirror.va_mappings.remove(&vpage) {

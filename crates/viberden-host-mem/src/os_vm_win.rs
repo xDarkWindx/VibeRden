@@ -62,10 +62,29 @@ struct SystemInfo {
     w_processor_revision: u16,
 }
 
+#[cfg(test)]
+#[repr(C)]
+struct MemoryBasicInformation {
+    base_address: *mut c_void,
+    allocation_base: *mut c_void,
+    allocation_protect: u32,
+    partition_id: u16,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    type_: u32,
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentProcess() -> *mut c_void;
     fn GetSystemInfo(lp_system_info: *mut SystemInfo);
+    #[cfg(test)]
+    fn VirtualQuery(
+        lp_address: *const c_void,
+        lp_buffer: *mut MemoryBasicInformation,
+        dw_length: usize,
+    ) -> usize;
     fn VirtualAlloc(
         lp_address: *mut c_void,
         dw_size: usize,
@@ -558,5 +577,30 @@ impl PlaceholderOps {
     ) -> Result<(), OsVmError> {
         // SAFETY: Caller guarantees `ptr` is the single coalesced placeholder base.
         unsafe { release_virtual_range(ptr, size) }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn query_os_protect(ptr: NonNull<u8>) -> Option<VmProtect> {
+    let mut info = MaybeUninit::<MemoryBasicInformation>::zeroed();
+    // SAFETY: `VirtualQuery` reads OS VAD metadata for `ptr` into valid stack storage without
+    // dereferencing `ptr`.
+    let ret = unsafe {
+        VirtualQuery(
+            ptr.as_ptr().cast_const().cast::<c_void>(),
+            info.as_mut_ptr(),
+            mem::size_of::<MemoryBasicInformation>(),
+        )
+    };
+    if ret == 0 {
+        return None;
+    }
+    // SAFETY: `VirtualQuery` succeeded and initialized `info`.
+    let info = unsafe { info.assume_init() };
+    match info.protect & 0xFF {
+        PAGE_NOACCESS => Some(VmProtect::NoAccess),
+        PAGE_READONLY => Some(VmProtect::ReadOnly),
+        PAGE_READWRITE => Some(VmProtect::ReadWrite),
+        _ => None,
     }
 }

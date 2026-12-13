@@ -34,10 +34,11 @@ pub use device_policy::{
 };
 pub use headless::{HeadlessRenderSummary, RenderedFrame, VkHeadlessRenderer};
 pub use maxwell_3d::{
-    AsyncPipelineCompileMode, Maxwell3dDeviceLimits, Maxwell3dDrawDesc, Maxwell3dIndexType,
-    Maxwell3dPipelineKey, Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dTopology,
-    Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexLayout, Maxwell3dViewport,
-    Maxwell3dVkPipeline, Maxwell3dVkSession, PipelineCompileRequest,
+    AsyncPipelineCompileMode, Maxwell3dClearColor, Maxwell3dDeviceLimits, Maxwell3dDrawDesc,
+    Maxwell3dIndexType, Maxwell3dPipelineKey, Maxwell3dScissor, Maxwell3dSessionConfig,
+    Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexLayout,
+    Maxwell3dViewport, Maxwell3dVkPipeline, Maxwell3dVkSession, PipelineCompileRequest,
+    color_output_type_for_rt, map_rt_format_to_vk, pixel_format_to_maxwell_rt,
 };
 pub use maxwell_3d_pool::MAX_PREFETCH_QUEUE_DEPTH;
 pub use maxwell_3d_sink::{

@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use ash::vk;
-use viberden_gpu_core::PixelFormat;
+use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_shader::TranslateConfig;
 
 use crate::VkBackendError as E;
@@ -98,7 +98,6 @@ struct QueueState {
 struct PoolShared {
     dev: ash::Device,
     vk_pipeline_cache: vk::PipelineCache,
-    target_format: PixelFormat,
     device_limits: Maxwell3dDeviceLimits,
     translate_config: TranslateConfig,
     max_queue_depth: usize,
@@ -174,7 +173,7 @@ impl PoolShared {
                 &CompilePipelineInputs {
                     vs_bytecode: &job.req.vs_bytecode,
                     fs_bytecode: &job.req.fs_bytecode,
-                    target_format: self.target_format,
+                    target_format: job.req.target_format,
                     topology: job.req.topology,
                     vertex_layout: &job.req.vertex_layout,
                     depth_state: job.req.depth_state,
@@ -195,14 +194,9 @@ pub(crate) struct PipelineCompilePool {
 }
 
 impl PipelineCompilePool {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal pool constructor receives validated Vulkan device handles and limits"
-    )]
     pub(crate) fn new(
         dev: ash::Device,
         vk_pipeline_cache: vk::PipelineCache,
-        target_format: PixelFormat,
         device_limits: Maxwell3dDeviceLimits,
         translate_config: TranslateConfig,
         mode: AsyncPipelineCompileMode,
@@ -212,7 +206,6 @@ impl PipelineCompilePool {
         let shared = Arc::new(PoolShared {
             dev,
             vk_pipeline_cache,
-            target_format,
             device_limits,
             translate_config,
             max_queue_depth,
@@ -330,7 +323,7 @@ impl PipelineCompilePool {
         let key = compute_pipeline_key(
             &req.vs_bytecode,
             &req.fs_bytecode,
-            self.shared.target_format,
+            req.target_format,
             req.topology,
             &req.vertex_layout,
             req.depth_state,
@@ -399,10 +392,15 @@ impl PipelineCompilePool {
 
     /// Returns a cached pipeline immediately on hit, waits on the key's condvar if `InFlight`,
     /// or compiles lock-free on the calling thread on miss.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal cache lookup takes all pipeline key components directly"
+    )]
     pub(crate) fn get_or_compile(
         &self,
         vs_bytecode: &[u8],
         fs_bytecode: &[u8],
+        target_format: MaxwellRtFormat,
         topology: Maxwell3dTopology,
         vertex_layout: &Maxwell3dVertexLayout,
         depth_state: DepthState,
@@ -416,7 +414,7 @@ impl PipelineCompilePool {
         let key = compute_pipeline_key(
             vs_bytecode,
             fs_bytecode,
-            self.shared.target_format,
+            target_format,
             topology,
             vertex_layout,
             depth_state,
@@ -459,7 +457,7 @@ impl PipelineCompilePool {
                     &CompilePipelineInputs {
                         vs_bytecode,
                         fs_bytecode,
-                        target_format: self.shared.target_format,
+                        target_format,
                         topology,
                         vertex_layout,
                         depth_state,

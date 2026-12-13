@@ -16,10 +16,11 @@ use ash::vk::{
     MemoryPropertyFlags as Mpf, PipelineStageFlags as Stg,
 };
 use viberden_gpu_core::PixelFormat;
+use viberden_hw_spec::maxwell::{MaxwellRtFormat, RenderTargetNumericClass};
 use viberden_policy::{PolicyId, PolicySet};
 use viberden_shader::{
-    AttrId, CbufBinding, DeviceCaps as ShaderDeviceCaps, MAXWELL_HEADER_BYTES, MaxwellHeader,
-    ShaderCacheKey, ShaderError, ShaderStage, TRANSLATOR_REVISION, TranslateConfig,
+    AttrId, CbufBinding, ColorOutputType, DeviceCaps as ShaderDeviceCaps, MAXWELL_HEADER_BYTES,
+    MaxwellHeader, ShaderCacheKey, ShaderError, ShaderStage, TranslateConfig,
     translate_maxwell_to_spirv, validate_spirv_structure,
 };
 use viberden_types::GpuFenceSeq;
@@ -403,12 +404,111 @@ impl Maxwell3dScissor {
     }
 }
 
+/// Typed clear color matching the numeric class of a [`MaxwellRtFormat`] target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Maxwell3dClearColor {
+    /// Floating-point, UNORM, SNORM, or sRGB clear color.
+    Float([f32; 4]),
+    /// Unsigned integer clear color (`*_UINT`).
+    Uint([u32; 4]),
+    /// Signed integer clear color (`*_SINT`).
+    Sint([i32; 4]),
+}
+
+/// Maps all 54 [`MaxwellRtFormat`] hardware variants to their exact Vulkan 1.3 [`vk::Format`].
+#[must_use]
+pub const fn map_rt_format_to_vk(format: MaxwellRtFormat) -> vk::Format {
+    match format {
+        MaxwellRtFormat::R32G32B32A32Float | MaxwellRtFormat::R32G32B32X32Float => {
+            vk::Format::R32G32B32A32_SFLOAT
+        }
+        MaxwellRtFormat::R32G32B32A32Sint | MaxwellRtFormat::R32G32B32X32Sint => {
+            vk::Format::R32G32B32A32_SINT
+        }
+        MaxwellRtFormat::R32G32B32A32Uint | MaxwellRtFormat::R32G32B32X32Uint => {
+            vk::Format::R32G32B32A32_UINT
+        }
+        MaxwellRtFormat::R16G16B16A16Unorm => vk::Format::R16G16B16A16_UNORM,
+        MaxwellRtFormat::R16G16B16A16Snorm => vk::Format::R16G16B16A16_SNORM,
+        MaxwellRtFormat::R16G16B16A16Sint => vk::Format::R16G16B16A16_SINT,
+        MaxwellRtFormat::R16G16B16A16Uint => vk::Format::R16G16B16A16_UINT,
+        MaxwellRtFormat::R16G16B16A16Float | MaxwellRtFormat::R16G16B16X16Float => {
+            vk::Format::R16G16B16A16_SFLOAT
+        }
+        MaxwellRtFormat::R32G32Float => vk::Format::R32G32_SFLOAT,
+        MaxwellRtFormat::R32G32Sint => vk::Format::R32G32_SINT,
+        MaxwellRtFormat::R32G32Uint => vk::Format::R32G32_UINT,
+        MaxwellRtFormat::A8R8G8B8Unorm | MaxwellRtFormat::X8R8G8B8Unorm => {
+            vk::Format::B8G8R8A8_UNORM
+        }
+        MaxwellRtFormat::A8R8G8B8Srgb | MaxwellRtFormat::X8R8G8B8Srgb => vk::Format::B8G8R8A8_SRGB,
+        MaxwellRtFormat::A8B8G8R8Unorm | MaxwellRtFormat::X8B8G8R8Unorm => {
+            vk::Format::R8G8B8A8_UNORM
+        }
+        MaxwellRtFormat::A8B8G8R8Srgb | MaxwellRtFormat::X8B8G8R8Srgb => vk::Format::R8G8B8A8_SRGB,
+        MaxwellRtFormat::A8B8G8R8Snorm => vk::Format::R8G8B8A8_SNORM,
+        MaxwellRtFormat::A8B8G8R8Sint => vk::Format::R8G8B8A8_SINT,
+        MaxwellRtFormat::A8B8G8R8Uint => vk::Format::R8G8B8A8_UINT,
+        MaxwellRtFormat::A2B10G10R10Unorm => vk::Format::A2B10G10R10_UNORM_PACK32,
+        MaxwellRtFormat::A2B10G10R10Uint => vk::Format::A2B10G10R10_UINT_PACK32,
+        MaxwellRtFormat::A2R10G10B10Unorm => vk::Format::A2R10G10B10_UNORM_PACK32,
+        MaxwellRtFormat::B10G11R11Float => vk::Format::B10G11R11_UFLOAT_PACK32,
+        MaxwellRtFormat::R16G16Unorm => vk::Format::R16G16_UNORM,
+        MaxwellRtFormat::R16G16Snorm => vk::Format::R16G16_SNORM,
+        MaxwellRtFormat::R16G16Sint => vk::Format::R16G16_SINT,
+        MaxwellRtFormat::R16G16Uint => vk::Format::R16G16_UINT,
+        MaxwellRtFormat::R16G16Float => vk::Format::R16G16_SFLOAT,
+        MaxwellRtFormat::R32Sint => vk::Format::R32_SINT,
+        MaxwellRtFormat::R32Uint => vk::Format::R32_UINT,
+        MaxwellRtFormat::R32Float => vk::Format::R32_SFLOAT,
+        MaxwellRtFormat::R5G6B5Unorm => vk::Format::R5G6B5_UNORM_PACK16,
+        MaxwellRtFormat::A1R5G5B5Unorm | MaxwellRtFormat::X1R5G5B5Unorm => {
+            vk::Format::A1R5G5B5_UNORM_PACK16
+        }
+        MaxwellRtFormat::R8G8Unorm => vk::Format::R8G8_UNORM,
+        MaxwellRtFormat::R8G8Snorm => vk::Format::R8G8_SNORM,
+        MaxwellRtFormat::R8G8Sint => vk::Format::R8G8_SINT,
+        MaxwellRtFormat::R8G8Uint => vk::Format::R8G8_UINT,
+        MaxwellRtFormat::R16Unorm => vk::Format::R16_UNORM,
+        MaxwellRtFormat::R16Snorm => vk::Format::R16_SNORM,
+        MaxwellRtFormat::R16Sint => vk::Format::R16_SINT,
+        MaxwellRtFormat::R16Uint => vk::Format::R16_UINT,
+        MaxwellRtFormat::R16Float => vk::Format::R16_SFLOAT,
+        MaxwellRtFormat::R8Unorm => vk::Format::R8_UNORM,
+        MaxwellRtFormat::R8Snorm => vk::Format::R8_SNORM,
+        MaxwellRtFormat::R8Sint => vk::Format::R8_SINT,
+        MaxwellRtFormat::R8Uint => vk::Format::R8_UINT,
+    }
+}
+
+/// Returns the SPIR-V fragment color output type matching `format`.
+#[must_use]
+pub const fn color_output_type_for_rt(format: MaxwellRtFormat) -> ColorOutputType {
+    match format.numeric() {
+        RenderTargetNumericClass::Uint => ColorOutputType::Uint,
+        RenderTargetNumericClass::Sint => ColorOutputType::Sint,
+        RenderTargetNumericClass::Float
+        | RenderTargetNumericClass::Unorm
+        | RenderTargetNumericClass::Snorm
+        | RenderTargetNumericClass::Srgb => ColorOutputType::Float,
+    }
+}
+
+/// Converts a legacy [`PixelFormat`] (`Rgba8Unorm`/`Bgra8Unorm`) into [`MaxwellRtFormat`].
+pub const fn pixel_format_to_maxwell_rt(format: PixelFormat) -> Res<MaxwellRtFormat> {
+    match format {
+        PixelFormat::Rgba8Unorm => Ok(MaxwellRtFormat::A8B8G8R8Unorm),
+        PixelFormat::Bgra8Unorm => Ok(MaxwellRtFormat::A8R8G8B8Unorm),
+        _ => Err(E::UnsupportedSwapchainFormat(format)),
+    }
+}
+
 /// Content-addressed pipeline cache key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Maxwell3dPipelineKey {
     pub vs_cache_key: ShaderCacheKey,
     pub fs_cache_key: ShaderCacheKey,
-    pub target_format: PixelFormat,
+    pub target_format: MaxwellRtFormat,
     pub topology: Maxwell3dTopology,
     pub vertex_layout: Maxwell3dVertexLayout,
     pub depth_state: DepthState,
@@ -420,6 +520,7 @@ pub struct Maxwell3dPipelineKey {
 pub struct PipelineCompileRequest {
     pub vs_bytecode: Vec<u8>,
     pub fs_bytecode: Vec<u8>,
+    pub target_format: MaxwellRtFormat,
     pub topology: Maxwell3dTopology,
     pub vertex_layout: Maxwell3dVertexLayout,
     pub depth_state: DepthState,
@@ -447,6 +548,7 @@ pub struct Maxwell3dSessionConfig {
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
+    pub rt_format: Option<MaxwellRtFormat>,
     pub translate_config: TranslateConfig,
     pub async_compile: AsyncPipelineCompileMode,
     pub worker_threads: usize,
@@ -467,6 +569,7 @@ impl Maxwell3dSessionConfig {
             width,
             height,
             format,
+            rt_format: None,
             translate_config: TranslateConfig::from_policy_set(
                 policies,
                 ShaderDeviceCaps::default(),
@@ -476,6 +579,19 @@ impl Maxwell3dSessionConfig {
             max_prefetch_queue_depth: MAX_PREFETCH_QUEUE_DEPTH,
             initial_pipeline_cache: None,
         }
+    }
+
+    /// Builds a session config targeting an explicit [`MaxwellRtFormat`].
+    #[must_use]
+    pub fn from_policy_set_rt(
+        width: u32,
+        height: u32,
+        rt_format: MaxwellRtFormat,
+        policies: &PolicySet,
+    ) -> Self {
+        let mut cfg = Self::from_policy_set(width, height, PixelFormat::Rgba8Unorm, policies);
+        cfg.rt_format = Some(rt_format);
+        cfg
     }
 }
 
@@ -529,14 +645,37 @@ struct MaxwellColorTarget {
     view: vk::ImageView,
     width: u32,
     height: u32,
+    rt_format: MaxwellRtFormat,
     vk_format: vk::Format,
     layout: Lay,
     initialized: bool,
 }
 
+fn verify_color_target_format_supported(ctx: &VkHeadlessContext, vk_format: vk::Format) -> Res<()> {
+    let (h, _) = dev_handles(ctx)?;
+    // SAFETY: `h.instance` and `h.physical_device` are live Vulkan handles.
+    let props = unsafe {
+        h.instance
+            .get_physical_device_format_properties(h.physical_device, vk_format)
+    };
+    let required = vk::FormatFeatureFlags::COLOR_ATTACHMENT
+        .bitor(vk::FormatFeatureFlags::TRANSFER_SRC)
+        .bitor(vk::FormatFeatureFlags::TRANSFER_DST);
+    if !props.optimal_tiling_features.contains(required) {
+        return Err(E::UnsupportedPacket("unsupported_maxwell_rt_vk_format"));
+    }
+    Ok(())
+}
+
 impl MaxwellColorTarget {
-    fn create(ctx: &VkHeadlessContext, width: u32, height: u32, format: PixelFormat) -> Res<Self> {
-        let vk_format = map_target_format(format)?;
+    fn create(
+        ctx: &VkHeadlessContext,
+        width: u32,
+        height: u32,
+        rt_format: MaxwellRtFormat,
+    ) -> Res<Self> {
+        let vk_format = map_rt_format_to_vk(rt_format);
+        verify_color_target_format_supported(ctx, vk_format)?;
         let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
             .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
             .bitor(vk::ImageUsageFlags::TRANSFER_DST);
@@ -564,6 +703,7 @@ impl MaxwellColorTarget {
             view,
             width,
             height,
+            rt_format,
             vk_format,
             layout: Lay::UNDEFINED,
             initialized: false,
@@ -677,6 +817,37 @@ fn validate_vs_inputs_against_layout(
     Ok(())
 }
 
+fn clear_color_to_vk(
+    clear_color: Maxwell3dClearColor,
+    format: MaxwellRtFormat,
+) -> Res<vk::ClearColorValue> {
+    match (clear_color, format.numeric()) {
+        (Maxwell3dClearColor::Uint(uint32), RenderTargetNumericClass::Uint) => {
+            Ok(vk::ClearColorValue { uint32 })
+        }
+        (Maxwell3dClearColor::Sint(int32), RenderTargetNumericClass::Sint) => {
+            Ok(vk::ClearColorValue { int32 })
+        }
+        (
+            Maxwell3dClearColor::Float(float32),
+            RenderTargetNumericClass::Float
+            | RenderTargetNumericClass::Unorm
+            | RenderTargetNumericClass::Snorm
+            | RenderTargetNumericClass::Srgb,
+        ) => Ok(vk::ClearColorValue { float32 }),
+        _ => Err(E::RecorderStateViolation("clear_color_type_mismatch")),
+    }
+}
+
+pub(crate) fn translate_config_for_rt(
+    base: &TranslateConfig,
+    target_format: MaxwellRtFormat,
+) -> TranslateConfig {
+    let mut cfg = *base;
+    cfg.color_output_types[0] = color_output_type_for_rt(target_format);
+    cfg
+}
+
 pub(crate) fn compute_shader_cache_key(
     header_and_code: &[u8],
     expected_stage: ShaderStage,
@@ -692,14 +863,11 @@ pub(crate) fn compute_shader_cache_key(
             expected_min: MAXWELL_HEADER_BYTES,
             actual: header_and_code.len(),
         }))?;
-    Ok(ShaderCacheKey::compute(
+    Ok(ShaderCacheKey::compute_for_config(
         code,
         header.stage,
         &header.raw,
-        config.translate_policy_bits,
-        config.unknown_opcode_policy,
-        TRANSLATOR_REVISION,
-        &config.device_caps,
+        config,
     ))
 }
 
@@ -710,7 +878,7 @@ pub(crate) fn compute_shader_cache_key(
 pub(crate) fn compute_pipeline_key(
     vs_bytecode: &[u8],
     fs_bytecode: &[u8],
-    target_format: PixelFormat,
+    target_format: MaxwellRtFormat,
     topology: Maxwell3dTopology,
     vertex_layout: &Maxwell3dVertexLayout,
     depth_state: DepthState,
@@ -718,12 +886,14 @@ pub(crate) fn compute_pipeline_key(
     device_limits: &Maxwell3dDeviceLimits,
     translate_config: &TranslateConfig,
 ) -> Res<Maxwell3dPipelineKey> {
-    map_target_format(target_format)?;
+    if blend_state.enable && target_format.numeric().is_integer() {
+        return Err(E::UnsupportedPacket("blend_on_integer_rt"));
+    }
     vertex_layout.validate_against(device_limits)?;
     let vs_cache_key =
         compute_shader_cache_key(vs_bytecode, ShaderStage::Vertex, translate_config)?;
-    let fs_cache_key =
-        compute_shader_cache_key(fs_bytecode, ShaderStage::Fragment, translate_config)?;
+    let fs_cfg = translate_config_for_rt(translate_config, target_format);
+    let fs_cache_key = compute_shader_cache_key(fs_bytecode, ShaderStage::Fragment, &fs_cfg)?;
     Ok(Maxwell3dPipelineKey {
         vs_cache_key,
         fs_cache_key,
@@ -745,7 +915,7 @@ fn create_shader_module(dev: &ash::Device, words: &[u32]) -> Res<vk::ShaderModul
 pub(crate) struct CompilePipelineInputs<'a> {
     pub(crate) vs_bytecode: &'a [u8],
     pub(crate) fs_bytecode: &'a [u8],
-    pub(crate) target_format: PixelFormat,
+    pub(crate) target_format: MaxwellRtFormat,
     pub(crate) topology: Maxwell3dTopology,
     pub(crate) vertex_layout: &'a Maxwell3dVertexLayout,
     pub(crate) depth_state: DepthState,
@@ -795,7 +965,10 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     vk_pipeline_cache: vk::PipelineCache,
     inputs: &CompilePipelineInputs<'_>,
 ) -> Res<Maxwell3dVkPipeline> {
-    let vk_format = map_target_format(inputs.target_format)?;
+    if inputs.blend_state.enable && inputs.target_format.numeric().is_integer() {
+        return Err(E::UnsupportedPacket("blend_on_integer_rt"));
+    }
+    let vk_format = map_rt_format_to_vk(inputs.target_format);
     inputs
         .vertex_layout
         .validate_against(inputs.device_limits)?;
@@ -807,8 +980,8 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     }
     validate_spirv_structure(&vs_res.spirv).map_err(E::Shader)?;
 
-    let fs_res = translate_maxwell_to_spirv(inputs.fs_bytecode, inputs.translate_config)
-        .map_err(E::Shader)?;
+    let fs_cfg = translate_config_for_rt(inputs.translate_config, inputs.target_format);
+    let fs_res = translate_maxwell_to_spirv(inputs.fs_bytecode, &fs_cfg).map_err(E::Shader)?;
     if fs_res.stage != ShaderStage::Fragment {
         return Err(E::Shader(ShaderError::UnsupportedStage(fs_res.stage)));
     }
@@ -1338,8 +1511,11 @@ impl Maxwell3dVkSession {
             Maxwell3dDeviceLimits::from_vk_limits(&props.limits)
         };
         device_limits.validate_target_dimensions(config.width, config.height)?;
-        let target =
-            MaxwellColorTarget::create(&context, config.width, config.height, config.format)?;
+        let rt_format = match config.rt_format {
+            Some(rt) => rt,
+            None => pixel_format_to_maxwell_rt(config.format)?,
+        };
+        let target = MaxwellColorTarget::create(&context, config.width, config.height, rt_format)?;
         let (_, dev) = dev_handles(&context)?;
         let depth_target = match MaxwellDepthTarget::create(&context, config.width, config.height) {
             Ok(d) => d,
@@ -1360,7 +1536,6 @@ impl Maxwell3dVkSession {
         let pool = match PipelineCompilePool::new(
             dev.clone(),
             vk_pipeline_cache,
-            config.format,
             device_limits,
             config.translate_config,
             config.async_compile,
@@ -1445,6 +1620,50 @@ impl Maxwell3dVkSession {
         Ok(ctx.validation_report())
     }
 
+    /// Reconfigures the offscreen color target (and depth target if dimensions changed) in-place
+    /// while preserving the live [`VkHeadlessContext`], `VkPipelineCache`, textures, and compiled
+    /// pipeline pool (`#130 D-Δ10-1`).
+    pub fn reconfigure_target(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: MaxwellRtFormat,
+    ) -> Res<()> {
+        let (cur_w, cur_h, cur_fmt) = {
+            let t = self.target.as_ref().ok_or_else(finished_err)?;
+            (t.width, t.height, t.rt_format)
+        };
+        if cur_w == width && cur_h == height && cur_fmt == format {
+            return Ok(());
+        }
+        self.device_limits
+            .validate_target_dimensions(width, height)?;
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (_, dev) = dev_handles(ctx)?;
+        let new_target = MaxwellColorTarget::create(ctx, width, height, format)?;
+        let resized = cur_w != width || cur_h != height;
+        let new_depth = if resized {
+            match MaxwellDepthTarget::create(ctx, width, height) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    new_target.destroy(dev);
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(old_target) = self.target.replace(new_target) {
+            old_target.destroy(dev);
+        }
+        if let Some(d) = new_depth
+            && let Some(old_depth) = self.depth_target.replace(d)
+        {
+            old_depth.destroy(dev);
+        }
+        Ok(())
+    }
+
     fn get_or_compile_pipeline(
         &self,
         vs_bytecode: &[u8],
@@ -1455,9 +1674,11 @@ impl Maxwell3dVkSession {
         blend_state: BlendState,
     ) -> Res<Arc<Maxwell3dVkPipeline>> {
         let _ = self.context.as_ref().ok_or_else(finished_err)?;
+        let target_format = self.target.as_ref().ok_or_else(finished_err)?.rt_format;
         self.pool.get_or_compile(
             vs_bytecode,
             fs_bytecode,
+            target_format,
             topology,
             vertex_layout,
             depth_state,
@@ -1613,17 +1834,23 @@ impl Maxwell3dVkSession {
             .map_err(|e| vk_err("vkWaitSemaphores", e))
     }
 
-    /// Uploads raw tightly-packed target-format pixels (`width * height * 4` bytes in native
-    /// `Rgba8Unorm` or `Bgra8Unorm` byte order) into the offscreen color target so guest CPU/I2M/DMA
-    /// writes remain the source of truth before draws.
+    /// Uploads raw tightly-packed target-format pixels (`width * height * bpp` bytes in native
+    /// target byte order) into the offscreen color target so guest CPU/I2M/DMA writes remain the
+    /// source of truth before draws.
     pub fn upload_color_target_raw(&mut self, pixels: &[u8]) -> Res<()> {
-        let (old_layout, image, width, height) = {
+        let (old_layout, image, width, height, bpp) = {
             let t = self.target.as_ref().ok_or_else(finished_err)?;
-            (t.layout, t.image, t.width, t.height)
+            (
+                t.layout,
+                t.image,
+                t.width,
+                t.height,
+                t.rt_format.bytes_per_pixel(),
+            )
         };
         let expected_u64 = u64::from(width)
             .checked_mul(u64::from(height))
-            .and_then(|px| px.checked_mul(4))
+            .and_then(|px| px.checked_mul(u64::from(bpp)))
             .ok_or(E::RecorderStateViolation("color_upload_size_mismatch"))?;
         let actual_u64 = u64::try_from(pixels.len())
             .map_err(|_| E::RecorderStateViolation("color_upload_size_mismatch"))?;
@@ -1875,10 +2102,11 @@ impl Maxwell3dVkSession {
         }
     }
 
-    /// Explicitly clears the offscreen color and/or D32 depth attachments before draws.
-    pub fn clear_target(
+    /// Explicitly clears the offscreen color and/or D32 depth attachments before draws using a
+    /// typed [`Maxwell3dClearColor`] matching the active target format's numeric class.
+    pub fn clear_target_typed(
         &mut self,
-        clear_color: Option<[f32; 4]>,
+        clear_color: Option<Maxwell3dClearColor>,
         clear_depth: Option<f32>,
     ) -> Res<()> {
         let validated_depth = match clear_depth {
@@ -1889,11 +2117,15 @@ impl Maxwell3dVkSession {
             let _ = self.context.as_ref().ok_or_else(finished_err)?;
             return Ok(());
         }
-        let cb = self.begin_command_buffer()?;
-        let (old_color_layout, color_image, color_view, width, height) = {
+        let (old_color_layout, color_image, color_view, width, height, rt_format) = {
             let t = self.target.as_ref().ok_or_else(finished_err)?;
-            (t.layout, t.image, t.view, t.width, t.height)
+            (t.layout, t.image, t.view, t.width, t.height, t.rt_format)
         };
+        let vk_clear_color = match clear_color {
+            Some(cc) => Some(clear_color_to_vk(cc, rt_format)?),
+            None => None,
+        };
+        let cb = self.begin_command_buffer()?;
         let (old_depth_layout, depth_image, depth_view) = {
             let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
             (d.layout, d.image, d.view)
@@ -1901,15 +2133,13 @@ impl Maxwell3dVkSession {
         {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (_, dev) = dev_handles(ctx)?;
-            let color_att = clear_color.map(|rgba| {
+            let color_att = vk_clear_color.map(|color| {
                 vk::RenderingAttachmentInfo::default()
                     .image_view(color_view)
                     .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
                     .load_op(vk::AttachmentLoadOp::CLEAR)
                     .store_op(vk::AttachmentStoreOp::STORE)
-                    .clear_value(vk::ClearValue {
-                        color: vk::ClearColorValue { float32: rgba },
-                    })
+                    .clear_value(vk::ClearValue { color })
             });
             if color_att.is_some() {
                 cmd_image_barrier(
@@ -1964,21 +2194,43 @@ impl Maxwell3dVkSession {
         Ok(())
     }
 
+    /// Explicitly clears the offscreen color and/or D32 depth attachments before draws.
+    pub fn clear_target(
+        &mut self,
+        clear_color: Option<[f32; 4]>,
+        clear_depth: Option<f32>,
+    ) -> Res<()> {
+        self.clear_target_typed(clear_color.map(Maxwell3dClearColor::Float), clear_depth)
+    }
+
     /// Clears the offscreen color target to `rgba` (`[r, g, b, a]` in `0.0..=1.0`).
     pub fn clear_color(&mut self, rgba: [f32; 4]) -> Res<()> {
         self.clear_target(Some(rgba), None)
     }
 
-    /// Clears a subrectangle `rect` of an already-initialized offscreen color target to `rgba`,
-    /// preserving pixels outside `rect`.
-    pub fn clear_color_rect(&mut self, rgba: [f32; 4], rect: Maxwell3dScissor) -> Res<()> {
-        let (old_layout, initialized, color_image, color_view, width, height) = {
+    /// Clears a subrectangle `rect` of an already-initialized offscreen color target to a typed
+    /// [`Maxwell3dClearColor`], preserving pixels outside `rect`.
+    pub fn clear_color_rect_typed(
+        &mut self,
+        clear_color: Maxwell3dClearColor,
+        rect: Maxwell3dScissor,
+    ) -> Res<()> {
+        let (old_layout, initialized, color_image, color_view, width, height, rt_format) = {
             let t = self.target.as_ref().ok_or_else(finished_err)?;
-            (t.layout, t.initialized, t.image, t.view, t.width, t.height)
+            (
+                t.layout,
+                t.initialized,
+                t.image,
+                t.view,
+                t.width,
+                t.height,
+                t.rt_format,
+            )
         };
         if !initialized {
             return Err(E::RecorderStateViolation("clear_rect_uninitialized_target"));
         }
+        let vk_color = clear_color_to_vk(clear_color, rt_format)?;
         let vk_rect = rect.to_vk()?;
         let x_u32 =
             u32::try_from(rect.x).map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?;
@@ -2020,9 +2272,7 @@ impl Maxwell3dVkSession {
             let clear_att = [vk::ClearAttachment {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 color_attachment: 0,
-                clear_value: vk::ClearValue {
-                    color: vk::ClearColorValue { float32: rgba },
-                },
+                clear_value: vk::ClearValue { color: vk_color },
             }];
             let clear_rect = [vk::ClearRect {
                 rect: vk_rect,
@@ -2039,6 +2289,12 @@ impl Maxwell3dVkSession {
             t.layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
         }
         Ok(())
+    }
+
+    /// Clears a subrectangle `rect` of an already-initialized offscreen color target to `rgba`,
+    /// preserving pixels outside `rect`.
+    pub fn clear_color_rect(&mut self, rgba: [f32; 4], rect: Maxwell3dScissor) -> Res<()> {
+        self.clear_color_rect_typed(Maxwell3dClearColor::Float(rgba), rect)
     }
 
     /// Executes a non-indexed Maxwell 3D draw (`vkCmdDraw`) into the offscreen color target.
@@ -2278,9 +2534,10 @@ impl Maxwell3dVkSession {
         Ok(())
     }
 
-    /// Reads back the offscreen color target as tightly packed RGBA8 pixels (`width * height * 4`).
-    pub fn readback_rgba(&mut self) -> Res<Vec<u8>> {
-        let (old_layout, initialized, image, width, height, vk_format) = {
+    /// Reads back the offscreen color target in its native Vulkan format byte order
+    /// (`width * height * bpp` bytes, no channel swizzling).
+    pub fn readback_color_raw(&mut self) -> Res<Vec<u8>> {
+        let (old_layout, initialized, image, width, height, bpp) = {
             let t = self.target.as_ref().ok_or_else(finished_err)?;
             (
                 t.layout,
@@ -2288,7 +2545,7 @@ impl Maxwell3dVkSession {
                 t.image,
                 t.width,
                 t.height,
-                t.vk_format,
+                t.rt_format.bytes_per_pixel(),
             )
         };
         if !initialized {
@@ -2297,7 +2554,7 @@ impl Maxwell3dVkSession {
         let rb_err = || E::ReadbackError(String::from("readback_size_overflow"));
         let rb_u64 = u64::from(width)
             .checked_mul(u64::from(height))
-            .and_then(|px| px.checked_mul(4))
+            .and_then(|px| px.checked_mul(u64::from(bpp)))
             .ok_or_else(rb_err)?;
         let rb_usize = usize::try_from(rb_u64).map_err(|_| rb_err())?;
 
@@ -2321,7 +2578,13 @@ impl Maxwell3dVkSession {
         if let Some(ctx) = self.context.as_ref() {
             staging.destroy(ctx);
         }
-        let mut bytes = read_res?;
+        read_res
+    }
+
+    /// Reads back the offscreen color target as tightly packed RGBA8 pixels (`width * height * 4`).
+    pub fn readback_rgba(&mut self) -> Res<Vec<u8>> {
+        let vk_format = self.target.as_ref().ok_or_else(finished_err)?.vk_format;
+        let mut bytes = self.readback_color_raw()?;
         normalize_present_readback_rgba8(&mut bytes, vk_format)?;
         Ok(bytes)
     }
@@ -2468,7 +2731,9 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use ash::vk;
     use viberden_gpu_core::PixelFormat;
+    use viberden_hw_spec::maxwell::MaxwellRtFormat;
     use viberden_policy::PolicySet;
     use viberden_shader::frontend::maxwell::pack_bundles;
     use viberden_shader::{
@@ -3098,6 +3363,7 @@ mod tests {
             .prefetch_pipeline(PipelineCompileRequest {
                 vs_bytecode: vs.clone(),
                 fs_bytecode: fs.clone(),
+                target_format: MaxwellRtFormat::A8B8G8R8Unorm,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: layout.clone(),
                 depth_state: DepthState::default(),
@@ -3151,6 +3417,7 @@ mod tests {
         let req = PipelineCompileRequest {
             vs_bytecode: vs.clone(),
             fs_bytecode: fs.clone(),
+            target_format: MaxwellRtFormat::A8B8G8R8Unorm,
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: layout.clone(),
             depth_state: DepthState::default(),
@@ -3204,6 +3471,7 @@ mod tests {
                     .prefetch_pipeline(PipelineCompileRequest {
                         vs_bytecode: vs.clone(),
                         fs_bytecode: fs_solid_color(r, 0.25, 0.75, 1.0),
+                        target_format: MaxwellRtFormat::A8B8G8R8Unorm,
                         topology: Maxwell3dTopology::TriangleList,
                         vertex_layout: layout.clone(),
                         depth_state: DepthState::default(),
@@ -3221,6 +3489,7 @@ mod tests {
                 .prefetch_pipeline(PipelineCompileRequest {
                     vs_bytecode: vs.clone(),
                     fs_bytecode: fs_solid_color(0.5, g, 0.25, 1.0),
+                    target_format: MaxwellRtFormat::A8B8G8R8Unorm,
                     topology: Maxwell3dTopology::TriangleList,
                     vertex_layout: layout.clone(),
                     depth_state: DepthState::default(),
@@ -4287,6 +4556,7 @@ mod tests {
             .prefetch_pipeline(PipelineCompileRequest {
                 vs_bytecode: vs.clone(),
                 fs_bytecode: fs.clone(),
+                target_format: MaxwellRtFormat::A8B8G8R8Unorm,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: layout.clone(),
                 depth_state: DepthState::default(),
@@ -4298,6 +4568,7 @@ mod tests {
             .prefetch_pipeline(PipelineCompileRequest {
                 vs_bytecode: vs.clone(),
                 fs_bytecode: fs.clone(),
+                target_format: MaxwellRtFormat::A8B8G8R8Unorm,
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: layout.clone(),
                 depth_state: DepthState::default(),
@@ -4763,7 +5034,7 @@ mod tests {
         let key_rgba = compute_pipeline_key(
             &vs,
             &fs,
-            PixelFormat::Rgba8Unorm,
+            MaxwellRtFormat::A8B8G8R8Unorm,
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
@@ -4778,7 +5049,7 @@ mod tests {
         let key_all_bits = compute_pipeline_key(
             &vs,
             &fs,
-            PixelFormat::Rgba8Unorm,
+            MaxwellRtFormat::A8B8G8R8Unorm,
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
@@ -4793,7 +5064,7 @@ mod tests {
         let key_rgb_only = compute_pipeline_key(
             &vs,
             &fs,
-            PixelFormat::Rgba8Unorm,
+            MaxwellRtFormat::A8B8G8R8Unorm,
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
@@ -5053,6 +5324,300 @@ mod tests {
         let rb = session.readback_rgba().unwrap();
         assert_eq!(pixel_at(&rb, 16, 8, 2), [0, 255, 0, 255]);
         assert_eq!(pixel_at(&rb, 16, 8, 13), [0, 0, 0, 255]);
+        assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rt_format_vk_mapping_color_output_type_and_pixel_format_conversions() {
+        use viberden_hw_spec::maxwell::{ALL_MAXWELL_RT_FORMATS, RenderTargetNumericClass};
+        use viberden_shader::ColorOutputType;
+
+        use super::{color_output_type_for_rt, map_rt_format_to_vk, pixel_format_to_maxwell_rt};
+
+        for fmt in ALL_MAXWELL_RT_FORMATS {
+            let vk_fmt = map_rt_format_to_vk(fmt);
+            assert_ne!(vk_fmt, vk::Format::UNDEFINED, "unmapped {fmt:?}");
+            let expected_out = match fmt.numeric() {
+                RenderTargetNumericClass::Uint => ColorOutputType::Uint,
+                RenderTargetNumericClass::Sint => ColorOutputType::Sint,
+                _ => ColorOutputType::Float,
+            };
+            assert_eq!(color_output_type_for_rt(fmt), expected_out);
+        }
+        // Exact spot checks across all 54 variants / numeric & bit-width classes.
+        assert_eq!(
+            map_rt_format_to_vk(MaxwellRtFormat::R32G32B32A32Float),
+            vk::Format::R32G32B32A32_SFLOAT
+        );
+        assert_eq!(
+            map_rt_format_to_vk(MaxwellRtFormat::R32G32B32X32Uint),
+            vk::Format::R32G32B32A32_UINT
+        );
+        assert_eq!(
+            map_rt_format_to_vk(MaxwellRtFormat::R32G32B32X32Sint),
+            vk::Format::R32G32B32A32_SINT
+        );
+        assert_eq!(
+            map_rt_format_to_vk(MaxwellRtFormat::R16G16B16A16Float),
+            vk::Format::R16G16B16A16_SFLOAT
+        );
+        assert_eq!(
+            map_rt_format_to_vk(MaxwellRtFormat::A8R8G8B8Srgb),
+            vk::Format::B8G8R8A8_SRGB
+        );
+        assert_eq!(
+            map_rt_format_to_vk(MaxwellRtFormat::A8B8G8R8Uint),
+            vk::Format::R8G8B8A8_UINT
+        );
+        assert_eq!(
+            map_rt_format_to_vk(MaxwellRtFormat::B10G11R11Float),
+            vk::Format::B10G11R11_UFLOAT_PACK32
+        );
+        assert_eq!(
+            map_rt_format_to_vk(MaxwellRtFormat::R32Uint),
+            vk::Format::R32_UINT
+        );
+        assert_eq!(
+            map_rt_format_to_vk(MaxwellRtFormat::R32Sint),
+            vk::Format::R32_SINT
+        );
+        assert_eq!(
+            map_rt_format_to_vk(MaxwellRtFormat::R5G6B5Unorm),
+            vk::Format::R5G6B5_UNORM_PACK16
+        );
+        assert_eq!(
+            map_rt_format_to_vk(MaxwellRtFormat::R8Unorm),
+            vk::Format::R8_UNORM
+        );
+
+        assert_eq!(
+            pixel_format_to_maxwell_rt(PixelFormat::Rgba8Unorm),
+            Ok(MaxwellRtFormat::A8B8G8R8Unorm)
+        );
+        assert_eq!(
+            pixel_format_to_maxwell_rt(PixelFormat::Bgra8Unorm),
+            Ok(MaxwellRtFormat::A8R8G8B8Unorm)
+        );
+        assert_eq!(
+            pixel_format_to_maxwell_rt(PixelFormat::Rgb565Unorm),
+            Err(VkBackendError::UnsupportedSwapchainFormat(
+                PixelFormat::Rgb565Unorm
+            ))
+        );
+
+        // Pipeline key distinguishes Float/Uint/Sint FS output types and rejects blend on integer RT.
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(1.0, 0.0, 0.0, 1.0);
+        let layout = pos_only_layout();
+        let limits = test_device_limits();
+        let cfg = viberden_shader::TranslateConfig::default();
+        let k_f = compute_pipeline_key(
+            &vs,
+            &fs,
+            MaxwellRtFormat::A8B8G8R8Unorm,
+            Maxwell3dTopology::TriangleList,
+            &layout,
+            DepthState::default(),
+            BlendState::default(),
+            &limits,
+            &cfg,
+        )
+        .unwrap();
+        let k_u = compute_pipeline_key(
+            &vs,
+            &fs,
+            MaxwellRtFormat::R32Uint,
+            Maxwell3dTopology::TriangleList,
+            &layout,
+            DepthState::default(),
+            BlendState::default(),
+            &limits,
+            &cfg,
+        )
+        .unwrap();
+        let k_s = compute_pipeline_key(
+            &vs,
+            &fs,
+            MaxwellRtFormat::R32Sint,
+            Maxwell3dTopology::TriangleList,
+            &layout,
+            DepthState::default(),
+            BlendState::default(),
+            &limits,
+            &cfg,
+        )
+        .unwrap();
+        assert_ne!(k_f.fs_cache_key, k_u.fs_cache_key);
+        assert_ne!(k_u.fs_cache_key, k_s.fs_cache_key);
+        assert_eq!(
+            compute_pipeline_key(
+                &vs,
+                &fs,
+                MaxwellRtFormat::R32Uint,
+                Maxwell3dTopology::TriangleList,
+                &layout,
+                DepthState::default(),
+                BlendState::alpha_blend(),
+                &limits,
+                &cfg,
+            ),
+            Err(VkBackendError::UnsupportedPacket("blend_on_integer_rt"))
+        );
+    }
+
+    fn fs_const_u32_r0(val: u32) -> Vec<u8> {
+        let mut out = Vec::from(MaxwellHeader::synthetic_fragment(&[], 0xF, false));
+        out.extend_from_slice(&pack_bundles(&[
+            enc_mov32i(0, val),
+            enc_mov32i(1, 0),
+            enc_mov32i(2, 0),
+            enc_mov32i(3, 0),
+            enc_exit(),
+        ]));
+        out
+    }
+
+    #[test]
+    fn rtx_typed_integer_rt_clear_draw_and_reconfigure_target() {
+        use super::Maxwell3dClearColor;
+
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap();
+        let policies = PolicySet::resolve(&[], None).effective;
+        let cfg =
+            Maxwell3dSessionConfig::from_policy_set_rt(8, 8, MaxwellRtFormat::R32Uint, &policies);
+        let mut session = Maxwell3dVkSession::new(ctx, &cfg).unwrap();
+
+        // 1) R32Uint: mismatched clear color types fail closed; Uint clear & FS draw produce exact bits.
+        assert_eq!(
+            session.clear_target_typed(Some(Maxwell3dClearColor::Float([1.0; 4])), None),
+            Err(VkBackendError::RecorderStateViolation(
+                "clear_color_type_mismatch"
+            ))
+        );
+        assert_eq!(
+            session.clear_target_typed(Some(Maxwell3dClearColor::Sint([-1; 4])), None),
+            Err(VkBackendError::RecorderStateViolation(
+                "clear_color_type_mismatch"
+            ))
+        );
+        session
+            .clear_target_typed(
+                Some(Maxwell3dClearColor::Uint([0xDEAD_BEEF, 0, 0, 0])),
+                None,
+            )
+            .unwrap();
+        let u32_cleared = session.readback_color_raw().unwrap();
+        assert_eq!(u32_cleared.len(), 8 * 8 * 4);
+        assert_eq!(&u32_cleared[0..4], &0xDEAD_BEEFu32.to_le_bytes());
+
+        let vs = vs_passthrough_pos();
+        let fs_u = fs_const_u32_r0(0x1234_5678);
+        let layout = pos_only_layout();
+        let verts = fullscreen_triangle_verts();
+        let desc_u = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs_u,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_data: &verts,
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(8, 8).unwrap(),
+            scissor: Maxwell3dScissor::full_target(8, 8),
+            depth_state: DepthState::default(),
+            blend_state: BlendState::default(),
+        };
+        // Blending on integer RT fails closed.
+        let mut bad_blend = desc_u;
+        bad_blend.blend_state = BlendState::alpha_blend();
+        assert_eq!(
+            session.draw_arrays(&bad_blend, 3, 0),
+            Err(VkBackendError::UnsupportedPacket("blend_on_integer_rt"))
+        );
+        session.draw_arrays(&desc_u, 3, 0).unwrap();
+        let u32_drawn = session.readback_color_raw().unwrap();
+        assert_eq!(&u32_drawn[0..4], &0x1234_5678u32.to_le_bytes());
+        assert_eq!(session.pipeline_cache_len(), 1);
+
+        // 2) Reconfigure same dims+format is no-op (preserves initialized color target);
+        //    format-only reconfigure preserves depth target & pipeline cache;
+        //    width-only and height-only resizes recreate depth target cleanly.
+        session
+            .reconfigure_target(8, 8, MaxwellRtFormat::R32Uint)
+            .unwrap();
+        assert_eq!(
+            &session.readback_color_raw().unwrap()[0..4],
+            &0x1234_5678u32.to_le_bytes()
+        );
+        session.clear_target_typed(None, Some(0.5)).unwrap();
+        session
+            .reconfigure_target(8, 8, MaxwellRtFormat::R32Sint)
+            .unwrap();
+        assert_eq!(
+            &session.readback_depth_f32().unwrap()[0..4],
+            &0.5f32.to_le_bytes()
+        );
+        assert_eq!(
+            session.clear_target_typed(Some(Maxwell3dClearColor::Uint([1; 4])), None),
+            Err(VkBackendError::RecorderStateViolation(
+                "clear_color_type_mismatch"
+            ))
+        );
+        session
+            .clear_target_typed(Some(Maxwell3dClearColor::Sint([-42, 0, 0, 0])), None)
+            .unwrap();
+        let i32_cleared = session.readback_color_raw().unwrap();
+        assert_eq!(&i32_cleared[0..4], &(-42i32).to_le_bytes());
+        let fs_s = fs_const_u32_r0((-123_456i32).cast_unsigned());
+        let desc_s = Maxwell3dDrawDesc {
+            fs_bytecode: &fs_s,
+            ..desc_u
+        };
+        session.draw_arrays(&desc_s, 3, 0).unwrap();
+        let i32_drawn = session.readback_color_raw().unwrap();
+        assert_eq!(&i32_drawn[0..4], &(-123_456i32).to_le_bytes());
+        assert_eq!(session.pipeline_cache_len(), 2);
+
+        // Width-only resize (8x8 -> 4x8) and height-only resize (4x8 -> 4x4) resize depth target.
+        session
+            .reconfigure_target(4, 8, MaxwellRtFormat::R32Sint)
+            .unwrap();
+        session.clear_target_typed(None, Some(0.25)).unwrap();
+        assert_eq!(session.readback_depth_f32().unwrap().len(), 4 * 8 * 4);
+        session
+            .reconfigure_target(4, 4, MaxwellRtFormat::R32Sint)
+            .unwrap();
+        session.clear_target_typed(None, Some(0.75)).unwrap();
+        assert_eq!(session.readback_depth_f32().unwrap().len(), 4 * 4 * 4);
+
+        // 3) Reconfigure across 1B/2B/8B/16B formats + resize + upload/readback round-trip.
+        for (fmt, expected_len) in [
+            (MaxwellRtFormat::R8Unorm, 4 * 4),
+            (MaxwellRtFormat::R5G6B5Unorm, 4 * 4 * 2),
+            (MaxwellRtFormat::R16G16B16A16Float, 4 * 4 * 8),
+            (MaxwellRtFormat::R32G32B32A32Float, 4 * 4 * 16),
+        ] {
+            session.reconfigure_target(4, 4, fmt).unwrap();
+            session
+                .clear_target_typed(Some(Maxwell3dClearColor::Float([1.0, 0.0, 0.0, 1.0])), None)
+                .unwrap();
+            let raw = session.readback_color_raw().unwrap();
+            assert_eq!(raw.len(), expected_len);
+            session.upload_color_target_raw(&raw).unwrap();
+            assert_eq!(session.readback_color_raw().unwrap(), raw);
+        }
+        // Invalid resize fails closed and leaves live target intact.
+        assert!(
+            session
+                .reconfigure_target(0, 4, MaxwellRtFormat::R8Unorm)
+                .is_err()
+        );
+        assert_eq!(session.readback_color_raw().unwrap().len(), 4 * 4 * 16);
+        assert_eq!(session.pipeline_cache_len(), 2);
         assert_eq!(session.finish().unwrap().error_count, 0);
     }
 }

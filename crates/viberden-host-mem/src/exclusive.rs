@@ -277,9 +277,7 @@ impl PhysicalExclusiveMonitor {
                 ));
             }
         }
-        if removed > 0 {
-            self.active_count.fetch_sub(removed, Ordering::Release);
-        }
+        self.active_count.fetch_sub(removed, Ordering::Release);
         Ok((committed, cleared))
     }
 
@@ -322,14 +320,17 @@ impl PhysicalExclusiveMonitor {
         paddr: GuestPAddr,
         len: ByteLen,
     ) -> Vec<PageIndex> {
-        if len.is_zero() || self.active_count.load(Ordering::Acquire) == 0 {
+        if len.is_zero() {
+            return Vec::new();
+        }
+        if self.active_count.load(Ordering::Acquire) == 0 {
             return Vec::new();
         }
         let mut cleared = Vec::new();
         if let Some(mut slots) = self.lock_reservations() {
             let removed =
                 invalidate_slots_for_range_collecting(&mut slots, paddr, len, &mut cleared);
-            if removed > 0 {
+            if removed != 0 {
                 self.active_count.fetch_sub(removed, Ordering::Release);
             }
         }

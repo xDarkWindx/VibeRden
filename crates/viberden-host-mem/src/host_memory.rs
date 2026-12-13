@@ -548,7 +548,7 @@ fn sync_shared_fastmem_for_physical_pages(
     vm_failures: &AtomicU64,
     protection_updates: &AtomicU64,
 ) -> Result<(), HostMemoryError> {
-    if !binding.arena.shares_physical_backing() || pages.is_empty() {
+    if !binding.arena.shares_physical_backing() {
         return Ok(());
     }
     if binding.faulted.load(Ordering::Acquire) {
@@ -606,7 +606,7 @@ fn sync_shared_fastmem_for_physical_range(
     vm_failures: &AtomicU64,
     protection_updates: &AtomicU64,
 ) {
-    if !binding.arena.shares_physical_backing() || binding.faulted.load(Ordering::Acquire) {
+    if !binding.arena.shares_physical_backing() {
         return;
     }
     let Some((start_pa_page, end_pa_page)) = page_span_for_range(paddr, len) else {

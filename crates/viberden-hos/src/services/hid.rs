@@ -28,6 +28,11 @@ pub const HID_SERVER_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 11,
+        name: "ActivateTouchScreen",
+        status: ServiceCmdStatus::StubOk,
+    },
+    ServiceCmdMeta {
         cmd_id: 100,
         name: "SetSupportedNpadStyleSet",
         status: ServiceCmdStatus::StubOk,
@@ -109,7 +114,7 @@ impl ServiceHandler for HidServer {
                     always_move_handles: false,
                 }
             }
-            100 | 102 | 103 | 109 | 120 | 122 => {
+            11 | 100 | 102 | 103 | 109 | 120 | 122 => {
                 ctx.record_stub_ok(self.interface_name(), req.cmd_id);
                 IpcResponse::ok()
             }
@@ -342,8 +347,9 @@ mod tests {
         router.reclaim_session(&mut kernel, res_sess);
         assert!(kernel.objects().get(obj1).is_err());
 
-        // All 6 padConfigureInput commands succeed and are counted as StubOkCommand.
-        for cmd_id in [100_u32, 102, 103, 109, 120, 122] {
+        // All 7 declared StubOk commands (ActivateTouchScreen + padConfigureInput) succeed and are
+        // counted as StubOkCommand.
+        for cmd_id in [11_u32, 100, 102, 103, 109, 120, 122] {
             let req = build_cmif_req(true, &[], &[], &[], &[], &[], cmd_id, &[0u8; 16]);
             let resp = send_cmif(&mut router, &mut kernel, caller, hid_sess, &mut mem, &req);
             assert_eq!(resp.result, ResultCode::SUCCESS);

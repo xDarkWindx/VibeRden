@@ -9045,11 +9045,11 @@ mod tests {
                 NvResult::NotImplemented.as_u32()
             );
 
-            // Fail-closed 2: valid Maxwell RT format unsupported by Phase 1 sink (0xD6 = RGBA8_SRGB)
+            // Fail-closed 2: partial channel clear on non-UNORM8 format (0xD6 = RGBA8_SRGB, R-only)
             // -> NvResult::NotImplemented.
             let mut pb_fmt = Vec::new();
             push_maxwell_one(&mut pb_fmt, 0, maxwell3d_reg::RT_BASE + 4, 0xD6);
-            push_maxwell_one(&mut pb_fmt, 0, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+            push_maxwell_one(&mut pb_fmt, 0, maxwell3d_reg::CLEAR_SURFACE, 0x04);
             assert_eq!(
                 client.submit_words(gpu_fd, pb2_guest_va, gpu_base + 0x4000, &pb_fmt),
                 NvResult::NotImplemented.as_u32()
@@ -9089,7 +9089,7 @@ mod tests {
         );
         assert_eq!(
             snap.exec_errors
-                .get("unsupported Maxwell GPU operation: maxwell3d_rt_format")
+                .get("unsupported Maxwell GPU operation: maxwell3d_partial_clear_format")
                 .copied(),
             Some(1)
         );

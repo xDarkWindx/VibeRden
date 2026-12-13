@@ -2165,48 +2165,20 @@ where
         }
     }
 
-    fn try_idle_wakeup(&mut self) -> bool {
-        let now_tick = self.kernel.system_tick();
-        let kernel_wake = self.kernel.next_wake_tick();
-        let periodic_wake = self
-            .ipc
-            .next_periodic_event_tick(now_tick)
-            .filter(|&t| t > now_tick);
-        let next_deadline = match (kernel_wake, periodic_wake) {
-            (Some(kw), Some(pw)) => Some(kw.min(pw)),
-            (Some(kw), None) => Some(kw),
-            (None, Some(pw)) => Some(pw),
-            (None, None) => None,
-        };
-        if let Some(deadline) = next_deadline {
-            let _ = self.kernel.set_system_tick(deadline);
-            self.ipc
-                .advance_periodic_events(self.kernel.system_tick(), &mut self.kernel);
-            if select_running_thread(&self.kernel, self.next_core_cursor).is_some() {
-                return true;
-            }
-            if let Some(kw) = kernel_wake {
-                let _ = self.kernel.set_system_tick(kw);
-                self.ipc
-                    .advance_periodic_events(self.kernel.system_tick(), &mut self.kernel);
-                if select_running_thread(&self.kernel, self.next_core_cursor).is_some() {
-                    return true;
-                }
-            }
-        }
-        false
+    fn matched_report(&self, reason: StopReason, total_steps: u64) -> VerifyOutcome {
+        VerifyOutcome::Matched(Box::new(build_run_report(
+            &self.kernel,
+            &self.ipc,
+            reason,
+            total_steps,
+        )))
     }
 
     fn run_until_stop(&mut self, max_steps: u64) -> Result<VerifyOutcome, String> {
         let mut total_steps: u64 = 0;
         loop {
             if total_steps >= max_steps {
-                return Ok(VerifyOutcome::Matched(Box::new(build_run_report(
-                    &self.kernel,
-                    &self.ipc,
-                    StopReason::StepLimitReached,
-                    total_steps,
-                ))));
+                return Ok(self.matched_report(StopReason::StepLimitReached, total_steps));
             }
 
             let Some((selected_core, next_handle)) =
@@ -2214,23 +2186,40 @@ where
             else {
                 let blocked_threads = count_blocked_threads(&self.kernel, &self.threads);
                 if blocked_threads == 0 {
-                    return Ok(VerifyOutcome::Matched(Box::new(build_run_report(
-                        &self.kernel,
-                        &self.ipc,
-                        StopReason::AllThreadsExited,
-                        total_steps,
-                    ))));
+                    return Ok(self.matched_report(StopReason::AllThreadsExited, total_steps));
                 }
-                if self.try_idle_wakeup() {
-                    continue;
+                let now_tick = self.kernel.system_tick();
+                let kernel_wake = self.kernel.next_wake_tick();
+                let periodic_wake = self
+                    .ipc
+                    .next_periodic_event_tick(now_tick)
+                    .filter(|&t| t > now_tick);
+                let next_deadline = match (kernel_wake, periodic_wake) {
+                    (Some(kw), Some(pw)) => Some(kw.min(pw)),
+                    (Some(kw), None) => Some(kw),
+                    (None, Some(pw)) => Some(pw),
+                    (None, None) => None,
+                };
+                if let Some(deadline) = next_deadline {
+                    let _ = self.kernel.set_system_tick(deadline);
+                    self.ipc
+                        .advance_periodic_events(self.kernel.system_tick(), &mut self.kernel);
+                    if select_running_thread(&self.kernel, self.next_core_cursor).is_some() {
+                        continue;
+                    }
+                    if let Some(kw) = kernel_wake {
+                        let _ = self.kernel.set_system_tick(kw);
+                        self.ipc
+                            .advance_periodic_events(self.kernel.system_tick(), &mut self.kernel);
+                        if select_running_thread(&self.kernel, self.next_core_cursor).is_some() {
+                            continue;
+                        }
+                    }
                 }
                 let _ = self.ipc.gaps_mut().mark_last_causal();
-                return Ok(VerifyOutcome::Matched(Box::new(build_run_report(
-                    &self.kernel,
-                    &self.ipc,
-                    StopReason::Deadlock { blocked_threads },
-                    total_steps,
-                ))));
+                return Ok(
+                    self.matched_report(StopReason::Deadlock { blocked_threads }, total_steps)
+                );
             };
 
             self.switch_and_apply_writeback(next_handle)?;
@@ -2260,12 +2249,7 @@ where
             }
 
             if let Some(stop_reason) = self.dispatch_verified_halt(halt, next_handle, *ctx)? {
-                return Ok(VerifyOutcome::Matched(Box::new(build_run_report(
-                    &self.kernel,
-                    &self.ipc,
-                    stop_reason,
-                    total_steps,
-                ))));
+                return Ok(self.matched_report(stop_reason, total_steps));
             }
 
             if self
@@ -6310,7 +6294,7 @@ mod tests {
             };
             assert_eq!(rep.stop_reason, StopReason::Deadlock { blocked_threads: 1 });
 
-            // Stale guard: when `now_tick == next_vsync_tick`, `try_idle_wakeup` must NOT fire.
+            // Stale guard: when `now_tick == next_vsync_tick`, idle wakeup must NOT fire.
             let stale_tick = session
                 .ipc
                 .next_periodic_event_tick(rep.total_ticks)
@@ -6324,7 +6308,14 @@ mod tests {
                 .unwrap()
                 .signaled = false;
             let _ = session.kernel.set_system_tick(stale_tick);
-            assert!(!session.try_idle_wakeup());
+            let super::VerifyOutcome::Matched(stale_rep) = session.run_until_stop(16).unwrap()
+            else {
+                panic!("expected Matched");
+            };
+            assert_eq!(
+                stale_rep.stop_reason,
+                StopReason::Deadlock { blocked_threads: 1 }
+            );
             assert_eq!(
                 session
                     .kernel

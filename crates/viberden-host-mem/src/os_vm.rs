@@ -352,3 +352,11 @@ pub(crate) unsafe fn release_virtual_range(ptr: NonNull<u8>, size: usize) -> Res
     // SAFETY: Invariants are forwarded directly from the caller.
     unsafe { platform::release_virtual_range(ptr, size) }
 }
+
+/// `true` on platforms where mapping/unmapping shared views requires explicit placeholder
+/// splitting and coalescing (Windows 10 1803+ `VirtualAlloc2` / `MapViewOfFile3`).
+pub(crate) const REQUIRES_PLACEHOLDER_SPLITTING: bool = cfg!(windows);
+
+/// OS-backed shared physical memory section + linear RW service mapping.
+pub(crate) use platform::PlaceholderOps;
+pub(crate) use platform::SharedMemorySection;

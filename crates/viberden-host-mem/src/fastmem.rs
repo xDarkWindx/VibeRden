@@ -8,16 +8,18 @@ use std::ffi::c_void;
 use std::fmt;
 use std::ptr::NonNull;
 use std::slice;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use viberden_types::{HostPageIndex, HostPageSize, PageIndex};
 
 use crate::coherence::GuestPagePerms;
 use crate::os_vm::{
-    OsVmError, VmProtect, commit_virtual_range, probe_host_page_size, protect_virtual_range,
-    release_virtual_range, reserve_virtual_range, to_usize, uncommit_virtual_range,
-    validate_address_space_bits, validate_aligned_range, validate_byte_range,
+    OsVmError, PlaceholderOps, REQUIRES_PLACEHOLDER_SPLITTING, SharedMemorySection, VmProtect,
+    commit_virtual_range, probe_allocation_granularity, probe_host_page_size,
+    protect_virtual_range, release_virtual_range, reserve_virtual_range, to_usize,
+    uncommit_virtual_range, validate_address_space_bits, validate_aligned_range,
+    validate_byte_range,
 };
 
 static ARENA_RELEASE_FAILURES: AtomicU64 = AtomicU64::new(0);
@@ -49,31 +51,54 @@ pub enum FastmemBackingMode {
     /// alias [`crate::DeviceMemory`] physical RAM and therefore cannot serve as an active JIT
     /// fastmem backing pointer.
     ProtectionMirrorOnly,
+    /// Placeholder virtual reservation backed by an OS [`SharedMemorySection`] shared with
+    /// [`crate::DeviceMemory`]; guest VA views alias physical DRAM directly.
+    SharedPhysicalBacking,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MappedView {
+    len: u64,
+    paddr_start: u64,
+}
+
+#[derive(Default)]
+struct ArenaState {
+    /// Absent entries are uncommitted / unmapped (`NoAccess`).
+    committed_pages: BTreeMap<HostPageIndex, VmProtect>,
+    /// Active shared-physical views keyed by `va_start` (disjoint, aligned to
+    /// `allocation_granularity`). Only populated in [`FastmemBackingMode::SharedPhysicalBacking`].
+    mapped_views: BTreeMap<u64, MappedView>,
 }
 
 /// Owned, pinned power-of-two host virtual-memory reservation backing fastmem (`[R3]`).
 ///
 /// Standalone arenas reserve anonymous OS virtual memory in
 /// [`FastmemBackingMode::ProtectionMirrorOnly`] mode and fail closed on
-/// [`Self::active_fastmem_ptr`] until shared physical DRAM backing is implemented (`[B6]`).
+/// [`Self::active_fastmem_ptr`]. Arenas created via
+/// [`crate::DeviceMemory::new_shared_with_fastmem`] operate in
+/// [`FastmemBackingMode::SharedPhysicalBacking`] mode and alias guest physical DRAM directly.
 pub struct FastmemArena {
     base: NonNull<u8>,
     base_addr: usize,
     address_space_bits: u32,
     arena_size: u64,
     host_page_size: HostPageSize,
+    allocation_granularity: u64,
     backing_mode: FastmemBackingMode,
-    /// Leaf lock (`3c`) serializing commit/uncommit/protect and checked host accesses.
-    /// Absent entries are uncommitted (`NoAccess`).
-    committed_pages: Mutex<BTreeMap<HostPageIndex, VmProtect>>,
+    placeholder_ops: Option<PlaceholderOps>,
+    section: Option<Arc<SharedMemorySection>>,
+    /// Leaf lock (`3c`) serializing commit/uncommit/map/unmap/protect and checked host accesses.
+    state: Mutex<ArenaState>,
 }
 
 // SAFETY: `FastmemArena` owns its pinned virtual-memory reservation exclusively until `Drop`,
-// and all page-state mutations and checked accesses synchronize through `committed_pages`.
+// holds an `Arc<SharedMemorySection>` when shared-backed, and synchronizes all page-state
+// mutations and checked accesses through `state`.
 unsafe impl Send for FastmemArena {}
 
-// SAFETY: Concurrent callers synchronize commit/uncommit/protect and checked atomic byte accesses
-// through the leaf `committed_pages` mutex without creating aliasing `&mut` references.
+// SAFETY: Concurrent callers synchronize commit/uncommit/map/unmap/protect and checked atomic byte
+// accesses through the leaf `state` mutex without creating aliasing `&mut` references.
 unsafe impl Sync for FastmemArena {}
 
 impl fmt::Debug for FastmemArena {
@@ -83,6 +108,7 @@ impl fmt::Debug for FastmemArena {
             .field("address_space_bits", &self.address_space_bits)
             .field("arena_size", &self.arena_size)
             .field("host_page_size", &self.host_page_size)
+            .field("allocation_granularity", &self.allocation_granularity)
             .field("backing_mode", &self.backing_mode)
             .finish_non_exhaustive()
     }
@@ -90,10 +116,11 @@ impl fmt::Debug for FastmemArena {
 
 impl FastmemArena {
     /// Reserves an uncommitted power-of-two virtual-memory arena of `1 << address_space_bits`
-    /// bytes (`address_space_bits` in `12..=48`).
+    /// bytes (`address_space_bits` in `12..=48`) in [`FastmemBackingMode::ProtectionMirrorOnly`].
     pub fn new(address_space_bits: u32) -> Result<Self, OsVmError> {
         let arena_size = validate_address_space_bits(address_space_bits)?;
         let host_page_size = probe_host_page_size()?;
+        let allocation_granularity = probe_allocation_granularity()?;
         if arena_size < host_page_size.get() {
             return Err(OsVmError::MisalignedRange {
                 offset: 0,
@@ -111,8 +138,46 @@ impl FastmemArena {
             address_space_bits,
             arena_size,
             host_page_size,
+            allocation_granularity,
             backing_mode: FastmemBackingMode::ProtectionMirrorOnly,
-            committed_pages: Mutex::new(BTreeMap::new()),
+            placeholder_ops: None,
+            section: None,
+            state: Mutex::new(ArenaState::default()),
+        })
+    }
+
+    /// Reserves a placeholder virtual-memory arena of `1 << address_space_bits` bytes backed by
+    /// `section` in [`FastmemBackingMode::SharedPhysicalBacking`].
+    pub(crate) fn new_shared(
+        section: Arc<SharedMemorySection>,
+        address_space_bits: u32,
+    ) -> Result<Self, OsVmError> {
+        let arena_size = validate_address_space_bits(address_space_bits)?;
+        let host_page_size = probe_host_page_size()?;
+        let allocation_granularity = probe_allocation_granularity()?;
+        if arena_size < allocation_granularity {
+            return Err(OsVmError::MisalignedRange {
+                offset: 0,
+                len: arena_size,
+                align: allocation_granularity,
+            });
+        }
+        let ops = PlaceholderOps::resolve()?;
+        let size_usize = to_usize(arena_size)?;
+        let base = ops.reserve_placeholder_range(size_usize)?;
+        let base_addr = base.addr().get();
+        LIVE_ARENA_COUNT.fetch_add(1, Ordering::Relaxed);
+        Ok(Self {
+            base,
+            base_addr,
+            address_space_bits,
+            arena_size,
+            host_page_size,
+            allocation_granularity,
+            backing_mode: FastmemBackingMode::SharedPhysicalBacking,
+            placeholder_ops: Some(ops),
+            section: Some(section),
+            state: Mutex::new(ArenaState::default()),
         })
     }
 
@@ -125,7 +190,7 @@ impl FastmemArena {
     /// Returns `true` only if this arena shares physical DRAM backing with guest RAM (`[B6]`).
     #[must_use]
     pub const fn shares_physical_backing(&self) -> bool {
-        false
+        matches!(self.backing_mode, FastmemBackingMode::SharedPhysicalBacking)
     }
 
     /// Returns the pinned non-null base pointer for active JIT fastmem execution only if this
@@ -165,6 +230,13 @@ impl FastmemArena {
         self.host_page_size
     }
 
+    /// Returns the runtime-probed OS allocation granularity governing shared-physical view
+    /// mapping/unmapping alignment (`64 KiB` on Windows, host page size on Unix).
+    #[must_use]
+    pub const fn allocation_granularity(&self) -> u64 {
+        self.allocation_granularity
+    }
+
     fn host_page_indices(&self, offset: u64, end: u64) -> (u64, u64) {
         let hp = self.host_page_size.get();
         let start_page = offset.checked_div(hp).unwrap_or(0);
@@ -184,45 +256,495 @@ impl FastmemArena {
         })
     }
 
-    /// Commits a host-page-aligned subrange `[offset, offset + len)` with `protect`.
+    fn shared_backing(&self) -> Result<(PlaceholderOps, &SharedMemorySection), OsVmError> {
+        let (Some(ops), Some(section)) = (self.placeholder_ops, self.section.as_deref()) else {
+            return Err(OsVmError::SharedPhysicalBackingRequired);
+        };
+        Ok((ops, section))
+    }
+
+    fn apply_subpage_protections_in_view(
+        &self,
+        view_va: u64,
+        protects: &[VmProtect],
+        skip_read_write: bool,
+    ) -> Result<(), OsVmError> {
+        let hp = self.host_page_size.get();
+        let mut idx = 0_usize;
+        while let Some(&prot) = protects.get(idx) {
+            let mut run_end = idx.saturating_add(1);
+            while protects.get(run_end).copied() == Some(prot) {
+                run_end = run_end.saturating_add(1);
+            }
+            if !skip_read_write || prot != VmProtect::ReadWrite {
+                let run_pages = u64::try_from(run_end.saturating_sub(idx))
+                    .map_err(|_| OsVmError::SizeExceedsAddressSpace { size: u64::MAX })?;
+                let idx_u64 = u64::try_from(idx)
+                    .map_err(|_| OsVmError::SizeExceedsAddressSpace { size: u64::MAX })?;
+                let run_off = view_va.checked_add(idx_u64.saturating_mul(hp)).ok_or(
+                    OsVmError::RangeOverflow {
+                        offset: view_va,
+                        len: run_pages.saturating_mul(hp),
+                    },
+                )?;
+                let run_len = run_pages.saturating_mul(hp);
+                let run_ptr = self.subrange_ptr(run_off)?;
+                let run_len_usize = to_usize(run_len)?;
+                // SAFETY: `[run_ptr, run_ptr + run_len_usize)` lies strictly within a single
+                // newly mapped view owned by `self` and is host-page aligned.
+                unsafe { protect_virtual_range(run_ptr, run_len_usize, prot) }?;
+            }
+            idx = run_end;
+        }
+        Ok(())
+    }
+
+    fn snapshot_host_page_protects(
+        &self,
+        state: &ArenaState,
+        va_start: u64,
+        va_end: u64,
+    ) -> Vec<VmProtect> {
+        let (start_page, end_page) = self.host_page_indices(va_start, va_end);
+        let count =
+            usize::try_from(end_page.saturating_sub(start_page).saturating_add(1)).unwrap_or(0);
+        let mut out = Vec::with_capacity(count);
+        for page in start_page..=end_page {
+            let prot = state
+                .committed_pages
+                .get(&HostPageIndex::new(page))
+                .copied()
+                .unwrap_or(VmProtect::NoAccess);
+            out.push(prot);
+        }
+        out
+    }
+
+    fn unmap_single_view_windows(
+        &self,
+        ops: PlaceholderOps,
+        section: &SharedMemorySection,
+        state: &mut ArenaState,
+        view_va: u64,
+        view: MappedView,
+        cut: (u64, u64),
+    ) -> Result<(), OsVmError> {
+        let (cut_start, cut_end) = cut;
+        let view_end = view_va.saturating_add(view.len);
+        let split_left = cut_start > view_va;
+        let split_right = cut_end < view_end;
+
+        let left_prots = if split_left {
+            self.snapshot_host_page_protects(state, view_va, cut_start)
+        } else {
+            Vec::new()
+        };
+        let right_prots = if split_right {
+            self.snapshot_host_page_protects(state, cut_end, view_end)
+        } else {
+            Vec::new()
+        };
+
+        let view_ptr = self.subrange_ptr(view_va)?;
+        let view_len_usize = to_usize(view.len)?;
+        // SAFETY: `view_ptr` is the exact base of a live view mapped via `map_section_view`.
+        unsafe { ops.unmap_section_view(view_ptr, view_len_usize) }?;
+        let _ = state.mapped_views.remove(&view_va);
+
+        if split_left || split_right {
+            let cut_len = cut_end.saturating_sub(cut_start);
+            let cut_ptr = self.subrange_ptr(cut_start)?;
+            let cut_len_usize = to_usize(cut_len)?;
+            // SAFETY: `[cut_ptr, cut_ptr + cut_len_usize)` is a strict 64 KiB-aligned subrange
+            // of the freshly preserved placeholder `[view_va, view_end)`.
+            unsafe { PlaceholderOps::split_placeholder(cut_ptr, cut_len_usize) }?;
+        }
+        if split_left {
+            let left_len = cut_start.saturating_sub(view_va);
+            let left_len_usize = to_usize(left_len)?;
+            // SAFETY: `[view_ptr, view_ptr + left_len_usize)` is an exact free placeholder.
+            unsafe {
+                ops.map_section_view(
+                    section,
+                    view_ptr,
+                    view.paddr_start,
+                    left_len_usize,
+                    VmProtect::ReadWrite,
+                )
+            }?;
+            self.apply_subpage_protections_in_view(view_va, &left_prots, true)?;
+            state.mapped_views.insert(
+                view_va,
+                MappedView {
+                    len: left_len,
+                    paddr_start: view.paddr_start,
+                },
+            );
+        }
+        if split_right {
+            let right_len = view_end.saturating_sub(cut_end);
+            let right_paddr = view
+                .paddr_start
+                .saturating_add(cut_end.saturating_sub(view_va));
+            let right_ptr = self.subrange_ptr(cut_end)?;
+            let right_len_usize = to_usize(right_len)?;
+            // SAFETY: `[right_ptr, right_ptr + right_len_usize)` is an exact free placeholder.
+            unsafe {
+                ops.map_section_view(
+                    section,
+                    right_ptr,
+                    right_paddr,
+                    right_len_usize,
+                    VmProtect::ReadWrite,
+                )
+            }?;
+            self.apply_subpage_protections_in_view(cut_end, &right_prots, true)?;
+            state.mapped_views.insert(
+                cut_end,
+                MappedView {
+                    len: right_len,
+                    paddr_start: right_paddr,
+                },
+            );
+        }
+
+        let coalesce_start = if split_left {
+            cut_start
+        } else {
+            state
+                .mapped_views
+                .range(..cut_start)
+                .next_back()
+                .map_or(0, |(&va, v)| va.saturating_add(v.len))
+        };
+        let coalesce_end = if split_right {
+            cut_end
+        } else {
+            state
+                .mapped_views
+                .range(cut_end..)
+                .next()
+                .map_or(self.arena_size, |(&va, _)| va)
+        };
+        if coalesce_start < cut_start || coalesce_end > cut_end {
+            let coalesce_len = coalesce_end.saturating_sub(coalesce_start);
+            let coalesce_ptr = self.subrange_ptr(coalesce_start)?;
+            let coalesce_len_usize = to_usize(coalesce_len)?;
+            // SAFETY: `[coalesce_start, coalesce_end)` spans two or more adjacent free
+            // placeholders with no live views between them.
+            unsafe { PlaceholderOps::coalesce_placeholders(coalesce_ptr, coalesce_len_usize) }?;
+        }
+        Ok(())
+    }
+
+    fn unmap_views_locked(
+        &self,
+        ops: PlaceholderOps,
+        section: &SharedMemorySection,
+        state: &mut ArenaState,
+        unmap_start: u64,
+        unmap_end: u64,
+    ) -> Result<(), OsVmError> {
+        let mut overlapping: Vec<(u64, MappedView)> = Vec::new();
+        for (&view_va, &view) in &state.mapped_views {
+            let view_end = view_va.saturating_add(view.len);
+            if view_end > unmap_start && view_va < unmap_end {
+                overlapping.push((view_va, view));
+            }
+        }
+        for (view_va, view) in overlapping {
+            let view_end = view_va.saturating_add(view.len);
+            let cut_start = unmap_start.max(view_va);
+            let cut_end = unmap_end.min(view_end);
+
+            if REQUIRES_PLACEHOLDER_SPLITTING {
+                self.unmap_single_view_windows(
+                    ops,
+                    section,
+                    state,
+                    view_va,
+                    view,
+                    (cut_start, cut_end),
+                )?;
+            } else {
+                let split_left = cut_start > view_va;
+                let split_right = cut_end < view_end;
+                let cut_len = cut_end.saturating_sub(cut_start);
+                let cut_ptr = self.subrange_ptr(cut_start)?;
+                let cut_len_usize = to_usize(cut_len)?;
+                // SAFETY: `[cut_ptr, cut_ptr + cut_len_usize)` is aligned to `allocation_granularity`
+                // and lies strictly within `self.base` under the `state` lock.
+                unsafe { ops.unmap_section_view(cut_ptr, cut_len_usize) }?;
+                let _ = state.mapped_views.remove(&view_va);
+                if split_left {
+                    state.mapped_views.insert(
+                        view_va,
+                        MappedView {
+                            len: cut_start.saturating_sub(view_va),
+                            paddr_start: view.paddr_start,
+                        },
+                    );
+                }
+                if split_right {
+                    let right_paddr = view
+                        .paddr_start
+                        .saturating_add(cut_end.saturating_sub(view_va));
+                    state.mapped_views.insert(
+                        cut_end,
+                        MappedView {
+                            len: view_end.saturating_sub(cut_end),
+                            paddr_start: right_paddr,
+                        },
+                    );
+                }
+            }
+
+            let (start_page, end_page) = self.host_page_indices(cut_start, cut_end);
+            for page in start_page..=end_page {
+                state.committed_pages.remove(&HostPageIndex::new(page));
+            }
+        }
+        Ok(())
+    }
+
+    fn map_view_locked(
+        &self,
+        ops: PlaceholderOps,
+        section: &SharedMemorySection,
+        state: &mut ArenaState,
+        va_offset: u64,
+        view: MappedView,
+        page_protects: &[VmProtect],
+    ) -> Result<(), OsVmError> {
+        let len = view.len;
+        let paddr_offset = view.paddr_start;
+        let va_end = va_offset.saturating_add(len);
+        let ptr = self.subrange_ptr(va_offset)?;
+        let len_usize = to_usize(len)?;
+
+        if REQUIRES_PLACEHOLDER_SPLITTING {
+            let gap_start = state
+                .mapped_views
+                .range(..va_offset)
+                .next_back()
+                .map_or(0, |(&va, v)| va.saturating_add(v.len));
+            let gap_end = state
+                .mapped_views
+                .range(va_offset..)
+                .next()
+                .map_or(self.arena_size, |(&va, _)| va);
+            let needs_split = va_offset > gap_start || va_end < gap_end;
+            if needs_split {
+                // SAFETY: `[va_offset, va_end)` is a strict 64 KiB-aligned subrange of the single
+                // coalesced free placeholder `[gap_start, gap_end)`.
+                unsafe { PlaceholderOps::split_placeholder(ptr, len_usize) }?;
+            }
+            // SAFETY: `[ptr, ptr + len_usize)` is now an exact free placeholder and
+            // `[paddr_offset, paddr_offset + len)` is validated within `section`.
+            if let Err(err) = unsafe {
+                ops.map_section_view(section, ptr, paddr_offset, len_usize, VmProtect::ReadWrite)
+            } {
+                if needs_split
+                    && let (Ok(gap_ptr), Ok(gap_len)) = (
+                        self.subrange_ptr(gap_start),
+                        to_usize(gap_end.saturating_sub(gap_start)),
+                    )
+                {
+                    // SAFETY: `[gap_start, gap_end)` consists solely of free placeholders.
+                    let _ = unsafe { PlaceholderOps::coalesce_placeholders(gap_ptr, gap_len) };
+                }
+                return Err(err);
+            }
+            if let Err(err) = self.apply_subpage_protections_in_view(va_offset, page_protects, true)
+            {
+                // SAFETY: Roll back the freshly mapped view and re-coalesce placeholders.
+                let _ = unsafe { ops.unmap_section_view(ptr, len_usize) };
+                if needs_split
+                    && let (Ok(gap_ptr), Ok(gap_len)) = (
+                        self.subrange_ptr(gap_start),
+                        to_usize(gap_end.saturating_sub(gap_start)),
+                    )
+                {
+                    // SAFETY: `[gap_start, gap_end)` consists solely of free placeholders.
+                    let _ = unsafe { PlaceholderOps::coalesce_placeholders(gap_ptr, gap_len) };
+                }
+                return Err(err);
+            }
+        } else {
+            let initial_prot = page_protects
+                .first()
+                .copied()
+                .unwrap_or(VmProtect::NoAccess);
+            let uniform = page_protects.iter().all(|&p| p == initial_prot);
+            let map_prot = if uniform {
+                initial_prot
+            } else {
+                VmProtect::ReadWrite
+            };
+            // SAFETY: `[ptr, ptr + len_usize)` is page-aligned inside `self.base` and
+            // `[paddr_offset, paddr_offset + len)` is validated within `section`.
+            unsafe { ops.map_section_view(section, ptr, paddr_offset, len_usize, map_prot) }?;
+            if !uniform {
+                self.apply_subpage_protections_in_view(va_offset, page_protects, true)?;
+            }
+        }
+
+        state.mapped_views.insert(va_offset, view);
+        let (start_page, _end_page) = self.host_page_indices(va_offset, va_end);
+        for (i, &prot) in page_protects.iter().enumerate() {
+            let idx = u64::try_from(i).unwrap_or(u64::MAX);
+            state
+                .committed_pages
+                .insert(HostPageIndex::new(start_page.saturating_add(idx)), prot);
+        }
+        Ok(())
+    }
+
+    /// Maps an `allocation_granularity`-aligned physical DRAM subrange
+    /// `[paddr_offset, paddr_offset + len)` at `[va_offset, va_offset + len)` with uniform
+    /// protection `protect`.
+    ///
+    /// Requires [`FastmemBackingMode::SharedPhysicalBacking`].
+    pub fn map_physical_range(
+        &self,
+        va_offset: u64,
+        paddr_offset: u64,
+        len: u64,
+        protect: VmProtect,
+    ) -> Result<(), OsVmError> {
+        let (ops, section) = self.shared_backing()?;
+        let va_end =
+            validate_aligned_range(va_offset, len, self.allocation_granularity, self.arena_size)?;
+        let section_len = u64::try_from(section.len())
+            .map_err(|_| OsVmError::SizeExceedsAddressSpace { size: u64::MAX })?;
+        let _ =
+            validate_aligned_range(paddr_offset, len, self.allocation_granularity, section_len)?;
+        let host_pages = usize::try_from(len.checked_div(self.host_page_size.get()).unwrap_or(0))
+            .map_err(|_| OsVmError::SizeExceedsAddressSpace { size: len })?;
+        let page_protects = vec![protect; host_pages];
+
+        let mut state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
+        self.unmap_views_locked(ops, section, &mut state, va_offset, va_end)?;
+        self.map_view_locked(
+            ops,
+            section,
+            &mut state,
+            va_offset,
+            MappedView {
+                len,
+                paddr_start: paddr_offset,
+            },
+            &page_protects,
+        )
+    }
+
+    /// Maps an `allocation_granularity`-aligned physical DRAM subrange with explicit per-host-page
+    /// protections (`page_protects.len() == len / host_page_size`).
+    pub(crate) fn map_physical_range_with_protects(
+        &self,
+        va_offset: u64,
+        paddr_offset: u64,
+        len: u64,
+        page_protects: &[VmProtect],
+    ) -> Result<(), OsVmError> {
+        let (ops, section) = self.shared_backing()?;
+        let va_end =
+            validate_aligned_range(va_offset, len, self.allocation_granularity, self.arena_size)?;
+        let section_len = u64::try_from(section.len())
+            .map_err(|_| OsVmError::SizeExceedsAddressSpace { size: u64::MAX })?;
+        let _ =
+            validate_aligned_range(paddr_offset, len, self.allocation_granularity, section_len)?;
+        let expected_pages =
+            usize::try_from(len.checked_div(self.host_page_size.get()).unwrap_or(0))
+                .map_err(|_| OsVmError::SizeExceedsAddressSpace { size: len })?;
+        if page_protects.len() != expected_pages {
+            return Err(OsVmError::MisalignedRange {
+                offset: va_offset,
+                len,
+                align: self.host_page_size.get(),
+            });
+        }
+        let mut state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
+        self.unmap_views_locked(ops, section, &mut state, va_offset, va_end)?;
+        self.map_view_locked(
+            ops,
+            section,
+            &mut state,
+            va_offset,
+            MappedView {
+                len,
+                paddr_start: paddr_offset,
+            },
+            page_protects,
+        )
+    }
+
+    /// Unmaps any shared-physical views overlapping `[va_offset, va_offset + len)` (aligned to
+    /// `allocation_granularity`), returning that range to `NoAccess` free placeholder(s) while
+    /// preserving exact per-host-page protections on any kept split sub-views.
+    pub fn unmap_physical_range(&self, va_offset: u64, len: u64) -> Result<(), OsVmError> {
+        let (ops, section) = self.shared_backing()?;
+        let va_end =
+            validate_aligned_range(va_offset, len, self.allocation_granularity, self.arena_size)?;
+        let mut state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
+        self.unmap_views_locked(ops, section, &mut state, va_offset, va_end)
+    }
+
+    /// Returns the mapped physical base address for an `allocation_granularity`-aligned `va_offset`
+    /// if the entire `[va_offset, va_offset + allocation_granularity)` granule is currently backed
+    /// by a shared view.
+    #[must_use]
+    pub(crate) fn mapped_paddr_for_granule(&self, va_offset: u64) -> Option<u64> {
+        let state = self.state.lock().ok()?;
+        let (&view_va, &view) = state.mapped_views.range(..=va_offset).next_back()?;
+        let view_end = view_va.saturating_add(view.len);
+        if va_offset.saturating_add(self.allocation_granularity) <= view_end {
+            Some(
+                view.paddr_start
+                    .saturating_add(va_offset.saturating_sub(view_va)),
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Commits a host-page-aligned subrange `[offset, offset + len)` with `protect`
+    /// (`ProtectionMirrorOnly` mode).
     pub fn commit_range(&self, offset: u64, len: u64, protect: VmProtect) -> Result<(), OsVmError> {
         let end = validate_aligned_range(offset, len, self.host_page_size.get(), self.arena_size)?;
         let len_usize = to_usize(len)?;
         let ptr = self.subrange_ptr(offset)?;
-        let mut committed = self
-            .committed_pages
-            .lock()
-            .map_err(|_| OsVmError::LockPoisoned)?;
+        let mut state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
         // SAFETY: `[ptr, ptr + len_usize)` is host-page-aligned and strictly within `self.base`.
         unsafe { commit_virtual_range(ptr, len_usize, protect) }?;
         let (start_page, end_page) = self.host_page_indices(offset, end);
         for page in start_page..=end_page {
-            committed.insert(HostPageIndex::new(page), protect);
+            state
+                .committed_pages
+                .insert(HostPageIndex::new(page), protect);
         }
         Ok(())
     }
 
     /// Decommits a host-page-aligned subrange `[offset, offset + len)`, returning it to
-    /// uncommitted `NoAccess` state.
+    /// uncommitted `NoAccess` state (`ProtectionMirrorOnly` mode).
     pub fn uncommit_range(&self, offset: u64, len: u64) -> Result<(), OsVmError> {
         let end = validate_aligned_range(offset, len, self.host_page_size.get(), self.arena_size)?;
         let len_usize = to_usize(len)?;
         let ptr = self.subrange_ptr(offset)?;
-        let mut committed = self
-            .committed_pages
-            .lock()
-            .map_err(|_| OsVmError::LockPoisoned)?;
+        let mut state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
         // SAFETY: `[ptr, ptr + len_usize)` is host-page-aligned, strictly within `self.base`, and
-        // serialized under `committed_pages` with no live Rust references.
+        // serialized under `state` with no live Rust references.
         unsafe { uncommit_virtual_range(ptr, len_usize) }?;
         let (start_page, end_page) = self.host_page_indices(offset, end);
         for page in start_page..=end_page {
-            committed.remove(&HostPageIndex::new(page));
+            state.committed_pages.remove(&HostPageIndex::new(page));
         }
         Ok(())
     }
 
-    /// Updates OS page protection on a committed, host-page-aligned subrange `[offset, offset + len)`.
+    /// Updates OS page protection on a committed or mapped host-page-aligned subrange
+    /// `[offset, offset + len)`.
     pub fn protect_range(
         &self,
         offset: u64,
@@ -230,27 +752,46 @@ impl FastmemArena {
         protect: VmProtect,
     ) -> Result<(), OsVmError> {
         let end = validate_aligned_range(offset, len, self.host_page_size.get(), self.arena_size)?;
-        let len_usize = to_usize(len)?;
-        let ptr = self.subrange_ptr(offset)?;
-        let mut committed = self
-            .committed_pages
-            .lock()
-            .map_err(|_| OsVmError::LockPoisoned)?;
+        let mut state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
         let (start_page, end_page) = self.host_page_indices(offset, end);
         for page in start_page..=end_page {
-            if !committed.contains_key(&HostPageIndex::new(page)) {
+            if !state
+                .committed_pages
+                .contains_key(&HostPageIndex::new(page))
+            {
                 return Err(OsVmError::UncommittedRange { offset, len });
             }
         }
-        // SAFETY: `[ptr, ptr + len_usize)` is committed, host-page-aligned, and owned by `self`.
-        unsafe { protect_virtual_range(ptr, len_usize, protect) }?;
+        if self.shares_physical_backing() && REQUIRES_PLACEHOLDER_SPLITTING {
+            // Windows `VirtualProtect` cannot cross separate `MapViewOfFile3` view boundaries.
+            for (&view_va, &view) in &state.mapped_views {
+                let view_end = view_va.saturating_add(view.len);
+                if view_end <= offset || view_va >= end {
+                    continue;
+                }
+                let sub_start = offset.max(view_va);
+                let sub_end = end.min(view_end);
+                let sub_ptr = self.subrange_ptr(sub_start)?;
+                let sub_len = to_usize(sub_end.saturating_sub(sub_start))?;
+                // SAFETY: `[sub_ptr, sub_ptr + sub_len)` lies within a single live mapped view.
+                unsafe { protect_virtual_range(sub_ptr, sub_len, protect) }?;
+            }
+        } else {
+            let len_usize = to_usize(len)?;
+            let ptr = self.subrange_ptr(offset)?;
+            // SAFETY: `[ptr, ptr + len_usize)` is committed/mapped, host-page-aligned, and owned
+            // by `self`.
+            unsafe { protect_virtual_range(ptr, len_usize, protect) }?;
+        }
         for page in start_page..=end_page {
-            committed.insert(HostPageIndex::new(page), protect);
+            state
+                .committed_pages
+                .insert(HostPageIndex::new(page), protect);
         }
         Ok(())
     }
 
-    /// Reads bytes from a committed, readable subrange `[offset, offset + dst.len())`.
+    /// Reads bytes from a committed/mapped, readable subrange `[offset, offset + dst.len())`.
     ///
     /// Uses `AtomicU8` with `Ordering::Relaxed` to remain free of Rust data-race UB when fastmem
     /// pages are concurrently accessible to guest JIT code (`PRINCIPLES.md`).
@@ -262,13 +803,10 @@ impl FastmemArena {
             return Ok(());
         }
         let ptr = self.subrange_ptr(offset)?;
-        let committed = self
-            .committed_pages
-            .lock()
-            .map_err(|_| OsVmError::LockPoisoned)?;
+        let state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
         let (start_page, end_page) = self.host_page_indices(offset, end);
         for page in start_page..=end_page {
-            let Some(&prot) = committed.get(&HostPageIndex::new(page)) else {
+            let Some(&prot) = state.committed_pages.get(&HostPageIndex::new(page)) else {
                 return Err(OsVmError::UncommittedRange { offset, len });
             };
             if !prot.is_readable() {
@@ -276,7 +814,7 @@ impl FastmemArena {
             }
         }
         // SAFETY: Every host page overlapping `[ptr, ptr + dst.len())` is verified committed and
-        // readable under `committed_pages`, and `AtomicU8` has alignment 1.
+        // readable under `state`, and `AtomicU8` has alignment 1.
         let src = unsafe { slice::from_raw_parts(ptr.as_ptr().cast::<AtomicU8>(), dst.len()) };
         for (out, byte) in dst.iter_mut().zip(src.iter()) {
             *out = byte.load(Ordering::Relaxed);
@@ -284,7 +822,7 @@ impl FastmemArena {
         Ok(())
     }
 
-    /// Writes bytes into a committed, writable subrange `[offset, offset + src.len())`.
+    /// Writes bytes into a committed/mapped, writable subrange `[offset, offset + src.len())`.
     ///
     /// Uses `AtomicU8` with `Ordering::Relaxed` to remain free of Rust data-race UB when fastmem
     /// pages are concurrently accessible to guest JIT code (`PRINCIPLES.md`).
@@ -296,13 +834,10 @@ impl FastmemArena {
             return Ok(());
         }
         let ptr = self.subrange_ptr(offset)?;
-        let committed = self
-            .committed_pages
-            .lock()
-            .map_err(|_| OsVmError::LockPoisoned)?;
+        let state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
         let (start_page, end_page) = self.host_page_indices(offset, end);
         for page in start_page..=end_page {
-            let Some(&prot) = committed.get(&HostPageIndex::new(page)) else {
+            let Some(&prot) = state.committed_pages.get(&HostPageIndex::new(page)) else {
                 return Err(OsVmError::UncommittedRange { offset, len });
             };
             if !prot.is_writable() {
@@ -310,7 +845,7 @@ impl FastmemArena {
             }
         }
         // SAFETY: Every host page overlapping `[ptr, ptr + src.len())` is verified committed and
-        // writable under `committed_pages`, and `AtomicU8` has alignment 1.
+        // writable under `state`, and `AtomicU8` has alignment 1.
         let dst = unsafe { slice::from_raw_parts(ptr.as_ptr().cast::<AtomicU8>(), src.len()) };
         for (slot, &byte) in dst.iter().zip(src.iter()) {
             slot.store(byte, Ordering::Relaxed);
@@ -322,14 +857,61 @@ impl FastmemArena {
 impl Drop for FastmemArena {
     fn drop(&mut self) {
         LIVE_ARENA_COUNT.fetch_sub(1, Ordering::Relaxed);
-        if let Ok(size_usize) = to_usize(self.arena_size) {
+        let Ok(size_usize) = to_usize(self.arena_size) else {
+            ARENA_RELEASE_FAILURES.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if self.shares_physical_backing() {
+            let Some(ops) = self.placeholder_ops else {
+                ARENA_RELEASE_FAILURES.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            let base = self.base;
+            let arena_size = self.arena_size;
+            let state = match self.state.get_mut() {
+                Ok(s) => s,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if REQUIRES_PLACEHOLDER_SPLITTING {
+                let had_views = !state.mapped_views.is_empty();
+                let single_full_view = state.mapped_views.len() == 1
+                    && state
+                        .mapped_views
+                        .get(&0)
+                        .is_some_and(|v| v.len == arena_size);
+                for (&view_va, &view) in &state.mapped_views {
+                    if let (Ok(off_usize), Ok(len_usize)) = (to_usize(view_va), to_usize(view.len))
+                        // SAFETY: `view_va < arena_size`, so `base + off_usize` lies within the
+                        // live reservation owned by `self`.
+                        && let Some(ptr) = NonNull::new(unsafe { base.as_ptr().add(off_usize) })
+                    {
+                        // SAFETY: `ptr` is the exact base of a live view owned by `self`.
+                        if unsafe { ops.unmap_section_view(ptr, len_usize) }.is_err() {
+                            ARENA_RELEASE_FAILURES.fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else {
+                        ARENA_RELEASE_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if had_views && !single_full_view {
+                    // SAFETY: All views have been unmapped into placeholders spanning `[0, arena_size)`.
+                    if unsafe { PlaceholderOps::coalesce_placeholders(base, size_usize) }.is_err() {
+                        ARENA_RELEASE_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            // SAFETY: `base` was returned by `reserve_placeholder_range` and all views have been
+            // unmapped and coalesced above (on Windows) or are unmapped atomically by `munmap`
+            // (on Unix).
+            if unsafe { PlaceholderOps::release_placeholder_range(base, size_usize) }.is_err() {
+                ARENA_RELEASE_FAILURES.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
             // SAFETY: `self.base` and `size_usize` were obtained from `reserve_virtual_range` in
             // `FastmemArena::new` and are released exactly once on drop.
             if unsafe { release_virtual_range(self.base, size_usize) }.is_err() {
                 ARENA_RELEASE_FAILURES.fetch_add(1, Ordering::Relaxed);
             }
-        } else {
-            ARENA_RELEASE_FAILURES.fetch_add(1, Ordering::Relaxed);
         }
     }
 }

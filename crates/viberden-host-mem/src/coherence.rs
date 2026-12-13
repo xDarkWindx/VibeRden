@@ -107,6 +107,18 @@ pub struct VaProtectionUpdate {
     pub perms: Option<GuestPagePerms>,
 }
 
+/// Virtual-address backing update carrying physical mapping + permissions for shared-physical
+/// [`crate::FastmemArena`] synchronization (`Wave 5B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VaBackingUpdate {
+    /// 4 KiB-aligned guest virtual start address.
+    pub va_start: GuestVAddr,
+    /// Non-zero 4 KiB-aligned byte length.
+    pub len: ByteLen,
+    /// Target physical mapping (`None` = unmap, `Some((paddr, perms))` = map/reprotect).
+    pub mapping: Option<(GuestPAddr, GuestPagePerms)>,
+}
+
 /// Guest virtual page access permissions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GuestPagePerms {

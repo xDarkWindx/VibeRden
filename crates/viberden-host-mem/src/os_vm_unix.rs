@@ -3,9 +3,11 @@
 //!
 //! Zero signal handlers (`sigaction`) are declared or installed (`docs/architecture.md` §15).
 
-use std::ffi::{c_int, c_long, c_void};
+use std::ffi::{c_char, c_int, c_long, c_void};
 use std::io;
 use std::ptr::{self, NonNull};
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::os_vm::{OsVmError, VmProtect};
 
@@ -13,6 +15,7 @@ const PROT_NONE: c_int = 0;
 const PROT_READ: c_int = 1;
 const PROT_WRITE: c_int = 2;
 
+const MAP_SHARED: c_int = 0x01;
 const MAP_PRIVATE: c_int = 0x02;
 const MAP_FIXED: c_int = 0x10;
 
@@ -22,9 +25,31 @@ const MAP_ANONYMOUS: c_int = 0x1000;
 const MAP_ANONYMOUS: c_int = 0x20;
 
 #[cfg(target_os = "macos")]
+const MAP_NORESERVE: c_int = 0x0040;
+#[cfg(not(target_os = "macos"))]
+const MAP_NORESERVE: c_int = 0x4000;
+
+#[cfg(target_os = "macos")]
 const SC_PAGESIZE: c_int = 29;
 #[cfg(not(target_os = "macos"))]
 const SC_PAGESIZE: c_int = 30;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const MFD_CLOEXEC: u32 = 0x0001;
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const O_RDWR: c_int = 0x0002;
+#[cfg(target_os = "macos")]
+const O_CREAT: c_int = 0x0200;
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+const O_CREAT: c_int = 0x0040;
+#[cfg(target_os = "macos")]
+const O_EXCL: c_int = 0x0800;
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+const O_EXCL: c_int = 0x0080;
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+static SHM_NAME_SEQ: AtomicU64 = AtomicU64::new(1);
 
 unsafe extern "C" {
     fn sysconf(name: c_int) -> c_long;
@@ -38,6 +63,14 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, length: usize) -> c_int;
     fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+    fn ftruncate(fd: c_int, length: isize) -> c_int;
+    fn close(fd: c_int) -> c_int;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn memfd_create(name: *const c_char, flags: u32) -> c_int;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn shm_open(name: *const c_char, oflag: c_int, mode: u32) -> c_int;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn shm_unlink(name: *const c_char) -> c_int;
 }
 
 const fn unix_protect(protect: VmProtect) -> c_int {
@@ -153,4 +186,277 @@ pub(crate) unsafe fn release_virtual_range(ptr: NonNull<u8>, size: usize) -> Res
         });
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn create_backing_fd() -> Result<c_int, OsVmError> {
+    // SAFETY: `c"viberden-dram"` is a valid NUL-terminated static C string and `MFD_CLOEXEC` is
+    // a valid `memfd_create` flag.
+    let fd = unsafe { memfd_create(c"viberden-dram".as_ptr().cast::<c_char>(), MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(OsVmError::OsCallFailed {
+            op: "memfd_create",
+            code: last_errno(),
+        });
+    }
+    Ok(fd)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn create_backing_fd() -> Result<c_int, OsVmError> {
+    let seq = SHM_NAME_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = format!("/viberden-dram-{pid}-{seq}\0");
+    let c_name = name.as_ptr().cast::<c_char>();
+    // SAFETY: `c_name` is a valid NUL-terminated POSIX shared-memory name.
+    let fd = unsafe { shm_open(c_name, O_RDWR | O_CREAT | O_EXCL, 0o600) };
+    if fd < 0 {
+        return Err(OsVmError::OsCallFailed {
+            op: "shm_open",
+            code: last_errno(),
+        });
+    }
+    // Immediately unlink the name so the backing object is anonymous and reclaimed on `close`.
+    // SAFETY: `c_name` is the exact name just created by `shm_open`.
+    let _ = unsafe { shm_unlink(c_name) };
+    Ok(fd)
+}
+
+/// Owned Unix shared-memory file descriptor (`memfd_create` / `shm_open`) + linear RW service
+/// view (`mmap(..., MAP_SHARED)`) shared between [`crate::DeviceMemory`] and
+/// [`crate::FastmemArena`].
+pub(crate) struct SharedMemorySection {
+    fd: c_int,
+    linear_base: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: The file descriptor and `MAP_SHARED` mapping are process-wide kernel objects; all byte
+// accesses through `linear_base` use `&[AtomicU8]` with `Ordering::Relaxed`.
+unsafe impl Send for SharedMemorySection {}
+// SAFETY: Shared references only access backing bytes via `&[AtomicU8]` or map additional views
+// from the immutable file descriptor.
+unsafe impl Sync for SharedMemorySection {}
+
+impl SharedMemorySection {
+    pub(crate) fn new(len: usize) -> Result<Self, OsVmError> {
+        if len == 0 {
+            return Err(OsVmError::ZeroLength);
+        }
+        let len_isize = isize::try_from(len).map_err(|_| OsVmError::SizeExceedsAddressSpace {
+            size: u64::try_from(len).unwrap_or(u64::MAX),
+        })?;
+        let fd = create_backing_fd()?;
+        // SAFETY: `fd` is an open, exclusively owned file descriptor and `len_isize > 0`.
+        let trunc_rc = unsafe { ftruncate(fd, len_isize) };
+        if trunc_rc != 0 {
+            let code = last_errno();
+            // SAFETY: `fd` is owned exclusively by this constructor.
+            let _ = unsafe { close(fd) };
+            return Err(OsVmError::OsCallFailed {
+                op: "ftruncate",
+                code,
+            });
+        }
+        // SAFETY: `fd` is a valid shared-memory file descriptor sized to `len` bytes.
+        let raw = unsafe {
+            mmap(
+                ptr::null_mut(),
+                len,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if raw == map_failed_ptr() {
+            let code = last_errno();
+            // SAFETY: `fd` is owned exclusively by this constructor.
+            let _ = unsafe { close(fd) };
+            return Err(OsVmError::OsCallFailed {
+                op: "mmap(shared_linear)",
+                code,
+            });
+        }
+        let Some(linear_base) = NonNull::new(raw.cast::<u8>()) else {
+            // SAFETY: `fd` is owned exclusively by this constructor.
+            let _ = unsafe { close(fd) };
+            return Err(OsVmError::OsCallFailed {
+                op: "mmap(shared_linear)",
+                code: 0,
+            });
+        };
+        Ok(Self {
+            fd,
+            linear_base,
+            len,
+        })
+    }
+
+    pub(crate) const fn linear_ptr(&self) -> NonNull<u8> {
+        self.linear_base
+    }
+
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Drop for SharedMemorySection {
+    fn drop(&mut self) {
+        // SAFETY: `[linear_base, linear_base + len)` was returned by `mmap` in `Self::new` and
+        // all `DeviceMemory` / `FastmemArena` references have ended before final `Arc` drop.
+        let _ = unsafe { munmap(self.linear_base.as_ptr().cast::<c_void>(), self.len) };
+        // SAFETY: `fd` was opened in `Self::new` and is closed once.
+        let _ = unsafe { close(self.fd) };
+    }
+}
+
+/// Zero-sized POSIX placeholder operations (`mmap(MAP_FIXED)` replaces arbitrary page-aligned
+/// subranges atomically without Windows-style placeholder splitting/coalescing).
+#[derive(Clone, Copy)]
+pub(crate) struct PlaceholderOps;
+
+impl PlaceholderOps {
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches fallible Windows kernelbase.dll resolution signature"
+    )]
+    pub(crate) const fn resolve() -> Result<Self, OsVmError> {
+        Ok(Self)
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "matches Windows PlaceholderOps method signature"
+    )]
+    pub(crate) fn reserve_placeholder_range(self, size: usize) -> Result<NonNull<u8>, OsVmError> {
+        let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+        // SAFETY: `mmap` with a null hint and `PROT_NONE | MAP_NORESERVE` reserves a fresh
+        // virtual address range without touching any existing Rust allocation.
+        let raw = unsafe { mmap(ptr::null_mut(), size, PROT_NONE, flags, -1, 0) };
+        if raw == map_failed_ptr() {
+            return Err(OsVmError::OsCallFailed {
+                op: "mmap(reserve_placeholder)",
+                code: last_errno(),
+            });
+        }
+        NonNull::new(raw.cast::<u8>()).ok_or(OsVmError::OsCallFailed {
+            op: "mmap(reserve_placeholder)",
+            code: 0,
+        })
+    }
+
+    /// # Safety
+    /// No-op on Unix; mirrors the Windows placeholder split signature.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches fallible Windows placeholder split signature"
+    )]
+    pub(crate) const unsafe fn split_placeholder(
+        _ptr: NonNull<u8>,
+        _len: usize,
+    ) -> Result<(), OsVmError> {
+        Ok(())
+    }
+
+    /// # Safety
+    /// No-op on Unix; mirrors the Windows placeholder coalesce signature.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches fallible Windows placeholder coalesce signature"
+    )]
+    pub(crate) const unsafe fn coalesce_placeholders(
+        _ptr: NonNull<u8>,
+        _len: usize,
+    ) -> Result<(), OsVmError> {
+        Ok(())
+    }
+
+    /// # Safety
+    /// `[target, target + len)` must be a page-aligned subrange of a live reservation owned by
+    /// the caller, and `[paddr_offset, paddr_offset + len)` must lie within `section`.
+    #[expect(
+        clippy::unused_self,
+        reason = "matches Windows PlaceholderOps method signature"
+    )]
+    pub(crate) unsafe fn map_section_view(
+        self,
+        section: &SharedMemorySection,
+        target: NonNull<u8>,
+        paddr_offset: u64,
+        len: usize,
+        protect: VmProtect,
+    ) -> Result<(), OsVmError> {
+        let offset_isize = isize::try_from(paddr_offset)
+            .map_err(|_| OsVmError::SizeExceedsAddressSpace { size: paddr_offset })?;
+        let prot = unix_protect(protect);
+        let flags = MAP_SHARED | MAP_FIXED;
+        // SAFETY: Caller guarantees `[target, target + len)` is a page-aligned subrange of its
+        // own reservation and `[paddr_offset, paddr_offset + len)` is in bounds of `section`.
+        let raw = unsafe {
+            mmap(
+                target.as_ptr().cast::<c_void>(),
+                len,
+                prot,
+                flags,
+                section.fd,
+                offset_isize,
+            )
+        };
+        if raw == map_failed_ptr() {
+            return Err(OsVmError::OsCallFailed {
+                op: "mmap(map_section_view)",
+                code: last_errno(),
+            });
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// `[target, target + len)` must be a page-aligned subrange of a live reservation owned by
+    /// the caller with no active Rust references.
+    #[expect(
+        clippy::unused_self,
+        reason = "matches Windows PlaceholderOps method signature"
+    )]
+    pub(crate) unsafe fn unmap_section_view(
+        self,
+        target: NonNull<u8>,
+        len: usize,
+    ) -> Result<(), OsVmError> {
+        let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE;
+        // SAFETY: Caller guarantees `[target, target + len)` is a page-aligned subrange of its
+        // own reservation with no live references; replacing with `PROT_NONE` drops the shared
+        // view while keeping the reservation intact.
+        let raw = unsafe {
+            mmap(
+                target.as_ptr().cast::<c_void>(),
+                len,
+                PROT_NONE,
+                flags,
+                -1,
+                0,
+            )
+        };
+        if raw == map_failed_ptr() {
+            return Err(OsVmError::OsCallFailed {
+                op: "mmap(unmap_section_view)",
+                code: last_errno(),
+            });
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// `[ptr, ptr + size)` must be the exact base pointer and length returned by
+    /// [`Self::reserve_placeholder_range`], released at most once.
+    pub(crate) unsafe fn release_placeholder_range(
+        ptr: NonNull<u8>,
+        size: usize,
+    ) -> Result<(), OsVmError> {
+        // SAFETY: Caller guarantees `[ptr, ptr + size)` was allocated by
+        // `reserve_placeholder_range` and has no live references.
+        unsafe { release_virtual_range(ptr, size) }
+    }
 }

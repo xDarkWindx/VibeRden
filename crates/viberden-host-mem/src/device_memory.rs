@@ -8,6 +8,7 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::fmt;
 use std::ptr::NonNull;
 use std::slice;
+use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -19,10 +20,18 @@ use viberden_hw_spec::{DramLayout, PlatformFacts};
 use viberden_types::{ByteLen, GUEST_PAGE_SHIFT, GUEST_PAGE_SIZE, GuestPAddr, HostPageSize};
 
 use crate::error::HostMemoryError;
+use crate::fastmem::FastmemArena;
+use crate::os_vm::SharedMemorySection;
 
 enum BackingKind {
     /// Zeroed page-aligned heap allocation (`1.3.1a` / pure tests / `InterpA64`).
     HeapZeroed { ptr: NonNull<u8>, layout: Layout },
+    /// OS shared-memory section aliased by a [`FastmemArena`] (`Wave 5B`).
+    SharedSection {
+        _section: Arc<SharedMemorySection>,
+        ptr: NonNull<u8>,
+        len: usize,
+    },
 }
 
 /// Session-owned physical guest DRAM backing.
@@ -82,6 +91,47 @@ impl DeviceMemory {
         })
     }
 
+    /// Allocates `len` zeroed bytes backed by an OS shared-memory section and pairs it with a
+    /// [`FastmemArena`] in [`crate::FastmemBackingMode::SharedPhysicalBacking`] mode.
+    ///
+    /// Both `DeviceMemory` and `FastmemArena` retain `Arc<SharedMemorySection>`, so they can drop
+    /// in any order with zero use-after-free.
+    pub fn new_shared_with_fastmem(
+        len: ByteLen,
+        align: HostPageSize,
+        address_space_bits: u32,
+    ) -> Result<(Self, Arc<FastmemArena>), HostMemoryError> {
+        if len.is_zero() || !len.get().is_multiple_of(GUEST_PAGE_SIZE) {
+            return Err(HostMemoryError::InvalidDramSize { bytes: len });
+        }
+        let Ok(size) = usize::try_from(len.get()) else {
+            return Err(HostMemoryError::InvalidDramSize { bytes: len });
+        };
+        let Ok(align_usize) = usize::try_from(align.get()) else {
+            return Err(HostMemoryError::InvalidAlignment { align });
+        };
+        let section = Arc::new(
+            SharedMemorySection::new(size)
+                .map_err(|_| HostMemoryError::AllocationFailed { bytes: len })?,
+        );
+        let arena = Arc::new(
+            FastmemArena::new_shared(Arc::clone(&section), address_space_bits)
+                .map_err(|_| HostMemoryError::AllocationFailed { bytes: len })?,
+        );
+        let ptr = section.linear_ptr();
+        let section_len = section.len();
+        let device_mem = Self {
+            backing: BackingKind::SharedSection {
+                _section: section,
+                ptr,
+                len: section_len,
+            },
+            len,
+            align: align_usize,
+        };
+        Ok((device_mem, arena))
+    }
+
     #[cfg(test)]
     pub(crate) fn dropped_allocations_for_test() -> usize {
         TEST_DROPPED_ALLOCATIONS.load(Ordering::Relaxed)
@@ -139,12 +189,18 @@ impl DeviceMemory {
     }
 
     fn atomic_slice(&self) -> &[AtomicU8] {
-        match self.backing {
+        match &self.backing {
             BackingKind::HeapZeroed { ptr, layout } => {
                 // SAFETY: `ptr` points to a live, zero-initialized allocation of `layout.size()`
                 // bytes valid for the lifetime of `self`; `AtomicU8` has alignment 1 and identical
                 // layout to `u8`, and all accesses use `AtomicU8` uniformly (zero `&mut [u8]`).
                 unsafe { slice::from_raw_parts(ptr.as_ptr().cast::<AtomicU8>(), layout.size()) }
+            }
+            BackingKind::SharedSection { ptr, len, .. } => {
+                // SAFETY: `ptr` points to the live linear RW view owned by `_section` of `*len`
+                // bytes valid for the lifetime of `self`; all accesses use `&[AtomicU8]` with
+                // `Ordering::Relaxed` so concurrent fastmem accesses remain free of Rust data-race UB.
+                unsafe { slice::from_raw_parts(ptr.as_ptr().cast::<AtomicU8>(), *len) }
             }
         }
     }
@@ -209,13 +265,19 @@ impl DeviceMemory {
 
 impl Drop for DeviceMemory {
     fn drop(&mut self) {
-        match self.backing {
+        match &self.backing {
             BackingKind::HeapZeroed { ptr, layout } => {
                 // SAFETY: `ptr` was allocated with `alloc_zeroed(layout)` in `new_aligned` and
                 // `DeviceMemory` is dropped only once after all concurrent accesses have drained.
                 unsafe {
-                    dealloc(ptr.as_ptr(), layout);
+                    dealloc(ptr.as_ptr(), *layout);
                 }
+                #[cfg(test)]
+                TEST_DROPPED_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            }
+            BackingKind::SharedSection { .. } => {
+                // `_section: Arc<SharedMemorySection>` drops automatically; linear view and OS
+                // handle are released when the last `Arc` (DeviceMemory or FastmemArena) drops.
                 #[cfg(test)]
                 TEST_DROPPED_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
             }

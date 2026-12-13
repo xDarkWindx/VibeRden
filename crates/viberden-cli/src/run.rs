@@ -456,9 +456,6 @@ impl CpuEnv for HostRunnerEnv<'_> {
     fn clear_exclusive(&mut self) {
         self.cpu.clear_exclusive();
     }
-    fn is_read_only_memory(&self, addr: GuestVAddr) -> bool {
-        self.cpu.is_read_only_memory(addr)
-    }
     fn data_cache_op(&mut self, op: DataCacheOp, addr: GuestVAddr) -> Result<(), CpuMemoryFault> {
         self.cpu.data_cache_op(op, addr)
     }
@@ -1989,20 +1986,29 @@ fn resolve_run_policy(
     Ok(res.effective)
 }
 
-fn read_bounded_nro(path: &Path) -> Result<Vec<u8>, String> {
-    let file = File::open(path)
-        .map_err(|err| format!("failed to open NRO `{}`: {err}", path.display()))?;
+fn read_bounded_reader<R: std::io::Read>(
+    reader: R,
+    max_bytes: u64,
+    path: &Path,
+) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
-    file.take(MAX_NRO_FILE_BYTES.saturating_add(1))
+    reader
+        .take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|err| format!("failed to read NRO `{}`: {err}", path.display()))?;
-    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_NRO_FILE_BYTES {
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
         return Err(format!(
-            "NRO `{}` exceeds maximum supported size of {MAX_NRO_FILE_BYTES} bytes",
+            "NRO `{}` exceeds maximum supported size of {max_bytes} bytes",
             path.display()
         ));
     }
     Ok(buf)
+}
+
+fn read_bounded_nro(path: &Path) -> Result<Vec<u8>, String> {
+    let file = File::open(path)
+        .map_err(|err| format!("failed to open NRO `{}`: {err}", path.display()))?;
+    read_bounded_reader(file, MAX_NRO_FILE_BYTES, path)
 }
 
 const fn platform_str(platform: Platform) -> &'static str {
@@ -2069,7 +2075,7 @@ fn json_escape(raw: &str) -> String {
     out
 }
 
-#[cfg(feature = "dynarmic")]
+#[cfg(any(test, feature = "dynarmic"))]
 fn format_divergence_error(
     args: &RunArgs,
     policies: &PolicySet,
@@ -3278,5 +3284,1283 @@ mod tests {
                 assert!(out.contains("\"verify\":{\"status\":\"ok\""));
             }
         }
+    }
+
+    #[test]
+    fn max_nro_file_bytes_and_read_bounded_reader_enforce_exact_limit() {
+        use std::io::Cursor;
+
+        assert_eq!(super::MAX_NRO_FILE_BYTES, 256 * 1024 * 1024);
+        let label = PathBuf::from("test.nro");
+
+        let under = super::read_bounded_reader(Cursor::new(vec![0xAB; 7]), 8, &label).unwrap();
+        assert_eq!(under.len(), 7);
+
+        let exact = super::read_bounded_reader(Cursor::new(vec![0xCD; 8]), 8, &label).unwrap();
+        assert_eq!(exact.len(), 8);
+
+        let over_one = super::read_bounded_reader(Cursor::new(vec![0xEF; 9]), 8, &label);
+        assert!(over_one.is_err());
+
+        let over_many = super::read_bounded_reader(Cursor::new(vec![0x11; 20]), 8, &label);
+        assert!(over_many.is_err());
+
+        let tmp = RunTempDir::new("bounded_nro");
+        let file_path = tmp.0.join("small.nro");
+        fs::write(&file_path, b"NRO0").unwrap();
+        assert_eq!(super::read_bounded_nro(&file_path).unwrap(), b"NRO0");
+    }
+
+    #[test]
+    fn published_translator_prepare_batch_find_va_and_translate_range_errors() {
+        use viberden_hos::published_table::{MappingChangeBatch, VaMappingUpdate};
+        use viberden_types::{GuestPAddr, MappingEpoch};
+
+        let translator = PublishedTranslator::new(MappingEpoch::new(5));
+
+        // Epoch regression must fail even with no VA updates.
+        let regressed = MappingChangeBatch {
+            new_epoch: MappingEpoch::new(4),
+            physical_stamps: Vec::new(),
+            va_updates: Vec::new(),
+        };
+        assert!(translator.prepare_batch(&regressed).is_err());
+
+        // Same epoch with empty VA updates is a valid no-op batch.
+        let noop_same = MappingChangeBatch {
+            new_epoch: MappingEpoch::new(5),
+            physical_stamps: Vec::new(),
+            va_updates: Vec::new(),
+        };
+        assert!(translator.prepare_batch(&noop_same).is_ok());
+
+        // Same epoch with non-empty VA updates must fail.
+        let non_empty_same = MappingChangeBatch {
+            new_epoch: MappingEpoch::new(5),
+            physical_stamps: Vec::new(),
+            va_updates: vec![VaMappingUpdate::Unmap {
+                va_start: GuestVAddr::new(0x1000),
+                len: ByteLen::new(0x1000),
+            }],
+        };
+        assert!(translator.prepare_batch(&non_empty_same).is_err());
+
+        // Valid Unmap on newer epoch succeeds; overflowing Unmap fails.
+        let ok_unmap = MappingChangeBatch {
+            new_epoch: MappingEpoch::new(6),
+            physical_stamps: Vec::new(),
+            va_updates: vec![VaMappingUpdate::Unmap {
+                va_start: GuestVAddr::new(0x1000),
+                len: ByteLen::new(0x1000),
+            }],
+        };
+        assert!(translator.prepare_batch(&ok_unmap).is_ok());
+
+        let overflow_unmap = MappingChangeBatch {
+            new_epoch: MappingEpoch::new(6),
+            physical_stamps: Vec::new(),
+            va_updates: vec![VaMappingUpdate::Unmap {
+                va_start: GuestVAddr::new(u64::MAX),
+                len: ByteLen::new(0x1000),
+            }],
+        };
+        assert!(translator.prepare_batch(&overflow_unmap).is_err());
+
+        // Map VA overflow (PA valid) and PA overflow (VA valid) must both fail.
+        let va_overflow_map = MappingChangeBatch {
+            new_epoch: MappingEpoch::new(6),
+            physical_stamps: Vec::new(),
+            va_updates: vec![VaMappingUpdate::Map {
+                va_start: GuestVAddr::new(u64::MAX),
+                paddr: GuestPAddr::new(0x2000),
+                len: ByteLen::new(0x1000),
+                perms: MemoryPermission::READ_WRITE,
+            }],
+        };
+        assert!(translator.prepare_batch(&va_overflow_map).is_err());
+
+        let pa_overflow_map = MappingChangeBatch {
+            new_epoch: MappingEpoch::new(6),
+            physical_stamps: Vec::new(),
+            va_updates: vec![VaMappingUpdate::Map {
+                va_start: GuestVAddr::new(0x8000_0000),
+                paddr: GuestPAddr::new(u64::MAX),
+                len: ByteLen::new(0x1000),
+                perms: MemoryPermission::READ_WRITE,
+            }],
+        };
+        assert!(translator.prepare_batch(&pa_overflow_map).is_err());
+    }
+
+    #[test]
+    fn published_translator_find_va_for_paddr_and_translate_range_errors() {
+        use viberden_hos::published_table::{MappingChangeBatch, VaMappingUpdate};
+        use viberden_host_mem::GuestAddressTranslator;
+        use viberden_memory_model::GuestAccessError;
+        use viberden_types::{GuestPAddr, MappingEpoch};
+
+        let translator = PublishedTranslator::new(MappingEpoch::new(5));
+
+        // Apply a valid mapping `[0x8000_0000, +0x2000) -> PA [0x2000, 0x4000)`.
+        let valid_map = MappingChangeBatch {
+            new_epoch: MappingEpoch::new(6),
+            physical_stamps: Vec::new(),
+            va_updates: vec![VaMappingUpdate::Map {
+                va_start: GuestVAddr::new(0x8000_0000),
+                paddr: GuestPAddr::new(0x2000),
+                len: ByteLen::new(0x2000),
+                perms: MemoryPermission::READ_WRITE,
+            }],
+        };
+        {
+            let mut guard = translator.prepare_batch(&valid_map).unwrap();
+            guard.apply_batch(&valid_map).unwrap();
+        }
+
+        // `find_va_for_paddr` boundaries: before start, start, middle, end-1, end, after end.
+        assert_eq!(translator.find_va_for_paddr(GuestPAddr::new(0x1FFF)), None);
+        assert_eq!(
+            translator.find_va_for_paddr(GuestPAddr::new(0x2000)),
+            Some(GuestVAddr::new(0x8000_0000))
+        );
+        assert_eq!(
+            translator.find_va_for_paddr(GuestPAddr::new(0x2500)),
+            Some(GuestVAddr::new(0x8000_0500))
+        );
+        assert_eq!(
+            translator.find_va_for_paddr(GuestPAddr::new(0x3FFF)),
+            Some(GuestVAddr::new(0x8000_1FFF))
+        );
+        assert_eq!(translator.find_va_for_paddr(GuestPAddr::new(0x4000)), None);
+        assert_eq!(translator.find_va_for_paddr(GuestPAddr::new(0x5000)), None);
+
+        // `translate_range` maps PageTableError::AddressOverflow and Unmapped explicitly.
+        let mut segs = Vec::new();
+        let overflow_err = translator
+            .translate_range(
+                GuestVAddr::new(u64::MAX - 0x10),
+                ByteLen::new(0x100),
+                &mut segs,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            overflow_err,
+            GuestAccessError::AddressOverflow { .. }
+        ));
+
+        let unmapped_err = translator
+            .translate_range(
+                GuestVAddr::new(0x9000_0000),
+                ByteLen::new(0x1000),
+                &mut segs,
+            )
+            .unwrap_err();
+        assert!(matches!(unmapped_err, GuestAccessError::Unmapped { .. }));
+    }
+
+    #[test]
+    fn physical_allocator_enforces_exact_capacity_boundary() {
+        use viberden_types::GuestPAddr;
+
+        let mut alloc = super::PhysicalAllocator::new(0x2000);
+        assert_eq!(alloc.alloc(ByteLen::new(0)), None);
+        assert_eq!(alloc.alloc(ByteLen::new(0x1000)), Some(GuestPAddr::new(0)));
+        // Exact remaining capacity (`end == limit`) must succeed.
+        assert_eq!(
+            alloc.alloc(ByteLen::new(0x1000)),
+            Some(GuestPAddr::new(0x1000))
+        );
+        // Any further allocation (`end > limit`) must fail.
+        assert_eq!(alloc.alloc(ByteLen::new(0x1000)), None);
+    }
+
+    #[test]
+    fn convert_icache_ops_maps_all_cases() {
+        use viberden_hos::runner::IcacheDrain;
+        use viberden_host_mem::PendingIcacheOp;
+
+        assert_eq!(super::convert_icache_ops(false, &[]), IcacheDrain::None);
+        assert_eq!(super::convert_icache_ops(true, &[]), IcacheDrain::ClearAll);
+        assert_eq!(
+            super::convert_icache_ops(
+                false,
+                &[PendingIcacheOp::Range {
+                    start: GuestVAddr::new(0x1000),
+                    len: ByteLen::new(64),
+                }]
+            ),
+            IcacheDrain::Ranges(vec![(GuestVAddr::new(0x1000), ByteLen::new(64))])
+        );
+        assert_eq!(
+            super::convert_icache_ops(
+                false,
+                &[
+                    PendingIcacheOp::Range {
+                        start: GuestVAddr::new(0x1000),
+                        len: ByteLen::new(64),
+                    },
+                    PendingIcacheOp::InvalidateAll,
+                ]
+            ),
+            IcacheDrain::ClearAll
+        );
+    }
+
+    #[test]
+    fn host_runner_env_exercises_all_cpu_and_guest_env_methods() {
+        use viberden_hos::runner::{GuestRunnerEnv, IcacheDrain};
+        use viberden_types::{DataCacheOp, InstructionCacheOp};
+
+        let host = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        {
+            let mut publisher = HostMappingPublisher::new(&host);
+            let nro_bytes = build_full_exercise_nro();
+            let booted = boot_nro_guest(
+                &nro_bytes,
+                Platform::Switch1,
+                None,
+                Box::new(MemorySdFs::new()),
+                &mut publisher,
+            )
+            .unwrap();
+
+            let stack_va = booted.plan.stack_base_va;
+            let code_va = booted.plan.nro_plan.segments[0].va;
+            let mut env = super::HostRunnerEnv::new(&host, 19_200_000).unwrap();
+
+            // Basic read/write for u8, u16, u128.
+            env.write_u8(stack_va, 0xA5).unwrap();
+            assert_eq!(env.read_u8(stack_va).unwrap(), 0xA5);
+
+            let addr16 = stack_va.checked_add(ByteLen::new(0x10)).unwrap();
+            env.write_u16(addr16, 0xBEEF).unwrap();
+            assert_eq!(env.read_u16(addr16).unwrap(), 0xBEEF);
+
+            let addr128 = stack_va.checked_add(ByteLen::new(0x20)).unwrap();
+            let wide_val: u128 = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10;
+            env.write_u128(addr128, wide_val).unwrap();
+            assert_eq!(env.read_u128(addr128).unwrap(), wide_val);
+
+            // Exclusive read/write (both success=true and mismatch=false) for u8/u16/u32/u64/u128.
+            assert_eq!(env.read_exclusive_u8(stack_va).unwrap(), 0xA5);
+            assert!(env.write_exclusive_u8(stack_va, 0x5A, 0xA5).unwrap());
+            assert_eq!(env.read_u8(stack_va).unwrap(), 0x5A);
+            assert_eq!(env.read_exclusive_u8(stack_va).unwrap(), 0x5A);
+            assert!(!env.write_exclusive_u8(stack_va, 0x11, 0xFF).unwrap());
+
+            assert_eq!(env.read_exclusive_u16(addr16).unwrap(), 0xBEEF);
+            assert!(env.write_exclusive_u16(addr16, 0xCAFE, 0xBEEF).unwrap());
+            assert_eq!(env.read_u16(addr16).unwrap(), 0xCAFE);
+            assert_eq!(env.read_exclusive_u16(addr16).unwrap(), 0xCAFE);
+            assert!(!env.write_exclusive_u16(addr16, 0x0001, 0xDEAD).unwrap());
+
+            let addr32 = stack_va.checked_add(ByteLen::new(0x40)).unwrap();
+            env.write_u32(addr32, 0x1122_3344).unwrap();
+            assert_eq!(env.read_exclusive_u32(addr32).unwrap(), 0x1122_3344);
+            assert!(
+                env.write_exclusive_u32(addr32, 0x5566_7788, 0x1122_3344)
+                    .unwrap()
+            );
+            assert_eq!(env.read_exclusive_u32(addr32).unwrap(), 0x5566_7788);
+            assert!(
+                !env.write_exclusive_u32(addr32, 0x9999_9999, 0x0000_0001)
+                    .unwrap()
+            );
+
+            // `clear_exclusive` must cause subsequent matching store-exclusive to fail.
+            assert_eq!(env.read_exclusive_u32(addr32).unwrap(), 0x5566_7788);
+            env.clear_exclusive();
+            assert!(
+                !env.write_exclusive_u32(addr32, 0xAAAA_BBBB, 0x5566_7788)
+                    .unwrap()
+            );
+
+            let addr64 = stack_va.checked_add(ByteLen::new(0x50)).unwrap();
+            env.write_u64(addr64, 0x0123_4567_89AB_CDEF).unwrap();
+            assert_eq!(
+                env.read_exclusive_u64(addr64).unwrap(),
+                0x0123_4567_89AB_CDEF
+            );
+            assert!(
+                env.write_exclusive_u64(addr64, 0xFEDC_BA98_7654_3210, 0x0123_4567_89AB_CDEF)
+                    .unwrap()
+            );
+            assert_eq!(
+                env.read_exclusive_u64(addr64).unwrap(),
+                0xFEDC_BA98_7654_3210
+            );
+            assert!(!env.write_exclusive_u64(addr64, 7, 9).unwrap());
+
+            assert_eq!(env.read_exclusive_u128(addr128).unwrap(), wide_val);
+            let wide_val_b: u128 = 0x1020_3040_5060_7080_90A0_B0C0_D0E0_F001;
+            assert!(
+                env.write_exclusive_u128(addr128, wide_val_b, wide_val)
+                    .unwrap()
+            );
+            assert_eq!(env.read_exclusive_u128(addr128).unwrap(), wide_val_b);
+            assert!(!env.write_exclusive_u128(addr128, 3, 4).unwrap());
+
+            // Read-only memory check defaults to `false` (safe for exact/verify/interp).
+            assert!(!env.is_read_only_memory(code_va));
+            assert!(!env.is_read_only_memory(stack_va));
+
+            // Data cache ZeroByVa must zero the 64-byte line and fail on unmapped VA.
+            let zva = stack_va.checked_add(ByteLen::new(0x80)).unwrap();
+            env.write_u64(zva, 0xDEAD_BEEF_CAFE_BABE).unwrap();
+            env.data_cache_op(DataCacheOp::ZeroByVa, zva).unwrap();
+            assert_eq!(env.read_u64(zva).unwrap(), 0);
+            assert!(
+                env.data_cache_op(DataCacheOp::ZeroByVa, GuestVAddr::new(0x1000))
+                    .is_err()
+            );
+
+            // Instruction cache op + drain_icache_invalidation.
+            env.instruction_cache_op(InstructionCacheOp::InvalidateByVaToPoU, code_va);
+            assert!(matches!(
+                env.drain_icache_invalidation(),
+                IcacheDrain::Ranges(ref r) if !r.is_empty()
+            ));
+            env.instruction_cache_op(InstructionCacheOp::InvalidateAllToPoU, GuestVAddr::new(0));
+            assert_eq!(env.drain_icache_invalidation(), IcacheDrain::ClearAll);
+
+            // Ticks and CNTPCT_EL0.
+            env.set_ticks_remaining(42);
+            assert_eq!(env.ticks_remaining(), 42);
+            env.set_cntpct_el0(12_345);
+            assert_eq!(env.cntpct_el0(), 12_345);
+        }
+        teardown_host_memory(&host).unwrap();
+    }
+
+    #[test]
+    fn teardown_host_memory_closes_host_admission() {
+        let host = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        teardown_host_memory(&host).unwrap();
+        assert!(host.open_producer_view(WriterId::CpuCore(0)).is_err());
+    }
+
+    #[test]
+    fn boot_nro_guest_propagates_custom_argv_into_config_image() {
+        let host = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        {
+            let mut publisher = HostMappingPublisher::new(&host);
+            let nro_bytes = build_full_exercise_nro();
+            let custom = "custom-nro --flag=42";
+            let booted = boot_nro_guest(
+                &nro_bytes,
+                Platform::Switch1,
+                Some(custom),
+                Box::new(MemorySdFs::new()),
+                &mut publisher,
+            )
+            .unwrap();
+            assert!(
+                booted
+                    .plan
+                    .config_image
+                    .windows(custom.len())
+                    .any(|w| w == custom.as_bytes()),
+                "expected custom argv in config_image"
+            );
+        }
+        teardown_host_memory(&host).unwrap();
+    }
+
+    #[test]
+    fn mirroring_guest_memory_zero_range_and_kernel_zero_range_zero_both_hosts() {
+        use viberden_memory_model::KernelZeroKind;
+
+        let host_a = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        let host_b = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        {
+            let mut publisher = super::MirroringPublisher::new(&host_a, &host_b);
+            let nro_bytes = build_full_exercise_nro();
+            let booted = boot_nro_guest(
+                &nro_bytes,
+                Platform::Switch1,
+                None,
+                Box::new(MemorySdFs::new()),
+                &mut publisher,
+            )
+            .unwrap();
+            let va = booted.plan.stack_base_va;
+            let mut hle_a = host_a.open_producer_view(WriterId::HleService(0)).unwrap();
+            let mut hle_b = host_b.open_producer_view(WriterId::HleService(0)).unwrap();
+
+            {
+                let mut mirror = super::MirroringGuestMemory {
+                    hle_a: &mut hle_a,
+                    hle_b: &mut hle_b,
+                };
+                mirror
+                    .write_bytes(va, WriterId::HleService(0), &[0xAA; 64])
+                    .unwrap();
+                mirror
+                    .zero_range(va, ByteLen::new(64), WriterId::HleService(0))
+                    .unwrap();
+            }
+            let mut buf_a = [0xFFu8; 64];
+            let mut buf_b = [0xFFu8; 64];
+            hle_a.read_bytes(va, &mut buf_a).unwrap();
+            hle_b.read_bytes(va, &mut buf_b).unwrap();
+            assert_eq!(buf_a, [0u8; 64]);
+            assert_eq!(buf_b, [0u8; 64]);
+
+            {
+                let mut mirror = super::MirroringGuestMemory {
+                    hle_a: &mut hle_a,
+                    hle_b: &mut hle_b,
+                };
+                mirror
+                    .write_bytes(va, WriterId::HleService(0), &[0xBB; 64])
+                    .unwrap();
+                mirror
+                    .kernel_zero_range(
+                        va,
+                        ByteLen::new(64),
+                        WriterId::HleService(0),
+                        KernelZeroKind::FreshAllocationZero,
+                    )
+                    .unwrap();
+            }
+            buf_a.fill(0xFF);
+            buf_b.fill(0xFF);
+            hle_a.read_bytes(va, &mut buf_a).unwrap();
+            hle_b.read_bytes(va, &mut buf_b).unwrap();
+            assert_eq!(buf_a, [0u8; 64]);
+            assert_eq!(buf_b, [0u8; 64]);
+        }
+        teardown_host_memory(&host_a).unwrap();
+        teardown_host_memory(&host_b).unwrap();
+    }
+
+    struct RecordingCore {
+        ctx: CpuContext,
+        ctrl: viberden_types::CpuInterruptController,
+        step_halt: HaltReason,
+        step_ticks: u64,
+        invalidated_ranges: Vec<(GuestVAddr, ByteLen)>,
+        clear_cache_calls: usize,
+        taken_interrupts: Vec<InterruptMask>,
+    }
+
+    impl RecordingCore {
+        fn new(step_halt: HaltReason, step_ticks: u64) -> Self {
+            Self {
+                ctx: CpuContext::default(),
+                ctrl: viberden_types::CpuInterruptController::new(None),
+                step_halt,
+                step_ticks,
+                invalidated_ranges: Vec::new(),
+                clear_cache_calls: 0,
+                taken_interrupts: Vec::new(),
+            }
+        }
+    }
+
+    impl<'h> CpuCore<TestEnv<'h>> for RecordingCore {
+        fn run(&mut self, env: &mut TestEnv<'h>) -> HaltReason {
+            self.step(env)
+        }
+        fn step(&mut self, env: &mut TestEnv<'h>) -> HaltReason {
+            if self.step_ticks > 0 {
+                env.add_ticks(self.step_ticks);
+            }
+            self.step_halt
+        }
+        fn context(&self) -> Result<CpuContext, CpuStateError> {
+            Ok(self.ctx.clone())
+        }
+        fn set_context(&mut self, ctx: &CpuContext) -> Result<(), CpuStateError> {
+            self.ctx = ctx.clone();
+            Ok(())
+        }
+        fn set_tpidrro_el0(&mut self, value: u64) -> Result<(), CpuStateError> {
+            self.ctx.tpidrro_el0 = value;
+            Ok(())
+        }
+        fn interrupt_handle(&self) -> CpuInterruptHandle {
+            self.ctrl.handle()
+        }
+        fn take_interrupt(
+            &mut self,
+            mask: InterruptMask,
+        ) -> Result<InterruptMask, InterruptControlError> {
+            self.taken_interrupts.push(mask);
+            self.ctrl.take(mask)
+        }
+        fn invalidate_cache_range(
+            &mut self,
+            addr: GuestVAddr,
+            len: ByteLen,
+        ) -> Result<(), CpuControlError> {
+            self.invalidated_ranges.push((addr, len));
+            Ok(())
+        }
+        fn clear_cache(&mut self) -> Result<(), CpuControlError> {
+            self.clear_cache_calls += 1;
+            Ok(())
+        }
+        fn clear_exclusive_state(&mut self, env: &mut TestEnv<'h>) -> Result<(), CpuControlError> {
+            env.clear_exclusive();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mirroring_svc_host_and_drain_core_icache_forward_invalidations() {
+        use viberden_hos::svc_abi::SvcHostOps;
+        use viberden_types::InstructionCacheOp;
+
+        let host_a = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        let host_b = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        {
+            let mut publisher = super::MirroringPublisher::new(&host_a, &host_b);
+            let mut ref_core = RecordingCore::new(HaltReason::StepComplete, 1);
+            let mut cand_core = RecordingCore::new(HaltReason::StepComplete, 1);
+            {
+                let mut svc_host = super::MirroringSvcHost {
+                    ref_core: &mut ref_core,
+                    cand_core: &mut cand_core,
+                    publisher: &mut publisher,
+                };
+                svc_host
+                    .invalidate_icache_range(GuestVAddr::new(0x1000), ByteLen::new(0x40))
+                    .unwrap();
+            }
+            assert_eq!(
+                ref_core.invalidated_ranges,
+                vec![(GuestVAddr::new(0x1000), ByteLen::new(0x40))]
+            );
+            assert_eq!(
+                cand_core.invalidated_ranges,
+                vec![(GuestVAddr::new(0x1000), ByteLen::new(0x40))]
+            );
+
+            let mut adapter = HostCpuMemoryAdapter::new(&host_a, 0, 0, 19_200_000).unwrap();
+            let mut scratch = Vec::new();
+            adapter.instruction_cache_op(
+                InstructionCacheOp::InvalidateByVaToPoU,
+                GuestVAddr::new(0x2000),
+            );
+            super::drain_core_icache(&mut ref_core, &mut adapter, &mut scratch).unwrap();
+            assert_eq!(ref_core.invalidated_ranges.len(), 2);
+
+            adapter
+                .instruction_cache_op(InstructionCacheOp::InvalidateAllToPoU, GuestVAddr::new(0));
+            super::drain_core_icache(&mut ref_core, &mut adapter, &mut scratch).unwrap();
+            assert_eq!(ref_core.clear_cache_calls, 1);
+        }
+        teardown_host_memory(&host_a).unwrap();
+        teardown_host_memory(&host_b).unwrap();
+    }
+
+    #[test]
+    fn compare_contexts_with_policy_detects_all_architectural_mismatches() {
+        use viberden_cpu_oracle::ComparePolicy;
+        use viberden_types::{Fpcr, Fpsr, Pstate};
+
+        let ref_ctx = CpuContext::default();
+        let mut mismatches = Vec::new();
+        super::compare_contexts_with_policy(
+            &ref_ctx,
+            &ref_ctx,
+            ComparePolicy::x64_verify(),
+            &mut mismatches,
+        );
+        assert_eq!(mismatches, [] as [StateMismatch; 0]);
+
+        let mut cand_ctx = CpuContext::default();
+        let _ = cand_ctx.set_gpr(3, 0x1234);
+        cand_ctx.sp = 0x8000;
+        cand_ctx.pc = GuestVAddr::new(0x4000);
+        cand_ctx.pstate = Pstate::new(1 << 31);
+        cand_ctx.v[1] = 0xDEAD_BEEF;
+        cand_ctx.fpcr = Fpcr::new(1 << 22);
+        cand_ctx.fpsr = Fpsr::new(1 << 27);
+        cand_ctx.tpidr_el0 = 0xAA;
+        cand_ctx.tpidrro_el0 = 0xBB;
+
+        super::compare_contexts_with_policy(
+            &ref_ctx,
+            &cand_ctx,
+            ComparePolicy::x64_verify(),
+            &mut mismatches,
+        );
+        assert!(
+            mismatches
+                .iter()
+                .any(|m| matches!(m, StateMismatch::Gpr { reg: 3, .. }))
+        );
+        assert!(
+            mismatches
+                .iter()
+                .any(|m| matches!(m, StateMismatch::Sp { .. }))
+        );
+        assert!(
+            mismatches
+                .iter()
+                .any(|m| matches!(m, StateMismatch::Pc { .. }))
+        );
+        assert!(
+            mismatches
+                .iter()
+                .any(|m| matches!(m, StateMismatch::PstateNzcv { .. }))
+        );
+        assert!(
+            mismatches
+                .iter()
+                .any(|m| matches!(m, StateMismatch::Simd { reg: 1, .. }))
+        );
+        assert!(
+            mismatches
+                .iter()
+                .any(|m| matches!(m, StateMismatch::Fpcr { .. }))
+        );
+        assert!(
+            mismatches
+                .iter()
+                .any(|m| matches!(m, StateMismatch::Fpsr { .. }))
+        );
+        assert!(
+            mismatches
+                .iter()
+                .any(|m| matches!(m, StateMismatch::TpidrEl0 { .. }))
+        );
+        assert!(
+            mismatches
+                .iter()
+                .any(|m| matches!(m, StateMismatch::TpidrroEl0 { .. }))
+        );
+    }
+
+    #[test]
+    fn merge_physical_ranges_drops_empty_and_merges_adjacent_or_overlapping() {
+        assert_eq!(
+            super::merge_physical_ranges(vec![(10, 10), (20, 15)]),
+            vec![]
+        );
+        assert_eq!(
+            super::merge_physical_ranges(vec![(40, 50), (10, 20), (20, 30), (15, 25)]),
+            vec![(10, 30), (40, 50)]
+        );
+    }
+
+    #[test]
+    fn build_run_report_excludes_zero_count_svcs() {
+        use viberden_hos::svc::SvcRequest;
+
+        let host = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        {
+            let mut publisher = HostMappingPublisher::new(&host);
+            let nro_bytes = build_full_exercise_nro();
+            let mut booted = boot_nro_guest(
+                &nro_bytes,
+                Platform::Switch1,
+                None,
+                Box::new(MemorySdFs::new()),
+                &mut publisher,
+            )
+            .unwrap();
+            let _ = booted
+                .kernel
+                .dispatch_svc(booted.main_thread, SvcRequest::GetSystemTick, None);
+            let report =
+                super::build_run_report(&booted.kernel, &booted.ipc, StopReason::ProcessExited, 5);
+            assert_eq!(report.svc_histogram.get(&0x1E), Some(&1));
+            assert!(!report.svc_histogram.contains_key(&0x00));
+            assert!(report.svc_histogram.values().all(|&c| c > 0));
+        }
+        teardown_host_memory(&host).unwrap();
+    }
+
+    fn make_recording_verify_session<'h>(
+        host_a: &'h super::CliHostMemory,
+        host_b: &'h super::CliHostMemory,
+        ref_core: RecordingCore,
+        cand_core: RecordingCore,
+    ) -> (
+        super::VerifySession<'h, RecordingCore, RecordingCore>,
+        viberden_types::KernelObjectHandle,
+    ) {
+        use std::collections::BTreeMap;
+        use viberden_cpu_oracle::ComparePolicy;
+        use viberden_hos::runner::{DEFAULT_QUANTUM_TICKS, PendingSvcWriteback, ThreadExecState};
+        use viberden_hos::svc_abi::TlsSlotAllocator;
+
+        let mut publisher = super::MirroringPublisher::new(host_a, host_b);
+        let nro_bytes = build_full_exercise_nro();
+        let booted = boot_nro_guest(
+            &nro_bytes,
+            Platform::Switch1,
+            None,
+            Box::new(MemorySdFs::new()),
+            &mut publisher,
+        )
+        .unwrap();
+        let facts = booted.kernel.platform();
+        let cpu_a = HostCpuMemoryAdapter::new(host_a, 0, 0, facts.cntfrq_hz).unwrap();
+        let cpu_b = HostCpuMemoryAdapter::new(host_b, 0, 0, facts.cntfrq_hz).unwrap();
+        let hle_a = host_a.open_producer_view(WriterId::HleService(0)).unwrap();
+        let hle_b = host_b.open_producer_view(WriterId::HleService(0)).unwrap();
+        let _ = host_a.drain_write_log(|_| ControlFlow::Continue(()));
+        let _ = host_b.drain_write_log(|_| ControlFlow::Continue(()));
+        let mut threads = BTreeMap::new();
+        threads.insert(
+            booted.main_thread,
+            ThreadExecState {
+                ctx: booted.plan.initial_context,
+                tls_va: booted.plan.tls_va,
+                pending_writeback: PendingSvcWriteback::None,
+                remaining_quantum: DEFAULT_QUANTUM_TICKS,
+            },
+        );
+        let session = super::VerifySession {
+            host_a,
+            host_b,
+            publisher,
+            kernel: booted.kernel,
+            ipc: booted.ipc,
+            ref_core,
+            cand_core,
+            cpu_a,
+            cpu_b,
+            hle_a,
+            hle_b,
+            threads,
+            active_thread: None,
+            next_core_cursor: 0,
+            tls_allocator: TlsSlotAllocator::with_initial_page(booted.plan.tls_va, 1),
+            icache_scratch_a: Vec::new(),
+            icache_scratch_b: Vec::new(),
+            policy: ComparePolicy::x64_verify(),
+        };
+        (session, booted.main_thread)
+    }
+
+    #[test]
+    fn verify_session_step_compare_ticks_svc_child_writeback_and_interrupts() {
+        let host_a = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        let host_b = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        {
+            // 1. Trap halt (SVC) must NOT compare ticks_remaining even if they differ.
+            let (mut session, main_handle) = make_recording_verify_session(
+                &host_a,
+                &host_b,
+                RecordingCore::new(HaltReason::Svc { imm: 0x1E }, 1),
+                RecordingCore::new(HaltReason::Svc { imm: 0x1E }, 0),
+            );
+            session.switch_and_apply_writeback(main_handle).unwrap();
+            assert!(matches!(
+                session.step_and_compare(0).unwrap(),
+                super::StepResult::Agreed { .. }
+            ));
+
+            // 2. Non-trap halt (StepComplete) MUST detect ticks_remaining mismatch.
+            session.ref_core.step_halt = HaltReason::StepComplete;
+            session.cand_core.step_halt = HaltReason::StepComplete;
+            let div_step = session.step_and_compare(1).unwrap();
+            let super::StepResult::Diverged(div) = div_step else {
+                panic!("expected ticks_remaining divergence on StepComplete");
+            };
+            assert!(
+                div.report
+                    .mismatches
+                    .iter()
+                    .any(|m| matches!(m, StateMismatch::TicksRemaining { .. }))
+            );
+        }
+        teardown_host_memory(&host_a).unwrap();
+        teardown_host_memory(&host_b).unwrap();
+    }
+
+    #[test]
+    fn verify_session_svc_child_writeback_and_interrupt_dispatch() {
+        use viberden_hos::kernel_objects::ThreadState;
+        use viberden_hos::runner::PendingSvcWriteback;
+
+        let host_a = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        let host_b = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        {
+            let (mut session, main_handle) = make_recording_verify_session(
+                &host_a,
+                &host_b,
+                RecordingCore::new(HaltReason::StepComplete, 1),
+                RecordingCore::new(HaltReason::StepComplete, 1),
+            );
+
+            // 3. `handle_verified_svc` for CreateThread (0x08) populates child `sp` & `tpidrro_el0`.
+            let entry_va = session.threads[&main_handle].ctx.pc;
+            let child_stack_top = session.threads[&main_handle].ctx.sp;
+            let mut create_ctx = CpuContext::default();
+            let _ = create_ctx.set_gpr(1, entry_va.get());
+            let _ = create_ctx.set_gpr(2, 0xCAFE);
+            let _ = create_ctx.set_gpr(3, child_stack_top);
+            let _ = create_ctx.set_gpr(4, 44);
+            let _ = create_ctx.set_gpr(5, 1);
+            assert_eq!(
+                session
+                    .handle_verified_svc(0x08, main_handle, create_ctx)
+                    .unwrap(),
+                None
+            );
+            let (&child_handle, child_state) = session
+                .threads
+                .iter()
+                .find(|&(&h, _)| h != main_handle)
+                .expect("expected child thread in VerifySession::threads");
+            assert_eq!(child_state.ctx.sp, child_stack_top);
+            assert_eq!(child_state.ctx.tpidrro_el0, child_state.tls_va.get());
+            assert_ne!(child_state.ctx.sp, 0);
+            assert_ne!(child_state.ctx.tpidrro_el0, 0);
+
+            // 4. `apply_svc_thread_state` sets `ResultOnly` for WaitingMutex and WaitingCondVar.
+            if let Ok(obj) = session.kernel.objects_mut().get_mut(child_handle)
+                && let Some(t) = obj.as_thread_mut()
+            {
+                t.state = ThreadState::WaitingMutex;
+            }
+            session
+                .apply_svc_thread_state(child_handle, &CpuContext::default())
+                .unwrap();
+            assert_eq!(
+                session.threads[&child_handle].pending_writeback,
+                PendingSvcWriteback::ResultOnly
+            );
+            if let Ok(obj) = session.kernel.objects_mut().get_mut(child_handle)
+                && let Some(t) = obj.as_thread_mut()
+            {
+                t.state = ThreadState::WaitingCondVar;
+            }
+            session
+                .threads
+                .get_mut(&child_handle)
+                .unwrap()
+                .pending_writeback = PendingSvcWriteback::None;
+            session
+                .apply_svc_thread_state(child_handle, &CpuContext::default())
+                .unwrap();
+            assert_eq!(
+                session.threads[&child_handle].pending_writeback,
+                PendingSvcWriteback::ResultOnly
+            );
+        }
+        teardown_host_memory(&host_a).unwrap();
+        teardown_host_memory(&host_b).unwrap();
+    }
+
+    #[test]
+    fn verify_session_dispatch_verified_halt_handles_breakpoint_and_interrupts() {
+        use viberden_types::ActiveInterrupts;
+
+        let host_a = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        let host_b = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        {
+            let (mut session, main_handle) = make_recording_verify_session(
+                &host_a,
+                &host_b,
+                RecordingCore::new(HaltReason::StepComplete, 1),
+                RecordingCore::new(HaltReason::StepComplete, 1),
+            );
+            let entry_va = session.threads[&main_handle].ctx.pc;
+
+            // 5. `dispatch_verified_halt`: Breakpoint, STOP, PAUSE, and edge IRQ.
+            let bp = session
+                .dispatch_verified_halt(
+                    HaltReason::Breakpoint {
+                        pc: entry_va,
+                        imm: 0x42,
+                    },
+                    main_handle,
+                    CpuContext::default(),
+                )
+                .unwrap();
+            assert_eq!(
+                bp,
+                Some(StopReason::Breakpoint {
+                    pc: entry_va,
+                    imm: 0x42
+                })
+            );
+
+            let stop_int = ActiveInterrupts::new(InterruptMask::STOP).unwrap();
+            assert_eq!(
+                session
+                    .dispatch_verified_halt(
+                        HaltReason::Interrupt(stop_int),
+                        main_handle,
+                        CpuContext::default()
+                    )
+                    .unwrap(),
+                Some(StopReason::Interrupted(stop_int))
+            );
+            let pause_int = ActiveInterrupts::new(InterruptMask::PAUSE).unwrap();
+            assert_eq!(
+                session
+                    .dispatch_verified_halt(
+                        HaltReason::Interrupt(pause_int),
+                        main_handle,
+                        CpuContext::default()
+                    )
+                    .unwrap(),
+                Some(StopReason::Interrupted(pause_int))
+            );
+            let irq_int = ActiveInterrupts::new(InterruptMask::IRQ).unwrap();
+            assert_eq!(
+                session
+                    .dispatch_verified_halt(
+                        HaltReason::Interrupt(irq_int),
+                        main_handle,
+                        CpuContext::default()
+                    )
+                    .unwrap(),
+                None
+            );
+            assert_eq!(session.ref_core.taken_interrupts, vec![InterruptMask::IRQ]);
+            assert_eq!(session.cand_core.taken_interrupts, vec![InterruptMask::IRQ]);
+        }
+        teardown_host_memory(&host_a).unwrap();
+        teardown_host_memory(&host_b).unwrap();
+    }
+
+    #[test]
+    fn verify_session_quantum_ticks_cursor_select_and_deadlock_paths() {
+        use viberden_hos::runner::DEFAULT_QUANTUM_TICKS;
+
+        let host_a = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        let host_b = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        {
+            let (mut session, main_handle) = make_recording_verify_session(
+                &host_a,
+                &host_b,
+                RecordingCore::new(HaltReason::StepComplete, 1),
+                RecordingCore::new(HaltReason::StepComplete, 1),
+            );
+
+            // Non-zero remaining_quantum (2) decrements to 1 (not reset) and advances ticks.
+            session
+                .threads
+                .get_mut(&main_handle)
+                .unwrap()
+                .remaining_quantum = 2;
+            let VerifyOutcome::Matched(rep1) = session.run_until_stop(1).unwrap() else {
+                panic!("expected Matched");
+            };
+            assert_eq!(rep1.stop_reason, StopReason::StepLimitReached);
+            assert_eq!(rep1.total_ticks, 1);
+            assert_eq!(session.threads[&main_handle].remaining_quantum, 1);
+            assert_eq!(session.next_core_cursor, 0);
+
+            // Reaching 0 remaining_quantum rotates `next_core_cursor` from 0 -> 1.
+            let VerifyOutcome::Matched(rep2) = session.run_until_stop(1).unwrap() else {
+                panic!("expected Matched");
+            };
+            assert_eq!(rep2.total_ticks, 2);
+            assert_eq!(session.threads[&main_handle].remaining_quantum, 0);
+            assert_eq!(session.next_core_cursor, 1);
+
+            // Starting a step with remaining_quantum == 0 refills to DEFAULT_QUANTUM_TICKS.
+            let VerifyOutcome::Matched(_) = session.run_until_stop(1).unwrap() else {
+                panic!("expected Matched");
+            };
+            assert_eq!(
+                session.threads[&main_handle].remaining_quantum,
+                DEFAULT_QUANTUM_TICKS - 1
+            );
+        }
+        teardown_host_memory(&host_a).unwrap();
+        teardown_host_memory(&host_b).unwrap();
+    }
+
+    #[test]
+    fn verify_session_select_running_count_blocked_deadlock_and_all_exited() {
+        use viberden_hos::kernel_objects::ThreadState;
+        use viberden_hos::runner::DEFAULT_QUANTUM_TICKS;
+        use viberden_hos::scheduler::ThreadCreateParams;
+        use viberden_hos::svc::{SvcPayload, SvcRequest};
+
+        let host_a = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        let host_b = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        {
+            let (mut session, main_handle) = make_recording_verify_session(
+                &host_a,
+                &host_b,
+                RecordingCore::new(HaltReason::StepComplete, 1),
+                RecordingCore::new(HaltReason::StepComplete, 1),
+            );
+
+            // `select_running_thread`: spawn & start a second thread on core 1.
+            let entry_va = session.threads[&main_handle].ctx.pc;
+            let sp_va = GuestVAddr::new(session.threads[&main_handle].ctx.sp);
+            let tls_va = session.threads[&main_handle].tls_va;
+            let c_resp = session.kernel.dispatch_svc(
+                main_handle,
+                SvcRequest::CreateThread(ThreadCreateParams {
+                    entry: entry_va,
+                    arg: 0,
+                    stack_top: sp_va,
+                    tls_addr: tls_va,
+                    priority: 44,
+                    ideal_core: 1,
+                    affinity_mask: 0,
+                }),
+                None,
+            );
+            let SvcPayload::Handle(gh2) = c_resp.payload else {
+                panic!("expected thread handle");
+            };
+            let t2_handle = session
+                .kernel
+                .handle_table()
+                .resolve_without_pseudo(gh2.raw())
+                .unwrap();
+            let _ = session.kernel.dispatch_svc(
+                main_handle,
+                SvcRequest::StartThread { handle: gh2.raw() },
+                None,
+            );
+            assert_eq!(
+                super::select_running_thread(&session.kernel, 1).map(|(c, _)| c),
+                Some(1)
+            );
+            assert_eq!(
+                super::select_running_thread(&session.kernel, 4).map(|(c, _)| c),
+                Some(0)
+            );
+
+            // `count_blocked_threads`: 0, 1, and 2 blocked threads.
+            session.threads.insert(
+                t2_handle,
+                viberden_hos::runner::ThreadExecState {
+                    ctx: CpuContext::default(),
+                    tls_va,
+                    pending_writeback: viberden_hos::runner::PendingSvcWriteback::None,
+                    remaining_quantum: DEFAULT_QUANTUM_TICKS,
+                },
+            );
+            assert_eq!(
+                super::count_blocked_threads(&session.kernel, &session.threads),
+                0
+            );
+
+            if let Ok(obj) = session.kernel.objects_mut().get_mut(t2_handle)
+                && let Some(t) = obj.as_thread_mut()
+            {
+                t.state = ThreadState::WaitingMutex;
+            }
+            assert_eq!(
+                super::count_blocked_threads(&session.kernel, &session.threads),
+                1
+            );
+
+            if let Ok(obj) = session.kernel.objects_mut().get_mut(main_handle)
+                && let Some(t) = obj.as_thread_mut()
+            {
+                t.state = ThreadState::WaitingSync;
+            }
+            assert_eq!(
+                super::count_blocked_threads(&session.kernel, &session.threads),
+                2
+            );
+        }
+        teardown_host_memory(&host_a).unwrap();
+        teardown_host_memory(&host_b).unwrap();
+    }
+
+    #[test]
+    fn verify_session_run_until_stop_reports_deadlock_and_all_threads_exited() {
+        use viberden_hos::kernel_objects::ThreadState;
+        use viberden_hos::svc::SvcRequest;
+
+        let host_a = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        let host_b = create_host_memory(TEST_DRAM_BYTES).unwrap();
+        {
+            let (mut session, main_handle) = make_recording_verify_session(
+                &host_a,
+                &host_b,
+                RecordingCore::new(HaltReason::StepComplete, 1),
+                RecordingCore::new(HaltReason::StepComplete, 1),
+            );
+            let _ = session
+                .kernel
+                .dispatch_svc(main_handle, SvcRequest::ExitThread, None);
+            if let Ok(obj) = session.kernel.objects_mut().get_mut(main_handle)
+                && let Some(t) = obj.as_thread_mut()
+            {
+                t.state = ThreadState::WaitingMutex;
+            }
+            let VerifyOutcome::Matched(deadlock_rep) = session.run_until_stop(10).unwrap() else {
+                panic!("expected Matched(Deadlock)");
+            };
+            assert_eq!(
+                deadlock_rep.stop_reason,
+                StopReason::Deadlock { blocked_threads: 1 }
+            );
+
+            if let Ok(obj) = session.kernel.objects_mut().get_mut(main_handle)
+                && let Some(t) = obj.as_thread_mut()
+            {
+                t.state = ThreadState::Terminated;
+            }
+            let VerifyOutcome::Matched(exited_rep) = session.run_until_stop(10).unwrap() else {
+                panic!("expected Matched(AllThreadsExited)");
+            };
+            assert_eq!(exited_rep.stop_reason, StopReason::AllThreadsExited);
+        }
+        teardown_host_memory(&host_a).unwrap();
+        teardown_host_memory(&host_b).unwrap();
+    }
+
+    #[test]
+    fn policy_gap_kind_json_escape_divergence_and_json_report_formatting() {
+        use viberden_cpu_oracle::DivergenceReport;
+        use viberden_hos::ipc::ServiceGapKind;
+
+        // `resolve_run_policy`: rejects unknown policy key; accepts None.
+        assert!(super::resolve_run_policy(Ok(None)).is_ok());
+        assert!(super::resolve_run_policy(Ok(Some(String::from("nonexistent.policy=1")))).is_err());
+
+        // `gap_kind_str`: all 5 variants.
+        assert_eq!(
+            super::gap_kind_str(ServiceGapKind::MissingService),
+            "missing_service"
+        );
+        assert_eq!(
+            super::gap_kind_str(ServiceGapKind::UnimplementedCommand),
+            "unimplemented_command"
+        );
+        assert_eq!(
+            super::gap_kind_str(ServiceGapKind::StubOkCommand),
+            "stub_ok_command"
+        );
+        assert_eq!(
+            super::gap_kind_str(ServiceGapKind::UnknownSvc),
+            "unknown_svc"
+        );
+        assert_eq!(
+            super::gap_kind_str(ServiceGapKind::UnknownNvdrvIoctl),
+            "unknown_nvdrv_ioctl"
+        );
+
+        // `json_escape`: control chars 0x00 and 0x1F escaped; boundary 0x20 (' ') NOT escaped.
+        assert_eq!(
+            super::json_escape("\x00\x1f \"\\\n\r\t"),
+            "\\u0000\\u001f \\\"\\\\\\n\\r\\t"
+        );
+
+        // `format_divergence_error`: structured output with both Some(opcode) and None.
+        let args = RunArgs {
+            nro_path: PathBuf::from("test.nro"),
+            cpu: CpuBackend::VerifyBase,
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(100).unwrap(),
+            platform: Platform::Switch1,
+            json: false,
+        };
+        let div = super::VerifyDivergence {
+            step_index: 4,
+            pc: GuestVAddr::new(0x8000_0088),
+            opcode: Some(0xD280_0842),
+            report: DivergenceReport {
+                step_index: 4,
+                ref_halt: HaltReason::StepComplete,
+                cand_halt: HaltReason::StepComplete,
+                ref_pc: GuestVAddr::new(0x8000_008C),
+                cand_pc: GuestVAddr::new(0x8000_008C),
+                mismatches: vec![StateMismatch::Gpr {
+                    reg: 2,
+                    reference: 0x42,
+                    candidate: 0x99,
+                }],
+            },
+        };
+        let err_str =
+            super::format_divergence_error(&args, &PolicySet::default(), "<memory>", &div);
+        assert!(
+            err_str
+                .contains("verify: status=diverged step=4 pc=0x0000000080000088 opcode=0xd2800842")
+        );
+        assert!(err_str.contains("mismatch[0]: "));
+    }
+
+    #[test]
+    fn format_run_report_json_places_commas_correctly_across_multi_entry_arrays() {
+        use std::collections::BTreeMap;
+        use viberden_hos::ipc::{ServiceGapKey, ServiceGapKind, ServiceGapReport};
+        use viberden_hos::runner::RunReport;
+        use viberden_hos::svc::BreakEvent;
+
+        let args = RunArgs {
+            nro_path: PathBuf::from("test.nro"),
+            cpu: CpuBackend::VerifyBase,
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(100).unwrap(),
+            platform: Platform::Switch1,
+            json: true,
+        };
+
+        // `format_run_report_json`: multiple entries in every array/map verify comma placement.
+        let mut svc_histogram = BTreeMap::new();
+        svc_histogram.insert(0x01, 2);
+        svc_histogram.insert(0x1E, 5);
+        svc_histogram.insert(0x27, 1);
+
+        let mut service_gaps = ServiceGapReport::new();
+        for (svc, cmd, kind) in [
+            ("sm:", 1, ServiceGapKind::UnimplementedCommand),
+            ("hid", 2, ServiceGapKind::StubOkCommand),
+            ("nvdrv", 3, ServiceGapKind::UnknownNvdrvIoctl),
+        ] {
+            service_gaps.record(
+                ServiceGapKey {
+                    service_name: String::from(svc),
+                    cmd_id: cmd,
+                    gap_kind: kind,
+                },
+                None,
+                None,
+            );
+        }
+
+        let report = RunReport {
+            stop_reason: StopReason::ProcessExited,
+            total_steps: 10,
+            total_ticks: 20,
+            svc_histogram,
+            debug_strings: vec![String::from("a"), String::from("b"), String::from("c")],
+            break_events: vec![
+                BreakEvent {
+                    reason: 1,
+                    address: 2,
+                    size: 3,
+                },
+                BreakEvent {
+                    reason: 4,
+                    address: 5,
+                    size: 6,
+                },
+                BreakEvent {
+                    reason: 7,
+                    address: 8,
+                    size: 9,
+                },
+            ],
+            service_gaps,
+        };
+        let json =
+            super::format_run_report_json(&args, &PolicySet::default(), "<memory>", &report, true);
+        assert!(json.contains("\"svc_histogram\":{\"0x01\":2,\"0x1e\":5,\"0x27\":1}"));
+        assert!(json.contains("\"debug_strings\":[\"a\",\"b\",\"c\"]"));
+        assert!(json.contains(
+            "\"break_events\":[{\"reason\":1,\"address\":2,\"size\":3},{\"reason\":4,\"address\":5,\"size\":6},{\"reason\":7,\"address\":8,\"size\":9}]"
+        ));
+        assert!(json.contains("\"entries\":[{\"kind\":"));
+        assert!(!json.contains("\"entries\":[,"));
+        assert!(!json.contains("}{\"kind\":"));
+        assert!(json.contains("\"not_compared\":[{\"field\":"));
+        assert!(!json.contains("\"not_compared\":[,"));
+        assert!(!json.contains("}{\"field\":"));
     }
 }

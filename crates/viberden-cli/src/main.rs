@@ -183,7 +183,7 @@ mod tests {
         assert_ne!(err, b"");
         assert!(!out_dir.exists());
 
-        // `run` fails closed on missing NRO file and invalid `--sd-dir`.
+        // `run` and `inspect` fail closed on missing files and invalid `--sd-dir`.
         err.clear();
         assert_eq!(
             run_cli(

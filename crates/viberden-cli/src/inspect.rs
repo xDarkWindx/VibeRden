@@ -8,8 +8,9 @@
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt::{self, Write as _};
-use std::fs;
-use std::io::Write;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::Path;
 
 use viberden_hos::loader::{
     AcidLayout, LoaderError, Mod0Header, NpdmMetadata, NroImage, NroSegment, NsoImage,
@@ -26,6 +27,10 @@ const NSO0_MAGIC: &[u8] = b"NSO0";
 const NRO0_MAGIC: &[u8] = b"NRO0";
 const NRO0_MAGIC_OFFSET: usize = 0x10;
 const MIN_MAGIC_BYTES: usize = 4;
+/// Maximum input file size accepted by `viberden-cli inspect` (`256 MiB`).
+pub(crate) const MAX_INSPECT_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum decompressed `.rodata` size accepted during `NSO0` inspection (`128 MiB`).
+pub(crate) const MAX_INSPECT_RODATA_BYTES: u32 = 128 * 1024 * 1024;
 
 /// Failure returned by [`inspect_bytes`] when input bytes are truncated, unrecognized, or invalid.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +39,12 @@ pub(crate) enum InspectError {
     Truncated { needed: usize, actual: usize },
     /// Input does not match `META`, `NSO0`, or `NRO0` magic bytes.
     UnknownMagic { head: [u8; 4] },
+    /// A segment's declared decompressed size exceeds the static inspection cap.
+    SegmentTooLarge {
+        segment: &'static str,
+        size: u32,
+        limit: u32,
+    },
     /// Underlying HOS loader or LZ4 decompression error.
     Loader(LoaderError),
 }
@@ -52,6 +63,14 @@ impl fmt::Display for InspectError {
                 "unrecognized binary magic {:02x}{:02x}{:02x}{:02x} (expected META, NRO0, or NSO0)",
                 head[0], head[1], head[2], head[3]
             ),
+            Self::SegmentTooLarge {
+                segment,
+                size,
+                limit,
+            } => write!(
+                f,
+                "segment `{segment}` declared size {size} exceeds inspection limit of {limit} bytes"
+            ),
             Self::Loader(err) => write!(f, "loader error: {err}"),
         }
     }
@@ -61,7 +80,9 @@ impl Error for InspectError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Loader(err) => Some(err),
-            Self::Truncated { .. } | Self::UnknownMagic { .. } => None,
+            Self::Truncated { .. } | Self::UnknownMagic { .. } | Self::SegmentTooLarge { .. } => {
+                None
+            }
         }
     }
 }
@@ -146,13 +167,13 @@ pub(crate) enum InspectReport {
     Nso(Box<NsoInspectReport>),
 }
 
-/// Reads `args.path`, inspects its binary contents, and writes either text or JSON to `out`.
+/// Reads `args.path` up to [`MAX_INSPECT_FILE_BYTES`], inspects its binary contents, and writes
+/// either text or JSON to `out`.
 pub(crate) fn run_inspect<W: Write + ?Sized>(
     args: &InspectArgs,
     out: &mut W,
 ) -> Result<(), String> {
-    let bytes = fs::read(&args.path)
-        .map_err(|err| format!("failed to read `{}`: {err}", args.path.display()))?;
+    let bytes = read_bounded_inspect_file(&args.path, MAX_INSPECT_FILE_BYTES)?;
     let report = inspect_bytes(&bytes)
         .map_err(|err| format!("failed to inspect `{}`: {err}", args.path.display()))?;
     let rendered = if args.json {
@@ -162,6 +183,23 @@ pub(crate) fn run_inspect<W: Write + ?Sized>(
     };
     out.write_all(rendered.as_bytes())
         .map_err(|err| format!("failed to write inspect output: {err}"))
+}
+
+fn read_bounded_inspect_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let file =
+        File::open(path).map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
+    let mut bytes = Vec::new();
+    // Read at most `max_bytes + 1` bytes so oversized files fail closed without unbounded RAM use.
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(format!(
+            "failed to read `{}`: file exceeds maximum inspect size of {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Auto-detects format by magic bytes (`META`, `NSO0`, `NRO0`) and returns a structured report.
@@ -217,17 +255,21 @@ fn inspect_npdm(bytes: &[u8]) -> Result<NpdmInspectReport, InspectError> {
 
 fn inspect_nro(bytes: &[u8]) -> Result<NroInspectReport, InspectError> {
     let image = NroImage::parse(bytes).map_err(InspectError::Loader)?;
-    let ro_start = usize::try_from(image.header.ro.file_offset)
-        .map_err(|_| InspectError::Loader(LoaderError::Overflow))?;
-    let ro_len = usize::try_from(image.header.ro.size)
-        .map_err(|_| InspectError::Loader(LoaderError::Overflow))?;
-    let ro_end = ro_start
-        .checked_add(ro_len)
-        .ok_or(InspectError::Loader(LoaderError::Overflow))?;
-    let rodata = bytes.get(ro_start..ro_end).ok_or(InspectError::Truncated {
-        needed: ro_end,
-        actual: bytes.len(),
-    })?;
+    let rodata: &[u8] = if image.header.ro.size == 0 {
+        &[]
+    } else {
+        let ro_start = usize::try_from(image.header.ro.file_offset)
+            .map_err(|_| InspectError::Loader(LoaderError::Overflow))?;
+        let ro_len = usize::try_from(image.header.ro.size)
+            .map_err(|_| InspectError::Loader(LoaderError::Overflow))?;
+        let ro_end = ro_start
+            .checked_add(ro_len)
+            .ok_or(InspectError::Loader(LoaderError::Overflow))?;
+        bytes.get(ro_start..ro_end).ok_or(InspectError::Truncated {
+            needed: ro_end,
+            actual: bytes.len(),
+        })?
+    };
     let services = scan_rodata_services(rodata);
 
     Ok(NroInspectReport {
@@ -243,8 +285,21 @@ fn inspect_nro(bytes: &[u8]) -> Result<NroInspectReport, InspectError> {
     })
 }
 
+fn check_rodata_decompressed_limit(size: u32, limit: u32) -> Result<(), InspectError> {
+    if size > limit {
+        return Err(InspectError::SegmentTooLarge {
+            segment: ".ro",
+            size,
+            limit,
+        });
+    }
+    Ok(())
+}
+
 fn inspect_nso(bytes: &[u8]) -> Result<NsoInspectReport, InspectError> {
     let image = NsoImage::parse(bytes).map_err(InspectError::Loader)?;
+    // Cap declared `.ro` decompressed size before allocating/decompressing LZ4 RLE streams.
+    check_rodata_decompressed_limit(image.header.ro.decompressed_size, MAX_INSPECT_RODATA_BYTES)?;
     let rodata = image
         .decompress_segment(bytes, NsoSegmentKind::Ro)
         .map_err(InspectError::Loader)?;
@@ -693,8 +748,9 @@ mod tests {
     use crate::args::InspectArgs;
 
     use super::{
-        InspectError, InspectReport, ServiceInspectEntry, format_report_json, format_report_text,
-        inspect_bytes, run_inspect, write_json_str,
+        InspectError, InspectReport, MAX_INSPECT_RODATA_BYTES, ServiceInspectEntry,
+        check_rodata_decompressed_limit, format_report_json, format_report_text, inspect_bytes,
+        read_bounded_inspect_file, run_inspect, write_json_str,
     };
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1116,10 +1172,14 @@ mod tests {
         assert!(json.starts_with("{\"format\":\"nro0\","));
         assert!(json.contains("\"heuristic_static_rodata_scan\":true"));
         assert!(json.contains("\"mod0\":{\"dynamic_offset\":512,"));
-        assert!(json.contains("\"is_server\":null"));
+        // Exact 3-entry JSON array verifies comma placement for idx == 0, 1, 2.
+        assert!(json.contains(
+            "\"services\":[{\"name\":\"fsp-srv\",\"is_server\":null,\"status\":\"implemented\",\"root_interface\":\"fsp-srv::IFileSystemProxy\",\"tipc_interface\":null},{\"name\":\"nvdrv:a\",\"is_server\":null,\"status\":\"unimplemented\",\"root_interface\":\"nvdrv::INvDrvServices\",\"tipc_interface\":null},{\"name\":\"sm:\",\"is_server\":null,\"status\":\"implemented\",\"root_interface\":\"sm::IUserInterface\",\"tipc_interface\":\"sm::IUserInterface::tipc\"}]"
+        ));
 
-        // NRO without MOD0 and without .rodata.
-        let bare = build_nro(false, b"");
+        // NRO without MOD0 and without .rodata (including ro.file_offset past EOF when ro.size == 0).
+        let mut bare = build_nro(false, b"");
+        write_u32(&mut bare, 0x28, 0x1_0000);
         let bare_report = inspect_bytes(&bare).unwrap();
         let InspectReport::Nro(bare_nro) = &bare_report else {
             panic!("expected bare Nro report");
@@ -1269,6 +1329,35 @@ mod tests {
             InspectError::Loader(LoaderError::UnsupportedCompression)
         );
 
+        // Oversized LZ4 `.rodata` (e.g. RLE bomb declaring u32::MAX) fails closed before allocating.
+        let rle_bomb_ro: &[u8] = &[0x1F, b'A', 0x01, 0x00, 0xFF, 0xFF, 0x00];
+        let huge_ro_nso = build_nso(1 << 1, [(b"TEXT", 4), (rle_bomb_ro, u32::MAX), (b"", 0)], 0);
+        let huge_err = inspect_bytes(&huge_ro_nso).unwrap_err();
+        assert_eq!(
+            huge_err,
+            InspectError::SegmentTooLarge {
+                segment: ".ro",
+                size: u32::MAX,
+                limit: MAX_INSPECT_RODATA_BYTES,
+            }
+        );
+        assert!(huge_err.to_string().contains("exceeds inspection limit"));
+        assert!(std::error::Error::source(&huge_err).is_none());
+
+        // Exact cap accepted; cap + 1 rejected.
+        assert_eq!(
+            check_rodata_decompressed_limit(MAX_INSPECT_RODATA_BYTES, MAX_INSPECT_RODATA_BYTES),
+            Ok(())
+        );
+        assert_eq!(
+            check_rodata_decompressed_limit(MAX_INSPECT_RODATA_BYTES + 1, MAX_INSPECT_RODATA_BYTES),
+            Err(InspectError::SegmentTooLarge {
+                segment: ".ro",
+                size: MAX_INSPECT_RODATA_BYTES + 1,
+                limit: MAX_INSPECT_RODATA_BYTES,
+            })
+        );
+
         // Display and Error::source coverage across all InspectError variants.
         let trunc_err = InspectError::Truncated {
             needed: 4,
@@ -1352,9 +1441,16 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("failed to read"));
 
-        // Explicit JSON escaping check.
+        // Bounded file read: exact limit accepted, limit + 1 rejected fail-closed.
+        let exact_cap = u64::try_from(npdm_bytes.len()).unwrap();
+        let exact_bytes = read_bounded_inspect_file(&tmp.0, exact_cap).unwrap();
+        assert_eq!(exact_bytes, npdm_bytes);
+        let over_err = read_bounded_inspect_file(&tmp.0, exact_cap - 1).unwrap_err();
+        assert!(over_err.contains("exceeds maximum inspect size"));
+
+        // Explicit JSON escaping check including ASCII space 0x20 (must NOT be \u0020) and 0x1F.
         let mut escaped = String::new();
-        write_json_str(&mut escaped, "ok\"\\\n\r\t\x1f");
-        assert_eq!(escaped, "\"ok\\\"\\\\\\n\\r\\t\\u001f\"");
+        write_json_str(&mut escaped, "ok \"\\\n\r\t\x1f");
+        assert_eq!(escaped, "\"ok \\\"\\\\\\n\\r\\t\\u001f\"");
     }
 }

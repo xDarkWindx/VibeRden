@@ -156,6 +156,8 @@ pub struct Maxwell3dDeviceLimits {
     pub max_framebuffer_width: u32,
     pub max_framebuffer_height: u32,
     pub max_image_dimension_2d: u32,
+    pub max_per_stage_descriptor_samplers: u32,
+    pub max_per_stage_descriptor_sampled_images: u32,
     pub max_viewport_dimensions: [u32; 2],
     pub viewport_bounds_range: [f32; 2],
 }
@@ -171,9 +173,18 @@ impl Maxwell3dDeviceLimits {
             max_framebuffer_width: limits.max_framebuffer_width,
             max_framebuffer_height: limits.max_framebuffer_height,
             max_image_dimension_2d: limits.max_image_dimension2_d,
+            max_per_stage_descriptor_samplers: limits.max_per_stage_descriptor_samplers,
+            max_per_stage_descriptor_sampled_images: limits.max_per_stage_descriptor_sampled_images,
             max_viewport_dimensions: limits.max_viewport_dimensions,
             viewport_bounds_range: limits.viewport_bounds_range,
         }
+    }
+
+    /// Effective per-stage limit for `COMBINED_IMAGE_SAMPLER` descriptors.
+    #[must_use]
+    pub fn max_per_stage_combined_image_samplers(&self) -> u32 {
+        self.max_per_stage_descriptor_samplers
+            .min(self.max_per_stage_descriptor_sampled_images)
     }
 
     /// Validates offscreen color target dimensions against framebuffer and 2D image limits.
@@ -709,7 +720,7 @@ pub(crate) fn compute_pipeline_key(
         topology,
         vertex_layout: vertex_layout.clone(),
         depth_state,
-        blend_state,
+        blend_state: blend_state.normalized_for_key(),
     })
 }
 
@@ -795,8 +806,11 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     validate_vs_inputs_against_layout(&vs_res.resources.input_attrs, inputs.vertex_layout)?;
 
     let cbuf_bindings = merge_cbuf_bindings(&vs_res.resources.cbufs, &fs_res.resources.cbufs)?;
-    let tex2d_bindings =
-        merge_tex2d_bindings(&vs_res.resources.textures_2d, &fs_res.resources.textures_2d)?;
+    let tex2d_bindings = merge_tex2d_bindings(
+        &vs_res.resources.textures_2d,
+        &fs_res.resources.textures_2d,
+        inputs.device_limits.max_per_stage_combined_image_samplers(),
+    )?;
     let desc_set_layout = create_set0_descriptor_layout(dev, &cbuf_bindings, &tex2d_bindings)?;
 
     let set_layouts = if desc_set_layout == vk::DescriptorSetLayout::null() {
@@ -1832,8 +1846,7 @@ impl Maxwell3dVkSession {
                 .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
                 .load_op(vk::AttachmentLoadOp::LOAD)
                 .store_op(vk::AttachmentStoreOp::STORE)];
-            let (depth_load_op, depth_store_op) =
-                depth_attachment_ops(depth_initialized, desc.depth_state.write_enable);
+            let (depth_load_op, depth_store_op) = depth_attachment_ops(depth_initialized);
             let depth_att = vk::RenderingAttachmentInfo::default()
                 .image_view(depth_view)
                 .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
@@ -1906,9 +1919,6 @@ impl Maxwell3dVkSession {
         }
         if let Some(d) = self.depth_target.as_mut() {
             d.layout = Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-            if desc.depth_state.write_enable {
-                d.initialized = true;
-            }
         }
         Ok(())
     }
@@ -2114,8 +2124,8 @@ mod tests {
         AsyncPipelineCompileMode, BlendState, DepthState, Maxwell3dDeviceLimits, Maxwell3dDrawDesc,
         Maxwell3dIndexType, Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dTopology,
         Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexLayout, Maxwell3dViewport,
-        Maxwell3dVkSession, PipelineCompileRequest, merge_cbuf_bindings, validate_and_index_cbufs,
-        validate_cbuf_upload_range, validate_indexed_vertex_bounds,
+        Maxwell3dVkSession, PipelineCompileRequest, compute_pipeline_key, merge_cbuf_bindings,
+        validate_and_index_cbufs, validate_cbuf_upload_range, validate_indexed_vertex_bounds,
         validate_vs_inputs_against_layout,
     };
     use crate::maxwell_3d_state::{
@@ -3075,6 +3085,8 @@ mod tests {
             max_framebuffer_width: 4096,
             max_framebuffer_height: 4096,
             max_image_dimension_2d: 4096,
+            max_per_stage_descriptor_samplers: 16,
+            max_per_stage_descriptor_sampled_images: 16,
             max_viewport_dimensions: [4096, 4096],
             viewport_bounds_range: [-8192.0, 8191.0],
         }
@@ -4348,5 +4360,117 @@ mod tests {
 
         let report = session.finish().unwrap();
         assert_eq!(report.error_count, 0);
+    }
+
+    #[test]
+    fn d1_d2_pipeline_key_normalizes_color_mask_and_device_limits_cap_textures() {
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(1.0, 0.0, 0.0, 1.0);
+        let layout = pos_only_layout();
+        let limits = test_device_limits();
+        let cfg = viberden_shader::TranslateConfig::default();
+
+        let key_rgba = compute_pipeline_key(
+            &vs,
+            &fs,
+            PixelFormat::Rgba8Unorm,
+            Maxwell3dTopology::TriangleList,
+            &layout,
+            DepthState::default(),
+            BlendState {
+                color_write_mask: 0x0F,
+                ..BlendState::default()
+            },
+            &limits,
+            &cfg,
+        )
+        .unwrap();
+        let key_all_bits = compute_pipeline_key(
+            &vs,
+            &fs,
+            PixelFormat::Rgba8Unorm,
+            Maxwell3dTopology::TriangleList,
+            &layout,
+            DepthState::default(),
+            BlendState {
+                color_write_mask: 0xFF,
+                ..BlendState::default()
+            },
+            &limits,
+            &cfg,
+        )
+        .unwrap();
+        let key_rgb_only = compute_pipeline_key(
+            &vs,
+            &fs,
+            PixelFormat::Rgba8Unorm,
+            Maxwell3dTopology::TriangleList,
+            &layout,
+            DepthState::default(),
+            BlendState {
+                color_write_mask: 0x07,
+                ..BlendState::default()
+            },
+            &limits,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(key_rgba, key_all_bits);
+        assert_eq!(key_all_bits.blend_state.color_write_mask, 0x0F);
+        assert_ne!(key_rgba, key_rgb_only);
+
+        let mut lim_a = test_device_limits();
+        lim_a.max_per_stage_descriptor_samplers = 4;
+        lim_a.max_per_stage_descriptor_sampled_images = 12;
+        assert_eq!(lim_a.max_per_stage_combined_image_samplers(), 4);
+
+        let mut lim_b = test_device_limits();
+        lim_b.max_per_stage_descriptor_samplers = 12;
+        lim_b.max_per_stage_descriptor_sampled_images = 6;
+        assert_eq!(lim_b.max_per_stage_combined_image_samplers(), 6);
+    }
+
+    #[test]
+    fn rtx_b1_depth_write_without_clear_does_not_initialize_depth() {
+        let mut session = new_session(16, 16, PixelFormat::Rgba8Unorm);
+        session.clear_color([0.0, 0.0, 0.0, 1.0]).unwrap();
+
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(0.0, 1.0, 0.0, 1.0);
+        let layout = pos_only_layout();
+        let verts = fullscreen_triangle_verts();
+        let write_no_test = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_data: &verts,
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
+            scissor: Maxwell3dScissor::full_target(16, 16),
+            depth_state: DepthState {
+                test_enable: false,
+                write_enable: true,
+                compare_op: CompareOp::Less,
+            },
+            blend_state: BlendState::default(),
+        };
+        session.draw_arrays(&write_no_test, 3, 0).unwrap();
+
+        let test_after = Maxwell3dDrawDesc {
+            depth_state: DepthState {
+                test_enable: true,
+                write_enable: false,
+                compare_op: CompareOp::Less,
+            },
+            ..write_no_test
+        };
+        assert_eq!(
+            session.draw_arrays(&test_after, 3, 0),
+            Err(VkBackendError::RecorderStateViolation(
+                "draw_uninitialized_depth"
+            ))
+        );
+        assert_eq!(session.finish().unwrap().error_count, 0);
     }
 }

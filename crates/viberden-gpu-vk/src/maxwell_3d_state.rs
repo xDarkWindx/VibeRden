@@ -186,6 +186,13 @@ impl BlendState {
         }
     }
 
+    pub(crate) const fn normalized_for_key(self) -> Self {
+        Self {
+            color_write_mask: self.color_write_mask & 0x0F,
+            ..self
+        }
+    }
+
     pub(crate) fn to_vk_attachment(self) -> vk::PipelineColorBlendAttachmentState {
         vk::PipelineColorBlendAttachmentState::default()
             .blend_enable(self.enable)
@@ -284,6 +291,7 @@ pub(crate) struct Tex2dBindingSpec {
 pub(crate) fn merge_tex2d_bindings(
     vs_tex: &[Texture2dBinding],
     fs_tex: &[Texture2dBinding],
+    max_per_stage_textures: u32,
 ) -> Res<Vec<Tex2dBindingSpec>> {
     let mut merged: BTreeMap<u32, Tex2dBindingSpec> = BTreeMap::new();
     for (stage, stage_flags, texs) in [
@@ -294,6 +302,11 @@ pub(crate) fn merge_tex2d_bindings(
             fs_tex,
         ),
     ] {
+        let count = u32::try_from(texs.len())
+            .map_err(|_| E::RecorderStateViolation("texture_2d_exceeds_device_limit"))?;
+        if count > max_per_stage_textures {
+            return Err(E::RecorderStateViolation("texture_2d_exceeds_device_limit"));
+        }
         let base = texture_2d_descriptor_binding(stage, 0);
         for t in texs {
             let slot = t
@@ -421,19 +434,15 @@ pub(crate) fn depth_barrier_src_sync(old_layout: Lay) -> (Stg, Acc) {
 /// Returns `(load_op, store_op)` for the offscreen D32 depth attachment during a draw pass.
 pub(crate) const fn depth_attachment_ops(
     depth_initialized: bool,
-    write_enable: bool,
 ) -> (vk::AttachmentLoadOp, vk::AttachmentStoreOp) {
-    let load_op = if depth_initialized {
-        vk::AttachmentLoadOp::LOAD
+    if depth_initialized {
+        (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE)
     } else {
-        vk::AttachmentLoadOp::DONT_CARE
-    };
-    let store_op = if depth_initialized || write_enable {
-        vk::AttachmentStoreOp::STORE
-    } else {
-        vk::AttachmentStoreOp::DONT_CARE
-    };
-    (load_op, store_op)
+        (
+            vk::AttachmentLoadOp::DONT_CARE,
+            vk::AttachmentStoreOp::DONT_CARE,
+        )
+    }
 }
 
 /// Transitions a depth image to `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`.
@@ -854,7 +863,7 @@ mod tests {
                 cbuf_byte_offset: 4,
             },
         ];
-        let merged = merge_tex2d_bindings(&vs, &fs).unwrap();
+        let merged = merge_tex2d_bindings(&vs, &fs, 2).unwrap();
         assert_eq!(
             merged,
             vec![
@@ -879,12 +888,19 @@ mod tests {
             ]
         );
         assert_eq!(
+            merge_tex2d_bindings(&vs, &fs, 1),
+            Err(VkBackendError::RecorderStateViolation(
+                "texture_2d_exceeds_device_limit"
+            ))
+        );
+        assert_eq!(
             merge_tex2d_bindings(
                 &[Texture2dBinding {
                     binding: vs_base - 1,
                     cbuf_byte_offset: 0,
                 }],
-                &[]
+                &[],
+                MAX_TEXTURE_2D_SLOTS
             ),
             Err(VkBackendError::RecorderStateViolation(
                 "texture_2d_binding_below_base"
@@ -896,7 +912,8 @@ mod tests {
                 &[Texture2dBinding {
                     binding: fs_base + MAX_TEXTURE_2D_SLOTS,
                     cbuf_byte_offset: 0,
-                }]
+                }],
+                MAX_TEXTURE_2D_SLOTS
             ),
             Err(VkBackendError::RecorderStateViolation(
                 "texture_2d_slot_out_of_range"
@@ -914,7 +931,8 @@ mod tests {
                         cbuf_byte_offset: 4,
                     },
                 ],
-                &[]
+                &[],
+                MAX_TEXTURE_2D_SLOTS
             ),
             Err(VkBackendError::RecorderStateViolation(
                 "texture_2d_descriptor_binding_collision"
@@ -941,25 +959,14 @@ mod tests {
         );
 
         assert_eq!(
-            depth_attachment_ops(false, false),
+            depth_attachment_ops(false),
             (
                 vk::AttachmentLoadOp::DONT_CARE,
                 vk::AttachmentStoreOp::DONT_CARE
             )
         );
         assert_eq!(
-            depth_attachment_ops(false, true),
-            (
-                vk::AttachmentLoadOp::DONT_CARE,
-                vk::AttachmentStoreOp::STORE
-            )
-        );
-        assert_eq!(
-            depth_attachment_ops(true, false),
-            (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE)
-        );
-        assert_eq!(
-            depth_attachment_ops(true, true),
+            depth_attachment_ops(true),
             (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE)
         );
     }

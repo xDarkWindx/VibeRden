@@ -198,6 +198,7 @@ fn scan_read_producers(
     Ok((None, shadow_verify))
 }
 
+#[derive(Clone)]
 struct FastmemMirrorState {
     prot_table: HostPageProtectionTable,
     /// Per-4KiB guest virtual page -> `(GuestPAddr, GuestPagePerms)` for shared-physical view
@@ -378,7 +379,7 @@ fn find_eligible_granule_paddr(
 }
 
 fn execute_shared_fastmem_ops(
-    arena: &FastmemArena,
+    binding: &FastmemBinding,
     hp_bytes: u64,
     unmap_runs: &[(u64, u64)],
     map_runs: &[(u64, u64, u64, Vec<VmProtect>)],
@@ -388,24 +389,28 @@ fn execute_shared_fastmem_ops(
 ) -> Result<(), HostMemoryError> {
     let mut applied: u64 = 0;
     for &(va, len) in unmap_runs {
-        if arena.unmap_physical_range(va, len).is_err() {
+        if binding.arena.unmap_physical_range(va, len).is_err() {
+            binding.faulted.store(true, Ordering::Release);
             vm_failures.fetch_add(1, Ordering::Relaxed);
             return Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other));
         }
         applied = applied.saturating_add(1);
     }
     for (va, paddr, len, prots) in map_runs {
-        if arena
+        if binding
+            .arena
             .map_physical_range_with_protects(*va, *paddr, *len, prots)
             .is_err()
         {
+            binding.faulted.store(true, Ordering::Release);
             vm_failures.fetch_add(1, Ordering::Relaxed);
             return Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other));
         }
         applied = applied.saturating_add(1);
     }
     for &(off, prot) in protect_ops {
-        if arena.protect_range(off, hp_bytes, prot).is_err() {
+        if binding.arena.protect_range(off, hp_bytes, prot).is_err() {
+            binding.faulted.store(true, Ordering::Release);
             vm_failures.fetch_add(1, Ordering::Relaxed);
             return Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other));
         }
@@ -433,11 +438,12 @@ fn apply_shared_fastmem_backing_updates(
         .mirror
         .lock()
         .map_err(|_| HostMemoryError::GatePoisoned)?;
+    let mut staged = mirror.clone();
     let gran = binding.arena.allocation_granularity();
     let hp_bytes = binding.arena.host_page_size().get();
     let pages_per_gran = gran.checked_div(GUEST_PAGE_SIZE).unwrap_or(1);
     let host_pages_per_gran = gran.checked_div(hp_bytes).unwrap_or(1);
-    let affected_granules = record_va_backing_updates(&mut mirror, va_updates, gran);
+    let affected_granules = record_va_backing_updates(&mut staged, va_updates, gran);
 
     let mut unmap_runs: Vec<(u64, u64)> = Vec::new();
     let mut map_runs: Vec<(u64, u64, u64, Vec<VmProtect>)> = Vec::new();
@@ -447,14 +453,14 @@ fn apply_shared_fastmem_backing_updates(
         let gran_va = g.saturating_mul(gran);
         let gran_start_vpage = gran_va / GUEST_PAGE_SIZE;
         let Some(target_paddr) = find_eligible_granule_paddr(
-            &mirror,
+            &staged,
             gran_start_vpage,
             gran,
             pages_per_gran,
             dram_bytes,
         ) else {
             for i in 0..pages_per_gran {
-                let _ = mirror
+                let _ = staged
                     .prot_table
                     .unmap_subpage(PageIndex::new(gran_start_vpage.saturating_add(i)));
             }
@@ -473,9 +479,9 @@ fn apply_shared_fastmem_backing_updates(
         let mut transitions = Vec::new();
         for i in 0..pages_per_gran {
             let vp = PageIndex::new(gran_start_vpage.saturating_add(i));
-            if let Some(&(pa, perms)) = mirror.va_mappings.get(&vp) {
+            if let Some(&(pa, perms)) = staged.va_mappings.get(&vp) {
                 let eff = effective_shared_page_protect(ledger, pa, perms);
-                if let Some(tr) = mirror.prot_table.set_subpage_protection(vp, eff) {
+                if let Some(tr) = staged.prot_table.set_subpage_protection(vp, eff) {
                     transitions.push(tr);
                 }
             }
@@ -493,7 +499,7 @@ fn apply_shared_fastmem_backing_updates(
             let mut gran_prots = Vec::with_capacity(hp_count);
             for h in 0..host_pages_per_gran {
                 gran_prots.push(
-                    mirror
+                    staged
                         .prot_table
                         .effective_protection(HostPageIndex::new(start_hp.saturating_add(h))),
                 );
@@ -511,14 +517,16 @@ fn apply_shared_fastmem_backing_updates(
     }
 
     execute_shared_fastmem_ops(
-        &binding.arena,
+        binding,
         hp_bytes,
         &unmap_runs,
         &map_runs,
         &protect_ops,
         vm_failures,
         protection_updates,
-    )
+    )?;
+    *mirror = staged;
+    Ok(())
 }
 
 fn sync_shared_fastmem_for_physical_range(
@@ -565,7 +573,9 @@ fn sync_shared_fastmem_for_physical_range(
                 {
                     protection_updates.fetch_add(1, Ordering::Relaxed);
                 } else {
+                    binding.faulted.store(true, Ordering::Release);
                     vm_failures.fetch_add(1, Ordering::Relaxed);
+                    return;
                 }
             }
         }
@@ -1238,7 +1248,13 @@ impl<T, L> HostMemory<T, L> {
             )?;
         }
         for &(paddr, len) in physical_stamps {
-            state.ledger.record_mapping_change(paddr, len, new_epoch)?;
+            if let Err(err) = state.ledger.record_mapping_change(paddr, len, new_epoch) {
+                if let Some(binding) = &self.fastmem {
+                    binding.faulted.store(true, Ordering::Release);
+                    self.fastmem_vm_failures.fetch_add(1, Ordering::Relaxed);
+                }
+                return Err(err.into());
+            }
         }
         commit_translator(&self.translator, prepared);
         Ok(())

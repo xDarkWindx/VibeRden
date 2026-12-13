@@ -4872,3 +4872,156 @@ fn w5b_shared_fastmem_drop_order_independence() {
 
     assert_eq!(arena_release_failures(), failures_before);
 }
+
+#[test]
+fn w5b_shared_fastmem_backing_vm_failure_latches_faulted() {
+    let hp = probe_host_page_size().unwrap();
+    let gran = probe_allocation_granularity().unwrap();
+    let dram_bytes = ByteLen::new(gran.saturating_mul(2));
+    let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes,
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::with_fastmem(
+        cfg,
+        dev_mem,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap();
+
+    let va = GuestVAddr::new(gran);
+    let pa = GuestPAddr::new(0);
+    arena.set_inject_vm_failure_for_test(true);
+    let err = host
+        .apply_va_backing_change(
+            &[(pa, ByteLen::new(gran))],
+            &[VaBackingUpdate {
+                va_start: va,
+                len: ByteLen::new(gran),
+                mapping: Some((pa, GuestPagePerms::READ_WRITE)),
+            }],
+            MappingEpoch::new(1),
+            |tr| tr.prepare_map_pages(va, pa, gran / GUEST_PAGE_SIZE, GuestPagePerms::READ_WRITE),
+            |_tr, prep| {
+                let _ = prep.commit();
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        HostMemoryError::CoherenceFault(CoherenceFaultKind::Other)
+    );
+    assert!(host.is_fastmem_mirror_faulted());
+    assert_eq!(host.counters().fastmem_vm_failures, 1);
+
+    // Even after clearing fault injection, the mirror stays latched faulted.
+    arena.set_inject_vm_failure_for_test(false);
+    let err2 = host
+        .apply_va_backing_change(
+            &[(pa, ByteLen::new(gran))],
+            &[VaBackingUpdate {
+                va_start: va,
+                len: ByteLen::new(gran),
+                mapping: Some((pa, GuestPagePerms::READ_WRITE)),
+            }],
+            MappingEpoch::new(2),
+            |tr| tr.prepare_map_pages(va, pa, gran / GUEST_PAGE_SIZE, GuestPagePerms::READ_WRITE),
+            |_tr, prep| {
+                let _ = prep.commit();
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err2, HostMemoryError::FastmemMirrorFaulted);
+}
+
+#[test]
+fn w5b_shared_fastmem_cpu_trap_vm_failure_latches_faulted() {
+    let hp = probe_host_page_size().unwrap();
+    let gran = probe_allocation_granularity().unwrap();
+    let dram_bytes = ByteLen::new(gran.saturating_mul(2));
+    let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes,
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::with_fastmem(
+        cfg,
+        dev_mem,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap();
+    let cpu = WriterId::CpuCore(0);
+    host.register_writer(cpu).unwrap();
+
+    let va = GuestVAddr::new(gran);
+    let pa = GuestPAddr::new(0);
+    host.with_ledger_mut(|ledger| {
+        ledger.watch_write_ranges(
+            ResourceOwner::Buffer(make_buffer_handle(52)),
+            &[(pa, ByteLen::new(GUEST_PAGE_SIZE))],
+        )
+    })
+    .unwrap()
+    .unwrap();
+    host.apply_va_backing_change(
+        &[(pa, ByteLen::new(gran))],
+        &[VaBackingUpdate {
+            va_start: va,
+            len: ByteLen::new(gran),
+            mapping: Some((pa, GuestPagePerms::READ_WRITE)),
+        }],
+        MappingEpoch::new(1),
+        |tr| tr.prepare_map_pages(va, pa, gran / GUEST_PAGE_SIZE, GuestPagePerms::READ_WRITE),
+        |_tr, prep| {
+            let _ = prep.commit();
+        },
+    )
+    .unwrap();
+    assert!(!host.is_fastmem_mirror_faulted());
+
+    arena.set_inject_vm_failure_for_test(true);
+    {
+        let mut guard = host.open_producer_view(cpu).unwrap();
+        guard
+            .write_bytes(va, cpu, &[0x11, 0x22, 0x33, 0x44])
+            .unwrap();
+    }
+    assert!(host.is_fastmem_mirror_faulted());
+    assert_eq!(host.counters().fastmem_vm_failures, 1);
+
+    arena.set_inject_vm_failure_for_test(false);
+    let err = host
+        .apply_va_backing_change(
+            &[(pa, ByteLen::new(gran))],
+            &[VaBackingUpdate {
+                va_start: va,
+                len: ByteLen::new(gran),
+                mapping: None,
+            }],
+            MappingEpoch::new(2),
+            |tr| tr.prepare_unmap_pages(va, gran / GUEST_PAGE_SIZE),
+            |_tr, prep| {
+                let _ = prep.commit();
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err, HostMemoryError::FastmemMirrorFaulted);
+
+    let _ = host.drain_write_log(|_| ControlFlow::Continue(()));
+    host.unregister_writer(cpu).unwrap();
+}

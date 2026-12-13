@@ -8,6 +8,8 @@ use std::ffi::c_void;
 use std::fmt;
 use std::ptr::NonNull;
 use std::slice;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -88,6 +90,8 @@ pub struct FastmemArena {
     backing_mode: FastmemBackingMode,
     placeholder_ops: Option<PlaceholderOps>,
     section: Option<Arc<SharedMemorySection>>,
+    #[cfg(test)]
+    inject_vm_failure: AtomicBool,
     /// Leaf lock (`3c`) serializing commit/uncommit/map/unmap/protect and checked host accesses.
     state: Mutex<ArenaState>,
 }
@@ -142,6 +146,8 @@ impl FastmemArena {
             backing_mode: FastmemBackingMode::ProtectionMirrorOnly,
             placeholder_ops: None,
             section: None,
+            #[cfg(test)]
+            inject_vm_failure: AtomicBool::new(false),
             state: Mutex::new(ArenaState::default()),
         })
     }
@@ -177,6 +183,8 @@ impl FastmemArena {
             backing_mode: FastmemBackingMode::SharedPhysicalBacking,
             placeholder_ops: Some(ops),
             section: Some(section),
+            #[cfg(test)]
+            inject_vm_failure: AtomicBool::new(false),
             state: Mutex::new(ArenaState::default()),
         })
     }
@@ -235,6 +243,19 @@ impl FastmemArena {
     #[must_use]
     pub const fn allocation_granularity(&self) -> u64 {
         self.allocation_granularity
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_inject_vm_failure_for_test(&self, fail: bool) {
+        self.inject_vm_failure.store(fail, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn check_injected_vm_failure(&self, op: &'static str) -> Result<(), OsVmError> {
+        if self.inject_vm_failure.load(Ordering::Acquire) {
+            return Err(OsVmError::OsCallFailed { op, code: 0xDEAD });
+        }
+        Ok(())
     }
 
     fn host_page_indices(&self, offset: u64, end: u64) -> (u64, u64) {
@@ -372,7 +393,8 @@ impl FastmemArena {
                     VmProtect::ReadWrite,
                 )
             }?;
-            self.apply_subpage_protections_in_view(view_va, &left_prots, true)?;
+            // Track the live OS view immediately before applying subpage protections so
+            // `state.mapped_views` always matches live views even if `VirtualProtect` fails.
             state.mapped_views.insert(
                 view_va,
                 MappedView {
@@ -380,6 +402,7 @@ impl FastmemArena {
                     paddr_start: view.paddr_start,
                 },
             );
+            self.apply_subpage_protections_in_view(view_va, &left_prots, true)?;
         }
         if split_right {
             let right_len = view_end.saturating_sub(cut_end);
@@ -398,7 +421,7 @@ impl FastmemArena {
                     VmProtect::ReadWrite,
                 )
             }?;
-            self.apply_subpage_protections_in_view(cut_end, &right_prots, true)?;
+            // Track the live OS view immediately before applying subpage protections.
             state.mapped_views.insert(
                 cut_end,
                 MappedView {
@@ -406,6 +429,7 @@ impl FastmemArena {
                     paddr_start: right_paddr,
                 },
             );
+            self.apply_subpage_protections_in_view(cut_end, &right_prots, true)?;
         }
 
         let coalesce_start = if split_left {
@@ -584,8 +608,14 @@ impl FastmemArena {
             // SAFETY: `[ptr, ptr + len_usize)` is page-aligned inside `self.base` and
             // `[paddr_offset, paddr_offset + len)` is validated within `section`.
             unsafe { ops.map_section_view(section, ptr, paddr_offset, len_usize, map_prot) }?;
-            if !uniform {
-                self.apply_subpage_protections_in_view(va_offset, page_protects, true)?;
+            if !uniform
+                && let Err(err) =
+                    self.apply_subpage_protections_in_view(va_offset, page_protects, true)
+            {
+                // SAFETY: Roll back the freshly mapped view so physical DRAM is never left
+                // exposed as RW outside `mapped_views`.
+                let _ = unsafe { ops.unmap_section_view(ptr, len_usize) };
+                return Err(err);
             }
         }
 
@@ -647,6 +677,8 @@ impl FastmemArena {
         len: u64,
         page_protects: &[VmProtect],
     ) -> Result<(), OsVmError> {
+        #[cfg(test)]
+        self.check_injected_vm_failure("map_physical_range_with_protects")?;
         let (ops, section) = self.shared_backing()?;
         let va_end =
             validate_aligned_range(va_offset, len, self.allocation_granularity, self.arena_size)?;
@@ -683,6 +715,8 @@ impl FastmemArena {
     /// `allocation_granularity`), returning that range to `NoAccess` free placeholder(s) while
     /// preserving exact per-host-page protections on any kept split sub-views.
     pub fn unmap_physical_range(&self, va_offset: u64, len: u64) -> Result<(), OsVmError> {
+        #[cfg(test)]
+        self.check_injected_vm_failure("unmap_physical_range")?;
         let (ops, section) = self.shared_backing()?;
         let va_end =
             validate_aligned_range(va_offset, len, self.allocation_granularity, self.arena_size)?;
@@ -751,6 +785,8 @@ impl FastmemArena {
         len: u64,
         protect: VmProtect,
     ) -> Result<(), OsVmError> {
+        #[cfg(test)]
+        self.check_injected_vm_failure("protect_range")?;
         let end = validate_aligned_range(offset, len, self.host_page_size.get(), self.arena_size)?;
         let mut state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
         let (start_page, end_page) = self.host_page_indices(offset, end);

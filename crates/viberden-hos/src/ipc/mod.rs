@@ -1791,6 +1791,23 @@ impl IpcBridge for IpcRouter {
             nvdrv_gpfifo_entries_rejected,
         }
     }
+
+    fn next_periodic_event_tick(&self, now_tick: u64) -> Option<u64> {
+        self.vi_state.as_ref().and_then(|st| {
+            st.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .next_vsync_tick(now_tick)
+        })
+    }
+
+    fn advance_periodic_events(&mut self, now_tick: u64, kernel: &mut KernelState) {
+        if let Some(st) = &self.vi_state {
+            let _ = st
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .signal_due_vsync_events(now_tick, kernel);
+        }
+    }
 }
 
 fn build_cmif_error_writeback(result: ResultCode, is_domain: bool) -> PreparedIpcWriteback {
@@ -4783,5 +4800,107 @@ mod tests {
         assert_eq!(counters.vi_displayed_frames, 0);
         assert_eq!(counters.nvdrv_gpfifo_submits_rejected, 0);
         assert_eq!(counters.nvdrv_gpfifo_entries_rejected, 0);
+    }
+
+    #[test]
+    fn periodic_vsync_events_delegate_to_vi_state_and_wake_blocked_waiter() {
+        let mut router = IpcRouter::new().unwrap();
+        let set = ServiceSet::new();
+        router.attach_service_set(&set);
+
+        let (mut kernel, dummy) = make_kernel();
+        let create_resp = kernel.dispatch_svc(
+            dummy,
+            crate::svc::SvcRequest::CreateThread(crate::scheduler::ThreadCreateParams {
+                entry: GuestVAddr::new(0x1000),
+                arg: 0,
+                stack_top: GuestVAddr::new(0x8000),
+                tls_addr: GuestVAddr::new(0x9000),
+                priority: 44,
+                ideal_core: 0,
+                affinity_mask: 0,
+            }),
+            None,
+        );
+        assert_eq!(create_resp.result, ResultCode::SUCCESS);
+        let crate::svc::SvcPayload::Handle(main_gh) = create_resp.payload else {
+            panic!("expected thread handle");
+        };
+        let start_resp = kernel.dispatch_svc(
+            dummy,
+            crate::svc::SvcRequest::StartThread {
+                handle: main_gh.raw(),
+            },
+            None,
+        );
+        assert_eq!(start_resp.result, ResultCode::SUCCESS);
+        let main_t = kernel
+            .handle_table()
+            .resolve_without_pseudo(main_gh.raw())
+            .unwrap();
+        assert_eq!(router.next_periodic_event_tick(100), None);
+
+        let ev_obj = kernel.create_owned_event_object(false).unwrap();
+        let ev_gh = kernel.insert_ipc_handle(ev_obj).unwrap();
+        set.vi_state()
+            .lock()
+            .unwrap()
+            .register_vsync_event(ev_obj, 100);
+
+        let due = router
+            .next_periodic_event_tick(100)
+            .expect("armed vsync deadline");
+        assert_eq!(due, 100 + crate::services::VSYNC_INTERVAL_TICKS);
+
+        // Block main_t on WaitSynchronization for the VSync event.
+        let wait_resp = kernel.dispatch_svc(
+            main_t,
+            crate::svc::SvcRequest::WaitSynchronization {
+                handles: vec![ev_gh.raw()],
+                timeout_ns: -1,
+            },
+            None,
+        );
+        assert_eq!(wait_resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            kernel
+                .objects()
+                .get(main_t)
+                .unwrap()
+                .as_thread()
+                .unwrap()
+                .state,
+            crate::kernel_objects::ThreadState::WaitingSync
+        );
+
+        // Advancing before `due` does not wake the waiter.
+        router.advance_periodic_events(due - 1, &mut kernel);
+        assert_eq!(
+            kernel
+                .objects()
+                .get(main_t)
+                .unwrap()
+                .as_thread()
+                .unwrap()
+                .state,
+            crate::kernel_objects::ThreadState::WaitingSync
+        );
+
+        // Advancing to `due` signals via KernelState::signal_event_object and wakes main_t.
+        router.advance_periodic_events(due, &mut kernel);
+        assert_eq!(
+            kernel
+                .objects()
+                .get(main_t)
+                .unwrap()
+                .as_thread()
+                .unwrap()
+                .state,
+            crate::kernel_objects::ThreadState::Running
+        );
+        assert_eq!(
+            router.next_periodic_event_tick(due),
+            Some(due + crate::services::VSYNC_INTERVAL_TICKS)
+        );
     }
 }

@@ -398,6 +398,10 @@ pub const DECLARED_SERVICES: &[DeclaredServiceEntry] = &[
         status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
+        name: "apm:sys",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
         name: "appletAE",
         status: ServiceSupportStatus::Implemented,
     },

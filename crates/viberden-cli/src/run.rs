@@ -783,6 +783,8 @@ struct BootedGuest {
     main_thread: KernelObjectHandle,
     plan: HomebrewBootPlan,
     #[cfg(test)]
+    hid_shmem_paddr: GuestPAddr,
+    #[cfg(test)]
     time_shmem_paddr: GuestPAddr,
 }
 
@@ -1123,7 +1125,7 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
     kernel: &mut KernelState,
     publisher: &mut P,
     sd_fs: Box<dyn VirtualSdFs>,
-) -> Result<(IpcRouter, GuestPAddr), String> {
+) -> Result<(IpcRouter, GuestPAddr, GuestPAddr), String> {
     let hid_len = ByteLen::new(
         u64::try_from(HID_SHARED_MEMORY_SIZE)
             .map_err(|_| String::from("HID shared memory size overflow"))?,
@@ -1159,12 +1161,16 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
     ipc.set_hid_shared_memory_paddr(Some(hid_paddr));
     ipc.set_time_shared_memory_paddr(Some(time_paddr));
 
-    // Initialize `time` shared memory once at session boot under `WriterId::HleService(0)`.
+    // Initialize `hid` and `time` shared memory once at session boot under `WriterId::HleService(0)`.
+    let hid_shmem_image = viberden_hos::services::encode_hid_shared_memory();
+    publisher
+        .write_physical(hid_paddr, &hid_shmem_image, WriterId::HleService(0))
+        .map_err(|err| format!("failed to initialize hid shared memory: {err}"))?;
     publisher
         .write_physical(time_paddr, &time_shmem_image, WriterId::HleService(0))
         .map_err(|err| format!("failed to initialize time shared memory: {err}"))?;
 
-    Ok((ipc, time_paddr))
+    Ok((ipc, hid_paddr, time_paddr))
 }
 
 /// Boots an NRO image into a single authoritative `KernelState` + `IpcRouter` + `ServiceSet`,
@@ -1187,15 +1193,18 @@ fn boot_nro_guest<P: MappingPublisher>(
     let (mut kernel, main_thread, plan) =
         create_boot_kernel_and_main_thread(&image, platform, dram_layout, dram_bytes, &boot_cfg)?;
     map_boot_segments_and_regions(&mut kernel, publisher, &image, raw_nro, &boot_cfg, &plan)?;
-    let (ipc, time_shmem_paddr) = init_boot_services_and_shmem(&mut kernel, publisher, sd_fs)?;
+    let (ipc, hid_shmem_paddr, time_shmem_paddr) =
+        init_boot_services_and_shmem(&mut kernel, publisher, sd_fs)?;
     #[cfg(not(test))]
-    let _ = time_shmem_paddr;
+    let _ = (hid_shmem_paddr, time_shmem_paddr);
 
     Ok(BootedGuest {
         kernel,
         ipc,
         main_thread,
         plan,
+        #[cfg(test)]
+        hid_shmem_paddr,
         #[cfg(test)]
         time_shmem_paddr,
     })
@@ -3513,7 +3522,14 @@ mod tests {
             )
             .unwrap();
 
-            // Verify boot-once `time` shared memory (0x1000 B) landed under HleService(0).
+            // Verify boot-once `hid` and `time` shared memory landed under HleService(0).
+            let mut hid_readback = vec![0u8; viberden_hos::services::HID_SHARED_MEMORY_SIZE];
+            host.read_physical_bytes(booted.hid_shmem_paddr, &mut hid_readback)
+                .unwrap();
+            assert_eq!(
+                hid_readback,
+                viberden_hos::services::encode_hid_shared_memory()
+            );
             let mut time_readback = vec![0u8; TIME_SHARED_MEMORY_SIZE];
             host.read_physical_bytes(booted.time_shmem_paddr, &mut time_readback)
                 .unwrap();

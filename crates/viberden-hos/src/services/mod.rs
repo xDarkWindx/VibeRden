@@ -621,10 +621,6 @@ mod tests {
     };
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "verifies 1:1 catalog sync across all HOS services and sub-interfaces"
-    )]
     fn declared_services_and_all_command_tables_match_hos_catalog_1_to_1() {
         // 1. DECLARED_SERVICES must be strictly sorted and match hos_catalog::SERVICES 1:1.
         for pair in DECLARED_SERVICES.windows(2) {
@@ -656,16 +652,10 @@ mod tests {
         ));
         let registered_names = [
             "fsp-srv", "set:sys", "set", "time:u", "time:a", "time:s", "appletOE", "appletAE",
-            "hid", "apm", "vi:u", "vi:s", "vi:m", "nvdrv", "nvdrv:a", "nvdrv:s", "nvdrv:t",
+            "hid", "apm", "apm:sys", "vi:u", "vi:s", "vi:m", "nvdrv", "nvdrv:a", "nvdrv:s",
+            "nvdrv:t",
         ];
-        // Plus "apm:sys" sharing ApmState with "apm".
-        assert_eq!(reg.len(), registered_names.len() + 1);
-        assert_eq!(
-            reg.create("apm:sys")
-                .expect("apm:sys factory")
-                .service_name(),
-            "apm:sys"
-        );
+        assert_eq!(reg.len(), registered_names.len());
         for name in registered_names {
             assert_eq!(service_status(name), ServiceSupportStatus::Implemented);
             let handler = reg.create(name).expect("registered service factory");
@@ -711,6 +701,7 @@ mod tests {
             ("hid::IAppletResource", hid::HID_APPLET_RESOURCE_COMMANDS),
             ("apm::IManager", stubs::APM_MANAGER_COMMANDS),
             ("apm::ISession", stubs::APM_SESSION_COMMANDS),
+            ("apm:sys::ISystemManager", stubs::APM_SYS_COMMANDS),
             (
                 "vi::IApplicationRootService",
                 vi::VI_APPLICATION_ROOT_COMMANDS,

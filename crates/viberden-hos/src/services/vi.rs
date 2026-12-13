@@ -1355,10 +1355,7 @@ impl ViState {
         }
         let mut signaled = 0usize;
         for &handle in &self.vsync_events {
-            if let Ok(obj) = kernel.objects_mut().get_mut(handle)
-                && let Some(ev) = obj.as_event_mut()
-            {
-                ev.signaled = true;
+            if kernel.signal_event_object(handle).is_ok() {
                 signaled = signaled.saturating_add(1);
             }
         }

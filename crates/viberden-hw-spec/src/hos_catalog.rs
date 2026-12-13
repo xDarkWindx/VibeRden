@@ -329,6 +329,12 @@ const APM_SESSION_CMDS: &[CommandCatalogEntry] = &[
     cmd!(2, "SetCpuOverclockEnabled"),
 ];
 
+const APM_SYS_MANAGER_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(1, "GetPerformanceEvent"),
+    cmd!(6, "SetCpuBoostMode"),
+    cmd!(7, "GetCurrentPerformanceConfiguration"),
+];
+
 const APPLET_AE_ALL_SYSTEM_PROXIES_CMDS: &[CommandCatalogEntry] = &[
     cmd!(100, "OpenSystemAppletProxy"),
     cmd!(110, "OpenSystemAppletProxyEx"),
@@ -973,6 +979,11 @@ pub const SERVICES: &[ServiceCatalogEntry] = &[
         tipc_interface: None,
     },
     ServiceCatalogEntry {
+        name: "apm:sys",
+        root_interface: "apm:sys::ISystemManager",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
         name: "appletAE",
         root_interface: "appletAE::IAllSystemAppletProxiesService",
         tipc_interface: None,
@@ -1129,6 +1140,10 @@ pub const INTERFACES: &[InterfaceCatalogEntry] = &[
     InterfaceCatalogEntry {
         interface: "apm::ISession",
         commands: APM_SESSION_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "apm:sys::ISystemManager",
+        commands: APM_SYS_MANAGER_CMDS,
     },
     InterfaceCatalogEntry {
         interface: "appletAE::IAllSystemAppletProxiesService",

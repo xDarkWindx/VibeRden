@@ -917,6 +917,12 @@ impl KernelState {
         Ok(obj_h)
     }
 
+    /// Signals a [`KEvent`] kernel object by internal handle and immediately wakes any thread
+    /// blocked in `WaitSynchronization` on it.
+    pub fn signal_event_object(&mut self, handle: KernelObjectHandle) -> Result<(), ResultCode> {
+        self.scheduler.signal_event(&mut self.objects, handle)
+    }
+
     /// Creates a new unowned/transferred [`KSharedMemory`] kernel object in the object store
     /// without inserting a guest handle. Reclaimed automatically once its last guest handle closes.
     pub fn create_shared_memory_object(

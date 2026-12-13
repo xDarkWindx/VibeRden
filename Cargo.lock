@@ -274,6 +274,7 @@ dependencies = [
  "viberden-hos",
  "viberden-host-mem",
  "viberden-hw-spec",
+ "viberden-memory-model",
  "viberden-policy",
  "viberden-types",
 ]

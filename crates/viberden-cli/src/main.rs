@@ -5,6 +5,7 @@
 mod args;
 pub(crate) mod host_sd_fs;
 mod replay;
+mod run;
 
 use std::env;
 use std::io::{self, Write};
@@ -25,26 +26,7 @@ pub(crate) fn run_cli(
         Ok(CliCommand::Help) => Ok(String::from(usage())),
         Ok(CliCommand::BuildInfo) => Ok(format_build_info_line()),
         Ok(CliCommand::Replay(replay_args)) => run_replay(&replay_args, env_policy),
-        Ok(CliCommand::Run(run_args)) => match run_args
-            .sd_dir
-            .as_deref()
-            .map(host_sd_fs::HostSdFs::new)
-            .transpose()
-        {
-            Ok(sd) => {
-                let sd_root = sd.as_ref().map(|fs| fs.root().display().to_string());
-                Err(format!(
-                    "`run` execution wired in Wave 3 (nro={}, cpu={}, platform={:?}, max_steps={}, sd_dir={sd_root:?}, argv={:?}, json={})",
-                    run_args.nro_path.display(),
-                    run_args.cpu.as_str(),
-                    run_args.platform,
-                    run_args.max_steps,
-                    run_args.argv,
-                    run_args.json,
-                ))
-            }
-            Err(e) => Err(format!("invalid `--sd-dir`: {e}")),
-        },
+        Ok(CliCommand::Run(run_args)) => run::run_nro(&run_args, env_policy),
         Ok(CliCommand::Inspect(inspect_args)) => Err(format!(
             "`inspect` execution wired in Wave 3 (path={}, json={})",
             inspect_args.path.display(),
@@ -202,7 +184,7 @@ mod tests {
         assert_ne!(err, b"");
         assert!(!out_dir.exists());
 
-        // `run` and `inspect` fail closed with clear Wave 3 error until wired.
+        // `run` fails closed on missing NRO file and invalid `--sd-dir`.
         err.clear();
         assert_eq!(
             run_cli(
@@ -213,7 +195,7 @@ mod tests {
             ),
             ExitCode::FAILURE
         );
-        assert!(String::from_utf8_lossy(&err).contains("Wave 3"));
+        assert!(String::from_utf8_lossy(&err).contains("failed to open NRO"));
 
         err.clear();
         assert_eq!(

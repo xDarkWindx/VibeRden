@@ -1763,3 +1763,38 @@ fn typed_fragment_color_outputs_uint_and_sint_validate_with_spirv_val() {
     assert_ne!(res_unsigned.cache_key, res_mixed.cache_key);
     assert_ne!(res_signed.cache_key, res_mixed.cache_key);
 }
+
+#[test]
+fn spirv_val_validates_f2i_ftz_all_rounding_modes_signed_and_unsigned() {
+    let cfg = TranslateConfig::default();
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    let f2i_ftz = |dst: u64, src: u64, signed: bool, rmode: u64| {
+        (0x5CB0u64 << 48)
+            | (1u64 << 44) // FTZ
+            | ((rmode & 3) << 39)
+            | (u64::from(signed) << 12)
+            | (2u64 << 10)
+            | (2u64 << 8)
+            | PRED_PT
+            | (src << 20)
+            | dst
+    };
+    let stream = build_stream(
+        fs_hdr,
+        &[
+            enc_mov32i(1, 0x0000_0001), // smallest positive subnormal f32
+            enc_mov32i(2, 0x807F_FFFF), // largest magnitude negative subnormal f32
+            f2i_ftz(0, 1, true, 0),     // S32 RoundEven
+            f2i_ftz(0, 2, true, 1),     // S32 Floor
+            f2i_ftz(0, 1, true, 2),     // S32 Ceil
+            f2i_ftz(0, 2, true, 3),     // S32 Trunc
+            f2i_ftz(0, 1, false, 0),    // U32 RoundEven
+            f2i_ftz(0, 2, false, 1),    // U32 Floor
+            f2i_ftz(0, 1, false, 2),    // U32 Ceil
+            f2i_ftz(0, 2, false, 3),    // U32 Trunc
+            enc_exit(),
+        ],
+    );
+    let res = translate_maxwell_to_spirv(&stream, &cfg).unwrap();
+    assert_spirv_val_ok("w13_c1_f2i_ftz_all_rounding_modes", &res.spirv);
+}

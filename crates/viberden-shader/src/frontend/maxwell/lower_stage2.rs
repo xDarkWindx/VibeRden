@@ -565,17 +565,45 @@ impl LowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let dst_fmt = (raw >> 8) & 3;
         let src_fmt = (raw >> 10) & 3;
-        if ((raw >> 44) & 1) != 0 || ((raw >> 47) & 1) != 0 || dst_fmt != 2 || src_fmt != 2 {
+        if ((raw >> 47) & 1) != 0 || dst_fmt != 2 || src_fmt != 2 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "F2I FTZ, CC, or non-32-bit width not supported",
+                detail: "F2I CC or non-32-bit width not supported",
             });
         }
         let dest = reg_field(raw, 0);
         let is_signed = ((raw >> 12) & 1) != 0;
+        let ftz = ((raw >> 44) & 1) != 0;
         let abs = ((raw >> 45) & 1) != 0;
         let neg = ((raw >> 49) & 1) != 0;
         let op_a = self.apply_fp_mods(src, abs, neg);
+        let op_a = if ftz {
+            let raw_bits = self.emit(Some(IrType::U32), Inst::BitcastF32ToU32(op_a));
+            let abs_mask = self.const_u32(0x7FFF_FFFF);
+            let abs_bits = self.emit(Some(IrType::U32), Inst::BitAnd(raw_bits, abs_mask));
+            let min_normal = self.const_u32(0x0080_0000);
+            let is_subnormal = self.emit(
+                Some(IrType::U1),
+                Inst::CmpU32 {
+                    op: CmpOp::Lt,
+                    signed: false,
+                    lhs: abs_bits,
+                    rhs: min_normal,
+                },
+            );
+            let zero_f = self.const_f32(0.0f32);
+            self.emit(
+                Some(IrType::F32),
+                Inst::Select {
+                    cond: is_subnormal,
+                    if_true: zero_f,
+                    if_false: op_a,
+                    ty: IrType::F32,
+                },
+            )
+        } else {
+            op_a
+        };
         let rounded = match (raw >> 39) & 3 {
             0 => self.emit(Some(IrType::F32), Inst::FRoundEven(op_a)),
             1 => self.emit(Some(IrType::F32), Inst::FFloor(op_a)),
@@ -1960,7 +1988,6 @@ mod tests {
             (0x5CB8u64 << 48) | PT | (1u64 << 10) | (2u64 << 8),
             (0x5CB8u64 << 48) | PT | (2u64 << 10) | (1u64 << 8),
             (0x5CB8u64 << 48) | (1u64 << 41) | PT | (2u64 << 10) | (2u64 << 8),
-            (0x5CB0u64 << 48) | (1u64 << 44) | PT | (2u64 << 10) | (2u64 << 8),
             (0x5CB0u64 << 48) | (1u64 << 47) | PT | (2u64 << 10) | (2u64 << 8),
             (0x5CB0u64 << 48) | PT | (1u64 << 10) | (2u64 << 8),
             (0x5CB0u64 << 48) | PT | (2u64 << 10) | (1u64 << 8),
@@ -2089,6 +2116,76 @@ mod tests {
             }
         )));
         assert!(ui.iter().any(|i| matches!(i, Inst::ConstU32(0xFFFF_FFFF))));
+    }
+
+    #[test]
+    fn stage2_f2i_ftz_flushes_subnormals_before_rounding() {
+        use crate::ir::{CmpOp, IrType};
+        let base_f2i = (0x5CB0u64 << 48) | (2u64 << 10) | (2u64 << 8) | PT;
+        let no_ftz = lower_fs(&[base_f2i, EXIT]).unwrap();
+        assert!(
+            !no_ftz
+                .iter()
+                .any(|i| matches!(i, Inst::ConstU32(0x0080_0000)))
+        );
+        assert!(!no_ftz.iter().any(|i| matches!(i, Inst::BitAnd(_, _))));
+        assert!(!no_ftz.iter().any(|i| matches!(
+            i,
+            Inst::CmpU32 {
+                op: CmpOp::Lt,
+                signed: false,
+                ..
+            }
+        )));
+
+        let ftz_f2i = base_f2i | (1u64 << 44);
+        let with_ftz = lower_fs(&[ftz_f2i, EXIT]).unwrap();
+        let bitcast_pos = with_ftz
+            .iter()
+            .position(|i| matches!(i, Inst::BitcastF32ToU32(_)))
+            .expect("expected BitcastF32ToU32 for F2I.FTZ");
+        let bitand_pos = with_ftz
+            .iter()
+            .position(|i| matches!(i, Inst::BitAnd(_, _)))
+            .expect("expected BitAnd(0x7FFF_FFFF) for F2I.FTZ");
+        let cmp_pos = with_ftz
+            .iter()
+            .position(|i| {
+                matches!(
+                    i,
+                    Inst::CmpU32 {
+                        op: CmpOp::Lt,
+                        signed: false,
+                        ..
+                    }
+                )
+            })
+            .expect("expected unsigned CmpU32::Lt for F2I.FTZ");
+        let round_pos = with_ftz
+            .iter()
+            .position(|i| matches!(i, Inst::FRoundEven(_)))
+            .expect("expected FRoundEven");
+        assert!(
+            with_ftz
+                .iter()
+                .any(|i| matches!(i, Inst::ConstU32(0x7FFF_FFFF)))
+        );
+        assert!(
+            with_ftz
+                .iter()
+                .any(|i| matches!(i, Inst::ConstU32(0x0080_0000)))
+        );
+        assert!(bitcast_pos < bitand_pos);
+        assert!(bitand_pos < cmp_pos);
+        assert!(cmp_pos < round_pos);
+        // Select flushing subnormal to 0.0 must precede rounding.
+        assert!(with_ftz[cmp_pos..round_pos].iter().any(|i| matches!(
+            i,
+            Inst::Select {
+                ty: IrType::F32,
+                ..
+            }
+        )));
     }
 
     #[test]

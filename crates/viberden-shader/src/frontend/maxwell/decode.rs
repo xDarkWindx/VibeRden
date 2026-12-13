@@ -141,6 +141,15 @@ pub enum MaxwellOpcode {
     Tld,
 }
 
+impl MaxwellOpcode {
+    /// Returns `true` for Maxwell `SM_53` opcodes that do not carry a guard predicate in bits
+    /// `[19:16]` (`PBK`, `SSY`, `PCNT` per `Vibeden control_flow.cpp:333-339`).
+    #[must_use]
+    pub const fn is_unpredicated(self) -> bool {
+        matches!(self, Self::Pbk | Self::Ssy | Self::Pcnt)
+    }
+}
+
 /// Decoded Maxwell `SM_53` instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MaxwellInsn {
@@ -258,11 +267,16 @@ pub fn decode_instruction(offset: u32, raw: u64) -> Result<MaxwellInsn, ShaderEr
     let top16 = u16::try_from(raw >> 48).unwrap_or(0);
     for &(mask, value, opcode) in OPCODE_TABLE {
         if (top16 & mask) == value {
+            let pred = if opcode.is_unpredicated() {
+                MaxwellPredicate::PT
+            } else {
+                MaxwellPredicate::from_insn(raw)
+            };
             return Ok(MaxwellInsn {
                 offset,
                 raw,
                 opcode,
-                pred: MaxwellPredicate::from_insn(raw),
+                pred,
             });
         }
     }
@@ -276,6 +290,18 @@ mod tests {
     #[test]
     fn decode_recognizes_all_table_entries_and_predicates() {
         for &(mask, value, expected) in OPCODE_TABLE {
+            if expected.is_unpredicated() {
+                for pbits in [0x0u64, 0xBu64, 0xFu64] {
+                    let raw = (u64::from(value) << 48) | (pbits << 16);
+                    let decoded = decode_instruction(0x08, raw).unwrap();
+                    assert_eq!(
+                        decoded.opcode, expected,
+                        "mask=0x{mask:04x} val=0x{value:04x}"
+                    );
+                    assert_eq!(decoded.pred, MaxwellPredicate::PT);
+                }
+                continue;
+            }
             // Set predicate to @!P3 (negated=true -> 8, index=3 -> 0xB << 16).
             let raw = (u64::from(value) << 48) | (0x0Bu64 << 16);
             let decoded = decode_instruction(0x08, raw).unwrap();

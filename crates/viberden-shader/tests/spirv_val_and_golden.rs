@@ -1805,9 +1805,9 @@ fn spirv_val_validates_general_cfg_pbk_ssy_pcnt_loops_and_switch() {
         let off24 = u64::from(rel.cast_unsigned() & 0x00FF_FFFF);
         with_pred((op12 << 48) | (off24 << 20) | 0x0F, p, neg)
     };
-    let enc_pbk = |rel: i32| enc_rel(0xE2A0, rel, 7, false);
-    let enc_ssy = |rel: i32| enc_rel(0xE290, rel, 7, false);
-    let enc_pcnt = |rel: i32| enc_rel(0xE2B0, rel, 7, false);
+    let enc_pbk = |rel: i32| enc_rel(0xE2A0, rel, 0, false);
+    let enc_ssy = |rel: i32| enc_rel(0xE290, rel, 0, false);
+    let enc_pcnt = |rel: i32| enc_rel(0xE2B0, rel, 0, false);
     let enc_brk = |p: u8, neg: bool| with_pred((0xE340u64 << 48) | 0x0F, p, neg);
     let enc_cont = |p: u8, neg: bool| with_pred((0xE350u64 << 48) | 0x0F, p, neg);
     let enc_sync = |p: u8, neg: bool| with_pred((0xF0F8u64 << 48) | 0x0F, p, neg);

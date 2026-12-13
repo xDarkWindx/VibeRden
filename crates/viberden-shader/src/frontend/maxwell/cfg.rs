@@ -340,12 +340,6 @@ impl CfgDiscoverer<'_> {
         let next_idx = idx.saturating_add(1);
         match opcode {
             MaxwellOpcode::Pbk | MaxwellOpcode::Ssy | MaxwellOpcode::Pcnt => {
-                if !pred.is_always_true() {
-                    return Err(ShaderError::UnsupportedFeature {
-                        offset: word.offset,
-                        detail: "predicated PBK/SSY/PCNT not supported",
-                    });
-                }
                 let target_idx = compute_branch_target(word, self.offset_to_idx)?;
                 if stack.len() >= MAX_CONV_STACK_DEPTH {
                     return Err(ShaderError::UnsupportedFeature {
@@ -770,15 +764,15 @@ mod tests {
     }
 
     fn enc_pbk(rel: i32) -> u64 {
-        enc_rel(0xE2A0, rel, 7, false)
+        enc_rel(0xE2A0, rel, 0, false)
     }
 
     fn enc_ssy(rel: i32) -> u64 {
-        enc_rel(0xE290, rel, 7, false)
+        enc_rel(0xE290, rel, 0, false)
     }
 
     fn enc_pcnt(rel: i32) -> u64 {
-        enc_rel(0xE2B0, rel, 7, false)
+        enc_rel(0xE2B0, rel, 0, false)
     }
 
     fn enc_brk(p: u8, neg: bool) -> u64 {
@@ -909,16 +903,16 @@ mod tests {
         let r_align = lower_maxwell(&hdr, &sched_align, &cfg).unwrap();
         assert_ne!(r_align.program.locals.len(), 0);
 
-        // 5. flow_test == 0x00 (never taken) on BRA/BRK/EXIT/KIL, @!PT skip, conditional EXIT & KIL,
-        // unconditional KIL, and implicit return at end of stream.
+        // 5. flow_test == 0x00 (never taken) on BRA/BRK/EXIT/KIL, @!PT skip on BRA, conditional
+        // EXIT & KIL, unconditional KIL, and implicit return at end of stream.
         let bra_never = (0xE240u64 << 48) | PT; // flow_test = 0
         let break_never = (0xE340u64 << 48) | PT;
         let exit_never = (0xE300u64 << 48) | PT;
         let kil_never = (0xE330u64 << 48) | PT;
-        let pbk_never = pred(enc_pbk(0), 7, true); // @!PT skipped
+        let bra_pred_false = pred(enc_bra(0, 7, false), 7, true); // @!PT skipped
         let misc = pack_bundles(&[
             bra_never,
-            pbk_never,
+            bra_pred_false,
             break_never,
             exit_never,
             kil_never,
@@ -936,6 +930,22 @@ mod tests {
                 .skip(1)
                 .any(|b| { b.insts.iter().any(|n| matches!(n.inst, Inst::ConstU32(7))) })
         );
+
+        // PBK/SSY/PCNT are unpredicated: bits [19:16] == 0x0 AND 0xF both execute unconditionally.
+        for pbits in [0x0u64, 0xFu64] {
+            for (push_op, pop_insn) in [
+                (0xE2A0u64, enc_brk(7, false)),
+                (0xE290u64, enc_sync(7, false)),
+                (0xE2B0u64, enc_cont(7, false)),
+            ] {
+                let push = (push_op << 48) | (8u64 << 20) | (pbits << 16);
+                let prog = pack_bundles(&[push, pop_insn, enc_exit(7, false)]);
+                assert!(
+                    lower_maxwell(&hdr, &prog, &cfg).is_ok(),
+                    "push_op=0x{push_op:04x} pbits=0x{pbits:x}"
+                );
+            }
+        }
 
         // Conditional BRA at end of stream (slot 2 of 3-word bundle) exercises intern_fallthrough -> None.
         let end_cond = pack_bundles(&[enc_pbk(0), enc_nop(), enc_bra(-8, 0, false)]);
@@ -989,18 +999,6 @@ mod tests {
         for pop in [enc_brk(7, false), enc_sync(7, false), enc_cont(7, false)] {
             assert!(matches!(
                 lower_maxwell(&hdr, &pack_bundles(&[pop, enc_exit(7, false)]), &cfg),
-                Err(ShaderError::UnsupportedFeature { .. })
-            ));
-        }
-
-        // Predicated PBK / SSY / PCNT.
-        for push in [
-            pred(enc_pbk(8), 0, false),
-            pred(enc_ssy(8), 0, false),
-            pred(enc_pcnt(8), 0, false),
-        ] {
-            assert!(matches!(
-                lower_maxwell(&hdr, &pack_bundles(&[push, enc_exit(7, false)]), &cfg),
                 Err(ShaderError::UnsupportedFeature { .. })
             ));
         }

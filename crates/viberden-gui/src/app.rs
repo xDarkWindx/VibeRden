@@ -1,0 +1,467 @@
+//! Main `eframe::App` state machine wiring theme resolution, EmuAmp/standard views, and runner.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use eframe::egui::{self, Color32, Stroke, Visuals};
+use viberden_theme::{
+    GuiSettings, ResolvedLibrary, ResolvedOverlay, ResolvedUi, ThemeCatalog, resolve_library,
+    resolve_overlay, resolve_ui,
+};
+
+use crate::assets::{ThemeAssetCache, load_theme_catalog};
+use crate::emuamp_view::{EmuAmpCommand, EmuAmpPanelState, show_emuamp_view};
+use crate::library::{GameEntry, scan_game_dirs};
+use crate::nine_slice::to_color32;
+use crate::overlay_view::show_floating_overlay;
+use crate::runner::{CliRunner, load_settings_from, save_settings_to, settings_file_path};
+use crate::settings_ui::{show_settings_window, sync_linked_layers, ui_palette_choices};
+use crate::standard_view::{StandardCommand, show_standard_view};
+
+/// Top-level VibeRden desktop GUI application.
+pub(crate) struct VibeRdenApp {
+    settings: GuiSettings,
+    settings_path: PathBuf,
+    catalog: ThemeCatalog,
+    assets: ThemeAssetCache,
+    games: Vec<GameEntry>,
+    selected_idx: Option<usize>,
+    search: String,
+    runner: CliRunner,
+    emuamp_panels: EmuAmpPanelState,
+    settings_open: bool,
+    fullscreen: bool,
+    status_banner: Option<String>,
+    diagnostics: Vec<String>,
+}
+
+impl std::fmt::Debug for VibeRdenApp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VibeRdenApp")
+            .field("ui_theme", &self.settings.ui_theme)
+            .field("ui_palette", &self.settings.ui_palette)
+            .field("games", &self.games.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl VibeRdenApp {
+    /// Creates and initializes the GUI application, discovering themes, fonts, and saved settings.
+    #[must_use]
+    pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let settings_path = settings_file_path();
+        let (mut settings, load_err) = load_settings_from(&settings_path);
+        let catalog = load_theme_catalog(settings.custom_themes_dir.as_deref());
+
+        // Fall back gracefully if a saved theme is no longer present.
+        if catalog.get(&settings.ui_theme).is_none() {
+            settings.ui_theme = if catalog.get("emuamp").is_some() {
+                String::from("emuamp")
+            } else {
+                String::from("classic")
+            };
+            sync_linked_layers(&mut settings, &catalog);
+        }
+
+        let mut assets = ThemeAssetCache::default();
+        assets.register_catalog_fonts(&cc.egui_ctx, &catalog);
+
+        let (games, lib_diags) = scan_game_dirs(&settings.game_dirs);
+        let mut diagnostics: Vec<String> = catalog
+            .diagnostics
+            .iter()
+            .map(|d| format!("{}: {}", d.path.display(), d.message))
+            .collect();
+        diagnostics.extend(lib_diags);
+        diagnostics.extend(assets.diagnostics.iter().cloned());
+
+        Self {
+            settings,
+            settings_path,
+            catalog,
+            assets,
+            games,
+            selected_idx: None,
+            search: String::new(),
+            runner: CliRunner::default(),
+            emuamp_panels: EmuAmpPanelState::default(),
+            settings_open: false,
+            fullscreen: false,
+            status_banner: load_err,
+            diagnostics,
+        }
+    }
+
+    fn persist_settings(&mut self) {
+        if let Err(err) = save_settings_to(&self.settings_path, &self.settings) {
+            self.status_banner = Some(err);
+        } else {
+            self.status_banner = None;
+        }
+    }
+
+    fn reload_themes(&mut self, ctx: &egui::Context) {
+        self.catalog = load_theme_catalog(self.settings.custom_themes_dir.as_deref());
+        self.assets.register_catalog_fonts(ctx, &self.catalog);
+        self.diagnostics = self
+            .catalog
+            .diagnostics
+            .iter()
+            .map(|d| format!("{}: {}", d.path.display(), d.message))
+            .collect();
+        self.diagnostics
+            .extend(self.assets.diagnostics.iter().cloned());
+    }
+
+    fn rescan_library(&mut self) {
+        let (games, diags) = scan_game_dirs(&self.settings.game_dirs);
+        self.games = games;
+        self.diagnostics.extend(diags);
+    }
+
+    fn open_file_and_run(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Switch Homebrew (.nro)", &["nro"])
+            .pick_file()
+        {
+            let title = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Homebrew")
+                .to_owned();
+            self.settings.last_file = Some(path.to_string_lossy().into_owned());
+            self.persist_settings();
+            self.runner.launch(title, &path, &self.settings);
+        }
+    }
+
+    fn add_folder_dialog(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            let s = dir.to_string_lossy().into_owned();
+            if !self.settings.game_dirs.contains(&s) {
+                self.settings.game_dirs.push(s);
+                self.persist_settings();
+                self.rescan_library();
+            }
+        }
+    }
+
+    fn cycle_ui_theme(&mut self) {
+        let ids: Vec<String> = self
+            .catalog
+            .ui_packages()
+            .map(|p| p.manifest.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let next_idx = ids
+            .iter()
+            .position(|id| id == &self.settings.ui_theme)
+            .map_or(0, |i| next_wrapping_index(i, ids.len()));
+        if let Some(next_id) = ids.get(next_idx) {
+            self.settings.ui_theme.clone_from(next_id);
+            sync_linked_layers(&mut self.settings, &self.catalog);
+            self.persist_settings();
+        }
+    }
+
+    fn cycle_ui_palette(&mut self) {
+        let Some(choices) = ui_palette_choices(&self.catalog, &self.settings.ui_theme) else {
+            return;
+        };
+        if choices.is_empty() {
+            return;
+        }
+        let next_idx = choices
+            .iter()
+            .position(|(id, _)| id == &self.settings.ui_palette)
+            .map_or(0, |i| next_wrapping_index(i, choices.len()));
+        if let Some((next_id, _)) = choices.get(next_idx) {
+            self.settings.ui_palette.clone_from(next_id);
+            if self.settings.overlay_theme == self.settings.ui_theme {
+                self.settings.overlay_palette.clone_from(next_id);
+            }
+            self.persist_settings();
+        }
+    }
+
+    fn cycle_overlay_theme(&mut self) {
+        let ids: Vec<String> = self
+            .catalog
+            .overlay_packages()
+            .map(|p| p.manifest.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let next_idx = ids
+            .iter()
+            .position(|id| id == &self.settings.overlay_theme)
+            .map_or(0, |i| next_wrapping_index(i, ids.len()));
+        if let Some(next_id) = ids.get(next_idx) {
+            self.settings.overlay_theme.clone_from(next_id);
+            if let Some(def) = crate::settings_ui::first_overlay_palette_default(
+                &self.catalog,
+                &self.settings.overlay_theme,
+            ) {
+                self.settings.overlay_palette = def;
+            }
+            self.persist_settings();
+        }
+    }
+
+    fn resolve_active_layers(
+        &self,
+        viewport_w: u16,
+        viewport_h: u16,
+    ) -> (ResolvedUi, ResolvedLibrary, ResolvedOverlay) {
+        let ui_pkg = self
+            .catalog
+            .get(&self.settings.ui_theme)
+            .filter(|p| p.manifest.ui.is_some())
+            .or_else(|| self.catalog.get("classic"));
+        let lib_pkg = self
+            .catalog
+            .get(&self.settings.library_theme)
+            .filter(|p| p.manifest.library.is_some())
+            .or(ui_pkg)
+            .or_else(|| self.catalog.get("classic"));
+        let ov_pkg = self
+            .catalog
+            .get(&self.settings.overlay_theme)
+            .filter(|p| p.manifest.overlay.is_some())
+            .or_else(|| self.catalog.get("overlay-padrao"));
+
+        let ui_opts = build_option_map(
+            ui_pkg
+                .and_then(|p| p.manifest.ui.as_ref())
+                .and_then(|u| u.options.first()),
+            &self.settings.ui_palette,
+        );
+        let lib_opts = build_option_map(
+            lib_pkg
+                .and_then(|p| p.manifest.library.as_ref())
+                .and_then(|l| l.options.first()),
+            &self.settings.ui_palette,
+        );
+        let ov_opts = build_overlay_option_map(
+            ov_pkg
+                .and_then(|p| p.manifest.overlay.as_ref())
+                .and_then(|o| o.options.first()),
+            &self.settings.overlay_palette,
+        );
+
+        let ui_res = ui_pkg
+            .and_then(|p| resolve_ui(&p.manifest, None, &ui_opts, viewport_w, viewport_h).ok())
+            .unwrap_or_else(|| ResolvedUi {
+                theme_id: String::from("classic"),
+                style: viberden_theme::ThemeStyle::default(),
+                layout: None,
+                native_status_bar: true,
+                native_menu_bar: true,
+                native_frame: true,
+            });
+        let lib_res = lib_pkg
+            .and_then(|p| {
+                resolve_library(&p.manifest, None, &lib_opts, viewport_w, viewport_h).ok()
+            })
+            .unwrap_or_else(|| ResolvedLibrary {
+                theme_id: String::from("classic"),
+                style: viberden_theme::ThemeStyle::default(),
+                layout: None,
+            });
+        let ov_res = ov_pkg
+            .and_then(|p| resolve_overlay(&p.manifest, None, &ov_opts).ok())
+            .unwrap_or_else(|| ResolvedOverlay {
+                theme_id: String::from("overlay-padrao"),
+                blocks: vec![
+                    viberden_theme::OverlayBlock::Fps,
+                    viberden_theme::OverlayBlock::Frametime,
+                ],
+                columns: 1,
+                graph_position: viberden_theme::GraphPosition::Inline,
+                anchor: viberden_theme::OverlayAnchor::TopLeft,
+                margin: 10,
+                scale: 1.0,
+                font: None,
+                style: viberden_theme::OverlayStyle::default(),
+            });
+        (ui_res, lib_res, ov_res)
+    }
+}
+
+impl eframe::App for VibeRdenApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.runner.poll();
+        if self.runner.is_running() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+
+        let screen = ctx.screen_rect();
+        let vw = f32_to_u16_clamped(screen.width());
+        let vh = f32_to_u16_clamped(screen.height());
+        let (ui_res, lib_res, ov_res) = self.resolve_active_layers(vw, vh);
+        apply_egui_visuals(ctx, &ui_res);
+
+        if self.settings.ui_theme == "emuamp"
+            && let Some(emu_pkg) = self.catalog.get("emuamp").cloned()
+        {
+            let commands = show_emuamp_view(
+                ctx,
+                &emu_pkg,
+                &ui_res,
+                &lib_res,
+                &ov_res,
+                &mut self.assets,
+                &self.settings,
+                &mut self.emuamp_panels,
+                &self.games,
+                &mut self.selected_idx,
+                &mut self.search,
+                &self.runner,
+                self.status_banner.as_deref(),
+            );
+            for cmd in commands {
+                match cmd {
+                    EmuAmpCommand::OpenFile => self.open_file_and_run(),
+                    EmuAmpCommand::ToggleFullscreen => {
+                        self.fullscreen = !self.fullscreen;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                    }
+                    EmuAmpCommand::RestartGame => self.runner.restart(&self.settings),
+                    EmuAmpCommand::StopGame => self.runner.stop(),
+                    EmuAmpCommand::OpenSettings => self.settings_open = true,
+                    EmuAmpCommand::CycleTheme => self.cycle_ui_theme(),
+                    EmuAmpCommand::CyclePalette => self.cycle_ui_palette(),
+                    EmuAmpCommand::CycleOverlay => self.cycle_overlay_theme(),
+                    EmuAmpCommand::AddFolder => self.add_folder_dialog(),
+                    EmuAmpCommand::LaunchIndex(idx) => {
+                        if let Some(game) = self.games.get(idx).cloned() {
+                            self.runner.launch(game.title, &game.path, &self.settings);
+                        }
+                    }
+                }
+            }
+        } else {
+            let commands = show_standard_view(
+                ctx,
+                &mut self.settings,
+                &self.catalog,
+                &ui_res,
+                &lib_res,
+                &self.games,
+                &mut self.selected_idx,
+                &mut self.search,
+                &self.runner,
+                self.status_banner.as_deref(),
+            );
+            for cmd in commands {
+                match cmd {
+                    StandardCommand::SaveSettings => self.persist_settings(),
+                    StandardCommand::OpenFile => self.open_file_and_run(),
+                    StandardCommand::AddFolder => self.add_folder_dialog(),
+                    StandardCommand::OpenSettings => self.settings_open = true,
+                    StandardCommand::StopGame => self.runner.stop(),
+                    StandardCommand::RestartGame => self.runner.restart(&self.settings),
+                    StandardCommand::LaunchIndex(idx) => {
+                        if let Some(game) = self.games.get(idx).cloned() {
+                            self.runner.launch(game.title, &game.path, &self.settings);
+                        }
+                    }
+                }
+            }
+            if self.settings.show_overlay {
+                show_floating_overlay(
+                    ctx,
+                    &ov_res,
+                    &self.assets,
+                    self.runner.elapsed_secs(),
+                    self.runner.is_running(),
+                );
+            }
+        }
+
+        let cfg_act = show_settings_window(
+            ctx,
+            &mut self.settings_open,
+            &mut self.settings,
+            &self.catalog,
+            &self.diagnostics,
+        );
+        if cfg_act.save_settings {
+            self.persist_settings();
+        }
+        if cfg_act.reload_themes {
+            self.reload_themes(ctx);
+        }
+        if cfg_act.rescan_library {
+            self.rescan_library();
+        }
+    }
+}
+
+fn build_option_map(
+    group: Option<&viberden_theme::OptionGroup>,
+    selected: &str,
+) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if let Some(g) = group {
+        map.insert(g.id.clone(), selected.to_owned());
+    }
+    map
+}
+
+fn build_overlay_option_map(
+    group: Option<&viberden_theme::OverlayOptionGroup>,
+    selected: &str,
+) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if let Some(g) = group {
+        map.insert(g.id.clone(), selected.to_owned());
+    }
+    map
+}
+
+fn apply_egui_visuals(ctx: &egui::Context, ui_res: &ResolvedUi) {
+    let surface = ui_res
+        .style
+        .surface
+        .map_or(Color32::from_rgb(20, 23, 29), to_color32);
+    let is_light = u16::from(surface.r())
+        .saturating_add(u16::from(surface.g()))
+        .saturating_add(u16::from(surface.b()))
+        > 384;
+    let mut visuals = if is_light {
+        Visuals::light()
+    } else {
+        Visuals::dark()
+    };
+    visuals.panel_fill = surface;
+    visuals.window_fill = ui_res.style.surface_alt.map_or(surface, to_color32);
+    if let Some(text) = ui_res.style.text {
+        visuals.override_text_color = Some(to_color32(text));
+    }
+    if let Some(accent) = ui_res.style.accent {
+        visuals.selection.bg_fill = to_color32(accent);
+    }
+    if let Some(border) = ui_res.style.border {
+        visuals.window_stroke = Stroke::new(1.0_f32, to_color32(border));
+    }
+    ctx.set_visuals(visuals);
+}
+
+const fn next_wrapping_index(current: usize, len: usize) -> usize {
+    let next = current.saturating_add(1);
+    if next < len { next } else { 0 }
+}
+
+fn f32_to_u16_clamped(val: f32) -> u16 {
+    if !val.is_finite() || val <= 1.0 {
+        return 1;
+    }
+    if val >= f32::from(u16::MAX) {
+        return u16::MAX;
+    }
+    format!("{val:.0}").parse::<u16>().unwrap_or(1280)
+}

@@ -3716,21 +3716,25 @@ mod tests {
         let mut host = MockHost::new();
         let mut ipc = MockIpc::default();
         let mut tls_alloc = TlsSlotAllocator::with_initial_page(tls_va, 1);
-
         let mut ctx = CpuContext::default();
-        let out = handle_svc(
-            u16::from(SvcId::CreateEvent.as_u8()),
-            main_h,
-            tls_va,
-            &mut ctx,
-            &mut kernel,
-            &mut mem,
-            &mut host,
-            &mut ipc,
-            &mut tls_alloc,
-            false,
-        )
-        .unwrap();
+
+        let mut invoke = |svc: SvcId, ctx: &mut CpuContext, mem: &mut MockMemory| {
+            handle_svc(
+                u16::from(svc.as_u8()),
+                main_h,
+                tls_va,
+                ctx,
+                &mut kernel,
+                mem,
+                &mut host,
+                &mut ipc,
+                &mut tls_alloc,
+                false,
+            )
+            .unwrap()
+        };
+
+        let out = invoke(SvcId::CreateEvent, &mut ctx, &mut mem);
         assert_eq!(out, SvcOutcome::Continue);
         assert_eq!(ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
         let write_h = u32::try_from(ctx.x[1]).unwrap();
@@ -3741,19 +3745,7 @@ mod tests {
 
         // Signal via write_h, then WaitSynchronization via read_h returns SUCCESS + index 0.
         ctx.x[0] = u64::from(write_h);
-        handle_svc(
-            u16::from(SvcId::SignalEvent.as_u8()),
-            main_h,
-            tls_va,
-            &mut ctx,
-            &mut kernel,
-            &mut mem,
-            &mut host,
-            &mut ipc,
-            &mut tls_alloc,
-            false,
-        )
-        .unwrap();
+        invoke(SvcId::SignalEvent, &mut ctx, &mut mem);
         assert_eq!(ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
 
         let handles_va = GuestVAddr::new(0x4000_0000);
@@ -3761,73 +3753,25 @@ mod tests {
         ctx.x[1] = handles_va.get();
         ctx.x[2] = 1;
         ctx.x[3] = 0;
-        handle_svc(
-            u16::from(SvcId::WaitSynchronization.as_u8()),
-            main_h,
-            tls_va,
-            &mut ctx,
-            &mut kernel,
-            &mut mem,
-            &mut host,
-            &mut ipc,
-            &mut tls_alloc,
-            false,
-        )
-        .unwrap();
+        invoke(SvcId::WaitSynchronization, &mut ctx, &mut mem);
         assert_eq!(ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
         assert_eq!(ctx.x[1], 0);
 
         // Directionality via A64 ABI: SignalEvent on read_h and WaitSync/ResetSignal on write_h
         // must all return KERNEL_INVALID_HANDLE.
         ctx.x[0] = u64::from(read_h);
-        handle_svc(
-            u16::from(SvcId::SignalEvent.as_u8()),
-            main_h,
-            tls_va,
-            &mut ctx,
-            &mut kernel,
-            &mut mem,
-            &mut host,
-            &mut ipc,
-            &mut tls_alloc,
-            false,
-        )
-        .unwrap();
+        invoke(SvcId::SignalEvent, &mut ctx, &mut mem);
         assert_eq!(ctx.x[0], u64::from(ResultCode::KERNEL_INVALID_HANDLE.raw()));
 
         ctx.x[0] = u64::from(write_h);
-        handle_svc(
-            u16::from(SvcId::ResetSignal.as_u8()),
-            main_h,
-            tls_va,
-            &mut ctx,
-            &mut kernel,
-            &mut mem,
-            &mut host,
-            &mut ipc,
-            &mut tls_alloc,
-            false,
-        )
-        .unwrap();
+        invoke(SvcId::ResetSignal, &mut ctx, &mut mem);
         assert_eq!(ctx.x[0], u64::from(ResultCode::KERNEL_INVALID_HANDLE.raw()));
 
         mem.write_raw(handles_va, &write_h.to_le_bytes());
         ctx.x[1] = handles_va.get();
         ctx.x[2] = 1;
         ctx.x[3] = 0;
-        handle_svc(
-            u16::from(SvcId::WaitSynchronization.as_u8()),
-            main_h,
-            tls_va,
-            &mut ctx,
-            &mut kernel,
-            &mut mem,
-            &mut host,
-            &mut ipc,
-            &mut tls_alloc,
-            false,
-        )
-        .unwrap();
+        invoke(SvcId::WaitSynchronization, &mut ctx, &mut mem);
         assert_eq!(ctx.x[0], u64::from(ResultCode::KERNEL_INVALID_HANDLE.raw()));
     }
 }

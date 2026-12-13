@@ -1584,12 +1584,9 @@ impl KernelState {
         else {
             return SvcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
         };
-        let Ok(write_obj) = self
-            .objects
-            .insert(KObject::WritableEvent(KWritableEvent {
-                readable_event: read_obj,
-            }))
-        else {
+        let Ok(write_obj) = self.objects.insert(KObject::WritableEvent(KWritableEvent {
+            readable_event: read_obj,
+        })) else {
             let _ = self.objects.remove(read_obj);
             return SvcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
         };
@@ -4808,19 +4805,57 @@ mod tests {
         );
         assert_eq!(wait0(&mut k, rd).result, ResultCode::KERNEL_TIMED_OUT);
 
-        // Close order 1: close writable first -> readable stays alive and usable until closed.
-        assert_eq!(
-            call(&mut k, SvcRequest::SignalEvent { handle: w }),
-            ResultCode::SUCCESS
-        );
         assert_eq!(
             call(&mut k, SvcRequest::CloseHandle { handle: w }),
             ResultCode::SUCCESS
         );
         assert_eq!(k.objects().len(), objects_before + 1);
-        assert_eq!(wait0(&mut k, rd).result, ResultCode::SUCCESS);
         assert_eq!(
             call(&mut k, SvcRequest::CloseHandle { handle: rd }),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(k.objects().len(), objects_before);
+    }
+
+    #[test]
+    fn create_event_close_order_reclaims_both_objects() {
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let objects_before = k.objects().len();
+        let call = |k: &mut KernelState, req: SvcRequest| k.dispatch_svc(main_t, req, None).result;
+
+        // Close order 1: close writable first -> readable stays alive and usable until closed.
+        let SvcPayload::HandlePair {
+            first: w1,
+            second: rd1,
+        } = k
+            .dispatch_svc(main_t, SvcRequest::CreateEvent, None)
+            .payload
+        else {
+            panic!("expected HandlePair");
+        };
+        assert_eq!(
+            call(&mut k, SvcRequest::SignalEvent { handle: w1.raw() }),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            call(&mut k, SvcRequest::CloseHandle { handle: w1.raw() }),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(k.objects().len(), objects_before + 1);
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::WaitSynchronization {
+                    handles: vec![rd1.raw()],
+                    timeout_ns: 0,
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            call(&mut k, SvcRequest::CloseHandle { handle: rd1.raw() }),
             ResultCode::SUCCESS
         );
         assert_eq!(k.objects().len(), objects_before);
@@ -4830,7 +4865,9 @@ mod tests {
         let SvcPayload::HandlePair {
             first: w2,
             second: rd2,
-        } = k.dispatch_svc(main_t, SvcRequest::CreateEvent, None).payload
+        } = k
+            .dispatch_svc(main_t, SvcRequest::CreateEvent, None)
+            .payload
         else {
             panic!("expected HandlePair");
         };

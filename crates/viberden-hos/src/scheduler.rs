@@ -1137,46 +1137,6 @@ mod tests {
             Err(ResultCode::KERNEL_TIMED_OUT)
         );
 
-        // Armed cancel_synchronization must NOT be consumed by an already-signaled wait
-        // or a polling wait (`timeout_ns == 0`), and must cancel the next blocking wait.
-        sched.cancel_synchronization(&mut objects, t1).unwrap();
-        assert_eq!(
-            sched.wait_synchronization(&mut objects, t1, &[ev0], 0, 0, PlatformFacts::SWITCH1),
-            Err(ResultCode::KERNEL_TIMED_OUT)
-        );
-        assert!(objects.get(t1).unwrap().as_thread().unwrap().cancel_sync);
-
-        // Signaled wait also succeeds without consuming `cancel_sync`.
-        sched.signal_event(&mut objects, ev1).unwrap();
-        assert_eq!(
-            sched.wait_synchronization(&mut objects, t1, &[ev0, ev1], -1, 0, PlatformFacts::SWITCH1),
-            Ok(WaitSyncOutcome::Signaled(1))
-        );
-        assert!(objects.get(t1).unwrap().as_thread().unwrap().cancel_sync);
-        sched.reset_signal(&mut objects, ev1).unwrap();
-
-        // Next non-zero wait on unsignaled handle consumes `cancel_sync` and returns CANCELLED.
-        assert_eq!(
-            sched.wait_synchronization(&mut objects, t1, &[ev0], -1, 0, PlatformFacts::SWITCH1),
-            Err(ResultCode::KERNEL_CANCELLED)
-        );
-        assert!(!objects.get(t1).unwrap().as_thread().unwrap().cancel_sync);
-
-        // Armed cancel_sync is also consumed by a positive timeout wait (`timeout_ns > 0`).
-        sched.cancel_synchronization(&mut objects, t1).unwrap();
-        assert_eq!(
-            sched.wait_synchronization(
-                &mut objects,
-                t1,
-                &[ev0],
-                1_000_000,
-                0,
-                PlatformFacts::SWITCH1,
-            ),
-            Err(ResultCode::KERNEL_CANCELLED)
-        );
-        assert!(!objects.get(t1).unwrap().as_thread().unwrap().cancel_sync);
-
         // Blocking wait woken by signal_event delivers the matching index.
         assert_eq!(
             sched.wait_synchronization(
@@ -1229,6 +1189,65 @@ mod tests {
             objects.get(t1).unwrap().as_thread().unwrap().wait_result,
             ResultCode::SUCCESS
         );
+    }
+
+    #[test]
+    fn scheduler_cancel_sync_ordering_with_timeout_zero_and_signaled_wait() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let t1 = sched
+            .create_thread(&mut objects, make_params(40, 0, 0b0001))
+            .unwrap();
+        sched.start_thread(&mut objects, t1).unwrap();
+        let ev0 = objects.insert(KObject::Event(KEvent::new(false))).unwrap();
+        let ev1 = objects.insert(KObject::Event(KEvent::new(true))).unwrap();
+
+        // Armed cancel_synchronization must NOT be consumed by an already-signaled wait
+        // or a polling wait (`timeout_ns == 0`), and must cancel the next blocking wait.
+        sched.cancel_synchronization(&mut objects, t1).unwrap();
+        assert_eq!(
+            sched.wait_synchronization(&mut objects, t1, &[ev0], 0, 0, PlatformFacts::SWITCH1),
+            Err(ResultCode::KERNEL_TIMED_OUT)
+        );
+        assert!(objects.get(t1).unwrap().as_thread().unwrap().cancel_sync);
+
+        // Signaled wait also succeeds without consuming `cancel_sync`.
+        assert_eq!(
+            sched.wait_synchronization(
+                &mut objects,
+                t1,
+                &[ev0, ev1],
+                -1,
+                0,
+                PlatformFacts::SWITCH1
+            ),
+            Ok(WaitSyncOutcome::Signaled(1))
+        );
+        assert!(objects.get(t1).unwrap().as_thread().unwrap().cancel_sync);
+        sched.reset_signal(&mut objects, ev1).unwrap();
+
+        // Next non-zero wait on unsignaled handle consumes `cancel_sync` and returns CANCELLED.
+        assert_eq!(
+            sched.wait_synchronization(&mut objects, t1, &[ev0], -1, 0, PlatformFacts::SWITCH1),
+            Err(ResultCode::KERNEL_CANCELLED)
+        );
+        assert!(!objects.get(t1).unwrap().as_thread().unwrap().cancel_sync);
+
+        // Armed cancel_sync is also consumed by a positive timeout wait (`timeout_ns > 0`).
+        sched.cancel_synchronization(&mut objects, t1).unwrap();
+        assert_eq!(
+            sched.wait_synchronization(
+                &mut objects,
+                t1,
+                &[ev0],
+                1_000_000,
+                0,
+                PlatformFacts::SWITCH1,
+            ),
+            Err(ResultCode::KERNEL_CANCELLED)
+        );
+        assert!(!objects.get(t1).unwrap().as_thread().unwrap().cancel_sync);
     }
 
     #[test]

@@ -296,6 +296,8 @@ dependencies = [
  "loom",
  "viberden-cpu-interp",
  "viberden-cpu-oracle",
+ "viberden-host-mem",
+ "viberden-memory-model",
  "viberden-types",
 ]
 

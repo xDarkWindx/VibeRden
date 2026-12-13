@@ -106,6 +106,56 @@ pub unsafe trait FastmemArenaOwner: Send + Sync + fmt::Debug + 'static {
     fn arena_size(&self) -> u64;
 }
 
+#[derive(Debug)]
+struct SharedFastmemArenaOwner {
+    arena: Arc<viberden_host_mem::FastmemArena>,
+    ptr: *mut c_void,
+}
+
+// SAFETY: `SharedFastmemArenaOwner` retains `Arc<FastmemArena>` (which is `Send + Sync`) so the
+// pinned virtual-memory reservation behind `ptr` remains live for the entire lifetime of `self`.
+unsafe impl Send for SharedFastmemArenaOwner {}
+
+// SAFETY: `ptr` is an immutable pinned base address and `FastmemArena` synchronizes all OS VM
+// mutations internally.
+unsafe impl Sync for SharedFastmemArenaOwner {}
+
+// SAFETY: `fastmem_arena_owner` requires `arena.active_fastmem_ptr()` to succeed (which only
+// succeeds for `FastmemBackingMode::SharedPhysicalBacking` with a non-null pinned base),
+// `address_space_bits` is validated in `12..=48`, and `arena_size == 1 << address_space_bits`.
+unsafe impl FastmemArenaOwner for SharedFastmemArenaOwner {
+    fn arena_ptr(&self) -> *mut c_void {
+        self.ptr
+    }
+
+    fn address_space_bits(&self) -> u32 {
+        self.arena.address_space_bits()
+    }
+
+    fn arena_size(&self) -> u64 {
+        self.arena.arena_size()
+    }
+}
+
+/// Safely wraps a shared-physical [`viberden_host_mem::FastmemArena`] as a lifetime-owning
+/// [`FastmemArenaOwner`] for [`DynarmicA64::new_with_fastmem`] so Layer 3 callers remain
+/// `#![forbid(unsafe_code)]`.
+///
+/// Fails closed with [`DynarmicCoreError::Validation`] if `arena` does not share physical DRAM
+/// backing (`FastmemBackingMode::ProtectionMirrorOnly`).
+pub fn fastmem_arena_owner(
+    arena: Arc<viberden_host_mem::FastmemArena>,
+) -> Result<Arc<dyn FastmemArenaOwner>, DynarmicCoreError> {
+    let Ok(ptr) = arena.active_fastmem_ptr() else {
+        return Err(DynarmicCoreError::Validation(
+            AbiValidationError::InvalidConfig {
+                reason: "FastmemArena does not share physical DRAM backing",
+            },
+        ));
+    };
+    Ok(Arc::new(SharedFastmemArenaOwner { arena, ptr }))
+}
+
 /// Error returned when creating a [`DynarmicA64`] core instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DynarmicCoreError {

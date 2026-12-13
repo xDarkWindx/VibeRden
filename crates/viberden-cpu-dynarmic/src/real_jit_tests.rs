@@ -1981,6 +1981,180 @@ fn real_jit_amberlith_sdiv32_zero_and_int_min() {
     }
 }
 
+struct FastmemJitTestEnv {
+    code_base: u64,
+    code_words: Vec<u32>,
+    ticks_remaining: u64,
+    read_u64_callbacks: Vec<u64>,
+    write_u64_callbacks: Vec<(u64, u64)>,
+}
+
+impl CpuEnv for FastmemJitTestEnv {
+    fn read_code(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+        let off = addr
+            .get()
+            .checked_sub(self.code_base)
+            .ok_or(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Execute,
+                kind: MemoryFaultKind::Unmapped,
+            })?;
+        let idx = usize::try_from(off / 4).unwrap_or(usize::MAX);
+        self.code_words.get(idx).copied().ok_or(CpuMemoryFault {
+            addr,
+            size: ByteLen::new(4),
+            access: MemoryAccessKind::Execute,
+            kind: MemoryFaultKind::Unmapped,
+        })
+    }
+
+    fn read_u8(&mut self, addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+        Err(CpuMemoryFault {
+            addr,
+            size: ByteLen::new(1),
+            access: MemoryAccessKind::Read,
+            kind: MemoryFaultKind::Unmapped,
+        })
+    }
+    fn read_u16(&mut self, addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+        Err(CpuMemoryFault {
+            addr,
+            size: ByteLen::new(2),
+            access: MemoryAccessKind::Read,
+            kind: MemoryFaultKind::Unmapped,
+        })
+    }
+    fn read_u32(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+        Err(CpuMemoryFault {
+            addr,
+            size: ByteLen::new(4),
+            access: MemoryAccessKind::Read,
+            kind: MemoryFaultKind::Unmapped,
+        })
+    }
+    fn read_u64(&mut self, addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+        self.read_u64_callbacks.push(addr.get());
+        Ok(0xDEAD_BEEF_CAFE_BABE)
+    }
+    fn read_u128(&mut self, addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+        Err(CpuMemoryFault {
+            addr,
+            size: ByteLen::new(16),
+            access: MemoryAccessKind::Read,
+            kind: MemoryFaultKind::Unmapped,
+        })
+    }
+    fn write_u8(&mut self, addr: GuestVAddr, _v: u8) -> Result<(), CpuMemoryFault> {
+        Err(CpuMemoryFault {
+            addr,
+            size: ByteLen::new(1),
+            access: MemoryAccessKind::Write,
+            kind: MemoryFaultKind::PermissionDenied,
+        })
+    }
+    fn write_u16(&mut self, addr: GuestVAddr, _v: u16) -> Result<(), CpuMemoryFault> {
+        Err(CpuMemoryFault {
+            addr,
+            size: ByteLen::new(2),
+            access: MemoryAccessKind::Write,
+            kind: MemoryFaultKind::PermissionDenied,
+        })
+    }
+    fn write_u32(&mut self, addr: GuestVAddr, _v: u32) -> Result<(), CpuMemoryFault> {
+        Err(CpuMemoryFault {
+            addr,
+            size: ByteLen::new(4),
+            access: MemoryAccessKind::Write,
+            kind: MemoryFaultKind::PermissionDenied,
+        })
+    }
+    fn write_u64(&mut self, addr: GuestVAddr, value: u64) -> Result<(), CpuMemoryFault> {
+        self.write_u64_callbacks.push((addr.get(), value));
+        Ok(())
+    }
+    fn write_u128(&mut self, addr: GuestVAddr, _v: u128) -> Result<(), CpuMemoryFault> {
+        Err(CpuMemoryFault {
+            addr,
+            size: ByteLen::new(16),
+            access: MemoryAccessKind::Write,
+            kind: MemoryFaultKind::PermissionDenied,
+        })
+    }
+    fn read_exclusive_u8(&mut self, addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+        self.read_u8(addr)
+    }
+    fn read_exclusive_u16(&mut self, addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+        self.read_u16(addr)
+    }
+    fn read_exclusive_u32(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+        self.read_u32(addr)
+    }
+    fn read_exclusive_u64(&mut self, addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+        self.read_u64(addr)
+    }
+    fn read_exclusive_u128(&mut self, addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+        self.read_u128(addr)
+    }
+    fn write_exclusive_u8(
+        &mut self,
+        addr: GuestVAddr,
+        v: u8,
+        _e: u8,
+    ) -> Result<bool, CpuMemoryFault> {
+        self.write_u8(addr, v).map(|()| true)
+    }
+    fn write_exclusive_u16(
+        &mut self,
+        addr: GuestVAddr,
+        v: u16,
+        _e: u16,
+    ) -> Result<bool, CpuMemoryFault> {
+        self.write_u16(addr, v).map(|()| true)
+    }
+    fn write_exclusive_u32(
+        &mut self,
+        addr: GuestVAddr,
+        v: u32,
+        _e: u32,
+    ) -> Result<bool, CpuMemoryFault> {
+        self.write_u32(addr, v).map(|()| true)
+    }
+    fn write_exclusive_u64(
+        &mut self,
+        addr: GuestVAddr,
+        v: u64,
+        _e: u64,
+    ) -> Result<bool, CpuMemoryFault> {
+        self.write_u64(addr, v).map(|()| true)
+    }
+    fn write_exclusive_u128(
+        &mut self,
+        addr: GuestVAddr,
+        v: u128,
+        _e: u128,
+    ) -> Result<bool, CpuMemoryFault> {
+        self.write_u128(addr, v).map(|()| true)
+    }
+    fn clear_exclusive(&mut self) {}
+    fn data_cache_op(&mut self, _op: DataCacheOp, _addr: GuestVAddr) -> Result<(), CpuMemoryFault> {
+        Ok(())
+    }
+    fn instruction_cache_op(&mut self, _op: InstructionCacheOp, _addr: GuestVAddr) {}
+    fn add_ticks(&mut self, ticks: u64) {
+        self.ticks_remaining = self.ticks_remaining.saturating_sub(ticks);
+    }
+    fn ticks_remaining(&self) -> u64 {
+        self.ticks_remaining
+    }
+    fn cntpct_el0(&self) -> u64 {
+        0
+    }
+    fn cntfrq_el0(&self) -> u32 {
+        CNTFRQ_DEFAULT
+    }
+}
+
 #[test]
 fn real_jit_amberlith_sm4ekey_and_sm4e_worked_example() {
     let img = load_real_base_image();
@@ -2347,4 +2521,121 @@ fn real_jit_amberlith_sqrshl_uqrshl_sqdmlal_sqdmlsl_sqdmull_and_scalar_sqrshrn()
     let after = run_v3(0x7F1C_9C20, 0, 0x0010_0000, 0);
     assert_eq!(after.v[0], 0xFFFF);
     assert_ne!(after.fpsr.raw() & QC_BIT, 0);
+}
+
+#[test]
+fn real_jit_w5b_shared_physical_fastmem_direct_rw_and_ro_noaccess_traps() {
+    use std::sync::Arc;
+    use viberden_host_mem::{
+        DeviceMemory, FastmemArena, FlatGuestMap, HostMemory, HostMemoryConfig, NoopProducerLander,
+        VmProtect, probe_allocation_granularity, probe_host_page_size,
+    };
+    use viberden_types::addr::GuestPAddr;
+
+    // Standalone `ProtectionMirrorOnly` arena must fail closed.
+    let standalone = Arc::new(FastmemArena::new(24).unwrap());
+    assert!(matches!(
+        crate::fastmem_arena_owner(standalone),
+        Err(DynarmicCoreError::Validation(_))
+    ));
+
+    let hp = probe_host_page_size().unwrap();
+    let gran = probe_allocation_granularity().unwrap();
+    let dram_bytes = ByteLen::new(gran.saturating_mul(4));
+    let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 36).unwrap();
+
+    let writable_va = gran;
+    let readonly_va = gran.saturating_mul(2);
+    let no_access_va = gran.saturating_mul(3);
+
+    arena
+        .map_physical_range(writable_va, 0, gran, VmProtect::ReadWrite)
+        .unwrap();
+    arena
+        .map_physical_range(readonly_va, gran, gran, VmProtect::ReadOnly)
+        .unwrap();
+
+    let host_cfg = HostMemoryConfig {
+        dram_bytes,
+        host_page_size: hp,
+        rewatch: viberden_memory_model::PageRewatchConfig::Always,
+        read_trap_mode: viberden_memory_model::ReadTrapMode::Owner,
+        write_log_max_writers: 2,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::with_fastmem(
+        host_cfg,
+        dev_mem,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap();
+    let seed_val: u64 = 0x1122_3344_5566_7788;
+    let store_val: u64 = 0xCAFE_F00D_1234_5678;
+    arena
+        .write_committed(writable_va, &seed_val.to_le_bytes())
+        .unwrap();
+
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, 0);
+    let owner = crate::fastmem_arena_owner(Arc::clone(&arena)).unwrap();
+    let mut core = DynarmicA64::<FastmemJitTestEnv>::new_with_fastmem(
+        img,
+        &mon,
+        &cfg,
+        CoreExecutionMode::Exact,
+        owner,
+    )
+    .unwrap();
+
+    let code_base = 0x1000_u64;
+    let mut env = FastmemJitTestEnv {
+        code_base,
+        code_words: vec![
+            0xF940_0001, // LDR X1, [X0]       (fastmem RW direct read)
+            0xF900_0402, // STR X2, [X0, #8]   (fastmem RW direct write)
+            0xF900_0062, // STR X2, [X3]       (RO fastmem trap -> Rust write_u64 callback)
+            0xF940_00A4, // LDR X4, [X5]       (NoAccess fastmem trap -> Rust read_u64 callback)
+            0xD420_0840, // BRK #0x42
+        ],
+        ticks_remaining: 100,
+        read_u64_callbacks: Vec::new(),
+        write_u64_callbacks: Vec::new(),
+    };
+
+    let mut ctx = CpuContext {
+        pc: GuestVAddr::new(code_base),
+        ..CpuContext::default()
+    };
+    ctx.x[0] = writable_va;
+    ctx.x[2] = store_val;
+    ctx.x[3] = readonly_va;
+    ctx.x[5] = no_access_va;
+    core.set_context(&ctx).unwrap();
+
+    let halt = core.run(&mut env);
+    assert_eq!(
+        halt,
+        HaltReason::Breakpoint {
+            imm: 0x42,
+            pc: GuestVAddr::new(code_base + 16),
+        }
+    );
+
+    let after = core.context().unwrap();
+    // Direct fastmem load matched `seed_val` without invoking `read_u64`.
+    assert_eq!(after.x[1], seed_val);
+    // Direct fastmem store is visible in `DeviceMemory` at `paddr = 8` without invoking `write_u64`.
+    let mut phys_bytes = [0_u8; 8];
+    host.read_physical_bytes(GuestPAddr::new(8), &mut phys_bytes)
+        .unwrap();
+    assert_eq!(u64::from_le_bytes(phys_bytes), store_val);
+    // RO store trapped to `write_u64` callback at `readonly_va` ONLY (not `writable_va + 8`!).
+    assert_eq!(env.write_u64_callbacks, vec![(readonly_va, store_val)]);
+    // NoAccess load trapped to `read_u64` callback at `no_access_va` ONLY (not `writable_va`!).
+    assert_eq!(env.read_u64_callbacks, vec![no_access_va]);
+    assert_eq!(after.x[4], 0xDEAD_BEEF_CAFE_BABE);
 }

@@ -7,12 +7,14 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+viberden-host-mem = { path = "../viberden-host-mem" }
 viberden-types = { path = "../viberden-types" }
 
 [dev-dependencies]
 loom = "0.7"
 viberden-cpu-interp = { path = "../viberden-cpu-interp" }
 viberden-cpu-oracle = { path = "../viberden-cpu-oracle" }
+viberden-memory-model = { path = "../viberden-memory-model" }
 
 [lints]
 workspace = true

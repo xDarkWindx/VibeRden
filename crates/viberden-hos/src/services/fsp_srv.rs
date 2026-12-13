@@ -2098,7 +2098,7 @@ mod tests {
             e.key.service_name == "fsp-srv"
                 && e.key.cmd_id == 51
                 && e.key.gap_kind == ServiceGapKind::StubOkCommand
-                && e.catalog_name.as_deref() == Some("OpenSaveDataFileSystem")
+                && e.catalog_name == Some("OpenSaveDataFileSystem")
         }));
 
         // (d) Filling up to MAX_EPHEMERAL_SAVE_DATA_NAMESPACES (3 already used) succeeds,

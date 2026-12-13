@@ -273,9 +273,6 @@ impl<'a> InputParcel<'a> {
     /// UTF-16 interface token. Returns `None` on any truncation, out-of-bounds offset, or overflow.
     #[must_use]
     pub fn parse(bytes: &'a [u8]) -> Option<Self> {
-        if bytes.len() < PARCEL_HEADER_SIZE {
-            return None;
-        }
         let data_size = usize::try_from(read_u32_le(bytes, 0)?).ok()?;
         let data_offset = usize::try_from(read_u32_le(bytes, 4)?).ok()?;
         let objects_size = usize::try_from(read_u32_le(bytes, 8)?).ok()?;
@@ -678,8 +675,6 @@ impl BinderBufferQueue {
         };
 
         let Some(slot) = self.slots.get_mut(slot_idx) else {
-            out.write_i32(-1);
-            out.write_flattened_object(Some(&no_fence_bytes()));
             return BinderStatus::BadValue;
         };
 
@@ -699,7 +694,7 @@ impl BinderBufferQueue {
             BinderStatus::NoError
         };
 
-        let slot_i32 = i32::try_from(slot_idx).unwrap_or(-1);
+        let slot_i32 = i32::try_from(slot_idx).unwrap_or(0);
         out.write_i32(slot_i32);
         out.write_flattened_object(Some(&no_fence_bytes()));
         status
@@ -3382,5 +3377,722 @@ mod tests {
             Some(BinderStatus::NoError as i32)
         );
         assert_eq!(queue.queued_frames(), 3);
+    }
+
+    /// Builds a CMIF request frame with exact `raw_in` length (no trailing `post_pad`),
+    /// allowing tests to verify exact `raw_in` truncation boundaries.
+    fn build_cmif_req_exact(cmd_id: u32, raw_in: &[u8]) -> [u8; crate::ipc::IPC_BUFFER_SIZE] {
+        use crate::ipc::wire::{
+            BufferCFlags, CMIF_ALIGNMENT_WORDS, CMIF_IN_MAGIC, CommandHeader, CommandType,
+        };
+        let mut words: Vec<u32> = vec![0, 0];
+        let raw_start = words.len();
+        let pad_words =
+            (CMIF_ALIGNMENT_WORDS - (raw_start % CMIF_ALIGNMENT_WORDS)) % CMIF_ALIGNMENT_WORDS;
+        words.extend(std::iter::repeat_n(0, pad_words));
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&CMIF_IN_MAGIC.to_le_bytes());
+        payload.extend_from_slice(&0_u32.to_le_bytes());
+        payload.extend_from_slice(&cmd_id.to_le_bytes());
+        payload.extend_from_slice(&0_u32.to_le_bytes());
+        payload.extend_from_slice(raw_in);
+        while payload.len() % 4 != 0 {
+            payload.push(0);
+        }
+        for chunk in payload.as_chunks::<4>().0 {
+            words.push(u32::from_le_bytes(*chunk));
+        }
+        let data_size_words = u16::try_from(words.len().saturating_sub(raw_start)).expect("words");
+        let header = CommandHeader {
+            command_type: CommandType::Request,
+            num_buf_x: 0,
+            num_buf_a: 0,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words: data_size_words,
+            c_descriptor_flags: BufferCFlags::Disabled,
+            enable_handle_descriptor: false,
+        };
+        let [w0, w1] = header.encode();
+        words[0] = w0;
+        words[1] = w1;
+
+        let mut buf = [0u8; crate::ipc::IPC_BUFFER_SIZE];
+        for (i, &w) in words.iter().enumerate() {
+            let off = i * 4;
+            buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn scale_mode_binder_status_fence_and_reallocation_invariants() {
+        // NintendoScaleMode::from_raw arms 3, 4 and out-of-range
+        assert_eq!(
+            NintendoScaleMode::from_raw(3),
+            Some(NintendoScaleMode::ScaleAndCrop)
+        );
+        assert_eq!(
+            NintendoScaleMode::from_raw(4),
+            Some(NintendoScaleMode::PreserveAspectRatio)
+        );
+        assert_eq!(NintendoScaleMode::from_raw(5), None);
+        assert_eq!(
+            NintendoScaleMode::ScaleAndCrop.convert(),
+            ConvertedScaleMode::ScaleAndCrop
+        );
+        assert_eq!(
+            NintendoScaleMode::PreserveAspectRatio.convert(),
+            ConvertedScaleMode::PreserveAspectRatio
+        );
+
+        // BinderStatus exact signed wire values
+        assert_eq!(BinderStatus::WouldBlock as i32, -11);
+        assert_eq!(BinderStatus::NoInit as i32, -19);
+        assert_eq!(BinderStatus::BadValue as i32, -22);
+        assert_eq!(BinderStatus::InvalidOperation as i32, -38);
+
+        // no_fence_bytes exact layout: num_fences=0, 4x (id=-1, value=0)
+        let fence = no_fence_bytes();
+        assert_eq!(read_u32_le(&fence, 0), Some(0));
+        for i in 0_usize..4 {
+            assert_eq!(read_i32_le(&fence, 4 + i * 8), Some(-1));
+            assert_eq!(read_u32_le(&fence, 8 + i * 8), Some(0));
+        }
+
+        // buffer_needs_reallocation: exact match, usage subset, and each single-field mismatch
+        let buf = make_synthetic_nv_graphic_buffer(1280, 720, 1, 0b1010);
+        assert!(!buffer_needs_reallocation(&buf, 1280, 720, 1, 0b1010));
+        assert!(!buffer_needs_reallocation(&buf, 1280, 720, 1, 0b0010));
+        assert!(buffer_needs_reallocation(&buf, 640, 720, 1, 0b1010));
+        assert!(buffer_needs_reallocation(&buf, 1280, 480, 1, 0b1010));
+        assert!(buffer_needs_reallocation(&buf, 1280, 720, 2, 0b1010));
+        assert!(buffer_needs_reallocation(&buf, 1280, 720, 1, 0b0100));
+    }
+
+    #[test]
+    fn parcel_parse_boundaries_read_flattened_and_output_alignment() {
+        // Valid parcel with data_offset > PARCEL_HEADER_SIZE (20) and trailing padding
+        // (data_end < bytes.len() and objects_end < bytes.len()), plus odd-length token
+        // ending exactly at parcel.data.len() (token_end == parcel.data.len()).
+        let mut odd_token_data = Vec::new();
+        odd_token_data.extend_from_slice(&0_u32.to_le_bytes()); // unknown
+        odd_token_data.extend_from_slice(&1_u32.to_le_bytes()); // len = 1 ("a")
+        odd_token_data.extend_from_slice(&u16::from(b'a').to_le_bytes());
+        odd_token_data.extend_from_slice(&0_u16.to_le_bytes()); // NUL => 12 bytes total
+
+        let mut padded_parcel = vec![0u8; 20 + odd_token_data.len() + 4];
+        write_bytes_at(
+            &mut padded_parcel,
+            0,
+            &u32::try_from(odd_token_data.len())
+                .expect("len")
+                .to_le_bytes(),
+        );
+        write_bytes_at(&mut padded_parcel, 4, &20_u32.to_le_bytes()); // data_offset = 20 > 16
+        write_bytes_at(&mut padded_parcel, 8, &0_u32.to_le_bytes()); // objects_size = 0
+        write_bytes_at(&mut padded_parcel, 12, &0_u32.to_le_bytes()); // objects_offset = 0 < len
+        write_bytes_at(&mut padded_parcel, 20, &odd_token_data);
+        assert!(InputParcel::parse(&padded_parcel).is_some());
+
+        // Invalid parcel with data_offset < 16 even when data_offset..data_end has a valid token
+        let mut under_header = vec![0u8; 32];
+        write_bytes_at(&mut under_header, 0, &12_u32.to_le_bytes());
+        write_bytes_at(&mut under_header, 4, &8_u32.to_le_bytes());
+        write_bytes_at(&mut under_header, 8, &odd_token_data);
+        assert!(InputParcel::parse(&under_header).is_none());
+
+        // Valid data_end <= len, but objects_end > len must fail (kills || -> &&)
+        let mut bad_objects = padded_parcel.clone();
+        let bad_obj_len = u32::try_from(bad_objects.len()).expect("len");
+        write_bytes_at(&mut bad_objects, 8, &8_u32.to_le_bytes());
+        write_bytes_at(&mut bad_objects, 12, &bad_obj_len.to_le_bytes());
+        assert!(InputParcel::parse(&bad_objects).is_none());
+
+        // read_flattened: rejects non-zero fd_count even when size == expected_size,
+        // and rejects wrong size even when fd_count == 0.
+        let mut flat_bad_fd = Vec::new();
+        flat_bad_fd.extend_from_slice(&4_u32.to_le_bytes()); // size == expected
+        flat_bad_fd.extend_from_slice(&1_u32.to_le_bytes()); // fd_count != 0
+        flat_bad_fd.extend_from_slice(&0xDEAD_BEEF_u32.to_le_bytes());
+        let parcel_bytes = build_input_parcel(&flat_bad_fd);
+        let mut p = InputParcel::parse(&parcel_bytes).expect("parse");
+        assert!(p.read_flattened(4).is_none());
+
+        let mut flat_bad_size = Vec::new();
+        flat_bad_size.extend_from_slice(&8_u32.to_le_bytes()); // size != expected
+        flat_bad_size.extend_from_slice(&0_u32.to_le_bytes()); // fd_count == 0
+        flat_bad_size.extend_from_slice(&0_u64.to_le_bytes());
+        let parcel_bytes2 = build_input_parcel(&flat_bad_size);
+        let mut p2 = InputParcel::parse(&parcel_bytes2).expect("parse");
+        assert!(p2.read_flattened(4).is_none());
+
+        // OutputParcel::write_bytes_aligned pads non-4-byte-multiple slices to 4 bytes
+        let mut out = OutputParcel::new();
+        out.write_bytes_aligned(&[1, 2, 3]);
+        let ser = out.serialize();
+        assert_eq!(parse_reply_data(&ser), &[1, 2, 3, 0]);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers BinderBufferQueue boundary and error paths"
+    )]
+    fn binder_buffer_queue_boundary_and_error_paths() {
+        let mut queue = BinderBufferQueue::new();
+
+        // slot_index boundary: 63 ok, 64 none, -1 none
+        assert_eq!(BinderBufferQueue::slot_index(63), Some(63));
+        assert_eq!(BinderBufferQueue::slot_index(64), None);
+        assert_eq!(BinderBufferQueue::slot_index(-1), None);
+
+        // adjust_refcount updates strong and weak refcounts independently
+        queue.adjust_refcount(2, true);
+        queue.adjust_refcount(5, false);
+        assert_eq!(queue.strong_refcount, 2);
+        assert_eq!(queue.weak_refcount, 5);
+
+        // SetBufferCount: 64 ok, 65 err, 66 err
+        for (count, expected) in [
+            (64_i32, BinderStatus::NoError as i32),
+            (65_i32, BinderStatus::BadValue as i32),
+            (66_i32, BinderStatus::BadValue as i32),
+        ] {
+            let r = queue.transact(2, &build_input_parcel(&count.to_le_bytes()));
+            assert_eq!(read_i32_le(parse_reply_data(&r), 0), Some(expected));
+        }
+
+        // DequeueBuffer error cases return slot = -1
+        let r_trunc = queue.transact(3, &build_input_parcel(&[]));
+        assert_eq!(read_i32_le(parse_reply_data(&r_trunc), 0), Some(-1));
+        assert_eq!(read_i32_le(parse_reply_data(&r_trunc), 52), Some(-22));
+
+        let mut bad_dim = Vec::new();
+        bad_dim.extend_from_slice(&0_u32.to_le_bytes()); // is_async
+        bad_dim.extend_from_slice(&1280_u32.to_le_bytes()); // raw_w != 0
+        bad_dim.extend_from_slice(&0_u32.to_le_bytes()); // raw_h == 0
+        bad_dim.extend_from_slice(&0_u32.to_le_bytes());
+        bad_dim.extend_from_slice(&0_u32.to_le_bytes());
+        let r_dim = queue.transact(3, &build_input_parcel(&bad_dim));
+        assert_eq!(read_i32_le(parse_reply_data(&r_dim), 0), Some(-1));
+        assert_eq!(read_i32_le(parse_reply_data(&r_dim), 52), Some(-22));
+
+        // Reset to 3 slots and test:
+        // - explicit raw_fmt != 0
+        // - DetachBuffer and QueueBuffer fail when Dequeued && !request_buffer_called
+        // - QueueBuffer scaling_mode 4 ok, 5 err, 6 err
+        // - oldest-frame selection (< vs >)
+        // - frame_counter() == 2+
+        let _ = queue.transact(2, &build_input_parcel(&3_i32.to_le_bytes()));
+        let mut deq_fmt5 = Vec::new();
+        deq_fmt5.extend_from_slice(&0_u32.to_le_bytes());
+        deq_fmt5.extend_from_slice(&0_u32.to_le_bytes());
+        deq_fmt5.extend_from_slice(&0_u32.to_le_bytes());
+        deq_fmt5.extend_from_slice(&5_u32.to_le_bytes()); // non-default format = 5
+        deq_fmt5.extend_from_slice(&0_u32.to_le_bytes());
+        let r_deq0 = queue.transact(3, &build_input_parcel(&deq_fmt5));
+        assert_eq!(read_i32_le(parse_reply_data(&r_deq0), 0), Some(0));
+
+        // DetachBuffer before RequestBuffer -> BadValue
+        let r_det_early = queue.transact(4, &build_input_parcel(&0_i32.to_le_bytes()));
+        assert_eq!(read_i32_le(parse_reply_data(&r_det_early), 0), Some(-22));
+
+        // QueueBuffer before RequestBuffer -> BadValue
+        let mut q_early = Vec::new();
+        q_early.extend_from_slice(&0_i32.to_le_bytes());
+        q_early.extend_from_slice(&build_queue_buffer_input(4, 0));
+        let r_q_early = queue.transact(7, &build_input_parcel(&q_early));
+        assert_eq!(
+            read_i32_le(parse_reply_data(&r_q_early), QUEUE_BUFFER_OUTPUT_SIZE),
+            Some(-22)
+        );
+
+        // RequestBuffer verifies format == 5
+        let req0_reply = queue.transact(1, &build_input_parcel(&0_i32.to_le_bytes()));
+        assert_eq!(read_u32_le(parse_reply_data(&req0_reply), 12 + 16), Some(5));
+
+        // QueueBuffer scaling_mode 5 and 6 -> BadValue, scaling_mode 4 -> NoError
+        for bad_mode in [5_u32, 6_u32] {
+            let mut qb = Vec::new();
+            qb.extend_from_slice(&0_i32.to_le_bytes());
+            qb.extend_from_slice(&build_queue_buffer_input(bad_mode, 0));
+            let r = queue.transact(7, &build_input_parcel(&qb));
+            assert_eq!(
+                read_i32_le(parse_reply_data(&r), QUEUE_BUFFER_OUTPUT_SIZE),
+                Some(-22)
+            );
+        }
+        let r_q0 = queue.transact(7, &build_input_parcel(&q_early));
+        assert_eq!(
+            read_i32_le(parse_reply_data(&r_q0), QUEUE_BUFFER_OUTPUT_SIZE),
+            Some(0)
+        );
+
+        // Queue slots 1 and 2 so slot 0 (frame 1) and slot 1 (frame 2) are both Free
+        for expected_slot in [1_i32, 2_i32] {
+            let rd = queue.transact(3, &build_input_parcel(&deq_fmt5));
+            assert_eq!(read_i32_le(parse_reply_data(&rd), 0), Some(expected_slot));
+            let _ = queue.transact(1, &build_input_parcel(&expected_slot.to_le_bytes()));
+            let mut qb = Vec::new();
+            qb.extend_from_slice(&expected_slot.to_le_bytes());
+            qb.extend_from_slice(&build_queue_buffer_input(0, 0));
+            let rq = queue.transact(7, &build_input_parcel(&qb));
+            assert_eq!(
+                read_i32_le(parse_reply_data(&rq), QUEUE_BUFFER_OUTPUT_SIZE),
+                Some(0)
+            );
+        }
+        assert_eq!(queue.frame_counter(), 3);
+
+        // Next DequeueBuffer MUST pick oldest free slot (slot 0, frame 1) over slot 1 (frame 2)
+        let rd_oldest = queue.transact(3, &build_input_parcel(&deq_fmt5));
+        assert_eq!(read_i32_le(parse_reply_data(&rd_oldest), 0), Some(0));
+
+        // Dequeue slot 1 too, then all free slots are exhausted -> slot = -1, WouldBlock (-11)
+        let rd_second = queue.transact(3, &build_input_parcel(&deq_fmt5));
+        assert_eq!(read_i32_le(parse_reply_data(&rd_second), 0), Some(1));
+        let rd_block = queue.transact(3, &build_input_parcel(&deq_fmt5));
+        assert_eq!(read_i32_le(parse_reply_data(&rd_block), 0), Some(-1));
+        assert_eq!(read_i32_le(parse_reply_data(&rd_block), 52), Some(-11));
+
+        // Connect + Disconnect clears non-preallocated slots, keeps preallocated slots
+        let mut conn = Vec::new();
+        conn.extend_from_slice(&0_u32.to_le_bytes());
+        conn.extend_from_slice(&2_i32.to_le_bytes());
+        conn.extend_from_slice(&0_u32.to_le_bytes());
+        let _ = queue.transact(10, &build_input_parcel(&conn));
+        let prealloc = make_synthetic_nv_graphic_buffer(1280, 720, 1, 0);
+        let mut pre_body = Vec::new();
+        pre_body.extend_from_slice(&0_i32.to_le_bytes());
+        pre_body.extend_from_slice(&1_u32.to_le_bytes());
+        pre_body.extend_from_slice(
+            &u32::try_from(NV_GRAPHIC_BUFFER_SIZE)
+                .expect("size")
+                .to_le_bytes(),
+        );
+        pre_body.extend_from_slice(&0_u32.to_le_bytes());
+        pre_body.extend_from_slice(&prealloc);
+        let _ = queue.transact(14, &build_input_parcel(&pre_body));
+        assert!(queue.slots[0].graphic_buffer.is_some());
+        assert!(queue.slots[1].graphic_buffer.is_some());
+
+        let r_disc = queue.transact(11, &build_input_parcel(&2_i32.to_le_bytes()));
+        assert_eq!(read_i32_le(parse_reply_data(&r_disc), 0), Some(0));
+        assert!(queue.slots[0].graphic_buffer.is_some());
+        assert!(queue.slots[1].graphic_buffer.is_none());
+
+        // max_buffer_count == 1: QueueBuffer auto-recycles slot to Free immediately
+        let mut q1 = BinderBufferQueue::new();
+        let _ = q1.transact(2, &build_input_parcel(&1_i32.to_le_bytes()));
+        let first_deq = q1.transact(3, &build_input_parcel(&[0u8; 20]));
+        assert_eq!(read_i32_le(parse_reply_data(&first_deq), 0), Some(0));
+        let _ = q1.transact(1, &build_input_parcel(&0_i32.to_le_bytes()));
+        let mut q1_body = Vec::new();
+        q1_body.extend_from_slice(&0_i32.to_le_bytes());
+        q1_body.extend_from_slice(&build_queue_buffer_input(0, 0));
+        let first_queue = q1.transact(7, &build_input_parcel(&q1_body));
+        assert_eq!(
+            read_i32_le(parse_reply_data(&first_queue), QUEUE_BUFFER_OUTPUT_SIZE),
+            Some(0)
+        );
+        // Immediate second dequeue must succeed (slot 0 recycled to Free, not Acquired)
+        let second_deq = q1.transact(3, &build_input_parcel(&[0u8; 20]));
+        assert_eq!(read_i32_le(parse_reply_data(&second_deq), 0), Some(0));
+        assert_eq!(read_i32_le(parse_reply_data(&second_deq), 52), Some(0));
+    }
+
+    #[test]
+    fn vi_state_layer_and_binder_accessors_and_open_close_invariants() {
+        let mut state = ViState::new();
+        assert!(state.has_display(DEFAULT_DISPLAY_ID));
+        assert!(!state.has_display(999));
+
+        // Sequential layer & binder ID allocation (1, 2, ...)
+        let l1 = state
+            .create_managed_layer(DEFAULT_DISPLAY_ID, 0x10)
+            .expect("l1");
+        let l2 = state
+            .create_managed_layer(DEFAULT_DISPLAY_ID, 0x20)
+            .expect("l2");
+        assert_eq!(l1, 1);
+        assert_eq!(l2, 2);
+        assert_eq!(state.layer_count(), 2);
+        assert_eq!(state.binder_count(), 2);
+
+        // open_layer returns exact binder_id (2), checks owner_aruid & display_id
+        assert_eq!(
+            state.open_layer("Default", l2, 0x99),
+            Err(ResultCode::VI_PERMISSION_DENIED)
+        );
+        assert_eq!(
+            state.open_layer("External", l2, 0x20),
+            Err(ResultCode::VI_NOT_FOUND)
+        );
+        let b2 = state.open_layer("Default", l2, 0x20).expect("open l2");
+        assert_eq!(b2, 2);
+        assert!(state.layer(l2).expect("l2").is_open);
+
+        // aruid == 0 and owner_aruid == 0 bypass ownership check
+        assert_eq!(state.open_layer("Default", l2, 0), Ok(2));
+        let l3 = state
+            .create_managed_layer(DEFAULT_DISPLAY_ID, 0)
+            .expect("l3");
+        assert_eq!(state.open_layer("Default", l3, 0x99), Ok(3));
+
+        // close_layer resets is_open and rejects unknown layer
+        assert_eq!(state.close_layer(l2), Ok(()));
+        assert!(!state.layer(l2).expect("l2").is_open);
+        assert_eq!(state.close_layer(999), Err(ResultCode::VI_NOT_FOUND));
+
+        // binder() and binder_mut() return None for missing and live queue for present
+        assert!(state.binder(999).is_none());
+        assert!(state.binder_mut(999).is_none());
+        let mut conn = Vec::new();
+        conn.extend_from_slice(&0_u32.to_le_bytes());
+        conn.extend_from_slice(&2_i32.to_le_bytes());
+        conn.extend_from_slice(&0_u32.to_le_bytes());
+        let _ = state
+            .binder_mut(b2)
+            .expect("binder_mut")
+            .transact(10, &build_input_parcel(&conn));
+        assert_eq!(state.binder(b2).expect("binder").connected_api(), 2);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers service close/destroy, raw_in boundaries, binder auto paths, refcount, and on_close"
+    )]
+    fn vi_services_close_truncation_binder_auto_refcount_and_on_close_event_release() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let vi_state = Arc::new(Mutex::new(ViState::new()));
+        let s = Arc::clone(&vi_state);
+        router
+            .registry_mut()
+            .register("vi:m", move || {
+                Box::new(ViRootService::with_state(
+                    ViPermission::Manager,
+                    Arc::clone(&s),
+                ))
+            })
+            .expect("reg vi:m");
+
+        let mut mem = MockGuestMem::new();
+        let (_gh, vi_m) = open_direct_session(&mut kernel, &mut router, "vi:m");
+        let r_ads = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            vi_m,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &1_u32.to_le_bytes()),
+        );
+        let ads_sess = resolve_move_session(&kernel, r_ads.move_handles[0]);
+
+        // SetDisplayEnabled (1101) with 8-byte raw_in -> CMIF_INVALID_IN_RAW_SIZE
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                ads_sess,
+                &mut mem,
+                &build_cmif_req_exact(1101, &[0u8; 8]),
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+
+        // OpenLayer (2020) + CloseLayer (2021) + duplicate CloseLayer -> VI_NOT_FOUND
+        let ml_id = vi_state
+            .lock()
+            .expect("lock")
+            .create_managed_layer(DEFAULT_DISPLAY_ID, 0)
+            .expect("ml");
+        let mut open_in = [0u8; 80];
+        write_bytes_at(&mut open_in, 0, b"Default");
+        write_bytes_at(&mut open_in, 64, &ml_id.to_le_bytes());
+        let b_nw = BufferDescriptorABW {
+            size: 64,
+            address: BUF_B0_VA,
+            flags: 0,
+        };
+        let r_open = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ads_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[b_nw], &[], 2020, &open_in),
+        );
+        assert_eq!(r_open.result, ResultCode::SUCCESS);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                ads_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 2021, &ml_id.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                ads_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 2021, &ml_id.to_le_bytes()),
+            )
+            .result,
+            ResultCode::VI_NOT_FOUND
+        );
+
+        // CreateStrayLayer (2030) + DestroyStrayLayer (2031) + duplicate -> VI_NOT_FOUND
+        let mut stray_in = [0u8; 16];
+        write_bytes_at(&mut stray_in, 8, &DEFAULT_DISPLAY_ID.to_le_bytes());
+        let r_stray = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ads_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[b_nw], &[], 2030, &stray_in),
+        );
+        let stray_layer_id = read_u64_le(&r_stray.raw_out, 0).expect("stray_layer_id");
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                ads_sess,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    2031,
+                    &stray_layer_id.to_le_bytes()
+                ),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                ads_sess,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    2031,
+                    &stray_layer_id.to_le_bytes()
+                ),
+            )
+            .result,
+            ResultCode::VI_NOT_FOUND
+        );
+
+        // SystemDisplayService SetLayerZ (2205) exact raw_in boundary: 12 -> err, 16 -> ok
+        let r_sys = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ads_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 101, &[]),
+        );
+        let sys_sess = resolve_move_session(&kernel, r_sys.move_handles[0]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req_exact(2205, &[0u8; 12]),
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+        let mut set_z_16 = [0u8; 16];
+        write_bytes_at(&mut set_z_16, 0, &ml_id.to_le_bytes());
+        write_bytes_at(&mut set_z_16, 8, &7_i32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req_exact(2205, &set_z_16),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        // ManagerDisplayService AddToLayerStack (6000) with 8-byte raw_in -> err
+        let r_mgr = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ads_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 102, &[]),
+        );
+        let mgr_sess = resolve_move_session(&kernel, r_mgr.move_handles[0]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                mgr_sess,
+                &mut mem,
+                &build_cmif_req_exact(6000, &[0u8; 8]),
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+
+        // HosBinderDriver: TransactParcelAuto (3) via A[0] -> B[0], AdjustRefcount (1) weak/strong,
+        // and on_close releasing owned KEvent service ref.
+        let binder_id = vi_state
+            .lock()
+            .expect("lock")
+            .layer(ml_id)
+            .expect("ml")
+            .binder_id;
+        let r_relay = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ads_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 100, &[]),
+        );
+        let binder_sess = resolve_move_session(&kernel, r_relay.move_handles[0]);
+
+        let query_parcel = build_input_parcel(&0_i32.to_le_bytes());
+        mem.write_raw(BUF_A0_VA, &query_parcel);
+        mem.write_raw(BUF_B0_VA, &[0u8; 64]);
+        let mut tx_in = [0u8; 12];
+        write_bytes_at(&mut tx_in, 0, &binder_id.to_le_bytes());
+        write_bytes_at(&mut tx_in, 4, &9_u32.to_le_bytes());
+        let a_desc = BufferDescriptorABW {
+            size: query_parcel.len() as u64,
+            address: BUF_A0_VA,
+            flags: 0,
+        };
+        let b_desc = BufferDescriptorABW {
+            size: 64,
+            address: BUF_B0_VA,
+            flags: 0,
+        };
+        let r_auto_ab = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            binder_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[a_desc], &[b_desc], &[], 3, &tx_in),
+        );
+        assert_eq!(r_auto_ab.result, ResultCode::SUCCESS);
+        let reply_b = mem.read_raw(BUF_B0_VA, 64);
+        assert_eq!(read_i32_le(parse_reply_data(&reply_b), 0), Some(1280));
+
+        // Direct check: TransactParcelAuto with zero B/C capacities leaves out_buffers_c empty
+        let driver = HosBinderDriver::new("vi:m", Arc::clone(&vi_state));
+        let empty_out_req = IpcRequest {
+            is_tipc: false,
+            cmd_id: 3,
+            caller_pid: None,
+            raw_in: &tx_in,
+            buffers_x: &[],
+            buffers_a: std::slice::from_ref(&query_parcel),
+            buffer_b_lens: &[],
+            buffer_c_lens: &[],
+            copy_handles: &[],
+            move_handles: &[],
+            domain_in_objects: &[],
+        };
+        let resp_no_out = driver.handle_transact(&empty_out_req, true);
+        assert_eq!(resp_no_out.out_buffers_b.len(), 0);
+        assert_eq!(resp_no_out.out_buffers_c.len(), 0);
+
+        // AdjustRefcount (1) weak (type 0) and strong (type 1)
+        let mut adj_weak = [0u8; 12];
+        write_bytes_at(&mut adj_weak, 0, &binder_id.to_le_bytes());
+        write_bytes_at(&mut adj_weak, 4, &3_i32.to_le_bytes());
+        write_bytes_at(&mut adj_weak, 8, &0_i32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                binder_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &adj_weak),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let mut adj_strong = [0u8; 12];
+        write_bytes_at(&mut adj_strong, 0, &binder_id.to_le_bytes());
+        write_bytes_at(&mut adj_strong, 4, &4_i32.to_le_bytes());
+        write_bytes_at(&mut adj_strong, 8, &1_i32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                binder_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &adj_strong),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        {
+            let guard = vi_state.lock().expect("lock");
+            let b = guard.binder(binder_id).expect("binder");
+            assert_eq!(b.weak_refcount, 3);
+            assert_eq!(b.strong_refcount, 4);
+        }
+
+        // GetNativeHandle (2) acquires a service ref on the owned KEvent; reclaiming binder_sess
+        // invokes HosBinderDriver::on_close and drops that service ref back to 0.
+        let mut nh_in = [0u8; 8];
+        write_bytes_at(&mut nh_in, 0, &binder_id.to_le_bytes());
+        write_bytes_at(&mut nh_in, 4, &0x0F_u32.to_le_bytes());
+        let r_nh = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            binder_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &nh_in),
+        );
+        assert_eq!(r_nh.result, ResultCode::SUCCESS);
+        let ev_obj = resolve_move_session(&kernel, r_nh.copy_handles[0]);
+        assert_eq!(kernel.service_ref_count(ev_obj), 1);
+
+        router.reclaim_session(&mut kernel, binder_sess);
+        assert_eq!(kernel.service_ref_count(ev_obj), 0);
     }
 }

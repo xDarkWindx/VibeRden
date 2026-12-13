@@ -132,6 +132,10 @@ fn plan_single_nso_module(
     if hdr.text.decompressed_size == 0 {
         return Err(LoaderError::EmptySegment);
     }
+    // Entry VA is anchored at `base_va`, so every NSO module must begin `.text` at offset 0.
+    if hdr.text.memory_offset != 0 {
+        return Err(LoaderError::InvalidField("nso_text_memory_offset_nonzero"));
+    }
 
     let mut segments = Vec::with_capacity(3);
     let mut ranges = [(0u64, 0u64); 3];
@@ -966,6 +970,67 @@ mod tests {
         assert_eq!(
             err_rec.unmapped_paddrs,
             vec![(GuestPAddr::new(0x9200_0000), ByteLen::new(GUEST_PAGE_SIZE))]
+        );
+    }
+
+    #[test]
+    fn rejects_nonzero_text_memory_offset_for_main_only_and_rtld_main_before_reservation() {
+        let npdm_64 = build_synthetic_npdm(true);
+        let code_start = GuestVAddr::new(HOS_ASLR_START_39);
+        let code_size = ByteLen::new(HOS_REGION_ALIGNMENT);
+
+        let valid_nso = build_synthetic_nso(&[0xAA; 16], &[], &[], 0, false);
+        let mut shifted_nso = build_synthetic_nso(&[0xBB; 16], &[], &[], 0, false);
+        // Set `.text.memory_offset` (0x14..0x18) to 0x1000 while keeping `.ro`/`.data` empty.
+        shifted_nso[0x14..0x18].copy_from_slice(&0x1000_u32.to_le_bytes());
+
+        let expected = Err(LoaderError::InvalidField("nso_text_memory_offset_nonzero"));
+
+        // 1. main-only ExeFS with text.memory_offset = 0x1000 fails in planning before any mapping.
+        let main_only_bad = vec![ExefsModuleInput {
+            name: String::from("main"),
+            bytes: shifted_nso.clone(),
+        }];
+        let pt = test_page_table(code_start.get(), code_size.get());
+        let epoch_before = pt.epoch();
+        assert_eq!(
+            plan_exefs_load(code_start, code_size, &npdm_64, &main_only_bad),
+            expected
+        );
+        assert_eq!(pt.epoch(), epoch_before);
+        let (info, _) = pt.query_memory(code_start);
+        assert_eq!(info.state(), Some(crate::memory_types::MemoryState::Free));
+
+        // 2. rtld + main where rtld has text.memory_offset = 0x1000 fails before reservation.
+        let rtld_bad = vec![
+            ExefsModuleInput {
+                name: String::from("rtld"),
+                bytes: shifted_nso.clone(),
+            },
+            ExefsModuleInput {
+                name: String::from("main"),
+                bytes: valid_nso.clone(),
+            },
+        ];
+        assert_eq!(
+            plan_exefs_load(code_start, code_size, &npdm_64, &rtld_bad),
+            expected
+        );
+
+        // 3. rtld + main where main has text.memory_offset = 0x1000 fails before reservation.
+        let main_bad = vec![
+            ExefsModuleInput {
+                name: String::from("rtld"),
+                bytes: valid_nso,
+            },
+            ExefsModuleInput {
+                name: String::from("main"),
+                bytes: shifted_nso,
+            },
+        ];
+        assert_eq!(
+            plan_exefs_load(code_start, code_size, &npdm_64, &main_bad),
+            expected
         );
     }
 }

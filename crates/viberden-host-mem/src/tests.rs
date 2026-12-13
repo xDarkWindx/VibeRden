@@ -4973,7 +4973,7 @@ fn w5b_shared_fastmem_cpu_trap_vm_failure_latches_faulted() {
     host.with_ledger_mut(|ledger| {
         ledger.watch_write_ranges(
             ResourceOwner::Buffer(make_buffer_handle(52)),
-            &[(pa, ByteLen::new(GUEST_PAGE_SIZE))],
+            &[(pa, ByteLen::new(GUEST_PAGE_SIZE * 2))],
         )
     })
     .unwrap()
@@ -5005,20 +5005,10 @@ fn w5b_shared_fastmem_cpu_trap_vm_failure_latches_faulted() {
     assert_eq!(host.counters().fastmem_vm_failures, 1);
 
     arena.set_inject_vm_failure_for_test(false);
-    // While faulted, a subsequent CPU write on an Armed page must NOT apply fastmem protection
-    // updates (`sync_shared_fastmem_for_physical_range` early-returns when `faulted == true`).
+    // Page 1 was already Armed (`ReadOnly` in `prot_table`); while faulted, a CPU write to page 1
+    // must NOT apply fastmem protection updates (`sync_shared_fastmem_for_physical_range` must
+    // early-return when `faulted == true`).
     let updates_before = host.counters().fastmem_protection_updates;
-    host.with_ledger_mut(|ledger| {
-        ledger.watch_write_ranges(
-            ResourceOwner::Buffer(make_buffer_handle(54)),
-            &[(
-                GuestPAddr::new(GUEST_PAGE_SIZE),
-                ByteLen::new(GUEST_PAGE_SIZE),
-            )],
-        )
-    })
-    .unwrap()
-    .unwrap();
     {
         let mut guard = host.open_producer_view(cpu).unwrap();
         guard

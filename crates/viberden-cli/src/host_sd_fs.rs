@@ -328,7 +328,8 @@ impl VirtualSdFs for HostSdFs {
                 fs::remove_file(&child_path).map_err(|e| map_io_error(&e))?;
             }
         }
-        self.file_timestamps.retain(|k, _| !k.is_descendant_of(path));
+        self.file_timestamps
+            .retain(|k, _| !k.is_descendant_of(path));
         Ok(())
     }
 

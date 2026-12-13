@@ -2057,7 +2057,7 @@ mod tests {
             .result,
             ResultCode::SUCCESS
         );
-        let sd_ts = send_cmif(
+        let sd_timestamp = send_cmif(
             &mut router,
             &mut kernel,
             caller,
@@ -2065,9 +2065,9 @@ mod tests {
             &mut mem,
             &build_cmif_req(false, &[], &[sd_clocked], &[], &[], &[], 14, &[]),
         );
-        assert_eq!(sd_ts.result, ResultCode::SUCCESS);
-        let sd_created = i64::from_le_bytes(sd_ts.raw_out[0..8].try_into().expect("i64"));
-        let sd_modified = i64::from_le_bytes(sd_ts.raw_out[8..16].try_into().expect("i64"));
+        assert_eq!(sd_timestamp.result, ResultCode::SUCCESS);
+        let sd_created = i64::from_le_bytes(sd_timestamp.raw_out[0..8].try_into().expect("i64"));
+        let sd_modified = i64::from_le_bytes(sd_timestamp.raw_out[8..16].try_into().expect("i64"));
         assert_eq!(sd_created, expected_create);
         assert_eq!(sd_modified, expected_create);
 
@@ -2153,7 +2153,7 @@ mod tests {
             .result,
             ResultCode::SUCCESS
         );
-        let tmp_ts = send_cmif(
+        let ephemeral_timestamp = send_cmif(
             &mut router,
             &mut kernel,
             caller,
@@ -2161,9 +2161,9 @@ mod tests {
             &mut mem,
             &build_cmif_req(false, &[], &[tmp_clocked], &[], &[], &[], 14, &[]),
         );
-        assert_eq!(tmp_ts.result, ResultCode::SUCCESS);
+        assert_eq!(ephemeral_timestamp.result, ResultCode::SUCCESS);
         assert_eq!(
-            i64::from_le_bytes(tmp_ts.raw_out[0..8].try_into().expect("i64")),
+            i64::from_le_bytes(ephemeral_timestamp.raw_out[0..8].try_into().expect("i64")),
             expected_mod
         );
     }

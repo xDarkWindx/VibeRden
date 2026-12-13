@@ -387,6 +387,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "viberden-shader"
+version = "0.1.0"
+dependencies = [
+ "viberden-policy",
+]
+
+[[package]]
 name = "viberden-types"
 version = "0.1.0"
 

@@ -36,11 +36,11 @@ const DEFAULT_VA_SPLIT: u64 = 1u64 << 34;
 const DEFAULT_VA_RANGE: u64 = 1u64 << 37;
 const SMALL_PAGE_BITS: u32 = 12;
 
-const MAPPING_FLAG_FIXED: u32 = 1 << 0;
+const MAPPING_FLAG_FIXED: u32 = 1;
 const MAPPING_FLAG_SPARSE: u32 = 1 << 1;
 const MAPPING_FLAG_REMAP: u32 = 1 << 8;
 
-const SUBMIT_FLAG_FENCE_WAIT: u32 = 1 << 0;
+const SUBMIT_FLAG_FENCE_WAIT: u32 = 1;
 const SUBMIT_FLAG_FENCE_INCREMENT: u32 = 1 << 1;
 const SUBMIT_FLAG_INCREMENT_VALUE: u32 = 1 << 8;
 
@@ -478,9 +478,6 @@ impl GpuVaAllocator {
         let Some(req_end) = page_offset.checked_add(pages) else {
             return false;
         };
-        if page_offset < self.start_page || req_end > self.limit_page {
-            return false;
-        }
         let Some(pos) = self
             .free_ranges
             .iter()
@@ -524,19 +521,15 @@ impl GpuVaAllocator {
         let Some(req_end) = page_offset.checked_add(pages) else {
             return;
         };
-        let insert_pos = self
-            .free_ranges
-            .partition_point(|&(begin, _)| begin < page_offset);
-        self.free_ranges.insert(insert_pos, (page_offset, req_end));
+        self.free_ranges.push((page_offset, req_end));
+        self.free_ranges.sort_unstable_by_key(|&(begin, _)| begin);
 
         let mut merged: Vec<(u32, u32)> = Vec::with_capacity(self.free_ranges.len());
         for (begin, end) in self.free_ranges.drain(..) {
             if let Some(last) = merged.last_mut()
                 && begin <= last.1
             {
-                if end > last.1 {
-                    last.1 = end;
-                }
+                last.1 = last.1.max(end);
                 continue;
             }
             merged.push((begin, end));
@@ -2231,6 +2224,10 @@ impl NvDrvService {
     }
 
     fn handle_ioctl1(&self, ctx: &IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        self.handle_ioctl1_with_time(req, deterministic_gpu_time_ns(ctx))
+    }
+
+    fn handle_ioctl1_with_time(&self, req: &IpcRequest<'_>, gpu_time_ns: u64) -> IpcResponse {
         let (Some(fd), Some(raw_ioctl)) = (read_i32_le(req.raw_in, 0), read_u32_le(req.raw_in, 4))
         else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -2249,7 +2246,6 @@ impl NvDrvService {
         } else {
             Vec::new()
         };
-        let gpu_time_ns = deterministic_gpu_time_ns(ctx);
 
         let nv_res = self
             .lock_state()
@@ -2528,7 +2524,7 @@ fn deterministic_gpu_time_ns(ctx: &IpcContext<'_>) -> u64 {
 }
 
 fn align_up_u64(val: u64, align: u64) -> Option<u64> {
-    if align == 0 || !align.is_power_of_two() {
+    if !align.is_power_of_two() {
         return None;
     }
     let mask = align.checked_sub(1)?;
@@ -3646,5 +3642,1153 @@ mod tests {
         // Both owned KEvents must be fully reclaimed (objects count decreased by 2)
         assert_eq!(env.kernel.objects().len(), baseline_objects - 2);
         let _ = BUF_X1_VA;
+    }
+
+    fn make_direct_req<'a>(
+        cmd_id: u32,
+        raw_in: &'a [u8],
+        b_lens: &'a [usize],
+        c_lens: &'a [usize],
+        copy_handles: &'a [crate::handle_table::ResolvedHandle],
+    ) -> IpcRequest<'a> {
+        IpcRequest {
+            is_tipc: false,
+            cmd_id,
+            caller_pid: None,
+            raw_in,
+            buffers_x: &[],
+            buffers_a: &[],
+            buffer_b_lens: b_lens,
+            buffer_c_lens: c_lens,
+            copy_handles,
+            move_handles: &[],
+            domain_in_objects: &[],
+        }
+    }
+
+    #[test]
+    fn constants_ioctl_decode_and_wire_helpers() {
+        assert_eq!(INVALID_NVDRV_FD, -1);
+        assert_eq!(MAPPING_FLAG_FIXED, 1);
+        assert_eq!(MAPPING_FLAG_SPARSE, 2);
+        assert_eq!(MAPPING_FLAG_REMAP, 0x100);
+        assert_eq!(SUBMIT_FLAG_FENCE_WAIT, 1);
+        assert_eq!(SUBMIT_FLAG_FENCE_INCREMENT, 2);
+        assert_eq!(SUBMIT_FLAG_INCREMENT_VALUE, 0x100);
+        assert_eq!(GET_VA_REGIONS_SIZE, 64);
+
+        let d_out = Ioctl::decode(make_ioctl(b'G', 0x01, 4, false, true));
+        assert!(!d_out.is_in);
+        assert!(d_out.is_out);
+        let d_in = Ioctl::decode(make_ioctl(b'H', 0x03, 0x3FFF, true, false));
+        assert!(d_in.is_in);
+        assert!(!d_in.is_out);
+        assert_eq!(d_in.length, 0x3FFF);
+        let d_none = Ioctl::decode(make_ioctl(0, 0, 0, false, false));
+        assert!(!d_none.is_in);
+        assert!(!d_none.is_out);
+
+        assert_eq!(align_up_u64(1, 0), None);
+        assert_eq!(align_up_u64(1, 3), None);
+        assert_eq!(align_up_u64(0, 0x1000), Some(0));
+        assert_eq!(align_up_u64(1, 0x1000), Some(0x1000));
+
+        // auto_out_cap / push_auto_out: b_len == 0 falls back to c_len > 0; both 0 pushes nothing.
+        let req_fallback = make_direct_req(1, &[], &[0], &[16], &[]);
+        assert_eq!(auto_out_cap(&req_fallback, 0), 16);
+        let mut resp = IpcResponse::ok();
+        push_auto_out(&req_fallback, &mut resp, 0, vec![1, 2, 3, 4]);
+        assert_eq!(resp.out_buffers_b, Vec::new());
+        assert_eq!(resp.out_buffers_c.len(), 1);
+
+        let req_zero = make_direct_req(1, &[], &[], &[0], &[]);
+        assert_eq!(auto_out_cap(&req_zero, 0), 0);
+        let mut resp_zero = IpcResponse::ok();
+        push_auto_out(&req_zero, &mut resp_zero, 0, Vec::new());
+        assert_eq!(resp_zero.out_buffers_b, Vec::new());
+        assert_eq!(resp_zero.out_buffers_c, Vec::new());
+    }
+
+    #[test]
+    fn nvmap_table_len_empty_pin_unpin_and_free_flags_mask() {
+        let mut table = NvMapTable::new();
+        assert_eq!(table.len(), 0);
+        assert!(table.is_empty());
+
+        let h1 = table.create_handle(0x1000).expect("h1");
+        let h2 = table.create_handle(0x2000).expect("h2");
+        assert_eq!(table.len(), 2);
+        assert!(!table.is_empty());
+
+        table.handles.get_mut(&h1).expect("h1").guest_va = 0x8000_0000;
+        assert_eq!(table.pin(999), None);
+        assert_eq!(table.pin(h1), Some(0x8000_0000));
+        assert_eq!(table.get(h1).expect("h1").pins, 1);
+        assert_eq!(table.pin(h1), Some(0x8000_0000));
+        assert_eq!(table.get(h1).expect("h1").pins, 2);
+        table.unpin(h1);
+        assert_eq!(table.get(h1).expect("h1").pins, 1);
+        table.unpin(h1);
+        assert_eq!(table.get(h1).expect("h1").pins, 0);
+        table.unpin(999);
+        assert_eq!(table.get(h2).expect("h2").pins, 0);
+
+        // nvmap_ioc_free masks flags with & 1 (flags = 2 must report out_flags = 0).
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let (fd, _) = env.open("/dev/nvmap");
+        let mut c_in = [0u8; 8];
+        put_u32_le(&mut c_in, 0, 0x1000);
+        let (_, c_out) = env.ioctl1(fd, make_ioctl(0x01, 0x01, 8, true, true), &c_in, 8);
+        let handle = get_u32_le(&c_out, 4);
+        let mut a_in = [0u8; 32];
+        put_u32_le(&mut a_in, 0, handle);
+        put_u32_le(&mut a_in, 8, 2);
+        put_u32_le(&mut a_in, 12, 0x1000);
+        assert_eq!(
+            env.ioctl1(fd, make_ioctl(0x01, 0x04, 32, true, true), &a_in, 32)
+                .0,
+            NvResult::Success.as_u32()
+        );
+        let mut f_in = [0u8; 24];
+        put_u32_le(&mut f_in, 0, handle);
+        let (res, f_out) = env.ioctl1(fd, make_ioctl(0x01, 0x05, 24, true, true), &f_in, 24);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&f_out, 20), 0);
+    }
+
+    #[test]
+    fn gpu_va_allocator_fixed_and_free_coalescing() {
+        let mut alloc = GpuVaAllocator::new(10, 30);
+        assert!(!alloc.allocate_fixed(10, 0));
+        assert!(!alloc.allocate_fixed(5, 2));
+        assert!(!alloc.allocate_fixed(29, 2));
+        assert!(!alloc.allocate_fixed(u32::MAX, 2));
+
+        // Middle split (true, true): [10, 30) -> [10, 14), [16, 30)
+        assert!(alloc.allocate_fixed(14, 2));
+        assert!(!alloc.allocate_fixed(14, 2));
+        assert!(!alloc.allocate_fixed(13, 2));
+        assert!(!alloc.allocate_fixed(15, 2));
+
+        // Prefix shrink (false, true): [10, 14) -> [12, 14)
+        assert!(alloc.allocate_fixed(10, 2));
+        assert!(!alloc.allocate_fixed(10, 2));
+
+        // Suffix shrink (true, false): [16, 30) -> [16, 28)
+        assert!(alloc.allocate_fixed(28, 2));
+        assert!(!alloc.allocate_fixed(28, 2));
+
+        // Exact match (false, false): [12, 14) removed
+        assert!(alloc.allocate_fixed(12, 2));
+        assert!(!alloc.allocate_fixed(12, 2));
+        assert_eq!(alloc.free_ranges, vec![(16, 28)]);
+
+        // Free 0 pages is a no-op; free non-adjacent then bridge coalesces both sides.
+        alloc.free(12, 0);
+        assert_eq!(alloc.free_ranges, vec![(16, 28)]);
+        alloc.free(12, 2);
+        assert_eq!(alloc.free_ranges, vec![(12, 14), (16, 28)]);
+        alloc.free(14, 2);
+        assert_eq!(alloc.free_ranges, vec![(12, 28)]);
+        assert_eq!(alloc.allocate(16), Some(12));
+        assert_eq!(alloc.free_ranges, Vec::new());
+
+        // Out-of-order frees sort and merge overlapping ranges.
+        alloc.free(20, 2);
+        alloc.free(10, 2);
+        alloc.free(14, 2);
+        assert_eq!(alloc.free_ranges, vec![(10, 12), (14, 16), (20, 22)]);
+        alloc.free(14, 4);
+        assert_eq!(alloc.free_ranges, vec![(10, 12), (14, 18), (20, 22)]);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers EventSignal, EventRegister, EventUnregister, and EventUnregisterBatch mask bits"
+    )]
+    fn nvhost_ctrl_event_signal_and_mask_bit_mutations() {
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let (fd, _) = env.open("/dev/nvhost-ctrl");
+
+        // 0x1C EventSignal: low 16 bits masked, valid < 64
+        for (raw_slot, expected) in [
+            (0x0001_0005u32, NvResult::Success),
+            (0, NvResult::Success),
+            (63, NvResult::Success),
+            (64, NvResult::BadParameter),
+            (65, NvResult::BadParameter),
+        ] {
+            let (res, _) = env.ioctl1(
+                fd,
+                make_ioctl(0x00, 0x1C, 4, true, false),
+                &raw_slot.to_le_bytes(),
+                4,
+            );
+            assert_eq!(res, expected.as_u32());
+        }
+
+        // 0x1F Register & 0x20 Unregister boundary == 64 -> BadParameter
+        assert_eq!(
+            env.ioctl1(
+                fd,
+                make_ioctl(0x00, 0x1F, 4, true, false),
+                &64u32.to_le_bytes(),
+                4
+            )
+            .0,
+            NvResult::BadParameter.as_u32()
+        );
+        assert_eq!(
+            env.ioctl1(
+                fd,
+                make_ioctl(0x00, 0x20, 4, true, false),
+                &64u32.to_le_bytes(),
+                4
+            )
+            .0,
+            NvResult::BadParameter.as_u32()
+        );
+
+        // Verify events_mask bit manipulations across 0x1F, 0x20, 0x21
+        let read_mask = |state: &Arc<Mutex<NvDrvState>>| -> u64 {
+            match state.lock().expect("lock").open_fds.get(&fd) {
+                Some(OpenDevice::HostCtrl(ctrl)) => ctrl.events_mask,
+                _ => 0,
+            }
+        };
+        assert_eq!(
+            env.ioctl1(
+                fd,
+                make_ioctl(0x00, 0x1F, 4, true, false),
+                &5u32.to_le_bytes(),
+                4
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+        assert_eq!(
+            env.ioctl1(
+                fd,
+                make_ioctl(0x00, 0x1F, 4, true, false),
+                &7u32.to_le_bytes(),
+                4
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+        assert_eq!(read_mask(&env.state), (1u64 << 5) | (1u64 << 7));
+
+        assert_eq!(
+            env.ioctl1(
+                fd,
+                make_ioctl(0x00, 0x20, 4, true, false),
+                &5u32.to_le_bytes(),
+                4
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+        assert_eq!(read_mask(&env.state), 1u64 << 7);
+
+        for ev in [1u32, 2, 3] {
+            assert_eq!(
+                env.ioctl1(
+                    fd,
+                    make_ioctl(0x00, 0x1F, 4, true, false),
+                    &ev.to_le_bytes(),
+                    4
+                )
+                .0,
+                NvResult::Success.as_u32()
+            );
+        }
+        assert_eq!(
+            env.ioctl1(
+                fd,
+                make_ioctl(0x00, 0x21, 8, true, false),
+                &(1u64 << 2).to_le_bytes(),
+                8
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+        assert_eq!(
+            read_mask(&env.state),
+            (1u64 << 7) | (1u64 << 1) | (1u64 << 3)
+        );
+    }
+
+    #[test]
+    fn zbc_color_dedup_fields_and_depth_set_query() {
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let (fd, _) = env.open("/dev/nvhost-ctrl-gpu");
+
+        let mut set_color = |fmt: u32, ds0: u32, l2_0: u32| {
+            let mut buf = [0u8; 44];
+            put_u32_le(&mut buf, 0, ds0);
+            put_u32_le(&mut buf, 16, l2_0);
+            put_u32_le(&mut buf, 36, fmt);
+            put_u32_le(&mut buf, 40, 1);
+            assert_eq!(
+                env.ioctl1(fd, make_ioctl(b'G', 0x03, 44, true, false), &buf, 44)
+                    .0,
+                NvResult::Success.as_u32()
+            );
+        };
+        set_color(1, 10, 20);
+        set_color(1, 99, 20); // diff ds -> new
+        set_color(1, 10, 99); // diff l2 -> new
+        set_color(2, 10, 20); // diff format -> new
+        assert_eq!(env.state.lock().expect("lock").zbc().colors.len(), 4);
+
+        let zbc_state = Arc::clone(&env.state);
+        let mut set_depth = |fmt: u32, depth: u32| {
+            let mut buf = [0u8; 44];
+            put_u32_le(&mut buf, 32, depth);
+            put_u32_le(&mut buf, 36, fmt);
+            put_u32_le(&mut buf, 40, 2);
+            assert_eq!(
+                env.ioctl1(fd, make_ioctl(b'G', 0x03, 44, true, false), &buf, 44)
+                    .0,
+                NvResult::Success.as_u32()
+            );
+        };
+        set_depth(1, 0x3F80_0000);
+        set_depth(1, 0x3F80_0000); // dedup
+        assert_eq!(zbc_state.lock().expect("lock").zbc().depths.len(), 1);
+        set_depth(1, 0); // diff depth
+        assert_eq!(zbc_state.lock().expect("lock").zbc().depths.len(), 2);
+        set_depth(2, 0x3F80_0000); // diff format
+        assert_eq!(zbc_state.lock().expect("lock").zbc().depths.len(), 3);
+
+        let mut q = [0xFFu8; 52];
+        put_u32_le(&mut q, 44, 2);
+        put_u32_le(&mut q, 48, 0);
+        let (res, out) = env.ioctl1(fd, make_ioctl(b'G', 0x04, 52, true, true), &q, 52);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(&out[0..32], &[0u8; 32]);
+        assert_eq!(get_u32_le(&out, 32), 0x3F80_0000);
+        assert_eq!(get_u32_le(&out, 36), 2);
+        assert_eq!(get_u32_le(&out, 40), 1);
+        assert_eq!(get_u32_le(&out, 48), 3);
+
+        put_u32_le(&mut q, 48, 99);
+        assert_eq!(
+            env.ioctl1(fd, make_ioctl(b'G', 0x04, 52, true, true), &q, 52)
+                .0,
+            NvResult::BadParameter.as_u32()
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers AllocAsEx, BindChannel, AllocateSpace, FreeSpace, MapBufferEx, UnmapBuffer, and Remap edge branches"
+    )]
+    fn as_gpu_edge_cases_alloc_bind_space_map_unmap_remap() {
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let (nvmap_fd, _) = env.open("/dev/nvmap");
+        let (as_fd1, _) = env.open("/dev/nvhost-as-gpu");
+        let (as_fd2, _) = env.open("/dev/nvhost-as-gpu");
+        let (as_fd3, _) = env.open("/dev/nvhost-as-gpu");
+        let (gpu_fd, _) = env.open("/dev/nvhost-gpu");
+
+        // Uninitialized AS checks: AllocateSpace (pages=1) and MapBufferEx(REMAP) -> BadValue
+        let mut sp_uninit = [0u8; 24];
+        put_u32_le(&mut sp_uninit, 0, 1);
+        put_u32_le(&mut sp_uninit, 4, 0x1000);
+        assert_eq!(
+            env.ioctl1(
+                as_fd1,
+                make_ioctl(b'A', 0x02, 24, true, true),
+                &sp_uninit,
+                24
+            )
+            .0,
+            NvResult::BadValue.as_u32()
+        );
+        let mut remap_flag_map = [0u8; 40];
+        put_u32_le(&mut remap_flag_map, 0, MAPPING_FLAG_REMAP);
+        assert_eq!(
+            env.ioctl1(
+                as_fd1,
+                make_ioctl(b'A', 0x06, 40, true, true),
+                &remap_flag_map,
+                40
+            )
+            .0,
+            NvResult::BadValue.as_u32()
+        );
+
+        // AllocAsEx validation: non-pow2 (0x30000), unsupported pow2 (0x40000), bad VA ordering
+        for (bps, start, split, end, expected) in [
+            (0x3_0000u32, 0u64, 0u64, 0u64, NvResult::BadValue),
+            (0x4_0000, 0, 0, 0, NvResult::BadValue),
+            (
+                0x1_0000,
+                0x3000_0000,
+                0x2000_0000,
+                0x4000_0000,
+                NvResult::BadValue,
+            ),
+            (
+                0x1_0000,
+                0x1000_0000,
+                0x5000_0000,
+                0x4000_0000,
+                NvResult::BadValue,
+            ),
+            (
+                0x1_0000,
+                0x1000_0000,
+                0x1000_0000,
+                0x1000_0000,
+                NvResult::Success,
+            ),
+        ] {
+            let mut ex = [0u8; 40];
+            put_u32_le(&mut ex, 8, bps);
+            put_u64_le(&mut ex, 16, start);
+            put_u64_le(&mut ex, 24, end);
+            put_u64_le(&mut ex, 32, split);
+            assert_eq!(
+                env.ioctl1(as_fd3, make_ioctl(b'A', 0x09, 40, true, true), &ex, 40)
+                    .0,
+                expected.as_u32()
+            );
+        }
+
+        // Custom ascending VA range on as_fd2, default range on as_fd1
+        let mut ex2 = [0u8; 40];
+        put_u32_le(&mut ex2, 8, 0x1_0000);
+        put_u64_le(&mut ex2, 16, 0x1000_0000);
+        put_u64_le(&mut ex2, 24, 0x4000_0000);
+        put_u64_le(&mut ex2, 32, 0x2000_0000);
+        assert_eq!(
+            env.ioctl1(as_fd2, make_ioctl(b'A', 0x09, 40, true, true), &ex2, 40)
+                .0,
+            NvResult::Success.as_u32()
+        );
+        assert_eq!(
+            env.ioctl1(
+                as_fd1,
+                make_ioctl(b'A', 0x09, 40, true, true),
+                &[0u8; 40],
+                40
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+
+        // Verify GetVARegions exact default offsets (small_offset = 0x20000 << 10, big_offset = 1 << 34)
+        let (res, va_out) = env.ioctl1(
+            as_fd1,
+            make_ioctl(b'A', 0x08, 64, true, true),
+            &[0u8; 64],
+            64,
+        );
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(
+            get_u64_le(&va_out, 16),
+            u64::from(DEFAULT_BIG_PAGE_SIZE) << 10
+        );
+        assert_eq!(get_u64_le(&va_out, 40), DEFAULT_VA_SPLIT);
+
+        // BindChannel: rebinding before AllocGpfifoEx succeeds; after AllocGpfifoEx same fd ok, different fd fails
+        assert_eq!(
+            env.ioctl1(
+                as_fd1,
+                make_ioctl(b'A', 0x01, 4, true, false),
+                &gpu_fd.to_le_bytes(),
+                4
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+        assert_eq!(
+            env.ioctl1(
+                as_fd2,
+                make_ioctl(b'A', 0x01, 4, true, false),
+                &gpu_fd.to_le_bytes(),
+                4
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+        assert_eq!(
+            env.ioctl1(
+                gpu_fd,
+                make_ioctl(b'H', 0x1A, 32, true, true),
+                &[0u8; 32],
+                32
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+        assert_eq!(
+            env.ioctl1(
+                as_fd2,
+                make_ioctl(b'A', 0x01, 4, true, false),
+                &gpu_fd.to_le_bytes(),
+                4
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+        assert_eq!(
+            env.ioctl1(
+                as_fd1,
+                make_ioctl(b'A', 0x01, 4, true, false),
+                &gpu_fd.to_le_bytes(),
+                4
+            )
+            .0,
+            NvResult::InvalidState.as_u32()
+        );
+
+        // AllocateSpace: pages=0, invalid page_size, small non-sparse, small fixed (unaligned, ok, duplicate)
+        let mut sp = [0u8; 24];
+        put_u32_le(&mut sp, 4, 0x1000);
+        assert_eq!(
+            env.ioctl1(as_fd1, make_ioctl(b'A', 0x02, 24, true, true), &sp, 24)
+                .0,
+            NvResult::BadValue.as_u32()
+        );
+        put_u32_le(&mut sp, 0, 2);
+        put_u32_le(&mut sp, 4, 0x8000);
+        assert_eq!(
+            env.ioctl1(as_fd1, make_ioctl(b'A', 0x02, 24, true, true), &sp, 24)
+                .0,
+            NvResult::BadValue.as_u32()
+        );
+        put_u32_le(&mut sp, 4, 0x1000);
+        assert_eq!(
+            env.ioctl1(as_fd1, make_ioctl(b'A', 0x02, 24, true, true), &sp, 24)
+                .0,
+            NvResult::Success.as_u32()
+        );
+
+        // Fixed small-page allocation at 0x900_0000
+        let fixed_small_va = 0x900_0000u64;
+        put_u32_le(&mut sp, 8, MAPPING_FLAG_FIXED);
+        put_u64_le(&mut sp, 16, fixed_small_va + 0x123);
+        assert_eq!(
+            env.ioctl1(as_fd1, make_ioctl(b'A', 0x02, 24, true, true), &sp, 24)
+                .0,
+            NvResult::BadValue.as_u32()
+        );
+        put_u64_le(&mut sp, 16, fixed_small_va);
+        assert_eq!(
+            env.ioctl1(as_fd1, make_ioctl(b'A', 0x02, 24, true, true), &sp, 24)
+                .0,
+            NvResult::Success.as_u32()
+        );
+        assert_eq!(
+            env.ioctl1(as_fd1, make_ioctl(b'A', 0x02, 24, true, true), &sp, 24)
+                .0,
+            NvResult::InsufficientMemory.as_u32()
+        );
+
+        // FreeSpace: wrong pages -> BadValue, wrong page_size -> BadValue, valid free -> re-alloc fixed succeeds
+        let mut fsp = [0u8; 16];
+        put_u64_le(&mut fsp, 0, fixed_small_va);
+        put_u32_le(&mut fsp, 8, 1);
+        put_u32_le(&mut fsp, 12, 0x1000);
+        assert_eq!(
+            env.ioctl1(as_fd1, make_ioctl(b'A', 0x03, 16, true, true), &fsp, 16)
+                .0,
+            NvResult::BadValue.as_u32()
+        );
+        put_u32_le(&mut fsp, 8, 1);
+        put_u32_le(&mut fsp, 12, 0x2000);
+        assert_eq!(
+            env.ioctl1(as_fd1, make_ioctl(b'A', 0x03, 16, true, true), &fsp, 16)
+                .0,
+            NvResult::BadValue.as_u32()
+        );
+        put_u32_le(&mut fsp, 8, 2);
+        put_u32_le(&mut fsp, 12, 0x1000);
+        assert_eq!(
+            env.ioctl1(as_fd1, make_ioctl(b'A', 0x03, 16, true, true), &fsp, 16)
+                .0,
+            NvResult::Success.as_u32()
+        );
+        assert_eq!(
+            env.ioctl1(as_fd1, make_ioctl(b'A', 0x02, 24, true, true), &sp, 24)
+                .0,
+            NvResult::Success.as_u32()
+        );
+
+        // Unallocated nvmap handle (align == 0) auto-maps into small VA (< DEFAULT_VA_SPLIT);
+        // unmapping returns VA to allocator so re-mapping yields identical VA.
+        let mut c_in = [0u8; 8];
+        put_u32_le(&mut c_in, 0, 0x1000);
+        let (_, c_out) = env.ioctl1(nvmap_fd, make_ioctl(0x01, 0x01, 8, true, true), &c_in, 8);
+        let h_unalloc = get_u32_le(&c_out, 4);
+        let mut map_in = [0u8; 40];
+        put_u32_le(&mut map_in, 8, h_unalloc);
+        let (res, m_out1) = env.ioctl1(as_fd1, make_ioctl(b'A', 0x06, 40, true, true), &map_in, 40);
+        assert_eq!(res, NvResult::Success.as_u32());
+        let auto_va1 = get_i64_le(&m_out1, 32);
+        assert!(u64::try_from(auto_va1).expect("va") < DEFAULT_VA_SPLIT);
+        let (res, m_out_adj) =
+            env.ioctl1(as_fd1, make_ioctl(b'A', 0x06, 40, true, true), &map_in, 40);
+        assert_eq!(res, NvResult::Success.as_u32());
+        let auto_va_adj = u64::try_from(get_i64_le(&m_out_adj, 32)).expect("va");
+        assert_eq!(
+            env.ioctl1(
+                as_fd1,
+                make_ioctl(b'A', 0x05, 8, true, true),
+                &auto_va1.to_le_bytes(),
+                8
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+        // Adjacent page must still be occupied (kills aligned >> bits mutated to <<)
+        let mut probe_adj = [0u8; 24];
+        put_u32_le(&mut probe_adj, 0, 1);
+        put_u32_le(&mut probe_adj, 4, 0x1000);
+        put_u32_le(&mut probe_adj, 8, MAPPING_FLAG_FIXED);
+        put_u64_le(&mut probe_adj, 16, auto_va_adj);
+        assert_eq!(
+            env.ioctl1(
+                as_fd1,
+                make_ioctl(b'A', 0x02, 24, true, true),
+                &probe_adj,
+                24
+            )
+            .0,
+            NvResult::InsufficientMemory.as_u32()
+        );
+        let (res, m_out2) = env.ioctl1(as_fd1, make_ioctl(b'A', 0x06, 40, true, true), &map_in, 40);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_i64_le(&m_out2, 32), auto_va1);
+
+        // Non-sparse big-page alloc + fixed MapBufferEx with small-aligned handle:
+        // tests exact end_rel == alloc.size, end_rel > alloc.size, use_big == false, MAPPING_FLAG_REMAP,
+        // and fixed UnmapBuffer NOT freeing the underlying VA reservation.
+        let mut big_sp = [0u8; 24];
+        put_u32_le(&mut big_sp, 0, 1);
+        put_u32_le(&mut big_sp, 4, DEFAULT_BIG_PAGE_SIZE);
+        let (res, big_out) =
+            env.ioctl1(as_fd1, make_ioctl(b'A', 0x02, 24, true, true), &big_sp, 24);
+        assert_eq!(res, NvResult::Success.as_u32());
+        let non_sparse_va = get_u64_le(&big_out, 16);
+
+        let mut c_small = [0u8; 8];
+        put_u32_le(&mut c_small, 0, DEFAULT_BIG_PAGE_SIZE);
+        let (_, small_handle_out) =
+            env.ioctl1(nvmap_fd, make_ioctl(0x01, 0x01, 8, true, true), &c_small, 8);
+        let h_small = get_u32_le(&small_handle_out, 4);
+        let mut a_small = [0u8; 32];
+        put_u32_le(&mut a_small, 0, h_small);
+        put_u32_le(&mut a_small, 12, 0x1000);
+        assert_eq!(
+            env.ioctl1(
+                nvmap_fd,
+                make_ioctl(0x01, 0x04, 32, true, true),
+                &a_small,
+                32
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+
+        let mut fmap = [0u8; 40];
+        put_u32_le(&mut fmap, 0, MAPPING_FLAG_FIXED);
+        put_u32_le(&mut fmap, 8, h_small);
+        put_u64_le(&mut fmap, 24, u64::from(DEFAULT_BIG_PAGE_SIZE) + 0x1000);
+        put_i64_le(&mut fmap, 32, i64::try_from(non_sparse_va).expect("i64"));
+        assert_eq!(
+            env.ioctl1(as_fd1, make_ioctl(b'A', 0x06, 40, true, true), &fmap, 40)
+                .0,
+            NvResult::BadValue.as_u32()
+        );
+        put_u64_le(&mut fmap, 24, u64::from(DEFAULT_BIG_PAGE_SIZE));
+        assert_eq!(
+            env.ioctl1(as_fd1, make_ioctl(b'A', 0x06, 40, true, true), &fmap, 40)
+                .0,
+            NvResult::Success.as_u32()
+        );
+        {
+            let st = env.state.lock().expect("lock");
+            let Some(OpenDevice::HostAsGpu(as_gpu)) = st.open_fds.get(&as_fd1) else {
+                panic!("expected HostAsGpu");
+            };
+            assert!(
+                !as_gpu
+                    .mapping_map
+                    .get(&non_sparse_va)
+                    .expect("map")
+                    .big_page
+            );
+        }
+
+        // MAPPING_FLAG_REMAP: exact size succeeds, larger size fails
+        put_u32_le(&mut fmap, 0, MAPPING_FLAG_REMAP);
+        assert_eq!(
+            env.ioctl1(as_fd1, make_ioctl(b'A', 0x06, 40, true, true), &fmap, 40)
+                .0,
+            NvResult::Success.as_u32()
+        );
+        put_u64_le(&mut fmap, 24, u64::from(DEFAULT_BIG_PAGE_SIZE) + 1);
+        assert_eq!(
+            env.ioctl1(as_fd1, make_ioctl(b'A', 0x06, 40, true, true), &fmap, 40)
+                .0,
+            NvResult::BadValue.as_u32()
+        );
+
+        // Unmap fixed mapping -> reservation still occupied in allocator
+        assert_eq!(
+            env.ioctl1(
+                as_fd1,
+                make_ioctl(b'A', 0x05, 8, true, true),
+                &i64::try_from(non_sparse_va).expect("i64").to_le_bytes(),
+                8
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+        put_u32_le(&mut big_sp, 8, MAPPING_FLAG_FIXED);
+        put_u64_le(&mut big_sp, 16, non_sparse_va);
+        assert_eq!(
+            env.ioctl1(as_fd1, make_ioctl(b'A', 0x02, 24, true, true), &big_sp, 24)
+                .0,
+            NvResult::InsufficientMemory.as_u32()
+        );
+
+        // as_remap (0x14): non-sparse fails; sparse exact size ok, overflow fails, handle=0 ok, missing handle fails
+        let mut remap_non_sparse = [0u8; 20];
+        put_u32_le(&mut remap_non_sparse, 4, h_small);
+        put_u32_le(&mut remap_non_sparse, 12, (non_sparse_va >> 17) as u32);
+        put_u32_le(&mut remap_non_sparse, 16, 1);
+        assert_eq!(
+            env.ioctl1(
+                as_fd1,
+                make_ioctl(b'A', 0x14, 20, true, true),
+                &remap_non_sparse,
+                20
+            )
+            .0,
+            NvResult::BadValue.as_u32()
+        );
+
+        let mut sparse_sp = [0u8; 24];
+        put_u32_le(&mut sparse_sp, 0, 4);
+        put_u32_le(&mut sparse_sp, 4, DEFAULT_BIG_PAGE_SIZE);
+        put_u32_le(&mut sparse_sp, 8, MAPPING_FLAG_SPARSE);
+        let (_, sp_out) = env.ioctl1(
+            as_fd1,
+            make_ioctl(b'A', 0x02, 24, true, true),
+            &sparse_sp,
+            24,
+        );
+        let sparse_va = get_u64_le(&sp_out, 16);
+        let mut remap_sp = [0u8; 20];
+        put_u32_le(&mut remap_sp, 4, h_small);
+        put_u32_le(&mut remap_sp, 12, (sparse_va >> 17) as u32);
+        put_u32_le(&mut remap_sp, 16, 4); // exact alloc.size
+        assert_eq!(
+            env.ioctl1(
+                as_fd1,
+                make_ioctl(b'A', 0x14, 20, true, true),
+                &remap_sp,
+                20
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+        put_u32_le(&mut remap_sp, 16, 5); // > alloc.size
+        assert_eq!(
+            env.ioctl1(
+                as_fd1,
+                make_ioctl(b'A', 0x14, 20, true, true),
+                &remap_sp,
+                20
+            )
+            .0,
+            NvResult::BadValue.as_u32()
+        );
+        put_u32_le(&mut remap_sp, 16, 1);
+        put_u32_le(&mut remap_sp, 4, 0); // handle == 0 unmaps sparse
+        assert_eq!(
+            env.ioctl1(
+                as_fd1,
+                make_ioctl(b'A', 0x14, 20, true, true),
+                &remap_sp,
+                20
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+        put_u32_le(&mut remap_sp, 4, 999); // missing handle
+        assert_eq!(
+            env.ioctl1(
+                as_fd1,
+                make_ioctl(b'A', 0x14, 20, true, true),
+                &remap_sp,
+                20
+            )
+            .0,
+            NvResult::BadValue.as_u32()
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers all nvhost-gpu ioctls, all 6 obj_ctx classes, and submit_gpfifo flag/entry combinations"
+    )]
+    fn nvhost_gpu_all_ioctls_obj_ctx_and_submit_flags() {
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let (fd, _) = env.open("/dev/nvhost-gpu");
+
+        // (0x00, 0x03)
+        let (res, out) = env.ioctl1(fd, make_ioctl(0x00, 0x03, 8, true, true), &[0xFFu8; 8], 8);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&out, 4), 0);
+
+        // (b'H', 0x01) SetNvmapFd, (b'H', 0x03) SetSubmitTimeout, (b'H', 0x0B) ZcullBind, (b'H', 0x0C) SetErrorNotifier
+        assert_eq!(
+            env.ioctl1(
+                fd,
+                make_ioctl(b'H', 0x01, 4, true, false),
+                &7i32.to_le_bytes(),
+                4
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+        assert_eq!(
+            env.ioctl1(
+                fd,
+                make_ioctl(b'H', 0x03, 4, true, false),
+                &500u32.to_le_bytes(),
+                4
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+        let mut zcull = [0u8; 16];
+        put_u64_le(&mut zcull, 0, 0x1234_0000);
+        put_u32_le(&mut zcull, 8, 2);
+        assert_eq!(
+            env.ioctl1(fd, make_ioctl(b'H', 0x0B, 16, true, false), &zcull, 16)
+                .0,
+            NvResult::Success.as_u32()
+        );
+        let mut err_not = [0u8; 24];
+        put_u64_le(&mut err_not, 0, 0x100);
+        put_u64_le(&mut err_not, 8, 0x200);
+        put_u32_le(&mut err_not, 16, 3);
+        assert_eq!(
+            env.ioctl1(fd, make_ioctl(b'H', 0x0C, 24, true, false), &err_not, 24)
+                .0,
+            NvResult::Success.as_u32()
+        );
+
+        // Priorities 0x32 -> 1300 and 0x96 -> 5200
+        assert_eq!(
+            env.ioctl1(
+                fd,
+                make_ioctl(b'H', 0x0D, 4, true, false),
+                &0x32u32.to_le_bytes(),
+                4
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+        {
+            let st = env.state.lock().expect("lock");
+            let Some(OpenDevice::HostGpu(gpu)) = st.open_fds.get(&fd) else {
+                panic!("expected HostGpu");
+            };
+            assert_eq!(gpu.nvmap_fd, 7);
+            assert_eq!(gpu.timeout, 500);
+            assert_eq!(gpu.zcull_gpu_va, 0x1234_0000);
+            assert_eq!(gpu.zcull_mode, 2);
+            assert_eq!(gpu.error_notifier_mem, 3);
+            assert_eq!(gpu.timeslice, 1300);
+        }
+        assert_eq!(
+            env.ioctl1(
+                fd,
+                make_ioctl(b'H', 0x0D, 4, true, false),
+                &0x96u32.to_le_bytes(),
+                4
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+        {
+            let st = env.state.lock().expect("lock");
+            let Some(OpenDevice::HostGpu(gpu)) = st.open_fds.get(&fd) else {
+                panic!("expected HostGpu");
+            };
+            assert_eq!(gpu.timeslice, 5200);
+        }
+
+        // ioctl2 wrong group or wrong cmd -> NotImplemented
+        assert_eq!(
+            env.ioctl2(
+                fd,
+                make_ioctl(b'H', 0x99, 24, true, true),
+                &[0u8; 24],
+                &[],
+                24
+            )
+            .0,
+            NvResult::NotImplemented.as_u32()
+        );
+        assert_eq!(
+            env.ioctl2(
+                fd,
+                make_ioctl(b'G', 0x1B, 24, true, true),
+                &[0u8; 24],
+                &[],
+                24
+            )
+            .0,
+            NvResult::NotImplemented.as_u32()
+        );
+
+        // AllocObjCtx for all 6 valid Maxwell classes
+        for (idx, class_num) in [0x902Du32, 0xB197, 0xB1C0, 0xA140, 0xB0B5, 0xB06F]
+            .into_iter()
+            .enumerate()
+        {
+            let mut obj_in = [0u8; 16];
+            put_u32_le(&mut obj_in, 0, class_num);
+            let (res, out) = env.ioctl1(fd, make_ioctl(b'H', 0x09, 16, true, true), &obj_in, 16);
+            assert_eq!(res, NvResult::Success.as_u32());
+            assert_eq!(get_u64_le(&out, 8), (idx as u64) + 1);
+        }
+
+        // SubmitGpfifo flag combinations & entry count validation
+        let mut sub = [0u8; 24];
+        put_u32_le(&mut sub, 8, 0);
+        put_u32_le(
+            &mut sub,
+            12,
+            SUBMIT_FLAG_FENCE_WAIT | SUBMIT_FLAG_INCREMENT_VALUE,
+        );
+        assert_eq!(
+            env.ioctl1(fd, make_ioctl(b'H', 0x1B, 24, true, true), &sub, 24)
+                .0,
+            NvResult::BadParameter.as_u32()
+        );
+
+        // FENCE_WAIT alone -> Success, delta = 0
+        put_u32_le(&mut sub, 12, SUBMIT_FLAG_FENCE_WAIT);
+        put_u32_le(&mut sub, 20, 9);
+        let (res, out) = env.ioctl1(fd, make_ioctl(b'H', 0x1B, 24, true, true), &sub, 24);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&out, 20), 0);
+
+        // flags = 0 -> Success, delta = 0
+        put_u32_le(&mut sub, 12, 0);
+        put_u32_le(&mut sub, 20, 7);
+        let (res, out) = env.ioctl1(fd, make_ioctl(b'H', 0x1B, 24, true, true), &sub, 24);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&out, 20), 0);
+
+        // INCREMENT_VALUE alone -> delta = 5
+        put_u32_le(&mut sub, 12, SUBMIT_FLAG_INCREMENT_VALUE);
+        put_u32_le(&mut sub, 20, 5);
+        let (res, out) = env.ioctl1(fd, make_ioctl(b'H', 0x1B, 24, true, true), &sub, 24);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&out, 20), 5);
+
+        // FENCE_INCREMENT | INCREMENT_VALUE -> delta = 2 + 3 = 5 (total 10)
+        put_u32_le(
+            &mut sub,
+            12,
+            SUBMIT_FLAG_FENCE_INCREMENT | SUBMIT_FLAG_INCREMENT_VALUE,
+        );
+        put_u32_le(&mut sub, 20, 3);
+        let (res, out) = env.ioctl1(fd, make_ioctl(b'H', 0x1B, 24, true, true), &sub, 24);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&out, 20), 10);
+
+        // ioctl2 inline entries: avail=2 -> num_entries=1 ok, num_entries=3 -> InvalidSize
+        let inl16 = [0u8; 16];
+        put_u32_le(&mut sub, 12, 0);
+        put_u32_le(&mut sub, 8, 1);
+        assert_eq!(
+            env.ioctl2(fd, make_ioctl(b'H', 0x1B, 24, true, true), &sub, &inl16, 24)
+                .0,
+            NvResult::Success.as_u32()
+        );
+        put_u32_le(&mut sub, 8, 3);
+        assert_eq!(
+            env.ioctl2(fd, make_ioctl(b'H', 0x1B, 24, true, true), &sub, &inl16, 24)
+                .0,
+            NvResult::InvalidSize.as_u32()
+        );
+
+        // ioctl1 (b'H', 0x08) trailing entries: 24 + 16 bytes (avail=2) -> 1 ok, 2 ok, 3 InvalidSize
+        let mut sub_trail = [0u8; 40];
+        put_u32_le(&mut sub_trail, 8, 1);
+        assert_eq!(
+            env.ioctl1(fd, make_ioctl(b'H', 0x08, 40, true, true), &sub_trail, 24)
+                .0,
+            NvResult::Success.as_u32()
+        );
+        put_u32_le(&mut sub_trail, 8, 2);
+        assert_eq!(
+            env.ioctl1(fd, make_ioctl(b'H', 0x08, 40, true, true), &sub_trail, 24)
+                .0,
+            NvResult::Success.as_u32()
+        );
+        put_u32_le(&mut sub_trail, 8, 3);
+        assert_eq!(
+            env.ioctl1(fd, make_ioctl(b'H', 0x08, 40, true, true), &sub_trail, 24)
+                .0,
+            NvResult::InvalidSize.as_u32()
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers NvDrvService cmds 6/8/9/13, handle_close retention, and exact ioctl1/2/3 buffer cap boundaries"
+    )]
+    fn nvdrv_service_cmds_close_retention_and_ioctl_cap_boundaries() {
+        // Direct NvDrvService unit checks: is_initialized, aruid, handle_initialize raw_in bounds,
+        // and exact MAX_BUFFER_COPY_BYTES_PER_DESC / MAX_BUFFER_COPY_BYTES_TOTAL boundaries.
+        let state = Arc::new(Mutex::new(NvDrvState::new()));
+        let mut svc = NvDrvService::new("nvdrv", Arc::clone(&state));
+        assert_eq!(svc.service_name(), "nvdrv");
+        assert_eq!(svc.interface_name(), "nvdrv::INvDrvServices");
+        assert_eq!(svc.command_table().len(), NVDRV_COMMANDS.len());
+        assert!(!svc.is_initialized());
+        assert_eq!(svc.aruid(), 0);
+
+        let dummy_handles = [
+            crate::handle_table::ResolvedHandle::CurrentProcess,
+            crate::handle_table::ResolvedHandle::CurrentProcess,
+        ];
+        // raw_in.len() == 0 (< 4) -> CMIF_INVALID_IN_RAW_SIZE
+        let req_short = make_direct_req(3, &[], &[], &[], &dummy_handles);
+        assert_eq!(
+            svc.handle_initialize(&req_short).result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+        assert!(!svc.is_initialized());
+
+        // raw_in.len() == 4 with 2 handles -> SUCCESS
+        let req_init = make_direct_req(3, &[0u8; 4], &[], &[], &dummy_handles);
+        assert_eq!(svc.handle_initialize(&req_init).result, ResultCode::SUCCESS);
+        assert!(svc.is_initialized());
+
+        // SetAruid updates aruid()
+        let aruid_val = 0x1234_5678_9ABC_DEF0u64;
+        let aruid_bytes = aruid_val.to_le_bytes();
+        let req_aruid = make_direct_req(8, &aruid_bytes, &[], &[], &[]);
+        assert_eq!(svc.handle_set_aruid(&req_aruid).result, ResultCode::SUCCESS);
+        assert_eq!(svc.aruid(), aruid_val);
+
+        // Exact buffer cap boundaries for ioctl1, ioctl2, ioctl3
+        let fd = state
+            .lock()
+            .expect("lock")
+            .open_device("/dev/nvmap")
+            .expect("open");
+        let mut raw_in = [0u8; 8];
+        put_i32_le(&mut raw_in, 0, fd);
+        put_u32_le(&mut raw_in, 4, make_ioctl(0x01, 0xFF, 4, false, true));
+
+        let cap = MAX_BUFFER_COPY_BYTES_PER_DESC;
+        let cap_over = cap + 1;
+        assert_eq!(
+            svc.handle_ioctl1_with_time(&make_direct_req(1, &raw_in, &[cap], &[], &[]), 0)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            svc.handle_ioctl1_with_time(&make_direct_req(1, &raw_in, &[cap_over], &[], &[]), 0)
+                .result,
+            ResultCode::KERNEL_OUT_OF_MEMORY
+        );
+        assert_eq!(
+            svc.handle_ioctl2(&make_direct_req(11, &raw_in, &[cap], &[], &[]))
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            svc.handle_ioctl2(&make_direct_req(11, &raw_in, &[cap_over], &[], &[]))
+                .result,
+            ResultCode::KERNEL_OUT_OF_MEMORY
+        );
+        assert_eq!(
+            svc.handle_ioctl3(&make_direct_req(12, &raw_in, &[cap, cap], &[], &[]))
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            svc.handle_ioctl3(&make_direct_req(12, &raw_in, &[cap_over, 0], &[], &[]))
+                .result,
+            ResultCode::KERNEL_OUT_OF_MEMORY
+        );
+        assert_eq!(
+            svc.handle_ioctl3(&make_direct_req(12, &raw_in, &[0, cap_over], &[], &[]))
+                .result,
+            ResultCode::KERNEL_OUT_OF_MEMORY
+        );
+
+        // Full CMIF env: cmds 6, 8, 9, 13 + handle_close retaining other fds & events
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+
+        for (cmd_id, payload) in [
+            (6u32, &[][..]),
+            (8u32, &aruid_bytes[..]),
+            (9u32, &[][..]),
+            (13u32, &[][..]),
+        ] {
+            let req = build_cmif_req(false, &[], &[], &[], &[], &[], cmd_id, payload);
+            let resp = send_cmif(
+                &mut env.router,
+                &mut env.kernel,
+                env.caller,
+                env.session,
+                &mut env.mem,
+                &req,
+            );
+            assert_eq!(resp.result, ResultCode::SUCCESS, "cmd {cmd_id} failed");
+        }
+
+        let (ctrl_fd, _) = env.open("/dev/nvhost-ctrl");
+        let (gpu_fd, _) = env.open("/dev/nvhost-ctrl-gpu");
+        let (ctrl_ev0_res, ctrl_ev0_h) = env.query_event(ctrl_fd, 0);
+        let (ctrl_ev1_res, ctrl_ev1_h) = env.query_event(ctrl_fd, 1);
+        let (gpu_ev_res, gpu_ev_h) = env.query_event(gpu_fd, 1);
+        assert_eq!(ctrl_ev0_res, NvResult::Success.as_u32());
+        assert_eq!(ctrl_ev1_res, NvResult::Success.as_u32());
+        assert_eq!(gpu_ev_res, NvResult::Success.as_u32());
+        for h in ctrl_ev0_h.into_iter().chain(ctrl_ev1_h).chain(gpu_ev_h) {
+            let _ = env.kernel.dispatch_svc(
+                env.caller,
+                crate::svc::SvcRequest::CloseHandle { handle: h },
+                None,
+            );
+        }
+        let objects_before_close = env.kernel.objects().len();
+        // Close ONLY ctrl_fd: releases ctrl_fd's 2 events (-2 objects), retains gpu_fd & its 1 event
+        assert_eq!(env.close(ctrl_fd), NvResult::Success.as_u32());
+        assert_eq!(env.state.lock().expect("lock").open_fd_count(), 1);
+        assert_eq!(env.kernel.objects().len(), objects_before_close - 2);
+
+        // Reclaiming session must close remaining gpu_fd and release gpu_fd's event (-1 more object)
+        env.router.reclaim_session(&mut env.kernel, env.session);
+        assert_eq!(env.state.lock().expect("lock").open_fd_count(), 0);
+        assert_eq!(env.kernel.objects().len(), objects_before_close - 3);
     }
 }

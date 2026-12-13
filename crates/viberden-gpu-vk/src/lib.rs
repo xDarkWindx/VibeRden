@@ -44,7 +44,8 @@ pub use maxwell_3d_sink::{
     MAX_SHADER_CODE_BYTES, VkMaxwell3dSink, VkMaxwell3dSinkConfig, fetch_maxwell_shader_bytecode,
     fetch_maxwell_textures_2d, map_maxwell_blend_factor, map_maxwell_blend_op,
     map_maxwell_compare_op, map_maxwell_rt_format, map_maxwell_topology, map_maxwell_vertex_layout,
-    map_maxwell_viewport, read_rt_pixels_from_bus, write_rt_readback_to_bus,
+    map_maxwell_viewport, read_rt_pixels_from_bus, read_zeta_d32_from_bus,
+    write_rt_readback_to_bus, write_zeta_d32_to_bus,
 };
 pub use maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, DepthState, MAX_TEXTURE_2D_SLOTS,

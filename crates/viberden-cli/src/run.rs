@@ -964,7 +964,6 @@ impl CliMaxwellGpuBackend {
         let sink_3d = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
             policies,
             validation: cfg!(debug_assertions),
-            ..VkMaxwell3dSinkConfig::default()
         });
         Ok(Self {
             hosts,

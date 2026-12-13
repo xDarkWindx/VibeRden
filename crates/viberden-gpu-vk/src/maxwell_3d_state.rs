@@ -31,6 +31,13 @@ const DEPTH_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     layer_count: 1,
 };
 
+pub(crate) const DEPTH_LAYERS: vk::ImageSubresourceLayers = vk::ImageSubresourceLayers {
+    aspect_mask: vk::ImageAspectFlags::DEPTH,
+    mip_level: 0,
+    base_array_layer: 0,
+    layer_count: 1,
+};
+
 const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     aspect_mask: vk::ImageAspectFlags::COLOR,
     base_mip_level: 0,
@@ -376,13 +383,17 @@ pub(crate) struct MaxwellDepthTarget {
     pub(crate) image: vk::Image,
     pub(crate) memory: vk::DeviceMemory,
     pub(crate) view: vk::ImageView,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
     pub(crate) layout: Lay,
     pub(crate) initialized: bool,
 }
 
 impl MaxwellDepthTarget {
     pub(crate) fn create(ctx: &VkHeadlessContext, width: u32, height: u32) -> Res<Self> {
-        let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+            .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
+            .bitor(vk::ImageUsageFlags::TRANSFER_DST);
         let (image, memory) =
             create_2d_image_and_mem(ctx, width, height, vk::Format::D32_SFLOAT, usage)?;
         let (_, dev) = dev_handles(ctx)?;
@@ -406,6 +417,8 @@ impl MaxwellDepthTarget {
             image,
             memory,
             view,
+            width,
+            height,
             layout: Lay::UNDEFINED,
             initialized: false,
         })
@@ -421,13 +434,31 @@ impl MaxwellDepthTarget {
     }
 }
 
-/// Returns `(src_stage, src_access)` for transitioning a depth image to `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`.
+/// Returns `(src_stage, src_access)` for transitioning a depth image out of `old_layout`.
 pub(crate) fn depth_barrier_src_sync(old_layout: Lay) -> (Stg, Acc) {
     let depth_stages = Stg::EARLY_FRAGMENT_TESTS.bitor(Stg::LATE_FRAGMENT_TESTS);
-    if old_layout == Lay::UNDEFINED {
-        (Stg::TOP_OF_PIPE, Acc::empty())
-    } else {
-        (depth_stages, Acc::DEPTH_STENCIL_ATTACHMENT_WRITE)
+    match old_layout {
+        Lay::UNDEFINED => (Stg::TOP_OF_PIPE, Acc::empty()),
+        Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => {
+            (depth_stages, Acc::DEPTH_STENCIL_ATTACHMENT_WRITE)
+        }
+        Lay::TRANSFER_DST_OPTIMAL => (Stg::TRANSFER, Acc::TRANSFER_WRITE),
+        Lay::TRANSFER_SRC_OPTIMAL => (Stg::TRANSFER, Acc::TRANSFER_READ),
+        _ => (Stg::ALL_COMMANDS, Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE)),
+    }
+}
+
+/// Returns `(dst_stage, dst_access)` for transitioning a depth image into `new_layout`.
+pub(crate) fn depth_barrier_dst_sync(new_layout: Lay) -> Res<(Stg, Acc)> {
+    let depth_stages = Stg::EARLY_FRAGMENT_TESTS.bitor(Stg::LATE_FRAGMENT_TESTS);
+    let depth_rw = Acc::DEPTH_STENCIL_ATTACHMENT_READ.bitor(Acc::DEPTH_STENCIL_ATTACHMENT_WRITE);
+    match new_layout {
+        Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => Ok((depth_stages, depth_rw)),
+        Lay::TRANSFER_DST_OPTIMAL => Ok((Stg::TRANSFER, Acc::TRANSFER_WRITE)),
+        Lay::TRANSFER_SRC_OPTIMAL => Ok((Stg::TRANSFER, Acc::TRANSFER_READ)),
+        _ => Err(E::RecorderStateViolation(
+            "unsupported_depth_layout_transition",
+        )),
     }
 }
 
@@ -445,21 +476,21 @@ pub(crate) const fn depth_attachment_ops(
     }
 }
 
-/// Transitions a depth image to `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`.
-pub(crate) fn cmd_depth_barrier_to_attachment(
+/// Transitions a depth image from `old_layout` to `new_layout`.
+pub(crate) fn cmd_depth_barrier(
     dev: &ash::Device,
     cb: vk::CommandBuffer,
     image: vk::Image,
     old_layout: Lay,
-) {
-    let depth_stages = Stg::EARLY_FRAGMENT_TESTS.bitor(Stg::LATE_FRAGMENT_TESTS);
-    let depth_rw = Acc::DEPTH_STENCIL_ATTACHMENT_READ.bitor(Acc::DEPTH_STENCIL_ATTACHMENT_WRITE);
+    new_layout: Lay,
+) -> Res<()> {
     let (src_stage, src_access) = depth_barrier_src_sync(old_layout);
+    let (dst_stage, dst_access) = depth_barrier_dst_sync(new_layout)?;
     let bar = [vk::ImageMemoryBarrier::default()
         .src_access_mask(src_access)
-        .dst_access_mask(depth_rw)
+        .dst_access_mask(dst_access)
         .old_layout(old_layout)
-        .new_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+        .new_layout(new_layout)
         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .image(image)
@@ -469,13 +500,30 @@ pub(crate) fn cmd_depth_barrier_to_attachment(
         dev.cmd_pipeline_barrier(
             cb,
             src_stage,
-            depth_stages,
+            dst_stage,
             vk::DependencyFlags::empty(),
             &[],
             &[],
             &bar,
         );
     }
+    Ok(())
+}
+
+/// Transitions a depth image to `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`.
+pub(crate) fn cmd_depth_barrier_to_attachment(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    image: vk::Image,
+    old_layout: Lay,
+) {
+    let _ = cmd_depth_barrier(
+        dev,
+        cb,
+        image,
+        old_layout,
+        Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    );
 }
 
 /// Transitions a sampled 2D color texture from `TRANSFER_DST_OPTIMAL` to `SHADER_READ_ONLY_OPTIMAL`.
@@ -592,8 +640,9 @@ mod tests {
     use super::{
         BlendFactor, BlendOp, BlendState, CompareOp, DepthState, MAX_TEXTURE_2D_SLOTS,
         Maxwell3dAddressMode, Maxwell3dFilter, Maxwell3dSamplerConfig, Maxwell3dTexture2dUpload,
-        Tex2dBindingSpec, color_write_mask_to_vk, depth_attachment_ops, depth_barrier_src_sync,
-        merge_tex2d_bindings, validate_clear_depth, validate_texture_2d_upload,
+        Tex2dBindingSpec, color_write_mask_to_vk, depth_attachment_ops, depth_barrier_dst_sync,
+        depth_barrier_src_sync, merge_tex2d_bindings, validate_clear_depth,
+        validate_texture_2d_upload,
     };
     use crate::VkBackendError;
 
@@ -942,6 +991,10 @@ mod tests {
 
     #[test]
     fn depth_sync_and_attachment_ops_cover_all_states() {
+        let depth_stages = vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+        let depth_rw = vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
         assert_eq!(
             depth_barrier_src_sync(vk::ImageLayout::UNDEFINED),
             (
@@ -952,10 +1005,55 @@ mod tests {
         assert_eq!(
             depth_barrier_src_sync(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
             (
-                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                depth_stages,
                 vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
             )
+        );
+        assert_eq!(
+            depth_barrier_src_sync(vk::ImageLayout::TRANSFER_DST_OPTIMAL),
+            (
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_WRITE
+            )
+        );
+        assert_eq!(
+            depth_barrier_src_sync(vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
+            (
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_READ
+            )
+        );
+        assert_eq!(
+            depth_barrier_src_sync(vk::ImageLayout::GENERAL),
+            (
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE
+            )
+        );
+
+        assert_eq!(
+            depth_barrier_dst_sync(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+            Ok((depth_stages, depth_rw))
+        );
+        assert_eq!(
+            depth_barrier_dst_sync(vk::ImageLayout::TRANSFER_DST_OPTIMAL),
+            Ok((
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_WRITE
+            ))
+        );
+        assert_eq!(
+            depth_barrier_dst_sync(vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
+            Ok((
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_READ
+            ))
+        );
+        assert_eq!(
+            depth_barrier_dst_sync(vk::ImageLayout::PRESENT_SRC_KHR),
+            Err(VkBackendError::RecorderStateViolation(
+                "unsupported_depth_layout_transition"
+            ))
         );
 
         assert_eq!(

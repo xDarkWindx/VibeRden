@@ -31,9 +31,10 @@ use crate::cmd_ops::{
 use crate::context_probe::vk_err;
 use crate::maxwell_3d_pool::{MAX_PREFETCH_QUEUE_DEPTH, PipelineCompilePool};
 use crate::maxwell_3d_state::{
-    BlendState, DepthState, Maxwell3dTexture2dUpload, MaxwellDepthTarget, MaxwellTexture2d,
-    Tex2dBindingSpec, cmd_depth_barrier_to_attachment, cmd_tex2d_barrier_transfer_to_shader_read,
-    depth_attachment_ops, merge_tex2d_bindings, validate_clear_depth, validate_texture_2d_upload,
+    BlendState, DEPTH_LAYERS, DepthState, Maxwell3dTexture2dUpload, MaxwellDepthTarget,
+    MaxwellTexture2d, Tex2dBindingSpec, cmd_depth_barrier, cmd_depth_barrier_to_attachment,
+    cmd_tex2d_barrier_transfer_to_shader_read, depth_attachment_ops, merge_tex2d_bindings,
+    validate_clear_depth, validate_texture_2d_upload,
 };
 use crate::resources::{VkBufferEntry, create_2d_image_and_mem, dev_handles};
 use crate::shaders::validate_spirv_words;
@@ -1283,6 +1284,16 @@ fn prepare_descriptors(
     Ok(Some(desc_set))
 }
 
+fn host_readback_buffer_barrier(buffer: vk::Buffer, size: u64) -> vk::BufferMemoryBarrier<'static> {
+    vk::BufferMemoryBarrier::default()
+        .src_access_mask(Acc::TRANSFER_WRITE)
+        .dst_access_mask(Acc::HOST_READ)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .buffer(buffer)
+        .size(size)
+}
+
 #[derive(Clone, Copy)]
 enum DrawKind<'a> {
     Arrays {
@@ -1678,6 +1689,177 @@ impl Maxwell3dVkSession {
                 Lay::TRANSFER_DST_OPTIMAL,
                 Lay::COLOR_ATTACHMENT_OPTIMAL,
             )?;
+        }
+        self.submit_and_wait(cb)
+    }
+
+    /// Uploads raw tightly-packed `D32_SFLOAT` depth bytes (`width * height * 4` bytes) into the
+    /// offscreen depth target so guest RAM remains the source of truth for `ZETA`.
+    pub fn upload_depth_target_f32(&mut self, bytes: &[u8]) -> Res<()> {
+        let (old_layout, image, width, height) = {
+            let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
+            (d.layout, d.image, d.width, d.height)
+        };
+        let expected_u64 = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|px| px.checked_mul(4))
+            .ok_or(E::RecorderStateViolation("depth_upload_size_mismatch"))?;
+        let actual_u64 = u64::try_from(bytes.len())
+            .map_err(|_| E::RecorderStateViolation("depth_upload_size_mismatch"))?;
+        if actual_u64 != expected_u64 {
+            return Err(E::RecorderStateViolation("depth_upload_size_mismatch"));
+        }
+        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let staging = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let buf =
+                VkBufferEntry::create(ctx, expected_u64, BufUse::TRANSFER_SRC, host_flags, false)?;
+            if let Err(e) = buf.write_host(ctx, bytes) {
+                buf.destroy(ctx);
+                return Err(e);
+            }
+            buf
+        };
+        let copy_res =
+            self.record_and_submit_depth_upload(image, old_layout, &staging, width, height);
+        if let Some(ctx) = self.context.as_ref() {
+            staging.destroy(ctx);
+        }
+        copy_res?;
+        if let Some(d) = self.depth_target.as_mut() {
+            d.layout = Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            d.initialized = true;
+        }
+        Ok(())
+    }
+
+    fn record_and_submit_depth_upload(
+        &mut self,
+        image: vk::Image,
+        old_layout: Lay,
+        staging: &VkBufferEntry,
+        width: u32,
+        height: u32,
+    ) -> Res<()> {
+        let cb = self.begin_command_buffer()?;
+        {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            cmd_depth_barrier(dev, cb, image, old_layout, Lay::TRANSFER_DST_OPTIMAL)?;
+            let copy = [vk::BufferImageCopy::default()
+                .image_subresource(DEPTH_LAYERS)
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })];
+            // SAFETY: `staging.buffer` holds `width * height * 4` D32 bytes and `image` is in `TRANSFER_DST_OPTIMAL`.
+            unsafe {
+                dev.cmd_copy_buffer_to_image(
+                    cb,
+                    staging.buffer,
+                    image,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                    &copy,
+                );
+            }
+            cmd_depth_barrier(
+                dev,
+                cb,
+                image,
+                Lay::TRANSFER_DST_OPTIMAL,
+                Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            )?;
+        }
+        self.submit_and_wait(cb)
+    }
+
+    /// Reads back the offscreen `D32_SFLOAT` depth target as tightly packed little-endian `f32`
+    /// bytes (`width * height * 4`).
+    pub fn readback_depth_f32(&mut self) -> Res<Vec<u8>> {
+        let (old_layout, initialized, image, width, height) = {
+            let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
+            (d.layout, d.initialized, d.image, d.width, d.height)
+        };
+        if !initialized {
+            return Err(E::RecorderStateViolation("readback_uninitialized_depth"));
+        }
+        let rb_err = || E::ReadbackError(String::from("depth_readback_size_overflow"));
+        let rb_u64 = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(rb_err)?;
+        let rb_usize = usize::try_from(rb_u64).map_err(|_| rb_err())?;
+
+        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let staging = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            VkBufferEntry::create(ctx, rb_u64, BufUse::TRANSFER_DST, host_flags, false)?
+        };
+        let copy_res = self
+            .record_and_submit_depth_readback(image, old_layout, width, height, &staging, rb_u64);
+        let read_res = match copy_res {
+            Ok(()) => {
+                if let Some(d) = self.depth_target.as_mut() {
+                    d.layout = Lay::TRANSFER_SRC_OPTIMAL;
+                }
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                staging.read_host(ctx, rb_usize)
+            }
+            Err(e) => Err(e),
+        };
+        if let Some(ctx) = self.context.as_ref() {
+            staging.destroy(ctx);
+        }
+        read_res
+    }
+
+    fn record_and_submit_depth_readback(
+        &mut self,
+        image: vk::Image,
+        old_layout: Lay,
+        width: u32,
+        height: u32,
+        staging: &VkBufferEntry,
+        rb_u64: u64,
+    ) -> Res<()> {
+        let cb = self.begin_command_buffer()?;
+        {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            cmd_depth_barrier(dev, cb, image, old_layout, Lay::TRANSFER_SRC_OPTIMAL)?;
+            let copy = [vk::BufferImageCopy {
+                image_subresource: DEPTH_LAYERS,
+                image_extent: vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                },
+                ..Default::default()
+            }];
+            // SAFETY: `image` is in `TRANSFER_SRC_OPTIMAL` and `staging.size_bytes == rb_u64`.
+            unsafe {
+                dev.cmd_copy_image_to_buffer(
+                    cb,
+                    image,
+                    Lay::TRANSFER_SRC_OPTIMAL,
+                    staging.buffer,
+                    &copy,
+                );
+            }
+            let post_bar = [host_readback_buffer_barrier(staging.buffer, rb_u64)];
+            // SAFETY: `cb` is outside a render pass; makes depth transfer write visible to host read.
+            unsafe {
+                dev.cmd_pipeline_barrier(
+                    cb,
+                    Stg::TRANSFER,
+                    Stg::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &post_bar,
+                    &[],
+                );
+            }
         }
         self.submit_and_wait(cb)
     }
@@ -4622,6 +4804,40 @@ mod tests {
                 "draw_uninitialized_depth"
             ))
         );
+        assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_upload_and_readback_depth_target_f32_round_trip_and_guards() {
+        let mut session = new_session(4, 4, PixelFormat::Rgba8Unorm);
+        assert_eq!(
+            session.readback_depth_f32(),
+            Err(VkBackendError::RecorderStateViolation(
+                "readback_uninitialized_depth"
+            ))
+        );
+        assert_eq!(
+            session.upload_depth_target_f32(&[0u8; 60]),
+            Err(VkBackendError::RecorderStateViolation(
+                "depth_upload_size_mismatch"
+            ))
+        );
+        let depths: Vec<f32> = (0u16..16u16).map(|i| f32::from(i) / 15.0).collect();
+        let depth_bytes = encode_f32s(&depths);
+        session.upload_depth_target_f32(&depth_bytes).unwrap();
+        let rb = session.readback_depth_f32().unwrap();
+        assert_eq!(rb, depth_bytes);
+
+        // Transition out of TRANSFER_SRC_OPTIMAL back into attachment for clear + readback.
+        let bar = super::host_readback_buffer_barrier(ash::vk::Buffer::null(), 64);
+        assert_eq!(bar.src_access_mask, ash::vk::AccessFlags::TRANSFER_WRITE);
+        assert_eq!(bar.dst_access_mask, ash::vk::AccessFlags::HOST_READ);
+        assert_eq!(bar.offset, 0);
+        assert_eq!(bar.size, 64);
+
+        session.clear_target(None, Some(0.25)).unwrap();
+        let cleared = session.readback_depth_f32().unwrap();
+        assert_eq!(&cleared[0..4], &0.25f32.to_le_bytes());
         assert_eq!(session.finish().unwrap().error_count, 0);
     }
 }

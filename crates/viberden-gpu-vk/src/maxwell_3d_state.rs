@@ -46,6 +46,51 @@ const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     layer_count: 1,
 };
 
+/// Polygon face culling mode for [`RasterizerState`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CullMode {
+    #[default]
+    None,
+    Front,
+    Back,
+    FrontAndBack,
+}
+
+impl CullMode {
+    pub(crate) const fn to_vk(self) -> vk::CullModeFlags {
+        match self {
+            Self::None => vk::CullModeFlags::NONE,
+            Self::Front => vk::CullModeFlags::FRONT,
+            Self::Back => vk::CullModeFlags::BACK,
+            Self::FrontAndBack => vk::CullModeFlags::FRONT_AND_BACK,
+        }
+    }
+}
+
+/// Front-facing triangle winding order for [`RasterizerState`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FrontFace {
+    #[default]
+    CounterClockwise,
+    Clockwise,
+}
+
+impl FrontFace {
+    pub(crate) const fn to_vk(self) -> vk::FrontFace {
+        match self {
+            Self::CounterClockwise => vk::FrontFace::COUNTER_CLOCKWISE,
+            Self::Clockwise => vk::FrontFace::CLOCKWISE,
+        }
+    }
+}
+
+/// Rasterizer culling and front-face winding pipeline state (enters [`crate::Maxwell3dPipelineKey`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RasterizerState {
+    pub cull_mode: CullMode,
+    pub front_face: FrontFace,
+}
+
 /// Depth comparison operator for [`DepthState`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CompareOp {
@@ -1066,6 +1111,31 @@ mod tests {
         assert_eq!(
             depth_attachment_ops(true),
             (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE)
+        );
+    }
+
+    #[test]
+    fn cull_mode_and_front_face_vk_mappings_cover_all_variants() {
+        use super::{CullMode, FrontFace, RasterizerState};
+
+        assert_eq!(CullMode::None.to_vk(), vk::CullModeFlags::NONE);
+        assert_eq!(CullMode::Front.to_vk(), vk::CullModeFlags::FRONT);
+        assert_eq!(CullMode::Back.to_vk(), vk::CullModeFlags::BACK);
+        assert_eq!(
+            CullMode::FrontAndBack.to_vk(),
+            vk::CullModeFlags::FRONT_AND_BACK
+        );
+        assert_eq!(
+            FrontFace::CounterClockwise.to_vk(),
+            vk::FrontFace::COUNTER_CLOCKWISE
+        );
+        assert_eq!(FrontFace::Clockwise.to_vk(), vk::FrontFace::CLOCKWISE);
+        assert_eq!(
+            RasterizerState::default(),
+            RasterizerState {
+                cull_mode: CullMode::None,
+                front_face: FrontFace::CounterClockwise,
+            }
         );
     }
 }

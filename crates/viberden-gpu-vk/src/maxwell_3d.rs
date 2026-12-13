@@ -33,7 +33,7 @@ use crate::context_probe::vk_err;
 use crate::maxwell_3d_pool::{MAX_PREFETCH_QUEUE_DEPTH, PipelineCompilePool};
 use crate::maxwell_3d_state::{
     BlendFactor, BlendState, DEPTH_LAYERS, DepthState, Maxwell3dTexture2dUpload,
-    MaxwellDepthTarget, MaxwellTexture2d, Tex2dBindingSpec, cmd_depth_barrier,
+    MaxwellDepthTarget, MaxwellTexture2d, RasterizerState, Tex2dBindingSpec, cmd_depth_barrier,
     cmd_depth_barrier_to_attachment, cmd_tex2d_barrier_transfer_to_shader_read,
     depth_attachment_ops, merge_tex2d_bindings, validate_clear_depth, validate_texture_2d_upload,
 };
@@ -513,6 +513,7 @@ pub struct Maxwell3dPipelineKey {
     pub vertex_layout: Maxwell3dVertexLayout,
     pub depth_state: DepthState,
     pub blend_state: BlendState,
+    pub rasterizer_state: RasterizerState,
 }
 
 /// Owned compilation request suitable for synchronous or background pipeline compilation.
@@ -525,6 +526,7 @@ pub struct PipelineCompileRequest {
     pub vertex_layout: Maxwell3dVertexLayout,
     pub depth_state: DepthState,
     pub blend_state: BlendState,
+    pub rasterizer_state: RasterizerState,
 }
 
 /// Borrowed draw descriptor for `draw_arrays` and `draw_indexed`.
@@ -540,6 +542,7 @@ pub struct Maxwell3dDrawDesc<'a> {
     pub scissor: Maxwell3dScissor,
     pub depth_state: DepthState,
     pub blend_state: BlendState,
+    pub rasterizer_state: RasterizerState,
 }
 
 /// Configuration for creating a [`Maxwell3dVkSession`].
@@ -917,11 +920,16 @@ pub(crate) fn compute_pipeline_key(
     vertex_layout: &Maxwell3dVertexLayout,
     depth_state: DepthState,
     blend_state: BlendState,
+    rasterizer_state: RasterizerState,
     device_limits: &Maxwell3dDeviceLimits,
     translate_config: &TranslateConfig,
 ) -> Res<Maxwell3dPipelineKey> {
     if blend_state.enable && target_format.numeric().is_integer() {
         return Err(E::UnsupportedPacket("blend_on_integer_rt"));
+    }
+    if blend_state.enable && target_format.has_ignored_alpha() && blend_reads_dst_alpha(blend_state)
+    {
+        return Err(E::UnsupportedPacket("blend_dst_alpha_on_ignored_alpha_rt"));
     }
     vertex_layout.validate_against(device_limits)?;
     let vs_cache_key =
@@ -936,6 +944,7 @@ pub(crate) fn compute_pipeline_key(
         vertex_layout: vertex_layout.clone(),
         depth_state,
         blend_state: blend_state.normalized_for_key(),
+        rasterizer_state,
     })
 }
 
@@ -954,6 +963,7 @@ pub(crate) struct CompilePipelineInputs<'a> {
     pub(crate) vertex_layout: &'a Maxwell3dVertexLayout,
     pub(crate) depth_state: DepthState,
     pub(crate) blend_state: BlendState,
+    pub(crate) rasterizer_state: RasterizerState,
     pub(crate) device_limits: &'a Maxwell3dDeviceLimits,
     pub(crate) translate_config: &'a TranslateConfig,
 }
@@ -1083,6 +1093,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         inputs.vertex_layout,
         inputs.depth_state,
         inputs.blend_state,
+        inputs.rasterizer_state,
     );
     // SAFETY: Shader modules may be destroyed immediately after `vkCreateGraphicsPipelines`.
     unsafe { dev.destroy_shader_module(frag_mod, None) };
@@ -1136,6 +1147,7 @@ fn build_graphics_pipeline(
     vertex_layout: &Maxwell3dVertexLayout,
     depth_state: DepthState,
     blend_state: BlendState,
+    rasterizer_state: RasterizerState,
 ) -> Res<vk::Pipeline> {
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
@@ -1177,8 +1189,8 @@ fn build_graphics_pipeline(
         .scissor_count(1);
     let rs = vk::PipelineRasterizationStateCreateInfo::default()
         .polygon_mode(vk::PolygonMode::FILL)
-        .cull_mode(vk::CullModeFlags::NONE)
-        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .cull_mode(rasterizer_state.cull_mode.to_vk())
+        .front_face(rasterizer_state.front_face.to_vk())
         .line_width(1.0);
     let ms = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
@@ -1513,14 +1525,18 @@ fn host_readback_buffer_barrier(buffer: vk::Buffer, size: u64) -> vk::BufferMemo
 enum DrawKind<'a> {
     Arrays {
         vertex_count: u32,
+        instance_count: u32,
         first_vertex: u32,
+        first_instance: u32,
     },
     Indexed {
         indices: &'a [u8],
         index_type: Maxwell3dIndexType,
         index_count: u32,
+        instance_count: u32,
         first_index: u32,
         vertex_offset: i32,
+        first_instance: u32,
     },
 }
 
@@ -1707,6 +1723,10 @@ impl Maxwell3dVkSession {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal lookup passes all pipeline key components directly"
+    )]
     fn get_or_compile_pipeline(
         &self,
         vs_bytecode: &[u8],
@@ -1715,6 +1735,7 @@ impl Maxwell3dVkSession {
         vertex_layout: &Maxwell3dVertexLayout,
         depth_state: DepthState,
         blend_state: BlendState,
+        rasterizer_state: RasterizerState,
     ) -> Res<Arc<Maxwell3dVkPipeline>> {
         let _ = self.context.as_ref().ok_or_else(finished_err)?;
         let target = self.target.as_ref().ok_or_else(finished_err)?;
@@ -1728,6 +1749,7 @@ impl Maxwell3dVkSession {
             vertex_layout,
             depth_state,
             blend_state,
+            rasterizer_state,
         )
     }
 
@@ -2349,11 +2371,25 @@ impl Maxwell3dVkSession {
         vertex_count: u32,
         first_vertex: u32,
     ) -> Res<()> {
+        self.draw_arrays_instanced(desc, vertex_count, 1, first_vertex, 0)
+    }
+
+    /// Executes an instanced non-indexed Maxwell 3D draw (`vkCmdDraw`) into the offscreen color target.
+    pub fn draw_arrays_instanced(
+        &mut self,
+        desc: &Maxwell3dDrawDesc<'_>,
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    ) -> Res<()> {
         self.draw_common(
             desc,
             DrawKind::Arrays {
                 vertex_count,
+                instance_count,
                 first_vertex,
+                first_instance,
             },
         )
     }
@@ -2368,14 +2404,44 @@ impl Maxwell3dVkSession {
         first_index: u32,
         vertex_offset: i32,
     ) -> Res<()> {
+        self.draw_indexed_instanced(
+            desc,
+            indices,
+            index_type,
+            index_count,
+            1,
+            first_index,
+            vertex_offset,
+            0,
+        )
+    }
+
+    /// Executes an instanced indexed Maxwell 3D draw (`vkCmdDrawIndexed`) into the offscreen color target.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Vulkan vkCmdDrawIndexed parameters directly"
+    )]
+    pub fn draw_indexed_instanced(
+        &mut self,
+        desc: &Maxwell3dDrawDesc<'_>,
+        indices: &[u8],
+        index_type: Maxwell3dIndexType,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
+        first_instance: u32,
+    ) -> Res<()> {
         self.draw_common(
             desc,
             DrawKind::Indexed {
                 indices,
                 index_type,
                 index_count,
+                instance_count,
                 first_index,
                 vertex_offset,
+                first_instance,
             },
         )
     }
@@ -2387,20 +2453,32 @@ impl Maxwell3dVkSession {
         match kind {
             DrawKind::Arrays {
                 vertex_count,
+                instance_count,
                 first_vertex,
-            } => validate_vertex_bounds(
-                desc.vertex_layout,
-                desc.vertex_data.len(),
-                first_vertex,
-                vertex_count,
-            )?,
+                ..
+            } => {
+                if instance_count == 0 {
+                    return Err(E::RecorderStateViolation("draw_zero_instances"));
+                }
+                validate_vertex_bounds(
+                    desc.vertex_layout,
+                    desc.vertex_data.len(),
+                    first_vertex,
+                    vertex_count,
+                )?;
+            }
             DrawKind::Indexed {
                 indices,
                 index_type,
                 index_count,
+                instance_count,
                 first_index,
                 vertex_offset,
+                ..
             } => {
+                if instance_count == 0 {
+                    return Err(E::RecorderStateViolation("draw_zero_instances"));
+                }
                 validate_index_bounds(indices.len(), index_type, first_index, index_count)?;
                 validate_indexed_vertex_bounds(
                     desc.vertex_layout,
@@ -2421,6 +2499,7 @@ impl Maxwell3dVkSession {
             desc.vertex_layout,
             desc.depth_state,
             desc.blend_state,
+            desc.rasterizer_state,
         )?;
         let mut transient = DrawTransient::empty();
         let draw_res =
@@ -2542,16 +2621,28 @@ impl Maxwell3dVkSession {
             match kind {
                 DrawKind::Arrays {
                     vertex_count,
+                    instance_count,
                     first_vertex,
+                    first_instance,
                 } => {
                     // SAFETY: Pipeline, viewport, scissor, descriptors, and VB are bound inside rendering.
-                    unsafe { dev.cmd_draw(cb, vertex_count, 1, first_vertex, 0) };
+                    unsafe {
+                        dev.cmd_draw(
+                            cb,
+                            vertex_count,
+                            instance_count,
+                            first_vertex,
+                            first_instance,
+                        );
+                    }
                 }
                 DrawKind::Indexed {
                     index_type,
                     index_count,
+                    instance_count,
                     first_index,
                     vertex_offset,
+                    first_instance,
                     ..
                 } => {
                     let ib = transient
@@ -2562,7 +2653,14 @@ impl Maxwell3dVkSession {
                     unsafe { dev.cmd_bind_index_buffer(cb, ib.buffer, 0, index_type.to_vk()) };
                     // SAFETY: Pipeline, viewport, scissor, descriptors, VB, and IB are bound inside rendering.
                     unsafe {
-                        dev.cmd_draw_indexed(cb, index_count, 1, first_index, vertex_offset, 0);
+                        dev.cmd_draw_indexed(
+                            cb,
+                            index_count,
+                            instance_count,
+                            first_index,
+                            vertex_offset,
+                            first_instance,
+                        );
                     }
                 }
             }
@@ -2795,8 +2893,9 @@ mod tests {
         validate_vs_inputs_against_layout, verify_color_target_format_supported,
     };
     use crate::maxwell_3d_state::{
-        BlendFactor, BlendOp, CompareOp, MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode,
-        Maxwell3dFilter, Maxwell3dSamplerConfig, Maxwell3dTexture2dUpload,
+        BlendFactor, BlendOp, CompareOp, CullMode, FrontFace, MAX_TEXTURE_2D_SLOTS,
+        Maxwell3dAddressMode, Maxwell3dFilter, Maxwell3dSamplerConfig, Maxwell3dTexture2dUpload,
+        RasterizerState,
     };
     use crate::{VkBackendError, VkHeadlessConfig, VkHeadlessContext};
 
@@ -3059,6 +3158,7 @@ mod tests {
                 scissor: Maxwell3dScissor::full_target(16, 16),
                 depth_state: DepthState::default(),
                 blend_state: BlendState::default(),
+                rasterizer_state: RasterizerState::default(),
             };
             session.draw_arrays(&desc, 3, 0).unwrap();
 
@@ -3110,6 +3210,7 @@ mod tests {
             scissor: Maxwell3dScissor::full_target(32, 32),
             depth_state: DepthState::default(),
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         session.draw_arrays(&desc_right, 6, 0).unwrap();
         assert_eq!(session.pipeline_cache_misses(), 1);
@@ -3180,6 +3281,7 @@ mod tests {
             scissor: Maxwell3dScissor::full_target(32, 32),
             depth_state: DepthState::default(),
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         session.draw_arrays(&desc, 6, 0).unwrap();
 
@@ -3228,6 +3330,7 @@ mod tests {
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         session
             .draw_indexed(&desc, &idx_bytes, Maxwell3dIndexType::U16, 6, 0, 0)
@@ -3267,6 +3370,7 @@ mod tests {
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         let err = session.draw_arrays(&bad_desc, 3, 0).unwrap_err();
         assert_eq!(
@@ -3316,6 +3420,7 @@ mod tests {
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         session1.draw_arrays(&desc, 3, 0).unwrap();
         let cache_bytes = session1.export_pipeline_cache_bytes().unwrap();
@@ -3414,6 +3519,7 @@ mod tests {
                 vertex_layout: layout.clone(),
                 depth_state: DepthState::default(),
                 blend_state: BlendState::default(),
+                rasterizer_state: RasterizerState::default(),
             })
             .unwrap();
 
@@ -3442,6 +3548,7 @@ mod tests {
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         session.draw_arrays(&desc, 3, 0).unwrap();
         assert!(session.pipeline_cache_hits() >= 1);
@@ -3468,6 +3575,7 @@ mod tests {
             vertex_layout: layout.clone(),
             depth_state: DepthState::default(),
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         // Duplicate prefetches + immediate draw on the same key must compile once and never drop.
         session.prefetch_pipeline(req.clone()).unwrap();
@@ -3489,6 +3597,7 @@ mod tests {
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         session.draw_arrays(&desc, 3, 0).unwrap();
         assert_eq!(session.pipeline_cache_len(), 1);
@@ -3522,6 +3631,7 @@ mod tests {
                         vertex_layout: layout.clone(),
                         depth_state: DepthState::default(),
                         blend_state: BlendState::default(),
+                        rasterizer_state: RasterizerState::default(),
                     })
                     .unwrap();
             }
@@ -3540,6 +3650,7 @@ mod tests {
                     vertex_layout: layout.clone(),
                     depth_state: DepthState::default(),
                     blend_state: BlendState::default(),
+                    rasterizer_state: RasterizerState::default(),
                 })
                 .unwrap();
         }
@@ -3737,6 +3848,7 @@ mod tests {
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         session.draw_arrays(&desc, 3, 0).unwrap();
 
@@ -3929,6 +4041,7 @@ mod tests {
                 scissor: Maxwell3dScissor::full_target(16, 16),
                 depth_state: DepthState::default(),
                 blend_state: BlendState::default(),
+                rasterizer_state: RasterizerState::default(),
             };
             assert_eq!(
                 sync_session.draw_arrays(&desc, 3, 0),
@@ -3964,6 +4077,7 @@ mod tests {
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         sync_session.draw_arrays(&texs_desc, 3, 0).unwrap();
         let rgba_texs = sync_session.readback_rgba().unwrap();
@@ -4104,6 +4218,7 @@ mod tests {
             scissor: Maxwell3dScissor::full_target(32, 32),
             depth_state: DepthState::default(),
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         session.draw_arrays(&desc, 6, 0).unwrap();
 
@@ -4408,6 +4523,7 @@ mod tests {
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         assert_eq!(
             session.draw_arrays(&desc, 3, 0),
@@ -4451,6 +4567,7 @@ mod tests {
                 scissor: Maxwell3dScissor::full_target(4, 4),
                 depth_state: DepthState::default(),
                 blend_state: BlendState::default(),
+                rasterizer_state: RasterizerState::default(),
             };
             session.draw_arrays(&desc, 3, 0).unwrap();
             let rgba = session.readback_rgba().unwrap();
@@ -4482,6 +4599,7 @@ mod tests {
                 scissor: Maxwell3dScissor::full_target(4, 4),
                 depth_state: DepthState::default(),
                 blend_state: BlendState::default(),
+                rasterizer_state: RasterizerState::default(),
             };
             session.draw_arrays(&desc, 3, 0).unwrap();
             let rgba = session.readback_rgba().unwrap();
@@ -4542,6 +4660,7 @@ mod tests {
                     scissor: Maxwell3dScissor::full_target(4, 4),
                     depth_state: DepthState::default(),
                     blend_state: BlendState::default(),
+                    rasterizer_state: RasterizerState::default(),
                 };
                 session.draw_arrays(&desc, 3, 0).unwrap();
                 let rgba = session.readback_rgba().unwrap();
@@ -4573,6 +4692,7 @@ mod tests {
                 scissor: Maxwell3dScissor::full_target(4, 4),
                 depth_state: DepthState::default(),
                 blend_state: BlendState::default(),
+                rasterizer_state: RasterizerState::default(),
             };
             session.draw_arrays(&desc, 3, 0).unwrap();
             let rgba = session.readback_rgba().unwrap();
@@ -4607,6 +4727,7 @@ mod tests {
                 vertex_layout: layout.clone(),
                 depth_state: DepthState::default(),
                 blend_state: BlendState::default(),
+                rasterizer_state: RasterizerState::default(),
             })
             .unwrap();
         assert_eq!(session.prefetch_queue_full_drops(), 1);
@@ -4619,6 +4740,7 @@ mod tests {
                 vertex_layout: layout.clone(),
                 depth_state: DepthState::default(),
                 blend_state: BlendState::default(),
+                rasterizer_state: RasterizerState::default(),
             })
             .unwrap();
         assert_eq!(session.prefetch_queue_full_drops(), 2);
@@ -4637,6 +4759,7 @@ mod tests {
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         session.draw_arrays(&desc, 3, 0).unwrap();
         let rgba = session.readback_rgba().unwrap();
@@ -4759,6 +4882,7 @@ mod tests {
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         session.draw_arrays(&desc, 6, 0).unwrap();
 
@@ -4801,6 +4925,7 @@ mod tests {
                 &layout,
                 DepthState::default(),
                 BlendState::default(),
+                RasterizerState::default(),
             )
             .unwrap();
         let dbg = format!("{pipe:?}");
@@ -4860,6 +4985,7 @@ mod tests {
             scissor: Maxwell3dScissor::full_target(32, 32),
             depth_state: depth_less_write,
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         session.draw_arrays(&desc_near, 6, 0).unwrap();
 
@@ -5030,6 +5156,7 @@ mod tests {
                 compare_op: CompareOp::Less,
             },
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         assert_eq!(
             session.draw_arrays(&depth_desc, 3, 0),
@@ -5057,6 +5184,7 @@ mod tests {
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         assert_eq!(
             session.draw_arrays(&tex_desc, 3, 0),
@@ -5088,6 +5216,7 @@ mod tests {
                 color_write_mask: 0x0F,
                 ..BlendState::default()
             },
+            RasterizerState::default(),
             &limits,
             &cfg,
         )
@@ -5103,6 +5232,7 @@ mod tests {
                 color_write_mask: 0xFF,
                 ..BlendState::default()
             },
+            RasterizerState::default(),
             &limits,
             &cfg,
         )
@@ -5118,6 +5248,7 @@ mod tests {
                 color_write_mask: 0x07,
                 ..BlendState::default()
             },
+            RasterizerState::default(),
             &limits,
             &cfg,
         )
@@ -5161,6 +5292,7 @@ mod tests {
                 compare_op: CompareOp::Less,
             },
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         session.draw_arrays(&write_no_test, 3, 0).unwrap();
 
@@ -5223,6 +5355,7 @@ mod tests {
                 compare_op: CompareOp::Less,
             },
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         assert_eq!(
             session.draw_arrays(&desc, 3, 0),
@@ -5365,6 +5498,7 @@ mod tests {
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         session.draw_arrays(&desc, 6, 0).unwrap();
         let rb = session.readback_rgba().unwrap();
@@ -5465,6 +5599,7 @@ mod tests {
             &layout,
             DepthState::default(),
             BlendState::default(),
+            RasterizerState::default(),
             &limits,
             &cfg,
         )
@@ -5477,6 +5612,7 @@ mod tests {
             &layout,
             DepthState::default(),
             BlendState::default(),
+            RasterizerState::default(),
             &limits,
             &cfg,
         )
@@ -5489,6 +5625,7 @@ mod tests {
             &layout,
             DepthState::default(),
             BlendState::default(),
+            RasterizerState::default(),
             &limits,
             &cfg,
         )
@@ -5504,10 +5641,41 @@ mod tests {
                 &layout,
                 DepthState::default(),
                 BlendState::alpha_blend(),
+                RasterizerState::default(),
                 &limits,
                 &cfg,
             ),
             Err(VkBackendError::UnsupportedPacket("blend_on_integer_rt"))
+        );
+    }
+
+    #[test]
+    fn compute_pipeline_key_rejects_dst_alpha_on_ignored_alpha_rt() {
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(1.0, 0.0, 0.0, 1.0);
+        let layout = pos_only_layout();
+        let limits = test_device_limits();
+        let cfg = viberden_shader::TranslateConfig::default();
+        assert_eq!(
+            compute_pipeline_key(
+                &vs,
+                &fs,
+                MaxwellRtFormat::X8B8G8R8Unorm,
+                Maxwell3dTopology::TriangleList,
+                &layout,
+                DepthState::default(),
+                BlendState {
+                    enable: true,
+                    src_color: BlendFactor::DstAlpha,
+                    ..BlendState::default()
+                },
+                RasterizerState::default(),
+                &limits,
+                &cfg,
+            ),
+            Err(VkBackendError::UnsupportedPacket(
+                "blend_dst_alpha_on_ignored_alpha_rt"
+            ))
         );
     }
 
@@ -5576,6 +5744,7 @@ mod tests {
             scissor: Maxwell3dScissor::full_target(8, 8),
             depth_state: DepthState::default(),
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
         };
         // Blending on integer RT fails closed.
         let mut bad_blend = desc_u;
@@ -5789,6 +5958,7 @@ mod tests {
                 scissor: sc,
                 depth_state: DepthState::default(),
                 blend_state: bad_blend,
+                rasterizer_state: RasterizerState::default(),
             };
             assert_eq!(
                 session.draw_arrays(&desc, 3, 0),
@@ -5818,6 +5988,7 @@ mod tests {
                 scissor: sc,
                 depth_state: DepthState::default(),
                 blend_state: ok_blend,
+                rasterizer_state: RasterizerState::default(),
             };
             session.draw_arrays(&desc, 3, 0).unwrap();
         }
@@ -5835,6 +6006,7 @@ mod tests {
             scissor: sc,
             depth_state: DepthState::default(),
             blend_state: BlendState::alpha_blend(),
+            rasterizer_state: RasterizerState::default(),
         };
         assert_eq!(
             session.draw_arrays(&blend_on_desc, 3, 0),
@@ -5844,9 +6016,91 @@ mod tests {
         );
         let blend_off_desc = Maxwell3dDrawDesc {
             blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
             ..blend_on_desc
         };
         session.draw_arrays(&blend_off_desc, 3, 0).unwrap();
+        let report = session.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn rtx_zero_instances_and_prefetch_dst_alpha_fail_closed() {
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap();
+        let policies = PolicySet::resolve(&[], None).effective;
+        let cfg = Maxwell3dSessionConfig::from_policy_set_rt(
+            4,
+            4,
+            MaxwellRtFormat::X8B8G8R8Unorm,
+            &policies,
+        );
+        let mut session = Maxwell3dVkSession::new(ctx, &cfg).unwrap();
+        let vs = vs_passthrough_pos();
+        let fs = fs_const_u32_r0(1.0f32.to_bits());
+        let layout = pos_only_layout();
+        let verts = fullscreen_triangle_verts();
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_data: &verts,
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
+            scissor: Maxwell3dScissor::full_target(4, 4),
+            depth_state: DepthState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
+        };
+        assert_eq!(
+            session.draw_arrays_instanced(&desc, 3, 0, 0, 0),
+            Err(VkBackendError::RecorderStateViolation(
+                "draw_zero_instances"
+            ))
+        );
+        assert_eq!(
+            session.draw_indexed_instanced(
+                &desc,
+                &[0, 0, 1, 0, 2, 0],
+                Maxwell3dIndexType::U16,
+                3,
+                0,
+                0,
+                0,
+                0
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "draw_zero_instances"
+            ))
+        );
+        assert_eq!(
+            session.prefetch_pipeline(PipelineCompileRequest {
+                vs_bytecode: vs,
+                fs_bytecode: fs,
+                target_format: MaxwellRtFormat::X8B8G8R8Unorm,
+                topology: Maxwell3dTopology::TriangleList,
+                vertex_layout: layout,
+                depth_state: DepthState::default(),
+                blend_state: BlendState {
+                    enable: true,
+                    src_color: BlendFactor::DstAlpha,
+                    ..BlendState::default()
+                },
+                rasterizer_state: RasterizerState {
+                    cull_mode: CullMode::Back,
+                    front_face: FrontFace::Clockwise,
+                },
+            }),
+            Err(VkBackendError::UnsupportedPacket(
+                "blend_dst_alpha_on_ignored_alpha_rt"
+            ))
+        );
         let report = session.finish().unwrap();
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);

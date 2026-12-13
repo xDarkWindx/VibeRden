@@ -21,7 +21,7 @@ use crate::maxwell_3d::{
     Maxwell3dTopology, Maxwell3dVertexLayout, Maxwell3dVkPipeline, PipelineCompileRequest,
     compile_maxwell_pipeline_unlocked, compute_pipeline_key,
 };
-use crate::maxwell_3d_state::{BlendState, DepthState};
+use crate::maxwell_3d_state::{BlendState, DepthState, RasterizerState};
 
 type Res<T> = Result<T, E>;
 
@@ -178,6 +178,7 @@ impl PoolShared {
                     vertex_layout: &job.req.vertex_layout,
                     depth_state: job.req.depth_state,
                     blend_state: job.req.blend_state,
+                    rasterizer_state: job.req.rasterizer_state,
                     device_limits: &self.device_limits,
                     translate_config: &self.translate_config,
                 },
@@ -328,6 +329,7 @@ impl PipelineCompilePool {
             &req.vertex_layout,
             req.depth_state,
             req.blend_state,
+            req.rasterizer_state,
             &self.shared.device_limits,
             &self.shared.translate_config,
         )?;
@@ -405,6 +407,7 @@ impl PipelineCompilePool {
         vertex_layout: &Maxwell3dVertexLayout,
         depth_state: DepthState,
         blend_state: BlendState,
+        rasterizer_state: RasterizerState,
     ) -> Res<Arc<Maxwell3dVkPipeline>> {
         enum Lookup {
             Ready(Arc<Maxwell3dVkPipeline>),
@@ -419,6 +422,7 @@ impl PipelineCompilePool {
             vertex_layout,
             depth_state,
             blend_state,
+            rasterizer_state,
             &self.shared.device_limits,
             &self.shared.translate_config,
         )?;
@@ -462,6 +466,7 @@ impl PipelineCompilePool {
                         vertex_layout,
                         depth_state,
                         blend_state,
+                        rasterizer_state,
                         device_limits: &self.shared.device_limits,
                         translate_config: &self.shared.translate_config,
                     },

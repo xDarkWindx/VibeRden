@@ -1675,8 +1675,8 @@ mod tests {
 
         let d0 = &sink.draws[0];
         assert!(!d0.cull_test_enable);
-        assert_eq!(d0.front_face, 0);
-        assert_eq!(d0.cull_face, 0);
+        assert_eq!(d0.front_face, 0x0900);
+        assert_eq!(d0.cull_face, 0x0405);
         assert!(!d0.stencil_enable);
         assert!(!d0.color_mask_common);
 

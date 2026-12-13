@@ -666,6 +666,8 @@ impl Maxwell3dEngine {
         }
         let mut regs = RegisterBank::new();
         regs.set_reset_default(maxwell3d_reg::FRAMEBUFFER_SRGB, 1);
+        regs.set_reset_default(maxwell3d_reg::GL_FRONT_FACE, 0x0900);
+        regs.set_reset_default(maxwell3d_reg::GL_CULL_FACE, 0x0405);
         Ok(Self {
             regs,
             mme: MaxwellMmeState::new(mme_limits)?,

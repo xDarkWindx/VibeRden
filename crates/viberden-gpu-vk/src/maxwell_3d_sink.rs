@@ -42,8 +42,9 @@ use crate::maxwell_3d::{
     Maxwell3dVertexLayout, Maxwell3dViewport, Maxwell3dVkSession, translate_config_for_rt,
 };
 use crate::maxwell_3d_state::{
-    BlendFactor, BlendOp, BlendState, CompareOp, DepthState, MAX_TEXTURE_2D_SLOTS,
-    Maxwell3dAddressMode, Maxwell3dFilter, Maxwell3dSamplerConfig, Maxwell3dTexture2dUpload,
+    BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthState, FrontFace,
+    MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode, Maxwell3dFilter, Maxwell3dSamplerConfig,
+    Maxwell3dTexture2dUpload, RasterizerState,
 };
 use crate::{ValidationReport, VkBackendError, VkHeadlessConfig, VkHeadlessContext};
 
@@ -91,6 +92,53 @@ pub struct DecodedTexture2d {
     pub format: PixelFormat,
     pub pixels: Vec<u8>,
     pub sampler: Maxwell3dSamplerConfig,
+}
+
+/// Maps a raw Maxwell `GL_CULL_FACE` code (`0x0404=Front, 0x0405=Back, 0x0408=FrontAndBack`).
+pub const fn map_maxwell_cull_face(raw: u32) -> Result<CullMode, GpuExecError> {
+    match raw {
+        0x0404 => Ok(CullMode::Front),
+        0x0405 => Ok(CullMode::Back),
+        0x0408 => Ok(CullMode::FrontAndBack),
+        _ => Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_cull_face",
+        }),
+    }
+}
+
+/// Maps a raw Maxwell `GL_FRONT_FACE` code (`0x0900=Clockwise, 0x0901=CounterClockwise`).
+pub const fn map_maxwell_front_face(raw: u32) -> Result<FrontFace, GpuExecError> {
+    match raw {
+        0x0900 => Ok(FrontFace::Clockwise),
+        0x0901 => Ok(FrontFace::CounterClockwise),
+        _ => Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_front_face",
+        }),
+    }
+}
+
+fn map_draw_rasterizer_state(
+    cull_test_enable: bool,
+    cull_face: u32,
+    front_face: u32,
+) -> Result<RasterizerState, GpuExecError> {
+    let front_face = map_maxwell_front_face(front_face)?;
+    let cull_mode = if cull_test_enable {
+        map_maxwell_cull_face(cull_face)?
+    } else {
+        CullMode::None
+    };
+    Ok(RasterizerState {
+        cull_mode,
+        front_face,
+    })
+}
+
+fn resolve_arrays_first_vertex(vertex_first: u32, base_vertex: i32) -> Result<u32, GpuExecError> {
+    let sum = i64::from(vertex_first)
+        .checked_add(i64::from(base_vertex))
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_base_vertex_oob"))?;
+    u32::try_from(sum).map_err(|_| GpuExecError::InvalidSurface("maxwell3d_base_vertex_oob"))
 }
 
 /// Maps a raw Maxwell `RenderTargetFormat` code to [`MaxwellRtFormat`], failing closed on unknown codes.
@@ -1059,6 +1107,9 @@ struct WorkerDrawReq {
     scissor: Maxwell3dScissor,
     depth_state: DepthState,
     blend_state: BlendState,
+    rasterizer_state: RasterizerState,
+    instance_count: u32,
+    first_instance: u32,
     kind: WorkerDrawKind,
 }
 
@@ -1167,25 +1218,34 @@ impl WorkerState {
             scissor: req.scissor,
             depth_state: req.depth_state,
             blend_state: req.blend_state,
+            rasterizer_state: req.rasterizer_state,
         };
         match &req.kind {
             WorkerDrawKind::Arrays {
                 vertex_count,
                 first_vertex,
-            } => session.draw_arrays(&desc, *vertex_count, *first_vertex)?,
+            } => session.draw_arrays_instanced(
+                &desc,
+                *vertex_count,
+                req.instance_count,
+                *first_vertex,
+                req.first_instance,
+            )?,
             WorkerDrawKind::Indexed {
                 indices,
                 index_type,
                 index_count,
                 first_index,
                 vertex_offset,
-            } => session.draw_indexed(
+            } => session.draw_indexed_instanced(
                 &desc,
                 indices,
                 *index_type,
                 *index_count,
+                req.instance_count,
                 *first_index,
                 *vertex_offset,
+                req.first_instance,
             )?,
         }
         let color_raw = session.readback_color_raw()?;
@@ -1895,15 +1955,50 @@ fn validate_fs_window_origin(
     Ok(())
 }
 
+fn resolve_worker_draw_kind(
+    cmd: &Maxwell3dDrawSnapshot,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<WorkerDrawKind, GpuExecError> {
+    if let Some(ib) = cmd.index_buffer {
+        let index_type = match ib.format_bytes {
+            2 => Maxwell3dIndexType::U16,
+            4 => Maxwell3dIndexType::U32,
+            _ => {
+                return Err(GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_index_format",
+                });
+            }
+        };
+        let indices = read_bounded_gpu_buffer(ib.gpu_va, ib.range.len().get(), bus)?;
+        Ok(WorkerDrawKind::Indexed {
+            indices,
+            index_type,
+            index_count: ib.count,
+            first_index: ib.first,
+            vertex_offset: cmd.base_vertex,
+        })
+    } else {
+        let first_vertex = resolve_arrays_first_vertex(cmd.vertex_first, cmd.base_vertex)?;
+        Ok(WorkerDrawKind::Arrays {
+            vertex_count: cmd.vertex_count,
+            first_vertex,
+        })
+    }
+}
+
 fn validate_draw_preconditions(
     cmd: &Maxwell3dDrawSnapshot,
     bus: &dyn GpuMemoryBus,
-) -> Result<(Maxwell3dRenderTarget, u32, MaxwellRtFormat, bool), GpuExecError> {
-    if cmd.cull_test_enable {
-        return Err(GpuExecError::UnsupportedOp {
-            op: "maxwell3d_cull_test",
-        });
-    }
+) -> Result<
+    (
+        Maxwell3dRenderTarget,
+        u32,
+        MaxwellRtFormat,
+        bool,
+        RasterizerState,
+    ),
+    GpuExecError,
+> {
     if cmd.stencil_enable {
         return Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_stencil_test",
@@ -1914,6 +2009,8 @@ fn validate_draw_preconditions(
             op: "maxwell3d_window_origin_flip_y",
         });
     }
+    let rasterizer_state =
+        map_draw_rasterizer_state(cmd.cull_test_enable, cmd.cull_face, cmd.front_face)?;
     let via_header_index = match cmd.sampler_binding {
         0 => false,
         1 => true,
@@ -1923,20 +2020,10 @@ fn validate_draw_preconditions(
             });
         }
     };
-    if cmd.base_instance != 0 {
-        return Err(GpuExecError::UnsupportedOp {
-            op: "maxwell3d_base_instance",
-        });
+    if cmd.instance_count == 0 {
+        return Err(GpuExecError::InvalidSurface("maxwell3d_zero_instances"));
     }
-    if cmd.index_buffer.is_none() && cmd.base_vertex != 0 {
-        return Err(GpuExecError::UnsupportedOp {
-            op: "maxwell3d_base_vertex",
-        });
-    }
-    if cmd.render_targets.len() != 1
-        || !cmd.vertex_program.enabled
-        || !cmd.fragment_program.enabled
-        || cmd.instance_count != 1
+    if cmd.render_targets.len() != 1 || !cmd.vertex_program.enabled || !cmd.fragment_program.enabled
     {
         return Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_draw_unsupported_mode",
@@ -1950,7 +2037,7 @@ fn validate_draw_preconditions(
     if cmd.depth_state.test_enable || cmd.depth_state.write_enable {
         validate_zeta_matches(cmd.zeta, pixel_width, rt.height, rt.range, bus)?;
     }
-    Ok((rt, pixel_width, format, via_header_index))
+    Ok((rt, pixel_width, format, via_header_index, rasterizer_state))
 }
 
 const fn clear_color_mask(cmd: &Maxwell3dClearSnapshot) -> u8 {
@@ -2097,7 +2184,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         cmd: &Maxwell3dDrawSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let (rt, pixel_width, format, via_header_index) = validate_draw_preconditions(cmd, bus)?;
+        let (rt, pixel_width, format, via_header_index, rasterizer_state) =
+            validate_draw_preconditions(cmd, bus)?;
 
         let topology = map_maxwell_topology(cmd.topology)?;
         let vertex_layout = map_maxwell_vertex_layout(&cmd.vertex_streams, &cmd.vertex_attribs)?;
@@ -2182,30 +2270,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             read_bounded_gpu_buffer(stream0.gpu_va, stream0.range.len().get(), bus)?
         };
 
-        let kind = if let Some(ib) = cmd.index_buffer {
-            let index_type = match ib.format_bytes {
-                2 => Maxwell3dIndexType::U16,
-                4 => Maxwell3dIndexType::U32,
-                _ => {
-                    return Err(GpuExecError::UnsupportedOp {
-                        op: "maxwell3d_index_format",
-                    });
-                }
-            };
-            let indices = read_bounded_gpu_buffer(ib.gpu_va, ib.range.len().get(), bus)?;
-            WorkerDrawKind::Indexed {
-                indices,
-                index_type,
-                index_count: ib.count,
-                first_index: ib.first,
-                vertex_offset: cmd.base_vertex,
-            }
-        } else {
-            WorkerDrawKind::Arrays {
-                vertex_count: cmd.vertex_count,
-                first_vertex: cmd.vertex_first,
-            }
-        };
+        let kind = resolve_worker_draw_kind(cmd, bus)?;
 
         let initial_rt_pixels = read_rt_pixels_from_bus(&rt, bus)?;
         let initial_depth_d32 = if depth_state.test_enable || depth_state.write_enable {
@@ -2237,6 +2302,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             scissor,
             depth_state,
             blend_state,
+            rasterizer_state,
+            instance_count: cmd.instance_count,
+            first_instance: cmd.base_instance,
             kind,
         });
 
@@ -2289,12 +2357,13 @@ mod tests {
         MAX_SHADER_CODE_BYTES, VkMaxwell3dSink, VkMaxwell3dSinkConfig, apply_zeta_clear_rect,
         check_surface_limit, fetch_maxwell_shader_bytecode, fetch_maxwell_textures_2d,
         fetch_stage_cbufs, fill_zeta_clear_bytes, forward_branch_target, is_full_target_rect,
-        map_draw_blend_state, map_draw_scissor, map_maxwell_blend_factor, map_maxwell_blend_op,
-        map_maxwell_compare_op, map_maxwell_rt_format, map_maxwell_topology,
+        map_draw_blend_state, map_draw_rasterizer_state, map_draw_scissor,
+        map_maxwell_blend_factor, map_maxwell_blend_op, map_maxwell_compare_op,
+        map_maxwell_cull_face, map_maxwell_front_face, map_maxwell_rt_format, map_maxwell_topology,
         map_maxwell_vertex_layout, map_maxwell_viewport, merge_masked_color_rect,
-        read_rt_pixels_from_bus, read_zeta_d32_from_bus, resolve_clear_rect,
-        rt_pixel_width_and_format, supports_partial_clear_format, vk_err_to_exec_err,
-        write_rt_readback_to_bus, write_zeta_d32_to_bus,
+        read_rt_pixels_from_bus, read_zeta_d32_from_bus, resolve_arrays_first_vertex,
+        resolve_clear_rect, rt_pixel_width_and_format, supports_partial_clear_format,
+        vk_err_to_exec_err, write_rt_readback_to_bus, write_zeta_d32_to_bus,
     };
     use crate::VkBackendError;
     use crate::maxwell_3d::{
@@ -2302,8 +2371,8 @@ mod tests {
         Maxwell3dVertexLayout, Maxwell3dViewport,
     };
     use crate::maxwell_3d_state::{
-        BlendFactor, BlendOp, CompareOp, Maxwell3dAddressMode, Maxwell3dFilter,
-        Maxwell3dSamplerConfig,
+        BlendFactor, BlendOp, CompareOp, CullMode, FrontFace, Maxwell3dAddressMode,
+        Maxwell3dFilter, Maxwell3dSamplerConfig, RasterizerState,
     };
 
     const PRED_PT: u64 = 7 << 16;
@@ -4386,20 +4455,38 @@ mod tests {
             op: "maxwell3d_draw_unsupported_mode",
         });
         let mut d = base_draw.clone();
-        d.base_instance = 1;
+        d.instance_count = 0;
+        assert_eq!(
+            sink.draw(&d, &mut bus),
+            Err(GpuExecError::InvalidSurface("maxwell3d_zero_instances"))
+        );
+        d = base_draw.clone();
+        d.cull_test_enable = true;
+        d.cull_face = 0x9999;
         assert_eq!(
             sink.draw(&d, &mut bus),
             Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_base_instance",
+                op: "maxwell3d_cull_face",
             })
         );
         d = base_draw.clone();
-        d.base_vertex = -1;
+        d.front_face = 0x9999;
         assert_eq!(
             sink.draw(&d, &mut bus),
             Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_base_vertex",
+                op: "maxwell3d_front_face",
             })
+        );
+        // resolve_arrays_first_vertex rejects negative/overflowing first_vertex + base_vertex.
+        assert_eq!(resolve_arrays_first_vertex(0, 3), Ok(3));
+        assert_eq!(resolve_arrays_first_vertex(3, -1), Ok(2));
+        assert_eq!(
+            resolve_arrays_first_vertex(0, -1),
+            Err(GpuExecError::InvalidSurface("maxwell3d_base_vertex_oob"))
+        );
+        assert_eq!(
+            resolve_arrays_first_vertex(u32::MAX, 1),
+            Err(GpuExecError::InvalidSurface("maxwell3d_base_vertex_oob"))
         );
         d = base_draw.clone();
         d.rt0 = None;
@@ -4420,9 +4507,6 @@ mod tests {
         assert_eq!(sink.draw(&d, &mut bus), unsupported_mode);
         d = base_draw.clone();
         d.fragment_program.enabled = false;
-        assert_eq!(sink.draw(&d, &mut bus), unsupported_mode);
-        d = base_draw.clone();
-        d.instance_count = 2;
         assert_eq!(sink.draw(&d, &mut bus), unsupported_mode);
         d = base_draw;
         d.depth_state.write_enable = true;
@@ -5099,9 +5183,10 @@ mod tests {
         .unwrap();
         assert_eq!(bus.read_bytes(rt_va, 4), vec![0, 0, 255, 255]);
 
-        // 2) GL_CULL_TEST_ENABLED (0x0646 = 1) fails closed with maxwell3d_cull_test!
+        // 2) Unknown GL_CULL_FACE (0x0648 = 0x1234) with culling enabled fails closed!
         let mut pb_cull = Vec::new();
-        push_one(&mut pb_cull, 0x0646, 1);
+        push_one(&mut pb_cull, maxwell3d_reg::GL_CULL_TEST_ENABLED, 1);
+        push_one(&mut pb_cull, maxwell3d_reg::GL_CULL_FACE, 0x1234);
         push_one(&mut pb_cull, maxwell3d_reg::DRAW_BEGIN, 4);
         push_one(&mut pb_cull, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
         push_one(&mut pb_cull, maxwell3d_reg::VERTEX_BUFFER_COUNT, 6);
@@ -5115,7 +5200,7 @@ mod tests {
                 &mut sink,
             ),
             Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_cull_test"
+                op: "maxwell3d_cull_face"
             })
         );
 
@@ -7822,5 +7907,190 @@ mod tests {
                 .unwrap();
         // Header (80) + 2 bundles (64) = 144 bytes; without PRET tracking it would stop at bundle 0 (112).
         assert_eq!(fetched.len(), 80 + 64);
+    }
+
+    #[test]
+    fn map_maxwell_cull_and_front_face_covers_all_codes() {
+        assert_eq!(map_maxwell_cull_face(0x0404), Ok(CullMode::Front));
+        assert_eq!(map_maxwell_cull_face(0x0405), Ok(CullMode::Back));
+        assert_eq!(map_maxwell_cull_face(0x0408), Ok(CullMode::FrontAndBack));
+        assert!(map_maxwell_cull_face(0).is_err());
+        assert_eq!(map_maxwell_front_face(0x0900), Ok(FrontFace::Clockwise));
+        assert_eq!(
+            map_maxwell_front_face(0x0901),
+            Ok(FrontFace::CounterClockwise)
+        );
+        assert!(map_maxwell_front_face(0).is_err());
+        assert_eq!(
+            map_draw_rasterizer_state(false, 0xDEAD, 0x0900),
+            Ok(RasterizerState {
+                cull_mode: CullMode::None,
+                front_face: FrontFace::Clockwise,
+            })
+        );
+        assert_eq!(
+            map_draw_rasterizer_state(true, 0x0404, 0x0901),
+            Ok(RasterizerState {
+                cull_mode: CullMode::Front,
+                front_face: FrontFace::CounterClockwise,
+            })
+        );
+    }
+
+    #[test]
+    fn rtx_w13_c1_face_culling_front_face_instanced_and_base_vertex_draws() {
+        let mut bus = SparseBus::default();
+        let (prog_va, vb_va, rt_va, cmd_va) = (
+            0x0010_0000u64,
+            0x0020_0000u64,
+            0x0030_0000u64,
+            0x0040_0000u64,
+        );
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let fs_green = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 0),
+                enc_mov32i(1, 1.0f32.to_bits()),
+                enc_mov32i(2, 0),
+                enc_mov32i(3, 1.0f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(prog_va, &vs);
+        bus.write_bytes(prog_va + 0x400, &fs_green);
+
+        // Vertices 0..3: CW fullscreen triangle in Vulkan screen space (+Y down):
+        // (-1,-1) -> (3,-1) -> (-1,3) has positive signed area (CW in Vulkan Y-down).
+        // Vertices 3..6: CCW fullscreen triangle: (-1,-1) -> (-1,3) -> (3,-1).
+        let mut verts = Vec::new();
+        for f in [
+            -1.0f32, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0, // CW (0..3)
+            -1.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, // CCW (3..6)
+        ] {
+            verts.extend_from_slice(&f.to_le_bytes());
+        }
+        bus.write_bytes(vb_va, &verts);
+        bus.map_zero(rt_va, 4 * 4 * 4);
+
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 43).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: PolicySet::resolve(&[], None).effective,
+            validation: true,
+        });
+        let mut seq = 1u64;
+        let mut submit = |pb: &[u32], bus: &mut SparseBus, sink: &mut VkMaxwell3dSink| {
+            bus.write_words(cmd_va, pb);
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(seq),
+                &[make_gpfifo_entry(cmd_va, pb.len())],
+                bus,
+                sink,
+            )
+            .unwrap();
+            seq += 1;
+        };
+
+        let mut pb_init = Vec::new();
+        push_one(&mut pb_init, 0x0000, 0xB197);
+        push_bind_rt0(&mut pb_init, rt_va, 4 * 4, 4, 0xD5, 1 << 12);
+        push_bind_viewport(&mut pb_init, 4, 4);
+        push_programs_and_vb(&mut pb_init, prog_va, 0, 0x400, vb_va, verts.len(), 16);
+        push_one(&mut pb_init, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        push_one(
+            &mut pb_init,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            (7 << 27) | (0x01 << 21),
+        );
+        submit(&pb_init, &mut bus, &mut sink);
+
+        // Matrix: (cull_enable, cull_face, front_face, base_vertex, expected_drawn)
+        // base_vertex=0 draws CW triangle (verts 0..3); base_vertex=3 draws CCW triangle (verts 3..6).
+        for (cull_en, cull_face, front_face, base_vtx, expect_drawn) in [
+            (0u32, 0x0405u32, 0x0900u32, 0u32, true), // culling off -> drawn
+            (1, 0x0405, 0x0900, 0, true),             // cull Back, front=CW, tri=CW -> drawn
+            (1, 0x0404, 0x0900, 0, false),            // cull Front, front=CW, tri=CW -> culled
+            (1, 0x0405, 0x0901, 0, false),            // cull Back, front=CCW, tri=CW -> culled
+            (1, 0x0405, 0x0901, 3, true), // cull Back, front=CCW, tri=CCW (base_vertex=3!) -> drawn
+            (1, 0x0408, 0x0901, 3, false), // cull FrontAndBack -> culled
+        ] {
+            bus.write_bytes(rt_va, &[0u8; 4 * 4 * 4]);
+            let mut pb = Vec::new();
+            push_one(&mut pb, maxwell3d_reg::GL_CULL_TEST_ENABLED, cull_en);
+            push_one(&mut pb, maxwell3d_reg::GL_CULL_FACE, cull_face);
+            push_one(&mut pb, maxwell3d_reg::GL_FRONT_FACE, front_face);
+            push_one(&mut pb, maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX, base_vtx);
+            push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+            push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+            push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+            push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+            submit(&pb, &mut bus, &mut sink);
+            let px = bus.read_bytes(rt_va, 4);
+            let expected = if expect_drawn {
+                vec![0, 255, 0, 255]
+            } else {
+                vec![0, 0, 0, 0]
+            };
+            assert_eq!(
+                px, expected,
+                "cull_en={cull_en} cull=0x{cull_face:x} front=0x{front_face:x} base={base_vtx}"
+            );
+        }
+
+        // Direct instanced draw snapshot: instance_count=2, base_instance=1, base_vertex=3.
+        bus.write_bytes(rt_va, &[0u8; 4 * 4 * 4]);
+        let rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(rt_va),
+            width: 16,
+            height: 4,
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(rt_va), ByteLen::new(64)).unwrap(),
+        };
+        let mut inst_cmd = sample_draw_snapshot(rt);
+        inst_cmd.vertex_program.gpu_va = GpuVAddr::new(prog_va);
+        inst_cmd.fragment_program.gpu_va = GpuVAddr::new(prog_va + 0x400);
+        inst_cmd.vertex_streams = vec![Maxwell3dVertexStream {
+            index: 0,
+            gpu_va: GpuVAddr::new(vb_va),
+            limit: GpuVAddr::new(vb_va + u64::try_from(verts.len()).unwrap() - 1),
+            stride: 16,
+            divisor: 0,
+            range: GpuVAddrRange::new(
+                GpuVAddr::new(vb_va),
+                ByteLen::new(u64::try_from(verts.len()).unwrap()),
+            )
+            .unwrap(),
+        }];
+        inst_cmd.vertex_attribs = vec![Maxwell3dVertexAttrib {
+            location: 0,
+            stream: 0,
+            constant: false,
+            offset: 0,
+            size: 0x01,
+            format: 7,
+            bgra: false,
+        }];
+        inst_cmd.instance_count = 2;
+        inst_cmd.base_instance = 1;
+        inst_cmd.base_vertex = 3;
+        inst_cmd.cull_test_enable = true;
+        inst_cmd.cull_face = 0x0405;
+        inst_cmd.front_face = 0x0901;
+        sink.draw(&inst_cmd, &mut bus).unwrap();
+        assert_eq!(bus.read_bytes(rt_va, 4), vec![0, 255, 0, 255]);
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
     }
 }

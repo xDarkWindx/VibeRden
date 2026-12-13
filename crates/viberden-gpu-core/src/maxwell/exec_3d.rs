@@ -87,6 +87,8 @@ pub struct Maxwell3dClearSnapshot {
     pub zeta: Option<Maxwell3dZetaTarget>,
     /// RGBA clear color floats (`CLEAR_COLOR[0..4]`).
     pub clear_color: [f32; 4],
+    /// Raw 32-bit `CLEAR_COLOR[0..4]` register words (preserving integer and NaN bit patterns).
+    pub clear_color_bits: [u32; 4],
     /// Depth clear float (`CLEAR_DEPTH`).
     pub clear_depth: f32,
     /// Stencil clear value (`CLEAR_STENCIL`).
@@ -280,6 +282,7 @@ pub(crate) fn build_clear_snapshot(
             f32::from_bits(color_bits[2]),
             f32::from_bits(color_bits[3]),
         ],
+        clear_color_bits: color_bits,
         clear_depth: f32::from_bits(depth_bits),
         clear_stencil: stencil,
         clear_r: (color_mask & 0x1) != 0,
@@ -1782,5 +1785,44 @@ mod tests {
         let zeta = sink.draws[0].zeta.unwrap();
         assert_eq!(zeta.layout, Maxwell3dSurfaceLayout::Linear);
         assert_eq!(zeta.range.len(), ByteLen::new(16 * 4 * 8));
+    }
+
+    #[test]
+    fn clear_snapshot_preserves_raw_integer_and_nan_clear_color_bits() {
+        let mut bus = SparseBus::default();
+        let pb_va = 0x0010_0000_u64;
+        let raw_bits: [u32; 4] = [0xDEAD_BEEF, 0x7F80_0001, 0x8000_0000, 0xFFFF_FFFF];
+
+        let mut w = Vec::new();
+        bind_3d(&mut w);
+        // Bind RT[0] (4x4 RGBA32_UINT, linear).
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE, 0);
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE + 1, 0x0030_0000);
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE + 2, 64);
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE + 3, 4);
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE + 4, 0xC2); // R32G32B32A32_UINT
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE + 5, 1 << 12);
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE + 6, 1);
+
+        for (i, &bits) in raw_bits.iter().enumerate() {
+            let reg = maxwell3d_reg::CLEAR_COLOR_BASE + u16::try_from(i).unwrap();
+            push_one(&mut w, 0, reg, bits);
+        }
+        push_one(&mut w, 0, maxwell3d_reg::CLEAR_SURFACE, 0x3C); // R|G|B|A
+
+        bus.write_words(pb_va, &w);
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let mut sink = Recording3dSink::default();
+        let stats = exec
+            .submit_gpfifo_with_3d_sink(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(pb_va, w.len())],
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(stats.clears_3d, 1);
+        assert_eq!(sink.clears.len(), 1);
+        assert_eq!(sink.clears[0].clear_color_bits, raw_bits);
     }
 }

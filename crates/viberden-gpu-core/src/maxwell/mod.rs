@@ -6,7 +6,10 @@
 use std::fmt;
 
 use viberden_hw_spec::maxwell::{MaxwellEngineClass, MaxwellSpecError};
-pub use viberden_hw_spec::maxwell::{TextureHandle, TicDescriptor, TscDescriptor};
+pub use viberden_hw_spec::maxwell::{
+    MaxwellRtFormat, MaxwellRtFormatInfo, RenderTargetNumericClass, TextureHandle, TicDescriptor,
+    TscDescriptor,
+};
 use viberden_memory_model::WritePos;
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 
@@ -405,13 +408,9 @@ pub(crate) const fn make_gpu_range(
 /// Format codes verified against `Vibeden/src/video_core/gpu.h` (`RenderTargetFormat`).
 #[must_use]
 pub const fn render_target_format_bpp(format: u32) -> Option<u32> {
-    match format {
-        0xC0..=0xC5 => Some(16),
-        0xC6..=0xCE => Some(8),
-        0xCF..=0xD2 | 0xD5..=0xE0 | 0xE3..=0xE7 | 0xF9..=0xFA => Some(4),
-        0xE8..=0xF2 | 0xF8 => Some(2),
-        0xF3..=0xF6 => Some(1),
-        _ => None,
+    match MaxwellRtFormat::from_raw(format) {
+        Some(rt) => Some(rt.bytes_per_pixel()),
+        None => None,
     }
 }
 

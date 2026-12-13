@@ -22,8 +22,9 @@ pub use maxwell::{
     Maxwell3dOp, Maxwell3dOpKind, Maxwell3dRegisterTransaction, Maxwell3dRenderTarget,
     Maxwell3dScissor, Maxwell3dShaderProgramSnapshot, Maxwell3dSurfaceLayout,
     Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dViewportSnapshot,
-    Maxwell3dZetaTarget, MaxwellMmeState, MmeCounters, MmeEmittedMethod, MmeError, MmeLimits,
-    MmeMethodAddress, MmeRegisterFile, NUM_BIND_GROUP_STAGES, RegisterBank, ShadowRamControl,
+    Maxwell3dZetaTarget, MaxwellMmeState, MaxwellRtFormat, MaxwellRtFormatInfo, MmeCounters,
+    MmeEmittedMethod, MmeError, MmeLimits, MmeMethodAddress, MmeRegisterFile,
+    NUM_BIND_GROUP_STAGES, RegisterBank, RenderTargetNumericClass, ShadowRamControl,
     depth_format_bpp, fermi2d_reg, maxwell3d_reg, render_target_format_bpp,
 };
 pub use pipeline::{

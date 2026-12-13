@@ -16,4 +16,7 @@ pub mod hos_catalog;
 pub mod maxwell;
 pub mod platform;
 
+pub use maxwell::{
+    ALL_MAXWELL_RT_FORMATS, MaxwellRtFormat, MaxwellRtFormatInfo, RenderTargetNumericClass,
+};
 pub use platform::{DramLayout, PlatformFacts, TickConversionError};

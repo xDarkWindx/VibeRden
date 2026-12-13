@@ -9,6 +9,7 @@ use std::fmt;
 pub mod descriptors;
 pub mod engines;
 pub mod fifo;
+pub mod formats;
 
 pub use descriptors::{
     ComponentType, DepthCompareFunc, MsaaMode, SamplerReduction, SwizzleSource, TextureFilter,
@@ -22,6 +23,9 @@ pub use engines::{
 pub use fifo::{
     FenceAction, FenceOp, GpfifoEntry, MethodHeader, SemaphoreReleaseSize, SemaphoreTriggerOp,
     SubmissionMode, puller_method,
+};
+pub use formats::{
+    ALL_MAXWELL_RT_FORMATS, MaxwellRtFormat, MaxwellRtFormatInfo, RenderTargetNumericClass,
 };
 
 /// Error returned when decoding malformed or reserved Maxwell hardware encodings.

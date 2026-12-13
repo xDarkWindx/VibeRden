@@ -21,7 +21,10 @@ pub use nro::{
 };
 #[cfg(any(test, feature = "test-fixtures"))]
 pub use nro_fixture::{
-    SyntheticNroLayout, SyntheticNroSpec, build_synthetic_nro, compute_synthetic_nro_layout,
+    MICRO_NRO_MUTEX_ITERATIONS, MICRO_NRO_NXDIAG_REPORT_BYTES, MICRO_NRO_NXDIAG_REPORT_DIR,
+    MICRO_NRO_NXDIAG_REPORT_PATH, MICRO_NRO_SYSINFO_DEBUG_MSG, SyntheticNroLayout,
+    SyntheticNroSpec, build_synthetic_nro, compute_synthetic_nro_layout,
+    micro_nro_multithread_mutex, micro_nro_nxdiag_sd_export, micro_nro_sysinfo_debug,
 };
 pub use nso::{
     NSO_HEADER_SIZE, NsoExtent, NsoHeader, NsoImage, NsoSegmentHeader, NsoSegmentKind,

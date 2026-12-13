@@ -6,7 +6,11 @@
 
 use viberden_types::{GUEST_PAGE_MASK, GUEST_PAGE_SIZE};
 
+use crate::handle_table::PSEUDO_HANDLE_CURRENT_PROCESS;
+use crate::ipc::wire::{BufferCFlags, CMIF_IN_MAGIC, CommandHeader, CommandType};
 use crate::loader::{LoaderError, MOD0_HEADER_SIZE, NRO_HEADER_SIZE};
+use crate::services::sd_fs::{FS_MAX_PATH, SdOpenMode};
+use crate::svc::{InfoType, SvcId};
 
 /// Byte offset where the optional `MOD0` header is placed (`0x80`).
 pub const SYNTHETIC_MOD0_OFFSET: u32 = 0x80;
@@ -16,6 +20,22 @@ pub const SYNTHETIC_ENTRY_OFFSET_WITH_MOD0: u32 = 0x9C;
 
 /// Entry code offset when `MOD0` is omitted (`0x80`).
 pub const SYNTHETIC_ENTRY_OFFSET_WITHOUT_MOD0: u32 = 0x80;
+
+/// Deterministic debug string emitted by [`micro_nro_sysinfo_debug`].
+pub const MICRO_NRO_SYSINFO_DEBUG_MSG: &str = "ok";
+
+/// Deterministic SD card path written by [`micro_nro_nxdiag_sd_export`].
+pub const MICRO_NRO_NXDIAG_REPORT_PATH: &str = "/nxdiag/report.json";
+
+/// Deterministic parent directory created by [`micro_nro_nxdiag_sd_export`] on an empty SD card.
+pub const MICRO_NRO_NXDIAG_REPORT_DIR: &str = "/nxdiag";
+
+/// Exact byte payload written to [`MICRO_NRO_NXDIAG_REPORT_PATH`] by [`micro_nro_nxdiag_sd_export`].
+pub const MICRO_NRO_NXDIAG_REPORT_BYTES: &[u8] =
+    b"{\"fixture\":\"micro_nro_nxdiag_sd_export\",\"status\":\"ok\"}\n";
+
+/// Number of mutex-protected increments performed by each thread in [`micro_nro_multithread_mutex`].
+pub const MICRO_NRO_MUTEX_ITERATIONS: u32 = 16;
 
 /// Specification for constructing a deterministic synthetic `NRO0` binary image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,6 +383,674 @@ pub const fn enc_mrs_cntpct(rt: u8) -> u32 {
     0xD53B_E020 | ((rt & 0x1F) as u32)
 }
 
+/// Encodes 64-bit `MOV Xd, Xm` (`ORR Xd, XZR, Xm`).
+#[must_use]
+pub const fn enc_mov_reg(rd: u8, rm: u8) -> u32 {
+    0xAA00_03E0 | (((rm & 0x1F) as u32) << 16) | ((rd & 0x1F) as u32)
+}
+
+/// Encodes 64-bit `MOVN Xd, #imm16, LSL #(shift_hw * 16)`.
+#[must_use]
+pub const fn enc_movn(rd: u8, imm16: u16, shift_hw: u8) -> u32 {
+    0x9280_0000 | (((shift_hw & 0x3) as u32) << 21) | ((imm16 as u32) << 5) | ((rd & 0x1F) as u32)
+}
+
+/// Encodes 64-bit `ORR Xd, Xn, Xm, LSL #lsl`.
+#[must_use]
+pub const fn enc_orr_x_lsl(rd: u8, rn: u8, rm: u8, lsl: u8) -> u32 {
+    0xAA00_0000
+        | (((rm & 0x1F) as u32) << 16)
+        | (((lsl & 0x3F) as u32) << 10)
+        | (((rn & 0x1F) as u32) << 5)
+        | ((rd & 0x1F) as u32)
+}
+
+/// Encodes 64-bit `UBFM Xd, Xn, #rotate, #mask_end` (used for `UBFX`/`LSR`).
+#[must_use]
+pub const fn enc_ubfm_x(rd: u8, rn: u8, rotate: u8, mask_end: u8) -> u32 {
+    0xD340_0000
+        | (((rotate & 0x3F) as u32) << 16)
+        | (((mask_end & 0x3F) as u32) << 10)
+        | (((rn & 0x1F) as u32) << 5)
+        | ((rd & 0x1F) as u32)
+}
+
+/// Encodes 32-bit `EOR Wd, Wn, Wm`.
+#[must_use]
+pub const fn enc_eor_w(rd: u8, rn: u8, rm: u8) -> u32 {
+    0x4A00_0000 | (((rm & 0x1F) as u32) << 16) | (((rn & 0x1F) as u32) << 5) | ((rd & 0x1F) as u32)
+}
+
+/// Encodes 32-bit `BIC Wd, Wn, Wm`.
+#[must_use]
+pub const fn enc_bic_w(rd: u8, rn: u8, rm: u8) -> u32 {
+    0x0A20_0000 | (((rm & 0x1F) as u32) << 16) | (((rn & 0x1F) as u32) << 5) | ((rd & 0x1F) as u32)
+}
+
+/// Builds a deterministic E2E micro-NRO that exercises `svcGetInfo`, `svcQueryMemory`,
+/// `svcGetSystemTick`, and `svcOutputDebugString("ok")` before returning cleanly via `RET`
+/// into the `hbloader` exit trampoline (`svcExitProcess`).
+///
+/// `.bss` layout (offset `0x3000`):
+/// - `+0x00`: `TotalMemorySize` (`u64`)
+/// - `+0x08`: `svcGetSystemTick` (`u64`)
+/// - `+0x10..+0x38`: `MemoryInfo` (`40` bytes) for `.text` base VA
+pub fn micro_nro_sysinfo_debug() -> Result<Vec<u8>, LoaderError> {
+    const RODATA_OFFSET: u32 = 0x1000;
+    const BSS_OFFSET: u32 = 0x3000;
+    const DATA_SENTINEL: [u8; 8] = [0x56, 0x42, 0x44, 0x4E, 0x01, 0x00, 0x00, 0x00];
+
+    let mut rodata = Vec::with_capacity(MICRO_NRO_SYSINFO_DEBUG_MSG.len().saturating_add(1));
+    rodata.extend_from_slice(MICRO_NRO_SYSINFO_DEBUG_MSG.as_bytes());
+    rodata.push(0);
+
+    let entry = SYNTHETIC_ENTRY_OFFSET_WITH_MOD0;
+    let mut insns = Vec::with_capacity(32);
+
+    // X19 = .bss base VA, X20 = .text base VA (0x0000).
+    emit_adr_to_offset(&mut insns, entry, 19, BSS_OFFSET)?;
+    emit_adr_to_offset(&mut insns, entry, 20, 0)?;
+
+    // svcGetInfo(TotalMemorySize = 6, CURRENT_PROCESS = 0xFFFF_8001, sub_id = 0)
+    insns.push(enc_movz(1, u16::from(InfoType::TotalMemorySize as u8), 0));
+    emit_mov_u32(&mut insns, 2, PSEUDO_HANDLE_CURRENT_PROCESS);
+    insns.push(enc_movz(3, 0, 0));
+    insns.push(enc_svc(u16::from(SvcId::GetInfo as u8)));
+    emit_check_w0_zero(&mut insns, 1);
+    insns.push(enc_str_u64(1, 19, 0));
+
+    // svcQueryMemory(out_info_ptr = bss + 0x10, page_info = unused, addr = .text base)
+    insns.push(enc_add_imm(0, 19, 0x10));
+    insns.push(enc_mov_reg(2, 20));
+    insns.push(enc_svc(u16::from(SvcId::QueryMemory as u8)));
+    emit_check_w0_zero(&mut insns, 2);
+
+    // svcGetSystemTick() -> X0, stored at [bss + 0x08]
+    insns.push(enc_svc(u16::from(SvcId::GetSystemTick as u8)));
+    insns.push(enc_str_u64(0, 19, 1));
+
+    // svcOutputDebugString("ok", 2)
+    emit_adr_to_offset(&mut insns, entry, 0, RODATA_OFFSET)?;
+    let msg_len =
+        u16::try_from(MICRO_NRO_SYSINFO_DEBUG_MSG.len()).map_err(|_| LoaderError::Overflow)?;
+    insns.push(enc_movz(1, msg_len, 0));
+    insns.push(enc_svc(u16::from(SvcId::OutputDebugString as u8)));
+    emit_check_w0_zero(&mut insns, 3);
+
+    // Return via hbloader exit trampoline (X30 was preserved).
+    insns.push(enc_ret(30));
+
+    let spec = SyntheticNroSpec {
+        text_insns: &insns,
+        rodata: &rodata,
+        data: &DATA_SENTINEL,
+        bss_size: 0x1000,
+        include_mod0: true,
+        build_id: [0xA1_u8; 32],
+    };
+    let (raw, layout) = build_synthetic_nro(&spec)?;
+    if layout.rodata_offset != RODATA_OFFSET || layout.bss_offset != BSS_OFFSET {
+        return Err(LoaderError::InvalidField(
+            "micro_nro_sysinfo_debug layout mismatch",
+        ));
+    }
+    Ok(raw)
+}
+
+/// Builds a deterministic E2E micro-NRO modeling the `nxdiag export` SD card pipeline starting
+/// from a 100% empty SD card:
+/// `svcConnectToNamedPort("sm:")` → `sm::Initialize` → `sm::GetService("fsp-srv")` →
+/// `fsp-srv::SetCurrentProcess` → `OpenSdCardFileSystem` → `IFileSystem::CreateDirectory("/nxdiag")`
+/// → `CreateFile("/nxdiag/report.json", len)` → `OpenFile(..., Write | AllowAppend)` →
+/// `IFile::Write(0, payload, flush = true)` → `IFile::Flush` → `svcCloseHandle` on all 4 handles
+/// → `RET` (`svcExitProcess`).
+pub fn micro_nro_nxdiag_sd_export() -> Result<Vec<u8>, LoaderError> {
+    const RODATA_OFFSET: u32 = 0x1000;
+    const BSS_OFFSET: u32 = 0x3000;
+    const OFF_SM_PORT: u16 = 0x000;
+    const OFF_DIR_PATH: u16 = 0x010;
+    const OFF_FILE_PATH: u16 = 0x320;
+    const OFF_PAYLOAD: u16 = 0x630;
+    const DATA_SENTINEL: [u8; 8] = [0x56, 0x42, 0x44, 0x4E, 0x02, 0x00, 0x00, 0x00];
+
+    let payload_len_u32 =
+        u32::try_from(MICRO_NRO_NXDIAG_REPORT_BYTES.len()).map_err(|_| LoaderError::Overflow)?;
+    let rodata_len = usize::from(OFF_PAYLOAD)
+        .checked_add(MICRO_NRO_NXDIAG_REPORT_BYTES.len())
+        .ok_or(LoaderError::Overflow)?;
+    let mut rodata = vec![0_u8; rodata_len];
+    write_bytes(&mut rodata, usize::from(OFF_SM_PORT), b"sm:\0")?;
+    write_bytes(
+        &mut rodata,
+        usize::from(OFF_DIR_PATH),
+        MICRO_NRO_NXDIAG_REPORT_DIR.as_bytes(),
+    )?;
+    write_bytes(
+        &mut rodata,
+        usize::from(OFF_FILE_PATH),
+        MICRO_NRO_NXDIAG_REPORT_PATH.as_bytes(),
+    )?;
+    write_bytes(
+        &mut rodata,
+        usize::from(OFF_PAYLOAD),
+        MICRO_NRO_NXDIAG_REPORT_BYTES,
+    )?;
+
+    let fs_path_size = u16::try_from(FS_MAX_PATH).map_err(|_| LoaderError::Overflow)?;
+    let entry = SYNTHETIC_ENTRY_OFFSET_WITH_MOD0;
+    let mut insns = Vec::with_capacity(220);
+
+    // X19 = TLS IPC buffer VA, X24 = .rodata base VA.
+    insns.push(enc_mrs_tpidrro(19));
+    emit_adr_to_offset(&mut insns, entry, 24, RODATA_OFFSET)?;
+
+    emit_nxdiag_open_sd_fs(&mut insns);
+    emit_nxdiag_write_and_close(
+        &mut insns,
+        OFF_DIR_PATH,
+        OFF_FILE_PATH,
+        OFF_PAYLOAD,
+        fs_path_size,
+        payload_len_u32,
+    );
+    insns.push(enc_ret(30));
+
+    let spec = SyntheticNroSpec {
+        text_insns: &insns,
+        rodata: &rodata,
+        data: &DATA_SENTINEL,
+        bss_size: 0x1000,
+        include_mod0: true,
+        build_id: [0xB2_u8; 32],
+    };
+    let (raw, layout) = build_synthetic_nro(&spec)?;
+    if layout.rodata_offset != RODATA_OFFSET || layout.bss_offset != BSS_OFFSET {
+        return Err(LoaderError::InvalidField(
+            "micro_nro_nxdiag_sd_export layout mismatch",
+        ));
+    }
+    Ok(raw)
+}
+
+fn emit_nxdiag_open_sd_fs(insns: &mut Vec<u32>) {
+    // 1. svcConnectToNamedPort("sm:") -> X20 = sm_handle
+    insns.push(enc_mov_reg(1, 24));
+    insns.push(enc_svc(u16::from(SvcId::ConnectToNamedPort as u8)));
+    emit_check_w0_zero(insns, 1);
+    insns.push(enc_mov_reg(20, 1));
+    emit_check_reg_nonzero(insns, 20, 2);
+
+    // 2. sm::Initialize (cmd 0, send_pid = true): handle desc at words 2..5, SFCI at words 8..12.
+    emit_cmif_hdr(insns, 19, 0, 0, 10, true, 0);
+    emit_store_u32_imm(insns, 19, 2, 1, 0);
+    emit_store_u32_imm(insns, 19, 3, 0, 0);
+    emit_store_u32_imm(insns, 19, 4, 0, 0);
+    emit_cmif_in_header(insns, 19, 8, 0, 0);
+    emit_store_u32_imm(insns, 19, 12, 0, 0);
+    emit_store_u32_imm(insns, 19, 13, 0, 0);
+    emit_send_sync_and_check(insns, 19, 20, 3, 4);
+
+    // 3. sm::GetService("fsp-srv") (cmd 1) -> X21 = fsp_handle (move_handles[0] at word 3 / 0x0C).
+    emit_cmif_hdr(insns, 19, 0, 0, 10, false, 0);
+    emit_cmif_in_header(insns, 19, 4, 1, 0);
+    emit_store_u32_imm(insns, 19, 8, u32::from_le_bytes(*b"fsp-"), 0);
+    emit_store_u32_imm(insns, 19, 9, u32::from_le_bytes(*b"srv\0"), 0);
+    emit_send_sync_and_check(insns, 19, 20, 5, 6);
+    insns.push(enc_ldr_u32(21, 19, 3));
+    emit_check_reg_nonzero(insns, 21, 7);
+
+    // 4. fsp-srv::SetCurrentProcess (cmd 1, send_pid = true).
+    emit_cmif_hdr(insns, 19, 0, 0, 10, true, 0);
+    emit_store_u32_imm(insns, 19, 2, 1, 0);
+    emit_store_u32_imm(insns, 19, 3, 0, 0);
+    emit_store_u32_imm(insns, 19, 4, 0, 0);
+    emit_cmif_in_header(insns, 19, 8, 1, 0);
+    emit_store_u32_imm(insns, 19, 12, 0, 0);
+    emit_store_u32_imm(insns, 19, 13, 0, 0);
+    emit_send_sync_and_check(insns, 19, 21, 8, 9);
+
+    // 5. fsp-srv::OpenSdCardFileSystem (cmd 18) -> X22 = fs_handle (move_handles[0] at word 3).
+    emit_cmif_hdr(insns, 19, 0, 0, 8, false, 0);
+    emit_cmif_in_header(insns, 19, 4, 18, 0);
+    emit_send_sync_and_check(insns, 19, 21, 10, 11);
+    insns.push(enc_ldr_u32(22, 19, 3));
+    emit_check_reg_nonzero(insns, 22, 12);
+}
+
+fn emit_nxdiag_write_and_close(
+    insns: &mut Vec<u32>,
+    off_dir_path: u16,
+    off_file_path: u16,
+    off_payload: u16,
+    fs_path_size: u16,
+    payload_len_u32: u32,
+) {
+    // 6. IFileSystem::CreateDirectory("/nxdiag") (cmd 2, 1 Buffer X).
+    emit_cmif_hdr(insns, 19, 1, 0, 8, false, 0);
+    insns.push(enc_add_imm(0, 24, off_dir_path));
+    emit_write_buf_x(insns, 19, 2, 0, fs_path_size, 1, 2);
+    emit_cmif_in_header(insns, 19, 4, 2, 0);
+    emit_send_sync_and_check(insns, 19, 22, 13, 14);
+
+    // 7. IFileSystem::CreateFile("/nxdiag/report.json", payload.len()) (cmd 0, 1 Buffer X).
+    // Raw payload: [option: u32 = 0, pad: u32 = 0, size: i64 = payload.len()].
+    emit_cmif_hdr(insns, 19, 1, 0, 12, false, 0);
+    insns.push(enc_add_imm(0, 24, off_file_path));
+    emit_write_buf_x(insns, 19, 2, 0, fs_path_size, 1, 2);
+    emit_cmif_in_header(insns, 19, 4, 0, 0);
+    emit_store_u32_imm(insns, 19, 8, 0, 0);
+    emit_store_u32_imm(insns, 19, 9, 0, 0);
+    emit_store_u32_imm(insns, 19, 10, payload_len_u32, 0);
+    emit_store_u32_imm(insns, 19, 11, 0, 0);
+    emit_send_sync_and_check(insns, 19, 22, 15, 16);
+
+    // 8. IFileSystem::OpenFile("/nxdiag/report.json", Write | AllowAppend) (cmd 8, 1 Buffer X) -> X23.
+    emit_cmif_hdr(insns, 19, 1, 0, 9, false, 0);
+    insns.push(enc_add_imm(0, 24, off_file_path));
+    emit_write_buf_x(insns, 19, 2, 0, fs_path_size, 1, 2);
+    emit_cmif_in_header(insns, 19, 4, 8, 0);
+    emit_store_u32_imm(
+        insns,
+        19,
+        8,
+        SdOpenMode::WRITE | SdOpenMode::ALLOW_APPEND,
+        0,
+    );
+    emit_send_sync_and_check(insns, 19, 22, 17, 18);
+    insns.push(enc_ldr_u32(23, 19, 3));
+    emit_check_reg_nonzero(insns, 23, 19);
+
+    // 9. IFile::Write(offset = 0, payload, flush = true) (cmd 1, 1 Buffer A).
+    // Buffer A occupies words 2..5, so aligned SFCI starts at word 8 (0x20), raw_in at words 12..18.
+    emit_cmif_hdr(insns, 19, 0, 1, 14, false, 0);
+    insns.push(enc_add_imm(0, 24, off_payload));
+    emit_write_buf_a(insns, 19, 2, 0, payload_len_u32, 1, 2);
+    emit_cmif_in_header(insns, 19, 8, 1, 0);
+    emit_store_u32_imm(insns, 19, 12, 1, 0);
+    emit_store_u32_imm(insns, 19, 13, 0, 0);
+    emit_store_u32_imm(insns, 19, 14, 0, 0);
+    emit_store_u32_imm(insns, 19, 15, 0, 0);
+    emit_store_u32_imm(insns, 19, 16, payload_len_u32, 0);
+    emit_store_u32_imm(insns, 19, 17, 0, 0);
+    emit_send_sync_and_check(insns, 19, 23, 20, 21);
+
+    // 10. IFile::Flush (cmd 2).
+    emit_cmif_hdr(insns, 19, 0, 0, 8, false, 0);
+    emit_cmif_in_header(insns, 19, 4, 2, 0);
+    emit_send_sync_and_check(insns, 19, 23, 22, 23);
+
+    // 11. Close all opened handles in reverse order so open_files == 0 at process exit.
+    for (handle_reg, brk_code) in [(23_u8, 24_u16), (22, 25), (21, 26), (20, 27)] {
+        insns.push(enc_mov_reg(0, handle_reg));
+        insns.push(enc_svc(u16::from(SvcId::CloseHandle as u8)));
+        emit_check_w0_zero(insns, brk_code);
+    }
+}
+
+/// Builds a deterministic E2E micro-NRO that spawns a worker thread (`svcCreateThread` +
+/// `svcStartThread`), contends on a user-space mutex in `.bss` using `LDAXR`/`STLXR` +
+/// `svcArbitrateLock`/`svcArbitrateUnlock` for [`MICRO_NRO_MUTEX_ITERATIONS`] increments per
+/// thread, joins the worker via `svcWaitSynchronization`, verifies `counter == 2 * N`, closes
+/// the worker handle, and returns cleanly via `RET` (`svcExitProcess`).
+pub fn micro_nro_multithread_mutex() -> Result<Vec<u8>, LoaderError> {
+    const RODATA_OFFSET: u32 = 0x1000;
+    const BSS_OFFSET: u32 = 0x3000;
+    const WORKER_STACK_TOP_OFFSET: u32 = BSS_OFFSET + 0x2000;
+    const WORKER_PRIORITY: u16 = 44;
+    const DATA_SENTINEL: [u8; 8] = [0x56, 0x42, 0x44, 0x4E, 0x03, 0x00, 0x00, 0x00];
+
+    let expected_sum = u16::try_from(
+        MICRO_NRO_MUTEX_ITERATIONS
+            .checked_mul(2)
+            .ok_or(LoaderError::Overflow)?,
+    )
+    .map_err(|_| LoaderError::Overflow)?;
+    let iters_u16 = u16::try_from(MICRO_NRO_MUTEX_ITERATIONS).map_err(|_| LoaderError::Overflow)?;
+    let entry = SYNTHETIC_ENTRY_OFFSET_WITH_MOD0;
+    let mut insns = Vec::with_capacity(96);
+
+    // Main thread: save exit trampoline LR in X28; X25 = .bss base VA.
+    insns.push(enc_mov_reg(28, 30));
+    emit_adr_to_offset(&mut insns, entry, 25, BSS_OFFSET)?;
+
+    // svcCreateThread(worker_entry, arg = bss_base, stack_top = bss + 0x2000, prio = 44, core = 0).
+    let adr_worker_idx = insns.len();
+    insns.push(0); // patched with `ADR X1, worker_entry`
+    insns.push(enc_mov_reg(2, 25));
+    emit_adr_to_offset(&mut insns, entry, 3, WORKER_STACK_TOP_OFFSET)?;
+    insns.push(enc_movz(4, WORKER_PRIORITY, 0));
+    insns.push(enc_movz(5, 0, 0));
+    insns.push(enc_svc(u16::from(SvcId::CreateThread as u8)));
+    emit_check_w0_zero(&mut insns, 1);
+    insns.push(enc_mov_reg(26, 1));
+    emit_check_reg_nonzero(&mut insns, 26, 2);
+
+    // Store worker handle at [bss + 0x08] for svcWaitSynchronization and start worker.
+    insns.push(enc_str_u32(26, 25, 2));
+    insns.push(enc_mov_reg(0, 26));
+    insns.push(enc_svc(u16::from(SvcId::StartThread as u8)));
+    emit_check_w0_zero(&mut insns, 3);
+
+    // Main thread participates in the mutex-protected increment loop.
+    insns.push(enc_mov_reg(0, 25));
+    let main_bl_idx = insns.len();
+    insns.push(0); // patched with `BL inc_loop`
+
+    // svcWaitSynchronization(&[bss + 0x08], count = 1, timeout = -1).
+    insns.push(enc_add_imm(1, 25, 8));
+    insns.push(enc_movz(2, 1, 0));
+    insns.push(enc_movn(3, 0, 0));
+    insns.push(enc_svc(u16::from(SvcId::WaitSynchronization as u8)));
+    emit_check_w0_zero(&mut insns, 4);
+    insns.push(enc_cbz(1, 2, false));
+    insns.push(enc_brk(5));
+
+    // Verify shared_counter == 2 * MICRO_NRO_MUTEX_ITERATIONS.
+    insns.push(enc_ldr_u32(0, 25, 1));
+    insns.push(enc_movz(1, expected_sum, 0));
+    insns.push(enc_eor_w(0, 0, 1));
+    emit_check_w0_zero(&mut insns, 6);
+
+    // Close worker handle and return to hbloader exit trampoline.
+    insns.push(enc_mov_reg(0, 26));
+    insns.push(enc_svc(u16::from(SvcId::CloseHandle as u8)));
+    emit_check_w0_zero(&mut insns, 7);
+    insns.push(enc_ret(28));
+
+    // Worker entry: X0 = bss_base -> call inc_loop -> svcExitThread.
+    let worker_entry_idx = insns.len();
+    let worker_bl_idx = insns.len();
+    insns.push(0); // patched with `BL inc_loop`
+    insns.push(enc_svc(u16::from(SvcId::ExitThread as u8)));
+    insns.push(enc_brk(8));
+
+    // Shared subroutine `inc_loop(X0 = bss_base)` using X19..X22 (disjoint from X25, X26, X28).
+    let inc_loop_idx = emit_mutex_inc_loop(&mut insns, iters_u16)?;
+
+    // Patch main/worker calls and PC-relative worker entry address.
+    let worker_delta_bytes = branch_delta_words(adr_worker_idx, worker_entry_idx)?
+        .checked_mul(4)
+        .ok_or(LoaderError::Overflow)?;
+    patch_insn(&mut insns, adr_worker_idx, enc_adr(1, worker_delta_bytes))?;
+    patch_insn(
+        &mut insns,
+        main_bl_idx,
+        enc_bl(branch_delta_words(main_bl_idx, inc_loop_idx)?),
+    )?;
+    patch_insn(
+        &mut insns,
+        worker_bl_idx,
+        enc_bl(branch_delta_words(worker_bl_idx, inc_loop_idx)?),
+    )?;
+
+    let spec = SyntheticNroSpec {
+        text_insns: &insns,
+        rodata: b"mutex-ok\0",
+        data: &DATA_SENTINEL,
+        bss_size: 0x2000,
+        include_mod0: true,
+        build_id: [0xC3_u8; 32],
+    };
+    let (raw, layout) = build_synthetic_nro(&spec)?;
+    if layout.rodata_offset != RODATA_OFFSET || layout.bss_offset != BSS_OFFSET {
+        return Err(LoaderError::InvalidField(
+            "micro_nro_multithread_mutex layout mismatch",
+        ));
+    }
+    Ok(raw)
+}
+
+fn emit_mutex_inc_loop(insns: &mut Vec<u32>, iters_u16: u16) -> Result<usize, LoaderError> {
+    let inc_loop_idx = insns.len();
+    insns.push(enc_mov_reg(19, 0));
+    insns.push(enc_mrs_tpidrro(20));
+    // Horizon TLS stores the thread's own 32-bit guest handle at offset 0x110 (word 0x44).
+    insns.push(enc_ldr_u32(20, 20, 0x44));
+    emit_check_reg_nonzero(insns, 20, 9);
+    insns.push(enc_movz(21, iters_u16, 0));
+    insns.push(enc_movz(22, 0x4000, 1)); // HANDLE_WAIT_MASK = 0x4000_0000
+
+    let iter_loop_idx = insns.len();
+    let iter_done_patch = insns.len();
+    insns.push(0); // patched with `CBZ W21, iter_done`
+
+    let lock_loop_idx = insns.len();
+    insns.push(enc_ldaxr_u32(0, 19));
+    let lock_contended_patch = insns.len();
+    insns.push(0); // patched with `CBNZ W0, lock_contended`
+    insns.push(enc_stlxr_u32(1, 20, 19));
+    insns.push(enc_cbnz(
+        1,
+        branch_delta_words(insns.len(), lock_loop_idx)?,
+        false,
+    ));
+    let lock_acquired_patch = insns.len();
+    insns.push(0); // patched with `B lock_acquired`
+
+    let lock_contended_idx = insns.len();
+    insns.push(enc_mov_reg(1, 19));
+    insns.push(enc_mov_reg(2, 20));
+    insns.push(enc_svc(u16::from(SvcId::ArbitrateLock as u8)));
+    emit_check_w0_zero(insns, 10);
+    insns.push(enc_ldr_u32(0, 19, 0));
+    insns.push(enc_bic_w(0, 0, 22));
+    insns.push(enc_eor_w(0, 0, 20));
+    insns.push(enc_cbnz(
+        0,
+        branch_delta_words(insns.len(), lock_loop_idx)?,
+        false,
+    ));
+
+    let lock_acquired_idx = insns.len();
+    // Yield once while holding the mutex to exercise real contention and arbitration.
+    insns.push(enc_movz(0, 0, 0));
+    insns.push(enc_svc(u16::from(SvcId::SleepThread as u8)));
+    insns.push(enc_ldr_u32(0, 19, 1));
+    insns.push(enc_add_imm(0, 0, 1));
+    insns.push(enc_str_u32(0, 19, 1));
+
+    let unlock_loop_idx = insns.len();
+    insns.push(enc_ldaxr_u32(0, 19));
+    insns.push(enc_eor_w(1, 0, 20));
+    let unlock_contended_patch = insns.len();
+    insns.push(0); // patched with `CBNZ W1, unlock_contended`
+    insns.push(enc_stlxr_u32(1, 31, 19)); // Rt = 31 (WZR)
+    insns.push(enc_cbnz(
+        1,
+        branch_delta_words(insns.len(), unlock_loop_idx)?,
+        false,
+    ));
+    let unlock_done_patch = insns.len();
+    insns.push(0); // patched with `B unlock_done`
+
+    let unlock_contended_idx = insns.len();
+    insns.push(enc_mov_reg(0, 19));
+    insns.push(enc_svc(u16::from(SvcId::ArbitrateUnlock as u8)));
+    emit_check_w0_zero(insns, 11);
+
+    let unlock_done_idx = insns.len();
+    insns.push(enc_sub_imm(21, 21, 1));
+    insns.push(enc_b(branch_delta_words(insns.len(), iter_loop_idx)?));
+
+    let iter_done_idx = insns.len();
+    insns.push(enc_ret(30));
+
+    patch_insn(
+        insns,
+        iter_done_patch,
+        enc_cbz(
+            21,
+            branch_delta_words(iter_done_patch, iter_done_idx)?,
+            false,
+        ),
+    )?;
+    patch_branch_cbnz(insns, lock_contended_patch, 0, lock_contended_idx)?;
+    patch_branch_b(insns, lock_acquired_patch, lock_acquired_idx)?;
+    patch_branch_cbnz(insns, unlock_contended_patch, 1, unlock_contended_idx)?;
+    patch_branch_b(insns, unlock_done_patch, unlock_done_idx)?;
+    Ok(inc_loop_idx)
+}
+
+fn patch_branch_b(insns: &mut [u32], from: usize, to: usize) -> Result<(), LoaderError> {
+    patch_insn(insns, from, enc_b(branch_delta_words(from, to)?))
+}
+
+fn patch_branch_cbnz(insns: &mut [u32], from: usize, rt: u8, to: usize) -> Result<(), LoaderError> {
+    patch_insn(
+        insns,
+        from,
+        enc_cbnz(rt, branch_delta_words(from, to)?, false),
+    )
+}
+
+fn emit_mov_u32(insns: &mut Vec<u32>, rd: u8, value: u32) {
+    let lo = (value & 0xFFFF) as u16;
+    let hi = (value >> 16) as u16;
+    insns.push(enc_movz(rd, lo, 0));
+    if hi != 0 {
+        insns.push(enc_movk(rd, hi, 1));
+    }
+}
+
+fn emit_adr_to_offset(
+    insns: &mut Vec<u32>,
+    entry_offset: u32,
+    rd: u8,
+    target_offset: u32,
+) -> Result<(), LoaderError> {
+    let pc_bytes = insns
+        .len()
+        .checked_mul(4)
+        .and_then(|n| u32::try_from(n).ok())
+        .and_then(|n| entry_offset.checked_add(n))
+        .ok_or(LoaderError::Overflow)?;
+    let delta = i64::from(target_offset)
+        .checked_sub(i64::from(pc_bytes))
+        .and_then(|d| i32::try_from(d).ok())
+        .ok_or(LoaderError::Overflow)?;
+    insns.push(enc_adr(rd, delta));
+    Ok(())
+}
+
+fn emit_store_u32_imm(insns: &mut Vec<u32>, base_reg: u8, word_offset: u16, value: u32, tmp: u8) {
+    emit_mov_u32(insns, tmp, value);
+    insns.push(enc_str_u32(tmp, base_reg, word_offset));
+}
+
+fn emit_cmif_hdr(
+    insns: &mut Vec<u32>,
+    tls_reg: u8,
+    num_buf_x: u8,
+    num_buf_a: u8,
+    data_words: u16,
+    enable_handle_descriptor: bool,
+    tmp: u8,
+) {
+    let [w0, w1] = CommandHeader {
+        command_type: CommandType::Request,
+        num_buf_x,
+        num_buf_a,
+        num_buf_b: 0,
+        num_buf_w: 0,
+        data_words,
+        c_descriptor_flags: BufferCFlags::Disabled,
+        enable_handle_descriptor,
+    }
+    .encode();
+    emit_store_u32_imm(insns, tls_reg, 0, w0, tmp);
+    emit_store_u32_imm(insns, tls_reg, 1, w1, tmp);
+}
+
+fn emit_cmif_in_header(insns: &mut Vec<u32>, tls_reg: u8, word_offset: u16, cmd_id: u32, tmp: u8) {
+    emit_store_u32_imm(insns, tls_reg, word_offset, CMIF_IN_MAGIC, tmp);
+    emit_store_u32_imm(insns, tls_reg, word_offset.saturating_add(1), 0, tmp);
+    emit_store_u32_imm(insns, tls_reg, word_offset.saturating_add(2), cmd_id, tmp);
+    emit_store_u32_imm(insns, tls_reg, word_offset.saturating_add(3), 0, tmp);
+}
+
+fn emit_write_buf_x(
+    insns: &mut Vec<u32>,
+    tls_reg: u8,
+    word_offset: u16,
+    addr_reg: u8,
+    size: u16,
+    tmp1: u8,
+    tmp2: u8,
+) {
+    insns.push(enc_movz(tmp1, size, 1));
+    insns.push(enc_ubfm_x(tmp2, addr_reg, 32, 35));
+    insns.push(enc_orr_x_lsl(tmp1, tmp1, tmp2, 12));
+    insns.push(enc_ubfm_x(tmp2, addr_reg, 36, 38));
+    insns.push(enc_orr_x_lsl(tmp1, tmp1, tmp2, 6));
+    insns.push(enc_str_u32(tmp1, tls_reg, word_offset));
+    insns.push(enc_str_u32(
+        addr_reg,
+        tls_reg,
+        word_offset.saturating_add(1),
+    ));
+}
+
+fn emit_write_buf_a(
+    insns: &mut Vec<u32>,
+    tls_reg: u8,
+    word_offset: u16,
+    addr_reg: u8,
+    size: u32,
+    tmp1: u8,
+    tmp2: u8,
+) {
+    emit_mov_u32(insns, tmp1, size);
+    insns.push(enc_str_u32(tmp1, tls_reg, word_offset));
+    insns.push(enc_str_u32(
+        addr_reg,
+        tls_reg,
+        word_offset.saturating_add(1),
+    ));
+    insns.push(enc_ubfm_x(tmp1, addr_reg, 36, 38));
+    insns.push(enc_orr_x_lsl(tmp1, 31, tmp1, 2));
+    insns.push(enc_ubfm_x(tmp2, addr_reg, 32, 35));
+    insns.push(enc_orr_x_lsl(tmp1, tmp1, tmp2, 28));
+    insns.push(enc_str_u32(tmp1, tls_reg, word_offset.saturating_add(2)));
+}
+
+fn emit_send_sync_and_check(
+    insns: &mut Vec<u32>,
+    tls_reg: u8,
+    handle_reg: u8,
+    brk_svc: u16,
+    brk_cmif: u16,
+) {
+    insns.push(enc_mov_reg(0, handle_reg));
+    insns.push(enc_svc(u16::from(SvcId::SendSyncRequest as u8)));
+    emit_check_w0_zero(insns, brk_svc);
+    // Plain CMIF responses align CmifOutHeader to byte offset 0x10 (result at word 6 / 0x18).
+    insns.push(enc_ldr_u32(0, tls_reg, 6));
+    emit_check_w0_zero(insns, brk_cmif);
+}
+
+fn emit_check_w0_zero(insns: &mut Vec<u32>, brk_code: u16) {
+    insns.push(enc_cbz(0, 2, false));
+    insns.push(enc_brk(brk_code));
+}
+
+fn emit_check_reg_nonzero(insns: &mut Vec<u32>, reg: u8, brk_code: u16) {
+    insns.push(enc_cbnz(reg, 2, false));
+    insns.push(enc_brk(brk_code));
+}
+
+fn branch_delta_words(from_idx: usize, to_idx: usize) -> Result<i32, LoaderError> {
+    let from_i64 = i64::try_from(from_idx).map_err(|_| LoaderError::Overflow)?;
+    let to_i64 = i64::try_from(to_idx).map_err(|_| LoaderError::Overflow)?;
+    let delta = to_i64.checked_sub(from_i64).ok_or(LoaderError::Overflow)?;
+    i32::try_from(delta).map_err(|_| LoaderError::Overflow)
+}
+
+fn patch_insn(insns: &mut [u32], idx: usize, insn: u32) -> Result<(), LoaderError> {
+    let slot = insns.get_mut(idx).ok_or(LoaderError::Overflow)?;
+    *slot = insn;
+    Ok(())
+}
+
 fn align_up_page_u32(value: u32) -> Result<u32, LoaderError> {
     let mask = u32::try_from(GUEST_PAGE_MASK).map_err(|_| LoaderError::Overflow)?;
     value
@@ -391,9 +1079,10 @@ mod tests {
     use super::{
         SYNTHETIC_ENTRY_OFFSET_WITH_MOD0, SYNTHETIC_ENTRY_OFFSET_WITHOUT_MOD0,
         SYNTHETIC_MOD0_OFFSET, SyntheticNroSpec, build_synthetic_nro, compute_synthetic_nro_layout,
-        enc_add_imm, enc_adr, enc_b, enc_bl, enc_blr, enc_brk, enc_cbnz, enc_cbz, enc_ldaxr_u32,
-        enc_ldr_u32, enc_ldr_u64, enc_movk, enc_movz, enc_mrs_cntpct, enc_mrs_tpidrro, enc_nop,
-        enc_ret, enc_stlxr_u32, enc_str_u32, enc_str_u64, enc_sub_imm, enc_svc,
+        enc_add_imm, enc_adr, enc_b, enc_bic_w, enc_bl, enc_blr, enc_brk, enc_cbnz, enc_cbz,
+        enc_eor_w, enc_ldaxr_u32, enc_ldr_u32, enc_ldr_u64, enc_mov_reg, enc_movk, enc_movn,
+        enc_movz, enc_mrs_cntpct, enc_mrs_tpidrro, enc_nop, enc_orr_x_lsl, enc_ret, enc_stlxr_u32,
+        enc_str_u32, enc_str_u64, enc_sub_imm, enc_svc, enc_ubfm_x,
     };
     use crate::loader::{LoaderError, NroImage, load_nro_into_page_table};
     use crate::memory_types::{AddressSpaceKind, MemoryPermission, MemoryState, RegionBounds};
@@ -642,5 +1331,227 @@ mod tests {
         assert_eq!(enc_cbnz(3, -1, false), 0x35FF_FFE3);
         assert_eq!(enc_mrs_tpidrro(0), 0xD53B_D060);
         assert_eq!(enc_mrs_cntpct(1), 0xD53B_E021);
+        assert_eq!(enc_mov_reg(0, 1), 0xAA01_03E0);
+        assert_eq!(enc_movn(3, 0, 0), 0x9280_0003);
+        assert_eq!(enc_orr_x_lsl(0, 1, 2, 12), 0xAA02_3020);
+        assert_eq!(enc_ubfm_x(0, 1, 32, 35), 0xD360_8C20);
+        assert_eq!(enc_ubfm_x(0, 1, 36, 38), 0xD364_9820);
+        assert_eq!(enc_eor_w(0, 1, 2), 0x4A02_0020);
+        assert_eq!(enc_bic_w(0, 1, 2), 0x0A22_0020);
+    }
+
+    fn text_words_of(raw: &[u8], img: &NroImage) -> Vec<u32> {
+        let start = usize::try_from(SYNTHETIC_ENTRY_OFFSET_WITH_MOD0).unwrap();
+        let end = usize::try_from(img.header.text.size).unwrap();
+        raw[start..end]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect()
+    }
+
+    fn verify_micro_nro_boots(raw: &[u8]) -> NroImage {
+        use crate::handle_table::GuestHandle;
+        use crate::homebrew::{
+            HomebrewBootConfig, compute_required_code_region_size, plan_homebrew_boot,
+        };
+
+        let img = NroImage::parse(raw).unwrap();
+        assert!(img.mod0.is_some());
+        assert!(img.header.text.size > 0);
+        assert!(img.header.ro.size > 0);
+        assert!(img.header.data.size > 0);
+        assert!(img.header.bss_size > 0);
+
+        let cfg = HomebrewBootConfig::default();
+        let code_size = compute_required_code_region_size(&img, &cfg).unwrap();
+        let (pt, _) = make_page_table(cfg.code_base_va.get(), code_size.get());
+        let plan = plan_homebrew_boot(&img, &pt, GuestHandle::from_raw(0x0001_0001), &cfg).unwrap();
+        assert_eq!(plan.entry_va, cfg.code_base_va);
+        assert_eq!(plan.initial_context.pc, cfg.code_base_va);
+        img
+    }
+
+    #[test]
+    fn micro_nro_sysinfo_debug_parses_plans_and_contains_expected_svcs() {
+        let raw = super::micro_nro_sysinfo_debug().unwrap();
+        assert_eq!(raw, super::micro_nro_sysinfo_debug().unwrap());
+
+        let img = verify_micro_nro_boots(&raw);
+        let words = text_words_of(&raw, &img);
+        assert!(words.contains(&enc_svc(u16::from(super::SvcId::GetInfo as u8))));
+        assert!(words.contains(&enc_svc(u16::from(super::SvcId::QueryMemory as u8))));
+        assert!(words.contains(&enc_svc(u16::from(super::SvcId::GetSystemTick as u8))));
+        assert!(words.contains(&enc_svc(u16::from(super::SvcId::OutputDebugString as u8))));
+        assert!(words.contains(&enc_ret(30)));
+
+        let ro_start = usize::try_from(img.header.ro.file_offset).unwrap();
+        assert_eq!(
+            &raw[ro_start..=(ro_start + super::MICRO_NRO_SYSINFO_DEBUG_MSG.len())],
+            b"ok\0"
+        );
+    }
+
+    #[test]
+    fn micro_nro_nxdiag_sd_export_parses_plans_and_embeds_paths_and_payload() {
+        let raw = super::micro_nro_nxdiag_sd_export().unwrap();
+        assert_eq!(raw, super::micro_nro_nxdiag_sd_export().unwrap());
+
+        let img = verify_micro_nro_boots(&raw);
+        let words = text_words_of(&raw, &img);
+        assert!(words.contains(&enc_svc(u16::from(super::SvcId::ConnectToNamedPort as u8))));
+        assert!(words.contains(&enc_svc(u16::from(super::SvcId::SendSyncRequest as u8))));
+        assert!(words.contains(&enc_svc(u16::from(super::SvcId::CloseHandle as u8))));
+        assert!(words.contains(&enc_ret(30)));
+
+        let ro_start = usize::try_from(img.header.ro.file_offset).unwrap();
+        assert_eq!(&raw[ro_start..ro_start + 4], b"sm:\0");
+        assert_eq!(
+            &raw[(ro_start + 0x010)
+                ..=(ro_start + 0x010 + super::MICRO_NRO_NXDIAG_REPORT_DIR.len())],
+            b"/nxdiag\0"
+        );
+        assert_eq!(
+            &raw[(ro_start + 0x320)
+                ..=(ro_start + 0x320 + super::MICRO_NRO_NXDIAG_REPORT_PATH.len())],
+            b"/nxdiag/report.json\0"
+        );
+        assert_eq!(
+            &raw[ro_start + 0x630..ro_start + 0x630 + super::MICRO_NRO_NXDIAG_REPORT_BYTES.len()],
+            super::MICRO_NRO_NXDIAG_REPORT_BYTES
+        );
+    }
+
+    fn write_ipc_words(buf: &mut [u8; crate::ipc::wire::IPC_BUFFER_SIZE], pairs: &[(usize, u32)]) {
+        buf.fill(0);
+        for &(i, w) in pairs {
+            let off = i.saturating_mul(4);
+            buf[off..off.saturating_add(4)].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn micro_nro_nxdiag_sd_export_cmif_frames_and_39bit_descriptors_roundtrip() {
+        use crate::ipc::wire::{
+            BufferCFlags, BufferDescriptorABW, BufferDescriptorX, CMIF_IN_MAGIC, CommandHeader,
+            CommandType, IPC_BUFFER_SIZE, ParsedPayload, WireCounters, parse_request,
+        };
+
+        let va: u64 = 0x0000_0071_0000_1320;
+        let x_w0: u32 = ((0x0301_u32) << 16)
+            | ((((va >> 32) & 0xF) as u32) << 12)
+            | ((((va >> 36) & 0x7) as u32) << 6);
+        let x_w1: u32 = (va & 0xFFFF_FFFF) as u32;
+        let dx = BufferDescriptorX::decode(x_w0, x_w1);
+        assert_eq!((dx.address, dx.size, dx.counter), (va, 0x0301, 0));
+
+        let payload_len = u32::try_from(super::MICRO_NRO_NXDIAG_REPORT_BYTES.len()).unwrap();
+        let a_w0: u32 = payload_len;
+        let a_w1: u32 = (va & 0xFFFF_FFFF) as u32;
+        let a_w2: u32 = ((((va >> 36) & 0x7) as u32) << 2) | ((((va >> 32) & 0xF) as u32) << 28);
+        let da = BufferDescriptorABW::decode(a_w0, a_w1, a_w2);
+        assert_eq!(
+            (da.address, da.size, da.flags),
+            (va, u64::from(payload_len), 0)
+        );
+
+        let mut buf = [0_u8; IPC_BUFFER_SIZE];
+        let mut counters = WireCounters::default();
+        let [hw0, hw1] = CommandHeader {
+            command_type: CommandType::Request,
+            num_buf_x: 1,
+            num_buf_a: 0,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words: 12,
+            c_descriptor_flags: BufferCFlags::Disabled,
+            enable_handle_descriptor: false,
+        }
+        .encode();
+        write_ipc_words(
+            &mut buf,
+            &[
+                (0, hw0),
+                (1, hw1),
+                (2, x_w0),
+                (3, x_w1),
+                (4, CMIF_IN_MAGIC),
+                (6, 0),
+                (10, payload_len),
+            ],
+        );
+        let msg = parse_request(&buf, false, None, &mut counters).unwrap();
+        assert_eq!(msg.descriptors.buffers_x, vec![dx]);
+        let ParsedPayload::CmifRequest { header, raw_in } = msg.payload else {
+            panic!("expected CmifRequest for CreateFile");
+        };
+        assert_eq!(header.cmd_id, 0);
+        assert_eq!(u32::from_le_bytes(raw_in[0..4].try_into().unwrap()), 0);
+        assert_eq!(
+            i64::from_le_bytes(raw_in[8..16].try_into().unwrap()),
+            i64::from(payload_len)
+        );
+
+        let [ww0, ww1] = CommandHeader {
+            command_type: CommandType::Request,
+            num_buf_x: 0,
+            num_buf_a: 1,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words: 14,
+            c_descriptor_flags: BufferCFlags::Disabled,
+            enable_handle_descriptor: false,
+        }
+        .encode();
+        write_ipc_words(
+            &mut buf,
+            &[
+                (0, ww0),
+                (1, ww1),
+                (2, a_w0),
+                (3, a_w1),
+                (4, a_w2),
+                (8, CMIF_IN_MAGIC),
+                (10, 1),
+                (12, 1),
+                (16, payload_len),
+            ],
+        );
+        let msg_w = parse_request(&buf, false, None, &mut counters).unwrap();
+        assert_eq!(msg_w.descriptors.buffers_a, vec![da]);
+        let ParsedPayload::CmifRequest { header, raw_in } = msg_w.payload else {
+            panic!("expected CmifRequest for Write");
+        };
+        assert_eq!(header.cmd_id, 1);
+        assert_eq!(u32::from_le_bytes(raw_in[0..4].try_into().unwrap()), 1);
+        assert_eq!(i64::from_le_bytes(raw_in[8..16].try_into().unwrap()), 0);
+        assert_eq!(
+            i64::from_le_bytes(raw_in[16..24].try_into().unwrap()),
+            i64::from(payload_len)
+        );
+    }
+
+    #[test]
+    fn micro_nro_multithread_mutex_parses_plans_and_contains_expected_svcs() {
+        let raw = super::micro_nro_multithread_mutex().unwrap();
+        assert_eq!(raw, super::micro_nro_multithread_mutex().unwrap());
+
+        let img = verify_micro_nro_boots(&raw);
+        assert_eq!(img.header.bss_size, 0x2000);
+        let words = text_words_of(&raw, &img);
+        assert!(words.contains(&enc_svc(u16::from(super::SvcId::CreateThread as u8))));
+        assert!(words.contains(&enc_svc(u16::from(super::SvcId::StartThread as u8))));
+        assert!(words.contains(&enc_svc(u16::from(super::SvcId::ExitThread as u8))));
+        assert!(words.contains(&enc_svc(u16::from(super::SvcId::SleepThread as u8))));
+        assert!(words.contains(&enc_svc(u16::from(super::SvcId::ArbitrateLock as u8))));
+        assert!(words.contains(&enc_svc(u16::from(super::SvcId::ArbitrateUnlock as u8))));
+        assert!(words.contains(&enc_svc(u16::from(super::SvcId::WaitSynchronization as u8))));
+        assert!(words.contains(&enc_svc(u16::from(super::SvcId::CloseHandle as u8))));
+        assert!(words.contains(&enc_ldaxr_u32(0, 19)));
+        assert!(words.contains(&enc_stlxr_u32(1, 20, 19)));
+        assert!(words.contains(&enc_stlxr_u32(1, 31, 19)));
+        assert!(words.contains(&enc_ret(28)));
+        assert!(words.contains(&enc_ret(30)));
     }
 }

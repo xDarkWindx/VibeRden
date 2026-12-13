@@ -10,14 +10,14 @@ Atualizado: 2026-12-12 · branch `dev` (base `main` em `d5f069c`, Rodada 2 Waves
 
 ## 1. Marco atual e fila
 
-**Marco atual:** **Fase 0 + Etapa 1.0 + Rodada 1 Waves 1–4 promovidas para `main` (`d5f069c`); Rodada 2 — Wave 1 (`70d19b5`) e Wave 2 (`cfe260e`) aprovadas por unanimidade pelos dois revisores externos (`0 [B]`); Rodada 2 — Wave 3 integrada na `dev` (`nro_fixture.rs` 3 micro-NROs E2E, `viberden-cli inspect` e `viberden-cli run` com `interp`, `dynarmic` e `verify-base` dual-CPU em kernel único com 0 divergências).**
-Próximo marco: **aprovação externa da Wave 3 e execução do `nxdiag.nro` real** (`viberden-cli inspect` + `viberden-cli run --sd-dir ...` gerando `report.json` limpo no SD virtual) → **Degrau 1B (`amberlith.nro`)**.
+**Marco atual:** **Fase 0 + Etapa 1.0 + Rodada 1 Waves 1–4 promovidas para `main` (`d5f069c`); Rodada 2 — Wave 1 (`70d19b5`) e Wave 2 (`cfe260e`) aprovadas por unanimidade pelos dois revisores externos (`0 [B]`); Rodada 2 — Wave 3 + Delta (`[B1]`–`[B4]`, `[D-W3-1..3]`, `BreakEvent::payload_u32`) integrados na `dev` (`nxdiag.nro` real passou `__libnx_initheap` e alcançou 15.503 instruções / 35 IPCs com 0 divergências em `verify-base`, apontando próximo gap `345-32` / `appletOE` cmd 91).**
+Próximo marco: **aprovação externa do Delta da Wave 3 e Wave 4 (`nxdiag.nro` real gerando `report.json` limpo no SD virtual)** → **Degrau 1B (`amberlith.nro`)**.
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Fase 1 — Rodada 2 (Degrau 1A `nxdiag.nro`)** | **Waves 1–2 aprovadas por unanimidade; Wave 3 na `dev` (em revisão externa)** | Aguardar revisão externa da Wave 3 e executar `nxdiag.nro` real (`report.json` no SD virtual) |
+| **1** | **Fase 1 — Rodada 2 (Degrau 1A `nxdiag.nro`)** | **Waves 1–2 aprovadas; Delta da Wave 3 na `dev` (em revisão externa); Wave 4 (`nxdiag.nro` `345-32`) em trabalho isolado** | Aguardar aprovação da Wave 3 e fechar gaps do `nxdiag.nro` real até gerar `report.json` limpo no SD virtual |
 | **2** | **Validação física AMD (Windows)** | **Aberto (paralelo, não bloqueia Fase 1 em `exact`)** | Rodar `tools/windows/viberden.ps1 gate -Gpu amd` quando houver GPU AMD disponível; obrigatório pela porta de dois fabricantes antes de qualquer padrão relaxado |
-| **3** | **Fase 2 — Switch 2 (NX2)** | **Após critério de saída da Fase 1** | Famílias não-gráficas de `amberlith-ounce` (NPDM `0x300`, 12 GB, serviços NX2) → Pokopia → Ocarina → FE → Bananza; re-medição de otimizações adiadas (P1–P3, consolidação de pousos, residência/caches) apenas sobre traces representativos (§13.1) |
+| **3** | **Fase 2 — Switch 2 (NX2)** | **Após critério de saída da Fase 1** | Famílias não-gráficas de `amberlith-ounce` (NPDM `0x300`, 12 GB, serviços NX2) → Pokopia → Ocarina → FE → Bananza; re-medição de otimizações adiadas (P1–P3, consolidação de pousos, residência/caches) apenas sobre traces representativos (§13.1). *Refs `Vibeden` (8 GB VRAM / `dynarmic-fast`): `8f45ec86` (`GC_V2` ASTC/ImagePool), `77d67f89` (present lazy), `eab623bb` (`EDEN_SIMULATE_VRAM_MIB` + VMA 64 MiB), `5531e8c5` (Fritchii v6.5 JIT).* |
 
 **Decisões em aberto:**
 
@@ -37,7 +37,7 @@ de escopo nesta fase: A32, desempenho em Switch 1 e compatibilidade ampla de Swi
       `svcQueryMemory`, serviços básicos, FS e bring-up `deko3d`).
 - [ ] `scarletnx/amberlith` (NRO Switch 1 / `deko3d`) passando (`cpu`, `kernel`, `display`,
       `service`, `graphics`, `blit2d`) com conferência diferencial `InterpA64` vs `dynarmic-base`
-      (`verify-base`). *Refs de consulta em `Vibeden` (Degrau 1B): `e7749e51` (NEON `SQRSHL/SQDMLAL/SQRSHRN`), `bb3f4cc8` (TCS/PRET/ClipDistance), `e6822ae5` (MaxwellDMA linhas pitched invertidas e slices de volume).*
+      (`verify-base`). *Refs de consulta em `Vibeden` (Degrau 1B / `dynarmic-base`): `e6822ae5` (MaxwellDMA linhas pitched invertidas e slices de volume), `bb3f4cc8` (TCS/PRET/tess/ClipDistance), `e7749e51` (NEON `SQRSHL/UQRSHL/SQDMLAL/SQDMLSL/SQDMULL/SQRSHRN`), `4853bb58` (`SDIV32/0`, SM4 ptr, `SQSHLU`, `FRINT`/`FRSQRTE` IXC, `MRS CNTVCT/DAIF`), `02886061` (`VK_FORMAT_R64_UINT`/`R64_SINT`).*
 - [ ] 1 jogo 64-bit simples de Switch 1 abrindo com imagem certa no modo `exact` (Windows + Vulkan).
 - [ ] Captura e replay determinístico (`.vrtrace`) funcionando com round-trip validado
       (`replay --record --record-from N` com hashes idênticos).

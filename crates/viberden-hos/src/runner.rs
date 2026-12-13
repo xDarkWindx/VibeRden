@@ -1434,7 +1434,13 @@ mod tests {
         ) -> ResultCode {
             ResultCode::SUCCESS
         }
-        fn attach_port_session(&mut self, _session: KernelObjectHandle, _port_name: &str) {}
+        fn attach_port_session(
+            &mut self,
+            _session: KernelObjectHandle,
+            _port_name: &str,
+        ) -> Result<(), ResultCode> {
+            Ok(())
+        }
         fn reclaim_session(&mut self, _kernel: &mut KernelState, _session: KernelObjectHandle) {}
         fn gaps(&self) -> &ServiceGapReport {
             &self.gaps

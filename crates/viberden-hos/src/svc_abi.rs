@@ -1198,8 +1198,14 @@ fn handle_connect_to_named_port<I: IpcBridge>(
 
     let name = String::from_utf8_lossy(&name_bytes).into_owned();
     let resp = kernel.dispatch_svc(caller, SvcRequest::ConnectToNamedPort { name }, None);
-    if let SvcEffect::SessionConnected { session, port_name } = resp.effect {
-        ipc.attach_port_session(session, &port_name);
+    if let SvcEffect::SessionConnected { session, port_name } = resp.effect
+        && let Err(err) = ipc.attach_port_session(session, &port_name)
+    {
+        if let SvcPayload::Handle(gh) = resp.payload {
+            let _ = kernel.close_ipc_handles_rollback(&[gh]);
+        }
+        set_w(ctx, 0, err.raw());
+        return;
     }
     set_w(ctx, 0, resp.result.raw());
     if let SvcPayload::Handle(gh) = resp.payload {
@@ -1521,6 +1527,7 @@ mod tests {
         reclaimed_sessions: Vec<KernelObjectHandle>,
         sync_requests: Vec<(KernelObjectHandle, GuestVAddr, KernelObjectHandle)>,
         sync_return: ResultCode,
+        attach_error: Option<ResultCode>,
     }
 
     impl IpcBridge for MockIpc {
@@ -1536,8 +1543,16 @@ mod tests {
             self.sync_return
         }
 
-        fn attach_port_session(&mut self, session: KernelObjectHandle, port_name: &str) {
+        fn attach_port_session(
+            &mut self,
+            session: KernelObjectHandle,
+            port_name: &str,
+        ) -> Result<(), ResultCode> {
+            if let Some(err) = self.attach_error {
+                return Err(err);
+            }
             self.attached_sessions.push((session, port_name.to_owned()));
+            Ok(())
         }
 
         fn reclaim_session(&mut self, _kernel: &mut KernelState, session: KernelObjectHandle) {
@@ -3494,5 +3509,73 @@ mod tests {
         )
         .unwrap();
         assert_eq!(exit_out, SvcOutcome::ThreadExited { thread: main_h });
+    }
+
+    #[test]
+    fn connect_to_named_port_rolls_back_session_and_quota_on_attach_failure() {
+        let (mut kernel, main_h, tls_va) = make_kernel_and_main();
+        let _port = kernel
+            .register_named_port("sm:", 1)
+            .expect("register sm: port");
+        let mut mem = MockMemory::default();
+        let name_va = GuestVAddr::new(0x0010_0000);
+        mem.map_zeroed(name_va, 64);
+        mem.write_bytes(name_va, WriterId::HleService(0), b"sm:\0")
+            .unwrap();
+        let mut host = MockHost::new();
+        let mut ipc = MockIpc {
+            attach_error: Some(ResultCode::KERNEL_NOT_FOUND),
+            ..MockIpc::default()
+        };
+        let mut tls_alloc = TlsSlotAllocator::with_initial_page(tls_va, 1);
+
+        let objects_before = kernel.objects().len();
+        let handles_before = kernel.handle_table().len();
+
+        // 1. Failing attach_port_session returns error in W0, preserves X1, and rolls back
+        //    both the guest handle and the port's active_sessions quota.
+        let mut ctx = CpuContext::default();
+        ctx.x[1] = name_va.get();
+        let out = handle_svc(
+            u16::from(SvcId::ConnectToNamedPort.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(out, SvcOutcome::Continue);
+        assert_eq!(ctx.x[0], u64::from(ResultCode::KERNEL_NOT_FOUND.raw()));
+        assert_eq!(ctx.x[1], name_va.get());
+        assert_eq!(kernel.objects().len(), objects_before);
+        assert_eq!(kernel.handle_table().len(), handles_before);
+        assert_eq!(ipc.attached_sessions.len(), 0);
+
+        // 2. Retry succeeds on the max_sessions=1 port, proving active_sessions was restored.
+        ipc.attach_error = None;
+        let mut retry_ctx = CpuContext::default();
+        retry_ctx.x[1] = name_va.get();
+        let retry_out = handle_svc(
+            u16::from(SvcId::ConnectToNamedPort.as_u8()),
+            main_h,
+            tls_va,
+            &mut retry_ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(retry_out, SvcOutcome::Continue);
+        assert_eq!(retry_ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
+        assert_ne!(retry_ctx.x[1], name_va.get());
+        assert_eq!(ipc.attached_sessions.len(), 1);
     }
 }

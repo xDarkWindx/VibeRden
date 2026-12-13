@@ -566,7 +566,14 @@ pub trait IpcBridge {
     ) -> ResultCode;
 
     /// Attaches a newly connected named-port `KClientSession` (`SvcEffect::SessionConnected`).
-    fn attach_port_session(&mut self, session: KernelObjectHandle, port_name: &str);
+    ///
+    /// Fails closed with `KERNEL_NOT_FOUND` (recording a missing-service gap) if no handler is
+    /// registered for `port_name`, or `KERNEL_OUT_OF_RESOURCE` if the handler arena is full.
+    fn attach_port_session(
+        &mut self,
+        session: KernelObjectHandle,
+        port_name: &str,
+    ) -> Result<(), ResultCode>;
 
     /// Reclaims a closed `KClientSession` (`SvcEffect::SessionClosed`), decrementing refcounts
     /// and invoking `on_close` once if zero. Idempotent if already reclaimed by `Close`/`TipcClose`.
@@ -1646,20 +1653,28 @@ impl IpcBridge for IpcRouter {
         self.step3_writeback_or_rollback(kernel, tls_va, hle_mem, &writeback)
     }
 
-    fn attach_port_session(&mut self, session: KernelObjectHandle, port_name: &str) {
+    fn attach_port_session(
+        &mut self,
+        session: KernelObjectHandle,
+        port_name: &str,
+    ) -> Result<(), ResultCode> {
         let handler: Option<Box<dyn ServiceHandler>> = if port_name == "sm:" {
             Some(Box::new(SmUserInterface::new()))
         } else {
             self.registry.create(port_name)
         };
-        if let Some(h) = handler
-            && let Ok(hid) = self.handlers.insert(RefCountedHandler {
-                refcount: 1,
-                handler: h,
-            })
-        {
-            self.sessions.insert(session, SessionMode::Plain(hid));
-        }
+        let Some(h) = handler else {
+            let _ = self.gaps.record_missing_service(port_name);
+            return Err(ResultCode::KERNEL_NOT_FOUND);
+        };
+        let Ok(hid) = self.handlers.insert(RefCountedHandler {
+            refcount: 1,
+            handler: h,
+        }) else {
+            return Err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+        };
+        self.sessions.insert(session, SessionMode::Plain(hid));
+        Ok(())
     }
 
     fn reclaim_session(&mut self, kernel: &mut KernelState, session: KernelObjectHandle) {
@@ -2381,7 +2396,9 @@ mod tests {
             panic!("expected SessionConnected effect");
         };
         assert_eq!(port_name, "sm:");
-        router.attach_port_session(session, &port_name);
+        router
+            .attach_port_session(session, &port_name)
+            .expect("attach_port_session");
         (gh, session)
     }
 
@@ -2416,7 +2433,9 @@ mod tests {
                 }
             })
             .expect("register");
-        router.attach_port_session(sess, "test");
+        router
+            .attach_port_session(sess, "test")
+            .expect("attach_port_session");
 
         // QueryPointerBufferSize (Control 3) returns custom 0x600.
         let q_req = build_cmif_req(
@@ -2579,7 +2598,9 @@ mod tests {
 
         let sess1 = kernel.create_ipc_session("test").expect("sess1");
         let _gh1 = kernel.insert_ipc_handle(sess1).expect("gh1");
-        router.attach_port_session(sess1, "test");
+        router
+            .attach_port_session(sess1, "test")
+            .expect("attach_port_session");
 
         // CloneCurrentObject (Control 2) and CloneCurrentObjectEx (Control 4).
         let clone_req = build_cmif_req(
@@ -2770,7 +2791,9 @@ mod tests {
 
             let sess = kernel.create_ipc_session("test").expect("sess");
             let gh = kernel.insert_ipc_handle(sess).expect("gh");
-            router.attach_port_session(sess, "test");
+            router
+                .attach_port_session(sess, "test")
+                .expect("attach_port_session");
 
             // Sentinel pattern in TLS beyond words 0..2 must remain untouched.
             let mut tls = [0x5Au8; IPC_BUFFER_SIZE];
@@ -2819,7 +2842,9 @@ mod tests {
             .expect("register");
         let sess = kernel.create_ipc_session("test").expect("sess");
         let _gh = kernel.insert_ipc_handle(sess).expect("gh");
-        router.attach_port_session(sess, "test");
+        router
+            .attach_port_session(sess, "test")
+            .expect("attach_port_session");
 
         // PSEUDO_HANDLE_CURRENT_PROCESS (0xFFFF_8001) resolves to ResolvedHandle::CurrentProcess.
         let valid_req = build_cmif_req(
@@ -3155,7 +3180,9 @@ mod tests {
             .expect("register");
         let sess = kernel.create_ipc_session("echo").expect("sess");
         let _gh = kernel.insert_ipc_handle(sess).expect("gh");
-        router.attach_port_session(sess, "echo");
+        router
+            .attach_port_session(sess, "echo")
+            .expect("attach_port_session");
 
         mem.write_raw(va_pointer_x, b"hello-X!");
         mem.write_raw(va_send_a, b"world-A!");
@@ -3262,7 +3289,9 @@ mod tests {
 
         let sess = kernel.create_ipc_session("rb").expect("sess");
         let _gh = kernel.insert_ipc_handle(sess).expect("gh");
-        router.attach_port_session(sess, "rb");
+        router
+            .attach_port_session(sess, "rb")
+            .expect("attach_port_session");
 
         // Case A: Plain session creating TWO new KClientSessions + failing B-buffer write in Step 3.
         let guest_handles_before = kernel.handle_table().stats().live_count;
@@ -3469,7 +3498,9 @@ mod tests {
 
         let sess = kernel.create_ipc_session("probe").expect("sess");
         let _gh = kernel.insert_ipc_handle(sess).expect("gh");
-        router.attach_port_session(sess, "probe");
+        router
+            .attach_port_session(sess, "probe")
+            .expect("attach_port_session");
 
         // Exercise IpcContext helpers + CopyHandle + MoveHandle(Some) + causal clearing.
         let req_ctx = build_cmif_req(
@@ -4017,7 +4048,9 @@ mod tests {
         let (sess, sess_gh) = kernel
             .create_and_insert_ipc_session("owned")
             .expect("owned session");
-        router.attach_port_session(sess, "owned");
+        router
+            .attach_port_session(sess, "owned")
+            .expect("attach_port_session");
 
         // 1. Deliver owned event via CopyHandle (fills handle slot 2/2).
         let req_ev = build_cmif_req(
@@ -4193,7 +4226,9 @@ mod tests {
         let (sm_sess, _sm_gh) = kernel
             .create_and_insert_ipc_session("sm:")
             .expect("sm session");
-        router.attach_port_session(sm_sess, "sm:");
+        router
+            .attach_port_session(sm_sess, "sm:")
+            .expect("attach_port_session");
         let handlers_before = router.live_handler_count();
         assert_eq!(handlers_before, 1);
         assert_eq!(router.live_domain_count(), 0);
@@ -4257,7 +4292,9 @@ mod tests {
         let (tracked_sess, _tracked_gh) = kernel
             .create_and_insert_ipc_session("tracked")
             .expect("tracked session");
-        router.attach_port_session(tracked_sess, "tracked");
+        router
+            .attach_port_session(tracked_sess, "tracked")
+            .expect("attach_port_session");
         let handlers_after_tracked = router.live_handler_count();
 
         mem.write_raw(tls_va.get(), &conv);
@@ -4451,7 +4488,9 @@ mod tests {
         let (sess, sess_gh) = kernel
             .create_and_insert_ipc_session("multi")
             .expect("multi session");
-        router.attach_port_session(sess, "multi");
+        router
+            .attach_port_session(sess, "multi")
+            .expect("attach_port_session");
 
         let objects_before = kernel.objects().len();
         let handlers_before = router.live_handler_count();
@@ -4537,5 +4576,46 @@ mod tests {
         };
         router.reclaim_session(&mut kernel, session);
         assert_eq!(kernel.objects().len(), objects_before - 1);
+    }
+
+    #[test]
+    fn attach_port_session_reports_missing_service_and_full_handler_arena() {
+        let (mut kernel, _caller) = make_kernel();
+        let mut router = IpcRouter::new().unwrap();
+
+        // 1. Unknown port -> Err(KERNEL_NOT_FOUND), gap recorded, session not attached.
+        let unknown_sess = kernel.create_ipc_session("ghost:port").unwrap();
+        assert_eq!(
+            router.attach_port_session(unknown_sess, "ghost:port"),
+            Err(ResultCode::KERNEL_NOT_FOUND)
+        );
+        assert_eq!(router.live_session_count(), 0);
+        assert_eq!(router.live_handler_count(), 0);
+        assert_eq!(
+            router
+                .gaps()
+                .get(&ServiceGapKey {
+                    service_name: String::from("ghost:port"),
+                    cmd_id: 0,
+                    gap_kind: ServiceGapKind::MissingService,
+                })
+                .map(|entry| entry.hit_count),
+            Some(1)
+        );
+
+        // 2. Full handler arena -> Err(KERNEL_OUT_OF_RESOURCE), session not attached.
+        router.handlers = SlotMap::with_max_slots(1).unwrap();
+        let first_sess = kernel.create_ipc_session("sm:").unwrap();
+        assert_eq!(router.attach_port_session(first_sess, "sm:"), Ok(()));
+        assert_eq!(router.live_session_count(), 1);
+        assert_eq!(router.live_handler_count(), 1);
+
+        let second_sess = kernel.create_ipc_session("sm:").unwrap();
+        assert_eq!(
+            router.attach_port_session(second_sess, "sm:"),
+            Err(ResultCode::KERNEL_OUT_OF_RESOURCE)
+        );
+        assert_eq!(router.live_session_count(), 1);
+        assert_eq!(router.live_handler_count(), 1);
     }
 }

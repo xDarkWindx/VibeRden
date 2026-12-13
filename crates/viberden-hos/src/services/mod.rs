@@ -323,7 +323,9 @@ pub(crate) mod test_harness {
             .create_ipc_session(service_name)
             .expect("create_ipc_session");
         let gh = kernel.insert_ipc_handle(sess).expect("insert_ipc_handle");
-        router.attach_port_session(sess, service_name);
+        router
+            .attach_port_session(sess, service_name)
+            .expect("attach_port_session");
         (gh, sess)
     }
 

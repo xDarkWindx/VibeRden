@@ -265,19 +265,19 @@ pub const DECLARED_SERVICES: &[DeclaredServiceEntry] = &[
     },
     DeclaredServiceEntry {
         name: "nvdrv",
-        status: ServiceSupportStatus::Unimplemented,
+        status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
         name: "nvdrv:a",
-        status: ServiceSupportStatus::Unimplemented,
+        status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
         name: "nvdrv:s",
-        status: ServiceSupportStatus::Unimplemented,
+        status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
         name: "nvdrv:t",
-        status: ServiceSupportStatus::Unimplemented,
+        status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
         name: "pcv",
@@ -317,15 +317,15 @@ pub const DECLARED_SERVICES: &[DeclaredServiceEntry] = &[
     },
     DeclaredServiceEntry {
         name: "vi:m",
-        status: ServiceSupportStatus::Unimplemented,
+        status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
         name: "vi:s",
-        status: ServiceSupportStatus::Unimplemented,
+        status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
         name: "vi:u",
-        status: ServiceSupportStatus::Unimplemented,
+        status: ServiceSupportStatus::Implemented,
     },
 ];
 
@@ -434,11 +434,17 @@ mod tests {
         assert_eq!(service_status("hid"), ServiceSupportStatus::Implemented);
         assert_eq!(service_status("apm"), ServiceSupportStatus::Implemented);
         assert_eq!(service_status("sm:"), ServiceSupportStatus::Implemented);
-
         for name in [
-            "nvdrv", "nvdrv:a", "nvdrv:s", "nvdrv:t", "vi:u", "vi:m", "vi:s", "pl:u", "spsm",
-            "bpc", "pcv", "clkrst",
+            "nvdrv", "nvdrv:a", "nvdrv:s", "nvdrv:t", "vi:u", "vi:m", "vi:s",
         ] {
+            assert_eq!(
+                service_status(name),
+                ServiceSupportStatus::Implemented,
+                "expected Implemented for {name}"
+            );
+        }
+
+        for name in ["pl:u", "spsm", "bpc", "pcv", "clkrst"] {
             assert_eq!(
                 service_status(name),
                 ServiceSupportStatus::Unimplemented,

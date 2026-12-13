@@ -26,6 +26,11 @@ pub use fsp_srv::{
     DirectoryHandle, FileHandle, FileSystem, FileSystemProxy, OpenDirTracker,
 };
 pub use hid::{AppletResource, HID_SHARED_MEMORY_SIZE, HidServer};
+pub use nvdrv::{
+    INVALID_NVDRV_FD, Ioctl, MAX_NV_EVENTS, MAX_SYNCPOINTS, NVDRV_COMMANDS, NVDRV_PAGE_SIZE,
+    NvDrvService, NvDrvState, NvMapHandle, NvMapTable, NvResult, SyncpointSlot, SyncpointTable,
+    ZbcColorEntry, ZbcDepthEntry, ZbcTable,
+};
 pub use set::{
     AVAILABLE_LANGUAGE_CODES, ColorSetId, FIRMWARE_VERSION_SIZE, FirmwareVersion, LANG_EN_US,
     PRE_4_0_MAX_LANGUAGE_CODES, SERIAL_NUMBER_SIZE, SettingsServer, SystemRegionCode,
@@ -40,6 +45,17 @@ pub use time::{
     SteadyClock, SystemClock, TIME_SHARED_MEMORY_SIZE, TimeServiceKind, TimeStaticService,
     TimeZoneService, posix_to_utc_calendar_bytes,
 };
+pub use vi::{
+    APPLICATION_DISPLAY_SERVICE_COMMANDS, ApplicationDisplayService, BinderBufferQueue,
+    BinderStatus, BufferSlotState, ConvertedScaleMode, DEFAULT_DISPLAY_ID, DISPLAY_INFO_SIZE,
+    DISPLAY_MODE_SIZE, DisplayResolution, FENCE_SIZE, HOS_BINDER_DRIVER_COMMANDS, HosBinderDriver,
+    InputParcel, MANAGER_DISPLAY_SERVICE_COMMANDS, ManagerDisplayService,
+    NATIVE_WINDOW_PARCEL_SIZE, NATIVE_WINDOW_SIZE, NUM_BUFFER_SLOTS, NV_GRAPHIC_BUFFER_SIZE,
+    NintendoScaleMode, OutputParcel, PARCEL_HEADER_SIZE, QUEUE_BUFFER_INPUT_SIZE,
+    QUEUE_BUFFER_OUTPUT_SIZE, SYSTEM_DISPLAY_SERVICE_COMMANDS, SystemDisplayService,
+    VI_APPLICATION_ROOT_COMMANDS, VI_MANAGER_ROOT_COMMANDS, VI_SYSTEM_ROOT_COMMANDS, ViLayer,
+    ViPermission, ViPolicy, ViRootService, ViState,
+};
 
 use crate::ipc::ServiceRegistry;
 use crate::result::ResultCode;
@@ -52,6 +68,8 @@ use crate::result::ResultCode;
 pub struct ServiceSet {
     clock: SessionClock,
     dir_tracker: Arc<OpenDirTracker>,
+    vi_state: Arc<Mutex<ViState>>,
+    nvdrv_state: Arc<Mutex<NvDrvState>>,
     applet_state: Arc<Mutex<AppletState>>,
     apm_state: Arc<Mutex<ApmState>>,
     firmware: FirmwareVersion,
@@ -71,10 +89,16 @@ impl ServiceSet {
     /// Creates a deterministic default [`ServiceSet`] for a fresh emulator session.
     #[must_use]
     pub fn new() -> Self {
+        let vi_state = Arc::new(Mutex::new(ViState::new()));
+        let applet_state = Arc::new(Mutex::new(AppletState::with_vi_state(Arc::clone(
+            &vi_state,
+        ))));
         Self {
             clock: SessionClock::new(),
             dir_tracker: Arc::new(OpenDirTracker::default()),
-            applet_state: Arc::new(Mutex::new(AppletState::new())),
+            vi_state,
+            nvdrv_state: Arc::new(Mutex::new(NvDrvState::new())),
+            applet_state,
             apm_state: Arc::new(Mutex::new(ApmState::new())),
             firmware: FirmwareVersion::default(),
             color_set: ColorSetId::BasicBlack,
@@ -94,6 +118,18 @@ impl ServiceSet {
     #[must_use]
     pub fn dir_tracker(&self) -> Arc<OpenDirTracker> {
         Arc::clone(&self.dir_tracker)
+    }
+
+    /// Returns a shared handle to the per-session [`ViState`].
+    #[must_use]
+    pub fn vi_state(&self) -> Arc<Mutex<ViState>> {
+        Arc::clone(&self.vi_state)
+    }
+
+    /// Returns a shared handle to the per-session [`NvDrvState`].
+    #[must_use]
+    pub fn nvdrv_state(&self) -> Arc<Mutex<NvDrvState>> {
+        Arc::clone(&self.nvdrv_state)
     }
 
     /// Returns a shared handle to the per-session [`AppletState`].
@@ -161,6 +197,24 @@ impl ServiceSet {
         registry.register("apm", move || {
             Box::new(ApmManager::with_state(Arc::clone(&apm_state)))
         })?;
+
+        for permission in [
+            ViPermission::User,
+            ViPermission::System,
+            ViPermission::Manager,
+        ] {
+            let vi_state = Arc::clone(&self.vi_state);
+            registry.register(permission.service_name(), move || {
+                Box::new(ViRootService::with_state(permission, Arc::clone(&vi_state)))
+            })?;
+        }
+
+        for name in ["nvdrv", "nvdrv:a", "nvdrv:s", "nvdrv:t"] {
+            let nvdrv_state = Arc::clone(&self.nvdrv_state);
+            registry.register(name, move || {
+                Box::new(NvDrvService::new(name, Arc::clone(&nvdrv_state)))
+            })?;
+        }
 
         Ok(())
     }
@@ -567,7 +621,7 @@ mod tests {
         let _service_set = register_default_services(&mut reg).expect("register_default_services");
         let registered_names = [
             "fsp-srv", "set:sys", "set", "time:u", "time:a", "time:s", "appletOE", "appletAE",
-            "hid", "apm",
+            "hid", "apm", "vi:u", "vi:s", "vi:m", "nvdrv", "nvdrv:a", "nvdrv:s", "nvdrv:t",
         ];
         assert_eq!(reg.len(), registered_names.len());
         for name in registered_names {
@@ -615,6 +669,17 @@ mod tests {
             ("hid::IAppletResource", hid::HID_APPLET_RESOURCE_COMMANDS),
             ("apm::IManager", stubs::APM_MANAGER_COMMANDS),
             ("apm::ISession", stubs::APM_SESSION_COMMANDS),
+            (
+                "vi::IApplicationRootService",
+                vi::VI_APPLICATION_ROOT_COMMANDS,
+            ),
+            ("vi::ISystemRootService", vi::VI_SYSTEM_ROOT_COMMANDS),
+            ("vi::IManagerRootService", vi::VI_MANAGER_ROOT_COMMANDS),
+            (
+                "vi::IApplicationDisplayService",
+                vi::APPLICATION_DISPLAY_SERVICE_COMMANDS,
+            ),
+            ("nvdrv::INvDrvServices", nvdrv::NVDRV_COMMANDS),
         ];
 
         for &(iface, cmds) in tables {
@@ -656,7 +721,7 @@ mod tests {
         );
 
         // Requesting unimplemented catalog services returns SM_NOT_REGISTERED and logs MissingService.
-        for name in ["nvdrv", "vi:u", "pl:u", "spsm", "bpc", "pcv", "clkrst"] {
+        for name in ["pl:u", "spsm", "bpc", "pcv", "clkrst"] {
             assert_eq!(service_status(name), ServiceSupportStatus::Unimplemented);
             let encoded = encode_service_name(name).expect("encode name");
             let get_req = build_cmif_req(false, &[], &[], &[], &[], &[], 1, &encoded);
@@ -884,6 +949,81 @@ mod tests {
                 "apm",
                 "apm::ISession",
                 stubs::APM_SESSION_COMMANDS,
+            ),
+            (
+                Box::new(ViRootService::with_state(
+                    ViPermission::User,
+                    set.vi_state(),
+                )),
+                "vi:u",
+                "vi::IApplicationRootService",
+                vi::VI_APPLICATION_ROOT_COMMANDS,
+            ),
+            (
+                Box::new(ViRootService::with_state(
+                    ViPermission::System,
+                    set.vi_state(),
+                )),
+                "vi:s",
+                "vi::ISystemRootService",
+                vi::VI_SYSTEM_ROOT_COMMANDS,
+            ),
+            (
+                Box::new(ViRootService::with_state(
+                    ViPermission::Manager,
+                    set.vi_state(),
+                )),
+                "vi:m",
+                "vi::IManagerRootService",
+                vi::VI_MANAGER_ROOT_COMMANDS,
+            ),
+            (
+                Box::new(ApplicationDisplayService::new("vi:u", set.vi_state())),
+                "vi:u",
+                "vi::IApplicationDisplayService",
+                vi::APPLICATION_DISPLAY_SERVICE_COMMANDS,
+            ),
+            (
+                Box::new(SystemDisplayService::new("vi:u", set.vi_state())),
+                "vi:u",
+                "vi::ISystemDisplayService",
+                vi::SYSTEM_DISPLAY_SERVICE_COMMANDS,
+            ),
+            (
+                Box::new(ManagerDisplayService::new("vi:u", set.vi_state())),
+                "vi:u",
+                "vi::IManagerDisplayService",
+                vi::MANAGER_DISPLAY_SERVICE_COMMANDS,
+            ),
+            (
+                Box::new(HosBinderDriver::new("vi:u", set.vi_state())),
+                "vi:u",
+                "nvnflinger::IHOSBinderDriver",
+                vi::HOS_BINDER_DRIVER_COMMANDS,
+            ),
+            (
+                Box::new(NvDrvService::new("nvdrv", set.nvdrv_state())),
+                "nvdrv",
+                "nvdrv::INvDrvServices",
+                nvdrv::NVDRV_COMMANDS,
+            ),
+            (
+                Box::new(NvDrvService::new("nvdrv:a", set.nvdrv_state())),
+                "nvdrv:a",
+                "nvdrv::INvDrvServices",
+                nvdrv::NVDRV_COMMANDS,
+            ),
+            (
+                Box::new(NvDrvService::new("nvdrv:s", set.nvdrv_state())),
+                "nvdrv:s",
+                "nvdrv::INvDrvServices",
+                nvdrv::NVDRV_COMMANDS,
+            ),
+            (
+                Box::new(NvDrvService::new("nvdrv:t", set.nvdrv_state())),
+                "nvdrv:t",
+                "nvdrv::INvDrvServices",
+                nvdrv::NVDRV_COMMANDS,
             ),
         ];
 

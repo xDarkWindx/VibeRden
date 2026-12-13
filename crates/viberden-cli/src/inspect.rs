@@ -966,7 +966,7 @@ mod tests {
         let sac = [
             (false, "sm:"),
             (false, "fsp-srv"),
-            (true, "vi:u"),
+            (true, "pl:u"),
             (false, "custom:x"),
         ];
         let sw1_bytes = build_npdm(
@@ -1008,9 +1008,9 @@ mod tests {
                     status: ServiceSupportStatus::Implemented,
                 },
                 ServiceInspectEntry {
-                    name: String::from("vi:u"),
+                    name: String::from("pl:u"),
                     is_server: Some(true),
-                    root_interface: Some("vi::IApplicationRootService"),
+                    root_interface: Some("pl::ISharedFontManager"),
                     tipc_interface: None,
                     status: ServiceSupportStatus::Unimplemented,
                 },
@@ -1041,7 +1041,7 @@ mod tests {
             "  - sm: role=client status=implemented interface=sm::IUserInterface tipc=sm::IUserInterface::tipc\n"
         ));
         assert!(text.contains(
-            "  - vi:u role=server status=unimplemented interface=vi::IApplicationRootService\n"
+            "  - pl:u role=server status=unimplemented interface=pl::ISharedFontManager\n"
         ));
         assert!(text.contains("  - custom:x role=client status=unknown\n"));
 
@@ -1112,7 +1112,7 @@ mod tests {
     fn inspect_nro_extracts_segments_mod0_and_scans_rodata_deterministically() {
         // Includes duplicate service strings, sentence containing "set" (must NOT match),
         // and a service string at the very end of the non-zero payload.
-        let rodata = b"\0fsp-srv\0Please set value\0nvdrv:a\0fsp-srv\0sm:\0";
+        let rodata = b"\0fsp-srv\0Please set value\0pl:u\0fsp-srv\0sm:\0";
         let bytes = build_nro(true, rodata);
         let report = inspect_bytes(&bytes).unwrap();
         let InspectReport::Nro(nro) = &report else {
@@ -1157,7 +1157,7 @@ mod tests {
         );
         // Sorted, deduplicated, and no false positive for "set".
         let names: Vec<&str> = nro.services.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, vec!["fsp-srv", "nvdrv:a", "sm:"]);
+        assert_eq!(names, vec!["fsp-srv", "pl:u", "sm:"]);
         assert!(nro.services.iter().all(|s| s.is_server.is_none()));
 
         let text = format_report_text(&report);
@@ -1174,7 +1174,7 @@ mod tests {
         assert!(json.contains("\"mod0\":{\"dynamic_offset\":512,"));
         // Exact 3-entry JSON array verifies comma placement for idx == 0, 1, 2.
         assert!(json.contains(
-            "\"services\":[{\"name\":\"fsp-srv\",\"is_server\":null,\"status\":\"implemented\",\"root_interface\":\"fsp-srv::IFileSystemProxy\",\"tipc_interface\":null},{\"name\":\"nvdrv:a\",\"is_server\":null,\"status\":\"unimplemented\",\"root_interface\":\"nvdrv::INvDrvServices\",\"tipc_interface\":null},{\"name\":\"sm:\",\"is_server\":null,\"status\":\"implemented\",\"root_interface\":\"sm::IUserInterface\",\"tipc_interface\":\"sm::IUserInterface::tipc\"}]"
+            "\"services\":[{\"name\":\"fsp-srv\",\"is_server\":null,\"status\":\"implemented\",\"root_interface\":\"fsp-srv::IFileSystemProxy\",\"tipc_interface\":null},{\"name\":\"pl:u\",\"is_server\":null,\"status\":\"unimplemented\",\"root_interface\":\"pl::ISharedFontManager\",\"tipc_interface\":null},{\"name\":\"sm:\",\"is_server\":null,\"status\":\"implemented\",\"root_interface\":\"sm::IUserInterface\",\"tipc_interface\":\"sm::IUserInterface::tipc\"}]"
         ));
 
         // NRO without MOD0 and without .rodata (including ro.file_offset past EOF when ro.size == 0).

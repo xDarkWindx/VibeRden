@@ -14,7 +14,7 @@ use viberden_types::{ByteLen, GuestVAddr, KernelObjectHandle, MappingEpoch, Slot
 
 use crate::handle_table::{GuestHandle, HandleTableError, KHandleTable, ResolvedHandle};
 use crate::kernel_objects::{
-    KClientPort, KClientSession, KEvent, KObject, KSharedMemory, KTransferMemory,
+    KClientPort, KClientSession, KEvent, KObject, KSharedMemory, KTransferMemory, KWritableEvent,
     KernelObjectStore, ThreadState, valid_core_mask,
 };
 use crate::memory_types::{MemoryAttribute, MemoryInfo, MemoryPermission, PageInfo};
@@ -911,7 +911,7 @@ impl KernelState {
     ) -> Result<KernelObjectHandle, ResultCode> {
         let obj_h = self
             .objects
-            .insert(KObject::Event(KEvent::new(signaled)))
+            .insert(KObject::Event(KEvent::new_readable(signaled)))
             .map_err(|_| ResultCode::KERNEL_OUT_OF_RESOURCE)?;
         self.service_ref_counts.insert(obj_h, 1);
         Ok(obj_h)
@@ -1512,13 +1512,23 @@ impl KernelState {
                 let Ok(obj_h) = self.handle_table.resolve_without_pseudo(handle) else {
                     return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
                 };
-                result_to_empty_response(self.scheduler.signal_event(&mut self.objects, obj_h))
+                let target = match self.objects.get(obj_h) {
+                    Ok(KObject::WritableEvent(w)) => w.readable_event,
+                    Ok(KObject::Event(ev)) if !ev.is_readable_only() => obj_h,
+                    _ => return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE),
+                };
+                result_to_empty_response(self.scheduler.signal_event(&mut self.objects, target))
             }
             SvcRequest::ClearEvent { handle } => {
                 let Ok(obj_h) = self.handle_table.resolve_without_pseudo(handle) else {
                     return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
                 };
-                result_to_empty_response(self.scheduler.clear_event(&mut self.objects, obj_h))
+                let target = match self.objects.get(obj_h) {
+                    Ok(KObject::WritableEvent(w)) => w.readable_event,
+                    Ok(KObject::Event(_)) => obj_h,
+                    _ => return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE),
+                };
+                result_to_empty_response(self.scheduler.clear_event(&mut self.objects, target))
             }
             SvcRequest::ResetSignal { handle } => {
                 let Ok(obj_h) = self.handle_table.resolve_without_pseudo(handle) else {
@@ -1568,17 +1578,35 @@ impl KernelState {
     }
 
     fn handle_create_event(&mut self) -> SvcResponse {
-        let Ok(obj_h) = self.objects.insert(KObject::Event(KEvent::new(false))) else {
+        let Ok(read_obj) = self
+            .objects
+            .insert(KObject::Event(KEvent::new_readable(false)))
+        else {
             return SvcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
         };
-        let write_gh = match self.insert_guest_handle(obj_h) {
+        let Ok(write_obj) = self
+            .objects
+            .insert(KObject::WritableEvent(KWritableEvent {
+                readable_event: read_obj,
+            }))
+        else {
+            let _ = self.objects.remove(read_obj);
+            return SvcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+        };
+        // Hold one internal reference on `read_obj` owned by `write_obj` so the underlying
+        // signaled state stays alive regardless of which handle the guest closes first.
+        self.service_ref_counts.insert(read_obj, 1);
+
+        let write_gh = match self.insert_guest_handle(write_obj) {
             Ok(gh) => gh,
             Err(e) => {
-                let _ = self.objects.remove(obj_h);
+                let _ = self.service_ref_counts.remove(&read_obj);
+                let _ = self.objects.remove(write_obj);
+                let _ = self.objects.remove(read_obj);
                 return SvcResponse::err(e.to_result_code());
             }
         };
-        match self.insert_guest_handle(obj_h) {
+        match self.insert_guest_handle(read_obj) {
             Ok(read_gh) => SvcResponse::ok(SvcPayload::HandlePair {
                 first: write_gh,
                 second: read_gh,
@@ -1797,6 +1825,7 @@ impl KernelState {
         let mut reclaim_object = false;
         let mut decrement_port = None;
         let mut decrement_thread_quota = false;
+        let mut release_paired_readable = None;
         let mut effect = SvcEffect::None;
 
         match self.objects.get(obj_h) {
@@ -1804,6 +1833,10 @@ impl KernelState {
                 reclaim_object = true;
                 decrement_port = sess.port_handle;
                 effect = SvcEffect::SessionClosed { session: obj_h };
+            }
+            Ok(KObject::WritableEvent(w)) => {
+                reclaim_object = true;
+                release_paired_readable = Some(w.readable_event);
             }
             Ok(
                 KObject::Event(_)
@@ -1834,6 +1867,9 @@ impl KernelState {
         }
         if reclaim_object {
             let _ = self.objects.remove(obj_h);
+        }
+        if let Some(read_obj) = release_paired_readable {
+            let _ = self.release_service_ref(read_obj);
         }
 
         effect
@@ -3955,11 +3991,13 @@ mod tests {
         assert_eq!(k.objects().len(), objects_before + 1);
         assert_eq!(k.service_ref_count(ev), 1);
 
-        // First IPC delivery -> SignalEvent mutates state -> IPC rollback must keep event alive.
+        // First IPC delivery -> guest SignalEvent is rejected (readable-only); kernel service
+        // signals it -> IPC rollback must keep event alive and signaled.
         let h1 = k.insert_ipc_handle(ev).unwrap();
         assert_eq!(k.handle_table().len(), handles_before + 1);
         let sig_r = k.dispatch_svc(main_t, SvcRequest::SignalEvent { handle: h1.raw() }, None);
-        assert_eq!(sig_r.result, ResultCode::SUCCESS);
+        assert_eq!(sig_r.result, ResultCode::KERNEL_INVALID_HANDLE);
+        k.signal_event_object(ev).unwrap();
         let dead = k.close_ipc_handles_rollback(&[h1]);
         assert_eq!(dead, Vec::new());
         assert_eq!(k.handle_table().len(), handles_before);
@@ -3995,20 +4033,20 @@ mod tests {
         );
 
         // Reverse order: release service ref while guest handle is live -> guest copy stays usable
-        // until CloseHandle reclaims the slot exact once.
-        let ev2 = k.create_owned_event_object(false).unwrap();
+        // (ResetSignal / ClearEvent / WaitSynchronization) until CloseHandle reclaims the slot.
+        let ev2 = k.create_owned_event_object(true).unwrap();
         let gh2 = k.insert_ipc_handle(ev2).unwrap();
         assert_eq!(k.release_service_ref(ev2), Ok(false));
         assert_eq!(k.service_ref_count(ev2), 0);
         assert!(k.objects().get(ev2).is_ok());
         assert_eq!(
-            k.dispatch_svc(main_t, SvcRequest::SignalEvent { handle: gh2.raw() }, None)
+            k.dispatch_svc(main_t, SvcRequest::ResetSignal { handle: gh2.raw() }, None)
                 .result,
             ResultCode::SUCCESS
         );
         assert!(matches!(
             k.objects().get(ev2),
-            Ok(crate::kernel_objects::KObject::Event(e)) if e.signaled
+            Ok(crate::kernel_objects::KObject::Event(e)) if !e.signaled
         ));
         assert_eq!(
             k.dispatch_svc(main_t, SvcRequest::CloseHandle { handle: gh2.raw() }, None)
@@ -4697,15 +4735,15 @@ mod tests {
             panic!("expected HandlePair");
         };
         assert_ne!(write_gh, read_gh);
-        assert_eq!(k.objects().len(), objects_before + 1);
+        assert_eq!(k.objects().len(), objects_before + 2);
 
         let w = write_gh.raw();
         let rd = read_gh.raw();
-        let wait0 = |k: &mut KernelState| {
+        let wait0 = |k: &mut KernelState, handle: u32| {
             k.dispatch_svc(
                 main_t,
                 SvcRequest::WaitSynchronization {
-                    handles: vec![rd],
+                    handles: vec![handle],
                     timeout_ns: 0,
                 },
                 None,
@@ -4713,7 +4751,20 @@ mod tests {
         };
         let call = |k: &mut KernelState, req: SvcRequest| k.dispatch_svc(main_t, req, None).result;
 
-        assert_eq!(wait0(&mut k).result, ResultCode::KERNEL_TIMED_OUT);
+        // Directionality checks:
+        // - WaitSynchronization / ResetSignal on writable handle -> KERNEL_INVALID_HANDLE.
+        // - SignalEvent on readable handle -> KERNEL_INVALID_HANDLE.
+        assert_eq!(wait0(&mut k, w).result, ResultCode::KERNEL_INVALID_HANDLE);
+        assert_eq!(
+            call(&mut k, SvcRequest::ResetSignal { handle: w }),
+            ResultCode::KERNEL_INVALID_HANDLE
+        );
+        assert_eq!(
+            call(&mut k, SvcRequest::SignalEvent { handle: rd }),
+            ResultCode::KERNEL_INVALID_HANDLE
+        );
+
+        assert_eq!(wait0(&mut k, rd).result, ResultCode::KERNEL_TIMED_OUT);
         assert_eq!(
             call(&mut k, SvcRequest::ResetSignal { handle: rd }),
             ResultCode::KERNEL_INVALID_STATE
@@ -4723,7 +4774,7 @@ mod tests {
             call(&mut k, SvcRequest::SignalEvent { handle: w }),
             ResultCode::SUCCESS
         );
-        let wait_ok = wait0(&mut k);
+        let wait_ok = wait0(&mut k, rd);
         assert_eq!(wait_ok.result, ResultCode::SUCCESS);
         assert_eq!(wait_ok.payload, SvcPayload::U32(0));
 
@@ -4736,6 +4787,7 @@ mod tests {
             ResultCode::KERNEL_INVALID_STATE
         );
 
+        // ClearEvent works on BOTH writable and readable ends.
         assert_eq!(
             call(&mut k, SvcRequest::SignalEvent { handle: w }),
             ResultCode::SUCCESS
@@ -4744,15 +4796,60 @@ mod tests {
             call(&mut k, SvcRequest::ClearEvent { handle: w }),
             ResultCode::SUCCESS
         );
-        assert_eq!(wait0(&mut k).result, ResultCode::KERNEL_TIMED_OUT);
+        assert_eq!(wait0(&mut k, rd).result, ResultCode::KERNEL_TIMED_OUT);
 
+        assert_eq!(
+            call(&mut k, SvcRequest::SignalEvent { handle: w }),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            call(&mut k, SvcRequest::ClearEvent { handle: rd }),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(wait0(&mut k, rd).result, ResultCode::KERNEL_TIMED_OUT);
+
+        // Close order 1: close writable first -> readable stays alive and usable until closed.
+        assert_eq!(
+            call(&mut k, SvcRequest::SignalEvent { handle: w }),
+            ResultCode::SUCCESS
+        );
         assert_eq!(
             call(&mut k, SvcRequest::CloseHandle { handle: w }),
             ResultCode::SUCCESS
         );
         assert_eq!(k.objects().len(), objects_before + 1);
+        assert_eq!(wait0(&mut k, rd).result, ResultCode::SUCCESS);
         assert_eq!(
             call(&mut k, SvcRequest::CloseHandle { handle: rd }),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(k.objects().len(), objects_before);
+
+        // Close order 2: close readable first -> writable stays alive and SignalEvent/ClearEvent
+        // succeed until writable is closed, which reclaims both objects.
+        let SvcPayload::HandlePair {
+            first: w2,
+            second: rd2,
+        } = k.dispatch_svc(main_t, SvcRequest::CreateEvent, None).payload
+        else {
+            panic!("expected HandlePair");
+        };
+        assert_eq!(k.objects().len(), objects_before + 2);
+        assert_eq!(
+            call(&mut k, SvcRequest::CloseHandle { handle: rd2.raw() }),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(k.objects().len(), objects_before + 2);
+        assert_eq!(
+            call(&mut k, SvcRequest::SignalEvent { handle: w2.raw() }),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            call(&mut k, SvcRequest::ClearEvent { handle: w2.raw() }),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            call(&mut k, SvcRequest::CloseHandle { handle: w2.raw() }),
             ResultCode::SUCCESS
         );
         assert_eq!(k.objects().len(), objects_before);
@@ -4773,7 +4870,7 @@ mod tests {
                 application_memory_cap: None,
             },
             handle_table_size: 2,
-            max_kernel_objects: 2,
+            max_kernel_objects: 3,
             max_threads: 4,
             program_id: TitleId::new(0x0100_0000_0000_0001),
             process_id: 1,
@@ -4783,22 +4880,29 @@ mod tests {
         let ev_obj = k2.create_event_object(false).unwrap();
         let _gh1 = k2.insert_ipc_handle(ev_obj).unwrap();
 
-        // Only 1 handle slot left -> rolls back first inserted handle and newly created KEvent.
+        // Only 1 handle slot left -> rolls back first inserted handle and both newly created objects.
         let fail_1_slot = k2.dispatch_svc(dummy, SvcRequest::CreateEvent, None);
         assert_eq!(fail_1_slot.result, ResultCode::KERNEL_OUT_OF_HANDLES);
         assert_eq!(k2.handle_table().len(), 1);
         assert_eq!(k2.objects().len(), 1);
 
-        // 0 handle slots left -> rolls back newly created KEvent.
+        // 0 handle slots left -> rolls back both newly created objects.
         let _gh2 = k2.insert_ipc_handle(ev_obj).unwrap();
         let fail_0_slots = k2.dispatch_svc(dummy, SvcRequest::CreateEvent, None);
         assert_eq!(fail_0_slots.result, ResultCode::KERNEL_OUT_OF_HANDLES);
         assert_eq!(k2.handle_table().len(), 2);
         assert_eq!(k2.objects().len(), 1);
 
-        // 0 object slots left -> returns KERNEL_OUT_OF_RESOURCE.
+        // 1 object slot left -> rolls back the readable event and returns KERNEL_OUT_OF_RESOURCE.
         let _ev_obj2 = k2.create_event_object(false).unwrap();
+        let fail_1_obj_slot = k2.dispatch_svc(dummy, SvcRequest::CreateEvent, None);
+        assert_eq!(fail_1_obj_slot.result, ResultCode::KERNEL_OUT_OF_RESOURCE);
+        assert_eq!(k2.objects().len(), 2);
+
+        // 0 object slots left -> returns KERNEL_OUT_OF_RESOURCE.
+        let _ev_obj3 = k2.create_event_object(false).unwrap();
         let fail_obj_full = k2.dispatch_svc(dummy, SvcRequest::CreateEvent, None);
         assert_eq!(fail_obj_full.result, ResultCode::KERNEL_OUT_OF_RESOURCE);
+        assert_eq!(k2.objects().len(), 3);
     }
 }

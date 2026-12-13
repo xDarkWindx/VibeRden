@@ -3776,5 +3776,58 @@ mod tests {
         .unwrap();
         assert_eq!(ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
         assert_eq!(ctx.x[1], 0);
+
+        // Directionality via A64 ABI: SignalEvent on read_h and WaitSync/ResetSignal on write_h
+        // must all return KERNEL_INVALID_HANDLE.
+        ctx.x[0] = u64::from(read_h);
+        handle_svc(
+            u16::from(SvcId::SignalEvent.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.x[0], u64::from(ResultCode::KERNEL_INVALID_HANDLE.raw()));
+
+        ctx.x[0] = u64::from(write_h);
+        handle_svc(
+            u16::from(SvcId::ResetSignal.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.x[0], u64::from(ResultCode::KERNEL_INVALID_HANDLE.raw()));
+
+        mem.write_raw(handles_va, &write_h.to_le_bytes());
+        ctx.x[1] = handles_va.get();
+        ctx.x[2] = 1;
+        ctx.x[3] = 0;
+        handle_svc(
+            u16::from(SvcId::WaitSynchronization.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.x[0], u64::from(ResultCode::KERNEL_INVALID_HANDLE.raw()));
     }
 }

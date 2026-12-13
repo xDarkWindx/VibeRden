@@ -152,19 +152,52 @@ pub struct KThread {
     pub mutex_owner_handle: u32,
 }
 
-/// Horizon OS kernel event object (`KEvent`).
+/// Horizon OS kernel event object (`KReadableEvent` / service-owned event).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KEvent {
     /// Whether the event is currently signaled.
     pub signaled: bool,
+    /// `true` for readable-only event handles (`KReadableEvent` from `svcCreateEvent` or
+    /// service-owned events) which reject guest `svcSignalEvent` with `KERNEL_INVALID_HANDLE`.
+    readable_only: bool,
 }
 
 impl KEvent {
     /// Creates a new event with the specified initial signal state.
     #[must_use]
     pub const fn new(signaled: bool) -> Self {
-        Self { signaled }
+        Self {
+            signaled,
+            readable_only: false,
+        }
     }
+
+    /// Creates a new readable-only event (`KReadableEvent` / service-owned event) that rejects
+    /// guest `svcSignalEvent` while remaining waitable, resettable, and clearable.
+    #[must_use]
+    pub const fn new_readable(signaled: bool) -> Self {
+        Self {
+            signaled,
+            readable_only: true,
+        }
+    }
+
+    /// Returns `true` when guest `svcSignalEvent` must reject this event with
+    /// `KERNEL_INVALID_HANDLE`.
+    #[must_use]
+    pub const fn is_readable_only(&self) -> bool {
+        self.readable_only
+    }
+}
+
+/// Horizon OS writable kernel event handle (`KEvent` write-end paired with a readable [`KEvent`]).
+///
+/// Holds an internal reference to its paired readable `KObject::Event` so the shared signaled
+/// state stays alive until both ends are closed in any order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KWritableEvent {
+    /// Internal handle of the paired readable `KObject::Event`.
+    pub readable_event: KernelObjectHandle,
 }
 
 /// Horizon OS transfer memory object (`KTransferMemory`).
@@ -218,8 +251,10 @@ pub struct KClientSession {
 pub enum KObject {
     /// Kernel thread (`KThread`).
     Thread(KThread),
-    /// Signallable event (`KEvent`).
+    /// Readable / synchronizable event (`KEvent`).
     Event(KEvent),
+    /// Writable event end (`KWritableEvent`) paired with a readable [`KEvent`].
+    WritableEvent(KWritableEvent),
     /// Transfer memory (`KTransferMemory`).
     TransferMemory(KTransferMemory),
     /// Shared memory (`KSharedMemory`).
@@ -238,7 +273,8 @@ impl KObject {
         match self {
             Self::Thread(t) => Some(t.signaled),
             Self::Event(e) => Some(e.signaled),
-            Self::TransferMemory(_)
+            Self::WritableEvent(_)
+            | Self::TransferMemory(_)
             | Self::SharedMemory(_)
             | Self::ClientPort(_)
             | Self::ClientSession(_) => None,
@@ -336,7 +372,18 @@ mod tests {
 
         let ev = KObject::Event(KEvent::new(true));
         assert_eq!(ev.is_signaled(), Some(true));
-        assert!(ev.as_event().is_some());
+        assert!(!ev.as_event().expect("event").is_readable_only());
         assert!(ev.as_thread().is_none());
+
+        let rev = KObject::Event(KEvent::new_readable(false));
+        assert_eq!(rev.is_signaled(), Some(false));
+        assert!(rev.as_event().expect("readable event").is_readable_only());
+
+        let dummy_h = viberden_types::KernelObjectHandle::from_raw_parts(0, 1).expect("handle");
+        let wev = KObject::WritableEvent(super::KWritableEvent {
+            readable_event: dummy_h,
+        });
+        assert_eq!(wev.is_signaled(), None);
+        assert!(wev.as_event().is_none());
     }
 }

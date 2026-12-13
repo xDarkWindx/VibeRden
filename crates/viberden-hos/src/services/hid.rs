@@ -37,8 +37,8 @@ pub const HID_LIFO_TOTAL_BUFFER_COUNT: i64 = 17;
 pub const HID_NPAD_ATOMIC_STORAGE_SIZE: usize = 0x30;
 
 /// Allocates and initializes a deterministic `0x40000`-byte Horizon OS HID shared memory image
-/// with `>= 2` consecutive valid Npad LIFO states per entry (matching outer and inner
-/// `sampling_number`, incrementing by `1`, zero torn reads).
+/// with `>= 2` consecutive valid Npad LIFO states per entry (outer `AtomicStorage::sampling_number`
+/// encoded as `state.sampling_number << 1`, incrementing by `1`, zero torn reads).
 #[must_use]
 pub fn encode_hid_shared_memory() -> Vec<u8> {
     let mut buf = vec![0u8; HID_SHARED_MEMORY_SIZE];
@@ -47,7 +47,8 @@ pub fn encode_hid_shared_memory() -> Vec<u8> {
 }
 
 /// Initializes an existing `0x40000`-byte HID shared memory buffer in place with valid Npad LIFO
-/// entries (2 consecutive states at slots `0` and `1` with `sampling_number` `1` and `2`).
+/// entries (2 consecutive states at slots `0` and `1` with inner `sampling_number` `1` and `2`
+/// and outer `AtomicStorage::sampling_number` `2` and `4`).
 pub fn init_hid_shared_memory(buf: &mut [u8]) {
     for entry_idx in 0..HID_NPAD_ENTRY_COUNT {
         let Some(entry_base) =
@@ -83,8 +84,9 @@ pub fn init_hid_shared_memory(buf: &mut [u8]) {
                 let slot_base = lifo_base
                     .saturating_add(0x20)
                     .saturating_add(slot.saturating_mul(HID_NPAD_ATOMIC_STORAGE_SIZE));
-                // Outer AtomicStorage::sampling_number (+0x00) and inner NPadGenericState::sampling_number (+0x08).
-                write_i64_le(buf, slot_base, seq);
+                // Outer AtomicStorage::sampling_number (+0x00) is `state.sampling_number << 1`
+                // (`ring_lifo.h:50`), paired with inner NPadGenericState::sampling_number (+0x08).
+                write_i64_le(buf, slot_base, seq.wrapping_shl(1));
                 write_i64_le(buf, slot_base.saturating_add(0x08), seq);
                 // connection_status at +0x28 inside AtomicStorage (+0x20 inside NPadGenericState).
                 write_u32_le(buf, slot_base.saturating_add(0x28), connected_attr);
@@ -501,9 +503,11 @@ mod tests {
                 let outer1 = i64::from_le_bytes(shm[s1_base..s1_base + 8].try_into().expect("i64"));
                 let inner1 =
                     i64::from_le_bytes(shm[s1_base + 8..s1_base + 16].try_into().expect("i64"));
-                assert_eq!(outer0, inner0);
-                assert_eq!(outer1, inner1);
-                assert_eq!(outer1 - outer0, 1);
+                assert_eq!(inner0, 1);
+                assert_eq!(inner1, 2);
+                assert_eq!(outer0, inner0 * 2);
+                assert_eq!(outer1, inner1 * 2);
+                assert_eq!(inner1 - inner0, 1);
             }
         }
     }

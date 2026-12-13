@@ -1754,10 +1754,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "covers UTC calendar conversions across epoch, leap centuries, and overflow"
-    )]
     fn timezone_location_and_calendar_conversions_and_overflow() {
         let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
         let mut router = IpcRouter::new().expect("router");

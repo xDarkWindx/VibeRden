@@ -4401,10 +4401,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "covers EventSignal, EventRegister, EventUnregister, and EventUnregisterBatch mask bits"
-    )]
     fn nvhost_ctrl_event_signal_and_mask_bit_mutations() {
         let mut env = NvTestEnv::new("nvdrv");
         assert_eq!(env.initialize(), NvResult::Success.as_u32());
@@ -5264,10 +5260,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "covers NvDrvService cmds 6/8/9/13, handle_close retention, and exact ioctl1/2/3 buffer cap boundaries"
-    )]
     fn nvdrv_service_cmds_close_retention_and_ioctl_cap_boundaries() {
         // Direct NvDrvService unit checks: is_initialized, aruid, handle_initialize raw_in bounds,
         // and exact MAX_BUFFER_COPY_BYTES_PER_DESC / MAX_BUFFER_COPY_BYTES_TOTAL boundaries.
@@ -5707,10 +5699,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "covers sparse remap splitting, atomic batch rollback, FreeSpace, and close_fd pin accounting"
-    )]
     fn as_gpu_sparse_remap_transactional_splitting_and_pin_accounting() {
         let mut env = NvTestEnv::new("nvdrv");
         assert_eq!(env.initialize(), NvResult::Success.as_u32());
@@ -5863,10 +5851,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "covers 20x fixed map/unmap cycles, overlap rejection before pin, and SparseRemap isolation"
-    )]
     fn as_gpu_fixed_map_overlap_rejection_and_repeated_unmap_zero_growth() {
         let mut env = NvTestEnv::new("nvdrv");
         assert_eq!(env.initialize(), NvResult::Success.as_u32());

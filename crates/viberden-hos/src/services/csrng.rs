@@ -145,10 +145,6 @@ mod tests {
     };
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "covers distinct streams, tail bytes, zero/max/oversized Buffer B, and golden PRNG"
-    )]
     fn csrng_generates_distinct_non_zero_bytes_and_handles_tail_and_empty_buffers() {
         let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
         let mut router = IpcRouter::new().expect("router");

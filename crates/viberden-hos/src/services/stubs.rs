@@ -610,10 +610,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "covers all CpuBoostMode transitions, GetPerformanceEvent session sharing, and metadata"
-    )]
     fn apm_sys_cpu_boost_mode_updates_current_performance_configuration() {
         let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
         let mut router = IpcRouter::new().expect("router");

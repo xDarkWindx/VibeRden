@@ -1848,10 +1848,6 @@ fn read_u32_le_slice(px: &[u8], off: usize) -> Result<u32, GpuExecError> {
     Ok(u32::from_le_bytes(arr))
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "single flat match decoding all supported Maxwell RenderTargetFormat codes"
-)]
 fn decode_pixel_rgba(format: u32, px: &[u8]) -> Result<[f64; 4], GpuExecError> {
     match format {
         // A8R8G8B8_UNORM (0xCF), A8R8G8B8_SRGB (0xD0): LE bytes [B, G, R, A].
@@ -2029,7 +2025,6 @@ fn quantize_bits(v: f64, max_val: f64) -> u16 {
 
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::too_many_lines,
     reason = "single flat match encoding all supported Maxwell RenderTargetFormat codes with explicit f64-to-f32 narrowing"
 )]
 fn encode_pixel_rgba(format: u32, rgba: [f64; 4], out: &mut [u8]) -> Result<(), GpuExecError> {

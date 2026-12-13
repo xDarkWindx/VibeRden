@@ -3774,10 +3774,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "covers BinderBufferQueue boundary and error paths"
-    )]
     fn binder_buffer_queue_boundary_and_error_paths() {
         let mut queue = BinderBufferQueue::new();
 
@@ -4581,10 +4577,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "verifies GetBufferHistory error paths, 8-entry ring eviction, newest-first order, and count clamp"
-    )]
     fn binder_get_buffer_history_tracks_8_newest_first_and_validates_request() {
         let mut q = BinderBufferQueue::new();
 

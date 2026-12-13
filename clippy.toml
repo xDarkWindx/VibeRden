@@ -7,6 +7,10 @@ allow-panic-in-tests = true
 allow-dbg-in-tests = true
 allow-print-in-tests = true
 
+# Emulator opcode decoders, IPC/SVC dispatchers, and integration tests routinely
+# span 100-150 lines without losing clarity; keep the cap active against monoliths.
+too-many-lines-threshold = 150
+
 doc-valid-idents = [
     "VibeRden",
     "Vibeden",

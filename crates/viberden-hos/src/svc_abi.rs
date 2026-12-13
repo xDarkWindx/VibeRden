@@ -2877,10 +2877,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "covers heap growth failure/abort, TLS rollover, and invalid guest pointer edge cases"
-    )]
     fn heap_growth_abort_tls_rollover_and_invalid_pointer_edges() {
         let (mut kernel, main_h, tls_va) = make_kernel_and_main();
         let mut mem = MockMemory::default();
@@ -3007,10 +3003,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "covers GuestWordMemory Debug, TlsSlotAllocator boundaries, and WaitSync/DebugString exact edges"
-    )]
     fn mutant_killers_debug_tls_boundaries_and_blocking_state_preservation() {
         let (mut kernel, main_h, tls_va) = make_kernel_and_main();
         let mut mem = MockMemory::default();
@@ -3169,10 +3161,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "covers non-blocking ArbitrateLock error, blocking X0 preservation, and SignalProcessWideKey wakeup"
-    )]
     fn mutant_killers_user_mutex_nonblocking_and_condvar_signal_wakeup() {
         let (mut kernel, main_h, tls_va) = make_kernel_and_main();
         let mut mem = MockMemory::default();

@@ -767,10 +767,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "covers all set::ISettingsServer language and region commands"
-    )]
     fn set_language_available_codes_and_region() {
         let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
         let mut router = IpcRouter::new().expect("router");

@@ -2023,10 +2023,6 @@ mod tests {
     /// Sentinel `X1 = 0xDEAD_BEEF_CAFE_BABE` preserved across `WaitSync(idx=1) -> ArbitrateLock`
     /// and `WaitSync(idx=1) -> WaitProcessWideKeyAtomic` (`PendingSvcWriteback::ResultOnly`).
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "verifies ResultOnly X1 preservation across ArbitrateLock, WaitProcessWideKeyAtomic, and sentinel"
-    )]
     fn result_only_writeback_preserves_x1_across_mutex_and_condvar() {
         const SENTINEL_X1: u64 = 0xDEAD_BEEF_CAFE_BABE;
         let entry = GuestVAddr::new(HOS_ASLR_START_39);

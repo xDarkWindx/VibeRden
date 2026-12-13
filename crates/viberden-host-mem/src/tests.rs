@@ -164,10 +164,6 @@ fn cfg_for_platform(
 }
 
 /// 1. `device_memory_zeroed_aligned_and_bounds_checked`
-#[expect(
-    clippy::too_many_lines,
-    reason = "Covers platform config, DeviceMemory bounds, Drop leak check, FlatGuestMap coalescing, and ProducerScratchPool."
-)]
 #[test]
 fn device_memory_zeroed_aligned_and_bounds_checked() {
     let ok_s1 = cfg_for_platform(PlatformFacts::SWITCH1, DramLayout::Gb4).unwrap();
@@ -283,10 +279,6 @@ fn device_memory_zeroed_aligned_and_bounds_checked() {
 }
 
 /// 2. `b4_two_phase_write_atomicity_all_failure_modes`
-#[expect(
-    clippy::too_many_lines,
-    reason = "Covers all 5 two-phase write failure modes plus exact-capacity commit."
-)]
 #[test]
 fn b4_two_phase_write_atomicity_all_failure_modes() {
     assert!(has_content_epoch_headroom(
@@ -420,10 +412,6 @@ fn b4_two_phase_write_atomicity_all_failure_modes() {
 }
 
 /// 3. `b4_land_first_releases_gate_and_revalidates_mid_wait_remap`
-#[expect(
-    clippy::too_many_lines,
-    reason = "Multi-phase integration test covering remap, RO downgrade, and late landing."
-)]
 #[test]
 fn b4_land_first_releases_gate_and_revalidates_mid_wait_remap() {
     let v0 = GuestVAddr::new(0x20_0000);
@@ -1124,10 +1112,6 @@ fn open_producer_view_enforces_spsc_and_oversized_pod_counter() {
 }
 
 /// 10. `b2_kernel_zero_physical_range_reused_gpu_producer_page`
-#[expect(
-    clippy::too_many_lines,
-    reason = "Covers recycled GPU producer page, alignment checks, learned rewatch, and WriteLogFull."
-)]
 #[test]
 fn b2_kernel_zero_physical_range_reused_gpu_producer_page() {
     let p0 = GuestPAddr::new(PAGE);
@@ -1993,10 +1977,6 @@ fn stxr_failure_and_fault_mutate_zero_state() {
 }
 
 /// 1.3.1b test 3: `b3_exclusive_land_first_no_deadlock`
-#[expect(
-    clippy::too_many_lines,
-    reason = "Tests LDXR/STXR land-first outside both locks with concurrent clear_exclusive, readback landing, and mid-wait remap."
-)]
 #[test]
 fn b3_exclusive_land_first_no_deadlock() {
     let v0 = GuestVAddr::new(0xD0_0000);
@@ -2122,10 +2102,6 @@ fn b3_exclusive_land_first_no_deadlock() {
 }
 
 /// 1.3.1b test 4: `cpu_adapter_dc_zva_and_read_code`
-#[expect(
-    clippy::too_many_lines,
-    reason = "Tests DC ZVA alignment/RO-fault/reservation-invalidation and read_code Execute checks."
-)]
 #[test]
 fn cpu_adapter_dc_zva_and_read_code() {
     let host = HostMemory::new(
@@ -3057,10 +3033,6 @@ fn fastmem_arena_invalid_bits_and_failure_counter() {
 
 /// `1.3.1c`: `FastmemArena` reserve, commit, RW->RO->NoAccess->RW protect, checked read/write,
 /// uncommit, bounds/alignment rejections, and clean drop without VEH/`sigaction`.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Covers full FastmemArena reserve/commit/protect/uncommit/drop lifecycle."
-)]
 #[test]
 fn fastmem_arena_os_protect_and_no_veh_sigaction() {
     let live_before = live_arena_count();
@@ -5105,10 +5077,6 @@ fn w5b_shared_fastmem_constructor_validation_and_drop_paths() {
     assert_eq!(arena_release_failures(), failures_before);
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Exercises mixed 4 KiB OS protections, cross-view VirtualProtect, left/middle/right splits, and right-coalescing."
-)]
 #[test]
 fn w5b_shared_fastmem_os_protects_mixed_subpages_splits_and_adjacent_views() {
     let hp = probe_host_page_size().unwrap();

@@ -322,10 +322,6 @@ mod tests {
     };
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "end-to-end HID shmem lifecycle and padConfigureInput stub coverage"
-    )]
     fn hid_applet_resource_shmem_lifecycle_and_pad_configure_stubs() {
         let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
         let mut router = IpcRouter::new().expect("router");

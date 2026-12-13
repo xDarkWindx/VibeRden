@@ -684,13 +684,13 @@ impl BinderBufferQueue {
         };
 
         slot.state = BufferSlotState::Dequeued;
-        slot.request_buffer_called = false;
 
         let needs_realloc = match slot.graphic_buffer.as_deref() {
             Some(buf) => buffer_needs_reallocation(buf, width, height, format, usage),
             None => true,
         };
         let status = if needs_realloc {
+            slot.request_buffer_called = false;
             slot.graphic_buffer = Some(make_synthetic_nv_graphic_buffer(
                 width, height, format, usage,
             ));
@@ -793,7 +793,6 @@ impl BinderBufferQueue {
             && slot.state == BufferSlotState::Dequeued
         {
             slot.state = BufferSlotState::Free;
-            slot.request_buffer_called = false;
         }
         BinderStatus::NoError
     }
@@ -3274,5 +3273,114 @@ mod tests {
             .result,
             ResultCode::VI_NOT_FOUND
         );
+    }
+
+    #[test]
+    fn binder_queue_preserves_request_buffer_called_across_reuse_and_cancel() {
+        let mut queue = BinderBufferQueue::new();
+
+        // Connect API = CPU (2).
+        let mut conn_body = Vec::new();
+        conn_body.extend_from_slice(&0_u32.to_le_bytes());
+        conn_body.extend_from_slice(&2_i32.to_le_bytes());
+        conn_body.extend_from_slice(&0_u32.to_le_bytes());
+        let r_conn = queue.transact(10, &build_input_parcel(&conn_body));
+        assert_eq!(
+            read_i32_le(parse_reply_data(&r_conn), QUEUE_BUFFER_OUTPUT_SIZE),
+            Some(BinderStatus::NoError as i32)
+        );
+
+        // Preallocate slots 0 and 1 (1280x720 RGBA8888).
+        let prealloc_buf = make_synthetic_nv_graphic_buffer(1280, 720, 1, 0);
+        for slot in [0_i32, 1_i32] {
+            let mut body = Vec::new();
+            body.extend_from_slice(&slot.to_le_bytes());
+            body.extend_from_slice(&1_u32.to_le_bytes()); // is_valid
+            body.extend_from_slice(
+                &u32::try_from(NV_GRAPHIC_BUFFER_SIZE)
+                    .expect("size")
+                    .to_le_bytes(),
+            );
+            body.extend_from_slice(&0_u32.to_le_bytes()); // fd_count
+            body.extend_from_slice(&prealloc_buf);
+            let reply = queue.transact(14, &build_input_parcel(&body));
+            assert_eq!(
+                read_i32_le(parse_reply_data(&reply), 0),
+                Some(BinderStatus::NoError as i32)
+            );
+        }
+
+        let mut deq_body = Vec::new();
+        deq_body.extend_from_slice(&0_u32.to_le_bytes()); // is_async
+        deq_body.extend_from_slice(&1280_u32.to_le_bytes());
+        deq_body.extend_from_slice(&720_u32.to_le_bytes());
+        deq_body.extend_from_slice(&1_u32.to_le_bytes()); // RGBA8888
+        deq_body.extend_from_slice(&0_u32.to_le_bytes()); // usage
+
+        // Frames 1 & 2: Dequeue -> RequestBuffer -> QueueBuffer for slots 0 and 1.
+        for expected_slot in [0_i32, 1_i32] {
+            let r_deq = queue.transact(3, &build_input_parcel(&deq_body));
+            let d = parse_reply_data(&r_deq);
+            assert_eq!(read_i32_le(d, 0), Some(expected_slot));
+            assert_eq!(
+                read_i32_le(d, d.len().saturating_sub(4)),
+                Some(BinderStatus::NoError as i32)
+            );
+
+            let req_reply = queue.transact(1, &build_input_parcel(&expected_slot.to_le_bytes()));
+            let rq = parse_reply_data(&req_reply);
+            assert_eq!(
+                read_i32_le(rq, rq.len().saturating_sub(4)),
+                Some(BinderStatus::NoError as i32)
+            );
+
+            let mut q_body = Vec::new();
+            q_body.extend_from_slice(&expected_slot.to_le_bytes());
+            q_body.extend_from_slice(&build_queue_buffer_input(1, 0));
+            let r_q = queue.transact(7, &build_input_parcel(&q_body));
+            assert_eq!(
+                read_i32_le(parse_reply_data(&r_q), QUEUE_BUFFER_OUTPUT_SIZE),
+                Some(BinderStatus::NoError as i32)
+            );
+        }
+
+        // Frame 3: Dequeue reuses slot 0 with NoError (no realloc); CancelBuffer then re-Dequeue
+        // and QueueBuffer MUST succeed without calling RequestBuffer again.
+        let r_deq3 = queue.transact(3, &build_input_parcel(&deq_body));
+        let d3 = parse_reply_data(&r_deq3);
+        assert_eq!(read_i32_le(d3, 0), Some(0));
+        assert_eq!(
+            read_i32_le(d3, d3.len().saturating_sub(4)),
+            Some(BinderStatus::NoError as i32)
+        );
+
+        let mut cancel_body = Vec::new();
+        cancel_body.extend_from_slice(&0_i32.to_le_bytes());
+        cancel_body.extend_from_slice(&u32::try_from(FENCE_SIZE).expect("fence").to_le_bytes());
+        cancel_body.extend_from_slice(&0_u32.to_le_bytes());
+        cancel_body.extend_from_slice(&no_fence_bytes());
+        let r_cancel = queue.transact(8, &build_input_parcel(&cancel_body));
+        assert_eq!(
+            read_i32_le(parse_reply_data(&r_cancel), 0),
+            Some(BinderStatus::NoError as i32)
+        );
+
+        let r_deq4 = queue.transact(3, &build_input_parcel(&deq_body));
+        let d4 = parse_reply_data(&r_deq4);
+        assert_eq!(read_i32_le(d4, 0), Some(0));
+        assert_eq!(
+            read_i32_le(d4, d4.len().saturating_sub(4)),
+            Some(BinderStatus::NoError as i32)
+        );
+
+        let mut q3_body = Vec::new();
+        q3_body.extend_from_slice(&0_i32.to_le_bytes());
+        q3_body.extend_from_slice(&build_queue_buffer_input(1, 0));
+        let r_q3 = queue.transact(7, &build_input_parcel(&q3_body));
+        assert_eq!(
+            read_i32_le(parse_reply_data(&r_q3), QUEUE_BUFFER_OUTPUT_SIZE),
+            Some(BinderStatus::NoError as i32)
+        );
+        assert_eq!(queue.queued_frames(), 3);
     }
 }

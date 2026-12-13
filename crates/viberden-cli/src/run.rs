@@ -3038,6 +3038,26 @@ mod tests {
         assert_eq!(ram_mismatch.1, Some(0x42));
         assert_eq!(ram_mismatch.2, Some(0x99));
         assert_ne!(ram_mismatch.0.get(), 0);
+
+        // Also exercise the `VerifyOutcome::Matched(report)` path with two matching `InterpA64`
+        // cores so `--no-default-features` builds test both `VerifyOutcome` variants.
+        let matched = run_with_dual_hosts(TEST_DRAM_BYTES, |host_a, host_b| {
+            execute_verify_dual_cpu_on_hosts(
+                host_a,
+                host_b,
+                &nro_bytes,
+                Platform::Switch1,
+                None,
+                64,
+                Box::new(MemorySdFs::new()),
+                |_facts| Ok((InterpA64::new(), InterpA64::new())),
+            )
+        })
+        .unwrap();
+        let VerifyOutcome::Matched(rep) = matched else {
+            panic!("expected VerifyOutcome::Matched, got {matched:?}");
+        };
+        assert_eq!(rep.stop_reason, StopReason::ProcessExited);
     }
 
     #[test]
@@ -3066,5 +3086,192 @@ mod tests {
         let p = NormalizedSdPath::parse_str("/ping.txt").unwrap();
         host_sd.create_file(&p, 0).unwrap();
         assert_ne!(PolicySet::default().format_effective_log(), "");
+    }
+
+    #[test]
+    fn e2e_all_three_micro_nros_run_interp_and_inspect_cleanly() {
+        use viberden_hos::loader::nro_fixture::{
+            MICRO_NRO_NXDIAG_REPORT_BYTES, MICRO_NRO_SYSINFO_DEBUG_MSG,
+            micro_nro_multithread_mutex, micro_nro_nxdiag_sd_export, micro_nro_sysinfo_debug,
+        };
+
+        let tmp = RunTempDir::new("w3_micro_nros_interp");
+
+        // 1. micro_nro_sysinfo_debug (--cpu interp)
+        let sysinfo_bytes = micro_nro_sysinfo_debug().unwrap();
+        let sysinfo_path = tmp.0.join("sysinfo.nro");
+        fs::write(&sysinfo_path, &sysinfo_bytes).unwrap();
+        let sysinfo_out = run_nro(
+            &RunArgs {
+                nro_path: sysinfo_path,
+                cpu: CpuBackend::Interp,
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(100_000).unwrap(),
+                platform: Platform::Switch1,
+                json: false,
+            },
+            Ok(None),
+        )
+        .unwrap();
+        assert!(sysinfo_out.contains("stop_reason: process_exited\n"));
+        assert!(sysinfo_out.contains(&format!("debug[0]: {MICRO_NRO_SYSINFO_DEBUG_MSG}\n")));
+
+        // 2. micro_nro_nxdiag_sd_export (--cpu interp + empty --sd-dir + inspect cross-check)
+        let nxdiag_bytes = micro_nro_nxdiag_sd_export().unwrap();
+        let inspected = crate::inspect::inspect_bytes(&nxdiag_bytes).unwrap();
+        let crate::inspect::InspectReport::Nro(nro_rep) = inspected else {
+            panic!("expected NRO inspect report, got {inspected:?}");
+        };
+        assert!(nro_rep.heuristic_static_rodata_scan);
+        assert!(
+            nro_rep.services.iter().any(|s| s.name == "sm:"),
+            "expected sm: in rodata scan: {:?}",
+            nro_rep.services
+        );
+
+        let nxdiag_path = tmp.0.join("nxdiag_sim.nro");
+        fs::write(&nxdiag_path, &nxdiag_bytes).unwrap();
+        let sd_dir = tmp.0.join("sd_nxdiag_interp");
+        fs::create_dir_all(&sd_dir).unwrap();
+        let nxdiag_out = run_nro(
+            &RunArgs {
+                nro_path: nxdiag_path,
+                cpu: CpuBackend::Interp,
+                sd_dir: Some(sd_dir.clone()),
+                argv: None,
+                max_steps: NonZeroU64::new(200_000).unwrap(),
+                platform: Platform::Switch1,
+                json: false,
+            },
+            Ok(None),
+        )
+        .unwrap();
+        assert!(nxdiag_out.contains("stop_reason: process_exited\n"));
+        let report_path = sd_dir.join("nxdiag").join("report.json");
+        assert_eq!(
+            fs::read(&report_path).unwrap(),
+            MICRO_NRO_NXDIAG_REPORT_BYTES
+        );
+        let dir_entries: Vec<_> = fs::read_dir(sd_dir.join("nxdiag"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(dir_entries, vec!["report.json"]);
+
+        // 3. micro_nro_multithread_mutex (--cpu interp)
+        let mt_bytes = micro_nro_multithread_mutex().unwrap();
+        let mt_path = tmp.0.join("mt_mutex.nro");
+        fs::write(&mt_path, &mt_bytes).unwrap();
+        let mt_out = run_nro(
+            &RunArgs {
+                nro_path: mt_path,
+                cpu: CpuBackend::Interp,
+                sd_dir: None,
+                argv: None,
+                max_steps: NonZeroU64::new(200_000).unwrap(),
+                platform: Platform::Switch1,
+                json: false,
+            },
+            Ok(None),
+        )
+        .unwrap();
+        assert!(mt_out.contains("stop_reason: process_exited\n"));
+    }
+
+    #[cfg(feature = "dynarmic")]
+    #[test]
+    fn e2e_all_three_micro_nros_run_dynarmic_and_verify_base_with_zero_divergences() {
+        use viberden_hos::loader::nro_fixture::{
+            MICRO_NRO_NXDIAG_REPORT_BYTES, MICRO_NRO_SYSINFO_DEBUG_MSG,
+            micro_nro_multithread_mutex, micro_nro_nxdiag_sd_export, micro_nro_sysinfo_debug,
+        };
+
+        let tmp = RunTempDir::new("w3_micro_nros_verify");
+
+        // 1. micro_nro_sysinfo_debug (dynarmic + verify-base)
+        let sysinfo_path = tmp.0.join("sysinfo.nro");
+        fs::write(&sysinfo_path, micro_nro_sysinfo_debug().unwrap()).unwrap();
+        for backend in [CpuBackend::Dynarmic, CpuBackend::VerifyBase] {
+            let out = run_nro(
+                &RunArgs {
+                    nro_path: sysinfo_path.clone(),
+                    cpu: backend,
+                    sd_dir: None,
+                    argv: None,
+                    max_steps: NonZeroU64::new(100_000).unwrap(),
+                    platform: Platform::Switch1,
+                    json: true,
+                },
+                Ok(None),
+            )
+            .unwrap();
+            assert!(out.contains("\"stop_reason\":\"process_exited\""));
+            assert!(out.contains(&format!("\"{MICRO_NRO_SYSINFO_DEBUG_MSG}\"")));
+            if backend == CpuBackend::VerifyBase {
+                assert!(out.contains("\"verify\":{\"status\":\"ok\""));
+            }
+        }
+
+        // 2. micro_nro_nxdiag_sd_export (dynarmic + verify-base from EMPTY --sd-dir)
+        let nxdiag_path = tmp.0.join("nxdiag_sim.nro");
+        fs::write(&nxdiag_path, micro_nro_nxdiag_sd_export().unwrap()).unwrap();
+        for (idx, backend) in [CpuBackend::Dynarmic, CpuBackend::VerifyBase]
+            .into_iter()
+            .enumerate()
+        {
+            let sd_dir = tmp.0.join(format!("sd_nxdiag_{idx}"));
+            fs::create_dir_all(&sd_dir).unwrap();
+            let out = run_nro(
+                &RunArgs {
+                    nro_path: nxdiag_path.clone(),
+                    cpu: backend,
+                    sd_dir: Some(sd_dir.clone()),
+                    argv: None,
+                    max_steps: NonZeroU64::new(200_000).unwrap(),
+                    platform: Platform::Switch1,
+                    json: true,
+                },
+                Ok(None),
+            )
+            .unwrap();
+            assert!(out.contains("\"stop_reason\":\"process_exited\""));
+            if backend == CpuBackend::VerifyBase {
+                assert!(out.contains("\"verify\":{\"status\":\"ok\""));
+            }
+            let report_path = sd_dir.join("nxdiag").join("report.json");
+            assert_eq!(
+                fs::read(&report_path).unwrap(),
+                MICRO_NRO_NXDIAG_REPORT_BYTES
+            );
+            let dir_entries: Vec<_> = fs::read_dir(sd_dir.join("nxdiag"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(dir_entries, vec!["report.json"]);
+        }
+
+        // 3. micro_nro_multithread_mutex (dynarmic + verify-base)
+        let mt_path = tmp.0.join("mt_mutex.nro");
+        fs::write(&mt_path, micro_nro_multithread_mutex().unwrap()).unwrap();
+        for backend in [CpuBackend::Dynarmic, CpuBackend::VerifyBase] {
+            let out = run_nro(
+                &RunArgs {
+                    nro_path: mt_path.clone(),
+                    cpu: backend,
+                    sd_dir: None,
+                    argv: None,
+                    max_steps: NonZeroU64::new(200_000).unwrap(),
+                    platform: Platform::Switch1,
+                    json: true,
+                },
+                Ok(None),
+            )
+            .unwrap();
+            assert!(out.contains("\"stop_reason\":\"process_exited\""));
+            if backend == CpuBackend::VerifyBase {
+                assert!(out.contains("\"verify\":{\"status\":\"ok\""));
+            }
+        }
     }
 }

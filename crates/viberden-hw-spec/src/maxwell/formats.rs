@@ -487,6 +487,19 @@ impl MaxwellRtFormat {
         )
     }
 
+    /// Returns the bitmask of physically stored channels (`bit 0 = R, 1 = G, 2 = B, 3 = A/X`).
+    ///
+    /// Formats with an ignored `X` alpha channel still store the 4th channel bits in memory, so
+    /// an RGB-only clear (`clear_a = false`) must preserve those unmasked bits.
+    #[must_use]
+    pub const fn physical_channel_mask(self) -> u8 {
+        if self.has_ignored_alpha() {
+            0b1111
+        } else {
+            self.channel_mask()
+        }
+    }
+
     /// Returns the complete [`MaxwellRtFormatInfo`] record for this format.
     #[must_use]
     pub const fn info(self) -> MaxwellRtFormatInfo {
@@ -595,6 +608,12 @@ mod tests {
             assert_eq!(fmt.numeric(), numeric);
             assert_eq!(fmt.channel_mask(), channel_mask);
             assert_eq!(fmt.has_ignored_alpha(), has_ignored_alpha);
+            let expected_physical_mask = if has_ignored_alpha {
+                0b1111
+            } else {
+                channel_mask
+            };
+            assert_eq!(fmt.physical_channel_mask(), expected_physical_mask);
             assert_eq!(
                 fmt.info(),
                 MaxwellRtFormatInfo {

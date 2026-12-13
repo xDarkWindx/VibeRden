@@ -32,10 +32,10 @@ use crate::cmd_ops::{
 use crate::context_probe::vk_err;
 use crate::maxwell_3d_pool::{MAX_PREFETCH_QUEUE_DEPTH, PipelineCompilePool};
 use crate::maxwell_3d_state::{
-    BlendState, DEPTH_LAYERS, DepthState, Maxwell3dTexture2dUpload, MaxwellDepthTarget,
-    MaxwellTexture2d, Tex2dBindingSpec, cmd_depth_barrier, cmd_depth_barrier_to_attachment,
-    cmd_tex2d_barrier_transfer_to_shader_read, depth_attachment_ops, merge_tex2d_bindings,
-    validate_clear_depth, validate_texture_2d_upload,
+    BlendFactor, BlendState, DEPTH_LAYERS, DepthState, Maxwell3dTexture2dUpload,
+    MaxwellDepthTarget, MaxwellTexture2d, Tex2dBindingSpec, cmd_depth_barrier,
+    cmd_depth_barrier_to_attachment, cmd_tex2d_barrier_transfer_to_shader_read,
+    depth_attachment_ops, merge_tex2d_bindings, validate_clear_depth, validate_texture_2d_upload,
 };
 use crate::resources::{VkBufferEntry, create_2d_image_and_mem, dev_handles};
 use crate::shaders::validate_spirv_words;
@@ -647,11 +647,15 @@ struct MaxwellColorTarget {
     height: u32,
     rt_format: MaxwellRtFormat,
     vk_format: vk::Format,
+    supports_blend: bool,
     layout: Lay,
     initialized: bool,
 }
 
-fn verify_color_target_format_supported(ctx: &VkHeadlessContext, vk_format: vk::Format) -> Res<()> {
+fn verify_color_target_format_supported(
+    ctx: &VkHeadlessContext,
+    vk_format: vk::Format,
+) -> Res<bool> {
     let (h, _) = dev_handles(ctx)?;
     // SAFETY: `h.instance` and `h.physical_device` are live Vulkan handles.
     let props = unsafe {
@@ -664,7 +668,36 @@ fn verify_color_target_format_supported(ctx: &VkHeadlessContext, vk_format: vk::
     if !props.optimal_tiling_features.contains(required) {
         return Err(E::UnsupportedPacket("unsupported_maxwell_rt_vk_format"));
     }
+    Ok(props
+        .optimal_tiling_features
+        .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND))
+}
+
+const fn validate_rt_blend_support(
+    blend_enable: bool,
+    format: MaxwellRtFormat,
+    supports_blend: bool,
+) -> Res<()> {
+    if blend_enable && !format.numeric().is_integer() && !supports_blend {
+        return Err(E::UnsupportedPacket(
+            "unsupported_maxwell_rt_vk_blend_format",
+        ));
+    }
     Ok(())
+}
+
+const fn is_dst_alpha_factor(factor: BlendFactor) -> bool {
+    matches!(
+        factor,
+        BlendFactor::DstAlpha | BlendFactor::OneMinusDstAlpha
+    )
+}
+
+const fn blend_reads_dst_alpha(blend_state: BlendState) -> bool {
+    is_dst_alpha_factor(blend_state.src_color)
+        || is_dst_alpha_factor(blend_state.dst_color)
+        || is_dst_alpha_factor(blend_state.src_alpha)
+        || is_dst_alpha_factor(blend_state.dst_alpha)
 }
 
 impl MaxwellColorTarget {
@@ -675,7 +708,7 @@ impl MaxwellColorTarget {
         rt_format: MaxwellRtFormat,
     ) -> Res<Self> {
         let vk_format = map_rt_format_to_vk(rt_format);
-        verify_color_target_format_supported(ctx, vk_format)?;
+        let supports_blend = verify_color_target_format_supported(ctx, vk_format)?;
         let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
             .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
             .bitor(vk::ImageUsageFlags::TRANSFER_DST);
@@ -705,6 +738,7 @@ impl MaxwellColorTarget {
             height,
             rt_format,
             vk_format,
+            supports_blend,
             layout: Lay::UNDEFINED,
             initialized: false,
         })
@@ -967,6 +1001,12 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
 ) -> Res<Maxwell3dVkPipeline> {
     if inputs.blend_state.enable && inputs.target_format.numeric().is_integer() {
         return Err(E::UnsupportedPacket("blend_on_integer_rt"));
+    }
+    if inputs.blend_state.enable
+        && inputs.target_format.has_ignored_alpha()
+        && blend_reads_dst_alpha(inputs.blend_state)
+    {
+        return Err(E::UnsupportedPacket("blend_dst_alpha_on_ignored_alpha_rt"));
     }
     let vk_format = map_rt_format_to_vk(inputs.target_format);
     inputs
@@ -1601,7 +1641,10 @@ impl Maxwell3dVkSession {
 
     /// Enqueues a non-blocking background pipeline compilation when `async_pipeline_compile=graphics`.
     pub fn prefetch_pipeline(&self, req: PipelineCompileRequest) -> Res<()> {
-        let _ = self.context.as_ref().ok_or_else(finished_err)?;
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let supports_blend =
+            verify_color_target_format_supported(ctx, map_rt_format_to_vk(req.target_format))?;
+        validate_rt_blend_support(req.blend_state.enable, req.target_format, supports_blend)?;
         self.pool.prefetch(req)
     }
 
@@ -1674,7 +1717,9 @@ impl Maxwell3dVkSession {
         blend_state: BlendState,
     ) -> Res<Arc<Maxwell3dVkPipeline>> {
         let _ = self.context.as_ref().ok_or_else(finished_err)?;
-        let target_format = self.target.as_ref().ok_or_else(finished_err)?.rt_format;
+        let target = self.target.as_ref().ok_or_else(finished_err)?;
+        validate_rt_blend_support(blend_state.enable, target.rt_format, target.supports_blend)?;
+        let target_format = target.rt_format;
         self.pool.get_or_compile(
             vs_bytecode,
             fs_bytecode,
@@ -2741,12 +2786,13 @@ mod tests {
     };
 
     use super::{
-        AsyncPipelineCompileMode, BlendState, DepthState, Maxwell3dDeviceLimits, Maxwell3dDrawDesc,
-        Maxwell3dIndexType, Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dTopology,
-        Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexLayout, Maxwell3dViewport,
-        Maxwell3dVkSession, PipelineCompileRequest, compute_pipeline_key, merge_cbuf_bindings,
-        validate_and_index_cbufs, validate_cbuf_upload_range, validate_indexed_vertex_bounds,
-        validate_vs_inputs_against_layout,
+        AsyncPipelineCompileMode, BlendState, DepthState, Maxwell3dClearColor,
+        Maxwell3dDeviceLimits, Maxwell3dDrawDesc, Maxwell3dIndexType, Maxwell3dScissor,
+        Maxwell3dSessionConfig, Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat,
+        Maxwell3dVertexLayout, Maxwell3dViewport, Maxwell3dVkSession, PipelineCompileRequest,
+        blend_reads_dst_alpha, compute_pipeline_key, merge_cbuf_bindings, validate_and_index_cbufs,
+        validate_cbuf_upload_range, validate_indexed_vertex_bounds, validate_rt_blend_support,
+        validate_vs_inputs_against_layout, verify_color_target_format_supported,
     };
     use crate::maxwell_3d_state::{
         BlendFactor, BlendOp, CompareOp, MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode,
@@ -5619,5 +5665,190 @@ mod tests {
         assert_eq!(session.readback_color_raw().unwrap().len(), 4 * 4 * 16);
         assert_eq!(session.pipeline_cache_len(), 2);
         assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn validate_rt_blend_support_and_dst_alpha_helpers() {
+        assert_eq!(
+            validate_rt_blend_support(false, MaxwellRtFormat::A8B8G8R8Unorm, false),
+            Ok(())
+        );
+        assert_eq!(
+            validate_rt_blend_support(true, MaxwellRtFormat::A8B8G8R8Unorm, true),
+            Ok(())
+        );
+        assert_eq!(
+            validate_rt_blend_support(true, MaxwellRtFormat::R32Uint, false),
+            Ok(())
+        );
+        assert_eq!(
+            validate_rt_blend_support(true, MaxwellRtFormat::A8B8G8R8Unorm, false),
+            Err(VkBackendError::UnsupportedPacket(
+                "unsupported_maxwell_rt_vk_blend_format"
+            ))
+        );
+
+        let base = BlendState {
+            enable: true,
+            ..BlendState::default()
+        };
+        assert!(!blend_reads_dst_alpha(base));
+        for factor in [BlendFactor::DstAlpha, BlendFactor::OneMinusDstAlpha] {
+            assert!(blend_reads_dst_alpha(BlendState {
+                src_color: factor,
+                ..base
+            }));
+            assert!(blend_reads_dst_alpha(BlendState {
+                dst_color: factor,
+                ..base
+            }));
+            assert!(blend_reads_dst_alpha(BlendState {
+                src_alpha: factor,
+                ..base
+            }));
+            assert!(blend_reads_dst_alpha(BlendState {
+                dst_alpha: factor,
+                ..base
+            }));
+        }
+    }
+
+    #[test]
+    fn rtx_blend_dst_alpha_ignored_alpha_and_format_blend_support() {
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap();
+        let policies = PolicySet::resolve(&[], None).effective;
+        let cfg = Maxwell3dSessionConfig::from_policy_set_rt(
+            4,
+            4,
+            MaxwellRtFormat::X8B8G8R8Unorm,
+            &policies,
+        );
+        let mut session = Maxwell3dVkSession::new(ctx, &cfg).unwrap();
+        let ctx = session.context.as_ref().unwrap();
+        assert_eq!(
+            verify_color_target_format_supported(ctx, vk::Format::R8G8B8A8_UNORM),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_color_target_format_supported(ctx, vk::Format::R32_UINT),
+            Ok(false)
+        );
+        assert_eq!(
+            verify_color_target_format_supported(ctx, vk::Format::UNDEFINED),
+            Err(VkBackendError::UnsupportedPacket(
+                "unsupported_maxwell_rt_vk_format"
+            ))
+        );
+
+        let vs = vs_passthrough_pos();
+        let fs = fs_const_u32_r0(1.0f32.to_bits());
+        let layout = pos_only_layout();
+        let verts = fullscreen_triangle_verts();
+        let vp = Maxwell3dViewport::full_target(4, 4).unwrap();
+        let sc = Maxwell3dScissor::full_target(4, 4);
+        session
+            .clear_target_typed(Some(Maxwell3dClearColor::Float([0.0, 0.0, 1.0, 1.0])), None)
+            .unwrap();
+
+        // DstAlpha / OneMinusDstAlpha in any factor slot fails closed on X* RT.
+        for bad_blend in [
+            BlendState {
+                enable: true,
+                src_color: BlendFactor::DstAlpha,
+                ..BlendState::default()
+            },
+            BlendState {
+                enable: true,
+                dst_color: BlendFactor::OneMinusDstAlpha,
+                ..BlendState::default()
+            },
+            BlendState {
+                enable: true,
+                src_alpha: BlendFactor::DstAlpha,
+                ..BlendState::default()
+            },
+            BlendState {
+                enable: true,
+                dst_alpha: BlendFactor::OneMinusDstAlpha,
+                ..BlendState::default()
+            },
+        ] {
+            let desc = Maxwell3dDrawDesc {
+                vs_bytecode: &vs,
+                fs_bytecode: &fs,
+                topology: Maxwell3dTopology::TriangleList,
+                vertex_layout: &layout,
+                vertex_data: &verts,
+                cbufs: &[],
+                viewport: vp,
+                scissor: sc,
+                depth_state: DepthState::default(),
+                blend_state: bad_blend,
+            };
+            assert_eq!(
+                session.draw_arrays(&desc, 3, 0),
+                Err(VkBackendError::UnsupportedPacket(
+                    "blend_dst_alpha_on_ignored_alpha_rt"
+                ))
+            );
+        }
+
+        // Non-DstAlpha blend succeeds on X8B8G8R8Unorm, and disabled blend with DstAlpha succeeds.
+        for ok_blend in [
+            BlendState::alpha_blend(),
+            BlendState {
+                enable: false,
+                src_color: BlendFactor::DstAlpha,
+                ..BlendState::default()
+            },
+        ] {
+            let desc = Maxwell3dDrawDesc {
+                vs_bytecode: &vs,
+                fs_bytecode: &fs,
+                topology: Maxwell3dTopology::TriangleList,
+                vertex_layout: &layout,
+                vertex_data: &verts,
+                cbufs: &[],
+                viewport: vp,
+                scissor: sc,
+                depth_state: DepthState::default(),
+                blend_state: ok_blend,
+            };
+            session.draw_arrays(&desc, 3, 0).unwrap();
+        }
+
+        // Simulated non-blendable target rejects enabled blend and allows disabled blend.
+        session.target.as_mut().unwrap().supports_blend = false;
+        let blend_on_desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_data: &verts,
+            cbufs: &[],
+            viewport: vp,
+            scissor: sc,
+            depth_state: DepthState::default(),
+            blend_state: BlendState::alpha_blend(),
+        };
+        assert_eq!(
+            session.draw_arrays(&blend_on_desc, 3, 0),
+            Err(VkBackendError::UnsupportedPacket(
+                "unsupported_maxwell_rt_vk_blend_format"
+            ))
+        );
+        let blend_off_desc = Maxwell3dDrawDesc {
+            blend_state: BlendState::default(),
+            ..blend_on_desc
+        };
+        session.draw_arrays(&blend_off_desc, 3, 0).unwrap();
+        let report = session.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
     }
 }

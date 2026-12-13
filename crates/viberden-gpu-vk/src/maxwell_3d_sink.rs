@@ -1657,23 +1657,86 @@ const fn is_full_target_rect(rect: Maxwell3dScissor, width: u32, height: u32) ->
     rect.x == 0 && rect.y == 0 && rect.width == width && rect.height == height
 }
 
+const fn supports_partial_clear_format(format: MaxwellRtFormat) -> bool {
+    matches!(
+        format,
+        MaxwellRtFormat::A8B8G8R8Unorm | MaxwellRtFormat::A8R8G8B8Unorm
+    ) || format.has_ignored_alpha()
+}
+
+enum PartialClearLayout {
+    Lanes {
+        lane_bytes: usize,
+        native_mask: [bool; 4],
+    },
+    PackedX1R5G5B5 {
+        bit_mask: u16,
+    },
+}
+
+fn partial_clear_layout(
+    format: MaxwellRtFormat,
+    mask: [bool; 4],
+) -> Result<PartialClearLayout, GpuExecError> {
+    match format {
+        MaxwellRtFormat::A8B8G8R8Unorm
+        | MaxwellRtFormat::X8B8G8R8Unorm
+        | MaxwellRtFormat::X8B8G8R8Srgb => Ok(PartialClearLayout::Lanes {
+            lane_bytes: 1,
+            native_mask: mask,
+        }),
+        MaxwellRtFormat::A8R8G8B8Unorm
+        | MaxwellRtFormat::X8R8G8B8Unorm
+        | MaxwellRtFormat::X8R8G8B8Srgb => Ok(PartialClearLayout::Lanes {
+            lane_bytes: 1,
+            native_mask: [mask[2], mask[1], mask[0], mask[3]],
+        }),
+        MaxwellRtFormat::X1R5G5B5Unorm => {
+            let mut bit_mask = 0u16;
+            if mask[0] {
+                bit_mask |= 0x7C00;
+            }
+            if mask[1] {
+                bit_mask |= 0x03E0;
+            }
+            if mask[2] {
+                bit_mask |= 0x001F;
+            }
+            if mask[3] {
+                bit_mask |= 0x8000;
+            }
+            Ok(PartialClearLayout::PackedX1R5G5B5 { bit_mask })
+        }
+        MaxwellRtFormat::R16G16B16X16Float => Ok(PartialClearLayout::Lanes {
+            lane_bytes: 2,
+            native_mask: mask,
+        }),
+        MaxwellRtFormat::R32G32B32X32Float
+        | MaxwellRtFormat::R32G32B32X32Sint
+        | MaxwellRtFormat::R32G32B32X32Uint => Ok(PartialClearLayout::Lanes {
+            lane_bytes: 4,
+            native_mask: mask,
+        }),
+        _ => Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_partial_clear_format",
+        }),
+    }
+}
+
 fn merge_masked_color_rect(
     existing_native: &[u8],
     format: MaxwellRtFormat,
-    clear_pixel_native: [u8; 4],
+    clear_pixel_native: &[u8],
     width: u32,
     rect: Maxwell3dScissor,
     mask: [bool; 4],
 ) -> Result<Vec<u8>, GpuExecError> {
-    let native_mask = match format {
-        MaxwellRtFormat::A8B8G8R8Unorm => mask,
-        MaxwellRtFormat::A8R8G8B8Unorm => [mask[2], mask[1], mask[0], mask[3]],
-        _ => {
-            return Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_partial_clear_format",
-            });
-        }
-    };
+    let layout = partial_clear_layout(format, mask)?;
+    let bpp = usize::try_from(format.bytes_per_pixel())
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_clear_rect"))?;
+    if clear_pixel_native.len() != bpp {
+        return Err(GpuExecError::InvalidSurface("maxwell3d_invalid_clear_rect"));
+    }
     let mut out = existing_native.to_vec();
     let x0 = u32::try_from(rect.x)
         .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_clear_rect"))?;
@@ -1701,17 +1764,38 @@ fn merge_masked_color_rect(
             let px_off = usize::try_from(x)
                 .ok()
                 .and_then(|xu| row_px.checked_add(xu))
-                .and_then(|p| p.checked_mul(4))
+                .and_then(|p| p.checked_mul(bpp))
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_invalid_clear_rect"))?;
             let dst = out
-                .get_mut(px_off..px_off.saturating_add(4))
+                .get_mut(px_off..px_off.saturating_add(bpp))
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_invalid_clear_rect"))?;
-            for (slot, (&enabled, &val)) in dst
-                .iter_mut()
-                .zip(native_mask.iter().zip(&clear_pixel_native))
-            {
-                if enabled {
-                    *slot = val;
+            match layout {
+                PartialClearLayout::Lanes {
+                    lane_bytes,
+                    native_mask,
+                } => {
+                    for (lane_idx, &enabled) in native_mask.iter().enumerate() {
+                        if enabled {
+                            let start = lane_idx.saturating_mul(lane_bytes);
+                            let end = start.saturating_add(lane_bytes);
+                            if let (Some(dst_lane), Some(src_lane)) =
+                                (dst.get_mut(start..end), clear_pixel_native.get(start..end))
+                            {
+                                dst_lane.copy_from_slice(src_lane);
+                            }
+                        }
+                    }
+                }
+                PartialClearLayout::PackedX1R5G5B5 { bit_mask } => {
+                    if let (Some(&[o0, o1]), Some(&[n0, n1])) = (
+                        dst.first_chunk::<2>(),
+                        clear_pixel_native.first_chunk::<2>(),
+                    ) {
+                        let old_word = u16::from_le_bytes([o0, o1]);
+                        let new_word = u16::from_le_bytes([n0, n1]);
+                        let merged = old_word ^ ((old_word ^ new_word) & bit_mask);
+                        dst.copy_from_slice(&merged.to_le_bytes());
+                    }
                 }
             }
         }
@@ -1943,7 +2027,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         } else {
             None
         };
-        let effective_mask = req_mask & format.channel_mask();
+        let physical_mask = format.physical_channel_mask();
+        let effective_mask = req_mask & physical_mask;
         if effective_mask != 0 {
             let clear_color = match format.numeric() {
                 RenderTargetNumericClass::Uint => Maxwell3dClearColor::Uint(cmd.clear_color_bits),
@@ -1960,7 +2045,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 height: rt.height,
                 format,
             };
-            let all_channels = effective_mask == format.channel_mask();
+            let all_channels = effective_mask == physical_mask;
             let native_pixels = if all_channels && is_full_target_rect(rect, pixel_width, rt.height)
             {
                 self.send_clear(target, clear_color, None, None)?
@@ -1968,19 +2053,17 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 let initial = read_rt_pixels_from_bus(&rt, bus)?;
                 self.send_clear(target, clear_color, Some(initial), Some(rect))?
             } else {
-                if !matches!(
-                    format,
-                    MaxwellRtFormat::A8B8G8R8Unorm | MaxwellRtFormat::A8R8G8B8Unorm
-                ) {
+                if !supports_partial_clear_format(format) {
                     return Err(GpuExecError::UnsupportedOp {
                         op: "maxwell3d_partial_clear_format",
                     });
                 }
+                let bpp = usize::try_from(format.bytes_per_pixel())
+                    .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_clear_rect"))?;
                 let existing = read_rt_pixels_from_bus(&rt, bus)?;
                 let cleared = self.send_clear(target, clear_color, None, None)?;
-                let clear_px: [u8; 4] = cleared
-                    .get(..4)
-                    .and_then(|s| s.try_into().ok())
+                let clear_px = cleared
+                    .get(..bpp)
                     .ok_or(GpuExecError::InvalidSurface("maxwell3d_vk_backend_error"))?;
                 let mask = [cmd.clear_r, cmd.clear_g, cmd.clear_b, cmd.clear_a];
                 merge_masked_color_rect(&existing, format, clear_px, pixel_width, rect, mask)?
@@ -2194,8 +2277,8 @@ mod tests {
         map_maxwell_compare_op, map_maxwell_rt_format, map_maxwell_topology,
         map_maxwell_vertex_layout, map_maxwell_viewport, merge_masked_color_rect,
         read_rt_pixels_from_bus, read_zeta_d32_from_bus, resolve_clear_rect,
-        rt_pixel_width_and_format, vk_err_to_exec_err, write_rt_readback_to_bus,
-        write_zeta_d32_to_bus,
+        rt_pixel_width_and_format, supports_partial_clear_format, vk_err_to_exec_err,
+        write_rt_readback_to_bus, write_zeta_d32_to_bus,
     };
     use crate::VkBackendError;
     use crate::maxwell_3d::{
@@ -5941,7 +6024,7 @@ mod tests {
         let merged_rgba = merge_masked_color_rect(
             &rgba_in,
             MaxwellRtFormat::A8B8G8R8Unorm,
-            [200, 210, 220, 230],
+            &[200, 210, 220, 230],
             4,
             sub,
             [true, false, true, false],
@@ -5962,7 +6045,7 @@ mod tests {
         let merged_bgra = merge_masked_color_rect(
             &bgra_in,
             MaxwellRtFormat::A8R8G8B8Unorm,
-            [220, 210, 200, 230],
+            &[220, 210, 200, 230],
             4,
             sub,
             [false, true, false, true],
@@ -5974,7 +6057,7 @@ mod tests {
         let merged_bgra_r = merge_masked_color_rect(
             &bgra_in,
             MaxwellRtFormat::A8R8G8B8Unorm,
-            [220, 210, 200, 230],
+            &[220, 210, 200, 230],
             4,
             sub,
             [true, false, false, false],
@@ -5987,7 +6070,7 @@ mod tests {
             merge_masked_color_rect(
                 &rgba_in,
                 MaxwellRtFormat::R32G32B32A32Float,
-                [0; 4],
+                &[0; 16],
                 4,
                 sub,
                 [true, false, false, false],
@@ -5995,6 +6078,19 @@ mod tests {
             Err(GpuExecError::UnsupportedOp {
                 op: "maxwell3d_partial_clear_format"
             })
+        );
+
+        // Wrong clear_pixel_native byte length fails closed.
+        assert_eq!(
+            merge_masked_color_rect(
+                &rgba_in,
+                MaxwellRtFormat::A8B8G8R8Unorm,
+                &[0; 2],
+                4,
+                sub,
+                [true; 4],
+            ),
+            Err(GpuExecError::InvalidSurface("maxwell3d_invalid_clear_rect"))
         );
 
         for bad_rect in [
@@ -6027,7 +6123,7 @@ mod tests {
                 merge_masked_color_rect(
                     &rgba_in,
                     MaxwellRtFormat::A8B8G8R8Unorm,
-                    [0; 4],
+                    &[0; 4],
                     4,
                     bad_rect,
                     [true; 4],
@@ -7213,5 +7309,285 @@ mod tests {
         };
         sink.draw(&ll_solid_cmd, &mut bus).unwrap();
         assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn merge_masked_color_rect_covers_all_9_ignored_alpha_formats() {
+        let sub = Maxwell3dScissor {
+            x: 1,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let rgb_only = [true, true, true, false];
+
+        // 4B RGBA-order X* formats preserve byte 3 sentinel.
+        for fmt in [
+            MaxwellRtFormat::X8B8G8R8Unorm,
+            MaxwellRtFormat::X8B8G8R8Srgb,
+        ] {
+            let existing = vec![0xA5u8; 2 * 4];
+            let merged =
+                merge_masked_color_rect(&existing, fmt, &[128, 10, 20, 0xFF], 2, sub, rgb_only)
+                    .unwrap();
+            assert_eq!(&merged[0..4], &[0xA5; 4]);
+            assert_eq!(&merged[4..8], &[128, 10, 20, 0xA5]);
+        }
+
+        // 4B BGRA-order X* formats swap R/B mask and preserve byte 3 sentinel.
+        for fmt in [
+            MaxwellRtFormat::X8R8G8B8Unorm,
+            MaxwellRtFormat::X8R8G8B8Srgb,
+        ] {
+            let existing = vec![0xA5u8; 2 * 4];
+            let merged = merge_masked_color_rect(
+                &existing,
+                fmt,
+                &[20, 10, 128, 0xFF],
+                2,
+                sub,
+                [true, false, false, false],
+            )
+            .unwrap();
+            assert_eq!(&merged[0..4], &[0xA5; 4]);
+            assert_eq!(&merged[4..8], &[0xA5, 0xA5, 128, 0xA5]);
+        }
+
+        // 2B X1R5G5B5Unorm: bit 15 = A/X, 14..10 = R, 9..5 = G, 4..0 = B.
+        let mut x1_existing = Vec::new();
+        x1_existing.extend_from_slice(&0x8000u16.to_le_bytes());
+        x1_existing.extend_from_slice(&0x8000u16.to_le_bytes());
+        let x1_new = 0x7FFFu16.to_le_bytes();
+        let x1_rgb = merge_masked_color_rect(
+            &x1_existing,
+            MaxwellRtFormat::X1R5G5B5Unorm,
+            &x1_new,
+            2,
+            sub,
+            rgb_only,
+        )
+        .unwrap();
+        assert_eq!(&x1_rgb[0..2], &0x8000u16.to_le_bytes());
+        assert_eq!(&x1_rgb[2..4], &0xFFFFu16.to_le_bytes());
+        // Overlapping 1-bits in old & new must remain 1 when masked (kills `^` -> `|` mutant).
+        let x1_same = merge_masked_color_rect(
+            &[0xFF, 0xFF, 0xFF, 0xFF],
+            MaxwellRtFormat::X1R5G5B5Unorm,
+            &[0xFF, 0xFF],
+            2,
+            sub,
+            rgb_only,
+        )
+        .unwrap();
+        assert_eq!(&x1_same[2..4], &0xFFFFu16.to_le_bytes());
+        for (mask, expected) in [
+            ([true, false, false, false], 0xFC00u16),
+            ([false, true, false, false], 0x83E0u16),
+            ([false, false, true, false], 0x801Fu16),
+            ([false, false, false, true], 0x0000u16),
+        ] {
+            let out = merge_masked_color_rect(
+                &x1_existing,
+                MaxwellRtFormat::X1R5G5B5Unorm,
+                &x1_new,
+                2,
+                sub,
+                mask,
+            )
+            .unwrap();
+            assert_eq!(&out[2..4], &expected.to_le_bytes());
+        }
+
+        // 8B R16G16B16X16Float preserves bytes 6..8.
+        let existing_8 = vec![0xA5u8; 2 * 8];
+        let clear_8 = [1, 2, 3, 4, 5, 6, 0xFF, 0xFF];
+        let merged_8 = merge_masked_color_rect(
+            &existing_8,
+            MaxwellRtFormat::R16G16B16X16Float,
+            &clear_8,
+            2,
+            sub,
+            rgb_only,
+        )
+        .unwrap();
+        assert_eq!(&merged_8[0..8], &[0xA5; 8]);
+        assert_eq!(&merged_8[8..16], &[1, 2, 3, 4, 5, 6, 0xA5, 0xA5]);
+
+        // 16B R32G32B32X32{Float,Sint,Uint} preserve bytes 12..16.
+        let existing_16 = vec![0xA5u8; 2 * 16];
+        let clear_16 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 0, 0, 0];
+        for fmt in [
+            MaxwellRtFormat::R32G32B32X32Float,
+            MaxwellRtFormat::R32G32B32X32Sint,
+            MaxwellRtFormat::R32G32B32X32Uint,
+        ] {
+            let merged_16 =
+                merge_masked_color_rect(&existing_16, fmt, &clear_16, 2, sub, rgb_only).unwrap();
+            assert_eq!(&merged_16[0..16], &[0xA5; 16]);
+            assert_eq!(
+                &merged_16[16..32],
+                &[
+                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0xA5, 0xA5, 0xA5, 0xA5
+                ]
+            );
+        }
+
+        // Non-X non-8888Unorm formats stay fail-closed.
+        for unsupported in [
+            MaxwellRtFormat::A8B8G8R8Srgb,
+            MaxwellRtFormat::R16G16B16A16Float,
+            MaxwellRtFormat::R32G32B32A32Float,
+        ] {
+            assert!(!supports_partial_clear_format(unsupported));
+            assert_eq!(
+                merge_masked_color_rect(
+                    &existing_16,
+                    unsupported,
+                    &[0u8; 16][..usize::try_from(unsupported.bytes_per_pixel()).unwrap()],
+                    2,
+                    sub,
+                    rgb_only,
+                ),
+                Err(GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_partial_clear_format"
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn rtx_w12_b1_clear_preserves_unmasked_x_channel_across_ignored_alpha_formats() {
+        let mut bus = SparseBus::default();
+        let rt_va = 0x0010_0000u64;
+        let cmd_va = 0x0020_0000u64;
+        bus.map_zero(rt_va, 4 * 4 * 16);
+
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: PolicySet::resolve(&[], None).effective,
+            validation: true,
+        });
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 41).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut seq = 1u64;
+        let mut submit_pb = |pb: &[u32], bus: &mut SparseBus, sink: &mut VkMaxwell3dSink| {
+            bus.write_words(cmd_va, pb);
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(seq),
+                &[make_gpfifo_entry(cmd_va, pb.len())],
+                bus,
+                sink,
+            )
+            .unwrap();
+            seq += 1;
+        };
+
+        // 1) Exact #142 [B1] repro: 0xF9 X8B8G8R8Unorm, CLEAR_SURFACE = 0x1C (RGB only),
+        //    R = 0.5, varying CLEAR_COLOR_A between 0.0 and 1.0 -> both preserve byte 3 == 0xA5.
+        for alpha_f in [0.0f32, 1.0f32] {
+            bus.write_bytes(rt_va, &[0xA5u8; 4 * 4 * 4]);
+            let mut pb = Vec::new();
+            push_one(&mut pb, 0x0000, 0xB197);
+            push_bind_rt0(&mut pb, rt_va, 4 * 4, 4, 0xF9, 1 << 12);
+            push_inc(
+                &mut pb,
+                maxwell3d_reg::CLEAR_COLOR_BASE,
+                &[0.5f32.to_bits(), 0, 0, alpha_f.to_bits()],
+            );
+            push_one(&mut pb, maxwell3d_reg::CLEAR_CONTROL, 0);
+            push_one(&mut pb, maxwell3d_reg::CLEAR_SURFACE, 0x1C);
+            submit_pb(&pb, &mut bus, &mut sink);
+            let out = bus.read_bytes(rt_va, 4 * 4 * 4);
+            for px in out.as_chunks::<4>().0 {
+                assert!((127..=128).contains(&px[0]), "px={px:?}");
+                assert_eq!(px[1], 0);
+                assert_eq!(px[2], 0);
+                assert_eq!(px[3], 0xA5, "unmasked X byte clobbered for alpha={alpha_f}");
+            }
+        }
+
+        // Scissored RGB-only clear on 0xF9 preserves outside pixels AND inside X byte.
+        bus.write_bytes(rt_va, &[0xA5u8; 4 * 4 * 4]);
+        let mut pb_sc = Vec::new();
+        push_bind_rt0(&mut pb_sc, rt_va, 4 * 4, 4, 0xF9, 1 << 12);
+        push_inc(
+            &mut pb_sc,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[0.5f32.to_bits(), 0, 0, 1.0f32.to_bits()],
+        );
+        push_inc(
+            &mut pb_sc,
+            maxwell3d_reg::SCISSOR_BASE,
+            &[1, (3u32 << 16) | 1, (3u32 << 16) | 1],
+        );
+        push_one(&mut pb_sc, maxwell3d_reg::CLEAR_CONTROL, 0x100);
+        push_one(&mut pb_sc, maxwell3d_reg::CLEAR_SURFACE, 0x1C);
+        submit_pb(&pb_sc, &mut bus, &mut sink);
+        let sc_out = bus.read_bytes(rt_va, 4 * 4 * 4);
+        assert_eq!(&sc_out[0..4], &[0xA5; 4]);
+        let inside = &sc_out[(5 * 4)..(5 * 4 + 4)];
+        assert!((127..=128).contains(&inside[0]));
+        assert_eq!(&inside[1..4], &[0, 0, 0xA5]);
+
+        // 2) 0xE6 X8R8G8B8Unorm, 0xF8 X1R5G5B5Unorm, 0xCE R16G16B16X16Float, 0xC5 R32G32B32X32Uint.
+        bus.write_bytes(rt_va, &[0xA5u8; 4 * 4 * 4]);
+        let mut pb_bgra = Vec::new();
+        push_bind_rt0(&mut pb_bgra, rt_va, 4 * 4, 4, 0xE6, 1 << 12);
+        push_inc(
+            &mut pb_bgra,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[1.0f32.to_bits(), 0, 0, 0],
+        );
+        push_one(&mut pb_bgra, maxwell3d_reg::CLEAR_CONTROL, 0);
+        push_one(&mut pb_bgra, maxwell3d_reg::CLEAR_SURFACE, 0x1C);
+        submit_pb(&pb_bgra, &mut bus, &mut sink);
+        assert_eq!(bus.read_bytes(rt_va, 4), vec![0, 0, 255, 0xA5]);
+
+        let x1_init: Vec<u8> = (0..16).flat_map(|_| 0x8000u16.to_le_bytes()).collect();
+        bus.write_bytes(rt_va, &x1_init);
+        let mut pb_x1 = Vec::new();
+        push_bind_rt0(&mut pb_x1, rt_va, 4 * 2, 4, 0xF8, 1 << 12);
+        push_inc(
+            &mut pb_x1,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[1.0f32.to_bits(), 0, 0, 0],
+        );
+        push_one(&mut pb_x1, maxwell3d_reg::CLEAR_SURFACE, 0x1C);
+        submit_pb(&pb_x1, &mut bus, &mut sink);
+        assert_eq!(bus.read_bytes(rt_va, 2), 0xFC00u16.to_le_bytes().to_vec());
+
+        bus.write_bytes(rt_va, &[0xA5u8; 4 * 4 * 8]);
+        let mut pb_f16 = Vec::new();
+        push_bind_rt0(&mut pb_f16, rt_va, 4 * 8, 4, 0xCE, 1 << 12);
+        push_inc(
+            &mut pb_f16,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[1.0f32.to_bits(), 0, 0, 0],
+        );
+        push_one(&mut pb_f16, maxwell3d_reg::CLEAR_SURFACE, 0x1C);
+        submit_pb(&pb_f16, &mut bus, &mut sink);
+        let f16_out = bus.read_bytes(rt_va, 8);
+        assert_eq!(&f16_out[0..2], &0x3C00u16.to_le_bytes());
+        assert_eq!(&f16_out[6..8], &[0xA5, 0xA5]);
+
+        bus.write_bytes(rt_va, &[0xA5u8; 4 * 4 * 16]);
+        let mut pb_uint = Vec::new();
+        push_bind_rt0(&mut pb_uint, rt_va, 4 * 16, 4, 0xC5, 1 << 12);
+        push_inc(
+            &mut pb_uint,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[0xDEAD_BEEF, 0x1122_3344, 0x5566_7788, 0],
+        );
+        push_one(&mut pb_uint, maxwell3d_reg::CLEAR_SURFACE, 0x1C);
+        submit_pb(&pb_uint, &mut bus, &mut sink);
+        let u32_out = bus.read_bytes(rt_va, 16);
+        assert_eq!(&u32_out[0..4], &0xDEAD_BEEFu32.to_le_bytes());
+        assert_eq!(&u32_out[12..16], &[0xA5; 4]);
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
     }
 }

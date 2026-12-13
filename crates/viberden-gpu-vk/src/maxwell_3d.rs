@@ -1,0 +1,2166 @@
+//! Real Maxwell 3D Vulkan 1.3+ graphics pipeline, `viberden-shader` SPIR-V consumer,
+//! descriptor set 0 std140 cbuf binding, and offscreen clear/draw/readback session
+//! (`unsafe-island`, `docs/architecture.md` §8.3, §8.4, §8.6.1).
+//!
+//! All `ash::vk::*` handles remain private or `pub(crate)`; every `unsafe` block holds at most
+//! one Vulkan operation with an explicit `// SAFETY:` invariant.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::marker::PhantomData;
+use std::ops::BitOr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ash::vk::{
+    self, AccessFlags as Acc, BufferUsageFlags as BufUse, ImageLayout as Lay,
+    MemoryPropertyFlags as Mpf, PipelineStageFlags as Stg,
+};
+use viberden_gpu_core::PixelFormat;
+use viberden_policy::{PolicyId, PolicySet};
+use viberden_shader::{
+    CbufBinding, DeviceCaps as ShaderDeviceCaps, MAXWELL_HEADER_BYTES, MaxwellHeader,
+    ShaderCacheKey, ShaderError, ShaderStage, TRANSLATOR_REVISION, TranslateConfig,
+    translate_maxwell_to_spirv, validate_spirv_structure,
+};
+use viberden_types::GpuFenceSeq;
+
+use crate::cmd_ops::{
+    WaitOutcome, classify_wait_result, cmd_image_barrier, normalize_present_readback_rgba8,
+    wait_timeline_semaphore_raw,
+};
+use crate::context_probe::vk_err;
+use crate::resources::{VkBufferEntry, create_2d_image_and_mem, dev_handles};
+use crate::shaders::validate_spirv_words;
+use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
+
+type Res<T> = Result<T, E>;
+
+const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
+    aspect_mask: vk::ImageAspectFlags::COLOR,
+    base_mip_level: 0,
+    level_count: 1,
+    base_array_layer: 0,
+    layer_count: 1,
+};
+
+const COLOR_LAYERS: vk::ImageSubresourceLayers = vk::ImageSubresourceLayers {
+    aspect_mask: vk::ImageAspectFlags::COLOR,
+    mip_level: 0,
+    base_array_layer: 0,
+    layer_count: 1,
+};
+
+/// Resolved background pipeline compilation policy (`PolicyId::AsyncPipelineCompile`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AsyncPipelineCompileMode {
+    /// Synchronous compilation on the calling thread (`async_pipeline_compile=off`).
+    #[default]
+    Off,
+    /// Background prewarm on bounded worker threads with per-key condvar wait (`async_pipeline_compile=graphics`).
+    Graphics,
+}
+
+impl AsyncPipelineCompileMode {
+    /// Resolves [`AsyncPipelineCompileMode`] from an immutable [`PolicySet`] snapshot.
+    #[must_use]
+    pub fn from_policy_set(policies: &PolicySet) -> Self {
+        if policies.mode_name(PolicyId::AsyncPipelineCompile) == "graphics" {
+            Self::Graphics
+        } else {
+            Self::Off
+        }
+    }
+}
+
+/// Supported primitive topologies for Maxwell 3D draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Maxwell3dTopology {
+    PointList,
+    LineList,
+    TriangleList,
+    TriangleStrip,
+}
+
+impl Maxwell3dTopology {
+    /// Decodes a Maxwell 3D `Begin.PrimitiveTopology` raw nibble (`NV9097_BEGIN_OP_*`).
+    pub const fn from_maxwell_raw(raw: u32) -> Res<Self> {
+        match raw {
+            0x1 => Ok(Self::PointList),
+            0x2 => Ok(Self::LineList),
+            0x4 => Ok(Self::TriangleList),
+            0x5 => Ok(Self::TriangleStrip),
+            _ => Err(E::UnsupportedPacket("unsupported_maxwell_topology")),
+        }
+    }
+
+    pub(crate) const fn to_vk(self) -> vk::PrimitiveTopology {
+        match self {
+            Self::PointList => vk::PrimitiveTopology::POINT_LIST,
+            Self::LineList => vk::PrimitiveTopology::LINE_LIST,
+            Self::TriangleList => vk::PrimitiveTopology::TRIANGLE_LIST,
+            Self::TriangleStrip => vk::PrimitiveTopology::TRIANGLE_STRIP,
+        }
+    }
+}
+
+/// Vertex attribute formats supported by Maxwell 3D `ALD` generic inputs (`vec4<f32>` in SPIR-V).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Maxwell3dVertexFormat {
+    Float2,
+    Float3,
+    Float4,
+}
+
+impl Maxwell3dVertexFormat {
+    /// Byte size of one vertex attribute element.
+    #[must_use]
+    pub const fn byte_size(self) -> u32 {
+        match self {
+            Self::Float2 => 8,
+            Self::Float3 => 12,
+            Self::Float4 => 16,
+        }
+    }
+
+    pub(crate) const fn to_vk(self) -> vk::Format {
+        match self {
+            Self::Float2 => vk::Format::R32G32_SFLOAT,
+            Self::Float3 => vk::Format::R32G32B32_SFLOAT,
+            Self::Float4 => vk::Format::R32G32B32A32_SFLOAT,
+        }
+    }
+}
+
+/// Single vertex attribute mapping to `viberden-shader` `ALD` `Generic(location)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dVertexAttribute {
+    pub location: u32,
+    pub format: Maxwell3dVertexFormat,
+    pub offset: u32,
+}
+
+/// Vertex buffer layout for binding 0 (enters [`Maxwell3dPipelineKey`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Maxwell3dVertexLayout {
+    pub stride: u32,
+    pub attributes: Vec<Maxwell3dVertexAttribute>,
+}
+
+impl Maxwell3dVertexLayout {
+    /// Validates stride, attribute bounds, and unique attribute locations.
+    pub fn validate(&self) -> Res<()> {
+        if self.stride == 0 && !self.attributes.is_empty() {
+            return Err(E::RecorderStateViolation("vertex_layout_zero_stride"));
+        }
+        let mut seen = HashSet::with_capacity(self.attributes.len());
+        for attr in &self.attributes {
+            if !seen.insert(attr.location) {
+                return Err(E::RecorderStateViolation("duplicate_vertex_attr_location"));
+            }
+            let end = attr
+                .offset
+                .checked_add(attr.format.byte_size())
+                .ok_or(E::RecorderStateViolation("vertex_attr_offset_overflow"))?;
+            if end > self.stride {
+                return Err(E::RecorderStateViolation("vertex_attr_exceeds_stride"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Index buffer element width for [`Maxwell3dVkSession::draw_indexed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Maxwell3dIndexType {
+    U16,
+    U32,
+}
+
+impl Maxwell3dIndexType {
+    #[must_use]
+    pub const fn byte_size(self) -> u64 {
+        match self {
+            Self::U16 => 2,
+            Self::U32 => 4,
+        }
+    }
+
+    const fn to_vk(self) -> vk::IndexType {
+        match self {
+            Self::U16 => vk::IndexType::UINT16,
+            Self::U32 => vk::IndexType::UINT32,
+        }
+    }
+}
+
+/// Viewport state for a Maxwell 3D draw.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Maxwell3dViewport {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub min_depth: f32,
+    pub max_depth: f32,
+}
+
+impl Maxwell3dViewport {
+    /// Full-target viewport covering `0..width`, `0..height`, depth `0.0..1.0`.
+    pub fn full_target(width: u32, height: u32) -> Res<Self> {
+        let to_f = |v: u32| {
+            u16::try_from(v)
+                .map(f32::from)
+                .map_err(|_| E::RecorderStateViolation("viewport_exceeds_u16_max"))
+        };
+        Ok(Self {
+            x: 0.0,
+            y: 0.0,
+            width: to_f(width)?,
+            height: to_f(height)?,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        })
+    }
+
+    fn to_vk(self) -> Res<vk::Viewport> {
+        if !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.width.is_finite()
+            || !self.height.is_finite()
+            || !self.min_depth.is_finite()
+            || !self.max_depth.is_finite()
+            || self.width <= 0.0
+            || self.height <= 0.0
+        {
+            return Err(E::RecorderStateViolation("invalid_viewport"));
+        }
+        Ok(vk::Viewport {
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+            min_depth: self.min_depth,
+            max_depth: self.max_depth,
+        })
+    }
+}
+
+/// Scissor rectangle for a Maxwell 3D draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dScissor {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Maxwell3dScissor {
+    /// Full-target scissor covering `(0, 0, width, height)`.
+    #[must_use]
+    pub const fn full_target(width: u32, height: u32) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    const fn to_vk(self) -> Res<vk::Rect2D> {
+        if self.x < 0 || self.y < 0 || self.width == 0 || self.height == 0 {
+            return Err(E::RecorderStateViolation("invalid_scissor"));
+        }
+        Ok(vk::Rect2D {
+            offset: vk::Offset2D {
+                x: self.x,
+                y: self.y,
+            },
+            extent: vk::Extent2D {
+                width: self.width,
+                height: self.height,
+            },
+        })
+    }
+}
+
+/// Content-addressed pipeline cache key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Maxwell3dPipelineKey {
+    pub vs_cache_key: ShaderCacheKey,
+    pub fs_cache_key: ShaderCacheKey,
+    pub target_format: PixelFormat,
+    pub topology: Maxwell3dTopology,
+    pub vertex_layout: Maxwell3dVertexLayout,
+}
+
+/// Owned compilation request suitable for synchronous or background pipeline compilation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineCompileRequest {
+    pub vs_bytecode: Vec<u8>,
+    pub fs_bytecode: Vec<u8>,
+    pub topology: Maxwell3dTopology,
+    pub vertex_layout: Maxwell3dVertexLayout,
+}
+
+/// Borrowed draw descriptor for `draw_arrays` and `draw_indexed`.
+#[derive(Debug, Clone, Copy)]
+pub struct Maxwell3dDrawDesc<'a> {
+    pub vs_bytecode: &'a [u8],
+    pub fs_bytecode: &'a [u8],
+    pub topology: Maxwell3dTopology,
+    pub vertex_layout: &'a Maxwell3dVertexLayout,
+    pub vertex_data: &'a [u8],
+    pub cbufs: &'a [(u32, &'a [u8])],
+    pub viewport: Maxwell3dViewport,
+    pub scissor: Maxwell3dScissor,
+}
+
+/// Configuration for creating a [`Maxwell3dVkSession`].
+#[derive(Debug, Clone)]
+pub struct Maxwell3dSessionConfig {
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub translate_config: TranslateConfig,
+    pub async_compile: AsyncPipelineCompileMode,
+    pub worker_threads: usize,
+    pub initial_pipeline_cache: Option<Vec<u8>>,
+}
+
+impl Maxwell3dSessionConfig {
+    /// Builds a session config from an immutable [`PolicySet`] snapshot.
+    #[must_use]
+    pub fn from_policy_set(
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        policies: &PolicySet,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            format,
+            translate_config: TranslateConfig::from_policy_set(
+                policies,
+                ShaderDeviceCaps::default(),
+            ),
+            async_compile: AsyncPipelineCompileMode::from_policy_set(policies),
+            worker_threads: 2,
+            initial_pipeline_cache: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CbufBindingSpec {
+    pub(crate) binding: u32,
+    pub(crate) stage_flags: vk::ShaderStageFlags,
+    pub(crate) min_bytes: u64,
+}
+
+/// Compiled Vulkan graphics pipeline + layouts + merged descriptor set 0 cbuf specs.
+pub struct Maxwell3dVkPipeline {
+    pub(crate) pipeline: vk::Pipeline,
+    pub(crate) pipeline_layout: vk::PipelineLayout,
+    pub(crate) descriptor_set_layout: vk::DescriptorSetLayout,
+    pub(crate) cbuf_bindings: Vec<CbufBindingSpec>,
+}
+
+impl fmt::Debug for Maxwell3dVkPipeline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Maxwell3dVkPipeline")
+            .field("cbuf_count", &self.cbuf_bindings.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Maxwell3dVkPipeline {
+    pub(crate) fn destroy(&self, dev: &ash::Device) {
+        if self.pipeline != vk::Pipeline::null() {
+            // SAFETY: Caller ensures GPU work referencing `self.pipeline` has completed.
+            unsafe { dev.destroy_pipeline(self.pipeline, None) };
+        }
+        if self.pipeline_layout != vk::PipelineLayout::null() {
+            // SAFETY: `self.pipeline` is destroyed and `self.pipeline_layout` belongs to `dev`.
+            unsafe { dev.destroy_pipeline_layout(self.pipeline_layout, None) };
+        }
+        if self.descriptor_set_layout != vk::DescriptorSetLayout::null() {
+            // SAFETY: `self.pipeline_layout` is destroyed and `self.descriptor_set_layout` belongs to `dev`.
+            unsafe { dev.destroy_descriptor_set_layout(self.descriptor_set_layout, None) };
+        }
+    }
+}
+
+struct MaxwellColorTarget {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    vk_format: vk::Format,
+    layout: Lay,
+    initialized: bool,
+}
+
+impl MaxwellColorTarget {
+    fn create(ctx: &VkHeadlessContext, width: u32, height: u32, format: PixelFormat) -> Res<Self> {
+        let vk_format = map_target_format(format)?;
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT.bitor(vk::ImageUsageFlags::TRANSFER_SRC);
+        let (image, memory) = create_2d_image_and_mem(ctx, width, height, vk_format, usage)?;
+        let (_, dev) = dev_handles(ctx)?;
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk_format)
+            .subresource_range(COLOR_RANGE);
+        // SAFETY: `image` is bound to valid device memory on `dev`.
+        let view = match unsafe { dev.create_image_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(e) => {
+                // SAFETY: View creation failed; `image` is unreferenced.
+                unsafe { dev.destroy_image(image, None) };
+                // SAFETY: `image` is destroyed; `memory` belongs to `dev`.
+                unsafe { dev.free_memory(memory, None) };
+                return Err(vk_err("vkCreateImageView", e));
+            }
+        };
+        Ok(Self {
+            image,
+            memory,
+            view,
+            width,
+            height,
+            format,
+            vk_format,
+            layout: Lay::UNDEFINED,
+            initialized: false,
+        })
+    }
+
+    fn destroy(self, dev: &ash::Device) {
+        // SAFETY: Caller ensures GPU work referencing `self.view` has completed.
+        unsafe { dev.destroy_image_view(self.view, None) };
+        // SAFETY: `self.view` is destroyed and no GPU work references `self.image`.
+        unsafe { dev.destroy_image(self.image, None) };
+        // SAFETY: `self.image` is destroyed and `self.memory` belongs to `dev`.
+        unsafe { dev.free_memory(self.memory, None) };
+    }
+}
+
+struct DrawTransient {
+    vb: Option<VkBufferEntry>,
+    ib: Option<VkBufferEntry>,
+    ubos: Vec<VkBufferEntry>,
+    desc_pool: vk::DescriptorPool,
+}
+
+impl DrawTransient {
+    const fn empty() -> Self {
+        Self {
+            vb: None,
+            ib: None,
+            ubos: Vec::new(),
+            desc_pool: vk::DescriptorPool::null(),
+        }
+    }
+
+    fn destroy(self, ctx: &VkHeadlessContext) {
+        if self.desc_pool != vk::DescriptorPool::null()
+            && let Ok((_, dev)) = dev_handles(ctx)
+        {
+            // SAFETY: Caller ensures GPU work referencing descriptor sets in `self.desc_pool` has completed.
+            unsafe { dev.destroy_descriptor_pool(self.desc_pool, None) };
+        }
+        for ubo in self.ubos {
+            ubo.destroy(ctx);
+        }
+        if let Some(ib) = self.ib {
+            ib.destroy(ctx);
+        }
+        if let Some(vb) = self.vb {
+            vb.destroy(ctx);
+        }
+    }
+}
+
+pub(crate) const fn map_target_format(format: PixelFormat) -> Res<vk::Format> {
+    match format {
+        PixelFormat::Rgba8Unorm => Ok(vk::Format::R8G8B8A8_UNORM),
+        PixelFormat::Bgra8Unorm => Ok(vk::Format::B8G8R8A8_UNORM),
+        _ => Err(E::UnsupportedSwapchainFormat(format)),
+    }
+}
+
+fn cbuf_min_bytes(max_byte_offset: u32) -> u64 {
+    let vec4_count = u64::from(max_byte_offset / 16).saturating_add(1);
+    vec4_count.saturating_mul(16)
+}
+
+pub(crate) fn merge_cbuf_bindings(
+    vs_cbufs: &[CbufBinding],
+    fs_cbufs: &[CbufBinding],
+) -> Vec<CbufBindingSpec> {
+    let mut merged: BTreeMap<u32, (vk::ShaderStageFlags, u64)> = BTreeMap::new();
+    for c in vs_cbufs {
+        let min_b = cbuf_min_bytes(c.max_byte_offset);
+        merged
+            .entry(c.binding)
+            .and_modify(|(stages, sz)| {
+                *stages = stages.bitor(vk::ShaderStageFlags::VERTEX);
+                *sz = (*sz).max(min_b);
+            })
+            .or_insert((vk::ShaderStageFlags::VERTEX, min_b));
+    }
+    for c in fs_cbufs {
+        let min_b = cbuf_min_bytes(c.max_byte_offset);
+        merged
+            .entry(c.binding)
+            .and_modify(|(stages, sz)| {
+                *stages = stages.bitor(vk::ShaderStageFlags::FRAGMENT);
+                *sz = (*sz).max(min_b);
+            })
+            .or_insert((vk::ShaderStageFlags::FRAGMENT, min_b));
+    }
+    merged
+        .into_iter()
+        .map(|(binding, (stage_flags, min_bytes))| CbufBindingSpec {
+            binding,
+            stage_flags,
+            min_bytes,
+        })
+        .collect()
+}
+
+pub(crate) fn compute_shader_cache_key(
+    header_and_code: &[u8],
+    expected_stage: ShaderStage,
+    config: &TranslateConfig,
+) -> Res<ShaderCacheKey> {
+    let header = MaxwellHeader::parse(header_and_code).map_err(E::Shader)?;
+    if header.stage != expected_stage {
+        return Err(E::Shader(ShaderError::UnsupportedStage(header.stage)));
+    }
+    let code = header_and_code
+        .get(MAXWELL_HEADER_BYTES..)
+        .ok_or(E::Shader(ShaderError::TruncatedStream {
+            expected_min: MAXWELL_HEADER_BYTES,
+            actual: header_and_code.len(),
+        }))?;
+    Ok(ShaderCacheKey::compute(
+        code,
+        header.stage,
+        &header.raw,
+        config.translate_policy_bits,
+        config.unknown_opcode_policy,
+        TRANSLATOR_REVISION,
+        &config.device_caps,
+    ))
+}
+
+pub(crate) fn compute_pipeline_key(
+    vs_bytecode: &[u8],
+    fs_bytecode: &[u8],
+    target_format: PixelFormat,
+    topology: Maxwell3dTopology,
+    vertex_layout: &Maxwell3dVertexLayout,
+    translate_config: &TranslateConfig,
+) -> Res<Maxwell3dPipelineKey> {
+    map_target_format(target_format)?;
+    vertex_layout.validate()?;
+    let vs_cache_key =
+        compute_shader_cache_key(vs_bytecode, ShaderStage::Vertex, translate_config)?;
+    let fs_cache_key =
+        compute_shader_cache_key(fs_bytecode, ShaderStage::Fragment, translate_config)?;
+    Ok(Maxwell3dPipelineKey {
+        vs_cache_key,
+        fs_cache_key,
+        target_format,
+        topology,
+        vertex_layout: vertex_layout.clone(),
+    })
+}
+
+fn create_shader_module(dev: &ash::Device, words: &[u32]) -> Res<vk::ShaderModule> {
+    validate_spirv_words(words)?;
+    let info = vk::ShaderModuleCreateInfo::default().code(words);
+    // SAFETY: `dev` is live and `words` is a validated aligned SPIR-V 1.3 slice.
+    unsafe { dev.create_shader_module(&info, None) }.map_err(|e| vk_err("vkCreateShaderModule", e))
+}
+
+pub(crate) struct CompilePipelineInputs<'a> {
+    pub(crate) vs_bytecode: &'a [u8],
+    pub(crate) fs_bytecode: &'a [u8],
+    pub(crate) target_format: PixelFormat,
+    pub(crate) topology: Maxwell3dTopology,
+    pub(crate) vertex_layout: &'a Maxwell3dVertexLayout,
+    pub(crate) translate_config: &'a TranslateConfig,
+}
+
+/// Compiles Maxwell VS + FS bytecode to SPIR-V 1.3 and builds a Vulkan graphics pipeline
+/// completely outside any cache lock (`docs/architecture.md` §8.3, §8.6.1).
+pub(crate) fn compile_maxwell_pipeline_unlocked(
+    dev: &ash::Device,
+    vk_pipeline_cache: vk::PipelineCache,
+    inputs: &CompilePipelineInputs<'_>,
+) -> Res<Maxwell3dVkPipeline> {
+    let vk_format = map_target_format(inputs.target_format)?;
+    inputs.vertex_layout.validate()?;
+
+    let vs_res = translate_maxwell_to_spirv(inputs.vs_bytecode, inputs.translate_config)
+        .map_err(E::Shader)?;
+    if vs_res.stage != ShaderStage::Vertex {
+        return Err(E::Shader(ShaderError::UnsupportedStage(vs_res.stage)));
+    }
+    validate_spirv_structure(&vs_res.spirv).map_err(E::Shader)?;
+
+    let fs_res = translate_maxwell_to_spirv(inputs.fs_bytecode, inputs.translate_config)
+        .map_err(E::Shader)?;
+    if fs_res.stage != ShaderStage::Fragment {
+        return Err(E::Shader(ShaderError::UnsupportedStage(fs_res.stage)));
+    }
+    validate_spirv_structure(&fs_res.spirv).map_err(E::Shader)?;
+
+    let cbuf_bindings = merge_cbuf_bindings(&vs_res.resources.cbufs, &fs_res.resources.cbufs);
+    let desc_set_layout = if cbuf_bindings.is_empty() {
+        vk::DescriptorSetLayout::null()
+    } else {
+        let vk_bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = cbuf_bindings
+            .iter()
+            .map(|spec| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(spec.binding)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(spec.stage_flags)
+            })
+            .collect();
+        let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&vk_bindings);
+        // SAFETY: `dev` is live and `vk_bindings` lives across `vkCreateDescriptorSetLayout`.
+        unsafe { dev.create_descriptor_set_layout(&dsl_info, None) }
+            .map_err(|e| vk_err("vkCreateDescriptorSetLayout", e))?
+    };
+
+    let set_layouts = if desc_set_layout == vk::DescriptorSetLayout::null() {
+        Vec::new()
+    } else {
+        vec![desc_set_layout]
+    };
+    let pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+    // SAFETY: `dev` is live and `set_layouts` contains only valid layouts created on `dev`.
+    let pipeline_layout = match unsafe { dev.create_pipeline_layout(&pl_info, None) } {
+        Ok(pl) => pl,
+        Err(e) => {
+            if desc_set_layout != vk::DescriptorSetLayout::null() {
+                // SAFETY: Pipeline layout creation failed; `desc_set_layout` is unreferenced.
+                unsafe { dev.destroy_descriptor_set_layout(desc_set_layout, None) };
+            }
+            return Err(vk_err("vkCreatePipelineLayout", e));
+        }
+    };
+
+    let vert_mod = match create_shader_module(dev, &vs_res.spirv) {
+        Ok(m) => m,
+        Err(e) => {
+            destroy_layouts(dev, pipeline_layout, desc_set_layout);
+            return Err(e);
+        }
+    };
+    let frag_mod = match create_shader_module(dev, &fs_res.spirv) {
+        Ok(m) => m,
+        Err(e) => {
+            // SAFETY: Fragment shader creation failed; `vert_mod` is unreferenced.
+            unsafe { dev.destroy_shader_module(vert_mod, None) };
+            destroy_layouts(dev, pipeline_layout, desc_set_layout);
+            return Err(e);
+        }
+    };
+
+    let pipe_res = build_graphics_pipeline(
+        dev,
+        vk_pipeline_cache,
+        pipeline_layout,
+        vert_mod,
+        frag_mod,
+        vk_format,
+        inputs.topology,
+        inputs.vertex_layout,
+    );
+    // SAFETY: Shader modules may be destroyed immediately after `vkCreateGraphicsPipelines`.
+    unsafe { dev.destroy_shader_module(frag_mod, None) };
+    // SAFETY: Shader modules may be destroyed immediately after `vkCreateGraphicsPipelines`.
+    unsafe { dev.destroy_shader_module(vert_mod, None) };
+
+    let pipeline = match pipe_res {
+        Ok(p) => p,
+        Err(e) => {
+            destroy_layouts(dev, pipeline_layout, desc_set_layout);
+            return Err(e);
+        }
+    };
+
+    Ok(Maxwell3dVkPipeline {
+        pipeline,
+        pipeline_layout,
+        descriptor_set_layout: desc_set_layout,
+        cbuf_bindings,
+    })
+}
+
+fn destroy_layouts(
+    dev: &ash::Device,
+    pipeline_layout: vk::PipelineLayout,
+    desc_set_layout: vk::DescriptorSetLayout,
+) {
+    if pipeline_layout != vk::PipelineLayout::null() {
+        // SAFETY: No pipeline references `pipeline_layout`.
+        unsafe { dev.destroy_pipeline_layout(pipeline_layout, None) };
+    }
+    if desc_set_layout != vk::DescriptorSetLayout::null() {
+        // SAFETY: `pipeline_layout` is destroyed; `desc_set_layout` is unreferenced.
+        unsafe { dev.destroy_descriptor_set_layout(desc_set_layout, None) };
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper groups validated Vulkan graphics pipeline creation inputs"
+)]
+fn build_graphics_pipeline(
+    dev: &ash::Device,
+    vk_pipeline_cache: vk::PipelineCache,
+    layout: vk::PipelineLayout,
+    vert_mod: vk::ShaderModule,
+    frag_mod: vk::ShaderModule,
+    vk_format: vk::Format,
+    topology: Maxwell3dTopology,
+    vertex_layout: &Maxwell3dVertexLayout,
+) -> Res<vk::Pipeline> {
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vert_mod)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(frag_mod)
+            .name(c"main"),
+    ];
+    let bindings: Vec<vk::VertexInputBindingDescription> = if vertex_layout.attributes.is_empty() {
+        Vec::new()
+    } else {
+        vec![
+            vk::VertexInputBindingDescription::default()
+                .binding(0)
+                .stride(vertex_layout.stride)
+                .input_rate(vk::VertexInputRate::VERTEX),
+        ]
+    };
+    let attrs: Vec<vk::VertexInputAttributeDescription> = vertex_layout
+        .attributes
+        .iter()
+        .map(|a| {
+            vk::VertexInputAttributeDescription::default()
+                .location(a.location)
+                .binding(0)
+                .format(a.format.to_vk())
+                .offset(a.offset)
+        })
+        .collect();
+    let vi = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&bindings)
+        .vertex_attribute_descriptions(&attrs);
+    let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology.to_vk());
+    let vp = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rs = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let ms = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let blend_att = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)
+        .blend_enable(false)];
+    let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+    let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+    let color_fmts = [vk_format];
+    let mut rendering =
+        vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_fmts);
+    let gp = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vi)
+        .input_assembly_state(&ia)
+        .viewport_state(&vp)
+        .rasterization_state(&rs)
+        .multisample_state(&ms)
+        .color_blend_state(&cb)
+        .dynamic_state(&ds)
+        .layout(layout)
+        .push_next(&mut rendering);
+    // SAFETY: `dev` has `dynamicRendering` enabled, `vk_pipeline_cache` is internally synchronized
+    // per Vulkan 1.3 spec, and all referenced slices/structs live across `vkCreateGraphicsPipelines`.
+    let pipes = unsafe {
+        dev.create_graphics_pipelines(vk_pipeline_cache, std::slice::from_ref(&gp), None)
+    }
+    .map_err(|(_, e)| vk_err("vkCreateGraphicsPipelines", e))?;
+    pipes.first().copied().ok_or_else(|| {
+        vk_err(
+            "vkCreateGraphicsPipelines",
+            vk::Result::ERROR_INITIALIZATION_FAILED,
+        )
+    })
+}
+
+fn create_vk_pipeline_cache(
+    dev: &ash::Device,
+    initial_data: Option<&[u8]>,
+) -> Res<vk::PipelineCache> {
+    let mut info = vk::PipelineCacheCreateInfo::default();
+    if let Some(bytes) = initial_data
+        && !bytes.is_empty()
+    {
+        info = info.initial_data(bytes);
+    }
+    // SAFETY: `dev` is live and `initial_data` (if present) stays alive across `vkCreatePipelineCache`.
+    unsafe { dev.create_pipeline_cache(&info, None) }
+        .map_err(|e| vk_err("vkCreatePipelineCache", e))
+}
+
+fn validate_vertex_bounds(
+    vertex_layout: &Maxwell3dVertexLayout,
+    vertex_data_len: usize,
+    first_vertex: u32,
+    vertex_count: u32,
+) -> Res<()> {
+    if vertex_count == 0 {
+        return Err(E::RecorderStateViolation("draw_zero_vertices"));
+    }
+    if vertex_layout.attributes.is_empty() {
+        return Ok(());
+    }
+    let oob = || E::RecorderStateViolation("draw_vertex_buffer_oob");
+    let end_v = u64::from(first_vertex)
+        .checked_add(u64::from(vertex_count))
+        .ok_or_else(oob)?;
+    let required = end_v
+        .checked_mul(u64::from(vertex_layout.stride))
+        .ok_or_else(oob)?;
+    let actual = u64::try_from(vertex_data_len).map_err(|_| oob())?;
+    if required > actual {
+        return Err(oob());
+    }
+    Ok(())
+}
+
+fn validate_index_bounds(
+    indices_len: usize,
+    index_type: Maxwell3dIndexType,
+    first_index: u32,
+    index_count: u32,
+) -> Res<()> {
+    if index_count == 0 {
+        return Err(E::RecorderStateViolation("draw_zero_indices"));
+    }
+    let oob = || E::RecorderStateViolation("draw_index_buffer_oob");
+    let end_idx = u64::from(first_index)
+        .checked_add(u64::from(index_count))
+        .ok_or_else(oob)?;
+    let required = end_idx
+        .checked_mul(index_type.byte_size())
+        .ok_or_else(oob)?;
+    let actual = u64::try_from(indices_len).map_err(|_| oob())?;
+    if required > actual {
+        return Err(oob());
+    }
+    Ok(())
+}
+
+fn prepare_cbuf_descriptors(
+    ctx: &VkHeadlessContext,
+    dev: &ash::Device,
+    pipe: &Maxwell3dVkPipeline,
+    cbufs: &[(u32, &[u8])],
+    transient: &mut DrawTransient,
+) -> Res<Option<vk::DescriptorSet>> {
+    if pipe.cbuf_bindings.is_empty() {
+        return Ok(None);
+    }
+    let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+    let mut provided: BTreeMap<u32, &[u8]> = BTreeMap::new();
+    for &(binding, bytes) in cbufs {
+        provided.insert(binding, bytes);
+    }
+
+    let mut buffer_infos = Vec::with_capacity(pipe.cbuf_bindings.len());
+    for spec in &pipe.cbuf_bindings {
+        let data = provided
+            .get(&spec.binding)
+            .copied()
+            .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
+        let data_len = u64::try_from(data.len())
+            .map_err(|_| E::RecorderStateViolation("cbuf_size_overflow"))?;
+        if data_len < spec.min_bytes {
+            return Err(E::RecorderStateViolation("cbuf_buffer_too_small"));
+        }
+        let ubo = VkBufferEntry::create(ctx, data_len, BufUse::UNIFORM_BUFFER, host_flags, false)?;
+        if let Err(e) = ubo.write_host(ctx, data) {
+            ubo.destroy(ctx);
+            return Err(e);
+        }
+        let info = vk::DescriptorBufferInfo::default()
+            .buffer(ubo.buffer)
+            .offset(0)
+            .range(data_len);
+        transient.ubos.push(ubo);
+        buffer_infos.push((spec.binding, info));
+    }
+
+    let desc_count = u32::try_from(pipe.cbuf_bindings.len())
+        .map_err(|_| E::RecorderStateViolation("cbuf_count_overflow"))?;
+    let pool_sizes = [vk::DescriptorPoolSize::default()
+        .ty(vk::DescriptorType::UNIFORM_BUFFER)
+        .descriptor_count(desc_count)];
+    let pool_info = vk::DescriptorPoolCreateInfo::default()
+        .max_sets(1)
+        .pool_sizes(&pool_sizes);
+    // SAFETY: `dev` is live and `pool_sizes` lives across `vkCreateDescriptorPool`.
+    let pool = unsafe { dev.create_descriptor_pool(&pool_info, None) }
+        .map_err(|e| vk_err("vkCreateDescriptorPool", e))?;
+    transient.desc_pool = pool;
+
+    let set_layouts = [pipe.descriptor_set_layout];
+    let alloc_info = vk::DescriptorSetAllocateInfo::default()
+        .descriptor_pool(pool)
+        .set_layouts(&set_layouts);
+    // SAFETY: `dev`, `pool`, and `pipe.descriptor_set_layout` are valid handles.
+    let sets = unsafe { dev.allocate_descriptor_sets(&alloc_info) }
+        .map_err(|e| vk_err("vkAllocateDescriptorSets", e))?;
+    let desc_set = sets.first().copied().ok_or_else(|| {
+        vk_err(
+            "vkAllocateDescriptorSets",
+            vk::Result::ERROR_INITIALIZATION_FAILED,
+        )
+    })?;
+
+    let writes: Vec<vk::WriteDescriptorSet<'_>> = buffer_infos
+        .iter()
+        .map(|(binding, buf_info)| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(desc_set)
+                .dst_binding(*binding)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(std::slice::from_ref(buf_info))
+        })
+        .collect();
+    // SAFETY: `desc_set` and all referenced UBO buffers are valid and not in use by the GPU.
+    unsafe { dev.update_descriptor_sets(&writes, &[]) };
+    Ok(Some(desc_set))
+}
+
+#[derive(Clone, Copy)]
+enum DrawKind<'a> {
+    Arrays {
+        vertex_count: u32,
+        first_vertex: u32,
+    },
+    Indexed {
+        indices: &'a [u8],
+        index_type: Maxwell3dIndexType,
+        index_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
+    },
+}
+
+const fn finished_err() -> E {
+    vk_err("maxwell_session_finished", vk::Result::ERROR_DEVICE_LOST)
+}
+
+/// Single-owner Vulkan 1.3 Maxwell 3D offscreen rendering session consuming `viberden-shader` SPIR-V.
+pub struct Maxwell3dVkSession {
+    context: Option<VkHeadlessContext>,
+    target: Option<MaxwellColorTarget>,
+    vk_pipeline_cache: vk::PipelineCache,
+    translate_config: TranslateConfig,
+    pipelines: Mutex<HashMap<Maxwell3dPipelineKey, Arc<Maxwell3dVkPipeline>>>,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
+    fence_seq: GpuFenceSeq,
+    _not_send_or_sync: PhantomData<*const ()>,
+}
+
+impl Maxwell3dVkSession {
+    /// Creates a new Maxwell 3D Vulkan session owning `context` and an offscreen color target.
+    pub fn new(context: VkHeadlessContext, config: &Maxwell3dSessionConfig) -> Res<Self> {
+        let target =
+            MaxwellColorTarget::create(&context, config.width, config.height, config.format)?;
+        let (_, dev) = dev_handles(&context)?;
+        let vk_pipeline_cache =
+            match create_vk_pipeline_cache(dev, config.initial_pipeline_cache.as_deref()) {
+                Ok(c) => c,
+                Err(e) => {
+                    target.destroy(dev);
+                    return Err(e);
+                }
+            };
+        Ok(Self {
+            context: Some(context),
+            target: Some(target),
+            vk_pipeline_cache,
+            translate_config: config.translate_config,
+            pipelines: Mutex::new(HashMap::new()),
+            cache_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
+            fence_seq: GpuFenceSeq::ZERO,
+            _not_send_or_sync: PhantomData,
+        })
+    }
+
+    #[must_use]
+    pub fn pipeline_cache_hits(&self) -> u64 {
+        self.cache_hits.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn pipeline_cache_misses(&self) -> u64 {
+        self.cache_misses.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn pipeline_cache_len(&self) -> usize {
+        self.pipelines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Exports the driver `VkPipelineCache` binary blob for future disk-cache persistence.
+    pub fn export_pipeline_cache_bytes(&self) -> Res<Vec<u8>> {
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (_, dev) = dev_handles(ctx)?;
+        // SAFETY: `dev` and `self.vk_pipeline_cache` are live handles.
+        unsafe { dev.get_pipeline_cache_data(self.vk_pipeline_cache) }
+            .map_err(|e| vk_err("vkGetPipelineCacheData", e))
+    }
+
+    /// Returns a snapshot of Vulkan Validation Layer counts and messages.
+    pub fn validation_report(&self) -> Res<ValidationReport> {
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        Ok(ctx.validation_report())
+    }
+
+    fn get_or_compile_pipeline(
+        &self,
+        vs_bytecode: &[u8],
+        fs_bytecode: &[u8],
+        topology: Maxwell3dTopology,
+        vertex_layout: &Maxwell3dVertexLayout,
+    ) -> Res<Arc<Maxwell3dVkPipeline>> {
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let target = self.target.as_ref().ok_or_else(finished_err)?;
+        let key = compute_pipeline_key(
+            vs_bytecode,
+            fs_bytecode,
+            target.format,
+            topology,
+            vertex_layout,
+            &self.translate_config,
+        )?;
+        {
+            let guard = self
+                .pipelines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = guard.get(&key) {
+                self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(Arc::clone(existing));
+            }
+        }
+        // Compile outside the cache mutex so no lock is ever held across translation or driver compile.
+        let (_, dev) = dev_handles(ctx)?;
+        let compiled = Arc::new(compile_maxwell_pipeline_unlocked(
+            dev,
+            self.vk_pipeline_cache,
+            &CompilePipelineInputs {
+                vs_bytecode,
+                fs_bytecode,
+                target_format: target.format,
+                topology,
+                vertex_layout,
+                translate_config: &self.translate_config,
+            },
+        )?);
+        let mut guard = self
+            .pipelines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = guard.get(&key) {
+            let existing = Arc::clone(existing);
+            drop(guard);
+            compiled.destroy(dev);
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(existing);
+        }
+        guard.insert(key, Arc::clone(&compiled));
+        drop(guard);
+        self.cache_misses.fetch_add(1, Ordering::Relaxed);
+        Ok(compiled)
+    }
+
+    fn begin_command_buffer(&self) -> Res<vk::CommandBuffer> {
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (h, dev) = dev_handles(ctx)?;
+        let cb = h.command_buffer;
+        // SAFETY: Previous command buffer submission completed on `self.fence_seq`.
+        unsafe { dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()) }
+            .map_err(|e| vk_err("vkResetCommandBuffer", e))?;
+        let begin_info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `cb` was reset above and belongs to `dev`.
+        unsafe { dev.begin_command_buffer(cb, &begin_info) }
+            .map_err(|e| vk_err("vkBeginCommandBuffer", e))?;
+        Ok(cb)
+    }
+
+    fn submit_and_wait(&mut self, cb: vk::CommandBuffer) -> Res<()> {
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (h, dev) = dev_handles(ctx)?;
+        // SAFETY: `cb` is recording outside any render pass.
+        unsafe { dev.end_command_buffer(cb) }.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
+        let next_val = self
+            .fence_seq
+            .get()
+            .checked_add(1)
+            .ok_or(E::FenceExhausted)?;
+        let next_fence = GpuFenceSeq::new(next_val);
+        let vals = [next_fence.get()];
+        let sems = [h.timeline_semaphore];
+        let cbs = [cb];
+        let mut tl = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals);
+        let sub = vk::SubmitInfo::default()
+            .command_buffers(&cbs)
+            .signal_semaphores(&sems)
+            .push_next(&mut tl);
+        // SAFETY: `cb` is executable and `h.timeline_semaphore` belongs to `dev`.
+        unsafe { dev.queue_submit(h.queue, &[sub], vk::Fence::null()) }
+            .map_err(|e| vk_err("vkQueueSubmit", e))?;
+        self.fence_seq = next_fence;
+        wait_timeline_semaphore_raw(dev, h.timeline_semaphore, next_fence)
+            .map_err(|e| vk_err("vkWaitSemaphores", e))
+    }
+
+    /// Clears the offscreen color target to `rgba` (`[r, g, b, a]` in `0.0..=1.0`).
+    pub fn clear_color(&mut self, rgba: [f32; 4]) -> Res<()> {
+        let cb = self.begin_command_buffer()?;
+        let (old_layout, image, view, width, height) = {
+            let t = self.target.as_ref().ok_or_else(finished_err)?;
+            (t.layout, t.image, t.view, t.width, t.height)
+        };
+        {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            cmd_image_barrier(dev, cb, image, old_layout, Lay::COLOR_ATTACHMENT_OPTIMAL)?;
+            let att = [vk::RenderingAttachmentInfo::default()
+                .image_view(view)
+                .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue {
+                    color: vk::ClearColorValue { float32: rgba },
+                })];
+            let area = vk::Rect2D::default().extent(vk::Extent2D { width, height });
+            let info = vk::RenderingInfo::default()
+                .render_area(area)
+                .layer_count(1)
+                .color_attachments(&att);
+            // SAFETY: `dev` has `dynamicRendering` enabled and `view` is in `COLOR_ATTACHMENT_OPTIMAL`.
+            unsafe { dev.cmd_begin_rendering(cb, &info) };
+            // SAFETY: Dynamic rendering pass was opened immediately above.
+            unsafe { dev.cmd_end_rendering(cb) };
+        }
+        self.submit_and_wait(cb)?;
+        if let Some(t) = self.target.as_mut() {
+            t.layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
+            t.initialized = true;
+        }
+        Ok(())
+    }
+
+    /// Executes a non-indexed Maxwell 3D draw (`vkCmdDraw`) into the offscreen color target.
+    pub fn draw_arrays(
+        &mut self,
+        desc: &Maxwell3dDrawDesc<'_>,
+        vertex_count: u32,
+        first_vertex: u32,
+    ) -> Res<()> {
+        self.draw_common(
+            desc,
+            DrawKind::Arrays {
+                vertex_count,
+                first_vertex,
+            },
+        )
+    }
+
+    /// Executes an indexed Maxwell 3D draw (`vkCmdDrawIndexed`) into the offscreen color target.
+    pub fn draw_indexed(
+        &mut self,
+        desc: &Maxwell3dDrawDesc<'_>,
+        indices: &[u8],
+        index_type: Maxwell3dIndexType,
+        index_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
+    ) -> Res<()> {
+        self.draw_common(
+            desc,
+            DrawKind::Indexed {
+                indices,
+                index_type,
+                index_count,
+                first_index,
+                vertex_offset,
+            },
+        )
+    }
+
+    fn draw_common(&mut self, desc: &Maxwell3dDrawDesc<'_>, kind: DrawKind<'_>) -> Res<()> {
+        let vk_vp = desc.viewport.to_vk()?;
+        let vk_sc = desc.scissor.to_vk()?;
+        desc.vertex_layout.validate()?;
+        match kind {
+            DrawKind::Arrays {
+                vertex_count,
+                first_vertex,
+            } => validate_vertex_bounds(
+                desc.vertex_layout,
+                desc.vertex_data.len(),
+                first_vertex,
+                vertex_count,
+            )?,
+            DrawKind::Indexed {
+                indices,
+                index_type,
+                index_count,
+                first_index,
+                ..
+            } => {
+                validate_index_bounds(indices.len(), index_type, first_index, index_count)?;
+                if !desc.vertex_layout.attributes.is_empty() && desc.vertex_data.is_empty() {
+                    return Err(E::RecorderStateViolation("draw_vertex_buffer_oob"));
+                }
+            }
+        }
+
+        let pipe = self.get_or_compile_pipeline(
+            desc.vs_bytecode,
+            desc.fs_bytecode,
+            desc.topology,
+            desc.vertex_layout,
+        )?;
+        let mut transient = DrawTransient::empty();
+        let draw_res =
+            self.execute_draw_with_transient(desc, kind, &pipe, vk_vp, vk_sc, &mut transient);
+        if let Some(ctx) = self.context.as_ref() {
+            transient.destroy(ctx);
+        }
+        draw_res
+    }
+
+    fn execute_draw_with_transient(
+        &mut self,
+        desc: &Maxwell3dDrawDesc<'_>,
+        kind: DrawKind<'_>,
+        pipe: &Maxwell3dVkPipeline,
+        vk_vp: vk::Viewport,
+        vk_sc: vk::Rect2D,
+        transient: &mut DrawTransient,
+    ) -> Res<()> {
+        let (old_layout, initialized, image, view, width, height) = {
+            let t = self.target.as_ref().ok_or_else(finished_err)?;
+            (t.layout, t.initialized, t.image, t.view, t.width, t.height)
+        };
+        if !initialized {
+            return Err(E::RecorderStateViolation("draw_uninitialized_target"));
+        }
+        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let desc_set = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            if !desc.vertex_layout.attributes.is_empty() {
+                let vb_len = u64::try_from(desc.vertex_data.len())
+                    .map_err(|_| E::RecorderStateViolation("draw_vertex_buffer_oob"))?;
+                let vb =
+                    VkBufferEntry::create(ctx, vb_len, BufUse::VERTEX_BUFFER, host_flags, false)?;
+                if let Err(e) = vb.write_host(ctx, desc.vertex_data) {
+                    vb.destroy(ctx);
+                    return Err(e);
+                }
+                transient.vb = Some(vb);
+            }
+            if let DrawKind::Indexed { indices, .. } = kind {
+                let ib_len = u64::try_from(indices.len())
+                    .map_err(|_| E::RecorderStateViolation("draw_index_buffer_oob"))?;
+                let ib =
+                    VkBufferEntry::create(ctx, ib_len, BufUse::INDEX_BUFFER, host_flags, false)?;
+                if let Err(e) = ib.write_host(ctx, indices) {
+                    ib.destroy(ctx);
+                    return Err(e);
+                }
+                transient.ib = Some(ib);
+            }
+            prepare_cbuf_descriptors(ctx, dev, pipe, desc.cbufs, transient)?
+        };
+
+        let cb = self.begin_command_buffer()?;
+        {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            cmd_image_barrier(dev, cb, image, old_layout, Lay::COLOR_ATTACHMENT_OPTIMAL)?;
+            let att = [vk::RenderingAttachmentInfo::default()
+                .image_view(view)
+                .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)];
+            let area = vk::Rect2D::default().extent(vk::Extent2D { width, height });
+            let info = vk::RenderingInfo::default()
+                .render_area(area)
+                .layer_count(1)
+                .color_attachments(&att);
+            // SAFETY: `dev` has `dynamicRendering` enabled and `view` is in `COLOR_ATTACHMENT_OPTIMAL`.
+            unsafe { dev.cmd_begin_rendering(cb, &info) };
+            // SAFETY: `cb` is inside dynamic rendering and `pipe.pipeline` belongs to `dev`.
+            unsafe { dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe.pipeline) };
+            // SAFETY: `cb` is recording and pipeline enables `DynamicState::VIEWPORT`.
+            unsafe { dev.cmd_set_viewport(cb, 0, &[vk_vp]) };
+            // SAFETY: `cb` is recording and pipeline enables `DynamicState::SCISSOR`.
+            unsafe { dev.cmd_set_scissor(cb, 0, &[vk_sc]) };
+            if let Some(set) = desc_set {
+                // SAFETY: `set` was allocated from `transient.desc_pool` matching `pipe.pipeline_layout`.
+                unsafe {
+                    dev.cmd_bind_descriptor_sets(
+                        cb,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        pipe.pipeline_layout,
+                        0,
+                        &[set],
+                        &[],
+                    );
+                }
+            }
+            if let Some(vb) = transient.vb.as_ref() {
+                // SAFETY: `vb.buffer` belongs to `dev` and covers the validated vertex range.
+                unsafe { dev.cmd_bind_vertex_buffers(cb, 0, &[vb.buffer], &[0]) };
+            }
+            match kind {
+                DrawKind::Arrays {
+                    vertex_count,
+                    first_vertex,
+                } => {
+                    // SAFETY: Pipeline, viewport, scissor, descriptors, and VB are bound inside rendering.
+                    unsafe { dev.cmd_draw(cb, vertex_count, 1, first_vertex, 0) };
+                }
+                DrawKind::Indexed {
+                    index_type,
+                    index_count,
+                    first_index,
+                    vertex_offset,
+                    ..
+                } => {
+                    let ib = transient
+                        .ib
+                        .as_ref()
+                        .ok_or(E::RecorderStateViolation("missing_index_buffer"))?;
+                    // SAFETY: `ib.buffer` belongs to `dev` and covers the validated index range.
+                    unsafe { dev.cmd_bind_index_buffer(cb, ib.buffer, 0, index_type.to_vk()) };
+                    // SAFETY: Pipeline, viewport, scissor, descriptors, VB, and IB are bound inside rendering.
+                    unsafe {
+                        dev.cmd_draw_indexed(cb, index_count, 1, first_index, vertex_offset, 0);
+                    }
+                }
+            }
+            // SAFETY: Dynamic rendering pass was opened in this function.
+            unsafe { dev.cmd_end_rendering(cb) };
+        }
+        self.submit_and_wait(cb)?;
+        if let Some(t) = self.target.as_mut() {
+            t.layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
+        }
+        Ok(())
+    }
+
+    /// Reads back the offscreen color target as tightly packed RGBA8 pixels (`width * height * 4`).
+    pub fn readback_rgba(&mut self) -> Res<Vec<u8>> {
+        let (old_layout, initialized, image, width, height, vk_format) = {
+            let t = self.target.as_ref().ok_or_else(finished_err)?;
+            (
+                t.layout,
+                t.initialized,
+                t.image,
+                t.width,
+                t.height,
+                t.vk_format,
+            )
+        };
+        if !initialized {
+            return Err(E::RecorderStateViolation("readback_uninitialized_target"));
+        }
+        let rb_err = || E::ReadbackError(String::from("readback_size_overflow"));
+        let rb_u64 = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(rb_err)?;
+        let rb_usize = usize::try_from(rb_u64).map_err(|_| rb_err())?;
+
+        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let staging = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            VkBufferEntry::create(ctx, rb_u64, BufUse::TRANSFER_DST, host_flags, false)?
+        };
+        let copy_res =
+            self.record_and_submit_readback(image, old_layout, width, height, &staging, rb_u64);
+        let read_res = match copy_res {
+            Ok(()) => {
+                if let Some(t) = self.target.as_mut() {
+                    t.layout = Lay::TRANSFER_SRC_OPTIMAL;
+                }
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                staging.read_host(ctx, rb_usize)
+            }
+            Err(e) => Err(e),
+        };
+        if let Some(ctx) = self.context.as_ref() {
+            staging.destroy(ctx);
+        }
+        let mut bytes = read_res?;
+        normalize_present_readback_rgba8(&mut bytes, vk_format)?;
+        Ok(bytes)
+    }
+
+    fn record_and_submit_readback(
+        &mut self,
+        image: vk::Image,
+        old_layout: Lay,
+        width: u32,
+        height: u32,
+        staging: &VkBufferEntry,
+        rb_u64: u64,
+    ) -> Res<()> {
+        let cb = self.begin_command_buffer()?;
+        {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            cmd_image_barrier(dev, cb, image, old_layout, Lay::TRANSFER_SRC_OPTIMAL)?;
+            let copy = [vk::BufferImageCopy {
+                image_subresource: COLOR_LAYERS,
+                image_extent: vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                },
+                ..Default::default()
+            }];
+            // SAFETY: `image` is in `TRANSFER_SRC_OPTIMAL` and `staging.size_bytes == rb_u64`.
+            unsafe {
+                dev.cmd_copy_image_to_buffer(
+                    cb,
+                    image,
+                    Lay::TRANSFER_SRC_OPTIMAL,
+                    staging.buffer,
+                    &copy,
+                );
+            }
+            let post_bar = [vk::BufferMemoryBarrier {
+                src_access_mask: Acc::TRANSFER_WRITE,
+                dst_access_mask: Acc::HOST_READ,
+                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                buffer: staging.buffer,
+                offset: 0,
+                size: rb_u64,
+                ..Default::default()
+            }];
+            // SAFETY: `cb` is outside a render pass; makes transfer write visible to host read.
+            unsafe {
+                dev.cmd_pipeline_barrier(
+                    cb,
+                    Stg::TRANSFER,
+                    Stg::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &post_bar,
+                    &[],
+                );
+            }
+        }
+        self.submit_and_wait(cb)
+    }
+
+    fn destroy_child_handles(&mut self) -> WaitOutcome {
+        let Some(ctx) = self.context.as_ref() else {
+            return WaitOutcome::Completed;
+        };
+        let Ok((_, dev)) = dev_handles(ctx) else {
+            return WaitOutcome::Completed;
+        };
+        // SAFETY: Single-owner shutdown drain before destroying cached pipelines, cache, and target.
+        let outcome = classify_wait_result("vkDeviceWaitIdle", unsafe { dev.device_wait_idle() });
+        if matches!(outcome, WaitOutcome::StillInFlight(_)) {
+            return outcome;
+        }
+        let cached: Vec<Arc<Maxwell3dVkPipeline>> = {
+            let mut guard = self
+                .pipelines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.drain().map(|(_, p)| p).collect()
+        };
+        for pipe in cached {
+            pipe.destroy(dev);
+        }
+        if self.vk_pipeline_cache != vk::PipelineCache::null() {
+            let cache = std::mem::replace(&mut self.vk_pipeline_cache, vk::PipelineCache::null());
+            // SAFETY: Device is idle and all pipelines have been destroyed.
+            unsafe { dev.destroy_pipeline_cache(cache, None) };
+        }
+        if let Some(target) = self.target.take() {
+            target.destroy(dev);
+        }
+        outcome
+    }
+
+    /// Destroys all Maxwell 3D handles, closes `VkHeadlessContext`, and fails closed on validation errors/leaks.
+    pub fn finish(mut self) -> Res<ValidationReport> {
+        let outcome = self.destroy_child_handles();
+        let mut ctx = self.context.take().ok_or_else(finished_err)?;
+        match outcome {
+            WaitOutcome::Completed => {
+                ctx.destroy_handles_after_idle();
+                ctx.finish()
+            }
+            WaitOutcome::DeviceLost => {
+                ctx.destroy_handles_after_idle();
+                Err(vk_err("vkDeviceWaitIdle", vk::Result::ERROR_DEVICE_LOST))
+            }
+            WaitOutcome::StillInFlight(err) => {
+                ctx.abandon_in_flight();
+                Err(err)
+            }
+        }
+    }
+}
+
+impl fmt::Debug for Maxwell3dVkSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Maxwell3dVkSession")
+            .field("active", &self.context.is_some())
+            .field("cache_hits", &self.pipeline_cache_hits())
+            .field("cache_misses", &self.pipeline_cache_misses())
+            .field("cache_len", &self.pipeline_cache_len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Maxwell3dVkSession {
+    fn drop(&mut self) {
+        let outcome = self.destroy_child_handles();
+        if let Some(ctx) = self.context.as_mut() {
+            match outcome {
+                WaitOutcome::Completed | WaitOutcome::DeviceLost => {
+                    ctx.destroy_handles_after_idle();
+                }
+                WaitOutcome::StillInFlight(_) => ctx.abandon_in_flight(),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use viberden_gpu_core::PixelFormat;
+    use viberden_policy::PolicySet;
+    use viberden_shader::frontend::maxwell::pack_bundles;
+    use viberden_shader::{MaxwellHeader, PixelImap, ShaderError};
+
+    use super::{
+        AsyncPipelineCompileMode, Maxwell3dDrawDesc, Maxwell3dIndexType, Maxwell3dScissor,
+        Maxwell3dSessionConfig, Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat,
+        Maxwell3dVertexLayout, Maxwell3dViewport, Maxwell3dVkSession,
+    };
+    use crate::{VkBackendError, VkHeadlessConfig, VkHeadlessContext};
+
+    const PRED_PT: u64 = 7 << 16;
+
+    fn with_pred(word: u64, pred_idx: u8, negated: bool) -> u64 {
+        let field = u64::from(pred_idx & 7) | (u64::from(negated) << 3);
+        (word & !(0x0Fu64 << 16)) | (field << 16)
+    }
+
+    fn enc_exit() -> u64 {
+        (0xE300u64 << 48) | PRED_PT
+    }
+
+    fn enc_kil(pred_idx: u8, negated: bool) -> u64 {
+        with_pred(0xE330u64 << 48, pred_idx, negated)
+    }
+
+    fn enc_mov32i(dest: u8, imm: u32) -> u64 {
+        (0x0100u64 << 48) | (u64::from(imm) << 20) | PRED_PT | (0x0Fu64 << 12) | u64::from(dest)
+    }
+
+    fn enc_ldc_b32(dest: u8, binding: u8, byte_off: u16) -> u64 {
+        (0xEF90u64 << 48)
+            | (4u64 << 48)
+            | (u64::from(binding & 0x1F) << 36)
+            | (u64::from(byte_off) << 20)
+            | PRED_PT
+            | (255u64 << 8)
+            | u64::from(dest)
+    }
+
+    fn enc_ald(dest: u8, byte_off: u16, size_code: u8) -> u64 {
+        (0xEFD8u64 << 48)
+            | (u64::from(size_code & 3) << 47)
+            | (u64::from(byte_off & 0x3FF) << 20)
+            | PRED_PT
+            | (255u64 << 8)
+            | u64::from(dest)
+    }
+
+    fn enc_ast(src: u8, byte_off: u16, size_code: u8) -> u64 {
+        (0xEFF0u64 << 48)
+            | (u64::from(size_code & 3) << 47)
+            | (u64::from(byte_off & 0x3FF) << 20)
+            | PRED_PT
+            | (255u64 << 8)
+            | u64::from(src)
+    }
+
+    fn enc_ipa(dest: u8, attr_word: u8) -> u64 {
+        (0xE000u64 << 48) | (u64::from(attr_word) << 30) | PRED_PT | (255u64 << 8) | u64::from(dest)
+    }
+
+    fn enc_ffma_cr(dest: u8, src_a: u8, binding: u8, word_off: u16, src_c: u8) -> u64 {
+        (0x4980u64 << 48)
+            | (u64::from(src_c) << 39)
+            | (u64::from(binding & 0x1F) << 34)
+            | (u64::from(word_off & 0x3FFF) << 20)
+            | PRED_PT
+            | (u64::from(src_a) << 8)
+            | u64::from(dest)
+    }
+
+    fn enc_fadd_cbuf(dest: u8, src_a: u8, binding: u8, word_off: u16) -> u64 {
+        (0x4C58u64 << 48)
+            | (u64::from(binding & 0x1F) << 34)
+            | (u64::from(word_off & 0x3FFF) << 20)
+            | PRED_PT
+            | (u64::from(src_a) << 8)
+            | u64::from(dest)
+    }
+
+    fn enc_fsetp_imm(pred_true: u8, pred_false: u8, src_a: u8, cmp_op: u8, val: f32) -> u64 {
+        let bits = val.to_bits();
+        let sign = u64::from((bits >> 31) & 1);
+        let low19 = u64::from((bits >> 12) & 0x7_FFFF);
+        (0x36B0u64 << 48)
+            | (sign << 56)
+            | (u64::from(cmp_op & 0x0F) << 48)
+            | (7u64 << 39)
+            | (low19 << 20)
+            | PRED_PT
+            | (u64::from(src_a) << 8)
+            | (u64::from(pred_true & 7) << 3)
+            | u64::from(pred_false & 7)
+    }
+
+    fn build_stream(header: [u8; 80], insns: &[u64]) -> Vec<u8> {
+        let mut out = Vec::from(header);
+        out.extend_from_slice(&pack_bundles(insns));
+        out
+    }
+
+    fn val_ctx() -> VkHeadlessContext {
+        VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap()
+    }
+
+    fn new_session(width: u32, height: u32, format: PixelFormat) -> Maxwell3dVkSession {
+        let policies = PolicySet::resolve(&[], None).effective;
+        let cfg = Maxwell3dSessionConfig::from_policy_set(width, height, format, &policies);
+        Maxwell3dVkSession::new(val_ctx(), &cfg).unwrap()
+    }
+
+    fn encode_f32s(vals: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len().saturating_mul(4));
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let idx =
+            usize::try_from(y.saturating_mul(width).saturating_add(x).saturating_mul(4)).unwrap();
+        rgba[idx..idx.saturating_add(4)].try_into().unwrap()
+    }
+
+    fn vs_passthrough_pos() -> Vec<u8> {
+        let hdr = MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]);
+        build_stream(
+            hdr,
+            &[
+                enc_ald(0, 0x80, 3), // R0..R3 = Generic0.xyzw
+                enc_ast(0, 0x70, 3), // Position.xyzw = R0..R3
+                enc_exit(),
+            ],
+        )
+    }
+
+    fn fs_solid_color(r: f32, g: f32, b: f32, a: f32) -> Vec<u8> {
+        let hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+        build_stream(
+            hdr,
+            &[
+                enc_mov32i(0, r.to_bits()),
+                enc_mov32i(1, g.to_bits()),
+                enc_mov32i(2, b.to_bits()),
+                enc_mov32i(3, a.to_bits()),
+                enc_exit(),
+            ],
+        )
+    }
+
+    /// Vertex shader reading Generic0 (position) and Generic1 (color), scaling+offsetting X via
+    /// cbuf[0][0x00] (offset) and cbuf[0][0x04] (scale), offsetting Y via cbuf[0][0x08], and
+    /// forwarding Generic1 -> output Generic0 for fragment IPA interpolation.
+    fn vs_cbuf_transform_and_color() -> Vec<u8> {
+        let hdr = MaxwellHeader::synthetic_vertex(&[(0, 0xF), (1, 0xF)], 0xF, &[(0, 0xF)]);
+        build_stream(
+            hdr,
+            &[
+                enc_ald(0, 0x80, 3),        // R0..R3 = Generic0 (pos)
+                enc_ald(8, 0x90, 3),        // R8..R11 = Generic1 (color)
+                enc_ldc_b32(4, 0, 0x00),    // R4 = c[0][0x00] (offset_x)
+                enc_ffma_cr(0, 0, 0, 1, 4), // R0 = R0 * c[0][0x04] + R4
+                enc_fadd_cbuf(1, 1, 0, 2),  // R1 = R1 + c[0][0x08] (offset_y)
+                enc_ast(0, 0x70, 3),        // Position = R0..R3
+                enc_ast(8, 0x80, 3),        // Generic0 = R8..R11 (interpolated color)
+                enc_exit(),
+            ],
+        )
+    }
+
+    fn fs_interpolated_color() -> Vec<u8> {
+        let hdr = MaxwellHeader::synthetic_fragment(
+            &[(0, [PixelImap::Perspective; 4])],
+            0x0000_000F,
+            false,
+        );
+        build_stream(
+            hdr,
+            &[
+                enc_ipa(0, 32), // Generic0.x
+                enc_ipa(1, 33), // Generic0.y
+                enc_ipa(2, 34), // Generic0.z
+                enc_ipa(3, 35), // Generic0.w
+                enc_exit(),
+            ],
+        )
+    }
+
+    fn fs_interpolated_kil_alpha() -> Vec<u8> {
+        let hdr = MaxwellHeader::synthetic_fragment(
+            &[(0, [PixelImap::Perspective; 4])],
+            0x0000_000F,
+            true,
+        );
+        build_stream(
+            hdr,
+            &[
+                enc_ipa(0, 32),                 // R0 = Generic0.x (R)
+                enc_ipa(1, 33),                 // R1 = Generic0.y (G)
+                enc_ipa(2, 34),                 // R2 = Generic0.z (B)
+                enc_ipa(3, 35),                 // R3 = Generic0.w (A)
+                enc_fsetp_imm(0, 7, 3, 1, 0.5), // P0 = (R3 < 0.5)
+                enc_kil(0, false),              // @P0 KIL
+                enc_exit(),
+            ],
+        )
+    }
+
+    fn pos_only_layout() -> Maxwell3dVertexLayout {
+        Maxwell3dVertexLayout {
+            stride: 16,
+            attributes: vec![Maxwell3dVertexAttribute {
+                location: 0,
+                format: Maxwell3dVertexFormat::Float4,
+                offset: 0,
+            }],
+        }
+    }
+
+    fn pos_color_layout() -> Maxwell3dVertexLayout {
+        Maxwell3dVertexLayout {
+            stride: 32,
+            attributes: vec![
+                Maxwell3dVertexAttribute {
+                    location: 0,
+                    format: Maxwell3dVertexFormat::Float4,
+                    offset: 0,
+                },
+                Maxwell3dVertexAttribute {
+                    location: 1,
+                    format: Maxwell3dVertexFormat::Float4,
+                    offset: 16,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn rtx_passthrough_vs_solid_fs_fullscreen_triangle_and_bgra_readback() {
+        for format in [PixelFormat::Rgba8Unorm, PixelFormat::Bgra8Unorm] {
+            let mut session = new_session(16, 16, format);
+            session.clear_color([0.0, 0.0, 0.0, 1.0]).unwrap();
+
+            let vs = vs_passthrough_pos();
+            let fs = fs_solid_color(1.0, 0.0, 0.5, 1.0);
+            let layout = pos_only_layout();
+            // Fullscreen triangle covering [-1, 1]^2
+            let verts = encode_f32s(&[
+                -1.0, -1.0, 0.0, 1.0, //
+                3.0, -1.0, 0.0, 1.0, //
+                -1.0, 3.0, 0.0, 1.0, //
+            ]);
+            let desc = Maxwell3dDrawDesc {
+                vs_bytecode: &vs,
+                fs_bytecode: &fs,
+                topology: Maxwell3dTopology::TriangleList,
+                vertex_layout: &layout,
+                vertex_data: &verts,
+                cbufs: &[],
+                viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
+                scissor: Maxwell3dScissor::full_target(16, 16),
+            };
+            session.draw_arrays(&desc, 3, 0).unwrap();
+
+            let rgba = session.readback_rgba().unwrap();
+            assert_eq!(rgba.len(), 16 * 16 * 4);
+            let center = pixel_at(&rgba, 16, 8, 8);
+            assert_eq!(center[0], 255);
+            assert_eq!(center[1], 0);
+            assert!((127..=128).contains(&center[2]), "got B={}", center[2]);
+            assert_eq!(center[3], 255);
+            assert_eq!(session.pipeline_cache_misses(), 1);
+            assert_eq!(session.pipeline_cache_hits(), 0);
+
+            let report = session.finish().unwrap();
+            assert_eq!(report.error_count, 0);
+        }
+    }
+
+    #[test]
+    fn rtx_cbuf_transform_vs_interpolated_fs_and_pipeline_cache_hit() {
+        let mut session = new_session(32, 32, PixelFormat::Rgba8Unorm);
+        session.clear_color([0.0, 0.0, 0.0, 1.0]).unwrap();
+
+        let vs = vs_cbuf_transform_and_color();
+        let fs = fs_interpolated_color();
+        let layout = pos_color_layout();
+
+        // Fullscreen quad as 2 triangles: left side red (1,0,0,1), right side green (0,1,0,1)
+        // Base x in [-1, 1]; cbuf will scale X by 0.5 and offset X by +0.5 -> right half [0, 1]!
+        let verts = encode_f32s(&[
+            -1.0, -1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, //
+            1.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, //
+            1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, //
+            -1.0, -1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, //
+            1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, //
+            -1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, //
+        ]);
+
+        // Draw 1: offset_x = +0.5, scale_x = 0.5, offset_y = 0.0 -> covers x in [0, 1] (right half)
+        let cbuf_right = encode_f32s(&[0.5, 0.5, 0.0, 0.0]);
+        let desc_right = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_data: &verts,
+            cbufs: &[(0, &cbuf_right)],
+            viewport: Maxwell3dViewport::full_target(32, 32).unwrap(),
+            scissor: Maxwell3dScissor::full_target(32, 32),
+        };
+        session.draw_arrays(&desc_right, 6, 0).unwrap();
+        assert_eq!(session.pipeline_cache_misses(), 1);
+        assert_eq!(session.pipeline_cache_hits(), 0);
+
+        let rgba1 = session.readback_rgba().unwrap();
+        // Left half (x=4) must still be cleared black!
+        assert_eq!(pixel_at(&rgba1, 32, 4, 16), [0, 0, 0, 255]);
+        // Right half midpoint (x=24) must be interpolated ~50% red + ~50% green!
+        let mid_right = pixel_at(&rgba1, 32, 24, 16);
+        assert!(
+            (110..=145).contains(&mid_right[0]) && (110..=145).contains(&mid_right[1]),
+            "expected interpolated yellow-ish pixel, got {mid_right:?}"
+        );
+        assert_eq!(mid_right[2], 0);
+        assert_eq!(mid_right[3], 255);
+
+        // Draw 2: same shaders/layout/topology with offset_x = -0.5 -> covers left half [-1, 0], hits cache!
+        let cbuf_left = encode_f32s(&[-0.5, 0.5, 0.0, 0.0]);
+        let desc_left = Maxwell3dDrawDesc {
+            cbufs: &[(0, &cbuf_left)],
+            ..desc_right
+        };
+        session.draw_arrays(&desc_left, 6, 0).unwrap();
+        assert_eq!(session.pipeline_cache_misses(), 1);
+        assert_eq!(session.pipeline_cache_hits(), 1);
+
+        let rgba2 = session.readback_rgba().unwrap();
+        let mid_left = pixel_at(&rgba2, 32, 8, 16);
+        assert!(
+            (110..=145).contains(&mid_left[0]) && (110..=145).contains(&mid_left[1]),
+            "expected interpolated pixel on left half, got {mid_left:?}"
+        );
+
+        let report = session.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+    }
+
+    #[test]
+    fn rtx_predicated_kil_discard_preserves_clear_color() {
+        let mut session = new_session(32, 32, PixelFormat::Rgba8Unorm);
+        // Clear to pure blue (0, 0, 255, 255)
+        session.clear_color([0.0, 0.0, 1.0, 1.0]).unwrap();
+
+        let vs = vs_cbuf_transform_and_color();
+        let fs = fs_interpolated_kil_alpha();
+        let layout = pos_color_layout();
+
+        // Fullscreen quad: left edge alpha = 0.0 (< 0.5 -> KIL!), right edge alpha = 1.0 (>= 0.5 -> keep green!)
+        let verts = encode_f32s(&[
+            -1.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, //
+            1.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, //
+            1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, //
+            -1.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, //
+            1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, //
+            -1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, //
+        ]);
+        // Identity transform: offset_x = 0.0, scale_x = 1.0, offset_y = 0.0
+        let cbuf = encode_f32s(&[0.0, 1.0, 0.0, 0.0]);
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_data: &verts,
+            cbufs: &[(0, &cbuf)],
+            viewport: Maxwell3dViewport::full_target(32, 32).unwrap(),
+            scissor: Maxwell3dScissor::full_target(32, 32),
+        };
+        session.draw_arrays(&desc, 6, 0).unwrap();
+
+        let rgba = session.readback_rgba().unwrap();
+        // Left side (x=4, alpha ~= 0.14 < 0.5) was discarded -> preserved blue clear color!
+        assert_eq!(pixel_at(&rgba, 32, 4, 16), [0, 0, 255, 255]);
+        // Right side (x=28, alpha ~= 0.89 >= 0.5) survived -> green fragment color!
+        let kept = pixel_at(&rgba, 32, 28, 16);
+        assert_eq!(kept[0], 0);
+        assert_eq!(kept[1], 255);
+        assert_eq!(kept[2], 0);
+        assert!(kept[3] >= 200, "expected high alpha, got {}", kept[3]);
+
+        let report = session.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+    }
+
+    #[test]
+    fn rtx_indexed_draw_renders_exact_geometry() {
+        let mut session = new_session(16, 16, PixelFormat::Rgba8Unorm);
+        session.clear_color([0.0, 0.0, 0.0, 1.0]).unwrap();
+
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(0.0, 1.0, 0.0, 1.0);
+        let layout = pos_only_layout();
+        // 4 corners of a quad covering the right half x in [0, 1], y in [-1, 1]
+        let verts = encode_f32s(&[
+            0.0, -1.0, 0.0, 1.0, // 0
+            1.0, -1.0, 0.0, 1.0, // 1
+            1.0, 1.0, 0.0, 1.0, // 2
+            0.0, 1.0, 0.0, 1.0, // 3
+        ]);
+        let idx_u16: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let mut idx_bytes = Vec::with_capacity(12);
+        for i in idx_u16 {
+            idx_bytes.extend_from_slice(&i.to_le_bytes());
+        }
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_data: &verts,
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
+            scissor: Maxwell3dScissor::full_target(16, 16),
+        };
+        session
+            .draw_indexed(&desc, &idx_bytes, Maxwell3dIndexType::U16, 6, 0, 0)
+            .unwrap();
+
+        let rgba = session.readback_rgba().unwrap();
+        assert_eq!(pixel_at(&rgba, 16, 3, 8), [0, 0, 0, 255]);
+        assert_eq!(pixel_at(&rgba, 16, 12, 8), [0, 255, 0, 255]);
+
+        let report = session.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+    }
+
+    #[test]
+    fn rtx_fail_closed_unknown_opcode_does_not_leak_or_poison_session() {
+        let mut session = new_session(16, 16, PixelFormat::Rgba8Unorm);
+        session.clear_color([0.0, 0.0, 0.0, 1.0]).unwrap();
+
+        let vs = vs_passthrough_pos();
+        let bad_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+        let bad_insn = 0xFFFF_0000_0007_0000u64;
+        let bad_fs = build_stream(bad_hdr, &[bad_insn, enc_exit()]);
+        let layout = pos_only_layout();
+        let verts = encode_f32s(&[
+            -1.0, -1.0, 0.0, 1.0, //
+            3.0, -1.0, 0.0, 1.0, //
+            -1.0, 3.0, 0.0, 1.0, //
+        ]);
+        let bad_desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &bad_fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_data: &verts,
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
+            scissor: Maxwell3dScissor::full_target(16, 16),
+        };
+        let err = session.draw_arrays(&bad_desc, 3, 0).unwrap_err();
+        assert_eq!(
+            err,
+            VkBackendError::Shader(ShaderError::UnknownOpcode {
+                offset: 8,
+                word: bad_insn,
+            })
+        );
+        assert_eq!(session.pipeline_cache_len(), 0);
+        assert_eq!(session.pipeline_cache_misses(), 0);
+
+        // Session remains healthy and can draw a valid shader afterwards!
+        let good_fs = fs_solid_color(1.0, 1.0, 0.0, 1.0);
+        let good_desc = Maxwell3dDrawDesc {
+            fs_bytecode: &good_fs,
+            ..bad_desc
+        };
+        session.draw_arrays(&good_desc, 3, 0).unwrap();
+        let rgba = session.readback_rgba().unwrap();
+        assert_eq!(pixel_at(&rgba, 16, 8, 8), [255, 255, 0, 255]);
+
+        let report = session.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+    }
+
+    #[test]
+    fn rtx_pipeline_cache_bytes_export_and_round_trip() {
+        let mut session1 = new_session(16, 16, PixelFormat::Rgba8Unorm);
+        session1.clear_color([0.0, 0.0, 0.0, 1.0]).unwrap();
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(0.0, 0.5, 1.0, 1.0);
+        let layout = pos_only_layout();
+        let verts = encode_f32s(&[
+            -1.0, -1.0, 0.0, 1.0, //
+            3.0, -1.0, 0.0, 1.0, //
+            -1.0, 3.0, 0.0, 1.0, //
+        ]);
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_data: &verts,
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
+            scissor: Maxwell3dScissor::full_target(16, 16),
+        };
+        session1.draw_arrays(&desc, 3, 0).unwrap();
+        let cache_bytes = session1.export_pipeline_cache_bytes().unwrap();
+        assert!(
+            !cache_bytes.is_empty(),
+            "driver VkPipelineCache export should return non-empty bytes"
+        );
+        assert_eq!(session1.finish().unwrap().error_count, 0);
+
+        // Seed a brand-new session with the exported driver pipeline cache blob!
+        let policies = PolicySet::resolve(&[], None).effective;
+        let mut cfg =
+            Maxwell3dSessionConfig::from_policy_set(16, 16, PixelFormat::Rgba8Unorm, &policies);
+        cfg.initial_pipeline_cache = Some(cache_bytes);
+        let mut session2 = Maxwell3dVkSession::new(val_ctx(), &cfg).unwrap();
+        session2.clear_color([0.0, 0.0, 0.0, 1.0]).unwrap();
+        session2.draw_arrays(&desc, 3, 0).unwrap();
+        let rgba = session2.readback_rgba().unwrap();
+        let center = pixel_at(&rgba, 16, 8, 8);
+        assert_eq!(center[0], 0);
+        assert!((127..=128).contains(&center[1]));
+        assert_eq!(center[2], 255);
+        assert_eq!(center[3], 255);
+        assert_eq!(session2.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn pure_validators_reject_invalid_format_topology_layout_and_policy_resolution() {
+        assert_eq!(
+            Maxwell3dTopology::from_maxwell_raw(0x4),
+            Ok(Maxwell3dTopology::TriangleList)
+        );
+        assert_eq!(
+            Maxwell3dTopology::from_maxwell_raw(0x99),
+            Err(VkBackendError::UnsupportedPacket(
+                "unsupported_maxwell_topology"
+            ))
+        );
+
+        let bad_layout = Maxwell3dVertexLayout {
+            stride: 8,
+            attributes: vec![Maxwell3dVertexAttribute {
+                location: 0,
+                format: Maxwell3dVertexFormat::Float4,
+                offset: 0,
+            }],
+        };
+        assert_eq!(
+            bad_layout.validate(),
+            Err(VkBackendError::RecorderStateViolation(
+                "vertex_attr_exceeds_stride"
+            ))
+        );
+
+        let exact = PolicySet::resolve(&[], None).effective;
+        assert_eq!(
+            AsyncPipelineCompileMode::from_policy_set(&exact),
+            AsyncPipelineCompileMode::Off
+        );
+        let async_gfx = PolicySet::resolve(&[], Some("async_pipeline_compile=graphics")).effective;
+        assert_eq!(
+            AsyncPipelineCompileMode::from_policy_set(&async_gfx),
+            AsyncPipelineCompileMode::Graphics
+        );
+    }
+}

@@ -8,6 +8,7 @@ pub mod context;
 pub(crate) mod context_probe;
 pub mod device_policy;
 pub mod headless;
+pub mod maxwell_3d;
 pub mod recorder;
 pub(crate) mod resources;
 pub mod seams;
@@ -19,6 +20,7 @@ pub(crate) mod win32_headless;
 use std::{error::Error, fmt};
 
 use viberden_gpu_core::PixelFormat;
+use viberden_shader::ShaderError;
 
 pub use context::{HeadlessSurfaceKind, ValidationReport, VkHeadlessConfig, VkHeadlessContext};
 pub use device_policy::{
@@ -28,6 +30,12 @@ pub use device_policy::{
     decode_driver_version, evaluate_device_policy, evaluate_device_policy_with_quirks,
 };
 pub use headless::{HeadlessRenderSummary, RenderedFrame, VkHeadlessRenderer};
+pub use maxwell_3d::{
+    AsyncPipelineCompileMode, Maxwell3dDrawDesc, Maxwell3dIndexType, Maxwell3dPipelineKey,
+    Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dTopology, Maxwell3dVertexAttribute,
+    Maxwell3dVertexFormat, Maxwell3dVertexLayout, Maxwell3dViewport, Maxwell3dVkPipeline,
+    Maxwell3dVkSession, PipelineCompileRequest,
+};
 pub use recorder::{DrawBindMask, OpenPassState, RecordedAction, RecorderState};
 pub use seams::{
     BASELINE_DEVICE_EXTENSIONS, BASELINE_INSTANCE_EXTENSIONS, GlobalDrainReason,
@@ -73,6 +81,8 @@ pub enum VkBackendError {
     UnknownResourceHandle(&'static str),
     /// GPU readback or staging transfer failed.
     ReadbackError(String),
+    /// Guest shader parsing, lowering, or SPIR-V emission/validation failed.
+    Shader(ShaderError),
 }
 
 impl fmt::Display for VkBackendError {
@@ -101,6 +111,7 @@ impl fmt::Display for VkBackendError {
             Self::FenceExhausted => write!(f, "GPU fence sequence exhausted"),
             Self::UnknownResourceHandle(k) => write!(f, "unknown resource handle: {k}"),
             Self::ReadbackError(m) => write!(f, "GPU readback error: {m}"),
+            Self::Shader(err) => write!(f, "shader translation error: {err}"),
         }
     }
 }
@@ -112,6 +123,7 @@ mod tests {
     use std::error::Error;
 
     use viberden_gpu_core::PixelFormat;
+    use viberden_shader::ShaderError;
 
     use super::VkBackendError;
 
@@ -121,7 +133,7 @@ mod tests {
     fn vk_backend_error_display_and_traits_cover_all_variants() {
         assert_send_sync::<VkBackendError>();
 
-        let cases: [(VkBackendError, &[&str]); 16] = [
+        let cases: [(VkBackendError, &[&str]); 17] = [
             (
                 VkBackendError::MissingBaselineFeature("dynamic_rendering"),
                 &["missing Vulkan 1.3 baseline", "dynamic_rendering"],
@@ -191,6 +203,13 @@ mod tests {
             (
                 VkBackendError::ReadbackError(String::from("map_failed")),
                 &["GPU readback error", "map_failed"],
+            ),
+            (
+                VkBackendError::Shader(ShaderError::UnknownOpcode {
+                    offset: 8,
+                    word: 0xDEAD,
+                }),
+                &["shader translation error", "unknown Maxwell opcode"],
             ),
         ];
 

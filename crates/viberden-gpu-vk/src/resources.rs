@@ -228,7 +228,7 @@ impl VkBufferEntry {
     }
 }
 
-fn create_2d_image_and_mem(
+pub(crate) fn create_2d_image_and_mem(
     ctx: &VkHeadlessContext,
     width: u32,
     height: u32,

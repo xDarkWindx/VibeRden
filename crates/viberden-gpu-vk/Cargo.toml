@@ -9,6 +9,8 @@ repository.workspace = true
 [dependencies]
 ash = { version = "0.38.0", default-features = false, features = ["loaded", "debug", "std"] }
 viberden-gpu-core = { path = "../viberden-gpu-core" }
+viberden-policy = { path = "../viberden-policy" }
+viberden-shader = { path = "../viberden-shader" }
 viberden-types = { path = "../viberden-types" }
 
 [lints]

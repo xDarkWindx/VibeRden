@@ -1,0 +1,45 @@
+{
+  "formatVersion": 1,
+  "id": "lounge",
+  "name": "Lounge",
+  "ui": {
+    "style": {"surface": "#0d0f14", "surfaceAlt": "#171a22", "border": "#2a2f3b", "text": "#f2f2f5",
+              "textMuted": "#98a0b3", "accent": "#ffb84d", "focus": "#ffd27d", "radius": 10,
+              "density": "large"},
+    "layout": {"type": "column", "children": [
+      {"type": "libraryHost", "grow": 1},
+      {"id": "hints", "type": "hints"}
+    ]}
+  },
+  "library": {
+    "style": {"surface": "#0d0f14", "text": "#f2f2f5", "textMuted": "#98a0b3", "accent": "#ffb84d",
+              "focus": "#ffd27d", "accentFrom": "cover", "surfaceAlt": "#171a22", "border": "#2a2f3b",
+              "focusGlow": 16, "radius": 14},
+    "layout": {"id": "scene", "type": "stack", "children": [
+      {"id": "backdrop", "type": "image", "sources": ["screenshot", "cover", "icon"], "fit": "cover",
+       "effects": [{"type": "dim", "amount": 0.52}, {"type": "fade", "sides": ["bottom", "left"], "width": 240}]},
+      {"id": "front", "type": "column", "padding": 32, "gap": 10, "children": [
+        {"id": "info", "type": "details", "grow": 2, "gap": 10, "maxSize": [760, 0], "children": [
+          {"id": "logo", "type": "image", "sources": ["logo"], "fit": "contain", "align": ["start", "end"],
+           "grow": 1000, "maxSize": [520, 0]},
+          {"type": "text", "field": "title", "grow": 1, "look": {"size": 26, "align": ["left", "bottom"]}},
+          {"type": "text", "field": "description", "look": {"color": "#d4d8e2"}},
+          {"type": "actions", "items": ["play"], "emphasis": "primary"}
+        ]},
+        {"id": "strip", "type": "collection", "view": "carousel", "grow": 3, "focusAnchor": 0.5,
+         "neighborScale": 0.88, "overlap": 0, "visibleNeighbors": 4, "cardSize": "fit", "artRadius": 8,
+         "rowFields": [{"field": "title"}]}
+      ]}
+    ]},
+    "options": {
+      "art": {"name": "Art", "default": "backdrop", "choices": {
+        "backdrop": {"name": "Backdrop"},
+        "plain": {"name": "Plain", "patches": [{"target": "backdrop", "set": {"visible": false}}]}
+      }},
+      "scheme": {"name": "Scheme", "default": "night", "choices": {
+        "night": {"name": "Night"},
+        "warm": {"name": "Warm", "style": {"accent": "#ff7a59", "focus": "#ffa288"}}
+      }}
+    }
+  }
+}

@@ -1,0 +1,407 @@
+{
+  "formatVersion": 1,
+  "id": "emuamp",
+  "name": "EmuAmp",
+  "ui": {
+    "nativeStatusBar": false,
+    "nativeMenuBar": false,
+    "style": {"surface": "#070a0f", "surfaceAlt": "#0f151e", "border": "#1f3a2a", "text": "#6dff90",
+              "textMuted": "#45a862", "accent": "#1c5e3a", "focus": "#39ff14", "radius": 0,
+              "widgetStyle": "fusion", "iconSet": "colorful-dark",
+              "icons": {"open-file": "art/icon-load.png", "fullscreen": "art/icon-fullscreen.png",
+                        "restart": "art/icon-reset.png", "stop": "art/icon-close.png",
+                        "settings": "art/icon-settings.png"}},
+    "layout": {"type": "column", "gap": 2, "padding": 2, "children": [
+      {"type": "row", "id": "top", "gap": 3, "maxSize": [0, 102], "children": [
+        {"type": "panel", "id": "emuamp", "title": "CONTROLS / MENU", "collapsible": true, "closable": true, "grow": 1,
+         "gap": 3, "padding": 3,
+         "frame": {"image": "package:art/panel-frame.png", "slice": [4, 4, 4, 4]},
+         "titleBar": {"background": "#1f222e", "height": 15,
+                      "frame": {"image": "package:art/title-bar.png", "slice": [4, 6, 4, 6]},
+                      "glyphs": {"collapse": "package:art/glyph-minimize.png", "close": "package:art/glyph-close.png"},
+                      "look": {"font": "fonts/VT323-Regular.ttf", "size": 12, "color": "#eef1f8", "align": "center"}},
+         "children": [
+           {"type": "row", "gap": 4, "grow": 1, "children": [
+             {"type": "status", "id": "lcd-title", "field": "gameTitle", "grow": 1,
+              "look": {"font": "fonts/VT323-Regular.ttf", "size": 13, "color": "#6dff90", "background": "#04070a",
+                       "frame": {"image": "package:art/lcd-inset.png", "slice": [3, 3, 3, 3]}, "padding": 2,
+                       "align": "left"}},
+             {"type": "status", "id": "lcd-active", "field": "activeTime", "label": "ACTIVE:", "minSize": [100, 0],
+              "look": {"font": "fonts/VT323-Regular.ttf", "size": 13, "color": "#6dff90", "background": "#04070a",
+                       "frame": {"image": "package:art/lcd-inset.png", "slice": [3, 3, 3, 3]}, "padding": 2,
+                       "align": "right"}}]},
+           {"type": "row", "gap": 10, "children": [
+             {"type": "actions", "id": "keys-left", "grow": 1, "items": [{"command": "open-file", "label": "LOAD"}, {"command": "fullscreen", "label": "FULL"}],
+              "look": {"font": "fonts/VT323-Regular.ttf", "size": 11, "color": "#d8ffe4", "padding": 1,
+                       "frame": {"image": "package:art/button.png", "slice": [3, 4, 3, 4]},
+                       "pressedFrame": {"image": "package:art/button-pressed.png", "slice": [3, 4, 3, 4]}}},
+             {"type": "actions", "id": "keys-right", "grow": 1, "items": [{"command": "restart", "label": "RESET"}, {"command": "stop", "label": "CLOSE"}],
+              "look": {"font": "fonts/VT323-Regular.ttf", "size": 11, "color": "#d8ffe4", "padding": 1,
+                       "frame": {"image": "package:art/button.png", "slice": [3, 4, 3, 4]},
+                       "pressedFrame": {"image": "package:art/button-pressed.png", "slice": [3, 4, 3, 4]}}}]}]},
+        {"type": "panel", "id": "monitor", "title": "VIBERDEN OVERLAY MONITOR", "collapsible": true, "closable": true, "grow": 1,
+         "padding": 3,
+         "frame": {"image": "package:art/panel-frame.png", "slice": [4, 4, 4, 4]},
+         "titleBar": {"background": "#1f222e", "height": 15,
+                      "frame": {"image": "package:art/title-bar.png", "slice": [4, 6, 4, 6]},
+                      "glyphs": {"collapse": "package:art/glyph-minimize.png", "close": "package:art/glyph-close.png"},
+                      "look": {"font": "fonts/VT323-Regular.ttf", "size": 12, "color": "#eef1f8", "align": "center"}},
+         "children": [
+           {"type": "column", "id": "idle-meta", "grow": 1, "gap": 3, "padding": 1, "visibleWhen": "idle", "children": [
+             {"type": "row", "gap": 4, "grow": 1, "children": [
+               {"type": "status", "id": "standby-build", "field": "buildName", "label": "STANDBY //", "grow": 1,
+                "look": {"font": "fonts/VT323-Regular.ttf", "size": 13, "color": "#6dff90", "background": "#04070a",
+                         "frame": {"image": "package:art/lcd-inset.png", "slice": [3, 3, 3, 3]}, "padding": 2, "align": "left"}},
+               {"type": "status", "id": "standby-backend", "field": "backend", "label": "GPU:",
+                "look": {"font": "fonts/VT323-Regular.ttf", "size": 13, "color": "#5ceeff", "background": "#04070a",
+                         "frame": {"image": "package:art/lcd-inset.png", "slice": [3, 3, 3, 3]}, "padding": 2}},
+               {"type": "status", "id": "standby-docked", "field": "dockedMode",
+                "look": {"font": "fonts/VT323-Regular.ttf", "size": 13, "color": "#6dff90", "background": "#04070a",
+                         "frame": {"image": "package:art/lcd-inset.png", "slice": [3, 3, 3, 3]}, "padding": 2}}]},
+             {"type": "row", "gap": 4, "grow": 1, "children": [
+               {"type": "status", "id": "standby-input", "field": "controller", "label": "INPUT:", "grow": 1,
+                "look": {"font": "fonts/VT323-Regular.ttf", "size": 12, "color": "#9ef7b2", "background": "#04070a",
+                         "frame": {"image": "package:art/lcd-inset.png", "slice": [3, 3, 3, 3]}, "padding": 2, "align": "left"}},
+               {"type": "status", "id": "standby-shader", "field": "shaderState",
+                "states": {"stall": {"text": "SHADERS: STALL", "image": "package:art/led-red.png"},
+                           "compiling": {"text": "SHADERS: COMPILING {n}", "image": "package:art/led-orange.png"},
+                           "cache": {"text": "SHADERS: CACHE {n}", "image": "package:art/led-green.png"},
+                           "idle": {"text": "SHADERS: READY", "image": "package:art/led-green.png"}},
+                "look": {"font": "fonts/VT323-Regular.ttf", "size": 12, "color": "#6dff90", "background": "#04070a",
+                         "frame": {"image": "package:art/lcd-inset.png", "slice": [3, 3, 3, 3]}, "padding": 2}}]}]},
+           {"type": "overlay", "grow": 1, "visibleWhen": "running"}]}]},
+      {"type": "panel", "id": "screen", "title": "VIBERDEN SCREEN", "grow": 1,
+       "frame": {"image": "package:art/game-frame.png", "slice": [6, 6, 6, 6]},
+       "titleBar": {"background": "#1f222e", "height": 15,
+                    "frame": {"image": "package:art/title-bar.png", "slice": [4, 6, 4, 6]},
+                    "look": {"font": "fonts/VT323-Regular.ttf", "size": 12, "color": "#eef1f8", "align": "center"}},
+       "children": [
+         {"type": "libraryHost", "grow": 1, "visibleWhen": "idle"},
+         {"type": "gameSurface", "grow": 1, "visibleWhen": "running"}]},
+      {"type": "panel", "id": "status", "padding": 1,
+       "frame": {"image": "package:art/panel-frame.png", "slice": [2, 4, 2, 4]},
+       "children": [
+         {"type": "row", "gap": 2, "children": [
+           {"type": "actions", "id": "keys-status", "items": [{"command": "settings", "label": "SETTINGS"}, {"command": "toggle-menu-bar", "label": "MENU"}, {"command": "settings-menu:quick", "label": "AA/VOL"}],
+            "look": {"font": "fonts/VT323-Regular.ttf", "size": 11, "color": "#d8ffe4", "padding": 0,
+                     "frame": {"image": "package:art/button.png", "slice": [2, 3, 2, 3]},
+                     "pressedFrame": {"image": "package:art/button-pressed.png", "slice": [2, 3, 2, 3]}}},
+           {"type": "status", "id": "chip-backend", "field": "backend", "look": {"font": "fonts/VT323-Regular.ttf", "size": 11, "color": "#eef2fa", "padding": 0, "frame": {"image": "package:art/chip-inset.png", "slice": [2, 5, 2, 5]}}},
+           {"type": "status", "id": "chip-docked", "field": "dockedMode", "look": {"font": "fonts/VT323-Regular.ttf", "size": 11, "color": "#eef2fa", "padding": 0, "frame": {"image": "package:art/chip-inset.png", "slice": [2, 5, 2, 5]}}},
+           {"type": "status", "id": "chip-scale", "field": "scale", "visibleWhen": "running", "look": {"font": "fonts/VT323-Regular.ttf", "size": 11, "color": "#eef2fa", "padding": 0, "frame": {"image": "package:art/chip-inset.png", "slice": [2, 5, 2, 5]}}},
+           {"type": "status", "id": "chip-res", "field": "resolution", "visibleWhen": "running", "look": {"font": "fonts/VT323-Regular.ttf", "size": 11, "color": "#eef2fa", "padding": 0, "frame": {"image": "package:art/chip-inset.png", "slice": [2, 5, 2, 5]}}},
+           {"type": "status", "id": "chip-input", "field": "controller", "label": "INPUT:", "look": {"font": "fonts/VT323-Regular.ttf", "size": 11, "color": "#a8b2c8", "padding": 0, "frame": {"image": "package:art/chip-inset.png", "slice": [2, 5, 2, 5]}}},
+           {"type": "status", "id": "chip-battery", "field": "battery", "look": {"font": "fonts/VT323-Regular.ttf", "size": 11, "color": "#6dff90", "padding": 0, "frame": {"image": "package:art/chip-inset.png", "slice": [2, 5, 2, 5]}}},
+           {"type": "status", "id": "chip-vram", "field": "vram", "label": "VRAM:", "visibleWhen": "running", "look": {"font": "fonts/VT323-Regular.ttf", "size": 11, "color": "#5ceeff", "padding": 0, "frame": {"image": "package:art/chip-inset.png", "slice": [2, 5, 2, 5]}}},
+           {"type": "status", "id": "chip-fps", "field": "fps", "visibleWhen": "running", "look": {"font": "fonts/VT323-Regular.ttf", "size": 11, "color": "#5ceeff", "padding": 0, "frame": {"image": "package:art/chip-inset.png", "slice": [2, 5, 2, 5]}}},
+           {"type": "row", "grow": 1, "children": [
+             {"type": "status", "id": "chip-shader", "field": "shaderState", "maxSize": [168, 0],
+              "states": {"stall": {"text": "SHADERS: STALL", "image": "package:art/led-red.png"},
+                         "compiling": {"text": "SHADERS: COMPILING {n}", "image": "package:art/led-orange.png"},
+                         "cache": {"text": "SHADERS: CACHE {n}", "image": "package:art/led-green.png"},
+                         "idle": {"text": "SHADERS: IDLE", "image": "package:art/led-off.png"}},
+              "look": {"font": "fonts/VT323-Regular.ttf", "size": 11, "color": "#ff9252", "padding": 0, "frame": {"image": "package:art/chip-inset.png", "slice": [2, 5, 2, 5]}}}]},
+           {"type": "status", "id": "chip-clock", "field": "clock", "minSize": [46, 0],
+            "look": {"font": "fonts/DSEG7Classic-Regular.ttf", "size": 10, "color": "#64f4ff", "background": "#04070a", "padding": 0,
+                     "frame": {"image": "package:art/lcd-inset.png", "slice": [2, 3, 2, 3]}}}]}]},
+      {"type": "panel", "id": "quick", "visible": false,
+       "children": [
+         {"type": "setting", "key": "video.antialiasing"},
+         {"type": "setting", "key": "video.vsync"},
+         {"type": "setting", "key": "audio.volume"}]}]},
+    "options": {
+      "palette": {
+        "name": "Color scheme",
+        "default": "phosphor",
+        "choices": {
+          "phosphor": {"name": "Phosphor Green"},
+          "vibecoded": {
+            "name": "Vibecoded Magenta",
+            "style": {"surface": "#090612", "surfaceAlt": "#150e26", "border": "#4a1b5c",
+                      "text": "#ff5ee0", "textMuted": "#b066c4", "accent": "#6a145c", "focus": "#39ff14"},
+            "patches": [
+              {"target": "emuamp", "set": {"titleBar": {"background": "#160b26", "height": 15,
+                "frame": {"image": "package:art/title-bar-vibecoded.png", "slice": [4, 6, 4, 6]},
+                "glyphs": {"collapse": "package:art/glyph-minimize.png", "close": "package:art/glyph-close.png"},
+                "look": {"font": "fonts/VT323-Regular.ttf", "size": 12, "color": "#39ff14", "align": "center"}}}},
+              {"target": "monitor", "set": {"titleBar": {"background": "#160b26", "height": 15,
+                "frame": {"image": "package:art/title-bar-vibecoded.png", "slice": [4, 6, 4, 6]},
+                "glyphs": {"collapse": "package:art/glyph-minimize.png", "close": "package:art/glyph-close.png"},
+                "look": {"font": "fonts/VT323-Regular.ttf", "size": 12, "color": "#39ff14", "align": "center"}}}},
+              {"target": "screen", "set": {"titleBar": {"background": "#160b26", "height": 15,
+                "frame": {"image": "package:art/title-bar-vibecoded.png", "slice": [4, 6, 4, 6]},
+                "look": {"font": "fonts/VT323-Regular.ttf", "size": 12, "color": "#39ff14", "align": "center"}}}},
+              {"target": "keys-left", "set": {"look": {"font": "fonts/VT323-Regular.ttf", "size": 11, "color": "#ffe8fb", "padding": 1,
+                "frame": {"image": "package:art/button-vibecoded.png", "slice": [3, 4, 3, 4]},
+                "pressedFrame": {"image": "package:art/button-vibecoded-pressed.png", "slice": [3, 4, 3, 4]}}}},
+              {"target": "keys-right", "set": {"look": {"font": "fonts/VT323-Regular.ttf", "size": 11, "color": "#ffe8fb", "padding": 1,
+                "frame": {"image": "package:art/button-vibecoded.png", "slice": [3, 4, 3, 4]},
+                "pressedFrame": {"image": "package:art/button-vibecoded-pressed.png", "slice": [3, 4, 3, 4]}}}},
+              {"target": "keys-status", "set": {"look": {"font": "fonts/VT323-Regular.ttf", "size": 11, "color": "#ffe8fb", "padding": 0,
+                "frame": {"image": "package:art/button-vibecoded.png", "slice": [2, 3, 2, 3]},
+                "pressedFrame": {"image": "package:art/button-vibecoded-pressed.png", "slice": [2, 3, 2, 3]}}}},
+              {"target": "lcd-title", "set": {"look": {"font": "fonts/VT323-Regular.ttf", "size": 13, "color": "#ff5ee0", "background": "#07040e",
+                "frame": {"image": "package:art/lcd-inset.png", "slice": [3, 3, 3, 3]}, "padding": 2, "align": "left"}}},
+              {"target": "lcd-active", "set": {"look": {"font": "fonts/VT323-Regular.ttf", "size": 13, "color": "#39ff14", "background": "#07040e",
+                "frame": {"image": "package:art/lcd-inset.png", "slice": [3, 3, 3, 3]}, "padding": 2, "align": "right"}}},
+              {"target": "standby-build", "set": {"look": {"font": "fonts/VT323-Regular.ttf", "size": 13, "color": "#ff5ee0", "background": "#07040e",
+                "frame": {"image": "package:art/lcd-inset.png", "slice": [3, 3, 3, 3]}, "padding": 2, "align": "left"}}},
+              {"target": "standby-backend", "set": {"look": {"font": "fonts/VT323-Regular.ttf", "size": 13, "color": "#39ff14", "background": "#07040e",
+                "frame": {"image": "package:art/lcd-inset.png", "slice": [3, 3, 3, 3]}, "padding": 2}}},
+              {"target": "standby-docked", "set": {"look": {"font": "fonts/VT323-Regular.ttf", "size": 13, "color": "#ff5ee0", "background": "#07040e",
+                "frame": {"image": "package:art/lcd-inset.png", "slice": [3, 3, 3, 3]}, "padding": 2}}},
+              {"target": "standby-input", "set": {"look": {"font": "fonts/VT323-Regular.ttf", "size": 12, "color": "#f6b8ec", "background": "#07040e",
+                "frame": {"image": "package:art/lcd-inset.png", "slice": [3, 3, 3, 3]}, "padding": 2, "align": "left"}}},
+              {"target": "standby-shader", "set": {"look": {"font": "fonts/VT323-Regular.ttf", "size": 12, "color": "#39ff14", "background": "#07040e",
+                "frame": {"image": "package:art/lcd-inset.png", "slice": [3, 3, 3, 3]}, "padding": 2}}},
+              {"target": "chip-battery", "set": {"look": {"font": "fonts/VT323-Regular.ttf", "size": 11, "color": "#39ff14", "padding": 0, "frame": {"image": "package:art/chip-inset.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-vram", "set": {"look": {"font": "fonts/VT323-Regular.ttf", "size": 11, "color": "#ff5ee0", "padding": 0, "frame": {"image": "package:art/chip-inset.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-fps", "set": {"look": {"font": "fonts/VT323-Regular.ttf", "size": 11, "color": "#39ff14", "padding": 0, "frame": {"image": "package:art/chip-inset.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-shader", "set": {"look": {"font": "fonts/VT323-Regular.ttf", "size": 11, "color": "#39ff14", "padding": 0, "frame": {"image": "package:art/chip-inset.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-clock", "set": {"look": {"font": "fonts/DSEG7Classic-Regular.ttf", "size": 10, "color": "#ff5ee0", "background": "#07040e", "padding": 0, "frame": {"image": "package:art/lcd-inset.png", "slice": [2, 3, 2, 3]}}}}
+            ]
+          },
+          "fire-emblem": {
+            "name": "Fire Emblem",
+            "style": {"surface": "#1c120d", "surfaceAlt": "#2b1c14", "border": "#8f6a34",
+                      "text": "#f3e3c3", "textMuted": "#b89c74", "accent": "#5c281b", "focus": "#e8c47a"},
+            "patches": [
+              {"target": "emuamp", "set": {
+                "frame": {"image": "package:art/panel-frame-fe.png", "slice": [4, 4, 4, 4]},
+                "titleBar": {"background": "#2b1912", "height": 15,
+                  "frame": {"image": "package:art/title-bar-fe.png", "slice": [4, 6, 4, 6]},
+                  "glyphs": {"collapse": "package:art/glyph-minimize.png", "close": "package:art/glyph-close.png"},
+                  "look": {"font": "fonts/Marcellus-Regular.ttf", "size": 9, "color": "#f3e3c3", "align": "center"}}}},
+              {"target": "monitor", "set": {
+                "frame": {"image": "package:art/panel-frame-fe.png", "slice": [4, 4, 4, 4]},
+                "titleBar": {"background": "#2b1912", "height": 15,
+                  "frame": {"image": "package:art/title-bar-fe.png", "slice": [4, 6, 4, 6]},
+                  "glyphs": {"collapse": "package:art/glyph-minimize.png", "close": "package:art/glyph-close.png"},
+                  "look": {"font": "fonts/Marcellus-Regular.ttf", "size": 9, "color": "#f3e3c3", "align": "center"}}}},
+              {"target": "screen", "set": {
+                "frame": {"image": "package:art/game-frame-fe.png", "slice": [6, 6, 6, 6]},
+                "titleBar": {"background": "#2b1912", "height": 15,
+                  "frame": {"image": "package:art/title-bar-fe.png", "slice": [4, 6, 4, 6]},
+                  "look": {"font": "fonts/Marcellus-Regular.ttf", "size": 9, "color": "#f3e3c3", "align": "center"}}}},
+              {"target": "status", "set": {
+                "frame": {"image": "package:art/panel-frame-fe.png", "slice": [2, 4, 2, 4]}}},
+              {"target": "keys-left", "set": {"look": {"font": "fonts/Marcellus-Regular.ttf", "size": 9, "color": "#f3e3c3", "padding": 1,
+                "frame": {"image": "package:art/button-fe.png", "slice": [3, 4, 3, 4]},
+                "pressedFrame": {"image": "package:art/button-fe-pressed.png", "slice": [3, 4, 3, 4]}}}},
+              {"target": "keys-right", "set": {"look": {"font": "fonts/Marcellus-Regular.ttf", "size": 9, "color": "#f3e3c3", "padding": 1,
+                "frame": {"image": "package:art/button-fe.png", "slice": [3, 4, 3, 4]},
+                "pressedFrame": {"image": "package:art/button-fe-pressed.png", "slice": [3, 4, 3, 4]}}}},
+              {"target": "keys-status", "set": {"look": {"font": "fonts/Marcellus-Regular.ttf", "size": 9, "color": "#f3e3c3", "padding": 0,
+                "frame": {"image": "package:art/button-fe.png", "slice": [2, 3, 2, 3]},
+                "pressedFrame": {"image": "package:art/button-fe-pressed.png", "slice": [2, 3, 2, 3]}}}},
+              {"target": "lcd-title", "set": {"look": {"font": "fonts/Marcellus-Regular.ttf", "size": 10, "color": "#f3e3c3", "background": "#180f0a",
+                "frame": {"image": "package:art/lcd-inset-fe.png", "slice": [3, 3, 3, 3]}, "padding": 2, "align": "left"}}},
+              {"target": "lcd-active", "set": {"look": {"font": "fonts/JetBrainsMono-Regular.ttf", "size": 9, "color": "#e8c47a", "background": "#180f0a",
+                "frame": {"image": "package:art/lcd-inset-fe.png", "slice": [3, 3, 3, 3]}, "padding": 2, "align": "right"}}},
+              {"target": "standby-build", "set": {"look": {"font": "fonts/Ysabeau-Regular.ttf", "size": 10, "color": "#f3e3c3", "background": "#180f0a",
+                "frame": {"image": "package:art/lcd-inset-fe.png", "slice": [3, 3, 3, 3]}, "padding": 2, "align": "left"}}},
+              {"target": "standby-backend", "set": {"look": {"font": "fonts/Ysabeau-Regular.ttf", "size": 10, "color": "#e8c47a", "background": "#180f0a",
+                "frame": {"image": "package:art/lcd-inset-fe.png", "slice": [3, 3, 3, 3]}, "padding": 2}}},
+              {"target": "standby-docked", "set": {"look": {"font": "fonts/Ysabeau-Regular.ttf", "size": 10, "color": "#f3e3c3", "background": "#180f0a",
+                "frame": {"image": "package:art/lcd-inset-fe.png", "slice": [3, 3, 3, 3]}, "padding": 2}}},
+              {"target": "standby-input", "set": {"look": {"font": "fonts/Ysabeau-Regular.ttf", "size": 10, "color": "#d6be96", "background": "#180f0a",
+                "frame": {"image": "package:art/lcd-inset-fe.png", "slice": [3, 3, 3, 3]}, "padding": 2, "align": "left"}}},
+              {"target": "standby-shader", "set": {"look": {"font": "fonts/JetBrainsMono-Regular.ttf", "size": 9, "color": "#e8c47a", "background": "#180f0a",
+                "frame": {"image": "package:art/lcd-inset-fe.png", "slice": [3, 3, 3, 3]}, "padding": 2}}},
+              {"target": "chip-backend", "set": {"look": {"font": "fonts/Ysabeau-Regular.ttf", "size": 9, "color": "#f3e3c3", "padding": 0, "frame": {"image": "package:art/chip-inset-fe.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-docked", "set": {"look": {"font": "fonts/Ysabeau-Regular.ttf", "size": 9, "color": "#f3e3c3", "padding": 0, "frame": {"image": "package:art/chip-inset-fe.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-scale", "set": {"look": {"font": "fonts/JetBrainsMono-Regular.ttf", "size": 8, "color": "#f3e3c3", "padding": 0, "frame": {"image": "package:art/chip-inset-fe.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-res", "set": {"look": {"font": "fonts/JetBrainsMono-Regular.ttf", "size": 8, "color": "#f3e3c3", "padding": 0, "frame": {"image": "package:art/chip-inset-fe.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-input", "set": {"look": {"font": "fonts/Ysabeau-Regular.ttf", "size": 9, "color": "#d6be96", "padding": 0, "frame": {"image": "package:art/chip-inset-fe.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-battery", "set": {"look": {"font": "fonts/JetBrainsMono-Regular.ttf", "size": 8, "color": "#e8c47a", "padding": 0, "frame": {"image": "package:art/chip-inset-fe.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-vram", "set": {"look": {"font": "fonts/JetBrainsMono-Regular.ttf", "size": 8, "color": "#e8c47a", "padding": 0, "frame": {"image": "package:art/chip-inset-fe.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-fps", "set": {"look": {"font": "fonts/JetBrainsMono-Regular.ttf", "size": 8, "color": "#e8c47a", "padding": 0, "frame": {"image": "package:art/chip-inset-fe.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-shader", "set": {"look": {"font": "fonts/JetBrainsMono-Regular.ttf", "size": 8, "color": "#d6be96", "padding": 0, "frame": {"image": "package:art/chip-inset-fe.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-clock", "set": {"look": {"font": "fonts/DSEG7Classic-Regular.ttf", "size": 10, "color": "#e8c47a", "background": "#180f0a", "padding": 0, "frame": {"image": "package:art/lcd-inset-fe.png", "slice": [2, 3, 2, 3]}}}}
+            ]
+          },
+          "zelda": {
+            "name": "Legend of Zelda",
+            "style": {"surface": "#0b1f18", "surfaceAlt": "#133328", "border": "#b59246",
+                      "text": "#f3e6c2", "textMuted": "#9cb89f", "accent": "#1e5942", "focus": "#f0cf65",
+                      "icons": {"open-file": "art/icon-fairy-blue.png", "fullscreen": "art/icon-fairy-green.png",
+                                "restart": "art/icon-fairy-gold.png", "stop": "art/icon-fairy-pink.png"}},
+            "patches": [
+              {"target": "emuamp", "set": {
+                "frame": {"image": "package:art/panel-frame-zelda.png", "slice": [4, 4, 4, 4]},
+                "titleBar": {"background": "#103025", "height": 15,
+                  "frame": {"image": "package:art/title-bar-zelda.png", "slice": [4, 6, 4, 6]},
+                  "glyphs": {"collapse": "package:art/glyph-minimize.png", "close": "package:art/glyph-close.png"},
+                  "look": {"font": "fonts/Marcellus-Regular.ttf", "size": 9, "color": "#f3e6c2", "align": "center"}}}},
+              {"target": "monitor", "set": {
+                "frame": {"image": "package:art/panel-frame-zelda.png", "slice": [4, 4, 4, 4]},
+                "titleBar": {"background": "#103025", "height": 15,
+                  "frame": {"image": "package:art/title-bar-zelda.png", "slice": [4, 6, 4, 6]},
+                  "glyphs": {"collapse": "package:art/glyph-minimize.png", "close": "package:art/glyph-close.png"},
+                  "look": {"font": "fonts/Marcellus-Regular.ttf", "size": 9, "color": "#f3e6c2", "align": "center"}}}},
+              {"target": "screen", "set": {
+                "frame": {"image": "package:art/game-frame-zelda.png", "slice": [6, 6, 6, 6]},
+                "titleBar": {"background": "#103025", "height": 15,
+                  "frame": {"image": "package:art/title-bar-zelda.png", "slice": [4, 6, 4, 6]},
+                  "look": {"font": "fonts/Marcellus-Regular.ttf", "size": 9, "color": "#f3e6c2", "align": "center"}}}},
+              {"target": "status", "set": {
+                "frame": {"image": "package:art/panel-frame-zelda.png", "slice": [2, 4, 2, 4]}}},
+              {"target": "keys-left", "set": {"look": {"font": "fonts/Marcellus-Regular.ttf", "size": 9, "color": "#f3e6c2", "padding": 1,
+                "frame": {"image": "package:art/button-zelda.png", "slice": [3, 4, 3, 4]},
+                "pressedFrame": {"image": "package:art/button-zelda-pressed.png", "slice": [3, 4, 3, 4]}}}},
+              {"target": "keys-right", "set": {"look": {"font": "fonts/Marcellus-Regular.ttf", "size": 9, "color": "#f3e6c2", "padding": 1,
+                "frame": {"image": "package:art/button-zelda.png", "slice": [3, 4, 3, 4]},
+                "pressedFrame": {"image": "package:art/button-zelda-pressed.png", "slice": [3, 4, 3, 4]}}}},
+              {"target": "keys-status", "set": {"look": {"font": "fonts/Marcellus-Regular.ttf", "size": 9, "color": "#f3e6c2", "padding": 0,
+                "frame": {"image": "package:art/button-zelda.png", "slice": [2, 3, 2, 3]},
+                "pressedFrame": {"image": "package:art/button-zelda-pressed.png", "slice": [2, 3, 2, 3]}}}},
+              {"target": "lcd-title", "set": {"look": {"font": "fonts/Marcellus-Regular.ttf", "size": 10, "color": "#f3e6c2", "background": "#081712",
+                "frame": {"image": "package:art/lcd-inset-zelda.png", "slice": [3, 3, 3, 3]}, "padding": 2, "align": "left"}}},
+              {"target": "lcd-active", "set": {"look": {"font": "fonts/JetBrainsMono-Regular.ttf", "size": 9, "color": "#f0cf65", "background": "#081712",
+                "frame": {"image": "package:art/lcd-inset-zelda.png", "slice": [3, 3, 3, 3]}, "padding": 2, "align": "right"}}},
+              {"target": "standby-build", "set": {"look": {"font": "fonts/Ysabeau-Regular.ttf", "size": 10, "color": "#f3e6c2", "background": "#081712",
+                "frame": {"image": "package:art/lcd-inset-zelda.png", "slice": [3, 3, 3, 3]}, "padding": 2, "align": "left"}}},
+              {"target": "standby-backend", "set": {"look": {"font": "fonts/Ysabeau-Regular.ttf", "size": 10, "color": "#f0cf65", "background": "#081712",
+                "frame": {"image": "package:art/lcd-inset-zelda.png", "slice": [3, 3, 3, 3]}, "padding": 2}}},
+              {"target": "standby-docked", "set": {"look": {"font": "fonts/Ysabeau-Regular.ttf", "size": 10, "color": "#7ae6b0", "background": "#081712",
+                "frame": {"image": "package:art/lcd-inset-zelda.png", "slice": [3, 3, 3, 3]}, "padding": 2}}},
+              {"target": "standby-input", "set": {"look": {"font": "fonts/Ysabeau-Regular.ttf", "size": 10, "color": "#bdd6be", "background": "#081712",
+                "frame": {"image": "package:art/lcd-inset-zelda.png", "slice": [3, 3, 3, 3]}, "padding": 2, "align": "left"}}},
+              {"target": "standby-shader", "set": {
+                "states": {"stall": {"text": "SHADERS: STALL", "image": "package:art/icon-fairy-pink.png"},
+                           "compiling": {"text": "SHADERS: COMPILING {n}", "image": "package:art/icon-fairy-gold.png"},
+                           "cache": {"text": "SHADERS: CACHE {n}", "image": "package:art/icon-fairy-blue.png"},
+                           "idle": {"text": "SHADERS: READY", "image": "package:art/icon-fairy-green.png"}},
+                "look": {"font": "fonts/JetBrainsMono-Regular.ttf", "size": 9, "color": "#f0cf65", "background": "#081712",
+                         "frame": {"image": "package:art/lcd-inset-zelda.png", "slice": [3, 3, 3, 3]}, "padding": 2}}},
+              {"target": "chip-backend", "set": {"look": {"font": "fonts/Ysabeau-Regular.ttf", "size": 9, "color": "#f3e6c2", "padding": 0, "frame": {"image": "package:art/chip-inset-zelda.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-docked", "set": {"look": {"font": "fonts/Ysabeau-Regular.ttf", "size": 9, "color": "#f3e6c2", "padding": 0, "frame": {"image": "package:art/chip-inset-zelda.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-scale", "set": {"look": {"font": "fonts/JetBrainsMono-Regular.ttf", "size": 8, "color": "#f3e6c2", "padding": 0, "frame": {"image": "package:art/chip-inset-zelda.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-res", "set": {"look": {"font": "fonts/JetBrainsMono-Regular.ttf", "size": 8, "color": "#f3e6c2", "padding": 0, "frame": {"image": "package:art/chip-inset-zelda.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-input", "set": {"look": {"font": "fonts/Ysabeau-Regular.ttf", "size": 9, "color": "#bdd6be", "padding": 0, "frame": {"image": "package:art/chip-inset-zelda.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-battery", "set": {"look": {"font": "fonts/JetBrainsMono-Regular.ttf", "size": 8, "color": "#7ae6b0", "padding": 0, "frame": {"image": "package:art/chip-inset-zelda.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-vram", "set": {"look": {"font": "fonts/JetBrainsMono-Regular.ttf", "size": 8, "color": "#f0cf65", "padding": 0, "frame": {"image": "package:art/chip-inset-zelda.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-fps", "set": {"look": {"font": "fonts/JetBrainsMono-Regular.ttf", "size": 8, "color": "#7ae6b0", "padding": 0, "frame": {"image": "package:art/chip-inset-zelda.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-shader", "set": {
+                "states": {"stall": {"text": "SHADERS: STALL", "image": "package:art/icon-fairy-pink.png"},
+                           "compiling": {"text": "SHADERS: COMPILING {n}", "image": "package:art/icon-fairy-gold.png"},
+                           "cache": {"text": "SHADERS: CACHE {n}", "image": "package:art/icon-fairy-blue.png"},
+                           "idle": {"text": "SHADERS: IDLE", "image": "package:art/icon-fairy-blue.png"}},
+                "look": {"font": "fonts/JetBrainsMono-Regular.ttf", "size": 8, "color": "#d8c48a", "padding": 0, "frame": {"image": "package:art/chip-inset-zelda.png", "slice": [2, 5, 2, 5]}}}},
+              {"target": "chip-clock", "set": {"look": {"font": "fonts/DSEG7Classic-Regular.ttf", "size": 10, "color": "#f0cf65", "background": "#081712", "padding": 0, "frame": {"image": "package:art/lcd-inset-zelda.png", "slice": [2, 3, 2, 3]}}}}
+            ]
+          }
+        }
+      }
+    }
+  },
+  "library": {
+    "style": {"surface": "#04070a", "surfaceAlt": "#09110d", "border": "#222938", "text": "#6dff90",
+              "textMuted": "#45a862", "accent": "#1c5e3a", "focus": "#39ff14", "radius": 0,
+              "font": "fonts/VT323-Regular.ttf"},
+    "layout": {"type": "row", "gap": 8, "padding": 4, "children": [
+      {"type": "column", "grow": 7, "gap": 3, "children": [
+        {"type": "search"},
+        {"id": "games", "type": "collection", "view": "list", "grow": 1,
+         "rowFields": [
+           {"field": "title", "look": {"size": 15}},
+           {"field": "playTime", "align": "end", "look": {"size": 14}}]}]},
+      {"id": "preview", "type": "details", "grow": 3, "minSize": [270, 0], "maxSize": [380, 0], "gap": 6, "padding": 8, "children": [
+        {"id": "preview-art", "type": "image", "sources": ["cover", "screenshot", "icon"], "fit": "contain",
+         "align": ["center", "center"], "minSize": [220, 150], "maxSize": [340, 220], "radius": 4},
+        {"id": "meta-title", "type": "text", "field": "title", "look": {"size": 19}},
+        {"type": "row", "gap": 10, "children": [
+          {"type": "text", "field": "fileType", "look": {"size": 13}},
+          {"type": "text", "field": "size", "look": {"size": 13}},
+          {"type": "text", "field": "playTime", "look": {"size": 13}}]},
+        {"type": "row", "gap": 10, "children": [
+          {"type": "text", "field": "developer", "look": {"size": 12}},
+          {"type": "text", "field": "genre", "look": {"size": 12}},
+          {"type": "text", "field": "releaseDate", "look": {"size": 12}}]},
+        {"id": "meta-desc", "type": "text", "field": "description", "grow": 1, "look": {"size": 13}},
+        {"type": "row", "gap": 8, "children": [
+          {"type": "actions", "items": [{"command": "play", "label": "PLAY"}], "emphasis": "primary"},
+          {"type": "actions", "items": [{"command": "properties", "label": "DETAILS"}]}]}]}]},
+    "options": {
+      "palette": {
+        "name": "Color scheme",
+        "default": "phosphor",
+        "choices": {
+          "phosphor": {"name": "Phosphor Green"},
+          "vibecoded": {
+            "name": "Vibecoded Magenta",
+            "style": {"surface": "#06040d", "surfaceAlt": "#10081c", "border": "#3c1952",
+                      "text": "#ff5ee0", "textMuted": "#b066c4", "accent": "#5c1252", "focus": "#39ff14"}
+          },
+          "fire-emblem": {
+            "name": "Fire Emblem",
+            "style": {"surface": "#140d0a", "surfaceAlt": "#1e140f", "border": "#6e4f28",
+                      "text": "#f3e3c3", "textMuted": "#b89c74", "accent": "#5c281b", "focus": "#e8c47a",
+                      "font": "fonts/Ysabeau-Regular.ttf"},
+            "patches": [
+              {"target": "games", "set": {"rowFields": [
+                {"field": "title", "look": {"font": "fonts/Marcellus-Regular.ttf", "size": 12}},
+                {"field": "playTime", "align": "end", "look": {"font": "fonts/JetBrainsMono-Regular.ttf", "size": 10}}]}},
+              {"target": "meta-title", "set": {"look": {"font": "fonts/Marcellus-Regular.ttf", "size": 15}}},
+              {"target": "meta-desc", "set": {"look": {"font": "fonts/Ysabeau-Regular.ttf", "size": 10}}}
+            ]
+          },
+          "zelda": {
+            "name": "Legend of Zelda",
+            "style": {"surface": "#081712", "surfaceAlt": "#0f2920", "border": "#7d6630",
+                      "text": "#f3e6c2", "textMuted": "#9cb89f", "accent": "#1e5942", "focus": "#f0cf65",
+                      "font": "fonts/Ysabeau-Regular.ttf"},
+            "patches": [
+              {"target": "games", "set": {"rowFields": [
+                {"field": "title", "look": {"font": "fonts/Marcellus-Regular.ttf", "size": 12}},
+                {"field": "playTime", "align": "end", "look": {"font": "fonts/JetBrainsMono-Regular.ttf", "size": 10}}]}},
+              {"target": "meta-title", "set": {"look": {"font": "fonts/Marcellus-Regular.ttf", "size": 15}}},
+              {"target": "meta-desc", "set": {"look": {"font": "fonts/Ysabeau-Regular.ttf", "size": 10}}}
+            ]
+          }
+        }
+      }
+    }
+  },
+  "overlay": {
+    "blocks": ["graph", "fps", "vram", "frametime", "ram", "shaders"],
+    "columns": 2,
+    "graphPosition": "left",
+    "anchor": "topLeft",
+    "margin": 8,
+    "scale": 0.72,
+    "font": "Monospace",
+    "style": {"background": "#040a07f2", "border": {"color": "#267346", "width": 1}, "radius": 0, "padding": 4,
+              "gap": 5, "text": "#d8ffe4", "label": "#5ea878", "graph": "#020604", "fps": "#39ff14",
+              "frametime": "#5ceeff", "good": "#39ff14", "warn": "#ffd04a", "bad": "#ff5268"},
+    "options": {
+      "palette": {
+        "name": "Color scheme",
+        "default": "phosphor",
+        "choices": {
+          "phosphor": {"name": "Phosphor Green"},
+          "vibecoded": {
+            "name": "Vibecoded Magenta",
+            "style": {"background": "#080412f2", "border": {"color": "#ff3ec8", "width": 1},
+                      "text": "#f5e8ff", "label": "#a878c4", "graph": "#05020d", "fps": "#39ff14",
+                      "frametime": "#ff3ec8", "good": "#39ff14", "warn": "#ff5ee0", "bad": "#ff3ec8"}
+          },
+          "fire-emblem": {
+            "name": "Fire Emblem",
+            "font": "JetBrains Mono",
+            "style": {"background": "#ead6b0f5", "border": {"color": "#8f6a34", "width": 2},
+                      "text": "#24160e", "label": "#6b4e34", "graph": "#dfc598", "fps": "#9e2a22",
+                      "frametime": "#5e3418", "good": "#2d6a32", "warn": "#b86b14", "bad": "#a82020"}
+          },
+          "zelda": {
+            "name": "Legend of Zelda",
+            "font": "JetBrains Mono",
+            "style": {"background": "#122e24f5", "border": {"color": "#d8b45a", "width": 2},
+                      "text": "#f3e6c2", "label": "#9cb89f", "graph": "#0c2119", "fps": "#f0cf65",
+                      "frametime": "#7ae6b0", "good": "#5ce68a", "warn": "#f0c048", "bad": "#e65c5c"}
+          }
+        }
+      }
+    }
+  }
+}

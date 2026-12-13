@@ -16,6 +16,7 @@ members = [
     "crates/viberden-policy",
     "crates/viberden-session",
     "crates/viberden-shader",
+    "crates/viberden-theme",
     "crates/viberden-types",
     "xtask",
 ]

@@ -17,6 +17,7 @@
 namespace Dynarmic::A64 {
 
 void Translate(IR::Block& block, LocationDescriptor descriptor, MemoryReadCodeFuncType memory_read_code, TranslationOptions options) {
+    constexpr std::size_t kMaxBlockInstructions = 64;
     const bool single_step = descriptor.SingleStepping();
     TranslatorVisitor visitor{block, descriptor, std::move(options)};
 
@@ -34,9 +35,9 @@ void Translate(IR::Block& block, LocationDescriptor descriptor, MemoryReadCodeFu
         }
         visitor.ir.current_location = visitor.ir.current_location->AdvancePC(4);
         block.CycleCount()++;
-    } while (should_continue && !single_step);
+    } while (should_continue && !single_step && block.CycleCount() < kMaxBlockInstructions);
 
-    if (single_step && should_continue) {
+    if (should_continue) {
         visitor.ir.SetTerm(IR::Term::LinkBlock{*visitor.ir.current_location});
     }
     ASSERT(block.HasTerminal() && "Terminal has not been set");

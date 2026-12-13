@@ -1874,3 +1874,38 @@ fn real_jit_b7_d50_frint_rounding_and_inexact_flag() {
     assert_eq!(after_frintn_v.v[0], u128::from_le_bytes(vec_expected_bytes));
     assert_eq!(after_frintn_v.fpsr.raw() & Fpsr::IXC_BIT, 0);
 }
+
+#[test]
+fn real_jit_b3_basic_block_upper_bound_caps_straight_line_nops_at_64() {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, 0);
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+
+    let base = 0x1000_u64;
+    let mut env = TestJitEnv::new(1);
+    env.map_page(base, PagePerms::RWX);
+
+    // 80 straight-line NOPs followed by BRK #0x77.
+    let mut insns = vec![0xD503_201F_u32; 80];
+    insns.push(0xD420_0EE0_u32);
+    env.write_insns(base, &insns);
+
+    let ctx = CpuContext {
+        pc: GuestVAddr::new(base),
+        ..CpuContext::default()
+    };
+    core.set_context(&ctx).unwrap();
+
+    let halt = core.run(&mut env);
+    assert_eq!(halt, HaltReason::TicksExhausted);
+
+    let after = core.context().unwrap();
+    assert_eq!(
+        after.pc,
+        GuestVAddr::new(base + crate::DYNARMIC_MAX_BLOCK_INSTRUCTIONS * 4)
+    );
+    assert_eq!(env.ticks_added, crate::DYNARMIC_MAX_BLOCK_INSTRUCTIONS);
+    assert_eq!(env.ticks_remaining, 0);
+}

@@ -52,6 +52,12 @@ use abi::VIBERDEN_STATUS_OK;
 use library::ExclusiveMonitorInner;
 use wake::DynarmicWakeState;
 
+/// Maximum number of A64 instructions translated into a single Dynarmic basic block (`[B3]`).
+///
+/// Matches `kMaxBlockInstructions` in `a64_translate.cpp` so deterministic tick budgets cannot
+/// overrun unbounded straight-line guest instruction streams.
+pub const DYNARMIC_MAX_BLOCK_INSTRUCTIONS: u64 = 64;
+
 /// Returns the C++ compiler ID and version used to build the host/smoke C++20 bridge libraries
 /// for build-time diagnostics (`[D4]`).
 ///

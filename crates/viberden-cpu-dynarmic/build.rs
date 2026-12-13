@@ -13,6 +13,9 @@ fn emit_rerun_directives() {
     println!("cargo:rerun-if-changed=bridge/compat");
     println!("cargo:rerun-if-changed=third_party/dynarmic-base");
     println!(
+        "cargo:rerun-if-changed=third_party/dynarmic-base/dynarmic/frontend/A64/translate/a64_translate.cpp"
+    );
+    println!(
         "cargo:rerun-if-changed=third_party/dynarmic-base/dynarmic/backend/x64/emit_x64_floating_point.cpp"
     );
     println!(

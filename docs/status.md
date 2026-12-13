@@ -4,18 +4,18 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-12 · branch `dev` (base `main` em `d5f069c`, Rodada 2 Waves 1–3 integradas)
+Atualizado: 2026-12-13 · branch `dev` (base `main` em `d5f069c`, Rodada 2 Waves 1–4 integradas)
 
 ---
 
 ## 1. Marco atual e fila
 
-**Marco atual:** **Fase 0 + Etapa 1.0 + Rodada 1 Waves 1–4 promovidas para `main` (`d5f069c`); Rodada 2 — Wave 1 (`70d19b5`) e Wave 2 (`cfe260e`) aprovadas por unanimidade pelos dois revisores externos (`0 [B]`); Rodada 2 — Wave 3 + Delta (`[B1]`–`[B4]`, `[D-W3-1..3]`, `BreakEvent::payload_u32`) integrados na `dev` (`nxdiag.nro` real passou `__libnx_initheap` e alcançou 15.503 instruções / 35 IPCs com 0 divergências em `verify-base`, apontando próximo gap `345-32` / `appletOE` cmd 91).**
-Próximo marco: **aprovação externa do Delta da Wave 3 e Wave 4 (`nxdiag.nro` real gerando `report.json` limpo no SD virtual)** → **Degrau 1B (`amberlith.nro`)**.
+**Marco atual:** **Fase 0 + Etapa 1.0 + Rodada 1 Waves 1–4 promovidas para `main` (`d5f069c`); Rodada 2 Waves 1–3 + Delta (`70d19b5`, `cfe260e`, `e7dd31e`) aprovadas por unanimidade pelos dois revisores externos (`0 [B]`); Rodada 2 — Wave 4 (`vi:*` + `IHOSBinderDriver` + `nvdrv*` + 5 devices Tegra X1 + `applet` display layer + `can_contain` ASLR + `hid` cmd 11) integrada na `dev` (em revisão externa): Degrau 1A concluído com `nxdiag.nro export` real gerando `report.json` válido (33.951 B, 7/7 categorias, `Storage` 14/14 good, `GPU` 9/10 good, `System Info` 19 good) em `dynarmic`, e 17.233 instruções consecutivas com 0 divergências em `verify-base` antes do opcode NEON `0x6ebea7de` ainda não coberto no `InterpA64`.**
+Próximo marco: **aprovação externa da Wave 4** → **Degrau 1B (`amberlith-1.31.0.nro`)** (mais polimentos `[D]` registrados da Wave 3 Delta: `D-Δ3-1`..`D-Δ3-5`).
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Fase 1 — Rodada 2 (Degrau 1A `nxdiag.nro`)** | **Waves 1–2 aprovadas; Delta da Wave 3 na `dev` (em revisão externa); Wave 4 (`nxdiag.nro` `345-32`) em trabalho isolado** | Aguardar aprovação da Wave 3 e fechar gaps do `nxdiag.nro` real até gerar `report.json` limpo no SD virtual |
+| **1** | **Fase 1 — Rodada 2 (Degrau 1A `nxdiag.nro` → 1B `amberlith.nro`)** | **Waves 1–3 aprovadas; Wave 4 (`nxdiag.nro` `report.json` 7/7) na `dev` em revisão externa** | Aguardar aprovação da Wave 4 e iniciar bring-up isolado do Degrau 1B (`amberlith-1.31.0.nro`) |
 | **2** | **Validação física AMD (Windows)** | **Aberto (paralelo, não bloqueia Fase 1 em `exact`)** | Rodar `tools/windows/viberden.ps1 gate -Gpu amd` quando houver GPU AMD disponível; obrigatório pela porta de dois fabricantes antes de qualquer padrão relaxado |
 | **3** | **Fase 2 — Switch 2 (NX2)** | **Após critério de saída da Fase 1** | Famílias não-gráficas de `amberlith-ounce` (NPDM `0x300`, 12 GB, serviços NX2) → Pokopia → Ocarina → FE → Bananza; re-medição de otimizações adiadas (P1–P3, consolidação de pousos, residência/caches) apenas sobre traces representativos (§13.1). *Refs `Vibeden` (8 GB VRAM / `dynarmic-fast`): `8f45ec86` (`GC_V2` ASTC/ImagePool), `77d67f89` (present lazy), `eab623bb` (`EDEN_SIMULATE_VRAM_MIB` + VMA 64 MiB), `5531e8c5` (Fritchii v6.5 JIT).* |
 
@@ -33,8 +33,9 @@ Próximo marco: **aprovação externa do Delta da Wave 3 e Wave 4 (`nxdiag.nro` 
 O Switch 1 existe **exclusivamente como andaime de bring-up** (oráculo de hardware aberto). Fora
 de escopo nesta fase: A32, desempenho em Switch 1 e compatibilidade ampla de Switch 1.
 
-- [ ] `GGLinnk/nxdiag` (`nxdiag export`) gerando `report.json` limpo (SVCs, `svcGetInfo`,
-      `svcQueryMemory`, serviços básicos, FS e bring-up `deko3d`).
+- [x] `GGLinnk/nxdiag` (`nxdiag export`) gerando `report.json` limpo (33.951 B, 7/7 categorias em
+      `dynarmic`: `Storage` 14/14 good, `GPU` 9/10 good, `System Info` 19 good; `verify-base`
+      17.233 instruções sem divergência até `InterpA64::UnsupportedInstruction(0x6ebea7de)`).
 - [ ] `scarletnx/amberlith` (NRO Switch 1 / `deko3d`) passando (`cpu`, `kernel`, `display`,
       `service`, `graphics`, `blit2d`) com conferência diferencial `InterpA64` vs `dynarmic-base`
       (`verify-base`). *Refs de consulta em `Vibeden` (Degrau 1B / `dynarmic-base`): `e6822ae5` (MaxwellDMA linhas pitched invertidas e slices de volume), `bb3f4cc8` (TCS/PRET/tess/ClipDistance), `e7749e51` (NEON `SQRSHL/UQRSHL/SQDMLAL/SQDMLSL/SQDMULL/SQRSHRN`), `4853bb58` (`SDIV32/0`, SM4 ptr, `SQSHLU`, `FRINT`/`FRSQRTE` IXC, `MRS CNTVCT/DAIF`), `02886061` (`VK_FORMAT_R64_UINT`/`R64_SINT`).*

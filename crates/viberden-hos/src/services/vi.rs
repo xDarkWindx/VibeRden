@@ -14,7 +14,7 @@
 //! - Headless [`BinderBufferQueue`] (64 slots) with strict bounds-checked Android
 //!   [`InputParcel`] / [`OutputParcel`] framing and single-threaded consumer auto-recycle.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use viberden_types::KernelObjectHandle;
@@ -24,6 +24,7 @@ use crate::ipc::{
     ServiceHandler,
 };
 use crate::result::ResultCode;
+use crate::svc::KernelState;
 
 /// Diagnostic mode label describing the Phase 1 headless `BufferQueue` consumer policy.
 pub const HEADLESS_BUFFER_QUEUE_MODE: &str = "headless-auto-recycle";
@@ -50,6 +51,16 @@ pub const NUM_BUFFER_SLOTS: usize = 64;
 pub const PARCEL_HEADER_SIZE: usize = 16;
 /// Total serialized byte size of a `NativeWindow` interface parcel (`16 + 40 + 4 = 60`).
 pub const NATIVE_WINDOW_PARCEL_SIZE: usize = 60;
+/// Maximum number of recent frames retained by `BinderBufferQueue` for `GetBufferHistory`.
+pub const BUFFER_HISTORY_CAPACITY: usize = 8;
+/// Wire byte size of a single `BufferHistoryInfo` entry (`32` bytes).
+pub const BUFFER_HISTORY_INFO_SIZE: usize = 32;
+/// Display `VSync` interval in 19.2 MHz ticks (`19_200_000 / 60 = 320_000` ticks = 60 Hz).
+pub const VSYNC_INTERVAL_TICKS: u64 = 320_000;
+/// Required memory alignment returned by `GetIndirectLayerImageRequiredMemoryInfo` (`0x1000`).
+pub const INDIRECT_LAYER_IMAGE_ALIGNMENT: i64 = 0x1000;
+/// Required memory size granularity for `GetIndirectLayerImageRequiredMemoryInfo` (`0x20000`).
+const INDIRECT_LAYER_IMAGE_GRANULARITY: u64 = 0x20000;
 
 const DISPLAY_NAME_SIZE: usize = 0x40;
 const DEFAULT_WIDTH: u32 = DisplayResolution::UndockedWidth as u32;
@@ -231,16 +242,43 @@ pub enum BinderStatus {
 }
 
 /// Lifecycle state of a single [`BinderBufferQueue`] slot.
+#[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BufferSlotState {
-    /// Slot is free and eligible for `DequeueBuffer`.
-    Free,
-    /// Slot is owned by the producer after `DequeueBuffer`.
-    Dequeued,
-    /// Slot has been queued by the producer.
-    Queued,
-    /// Slot is currently acquired by the headless consumer.
-    Acquired,
+    /// Slot is free and eligible for `DequeueBuffer` (`0`).
+    Free = 0,
+    /// Slot is owned by the producer after `DequeueBuffer` (`1`).
+    Dequeued = 1,
+    /// Slot has been queued by the producer (`2`).
+    Queued = 2,
+    /// Slot is currently acquired by the headless consumer (`3`).
+    Acquired = 3,
+}
+
+/// Single buffer history entry returned by `IGraphicBufferProducer::GetBufferHistory` (32 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferHistoryInfo {
+    /// Monotonic frame number assigned on `QueueBuffer`.
+    pub frame_number: u64,
+    /// Producer queue timestamp in nanoseconds.
+    pub queue_time: i64,
+    /// Presentation timestamp in nanoseconds.
+    pub presentation_time: i64,
+    /// Slot lifecycle state at the time the entry was recorded.
+    pub state: BufferSlotState,
+}
+
+impl BufferHistoryInfo {
+    /// Serializes this entry into its 32-byte wire layout (`u64`, `i64`, `i64`, `u32`, 4 B pad).
+    #[must_use]
+    pub fn encode(&self) -> [u8; BUFFER_HISTORY_INFO_SIZE] {
+        let mut out = [0u8; BUFFER_HISTORY_INFO_SIZE];
+        write_bytes_at(&mut out, 0, &self.frame_number.to_le_bytes());
+        write_bytes_at(&mut out, 8, &self.queue_time.to_le_bytes());
+        write_bytes_at(&mut out, 16, &self.presentation_time.to_le_bytes());
+        write_bytes_at(&mut out, 24, &(self.state as u32).to_le_bytes());
+        out
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -467,6 +505,7 @@ pub struct BinderBufferQueue {
     last_presented_slot: Option<i32>,
     strong_refcount: i32,
     weak_refcount: i32,
+    buffer_history: VecDeque<BufferHistoryInfo>,
 }
 
 impl Default for BinderBufferQueue {
@@ -494,6 +533,7 @@ impl BinderBufferQueue {
             last_presented_slot: None,
             strong_refcount: 0,
             weak_refcount: 0,
+            buffer_history: VecDeque::with_capacity(BUFFER_HISTORY_CAPACITY),
         }
     }
 
@@ -565,6 +605,7 @@ impl BinderBufferQueue {
             10 => self.tx_connect(&mut parcel, &mut out),
             11 => self.tx_disconnect(&mut parcel),
             14 => self.tx_set_preallocated_buffer(&mut parcel),
+            17 => self.tx_get_buffer_history(&mut parcel, &mut out),
             _ => BinderStatus::InvalidOperation,
         };
 
@@ -746,6 +787,7 @@ impl BinderBufferQueue {
             write_zero_queue_output(out);
             return BinderStatus::BadValue;
         }
+        let timestamp = read_i64_le(input_body, 0).unwrap_or(0);
         let sticky_transform = read_u32_le(input_body, 36).unwrap_or(0);
 
         let valid_slot = self
@@ -771,14 +813,24 @@ impl BinderBufferQueue {
         }
 
         let max_count = self.max_buffer_count();
+        let new_state = if max_count >= 2 {
+            BufferSlotState::Acquired
+        } else {
+            BufferSlotState::Free
+        };
         if let Some(slot) = self.slots.get_mut(slot_idx) {
             slot.frame_number = self.frame_counter;
-            slot.state = if max_count >= 2 {
-                BufferSlotState::Acquired
-            } else {
-                BufferSlotState::Free
-            };
+            slot.state = new_state;
         }
+        if self.buffer_history.len() >= BUFFER_HISTORY_CAPACITY {
+            let _ = self.buffer_history.pop_front();
+        }
+        self.buffer_history.push_back(BufferHistoryInfo {
+            frame_number: self.frame_counter,
+            queue_time: timestamp,
+            presentation_time: timestamp,
+            state: new_state,
+        });
 
         self.write_queue_output(out);
         BinderStatus::NoError
@@ -886,6 +938,32 @@ impl BinderBufferQueue {
         BinderStatus::NoError
     }
 
+    fn tx_get_buffer_history(
+        &self,
+        parcel: &mut InputParcel<'_>,
+        out: &mut OutputParcel,
+    ) -> BinderStatus {
+        let Some(request) = parcel.read_i32() else {
+            out.write_i32(BinderStatus::BadValue as i32);
+            out.write_i32(0);
+            return BinderStatus::NoError;
+        };
+        if request <= 0 {
+            out.write_i32(BinderStatus::BadValue as i32);
+            out.write_i32(0);
+            return BinderStatus::NoError;
+        }
+        let req_usize = usize::try_from(request).unwrap_or(0);
+        let count = req_usize.min(self.buffer_history.len());
+        let count_i32 = i32::try_from(count).unwrap_or(0);
+        out.write_i32(BinderStatus::NoError as i32);
+        out.write_i32(count_i32);
+        for entry in self.buffer_history.iter().rev().take(count) {
+            out.write_bytes_aligned(&entry.encode());
+        }
+        BinderStatus::NoError
+    }
+
     fn write_queue_output(&self, out: &mut OutputParcel) {
         out.write_u32(self.default_width);
         out.write_u32(self.default_height);
@@ -971,6 +1049,8 @@ pub struct ViState {
     binders: BTreeMap<i32, BinderBufferQueue>,
     next_binder_id: i32,
     total_queued_frames: u64,
+    vsync_events: BTreeSet<KernelObjectHandle>,
+    next_vsync_deadline: Option<u64>,
 }
 
 impl Default for ViState {
@@ -1001,6 +1081,8 @@ impl ViState {
             binders: BTreeMap::new(),
             next_binder_id: 1,
             total_queued_frames: 0,
+            vsync_events: BTreeSet::new(),
+            next_vsync_deadline: None,
         }
     }
 
@@ -1228,6 +1310,61 @@ impl ViState {
         Some((reply, status))
     }
 
+    /// Registers a display `VSync` event handle for periodic 60 Hz signaling.
+    pub fn register_vsync_event(&mut self, handle: KernelObjectHandle) {
+        self.vsync_events.insert(handle);
+    }
+
+    /// Unregisters a display `VSync` event handle and clears the pending deadline if none remain.
+    pub fn unregister_vsync_event(&mut self, handle: KernelObjectHandle) {
+        self.vsync_events.remove(&handle);
+        if self.vsync_events.is_empty() {
+            self.next_vsync_deadline = None;
+        }
+    }
+
+    /// Returns the next 60 Hz `VSync` tick deadline when at least one `VSync` event is registered.
+    #[must_use]
+    pub fn next_vsync_tick(&self, now_tick: u64) -> Option<u64> {
+        if self.vsync_events.is_empty() {
+            return None;
+        }
+        Some(
+            self.next_vsync_deadline
+                .unwrap_or_else(|| now_tick.saturating_add(VSYNC_INTERVAL_TICKS)),
+        )
+    }
+
+    /// Signals all registered `VSync` events whenever `now_tick` reaches or passes the next `VSync`
+    /// deadline, advancing the deadline to the next 60 Hz boundary strictly after `now_tick`.
+    pub fn signal_due_vsync_events(&mut self, now_tick: u64, kernel: &mut KernelState) -> usize {
+        if self.vsync_events.is_empty() {
+            self.next_vsync_deadline = None;
+            return 0;
+        }
+        let deadline = self
+            .next_vsync_deadline
+            .unwrap_or_else(|| now_tick.saturating_add(VSYNC_INTERVAL_TICKS));
+        if now_tick < deadline {
+            self.next_vsync_deadline = Some(deadline);
+            return 0;
+        }
+        let mut signaled = 0usize;
+        for &handle in &self.vsync_events {
+            if let Ok(obj) = kernel.objects_mut().get_mut(handle)
+                && let Some(ev) = obj.as_event_mut()
+            {
+                ev.signaled = true;
+                signaled = signaled.saturating_add(1);
+            }
+        }
+        let elapsed = now_tick.saturating_sub(deadline);
+        let steps = (elapsed / VSYNC_INTERVAL_TICKS).saturating_add(1);
+        self.next_vsync_deadline =
+            Some(deadline.saturating_add(steps.saturating_mul(VSYNC_INTERVAL_TICKS)));
+        signaled
+    }
+
     fn alloc_layer_id(&mut self) -> Result<u64, ResultCode> {
         let id = self.next_layer_id;
         self.next_layer_id = self
@@ -1348,6 +1485,11 @@ pub const APPLICATION_DISPLAY_SERVICE_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 2102,
         name: "ConvertScalingMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2460,
+        name: "GetIndirectLayerImageRequiredMemoryInfo",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -1733,6 +1875,9 @@ impl ApplicationDisplayService {
             Err(rc) => return IpcResponse::err(rc),
         };
         self.vsync_events.insert(display_id, obj_h);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.register_vsync_event(obj_h);
+        }
         IpcResponse {
             result: ResultCode::SUCCESS,
             raw_out: Vec::new(),
@@ -1742,6 +1887,34 @@ impl ApplicationDisplayService {
             always_move_handles: false,
         }
     }
+
+    fn handle_get_indirect_layer_image_required_memory_info(req: &IpcRequest<'_>) -> IpcResponse {
+        let (Some(width), Some(height)) = (read_i64_le(req.raw_in, 0), read_i64_le(req.raw_in, 8))
+        else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(size) = compute_indirect_layer_image_size(width, height) else {
+            return IpcResponse::err(ResultCode::VI_OPERATION_FAILED);
+        };
+        let mut raw_out = Vec::with_capacity(16);
+        raw_out.extend_from_slice(&size.to_le_bytes());
+        raw_out.extend_from_slice(&INDIRECT_LAYER_IMAGE_ALIGNMENT.to_le_bytes());
+        IpcResponse::ok_raw(raw_out)
+    }
+}
+
+fn compute_indirect_layer_image_size(width: i64, height: i64) -> Option<i64> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let w = u64::try_from(width).ok()?;
+    let h = u64::try_from(height).ok()?;
+    let texture_size = w.checked_mul(h)?.checked_mul(4)?;
+    let rounded_up = texture_size
+        .checked_add(INDIRECT_LAYER_IMAGE_GRANULARITY.saturating_sub(1))?
+        / INDIRECT_LAYER_IMAGE_GRANULARITY;
+    let total = rounded_up.checked_mul(INDIRECT_LAYER_IMAGE_GRANULARITY)?;
+    i64::try_from(total).ok()
 }
 
 impl ServiceHandler for ApplicationDisplayService {
@@ -1850,6 +2023,7 @@ impl ServiceHandler for ApplicationDisplayService {
                 let converted = mode.convert() as u64;
                 IpcResponse::ok_raw(converted.to_le_bytes().to_vec())
             }
+            2460 => Self::handle_get_indirect_layer_image_required_memory_info(req),
             5202 => self.handle_get_display_vsync_event(ctx, req),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
@@ -1860,6 +2034,11 @@ impl ServiceHandler for ApplicationDisplayService {
 
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
         let events = std::mem::take(&mut self.vsync_events);
+        if let Ok(mut guard) = self.state.lock() {
+            for &obj_h in events.values() {
+                guard.unregister_vsync_event(obj_h);
+            }
+        }
         for (_, obj_h) in events {
             let _ = ctx.release_service_ref(obj_h);
         }
@@ -2322,6 +2501,12 @@ fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
     let end = offset.checked_add(8)?;
     let arr: [u8; 8] = bytes.get(offset..end)?.try_into().ok()?;
     Some(u64::from_le_bytes(arr))
+}
+
+fn read_i64_le(bytes: &[u8], offset: usize) -> Option<i64> {
+    let end = offset.checked_add(8)?;
+    let arr: [u8; 8] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(i64::from_le_bytes(arr))
 }
 
 fn write_bytes_at(dst: &mut [u8], offset: usize, src: &[u8]) {
@@ -4298,5 +4483,317 @@ mod tests {
         state.destroy_stray_layer(layer_id).expect("destroy");
         assert_eq!(state.binder_count(), 0);
         assert_eq!(state.total_queued_frames(), 2);
+    }
+
+    #[test]
+    fn get_indirect_layer_image_required_memory_info_rounds_and_validates() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let state = Arc::new(Mutex::new(ViState::new()));
+        let s = Arc::clone(&state);
+        router
+            .registry_mut()
+            .register("vi:m", move || {
+                Box::new(ViRootService::with_state(
+                    ViPermission::Manager,
+                    Arc::clone(&s),
+                ))
+            })
+            .expect("register vi:m");
+        let (_gh, vi_sess) = open_direct_session(&mut kernel, &mut router, "vi:m");
+        let mut mem = MockGuestMem::new();
+
+        // Open IApplicationDisplayService via vi:m cmd 2 (policy = User = 0).
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 2, &0_u32.to_le_bytes());
+        let resp = send_cmif(&mut router, &mut kernel, caller, vi_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        let disp_sess = resolve_move_session(&kernel, resp.move_handles[0]);
+
+        // 1280x720 * 4 = 3,686,400 = 0x384000 -> rounded up to 0x20000 = 0x3A0000; align = 0x1000.
+        let mut raw_in = Vec::new();
+        raw_in.extend_from_slice(&1280_i64.to_le_bytes());
+        raw_in.extend_from_slice(&720_i64.to_le_bytes());
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 2460, &raw_in);
+        let resp = send_cmif(&mut router, &mut kernel, caller, disp_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i64::from_le_bytes(resp.raw_out[0..8].try_into().expect("i64")),
+            0x3A_0000
+        );
+        assert_eq!(
+            i64::from_le_bytes(resp.raw_out[8..16].try_into().expect("i64")),
+            0x1000
+        );
+
+        // Exact boundary 128x256 * 4 = 0x20000 -> stays 0x20000 (not 0x40000).
+        let mut exact_in = Vec::new();
+        exact_in.extend_from_slice(&128_i64.to_le_bytes());
+        exact_in.extend_from_slice(&256_i64.to_le_bytes());
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 2460, &exact_in);
+        let resp = send_cmif(&mut router, &mut kernel, caller, disp_sess, &mut mem, &req);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i64::from_le_bytes(resp.raw_out[0..8].try_into().expect("i64")),
+            0x2_0000
+        );
+
+        // Minimal positive 1x1 * 4 = 4 -> rounds up to 0x20000.
+        assert_eq!(compute_indirect_layer_image_size(1, 1), Some(0x2_0000));
+
+        // Zero, negative, overflow, and truncated inputs fail cleanly.
+        for (w, h) in [
+            (0_i64, 720_i64),
+            (1280, 0),
+            (-1, 720),
+            (1280, -1),
+            (i64::MAX, 2),
+        ] {
+            let mut bad = Vec::new();
+            bad.extend_from_slice(&w.to_le_bytes());
+            bad.extend_from_slice(&h.to_le_bytes());
+            let req = build_cmif_req(false, &[], &[], &[], &[], &[], 2460, &bad);
+            let resp = send_cmif(&mut router, &mut kernel, caller, disp_sess, &mut mem, &req);
+            assert_eq!(resp.result, ResultCode::VI_OPERATION_FAILED);
+        }
+        // Truncated raw_in (< 16 bytes) rejected directly with CMIF_INVALID_IN_RAW_SIZE.
+        let short_req = IpcRequest {
+            cmd_id: 2460,
+            is_tipc: false,
+            raw_in: &1280_i64.to_le_bytes(),
+            caller_pid: None,
+            copy_handles: &[],
+            move_handles: &[],
+            domain_in_objects: &[],
+            buffers_x: &[],
+            buffers_a: &[],
+            buffer_b_lens: &[],
+            buffer_c_lens: &[],
+        };
+        assert_eq!(
+            ApplicationDisplayService::handle_get_indirect_layer_image_required_memory_info(
+                &short_req
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies GetBufferHistory error paths, 8-entry ring eviction, newest-first order, and count clamp"
+    )]
+    fn binder_get_buffer_history_tracks_8_newest_first_and_validates_request() {
+        let mut q = BinderBufferQueue::new();
+
+        // Request <= 0 or missing returns inner BadValue + count 0 + trailing NoError.
+        for bad_req in [0_i32, -1, i32::MIN] {
+            let parcel = build_input_parcel(&bad_req.to_le_bytes());
+            let reply = q.transact(17, &parcel);
+            let body = &reply[PARCEL_HEADER_SIZE..];
+            assert_eq!(
+                i32::from_le_bytes(body[0..4].try_into().expect("i32")),
+                BinderStatus::BadValue as i32
+            );
+            assert_eq!(i32::from_le_bytes(body[4..8].try_into().expect("i32")), 0);
+            assert_eq!(
+                i32::from_le_bytes(body[8..12].try_into().expect("i32")),
+                BinderStatus::NoError as i32
+            );
+        }
+        let empty_parcel = build_input_parcel(&[]);
+        let empty_reply = q.transact(17, &empty_parcel);
+        assert_eq!(
+            i32::from_le_bytes(
+                empty_reply[PARCEL_HEADER_SIZE..PARCEL_HEADER_SIZE + 4]
+                    .try_into()
+                    .expect("i32")
+            ),
+            BinderStatus::BadValue as i32
+        );
+
+        // Empty history with positive request returns NoError + count 0.
+        let reply = q.transact(17, &build_input_parcel(&4_i32.to_le_bytes()));
+        let body = &reply[PARCEL_HEADER_SIZE..];
+        assert_eq!(
+            i32::from_le_bytes(body[0..4].try_into().expect("i32")),
+            BinderStatus::NoError as i32
+        );
+        assert_eq!(i32::from_le_bytes(body[4..8].try_into().expect("i32")), 0);
+
+        // Queue 10 frames with distinct timestamps so ring buffer evicts frames 1..=2 and keeps 3..=10.
+        for frame_idx in 1_u64..=10 {
+            let mut dq_in = Vec::new();
+            dq_in.extend_from_slice(&0_u32.to_le_bytes());
+            dq_in.extend_from_slice(&1280_u32.to_le_bytes());
+            dq_in.extend_from_slice(&720_u32.to_le_bytes());
+            dq_in.extend_from_slice(&1_u32.to_le_bytes());
+            dq_in.extend_from_slice(&0_u32.to_le_bytes());
+            let dq_reply = q.transact(3, &build_input_parcel(&dq_in));
+            let slot = i32::from_le_bytes(
+                dq_reply[PARCEL_HEADER_SIZE..PARCEL_HEADER_SIZE + 4]
+                    .try_into()
+                    .expect("slot"),
+            );
+            let _ = q.transact(1, &build_input_parcel(&slot.to_le_bytes()));
+
+            let mut q_input = [0u8; QUEUE_BUFFER_INPUT_SIZE];
+            let ts = i64::try_from(frame_idx).expect("i64") * 16_666_666;
+            q_input[0..8].copy_from_slice(&ts.to_le_bytes());
+            let mut q_body = Vec::new();
+            q_body.extend_from_slice(&slot.to_le_bytes());
+            q_body.extend_from_slice(
+                &u32::try_from(QUEUE_BUFFER_INPUT_SIZE)
+                    .expect("size")
+                    .to_le_bytes(),
+            );
+            q_body.extend_from_slice(&0_u32.to_le_bytes());
+            q_body.extend_from_slice(&q_input);
+            let _ = q.transact(7, &build_input_parcel(&q_body));
+        }
+
+        // Request 16 -> clamped to 8 entries, ordered newest-first (frame 10 down to 3).
+        let reply = q.transact(17, &build_input_parcel(&16_i32.to_le_bytes()));
+        let body = &reply[PARCEL_HEADER_SIZE..];
+        assert_eq!(
+            i32::from_le_bytes(body[0..4].try_into().expect("i32")),
+            BinderStatus::NoError as i32
+        );
+        assert_eq!(i32::from_le_bytes(body[4..8].try_into().expect("i32")), 8);
+        for i in 0..8usize {
+            let off = 8 + i * BUFFER_HISTORY_INFO_SIZE;
+            let expected_frame = 10_u64 - u64::try_from(i).expect("u64");
+            let expected_ts = i64::try_from(expected_frame).expect("i64") * 16_666_666;
+            let frame_num = u64::from_le_bytes(body[off..off + 8].try_into().expect("u64"));
+            let q_time = i64::from_le_bytes(body[off + 8..off + 16].try_into().expect("i64"));
+            let p_time = i64::from_le_bytes(body[off + 16..off + 24].try_into().expect("i64"));
+            let st = u32::from_le_bytes(body[off + 24..off + 28].try_into().expect("u32"));
+            assert_eq!(frame_num, expected_frame);
+            assert_eq!(q_time, expected_ts);
+            assert_eq!(p_time, expected_ts);
+            assert_eq!(st, BufferSlotState::Acquired as u32);
+        }
+        let trailing_off = 8 + 8 * BUFFER_HISTORY_INFO_SIZE;
+        assert_eq!(
+            i32::from_le_bytes(
+                body[trailing_off..trailing_off + 4]
+                    .try_into()
+                    .expect("i32")
+            ),
+            BinderStatus::NoError as i32
+        );
+
+        // Request 3 -> returns only the 3 newest frames (10, 9, 8).
+        let reply3 = q.transact(17, &build_input_parcel(&3_i32.to_le_bytes()));
+        let body3 = &reply3[PARCEL_HEADER_SIZE..];
+        assert_eq!(i32::from_le_bytes(body3[4..8].try_into().expect("i32")), 3);
+        assert_eq!(
+            u64::from_le_bytes(body3[8..16].try_into().expect("u64")),
+            10
+        );
+        assert_eq!(
+            u64::from_le_bytes(
+                body3[8 + 2 * BUFFER_HISTORY_INFO_SIZE..16 + 2 * BUFFER_HISTORY_INFO_SIZE]
+                    .try_into()
+                    .expect("u64")
+            ),
+            8
+        );
+    }
+
+    #[test]
+    fn vi_state_vsync_tick_and_signal_due_events_lifecycle() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let state = Arc::new(Mutex::new(ViState::new()));
+        let s = Arc::clone(&state);
+        router
+            .registry_mut()
+            .register("vi:m", move || {
+                Box::new(ViRootService::with_state(
+                    ViPermission::Manager,
+                    Arc::clone(&s),
+                ))
+            })
+            .expect("register vi:m");
+        let (_gh, vi_sess) = open_direct_session(&mut kernel, &mut router, "vi:m");
+        let mut mem = MockGuestMem::new();
+
+        // Before any vsync event is registered, next_vsync_tick is None and signal_due returns 0.
+        {
+            let mut guard = state.lock().expect("lock");
+            assert_eq!(guard.next_vsync_tick(0), None);
+            assert_eq!(guard.signal_due_vsync_events(0, &mut kernel), 0);
+        }
+
+        // Open display service and acquire GetDisplayVsyncEvent (cmd 5202).
+        let req = build_cmif_req(false, &[], &[], &[], &[], &[], 2, &0_u32.to_le_bytes());
+        let resp = send_cmif(&mut router, &mut kernel, caller, vi_sess, &mut mem, &req);
+        let disp_sess = resolve_move_session(&kernel, resp.move_handles[0]);
+
+        let vsync_req = build_cmif_req(
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            5202,
+            &DEFAULT_DISPLAY_ID.to_le_bytes(),
+        );
+        let vsync_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            disp_sess,
+            &mut mem,
+            &vsync_req,
+        );
+        assert_eq!(vsync_resp.result, ResultCode::SUCCESS);
+        let ev_obj = resolve_move_session(&kernel, vsync_resp.copy_handles[0]);
+
+        // Clear the initial signaled state to verify periodic re-signaling.
+        kernel
+            .objects_mut()
+            .get_mut(ev_obj)
+            .expect("event")
+            .as_event_mut()
+            .expect("KEvent")
+            .signaled = false;
+
+        {
+            let mut guard = state.lock().expect("lock");
+            assert_eq!(guard.next_vsync_tick(100), Some(100 + VSYNC_INTERVAL_TICKS));
+            // Not yet due at tick 100 -> sets deadline 100 + 320_000, signals 0.
+            assert_eq!(guard.signal_due_vsync_events(100, &mut kernel), 0);
+            assert!(
+                !kernel
+                    .objects()
+                    .get(ev_obj)
+                    .expect("ev")
+                    .as_event()
+                    .expect("ev")
+                    .signaled
+            );
+            assert_eq!(guard.next_vsync_tick(200), Some(100 + VSYNC_INTERVAL_TICKS));
+
+            // Due at deadline -> signals event and advances deadline by VSYNC_INTERVAL_TICKS.
+            let due = 100 + VSYNC_INTERVAL_TICKS;
+            assert_eq!(guard.signal_due_vsync_events(due, &mut kernel), 1);
+            assert!(
+                kernel
+                    .objects()
+                    .get(ev_obj)
+                    .expect("ev")
+                    .as_event()
+                    .expect("ev")
+                    .signaled
+            );
+            assert_eq!(guard.next_vsync_tick(due), Some(due + VSYNC_INTERVAL_TICKS));
+        }
+
+        // Reclaiming display session unregisters the vsync event and clears next_vsync_tick.
+        router.reclaim_session(&mut kernel, disp_sess);
+        assert_eq!(state.lock().expect("lock").next_vsync_tick(0), None);
     }
 }

@@ -46,15 +46,17 @@ pub use time::{
     TimeZoneService, posix_to_utc_calendar_bytes,
 };
 pub use vi::{
-    APPLICATION_DISPLAY_SERVICE_COMMANDS, ApplicationDisplayService, BinderBufferQueue,
-    BinderStatus, BufferSlotState, ConvertedScaleMode, DEFAULT_DISPLAY_ID, DISPLAY_INFO_SIZE,
-    DISPLAY_MODE_SIZE, DisplayResolution, FENCE_SIZE, HEADLESS_BUFFER_QUEUE_MODE,
-    HOS_BINDER_DRIVER_COMMANDS, HosBinderDriver, InputParcel, MANAGER_DISPLAY_SERVICE_COMMANDS,
+    APPLICATION_DISPLAY_SERVICE_COMMANDS, ApplicationDisplayService, BUFFER_HISTORY_CAPACITY,
+    BUFFER_HISTORY_INFO_SIZE, BinderBufferQueue, BinderStatus, BufferHistoryInfo, BufferSlotState,
+    ConvertedScaleMode, DEFAULT_DISPLAY_ID, DISPLAY_INFO_SIZE, DISPLAY_MODE_SIZE,
+    DisplayResolution, FENCE_SIZE, HEADLESS_BUFFER_QUEUE_MODE, HOS_BINDER_DRIVER_COMMANDS,
+    HosBinderDriver, INDIRECT_LAYER_IMAGE_ALIGNMENT, InputParcel, MANAGER_DISPLAY_SERVICE_COMMANDS,
     ManagerDisplayService, NATIVE_WINDOW_PARCEL_SIZE, NATIVE_WINDOW_SIZE, NUM_BUFFER_SLOTS,
     NV_GRAPHIC_BUFFER_SIZE, NintendoScaleMode, OutputParcel, PARCEL_HEADER_SIZE,
     QUEUE_BUFFER_INPUT_SIZE, QUEUE_BUFFER_OUTPUT_SIZE, SYSTEM_DISPLAY_SERVICE_COMMANDS,
     SystemDisplayService, VI_APPLICATION_ROOT_COMMANDS, VI_MANAGER_ROOT_COMMANDS,
-    VI_SYSTEM_ROOT_COMMANDS, ViLayer, ViPermission, ViPolicy, ViRootService, ViState,
+    VI_SYSTEM_ROOT_COMMANDS, VSYNC_INTERVAL_TICKS, ViLayer, ViPermission, ViPolicy, ViRootService,
+    ViState,
 };
 
 use crate::ipc::ServiceRegistry;

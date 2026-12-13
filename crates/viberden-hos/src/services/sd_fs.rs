@@ -392,6 +392,9 @@ pub trait VirtualSdFs: fmt::Debug + Send + Sync {
     /// Recursively removes all children of `path` while keeping `path` itself (fails if not a dir
     /// or if an open file exists under `path`).
     fn clean_dir_recursively(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode>;
+    /// Updates the deterministic guest POSIX timestamp (seconds since Unix epoch) used to stamp
+    /// subsequent file creations, writes, resizes, and fallback timestamp queries.
+    fn set_current_posix_secs(&mut self, posix_secs: i64);
     /// Returns the raw POSIX creation/modification/access timestamps for an existing file.
     fn file_timestamp_raw(&self, path: &NormalizedSdPath)
     -> Result<SdFileTimeStampRaw, ResultCode>;
@@ -473,6 +476,7 @@ pub struct MemorySdFs {
     max_open_files: usize,
     open_file_cap_rejections: u64,
     next_timestamp: i64,
+    explicit_posix_secs: Option<i64>,
 }
 
 impl Default for MemorySdFs {
@@ -502,10 +506,14 @@ impl MemorySdFs {
             max_open_files,
             open_file_cap_rejections: 0,
             next_timestamp: DEFAULT_MEMORY_FS_BASE_TIMESTAMP,
+            explicit_posix_secs: None,
         }
     }
 
     fn alloc_timestamp(&mut self) -> i64 {
+        if let Some(ts) = self.explicit_posix_secs {
+            return ts;
+        }
         let ts = self.next_timestamp;
         self.next_timestamp = self.next_timestamp.saturating_add(1);
         ts
@@ -671,6 +679,10 @@ impl VirtualSdFs for MemorySdFs {
             }
         }
         Ok(())
+    }
+
+    fn set_current_posix_secs(&mut self, posix_secs: i64) {
+        self.explicit_posix_secs = Some(posix_secs);
     }
 
     fn file_timestamp_raw(
@@ -1535,5 +1547,34 @@ mod tests {
             Ok(SdEntryType::Directory)
         );
         assert_eq!(fs.entry_type(&dir), Err(ResultCode::FS_PATH_NOT_FOUND));
+
+        // Explicit guest POSIX clock timestamps override the auto-increment fallback.
+        let guest_t0 = DEFAULT_MEMORY_FS_BASE_TIMESTAMP + 21_713;
+        let guest_t1 = guest_t0 + 42;
+        let guest_t2 = guest_t1 + 9;
+        let clocked = NormalizedSdPath::parse_str("/clocked.bin").unwrap();
+        fs.set_current_posix_secs(guest_t0);
+        fs.create_file(&clocked, 4).unwrap();
+        let ts_c = fs.file_timestamp_raw(&clocked).unwrap();
+        assert_eq!(ts_c.created, guest_t0);
+        assert_eq!(ts_c.modified, guest_t0);
+        assert_eq!(ts_c.accessed, guest_t0);
+        assert!(ts_c.is_valid);
+
+        let cfid = fs.open_file(&clocked, rw).unwrap();
+        fs.set_current_posix_secs(guest_t1);
+        fs.write_file(cfid, 0, &[9, 8, 7, 6], false).unwrap();
+        let ts_w = fs.file_timestamp_raw(&clocked).unwrap();
+        assert_eq!(ts_w.created, guest_t0);
+        assert_eq!(ts_w.modified, guest_t1);
+        assert_eq!(ts_w.accessed, guest_t1);
+
+        fs.set_current_posix_secs(guest_t2);
+        fs.set_file_size(cfid, 2).unwrap();
+        let ts_r = fs.file_timestamp_raw(&clocked).unwrap();
+        assert_eq!(ts_r.created, guest_t0);
+        assert_eq!(ts_r.modified, guest_t2);
+        assert_eq!(ts_r.accessed, guest_t2);
+        fs.close_file(cfid);
     }
 }

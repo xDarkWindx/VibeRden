@@ -22,6 +22,7 @@ use crate::services::sd_fs::{
     DEFAULT_MAX_OPEN_DIRS, FS_MAX_PATH_LEN, MemorySdFs, NormalizedSdPath, SdDirEntry, SdEntryType,
     SdFileId, SdOpenDirMode, SdOpenMode, VirtualSdFs,
 };
+use crate::services::time::{DEFAULT_BASE_POSIX_SECS, SessionClock};
 
 /// Maximum number of distinct `(SaveDataSpaceId, SaveDataAttribute)` ephemeral save-data
 /// namespaces tracked per session.
@@ -412,18 +413,30 @@ enum FileSystemBacking {
     Ephemeral(Arc<Mutex<MemorySdFs>>),
 }
 
+fn current_guest_posix_secs(ctx: &IpcContext<'_>) -> i64 {
+    SessionClock::new()
+        .current_posix_secs(ctx.system_tick(), u64::from(ctx.platform().cntfrq_hz))
+        .unwrap_or(DEFAULT_BASE_POSIX_SECS)
+}
+
 impl FileSystemBacking {
     fn with_fs<T>(
         &self,
         ctx: &mut IpcContext<'_>,
         f: impl FnOnce(&mut dyn VirtualSdFs) -> Result<T, ResultCode>,
     ) -> Result<T, ResultCode> {
+        let now_posix = current_guest_posix_secs(ctx);
         match self {
-            Self::SdCard => f(ctx.sd_fs()),
+            Self::SdCard => {
+                let fs = ctx.sd_fs();
+                fs.set_current_posix_secs(now_posix);
+                f(fs)
+            }
             Self::Ephemeral(mem_fs) => {
                 let Ok(mut guard) = mem_fs.lock() else {
                     return Err(ResultCode::KERNEL_INVALID_STATE);
                 };
+                guard.set_current_posix_secs(now_posix);
                 f(&mut *guard)
             }
         }
@@ -1511,6 +1524,9 @@ mod tests {
         fn clean_dir_recursively(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
             self.inner.clean_dir_recursively(path)
         }
+        fn set_current_posix_secs(&mut self, posix_secs: i64) {
+            self.inner.set_current_posix_secs(posix_secs);
+        }
         fn file_timestamp_raw(
             &self,
             path: &NormalizedSdPath,
@@ -2019,6 +2035,136 @@ mod tests {
             )
             .result,
             ResultCode::FS_PATH_NOT_FOUND
+        );
+
+        // Guest clock synchronization: advancing virtual ticks must stamp files created on BOTH
+        // SD card and ephemeral filesystems with `SessionClock::current_posix_secs`.
+        let freq = u64::from(kernel.platform().cntfrq_hz);
+        let _ = kernel.advance_ticks(freq * 120);
+        let expected_create = DEFAULT_BASE_POSIX_SECS + 120;
+        let sd_clocked = write_path_x(&mut mem, BUF_X0_VA, "/clock_sd.bin");
+        let mut create_raw = [0u8; 16];
+        create_raw[8..16].copy_from_slice(&4_i64.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sd_fs,
+                &mut mem,
+                &build_cmif_req(false, &[], &[sd_clocked], &[], &[], &[], 0, &create_raw),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let sd_ts = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sd_fs,
+            &mut mem,
+            &build_cmif_req(false, &[], &[sd_clocked], &[], &[], &[], 14, &[]),
+        );
+        assert_eq!(sd_ts.result, ResultCode::SUCCESS);
+        let sd_created = i64::from_le_bytes(sd_ts.raw_out[0..8].try_into().expect("i64"));
+        let sd_modified = i64::from_le_bytes(sd_ts.raw_out[8..16].try_into().expect("i64"));
+        assert_eq!(sd_created, expected_create);
+        assert_eq!(sd_modified, expected_create);
+
+        // Open + write after advancing clock by +35 s updates modified/accessed while preserving created.
+        let open_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sd_fs,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[sd_clocked],
+                &[],
+                &[],
+                &[],
+                8,
+                &(SdOpenMode::READ | SdOpenMode::WRITE).to_le_bytes(),
+            ),
+        );
+        assert_eq!(open_resp.result, ResultCode::SUCCESS);
+        let file_sess = resolve_move_session(&kernel, open_resp.move_handles[0]);
+        let _ = kernel.advance_ticks(freq * 35);
+        let expected_mod = expected_create + 35;
+        mem.write_raw(BUF_A0_VA, &[1, 2, 3, 4]);
+        let desc_a = BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: 4,
+            flags: 0,
+        };
+        let mut write_raw = [0u8; 24];
+        write_raw[0..4].copy_from_slice(&1_u32.to_le_bytes()); // flush
+        write_raw[8..16].copy_from_slice(&0_i64.to_le_bytes()); // offset
+        write_raw[16..24].copy_from_slice(&4_i64.to_le_bytes()); // size
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                file_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[desc_a], &[], &[], 1, &write_raw),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        router.reclaim_session(&mut kernel, file_sess);
+
+        let sd_ts2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sd_fs,
+            &mut mem,
+            &build_cmif_req(false, &[], &[sd_clocked], &[], &[], &[], 14, &[]),
+        );
+        assert_eq!(sd_ts2.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i64::from_le_bytes(sd_ts2.raw_out[0..8].try_into().expect("i64")),
+            expected_create
+        );
+        assert_eq!(
+            i64::from_le_bytes(sd_ts2.raw_out[8..16].try_into().expect("i64")),
+            expected_mod
+        );
+        assert_eq!(
+            i64::from_le_bytes(sd_ts2.raw_out[16..24].try_into().expect("i64")),
+            expected_mod
+        );
+
+        // Ephemeral FS also stamps the current guest clock timestamp.
+        let tmp_clocked = write_path_x(&mut mem, BUF_X1_VA, "/scratch/clock_tmp.bin");
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                tmp_fs,
+                &mut mem,
+                &build_cmif_req(false, &[], &[tmp_clocked], &[], &[], &[], 0, &create_raw),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let tmp_ts = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            tmp_fs,
+            &mut mem,
+            &build_cmif_req(false, &[], &[tmp_clocked], &[], &[], &[], 14, &[]),
+        );
+        assert_eq!(tmp_ts.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i64::from_le_bytes(tmp_ts.raw_out[0..8].try_into().expect("i64")),
+            expected_mod
         );
     }
 

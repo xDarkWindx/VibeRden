@@ -12,13 +12,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use viberden_hos::result::ResultCode;
 use viberden_hos::services::sd_fs::{
     DEFAULT_MAX_OPEN_FILES, NormalizedSdPath, SdDirEntry, SdEntryType, SdFileId,
     SdFileTimeStampRaw, SdOpenDirMode, SdOpenMode, VirtualSdFs,
 };
+use viberden_hos::services::time::DEFAULT_BASE_POSIX_SECS;
 
 /// Reported virtual SD capacity (`16 GiB`) when querying `total_space` without OS FFI.
 const DEFAULT_HOST_SD_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -40,6 +40,8 @@ pub(crate) struct HostSdFs {
     next_file_id: u64,
     max_open_files: usize,
     open_file_cap_rejections: u64,
+    current_posix_secs: i64,
+    file_timestamps: BTreeMap<NormalizedSdPath, SdFileTimeStampRaw>,
 }
 
 impl HostSdFs {
@@ -69,6 +71,8 @@ impl HostSdFs {
             next_file_id: 1,
             max_open_files,
             open_file_cap_rejections: 0,
+            current_posix_secs: DEFAULT_BASE_POSIX_SECS,
+            file_timestamps: BTreeMap::new(),
         })
     }
 
@@ -165,17 +169,49 @@ impl HostSdFs {
             .values()
             .any(|entry| entry.path.is_descendant_of(dir))
     }
-}
+    fn stamp_created(&mut self, path: &NormalizedSdPath) {
+        let ts = self.current_posix_secs;
+        self.file_timestamps.insert(
+            path.clone(),
+            SdFileTimeStampRaw {
+                created: ts,
+                modified: ts,
+                accessed: ts,
+                is_valid: true,
+            },
+        );
+    }
 
-fn system_time_to_posix_secs(time: &io::Result<SystemTime>) -> i64 {
-    let Ok(st) = time else {
-        return 0;
-    };
-    match st.duration_since(UNIX_EPOCH) {
-        Ok(dur) => i64::try_from(dur.as_secs()).unwrap_or(i64::MAX),
-        Err(err) => {
-            let secs = i64::try_from(err.duration().as_secs()).unwrap_or(i64::MAX);
-            secs.saturating_neg()
+    fn stamp_modified(&mut self, path: &NormalizedSdPath) {
+        let ts = self.current_posix_secs;
+        let entry = self
+            .file_timestamps
+            .entry(path.clone())
+            .or_insert(SdFileTimeStampRaw {
+                created: ts,
+                modified: ts,
+                accessed: ts,
+                is_valid: true,
+            });
+        entry.modified = ts;
+        entry.accessed = ts;
+    }
+
+    fn rebase_dir_timestamps(&mut self, old: &NormalizedSdPath, new: &NormalizedSdPath) {
+        let keys: Vec<NormalizedSdPath> = self
+            .file_timestamps
+            .keys()
+            .filter(|k| k.is_descendant_of(old))
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(ts) = self.file_timestamps.remove(&key)
+                && let Some(suffix) = key.as_str().strip_prefix(old.as_str())
+                && let Ok(rebased) =
+                    NormalizedSdPath::parse_str(&format!("{}{suffix}", new.as_str()))
+            {
+                self.file_timestamps.insert(rebased, ts);
+            }
         }
     }
 }
@@ -207,6 +243,7 @@ impl VirtualSdFs for HostSdFs {
             let _ = fs::remove_file(&target);
             return Err(map_io_error(&err));
         }
+        self.stamp_created(path);
         Ok(())
     }
 
@@ -222,7 +259,9 @@ impl VirtualSdFs for HostSdFs {
         if self.has_open_file_at(path) {
             return Err(ResultCode::FS_TARGET_LOCKED);
         }
-        fs::remove_file(&target).map_err(|e| map_io_error(&e))
+        fs::remove_file(&target).map_err(|e| map_io_error(&e))?;
+        let _ = self.file_timestamps.remove(path);
+        Ok(())
     }
 
     fn create_dir(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
@@ -264,7 +303,10 @@ impl VirtualSdFs for HostSdFs {
         if self.has_open_descendant(path) {
             return Err(ResultCode::FS_TARGET_LOCKED);
         }
-        fs::remove_dir_all(&target).map_err(|e| map_io_error(&e))
+        fs::remove_dir_all(&target).map_err(|e| map_io_error(&e))?;
+        self.file_timestamps
+            .retain(|k, _| !k.is_same_or_descendant_of(path));
+        Ok(())
     }
 
     fn clean_dir_recursively(&mut self, path: &NormalizedSdPath) -> Result<(), ResultCode> {
@@ -286,7 +328,12 @@ impl VirtualSdFs for HostSdFs {
                 fs::remove_file(&child_path).map_err(|e| map_io_error(&e))?;
             }
         }
+        self.file_timestamps.retain(|k, _| !k.is_descendant_of(path));
         Ok(())
+    }
+
+    fn set_current_posix_secs(&mut self, posix_secs: i64) {
+        self.current_posix_secs = posix_secs;
     }
 
     fn file_timestamp_raw(
@@ -301,10 +348,14 @@ impl VirtualSdFs for HostSdFs {
         if !meta.is_file() {
             return Err(ResultCode::FS_PATH_NOT_FOUND);
         }
+        if let Some(&recorded) = self.file_timestamps.get(path) {
+            return Ok(recorded);
+        }
+        let ts = self.current_posix_secs;
         Ok(SdFileTimeStampRaw {
-            created: system_time_to_posix_secs(&meta.created()),
-            modified: system_time_to_posix_secs(&meta.modified()),
-            accessed: system_time_to_posix_secs(&meta.accessed()),
+            created: ts,
+            modified: ts,
+            accessed: ts,
             is_valid: true,
         })
     }
@@ -329,7 +380,11 @@ impl VirtualSdFs for HostSdFs {
         if self.has_open_file_at(old) {
             return Err(ResultCode::FS_TARGET_LOCKED);
         }
-        fs::rename(&src, &dst).map_err(|e| map_io_error(&e))
+        fs::rename(&src, &dst).map_err(|e| map_io_error(&e))?;
+        if let Some(ts) = self.file_timestamps.remove(old) {
+            self.file_timestamps.insert(new.clone(), ts);
+        }
+        Ok(())
     }
 
     fn rename_dir(
@@ -349,7 +404,9 @@ impl VirtualSdFs for HostSdFs {
         if self.has_open_descendant(old) {
             return Err(ResultCode::FS_TARGET_LOCKED);
         }
-        fs::rename(&src, &dst).map_err(|e| map_io_error(&e))
+        fs::rename(&src, &dst).map_err(|e| map_io_error(&e))?;
+        self.rebase_dir_timestamps(old, new);
+        Ok(())
     }
 
     fn entry_type(&self, path: &NormalizedSdPath) -> Result<SdEntryType, ResultCode> {
@@ -492,6 +549,9 @@ impl VirtualSdFs for HostSdFs {
         if flush {
             file.sync_data().map_err(|e| map_io_error(&e))?;
         }
+        let entry_path = entry.path.clone();
+        drop(file);
+        self.stamp_modified(&entry_path);
         Ok(())
     }
 
@@ -524,7 +584,11 @@ impl VirtualSdFs for HostSdFs {
             .file
             .lock()
             .map_err(|_| ResultCode::FS_PERMISSION_DENIED)?;
-        file.set_len(size).map_err(|e| map_io_error(&e))
+        file.set_len(size).map_err(|e| map_io_error(&e))?;
+        let entry_path = entry.path.clone();
+        drop(file);
+        self.stamp_modified(&entry_path);
+        Ok(())
     }
 
     fn get_file_size(&self, id: SdFileId) -> Result<u64, ResultCode> {
@@ -1108,12 +1172,45 @@ mod tests {
 
         host_fs.create_dir(&dir).unwrap();
         host_fs.create_dir(&sub).unwrap();
+        let guest_t0 = 1_735_711_313_i64;
+        let guest_t1 = guest_t0 + 17;
+        let guest_t2 = guest_t1 + 9;
+        host_fs.set_current_posix_secs(guest_t0);
         host_fs.create_file(&f1, 8).unwrap();
         host_fs.create_file(&f2, 16).unwrap();
 
         let ts = host_fs.file_timestamp_raw(&f1).unwrap();
         assert!(ts.is_valid);
-        assert!(ts.modified > 0);
+        assert_eq!(ts.created, guest_t0);
+        assert_eq!(ts.modified, guest_t0);
+        assert_eq!(ts.accessed, guest_t0);
+
+        let rw = SdOpenMode::from_raw(SdOpenMode::READ | SdOpenMode::WRITE).unwrap();
+        let wfid = host_fs.open_file(&f1, rw).unwrap();
+        host_fs.set_current_posix_secs(guest_t1);
+        host_fs.write_file(wfid, 0, &[1, 2, 3, 4], true).unwrap();
+        let ts_w = host_fs.file_timestamp_raw(&f1).unwrap();
+        assert_eq!(ts_w.created, guest_t0);
+        assert_eq!(ts_w.modified, guest_t1);
+        assert_eq!(ts_w.accessed, guest_t1);
+
+        host_fs.set_current_posix_secs(guest_t2);
+        host_fs.set_file_size(wfid, 4).unwrap();
+        let ts_sz = host_fs.file_timestamp_raw(&f1).unwrap();
+        assert_eq!(ts_sz.created, guest_t0);
+        assert_eq!(ts_sz.modified, guest_t2);
+        assert_eq!(ts_sz.accessed, guest_t2);
+        host_fs.close_file(wfid);
+
+        // Pre-existing host file created outside VirtualSdFs falls back to current guest clock.
+        fs::write(tmp.0.join("preexisting.bin"), b"ok").unwrap();
+        let pre = sd_path("/preexisting.bin");
+        let ts_pre = host_fs.file_timestamp_raw(&pre).unwrap();
+        assert_eq!(ts_pre.created, guest_t2);
+        assert_eq!(ts_pre.modified, guest_t2);
+        assert_eq!(ts_pre.accessed, guest_t2);
+        assert!(ts_pre.is_valid);
+
         assert_eq!(
             host_fs.file_timestamp_raw(&dir),
             Err(ResultCode::FS_PATH_NOT_FOUND)

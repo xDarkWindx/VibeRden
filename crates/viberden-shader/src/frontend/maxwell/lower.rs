@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use crate::contract::{ShaderError, ShaderStage, ShaderUnknownOpcodePolicy, TranslateConfig};
 use crate::frontend::maxwell::bundle::{DecodedWord, decode_bundles};
 use crate::frontend::maxwell::decode::{MaxwellOpcode, MaxwellPredicate, decode_instruction};
-use crate::header::MaxwellHeader;
+use crate::header::{MaxwellHeader, PixelImap};
 use crate::ir::{AttrId, BlockId, CmpOp, Inst, IrProgram, IrType, ValueId};
 
 /// Result of lowering Maxwell SASS bytecode into an [`IrProgram`].
@@ -395,7 +395,45 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn lower_exit(&mut self, guard: Option<ValueId>) {
+    fn record_fragment_generic_imap(
+        &mut self,
+        slot: u8,
+        comp: u8,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        let modes = self.header.ps_generic_imap(slot);
+        let mode = modes
+            .get(usize::from(comp))
+            .copied()
+            .unwrap_or(PixelImap::Unused);
+        if mode == PixelImap::Unused {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "fragment generic input marked Unused in SPH",
+            });
+        }
+        if let Some(&prev) = self.program.resources.input_generic_imap.get(&slot) {
+            if prev != mode {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset,
+                    detail: "mixed interpolation modes within a single generic slot",
+                });
+            }
+        } else {
+            self.program.resources.input_generic_imap.insert(slot, mode);
+        }
+        Ok(())
+    }
+
+    fn lower_exit(
+        &mut self,
+        raw: u64,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        if !check_flow_test(raw, offset, "EXIT non-T/F flow_test not supported")? {
+            return Ok(());
+        }
         if let Some(cond) = guard {
             let exit_blk = self.program.new_block();
             let cont_blk = self.program.reserve_block_id();
@@ -417,14 +455,23 @@ impl<'a> LowerCtx<'a> {
             self.emit_fragment_outputs();
             self.emit(None, Inst::Return);
         }
+        Ok(())
     }
 
-    fn lower_kil(&mut self, guard: Option<ValueId>, offset: u32) -> Result<(), ShaderError> {
+    fn lower_kil(
+        &mut self,
+        raw: u64,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
         if self.header.stage != ShaderStage::Fragment {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
                 detail: "KIL outside fragment stage",
             });
+        }
+        if !check_flow_test(raw, offset, "KIL non-T/F flow_test not supported")? {
+            return Ok(());
         }
         if let Some(cond) = guard {
             let kill_blk = self.program.new_block();
@@ -453,10 +500,10 @@ impl<'a> LowerCtx<'a> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 47) & 1) != 0 {
+        if ((raw >> 39) & 3) != 0 || ((raw >> 44) & 1) != 0 || ((raw >> 47) & 1) != 0 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "FADD CC not supported",
+                detail: "FADD non-default rounding, FTZ, or CC not supported",
             });
         }
         let dest = reg_field(raw, 0);
@@ -478,10 +525,14 @@ impl<'a> LowerCtx<'a> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 47) & 1) != 0 || ((raw >> 41) & 7) != 0 {
+        if ((raw >> 39) & 3) != 0
+            || ((raw >> 41) & 7) != 0
+            || ((raw >> 44) & 3) != 0
+            || ((raw >> 47) & 1) != 0
+        {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "FMUL CC or scale not supported",
+                detail: "FMUL non-default rounding, scale, FMZ, or CC not supported",
             });
         }
         let dest = reg_field(raw, 0);
@@ -503,10 +554,10 @@ impl<'a> LowerCtx<'a> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 47) & 1) != 0 {
+        if ((raw >> 47) & 1) != 0 || ((raw >> 51) & 3) != 0 || ((raw >> 53) & 3) != 0 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "FFMA CC not supported",
+                detail: "FFMA non-default rounding, FMZ, or CC not supported",
             });
         }
         let dest = reg_field(raw, 0);
@@ -799,6 +850,14 @@ impl<'a> LowerCtx<'a> {
     }
 }
 
+fn check_flow_test(raw: u64, offset: u32, detail: &'static str) -> Result<bool, ShaderError> {
+    match raw & 0x1F {
+        0x00 => Ok(false),
+        0x0F => Ok(true),
+        _ => Err(ShaderError::UnsupportedFeature { offset, detail }),
+    }
+}
+
 fn reg_field(raw: u64, shift: u32) -> u8 {
     u8::try_from((raw >> shift) & 0xFF).unwrap_or(255)
 }
@@ -963,10 +1022,11 @@ impl LowerCtx<'_> {
             MaxwellOpcode::Ald => {
                 let index_reg = reg_field(raw, 8);
                 let patch = ((raw >> 31) & 1) != 0;
-                if usize::from(index_reg) != REG_RZ || patch {
+                let output_read = ((raw >> 32) & 1) != 0;
+                if usize::from(index_reg) != REG_RZ || patch || output_read {
                     return Err(ShaderError::UnsupportedFeature {
                         offset: off,
-                        detail: "ALD indexed or patch load",
+                        detail: "ALD indexed, patch, or output-read (.O) load",
                     });
                 }
                 let base_off = u32::try_from((raw >> 20) & 0x3FF).unwrap_or(0);
@@ -975,12 +1035,30 @@ impl LowerCtx<'_> {
                 for e in 0..elems {
                     let attr =
                         attr_from_byte_offset(base_off.saturating_add(e.saturating_mul(4)), off)?;
+                    match (self.header.stage, attr) {
+                        (ShaderStage::Vertex, AttrId::Position(_)) => {
+                            return Err(ShaderError::UnsupportedFeature {
+                                offset: off,
+                                detail: "ALD Position not valid in vertex stage",
+                            });
+                        }
+                        (ShaderStage::Fragment, AttrId::Generic(slot, comp)) => {
+                            self.record_fragment_generic_imap(slot, comp, off)?;
+                        }
+                        _ => {}
+                    }
                     let val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
                     let reg = dest.saturating_add(u8::try_from(e).unwrap_or(0));
                     self.write_f32(reg, val, guard);
                 }
             }
             MaxwellOpcode::Ast => {
+                if self.header.stage != ShaderStage::Vertex {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: off,
+                        detail: "AST only valid in vertex stage",
+                    });
+                }
                 let index_reg = reg_field(raw, 8);
                 let patch = ((raw >> 31) & 1) != 0;
                 if usize::from(index_reg) != REG_RZ || patch {
@@ -1026,6 +1104,12 @@ impl LowerCtx<'_> {
                 }
             }
             MaxwellOpcode::Ipa => {
+                if self.header.stage != ShaderStage::Fragment {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: off,
+                        detail: "IPA only valid in fragment stage",
+                    });
+                }
                 let idx_flag = ((raw >> 38) & 1) != 0;
                 let index_reg = reg_field(raw, 8);
                 if idx_flag && usize::from(index_reg) != REG_RZ {
@@ -1036,6 +1120,9 @@ impl LowerCtx<'_> {
                 }
                 let attr_word = u32::try_from((raw >> 30) & 0xFF).unwrap_or(0);
                 let attr = attr_from_byte_offset(attr_word.saturating_mul(4), off)?;
+                if let AttrId::Generic(slot, comp) = attr {
+                    self.record_fragment_generic_imap(slot, comp, off)?;
+                }
                 let mut val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
                 if ((raw >> 54) & 3) == 1 {
                     let mult = self.read_f32(reg_field(raw, 20));
@@ -1262,11 +1349,8 @@ impl LowerCtx<'_> {
         let (raw, off) = (word.raw, word.offset);
         match opcode {
             MaxwellOpcode::Nop => Ok(()),
-            MaxwellOpcode::Exit => {
-                self.lower_exit(guard);
-                Ok(())
-            }
-            MaxwellOpcode::Kil => self.lower_kil(guard, off),
+            MaxwellOpcode::Exit => self.lower_exit(raw, guard, off),
+            MaxwellOpcode::Kil => self.lower_kil(raw, guard, off),
             MaxwellOpcode::Bra => self.lower_bra(word, guard, branch_targets),
             MaxwellOpcode::MovReg
             | MaxwellOpcode::MovCbuf
@@ -1342,6 +1426,13 @@ pub fn lower_maxwell(
 ) -> Result<MaxwellLowerOutput, ShaderError> {
     if !matches!(header.stage, ShaderStage::Vertex | ShaderStage::Fragment) {
         return Err(ShaderError::UnsupportedStage(header.stage));
+    }
+    if header.stage == ShaderStage::Fragment && (header.ps_omap_sample_mask || header.ps_omap_depth)
+    {
+        return Err(ShaderError::UnsupportedFeature {
+            offset: 0,
+            detail: "fragment omap_sample_mask or omap_depth not supported",
+        });
     }
 
     let words = decode_bundles(code)?;
@@ -1456,7 +1547,7 @@ mod tests {
     }
 
     fn exit_pt() -> u64 {
-        (0xE300u64 << 48) | PT
+        (0xE300u64 << 48) | PT | 0x0F
     }
 
     #[test]
@@ -1584,7 +1675,7 @@ mod tests {
         // Predicated @P0 EXIT in fragment shader places ColorTarget stores inside exit_blk.
         let fs_hdr =
             MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0xF, false)).unwrap();
-        let p_exit = pred(0xE300u64 << 48, 0, false);
+        let p_exit = pred((0xE300u64 << 48) | 0x0F, 0, false);
         let fs_out = lower_maxwell(&fs_hdr, &pack_bundles(&[p_exit, exit_pt()]), &cfg).unwrap();
         assert_eq!(fs_out.program.blocks.len(), 3);
         assert!(
@@ -1689,5 +1780,279 @@ mod tests {
                 (CmpOp::Ge, false),
             ]
         );
+    }
+
+    #[test]
+    fn exit_and_kil_flow_test_semantics() {
+        let fs_hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0xF, true)).unwrap();
+        let cfg = TranslateConfig::default();
+
+        // EXIT.F (flow_test = 0x00) is a no-op; subsequent MOV32I R0, 1.0 + EXIT.T executes.
+        let one_bits = 1.0f32.to_bits();
+        let exit_f = (0xE300u64 << 48) | PT;
+        let out_ef = lower_maxwell(
+            &fs_hdr,
+            &pack_bundles(&[exit_f, mov32i(0, one_bits), exit_pt()]),
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            out_ef.program.blocks[0]
+                .insts
+                .iter()
+                .any(|n| n.inst == Inst::ConstU32(one_bits))
+        );
+        assert!(out_ef.program.blocks[0].insts.iter().any(|n| matches!(
+            n.inst,
+            Inst::StoreAttr {
+                attr: AttrId::ColorTarget(0, 0),
+                ..
+            }
+        )));
+
+        // KIL.F (flow_test = 0x00) is a no-op and emits NO Discard.
+        let kil_f = (0xE330u64 << 48) | PT;
+        let kil_false_out =
+            lower_maxwell(&fs_hdr, &pack_bundles(&[kil_f, exit_pt()]), &cfg).unwrap();
+        assert!(
+            !kil_false_out
+                .program
+                .blocks
+                .iter()
+                .any(|b| b.insts.iter().any(|n| n.inst == Inst::Discard))
+        );
+
+        // KIL.T (flow_test = 0x0F) emits Discard.
+        let kil_t = (0xE330u64 << 48) | PT | 0x0F;
+        let kil_true_out =
+            lower_maxwell(&fs_hdr, &pack_bundles(&[kil_t, exit_pt()]), &cfg).unwrap();
+        assert!(
+            kil_true_out
+                .program
+                .blocks
+                .iter()
+                .any(|b| b.insts.iter().any(|n| n.inst == Inst::Discard))
+        );
+
+        // Unsupported flow_test values on EXIT and KIL fail closed.
+        for ft in [0x01u64, 0x0E, 0x10, 0x1F] {
+            let bad_exit = (0xE300u64 << 48) | PT | ft;
+            assert!(matches!(
+                lower_maxwell(&fs_hdr, &pack_bundles(&[bad_exit]), &cfg),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ));
+            let bad_kil = (0xE330u64 << 48) | PT | ft;
+            assert!(matches!(
+                lower_maxwell(&fs_hdr, &pack_bundles(&[bad_kil, exit_pt()]), &cfg),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn ald_ast_ipa_stage_direction_and_output_read_validation() {
+        let cfg = TranslateConfig::default();
+        let vs_hdr = MaxwellHeader::parse(&MaxwellHeader::synthetic_vertex(
+            &[(0, 0xF)],
+            0xF,
+            &[(0, 0xF)],
+        ))
+        .unwrap();
+        let fs_hdr = MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(
+            &[(0, [PixelImap::Perspective; 4])],
+            0xF,
+            false,
+        ))
+        .unwrap();
+
+        let ald_pos = (0xEFD8u64 << 48) | (0x70u64 << 20) | PT | (255u64 << 8);
+        let ald_gen0 = (0xEFD8u64 << 48) | (0x80u64 << 20) | PT | (255u64 << 8);
+        let ald_indexed = (0xEFD8u64 << 48) | (0x80u64 << 20) | PT;
+        let ald_patch = ald_gen0 | (1u64 << 31);
+        let ald_o = ald_gen0 | (1u64 << 32);
+        let ast_pos = (0xEFF0u64 << 48) | (0x70u64 << 20) | PT | (255u64 << 8);
+        let ast_gen0 = (0xEFF0u64 << 48) | (0x80u64 << 20) | PT | (255u64 << 8);
+        let ipa_gen0 = (0xE000u64 << 48) | (32u64 << 30) | PT | (255u64 << 8);
+
+        // Valid combinations succeed.
+        assert!(
+            lower_maxwell(
+                &vs_hdr,
+                &pack_bundles(&[ald_gen0, ast_pos, ast_gen0, exit_pt()]),
+                &cfg
+            )
+            .is_ok()
+        );
+        assert!(
+            lower_maxwell(
+                &fs_hdr,
+                &pack_bundles(&[ald_pos, ald_gen0, ipa_gen0, exit_pt()]),
+                &cfg
+            )
+            .is_ok()
+        );
+
+        // Invalid combinations fail closed.
+        for &(hdr, insn) in &[
+            (&vs_hdr, ald_pos),     // VS ALD Position (VUID-Position-Position-04319)
+            (&vs_hdr, ald_indexed), // VS ALD indexed (index_reg != RZ)
+            (&vs_hdr, ald_patch),   // VS ALD patch (bit 31)
+            (&vs_hdr, ald_o),       // VS ALD.O (bit 32)
+            (&vs_hdr, ipa_gen0),    // VS IPA
+            (&fs_hdr, ald_o),       // FS ALD.O (bit 32)
+            (&fs_hdr, ast_pos),     // FS AST Position (VUID-Position-Position-04318)
+            (&fs_hdr, ast_gen0),    // FS AST Generic
+        ] {
+            assert!(
+                matches!(
+                    lower_maxwell(hdr, &pack_bundles(&[insn, exit_pt()]), &cfg),
+                    Err(ShaderError::UnsupportedFeature { .. })
+                ),
+                "expected fail-closed for stage={:?} insn=0x{insn:016x}",
+                hdr.stage
+            );
+        }
+    }
+
+    #[test]
+    fn fragment_omap_sample_mask_and_depth_fail_closed() {
+        let cfg = TranslateConfig::default();
+        for bits in [0x01u32, 0x02u32, 0x03u32] {
+            let mut raw = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+            raw[76..80].copy_from_slice(&bits.to_le_bytes());
+            let hdr = MaxwellHeader::parse(&raw).unwrap();
+            assert!(
+                matches!(
+                    lower_maxwell(&hdr, &pack_bundles(&[exit_pt()]), &cfg),
+                    Err(ShaderError::UnsupportedFeature { .. })
+                ),
+                "expected fail-closed for byte 76 bits=0x{bits:x}"
+            );
+        }
+    }
+
+    #[test]
+    fn fragment_generic_imap_propagation_and_unused_rejection() {
+        let cfg = TranslateConfig::default();
+        let fs_hdr = MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(
+            &[
+                (0, [PixelImap::Constant; 4]),
+                (1, [PixelImap::ScreenLinear; 4]),
+                (2, [PixelImap::Perspective; 4]),
+                (
+                    3,
+                    [
+                        PixelImap::Constant,
+                        PixelImap::Perspective,
+                        PixelImap::Unused,
+                        PixelImap::Unused,
+                    ],
+                ),
+            ],
+            0xF,
+            false,
+        ))
+        .unwrap();
+
+        let ipa = |dst: u8, word: u8| {
+            (0xE000u64 << 48) | (u64::from(word) << 30) | PT | (255u64 << 8) | u64::from(dst)
+        };
+        let ald = |dst: u8, off: u16| {
+            (0xEFD8u64 << 48) | (u64::from(off) << 20) | PT | (255u64 << 8) | u64::from(dst)
+        };
+
+        // Valid mixed modes across distinct slots (0=Constant, 1=ScreenLinear, 2=Perspective) + same mode on 2 comps of slot 0.
+        let out = lower_maxwell(
+            &fs_hdr,
+            &pack_bundles(&[
+                ipa(0, 32),   // Generic(0, 0) Constant
+                ipa(1, 33),   // Generic(0, 1) Constant (matches)
+                ipa(2, 36),   // Generic(1, 0) ScreenLinear
+                ald(3, 0xA0), // Generic(2, 0) Perspective via ALD
+                exit_pt(),
+            ]),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            out.program.resources.input_generic_imap.get(&0),
+            Some(&PixelImap::Constant)
+        );
+        assert_eq!(
+            out.program.resources.input_generic_imap.get(&1),
+            Some(&PixelImap::ScreenLinear)
+        );
+        assert_eq!(
+            out.program.resources.input_generic_imap.get(&2),
+            Some(&PixelImap::Perspective)
+        );
+
+        // Reading Unused slot (slot 4) via IPA or ALD fails closed.
+        assert!(matches!(
+            lower_maxwell(&fs_hdr, &pack_bundles(&[ipa(0, 48), exit_pt()]), &cfg),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+        assert!(matches!(
+            lower_maxwell(&fs_hdr, &pack_bundles(&[ald(0, 0xC0), exit_pt()]), &cfg),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+
+        // Mixed modes within the same generic slot (slot 3: comp 0 Constant, comp 1 Perspective) fails closed.
+        assert!(matches!(
+            lower_maxwell(
+                &fs_hdr,
+                &pack_bundles(&[ipa(0, 44), ipa(1, 45), exit_pt()]),
+                &cfg,
+            ),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+    }
+
+    #[test]
+    fn fp_rounding_ftz_fmz_cc_fail_closed() {
+        let fs_hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0xF, false)).unwrap();
+        let cfg = TranslateConfig::default();
+
+        // Valid baselines (all rounding/ftz/fmz/scale/cc bits 0).
+        let fadd_base = (0x5C58u64 << 48) | PT;
+        let fmul_base = (0x5C68u64 << 48) | PT;
+        let ffma_base = (0x5980u64 << 48) | PT;
+        assert!(
+            lower_maxwell(
+                &fs_hdr,
+                &pack_bundles(&[fadd_base, fmul_base, ffma_base, exit_pt()]),
+                &cfg,
+            )
+            .is_ok()
+        );
+
+        let bad_fp_words: &[u64] = &[
+            fadd_base | (1u64 << 39), // FADD fp_rounding = 1
+            fadd_base | (2u64 << 39), // FADD fp_rounding = 2
+            fadd_base | (1u64 << 44), // FADD ftz = 1
+            fadd_base | (1u64 << 47), // FADD cc = 1
+            fmul_base | (1u64 << 39), // FMUL fp_rounding = 1
+            fmul_base | (2u64 << 39), // FMUL fp_rounding = 2
+            fmul_base | (1u64 << 41), // FMUL scale = 1
+            fmul_base | (1u64 << 44), // FMUL fmz = 1 (FTZ)
+            fmul_base | (2u64 << 44), // FMUL fmz = 2 (FMZ)
+            fmul_base | (1u64 << 47), // FMUL cc = 1
+            ffma_base | (1u64 << 47), // FFMA cc = 1
+            ffma_base | (1u64 << 51), // FFMA fp_rounding = 1
+            ffma_base | (2u64 << 51), // FFMA fp_rounding = 2
+            ffma_base | (1u64 << 53), // FFMA fmz_mode = 1 (FTZ)
+            ffma_base | (2u64 << 53), // FFMA fmz_mode = 2 (FMZ)
+        ];
+        for &w in bad_fp_words {
+            assert!(
+                matches!(
+                    lower_maxwell(&fs_hdr, &pack_bundles(&[w, exit_pt()]), &cfg),
+                    Err(ShaderError::UnsupportedFeature { .. })
+                ),
+                "expected fail-closed for FP modifier word 0x{w:016x}"
+            );
+        }
     }
 }

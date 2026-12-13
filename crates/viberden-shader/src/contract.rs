@@ -9,7 +9,7 @@ use crate::ir::{ResourceInfo, WatchdogReport};
 /// Monotonic shader translator revision included in every [`ShaderCacheKey`] and golden corpus.
 ///
 /// Bump whenever emitted SPIR-V changes for any input; the golden corpus test enforces this.
-pub const TRANSLATOR_REVISION: u32 = 1;
+pub const TRANSLATOR_REVISION: u32 = 2;
 
 /// Logical shader pipeline stage (Ampere/Switch 2 superset including `Task` and `Mesh`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

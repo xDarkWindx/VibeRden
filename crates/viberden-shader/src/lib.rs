@@ -109,7 +109,7 @@ mod tests {
     fn translate_reports_watchdog_alerts_when_threshold_is_zero() {
         let hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
         let mut stream = Vec::from(hdr);
-        stream.extend_from_slice(&pack_bundles(&[(0xE300u64 << 48) | (7u64 << 16)]));
+        stream.extend_from_slice(&pack_bundles(&[(0xE300u64 << 48) | (7u64 << 16) | 0x0F]));
         let cfg = TranslateConfig {
             watchdog_threshold_ms: 0,
             ..TranslateConfig::default()

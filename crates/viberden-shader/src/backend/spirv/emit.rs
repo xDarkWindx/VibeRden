@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
 use crate::contract::{DeviceCaps, ShaderError, ShaderStage};
+use crate::header::PixelImap;
 use crate::ir::{AttrId, BlockId, CmpOp, Inst, IrProgram, IrType, ValueId};
 
 // SPIR-V 1.3 opcodes.
@@ -86,6 +87,8 @@ const STORAGE_OUTPUT: u32 = 3;
 const DEC_BLOCK: u32 = 2;
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_BUILT_IN: u32 = 11;
+const DEC_NO_PERSPECTIVE: u32 = 13;
+const DEC_FLAT: u32 = 14;
 const DEC_LOCATION: u32 = 30;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
@@ -126,7 +129,9 @@ enum VarKey {
     OutputColor(u8),
 }
 
-struct SpirvBuilder {
+struct SpirvBuilder<'a> {
+    stage: ShaderStage,
+    input_generic_imap: &'a BTreeMap<u8, PixelImap>,
     next_id: u32,
     annotations: Vec<u32>,
     types_consts_vars: Vec<u32>,
@@ -152,9 +157,11 @@ struct SpirvBuilder {
     cbuf_vars: BTreeMap<u32, u32>,
 }
 
-impl SpirvBuilder {
-    fn new() -> Self {
+impl<'a> SpirvBuilder<'a> {
+    fn new(stage: ShaderStage, input_generic_imap: &'a BTreeMap<u8, PixelImap>) -> Self {
         let mut b = Self {
+            stage,
+            input_generic_imap,
             next_id: 1,
             annotations: Vec::new(),
             types_consts_vars: Vec::new(),
@@ -311,22 +318,17 @@ impl SpirvBuilder {
         id
     }
 
-    fn declare_io_var(&mut self, key: VarKey, stage: ShaderStage) -> u32 {
+    fn declare_io_var(&mut self, key: VarKey) -> Result<u32, ShaderError> {
         if let Some(&id) = self.io_vars.get(&key) {
-            return id;
+            return Ok(id);
         }
         let id = self.alloc_id();
         match key {
             VarKey::InputPosition => {
-                let builtin = if stage == ShaderStage::Fragment {
-                    BUILTIN_FRAG_COORD
-                } else {
-                    BUILTIN_POSITION
-                };
                 push_op(
                     &mut self.annotations,
                     OP_DECORATE,
-                    &[id, DEC_BUILT_IN, builtin],
+                    &[id, DEC_BUILT_IN, BUILTIN_FRAG_COORD],
                 );
                 push_op(
                     &mut self.types_consts_vars,
@@ -352,6 +354,32 @@ impl SpirvBuilder {
                     OP_DECORATE,
                     &[id, DEC_LOCATION, u32::from(loc)],
                 );
+                if self.stage == ShaderStage::Fragment {
+                    match self
+                        .input_generic_imap
+                        .get(&loc)
+                        .copied()
+                        .unwrap_or(PixelImap::Perspective)
+                    {
+                        PixelImap::Constant => {
+                            push_op(&mut self.annotations, OP_DECORATE, &[id, DEC_FLAT]);
+                        }
+                        PixelImap::ScreenLinear => {
+                            push_op(
+                                &mut self.annotations,
+                                OP_DECORATE,
+                                &[id, DEC_NO_PERSPECTIVE],
+                            );
+                        }
+                        PixelImap::Perspective => {}
+                        PixelImap::Unused => {
+                            return Err(ShaderError::InvalidSpirv {
+                                word_offset: 0,
+                                reason: "fragment generic input has Unused interpolation mode",
+                            });
+                        }
+                    }
+                }
                 push_op(
                     &mut self.types_consts_vars,
                     OP_VARIABLE,
@@ -372,7 +400,7 @@ impl SpirvBuilder {
             }
         }
         self.io_vars.insert(key, id);
-        id
+        Ok(id)
     }
 
     fn declare_cbuf(&mut self, binding: u32, max_byte_offset: u32) {
@@ -429,19 +457,29 @@ impl SpirvBuilder {
     }
 }
 
-fn input_var_key(attr: AttrId) -> Option<(VarKey, u32)> {
-    match attr {
-        AttrId::Position(c) if c < 4 => Some((VarKey::InputPosition, u32::from(c))),
-        AttrId::Generic(loc, c) if c < 4 => Some((VarKey::InputGeneric(loc), u32::from(c))),
+fn input_var_key(stage: ShaderStage, attr: AttrId) -> Option<(VarKey, u32)> {
+    match (stage, attr) {
+        (ShaderStage::Fragment, AttrId::Position(c)) if c < 4 => {
+            Some((VarKey::InputPosition, u32::from(c)))
+        }
+        (ShaderStage::Vertex | ShaderStage::Fragment, AttrId::Generic(loc, c)) if c < 4 => {
+            Some((VarKey::InputGeneric(loc), u32::from(c)))
+        }
         _ => None,
     }
 }
 
-fn output_var_key(attr: AttrId) -> Option<(VarKey, u32)> {
-    match attr {
-        AttrId::Position(c) if c < 4 => Some((VarKey::OutputPosition, u32::from(c))),
-        AttrId::Generic(loc, c) if c < 4 => Some((VarKey::OutputGeneric(loc), u32::from(c))),
-        AttrId::ColorTarget(rt, c) if c < 4 => Some((VarKey::OutputColor(rt), u32::from(c))),
+fn output_var_key(stage: ShaderStage, attr: AttrId) -> Option<(VarKey, u32)> {
+    match (stage, attr) {
+        (ShaderStage::Vertex, AttrId::Position(c)) if c < 4 => {
+            Some((VarKey::OutputPosition, u32::from(c)))
+        }
+        (ShaderStage::Vertex, AttrId::Generic(loc, c)) if c < 4 => {
+            Some((VarKey::OutputGeneric(loc), u32::from(c)))
+        }
+        (ShaderStage::Fragment, AttrId::ColorTarget(rt, c)) if c < 4 => {
+            Some((VarKey::OutputColor(rt), u32::from(c)))
+        }
         _ => None,
     }
 }
@@ -454,7 +492,7 @@ fn lookup_val(v: ValueId, map: &BTreeMap<ValueId, u32>) -> Result<u32, ShaderErr
 }
 
 fn emit_binary(
-    b: &mut SpirvBuilder,
+    b: &mut SpirvBuilder<'_>,
     op: u16,
     ty: u32,
     lhs: ValueId,
@@ -469,7 +507,7 @@ fn emit_binary(
 }
 
 fn emit_unary(
-    b: &mut SpirvBuilder,
+    b: &mut SpirvBuilder<'_>,
     op: u16,
     ty: u32,
     src: ValueId,
@@ -499,7 +537,7 @@ const fn cmp_f32_opcode(op: CmpOp, ordered: bool) -> u16 {
 }
 
 fn emit_alu_inst(
-    b: &mut SpirvBuilder,
+    b: &mut SpirvBuilder<'_>,
     inst: &Inst,
     val_map: &BTreeMap<ValueId, u32>,
 ) -> Result<Option<u32>, ShaderError> {
@@ -592,7 +630,7 @@ fn emit_alu_inst(
 }
 
 fn emit_terminator_inst(
-    b: &mut SpirvBuilder,
+    b: &mut SpirvBuilder<'_>,
     inst: &Inst,
     block_labels: &BTreeMap<BlockId, u32>,
     val_map: &BTreeMap<ValueId, u32>,
@@ -647,8 +685,7 @@ fn emit_terminator_inst(
 }
 
 fn emit_block_inst(
-    b: &mut SpirvBuilder,
-    stage: ShaderStage,
+    b: &mut SpirvBuilder<'_>,
     inst: &Inst,
     block_labels: &BTreeMap<BlockId, u32>,
     val_map: &BTreeMap<ValueId, u32>,
@@ -683,11 +720,11 @@ fn emit_block_inst(
         &Inst::ConstF32(bits) => Ok(Some(b.const_f32(bits))),
         &Inst::ConstBool(val) => Ok(Some(b.const_bool(val))),
         &Inst::LoadAttr { attr } => {
-            let (key, comp) = input_var_key(attr).ok_or(ShaderError::InvalidSpirv {
+            let (key, comp) = input_var_key(b.stage, attr).ok_or(ShaderError::InvalidSpirv {
                 word_offset: 0,
-                reason: "invalid input attribute",
+                reason: "invalid input attribute for stage",
             })?;
-            let var_id = b.declare_io_var(key, stage);
+            let var_id = b.declare_io_var(key)?;
             let idx_id = b.const_u32(comp);
             let ptr_id = b.alloc_id();
             let res_id = b.alloc_id();
@@ -700,11 +737,11 @@ fn emit_block_inst(
             Ok(Some(res_id))
         }
         &Inst::StoreAttr { attr, value } => {
-            let (key, comp) = output_var_key(attr).ok_or(ShaderError::InvalidSpirv {
+            let (key, comp) = output_var_key(b.stage, attr).ok_or(ShaderError::InvalidSpirv {
                 word_offset: 0,
-                reason: "invalid output attribute",
+                reason: "invalid output attribute for stage",
             })?;
-            let var_id = b.declare_io_var(key, stage);
+            let var_id = b.declare_io_var(key)?;
             let src_id = lookup_val(value, val_map)?;
             let idx_id = b.const_u32(comp);
             let ptr_id = b.alloc_id();
@@ -760,24 +797,28 @@ pub fn emit_spirv(program: &IrProgram, _caps: &DeviceCaps) -> Result<Vec<u32>, S
         other => return Err(ShaderError::UnsupportedStage(other)),
     };
 
-    let mut b = SpirvBuilder::new();
+    let mut b = SpirvBuilder::new(program.stage, &program.resources.input_generic_imap);
     let main_fn_id = b.alloc_id();
 
     let mut interface_ids = Vec::new();
     for &attr in &program.resources.input_attrs {
-        if let Some((key, _)) = input_var_key(attr) {
-            let var_id = b.declare_io_var(key, program.stage);
-            if !interface_ids.contains(&var_id) {
-                interface_ids.push(var_id);
-            }
+        let (key, _) = input_var_key(program.stage, attr).ok_or(ShaderError::InvalidSpirv {
+            word_offset: 0,
+            reason: "invalid input attribute for stage",
+        })?;
+        let var_id = b.declare_io_var(key)?;
+        if !interface_ids.contains(&var_id) {
+            interface_ids.push(var_id);
         }
     }
     for &attr in &program.resources.output_attrs {
-        if let Some((key, _)) = output_var_key(attr) {
-            let var_id = b.declare_io_var(key, program.stage);
-            if !interface_ids.contains(&var_id) {
-                interface_ids.push(var_id);
-            }
+        let (key, _) = output_var_key(program.stage, attr).ok_or(ShaderError::InvalidSpirv {
+            word_offset: 0,
+            reason: "invalid output attribute for stage",
+        })?;
+        let var_id = b.declare_io_var(key)?;
+        if !interface_ids.contains(&var_id) {
+            interface_ids.push(var_id);
         }
     }
     for cbuf in &program.resources.cbufs {
@@ -807,9 +848,7 @@ pub fn emit_spirv(program: &IrProgram, _caps: &DeviceCaps) -> Result<Vec<u32>, S
         push_op(&mut b.body, OP_LABEL, &[label]);
 
         for node in &blk.insts {
-            if let Some(id) =
-                emit_block_inst(&mut b, program.stage, &node.inst, &block_labels, &val_map)?
-            {
+            if let Some(id) = emit_block_inst(&mut b, &node.inst, &block_labels, &val_map)? {
                 val_map.insert(node.id, id);
             }
         }
@@ -879,14 +918,14 @@ mod tests {
             blk,
             Some(IrType::F32),
             Inst::LoadAttr {
-                attr: AttrId::Position(0),
+                attr: AttrId::Generic(0, 0),
             },
         );
         let py = prog.emit(
             blk,
             Some(IrType::F32),
             Inst::LoadAttr {
-                attr: AttrId::Position(1),
+                attr: AttrId::Generic(0, 1),
             },
         );
         let _ = prog.emit(
@@ -928,15 +967,198 @@ mod tests {
         // 1 header + 1 exec_model + 1 main_id + 2 "main\0" words + 2 interface vars = 7 words
         assert_eq!(ep_word >> 16, 7);
 
-        // Out-of-range component (>= 4) rejected by both input_var_key and output_var_key.
+        // Out-of-range component (>= 4) and invalid stage/direction pairs rejected.
         for bad in [
             AttrId::Position(4),
             AttrId::Generic(0, 4),
             AttrId::ColorTarget(0, 4),
         ] {
-            assert_eq!(input_var_key(bad), None);
-            assert_eq!(output_var_key(bad), None);
+            assert_eq!(input_var_key(ShaderStage::Vertex, bad), None);
+            assert_eq!(input_var_key(ShaderStage::Fragment, bad), None);
+            assert_eq!(output_var_key(ShaderStage::Vertex, bad), None);
+            assert_eq!(output_var_key(ShaderStage::Fragment, bad), None);
         }
+        assert_eq!(
+            input_var_key(ShaderStage::Vertex, AttrId::Position(0)),
+            None
+        );
+        assert_eq!(
+            output_var_key(ShaderStage::Vertex, AttrId::ColorTarget(0, 0)),
+            None
+        );
+        assert_eq!(
+            output_var_key(ShaderStage::Fragment, AttrId::Position(0)),
+            None
+        );
+        assert_eq!(
+            output_var_key(ShaderStage::Fragment, AttrId::Generic(0, 0)),
+            None
+        );
+        assert_eq!(
+            input_var_key(ShaderStage::Fragment, AttrId::Position(0)),
+            Some((VarKey::InputPosition, 0))
+        );
+        assert_eq!(
+            output_var_key(ShaderStage::Vertex, AttrId::Generic(0, 0)),
+            Some((VarKey::OutputGeneric(0), 0))
+        );
+        assert_eq!(
+            output_var_key(ShaderStage::Fragment, AttrId::ColorTarget(0, 0)),
+            Some((VarKey::OutputColor(0), 0))
+        );
+    }
+
+    #[test]
+    fn emit_spirv_decorates_fragment_interpolation_modes_and_rejects_invalid_io() {
+        // Helper to scan OpDecorate instructions: (target_id, decoration)
+        let has_decoration = |words: &[u32], dec: u32| -> bool {
+            let mut i = 5usize;
+            while let Some(&w) = words.get(i) {
+                let count = usize::try_from(w >> 16).unwrap_or(1).max(1);
+                let op = u16::try_from(w & 0xFFFF).unwrap_or(0);
+                if op == OP_DECORATE
+                    && count >= 3
+                    && words.get(i.saturating_add(2)).copied() == Some(dec)
+                {
+                    return true;
+                }
+                i = i.saturating_add(count);
+            }
+            false
+        };
+
+        // Fragment shader with Flat (slot 0), NoPerspective (slot 1), Perspective (slot 2), FragCoord.
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let blk = prog.new_block();
+        let v0 = prog.emit(
+            blk,
+            Some(IrType::F32),
+            Inst::LoadAttr {
+                attr: AttrId::Generic(0, 0),
+            },
+        );
+        let v1 = prog.emit(
+            blk,
+            Some(IrType::F32),
+            Inst::LoadAttr {
+                attr: AttrId::Generic(1, 0),
+            },
+        );
+        let v2 = prog.emit(
+            blk,
+            Some(IrType::F32),
+            Inst::LoadAttr {
+                attr: AttrId::Generic(2, 0),
+            },
+        );
+        let fc = prog.emit(
+            blk,
+            Some(IrType::F32),
+            Inst::LoadAttr {
+                attr: AttrId::Position(0),
+            },
+        );
+        let pair_a = prog.emit(blk, Some(IrType::F32), Inst::FAdd(v0, v1));
+        let pair_b = prog.emit(blk, Some(IrType::F32), Inst::FAdd(v2, fc));
+        let out = prog.emit(blk, Some(IrType::F32), Inst::FAdd(pair_a, pair_b));
+        let _ = prog.emit(
+            blk,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::ColorTarget(0, 0),
+                value: out,
+            },
+        );
+        let _ = prog.emit(blk, None, Inst::Return);
+        prog.resources
+            .input_generic_imap
+            .insert(0, PixelImap::Constant);
+        prog.resources
+            .input_generic_imap
+            .insert(1, PixelImap::ScreenLinear);
+        prog.resources
+            .input_generic_imap
+            .insert(2, PixelImap::Perspective);
+
+        let mut budget = IrPassBudget::new(64);
+        collect_resources(&mut prog, &mut budget).unwrap();
+        let spv = emit_spirv(&prog, &DeviceCaps::default()).unwrap();
+        validate_spirv_structure(&spv).unwrap();
+        assert!(has_decoration(&spv, DEC_FLAT));
+        assert!(has_decoration(&spv, DEC_NO_PERSPECTIVE));
+
+        // Perspective-only emits neither Flat nor NoPerspective.
+        let mut persp = IrProgram::new(ShaderStage::Fragment);
+        let pblk = persp.new_block();
+        let pv = persp.emit(
+            pblk,
+            Some(IrType::F32),
+            Inst::LoadAttr {
+                attr: AttrId::Generic(0, 0),
+            },
+        );
+        let _ = persp.emit(
+            pblk,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::ColorTarget(0, 0),
+                value: pv,
+            },
+        );
+        let _ = persp.emit(pblk, None, Inst::Return);
+        persp
+            .resources
+            .input_generic_imap
+            .insert(0, PixelImap::Perspective);
+        collect_resources(&mut persp, &mut IrPassBudget::new(32)).unwrap();
+        let persp_spv = emit_spirv(&persp, &DeviceCaps::default()).unwrap();
+        assert!(!has_decoration(&persp_spv, DEC_FLAT));
+        assert!(!has_decoration(&persp_spv, DEC_NO_PERSPECTIVE));
+
+        // Unused interpolation mode fails closed in emitter.
+        persp
+            .resources
+            .input_generic_imap
+            .insert(0, PixelImap::Unused);
+        assert!(matches!(
+            emit_spirv(&persp, &DeviceCaps::default()),
+            Err(ShaderError::InvalidSpirv { .. })
+        ));
+
+        // Vertex InputPosition and Fragment OutputPosition fail closed in emitter.
+        let mut bad_vs = IrProgram::new(ShaderStage::Vertex);
+        let b1 = bad_vs.new_block();
+        let _ = bad_vs.emit(
+            b1,
+            Some(IrType::F32),
+            Inst::LoadAttr {
+                attr: AttrId::Position(0),
+            },
+        );
+        let _ = bad_vs.emit(b1, None, Inst::Return);
+        collect_resources(&mut bad_vs, &mut IrPassBudget::new(16)).unwrap();
+        assert!(matches!(
+            emit_spirv(&bad_vs, &DeviceCaps::default()),
+            Err(ShaderError::InvalidSpirv { .. })
+        ));
+
+        let mut invalid_frag = IrProgram::new(ShaderStage::Fragment);
+        let b2 = invalid_frag.new_block();
+        let c = invalid_frag.emit(b2, Some(IrType::F32), Inst::ConstF32(0));
+        let _ = invalid_frag.emit(
+            b2,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::Position(0),
+                value: c,
+            },
+        );
+        let _ = invalid_frag.emit(b2, None, Inst::Return);
+        collect_resources(&mut invalid_frag, &mut IrPassBudget::new(16)).unwrap();
+        assert!(matches!(
+            emit_spirv(&invalid_frag, &DeviceCaps::default()),
+            Err(ShaderError::InvalidSpirv { .. })
+        ));
     }
 
     #[test]

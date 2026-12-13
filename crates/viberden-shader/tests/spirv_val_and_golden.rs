@@ -21,11 +21,13 @@ fn with_pred(word: u64, pred_idx: u8, negated: bool) -> u64 {
 }
 
 fn enc_exit() -> u64 {
-    (0xE300u64 << 48) | PRED_PT
+    // flow_test = 0x0F (FlowTest::T, always) in bits [4:0]
+    (0xE300u64 << 48) | PRED_PT | 0x0F
 }
 
 fn enc_kil(pred_idx: u8, negated: bool) -> u64 {
-    with_pred(0xE330u64 << 48, pred_idx, negated)
+    // flow_test = 0x0F (FlowTest::T, always) in bits [4:0]
+    with_pred((0xE330u64 << 48) | 0x0F, pred_idx, negated)
 }
 
 fn enc_nop() -> u64 {
@@ -425,70 +427,70 @@ fn unknown_opcode_policy_rejects_in_exact_and_mitigates_in_zero_nop() {
     assert_spirv_val_ok("mitigated_unknown_opcode", &res.spirv);
 }
 
-// Golden corpus digests pinned to TRANSLATOR_REVISION = 1.
+// Golden corpus digests pinned to TRANSLATOR_REVISION = 2.
 // Any change to emitted SPIR-V without bumping TRANSLATOR_REVISION fails this test (§8.3).
 const EXPECTED_GOLDEN_HASHES: [(&str, [u8; 32]); 7] = [
     (
         "vertex_passthrough",
         [
-            0xef, 0xf0, 0x70, 0x98, 0x57, 0x06, 0x44, 0x42, 0xc4, 0xf1, 0x74, 0x76, 0x16, 0x88,
-            0x0a, 0xf9, 0xe7, 0xac, 0x4d, 0xa9, 0x04, 0x36, 0xb1, 0x18, 0xe7, 0xf9, 0x51, 0xe8,
-            0x0d, 0xee, 0x3c, 0xde,
+            0x1c, 0xc6, 0x89, 0x86, 0x77, 0x07, 0x70, 0x6f, 0xc4, 0xd1, 0xc9, 0x03, 0x6e, 0x12,
+            0x2c, 0xfc, 0xe7, 0xac, 0x4d, 0x05, 0xd6, 0xe6, 0xf2, 0xa2, 0xe7, 0xf9, 0x51, 0xe8,
+            0x8d, 0x4a, 0xa0, 0xdb,
         ],
     ),
     (
         "vertex_cbuf_transform",
         [
-            0x96, 0x84, 0x4b, 0xb1, 0x1b, 0x3f, 0x91, 0x6d, 0x34, 0xf1, 0x44, 0x80, 0xae, 0xab,
-            0xfc, 0x54, 0xf3, 0x56, 0xec, 0x3e, 0xc0, 0x6a, 0x8f, 0x2d, 0x98, 0x64, 0x3b, 0xb8,
-            0xb9, 0x46, 0xc2, 0xbe,
+            0xcb, 0xbe, 0x6c, 0x3a, 0x1a, 0x81, 0x64, 0x08, 0x34, 0x91, 0x9c, 0xca, 0xef, 0x0a,
+            0xa0, 0xc4, 0xf3, 0x56, 0xec, 0xe2, 0xc3, 0x9b, 0xbc, 0x1a, 0x98, 0x64, 0x3b, 0xb8,
+            0x39, 0xe5, 0x28, 0x54,
         ],
     ),
     (
         "fragment_solid_color",
         [
-            0x13, 0x74, 0x1e, 0xee, 0x8a, 0xed, 0x7d, 0x6a, 0xa4, 0x0f, 0xc2, 0x5b, 0x10, 0xa0,
-            0xbc, 0xf5, 0x9f, 0x0a, 0x95, 0xaa, 0x58, 0x8d, 0x6b, 0xbf, 0xb8, 0xbb, 0x14, 0x0f,
-            0x9a, 0xa0, 0x49, 0x4b,
+            0xc0, 0x33, 0x24, 0xa1, 0x9e, 0xad, 0x1d, 0x4b, 0xa4, 0xef, 0x20, 0x5e, 0x75, 0xa4,
+            0x89, 0x98, 0x9f, 0x0a, 0x95, 0x16, 0xe0, 0x0b, 0xe0, 0x91, 0xb8, 0xbb, 0x14, 0x0f,
+            0x1a, 0x39, 0xd3, 0xf8,
         ],
     ),
     (
         "fragment_interpolated_kil",
         [
-            0xf6, 0xa2, 0xe0, 0x60, 0xa8, 0xb5, 0x86, 0xd7, 0x54, 0xc7, 0x55, 0x75, 0xff, 0x22,
-            0xb5, 0x89, 0x7b, 0x7b, 0x06, 0x75, 0xee, 0xb1, 0x37, 0xba, 0x8e, 0x7d, 0x62, 0xa5,
-            0x34, 0xd3, 0xf4, 0xb0,
+            0xb7, 0xa7, 0x3a, 0xf9, 0xe7, 0xc4, 0xfd, 0xd6, 0x54, 0x67, 0x33, 0xd1, 0xf4, 0xe9,
+            0x96, 0x1f, 0x7b, 0x7b, 0x06, 0xe9, 0x3b, 0xb5, 0x61, 0x15, 0x8e, 0x7d, 0x62, 0xa5,
+            0xb4, 0x9d, 0xae, 0xdd,
         ],
     ),
     (
         "fragment_predicated_alu_and_bra",
         [
-            0xa0, 0xd7, 0x0f, 0x15, 0x51, 0x46, 0x1d, 0xc4, 0x54, 0xbf, 0xff, 0xf3, 0x39, 0x99,
-            0x41, 0x48, 0x7b, 0x89, 0xe2, 0x04, 0x37, 0xae, 0xad, 0x24, 0x47, 0xc5, 0x60, 0xfa,
-            0xff, 0x73, 0x62, 0x2c,
+            0x39, 0x1f, 0xdf, 0x27, 0xa6, 0x92, 0xf2, 0x56, 0x54, 0xdf, 0xfd, 0xb1, 0x07, 0x60,
+            0x11, 0x1e, 0x7b, 0x89, 0xe2, 0x68, 0xa2, 0x8f, 0xe0, 0xa1, 0x47, 0xc5, 0x60, 0xfa,
+            0x7f, 0x42, 0x96, 0x65,
         ],
     ),
     (
         "comprehensive_fp_variants",
         [
-            0x83, 0x99, 0x97, 0x2b, 0x1a, 0x1e, 0x50, 0x46, 0x14, 0x48, 0xea, 0x0d, 0xa6, 0xb3,
-            0x85, 0x09, 0x2b, 0x13, 0x8c, 0x7e, 0x8f, 0xab, 0xb8, 0x45, 0xcd, 0xd0, 0xea, 0xbe,
-            0x47, 0xd3, 0x2a, 0xf5,
+            0xf2, 0x38, 0xf9, 0x42, 0x55, 0xf6, 0x1e, 0x49, 0x14, 0xa8, 0xe0, 0x1e, 0xab, 0x9e,
+            0x8e, 0xf3, 0x2b, 0x13, 0x8c, 0x5a, 0x90, 0xb5, 0x89, 0xb7, 0xcd, 0xd0, 0xea, 0xbe,
+            0xc7, 0xd4, 0x5a, 0xcb,
         ],
     ),
     (
         "comprehensive_int_and_pred_variants",
         [
-            0x42, 0x9e, 0xd0, 0xed, 0x8d, 0xe8, 0x74, 0x8c, 0x24, 0xd1, 0xd7, 0xa0, 0xff, 0xd9,
-            0x98, 0xf8, 0xff, 0x12, 0x92, 0x2b, 0x99, 0xe7, 0x07, 0x43, 0x32, 0xa2, 0xc7, 0x76,
-            0xf0, 0x6d, 0xf6, 0x93,
+            0xe9, 0x79, 0x44, 0x53, 0x99, 0xed, 0xa8, 0x1c, 0x24, 0x71, 0xe9, 0x4f, 0xed, 0x73,
+            0xa1, 0xbd, 0xff, 0x12, 0x92, 0x1f, 0x32, 0x49, 0xa1, 0x5f, 0x32, 0xa2, 0xc7, 0x76,
+            0x70, 0xfd, 0xa2, 0xf9,
         ],
     ),
 ];
 
 #[test]
 fn golden_corpus_pins_emitted_spirv_to_translator_revision() {
-    assert_eq!(TRANSLATOR_REVISION, 1);
+    assert_eq!(TRANSLATOR_REVISION, 2);
     let cfg = TranslateConfig::default();
 
     let fixtures: [(&str, Vec<u8>); 7] = [
@@ -844,4 +846,217 @@ fn spirv_val_validates_bra_phi_dominance_predicated_ast_exit_and_unordered_fsetp
     );
     let exit_res = translate_maxwell_to_spirv(&pred_exit_stream, &cfg).unwrap();
     assert_spirv_val_ok("predicated_exit_fragment", &exit_res.spirv);
+}
+
+fn spirv_has_op_decorate(words: &[u32], decoration: u32) -> bool {
+    const OP_DECORATE: u16 = 71;
+    let mut i = 5usize;
+    while let Some(&w) = words.get(i) {
+        let count = usize::try_from(w >> 16).unwrap_or(1).max(1);
+        let op = u16::try_from(w & 0xFFFF).unwrap_or(0);
+        if op == OP_DECORATE
+            && count >= 3
+            && words.get(i.saturating_add(2)).copied() == Some(decoration)
+        {
+            return true;
+        }
+        i = i.saturating_add(count);
+    }
+    false
+}
+
+#[test]
+fn spirv_val_validates_exit_kil_flow_test_and_stage_io_rules() {
+    let cfg = TranslateConfig::default();
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, true);
+
+    // [B1] EXIT.F (0xE300_0000_0007_0000) is a no-op so MOV32I R0, 1.0 + EXIT.T executes.
+    let one_bits = 1.0f32.to_bits();
+    let exit_f_stream = build_stream(
+        fs_hdr,
+        &[
+            0xE300_0000_0007_0000, // EXIT.F
+            enc_mov32i(0, one_bits),
+            0xE300_0000_0007_000F, // EXIT.T
+        ],
+    );
+    let exit_f_res = translate_maxwell_to_spirv(&exit_f_stream, &cfg).unwrap();
+    assert!(
+        exit_f_res.spirv.contains(&one_bits),
+        "EXIT.F must not terminate before MOV32I R0, 1.0"
+    );
+    assert_spirv_val_ok("exit_f_then_color_write", &exit_f_res.spirv);
+
+    // [B1] KIL.F (0xE330_0000_0007_0000) emits NO OpKill (opcode 252).
+    let kil_f_stream = build_stream(
+        fs_hdr,
+        &[
+            0xE330_0000_0007_0000, // KIL.F
+            enc_mov32i(0, one_bits),
+            enc_exit(),
+        ],
+    );
+    let kil_f_res = translate_maxwell_to_spirv(&kil_f_stream, &cfg).unwrap();
+    assert!(!kil_f_res.resources.uses_discard);
+    assert!(
+        !kil_f_res.spirv.iter().any(|&w| (w & 0xFFFF) == 252),
+        "KIL.F must not emit OpKill"
+    );
+    assert_spirv_val_ok("kil_f_noop", &kil_f_res.spirv);
+
+    // [B1] Unsupported flow_test (0x01) on EXIT and KIL fails closed.
+    assert!(matches!(
+        translate_maxwell_to_spirv(&build_stream(fs_hdr, &[0xE300_0000_0007_0001]), &cfg),
+        Err(ShaderError::UnsupportedFeature { .. })
+    ));
+    assert!(matches!(
+        translate_maxwell_to_spirv(
+            &build_stream(fs_hdr, &[0xE330_0000_0007_0001, enc_exit()]),
+            &cfg
+        ),
+        Err(ShaderError::UnsupportedFeature { .. })
+    ));
+
+    // [B2] Valid FS ALD Position (FragCoord) passes spirv-val.
+    let fs_fragcoord = build_stream(fs_hdr, &[enc_ald(0, 0x70, 3), enc_exit()]);
+    let fc_res = translate_maxwell_to_spirv(&fs_fragcoord, &cfg).unwrap();
+    assert_spirv_val_ok("fragment_ald_fragcoord", &fc_res.spirv);
+
+    // [B2] VS ALD Position, FS AST Position, FS AST Generic, ALD.O (bit 32) fail closed.
+    let vs_hdr = MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]);
+    assert!(matches!(
+        translate_maxwell_to_spirv(
+            &build_stream(vs_hdr, &[enc_ald(0, 0x70, 0), enc_exit()]),
+            &cfg
+        ),
+        Err(ShaderError::UnsupportedFeature { .. })
+    ));
+    assert!(matches!(
+        translate_maxwell_to_spirv(
+            &build_stream(fs_hdr, &[enc_ast(0, 0x70, 0), enc_exit()]),
+            &cfg
+        ),
+        Err(ShaderError::UnsupportedFeature { .. })
+    ));
+    assert!(matches!(
+        translate_maxwell_to_spirv(
+            &build_stream(fs_hdr, &[enc_ast(0, 0x80, 0), enc_exit()]),
+            &cfg
+        ),
+        Err(ShaderError::UnsupportedFeature { .. })
+    ));
+    assert!(matches!(
+        translate_maxwell_to_spirv(
+            &build_stream(vs_hdr, &[enc_ald(0, 0x80, 0) | (1u64 << 32), enc_exit()]),
+            &cfg
+        ),
+        Err(ShaderError::UnsupportedFeature { .. })
+    ));
+
+    // [B3] Fragment omap_depth, omap_sample_mask, and both fail closed.
+    for bits in [0x01u32, 0x02u32, 0x03u32] {
+        let mut hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+        hdr[76..80].copy_from_slice(&bits.to_le_bytes());
+        assert!(matches!(
+            translate_maxwell_to_spirv(&build_stream(hdr, &[enc_exit()]), &cfg),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+    }
+}
+
+#[test]
+fn spirv_val_validates_fragment_interpolation_decorations_and_fp_modifier_guards() {
+    const DEC_NO_PERSPECTIVE: u32 = 13;
+    const DEC_FLAT: u32 = 14;
+    let cfg = TranslateConfig::default();
+
+    // [B4] Constant -> Flat (14), ScreenLinear -> NoPerspective (13), Perspective -> neither.
+    let hdr_flat =
+        MaxwellHeader::synthetic_fragment(&[(0, [PixelImap::Constant; 4])], 0x0000_000F, false);
+    let res_flat =
+        translate_maxwell_to_spirv(&build_stream(hdr_flat, &[enc_ipa(0, 32), enc_exit()]), &cfg)
+            .unwrap();
+    assert!(spirv_has_op_decorate(&res_flat.spirv, DEC_FLAT));
+    assert!(!spirv_has_op_decorate(&res_flat.spirv, DEC_NO_PERSPECTIVE));
+    assert_spirv_val_ok("fragment_ipa_flat", &res_flat.spirv);
+
+    let hdr_nopersp =
+        MaxwellHeader::synthetic_fragment(&[(0, [PixelImap::ScreenLinear; 4])], 0x0000_000F, false);
+    let res_nopersp = translate_maxwell_to_spirv(
+        &build_stream(hdr_nopersp, &[enc_ipa(0, 32), enc_exit()]),
+        &cfg,
+    )
+    .unwrap();
+    assert!(!spirv_has_op_decorate(&res_nopersp.spirv, DEC_FLAT));
+    assert!(spirv_has_op_decorate(
+        &res_nopersp.spirv,
+        DEC_NO_PERSPECTIVE
+    ));
+    assert_spirv_val_ok("fragment_ipa_noperspective", &res_nopersp.spirv);
+
+    let hdr_persp =
+        MaxwellHeader::synthetic_fragment(&[(0, [PixelImap::Perspective; 4])], 0x0000_000F, false);
+    let res_persp = translate_maxwell_to_spirv(
+        &build_stream(hdr_persp, &[enc_ipa(0, 32), enc_exit()]),
+        &cfg,
+    )
+    .unwrap();
+    assert!(!spirv_has_op_decorate(&res_persp.spirv, DEC_FLAT));
+    assert!(!spirv_has_op_decorate(&res_persp.spirv, DEC_NO_PERSPECTIVE));
+    assert_spirv_val_ok("fragment_ipa_perspective", &res_persp.spirv);
+
+    // Distinct SPIR-V outputs for distinct interpolation modes.
+    assert_ne!(res_flat.spirv, res_nopersp.spirv);
+    assert_ne!(res_flat.spirv, res_persp.spirv);
+    assert_ne!(res_nopersp.spirv, res_persp.spirv);
+
+    // Mixed modes across two generic slots (slot 0 Flat, slot 1 NoPerspective).
+    let hdr_mixed = MaxwellHeader::synthetic_fragment(
+        &[
+            (0, [PixelImap::Constant; 4]),
+            (1, [PixelImap::ScreenLinear; 4]),
+        ],
+        0x0000_000F,
+        false,
+    );
+    let res_mixed = translate_maxwell_to_spirv(
+        &build_stream(hdr_mixed, &[enc_ipa(0, 32), enc_ipa(1, 36), enc_exit()]),
+        &cfg,
+    )
+    .unwrap();
+    assert!(spirv_has_op_decorate(&res_mixed.spirv, DEC_FLAT));
+    assert!(spirv_has_op_decorate(&res_mixed.spirv, DEC_NO_PERSPECTIVE));
+    assert_spirv_val_ok("fragment_ipa_mixed_flat_nopersp", &res_mixed.spirv);
+
+    // Reading an Unused slot fails closed.
+    let hdr_unused = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    assert!(matches!(
+        translate_maxwell_to_spirv(
+            &build_stream(hdr_unused, &[enc_ipa(0, 32), enc_exit()]),
+            &cfg
+        ),
+        Err(ShaderError::UnsupportedFeature { .. })
+    ));
+
+    // [B5] FADD/FMUL/FFMA non-default rounding, FTZ/FMZ, and CC fail closed.
+    let bad_fp: &[u64] = &[
+        (0x5C58u64 << 48) | (1u64 << 39) | PRED_PT, // FADD fp_rounding
+        (0x5C58u64 << 48) | (1u64 << 44) | PRED_PT, // FADD ftz
+        (0x5C58u64 << 48) | (1u64 << 47) | PRED_PT, // FADD cc
+        (0x5C68u64 << 48) | (1u64 << 39) | PRED_PT, // FMUL fp_rounding
+        (0x5C68u64 << 48) | (1u64 << 44) | PRED_PT, // FMUL fmz
+        (0x5C68u64 << 48) | (1u64 << 47) | PRED_PT, // FMUL cc
+        (0x5980u64 << 48) | (1u64 << 47) | PRED_PT, // FFMA cc
+        (0x5980u64 << 48) | (1u64 << 51) | PRED_PT, // FFMA fp_rounding
+        (0x5980u64 << 48) | (1u64 << 53) | PRED_PT, // FFMA fmz_mode
+    ];
+    for &insn in bad_fp {
+        assert!(
+            matches!(
+                translate_maxwell_to_spirv(&build_stream(hdr_unused, &[insn, enc_exit()]), &cfg),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ),
+            "expected fail-closed for FP modifier word 0x{insn:016x}"
+        );
+    }
 }

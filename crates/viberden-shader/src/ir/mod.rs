@@ -6,7 +6,10 @@ pub use pass::{
     IrPassBudget, IrPassWatchdog, MemoCache, WatchdogReport, collect_resources, trace_cbuf_origin,
 };
 
+use std::collections::BTreeMap;
+
 use crate::contract::ShaderStage;
+use crate::header::PixelImap;
 
 /// Value types in the Ampere-superset SSA IR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -170,6 +173,8 @@ pub struct ResourceInfo {
     pub cbufs: Vec<CbufBinding>,
     pub input_attrs: Vec<AttrId>,
     pub output_attrs: Vec<AttrId>,
+    /// Per-generic-slot interpolation mode for fragment shader inputs (`Location -> PixelImap`).
+    pub input_generic_imap: BTreeMap<u8, PixelImap>,
     pub uses_discard: bool,
     pub bindless: BindlessMeta,
 }

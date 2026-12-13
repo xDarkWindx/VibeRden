@@ -23,6 +23,8 @@ const OP_TYPE_BOOL: u16 = 20;
 const OP_TYPE_INT: u16 = 21;
 const OP_TYPE_FLOAT: u16 = 22;
 const OP_TYPE_VECTOR: u16 = 23;
+const OP_TYPE_IMAGE: u16 = 25;
+const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
 const OP_TYPE_ARRAY: u16 = 28;
 const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_POINTER: u16 = 32;
@@ -36,6 +38,18 @@ const OP_VARIABLE: u16 = 59;
 const OP_LOAD: u16 = 61;
 const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
+const OP_COMPOSITE_CONSTRUCT: u16 = 80;
+const OP_COMPOSITE_EXTRACT: u16 = 81;
+const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
+const OP_IMAGE_FETCH: u16 = 95;
+const OP_IMAGE: u16 = 100;
+const OP_CONVERT_F_TO_U: u16 = 109;
+const OP_CONVERT_F_TO_S: u16 = 110;
+const OP_CONVERT_S_TO_F: u16 = 111;
+const OP_CONVERT_U_TO_F: u16 = 112;
+const OP_BITFIELD_INSERT: u16 = 201;
+const OP_BITFIELD_S_EXTRACT: u16 = 202;
+const OP_BITFIELD_U_EXTRACT: u16 = 203;
 const OP_EXT_INST: u16 = 12;
 const OP_PHI: u16 = 245;
 const OP_LABEL: u16 = 248;
@@ -47,8 +61,18 @@ const OP_RETURN: u16 = 253;
 fn result_id_offset(opcode: u16) -> Option<usize> {
     match opcode {
         // Result ID at operand word 1 (no result type)
-        OP_EXT_INST_IMPORT | OP_TYPE_VOID | OP_TYPE_BOOL | OP_TYPE_INT | OP_TYPE_FLOAT
-        | OP_TYPE_VECTOR | OP_TYPE_ARRAY | OP_TYPE_STRUCT | OP_TYPE_POINTER | OP_TYPE_FUNCTION
+        OP_EXT_INST_IMPORT
+        | OP_TYPE_VOID
+        | OP_TYPE_BOOL
+        | OP_TYPE_INT
+        | OP_TYPE_FLOAT
+        | OP_TYPE_VECTOR
+        | OP_TYPE_IMAGE
+        | OP_TYPE_SAMPLED_IMAGE
+        | OP_TYPE_ARRAY
+        | OP_TYPE_STRUCT
+        | OP_TYPE_POINTER
+        | OP_TYPE_FUNCTION
         | OP_LABEL => Some(1),
         // Result ID at operand word 2 (after result type at word 1)
         OP_CONSTANT_TRUE
@@ -58,9 +82,21 @@ fn result_id_offset(opcode: u16) -> Option<usize> {
         | OP_VARIABLE
         | OP_LOAD
         | OP_ACCESS_CHAIN
+        | OP_COMPOSITE_CONSTRUCT
+        | OP_COMPOSITE_EXTRACT
+        | OP_IMAGE_SAMPLE_IMPLICIT_LOD
+        | OP_IMAGE_FETCH
+        | OP_IMAGE
+        | OP_CONVERT_F_TO_U
+        | OP_CONVERT_F_TO_S
+        | OP_CONVERT_S_TO_F
+        | OP_CONVERT_U_TO_F
         | OP_EXT_INST
         | OP_PHI
-        | 124..=200 => Some(2),
+        | 124..=200
+        | OP_BITFIELD_INSERT
+        | OP_BITFIELD_S_EXTRACT
+        | OP_BITFIELD_U_EXTRACT => Some(2),
         _ => None,
     }
 }
@@ -243,7 +279,21 @@ pub fn validate_spirv_structure(words: &[u32]) -> Result<(), ShaderError> {
         }
 
         if state.phase == CfgPhase::InBlock
-            && matches!(opcode, OP_LOAD | OP_STORE | OP_ACCESS_CHAIN | 124..=200)
+            && matches!(
+                opcode,
+                OP_LOAD
+                    | OP_STORE
+                    | OP_ACCESS_CHAIN
+                    | OP_COMPOSITE_CONSTRUCT
+                    | OP_IMAGE_SAMPLE_IMPLICIT_LOD
+                    | OP_IMAGE
+                    | OP_CONVERT_F_TO_U
+                    | OP_CONVERT_F_TO_S
+                    | OP_CONVERT_S_TO_F
+                    | OP_CONVERT_U_TO_F
+                    | 124
+                    ..=200 | OP_BITFIELD_INSERT | OP_BITFIELD_S_EXTRACT | OP_BITFIELD_U_EXTRACT
+            )
         {
             let first_val_operand = if opcode == OP_STORE { 1 } else { 3 };
             for op_idx in first_val_operand..word_count {

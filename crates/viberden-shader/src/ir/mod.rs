@@ -40,6 +40,21 @@ pub enum AttrId {
     ColorTarget(u8, u8),
 }
 
+/// Built-in integer system value (`ALD` system attributes and `S2R` special registers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SysVal {
+    /// Vertex index (`ALD` `0x2FC` -> SPIR-V `BuiltIn VertexIndex`).
+    VertexIndex,
+    /// Instance index (`ALD` `0x2F8` -> SPIR-V `BuiltIn InstanceIndex`).
+    InstanceIndex,
+    /// Subgroup lane index (`S2R SR_LANEID` -> SPIR-V `BuiltIn SubgroupLocalInvocationId`).
+    SubgroupLocalInvocationId,
+    /// Compute local invocation ID component (`S2R SR_TID_X/Y/Z` -> `BuiltIn LocalInvocationId`, `0..3`).
+    LocalInvocationId(u8),
+    /// Compute workgroup ID component (`S2R SR_CTAID_X/Y/Z` -> `BuiltIn WorkgroupId`, `0..3`).
+    WorkgroupId(u8),
+}
+
 /// Comparison predicate for `CmpF32` and `CmpU32`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CmpOp {
@@ -69,14 +84,70 @@ pub enum Inst {
         binding: u32,
         byte_offset: u32,
     },
+    LoadSysVal(SysVal),
+    /// Samples a bound 2D combined image sampler with implicit LOD (`TEX` / `TEXS`), returning `Vec4F32`.
+    SampleTex2d {
+        cbuf_byte_offset: u32,
+        coord_u: ValueId,
+        coord_v: ValueId,
+    },
+    /// Fetches a texel from a bound 2D image by integer coordinates and LOD (`TLD`), returning `Vec4F32`.
+    FetchTex2d {
+        cbuf_byte_offset: u32,
+        coord_x: ValueId,
+        coord_y: ValueId,
+        lod: ValueId,
+    },
+    /// Extracts a scalar `F32` component (`0..4`) from a `Vec4F32` value (`OpCompositeExtract`).
+    Vec4ExtractF32 {
+        vec: ValueId,
+        component: u8,
+    },
     FAdd(ValueId, ValueId),
     FMul(ValueId, ValueId),
+    FDiv(ValueId, ValueId),
     FFma(ValueId, ValueId, ValueId),
     FNeg(ValueId),
     FAbs(ValueId),
+    FSqrt(ValueId),
+    FInvSqrt(ValueId),
+    FSin(ValueId),
+    FCos(ValueId),
+    FExp2(ValueId),
+    FLog2(ValueId),
+    FMin(ValueId, ValueId),
+    FMax(ValueId, ValueId),
+    FRoundEven(ValueId),
+    FFloor(ValueId),
+    FCeil(ValueId),
+    FTrunc(ValueId),
     IAdd(ValueId, ValueId),
     ISub(ValueId, ValueId),
     IMul(ValueId, ValueId),
+    SMin(ValueId, ValueId),
+    SMax(ValueId, ValueId),
+    UMin(ValueId, ValueId),
+    UMax(ValueId, ValueId),
+    SAbs(ValueId),
+    Shl(ValueId, ValueId),
+    ShrU(ValueId, ValueId),
+    ShrS(ValueId, ValueId),
+    BitFieldExtract {
+        base: ValueId,
+        offset: ValueId,
+        count: ValueId,
+        signed: bool,
+    },
+    BitFieldInsert {
+        base: ValueId,
+        insert: ValueId,
+        offset: ValueId,
+        count: ValueId,
+    },
+    ConvertSToF(ValueId),
+    ConvertUToF(ValueId),
+    ConvertFToS(ValueId),
+    ConvertFToU(ValueId),
     BitAnd(ValueId, ValueId),
     BitOr(ValueId, ValueId),
     BitXor(ValueId, ValueId),
@@ -151,11 +222,25 @@ pub struct Block {
     pub insts: Vec<InstNode>,
 }
 
+/// Base Vulkan `Binding` index for 2D combined image samplers in `DescriptorSet 0`.
+///
+/// Kept disjoint from Maxwell constant buffer bindings (`0..18`).
+pub const TEXTURE_2D_BINDING_BASE: u32 = 32;
+
 /// Constant buffer binding usage summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CbufBinding {
     pub binding: u32,
     pub max_byte_offset: u32,
+}
+
+/// Bound 2D combined image sampler descriptor usage summary (unbounded slot count).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Texture2dBinding {
+    /// Assigned Vulkan `Binding` in `DescriptorSet 0` (`>= TEXTURE_2D_BINDING_BASE`).
+    pub binding: u32,
+    /// Guest Maxwell texture handle byte offset in the bound texture constant buffer (`cbuf_offset * 4`).
+    pub cbuf_byte_offset: u32,
 }
 
 /// Reserved metadata for Ampere/Switch 2 bindless, storage, and BDA pointer tracking (§8.3).
@@ -171,10 +256,12 @@ pub struct BindlessMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResourceInfo {
     pub cbufs: Vec<CbufBinding>,
+    pub textures_2d: Vec<Texture2dBinding>,
     pub input_attrs: Vec<AttrId>,
     pub output_attrs: Vec<AttrId>,
     /// Per-generic-slot interpolation mode for fragment shader inputs (`Location -> PixelImap`).
     pub input_generic_imap: BTreeMap<u8, PixelImap>,
+    pub sys_vals: Vec<SysVal>,
     pub uses_discard: bool,
     pub bindless: BindlessMeta,
 }

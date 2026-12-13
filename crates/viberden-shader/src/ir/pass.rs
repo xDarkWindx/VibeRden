@@ -3,7 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::contract::{ShaderCacheKey, ShaderError};
-use crate::ir::{AttrId, CbufBinding, Inst, IrProgram, ValueId};
+use crate::ir::{
+    AttrId, CbufBinding, Inst, IrProgram, SysVal, TEXTURE_2D_BINDING_BASE, Texture2dBinding,
+    ValueId,
+};
 
 /// Bounded node-visit budget preventing runaway IR analysis passes (§8.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,8 +120,10 @@ pub fn collect_resources(
     budget: &mut IrPassBudget,
 ) -> Result<(), ShaderError> {
     let mut cbuf_max: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut tex_offsets: BTreeSet<u32> = BTreeSet::new();
     let mut inputs: BTreeSet<AttrId> = BTreeSet::new();
     let mut outputs: BTreeSet<AttrId> = BTreeSet::new();
+    let mut sys_vals: BTreeSet<SysVal> = BTreeSet::new();
     let mut uses_discard = false;
 
     for block in &program.blocks {
@@ -132,11 +137,22 @@ pub fn collect_resources(
                     let entry = cbuf_max.entry(binding).or_insert(0);
                     *entry = (*entry).max(byte_offset);
                 }
+                Inst::SampleTex2d {
+                    cbuf_byte_offset, ..
+                }
+                | Inst::FetchTex2d {
+                    cbuf_byte_offset, ..
+                } => {
+                    tex_offsets.insert(cbuf_byte_offset);
+                }
                 Inst::LoadAttr { attr } => {
                     inputs.insert(attr);
                 }
                 Inst::StoreAttr { attr, .. } => {
                     outputs.insert(attr);
+                }
+                Inst::LoadSysVal(sv) => {
+                    sys_vals.insert(sv);
                 }
                 Inst::Discard => {
                     uses_discard = true;
@@ -153,16 +169,65 @@ pub fn collect_resources(
             max_byte_offset,
         })
         .collect();
+    program.resources.textures_2d = tex_offsets
+        .into_iter()
+        .enumerate()
+        .map(|(idx, cbuf_byte_offset)| {
+            let slot = u32::try_from(idx).unwrap_or(u32::MAX);
+            Texture2dBinding {
+                binding: TEXTURE_2D_BINDING_BASE.saturating_add(slot),
+                cbuf_byte_offset,
+            }
+        })
+        .collect();
     program.resources.input_attrs = inputs.into_iter().collect();
     program.resources.output_attrs = outputs.into_iter().collect();
+    program.resources.sys_vals = sys_vals.into_iter().collect();
     program.resources.uses_discard = uses_discard;
     Ok(())
 }
 
-/// Memoized SSA origin walk that traces whether `root` originates from a constant buffer load.
+struct TraceFrame {
+    id: ValueId,
+    children: Vec<ValueId>,
+    next_child: usize,
+}
+
+enum TraceStep {
+    Resolved(Option<CbufBinding>),
+    Descend(Vec<ValueId>),
+}
+
+fn inspect_trace_node(program: &IrProgram, id: ValueId) -> TraceStep {
+    match program.get_inst(id).map(|n| &n.inst) {
+        Some(Inst::LoadCbuf {
+            binding,
+            byte_offset,
+        }) => TraceStep::Resolved(Some(CbufBinding {
+            binding: *binding,
+            max_byte_offset: *byte_offset,
+        })),
+        Some(Inst::BitcastU32ToF32(src) | Inst::BitcastF32ToU32(src)) => {
+            TraceStep::Descend(vec![*src])
+        }
+        Some(Inst::Select {
+            if_true, if_false, ..
+        }) => {
+            // Deliberately skip `cond` (U1) per §8.3; walk data arms only.
+            TraceStep::Descend(vec![*if_true, *if_false])
+        }
+        Some(Inst::Phi { incoming, .. }) => {
+            TraceStep::Descend(incoming.iter().map(|&(_, val)| val).collect())
+        }
+        _ => TraceStep::Resolved(None),
+    }
+}
+
+/// Iterative, memoized SSA origin walk tracing whether `root` originates from a constant buffer load.
 ///
-/// Follows data operands of `Select` and `Bitcast*` only — explicitly never descends into
-/// `Select.cond` (`U1`) and caches both positive and negative results so DAG diamonds stay `O(N)`.
+/// Uses an explicit worklist stack (zero recursion / stack-overflow risk within [`IrPassBudget`]),
+/// follows data operands of `Select`, `Bitcast*`, and `Phi` only (never `Select.cond`), and caches
+/// both positive and negative results so DAG diamonds stay `O(N)`.
 pub fn trace_cbuf_origin(
     program: &IrProgram,
     root: ValueId,
@@ -173,44 +238,60 @@ pub fn trace_cbuf_origin(
         return Ok(cached);
     }
     budget.visit("trace_cbuf_origin")?;
-
-    let result = match program.get_inst(root).map(|n| &n.inst) {
-        Some(Inst::LoadCbuf {
-            binding,
-            byte_offset,
-        }) => Some(CbufBinding {
-            binding: *binding,
-            max_byte_offset: *byte_offset,
-        }),
-        Some(Inst::BitcastU32ToF32(src) | Inst::BitcastF32ToU32(src)) => {
-            trace_cbuf_origin(program, *src, budget, memo)?
+    let mut stack: Vec<TraceFrame> = match inspect_trace_node(program, root) {
+        TraceStep::Resolved(res) => {
+            memo.insert(root, res);
+            return Ok(res);
         }
-        Some(Inst::Select {
-            if_true, if_false, ..
-        }) => {
-            // Deliberately skip `cond` (U1) per §8.3; walk data arms only.
-            let left = trace_cbuf_origin(program, *if_true, budget, memo)?;
-            if left.is_some() {
-                left
-            } else {
-                trace_cbuf_origin(program, *if_false, budget, memo)?
-            }
-        }
-        Some(Inst::Phi { incoming, .. }) => {
-            let mut found = None;
-            for &(_, val) in incoming {
-                if let Some(hit) = trace_cbuf_origin(program, val, budget, memo)? {
-                    found = Some(hit);
-                    break;
-                }
-            }
-            found
-        }
-        _ => None,
+        TraceStep::Descend(children) => vec![TraceFrame {
+            id: root,
+            children,
+            next_child: 0,
+        }],
     };
 
-    memo.insert(root, result);
-    Ok(result)
+    let mut last_result: Option<CbufBinding> = None;
+    while let Some(top) = stack.last_mut() {
+        if let Some(hit) = last_result {
+            let finished_id = top.id;
+            stack.pop();
+            memo.insert(finished_id, Some(hit));
+            continue;
+        }
+        let Some(&child) = top.children.get(top.next_child) else {
+            let finished_id = top.id;
+            stack.pop();
+            memo.insert(finished_id, None);
+            last_result = None;
+            continue;
+        };
+        top.next_child = top.next_child.saturating_add(1);
+
+        if let Some(cached) = memo.get(child) {
+            last_result = cached;
+            continue;
+        }
+        if stack.iter().any(|f| f.id == child) {
+            last_result = None;
+            continue;
+        }
+        budget.visit("trace_cbuf_origin")?;
+        match inspect_trace_node(program, child) {
+            TraceStep::Resolved(res) => {
+                memo.insert(child, res);
+                last_result = res;
+            }
+            TraceStep::Descend(children) => {
+                stack.push(TraceFrame {
+                    id: child,
+                    children,
+                    next_child: 0,
+                });
+                last_result = None;
+            }
+        }
+    }
+    Ok(last_result)
 }
 
 #[cfg(test)]

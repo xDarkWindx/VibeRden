@@ -2639,3 +2639,382 @@ fn real_jit_w5b_shared_physical_fastmem_direct_rw_and_ro_noaccess_traps() {
     assert_eq!(env.read_u64_callbacks, vec![no_access_va]);
     assert_eq!(after.x[4], 0xDEAD_BEEF_CAFE_BABE);
 }
+
+/// `#84 [B1]`: Real-JIT shared-physical fastmem exclusive reservation write-watch vs callback-only
+/// reference across all 7 architectural cases + `ReadWrite` restoration on primary & alias VAs.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Tests all 7 exclusive fastmem vs callback-only cases and all 5 ReadWrite restoration paths end-to-end on the real Dynarmic JIT."
+)]
+#[test]
+fn real_jit_w5d_exclusive_fastmem_write_watch_all_7_cases_and_rw_restoration() {
+    use std::ops::ControlFlow;
+    use std::sync::Arc;
+    use viberden_host_mem::{
+        DeviceMemory, FlatGuestMap, GuestPagePerms, HostCpuMemoryAdapter, HostMemory,
+        HostMemoryConfig, NoopProducerLander, OsVmError, VaBackingUpdate,
+        probe_allocation_granularity, probe_host_page_size,
+    };
+    use viberden_types::addr::GuestPAddr;
+    use viberden_types::{GUEST_PAGE_SIZE, MappingEpoch, WriterId};
+
+    const INSN_LDAXR_W2_X1: u32 = 0x885F_FC22;
+    const INSN_STLXR_W0_W3_X1: u32 = 0x8800_FC23;
+    const INSN_STR_WZR_X1: u32 = 0xB900_003F;
+    const INSN_STR_W4_X1: u32 = 0xB900_0024;
+    const INSN_STR_W4_X1_4: u32 = 0xB900_0424;
+    const INSN_STR_WZR_X5: u32 = 0xB900_00BF;
+    const INSN_STR_W4_X1_64: u32 = 0xB900_4024;
+    const INSN_STR_W4_X6: u32 = 0xB900_00C4;
+    const INSN_CLREX: u32 = 0xD503_3F5F;
+    const INSN_BRK_42: u32 = 0xD420_0840;
+
+    let hp = probe_host_page_size().unwrap();
+    let gran = probe_allocation_granularity().unwrap();
+    let dram_bytes = ByteLen::new(gran.saturating_mul(4));
+    let pages_per_gran = gran / GUEST_PAGE_SIZE;
+
+    let pa_code = GuestPAddr::new(0);
+    let pa_data = GuestPAddr::new(gran);
+    let pa_other = GuestPAddr::new(gran.saturating_mul(2));
+
+    let va_code = GuestVAddr::new(gran);
+    let va_primary = GuestVAddr::new(gran.saturating_mul(2));
+    let va_alias = GuestVAddr::new(gran.saturating_mul(3));
+    let va_other = GuestVAddr::new(gran.saturating_mul(4));
+
+    let host_cfg = HostMemoryConfig {
+        dram_bytes,
+        host_page_size: hp,
+        rewatch: viberden_memory_model::PageRewatchConfig::Always,
+        read_trap_mode: viberden_memory_model::ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 256,
+        max_land_revalidation_retries: 4,
+    };
+
+    // Fastmem host + arena.
+    let (dev_mem_fm, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 36).unwrap();
+    let host_fm = HostMemory::with_fastmem(
+        host_cfg,
+        dev_mem_fm,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap();
+    // Callback-only reference host (no fastmem).
+    let host_cb = HostMemory::new(host_cfg, FlatGuestMap::new(), NoopProducerLander).unwrap();
+
+    let cpu_writer = WriterId::CpuCore(0);
+    let hle_writer = WriterId::HleService(0);
+    for host in [&host_fm, &host_cb] {
+        host.register_writer(cpu_writer).unwrap();
+        host.register_writer(hle_writer).unwrap();
+        let mappings = [
+            (va_code, pa_code, GuestPagePerms::READ_EXECUTE),
+            (va_primary, pa_data, GuestPagePerms::READ_WRITE),
+            (va_alias, pa_data, GuestPagePerms::READ_WRITE),
+            (va_other, pa_other, GuestPagePerms::READ_WRITE),
+        ];
+        for (idx, (va, pa, perms)) in mappings.into_iter().enumerate() {
+            host.apply_va_backing_change(
+                &[(pa, ByteLen::new(gran))],
+                &[VaBackingUpdate {
+                    va_start: va,
+                    len: ByteLen::new(gran),
+                    mapping: Some((pa, perms)),
+                }],
+                MappingEpoch::new(u64::try_from(idx + 1).unwrap()),
+                |tr| tr.prepare_map_pages(va, pa, pages_per_gran, perms),
+                |_, prep| {
+                    let _ = prep.commit();
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    let img = load_real_base_image();
+    let mon_fm = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg_fm = base_config(&mon_fm, 0);
+    let owner = crate::fastmem_arena_owner(Arc::clone(&arena)).unwrap();
+    let mut core_fm = DynarmicA64::<HostCpuMemoryAdapter<'_, FlatGuestMap, NoopProducerLander>>::new_with_fastmem(
+        img.clone(),
+        &mon_fm,
+        &cfg_fm,
+        CoreExecutionMode::Exact,
+        owner,
+    )
+    .unwrap();
+
+    let mon_cb = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg_cb = base_config(&mon_cb, 0);
+    let mut core_cb =
+        DynarmicA64::<HostCpuMemoryAdapter<'_, FlatGuestMap, NoopProducerLander>>::new(
+            img,
+            &mon_cb,
+            &cfg_cb,
+            CoreExecutionMode::Exact,
+        )
+        .unwrap();
+
+    let mut env_fm = HostCpuMemoryAdapter::new(&host_fm, 0, 1000, CNTFRQ_DEFAULT).unwrap();
+    let mut env_cb = HostCpuMemoryAdapter::new(&host_cb, 0, 1000, CNTFRQ_DEFAULT).unwrap();
+
+    let assert_rw_restored = |label: &str| {
+        assert_eq!(
+            arena.write_committed(va_primary.get() + 256, &0_u32.to_le_bytes()),
+            Ok(()),
+            "primary VA must be ReadWrite after {label}"
+        );
+        assert_eq!(
+            arena.write_committed(va_alias.get() + 256, &0_u32.to_le_bytes()),
+            Ok(()),
+            "alias VA must be ReadWrite after {label}"
+        );
+    };
+
+    let cases: [(&str, &[u32], u64, u32); 7] = [
+        (
+            "1: control LDAXR -> STLXR",
+            &[INSN_LDAXR_W2_X1, INSN_STLXR_W0_W3_X1, INSN_BRK_42],
+            0,
+            42,
+        ),
+        (
+            "2: same-value STR WZR, [X1]",
+            &[
+                INSN_LDAXR_W2_X1,
+                INSN_STR_WZR_X1,
+                INSN_STLXR_W0_W3_X1,
+                INSN_BRK_42,
+            ],
+            1,
+            0,
+        ),
+        (
+            "3: ABA STR W4, [X1]; STR WZR, [X1]",
+            &[
+                INSN_LDAXR_W2_X1,
+                INSN_STR_W4_X1,
+                INSN_STR_WZR_X1,
+                INSN_STLXR_W0_W3_X1,
+                INSN_BRK_42,
+            ],
+            1,
+            0,
+        ),
+        (
+            "4: same-64B-granule STR W4, [X1, #4]",
+            &[
+                INSN_LDAXR_W2_X1,
+                INSN_STR_W4_X1_4,
+                INSN_STLXR_W0_W3_X1,
+                INSN_BRK_42,
+            ],
+            1,
+            0,
+        ),
+        (
+            "5: physical-alias STR WZR, [alias_va]",
+            &[
+                INSN_LDAXR_W2_X1,
+                INSN_STR_WZR_X5,
+                INSN_STLXR_W0_W3_X1,
+                INSN_BRK_42,
+            ],
+            1,
+            0,
+        ),
+        (
+            "6: out-of-granule control STR W4, [X1, #64]",
+            &[
+                INSN_LDAXR_W2_X1,
+                INSN_STR_W4_X1_64,
+                INSN_STLXR_W0_W3_X1,
+                INSN_BRK_42,
+            ],
+            0,
+            42,
+        ),
+        (
+            "7: out-of-page control STR W4, [other_page_va]",
+            &[
+                INSN_LDAXR_W2_X1,
+                INSN_STR_W4_X6,
+                INSN_STLXR_W0_W3_X1,
+                INSN_BRK_42,
+            ],
+            0,
+            42,
+        ),
+    ];
+
+    for (name, insns, expected_w0, expected_mem) in cases {
+        let mut code_bytes = Vec::with_capacity(insns.len() * 4);
+        for &word in insns {
+            code_bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        let zero_block = [0_u8; 128];
+
+        let mut ctx = CpuContext {
+            pc: va_code,
+            ..CpuContext::default()
+        };
+        ctx.x[0] = 0xFFFF;
+        ctx.x[1] = va_primary.get();
+        ctx.x[3] = 42;
+        ctx.x[4] = 0x77;
+        ctx.x[5] = va_alias.get();
+        ctx.x[6] = va_other.get();
+
+        // Prepare both hosts cleanly.
+        for host in [&host_fm, &host_cb] {
+            let _ = host.drain_write_log(|_| ControlFlow::Continue(()));
+            host.write_physical_bytes(pa_code, &code_bytes, hle_writer)
+                .unwrap();
+            host.write_physical_bytes(pa_data, &zero_block, hle_writer)
+                .unwrap();
+            host.write_physical_bytes(pa_other, &zero_block, hle_writer)
+                .unwrap();
+        }
+        core_fm.clear_cache().unwrap();
+        core_fm.clear_exclusive_state(&mut env_fm).unwrap();
+        env_fm.set_ticks_remaining(1000);
+        core_fm.set_context(&ctx).unwrap();
+
+        core_cb.clear_cache().unwrap();
+        core_cb.clear_exclusive_state(&mut env_cb).unwrap();
+        env_cb.set_ticks_remaining(1000);
+        core_cb.set_context(&ctx).unwrap();
+
+        let halt_fm = core_fm.run(&mut env_fm);
+        let halt_cb = core_cb.run(&mut env_cb);
+        assert!(
+            matches!(halt_fm, HaltReason::Breakpoint { imm: 0x42, .. }),
+            "fastmem halt mismatch on {name}: {halt_fm:?}"
+        );
+        assert_eq!(halt_fm, halt_cb, "halt mismatch on {name}");
+
+        let w0_fm = core_fm.context().unwrap().x[0];
+        let w0_cb = core_cb.context().unwrap().x[0];
+        let mut mem_fm_bytes = [0_u8; 4];
+        let mut mem_cb_bytes = [0_u8; 4];
+        host_fm
+            .read_physical_bytes(pa_data, &mut mem_fm_bytes)
+            .unwrap();
+        host_cb
+            .read_physical_bytes(pa_data, &mut mem_cb_bytes)
+            .unwrap();
+        let mem_fm = u32::from_le_bytes(mem_fm_bytes);
+        let mem_cb = u32::from_le_bytes(mem_cb_bytes);
+
+        assert_eq!(w0_fm, expected_w0, "fastmem W0 mismatch on {name}");
+        assert_eq!(w0_cb, expected_w0, "callback W0 mismatch on {name}");
+        assert_eq!(w0_fm, w0_cb, "fastmem vs callback W0 diverged on {name}");
+        assert_eq!(mem_fm, expected_mem, "fastmem mem mismatch on {name}");
+        assert_eq!(mem_cb, expected_mem, "callback mem mismatch on {name}");
+        assert_eq!(mem_fm, mem_cb, "fastmem vs callback mem diverged on {name}");
+
+        // Normal ReadWrite protection MUST be restored on both primary VA and alias VA
+        // after both STLXR commit (cases 1, 6, 7) and STLXR fail (cases 2, 3, 4, 5)!
+        assert_rw_restored(name);
+    }
+
+    // Restoration check A: CLREX restores ReadWrite on primary & alias VAs.
+    {
+        let _ = host_fm.drain_write_log(|_| ControlFlow::Continue(()));
+        let insns = [INSN_LDAXR_W2_X1, INSN_CLREX, INSN_BRK_42];
+        let code_bytes: Vec<u8> = insns.iter().flat_map(|w| w.to_le_bytes()).collect();
+        host_fm
+            .write_physical_bytes(pa_code, &code_bytes, hle_writer)
+            .unwrap();
+        core_fm.clear_cache().unwrap();
+        core_fm.clear_exclusive_state(&mut env_fm).unwrap();
+        env_fm.set_ticks_remaining(1000);
+        let mut ctx = CpuContext {
+            pc: va_code,
+            ..CpuContext::default()
+        };
+        ctx.x[1] = va_primary.get();
+        core_fm.set_context(&ctx).unwrap();
+        assert!(matches!(
+            core_fm.run(&mut env_fm),
+            HaltReason::Breakpoint { imm: 0x42, .. }
+        ));
+        assert_rw_restored("CLREX");
+    }
+
+    // Restoration check B: active reservation arms ReadOnly on both primary & alias VAs,
+    // and context-switch `clear_exclusive_state` + `clear_exclusive` restores ReadWrite.
+    {
+        let _ = host_fm.drain_write_log(|_| ControlFlow::Continue(()));
+        let insns = [INSN_LDAXR_W2_X1, INSN_BRK_42];
+        let code_bytes: Vec<u8> = insns.iter().flat_map(|w| w.to_le_bytes()).collect();
+        host_fm
+            .write_physical_bytes(pa_code, &code_bytes, hle_writer)
+            .unwrap();
+        core_fm.clear_cache().unwrap();
+        core_fm.clear_exclusive_state(&mut env_fm).unwrap();
+        env_fm.set_ticks_remaining(1000);
+        let mut ctx = CpuContext {
+            pc: va_code,
+            ..CpuContext::default()
+        };
+        ctx.x[1] = va_primary.get();
+        core_fm.set_context(&ctx).unwrap();
+        assert!(matches!(
+            core_fm.run(&mut env_fm),
+            HaltReason::Breakpoint { imm: 0x42, .. }
+        ));
+        // While reservation is active, both primary & alias VAs MUST reject writes as ReadOnly.
+        assert!(matches!(
+            arena.write_committed(va_primary.get() + 256, &0_u32.to_le_bytes()),
+            Err(OsVmError::ProtectionViolation { .. })
+        ));
+        assert!(matches!(
+            arena.write_committed(va_alias.get() + 256, &0_u32.to_le_bytes()),
+            Err(OsVmError::ProtectionViolation { .. })
+        ));
+        core_fm.clear_exclusive_state(&mut env_fm).unwrap();
+        assert_rw_restored("clear_exclusive_state (context switch)");
+    }
+
+    // Restoration check C: invalidating STR (without STLXR) restores ReadWrite on both VAs.
+    {
+        let _ = host_fm.drain_write_log(|_| ControlFlow::Continue(()));
+        let insns = [INSN_LDAXR_W2_X1, INSN_STR_W4_X1, INSN_BRK_42];
+        let code_bytes: Vec<u8> = insns.iter().flat_map(|w| w.to_le_bytes()).collect();
+        host_fm
+            .write_physical_bytes(pa_code, &code_bytes, hle_writer)
+            .unwrap();
+        core_fm.clear_cache().unwrap();
+        core_fm.clear_exclusive_state(&mut env_fm).unwrap();
+        env_fm.set_ticks_remaining(1000);
+        let mut ctx = CpuContext {
+            pc: va_code,
+            ..CpuContext::default()
+        };
+        ctx.x[1] = va_primary.get();
+        ctx.x[4] = 0x55;
+        core_fm.set_context(&ctx).unwrap();
+        assert!(matches!(
+            core_fm.run(&mut env_fm),
+            HaltReason::Breakpoint { imm: 0x42, .. }
+        ));
+        assert_rw_restored("invalidating STR");
+    }
+
+    drop(env_fm);
+    drop(env_cb);
+    drop(core_fm);
+    drop(core_cb);
+    for host in [&host_fm, &host_cb] {
+        let _ = host.drain_write_log(|_| ControlFlow::Continue(()));
+        host.unregister_writer(cpu_writer).unwrap();
+        host.unregister_writer(hle_writer).unwrap();
+        host.begin_shutdown();
+        host.drain_and_close();
+    }
+}

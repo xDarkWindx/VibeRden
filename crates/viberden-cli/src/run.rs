@@ -1163,7 +1163,10 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
     let mut registry = ServiceRegistry::new();
     let service_set: ServiceSet = register_default_services(&mut registry)
         .map_err(|rc| format!("failed to register default HOS services: {rc}"))?;
-    let time_shmem_image = service_set.clock().encode_shared_memory();
+    let time_shmem_image = service_set
+        .clock()
+        .encode_shared_memory()
+        .map_err(|rc| format!("failed to encode initial time shared memory: {rc}"))?;
     let mut ipc = IpcRouter::with_registry_and_sd(registry, sd_fs)
         .map_err(|rc| format!("IpcRouter::with_registry_and_sd failed: {rc}"))?;
     ipc.attach_service_set(&service_set);
@@ -1546,6 +1549,15 @@ where
         kind: KernelZeroKind,
     ) -> Result<ZeroedPhysicalReceipt, Self::Error> {
         self.publisher.zero_physical(paddr, len, kind)
+    }
+
+    fn write_physical(
+        &mut self,
+        paddr: GuestPAddr,
+        src: &[u8],
+        writer: WriterId,
+    ) -> Result<(), Self::Error> {
+        self.publisher.write_physical(paddr, src, writer)
     }
 
     fn invalidate_icache_range(
@@ -3564,7 +3576,10 @@ mod tests {
             let mut time_readback = vec![0u8; TIME_SHARED_MEMORY_SIZE];
             host.read_physical_bytes(booted.time_shmem_paddr, &mut time_readback)
                 .unwrap();
-            assert_eq!(time_readback, SessionClock::new().encode_shared_memory());
+            assert_eq!(
+                time_readback,
+                SessionClock::new().encode_shared_memory().unwrap()
+            );
 
             // Open dedicated HleService(0) guard and write TLS, QueryMemory-sized buffer, and
             // user-mutex word through GuestWordMemory.
@@ -6325,6 +6340,124 @@ mod tests {
                     .is_signaled(),
                 Some(false)
             );
+        }
+        teardown_host_memory(&host_a).unwrap();
+        teardown_host_memory(&host_b).unwrap();
+    }
+
+    fn build_raw_cmif_req(
+        cmd_id: u32,
+        raw: &[u8],
+    ) -> [u8; viberden_hos::ipc::wire::IPC_BUFFER_SIZE] {
+        use viberden_hos::ipc::wire::{CMIF_IN_MAGIC, IPC_BUFFER_SIZE};
+        let mut buf = [0u8; IPC_BUFFER_SIZE];
+        let data_words = 8_u32 + u32::try_from(raw.len().div_ceil(4)).unwrap();
+        buf[0..4].copy_from_slice(&4_u32.to_le_bytes()); // CommandType::Request = 4
+        buf[4..8].copy_from_slice(&data_words.to_le_bytes());
+        buf[16..20].copy_from_slice(&CMIF_IN_MAGIC.to_le_bytes());
+        buf[24..28].copy_from_slice(&cmd_id.to_le_bytes());
+        buf[32..32 + raw.len()].copy_from_slice(raw);
+        buf
+    }
+
+    #[test]
+    fn verify_session_and_guest_machine_publish_time_shmem_via_svc_send_sync_request() {
+        use viberden_hos::ipc::IpcBridge;
+        use viberden_hos::ipc::wire::IPC_BUFFER_SIZE;
+        use viberden_hos::services::time::{
+            TIME_SHARED_MEMORY_SIZE, TIME_SHM_LOCAL_CONTEXT_OFFSET,
+        };
+        use viberden_hos::svc::SvcId;
+        use viberden_memory_model::GuestMemoryAccess;
+
+        let nro_bytes = build_full_exercise_nro();
+        let (host_a, host_b) = (
+            create_host_memory(TEST_DRAM_BYTES).unwrap(),
+            create_host_memory(TEST_DRAM_BYTES).unwrap(),
+        );
+        {
+            let mut publisher = super::MirroringPublisher::new(&host_a, &host_b);
+            let mut booted = boot_nro_guest(
+                &nro_bytes,
+                Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
+                None,
+                Box::new(MemorySdFs::new()),
+                &mut publisher,
+            )
+            .unwrap();
+            let (time_paddr, tls_va) = (booted.time_shmem_paddr, booted.plan.tls_va);
+            let mut hle_a = host_a.open_producer_view(WriterId::HleService(0)).unwrap();
+            let mut hle_b = host_b.open_producer_view(WriterId::HleService(0)).unwrap();
+            let mut mir_mem = super::MirroringGuestMemory {
+                hle_a: &mut hle_a,
+                hle_b: &mut hle_b,
+            };
+            let (mut ref_core, mut cand_core) = (InterpA64::new(), InterpA64::new());
+            let mut host_ops = super::MirroringSvcHost {
+                publisher: &mut publisher,
+                ref_core: &mut ref_core,
+                cand_core: &mut cand_core,
+            };
+            let mut tls_alloc =
+                viberden_hos::svc_abi::TlsSlotAllocator::with_initial_page(tls_va, 1);
+
+            let time_a_obj = booted.kernel.create_ipc_session("time:a").unwrap();
+            let time_a_gh = booted.kernel.insert_ipc_handle(time_a_obj).unwrap();
+            booted
+                .ipc
+                .attach_port_session(time_a_obj, "time:a")
+                .unwrap();
+
+            let mut send_ipc = |sess_gh: u32, cmd_id: u32, raw: &[u8]| {
+                mir_mem
+                    .write_bytes(
+                        tls_va,
+                        WriterId::HleService(0),
+                        &build_raw_cmif_req(cmd_id, raw),
+                    )
+                    .unwrap();
+                let mut ctx = CpuContext::default();
+                ctx.x[0] = u64::from(sess_gh);
+                viberden_hos::svc_abi::handle_svc(
+                    u16::from(SvcId::SendSyncRequest.as_u8()),
+                    booted.main_thread,
+                    tls_va,
+                    &mut ctx,
+                    &mut booted.kernel,
+                    &mut mir_mem,
+                    &mut host_ops,
+                    &mut booted.ipc,
+                    &mut tls_alloc,
+                    false,
+                )
+                .unwrap();
+                assert_eq!(ctx.x[0], 0);
+                let mut resp = [0u8; IPC_BUFFER_SIZE];
+                mir_mem.read_bytes(tls_va, &mut resp).unwrap();
+                resp
+            };
+
+            let open_resp = send_ipc(time_a_gh.raw(), 0, &[]);
+            let sys_clock_gh = u32::from_le_bytes(open_resp[12..16].try_into().unwrap());
+            let target_posix: i64 = 1_850_000_000;
+            let _ = send_ipc(sys_clock_gh, 1, &target_posix.to_le_bytes());
+
+            for host in [&host_a, &host_b] {
+                let mut page = [0u8; TIME_SHARED_MEMORY_SIZE];
+                host.read_physical_bytes(time_paddr, &mut page).unwrap();
+                let counter = u32::from_le_bytes(
+                    page[TIME_SHM_LOCAL_CONTEXT_OFFSET..TIME_SHM_LOCAL_CONTEXT_OFFSET + 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                assert_eq!(counter, 2);
+                assert_eq!(
+                    i64::from_le_bytes(page[0x040..0x048].try_into().unwrap()),
+                    target_posix
+                );
+            }
         }
         teardown_host_memory(&host_a).unwrap();
         teardown_host_memory(&host_b).unwrap();

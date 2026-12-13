@@ -1002,6 +1002,15 @@ where
         self.publisher.zero_physical(paddr, len, kind)
     }
 
+    fn write_physical(
+        &mut self,
+        paddr: GuestPAddr,
+        src: &[u8],
+        writer: WriterId,
+    ) -> Result<(), Self::Error> {
+        self.publisher.write_physical(paddr, src, writer)
+    }
+
     fn invalidate_icache_range(
         &mut self,
         addr: GuestVAddr,
@@ -3230,5 +3239,27 @@ mod tests {
         assert_eq!(report.stop_reason, StopReason::ProcessExited);
         // 1 fire at the first periodic tick (320_000) + 1 fire after the O(1) jump to kernel_wake.
         assert_eq!(m.ipc().periodic_fires, 2);
+    }
+
+    #[test]
+    fn runner_svc_host_forwards_write_physical_to_publisher() {
+        use crate::svc_abi::SvcHostOps;
+        use std::marker::PhantomData;
+
+        let mut core = MiniA64Core::new();
+        let mut publisher = MockPublisher::new();
+        let mut host: super::RunnerSvcHost<'_, MiniA64Core, MockRunnerEnv, MockPublisher> =
+            super::RunnerSvcHost {
+                core: &mut core,
+                publisher: &mut publisher,
+                _env: PhantomData,
+            };
+        let paddr = GuestPAddr::new(0x40_0000);
+        host.write_physical(paddr, &[0xAB, 0xCD], WriterId::HleService(0))
+            .unwrap();
+        assert_eq!(
+            publisher.physical_writes,
+            vec![(paddr, vec![0xAB, 0xCD], WriterId::HleService(0))]
+        );
     }
 }

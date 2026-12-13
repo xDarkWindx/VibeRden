@@ -22,6 +22,7 @@ use crate::kernel_objects::{KObject, KSharedMemory};
 use crate::result::ResultCode;
 use crate::runner::HeadlessGpuCounters;
 use crate::services::sd_fs::{MemorySdFs, VirtualSdFs};
+use crate::services::time::{SessionClock, SystemClockState, TIME_SHARED_MEMORY_SIZE};
 use crate::services::{NvDrvState, ServiceSet, ViState};
 use crate::svc::KernelState;
 
@@ -351,6 +352,33 @@ impl ServiceRegistry {
     }
 }
 
+/// Privileged physical memory writer used during IPC Step 3 (outside `KernelLock`) to publish
+/// service-owned shared memory updates (such as the `0x1000`-byte `time` shared memory page)
+/// while bypassing guest read-only permissions.
+pub trait PhysicalMemoryWriter {
+    /// Writes `src` directly to physical address `paddr` under `writer`.
+    fn write_physical(
+        &mut self,
+        paddr: GuestPAddr,
+        src: &[u8],
+        writer: WriterId,
+    ) -> Result<(), ResultCode>;
+}
+
+/// Deferred `time` shared-memory publication + [`SessionClock`] state commit executed atomically
+/// in IPC Step 3 outside `KernelLock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingTimeClockCommit {
+    /// Physical address of the `0x1000`-byte `time` shared memory page.
+    pub paddr: GuestPAddr,
+    /// Encoded double-buffered `time` shared memory page to publish.
+    pub page_bytes: Box<[u8; TIME_SHARED_MEMORY_SIZE]>,
+    /// Target [`SessionClock`] committed only after physical publication succeeds.
+    pub clock: SessionClock,
+    /// Candidate [`SystemClockState`] committed upon successful physical publication.
+    pub next_state: SystemClockState,
+}
+
 /// Pure execution context passed to [`ServiceHandler::handle_request`] and
 /// [`ServiceHandler::on_close`].
 pub struct IpcContext<'a> {
@@ -362,6 +390,7 @@ pub struct IpcContext<'a> {
     time_shared_memory_paddr: Option<GuestPAddr>,
     current_service_name: &'static str,
     gap_recorded_this_call: bool,
+    pending_time_commit: Option<PendingTimeClockCommit>,
 }
 
 impl fmt::Debug for IpcContext<'_> {
@@ -407,6 +436,12 @@ impl IpcContext<'_> {
     /// once both service and guest reference counts reach `0`.
     pub fn release_service_ref(&mut self, obj_h: KernelObjectHandle) -> Result<bool, ResultCode> {
         self.kernel.release_service_ref(obj_h)
+    }
+
+    /// Defers a `time` shared-memory physical write + [`SessionClock`] commit to IPC Step 3
+    /// (outside `KernelLock`).
+    pub fn defer_time_clock_commit(&mut self, commit: PendingTimeClockCommit) {
+        self.pending_time_commit = Some(commit);
     }
 
     /// Records a declared `StubOkCommand` gap in [`ServiceGapReport`].
@@ -584,6 +619,8 @@ pub struct PreparedIpcWriteback {
     /// Domain conversion `(session, original_handler, created_domain)` performed during Step 2
     /// (`Control 0`), reverted if any Step 3 write fails without releasing the original handler.
     pub converted_domain: Option<(KernelObjectHandle, HandlerId, DomainId)>,
+    /// Deferred `time` shared-memory physical write + [`SessionClock`] commit executed in Step 3.
+    pub pending_time_commit: Option<PendingTimeClockCommit>,
     /// SVC return code placed in `W0` upon completion of `svcSendSyncRequest`.
     pub svc_result: ResultCode,
 }
@@ -597,6 +634,7 @@ impl PreparedIpcWriteback {
             created_guest_handles: Vec::new(),
             created_domain_objects: Vec::new(),
             converted_domain: None,
+            pending_time_commit: None,
             svc_result,
         }
     }
@@ -615,6 +653,20 @@ pub trait IpcBridge {
         session: KernelObjectHandle,
         hle_mem: &mut dyn GuestMemoryAccess,
     ) -> ResultCode;
+
+    /// Executes a complete `svcSendSyncRequest` with an attached [`PhysicalMemoryWriter`] for
+    /// privileged service-owned shared memory updates (e.g. `time` shared memory) in Step 3.
+    fn execute_sync_request_with_phys(
+        &mut self,
+        kernel: &mut KernelState,
+        caller: KernelObjectHandle,
+        tls_va: GuestVAddr,
+        session: KernelObjectHandle,
+        hle_mem: &mut dyn GuestMemoryAccess,
+        _phys_writer: &mut dyn PhysicalMemoryWriter,
+    ) -> ResultCode {
+        self.execute_sync_request(kernel, caller, tls_va, session, hle_mem)
+    }
 
     /// Attaches a newly connected named-port `KClientSession` (`SvcEffect::SessionConnected`).
     ///
@@ -1068,9 +1120,56 @@ impl IpcRouter {
         hle_mem: &mut dyn GuestMemoryAccess,
         writeback: &PreparedIpcWriteback,
     ) -> ResultCode {
+        self.step3_writeback_or_rollback_with_phys(kernel, tls_va, hle_mem, None, writeback)
+    }
+
+    /// Step 3 of the 3-step IPC protocol with an optional [`PhysicalMemoryWriter`] for privileged
+    /// service-owned shared memory writes (outside `KernelLock`).
+    pub fn step3_writeback_or_rollback_with_phys(
+        &mut self,
+        kernel: &mut KernelState,
+        tls_va: GuestVAddr,
+        hle_mem: &mut dyn GuestMemoryAccess,
+        phys_writer: Option<&mut dyn PhysicalMemoryWriter>,
+        writeback: &PreparedIpcWriteback,
+    ) -> ResultCode {
         let Some(tls_out) = writeback.tls_out else {
             return writeback.svc_result;
         };
+
+        if let Some(commit) = &writeback.pending_time_commit {
+            let Some(phys) = phys_writer else {
+                self.rollback_writeback(
+                    kernel,
+                    &writeback.created_guest_handles,
+                    &writeback.created_domain_objects,
+                    writeback.converted_domain,
+                );
+                return ResultCode::KERNEL_INVALID_STATE;
+            };
+            if let Err(rc) = phys.write_physical(
+                commit.paddr,
+                commit.page_bytes.as_slice(),
+                WriterId::HleService(0),
+            ) {
+                self.rollback_writeback(
+                    kernel,
+                    &writeback.created_guest_handles,
+                    &writeback.created_domain_objects,
+                    writeback.converted_domain,
+                );
+                return rc;
+            }
+            if let Err(rc) = commit.clock.commit_state(commit.next_state) {
+                self.rollback_writeback(
+                    kernel,
+                    &writeback.created_guest_handles,
+                    &writeback.created_domain_objects,
+                    writeback.converted_domain,
+                );
+                return rc;
+            }
+        }
 
         let mut write_ok = true;
         for (addr, bytes) in &writeback.out_buffers_b {
@@ -1379,7 +1478,7 @@ impl IpcRouter {
             .map(|c| usize::from(c.size))
             .collect();
 
-        let (response, gap_recorded) = {
+        let (response, gap_recorded, pending_time_commit) = {
             let Ok(rc_handler) = self.handlers.get_mut(hid) else {
                 return if is_tipc {
                     build_tipc_error_writeback(ResultCode::KERNEL_SESSION_CLOSED)
@@ -1415,9 +1514,10 @@ impl IpcRouter {
                 time_shared_memory_paddr: self.time_shared_memory_paddr,
                 current_service_name: service_name,
                 gap_recorded_this_call: false,
+                pending_time_commit: None,
             };
             let resp = rc_handler.handler.handle_request(&mut ctx, &req);
-            (resp, ctx.gap_recorded_this_call)
+            (resp, ctx.gap_recorded_this_call, ctx.pending_time_commit)
         };
 
         if response.result.is_success() && !gap_recorded {
@@ -1454,6 +1554,11 @@ impl IpcRouter {
                 created_guest_handles: materialized.created_guest_handles,
                 created_domain_objects: materialized.created_domain_objects,
                 converted_domain: None,
+                pending_time_commit: if response.result.is_success() {
+                    pending_time_commit
+                } else {
+                    None
+                },
                 svc_result: ResultCode::SUCCESS,
             },
             Err(err) => {
@@ -1555,6 +1660,7 @@ impl IpcRouter {
                         time_shared_memory_paddr: self.time_shared_memory_paddr,
                         current_service_name: service_name,
                         gap_recorded_this_call: false,
+                        pending_time_commit: None,
                     };
                     sub_handler.on_close(&mut ctx);
                 }
@@ -1584,6 +1690,7 @@ impl IpcRouter {
                 time_shared_memory_paddr: self.time_shared_memory_paddr,
                 current_service_name: sub_service_name,
                 gap_recorded_this_call: false,
+                pending_time_commit: None,
             };
             sub_handler.on_close(&mut ctx);
             return Err(ResultCode::KERNEL_OUT_OF_RESOURCE);
@@ -1685,6 +1792,7 @@ impl IpcRouter {
                 time_shared_memory_paddr: self.time_shared_memory_paddr,
                 current_service_name: service_name,
                 gap_recorded_this_call: false,
+                pending_time_commit: None,
             };
             removed.handler.on_close(&mut ctx);
         }
@@ -1726,6 +1834,29 @@ impl IpcBridge for IpcRouter {
         };
         let writeback = self.step2_dispatch(kernel, caller, session, &precopied);
         self.step3_writeback_or_rollback(kernel, tls_va, hle_mem, &writeback)
+    }
+
+    fn execute_sync_request_with_phys(
+        &mut self,
+        kernel: &mut KernelState,
+        caller: KernelObjectHandle,
+        tls_va: GuestVAddr,
+        session: KernelObjectHandle,
+        hle_mem: &mut dyn GuestMemoryAccess,
+        phys_writer: &mut dyn PhysicalMemoryWriter,
+    ) -> ResultCode {
+        let precopied = match self.step1_precopy(tls_va, hle_mem) {
+            Ok(p) => p,
+            Err(rc) => return rc,
+        };
+        let writeback = self.step2_dispatch(kernel, caller, session, &precopied);
+        self.step3_writeback_or_rollback_with_phys(
+            kernel,
+            tls_va,
+            hle_mem,
+            Some(phys_writer),
+            &writeback,
+        )
     }
 
     fn attach_port_session(
@@ -1845,6 +1976,7 @@ fn build_cmif_raw_writeback(
             created_guest_handles,
             created_domain_objects,
             converted_domain: None,
+            pending_time_commit: None,
             svc_result: ResultCode::SUCCESS,
         },
         Err(err) => PreparedIpcWriteback::error_only(err.to_result_code()),
@@ -1865,6 +1997,7 @@ fn build_tipc_error_writeback(result: ResultCode) -> PreparedIpcWriteback {
             created_guest_handles: Vec::new(),
             created_domain_objects: Vec::new(),
             converted_domain: None,
+            pending_time_commit: None,
             svc_result: ResultCode::SUCCESS,
         },
         Err(err) => PreparedIpcWriteback::error_only(err.to_result_code()),
@@ -3873,6 +4006,7 @@ mod tests {
                 time_shared_memory_paddr: None,
                 current_service_name: "sm:",
                 gap_recorded_this_call: false,
+                pending_time_commit: None,
             };
             assert!(format!("{ctx:?}").contains("IpcContext"));
             let init_req = IpcRequest {

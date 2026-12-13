@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use viberden_types::{ByteLen, KernelObjectHandle};
 
 use crate::ipc::{
-    IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta, ServiceCmdStatus,
-    ServiceHandler,
+    IpcContext, IpcRequest, IpcResponse, OutObject, PendingTimeClockCommit, ServiceCmdMeta,
+    ServiceCmdStatus, ServiceHandler,
 };
 use crate::kernel_objects::KSharedMemory;
 use crate::memory_types::MemoryPermission;
@@ -258,6 +258,11 @@ pub struct SystemClockState {
     pub offset: i64,
     /// Clock source UUID matching `steady_time_points` and `SystemClockContext`.
     pub clock_source_id: [u8; 16],
+    /// Monotonic HOS `LockFreeAtomicType::m_counter` for double-buffered shared memory.
+    ///
+    /// Starts at `1` (active slot `1 & 1 == 1`). Each published update increments this counter
+    /// and writes the new context into slot `next_counter & 1` while preserving the previous slot.
+    pub update_counter: u32,
 }
 
 /// Deterministic session virtual clock shared across `time:u`, `time:a`, and `time:s`.
@@ -294,11 +299,12 @@ impl SessionClock {
             state: Arc::new(Mutex::new(SystemClockState {
                 offset: base_posix_secs,
                 clock_source_id,
+                update_counter: 1,
             })),
         }
     }
 
-    /// Returns a snapshot of the current shared `(offset, clock_source_id)` state.
+    /// Returns a snapshot of the current shared `(offset, clock_source_id, update_counter)` state.
     pub fn snapshot(&self) -> Result<SystemClockState, ResultCode> {
         self.state
             .lock()
@@ -306,31 +312,49 @@ impl SessionClock {
             .map_err(|_| ResultCode::KERNEL_INVALID_STATE)
     }
 
-    /// Updates the shared offset so `GetCurrentTime` at `(ticks, cntfrq_hz)` returns `posix`.
-    pub fn set_current_time(
+    /// Computes the candidate [`SystemClockState`] and double-buffered shared-memory page for
+    /// `ISystemClock::SetCurrentTime` without mutating the committed state yet.
+    pub fn prepare_set_current_time(
         &self,
         posix: i64,
         ticks: u64,
         cntfrq_hz: u64,
-    ) -> Result<(), ResultCode> {
+    ) -> Result<(SystemClockState, [u8; TIME_SHARED_MEMORY_SIZE]), ResultCode> {
         let steady_secs = Self::elapsed_secs(ticks, cntfrq_hz)?;
         let new_offset = posix
             .checked_sub(steady_secs)
             .ok_or(ResultCode::TIME_INVALID_ARGUMENT)?;
-        let Ok(mut guard) = self.state.lock() else {
-            return Err(ResultCode::KERNEL_INVALID_STATE);
+        let prev = self.snapshot()?;
+        let next = SystemClockState {
+            offset: new_offset,
+            clock_source_id: prev.clock_source_id,
+            update_counter: prev.update_counter.wrapping_add(1),
         };
-        guard.offset = new_offset;
-        Ok(())
+        Ok((next, encode_shared_memory_transition(prev, next)))
     }
 
-    /// Updates the shared system clock context `(offset, clock_source_id)`.
-    pub fn set_context(&self, offset: i64, clock_source_id: [u8; 16]) -> Result<(), ResultCode> {
+    /// Computes the candidate [`SystemClockState`] and double-buffered shared-memory page for
+    /// `ISystemClock::SetSystemClockContext` without mutating the committed state yet.
+    pub fn prepare_set_context(
+        &self,
+        offset: i64,
+        clock_source_id: [u8; 16],
+    ) -> Result<(SystemClockState, [u8; TIME_SHARED_MEMORY_SIZE]), ResultCode> {
+        let prev = self.snapshot()?;
+        let next = SystemClockState {
+            offset,
+            clock_source_id,
+            update_counter: prev.update_counter.wrapping_add(1),
+        };
+        Ok((next, encode_shared_memory_transition(prev, next)))
+    }
+
+    /// Commits a previously prepared [`SystemClockState`] after shared-memory publication succeeds.
+    pub fn commit_state(&self, next: SystemClockState) -> Result<(), ResultCode> {
         let Ok(mut guard) = self.state.lock() else {
             return Err(ResultCode::KERNEL_INVALID_STATE);
         };
-        guard.offset = offset;
-        guard.clock_source_id = clock_source_id;
+        *guard = next;
         Ok(())
     }
 
@@ -352,47 +376,89 @@ impl SessionClock {
             .ok_or(ResultCode::TIME_OVERFLOW)
     }
 
-    /// Encodes the boot-once `0x1000`-byte `time` `SharedMemoryStruct`.
-    ///
-    /// Written **once** at session boot (never rewritten per tick): `libnx` computes
-    /// `offset + (steady.base_time_ns + armTicksToNs(armGetSystemTick())) / 1_000_000_000`,
-    /// where `steady.base_time_ns == 0` and `offset == state.offset`.
-    #[must_use]
-    pub fn encode_shared_memory(&self) -> [u8; TIME_SHARED_MEMORY_SIZE] {
-        let state = self.snapshot().unwrap_or(SystemClockState {
-            offset: DEFAULT_BASE_POSIX_SECS,
-            clock_source_id: SESSION_CLOCK_SOURCE_ID,
-        });
-        let mut buf = [0u8; TIME_SHARED_MEMORY_SIZE];
-
-        // 0x000: steady_time_points (LockFreeAtomicType<SteadyClockTimePoint>, 0x18 B each)
-        // m_counter = 1 -> active slot is m_value[1] at offset 0x000 + 8 + 0x18 = 0x020.
-        write_u32_le(&mut buf, TIME_SHM_STEADY_OFFSET, 1);
-        write_i64_le(&mut buf, 0x020, 0); // base_time = 0 ns at ticks = 0
-        write_bytes(&mut buf, 0x028, &state.clock_source_id);
-
-        // 0x038: local_system_clock_contexts (LockFreeAtomicType<SystemClockContext>, 0x20 B each)
-        // m_counter = 1 -> active slot is m_value[1] at offset 0x038 + 8 + 0x20 = 0x060.
-        write_u32_le(&mut buf, TIME_SHM_LOCAL_CONTEXT_OFFSET, 1);
-        write_i64_le(&mut buf, 0x060, state.offset);
-        write_i64_le(&mut buf, 0x068, 0); // steady_time_point.time_point = 0 s
-        write_bytes(&mut buf, 0x070, &state.clock_source_id);
-
-        // 0x080: network_system_clock_contexts (LockFreeAtomicType<SystemClockContext>, 0x20 B each)
-        // m_counter = 1 -> active slot is m_value[1] at offset 0x080 + 8 + 0x20 = 0x0A8.
-        write_u32_le(&mut buf, TIME_SHM_NETWORK_CONTEXT_OFFSET, 1);
-        write_i64_le(&mut buf, 0x0A8, state.offset);
-        write_i64_le(&mut buf, 0x0B0, 0); // steady_time_point.time_point = 0 s
-        write_bytes(&mut buf, 0x0B8, &state.clock_source_id);
-
-        // 0x0C8: automatic_corrections (m_counter = 1, m_value = [0, 0], pad = [0, 0])
-        write_u32_le(&mut buf, TIME_SHM_AUTO_CORRECTION_OFFSET, 1);
-
-        // 0x0D0: continuous_adjustment_time_points (m_counter = 1, zeroed slots)
-        write_u32_le(&mut buf, TIME_SHM_CONTINUOUS_ADJUST_OFFSET, 1);
-
-        buf
+    /// Encodes the `0x1000`-byte `time` `SharedMemoryStruct` for the current committed state.
+    pub fn encode_shared_memory(&self) -> Result<[u8; TIME_SHARED_MEMORY_SIZE], ResultCode> {
+        let state = self.snapshot()?;
+        Ok(encode_shared_memory_transition(state, state))
     }
+}
+
+fn write_steady_slot(buf: &mut [u8; TIME_SHARED_MEMORY_SIZE], slot_is_one: bool, uuid: &[u8; 16]) {
+    let base = if slot_is_one { 0x020 } else { 0x008 };
+    write_i64_le(buf, base, 0);
+    write_bytes(buf, base.saturating_add(8), uuid);
+}
+
+fn write_context_slot(
+    buf: &mut [u8; TIME_SHARED_MEMORY_SIZE],
+    table_base: usize,
+    slot_is_one: bool,
+    state: SystemClockState,
+) {
+    let base = if slot_is_one {
+        table_base.saturating_add(0x28)
+    } else {
+        table_base.saturating_add(8)
+    };
+    write_i64_le(buf, base, state.offset);
+    write_i64_le(buf, base.saturating_add(8), 0);
+    write_bytes(buf, base.saturating_add(16), &state.clock_source_id);
+}
+
+fn encode_shared_memory_transition(
+    prev: SystemClockState,
+    next: SystemClockState,
+) -> [u8; TIME_SHARED_MEMORY_SIZE] {
+    let mut buf = [0u8; TIME_SHARED_MEMORY_SIZE];
+    let prev_slot_is_one = (prev.update_counter & 1) != 0;
+    let next_slot_is_one = (next.update_counter & 1) != 0;
+
+    // 0x000: steady_time_points (LockFreeAtomicType<SteadyClockTimePoint>, 0x18 B per slot).
+    write_u32_le(&mut buf, TIME_SHM_STEADY_OFFSET, next.update_counter);
+    write_steady_slot(&mut buf, prev_slot_is_one, &prev.clock_source_id);
+    write_steady_slot(&mut buf, next_slot_is_one, &next.clock_source_id);
+
+    // 0x038: local_system_clock_contexts (LockFreeAtomicType<SystemClockContext>, 0x20 B per slot).
+    write_u32_le(&mut buf, TIME_SHM_LOCAL_CONTEXT_OFFSET, next.update_counter);
+    write_context_slot(
+        &mut buf,
+        TIME_SHM_LOCAL_CONTEXT_OFFSET,
+        prev_slot_is_one,
+        prev,
+    );
+    write_context_slot(
+        &mut buf,
+        TIME_SHM_LOCAL_CONTEXT_OFFSET,
+        next_slot_is_one,
+        next,
+    );
+
+    // 0x080: network_system_clock_contexts (LockFreeAtomicType<SystemClockContext>, 0x20 B per slot).
+    write_u32_le(
+        &mut buf,
+        TIME_SHM_NETWORK_CONTEXT_OFFSET,
+        next.update_counter,
+    );
+    write_context_slot(
+        &mut buf,
+        TIME_SHM_NETWORK_CONTEXT_OFFSET,
+        prev_slot_is_one,
+        prev,
+    );
+    write_context_slot(
+        &mut buf,
+        TIME_SHM_NETWORK_CONTEXT_OFFSET,
+        next_slot_is_one,
+        next,
+    );
+
+    // 0x0C8: automatic_corrections (m_counter = 1, m_value = [0, 0], pad = [0, 0]).
+    write_u32_le(&mut buf, TIME_SHM_AUTO_CORRECTION_OFFSET, 1);
+
+    // 0x0D0: continuous_adjustment_time_points (m_counter = 1, zeroed slots).
+    write_u32_le(&mut buf, TIME_SHM_CONTINUOUS_ADJUST_OFFSET, 1);
+
+    buf
 }
 
 /// Distinct permission level for each Horizon OS `time:*` port (`time:u`, `time:a`, `time:s`).
@@ -753,13 +819,27 @@ impl ServiceHandler for SystemClock {
                 let Some(posix) = read_i64_le(req.raw_in, 0) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
-                match self.clock.set_current_time(
+                let (next_state, page_bytes) = match self.clock.prepare_set_current_time(
                     posix,
                     ctx.system_tick(),
                     u64::from(ctx.platform().cntfrq_hz),
                 ) {
-                    Ok(()) => IpcResponse::ok(),
-                    Err(rc) => IpcResponse::err(rc),
+                    Ok(prepared) => prepared,
+                    Err(rc) => return IpcResponse::err(rc),
+                };
+                if let Some(paddr) = ctx.time_shared_memory_paddr() {
+                    ctx.defer_time_clock_commit(PendingTimeClockCommit {
+                        paddr,
+                        page_bytes: Box::new(page_bytes),
+                        clock: self.clock.clone(),
+                        next_state,
+                    });
+                    IpcResponse::ok()
+                } else {
+                    match self.clock.commit_state(next_state) {
+                        Ok(()) => IpcResponse::ok(),
+                        Err(rc) => IpcResponse::err(rc),
+                    }
                 }
             }
             2 => match self.clock.snapshot() {
@@ -782,9 +862,24 @@ impl ServiceHandler for SystemClock {
                 let Ok(source_id): Result<[u8; 16], _> = source_slice.try_into() else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
-                match self.clock.set_context(offset, source_id) {
-                    Ok(()) => IpcResponse::ok(),
-                    Err(rc) => IpcResponse::err(rc),
+                let (next_state, page_bytes) =
+                    match self.clock.prepare_set_context(offset, source_id) {
+                        Ok(prepared) => prepared,
+                        Err(rc) => return IpcResponse::err(rc),
+                    };
+                if let Some(paddr) = ctx.time_shared_memory_paddr() {
+                    ctx.defer_time_clock_commit(PendingTimeClockCommit {
+                        paddr,
+                        page_bytes: Box::new(page_bytes),
+                        clock: self.clock.clone(),
+                        next_state,
+                    });
+                    IpcResponse::ok()
+                } else {
+                    match self.clock.commit_state(next_state) {
+                        Ok(()) => IpcResponse::ok(),
+                        Err(rc) => IpcResponse::err(rc),
+                    }
                 }
             }
             _ => {
@@ -1499,7 +1594,7 @@ mod tests {
             let mut mem = MockGuestMem::new();
 
             // Boot-once shmem encoding (written once, never rewritten when ticks advance).
-            let shm = clock.encode_shared_memory();
+            let shm = clock.encode_shared_memory().expect("encode shmem");
             assert_eq!(
                 u32::from_le_bytes(
                     shm[TIME_SHM_STEADY_OFFSET..TIME_SHM_STEADY_OFFSET + 4]
@@ -3047,5 +3142,271 @@ mod tests {
                 ResultCode::TIME_PERMISSION_DENIED
             );
         }
+    }
+
+    struct MemPhysPage {
+        expected_paddr: viberden_types::GuestPAddr,
+        page: [u8; TIME_SHARED_MEMORY_SIZE],
+        writes: usize,
+    }
+
+    impl crate::ipc::PhysicalMemoryWriter for MemPhysPage {
+        fn write_physical(
+            &mut self,
+            paddr: viberden_types::GuestPAddr,
+            src: &[u8],
+            writer: viberden_types::WriterId,
+        ) -> Result<(), ResultCode> {
+            assert_eq!(paddr, self.expected_paddr);
+            assert_eq!(writer, viberden_types::WriterId::HleService(0));
+            assert_eq!(src.len(), TIME_SHARED_MEMORY_SIZE);
+            self.page.copy_from_slice(src);
+            self.writes += 1;
+            Ok(())
+        }
+    }
+
+    struct TimeShmemHarness {
+        kernel: crate::svc::KernelState,
+        caller: viberden_types::KernelObjectHandle,
+        router: IpcRouter,
+        mem: MockGuestMem,
+        phys: MemPhysPage,
+        sys_a: viberden_types::KernelObjectHandle,
+        sys_u: viberden_types::KernelObjectHandle,
+    }
+
+    impl TimeShmemHarness {
+        fn new() -> Self {
+            use crate::services::ServiceSet;
+            let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+            let mut router = IpcRouter::new().expect("router");
+            let services = ServiceSet::new();
+            services.register_into(router.registry_mut()).expect("reg");
+            router.set_time_shared_memory_paddr(Some(TIME_SHM_PADDR));
+            let phys = MemPhysPage {
+                expected_paddr: TIME_SHM_PADDR,
+                page: services.clock().encode_shared_memory().expect("boot shmem"),
+                writes: 0,
+            };
+            let (_, a_sess) = open_direct_session(&mut kernel, &mut router, "time:a");
+            let (_, u_sess) = open_direct_session(&mut kernel, &mut router, "time:u");
+            let mut mem = MockGuestMem::new();
+            let shm_req = build_cmif_req(false, &[], &[], &[], &[], &[], 20, &[]);
+            let shm_r = send_cmif(&mut router, &mut kernel, caller, u_sess, &mut mem, &shm_req);
+            assert_eq!(shm_r.result, ResultCode::SUCCESS);
+            let ResolvedHandle::Object(shm_obj) = kernel
+                .handle_table()
+                .resolve(shm_r.copy_handles[0])
+                .unwrap()
+            else {
+                panic!("expected KSharedMemory object");
+            };
+            assert!(matches!(
+                kernel.objects().get(shm_obj).unwrap(),
+                KObject::SharedMemory(s) if s.paddr == TIME_SHM_PADDR
+            ));
+            let open_sys = build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]);
+            let h_a = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                a_sess,
+                &mut mem,
+                &open_sys,
+            )
+            .move_handles[0];
+            let h_u = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                u_sess,
+                &mut mem,
+                &open_sys,
+            )
+            .move_handles[0];
+            let (sys_a, sys_u) = (
+                resolve_move_session(&kernel, h_a),
+                resolve_move_session(&kernel, h_u),
+            );
+            Self {
+                kernel,
+                caller,
+                router,
+                mem,
+                phys,
+                sys_a,
+                sys_u,
+            }
+        }
+
+        fn send_admin_with_phys(&mut self, cmd_id: u32, raw: &[u8]) {
+            use crate::ipc::IpcBridge;
+            use crate::services::test_harness::{TLS_VA, decode_cmif_resp};
+            use viberden_memory_model::GuestMemoryAccess;
+            use viberden_types::WriterId;
+
+            let req = build_cmif_req(false, &[], &[], &[], &[], &[], cmd_id, raw);
+            self.mem
+                .write_bytes(TLS_VA, WriterId::HleService(0), &req)
+                .unwrap();
+            let rc = self.router.execute_sync_request_with_phys(
+                &mut self.kernel,
+                self.caller,
+                TLS_VA,
+                self.sys_a,
+                &mut self.mem,
+                &mut self.phys,
+            );
+            assert_eq!(rc, ResultCode::SUCCESS);
+            assert_eq!(
+                decode_cmif_resp(&self.mem.read_raw(TLS_VA.get(), 0x100)).result,
+                ResultCode::SUCCESS
+            );
+        }
+
+        fn assert_ipc_and_shmem_match(&mut self, tick_secs: u64, expected: i64) {
+            let freq = u64::from(PlatformFacts::SWITCH1.cntfrq_hz);
+            self.kernel.set_system_tick(tick_secs * freq);
+            let req = build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]);
+            let get_r = send_cmif(
+                &mut self.router,
+                &mut self.kernel,
+                self.caller,
+                self.sys_u,
+                &mut self.mem,
+                &req,
+            );
+            assert_eq!(
+                i64::from_le_bytes(get_r.raw_out[..8].try_into().unwrap()),
+                expected
+            );
+            assert_eq!(
+                libnx_read_posix_from_shm(&self.phys.page, tick_secs * freq, freq),
+                Ok(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn time_shmem_coherence_across_set_current_time_and_context_without_remap() {
+        let mut h = TimeShmemHarness::new();
+        let freq = u64::from(PlatformFacts::SWITCH1.cntfrq_hz);
+        h.kernel.set_system_tick(42 * freq);
+
+        // 1. SetCurrentTime on time:a -> counter 1->2, slot 0 active, slot 1 preserves boot.
+        let target_posix: i64 = 1_800_000_000;
+        h.send_admin_with_phys(1, &target_posix.to_le_bytes());
+        assert_eq!(h.phys.writes, 1);
+        assert_eq!(
+            u32::from_le_bytes(h.phys.page[0x038..0x03C].try_into().unwrap()),
+            2
+        );
+        assert_eq!(
+            i64::from_le_bytes(h.phys.page[0x060..0x068].try_into().unwrap()),
+            DEFAULT_BASE_POSIX_SECS
+        );
+        assert_eq!(
+            i64::from_le_bytes(h.phys.page[0x088..0x090].try_into().unwrap()),
+            target_posix - 42
+        );
+        h.assert_ipc_and_shmem_match(42, target_posix);
+        h.assert_ipc_and_shmem_match(43, target_posix + 1);
+
+        // 2. SetSystemClockContext on time:a -> counter 2->3, slot 1 active, slot 0 preserves previous.
+        let (new_offset, new_uuid) = (1_900_000_000_i64, [0xA5_u8; 16]);
+        let ctx_in = encode_system_clock_context(new_offset, 0, new_uuid);
+        h.send_admin_with_phys(3, &ctx_in);
+        assert_eq!(h.phys.writes, 2);
+        assert_eq!(
+            u32::from_le_bytes(h.phys.page[0x038..0x03C].try_into().unwrap()),
+            3
+        );
+        assert_eq!(
+            i64::from_le_bytes(h.phys.page[0x040..0x048].try_into().unwrap()),
+            target_posix - 42
+        );
+        assert_eq!(
+            i64::from_le_bytes(h.phys.page[0x060..0x068].try_into().unwrap()),
+            new_offset
+        );
+        assert_eq!(&h.phys.page[0x070..0x080], &new_uuid);
+        assert_eq!(&h.phys.page[0x0B8..0x0C8], &new_uuid);
+        h.assert_ipc_and_shmem_match(43, new_offset + 43);
+        h.assert_ipc_and_shmem_match(44, new_offset + 44);
+    }
+
+    #[test]
+    fn time_shmem_write_failure_preserves_previous_clock_state() {
+        use crate::ipc::{IpcBridge, PhysicalMemoryWriter};
+        use crate::services::ServiceSet;
+        use crate::services::test_harness::TLS_VA;
+        use viberden_memory_model::GuestMemoryAccess;
+        use viberden_types::{GuestPAddr, WriterId};
+
+        struct FailingPhysWriter;
+        impl PhysicalMemoryWriter for FailingPhysWriter {
+            fn write_physical(
+                &mut self,
+                _paddr: GuestPAddr,
+                _src: &[u8],
+                _writer: WriterId,
+            ) -> Result<(), ResultCode> {
+                Err(ResultCode::KERNEL_INVALID_STATE)
+            }
+        }
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let services = ServiceSet::new();
+        services.register_into(router.registry_mut()).expect("reg");
+        router.set_time_shared_memory_paddr(Some(TIME_SHM_PADDR));
+        let (_, a_sess) = open_direct_session(&mut kernel, &mut router, "time:a");
+        let mut mem = MockGuestMem::new();
+        let h_a = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            a_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        )
+        .move_handles[0];
+        let sys_a = resolve_move_session(&kernel, h_a);
+        let before = services.clock().snapshot().expect("snapshot");
+
+        // 1. Failing PhysicalMemoryWriter preserves SessionClock state.
+        let set_req = build_cmif_req(
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            1,
+            &1_800_000_000_i64.to_le_bytes(),
+        );
+        mem.write_bytes(TLS_VA, WriterId::HleService(0), &set_req)
+            .unwrap();
+        let rc = router.execute_sync_request_with_phys(
+            &mut kernel,
+            caller,
+            TLS_VA,
+            sys_a,
+            &mut mem,
+            &mut FailingPhysWriter,
+        );
+        assert_eq!(rc, ResultCode::KERNEL_INVALID_STATE);
+        assert_eq!(services.clock().snapshot().expect("snapshot"), before);
+
+        // 2. Calling execute_sync_request without a PhysicalMemoryWriter when shmem paddr is set
+        //    also fails closed and preserves SessionClock state.
+        let ctx_in = encode_system_clock_context(1_900_000_000, 0, [0xCC; 16]);
+        let ctx_req = build_cmif_req(false, &[], &[], &[], &[], &[], 3, &ctx_in);
+        mem.write_bytes(TLS_VA, WriterId::HleService(0), &ctx_req)
+            .unwrap();
+        let rc2 = router.execute_sync_request(&mut kernel, caller, TLS_VA, sys_a, &mut mem);
+        assert_eq!(rc2, ResultCode::KERNEL_INVALID_STATE);
+        assert_eq!(services.clock().snapshot().expect("snapshot"), before);
     }
 }

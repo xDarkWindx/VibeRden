@@ -21,7 +21,7 @@ use viberden_types::{
 };
 
 use crate::homebrew::{TLS_MAIN_THREAD_HANDLE_OFFSET, TLS_SLOT_SIZE};
-use crate::ipc::{IpcBridge, ServiceGapKey, ServiceGapKind};
+use crate::ipc::{IpcBridge, PhysicalMemoryWriter, ServiceGapKey, ServiceGapKind};
 use crate::kernel_objects::{KObject, MAX_THREAD_PRIORITY, ThreadState};
 use crate::memory_types::{MemoryAttribute, MemoryInfo, MemoryPermission, MemoryState};
 use crate::page_table::ZeroedPhysicalReceipt;
@@ -61,6 +61,14 @@ pub trait SvcHostOps {
         len: ByteLen,
         kind: KernelZeroKind,
     ) -> Result<ZeroedPhysicalReceipt, Self::Error>;
+
+    /// Privileged physical write (e.g. `time` shared memory updates under `WriterId::HleService(0)`).
+    fn write_physical(
+        &mut self,
+        paddr: GuestPAddr,
+        src: &[u8],
+        writer: WriterId,
+    ) -> Result<(), Self::Error>;
 
     /// Invalidates cached JIT/instruction translations covering `[addr, addr + len)`.
     fn invalidate_icache_range(
@@ -365,17 +373,18 @@ pub fn handle_svc<H: SvcHostOps, I: IpcBridge>(
             dispatch_user_mutex_abi(svc_id, caller, ctx, kernel, hle_mem);
             Ok(SvcOutcome::Continue)
         }
+        SvcId::SendSyncRequest => {
+            handle_send_sync_request(caller, tls_va, ctx, kernel, hle_mem, host, ipc);
+            Ok(SvcOutcome::Continue)
+        }
         SvcId::ExitProcess
         | SvcId::CloseHandle
         | SvcId::GetSystemTick
         | SvcId::ConnectToNamedPort
-        | SvcId::SendSyncRequest
         | SvcId::GetProcessId
         | SvcId::Break
         | SvcId::OutputDebugString
-        | SvcId::GetInfo => Ok(dispatch_misc_abi(
-            svc_id, caller, tls_va, ctx, kernel, hle_mem, ipc,
-        )),
+        | SvcId::GetInfo => Ok(dispatch_misc_abi(svc_id, caller, ctx, kernel, hle_mem, ipc)),
     }
 }
 
@@ -632,10 +641,47 @@ fn dispatch_user_mutex_abi(
     }
 }
 
+fn handle_send_sync_request<H: SvcHostOps, I: IpcBridge>(
+    caller: KernelObjectHandle,
+    tls_va: GuestVAddr,
+    ctx: &mut CpuContext,
+    kernel: &mut KernelState,
+    hle_mem: &mut dyn GuestMemoryAccess,
+    host: &mut H,
+    ipc: &mut I,
+) {
+    let resp = kernel.dispatch_svc(
+        caller,
+        SvcRequest::SendSyncRequest {
+            session_handle: reg_w(ctx, 0),
+        },
+        None,
+    );
+    let final_rc = if let SvcEffect::IpcSendSyncRequest { session, .. } = resp.effect {
+        struct HostPhysicalWriter<'a, H>(&'a mut H);
+        impl<H: SvcHostOps> PhysicalMemoryWriter for HostPhysicalWriter<'_, H> {
+            fn write_physical(
+                &mut self,
+                paddr: GuestPAddr,
+                src: &[u8],
+                writer: WriterId,
+            ) -> Result<(), ResultCode> {
+                self.0
+                    .write_physical(paddr, src, writer)
+                    .map_err(|_| ResultCode::KERNEL_INVALID_STATE)
+            }
+        }
+        let mut phys = HostPhysicalWriter(host);
+        ipc.execute_sync_request_with_phys(kernel, caller, tls_va, session, hle_mem, &mut phys)
+    } else {
+        resp.result
+    };
+    set_w(ctx, 0, final_rc.raw());
+}
+
 fn dispatch_misc_abi<I: IpcBridge>(
     svc_id: SvcId,
     caller: KernelObjectHandle,
-    tls_va: GuestVAddr,
     ctx: &mut CpuContext,
     kernel: &mut KernelState,
     hle_mem: &mut dyn GuestMemoryAccess,
@@ -674,22 +720,6 @@ fn dispatch_misc_abi<I: IpcBridge>(
         }
         SvcId::ConnectToNamedPort => {
             handle_connect_to_named_port(caller, ctx, kernel, hle_mem, ipc);
-            SvcOutcome::Continue
-        }
-        SvcId::SendSyncRequest => {
-            let resp = kernel.dispatch_svc(
-                caller,
-                SvcRequest::SendSyncRequest {
-                    session_handle: reg_w(ctx, 0),
-                },
-                None,
-            );
-            let final_rc = if let SvcEffect::IpcSendSyncRequest { session, .. } = resp.effect {
-                ipc.execute_sync_request(kernel, caller, tls_va, session, hle_mem)
-            } else {
-                resp.result
-            };
-            set_w(ctx, 0, final_rc.raw());
             SvcOutcome::Continue
         }
         SvcId::GetProcessId => {
@@ -1490,8 +1520,10 @@ mod tests {
         published_batches: Vec<MappingChangeBatch>,
         icache_invalidations: Vec<(GuestVAddr, ByteLen)>,
         zeroed_ranges: Vec<(GuestPAddr, ByteLen, KernelZeroKind)>,
+        physical_writes: Vec<(GuestPAddr, Vec<u8>, WriterId)>,
         fail_alloc: bool,
         fail_zero: bool,
+        fail_write_physical: bool,
     }
 
     impl MockHost {
@@ -1501,8 +1533,10 @@ mod tests {
                 published_batches: Vec::new(),
                 icache_invalidations: Vec::new(),
                 zeroed_ranges: Vec::new(),
+                physical_writes: Vec::new(),
                 fail_alloc: false,
                 fail_zero: false,
+                fail_write_physical: false,
             }
         }
     }
@@ -1535,6 +1569,19 @@ mod tests {
             }
             self.zeroed_ranges.push((paddr, len, kind));
             Ok(ZeroedPhysicalReceipt { paddr, len, kind })
+        }
+
+        fn write_physical(
+            &mut self,
+            paddr: GuestPAddr,
+            src: &[u8],
+            writer: WriterId,
+        ) -> Result<(), Self::Error> {
+            if self.fail_write_physical {
+                return Err("write_physical failed");
+            }
+            self.physical_writes.push((paddr, src.to_vec(), writer));
+            Ok(())
         }
 
         fn invalidate_icache_range(
@@ -3773,5 +3820,102 @@ mod tests {
         ctx.x[3] = 0;
         invoke(SvcId::WaitSynchronization, &mut ctx, &mut mem);
         assert_eq!(ctx.x[0], u64::from(ResultCode::KERNEL_INVALID_HANDLE.raw()));
+    }
+
+    #[test]
+    fn send_sync_request_forwards_physical_writer_and_maps_write_failure() {
+        use crate::ipc::IpcRouter;
+        use crate::services::ServiceSet;
+        use crate::services::time::TIME_SHARED_MEMORY_SIZE;
+
+        let (mut kernel, main_h, tls_va) = make_kernel_and_main();
+        let mut mem = MockMemory::default();
+        let mut host = MockHost::new();
+        let mut router = IpcRouter::new().unwrap();
+        let services = ServiceSet::new();
+        services.register_into(router.registry_mut()).unwrap();
+        let time_paddr = GuestPAddr::new(0x0050_0000);
+        router.set_time_shared_memory_paddr(Some(time_paddr));
+        let mut tls_alloc = TlsSlotAllocator::with_initial_page(tls_va, 1);
+
+        let time_a_obj = kernel.create_ipc_session("time:a").unwrap();
+        let time_a_gh = kernel.insert_ipc_handle(time_a_obj).unwrap();
+        router.attach_port_session(time_a_obj, "time:a").unwrap();
+
+        let make_cmif = |cmd_id: u32, raw: &[u8]| {
+            let mut buf = [0u8; 0x100];
+            let data_words = 8_u32 + u32::try_from(raw.len().div_ceil(4)).unwrap();
+            buf[0..4].copy_from_slice(&4_u32.to_le_bytes());
+            buf[4..8].copy_from_slice(&data_words.to_le_bytes());
+            buf[16..20].copy_from_slice(&crate::ipc::wire::CMIF_IN_MAGIC.to_le_bytes());
+            buf[24..28].copy_from_slice(&cmd_id.to_le_bytes());
+            buf[32..32 + raw.len()].copy_from_slice(raw);
+            buf
+        };
+
+        // Open ISystemClock (cmd 0) via SendSyncRequest.
+        mem.write_raw(tls_va, &make_cmif(0, &[]));
+        let mut ctx = CpuContext::default();
+        ctx.x[0] = u64::from(time_a_gh.raw());
+        handle_svc(
+            u16::from(SvcId::SendSyncRequest.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.x[0], 0);
+        let mut resp = [0u8; 0x100];
+        mem.read_bytes(tls_va, &mut resp).unwrap();
+        let sys_gh = u32::from_le_bytes(resp[12..16].try_into().unwrap());
+
+        // SetCurrentTime (cmd 1) succeeds and forwards 0x1000-byte physical write to host.
+        mem.write_raw(tls_va, &make_cmif(1, &1_800_000_000_i64.to_le_bytes()));
+        ctx.x[0] = u64::from(sys_gh);
+        handle_svc(
+            u16::from(SvcId::SendSyncRequest.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.x[0], 0);
+        assert_eq!(host.physical_writes.len(), 1);
+        assert_eq!(host.physical_writes[0].0, time_paddr);
+        assert_eq!(host.physical_writes[0].1.len(), TIME_SHARED_MEMORY_SIZE);
+        assert_eq!(host.physical_writes[0].2, WriterId::HleService(0));
+
+        // Failing host.write_physical maps to KERNEL_INVALID_STATE and preserves SessionClock.
+        let before = services.clock().snapshot().unwrap();
+        host.fail_write_physical = true;
+        mem.write_raw(tls_va, &make_cmif(1, &1_900_000_000_i64.to_le_bytes()));
+        ctx.x[0] = u64::from(sys_gh);
+        handle_svc(
+            u16::from(SvcId::SendSyncRequest.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.x[0], u64::from(ResultCode::KERNEL_INVALID_STATE.raw()));
+        assert_eq!(services.clock().snapshot().unwrap(), before);
     }
 }

@@ -53,6 +53,21 @@ const ALLOWED_ATTR_MASK: u32 = 0x18; // UNCACHED (0x08) | PERMISSION_LOCKED (0x1
 const ATTR_CHANGE_FORBIDDEN_ATTRS: u32 = 0x03; // LOCKED (0x01) | IPC_LOCKED (0x02)
 const HEAP_SHRINK_FORBIDDEN_ATTRS: u32 = 0x07; // LOCKED | IPC_LOCKED | DEVICE_SHARED
 
+const fn overlaps_region(region: RegionBounds, addr: GuestVAddr, size: ByteLen) -> bool {
+    if region.size.is_zero() || size.is_zero() {
+        return false;
+    }
+    let r_start = region.start.get();
+    let Some(r_end) = r_start.checked_add(region.size.get()) else {
+        return true;
+    };
+    let start = addr.get();
+    let Some(end) = start.checked_add(size.get()) else {
+        return true;
+    };
+    start < r_end && r_start < end
+}
+
 /// Configuration for creating a 39-bit Horizon [`KPageTable`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageTableConfig {
@@ -666,24 +681,43 @@ impl KPageTable {
         }
     }
 
-    /// Returns `true` when `[addr, addr + size)` fits inside the Horizon sub-region assigned to
-    /// `state` (e.g. `MemoryState::Stack` -> `stack_region`).
+    /// Checks whether `[addr, addr + size)` is a valid target region for `state`, matching
+    /// Horizon OS `KPageTableBase::CanContain` (`Vibeden k_page_table_base.cpp:508-625`).
     #[must_use]
     pub const fn can_contain(&self, addr: GuestVAddr, size: ByteLen, state: MemoryState) -> bool {
+        let in_heap = overlaps_region(self.heap_region, addr, size);
+        let in_alias = overlaps_region(self.alias_region, addr, size);
+        let aslr_region = RegionBounds::new(
+            GuestVAddr::new(HOS_ASLR_START_39),
+            ByteLen::new(self.address_limit.saturating_sub(HOS_ASLR_START_39)),
+        );
         match state {
-            MemoryState::Stack => self.stack_region.contains_range(addr, size),
-            MemoryState::Normal => self.heap_region.contains_range(addr, size),
+            MemoryState::Normal => self.heap_region.contains_range(addr, size) && !in_alias,
+            MemoryState::Ipc | MemoryState::NonSecureIpc | MemoryState::NonDeviceIpc => {
+                self.alias_region.contains_range(addr, size) && !in_heap
+            }
+            MemoryState::Stack => {
+                self.stack_region.contains_range(addr, size) && !in_heap && !in_alias
+            }
             MemoryState::Code | MemoryState::CodeData => {
-                self.code_region.contains_range(addr, size)
+                self.code_region.contains_range(addr, size) && !in_heap && !in_alias
             }
-            MemoryState::AliasCode | MemoryState::AliasCodeData => {
-                self.alias_region.contains_range(addr, size)
+            MemoryState::Static | MemoryState::ThreadLocal => {
+                self.kernel_map_region.contains_range(addr, size) && !in_heap && !in_alias
             }
-            MemoryState::ThreadLocal
+            MemoryState::Io
             | MemoryState::Shared
+            | MemoryState::AliasCode
+            | MemoryState::AliasCodeData
             | MemoryState::Transferred
             | MemoryState::SharedTransferred
-            | MemoryState::Io => self.kernel_map_region.contains_range(addr, size),
+            | MemoryState::SharedCode
+            | MemoryState::GeneratedCode
+            | MemoryState::CodeOut
+            | MemoryState::Coverage
+            | MemoryState::Insecure => {
+                aslr_region.contains_range(addr, size) && !in_heap && !in_alias
+            }
             _ => false,
         }
     }
@@ -2703,21 +2737,22 @@ mod tests {
         assert!(pt.heap_region().start.get() >= cfg.code_range.end().unwrap().get());
 
         let page = ByteLen::new(0x1000);
+        let aslr_free = GuestVAddr::new(pt.kernel_map_region().end().unwrap().get());
         assert!(pt.can_contain(pt.stack_region().start, page, MemoryState::Stack));
         assert!(pt.can_contain(pt.heap_region().start, page, MemoryState::Normal));
         assert!(pt.can_contain(pt.code_region().start, page, MemoryState::Code));
         assert!(pt.can_contain(pt.code_region().start, page, MemoryState::CodeData));
-        assert!(pt.can_contain(pt.alias_region().start, page, MemoryState::AliasCode));
-        assert!(pt.can_contain(pt.alias_region().start, page, MemoryState::AliasCodeData));
+        assert!(pt.can_contain(pt.alias_region().start, page, MemoryState::Ipc));
         assert!(pt.can_contain(pt.kernel_map_region().start, page, MemoryState::ThreadLocal));
+        assert!(pt.can_contain(aslr_free, page, MemoryState::AliasCode));
+        assert!(pt.can_contain(aslr_free, page, MemoryState::AliasCodeData));
+        assert!(pt.can_contain(aslr_free, page, MemoryState::Shared));
         assert!(pt.can_contain(pt.kernel_map_region().start, page, MemoryState::Shared));
-        assert!(pt.can_contain(pt.kernel_map_region().start, page, MemoryState::Transferred));
-        assert!(pt.can_contain(
-            pt.kernel_map_region().start,
-            page,
-            MemoryState::SharedTransferred
-        ));
-        assert!(pt.can_contain(pt.kernel_map_region().start, page, MemoryState::Io));
+        assert!(pt.can_contain(aslr_free, page, MemoryState::Transferred));
+        assert!(pt.can_contain(aslr_free, page, MemoryState::SharedTransferred));
+        assert!(pt.can_contain(aslr_free, page, MemoryState::Io));
+        assert!(!pt.can_contain(pt.alias_region().start, page, MemoryState::Shared));
+        assert!(!pt.can_contain(pt.heap_region().start, page, MemoryState::Shared));
         assert!(!pt.can_contain(pt.heap_region().start, page, MemoryState::Free));
 
         // Code range consuming 400 GiB from HOS_ASLR_START_39 leaves < 138 GiB -> OutOfAddressSpace.
@@ -3718,7 +3753,7 @@ mod tests {
         for forbidden_va in [
             pt.heap_region().start,
             pt.alias_region().start,
-            pt.stack_region().start,
+            GuestVAddr::new(HOS_ASLR_START_39 - 0x1000),
         ] {
             let err = pt
                 .map_shared_memory(forbidden_va, paddr, size, MemoryPermission::READ_WRITE)
@@ -3735,6 +3770,14 @@ mod tests {
                 ResultCode::KERNEL_INVALID_MEMORY_REGION
             );
         }
+
+        // ASLR space outside `heap_region` and `alias_region` (used by `libnx::virtmemFindAslr`)
+        // is accepted for `MemoryState::Shared`.
+        let aslr_va = GuestVAddr::new(pt.kernel_map_region().end().unwrap().get());
+        let batch = pt
+            .map_shared_memory(aslr_va, paddr, size, MemoryPermission::READ)
+            .unwrap();
+        assert_eq!(batch.va_updates.len(), 1);
     }
 
     #[test]

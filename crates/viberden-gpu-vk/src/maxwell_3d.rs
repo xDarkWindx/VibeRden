@@ -114,7 +114,12 @@ impl Maxwell3dTopology {
     }
 }
 
-/// Vertex attribute formats supported by Maxwell 3D `ALD` generic inputs.
+/// Float-compatible vertex attribute formats supported by Maxwell 3D `ALD` generic inputs.
+///
+/// Integer vertex formats (`R*_UINT`/`R*_SINT`) remain unrepresentable until `viberden-shader`
+/// supports typed (`vec4<u32>`/`vec4<i32>`) vertex inputs, preventing Vulkan
+/// `VUID-VkGraphicsPipelineCreateInfo-pVertexInputState-08929`/`08930` mismatches against
+/// `vec4<f32>` SPIR-V inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Maxwell3dVertexFormat {
     // Float (type = 7)
@@ -136,20 +141,6 @@ pub enum Maxwell3dVertexFormat {
     Snorm8x4,
     Snorm16x2,
     Snorm16x4,
-    // UInt (type = 4)
-    Uint32x1,
-    Uint32x2,
-    Uint32x4,
-    Uint8x4,
-    Uint16x2,
-    Uint16x4,
-    // SInt (type = 3)
-    Sint32x1,
-    Sint32x2,
-    Sint32x4,
-    Sint8x4,
-    Sint16x2,
-    Sint16x4,
 }
 
 impl Maxwell3dVertexFormat {
@@ -165,23 +156,10 @@ impl Maxwell3dVertexFormat {
             | Self::Bgra8Unorm
             | Self::Unorm16x2
             | Self::Snorm8x4
-            | Self::Snorm16x2
-            | Self::Uint32x1
-            | Self::Uint8x4
-            | Self::Uint16x2
-            | Self::Sint32x1
-            | Self::Sint8x4
-            | Self::Sint16x2 => 4,
-            Self::Float2
-            | Self::Half4
-            | Self::Unorm16x4
-            | Self::Snorm16x4
-            | Self::Uint32x2
-            | Self::Uint16x4
-            | Self::Sint32x2
-            | Self::Sint16x4 => 8,
+            | Self::Snorm16x2 => 4,
+            Self::Float2 | Self::Half4 | Self::Unorm16x4 | Self::Snorm16x4 => 8,
             Self::Float3 => 12,
-            Self::Float4 | Self::Uint32x4 | Self::Sint32x4 => 16,
+            Self::Float4 => 16,
         }
     }
 
@@ -203,18 +181,6 @@ impl Maxwell3dVertexFormat {
             Self::Snorm8x4 => vk::Format::R8G8B8A8_SNORM,
             Self::Snorm16x2 => vk::Format::R16G16_SNORM,
             Self::Snorm16x4 => vk::Format::R16G16B16A16_SNORM,
-            Self::Uint32x1 => vk::Format::R32_UINT,
-            Self::Uint32x2 => vk::Format::R32G32_UINT,
-            Self::Uint32x4 => vk::Format::R32G32B32A32_UINT,
-            Self::Uint8x4 => vk::Format::R8G8B8A8_UINT,
-            Self::Uint16x2 => vk::Format::R16G16_UINT,
-            Self::Uint16x4 => vk::Format::R16G16B16A16_UINT,
-            Self::Sint32x1 => vk::Format::R32_SINT,
-            Self::Sint32x2 => vk::Format::R32G32_SINT,
-            Self::Sint32x4 => vk::Format::R32G32B32A32_SINT,
-            Self::Sint8x4 => vk::Format::R8G8B8A8_SINT,
-            Self::Sint16x2 => vk::Format::R16G16_SINT,
-            Self::Sint16x4 => vk::Format::R16G16B16A16_SINT,
         }
     }
 }
@@ -6342,7 +6308,7 @@ mod tests {
     #[test]
     fn vertex_format_table_and_multi_stream_layout_validation() {
         use Maxwell3dVertexFormat as V;
-        let expected: [(V, u32, vk::Format); 28] = [
+        let expected: [(V, u32, vk::Format); 16] = [
             (V::Float1, 4, vk::Format::R32_SFLOAT),
             (V::Float2, 8, vk::Format::R32G32_SFLOAT),
             (V::Float3, 12, vk::Format::R32G32B32_SFLOAT),
@@ -6359,18 +6325,6 @@ mod tests {
             (V::Snorm8x4, 4, vk::Format::R8G8B8A8_SNORM),
             (V::Snorm16x2, 4, vk::Format::R16G16_SNORM),
             (V::Snorm16x4, 8, vk::Format::R16G16B16A16_SNORM),
-            (V::Uint32x1, 4, vk::Format::R32_UINT),
-            (V::Uint32x2, 8, vk::Format::R32G32_UINT),
-            (V::Uint32x4, 16, vk::Format::R32G32B32A32_UINT),
-            (V::Uint8x4, 4, vk::Format::R8G8B8A8_UINT),
-            (V::Uint16x2, 4, vk::Format::R16G16_UINT),
-            (V::Uint16x4, 8, vk::Format::R16G16B16A16_UINT),
-            (V::Sint32x1, 4, vk::Format::R32_SINT),
-            (V::Sint32x2, 8, vk::Format::R32G32_SINT),
-            (V::Sint32x4, 16, vk::Format::R32G32B32A32_SINT),
-            (V::Sint8x4, 4, vk::Format::R8G8B8A8_SINT),
-            (V::Sint16x2, 4, vk::Format::R16G16_SINT),
-            (V::Sint16x4, 8, vk::Format::R16G16B16A16_SINT),
         ];
         for (fmt, sz, vk_fmt) in expected {
             assert_eq!(fmt.byte_size(), sz, "{fmt:?}");

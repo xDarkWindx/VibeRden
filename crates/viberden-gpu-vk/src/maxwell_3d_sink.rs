@@ -136,13 +136,6 @@ fn map_draw_rasterizer_state(
     })
 }
 
-fn resolve_arrays_first_vertex(vertex_first: u32, base_vertex: i32) -> Result<u32, GpuExecError> {
-    let sum = i64::from(vertex_first)
-        .checked_add(i64::from(base_vertex))
-        .ok_or(GpuExecError::InvalidSurface("maxwell3d_base_vertex_oob"))?;
-    u32::try_from(sum).map_err(|_| GpuExecError::InvalidSurface("maxwell3d_base_vertex_oob"))
-}
-
 /// Maps a raw Maxwell `RenderTargetFormat` code to [`MaxwellRtFormat`], failing closed on unknown codes.
 pub const fn map_maxwell_rt_format(raw: u32) -> Result<MaxwellRtFormat, GpuExecError> {
     match MaxwellRtFormat::from_raw(raw) {
@@ -244,20 +237,9 @@ pub const fn map_maxwell_vertex_format(
         (1, 0x0A, false) => Ok(Maxwell3dVertexFormat::Snorm8x4),
         (1, 0x0F, false) => Ok(Maxwell3dVertexFormat::Snorm16x2),
         (1, 0x03, false) => Ok(Maxwell3dVertexFormat::Snorm16x4),
-        // UInt (type = 4)
-        (4, 0x12, false) => Ok(Maxwell3dVertexFormat::Uint32x1),
-        (4, 0x04, false) => Ok(Maxwell3dVertexFormat::Uint32x2),
-        (4, 0x01, false) => Ok(Maxwell3dVertexFormat::Uint32x4),
-        (4, 0x0A, false) => Ok(Maxwell3dVertexFormat::Uint8x4),
-        (4, 0x0F, false) => Ok(Maxwell3dVertexFormat::Uint16x2),
-        (4, 0x03, false) => Ok(Maxwell3dVertexFormat::Uint16x4),
-        // SInt (type = 3)
-        (3, 0x12, false) => Ok(Maxwell3dVertexFormat::Sint32x1),
-        (3, 0x04, false) => Ok(Maxwell3dVertexFormat::Sint32x2),
-        (3, 0x01, false) => Ok(Maxwell3dVertexFormat::Sint32x4),
-        (3, 0x0A, false) => Ok(Maxwell3dVertexFormat::Sint8x4),
-        (3, 0x0F, false) => Ok(Maxwell3dVertexFormat::Sint16x2),
-        (3, 0x03, false) => Ok(Maxwell3dVertexFormat::Sint16x4),
+        // Integer attribute types (3 = SInt, 4 = UInt) fail closed until `viberden-shader`
+        // supports typed vertex inputs (`vec4<i32>`/`vec4<u32>`), preventing Vulkan
+        // `VUID-VkGraphicsPipelineCreateInfo-pVertexInputState-08929`/`08930` violations.
         _ => Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_vertex_format",
         }),
@@ -2021,10 +2003,12 @@ fn resolve_worker_draw_kind(
             vertex_offset: cmd.base_vertex,
         })
     } else {
-        let first_vertex = resolve_arrays_first_vertex(cmd.vertex_first, cmd.base_vertex)?;
+        // Maxwell 3D `GLOBAL_BASE_VERTEX_INDEX` (`0x050D`) applies only to indexed draws;
+        // non-indexed `DrawArrays` uses `VERTEX_BUFFER_FIRST` directly
+        // (`Vibeden draw_manager.cpp:248-255`, `vk_rasterizer.cpp:1054`).
         Ok(WorkerDrawKind::Arrays {
             vertex_count: cmd.vertex_count,
-            first_vertex,
+            first_vertex: cmd.vertex_first,
         })
     }
 }
@@ -2407,7 +2391,7 @@ mod tests {
         map_maxwell_cull_face, map_maxwell_front_face, map_maxwell_rt_format, map_maxwell_topology,
         map_maxwell_vertex_format, map_maxwell_vertex_layout, map_maxwell_viewport,
         merge_masked_color_rect, read_rt_pixels_from_bus, read_zeta_d32_from_bus,
-        resolve_arrays_first_vertex, resolve_clear_rect, rt_pixel_width_and_format,
+        resolve_clear_rect, resolve_worker_draw_kind, rt_pixel_width_and_format,
         supports_partial_clear_format, vk_err_to_exec_err, write_rt_readback_to_bus,
         write_zeta_d32_to_bus,
     };
@@ -2972,7 +2956,7 @@ mod tests {
     }
 
     #[test]
-    fn map_maxwell_vertex_format_covers_all_28_formats() {
+    fn map_maxwell_vertex_format_covers_float_compatible_and_rejects_integers() {
         use Maxwell3dVertexFormat as V;
         for (fmt, sz, bgra, expected) in [
             (7, 0x12, false, V::Float1),
@@ -2991,23 +2975,21 @@ mod tests {
             (1, 0x0A, false, V::Snorm8x4),
             (1, 0x0F, false, V::Snorm16x2),
             (1, 0x03, false, V::Snorm16x4),
-            (4, 0x12, false, V::Uint32x1),
-            (4, 0x04, false, V::Uint32x2),
-            (4, 0x01, false, V::Uint32x4),
-            (4, 0x0A, false, V::Uint8x4),
-            (4, 0x0F, false, V::Uint16x2),
-            (4, 0x03, false, V::Uint16x4),
-            (3, 0x12, false, V::Sint32x1),
-            (3, 0x04, false, V::Sint32x2),
-            (3, 0x01, false, V::Sint32x4),
-            (3, 0x0A, false, V::Sint8x4),
-            (3, 0x0F, false, V::Sint16x2),
-            (3, 0x03, false, V::Sint16x4),
         ] {
             assert_eq!(
                 map_maxwell_vertex_format(fmt, sz, bgra),
                 Ok(expected),
                 "({fmt}, 0x{sz:x}, {bgra})"
+            );
+        }
+        // Integer attribute formats (UInt = 4, SInt = 3) fail closed until VS typed inputs exist.
+        for (fmt, sz) in [(4, 0x12), (4, 0x0A), (3, 0x12), (3, 0x03)] {
+            assert_eq!(
+                map_maxwell_vertex_format(fmt, sz, false),
+                Err(GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_vertex_format",
+                }),
+                "({fmt}, 0x{sz:x})"
             );
         }
     }
@@ -4575,17 +4557,52 @@ mod tests {
                 op: "maxwell3d_front_face",
             })
         );
-        // resolve_arrays_first_vertex rejects negative/overflowing first_vertex + base_vertex.
-        assert_eq!(resolve_arrays_first_vertex(0, 3), Ok(3));
-        assert_eq!(resolve_arrays_first_vertex(3, -1), Ok(2));
-        assert_eq!(
-            resolve_arrays_first_vertex(0, -1),
-            Err(GpuExecError::InvalidSurface("maxwell3d_base_vertex_oob"))
-        );
-        assert_eq!(
-            resolve_arrays_first_vertex(u32::MAX, 1),
-            Err(GpuExecError::InvalidSurface("maxwell3d_base_vertex_oob"))
-        );
+        // Maxwell `GLOBAL_BASE_VERTEX_INDEX` applies only to indexed draws; non-indexed
+        // `DrawArrays` keeps `VERTEX_BUFFER_FIRST` even when `base_vertex` is non-zero or negative.
+        let mut arrays_cmd = base_draw.clone();
+        arrays_cmd.index_buffer = None;
+        arrays_cmd.vertex_first = 2;
+        arrays_cmd.vertex_count = 6;
+        for bv in [7i32, -3i32] {
+            arrays_cmd.base_vertex = bv;
+            match resolve_worker_draw_kind(&arrays_cmd, &mut bus).unwrap() {
+                super::WorkerDrawKind::Arrays {
+                    vertex_count,
+                    first_vertex,
+                } => {
+                    assert_eq!(vertex_count, 6);
+                    assert_eq!(first_vertex, 2);
+                }
+                super::WorkerDrawKind::Indexed { .. } => panic!("expected Arrays draw"),
+            }
+        }
+        let mut idx_bus = SparseBus::default();
+        idx_bus.map_zero(0x1000, 64);
+        let mut indexed_cmd = base_draw.clone();
+        indexed_cmd.index_buffer = Some(Maxwell3dIndexBufferSnapshot {
+            gpu_va: GpuVAddr::new(0x1000),
+            limit: GpuVAddr::new(0x100C),
+            range: GpuVAddrRange::new(GpuVAddr::new(0x1000), ByteLen::new(12)).unwrap(),
+            format_bytes: 4,
+            first: 1,
+            count: 3,
+        });
+        for bv in [7i32, -3i32] {
+            indexed_cmd.base_vertex = bv;
+            match resolve_worker_draw_kind(&indexed_cmd, &mut idx_bus).unwrap() {
+                super::WorkerDrawKind::Indexed {
+                    index_count,
+                    first_index,
+                    vertex_offset,
+                    ..
+                } => {
+                    assert_eq!(index_count, 3);
+                    assert_eq!(first_index, 1);
+                    assert_eq!(vertex_offset, bv);
+                }
+                super::WorkerDrawKind::Arrays { .. } => panic!("expected Indexed draw"),
+            }
+        }
         d = base_draw.clone();
         d.rt0 = None;
         d.render_targets = vec![None, Some(valid_rt)]; // RT_CONTROL = 0x82
@@ -8109,40 +8126,43 @@ mod tests {
         );
         submit(&pb_init, &mut bus, &mut sink);
 
-        // Matrix: (cull_enable, cull_face, front_face, base_vertex, expected_drawn)
-        // base_vertex=0 draws CW triangle (verts 0..3); base_vertex=3 draws CCW triangle (verts 3..6).
-        for (cull_en, cull_face, front_face, base_vtx, expect_drawn) in [
-            (0u32, 0x0405u32, 0x0900u32, 0u32, true), // culling off -> drawn
-            (1, 0x0405, 0x0900, 0, true),             // cull Back, front=CW, tri=CW -> drawn
-            (1, 0x0404, 0x0900, 0, false),            // cull Front, front=CW, tri=CW -> culled
-            (1, 0x0405, 0x0901, 0, false),            // cull Back, front=CCW, tri=CW -> culled
-            (1, 0x0405, 0x0901, 3, true), // cull Back, front=CCW, tri=CCW (base_vertex=3!) -> drawn
-            (1, 0x0408, 0x0901, 3, false), // cull FrontAndBack -> culled
+        // Matrix: (cull_enable, cull_face, front_face, first_vtx, stale_base_vtx, expected_drawn)
+        // first_vtx=0 draws CW triangle (verts 0..3); first_vtx=3 draws CCW triangle (verts 3..6).
+        // Non-zero stale `GLOBAL_BASE_VERTEX_INDEX` proves `DrawArrays` uses `VERTEX_BUFFER_FIRST`
+        // directly without adding `0x050D`.
+        for (cull_en, cull_face, front_face, first_vtx, stale_base, expect_drawn) in [
+            (0u32, 0x0405u32, 0x0900u32, 0u32, 0u32, true), // culling off -> drawn
+            (1, 0x0405, 0x0900, 0, 99, true), // cull Back, front=CW, tri=CW (ignores stale base=99) -> drawn
+            (1, 0x0404, 0x0900, 0, 0, false), // cull Front, front=CW, tri=CW -> culled
+            (1, 0x0405, 0x0901, 0, 3, false), // cull Back, front=CCW, tri=CW (ignores stale base=3) -> culled
+            (1, 0x0405, 0x0901, 3, 0, true),  // cull Back, front=CCW, tri=CCW (first=3) -> drawn
+            (1, 0x0408, 0x0901, 3, 0, false), // cull FrontAndBack -> culled
         ] {
             bus.write_bytes(rt_va, &[0u8; 4 * 4 * 4]);
             let mut pb = Vec::new();
             push_one(&mut pb, maxwell3d_reg::GL_CULL_TEST_ENABLED, cull_en);
             push_one(&mut pb, maxwell3d_reg::GL_CULL_FACE, cull_face);
             push_one(&mut pb, maxwell3d_reg::GL_FRONT_FACE, front_face);
-            push_one(&mut pb, maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX, base_vtx);
+            push_one(&mut pb, maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX, stale_base);
             push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
-            push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+            push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, first_vtx);
             push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
             push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
             submit(&pb, &mut bus, &mut sink);
-            let px = bus.read_bytes(rt_va, 4);
-            let expected = if expect_drawn {
-                vec![0, 255, 0, 255]
-            } else {
-                vec![0, 0, 0, 0]
-            };
             assert_eq!(
-                px, expected,
-                "cull_en={cull_en} cull=0x{cull_face:x} front=0x{front_face:x} base={base_vtx}"
+                bus.read_bytes(rt_va, 4),
+                if expect_drawn {
+                    [0, 255, 0, 255]
+                } else {
+                    [0; 4]
+                },
             );
         }
 
-        // Direct instanced draw snapshot: instance_count=2, base_instance=1, base_vertex=3.
+        // Direct instanced indexed draw snapshot: instance_count=2, base_instance=1, base_vertex=3
+        // (indices [0, 1, 2] + base_vertex=3 selects the CCW triangle at verts 3..6).
+        let ib_va = 0x5_0000u64;
+        bus.write_words(ib_va, &[0, 1, 2]);
         bus.write_bytes(rt_va, &[0u8; 4 * 4 * 4]);
         let rt = Maxwell3dRenderTarget {
             slot: 0,
@@ -8157,6 +8177,14 @@ mod tests {
         let mut inst_cmd = sample_draw_snapshot(rt);
         inst_cmd.vertex_program.gpu_va = GpuVAddr::new(prog_va);
         inst_cmd.fragment_program.gpu_va = GpuVAddr::new(prog_va + 0x400);
+        inst_cmd.index_buffer = Some(Maxwell3dIndexBufferSnapshot {
+            gpu_va: GpuVAddr::new(ib_va),
+            limit: GpuVAddr::new(ib_va + 11),
+            format_bytes: 4,
+            first: 0,
+            count: 3,
+            range: GpuVAddrRange::new(GpuVAddr::new(ib_va), ByteLen::new(12)).unwrap(),
+        });
         inst_cmd.vertex_streams = vec![Maxwell3dVertexStream {
             index: 0,
             gpu_va: GpuVAddr::new(vb_va),

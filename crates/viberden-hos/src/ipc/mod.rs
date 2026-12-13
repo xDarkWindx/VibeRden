@@ -530,6 +530,9 @@ pub struct PreparedIpcWriteback {
     pub created_guest_handles: Vec<GuestHandle>,
     /// Domain objects allocated during Step 2, rolled back if any Step 3 write fails.
     pub created_domain_objects: Vec<(KernelObjectHandle, DomainObjectId)>,
+    /// Domain conversion `(session, original_handler, created_domain)` performed during Step 2
+    /// (`Control 0`), reverted if any Step 3 write fails without releasing the original handler.
+    pub converted_domain: Option<(KernelObjectHandle, HandlerId, DomainId)>,
     /// SVC return code placed in `W0` upon completion of `svcSendSyncRequest`.
     pub svc_result: ResultCode,
 }
@@ -542,6 +545,7 @@ impl PreparedIpcWriteback {
             out_buffers_c: Vec::new(),
             created_guest_handles: Vec::new(),
             created_domain_objects: Vec::new(),
+            converted_domain: None,
             svc_result,
         }
     }
@@ -1020,6 +1024,7 @@ impl IpcRouter {
                 kernel,
                 &writeback.created_guest_handles,
                 &writeback.created_domain_objects,
+                writeback.converted_domain,
             );
             return ResultCode::KERNEL_INVALID_ADDRESS;
         }
@@ -1084,7 +1089,7 @@ impl IpcRouter {
                 // Ownership of `hid`'s single ref transfers from Plain to DomainTable[1].
                 self.sessions.insert(session, SessionMode::Domain(did));
                 let raw_out = DomainObjectId::ROOT.get().to_le_bytes();
-                build_cmif_raw_writeback(
+                let mut wb = build_cmif_raw_writeback(
                     ResultCode::SUCCESS,
                     &raw_out,
                     &[],
@@ -1092,7 +1097,9 @@ impl IpcRouter {
                     None,
                     Vec::new(),
                     Vec::new(),
-                )
+                );
+                wb.converted_domain = Some((session, hid, did));
+                wb
             }
         }
     }
@@ -1364,6 +1371,7 @@ impl IpcRouter {
                 out_buffers_c,
                 created_guest_handles: materialized.created_guest_handles,
                 created_domain_objects: materialized.created_domain_objects,
+                converted_domain: None,
                 svc_result: ResultCode::SUCCESS,
             },
             Err(err) => {
@@ -1371,6 +1379,7 @@ impl IpcRouter {
                     kernel,
                     &materialized.created_guest_handles,
                     &materialized.created_domain_objects,
+                    None,
                 );
                 PreparedIpcWriteback::error_only(err.to_result_code())
             }
@@ -1386,60 +1395,89 @@ impl IpcRouter {
         out_objects: Vec<OutObject>,
     ) -> Result<MaterializedOutObjects, ResultCode> {
         let mut out = MaterializedOutObjects::default();
+        let mut iter = out_objects.into_iter();
 
-        for obj in out_objects {
-            match obj {
+        while let Some(obj) = iter.next() {
+            let step_res = match obj {
                 OutObject::CopyHandle(obj_h) => match kernel.insert_ipc_handle(obj_h) {
                     Ok(gh) => {
                         out.created_guest_handles.push(gh);
                         out.copy_handles_out.push(gh.raw());
+                        Ok(())
                     }
                     Err(rc) => {
-                        self.rollback_writeback(
-                            kernel,
-                            &out.created_guest_handles,
-                            &out.created_domain_objects,
-                        );
-                        return Err(rc);
+                        // Safe for owned/shared objects: `discard_uninserted_ipc_object` rejects
+                        // any object with `guest_refs > 0 || service_refs > 0`.
+                        let _ = kernel.discard_uninserted_ipc_object(obj_h);
+                        Err(rc)
                     }
                 },
                 OutObject::MoveHandle(None) => {
                     out.move_handles_out.push(0);
+                    Ok(())
                 }
                 OutObject::MoveHandle(Some(obj_h)) => match kernel.insert_ipc_handle(obj_h) {
                     Ok(gh) => {
                         out.created_guest_handles.push(gh);
                         out.move_handles_out.push(gh.raw());
+                        Ok(())
                     }
                     Err(rc) => {
-                        self.rollback_writeback(
-                            kernel,
-                            &out.created_guest_handles,
-                            &out.created_domain_objects,
-                        );
-                        return Err(rc);
+                        let _ = kernel.discard_uninserted_ipc_object(obj_h);
+                        Err(rc)
                     }
                 },
-                OutObject::Interface(sub_handler) => {
-                    if let Err(rc) = self.materialize_interface(
-                        kernel,
-                        session,
-                        domain_id,
-                        always_move_handles,
-                        sub_handler,
-                        &mut out,
-                    ) {
-                        self.rollback_writeback(
-                            kernel,
-                            &out.created_guest_handles,
-                            &out.created_domain_objects,
-                        );
-                        return Err(rc);
-                    }
-                }
+                OutObject::Interface(sub_handler) => self.materialize_interface(
+                    kernel,
+                    session,
+                    domain_id,
+                    always_move_handles,
+                    sub_handler,
+                    &mut out,
+                ),
+            };
+
+            if let Err(rc) = step_res {
+                self.drain_unmaterialized_out_objects(kernel, iter);
+                self.rollback_writeback(
+                    kernel,
+                    &out.created_guest_handles,
+                    &out.created_domain_objects,
+                    None,
+                );
+                return Err(rc);
             }
         }
         Ok(out)
+    }
+
+    fn drain_unmaterialized_out_objects(
+        &mut self,
+        kernel: &mut KernelState,
+        remaining: impl Iterator<Item = OutObject>,
+    ) {
+        for obj in remaining {
+            match obj {
+                OutObject::CopyHandle(obj_h) | OutObject::MoveHandle(Some(obj_h)) => {
+                    let _ = kernel.discard_uninserted_ipc_object(obj_h);
+                }
+                OutObject::MoveHandle(None) => {}
+                OutObject::Interface(mut sub_handler) => {
+                    let service_name = sub_handler.service_name();
+                    let mut ctx = IpcContext {
+                        kernel,
+                        registry: &mut self.registry,
+                        gaps: &mut self.gaps,
+                        sd_fs: &mut *self.sd_fs,
+                        hid_shared_memory_paddr: self.hid_shared_memory_paddr,
+                        time_shared_memory_paddr: self.time_shared_memory_paddr,
+                        current_service_name: service_name,
+                        gap_recorded_this_call: false,
+                    };
+                    sub_handler.on_close(&mut ctx);
+                }
+            }
+        }
     }
 
     fn materialize_interface(
@@ -1514,6 +1552,7 @@ impl IpcRouter {
         kernel: &mut KernelState,
         created_guest_handles: &[GuestHandle],
         created_domain_objects: &[(KernelObjectHandle, DomainObjectId)],
+        converted_domain: Option<(KernelObjectHandle, HandlerId, DomainId)>,
     ) {
         let dead_sessions = kernel.close_ipc_handles_rollback(created_guest_handles);
         for dead_sess in dead_sessions {
@@ -1531,6 +1570,13 @@ impl IpcRouter {
                     self.release_handler(kernel, hid);
                 }
             }
+        }
+
+        if let Some((sess, orig_hid, created_did)) = converted_domain {
+            // Transfer ownership of `orig_hid`'s single ref back from `DomainTable[1]` to
+            // `SessionMode::Plain` without decrementing refcount or invoking `on_close`.
+            self.sessions.insert(sess, SessionMode::Plain(orig_hid));
+            let _ = self.domains.remove(created_did);
         }
     }
 
@@ -1669,6 +1715,7 @@ fn build_cmif_raw_writeback(
             out_buffers_c: Vec::new(),
             created_guest_handles,
             created_domain_objects,
+            converted_domain: None,
             svc_result: ResultCode::SUCCESS,
         },
         Err(err) => PreparedIpcWriteback::error_only(err.to_result_code()),
@@ -1688,6 +1735,7 @@ fn build_tipc_error_writeback(result: ResultCode) -> PreparedIpcWriteback {
             out_buffers_c: Vec::new(),
             created_guest_handles: Vec::new(),
             created_domain_objects: Vec::new(),
+            converted_domain: None,
             svc_result: ResultCode::SUCCESS,
         },
         Err(err) => PreparedIpcWriteback::error_only(err.to_result_code()),
@@ -4102,5 +4150,392 @@ mod tests {
         assert_eq!(reclaimed.load(Ordering::SeqCst), 2);
         assert!(kernel.objects().get(ev_obj).is_err());
         assert!(kernel.objects().get(shm_obj).is_err());
+    }
+
+    #[test]
+    fn control_convert_to_domain_rolls_back_on_step3_tls_write_failure() {
+        struct CloseTrackingHandler {
+            closes: Arc<AtomicU32>,
+        }
+
+        impl ServiceHandler for CloseTrackingHandler {
+            fn service_name(&self) -> &'static str {
+                "tracked"
+            }
+
+            fn interface_name(&self) -> &'static str {
+                "tracked::IService"
+            }
+
+            fn command_table(&self) -> &'static [ServiceCmdMeta] {
+                &[]
+            }
+
+            fn handle_request(
+                &mut self,
+                _ctx: &mut IpcContext<'_>,
+                _req: &IpcRequest<'_>,
+            ) -> IpcResponse {
+                IpcResponse::ok()
+            }
+
+            fn on_close(&mut self, _ctx: &mut IpcContext<'_>) {
+                self.closes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let (mut kernel, caller) = make_kernel();
+        let mut router = IpcRouter::new().expect("router");
+        let mut mem = MockGuestMem::new();
+        let tls_va = GuestVAddr::new(0xB000_0000);
+
+        // 1. Verbatim `sm:` Control 0 with readable TLS and failing TLS write.
+        let (sm_sess, _sm_gh) = kernel
+            .create_and_insert_ipc_session("sm:")
+            .expect("sm session");
+        router.attach_port_session(sm_sess, "sm:");
+        let handlers_before = router.live_handler_count();
+        assert_eq!(handlers_before, 1);
+        assert_eq!(router.live_domain_count(), 0);
+
+        let conv = build_cmif_req(
+            CommandType::Control,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            0,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &conv);
+        mem.fail_write_addr = Some(tls_va.get());
+
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sm_sess, &mut mem),
+            ResultCode::KERNEL_INVALID_ADDRESS
+        );
+        assert!(matches!(
+            router.sessions.get(&sm_sess),
+            Some(SessionMode::Plain(_))
+        ));
+        assert_eq!(router.live_domain_count(), 0);
+        assert_eq!(router.live_handler_count(), handlers_before);
+
+        // Immediate retry with writable TLS must succeed with root_id == 1.
+        mem.fail_write_addr = None;
+        mem.write_raw(tls_va.get(), &conv);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sm_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, raw, _, _) = decode_cmif_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), false);
+        assert_eq!(rc, ResultCode::SUCCESS);
+        assert_eq!(u32::from_le_bytes(raw[0..4].try_into().unwrap()), 1);
+        assert!(matches!(
+            router.sessions.get(&sm_sess),
+            Some(SessionMode::Domain(_))
+        ));
+        assert_eq!(router.live_domain_count(), 1);
+        assert_eq!(router.live_handler_count(), handlers_before);
+
+        // 2. Verify handler `on_close` is NOT invoked during rollback on a tracked handler.
+        let closes = Arc::new(AtomicU32::new(0));
+        router
+            .registry_mut()
+            .register("tracked", {
+                let c = Arc::clone(&closes);
+                move || {
+                    Box::new(CloseTrackingHandler {
+                        closes: Arc::clone(&c),
+                    })
+                }
+            })
+            .expect("register tracked");
+        let (tracked_sess, _tracked_gh) = kernel
+            .create_and_insert_ipc_session("tracked")
+            .expect("tracked session");
+        router.attach_port_session(tracked_sess, "tracked");
+        let handlers_after_tracked = router.live_handler_count();
+
+        mem.write_raw(tls_va.get(), &conv);
+        mem.fail_write_addr = Some(tls_va.get());
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, tracked_sess, &mut mem),
+            ResultCode::KERNEL_INVALID_ADDRESS
+        );
+        assert_eq!(closes.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            router.sessions.get(&tracked_sess),
+            Some(SessionMode::Plain(_))
+        ));
+        assert_eq!(router.live_domain_count(), 1);
+        assert_eq!(router.live_handler_count(), handlers_after_tracked);
+
+        mem.fail_write_addr = None;
+        mem.write_raw(tls_va.get(), &conv);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, tracked_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc, raw, _, _) = decode_cmif_resp(&mem.read_raw(tls_va.get(), IPC_BUFFER_SIZE), false);
+        assert_eq!(rc, ResultCode::SUCCESS);
+        assert_eq!(u32::from_le_bytes(raw[0..4].try_into().unwrap()), 1);
+        assert_eq!(closes.load(Ordering::SeqCst), 0);
+        assert_eq!(router.live_domain_count(), 2);
+    }
+
+    #[test]
+    fn materialize_out_objects_drains_trailing_interfaces_and_discards_unowned_objects_on_failure()
+    {
+        struct TrackedSubHandler {
+            closed: Arc<AtomicU32>,
+        }
+
+        impl ServiceHandler for TrackedSubHandler {
+            fn service_name(&self) -> &'static str {
+                "sub"
+            }
+
+            fn interface_name(&self) -> &'static str {
+                "sub::IChild"
+            }
+
+            fn command_table(&self) -> &'static [ServiceCmdMeta] {
+                &[]
+            }
+
+            fn handle_request(
+                &mut self,
+                _ctx: &mut IpcContext<'_>,
+                _req: &IpcRequest<'_>,
+            ) -> IpcResponse {
+                IpcResponse::ok()
+            }
+
+            fn on_close(&mut self, _ctx: &mut IpcContext<'_>) {
+                self.closed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct MultiOutHandler {
+            sub_closed: Arc<AtomicU32>,
+            owned_event: Option<KernelObjectHandle>,
+        }
+
+        impl ServiceHandler for MultiOutHandler {
+            fn service_name(&self) -> &'static str {
+                "multi"
+            }
+
+            fn interface_name(&self) -> &'static str {
+                "multi::IService"
+            }
+
+            fn command_table(&self) -> &'static [ServiceCmdMeta] {
+                &[]
+            }
+
+            fn handle_request(
+                &mut self,
+                ctx: &mut IpcContext<'_>,
+                req: &IpcRequest<'_>,
+            ) -> IpcResponse {
+                match req.cmd_id {
+                    // cmd 1: failing unowned CopyHandle + trailing Interface + trailing unowned MoveHandle.
+                    1 => {
+                        let ev1 = ctx.create_event(false).expect("ev1");
+                        let ev2 = ctx.create_event(false).expect("ev2");
+                        IpcResponse {
+                            result: ResultCode::SUCCESS,
+                            raw_out: Vec::new(),
+                            out_buffers_b: Vec::new(),
+                            out_buffers_c: Vec::new(),
+                            out_objects: vec![
+                                OutObject::CopyHandle(ev1),
+                                OutObject::Interface(Box::new(TrackedSubHandler {
+                                    closed: Arc::clone(&self.sub_closed),
+                                })),
+                                OutObject::MoveHandle(Some(ev2)),
+                            ],
+                            always_move_handles: false,
+                        }
+                    }
+                    // cmd 2: failing unowned MoveHandle + trailing Interface.
+                    2 => {
+                        let ev3 = ctx.create_event(false).expect("ev3");
+                        IpcResponse {
+                            result: ResultCode::SUCCESS,
+                            raw_out: Vec::new(),
+                            out_buffers_b: Vec::new(),
+                            out_buffers_c: Vec::new(),
+                            out_objects: vec![
+                                OutObject::MoveHandle(Some(ev3)),
+                                OutObject::Interface(Box::new(TrackedSubHandler {
+                                    closed: Arc::clone(&self.sub_closed),
+                                })),
+                            ],
+                            always_move_handles: false,
+                        }
+                    }
+                    // cmd 3: failing owned CopyHandle (service_ref_count == 1) + trailing Interface.
+                    3 => {
+                        let owned = *self.owned_event.get_or_insert_with(|| {
+                            ctx.create_owned_event(true).expect("owned event")
+                        });
+                        IpcResponse {
+                            result: ResultCode::SUCCESS,
+                            raw_out: Vec::new(),
+                            out_buffers_b: Vec::new(),
+                            out_buffers_c: Vec::new(),
+                            out_objects: vec![
+                                OutObject::CopyHandle(owned),
+                                OutObject::Interface(Box::new(TrackedSubHandler {
+                                    closed: Arc::clone(&self.sub_closed),
+                                })),
+                            ],
+                            always_move_handles: false,
+                        }
+                    }
+                    _ => IpcResponse::err(ResultCode::HIPC_NOT_SUPPORTED),
+                }
+            }
+
+            fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+                if let Some(ev) = self.owned_event.take() {
+                    let _ = ctx.release_service_ref(ev);
+                }
+            }
+        }
+
+        // Handle table capacity = 1: the session handle alone fills it, so every out_object fails.
+        let config = KernelConfig {
+            page_table: PageTableConfig {
+                address_space_kind: AddressSpaceKind::Bit64,
+                platform: PlatformFacts::SWITCH1,
+                dram_layout: DramLayout::Gb4,
+                code_range: RegionBounds::new(
+                    GuestVAddr::new(HOS_ASLR_START_39),
+                    ByteLen::new(0x20_0000),
+                ),
+                max_regions: 256,
+            },
+            handle_table_size: 1,
+            max_kernel_objects: 64,
+            max_threads: 8,
+            program_id: TitleId::new(0x0100_0000_0000_8888),
+            process_id: 88,
+        };
+        let mut kernel = KernelState::new(config, MappingEpochClock::new()).expect("kernel");
+        let caller = kernel.create_event_object(false).expect("caller");
+        let mut router = IpcRouter::new().expect("router");
+        let mut mem = MockGuestMem::new();
+        let tls_va = GuestVAddr::new(0xC000_0000);
+
+        let sub_closed = Arc::new(AtomicU32::new(0));
+        router
+            .registry_mut()
+            .register("multi", {
+                let c = Arc::clone(&sub_closed);
+                move || {
+                    Box::new(MultiOutHandler {
+                        sub_closed: Arc::clone(&c),
+                        owned_event: None,
+                    })
+                }
+            })
+            .expect("register multi");
+
+        let (sess, sess_gh) = kernel
+            .create_and_insert_ipc_session("multi")
+            .expect("multi session");
+        router.attach_port_session(sess, "multi");
+
+        let objects_before = kernel.objects().len();
+        let handlers_before = router.live_handler_count();
+
+        // 1. CopyHandle fails -> ev1 and trailing ev2 discarded, trailing Interface gets on_close.
+        let req1 = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            1,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &req1);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::KERNEL_OUT_OF_HANDLES
+        );
+        assert_eq!(sub_closed.load(Ordering::SeqCst), 1);
+        assert_eq!(kernel.objects().len(), objects_before);
+        assert_eq!(router.live_handler_count(), handlers_before);
+
+        // 2. MoveHandle(Some) fails -> ev3 discarded, trailing Interface gets on_close.
+        let req2 = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            2,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &req2);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::KERNEL_OUT_OF_HANDLES
+        );
+        assert_eq!(sub_closed.load(Ordering::SeqCst), 2);
+        assert_eq!(kernel.objects().len(), objects_before);
+        assert_eq!(router.live_handler_count(), handlers_before);
+
+        // 3. Owned CopyHandle fails -> owned KEvent stays alive (service_ref_count == 1),
+        //    while trailing Interface still gets on_close.
+        let req3 = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            3,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &req3);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sess, &mut mem),
+            ResultCode::KERNEL_OUT_OF_HANDLES
+        );
+        assert_eq!(sub_closed.load(Ordering::SeqCst), 3);
+        assert_eq!(kernel.objects().len(), objects_before + 1);
+        assert_eq!(router.live_handler_count(), handlers_before);
+
+        // Close session -> releases owned KEvent cleanly.
+        let close_sess = kernel.dispatch_svc(
+            caller,
+            SvcRequest::CloseHandle {
+                handle: sess_gh.raw(),
+            },
+            None,
+        );
+        assert_eq!(close_sess.result, ResultCode::SUCCESS);
+        let SvcEffect::SessionClosed { session } = close_sess.effect else {
+            panic!("expected SessionClosed");
+        };
+        router.reclaim_session(&mut kernel, session);
+        assert_eq!(kernel.objects().len(), objects_before - 1);
     }
 }

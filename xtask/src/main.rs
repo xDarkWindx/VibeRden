@@ -578,7 +578,7 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
     };
 
     out_line(&format!(
-        "[1/6] hygiene: checking {} workspace crate(s) ({} pure)...",
+        "[1/7] hygiene: checking {} workspace crate(s) ({} pure)...",
         members.len(),
         pure_crates.len()
     ));
@@ -603,13 +603,13 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
         return Ok(());
     }
 
-    out_line("[2/6] fmt: checking rustfmt...");
+    out_line("[2/7] fmt: checking rustfmt...");
     run_status(&cargo, &["fmt", "--all", "--", "--check"], &root)?;
 
-    out_line("[3/6] clippy: checking workspace (-D warnings) and pure crates (-F unsafe_code)...");
+    out_line("[3/7] clippy: checking workspace (-D warnings) and pure crates (-F unsafe_code)...");
     run_clippy_guards(&root, &cargo, &pure_crates, &non_pure_crates)?;
 
-    out_line("[4/6] test: running per-crate workspace tests...");
+    out_line("[4/7] test: running per-crate workspace tests...");
     let summary = run_tests_with_count_guard(&root, &cargo, &members)?;
     out_line(&format!(
         "      tests ok: {} passed, {} failed, {} ignored across {} test suite(s)",
@@ -617,7 +617,7 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
     ));
 
     out_line(
-        "[5/6] cross-check: validating pure crates (Windows + Android) and non-bridge Rust crates (Windows)...",
+        "[5/7] cross-check: validating pure crates (Windows + Android) and non-bridge Rust crates (Windows)...",
     );
     run_cross_check_pure(&root, &cargo, WINDOWS_TARGET, &pure_crates)?;
     run_cross_check_non_pure(&root, &cargo, WINDOWS_TARGET, &win_non_pure_plan)?;
@@ -628,14 +628,27 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
         win_non_pure_plan.total_count()
     ));
 
-    out_line("[6/6] replay: running headless synthetic .vrtrace replay + round-trip...");
+    out_line("[6/7] replay: running headless synthetic .vrtrace replay + round-trip...");
     let r = run_replay_stage(&root, &cargo)?;
     out_line(&format!(
         "      replay ok: device=\"{}\", surface={}, validation=true, frames={}, round_trip=ok compared={}",
         r.device_name, r.surface, r.frames, r.round_trip_compared
     ));
 
-    emit_stage_statuses(&members, false)?;
+    let has_shader = members.iter().any(|m| m.manifest.name == "viberden-shader");
+    let shader_passed = if has_shader {
+        out_line("[7/7] shader: running viberden-shader spirv-val + golden corpus...");
+        let shader_summary = run_shader_spirv_val_stage(&root, &cargo)?;
+        out_line(&format!(
+            "      shader ok: spirv-val + golden corpus {} passed, 0 failed, 0 ignored",
+            shader_summary.passed
+        ));
+        Some(shader_summary.passed)
+    } else {
+        None
+    };
+
+    emit_stage_statuses(&members, false, shader_passed)?;
 
     if opts.mutants {
         out_line("[extra] mutants: running cargo-mutants on diff...");
@@ -652,7 +665,70 @@ fn run_check(opts: &CheckOptions) -> Result<(), String> {
     Ok(())
 }
 
-fn emit_stage_statuses(members: &[WorkspaceMember], windows_only: bool) -> Result<(), String> {
+fn validate_shader_stage_summary(summary: TestSummary) -> Result<(), String> {
+    if !summary.is_green() {
+        return Err(format!(
+            "viberden-shader spirv-val stage guard failed: suites={}, passed={}, failed={}, ignored={}, filtered_out={}, parse_err={}",
+            summary.suites,
+            summary.passed,
+            summary.failed,
+            summary.ignored,
+            summary.filtered_out,
+            summary.unparsed_or_failed_result
+        ));
+    }
+    Ok(())
+}
+
+fn run_shader_spirv_val_stage(root: &Path, cargo: &str) -> Result<TestSummary, String> {
+    let args = [
+        "test",
+        "--locked",
+        "--color=never",
+        "-p",
+        "viberden-shader",
+        "--test",
+        "spirv_val_and_golden",
+    ];
+    let (ok, stdout, stderr) = run_capture(cargo, &args, root)?;
+    if !stdout.is_empty() {
+        out_line(stdout.trim_end());
+    }
+    if !stderr.is_empty() {
+        err_line(stderr.trim_end());
+    }
+    if !ok {
+        return Err(String::from(
+            "viberden-shader spirv-val + golden corpus suite failed",
+        ));
+    }
+    let summary = parse_cargo_test_counts(&stdout);
+    validate_shader_stage_summary(summary)?;
+    Ok(summary)
+}
+
+fn format_shader_stage_status(
+    has_shader: bool,
+    shader_passed: Option<u64>,
+) -> Result<String, String> {
+    match (has_shader, shader_passed) {
+        (true, Some(n)) if n > 0 => Ok(format!(
+            "shader: viberden-shader active (spirv-val + golden corpus verified: {n} passed)"
+        )),
+        (true, _) => Err(String::from(
+            "viberden-shader is in the workspace, but spirv-val stage did not execute",
+        )),
+        (false, _) => Ok(String::from(
+            "shader: viberden-shader not yet present (spirv-val stage pending)",
+        )),
+    }
+}
+
+fn emit_stage_statuses(
+    members: &[WorkspaceMember],
+    windows_only: bool,
+    shader_passed: Option<u64>,
+) -> Result<(), String> {
     let has_dynarmic = members
         .iter()
         .any(|m| m.manifest.name == "viberden-cpu-dynarmic");
@@ -662,12 +738,7 @@ fn emit_stage_statuses(members: &[WorkspaceMember], windows_only: bool) -> Resul
     out_line(
         "policy: viberden-policy active (registry + experimental key expiry checked in workspace tests)",
     );
-    if has_shader {
-        return Err(String::from(
-            "viberden-shader is in the workspace, but spirv-val stage is not wired in xtask yet",
-        ));
-    }
-    out_line("shader: viberden-shader not yet present (spirv-val stage pending)");
+    out_line(&format_shader_stage_status(has_shader, shader_passed)?);
     out_line("doc-hashes: reference commit hash audit pending (tools.md §1 item 6)");
     Ok(())
 }
@@ -724,5 +795,43 @@ mod tests {
         assert_ne!(info.target, "unknown");
         assert_eq!(info.debug_assertions, cfg!(debug_assertions));
         assert!(!std::hint::black_box(viberden_build_info::CURRENT).binary_build_confirmed);
+    }
+
+    #[test]
+    fn shader_stage_guard_and_status_fail_closed() {
+        let ok = crate::rules::TestSummary {
+            suites: 1,
+            passed: 7,
+            failed: 0,
+            ignored: 0,
+            filtered_out: 0,
+            unparsed_or_failed_result: false,
+        };
+        assert!(super::validate_shader_stage_summary(ok).is_ok());
+
+        for bad in [
+            crate::rules::TestSummary { passed: 0, ..ok },
+            crate::rules::TestSummary { suites: 0, ..ok },
+            crate::rules::TestSummary { failed: 1, ..ok },
+            crate::rules::TestSummary { ignored: 1, ..ok },
+            crate::rules::TestSummary {
+                filtered_out: 1,
+                ..ok
+            },
+            crate::rules::TestSummary {
+                unparsed_or_failed_result: true,
+                ..ok
+            },
+        ] {
+            assert!(super::validate_shader_stage_summary(bad).is_err());
+        }
+
+        let active = super::format_shader_stage_status(true, Some(7)).unwrap();
+        assert!(active.contains("viberden-shader active"));
+        assert!(active.contains("7 passed"));
+        assert!(super::format_shader_stage_status(true, Some(0)).is_err());
+        assert!(super::format_shader_stage_status(true, None).is_err());
+        let pending = super::format_shader_stage_status(false, None).unwrap();
+        assert!(pending.contains("not yet present"));
     }
 }

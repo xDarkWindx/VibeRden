@@ -23,8 +23,11 @@ use super::{
     Fermi2dSurface, Fermi2dSurfaceLayout, I2mLayout, I2mUploadOp, Maxwell2dBlitOp, Maxwell3dEngine,
     Maxwell3dOp, Maxwell3dOpKind, MaxwellFrontError, MaxwellOp, MaxwellOpKind, MmeLimits, Puller,
     PullerLimits, SemaphoreAction, SyncpointAction, block_linear_footprint_bytes,
-    render_target_format_bpp,
+    engine_2d::sample_coord_fixed_2x, render_target_format_bpp,
 };
+
+/// Exact 32.32 fixed-point `1.0` step (`1 << 32`).
+const FIXED_32_32_ONE: i64 = 1_i64 << 32;
 
 /// Tegra X1 / Maxwell block-linear GOB width in bytes (`64 B`).
 const GOB_SIZE_X: usize = 64;
@@ -1193,36 +1196,150 @@ impl MaxwellChannelExecutor {
         blit: &Maxwell2dBlitOp,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let src_rect = SignedBlitRect {
-            x0: i32::try_from(blit.src_rect.x0)
-                .map_err(|_| GpuExecError::InvalidSurface("src_rect.x0 exceeds i32"))?,
-            y0: i32::try_from(blit.src_rect.y0)
-                .map_err(|_| GpuExecError::InvalidSurface("src_rect.y0 exceeds i32"))?,
-            x1: i32::try_from(blit.src_rect.x1)
-                .map_err(|_| GpuExecError::InvalidSurface("src_rect.x1 exceeds i32"))?,
-            y1: i32::try_from(blit.src_rect.y1)
-                .map_err(|_| GpuExecError::InvalidSurface("src_rect.y1 exceeds i32"))?,
-        };
-        let dst_rect = SignedBlitRect {
-            x0: i32::try_from(blit.dst_rect.x0)
-                .map_err(|_| GpuExecError::InvalidSurface("dst_rect.x0 exceeds i32"))?,
-            y0: i32::try_from(blit.dst_rect.y0)
-                .map_err(|_| GpuExecError::InvalidSurface("dst_rect.y0 exceeds i32"))?,
-            x1: i32::try_from(blit.dst_rect.x1)
-                .map_err(|_| GpuExecError::InvalidSurface("dst_rect.x1 exceeds i32"))?,
-            y1: i32::try_from(blit.dst_rect.y1)
-                .map_err(|_| GpuExecError::InvalidSurface("dst_rect.y1 exceeds i32"))?,
-        };
-        execute_blit2d_rect(
+        let src_bpp = render_target_format_bpp(blit.src.format).ok_or(
+            GpuExecError::InvalidSurface("unsupported Fermi 2D src format"),
+        )?;
+        let dst_bpp = render_target_format_bpp(blit.dst.format).ok_or(
+            GpuExecError::InvalidSurface("unsupported Fermi 2D dst format"),
+        )?;
+        let src_pixels =
+            read_fermi2d_surface_linear(bus, blit.src, src_bpp, self.limits.max_surface_bytes)?;
+        let mut dst_pixels =
+            read_fermi2d_surface_linear(bus, blit.dst, dst_bpp, self.limits.max_surface_bytes)?;
+
+        blit_linear_buffers_fixed(&src_pixels, &mut dst_pixels, blit, src_bpp, dst_bpp)?;
+
+        write_fermi2d_surface_linear(
             bus,
-            blit.src,
             blit.dst,
-            src_rect,
-            dst_rect,
-            blit.filter,
+            dst_bpp,
+            &dst_pixels,
             self.limits.max_surface_bytes,
         )
     }
+}
+
+fn blit_linear_buffers_fixed(
+    src_pixels: &[u8],
+    dst_pixels: &mut [u8],
+    blit: &Maxwell2dBlitOp,
+    src_bpp_u32: u32,
+    dst_bpp_u32: u32,
+) -> Result<(), GpuExecError> {
+    let out_cols = blit
+        .dst_rect
+        .x1
+        .checked_sub(blit.dst_rect.x0)
+        .ok_or(GpuExecError::InvalidSurface("2D blit dst_rect.x1 < x0"))?;
+    let out_rows = blit
+        .dst_rect
+        .y1
+        .checked_sub(blit.dst_rect.y0)
+        .ok_or(GpuExecError::InvalidSurface("2D blit dst_rect.y1 < y0"))?;
+
+    let src_bpp = usize::try_from(src_bpp_u32)
+        .map_err(|_| GpuExecError::InvalidSurface("src_bpp exceeds usize"))?;
+    let dst_bpp = usize::try_from(dst_bpp_u32)
+        .map_err(|_| GpuExecError::InvalidSurface("dst_bpp exceeds usize"))?;
+    let src_stride = usize::try_from(blit.src.width)
+        .ok()
+        .and_then(|w| w.checked_mul(src_bpp))
+        .ok_or(GpuExecError::InvalidSurface("src stride overflow"))?;
+    let dst_stride = usize::try_from(blit.dst.width)
+        .ok()
+        .and_then(|w| w.checked_mul(dst_bpp))
+        .ok_or(GpuExecError::InvalidSurface("dst stride overflow"))?;
+
+    let max_x = blit
+        .src
+        .width
+        .checked_sub(1)
+        .and_then(|v| i32::try_from(v).ok())
+        .ok_or(GpuExecError::InvalidSurface("src.width out of range"))?;
+    let max_y = blit
+        .src
+        .height
+        .checked_sub(1)
+        .and_then(|v| i32::try_from(v).ok())
+        .ok_or(GpuExecError::InvalidSurface("src.height out of range"))?;
+    let clamp_bounds = (0_i32, max_x, 0_i32, max_y);
+
+    let raw_copy_fast = blit.src.format == blit.dst.format
+        && blit.filter == Fermi2dFilter::Point
+        && blit.du_dx == FIXED_32_32_ONE
+        && blit.dv_dy == FIXED_32_32_ONE
+        && blit.src_x0.trailing_zeros() >= 32
+        && blit.src_y0.trailing_zeros() >= 32;
+    let base_col = blit.src_x0.wrapping_shr(32);
+    let base_row = blit.src_y0.wrapping_shr(32);
+
+    for row_idx in 0..out_rows {
+        let dest_y = usize::try_from(blit.dst_rect.y0.wrapping_add(row_idx))
+            .map_err(|_| GpuExecError::InvalidSurface("dst_y exceeds usize"))?;
+        let vert_2x = sample_coord_fixed_2x(blit.src_y0, blit.dv_dy, row_idx, blit.origin);
+
+        for col_idx in 0..out_cols {
+            let dest_x = usize::try_from(blit.dst_rect.x0.wrapping_add(col_idx))
+                .map_err(|_| GpuExecError::InvalidSurface("dst_x exceeds usize"))?;
+            let dst_off = dest_y
+                .checked_mul(dst_stride)
+                .and_then(|r| r.checked_add(dest_x.checked_mul(dst_bpp)?))
+                .ok_or(GpuExecError::InvalidSurface("dst pixel offset overflow"))?;
+            let dst_px = dst_pixels
+                .get_mut(dst_off..dst_off.wrapping_add(dst_bpp))
+                .ok_or(GpuExecError::InvalidSurface("dst pixel out of bounds"))?;
+
+            if raw_copy_fast {
+                let sx = usize::try_from(base_col.wrapping_add(i64::from(col_idx)))
+                    .map_err(|_| GpuExecError::InvalidSurface("src_x negative"))?;
+                let sy = usize::try_from(base_row.wrapping_add(i64::from(row_idx)))
+                    .map_err(|_| GpuExecError::InvalidSurface("src_y negative"))?;
+                let src_off = sy
+                    .checked_mul(src_stride)
+                    .and_then(|r| r.checked_add(sx.checked_mul(src_bpp)?))
+                    .ok_or(GpuExecError::InvalidSurface("src pixel offset overflow"))?;
+                let src_px = src_pixels
+                    .get(src_off..src_off.wrapping_add(src_bpp))
+                    .ok_or(GpuExecError::InvalidSurface("src pixel out of bounds"))?;
+                dst_px.copy_from_slice(src_px);
+            } else {
+                let horiz_2x = sample_coord_fixed_2x(blit.src_x0, blit.du_dx, col_idx, blit.origin);
+                let rgba = match blit.filter {
+                    Fermi2dFilter::Point => {
+                        let sx = usize::try_from(horiz_2x.wrapping_shr(33))
+                            .map_err(|_| GpuExecError::InvalidSurface("src_x out of bounds"))?;
+                        let sy = usize::try_from(vert_2x.wrapping_shr(33))
+                            .map_err(|_| GpuExecError::InvalidSurface("src_y out of bounds"))?;
+                        sample_pixel_rgba(src_pixels, src_stride, src_bpp, blit.src.format, sx, sy)?
+                    }
+                    Fermi2dFilter::Bilinear => {
+                        let sample_u = fixed_2x_to_f64(horiz_2x)?;
+                        let sample_v = fixed_2x_to_f64(vert_2x)?;
+                        sample_filtered_rgba(
+                            src_pixels,
+                            src_stride,
+                            src_bpp,
+                            blit.src.format,
+                            Fermi2dFilter::Bilinear,
+                            sample_u,
+                            sample_v,
+                            clamp_bounds,
+                        )?
+                    }
+                };
+                encode_pixel_rgba(blit.dst.format, rgba, dst_px)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fixed_2x_to_f64(coord_2x: i128) -> Result<f64, GpuExecError> {
+    let int_part = i32::try_from(coord_2x.wrapping_shr(33))
+        .map_err(|_| GpuExecError::InvalidSurface("fixed_2x integer coordinate overflow"))?;
+    let frac_32 = u32::try_from(coord_2x.wrapping_shr(1) & 0xFFFF_FFFF)
+        .map_err(|_| GpuExecError::InvalidSurface("fixed_2x fractional coordinate overflow"))?;
+    Ok(f64::from(int_part) + f64::from(frac_32) / 4_294_967_296.0)
 }
 
 /// Executes a Fermi 2D (`0x902D`) surface blit between pitch-linear and/or Tegra block-linear
@@ -2162,9 +2279,10 @@ mod tests {
     use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WordCount, WorkSeq};
 
     use super::{
-        BlockLinearSubrect, BlockLinearSurfaceDesc, GpuExecError, GpuExecLimits, GpuMemoryBus,
-        MaxwellChannelExecutor, SignedBlitRect, SignedPitchedCopy, block_linear_byte_offset,
-        execute_blit2d_rect, execute_pitched_copy_signed, swizzle_subrect, unswizzle_subrect,
+        BlockLinearSubrect, BlockLinearSurfaceDesc, FIXED_32_32_ONE, GpuExecError, GpuExecLimits,
+        GpuMemoryBus, MaxwellChannelExecutor, SignedBlitRect, SignedPitchedCopy, SubmitStats,
+        block_linear_byte_offset, execute_blit2d_rect, execute_pitched_copy_signed,
+        swizzle_subrect, unswizzle_subrect,
     };
     use crate::maxwell::{
         Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, block_linear_footprint_bytes,
@@ -4085,5 +4203,546 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[derive(Clone, Copy)]
+    struct GpfifoFermi2dBlitSpec {
+        src_va: u64,
+        dst_va: u64,
+        src_fmt: u32,
+        dst_fmt: u32,
+        src_pitch: u32,
+        dst_pitch: u32,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        dst_x0: u32,
+        dst_y0: u32,
+        blit_w: u32,
+        blit_h: u32,
+        sample_mode: u32,
+        du_dx: i64,
+        dv_dy: i64,
+        src_x0: i64,
+        src_y0: i64,
+    }
+
+    fn run_gpfifo_fermi2d_linear(
+        bus: &mut MockGpuBus,
+        pb_va: u64,
+        work_seq: u64,
+        spec: GpfifoFermi2dBlitSpec,
+    ) -> Result<SubmitStats, GpuExecError> {
+        let mut words = Vec::new();
+        push_one(
+            &mut words,
+            2,
+            puller_method::SET_OBJECT,
+            MaxwellEngineClass::Fermi2d as u32,
+        );
+        push_one(&mut words, 2, fermi2d_reg::DST_BASE, spec.dst_fmt);
+        push_one(&mut words, 2, fermi2d_reg::DST_BASE + 1, 1);
+        push_one(&mut words, 2, fermi2d_reg::DST_BASE + 2, 0);
+        push_one(&mut words, 2, fermi2d_reg::DST_BASE + 3, 1);
+        push_one(&mut words, 2, fermi2d_reg::DST_BASE + 4, 0);
+        push_one(&mut words, 2, fermi2d_reg::DST_BASE + 5, spec.dst_pitch);
+        push_one(&mut words, 2, fermi2d_reg::DST_BASE + 6, spec.dst_w);
+        push_one(&mut words, 2, fermi2d_reg::DST_BASE + 7, spec.dst_h);
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::DST_BASE + 8,
+            (spec.dst_va >> 32) as u32,
+        );
+        push_one(&mut words, 2, fermi2d_reg::DST_BASE + 9, spec.dst_va as u32);
+
+        push_one(&mut words, 2, fermi2d_reg::SRC_BASE, spec.src_fmt);
+        push_one(&mut words, 2, fermi2d_reg::SRC_BASE + 1, 1);
+        push_one(&mut words, 2, fermi2d_reg::SRC_BASE + 2, 0);
+        push_one(&mut words, 2, fermi2d_reg::SRC_BASE + 3, 1);
+        push_one(&mut words, 2, fermi2d_reg::SRC_BASE + 4, 0);
+        push_one(&mut words, 2, fermi2d_reg::SRC_BASE + 5, spec.src_pitch);
+        push_one(&mut words, 2, fermi2d_reg::SRC_BASE + 6, spec.src_w);
+        push_one(&mut words, 2, fermi2d_reg::SRC_BASE + 7, spec.src_h);
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::SRC_BASE + 8,
+            (spec.src_va >> 32) as u32,
+        );
+        push_one(&mut words, 2, fermi2d_reg::SRC_BASE + 9, spec.src_va as u32);
+
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::PIXELS_FROM_MEMORY_SAMPLE_MODE,
+            spec.sample_mode,
+        );
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0,
+            spec.dst_x0,
+        );
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::PIXELS_FROM_MEMORY_DST_Y0,
+            spec.dst_y0,
+        );
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH,
+            spec.blit_w,
+        );
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT,
+            spec.blit_h,
+        );
+        let step_horiz = u64::from_ne_bytes(spec.du_dx.to_ne_bytes());
+        let step_vert = u64::from_ne_bytes(spec.dv_dy.to_ne_bytes());
+        let start_horiz = u64::from_ne_bytes(spec.src_x0.to_ne_bytes());
+        let start_vert = u64::from_ne_bytes(spec.src_y0.to_ne_bytes());
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_FRAC,
+            step_horiz as u32,
+        );
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_INT,
+            (step_horiz >> 32) as u32,
+        );
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_FRAC,
+            step_vert as u32,
+        );
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT,
+            (step_vert >> 32) as u32,
+        );
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_FRAC,
+            start_horiz as u32,
+        );
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT,
+            (start_horiz >> 32) as u32,
+        );
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_FRAC,
+            start_vert as u32,
+        );
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT,
+            (start_vert >> 32) as u32,
+        );
+
+        bus.write_words(pb_va, &words);
+        let entry = make_gpfifo_entry(pb_va, words.len());
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        exec.submit_gpfifo(WorkSeq::new(work_seq), &[entry], bus)
+    }
+
+    #[test]
+    fn fermi_2d_gpfifo_exact_32_32_point_scaling_both_steps_and_flipped() {
+        let mut bus = MockGpuBus::new(0);
+        let src_va = 0x0010_0000_u64;
+        let dst_va = 0x0020_0000_u64;
+        let pb_va = 0x0030_0000_u64;
+        bus.map_region(src_va, 4096);
+        bus.map_region(dst_va, 4096);
+        bus.map_region(pb_va, 4096);
+
+        // Source row 0: R = [10, 20, 30], row 1: R = [40, 50, 60], format 0xD5, pitch 64.
+        let mut src_row0 = vec![0u8; 64];
+        src_row0[0..12].copy_from_slice(&[10, 0, 0, 255, 20, 0, 0, 255, 30, 0, 0, 255]);
+        let mut src_row1 = vec![0u8; 64];
+        src_row1[0..12].copy_from_slice(&[40, 0, 0, 255, 50, 0, 0, 255, 60, 0, 0, 255]);
+        bus.write_gpu(GpuVAddr::new(src_va), &src_row0).unwrap();
+        bus.write_gpu(GpuVAddr::new(src_va + 64), &src_row1)
+            .unwrap();
+
+        // Exact #99 [B1] reproducer: Point, 0xD5, pitch 64, 3->5 row, origin 0 (Center),
+        // both DU_DX = 0x0_99999999 and 0x0_9999999A must yield R = [10, 10, 20, 30, 30].
+        for (idx, du_dx) in [0x0_9999_9999_i64, 0x0_9999_999A_i64]
+            .into_iter()
+            .enumerate()
+        {
+            bus.write_gpu(GpuVAddr::new(dst_va), &[0u8; 64]).unwrap();
+            let stats = run_gpfifo_fermi2d_linear(
+                &mut bus,
+                pb_va,
+                idx as u64 + 1,
+                GpfifoFermi2dBlitSpec {
+                    src_va,
+                    dst_va,
+                    src_fmt: 0xD5,
+                    dst_fmt: 0xD5,
+                    src_pitch: 64,
+                    dst_pitch: 64,
+                    src_w: 3,
+                    src_h: 1,
+                    dst_w: 5,
+                    dst_h: 1,
+                    dst_x0: 0,
+                    dst_y0: 0,
+                    blit_w: 5,
+                    blit_h: 1,
+                    sample_mode: 0,
+                    du_dx,
+                    dv_dy: FIXED_32_32_ONE,
+                    src_x0: 0,
+                    src_y0: 0,
+                },
+            )
+            .unwrap();
+            assert_eq!(stats.blits_2d, 1);
+            let out = bus.read_vec(dst_va, 20);
+            let reds: Vec<u8> = (0..5).map(|i| out[i * 4]).collect();
+            assert_eq!(reds, vec![10, 10, 20, 30, 30]);
+        }
+
+        // Flipped X & Y (du_dx = -1.0, dv_dy = -1.0) through GPFIFO decoder + executor.
+        bus.write_gpu(GpuVAddr::new(dst_va), &[0u8; 128]).unwrap();
+        let stats_flip = run_gpfifo_fermi2d_linear(
+            &mut bus,
+            pb_va,
+            3,
+            GpfifoFermi2dBlitSpec {
+                src_va,
+                dst_va,
+                src_fmt: 0xD5,
+                dst_fmt: 0xD5,
+                src_pitch: 64,
+                dst_pitch: 64,
+                src_w: 3,
+                src_h: 2,
+                dst_w: 3,
+                dst_h: 2,
+                dst_x0: 0,
+                dst_y0: 0,
+                blit_w: 3,
+                blit_h: 2,
+                sample_mode: 0,
+                du_dx: -FIXED_32_32_ONE,
+                dv_dy: -FIXED_32_32_ONE,
+                src_x0: 3_i64 << 32,
+                src_y0: 2_i64 << 32,
+            },
+        )
+        .unwrap();
+        assert_eq!(stats_flip.blits_2d, 1);
+        let row0 = bus.read_vec(dst_va, 12);
+        let row1 = bus.read_vec(dst_va + 64, 12);
+        assert_eq!([row0[0], row0[4], row0[8]], [60, 50, 40]);
+        assert_eq!([row1[0], row1[4], row1[8]], [30, 20, 10]);
+
+        // Flipped + fractional scale (du_dx = -0x0_99999999, src_x0 = 3.0) -> [30, 30, 20, 10, 10].
+        bus.write_gpu(GpuVAddr::new(dst_va), &[0u8; 64]).unwrap();
+        run_gpfifo_fermi2d_linear(
+            &mut bus,
+            pb_va,
+            4,
+            GpfifoFermi2dBlitSpec {
+                src_va,
+                dst_va,
+                src_fmt: 0xD5,
+                dst_fmt: 0xD5,
+                src_pitch: 64,
+                dst_pitch: 64,
+                src_w: 3,
+                src_h: 1,
+                dst_w: 5,
+                dst_h: 1,
+                dst_x0: 0,
+                dst_y0: 0,
+                blit_w: 5,
+                blit_h: 1,
+                sample_mode: 0,
+                du_dx: -0x0_9999_9999_i64,
+                dv_dy: FIXED_32_32_ONE,
+                src_x0: 3_i64 << 32,
+                src_y0: 0,
+            },
+        )
+        .unwrap();
+        let out_rev = bus.read_vec(dst_va, 20);
+        let reds_rev: Vec<u8> = (0..5).map(|i| out_rev[i * 4]).collect();
+        assert_eq!(reds_rev, vec![30, 30, 20, 10, 10]);
+    }
+
+    #[test]
+    fn fermi_2d_gpfifo_raw_copy_fast_guards_fractional_origins_and_bilinear() {
+        let mut bus = MockGpuBus::new(0);
+        let src_va = 0x0010_0000_u64;
+        let dst_va = 0x0020_0000_u64;
+        let pb_va = 0x0030_0000_u64;
+        bus.map_region(src_va, 4096);
+        bus.map_region(dst_va, 4096);
+        bus.map_region(pb_va, 4096);
+
+        // 1. Exact 1:1 integer Point copy on 0xF2 (R16_FLOAT, non-convertible) at non-zero offset
+        //    proves raw_copy_fast runs ONLY for exact integer 1:1 same-format Point blits.
+        let r16_src: [u8; 16] = [
+            0x01, 0x02, 0x03, 0x04, 0, 0, 0, 0, // row 0 (pitch 8)
+            0x05, 0x06, 0xAA, 0xBB, 0, 0, 0, 0, // row 1 (pixel (1,1) = [0xAA, 0xBB])
+        ];
+        bus.write_gpu(GpuVAddr::new(src_va), &r16_src).unwrap();
+        run_gpfifo_fermi2d_linear(
+            &mut bus,
+            pb_va,
+            1,
+            GpfifoFermi2dBlitSpec {
+                src_va,
+                dst_va,
+                src_fmt: 0xF2,
+                dst_fmt: 0xF2,
+                src_pitch: 8,
+                dst_pitch: 8,
+                src_w: 2,
+                src_h: 2,
+                dst_w: 2,
+                dst_h: 2,
+                dst_x0: 1,
+                dst_y0: 1,
+                blit_w: 1,
+                blit_h: 1,
+                sample_mode: 0,
+                du_dx: FIXED_32_32_ONE,
+                dv_dy: FIXED_32_32_ONE,
+                src_x0: 1_i64 << 32,
+                src_y0: 1_i64 << 32,
+            },
+        )
+        .unwrap();
+        assert_eq!(bus.read_vec(dst_va + 8 + 2, 2), vec![0xAA, 0xBB]);
+
+        // 2. 1:1 Point format conversion (0xD5 -> 0xCF) must NOT use raw_copy_fast (swaps R & B).
+        let rgba_2x2: [u8; 16] = [
+            10, 20, 30, 255, 100, 20, 30, 255, // row 0: px(0,0) R=10, px(1,0) R=100
+            200, 20, 30, 255, 250, 20, 30, 255, // row 1: px(0,1) R=200, px(1,1) R=250
+        ];
+        bus.write_gpu(GpuVAddr::new(src_va), &rgba_2x2).unwrap();
+        bus.write_gpu(GpuVAddr::new(dst_va), &[0u8; 16]).unwrap();
+        run_gpfifo_fermi2d_linear(
+            &mut bus,
+            pb_va,
+            2,
+            GpfifoFermi2dBlitSpec {
+                src_va,
+                dst_va,
+                src_fmt: 0xD5,
+                dst_fmt: 0xCF,
+                src_pitch: 8,
+                dst_pitch: 8,
+                src_w: 2,
+                src_h: 2,
+                dst_w: 2,
+                dst_h: 2,
+                dst_x0: 0,
+                dst_y0: 0,
+                blit_w: 1,
+                blit_h: 1,
+                sample_mode: 0,
+                du_dx: FIXED_32_32_ONE,
+                dv_dy: FIXED_32_32_ONE,
+                src_x0: 0,
+                src_y0: 0,
+            },
+        )
+        .unwrap();
+        // 0xCF is BGRA8: [B=30, G=20, R=10, A=255].
+        assert_eq!(bus.read_vec(dst_va, 4), vec![30, 20, 10, 255]);
+
+        // 3. Fractional src_x0 (0.625) with du_dx = 1.0, dv_dy = 1.0 must bypass raw_copy_fast:
+        //    sample_x = 0.625 + 0.5 = 1.125 -> pixel (1, 0) with R=100.
+        bus.write_gpu(GpuVAddr::new(dst_va), &[0u8; 16]).unwrap();
+        run_gpfifo_fermi2d_linear(
+            &mut bus,
+            pb_va,
+            3,
+            GpfifoFermi2dBlitSpec {
+                src_va,
+                dst_va,
+                src_fmt: 0xD5,
+                dst_fmt: 0xD5,
+                src_pitch: 8,
+                dst_pitch: 8,
+                src_w: 2,
+                src_h: 2,
+                dst_w: 2,
+                dst_h: 2,
+                dst_x0: 0,
+                dst_y0: 0,
+                blit_w: 1,
+                blit_h: 1,
+                sample_mode: 0,
+                du_dx: FIXED_32_32_ONE,
+                dv_dy: FIXED_32_32_ONE,
+                src_x0: 0x0_A000_0000,
+                src_y0: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(bus.read_vec(dst_va, 4)[0], 100);
+
+        // 4. Fractional src_y0 (0.625) with du_dx = 1.0, dv_dy = 1.0 must bypass raw_copy_fast:
+        //    sample_y = 0.625 + 0.5 = 1.125 -> pixel (0, 1) with R=200.
+        bus.write_gpu(GpuVAddr::new(dst_va), &[0u8; 16]).unwrap();
+        run_gpfifo_fermi2d_linear(
+            &mut bus,
+            pb_va,
+            4,
+            GpfifoFermi2dBlitSpec {
+                src_va,
+                dst_va,
+                src_fmt: 0xD5,
+                dst_fmt: 0xD5,
+                src_pitch: 8,
+                dst_pitch: 8,
+                src_w: 2,
+                src_h: 2,
+                dst_w: 2,
+                dst_h: 2,
+                dst_x0: 0,
+                dst_y0: 0,
+                blit_w: 1,
+                blit_h: 1,
+                sample_mode: 0,
+                du_dx: FIXED_32_32_ONE,
+                dv_dy: FIXED_32_32_ONE,
+                src_x0: 0,
+                src_y0: 0x0_A000_0000,
+            },
+        )
+        .unwrap();
+        assert_eq!(bus.read_vec(dst_va, 4)[0], 200);
+
+        // 5. Y-only flip (du_dx = 1.0, dv_dy = -1.0) must bypass raw_copy_fast and swap rows.
+        bus.write_gpu(GpuVAddr::new(dst_va), &[0u8; 16]).unwrap();
+        run_gpfifo_fermi2d_linear(
+            &mut bus,
+            pb_va,
+            5,
+            GpfifoFermi2dBlitSpec {
+                src_va,
+                dst_va,
+                src_fmt: 0xD5,
+                dst_fmt: 0xD5,
+                src_pitch: 8,
+                dst_pitch: 8,
+                src_w: 2,
+                src_h: 2,
+                dst_w: 2,
+                dst_h: 2,
+                dst_x0: 0,
+                dst_y0: 0,
+                blit_w: 2,
+                blit_h: 2,
+                sample_mode: 0,
+                du_dx: FIXED_32_32_ONE,
+                dv_dy: -FIXED_32_32_ONE,
+                src_x0: 0,
+                src_y0: 2_i64 << 32,
+            },
+        )
+        .unwrap();
+        let y_flipped = bus.read_vec(dst_va, 16);
+        assert_eq!(
+            [y_flipped[0], y_flipped[4], y_flipped[8], y_flipped[12]],
+            [200, 250, 10, 100]
+        );
+
+        // 6. Bilinear 2x2 -> 1x1 at fractional (src_x0 = 0.25, src_y0 = 0.25, step = 1.0, Center)
+        //    samples at (0.75, 0.75) -> coord (0.25, 0.25) -> bilerp(10, 100, 200, 250; 0.25, 0.25) = 77.5 -> 78.
+        bus.write_gpu(GpuVAddr::new(dst_va), &[0u8; 16]).unwrap();
+        run_gpfifo_fermi2d_linear(
+            &mut bus,
+            pb_va,
+            6,
+            GpfifoFermi2dBlitSpec {
+                src_va,
+                dst_va,
+                src_fmt: 0xD5,
+                dst_fmt: 0xD5,
+                src_pitch: 8,
+                dst_pitch: 8,
+                src_w: 2,
+                src_h: 2,
+                dst_w: 2,
+                dst_h: 2,
+                dst_x0: 0,
+                dst_y0: 0,
+                blit_w: 1,
+                blit_h: 1,
+                sample_mode: 1 << 4, // Bilinear + Center
+                du_dx: FIXED_32_32_ONE,
+                dv_dy: FIXED_32_32_ONE,
+                src_x0: 0x0_4000_0000,
+                src_y0: 0x0_4000_0000,
+            },
+        )
+        .unwrap();
+        assert_eq!(bus.read_vec(dst_va, 4)[0], 78);
+
+        // 7. Corner origin (sample_mode = 1) vs Center origin (sample_mode = 0) with 2x downscale:
+        //    src row = [10, 20, 30, 40], du_dx = 2.0, src_x0 = 0.0, blit_w = 2:
+        //    Corner -> pixels 0, 2 => [10, 30]; Center -> pixels 1, 3 => [20, 40].
+        let row_4: [u8; 16] = [10, 0, 0, 255, 20, 0, 0, 255, 30, 0, 0, 255, 40, 0, 0, 255];
+        bus.write_gpu(GpuVAddr::new(src_va), &row_4).unwrap();
+        for (idx, (sample_mode, expected)) in [(1_u32, [10_u8, 30]), (0_u32, [20_u8, 40])]
+            .into_iter()
+            .enumerate()
+        {
+            bus.write_gpu(GpuVAddr::new(dst_va), &[0u8; 16]).unwrap();
+            run_gpfifo_fermi2d_linear(
+                &mut bus,
+                pb_va,
+                7 + idx as u64,
+                GpfifoFermi2dBlitSpec {
+                    src_va,
+                    dst_va,
+                    src_fmt: 0xD5,
+                    dst_fmt: 0xD5,
+                    src_pitch: 16,
+                    dst_pitch: 16,
+                    src_w: 4,
+                    src_h: 1,
+                    dst_w: 2,
+                    dst_h: 1,
+                    dst_x0: 0,
+                    dst_y0: 0,
+                    blit_w: 2,
+                    blit_h: 1,
+                    sample_mode,
+                    du_dx: 2_i64 << 32,
+                    dv_dy: FIXED_32_32_ONE,
+                    src_x0: 0,
+                    src_y0: 0,
+                },
+            )
+            .unwrap();
+            let out = bus.read_vec(dst_va, 8);
+            assert_eq!([out[0], out[4]], expected);
+        }
     }
 }

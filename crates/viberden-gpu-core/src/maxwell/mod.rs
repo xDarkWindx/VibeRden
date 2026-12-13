@@ -26,8 +26,8 @@ pub use dma::{
     block_linear_footprint_bytes,
 };
 pub use engine_2d::{
-    FERMI_2D_DIRTY_WORDS, FERMI_2D_REG_COUNT, Fermi2dEngine, Fermi2dFilter, Fermi2dRect,
-    Fermi2dSurface, Fermi2dSurfaceLayout, Maxwell2dBlitOp, fermi2d_reg,
+    FERMI_2D_DIRTY_WORDS, FERMI_2D_REG_COUNT, Fermi2dEngine, Fermi2dFilter, Fermi2dOrigin,
+    Fermi2dRect, Fermi2dSurface, Fermi2dSurfaceLayout, Maxwell2dBlitOp, fermi2d_reg,
 };
 pub use engine_3d::{
     Maxwell3dDescriptorPool, Maxwell3dDrawState, Maxwell3dEngine, Maxwell3dOp, Maxwell3dOpKind,

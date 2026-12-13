@@ -1,0 +1,361 @@
+//! Bounded, memoized IR pass helpers and translation watchdog (`docs/architecture.md` §8.3).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::contract::{ShaderCacheKey, ShaderError};
+use crate::ir::{AttrId, CbufBinding, Inst, IrProgram, ValueId};
+
+/// Bounded node-visit budget preventing runaway IR analysis passes (§8.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IrPassBudget {
+    visited: u32,
+    limit: u32,
+}
+
+impl IrPassBudget {
+    /// Creates a new visit budget allowing at most `limit` node visits.
+    #[must_use]
+    pub const fn new(limit: u32) -> Self {
+        Self { visited: 0, limit }
+    }
+
+    /// Records one node visit and fails closed with [`ShaderError::PassBudgetExceeded`] if over limit.
+    pub fn visit(&mut self, pass: &'static str) -> Result<(), ShaderError> {
+        let next = self.visited.saturating_add(1);
+        if next > self.limit {
+            return Err(ShaderError::PassBudgetExceeded {
+                pass,
+                visited: next,
+                limit: self.limit,
+            });
+        }
+        self.visited = next;
+        Ok(())
+    }
+
+    /// Number of node visits consumed so far.
+    #[must_use]
+    pub const fn visited(&self) -> u32 {
+        self.visited
+    }
+}
+
+/// Positive and negative memoization cache for SSA graph walks (`O(N)` instead of `O(2^N)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoCache<T> {
+    entries: BTreeMap<ValueId, Option<T>>,
+}
+
+impl<T> Default for MemoCache<T> {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T: Copy> MemoCache<T> {
+    /// Returns `Some(cached_result)` on cache hit (positive `Some(v)` or negative `None`).
+    #[must_use]
+    pub fn get(&self, id: ValueId) -> Option<Option<T>> {
+        self.entries.get(&id).copied()
+    }
+
+    /// Inserts a positive (`Some(v)`) or negative (`None`) memoized result.
+    pub fn insert(&mut self, id: ValueId, value: Option<T>) {
+        self.entries.insert(id, value);
+    }
+}
+
+/// Structured watchdog alert emitted when a translation pass exceeds its latency threshold (§8.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatchdogReport {
+    pub shader_hash: ShaderCacheKey,
+    pub pass_name: &'static str,
+    pub elapsed_ms: u64,
+    pub ir_nodes: u32,
+}
+
+/// Pure pass-latency watchdog checking elapsed time against a configured millisecond threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IrPassWatchdog {
+    pub threshold_ms: u64,
+}
+
+impl IrPassWatchdog {
+    /// Creates a watchdog with the given millisecond threshold (default 200 ms per §8.3).
+    #[must_use]
+    pub const fn new(threshold_ms: u64) -> Self {
+        Self { threshold_ms }
+    }
+
+    /// Evaluates a completed pass and returns a [`WatchdogReport`] if `elapsed_ms >= threshold_ms`.
+    #[must_use]
+    pub const fn check(
+        &self,
+        shader_hash: ShaderCacheKey,
+        pass_name: &'static str,
+        elapsed_ms: u64,
+        ir_nodes: u32,
+    ) -> Option<WatchdogReport> {
+        if elapsed_ms >= self.threshold_ms {
+            Some(WatchdogReport {
+                shader_hash,
+                pass_name,
+                elapsed_ms,
+                ir_nodes,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Walks all IR blocks under `budget` and populates `program.resources` deterministically.
+pub fn collect_resources(
+    program: &mut IrProgram,
+    budget: &mut IrPassBudget,
+) -> Result<(), ShaderError> {
+    let mut cbuf_max: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut inputs: BTreeSet<AttrId> = BTreeSet::new();
+    let mut outputs: BTreeSet<AttrId> = BTreeSet::new();
+    let mut uses_discard = false;
+
+    for block in &program.blocks {
+        for node in &block.insts {
+            budget.visit("collect_resources")?;
+            match node.inst {
+                Inst::LoadCbuf {
+                    binding,
+                    byte_offset,
+                } => {
+                    let entry = cbuf_max.entry(binding).or_insert(0);
+                    *entry = (*entry).max(byte_offset);
+                }
+                Inst::LoadAttr { attr } => {
+                    inputs.insert(attr);
+                }
+                Inst::StoreAttr { attr, .. } => {
+                    outputs.insert(attr);
+                }
+                Inst::Discard => {
+                    uses_discard = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    program.resources.cbufs = cbuf_max
+        .into_iter()
+        .map(|(binding, max_byte_offset)| CbufBinding {
+            binding,
+            max_byte_offset,
+        })
+        .collect();
+    program.resources.input_attrs = inputs.into_iter().collect();
+    program.resources.output_attrs = outputs.into_iter().collect();
+    program.resources.uses_discard = uses_discard;
+    Ok(())
+}
+
+/// Memoized SSA origin walk that traces whether `root` originates from a constant buffer load.
+///
+/// Follows data operands of `Select` and `Bitcast*` only — explicitly never descends into
+/// `Select.cond` (`U1`) and caches both positive and negative results so DAG diamonds stay `O(N)`.
+pub fn trace_cbuf_origin(
+    program: &IrProgram,
+    root: ValueId,
+    budget: &mut IrPassBudget,
+    memo: &mut MemoCache<CbufBinding>,
+) -> Result<Option<CbufBinding>, ShaderError> {
+    if let Some(cached) = memo.get(root) {
+        return Ok(cached);
+    }
+    budget.visit("trace_cbuf_origin")?;
+
+    let result = match program.get_inst(root).map(|n| &n.inst) {
+        Some(Inst::LoadCbuf {
+            binding,
+            byte_offset,
+        }) => Some(CbufBinding {
+            binding: *binding,
+            max_byte_offset: *byte_offset,
+        }),
+        Some(Inst::BitcastU32ToF32(src) | Inst::BitcastF32ToU32(src)) => {
+            trace_cbuf_origin(program, *src, budget, memo)?
+        }
+        Some(Inst::Select {
+            if_true, if_false, ..
+        }) => {
+            // Deliberately skip `cond` (U1) per §8.3; walk data arms only.
+            let left = trace_cbuf_origin(program, *if_true, budget, memo)?;
+            if left.is_some() {
+                left
+            } else {
+                trace_cbuf_origin(program, *if_false, budget, memo)?
+            }
+        }
+        _ => None,
+    };
+
+    memo.insert(root, result);
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::ShaderStage;
+    use crate::ir::IrType;
+
+    #[test]
+    fn memoized_select_diamond_is_linear_and_skips_condition() {
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let blk = prog.new_block();
+        let cond = prog.emit(blk, Some(IrType::U1), Inst::ConstBool(true));
+        let mut cur = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(0));
+
+        // 24-deep Select diamond would be 2^24 visits without memoization; with memoization <= 26.
+        for _ in 0..24 {
+            cur = prog.emit(
+                blk,
+                Some(IrType::U32),
+                Inst::Select {
+                    cond,
+                    if_true: cur,
+                    if_false: cur,
+                    ty: IrType::U32,
+                },
+            );
+        }
+
+        let mut budget = IrPassBudget::new(32);
+        let mut memo = MemoCache::default();
+        let origin = trace_cbuf_origin(&prog, cur, &mut budget, &mut memo).unwrap();
+        assert_eq!(origin, None);
+        assert_eq!(budget.visited(), 25);
+    }
+
+    #[test]
+    fn trace_cbuf_origin_finds_load_through_bitcast_and_select() {
+        let mut prog = IrProgram::new(ShaderStage::Vertex);
+        let blk = prog.new_block();
+        let cond = prog.emit(blk, Some(IrType::U1), Inst::ConstBool(false));
+        let cbuf = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 2,
+                byte_offset: 16,
+            },
+        );
+        let as_f32 = prog.emit(blk, Some(IrType::F32), Inst::BitcastU32ToF32(cbuf));
+        let zero = prog.emit(blk, Some(IrType::F32), Inst::ConstF32(0));
+        let sel = prog.emit(
+            blk,
+            Some(IrType::F32),
+            Inst::Select {
+                cond,
+                if_true: zero,
+                if_false: as_f32,
+                ty: IrType::F32,
+            },
+        );
+
+        let mut budget = IrPassBudget::new(16);
+        let mut memo = MemoCache::default();
+        let origin = trace_cbuf_origin(&prog, sel, &mut budget, &mut memo).unwrap();
+        assert_eq!(
+            origin,
+            Some(CbufBinding {
+                binding: 2,
+                max_byte_offset: 16,
+            })
+        );
+    }
+
+    #[test]
+    fn pass_budget_and_watchdog_enforce_thresholds() {
+        let mut budget = IrPassBudget::new(1);
+        assert_eq!(budget.visit("test_pass"), Ok(()));
+        assert_eq!(
+            budget.visit("test_pass"),
+            Err(ShaderError::PassBudgetExceeded {
+                pass: "test_pass",
+                visited: 2,
+                limit: 1,
+            })
+        );
+
+        let wd = IrPassWatchdog::new(200);
+        let key = ShaderCacheKey([0xAB; 32]);
+        assert_eq!(wd.check(key, "p", 199, 10), None);
+        let report = wd.check(key, "p", 200, 10).unwrap();
+        assert_eq!(report.shader_hash, key);
+        assert_eq!(report.pass_name, "p");
+        assert_eq!(report.elapsed_ms, 200);
+        assert_eq!(report.ir_nodes, 10);
+    }
+
+    #[test]
+    fn collect_resources_tracks_max_cbuf_offsets_attrs_and_discard() {
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let blk = prog.new_block();
+        let _ = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 1,
+                byte_offset: 32,
+            },
+        );
+        let _ = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 1,
+                byte_offset: 16,
+            },
+        );
+        let _ = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 1,
+                byte_offset: 48,
+            },
+        );
+        let inp = prog.emit(
+            blk,
+            Some(IrType::F32),
+            Inst::LoadAttr {
+                attr: AttrId::Generic(0, 0),
+            },
+        );
+        let _ = prog.emit(
+            blk,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::ColorTarget(0, 0),
+                value: inp,
+            },
+        );
+        let _ = prog.emit(blk, None, Inst::Discard);
+
+        let mut budget = IrPassBudget::new(16);
+        collect_resources(&mut prog, &mut budget).unwrap();
+        assert_eq!(
+            prog.resources.cbufs,
+            vec![CbufBinding {
+                binding: 1,
+                max_byte_offset: 48,
+            }]
+        );
+        assert_eq!(prog.resources.input_attrs, vec![AttrId::Generic(0, 0)]);
+        assert_eq!(prog.resources.output_attrs, vec![AttrId::ColorTarget(0, 0)]);
+        assert!(prog.resources.uses_discard);
+        assert_eq!(prog.node_count(), 6);
+        assert!(prog.is_block_terminated(blk));
+    }
+}

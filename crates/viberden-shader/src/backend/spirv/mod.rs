@@ -1,0 +1,7 @@
+//! Pure Rust SPIR-V 1.3 binary emitter and structural validator (`#![forbid(unsafe_code)]`).
+
+pub mod emit;
+pub mod validate;
+
+pub use emit::emit_spirv;
+pub use validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3, validate_spirv_structure};

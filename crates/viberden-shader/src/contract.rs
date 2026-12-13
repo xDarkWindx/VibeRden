@@ -1,0 +1,557 @@
+//! Core shader translation contracts, cache keys, capabilities, and error types (`docs/architecture.md` §8.3).
+
+use core::fmt;
+
+use viberden_policy::{PolicyId, PolicySet};
+
+use crate::ir::{ResourceInfo, WatchdogReport};
+
+/// Monotonic shader translator revision included in every [`ShaderCacheKey`] and golden corpus.
+///
+/// Bump whenever emitted SPIR-V changes for any input; the golden corpus test enforces this.
+pub const TRANSLATOR_REVISION: u32 = 1;
+
+/// Logical shader pipeline stage (Ampere/Switch 2 superset including `Task` and `Mesh`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShaderStage {
+    Vertex,
+    TessControl,
+    TessEval,
+    Geometry,
+    Fragment,
+    Compute,
+    Task,
+    Mesh,
+}
+
+impl ShaderStage {
+    /// Stable numeric discriminant for deterministic cache-key hashing.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Vertex => 0,
+            Self::TessControl => 1,
+            Self::TessEval => 2,
+            Self::Geometry => 3,
+            Self::Fragment => 4,
+            Self::Compute => 5,
+            Self::Task => 6,
+            Self::Mesh => 7,
+        }
+    }
+}
+
+/// Host Vulkan device capabilities that affect emitted SPIR-V and therefore enter [`ShaderCacheKey`].
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "device capability flags map 1:1 to Vulkan feature booleans entering ShaderCacheKey"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DeviceCaps {
+    pub supports_float16: bool,
+    pub supports_int8: bool,
+    pub supports_buffer_device_address: bool,
+    pub supports_descriptor_indexing: bool,
+    pub supports_mesh_shader: bool,
+    pub subgroup_size: u32,
+}
+
+impl Default for DeviceCaps {
+    fn default() -> Self {
+        Self {
+            supports_float16: false,
+            supports_int8: false,
+            supports_buffer_device_address: false,
+            supports_descriptor_indexing: false,
+            supports_mesh_shader: false,
+            subgroup_size: 32,
+        }
+    }
+}
+
+impl DeviceCaps {
+    /// Packs all capability fields into a deterministic 64-bit word for cache-key hashing.
+    #[must_use]
+    pub const fn caps_bits(&self) -> u64 {
+        let mut bits = (self.subgroup_size as u64) << 32;
+        if self.supports_float16 {
+            bits = bits.wrapping_add(1);
+        }
+        if self.supports_int8 {
+            bits = bits.wrapping_add(1 << 1);
+        }
+        if self.supports_buffer_device_address {
+            bits = bits.wrapping_add(1 << 2);
+        }
+        if self.supports_descriptor_indexing {
+            bits = bits.wrapping_add(1 << 3);
+        }
+        if self.supports_mesh_shader {
+            bits = bits.wrapping_add(1 << 4);
+        }
+        bits
+    }
+}
+
+/// Resolved policy for unknown guest shader opcodes (`PolicyId::ShaderUnknownOpcode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShaderUnknownOpcodePolicy {
+    /// Fail closed with [`ShaderError::UnknownOpcode`] (default / exact mode).
+    Exact,
+    /// Declared mitigation: emit NOP and increment the mitigation counter.
+    ZeroNop,
+}
+
+impl ShaderUnknownOpcodePolicy {
+    /// Resolves the active unknown-opcode policy from an immutable [`PolicySet`] snapshot.
+    #[must_use]
+    pub fn from_policy_set(policies: &PolicySet) -> Self {
+        if policies.mode_name(PolicyId::ShaderUnknownOpcode) == "zero_nop" {
+            Self::ZeroNop
+        } else {
+            Self::Exact
+        }
+    }
+}
+
+/// Immutable per-translation configuration snapshot (`docs/architecture.md` §4.4, §8.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranslateConfig {
+    pub unknown_opcode_policy: ShaderUnknownOpcodePolicy,
+    pub translate_policy_bits: u64,
+    pub device_caps: DeviceCaps,
+    pub ir_visit_budget: u32,
+    pub watchdog_threshold_ms: u64,
+}
+
+impl Default for TranslateConfig {
+    fn default() -> Self {
+        Self {
+            unknown_opcode_policy: ShaderUnknownOpcodePolicy::Exact,
+            translate_policy_bits: 0,
+            device_caps: DeviceCaps::default(),
+            ir_visit_budget: 65_536,
+            watchdog_threshold_ms: 200,
+        }
+    }
+}
+
+impl TranslateConfig {
+    /// Builds a translation config from an immutable [`PolicySet`] snapshot and [`DeviceCaps`].
+    #[must_use]
+    pub fn from_policy_set(policies: &PolicySet, device_caps: DeviceCaps) -> Self {
+        Self {
+            unknown_opcode_policy: ShaderUnknownOpcodePolicy::from_policy_set(policies),
+            translate_policy_bits: policies.shader_cache_policy_bits(),
+            device_caps,
+            ..Self::default()
+        }
+    }
+}
+
+/// Deterministic 256-bit content-addressed cache key for translated shaders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShaderCacheKey(pub [u8; 32]);
+
+const FNV_OFFSET_LANES: [u64; 4] = [
+    0xcbf2_9ce4_8422_2325,
+    0x8422_2325_cbf2_9ce4,
+    0x1000_0000_01b3_c6ef,
+    0x9e37_79b9_7f4a_7c15,
+];
+const FNV_PRIME_LANES: [u64; 4] = [
+    0x0000_0100_0000_01b3,
+    0x0000_0100_0000_01d5,
+    0x0000_0100_0000_021d,
+    0x0000_0100_0000_0247,
+];
+
+struct Hasher256 {
+    lanes: [u64; 4],
+}
+
+impl Hasher256 {
+    const fn new() -> Self {
+        Self {
+            lanes: FNV_OFFSET_LANES,
+        }
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            let b = u64::from(byte);
+            for (lane, prime) in self.lanes.iter_mut().zip(FNV_PRIME_LANES.iter()) {
+                *lane = (*lane ^ b).wrapping_mul(*prime);
+            }
+        }
+        // Length-delimit each field to prevent concatenation collisions.
+        let len_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        self.write_u64(len_u64);
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        for (idx, (lane, prime)) in self
+            .lanes
+            .iter_mut()
+            .zip(FNV_PRIME_LANES.iter())
+            .enumerate()
+        {
+            let rot = u32::try_from(idx).unwrap_or(0).saturating_mul(13);
+            *lane = (*lane ^ value.rotate_left(rot)).wrapping_mul(*prime);
+        }
+    }
+
+    fn finish(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (chunk, lane) in out.as_chunks_mut::<8>().0.iter_mut().zip(self.lanes.iter()) {
+            chunk.copy_from_slice(&lane.to_le_bytes());
+        }
+        out
+    }
+}
+
+impl ShaderCacheKey {
+    /// Computes the content-addressed cache key over all translation-affecting inputs.
+    #[must_use]
+    pub fn compute(
+        bytecode: &[u8],
+        stage: ShaderStage,
+        header_bytes: &[u8],
+        translate_policy_bits: u64,
+        translator_revision: u32,
+        device_caps: &DeviceCaps,
+    ) -> Self {
+        let mut hasher = Hasher256::new();
+        hasher.write_bytes(bytecode);
+        hasher.write_u64(u64::from(stage.as_u8()));
+        hasher.write_bytes(header_bytes);
+        hasher.write_u64(translate_policy_bits);
+        hasher.write_u64(u64::from(translator_revision));
+        hasher.write_u64(device_caps.caps_bits());
+        Self(hasher.finish())
+    }
+}
+
+/// Computes a deterministic 256-bit digest over emitted SPIR-V words and `translator_revision`.
+///
+/// Used by the golden corpus test (`docs/architecture.md` §8.3) to pin emitted SPIR-V output.
+#[must_use]
+pub fn hash_spirv_words(words: &[u32], translator_revision: u32) -> [u8; 32] {
+    let mut hasher = Hasher256::new();
+    hasher.write_u64(u64::from(translator_revision));
+    for &word in words {
+        hasher.write_u64(u64::from(word));
+    }
+    hasher.finish()
+}
+
+/// Typed error returned by shader parsing, IR passes, and SPIR-V emission/validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShaderError {
+    TruncatedStream {
+        expected_min: usize,
+        actual: usize,
+    },
+    InvalidHeader {
+        reason: &'static str,
+    },
+    UnknownOpcode {
+        offset: u32,
+        word: u64,
+    },
+    UnsupportedStage(ShaderStage),
+    UnsupportedFeature {
+        offset: u32,
+        detail: &'static str,
+    },
+    PassBudgetExceeded {
+        pass: &'static str,
+        visited: u32,
+        limit: u32,
+    },
+    InvalidSpirv {
+        word_offset: usize,
+        reason: &'static str,
+    },
+}
+
+impl fmt::Display for ShaderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TruncatedStream {
+                expected_min,
+                actual,
+            } => write!(
+                f,
+                "truncated shader stream: expected at least {expected_min} bytes, got {actual}"
+            ),
+            Self::InvalidHeader { reason } => write!(f, "invalid Maxwell shader header: {reason}"),
+            Self::UnknownOpcode { offset, word } => {
+                write!(
+                    f,
+                    "unknown Maxwell opcode at offset 0x{offset:04x}: 0x{word:016x}"
+                )
+            }
+            Self::UnsupportedStage(stage) => write!(f, "unsupported shader stage: {stage:?}"),
+            Self::UnsupportedFeature { offset, detail } => {
+                write!(
+                    f,
+                    "unsupported shader feature at offset 0x{offset:04x}: {detail}"
+                )
+            }
+            Self::PassBudgetExceeded {
+                pass,
+                visited,
+                limit,
+            } => write!(
+                f,
+                "IR pass `{pass}` exceeded node visit budget ({visited}/{limit})"
+            ),
+            Self::InvalidSpirv {
+                word_offset,
+                reason,
+            } => write!(f, "invalid SPIR-V at word {word_offset}: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for ShaderError {}
+
+/// Counters and watchdog diagnostics emitted for every shader translation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TranslateStats {
+    pub instructions_decoded: u32,
+    pub ir_nodes: u32,
+    pub unknown_opcodes_mitigated: u32,
+    pub watchdog_alerts: Vec<WatchdogReport>,
+}
+
+/// Complete output of translating a guest shader to SPIR-V 1.3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranslateResult {
+    pub cache_key: ShaderCacheKey,
+    pub stage: ShaderStage,
+    pub resources: ResourceInfo,
+    pub spirv: Vec<u32>,
+    pub stats: TranslateStats,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_key_changes_when_any_input_changes() {
+        let code = [0x10u8; 32];
+        let hdr = [0x20u8; 80];
+        let caps = DeviceCaps::default();
+        let base = ShaderCacheKey::compute(
+            &code,
+            ShaderStage::Vertex,
+            &hdr,
+            0x1111,
+            TRANSLATOR_REVISION,
+            &caps,
+        );
+
+        let mut code2 = code;
+        code2[0] ^= 1;
+        let mut hdr2 = hdr;
+        hdr2[79] ^= 1;
+        let variants = [
+            ShaderCacheKey::compute(
+                &code2,
+                ShaderStage::Vertex,
+                &hdr,
+                0x1111,
+                TRANSLATOR_REVISION,
+                &caps,
+            ),
+            ShaderCacheKey::compute(
+                &code,
+                ShaderStage::Fragment,
+                &hdr,
+                0x1111,
+                TRANSLATOR_REVISION,
+                &caps,
+            ),
+            ShaderCacheKey::compute(
+                &code,
+                ShaderStage::Vertex,
+                &hdr2,
+                0x1111,
+                TRANSLATOR_REVISION,
+                &caps,
+            ),
+            ShaderCacheKey::compute(
+                &code,
+                ShaderStage::Vertex,
+                &hdr,
+                0x2222,
+                TRANSLATOR_REVISION,
+                &caps,
+            ),
+            ShaderCacheKey::compute(
+                &code,
+                ShaderStage::Vertex,
+                &hdr,
+                0x1111,
+                TRANSLATOR_REVISION.saturating_add(1),
+                &caps,
+            ),
+        ];
+        for key in variants {
+            assert_ne!(base, key);
+        }
+
+        let caps_variants = [
+            DeviceCaps {
+                supports_float16: true,
+                ..caps
+            },
+            DeviceCaps {
+                supports_int8: true,
+                ..caps
+            },
+            DeviceCaps {
+                supports_buffer_device_address: true,
+                ..caps
+            },
+            DeviceCaps {
+                supports_descriptor_indexing: true,
+                ..caps
+            },
+            DeviceCaps {
+                supports_mesh_shader: true,
+                ..caps
+            },
+            DeviceCaps {
+                subgroup_size: 64,
+                ..caps
+            },
+        ];
+        for mutated_caps in caps_variants {
+            let k = ShaderCacheKey::compute(
+                &code,
+                ShaderStage::Vertex,
+                &hdr,
+                0x1111,
+                TRANSLATOR_REVISION,
+                &mutated_caps,
+            );
+            assert_ne!(base, k);
+        }
+    }
+
+    #[test]
+    fn stage_discriminants_are_unique() {
+        let stages = [
+            ShaderStage::Vertex,
+            ShaderStage::TessControl,
+            ShaderStage::TessEval,
+            ShaderStage::Geometry,
+            ShaderStage::Fragment,
+            ShaderStage::Compute,
+            ShaderStage::Task,
+            ShaderStage::Mesh,
+        ];
+        for (i, stage) in stages.iter().enumerate() {
+            assert_eq!(usize::from(stage.as_u8()), i);
+        }
+    }
+
+    #[test]
+    fn translate_config_tracks_policy_set() {
+        let exact = PolicySet::resolve(&[], None).effective;
+        let custom_caps = DeviceCaps {
+            supports_float16: true,
+            supports_int8: true,
+            supports_buffer_device_address: true,
+            supports_descriptor_indexing: true,
+            supports_mesh_shader: true,
+            subgroup_size: 64,
+        };
+        assert_eq!(custom_caps.caps_bits(), (64u64 << 32) | 0x1F);
+        let cfg_exact = TranslateConfig::from_policy_set(&exact, custom_caps);
+        assert_eq!(
+            cfg_exact.unknown_opcode_policy,
+            ShaderUnknownOpcodePolicy::Exact
+        );
+        assert_eq!(cfg_exact.device_caps, custom_caps);
+
+        let relaxed = PolicySet::resolve(&[], Some("shader_unknown_opcode=zero_nop")).effective;
+        let cfg_relaxed = TranslateConfig::from_policy_set(&relaxed, DeviceCaps::default());
+        assert_eq!(
+            cfg_relaxed.unknown_opcode_policy,
+            ShaderUnknownOpcodePolicy::ZeroNop
+        );
+        assert_ne!(
+            cfg_exact.translate_policy_bits,
+            cfg_relaxed.translate_policy_bits
+        );
+    }
+
+    #[test]
+    fn error_display_formats_variants() {
+        let cases = [
+            ShaderError::TruncatedStream {
+                expected_min: 80,
+                actual: 4,
+            },
+            ShaderError::InvalidHeader { reason: "bad sph" },
+            ShaderError::UnknownOpcode {
+                offset: 0x08,
+                word: 0x1234,
+            },
+            ShaderError::UnsupportedStage(ShaderStage::Geometry),
+            ShaderError::UnsupportedFeature {
+                offset: 0x10,
+                detail: "cc flag",
+            },
+            ShaderError::PassBudgetExceeded {
+                pass: "walk",
+                visited: 5,
+                limit: 4,
+            },
+            ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "bad magic",
+            },
+        ];
+        for err in cases {
+            assert_ne!(err.to_string(), "");
+        }
+    }
+
+    #[test]
+    fn hash_spirv_words_changes_on_word_or_revision_change() {
+        let words = [0x0723_0203u32, 0x0001_0300, 0, 10, 0];
+        let h1 = hash_spirv_words(&words, 1);
+        let h2 = hash_spirv_words(&words, 2);
+        let mut words2 = words;
+        words2[3] = 11;
+        let h3 = hash_spirv_words(&words2, 1);
+        assert_ne!(h1, h2);
+        assert_ne!(h1, h3);
+
+        // Distinguish byte-level XOR vs OR mixing when high bits are set.
+        let k_a = ShaderCacheKey::compute(
+            &[0x25],
+            ShaderStage::Vertex,
+            &[],
+            0,
+            1,
+            &DeviceCaps::default(),
+        );
+        let k_b = ShaderCacheKey::compute(
+            &[0x00],
+            ShaderStage::Vertex,
+            &[],
+            0,
+            1,
+            &DeviceCaps::default(),
+        );
+        // Low byte of FNV_OFFSET_LANES[0] is 0x25: (0x25 ^ 0x25) != (0x25 | 0x25 == 0x25 | 0x00).
+        assert_ne!(k_a.0[..8], k_b.0[..8]);
+    }
+}

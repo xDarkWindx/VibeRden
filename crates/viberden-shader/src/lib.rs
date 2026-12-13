@@ -1,0 +1,122 @@
+#![forbid(unsafe_code)]
+
+//! Pure Rust shader translation pipeline (Layer 1, `#![forbid(unsafe_code)]`, `docs/architecture.md` §8.3).
+//!
+//! Pipeline:
+//! - Maxwell `SM_53` SASS bytecode + 80-byte SPH header (`frontend::maxwell`, `header`)
+//! - Ampere-superset pure SSA IR + bounded memoized passes & watchdog (`ir`)
+//! - Pure Rust SPIR-V 1.3 binary emitter + structural validator (`backend::spirv`)
+
+pub mod backend;
+pub mod contract;
+pub mod frontend;
+pub mod header;
+pub mod ir;
+
+pub use backend::spirv::{SPIRV_MAGIC, SPIRV_VERSION_1_3, emit_spirv, validate_spirv_structure};
+pub use contract::{
+    DeviceCaps, ShaderCacheKey, ShaderError, ShaderStage, ShaderUnknownOpcodePolicy,
+    TRANSLATOR_REVISION, TranslateConfig, TranslateResult, TranslateStats, hash_spirv_words,
+};
+pub use header::{MAXWELL_HEADER_BYTES, MaxwellHeader, MaxwellSphType, PixelImap};
+pub use ir::{
+    AttrId, BindlessMeta, Block, BlockId, CbufBinding, CmpOp, Inst, InstNode, IrPassBudget,
+    IrPassWatchdog, IrProgram, IrType, MemoCache, ResourceInfo, ValueId, WatchdogReport,
+};
+
+use std::time::Instant;
+
+use crate::frontend::maxwell::lower_maxwell;
+use crate::ir::collect_resources;
+
+/// Translates a combined `[80-byte Maxwell SPH header | Maxwell SASS bundles]` stream to SPIR-V 1.3.
+pub fn translate_maxwell_to_spirv(
+    header_and_code: &[u8],
+    config: &TranslateConfig,
+) -> Result<TranslateResult, ShaderError> {
+    let header = MaxwellHeader::parse(header_and_code)?;
+    let code = header_and_code
+        .get(MAXWELL_HEADER_BYTES..)
+        .ok_or(ShaderError::TruncatedStream {
+            expected_min: MAXWELL_HEADER_BYTES,
+            actual: header_and_code.len(),
+        })?;
+    translate_maxwell_parts(&header, code, config)
+}
+
+/// Translates a parsed [`MaxwellHeader`] and Maxwell `SM_53` SASS bundle slice to SPIR-V 1.3.
+pub fn translate_maxwell_parts(
+    header: &MaxwellHeader,
+    code: &[u8],
+    config: &TranslateConfig,
+) -> Result<TranslateResult, ShaderError> {
+    let cache_key = ShaderCacheKey::compute(
+        code,
+        header.stage,
+        &header.raw,
+        config.translate_policy_bits,
+        TRANSLATOR_REVISION,
+        &config.device_caps,
+    );
+    let watchdog = IrPassWatchdog::new(config.watchdog_threshold_ms);
+    let mut watchdog_alerts = Vec::new();
+
+    let t_lower = Instant::now();
+    let mut lowered = lower_maxwell(header, code, config)?;
+    let lower_ms = u64::try_from(t_lower.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let ir_nodes = lowered.program.node_count();
+    if let Some(report) = watchdog.check(cache_key, "maxwell_lower", lower_ms, ir_nodes) {
+        watchdog_alerts.push(report);
+    }
+
+    let t_res = Instant::now();
+    let mut budget = IrPassBudget::new(config.ir_visit_budget);
+    collect_resources(&mut lowered.program, &mut budget)?;
+    let res_ms = u64::try_from(t_res.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if let Some(report) = watchdog.check(cache_key, "collect_resources", res_ms, ir_nodes) {
+        watchdog_alerts.push(report);
+    }
+
+    let t_emit = Instant::now();
+    let spirv = emit_spirv(&lowered.program, &config.device_caps)?;
+    validate_spirv_structure(&spirv)?;
+    let emit_ms = u64::try_from(t_emit.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if let Some(report) = watchdog.check(cache_key, "spirv_emit", emit_ms, ir_nodes) {
+        watchdog_alerts.push(report);
+    }
+
+    Ok(TranslateResult {
+        cache_key,
+        stage: header.stage,
+        resources: lowered.program.resources,
+        spirv,
+        stats: TranslateStats {
+            instructions_decoded: lowered.instructions_decoded,
+            ir_nodes,
+            unknown_opcodes_mitigated: lowered.unknown_opcodes_mitigated,
+            watchdog_alerts,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontend::maxwell::pack_bundles;
+
+    #[test]
+    fn translate_reports_watchdog_alerts_when_threshold_is_zero() {
+        let hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+        let mut stream = Vec::from(hdr);
+        stream.extend_from_slice(&pack_bundles(&[(0xE300u64 << 48) | (7u64 << 16)]));
+        let cfg = TranslateConfig {
+            watchdog_threshold_ms: 0,
+            ..TranslateConfig::default()
+        };
+        let res = translate_maxwell_to_spirv(&stream, &cfg).unwrap();
+        assert_eq!(res.stats.watchdog_alerts.len(), 3);
+        assert_eq!(res.stats.watchdog_alerts[0].pass_name, "maxwell_lower");
+        assert_eq!(res.stats.watchdog_alerts[1].pass_name, "collect_resources");
+        assert_eq!(res.stats.watchdog_alerts[2].pass_name, "spirv_emit");
+    }
+}

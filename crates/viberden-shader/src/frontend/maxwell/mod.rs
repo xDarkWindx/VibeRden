@@ -1,0 +1,9 @@
+//! Maxwell `SM_53` SASS frontend (bundle reader, decoder, and SSA IR lowering).
+
+pub mod bundle;
+pub mod decode;
+pub mod lower;
+
+pub use bundle::{DecodedWord, decode_bundles, pack_bundles};
+pub use decode::{MaxwellInsn, MaxwellOpcode, MaxwellPredicate, decode_instruction};
+pub use lower::{MaxwellLowerOutput, lower_maxwell};

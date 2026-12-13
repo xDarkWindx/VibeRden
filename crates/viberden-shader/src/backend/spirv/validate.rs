@@ -1,0 +1,588 @@
+//! Pure Rust structural SPIR-V binary validator (`#![forbid(unsafe_code)]`).
+//!
+//! Checks SPIR-V magic, version, schema, bound validity, instruction word alignment, required
+//! header opcodes (`OpCapability`, `OpMemoryModel`, `OpEntryPoint`), SSA unique-definition &
+//! def-before-use invariants, and basic-block termination invariants.
+
+use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
+
+use crate::contract::ShaderError;
+
+/// Standard SPIR-V binary magic number (`0x07230203`).
+pub const SPIRV_MAGIC: u32 = 0x0723_0203;
+/// SPIR-V 1.3 version word (`0x00010300`).
+pub const SPIRV_VERSION_1_3: u32 = 0x0001_0300;
+
+const OP_EXT_INST_IMPORT: u16 = 11;
+const OP_MEMORY_MODEL: u16 = 14;
+const OP_ENTRY_POINT: u16 = 15;
+const OP_CAPABILITY: u16 = 17;
+const OP_TYPE_VOID: u16 = 19;
+const OP_TYPE_BOOL: u16 = 20;
+const OP_TYPE_INT: u16 = 21;
+const OP_TYPE_FLOAT: u16 = 22;
+const OP_TYPE_VECTOR: u16 = 23;
+const OP_TYPE_ARRAY: u16 = 28;
+const OP_TYPE_STRUCT: u16 = 30;
+const OP_TYPE_POINTER: u16 = 32;
+const OP_TYPE_FUNCTION: u16 = 33;
+const OP_CONSTANT_TRUE: u16 = 41;
+const OP_CONSTANT_FALSE: u16 = 42;
+const OP_CONSTANT: u16 = 43;
+const OP_FUNCTION: u16 = 54;
+const OP_FUNCTION_END: u16 = 56;
+const OP_VARIABLE: u16 = 59;
+const OP_LOAD: u16 = 61;
+const OP_STORE: u16 = 62;
+const OP_ACCESS_CHAIN: u16 = 65;
+const OP_EXT_INST: u16 = 12;
+const OP_LABEL: u16 = 248;
+const OP_BRANCH: u16 = 249;
+const OP_BRANCH_CONDITIONAL: u16 = 250;
+const OP_KILL: u16 = 252;
+const OP_RETURN: u16 = 253;
+
+fn result_id_offset(opcode: u16) -> Option<usize> {
+    match opcode {
+        // Result ID at operand word 1 (no result type)
+        OP_EXT_INST_IMPORT | OP_TYPE_VOID | OP_TYPE_BOOL | OP_TYPE_INT | OP_TYPE_FLOAT
+        | OP_TYPE_VECTOR | OP_TYPE_ARRAY | OP_TYPE_STRUCT | OP_TYPE_POINTER | OP_TYPE_FUNCTION
+        | OP_LABEL => Some(1),
+        // Result ID at operand word 2 (after result type at word 1)
+        OP_CONSTANT_TRUE
+        | OP_CONSTANT_FALSE
+        | OP_CONSTANT
+        | OP_FUNCTION
+        | OP_VARIABLE
+        | OP_LOAD
+        | OP_ACCESS_CHAIN
+        | OP_EXT_INST
+        | 124..=200 => Some(2),
+        _ => None,
+    }
+}
+
+fn is_terminator(opcode: u16) -> bool {
+    matches!(
+        opcode,
+        OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_KILL | OP_RETURN
+    )
+}
+
+fn validate_header(words: &[u32]) -> Result<u32, ShaderError> {
+    if words.len() < 5 {
+        return Err(ShaderError::InvalidSpirv {
+            word_offset: 0,
+            reason: "SPIR-V stream shorter than 5-word header",
+        });
+    }
+    let magic = words.first().copied().unwrap_or(0);
+    if magic != SPIRV_MAGIC {
+        return Err(ShaderError::InvalidSpirv {
+            word_offset: 0,
+            reason: "invalid SPIR-V magic number",
+        });
+    }
+    let version = words.get(1).copied().unwrap_or(0);
+    if !(0x0001_0000..=0x0001_0600).contains(&version) || (version & 0xFF) != 0 {
+        return Err(ShaderError::InvalidSpirv {
+            word_offset: 1,
+            reason: "unsupported SPIR-V version",
+        });
+    }
+    let bound = words.get(3).copied().unwrap_or(0);
+    if bound < 2 {
+        return Err(ShaderError::InvalidSpirv {
+            word_offset: 3,
+            reason: "SPIR-V ID bound must be >= 2",
+        });
+    }
+    let schema = words.get(4).copied().unwrap_or(1);
+    if schema != 0 {
+        return Err(ShaderError::InvalidSpirv {
+            word_offset: 4,
+            reason: "SPIR-V schema word must be 0",
+        });
+    }
+    Ok(bound)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CfgPhase {
+    #[default]
+    TopLevel,
+    InFunction,
+    InBlock,
+    BlockTerminated,
+}
+
+#[derive(Default)]
+struct ValidateState {
+    has_capability: bool,
+    has_memory_model: bool,
+    has_entry_point: bool,
+    phase: CfgPhase,
+    defined_ids: BTreeSet<u32>,
+}
+
+impl ValidateState {
+    fn step_cfg(&mut self, opcode: u16, pos: usize) -> Result<(), ShaderError> {
+        match opcode {
+            OP_CAPABILITY => self.has_capability = true,
+            OP_MEMORY_MODEL => self.has_memory_model = true,
+            OP_ENTRY_POINT => self.has_entry_point = true,
+            OP_FUNCTION => {
+                if self.phase != CfgPhase::TopLevel {
+                    return Err(ShaderError::InvalidSpirv {
+                        word_offset: pos,
+                        reason: "nested OpFunction",
+                    });
+                }
+                self.phase = CfgPhase::InFunction;
+            }
+            OP_LABEL => match self.phase {
+                CfgPhase::TopLevel => {
+                    return Err(ShaderError::InvalidSpirv {
+                        word_offset: pos,
+                        reason: "OpLabel outside OpFunction",
+                    });
+                }
+                CfgPhase::InBlock => {
+                    return Err(ShaderError::InvalidSpirv {
+                        word_offset: pos,
+                        reason: "previous basic block missing terminator",
+                    });
+                }
+                CfgPhase::InFunction | CfgPhase::BlockTerminated => {
+                    self.phase = CfgPhase::InBlock;
+                }
+            },
+            OP_FUNCTION_END => match self.phase {
+                CfgPhase::TopLevel => {
+                    return Err(ShaderError::InvalidSpirv {
+                        word_offset: pos,
+                        reason: "OpFunctionEnd without matching OpFunction",
+                    });
+                }
+                CfgPhase::InBlock => {
+                    return Err(ShaderError::InvalidSpirv {
+                        word_offset: pos,
+                        reason: "final basic block missing terminator before OpFunctionEnd",
+                    });
+                }
+                CfgPhase::InFunction | CfgPhase::BlockTerminated => {
+                    self.phase = CfgPhase::TopLevel;
+                }
+            },
+            op if is_terminator(op) => {
+                if self.phase != CfgPhase::InBlock {
+                    return Err(ShaderError::InvalidSpirv {
+                        word_offset: pos,
+                        reason: "unexpected terminator outside active basic block",
+                    });
+                }
+                self.phase = CfgPhase::BlockTerminated;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Structurally validates a SPIR-V binary word stream without external tools.
+pub fn validate_spirv_structure(words: &[u32]) -> Result<(), ShaderError> {
+    let bound = validate_header(words)?;
+    let mut state = ValidateState::default();
+
+    let mut pos = 5usize;
+    while pos < words.len() {
+        let header = words.get(pos).copied().unwrap_or(0);
+        let Some(wc) = NonZeroUsize::new(usize::try_from(header >> 16).unwrap_or(0)) else {
+            return Err(ShaderError::InvalidSpirv {
+                word_offset: pos,
+                reason: "instruction with zero word count",
+            });
+        };
+        let word_count = wc.get();
+        let opcode = u16::try_from(header & 0xFFFF).unwrap_or(0);
+        let next_pos = pos
+            .checked_add(word_count)
+            .ok_or(ShaderError::InvalidSpirv {
+                word_offset: pos,
+                reason: "instruction length overflow",
+            })?;
+        if next_pos > words.len() {
+            return Err(ShaderError::InvalidSpirv {
+                word_offset: pos,
+                reason: "instruction extends past end of SPIR-V stream",
+            });
+        }
+
+        if let Some(res_off) = result_id_offset(opcode) {
+            let res_id = words.get(pos.saturating_add(res_off)).copied().ok_or(
+                ShaderError::InvalidSpirv {
+                    word_offset: pos,
+                    reason: "instruction missing result ID operand",
+                },
+            )?;
+            if res_id == 0 || res_id >= bound {
+                return Err(ShaderError::InvalidSpirv {
+                    word_offset: pos,
+                    reason: "result ID out of bound",
+                });
+            }
+            if !state.defined_ids.insert(res_id) {
+                return Err(ShaderError::InvalidSpirv {
+                    word_offset: pos,
+                    reason: "duplicate SSA result ID definition",
+                });
+            }
+        }
+
+        if state.phase == CfgPhase::InBlock
+            && matches!(opcode, OP_LOAD | OP_STORE | OP_ACCESS_CHAIN | 124..=200)
+        {
+            let first_val_operand = if opcode == OP_STORE { 1 } else { 3 };
+            for op_idx in first_val_operand..word_count {
+                let operand_id = words.get(pos.saturating_add(op_idx)).copied().unwrap_or(0);
+                if !state.defined_ids.contains(&operand_id) {
+                    return Err(ShaderError::InvalidSpirv {
+                        word_offset: pos,
+                        reason: "SSA operand used before definition or out of bound",
+                    });
+                }
+            }
+        }
+
+        state.step_cfg(opcode, pos)?;
+        pos = next_pos;
+    }
+
+    if state.phase != CfgPhase::TopLevel {
+        return Err(ShaderError::InvalidSpirv {
+            word_offset: pos,
+            reason: "unterminated OpFunction at end of module",
+        });
+    }
+    if !state.has_capability || !state.has_memory_model || !state.has_entry_point {
+        return Err(ShaderError::InvalidSpirv {
+            word_offset: 0,
+            reason: "missing required OpCapability, OpMemoryModel, or OpEntryPoint",
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validator_rejects_malformed_headers_and_streams() {
+        let op = |wc: u32, code: u16| (wc << 16) | u32::from(code);
+        assert!(validate_spirv_structure(&[]).is_err());
+        assert_eq!(
+            validate_spirv_structure(&[SPIRV_MAGIC, SPIRV_VERSION_1_3, 0, 2]),
+            Err(ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "SPIR-V stream shorter than 5-word header",
+            })
+        );
+        assert!(validate_spirv_structure(&[0xDEAD_BEEF, SPIRV_VERSION_1_3, 0, 2, 0]).is_err());
+        assert_eq!(
+            validate_spirv_structure(&[SPIRV_MAGIC, 0x0009_0000, 0, 2, 0]),
+            Err(ShaderError::InvalidSpirv {
+                word_offset: 1,
+                reason: "unsupported SPIR-V version",
+            })
+        );
+        assert_eq!(
+            validate_spirv_structure(&[SPIRV_MAGIC, 0x0001_0301, 0, 2, 0]),
+            Err(ShaderError::InvalidSpirv {
+                word_offset: 1,
+                reason: "unsupported SPIR-V version",
+            })
+        );
+        assert!(validate_spirv_structure(&[SPIRV_MAGIC, SPIRV_VERSION_1_3, 0, 0, 0]).is_err());
+        assert!(validate_spirv_structure(&[SPIRV_MAGIC, SPIRV_VERSION_1_3, 0, 1, 0]).is_err());
+        assert!(validate_spirv_structure(&[SPIRV_MAGIC, SPIRV_VERSION_1_3, 0, 2, 1]).is_err());
+        assert_eq!(
+            validate_spirv_structure(&[SPIRV_MAGIC, SPIRV_VERSION_1_3, 0, 2, 0]),
+            Err(ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "missing required OpCapability, OpMemoryModel, or OpEntryPoint",
+            })
+        );
+        assert!(
+            validate_spirv_structure(&[SPIRV_MAGIC, SPIRV_VERSION_1_3, 0, 2, 0, 0x0011]).is_err()
+        );
+        assert!(
+            validate_spirv_structure(&[
+                SPIRV_MAGIC,
+                SPIRV_VERSION_1_3,
+                0,
+                2,
+                0,
+                (4 << 16) | 0x0011
+            ])
+            .is_err()
+        );
+        // Missing each required header op individually (2 of 3 present)
+        assert!(
+            validate_spirv_structure(&[
+                SPIRV_MAGIC,
+                SPIRV_VERSION_1_3,
+                0,
+                2,
+                0,
+                op(3, OP_MEMORY_MODEL),
+                0,
+                1,
+                op(4, OP_ENTRY_POINT),
+                0,
+                1,
+                0x006E_6961,
+            ])
+            .is_err()
+        );
+        assert!(
+            validate_spirv_structure(&[
+                SPIRV_MAGIC,
+                SPIRV_VERSION_1_3,
+                0,
+                2,
+                0,
+                op(2, OP_CAPABILITY),
+                1,
+                op(4, OP_ENTRY_POINT),
+                0,
+                1,
+                0x006E_6961,
+            ])
+            .is_err()
+        );
+        assert!(
+            validate_spirv_structure(&[
+                SPIRV_MAGIC,
+                SPIRV_VERSION_1_3,
+                0,
+                2,
+                0,
+                op(2, OP_CAPABILITY),
+                1,
+                op(3, OP_MEMORY_MODEL),
+                0,
+                1,
+            ])
+            .is_err()
+        );
+    }
+
+    fn valid_prefix(bound: u32) -> Vec<u32> {
+        let op = |wc: u32, code: u16| (wc << 16) | u32::from(code);
+        vec![
+            SPIRV_MAGIC,
+            SPIRV_VERSION_1_3,
+            0,
+            bound,
+            0,
+            op(2, OP_CAPABILITY),
+            1,
+            op(3, OP_MEMORY_MODEL),
+            0,
+            1,
+            op(4, OP_ENTRY_POINT),
+            0,
+            3,
+            0x006E_6961,
+            op(2, OP_TYPE_VOID),
+            1,
+            op(3, OP_TYPE_FUNCTION),
+            2,
+            1,
+        ]
+    }
+
+    #[test]
+    fn validator_accepts_valid_and_rejects_ssa_violations() {
+        let op = |wc: u32, code: u16| (wc << 16) | u32::from(code);
+        let mut valid = valid_prefix(5);
+        valid.extend_from_slice(&[
+            op(5, OP_FUNCTION),
+            1,
+            3,
+            0,
+            2,
+            op(2, OP_LABEL),
+            4,
+            op(1, OP_RETURN),
+            op(1, OP_FUNCTION_END),
+        ]);
+        assert_eq!(validate_spirv_structure(&valid), Ok(()));
+
+        let mut dup = valid_prefix(5);
+        dup.extend_from_slice(&[op(2, OP_TYPE_VOID), 1]);
+        assert!(validate_spirv_structure(&dup).is_err());
+
+        let mut oob = valid_prefix(4);
+        oob.extend_from_slice(&[op(2, OP_TYPE_BOOL), 4]);
+        assert!(validate_spirv_structure(&oob).is_err());
+
+        // Minimal valid module with bound == 2 (kills bound < 2 -> bound <= 2).
+        let minimal_b2 = [
+            SPIRV_MAGIC,
+            SPIRV_VERSION_1_3,
+            0,
+            2,
+            0,
+            op(2, OP_CAPABILITY),
+            1,
+            op(3, OP_MEMORY_MODEL),
+            0,
+            1,
+            op(4, OP_ENTRY_POINT),
+            0,
+            1,
+            0x006E_6961,
+        ];
+        assert_eq!(validate_spirv_structure(&minimal_b2), Ok(()));
+
+        let mut use_before_def = valid_prefix(7);
+        use_before_def.extend_from_slice(&[
+            op(5, OP_FUNCTION),
+            1,
+            3,
+            0,
+            2,
+            op(2, OP_LABEL),
+            4,
+            op(5, 128),
+            1,
+            5,
+            6,
+            6,
+            op(1, OP_RETURN),
+            op(1, OP_FUNCTION_END),
+        ]);
+        assert!(validate_spirv_structure(&use_before_def).is_err());
+    }
+
+    #[test]
+    fn validator_rejects_bad_store_and_operand_bounds() {
+        let op = |wc: u32, code: u16| (wc << 16) | u32::from(code);
+        let bad_tails: &[&[u32]] = &[
+            &[
+                op(5, OP_FUNCTION),
+                1,
+                3,
+                0,
+                2,
+                op(2, OP_LABEL),
+                4,
+                op(3, OP_STORE),
+                6,
+                1,
+                op(1, OP_RETURN),
+                op(1, OP_FUNCTION_END),
+            ],
+            &[
+                op(5, OP_FUNCTION),
+                1,
+                3,
+                0,
+                2,
+                op(2, OP_LABEL),
+                4,
+                op(5, 128),
+                1,
+                5,
+                0,
+                1,
+                op(1, OP_RETURN),
+                op(1, OP_FUNCTION_END),
+            ],
+            &[
+                op(5, OP_FUNCTION),
+                1,
+                3,
+                0,
+                2,
+                op(2, OP_LABEL),
+                4,
+                op(5, 128),
+                1,
+                5,
+                9,
+                1,
+                op(1, OP_RETURN),
+                op(1, OP_FUNCTION_END),
+            ],
+        ];
+        for tail in bad_tails {
+            let mut words = valid_prefix(7);
+            words.extend_from_slice(tail);
+            assert!(validate_spirv_structure(&words).is_err());
+        }
+    }
+
+    #[test]
+    fn validator_rejects_cfg_phase_violations() {
+        let op = |wc: u32, code: u16| (wc << 16) | u32::from(code);
+        let bad_tails: &[&[u32]] = &[
+            &[
+                op(5, OP_FUNCTION),
+                1,
+                3,
+                0,
+                2,
+                op(5, OP_FUNCTION),
+                1,
+                4,
+                0,
+                2,
+            ],
+            &[op(2, OP_LABEL), 4],
+            &[
+                op(5, OP_FUNCTION),
+                1,
+                3,
+                0,
+                2,
+                op(2, OP_LABEL),
+                4,
+                op(2, OP_LABEL),
+                5,
+                op(1, OP_RETURN),
+                op(1, OP_FUNCTION_END),
+            ],
+            &[
+                op(5, OP_FUNCTION),
+                1,
+                3,
+                0,
+                2,
+                op(2, OP_LABEL),
+                4,
+                op(1, OP_FUNCTION_END),
+            ],
+            &[op(1, OP_FUNCTION_END)],
+            &[op(1, OP_RETURN)],
+            &[
+                op(5, OP_FUNCTION),
+                1,
+                3,
+                0,
+                2,
+                op(2, OP_LABEL),
+                4,
+                op(1, OP_RETURN),
+            ],
+        ];
+        for tail in bad_tails {
+            let mut words = valid_prefix(6);
+            words.extend_from_slice(tail);
+            assert!(validate_spirv_structure(&words).is_err());
+        }
+    }
+}

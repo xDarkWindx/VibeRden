@@ -15,6 +15,7 @@ members = [
     "crates/viberden-memory-model",
     "crates/viberden-policy",
     "crates/viberden-session",
+    "crates/viberden-shader",
     "crates/viberden-types",
     "xtask",
 ]

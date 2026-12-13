@@ -22,10 +22,12 @@ pub use aoc::{
     AOC_APPLICATION_RECORD_NOT_FOUND, AOC_MANAGER_COMMANDS, AddOnContentManager, aoc_base_title_id,
 };
 pub use applet::{
-    AllSystemAppletProxiesService, AppletNotificationFlags, AppletPerformanceMode, AppletState,
-    ApplicationFunctions, ApplicationProxy, ApplicationProxyService, CommonStateGetter,
-    DEFAULT_SESSION_ARUID, EmptyAppletSubInterface, FocusHandlingMode, FocusState, OperationMode,
-    SelfController, WindowController,
+    AUDIO_CONTROLLER_COMMANDS, AllSystemAppletProxiesService, AppletNotificationFlags,
+    AppletPerformanceMode, AppletState, ApplicationFunctions, ApplicationProxy,
+    ApplicationProxyService, AudioController, CommonStateGetter, DEFAULT_MAIN_APPLET_VOLUME,
+    DEFAULT_SESSION_ARUID, EmptyAppletSubInterface, FocusHandlingMode, FocusState,
+    LOCK_ACCESSOR_COMMANDS, LockAccessor, MAX_ALLOWED_VOLUME, MIN_ALLOWED_VOLUME, OperationMode,
+    PLATFORM_REGION_GLOBAL, SelfController, WindowController,
 };
 pub use csrng::{CSRNG_COMMANDS, CsrngService, CsrngState, DEFAULT_CSRNG_SEED};
 pub use fsp_srv::{
@@ -111,9 +113,11 @@ impl ServiceSet {
     #[must_use]
     pub fn new() -> Self {
         let vi_state = Arc::new(Mutex::new(ViState::new()));
-        let applet_state = Arc::new(Mutex::new(AppletState::with_vi_state(Arc::clone(
-            &vi_state,
-        ))));
+        let apm_state = Arc::new(Mutex::new(ApmState::new()));
+        let applet_state = Arc::new(Mutex::new(AppletState::with_shared(
+            Arc::clone(&vi_state),
+            Arc::clone(&apm_state),
+        )));
         Self {
             clock: SessionClock::new(),
             dir_tracker: Arc::new(OpenDirTracker::default()),
@@ -121,7 +125,7 @@ impl ServiceSet {
             vi_state,
             nvdrv_state: Arc::new(Mutex::new(NvDrvState::new())),
             applet_state,
-            apm_state: Arc::new(Mutex::new(ApmState::new())),
+            apm_state,
             csrng_state: Arc::new(Mutex::new(CsrngState::new())),
             system_settings_state: Arc::new(Mutex::new(SystemSettingsState::new(
                 ColorSetId::BasicBlack,
@@ -725,6 +729,8 @@ mod tests {
                 "am::IApplicationFunctions",
                 applet::APPLICATION_FUNCTIONS_COMMANDS,
             ),
+            ("am::IAudioController", applet::AUDIO_CONTROLLER_COMMANDS),
+            ("am::ILockAccessor", applet::LOCK_ACCESSOR_COMMANDS),
             ("hid::IHidServer", hid::HID_SERVER_COMMANDS),
             ("hid::IAppletResource", hid::HID_APPLET_RESOURCE_COMMANDS),
             ("apm::IManager", stubs::APM_MANAGER_COMMANDS),
@@ -987,13 +993,16 @@ mod tests {
                 applet::APPLICATION_FUNCTIONS_COMMANDS,
             ),
             (
-                Box::new(EmptyAppletSubInterface::new(
-                    "appletOE",
-                    "am::IAudioController",
-                )),
+                Box::new(AudioController::new("appletOE", Arc::clone(&applet_state))),
                 "appletOE",
                 "am::IAudioController",
-                &[],
+                applet::AUDIO_CONTROLLER_COMMANDS,
+            ),
+            (
+                Box::new(LockAccessor::new("appletOE")),
+                "appletOE",
+                "am::ILockAccessor",
+                applet::LOCK_ACCESSOR_COMMANDS,
             ),
             (
                 Box::new(HidServer::new()),

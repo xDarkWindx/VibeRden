@@ -23,10 +23,20 @@ use crate::ipc::{
     ServiceHandler,
 };
 use crate::result::ResultCode;
+use crate::services::set::LANG_EN_US;
+use crate::services::stubs::ApmState;
 use crate::services::vi::{DEFAULT_DISPLAY_ID, DisplayResolution, ViState};
 
 /// Default deterministic Applet Resource User ID (`ARUID`) assigned per session.
 pub const DEFAULT_SESSION_ARUID: u64 = 1;
+/// Minimum allowed applet master volume (`0.0`, 0%).
+pub const MIN_ALLOWED_VOLUME: f32 = 0.0;
+/// Maximum allowed applet master volume (`1.0`, 100%).
+pub const MAX_ALLOWED_VOLUME: f32 = 1.0;
+/// Default main applet expected master volume (`0.25`, matching Horizon OS `IAudioController`).
+pub const DEFAULT_MAIN_APPLET_VOLUME: f32 = 0.25;
+/// Horizon OS `Set::PlatformRegion::Global` (`1`, `i32` wire value).
+pub const PLATFORM_REGION_GLOBAL: i32 = 1;
 
 /// Horizon OS applet operation mode (`ICommonStateGetter::GetOperationMode`).
 #[repr(u8)]
@@ -104,8 +114,36 @@ pub struct AppletState {
     pub running_notified: bool,
     /// Pending applet messages returned by `ICommonStateGetter::ReceiveMessage`.
     pub message_queue: VecDeque<u32>,
+    /// Whether VR mode is enabled (`ICommonStateGetter::IsVrModeEnabled` / `SetVrModeEnabled`).
+    pub vr_mode_enabled: bool,
+    /// Idle-time detection extension (`0` = Disabled, `1` = Extended, `2` = ExtendedUnsafe).
+    pub idle_time_detection_extension: u32,
+    /// Whether auto-sleep is disabled (`ISelfController::SetAutoSleepDisabled`).
+    pub auto_sleep_disabled: bool,
+    /// Expected master volume for the main applet (`0.0..=1.0`).
+    pub main_applet_volume: f32,
+    /// Expected master volume for library applets (`0.0..=1.0`).
+    pub library_applet_volume: f32,
+    /// Transparent volume rate (`0.0..=1.0`).
+    pub transparent_volume_rate: f32,
+    /// Last volume transition fade duration in nanoseconds (`ChangeMainAppletMasterVolume`).
+    pub volume_fade_time_ns: i64,
+    /// Desired application language code returned by `IApplicationFunctions::GetDesiredLanguage`.
+    pub desired_language: u64,
+    /// Previous program index returned by `IApplicationFunctions::GetPreviousProgramIndex`.
+    pub previous_program_index: i32,
+    /// LIFO user-channel storage stack (`UnpopToUserChannel` / `PopLaunchParameter` / `ClearUserChannel`).
+    pub user_channel: Vec<Vec<u8>>,
+    /// LIFO preselected-user launch parameter stack.
+    pub preselected_user_channel: Vec<Vec<u8>>,
+    /// LIFO friend-invitation storage channel.
+    pub friend_invitation_channel: Vec<Vec<u8>>,
+    /// LIFO notification storage channel.
+    pub notification_channel: Vec<Vec<u8>>,
     /// Shared per-session display state used by `ISelfController::CreateManagedDisplayLayer`.
     pub vi_state: Arc<Mutex<ViState>>,
+    /// Shared per-session APM state updated by `ICommonStateGetter::SetCpuBoostMode`.
+    pub apm_state: Arc<Mutex<ApmState>>,
 }
 
 impl Default for AppletState {
@@ -116,15 +154,27 @@ impl Default for AppletState {
 
 impl AppletState {
     /// Creates a deterministic default [`AppletState`] (`Handheld`, `Normal`, `InFocus`) with a
-    /// fresh [`ViState`].
+    /// fresh [`ViState`] and [`ApmState`].
     #[must_use]
     pub fn new() -> Self {
-        Self::with_vi_state(Arc::new(Mutex::new(ViState::new())))
+        Self::with_shared(
+            Arc::new(Mutex::new(ViState::new())),
+            Arc::new(Mutex::new(ApmState::new())),
+        )
     }
 
     /// Creates a deterministic default [`AppletState`] sharing `vi_state` with `vi:*` services.
     #[must_use]
-    pub const fn with_vi_state(vi_state: Arc<Mutex<ViState>>) -> Self {
+    pub fn with_vi_state(vi_state: Arc<Mutex<ViState>>) -> Self {
+        Self::with_shared(vi_state, Arc::new(Mutex::new(ApmState::new())))
+    }
+
+    /// Creates a deterministic default [`AppletState`] sharing `vi_state` and `apm_state`.
+    #[must_use]
+    pub const fn with_shared(
+        vi_state: Arc<Mutex<ViState>>,
+        apm_state: Arc<Mutex<ApmState>>,
+    ) -> Self {
         Self {
             aruid: DEFAULT_SESSION_ARUID,
             operation_mode: OperationMode::Handheld,
@@ -143,7 +193,21 @@ impl AppletState {
             foreground_rights_acquired: false,
             running_notified: false,
             message_queue: VecDeque::new(),
+            vr_mode_enabled: false,
+            idle_time_detection_extension: 0,
+            auto_sleep_disabled: false,
+            main_applet_volume: DEFAULT_MAIN_APPLET_VOLUME,
+            library_applet_volume: MAX_ALLOWED_VOLUME,
+            transparent_volume_rate: MIN_ALLOWED_VOLUME,
+            volume_fade_time_ns: 0,
+            desired_language: LANG_EN_US,
+            previous_program_index: -1,
+            user_channel: Vec::new(),
+            preselected_user_channel: Vec::new(),
+            friend_invitation_channel: Vec::new(),
+            notification_channel: Vec::new(),
             vi_state,
+            apm_state,
         }
     }
 
@@ -151,6 +215,12 @@ impl AppletState {
     #[must_use]
     pub fn vi_state(&self) -> Arc<Mutex<ViState>> {
         Arc::clone(&self.vi_state)
+    }
+
+    /// Returns a cloned handle to the shared per-session [`ApmState`].
+    #[must_use]
+    pub fn apm_state(&self) -> Arc<Mutex<ApmState>> {
+        Arc::clone(&self.apm_state)
     }
 }
 
@@ -254,13 +324,116 @@ pub const COMMON_STATE_GETTER_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 8,
+        name: "GetBootMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 9,
         name: "GetCurrentFocusState",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 30,
+        name: "GetHomeButtonReaderLockAccessor",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 31,
+        name: "GetReaderLockAccessorEx",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 32,
+        name: "GetWriterLockAccessorEx",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 50,
+        name: "IsVrModeEnabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 51,
+        name: "SetVrModeEnabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 55,
+        name: "IsInControllerFirmwareUpdateSection",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 60,
         name: "GetDefaultDisplayResolution",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 61,
+        name: "GetDefaultDisplayResolutionChangeEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 66,
+        name: "SetCpuBoostMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 300,
+        name: "GetSettingsPlatformRegion",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `am::ILockAccessor`.
+pub const LOCK_ACCESSOR_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "TryLock",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "Unlock",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "GetEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 4,
+        name: "IsLocked",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `am::IAudioController`.
+pub const AUDIO_CONTROLLER_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "SetExpectedMasterVolume",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "GetMainAppletExpectedMasterVolume",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "GetLibraryAppletExpectedMasterVolume",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "ChangeMainAppletMasterVolume",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 4,
+        name: "SetTransparentVolumeRate",
         status: ServiceCmdStatus::Implemented,
     },
 ];
@@ -290,6 +463,26 @@ pub const SELF_CONTROLLER_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 40,
         name: "CreateManagedDisplayLayer",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 62,
+        name: "SetIdleTimeDetectionExtension",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 63,
+        name: "GetIdleTimeDetectionExtension",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 68,
+        name: "SetAutoSleepDisabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 69,
+        name: "IsAutoSleepDisabled",
         status: ServiceCmdStatus::Implemented,
     },
 ];
@@ -514,10 +707,7 @@ impl ServiceHandler for ApplicationProxy {
             )),
             1 => Box::new(SelfController::new(self.service, Arc::clone(&self.state))),
             2 => Box::new(WindowController::new(self.service, Arc::clone(&self.state))),
-            3 => Box::new(EmptyAppletSubInterface::new(
-                self.service,
-                "am::IAudioController",
-            )),
+            3 => Box::new(AudioController::new(self.service, Arc::clone(&self.state))),
             4 => Box::new(EmptyAppletSubInterface::new(
                 self.service,
                 "am::IDisplayController",
@@ -550,12 +740,13 @@ impl ServiceHandler for ApplicationProxy {
     }
 }
 
-/// Horizon OS `am::ICommonStateGetter` sub-interface owning a persistent `KEvent`.
+/// Horizon OS `am::ICommonStateGetter` sub-interface owning persistent `KEvent`s.
 #[derive(Debug)]
 pub struct CommonStateGetter {
     service: &'static str,
     state: Arc<Mutex<AppletState>>,
     event_handle: Option<KernelObjectHandle>,
+    resolution_change_event: Option<KernelObjectHandle>,
 }
 
 impl CommonStateGetter {
@@ -566,16 +757,20 @@ impl CommonStateGetter {
             service,
             state,
             event_handle: None,
+            resolution_change_event: None,
         }
     }
 
-    fn handle_get_event_handle(&mut self, ctx: &mut IpcContext<'_>) -> IpcResponse {
-        let obj_h = if let Some(existing) = self.event_handle {
+    fn get_or_create_event(
+        slot: &mut Option<KernelObjectHandle>,
+        ctx: &mut IpcContext<'_>,
+    ) -> IpcResponse {
+        let obj_h = if let Some(existing) = *slot {
             existing
         } else {
             match ctx.create_owned_event(false) {
                 Ok(h) => {
-                    self.event_handle = Some(h);
+                    *slot = Some(h);
                     h
                 }
                 Err(rc) => return IpcResponse::err(rc),
@@ -607,7 +802,7 @@ impl ServiceHandler for CommonStateGetter {
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
-            0 => self.handle_get_event_handle(ctx),
+            0 => Self::get_or_create_event(&mut self.event_handle, ctx),
             1 => {
                 let Ok(mut guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
@@ -629,12 +824,55 @@ impl ServiceHandler for CommonStateGetter {
                 };
                 IpcResponse::ok_raw((guard.performance_mode as i32).to_le_bytes().to_vec())
             }
+            8 => IpcResponse::ok_raw(vec![0]),
             9 => {
                 let Ok(guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
                 IpcResponse::ok_raw(vec![guard.focus_state as u8])
             }
+            30 => IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: Vec::new(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::Interface(Box::new(LockAccessor::new(
+                    self.service,
+                )))],
+                always_move_handles: false,
+            },
+            31 | 32 => {
+                if read_u32_le(req.raw_in, 0).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::Interface(Box::new(LockAccessor::new(
+                        self.service,
+                    )))],
+                    always_move_handles: false,
+                }
+            }
+            50 => {
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                IpcResponse::ok_raw(vec![u8::from(guard.vr_mode_enabled)])
+            }
+            51 => {
+                let Some(&enabled) = req.raw_in.first() else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.vr_mode_enabled = enabled != 0;
+                IpcResponse::ok()
+            }
+            55 => IpcResponse::ok_raw(vec![0]),
             60 => {
                 let Ok(guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
@@ -654,6 +892,26 @@ impl ServiceHandler for CommonStateGetter {
                 raw_out.extend_from_slice(&height.to_le_bytes());
                 IpcResponse::ok_raw(raw_out)
             }
+            61 => Self::get_or_create_event(&mut self.resolution_change_event, ctx),
+            66 => {
+                let Some(mode) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let apm_state = {
+                    let Ok(guard) = self.state.lock() else {
+                        return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                    };
+                    guard.apm_state()
+                };
+                let Ok(mut apm_guard) = apm_state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                match apm_guard.set_cpu_boost_mode(mode) {
+                    Ok(()) => IpcResponse::ok(),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            300 => IpcResponse::ok_raw(PLATFORM_REGION_GLOBAL.to_le_bytes().to_vec()),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -664,6 +922,215 @@ impl ServiceHandler for CommonStateGetter {
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
         if let Some(obj_h) = self.event_handle.take() {
             let _ = ctx.release_service_ref(obj_h);
+        }
+        if let Some(obj_h) = self.resolution_change_event.take() {
+            let _ = ctx.release_service_ref(obj_h);
+        }
+    }
+}
+
+/// Horizon OS `am::ILockAccessor` sub-interface.
+///
+/// The owned `KEvent` is signaled while unlocked (free) and cleared while locked.
+#[derive(Debug)]
+pub struct LockAccessor {
+    service: &'static str,
+    locked: bool,
+    event_handle: Option<KernelObjectHandle>,
+}
+
+impl LockAccessor {
+    /// Creates an unlocked `am::ILockAccessor`.
+    #[must_use]
+    pub const fn new(service: &'static str) -> Self {
+        Self {
+            service,
+            locked: false,
+            event_handle: None,
+        }
+    }
+
+    fn ensure_event(&mut self, ctx: &mut IpcContext<'_>) -> Result<KernelObjectHandle, ResultCode> {
+        if let Some(existing) = self.event_handle {
+            return Ok(existing);
+        }
+        let h = ctx.create_owned_event(!self.locked)?;
+        self.event_handle = Some(h);
+        Ok(h)
+    }
+}
+
+impl ServiceHandler for LockAccessor {
+    fn service_name(&self) -> &'static str {
+        self.service
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "am::ILockAccessor"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        LOCK_ACCESSOR_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            1 => {
+                let Some(&return_handle) = req.raw_in.first() else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let ev = match self.ensure_event(ctx) {
+                    Ok(h) => h,
+                    Err(rc) => return IpcResponse::err(rc),
+                };
+                let acquired = if self.locked {
+                    false
+                } else {
+                    self.locked = true;
+                    let _ = ctx.clear_event(ev);
+                    true
+                };
+                let out_objects = if return_handle != 0 {
+                    vec![OutObject::CopyHandle(ev)]
+                } else {
+                    Vec::new()
+                };
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: vec![u8::from(acquired)],
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects,
+                    always_move_handles: false,
+                }
+            }
+            2 => {
+                self.locked = false;
+                if let Some(ev) = self.event_handle {
+                    let _ = ctx.signal_event(ev);
+                }
+                IpcResponse::ok()
+            }
+            3 => {
+                let ev = match self.ensure_event(ctx) {
+                    Ok(h) => h,
+                    Err(rc) => return IpcResponse::err(rc),
+                };
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::CopyHandle(ev)],
+                    always_move_handles: false,
+                }
+            }
+            4 => IpcResponse::ok_raw(vec![u8::from(self.locked)]),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        if let Some(ev) = self.event_handle.take() {
+            let _ = ctx.release_service_ref(ev);
+        }
+    }
+}
+
+/// Horizon OS `am::IAudioController` sub-interface.
+#[derive(Debug)]
+pub struct AudioController {
+    service: &'static str,
+    state: Arc<Mutex<AppletState>>,
+}
+
+impl AudioController {
+    /// Creates an `am::IAudioController` bound to `state`.
+    #[must_use]
+    pub const fn new(service: &'static str, state: Arc<Mutex<AppletState>>) -> Self {
+        Self { service, state }
+    }
+}
+
+impl ServiceHandler for AudioController {
+    fn service_name(&self) -> &'static str {
+        self.service
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "am::IAudioController"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        AUDIO_CONTROLLER_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => {
+                let (Some(main_vol), Some(lib_vol)) =
+                    (read_f32_le(req.raw_in, 0), read_f32_le(req.raw_in, 4))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if !main_vol.is_finite() || !lib_vol.is_finite() {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_ARGUMENT);
+                }
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.main_applet_volume = main_vol.clamp(MIN_ALLOWED_VOLUME, MAX_ALLOWED_VOLUME);
+                guard.library_applet_volume = lib_vol.clamp(MIN_ALLOWED_VOLUME, MAX_ALLOWED_VOLUME);
+                IpcResponse::ok()
+            }
+            1 => {
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                IpcResponse::ok_raw(guard.main_applet_volume.to_le_bytes().to_vec())
+            }
+            2 => {
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                IpcResponse::ok_raw(guard.library_applet_volume.to_le_bytes().to_vec())
+            }
+            3 => {
+                let (Some(vol), Some(fade_ns)) =
+                    (read_f32_le(req.raw_in, 0), read_i64_le(req.raw_in, 8))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if !vol.is_finite() {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_ARGUMENT);
+                }
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.main_applet_volume = vol.clamp(MIN_ALLOWED_VOLUME, MAX_ALLOWED_VOLUME);
+                guard.volume_fade_time_ns = fade_ns;
+                IpcResponse::ok()
+            }
+            4 => {
+                let Some(rate) = read_f32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if !rate.is_finite() {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_ARGUMENT);
+                }
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.transparent_volume_rate = rate.clamp(MIN_ALLOWED_VOLUME, MAX_ALLOWED_VOLUME);
+                IpcResponse::ok()
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
         }
     }
 }
@@ -767,6 +1234,41 @@ impl ServiceHandler for SelfController {
                 };
                 self.created_layers.push(layer_id);
                 IpcResponse::ok_raw(layer_id.to_le_bytes().to_vec())
+            }
+            62 => {
+                let Some(ext) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if ext > 2 {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+                }
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.idle_time_detection_extension = ext;
+                IpcResponse::ok()
+            }
+            63 => {
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                IpcResponse::ok_raw(guard.idle_time_detection_extension.to_le_bytes().to_vec())
+            }
+            68 => {
+                let Some(&disabled) = req.raw_in.first() else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.auto_sleep_disabled = disabled != 0;
+                IpcResponse::ok()
+            }
+            69 => {
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                IpcResponse::ok_raw(vec![u8::from(guard.auto_sleep_disabled)])
             }
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
@@ -927,6 +1429,20 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     let slice = bytes.get(offset..end)?;
     let arr: [u8; 4] = slice.try_into().ok()?;
     Some(u32::from_le_bytes(arr))
+}
+
+fn read_f32_le(bytes: &[u8], offset: usize) -> Option<f32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(f32::from_le_bytes(arr))
+}
+
+fn read_i64_le(bytes: &[u8], offset: usize) -> Option<i64> {
+    let end = offset.checked_add(8)?;
+    let slice = bytes.get(offset..end)?;
+    let arr: [u8; 8] = slice.try_into().ok()?;
+    Some(i64::from_le_bytes(arr))
 }
 
 #[cfg(test)]
@@ -1532,8 +2048,9 @@ mod tests {
             assert!(guard.running_notified);
         }
 
-        // Verify empty-table sub-interfaces (11 LibraryAppletCreator, 3 Audio, 4 Display, 1000 Debug).
-        for sub_id in [lac_id, audio_id, disp_id, dbg_id] {
+        // Verify remaining empty-table sub-interfaces (4 Display, 1000 Debug) and unimplemented
+        // LibraryAppletCreator cmd 0; AudioController cmd 99 is unimplemented.
+        for sub_id in [lac_id, disp_id, dbg_id] {
             let call_resp = send_domain(
                 &mut router,
                 &mut kernel,
@@ -1544,6 +2061,22 @@ mod tests {
             );
             assert_eq!(call_resp.result, ResultCode::KERNEL_NOT_IMPLEMENTED);
         }
+        let audio_unk = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            oe_sess,
+            &mut mem,
+            &build_domain_req(
+                false,
+                &[],
+                CmifDomainCommand::SendMessage,
+                audio_id,
+                99,
+                &[],
+            ),
+        );
+        assert_eq!(audio_unk.result, ResultCode::KERNEL_NOT_IMPLEMENTED);
 
         // Closing guest handle + CloseVirtualHandle on csg_id releases service ref and frees KEvent slot.
         let _ = kernel.dispatch_svc(
@@ -1898,5 +2431,666 @@ mod tests {
         router.reclaim_session(&mut kernel, sc_sess);
         assert_eq!(vi_state.lock().expect("lock").layer_count(), 0);
         assert_eq!(vi_state.lock().expect("lock").binder_count(), 0);
+    }
+
+    #[test]
+    fn common_state_getter_cpu_boost_mode_updates_shared_apm_state_and_misc_state_cmds() {
+        use crate::services::ServiceSet;
+        use crate::services::stubs::{
+            DEFAULT_NORMAL_PERF_CONFIG, PERF_CONFIG_FAST_LOAD, PERF_CONFIG_PARTIAL,
+        };
+        use crate::services::test_harness::resolve_move_session;
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let service_set = ServiceSet::new();
+        service_set
+            .register_into(router.registry_mut())
+            .expect("register defaults");
+        let mut mem = MockGuestMem::new();
+
+        let (_gh_oe, oe_sess) = open_direct_session(&mut kernel, &mut router, "appletOE");
+        let (_gh_apm, apm_sys_sess) = open_direct_session(&mut kernel, &mut router, "apm:sys");
+
+        // OpenApplicationProxy -> GetCommonStateGetter (0).
+        let proxy_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            oe_sess,
+            &mut mem,
+            &build_cmif_req(
+                true,
+                &[PSEUDO_HANDLE_CURRENT_PROCESS],
+                &[],
+                &[],
+                &[],
+                &[],
+                0,
+                &[0u8; 8],
+            ),
+        );
+        let proxy_sess = resolve_move_session(&kernel, proxy_resp.move_handles[0]);
+        let csg_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        let csg_sess = resolve_move_session(&kernel, csg_resp.move_handles[0]);
+
+        // SetCpuBoostMode(FastLoad = 1) -> apm:sys GetCurrentPerformanceConfiguration = Config13.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                csg_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 66, &1_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let cfg1 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            apm_sys_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 7, &[]),
+        );
+        assert_eq!(
+            u32::from_le_bytes(cfg1.raw_out[..4].try_into().expect("u32")),
+            PERF_CONFIG_FAST_LOAD
+        );
+
+        // SetCpuBoostMode(Partial = 2) -> Config15; Normal (0) -> Config7; invalid (9) rejected.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                csg_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 66, &2_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let cfg2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            apm_sys_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 7, &[]),
+        );
+        assert_eq!(
+            u32::from_le_bytes(cfg2.raw_out[..4].try_into().expect("u32")),
+            PERF_CONFIG_PARTIAL
+        );
+
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                csg_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 66, &0_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let cfg0 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            apm_sys_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 7, &[]),
+        );
+        assert_eq!(
+            u32::from_le_bytes(cfg0.raw_out[..4].try_into().expect("u32")),
+            DEFAULT_NORMAL_PERF_CONFIG
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                csg_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 66, &9_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_ENUM_VALUE
+        );
+
+        // GetBootMode (8) -> Normal (0), IsInControllerFirmwareUpdateSection (55) -> false (0),
+        // GetSettingsPlatformRegion (300) -> Global (1).
+        let boot = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            csg_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 8, &[]),
+        );
+        assert_eq!(boot.result, ResultCode::SUCCESS);
+        assert_eq!(boot.raw_out[0], 0);
+
+        let fw = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            csg_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 55, &[]),
+        );
+        assert_eq!(fw.result, ResultCode::SUCCESS);
+        assert_eq!(fw.raw_out[0], 0);
+
+        let region = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            csg_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 300, &[]),
+        );
+        assert_eq!(region.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i32::from_le_bytes(region.raw_out[..4].try_into().expect("i32")),
+            PLATFORM_REGION_GLOBAL
+        );
+
+        // IsVrModeEnabled (50) / SetVrModeEnabled (51).
+        let vr0 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            csg_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 50, &[]),
+        );
+        assert_eq!(vr0.raw_out[0], 0);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                csg_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 51, &[1u8]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let vr1 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            csg_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 50, &[]),
+        );
+        assert_eq!(vr1.raw_out[0], 1);
+
+        // GetDefaultDisplayResolutionChangeEvent (61) owns a persistent KEvent released in on_close.
+        let ev1 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            csg_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 61, &[]),
+        );
+        let ev2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            csg_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 61, &[]),
+        );
+        let ResolvedHandle::Object(o1) = kernel
+            .handle_table()
+            .resolve(ev1.copy_handles[0])
+            .expect("ev1")
+        else {
+            panic!("expected event");
+        };
+        let ResolvedHandle::Object(o2) = kernel
+            .handle_table()
+            .resolve(ev2.copy_handles[0])
+            .expect("ev2")
+        else {
+            panic!("expected event");
+        };
+        assert_eq!(o1, o2);
+        assert_eq!(kernel.service_ref_count(o1), 1);
+        router.reclaim_session(&mut kernel, csg_sess);
+        assert_eq!(kernel.service_ref_count(o1), 0);
+    }
+
+    #[test]
+    fn lock_accessor_self_controller_and_audio_controller_state_transitions() {
+        use crate::services::test_harness::resolve_move_session;
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let state = Arc::new(Mutex::new(AppletState::new()));
+        let s = Arc::clone(&state);
+        router
+            .registry_mut()
+            .register("appletOE", move || {
+                Box::new(ApplicationProxyService::with_state(Arc::clone(&s)))
+            })
+            .expect("register appletOE");
+        let mut mem = MockGuestMem::new();
+        let (_gh_oe, oe_sess) = open_direct_session(&mut kernel, &mut router, "appletOE");
+        let proxy_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            oe_sess,
+            &mut mem,
+            &build_cmif_req(
+                true,
+                &[PSEUDO_HANDLE_CURRENT_PROCESS],
+                &[],
+                &[],
+                &[],
+                &[],
+                0,
+                &[0u8; 8],
+            ),
+        );
+        let proxy_sess = resolve_move_session(&kernel, proxy_resp.move_handles[0]);
+
+        // 1. ILockAccessor via GetHomeButtonReaderLockAccessor (30), GetReaderLockAccessorEx (31),
+        //    and GetWriterLockAccessorEx (32).
+        let csg_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        let csg_sess = resolve_move_session(&kernel, csg_resp.move_handles[0]);
+        let lock30_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            csg_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 30, &[]),
+        );
+        let lock30 = resolve_move_session(&kernel, lock30_resp.move_handles[0]);
+        let lock31 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            csg_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 31, &1_u32.to_le_bytes()),
+        );
+        assert_eq!(lock31.result, ResultCode::SUCCESS);
+        let lock32 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            csg_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 32, &2_u32.to_le_bytes()),
+        );
+        assert_eq!(lock32.result, ResultCode::SUCCESS);
+
+        // Initially unlocked -> IsLocked=false, GetEvent returns signaled KEvent.
+        let is_locked0 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            lock30,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
+        );
+        assert_eq!(is_locked0.raw_out[0], 0);
+        let ev_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            lock30,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &[]),
+        );
+        let ResolvedHandle::Object(ev_obj) = kernel
+            .handle_table()
+            .resolve(ev_resp.copy_handles[0])
+            .expect("ev")
+        else {
+            panic!("expected event");
+        };
+        assert_eq!(
+            kernel.objects().get(ev_obj).unwrap().is_signaled(),
+            Some(true)
+        );
+
+        // TryLock(return_handle=1) acquires lock, returns true + handle, and clears event.
+        let tl1 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            lock30,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[1u8]),
+        );
+        assert_eq!(tl1.result, ResultCode::SUCCESS);
+        assert_eq!(tl1.raw_out[0], 1);
+        assert_eq!(tl1.copy_handles.len(), 1);
+        assert_eq!(
+            kernel.objects().get(ev_obj).unwrap().is_signaled(),
+            Some(false)
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                lock30,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
+            )
+            .raw_out[0],
+            1
+        );
+
+        // Second TryLock(return_handle=0) returns false and no handle.
+        let tl2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            lock30,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[0u8]),
+        );
+        assert_eq!(tl2.raw_out[0], 0);
+        assert!(tl2.copy_handles.is_empty());
+
+        // Unlock re-signals event and clears locked flag; on_close releases service ref.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                lock30,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            kernel.objects().get(ev_obj).unwrap().is_signaled(),
+            Some(true)
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                lock30,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
+            )
+            .raw_out[0],
+            0
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                lock30,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 99, &[]),
+            )
+            .result,
+            ResultCode::KERNEL_NOT_IMPLEMENTED
+        );
+        router.reclaim_session(&mut kernel, lock30);
+        assert_eq!(kernel.service_ref_count(ev_obj), 0);
+
+        // 2. ISelfController idle-time extension (62/63) and auto-sleep disabled (68/69).
+        let sc_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+        );
+        let sc_sess = resolve_move_session(&kernel, sc_resp.move_handles[0]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sc_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 62, &2_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let idle = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sc_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 63, &[]),
+        );
+        assert_eq!(
+            u32::from_le_bytes(idle.raw_out[..4].try_into().expect("u32")),
+            2
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sc_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 62, &3_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_ENUM_VALUE
+        );
+
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sc_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 69, &[]),
+            )
+            .raw_out[0],
+            0
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sc_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 68, &[1u8]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sc_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 69, &[]),
+            )
+            .raw_out[0],
+            1
+        );
+
+        // 3. IAudioController (cmds 0..=4) persistence, clamping, and NaN rejection.
+        let audio_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &[]),
+        );
+        let audio_sess = resolve_move_session(&kernel, audio_resp.move_handles[0]);
+        let mut vol_in = Vec::new();
+        vol_in.extend_from_slice(&1.5_f32.to_le_bytes()); // clamped to 1.0
+        vol_in.extend_from_slice(&(-0.5_f32).to_le_bytes()); // clamped to 0.0
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                audio_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &vol_in),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let mv = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            audio_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+        );
+        assert_eq!(
+            f32::from_le_bytes(mv.raw_out[..4].try_into().expect("f32")).to_bits(),
+            1.0_f32.to_bits()
+        );
+        let lv = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            audio_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
+        );
+        assert_eq!(
+            f32::from_le_bytes(lv.raw_out[..4].try_into().expect("f32")).to_bits(),
+            0.0_f32.to_bits()
+        );
+
+        let mut chg_in = [0u8; 16];
+        chg_in[0..4].copy_from_slice(&0.5_f32.to_le_bytes());
+        chg_in[8..16].copy_from_slice(&50_i64.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                audio_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &chg_in),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let mv2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            audio_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+        );
+        assert_eq!(
+            f32::from_le_bytes(mv2.raw_out[..4].try_into().expect("f32")).to_bits(),
+            0.5_f32.to_bits()
+        );
+        assert_eq!(state.lock().expect("lock").volume_fade_time_ns, 50);
+
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                audio_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &0.75_f32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            state
+                .lock()
+                .expect("lock")
+                .transparent_volume_rate
+                .to_bits(),
+            0.75_f32.to_bits()
+        );
+
+        // NaN rejected on all volume setters.
+        let mut nan_pair = Vec::new();
+        nan_pair.extend_from_slice(&f32::NAN.to_le_bytes());
+        nan_pair.extend_from_slice(&0.5_f32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                audio_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &nan_pair),
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_ARGUMENT
+        );
+        let mut nan_chg = [0u8; 16];
+        nan_chg[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                audio_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &nan_chg),
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                audio_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &f32::NAN.to_le_bytes()),
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_ARGUMENT
+        );
     }
 }

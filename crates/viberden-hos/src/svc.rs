@@ -871,6 +871,12 @@ impl KernelState {
         self.process_id
     }
 
+    /// Returns the configured guest program identifier (`TitleId`).
+    #[must_use]
+    pub const fn program_id(&self) -> TitleId {
+        self.program_id
+    }
+
     /// Returns the earliest pending timer deadline among sleeping and timed-waiting threads.
     #[must_use]
     pub fn next_wake_tick(&self) -> Option<u64> {
@@ -921,6 +927,11 @@ impl KernelState {
     /// blocked in `WaitSynchronization` on it.
     pub fn signal_event_object(&mut self, handle: KernelObjectHandle) -> Result<(), ResultCode> {
         self.scheduler.signal_event(&mut self.objects, handle)
+    }
+
+    /// Clears the signaled state of a [`KEvent`] kernel object by internal handle.
+    pub fn clear_event_object(&mut self, handle: KernelObjectHandle) -> Result<(), ResultCode> {
+        self.scheduler.clear_event(&mut self.objects, handle)
     }
 
     /// Creates a new unowned/transferred [`KSharedMemory`] kernel object in the object store

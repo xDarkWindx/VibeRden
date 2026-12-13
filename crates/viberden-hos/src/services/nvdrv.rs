@@ -305,6 +305,12 @@ impl NvMapTable {
         Ok(id)
     }
 
+    fn can_pin(&self, id: u32, extra: u32) -> bool {
+        self.handles
+            .get(&id)
+            .is_some_and(|h| h.pins.checked_add(extra).is_some())
+    }
+
     fn pin(&mut self, id: u32) -> Option<u64> {
         let h = self.handles.get_mut(&id)?;
         h.pins = h.pins.saturating_add(1);
@@ -514,43 +520,58 @@ impl GpuVaAllocator {
         true
     }
 
-    fn free(&mut self, page_offset: u32, pages: u32) {
+    fn free(&mut self, page_offset: u32, pages: u32) -> bool {
         if pages == 0 {
-            return;
+            return false;
         }
         let Some(req_end) = page_offset.checked_add(pages) else {
-            return;
+            return false;
         };
+        if page_offset < self.start_page || req_end > self.limit_page {
+            return false;
+        }
+        if self
+            .free_ranges
+            .iter()
+            .any(|&(begin, end)| page_offset < end && begin < req_end)
+        {
+            return false;
+        }
         self.free_ranges.push((page_offset, req_end));
         self.free_ranges.sort_unstable_by_key(|&(begin, _)| begin);
 
         let mut merged: Vec<(u32, u32)> = Vec::with_capacity(self.free_ranges.len());
         for (begin, end) in self.free_ranges.drain(..) {
             if let Some(last) = merged.last_mut()
-                && begin <= last.1
+                && begin == last.1
             {
-                last.1 = last.1.max(end);
+                last.1 = end;
                 continue;
             }
             merged.push((begin, end));
         }
         self.free_ranges = merged;
+        true
     }
 }
 
 #[derive(Debug, Clone)]
 struct AsAllocation {
-    mappings: Vec<u64>,
     size: u64,
     page_size: u32,
     sparse: bool,
     big_pages: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MappingSource {
+    MapBufferEx,
+    SparseRemap,
+}
+
 #[derive(Debug, Clone)]
 struct AsMapping {
     handle: u32,
-    #[expect(dead_code, reason = "retained for GPU memory table wiring in Wave 5+")]
     guest_va: u64,
     gpu_va: u64,
     size: u64,
@@ -558,6 +579,7 @@ struct AsMapping {
     big_page: bool,
     #[expect(dead_code, reason = "retained for sparse unmap state tracking")]
     sparse_alloc: bool,
+    source: MappingSource,
 }
 
 #[derive(Debug, Clone)]
@@ -572,6 +594,22 @@ struct NvHostAsGpuState {
     big_page_allocator: Option<GpuVaAllocator>,
     allocation_map: BTreeMap<u64, AsAllocation>,
     mapping_map: BTreeMap<u64, AsMapping>,
+}
+
+impl NvHostAsGpuState {
+    fn has_overlap(&self, va: u64, end: u64) -> bool {
+        if let Some((_, prev)) = self.mapping_map.range(..va).next_back()
+            && prev.gpu_va.saturating_add(prev.size) > va
+        {
+            return true;
+        }
+        if let Some((&next_va, _)) = self.mapping_map.range(va..).next()
+            && next_va < end
+        {
+            return true;
+        }
+        false
+    }
 }
 
 impl Default for NvHostAsGpuState {
@@ -1538,7 +1576,6 @@ impl NvDrvState {
             as_gpu.allocation_map.insert(
                 assigned_offset,
                 AsAllocation {
-                    mappings: Vec::new(),
                     size,
                     page_size,
                     sparse: is_sparse,
@@ -1582,7 +1619,13 @@ impl NvDrvState {
             let Some(alloc) = as_gpu.allocation_map.remove(&offset) else {
                 return NvResult::BadValue;
             };
-            for mapping_offset in alloc.mappings {
+            let alloc_end = offset.saturating_add(alloc.size);
+            let mapping_keys: Vec<u64> = as_gpu
+                .mapping_map
+                .range(offset..alloc_end)
+                .map(|(&va, _)| va)
+                .collect();
+            for mapping_offset in mapping_keys {
                 if let Some(m) = as_gpu.mapping_map.remove(&mapping_offset) {
                     handles_to_unpin.push(m.handle);
                 }
@@ -1600,7 +1643,7 @@ impl NvDrvState {
             if let Some(allocator) = allocator
                 && let Ok(page_off) = u32::try_from(offset >> bits)
             {
-                allocator.free(page_off, pages);
+                let _ = allocator.free(page_off, pages);
             }
             NvResult::Success
         };
@@ -1648,6 +1691,7 @@ impl NvDrvState {
         };
 
         let is_fixed = (flags & MAPPING_FLAG_FIXED) != 0;
+        let can_pin = self.nvmap.can_pin(handle_id, 1);
         let assigned = match self.as_map_buffer_ex_commit(
             fd,
             handle_id,
@@ -1656,6 +1700,7 @@ impl NvDrvState {
             size,
             offset,
             is_fixed,
+            can_pin,
         ) {
             Ok(va) => va,
             Err(err) => {
@@ -1683,6 +1728,7 @@ impl NvDrvState {
         }
         if let Ok(va) = u64::try_from(offset)
             && let Some(existing) = as_gpu.mapping_map.get(&va)
+            && existing.source == MappingSource::MapBufferEx
             && existing.size >= mapping_size
         {
             NvResult::Success
@@ -1704,6 +1750,7 @@ impl NvDrvState {
         size: u64,
         offset: i64,
         is_fixed: bool,
+        can_pin: bool,
     ) -> Result<u64, NvResult> {
         let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get_mut(&fd) else {
             return Err(NvResult::FileNotFound);
@@ -1716,9 +1763,10 @@ impl NvDrvState {
 
         if is_fixed {
             let va = u64::try_from(offset).map_err(|_| NvResult::BadValue)?;
+            let end = va.checked_add(size).ok_or(NvResult::BadValue)?;
             let (&alloc_base, alloc) = as_gpu
                 .allocation_map
-                .range_mut(..=va)
+                .range(..=va)
                 .next_back()
                 .ok_or(NvResult::BadValue)?;
             let rel = va.checked_sub(alloc_base).ok_or(NvResult::BadValue)?;
@@ -1726,9 +1774,14 @@ impl NvDrvState {
             if end_rel > alloc.size {
                 return Err(NvResult::BadValue);
             }
+            if as_gpu.has_overlap(va, end) {
+                return Err(NvResult::AlreadyAllocated);
+            }
+            if !can_pin {
+                return Err(NvResult::OverFlow);
+            }
             let use_big = alloc.big_pages && big_page;
             let is_sparse = alloc.sparse;
-            alloc.mappings.push(va);
             as_gpu.mapping_map.insert(
                 va,
                 AsMapping {
@@ -1739,10 +1792,14 @@ impl NvDrvState {
                     fixed: true,
                     big_page: use_big,
                     sparse_alloc: is_sparse,
+                    source: MappingSource::MapBufferEx,
                 },
             );
             Ok(va)
         } else {
+            if !can_pin {
+                return Err(NvResult::OverFlow);
+            }
             let (ps, bits) = if big_page {
                 (u64::from(as_gpu.big_page_size), as_gpu.big_page_size_bits)
             } else {
@@ -1750,15 +1807,31 @@ impl NvDrvState {
             };
             let aligned = align_up_u64(size, ps).ok_or(NvResult::BadValue)?;
             let pages = u32::try_from(aligned >> bits).map_err(|_| NvResult::BadValue)?;
-            let allocator = if big_page {
-                as_gpu.big_page_allocator.as_mut()
-            } else {
-                as_gpu.small_page_allocator.as_mut()
+            let page_off = {
+                let allocator = if big_page {
+                    as_gpu.big_page_allocator.as_mut()
+                } else {
+                    as_gpu.small_page_allocator.as_mut()
+                };
+                allocator
+                    .and_then(|a| a.allocate(pages))
+                    .ok_or(NvResult::InsufficientMemory)?
             };
-            let page_off = allocator
-                .and_then(|a| a.allocate(pages))
-                .ok_or(NvResult::InsufficientMemory)?;
             let va = u64::from(page_off) << bits;
+            let valid = va
+                .checked_add(size)
+                .is_some_and(|end| i64::try_from(va).is_ok() && !as_gpu.has_overlap(va, end));
+            if !valid {
+                let allocator = if big_page {
+                    as_gpu.big_page_allocator.as_mut()
+                } else {
+                    as_gpu.small_page_allocator.as_mut()
+                };
+                if let Some(a) = allocator {
+                    let _ = a.free(page_off, pages);
+                }
+                return Err(NvResult::OverFlow);
+            }
             as_gpu.mapping_map.insert(
                 va,
                 AsMapping {
@@ -1769,6 +1842,7 @@ impl NvDrvState {
                     fixed: false,
                     big_page,
                     sparse_alloc: false,
+                    source: MappingSource::MapBufferEx,
                 },
             );
             Ok(va)
@@ -1788,6 +1862,10 @@ impl NvDrvState {
                 return NvResult::BadValue;
             }
             if let Ok(va) = u64::try_from(offset)
+                && as_gpu
+                    .mapping_map
+                    .get(&va)
+                    .is_some_and(|m| m.source == MappingSource::MapBufferEx)
                 && let Some(mapping) = as_gpu.mapping_map.remove(&va)
             {
                 if !mapping.fixed {
@@ -1806,7 +1884,7 @@ impl NvDrvState {
                             as_gpu.small_page_allocator.as_mut()
                         };
                         if let Some(allocator) = allocator {
-                            allocator.free(page_off, pages);
+                            let _ = allocator.free(page_off, pages);
                         }
                     }
                 }
@@ -1877,22 +1955,41 @@ impl NvDrvState {
 
     fn as_remap(&mut self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
         store_fixed(output, input);
-        let mut handles_to_pin = Vec::new();
-        {
+        if !input.len().is_multiple_of(REMAP_ENTRY_SIZE) {
+            return NvResult::InvalidSize;
+        }
+
+        // Pass 1 (dry-run on staged interval map): zero mutations to `as_gpu.mapping_map` or
+        // `self.nvmap` until every entry and net pin delta is validated.
+        let (staged, pin_deltas) = {
             let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get(&fd) else {
                 return NvResult::FileNotFound;
             };
             if !as_gpu.initialised {
                 return NvResult::BadValue;
             }
-            let big_bits = as_gpu.big_page_size_bits;
+            let big_page_size = u64::from(as_gpu.big_page_size);
+            let mut staged = as_gpu.mapping_map.clone();
+            let mut pin_deltas: BTreeMap<u32, i64> = BTreeMap::new();
+
             for chunk in input.as_chunks::<REMAP_ENTRY_SIZE>().0 {
                 let handle = get_u32_le(chunk, 4);
+                let mem_off_pages = get_u32_le(chunk, 8);
                 let as_off_pages = get_u32_le(chunk, 12);
                 let big_pages = get_u32_le(chunk, 16);
 
-                let va = u64::from(as_off_pages) << big_bits;
-                let size = u64::from(big_pages) << big_bits;
+                if big_pages == 0 {
+                    return NvResult::BadValue;
+                }
+                let Some(va) = u64::from(as_off_pages).checked_mul(big_page_size) else {
+                    return NvResult::BadValue;
+                };
+                let Some(size) = u64::from(big_pages).checked_mul(big_page_size) else {
+                    return NvResult::BadValue;
+                };
+                let Some(end) = va.checked_add(size) else {
+                    return NvResult::BadValue;
+                };
                 let Some((&alloc_base, alloc)) = as_gpu.allocation_map.range(..=va).next_back()
                 else {
                     return NvResult::BadValue;
@@ -1903,19 +2000,60 @@ impl NvDrvState {
                 let Some(end_rel) = rel.checked_add(size) else {
                     return NvResult::BadValue;
                 };
-                if end_rel > alloc.size || !alloc.sparse {
+                if end_rel > alloc.size || !alloc.sparse || !alloc.big_pages {
                     return NvResult::BadValue;
                 }
-                if handle != 0 {
-                    if self.nvmap.get(handle).is_none() {
+                let guest_va = if handle != 0 {
+                    let Some(h) = self.nvmap.get(handle) else {
                         return NvResult::BadValue;
-                    }
-                    handles_to_pin.push(handle);
+                    };
+                    h.guest_va
+                        .saturating_add(u64::from(mem_off_pages).saturating_mul(big_page_size))
+                } else {
+                    0
+                };
+
+                if let Err(err) = apply_staged_sparse_remap(
+                    &mut staged,
+                    &mut pin_deltas,
+                    va,
+                    end,
+                    size,
+                    handle,
+                    guest_va,
+                ) {
+                    return err;
                 }
             }
+
+            for (&h, &delta) in &pin_deltas {
+                if delta > 0 {
+                    let Ok(extra) = u32::try_from(delta) else {
+                        return NvResult::OverFlow;
+                    };
+                    if !self.nvmap.can_pin(h, extra) {
+                        return NvResult::OverFlow;
+                    }
+                }
+            }
+
+            (staged, pin_deltas)
+        };
+
+        // Pass 2 (infallible commit): replace `mapping_map` and apply exact pin deltas.
+        if let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get_mut(&fd) {
+            as_gpu.mapping_map = staged;
         }
-        for handle in handles_to_pin {
-            let _ = self.nvmap.pin(handle);
+        for (handle, delta) in pin_deltas {
+            if delta > 0 {
+                for _ in 0..delta {
+                    let _ = self.nvmap.pin(handle);
+                }
+            } else if delta < 0 {
+                for _ in 0..delta.unsigned_abs() {
+                    self.nvmap.unpin(handle);
+                }
+            }
         }
         NvResult::Success
     }
@@ -2207,6 +2345,95 @@ impl NvDrvState {
         store_fixed(output, &buf);
         NvResult::Success
     }
+}
+
+fn apply_staged_sparse_remap(
+    staged: &mut BTreeMap<u64, AsMapping>,
+    pin_deltas: &mut BTreeMap<u32, i64>,
+    va: u64,
+    end: u64,
+    size: u64,
+    handle: u32,
+    guest_va: u64,
+) -> Result<(), NvResult> {
+    let mut overlap_keys = Vec::new();
+    if let Some((&prev_va, prev)) = staged.range(..va).next_back()
+        && prev_va.saturating_add(prev.size) > va
+    {
+        overlap_keys.push(prev_va);
+    }
+    for (&k, _) in staged.range(va..end) {
+        overlap_keys.push(k);
+    }
+
+    for &k in &overlap_keys {
+        if staged
+            .get(&k)
+            .is_some_and(|m| m.source == MappingSource::MapBufferEx)
+        {
+            return Err(NvResult::InvalidState);
+        }
+    }
+
+    let mut split_inserts = Vec::new();
+    for k in overlap_keys {
+        if let Some(m) = staged.remove(&k) {
+            let entry = pin_deltas.entry(m.handle).or_insert(0);
+            *entry = entry.saturating_sub(1);
+            let s = m.gpu_va;
+            let e = m.gpu_va.saturating_add(m.size);
+            if s < va {
+                split_inserts.push(AsMapping {
+                    handle: m.handle,
+                    guest_va: m.guest_va,
+                    gpu_va: s,
+                    size: va.saturating_sub(s),
+                    fixed: true,
+                    big_page: true,
+                    sparse_alloc: true,
+                    source: MappingSource::SparseRemap,
+                });
+            }
+            if e > end {
+                let right_off = end.saturating_sub(s);
+                split_inserts.push(AsMapping {
+                    handle: m.handle,
+                    guest_va: m.guest_va.saturating_add(right_off),
+                    gpu_va: end,
+                    size: e.saturating_sub(end),
+                    fixed: true,
+                    big_page: true,
+                    sparse_alloc: true,
+                    source: MappingSource::SparseRemap,
+                });
+            }
+        }
+    }
+
+    for piece in split_inserts {
+        let entry = pin_deltas.entry(piece.handle).or_insert(0);
+        *entry = entry.saturating_add(1);
+        staged.insert(piece.gpu_va, piece);
+    }
+
+    if handle != 0 {
+        let entry = pin_deltas.entry(handle).or_insert(0);
+        *entry = entry.saturating_add(1);
+        staged.insert(
+            va,
+            AsMapping {
+                handle,
+                guest_va,
+                gpu_va: va,
+                size,
+                fixed: true,
+                big_page: true,
+                sparse_alloc: true,
+                source: MappingSource::SparseRemap,
+            },
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3512,10 +3739,11 @@ mod tests {
             NvResult::Success.as_u32()
         );
 
-        // Remap (0x14) into sparse big-page reservation (_IOWR preserves input bytes in output)
+        // Remap (0x14) into unmapped page 1 of sparse big-page reservation
+        // (_IOWR preserves input bytes in output; page 0 is owned by MapBufferEx -> InvalidState).
         let mut remap_entry = [0u8; 20];
         put_u32_le(&mut remap_entry, 4, h_big);
-        put_u32_le(&mut remap_entry, 12, (reserved_va >> 17) as u32);
+        put_u32_le(&mut remap_entry, 12, ((reserved_va >> 17) as u32) + 1);
         put_u32_le(&mut remap_entry, 16, 1);
         let (remap_res, remap_out) = env.ioctl1(
             as_fd,
@@ -3914,22 +4142,31 @@ mod tests {
         assert!(!alloc.allocate_fixed(12, 2));
         assert_eq!(alloc.free_ranges, vec![(16, 28)]);
 
-        // Free 0 pages is a no-op; free non-adjacent then bridge coalesces both sides.
-        alloc.free(12, 0);
+        // Free 0 pages / overflow / OOB / double-free return false without mutating free_ranges.
+        assert!(!alloc.free(12, 0));
+        assert!(!alloc.free(u32::MAX, 2));
+        assert!(!alloc.free(9, 2));
+        assert!(!alloc.free(29, 2));
+        assert!(!alloc.free(16, 2)); // already free (double-free)
+        assert!(!alloc.free(15, 2)); // partially overlaps [16, 28)
         assert_eq!(alloc.free_ranges, vec![(16, 28)]);
-        alloc.free(12, 2);
+
+        // Free non-adjacent then bridge coalesces strictly adjacent ranges on both sides.
+        assert!(alloc.free(12, 2));
         assert_eq!(alloc.free_ranges, vec![(12, 14), (16, 28)]);
-        alloc.free(14, 2);
+        assert!(alloc.free(14, 2));
         assert_eq!(alloc.free_ranges, vec![(12, 28)]);
         assert_eq!(alloc.allocate(16), Some(12));
         assert_eq!(alloc.free_ranges, Vec::new());
 
-        // Out-of-order frees sort and merge overlapping ranges.
-        alloc.free(20, 2);
-        alloc.free(10, 2);
-        alloc.free(14, 2);
+        // Out-of-order frees sort; overlapping free is rejected without mutating free_ranges.
+        assert!(alloc.free(20, 2));
+        assert!(alloc.free(10, 2));
+        assert!(alloc.free(14, 2));
         assert_eq!(alloc.free_ranges, vec![(10, 12), (14, 16), (20, 22)]);
-        alloc.free(14, 4);
+        assert!(!alloc.free(14, 4));
+        assert_eq!(alloc.free_ranges, vec![(10, 12), (14, 16), (20, 22)]);
+        assert!(alloc.free(16, 2));
         assert_eq!(alloc.free_ranges, vec![(10, 12), (14, 18), (20, 22)]);
     }
 
@@ -5224,5 +5461,176 @@ mod tests {
             .expect("blocking event_wait must record UnknownNvdrvIoctl gap");
         assert_eq!(wait_gap.hit_count, 1);
         assert!(wait_gap.triggered_fault_or_break);
+    }
+
+    fn make_remap_entry(handle: u32, mem_off_pages: u32, as_off_pages: u32, big_pages: u32) -> [u8; 20] {
+        let mut entry = [0u8; 20];
+        put_u32_le(&mut entry, 4, handle);
+        put_u32_le(&mut entry, 8, mem_off_pages);
+        put_u32_le(&mut entry, 12, as_off_pages);
+        put_u32_le(&mut entry, 16, big_pages);
+        entry
+    }
+
+    #[test]
+    fn as_gpu_sparse_remap_transactional_splitting_and_pin_accounting() {
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let (nvmap_fd, _) = env.open("/dev/nvmap");
+        let (as_fd, _) = env.open("/dev/nvhost-as-gpu");
+
+        // Init AS with default 128 KiB big pages.
+        assert_eq!(
+            env.ioctl1(as_fd, make_ioctl(b'A', 0x09, 40, true, false), &[0u8; 40], 40).0,
+            NvResult::Success.as_u32()
+        );
+
+        // Create two nvmap handles A and B (512 KiB each).
+        let mut create_in = [0u8; 8];
+        put_u32_le(&mut create_in, 0, 0x8_0000);
+        let (_, out_a) = env.ioctl1(nvmap_fd, make_ioctl(0x01, 0x01, 8, true, true), &create_in, 8);
+        let handle_a = get_u32_le(&out_a, 4);
+        let (_, out_b) = env.ioctl1(nvmap_fd, make_ioctl(0x01, 0x01, 8, true, true), &create_in, 8);
+        let handle_b = get_u32_le(&out_b, 4);
+
+        // Allocate 3 big-page sparse space.
+        let mut sp_in = [0u8; 24];
+        put_u32_le(&mut sp_in, 0, 3);
+        put_u32_le(&mut sp_in, 4, DEFAULT_BIG_PAGE_SIZE);
+        put_u32_le(&mut sp_in, 8, MAPPING_FLAG_SPARSE);
+        let (res, sp_out) = env.ioctl1(as_fd, make_ioctl(b'A', 0x02, 24, true, true), &sp_in, 24);
+        assert_eq!(res, NvResult::Success.as_u32());
+        let sparse_va = get_u64_le(&sp_out, 16);
+        let base_page = u32::try_from(sparse_va >> DEFAULT_BIG_PAGE_SIZE.trailing_zeros()).expect("page");
+
+        let remap_ioctl = make_ioctl(b'A', 0x14, 20, true, true);
+        let pins = |env: &NvTestEnv, h: u32| env.state.lock().expect("lock").nvmap().get(h).expect("h").pins;
+
+        // 1. Map A over all 3 pages -> A: 1 pin, B: 0 pins.
+        let e_a = make_remap_entry(handle_a, 0, base_page, 3);
+        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &e_a, 20).0, NvResult::Success.as_u32());
+        assert_eq!((pins(&env, handle_a), pins(&env, handle_b)), (1, 0));
+
+        // 2. Partial split: map B over middle page (base_page + 1) -> A splits into left & right (2 pins), B has 1 pin.
+        let e_b_mid = make_remap_entry(handle_b, 0, base_page + 1, 1);
+        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &e_b_mid, 20).0, NvResult::Success.as_u32());
+        assert_eq!((pins(&env, handle_a), pins(&env, handle_b)), (2, 1));
+
+        // 3. Rejected multi-entry batch (entry 0 valid unmap, entry 1 bad handle) must preserve ALL prior state!
+        let mut bad_batch = Vec::with_capacity(40);
+        bad_batch.extend_from_slice(&make_remap_entry(0, 0, base_page, 3));
+        bad_batch.extend_from_slice(&make_remap_entry(9999, 0, base_page, 1));
+        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &bad_batch, 40).0, NvResult::BadValue.as_u32());
+        assert_eq!((pins(&env, handle_a), pins(&env, handle_b)), (2, 1));
+
+        // Unaligned input length -> InvalidSize, pins untouched.
+        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &[0u8; 19], 19).0, NvResult::InvalidSize.as_u32());
+        assert_eq!((pins(&env, handle_a), pins(&env, handle_b)), (2, 1));
+
+        // big_pages == 0 -> BadValue, pins untouched.
+        let e_zero_pages = make_remap_entry(handle_a, 0, base_page, 0);
+        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &e_zero_pages, 20).0, NvResult::BadValue.as_u32());
+        assert_eq!((pins(&env, handle_a), pins(&env, handle_b)), (2, 1));
+
+        // 4. Unmap all 3 pages (handle == 0) -> both A and B pins back to 0.
+        let e_unmap = make_remap_entry(0, 0, base_page, 3);
+        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &e_unmap, 20).0, NvResult::Success.as_u32());
+        assert_eq!((pins(&env, handle_a), pins(&env, handle_b)), (0, 0));
+
+        // 5. Remap A -> B -> FreeSpace unpins B.
+        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &e_a, 20).0, NvResult::Success.as_u32());
+        let e_b_all = make_remap_entry(handle_b, 0, base_page, 3);
+        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &e_b_all, 20).0, NvResult::Success.as_u32());
+        assert_eq!((pins(&env, handle_a), pins(&env, handle_b)), (0, 1));
+
+        let mut free_in = [0u8; 16];
+        put_u64_le(&mut free_in, 0, sparse_va);
+        put_u32_le(&mut free_in, 8, 3);
+        put_u32_le(&mut free_in, 12, DEFAULT_BIG_PAGE_SIZE);
+        assert_eq!(env.ioctl1(as_fd, make_ioctl(b'A', 0x03, 16, true, true), &free_in, 16).0, NvResult::Success.as_u32());
+        assert_eq!((pins(&env, handle_a), pins(&env, handle_b)), (0, 0));
+
+        // 6. Remap into a fresh sparse space then close_fd -> unpins everything cleanly.
+        let (res, sp_out2) = env.ioctl1(as_fd, make_ioctl(b'A', 0x02, 24, true, true), &sp_in, 24);
+        assert_eq!(res, NvResult::Success.as_u32());
+        let base_page2 = u32::try_from(get_u64_le(&sp_out2, 16) >> DEFAULT_BIG_PAGE_SIZE.trailing_zeros()).expect("page");
+        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &make_remap_entry(handle_a, 0, base_page2, 2), 20).0, NvResult::Success.as_u32());
+        assert_eq!(pins(&env, handle_a), 1);
+        assert_eq!(env.close(as_fd), NvResult::Success.as_u32());
+        assert_eq!(pins(&env, handle_a), 0);
+    }
+
+    #[test]
+    fn as_gpu_fixed_map_overlap_rejection_and_repeated_unmap_zero_growth() {
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let (nvmap_fd, _) = env.open("/dev/nvmap");
+        let (as_fd, _) = env.open("/dev/nvhost-as-gpu");
+
+        assert_eq!(
+            env.ioctl1(as_fd, make_ioctl(b'A', 0x09, 40, true, false), &[0u8; 40], 40).0,
+            NvResult::Success.as_u32()
+        );
+
+        let mut create_in = [0u8; 8];
+        put_u32_le(&mut create_in, 0, DEFAULT_BIG_PAGE_SIZE);
+        let (_, out_h) = env.ioctl1(nvmap_fd, make_ioctl(0x01, 0x01, 8, true, true), &create_in, 8);
+        let handle = get_u32_le(&out_h, 4);
+
+        // Allocate a 2 big-page sparse space.
+        let mut sp_in = [0u8; 24];
+        put_u32_le(&mut sp_in, 0, 2);
+        put_u32_le(&mut sp_in, 4, DEFAULT_BIG_PAGE_SIZE);
+        put_u32_le(&mut sp_in, 8, MAPPING_FLAG_SPARSE);
+        let (res, sp_out) = env.ioctl1(as_fd, make_ioctl(b'A', 0x02, 24, true, true), &sp_in, 24);
+        assert_eq!(res, NvResult::Success.as_u32());
+        let space_va = get_u64_le(&sp_out, 16);
+        let base_page = u32::try_from(space_va >> DEFAULT_BIG_PAGE_SIZE.trailing_zeros()).expect("page");
+
+        let map_ioctl = make_ioctl(b'A', 0x06, 40, true, true);
+        let unmap_ioctl = make_ioctl(b'A', 0x05, 8, true, true);
+        let remap_ioctl = make_ioctl(b'A', 0x14, 20, true, true);
+
+        let mut map_in = [0u8; 40];
+        put_u32_le(&mut map_in, 0, MAPPING_FLAG_FIXED);
+        put_u32_le(&mut map_in, 8, handle);
+        put_u64_le(&mut map_in, 24, u64::from(DEFAULT_BIG_PAGE_SIZE));
+        put_i64_le(&mut map_in, 32, i64::try_from(space_va).expect("va"));
+
+        // 20 cycles of fixed MapBufferEx -> UnmapBuffer: pins return to 0 and zero metadata growth.
+        for _ in 0..20 {
+            assert_eq!(env.ioctl1(as_fd, map_ioctl, &map_in, 40).0, NvResult::Success.as_u32());
+            assert_eq!(env.state.lock().expect("lock").nvmap().get(handle).expect("h").pins, 1);
+            let unmap_in = i64::try_from(space_va).expect("va").to_le_bytes();
+            assert_eq!(env.ioctl1(as_fd, unmap_ioctl, &unmap_in, 8).0, NvResult::Success.as_u32());
+            assert_eq!(env.state.lock().expect("lock").nvmap().get(handle).expect("h").pins, 0);
+        }
+
+        // Map once, then attempt overlapping fixed MapBufferEx -> AlreadyAllocated BEFORE pinning!
+        assert_eq!(env.ioctl1(as_fd, map_ioctl, &map_in, 40).0, NvResult::Success.as_u32());
+        assert_eq!(env.ioctl1(as_fd, map_ioctl, &map_in, 40).0, NvResult::AlreadyAllocated.as_u32());
+        assert_eq!(env.state.lock().expect("lock").nvmap().get(handle).expect("h").pins, 1);
+
+        // Sparse Remap overlapping a MapBufferEx interval -> InvalidState, pins unchanged.
+        let e_overlap = make_remap_entry(handle, 0, base_page, 1);
+        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &e_overlap, 20).0, NvResult::InvalidState.as_u32());
+        assert_eq!(env.state.lock().expect("lock").nvmap().get(handle).expect("h").pins, 1);
+
+        // Sparse Remap on second page succeeds; UnmapBuffer and MAPPING_FLAG_REMAP ignore/reject SparseRemap.
+        let e_second = make_remap_entry(handle, 0, base_page + 1, 1);
+        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &e_second, 20).0, NvResult::Success.as_u32());
+        assert_eq!(env.state.lock().expect("lock").nvmap().get(handle).expect("h").pins, 2);
+
+        let second_va = space_va + u64::from(DEFAULT_BIG_PAGE_SIZE);
+        let mut remap_flag_in = [0u8; 40];
+        put_u32_le(&mut remap_flag_in, 0, MAPPING_FLAG_REMAP);
+        put_u64_le(&mut remap_flag_in, 24, u64::from(DEFAULT_BIG_PAGE_SIZE));
+        put_i64_le(&mut remap_flag_in, 32, i64::try_from(second_va).expect("va"));
+        assert_eq!(env.ioctl1(as_fd, map_ioctl, &remap_flag_in, 40).0, NvResult::BadValue.as_u32());
+
+        let unmap_second = i64::try_from(second_va).expect("va").to_le_bytes();
+        assert_eq!(env.ioctl1(as_fd, unmap_ioctl, &unmap_second, 8).0, NvResult::Success.as_u32());
+        // SparseRemap entry was NOT removed by UnmapBuffer, so pins remain 2.
+        assert_eq!(env.state.lock().expect("lock").nvmap().get(handle).expect("h").pins, 2);
     }
 }

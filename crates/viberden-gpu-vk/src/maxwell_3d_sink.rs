@@ -268,7 +268,10 @@ pub fn map_maxwell_viewport(
     })
 }
 
-fn forward_bra_target(word_offset: u32, raw: u64) -> Option<u32> {
+fn forward_branch_target(word_offset: u32, raw: u64) -> Option<u32> {
+    if (raw & 0x20) != 0 {
+        return None;
+    }
     let raw_off = u32::try_from((raw >> 20) & 0x00FF_FFFF).ok()?;
     let signed_off = if (raw_off & 0x0080_0000) != 0 {
         i64::from(raw_off).saturating_sub(0x0100_0000)
@@ -278,15 +281,20 @@ fn forward_bra_target(word_offset: u32, raw: u64) -> Option<u32> {
     let next_pc = i64::from(word_offset).saturating_add(8);
     let target = next_pc.saturating_add(signed_off);
     if target > i64::from(word_offset) {
-        u32::try_from(target).ok()
+        let mut target_u32 = u32::try_from(target).ok()?;
+        if target_u32.is_multiple_of(32) {
+            target_u32 = target_u32.saturating_add(8);
+        }
+        Some(target_u32)
     } else {
         None
     }
 }
 
 /// Fetches an 80-byte Maxwell SPH header followed by 32-byte SASS bundles from `bus` up to
-/// [`MAX_SHADER_CODE_BYTES`], stopping after an unconditional `EXIT` at or past all forward `BRA`
-/// targets (or if the next bundle is unmapped after a valid `EXIT` was seen).
+/// [`MAX_SHADER_CODE_BYTES`], stopping after an unconditional `EXIT` at or past all forward
+/// `BRA`/`PBK`/`SSY`/`PCNT` targets (or if the next bundle is unmapped after a valid `EXIT` was
+/// seen).
 pub fn fetch_maxwell_shader_bytecode(
     gpu_va: GpuVAddr,
     expected_stage: ShaderStage,
@@ -312,7 +320,7 @@ pub fn fetch_maxwell_shader_bytecode(
     out.extend_from_slice(&header_bytes);
 
     let mut code_off: u32 = 0;
-    let mut max_bra_target: u32 = 0;
+    let mut max_branch_target: u32 = 0;
     let mut saw_exit = false;
     let mut reached_final_exit = false;
 
@@ -346,18 +354,23 @@ pub fn fetch_maxwell_shader_bytecode(
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sass_bundle_bounds"))?;
             let raw = u64::from_le_bytes(raw_arr);
             if let Ok(insn) = decode_instruction(word_off, raw) {
-                if insn.opcode == MaxwellOpcode::Bra
-                    && !insn.pred.is_always_false()
-                    && let Some(target) = forward_bra_target(word_off, raw)
+                if matches!(
+                    insn.opcode,
+                    MaxwellOpcode::Bra
+                        | MaxwellOpcode::Pbk
+                        | MaxwellOpcode::Ssy
+                        | MaxwellOpcode::Pcnt
+                ) && !insn.pred.is_always_false()
+                    && let Some(target) = forward_branch_target(word_off, raw)
                 {
-                    max_bra_target = max_bra_target.max(target);
+                    max_branch_target = max_branch_target.max(target);
                 }
                 if insn.opcode == MaxwellOpcode::Exit
                     && insn.pred.is_always_true()
                     && (raw & 0x1F) == 0x0F
                 {
                     saw_exit = true;
-                    if word_off >= max_bra_target {
+                    if word_off >= max_branch_target {
                         reached_final_exit = true;
                     }
                 }
@@ -2274,7 +2287,7 @@ mod tests {
     use super::{
         MAX_SHADER_CODE_BYTES, VkMaxwell3dSink, VkMaxwell3dSinkConfig, apply_zeta_clear_rect,
         check_surface_limit, fetch_maxwell_shader_bytecode, fetch_maxwell_textures_2d,
-        fetch_stage_cbufs, fill_zeta_clear_bytes, forward_bra_target, is_full_target_rect,
+        fetch_stage_cbufs, fill_zeta_clear_bytes, forward_branch_target, is_full_target_rect,
         map_draw_blend_state, map_draw_scissor, map_maxwell_blend_factor, map_maxwell_blend_op,
         map_maxwell_compare_op, map_maxwell_rt_format, map_maxwell_topology,
         map_maxwell_vertex_layout, map_maxwell_viewport, merge_masked_color_rect,
@@ -3787,9 +3800,15 @@ mod tests {
             );
         }
 
-        // forward_bra_target boundary: target == word_offset returns None
-        assert_eq!(forward_bra_target(8, enc_bra(0, false, -8)), None);
-        assert_eq!(forward_bra_target(8, enc_bra(0, false, 0)), Some(16));
+        // forward_branch_target boundaries: self/backward, normal forward, sched-word alignment, is_cbuf.
+        assert_eq!(forward_branch_target(8, enc_bra(0, false, -8)), None);
+        assert_eq!(forward_branch_target(8, enc_bra(0, false, -16)), None);
+        assert_eq!(forward_branch_target(8, enc_bra(0, false, 0)), Some(16));
+        assert_eq!(forward_branch_target(8, enc_bra(0, false, 16)), Some(40)); // 8+8+16 = 32 -> 40
+        assert_eq!(
+            forward_branch_target(8, enc_bra(0, false, 0) | (1u64 << 5)),
+            None
+        );
 
         // Shader fetcher edge cases
         let mut bus = SparseBus::default();
@@ -3836,6 +3855,64 @@ mod tests {
             fetch_maxwell_shader_bytecode(GpuVAddr::new(0x10_0000), ShaderStage::Vertex, &mut bus)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn shader_fetch_tracks_pbk_ssy_pcnt_forward_targets_and_sched_alignment() {
+        let mut bus = SparseBus::default();
+        let vs_hdr = MaxwellHeader::synthetic_vertex(&[], 0xF, &[]);
+        let enc_conv = |op12: u64, rel_bytes: i32| -> u64 {
+            let off24 = u64::from(rel_bytes.cast_unsigned() & 0x00FF_FFFF);
+            (op12 << 48) | (off24 << 20) | PRED_PT | 0x0F
+        };
+
+        // 1) PBK, SSY, and PCNT forward targets each extend fetch past an early unconditional EXIT.
+        // Slot 0 (0x08): PBK/SSY/PCNT +24 -> 0x28 (bundle 1); Slot 1 (0x10): EXIT;
+        // Slot 3 (0x28): EXIT. Must fetch 2 bundles (80 + 64 bytes).
+        for (idx, op12) in [0xE2A0u64, 0xE290u64, 0xE2B0u64].into_iter().enumerate() {
+            let va = 0x4000u64.wrapping_add(u64::try_from(idx).unwrap() * 0x1000);
+            let stream = build_shader_stream(
+                vs_hdr,
+                &[enc_conv(op12, 24), enc_exit(), enc_nop(), enc_exit()],
+            );
+            bus.write_bytes(va, &stream);
+            let fetched =
+                fetch_maxwell_shader_bytecode(GpuVAddr::new(va), ShaderStage::Vertex, &mut bus)
+                    .unwrap();
+            assert_eq!(fetched.len(), 80 + 64, "op12=0x{op12:04x}");
+        }
+
+        // 2) Forward target landing on a bundle scheduling boundary (% 32 == 0) aligns to +8,
+        // forcing fetch of bundle 1 even when early EXIT sits at end of bundle 0 (0x18).
+        // Slot 0 (0x08): PBK +16 -> 0x20 (aligned to 0x28); Slot 2 (0x18): EXIT; Slot 3 (0x28): EXIT.
+        let sched_stream = build_shader_stream(
+            vs_hdr,
+            &[enc_conv(0xE2A0, 16), enc_nop(), enc_exit(), enc_exit()],
+        );
+        bus.write_bytes(0x7000, &sched_stream);
+        assert_eq!(
+            fetch_maxwell_shader_bytecode(GpuVAddr::new(0x7000), ShaderStage::Vertex, &mut bus)
+                .unwrap()
+                .len(),
+            80 + 64
+        );
+
+        // 3) is_cbuf = 1 (bit 5) on PBK / BRA is ignored and does NOT extend fetch past early EXIT.
+        for cbuf_insn in [
+            enc_conv(0xE2A0, 24) | (1u64 << 5),
+            enc_bra(7, false, 24) | (1u64 << 5),
+        ] {
+            let va = 0x8000;
+            let stream =
+                build_shader_stream(vs_hdr, &[cbuf_insn, enc_exit(), enc_nop(), enc_exit()]);
+            bus.write_bytes(va, &stream);
+            assert_eq!(
+                fetch_maxwell_shader_bytecode(GpuVAddr::new(va), ShaderStage::Vertex, &mut bus)
+                    .unwrap()
+                    .len(),
+                80 + 32
+            );
+        }
     }
 
     #[test]

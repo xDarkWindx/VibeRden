@@ -811,11 +811,23 @@ const fn is_dst_alpha_factor(factor: BlendFactor) -> bool {
     )
 }
 
+/// Per Vulkan 1.3 §17.13 Blending, `DstColor` / `OneMinusDstColor` in the alpha blend equation
+/// evaluate to `Ad` / `1 - Ad`, so they also read destination alpha.
+const fn is_alpha_factor_reading_dst_alpha(factor: BlendFactor) -> bool {
+    matches!(
+        factor,
+        BlendFactor::DstAlpha
+            | BlendFactor::OneMinusDstAlpha
+            | BlendFactor::DstColor
+            | BlendFactor::OneMinusDstColor
+    )
+}
+
 const fn blend_reads_dst_alpha(blend_state: BlendState) -> bool {
     is_dst_alpha_factor(blend_state.src_color)
         || is_dst_alpha_factor(blend_state.dst_color)
-        || is_dst_alpha_factor(blend_state.src_alpha)
-        || is_dst_alpha_factor(blend_state.dst_alpha)
+        || is_alpha_factor_reading_dst_alpha(blend_state.src_alpha)
+        || is_alpha_factor_reading_dst_alpha(blend_state.dst_alpha)
 }
 
 impl MaxwellColorTarget {
@@ -5823,7 +5835,43 @@ mod tests {
         let layout = pos_only_layout();
         let limits = test_device_limits();
         let cfg = viberden_shader::TranslateConfig::default();
-        assert_eq!(
+        for bad_blend in [
+            BlendState {
+                enable: true,
+                src_color: BlendFactor::DstAlpha,
+                ..BlendState::default()
+            },
+            BlendState {
+                enable: true,
+                src_alpha: BlendFactor::DstColor,
+                ..BlendState::default()
+            },
+            BlendState {
+                enable: true,
+                dst_alpha: BlendFactor::OneMinusDstColor,
+                ..BlendState::default()
+            },
+        ] {
+            assert_eq!(
+                compute_pipeline_key(
+                    &vs,
+                    &fs,
+                    MaxwellRtFormat::X8B8G8R8Unorm,
+                    Maxwell3dTopology::TriangleList,
+                    &layout,
+                    DepthState::default(),
+                    bad_blend,
+                    RasterizerState::default(),
+                    &limits,
+                    &cfg,
+                ),
+                Err(VkBackendError::UnsupportedPacket(
+                    "blend_dst_alpha_on_ignored_alpha_rt"
+                ))
+            );
+        }
+        // Color-equation DstColor/OneMinusDstColor reads RGB (not X alpha) and is allowed.
+        assert!(
             compute_pipeline_key(
                 &vs,
                 &fs,
@@ -5833,16 +5881,15 @@ mod tests {
                 DepthState::default(),
                 BlendState {
                     enable: true,
-                    src_color: BlendFactor::DstAlpha,
+                    src_color: BlendFactor::DstColor,
+                    dst_color: BlendFactor::OneMinusDstColor,
                     ..BlendState::default()
                 },
                 RasterizerState::default(),
                 &limits,
                 &cfg,
-            ),
-            Err(VkBackendError::UnsupportedPacket(
-                "blend_dst_alpha_on_ignored_alpha_rt"
-            ))
+            )
+            .is_ok()
         );
     }
 
@@ -6035,6 +6082,25 @@ mod tests {
                 ..base
             }));
             assert!(blend_reads_dst_alpha(BlendState {
+                dst_color: factor,
+                ..base
+            }));
+            assert!(blend_reads_dst_alpha(BlendState {
+                src_alpha: factor,
+                ..base
+            }));
+            assert!(blend_reads_dst_alpha(BlendState {
+                dst_alpha: factor,
+                ..base
+            }));
+        }
+        // Vulkan 1.3 §17.13: DstColor/OneMinusDstColor read Ad only in the alpha equation.
+        for factor in [BlendFactor::DstColor, BlendFactor::OneMinusDstColor] {
+            assert!(!blend_reads_dst_alpha(BlendState {
+                src_color: factor,
+                ..base
+            }));
+            assert!(!blend_reads_dst_alpha(BlendState {
                 dst_color: factor,
                 ..base
             }));

@@ -21,9 +21,9 @@ use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 use super::{
     DmaClearOp, DmaCopyOp, DmaOperandLayout, DmaRemapPayload, FailClosed3dSink, Fermi2dEngine,
     Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, I2mLayout, I2mUploadOp, Maxwell2dBlitOp,
-    Maxwell3dDrawSink, Maxwell3dEngine, Maxwell3dOp, Maxwell3dOpKind, MaxwellFrontError, MaxwellOp,
-    MaxwellOpKind, MmeLimits, Puller, PullerLimits, SemaphoreAction, SyncpointAction,
-    block_linear_footprint_bytes,
+    Maxwell3dDrawSink, Maxwell3dEngine, Maxwell3dOp, Maxwell3dOpKind, MaxwellComputeEngine,
+    MaxwellFrontError, MaxwellOp, MaxwellOpKind, MmeLimits, Puller, PullerLimits, SemaphoreAction,
+    SyncpointAction, block_linear_footprint_bytes,
     engine_2d::sample_coord_fixed_2x,
     exec_3d::{
         build_clear_snapshot, build_draw_arrays_snapshot, build_draw_indexed_snapshot,
@@ -527,6 +527,7 @@ pub struct MaxwellChannelExecutor {
     puller: Puller,
     fermi_2d: Fermi2dEngine,
     maxwell_3d: Maxwell3dEngine,
+    maxwell_compute: MaxwellComputeEngine,
 }
 
 impl MaxwellChannelExecutor {
@@ -541,6 +542,7 @@ impl MaxwellChannelExecutor {
             puller,
             fermi_2d: Fermi2dEngine::new(),
             maxwell_3d,
+            maxwell_compute: MaxwellComputeEngine::new(),
         })
     }
 
@@ -555,6 +557,7 @@ impl MaxwellChannelExecutor {
         self.puller.reset();
         self.fermi_2d = Fermi2dEngine::new();
         self.maxwell_3d = Maxwell3dEngine::new(self.limits.mme)?;
+        self.maxwell_compute = MaxwellComputeEngine::new();
         Ok(())
     }
 
@@ -574,6 +577,12 @@ impl MaxwellChannelExecutor {
     #[must_use]
     pub const fn maxwell_3d(&self) -> &Maxwell3dEngine {
         &self.maxwell_3d
+    }
+
+    /// Returns a shared reference to the owned [`MaxwellComputeEngine`].
+    #[must_use]
+    pub const fn maxwell_compute(&self) -> &MaxwellComputeEngine {
+        &self.maxwell_compute
     }
 
     /// Fetches, decodes, and executes all `entries` (64-bit GPFIFO words) deterministically in
@@ -733,9 +742,7 @@ impl MaxwellChannelExecutor {
                     }
                     Ok(())
                 }
-                MaxwellEngineClass::MaxwellCompute => Err(GpuExecError::UnsupportedOp {
-                    op: "maxwell_compute",
-                }),
+                MaxwellEngineClass::MaxwellCompute => self.maxwell_compute.call_method(dispatch),
                 _ => Err(GpuExecError::UnsupportedOp {
                     op: "unknown_engine_method",
                 }),
@@ -3127,7 +3134,7 @@ mod tests {
         assert_eq!(
             err,
             GpuExecError::UnsupportedOp {
-                op: "maxwell_compute"
+                op: "maxwell_compute_launch"
             }
         );
 
@@ -4986,6 +4993,202 @@ mod tests {
             err_xform,
             GpuExecError::UnsupportedOp {
                 op: "fermi2d_format_conversion"
+            }
+        );
+    }
+
+    #[test]
+    fn maxwell_compute_persists_setup_regs_and_fails_closed_on_launch_i2m_and_oob() {
+        use crate::maxwell::maxwell_compute_reg;
+
+        let mut bus = MockGpuBus::new(0);
+        let pb_va = 0x0010_0000_u64;
+        bus.map_region(pb_va, 0x1000);
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+
+        // 1. Setup writes on subchannel 1 (0xB1C0) succeed and persist in read_reg.
+        let mut setup = Vec::new();
+        push_one(
+            &mut setup,
+            1,
+            puller_method::SET_OBJECT,
+            MaxwellEngineClass::MaxwellCompute as u32,
+        );
+        push_one(&mut setup, 1, maxwell_compute_reg::TEX_HEADER_BASE, 0x01);
+        push_one(
+            &mut setup,
+            1,
+            maxwell_compute_reg::TEX_HEADER_BASE + 1,
+            0x2000_0000,
+        );
+        push_one(&mut setup, 1, maxwell_compute_reg::TEX_SAMPLER_BASE, 0x02);
+        push_one(
+            &mut setup,
+            1,
+            maxwell_compute_reg::PROGRAM_REGION_BASE,
+            0x03,
+        );
+        push_one(
+            &mut setup,
+            1,
+            maxwell_compute_reg::BINDLESS_TEXTURE_CONST_BUFFER_SLOT,
+            2,
+        );
+        push_one(
+            &mut setup,
+            1,
+            maxwell_compute_reg::LAUNCH_DESC_ADDRESS,
+            0x42,
+        );
+        // Exact upper valid register index (0x0CF8 - 1 = 0x0CF7).
+        push_one(&mut setup, 1, 0x0CF7, 0xDEAD_BEEF);
+        bus.write_words(pb_va, &setup);
+
+        exec.submit_gpfifo(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(pb_va, setup.len())],
+            &mut bus,
+        )
+        .unwrap();
+
+        let comp = exec.maxwell_compute();
+        assert_eq!(
+            comp.read_reg(maxwell_compute_reg::TEX_HEADER_BASE),
+            Some(0x01)
+        );
+        assert_eq!(
+            comp.read_reg(maxwell_compute_reg::TEX_HEADER_BASE + 1),
+            Some(0x2000_0000)
+        );
+        assert_eq!(
+            comp.read_reg(maxwell_compute_reg::TEX_SAMPLER_BASE),
+            Some(0x02)
+        );
+        assert_eq!(
+            comp.read_reg(maxwell_compute_reg::PROGRAM_REGION_BASE),
+            Some(0x03)
+        );
+        assert_eq!(
+            comp.read_reg(maxwell_compute_reg::BINDLESS_TEXTURE_CONST_BUFFER_SLOT),
+            Some(2)
+        );
+        assert_eq!(
+            comp.read_reg(maxwell_compute_reg::LAUNCH_DESC_ADDRESS),
+            Some(0x42)
+        );
+        assert_eq!(comp.read_reg(0x0CF7), Some(0xDEAD_BEEF));
+        assert_eq!(comp.read_reg(0x0CF8), None);
+        assert_eq!(comp.read_reg(0x0CF9), None);
+
+        // 2. reset() clears the compute register bank.
+        exec.reset().unwrap();
+        assert_eq!(
+            exec.maxwell_compute()
+                .read_reg(maxwell_compute_reg::BINDLESS_TEXTURE_CONST_BUFFER_SLOT),
+            Some(0)
+        );
+
+        // 3. LAUNCH (0x00AF) fails closed.
+        let mut w_launch = Vec::new();
+        push_one(
+            &mut w_launch,
+            1,
+            puller_method::SET_OBJECT,
+            MaxwellEngineClass::MaxwellCompute as u32,
+        );
+        push_one(&mut w_launch, 1, maxwell_compute_reg::LAUNCH, 1);
+        bus.write_words(pb_va, &w_launch);
+        let err_launch = exec
+            .submit_gpfifo(
+                WorkSeq::new(2),
+                &[make_gpfifo_entry(pb_va, w_launch.len())],
+                &mut bus,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err_launch,
+            GpuExecError::UnsupportedOp {
+                op: "maxwell_compute_launch"
+            }
+        );
+
+        // 4. I2M_LAUNCH_EXEC (0x006C) fails closed.
+        exec.reset().unwrap();
+        let mut w_i2m_exec = Vec::new();
+        push_one(
+            &mut w_i2m_exec,
+            1,
+            puller_method::SET_OBJECT,
+            MaxwellEngineClass::MaxwellCompute as u32,
+        );
+        push_one(&mut w_i2m_exec, 1, maxwell_compute_reg::I2M_LAUNCH_EXEC, 1);
+        bus.write_words(pb_va, &w_i2m_exec);
+        let err_i2m_exec = exec
+            .submit_gpfifo(
+                WorkSeq::new(3),
+                &[make_gpfifo_entry(pb_va, w_i2m_exec.len())],
+                &mut bus,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err_i2m_exec,
+            GpuExecError::UnsupportedOp {
+                op: "maxwell_compute_i2m"
+            }
+        );
+
+        // 5. I2M_LOAD_INLINE_DATA (0x006D) fails closed.
+        exec.reset().unwrap();
+        let mut w_i2m_data = Vec::new();
+        push_one(
+            &mut w_i2m_data,
+            1,
+            puller_method::SET_OBJECT,
+            MaxwellEngineClass::MaxwellCompute as u32,
+        );
+        push_one(
+            &mut w_i2m_data,
+            1,
+            maxwell_compute_reg::I2M_LOAD_INLINE_DATA,
+            0x1234_5678,
+        );
+        bus.write_words(pb_va, &w_i2m_data);
+        let err_i2m_data = exec
+            .submit_gpfifo(
+                WorkSeq::new(4),
+                &[make_gpfifo_entry(pb_va, w_i2m_data.len())],
+                &mut bus,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err_i2m_data,
+            GpuExecError::UnsupportedOp {
+                op: "maxwell_compute_i2m"
+            }
+        );
+
+        // 6. Out-of-range method (0x0CF8) fails closed.
+        exec.reset().unwrap();
+        let mut w_oob = Vec::new();
+        push_one(
+            &mut w_oob,
+            1,
+            puller_method::SET_OBJECT,
+            MaxwellEngineClass::MaxwellCompute as u32,
+        );
+        push_one(&mut w_oob, 1, 0x0CF8, 1);
+        bus.write_words(pb_va, &w_oob);
+        let err_oob = exec
+            .submit_gpfifo(
+                WorkSeq::new(5),
+                &[make_gpfifo_entry(pb_va, w_oob.len())],
+                &mut bus,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err_oob,
+            GpuExecError::UnsupportedOp {
+                op: "maxwell_compute_reg_oob"
             }
         );
     }

@@ -15,6 +15,7 @@ use crate::pipeline::GpuVAddrRange;
 pub mod dma;
 pub mod engine_2d;
 pub mod engine_3d;
+pub mod engine_compute;
 pub mod exec;
 pub mod exec_3d;
 pub mod mme;
@@ -36,6 +37,10 @@ pub use engine_3d::{
     Maxwell3dEngine, Maxwell3dOp, Maxwell3dOpKind, Maxwell3dRenderTarget, Maxwell3dScissor,
     Maxwell3dSurfaceLayout, Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewport,
     Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES, maxwell3d_reg,
+};
+pub use engine_compute::{
+    MAXWELL_COMPUTE_DIRTY_WORDS, MAXWELL_COMPUTE_REG_COUNT, MaxwellComputeEngine,
+    maxwell_compute_reg,
 };
 pub use exec::{
     BlockLinearSubrect, BlockLinearSurfaceDesc, DEFAULT_MAX_GPFIFO_ENTRY_WORDS,

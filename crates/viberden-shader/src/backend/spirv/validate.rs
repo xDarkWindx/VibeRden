@@ -50,6 +50,7 @@ const OP_CONVERT_U_TO_F: u16 = 112;
 const OP_BITFIELD_INSERT: u16 = 201;
 const OP_BITFIELD_S_EXTRACT: u16 = 202;
 const OP_BITFIELD_U_EXTRACT: u16 = 203;
+const OP_BIT_REVERSE: u16 = 204;
 const OP_BIT_COUNT: u16 = 205;
 const OP_EXT_INST: u16 = 12;
 const OP_PHI: u16 = 245;
@@ -99,6 +100,7 @@ fn result_id_offset(opcode: u16) -> Option<usize> {
         | OP_BITFIELD_INSERT
         | OP_BITFIELD_S_EXTRACT
         | OP_BITFIELD_U_EXTRACT
+        | OP_BIT_REVERSE
         | OP_BIT_COUNT => Some(2),
         _ => None,
     }
@@ -299,6 +301,7 @@ pub fn validate_spirv_structure(words: &[u32]) -> Result<(), ShaderError> {
                         | OP_BITFIELD_INSERT
                         | OP_BITFIELD_S_EXTRACT
                         | OP_BITFIELD_U_EXTRACT
+                        | OP_BIT_REVERSE
                         | OP_BIT_COUNT
             )
         {
@@ -760,5 +763,45 @@ mod tests {
             op(1, OP_FUNCTION_END),
         ]);
         assert!(validate_spirv_structure(&bc_bad).is_err());
+
+        // OpBitReverse valid + undefined operand rejected.
+        let mut rev_ok = valid_prefix(10);
+        rev_ok.extend_from_slice(&[op(4, OP_TYPE_INT), 4, 32, 0]);
+        rev_ok.extend_from_slice(&[op(4, OP_CONSTANT), 4, 5, 0xFF]);
+        rev_ok.extend_from_slice(&[
+            op(5, OP_FUNCTION),
+            1,
+            3,
+            0,
+            2,
+            op(2, OP_LABEL),
+            6,
+            op(4, OP_BIT_REVERSE),
+            4,
+            7,
+            5,
+            op(1, OP_RETURN),
+            op(1, OP_FUNCTION_END),
+        ]);
+        assert!(validate_spirv_structure(&rev_ok).is_ok());
+
+        let mut rev_bad = valid_prefix(10);
+        rev_bad.extend_from_slice(&[op(4, OP_TYPE_INT), 4, 32, 0]);
+        rev_bad.extend_from_slice(&[
+            op(5, OP_FUNCTION),
+            1,
+            3,
+            0,
+            2,
+            op(2, OP_LABEL),
+            6,
+            op(4, OP_BIT_REVERSE),
+            4,
+            7,
+            9, // undefined operand
+            op(1, OP_RETURN),
+            op(1, OP_FUNCTION_END),
+        ]);
+        assert!(validate_spirv_structure(&rev_bad).is_err());
     }
 }

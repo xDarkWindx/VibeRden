@@ -95,6 +95,7 @@ const OP_NOT: u16 = 200;
 const OP_BITFIELD_INSERT: u16 = 201;
 const OP_BITFIELD_S_EXTRACT: u16 = 202;
 const OP_BITFIELD_U_EXTRACT: u16 = 203;
+const OP_BIT_REVERSE: u16 = 204;
 const OP_BIT_COUNT: u16 = 205;
 const OP_PHI: u16 = 245;
 const OP_LOOP_MERGE: u16 = 246;
@@ -1135,6 +1136,7 @@ fn emit_alu_inst(
         Inst::BitOr(a, c) => emit_binary(b, OP_BITWISE_OR, b.ty_u32, a, c, val_map)?,
         Inst::BitXor(a, c) => emit_binary(b, OP_BITWISE_XOR, b.ty_u32, a, c, val_map)?,
         Inst::BitNot(a) => emit_unary(b, OP_NOT, b.ty_u32, a, val_map)?,
+        Inst::BitReverse(a) => emit_unary(b, OP_BIT_REVERSE, b.ty_u32, a, val_map)?,
         Inst::BitCount(a) => emit_unary(b, OP_BIT_COUNT, b.ty_u32, a, val_map)?,
         Inst::FindUMsb(a) => emit_glsl_unary(b, GLSL_FIND_UMSB, b.ty_u32, a, val_map)?,
         Inst::FindSMsb(a) => emit_glsl_unary(b, GLSL_FIND_SMSB, b.ty_u32, a, val_map)?,

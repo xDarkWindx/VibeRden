@@ -165,6 +165,7 @@ pub enum Inst {
     BitOr(ValueId, ValueId),
     BitXor(ValueId, ValueId),
     BitNot(ValueId),
+    BitReverse(ValueId),
     BitCount(ValueId),
     FindUMsb(ValueId),
     FindSMsb(ValueId),

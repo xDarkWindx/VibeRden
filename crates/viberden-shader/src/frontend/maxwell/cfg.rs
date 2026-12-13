@@ -39,9 +39,10 @@ enum CfgTerm {
         true_pc: u32,
         false_pc: u32,
     },
-    Exit {
-        pred: Option<MaxwellPredicate>,
-        fall_pc: Option<u32>,
+    Exit,
+    CondExit {
+        pred: MaxwellPredicate,
+        fall_pc: u32,
     },
     Kill,
 }
@@ -245,18 +246,6 @@ impl CfgDiscoverer<'_> {
         Ok(out)
     }
 
-    fn intern_fallthrough(
-        &mut self,
-        next_idx: usize,
-        stack: Vec<ConvToken>,
-        offset: u32,
-    ) -> Result<Option<u32>, ShaderError> {
-        if self.words.get(next_idx).is_none() {
-            return Ok(None);
-        }
-        Ok(Some(self.intern_block((next_idx, stack), offset)?))
-    }
-
     fn intern_fallthrough_or_exit(
         &mut self,
         next_idx: usize,
@@ -334,10 +323,7 @@ impl CfgDiscoverer<'_> {
 
         Ok(CfgBlock {
             body_words,
-            term: CfgTerm::Exit {
-                pred: None,
-                fall_pc: None,
-            },
+            term: CfgTerm::Exit,
             unknown_mitigated,
             control_insns,
         })
@@ -415,16 +401,11 @@ impl CfgDiscoverer<'_> {
                     return Ok(None);
                 }
                 if pred.is_always_true() {
-                    Ok(Some(CfgTerm::Exit {
-                        pred: None,
-                        fall_pc: None,
-                    }))
+                    Ok(Some(CfgTerm::Exit))
                 } else {
-                    let fall_pc = self.intern_fallthrough(next_idx, stack.clone(), word.offset)?;
-                    Ok(Some(CfgTerm::Exit {
-                        pred: Some(pred),
-                        fall_pc,
-                    }))
+                    let fall_pc =
+                        self.intern_fallthrough_or_exit(next_idx, stack.clone(), word.offset)?;
+                    Ok(Some(CfgTerm::CondExit { pred, fall_pc }))
                 }
             }
             MaxwellOpcode::Kil => {
@@ -698,7 +679,7 @@ fn emit_cfg_terminator(
             );
             ctx.emit(None, Inst::Branch(switch_merge));
         }
-        CfgTerm::Exit { pred: None, .. } => {
+        CfgTerm::Exit => {
             ctx.flush_dirty_locals();
             ctx.emit_fragment_outputs();
             let done = ctx.const_u32(u32::MAX);
@@ -711,10 +692,7 @@ fn emit_cfg_terminator(
             );
             ctx.emit(None, Inst::Branch(switch_merge));
         }
-        CfgTerm::Exit {
-            pred: Some(p),
-            fall_pc,
-        } => {
+        CfgTerm::CondExit { pred: p, fall_pc } => {
             let cond = ctx.read_pred(p.index, p.negated);
             ctx.flush_dirty_locals();
             let exit_blk = ctx.new_block();
@@ -743,7 +721,7 @@ fn emit_cfg_terminator(
             ctx.emit(None, Inst::Branch(join_blk));
 
             ctx.set_cur_block(fall_blk);
-            let fall_val = ctx.const_u32(fall_pc.unwrap_or(u32::MAX));
+            let fall_val = ctx.const_u32(fall_pc);
             ctx.emit(
                 None,
                 Inst::StoreLocal {
@@ -1192,5 +1170,30 @@ mod tests {
             .count();
         // 4 stores in the EXIT block at 0x18 + 4 stores in the canonical fall-off Exit block.
         assert_eq!(break_color_stores, 8);
+
+        // 3. Fragment shader ending at slot 2 (0x18) with predicated @P0 EXIT inside general CFG:
+        // both the taken @P0 path and the !P0 fall-off path must emit 4 ColorTarget(0, 0..4) stores.
+        let cond_exit_falloff = pack_bundles(&[
+            enc_pbk(0),         // 0x08 (forces general CFG)
+            enc_nop(),          // 0x10
+            enc_exit(0, false), // 0x18 (last word: !P0 falls off end -> canonical Exit block!)
+        ]);
+        let ce_out = lower_maxwell(&hdr, &cond_exit_falloff, &cfg).unwrap();
+        let ce_color_stores = ce_out
+            .program
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|n| {
+                matches!(
+                    n.inst,
+                    Inst::StoreAttr {
+                        attr: AttrId::ColorTarget(0, _),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(ce_color_stores, 8);
     }
 }

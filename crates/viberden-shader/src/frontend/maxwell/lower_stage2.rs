@@ -356,14 +356,18 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 40) & 1) != 0 || ((raw >> 47) & 1) != 0 {
+        if ((raw >> 47) & 1) != 0 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "BFE BREV/CC not supported",
+                detail: "BFE CC not supported",
             });
         }
         let dest = reg_field(raw, 0);
-        let base = self.read_u32(reg_field(raw, 8));
+        let mut base = self.read_u32(reg_field(raw, 8));
+        if ((raw >> 40) & 1) != 0 {
+            // Maxwell BFE.BREV reverses the 32-bit source word before extracting the bitfield.
+            base = self.emit(Some(IrType::U32), Inst::BitReverse(base));
+        }
         let is_signed = ((raw >> 48) & 1) != 0;
         let c0 = self.const_u32(0);
         let c8 = self.const_u32(8);
@@ -2302,7 +2306,6 @@ mod tests {
             (0x36F8u64 << 48) | (1u64 << 26) | PT,
             (0x36F8u64 << 48) | (1u64 << 56) | PT,
             (0x38F8u64 << 48) | (1u64 << 26) | PT,
-            (0x5C00u64 << 48) | (1u64 << 40) | PT,
             (0x5C00u64 << 48) | (1u64 << 47) | PT,
             (0x5BF0u64 << 48) | (1u64 << 47) | PT,
             (0x5CB8u64 << 48) | (1u64 << 47) | PT | (2u64 << 10) | (2u64 << 8),
@@ -2560,6 +2563,23 @@ mod tests {
         assert!(
             ui.iter()
                 .any(|i| matches!(i, Inst::BitFieldExtract { signed: false, .. }))
+        );
+        assert!(!ui.iter().any(|i| matches!(i, Inst::BitReverse(_))));
+
+        // BFE.BREV (bit 40 = 1): emits BitReverse(base) before BitFieldExtract (unsigned & signed).
+        let brev_u = (0x5C00u64 << 48) | (1u64 << 40) | PT | (1u64 << 8) | (2u64 << 20);
+        let bu = lower_fs(&[brev_u, EXIT]).unwrap();
+        assert!(bu.iter().any(|i| matches!(i, Inst::BitReverse(_))));
+        assert!(
+            bu.iter()
+                .any(|i| matches!(i, Inst::BitFieldExtract { signed: false, .. }))
+        );
+        let brev_s = brev_u | (1u64 << 48);
+        let bs = lower_fs(&[brev_s, EXIT]).unwrap();
+        assert!(bs.iter().any(|i| matches!(i, Inst::BitReverse(_))));
+        assert!(
+            bs.iter()
+                .any(|i| matches!(i, Inst::BitFieldExtract { signed: true, .. }))
         );
 
         // BFI: clamps offset<=31 before 32-safe_offset so offset=33 never wraps; offset>=32 selects base.

@@ -2221,6 +2221,16 @@ fn real_jit_amberlith_mrs_cntvct_daif_and_unknown_unallocated() {
             opcode: 0xD538_0002,
         }
     );
+
+    // Unknown MSR (MSR MIDR_EL1, X0 = 0xD518_0000) must also return UndefinedInstruction, not abort.
+    let (msr_undef_halt, _) = run_single_insn_with_ctx(0xD518_0000, CpuContext::default());
+    assert_eq!(
+        msr_undef_halt,
+        HaltReason::UndefinedInstruction {
+            pc: GuestVAddr::new(base),
+            opcode: 0xD518_0000,
+        }
+    );
 }
 
 #[test]

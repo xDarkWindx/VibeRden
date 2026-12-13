@@ -2,27 +2,44 @@
 //! strictly inside `OUT_DIR` and exporting compiler/artifact metadata via `cargo:rustc-env`.
 
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-fn emit_rerun_directives() {
+fn emit_rerun_tree(dir: &Path, rel_prefix: &str) -> io::Result<()> {
+    println!("cargo:rerun-if-changed={rel_prefix}");
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        entries.push(entry?);
+    }
+    entries.sort_by_key(fs::DirEntry::file_name);
+
+    for entry in entries {
+        let name = entry.file_name();
+        let child_rel = format!("{rel_prefix}/{}", name.to_string_lossy());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            emit_rerun_tree(&entry.path(), &child_rel)?;
+        } else if file_type.is_file() {
+            println!("cargo:rerun-if-changed={child_rel}");
+        }
+    }
+    Ok(())
+}
+
+fn emit_rerun_directives(manifest_dir: &Path) -> io::Result<()> {
     println!("cargo:rerun-if-changed=include/viberden_dynarmic_v1.h");
     println!("cargo:rerun-if-changed=bridge/CMakeLists.txt");
     println!("cargo:rerun-if-changed=bridge/smoke/viberden_dynarmic_smoke.cpp");
     println!("cargo:rerun-if-changed=bridge/dynarmic_bridge.cpp");
     println!("cargo:rerun-if-changed=bridge/compat");
-    println!("cargo:rerun-if-changed=third_party/dynarmic-base");
-    println!(
-        "cargo:rerun-if-changed=third_party/dynarmic-base/dynarmic/frontend/A64/translate/a64_translate.cpp"
-    );
-    println!(
-        "cargo:rerun-if-changed=third_party/dynarmic-base/dynarmic/backend/x64/emit_x64_floating_point.cpp"
-    );
-    println!(
-        "cargo:rerun-if-changed=third_party/dynarmic-base/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp"
-    );
+    emit_rerun_tree(
+        &manifest_dir.join("third_party/dynarmic-base"),
+        "third_party/dynarmic-base",
+    )?;
     println!("cargo:rerun-if-changed=third_party/xbyak");
     println!("cargo:rerun-if-changed=third_party/fmt");
+    Ok(())
 }
 
 #[expect(
@@ -34,12 +51,14 @@ fn emit_rerun_directives() {
     reason = "Cargo build scripts receive OUT_DIR, CARGO_MANIFEST_DIR, and PROFILE via std::env"
 )]
 fn main() -> ExitCode {
-    emit_rerun_directives();
-
     let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR").map(PathBuf::from) else {
         eprintln!("viberden-cpu-dynarmic build.rs: missing CARGO_MANIFEST_DIR");
         return ExitCode::FAILURE;
     };
+    if let Err(err) = emit_rerun_directives(&manifest_dir) {
+        eprintln!("viberden-cpu-dynarmic build.rs: failed to walk vendored sources: {err}");
+        return ExitCode::FAILURE;
+    }
     let Ok(out_dir) = std::env::var("OUT_DIR").map(PathBuf::from) else {
         eprintln!("viberden-cpu-dynarmic build.rs: missing OUT_DIR");
         return ExitCode::FAILURE;

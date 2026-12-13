@@ -1931,7 +1931,8 @@ fn validate_draw_preconditions(
     let rt = cmd
         .rt0
         .ok_or(GpuExecError::InvalidSurface("maxwell3d_draw_missing_rt"))?;
-    let (pixel_width, format) = rt_pixel_width_and_format(&rt)?;
+    let (pixel_width, raw_format) = rt_pixel_width_and_format(&rt)?;
+    let format = raw_format.effective_with_framebuffer_srgb(cmd.framebuffer_srgb);
     if cmd.depth_state.test_enable || cmd.depth_state.write_enable {
         validate_zeta_matches(cmd.zeta, pixel_width, rt.height, rt.range, bus)?;
     }
@@ -2000,7 +2001,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let rt = cmd
             .rt
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_clear_missing_rt"))?;
-        let (pixel_width, format) = rt_pixel_width_and_format(&rt)?;
+        let (pixel_width, raw_format) = rt_pixel_width_and_format(&rt)?;
+        let format = raw_format.effective_with_framebuffer_srgb(cmd.framebuffer_srgb);
         if cmd.clear_z {
             validate_zeta_matches(cmd.zeta, pixel_width, rt.height, rt.range, bus)?;
             if !(0.0..=1.0).contains(&cmd.clear_depth) {
@@ -3237,6 +3239,7 @@ mod tests {
             sampler_binding: 0,
             window_origin: Maxwell3dWindowOrigin::default(),
             surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: true,
         }
     }
 
@@ -3275,6 +3278,7 @@ mod tests {
             scissor: None,
             window_origin: Maxwell3dWindowOrigin::default(),
             surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: true,
         };
 
         let mut bad = base_clear.clone();
@@ -4217,6 +4221,7 @@ mod tests {
             scissor: None,
             window_origin: Maxwell3dWindowOrigin::default(),
             surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: true,
         };
         for mask in [
             (false, true, true, true),
@@ -5796,6 +5801,7 @@ mod tests {
             scissor: None,
             window_origin: Maxwell3dWindowOrigin::default(),
             surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: true,
         };
 
         // 1. Disconnected worker on clear send -> records vk_worker_disconnected.
@@ -6239,6 +6245,7 @@ mod tests {
             scissor: empty_sc,
             window_origin: Maxwell3dWindowOrigin::default(),
             surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: true,
         };
         assert_eq!(
             sink.clear(&bad_z_only, &mut bus),
@@ -6958,6 +6965,7 @@ mod tests {
             scissor: None,
             window_origin: Maxwell3dWindowOrigin::default(),
             surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: true,
         };
         assert_eq!(
             sink.clear(&clear_cmd, &mut bus),
@@ -7585,6 +7593,134 @@ mod tests {
         let u32_out = bus.read_bytes(rt_va, 16);
         assert_eq!(&u32_out[0..4], &0xDEAD_BEEFu32.to_le_bytes());
         assert_eq!(&u32_out[12..16], &[0xA5; 4]);
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn rtx_w12_b2_framebuffer_srgb_toggle_on_clear_and_draw_same_gpu_va() {
+        let mut bus = SparseBus::default();
+        let (prog_va, vb_va, rt_va, cmd_va) = (
+            0x0010_0000u64,
+            0x0020_0000u64,
+            0x0030_0000u64,
+            0x0040_0000u64,
+        );
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let fs_half_red = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 0.5f32.to_bits()),
+                enc_mov32i(1, 0),
+                enc_mov32i(2, 0),
+                enc_mov32i(3, 1.0f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(prog_va, &vs);
+        bus.write_bytes(prog_va + 0x400, &fs_half_red);
+        let mut verts = Vec::new();
+        for f in [
+            -1.0f32, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ] {
+            verts.extend_from_slice(&f.to_le_bytes());
+        }
+        bus.write_bytes(vb_va, &verts);
+        bus.map_zero(rt_va, 4 * 4 * 4);
+
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 42).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: PolicySet::resolve(&[], None).effective,
+            validation: true,
+        });
+        let mut seq = 1u64;
+        let mut submit = |pb: &[u32], bus: &mut SparseBus, sink: &mut VkMaxwell3dSink| {
+            bus.write_words(cmd_va, pb);
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(seq),
+                &[make_gpfifo_entry(cmd_va, pb.len())],
+                bus,
+                sink,
+            )
+            .unwrap();
+            seq += 1;
+        };
+
+        // 1) Clear toggle 1 (boot default) -> 0 -> 1 on 0xD6 A8B8G8R8Srgb at same GPU VA.
+        let mut pb_init = Vec::new();
+        push_one(&mut pb_init, 0x0000, 0xB197);
+        push_bind_rt0(&mut pb_init, rt_va, 4 * 4, 4, 0xD6, 1 << 12);
+        push_bind_viewport(&mut pb_init, 4, 4);
+        push_programs_and_vb(&mut pb_init, prog_va, 0, 0x400, vb_va, verts.len(), 16);
+        push_one(&mut pb_init, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        push_one(
+            &mut pb_init,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            (7 << 27) | (0x01 << 21),
+        );
+        push_inc(
+            &mut pb_init,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[0.5f32.to_bits(), 0, 0, 1.0f32.to_bits()],
+        );
+        push_one(&mut pb_init, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+        submit(&pb_init, &mut bus, &mut sink);
+        let px_c1 = bus.read_bytes(rt_va, 4);
+        assert_eq!(px_c1, vec![188, 0, 0, 255]);
+
+        for (srgb_reg, expect_srgb) in [(0u32, false), (1u32, true)] {
+            let mut pb = Vec::new();
+            push_one(&mut pb, maxwell3d_reg::FRAMEBUFFER_SRGB, srgb_reg);
+            push_one(&mut pb, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+            submit(&pb, &mut bus, &mut sink);
+            let px = bus.read_bytes(rt_va, 4);
+            if expect_srgb {
+                assert_eq!(px, vec![188, 0, 0, 255]);
+            } else {
+                assert!((127..=128).contains(&px[0]), "px={px:?}");
+                assert_eq!(&px[1..4], &[0, 0, 255]);
+            }
+        }
+
+        // 2) Draw toggle 1 -> 0 -> 1 on the same 0xD6 GPU VA (distinct pipeline keys + in-place reconfigure).
+        for (srgb_reg, expect_srgb) in [(1u32, true), (0u32, false), (1u32, true)] {
+            bus.write_bytes(rt_va, &[0u8; 4 * 4 * 4]);
+            let mut pb = Vec::new();
+            push_one(&mut pb, maxwell3d_reg::FRAMEBUFFER_SRGB, srgb_reg);
+            push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+            push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+            push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+            push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+            submit(&pb, &mut bus, &mut sink);
+            let px = bus.read_bytes(rt_va, 4);
+            if expect_srgb {
+                assert_eq!(px, vec![188, 0, 0, 255]);
+            } else {
+                assert!((127..=128).contains(&px[0]), "px={px:?}");
+                assert_eq!(&px[1..4], &[0, 0, 255]);
+            }
+        }
+
+        // 3) 0xFA X8B8G8R8Srgb with FRAMEBUFFER_SRGB=0 + RGB-only clear (0x1C):
+        //    linear 127..=128 AND preserves byte 3 sentinel 0xA5.
+        bus.write_bytes(rt_va, &[0xA5u8; 4 * 4 * 4]);
+        let mut pb_x_srgb = Vec::new();
+        push_bind_rt0(&mut pb_x_srgb, rt_va, 4 * 4, 4, 0xFA, 1 << 12);
+        push_one(&mut pb_x_srgb, maxwell3d_reg::FRAMEBUFFER_SRGB, 0);
+        push_one(&mut pb_x_srgb, maxwell3d_reg::CLEAR_SURFACE, 0x1C);
+        submit(&pb_x_srgb, &mut bus, &mut sink);
+        let px_x = bus.read_bytes(rt_va, 4);
+        assert!((127..=128).contains(&px_x[0]), "px_x={px_x:?}");
+        assert_eq!(&px_x[1..4], &[0, 0, 0xA5]);
 
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0);

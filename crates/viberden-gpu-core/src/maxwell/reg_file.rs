@@ -195,6 +195,18 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         self.shadow_control = control;
     }
 
+    /// Initializes a hardware power-on reset default in both `regs` and `shadow` without
+    /// marking the register dirty or advancing `generation`.
+    pub fn set_reset_default(&mut self, method: u16, value: u32) {
+        let idx = usize::from(method);
+        if let (Some(reg_slot), Some(shadow_slot)) =
+            (self.regs.get_mut(idx), self.shadow.get_mut(idx))
+        {
+            *reg_slot = value;
+            *shadow_slot = value;
+        }
+    }
+
     /// Returns the monotonic generation counter, incremented only when a register value changes.
     #[must_use]
     pub const fn generation(&self) -> u64 {
@@ -737,6 +749,30 @@ mod tests {
         assert_eq!(view.read_reg(0x0200), 0x2222);
         view.rollback();
         assert_eq!(view.read_reg(0x0200), 0x1111);
+        Ok(())
+    }
+
+    #[test]
+    fn set_reset_default_initializes_regs_and_shadow_without_dirty_or_generation()
+    -> Result<(), MaxwellFrontError> {
+        let mut bank: RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS> =
+            RegisterBank::new();
+        bank.set_reset_default(0x056E, 1);
+        assert_eq!(bank.read(0x056E), 1);
+        assert_eq!(bank.read_shadow(0x056E), 1);
+        assert_eq!(bank.generation(), 0);
+        assert!(!bank.dirty().any_dirty());
+
+        // Under ShadowRamControl::Replay, writes replay the reset default from shadow RAM.
+        bank.set_shadow_control(ShadowRamControl::Replay);
+        assert_eq!(bank.write(0x056E, 0)?, 1);
+        assert_eq!(bank.read(0x056E), 1);
+        assert_eq!(bank.generation(), 0);
+        assert!(!bank.dirty().any_dirty());
+
+        // Out-of-bounds method is safely ignored.
+        bank.set_reset_default(u16::MAX, 0xDEAD);
+        assert_eq!(bank.generation(), 0);
         Ok(())
     }
 }

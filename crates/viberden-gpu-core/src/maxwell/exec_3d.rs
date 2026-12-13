@@ -111,6 +111,8 @@ pub struct Maxwell3dClearSnapshot {
     pub window_origin: Maxwell3dWindowOrigin,
     /// Surface clip rectangle (`SURFACE_CLIP_HORIZONTAL` / `SURFACE_CLIP_VERTICAL`).
     pub surface_clip: Maxwell3dSurfaceClip,
+    /// Whether sRGB conversion is enabled (`FRAMEBUFFER_SRGB`, `0x056E`, default `true`).
+    pub framebuffer_srgb: bool,
 }
 
 /// Decoded Maxwell 3D viewport 0 transform and clip rect.
@@ -154,6 +156,10 @@ pub struct Maxwell3dIndexBufferSnapshot {
 
 /// Decoded Maxwell 3D draw snapshot delivered to [`Maxwell3dDrawSink::draw`].
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Maxwell 3D hardware draw snapshot carries independent cull/stencil/color-mask/sRGB enable registers"
+)]
 pub struct Maxwell3dDrawSnapshot {
     /// Logical color output 0 (`render_targets.first().copied().flatten()`), if bound.
     pub rt0: Option<Maxwell3dRenderTarget>,
@@ -216,6 +222,8 @@ pub struct Maxwell3dDrawSnapshot {
     pub window_origin: Maxwell3dWindowOrigin,
     /// Surface clip rectangle (`SURFACE_CLIP_HORIZONTAL` / `SURFACE_CLIP_VERTICAL`).
     pub surface_clip: Maxwell3dSurfaceClip,
+    /// Whether sRGB conversion is enabled (`FRAMEBUFFER_SRGB`, `0x056E`, default `true`).
+    pub framebuffer_srgb: bool,
 }
 
 /// Executes an inline `CONST_BUFFER_DATA` 32-bit LE write into `bus`, failing closed on null VA,
@@ -294,6 +302,7 @@ pub(crate) fn build_clear_snapshot(
         scissor: targets.scissor,
         window_origin: targets.window_origin,
         surface_clip: targets.surface_clip,
+        framebuffer_srgb: targets.framebuffer_srgb,
     }
 }
 
@@ -380,6 +389,7 @@ fn build_draw_snapshot_common(
         sampler_binding: state.sampler_binding,
         window_origin: state.window_origin,
         surface_clip: state.surface_clip,
+        framebuffer_srgb: state.framebuffer_srgb,
     })
 }
 

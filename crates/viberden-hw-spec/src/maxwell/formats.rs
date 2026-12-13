@@ -500,6 +500,28 @@ impl MaxwellRtFormat {
         }
     }
 
+    /// Returns the linear (non-sRGB) counterpart of this format when `FRAMEBUFFER_SRGB` is `0`.
+    #[must_use]
+    pub const fn without_srgb(self) -> Self {
+        match self {
+            Self::A8R8G8B8Srgb => Self::A8R8G8B8Unorm,
+            Self::A8B8G8R8Srgb => Self::A8B8G8R8Unorm,
+            Self::X8R8G8B8Srgb => Self::X8R8G8B8Unorm,
+            Self::X8B8G8R8Srgb => Self::X8B8G8R8Unorm,
+            other => other,
+        }
+    }
+
+    /// Resolves the effective render-target format given `FRAMEBUFFER_SRGB` (`0x056E`).
+    #[must_use]
+    pub const fn effective_with_framebuffer_srgb(self, framebuffer_srgb: bool) -> Self {
+        if framebuffer_srgb {
+            self
+        } else {
+            self.without_srgb()
+        }
+    }
+
     /// Returns the complete [`MaxwellRtFormatInfo`] record for this format.
     #[must_use]
     pub const fn info(self) -> MaxwellRtFormatInfo {
@@ -614,6 +636,19 @@ mod tests {
                 channel_mask
             };
             assert_eq!(fmt.physical_channel_mask(), expected_physical_mask);
+            let expected_without_srgb = match fmt {
+                F::A8R8G8B8Srgb => F::A8R8G8B8Unorm,
+                F::A8B8G8R8Srgb => F::A8B8G8R8Unorm,
+                F::X8R8G8B8Srgb => F::X8R8G8B8Unorm,
+                F::X8B8G8R8Srgb => F::X8B8G8R8Unorm,
+                other => other,
+            };
+            assert_eq!(fmt.without_srgb(), expected_without_srgb);
+            assert_eq!(fmt.effective_with_framebuffer_srgb(true), fmt);
+            assert_eq!(
+                fmt.effective_with_framebuffer_srgb(false),
+                expected_without_srgb
+            );
             assert_eq!(
                 fmt.info(),
                 MaxwellRtFormatInfo {

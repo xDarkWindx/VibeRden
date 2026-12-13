@@ -98,6 +98,8 @@ pub mod maxwell3d_reg {
     pub const TEX_SAMPLER_BASE: u16 = 0x0557;
     /// `TEX_HEADER` (TIC pool) base (`0x1574 / 4`: `addr_hi`, `addr_lo`, `limit`).
     pub const TEX_HEADER_BASE: u16 = 0x055D;
+    /// `FRAMEBUFFER_SRGB` (`0x15B8 / 4`, power-on default `1`).
+    pub const FRAMEBUFFER_SRGB: u16 = 0x056E;
     /// `PROGRAM_REGION` base (`0x1608 / 4`: `addr_hi`, `addr_lo`).
     pub const PROGRAM_REGION_BASE: u16 = 0x0582;
     /// `DRAW_END` (`0x1614 / 4`).
@@ -396,10 +398,16 @@ pub struct Maxwell3dClearTargets {
     pub window_origin: Maxwell3dWindowOrigin,
     /// Surface clip rectangle (`SURFACE_CLIP_HORIZONTAL` / `SURFACE_CLIP_VERTICAL`).
     pub surface_clip: Maxwell3dSurfaceClip,
+    /// Whether sRGB conversion is enabled (`FRAMEBUFFER_SRGB`, `0x056E`, default `true`).
+    pub framebuffer_srgb: bool,
 }
 
 /// Essential Maxwell 3D draw-time state snapshot for `deko3d` / `amberlith`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Maxwell 3D hardware draw state carries independent cull/stencil/color-mask/sRGB enable registers"
+)]
 pub struct Maxwell3dDrawState {
     /// Active primitive topology (`DRAW_BEGIN` or `TOPOLOGY_OVERRIDE`).
     pub topology: u32,
@@ -460,6 +468,8 @@ pub struct Maxwell3dDrawState {
     pub window_origin: Maxwell3dWindowOrigin,
     /// Surface clip rectangle (`SURFACE_CLIP_HORIZONTAL` / `SURFACE_CLIP_VERTICAL`).
     pub surface_clip: Maxwell3dSurfaceClip,
+    /// Whether sRGB conversion is enabled (`FRAMEBUFFER_SRGB`, `0x056E`, default `true`).
+    pub framebuffer_srgb: bool,
 }
 
 /// Value-boundary operation kind emitted by [`Maxwell3dEngine`].
@@ -654,8 +664,10 @@ impl Maxwell3dEngine {
                 "max_i2m_upload_bytes must be > 0",
             ));
         }
+        let mut regs = RegisterBank::new();
+        regs.set_reset_default(maxwell3d_reg::FRAMEBUFFER_SRGB, 1);
         Ok(Self {
-            regs: RegisterBank::new(),
+            regs,
             mme: MaxwellMmeState::new(mme_limits)?,
             upload: MaxwellI2mState::default(),
             max_upload_bytes,
@@ -1155,6 +1167,7 @@ impl Maxwell3dEngine {
                     scissor,
                     window_origin: self.decode_window_origin(),
                     surface_clip: self.decode_surface_clip(),
+                    framebuffer_srgb: self.regs.read(maxwell3d_reg::FRAMEBUFFER_SRGB) != 0,
                 }),
             },
         })
@@ -1422,6 +1435,7 @@ impl Maxwell3dEngine {
             sampler_binding,
             window_origin: self.decode_window_origin(),
             surface_clip: self.decode_surface_clip(),
+            framebuffer_srgb: self.regs.read(maxwell3d_reg::FRAMEBUFFER_SRGB) != 0,
         })
     }
 
@@ -3301,6 +3315,73 @@ mod tests {
             Some(Maxwell3dOpKind::ClearSurface { targets, .. })
                 if targets.window_origin == Maxwell3dWindowOrigin::default()
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn framebuffer_srgb_defaults_to_true_and_toggles_in_clear_and_draw()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        // Boot default is 1 without marking dirty or advancing generation.
+        assert_eq!(eng.regs().read(maxwell3d_reg::FRAMEBUFFER_SRGB), 1);
+        assert_eq!(eng.regs().read_shadow(maxwell3d_reg::FRAMEBUFFER_SRGB), 1);
+        assert_eq!(eng.regs().generation(), 0);
+        assert!(!eng.regs().dirty().any_dirty());
+
+        // Replay mode preserves the power-on reset default of 1.
+        let mut ops = Vec::new();
+        write_reg(
+            &mut eng,
+            MAXWELL_3D_SHADOW_RAM_CONTROL,
+            ShadowRamControl::Replay as u32,
+            &mut ops,
+        )?;
+        write_reg(&mut eng, maxwell3d_reg::FRAMEBUFFER_SRGB, 0, &mut ops)?;
+        assert_eq!(eng.regs().read(maxwell3d_reg::FRAMEBUFFER_SRGB), 1);
+        write_reg(
+            &mut eng,
+            MAXWELL_3D_SHADOW_RAM_CONTROL,
+            ShadowRamControl::Track as u32,
+            &mut ops,
+        )?;
+
+        // Bind minimal RT[0] and verify default=true -> 0 -> 1 in ClearSurface and DrawArrays.
+        for (m, v) in [
+            (maxwell3d_reg::RT_BASE, 0),
+            (maxwell3d_reg::RT_BASE + 1, 0x0010_0000),
+            (maxwell3d_reg::RT_BASE + 2, 16),
+            (maxwell3d_reg::RT_BASE + 3, 4),
+            (maxwell3d_reg::RT_BASE + 4, 0xD6),
+            (maxwell3d_reg::RT_BASE + 5, 1 << 12),
+            (maxwell3d_reg::RT_CONTROL, 1),
+            (maxwell3d_reg::DRAW_BEGIN, 4),
+            (maxwell3d_reg::VERTEX_BUFFER_COUNT, 3),
+        ] {
+            write_reg(&mut eng, m, v, &mut ops)?;
+        }
+
+        for (set_val, expected) in [(None, true), (Some(0u32), false), (Some(1u32), true)] {
+            ops.clear();
+            if let Some(v) = set_val {
+                write_reg(&mut eng, maxwell3d_reg::FRAMEBUFFER_SRGB, v, &mut ops)?;
+            }
+            write_reg(&mut eng, maxwell3d_reg::CLEAR_SURFACE, 0x3C, &mut ops)?;
+            write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+            assert_eq!(ops.len(), 2);
+            let [clear_op, draw_op] = ops.as_slice() else {
+                return Err("expected 2 ops".into());
+            };
+            assert!(matches!(
+                &clear_op.kind,
+                Maxwell3dOpKind::ClearSurface { targets, .. }
+                    if targets.framebuffer_srgb == expected
+            ));
+            assert!(matches!(
+                &draw_op.kind,
+                Maxwell3dOpKind::DrawArrays { state, .. }
+                    if state.framebuffer_srgb == expected
+            ));
+        }
         Ok(())
     }
 

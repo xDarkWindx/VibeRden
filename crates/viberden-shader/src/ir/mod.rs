@@ -135,6 +135,8 @@ pub enum Inst {
     IAdd(ValueId, ValueId),
     ISub(ValueId, ValueId),
     IMul(ValueId, ValueId),
+    UMulHi(ValueId, ValueId),
+    SMulHi(ValueId, ValueId),
     SMin(ValueId, ValueId),
     SMax(ValueId, ValueId),
     UMin(ValueId, ValueId),

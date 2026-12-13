@@ -53,9 +53,11 @@ pub enum MaxwellOpcode {
     Pbk,
     Ssy,
     Pcnt,
+    Pret,
     Brk,
     Cont,
     Sync,
+    Ret,
     MovReg,
     MovCbuf,
     MovImm,
@@ -101,6 +103,14 @@ pub enum MaxwellOpcode {
     LeaLoReg,
     LeaLoCbuf,
     LeaLoImm,
+    ImulReg,
+    ImulCbuf,
+    ImulImm,
+    Imul32i,
+    ImadReg,
+    ImadRc,
+    ImadCr,
+    ImadImm,
     XmadReg,
     XmadCr,
     XmadRc,
@@ -190,7 +200,7 @@ impl MaxwellOpcode {
     /// `[19:16]` (`PBK`, `SSY`, `PCNT` per `Vibeden control_flow.cpp:333-339`).
     #[must_use]
     pub const fn is_unpredicated(self) -> bool {
-        matches!(self, Self::Pbk | Self::Ssy | Self::Pcnt)
+        matches!(self, Self::Pbk | Self::Ssy | Self::Pcnt | Self::Pret)
     }
 }
 
@@ -233,6 +243,8 @@ const OPCODE_TABLE: &[(u16, u16, MaxwellOpcode)] = &[
     (0xFFF8, 0x5C10, MaxwellOpcode::IaddReg),
     (0xFFF8, 0x4C20, MaxwellOpcode::ImnmxCbuf),
     (0xFFF8, 0x5C20, MaxwellOpcode::ImnmxReg),
+    (0xFFF8, 0x4C38, MaxwellOpcode::ImulCbuf),
+    (0xFFF8, 0x5C38, MaxwellOpcode::ImulReg),
     (0xFFF8, 0x4C18, MaxwellOpcode::IscaddCbuf),
     (0xFFF8, 0x5C18, MaxwellOpcode::IscaddReg),
     (0xFFF8, 0xEF90, MaxwellOpcode::Ldc),
@@ -264,10 +276,12 @@ const OPCODE_TABLE: &[(u16, u16, MaxwellOpcode)] = &[
     (0xFFF8, 0xF0F8, MaxwellOpcode::Sync),
     // 12-bit prefix masks (bits 63..52)
     (0xFFF0, 0xE240, MaxwellOpcode::Bra),
+    (0xFFF0, 0xE270, MaxwellOpcode::Pret),
     (0xFFF0, 0xE290, MaxwellOpcode::Ssy),
     (0xFFF0, 0xE2A0, MaxwellOpcode::Pbk),
     (0xFFF0, 0xE2B0, MaxwellOpcode::Pcnt),
     (0xFFF0, 0xE300, MaxwellOpcode::Exit),
+    (0xFFF0, 0xE320, MaxwellOpcode::Ret),
     (0xFFF0, 0xE330, MaxwellOpcode::Kil),
     (0xFFF0, 0xE340, MaxwellOpcode::Brk),
     (0xFFF0, 0xE350, MaxwellOpcode::Cont),
@@ -303,6 +317,7 @@ const OPCODE_TABLE: &[(u16, u16, MaxwellOpcode)] = &[
     (0xFEF8, 0x38E0, MaxwellOpcode::I2iImm),
     (0xFEF8, 0x3810, MaxwellOpcode::IaddImm),
     (0xFEF8, 0x3820, MaxwellOpcode::ImnmxImm),
+    (0xFEF8, 0x3838, MaxwellOpcode::ImulImm),
     (0xFEF8, 0x3818, MaxwellOpcode::IscaddImm),
     (0xFEF8, 0x36D0, MaxwellOpcode::LeaLoImm),
     (0xFEF8, 0x3840, MaxwellOpcode::LopImm),
@@ -328,9 +343,14 @@ const OPCODE_TABLE: &[(u16, u16, MaxwellOpcode)] = &[
     (0xFF80, 0x4980, MaxwellOpcode::FfmaCr),
     (0xFF80, 0x5180, MaxwellOpcode::FfmaRc),
     (0xFF80, 0x5980, MaxwellOpcode::FfmaReg),
+    (0xFF80, 0x4A00, MaxwellOpcode::ImadCr),
+    (0xFF80, 0x5200, MaxwellOpcode::ImadRc),
+    (0xFF80, 0x5A00, MaxwellOpcode::ImadReg),
     (0xFF80, 0x5100, MaxwellOpcode::XmadRc),
     (0xFE80, 0x3280, MaxwellOpcode::FfmaImm),
+    (0xFE80, 0x3400, MaxwellOpcode::ImadImm),
     (0xFF00, 0x1E00, MaxwellOpcode::Fmul32i),
+    (0xFF00, 0x1F00, MaxwellOpcode::Imul32i),
     (0xFF00, 0x4800, MaxwellOpcode::FsetCbuf),
     (0xFF00, 0x5800, MaxwellOpcode::FsetReg),
     (0xFF00, 0xE000, MaxwellOpcode::Ipa),

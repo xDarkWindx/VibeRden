@@ -22,6 +22,7 @@ enum ConvTokenKind {
     Pbk,
     Ssy,
     Pcnt,
+    Pret,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -75,7 +76,9 @@ pub(super) fn needs_general_cfg(words: &[DecodedWord]) -> bool {
                 | MaxwellOpcode::Ssy
                 | MaxwellOpcode::Sync
                 | MaxwellOpcode::Pcnt
-                | MaxwellOpcode::Cont => return true,
+                | MaxwellOpcode::Cont
+                | MaxwellOpcode::Pret
+                | MaxwellOpcode::Ret => return true,
                 MaxwellOpcode::Bra => {
                     if (word.raw & 0x20) != 0 {
                         return false;
@@ -184,7 +187,11 @@ fn collect_leaders(words: &[DecodedWord], offset_to_idx: &BTreeMap<u32, usize>) 
             && !decoded.pred.is_always_false()
             && matches!(
                 decoded.opcode,
-                MaxwellOpcode::Bra | MaxwellOpcode::Pbk | MaxwellOpcode::Ssy | MaxwellOpcode::Pcnt
+                MaxwellOpcode::Bra
+                    | MaxwellOpcode::Pbk
+                    | MaxwellOpcode::Ssy
+                    | MaxwellOpcode::Pcnt
+                    | MaxwellOpcode::Pret
             )
             && let Ok(tgt) = compute_branch_target(word, offset_to_idx)
         {
@@ -339,7 +346,7 @@ impl CfgDiscoverer<'_> {
     ) -> Result<Option<CfgTerm>, ShaderError> {
         let next_idx = idx.saturating_add(1);
         match opcode {
-            MaxwellOpcode::Pbk | MaxwellOpcode::Ssy | MaxwellOpcode::Pcnt => {
+            MaxwellOpcode::Pbk | MaxwellOpcode::Ssy | MaxwellOpcode::Pcnt | MaxwellOpcode::Pret => {
                 let target_idx = compute_branch_target(word, self.offset_to_idx)?;
                 if stack.len() >= MAX_CONV_STACK_DEPTH {
                     return Err(ShaderError::UnsupportedFeature {
@@ -350,7 +357,8 @@ impl CfgDiscoverer<'_> {
                 let kind = match opcode {
                     MaxwellOpcode::Pbk => ConvTokenKind::Pbk,
                     MaxwellOpcode::Ssy => ConvTokenKind::Ssy,
-                    _ => ConvTokenKind::Pcnt,
+                    MaxwellOpcode::Pcnt => ConvTokenKind::Pcnt,
+                    _ => ConvTokenKind::Pret,
                 };
                 stack.push(ConvToken { kind, target_idx });
                 *control_insns = control_insns.saturating_add(1);
@@ -382,7 +390,7 @@ impl CfgDiscoverer<'_> {
                     }))
                 }
             }
-            MaxwellOpcode::Brk | MaxwellOpcode::Sync | MaxwellOpcode::Cont => {
+            MaxwellOpcode::Brk | MaxwellOpcode::Sync | MaxwellOpcode::Cont | MaxwellOpcode::Ret => {
                 self.step_conv_pop(idx, word, opcode, pred, stack, control_insns)
             }
             MaxwellOpcode::Exit => {
@@ -459,7 +467,8 @@ impl CfgDiscoverer<'_> {
         let expected = match opcode {
             MaxwellOpcode::Brk => ConvTokenKind::Pbk,
             MaxwellOpcode::Sync => ConvTokenKind::Ssy,
-            _ => ConvTokenKind::Pcnt,
+            MaxwellOpcode::Cont => ConvTokenKind::Pcnt,
+            _ => ConvTokenKind::Pret,
         };
         let pos = stack.iter().rposition(|t| t.kind == expected).ok_or(
             ShaderError::UnsupportedFeature {
@@ -1085,6 +1094,29 @@ mod tests {
         assert!(matches!(
             lower_maxwell(&hdr, &loop_code, &tight_cfg),
             Err(ShaderError::PassBudgetExceeded { .. })
+        ));
+
+        // PRET (unpredicated, bits [19:16]==0) + BRA subroutine + RET -> EXIT succeeds,
+        // while RET without matching PRET fails closed.
+        let pret_insn = |rel_bytes: i32| -> u64 {
+            let off24 = u64::from(rel_bytes.cast_unsigned() & 0x00FF_FFFF);
+            (0xE270u64 << 48) | (off24 << 20)
+        };
+        let ret_insn = (0xE320u64 << 48) | PT | 0x0F;
+        // 0x08: PRET -> 0x18 (rel = +8), 0x10: BRA -> 0x28 (rel = +16), 0x18: EXIT, 0x28: RET
+        let pret_ret_code = pack_bundles(&[
+            pret_insn(8),          // 0x08 -> 0x18
+            enc_bra(16, 7, false), // 0x10 -> 0x28
+            enc_exit(7, false),    // 0x18 (return target)
+            ret_insn,              // 0x28 (subroutine body)
+        ]);
+        let pret_out = lower_maxwell(&hdr, &pret_ret_code, &cfg).unwrap();
+        assert_ne!(pret_out.program.locals.len(), 0);
+
+        // RET without PRET fails closed.
+        assert!(matches!(
+            lower_maxwell(&hdr, &pack_bundles(&[ret_insn, enc_exit(7, false)]), &cfg),
+            Err(ShaderError::UnsupportedFeature { .. })
         ));
     }
 }

@@ -56,6 +56,8 @@ const OP_ISUB: u16 = 130;
 const OP_IMUL: u16 = 132;
 const OP_FMUL: u16 = 133;
 const OP_FDIV: u16 = 136;
+const OP_UMUL_EXTENDED: u16 = 151;
+const OP_SMUL_EXTENDED: u16 = 152;
 const OP_LOGICAL_NOT_EQUAL: u16 = 165;
 const OP_LOGICAL_OR: u16 = 166;
 const OP_LOGICAL_AND: u16 = 167;
@@ -218,6 +220,7 @@ struct SpirvBuilder<'a> {
     ty_ptr_fn_u32: Option<u32>,
     ty_ptr_fn_bool: Option<u32>,
     ty_ptr_fn_f32: Option<u32>,
+    ty_struct_u32_pair: Option<u32>,
     ty_vec2_f32: Option<u32>,
     ty_vec2_u32: Option<u32>,
     ty_vec3_u32: Option<u32>,
@@ -273,6 +276,7 @@ impl<'a> SpirvBuilder<'a> {
             ty_ptr_fn_u32: None,
             ty_ptr_fn_bool: None,
             ty_ptr_fn_f32: None,
+            ty_struct_u32_pair: None,
             ty_vec2_f32: None,
             ty_vec2_u32: None,
             ty_vec3_u32: None,
@@ -421,6 +425,20 @@ impl<'a> SpirvBuilder<'a> {
             &[self.ty_f32, id, bits],
         );
         self.consts_f32.insert(bits, id);
+        id
+    }
+
+    fn ty_struct_u32_pair(&mut self) -> u32 {
+        if let Some(id) = self.ty_struct_u32_pair {
+            return id;
+        }
+        let id = self.alloc_id();
+        push_op(
+            &mut self.types_consts_vars,
+            OP_TYPE_STRUCT,
+            &[id, self.ty_u32, self.ty_u32],
+        );
+        self.ty_struct_u32_pair = Some(id);
         id
     }
 
@@ -999,6 +1017,26 @@ fn emit_glsl_binary(
     Ok(res)
 }
 
+fn emit_mul_hi(
+    b: &mut SpirvBuilder<'_>,
+    spv_op: u16,
+    a: ValueId,
+    c: ValueId,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<u32, ShaderError> {
+    let (la, lc) = (lookup_val(a, val_map)?, lookup_val(c, val_map)?);
+    let pair_ty = b.ty_struct_u32_pair();
+    let pair_id = b.alloc_id();
+    push_op(&mut b.body, spv_op, &[pair_ty, pair_id, la, lc]);
+    let hi_id = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_COMPOSITE_EXTRACT,
+        &[b.ty_u32, hi_id, pair_id, 1],
+    );
+    Ok(hi_id)
+}
+
 fn emit_alu_inst(
     b: &mut SpirvBuilder<'_>,
     inst: &Inst,
@@ -1039,6 +1077,8 @@ fn emit_alu_inst(
         Inst::IAdd(a, c) => emit_binary(b, OP_IADD, b.ty_u32, a, c, val_map)?,
         Inst::ISub(a, c) => emit_binary(b, OP_ISUB, b.ty_u32, a, c, val_map)?,
         Inst::IMul(a, c) => emit_binary(b, OP_IMUL, b.ty_u32, a, c, val_map)?,
+        Inst::UMulHi(a, c) => emit_mul_hi(b, OP_UMUL_EXTENDED, a, c, val_map)?,
+        Inst::SMulHi(a, c) => emit_mul_hi(b, OP_SMUL_EXTENDED, a, c, val_map)?,
         Inst::SMin(a, c) => emit_glsl_binary(b, GLSL_SMIN, b.ty_u32, a, c, val_map)?,
         Inst::SMax(a, c) => emit_glsl_binary(b, GLSL_SMAX, b.ty_u32, a, c, val_map)?,
         Inst::UMin(a, c) => emit_glsl_binary(b, GLSL_UMIN, b.ty_u32, a, c, val_map)?,

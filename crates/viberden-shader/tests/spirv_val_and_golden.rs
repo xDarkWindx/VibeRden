@@ -2104,3 +2104,83 @@ fn spirv_val_validates_w13_c6b_fset_fcmp_fp32i_rro_and_ftz_fmz_scale() {
     let res = translate_maxwell_to_spirv(&build_stream(fs_hdr, &insns), &cfg).unwrap();
     assert_spirv_val_ok("w13_c6b_fset_fcmp_fp32i_rro_ftz_fmz_scale", &res.spirv);
 }
+
+#[test]
+fn spirv_val_validates_w13_c8_imul_imul32i_imad_and_pret_ret() {
+    let cfg = TranslateConfig::default();
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    // 1. Straight-line IMUL (lo, UMulHi, SMulHi, S32.U32, U32.S32), IMUL32I (exact amberlith words),
+    // and IMAD (reg, cr, rc, imm).
+    let alu_insns = [
+        enc_mov32i(1, 0x8000_0003),
+        enc_mov32i(2, 0x0000_0007),
+        enc_mov32i(3, 0x0000_0005),
+        // IMUL reg lo, hi U32.U32, cbuf hi S32.S32, imm hi S32.U32, reg hi U32.S32
+        (0x5C38u64 << 48) | (2u64 << 20) | PRED_PT | (1u64 << 8) | 4,
+        (0x5C38u64 << 48) | (1u64 << 39) | (2u64 << 20) | PRED_PT | (1u64 << 8) | 5,
+        (0x4C38u64 << 48) | (3u64 << 40) | (1u64 << 39) | (1u64 << 20) | PRED_PT | (1u64 << 8) | 6,
+        (0x3838u64 << 48) | (1u64 << 40) | (1u64 << 39) | (13u64 << 20) | PRED_PT | (1u64 << 8) | 7,
+        (0x5C38u64 << 48) | (1u64 << 41) | (1u64 << 39) | (2u64 << 20) | PRED_PT | (1u64 << 8) | 8,
+        // Exact amberlith IMUL32I words
+        0x1f20_c6f4_5450_0001u64 | PRED_PT,
+        0x1f25_5555_5567_0003u64,
+        // IMAD reg, cr (hi S32.S32 + neg_ab), rc (hi U32.U32 + neg_c), imm (hi S32.U32 + neg_ab + neg_c)
+        (0x5A00u64 << 48) | (3u64 << 39) | (2u64 << 20) | PRED_PT | (1u64 << 8) | 9,
+        (0x4A00u64 << 48)
+            | (1u64 << 54)
+            | (1u64 << 53)
+            | (1u64 << 52)
+            | (1u64 << 48)
+            | (3u64 << 39)
+            | (1u64 << 20)
+            | PRED_PT
+            | (1u64 << 8)
+            | 0x0A,
+        (0x5200u64 << 48)
+            | (1u64 << 54)
+            | (1u64 << 51)
+            | (3u64 << 39)
+            | (2u64 << 20)
+            | PRED_PT
+            | (1u64 << 8)
+            | 0x0B,
+        (0x3400u64 << 48)
+            | (1u64 << 54)
+            | (1u64 << 52)
+            | (1u64 << 51)
+            | (1u64 << 48)
+            | (3u64 << 39)
+            | (21u64 << 20)
+            | PRED_PT
+            | (1u64 << 8)
+            | 0x0C,
+        // Consume results into R0 so OpUMulExtended/OpSMulExtended are live in SPIR-V.
+        enc_iadd_reg(0, 4, 5),
+        enc_iadd_reg(0, 0, 6),
+        enc_iadd_reg(0, 0, 7),
+        enc_iadd_reg(0, 0, 8),
+        enc_iadd_reg(0, 0, 9),
+        enc_iadd_reg(0, 0, 0x0A),
+        enc_iadd_reg(0, 0, 0x0B),
+        enc_iadd_reg(0, 0, 0x0C),
+        enc_exit(),
+    ];
+    let r_alu = translate_maxwell_to_spirv(&build_stream(fs_hdr, &alu_insns), &cfg).unwrap();
+    assert_spirv_val_ok("w13_c8_imul_imul32i_imad", &r_alu.spirv);
+
+    // 2. PRET (unpredicated, bits [19:16]==0) + BRA subroutine + RET -> EXIT.
+    let pret_insn = |rel_bytes: i32| -> u64 {
+        let off24 = u64::from(rel_bytes.cast_unsigned() & 0x00FF_FFFF);
+        (0xE270u64 << 48) | (off24 << 20)
+    };
+    let ret_insn = (0xE320u64 << 48) | PRED_PT | 0x0F;
+    let pret_insns = [
+        pret_insn(8),               // 0x08 -> 0x18
+        enc_bra_rel(16, 7, false),  // 0x10 -> 0x28
+        enc_exit(),                 // 0x18 (return target)
+        enc_mov32i(0, 0x3F80_0000), // 0x28 (subroutine body)
+        ret_insn,                   // 0x30 (returns to 0x18)
+    ];
+    let r_pret = translate_maxwell_to_spirv(&build_stream(fs_hdr, &pret_insns), &cfg).unwrap();
+    assert_spirv_val_ok("w13_c8_pret_ret_subroutine", &r_pret.spirv);
+}

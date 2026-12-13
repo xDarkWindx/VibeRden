@@ -73,6 +73,39 @@ impl LowerCtx<'_> {
                 let mask = self.read_imm20_u32(raw);
                 self.lower_r2p(raw, mask, guard, off)?;
             }
+            MaxwellOpcode::ImulReg => {
+                let b = self.read_u32(reg_field(raw, 20));
+                self.lower_imul(raw, b, guard, off)?;
+            }
+            MaxwellOpcode::ImulCbuf => {
+                let b = self.read_cbuf_u32(raw, off)?;
+                self.lower_imul(raw, b, guard, off)?;
+            }
+            MaxwellOpcode::ImulImm => {
+                let b = self.read_imm20_u32(raw);
+                self.lower_imul(raw, b, guard, off)?;
+            }
+            MaxwellOpcode::Imul32i => self.lower_imul32i(raw, guard, off)?,
+            MaxwellOpcode::ImadReg => {
+                let b = self.read_u32(reg_field(raw, 20));
+                let c = self.read_u32(reg_field(raw, 39));
+                self.lower_imad(raw, (b, c), guard, off)?;
+            }
+            MaxwellOpcode::ImadCr => {
+                let b = self.read_cbuf_u32(raw, off)?;
+                let c = self.read_u32(reg_field(raw, 39));
+                self.lower_imad(raw, (b, c), guard, off)?;
+            }
+            MaxwellOpcode::ImadImm => {
+                let b = self.read_imm20_u32(raw);
+                let c = self.read_u32(reg_field(raw, 39));
+                self.lower_imad(raw, (b, c), guard, off)?;
+            }
+            MaxwellOpcode::ImadRc => {
+                let b = self.read_u32(reg_field(raw, 39));
+                let c = self.read_cbuf_u32(raw, off)?;
+                self.lower_imad(raw, (b, c), guard, off)?;
+            }
             _ => {}
         }
         Ok(())
@@ -364,6 +397,128 @@ impl LowerCtx<'_> {
         }
         Ok(())
     }
+
+    fn lower_int_mul_core(
+        &mut self,
+        op_a: ValueId,
+        op_b: ValueId,
+        hi: bool,
+        signed_a: bool,
+        signed_b: bool,
+    ) -> ValueId {
+        if !hi {
+            return self.emit(Some(IrType::U32), Inst::IMul(op_a, op_b));
+        }
+        if !signed_a && !signed_b {
+            return self.emit(Some(IrType::U32), Inst::UMulHi(op_a, op_b));
+        }
+        if signed_a && signed_b {
+            return self.emit(Some(IrType::U32), Inst::SMulHi(op_a, op_b));
+        }
+        // Mixed-sign high 32-bit product without Int64: UMulHi(a, b) - (signed_op <s 0 ? other_op : 0).
+        let hi_val = self.emit(Some(IrType::U32), Inst::UMulHi(op_a, op_b));
+        let zero = self.const_u32(0);
+        let (signed_op, other_op) = if signed_a { (op_a, op_b) } else { (op_b, op_a) };
+        let is_neg = self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Lt,
+                signed: true,
+                lhs: signed_op,
+                rhs: zero,
+            },
+        );
+        let corr = self.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                cond: is_neg,
+                if_true: other_op,
+                if_false: zero,
+                ty: IrType::U32,
+            },
+        );
+        self.emit(Some(IrType::U32), Inst::ISub(hi_val, corr))
+    }
+
+    fn lower_imul(
+        &mut self,
+        raw: u64,
+        op_b: ValueId,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        if ((raw >> 47) & 1) != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "IMUL CC not supported",
+            });
+        }
+        let dest = reg_field(raw, 0);
+        let op_a = self.read_u32(reg_field(raw, 8));
+        let hi = ((raw >> 39) & 1) != 0;
+        let signed_a = ((raw >> 40) & 1) != 0;
+        let signed_b = ((raw >> 41) & 1) != 0;
+        let res = self.lower_int_mul_core(op_a, op_b, hi, signed_a, signed_b);
+        self.write_u32(dest, res, guard);
+        Ok(())
+    }
+
+    fn lower_imul32i(
+        &mut self,
+        raw: u64,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        if ((raw >> 52) & 1) != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "IMUL32I CC not supported",
+            });
+        }
+        let dest = reg_field(raw, 0);
+        let op_a = self.read_u32(reg_field(raw, 8));
+        let op_b = self.read_imm32_u32(raw);
+        let hi = ((raw >> 53) & 1) != 0;
+        let signed_a = ((raw >> 54) & 1) != 0;
+        let signed_b = ((raw >> 55) & 1) != 0;
+        let res = self.lower_int_mul_core(op_a, op_b, hi, signed_a, signed_b);
+        self.write_u32(dest, res, guard);
+        Ok(())
+    }
+
+    fn lower_imad(
+        &mut self,
+        raw: u64,
+        (op_b, mut op_c): (ValueId, ValueId),
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        if ((raw >> 47) & 1) != 0 || ((raw >> 49) & 1) != 0 || ((raw >> 50) & 1) != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "IMAD CC/X/SAT not supported",
+            });
+        }
+        let dest = reg_field(raw, 0);
+        let op_a = self.read_u32(reg_field(raw, 8));
+        let signed_a = ((raw >> 48) & 1) != 0;
+        let neg_c = ((raw >> 51) & 1) != 0;
+        let neg_ab = ((raw >> 52) & 1) != 0;
+        let signed_b = ((raw >> 53) & 1) != 0;
+        let hi = ((raw >> 54) & 1) != 0;
+        let mut prod = self.lower_int_mul_core(op_a, op_b, hi, signed_a, signed_b);
+        if neg_ab {
+            let zero = self.const_u32(0);
+            prod = self.emit(Some(IrType::U32), Inst::ISub(zero, prod));
+        }
+        if neg_c {
+            let zero = self.const_u32(0);
+            op_c = self.emit(Some(IrType::U32), Inst::ISub(zero, op_c));
+        }
+        let res = self.emit(Some(IrType::U32), Inst::IAdd(prod, op_c));
+        self.write_u32(dest, res, guard);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -592,5 +747,236 @@ mod tests {
             lower_fs(&[r2p_reg | (1u64 << 40), EXIT]),
             Err(ShaderError::UnsupportedFeature { .. })
         ));
+    }
+
+    #[test]
+    fn imul_and_imul32i_variants_signs_and_fail_closed() {
+        let mov32i = |dst: u64, imm: u32| {
+            (0x0100u64 << 48) | (u64::from(imm) << 20) | PT | (0xFu64 << 12) | dst
+        };
+        // IMUL_reg lo (hi=0) -> IMul, no UMulHi/SMulHi.
+        let imul_lo = (0x5C38u64 << 48) | (2u64 << 20) | PT | (1u64 << 8);
+        let lo = lower_fs(&[imul_lo, EXIT]).unwrap();
+        assert!(lo.iter().any(|(_, i)| matches!(i, Inst::IMul(_, _))));
+        assert!(
+            !lo.iter()
+                .any(|(_, i)| matches!(i, Inst::UMulHi(_, _) | Inst::SMulHi(_, _)))
+        );
+
+        // IMUL_reg hi U32.U32 -> UMulHi, no SMulHi, no ISub.
+        let imul_hi_uu = imul_lo | (1u64 << 39);
+        let uu = lower_fs(&[imul_hi_uu, EXIT]).unwrap();
+        assert!(uu.iter().any(|(_, i)| matches!(i, Inst::UMulHi(_, _))));
+        assert!(
+            !uu.iter()
+                .any(|(_, i)| matches!(i, Inst::SMulHi(_, _) | Inst::ISub(_, _)))
+        );
+
+        // IMUL_cbuf hi S32.S32 -> LoadCbuf + SMulHi.
+        let imul_hi_ss =
+            (0x4C38u64 << 48) | (3u64 << 40) | (1u64 << 39) | (2u64 << 20) | PT | (1u64 << 8);
+        let ss = lower_fs(&[imul_hi_ss, EXIT]).unwrap();
+        assert!(ss.iter().any(|(_, i)| matches!(
+            i,
+            Inst::LoadCbuf {
+                binding: 0,
+                byte_offset: 8
+            }
+        )));
+        assert!(ss.iter().any(|(_, i)| matches!(i, Inst::SMulHi(_, _))));
+
+        // IMUL_imm hi S32.U32 (signed_a=1, signed_b=0): checks op_a <s 0, selects op_b, subtracts from UMulHi.
+        let imul_mixed_su =
+            (0x3838u64 << 48) | (1u64 << 40) | (1u64 << 39) | (77u64 << 20) | PT | (1u64 << 8);
+        let su = lower_fs(&[mov32i(1, 0x8000_0001), imul_mixed_su, EXIT]).unwrap();
+        let a_id = su
+            .iter()
+            .find_map(|(id, i)| (*i == Inst::ConstU32(0x8000_0001)).then_some(*id))
+            .unwrap();
+        let b_id = su
+            .iter()
+            .find_map(|(id, i)| (*i == Inst::ConstU32(77)).then_some(*id))
+            .unwrap();
+        assert!(su.iter().any(|(_, i)| matches!(i, Inst::UMulHi(_, _))));
+        assert!(su.iter().any(|(_, i)| matches!(
+            i,
+            Inst::CmpU32 {
+                op: CmpOp::Lt,
+                signed: true,
+                lhs,
+                ..
+            } if *lhs == a_id
+        )));
+        assert!(su.iter().any(|(_, i)| matches!(
+            i,
+            Inst::Select {
+                if_true,
+                ty: IrType::U32,
+                ..
+            } if *if_true == b_id
+        )));
+        assert!(su.iter().any(|(_, i)| matches!(i, Inst::ISub(_, _))));
+
+        // IMUL_reg hi U32.S32 (signed_a=0, signed_b=1): checks op_b <s 0, selects op_a, subtracts from UMulHi.
+        let imul_mixed_us =
+            (0x5C38u64 << 48) | (1u64 << 41) | (1u64 << 39) | (2u64 << 20) | PT | (1u64 << 8);
+        let us = lower_fs(&[mov32i(1, 11), mov32i(2, 22), imul_mixed_us, EXIT]).unwrap();
+        let lhs_id = us
+            .iter()
+            .find_map(|(id, i)| (*i == Inst::ConstU32(11)).then_some(*id))
+            .unwrap();
+        let rhs_id = us
+            .iter()
+            .find_map(|(id, i)| (*i == Inst::ConstU32(22)).then_some(*id))
+            .unwrap();
+        assert!(us.iter().any(|(_, i)| matches!(
+            i,
+            Inst::CmpU32 {
+                op: CmpOp::Lt,
+                signed: true,
+                lhs,
+                ..
+            } if *lhs == rhs_id
+        )));
+        assert!(us.iter().any(|(_, i)| matches!(
+            i,
+            Inst::Select {
+                if_true,
+                ty: IrType::U32,
+                ..
+            } if *if_true == lhs_id
+        )));
+
+        // IMUL CC (bit 47) fails closed.
+        assert!(matches!(
+            lower_fs(&[imul_lo | (1u64 << 47), EXIT]),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+
+        // Exact amberlith IMUL32I words (hi U32.U32) + lo + S32.S32 + mixed + CC fail-closed.
+        let a1 = lower_fs(&[0x1f20_c6f4_5450_0001u64 | PT, EXIT]).unwrap();
+        assert!(a1.iter().any(|(_, i)| *i == Inst::ConstU32(0x0C6F_4545)));
+        assert!(a1.iter().any(|(_, i)| matches!(i, Inst::UMulHi(_, _))));
+        assert!(
+            !a1.iter()
+                .any(|(_, i)| matches!(i, Inst::SMulHi(_, _) | Inst::ISub(_, _)))
+        );
+        let a2 = lower_fs(&[0x1f25_5555_5567_0003u64, EXIT]).unwrap();
+        assert!(a2.iter().any(|(_, i)| *i == Inst::ConstU32(0x5555_5556)));
+        assert!(a2.iter().any(|(_, i)| matches!(i, Inst::UMulHi(_, _))));
+
+        let i32_lo = (0x1F00u64 << 48) | (9u64 << 20) | PT | (1u64 << 8);
+        assert!(
+            lower_fs(&[i32_lo, EXIT])
+                .unwrap()
+                .iter()
+                .any(|(_, i)| matches!(i, Inst::IMul(_, _)))
+        );
+        let i32_ss = i32_lo | (1u64 << 53) | (1u64 << 54) | (1u64 << 55);
+        assert!(
+            lower_fs(&[i32_ss, EXIT])
+                .unwrap()
+                .iter()
+                .any(|(_, i)| matches!(i, Inst::SMulHi(_, _)))
+        );
+        let i32_mixed = i32_lo | (1u64 << 53) | (1u64 << 54);
+        assert!(
+            lower_fs(&[i32_mixed, EXIT])
+                .unwrap()
+                .iter()
+                .any(|(_, i)| matches!(i, Inst::ISub(_, _)))
+        );
+        assert!(matches!(
+            lower_fs(&[i32_lo | (1u64 << 52), EXIT]),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+    }
+
+    #[test]
+    fn imad_all_four_forms_mods_and_fail_closed() {
+        // IMAD_reg lo, no negs -> IMul + IAdd, no ISub.
+        let imad_reg = (0x5A00u64 << 48) | (3u64 << 39) | (2u64 << 20) | PT | (1u64 << 8);
+        let r = lower_fs(&[imad_reg, EXIT]).unwrap();
+        assert!(r.iter().any(|(_, i)| matches!(i, Inst::IMul(_, _))));
+        assert!(r.iter().any(|(_, i)| matches!(i, Inst::IAdd(_, _))));
+        assert!(!r.iter().any(|(_, i)| matches!(i, Inst::ISub(_, _))));
+
+        // IMAD_cr hi S32.S32 + neg_ab -> LoadCbuf + SMulHi + 1 ISub + IAdd.
+        let imad_cr = (0x4A00u64 << 48)
+            | (1u64 << 54) // hi
+            | (1u64 << 53) // signed_b
+            | (1u64 << 52) // neg_ab
+            | (1u64 << 48) // signed_a
+            | (3u64 << 39)
+            | (2u64 << 20)
+            | PT
+            | (1u64 << 8);
+        let cr = lower_fs(&[imad_cr, EXIT]).unwrap();
+        assert!(cr.iter().any(|(_, i)| matches!(
+            i,
+            Inst::LoadCbuf {
+                binding: 0,
+                byte_offset: 8
+            }
+        )));
+        assert!(cr.iter().any(|(_, i)| matches!(i, Inst::SMulHi(_, _))));
+        assert_eq!(
+            cr.iter()
+                .filter(|(_, i)| matches!(i, Inst::ISub(_, _)))
+                .count(),
+            1
+        );
+
+        // IMAD_rc hi U32.U32 + neg_c -> LoadCbuf (src_c) + UMulHi + 1 ISub + IAdd.
+        let imad_rc = (0x5200u64 << 48)
+            | (1u64 << 54) // hi
+            | (1u64 << 51) // neg_c
+            | (3u64 << 39)
+            | (4u64 << 20)
+            | PT
+            | (1u64 << 8);
+        let rc = lower_fs(&[imad_rc, EXIT]).unwrap();
+        assert!(rc.iter().any(|(_, i)| matches!(
+            i,
+            Inst::LoadCbuf {
+                binding: 0,
+                byte_offset: 16
+            }
+        )));
+        assert!(rc.iter().any(|(_, i)| matches!(i, Inst::UMulHi(_, _))));
+        assert_eq!(
+            rc.iter()
+                .filter(|(_, i)| matches!(i, Inst::ISub(_, _)))
+                .count(),
+            1
+        );
+
+        // IMAD_imm hi S32.U32 + neg_ab + neg_c -> ConstU32 + UMulHi + 3 ISub + IAdd.
+        let imad_imm = (0x3400u64 << 48)
+            | (1u64 << 54) // hi
+            | (1u64 << 52) // neg_ab
+            | (1u64 << 51) // neg_c
+            | (1u64 << 48) // signed_a
+            | (3u64 << 39)
+            | (55u64 << 20)
+            | PT
+            | (1u64 << 8);
+        let im = lower_fs(&[imad_imm, EXIT]).unwrap();
+        assert!(im.iter().any(|(_, i)| *i == Inst::ConstU32(55)));
+        assert!(im.iter().any(|(_, i)| matches!(i, Inst::UMulHi(_, _))));
+        assert_eq!(
+            im.iter()
+                .filter(|(_, i)| matches!(i, Inst::ISub(_, _)))
+                .count(),
+            3
+        );
+
+        // IMAD CC (47), X (49), SAT (50) fail closed.
+        for bit in [47u32, 49, 50] {
+            assert!(matches!(
+                lower_fs(&[imad_reg | (1u64 << bit), EXIT]),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ));
+        }
     }
 }

@@ -360,6 +360,7 @@ pub fn fetch_maxwell_shader_bytecode(
                         | MaxwellOpcode::Pbk
                         | MaxwellOpcode::Ssy
                         | MaxwellOpcode::Pcnt
+                        | MaxwellOpcode::Pret
                 ) && !insn.pred.is_always_false()
                     && let Some(target) = forward_branch_target(word_off, raw)
                 {
@@ -7802,5 +7803,24 @@ mod tests {
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn fetch_maxwell_shader_bytecode_tracks_forward_pret_target() {
+        let hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+        // Bundle 0: 0x08 PRET -> 0x28 (rel = +24, unpredicated bits [19:16]==0), 0x10 EXIT, 0x18 NOP
+        // Bundle 1: 0x28 EXIT (return target)
+        let pret_fwd = (0xE270u64 << 48) | (24u64 << 20);
+        let nop = (0x50B0u64 << 48) | (7u64 << 16);
+        let code = pack_bundles(&[pret_fwd, enc_exit(), nop, enc_exit()]);
+        let mut bus = SparseBus::default();
+        let va = 0x5000_0000u64;
+        bus.write_bytes(va, &hdr);
+        bus.write_bytes(va + 80, &code);
+        let fetched =
+            fetch_maxwell_shader_bytecode(GpuVAddr::new(va), ShaderStage::Fragment, &mut bus)
+                .unwrap();
+        // Header (80) + 2 bundles (64) = 144 bytes; without PRET tracking it would stop at bundle 0 (112).
+        assert_eq!(fetched.len(), 80 + 64);
     }
 }

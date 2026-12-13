@@ -1568,23 +1568,39 @@ pub fn lower_maxwell(
     // while permitting sequential (`end <= word.offset`) and properly nested (`target_off < end`) BRAs.
     let mut branch_targets: BTreeMap<u32, BlockId> = BTreeMap::new();
     let mut open_ends: Vec<u32> = Vec::new();
+    let mut reachable = true;
     for &word in &words {
+        if branch_targets.contains_key(&word.offset) {
+            reachable = true;
+        }
+        if !reachable {
+            continue;
+        }
         if let Ok(decoded) = decode_instruction(word.offset, word.raw)
-            && decoded.opcode == MaxwellOpcode::Bra
             && !decoded.pred.is_always_false()
         {
-            let target_off = bra_target_offset(word)?;
-            if open_ends
-                .iter()
-                .any(|&end| word.offset < end && end <= target_off)
+            if decoded.opcode == MaxwellOpcode::Bra {
+                let target_off = bra_target_offset(word)?;
+                if open_ends
+                    .iter()
+                    .any(|&end| word.offset < end && end <= target_off)
+                {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: word.offset,
+                        detail: "duplicate or overlapping BRA merge target not supported",
+                    });
+                }
+                open_ends.push(target_off);
+                branch_targets.insert(target_off, ctx.program.reserve_block_id());
+                if decoded.pred.is_always_true() {
+                    reachable = false;
+                }
+            } else if matches!(decoded.opcode, MaxwellOpcode::Exit | MaxwellOpcode::Kil)
+                && decoded.pred.is_always_true()
+                && (word.raw & 0x1F) == 0x0F
             {
-                return Err(ShaderError::UnsupportedFeature {
-                    offset: word.offset,
-                    detail: "duplicate or overlapping BRA merge target not supported",
-                });
+                reachable = false;
             }
-            open_ends.push(target_off);
-            branch_targets.insert(target_off, ctx.program.reserve_block_id());
         }
     }
 
@@ -2238,5 +2254,111 @@ mod tests {
                 .flat_map(|b| &b.insts)
                 .any(|i| matches!(i.inst, Inst::Select { .. }))
         );
+    }
+
+    #[test]
+    fn unreachable_dead_bra_pad_after_terminators_is_ignored_while_reachable_fails_closed() {
+        let vs_hdr = MaxwellHeader::parse(&MaxwellHeader::synthetic_vertex(&[], 0xF, &[])).unwrap();
+        let fs_hdr =
+            MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0xF, false)).unwrap();
+        let cfg = TranslateConfig::default();
+
+        let enc_bra = |rel_bytes: i32, p_idx: u8, neg: bool| -> u64 {
+            let off24 = u64::from(rel_bytes.cast_unsigned() & 0x00FF_FFFF);
+            pred((0xE240u64 << 48) | (off24 << 20) | 0x0F, p_idx, neg)
+        };
+        let bra_self = enc_bra(-8, 7, false); // BRA . (offset = -8)
+        let kil_pt = (0xE330u64 << 48) | PT | 0x0F;
+        let exit_p0 = pred((0xE300u64 << 48) | 0x0F, 0, false);
+        let exit_non_t = (0xE300u64 << 48) | PT | 0x01; // flow_test != 0x0F (T)
+        let nop = (0x50B0u64 << 48) | PT;
+
+        // 1. Unconditional EXIT followed by unreachable BRA . in same bundle and next bundle -> Ok.
+        let same_bundle = pack_bundles(&[nop, exit_pt(), bra_self]);
+        assert!(lower_maxwell(&vs_hdr, &same_bundle, &cfg).is_ok());
+        let next_bundle = pack_bundles(&[nop, nop, exit_pt(), bra_self, nop, nop]);
+        assert!(lower_maxwell(&vs_hdr, &next_bundle, &cfg).is_ok());
+
+        // 2. Forward @P0 BRA target (0x08 -> 0x28: rel = +24), EXIT, dead BRA . pad, target: EXIT -> Ok.
+        let cond_bra_with_pad = pack_bundles(&[
+            enc_bra(24, 0, false), // 0x08 -> 0x28
+            exit_pt(),             // 0x10
+            bra_self,              // 0x18 (unreachable pad)
+            exit_pt(),             // 0x28 (target)
+        ]);
+        assert!(lower_maxwell(&vs_hdr, &cond_bra_with_pad, &cfg).is_ok());
+
+        // 2b. Unconditional BRA target (0x08 -> 0x28), dead BRA . pad, target: EXIT -> Ok.
+        let uncond_bra_with_pad = pack_bundles(&[
+            enc_bra(24, 7, false), // 0x08 -> 0x28 (unconditional)
+            bra_self,              // 0x10 (unreachable pad)
+            nop,                   // 0x18
+            exit_pt(),             // 0x28 (target)
+        ]);
+        assert!(lower_maxwell(&vs_hdr, &uncond_bra_with_pad, &cfg).is_ok());
+
+        // 3a. Reachable backward BRA . before EXIT -> Err("backward BRA loop not supported in Stage 1").
+        let reachable_loop = pack_bundles(&[nop, bra_self, exit_pt()]);
+        assert!(matches!(
+            lower_maxwell(&vs_hdr, &reachable_loop, &cfg),
+            Err(ShaderError::UnsupportedFeature {
+                detail: "backward BRA loop not supported in Stage 1",
+                ..
+            })
+        ));
+
+        // 3b. Reachable backward BRA . at a forward BRA target after unconditional EXIT -> Err.
+        let reachable_at_target = pack_bundles(&[
+            enc_bra(24, 0, false), // 0x08 -> 0x28
+            exit_pt(),             // 0x10
+            bra_self,              // 0x18 (unreachable pad)
+            bra_self,              // 0x28 (reachable target!)
+        ]);
+        assert!(matches!(
+            lower_maxwell(&vs_hdr, &reachable_at_target, &cfg),
+            Err(ShaderError::UnsupportedFeature {
+                detail: "backward BRA loop not supported in Stage 1",
+                ..
+            })
+        ));
+
+        // 3c. Conditional @P0 BRA does NOT terminate fallthrough: backward BRA . on fallthrough -> Err.
+        let cond_bra_fallthrough_loop = pack_bundles(&[
+            enc_bra(24, 0, false), // 0x08 -> 0x28 (conditional)
+            bra_self,              // 0x10 (reachable fallthrough!)
+            nop,                   // 0x18
+            exit_pt(),             // 0x28
+        ]);
+        assert!(matches!(
+            lower_maxwell(&vs_hdr, &cond_bra_fallthrough_loop, &cfg),
+            Err(ShaderError::UnsupportedFeature {
+                detail: "backward BRA loop not supported in Stage 1",
+                ..
+            })
+        ));
+
+        // 4. Predicated @P0 EXIT does NOT terminate fallthrough: following BRA . -> Err.
+        let pred_exit_then_bra = pack_bundles(&[exit_p0, bra_self, exit_pt()]);
+        assert!(matches!(
+            lower_maxwell(&vs_hdr, &pred_exit_then_bra, &cfg),
+            Err(ShaderError::UnsupportedFeature {
+                detail: "backward BRA loop not supported in Stage 1",
+                ..
+            })
+        ));
+
+        // 5a. Unconditional KIL (Fragment stage) followed by unreachable BRA . -> Ok.
+        let kil_then_pad = pack_bundles(&[kil_pt, bra_self, nop]);
+        assert!(lower_maxwell(&fs_hdr, &kil_then_pad, &cfg).is_ok());
+
+        // 5b. Non-T flow_test EXIT followed by BRA . -> Err (does not terminate fallthrough).
+        let non_t_exit_then_bra = pack_bundles(&[exit_non_t, bra_self, exit_pt()]);
+        assert!(matches!(
+            lower_maxwell(&vs_hdr, &non_t_exit_then_bra, &cfg),
+            Err(ShaderError::UnsupportedFeature {
+                detail: "backward BRA loop not supported in Stage 1",
+                ..
+            })
+        ));
     }
 }

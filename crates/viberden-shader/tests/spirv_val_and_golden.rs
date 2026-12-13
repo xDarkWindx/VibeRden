@@ -1665,3 +1665,52 @@ fn spirv_val_validates_w8b_delta_stage_bindings_f2i_sat_and_bfe_bfi_edges() {
     let bfe_bfi_res = translate_maxwell_to_spirv(&bfe_bfi_stream, &cfg).unwrap();
     assert_spirv_val_ok("w8b_delta_bfe_bfi_edge_cases", &bfe_bfi_res.spirv);
 }
+
+#[test]
+fn uam_unreachable_dead_bra_pad_after_exit_and_kil_validates_with_spirv_val() {
+    let cfg = TranslateConfig::default();
+    let vs_hdr = MaxwellHeader::synthetic_vertex(&[], 0xF, &[]);
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    let bra_self = enc_bra_rel(-8, 7, false);
+
+    // 1. Unconditional EXIT followed by unreachable BRA . in same bundle and next bundle.
+    let vs_same_bundle = build_stream(
+        vs_hdr,
+        &[
+            enc_mov32i(0, 0x3F80_0000),
+            enc_ast(0, 0x70, 0),
+            enc_exit(),
+            bra_self,
+        ],
+    );
+    let r1 = translate_maxwell_to_spirv(&vs_same_bundle, &cfg).unwrap();
+    assert_spirv_val_ok("w12_c1_exit_dead_bra_next_bundle", &r1.spirv);
+
+    let vs_in_bundle = build_stream(vs_hdr, &[enc_mov32i(0, 0x3F80_0000), enc_exit(), bra_self]);
+    let r1b = translate_maxwell_to_spirv(&vs_in_bundle, &cfg).unwrap();
+    assert_spirv_val_ok("w12_c1_exit_dead_bra_same_bundle", &r1b.spirv);
+
+    // 2. Forward @P0 BRA target, unconditional EXIT, dead BRA . pad between EXIT and target.
+    // 0x08: MOV32I R1, 1; 0x10: ISETP P0, R1, 0; 0x18: @P0 BRA +0x18 (-> 0x38);
+    // 0x28: EXIT; 0x30: BRA . (dead pad); 0x38: MOV32I R0, 1.0 (target); 0x48: EXIT; 0x50: BRA .
+    let vs_forward_pad = build_stream(
+        vs_hdr,
+        &[
+            enc_mov32i(1, 1),
+            enc_isetp_imm(0, 7, 1, 2, false, 0),
+            enc_bra_rel(24, 0, false),  // 0x18 + 8 + 24 = 0x38
+            enc_exit(),                 // 0x28
+            bra_self,                   // 0x30 (dead pad)
+            enc_mov32i(0, 0x3F80_0000), // 0x38 (target)
+            enc_exit(),                 // 0x48
+            bra_self,                   // 0x50 (dead pad)
+        ],
+    );
+    let r2 = translate_maxwell_to_spirv(&vs_forward_pad, &cfg).unwrap();
+    assert_spirv_val_ok("w12_c1_forward_bra_dead_bra_pad", &r2.spirv);
+
+    // 3. Unconditional KIL (Fragment stage) followed by unreachable BRA . pad.
+    let fs_kil_pad = build_stream(fs_hdr, &[enc_kil(7, false), bra_self, enc_nop()]);
+    let r3 = translate_maxwell_to_spirv(&fs_kil_pad, &cfg).unwrap();
+    assert_spirv_val_ok("w12_c1_kil_dead_bra_pad", &r3.spirv);
+}

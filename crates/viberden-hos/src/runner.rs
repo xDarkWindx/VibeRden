@@ -831,6 +831,15 @@ where
                     },
                 );
             }
+            SvcOutcome::ThreadReclaimed { thread } | SvcOutcome::ThreadExited { thread } => {
+                // Reclaim `ThreadExecState` and release the thread's TLS slot exact once:
+                // either on `CloseHandle` of a never-started `Created` thread or on `ExitThread`.
+                // For `ThreadExited`, `current_state` is `Terminated`, so the check below clears
+                // `self.active_thread`; a `ThreadReclaimed` target was `Created` and never active.
+                if let Some(exec) = self.threads.remove(&thread) {
+                    self.tls_allocator.release_slot(exec.tls_va);
+                }
+            }
             SvcOutcome::Continue => {}
         }
 
@@ -2251,6 +2260,361 @@ mod tests {
         assert_eq!(
             machine.core().icache_ranges,
             vec![(heap_base, ByteLen::new(HOS_REGION_ALIGNMENT))]
+        );
+    }
+
+    fn set_thread_ctx(
+        machine: &mut GuestMachine<MiniA64Core, MockRunnerEnv, MockPublisher, MockIpc>,
+        thread: KernelObjectHandle,
+        mut f: impl FnMut(&mut CpuContext),
+    ) {
+        if let Some(ts) = machine.threads.get_mut(&thread) {
+            f(&mut ts.ctx);
+        }
+        if machine.active_thread == Some(thread) {
+            f(&mut machine.core.ctx);
+        }
+    }
+
+    fn invoke_create_thread(
+        machine: &mut GuestMachine<MiniA64Core, MockRunnerEnv, MockPublisher, MockIpc>,
+        main_h: KernelObjectHandle,
+        svc_pc: GuestVAddr,
+        child_entry: GuestVAddr,
+    ) -> (u32, KernelObjectHandle, GuestVAddr) {
+        set_thread_ctx(machine, main_h, |ctx| {
+            ctx.pc = svc_pc;
+            ctx.x[1] = child_entry.get();
+            ctx.x[2] = 0x55AA;
+            ctx.x[3] = 0x3000_0000;
+            ctx.x[4] = 44;
+            ctx.x[5] = 0;
+        });
+        let rep = machine.run_until_stop(1).unwrap();
+        assert_eq!(rep.stop_reason, StopReason::StepLimitReached);
+        let ctx = &machine.thread_state(main_h).unwrap().ctx;
+        assert_eq!(ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
+        let gh = u32::try_from(ctx.x[1]).unwrap();
+        assert_ne!(gh, 0);
+        let child_h = machine
+            .kernel()
+            .handle_table()
+            .resolve_without_pseudo(gh)
+            .unwrap();
+        let child_tls = machine.thread_state(child_h).unwrap().tls_va;
+        (gh, child_h, child_tls)
+    }
+
+    fn invoke_start_thread(
+        machine: &mut GuestMachine<MiniA64Core, MockRunnerEnv, MockPublisher, MockIpc>,
+        main_h: KernelObjectHandle,
+        start_pc: GuestVAddr,
+        gh: u32,
+    ) {
+        set_thread_ctx(machine, main_h, |ctx| {
+            ctx.pc = start_pc;
+            ctx.x[0] = u64::from(gh);
+        });
+        assert_eq!(
+            machine.run_until_stop(1).unwrap().stop_reason,
+            StopReason::StepLimitReached
+        );
+        assert_eq!(
+            machine.thread_state(main_h).unwrap().ctx.x[0],
+            u64::from(ResultCode::SUCCESS.raw())
+        );
+    }
+
+    fn invoke_close_handle(
+        machine: &mut GuestMachine<MiniA64Core, MockRunnerEnv, MockPublisher, MockIpc>,
+        main_h: KernelObjectHandle,
+        close_pc: GuestVAddr,
+        gh: u32,
+    ) {
+        set_thread_ctx(machine, main_h, |ctx| {
+            ctx.pc = close_pc;
+            ctx.x[0] = u64::from(gh);
+        });
+        let rep = machine.run_until_stop(1).unwrap();
+        assert_eq!(rep.stop_reason, StopReason::StepLimitReached);
+        assert_eq!(
+            machine.thread_state(main_h).unwrap().ctx.x[0],
+            u64::from(ResultCode::SUCCESS.raw())
+        );
+    }
+
+    fn assert_exact_once_tls_no_duplicate_slots(
+        machine: &mut GuestMachine<MiniA64Core, MockRunnerEnv, MockPublisher, MockIpc>,
+        main_h: KernelObjectHandle,
+        create_pc: GuestVAddr,
+        close_pc: GuestVAddr,
+        child_entry: GuestVAddr,
+    ) {
+        let (gh_a, _ha, tls_a) = invoke_create_thread(machine, main_h, create_pc, child_entry);
+        let (gh_b, _hb, tls_b) = invoke_create_thread(machine, main_h, create_pc, child_entry);
+        assert_ne!(
+            tls_a, tls_b,
+            "duplicate TLS slot detected in free_slots (double release!)"
+        );
+        invoke_close_handle(machine, main_h, close_pc, gh_b);
+        invoke_close_handle(machine, main_h, close_pc, gh_a);
+        assert_eq!(machine.threads.len(), 1);
+    }
+
+    #[test]
+    fn reclaim_40_cycles_create_then_close_without_start() {
+        let create_pc = GuestVAddr::new(HOS_ASLR_START_39);
+        let close_pc = GuestVAddr::new(HOS_ASLR_START_39 + 4);
+        let child_pc = GuestVAddr::new(HOS_ASLR_START_39 + 0x100);
+        let mut env = MockRunnerEnv::new();
+        env.load_code(
+            create_pc,
+            &[
+                op_svc(u16::from(SvcId::CreateThread.as_u8())),
+                op_svc(u16::from(SvcId::CloseHandle.as_u8())),
+            ],
+        );
+
+        let (mut machine, main_h) = build_machine(
+            create_pc,
+            env,
+            RunnerConfig {
+                single_step: true,
+                ..RunnerConfig::default()
+            },
+        );
+
+        let regions_before = machine.kernel().page_table().stats().region_count;
+        let objects_before = machine.kernel().objects().len();
+        let handles_before = machine.kernel().handle_table().len();
+        let mut first_tls = None;
+
+        for _ in 0..40 {
+            let (gh, child_h, child_tls) =
+                invoke_create_thread(&mut machine, main_h, create_pc, child_pc);
+            assert_eq!(machine.threads.len(), 2);
+            if let Some(expected) = first_tls {
+                assert_eq!(child_tls, expected);
+            } else {
+                first_tls = Some(child_tls);
+            }
+
+            invoke_close_handle(&mut machine, main_h, close_pc, gh);
+            assert!(machine.thread_state(child_h).is_none());
+            assert_eq!(machine.threads.len(), 1);
+            assert_eq!(machine.kernel().objects().len(), objects_before);
+            assert_eq!(machine.kernel().handle_table().len(), handles_before);
+            assert_eq!(
+                machine.kernel().page_table().stats().region_count,
+                regions_before
+            );
+            assert_eq!(machine.publisher().batches.len(), 0);
+        }
+
+        assert_exact_once_tls_no_duplicate_slots(
+            &mut machine,
+            main_h,
+            create_pc,
+            close_pc,
+            child_pc,
+        );
+    }
+
+    #[test]
+    fn reclaim_40_cycles_create_start_exit_then_close_with_wait_sync() {
+        let create_pc = GuestVAddr::new(HOS_ASLR_START_39);
+        let start_pc = GuestVAddr::new(HOS_ASLR_START_39 + 4);
+        let wait_pc = GuestVAddr::new(HOS_ASLR_START_39 + 8);
+        let nop_pc = GuestVAddr::new(HOS_ASLR_START_39 + 12);
+        let close_pc = GuestVAddr::new(HOS_ASLR_START_39 + 16);
+        let child_pc = GuestVAddr::new(HOS_ASLR_START_39 + 0x100);
+        let wait_arr_va = GuestVAddr::new(0x5000_0000);
+
+        let mut env = MockRunnerEnv::new();
+        env.load_code(
+            create_pc,
+            &[
+                op_svc(u16::from(SvcId::CreateThread.as_u8())),
+                op_svc(u16::from(SvcId::StartThread.as_u8())),
+                op_svc(u16::from(SvcId::WaitSynchronization.as_u8())),
+                OP_NOP,
+                op_svc(u16::from(SvcId::CloseHandle.as_u8())),
+            ],
+        );
+        env.load_code(
+            child_pc,
+            &[OP_ADD_X10_1, op_svc(u16::from(SvcId::ExitThread.as_u8()))],
+        );
+
+        let (mut machine, main_h) = build_machine(
+            create_pc,
+            env,
+            RunnerConfig {
+                single_step: true,
+                ..RunnerConfig::default()
+            },
+        );
+
+        let regions_before = machine.kernel().page_table().stats().region_count;
+        let objects_before = machine.kernel().objects().len();
+        let handles_before = machine.kernel().handle_table().len();
+        let mut first_tls = None;
+
+        for _ in 0..40 {
+            let (gh, child_h, child_tls) =
+                invoke_create_thread(&mut machine, main_h, create_pc, child_pc);
+            assert_eq!(machine.threads.len(), 2);
+            if let Some(expected) = first_tls {
+                assert_eq!(child_tls, expected);
+            } else {
+                first_tls = Some(child_tls);
+            }
+
+            // Start child thread (same core 0, same priority 44 -> child runs when main blocks).
+            invoke_start_thread(&mut machine, main_h, start_pc, gh);
+
+            // Main waits on child handle -> blocks -> child runs ADD + ExitThread -> wakes main.
+            machine.env.map_ram(wait_arr_va, &gh.to_le_bytes());
+            set_thread_ctx(&mut machine, main_h, |ctx| {
+                ctx.pc = wait_pc;
+                ctx.x[1] = wait_arr_va.get();
+                ctx.x[2] = 1;
+                ctx.x[3] = u64::MAX; // infinite timeout (-1)
+            });
+            // 1 step: WaitSync blocks main; 2 steps: child ADD + ExitThread (frees ThreadExecState
+            // + TLS). Main is now runnable with PendingSvcWriteback::WaitSync.
+            let rep = machine.run_until_stop(3).unwrap();
+            assert_eq!(rep.stop_reason, StopReason::StepLimitReached);
+            assert!(machine.thread_state(child_h).is_none());
+            assert_eq!(machine.threads.len(), 1);
+            // Child KThread is still in objects (Terminated) until CloseHandle.
+            assert!(machine.kernel().objects().get(child_h).is_ok());
+
+            // Step 4: main resumes at `nop_pc`, receiving WaitSync writeback (W0=0, W1=0).
+            let rep_resume = machine.run_until_stop(1).unwrap();
+            assert_eq!(rep_resume.stop_reason, StopReason::StepLimitReached);
+            assert_eq!(machine.core.ctx.pc.get(), nop_pc.get() + 4);
+            assert_eq!(machine.core.ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
+            assert_eq!(machine.core.ctx.x[1], 0);
+
+            // Also verify polling WaitSynchronization on the already-terminated handle succeeds
+            // between ExitThread and CloseHandle.
+            set_thread_ctx(&mut machine, main_h, |ctx| {
+                ctx.pc = wait_pc;
+                ctx.x[1] = wait_arr_va.get();
+                ctx.x[2] = 1;
+                ctx.x[3] = 0; // poll
+            });
+            let rep_poll = machine.run_until_stop(1).unwrap();
+            assert_eq!(rep_poll.stop_reason, StopReason::StepLimitReached);
+            assert_eq!(
+                machine.thread_state(main_h).unwrap().ctx.x[0],
+                u64::from(ResultCode::SUCCESS.raw())
+            );
+            assert_eq!(machine.thread_state(main_h).unwrap().ctx.x[1], 0);
+
+            invoke_close_handle(&mut machine, main_h, close_pc, gh);
+            assert!(machine.kernel().objects().get(child_h).is_err());
+            assert_eq!(machine.threads.len(), 1);
+            assert_eq!(machine.kernel().objects().len(), objects_before);
+            assert_eq!(machine.kernel().handle_table().len(), handles_before);
+            assert_eq!(
+                machine.kernel().page_table().stats().region_count,
+                regions_before
+            );
+            assert_eq!(machine.publisher().batches.len(), 0);
+        }
+
+        assert_exact_once_tls_no_duplicate_slots(
+            &mut machine,
+            main_h,
+            create_pc,
+            close_pc,
+            child_pc,
+        );
+    }
+
+    #[test]
+    fn reclaim_40_cycles_create_start_close_live_then_exit() {
+        let create_pc = GuestVAddr::new(HOS_ASLR_START_39);
+        let start_pc = GuestVAddr::new(HOS_ASLR_START_39 + 4);
+        let close_pc = GuestVAddr::new(HOS_ASLR_START_39 + 8);
+        let yield_pc = GuestVAddr::new(HOS_ASLR_START_39 + 12);
+        let child_pc = GuestVAddr::new(HOS_ASLR_START_39 + 0x100);
+
+        let mut env = MockRunnerEnv::new();
+        env.load_code(
+            create_pc,
+            &[
+                op_svc(u16::from(SvcId::CreateThread.as_u8())),
+                op_svc(u16::from(SvcId::StartThread.as_u8())),
+                op_svc(u16::from(SvcId::CloseHandle.as_u8())),
+                op_svc(u16::from(SvcId::SleepThread.as_u8())),
+            ],
+        );
+        env.load_code(
+            child_pc,
+            &[OP_NOP, op_svc(u16::from(SvcId::ExitThread.as_u8()))],
+        );
+
+        let (mut machine, main_h) = build_machine(
+            create_pc,
+            env,
+            RunnerConfig {
+                single_step: true,
+                ..RunnerConfig::default()
+            },
+        );
+
+        let regions_before = machine.kernel().page_table().stats().region_count;
+        let objects_before = machine.kernel().objects().len();
+        let handles_before = machine.kernel().handle_table().len();
+        let mut first_tls = None;
+
+        for _ in 0..40 {
+            let (gh, child_h, child_tls) =
+                invoke_create_thread(&mut machine, main_h, create_pc, child_pc);
+            assert_eq!(machine.threads.len(), 2);
+            if let Some(expected) = first_tls {
+                assert_eq!(child_tls, expected);
+            } else {
+                first_tls = Some(child_tls);
+            }
+
+            // Start child thread (Runnable on core 0 while main is still Running).
+            invoke_start_thread(&mut machine, main_h, start_pc, gh);
+
+            // Close handle while child is LIVE -> child must stay in `threads` and `objects`!
+            invoke_close_handle(&mut machine, main_h, close_pc, gh);
+            assert_eq!(machine.threads.len(), 2);
+            assert!(machine.thread_state(child_h).is_some());
+            assert!(machine.kernel().objects().get(child_h).is_ok());
+
+            // Main sleeps briefly so child runs OP_NOP + ExitThread -> reclaimed exact once.
+            set_thread_ctx(&mut machine, main_h, |ctx| {
+                ctx.pc = yield_pc;
+                ctx.x[0] = 1_000;
+            });
+            let rep = machine.run_until_stop(3).unwrap();
+            assert_eq!(rep.stop_reason, StopReason::StepLimitReached);
+            assert!(machine.thread_state(child_h).is_none());
+            assert!(machine.kernel().objects().get(child_h).is_err());
+            assert_eq!(machine.threads.len(), 1);
+            assert_eq!(machine.kernel().objects().len(), objects_before);
+            assert_eq!(machine.kernel().handle_table().len(), handles_before);
+            assert_eq!(
+                machine.kernel().page_table().stats().region_count,
+                regions_before
+            );
+            assert_eq!(machine.publisher().batches.len(), 0);
+        }
+
+        assert_exact_once_tls_no_duplicate_slots(
+            &mut machine,
+            main_h,
+            create_pc,
+            close_pc,
+            child_pc,
         );
     }
 }

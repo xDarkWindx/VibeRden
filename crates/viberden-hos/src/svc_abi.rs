@@ -88,6 +88,18 @@ pub enum SvcOutcome {
         /// Allocated `0x200`-byte TLS slot virtual address (`TPIDRRO_EL0`).
         tls_va: GuestVAddr,
     },
+    /// `svcCloseHandle` reclaimed an unstarted (`ThreadState::Created`) `KThread`; release its
+    /// `ThreadExecState` and TLS slot exact once.
+    ThreadReclaimed {
+        /// Reclaimed kernel thread object handle.
+        thread: KernelObjectHandle,
+    },
+    /// `svcExitThread` terminated the calling `KThread`; release its `ThreadExecState` and TLS
+    /// slot exact once.
+    ThreadExited {
+        /// Terminated kernel thread object handle.
+        thread: KernelObjectHandle,
+    },
     /// `svcExitProcess` terminated the guest process cleanly.
     ProcessExited,
     /// `svcBreak` halted guest execution.
@@ -318,8 +330,15 @@ pub fn handle_svc<H: SvcHostOps, I: IpcBridge>(
         SvcId::CreateThread => {
             handle_create_thread(caller, ctx, kernel, hle_mem, host, tls_allocator)
         }
+        SvcId::ExitThread => {
+            let resp = kernel.dispatch_svc(caller, SvcRequest::ExitThread, None);
+            if resp.result == ResultCode::SUCCESS {
+                Ok(SvcOutcome::ThreadExited { thread: caller })
+            } else {
+                Ok(SvcOutcome::Continue)
+            }
+        }
         SvcId::StartThread
-        | SvcId::ExitThread
         | SvcId::SleepThread
         | SvcId::GetThreadPriority
         | SvcId::SetThreadPriority
@@ -395,9 +414,6 @@ fn dispatch_thread_abi(
                 None,
             );
             set_w(ctx, 0, resp.result.raw());
-        }
-        SvcId::ExitThread => {
-            let _ = kernel.dispatch_svc(caller, SvcRequest::ExitThread, None);
         }
         SvcId::SleepThread => {
             // Horizon `svcSleepThread` returns void and preserves `X0`.
@@ -629,11 +645,15 @@ fn dispatch_misc_abi<I: IpcBridge>(
                 },
                 None,
             );
-            if let SvcEffect::SessionClosed { session } = resp.effect {
-                ipc.reclaim_session(kernel, session);
-            }
             set_w(ctx, 0, resp.result.raw());
-            SvcOutcome::Continue
+            match resp.effect {
+                SvcEffect::SessionClosed { session } => {
+                    ipc.reclaim_session(kernel, session);
+                    SvcOutcome::Continue
+                }
+                SvcEffect::ThreadReclaimed { thread } => SvcOutcome::ThreadReclaimed { thread },
+                _ => SvcOutcome::Continue,
+            }
         }
         SvcId::GetSystemTick => {
             // No ResultCode; 64-bit tick count is returned directly in X0.
@@ -1043,21 +1063,32 @@ fn handle_create_thread<H: SvcHostOps>(
         }),
         None,
     );
-    set_w(ctx, 0, resp.result.raw());
-
     if let SvcPayload::Handle(gh) = resp.payload {
-        // Zero the 512-byte TLS slot (important when reusing a released slot) and write handle.
-        let _ = hle_mem.zero_range(
-            tls_va,
-            ByteLen::new(u64::try_from(TLS_SLOT_SIZE).unwrap_or(0)),
-            WriterId::HleService(0),
-        );
-        if let Some(handle_va) = tls_va.checked_add(ByteLen::new(
-            u64::try_from(TLS_MAIN_THREAD_HANDLE_OFFSET).unwrap_or(0),
-        )) {
-            let _ =
-                hle_mem.write_bytes(handle_va, WriterId::HleService(0), &gh.raw().to_le_bytes());
+        // Zero the 512-byte TLS slot (important when reusing a released slot) and write the
+        // thread's own guest handle at `TLS+0x110`. On any guest memory failure, roll back the
+        // created thread handle/object/quota and release the TLS slot so no partial thread leaks.
+        let tls_slot_len = ByteLen::new(u64::try_from(TLS_SLOT_SIZE).unwrap_or(0));
+        let handle_offset = ByteLen::new(u64::try_from(TLS_MAIN_THREAD_HANDLE_OFFSET).unwrap_or(0));
+        let tls_init = hle_mem
+            .zero_range(tls_va, tls_slot_len, WriterId::HleService(0))
+            .and_then(|()| {
+                let handle_va =
+                    tls_va
+                        .checked_add(handle_offset)
+                        .ok_or(GuestAccessError::AddressOverflow {
+                            addr: tls_va,
+                            len: handle_offset,
+                        })?;
+                hle_mem.write_bytes(handle_va, WriterId::HleService(0), &gh.raw().to_le_bytes())
+            });
+        if let Err(err) = tls_init {
+            let _ = kernel.close_ipc_handles_rollback(&[gh]);
+            tls_allocator.release_slot(tls_va);
+            set_w(ctx, 0, map_guest_access_error(err).raw());
+            return Ok(SvcOutcome::Continue);
         }
+
+        set_w(ctx, 0, resp.result.raw());
         set_w(ctx, 1, gh.raw());
         if let Ok(thread_handle) = kernel.handle_table().resolve_without_pseudo(gh.raw()) {
             return Ok(SvcOutcome::ThreadCreated {
@@ -1069,6 +1100,7 @@ fn handle_create_thread<H: SvcHostOps>(
             });
         }
     } else {
+        set_w(ctx, 0, resp.result.raw());
         tls_allocator.release_slot(tls_va);
     }
 
@@ -1311,6 +1343,7 @@ mod tests {
         bytes: BTreeMap<u64, u8>,
         last_writer: Option<WriterId>,
         fail_writes: bool,
+        fail_write_bytes_only: bool,
     }
 
     impl MockMemory {
@@ -1335,6 +1368,32 @@ mod tests {
                     .unwrap();
             }
             u32::from_le_bytes(buf)
+        }
+        fn write_bytes_inner(
+            &mut self,
+            addr: GuestVAddr,
+            writer: WriterId,
+            src: &[u8],
+        ) -> Result<(), GuestAccessError> {
+            let total = ByteLen::new(src.len() as u64);
+            if addr.checked_add(total).is_none() {
+                return Err(GuestAccessError::AddressOverflow { addr, len: total });
+            }
+            if self.fail_writes {
+                return Err(GuestAccessError::PermissionDenied { addr, len: total });
+            }
+            self.last_writer = Some(writer);
+            for (i, &b) in src.iter().enumerate() {
+                let a = addr.checked_add(ByteLen::new(i as u64)).unwrap();
+                if !self.bytes.contains_key(&a.get()) {
+                    return Err(GuestAccessError::Unmapped {
+                        addr: a,
+                        len: ByteLen::new(1),
+                    });
+                }
+                self.bytes.insert(a.get(), b);
+            }
+            Ok(())
         }
     }
 
@@ -1363,25 +1422,13 @@ mod tests {
             writer: WriterId,
             src: &[u8],
         ) -> Result<(), GuestAccessError> {
-            let total = ByteLen::new(src.len() as u64);
-            if addr.checked_add(total).is_none() {
-                return Err(GuestAccessError::AddressOverflow { addr, len: total });
+            if self.fail_write_bytes_only {
+                return Err(GuestAccessError::PermissionDenied {
+                    addr,
+                    len: ByteLen::new(src.len() as u64),
+                });
             }
-            if self.fail_writes {
-                return Err(GuestAccessError::PermissionDenied { addr, len: total });
-            }
-            self.last_writer = Some(writer);
-            for (i, &b) in src.iter().enumerate() {
-                let a = addr.checked_add(ByteLen::new(i as u64)).unwrap();
-                if !self.bytes.contains_key(&a.get()) {
-                    return Err(GuestAccessError::Unmapped {
-                        addr: a,
-                        len: ByteLen::new(1),
-                    });
-                }
-                self.bytes.insert(a.get(), b);
-            }
-            Ok(())
+            self.write_bytes_inner(addr, writer, src)
         }
 
         fn zero_range(
@@ -1391,7 +1438,7 @@ mod tests {
             writer: WriterId,
         ) -> Result<(), GuestAccessError> {
             let zeros = vec![0_u8; usize::try_from(len.get()).unwrap()];
-            self.write_bytes(addr, writer, &zeros)
+            self.write_bytes_inner(addr, writer, &zeros)
         }
 
         fn kernel_zero_range(
@@ -2931,6 +2978,7 @@ mod tests {
         assert_eq!(host.published_batches.len(), 2);
 
         // CreateThread exact boundary priority == 63 succeeds.
+        mem.map_zeroed(mapped_p1, usize::try_from(GUEST_PAGE_SIZE).unwrap());
         let mut tls_alloc = alloc9;
         let mut ctx = CpuContext::default();
         ctx.x[1] = HOS_ASLR_START_39 + 0x300;
@@ -3156,5 +3204,295 @@ mod tests {
                 .state,
             ThreadState::WaitingMutex
         );
+    }
+
+    fn free_thread_count(kernel: &mut KernelState, caller: KernelObjectHandle) -> u64 {
+        match kernel
+            .dispatch_svc(
+                caller,
+                SvcRequest::GetInfo {
+                    info_type: InfoType::FreeThreadCount as u32,
+                    handle: 0,
+                    info_sub_id: 0,
+                },
+                None,
+            )
+            .payload
+        {
+            SvcPayload::U64(v) => v,
+            other => panic!("expected U64 FreeThreadCount, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn create_thread_tls_zero_range_failure_rolls_back_and_retries_cleanly() {
+        let (mut kernel, main_h, tls_va) = make_kernel_and_main();
+        let mut mem = MockMemory::default();
+        let mut host = MockHost::new();
+        let mut ipc = MockIpc::default();
+        // Pre-allocated initial TLS page (slot 0 used by main), intentionally NOT mapped in `mem`
+        // so `hle_mem.zero_range` fails on slot 1 (`tls_va + 0x200`).
+        let mut tls_alloc = TlsSlotAllocator::with_initial_page(tls_va, 1);
+        let expected_slot1 = tls_va
+            .checked_add(ByteLen::new(TLS_SLOT_SIZE as u64))
+            .unwrap();
+
+        let handles_before = kernel.handle_table().len();
+        let objects_before = kernel.objects().len();
+        let free_threads_before = free_thread_count(&mut kernel, main_h);
+        let batches_before = host.published_batches.len();
+
+        let entry = HOS_ASLR_START_39 + 0x400;
+        let mut ctx = CpuContext::default();
+        ctx.x[1] = entry;
+        ctx.x[2] = 0x1111_2222;
+        ctx.x[3] = 0x2002_0000;
+        ctx.x[4] = 32;
+        ctx.x[5] = 0;
+
+        let outcome = handle_svc(
+            u16::from(SvcId::CreateThread.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(outcome, SvcOutcome::Continue);
+        assert_eq!(
+            ctx.x[0],
+            u64::from(ResultCode::KERNEL_INVALID_POINTER.raw())
+        );
+        assert_ne!(ctx.x[0], 0);
+        // W1 must not be overwritten with the rolled-back handle.
+        assert_eq!(ctx.x[1], entry);
+        assert_eq!(kernel.handle_table().len(), handles_before);
+        assert_eq!(kernel.objects().len(), objects_before);
+        assert_eq!(free_thread_count(&mut kernel, main_h), free_threads_before);
+        assert_eq!(host.published_batches.len(), batches_before);
+
+        // Map the initial TLS page and retry: must reuse the exact rolled-back slot and succeed.
+        mem.map_zeroed(tls_va, usize::try_from(GUEST_PAGE_SIZE).unwrap());
+        let retry_outcome = handle_svc(
+            u16::from(SvcId::CreateThread.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+
+        let SvcOutcome::ThreadCreated {
+            tls_va: child_tls, ..
+        } = retry_outcome
+        else {
+            panic!("expected ThreadCreated on clean retry, got {retry_outcome:?}");
+        };
+        assert_eq!(ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
+        let child_gh = u32::try_from(ctx.x[1]).unwrap();
+        assert_ne!(child_gh, 0);
+        assert_eq!(child_tls, expected_slot1);
+        assert_eq!(
+            mem.read_u32_raw(
+                child_tls
+                    .checked_add(ByteLen::new(TLS_MAIN_THREAD_HANDLE_OFFSET as u64))
+                    .unwrap()
+            ),
+            child_gh
+        );
+        assert_eq!(kernel.handle_table().len(), handles_before + 1);
+        assert_eq!(kernel.objects().len(), objects_before + 1);
+        assert_eq!(
+            free_thread_count(&mut kernel, main_h),
+            free_threads_before - 1
+        );
+        assert_eq!(host.published_batches.len(), batches_before);
+    }
+
+    #[test]
+    fn create_thread_tls_write_handle_failure_rolls_back_and_retries_cleanly() {
+        let (mut kernel, main_h, tls_va) = make_kernel_and_main();
+        let mut mem = MockMemory::default();
+        let mut host = MockHost::new();
+        let mut ipc = MockIpc::default();
+        let mut tls_alloc = TlsSlotAllocator::with_initial_page(tls_va, 1);
+        let expected_slot1 = tls_va
+            .checked_add(ByteLen::new(TLS_SLOT_SIZE as u64))
+            .unwrap();
+
+        // Map the TLS page and poison slot 1 with non-zero bytes so we confirm `zero_range`
+        // succeeded before `write_bytes` (writing the thread handle at TLS+0x110) failed.
+        mem.map_zeroed(tls_va, usize::try_from(GUEST_PAGE_SIZE).unwrap());
+        mem.write_raw(expected_slot1, &[0xAA_u8; 16]);
+        mem.fail_write_bytes_only = true;
+
+        let handles_before = kernel.handle_table().len();
+        let objects_before = kernel.objects().len();
+        let free_threads_before = free_thread_count(&mut kernel, main_h);
+        let batches_before = host.published_batches.len();
+
+        let entry = HOS_ASLR_START_39 + 0x500;
+        let mut ctx = CpuContext::default();
+        ctx.x[1] = entry;
+        ctx.x[2] = 0x3333_4444;
+        ctx.x[3] = 0x2003_0000;
+        ctx.x[4] = 32;
+        ctx.x[5] = 0;
+
+        let outcome = handle_svc(
+            u16::from(SvcId::CreateThread.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(outcome, SvcOutcome::Continue);
+        assert_eq!(
+            ctx.x[0],
+            u64::from(ResultCode::KERNEL_INVALID_POINTER.raw())
+        );
+        assert_ne!(ctx.x[0], 0);
+        // `zero_range` ran and cleared slot 1, then `write_bytes` failed and triggered rollback.
+        assert_eq!(mem.read_u32_raw(expected_slot1), 0);
+        // W1 must not be overwritten with the rolled-back handle.
+        assert_eq!(ctx.x[1], entry);
+        assert_eq!(kernel.handle_table().len(), handles_before);
+        assert_eq!(kernel.objects().len(), objects_before);
+        assert_eq!(free_thread_count(&mut kernel, main_h), free_threads_before);
+        assert_eq!(host.published_batches.len(), batches_before);
+
+        // Clear fault and retry cleanly: must reuse the exact rolled-back slot and succeed.
+        mem.fail_write_bytes_only = false;
+        let retry_outcome = handle_svc(
+            u16::from(SvcId::CreateThread.as_u8()),
+            main_h,
+            tls_va,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+
+        let SvcOutcome::ThreadCreated {
+            tls_va: child_tls, ..
+        } = retry_outcome
+        else {
+            panic!("expected ThreadCreated on clean retry, got {retry_outcome:?}");
+        };
+        assert_eq!(ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
+        let child_gh = u32::try_from(ctx.x[1]).unwrap();
+        assert_ne!(child_gh, 0);
+        assert_eq!(child_tls, expected_slot1);
+        assert_eq!(
+            mem.read_u32_raw(
+                child_tls
+                    .checked_add(ByteLen::new(TLS_MAIN_THREAD_HANDLE_OFFSET as u64))
+                    .unwrap()
+            ),
+            child_gh
+        );
+        assert_eq!(kernel.handle_table().len(), handles_before + 1);
+        assert_eq!(kernel.objects().len(), objects_before + 1);
+        assert_eq!(
+            free_thread_count(&mut kernel, main_h),
+            free_threads_before - 1
+        );
+        assert_eq!(host.published_batches.len(), batches_before);
+    }
+
+    #[test]
+    fn close_handle_and_exit_thread_emit_reclaim_and_exit_outcomes() {
+        let (mut kernel, main_h, tls_va) = make_kernel_and_main();
+        let mut mem = MockMemory::default();
+        mem.map_zeroed(tls_va, usize::try_from(GUEST_PAGE_SIZE).unwrap());
+        let mut host = MockHost::new();
+        let mut ipc = MockIpc::default();
+        let mut tls_alloc = TlsSlotAllocator::with_initial_page(tls_va, 1);
+
+        // Create an unstarted thread and close its handle -> SvcOutcome::ThreadReclaimed.
+        let mut create_ctx = CpuContext::default();
+        create_ctx.x[1] = HOS_ASLR_START_39 + 0x600;
+        create_ctx.x[3] = 0x2004_0000;
+        create_ctx.x[4] = 32;
+        create_ctx.x[5] = 0;
+        let out = handle_svc(
+            u16::from(SvcId::CreateThread.as_u8()),
+            main_h,
+            tls_va,
+            &mut create_ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        let SvcOutcome::ThreadCreated { thread_handle, .. } = out else {
+            panic!("expected ThreadCreated");
+        };
+        let child_gh = create_ctx.x[1];
+
+        let mut close_ctx = CpuContext::default();
+        close_ctx.x[0] = child_gh;
+        let close_out = handle_svc(
+            u16::from(SvcId::CloseHandle.as_u8()),
+            main_h,
+            tls_va,
+            &mut close_ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(close_ctx.x[0], u64::from(ResultCode::SUCCESS.raw()));
+        assert_eq!(
+            close_out,
+            SvcOutcome::ThreadReclaimed {
+                thread: thread_handle
+            }
+        );
+
+        // ExitThread on a valid running thread -> SvcOutcome::ThreadExited.
+        let mut exit_ctx = CpuContext::default();
+        let exit_out = handle_svc(
+            u16::from(SvcId::ExitThread.as_u8()),
+            main_h,
+            tls_va,
+            &mut exit_ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(exit_out, SvcOutcome::ThreadExited { thread: main_h });
     }
 }

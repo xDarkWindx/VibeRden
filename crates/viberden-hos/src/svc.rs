@@ -623,6 +623,12 @@ pub enum SvcEffect {
         /// Reclaimed kernel session object handle.
         session: KernelObjectHandle,
     },
+    /// The final guest handle to an unstarted (`ThreadState::Created`) `KThread` was closed;
+    /// the runner must reclaim its `ThreadExecState` and TLS slot.
+    ThreadReclaimed {
+        /// Reclaimed kernel thread object handle.
+        thread: KernelObjectHandle,
+    },
     /// Calling thread requested process termination (`svcExitProcess`).
     ProcessExited,
     /// Guest triggered `svcBreak`.
@@ -1698,36 +1704,31 @@ impl KernelState {
             return SvcResponse::ok(SvcPayload::None);
         }
 
-        if let Some(session) = self.reclaim_unreferenced_object(obj_h) {
-            return SvcResponse {
-                result: ResultCode::SUCCESS,
-                payload: SvcPayload::None,
-                effect: SvcEffect::SessionClosed { session },
-                mapping_batch: None,
-            };
+        let effect = self.reclaim_unreferenced_object(obj_h);
+        SvcResponse {
+            result: ResultCode::SUCCESS,
+            payload: SvcPayload::None,
+            effect,
+            mapping_batch: None,
         }
-
-        SvcResponse::ok(SvcPayload::None)
     }
 
     /// Reclaims a kernel object once both guest handle and service reference counts reach zero.
     ///
-    /// Returns `Some(obj_h)` when a `KClientSession` was reclaimed so callers can emit
-    /// [`SvcEffect::SessionClosed`].
-    fn reclaim_unreferenced_object(
-        &mut self,
-        obj_h: KernelObjectHandle,
-    ) -> Option<KernelObjectHandle> {
+    /// Returns [`SvcEffect::SessionClosed`] when a `KClientSession` is reclaimed,
+    /// [`SvcEffect::ThreadReclaimed`] when an unstarted (`ThreadState::Created`) `KThread` is
+    /// reclaimed, and [`SvcEffect::None`] otherwise.
+    fn reclaim_unreferenced_object(&mut self, obj_h: KernelObjectHandle) -> SvcEffect {
         let mut reclaim_object = false;
         let mut decrement_port = None;
         let mut decrement_thread_quota = false;
-        let mut closed_session = None;
+        let mut effect = SvcEffect::None;
 
         match self.objects.get(obj_h) {
             Ok(KObject::ClientSession(sess)) => {
                 reclaim_object = true;
                 decrement_port = sess.port_handle;
-                closed_session = Some(obj_h);
+                effect = SvcEffect::SessionClosed { session: obj_h };
             }
             Ok(
                 KObject::Event(_)
@@ -1740,6 +1741,7 @@ impl KernelState {
             Ok(KObject::Thread(t)) if t.state == ThreadState::Created => {
                 reclaim_object = true;
                 decrement_thread_quota = true;
+                effect = SvcEffect::ThreadReclaimed { thread: obj_h };
             }
             Ok(KObject::Thread(t)) if t.state == ThreadState::Terminated => {
                 reclaim_object = true;
@@ -1759,7 +1761,7 @@ impl KernelState {
             let _ = self.objects.remove(obj_h);
         }
 
-        closed_session
+        effect
     }
 
     fn handle_connect_to_named_port(&mut self, name: &str) -> SvcResponse {
@@ -4178,6 +4180,114 @@ mod tests {
         assert_eq!(
             k.handle_table().resolve_without_pseudo(new_gh.raw()),
             Ok(new_sess)
+        );
+    }
+
+    #[test]
+    fn close_handle_emits_thread_reclaimed_only_for_unstarted_created_threads() {
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let free_before = match k
+            .dispatch_svc(
+                main_t,
+                SvcRequest::GetInfo {
+                    info_type: InfoType::FreeThreadCount as u32,
+                    handle: 0,
+                    info_sub_id: 0,
+                },
+                None,
+            )
+            .payload
+        {
+            SvcPayload::U64(v) => v,
+            other => panic!("expected U64, got {other:?}"),
+        };
+
+        let mk_params = |entry: u64| ThreadCreateParams {
+            entry: GuestVAddr::new(entry),
+            arg: 0,
+            stack_top: GuestVAddr::new(0x1_0002_0000),
+            tls_addr: GuestVAddr::new(0x1_0003_0000),
+            priority: 44,
+            ideal_core: 0,
+            affinity_mask: 0,
+        };
+
+        // 1. Created (never started) with duplicated handle: first CloseHandle emits None,
+        //    last CloseHandle emits ThreadReclaimed and restores quota.
+        let r1 = k.dispatch_svc(main_t, SvcRequest::CreateThread(mk_params(0x1000)), None);
+        let SvcPayload::Handle(gh1) = r1.payload else {
+            panic!("expected handle");
+        };
+        let t1 = k.handle_table().resolve_without_pseudo(gh1.raw()).unwrap();
+        let gh1_dup = k.duplicate_handle(gh1.raw()).unwrap();
+        let close_dup = k.dispatch_svc(main_t, SvcRequest::CloseHandle { handle: gh1_dup }, None);
+        assert_eq!(close_dup.result, ResultCode::SUCCESS);
+        assert_eq!(close_dup.effect, SvcEffect::None);
+        assert!(k.objects().get(t1).is_ok());
+
+        let close_last =
+            k.dispatch_svc(main_t, SvcRequest::CloseHandle { handle: gh1.raw() }, None);
+        assert_eq!(close_last.result, ResultCode::SUCCESS);
+        assert_eq!(close_last.effect, SvcEffect::ThreadReclaimed { thread: t1 });
+        assert!(k.objects().get(t1).is_err());
+
+        // 2. Live thread: CloseHandle while live emits None and keeps KThread alive until ExitThread.
+        let r2 = k.dispatch_svc(main_t, SvcRequest::CreateThread(mk_params(0x2000)), None);
+        let SvcPayload::Handle(gh2) = r2.payload else {
+            panic!("expected handle");
+        };
+        let t2 = k.handle_table().resolve_without_pseudo(gh2.raw()).unwrap();
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::StartThread { handle: gh2.raw() }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        let close_live =
+            k.dispatch_svc(main_t, SvcRequest::CloseHandle { handle: gh2.raw() }, None);
+        assert_eq!(close_live.result, ResultCode::SUCCESS);
+        assert_eq!(close_live.effect, SvcEffect::None);
+        assert!(k.objects().get(t2).is_ok());
+        assert_eq!(
+            k.dispatch_svc(t2, SvcRequest::ExitThread, None).result,
+            ResultCode::SUCCESS
+        );
+        assert!(k.objects().get(t2).is_err());
+
+        // 3. Terminated thread: CloseHandle reclaims KThread with SvcEffect::None (already exited).
+        let r3 = k.dispatch_svc(main_t, SvcRequest::CreateThread(mk_params(0x3000)), None);
+        let SvcPayload::Handle(gh3) = r3.payload else {
+            panic!("expected handle");
+        };
+        let t3 = k.handle_table().resolve_without_pseudo(gh3.raw()).unwrap();
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::StartThread { handle: gh3.raw() }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(t3, SvcRequest::ExitThread, None).result,
+            ResultCode::SUCCESS
+        );
+        assert!(k.objects().get(t3).is_ok());
+        let close_term =
+            k.dispatch_svc(main_t, SvcRequest::CloseHandle { handle: gh3.raw() }, None);
+        assert_eq!(close_term.result, ResultCode::SUCCESS);
+        assert_eq!(close_term.effect, SvcEffect::None);
+        assert!(k.objects().get(t3).is_err());
+
+        // Thread quota fully restored.
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::GetInfo {
+                    info_type: InfoType::FreeThreadCount as u32,
+                    handle: 0,
+                    info_sub_id: 0,
+                },
+                None,
+            )
+            .payload,
+            SvcPayload::U64(free_before)
         );
     }
 }

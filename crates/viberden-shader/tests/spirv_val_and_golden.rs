@@ -1,0 +1,732 @@
+//! End-to-end Maxwell `SM_53` -> SSA IR -> SPIR-V 1.3 tests with real `spirv-val` validation and
+//! deterministic Golden Corpus hash pinning (`docs/architecture.md` §8.3).
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use viberden_shader::frontend::maxwell::pack_bundles;
+use viberden_shader::{
+    AttrId, CbufBinding, MaxwellHeader, PixelImap, ShaderError, ShaderStage,
+    ShaderUnknownOpcodePolicy, TRANSLATOR_REVISION, TranslateConfig, hash_spirv_words,
+    translate_maxwell_to_spirv, validate_spirv_structure,
+};
+
+const PRED_PT: u64 = 7 << 16;
+
+fn with_pred(word: u64, pred_idx: u8, negated: bool) -> u64 {
+    let field = u64::from(pred_idx & 7) | (u64::from(negated) << 3);
+    (word & !(0x0Fu64 << 16)) | (field << 16)
+}
+
+fn enc_exit() -> u64 {
+    (0xE300u64 << 48) | PRED_PT
+}
+
+fn enc_kil(pred_idx: u8, negated: bool) -> u64 {
+    with_pred(0xE330u64 << 48, pred_idx, negated)
+}
+
+fn enc_nop() -> u64 {
+    (0x50B0u64 << 48) | PRED_PT
+}
+
+fn enc_bra_rel(rel_bytes: i32, pred_idx: u8, negated: bool) -> u64 {
+    let off24 = u64::from(rel_bytes.cast_unsigned() & 0x00FF_FFFF);
+    with_pred((0xE240u64 << 48) | (off24 << 20), pred_idx, negated)
+}
+
+fn enc_mov32i(dest: u8, imm: u32) -> u64 {
+    (0x0100u64 << 48) | (u64::from(imm) << 20) | PRED_PT | (0x0Fu64 << 12) | u64::from(dest)
+}
+
+fn enc_mov_reg(dest: u8, src: u8) -> u64 {
+    (0x5C98u64 << 48) | (0x0Fu64 << 39) | (u64::from(src) << 20) | PRED_PT | u64::from(dest)
+}
+
+fn enc_ldc_b32(dest: u8, binding: u8, byte_off: u16) -> u64 {
+    // size = 4 (B32) at [50:48], mode = 0 at [45:44], index at [40:36], offset at [35:20], src_reg = RZ (255) at [15:8]
+    (0xEF90u64 << 48)
+        | (4u64 << 48)
+        | (u64::from(binding & 0x1F) << 36)
+        | (u64::from(byte_off) << 20)
+        | PRED_PT
+        | (255u64 << 8)
+        | u64::from(dest)
+}
+
+fn enc_ald(dest: u8, byte_off: u16, size_code: u8) -> u64 {
+    // size at [48:47], offset at [29:20], index_reg = RZ (255) at [15:8]
+    (0xEFD8u64 << 48)
+        | (u64::from(size_code & 3) << 47)
+        | (u64::from(byte_off & 0x3FF) << 20)
+        | PRED_PT
+        | (255u64 << 8)
+        | u64::from(dest)
+}
+
+fn enc_ast(src: u8, byte_off: u16, size_code: u8) -> u64 {
+    (0xEFF0u64 << 48)
+        | (u64::from(size_code & 3) << 47)
+        | (u64::from(byte_off & 0x3FF) << 20)
+        | PRED_PT
+        | (255u64 << 8)
+        | u64::from(src)
+}
+
+fn enc_ipa(dest: u8, attr_word: u8) -> u64 {
+    (0xE000u64 << 48) | (u64::from(attr_word) << 30) | PRED_PT | (255u64 << 8) | u64::from(dest)
+}
+
+fn enc_fadd_cbuf(dest: u8, src_a: u8, binding: u8, word_off: u16) -> u64 {
+    (0x4C58u64 << 48)
+        | (u64::from(binding & 0x1F) << 34)
+        | (u64::from(word_off & 0x3FFF) << 20)
+        | PRED_PT
+        | (u64::from(src_a) << 8)
+        | u64::from(dest)
+}
+
+fn enc_fmul_imm(dest: u8, src_a: u8, val: f32) -> u64 {
+    let bits = val.to_bits();
+    let sign = u64::from((bits >> 31) & 1);
+    let low19 = u64::from((bits >> 12) & 0x7_FFFF);
+    (0x3868u64 << 48)
+        | (sign << 56)
+        | (low19 << 20)
+        | PRED_PT
+        | (u64::from(src_a) << 8)
+        | u64::from(dest)
+}
+
+fn enc_ffma_cr(dest: u8, src_a: u8, binding: u8, word_off: u16, src_c: u8) -> u64 {
+    (0x4980u64 << 48)
+        | (u64::from(src_c) << 39)
+        | (u64::from(binding & 0x1F) << 34)
+        | (u64::from(word_off & 0x3FFF) << 20)
+        | PRED_PT
+        | (u64::from(src_a) << 8)
+        | u64::from(dest)
+}
+
+fn enc_fsetp_imm(pred_true: u8, pred_false: u8, src_a: u8, cmp_op: u8, val: f32) -> u64 {
+    let bits = val.to_bits();
+    let sign = u64::from((bits >> 31) & 1);
+    let low19 = u64::from((bits >> 12) & 0x7_FFFF);
+    // bop = 0 (AND) with PT (7) at [41:39]
+    (0x36B0u64 << 48)
+        | (sign << 56)
+        | (u64::from(cmp_op & 0x0F) << 48)
+        | (7u64 << 39)
+        | (low19 << 20)
+        | PRED_PT
+        | (u64::from(src_a) << 8)
+        | (u64::from(pred_true & 7) << 3)
+        | u64::from(pred_false & 7)
+}
+
+fn enc_isetp_imm(
+    pred_true: u8,
+    pred_false: u8,
+    src_a: u8,
+    cmp_op: u8,
+    signed: bool,
+    imm19: u32,
+) -> u64 {
+    (0x3660u64 << 48)
+        | (u64::from(cmp_op & 7) << 49)
+        | (u64::from(signed) << 48)
+        | (7u64 << 39)
+        | (u64::from(imm19 & 0x7_FFFF) << 20)
+        | PRED_PT
+        | (u64::from(src_a) << 8)
+        | (u64::from(pred_true & 7) << 3)
+        | u64::from(pred_false & 7)
+}
+
+fn enc_sel_reg(dest: u8, src_a: u8, src_b: u8, pred_idx: u8, neg: bool) -> u64 {
+    (0x5CA0u64 << 48)
+        | (u64::from(neg) << 42)
+        | (u64::from(pred_idx & 7) << 39)
+        | (u64::from(src_b) << 20)
+        | PRED_PT
+        | (u64::from(src_a) << 8)
+        | u64::from(dest)
+}
+
+fn enc_iadd_reg(dest: u8, src_a: u8, src_b: u8) -> u64 {
+    (0x5C10u64 << 48)
+        | (u64::from(src_b) << 20)
+        | PRED_PT
+        | (u64::from(src_a) << 8)
+        | u64::from(dest)
+}
+
+fn enc_iadd3_reg(dest: u8, src_a: u8, src_b: u8, src_c: u8) -> u64 {
+    (0x5CC0u64 << 48)
+        | (u64::from(src_c) << 39)
+        | (u64::from(src_b) << 20)
+        | PRED_PT
+        | (u64::from(src_a) << 8)
+        | u64::from(dest)
+}
+
+fn enc_lop_reg(dest: u8, src_a: u8, src_b: u8, bit_op: u8) -> u64 {
+    (0x5C40u64 << 48)
+        | (u64::from(bit_op & 3) << 41)
+        | (u64::from(src_b) << 20)
+        | PRED_PT
+        | (u64::from(src_a) << 8)
+        | u64::from(dest)
+}
+
+fn enc_lop3_reg(dest: u8, src_a: u8, src_b: u8, src_c: u8, lut: u8) -> u64 {
+    (0x5BE0u64 << 48)
+        | (u64::from(src_c) << 39)
+        | (u64::from(lut) << 28)
+        | (u64::from(src_b) << 20)
+        | PRED_PT
+        | (u64::from(src_a) << 8)
+        | u64::from(dest)
+}
+
+fn build_stream(header: [u8; 80], insns: &[u64]) -> Vec<u8> {
+    let mut out = Vec::from(header);
+    out.extend_from_slice(&pack_bundles(insns));
+    out
+}
+
+fn locate_spirv_val() -> &'static str {
+    const SDK_PATH: &str = r"C:\VulkanSDK\1.4.363.0\Bin\spirv-val.exe";
+    if Path::new(SDK_PATH).exists() {
+        SDK_PATH
+    } else {
+        "spirv-val"
+    }
+}
+
+fn run_spirv_val(label: &str, words: &[u32]) -> Result<(), String> {
+    validate_spirv_structure(words)
+        .map_err(|e| format!("structural SPIR-V validator failed for {label}: {e}"))?;
+
+    let mut bytes = Vec::with_capacity(words.len().saturating_mul(4));
+    for &w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+
+    let tool = locate_spirv_val();
+    let mut child = Command::new(tool)
+        .args(["--target-env", "vulkan1.3", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to launch `{tool}` for {label}: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(&bytes)
+            .map_err(|e| format!("failed to pipe SPIR-V to spirv-val for {label}: {e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting on spirv-val for {label}: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "spirv-val failed for `{label}` (status={}):\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
+fn assert_spirv_val_ok(label: &str, words: &[u32]) {
+    let res = run_spirv_val(label, words);
+    assert_eq!(res, Ok(()));
+}
+
+fn fixture_vertex_passthrough() -> Vec<u8> {
+    let hdr = MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]);
+    build_stream(
+        hdr,
+        &[
+            enc_ald(0, 0x80, 3), // ALD.128 R0..R3, a[0x80] (Generic0.xyzw)
+            enc_ast(0, 0x70, 3), // AST.128 a[0x70], R0..R3 (Position.xyzw)
+            enc_exit(),
+        ],
+    )
+}
+
+fn fixture_vertex_cbuf_transform() -> Vec<u8> {
+    let hdr = MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[(0, 0xF)]);
+    build_stream(
+        hdr,
+        &[
+            enc_ald(0, 0x80, 3),        // R0..R3 = Generic0.xyzw
+            enc_ldc_b32(4, 0, 0x00),    // R4 = c[0][0x00]
+            enc_ffma_cr(0, 0, 0, 1, 4), // R0 = R0 * c[0][0x04] + R4
+            enc_fadd_cbuf(1, 1, 0, 2),  // R1 = R1 + c[0][0x08]
+            enc_fmul_imm(2, 2, 0.5),    // R2 = R2 * 0.5
+            enc_ast(0, 0x70, 3),        // Position = R0..R3
+            enc_ast(0, 0x80, 3),        // Generic0 = R0..R3
+            enc_exit(),
+        ],
+    )
+}
+
+fn fixture_fragment_solid_color() -> Vec<u8> {
+    let hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    build_stream(
+        hdr,
+        &[
+            enc_mov32i(0, 1.0f32.to_bits()),
+            enc_mov32i(1, 0.25f32.to_bits()),
+            enc_mov32i(2, 0.5f32.to_bits()),
+            enc_mov32i(3, 1.0f32.to_bits()),
+            enc_exit(),
+        ],
+    )
+}
+
+fn fixture_fragment_interpolated_kil() -> Vec<u8> {
+    let hdr =
+        MaxwellHeader::synthetic_fragment(&[(0, [PixelImap::Perspective; 4])], 0x0000_000F, true);
+    build_stream(
+        hdr,
+        &[
+            enc_ipa(0, 32),                 // R0 = Generic0.x
+            enc_ipa(1, 33),                 // R1 = Generic0.y
+            enc_ipa(2, 34),                 // R2 = Generic0.z
+            enc_ipa(3, 35),                 // R3 = Generic0.w
+            enc_fsetp_imm(0, 7, 3, 1, 0.5), // P0 = (R3 < 0.5)
+            enc_kil(0, false),              // @P0 KIL
+            enc_exit(),
+        ],
+    )
+}
+
+fn fixture_predicated_alu_and_bra() -> Vec<u8> {
+    let hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    // Bundle 0: offset 8, 16, 24
+    // Bundle 1: offset 40, 48, 56
+    // Bundle 2: offset 72, 80, 88
+    // Bundle 3: offset 104, 112, 120
+    // BRA at offset 80 -> next_pc = 88; rel_bytes = +16 -> target offset = 104!
+    build_stream(
+        hdr,
+        &[
+            enc_mov32i(0, 1.0f32.to_bits()),        // 8
+            enc_mov32i(1, 2.0f32.to_bits()),        // 16
+            enc_mov32i(4, 10),                      // 24
+            enc_mov32i(5, 20),                      // 40
+            enc_isetp_imm(0, 1, 4, 1, false, 15),   // 48: P0 = (10 < 15), P1 = !P0
+            enc_sel_reg(6, 4, 5, 0, false),         // 56: R6 = P0 ? R4 : R5
+            enc_iadd_reg(7, 6, 5),                  // 72: R7 = R6 + R5
+            enc_bra_rel(16, 1, false),              // 80: @P1 BRA -> offset 104
+            enc_iadd3_reg(8, 4, 5, 7),              // 88: R8 = R4 + R5 + R7
+            enc_lop_reg(9, 7, 5, 2),                // 104 (BRA target): R9 = R7 ^ R5
+            enc_lop3_reg(10, 4, 5, 9, 0x96),        // 112: R10 = R4 ^ R5 ^ R9
+            with_pred(enc_mov_reg(2, 0), 0, false), // 120: @P0 MOV R2, R0
+            enc_mov32i(3, 1.0f32.to_bits()),        // 136
+            enc_nop(),                              // 144
+            enc_exit(),                             // 152
+        ],
+    )
+}
+
+#[test]
+fn spirv_val_validates_all_emitted_maxwell_shaders() {
+    let cfg = TranslateConfig::default();
+
+    let vs_pass = translate_maxwell_to_spirv(&fixture_vertex_passthrough(), &cfg).unwrap();
+    assert_eq!(vs_pass.stage, ShaderStage::Vertex);
+    assert_eq!(vs_pass.resources.input_attrs.len(), 4);
+    assert_eq!(vs_pass.resources.output_attrs.len(), 4);
+    assert_spirv_val_ok("vertex_passthrough", &vs_pass.spirv);
+
+    let vs_cbuf = translate_maxwell_to_spirv(&fixture_vertex_cbuf_transform(), &cfg).unwrap();
+    assert_eq!(
+        vs_cbuf.resources.cbufs,
+        vec![CbufBinding {
+            binding: 0,
+            max_byte_offset: 8,
+        }]
+    );
+    assert!(
+        vs_cbuf
+            .resources
+            .output_attrs
+            .contains(&AttrId::Position(0))
+    );
+    assert!(
+        vs_cbuf
+            .resources
+            .output_attrs
+            .contains(&AttrId::Generic(0, 3))
+    );
+    assert_spirv_val_ok("vertex_cbuf_transform", &vs_cbuf.spirv);
+
+    let fs_solid = translate_maxwell_to_spirv(&fixture_fragment_solid_color(), &cfg).unwrap();
+    assert_eq!(fs_solid.stage, ShaderStage::Fragment);
+    assert!(!fs_solid.resources.uses_discard);
+    assert_spirv_val_ok("fragment_solid_color", &fs_solid.spirv);
+
+    let fs_kil = translate_maxwell_to_spirv(&fixture_fragment_interpolated_kil(), &cfg).unwrap();
+    assert!(fs_kil.resources.uses_discard);
+    assert_spirv_val_ok("fragment_interpolated_kil", &fs_kil.spirv);
+
+    let fs_alu = translate_maxwell_to_spirv(&fixture_predicated_alu_and_bra(), &cfg).unwrap();
+    assert_spirv_val_ok("fragment_predicated_alu_and_bra", &fs_alu.spirv);
+}
+
+#[test]
+fn unknown_opcode_policy_rejects_in_exact_and_mitigates_in_zero_nop() {
+    let hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    let bad_insn = 0xFFFF_0000_0007_0000u64;
+    let stream = build_stream(hdr, &[bad_insn, enc_exit()]);
+
+    let exact_cfg = TranslateConfig::default();
+    assert_eq!(
+        translate_maxwell_to_spirv(&stream, &exact_cfg),
+        Err(ShaderError::UnknownOpcode {
+            offset: 8,
+            word: bad_insn,
+        })
+    );
+
+    let mitigated_cfg = TranslateConfig {
+        unknown_opcode_policy: ShaderUnknownOpcodePolicy::ZeroNop,
+        ..TranslateConfig::default()
+    };
+    let res = translate_maxwell_to_spirv(&stream, &mitigated_cfg).unwrap();
+    assert_eq!(res.stats.unknown_opcodes_mitigated, 1);
+    assert_spirv_val_ok("mitigated_unknown_opcode", &res.spirv);
+}
+
+// Golden corpus digests pinned to TRANSLATOR_REVISION = 1.
+// Any change to emitted SPIR-V without bumping TRANSLATOR_REVISION fails this test (§8.3).
+const EXPECTED_GOLDEN_HASHES: [(&str, [u8; 32]); 7] = [
+    (
+        "vertex_passthrough",
+        [
+            0x82, 0x65, 0xdd, 0x34, 0x44, 0x9f, 0xa9, 0x75, 0x54, 0x0a, 0xe5, 0xd7, 0x81, 0xf3,
+            0x37, 0x58, 0x3b, 0x0e, 0x83, 0x19, 0xa6, 0xd8, 0x19, 0x69, 0xb1, 0x22, 0xd4, 0x58,
+            0xf9, 0x20, 0xae, 0x31,
+        ],
+    ),
+    (
+        "vertex_cbuf_transform",
+        [
+            0x53, 0x33, 0x0c, 0x25, 0x33, 0x18, 0xc7, 0x5d, 0x84, 0x71, 0xe3, 0xdc, 0x7b, 0xb0,
+            0x3c, 0xb1, 0xd7, 0x32, 0xc7, 0x75, 0x87, 0x5d, 0x55, 0x44, 0xb2, 0x91, 0xd1, 0xff,
+            0x6f, 0xa1, 0x49, 0x2b,
+        ],
+    ),
+    (
+        "fragment_solid_color",
+        [
+            0x08, 0x43, 0xbe, 0xdb, 0xd3, 0x79, 0x83, 0xe9, 0xb4, 0x53, 0x62, 0xbc, 0x4c, 0x12,
+            0x17, 0xf1, 0x93, 0xc4, 0x30, 0xf6, 0xae, 0x9b, 0xa5, 0x44, 0x6e, 0x60, 0x03, 0x2c,
+            0x7c, 0x84, 0x40, 0xfa,
+        ],
+    ),
+    (
+        "fragment_interpolated_kil",
+        [
+            0xcf, 0x43, 0xaf, 0x35, 0x00, 0xd8, 0x95, 0x7d, 0x24, 0x2c, 0x74, 0x7c, 0x3f, 0x54,
+            0x9c, 0x1f, 0xbf, 0x79, 0x05, 0x42, 0x94, 0x9e, 0xb4, 0x99, 0xc8, 0xab, 0x7f, 0x6d,
+            0xe0, 0x62, 0x24, 0x3b,
+        ],
+    ),
+    (
+        "fragment_predicated_alu_and_bra",
+        [
+            0x1e, 0xba, 0xea, 0xdc, 0x0b, 0xd3, 0x39, 0x49, 0x74, 0xb2, 0xa8, 0x6e, 0xd1, 0x3a,
+            0x31, 0xb0, 0xc3, 0x42, 0x30, 0x37, 0x19, 0x7e, 0xa5, 0x2e, 0xbb, 0xea, 0x41, 0xfc,
+            0x01, 0xaa, 0x78, 0x71,
+        ],
+    ),
+    (
+        "comprehensive_fp_variants",
+        [
+            0x2f, 0x1f, 0x06, 0xc0, 0x81, 0x48, 0x09, 0x3f, 0x14, 0x08, 0xeb, 0x47, 0xd0, 0x13,
+            0x22, 0x74, 0x2b, 0x13, 0x8c, 0xb6, 0x42, 0xca, 0x5a, 0x1d, 0x07, 0x6f, 0xd8, 0xef,
+            0x30, 0xb1, 0x47, 0xd2,
+        ],
+    ),
+    (
+        "comprehensive_int_and_pred_variants",
+        [
+            0xab, 0xb4, 0x42, 0x60, 0xd8, 0x50, 0x37, 0xf3, 0x24, 0x31, 0xbf, 0x47, 0x02, 0x39,
+            0x8b, 0x00, 0xff, 0x12, 0x92, 0x17, 0x54, 0x50, 0xb6, 0x0c, 0xb8, 0xbe, 0xcb, 0xf1,
+            0xac, 0xed, 0xec, 0x26,
+        ],
+    ),
+];
+
+#[test]
+fn golden_corpus_pins_emitted_spirv_to_translator_revision() {
+    assert_eq!(TRANSLATOR_REVISION, 1);
+    let cfg = TranslateConfig::default();
+
+    let fixtures: [(&str, Vec<u8>); 7] = [
+        ("vertex_passthrough", fixture_vertex_passthrough()),
+        ("vertex_cbuf_transform", fixture_vertex_cbuf_transform()),
+        ("fragment_solid_color", fixture_fragment_solid_color()),
+        (
+            "fragment_interpolated_kil",
+            fixture_fragment_interpolated_kil(),
+        ),
+        (
+            "fragment_predicated_alu_and_bra",
+            fixture_predicated_alu_and_bra(),
+        ),
+        ("comprehensive_fp_variants", fixture_comprehensive_fp()),
+        (
+            "comprehensive_int_and_pred_variants",
+            fixture_comprehensive_int(),
+        ),
+    ];
+
+    let mut mismatches = Vec::new();
+    for ((name, bytes), (exp_name, expected)) in fixtures.iter().zip(EXPECTED_GOLDEN_HASHES.iter())
+    {
+        assert_eq!(name, exp_name);
+        let res = translate_maxwell_to_spirv(bytes, &cfg).unwrap();
+        let actual = hash_spirv_words(&res.spirv, TRANSLATOR_REVISION);
+        if &actual != expected {
+            mismatches.push(format!("{name}: {actual:#04x?}"));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "golden corpus mismatch at TRANSLATOR_REVISION={TRANSLATOR_REVISION}:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+fn fixture_comprehensive_fp() -> Vec<u8> {
+    let hdr =
+        MaxwellHeader::synthetic_fragment(&[(0, [PixelImap::Perspective; 4])], 0x0000_000F, true);
+    let insns = [
+        // IPA with multiply (mode=1) and sat (bit 51) + FragCoord read (PositionX = word 28)
+        enc_ipa(0, 28) | (1u64 << 54) | (1u64 << 51) | (255u64 << 20),
+        // MOV_cbuf, MOV_imm (negative imm20), LDC B64 (size=5)
+        (0x4C98u64 << 48) | (0x0Fu64 << 39) | (1u64 << 20) | PRED_PT | 0x01,
+        (0x3898u64 << 48) | (1u64 << 56) | (0x0Fu64 << 39) | (5u64 << 20) | PRED_PT | 0x02,
+        (0xEF90u64 << 48) | (5u64 << 48) | (8u64 << 20) | PRED_PT | (255u64 << 8) | 0x04,
+        // FADD reg/imm with abs_a, neg_a, abs_b, neg_b, sat
+        (0x5C58u64 << 48)
+            | (1u64 << 50)
+            | (1u64 << 49)
+            | (1u64 << 48)
+            | (1u64 << 46)
+            | (1u64 << 45)
+            | (1u64 << 20)
+            | PRED_PT,
+        (0x3858u64 << 48) | (1u64 << 56) | (0x3F800u64 << 20) | PRED_PT,
+        // FMUL reg/cbuf with neg_b, sat
+        (0x5C68u64 << 48) | (1u64 << 50) | (1u64 << 48) | (1u64 << 20) | PRED_PT,
+        (0x4C68u64 << 48) | (2u64 << 20) | PRED_PT,
+        // FFMA reg/rc/imm with neg_b, neg_c, sat
+        (0x5980u64 << 48)
+            | (1u64 << 50)
+            | (1u64 << 49)
+            | (1u64 << 48)
+            | (2u64 << 39)
+            | (1u64 << 20)
+            | PRED_PT,
+        (0x5180u64 << 48) | (1u64 << 39) | (3u64 << 20) | PRED_PT,
+        (0x3280u64 << 48) | (1u64 << 39) | (0x3F800u64 << 20) | PRED_PT,
+        // FSETP reg/cbuf/imm covering False, Eq, Le, Gt, Ne, Ge, True, abs/neg, neg_bop_pred, bop OR/XOR
+        (0x5BB0u64 << 48)
+            | (1u64 << 45)
+            | (1u64 << 44)
+            | (1u64 << 43)
+            | (1u64 << 42)
+            | (7u64 << 39)
+            | (1u64 << 20)
+            | PRED_PT
+            | (1u64 << 7)
+            | (1u64 << 6)
+            | 0x01,
+        (0x4BB0u64 << 48) | (2u64 << 48) | (2u64 << 45) | PRED_PT | (1u64 << 3) | 0x02,
+        enc_fsetp_imm(2, 3, 0, 3, 1.0),
+        // Read P3 (dest_b of previous FSETP) via predicated MOV so dest_b is observed!
+        with_pred(enc_mov_reg(1, 0), 3, false),
+        enc_fsetp_imm(3, 4, 0, 4, 1.0),
+        enc_fsetp_imm(4, 5, 0, 5, 1.0),
+        enc_fsetp_imm(5, 6, 0, 6, 1.0),
+        enc_fsetp_imm(6, 7, 0, 15, 1.0),
+        // IPA with idx_flag=1 and index_reg=RZ (valid) and idx_flag=0 with index_reg=R0 (valid)
+        enc_ipa(2, 32) | (1u64 << 38),
+        (0xE000u64 << 48) | (32u64 << 30) | PRED_PT | 0x02,
+        // Write to RZ (discarded) and always-false predicate (@!PT) skipped completely
+        enc_mov32i(255, 0x1234_5678),
+        with_pred(enc_mov32i(0, 0xDEAD_BEEF), 7, true),
+        // Predicated EXIT then unconditional KIL
+        with_pred(enc_exit(), 0, false),
+        enc_kil(7, false),
+    ];
+    build_stream(hdr, &insns)
+}
+
+fn fixture_comprehensive_int() -> Vec<u8> {
+    let hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    let insns = [
+        enc_mov32i(4, 10),
+        enc_mov32i(5, 20),
+        // IADD cbuf/imm with neg_a, neg_b, and .PO (neg_a & neg_b)
+        (0x4C10u64 << 48) | (1u64 << 49) | PRED_PT | (4u64 << 8) | 0x06,
+        (0x3810u64 << 48) | (1u64 << 48) | (7u64 << 20) | PRED_PT | (6u64 << 8) | 0x06,
+        (0x5C10u64 << 48) | (3u64 << 48) | (4u64 << 20) | PRED_PT | (6u64 << 8) | 0x06,
+        // IADD3 cbuf/imm with neg_a, neg_b, neg_c
+        (0x4CC0u64 << 48)
+            | (1u64 << 51)
+            | (1u64 << 50)
+            | (1u64 << 49)
+            | (5u64 << 39)
+            | PRED_PT
+            | (6u64 << 8)
+            | 0x07,
+        (0x38C0u64 << 48) | (5u64 << 39) | (3u64 << 20) | PRED_PT | (7u64 << 8) | 0x07,
+        // LOP cbuf/imm with AND/OR/PASS_B + inv_a/inv_b
+        (0x4C40u64 << 48) | (1u64 << 40) | (1u64 << 39) | PRED_PT | (6u64 << 8) | 0x08,
+        (0x3840u64 << 48) | (1u64 << 41) | (0xFFu64 << 20) | PRED_PT | (8u64 << 8) | 0x08,
+        (0x5C40u64 << 48) | (3u64 << 41) | (7u64 << 20) | PRED_PT | (8u64 << 8) | 0x08,
+        // LOP3 cbuf/imm
+        (0x0200u64 << 48) | (0xE8u64 << 48) | (7u64 << 39) | PRED_PT | (6u64 << 8) | 0x09,
+        (0x3C00u64 << 48)
+            | (0x6Au64 << 48)
+            | (7u64 << 39)
+            | (0x0Fu64 << 20)
+            | PRED_PT
+            | (6u64 << 8)
+            | 0x09,
+        // ISETP reg/cbuf/imm covering signed/unsigned and all compare ops + predicated write
+        with_pred(
+            (0x5B60u64 << 48) | (7u64 << 39) | (7u64 << 20) | (6u64 << 8) | 0x07,
+            1,
+            false,
+        ),
+        (0x4B60u64 << 48)
+            | (2u64 << 49)
+            | (1u64 << 48)
+            | (1u64 << 45)
+            | (1u64 << 42)
+            | PRED_PT
+            | (6u64 << 8)
+            | (1u64 << 3)
+            | 0x07,
+        enc_isetp_imm(2, 7, 6, 3, true, 10),
+        enc_isetp_imm(3, 7, 6, 4, false, 10),
+        enc_isetp_imm(4, 7, 6, 5, false, 10),
+        enc_isetp_imm(5, 7, 6, 6, true, 10),
+        enc_isetp_imm(6, 7, 6, 7, false, 10),
+        // SEL cbuf/imm with neg_pred
+        (0x4CA0u64 << 48) | (1u64 << 42) | PRED_PT | (6u64 << 8) | 0x0A,
+        (0x38A0u64 << 48)
+            | (1u64 << 42)
+            | (1u64 << 39)
+            | (5u64 << 20)
+            | PRED_PT
+            | (6u64 << 8)
+            | 0x0A,
+        enc_exit(),
+    ];
+    build_stream(hdr, &insns)
+}
+
+#[test]
+fn spirv_val_validates_comprehensive_fp_variants() {
+    let res = translate_maxwell_to_spirv(&fixture_comprehensive_fp(), &TranslateConfig::default())
+        .unwrap();
+    assert_spirv_val_ok("comprehensive_fp_variants", &res.spirv);
+}
+
+#[test]
+fn spirv_val_validates_comprehensive_int_and_pred_variants() {
+    let res = translate_maxwell_to_spirv(&fixture_comprehensive_int(), &TranslateConfig::default())
+        .unwrap();
+    assert_spirv_val_ok("comprehensive_int_and_pred_variants", &res.spirv);
+}
+
+#[test]
+fn lower_rejects_unsupported_stages_and_unmodeled_flags() {
+    let cfg = TranslateConfig::default();
+
+    // Geometry stage rejected
+    let mut geo_hdr = [0u8; 80];
+    geo_hdr[0..4].copy_from_slice(&(1u32 | (4 << 10)).to_le_bytes());
+    let geo_stream = build_stream(geo_hdr, &[enc_exit()]);
+    assert_eq!(
+        translate_maxwell_to_spirv(&geo_stream, &cfg),
+        Err(ShaderError::UnsupportedStage(ShaderStage::Geometry))
+    );
+
+    let vs_hdr = MaxwellHeader::synthetic_vertex(&[], 0xF, &[]);
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+
+    let bad_fs_insns: &[u64] = &[
+        (0x5C98u64 << 48) | PRED_PT,                // MOV bad mask
+        (0x0100u64 << 48) | PRED_PT,                // MOV32I bad mask
+        (0xEF90u64 << 48) | (4u64 << 48) | PRED_PT, // LDC src_reg != RZ
+        (0xEF90u64 << 48) | (4u64 << 48) | (1u64 << 44) | PRED_PT | (255u64 << 8), // LDC mode != 0
+        (0xEF90u64 << 48) | (4u64 << 48) | (20u64 << 36) | PRED_PT | (255u64 << 8), // LDC binding>=18
+        (0xEF90u64 << 48) | (1u64 << 48) | PRED_PT | (255u64 << 8), // LDC sub-32 size
+        (0xEFD8u64 << 48) | (0x80u64 << 20) | PRED_PT,              // ALD indexed
+        (0xEFD8u64 << 48) | (1u64 << 31) | (0x80u64 << 20) | PRED_PT | (255u64 << 8), // ALD patch
+        (0xEFD8u64 << 48) | (2u64 << 20) | PRED_PT | (255u64 << 8), // ALD unaligned offset
+        (0xEFD8u64 << 48) | (0x10u64 << 20) | PRED_PT | (255u64 << 8), // ALD unsupported offset
+        (0xEFF0u64 << 48) | (0x80u64 << 20) | PRED_PT,              // AST indexed
+        (0xEFF0u64 << 48) | (1u64 << 31) | (0x80u64 << 20) | PRED_PT | (255u64 << 8), // AST patch
+        (0xE000u64 << 48) | (1u64 << 38) | (32u64 << 30) | PRED_PT, // IPA indexed
+        (0x5C58u64 << 48) | (1u64 << 47) | PRED_PT,                 // FADD CC
+        (0x5C68u64 << 48) | (1u64 << 47) | PRED_PT,                 // FMUL CC
+        (0x5980u64 << 48) | (1u64 << 47) | PRED_PT,                 // FFMA CC
+        (0x5C10u64 << 48) | (1u64 << 43) | PRED_PT,                 // IADD X
+        (0x5C10u64 << 48) | (1u64 << 47) | PRED_PT,                 // IADD CC
+        (0x5C10u64 << 48) | (1u64 << 50) | PRED_PT,                 // IADD SAT
+        (0x5CC0u64 << 48) | (1u64 << 47) | PRED_PT,                 // IADD3 CC
+        (0x5CC0u64 << 48) | (1u64 << 48) | PRED_PT,                 // IADD3 X
+        (0x5C40u64 << 48) | (1u64 << 43) | PRED_PT,                 // LOP X
+        (0x5C40u64 << 48) | (1u64 << 47) | PRED_PT,                 // LOP CC
+        (0x5BE0u64 << 48) | (1u64 << 38) | PRED_PT,                 // LOP3 X
+        (0x0200u64 << 48) | (1u64 << 47) | PRED_PT,                 // LOP3 CC
+        (0x5BB0u64 << 48) | (7u64 << 48) | PRED_PT,                 // FSETP NUM
+        (0x5BB0u64 << 48) | (3u64 << 45) | PRED_PT,                 // FSETP invalid bop=3
+        (0x5B60u64 << 48) | (1u64 << 43) | PRED_PT,                 // ISETP X
+        (0x4C58u64 << 48) | (20u64 << 34) | PRED_PT,                // cbuf binding >= 18
+        enc_bra_rel(-16, 7, false),                                 // backward BRA
+        enc_bra_rel(200, 7, false),                                 // unmatched BRA target
+    ];
+    for &insn in bad_fs_insns {
+        let stream = build_stream(fs_hdr, &[insn, enc_exit()]);
+        assert!(
+            matches!(
+                translate_maxwell_to_spirv(&stream, &cfg),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ),
+            "expected UnsupportedFeature for 0x{insn:016x}"
+        );
+    }
+
+    // KIL outside fragment stage
+    let vs_kil = build_stream(vs_hdr, &[enc_kil(7, false), enc_exit()]);
+    assert!(matches!(
+        translate_maxwell_to_spirv(&vs_kil, &cfg),
+        Err(ShaderError::UnsupportedFeature { .. })
+    ));
+
+    // Partial fragment output mask (0x5 = R and B only) emits exactly 2 ColorTarget outputs.
+    let partial_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_0005, false);
+    let partial_stream = build_stream(partial_hdr, &[enc_exit()]);
+    let partial_res = translate_maxwell_to_spirv(&partial_stream, &cfg).unwrap();
+    assert_eq!(
+        partial_res.resources.output_attrs,
+        vec![AttrId::ColorTarget(0, 0), AttrId::ColorTarget(0, 2)]
+    );
+    assert_spirv_val_ok("partial_rt_mask", &partial_res.spirv);
+}

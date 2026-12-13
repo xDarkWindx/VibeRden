@@ -50,6 +50,8 @@ pub mod maxwell3d_reg {
     pub const SCISSOR_BASE: u16 = 0x0380;
     /// `TILED_CACHE_BARRIER` (`0x0F7C / 4`).
     pub const TILED_CACHE_BARRIER: u16 = 0x03DF;
+    /// `COLOR_MASK_COMMON` (`0x0F90 / 4`).
+    pub const COLOR_MASK_COMMON: u16 = 0x03E4;
     /// `ZETA` base (`0x0FE0 / 4`: `addr_hi`, `addr_lo`, `format`, `tile_mode`, `array_pitch`).
     pub const ZETA_BASE: u16 = 0x03F8;
     /// `CLEAR_CONTROL` (`0x10F8 / 4`: bit 8 = `use_scissor`).
@@ -76,6 +78,8 @@ pub mod maxwell3d_reg {
     pub const BLEND_BASE: u16 = 0x04CF;
     /// `BLEND.enable[0]` base (`0x1360 / 4`, `8` render targets).
     pub const BLEND_ENABLE_BASE: u16 = 0x04D8;
+    /// `STENCIL_ENABLE` (`0x1380 / 4`).
+    pub const STENCIL_ENABLE: u16 = 0x04E0;
     /// `GLOBAL_BASE_VERTEX_INDEX` (`0x1434 / 4`).
     pub const GLOBAL_BASE_VERTEX_INDEX: u16 = 0x050D;
     /// `GLOBAL_BASE_INSTANCE_INDEX` (`0x1438 / 4`).
@@ -98,6 +102,12 @@ pub mod maxwell3d_reg {
     pub const INDEX_BUFFER_COUNT: u16 = 0x05F8;
     /// `VERTEX_STREAM_INSTANCES[0]` base (`0x1880 / 4`), `32` streams.
     pub const VERTEX_STREAM_INSTANCES_BASE: u16 = 0x0620;
+    /// `GL_CULL_TEST_ENABLED` (`0x1918 / 4`).
+    pub const GL_CULL_TEST_ENABLED: u16 = 0x0646;
+    /// `GL_FRONT_FACE` (`0x191C / 4`).
+    pub const GL_FRONT_FACE: u16 = 0x0647;
+    /// `GL_CULL_FACE` (`0x1920 / 4`).
+    pub const GL_CULL_FACE: u16 = 0x0648;
     /// `PRIMITIVE_TOPOLOGY_CONTROL` (`0x1948 / 4`).
     pub const PRIMITIVE_TOPOLOGY_CONTROL: u16 = 0x0652;
     /// `TOPOLOGY_OVERRIDE` (`0x1970 / 4`).
@@ -386,6 +396,16 @@ pub struct Maxwell3dDrawState {
     pub base_vertex: i32,
     /// Unsigned base instance offset (`GLOBAL_BASE_INSTANCE_INDEX`, `0x050E`).
     pub base_instance: u32,
+    /// Whether face culling is enabled (`GL_CULL_TEST_ENABLED`, `0x0646`).
+    pub cull_test_enable: bool,
+    /// Raw Maxwell/GL front-face winding (`GL_FRONT_FACE`, `0x0647`).
+    pub front_face: u32,
+    /// Raw Maxwell/GL culled face mode (`GL_CULL_FACE`, `0x0648`).
+    pub cull_face: u32,
+    /// Whether stencil testing is enabled (`STENCIL_ENABLE`, `0x04E0`).
+    pub stencil_enable: bool,
+    /// Whether RT[0] color write mask is shared across all render targets (`COLOR_MASK_COMMON`, `0x03E4`).
+    pub color_mask_common: bool,
 }
 
 /// Value-boundary operation kind emitted by [`Maxwell3dEngine`].
@@ -1302,6 +1322,11 @@ impl Maxwell3dEngine {
             .read(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX)
             .cast_signed();
         let base_instance = self.regs.read(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX);
+        let cull_test_enable = self.regs.read(maxwell3d_reg::GL_CULL_TEST_ENABLED) != 0;
+        let front_face = self.regs.read(maxwell3d_reg::GL_FRONT_FACE);
+        let cull_face = self.regs.read(maxwell3d_reg::GL_CULL_FACE);
+        let stencil_enable = self.regs.read(maxwell3d_reg::STENCIL_ENABLE) != 0;
+        let color_mask_common = self.regs.read(maxwell3d_reg::COLOR_MASK_COMMON) != 0;
 
         Ok(Maxwell3dDrawState {
             topology,
@@ -1324,6 +1349,11 @@ impl Maxwell3dEngine {
             shader_offsets,
             base_vertex,
             base_instance,
+            cull_test_enable,
+            front_face,
+            cull_face,
+            stencil_enable,
+            color_mask_common,
         })
     }
 

@@ -192,6 +192,16 @@ pub struct Maxwell3dDrawSnapshot {
     pub base_vertex: i32,
     /// Unsigned base instance offset (`GLOBAL_BASE_INSTANCE_INDEX`, `0x050E`).
     pub base_instance: u32,
+    /// Whether face culling is enabled (`GL_CULL_TEST_ENABLED`, `0x0646`).
+    pub cull_test_enable: bool,
+    /// Raw Maxwell/GL front-face winding (`GL_FRONT_FACE`, `0x0647`).
+    pub front_face: u32,
+    /// Raw Maxwell/GL culled face mode (`GL_CULL_FACE`, `0x0648`).
+    pub cull_face: u32,
+    /// Whether stencil testing is enabled (`STENCIL_ENABLE`, `0x04E0`).
+    pub stencil_enable: bool,
+    /// Whether RT[0] color write mask is shared across all render targets (`COLOR_MASK_COMMON`, `0x03E4`).
+    pub color_mask_common: bool,
 }
 
 /// Executes an inline `CONST_BUFFER_DATA` 32-bit LE write into `bus`, failing closed on null VA,
@@ -344,6 +354,11 @@ fn build_draw_snapshot_common(
         instance_count: 1,
         base_vertex: state.base_vertex,
         base_instance: state.base_instance,
+        cull_test_enable: state.cull_test_enable,
+        front_face: state.front_face,
+        cull_face: state.cull_face,
+        stencil_enable: state.stencil_enable,
+        color_mask_common: state.color_mask_common,
     })
 }
 
@@ -1578,5 +1593,81 @@ mod tests {
         assert_eq!(stats.cbuf_updates, 2);
         assert_eq!(stats.draws_3d, 2);
         assert_eq!(sink.observed_words, vec![0x1111_2222, 0x3333_4444]);
+    }
+
+    #[test]
+    fn draw_snapshot_propagates_cull_front_face_stencil_and_color_mask_common() {
+        let mut bus = SparseBus::default();
+        let pb_va = 0x0010_0000_u64;
+        let mut w = Vec::new();
+        bind_3d(&mut w);
+
+        // Draw 0: default register state (all false / 0).
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut w, 0, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_END, 0);
+
+        // Draw 1: enable cull (CW=0x900, Front=0x404), stencil, color_mask_common.
+        push_one(&mut w, 0, maxwell3d_reg::GL_CULL_TEST_ENABLED, 1);
+        push_one(&mut w, 0, maxwell3d_reg::GL_FRONT_FACE, 0x0900);
+        push_one(&mut w, 0, maxwell3d_reg::GL_CULL_FACE, 0x0404);
+        push_one(&mut w, 0, maxwell3d_reg::STENCIL_ENABLE, 1);
+        push_one(&mut w, 0, maxwell3d_reg::COLOR_MASK_COMMON, 1);
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_END, 0);
+
+        // Draw 2: CCW=0x901, Back=0x405, disable stencil, keep cull & color_mask_common.
+        push_one(&mut w, 0, maxwell3d_reg::GL_FRONT_FACE, 0x0901);
+        push_one(&mut w, 0, maxwell3d_reg::GL_CULL_FACE, 0x0405);
+        push_one(&mut w, 0, maxwell3d_reg::STENCIL_ENABLE, 0);
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_END, 0);
+
+        // Draw 3: FrontAndBack=0x408, disable cull & color_mask_common, enable stencil.
+        push_one(&mut w, 0, maxwell3d_reg::GL_CULL_TEST_ENABLED, 0);
+        push_one(&mut w, 0, maxwell3d_reg::GL_CULL_FACE, 0x0408);
+        push_one(&mut w, 0, maxwell3d_reg::STENCIL_ENABLE, 1);
+        push_one(&mut w, 0, maxwell3d_reg::COLOR_MASK_COMMON, 0);
+        push_one(&mut w, 0, maxwell3d_reg::DRAW_END, 0);
+
+        bus.write_words(pb_va, &w);
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let mut sink = Recording3dSink::default();
+        let stats = exec
+            .submit_gpfifo_with_3d_sink(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(pb_va, w.len())],
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(stats.draws_3d, 4);
+        assert_eq!(sink.draws.len(), 4);
+
+        let d0 = &sink.draws[0];
+        assert!(!d0.cull_test_enable);
+        assert_eq!(d0.front_face, 0);
+        assert_eq!(d0.cull_face, 0);
+        assert!(!d0.stencil_enable);
+        assert!(!d0.color_mask_common);
+
+        let d1 = &sink.draws[1];
+        assert!(d1.cull_test_enable);
+        assert_eq!(d1.front_face, 0x0900);
+        assert_eq!(d1.cull_face, 0x0404);
+        assert!(d1.stencil_enable);
+        assert!(d1.color_mask_common);
+
+        let d2 = &sink.draws[2];
+        assert!(d2.cull_test_enable);
+        assert_eq!(d2.front_face, 0x0901);
+        assert_eq!(d2.cull_face, 0x0405);
+        assert!(!d2.stencil_enable);
+        assert!(d2.color_mask_common);
+
+        let d3 = &sink.draws[3];
+        assert!(!d3.cull_test_enable);
+        assert_eq!(d3.front_face, 0x0901);
+        assert_eq!(d3.cull_face, 0x0408);
+        assert!(d3.stencil_enable);
+        assert!(!d3.color_mask_common);
     }
 }

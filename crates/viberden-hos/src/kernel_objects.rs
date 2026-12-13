@@ -117,7 +117,10 @@ pub struct KThread {
     pub stack_top: GuestVAddr,
     /// Guest thread-local storage (`TPIDRRO_EL0`) address.
     pub tls_addr: GuestVAddr,
-    /// Current scheduling priority (`0..=63`, lower = higher priority).
+    /// Base (assigned) scheduling priority (`0..=63`, lower = higher priority).
+    pub base_priority: u8,
+    /// Effective scheduling priority (`0..=63`, lower = higher priority), including transitive
+    /// priority inheritance from threads waiting on mutexes held by this thread.
     pub priority: u8,
     /// Preferred CPU core (`0..core_count`).
     pub ideal_core: u8,
@@ -141,6 +144,8 @@ pub struct KThread {
     pub wait_objects: Vec<KernelObjectHandle>,
     /// Guest user-space mutex word address when blocked in `WaitingMutex` or `WaitingCondVar`.
     pub waiting_mutex_addr: Option<GuestVAddr>,
+    /// Current owner of `waiting_mutex_addr` when blocked in `WaitingMutex` (for priority inheritance).
+    pub waiting_mutex_owner: Option<KernelObjectHandle>,
     /// Guest user-space condition variable address when blocked in `WaitingCondVar`.
     pub waiting_condvar_addr: Option<GuestVAddr>,
     /// Guest handle tag written into user-space mutex words during CAS handover.

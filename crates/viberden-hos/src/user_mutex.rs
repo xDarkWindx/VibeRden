@@ -11,7 +11,8 @@
 use viberden_hw_spec::PlatformFacts;
 use viberden_types::{GuestVAddr, KernelObjectHandle};
 
-use crate::kernel_objects::KernelObjectStore;
+use crate::handle_table::KHandleTable;
+use crate::kernel_objects::{KObject, KernelObjectStore};
 use crate::result::ResultCode;
 use crate::scheduler::{KernelScheduler, compute_wake_tick};
 
@@ -43,6 +44,17 @@ pub trait UserWordMemory {
     ) -> Result<Result<u32, u32>, ResultCode>;
 }
 
+/// Internal parameters for [`arbitrate_lock_with_owner`] carrying the resolved mutex owner handle
+/// for transitive priority inheritance.
+#[derive(Clone, Copy)]
+pub(crate) struct ArbitrateLockRequest {
+    pub current_thread: KernelObjectHandle,
+    pub holding_handle: u32,
+    pub mutex_addr: GuestVAddr,
+    pub requesting_handle: u32,
+    pub owner_thread: Option<KernelObjectHandle>,
+}
+
 /// Implements Horizon `svcArbitrateLock`.
 ///
 /// Atomically sets [`HANDLE_WAIT_MASK`] on `mutex_addr` via CAS **before** blocking
@@ -57,20 +69,49 @@ pub fn arbitrate_lock(
     mutex_addr: GuestVAddr,
     requesting_handle: u32,
 ) -> Result<bool, ResultCode> {
-    require_u32_aligned(mutex_addr)?;
-    if requesting_handle == 0 {
+    arbitrate_lock_with_owner(
+        scheduler,
+        objects,
+        mem,
+        ArbitrateLockRequest {
+            current_thread,
+            holding_handle,
+            mutex_addr,
+            requesting_handle,
+            owner_thread: None,
+        },
+    )
+}
+
+pub(crate) fn arbitrate_lock_with_owner(
+    scheduler: &mut KernelScheduler,
+    objects: &mut KernelObjectStore,
+    mem: &mut dyn UserWordMemory,
+    req: ArbitrateLockRequest,
+) -> Result<bool, ResultCode> {
+    require_u32_aligned(req.mutex_addr)?;
+    if req.requesting_handle == 0 {
         return Err(ResultCode::KERNEL_INVALID_HANDLE);
     }
 
-    let expected_owner = holding_handle & !HANDLE_WAIT_MASK;
+    let expected_owner = req.holding_handle & !HANDLE_WAIT_MASK;
     for _ in 0..MAX_CAS_RETRIES {
-        let cur = mem.load_u32(mutex_addr)?;
+        let cur = mem.load_u32(req.mutex_addr)?;
         if (cur & !HANDLE_WAIT_MASK) != expected_owner {
             return Ok(false);
         }
         let desired = cur | HANDLE_WAIT_MASK;
-        if mem.compare_exchange_u32(mutex_addr, cur, desired)?.is_ok() {
-            scheduler.block_on_mutex(objects, current_thread, mutex_addr, requesting_handle)?;
+        if mem
+            .compare_exchange_u32(req.mutex_addr, cur, desired)?
+            .is_ok()
+        {
+            scheduler.block_on_mutex(
+                objects,
+                req.current_thread,
+                req.mutex_addr,
+                req.requesting_handle,
+                req.owner_thread,
+            )?;
             return Ok(true);
         }
     }
@@ -110,8 +151,8 @@ pub fn arbitrate_unlock(
 
     cas_store_u32(mem, mutex_addr, desired)?;
 
-    if let Some((winner, _)) = peeked {
-        scheduler.remove_mutex_waiter(winner);
+    if let Some((winner, has_more)) = peeked {
+        scheduler.handover_mutex_ownership(objects, mutex_addr, winner, has_more);
         scheduler.wake_thread(objects, winner, ResultCode::SUCCESS)?;
         Ok(Some(winner))
     } else {
@@ -198,6 +239,17 @@ pub fn signal_process_wide_key(
     condvar_addr: GuestVAddr,
     count: i32,
 ) -> Result<usize, ResultCode> {
+    signal_process_wide_key_with_handles(scheduler, objects, None, mem, condvar_addr, count)
+}
+
+pub(crate) fn signal_process_wide_key_with_handles(
+    scheduler: &mut KernelScheduler,
+    objects: &mut KernelObjectStore,
+    handle_table: Option<&KHandleTable>,
+    mem: &mut dyn UserWordMemory,
+    condvar_addr: GuestVAddr,
+    count: i32,
+) -> Result<usize, ResultCode> {
     require_u32_aligned(condvar_addr)?;
 
     let limit = if count <= 0 {
@@ -226,6 +278,7 @@ pub fn signal_process_wide_key(
 
         let mut acquired = false;
         let mut completed = false;
+        let mut observed_owner_raw: u32 = 0;
         for _ in 0..MAX_CAS_RETRIES {
             let cur = mem.load_u32(mutex_addr)?;
             if cur == 0 {
@@ -240,6 +293,7 @@ pub fn signal_process_wide_key(
             } else {
                 let desired = cur | HANDLE_WAIT_MASK;
                 if mem.compare_exchange_u32(mutex_addr, cur, desired)?.is_ok() {
+                    observed_owner_raw = cur & !HANDLE_WAIT_MASK;
                     completed = true;
                     break;
                 }
@@ -253,7 +307,10 @@ pub fn signal_process_wide_key(
         if acquired {
             scheduler.wake_thread(objects, waiter, ResultCode::SUCCESS)?;
         } else {
-            scheduler.block_on_mutex(objects, waiter, mutex_addr, waiter_handle)?;
+            let owner_thread = handle_table
+                .and_then(|ht| ht.resolve_without_pseudo(observed_owner_raw).ok())
+                .filter(|&h| objects.get(h).ok().and_then(KObject::as_thread).is_some());
+            scheduler.block_on_mutex(objects, waiter, mutex_addr, waiter_handle, owner_thread)?;
         }
         signaled = signaled.saturating_add(1);
     }

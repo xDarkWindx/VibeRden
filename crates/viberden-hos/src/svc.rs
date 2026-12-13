@@ -26,8 +26,9 @@ use crate::published_table::{MappingChangeBatch, PublishedPageTable};
 use crate::result::ResultCode;
 use crate::scheduler::{KernelScheduler, ThreadCreateParams, WaitSyncOutcome};
 use crate::user_mutex::{
-    UserWordMemory, WaitProcessWideKeyParams, arbitrate_lock, arbitrate_unlock,
-    signal_process_wide_key, wait_process_wide_key_atomic,
+    ArbitrateLockRequest, HANDLE_WAIT_MASK, UserWordMemory, WaitProcessWideKeyParams,
+    arbitrate_lock_with_owner, arbitrate_unlock, signal_process_wide_key_with_handles,
+    wait_process_wide_key_atomic,
 };
 
 /// Bounded maximum number of recorded `svcBreak` events retained by [`KernelState`].
@@ -1559,18 +1560,35 @@ impl KernelState {
                 holding_handle,
                 mutex_addr,
                 requesting_handle,
-            } => match arbitrate_lock(
-                &mut self.scheduler,
-                &mut self.objects,
-                mem,
-                caller,
-                holding_handle,
-                mutex_addr,
-                requesting_handle,
-            ) {
-                Ok(_) => SvcResponse::ok(SvcPayload::None),
-                Err(rc) => SvcResponse::err(rc),
-            },
+            } => {
+                let owner_raw = holding_handle & !HANDLE_WAIT_MASK;
+                let owner_thread = self
+                    .handle_table
+                    .resolve_without_pseudo(owner_raw)
+                    .ok()
+                    .filter(|&h| {
+                        self.objects
+                            .get(h)
+                            .ok()
+                            .and_then(KObject::as_thread)
+                            .is_some()
+                    });
+                match arbitrate_lock_with_owner(
+                    &mut self.scheduler,
+                    &mut self.objects,
+                    mem,
+                    ArbitrateLockRequest {
+                        current_thread: caller,
+                        holding_handle,
+                        mutex_addr,
+                        requesting_handle,
+                        owner_thread,
+                    },
+                ) {
+                    Ok(_) => SvcResponse::ok(SvcPayload::None),
+                    Err(rc) => SvcResponse::err(rc),
+                }
+            }
             SvcRequest::ArbitrateUnlock { mutex_addr } => {
                 match arbitrate_unlock(&mut self.scheduler, &mut self.objects, mem, mutex_addr) {
                     Ok(_) => SvcResponse::ok(SvcPayload::None),
@@ -1602,9 +1620,10 @@ impl KernelState {
             SvcRequest::SignalProcessWideKey {
                 condvar_addr,
                 count,
-            } => match signal_process_wide_key(
+            } => match signal_process_wide_key_with_handles(
                 &mut self.scheduler,
                 &mut self.objects,
+                Some(&self.handle_table),
                 mem,
                 condvar_addr,
                 count,
@@ -4324,5 +4343,294 @@ mod tests {
 
         k.reset_svc_counts();
         assert!(k.svc_counts().iter().all(|&c| c == 0));
+    }
+
+    struct MockWordMemory {
+        words: std::collections::BTreeMap<u64, u32>,
+    }
+
+    impl MockWordMemory {
+        fn new() -> Self {
+            Self {
+                words: std::collections::BTreeMap::new(),
+            }
+        }
+
+        fn set(&mut self, addr: GuestVAddr, val: u32) {
+            self.words.insert(addr.get(), val);
+        }
+    }
+
+    impl crate::user_mutex::UserWordMemory for MockWordMemory {
+        fn load_u32(&mut self, addr: GuestVAddr) -> Result<u32, ResultCode> {
+            self.words
+                .get(&addr.get())
+                .copied()
+                .ok_or(ResultCode::KERNEL_INVALID_ADDRESS)
+        }
+
+        fn compare_exchange_u32(
+            &mut self,
+            addr: GuestVAddr,
+            expected: u32,
+            desired: u32,
+        ) -> Result<Result<u32, u32>, ResultCode> {
+            let slot = self
+                .words
+                .get_mut(&addr.get())
+                .ok_or(ResultCode::KERNEL_INVALID_ADDRESS)?;
+            if *slot == expected {
+                let prev = *slot;
+                *slot = desired;
+                Ok(Ok(prev))
+            } else {
+                Ok(Err(*slot))
+            }
+        }
+    }
+
+    fn spawn_pinned_thread(
+        k: &mut KernelState,
+        main_t: viberden_types::KernelObjectHandle,
+        prio: u8,
+        core: i32,
+    ) -> (u32, viberden_types::KernelObjectHandle) {
+        let r = k.dispatch_svc(
+            main_t,
+            SvcRequest::CreateThread(ThreadCreateParams {
+                entry: GuestVAddr::new(HOS_ASLR_START_39),
+                arg: 0,
+                stack_top: GuestVAddr::new(0x1000_0000),
+                tls_addr: GuestVAddr::new(0x2000_0000),
+                priority: prio,
+                ideal_core: core,
+                affinity_mask: 1u64 << u8::try_from(core).unwrap(),
+            }),
+            None,
+        );
+        let SvcPayload::Handle(gh) = r.payload else {
+            panic!("create thread failed");
+        };
+        let obj = k.handle_table().resolve_without_pseudo(gh.raw()).unwrap();
+        assert_eq!(
+            k.dispatch_svc(main_t, SvcRequest::StartThread { handle: gh.raw() }, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        (gh.raw(), obj)
+    }
+
+    fn query_prio(
+        k: &mut KernelState,
+        main_t: viberden_types::KernelObjectHandle,
+        handle: u32,
+    ) -> u32 {
+        let SvcPayload::U32(prio) = k
+            .dispatch_svc(main_t, SvcRequest::GetThreadPriority { handle }, None)
+            .payload
+        else {
+            panic!("expected priority payload");
+        };
+        prio
+    }
+
+    #[test]
+    fn transitive_mutex_priority_inheritance_boosts_preempts_and_restores() {
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+
+        // Core 0: low-priority A (50), medium-priority spinner (35) currently preempting A.
+        let (gh_a, obj_a) = spawn_pinned_thread(&mut k, main_t, 50, 0);
+        let (_gh_spin, obj_spin) = spawn_pinned_thread(&mut k, main_t, 35, 0);
+        assert_eq!(k.scheduler().running_thread(0), Some(obj_spin));
+
+        // Core 1: B (30). Core 2: C (10). Core 3: D (25).
+        let (gh_b, obj_b) = spawn_pinned_thread(&mut k, main_t, 30, 1);
+        let (gh_c, obj_c) = spawn_pinned_thread(&mut k, main_t, 10, 2);
+        let (gh_d, obj_d) = spawn_pinned_thread(&mut k, main_t, 25, 3);
+
+        let m1 = GuestVAddr::new(0x3000_0000);
+        let m2 = GuestVAddr::new(0x3000_0004);
+        let mut mem = MockWordMemory::new();
+        mem.set(m1, gh_a);
+        mem.set(m2, gh_b);
+
+        // B (30) blocks on M1 held by A (50) -> A inherits 30 and preempts spinner (35) on core 0.
+        let lock = |k: &mut KernelState,
+                    mem: &mut MockWordMemory,
+                    waiter: viberden_types::KernelObjectHandle,
+                    owner_gh: u32,
+                    addr: GuestVAddr,
+                    waiter_gh: u32| {
+            assert_eq!(
+                k.dispatch_svc(
+                    waiter,
+                    SvcRequest::ArbitrateLock {
+                        holding_handle: owner_gh,
+                        mutex_addr: addr,
+                        requesting_handle: waiter_gh,
+                    },
+                    Some(mem),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+        };
+        lock(&mut k, &mut mem, obj_b, gh_a, m1, gh_b);
+        assert_eq!(query_prio(&mut k, main_t, gh_a), 30);
+        assert_eq!(k.scheduler().running_thread(0), Some(obj_a));
+
+        // C (10) blocks on M2 held by B (30) -> transitive PI boosts BOTH B and A to 10.
+        lock(&mut k, &mut mem, obj_c, gh_b, m2, gh_c);
+        assert_eq!(query_prio(&mut k, main_t, gh_b), 10);
+        assert_eq!(query_prio(&mut k, main_t, gh_a), 10);
+
+        // D (25) also blocks on M1 (behind B on M1).
+        lock(&mut k, &mut mem, obj_d, gh_a, m1, gh_d);
+
+        // A unlocks M1 -> ownership transfers to B (10 < 25), D now waits on B, A restores to 50,
+        // and spinner (35) re-preempts A on core 0.
+        assert_eq!(
+            k.dispatch_svc(
+                obj_a,
+                SvcRequest::ArbitrateUnlock { mutex_addr: m1 },
+                Some(&mut mem)
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(query_prio(&mut k, main_t, gh_a), 50);
+        assert_eq!(k.scheduler().running_thread(0), Some(obj_spin));
+        assert_eq!(query_prio(&mut k, main_t, gh_b), 10);
+
+        // B lowers base_priority to 40 while holding M2 (waiter C=10) and M1 (waiter D=25).
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::SetThreadPriority {
+                    handle: gh_b,
+                    priority: 40,
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(query_prio(&mut k, main_t, gh_b), 10);
+
+        // B unlocks M2 -> C wakes, B drops from 10 to 25 (inherited from D on M1).
+        assert_eq!(
+            k.dispatch_svc(
+                obj_b,
+                SvcRequest::ArbitrateUnlock { mutex_addr: m2 },
+                Some(&mut mem)
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(query_prio(&mut k, main_t, gh_b), 25);
+
+        // B unlocks M1 -> D wakes, B restores to base_priority 40.
+        assert_eq!(
+            k.dispatch_svc(
+                obj_b,
+                SvcRequest::ArbitrateUnlock { mutex_addr: m1 },
+                Some(&mut mem)
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(query_prio(&mut k, main_t, gh_b), 40);
+    }
+
+    #[test]
+    fn priority_inheritance_condvar_handover_cycle_guard_and_waiter_exit() {
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+
+        let (gh_owner, obj_owner) = spawn_pinned_thread(&mut k, main_t, 50, 1);
+        let (gh_waiter, obj_waiter) = spawn_pinned_thread(&mut k, main_t, 15, 2);
+
+        let mtx = GuestVAddr::new(0x3000_1000);
+        let cv = GuestVAddr::new(0x3000_1004);
+        let mut mem = MockWordMemory::new();
+        mem.set(mtx, gh_waiter);
+        mem.set(cv, 0);
+
+        // Waiter blocks on condvar, owner grabs mutex, SignalProcessWideKey moves waiter to
+        // WaitingMutex and boosts owner's priority from 50 to 15.
+        assert_eq!(
+            k.dispatch_svc(
+                obj_waiter,
+                SvcRequest::WaitProcessWideKeyAtomic {
+                    mutex_addr: mtx,
+                    condvar_addr: cv,
+                    thread_handle: gh_waiter,
+                    timeout_ns: -1,
+                },
+                Some(&mut mem),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        mem.set(mtx, gh_owner);
+        assert_eq!(
+            k.dispatch_svc(
+                obj_owner,
+                SvcRequest::SignalProcessWideKey {
+                    condvar_addr: cv,
+                    count: 1,
+                },
+                Some(&mut mem),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(query_prio(&mut k, main_t, gh_owner), 15);
+
+        // Waiter exits while blocked on mutex -> owner's priority restores to base 50.
+        assert_eq!(
+            k.dispatch_svc(obj_waiter, SvcRequest::ExitThread, None)
+                .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(query_prio(&mut k, main_t, gh_owner), 50);
+
+        // Adversarial cyclic lock graph (X waits on Y, Y waits on X) terminates cleanly.
+        let (gh_x, obj_x) = spawn_pinned_thread(&mut k, main_t, 30, 2);
+        let (gh_y, obj_y) = spawn_pinned_thread(&mut k, main_t, 20, 3);
+        let mx = GuestVAddr::new(0x3000_2000);
+        let my = GuestVAddr::new(0x3000_2004);
+        mem.set(mx, gh_y);
+        mem.set(my, gh_x);
+        for (waiter, owner_gh, addr, waiter_gh) in
+            [(obj_x, gh_y, mx, gh_x), (obj_y, gh_x, my, gh_y)]
+        {
+            assert_eq!(
+                k.dispatch_svc(
+                    waiter,
+                    SvcRequest::ArbitrateLock {
+                        holding_handle: owner_gh,
+                        mutex_addr: addr,
+                        requesting_handle: waiter_gh,
+                    },
+                    Some(&mut mem),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+        }
+        assert_eq!(query_prio(&mut k, main_t, gh_x), 20);
+        assert_eq!(
+            k.dispatch_svc(obj_x, SvcRequest::ExitThread, None).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.objects()
+                .get(obj_y)
+                .unwrap()
+                .as_thread()
+                .unwrap()
+                .waiting_mutex_owner,
+            None
+        );
     }
 }

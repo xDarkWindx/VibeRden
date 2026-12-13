@@ -142,6 +142,7 @@ impl KernelScheduler {
             arg: params.arg,
             stack_top: params.stack_top,
             tls_addr: params.tls_addr,
+            base_priority: priority,
             priority,
             ideal_core,
             current_core: None,
@@ -154,6 +155,7 @@ impl KernelScheduler {
             wake_tick: None,
             wait_objects: Vec::new(),
             waiting_mutex_addr: None,
+            waiting_mutex_owner: None,
             waiting_condvar_addr: None,
             mutex_owner_handle: 0,
         };
@@ -188,6 +190,7 @@ impl KernelScheduler {
         if thread.state == ThreadState::Terminated {
             return Err(ResultCode::KERNEL_INVALID_STATE);
         }
+        let prev_owner = thread.waiting_mutex_owner.take();
         thread.state = ThreadState::Terminated;
         thread.signaled = true;
         thread.current_core = None;
@@ -197,6 +200,16 @@ impl KernelScheduler {
         thread.waiting_condvar_addr = None;
 
         self.detach_from_all_queues(handle);
+        for &waiter_h in &self.mutex_waiters {
+            if let Ok(w) = get_thread_mut(objects, waiter_h)
+                && w.waiting_mutex_owner == Some(handle)
+            {
+                w.waiting_mutex_owner = None;
+            }
+        }
+        if let Some(owner) = prev_owner {
+            self.propagate_priority_inheritance(objects, owner);
+        }
         self.wake_sync_waiters_for(objects, handle);
         self.reschedule(objects);
         Ok(())
@@ -451,7 +464,8 @@ impl KernelScheduler {
         Ok(())
     }
 
-    /// Updates `target`'s priority (`0..=63`) and reschedules if needed.
+    /// Updates `target`'s base priority (`0..=63`), recomputes transitive priority inheritance,
+    /// and reschedules if needed.
     pub fn set_thread_priority(
         &mut self,
         objects: &mut KernelObjectStore,
@@ -460,7 +474,8 @@ impl KernelScheduler {
     ) -> Result<(), ResultCode> {
         let valid = validate_thread_priority(priority)?;
         let thread = get_thread_mut(objects, target)?;
-        thread.priority = valid;
+        thread.base_priority = valid;
+        self.propagate_priority_inheritance(objects, target);
         self.reschedule(objects);
         Ok(())
     }
@@ -506,23 +521,30 @@ impl KernelScheduler {
         Ok(())
     }
 
-    /// Blocks `thread` on a user-space mutex word address after `HANDLE_WAIT_MASK` has been CAS'd.
+    /// Blocks `thread` on a user-space mutex word address after `HANDLE_WAIT_MASK` has been CAS'd,
+    /// propagating transitive priority inheritance to `owner_thread` when known.
     pub(crate) fn block_on_mutex(
         &mut self,
         objects: &mut KernelObjectStore,
         thread: KernelObjectHandle,
         mutex_addr: GuestVAddr,
         guest_handle: u32,
+        owner_thread: Option<KernelObjectHandle>,
     ) -> Result<(), ResultCode> {
+        let effective_owner = owner_thread.filter(|&o| o != thread);
         self.detach_from_running_and_ready(thread);
         let t = get_thread_mut(objects, thread)?;
         t.state = ThreadState::WaitingMutex;
         t.current_core = None;
         t.wait_index = None;
         t.waiting_mutex_addr = Some(mutex_addr);
+        t.waiting_mutex_owner = effective_owner;
         t.waiting_condvar_addr = None;
         t.mutex_owner_handle = guest_handle;
         self.mutex_waiters.push(thread);
+        if let Some(owner) = effective_owner {
+            self.propagate_priority_inheritance(objects, owner);
+        }
         self.reschedule(objects);
         Ok(())
     }
@@ -581,10 +603,77 @@ impl KernelScheduler {
         Some((winner, match_count > 1))
     }
 
-    /// Removes `thread` from the mutex waiter queue after its CAS handover succeeds.
-    pub(crate) fn remove_mutex_waiter(&mut self, thread: KernelObjectHandle) {
-        if let Some(pos) = self.mutex_waiters.iter().position(|&h| h == thread) {
+    /// Transfers ownership of `mutex_addr` to `winner` after its CAS handover succeeds,
+    /// updating remaining waiters' `waiting_mutex_owner` and recomputing transitive priority
+    /// inheritance for both the previous owner and `winner`.
+    pub(crate) fn handover_mutex_ownership(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        mutex_addr: GuestVAddr,
+        winner: KernelObjectHandle,
+        has_more: bool,
+    ) {
+        let prev_owner = get_thread(objects, winner)
+            .ok()
+            .and_then(|t| t.waiting_mutex_owner);
+        if let Some(pos) = self.mutex_waiters.iter().position(|&h| h == winner) {
             let _ = self.mutex_waiters.remove(pos);
+        }
+        if let Ok(w) = get_thread_mut(objects, winner) {
+            w.waiting_mutex_owner = None;
+        }
+        if has_more {
+            for &waiter_h in &self.mutex_waiters {
+                if let Ok(t) = get_thread_mut(objects, waiter_h)
+                    && t.waiting_mutex_addr == Some(mutex_addr)
+                {
+                    t.waiting_mutex_owner = Some(winner);
+                }
+            }
+        }
+        if let Some(owner) = prev_owner {
+            self.propagate_priority_inheritance(objects, owner);
+        }
+        if has_more {
+            self.propagate_priority_inheritance(objects, winner);
+        }
+    }
+
+    /// Recomputes effective priority for `start` and walks transitively up its
+    /// `waiting_mutex_owner` chain, bounded by `mutex_waiters.len() + 1` to guarantee termination
+    /// even under adversarial/cyclic guest lock graphs.
+    pub(crate) fn propagate_priority_inheritance(
+        &self,
+        objects: &mut KernelObjectStore,
+        start: KernelObjectHandle,
+    ) {
+        let max_steps = self.mutex_waiters.len().saturating_add(1);
+        let mut cur = start;
+        for _ in 0..max_steps {
+            let Ok((base_prio, cur_prio, next_owner)) = get_thread(objects, cur)
+                .map(|t| (t.base_priority, t.priority, t.waiting_mutex_owner))
+            else {
+                break;
+            };
+            let mut effective = base_prio;
+            for &waiter_h in &self.mutex_waiters {
+                if let Ok(w) = get_thread(objects, waiter_h)
+                    && w.waiting_mutex_owner == Some(cur)
+                    && w.priority < effective
+                {
+                    effective = w.priority;
+                }
+            }
+            if effective == cur_prio {
+                break;
+            }
+            if let Ok(t) = get_thread_mut(objects, cur) {
+                t.priority = effective;
+            }
+            let Some(next) = next_owner else {
+                break;
+            };
+            cur = next;
         }
     }
 
@@ -638,6 +727,7 @@ impl KernelScheduler {
         t.state = ThreadState::Runnable;
         t.wake_tick = None;
         t.waiting_mutex_addr = None;
+        t.waiting_mutex_owner = None;
         t.waiting_condvar_addr = None;
         t.wait_objects.clear();
         t.wait_result = result;
@@ -1269,12 +1359,16 @@ mod tests {
         // Equal-priority mutex waiters preserve FIFO order (t2 before t3).
         let m_addr = GuestVAddr::new(0x3000_0000);
         let c_addr = GuestVAddr::new(0x3000_0004);
-        sched.block_on_mutex(&mut objects, t2, m_addr, 2).unwrap();
-        sched.block_on_mutex(&mut objects, t3, m_addr, 3).unwrap();
+        sched
+            .block_on_mutex(&mut objects, t2, m_addr, 2, None)
+            .unwrap();
+        sched
+            .block_on_mutex(&mut objects, t3, m_addr, 3, None)
+            .unwrap();
         let (first_winner, has_more) = sched.peek_mutex_waiter(&objects, m_addr).unwrap();
         assert_eq!(first_winner, t2);
         assert!(has_more);
-        sched.remove_mutex_waiter(first_winner);
+        sched.handover_mutex_ownership(&mut objects, m_addr, first_winner, has_more);
 
         // Take 1 of 2 condvar waiters (count=1 leaves the 2nd), then expire a timed condvar waiter.
         let t6 = sched
@@ -1305,7 +1399,7 @@ mod tests {
             ResultCode::KERNEL_TIMED_OUT
         );
         assert_eq!(sched.peek_mutex_waiter(&objects, m_addr), Some((t3, false)));
-        sched.remove_mutex_waiter(t3);
+        sched.handover_mutex_ownership(&mut objects, m_addr, t3, false);
         assert_eq!(sched.peek_mutex_waiter(&objects, m_addr), None);
 
         assert!(sched.has_condvar_waiters(&objects, c_addr));
@@ -1540,7 +1634,13 @@ mod tests {
             .unwrap()
             .wait_index = Some(1);
         sched
-            .block_on_mutex(&mut objects, t1, GuestVAddr::new(0x2000_0000), 0x0001_0001)
+            .block_on_mutex(
+                &mut objects,
+                t1,
+                GuestVAddr::new(0x2000_0000),
+                0x0001_0001,
+                None,
+            )
             .unwrap();
         assert_eq!(
             objects.get(t1).unwrap().as_thread().unwrap().wait_index,

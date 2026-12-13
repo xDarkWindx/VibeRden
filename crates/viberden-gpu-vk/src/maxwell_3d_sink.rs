@@ -17,8 +17,9 @@ use viberden_gpu_core::PixelFormat;
 use viberden_gpu_core::maxwell::{
     BlockLinearSubrect, BlockLinearSurfaceDesc, DEFAULT_MAX_SURFACE_BYTES, GpuExecError,
     GpuMemoryBus, Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dDescriptorPool,
-    Maxwell3dDrawSink, Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, Maxwell3dSurfaceLayout,
-    Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewportSnapshot,
+    Maxwell3dDrawSink, Maxwell3dDrawSnapshot, Maxwell3dRenderTarget, Maxwell3dSurfaceClip,
+    Maxwell3dSurfaceLayout, Maxwell3dVertexAttrib, Maxwell3dVertexStream,
+    Maxwell3dViewportSnapshot, Maxwell3dWindowOrigin, Maxwell3dWindowOriginMode,
     block_linear_footprint_bytes, swizzle_subrect, unswizzle_subrect,
 };
 use viberden_hw_spec::maxwell::{
@@ -222,10 +223,13 @@ pub fn map_maxwell_vertex_layout(
     })
 }
 
-/// Translates a Maxwell viewport transform + clip snapshot into [`Maxwell3dViewport`], failing
-/// closed on non-finite values, non-positive scales, or out-of-range depths.
+/// Translates a Maxwell viewport transform + clip snapshot into [`Maxwell3dViewport`], applying
+/// `WINDOW_ORIGIN` + `SURFACE_CLIP` Y-flip for `LowerLeft` mode and failing closed on non-finite
+/// values, invalid scales, or out-of-range depths.
 pub fn map_maxwell_viewport(
     vp: &Maxwell3dViewportSnapshot,
+    window_origin: Maxwell3dWindowOrigin,
+    surface_clip: Maxwell3dSurfaceClip,
 ) -> Result<Maxwell3dViewport, GpuExecError> {
     let sx = vp.scale[0];
     let sy = vp.scale[1];
@@ -241,9 +245,15 @@ pub fn map_maxwell_viewport(
         return Err(GpuExecError::InvalidSurface("maxwell3d_invalid_viewport"));
     }
     let x = tx - sx;
-    let y = ty - sy;
     let width = 2.0 * sx;
-    let height = 2.0 * sy;
+    let raw_y = ty - sy;
+    let raw_height = 2.0 * sy;
+    let (y, height) = match window_origin.mode {
+        Maxwell3dWindowOriginMode::UpperLeft => (raw_y, raw_height),
+        Maxwell3dWindowOriginMode::LowerLeft => {
+            (f32::from(surface_clip.height) - raw_y, -raw_height)
+        }
+    };
     if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
         return Err(GpuExecError::InvalidSurface("maxwell3d_invalid_viewport"));
     }
@@ -1510,6 +1520,8 @@ fn validate_zeta_matches(
 
 fn map_draw_scissor(
     scissor: viberden_gpu_core::Maxwell3dScissor,
+    window_origin: Maxwell3dWindowOrigin,
+    surface_clip: Maxwell3dSurfaceClip,
     width: u32,
     height: u32,
 ) -> Result<Maxwell3dScissor, GpuExecError> {
@@ -1521,16 +1533,31 @@ fn map_draw_scissor(
         .checked_sub(scissor.min_x)
         .filter(|&v| v > 0)
         .ok_or(GpuExecError::InvalidSurface("maxwell3d_invalid_scissor"))?;
-    let h = scissor
-        .max_y
-        .checked_sub(scissor.min_y)
+    if scissor.max_y <= scissor.min_y {
+        return Err(GpuExecError::InvalidSurface("maxwell3d_invalid_scissor"));
+    }
+    let (y0, y1) = match window_origin.mode {
+        Maxwell3dWindowOriginMode::UpperLeft => {
+            (i32::from(scissor.min_y), i32::from(scissor.max_y))
+        }
+        Maxwell3dWindowOriginMode::LowerLeft => {
+            let clip_h = i32::from(surface_clip.height);
+            (
+                clip_h.saturating_sub(i32::from(scissor.max_y)).max(0),
+                clip_h.saturating_sub(i32::from(scissor.min_y)).max(0),
+            )
+        }
+    };
+    let h = y1
+        .checked_sub(y0)
         .filter(|&v| v > 0)
+        .and_then(|v| u32::try_from(v).ok())
         .ok_or(GpuExecError::InvalidSurface("maxwell3d_invalid_scissor"))?;
     Ok(Maxwell3dScissor {
         x: i32::from(scissor.min_x),
-        y: i32::from(scissor.min_y),
+        y: y0,
         width: u32::from(w),
-        height: u32::from(h),
+        height: h,
     })
 }
 
@@ -1557,6 +1584,8 @@ fn map_draw_blend_state(
 
 fn resolve_clear_rect(
     scissor: Option<viberden_gpu_core::Maxwell3dScissor>,
+    window_origin: Maxwell3dWindowOrigin,
+    surface_clip: Maxwell3dSurfaceClip,
     target_w: u32,
     target_h: u32,
 ) -> Option<Maxwell3dScissor> {
@@ -1568,8 +1597,18 @@ fn resolve_clear_rect(
     };
     let x0 = u32::from(sc.min_x).min(target_w);
     let x1 = u32::from(sc.max_x).min(target_w);
-    let y0 = u32::from(sc.min_y).min(target_h);
-    let y1 = u32::from(sc.max_y).min(target_h);
+    let (raw_y0, raw_y1) = match window_origin.mode {
+        Maxwell3dWindowOriginMode::UpperLeft => (i32::from(sc.min_y), i32::from(sc.max_y)),
+        Maxwell3dWindowOriginMode::LowerLeft => {
+            let clip_h = i32::from(surface_clip.height);
+            (
+                clip_h.saturating_sub(i32::from(sc.max_y)),
+                clip_h.saturating_sub(i32::from(sc.min_y)),
+            )
+        }
+    };
+    let y0 = u32::try_from(raw_y0.max(0)).ok()?.min(target_h);
+    let y1 = u32::try_from(raw_y1.max(0)).ok()?.min(target_h);
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
@@ -1785,7 +1824,13 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     "maxwell3d_invalid_clear_depth",
                 ));
             }
-            let Some(rect) = resolve_clear_rect(cmd.scissor, zeta.width, zeta.height) else {
+            let Some(rect) = resolve_clear_rect(
+                cmd.scissor,
+                cmd.window_origin,
+                cmd.surface_clip,
+                zeta.width,
+                zeta.height,
+            ) else {
                 return Ok(());
             };
             let depth_bytes = prepare_zeta_clear_bytes(&zeta, rect, cmd.clear_depth, bus)?;
@@ -1803,7 +1848,13 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 ));
             }
         }
-        let Some(rect) = resolve_clear_rect(cmd.scissor, pixel_width, rt.height) else {
+        let Some(rect) = resolve_clear_rect(
+            cmd.scissor,
+            cmd.window_origin,
+            cmd.surface_clip,
+            pixel_width,
+            rt.height,
+        ) else {
             return Ok(());
         };
         let depth_clear = if cmd.clear_z {
@@ -1851,8 +1902,14 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
 
         let topology = map_maxwell_topology(cmd.topology)?;
         let vertex_layout = map_maxwell_vertex_layout(&cmd.vertex_streams, &cmd.vertex_attribs)?;
-        let viewport = map_maxwell_viewport(&cmd.viewport)?;
-        let scissor = map_draw_scissor(cmd.scissor, pixel_width, rt.height)?;
+        let viewport = map_maxwell_viewport(&cmd.viewport, cmd.window_origin, cmd.surface_clip)?;
+        let scissor = map_draw_scissor(
+            cmd.scissor,
+            cmd.window_origin,
+            cmd.surface_clip,
+            pixel_width,
+            rt.height,
+        )?;
         let depth_state = DepthState {
             test_enable: cmd.depth_state.test_enable,
             write_enable: cmd.depth_state.write_enable,
@@ -2009,8 +2066,9 @@ mod tests {
         Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dDepthState,
         Maxwell3dDescriptorPool, Maxwell3dDrawSink, Maxwell3dDrawSnapshot,
         Maxwell3dIndexBufferSnapshot, Maxwell3dRenderTarget, Maxwell3dScissor as CoreScissor,
-        Maxwell3dShaderProgramSnapshot, Maxwell3dSurfaceLayout, Maxwell3dVertexAttrib,
-        Maxwell3dVertexStream, Maxwell3dViewport as CoreViewport, Maxwell3dViewportSnapshot,
+        Maxwell3dShaderProgramSnapshot, Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout,
+        Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewport as CoreViewport,
+        Maxwell3dViewportSnapshot, Maxwell3dWindowOrigin, Maxwell3dWindowOriginMode,
         Maxwell3dZetaTarget, MaxwellChannelExecutor, NUM_BIND_GROUP_STAGES,
         block_linear_footprint_bytes, maxwell3d_reg, swizzle_subrect, unswizzle_subrect,
     };
@@ -2579,6 +2637,17 @@ mod tests {
 
     #[test]
     fn viewport_mapping_validates_and_fails_closed() {
+        let upper = Maxwell3dWindowOrigin::default();
+        let lower = Maxwell3dWindowOrigin {
+            mode: Maxwell3dWindowOriginMode::LowerLeft,
+            flip_y: false,
+        };
+        let clip_12 = Maxwell3dSurfaceClip {
+            x: 0,
+            width: 16,
+            y: 0,
+            height: 12,
+        };
         let vp = Maxwell3dViewportSnapshot {
             scale: [8.0, 4.0, 1.0],
             translate: [10.0, 6.0, 0.0],
@@ -2592,7 +2661,7 @@ mod tests {
             },
         };
         assert_eq!(
-            map_maxwell_viewport(&vp),
+            map_maxwell_viewport(&vp, upper, clip_12),
             Ok(Maxwell3dViewport {
                 x: 2.0,
                 y: 2.0,
@@ -2602,12 +2671,26 @@ mod tests {
                 max_depth: 1.0,
             })
         );
-        // Negative scale_y (Y-flipped viewport, standard for deko3d / GL) maps to negative height.
+        // Asymmetric sub-viewport in LowerLeft mode: raw_y = 2.0, raw_h = 8.0, clip_h = 12.0
+        // => y = 12.0 - 2.0 = 10.0, height = -8.0.
+        assert_eq!(
+            map_maxwell_viewport(&vp, lower, clip_12),
+            Ok(Maxwell3dViewport {
+                x: 2.0,
+                y: 10.0,
+                width: 16.0,
+                height: -8.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            })
+        );
+        // Negative scale_y (Y-flipped viewport, standard for deko3d / GL):
+        // UpperLeft -> negative height; LowerLeft -> flips back to positive height.
         let mut flipped_vp = vp;
         flipped_vp.scale[1] = -4.0;
         flipped_vp.translate[1] = 4.0;
         assert_eq!(
-            map_maxwell_viewport(&flipped_vp),
+            map_maxwell_viewport(&flipped_vp, upper, clip_12),
             Ok(Maxwell3dViewport {
                 x: 2.0,
                 y: 8.0,
@@ -2617,30 +2700,41 @@ mod tests {
                 max_depth: 1.0,
             })
         );
+        assert_eq!(
+            map_maxwell_viewport(&flipped_vp, lower, clip_12),
+            Ok(Maxwell3dViewport {
+                x: 2.0,
+                y: 4.0,
+                width: 16.0,
+                height: 8.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            })
+        );
         let mut bad_vp = vp;
         bad_vp.scale[0] = 0.0;
-        assert!(map_maxwell_viewport(&bad_vp).is_err());
+        assert!(map_maxwell_viewport(&bad_vp, upper, clip_12).is_err());
         bad_vp = vp;
         bad_vp.scale[1] = 0.0;
-        assert!(map_maxwell_viewport(&bad_vp).is_err());
+        assert!(map_maxwell_viewport(&bad_vp, upper, clip_12).is_err());
         bad_vp = vp;
         bad_vp.scale[1] = f32::NAN;
-        assert!(map_maxwell_viewport(&bad_vp).is_err());
+        assert!(map_maxwell_viewport(&bad_vp, upper, clip_12).is_err());
         bad_vp = vp;
         bad_vp.scale[1] = -f32::MAX;
-        assert!(map_maxwell_viewport(&bad_vp).is_err());
+        assert!(map_maxwell_viewport(&bad_vp, upper, clip_12).is_err());
         bad_vp = vp;
         bad_vp.scale[0] = f32::NAN;
-        assert!(map_maxwell_viewport(&bad_vp).is_err());
+        assert!(map_maxwell_viewport(&bad_vp, upper, clip_12).is_err());
         bad_vp = vp;
         bad_vp.scale[0] = f32::MAX;
-        assert!(map_maxwell_viewport(&bad_vp).is_err());
+        assert!(map_maxwell_viewport(&bad_vp, upper, clip_12).is_err());
         bad_vp = vp;
         bad_vp.clip.depth_near_bits = (-0.1f32).to_bits();
-        assert!(map_maxwell_viewport(&bad_vp).is_err());
+        assert!(map_maxwell_viewport(&bad_vp, upper, clip_12).is_err());
         bad_vp = vp;
         bad_vp.clip.depth_far_bits = 1.5f32.to_bits();
-        assert!(map_maxwell_viewport(&bad_vp).is_err());
+        assert!(map_maxwell_viewport(&bad_vp, upper, clip_12).is_err());
     }
 
     #[test]
@@ -2947,6 +3041,8 @@ mod tests {
             color_mask_common: false,
             bindless_texture_cb_slot: 0,
             sampler_binding: 0,
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
         }
     }
 
@@ -2982,6 +3078,8 @@ mod tests {
             clear_z: false,
             clear_s: false,
             scissor: None,
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
         };
 
         let mut bad = base_clear.clone();
@@ -3480,7 +3578,14 @@ mod tests {
             },
         ];
         for vp in &bad_vps {
-            assert!(map_maxwell_viewport(vp).is_err());
+            assert!(
+                map_maxwell_viewport(
+                    vp,
+                    Maxwell3dWindowOrigin::default(),
+                    Maxwell3dSurfaceClip::default(),
+                )
+                .is_err()
+            );
         }
 
         // forward_bra_target boundary: target == word_offset returns None
@@ -3536,24 +3641,76 @@ mod tests {
 
     #[test]
     fn edge_cases_cover_scissor_blend_and_clear_draw_guards() {
+        let upper = Maxwell3dWindowOrigin::default();
+        let lower = Maxwell3dWindowOrigin {
+            mode: Maxwell3dWindowOriginMode::LowerLeft,
+            flip_y: false,
+        };
+        let clip8 = Maxwell3dSurfaceClip {
+            x: 0,
+            width: 16,
+            y: 0,
+            height: 8,
+        };
         assert_eq!(
             map_draw_scissor(
                 CoreScissor {
                     enabled: true,
                     min_x: 1,
                     max_x: 5,
-                    min_y: 2,
-                    max_y: 7
+                    min_y: 1,
+                    max_y: 3
                 },
+                upper,
+                clip8,
                 16,
-                16,
+                8,
             ),
             Ok(Maxwell3dScissor {
                 x: 1,
-                y: 2,
+                y: 1,
                 width: 4,
-                height: 5
+                height: 2
             })
+        );
+        // Asymmetric LowerLeft scissor: clip_h=8, Y=[1,3) -> [5,7) (y=5, height=2).
+        assert_eq!(
+            map_draw_scissor(
+                CoreScissor {
+                    enabled: true,
+                    min_x: 1,
+                    max_x: 5,
+                    min_y: 1,
+                    max_y: 3
+                },
+                lower,
+                clip8,
+                16,
+                8,
+            ),
+            Ok(Maxwell3dScissor {
+                x: 1,
+                y: 5,
+                width: 4,
+                height: 2
+            })
+        );
+        // Out-of-range LowerLeft draw scissor (min_y >= clip_h) fails closed.
+        assert_eq!(
+            map_draw_scissor(
+                CoreScissor {
+                    enabled: true,
+                    min_x: 0,
+                    max_x: 4,
+                    min_y: 8,
+                    max_y: 10
+                },
+                lower,
+                clip8,
+                16,
+                8,
+            ),
+            Err(GpuExecError::InvalidSurface("maxwell3d_invalid_scissor"))
         );
         assert!(
             map_draw_scissor(
@@ -3564,6 +3721,8 @@ mod tests {
                     min_y: 0,
                     max_y: 4
                 },
+                upper,
+                clip8,
                 16,
                 16
             )
@@ -3578,6 +3737,8 @@ mod tests {
                     min_y: 4,
                     max_y: 4
                 },
+                upper,
+                clip8,
                 16,
                 16
             )
@@ -3592,6 +3753,8 @@ mod tests {
                     min_y: 5,
                     max_y: 2
                 },
+                upper,
+                clip8,
                 16,
                 16
             )
@@ -3856,6 +4019,8 @@ mod tests {
             clear_z: false,
             clear_s: false,
             scissor: None,
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
         };
         for mask in [
             (false, true, true, true),
@@ -4589,7 +4754,14 @@ mod tests {
             min_y: 0,
             max_y: 16,
         };
-        let resolved_full = resolve_clear_rect(Some(full), 16, 16).unwrap();
+        let upper = Maxwell3dWindowOrigin::default();
+        let clip16 = Maxwell3dSurfaceClip {
+            x: 0,
+            width: 16,
+            y: 0,
+            height: 16,
+        };
+        let resolved_full = resolve_clear_rect(Some(full), upper, clip16, 16, 16).unwrap();
         assert!(is_full_target_rect(resolved_full, 16, 16));
         for partial in [
             CoreScissor { min_x: 1, ..full },
@@ -4597,7 +4769,7 @@ mod tests {
             CoreScissor { max_x: 15, ..full },
             CoreScissor { max_y: 15, ..full },
         ] {
-            let rect = resolve_clear_rect(Some(partial), 16, 16).unwrap();
+            let rect = resolve_clear_rect(Some(partial), upper, clip16, 16, 16).unwrap();
             assert!(!is_full_target_rect(rect, 16, 16));
         }
 
@@ -5425,6 +5597,8 @@ mod tests {
             rt: Some(rt),
             zeta: None,
             scissor: None,
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
         };
 
         // 1. Disconnected worker on clear send -> records vk_worker_disconnected.
@@ -5521,10 +5695,27 @@ mod tests {
 
     #[test]
     fn clear_rect_mask_and_zeta_rect_helpers_cover_boundaries() {
-        assert_eq!(resolve_clear_rect(None, 0, 8), None);
-        assert_eq!(resolve_clear_rect(None, 8, 0), None);
+        let upper = Maxwell3dWindowOrigin::default();
+        let lower = Maxwell3dWindowOrigin {
+            mode: Maxwell3dWindowOriginMode::LowerLeft,
+            flip_y: false,
+        };
+        let clip6 = Maxwell3dSurfaceClip {
+            x: 0,
+            width: 8,
+            y: 0,
+            height: 6,
+        };
+        let clip8 = Maxwell3dSurfaceClip {
+            x: 0,
+            width: 8,
+            y: 0,
+            height: 8,
+        };
+        assert_eq!(resolve_clear_rect(None, upper, clip6, 0, 8), None);
+        assert_eq!(resolve_clear_rect(None, upper, clip6, 8, 0), None);
         assert_eq!(
-            resolve_clear_rect(None, 8, 6),
+            resolve_clear_rect(None, upper, clip6, 8, 6),
             Some(Maxwell3dScissor::full_target(8, 6))
         );
         let sc = CoreScissor {
@@ -5535,13 +5726,56 @@ mod tests {
             max_y: 10,
         };
         assert_eq!(
-            resolve_clear_rect(Some(sc), 8, 6),
+            resolve_clear_rect(Some(sc), upper, clip6, 8, 6),
             Some(Maxwell3dScissor {
                 x: 2,
                 y: 1,
                 width: 6,
                 height: 5,
             })
+        );
+        // Asymmetric LowerLeft scissor: clip_h=8, Y=[1,3) -> [5,7).
+        let asym = CoreScissor {
+            enabled: true,
+            min_x: 0,
+            max_x: 8,
+            min_y: 1,
+            max_y: 3,
+        };
+        assert_eq!(
+            resolve_clear_rect(Some(asym), upper, clip8, 8, 8),
+            Some(Maxwell3dScissor {
+                x: 0,
+                y: 1,
+                width: 8,
+                height: 2,
+            })
+        );
+        assert_eq!(
+            resolve_clear_rect(Some(asym), lower, clip8, 8, 8),
+            Some(Maxwell3dScissor {
+                x: 0,
+                y: 5,
+                width: 8,
+                height: 2,
+            })
+        );
+        // Out-of-range LowerLeft scissor (min_y >= clip_h) clamps to empty None.
+        assert_eq!(
+            resolve_clear_rect(
+                Some(CoreScissor {
+                    enabled: true,
+                    min_x: 0,
+                    max_x: 8,
+                    min_y: 8,
+                    max_y: 10,
+                }),
+                lower,
+                clip8,
+                8,
+                8,
+            ),
+            None
         );
         for empty in [
             CoreScissor {
@@ -5573,9 +5807,12 @@ mod tests {
                 max_y: 10,
             },
         ] {
-            assert_eq!(resolve_clear_rect(Some(empty), 8, 6), None);
+            assert_eq!(resolve_clear_rect(Some(empty), upper, clip6, 8, 6), None);
         }
+    }
 
+    #[test]
+    fn merge_masked_color_rect_covers_rgba_bgra_and_errors() {
         // merge_masked_color_rect: RGBA8 & BGRA8 subrect + error boundaries.
         let mut rgba_in = vec![0u8; 4 * 4 * 4];
         for px in rgba_in.as_chunks_mut::<4>().0 {
@@ -5761,6 +5998,8 @@ mod tests {
             clear_z: true,
             clear_s: false,
             scissor: empty_sc,
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
         };
         assert_eq!(
             sink.clear(&bad_z_only, &mut bus),
@@ -6213,5 +6452,139 @@ mod tests {
         );
         assert!(sink.last_vk_error().is_some_and(|msg| !msg.is_empty()));
         assert!(!sink.has_spawned_worker());
+    }
+
+    #[test]
+    fn b1_window_origin_lower_left_flips_zeta_and_rtx_color_clear_scissor() {
+        let mut bus = SparseBus::default();
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 30).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: PolicySet::resolve(&[], None).effective,
+            validation: true,
+        });
+
+        // 1) Exact #137 [B1] reproduction: ZETA-only D32 linear 4x4 zeroed, SURFACE_CLIP 4x4,
+        //    CLEAR_CONTROL=0x100, scissor X=[0,4), Y=[0,1), clear Z=1.0.
+        let zeta_va = 0x0045_0000u64;
+        bus.map_zero(zeta_va, 4 * 4 * 4);
+        let mut pb_upper = Vec::new();
+        push_one(&mut pb_upper, 0x0000, 0xB197);
+        push_inc(
+            &mut pb_upper,
+            maxwell3d_reg::ZETA_BASE,
+            &[0, va_lo(zeta_va), 0x0A, 1 << 12, 0],
+        );
+        push_inc(&mut pb_upper, maxwell3d_reg::ZETA_SIZE_BASE, &[4, 4, 1]);
+        push_one(&mut pb_upper, maxwell3d_reg::ZETA_ENABLE, 1);
+        push_one(
+            &mut pb_upper,
+            maxwell3d_reg::SURFACE_CLIP_HORIZONTAL,
+            4 << 16,
+        );
+        push_one(&mut pb_upper, maxwell3d_reg::SURFACE_CLIP_VERTICAL, 4 << 16);
+        push_one(&mut pb_upper, maxwell3d_reg::WINDOW_ORIGIN, 0);
+        push_one(&mut pb_upper, maxwell3d_reg::CLEAR_CONTROL, 1 << 8);
+        push_inc(
+            &mut pb_upper,
+            maxwell3d_reg::SCISSOR_BASE,
+            &[1, 4 << 16, 1 << 16],
+        );
+        push_one(&mut pb_upper, maxwell3d_reg::CLEAR_DEPTH, 1.0f32.to_bits());
+        push_one(&mut pb_upper, maxwell3d_reg::CLEAR_SURFACE, 0x01);
+        bus.write_words(0x0054_0000, &pb_upper);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(0x0054_0000, pb_upper.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+        let read_col0 = |b: &SparseBus| -> [f32; 4] {
+            let bytes = b.read_bytes(zeta_va, 4 * 4 * 4);
+            let mut col = [0.0f32; 4];
+            for (y, slot) in col.iter_mut().enumerate() {
+                let off = y * 4 * 4;
+                *slot = f32::from_le_bytes([
+                    bytes[off],
+                    bytes[off + 1],
+                    bytes[off + 2],
+                    bytes[off + 3],
+                ]);
+            }
+            col
+        };
+        assert_eq!(read_col0(&bus), [1.0, 0.0, 0.0, 0.0]);
+
+        // Zero ZETA and repeat with WINDOW_ORIGIN = 1 (LowerLeft) -> row 3 cleared, rows 0..3 stay 0.
+        bus.map_zero(zeta_va, 4 * 4 * 4);
+        let mut pb_lower = Vec::new();
+        push_one(&mut pb_lower, maxwell3d_reg::WINDOW_ORIGIN, 1);
+        push_one(&mut pb_lower, maxwell3d_reg::CLEAR_SURFACE, 0x01);
+        bus.write_words(0x0055_0000, &pb_lower);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(2),
+            &[make_gpfifo_entry(0x0055_0000, pb_lower.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(read_col0(&bus), [0.0, 0.0, 0.0, 1.0]);
+        assert!(!sink.has_spawned_worker());
+
+        // 2) Live RTX 5060 Ti color clear with LowerLeft asymmetric scissor (8x8, Y=[1,3) -> rows 5..7).
+        let rt_va = 0x0046_0000u64;
+        bus.map_zero(rt_va, 8 * 8 * 4);
+        let mut pb_color = Vec::new();
+        push_bind_rt0(&mut pb_color, rt_va, 8 * 4, 8, 0xD5, 1 << 12);
+        push_one(
+            &mut pb_color,
+            maxwell3d_reg::SURFACE_CLIP_HORIZONTAL,
+            8 << 16,
+        );
+        push_one(&mut pb_color, maxwell3d_reg::SURFACE_CLIP_VERTICAL, 8 << 16);
+        push_one(&mut pb_color, maxwell3d_reg::WINDOW_ORIGIN, 1);
+        push_one(&mut pb_color, maxwell3d_reg::CLEAR_CONTROL, 0);
+        push_inc(
+            &mut pb_color,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[1.0f32.to_bits(), 0, 0, 1.0f32.to_bits()],
+        );
+        push_one(&mut pb_color, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+        push_one(&mut pb_color, maxwell3d_reg::CLEAR_CONTROL, 1 << 8);
+        push_inc(
+            &mut pb_color,
+            maxwell3d_reg::SCISSOR_BASE,
+            &[1, 8 << 16, (3 << 16) | 1],
+        );
+        push_inc(
+            &mut pb_color,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[0, 1.0f32.to_bits(), 0, 1.0f32.to_bits()],
+        );
+        push_one(&mut pb_color, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+        bus.write_words(0x0056_0000, &pb_color);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(3),
+            &[make_gpfifo_entry(0x0056_0000, pb_color.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+
+        let pixels = bus.read_bytes(rt_va, 8 * 8 * 4);
+        for y in 0..8u32 {
+            let off = usize::try_from(y * 8 * 4).unwrap();
+            let expected = if (5..7).contains(&y) {
+                [0u8, 255, 0, 255]
+            } else {
+                [255u8, 0, 0, 255]
+            };
+            assert_eq!(&pixels[off..off + 4], &expected, "row y={y}");
+        }
+        assert_eq!(sink.finish().unwrap().error_count, 0);
     }
 }

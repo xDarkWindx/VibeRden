@@ -54,6 +54,10 @@ pub mod maxwell3d_reg {
     pub const COLOR_MASK_COMMON: u16 = 0x03E4;
     /// `ZETA` base (`0x0FE0 / 4`: `addr_hi`, `addr_lo`, `format`, `tile_mode`, `array_pitch`).
     pub const ZETA_BASE: u16 = 0x03F8;
+    /// `SURFACE_CLIP_HORIZONTAL` (`0x0FF4 / 4`: `low_u16` = `x`, `high_u16` = `width`).
+    pub const SURFACE_CLIP_HORIZONTAL: u16 = 0x03FD;
+    /// `SURFACE_CLIP_VERTICAL` (`0x0FF8 / 4`: `low_u16` = `y`, `high_u16` = `height`).
+    pub const SURFACE_CLIP_VERTICAL: u16 = 0x03FE;
     /// `CLEAR_CONTROL` (`0x10F8 / 4`: bit 8 = `use_scissor`).
     pub const CLEAR_CONTROL: u16 = 0x043E;
     /// `VERTEX_ATTRIB_FORMAT[0]` base (`0x1160 / 4`), `32` attributes.
@@ -82,6 +86,8 @@ pub mod maxwell3d_reg {
     pub const BLEND_ENABLE_BASE: u16 = 0x04D8;
     /// `STENCIL_ENABLE` (`0x1380 / 4`).
     pub const STENCIL_ENABLE: u16 = 0x04E0;
+    /// `WINDOW_ORIGIN` (`0x13AC / 4`: bit 0 = `mode`, bit 4 = `flip_y`).
+    pub const WINDOW_ORIGIN: u16 = 0x04EB;
     /// `GLOBAL_BASE_VERTEX_INDEX` (`0x1434 / 4`).
     pub const GLOBAL_BASE_VERTEX_INDEX: u16 = 0x050D;
     /// `GLOBAL_BASE_INSTANCE_INDEX` (`0x1438 / 4`).
@@ -344,6 +350,38 @@ pub struct Maxwell3dVertexAttrib {
     pub bgra: bool,
 }
 
+/// Window origin mode (`WINDOW_ORIGIN.mode`, `0x04EB` bit 0).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Maxwell3dWindowOriginMode {
+    /// Origin at upper-left (`0`, Vulkan/D3D convention).
+    #[default]
+    UpperLeft,
+    /// Origin at lower-left (`1`, OpenGL convention).
+    LowerLeft,
+}
+
+/// Decoded Maxwell 3D `WINDOW_ORIGIN` register (`0x04EB`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dWindowOrigin {
+    /// Window origin mode (`bit 0`).
+    pub mode: Maxwell3dWindowOriginMode,
+    /// Whether Y is flipped (`bit 4`).
+    pub flip_y: bool,
+}
+
+/// Decoded Maxwell 3D `SURFACE_CLIP_HORIZONTAL` / `SURFACE_CLIP_VERTICAL` (`0x03FD` / `0x03FE`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dSurfaceClip {
+    /// Clip X origin in pixels.
+    pub x: u16,
+    /// Clip width in pixels.
+    pub width: u16,
+    /// Clip Y origin in pixels.
+    pub y: u16,
+    /// Clip height in pixels.
+    pub height: u16,
+}
+
 /// Captured target surfaces and scissor state for a `CLEAR_SURFACE` operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Maxwell3dClearTargets {
@@ -354,6 +392,10 @@ pub struct Maxwell3dClearTargets {
     /// Primary scissor rectangle (`SCISSOR_TEST[0]`), present only when both
     /// `CLEAR_CONTROL.use_scissor` and `SCISSOR_TEST[0].enable` are set.
     pub scissor: Option<Maxwell3dScissor>,
+    /// Window origin (`WINDOW_ORIGIN`, `0x04EB`).
+    pub window_origin: Maxwell3dWindowOrigin,
+    /// Surface clip rectangle (`SURFACE_CLIP_HORIZONTAL` / `SURFACE_CLIP_VERTICAL`).
+    pub surface_clip: Maxwell3dSurfaceClip,
 }
 
 /// Essential Maxwell 3D draw-time state snapshot for `deko3d` / `amberlith`.
@@ -414,6 +456,10 @@ pub struct Maxwell3dDrawState {
     pub bindless_texture_cb_slot: u32,
     /// Sampler binding mode (`SAMPLER_BINDING`, `0x048D`: `0 = Independently`, `1 = ViaHeaderBinding`).
     pub sampler_binding: u32,
+    /// Window origin (`WINDOW_ORIGIN`, `0x04EB`).
+    pub window_origin: Maxwell3dWindowOrigin,
+    /// Surface clip rectangle (`SURFACE_CLIP_HORIZONTAL` / `SURFACE_CLIP_VERTICAL`).
+    pub surface_clip: Maxwell3dSurfaceClip,
 }
 
 /// Value-boundary operation kind emitted by [`Maxwell3dEngine`].
@@ -1103,7 +1149,13 @@ impl Maxwell3dEngine {
                 depth_bits: self.regs.read(maxwell3d_reg::CLEAR_DEPTH),
                 stencil: self.regs.read(maxwell3d_reg::CLEAR_STENCIL),
                 zeta_range,
-                targets: Box::new(Maxwell3dClearTargets { rt, zeta, scissor }),
+                targets: Box::new(Maxwell3dClearTargets {
+                    rt,
+                    zeta,
+                    scissor,
+                    window_origin: self.decode_window_origin(),
+                    surface_clip: self.decode_surface_clip(),
+                }),
             },
         })
     }
@@ -1368,7 +1420,31 @@ impl Maxwell3dEngine {
             color_mask_common,
             bindless_texture_cb_slot,
             sampler_binding,
+            window_origin: self.decode_window_origin(),
+            surface_clip: self.decode_surface_clip(),
         })
+    }
+
+    fn decode_window_origin(&self) -> Maxwell3dWindowOrigin {
+        let raw = self.regs.read(maxwell3d_reg::WINDOW_ORIGIN);
+        let mode = if (raw & 1) != 0 {
+            Maxwell3dWindowOriginMode::LowerLeft
+        } else {
+            Maxwell3dWindowOriginMode::UpperLeft
+        };
+        let flip_y = (raw.wrapping_shr(4) & 1) != 0;
+        Maxwell3dWindowOrigin { mode, flip_y }
+    }
+
+    fn decode_surface_clip(&self) -> Maxwell3dSurfaceClip {
+        let horiz = self.regs.read(maxwell3d_reg::SURFACE_CLIP_HORIZONTAL);
+        let vert = self.regs.read(maxwell3d_reg::SURFACE_CLIP_VERTICAL);
+        Maxwell3dSurfaceClip {
+            x: low_u16(horiz),
+            width: high_u16(horiz),
+            y: low_u16(vert),
+            height: high_u16(vert),
+        }
     }
 
     fn decode_scissor0(&self) -> Maxwell3dScissor {
@@ -1710,7 +1786,8 @@ mod tests {
     use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, ImageHandle, WorkSeq};
 
     use super::{
-        Maxwell3dEngine, Maxwell3dOp, Maxwell3dOpKind, Maxwell3dSurfaceLayout, low_u16,
+        Maxwell3dEngine, Maxwell3dOp, Maxwell3dOpKind, Maxwell3dSurfaceClip,
+        Maxwell3dSurfaceLayout, Maxwell3dWindowOrigin, Maxwell3dWindowOriginMode, low_u16,
         maxwell3d_reg,
     };
     use crate::{
@@ -3146,6 +3223,84 @@ mod tests {
         upload_macro(&mut eng_split, 4, 80, &failing_upload_macro, &mut ops_split)?;
         assert!(run_macro(&mut eng_split, 4, &[0, 8, 1, 0x30000, 1, 5], &mut ops_split).is_err());
         assert_eq!(eng_split.active_upload_progress(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn decode_window_origin_and_surface_clip_for_clear_and_draws()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        // Bind RT[0] (linear 16x4), ZETA, RT_CONTROL, SURFACE_CLIP, WINDOW_ORIGIN.
+        let rt_base = maxwell3d_reg::RT_BASE;
+        for (m, v) in [
+            (rt_base, 0),
+            (rt_base + 1, 0x0010_0000),
+            (rt_base + 2, 64),
+            (rt_base + 3, 4),
+            (rt_base + 4, 0xD5),
+            (rt_base + 5, 1 << 12),
+            (rt_base + 6, 1),
+            (maxwell3d_reg::RT_CONTROL, 1),
+            (maxwell3d_reg::SURFACE_CLIP_HORIZONTAL, (16 << 16) | 2),
+            (maxwell3d_reg::SURFACE_CLIP_VERTICAL, (8 << 16) | 1),
+            (maxwell3d_reg::WINDOW_ORIGIN, 0x11), // mode = LowerLeft (1), flip_y = true (bit 4)
+            (maxwell3d_reg::CLEAR_SURFACE, 0x3C),
+            (maxwell3d_reg::DRAW_BEGIN, 4),
+            (maxwell3d_reg::VERTEX_BUFFER_FIRST, 0),
+            (maxwell3d_reg::VERTEX_BUFFER_COUNT, 3),
+            (maxwell3d_reg::DRAW_END, 0),
+            (maxwell3d_reg::DRAW_BEGIN, 4),
+            (maxwell3d_reg::INDEX_BUFFER_BASE, 0),
+            (maxwell3d_reg::INDEX_BUFFER_BASE + 1, 0x0020_0000),
+            (maxwell3d_reg::INDEX_BUFFER_BASE + 2, 0),
+            (maxwell3d_reg::INDEX_BUFFER_BASE + 3, 0x0020_000B),
+            (maxwell3d_reg::INDEX_BUFFER_BASE + 4, 2),
+            (maxwell3d_reg::INDEX_BUFFER_BASE + 5, 0),
+            (maxwell3d_reg::INDEX_BUFFER_BASE + 6, 3),
+            (maxwell3d_reg::DRAW_END, 0),
+        ] {
+            write_reg(&mut eng, m, v, &mut ops)?;
+        }
+        let expected_origin = Maxwell3dWindowOrigin {
+            mode: Maxwell3dWindowOriginMode::LowerLeft,
+            flip_y: true,
+        };
+        let expected_clip = Maxwell3dSurfaceClip {
+            x: 2,
+            width: 16,
+            y: 1,
+            height: 8,
+        };
+        assert_eq!(ops.len(), 3);
+        let [clear_op, arrays_op, indexed_op] = ops.as_slice() else {
+            return Err("expected 3 ops".into());
+        };
+        assert!(matches!(
+            &clear_op.kind,
+            Maxwell3dOpKind::ClearSurface { targets, .. }
+                if targets.window_origin == expected_origin && targets.surface_clip == expected_clip
+        ));
+        assert!(matches!(
+            &arrays_op.kind,
+            Maxwell3dOpKind::DrawArrays { state, .. }
+                if state.window_origin == expected_origin && state.surface_clip == expected_clip
+        ));
+        assert!(matches!(
+            &indexed_op.kind,
+            Maxwell3dOpKind::DrawIndexed { state, .. }
+                if state.window_origin == expected_origin && state.surface_clip == expected_clip
+        ));
+
+        // Flip back to UpperLeft (0) with flip_y = false and verify decoding changes.
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::WINDOW_ORIGIN, 0, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::CLEAR_SURFACE, 0x3C, &mut ops)?;
+        assert!(matches!(
+            ops.first().map(|o| &o.kind),
+            Some(Maxwell3dOpKind::ClearSurface { targets, .. })
+                if targets.window_origin == Maxwell3dWindowOrigin::default()
+        ));
         Ok(())
     }
 

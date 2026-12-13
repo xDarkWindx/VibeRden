@@ -11,8 +11,8 @@ use super::{
     GpuExecError, GpuMemoryBus, MAX_CONST_BUFFER_SLOTS, MAX_GPU_VA_40_EXCLUSIVE,
     Maxwell3dBlendState, Maxwell3dClearTargets, Maxwell3dConstBufferBinding, Maxwell3dDepthState,
     Maxwell3dDescriptorPool, Maxwell3dDrawState, Maxwell3dRenderTarget, Maxwell3dScissor,
-    Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dZetaTarget,
-    NUM_BIND_GROUP_STAGES,
+    Maxwell3dSurfaceClip, Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewport,
+    Maxwell3dWindowOrigin, Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES,
 };
 
 /// Pure Layer 1 sink receiving decoded Maxwell 3D (`0xB197`) clear and draw snapshots from
@@ -105,6 +105,10 @@ pub struct Maxwell3dClearSnapshot {
     pub clear_s: bool,
     /// Primary scissor rectangle (`SCISSOR_TEST[0]`), present only when enabled.
     pub scissor: Option<Maxwell3dScissor>,
+    /// Window origin (`WINDOW_ORIGIN`, `0x04EB`).
+    pub window_origin: Maxwell3dWindowOrigin,
+    /// Surface clip rectangle (`SURFACE_CLIP_HORIZONTAL` / `SURFACE_CLIP_VERTICAL`).
+    pub surface_clip: Maxwell3dSurfaceClip,
 }
 
 /// Decoded Maxwell 3D viewport 0 transform and clip rect.
@@ -206,6 +210,10 @@ pub struct Maxwell3dDrawSnapshot {
     pub bindless_texture_cb_slot: u32,
     /// Sampler binding mode (`SAMPLER_BINDING`, `0x048D`: `0 = Independently`, `1 = ViaHeaderBinding`).
     pub sampler_binding: u32,
+    /// Window origin (`WINDOW_ORIGIN`, `0x04EB`).
+    pub window_origin: Maxwell3dWindowOrigin,
+    /// Surface clip rectangle (`SURFACE_CLIP_HORIZONTAL` / `SURFACE_CLIP_VERTICAL`).
+    pub surface_clip: Maxwell3dSurfaceClip,
 }
 
 /// Executes an inline `CONST_BUFFER_DATA` 32-bit LE write into `bus`, failing closed on null VA,
@@ -281,6 +289,8 @@ pub(crate) fn build_clear_snapshot(
         clear_z: clear_depth,
         clear_s: clear_stencil,
         scissor: targets.scissor,
+        window_origin: targets.window_origin,
+        surface_clip: targets.surface_clip,
     }
 }
 
@@ -365,6 +375,8 @@ fn build_draw_snapshot_common(
         color_mask_common: state.color_mask_common,
         bindless_texture_cb_slot: state.bindless_texture_cb_slot,
         sampler_binding: state.sampler_binding,
+        window_origin: state.window_origin,
+        surface_clip: state.surface_clip,
     })
 }
 

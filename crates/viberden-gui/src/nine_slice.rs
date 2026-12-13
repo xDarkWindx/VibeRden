@@ -1,0 +1,186 @@
+//! Pure 9-slice geometry calculation and `egui::Painter` rendering for Vibeden skin art.
+
+use eframe::egui::{self, Color32, FontId, Pos2, Rect, TextureHandle, Vec2, pos2};
+use viberden_theme::{NineSliceFrame, Rgba};
+
+/// Converts a theme [`Rgba`] color into an `egui::Color32`.
+#[must_use]
+pub(crate) fn to_color32(c: Rgba) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
+}
+
+/// Converts an [`Rgba`] color with an explicit alpha override.
+#[must_use]
+pub(crate) fn to_color32_alpha(c: Rgba, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r, c.g, c.b, alpha)
+}
+
+/// Computes up to 9 `(screen_rect, uv_rect)` quads for a 9-slice frame.
+///
+/// `slice` is `[top, right, bottom, left]` in 1x logical pixels; `tex_size` is `[width, height]`
+/// of the loaded texture (which may be `@2x`, handled via `tex_scale`).
+#[must_use]
+pub(crate) fn compute_nine_slice_quads(
+    rect: Rect,
+    tex_size: [u32; 2],
+    slice: [u16; 4],
+    tex_scale: f32,
+) -> Vec<(Rect, Rect)> {
+    let tw = u16::try_from(tex_size[0]).map_or(4096.0, f32::from);
+    let th = u16::try_from(tex_size[1]).map_or(4096.0, f32::from);
+    if tw <= 0.0 || th <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return Vec::new();
+    }
+
+    let scale = tex_scale.max(1.0);
+    let raw_t = f32::from(slice[0]);
+    let raw_r = f32::from(slice[1]);
+    let raw_b = f32::from(slice[2]);
+    let raw_l = f32::from(slice[3]);
+
+    // Clamp screen border widths if the destination rect is smaller than left+right or top+bottom.
+    let h_sum = raw_l + raw_r;
+    let h_ratio = if h_sum > rect.width() && h_sum > 0.0 {
+        rect.width() / h_sum
+    } else {
+        1.0
+    };
+    let v_sum = raw_t + raw_b;
+    let v_ratio = if v_sum > rect.height() && v_sum > 0.0 {
+        rect.height() / v_sum
+    } else {
+        1.0
+    };
+
+    let l = raw_l * h_ratio;
+    let r = raw_r * h_ratio;
+    let t = raw_t * v_ratio;
+    let b = raw_b * v_ratio;
+
+    let u_l = ((raw_l * scale) / tw).clamp(0.0, 0.5);
+    let u_r = (1.0 - (raw_r * scale) / tw).clamp(0.5, 1.0);
+    let v_t = ((raw_t * scale) / th).clamp(0.0, 0.5);
+    let v_b = (1.0 - (raw_b * scale) / th).clamp(0.5, 1.0);
+
+    let xs = [rect.min.x, rect.min.x + l, rect.max.x - r, rect.max.x];
+    let ys = [rect.min.y, rect.min.y + t, rect.max.y - b, rect.max.y];
+    let us = [0.0, u_l, u_r, 1.0];
+    let vs = [0.0, v_t, v_b, 1.0];
+
+    let mut quads = Vec::with_capacity(9);
+    for row in 0..3 {
+        let (Some(&y0), Some(&y1), Some(&v0), Some(&v1)) = (
+            ys.get(row),
+            ys.get(row.saturating_add(1)),
+            vs.get(row),
+            vs.get(row.saturating_add(1)),
+        ) else {
+            continue;
+        };
+        if y1 <= y0 {
+            continue;
+        }
+        for col in 0..3 {
+            let (Some(&x0), Some(&x1), Some(&u0), Some(&u1)) = (
+                xs.get(col),
+                xs.get(col.saturating_add(1)),
+                us.get(col),
+                us.get(col.saturating_add(1)),
+            ) else {
+                continue;
+            };
+            if x1 <= x0 {
+                continue;
+            }
+            let dst = Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
+            let uv = Rect::from_min_max(pos2(u0, v0), pos2(u1, v1));
+            quads.push((dst, uv));
+        }
+    }
+    quads
+}
+
+/// Paints a 9-slice texture onto `painter` inside `rect`.
+pub(crate) fn paint_nine_slice(
+    painter: &egui::Painter,
+    rect: Rect,
+    texture: &TextureHandle,
+    frame: &NineSliceFrame,
+    tex_scale: f32,
+    tint: Color32,
+) {
+    let size = texture.size();
+    let tex_w = u32::try_from(size[0]).unwrap_or(0);
+    let tex_h = u32::try_from(size[1]).unwrap_or(0);
+    for (dst, uv) in compute_nine_slice_quads(rect, [tex_w, tex_h], frame.slice, tex_scale) {
+        painter.image(texture.id(), dst, uv, tint);
+    }
+}
+
+/// Paints an EmuAmp-style title bar: 9-slice stripe art, background mask behind centered title text,
+/// and crisp title text.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "title bar rendering takes explicit geometry, art, and typography parameters"
+)]
+pub(crate) fn paint_title_bar(
+    painter: &egui::Painter,
+    rect: Rect,
+    texture: Option<(&TextureHandle, f32)>,
+    frame: Option<&NineSliceFrame>,
+    title_bg: Color32,
+    title: &str,
+    font_id: FontId,
+    title_color: Color32,
+) {
+    if let (Some((tex, scale)), Some(f)) = (texture, frame) {
+        paint_nine_slice(painter, rect, tex, f, scale, Color32::WHITE);
+    } else {
+        painter.rect_filled(rect, 0.0, title_bg);
+    }
+
+    let galley = painter.layout_no_wrap(title.to_owned(), font_id, title_color);
+    let text_size = galley.size();
+    let center = rect.center();
+    let mask_size = Vec2::new(
+        (text_size.x + 10.0).min(rect.width()),
+        (rect.height() - 2.0).max(1.0),
+    );
+    let mask_rect = Rect::from_center_size(center, mask_size);
+    painter.rect_filled(mask_rect, 0.0, title_bg);
+
+    let text_pos = Pos2::new(center.x - text_size.x * 0.5, center.y - text_size.y * 0.5);
+    painter.galley(text_pos, galley, title_color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nine_slice_produces_nine_contiguous_quads() {
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), Vec2::new(100.0, 50.0));
+        let quads = compute_nine_slice_quads(rect, [32, 32], [4, 4, 4, 4], 1.0);
+        assert_eq!(quads.len(), 9);
+        assert!((quads[0].0.width() - 4.0).abs() < 1e-4);
+        assert!((quads[4].0.width() - 92.0).abs() < 1e-4);
+        assert!((quads[4].0.height() - 42.0).abs() < 1e-4);
+        assert!((quads[0].1.max.x - 0.125).abs() < 1e-4);
+    }
+
+    #[test]
+    fn nine_slice_handles_2x_scale_and_tiny_rects() {
+        let tiny = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(4.0, 4.0));
+        let quads = compute_nine_slice_quads(tiny, [64, 64], [4, 4, 4, 4], 2.0);
+        // Center collapses to 0 width/height so only the 4 corners remain.
+        assert_eq!(quads.len(), 4);
+        for (dst, _) in quads {
+            assert!(dst.width() > 0.0);
+            assert!(dst.height() > 0.0);
+        }
+        assert_eq!(
+            compute_nine_slice_quads(Rect::ZERO, [32, 32], [4, 4, 4, 4], 1.0).len(),
+            0
+        );
+    }
+}

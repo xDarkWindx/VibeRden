@@ -486,14 +486,19 @@ impl Puller {
                     out,
                 )?;
             }
-            puller_method::NOP | puller_method::NON_STALL_INTERRUPT | puller_method::REF_CNT => {}
+            puller_method::NOP
+            | puller_method::NON_STALL_INTERRUPT
+            | puller_method::REF_CNT
+            | puller_method::MEM_OP_A
+            | puller_method::MEM_OP_C
+            | puller_method::MEM_OP_D => {}
             puller_method::SEMAPHORE_ADDRESS_HIGH => self.semaphore_addr_high = arg,
             puller_method::SEMAPHORE_ADDRESS_LOW => self.semaphore_addr_low = arg,
             puller_method::SEMAPHORE_SEQUENCE => self.semaphore_sequence = arg,
             puller_method::SEMAPHORE_TRIGGER => {
                 self.emit_semaphore_trigger(channel, work_seq, arg, start_len, out)?;
             }
-            puller_method::WRCACHE_FLUSH => {
+            puller_method::WRCACHE_FLUSH | puller_method::MEM_OP_B => {
                 self.emit_op(
                     channel,
                     work_seq,
@@ -2190,5 +2195,44 @@ mod tests {
         for err in errors {
             assert_ne!(err.to_string(), "");
         }
+    }
+
+    #[test]
+    fn mem_op_a_c_d_are_nops_mem_op_b_flushes_and_illegal_still_rejects() {
+        let ch = test_channel(1);
+        let mut puller = new_test_puller(PullerLimits::default());
+        let mut out = Vec::new();
+
+        // MEM_OP_A, MEM_OP_C, MEM_OP_D succeed without emitting any ops.
+        let mut nops = Vec::new();
+        push_inc(&mut nops, 0, puller_method::MEM_OP_A, &[0x1111]);
+        push_inc(&mut nops, 0, puller_method::MEM_OP_C, &[0x2222]);
+        push_inc(&mut nops, 0, puller_method::MEM_OP_D, &[0x3333]);
+        puller
+            .push_words(ch, WorkSeq::new(1), &nops, &mut out)
+            .expect("MEM_OP_A/C/D should succeed");
+        puller.finish_submit().expect("submit complete");
+        assert_eq!(out.len(), 0);
+
+        // MEM_OP_B emits WriteCacheFlush.
+        let mut flush = Vec::new();
+        push_inc(&mut flush, 0, puller_method::MEM_OP_B, &[0x0000_0001]);
+        puller
+            .push_words(ch, WorkSeq::new(2), &flush, &mut out)
+            .expect("MEM_OP_B should succeed");
+        puller.finish_submit().expect("submit complete");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, MaxwellOpKind::WriteCacheFlush);
+
+        // puller_method::ILLEGAL still fails closed.
+        let mut illegal = Vec::new();
+        push_inc(&mut illegal, 0, puller_method::ILLEGAL, &[0]);
+        let err = puller
+            .push_words(ch, WorkSeq::new(3), &illegal, &mut out)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            MaxwellFrontError::IllegalPullerMethod(puller_method::ILLEGAL)
+        );
     }
 }

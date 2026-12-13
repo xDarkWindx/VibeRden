@@ -33,6 +33,14 @@ pub mod puller_method {
     pub const NON_STALL_INTERRUPT: u16 = 0x0008;
     /// Host write-cache flush (`NVA26F_WRCACHE_FLUSH`).
     pub const WRCACHE_FLUSH: u16 = 0x0009;
+    /// Memory operation parameter A (`NVA26F_MEM_OP_A`, `0x0028 / 4`).
+    pub const MEM_OP_A: u16 = 0x000A;
+    /// GPU cache flush / invalidate barrier (`NVA26F_MEM_OP_B`, `0x002C / 4`).
+    pub const MEM_OP_B: u16 = 0x000B;
+    /// Memory operation parameter C (`NVA26F_MEM_OP_C`, `0x0030 / 4`).
+    pub const MEM_OP_C: u16 = 0x000C;
+    /// Memory operation parameter D (`NVA26F_MEM_OP_D`, `0x0034 / 4`).
+    pub const MEM_OP_D: u16 = 0x000D;
     /// Reference counter (`NVA26F_SET_REFERENCE`).
     pub const REF_CNT: u16 = 0x0014;
     /// Legacy semaphore acquire.

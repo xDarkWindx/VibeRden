@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 
 use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
-use crate::contract::{DeviceCaps, ShaderError, ShaderStage, cbuf_descriptor_binding};
+use crate::contract::{
+    ColorOutputType, DeviceCaps, MAX_COLOR_OUTPUT_TARGETS, ShaderError, ShaderStage,
+    cbuf_descriptor_binding,
+};
 use crate::header::PixelImap;
 use crate::ir::{AttrId, BlockId, CmpOp, Inst, IrProgram, IrType, SysVal, ValueId};
 
@@ -183,6 +186,7 @@ enum VarKey {
 struct SpirvBuilder<'a> {
     stage: ShaderStage,
     input_generic_imap: &'a BTreeMap<u8, PixelImap>,
+    color_output_types: &'a [ColorOutputType; MAX_COLOR_OUTPUT_TARGETS],
     next_id: u32,
     annotations: Vec<u32>,
     types_consts_vars: Vec<u32>,
@@ -199,6 +203,12 @@ struct SpirvBuilder<'a> {
     ty_ptr_in_f32: u32,
     ty_ptr_out_f32: u32,
     ty_ptr_uniform_u32: u32,
+    ty_i32: Option<u32>,
+    ty_vec4_i32: Option<u32>,
+    ty_ptr_out_vec4_u32: Option<u32>,
+    ty_ptr_out_u32: Option<u32>,
+    ty_ptr_out_vec4_i32: Option<u32>,
+    ty_ptr_out_i32: Option<u32>,
     ty_vec2_f32: Option<u32>,
     ty_vec2_u32: Option<u32>,
     ty_vec3_u32: Option<u32>,
@@ -220,10 +230,15 @@ struct SpirvBuilder<'a> {
 }
 
 impl<'a> SpirvBuilder<'a> {
-    fn new(stage: ShaderStage, input_generic_imap: &'a BTreeMap<u8, PixelImap>) -> Self {
+    fn new(
+        stage: ShaderStage,
+        input_generic_imap: &'a BTreeMap<u8, PixelImap>,
+        color_output_types: &'a [ColorOutputType; MAX_COLOR_OUTPUT_TARGETS],
+    ) -> Self {
         let mut b = Self {
             stage,
             input_generic_imap,
+            color_output_types,
             next_id: 1,
             annotations: Vec::new(),
             types_consts_vars: Vec::new(),
@@ -240,6 +255,12 @@ impl<'a> SpirvBuilder<'a> {
             ty_ptr_in_f32: 0,
             ty_ptr_out_f32: 0,
             ty_ptr_uniform_u32: 0,
+            ty_i32: None,
+            ty_vec4_i32: None,
+            ty_ptr_out_vec4_u32: None,
+            ty_ptr_out_u32: None,
+            ty_ptr_out_vec4_i32: None,
+            ty_ptr_out_i32: None,
             ty_vec2_f32: None,
             ty_vec2_u32: None,
             ty_vec3_u32: None,
@@ -507,6 +528,99 @@ impl<'a> SpirvBuilder<'a> {
         id
     }
 
+    fn ty_i32(&mut self) -> u32 {
+        if let Some(id) = self.ty_i32 {
+            return id;
+        }
+        let id = self.alloc_id();
+        push_op(&mut self.types_consts_vars, OP_TYPE_INT, &[id, 32, 1]);
+        self.ty_i32 = Some(id);
+        id
+    }
+
+    fn ty_vec4_i32(&mut self) -> u32 {
+        if let Some(id) = self.ty_vec4_i32 {
+            return id;
+        }
+        let i32_ty = self.ty_i32();
+        let id = self.alloc_id();
+        push_op(
+            &mut self.types_consts_vars,
+            OP_TYPE_VECTOR,
+            &[id, i32_ty, 4],
+        );
+        self.ty_vec4_i32 = Some(id);
+        id
+    }
+
+    fn ty_ptr_out_vec4_u32(&mut self) -> u32 {
+        if let Some(id) = self.ty_ptr_out_vec4_u32 {
+            return id;
+        }
+        let id = self.alloc_id();
+        push_op(
+            &mut self.types_consts_vars,
+            OP_TYPE_POINTER,
+            &[id, STORAGE_OUTPUT, self.ty_vec4_u32],
+        );
+        self.ty_ptr_out_vec4_u32 = Some(id);
+        id
+    }
+
+    fn ty_ptr_out_u32(&mut self) -> u32 {
+        if let Some(id) = self.ty_ptr_out_u32 {
+            return id;
+        }
+        let id = self.alloc_id();
+        push_op(
+            &mut self.types_consts_vars,
+            OP_TYPE_POINTER,
+            &[id, STORAGE_OUTPUT, self.ty_u32],
+        );
+        self.ty_ptr_out_u32 = Some(id);
+        id
+    }
+
+    fn ty_ptr_out_vec4_i32(&mut self) -> u32 {
+        if let Some(id) = self.ty_ptr_out_vec4_i32 {
+            return id;
+        }
+        let vec4_i32 = self.ty_vec4_i32();
+        let id = self.alloc_id();
+        push_op(
+            &mut self.types_consts_vars,
+            OP_TYPE_POINTER,
+            &[id, STORAGE_OUTPUT, vec4_i32],
+        );
+        self.ty_ptr_out_vec4_i32 = Some(id);
+        id
+    }
+
+    fn ty_ptr_out_i32(&mut self) -> u32 {
+        if let Some(id) = self.ty_ptr_out_i32 {
+            return id;
+        }
+        let i32_ty = self.ty_i32();
+        let id = self.alloc_id();
+        push_op(
+            &mut self.types_consts_vars,
+            OP_TYPE_POINTER,
+            &[id, STORAGE_OUTPUT, i32_ty],
+        );
+        self.ty_ptr_out_i32 = Some(id);
+        id
+    }
+
+    fn color_output_type(&self, rt: u8) -> Result<ColorOutputType, ShaderError> {
+        self.color_output_types
+            .get(usize::from(rt))
+            .copied()
+            .ok_or(ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "color output target index out of range",
+            })
+    }
+
     fn declare_io_var(&mut self, key: VarKey) -> Result<u32, ShaderError> {
         if let Some(&id) = self.io_vars.get(&key) {
             return Ok(id);
@@ -575,7 +689,7 @@ impl<'a> SpirvBuilder<'a> {
                     &[self.ty_ptr_in_vec4, id, STORAGE_INPUT],
                 );
             }
-            VarKey::OutputGeneric(loc) | VarKey::OutputColor(loc) => {
+            VarKey::OutputGeneric(loc) => {
                 push_op(
                     &mut self.annotations,
                     OP_DECORATE,
@@ -585,6 +699,23 @@ impl<'a> SpirvBuilder<'a> {
                     &mut self.types_consts_vars,
                     OP_VARIABLE,
                     &[self.ty_ptr_out_vec4, id, STORAGE_OUTPUT],
+                );
+            }
+            VarKey::OutputColor(rt) => {
+                let ptr_ty = match self.color_output_type(rt)? {
+                    ColorOutputType::Float => self.ty_ptr_out_vec4,
+                    ColorOutputType::Uint => self.ty_ptr_out_vec4_u32(),
+                    ColorOutputType::Sint => self.ty_ptr_out_vec4_i32(),
+                };
+                push_op(
+                    &mut self.annotations,
+                    OP_DECORATE,
+                    &[id, DEC_LOCATION, u32::from(rt)],
+                );
+                push_op(
+                    &mut self.types_consts_vars,
+                    OP_VARIABLE,
+                    &[ptr_ty, id, STORAGE_OUTPUT],
                 );
             }
             VarKey::InputVertexIndex
@@ -1262,13 +1393,31 @@ fn emit_block_inst(
             let var_id = b.declare_io_var(key)?;
             let src_id = lookup_val(value, val_map)?;
             let idx_id = b.const_u32(comp);
+            let out_ty = match key {
+                VarKey::OutputColor(rt) => b.color_output_type(rt)?,
+                _ => ColorOutputType::Float,
+            };
+            let (ptr_ty, store_val) = match out_ty {
+                ColorOutputType::Float => (b.ty_ptr_out_f32, src_id),
+                ColorOutputType::Uint => {
+                    let bc_id = b.alloc_id();
+                    push_op(&mut b.body, OP_BITCAST, &[b.ty_u32, bc_id, src_id]);
+                    (b.ty_ptr_out_u32(), bc_id)
+                }
+                ColorOutputType::Sint => {
+                    let ty_i32 = b.ty_i32();
+                    let bc_id = b.alloc_id();
+                    push_op(&mut b.body, OP_BITCAST, &[ty_i32, bc_id, src_id]);
+                    (b.ty_ptr_out_i32(), bc_id)
+                }
+            };
             let ptr_id = b.alloc_id();
             push_op(
                 &mut b.body,
                 OP_ACCESS_CHAIN,
-                &[b.ty_ptr_out_f32, ptr_id, var_id, idx_id],
+                &[ptr_ty, ptr_id, var_id, idx_id],
             );
-            push_op(&mut b.body, OP_STORE, &[ptr_id, src_id]);
+            push_op(&mut b.body, OP_STORE, &[ptr_id, store_val]);
             Ok(None)
         }
         &Inst::LoadCbuf {
@@ -1314,8 +1463,23 @@ fn emit_block_inst(
     }
 }
 
-/// Emits a valid SPIR-V 1.3 binary (`Vec<u32>`) from an [`IrProgram`].
-pub fn emit_spirv(program: &IrProgram, _caps: &DeviceCaps) -> Result<Vec<u32>, ShaderError> {
+/// Emits a valid SPIR-V 1.3 binary (`Vec<u32>`) from an [`IrProgram`] using default `Float`
+/// Fragment color output types.
+pub fn emit_spirv(program: &IrProgram, caps: &DeviceCaps) -> Result<Vec<u32>, ShaderError> {
+    emit_spirv_with_outputs(
+        program,
+        caps,
+        &[ColorOutputType::Float; MAX_COLOR_OUTPUT_TARGETS],
+    )
+}
+
+/// Emits a valid SPIR-V 1.3 binary (`Vec<u32>`) from an [`IrProgram`] with explicit per-target
+/// Fragment [`ColorOutputType`] bindings (`location = 0..8`).
+pub fn emit_spirv_with_outputs(
+    program: &IrProgram,
+    _caps: &DeviceCaps,
+    color_output_types: &[ColorOutputType; MAX_COLOR_OUTPUT_TARGETS],
+) -> Result<Vec<u32>, ShaderError> {
     let exec_model: u32 = match program.stage {
         ShaderStage::Vertex => 0,
         ShaderStage::Fragment => 4,
@@ -1323,7 +1487,11 @@ pub fn emit_spirv(program: &IrProgram, _caps: &DeviceCaps) -> Result<Vec<u32>, S
         other => return Err(ShaderError::UnsupportedStage(other)),
     };
 
-    let mut b = SpirvBuilder::new(program.stage, &program.resources.input_generic_imap);
+    let mut b = SpirvBuilder::new(
+        program.stage,
+        &program.resources.input_generic_imap,
+        color_output_types,
+    );
     let main_fn_id = b.alloc_id();
 
     for &attr in &program.resources.input_attrs {
@@ -2321,5 +2489,177 @@ mod tests {
         assert!(has_binding(&fs_words, 544));
         assert!(!has_binding(&fs_words, 0));
         assert!(!has_binding(&fs_words, 32));
+    }
+
+    #[test]
+    fn emit_spirv_rejects_oob_color_output_target() {
+        let mut oob = IrProgram::new(ShaderStage::Fragment);
+        let blk = oob.new_block();
+        let v0 = oob.emit(blk, Some(IrType::F32), Inst::ConstF32(0));
+        let _ = oob.emit(
+            blk,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::ColorTarget(8, 0),
+                value: v0,
+            },
+        );
+        let _ = oob.emit(blk, None, Inst::Return);
+        let mut budget = IrPassBudget::new(16);
+        collect_resources(&mut oob, &mut budget).unwrap();
+        let err = emit_spirv(&oob, &DeviceCaps::default()).unwrap_err();
+        assert_eq!(
+            err,
+            ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "color output target index out of range",
+            }
+        );
+    }
+
+    #[test]
+    fn emit_spirv_typed_fragment_color_outputs_mixed_uint_sint_float() {
+        // Mixed RTs: RT0 = Uint, RT1 = Sint, RT2 = Float (multiple components each to hit lazy caches).
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let fb = prog.new_block();
+        let c0 = prog.emit(fb, Some(IrType::F32), Inst::ConstF32(42));
+        let c1 = prog.emit(fb, Some(IrType::F32), Inst::ConstF32(0xFFFF_FFFF));
+        for comp in 0..2 {
+            let _ = prog.emit(
+                fb,
+                None,
+                Inst::StoreAttr {
+                    attr: AttrId::ColorTarget(0, comp),
+                    value: c0,
+                },
+            );
+            let _ = prog.emit(
+                fb,
+                None,
+                Inst::StoreAttr {
+                    attr: AttrId::ColorTarget(1, comp),
+                    value: c1,
+                },
+            );
+            let _ = prog.emit(
+                fb,
+                None,
+                Inst::StoreAttr {
+                    attr: AttrId::ColorTarget(2, comp),
+                    value: c0,
+                },
+            );
+        }
+        let _ = prog.emit(fb, None, Inst::Return);
+        let mut b2 = IrPassBudget::new(64);
+        collect_resources(&mut prog, &mut b2).unwrap();
+
+        let mut out_types = [ColorOutputType::Float; MAX_COLOR_OUTPUT_TARGETS];
+        out_types[0] = ColorOutputType::Uint;
+        out_types[1] = ColorOutputType::Sint;
+        out_types[2] = ColorOutputType::Float;
+        let spv = emit_spirv_with_outputs(&prog, &DeviceCaps::default(), &out_types).unwrap();
+        validate_spirv_structure(&spv).unwrap();
+
+        let insts = spv_insts(&spv);
+        // Signed 32-bit int type (OpTypeInt id 32 1) is emitted once for Sint output.
+        let i32_types: Vec<u32> = insts
+            .iter()
+            .filter(|&&(op, ops)| {
+                op == OP_TYPE_INT && ops.len() == 3 && ops[1] == 32 && ops[2] == 1
+            })
+            .map(|&(_, ops)| ops[0])
+            .collect();
+        assert_eq!(i32_types.len(), 1);
+        let signed_scalar = i32_types[0];
+
+        // Vec4<i32> type emitted once.
+        let vec4_i32_types: Vec<u32> = insts
+            .iter()
+            .filter(|&&(op, ops)| {
+                op == OP_TYPE_VECTOR && ops.len() == 3 && ops[1] == signed_scalar && ops[2] == 4
+            })
+            .map(|&(_, ops)| ops[0])
+            .collect();
+        assert_eq!(vec4_i32_types.len(), 1);
+        let signed_vec4 = vec4_i32_types[0];
+
+        // Locate u32 and vec4<u32> types and assert all 4 Output pointer types are emitted and used.
+        let unsigned_scalar = insts
+            .iter()
+            .find(|&&(op, ops)| op == OP_TYPE_INT && ops.len() == 3 && ops[1] == 32 && ops[2] == 0)
+            .map(|&(_, ops)| ops[0])
+            .unwrap();
+        let unsigned_vec4 = insts
+            .iter()
+            .find(|&&(op, ops)| {
+                op == OP_TYPE_VECTOR && ops.len() == 3 && ops[1] == unsigned_scalar && ops[2] == 4
+            })
+            .map(|&(_, ops)| ops[0])
+            .unwrap();
+        let find_out_ptr = |pointee: u32| -> u32 {
+            let ptrs: Vec<u32> = insts
+                .iter()
+                .filter(|&&(op, ops)| {
+                    op == OP_TYPE_POINTER
+                        && ops.len() == 3
+                        && ops[1] == STORAGE_OUTPUT
+                        && ops[2] == pointee
+                })
+                .map(|&(_, ops)| ops[0])
+                .collect();
+            assert_eq!(ptrs.len(), 1);
+            ptrs[0]
+        };
+        let ptr_unsigned_vec4 = find_out_ptr(unsigned_vec4);
+        let ptr_unsigned_scalar = find_out_ptr(unsigned_scalar);
+        let ptr_signed_vec4 = find_out_ptr(signed_vec4);
+        let ptr_signed_scalar = find_out_ptr(signed_scalar);
+
+        assert!(insts.iter().any(|&(op, ops)| {
+            op == OP_VARIABLE
+                && ops.len() == 3
+                && ops[0] == ptr_unsigned_vec4
+                && ops[2] == STORAGE_OUTPUT
+        }));
+        assert!(insts.iter().any(|&(op, ops)| {
+            op == OP_VARIABLE
+                && ops.len() == 3
+                && ops[0] == ptr_signed_vec4
+                && ops[2] == STORAGE_OUTPUT
+        }));
+        assert_eq!(
+            insts
+                .iter()
+                .filter(|&&(op, ops)| {
+                    op == OP_ACCESS_CHAIN && ops.first() == Some(&ptr_unsigned_scalar)
+                })
+                .count(),
+            2
+        );
+        assert_eq!(
+            insts
+                .iter()
+                .filter(|&&(op, ops)| {
+                    op == OP_ACCESS_CHAIN && ops.first() == Some(&ptr_signed_scalar)
+                })
+                .count(),
+            2
+        );
+
+        // 4 OpBitcast instructions: 2 for RT0 (Uint) + 2 for RT1 (Sint); 0 for RT2 (Float).
+        let bitcast_count = insts.iter().filter(|&&(op, _)| op == OP_BITCAST).count();
+        assert_eq!(bitcast_count, 4);
+
+        // Default all-Float emission emits zero OpTypeInt signedness=1 and zero OpBitcast.
+        let spv_float = emit_spirv(&prog, &DeviceCaps::default()).unwrap();
+        validate_spirv_structure(&spv_float).unwrap();
+        let insts_float = spv_insts(&spv_float);
+        assert!(
+            !insts_float
+                .iter()
+                .any(|&(op, ops)| op == OP_TYPE_INT && ops.len() == 3 && ops[2] == 1)
+        );
+        assert!(!insts_float.iter().any(|&(op, _)| op == OP_BITCAST));
     }
 }

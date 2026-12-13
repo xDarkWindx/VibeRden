@@ -9,10 +9,11 @@ use std::process::{Command, Stdio};
 use viberden_shader::frontend::maxwell::pack_bundles;
 use viberden_shader::ir::collect_resources;
 use viberden_shader::{
-    AttrId, CbufBinding, DeviceCaps, Inst, IrPassBudget, IrProgram, IrType, MaxwellHeader,
-    PixelImap, ShaderError, ShaderStage, ShaderUnknownOpcodePolicy, SysVal, TRANSLATOR_REVISION,
-    Texture2dBinding, TranslateConfig, cbuf_descriptor_binding, emit_spirv, hash_spirv_words,
-    texture_2d_descriptor_binding, translate_maxwell_to_spirv, validate_spirv_structure,
+    AttrId, CbufBinding, ColorOutputType, DeviceCaps, Inst, IrPassBudget, IrProgram, IrType,
+    MAX_COLOR_OUTPUT_TARGETS, MaxwellHeader, PixelImap, ShaderError, ShaderStage,
+    ShaderUnknownOpcodePolicy, SysVal, TRANSLATOR_REVISION, Texture2dBinding, TranslateConfig,
+    cbuf_descriptor_binding, emit_spirv, hash_spirv_words, texture_2d_descriptor_binding,
+    translate_maxwell_to_spirv, validate_spirv_structure,
 };
 
 const PRED_PT: u64 = 7 << 16;
@@ -1713,4 +1714,52 @@ fn uam_unreachable_dead_bra_pad_after_exit_and_kil_validates_with_spirv_val() {
     let fs_kil_pad = build_stream(fs_hdr, &[enc_kil(7, false), bra_self, enc_nop()]);
     let r3 = translate_maxwell_to_spirv(&fs_kil_pad, &cfg).unwrap();
     assert_spirv_val_ok("w12_c1_kil_dead_bra_pad", &r3.spirv);
+}
+
+#[test]
+fn typed_fragment_color_outputs_uint_and_sint_validate_with_spirv_val() {
+    // Fragment shader writing RT0 (R0..R3) and RT1 (R4..R7) with integer values.
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_00FF, false);
+    let stream = build_stream(
+        fs_hdr,
+        &[
+            enc_mov32i(0, 0x0000_00FF),
+            enc_mov32i(1, 0x0000_0080),
+            enc_mov32i(2, 0x0000_0040),
+            enc_mov32i(3, 0x0000_0001),
+            enc_mov32i(4, 0xFFFF_FF80),
+            enc_mov32i(5, 0x0000_007F),
+            enc_mov32i(6, 0x0000_0000),
+            enc_mov32i(7, 0xFFFF_FFFF),
+            enc_exit(),
+        ],
+    );
+
+    let cfg_unsigned = TranslateConfig {
+        color_output_types: [ColorOutputType::Uint; MAX_COLOR_OUTPUT_TARGETS],
+        ..TranslateConfig::default()
+    };
+    let res_unsigned = translate_maxwell_to_spirv(&stream, &cfg_unsigned).unwrap();
+    assert_spirv_val_ok("w12_c2_fragment_uint_outputs", &res_unsigned.spirv);
+
+    let cfg_signed = TranslateConfig {
+        color_output_types: [ColorOutputType::Sint; MAX_COLOR_OUTPUT_TARGETS],
+        ..TranslateConfig::default()
+    };
+    let res_signed = translate_maxwell_to_spirv(&stream, &cfg_signed).unwrap();
+    assert_spirv_val_ok("w12_c2_fragment_sint_outputs", &res_signed.spirv);
+
+    let mut mixed_types = [ColorOutputType::Float; MAX_COLOR_OUTPUT_TARGETS];
+    mixed_types[0] = ColorOutputType::Uint;
+    mixed_types[1] = ColorOutputType::Sint;
+    let cfg_mixed = TranslateConfig {
+        color_output_types: mixed_types,
+        ..TranslateConfig::default()
+    };
+    let res_mixed = translate_maxwell_to_spirv(&stream, &cfg_mixed).unwrap();
+    assert_spirv_val_ok("w12_c2_fragment_mixed_uint_sint_outputs", &res_mixed.spirv);
+
+    assert_ne!(res_unsigned.cache_key, res_signed.cache_key);
+    assert_ne!(res_unsigned.cache_key, res_mixed.cache_key);
+    assert_ne!(res_signed.cache_key, res_mixed.cache_key);
 }

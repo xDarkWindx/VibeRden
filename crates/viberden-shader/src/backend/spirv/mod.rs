@@ -3,5 +3,5 @@
 pub mod emit;
 pub mod validate;
 
-pub use emit::emit_spirv;
+pub use emit::{emit_spirv, emit_spirv_with_outputs};
 pub use validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3, validate_spirv_structure};

@@ -13,12 +13,14 @@ pub mod frontend;
 pub mod header;
 pub mod ir;
 
-pub use backend::spirv::{SPIRV_MAGIC, SPIRV_VERSION_1_3, emit_spirv, validate_spirv_structure};
+pub use backend::spirv::{
+    SPIRV_MAGIC, SPIRV_VERSION_1_3, emit_spirv, emit_spirv_with_outputs, validate_spirv_structure,
+};
 pub use contract::{
-    DeviceCaps, STAGE_BINDING_STRIDE, ShaderCacheKey, ShaderError, ShaderStage,
-    ShaderUnknownOpcodePolicy, TRANSLATOR_REVISION, TranslateConfig, TranslateResult,
-    TranslateStats, cbuf_descriptor_binding, hash_spirv_words, stage_binding_base,
-    texture_2d_descriptor_binding,
+    ColorOutputType, DeviceCaps, MAX_COLOR_OUTPUT_TARGETS, STAGE_BINDING_STRIDE, ShaderCacheKey,
+    ShaderError, ShaderStage, ShaderUnknownOpcodePolicy, TRANSLATOR_REVISION, TranslateConfig,
+    TranslateResult, TranslateStats, cbuf_descriptor_binding, hash_spirv_words,
+    pack_color_output_types, stage_binding_base, texture_2d_descriptor_binding,
 };
 pub use header::{MAXWELL_HEADER_BYTES, MaxwellHeader, MaxwellSphType, PixelImap};
 pub use ir::{
@@ -53,15 +55,7 @@ pub fn translate_maxwell_parts(
     code: &[u8],
     config: &TranslateConfig,
 ) -> Result<TranslateResult, ShaderError> {
-    let cache_key = ShaderCacheKey::compute(
-        code,
-        header.stage,
-        &header.raw,
-        config.translate_policy_bits,
-        config.unknown_opcode_policy,
-        TRANSLATOR_REVISION,
-        &config.device_caps,
-    );
+    let cache_key = ShaderCacheKey::compute_for_config(code, header.stage, &header.raw, config);
     let watchdog = IrPassWatchdog::new(config.watchdog_threshold_ms);
     let mut watchdog_alerts = Vec::new();
 
@@ -82,7 +76,11 @@ pub fn translate_maxwell_parts(
     }
 
     let t_emit = Instant::now();
-    let spirv = emit_spirv(&lowered.program, &config.device_caps)?;
+    let spirv = emit_spirv_with_outputs(
+        &lowered.program,
+        &config.device_caps,
+        &config.color_output_types,
+    )?;
     validate_spirv_structure(&spirv)?;
     let emit_ms = u64::try_from(t_emit.elapsed().as_millis()).unwrap_or(u64::MAX);
     if let Some(report) = watchdog.check(cache_key, "spirv_emit", emit_ms, ir_nodes) {

@@ -138,6 +138,48 @@ impl ShaderUnknownOpcodePolicy {
     }
 }
 
+/// Maximum number of Fragment shader color output targets (`location = 0..8`).
+pub const MAX_COLOR_OUTPUT_TARGETS: usize = 8;
+
+/// Host render-target component numeric class for Fragment shader color outputs (`location = 0..8`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ColorOutputType {
+    /// Floating-point, normalized (`UNORM`/`SNORM`), or `SRGB` attachment (`vec4<f32>`).
+    #[default]
+    Float,
+    /// Unsigned integer attachment (`*_UINT`, `vec4<u32>`).
+    Uint,
+    /// Signed integer attachment (`*_SINT`, `vec4<i32>`).
+    Sint,
+}
+
+impl ColorOutputType {
+    /// Stable 2-bit numeric discriminant for deterministic cache-key packing.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Float => 0,
+            Self::Uint => 1,
+            Self::Sint => 2,
+        }
+    }
+}
+
+/// Packs 8 [`ColorOutputType`] slots into 16 low bits (2 bits per slot `0..8`), yielding `0` when
+/// all targets are [`ColorOutputType::Float`].
+#[must_use]
+pub const fn pack_color_output_types(types: &[ColorOutputType; MAX_COLOR_OUTPUT_TARGETS]) -> u64 {
+    let [t0, t1, t2, t3, t4, t5, t6, t7] = *types;
+    (t0.as_u8() as u64)
+        .wrapping_add((t1.as_u8() as u64) << 2)
+        .wrapping_add((t2.as_u8() as u64) << 4)
+        .wrapping_add((t3.as_u8() as u64) << 6)
+        .wrapping_add((t4.as_u8() as u64) << 8)
+        .wrapping_add((t5.as_u8() as u64) << 10)
+        .wrapping_add((t6.as_u8() as u64) << 12)
+        .wrapping_add((t7.as_u8() as u64) << 14)
+}
+
 /// Immutable per-translation configuration snapshot (`docs/architecture.md` §4.4, §8.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TranslateConfig {
@@ -146,6 +188,7 @@ pub struct TranslateConfig {
     pub device_caps: DeviceCaps,
     pub ir_visit_budget: u32,
     pub watchdog_threshold_ms: u64,
+    pub color_output_types: [ColorOutputType; MAX_COLOR_OUTPUT_TARGETS],
 }
 
 impl Default for TranslateConfig {
@@ -156,6 +199,7 @@ impl Default for TranslateConfig {
             device_caps: DeviceCaps::default(),
             ir_visit_budget: 65_536,
             watchdog_threshold_ms: 200,
+            color_output_types: [ColorOutputType::Float; MAX_COLOR_OUTPUT_TARGETS],
         }
     }
 }
@@ -235,9 +279,7 @@ impl Hasher256 {
 }
 
 impl ShaderCacheKey {
-    /// Computes the content-addressed cache key over all translation-affecting inputs.
-    #[must_use]
-    pub fn compute(
+    fn hash_base(
         bytecode: &[u8],
         stage: ShaderStage,
         header_bytes: &[u8],
@@ -245,7 +287,7 @@ impl ShaderCacheKey {
         unknown_opcode_policy: ShaderUnknownOpcodePolicy,
         translator_revision: u32,
         device_caps: &DeviceCaps,
-    ) -> Self {
+    ) -> Hasher256 {
         let mut hasher = Hasher256::new();
         hasher.write_bytes(bytecode);
         hasher.write_u64(u64::from(stage.as_u8()));
@@ -258,6 +300,58 @@ impl ShaderCacheKey {
         hasher.write_u64(op_pol);
         hasher.write_u64(u64::from(translator_revision));
         hasher.write_u64(device_caps.caps_bits());
+        hasher
+    }
+
+    /// Computes the content-addressed cache key over all translation-affecting inputs.
+    #[must_use]
+    pub fn compute(
+        bytecode: &[u8],
+        stage: ShaderStage,
+        header_bytes: &[u8],
+        translate_policy_bits: u64,
+        unknown_opcode_policy: ShaderUnknownOpcodePolicy,
+        translator_revision: u32,
+        device_caps: &DeviceCaps,
+    ) -> Self {
+        Self(
+            Self::hash_base(
+                bytecode,
+                stage,
+                header_bytes,
+                translate_policy_bits,
+                unknown_opcode_policy,
+                translator_revision,
+                device_caps,
+            )
+            .finish(),
+        )
+    }
+
+    /// Computes the content-addressed cache key for `config`, incorporating packed Fragment
+    /// `color_output_types` for [`ShaderStage::Fragment`] (`0` for non-Fragment stages).
+    #[must_use]
+    pub fn compute_for_config(
+        bytecode: &[u8],
+        stage: ShaderStage,
+        header_bytes: &[u8],
+        config: &TranslateConfig,
+    ) -> Self {
+        let mut hasher = Self::hash_base(
+            bytecode,
+            stage,
+            header_bytes,
+            config.translate_policy_bits,
+            config.unknown_opcode_policy,
+            TRANSLATOR_REVISION,
+            &config.device_caps,
+        );
+        let output_bits = if stage == ShaderStage::Fragment {
+            pack_color_output_types(&config.color_output_types)
+        } else {
+            0
+        };
+        hasher.write_u64(output_bits);
         Self(hasher.finish())
     }
 }
@@ -652,5 +746,71 @@ mod tests {
         assert_eq!(texture_2d_descriptor_binding(ShaderStage::Fragment, 0), 544);
         assert_eq!(texture_2d_descriptor_binding(ShaderStage::Fragment, 2), 546);
         assert_eq!(texture_2d_descriptor_binding(ShaderStage::Compute, 1), 673);
+    }
+
+    #[test]
+    fn color_output_type_packing_and_cache_key_for_config() {
+        assert_eq!(ColorOutputType::default(), ColorOutputType::Float);
+        assert_eq!(ColorOutputType::Float.as_u8(), 0);
+        assert_eq!(ColorOutputType::Uint.as_u8(), 1);
+        assert_eq!(ColorOutputType::Sint.as_u8(), 2);
+
+        let all_float = [ColorOutputType::Float; MAX_COLOR_OUTPUT_TARGETS];
+        assert_eq!(pack_color_output_types(&all_float), 0);
+
+        for slot in 0..MAX_COLOR_OUTPUT_TARGETS {
+            let mut u = all_float;
+            u[slot] = ColorOutputType::Uint;
+            let shift = u32::try_from(slot).unwrap() * 2;
+            assert_eq!(pack_color_output_types(&u), 1u64 << shift);
+
+            let mut s = all_float;
+            s[slot] = ColorOutputType::Sint;
+            assert_eq!(pack_color_output_types(&s), 2u64 << shift);
+        }
+
+        let mixed = [
+            ColorOutputType::Uint,
+            ColorOutputType::Sint,
+            ColorOutputType::Float,
+            ColorOutputType::Uint,
+            ColorOutputType::Sint,
+            ColorOutputType::Uint,
+            ColorOutputType::Float,
+            ColorOutputType::Sint,
+        ];
+        assert_eq!(
+            pack_color_output_types(&mixed),
+            1 | (2 << 2) | (1 << 6) | (2 << 8) | (1 << 10) | (2 << 14)
+        );
+
+        let code = [0x42u8; 32];
+        let hdr = [0x11u8; 80];
+        let cfg_float = TranslateConfig::default();
+        let mut cfg_unsigned = cfg_float;
+        cfg_unsigned.color_output_types[0] = ColorOutputType::Uint;
+        let mut cfg_signed = cfg_float;
+        cfg_signed.color_output_types[0] = ColorOutputType::Sint;
+
+        // Fragment stage keys MUST differ across Float / Uint / Sint.
+        let frag_float =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_float);
+        let frag_unsigned =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_unsigned);
+        let frag_signed =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_signed);
+        assert_ne!(frag_float, frag_unsigned);
+        assert_ne!(frag_float, frag_signed);
+        assert_ne!(frag_unsigned, frag_signed);
+
+        // Non-Fragment stage keys MUST be invariant to color_output_types.
+        let vert_float =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_float);
+        let vert_unsigned =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_unsigned);
+        let vert_signed =
+            ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_signed);
+        assert_eq!(vert_float, vert_unsigned);
+        assert_eq!(vert_float, vert_signed);
     }
 }

@@ -1084,13 +1084,15 @@ impl LowerCtx<'_> {
         let deriv_reg = reg_field(raw, 20);
         let coord_u = self.read_f32(coord_reg);
         let coord_v = self.read_f32(coord_reg.saturating_add(1));
+        // Maxwell SM_53 TXD packs 2D derivatives interleaved per coordinate axis:
+        // r+0 = ds/dx, r+1 = ds/dy, r+2 = dt/dx, r+3 = dt/dy -> dPdx=(r+0, r+2), dPdy=(r+1, r+3).
         let grad = Inst::SampleTex2dGrad {
             cbuf_byte_offset,
             coord_u,
             coord_v,
             ddx_x: self.read_f32(deriv_reg),
-            ddx_y: self.read_f32(deriv_reg.saturating_add(1)),
-            ddy_x: self.read_f32(deriv_reg.saturating_add(2)),
+            ddx_y: self.read_f32(deriv_reg.saturating_add(2)),
+            ddy_x: self.read_f32(deriv_reg.saturating_add(1)),
             ddy_y: self.read_f32(deriv_reg.saturating_add(3)),
         };
         let sample = self.emit(Some(IrType::Vec4F32), grad);
@@ -3391,6 +3393,11 @@ mod tests {
     #[test]
     fn stage2_txd_txq_variants_and_fail_closed() {
         // TXD 2D with mask=0xB (R, G, A -> 3 extracts), cbuf_offset=5 -> byte_offset=20.
+        // Load 4 distinct f32 constants into R4..R7 (ds/dx=1.0, ds/dy=2.0, dt/dx=3.0, dt/dy=4.0)
+        // and verify Maxwell SM_53 interleaved Jacobian mapping: dPdx=(R4,R6), dPdy=(R5,R7).
+        let mov32i = |dst: u64, bits: u32| {
+            (0x0100u64 << 48) | (u64::from(bits) << 20) | PT | (0xFu64 << 12) | dst
+        };
         let txd_2d = (0xDE00u64 << 48)
             | (7u64 << 51) // sparse_pred = PT
             | (5u64 << 36) // cbuf_offset = 20
@@ -3399,17 +3406,52 @@ mod tests {
             | (4u64 << 20)
             | PT
             | (2u64 << 8);
-        let tx = lower_fs(&[txd_2d, EXIT]).unwrap();
-        assert!(tx.iter().any(|i| matches!(
-            i,
-            Inst::SampleTex2dGrad {
-                cbuf_byte_offset: 20,
-                ..
+        let nodes = lower_fs_nodes(&[
+            mov32i(4, 1.0f32.to_bits()),
+            mov32i(5, 2.0f32.to_bits()),
+            mov32i(6, 3.0f32.to_bits()),
+            mov32i(7, 4.0f32.to_bits()),
+            txd_2d,
+            EXIT,
+        ]);
+        let resolve_f32_bits = |id: crate::ir::ValueId| -> u32 {
+            let mut cur = id;
+            loop {
+                let (_, inst) = nodes.iter().find(|(nid, _)| *nid == cur).unwrap();
+                match inst {
+                    Inst::ConstF32(bits) | Inst::ConstU32(bits) => return *bits,
+                    Inst::BitcastU32ToF32(src) | Inst::BitcastF32ToU32(src) => cur = *src,
+                    other => panic!("unexpected gradient source inst: {other:?}"),
+                }
             }
-        )));
+        };
+        let grad_ids = nodes
+            .iter()
+            .find_map(|(_, i)| match *i {
+                Inst::SampleTex2dGrad {
+                    cbuf_byte_offset: 20,
+                    ddx_x,
+                    ddx_y,
+                    ddy_x,
+                    ddy_y,
+                    ..
+                } => Some([ddx_x, ddx_y, ddy_x, ddy_y]),
+                _ => None,
+            })
+            .expect("expected SampleTex2dGrad at cbuf_byte_offset 20");
         assert_eq!(
-            tx.iter()
-                .filter(|i| matches!(i, Inst::Vec4ExtractF32 { .. }))
+            grad_ids.map(resolve_f32_bits),
+            [
+                1.0f32.to_bits(),
+                3.0f32.to_bits(),
+                2.0f32.to_bits(),
+                4.0f32.to_bits(),
+            ]
+        );
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|(_, i)| matches!(i, Inst::Vec4ExtractF32 { .. }))
                 .count(),
             3
         );

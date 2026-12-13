@@ -14,14 +14,13 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::ExitCode;
 use std::rc::Rc;
-#[cfg(feature = "dynarmic")]
-use std::sync::Arc;
-use std::sync::{RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 
 use viberden_cpu_interp::InterpA64;
 use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
+use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, MaxwellChannelExecutor};
 use viberden_hos::homebrew::{
     DEFAULT_ARGV, EXIT_TRAMPOLINE_PAGE_SIZE, HomebrewBootConfig, HomebrewBootPlan,
     compute_required_code_region_size, exit_trampoline_bytes, plan_homebrew_boot,
@@ -48,6 +47,9 @@ use viberden_hos::runner::{
 };
 use viberden_hos::scheduler::ThreadCreateParams;
 use viberden_hos::services::hid::HID_SHARED_MEMORY_SIZE;
+use viberden_hos::services::nvdrv::{
+    NvDrvState, NvGpuAsView, NvGpuChannelBackend, NvResult, SyncpointTable,
+};
 use viberden_hos::services::sd_fs::{MemorySdFs, VirtualSdFs};
 use viberden_hos::services::time::TIME_SHARED_MEMORY_SIZE;
 use viberden_hos::services::{HEADLESS_BUFFER_QUEUE_MODE, ServiceSet, register_default_services};
@@ -68,9 +70,9 @@ use viberden_memory_model::{
 };
 use viberden_policy::{MemoryLayoutMode, PolicyId, PolicyOrigin, PolicyProblem, PolicySet};
 use viberden_types::{
-    ByteLen, CpuCore, CpuEnv, CpuMemoryFault, DataCacheOp, GUEST_PAGE_MASK, GUEST_PAGE_SIZE,
-    GuestPAddr, GuestVAddr, InstructionCacheOp, KernelObjectHandle, MappingEpoch, Platform,
-    TitleId, WriterId,
+    ByteLen, ChannelHandle, CpuCore, CpuEnv, CpuMemoryFault, DataCacheOp, GUEST_PAGE_MASK,
+    GUEST_PAGE_SIZE, GpuVAddr, GuestPAddr, GuestVAddr, InstructionCacheOp, KernelObjectHandle,
+    MappingEpoch, Platform, TitleId, WorkSeq, WriterId,
 };
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_types::{CpuContext, HaltReason, InterruptMask};
@@ -104,8 +106,13 @@ const FASTMEM_ALIGN_MASK: u64 = FASTMEM_ALIGN_BYTES - 1;
 const GUEST_ADDRESS_SPACE_BITS: u32 = 39;
 /// Per-writer FIFO capacity in `CpuWriteLogBank` (sufficient for a full 10k-tick quantum).
 const WRITE_LOG_CAPACITY_PER_WRITER: usize = 65_536;
-/// Maximum concurrent writers registered in `HostMemory` (`CpuCore(0)` + `HleService(0)`).
+/// Maximum concurrent writers registered in `HostMemory` (`CpuCore(0)` + `HleService(0)` +
+/// `HleService(1)` for synchronous Maxwell GPU execution).
 const WRITE_LOG_MAX_WRITERS: usize = 4;
+/// Dedicated `HostMemory` writer ID for synchronous Maxwell GPU command execution (`Wave 7`).
+const GPU_WRITER_ID: WriterId = WriterId::HleService(1);
+/// Maximum concurrent Maxwell GPU channels tracked per session (prevents guest OOM).
+const MAX_GPU_CHANNELS: usize = 64;
 /// Default `sm:` named port session limit.
 const SM_MAX_SESSIONS: u32 = 64;
 /// Main thread default priority (`44`, matching standard Horizon homebrew).
@@ -699,8 +706,8 @@ impl GuestRunnerEnv for HostRunnerEnv<'_> {
     }
 }
 
-/// Allocates a [`CliHostMemory`] and registers both `WriterId::CpuCore(0)` and
-/// `WriterId::HleService(0)`.
+/// Allocates a [`CliHostMemory`] and registers `WriterId::CpuCore(0)`, `WriterId::HleService(0)`,
+/// and `WriterId::HleService(1)` (GPU backend).
 fn create_host_memory(dram_bytes: u64) -> Result<CliHostMemory, String> {
     let host_page_size =
         probe_host_page_size().map_err(|err| format!("failed to probe host page size: {err}"))?;
@@ -723,6 +730,8 @@ fn create_host_memory(dram_bytes: u64) -> Result<CliHostMemory, String> {
         .map_err(|err| format!("failed to register CpuCore(0) writer: {err}"))?;
     host.register_writer(WriterId::HleService(0))
         .map_err(|err| format!("failed to register HleService(0) writer: {err}"))?;
+    host.register_writer(GPU_WRITER_ID)
+        .map_err(|err| format!("failed to register HleService(1) GPU writer: {err}"))?;
     Ok(host)
 }
 
@@ -759,10 +768,12 @@ fn create_host_memory_with_fastmem(dram_bytes: u64) -> Result<CliHostMemory, Str
         .map_err(|err| format!("failed to register CpuCore(0) writer: {err}"))?;
     host.register_writer(WriterId::HleService(0))
         .map_err(|err| format!("failed to register HleService(0) writer: {err}"))?;
+    host.register_writer(GPU_WRITER_ID)
+        .map_err(|err| format!("failed to register HleService(1) GPU writer: {err}"))?;
     Ok(host)
 }
 
-/// Cleanly drains pending writes, unregisters both writers, and closes `HostMemory` admission.
+/// Cleanly drains pending writes, unregisters all writers, and closes `HostMemory` admission.
 fn teardown_host_memory(host: &CliHostMemory) -> Result<(), String> {
     let _ = host
         .drain_write_log(|_| ControlFlow::Continue(()))
@@ -771,8 +782,263 @@ fn teardown_host_memory(host: &CliHostMemory) -> Result<(), String> {
         .map_err(|err| format!("failed to unregister CpuCore(0) writer: {err}"))?;
     host.unregister_writer(WriterId::HleService(0))
         .map_err(|err| format!("failed to unregister HleService(0) writer: {err}"))?;
+    host.unregister_writer(GPU_WRITER_ID)
+        .map_err(|err| format!("failed to unregister HleService(1) GPU writer: {err}"))?;
     host.begin_shutdown();
     host.drain_and_close();
+    Ok(())
+}
+
+/// Maps a [`GpuExecError`] returned by [`MaxwellChannelExecutor`] to a fail-closed [`NvResult`].
+const fn map_gpu_exec_error(err: GpuExecError) -> NvResult {
+    match err {
+        GpuExecError::UnsupportedOp { .. } => NvResult::NotImplemented,
+        GpuExecError::UnmappedGpuVa { .. } => NvResult::InvalidAddress,
+        GpuExecError::LimitExceeded { .. } => NvResult::InsufficientMemory,
+        GpuExecError::Front(_) | GpuExecError::InvalidSurface(_) => NvResult::BadValue,
+    }
+}
+
+/// Stack-local [`GpuMemoryBus`] bridging [`NvGpuAsView`] GPU VA translations and [`SyncpointTable`]
+/// to one or more [`CliHostMemory`] instances under `WriterId::HleService(1)`.
+struct CliGpuMemoryBus<'a> {
+    guards: Vec<HostMemoryAccessGuard<'a, PublishedTranslator, NoopProducerLander>>,
+    as_space: &'a NvGpuAsView<'a>,
+    syncpoints: &'a mut SyncpointTable,
+    gpu_time_ns: u64,
+}
+
+impl GpuMemoryBus for CliGpuMemoryBus<'_> {
+    fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+        let total_len = ByteLen::new(u64::try_from(dst.len()).unwrap_or(u64::MAX));
+        let Some(primary) = self.guards.first_mut() else {
+            return Err(GpuExecError::UnmappedGpuVa {
+                gpu_va,
+                len: total_len,
+            });
+        };
+        let mut cur_gpu_va = gpu_va.get();
+        let mut remaining = dst;
+        while !remaining.is_empty() {
+            let rem_u64 =
+                u64::try_from(remaining.len()).map_err(|_| GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: total_len,
+                })?;
+            let Some((guest_va, chunk_u64)) = self.as_space.translate_gpu_va(cur_gpu_va, rem_u64)
+            else {
+                return Err(GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(rem_u64),
+                });
+            };
+            let chunk_len =
+                usize::try_from(chunk_u64).map_err(|_| GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(rem_u64),
+                })?;
+            let Some((head, tail)) = remaining.split_at_mut_checked(chunk_len) else {
+                return Err(GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(rem_u64),
+                });
+            };
+            if head.is_empty() {
+                return Err(GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(rem_u64),
+                });
+            }
+            primary
+                .read_bytes(guest_va, head)
+                .map_err(|_| GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(chunk_u64),
+                })?;
+            cur_gpu_va = cur_gpu_va
+                .checked_add(chunk_u64)
+                .ok_or(GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(rem_u64),
+                })?;
+            remaining = tail;
+        }
+        Ok(())
+    }
+
+    fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+        let total_len = ByteLen::new(u64::try_from(src.len()).unwrap_or(u64::MAX));
+        if self.guards.is_empty() {
+            return Err(GpuExecError::UnmappedGpuVa {
+                gpu_va,
+                len: total_len,
+            });
+        }
+        let mut cur_gpu_va = gpu_va.get();
+        let mut remaining = src;
+        while !remaining.is_empty() {
+            let rem_u64 =
+                u64::try_from(remaining.len()).map_err(|_| GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: total_len,
+                })?;
+            let Some((guest_va, chunk_u64)) = self.as_space.translate_gpu_va(cur_gpu_va, rem_u64)
+            else {
+                return Err(GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(rem_u64),
+                });
+            };
+            let chunk_len =
+                usize::try_from(chunk_u64).map_err(|_| GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(rem_u64),
+                })?;
+            let Some((head, tail)) = remaining.split_at_checked(chunk_len) else {
+                return Err(GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(rem_u64),
+                });
+            };
+            if head.is_empty() {
+                return Err(GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(rem_u64),
+                });
+            }
+            for guard in &mut self.guards {
+                guard
+                    .write_bytes(guest_va, GPU_WRITER_ID, head)
+                    .map_err(|_| GpuExecError::UnmappedGpuVa {
+                        gpu_va: GpuVAddr::new(cur_gpu_va),
+                        len: ByteLen::new(chunk_u64),
+                    })?;
+            }
+            cur_gpu_va = cur_gpu_va
+                .checked_add(chunk_u64)
+                .ok_or(GpuExecError::UnmappedGpuVa {
+                    gpu_va: GpuVAddr::new(cur_gpu_va),
+                    len: ByteLen::new(rem_u64),
+                })?;
+            remaining = tail;
+        }
+        Ok(())
+    }
+
+    fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+        self.syncpoints
+            .increment_sync(id, 1)
+            .map(|_| ())
+            .ok_or(GpuExecError::InvalidSurface("syncpoint id out of range"))
+    }
+
+    fn timestamp_ns(&self) -> u64 {
+        self.gpu_time_ns
+    }
+}
+
+/// Concrete Phase 1 `nvdrv` GPU command-channel backend backed by [`MaxwellChannelExecutor`]
+/// and one or more [`CliHostMemory`] instances (1 host in `GuestMachine`, 2 mirrored hosts in
+/// `VerifySession`).
+///
+/// # Preconditions (`Wave 7C [D1]`)
+/// Phase 1 executes single-threaded and non-reentrantly: each call to
+/// [`NvGpuChannelBackend::read_guest_bytes`] or [`NvGpuChannelBackend::submit_gpfifo`] opens a
+/// short-lived `WriterId::HleService(1)` producer view on each [`CliHostMemory`] and drops it
+/// before returning, guaranteeing no concurrent `HleService(1)` producer views exist.
+struct CliMaxwellGpuBackend {
+    hosts: Vec<Arc<CliHostMemory>>,
+    executors: BTreeMap<i32, MaxwellChannelExecutor>,
+    next_work_seq: u64,
+}
+
+impl CliMaxwellGpuBackend {
+    fn new(hosts: Vec<Arc<CliHostMemory>>) -> Result<Self, String> {
+        if hosts.is_empty() {
+            return Err(String::from(
+                "CliMaxwellGpuBackend requires at least one HostMemory",
+            ));
+        }
+        Ok(Self {
+            hosts,
+            executors: BTreeMap::new(),
+            next_work_seq: 0,
+        })
+    }
+}
+
+impl NvGpuChannelBackend for CliMaxwellGpuBackend {
+    fn submit_gpfifo(
+        &mut self,
+        channel_fd: i32,
+        entries: &[u64],
+        as_space: &NvGpuAsView<'_>,
+        syncpoints: &mut SyncpointTable,
+        gpu_time_ns: u64,
+    ) -> NvResult {
+        if !self.executors.contains_key(&channel_fd) {
+            if self.executors.len() >= MAX_GPU_CHANNELS {
+                return NvResult::InsufficientMemory;
+            }
+            let Ok(channel_index) = u32::try_from(channel_fd) else {
+                return NvResult::BadValue;
+            };
+            let Some(channel_handle) = ChannelHandle::from_raw_parts(channel_index, 1) else {
+                return NvResult::BadValue;
+            };
+            let Ok(executor) = MaxwellChannelExecutor::with_defaults(channel_handle) else {
+                return NvResult::InvalidState;
+            };
+            let _ = self.executors.insert(channel_fd, executor);
+        }
+
+        let mut guards = Vec::with_capacity(self.hosts.len());
+        for host in &self.hosts {
+            let Ok(guard) = host.open_producer_view(GPU_WRITER_ID) else {
+                return NvResult::InvalidState;
+            };
+            guards.push(guard);
+        }
+
+        let Some(executor) = self.executors.get_mut(&channel_fd) else {
+            return NvResult::InvalidState;
+        };
+        let work_seq = WorkSeq::new(self.next_work_seq);
+        self.next_work_seq = self.next_work_seq.saturating_add(1);
+        let mut bus = CliGpuMemoryBus {
+            guards,
+            as_space,
+            syncpoints,
+            gpu_time_ns,
+        };
+        match executor.submit_gpfifo(work_seq, entries, &mut bus) {
+            Ok(_stats) => NvResult::Success,
+            Err(err) => map_gpu_exec_error(err),
+        }
+    }
+
+    fn read_guest_bytes(&mut self, va: GuestVAddr, dst: &mut [u8]) -> Result<(), NvResult> {
+        let primary = self.hosts.first().ok_or(NvResult::InvalidState)?;
+        let mut guard = primary
+            .open_producer_view(GPU_WRITER_ID)
+            .map_err(|_| NvResult::InvalidState)?;
+        guard
+            .read_bytes(va, dst)
+            .map_err(|_| NvResult::InvalidAddress)
+    }
+}
+
+/// Attaches a [`CliMaxwellGpuBackend`] to `nvdrv_state` for synchronous Maxwell I2M, DMA, and
+/// Fermi 2D execution.
+fn attach_maxwell_gpu_backend(
+    nvdrv_state: &Arc<Mutex<NvDrvState>>,
+    hosts: Vec<Arc<CliHostMemory>>,
+) -> Result<(), String> {
+    let backend = CliMaxwellGpuBackend::new(hosts)?;
+    let mut guard = nvdrv_state
+        .lock()
+        .map_err(|_| String::from("nvdrv_state mutex poisoned while attaching GPU backend"))?;
+    guard.attach_gpu_backend(Box::new(backend));
     Ok(())
 }
 
@@ -782,6 +1048,7 @@ struct BootedGuest {
     ipc: IpcRouter,
     main_thread: KernelObjectHandle,
     plan: HomebrewBootPlan,
+    nvdrv_state: Arc<Mutex<NvDrvState>>,
     #[cfg(test)]
     hid_shmem_paddr: GuestPAddr,
     #[cfg(test)]
@@ -1127,7 +1394,8 @@ type BootServicesInit = (
     IpcRouter,
     GuestPAddr,
     GuestPAddr,
-    std::sync::Arc<std::sync::Mutex<viberden_hos::services::ViState>>,
+    Arc<Mutex<viberden_hos::services::ViState>>,
+    Arc<Mutex<NvDrvState>>,
 );
 
 fn init_boot_services_and_shmem<P: MappingPublisher>(
@@ -1182,7 +1450,13 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
         .write_physical(time_paddr, &time_shmem_image, WriterId::HleService(0))
         .map_err(|err| format!("failed to initialize time shared memory: {err}"))?;
 
-    Ok((ipc, hid_paddr, time_paddr, service_set.vi_state()))
+    Ok((
+        ipc,
+        hid_paddr,
+        time_paddr,
+        service_set.vi_state(),
+        service_set.nvdrv_state(),
+    ))
 }
 
 /// Boots an NRO image into a single authoritative `KernelState` + `IpcRouter` + `ServiceSet`,
@@ -1205,7 +1479,7 @@ fn boot_nro_guest<P: MappingPublisher>(
     let (mut kernel, main_thread, plan) =
         create_boot_kernel_and_main_thread(&image, platform, dram_layout, dram_bytes, &boot_cfg)?;
     map_boot_segments_and_regions(&mut kernel, publisher, &image, raw_nro, &boot_cfg, &plan)?;
-    let (ipc, hid_shmem_paddr, time_shmem_paddr, vi_state) =
+    let (ipc, hid_shmem_paddr, time_shmem_paddr, vi_state, nvdrv_state) =
         init_boot_services_and_shmem(&mut kernel, publisher, sd_fs)?;
     #[cfg(not(test))]
     let _ = (hid_shmem_paddr, time_shmem_paddr, vi_state);
@@ -1215,6 +1489,7 @@ fn boot_nro_guest<P: MappingPublisher>(
         ipc,
         main_thread,
         plan,
+        nvdrv_state,
         #[cfg(test)]
         hid_shmem_paddr,
         #[cfg(test)]
@@ -1283,7 +1558,7 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
     reason = "binds host memory, guest boot params, overshoot guard, and core factory explicitly"
 )]
 fn execute_single_cpu_on_host<'a, C>(
-    host: &'a CliHostMemory,
+    host: &'a Arc<CliHostMemory>,
     raw_nro: &[u8],
     platform: Platform,
     dram_layout: DramLayout,
@@ -1296,7 +1571,7 @@ fn execute_single_cpu_on_host<'a, C>(
 where
     C: CpuCore<HostRunnerEnv<'a>>,
 {
-    let mut publisher = HostMappingPublisher::new(host);
+    let mut publisher = HostMappingPublisher::new(host.as_ref());
     let dram_bytes = host.device_memory().len().get();
     let booted = boot_nro_guest(
         raw_nro,
@@ -1307,12 +1582,17 @@ where
         sd_fs,
         &mut publisher,
     )?;
+    attach_maxwell_gpu_backend(&booted.nvdrv_state, vec![Arc::clone(host)])?;
     let platform_facts = booted.kernel.platform();
     let core = make_core(platform_facts)?;
     let write_log_error = Rc::new(RefCell::new(None));
     let report = {
-        let env = HostRunnerEnv::new(host, platform_facts.cntfrq_hz, Rc::clone(&write_log_error))
-            .map_err(|err| format!("failed to open HostRunnerEnv: {err}"))?;
+        let env = HostRunnerEnv::new(
+            host.as_ref(),
+            platform_facts.cntfrq_hz,
+            Rc::clone(&write_log_error),
+        )
+        .map_err(|err| format!("failed to open HostRunnerEnv: {err}"))?;
         let mut machine = GuestMachine::new(
             core,
             env,
@@ -1343,9 +1623,9 @@ where
 
 fn run_with_single_host<F>(dram_bytes: u64, f: F) -> Result<RunReport, String>
 where
-    F: for<'a> FnOnce(&'a CliHostMemory) -> Result<RunReport, String>,
+    F: for<'a> FnOnce(&'a Arc<CliHostMemory>) -> Result<RunReport, String>,
 {
-    let host = create_host_memory(dram_bytes)?;
+    let host = Arc::new(create_host_memory(dram_bytes)?);
     let run_result = f(&host);
     let teardown_result = teardown_host_memory(&host);
     match (run_result, teardown_result) {
@@ -1358,9 +1638,9 @@ where
 #[cfg(feature = "dynarmic")]
 fn run_with_single_host_fastmem<F>(dram_bytes: u64, f: F) -> Result<RunReport, String>
 where
-    F: for<'a> FnOnce(&'a CliHostMemory) -> Result<RunReport, String>,
+    F: for<'a> FnOnce(&'a Arc<CliHostMemory>) -> Result<RunReport, String>,
 {
-    let host = create_host_memory_with_fastmem(dram_bytes)?;
+    let host = Arc::new(create_host_memory_with_fastmem(dram_bytes)?);
     let run_result = f(&host);
     let teardown_result = teardown_host_memory(&host);
     match (run_result, teardown_result) {
@@ -2298,8 +2578,8 @@ where
     reason = "binds both HostMemory instances, guest boot params, and dual-core factory explicitly"
 )]
 fn execute_verify_dual_cpu_on_hosts<'h, R, C>(
-    host_a: &'h CliHostMemory,
-    host_b: &'h CliHostMemory,
+    host_a: &'h Arc<CliHostMemory>,
+    host_b: &'h Arc<CliHostMemory>,
     raw_nro: &[u8],
     platform: Platform,
     dram_layout: DramLayout,
@@ -2312,7 +2592,7 @@ where
     R: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
     C: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
 {
-    let mut publisher = MirroringPublisher::new(host_a, host_b);
+    let mut publisher = MirroringPublisher::new(host_a.as_ref(), host_b.as_ref());
     let dram_bytes = host_a
         .device_memory()
         .len()
@@ -2327,11 +2607,15 @@ where
         sd_fs,
         &mut publisher,
     )?;
+    attach_maxwell_gpu_backend(
+        &booted.nvdrv_state,
+        vec![Arc::clone(host_a), Arc::clone(host_b)],
+    )?;
     let platform_facts = booted.kernel.platform();
     let (ref_core, cand_core) = make_cores(platform_facts)?;
-    let cpu_a = HostCpuMemoryAdapter::new(host_a, 0, 0, platform_facts.cntfrq_hz)
+    let cpu_a = HostCpuMemoryAdapter::new(host_a.as_ref(), 0, 0, platform_facts.cntfrq_hz)
         .map_err(|err| format!("failed to open ref CpuEnv: {err}"))?;
-    let cpu_b = HostCpuMemoryAdapter::new(host_b, 0, 0, platform_facts.cntfrq_hz)
+    let cpu_b = HostCpuMemoryAdapter::new(host_b.as_ref(), 0, 0, platform_facts.cntfrq_hz)
         .map_err(|err| format!("failed to open cand CpuEnv: {err}"))?;
     let hle_a = host_a
         .open_producer_view(WriterId::HleService(0))
@@ -2359,8 +2643,8 @@ where
         },
     );
     let mut session = VerifySession {
-        host_a,
-        host_b,
+        host_a: host_a.as_ref(),
+        host_b: host_b.as_ref(),
         publisher,
         kernel: booted.kernel,
         ipc: booted.ipc,
@@ -2384,11 +2668,14 @@ where
 #[cfg(any(test, feature = "dynarmic"))]
 fn run_with_dual_hosts<F>(dram_bytes: u64, f: F) -> Result<VerifyOutcome, String>
 where
-    F: for<'h> FnOnce(&'h CliHostMemory, &'h CliHostMemory) -> Result<VerifyOutcome, String>,
+    F: for<'h> FnOnce(
+        &'h Arc<CliHostMemory>,
+        &'h Arc<CliHostMemory>,
+    ) -> Result<VerifyOutcome, String>,
 {
-    let host_a = create_host_memory(dram_bytes)?;
+    let host_a = Arc::new(create_host_memory(dram_bytes)?);
     let host_b = match create_host_memory(dram_bytes) {
-        Ok(h) => h,
+        Ok(h) => Arc::new(h),
         Err(err) => {
             let _ = teardown_host_memory(&host_a);
             return Err(err);
@@ -6461,5 +6748,1330 @@ mod tests {
         }
         teardown_host_memory(&host_a).unwrap();
         teardown_host_memory(&host_b).unwrap();
+    }
+
+    fn make_nv_ioctl(group: u8, cmd: u8, len: u16, is_in: bool, is_out: bool) -> u32 {
+        u32::from(cmd)
+            | (u32::from(group) << 8)
+            | (u32::from(len & 0x3FFF) << 16)
+            | (if is_in { 1u32 << 30 } else { 0 })
+            | (if is_out { 1u32 << 31 } else { 0 })
+    }
+
+    fn push_maxwell_one(words: &mut Vec<u32>, subch: u8, method: u16, val: u32) {
+        use viberden_hw_spec::maxwell::{MethodHeader, SubmissionMode};
+        words.push(
+            MethodHeader {
+                mode: SubmissionMode::Increasing,
+                subchannel: subch,
+                method,
+                arg_or_count: 1,
+            }
+            .encode()
+            .unwrap(),
+        );
+        words.push(val);
+    }
+
+    fn make_gpfifo_word(addr: u64, word_count: usize) -> u64 {
+        use viberden_hw_spec::maxwell::GpfifoEntry;
+        use viberden_types::{GpuVAddr, WordCount};
+        GpfifoEntry {
+            addr: GpuVAddr::new(addr),
+            allow_flush: false,
+            is_push_buffer: false,
+            word_count: WordCount::new(u64::try_from(word_count).unwrap()),
+            sync: false,
+        }
+        .encode()
+        .unwrap()
+    }
+
+    fn build_nv_cmif_req(
+        copy_handles: &[u32],
+        a_bufs: &[(u64, u64)],
+        b_bufs: &[(u64, u64)],
+        cmd_id: u32,
+        raw: &[u8],
+    ) -> [u8; viberden_hos::ipc::wire::IPC_BUFFER_SIZE] {
+        use viberden_hos::ipc::wire::{BufferDescriptorABW, CMIF_IN_MAGIC, IPC_BUFFER_SIZE};
+        let mut buf = [0u8; IPC_BUFFER_SIZE];
+        let mut words: Vec<u32> = Vec::with_capacity(64);
+        let w0 = 4u32
+            | (u32::try_from(a_bufs.len()).unwrap() << 20)
+            | (u32::try_from(b_bufs.len()).unwrap() << 24);
+        words.push(w0);
+        words.push(0); // patched below with raw_words + has_handle_desc
+        if !copy_handles.is_empty() {
+            words.push(u32::try_from(copy_handles.len()).unwrap() << 1);
+            words.extend_from_slice(copy_handles);
+        }
+        for &(addr, size) in a_bufs {
+            words.extend_from_slice(
+                &BufferDescriptorABW {
+                    address: addr,
+                    size,
+                    flags: 0,
+                }
+                .encode(),
+            );
+        }
+        for &(addr, size) in b_bufs {
+            words.extend_from_slice(
+                &BufferDescriptorABW {
+                    address: addr,
+                    size,
+                    flags: 0,
+                }
+                .encode(),
+            );
+        }
+        let pre_pad = (4 - (words.len() % 4)) % 4;
+        words.resize(words.len() + pre_pad, 0);
+        words.push(CMIF_IN_MAGIC);
+        words.push(0);
+        words.push(cmd_id);
+        words.push(0);
+        let raw_words_len = raw.len().div_ceil(4);
+        for chunk in raw.chunks(4) {
+            let mut w = [0u8; 4];
+            w[..chunk.len()].copy_from_slice(chunk);
+            words.push(u32::from_le_bytes(w));
+        }
+        let post_pad = 4 - pre_pad;
+        words.resize(words.len() + post_pad, 0);
+        let total_raw_words = u32::try_from(pre_pad + 4 + raw_words_len + post_pad).unwrap();
+        let has_handle_bit = if copy_handles.is_empty() {
+            0
+        } else {
+            1u32 << 31
+        };
+        words[1] = total_raw_words | has_handle_bit;
+        for (idx, &w) in words.iter().enumerate() {
+            let off = idx * 4;
+            buf[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        buf
+    }
+
+    fn parse_cmif_resp_raw_out(resp: &[u8]) -> (u32, &[u8]) {
+        use viberden_hos::ipc::wire::CMIF_OUT_MAGIC;
+        let sfco_off = (0..resp.len())
+            .step_by(4)
+            .find(|&off| {
+                off + 16 <= resp.len()
+                    && u32::from_le_bytes(resp[off..off + 4].try_into().unwrap()) == CMIF_OUT_MAGIC
+            })
+            .unwrap();
+        let rc = u32::from_le_bytes(resp[sfco_off + 8..sfco_off + 12].try_into().unwrap());
+        (rc, &resp[sfco_off + 16..])
+    }
+
+    struct SingleHostOps<'a, 'h> {
+        publisher: &'a mut super::HostMappingPublisher<'h>,
+    }
+
+    impl viberden_hos::svc_abi::SvcHostOps for SingleHostOps<'_, '_> {
+        type Error = viberden_hos::runner::RunnerError;
+        fn alloc_physical(&mut self, len: ByteLen) -> Option<viberden_types::GuestPAddr> {
+            viberden_hos::runner::MappingPublisher::alloc_physical(self.publisher, len)
+        }
+        fn zero_physical(
+            &mut self,
+            paddr: viberden_types::GuestPAddr,
+            len: ByteLen,
+            kind: viberden_memory_model::KernelZeroKind,
+        ) -> Result<
+            viberden_hos::page_table::ZeroedPhysicalReceipt,
+            viberden_hos::runner::RunnerError,
+        > {
+            viberden_hos::runner::MappingPublisher::zero_physical(self.publisher, paddr, len, kind)
+        }
+        fn publish_batch(
+            &mut self,
+            batch: &viberden_hos::published_table::MappingChangeBatch,
+        ) -> Result<(), viberden_hos::runner::RunnerError> {
+            viberden_hos::runner::MappingPublisher::publish_batch(self.publisher, batch)
+        }
+        fn write_physical(
+            &mut self,
+            paddr: viberden_types::GuestPAddr,
+            bytes: &[u8],
+            writer: WriterId,
+        ) -> Result<(), viberden_hos::runner::RunnerError> {
+            viberden_hos::runner::MappingPublisher::write_physical(
+                self.publisher,
+                paddr,
+                bytes,
+                writer,
+            )
+        }
+        fn invalidate_icache_range(
+            &mut self,
+            _va: GuestVAddr,
+            _len: ByteLen,
+        ) -> Result<(), viberden_hos::runner::RunnerError> {
+            Ok(())
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end nvdrv IPC + mirrored HostMemory + Maxwell I2M/semaphore/syncpoint test"
+    )]
+    #[test]
+    fn cli_maxwell_gpu_backend_e2e_i2m_semaphore_syncpoint_mirror_and_kickoff() {
+        use std::sync::Arc;
+        use viberden_hos::ipc::IpcBridge;
+        use viberden_hos::ipc::wire::IPC_BUFFER_SIZE;
+        use viberden_hos::memory_types::{MemoryPermission, MemoryState};
+        use viberden_hos::services::nvdrv::NvResult;
+        use viberden_hos::svc::SvcId;
+        use viberden_hw_spec::maxwell::{
+            MaxwellEngineClass, MethodHeader, SubmissionMode, i2m_reg, puller_method,
+        };
+        use viberden_memory_model::GuestMemoryAccess;
+
+        // Empty host list fails closed.
+        assert!(super::CliMaxwellGpuBackend::new(Vec::new()).is_err());
+
+        let nro_bytes = build_full_exercise_nro();
+        let host_a = Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        let host_b = Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+
+        {
+            let mut publisher = super::MirroringPublisher::new(host_a.as_ref(), host_b.as_ref());
+            let mut booted = boot_nro_guest(
+                &nro_bytes,
+                Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
+                None,
+                Box::new(MemorySdFs::new()),
+                &mut publisher,
+            )
+            .unwrap();
+            // Advance system tick to 19_200_000 (1.0 s on Switch 1 -> gpu_time_ns == 1_000_000_000).
+            let _ = booted.kernel.advance_ticks(19_200_000);
+            super::attach_maxwell_gpu_backend(
+                &booted.nvdrv_state,
+                vec![Arc::clone(&host_a), Arc::clone(&host_b)],
+            )
+            .unwrap();
+
+            // Map 6 guest pages (5 GPU pages + 1 IPC scratch page) in both hosts.
+            let base_va =
+                booted.plan.stack_base_va.get() + booted.plan.stack_size.get() + 0x10_0000;
+            let pb_va0 = GuestVAddr::new(base_va);
+            let pb_va1 = GuestVAddr::new(base_va + 0x1000);
+            let dst_va0 = GuestVAddr::new(base_va + 0x2000);
+            let dst_va1 = GuestVAddr::new(base_va + 0x3000);
+            let misc_va = GuestVAddr::new(base_va + 0x4000);
+            let scratch_va = GuestVAddr::new(base_va + 0x5000);
+            super::map_fresh_region(
+                &mut booted.kernel,
+                &mut publisher,
+                pb_va0,
+                ByteLen::new(0x6000),
+                MemoryState::Normal,
+                MemoryPermission::READ_WRITE,
+                None,
+            )
+            .unwrap();
+
+            let tls_va = booted.plan.tls_va;
+            let a_addr = scratch_va.get();
+            let inline_addr = scratch_va.get() + 0x400;
+            let b_addr = scratch_va.get() + 0x800;
+
+            let nv_obj = booted.kernel.create_ipc_session("nvdrv").unwrap();
+            let nv_gh = booted.kernel.insert_ipc_handle(nv_obj).unwrap().raw();
+            booted.ipc.attach_port_session(nv_obj, "nvdrv").unwrap();
+            let tmem_obj = booted.kernel.create_event_object(false).unwrap();
+            let tmem_gh = booted.kernel.insert_ipc_handle(tmem_obj).unwrap().raw();
+
+            let mut hle_a = host_a.open_producer_view(WriterId::HleService(0)).unwrap();
+            let mut hle_b = host_b.open_producer_view(WriterId::HleService(0)).unwrap();
+            let mut mir_mem = super::MirroringGuestMemory {
+                hle_a: &mut hle_a,
+                hle_b: &mut hle_b,
+            };
+            let (mut ref_core, mut cand_core) = (InterpA64::new(), InterpA64::new());
+            let mut host_ops = super::MirroringSvcHost {
+                publisher: &mut publisher,
+                ref_core: &mut ref_core,
+                cand_core: &mut cand_core,
+            };
+            let mut tls_alloc =
+                viberden_hos::svc_abi::TlsSlotAllocator::with_initial_page(tls_va, 1);
+
+            let mut send_ipc = |req: &[u8; IPC_BUFFER_SIZE]| -> [u8; IPC_BUFFER_SIZE] {
+                mir_mem
+                    .write_bytes(tls_va, WriterId::HleService(0), req)
+                    .unwrap();
+                let mut ctx = CpuContext::default();
+                ctx.x[0] = u64::from(nv_gh);
+                viberden_hos::svc_abi::handle_svc(
+                    u16::from(SvcId::SendSyncRequest.as_u8()),
+                    booted.main_thread,
+                    tls_va,
+                    &mut ctx,
+                    &mut booted.kernel,
+                    &mut mir_mem,
+                    &mut host_ops,
+                    &mut booted.ipc,
+                    &mut tls_alloc,
+                    false,
+                )
+                .unwrap();
+                assert_eq!(ctx.x[0], 0);
+                let mut resp = [0u8; IPC_BUFFER_SIZE];
+                mir_mem.read_bytes(tls_va, &mut resp).unwrap();
+                resp
+            };
+
+            // Initialize nvdrv.
+            let init_resp = send_ipc(&build_nv_cmif_req(
+                &[0xFFFF_8001, tmem_gh],
+                &[],
+                &[],
+                3,
+                &0x0001_0000_u32.to_le_bytes(),
+            ));
+            let (rc, raw_out) = parse_cmif_resp_raw_out(&init_resp);
+            assert_eq!(rc, 0);
+            assert_eq!(
+                u32::from_le_bytes(raw_out[0..4].try_into().unwrap()),
+                NvResult::Success.as_u32()
+            );
+
+            // Drop send_ipc borrow cleanly by driving ioctls through local helpers.
+            drop(send_ipc);
+
+            let do_ipc = |booted: &mut super::BootedGuest,
+                          mir_mem: &mut super::MirroringGuestMemory<'_, '_>,
+                          host_ops: &mut super::MirroringSvcHost<'_, '_, InterpA64, InterpA64>,
+                          tls_alloc: &mut viberden_hos::svc_abi::TlsSlotAllocator,
+                          req: &[u8; IPC_BUFFER_SIZE]|
+             -> [u8; IPC_BUFFER_SIZE] {
+                mir_mem
+                    .write_bytes(tls_va, WriterId::HleService(0), req)
+                    .unwrap();
+                let mut ctx = CpuContext::default();
+                ctx.x[0] = u64::from(nv_gh);
+                viberden_hos::svc_abi::handle_svc(
+                    u16::from(SvcId::SendSyncRequest.as_u8()),
+                    booted.main_thread,
+                    tls_va,
+                    &mut ctx,
+                    &mut booted.kernel,
+                    mir_mem,
+                    host_ops,
+                    &mut booted.ipc,
+                    tls_alloc,
+                    false,
+                )
+                .unwrap();
+                assert_eq!(ctx.x[0], 0);
+                let mut resp = [0u8; IPC_BUFFER_SIZE];
+                mir_mem.read_bytes(tls_va, &mut resp).unwrap();
+                resp
+            };
+
+            let open_dev =
+                |booted: &mut super::BootedGuest,
+                 mir_mem: &mut super::MirroringGuestMemory<'_, '_>,
+                 host_ops: &mut super::MirroringSvcHost<'_, '_, InterpA64, InterpA64>,
+                 tls_alloc: &mut viberden_hos::svc_abi::TlsSlotAllocator,
+                 path: &str|
+                 -> i32 {
+                    mir_mem
+                        .write_bytes(
+                            GuestVAddr::new(a_addr),
+                            WriterId::HleService(0),
+                            path.as_bytes(),
+                        )
+                        .unwrap();
+                    let resp = do_ipc(
+                        booted,
+                        mir_mem,
+                        host_ops,
+                        tls_alloc,
+                        &build_nv_cmif_req(
+                            &[],
+                            &[(a_addr, u64::try_from(path.len()).unwrap())],
+                            &[],
+                            0,
+                            &[],
+                        ),
+                    );
+                    let (rc, raw_out) = parse_cmif_resp_raw_out(&resp);
+                    assert_eq!(rc, 0);
+                    assert_eq!(
+                        u32::from_le_bytes(raw_out[4..8].try_into().unwrap()),
+                        NvResult::Success.as_u32()
+                    );
+                    i32::from_le_bytes(raw_out[0..4].try_into().unwrap())
+                };
+
+            let ioctl1 = |booted: &mut super::BootedGuest,
+                          mir_mem: &mut super::MirroringGuestMemory<'_, '_>,
+                          host_ops: &mut super::MirroringSvcHost<'_, '_, InterpA64, InterpA64>,
+                          tls_alloc: &mut viberden_hos::svc_abi::TlsSlotAllocator,
+                          fd: i32,
+                          code: u32,
+                          input: &[u8],
+                          out_len: usize|
+             -> (u32, Vec<u8>) {
+                if !input.is_empty() {
+                    mir_mem
+                        .write_bytes(GuestVAddr::new(a_addr), WriterId::HleService(0), input)
+                        .unwrap();
+                }
+                if out_len > 0 {
+                    mir_mem
+                        .write_bytes(
+                            GuestVAddr::new(b_addr),
+                            WriterId::HleService(0),
+                            &vec![0u8; out_len],
+                        )
+                        .unwrap();
+                }
+                let mut raw = [0u8; 8];
+                raw[0..4].copy_from_slice(&fd.to_le_bytes());
+                raw[4..8].copy_from_slice(&code.to_le_bytes());
+                let a_bufs = if input.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![(a_addr, u64::try_from(input.len()).unwrap())]
+                };
+                let b_bufs = if out_len == 0 {
+                    Vec::new()
+                } else {
+                    vec![(b_addr, u64::try_from(out_len).unwrap())]
+                };
+                let resp = do_ipc(
+                    booted,
+                    mir_mem,
+                    host_ops,
+                    tls_alloc,
+                    &build_nv_cmif_req(&[], &a_bufs, &b_bufs, 1, &raw),
+                );
+                let (rc, raw_out) = parse_cmif_resp_raw_out(&resp);
+                assert_eq!(rc, 0);
+                let nvres = u32::from_le_bytes(raw_out[0..4].try_into().unwrap());
+                let mut out_bytes = vec![0u8; out_len];
+                if out_len > 0 {
+                    mir_mem
+                        .read_bytes(GuestVAddr::new(b_addr), &mut out_bytes)
+                        .unwrap();
+                }
+                (nvres, out_bytes)
+            };
+
+            let nvmap_fd = open_dev(
+                &mut booted,
+                &mut mir_mem,
+                &mut host_ops,
+                &mut tls_alloc,
+                "/dev/nvmap",
+            );
+            let as_fd = open_dev(
+                &mut booted,
+                &mut mir_mem,
+                &mut host_ops,
+                &mut tls_alloc,
+                "/dev/nvhost-as-gpu",
+            );
+            let gpu_fd = open_dev(
+                &mut booted,
+                &mut mir_mem,
+                &mut host_ops,
+                &mut tls_alloc,
+                "/dev/nvhost-gpu",
+            );
+
+            // Init AS + bind channel.
+            let mut init_as = [0u8; 40];
+            init_as[0..4].copy_from_slice(&0x2_0000_u32.to_le_bytes());
+            assert_eq!(
+                ioctl1(
+                    &mut booted,
+                    &mut mir_mem,
+                    &mut host_ops,
+                    &mut tls_alloc,
+                    as_fd,
+                    make_nv_ioctl(b'A', 0x09, 40, true, true),
+                    &init_as,
+                    40,
+                )
+                .0,
+                NvResult::Success.as_u32()
+            );
+            assert_eq!(
+                ioctl1(
+                    &mut booted,
+                    &mut mir_mem,
+                    &mut host_ops,
+                    &mut tls_alloc,
+                    as_fd,
+                    make_nv_ioctl(b'A', 0x01, 4, true, false),
+                    &gpu_fd.to_le_bytes(),
+                    0,
+                )
+                .0,
+                NvResult::Success.as_u32()
+            );
+
+            // Map 5 separate 4 KiB nvmap handles into `/dev/nvhost-as-gpu`:
+            //   pushbuffer: pb_gpu0 + pb_gpu1 (adjacent -> spans 2 mappings!)
+            //   dest:       dst_gpu0 + dst_gpu1 (adjacent -> spans 2 mappings!)
+            //   sem/misc:   misc_gpu
+            let guest_vas = [
+                pb_va0.get(),
+                pb_va1.get(),
+                dst_va0.get(),
+                dst_va1.get(),
+                misc_va.get(),
+            ];
+            let mut gpu_vas = [0u64; 5];
+            for (idx, guest_va) in guest_vas.into_iter().enumerate() {
+                let mut c = [0u8; 8];
+                c[0..4].copy_from_slice(&0x1000_u32.to_le_bytes());
+                let (rc, cout) = ioctl1(
+                    &mut booted,
+                    &mut mir_mem,
+                    &mut host_ops,
+                    &mut tls_alloc,
+                    nvmap_fd,
+                    make_nv_ioctl(0x01, 0x01, 8, true, true),
+                    &c,
+                    8,
+                );
+                assert_eq!(rc, NvResult::Success.as_u32());
+                let handle = u32::from_le_bytes(cout[4..8].try_into().unwrap());
+                let mut a = [0u8; 32];
+                a[0..4].copy_from_slice(&handle.to_le_bytes());
+                a[12..16].copy_from_slice(&0x1000_u32.to_le_bytes());
+                a[24..32].copy_from_slice(&guest_va.to_le_bytes());
+                assert_eq!(
+                    ioctl1(
+                        &mut booted,
+                        &mut mir_mem,
+                        &mut host_ops,
+                        &mut tls_alloc,
+                        nvmap_fd,
+                        make_nv_ioctl(0x01, 0x04, 32, true, true),
+                        &a,
+                        32,
+                    )
+                    .0,
+                    NvResult::Success.as_u32()
+                );
+                let mut m = [0u8; 40];
+                m[8..12].copy_from_slice(&handle.to_le_bytes());
+                m[24..32].copy_from_slice(&0x1000_u64.to_le_bytes());
+                let (mrc, mout) = ioctl1(
+                    &mut booted,
+                    &mut mir_mem,
+                    &mut host_ops,
+                    &mut tls_alloc,
+                    as_fd,
+                    make_nv_ioctl(b'A', 0x06, 40, true, true),
+                    &m,
+                    40,
+                );
+                assert_eq!(mrc, NvResult::Success.as_u32());
+                gpu_vas[idx] = u64::from_le_bytes(mout[32..40].try_into().unwrap());
+            }
+            let [pb_gpu0, pb_gpu1, dst_gpu0, dst_gpu1, misc_gpu] = gpu_vas;
+            assert_eq!(pb_gpu1, pb_gpu0 + 0x1000);
+            assert_eq!(dst_gpu1, dst_gpu0 + 0x1000);
+
+            // AllocGpfifoEx to discover channel syncpoint.
+            let (arc, aout) = ioctl1(
+                &mut booted,
+                &mut mir_mem,
+                &mut host_ops,
+                &mut tls_alloc,
+                gpu_fd,
+                make_nv_ioctl(b'H', 0x18, 32, true, true),
+                &[0u8; 32],
+                32,
+            );
+            assert_eq!(arc, NvResult::Success.as_u32());
+            let ch_sp =
+                u32::try_from(i32::from_le_bytes(aout[12..16].try_into().unwrap())).unwrap();
+
+            // Build pushbuffer placed at pb_gpu0 + 0x0FF0 (crosses into pb_gpu1 -> multi-chunk read_gpu):
+            // 1. Bind subch 3 = I2M (0xA140)
+            // 2. Linear I2M upload of 16 bytes to dst_gpu0 + 0x0FF8 (crosses into dst_gpu1 -> multi-chunk write_gpu)
+            // 3. 16-byte semaphore release to misc_gpu (verifies payload + exact gpu_time_ns)
+            // 4. Host1x syncpoint increment for `ch_sp`
+            let dst_write_gpu = dst_gpu0 + 0x0FF8;
+            let mut words = Vec::new();
+            push_maxwell_one(
+                &mut words,
+                3,
+                puller_method::SET_OBJECT,
+                MaxwellEngineClass::KeplerInlineToMemory as u32,
+            );
+            push_maxwell_one(&mut words, 3, i2m_reg::LINE_LENGTH_IN, 16);
+            push_maxwell_one(&mut words, 3, i2m_reg::LINE_COUNT, 1);
+            push_maxwell_one(
+                &mut words,
+                3,
+                i2m_reg::DST_ADDR_HIGH,
+                (dst_write_gpu >> 32) as u32,
+            );
+            push_maxwell_one(&mut words, 3, i2m_reg::DST_ADDR_LOW, dst_write_gpu as u32);
+            push_maxwell_one(&mut words, 3, i2m_reg::DST_PITCH, 16);
+            push_maxwell_one(&mut words, 3, i2m_reg::LAUNCH_EXEC, 1);
+            words.push(
+                MethodHeader {
+                    mode: SubmissionMode::NonIncreasing,
+                    subchannel: 3,
+                    method: i2m_reg::LOAD_INLINE_DATA,
+                    arg_or_count: 4,
+                }
+                .encode()
+                .unwrap(),
+            );
+            words.extend_from_slice(&[0x0403_0201, 0x0807_0605, 0x0C0B_0A09, 0x100F_0E0D]);
+
+            push_maxwell_one(
+                &mut words,
+                0,
+                puller_method::SEMAPHORE_ADDRESS_HIGH,
+                (misc_gpu >> 32) as u32,
+            );
+            push_maxwell_one(
+                &mut words,
+                0,
+                puller_method::SEMAPHORE_ADDRESS_LOW,
+                misc_gpu as u32,
+            );
+            push_maxwell_one(
+                &mut words,
+                0,
+                puller_method::SEMAPHORE_SEQUENCE,
+                0xCAFE_BABE,
+            );
+            push_maxwell_one(&mut words, 0, puller_method::SEMAPHORE_TRIGGER, 2);
+
+            push_maxwell_one(&mut words, 0, puller_method::SYNCPOINT_PAYLOAD, 0);
+            push_maxwell_one(
+                &mut words,
+                0,
+                puller_method::SYNCPOINT_ACTION,
+                1 | (ch_sp << 8),
+            );
+
+            let mut pb_bytes = Vec::with_capacity(words.len() * 4);
+            for &w in &words {
+                pb_bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            let pb_gpu_va = pb_gpu0 + 0x0FF0;
+            let pb_guest_va = GuestVAddr::new(pb_va0.get() + 0x0FF0);
+            let gpfifo_entry = make_gpfifo_word(pb_gpu_va, words.len());
+            let kickoff_guest_va = GuestVAddr::new(misc_va.get() + 0x100);
+
+            mir_mem
+                .write_bytes(pb_guest_va, WriterId::HleService(0), &pb_bytes)
+                .unwrap();
+            mir_mem
+                .write_bytes(
+                    kickoff_guest_va,
+                    WriterId::HleService(0),
+                    &gpfifo_entry.to_le_bytes(),
+                )
+                .unwrap();
+
+            // Submit via Ioctl1 KickoffPb (0x1B) so BOTH read_guest_bytes AND submit_gpfifo run!
+            let mut kickoff_in = [0u8; 24];
+            kickoff_in[0..8].copy_from_slice(&kickoff_guest_va.get().to_le_bytes());
+            kickoff_in[8..12].copy_from_slice(&1u32.to_le_bytes());
+            let (krc, _) = ioctl1(
+                &mut booted,
+                &mut mir_mem,
+                &mut host_ops,
+                &mut tls_alloc,
+                gpu_fd,
+                make_nv_ioctl(b'H', 0x1B, 24, true, true),
+                &kickoff_in,
+                24,
+            );
+            assert_eq!(krc, NvResult::Success.as_u32());
+
+            // Verify syncpoint incremented by 1.
+            assert_eq!(
+                booted
+                    .nvdrv_state
+                    .lock()
+                    .unwrap()
+                    .syncpoints()
+                    .slot(ch_sp)
+                    .unwrap()
+                    .max_val,
+                1
+            );
+
+            // Verify I2M destination bytes and 16-byte semaphore + timestamp in BOTH hosts!
+            let expected_dst: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+            let mut got_dst_a = [0u8; 16];
+            let mut got_dst_b = [0u8; 16];
+            mir_mem
+                .hle_a
+                .read_bytes(GuestVAddr::new(dst_va0.get() + 0x0FF8), &mut got_dst_a)
+                .unwrap();
+            mir_mem
+                .hle_b
+                .read_bytes(GuestVAddr::new(dst_va0.get() + 0x0FF8), &mut got_dst_b)
+                .unwrap();
+            assert_eq!(got_dst_a, expected_dst);
+            assert_eq!(got_dst_b, expected_dst);
+
+            for guard in [&mut *mir_mem.hle_a, &mut *mir_mem.hle_b] {
+                let mut sem = [0u8; 16];
+                guard.read_bytes(misc_va, &mut sem).unwrap();
+                assert_eq!(
+                    u32::from_le_bytes(sem[0..4].try_into().unwrap()),
+                    0xCAFE_BABE
+                );
+                assert_eq!(u32::from_le_bytes(sem[4..8].try_into().unwrap()), 0);
+                assert_eq!(
+                    u64::from_le_bytes(sem[8..16].try_into().unwrap()),
+                    1_000_000_000
+                );
+            }
+
+            // Also verify Ioctl2 inline SubmitGpfifo works through the same attached backend.
+            let mut i2_hdr = [0u8; 24];
+            i2_hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+            mir_mem
+                .write_bytes(GuestVAddr::new(a_addr), WriterId::HleService(0), &i2_hdr)
+                .unwrap();
+            mir_mem
+                .write_bytes(
+                    GuestVAddr::new(inline_addr),
+                    WriterId::HleService(0),
+                    &gpfifo_entry.to_le_bytes(),
+                )
+                .unwrap();
+            mir_mem
+                .write_bytes(GuestVAddr::new(b_addr), WriterId::HleService(0), &[0u8; 24])
+                .unwrap();
+            let mut raw = [0u8; 8];
+            raw[0..4].copy_from_slice(&gpu_fd.to_le_bytes());
+            raw[4..8].copy_from_slice(&make_nv_ioctl(b'H', 0x1B, 24, true, true).to_le_bytes());
+            let i2_resp = do_ipc(
+                &mut booted,
+                &mut mir_mem,
+                &mut host_ops,
+                &mut tls_alloc,
+                &build_nv_cmif_req(
+                    &[],
+                    &[(a_addr, 24), (inline_addr, 8)],
+                    &[(b_addr, 24)],
+                    11,
+                    &raw,
+                ),
+            );
+            let (rc, raw_out) = parse_cmif_resp_raw_out(&i2_resp);
+            assert_eq!(rc, 0);
+            assert_eq!(
+                u32::from_le_bytes(raw_out[0..4].try_into().unwrap()),
+                NvResult::Success.as_u32()
+            );
+            assert_eq!(
+                booted
+                    .nvdrv_state
+                    .lock()
+                    .unwrap()
+                    .syncpoints()
+                    .slot(ch_sp)
+                    .unwrap()
+                    .max_val,
+                2
+            );
+        }
+
+        teardown_host_memory(&host_a).unwrap();
+        teardown_host_memory(&host_b).unwrap();
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fail-closed nvdrv + Maxwell GPU backend error-path and 64-channel cap test"
+    )]
+    #[test]
+    fn cli_maxwell_gpu_backend_fail_closed_paths_and_channel_cap() {
+        use std::sync::Arc;
+        use viberden_gpu_core::maxwell::{GpuExecError, MaxwellFrontError, maxwell3d_reg};
+        use viberden_hos::ipc::IpcBridge;
+        use viberden_hos::ipc::wire::IPC_BUFFER_SIZE;
+        use viberden_hos::memory_types::{MemoryPermission, MemoryState};
+        use viberden_hos::services::nvdrv::{NvGpuChannelBackend, NvResult};
+        use viberden_hos::svc::SvcId;
+        use viberden_hw_spec::maxwell::{MaxwellEngineClass, puller_method};
+        use viberden_memory_model::GuestMemoryAccess;
+        use viberden_types::GpuVAddr;
+
+        // Verify map_gpu_exec_error covers every error class fail-closed.
+        assert_eq!(
+            super::map_gpu_exec_error(GpuExecError::UnsupportedOp { op: "3d" }),
+            NvResult::NotImplemented
+        );
+        assert_eq!(
+            super::map_gpu_exec_error(GpuExecError::UnmappedGpuVa {
+                gpu_va: GpuVAddr::new(0x1000),
+                len: ByteLen::new(4),
+            }),
+            NvResult::InvalidAddress
+        );
+        assert_eq!(
+            super::map_gpu_exec_error(GpuExecError::LimitExceeded {
+                field: "words",
+                actual: 2,
+                limit: 1,
+            }),
+            NvResult::InsufficientMemory
+        );
+        assert_eq!(
+            super::map_gpu_exec_error(GpuExecError::InvalidSurface("bad")),
+            NvResult::BadValue
+        );
+        assert_eq!(
+            super::map_gpu_exec_error(GpuExecError::Front(
+                MaxwellFrontError::SubchannelOutOfRange(9)
+            )),
+            NvResult::BadValue
+        );
+
+        let nro_bytes = build_full_exercise_nro();
+        let host = Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+
+        {
+            // Direct read_guest_bytes on unmapped VA fails closed with InvalidAddress.
+            let mut direct = super::CliMaxwellGpuBackend::new(vec![Arc::clone(&host)]).unwrap();
+            let mut buf = [0u8; 8];
+            assert_eq!(
+                direct.read_guest_bytes(GuestVAddr::new(0x9000_0000), &mut buf),
+                Err(NvResult::InvalidAddress)
+            );
+
+            let mut publisher = super::HostMappingPublisher::new(host.as_ref());
+            let mut booted = boot_nro_guest(
+                &nro_bytes,
+                Platform::Switch1,
+                DramLayout::Gb4,
+                TEST_DRAM_BYTES,
+                None,
+                Box::new(MemorySdFs::new()),
+                &mut publisher,
+            )
+            .unwrap();
+            super::attach_maxwell_gpu_backend(&booted.nvdrv_state, vec![Arc::clone(&host)])
+                .unwrap();
+
+            let base_va =
+                booted.plan.stack_base_va.get() + booted.plan.stack_size.get() + 0x10_0000;
+            let pb_guest_va = GuestVAddr::new(base_va);
+            let scratch_va = GuestVAddr::new(base_va + 0x1000);
+            super::map_fresh_region(
+                &mut booted.kernel,
+                &mut publisher,
+                pb_guest_va,
+                ByteLen::new(0x2000),
+                MemoryState::Normal,
+                MemoryPermission::READ_WRITE,
+                None,
+            )
+            .unwrap();
+
+            let tls_va = booted.plan.tls_va;
+            let a_addr = scratch_va.get();
+            let inline_addr = scratch_va.get() + 0x400;
+            let b_addr = scratch_va.get() + 0x800;
+
+            let nv_obj = booted.kernel.create_ipc_session("nvdrv").unwrap();
+            let nv_gh = booted.kernel.insert_ipc_handle(nv_obj).unwrap().raw();
+            booted.ipc.attach_port_session(nv_obj, "nvdrv").unwrap();
+            let tmem_obj = booted.kernel.create_event_object(false).unwrap();
+            let tmem_gh = booted.kernel.insert_ipc_handle(tmem_obj).unwrap().raw();
+
+            let mut hle = host.open_producer_view(WriterId::HleService(0)).unwrap();
+            let mut tls_alloc =
+                viberden_hos::svc_abi::TlsSlotAllocator::with_initial_page(tls_va, 1);
+
+            let mut host_ops = SingleHostOps {
+                publisher: &mut publisher,
+            };
+
+            let do_ipc = |booted: &mut super::BootedGuest,
+                          hle: &mut viberden_host_mem::HostMemoryAccessGuard<
+                '_,
+                super::PublishedTranslator,
+                viberden_host_mem::NoopProducerLander,
+            >,
+                          host_ops: &mut SingleHostOps<'_, '_>,
+                          tls_alloc: &mut viberden_hos::svc_abi::TlsSlotAllocator,
+                          req: &[u8; IPC_BUFFER_SIZE]|
+             -> [u8; IPC_BUFFER_SIZE] {
+                hle.write_bytes(tls_va, WriterId::HleService(0), req)
+                    .unwrap();
+                let mut ctx = CpuContext::default();
+                ctx.x[0] = u64::from(nv_gh);
+                viberden_hos::svc_abi::handle_svc(
+                    u16::from(SvcId::SendSyncRequest.as_u8()),
+                    booted.main_thread,
+                    tls_va,
+                    &mut ctx,
+                    &mut booted.kernel,
+                    hle,
+                    host_ops,
+                    &mut booted.ipc,
+                    tls_alloc,
+                    false,
+                )
+                .unwrap();
+                assert_eq!(ctx.x[0], 0);
+                let mut resp = [0u8; IPC_BUFFER_SIZE];
+                hle.read_bytes(tls_va, &mut resp).unwrap();
+                resp
+            };
+
+            let open_dev = |booted: &mut super::BootedGuest,
+                            hle: &mut viberden_host_mem::HostMemoryAccessGuard<
+                '_,
+                super::PublishedTranslator,
+                viberden_host_mem::NoopProducerLander,
+            >,
+                            host_ops: &mut SingleHostOps<'_, '_>,
+                            tls_alloc: &mut viberden_hos::svc_abi::TlsSlotAllocator,
+                            path: &str|
+             -> i32 {
+                hle.write_bytes(
+                    GuestVAddr::new(a_addr),
+                    WriterId::HleService(0),
+                    path.as_bytes(),
+                )
+                .unwrap();
+                let resp = do_ipc(
+                    booted,
+                    hle,
+                    host_ops,
+                    tls_alloc,
+                    &build_nv_cmif_req(
+                        &[],
+                        &[(a_addr, u64::try_from(path.len()).unwrap())],
+                        &[],
+                        0,
+                        &[],
+                    ),
+                );
+                let (rc, raw_out) = parse_cmif_resp_raw_out(&resp);
+                assert_eq!(rc, 0);
+                i32::from_le_bytes(raw_out[0..4].try_into().unwrap())
+            };
+
+            let ioctl1 = |booted: &mut super::BootedGuest,
+                          hle: &mut viberden_host_mem::HostMemoryAccessGuard<
+                '_,
+                super::PublishedTranslator,
+                viberden_host_mem::NoopProducerLander,
+            >,
+                          host_ops: &mut SingleHostOps<'_, '_>,
+                          tls_alloc: &mut viberden_hos::svc_abi::TlsSlotAllocator,
+                          fd: i32,
+                          code: u32,
+                          input: &[u8],
+                          out_len: usize|
+             -> (u32, Vec<u8>) {
+                if !input.is_empty() {
+                    hle.write_bytes(GuestVAddr::new(a_addr), WriterId::HleService(0), input)
+                        .unwrap();
+                }
+                if out_len > 0 {
+                    hle.write_bytes(
+                        GuestVAddr::new(b_addr),
+                        WriterId::HleService(0),
+                        &vec![0u8; out_len],
+                    )
+                    .unwrap();
+                }
+                let mut raw = [0u8; 8];
+                raw[0..4].copy_from_slice(&fd.to_le_bytes());
+                raw[4..8].copy_from_slice(&code.to_le_bytes());
+                let a_bufs = if input.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![(a_addr, u64::try_from(input.len()).unwrap())]
+                };
+                let b_bufs = if out_len == 0 {
+                    Vec::new()
+                } else {
+                    vec![(b_addr, u64::try_from(out_len).unwrap())]
+                };
+                let resp = do_ipc(
+                    booted,
+                    hle,
+                    host_ops,
+                    tls_alloc,
+                    &build_nv_cmif_req(&[], &a_bufs, &b_bufs, 1, &raw),
+                );
+                let (rc, raw_out) = parse_cmif_resp_raw_out(&resp);
+                assert_eq!(rc, 0);
+                let nvres = u32::from_le_bytes(raw_out[0..4].try_into().unwrap());
+                let mut out_bytes = vec![0u8; out_len];
+                if out_len > 0 {
+                    hle.read_bytes(GuestVAddr::new(b_addr), &mut out_bytes)
+                        .unwrap();
+                }
+                (nvres, out_bytes)
+            };
+
+            let submit_inline = |booted: &mut super::BootedGuest,
+                                 hle: &mut viberden_host_mem::HostMemoryAccessGuard<
+                '_,
+                super::PublishedTranslator,
+                viberden_host_mem::NoopProducerLander,
+            >,
+                                 host_ops: &mut SingleHostOps<'_, '_>,
+                                 tls_alloc: &mut viberden_hos::svc_abi::TlsSlotAllocator,
+                                 fd: i32,
+                                 entries: &[u64]|
+             -> u32 {
+                let mut hdr = [0u8; 24];
+                hdr[8..12].copy_from_slice(&u32::try_from(entries.len()).unwrap().to_le_bytes());
+                let mut inl = Vec::with_capacity(entries.len() * 8);
+                for &e in entries {
+                    inl.extend_from_slice(&e.to_le_bytes());
+                }
+                hle.write_bytes(GuestVAddr::new(a_addr), WriterId::HleService(0), &hdr)
+                    .unwrap();
+                hle.write_bytes(GuestVAddr::new(inline_addr), WriterId::HleService(0), &inl)
+                    .unwrap();
+                hle.write_bytes(GuestVAddr::new(b_addr), WriterId::HleService(0), &[0u8; 24])
+                    .unwrap();
+                let mut raw = [0u8; 8];
+                raw[0..4].copy_from_slice(&fd.to_le_bytes());
+                raw[4..8].copy_from_slice(&make_nv_ioctl(b'H', 0x1B, 24, true, true).to_le_bytes());
+                let resp = do_ipc(
+                    booted,
+                    hle,
+                    host_ops,
+                    tls_alloc,
+                    &build_nv_cmif_req(
+                        &[],
+                        &[
+                            (a_addr, 24),
+                            (inline_addr, u64::try_from(inl.len()).unwrap()),
+                        ],
+                        &[(b_addr, 24)],
+                        11,
+                        &raw,
+                    ),
+                );
+                let (rc, raw_out) = parse_cmif_resp_raw_out(&resp);
+                assert_eq!(rc, 0);
+                u32::from_le_bytes(raw_out[0..4].try_into().unwrap())
+            };
+
+            let init_resp = do_ipc(
+                &mut booted,
+                &mut hle,
+                &mut host_ops,
+                &mut tls_alloc,
+                &build_nv_cmif_req(
+                    &[0xFFFF_8001, tmem_gh],
+                    &[],
+                    &[],
+                    3,
+                    &0x0001_0000_u32.to_le_bytes(),
+                ),
+            );
+            assert_eq!(
+                u32::from_le_bytes(
+                    parse_cmif_resp_raw_out(&init_resp).1[0..4]
+                        .try_into()
+                        .unwrap()
+                ),
+                NvResult::Success.as_u32()
+            );
+
+            let nvmap_fd = open_dev(
+                &mut booted,
+                &mut hle,
+                &mut host_ops,
+                &mut tls_alloc,
+                "/dev/nvmap",
+            );
+            let as_fd = open_dev(
+                &mut booted,
+                &mut hle,
+                &mut host_ops,
+                &mut tls_alloc,
+                "/dev/nvhost-as-gpu",
+            );
+            let gpu_fd = open_dev(
+                &mut booted,
+                &mut hle,
+                &mut host_ops,
+                &mut tls_alloc,
+                "/dev/nvhost-gpu",
+            );
+
+            let mut init_as = [0u8; 40];
+            init_as[0..4].copy_from_slice(&0x2_0000_u32.to_le_bytes());
+            assert_eq!(
+                ioctl1(
+                    &mut booted,
+                    &mut hle,
+                    &mut host_ops,
+                    &mut tls_alloc,
+                    as_fd,
+                    make_nv_ioctl(b'A', 0x09, 40, true, true),
+                    &init_as,
+                    40,
+                )
+                .0,
+                NvResult::Success.as_u32()
+            );
+            assert_eq!(
+                ioctl1(
+                    &mut booted,
+                    &mut hle,
+                    &mut host_ops,
+                    &mut tls_alloc,
+                    as_fd,
+                    make_nv_ioctl(b'A', 0x01, 4, true, false),
+                    &gpu_fd.to_le_bytes(),
+                    0,
+                )
+                .0,
+                NvResult::Success.as_u32()
+            );
+
+            // Map pb_guest_va -> GPU VA 0x20_0000.
+            let mut c = [0u8; 8];
+            c[0..4].copy_from_slice(&0x1000_u32.to_le_bytes());
+            let (_, cout) = ioctl1(
+                &mut booted,
+                &mut hle,
+                &mut host_ops,
+                &mut tls_alloc,
+                nvmap_fd,
+                make_nv_ioctl(0x01, 0x01, 8, true, true),
+                &c,
+                8,
+            );
+            let handle = u32::from_le_bytes(cout[4..8].try_into().unwrap());
+            let mut a = [0u8; 32];
+            a[0..4].copy_from_slice(&handle.to_le_bytes());
+            a[12..16].copy_from_slice(&0x1000_u32.to_le_bytes());
+            a[24..32].copy_from_slice(&pb_guest_va.get().to_le_bytes());
+            assert_eq!(
+                ioctl1(
+                    &mut booted,
+                    &mut hle,
+                    &mut host_ops,
+                    &mut tls_alloc,
+                    nvmap_fd,
+                    make_nv_ioctl(0x01, 0x04, 32, true, true),
+                    &a,
+                    32,
+                )
+                .0,
+                NvResult::Success.as_u32()
+            );
+            let mut m = [0u8; 40];
+            m[8..12].copy_from_slice(&handle.to_le_bytes());
+            m[24..32].copy_from_slice(&0x1000_u64.to_le_bytes());
+            let (mrc, mout) = ioctl1(
+                &mut booted,
+                &mut hle,
+                &mut host_ops,
+                &mut tls_alloc,
+                as_fd,
+                make_nv_ioctl(b'A', 0x06, 40, true, true),
+                &m,
+                40,
+            );
+            assert_eq!(mrc, NvResult::Success.as_u32());
+            let pb_gpu_va = u64::from_le_bytes(mout[32..40].try_into().unwrap());
+
+            // 1. Unmapped GPU VA -> InvalidAddress.
+            let unmapped_entry = make_gpfifo_word(pb_gpu_va + 0x10_0000, 2);
+            assert_eq!(
+                submit_inline(
+                    &mut booted,
+                    &mut hle,
+                    &mut host_ops,
+                    &mut tls_alloc,
+                    gpu_fd,
+                    &[unmapped_entry],
+                ),
+                NvResult::InvalidAddress.as_u32()
+            );
+
+            // 2. Unsupported 3D draw op -> NotImplemented.
+            let mut words_3d = Vec::new();
+            push_maxwell_one(
+                &mut words_3d,
+                0,
+                puller_method::SET_OBJECT,
+                MaxwellEngineClass::Maxwell3d as u32,
+            );
+            push_maxwell_one(&mut words_3d, 0, maxwell3d_reg::DRAW_BEGIN, 1);
+            push_maxwell_one(&mut words_3d, 0, maxwell3d_reg::DRAW_END, 0);
+            let mut bytes_3d = Vec::with_capacity(words_3d.len() * 4);
+            for &w in &words_3d {
+                bytes_3d.extend_from_slice(&w.to_le_bytes());
+            }
+            hle.write_bytes(pb_guest_va, WriterId::HleService(0), &bytes_3d)
+                .unwrap();
+            let draw_entry = make_gpfifo_word(pb_gpu_va, words_3d.len());
+            assert_eq!(
+                submit_inline(
+                    &mut booted,
+                    &mut hle,
+                    &mut host_ops,
+                    &mut tls_alloc,
+                    gpu_fd,
+                    &[draw_entry],
+                ),
+                NvResult::NotImplemented.as_u32()
+            );
+
+            // 3. Out-of-range syncpoint ID (200 >= 192) -> BadValue.
+            let mut words_bad_sp = Vec::new();
+            push_maxwell_one(&mut words_bad_sp, 0, puller_method::SYNCPOINT_PAYLOAD, 0);
+            push_maxwell_one(
+                &mut words_bad_sp,
+                0,
+                puller_method::SYNCPOINT_ACTION,
+                1 | (200 << 8),
+            );
+            let mut bytes_bad_sp = Vec::with_capacity(words_bad_sp.len() * 4);
+            for &w in &words_bad_sp {
+                bytes_bad_sp.extend_from_slice(&w.to_le_bytes());
+            }
+            hle.write_bytes(pb_guest_va, WriterId::HleService(0), &bytes_bad_sp)
+                .unwrap();
+            let bad_sp_entry = make_gpfifo_word(pb_gpu_va, words_bad_sp.len());
+            assert_eq!(
+                submit_inline(
+                    &mut booted,
+                    &mut hle,
+                    &mut host_ops,
+                    &mut tls_alloc,
+                    gpu_fd,
+                    &[bad_sp_entry],
+                ),
+                NvResult::BadValue.as_u32()
+            );
+
+            // 4. Channel cap exceeded: open MAX_GPU_CHANNELS distinct channels (channel 0 is
+            //    already tracked on `gpu_fd`), verify 64 total succeed and the 65th fails with
+            //    InsufficientMemory.
+            let mut empty_pb = Vec::new();
+            push_maxwell_one(&mut empty_pb, 0, puller_method::SYNCPOINT_PAYLOAD, 0);
+            let mut empty_pb_bytes = Vec::with_capacity(empty_pb.len() * 4);
+            for &w in &empty_pb {
+                empty_pb_bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            hle.write_bytes(pb_guest_va, WriterId::HleService(0), &empty_pb_bytes)
+                .unwrap();
+            let noop_entry = make_gpfifo_word(pb_gpu_va, empty_pb.len());
+            assert_eq!(
+                submit_inline(
+                    &mut booted,
+                    &mut hle,
+                    &mut host_ops,
+                    &mut tls_alloc,
+                    gpu_fd,
+                    &[noop_entry],
+                ),
+                NvResult::Success.as_u32()
+            );
+            for _ in 1..super::MAX_GPU_CHANNELS {
+                let extra_fd = open_dev(
+                    &mut booted,
+                    &mut hle,
+                    &mut host_ops,
+                    &mut tls_alloc,
+                    "/dev/nvhost-gpu",
+                );
+                assert_eq!(
+                    ioctl1(
+                        &mut booted,
+                        &mut hle,
+                        &mut host_ops,
+                        &mut tls_alloc,
+                        as_fd,
+                        make_nv_ioctl(b'A', 0x01, 4, true, false),
+                        &extra_fd.to_le_bytes(),
+                        0,
+                    )
+                    .0,
+                    NvResult::Success.as_u32()
+                );
+                assert_eq!(
+                    submit_inline(
+                        &mut booted,
+                        &mut hle,
+                        &mut host_ops,
+                        &mut tls_alloc,
+                        extra_fd,
+                        &[noop_entry],
+                    ),
+                    NvResult::Success.as_u32()
+                );
+            }
+            let overflow_fd = open_dev(
+                &mut booted,
+                &mut hle,
+                &mut host_ops,
+                &mut tls_alloc,
+                "/dev/nvhost-gpu",
+            );
+            assert_eq!(
+                ioctl1(
+                    &mut booted,
+                    &mut hle,
+                    &mut host_ops,
+                    &mut tls_alloc,
+                    as_fd,
+                    make_nv_ioctl(b'A', 0x01, 4, true, false),
+                    &overflow_fd.to_le_bytes(),
+                    0,
+                )
+                .0,
+                NvResult::Success.as_u32()
+            );
+            assert_eq!(
+                submit_inline(
+                    &mut booted,
+                    &mut hle,
+                    &mut host_ops,
+                    &mut tls_alloc,
+                    overflow_fd,
+                    &[noop_entry],
+                ),
+                NvResult::InsufficientMemory.as_u32()
+            );
+        }
+
+        teardown_host_memory(&host).unwrap();
+
+        #[cfg(feature = "dynarmic")]
+        {
+            let fm_host = super::create_host_memory_with_fastmem(0x20_0000).unwrap();
+            {
+                let _gpu_guard = fm_host.open_producer_view(super::GPU_WRITER_ID).unwrap();
+            }
+            teardown_host_memory(&fm_host).unwrap();
+        }
     }
 }

@@ -1,0 +1,966 @@
+//! Maxwell 3D depth/stencil state, alpha blending state, and 2D sampled texture contracts &
+//! Vulkan resources (`unsafe-island`, `docs/architecture.md` §8.3, §8.4).
+//!
+//! Pure state/validation helpers sit alongside minimal `unsafe` `ash` FFI helpers with explicit
+//! `// SAFETY:` invariants.
+
+use std::collections::BTreeMap;
+use std::ops::BitOr;
+
+use ash::vk::{self, AccessFlags as Acc, ImageLayout as Lay, PipelineStageFlags as Stg};
+use viberden_gpu_core::PixelFormat;
+use viberden_shader::{ShaderStage, Texture2dBinding, texture_2d_descriptor_binding};
+
+use crate::VkBackendError as E;
+use crate::VkHeadlessContext;
+use crate::context_probe::vk_err;
+use crate::maxwell_3d::map_target_format;
+use crate::resources::{create_2d_image_and_mem, dev_handles};
+
+type Res<T> = Result<T, E>;
+
+/// Maximum number of 2D sampled texture slots per shader stage (`0..MAX_TEXTURE_2D_SLOTS`,
+/// `<= 96` so bindings `texture_2d_descriptor_binding(stage, slot)` never collide across stages).
+pub const MAX_TEXTURE_2D_SLOTS: u32 = 32;
+
+const DEPTH_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
+    aspect_mask: vk::ImageAspectFlags::DEPTH,
+    base_mip_level: 0,
+    level_count: 1,
+    base_array_layer: 0,
+    layer_count: 1,
+};
+
+const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
+    aspect_mask: vk::ImageAspectFlags::COLOR,
+    base_mip_level: 0,
+    level_count: 1,
+    base_array_layer: 0,
+    layer_count: 1,
+};
+
+/// Depth comparison operator for [`DepthState`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompareOp {
+    Never,
+    #[default]
+    Less,
+    Equal,
+    LessOrEqual,
+    Greater,
+    NotEqual,
+    GreaterOrEqual,
+    Always,
+}
+
+impl CompareOp {
+    pub(crate) const fn to_vk(self) -> vk::CompareOp {
+        match self {
+            Self::Never => vk::CompareOp::NEVER,
+            Self::Less => vk::CompareOp::LESS,
+            Self::Equal => vk::CompareOp::EQUAL,
+            Self::LessOrEqual => vk::CompareOp::LESS_OR_EQUAL,
+            Self::Greater => vk::CompareOp::GREATER,
+            Self::NotEqual => vk::CompareOp::NOT_EQUAL,
+            Self::GreaterOrEqual => vk::CompareOp::GREATER_OR_EQUAL,
+            Self::Always => vk::CompareOp::ALWAYS,
+        }
+    }
+}
+
+/// Depth test and depth write pipeline state (enters [`crate::Maxwell3dPipelineKey`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DepthState {
+    pub test_enable: bool,
+    pub write_enable: bool,
+    pub compare_op: CompareOp,
+}
+
+impl Default for DepthState {
+    fn default() -> Self {
+        Self {
+            test_enable: false,
+            write_enable: false,
+            compare_op: CompareOp::Less,
+        }
+    }
+}
+
+/// Color/alpha blend factor for [`BlendState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlendFactor {
+    Zero,
+    One,
+    SrcColor,
+    OneMinusSrcColor,
+    DstColor,
+    OneMinusDstColor,
+    SrcAlpha,
+    OneMinusSrcAlpha,
+    DstAlpha,
+    OneMinusDstAlpha,
+}
+
+impl BlendFactor {
+    pub(crate) const fn to_vk(self) -> vk::BlendFactor {
+        match self {
+            Self::Zero => vk::BlendFactor::ZERO,
+            Self::One => vk::BlendFactor::ONE,
+            Self::SrcColor => vk::BlendFactor::SRC_COLOR,
+            Self::OneMinusSrcColor => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
+            Self::DstColor => vk::BlendFactor::DST_COLOR,
+            Self::OneMinusDstColor => vk::BlendFactor::ONE_MINUS_DST_COLOR,
+            Self::SrcAlpha => vk::BlendFactor::SRC_ALPHA,
+            Self::OneMinusSrcAlpha => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+            Self::DstAlpha => vk::BlendFactor::DST_ALPHA,
+            Self::OneMinusDstAlpha => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+        }
+    }
+}
+
+/// Color/alpha blend operator for [`BlendState`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlendOp {
+    #[default]
+    Add,
+    Subtract,
+    ReverseSubtract,
+    Min,
+    Max,
+}
+
+impl BlendOp {
+    pub(crate) const fn to_vk(self) -> vk::BlendOp {
+        match self {
+            Self::Add => vk::BlendOp::ADD,
+            Self::Subtract => vk::BlendOp::SUBTRACT,
+            Self::ReverseSubtract => vk::BlendOp::REVERSE_SUBTRACT,
+            Self::Min => vk::BlendOp::MIN,
+            Self::Max => vk::BlendOp::MAX,
+        }
+    }
+}
+
+/// Color attachment blending and write-mask state (enters [`crate::Maxwell3dPipelineKey`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlendState {
+    pub enable: bool,
+    pub src_color: BlendFactor,
+    pub dst_color: BlendFactor,
+    pub color_op: BlendOp,
+    pub src_alpha: BlendFactor,
+    pub dst_alpha: BlendFactor,
+    pub alpha_op: BlendOp,
+    /// Bitmask of enabled color channels: bit 0 = R, bit 1 = G, bit 2 = B, bit 3 = A (`0x0F` = RGBA).
+    pub color_write_mask: u8,
+}
+
+impl Default for BlendState {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            src_color: BlendFactor::One,
+            dst_color: BlendFactor::Zero,
+            color_op: BlendOp::Add,
+            src_alpha: BlendFactor::One,
+            dst_alpha: BlendFactor::Zero,
+            alpha_op: BlendOp::Add,
+            color_write_mask: 0x0F,
+        }
+    }
+}
+
+impl BlendState {
+    /// Standard non-premultiplied alpha blending (`SrcAlpha` / `OneMinusSrcAlpha`).
+    #[must_use]
+    pub const fn alpha_blend() -> Self {
+        Self {
+            enable: true,
+            src_color: BlendFactor::SrcAlpha,
+            dst_color: BlendFactor::OneMinusSrcAlpha,
+            color_op: BlendOp::Add,
+            src_alpha: BlendFactor::One,
+            dst_alpha: BlendFactor::OneMinusSrcAlpha,
+            alpha_op: BlendOp::Add,
+            color_write_mask: 0x0F,
+        }
+    }
+
+    pub(crate) fn to_vk_attachment(self) -> vk::PipelineColorBlendAttachmentState {
+        vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(self.enable)
+            .src_color_blend_factor(self.src_color.to_vk())
+            .dst_color_blend_factor(self.dst_color.to_vk())
+            .color_blend_op(self.color_op.to_vk())
+            .src_alpha_blend_factor(self.src_alpha.to_vk())
+            .dst_alpha_blend_factor(self.dst_alpha.to_vk())
+            .alpha_blend_op(self.alpha_op.to_vk())
+            .color_write_mask(color_write_mask_to_vk(self.color_write_mask))
+    }
+}
+
+/// Converts a 4-bit RGBA write mask (`bit0=R, bit1=G, bit2=B, bit3=A`) into `vk::ColorComponentFlags`.
+pub(crate) fn color_write_mask_to_vk(mask: u8) -> vk::ColorComponentFlags {
+    let mut flags = vk::ColorComponentFlags::empty();
+    if (mask & 0x01) != 0 {
+        flags = flags.bitor(vk::ColorComponentFlags::R);
+    }
+    if (mask & 0x02) != 0 {
+        flags = flags.bitor(vk::ColorComponentFlags::G);
+    }
+    if (mask & 0x04) != 0 {
+        flags = flags.bitor(vk::ColorComponentFlags::B);
+    }
+    if (mask & 0x08) != 0 {
+        flags = flags.bitor(vk::ColorComponentFlags::A);
+    }
+    flags
+}
+
+/// Texture filtering mode for [`Maxwell3dSamplerConfig`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Maxwell3dFilter {
+    #[default]
+    Nearest,
+    Linear,
+}
+
+impl Maxwell3dFilter {
+    pub(crate) const fn to_vk(self) -> vk::Filter {
+        match self {
+            Self::Nearest => vk::Filter::NEAREST,
+            Self::Linear => vk::Filter::LINEAR,
+        }
+    }
+}
+
+/// Texture coordinate wrap/address mode for [`Maxwell3dSamplerConfig`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Maxwell3dAddressMode {
+    Repeat,
+    #[default]
+    ClampToEdge,
+    MirroredRepeat,
+}
+
+impl Maxwell3dAddressMode {
+    pub(crate) const fn to_vk(self) -> vk::SamplerAddressMode {
+        match self {
+            Self::Repeat => vk::SamplerAddressMode::REPEAT,
+            Self::ClampToEdge => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            Self::MirroredRepeat => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        }
+    }
+}
+
+/// Sampler parameters for a 2D combined image sampler bound to descriptor set 0.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dSamplerConfig {
+    pub min_filter: Maxwell3dFilter,
+    pub mag_filter: Maxwell3dFilter,
+    pub address_u: Maxwell3dAddressMode,
+    pub address_v: Maxwell3dAddressMode,
+}
+
+/// Borrowed 2D RGBA/BGRA texture upload descriptor for [`crate::Maxwell3dVkSession::upload_texture_2d`].
+#[derive(Debug, Clone, Copy)]
+pub struct Maxwell3dTexture2dUpload<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+    pub pixels: &'a [u8],
+    pub sampler: Maxwell3dSamplerConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Tex2dBindingSpec {
+    pub(crate) stage: ShaderStage,
+    pub(crate) slot: u32,
+    pub(crate) descriptor_binding: u32,
+    pub(crate) stage_flags: vk::ShaderStageFlags,
+}
+
+/// Validates and merges per-stage 2D combined image sampler bindings across VS and FS into set 0 specs.
+pub(crate) fn merge_tex2d_bindings(
+    vs_tex: &[Texture2dBinding],
+    fs_tex: &[Texture2dBinding],
+) -> Res<Vec<Tex2dBindingSpec>> {
+    let mut merged: BTreeMap<u32, Tex2dBindingSpec> = BTreeMap::new();
+    for (stage, stage_flags, texs) in [
+        (ShaderStage::Vertex, vk::ShaderStageFlags::VERTEX, vs_tex),
+        (
+            ShaderStage::Fragment,
+            vk::ShaderStageFlags::FRAGMENT,
+            fs_tex,
+        ),
+    ] {
+        let base = texture_2d_descriptor_binding(stage, 0);
+        for t in texs {
+            let slot = t
+                .binding
+                .checked_sub(base)
+                .ok_or(E::RecorderStateViolation("texture_2d_binding_below_base"))?;
+            if slot >= MAX_TEXTURE_2D_SLOTS {
+                return Err(E::RecorderStateViolation("texture_2d_slot_out_of_range"));
+            }
+            let spec = Tex2dBindingSpec {
+                stage,
+                slot,
+                descriptor_binding: t.binding,
+                stage_flags,
+            };
+            if merged.insert(t.binding, spec).is_some() {
+                return Err(E::RecorderStateViolation(
+                    "texture_2d_descriptor_binding_collision",
+                ));
+            }
+        }
+    }
+    Ok(merged.into_values().collect())
+}
+
+/// Validates guest 2D texture stage (`Vertex`/`Fragment`), slot, format, dimensions against
+/// `max_dim`, and tight RGBA8 buffer length.
+pub(crate) fn validate_texture_2d_upload(
+    stage: ShaderStage,
+    slot: u32,
+    upload: &Maxwell3dTexture2dUpload<'_>,
+    max_dim: u32,
+) -> Res<(vk::Format, u64)> {
+    if !matches!(stage, ShaderStage::Vertex | ShaderStage::Fragment) {
+        return Err(E::RecorderStateViolation("unsupported_texture_2d_stage"));
+    }
+    if slot >= MAX_TEXTURE_2D_SLOTS {
+        return Err(E::RecorderStateViolation("texture_2d_slot_out_of_range"));
+    }
+    let vk_format = map_target_format(upload.format)?;
+    if upload.width == 0 || upload.height == 0 || upload.width > max_dim || upload.height > max_dim
+    {
+        return Err(E::RecorderStateViolation("texture_2d_invalid_dimensions"));
+    }
+    let expected_u64 = u64::from(upload.width)
+        .checked_mul(u64::from(upload.height))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(E::RecorderStateViolation("texture_2d_size_overflow"))?;
+    let actual_u64 = u64::try_from(upload.pixels.len())
+        .map_err(|_| E::RecorderStateViolation("texture_2d_size_overflow"))?;
+    if actual_u64 != expected_u64 {
+        return Err(E::RecorderStateViolation("texture_2d_pixel_size_mismatch"));
+    }
+    Ok((vk_format, expected_u64))
+}
+
+/// Validates a depth clear value satisfies `0.0..=1.0` (`VUID-VkClearDepthStencilValue-depth-00022`).
+pub(crate) fn validate_clear_depth(depth: f32) -> Res<f32> {
+    if !depth.is_finite() || !(0.0..=1.0).contains(&depth) {
+        return Err(E::RecorderStateViolation("invalid_clear_depth"));
+    }
+    Ok(depth)
+}
+
+/// Offscreen `VK_FORMAT_D32_SFLOAT` depth attachment owned by [`crate::Maxwell3dVkSession`].
+pub(crate) struct MaxwellDepthTarget {
+    pub(crate) image: vk::Image,
+    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) view: vk::ImageView,
+    pub(crate) layout: Lay,
+    pub(crate) initialized: bool,
+}
+
+impl MaxwellDepthTarget {
+    pub(crate) fn create(ctx: &VkHeadlessContext, width: u32, height: u32) -> Res<Self> {
+        let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        let (image, memory) =
+            create_2d_image_and_mem(ctx, width, height, vk::Format::D32_SFLOAT, usage)?;
+        let (_, dev) = dev_handles(ctx)?;
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::D32_SFLOAT)
+            .subresource_range(DEPTH_RANGE);
+        // SAFETY: `image` is bound to valid device memory on `dev`.
+        let view = match unsafe { dev.create_image_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(e) => {
+                // SAFETY: View creation failed; `image` is unreferenced.
+                unsafe { dev.destroy_image(image, None) };
+                // SAFETY: `image` is destroyed; `memory` belongs to `dev`.
+                unsafe { dev.free_memory(memory, None) };
+                return Err(vk_err("vkCreateImageView", e));
+            }
+        };
+        Ok(Self {
+            image,
+            memory,
+            view,
+            layout: Lay::UNDEFINED,
+            initialized: false,
+        })
+    }
+
+    pub(crate) fn destroy(self, dev: &ash::Device) {
+        // SAFETY: Caller ensures GPU work referencing `self.view` has completed.
+        unsafe { dev.destroy_image_view(self.view, None) };
+        // SAFETY: `self.view` is destroyed and no GPU work references `self.image`.
+        unsafe { dev.destroy_image(self.image, None) };
+        // SAFETY: `self.image` is destroyed and `self.memory` belongs to `dev`.
+        unsafe { dev.free_memory(self.memory, None) };
+    }
+}
+
+/// Returns `(src_stage, src_access)` for transitioning a depth image to `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`.
+pub(crate) fn depth_barrier_src_sync(old_layout: Lay) -> (Stg, Acc) {
+    let depth_stages = Stg::EARLY_FRAGMENT_TESTS.bitor(Stg::LATE_FRAGMENT_TESTS);
+    if old_layout == Lay::UNDEFINED {
+        (Stg::TOP_OF_PIPE, Acc::empty())
+    } else {
+        (depth_stages, Acc::DEPTH_STENCIL_ATTACHMENT_WRITE)
+    }
+}
+
+/// Returns `(load_op, store_op)` for the offscreen D32 depth attachment during a draw pass.
+pub(crate) const fn depth_attachment_ops(
+    depth_initialized: bool,
+    write_enable: bool,
+) -> (vk::AttachmentLoadOp, vk::AttachmentStoreOp) {
+    let load_op = if depth_initialized {
+        vk::AttachmentLoadOp::LOAD
+    } else {
+        vk::AttachmentLoadOp::DONT_CARE
+    };
+    let store_op = if depth_initialized || write_enable {
+        vk::AttachmentStoreOp::STORE
+    } else {
+        vk::AttachmentStoreOp::DONT_CARE
+    };
+    (load_op, store_op)
+}
+
+/// Transitions a depth image to `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`.
+pub(crate) fn cmd_depth_barrier_to_attachment(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    image: vk::Image,
+    old_layout: Lay,
+) {
+    let depth_stages = Stg::EARLY_FRAGMENT_TESTS.bitor(Stg::LATE_FRAGMENT_TESTS);
+    let depth_rw = Acc::DEPTH_STENCIL_ATTACHMENT_READ.bitor(Acc::DEPTH_STENCIL_ATTACHMENT_WRITE);
+    let (src_stage, src_access) = depth_barrier_src_sync(old_layout);
+    let bar = [vk::ImageMemoryBarrier::default()
+        .src_access_mask(src_access)
+        .dst_access_mask(depth_rw)
+        .old_layout(old_layout)
+        .new_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(DEPTH_RANGE)];
+    // SAFETY: `cb` is recording outside a render pass and `image` belongs to `dev`.
+    unsafe {
+        dev.cmd_pipeline_barrier(
+            cb,
+            src_stage,
+            depth_stages,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &bar,
+        );
+    }
+}
+
+/// Transitions a sampled 2D color texture from `TRANSFER_DST_OPTIMAL` to `SHADER_READ_ONLY_OPTIMAL`.
+pub(crate) fn cmd_tex2d_barrier_transfer_to_shader_read(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    image: vk::Image,
+) {
+    let bar = [vk::ImageMemoryBarrier::default()
+        .src_access_mask(Acc::TRANSFER_WRITE)
+        .dst_access_mask(Acc::SHADER_READ)
+        .old_layout(Lay::TRANSFER_DST_OPTIMAL)
+        .new_layout(Lay::SHADER_READ_ONLY_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(COLOR_RANGE)];
+    let dst_stages = Stg::VERTEX_SHADER.bitor(Stg::FRAGMENT_SHADER);
+    // SAFETY: `cb` is recording outside a render pass and `image` belongs to `dev`.
+    unsafe {
+        dev.cmd_pipeline_barrier(
+            cb,
+            Stg::TRANSFER,
+            dst_stages,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &bar,
+        );
+    }
+}
+
+/// Owned 2D sampled texture (`VkImage` + `VkDeviceMemory` + `VkImageView` + `VkSampler`).
+pub(crate) struct MaxwellTexture2d {
+    pub(crate) image: vk::Image,
+    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) view: vk::ImageView,
+    pub(crate) sampler: vk::Sampler,
+}
+
+impl MaxwellTexture2d {
+    pub(crate) fn create_uninitialized(
+        ctx: &VkHeadlessContext,
+        width: u32,
+        height: u32,
+        vk_format: vk::Format,
+        sampler_cfg: Maxwell3dSamplerConfig,
+    ) -> Res<Self> {
+        let usage = vk::ImageUsageFlags::TRANSFER_DST.bitor(vk::ImageUsageFlags::SAMPLED);
+        let (image, memory) = create_2d_image_and_mem(ctx, width, height, vk_format, usage)?;
+        let (_, dev) = dev_handles(ctx)?;
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk_format)
+            .subresource_range(COLOR_RANGE);
+        // SAFETY: `image` is bound to valid device memory on `dev`.
+        let view = match unsafe { dev.create_image_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(e) => {
+                // SAFETY: View creation failed; `image` is unreferenced.
+                unsafe { dev.destroy_image(image, None) };
+                // SAFETY: `image` is destroyed; `memory` belongs to `dev`.
+                unsafe { dev.free_memory(memory, None) };
+                return Err(vk_err("vkCreateImageView", e));
+            }
+        };
+        let sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(sampler_cfg.mag_filter.to_vk())
+            .min_filter(sampler_cfg.min_filter.to_vk())
+            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+            .address_mode_u(sampler_cfg.address_u.to_vk())
+            .address_mode_v(sampler_cfg.address_v.to_vk())
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        // SAFETY: `dev` is live and `sampler_info` is valid.
+        let sampler = match unsafe { dev.create_sampler(&sampler_info, None) } {
+            Ok(s) => s,
+            Err(e) => {
+                // SAFETY: Sampler creation failed; `view`, `image`, and `memory` are unreferenced.
+                unsafe { dev.destroy_image_view(view, None) };
+                // SAFETY: `view` is destroyed.
+                unsafe { dev.destroy_image(image, None) };
+                // SAFETY: `image` is destroyed.
+                unsafe { dev.free_memory(memory, None) };
+                return Err(vk_err("vkCreateSampler", e));
+            }
+        };
+        Ok(Self {
+            image,
+            memory,
+            view,
+            sampler,
+        })
+    }
+
+    pub(crate) fn destroy(self, dev: &ash::Device) {
+        // SAFETY: Caller ensures GPU work referencing `self.sampler` has completed.
+        unsafe { dev.destroy_sampler(self.sampler, None) };
+        // SAFETY: Caller ensures GPU work referencing `self.view` has completed.
+        unsafe { dev.destroy_image_view(self.view, None) };
+        // SAFETY: `self.view` is destroyed and no GPU work references `self.image`.
+        unsafe { dev.destroy_image(self.image, None) };
+        // SAFETY: `self.image` is destroyed and `self.memory` belongs to `dev`.
+        unsafe { dev.free_memory(self.memory, None) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ash::vk;
+    use viberden_gpu_core::PixelFormat;
+    use viberden_shader::{ShaderStage, Texture2dBinding, texture_2d_descriptor_binding};
+
+    use super::{
+        BlendFactor, BlendOp, BlendState, CompareOp, DepthState, MAX_TEXTURE_2D_SLOTS,
+        Maxwell3dAddressMode, Maxwell3dFilter, Maxwell3dSamplerConfig, Maxwell3dTexture2dUpload,
+        Tex2dBindingSpec, color_write_mask_to_vk, depth_attachment_ops, depth_barrier_src_sync,
+        merge_tex2d_bindings, validate_clear_depth, validate_texture_2d_upload,
+    };
+    use crate::VkBackendError;
+
+    #[test]
+    fn compare_op_and_blend_enum_vk_mappings_cover_all_variants() {
+        assert_eq!(CompareOp::Never.to_vk(), vk::CompareOp::NEVER);
+        assert_eq!(CompareOp::Less.to_vk(), vk::CompareOp::LESS);
+        assert_eq!(CompareOp::Equal.to_vk(), vk::CompareOp::EQUAL);
+        assert_eq!(CompareOp::LessOrEqual.to_vk(), vk::CompareOp::LESS_OR_EQUAL);
+        assert_eq!(CompareOp::Greater.to_vk(), vk::CompareOp::GREATER);
+        assert_eq!(CompareOp::NotEqual.to_vk(), vk::CompareOp::NOT_EQUAL);
+        assert_eq!(
+            CompareOp::GreaterOrEqual.to_vk(),
+            vk::CompareOp::GREATER_OR_EQUAL
+        );
+        assert_eq!(CompareOp::Always.to_vk(), vk::CompareOp::ALWAYS);
+
+        assert_eq!(BlendFactor::Zero.to_vk(), vk::BlendFactor::ZERO);
+        assert_eq!(BlendFactor::One.to_vk(), vk::BlendFactor::ONE);
+        assert_eq!(BlendFactor::SrcColor.to_vk(), vk::BlendFactor::SRC_COLOR);
+        assert_eq!(
+            BlendFactor::OneMinusSrcColor.to_vk(),
+            vk::BlendFactor::ONE_MINUS_SRC_COLOR
+        );
+        assert_eq!(BlendFactor::DstColor.to_vk(), vk::BlendFactor::DST_COLOR);
+        assert_eq!(
+            BlendFactor::OneMinusDstColor.to_vk(),
+            vk::BlendFactor::ONE_MINUS_DST_COLOR
+        );
+        assert_eq!(BlendFactor::SrcAlpha.to_vk(), vk::BlendFactor::SRC_ALPHA);
+        assert_eq!(
+            BlendFactor::OneMinusSrcAlpha.to_vk(),
+            vk::BlendFactor::ONE_MINUS_SRC_ALPHA
+        );
+        assert_eq!(BlendFactor::DstAlpha.to_vk(), vk::BlendFactor::DST_ALPHA);
+        assert_eq!(
+            BlendFactor::OneMinusDstAlpha.to_vk(),
+            vk::BlendFactor::ONE_MINUS_DST_ALPHA
+        );
+
+        assert_eq!(BlendOp::Add.to_vk(), vk::BlendOp::ADD);
+        assert_eq!(BlendOp::Subtract.to_vk(), vk::BlendOp::SUBTRACT);
+        assert_eq!(
+            BlendOp::ReverseSubtract.to_vk(),
+            vk::BlendOp::REVERSE_SUBTRACT
+        );
+        assert_eq!(BlendOp::Min.to_vk(), vk::BlendOp::MIN);
+        assert_eq!(BlendOp::Max.to_vk(), vk::BlendOp::MAX);
+
+        assert_eq!(Maxwell3dFilter::Nearest.to_vk(), vk::Filter::NEAREST);
+        assert_eq!(Maxwell3dFilter::Linear.to_vk(), vk::Filter::LINEAR);
+        assert_eq!(
+            Maxwell3dAddressMode::Repeat.to_vk(),
+            vk::SamplerAddressMode::REPEAT
+        );
+        assert_eq!(
+            Maxwell3dAddressMode::ClampToEdge.to_vk(),
+            vk::SamplerAddressMode::CLAMP_TO_EDGE
+        );
+        assert_eq!(
+            Maxwell3dAddressMode::MirroredRepeat.to_vk(),
+            vk::SamplerAddressMode::MIRRORED_REPEAT
+        );
+    }
+
+    #[test]
+    fn defaults_alpha_blend_and_color_write_mask_mapping() {
+        let d = DepthState::default();
+        assert!(!d.test_enable);
+        assert!(!d.write_enable);
+        assert_eq!(d.compare_op, CompareOp::Less);
+
+        let b = BlendState::default();
+        assert!(!b.enable);
+        assert_eq!(b.src_color, BlendFactor::One);
+        assert_eq!(b.dst_color, BlendFactor::Zero);
+        assert_eq!(b.color_op, BlendOp::Add);
+        assert_eq!(b.src_alpha, BlendFactor::One);
+        assert_eq!(b.dst_alpha, BlendFactor::Zero);
+        assert_eq!(b.alpha_op, BlendOp::Add);
+        assert_eq!(b.color_write_mask, 0x0F);
+
+        let ab = BlendState::alpha_blend();
+        let vk_att = ab.to_vk_attachment();
+        assert_eq!(vk_att.blend_enable, vk::TRUE);
+        assert_eq!(vk_att.src_color_blend_factor, vk::BlendFactor::SRC_ALPHA);
+        assert_eq!(
+            vk_att.dst_color_blend_factor,
+            vk::BlendFactor::ONE_MINUS_SRC_ALPHA
+        );
+        assert_eq!(vk_att.color_blend_op, vk::BlendOp::ADD);
+        assert_eq!(vk_att.src_alpha_blend_factor, vk::BlendFactor::ONE);
+        assert_eq!(
+            vk_att.dst_alpha_blend_factor,
+            vk::BlendFactor::ONE_MINUS_SRC_ALPHA
+        );
+        assert_eq!(vk_att.alpha_blend_op, vk::BlendOp::ADD);
+        assert_eq!(vk_att.color_write_mask, vk::ColorComponentFlags::RGBA);
+
+        assert_eq!(
+            color_write_mask_to_vk(0x00),
+            vk::ColorComponentFlags::empty()
+        );
+        assert_eq!(color_write_mask_to_vk(0x01), vk::ColorComponentFlags::R);
+        assert_eq!(color_write_mask_to_vk(0x02), vk::ColorComponentFlags::G);
+        assert_eq!(color_write_mask_to_vk(0x04), vk::ColorComponentFlags::B);
+        assert_eq!(color_write_mask_to_vk(0x08), vk::ColorComponentFlags::A);
+        assert_eq!(color_write_mask_to_vk(0x0F), vk::ColorComponentFlags::RGBA);
+    }
+
+    #[test]
+    fn texture_2d_upload_and_clear_depth_validators_fail_closed() {
+        let pixels = vec![0u8; 16];
+        let ok_upload = Maxwell3dTexture2dUpload {
+            width: 2,
+            height: 2,
+            format: PixelFormat::Rgba8Unorm,
+            pixels: &pixels,
+            sampler: Maxwell3dSamplerConfig::default(),
+        };
+        assert_eq!(
+            validate_texture_2d_upload(
+                ShaderStage::Vertex,
+                MAX_TEXTURE_2D_SLOTS - 1,
+                &ok_upload,
+                2
+            ),
+            Ok((vk::Format::R8G8B8A8_UNORM, 16))
+        );
+        assert_eq!(
+            validate_texture_2d_upload(ShaderStage::Fragment, 0, &ok_upload, 2),
+            Ok((vk::Format::R8G8B8A8_UNORM, 16))
+        );
+        assert_eq!(
+            validate_texture_2d_upload(ShaderStage::Compute, 0, &ok_upload, 4),
+            Err(VkBackendError::RecorderStateViolation(
+                "unsupported_texture_2d_stage"
+            ))
+        );
+        assert_eq!(
+            validate_texture_2d_upload(ShaderStage::Fragment, MAX_TEXTURE_2D_SLOTS, &ok_upload, 4),
+            Err(VkBackendError::RecorderStateViolation(
+                "texture_2d_slot_out_of_range"
+            ))
+        );
+        assert_eq!(
+            validate_texture_2d_upload(
+                ShaderStage::Fragment,
+                0,
+                &Maxwell3dTexture2dUpload {
+                    width: 0,
+                    ..ok_upload
+                },
+                4
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "texture_2d_invalid_dimensions"
+            ))
+        );
+        assert_eq!(
+            validate_texture_2d_upload(
+                ShaderStage::Fragment,
+                0,
+                &Maxwell3dTexture2dUpload {
+                    height: 0,
+                    ..ok_upload
+                },
+                4
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "texture_2d_invalid_dimensions"
+            ))
+        );
+        assert_eq!(
+            validate_texture_2d_upload(ShaderStage::Fragment, 0, &ok_upload, 1),
+            Err(VkBackendError::RecorderStateViolation(
+                "texture_2d_invalid_dimensions"
+            ))
+        );
+        assert_eq!(
+            validate_texture_2d_upload(
+                ShaderStage::Fragment,
+                0,
+                &Maxwell3dTexture2dUpload {
+                    width: 1,
+                    height: 2,
+                    ..ok_upload
+                },
+                1
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "texture_2d_invalid_dimensions"
+            ))
+        );
+        assert_eq!(
+            validate_texture_2d_upload(
+                ShaderStage::Fragment,
+                0,
+                &Maxwell3dTexture2dUpload {
+                    pixels: &pixels[..12],
+                    ..ok_upload
+                },
+                4
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "texture_2d_pixel_size_mismatch"
+            ))
+        );
+        assert_eq!(
+            validate_texture_2d_upload(
+                ShaderStage::Fragment,
+                0,
+                &Maxwell3dTexture2dUpload {
+                    format: PixelFormat::Rgb565Unorm,
+                    ..ok_upload
+                },
+                4
+            ),
+            Err(VkBackendError::UnsupportedSwapchainFormat(
+                PixelFormat::Rgb565Unorm
+            ))
+        );
+
+        assert_eq!(validate_clear_depth(0.0), Ok(0.0));
+        assert_eq!(validate_clear_depth(1.0), Ok(1.0));
+        assert_eq!(
+            validate_clear_depth(-0.01),
+            Err(VkBackendError::RecorderStateViolation(
+                "invalid_clear_depth"
+            ))
+        );
+        assert_eq!(
+            validate_clear_depth(1.01),
+            Err(VkBackendError::RecorderStateViolation(
+                "invalid_clear_depth"
+            ))
+        );
+        assert_eq!(
+            validate_clear_depth(f32::NAN),
+            Err(VkBackendError::RecorderStateViolation(
+                "invalid_clear_depth"
+            ))
+        );
+        assert_eq!(
+            validate_clear_depth(f32::INFINITY),
+            Err(VkBackendError::RecorderStateViolation(
+                "invalid_clear_depth"
+            ))
+        );
+    }
+
+    #[test]
+    fn merge_tex2d_bindings_merges_stages_and_checks_bounds() {
+        let vs_base = texture_2d_descriptor_binding(ShaderStage::Vertex, 0);
+        let fs_base = texture_2d_descriptor_binding(ShaderStage::Fragment, 0);
+        let vs = [Texture2dBinding {
+            binding: vs_base,
+            cbuf_byte_offset: 0,
+        }];
+        let fs = [
+            Texture2dBinding {
+                binding: fs_base,
+                cbuf_byte_offset: 0,
+            },
+            Texture2dBinding {
+                binding: fs_base + 1,
+                cbuf_byte_offset: 4,
+            },
+        ];
+        let merged = merge_tex2d_bindings(&vs, &fs).unwrap();
+        assert_eq!(
+            merged,
+            vec![
+                Tex2dBindingSpec {
+                    stage: ShaderStage::Vertex,
+                    slot: 0,
+                    descriptor_binding: vs_base,
+                    stage_flags: vk::ShaderStageFlags::VERTEX,
+                },
+                Tex2dBindingSpec {
+                    stage: ShaderStage::Fragment,
+                    slot: 0,
+                    descriptor_binding: fs_base,
+                    stage_flags: vk::ShaderStageFlags::FRAGMENT,
+                },
+                Tex2dBindingSpec {
+                    stage: ShaderStage::Fragment,
+                    slot: 1,
+                    descriptor_binding: fs_base + 1,
+                    stage_flags: vk::ShaderStageFlags::FRAGMENT,
+                },
+            ]
+        );
+        assert_eq!(
+            merge_tex2d_bindings(
+                &[Texture2dBinding {
+                    binding: vs_base - 1,
+                    cbuf_byte_offset: 0,
+                }],
+                &[]
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "texture_2d_binding_below_base"
+            ))
+        );
+        assert_eq!(
+            merge_tex2d_bindings(
+                &[],
+                &[Texture2dBinding {
+                    binding: fs_base + MAX_TEXTURE_2D_SLOTS,
+                    cbuf_byte_offset: 0,
+                }]
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "texture_2d_slot_out_of_range"
+            ))
+        );
+        assert_eq!(
+            merge_tex2d_bindings(
+                &[
+                    Texture2dBinding {
+                        binding: vs_base,
+                        cbuf_byte_offset: 0,
+                    },
+                    Texture2dBinding {
+                        binding: vs_base,
+                        cbuf_byte_offset: 4,
+                    },
+                ],
+                &[]
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "texture_2d_descriptor_binding_collision"
+            ))
+        );
+    }
+
+    #[test]
+    fn depth_sync_and_attachment_ops_cover_all_states() {
+        assert_eq!(
+            depth_barrier_src_sync(vk::ImageLayout::UNDEFINED),
+            (
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::AccessFlags::empty()
+            )
+        );
+        assert_eq!(
+            depth_barrier_src_sync(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+            (
+                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+            )
+        );
+
+        assert_eq!(
+            depth_attachment_ops(false, false),
+            (
+                vk::AttachmentLoadOp::DONT_CARE,
+                vk::AttachmentStoreOp::DONT_CARE
+            )
+        );
+        assert_eq!(
+            depth_attachment_ops(false, true),
+            (
+                vk::AttachmentLoadOp::DONT_CARE,
+                vk::AttachmentStoreOp::STORE
+            )
+        );
+        assert_eq!(
+            depth_attachment_ops(true, false),
+            (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE)
+        );
+        assert_eq!(
+            depth_attachment_ops(true, true),
+            (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE)
+        );
+    }
+}

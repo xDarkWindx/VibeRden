@@ -21,6 +21,7 @@ use crate::maxwell_3d::{
     Maxwell3dTopology, Maxwell3dVertexLayout, Maxwell3dVkPipeline, PipelineCompileRequest,
     compile_maxwell_pipeline_unlocked, compute_pipeline_key,
 };
+use crate::maxwell_3d_state::{BlendState, DepthState};
 
 type Res<T> = Result<T, E>;
 
@@ -176,6 +177,8 @@ impl PoolShared {
                     target_format: self.target_format,
                     topology: job.req.topology,
                     vertex_layout: &job.req.vertex_layout,
+                    depth_state: job.req.depth_state,
+                    blend_state: job.req.blend_state,
                     device_limits: &self.device_limits,
                     translate_config: &self.translate_config,
                 },
@@ -330,6 +333,8 @@ impl PipelineCompilePool {
             self.shared.target_format,
             req.topology,
             &req.vertex_layout,
+            req.depth_state,
+            req.blend_state,
             &self.shared.device_limits,
             &self.shared.translate_config,
         )?;
@@ -400,6 +405,8 @@ impl PipelineCompilePool {
         fs_bytecode: &[u8],
         topology: Maxwell3dTopology,
         vertex_layout: &Maxwell3dVertexLayout,
+        depth_state: DepthState,
+        blend_state: BlendState,
     ) -> Res<Arc<Maxwell3dVkPipeline>> {
         enum Lookup {
             Ready(Arc<Maxwell3dVkPipeline>),
@@ -412,6 +419,8 @@ impl PipelineCompilePool {
             self.shared.target_format,
             topology,
             vertex_layout,
+            depth_state,
+            blend_state,
             &self.shared.device_limits,
             &self.shared.translate_config,
         )?;
@@ -453,6 +462,8 @@ impl PipelineCompilePool {
                         target_format: self.shared.target_format,
                         topology,
                         vertex_layout,
+                        depth_state,
+                        blend_state,
                         device_limits: &self.shared.device_limits,
                         translate_config: &self.shared.translate_config,
                     },

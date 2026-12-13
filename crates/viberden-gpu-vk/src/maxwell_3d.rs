@@ -30,6 +30,11 @@ use crate::cmd_ops::{
 };
 use crate::context_probe::vk_err;
 use crate::maxwell_3d_pool::{MAX_PREFETCH_QUEUE_DEPTH, PipelineCompilePool};
+use crate::maxwell_3d_state::{
+    BlendState, DepthState, Maxwell3dTexture2dUpload, MaxwellDepthTarget, MaxwellTexture2d,
+    Tex2dBindingSpec, cmd_depth_barrier_to_attachment, cmd_tex2d_barrier_transfer_to_shader_read,
+    depth_attachment_ops, merge_tex2d_bindings, validate_clear_depth, validate_texture_2d_upload,
+};
 use crate::resources::{VkBufferEntry, create_2d_image_and_mem, dev_handles};
 use crate::shaders::validate_spirv_words;
 use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
@@ -386,6 +391,8 @@ pub struct Maxwell3dPipelineKey {
     pub target_format: PixelFormat,
     pub topology: Maxwell3dTopology,
     pub vertex_layout: Maxwell3dVertexLayout,
+    pub depth_state: DepthState,
+    pub blend_state: BlendState,
 }
 
 /// Owned compilation request suitable for synchronous or background pipeline compilation.
@@ -395,6 +402,8 @@ pub struct PipelineCompileRequest {
     pub fs_bytecode: Vec<u8>,
     pub topology: Maxwell3dTopology,
     pub vertex_layout: Maxwell3dVertexLayout,
+    pub depth_state: DepthState,
+    pub blend_state: BlendState,
 }
 
 /// Borrowed draw descriptor for `draw_arrays` and `draw_indexed`.
@@ -408,6 +417,8 @@ pub struct Maxwell3dDrawDesc<'a> {
     pub cbufs: &'a [(ShaderStage, u32, &'a [u8])],
     pub viewport: Maxwell3dViewport,
     pub scissor: Maxwell3dScissor,
+    pub depth_state: DepthState,
+    pub blend_state: BlendState,
 }
 
 /// Configuration for creating a [`Maxwell3dVkSession`].
@@ -457,18 +468,20 @@ pub(crate) struct CbufBindingSpec {
     pub(crate) min_bytes: u64,
 }
 
-/// Compiled Vulkan graphics pipeline + layouts + merged descriptor set 0 cbuf specs.
+/// Compiled Vulkan graphics pipeline + layouts + merged descriptor set 0 resource specs.
 pub struct Maxwell3dVkPipeline {
     pub(crate) pipeline: vk::Pipeline,
     pub(crate) pipeline_layout: vk::PipelineLayout,
     pub(crate) descriptor_set_layout: vk::DescriptorSetLayout,
     pub(crate) cbuf_bindings: Vec<CbufBindingSpec>,
+    pub(crate) tex2d_bindings: Vec<Tex2dBindingSpec>,
 }
 
 impl fmt::Debug for Maxwell3dVkPipeline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Maxwell3dVkPipeline")
             .field("cbuf_count", &self.cbuf_bindings.len())
+            .field("tex2d_count", &self.tex2d_bindings.len())
             .finish_non_exhaustive()
     }
 }
@@ -668,12 +681,18 @@ pub(crate) fn compute_shader_cache_key(
     ))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pipeline key builder groups all content-addressed state fields"
+)]
 pub(crate) fn compute_pipeline_key(
     vs_bytecode: &[u8],
     fs_bytecode: &[u8],
     target_format: PixelFormat,
     topology: Maxwell3dTopology,
     vertex_layout: &Maxwell3dVertexLayout,
+    depth_state: DepthState,
+    blend_state: BlendState,
     device_limits: &Maxwell3dDeviceLimits,
     translate_config: &TranslateConfig,
 ) -> Res<Maxwell3dPipelineKey> {
@@ -689,6 +708,8 @@ pub(crate) fn compute_pipeline_key(
         target_format,
         topology,
         vertex_layout: vertex_layout.clone(),
+        depth_state,
+        blend_state,
     })
 }
 
@@ -705,8 +726,44 @@ pub(crate) struct CompilePipelineInputs<'a> {
     pub(crate) target_format: PixelFormat,
     pub(crate) topology: Maxwell3dTopology,
     pub(crate) vertex_layout: &'a Maxwell3dVertexLayout,
+    pub(crate) depth_state: DepthState,
+    pub(crate) blend_state: BlendState,
     pub(crate) device_limits: &'a Maxwell3dDeviceLimits,
     pub(crate) translate_config: &'a TranslateConfig,
+}
+
+fn create_set0_descriptor_layout(
+    dev: &ash::Device,
+    cbuf_bindings: &[CbufBindingSpec],
+    tex2d_bindings: &[Tex2dBindingSpec],
+) -> Res<vk::DescriptorSetLayout> {
+    if cbuf_bindings.is_empty() && tex2d_bindings.is_empty() {
+        return Ok(vk::DescriptorSetLayout::null());
+    }
+    let mut vk_bindings =
+        Vec::with_capacity(cbuf_bindings.len().saturating_add(tex2d_bindings.len()));
+    for spec in cbuf_bindings {
+        vk_bindings.push(
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(spec.descriptor_binding)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(spec.stage_flags),
+        );
+    }
+    for spec in tex2d_bindings {
+        vk_bindings.push(
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(spec.descriptor_binding)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(spec.stage_flags),
+        );
+    }
+    let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&vk_bindings);
+    // SAFETY: `dev` is live and `vk_bindings` lives across `vkCreateDescriptorSetLayout`.
+    unsafe { dev.create_descriptor_set_layout(&dsl_info, None) }
+        .map_err(|e| vk_err("vkCreateDescriptorSetLayout", e))
 }
 
 /// Compiles Maxwell VS + FS bytecode to SPIR-V 1.3 and builds a Vulkan graphics pipeline
@@ -735,30 +792,12 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     }
     validate_spirv_structure(&fs_res.spirv).map_err(E::Shader)?;
 
-    if !vs_res.resources.textures_2d.is_empty() || !fs_res.resources.textures_2d.is_empty() {
-        return Err(E::RecorderStateViolation("maxwell_3d_textures_unsupported"));
-    }
     validate_vs_inputs_against_layout(&vs_res.resources.input_attrs, inputs.vertex_layout)?;
 
     let cbuf_bindings = merge_cbuf_bindings(&vs_res.resources.cbufs, &fs_res.resources.cbufs)?;
-    let desc_set_layout = if cbuf_bindings.is_empty() {
-        vk::DescriptorSetLayout::null()
-    } else {
-        let vk_bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = cbuf_bindings
-            .iter()
-            .map(|spec| {
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(spec.descriptor_binding)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(spec.stage_flags)
-            })
-            .collect();
-        let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&vk_bindings);
-        // SAFETY: `dev` is live and `vk_bindings` lives across `vkCreateDescriptorSetLayout`.
-        unsafe { dev.create_descriptor_set_layout(&dsl_info, None) }
-            .map_err(|e| vk_err("vkCreateDescriptorSetLayout", e))?
-    };
+    let tex2d_bindings =
+        merge_tex2d_bindings(&vs_res.resources.textures_2d, &fs_res.resources.textures_2d)?;
+    let desc_set_layout = create_set0_descriptor_layout(dev, &cbuf_bindings, &tex2d_bindings)?;
 
     let set_layouts = if desc_set_layout == vk::DescriptorSetLayout::null() {
         Vec::new()
@@ -804,6 +843,8 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         vk_format,
         inputs.topology,
         inputs.vertex_layout,
+        inputs.depth_state,
+        inputs.blend_state,
     );
     // SAFETY: Shader modules may be destroyed immediately after `vkCreateGraphicsPipelines`.
     unsafe { dev.destroy_shader_module(frag_mod, None) };
@@ -823,6 +864,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         pipeline_layout,
         descriptor_set_layout: desc_set_layout,
         cbuf_bindings,
+        tex2d_bindings,
     })
 }
 
@@ -854,6 +896,8 @@ fn build_graphics_pipeline(
     vk_format: vk::Format,
     topology: Maxwell3dTopology,
     vertex_layout: &Maxwell3dVertexLayout,
+    depth_state: DepthState,
+    blend_state: BlendState,
 ) -> Res<vk::Pipeline> {
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
@@ -900,15 +944,20 @@ fn build_graphics_pipeline(
         .line_width(1.0);
     let ms = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-    let blend_att = [vk::PipelineColorBlendAttachmentState::default()
-        .color_write_mask(vk::ColorComponentFlags::RGBA)
-        .blend_enable(false)];
+    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(depth_state.test_enable)
+        .depth_write_enable(depth_state.write_enable)
+        .depth_compare_op(depth_state.compare_op.to_vk())
+        .depth_bounds_test_enable(false)
+        .stencil_test_enable(false);
+    let blend_att = [blend_state.to_vk_attachment()];
     let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
     let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
     let color_fmts = [vk_format];
-    let mut rendering =
-        vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&color_fmts);
+    let mut rendering = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(&color_fmts)
+        .depth_attachment_format(vk::Format::D32_SFLOAT);
     let gp = vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
         .vertex_input_state(&vi)
@@ -916,6 +965,7 @@ fn build_graphics_pipeline(
         .viewport_state(&vp)
         .rasterization_state(&rs)
         .multisample_state(&ms)
+        .depth_stencil_state(&depth_stencil)
         .color_blend_state(&cb)
         .dynamic_state(&ds)
         .layout(layout)
@@ -1093,16 +1143,17 @@ fn validate_and_index_cbufs<'a>(
     Ok(provided)
 }
 
-fn prepare_cbuf_descriptors(
+fn prepare_descriptors(
     ctx: &VkHeadlessContext,
     dev: &ash::Device,
     pipe: &Maxwell3dVkPipeline,
     cbufs: &[(ShaderStage, u32, &[u8])],
+    textures_2d: &BTreeMap<(u8, u32), MaxwellTexture2d>,
     max_uniform_buffer_range: u32,
     transient: &mut DrawTransient,
 ) -> Res<Option<vk::DescriptorSet>> {
     let provided = validate_and_index_cbufs(cbufs)?;
-    if pipe.cbuf_bindings.is_empty() {
+    if pipe.cbuf_bindings.is_empty() && pipe.tex2d_bindings.is_empty() {
         return Ok(None);
     }
     let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
@@ -1132,11 +1183,37 @@ fn prepare_cbuf_descriptors(
         buffer_infos.push((spec.descriptor_binding, info));
     }
 
-    let desc_count = u32::try_from(pipe.cbuf_bindings.len())
-        .map_err(|_| E::RecorderStateViolation("cbuf_count_overflow"))?;
-    let pool_sizes = [vk::DescriptorPoolSize::default()
-        .ty(vk::DescriptorType::UNIFORM_BUFFER)
-        .descriptor_count(desc_count)];
+    let mut image_infos = Vec::with_capacity(pipe.tex2d_bindings.len());
+    for spec in &pipe.tex2d_bindings {
+        let tex = textures_2d
+            .get(&(spec.stage.as_u8(), spec.slot))
+            .ok_or(E::RecorderStateViolation("missing_texture_2d_binding"))?;
+        let info = vk::DescriptorImageInfo::default()
+            .sampler(tex.sampler)
+            .image_view(tex.view)
+            .image_layout(Lay::SHADER_READ_ONLY_OPTIMAL);
+        image_infos.push((spec.descriptor_binding, info));
+    }
+
+    let mut pool_sizes = Vec::with_capacity(2);
+    if !pipe.cbuf_bindings.is_empty() {
+        let desc_count = u32::try_from(pipe.cbuf_bindings.len())
+            .map_err(|_| E::RecorderStateViolation("cbuf_count_overflow"))?;
+        pool_sizes.push(
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(desc_count),
+        );
+    }
+    if !pipe.tex2d_bindings.is_empty() {
+        let tex_count = u32::try_from(pipe.tex2d_bindings.len())
+            .map_err(|_| E::RecorderStateViolation("texture_2d_count_overflow"))?;
+        pool_sizes.push(
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(tex_count),
+        );
+    }
     let pool_info = vk::DescriptorPoolCreateInfo::default()
         .max_sets(1)
         .pool_sizes(&pool_sizes);
@@ -1159,17 +1236,27 @@ fn prepare_cbuf_descriptors(
         )
     })?;
 
-    let writes: Vec<vk::WriteDescriptorSet<'_>> = buffer_infos
-        .iter()
-        .map(|(binding, buf_info)| {
+    let mut writes: Vec<vk::WriteDescriptorSet<'_>> =
+        Vec::with_capacity(buffer_infos.len().saturating_add(image_infos.len()));
+    for (binding, buf_info) in &buffer_infos {
+        writes.push(
             vk::WriteDescriptorSet::default()
                 .dst_set(desc_set)
                 .dst_binding(*binding)
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                .buffer_info(std::slice::from_ref(buf_info))
-        })
-        .collect();
-    // SAFETY: `desc_set` and all referenced UBO buffers are valid and not in use by the GPU.
+                .buffer_info(std::slice::from_ref(buf_info)),
+        );
+    }
+    for (binding, img_info) in &image_infos {
+        writes.push(
+            vk::WriteDescriptorSet::default()
+                .dst_set(desc_set)
+                .dst_binding(*binding)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(std::slice::from_ref(img_info)),
+        );
+    }
+    // SAFETY: `desc_set`, UBO buffers, and sampled texture views/samplers are valid and idle.
     unsafe { dev.update_descriptor_sets(&writes, &[]) };
     Ok(Some(desc_set))
 }
@@ -1197,15 +1284,17 @@ const fn finished_err() -> E {
 pub struct Maxwell3dVkSession {
     context: Option<VkHeadlessContext>,
     target: Option<MaxwellColorTarget>,
+    depth_target: Option<MaxwellDepthTarget>,
     vk_pipeline_cache: vk::PipelineCache,
     device_limits: Maxwell3dDeviceLimits,
+    textures_2d: BTreeMap<(u8, u32), MaxwellTexture2d>,
     pool: PipelineCompilePool,
     fence_seq: GpuFenceSeq,
     _not_send_or_sync: PhantomData<*const ()>,
 }
 
 impl Maxwell3dVkSession {
-    /// Creates a new Maxwell 3D Vulkan session owning `context` and an offscreen color target.
+    /// Creates a new Maxwell 3D Vulkan session owning `context` and offscreen color + D32 depth targets.
     pub fn new(context: VkHeadlessContext, config: &Maxwell3dSessionConfig) -> Res<Self> {
         let device_limits = {
             let (h, _) = dev_handles(&context)?;
@@ -1217,10 +1306,18 @@ impl Maxwell3dVkSession {
         let target =
             MaxwellColorTarget::create(&context, config.width, config.height, config.format)?;
         let (_, dev) = dev_handles(&context)?;
+        let depth_target = match MaxwellDepthTarget::create(&context, config.width, config.height) {
+            Ok(d) => d,
+            Err(e) => {
+                target.destroy(dev);
+                return Err(e);
+            }
+        };
         let vk_pipeline_cache =
             match create_vk_pipeline_cache(dev, config.initial_pipeline_cache.as_deref()) {
                 Ok(c) => c,
                 Err(e) => {
+                    depth_target.destroy(dev);
                     target.destroy(dev);
                     return Err(e);
                 }
@@ -1239,6 +1336,7 @@ impl Maxwell3dVkSession {
             Err(e) => {
                 // SAFETY: Pool initialization failed; no pipelines or workers reference `vk_pipeline_cache`.
                 unsafe { dev.destroy_pipeline_cache(vk_pipeline_cache, None) };
+                depth_target.destroy(dev);
                 target.destroy(dev);
                 return Err(e);
             }
@@ -1246,8 +1344,10 @@ impl Maxwell3dVkSession {
         Ok(Self {
             context: Some(context),
             target: Some(target),
+            depth_target: Some(depth_target),
             vk_pipeline_cache,
             device_limits,
+            textures_2d: BTreeMap::new(),
             pool,
             fence_seq: GpuFenceSeq::ZERO,
             _not_send_or_sync: PhantomData,
@@ -1316,10 +1416,124 @@ impl Maxwell3dVkSession {
         fs_bytecode: &[u8],
         topology: Maxwell3dTopology,
         vertex_layout: &Maxwell3dVertexLayout,
+        depth_state: DepthState,
+        blend_state: BlendState,
     ) -> Res<Arc<Maxwell3dVkPipeline>> {
         let _ = self.context.as_ref().ok_or_else(finished_err)?;
-        self.pool
-            .get_or_compile(vs_bytecode, fs_bytecode, topology, vertex_layout)
+        self.pool.get_or_compile(
+            vs_bytecode,
+            fs_bytecode,
+            topology,
+            vertex_layout,
+            depth_state,
+            blend_state,
+        )
+    }
+
+    /// Uploads a 2D RGBA/BGRA texture via staging buffer into descriptor set 0 `(stage, slot)`
+    /// (binding `texture_2d_descriptor_binding(stage, slot)`), replacing any previous texture in that slot.
+    pub fn upload_texture_2d(
+        &mut self,
+        stage: ShaderStage,
+        slot: u32,
+        upload: &Maxwell3dTexture2dUpload<'_>,
+    ) -> Res<()> {
+        let (vk_format, expected_bytes) = validate_texture_2d_upload(
+            stage,
+            slot,
+            upload,
+            self.device_limits.max_image_dimension_2d,
+        )?;
+        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let (tex, staging) = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let tex = MaxwellTexture2d::create_uninitialized(
+                ctx,
+                upload.width,
+                upload.height,
+                vk_format,
+                upload.sampler,
+            )?;
+            let staging = match VkBufferEntry::create(
+                ctx,
+                expected_bytes,
+                BufUse::TRANSFER_SRC,
+                host_flags,
+                false,
+            ) {
+                Ok(buf) => buf,
+                Err(e) => {
+                    if let Ok((_, dev)) = dev_handles(ctx) {
+                        tex.destroy(dev);
+                    }
+                    return Err(e);
+                }
+            };
+            if let Err(e) = staging.write_host(ctx, upload.pixels) {
+                staging.destroy(ctx);
+                if let Ok((_, dev)) = dev_handles(ctx) {
+                    tex.destroy(dev);
+                }
+                return Err(e);
+            }
+            (tex, staging)
+        };
+
+        let copy_res =
+            self.record_and_submit_tex2d_upload(tex.image, &staging, upload.width, upload.height);
+        if let Some(ctx) = self.context.as_ref() {
+            staging.destroy(ctx);
+        }
+        if let Err(e) = copy_res {
+            if let Some(ctx) = self.context.as_ref()
+                && let Ok((_, dev)) = dev_handles(ctx)
+            {
+                tex.destroy(dev);
+            }
+            return Err(e);
+        }
+
+        if let Some(old) = self.textures_2d.insert((stage.as_u8(), slot), tex)
+            && let Some(ctx) = self.context.as_ref()
+            && let Ok((_, dev)) = dev_handles(ctx)
+        {
+            old.destroy(dev);
+        }
+        Ok(())
+    }
+
+    fn record_and_submit_tex2d_upload(
+        &mut self,
+        image: vk::Image,
+        staging: &VkBufferEntry,
+        width: u32,
+        height: u32,
+    ) -> Res<()> {
+        let cb = self.begin_command_buffer()?;
+        {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            cmd_image_barrier(dev, cb, image, Lay::UNDEFINED, Lay::TRANSFER_DST_OPTIMAL)?;
+            let copy = [vk::BufferImageCopy::default()
+                .image_subresource(COLOR_LAYERS)
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })];
+            // SAFETY: `staging.buffer` holds `width * height * 4` bytes and `image` is in `TRANSFER_DST_OPTIMAL`.
+            unsafe {
+                dev.cmd_copy_buffer_to_image(
+                    cb,
+                    staging.buffer,
+                    image,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                    &copy,
+                );
+            }
+            cmd_tex2d_barrier_transfer_to_shader_read(dev, cb, image);
+        }
+        self.submit_and_wait(cb)
     }
 
     fn begin_command_buffer(&self) -> Res<vk::CommandBuffer> {
@@ -1364,41 +1578,98 @@ impl Maxwell3dVkSession {
             .map_err(|e| vk_err("vkWaitSemaphores", e))
     }
 
-    /// Clears the offscreen color target to `rgba` (`[r, g, b, a]` in `0.0..=1.0`).
-    pub fn clear_color(&mut self, rgba: [f32; 4]) -> Res<()> {
+    /// Explicitly clears the offscreen color and/or D32 depth attachments before draws.
+    pub fn clear_target(
+        &mut self,
+        clear_color: Option<[f32; 4]>,
+        clear_depth: Option<f32>,
+    ) -> Res<()> {
+        let validated_depth = match clear_depth {
+            Some(d) => Some(validate_clear_depth(d)?),
+            None => None,
+        };
+        if clear_color.is_none() && validated_depth.is_none() {
+            let _ = self.context.as_ref().ok_or_else(finished_err)?;
+            return Ok(());
+        }
         let cb = self.begin_command_buffer()?;
-        let (old_layout, image, view, width, height) = {
+        let (old_color_layout, color_image, color_view, width, height) = {
             let t = self.target.as_ref().ok_or_else(finished_err)?;
             (t.layout, t.image, t.view, t.width, t.height)
+        };
+        let (old_depth_layout, depth_image, depth_view) = {
+            let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
+            (d.layout, d.image, d.view)
         };
         {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (_, dev) = dev_handles(ctx)?;
-            cmd_image_barrier(dev, cb, image, old_layout, Lay::COLOR_ATTACHMENT_OPTIMAL)?;
-            let att = [vk::RenderingAttachmentInfo::default()
-                .image_view(view)
-                .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .clear_value(vk::ClearValue {
-                    color: vk::ClearColorValue { float32: rgba },
-                })];
+            let color_att = clear_color.map(|rgba| {
+                vk::RenderingAttachmentInfo::default()
+                    .image_view(color_view)
+                    .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(vk::ClearValue {
+                        color: vk::ClearColorValue { float32: rgba },
+                    })
+            });
+            if color_att.is_some() {
+                cmd_image_barrier(
+                    dev,
+                    cb,
+                    color_image,
+                    old_color_layout,
+                    Lay::COLOR_ATTACHMENT_OPTIMAL,
+                )?;
+            }
+            let depth_att = validated_depth.map(|d| {
+                cmd_depth_barrier_to_attachment(dev, cb, depth_image, old_depth_layout);
+                vk::RenderingAttachmentInfo::default()
+                    .image_view(depth_view)
+                    .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(vk::ClearValue {
+                        depth_stencil: vk::ClearDepthStencilValue {
+                            depth: d,
+                            stencil: 0,
+                        },
+                    })
+            });
             let area = vk::Rect2D::default().extent(vk::Extent2D { width, height });
-            let info = vk::RenderingInfo::default()
+            let color_slice = color_att.as_slice();
+            let mut info = vk::RenderingInfo::default()
                 .render_area(area)
                 .layer_count(1)
-                .color_attachments(&att);
-            // SAFETY: `dev` has `dynamicRendering` enabled and `view` is in `COLOR_ATTACHMENT_OPTIMAL`.
+                .color_attachments(color_slice);
+            if let Some(ref d_att) = depth_att {
+                info = info.depth_attachment(d_att);
+            }
+            // SAFETY: `dev` has `dynamicRendering` enabled and all attached views are in attachment-optimal layout.
             unsafe { dev.cmd_begin_rendering(cb, &info) };
             // SAFETY: Dynamic rendering pass was opened immediately above.
             unsafe { dev.cmd_end_rendering(cb) };
         }
         self.submit_and_wait(cb)?;
-        if let Some(t) = self.target.as_mut() {
+        if clear_color.is_some()
+            && let Some(t) = self.target.as_mut()
+        {
             t.layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
             t.initialized = true;
         }
+        if validated_depth.is_some()
+            && let Some(d) = self.depth_target.as_mut()
+        {
+            d.layout = Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            d.initialized = true;
+        }
         Ok(())
+    }
+
+    /// Clears the offscreen color target to `rgba` (`[r, g, b, a]` in `0.0..=1.0`).
+    pub fn clear_color(&mut self, rgba: [f32; 4]) -> Res<()> {
+        self.clear_target(Some(rgba), None)
     }
 
     /// Executes a non-indexed Maxwell 3D draw (`vkCmdDraw`) into the offscreen color target.
@@ -1478,6 +1749,8 @@ impl Maxwell3dVkSession {
             desc.fs_bytecode,
             desc.topology,
             desc.vertex_layout,
+            desc.depth_state,
+            desc.blend_state,
         )?;
         let mut transient = DrawTransient::empty();
         let draw_res =
@@ -1503,6 +1776,13 @@ impl Maxwell3dVkSession {
         };
         if !initialized {
             return Err(E::RecorderStateViolation("draw_uninitialized_target"));
+        }
+        let (depth_old_layout, depth_initialized, depth_image, depth_view) = {
+            let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
+            (d.layout, d.initialized, d.image, d.view)
+        };
+        if desc.depth_state.test_enable && !depth_initialized {
+            return Err(E::RecorderStateViolation("draw_uninitialized_depth"));
         }
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let desc_set = {
@@ -1530,11 +1810,12 @@ impl Maxwell3dVkSession {
                 }
                 transient.ib = Some(ib);
             }
-            prepare_cbuf_descriptors(
+            prepare_descriptors(
                 ctx,
                 dev,
                 pipe,
                 desc.cbufs,
+                &self.textures_2d,
                 self.device_limits.max_uniform_buffer_range,
                 transient,
             )?
@@ -1545,16 +1826,25 @@ impl Maxwell3dVkSession {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (_, dev) = dev_handles(ctx)?;
             cmd_image_barrier(dev, cb, image, old_layout, Lay::COLOR_ATTACHMENT_OPTIMAL)?;
+            cmd_depth_barrier_to_attachment(dev, cb, depth_image, depth_old_layout);
             let att = [vk::RenderingAttachmentInfo::default()
                 .image_view(view)
                 .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
                 .load_op(vk::AttachmentLoadOp::LOAD)
                 .store_op(vk::AttachmentStoreOp::STORE)];
+            let (depth_load_op, depth_store_op) =
+                depth_attachment_ops(depth_initialized, desc.depth_state.write_enable);
+            let depth_att = vk::RenderingAttachmentInfo::default()
+                .image_view(depth_view)
+                .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                .load_op(depth_load_op)
+                .store_op(depth_store_op);
             let area = vk::Rect2D::default().extent(vk::Extent2D { width, height });
             let info = vk::RenderingInfo::default()
                 .render_area(area)
                 .layer_count(1)
-                .color_attachments(&att);
+                .color_attachments(&att)
+                .depth_attachment(&depth_att);
             // SAFETY: `dev` has `dynamicRendering` enabled and `view` is in `COLOR_ATTACHMENT_OPTIMAL`.
             unsafe { dev.cmd_begin_rendering(cb, &info) };
             // SAFETY: `cb` is inside dynamic rendering and `pipe.pipeline` belongs to `dev`.
@@ -1613,6 +1903,12 @@ impl Maxwell3dVkSession {
         self.submit_and_wait(cb)?;
         if let Some(t) = self.target.as_mut() {
             t.layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
+        }
+        if let Some(d) = self.depth_target.as_mut() {
+            d.layout = Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            if desc.depth_state.write_enable {
+                d.initialized = true;
+            }
         }
         Ok(())
     }
@@ -1744,6 +2040,12 @@ impl Maxwell3dVkSession {
             // SAFETY: Device is idle, all workers are joined, and all pipelines are destroyed.
             unsafe { dev.destroy_pipeline_cache(cache, None) };
         }
+        for (_, tex) in std::mem::take(&mut self.textures_2d) {
+            tex.destroy(dev);
+        }
+        if let Some(depth) = self.depth_target.take() {
+            depth.destroy(dev);
+        }
         if let Some(target) = self.target.take() {
             target.destroy(dev);
         }
@@ -1809,12 +2111,16 @@ mod tests {
     };
 
     use super::{
-        AsyncPipelineCompileMode, Maxwell3dDeviceLimits, Maxwell3dDrawDesc, Maxwell3dIndexType,
-        Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dTopology, Maxwell3dVertexAttribute,
-        Maxwell3dVertexFormat, Maxwell3dVertexLayout, Maxwell3dViewport, Maxwell3dVkSession,
-        PipelineCompileRequest, merge_cbuf_bindings, validate_and_index_cbufs,
+        AsyncPipelineCompileMode, BlendState, DepthState, Maxwell3dDeviceLimits, Maxwell3dDrawDesc,
+        Maxwell3dIndexType, Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dTopology,
+        Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexLayout, Maxwell3dViewport,
+        Maxwell3dVkSession, PipelineCompileRequest, merge_cbuf_bindings, validate_and_index_cbufs,
         validate_cbuf_upload_range, validate_indexed_vertex_bounds,
         validate_vs_inputs_against_layout,
+    };
+    use crate::maxwell_3d_state::{
+        BlendFactor, BlendOp, CompareOp, MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode,
+        Maxwell3dFilter, Maxwell3dSamplerConfig, Maxwell3dTexture2dUpload,
     };
     use crate::{VkBackendError, VkHeadlessConfig, VkHeadlessContext};
 
@@ -2075,6 +2381,8 @@ mod tests {
                 cbufs: &[],
                 viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
                 scissor: Maxwell3dScissor::full_target(16, 16),
+                depth_state: DepthState::default(),
+                blend_state: BlendState::default(),
             };
             session.draw_arrays(&desc, 3, 0).unwrap();
 
@@ -2124,6 +2432,8 @@ mod tests {
             cbufs: &[(ShaderStage::Vertex, 0, &cbuf_right)],
             viewport: Maxwell3dViewport::full_target(32, 32).unwrap(),
             scissor: Maxwell3dScissor::full_target(32, 32),
+            depth_state: DepthState::default(),
+            blend_state: BlendState::default(),
         };
         session.draw_arrays(&desc_right, 6, 0).unwrap();
         assert_eq!(session.pipeline_cache_misses(), 1);
@@ -2192,6 +2502,8 @@ mod tests {
             cbufs: &[(ShaderStage::Vertex, 0, &cbuf)],
             viewport: Maxwell3dViewport::full_target(32, 32).unwrap(),
             scissor: Maxwell3dScissor::full_target(32, 32),
+            depth_state: DepthState::default(),
+            blend_state: BlendState::default(),
         };
         session.draw_arrays(&desc, 6, 0).unwrap();
 
@@ -2238,6 +2550,8 @@ mod tests {
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
+            depth_state: DepthState::default(),
+            blend_state: BlendState::default(),
         };
         session
             .draw_indexed(&desc, &idx_bytes, Maxwell3dIndexType::U16, 6, 0, 0)
@@ -2275,6 +2589,8 @@ mod tests {
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
+            depth_state: DepthState::default(),
+            blend_state: BlendState::default(),
         };
         let err = session.draw_arrays(&bad_desc, 3, 0).unwrap_err();
         assert_eq!(
@@ -2322,6 +2638,8 @@ mod tests {
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
+            depth_state: DepthState::default(),
+            blend_state: BlendState::default(),
         };
         session1.draw_arrays(&desc, 3, 0).unwrap();
         let cache_bytes = session1.export_pipeline_cache_bytes().unwrap();
@@ -2417,6 +2735,8 @@ mod tests {
                 fs_bytecode: fs.clone(),
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: layout.clone(),
+                depth_state: DepthState::default(),
+                blend_state: BlendState::default(),
             })
             .unwrap();
 
@@ -2443,6 +2763,8 @@ mod tests {
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
+            depth_state: DepthState::default(),
+            blend_state: BlendState::default(),
         };
         session.draw_arrays(&desc, 3, 0).unwrap();
         assert!(session.pipeline_cache_hits() >= 1);
@@ -2466,6 +2788,8 @@ mod tests {
             fs_bytecode: fs.clone(),
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: layout.clone(),
+            depth_state: DepthState::default(),
+            blend_state: BlendState::default(),
         };
         // Duplicate prefetches + immediate draw on the same key must compile once and never drop.
         session.prefetch_pipeline(req.clone()).unwrap();
@@ -2485,6 +2809,8 @@ mod tests {
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
+            depth_state: DepthState::default(),
+            blend_state: BlendState::default(),
         };
         session.draw_arrays(&desc, 3, 0).unwrap();
         assert_eq!(session.pipeline_cache_len(), 1);
@@ -2515,6 +2841,8 @@ mod tests {
                         fs_bytecode: fs_solid_color(r, 0.25, 0.75, 1.0),
                         topology: Maxwell3dTopology::TriangleList,
                         vertex_layout: layout.clone(),
+                        depth_state: DepthState::default(),
+                        blend_state: BlendState::default(),
                     })
                     .unwrap();
             }
@@ -2530,6 +2858,8 @@ mod tests {
                     fs_bytecode: fs_solid_color(0.5, g, 0.25, 1.0),
                     topology: Maxwell3dTopology::TriangleList,
                     vertex_layout: layout.clone(),
+                    depth_state: DepthState::default(),
+                    blend_state: BlendState::default(),
                 })
                 .unwrap();
         }
@@ -2725,6 +3055,8 @@ mod tests {
             cbufs: &[(ShaderStage::Vertex, 0, &oversized_cbuf)],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
+            depth_state: DepthState::default(),
+            blend_state: BlendState::default(),
         };
         session.draw_arrays(&desc, 3, 0).unwrap();
 
@@ -2845,7 +3177,7 @@ mod tests {
     }
 
     #[test]
-    fn rtx_b1_rejects_tex_texs_tld_in_draw_and_prefetch_without_caching() {
+    fn rtx_b1_textures_fail_closed_when_unbound_and_sample_when_bound() {
         let vs_plain = vs_passthrough_pos();
         let fs_plain = fs_solid_color(1.0, 0.0, 0.0, 1.0);
         let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
@@ -2900,7 +3232,7 @@ mod tests {
             (&vs_tld, &fs_plain),
         ];
 
-        // 1. Synchronous draw_arrays rejects every TEX/TEXS/TLD pair and publishes 0 pipelines.
+        // 1. Drawing with any TEX/TEXS/TLD pair when (stage, slot 0) is unbound fails closed cleanly.
         let mut sync_session = new_session(16, 16, PixelFormat::Rgba8Unorm);
         sync_session.clear_color([0.0, 0.0, 0.0, 1.0]).unwrap();
         for (vs, fs) in pairs {
@@ -2913,49 +3245,70 @@ mod tests {
                 cbufs: &[],
                 viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
                 scissor: Maxwell3dScissor::full_target(16, 16),
+                depth_state: DepthState::default(),
+                blend_state: BlendState::default(),
             };
             assert_eq!(
                 sync_session.draw_arrays(&desc, 3, 0),
                 Err(VkBackendError::RecorderStateViolation(
-                    "maxwell_3d_textures_unsupported"
+                    "missing_texture_2d_binding"
                 ))
             );
-            assert_eq!(sync_session.pipeline_cache_len(), 0);
         }
-        assert_eq!(sync_session.finish().unwrap().error_count, 0);
 
-        // 2. Async prefetch_pipeline + draw_arrays rejects every TEX/TEXS/TLD pair and caches 0 pipelines.
-        let mut async_session = new_async_session(16, 16);
-        async_session.clear_color([0.0, 0.0, 0.0, 1.0]).unwrap();
-        for (vs, fs) in pairs {
-            async_session
-                .prefetch_pipeline(PipelineCompileRequest {
-                    vs_bytecode: vs.to_vec(),
-                    fs_bytecode: fs.to_vec(),
-                    topology: Maxwell3dTopology::TriangleList,
-                    vertex_layout: layout.clone(),
-                })
-                .unwrap();
-            let desc = Maxwell3dDrawDesc {
-                vs_bytecode: vs,
-                fs_bytecode: fs,
-                topology: Maxwell3dTopology::TriangleList,
-                vertex_layout: &layout,
-                vertex_data: &verts,
-                cbufs: &[],
-                viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
-                scissor: Maxwell3dScissor::full_target(16, 16),
-            };
-            assert_eq!(
-                async_session.draw_arrays(&desc, 3, 0),
-                Err(VkBackendError::RecorderStateViolation(
-                    "maxwell_3d_textures_unsupported"
-                ))
-            );
-            assert_eq!(async_session.pipeline_cache_len(), 0);
-            assert_eq!(async_session.async_prefetches_completed(), 0);
-        }
-        assert_eq!(async_session.finish().unwrap().error_count, 0);
+        // 2. Uploading (Fragment, 0) satisfies FS TEXS and TLD while leaving (Vertex, 0) unbound!
+        let tex_px: [u8; 4] = [64, 192, 128, 255];
+        sync_session
+            .upload_texture_2d(
+                ShaderStage::Fragment,
+                0,
+                &Maxwell3dTexture2dUpload {
+                    width: 1,
+                    height: 1,
+                    format: PixelFormat::Rgba8Unorm,
+                    pixels: &tex_px,
+                    sampler: Maxwell3dSamplerConfig::default(),
+                },
+            )
+            .unwrap();
+        let texs_desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs_plain,
+            fs_bytecode: &fs_texs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_data: &verts,
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
+            scissor: Maxwell3dScissor::full_target(16, 16),
+            depth_state: DepthState::default(),
+            blend_state: BlendState::default(),
+        };
+        sync_session.draw_arrays(&texs_desc, 3, 0).unwrap();
+        let rgba_texs = sync_session.readback_rgba().unwrap();
+        assert_eq!(pixel_at(&rgba_texs, 16, 8, 8), [64, 192, 128, 255]);
+
+        let tld_desc = Maxwell3dDrawDesc {
+            fs_bytecode: &fs_tld,
+            ..texs_desc
+        };
+        sync_session.clear_color([0.0, 0.0, 0.0, 1.0]).unwrap();
+        sync_session.draw_arrays(&tld_desc, 3, 0).unwrap();
+        let rgba_tld = sync_session.readback_rgba().unwrap();
+        assert_eq!(pixel_at(&rgba_tld, 16, 8, 8), [64, 192, 128, 255]);
+
+        // Vertex slot 0 is still unbound even though Fragment slot 0 is bound (per-stage isolation!).
+        let vs_tld_desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs_tld,
+            fs_bytecode: &fs_plain,
+            ..texs_desc
+        };
+        assert_eq!(
+            sync_session.draw_arrays(&vs_tld_desc, 3, 0),
+            Err(VkBackendError::RecorderStateViolation(
+                "missing_texture_2d_binding"
+            ))
+        );
+        assert_eq!(sync_session.finish().unwrap().error_count, 0);
     }
 
     #[test]
@@ -3067,6 +3420,8 @@ mod tests {
             ],
             viewport: Maxwell3dViewport::full_target(32, 32).unwrap(),
             scissor: Maxwell3dScissor::full_target(32, 32),
+            depth_state: DepthState::default(),
+            blend_state: BlendState::default(),
         };
         session.draw_arrays(&desc, 6, 0).unwrap();
 
@@ -3334,6 +3689,8 @@ mod tests {
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
+            depth_state: DepthState::default(),
+            blend_state: BlendState::default(),
         };
         assert_eq!(
             session.draw_arrays(&desc, 3, 0),
@@ -3375,6 +3732,8 @@ mod tests {
                 cbufs: &[(ShaderStage::Fragment, 0, &cbuf)],
                 viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
                 scissor: Maxwell3dScissor::full_target(4, 4),
+                depth_state: DepthState::default(),
+                blend_state: BlendState::default(),
             };
             session.draw_arrays(&desc, 3, 0).unwrap();
             let rgba = session.readback_rgba().unwrap();
@@ -3404,6 +3763,8 @@ mod tests {
                 cbufs: &[(ShaderStage::Fragment, 0, &cbuf)],
                 viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
                 scissor: Maxwell3dScissor::full_target(4, 4),
+                depth_state: DepthState::default(),
+                blend_state: BlendState::default(),
             };
             session.draw_arrays(&desc, 3, 0).unwrap();
             let rgba = session.readback_rgba().unwrap();
@@ -3462,6 +3823,8 @@ mod tests {
                     cbufs: &[(ShaderStage::Fragment, 0, &cbuf)],
                     viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
                     scissor: Maxwell3dScissor::full_target(4, 4),
+                    depth_state: DepthState::default(),
+                    blend_state: BlendState::default(),
                 };
                 session.draw_arrays(&desc, 3, 0).unwrap();
                 let rgba = session.readback_rgba().unwrap();
@@ -3491,6 +3854,8 @@ mod tests {
                 cbufs: &[(ShaderStage::Fragment, 0, &cbuf)],
                 viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
                 scissor: Maxwell3dScissor::full_target(4, 4),
+                depth_state: DepthState::default(),
+                blend_state: BlendState::default(),
             };
             session.draw_arrays(&desc, 3, 0).unwrap();
             let rgba = session.readback_rgba().unwrap();
@@ -3522,6 +3887,8 @@ mod tests {
                 fs_bytecode: fs.clone(),
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: layout.clone(),
+                depth_state: DepthState::default(),
+                blend_state: BlendState::default(),
             })
             .unwrap();
         assert_eq!(session.prefetch_queue_full_drops(), 1);
@@ -3531,6 +3898,8 @@ mod tests {
                 fs_bytecode: fs.clone(),
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: layout.clone(),
+                depth_state: DepthState::default(),
+                blend_state: BlendState::default(),
             })
             .unwrap();
         assert_eq!(session.prefetch_queue_full_drops(), 2);
@@ -3547,10 +3916,437 @@ mod tests {
             cbufs: &[],
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
+            depth_state: DepthState::default(),
+            blend_state: BlendState::default(),
         };
         session.draw_arrays(&desc, 3, 0).unwrap();
         let rgba = session.readback_rgba().unwrap();
         assert_eq!(pixel_at(&rgba, 16, 8, 8), [0, 255, 0, 255]);
         assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    fn enc_texs_rgba_2d(dest_a: u8, dest_b: u8, reg_u: u8, reg_v: u8, cbuf_word_off: u16) -> u64 {
+        (0xD000u64 << 48)
+            | (1u64 << 59)
+            | (1u64 << 53)
+            | (4u64 << 50)
+            | (u64::from(cbuf_word_off & 0x1FFF) << 36)
+            | (u64::from(dest_b) << 28)
+            | (u64::from(reg_v) << 20)
+            | PRED_PT
+            | (u64::from(reg_u) << 8)
+            | u64::from(dest_a)
+    }
+
+    fn vs_pos_uv() -> Vec<u8> {
+        let hdr = MaxwellHeader::synthetic_vertex(&[(0, 0xF), (1, 0x3)], 0xF, &[(0, 0x3)]);
+        build_stream(
+            hdr,
+            &[
+                enc_ald(0, 0x80, 3), // R0..R3 = Generic0 (pos)
+                enc_ald(4, 0x90, 1), // R4..R5 = Generic1.xy (uv)
+                enc_ast(0, 0x70, 3), // Position = R0..R3
+                enc_ast(4, 0x80, 1), // Generic0.xy = R4..R5
+                enc_exit(),
+            ],
+        )
+    }
+
+    fn fs_sample_texs_slot0() -> Vec<u8> {
+        let hdr = MaxwellHeader::synthetic_fragment(
+            &[(0, [PixelImap::Perspective; 4])],
+            0x0000_000F,
+            false,
+        );
+        build_stream(
+            hdr,
+            &[
+                enc_ipa(4, 32),                  // R4 = Generic0.x (u)
+                enc_ipa(5, 33),                  // R5 = Generic0.y (v)
+                enc_texs_rgba_2d(0, 2, 4, 5, 0), // R0..R3 = TEXS.2D(R4, R5, slot 0)
+                enc_exit(),
+            ],
+        )
+    }
+
+    fn pos_uv_layout() -> Maxwell3dVertexLayout {
+        Maxwell3dVertexLayout {
+            stride: 24,
+            attributes: vec![
+                Maxwell3dVertexAttribute {
+                    location: 0,
+                    format: Maxwell3dVertexFormat::Float4,
+                    offset: 0,
+                },
+                Maxwell3dVertexAttribute {
+                    location: 1,
+                    format: Maxwell3dVertexFormat::Float2,
+                    offset: 16,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn rtx_stage2_texs_2d_checkerboard_sampling_and_slot_replacement() {
+        let mut session = new_session(16, 16, PixelFormat::Rgba8Unorm);
+        session
+            .clear_target(Some([0.0, 0.0, 0.0, 1.0]), Some(1.0))
+            .unwrap();
+
+        // 2x2 RGBA8 checkerboard: TL=Red, TR=Green, BL=Blue, BR=Yellow.
+        let checker: [u8; 16] = [
+            255, 0, 0, 255, 0, 255, 0, 255, // row 0 (v in [0, 0.5))
+            0, 0, 255, 255, 255, 255, 0, 255, // row 1 (v in [0.5, 1])
+        ];
+        session
+            .upload_texture_2d(
+                ShaderStage::Fragment,
+                0,
+                &Maxwell3dTexture2dUpload {
+                    width: 2,
+                    height: 2,
+                    format: PixelFormat::Rgba8Unorm,
+                    pixels: &checker,
+                    sampler: Maxwell3dSamplerConfig {
+                        min_filter: Maxwell3dFilter::Nearest,
+                        mag_filter: Maxwell3dFilter::Nearest,
+                        address_u: Maxwell3dAddressMode::ClampToEdge,
+                        address_v: Maxwell3dAddressMode::ClampToEdge,
+                    },
+                },
+            )
+            .unwrap();
+
+        let vs = vs_pos_uv();
+        let fs = fs_sample_texs_slot0();
+        let layout = pos_uv_layout();
+        let verts = encode_f32s(&[
+            -1.0, -1.0, 0.0, 1.0, 0.0, 0.0, //
+            1.0, -1.0, 0.0, 1.0, 1.0, 0.0, //
+            1.0, 1.0, 0.0, 1.0, 1.0, 1.0, //
+            -1.0, -1.0, 0.0, 1.0, 0.0, 0.0, //
+            1.0, 1.0, 0.0, 1.0, 1.0, 1.0, //
+            -1.0, 1.0, 0.0, 1.0, 0.0, 1.0, //
+        ]);
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_data: &verts,
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
+            scissor: Maxwell3dScissor::full_target(16, 16),
+            depth_state: DepthState::default(),
+            blend_state: BlendState::default(),
+        };
+        session.draw_arrays(&desc, 6, 0).unwrap();
+
+        let rgba = session.readback_rgba().unwrap();
+        assert_eq!(pixel_at(&rgba, 16, 4, 4), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&rgba, 16, 12, 4), [0, 255, 0, 255]);
+        assert_eq!(pixel_at(&rgba, 16, 4, 12), [0, 0, 255, 255]);
+        assert_eq!(pixel_at(&rgba, 16, 12, 12), [255, 255, 0, 255]);
+
+        // Replace Fragment slot 0 with a 1x1 BGRA8 cyan texture -> RGBA [0, 255, 255, 255].
+        let bgra_cyan: [u8; 4] = [255, 255, 0, 255];
+        session
+            .upload_texture_2d(
+                ShaderStage::Fragment,
+                0,
+                &Maxwell3dTexture2dUpload {
+                    width: 1,
+                    height: 1,
+                    format: PixelFormat::Bgra8Unorm,
+                    pixels: &bgra_cyan,
+                    sampler: Maxwell3dSamplerConfig {
+                        min_filter: Maxwell3dFilter::Linear,
+                        mag_filter: Maxwell3dFilter::Linear,
+                        address_u: Maxwell3dAddressMode::Repeat,
+                        address_v: Maxwell3dAddressMode::MirroredRepeat,
+                    },
+                },
+            )
+            .unwrap();
+        session.draw_arrays(&desc, 6, 0).unwrap();
+        assert_eq!(session.pipeline_cache_hits(), 1);
+        let rgba2 = session.readback_rgba().unwrap();
+        assert_eq!(pixel_at(&rgba2, 16, 8, 8), [0, 255, 255, 255]);
+
+        let pipe = session
+            .get_or_compile_pipeline(
+                &vs,
+                &fs,
+                Maxwell3dTopology::TriangleList,
+                &layout,
+                DepthState::default(),
+                BlendState::default(),
+            )
+            .unwrap();
+        let dbg = format!("{pipe:?}");
+        assert!(
+            dbg.contains("Maxwell3dVkPipeline")
+                && dbg.contains("cbuf_count")
+                && dbg.contains("tex2d_count: 1"),
+            "unexpected pipeline debug format: {dbg}"
+        );
+
+        let report = session.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+    }
+
+    #[test]
+    fn rtx_clear_target_depth_occlusion_and_alpha_blending() {
+        let mut session = new_session(32, 32, PixelFormat::Rgba8Unorm);
+        session.clear_target(None, None).unwrap();
+        session
+            .clear_target(Some([0.0, 0.0, 0.0, 1.0]), Some(1.0))
+            .unwrap();
+
+        let vs = vs_passthrough_pos();
+        let fs_red = fs_solid_color(1.0, 0.0, 0.0, 1.0);
+        let fs_blue = fs_solid_color(0.0, 0.0, 1.0, 1.0);
+        let fs_green_half = fs_solid_color(0.0, 1.0, 0.0, 0.5);
+        let layout = pos_only_layout();
+
+        let depth_less_write = DepthState {
+            test_enable: true,
+            write_enable: true,
+            compare_op: CompareOp::Less,
+        };
+        let depth_less_readonly = DepthState {
+            test_enable: true,
+            write_enable: false,
+            compare_op: CompareOp::Less,
+        };
+
+        // Draw 1: near red quad at z = 0.25 covering left 75% (x in [-1.0, 0.5]).
+        let near_verts = encode_f32s(&[
+            -1.0, -1.0, 0.25, 1.0, //
+            0.5, -1.0, 0.25, 1.0, //
+            0.5, 1.0, 0.25, 1.0, //
+            -1.0, -1.0, 0.25, 1.0, //
+            0.5, 1.0, 0.25, 1.0, //
+            -1.0, 1.0, 0.25, 1.0, //
+        ]);
+        let desc_near = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs_red,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_data: &near_verts,
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(32, 32).unwrap(),
+            scissor: Maxwell3dScissor::full_target(32, 32),
+            depth_state: depth_less_write,
+            blend_state: BlendState::default(),
+        };
+        session.draw_arrays(&desc_near, 6, 0).unwrap();
+
+        // Draw 2: far blue fullscreen triangle at z = 0.75 (occluded on left by z=0.25, visible on right).
+        let far_verts = encode_f32s(&[
+            -1.0, -1.0, 0.75, 1.0, //
+            3.0, -1.0, 0.75, 1.0, //
+            -1.0, 3.0, 0.75, 1.0, //
+        ]);
+        let desc_far = Maxwell3dDrawDesc {
+            fs_bytecode: &fs_blue,
+            vertex_data: &far_verts,
+            ..desc_near
+        };
+        session.draw_arrays(&desc_far, 3, 0).unwrap();
+
+        let rgba_depth = session.readback_rgba().unwrap();
+        assert_eq!(pixel_at(&rgba_depth, 32, 8, 16), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&rgba_depth, 32, 28, 16), [0, 0, 255, 255]);
+
+        // Draw 3: semi-transparent green overlay at z = 0.10 (passes Less over both 0.25 and 0.75).
+        let blend_verts = encode_f32s(&[
+            -1.0, -1.0, 0.10, 1.0, //
+            3.0, -1.0, 0.10, 1.0, //
+            -1.0, 3.0, 0.10, 1.0, //
+        ]);
+        let blend_state = BlendState {
+            enable: true,
+            src_color: BlendFactor::SrcAlpha,
+            dst_color: BlendFactor::OneMinusSrcAlpha,
+            color_op: BlendOp::Add,
+            src_alpha: BlendFactor::One,
+            dst_alpha: BlendFactor::OneMinusSrcAlpha,
+            alpha_op: BlendOp::Add,
+            color_write_mask: 0x0F,
+        };
+        let desc_blend = Maxwell3dDrawDesc {
+            fs_bytecode: &fs_green_half,
+            vertex_data: &blend_verts,
+            depth_state: depth_less_readonly,
+            blend_state,
+            ..desc_near
+        };
+        session.draw_arrays(&desc_blend, 3, 0).unwrap();
+
+        let rgba_blended = session.readback_rgba().unwrap();
+        let left = pixel_at(&rgba_blended, 32, 8, 16);
+        assert!(
+            (126..=129).contains(&left[0])
+                && (126..=129).contains(&left[1])
+                && left[2] == 0
+                && left[3] == 255,
+            "expected 50% green over red, got {left:?}"
+        );
+        let right = pixel_at(&rgba_blended, 32, 28, 16);
+        assert!(
+            right[0] == 0
+                && (126..=129).contains(&right[1])
+                && (126..=129).contains(&right[2])
+                && right[3] == 255,
+            "expected 50% green over blue, got {right:?}"
+        );
+
+        let report = session.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+    }
+
+    #[test]
+    fn rtx_negative_vuid_guards_for_textures_depth_and_clear() {
+        let mut session = new_session(16, 16, PixelFormat::Rgba8Unorm);
+
+        let px16 = vec![0u8; 16];
+        let base_upload = Maxwell3dTexture2dUpload {
+            width: 2,
+            height: 2,
+            format: PixelFormat::Rgba8Unorm,
+            pixels: &px16,
+            sampler: Maxwell3dSamplerConfig::default(),
+        };
+        let bad_uploads = [
+            (
+                ShaderStage::Compute,
+                0,
+                base_upload,
+                VkBackendError::RecorderStateViolation("unsupported_texture_2d_stage"),
+            ),
+            (
+                ShaderStage::Fragment,
+                0,
+                Maxwell3dTexture2dUpload {
+                    width: 0,
+                    ..base_upload
+                },
+                VkBackendError::RecorderStateViolation("texture_2d_invalid_dimensions"),
+            ),
+            (
+                ShaderStage::Fragment,
+                0,
+                Maxwell3dTexture2dUpload {
+                    width: u32::MAX,
+                    height: 1,
+                    ..base_upload
+                },
+                VkBackendError::RecorderStateViolation("texture_2d_invalid_dimensions"),
+            ),
+            (
+                ShaderStage::Fragment,
+                0,
+                Maxwell3dTexture2dUpload {
+                    pixels: &px16[..12],
+                    ..base_upload
+                },
+                VkBackendError::RecorderStateViolation("texture_2d_pixel_size_mismatch"),
+            ),
+            (
+                ShaderStage::Fragment,
+                MAX_TEXTURE_2D_SLOTS,
+                base_upload,
+                VkBackendError::RecorderStateViolation("texture_2d_slot_out_of_range"),
+            ),
+            (
+                ShaderStage::Fragment,
+                0,
+                Maxwell3dTexture2dUpload {
+                    format: PixelFormat::Rgb565Unorm,
+                    ..base_upload
+                },
+                VkBackendError::UnsupportedSwapchainFormat(PixelFormat::Rgb565Unorm),
+            ),
+        ];
+        for (stage, slot, upload, expected) in bad_uploads {
+            assert_eq!(
+                session.upload_texture_2d(stage, slot, &upload),
+                Err(expected)
+            );
+        }
+
+        for bad_depth in [-0.1, 1.5, f32::NAN] {
+            assert_eq!(
+                session.clear_target(None, Some(bad_depth)),
+                Err(VkBackendError::RecorderStateViolation(
+                    "invalid_clear_depth"
+                ))
+            );
+        }
+
+        session.clear_color([0.0, 0.0, 0.0, 1.0]).unwrap();
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(1.0, 1.0, 1.0, 1.0);
+        let layout = pos_only_layout();
+        let verts = encode_f32s(&[
+            -1.0, -1.0, 0.5, 1.0, //
+            3.0, -1.0, 0.5, 1.0, //
+            -1.0, 3.0, 0.5, 1.0, //
+        ]);
+        let depth_desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_data: &verts,
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
+            scissor: Maxwell3dScissor::full_target(16, 16),
+            depth_state: DepthState {
+                test_enable: true,
+                write_enable: true,
+                compare_op: CompareOp::Less,
+            },
+            blend_state: BlendState::default(),
+        };
+        assert_eq!(
+            session.draw_arrays(&depth_desc, 3, 0),
+            Err(VkBackendError::RecorderStateViolation(
+                "draw_uninitialized_depth"
+            ))
+        );
+
+        let vs_uv = vs_pos_uv();
+        let fs_tex = fs_sample_texs_slot0();
+        let uv_layout = pos_uv_layout();
+        let uv_verts = encode_f32s(&[
+            -1.0, -1.0, 0.0, 1.0, 0.0, 0.0, //
+            3.0, -1.0, 0.0, 1.0, 2.0, 0.0, //
+            -1.0, 3.0, 0.0, 1.0, 0.0, 2.0, //
+        ]);
+        let tex_desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs_uv,
+            fs_bytecode: &fs_tex,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &uv_layout,
+            vertex_data: &uv_verts,
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
+            scissor: Maxwell3dScissor::full_target(16, 16),
+            depth_state: DepthState::default(),
+            blend_state: BlendState::default(),
+        };
+        assert_eq!(
+            session.draw_arrays(&tex_desc, 3, 0),
+            Err(VkBackendError::RecorderStateViolation(
+                "missing_texture_2d_binding"
+            ))
+        );
+
+        let report = session.finish().unwrap();
+        assert_eq!(report.error_count, 0);
     }
 }

@@ -10,6 +10,7 @@ pub mod device_policy;
 pub mod headless;
 pub mod maxwell_3d;
 pub(crate) mod maxwell_3d_pool;
+pub mod maxwell_3d_state;
 pub mod recorder;
 pub(crate) mod resources;
 pub mod seams;
@@ -38,6 +39,10 @@ pub use maxwell_3d::{
     Maxwell3dVkPipeline, Maxwell3dVkSession, PipelineCompileRequest,
 };
 pub use maxwell_3d_pool::MAX_PREFETCH_QUEUE_DEPTH;
+pub use maxwell_3d_state::{
+    BlendFactor, BlendOp, BlendState, CompareOp, DepthState, MAX_TEXTURE_2D_SLOTS,
+    Maxwell3dAddressMode, Maxwell3dFilter, Maxwell3dSamplerConfig, Maxwell3dTexture2dUpload,
+};
 pub use recorder::{DrawBindMask, OpenPassState, RecordedAction, RecorderState};
 pub use seams::{
     BASELINE_DEVICE_EXTENSIONS, BASELINE_INSTANCE_EXTENSIONS, GlobalDrainReason,

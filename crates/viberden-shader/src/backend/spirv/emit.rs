@@ -1758,4 +1758,431 @@ mod tests {
             );
         }
     }
+
+    fn spv_insts(words: &[u32]) -> Vec<(u16, &[u32])> {
+        let mut out = Vec::new();
+        let mut pos = 5usize;
+        while pos < words.len() {
+            let hdr = words[pos];
+            let wc = usize::try_from(hdr >> 16).unwrap_or(1);
+            let op = u16::try_from(hdr & 0xFFFF).unwrap_or(0);
+            out.push((op, &words[pos.saturating_add(1)..pos.saturating_add(wc)]));
+            pos = pos.saturating_add(wc);
+        }
+        out
+    }
+
+    #[test]
+    fn emit_spirv_stage2_ops_sysvals_textures_compute_and_direct_entrypoint() {
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let blk = prog.new_block();
+        let f1 = prog.emit(blk, Some(IrType::F32), Inst::ConstF32(1.0f32.to_bits()));
+        let f2 = prog.emit(blk, Some(IrType::F32), Inst::ConstF32(2.0f32.to_bits()));
+        let u1 = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(4));
+        let u2 = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(8));
+
+        let mut cur_f = prog.emit(blk, Some(IrType::F32), Inst::FNeg(f1));
+        cur_f = prog.emit(blk, Some(IrType::F32), Inst::FAbs(cur_f));
+        cur_f = prog.emit(blk, Some(IrType::F32), Inst::FDiv(cur_f, f2));
+        cur_f = prog.emit(blk, Some(IrType::F32), Inst::FSqrt(cur_f));
+        cur_f = prog.emit(blk, Some(IrType::F32), Inst::FInvSqrt(cur_f));
+        cur_f = prog.emit(blk, Some(IrType::F32), Inst::FSin(cur_f));
+        cur_f = prog.emit(blk, Some(IrType::F32), Inst::FCos(cur_f));
+        cur_f = prog.emit(blk, Some(IrType::F32), Inst::FExp2(cur_f));
+        cur_f = prog.emit(blk, Some(IrType::F32), Inst::FLog2(cur_f));
+        cur_f = prog.emit(blk, Some(IrType::F32), Inst::FMin(cur_f, f2));
+        cur_f = prog.emit(blk, Some(IrType::F32), Inst::FMax(cur_f, f1));
+        cur_f = prog.emit(blk, Some(IrType::F32), Inst::FRoundEven(cur_f));
+        cur_f = prog.emit(blk, Some(IrType::F32), Inst::FFloor(cur_f));
+        cur_f = prog.emit(blk, Some(IrType::F32), Inst::FCeil(cur_f));
+        let ftr = prog.emit(blk, Some(IrType::F32), Inst::FTrunc(cur_f));
+
+        let mut cur_u = prog.emit(blk, Some(IrType::U32), Inst::IAdd(u1, u2));
+        cur_u = prog.emit(blk, Some(IrType::U32), Inst::ISub(cur_u, u1));
+        cur_u = prog.emit(blk, Some(IrType::U32), Inst::SMin(cur_u, u2));
+        cur_u = prog.emit(blk, Some(IrType::U32), Inst::SMax(cur_u, u1));
+        cur_u = prog.emit(blk, Some(IrType::U32), Inst::UMin(cur_u, u2));
+        cur_u = prog.emit(blk, Some(IrType::U32), Inst::UMax(cur_u, u1));
+        cur_u = prog.emit(blk, Some(IrType::U32), Inst::SAbs(cur_u));
+        cur_u = prog.emit(blk, Some(IrType::U32), Inst::Shl(cur_u, u1));
+        cur_u = prog.emit(blk, Some(IrType::U32), Inst::ShrU(cur_u, u1));
+        cur_u = prog.emit(blk, Some(IrType::U32), Inst::ShrS(cur_u, u1));
+        cur_u = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::BitFieldExtract {
+                base: cur_u,
+                offset: u1,
+                count: u2,
+                signed: true,
+            },
+        );
+        cur_u = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::BitFieldExtract {
+                base: cur_u,
+                offset: u1,
+                count: u2,
+                signed: false,
+            },
+        );
+        let bfi = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::BitFieldInsert {
+                base: cur_u,
+                insert: u2,
+                offset: u1,
+                count: u2,
+            },
+        );
+        let stof = prog.emit(blk, Some(IrType::F32), Inst::ConvertSToF(bfi));
+        let utof = prog.emit(blk, Some(IrType::F32), Inst::ConvertUToF(bfi));
+        let cvt_s = prog.emit(blk, Some(IrType::U32), Inst::ConvertFToS(stof));
+        let cvt_u = prog.emit(blk, Some(IrType::U32), Inst::ConvertFToU(utof));
+        let lane = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId),
+        );
+        let sum = prog.emit(blk, Some(IrType::U32), Inst::IAdd(cvt_s, cvt_u));
+        let sum2 = prog.emit(blk, Some(IrType::U32), Inst::IAdd(sum, lane));
+        let out_f = prog.emit(blk, Some(IrType::F32), Inst::BitcastU32ToF32(sum2));
+        let out_sum = prog.emit(blk, Some(IrType::F32), Inst::FAdd(out_f, ftr));
+        let _ = prog.emit(
+            blk,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::ColorTarget(0, 0),
+                value: out_sum,
+            },
+        );
+        let _ = prog.emit(blk, None, Inst::Return);
+
+        let mut budget = IrPassBudget::new(128);
+        collect_resources(&mut prog, &mut budget).unwrap();
+        let spv = emit_spirv(&prog, &DeviceCaps::default()).unwrap();
+        validate_spirv_structure(&spv).unwrap();
+        let insts = spv_insts(&spv);
+        for expected_op in [
+            OP_FNEGATE,
+            OP_FDIV,
+            OP_IADD,
+            OP_ISUB,
+            OP_SHIFT_LEFT_LOGICAL,
+            OP_SHIFT_RIGHT_LOGICAL,
+            OP_SHIFT_RIGHT_ARITHMETIC,
+            OP_BITFIELD_S_EXTRACT,
+            OP_BITFIELD_U_EXTRACT,
+            OP_BITFIELD_INSERT,
+            OP_CONVERT_S_TO_F,
+            OP_CONVERT_U_TO_F,
+            OP_CONVERT_F_TO_S,
+            OP_CONVERT_F_TO_U,
+        ] {
+            assert!(
+                insts.iter().any(|&(op, _)| op == expected_op),
+                "missing SPIR-V opcode {expected_op}"
+            );
+        }
+        for ext_op in [
+            GLSL_FABS,
+            GLSL_SQRT,
+            GLSL_INVERSE_SQRT,
+            GLSL_SIN,
+            GLSL_COS,
+            GLSL_EXP2,
+            GLSL_LOG2,
+            GLSL_FMIN,
+            GLSL_FMAX,
+            GLSL_SMIN,
+            GLSL_SMAX,
+            GLSL_UMIN,
+            GLSL_UMAX,
+            GLSL_SABS,
+            GLSL_ROUND_EVEN,
+            GLSL_FLOOR,
+            GLSL_CEIL,
+            GLSL_TRUNC,
+        ] {
+            assert!(
+                insts
+                    .iter()
+                    .any(|&(op, ops)| op == OP_EXT_INST && ops.get(3) == Some(&ext_op)),
+                "missing OpExtInst GLSL op {ext_op}"
+            );
+        }
+        assert!(
+            insts
+                .iter()
+                .any(|&(op, ops)| op == OP_CAPABILITY && ops == [CAP_GROUP_NON_UNIFORM])
+        );
+        assert!(
+            insts
+                .iter()
+                .any(|&(op, ops)| op == OP_DECORATE && ops.get(1) == Some(&DEC_FLAT))
+        );
+    }
+
+    #[test]
+    fn emit_spirv_stage2_textures_2d() {
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let blk = prog.new_block();
+        let f1 = prog.emit(blk, Some(IrType::F32), Inst::ConstF32(1.0f32.to_bits()));
+        let f2 = prog.emit(blk, Some(IrType::F32), Inst::ConstF32(2.0f32.to_bits()));
+        let u1 = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(4));
+        let u2 = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(8));
+        let s = prog.emit(
+            blk,
+            Some(IrType::Vec4F32),
+            Inst::SampleTex2d {
+                cbuf_byte_offset: 32,
+                coord_u: f1,
+                coord_v: f2,
+            },
+        );
+        let t = prog.emit(
+            blk,
+            Some(IrType::Vec4F32),
+            Inst::FetchTex2d {
+                cbuf_byte_offset: 32,
+                coord_x: u1,
+                coord_y: u2,
+                lod: u1,
+            },
+        );
+        let c0 = prog.emit(
+            blk,
+            Some(IrType::F32),
+            Inst::Vec4ExtractF32 {
+                vec: s,
+                component: 0,
+            },
+        );
+        let _ = prog.emit(
+            blk,
+            Some(IrType::F32),
+            Inst::Vec4ExtractF32 {
+                vec: t,
+                component: 3,
+            },
+        );
+        let _ = prog.emit(
+            blk,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::ColorTarget(0, 0),
+                value: c0,
+            },
+        );
+        let _ = prog.emit(blk, None, Inst::Return);
+
+        let mut budget = IrPassBudget::new(64);
+        collect_resources(&mut prog, &mut budget).unwrap();
+        let spv = emit_spirv(&prog, &DeviceCaps::default()).unwrap();
+        validate_spirv_structure(&spv).unwrap();
+        let insts = spv_insts(&spv);
+        let img_id = insts
+            .iter()
+            .find_map(|&(op, ops)| (op == OP_TYPE_IMAGE).then(|| ops[0]))
+            .unwrap();
+        let si_id = insts
+            .iter()
+            .find_map(|&(op, ops)| {
+                (op == OP_TYPE_SAMPLED_IMAGE && ops[1] == img_id).then(|| ops[0])
+            })
+            .unwrap();
+        let ptr_si_id = insts
+            .iter()
+            .find_map(|&(op, ops)| {
+                (op == OP_TYPE_POINTER && ops[1] == STORAGE_UNIFORM_CONSTANT && ops[2] == si_id)
+                    .then(|| ops[0])
+            })
+            .unwrap();
+        assert!(img_id > 1 && si_id > 1 && ptr_si_id > 1);
+        assert!(
+            insts
+                .iter()
+                .any(|&(op, ops)| op == OP_VARIABLE && ops[0] == ptr_si_id)
+        );
+        let vec2_ids: Vec<u32> = insts
+            .iter()
+            .filter(|&&(op, ops)| op == OP_TYPE_VECTOR && ops[2] == 2)
+            .map(|&(_, ops)| ops[0])
+            .collect();
+        assert_eq!(vec2_ids.len(), 2);
+        for &vid in &vec2_ids {
+            assert!(vid > 1);
+            assert!(
+                insts
+                    .iter()
+                    .any(|&(op, ops)| op == OP_COMPOSITE_CONSTRUCT && ops[0] == vid)
+            );
+        }
+        assert!(
+            insts
+                .iter()
+                .any(|&(op, _)| op == OP_IMAGE_SAMPLE_IMPLICIT_LOD)
+        );
+        assert!(insts.iter().any(|&(op, _)| op == OP_IMAGE_FETCH));
+        assert!(
+            insts
+                .iter()
+                .any(|&(op, ops)| op == OP_IMAGE && ops[0] == img_id)
+        );
+        assert!(insts.iter().any(|&(op, _)| op == OP_COMPOSITE_EXTRACT));
+    }
+
+    #[test]
+    fn emit_spirv_direct_entrypoint_compute_stage_and_bounds_errors() {
+        let mut direct = IrProgram::new(ShaderStage::Vertex);
+        let db = direct.new_block();
+        let _vi = direct.emit(db, Some(IrType::U32), Inst::LoadSysVal(SysVal::VertexIndex));
+        let _ii = direct.emit(
+            db,
+            Some(IrType::U32),
+            Inst::LoadSysVal(SysVal::InstanceIndex),
+        );
+        let g = direct.emit(
+            db,
+            Some(IrType::F32),
+            Inst::LoadAttr {
+                attr: AttrId::Generic(0, 0),
+            },
+        );
+        let _ = direct.emit(
+            db,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::Position(0),
+                value: g,
+            },
+        );
+        let _ = direct.emit(db, None, Inst::Return);
+        let direct_spv = emit_spirv(&direct, &DeviceCaps::default()).unwrap();
+        validate_spirv_structure(&direct_spv).unwrap();
+        let d_insts = spv_insts(&direct_spv);
+        let ep_word = direct_spv
+            .iter()
+            .copied()
+            .find(|&w| (w & 0xFFFF) == u32::from(OP_ENTRY_POINT))
+            .unwrap();
+        assert_eq!(ep_word >> 16, 9);
+        assert!(d_insts.iter().any(|&(op, ops)| {
+            op == OP_DECORATE && ops[1] == DEC_BUILT_IN && ops[2] == BUILTIN_VERTEX_INDEX
+        }));
+        assert!(d_insts.iter().any(|&(op, ops)| {
+            op == OP_DECORATE && ops[1] == DEC_BUILT_IN && ops[2] == BUILTIN_INSTANCE_INDEX
+        }));
+        assert!(
+            !d_insts
+                .iter()
+                .any(|&(op, ops)| op == OP_DECORATE && ops[1] == DEC_FLAT)
+        );
+        let ptr_u32_id = d_insts
+            .iter()
+            .find_map(|&(op, ops)| {
+                (op == OP_TYPE_POINTER && ops[1] == STORAGE_INPUT && ops[2] > 1 && ops[0] > 12)
+                    .then(|| ops[0])
+            })
+            .unwrap();
+        assert!(
+            d_insts
+                .iter()
+                .any(|&(op, ops)| op == OP_VARIABLE && ops[0] == ptr_u32_id)
+        );
+
+        let mut comp = IrProgram::new(ShaderStage::Compute);
+        let cb = comp.new_block();
+        let _ = comp.emit(
+            cb,
+            Some(IrType::U32),
+            Inst::LoadSysVal(SysVal::LocalInvocationId(2)),
+        );
+        let _ = comp.emit(cb, None, Inst::Return);
+        let comp_spv = emit_spirv(&comp, &DeviceCaps::default()).unwrap();
+        validate_spirv_structure(&comp_spv).unwrap();
+        let c_insts = spv_insts(&comp_spv);
+        assert!(
+            c_insts
+                .iter()
+                .any(|&(op, ops)| op == OP_EXECUTION_MODE && ops[1] == EXEC_MODE_LOCAL_SIZE)
+        );
+        assert!(c_insts.iter().any(|&(op, ops)| {
+            op == OP_DECORATE && ops[1] == DEC_BUILT_IN && ops[2] == BUILTIN_LOCAL_INVOCATION_ID
+        }));
+        assert!(!c_insts.iter().any(|&(op, ops)| {
+            op == OP_DECORATE && ops[1] == DEC_BUILT_IN && ops[2] == BUILTIN_WORKGROUP_ID
+        }));
+        let mut comp_wg = IrProgram::new(ShaderStage::Compute);
+        let wb = comp_wg.new_block();
+        let _ = comp_wg.emit(
+            wb,
+            Some(IrType::U32),
+            Inst::LoadSysVal(SysVal::WorkgroupId(1)),
+        );
+        let _ = comp_wg.emit(wb, None, Inst::Return);
+        let wg_spv = emit_spirv(&comp_wg, &DeviceCaps::default()).unwrap();
+        validate_spirv_structure(&wg_spv).unwrap();
+        assert!(spv_insts(&wg_spv).iter().any(|&(op, ops)| {
+            op == OP_DECORATE && ops[1] == DEC_BUILT_IN && ops[2] == BUILTIN_WORKGROUP_ID
+        }));
+        let vec3_id = c_insts
+            .iter()
+            .find_map(|&(op, ops)| (op == OP_TYPE_VECTOR && ops[2] == 3).then(|| ops[0]))
+            .unwrap();
+        let ptr_vec3_id = c_insts
+            .iter()
+            .find_map(|&(op, ops)| {
+                (op == OP_TYPE_POINTER && ops[1] == STORAGE_INPUT && ops[2] == vec3_id)
+                    .then(|| ops[0])
+            })
+            .unwrap();
+        let ptr_in_u32 = c_insts
+            .iter()
+            .find_map(|&(op, ops)| {
+                (op == OP_TYPE_POINTER
+                    && ops[1] == STORAGE_INPUT
+                    && ops[2] != vec3_id
+                    && ops[0] > 12)
+                    .then(|| ops[0])
+            })
+            .unwrap();
+        assert!(vec3_id > 1 && ptr_vec3_id > 1 && ptr_in_u32 > 1);
+        assert!(
+            c_insts
+                .iter()
+                .any(|&(op, ops)| op == OP_VARIABLE && ops[0] == ptr_vec3_id)
+        );
+        assert!(
+            c_insts
+                .iter()
+                .any(|&(op, ops)| op == OP_ACCESS_CHAIN && ops[0] == ptr_in_u32)
+        );
+
+        let mut bad_sv = IrProgram::new(ShaderStage::Compute);
+        let bb = bad_sv.new_block();
+        let _ = bad_sv.emit(
+            bb,
+            Some(IrType::U32),
+            Inst::LoadSysVal(SysVal::LocalInvocationId(3)),
+        );
+        let _ = bad_sv.emit(bb, None, Inst::Return);
+        assert!(emit_spirv(&bad_sv, &DeviceCaps::default()).is_err());
+
+        let mut bad_ext = IrProgram::new(ShaderStage::Fragment);
+        let eb = bad_ext.new_block();
+        let fv = bad_ext.emit(eb, Some(IrType::F32), Inst::ConstF32(0));
+        let _ = bad_ext.emit(
+            eb,
+            Some(IrType::F32),
+            Inst::Vec4ExtractF32 {
+                vec: fv,
+                component: 4,
+            },
+        );
+        let _ = bad_ext.emit(eb, None, Inst::Return);
+        assert!(emit_spirv(&bad_ext, &DeviceCaps::default()).is_err());
+    }
 }

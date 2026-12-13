@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use viberden_shader::frontend::maxwell::pack_bundles;
+use viberden_shader::ir::collect_resources;
 use viberden_shader::{
-    AttrId, CbufBinding, MaxwellHeader, PixelImap, ShaderError, ShaderStage,
-    ShaderUnknownOpcodePolicy, TRANSLATOR_REVISION, TranslateConfig, hash_spirv_words,
-    translate_maxwell_to_spirv, validate_spirv_structure,
+    AttrId, CbufBinding, DeviceCaps, Inst, IrPassBudget, IrProgram, IrType, MaxwellHeader,
+    PixelImap, ShaderError, ShaderStage, ShaderUnknownOpcodePolicy, SysVal,
+    TEXTURE_2D_BINDING_BASE, TRANSLATOR_REVISION, Texture2dBinding, TranslateConfig, emit_spirv,
+    hash_spirv_words, translate_maxwell_to_spirv, validate_spirv_structure,
 };
 
 const PRED_PT: u64 = 7 << 16;
@@ -457,9 +459,9 @@ const EXPECTED_GOLDEN_HASHES: [(&str, [u8; 32]); 7] = [
     (
         "fragment_interpolated_kil",
         [
-            0xb7, 0xa7, 0x3a, 0xf9, 0xe7, 0xc4, 0xfd, 0xd6, 0x54, 0x67, 0x33, 0xd1, 0xf4, 0xe9,
-            0x96, 0x1f, 0x7b, 0x7b, 0x06, 0xe9, 0x3b, 0xb5, 0x61, 0x15, 0x8e, 0x7d, 0x62, 0xa5,
-            0xb4, 0x9d, 0xae, 0xdd,
+            0x48, 0x35, 0xb2, 0x78, 0xd6, 0x73, 0xa3, 0x64, 0xe4, 0x18, 0x8e, 0x6a, 0xbc, 0xf0,
+            0xa1, 0x6d, 0xef, 0x3d, 0xec, 0x24, 0x62, 0xe5, 0x80, 0x5b, 0xa8, 0x3f, 0xdf, 0x16,
+            0xcd, 0xf7, 0x43, 0x27,
         ],
     ),
     (
@@ -473,9 +475,9 @@ const EXPECTED_GOLDEN_HASHES: [(&str, [u8; 32]); 7] = [
     (
         "comprehensive_fp_variants",
         [
-            0xf2, 0x38, 0xf9, 0x42, 0x55, 0xf6, 0x1e, 0x49, 0x14, 0xa8, 0xe0, 0x1e, 0xab, 0x9e,
-            0x8e, 0xf3, 0x2b, 0x13, 0x8c, 0x5a, 0x90, 0xb5, 0x89, 0xb7, 0xcd, 0xd0, 0xea, 0xbe,
-            0xc7, 0xd4, 0x5a, 0xcb,
+            0x11, 0x57, 0xb8, 0x9e, 0xa8, 0x05, 0x68, 0x6f, 0x54, 0xc4, 0x25, 0xbf, 0xd3, 0xb3,
+            0x81, 0xcc, 0xbb, 0xd0, 0x29, 0x14, 0x21, 0xd5, 0x70, 0x44, 0xed, 0x76, 0x79, 0x58,
+            0x40, 0xb1, 0x6b, 0x4a,
         ],
     ),
     (
@@ -1059,4 +1061,481 @@ fn spirv_val_validates_fragment_interpolation_decorations_and_fp_modifier_guards
             "expected fail-closed for FP modifier word 0x{insn:016x}"
         );
     }
+}
+
+#[test]
+fn spirv_val_validates_stage2_math_bitfield_conversions_and_xmad() {
+    let cfg = TranslateConfig::default();
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+
+    let insns = [
+        enc_mov32i(0, 2.0f32.to_bits()),
+        enc_mov32i(1, 0.5f32.to_bits()),
+        enc_mov32i(4, 0x1234_5678),
+        enc_mov32i(5, 0x0000_0804), // offset=4, count=8
+        // MUFU: COS(0), SIN(1), EX2(2), LG2(3), RCP(4), RSQ(5), SQRT(8) + abs/neg/sat
+        (0x5080u64 << 48) | PRED_PT,
+        (0x5080u64 << 48) | (1u64 << 20) | PRED_PT,
+        (0x5080u64 << 48) | (2u64 << 20) | PRED_PT,
+        (0x5080u64 << 48) | (3u64 << 20) | PRED_PT,
+        (0x5080u64 << 48) | (4u64 << 20) | PRED_PT,
+        (0x5080u64 << 48) | (5u64 << 20) | PRED_PT,
+        (0x5080u64 << 48) | (1u64 << 50) | (1u64 << 48) | (1u64 << 46) | (8u64 << 20) | PRED_PT,
+        // FMNMX reg/cbuf/imm with neg_pred
+        (0x5C60u64 << 48) | (7u64 << 39) | (1u64 << 20) | PRED_PT,
+        (0x4C60u64 << 48) | (1u64 << 42) | (7u64 << 39) | PRED_PT,
+        (0x3860u64 << 48) | (7u64 << 39) | (0x3F800u64 << 20) | PRED_PT,
+        // IMNMX reg/cbuf/imm signed & unsigned
+        (0x5C20u64 << 48)
+            | (1u64 << 48)
+            | (7u64 << 39)
+            | (5u64 << 20)
+            | PRED_PT
+            | (4u64 << 8)
+            | 0x04,
+        (0x4C20u64 << 48) | (7u64 << 39) | PRED_PT | (4u64 << 8) | 0x04,
+        (0x3820u64 << 48) | (7u64 << 39) | (9u64 << 20) | PRED_PT | (4u64 << 8) | 0x04,
+        // SHL reg/cbuf/imm (wrapped & clamped)
+        (0x5C48u64 << 48) | (1u64 << 39) | (5u64 << 20) | PRED_PT | (4u64 << 8) | 0x06,
+        (0x4C48u64 << 48) | PRED_PT | (6u64 << 8) | 0x06,
+        (0x3848u64 << 48) | (3u64 << 20) | PRED_PT | (6u64 << 8) | 0x06,
+        // SHR reg/cbuf/imm (logical & arithmetic, wrapped & clamped)
+        (0x5C28u64 << 48) | (1u64 << 48) | (5u64 << 20) | PRED_PT | (6u64 << 8) | 0x06,
+        (0x4C28u64 << 48) | (1u64 << 39) | PRED_PT | (6u64 << 8) | 0x06,
+        (0x3828u64 << 48) | (2u64 << 20) | PRED_PT | (6u64 << 8) | 0x06,
+        // SHF left/right reg/imm (U32, U64, S64, wrapped & clamped)
+        (0x5BF8u64 << 48)
+            | (1u64 << 50)
+            | (5u64 << 39)
+            | (4u64 << 20)
+            | PRED_PT
+            | (6u64 << 8)
+            | 0x07,
+        (0x36F8u64 << 48)
+            | (5u64 << 39)
+            | (2u64 << 37)
+            | (4u64 << 20)
+            | PRED_PT
+            | (6u64 << 8)
+            | 0x07,
+        (0x5CF8u64 << 48)
+            | (5u64 << 39)
+            | (3u64 << 37)
+            | (4u64 << 20)
+            | PRED_PT
+            | (6u64 << 8)
+            | 0x07,
+        (0x38F8u64 << 48)
+            | (1u64 << 50)
+            | (5u64 << 39)
+            | (2u64 << 37)
+            | (4u64 << 20)
+            | PRED_PT
+            | (6u64 << 8)
+            | 0x07,
+        // BFE reg/cbuf/imm signed & unsigned
+        (0x5C00u64 << 48) | (1u64 << 48) | (5u64 << 20) | PRED_PT | (4u64 << 8) | 0x08,
+        (0x4C00u64 << 48) | PRED_PT | (4u64 << 8) | 0x08,
+        (0x3800u64 << 48) | (0x0804u64 << 20) | PRED_PT | (4u64 << 8) | 0x08,
+        // BFI reg/cr/rc/imm
+        (0x5BF0u64 << 48) | (4u64 << 39) | (5u64 << 20) | PRED_PT | (8u64 << 8) | 0x08,
+        (0x4BF0u64 << 48) | (4u64 << 39) | PRED_PT | (8u64 << 8) | 0x08,
+        (0x53F0u64 << 48) | (5u64 << 39) | PRED_PT | (8u64 << 8) | 0x08,
+        (0x36F0u64 << 48) | (4u64 << 39) | (0x0804u64 << 20) | PRED_PT | (8u64 << 8) | 0x08,
+        enc_exit(),
+    ];
+    let res = translate_maxwell_to_spirv(&build_stream(fs_hdr, &insns), &cfg).unwrap();
+    assert_spirv_val_ok("stage2_math_and_bitfield", &res.spirv);
+}
+
+#[test]
+fn spirv_val_validates_stage2_conversions_and_xmad() {
+    let cfg = TranslateConfig::default();
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    let insns = [
+        enc_mov32i(1, 0.5f32.to_bits()),
+        enc_mov32i(4, 0x1234_5678),
+        enc_mov32i(5, 0x0000_0804),
+        enc_mov32i(8, 42),
+        // I2F reg/cbuf/imm signed/unsigned + abs/neg
+        (0x5CB8u64 << 48)
+            | (1u64 << 49)
+            | (1u64 << 45)
+            | (8u64 << 20)
+            | PRED_PT
+            | (1u64 << 13)
+            | (2u64 << 10)
+            | (2u64 << 8)
+            | 0x01,
+        (0x4CB8u64 << 48) | PRED_PT | (2u64 << 10) | (2u64 << 8) | 0x01,
+        (0x38B8u64 << 48) | (7u64 << 20) | PRED_PT | (2u64 << 10) | (2u64 << 8) | 0x01,
+        // F2I reg/cbuf signed/unsigned + all 4 rounding modes
+        (0x5CB0u64 << 48)
+            | (1u64 << 49)
+            | (1u64 << 45)
+            | (1u64 << 20)
+            | PRED_PT
+            | (1u64 << 12)
+            | (2u64 << 10)
+            | (2u64 << 8)
+            | 0x09,
+        (0x5CB0u64 << 48)
+            | (1u64 << 39)
+            | (1u64 << 20)
+            | PRED_PT
+            | (2u64 << 10)
+            | (2u64 << 8)
+            | 0x09,
+        (0x5CB0u64 << 48)
+            | (2u64 << 39)
+            | (1u64 << 20)
+            | PRED_PT
+            | (2u64 << 10)
+            | (2u64 << 8)
+            | 0x09,
+        (0x4CB0u64 << 48)
+            | (3u64 << 39)
+            | PRED_PT
+            | (1u64 << 12)
+            | (2u64 << 10)
+            | (2u64 << 8)
+            | 0x09,
+        // F2F reg/cbuf/imm: pass, round, floor, ceil, trunc, sat
+        (0x5CA8u64 << 48)
+            | (1u64 << 50)
+            | (1u64 << 49)
+            | (1u64 << 45)
+            | (1u64 << 20)
+            | PRED_PT
+            | (2u64 << 10)
+            | (2u64 << 8)
+            | 0x02,
+        (0x5CA8u64 << 48)
+            | (8u64 << 39)
+            | (2u64 << 20)
+            | PRED_PT
+            | (2u64 << 10)
+            | (2u64 << 8)
+            | 0x02,
+        (0x5CA8u64 << 48)
+            | (9u64 << 39)
+            | (2u64 << 20)
+            | PRED_PT
+            | (2u64 << 10)
+            | (2u64 << 8)
+            | 0x02,
+        (0x4CA8u64 << 48) | (10u64 << 39) | PRED_PT | (2u64 << 10) | (2u64 << 8) | 0x02,
+        (0x38A8u64 << 48)
+            | (11u64 << 39)
+            | (0x3FC00u64 << 20)
+            | PRED_PT
+            | (2u64 << 10)
+            | (2u64 << 8)
+            | 0x02,
+        // I2I reg/cbuf/imm: abs + neg
+        (0x5CE0u64 << 48)
+            | (1u64 << 49)
+            | (1u64 << 45)
+            | (9u64 << 20)
+            | PRED_PT
+            | (2u64 << 10)
+            | (2u64 << 8)
+            | 0x09,
+        (0x4CE0u64 << 48) | PRED_PT | (2u64 << 10) | (2u64 << 8) | 0x09,
+        (0x38E0u64 << 48) | (12u64 << 20) | PRED_PT | (2u64 << 10) | (2u64 << 8) | 0x09,
+        // XMAD reg/cr/rc/imm: Default, CLO, CHI, CBCC, psl, mrg, half_a/half_b, signed
+        (0x5B00u64 << 48)
+            | (1u64 << 53)
+            | (1u64 << 49)
+            | (1u64 << 48)
+            | (4u64 << 39)
+            | (1u64 << 37)
+            | (1u64 << 36)
+            | (1u64 << 35)
+            | (5u64 << 20)
+            | PRED_PT
+            | (9u64 << 8)
+            | 0x0A,
+        (0x5B00u64 << 48)
+            | (1u64 << 50)
+            | (4u64 << 39)
+            | (5u64 << 20)
+            | PRED_PT
+            | (10u64 << 8)
+            | 0x0A,
+        (0x5B00u64 << 48)
+            | (2u64 << 50)
+            | (4u64 << 39)
+            | (5u64 << 20)
+            | PRED_PT
+            | (10u64 << 8)
+            | 0x0A,
+        (0x5B00u64 << 48)
+            | (4u64 << 50)
+            | (4u64 << 39)
+            | (5u64 << 20)
+            | PRED_PT
+            | (10u64 << 8)
+            | 0x0A,
+        (0x4E00u64 << 48)
+            | (1u64 << 56)
+            | (1u64 << 55)
+            | (1u64 << 52)
+            | (4u64 << 39)
+            | PRED_PT
+            | (10u64 << 8)
+            | 0x0A,
+        (0x5100u64 << 48) | (1u64 << 52) | (4u64 << 39) | PRED_PT | (10u64 << 8) | 0x0A,
+        (0x3600u64 << 48) | (4u64 << 39) | (16u64 << 20) | PRED_PT | (10u64 << 8) | 0x03,
+        enc_exit(),
+    ];
+
+    let res = translate_maxwell_to_spirv(&build_stream(fs_hdr, &insns), &cfg).unwrap();
+    assert_spirv_val_ok("stage2_math_bitfield_conversions_xmad", &res.spirv);
+}
+
+#[test]
+fn spirv_val_validates_stage2_sysvals_ipa_and_textures_2d() {
+    let cfg = TranslateConfig::default();
+
+    // 1. Vertex shader reading ALD VertexId (0x2FC) and InstanceId (0x2F8).
+    let vs_hdr = MaxwellHeader::synthetic_vertex(&[], 0xF, &[]);
+    let vs_stream = build_stream(
+        vs_hdr,
+        &[
+            enc_ald(0, 0x2FC, 0), // R0 = VertexIndex
+            enc_ald(1, 0x2F8, 0), // R1 = InstanceIndex
+            // Convert R0, R1 to f32 via I2F.F32.U32 and store Position
+            (0x5CB8u64 << 48) | PRED_PT | (2u64 << 10) | (2u64 << 8),
+            (0x5CB8u64 << 48) | (1u64 << 20) | PRED_PT | (2u64 << 10) | (2u64 << 8) | 0x01,
+            enc_mov32i(2, 0.0f32.to_bits()),
+            enc_mov32i(3, 1.0f32.to_bits()),
+            enc_ast(0, 0x70, 3),
+            enc_exit(),
+        ],
+    );
+    let vs_res = translate_maxwell_to_spirv(&vs_stream, &cfg).unwrap();
+    assert!(vs_res.resources.sys_vals.contains(&SysVal::VertexIndex));
+    assert!(vs_res.resources.sys_vals.contains(&SysVal::InstanceIndex));
+    assert_spirv_val_ok("stage2_vertex_sysvals", &vs_res.spirv);
+
+    // 2. Fragment shader with S2R SR_LANEID, IPA (Perspective & ScreenLinear), TEXS, TEX, and TLD.
+    let fs_hdr = MaxwellHeader::synthetic_fragment(
+        &[
+            (0, [PixelImap::Perspective; 4]),
+            (1, [PixelImap::ScreenLinear; 4]),
+        ],
+        0x0000_000F,
+        false,
+    );
+    let fs_stream = build_stream(
+        fs_hdr,
+        &[
+            // S2R R10, SR_LANEID (0)
+            (0xF0C8u64 << 48) | PRED_PT | 0x0A,
+            // IPA Generic0.xy (Perspective -> multiplies by FragCoord.w)
+            enc_ipa(4, 32),
+            enc_ipa(5, 33),
+            // IPA Generic1.xy (ScreenLinear -> no FragCoord.w multiply)
+            enc_ipa(6, 36),
+            enc_ipa(7, 37),
+            // TEXS.2D.F32 R0..R1, R2..R3, R4, R5, cbuf_offset=8 (word=8 -> byte=32), swizzle=4 (RGBA)
+            (0xD000u64 << 48)
+                | (1u64 << 59)
+                | (1u64 << 53)
+                | (4u64 << 50)
+                | (8u64 << 36)
+                | (2u64 << 28)
+                | (5u64 << 20)
+                | PRED_PT
+                | (4u64 << 8),
+            // TEXS.2D.F32 RG-only (dest_b = RZ=255, swizzle=4 -> R|G)
+            (0xD000u64 << 48)
+                | (1u64 << 59)
+                | (1u64 << 53)
+                | (4u64 << 50)
+                | (8u64 << 36)
+                | (255u64 << 28)
+                | (5u64 << 20)
+                | PRED_PT
+                | (4u64 << 8)
+                | 0x08,
+            // TEX.2D R0..R3, R6..R7, cbuf_offset=12 (byte=48), mask=0xF, sparse=PT(7)
+            (0xC000u64 << 48)
+                | (7u64 << 51)
+                | (12u64 << 36)
+                | (0xFu64 << 31)
+                | (2u64 << 28)
+                | PRED_PT
+                | (6u64 << 8),
+            // TLD.2D R0..R3, R10..R11, lod=R10 (bit 55=1), cbuf_offset=16 (byte=64), mask=0xF, sparse=PT(7)
+            (0xDC00u64 << 48)
+                | (1u64 << 55)
+                | (7u64 << 51)
+                | (16u64 << 36)
+                | (0xFu64 << 31)
+                | (2u64 << 28)
+                | (10u64 << 20)
+                | PRED_PT
+                | (10u64 << 8),
+            // TLD.2D without explicit LOD (bit 55=0)
+            (0xDC00u64 << 48)
+                | (7u64 << 51)
+                | (16u64 << 36)
+                | (0x3u64 << 31)
+                | (2u64 << 28)
+                | PRED_PT
+                | (10u64 << 8),
+            enc_exit(),
+        ],
+    );
+    let fs_res = translate_maxwell_to_spirv(&fs_stream, &cfg).unwrap();
+    assert!(
+        fs_res
+            .resources
+            .sys_vals
+            .contains(&SysVal::SubgroupLocalInvocationId)
+    );
+    assert!(fs_res.resources.input_attrs.contains(&AttrId::Position(3)));
+    assert_eq!(
+        fs_res.resources.textures_2d,
+        vec![
+            Texture2dBinding {
+                binding: TEXTURE_2D_BINDING_BASE,
+                cbuf_byte_offset: 32,
+            },
+            Texture2dBinding {
+                binding: TEXTURE_2D_BINDING_BASE + 1,
+                cbuf_byte_offset: 48,
+            },
+            Texture2dBinding {
+                binding: TEXTURE_2D_BINDING_BASE + 2,
+                cbuf_byte_offset: 64,
+            },
+        ]
+    );
+    assert_spirv_val_ok("stage2_fragment_s2r_ipa_tex", &fs_res.spirv);
+
+    // 3. Compute IR program exercising LocalInvocationId(0..3) and WorkgroupId(0..3) with spirv-val.
+    let mut comp = IrProgram::new(ShaderStage::Compute);
+    let blk = comp.new_block();
+    let tx = comp.emit(
+        blk,
+        Some(IrType::U32),
+        Inst::LoadSysVal(SysVal::LocalInvocationId(0)),
+    );
+    let ty = comp.emit(
+        blk,
+        Some(IrType::U32),
+        Inst::LoadSysVal(SysVal::LocalInvocationId(1)),
+    );
+    let tz = comp.emit(
+        blk,
+        Some(IrType::U32),
+        Inst::LoadSysVal(SysVal::LocalInvocationId(2)),
+    );
+    let wx = comp.emit(
+        blk,
+        Some(IrType::U32),
+        Inst::LoadSysVal(SysVal::WorkgroupId(0)),
+    );
+    let wy = comp.emit(
+        blk,
+        Some(IrType::U32),
+        Inst::LoadSysVal(SysVal::WorkgroupId(1)),
+    );
+    let wz = comp.emit(
+        blk,
+        Some(IrType::U32),
+        Inst::LoadSysVal(SysVal::WorkgroupId(2)),
+    );
+    let s1 = comp.emit(blk, Some(IrType::U32), Inst::IAdd(tx, ty));
+    let s2 = comp.emit(blk, Some(IrType::U32), Inst::IAdd(tz, wx));
+    let s3 = comp.emit(blk, Some(IrType::U32), Inst::IAdd(wy, wz));
+    let _ = comp.emit(blk, Some(IrType::U32), Inst::IAdd(s1, s2));
+    let _ = comp.emit(blk, Some(IrType::U32), Inst::IAdd(s2, s3));
+    let _ = comp.emit(blk, None, Inst::Return);
+    let mut budget = IrPassBudget::new(64);
+    collect_resources(&mut comp, &mut budget).unwrap();
+    let comp_spv = emit_spirv(&comp, &DeviceCaps::default()).unwrap();
+    assert_spirv_val_ok("stage2_compute_sysvals", &comp_spv);
+}
+
+#[test]
+fn stage2_rejects_unmodeled_modes_and_direct_emit_lists_entrypoint_vars() {
+    let cfg = TranslateConfig::default();
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+
+    let bad_insns: &[u64] = &[
+        (0x5080u64 << 48) | (6u64 << 20) | PRED_PT, // MUFU RCP64H
+        (0x5C60u64 << 48) | (1u64 << 47) | PRED_PT, // FMNMX CC
+        (0x5C20u64 << 48) | (1u64 << 47) | PRED_PT, // IMNMX CC
+        (0x5C20u64 << 48) | (1u64 << 43) | PRED_PT, // IMNMX mode != 0
+        (0x5C48u64 << 48) | (1u64 << 43) | PRED_PT, // SHL X
+        (0x5C48u64 << 48) | (1u64 << 47) | PRED_PT, // SHL CC
+        (0x5C28u64 << 48) | (1u64 << 40) | PRED_PT, // SHR BREV
+        (0x5C28u64 << 48) | (1u64 << 43) | PRED_PT, // SHR XMODE
+        (0x5C28u64 << 48) | (1u64 << 47) | PRED_PT, // SHR CC
+        (0x5BF8u64 << 48) | (1u64 << 47) | PRED_PT, // SHF CC
+        (0x5BF8u64 << 48) | (1u64 << 48) | PRED_PT, // SHF X
+        (0x5BF8u64 << 48) | (1u64 << 37) | PRED_PT, // SHF undefined max_shift
+        (0x5C00u64 << 48) | (1u64 << 40) | PRED_PT, // BFE BREV
+        (0x5C00u64 << 48) | (1u64 << 47) | PRED_PT, // BFE CC
+        (0x5BF0u64 << 48) | (1u64 << 47) | PRED_PT, // BFI CC
+        (0x5CB8u64 << 48) | (1u64 << 47) | PRED_PT | (2u64 << 10) | (2u64 << 8), // I2F CC
+        (0x5CB8u64 << 48) | PRED_PT | (1u64 << 10) | (2u64 << 8), // I2F 16-bit int
+        (0x5CB8u64 << 48) | (1u64 << 41) | PRED_PT | (2u64 << 10) | (2u64 << 8), // I2F selector
+        (0x5CB0u64 << 48) | (1u64 << 47) | PRED_PT | (2u64 << 10) | (2u64 << 8), // F2I CC
+        (0x5CB0u64 << 48) | PRED_PT | (3u64 << 10) | (2u64 << 8), // F2I F64
+        (0x38B0u64 << 48) | PRED_PT | (2u64 << 10) | (2u64 << 8), // F2I imm
+        (0x5CA8u64 << 48) | (1u64 << 47) | PRED_PT | (2u64 << 10) | (2u64 << 8), // F2F CC
+        (0x5CA8u64 << 48) | (1u64 << 39) | PRED_PT | (2u64 << 10) | (2u64 << 8), // F2F bad round
+        (0x5CE0u64 << 48) | (1u64 << 50) | PRED_PT | (2u64 << 10) | (2u64 << 8), // I2I SAT
+        (0x5CE0u64 << 48) | PRED_PT | (1u64 << 10) | (2u64 << 8), // I2I 16-bit
+        (0x5B00u64 << 48) | (1u64 << 47) | PRED_PT, // XMAD CC
+        (0x5B00u64 << 48) | (1u64 << 38) | PRED_PT, // XMAD X
+        (0x5B00u64 << 48) | (3u64 << 50) | PRED_PT, // XMAD CSFU
+        (0xF0C8u64 << 48) | (1u64 << 20) | PRED_PT, // S2R SR_CLOCK (unsupported)
+        enc_ipa(0, 32) | (1u64 << 52),              // IPA Centroid sample_mode != 0
+        enc_ipa(0, 32) | (3u64 << 54),              // IPA SC interp_mode == 3
+        (0xD000u64 << 48) | (1u64 << 53) | PRED_PT, // TEXS F16
+        (0xD000u64 << 48) | (1u64 << 59) | (10u64 << 53) | PRED_PT, // TEXS 3D
+        (0xD000u64 << 48) | (1u64 << 59) | (1u64 << 53) | (7u64 << 50) | PRED_PT, // TEXS bad RGBA swizzle
+        (0xD000u64 << 48) | (1u64 << 59) | (1u64 << 53) | (4u64 << 50) | PRED_PT | 1, // TEXS unaligned dest_a
+        (0xC000u64 << 48) | (7u64 << 51) | (4u64 << 28) | PRED_PT,                    // TEX 3D
+        (0xC000u64 << 48) | (7u64 << 51) | (1u64 << 50) | (2u64 << 28) | PRED_PT, // TEX shadow/dc
+        (0xDC00u64 << 48) | (7u64 << 51) | (1u64 << 50) | (2u64 << 28) | PRED_PT, // TLD multisample
+    ];
+    for &insn in bad_insns {
+        let stream = build_stream(fs_hdr, &[insn, enc_exit()]);
+        assert!(
+            matches!(
+                translate_maxwell_to_spirv(&stream, &cfg),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ),
+            "expected UnsupportedFeature for 0x{insn:016x}"
+        );
+    }
+
+    // [D4] Direct call to emit_spirv (without collect_resources) still lists all I/O vars in OpEntryPoint.
+    let mut direct = IrProgram::new(ShaderStage::Vertex);
+    let blk = direct.new_block();
+    let v = direct.emit(
+        blk,
+        Some(IrType::F32),
+        Inst::LoadAttr {
+            attr: AttrId::Generic(0, 0),
+        },
+    );
+    let _ = direct.emit(
+        blk,
+        None,
+        Inst::StoreAttr {
+            attr: AttrId::Position(0),
+            value: v,
+        },
+    );
+    let _ = direct.emit(blk, None, Inst::Return);
+    let spv = emit_spirv(&direct, &DeviceCaps::default()).unwrap();
+    assert_spirv_val_ok("direct_emit_without_collect_resources", &spv);
 }

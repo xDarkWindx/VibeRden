@@ -1058,3 +1058,794 @@ impl LowerCtx<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::contract::{ShaderError, TranslateConfig};
+    use crate::frontend::maxwell::{lower_maxwell, pack_bundles};
+    use crate::header::{MaxwellHeader, PixelImap};
+    use crate::ir::{AttrId, Inst, SysVal};
+
+    const PT: u64 = 7 << 16;
+    const EXIT: u64 = (0xE300u64 << 48) | PT;
+
+    fn lower_fs(insns: &[u64]) -> Result<Vec<Inst>, ShaderError> {
+        let hdr = MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(
+            &[
+                (0, [PixelImap::Perspective; 4]),
+                (1, [PixelImap::ScreenLinear; 4]),
+            ],
+            0x0000_000F,
+            false,
+        ))
+        .unwrap();
+        let out = lower_maxwell(&hdr, &pack_bundles(insns), &TranslateConfig::default())?;
+        Ok(out
+            .program
+            .blocks
+            .into_iter()
+            .flat_map(|b| b.insts.into_iter().map(|n| n.inst))
+            .collect())
+    }
+
+    fn lower_vs(insns: &[u64]) -> Result<Vec<Inst>, ShaderError> {
+        let hdr = MaxwellHeader::parse(&MaxwellHeader::synthetic_vertex(&[], 0xF, &[])).unwrap();
+        let out = lower_maxwell(&hdr, &pack_bundles(insns), &TranslateConfig::default())?;
+        Ok(out
+            .program
+            .blocks
+            .into_iter()
+            .flat_map(|b| b.insts.into_iter().map(|n| n.inst))
+            .collect())
+    }
+
+    #[test]
+    fn stage2_mufu_and_fmnmx_imnmx_flags_and_variants() {
+        let base = lower_fs(&[(0x5080u64 << 48) | (8u64 << 20) | PT, EXIT]).unwrap();
+        assert!(base.iter().any(|i| matches!(i, Inst::FSqrt(_))));
+        assert!(
+            !base
+                .iter()
+                .any(|i| matches!(i, Inst::FAbs(_) | Inst::FNeg(_) | Inst::Select { .. }))
+        );
+        let m_abs =
+            lower_fs(&[(0x5080u64 << 48) | (1u64 << 46) | (1u64 << 20) | PT, EXIT]).unwrap();
+        assert!(m_abs.iter().any(|i| matches!(i, Inst::FAbs(_))));
+        assert!(
+            !m_abs
+                .iter()
+                .any(|i| matches!(i, Inst::FNeg(_) | Inst::Select { .. }))
+        );
+        let m_neg =
+            lower_fs(&[(0x5080u64 << 48) | (1u64 << 48) | (2u64 << 20) | PT, EXIT]).unwrap();
+        assert!(m_neg.iter().any(|i| matches!(i, Inst::FNeg(_))));
+        let m_sat =
+            lower_fs(&[(0x5080u64 << 48) | (1u64 << 50) | (3u64 << 20) | PT, EXIT]).unwrap();
+        assert!(m_sat.iter().any(|i| matches!(i, Inst::Select { .. })));
+        for (op_id, check) in [
+            (
+                0u64,
+                (|i: &Inst| matches!(i, Inst::FCos(_))) as fn(&Inst) -> bool,
+            ),
+            (1, |i| matches!(i, Inst::FSin(_))),
+            (2, |i| matches!(i, Inst::FExp2(_))),
+            (3, |i| matches!(i, Inst::FLog2(_))),
+            (4, |i| matches!(i, Inst::FDiv(_, _))),
+            (5, |i| matches!(i, Inst::FInvSqrt(_))),
+            (8, |i| matches!(i, Inst::FSqrt(_))),
+        ] {
+            let insts = lower_fs(&[(0x5080u64 << 48) | (op_id << 20) | PT, EXIT]).unwrap();
+            assert!(insts.iter().any(check), "MUFU op {op_id}");
+        }
+
+        let fm0 = lower_fs(&[(0x5C60u64 << 48) | (7u64 << 39) | PT, EXIT]).unwrap();
+        assert!(fm0.iter().any(|i| matches!(i, Inst::FMin(_, _))));
+        assert!(fm0.iter().any(|i| matches!(i, Inst::FMax(_, _))));
+        assert!(
+            !fm0.iter()
+                .any(|i| matches!(i, Inst::FAbs(_) | Inst::FNeg(_)))
+        );
+        assert!(fm0.contains(&Inst::ConstBool(true)));
+        for bit in [46u32, 49] {
+            let f =
+                lower_fs(&[(0x5C60u64 << 48) | (1u64 << bit) | (7u64 << 39) | PT, EXIT]).unwrap();
+            assert!(f.iter().any(|i| matches!(i, Inst::FAbs(_))));
+            assert!(!f.iter().any(|i| matches!(i, Inst::FNeg(_))));
+        }
+        for bit in [45u32, 48] {
+            let f =
+                lower_fs(&[(0x5C60u64 << 48) | (1u64 << bit) | (7u64 << 39) | PT, EXIT]).unwrap();
+            assert!(f.iter().any(|i| matches!(i, Inst::FNeg(_))));
+            assert!(!f.iter().any(|i| matches!(i, Inst::FAbs(_))));
+        }
+        let fm_np = lower_fs(&[(0x5C60u64 << 48) | (1u64 << 42) | PT, EXIT]).unwrap();
+        assert!(fm_np.iter().any(|i| matches!(i, Inst::LogicalNot(_))));
+        let fm_p0 = lower_fs(&[(0x5C60u64 << 48) | PT, EXIT]).unwrap();
+        assert!(!fm_p0.iter().any(|i| matches!(i, Inst::LogicalNot(_))));
+        assert!(!fm_p0.contains(&Inst::ConstBool(true)));
+        let fm_cb = lower_fs(&[(0x4C60u64 << 48) | (7u64 << 39) | PT, EXIT]).unwrap();
+        assert!(fm_cb.iter().any(|i| matches!(i, Inst::LoadCbuf { .. })));
+        assert!(fm_cb.iter().any(|i| matches!(i, Inst::FMin(_, _))));
+        let fm_im = lower_fs(&[
+            (0x3860u64 << 48) | (7u64 << 39) | (0x3F800u64 << 20) | PT,
+            EXIT,
+        ])
+        .unwrap();
+        assert!(fm_im.contains(&Inst::ConstF32(1.0f32.to_bits())));
+        assert!(fm_im.iter().any(|i| matches!(i, Inst::FMin(_, _))));
+
+        let im_u = lower_fs(&[(0x5C20u64 << 48) | PT, EXIT]).unwrap();
+        assert!(im_u.iter().any(|i| matches!(i, Inst::UMin(_, _))));
+        assert!(
+            !im_u
+                .iter()
+                .any(|i| matches!(i, Inst::SMin(_, _) | Inst::LogicalNot(_)))
+        );
+        let im_s = lower_fs(&[(0x5C20u64 << 48) | (1u64 << 48) | (1u64 << 42) | PT, EXIT]).unwrap();
+        assert!(im_s.iter().any(|i| matches!(i, Inst::SMin(_, _))));
+        assert!(im_s.iter().any(|i| matches!(i, Inst::LogicalNot(_))));
+        assert!(!im_s.iter().any(|i| matches!(i, Inst::UMin(_, _))));
+        let im_pt = lower_fs(&[(0x5C20u64 << 48) | (7u64 << 39) | PT, EXIT]).unwrap();
+        assert!(im_pt.contains(&Inst::ConstBool(true)));
+        let im_cb = lower_fs(&[(0x4C20u64 << 48) | (7u64 << 39) | PT, EXIT]).unwrap();
+        assert!(im_cb.iter().any(|i| matches!(i, Inst::LoadCbuf { .. })));
+        assert!(im_cb.iter().any(|i| matches!(i, Inst::UMin(_, _))));
+        let im_im =
+            lower_fs(&[(0x3820u64 << 48) | (7u64 << 39) | (9u64 << 20) | PT, EXIT]).unwrap();
+        assert!(im_im.contains(&Inst::ConstU32(9)));
+        assert!(im_im.iter().any(|i| matches!(i, Inst::UMin(_, _))));
+    }
+
+    #[test]
+    fn stage2_shifts_and_bitfields_flags_and_variants() {
+        let shl_w = lower_fs(&[(0x5C48u64 << 48) | (1u64 << 39) | PT, EXIT]).unwrap();
+        assert!(shl_w.iter().any(|i| matches!(i, Inst::Shl(_, _))));
+        assert!(!shl_w.iter().any(|i| matches!(i, Inst::Select { .. })));
+        let shl_c = lower_fs(&[(0x5C48u64 << 48) | PT, EXIT]).unwrap();
+        assert!(shl_c.iter().any(|i| matches!(i, Inst::Select { .. })));
+        let shl_cb = lower_fs(&[(0x4C48u64 << 48) | PT, EXIT]).unwrap();
+        assert!(shl_cb.iter().any(|i| matches!(i, Inst::LoadCbuf { .. })));
+        assert!(shl_cb.iter().any(|i| matches!(i, Inst::Shl(_, _))));
+        let shl_im = lower_fs(&[(0x3848u64 << 48) | (3u64 << 20) | PT, EXIT]).unwrap();
+        assert!(shl_im.contains(&Inst::ConstU32(3)));
+        assert!(shl_im.iter().any(|i| matches!(i, Inst::Shl(_, _))));
+
+        let shr_uw = lower_fs(&[(0x5C28u64 << 48) | (1u64 << 39) | PT, EXIT]).unwrap();
+        assert!(shr_uw.iter().any(|i| matches!(i, Inst::ShrU(_, _))));
+        assert!(
+            !shr_uw
+                .iter()
+                .any(|i| matches!(i, Inst::ShrS(_, _) | Inst::Select { .. }))
+        );
+        let shr_sc = lower_fs(&[(0x5C28u64 << 48) | (1u64 << 48) | PT, EXIT]).unwrap();
+        assert_eq!(
+            shr_sc
+                .iter()
+                .filter(|i| matches!(i, Inst::ShrS(_, _)))
+                .count(),
+            2
+        );
+        assert!(shr_sc.iter().any(|i| matches!(i, Inst::Select { .. })));
+        let right_cb = lower_fs(&[(0x4C28u64 << 48) | PT, EXIT]).unwrap();
+        assert!(right_cb.iter().any(|i| matches!(i, Inst::LoadCbuf { .. })));
+        assert!(right_cb.iter().any(|i| matches!(i, Inst::ShrU(_, _))));
+        let right_im = lower_fs(&[(0x3828u64 << 48) | (2u64 << 20) | PT, EXIT]).unwrap();
+        assert!(right_im.contains(&Inst::ConstU32(2)));
+        assert!(right_im.iter().any(|i| matches!(i, Inst::ShrU(_, _))));
+
+        let shf_lu32_w = lower_fs(&[(0x5BF8u64 << 48) | (1u64 << 50) | PT, EXIT]).unwrap();
+        assert!(shf_lu32_w.contains(&Inst::ConstU32(31)));
+        assert!(!shf_lu32_w.contains(&Inst::ConstU32(63)));
+        assert!(!shf_lu32_w.iter().any(|i| matches!(i, Inst::UMin(_, _))));
+        let shf_lu64_c =
+            lower_fs(&[(0x36F8u64 << 48) | (2u64 << 37) | (5u64 << 20) | PT, EXIT]).unwrap();
+        assert!(shf_lu64_c.contains(&Inst::ConstU32(63)));
+        assert!(shf_lu64_c.contains(&Inst::ConstU32((2 << 17) | 5)));
+        assert!(shf_lu64_c.iter().any(|i| matches!(i, Inst::UMin(_, _))));
+        let shf_rs64 = lower_fs(&[(0x5CF8u64 << 48) | (3u64 << 37) | PT, EXIT]).unwrap();
+        assert!(shf_rs64.iter().any(|i| matches!(i, Inst::ShrS(_, _))));
+        let funnel_r_wrap = lower_fs(&[
+            (0x38F8u64 << 48) | (1u64 << 50) | (2u64 << 37) | (4u64 << 20) | PT,
+            EXIT,
+        ])
+        .unwrap();
+        assert!(funnel_r_wrap.contains(&Inst::ConstU32(63)));
+        assert!(
+            !funnel_r_wrap
+                .iter()
+                .any(|i| matches!(i, Inst::ShrS(_, _) | Inst::UMin(_, _)))
+        );
+
+        let bfe_u = lower_fs(&[(0x5C00u64 << 48) | PT, EXIT]).unwrap();
+        assert!(
+            !bfe_u
+                .iter()
+                .any(|i| matches!(i, Inst::BitFieldExtract { signed: true, .. }))
+        );
+        let bfe_s = lower_fs(&[(0x5C00u64 << 48) | (1u64 << 48) | PT, EXIT]).unwrap();
+        assert!(
+            bfe_s
+                .iter()
+                .any(|i| matches!(i, Inst::BitFieldExtract { signed: true, .. }))
+        );
+        let bfe_cb = lower_fs(&[(0x4C00u64 << 48) | PT, EXIT]).unwrap();
+        assert!(bfe_cb.iter().any(|i| matches!(i, Inst::LoadCbuf { .. })));
+        let bfe_im = lower_fs(&[(0x3800u64 << 48) | (0x0804u64 << 20) | PT, EXIT]).unwrap();
+        assert!(bfe_im.contains(&Inst::ConstU32(0x0804)));
+
+        for (op, expect_cbuf, expect_imm) in [
+            (0x5BF0u64 << 48, false, false),
+            (0x4BF0u64 << 48, true, false),
+            (0x53F0u64 << 48, true, false),
+            ((0x36F0u64 << 48) | (0x0804u64 << 20), false, true),
+        ] {
+            let insts = lower_fs(&[op | PT, EXIT]).unwrap();
+            assert!(
+                insts
+                    .iter()
+                    .any(|i| matches!(i, Inst::BitFieldInsert { .. }))
+            );
+            assert_eq!(
+                insts.iter().any(|i| matches!(i, Inst::LoadCbuf { .. })),
+                expect_cbuf
+            );
+            if expect_imm {
+                assert!(insts.contains(&Inst::ConstU32(0x0804)));
+            }
+        }
+    }
+
+    #[test]
+    fn stage2_conversions_flags_and_variants() {
+        let w32 = (2u64 << 10) | (2u64 << 8);
+        let i2f_u = lower_fs(&[(0x5CB8u64 << 48) | PT | w32, EXIT]).unwrap();
+        assert!(i2f_u.iter().any(|i| matches!(i, Inst::ConvertUToF(_))));
+        assert!(
+            !i2f_u
+                .iter()
+                .any(|i| matches!(i, Inst::ConvertSToF(_) | Inst::SAbs(_) | Inst::FNeg(_)))
+        );
+        let i2f_sa = lower_fs(&[
+            (0x5CB8u64 << 48) | (1u64 << 49) | PT | (1u64 << 13) | w32,
+            EXIT,
+        ])
+        .unwrap();
+        assert!(i2f_sa.iter().any(|i| matches!(i, Inst::SAbs(_))));
+        assert!(i2f_sa.iter().any(|i| matches!(i, Inst::ConvertSToF(_))));
+        assert!(!i2f_sa.iter().any(|i| matches!(i, Inst::FNeg(_))));
+        let unsigned_abs = lower_fs(&[(0x5CB8u64 << 48) | (1u64 << 49) | PT | w32, EXIT]).unwrap();
+        assert!(!unsigned_abs.iter().any(|i| matches!(i, Inst::SAbs(_))));
+        let signed_plain = lower_fs(&[(0x5CB8u64 << 48) | PT | (1u64 << 13) | w32, EXIT]).unwrap();
+        assert!(!signed_plain.iter().any(|i| matches!(i, Inst::SAbs(_))));
+        assert!(
+            signed_plain
+                .iter()
+                .any(|i| matches!(i, Inst::ConvertSToF(_)))
+        );
+        let i2f_n = lower_fs(&[(0x5CB8u64 << 48) | (1u64 << 45) | PT | w32, EXIT]).unwrap();
+        assert!(i2f_n.iter().any(|i| matches!(i, Inst::FNeg(_))));
+        let i2f_cb = lower_fs(&[(0x4CB8u64 << 48) | PT | w32, EXIT]).unwrap();
+        assert!(i2f_cb.iter().any(|i| matches!(i, Inst::LoadCbuf { .. })));
+        let i2f_im = lower_fs(&[(0x38B8u64 << 48) | (7u64 << 20) | PT | w32, EXIT]).unwrap();
+        assert!(i2f_im.contains(&Inst::ConstU32(7)));
+
+        let f2i_u0 = lower_fs(&[(0x5CB0u64 << 48) | PT | w32, EXIT]).unwrap();
+        assert!(f2i_u0.iter().any(|i| matches!(i, Inst::ConvertFToU(_))));
+        assert!(f2i_u0.iter().any(|i| matches!(i, Inst::FRoundEven(_))));
+        assert!(
+            !f2i_u0
+                .iter()
+                .any(|i| matches!(i, Inst::FAbs(_) | Inst::FNeg(_) | Inst::ConvertFToS(_)))
+        );
+        let f2i_abs = lower_fs(&[
+            (0x5CB0u64 << 48) | (1u64 << 45) | (1u64 << 39) | PT | w32,
+            EXIT,
+        ])
+        .unwrap();
+        assert!(f2i_abs.iter().any(|i| matches!(i, Inst::FAbs(_))));
+        assert!(f2i_abs.iter().any(|i| matches!(i, Inst::FFloor(_))));
+        assert!(!f2i_abs.iter().any(|i| matches!(i, Inst::FNeg(_))));
+        let f2i_neg = lower_fs(&[
+            (0x5CB0u64 << 48) | (1u64 << 49) | (2u64 << 39) | PT | (1u64 << 12) | w32,
+            EXIT,
+        ])
+        .unwrap();
+        assert!(f2i_neg.iter().any(|i| matches!(i, Inst::FNeg(_))));
+        assert!(f2i_neg.iter().any(|i| matches!(i, Inst::FCeil(_))));
+        assert!(f2i_neg.iter().any(|i| matches!(i, Inst::ConvertFToS(_))));
+        let f2i_cb = lower_fs(&[(0x4CB0u64 << 48) | (3u64 << 39) | PT | w32, EXIT]).unwrap();
+        assert!(f2i_cb.iter().any(|i| matches!(i, Inst::LoadCbuf { .. })));
+        assert!(f2i_cb.iter().any(|i| matches!(i, Inst::FTrunc(_))));
+
+        let f2f_p = lower_fs(&[(0x5CA8u64 << 48) | PT | w32, EXIT]).unwrap();
+        assert!(!f2f_p.iter().any(|i| {
+            matches!(
+                i,
+                Inst::FAbs(_) | Inst::FNeg(_) | Inst::Select { .. } | Inst::FRoundEven(_)
+            )
+        }));
+        let f2f_a = lower_fs(&[
+            (0x5CA8u64 << 48) | (1u64 << 49) | (8u64 << 39) | PT | w32,
+            EXIT,
+        ])
+        .unwrap();
+        assert!(f2f_a.iter().any(|i| matches!(i, Inst::FAbs(_))));
+        assert!(f2f_a.iter().any(|i| matches!(i, Inst::FRoundEven(_))));
+        let f2f_n = lower_fs(&[
+            (0x5CA8u64 << 48) | (1u64 << 45) | (9u64 << 39) | PT | w32,
+            EXIT,
+        ])
+        .unwrap();
+        assert!(f2f_n.iter().any(|i| matches!(i, Inst::FNeg(_))));
+        assert!(f2f_n.iter().any(|i| matches!(i, Inst::FFloor(_))));
+        let f2f_s = lower_fs(&[
+            (0x5CA8u64 << 48) | (1u64 << 50) | (10u64 << 39) | PT | w32,
+            EXIT,
+        ])
+        .unwrap();
+        assert!(f2f_s.iter().any(|i| matches!(i, Inst::Select { .. })));
+        assert!(f2f_s.iter().any(|i| matches!(i, Inst::FCeil(_))));
+        let f2f_constbuf = lower_fs(&[(0x4CA8u64 << 48) | (11u64 << 39) | PT | w32, EXIT]).unwrap();
+        assert!(
+            f2f_constbuf
+                .iter()
+                .any(|i| matches!(i, Inst::LoadCbuf { .. }))
+        );
+        assert!(f2f_constbuf.iter().any(|i| matches!(i, Inst::FTrunc(_))));
+        let f2f_im = lower_fs(&[
+            (0x38A8u64 << 48) | (3u64 << 39) | (0x3F800u64 << 20) | PT | w32,
+            EXIT,
+        ])
+        .unwrap();
+        assert!(f2f_im.contains(&Inst::ConstF32(1.0f32.to_bits())));
+
+        let i2i_0 = lower_fs(&[(0x5CE0u64 << 48) | PT | w32, EXIT]).unwrap();
+        assert!(
+            !i2i_0
+                .iter()
+                .any(|i| matches!(i, Inst::SAbs(_) | Inst::ISub(_, _)))
+        );
+        let i2i_a = lower_fs(&[(0x5CE0u64 << 48) | (1u64 << 49) | PT | w32, EXIT]).unwrap();
+        assert!(i2i_a.iter().any(|i| matches!(i, Inst::SAbs(_))));
+        assert!(!i2i_a.iter().any(|i| matches!(i, Inst::ISub(_, _))));
+        let int_neg = lower_fs(&[(0x5CE0u64 << 48) | (1u64 << 45) | PT | w32, EXIT]).unwrap();
+        assert!(int_neg.iter().any(|i| matches!(i, Inst::ISub(_, _))));
+        assert!(!int_neg.iter().any(|i| matches!(i, Inst::SAbs(_))));
+        let int_cb = lower_fs(&[(0x4CE0u64 << 48) | PT | w32, EXIT]).unwrap();
+        assert!(int_cb.iter().any(|i| matches!(i, Inst::LoadCbuf { .. })));
+        let int_im = lower_fs(&[(0x38E0u64 << 48) | (13u64 << 20) | PT | w32, EXIT]).unwrap();
+        assert!(int_im.contains(&Inst::ConstU32(13)));
+    }
+
+    #[test]
+    fn stage2_xmad_exact_flags_and_variants() {
+        let xm0 = lower_fs(&[(0x5B00u64 << 48) | PT, EXIT]).unwrap();
+        assert!(!xm0.iter().any(|i| {
+            matches!(
+                i,
+                Inst::Shl(_, _)
+                    | Inst::BitFieldInsert { .. }
+                    | Inst::BitFieldExtract { signed: true, .. }
+            )
+        }));
+        assert_eq!(xm0.iter().filter(|i| *i == &Inst::ConstU32(16)).count(), 2);
+        assert_eq!(
+            xm0.iter()
+                .filter(|i| matches!(i, Inst::BitFieldExtract { .. }))
+                .count(),
+            2
+        );
+
+        let xm_half_a = lower_fs(&[(0x5B00u64 << 48) | (1u64 << 53) | PT, EXIT]).unwrap();
+        assert_eq!(
+            xm_half_a
+                .iter()
+                .filter(|i| *i == &Inst::ConstU32(16))
+                .count(),
+            3
+        );
+        let xm_hi_b = lower_fs(&[(0x5B00u64 << 48) | (1u64 << 35) | PT, EXIT]).unwrap();
+        assert_eq!(
+            xm_hi_b.iter().filter(|i| *i == &Inst::ConstU32(16)).count(),
+            3
+        );
+        let xm_sgn_a = lower_fs(&[(0x5B00u64 << 48) | (1u64 << 48) | PT, EXIT]).unwrap();
+        assert_eq!(
+            xm_sgn_a
+                .iter()
+                .filter(|i| matches!(i, Inst::BitFieldExtract { signed: true, .. }))
+                .count(),
+            1
+        );
+        let xm_signed_b = lower_fs(&[(0x5B00u64 << 48) | (1u64 << 49) | PT, EXIT]).unwrap();
+        assert_eq!(
+            xm_signed_b
+                .iter()
+                .filter(|i| matches!(i, Inst::BitFieldExtract { signed: true, .. }))
+                .count(),
+            1
+        );
+        let xm_psl = lower_fs(&[(0x5B00u64 << 48) | (1u64 << 36) | PT, EXIT]).unwrap();
+        assert!(xm_psl.iter().any(|i| matches!(i, Inst::Shl(_, _))));
+        let xm_mrg = lower_fs(&[(0x5B00u64 << 48) | (1u64 << 37) | PT, EXIT]).unwrap();
+        assert!(
+            xm_mrg
+                .iter()
+                .any(|i| matches!(i, Inst::BitFieldInsert { .. }))
+        );
+
+        let xm_clo = lower_fs(&[(0x5B00u64 << 48) | (1u64 << 50) | PT, EXIT]).unwrap();
+        assert_eq!(
+            xm_clo
+                .iter()
+                .filter(|i| matches!(i, Inst::BitFieldExtract { .. }))
+                .count(),
+            3
+        );
+        assert_eq!(
+            xm_clo.iter().filter(|i| *i == &Inst::ConstU32(16)).count(),
+            3
+        );
+        let xm_chi = lower_fs(&[(0x5B00u64 << 48) | (2u64 << 50) | PT, EXIT]).unwrap();
+        assert_eq!(
+            xm_chi.iter().filter(|i| *i == &Inst::ConstU32(16)).count(),
+            4
+        );
+        let xm_cbcc = lower_fs(&[(0x5B00u64 << 48) | (4u64 << 50) | PT, EXIT]).unwrap();
+        assert_eq!(
+            xm_cbcc
+                .iter()
+                .filter(|i| matches!(i, Inst::IAdd(_, _)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn stage2_xmad_rc_cr_imm_variants() {
+        let xm_rc0 = lower_fs(&[(0x5100u64 << 48) | PT, EXIT]).unwrap();
+        assert!(xm_rc0.iter().any(|i| matches!(i, Inst::LoadCbuf { .. })));
+        assert_eq!(
+            xm_rc0.iter().filter(|i| *i == &Inst::ConstU32(16)).count(),
+            2
+        );
+        let xm_rc =
+            lower_fs(&[(0x5100u64 << 48) | (1u64 << 52) | (1u64 << 50) | PT, EXIT]).unwrap();
+        assert_eq!(
+            xm_rc.iter().filter(|i| *i == &Inst::ConstU32(16)).count(),
+            4
+        );
+        let xm_cr0 = lower_fs(&[(0x4E00u64 << 48) | PT, EXIT]).unwrap();
+        assert!(xm_cr0.iter().any(|i| matches!(i, Inst::LoadCbuf { .. })));
+        assert!(
+            !xm_cr0
+                .iter()
+                .any(|i| matches!(i, Inst::Shl(_, _) | Inst::BitFieldInsert { .. }))
+        );
+        assert_eq!(
+            xm_cr0.iter().filter(|i| *i == &Inst::ConstU32(16)).count(),
+            2
+        );
+        let xm_cr_hb = lower_fs(&[(0x4E00u64 << 48) | (1u64 << 52) | PT, EXIT]).unwrap();
+        assert_eq!(
+            xm_cr_hb
+                .iter()
+                .filter(|i| *i == &Inst::ConstU32(16))
+                .count(),
+            3
+        );
+        let xm_cr_psl = lower_fs(&[(0x4E00u64 << 48) | (1u64 << 55) | PT, EXIT]).unwrap();
+        assert!(xm_cr_psl.iter().any(|i| matches!(i, Inst::Shl(_, _))));
+        assert!(
+            !xm_cr_psl
+                .iter()
+                .any(|i| matches!(i, Inst::BitFieldInsert { .. }))
+        );
+        let xm_cr_mrg = lower_fs(&[(0x4E00u64 << 48) | (1u64 << 56) | PT, EXIT]).unwrap();
+        assert!(
+            xm_cr_mrg
+                .iter()
+                .any(|i| matches!(i, Inst::BitFieldInsert { .. }))
+        );
+        assert!(!xm_cr_mrg.iter().any(|i| matches!(i, Inst::Shl(_, _))));
+        let xm_cr_chi = lower_fs(&[(0x4E00u64 << 48) | (2u64 << 50) | PT, EXIT]).unwrap();
+        assert_eq!(
+            xm_cr_chi
+                .iter()
+                .filter(|i| *i == &Inst::ConstU32(16))
+                .count(),
+            4
+        );
+        let xm_im0 = lower_fs(&[(0x3600u64 << 48) | (0x1234u64 << 20) | PT, EXIT]).unwrap();
+        assert!(xm_im0.contains(&Inst::ConstU32(0x1234)));
+        assert!(
+            !xm_im0
+                .iter()
+                .any(|i| matches!(i, Inst::Shl(_, _) | Inst::BitFieldInsert { .. }))
+        );
+        assert_eq!(
+            xm_im0.iter().filter(|i| *i == &Inst::ConstU32(16)).count(),
+            2
+        );
+        let xm_im_psl = lower_fs(&[(0x3600u64 << 48) | (1u64 << 36) | PT, EXIT]).unwrap();
+        assert!(xm_im_psl.iter().any(|i| matches!(i, Inst::Shl(_, _))));
+        assert!(
+            !xm_im_psl
+                .iter()
+                .any(|i| matches!(i, Inst::BitFieldInsert { .. }))
+        );
+        let xm_im_mrg = lower_fs(&[(0x3600u64 << 48) | (1u64 << 37) | PT, EXIT]).unwrap();
+        assert!(
+            xm_im_mrg
+                .iter()
+                .any(|i| matches!(i, Inst::BitFieldInsert { .. }))
+        );
+        assert!(!xm_im_mrg.iter().any(|i| matches!(i, Inst::Shl(_, _))));
+        let xm_im_clo = lower_fs(&[(0x3600u64 << 48) | (1u64 << 50) | PT, EXIT]).unwrap();
+        assert_eq!(
+            xm_im_clo
+                .iter()
+                .filter(|i| *i == &Inst::ConstU32(16))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn stage2_sysvals_ipa_and_textures_lower_accurately() {
+        let s2r = lower_fs(&[
+            (0xF0C8u64 << 48) | PT,
+            (0xF0C8u64 << 48) | (33u64 << 20) | PT,
+            (0xF0C8u64 << 48) | (34u64 << 20) | PT,
+            (0xF0C8u64 << 48) | (35u64 << 20) | PT,
+            (0xF0C8u64 << 48) | (37u64 << 20) | PT,
+            (0xF0C8u64 << 48) | (38u64 << 20) | PT,
+            (0xF0C8u64 << 48) | (39u64 << 20) | PT,
+            EXIT,
+        ])
+        .unwrap();
+        for sv in [
+            SysVal::SubgroupLocalInvocationId,
+            SysVal::LocalInvocationId(0),
+            SysVal::LocalInvocationId(1),
+            SysVal::LocalInvocationId(2),
+            SysVal::WorkgroupId(0),
+            SysVal::WorkgroupId(1),
+            SysVal::WorkgroupId(2),
+        ] {
+            assert!(s2r.contains(&Inst::LoadSysVal(sv)));
+        }
+        let ald = lower_vs(&[
+            (0xEFD8u64 << 48) | (0x2FCu64 << 20) | PT | (255u64 << 8),
+            (0xEFD8u64 << 48) | (0x2F8u64 << 20) | PT | (255u64 << 8) | 1,
+            EXIT,
+        ])
+        .unwrap();
+        assert!(ald.contains(&Inst::LoadSysVal(SysVal::VertexIndex)));
+        assert!(ald.contains(&Inst::LoadSysVal(SysVal::InstanceIndex)));
+
+        let ipa_p =
+            lower_fs(&[(0xE000u64 << 48) | (32u64 << 30) | PT | (255u64 << 8), EXIT]).unwrap();
+        assert!(ipa_p.contains(&Inst::LoadAttr {
+            attr: AttrId::Position(3)
+        }));
+        let ipa_l =
+            lower_fs(&[(0xE000u64 << 48) | (36u64 << 30) | PT | (255u64 << 8), EXIT]).unwrap();
+        assert!(!ipa_l.contains(&Inst::LoadAttr {
+            attr: AttrId::Position(3)
+        }));
+        assert!(!ipa_l.iter().any(|i| matches!(i, Inst::FMul(_, _))));
+        let ipa_m = lower_fs(&[
+            (0xE000u64 << 48) | (1u64 << 54) | (36u64 << 30) | PT | (255u64 << 8),
+            EXIT,
+        ])
+        .unwrap();
+        assert!(ipa_m.iter().any(|i| matches!(i, Inst::FMul(_, _))));
+    }
+
+    #[test]
+    fn stage2_textures_2d_masks_offsets_and_lod() {
+        let texs_rg = lower_fs(&[
+            (0xD000u64 << 48)
+                | (1u64 << 59)
+                | (1u64 << 53)
+                | (1u64 << 50)
+                | (8u64 << 36)
+                | (255u64 << 28)
+                | PT,
+            EXIT,
+        ])
+        .unwrap();
+        assert!(texs_rg.iter().any(|i| matches!(
+            i,
+            Inst::SampleTex2d {
+                cbuf_byte_offset: 32,
+                ..
+            }
+        )));
+        assert!(
+            texs_rg
+                .iter()
+                .any(|i| matches!(i, Inst::Vec4ExtractF32 { component: 1, .. }))
+        );
+        assert!(
+            !texs_rg
+                .iter()
+                .any(|i| matches!(i, Inst::Vec4ExtractF32 { component: 0, .. }))
+        );
+        let texs_rgba = lower_fs(&[
+            (0xD000u64 << 48)
+                | (1u64 << 59)
+                | (1u64 << 53)
+                | (4u64 << 50)
+                | (8u64 << 36)
+                | (2u64 << 28)
+                | PT,
+            EXIT,
+        ])
+        .unwrap();
+        assert_eq!(
+            texs_rgba
+                .iter()
+                .filter(|i| *i == &Inst::ConstU32(0))
+                .count(),
+            3
+        );
+
+        let tex_mask = lower_fs(&[
+            (0xC000u64 << 48) | (7u64 << 51) | (12u64 << 36) | (0x5u64 << 31) | (2u64 << 28) | PT,
+            EXIT,
+        ])
+        .unwrap();
+        assert!(tex_mask.iter().any(|i| matches!(
+            i,
+            Inst::SampleTex2d {
+                cbuf_byte_offset: 48,
+                ..
+            }
+        )));
+        assert!(
+            tex_mask
+                .iter()
+                .any(|i| matches!(i, Inst::Vec4ExtractF32 { component: 0, .. }))
+        );
+        assert!(
+            !tex_mask
+                .iter()
+                .any(|i| matches!(i, Inst::Vec4ExtractF32 { component: 1, .. }))
+        );
+        assert!(
+            tex_mask
+                .iter()
+                .any(|i| matches!(i, Inst::Vec4ExtractF32 { component: 2, .. }))
+        );
+        assert!(
+            !tex_mask
+                .iter()
+                .any(|i| matches!(i, Inst::Vec4ExtractF32 { component: 3, .. }))
+        );
+
+        let tld_lod0 = lower_fs(&[
+            (0x0100u64 << 48) | (3u64 << 20) | PT | (0xFu64 << 12) | 5,
+            (0xDC00u64 << 48)
+                | (7u64 << 51)
+                | (16u64 << 36)
+                | (0xAu64 << 31)
+                | (2u64 << 28)
+                | (5u64 << 20)
+                | PT,
+            EXIT,
+        ])
+        .unwrap();
+        assert!(tld_lod0.iter().any(|i| matches!(
+            i,
+            Inst::FetchTex2d {
+                cbuf_byte_offset: 64,
+                ..
+            }
+        )));
+        assert!(
+            !tld_lod0
+                .iter()
+                .any(|i| matches!(i, Inst::Vec4ExtractF32 { component: 0, .. }))
+        );
+        assert!(
+            tld_lod0
+                .iter()
+                .any(|i| matches!(i, Inst::Vec4ExtractF32 { component: 1, .. }))
+        );
+        assert!(
+            tld_lod0
+                .iter()
+                .any(|i| matches!(i, Inst::Vec4ExtractF32 { component: 3, .. }))
+        );
+        let lod0_zeros = tld_lod0.iter().filter(|i| *i == &Inst::ConstU32(0)).count();
+        let tld_lod1 = lower_fs(&[
+            (0x0100u64 << 48) | (3u64 << 20) | PT | (0xFu64 << 12) | 5,
+            (0xDC00u64 << 48)
+                | (1u64 << 55)
+                | (7u64 << 51)
+                | (16u64 << 36)
+                | (0xAu64 << 31)
+                | (2u64 << 28)
+                | (5u64 << 20)
+                | PT,
+            EXIT,
+        ])
+        .unwrap();
+        let lod1_zeros = tld_lod1.iter().filter(|i| *i == &Inst::ConstU32(0)).count();
+        assert!(lod1_zeros < lod0_zeros);
+    }
+
+    #[test]
+    fn stage2_fail_closed_guards_reject_unmodeled_flags() {
+        let bad_cases: &[u64] = &[
+            (0x5080u64 << 48) | (6u64 << 20) | PT,
+            (0x5C60u64 << 48) | (1u64 << 47) | PT,
+            (0x5C20u64 << 48) | (1u64 << 47) | PT,
+            (0x5C20u64 << 48) | (1u64 << 43) | PT,
+            (0x5C48u64 << 48) | (1u64 << 43) | PT,
+            (0x5C48u64 << 48) | (1u64 << 47) | PT,
+            (0x5C28u64 << 48) | (1u64 << 40) | PT,
+            (0x5C28u64 << 48) | (1u64 << 43) | PT,
+            (0x5C28u64 << 48) | (1u64 << 47) | PT,
+            (0x5BF8u64 << 48) | (1u64 << 47) | PT,
+            (0x5BF8u64 << 48) | (1u64 << 48) | PT,
+            (0x5BF8u64 << 48) | (1u64 << 37) | PT,
+            (0x5C00u64 << 48) | (1u64 << 40) | PT,
+            (0x5C00u64 << 48) | (1u64 << 47) | PT,
+            (0x5BF0u64 << 48) | (1u64 << 47) | PT,
+            (0x5CB8u64 << 48) | (1u64 << 47) | PT | (2u64 << 10) | (2u64 << 8),
+            (0x5CB8u64 << 48) | PT | (1u64 << 10) | (2u64 << 8),
+            (0x5CB8u64 << 48) | PT | (2u64 << 10) | (1u64 << 8),
+            (0x5CB8u64 << 48) | (1u64 << 41) | PT | (2u64 << 10) | (2u64 << 8),
+            (0x5CB0u64 << 48) | (1u64 << 47) | PT | (2u64 << 10) | (2u64 << 8),
+            (0x5CB0u64 << 48) | PT | (1u64 << 10) | (2u64 << 8),
+            (0x5CB0u64 << 48) | PT | (2u64 << 10) | (1u64 << 8),
+            (0x38B0u64 << 48) | PT | (2u64 << 10) | (2u64 << 8),
+            (0x5CA8u64 << 48) | (1u64 << 47) | PT | (2u64 << 10) | (2u64 << 8),
+            (0x5CA8u64 << 48) | PT | (1u64 << 10) | (2u64 << 8),
+            (0x5CA8u64 << 48) | PT | (2u64 << 10) | (1u64 << 8),
+            (0x5CA8u64 << 48) | (1u64 << 39) | PT | (2u64 << 10) | (2u64 << 8),
+            (0x5CE0u64 << 48) | (1u64 << 47) | PT | (2u64 << 10) | (2u64 << 8),
+            (0x5CE0u64 << 48) | (1u64 << 50) | PT | (2u64 << 10) | (2u64 << 8),
+            (0x5CE0u64 << 48) | PT | (1u64 << 10) | (2u64 << 8),
+            (0x5CE0u64 << 48) | PT | (2u64 << 10) | (1u64 << 8),
+            (0x5CE0u64 << 48) | (1u64 << 41) | PT | (2u64 << 10) | (2u64 << 8),
+            (0x5B00u64 << 48) | (1u64 << 47) | PT,
+            (0x5B00u64 << 48) | (1u64 << 38) | PT,
+            (0x5B00u64 << 48) | (3u64 << 50) | PT,
+            (0x5100u64 << 48) | (1u64 << 54) | PT,
+            (0x4E00u64 << 48) | (1u64 << 54) | PT,
+            (0x3600u64 << 48) | (1u64 << 38) | PT,
+            (0xF0C8u64 << 48) | (99u64 << 20) | PT,
+            (0xE000u64 << 48) | (1u64 << 52) | (32u64 << 30) | PT | (255u64 << 8),
+            (0xE000u64 << 48) | (3u64 << 54) | (32u64 << 30) | PT | (255u64 << 8),
+            (0xD000u64 << 48) | (1u64 << 53) | PT,
+            (0xD000u64 << 48) | (1u64 << 59) | (2u64 << 53) | PT,
+            (0xD000u64 << 48) | (1u64 << 59) | (1u64 << 53) | (6u64 << 50) | PT,
+            (0xD000u64 << 48) | (1u64 << 59) | (1u64 << 53) | (4u64 << 50) | PT | 1,
+            (0xD000u64 << 48) | (1u64 << 59) | (1u64 << 53) | (4u64 << 50) | (3u64 << 28) | PT,
+            (0xC000u64 << 48) | (7u64 << 51) | (4u64 << 28) | PT,
+            (0xC000u64 << 48) | (7u64 << 51) | (1u64 << 50) | (2u64 << 28) | PT,
+            (0xC000u64 << 48) | (2u64 << 28) | PT,
+            (0xC000u64 << 48) | (1u64 << 54) | (7u64 << 51) | (2u64 << 28) | PT,
+            (0xC000u64 << 48) | (1u64 << 55) | (7u64 << 51) | (2u64 << 28) | PT,
+            (0xC000u64 << 48) | (1u64 << 58) | (7u64 << 51) | (2u64 << 28) | PT,
+            (0xDC00u64 << 48) | (7u64 << 51) | (4u64 << 28) | PT,
+            (0xDC00u64 << 48) | (1u64 << 35) | (7u64 << 51) | (2u64 << 28) | PT,
+            (0xDC00u64 << 48) | (1u64 << 50) | (7u64 << 51) | (2u64 << 28) | PT,
+            (0xDC00u64 << 48) | (2u64 << 28) | PT,
+            (0xDC00u64 << 48) | (1u64 << 54) | (7u64 << 51) | (2u64 << 28) | PT,
+        ];
+        for &insn in bad_cases {
+            assert!(
+                matches!(
+                    lower_fs(&[insn, EXIT]),
+                    Err(ShaderError::UnsupportedFeature { .. })
+                ),
+                "expected UnsupportedFeature for 0x{insn:016x}"
+            );
+        }
+    }
+}

@@ -469,4 +469,120 @@ mod tests {
         assert_eq!(prog.node_count(), 6);
         assert!(prog.is_block_terminated(blk));
     }
+
+    #[test]
+    fn collect_resources_tracks_unbounded_textures_2d_and_sys_vals() {
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let blk = prog.new_block();
+        let u = prog.emit(blk, Some(IrType::F32), Inst::ConstF32(0));
+        let v = prog.emit(blk, Some(IrType::F32), Inst::ConstF32(0));
+        let ix = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(0));
+        // 20 unique 2D texture bindings (> 16) verify zero 16-slot truncation.
+        for i in 0u32..18u32 {
+            let _ = prog.emit(
+                blk,
+                Some(IrType::Vec4F32),
+                Inst::SampleTex2d {
+                    cbuf_byte_offset: i.saturating_mul(4),
+                    coord_u: u,
+                    coord_v: v,
+                },
+            );
+        }
+        for i in 18u32..20u32 {
+            let _ = prog.emit(
+                blk,
+                Some(IrType::Vec4F32),
+                Inst::FetchTex2d {
+                    cbuf_byte_offset: i.saturating_mul(4),
+                    coord_x: ix,
+                    coord_y: ix,
+                    lod: ix,
+                },
+            );
+        }
+        let _ = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId),
+        );
+        let _ = prog.emit(blk, None, Inst::Return);
+
+        let mut budget = IrPassBudget::new(64);
+        collect_resources(&mut prog, &mut budget).unwrap();
+        assert_eq!(prog.resources.textures_2d.len(), 20);
+        assert_eq!(
+            prog.resources.textures_2d[0],
+            Texture2dBinding {
+                binding: TEXTURE_2D_BINDING_BASE,
+                cbuf_byte_offset: 0,
+            }
+        );
+        assert_eq!(
+            prog.resources.textures_2d[19],
+            Texture2dBinding {
+                binding: TEXTURE_2D_BINDING_BASE + 19,
+                cbuf_byte_offset: 76,
+            }
+        );
+        assert_eq!(
+            prog.resources.sys_vals,
+            vec![SysVal::SubgroupLocalInvocationId]
+        );
+    }
+
+    #[test]
+    fn trace_cbuf_origin_iterative_handles_deep_chain_and_cyclic_phi() {
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let blk = prog.new_block();
+        let cbuf = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 3,
+                byte_offset: 24,
+            },
+        );
+        let mut cur = cbuf;
+        for _ in 0..400 {
+            let f = prog.emit(blk, Some(IrType::F32), Inst::BitcastU32ToF32(cur));
+            cur = prog.emit(blk, Some(IrType::U32), Inst::BitcastF32ToU32(f));
+        }
+        let mut budget = IrPassBudget::new(1000);
+        let mut memo = MemoCache::default();
+        let found = trace_cbuf_origin(&prog, cur, &mut budget, &mut memo).unwrap();
+        assert_eq!(
+            found,
+            Some(CbufBinding {
+                binding: 3,
+                max_byte_offset: 24,
+            })
+        );
+        // Second lookup is O(1) from memo (0 additional visits).
+        let before = budget.visited();
+        assert_eq!(
+            trace_cbuf_origin(&prog, cur, &mut budget, &mut memo).unwrap(),
+            found
+        );
+        assert_eq!(budget.visited(), before);
+
+        // Self-referential Phi terminates without infinite loop.
+        let mut cyc = IrProgram::new(ShaderStage::Fragment);
+        let b0 = cyc.new_block();
+        let phi_id = ValueId(0);
+        let _ = cyc.emit(
+            b0,
+            Some(IrType::U32),
+            Inst::Phi {
+                ty: IrType::U32,
+                incoming: vec![(b0, phi_id)],
+            },
+        );
+        let mut b_cyc = IrPassBudget::new(16);
+        let mut m_cyc = MemoCache::default();
+        assert_eq!(
+            trace_cbuf_origin(&cyc, phi_id, &mut b_cyc, &mut m_cyc).unwrap(),
+            None
+        );
+    }
 }

@@ -743,6 +743,7 @@ pub fn write_rt_readback_to_bus(
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
             check_surface_limit(foot_usize)?;
             let mut swizzled = vec![0u8; foot_usize];
+            bus.read_gpu(rt.address, &mut swizzled)?;
             let rect = BlockLinearSubrect {
                 surface: BlockLinearSurfaceDesc {
                     width_bytes: row_bytes,
@@ -953,6 +954,7 @@ pub fn write_zeta_d32_to_bus(
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_zeta_size_overflow"))?;
             check_surface_limit(foot_usize)?;
             let mut swizzled = vec![0u8; foot_usize];
+            bus.read_gpu(zeta.address, &mut swizzled)?;
             let rect = BlockLinearSubrect {
                 surface: BlockLinearSurfaceDesc {
                     width_bytes: row_bytes,
@@ -5003,5 +5005,98 @@ mod tests {
         z.height = 2;
         z.address = GpuVAddr::ZERO;
         assert!(read_zeta_d32_from_bus(&z, &mut bus).is_err());
+    }
+
+    #[test]
+    fn block_linear_writeback_preserves_gob_padding_and_larger_view_for_rt_and_zeta() {
+        let va = 0x1000u64;
+        let sentinel = 0xA5u8;
+        let bl = Maxwell3dSurfaceLayout::BlockLinear {
+            block_height_log2: 0,
+            block_depth_log2: 0,
+        };
+        let gob_range = GpuVAddrRange::new(GpuVAddr::new(va), ByteLen::new(512)).unwrap();
+
+        // 1. RT (`0xD5` RGBA8): 8x8 write into 512-byte GOB preserves [256..512) and 16x8 right half.
+        {
+            let mut bus = SparseBus::default();
+            bus.write_bytes(va, &[sentinel; 512]);
+
+            let rt_8x8 = Maxwell3dRenderTarget {
+                slot: 0,
+                address: GpuVAddr::new(va),
+                width: 8,
+                height: 8,
+                depth: 1,
+                format: 0xD5,
+                layout: bl,
+                range: gob_range,
+            };
+            let rt_16x8 = Maxwell3dRenderTarget {
+                width: 16,
+                ..rt_8x8
+            };
+            let px = [0x11u8, 0x22, 0x33, 0x44];
+            let payload_8x8: Vec<u8> = std::iter::repeat_n(px, 64).flatten().collect();
+            write_rt_readback_to_bus(&rt_8x8, &payload_8x8, &mut bus).unwrap();
+
+            assert_eq!(bus.read_bytes(va + 256, 256), vec![sentinel; 256]);
+            assert_eq!(
+                read_rt_pixels_from_bus(&rt_8x8, &mut bus).unwrap(),
+                payload_8x8
+            );
+
+            let view_16x8 = read_rt_pixels_from_bus(&rt_16x8, &mut bus).unwrap();
+            assert_eq!(view_16x8.len(), 512);
+            for y in 0..8usize {
+                let row_off = y * 16 * 4;
+                assert_eq!(
+                    &view_16x8[row_off..row_off + 32],
+                    &payload_8x8[y * 32..(y + 1) * 32]
+                );
+                assert_eq!(&view_16x8[row_off + 32..row_off + 64], &[sentinel; 32]);
+            }
+        }
+
+        // 2. ZETA (`0x0A` D32_SFLOAT): 8x8 write into 512-byte GOB preserves [256..512) and 16x8 right half.
+        {
+            let mut bus = SparseBus::default();
+            bus.write_bytes(va, &[sentinel; 512]);
+
+            let zeta_8x8 = Maxwell3dZetaTarget {
+                address: GpuVAddr::new(va),
+                width: 8,
+                height: 8,
+                depth: 1,
+                format: 0x0A,
+                layout: bl,
+                enabled: true,
+                range: gob_range,
+            };
+            let zeta_16x8 = Maxwell3dZetaTarget {
+                width: 16,
+                ..zeta_8x8
+            };
+            let depth_word = 0.5f32.to_le_bytes();
+            let payload_8x8: Vec<u8> = std::iter::repeat_n(depth_word, 64).flatten().collect();
+            write_zeta_d32_to_bus(&zeta_8x8, &payload_8x8, &mut bus).unwrap();
+
+            assert_eq!(bus.read_bytes(va + 256, 256), vec![sentinel; 256]);
+            assert_eq!(
+                read_zeta_d32_from_bus(&zeta_8x8, &mut bus).unwrap(),
+                payload_8x8
+            );
+
+            let view_16x8 = read_zeta_d32_from_bus(&zeta_16x8, &mut bus).unwrap();
+            assert_eq!(view_16x8.len(), 512);
+            for y in 0..8usize {
+                let row_off = y * 16 * 4;
+                assert_eq!(
+                    &view_16x8[row_off..row_off + 32],
+                    &payload_8x8[y * 32..(y + 1) * 32]
+                );
+                assert_eq!(&view_16x8[row_off + 32..row_off + 64], &[sentinel; 32]);
+            }
+        }
     }
 }

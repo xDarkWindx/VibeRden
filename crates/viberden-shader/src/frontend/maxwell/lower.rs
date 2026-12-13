@@ -1894,6 +1894,9 @@ impl LowerCtx<'_> {
             MaxwellOpcode::Texs => self.lower_texs(raw, guard, off),
             MaxwellOpcode::Tex => self.lower_tex(raw, guard, off),
             MaxwellOpcode::Tld => self.lower_tld(raw, guard, off),
+            MaxwellOpcode::Tlds => self.lower_tlds(raw, guard, off),
+            MaxwellOpcode::Txd => self.lower_txd(raw, guard, off),
+            MaxwellOpcode::Txq => self.lower_txq(raw, guard, off),
             MaxwellOpcode::FaddReg
             | MaxwellOpcode::FaddCbuf
             | MaxwellOpcode::FaddImm

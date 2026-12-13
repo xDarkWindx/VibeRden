@@ -895,6 +895,55 @@ impl LowerCtx<'_> {
         Ok(())
     }
 
+    fn store_swizzled_vec4(
+        &mut self,
+        sample: ValueId,
+        dest_a: u8,
+        dest_b: u8,
+        mask: u8,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        let mut store_idx = 0u8;
+        for comp in 0u8..4u8 {
+            if ((mask >> comp) & 1) == 0 {
+                continue;
+            }
+            let target_reg = match store_idx {
+                0 => dest_a,
+                1 => {
+                    if !dest_a.is_multiple_of(2) {
+                        return Err(ShaderError::UnsupportedFeature {
+                            offset,
+                            detail: "unaligned TEXS/TLDS dest_reg_a",
+                        });
+                    }
+                    dest_a.saturating_add(1)
+                }
+                2 => dest_b,
+                _ => {
+                    if !dest_b.is_multiple_of(2) {
+                        return Err(ShaderError::UnsupportedFeature {
+                            offset,
+                            detail: "unaligned TEXS/TLDS dest_reg_b",
+                        });
+                    }
+                    dest_b.saturating_add(1)
+                }
+            };
+            let extracted = self.emit(
+                Some(IrType::F32),
+                Inst::Vec4ExtractF32 {
+                    vec: sample,
+                    component: comp,
+                },
+            );
+            self.write_f32(target_reg, extracted, guard);
+            store_idx = store_idx.saturating_add(1);
+        }
+        Ok(())
+    }
+
     pub(super) fn lower_texs(
         &mut self,
         raw: u64,
@@ -940,33 +989,117 @@ impl LowerCtx<'_> {
                 coord_v,
             },
         );
-        let mut store_idx = 0u8;
+        self.store_swizzled_vec4(sample, dest_a, dest_b, mask, guard, offset)
+    }
+
+    pub(super) fn lower_tlds(
+        &mut self,
+        raw: u64,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        let precision_f32 = ((raw >> 59) & 1) != 0;
+        if !precision_f32 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "TLDS F16 precision not supported",
+            });
+        }
+        let encoding = (raw >> 53) & 0x0F;
+        let src_a = reg_field(raw, 8);
+        let src_b = reg_field(raw, 20);
+        let (coord_x, coord_y, lod) = match encoding {
+            2 => (
+                self.read_u32(src_a),
+                self.read_u32(src_b),
+                self.const_u32(0),
+            ),
+            5 => {
+                if !src_a.is_multiple_of(2) {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset,
+                        detail: "unaligned TLDS src_reg_a",
+                    });
+                }
+                (
+                    self.read_u32(src_a),
+                    self.read_u32(src_a.saturating_add(1)),
+                    self.read_u32(src_b),
+                )
+            }
+            _ => {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset,
+                    detail: "TLDS only supports 2D non-offset non-MS encodings 2 and 5",
+                });
+            }
+        };
+        let dest_a = reg_field(raw, 0);
+        let dest_b = reg_field(raw, 28);
+        let swizzle = usize::try_from((raw >> 50) & 7).unwrap_or(0);
+        let mask = if dest_b == 255 {
+            TEXS_RG_LUT.get(swizzle).copied()
+        } else {
+            TEXS_RGBA_LUT.get(swizzle).copied()
+        }
+        .ok_or(ShaderError::UnsupportedFeature {
+            offset,
+            detail: "invalid TLDS swizzle encoding",
+        })?;
+        let cbuf_byte_offset = u32::try_from((raw >> 36) & 0x1FFF)
+            .unwrap_or(0)
+            .saturating_mul(4);
+        let sample = self.emit(
+            Some(IrType::Vec4F32),
+            Inst::FetchTex2d {
+                cbuf_byte_offset,
+                coord_x,
+                coord_y,
+                lod,
+            },
+        );
+        self.store_swizzled_vec4(sample, dest_a, dest_b, mask, guard, offset)
+    }
+
+    pub(super) fn lower_txd(
+        &mut self,
+        raw: u64,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        let tex_type = (raw >> 28) & 7;
+        let aoffi = ((raw >> 35) & 1) != 0;
+        let lc = ((raw >> 50) & 1) != 0;
+        let sparse_pred = (raw >> 51) & 7;
+        if tex_type != 2 || aoffi || lc || sparse_pred != 7 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "TXD only supports 2D without offset/clamp/sparse",
+            });
+        }
+        let cbuf_byte_offset = u32::try_from((raw >> 36) & 0x1FFF)
+            .unwrap_or(0)
+            .saturating_mul(4);
+        let coord_reg = reg_field(raw, 8);
+        let deriv_reg = reg_field(raw, 20);
+        let coord_u = self.read_f32(coord_reg);
+        let coord_v = self.read_f32(coord_reg.saturating_add(1));
+        let grad = Inst::SampleTex2dGrad {
+            cbuf_byte_offset,
+            coord_u,
+            coord_v,
+            ddx_x: self.read_f32(deriv_reg),
+            ddx_y: self.read_f32(deriv_reg.saturating_add(1)),
+            ddy_x: self.read_f32(deriv_reg.saturating_add(2)),
+            ddy_y: self.read_f32(deriv_reg.saturating_add(3)),
+        };
+        let sample = self.emit(Some(IrType::Vec4F32), grad);
+        let mask = (raw >> 31) & 0x0F;
+        let mut dest = reg_field(raw, 0);
         for comp in 0u8..4u8 {
             if ((mask >> comp) & 1) == 0 {
                 continue;
             }
-            let target_reg = match store_idx {
-                0 => dest_a,
-                1 => {
-                    if !dest_a.is_multiple_of(2) {
-                        return Err(ShaderError::UnsupportedFeature {
-                            offset,
-                            detail: "unaligned TEXS dest_reg_a",
-                        });
-                    }
-                    dest_a.saturating_add(1)
-                }
-                2 => dest_b,
-                _ => {
-                    if !dest_b.is_multiple_of(2) {
-                        return Err(ShaderError::UnsupportedFeature {
-                            offset,
-                            detail: "unaligned TEXS dest_reg_b",
-                        });
-                    }
-                    dest_b.saturating_add(1)
-                }
-            };
             let extracted = self.emit(
                 Some(IrType::F32),
                 Inst::Vec4ExtractF32 {
@@ -974,8 +1107,52 @@ impl LowerCtx<'_> {
                     component: comp,
                 },
             );
-            self.write_f32(target_reg, extracted, guard);
-            store_idx = store_idx.saturating_add(1);
+            self.write_f32(dest, extracted, guard);
+            dest = dest.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    pub(super) fn lower_txq(
+        &mut self,
+        raw: u64,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        let mode = (raw >> 22) & 7;
+        if mode != 1 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "TXQ only supports Dimension mode",
+            });
+        }
+        let cbuf_byte_offset = u32::try_from((raw >> 36) & 0x1FFF)
+            .unwrap_or(0)
+            .saturating_mul(4);
+        let lod = self.read_u32(reg_field(raw, 8));
+        let mask = (raw >> 31) & 0x0F;
+        let mut dest = reg_field(raw, 0);
+        for comp in 0u8..4u8 {
+            if ((mask >> comp) & 1) == 0 {
+                continue;
+            }
+            let val = match comp {
+                0 | 1 => self.emit(
+                    Some(IrType::U32),
+                    Inst::QueryTex2dSize {
+                        cbuf_byte_offset,
+                        lod,
+                        component: comp,
+                    },
+                ),
+                2 => self.const_u32(0),
+                _ => self.emit(
+                    Some(IrType::U32),
+                    Inst::QueryTex2dLevels { cbuf_byte_offset },
+                ),
+            };
+            self.write_u32(dest, val, guard);
+            dest = dest.saturating_add(1);
         }
         Ok(())
     }
@@ -3126,5 +3303,178 @@ mod tests {
                 Err(ShaderError::UnsupportedFeature { .. })
             ));
         }
+    }
+
+    #[test]
+    fn stage2_tlds_variants_and_fail_closed() {
+        // TLDS encoding 2 (coord=(src_a, src_b), lod=0, RG_LUT with dest_b=255, swizzle=4 -> R|G).
+        let tlds_enc2_rg = (0xD200u64 << 48)
+            | (1u64 << 59) // F32
+            | (2u64 << 53) // encoding 2
+            | (4u64 << 50) // RG_LUT[4] = R|G
+            | (6u64 << 36) // cbuf_offset = 24
+            | (255u64 << 28) // dest_b = RZ -> RG_LUT
+            | (2u64 << 20)
+            | PT
+            | (1u64 << 8);
+        let t2 = lower_fs(&[tlds_enc2_rg, EXIT]).unwrap();
+        assert!(t2.iter().any(|i| matches!(
+            i,
+            Inst::FetchTex2d {
+                cbuf_byte_offset: 24,
+                ..
+            }
+        )));
+        assert_eq!(
+            t2.iter()
+                .filter(|i| matches!(i, Inst::Vec4ExtractF32 { .. }))
+                .count(),
+            2
+        );
+
+        // Real amberlith TLDS encoding 2 words (RGBA_LUT, cbuf_offset 0x1A4*4=1680 and 4*4=16)
+        // plus TLDS encoding 5 (aligned even src_a=2, lod=src_b).
+        let amb1 = lower_fs(&[0xda50_1a40_2017_0000u64, EXIT]).unwrap();
+        assert!(amb1.iter().any(|i| matches!(
+            i,
+            Inst::FetchTex2d {
+                cbuf_byte_offset: 1680,
+                ..
+            }
+        )));
+        assert_eq!(
+            amb1.iter()
+                .filter(|i| matches!(i, Inst::Vec4ExtractF32 { .. }))
+                .count(),
+            4
+        );
+        let amb2 = lower_fs(&[0xda50_0040_0087_0802u64, EXIT]).unwrap();
+        assert!(amb2.iter().any(|i| matches!(
+            i,
+            Inst::FetchTex2d {
+                cbuf_byte_offset: 16,
+                ..
+            }
+        )));
+        let tlds_enc5 = (0xD200u64 << 48)
+            | (1u64 << 59)
+            | (5u64 << 53)
+            | (4u64 << 50)
+            | (3u64 << 36)
+            | (2u64 << 28)
+            | (5u64 << 20)
+            | PT
+            | (2u64 << 8);
+        let t5 = lower_fs(&[tlds_enc5, EXIT]).unwrap();
+        assert!(t5.iter().any(|i| matches!(
+            i,
+            Inst::FetchTex2d {
+                cbuf_byte_offset: 12,
+                ..
+            }
+        )));
+
+        // TLDS fail-closed: F16 (bit 59=0), unaligned src_a in enc 5, bad encoding (4=aoffi), bad RGBA swizzle (6).
+        for bad in [
+            tlds_enc2_rg & !(1u64 << 59),                         // F16
+            (tlds_enc5 & !(0xFFu64 << 8)) | (1u64 << 8),          // enc 5 odd src_a=1
+            (0xD200u64 << 48) | (1u64 << 59) | (4u64 << 53) | PT, // enc 4 (aoffi)
+            (0xD200u64 << 48) | (1u64 << 59) | (2u64 << 53) | (6u64 << 50) | PT, // bad RGBA swizzle
+        ] {
+            assert!(matches!(
+                lower_fs(&[bad, EXIT]),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn stage2_txd_txq_variants_and_fail_closed() {
+        // TXD 2D with mask=0xB (R, G, A -> 3 extracts), cbuf_offset=5 -> byte_offset=20.
+        let txd_2d = (0xDE00u64 << 48)
+            | (7u64 << 51) // sparse_pred = PT
+            | (5u64 << 36) // cbuf_offset = 20
+            | (0xBu64 << 31)
+            | (2u64 << 28) // 2D
+            | (4u64 << 20)
+            | PT
+            | (2u64 << 8);
+        let tx = lower_fs(&[txd_2d, EXIT]).unwrap();
+        assert!(tx.iter().any(|i| matches!(
+            i,
+            Inst::SampleTex2dGrad {
+                cbuf_byte_offset: 20,
+                ..
+            }
+        )));
+        assert_eq!(
+            tx.iter()
+                .filter(|i| matches!(i, Inst::Vec4ExtractF32 { .. }))
+                .count(),
+            3
+        );
+        for bad in [
+            txd_2d | (1u64 << 50),                   // lc
+            txd_2d | (1u64 << 35),                   // aoffi
+            (txd_2d & !(7u64 << 28)) | (4u64 << 28), // 3D
+            txd_2d & !(7u64 << 51),                  // sparse_pred != 7
+        ] {
+            assert!(matches!(
+                lower_fs(&[bad, EXIT]),
+                Err(ShaderError::UnsupportedFeature { .. })
+            ));
+        }
+
+        // TXQ Dimension mode (mode=1, mask=0xF: width, height, depth=0, levels), cbuf_offset=7 -> byte_offset=28.
+        let txq_dim =
+            (0xDF48u64 << 48) | (7u64 << 36) | (0xFu64 << 31) | (1u64 << 22) | PT | (1u64 << 8);
+        let tq = lower_fs(&[txq_dim, EXIT]).unwrap();
+        assert!(tq.iter().any(|i| matches!(
+            i,
+            Inst::QueryTex2dSize {
+                cbuf_byte_offset: 28,
+                component: 0,
+                ..
+            }
+        )));
+        assert!(tq.iter().any(|i| matches!(
+            i,
+            Inst::QueryTex2dSize {
+                cbuf_byte_offset: 28,
+                component: 1,
+                ..
+            }
+        )));
+        assert_eq!(
+            tq.iter()
+                .filter(|i| matches!(
+                    i,
+                    Inst::QueryTex2dLevels {
+                        cbuf_byte_offset: 28
+                    }
+                ))
+                .count(),
+            1
+        );
+        // TXQ partial mask (0x1 = width only) must NOT emit height or levels queries.
+        let txq_w = (txq_dim & !(0xFu64 << 31)) | (1u64 << 31);
+        let tqw = lower_fs(&[txq_w, EXIT]).unwrap();
+        assert!(tqw.iter().any(|i| matches!(
+            i,
+            Inst::QueryTex2dSize {
+                cbuf_byte_offset: 28,
+                component: 0,
+                ..
+            }
+        )));
+        assert!(!tqw.iter().any(|i| matches!(
+            i,
+            Inst::QueryTex2dSize { component: 1, .. } | Inst::QueryTex2dLevels { .. }
+        )));
+        // TXQ non-Dimension mode (mode=2 TextureType) fails closed.
+        assert!(matches!(
+            lower_fs(&[(txq_dim & !(7u64 << 22)) | (2u64 << 22), EXIT]),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
     }
 }

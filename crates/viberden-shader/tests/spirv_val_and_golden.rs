@@ -2301,3 +2301,57 @@ fn spirv_val_validates_w13_c8_imul_imul32i_imad_and_pret_ret() {
     let r_brev = translate_maxwell_to_spirv(&fixture_bfe_brev_unsigned_and_signed(), &cfg).unwrap();
     assert_spirv_val_ok("w14_c1_bfe_brev", &r_brev.spirv);
 }
+
+#[test]
+fn spirv_val_validates_w14_c2_tlds_txd_and_txq() {
+    let cfg = TranslateConfig::default();
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    // 1. TLDS (enc 2 RG_LUT + real amberlith enc 5 RGBA_LUT) + TXD 2D -> no ImageQuery capability!
+    let tlds_txd = [
+        enc_mov32i(0, 0),
+        enc_mov32i(1, 0),
+        enc_mov32i(4, 0.5f32.to_bits()),
+        enc_mov32i(5, 0.5f32.to_bits()),
+        enc_mov32i(6, 0.01f32.to_bits()),
+        enc_mov32i(7, 0.0f32.to_bits()),
+        enc_mov32i(8, 0.0f32.to_bits()),
+        enc_mov32i(9, 0.01f32.to_bits()),
+        // TLDS enc 2 RG_LUT
+        (0xD200u64 << 48)
+            | (1u64 << 59)
+            | (2u64 << 53)
+            | (4u64 << 50)
+            | (6u64 << 36)
+            | (255u64 << 28)
+            | (1u64 << 20)
+            | PRED_PT
+            | 0x0A,
+        // Real amberlith TLDS enc 5 RGBA_LUT words
+        0xda50_1a40_2017_0000u64,
+        0xda50_0040_0087_0802u64,
+        // TXD 2D
+        (0xDE00u64 << 48)
+            | (7u64 << 51)
+            | (5u64 << 36)
+            | (0xFu64 << 31)
+            | (2u64 << 28)
+            | (6u64 << 20)
+            | PRED_PT
+            | (4u64 << 8),
+        enc_exit(),
+    ];
+    let r_tlds_txd = translate_maxwell_to_spirv(&build_stream(fs_hdr, &tlds_txd), &cfg).unwrap();
+    assert_spirv_val_ok("w14_c2_tlds_and_txd", &r_tlds_txd.spirv);
+    assert_eq!(r_tlds_txd.resources.textures_2d.len(), 4);
+
+    // 2. TXQ Dimension mode (width, height, depth, levels) emits ImageQuery capability & passes spirv-val!
+    let txq_insns = [
+        enc_mov32i(4, 0), // lod = 0
+        (0xDF48u64 << 48) | (7u64 << 36) | (0xFu64 << 31) | (1u64 << 22) | PRED_PT | (4u64 << 8),
+        enc_exit(),
+    ];
+    let r_txq = translate_maxwell_to_spirv(&build_stream(fs_hdr, &txq_insns), &cfg).unwrap();
+    assert_spirv_val_ok("w14_c2_txq_dimension", &r_txq.spirv);
+    assert_eq!(r_txq.resources.textures_2d.len(), 1);
+    assert_eq!(r_txq.resources.textures_2d[0].cbuf_byte_offset, 28);
+}

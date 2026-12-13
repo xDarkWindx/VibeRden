@@ -141,7 +141,14 @@ pub fn collect_resources(
                 }
                 | Inst::FetchTex2d {
                     cbuf_byte_offset, ..
-                } => {
+                }
+                | Inst::SampleTex2dGrad {
+                    cbuf_byte_offset, ..
+                }
+                | Inst::QueryTex2dSize {
+                    cbuf_byte_offset, ..
+                }
+                | Inst::QueryTex2dLevels { cbuf_byte_offset } => {
                     tex_offsets.insert(cbuf_byte_offset);
                 }
                 Inst::LoadAttr { attr } => {

@@ -42,8 +42,11 @@ const OP_MEMBER_DECORATE: u16 = 72;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
 const OP_IMAGE_FETCH: u16 = 95;
 const OP_IMAGE: u16 = 100;
+const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
+const OP_IMAGE_QUERY_LEVELS: u16 = 106;
 const OP_CONVERT_F_TO_U: u16 = 109;
 const OP_CONVERT_F_TO_S: u16 = 110;
 const OP_CONVERT_S_TO_F: u16 = 111;
@@ -114,6 +117,7 @@ const STORAGE_UNIFORM: u32 = 2;
 const STORAGE_OUTPUT: u32 = 3;
 const STORAGE_FUNCTION: u32 = 7;
 const CAP_SHADER: u32 = 1;
+const CAP_IMAGE_QUERY: u32 = 50;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
 const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 const EXEC_MODE_LOCAL_SIZE: u32 = 17;
@@ -134,6 +138,7 @@ const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
 const BUILTIN_VERTEX_INDEX: u32 = 42;
 const BUILTIN_INSTANCE_INDEX: u32 = 43;
 const IMAGE_OPERAND_LOD: u32 = 2;
+const IMAGE_OPERAND_GRAD: u32 = 4;
 const GLSL_ROUND_EVEN: u32 = 2;
 const GLSL_TRUNC: u32 = 3;
 const GLSL_FABS: u32 = 4;
@@ -232,6 +237,7 @@ struct SpirvBuilder<'a> {
     ty_ptr_uc_sampled_image_2d: Option<u32>,
     glsl_ext_id: u32,
     needs_group_non_uniform: bool,
+    needs_image_query: bool,
     const_true: Option<u32>,
     const_false: Option<u32>,
     consts_u32: BTreeMap<u32, u32>,
@@ -288,6 +294,7 @@ impl<'a> SpirvBuilder<'a> {
             ty_ptr_uc_sampled_image_2d: None,
             glsl_ext_id: 0,
             needs_group_non_uniform: false,
+            needs_image_query: false,
             const_true: None,
             const_false: None,
             consts_u32: BTreeMap::new(),
@@ -1476,6 +1483,138 @@ fn emit_tex_inst(
                 );
                 res_id
             }
+            _ => return emit_tex_query_or_grad(b, inst, val_map),
+        };
+    Ok(Some(res))
+}
+
+fn emit_tex_query_or_grad(
+    b: &mut SpirvBuilder,
+    inst: &Inst,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<Option<u32>, ShaderError> {
+    let res =
+        match *inst {
+            Inst::SampleTex2dGrad {
+                cbuf_byte_offset,
+                coord_u,
+                coord_v,
+                ddx_x,
+                ddx_y,
+                ddy_x,
+                ddy_y,
+            } => {
+                let var_id = b.tex2d_vars.get(&cbuf_byte_offset).copied().ok_or(
+                    ShaderError::InvalidSpirv {
+                        word_offset: 0,
+                        reason: "undeclared 2D texture binding (run collect_resources first)",
+                    },
+                )?;
+                let (lu, lv) = (lookup_val(coord_u, val_map)?, lookup_val(coord_v, val_map)?);
+                let horiz_0 = lookup_val(ddx_x, val_map)?;
+                let horiz_1 = lookup_val(ddx_y, val_map)?;
+                let vert_0 = lookup_val(ddy_x, val_map)?;
+                let vert_1 = lookup_val(ddy_y, val_map)?;
+                let ty_si = b.ty_sampled_image_2d();
+                let ty_v2f = b.ty_vec2_f32();
+                let si_id = b.alloc_id();
+                let coord_id = b.alloc_id();
+                let horiz_grad = b.alloc_id();
+                let vert_grad = b.alloc_id();
+                let res_id = b.alloc_id();
+                push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
+                push_op(
+                    &mut b.body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[ty_v2f, coord_id, lu, lv],
+                );
+                push_op(
+                    &mut b.body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[ty_v2f, horiz_grad, horiz_0, horiz_1],
+                );
+                push_op(
+                    &mut b.body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[ty_v2f, vert_grad, vert_0, vert_1],
+                );
+                push_op(
+                    &mut b.body,
+                    OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                    &[
+                        b.ty_vec4_f32,
+                        res_id,
+                        si_id,
+                        coord_id,
+                        IMAGE_OPERAND_GRAD,
+                        horiz_grad,
+                        vert_grad,
+                    ],
+                );
+                res_id
+            }
+            Inst::QueryTex2dSize {
+                cbuf_byte_offset,
+                lod,
+                component,
+            } => {
+                if component >= 2 {
+                    return Err(ShaderError::InvalidSpirv {
+                        word_offset: 0,
+                        reason: "invalid QueryTex2dSize component index",
+                    });
+                }
+                let var_id = b.tex2d_vars.get(&cbuf_byte_offset).copied().ok_or(
+                    ShaderError::InvalidSpirv {
+                        word_offset: 0,
+                        reason: "undeclared 2D texture binding (run collect_resources first)",
+                    },
+                )?;
+                let ll = lookup_val(lod, val_map)?;
+                b.needs_image_query = true;
+                let ty_si = b.ty_sampled_image_2d();
+                let ty_img = b.ty_image_2d();
+                let ty_v2u = b.ty_vec2_u32();
+                let si_id = b.alloc_id();
+                let img_id = b.alloc_id();
+                let size_id = b.alloc_id();
+                let res_id = b.alloc_id();
+                push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
+                push_op(&mut b.body, OP_IMAGE, &[ty_img, img_id, si_id]);
+                push_op(
+                    &mut b.body,
+                    OP_IMAGE_QUERY_SIZE_LOD,
+                    &[ty_v2u, size_id, img_id, ll],
+                );
+                push_op(
+                    &mut b.body,
+                    OP_COMPOSITE_EXTRACT,
+                    &[b.ty_u32, res_id, size_id, u32::from(component)],
+                );
+                res_id
+            }
+            Inst::QueryTex2dLevels { cbuf_byte_offset } => {
+                let var_id = b.tex2d_vars.get(&cbuf_byte_offset).copied().ok_or(
+                    ShaderError::InvalidSpirv {
+                        word_offset: 0,
+                        reason: "undeclared 2D texture binding (run collect_resources first)",
+                    },
+                )?;
+                b.needs_image_query = true;
+                let ty_si = b.ty_sampled_image_2d();
+                let ty_img = b.ty_image_2d();
+                let si_id = b.alloc_id();
+                let img_id = b.alloc_id();
+                let res_id = b.alloc_id();
+                push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
+                push_op(&mut b.body, OP_IMAGE, &[ty_img, img_id, si_id]);
+                push_op(
+                    &mut b.body,
+                    OP_IMAGE_QUERY_LEVELS,
+                    &[b.ty_u32, res_id, img_id],
+                );
+                res_id
+            }
             Inst::Vec4ExtractF32 { vec, component } => {
                 if component >= 4 {
                     return Err(ShaderError::InvalidSpirv {
@@ -1770,6 +1909,9 @@ pub fn emit_spirv_with_outputs(
     push_op(&mut words, OP_CAPABILITY, &[CAP_SHADER]);
     if b.needs_group_non_uniform {
         push_op(&mut words, OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM]);
+    }
+    if b.needs_image_query {
+        push_op(&mut words, OP_CAPABILITY, &[CAP_IMAGE_QUERY]);
     }
 
     let mut ext_ops = vec![b.glsl_ext_id];
@@ -3054,5 +3196,22 @@ mod tests {
         );
         let _ = undecl_store.emit(b0, None, Inst::Return);
         assert!(emit_spirv(&undecl_store, &DeviceCaps::default()).is_err());
+
+        // QueryTex2dSize rejects component >= 2 and undeclared texture binding.
+        let mut bad_q = IrProgram::new(ShaderStage::Fragment);
+        let b0 = bad_q.new_block();
+        let lod = bad_q.emit(b0, Some(IrType::U32), Inst::ConstU32(0));
+        let _ = bad_q.emit(
+            b0,
+            Some(IrType::U32),
+            Inst::QueryTex2dSize {
+                cbuf_byte_offset: 0,
+                lod,
+                component: 2,
+            },
+        );
+        let _ = bad_q.emit(b0, None, Inst::Return);
+        collect_resources(&mut bad_q, &mut IrPassBudget::new(1024)).unwrap();
+        assert!(emit_spirv(&bad_q, &DeviceCaps::default()).is_err());
     }
 }

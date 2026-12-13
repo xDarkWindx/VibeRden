@@ -41,8 +41,11 @@ const OP_ACCESS_CHAIN: u16 = 65;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
 const OP_IMAGE_FETCH: u16 = 95;
 const OP_IMAGE: u16 = 100;
+const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
+const OP_IMAGE_QUERY_LEVELS: u16 = 106;
 const OP_CONVERT_F_TO_U: u16 = 109;
 const OP_CONVERT_F_TO_S: u16 = 110;
 const OP_CONVERT_S_TO_F: u16 = 111;
@@ -88,8 +91,11 @@ fn result_id_offset(opcode: u16) -> Option<usize> {
         | OP_COMPOSITE_CONSTRUCT
         | OP_COMPOSITE_EXTRACT
         | OP_IMAGE_SAMPLE_IMPLICIT_LOD
+        | OP_IMAGE_SAMPLE_EXPLICIT_LOD
         | OP_IMAGE_FETCH
         | OP_IMAGE
+        | OP_IMAGE_QUERY_SIZE_LOD
+        | OP_IMAGE_QUERY_LEVELS
         | OP_CONVERT_F_TO_U
         | OP_CONVERT_F_TO_S
         | OP_CONVERT_S_TO_F
@@ -292,6 +298,8 @@ pub fn validate_spirv_structure(words: &[u32]) -> Result<(), ShaderError> {
                     | OP_COMPOSITE_CONSTRUCT
                     | OP_IMAGE_SAMPLE_IMPLICIT_LOD
                     | OP_IMAGE
+                    | OP_IMAGE_QUERY_SIZE_LOD
+                    | OP_IMAGE_QUERY_LEVELS
                     | OP_CONVERT_F_TO_U
                     | OP_CONVERT_F_TO_S
                     | OP_CONVERT_S_TO_F

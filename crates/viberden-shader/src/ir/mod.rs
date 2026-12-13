@@ -109,6 +109,26 @@ pub enum Inst {
         coord_y: ValueId,
         lod: ValueId,
     },
+    /// Explicit-gradient 2D texture sample (`TXD` -> `OpImageSampleExplicitLod` with `Grad`).
+    SampleTex2dGrad {
+        cbuf_byte_offset: u32,
+        coord_u: ValueId,
+        coord_v: ValueId,
+        ddx_x: ValueId,
+        ddx_y: ValueId,
+        ddy_x: ValueId,
+        ddy_y: ValueId,
+    },
+    /// Queries 2D texture width (`component = 0`) or height (`component = 1`) at `lod` (`TXQ` -> `OpImageQuerySizeLod`).
+    QueryTex2dSize {
+        cbuf_byte_offset: u32,
+        lod: ValueId,
+        component: u8,
+    },
+    /// Queries 2D texture mipmap level count (`TXQ` -> `OpImageQueryLevels`).
+    QueryTex2dLevels {
+        cbuf_byte_offset: u32,
+    },
     /// Extracts a scalar `F32` component (`0..4`) from a `Vec4F32` value (`OpCompositeExtract`).
     Vec4ExtractF32 {
         vec: ValueId,

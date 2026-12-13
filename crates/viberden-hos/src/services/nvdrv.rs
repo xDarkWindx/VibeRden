@@ -10,9 +10,10 @@
 //! - `/dev/nvhost-gpu` (groups `0x00`, `'H'` = `0x48`, `'G'` = `0x47`)
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use viberden_types::KernelObjectHandle;
+use viberden_types::{GuestVAddr, KernelObjectHandle};
 
 use crate::ipc::{
     IpcContext, IpcRequest, IpcResponse, MAX_BUFFER_COPY_BYTES_PER_DESC,
@@ -50,6 +51,7 @@ const VA_REGION_SIZE: usize = 24;
 const GET_VA_REGIONS_SIZE: usize = 16 + VA_REGION_SIZE * 2;
 const REMAP_ENTRY_SIZE: usize = 20;
 const GPFIFO_ENTRY_SIZE: u64 = 8;
+const MAX_GPFIFO_ENTRIES_PER_SUBMIT: usize = 65_536;
 
 /// Static command table for `nvdrv::INvDrvServices` (matches `hos_catalog` 1:1).
 pub const NVDRV_COMMANDS: &[ServiceCmdMeta] = &[
@@ -700,8 +702,68 @@ enum OpenDevice {
     HostGpu(Box<NvHostGpuState>),
 }
 
+/// Read-only view of a GPU channel's bound `/dev/nvhost-as-gpu` address space and `/dev/nvmap`
+/// handle table, used by [`NvGpuChannelBackend`] to translate GPU virtual addresses into
+/// contiguous guest virtual address chunks.
+#[derive(Debug)]
+pub struct NvGpuAsView<'a> {
+    as_gpu: Option<&'a NvHostAsGpuState>,
+    nvmap: &'a NvMapTable,
+}
+
+impl NvGpuAsView<'_> {
+    /// Resolves a contiguous guest virtual address chunk starting at `gpu_va` (up to `len` bytes).
+    ///
+    /// Fails closed (`None`) if `len == 0`, `gpu_va + len` overflows, no address space is bound to
+    /// the channel, `gpu_va` is unmapped, the backing `nvmap` handle is absent or has
+    /// `guest_va == 0`, or the translated guest virtual address range overflows `u64`.
+    #[must_use]
+    pub fn translate_gpu_va(&self, gpu_va: u64, len: u64) -> Option<(GuestVAddr, u64)> {
+        if len == 0 {
+            return None;
+        }
+        let _ = gpu_va.checked_add(len)?;
+        let as_gpu = self.as_gpu?;
+        let (&map_va, mapping) = as_gpu.mapping_map.range(..=gpu_va).next_back()?;
+        let offset_in_map = gpu_va.checked_sub(map_va)?;
+        if offset_in_map >= mapping.size {
+            return None;
+        }
+        let handle = self.nvmap.get(mapping.handle)?;
+        if handle.guest_va == 0 {
+            return None;
+        }
+        let avail = mapping.size.checked_sub(offset_in_map)?;
+        let chunk_len = avail.min(len);
+        let guest_addr = mapping.guest_va.checked_add(offset_in_map)?;
+        let _ = guest_addr.checked_add(chunk_len)?;
+        Some((GuestVAddr::new(guest_addr), chunk_len))
+    }
+}
+
+/// Pure Layer 1 GPU command-channel backend hook invoked by `/dev/nvhost-gpu` `SubmitGpfifo`
+/// when attached to [`NvDrvState`].
+pub trait NvGpuChannelBackend: Send {
+    /// Executes `entries` (64-bit Maxwell GPFIFO words) on `channel_fd` using `as_space` for
+    /// GPU-VA-to-guest-VA translation and `syncpoints` for Host1x syncpoint increments.
+    fn submit_gpfifo(
+        &mut self,
+        channel_fd: i32,
+        entries: &[u64],
+        as_space: &NvGpuAsView<'_>,
+        syncpoints: &mut SyncpointTable,
+        gpu_time_ns: u64,
+    ) -> NvResult;
+
+    /// Reads `dst.len()` bytes from guest virtual address `va` (used by `Ioctl1` `KickoffPb` when
+    /// the GPFIFO entry array resides in guest memory rather than inline in the IPC buffer).
+    fn read_guest_bytes(&mut self, va: GuestVAddr, dst: &mut [u8]) -> Result<(), NvResult> {
+        let _ = (va, dst);
+        Err(NvResult::NotImplemented)
+    }
+}
+
 /// Per-emulator-session shared `nvdrv` driver state (`Arc<Mutex<NvDrvState>>`).
-#[derive(Debug, Clone)]
 pub struct NvDrvState {
     next_fd: i32,
     open_fds: BTreeMap<i32, OpenDevice>,
@@ -711,6 +773,23 @@ pub struct NvDrvState {
     gpfifo_submits_rejected: u64,
     gpfifo_entries_rejected: u64,
     gpfifo_empty_submits: u64,
+    gpu_backend: Option<Box<dyn NvGpuChannelBackend>>,
+}
+
+impl fmt::Debug for NvDrvState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NvDrvState")
+            .field("next_fd", &self.next_fd)
+            .field("open_fd_count", &self.open_fds.len())
+            .field("nvmap_len", &self.nvmap.len())
+            .field("syncpoints", &self.syncpoints)
+            .field("zbc", &self.zbc)
+            .field("gpfifo_submits_rejected", &self.gpfifo_submits_rejected)
+            .field("gpfifo_entries_rejected", &self.gpfifo_entries_rejected)
+            .field("gpfifo_empty_submits", &self.gpfifo_empty_submits)
+            .field("gpu_backend_attached", &self.gpu_backend.is_some())
+            .finish()
+    }
 }
 
 impl Default for NvDrvState {
@@ -732,7 +811,14 @@ impl NvDrvState {
             gpfifo_submits_rejected: 0,
             gpfifo_entries_rejected: 0,
             gpfifo_empty_submits: 0,
+            gpu_backend: None,
         }
+    }
+
+    /// Attaches a GPU command-channel backend for non-empty `/dev/nvhost-gpu` `SubmitGpfifo`
+    /// calls.
+    pub fn attach_gpu_backend(&mut self, backend: Box<dyn NvGpuChannelBackend>) {
+        self.gpu_backend = Some(backend);
     }
 
     /// Returns the number of currently open device file descriptors.
@@ -866,7 +952,7 @@ impl NvDrvState {
                 self.nvhost_ctrl_gpu_ioctl1(ioctl, input, output, gpu_time_ns)
             }
             DeviceKind::HostAsGpu => self.nvhost_as_gpu_ioctl1(fd, ioctl, input, output),
-            DeviceKind::HostGpu => self.nvhost_gpu_ioctl1(fd, ioctl, input, output),
+            DeviceKind::HostGpu => self.nvhost_gpu_ioctl1(fd, ioctl, input, output, gpu_time_ns),
         };
         (res, Some(dev_tag.path()))
     }
@@ -878,12 +964,15 @@ impl NvDrvState {
         input: &[u8],
         inline_input: &[u8],
         output: &mut [u8],
+        gpu_time_ns: u64,
     ) -> (NvResult, Option<&'static str>) {
         let Some(dev_tag) = self.open_fds.get(&fd).map(device_kind) else {
             return (NvResult::FileNotFound, None);
         };
         let res = match dev_tag {
-            DeviceKind::HostGpu => self.nvhost_gpu_ioctl2(fd, ioctl, input, inline_input, output),
+            DeviceKind::HostGpu => {
+                self.nvhost_gpu_ioctl2(fd, ioctl, input, inline_input, output, gpu_time_ns)
+            }
             DeviceKind::Map
             | DeviceKind::HostCtrl
             | DeviceKind::HostCtrlGpu
@@ -2086,6 +2175,7 @@ impl NvDrvState {
         ioctl: Ioctl,
         input: &[u8],
         output: &mut [u8],
+        gpu_time_ns: u64,
     ) -> NvResult {
         match (ioctl.group, ioctl.cmd) {
             (0x00, 0x03) => {
@@ -2112,7 +2202,7 @@ impl NvDrvState {
                 store_fixed(output, &buf);
                 NvResult::Success
             }
-            (b'H', 0x08) => self.gpu_submit_gpfifo(fd, input, None, output, false),
+            (b'H', 0x08) => self.gpu_submit_gpfifo(fd, input, None, output, false, gpu_time_ns),
             (b'H', 0x09) => self.gpu_alloc_obj_ctx(fd, input, output),
             (b'H', 0x0B) => {
                 let buf = load_fixed::<16>(input);
@@ -2150,7 +2240,7 @@ impl NvDrvState {
                 NvResult::Success
             }
             (b'H', 0x18 | 0x1A) => self.gpu_alloc_gpfifo_ex(fd, input, output),
-            (b'H', 0x1B) => self.gpu_submit_gpfifo(fd, input, None, output, true),
+            (b'H', 0x1B) => self.gpu_submit_gpfifo(fd, input, None, output, true, gpu_time_ns),
             (b'H', 0x1D) => {
                 let buf = load_fixed::<4>(input);
                 let ts = get_u32_le(&buf, 0);
@@ -2191,9 +2281,10 @@ impl NvDrvState {
         input: &[u8],
         inline_input: &[u8],
         output: &mut [u8],
+        gpu_time_ns: u64,
     ) -> NvResult {
         if ioctl.group == b'H' && ioctl.cmd == 0x1B {
-            self.gpu_submit_gpfifo(fd, input, Some(inline_input), output, false)
+            self.gpu_submit_gpfifo(fd, input, Some(inline_input), output, false, gpu_time_ns)
         } else {
             NvResult::NotImplemented
         }
@@ -2267,6 +2358,7 @@ impl NvDrvState {
         inline_input: Option<&[u8]>,
         output: &mut [u8],
         kickoff: bool,
+        gpu_time_ns: u64,
     ) -> NvResult {
         let mut buf = load_fixed::<24>(input);
         let num_entries = get_u32_le(&buf, 8);
@@ -2282,33 +2374,17 @@ impl NvDrvState {
             return NvResult::BadParameter;
         }
 
-        if let Some(inl) = inline_input {
-            let avail_entries = u64::try_from(inl.len())
-                .unwrap_or(0)
-                .checked_div(GPFIFO_ENTRY_SIZE)
-                .unwrap_or(0);
-            if u64::from(num_entries) > avail_entries {
-                store_fixed(output, &buf);
-                return NvResult::InvalidSize;
-            }
-        } else if !kickoff {
-            let trailing = input.len().saturating_sub(24);
-            let avail_entries = u64::try_from(trailing)
-                .unwrap_or(0)
-                .checked_div(GPFIFO_ENTRY_SIZE)
-                .unwrap_or(0);
-            if u64::from(num_entries) > avail_entries {
-                store_fixed(output, &buf);
-                return NvResult::InvalidSize;
-            }
+        if !has_enough_inline_entries(input, inline_input, kickoff, num_entries) {
+            store_fixed(output, &buf);
+            return NvResult::InvalidSize;
         }
 
-        let syncpoint_id = {
+        let (syncpoint_id, bound_as_fd) = {
             let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get(&fd) else {
                 store_fixed(output, &buf);
                 return NvResult::FileNotFound;
             };
-            gpu.channel_syncpoint
+            (gpu.channel_syncpoint, gpu.bound_as_fd)
         };
 
         if fence_wait {
@@ -2333,17 +2409,42 @@ impl NvDrvState {
         }
 
         if num_entries > 0 {
-            // Phase 1 has no GPU pushbuffer executor yet: fail closed rather than silently
-            // discarding entries and advancing the syncpoint.
-            self.gpfifo_submits_rejected = self.gpfifo_submits_rejected.saturating_add(1);
-            self.gpfifo_entries_rejected = self
-                .gpfifo_entries_rejected
-                .saturating_add(u64::from(num_entries));
-            store_fixed(output, &buf);
-            return NvResult::NotImplemented;
+            let Some(mut backend) = self.gpu_backend.take() else {
+                // No GPU pushbuffer backend attached: fail closed rather than silently discarding
+                // entries and advancing the syncpoint.
+                self.gpfifo_submits_rejected = self.gpfifo_submits_rejected.saturating_add(1);
+                self.gpfifo_entries_rejected = self
+                    .gpfifo_entries_rejected
+                    .saturating_add(u64::from(num_entries));
+                store_fixed(output, &buf);
+                return NvResult::NotImplemented;
+            };
+
+            let exec_res = self.execute_gpfifo_with_backend(
+                &mut *backend,
+                fd,
+                bound_as_fd,
+                &buf,
+                input,
+                inline_input,
+                kickoff,
+                num_entries,
+                gpu_time_ns,
+            );
+            self.gpu_backend = Some(backend);
+
+            if exec_res != NvResult::Success {
+                self.gpfifo_submits_rejected = self.gpfifo_submits_rejected.saturating_add(1);
+                self.gpfifo_entries_rejected = self
+                    .gpfifo_entries_rejected
+                    .saturating_add(u64::from(num_entries));
+                store_fixed(output, &buf);
+                return exec_res;
+            }
+        } else {
+            self.gpfifo_empty_submits = self.gpfifo_empty_submits.saturating_add(1);
         }
 
-        self.gpfifo_empty_submits = self.gpfifo_empty_submits.saturating_add(1);
         if let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) {
             gpu.submit_count = gpu.submit_count.saturating_add(1);
         }
@@ -2362,6 +2463,69 @@ impl NvDrvState {
         put_u32_le(&mut buf, 20, new_val);
         store_fixed(output, &buf);
         NvResult::Success
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper borrowing self fields alongside taken gpu_backend"
+    )]
+    fn execute_gpfifo_with_backend(
+        &mut self,
+        backend: &mut dyn NvGpuChannelBackend,
+        channel_fd: i32,
+        bound_as_fd: Option<i32>,
+        header: &[u8; 24],
+        input: &[u8],
+        inline_input: Option<&[u8]>,
+        kickoff: bool,
+        num_entries: u32,
+        gpu_time_ns: u64,
+    ) -> NvResult {
+        let Ok(entry_count) = usize::try_from(num_entries) else {
+            return NvResult::InvalidSize;
+        };
+        if entry_count > MAX_GPFIFO_ENTRIES_PER_SUBMIT {
+            return NvResult::InvalidSize;
+        }
+        let Some(byte_len) = entry_count.checked_mul(8) else {
+            return NvResult::InvalidSize;
+        };
+
+        let entries = if let Some(inl) = inline_input {
+            decode_gpfifo_entries(inl.get(..byte_len))
+        } else if !kickoff {
+            decode_gpfifo_entries(input.get(24..).and_then(|tail| tail.get(..byte_len)))
+        } else {
+            let gpfifo_va = get_u64_le(header, 0);
+            if gpfifo_va == 0 {
+                return NvResult::InvalidAddress;
+            }
+            let mut raw = vec![0u8; byte_len];
+            if let Err(err) = backend.read_guest_bytes(GuestVAddr::new(gpfifo_va), &mut raw) {
+                return err;
+            }
+            decode_gpfifo_entries(Some(&raw))
+        };
+
+        let Some(entries) = entries else {
+            return NvResult::InvalidSize;
+        };
+
+        let as_gpu = bound_as_fd.and_then(|as_fd| match self.open_fds.get(&as_fd) {
+            Some(OpenDevice::HostAsGpu(state)) => Some(state.as_ref()),
+            _ => None,
+        });
+        let as_view = NvGpuAsView {
+            as_gpu,
+            nvmap: &self.nvmap,
+        };
+        backend.submit_gpfifo(
+            channel_fd,
+            &entries,
+            &as_view,
+            &mut self.syncpoints,
+            gpu_time_ns,
+        )
     }
 }
 
@@ -2601,13 +2765,15 @@ impl NvDrvService {
     }
 
     fn handle_ioctl2(&self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
-        self.handle_ioctl2_inner(Some(ctx), req)
+        let gpu_time_ns = deterministic_gpu_time_ns(ctx);
+        self.handle_ioctl2_inner(Some(ctx), req, gpu_time_ns)
     }
 
     fn handle_ioctl2_inner(
         &self,
         ctx: Option<&mut IpcContext<'_>>,
         req: &IpcRequest<'_>,
+        gpu_time_ns: u64,
     ) -> IpcResponse {
         let (Some(fd), Some(raw_ioctl)) = (read_i32_le(req.raw_in, 0), read_u32_le(req.raw_in, 4))
         else {
@@ -2629,9 +2795,14 @@ impl NvDrvService {
             Vec::new()
         };
 
-        let (nv_res, dev_path) =
-            self.lock_state()
-                .dispatch_ioctl2(fd, ioctl, input, inline_input, &mut out_buf);
+        let (nv_res, dev_path) = self.lock_state().dispatch_ioctl2(
+            fd,
+            ioctl,
+            input,
+            inline_input,
+            &mut out_buf,
+            gpu_time_ns,
+        );
         if nv_res == NvResult::NotImplemented
             && let (Some(ctx), Some(dev_path)) = (ctx, dev_path)
         {
@@ -2932,6 +3103,34 @@ fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
     let slice = buf.get(off..end)?;
     let arr: [u8; 8] = slice.try_into().ok()?;
     Some(u64::from_le_bytes(arr))
+}
+
+fn has_enough_inline_entries(
+    input: &[u8],
+    inline_input: Option<&[u8]>,
+    kickoff: bool,
+    num_entries: u32,
+) -> bool {
+    let available_bytes = if let Some(inl) = inline_input {
+        inl.len()
+    } else if !kickoff {
+        input.len().saturating_sub(24)
+    } else {
+        return true;
+    };
+    let avail_entries = u64::try_from(available_bytes)
+        .unwrap_or(0)
+        .checked_div(GPFIFO_ENTRY_SIZE)
+        .unwrap_or(0);
+    u64::from(num_entries) <= avail_entries
+}
+
+fn decode_gpfifo_entries(bytes: Option<&[u8]>) -> Option<Vec<u64>> {
+    let (chunks, rem) = bytes?.as_chunks::<8>();
+    if !rem.is_empty() {
+        return None;
+    }
+    Some(chunks.iter().copied().map(u64::from_le_bytes).collect())
 }
 
 fn get_u32_le(buf: &[u8], off: usize) -> u32 {
@@ -5131,13 +5330,17 @@ mod tests {
             ResultCode::KERNEL_OUT_OF_MEMORY
         );
         assert_eq!(
-            svc.handle_ioctl2_inner(None, &make_direct_req(11, &raw_in, &[cap], &[], &[]))
+            svc.handle_ioctl2_inner(None, &make_direct_req(11, &raw_in, &[cap], &[], &[]), 0)
                 .result,
             ResultCode::SUCCESS
         );
         assert_eq!(
-            svc.handle_ioctl2_inner(None, &make_direct_req(11, &raw_in, &[cap_over], &[], &[]))
-                .result,
+            svc.handle_ioctl2_inner(
+                None,
+                &make_direct_req(11, &raw_in, &[cap_over], &[], &[]),
+                0
+            )
+            .result,
             ResultCode::KERNEL_OUT_OF_MEMORY
         );
         assert_eq!(
@@ -6165,5 +6368,389 @@ mod tests {
         // Close AS fd cleanly with zero leftover pins or handles.
         assert_eq!(env.close(as_fd), NvResult::Success.as_u32());
         assert!(env.state.lock().expect("lock").nvmap().is_empty());
+    }
+
+    type SubmittedLog = Arc<Mutex<Vec<(i32, Vec<u64>, u64)>>>;
+    type TranslatedLog = Arc<Mutex<Vec<Option<(GuestVAddr, u64)>>>>;
+
+    struct RecordingGpuBackend {
+        submitted: SubmittedLog,
+        translated: TranslatedLog,
+        probe_va_len: Option<(u64, u64)>,
+        increment_sp: Option<u32>,
+        guest_mem: BTreeMap<u64, Vec<u8>>,
+        next_result: NvResult,
+        read_err: Option<NvResult>,
+    }
+
+    impl NvGpuChannelBackend for RecordingGpuBackend {
+        fn submit_gpfifo(
+            &mut self,
+            channel_fd: i32,
+            entries: &[u64],
+            as_space: &NvGpuAsView<'_>,
+            syncpoints: &mut SyncpointTable,
+            gpu_time_ns: u64,
+        ) -> NvResult {
+            self.submitted
+                .lock()
+                .expect("lock")
+                .push((channel_fd, entries.to_vec(), gpu_time_ns));
+            if let Some((va, len)) = self.probe_va_len {
+                self.translated
+                    .lock()
+                    .expect("lock")
+                    .push(as_space.translate_gpu_va(va, len));
+            }
+            if let Some(sp) = self.increment_sp {
+                let _ = syncpoints.increment_sync(sp, 1);
+            }
+            self.next_result
+        }
+
+        fn read_guest_bytes(&mut self, va: GuestVAddr, dst: &mut [u8]) -> Result<(), NvResult> {
+            if let Some(err) = self.read_err {
+                return Err(err);
+            }
+            let Some(src) = self.guest_mem.get(&va.get()) else {
+                return Err(NvResult::InvalidAddress);
+            };
+            if src.len() < dst.len() {
+                return Err(NvResult::InvalidSize);
+            }
+            dst.copy_from_slice(src.get(..dst.len()).expect("len checked"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn nv_gpu_as_view_translate_gpu_va_boundaries_and_fail_closed() {
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let nvmap_fd = env.open("/dev/nvmap").0;
+        let as_fd = env.open("/dev/nvhost-as-gpu").0;
+
+        // Initialize AS with 0x20000 big page size.
+        let init_ioctl = make_ioctl(b'A', 0x09, 40, true, true);
+        let mut init_in = [0u8; 40];
+        put_u32_le(&mut init_in, 0, DEFAULT_BIG_PAGE_SIZE);
+        assert_eq!(
+            env.ioctl1(as_fd, init_ioctl, &init_in, 40).0,
+            NvResult::Success.as_u32()
+        );
+
+        let create_ioctl = make_ioctl(0x01, 0x01, 8, true, true);
+        let alloc_ioctl = make_ioctl(0x01, 0x04, 32, true, true);
+        let alloc_space_ioctl = make_ioctl(b'A', 0x02, 24, true, true);
+        let map_ex_ioctl = make_ioctl(b'A', 0x06, 40, true, true);
+
+        // Allocate 2 handles: h1 backed by guest VA 0x1_0000_0000 (size 0x2000),
+        // h2 backed by guest VA 0 (must fail closed on translate!).
+        let create_and_alloc = |env: &mut NvTestEnv, size: u32, guest_va: u64| -> u32 {
+            let mut c = [0u8; 8];
+            put_u32_le(&mut c, 0, size);
+            let (rc, co) = env.ioctl1(nvmap_fd, create_ioctl, &c, 8);
+            assert_eq!(rc, NvResult::Success.as_u32());
+            let h = get_u32_le(&co, 4);
+            let mut a = [0u8; 32];
+            put_u32_le(&mut a, 0, h);
+            put_u32_le(&mut a, 12, 0x1000);
+            put_u64_le(&mut a, 24, guest_va);
+            assert_eq!(
+                env.ioctl1(nvmap_fd, alloc_ioctl, &a, 32).0,
+                NvResult::Success.as_u32()
+            );
+            h
+        };
+
+        let h1 = create_and_alloc(&mut env, 0x2000, 0x1_0000_0000);
+        let h2 = create_and_alloc(&mut env, 0x1000, 0);
+        let h3 = create_and_alloc(&mut env, 0x1000, 0x2_0000_0000);
+
+        // Reserve 4 contiguous 4 KiB pages at fixed GPU VA 0x1000_0000 (inside small-page range).
+        let gpu_base = 0x1000_0000u64;
+        let mut sp_in = [0u8; 24];
+        put_u32_le(&mut sp_in, 0, 4); // 4 pages
+        put_u32_le(&mut sp_in, 4, 0x1000);
+        put_u32_le(&mut sp_in, 8, MAPPING_FLAG_FIXED);
+        put_u64_le(&mut sp_in, 16, gpu_base);
+        assert_eq!(
+            env.ioctl1(as_fd, alloc_space_ioctl, &sp_in, 24).0,
+            NvResult::Success.as_u32()
+        );
+
+        let map_fixed = |env: &mut NvTestEnv, h: u32, gpu_va: u64, size: u64| {
+            let mut m = [0u8; 40];
+            put_u32_le(&mut m, 0, MAPPING_FLAG_FIXED);
+            put_u32_le(&mut m, 8, h);
+            put_u64_le(&mut m, 16, 0);
+            put_u64_le(&mut m, 24, size);
+            put_u64_le(&mut m, 32, gpu_va);
+            assert_eq!(
+                env.ioctl1(as_fd, map_ex_ioctl, &m, 40).0,
+                NvResult::Success.as_u32()
+            );
+        };
+        // h1 at [0x40_0000, 0x40_2000), h3 at [0x40_2000, 0x40_3000), h2(guest_va=0) at [0x40_3000, 0x40_4000).
+        map_fixed(&mut env, h1, gpu_base, 0x2000);
+        map_fixed(&mut env, h3, gpu_base + 0x2000, 0x1000);
+        map_fixed(&mut env, h2, gpu_base + 0x3000, 0x1000);
+
+        let st = env.state.lock().expect("lock");
+        let Some(OpenDevice::HostAsGpu(as_gpu)) = st.open_fds.get(&as_fd) else {
+            panic!("expected HostAsGpu");
+        };
+        let view = NvGpuAsView {
+            as_gpu: Some(as_gpu.as_ref()),
+            nvmap: st.nvmap(),
+        };
+
+        // 1. Mapped start & mid-offset.
+        assert_eq!(
+            view.translate_gpu_va(gpu_base, 0x100),
+            Some((GuestVAddr::new(0x1_0000_0000), 0x100))
+        );
+        assert_eq!(
+            view.translate_gpu_va(gpu_base + 0x1800, 0x800),
+            Some((GuestVAddr::new(0x1_0000_1800), 0x800))
+        );
+
+        // 2. Multi-chunk boundary: request spanning h1 -> h3 clamps to remaining bytes in h1.
+        assert_eq!(
+            view.translate_gpu_va(gpu_base + 0x1800, 0x1000),
+            Some((GuestVAddr::new(0x1_0000_1800), 0x800))
+        );
+        // Next chunk starts at h3.
+        assert_eq!(
+            view.translate_gpu_va(gpu_base + 0x2000, 0x800),
+            Some((GuestVAddr::new(0x2_0000_0000), 0x800))
+        );
+
+        // 3. Fail-closed cases: len==0, overflow, unmapped before/after, guest_va==0, unbound AS.
+        assert_eq!(view.translate_gpu_va(gpu_base, 0), None);
+        assert_eq!(view.translate_gpu_va(u64::MAX - 0x10, 0x20), None);
+        assert_eq!(view.translate_gpu_va(gpu_base - 0x1000, 0x100), None);
+        assert_eq!(view.translate_gpu_va(gpu_base + 0x4000, 0x100), None);
+        assert_eq!(view.translate_gpu_va(gpu_base + 0x3000, 0x100), None);
+
+        let unbound = NvGpuAsView {
+            as_gpu: None,
+            nvmap: st.nvmap(),
+        };
+        assert_eq!(unbound.translate_gpu_va(gpu_base, 0x100), None);
+    }
+
+    struct DefaultReadBackend;
+
+    impl NvGpuChannelBackend for DefaultReadBackend {
+        fn submit_gpfifo(
+            &mut self,
+            _channel_fd: i32,
+            _entries: &[u64],
+            _as_space: &NvGpuAsView<'_>,
+            _syncpoints: &mut SyncpointTable,
+            _gpu_time_ns: u64,
+        ) -> NvResult {
+            NvResult::Success
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end backend SubmitGpfifo test exercises ioctl2, ioctl1 0x08/0x1B, and fail-closed rollback"
+    )]
+    #[test]
+    fn gpu_backend_submit_gpfifo_ioctl1_ioctl2_and_fail_closed_semantics() {
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let nvmap_fd = env.open("/dev/nvmap").0;
+        let as_fd = env.open("/dev/nvhost-as-gpu").0;
+        let gpu_fd = env.open("/dev/nvhost-gpu").0;
+
+        // Initialize AS, bind channel, map 1 page.
+        let init_ioctl = make_ioctl(b'A', 0x09, 40, true, true);
+        let mut init_in = [0u8; 40];
+        put_u32_le(&mut init_in, 0, DEFAULT_BIG_PAGE_SIZE);
+        assert_eq!(
+            env.ioctl1(as_fd, init_ioctl, &init_in, 40).0,
+            NvResult::Success.as_u32()
+        );
+        let bind_ioctl = make_ioctl(b'A', 0x01, 4, true, false);
+        let mut bind_in = [0u8; 4];
+        put_i32_le(&mut bind_in, 0, gpu_fd);
+        assert_eq!(
+            env.ioctl1(as_fd, bind_ioctl, &bind_in, 0).0,
+            NvResult::Success.as_u32()
+        );
+
+        let create_ioctl = make_ioctl(0x01, 0x01, 8, true, true);
+        let alloc_ioctl = make_ioctl(0x01, 0x04, 32, true, true);
+        let map_ex_ioctl = make_ioctl(b'A', 0x06, 40, true, true);
+        let mut c = [0u8; 8];
+        put_u32_le(&mut c, 0, 0x1000);
+        let h = get_u32_le(&env.ioctl1(nvmap_fd, create_ioctl, &c, 8).1, 4);
+        let mut a = [0u8; 32];
+        put_u32_le(&mut a, 0, h);
+        put_u32_le(&mut a, 12, 0x1000);
+        put_u64_le(&mut a, 24, 0x5_0000_0000);
+        assert_eq!(
+            env.ioctl1(nvmap_fd, alloc_ioctl, &a, 32).0,
+            NvResult::Success.as_u32()
+        );
+        let mut m = [0u8; 40];
+        put_u32_le(&mut m, 8, h);
+        put_u64_le(&mut m, 24, 0x1000);
+        let (mrc, mout) = env.ioctl1(as_fd, map_ex_ioctl, &m, 40);
+        assert_eq!(mrc, NvResult::Success.as_u32());
+        let mapped_gpu_va = get_u64_le(&mout, 32);
+
+        // AllocGpfifoEx to discover channel syncpoint.
+        let alloc_gp_ioctl = make_ioctl(b'H', 0x18, 32, true, true);
+        let (arc, aout) = env.ioctl1(gpu_fd, alloc_gp_ioctl, &[0u8; 32], 32);
+        assert_eq!(arc, NvResult::Success.as_u32());
+        let ch_sp = u32::try_from(get_i32_le(&aout, 12)).expect("sp");
+
+        // Attach recording backend.
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let translated = Arc::new(Mutex::new(Vec::new()));
+        let mut guest_mem = BTreeMap::new();
+        let entry0 = 0x1122_3344_5566_7788u64;
+        let entry1 = 0xAABB_CCDD_EEFF_0011u64;
+        let mut kickoff_bytes = Vec::new();
+        kickoff_bytes.extend_from_slice(&entry0.to_le_bytes());
+        kickoff_bytes.extend_from_slice(&entry1.to_le_bytes());
+        guest_mem.insert(0x8_0000_1000u64, kickoff_bytes);
+
+        {
+            let mut st = env.state.lock().expect("lock");
+            st.attach_gpu_backend(Box::new(RecordingGpuBackend {
+                submitted: Arc::clone(&submitted),
+                translated: Arc::clone(&translated),
+                probe_va_len: Some((mapped_gpu_va, 0x100)),
+                increment_sp: Some(ch_sp),
+                guest_mem,
+                next_result: NvResult::Success,
+                read_err: None,
+            }));
+            // Verify Debug formatting works with backend attached.
+            assert!(format!("{st:?}").contains("gpu_backend_attached: true"));
+        }
+
+        // 1. Ioctl2 non-empty SubmitGpfifo succeeds and applies FENCE_INCREMENT (+2 on top of backend's +1 = 3).
+        let submit_i2 = make_ioctl(b'H', 0x1B, 24, true, true);
+        let mut hdr = [0u8; 24];
+        put_u32_le(&mut hdr, 8, 2);
+        put_u32_le(&mut hdr, 12, SUBMIT_FLAG_FENCE_INCREMENT);
+        let mut inl = [0u8; 16];
+        put_u64_le(&mut inl, 0, entry0);
+        put_u64_le(&mut inl, 8, entry1);
+        let (rc, out) = env.ioctl2(gpu_fd, submit_i2, &hdr, &inl, 24);
+        assert_eq!(rc, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&out, 12), 0);
+        assert_eq!(get_i32_le(&out, 16), i32::try_from(ch_sp).expect("sp"));
+        assert_eq!(get_u32_le(&out, 20), 3);
+        assert_eq!(
+            translated.lock().expect("lock").as_slice(),
+            &[Some((GuestVAddr::new(0x5_0000_0000), 0x100))]
+        );
+
+        // 2. Ioctl1 0x08 (trailing inline entries) succeeds with INCREMENT_VALUE (+4 on top of +1 = 5 -> 8).
+        let submit_trailing = make_ioctl(b'H', 0x08, 24, true, true);
+        let mut trailing_buf = vec![0u8; 32];
+        put_u32_le(&mut trailing_buf, 8, 1);
+        put_u32_le(&mut trailing_buf, 12, SUBMIT_FLAG_INCREMENT_VALUE);
+        put_u32_le(&mut trailing_buf, 20, 4);
+        put_u64_le(&mut trailing_buf, 24, entry0);
+        let (trailing_rc, trailing_out) = env.ioctl1(gpu_fd, submit_trailing, &trailing_buf, 24);
+        assert_eq!(trailing_rc, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&trailing_out, 20), 8);
+
+        // 3. Ioctl1 0x1B (kickoff reading entries from guest VA) succeeds (+1 from backend -> 9).
+        let submit_kickoff = make_ioctl(b'H', 0x1B, 24, true, true);
+        let mut kickoff_hdr = [0u8; 24];
+        put_u64_le(&mut kickoff_hdr, 0, 0x8_0000_1000);
+        put_u32_le(&mut kickoff_hdr, 8, 2);
+        let (kickoff_rc, kickoff_out) = env.ioctl1(gpu_fd, submit_kickoff, &kickoff_hdr, 24);
+        assert_eq!(kickoff_rc, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&kickoff_out, 20), 9);
+
+        // Kickoff with null gpfifo_va fails closed without advancing syncpoint.
+        let mut bad_kickoff = [0u8; 24];
+        put_u64_le(&mut bad_kickoff, 0, 0);
+        put_u32_le(&mut bad_kickoff, 8, 1);
+        put_u32_le(&mut bad_kickoff, 12, SUBMIT_FLAG_FENCE_INCREMENT);
+        let (rc_null, _) = env.ioctl1(gpu_fd, submit_kickoff, &bad_kickoff, 24);
+        assert_eq!(rc_null, NvResult::InvalidAddress.as_u32());
+        assert_eq!(
+            env.state
+                .lock()
+                .expect("lock")
+                .syncpoints()
+                .slot(ch_sp)
+                .expect("slot")
+                .max_val,
+            9
+        );
+
+        // Kickoff at exact MAX_GPFIFO_ENTRIES_PER_SUBMIT boundary passes the size cap (reaches
+        // read_guest_bytes and fails with InvalidAddress for unmapped VA), while +1 fails with InvalidSize.
+        let mut exact_cap_kickoff = [0u8; 24];
+        put_u64_le(&mut exact_cap_kickoff, 0, 0x9_0000_0000);
+        put_u32_le(
+            &mut exact_cap_kickoff,
+            8,
+            u32::try_from(MAX_GPFIFO_ENTRIES_PER_SUBMIT).expect("cap fits u32"),
+        );
+        let (rc_exact, _) = env.ioctl1(gpu_fd, submit_kickoff, &exact_cap_kickoff, 24);
+        assert_eq!(rc_exact, NvResult::InvalidAddress.as_u32());
+
+        let mut huge_kickoff = [0u8; 24];
+        put_u64_le(&mut huge_kickoff, 0, 0x8_0000_1000);
+        put_u32_le(
+            &mut huge_kickoff,
+            8,
+            u32::try_from(MAX_GPFIFO_ENTRIES_PER_SUBMIT + 1).expect("cap+1 fits u32"),
+        );
+        let (rc_huge, _) = env.ioctl1(gpu_fd, submit_kickoff, &huge_kickoff, 24);
+        assert_eq!(rc_huge, NvResult::InvalidSize.as_u32());
+
+        // Default NvGpuChannelBackend::read_guest_bytes fails closed with NotImplemented.
+        let mut default_backend = DefaultReadBackend;
+        let mut scratch = [0u8; 8];
+        assert_eq!(
+            default_backend.read_guest_bytes(GuestVAddr::new(0x1000), &mut scratch),
+            Err(NvResult::NotImplemented)
+        );
+
+        // 4. Backend error fails closed: does NOT advance channel fence, increments rejection counters,
+        //    and restores backend for future submits.
+        {
+            let mut st = env.state.lock().expect("lock");
+            st.attach_gpu_backend(Box::new(RecordingGpuBackend {
+                submitted: Arc::clone(&submitted),
+                translated: Arc::clone(&translated),
+                probe_va_len: None,
+                increment_sp: None,
+                guest_mem: BTreeMap::new(),
+                next_result: NvResult::NotSupported,
+                read_err: None,
+            }));
+        }
+        let (rc_err, _) = env.ioctl2(gpu_fd, submit_i2, &hdr, &inl, 24);
+        assert_eq!(rc_err, NvResult::NotSupported.as_u32());
+        {
+            let st = env.state.lock().expect("lock");
+            assert_eq!(st.syncpoints().slot(ch_sp).expect("slot").max_val, 9);
+            assert_eq!(st.gpfifo_submits_rejected(), 4);
+            assert!(st.gpu_backend.is_some());
+        }
+
+        // Verify all 4 backend invocations recorded exact entries.
+        let calls = submitted.lock().expect("lock");
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].0, gpu_fd);
+        assert_eq!(calls[0].1, vec![entry0, entry1]);
+        assert_eq!(calls[1].1, vec![entry0]);
+        assert_eq!(calls[2].1, vec![entry0, entry1]);
     }
 }

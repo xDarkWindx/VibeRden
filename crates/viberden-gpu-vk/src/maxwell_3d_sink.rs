@@ -743,9 +743,92 @@ pub fn write_rt_readback_to_bus(
     }
 }
 
+/// Reads tightly-packed native target-format pixels (`width * height * 4` bytes, preserving native
+/// `0xD5` RGBA8 or `0xCF` BGRA8 byte order) from guest GPU RAM for `rt`, unswizzling Tegra X1
+/// block-linear layouts when tiled.
+pub fn read_rt_pixels_from_bus(
+    rt: &Maxwell3dRenderTarget,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<Vec<u8>, GpuExecError> {
+    let (pixel_width, _format) = rt_pixel_width_and_format(rt)?;
+    let row_bytes = pixel_width
+        .checked_mul(4)
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+    let total_u64 = u64::from(row_bytes)
+        .checked_mul(u64::from(rt.height))
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+    let total_usize = usize::try_from(total_u64)
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+    check_surface_limit(total_usize)?;
+
+    match rt.layout {
+        Maxwell3dSurfaceLayout::Linear => {
+            let row_usize = usize::try_from(row_bytes)
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+            let mut linear = vec![0u8; total_usize];
+            for y in 0..rt.height {
+                let src_va = u64::from(y)
+                    .checked_mul(u64::from(rt.width))
+                    .and_then(|o| rt.address.get().checked_add(o))
+                    .ok_or(GpuExecError::UnmappedGpuVa {
+                        gpu_va: rt.address,
+                        len: ByteLen::new(u64::from(row_bytes)),
+                    })?;
+                let dst_start = usize::try_from(y)
+                    .ok()
+                    .and_then(|yi| yi.checked_mul(row_usize))
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+                let dst_end = dst_start
+                    .checked_add(row_usize)
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+                let dst_row = linear
+                    .get_mut(dst_start..dst_end)
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+                bus.read_gpu(GpuVAddr::new(src_va), dst_row)?;
+            }
+            Ok(linear)
+        }
+        Maxwell3dSurfaceLayout::BlockLinear {
+            block_height_log2,
+            block_depth_log2,
+        } => {
+            let footprint = block_linear_footprint_bytes(
+                row_bytes,
+                rt.height,
+                1,
+                block_height_log2,
+                block_depth_log2,
+            )?;
+            let foot_usize = usize::try_from(footprint.get())
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+            check_surface_limit(foot_usize)?;
+            let mut tiled = vec![0u8; foot_usize];
+            bus.read_gpu(rt.address, &mut tiled)?;
+            let mut linear = vec![0u8; total_usize];
+            let rect = BlockLinearSubrect {
+                surface: BlockLinearSurfaceDesc {
+                    width_bytes: row_bytes,
+                    height: rt.height,
+                    depth: 1,
+                    block_height_log2,
+                    block_depth_log2,
+                },
+                origin_x_bytes: 0,
+                origin_y: 0,
+                origin_z: 0,
+                extent_x_bytes: row_bytes,
+                num_lines: rt.height,
+                pitch_linear: row_bytes,
+                reverse_linear_rows: false,
+            };
+            unswizzle_subrect(&mut linear, &tiled, rect)?;
+            Ok(linear)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ActiveTargetKey {
-    rt_gpu_va: u64,
+struct ActiveSessionKey {
     width: u32,
     height: u32,
     format: PixelFormat,
@@ -766,7 +849,9 @@ enum WorkerDrawKind {
 }
 
 struct WorkerDrawReq {
-    target: ActiveTargetKey,
+    target: ActiveSessionKey,
+    initial_rt_pixels: Vec<u8>,
+    zeta_gpu_va: Option<u64>,
     vs_bytecode: Vec<u8>,
     fs_bytecode: Vec<u8>,
     topology: Maxwell3dTopology,
@@ -783,7 +868,8 @@ struct WorkerDrawReq {
 
 enum WorkerMsg {
     Clear {
-        target: ActiveTargetKey,
+        target: ActiveSessionKey,
+        zeta_gpu_va: Option<u64>,
         clear_color: Option<[f32; 4]>,
         clear_depth: Option<f32>,
         reply: SyncSender<Result<Option<Vec<u8>>, VkBackendError>>,
@@ -791,6 +877,7 @@ enum WorkerMsg {
     ClearDepthOnly {
         width: u32,
         height: u32,
+        zeta_gpu_va: u64,
         clear_depth: f32,
         reply: SyncSender<Result<(), VkBackendError>>,
     },
@@ -805,14 +892,15 @@ enum WorkerMsg {
 
 struct WorkerState {
     config: VkMaxwell3dSinkConfig,
-    active: Option<(ActiveTargetKey, Maxwell3dVkSession)>,
+    active: Option<(ActiveSessionKey, Maxwell3dVkSession)>,
+    active_zeta_va: Option<u64>,
     cached_pipeline_bytes: Option<Vec<u8>>,
 }
 
 impl WorkerState {
     fn ensure_session(
         &mut self,
-        target: ActiveTargetKey,
+        target: ActiveSessionKey,
     ) -> Result<&mut Maxwell3dVkSession, VkBackendError> {
         let needs_recreate = match self.active.as_ref() {
             Some((key, _)) => *key != target,
@@ -825,6 +913,7 @@ impl WorkerState {
                 }
                 let _ = old_session.finish()?;
             }
+            self.active_zeta_va = None;
             let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
                 require_validation: self.config.validation,
                 extra_instance_extensions: Vec::new(),
@@ -852,23 +941,31 @@ impl WorkerState {
 
     fn handle_clear(
         &mut self,
-        target: ActiveTargetKey,
+        target: ActiveSessionKey,
+        zeta_gpu_va: Option<u64>,
         clear_color: Option<[f32; 4]>,
         clear_depth: Option<f32>,
     ) -> Result<Option<Vec<u8>>, VkBackendError> {
-        let session = self.ensure_session(target)?;
-        session.clear_target(clear_color, clear_depth)?;
-        if clear_color.is_some() {
-            session.readback_rgba().map(Some)
-        } else {
-            Ok(None)
+        let readback = {
+            let session = self.ensure_session(target)?;
+            session.clear_target(clear_color, clear_depth)?;
+            if clear_color.is_some() {
+                session.readback_rgba().map(Some)?
+            } else {
+                None
+            }
+        };
+        if clear_depth.is_some() {
+            self.active_zeta_va = zeta_gpu_va;
         }
+        Ok(readback)
     }
 
     fn handle_clear_depth_only(
         &mut self,
         width: u32,
         height: u32,
+        zeta_gpu_va: u64,
         clear_depth: f32,
     ) -> Result<(), VkBackendError> {
         let Some((key, session)) = self.active.as_mut() else {
@@ -881,11 +978,21 @@ impl WorkerState {
                 "depth_clear_dims_mismatch",
             ));
         }
-        session.clear_target(None, Some(clear_depth))
+        session.clear_target(None, Some(clear_depth))?;
+        self.active_zeta_va = Some(zeta_gpu_va);
+        Ok(())
     }
 
     fn handle_draw(&mut self, req: &WorkerDrawReq) -> Result<Vec<u8>, VkBackendError> {
+        let stale_depth = req.depth_state.test_enable && req.zeta_gpu_va != self.active_zeta_va;
+        if stale_depth {
+            self.active_zeta_va = None;
+        }
         let session = self.ensure_session(req.target)?;
+        if stale_depth {
+            session.invalidate_depth_target();
+        }
+        session.upload_color_target_raw(&req.initial_rt_pixels)?;
         for tex in &req.textures_2d {
             let upload = Maxwell3dTexture2dUpload {
                 width: tex.width,
@@ -941,20 +1048,22 @@ impl WorkerState {
             match msg {
                 WorkerMsg::Clear {
                     target,
+                    zeta_gpu_va,
                     clear_color,
                     clear_depth,
                     reply,
                 } => {
-                    let res = self.handle_clear(target, clear_color, clear_depth);
+                    let res = self.handle_clear(target, zeta_gpu_va, clear_color, clear_depth);
                     let _ = reply.send(res);
                 }
                 WorkerMsg::ClearDepthOnly {
                     width,
                     height,
+                    zeta_gpu_va,
                     clear_depth,
                     reply,
                 } => {
-                    let res = self.handle_clear_depth_only(width, height, clear_depth);
+                    let res = self.handle_clear_depth_only(width, height, zeta_gpu_va, clear_depth);
                     let _ = reply.send(res);
                 }
                 WorkerMsg::Draw { req, reply } => {
@@ -1049,6 +1158,7 @@ impl VkMaxwell3dSink {
                     let state = WorkerState {
                         config: cfg,
                         active: None,
+                        active_zeta_va: None,
                         cached_pipeline_bytes: None,
                     };
                     state.run(&rx);
@@ -1229,13 +1339,73 @@ fn map_draw_blend_state(
     })
 }
 
+fn validate_clear_scissor(
+    scissor: Option<viberden_gpu_core::Maxwell3dScissor>,
+    target_w: u32,
+    target_h: u32,
+) -> Result<(), GpuExecError> {
+    if let Some(sc) = scissor
+        && (sc.min_x != 0
+            || sc.min_y != 0
+            || u32::from(sc.max_x) < target_w
+            || u32::from(sc.max_y) < target_h)
+    {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_scissored_clear",
+        });
+    }
+    Ok(())
+}
+
+fn validate_draw_preconditions(
+    cmd: &Maxwell3dDrawSnapshot,
+) -> Result<(Maxwell3dRenderTarget, u32, PixelFormat), GpuExecError> {
+    if cmd.cull_test_enable {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_cull_test",
+        });
+    }
+    if cmd.stencil_enable {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_stencil_test",
+        });
+    }
+    if cmd.base_instance != 0 {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_base_instance",
+        });
+    }
+    if cmd.index_buffer.is_none() && cmd.base_vertex != 0 {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_base_vertex",
+        });
+    }
+    if cmd.render_targets.len() != 1
+        || !cmd.vertex_program.enabled
+        || !cmd.fragment_program.enabled
+        || cmd.instance_count != 1
+    {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_draw_unsupported_mode",
+        });
+    }
+    let rt = cmd
+        .rt0
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_draw_missing_rt"))?;
+    let (pixel_width, format) = rt_pixel_width_and_format(&rt)?;
+    if cmd.depth_state.test_enable || cmd.depth_state.write_enable {
+        validate_zeta_matches(cmd.zeta, pixel_width, rt.height)?;
+    }
+    Ok((rt, pixel_width, format))
+}
+
 impl Maxwell3dDrawSink for VkMaxwell3dSink {
     fn clear(
         &mut self,
         cmd: &Maxwell3dClearSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        if cmd.rt_index != 0 || cmd.layer != 0 || cmd.scissor.is_some() || cmd.clear_s {
+        if cmd.rt_index != 0 || cmd.layer != 0 || cmd.clear_s {
             return Err(GpuExecError::UnsupportedOp {
                 op: "maxwell3d_clear_unsupported_mode",
             });
@@ -1259,6 +1429,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     op: "maxwell3d_zeta_format",
                 });
             }
+            validate_clear_scissor(cmd.scissor, zeta.width, zeta.height)?;
             let Some(worker) = self.worker.as_ref() else {
                 return Err(GpuExecError::InvalidSurface(
                     "maxwell3d_depth_clear_no_session",
@@ -1270,6 +1441,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 .send(WorkerMsg::ClearDepthOnly {
                     width: zeta.width,
                     height: zeta.height,
+                    zeta_gpu_va: zeta.address.get(),
                     clear_depth: cmd.clear_depth,
                     reply: reply_tx,
                 })
@@ -1283,22 +1455,24 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             .rt
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_clear_missing_rt"))?;
         let (pixel_width, format) = rt_pixel_width_and_format(&rt)?;
+        validate_clear_scissor(cmd.scissor, pixel_width, rt.height)?;
         if cmd.clear_z {
             validate_zeta_matches(cmd.zeta, pixel_width, rt.height)?;
         }
-        let target = ActiveTargetKey {
-            rt_gpu_va: rt.address.get(),
+        let target = ActiveSessionKey {
             width: pixel_width,
             height: rt.height,
             format,
         };
         let clear_color = all_color.then_some(cmd.clear_color);
         let clear_depth = cmd.clear_z.then_some(cmd.clear_depth);
+        let zeta_gpu_va = cmd.clear_z.then(|| cmd.zeta.map_or(0, |z| z.address.get()));
 
         let tx = self.ensure_worker()?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         tx.send(WorkerMsg::Clear {
             target,
+            zeta_gpu_va,
             clear_color,
             clear_depth,
             reply: reply_tx,
@@ -1319,32 +1493,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         cmd: &Maxwell3dDrawSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        if cmd.base_instance != 0 {
-            return Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_base_instance",
-            });
-        }
-        if cmd.index_buffer.is_none() && cmd.base_vertex != 0 {
-            return Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_base_vertex",
-            });
-        }
-        if cmd.render_targets.len() != 1
-            || !cmd.vertex_program.enabled
-            || !cmd.fragment_program.enabled
-            || cmd.instance_count != 1
-        {
-            return Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_draw_unsupported_mode",
-            });
-        }
-        let rt = cmd
-            .rt0
-            .ok_or(GpuExecError::InvalidSurface("maxwell3d_draw_missing_rt"))?;
-        let (pixel_width, format) = rt_pixel_width_and_format(&rt)?;
-        if cmd.depth_state.test_enable || cmd.depth_state.write_enable {
-            validate_zeta_matches(cmd.zeta, pixel_width, rt.height)?;
-        }
+        let (rt, pixel_width, format) = validate_draw_preconditions(cmd)?;
 
         let topology = map_maxwell_topology(cmd.topology)?;
         let vertex_layout = map_maxwell_vertex_layout(&cmd.vertex_streams, &cmd.vertex_attribs)?;
@@ -1443,14 +1592,16 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             }
         };
 
-        let target = ActiveTargetKey {
-            rt_gpu_va: rt.address.get(),
+        let initial_rt_pixels = read_rt_pixels_from_bus(&rt, bus)?;
+        let target = ActiveSessionKey {
             width: pixel_width,
             height: rt.height,
             format,
         };
         let req = Box::new(WorkerDrawReq {
             target,
+            initial_rt_pixels,
+            zeta_gpu_va: cmd.zeta.map(|z| z.address.get()),
             vs_bytecode,
             fs_bytecode,
             topology,
@@ -1498,6 +1649,7 @@ mod tests {
         block_linear_footprint_bytes, maxwell3d_reg, swizzle_subrect, unswizzle_subrect,
     };
     use viberden_gpu_core::pipeline::GpuVAddrRange;
+    use viberden_hw_spec::maxwell::i2m_reg;
     use viberden_policy::PolicySet;
     use viberden_shader::frontend::maxwell::pack_bundles;
     use viberden_shader::{
@@ -1511,8 +1663,9 @@ mod tests {
         fetch_maxwell_shader_bytecode, fetch_maxwell_textures_2d, fetch_stage_cbufs,
         forward_bra_target, map_draw_blend_state, map_draw_scissor, map_maxwell_blend_factor,
         map_maxwell_blend_op, map_maxwell_compare_op, map_maxwell_rt_format, map_maxwell_topology,
-        map_maxwell_vertex_layout, map_maxwell_viewport, rt_pixel_width_and_format,
-        vk_err_to_exec_err, write_rt_readback_to_bus,
+        map_maxwell_vertex_layout, map_maxwell_viewport, read_rt_pixels_from_bus,
+        rt_pixel_width_and_format, validate_clear_scissor, vk_err_to_exec_err,
+        write_rt_readback_to_bus,
     };
     use crate::VkBackendError;
     use crate::maxwell_3d::{
@@ -2367,6 +2520,11 @@ mod tests {
             instance_count: 1,
             base_vertex: 0,
             base_instance: 0,
+            cull_test_enable: false,
+            front_face: 0x0901,
+            cull_face: 0x0405,
+            stencil_enable: false,
+            color_mask_common: false,
         }
     }
 
@@ -2421,7 +2579,12 @@ mod tests {
             min_y: 0,
             max_y: 2,
         });
-        assert!(sink.clear(&bad, &mut bus).is_err());
+        assert_eq!(
+            sink.clear(&bad, &mut bus),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_scissored_clear"
+            })
+        );
         bad = base_clear.clone();
         bad.rt = None;
         assert_eq!(
@@ -3685,6 +3848,443 @@ mod tests {
                 Err(GpuExecError::InvalidSurface("maxwell3d_vk_backend_error"))
             );
         }
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    fn setup_solid_cbuf_shaders_and_right_half_vb(bus: &mut SparseBus) -> usize {
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let fs = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_ldc_b32(0, 0, 0),
+                enc_ldc_b32(1, 0, 4),
+                enc_ldc_b32(2, 0, 8),
+                enc_ldc_b32(3, 0, 12),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(0x0010_0000, &vs);
+        bus.write_bytes(0x0010_0400, &fs);
+        // Right-half quad (2 tris covering NDC x in [0, 1], y in [-1, 1]) + left-half quad (NDC x in [-1, 0])
+        let verts = encode_f32s(&[
+            // 0..6: right half (x >= 0)
+            0.0, -1.0, 0.5, 1.0, 1.0, -1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, // tri A
+            0.0, -1.0, 0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 0.0, 1.0, 0.5, 1.0, // tri B
+            // 6..12: left half (x <= 0)
+            -1.0, -1.0, 0.5, 1.0, 0.0, -1.0, 0.5, 1.0, 0.0, 1.0, 0.5, 1.0, // tri C
+            -1.0, -1.0, 0.5, 1.0, 0.0, 1.0, 0.5, 1.0, -1.0, 1.0, 0.5, 1.0, // tri D
+        ]);
+        bus.write_bytes(0x0020_0000, &verts);
+        verts.len()
+    }
+
+    fn push_bind_solid_cbuf_and_vb(pb: &mut Vec<u32>, cb_va: u64, vb_len: usize, color: [f32; 4]) {
+        push_one(pb, maxwell3d_reg::CONST_BUFFER_SIZE, 16);
+        push_one(pb, maxwell3d_reg::CONST_BUFFER_ADDRESS_HIGH, va_hi(cb_va));
+        push_one(pb, maxwell3d_reg::CONST_BUFFER_ADDRESS_LOW, va_lo(cb_va));
+        push_one(pb, maxwell3d_reg::CONST_BUFFER_OFFSET, 0);
+        push_non_inc(
+            pb,
+            maxwell3d_reg::CONST_BUFFER_DATA_FIRST,
+            &[
+                color[0].to_bits(),
+                color[1].to_bits(),
+                color[2].to_bits(),
+                color[3].to_bits(),
+            ],
+        );
+        let frag_bg = maxwell3d_reg::BIND_GROUPS_BASE + 4 * maxwell3d_reg::BIND_GROUP_STRIDE;
+        push_one(pb, frag_bg + maxwell3d_reg::BIND_GROUP_CB_OFFSET, 1);
+        push_programs_and_vb(pb, 0x0010_0000, 0, 0x0400, 0x0020_0000, vb_len, 0x10);
+        push_one(
+            pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            encode_vertex_attrib(0, 0, 0, 0x01, 7),
+        );
+        push_one(pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+    }
+
+    #[test]
+    fn rtx_b1_clear_i2m_write_then_draw_preserves_guest_texels() {
+        let mut bus = SparseBus::default();
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 5).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: PolicySet::resolve(&[], None).effective,
+            validation: true,
+            tex_cb_index: 0,
+        });
+        let (w, h) = (16u32, 16u32);
+        let vb_len = setup_solid_cbuf_shaders_and_right_half_vb(&mut bus);
+        let (cb_va, rt_lin_va, rt_bl_va) = (0x0022_0000u64, 0x0030_0000u64, 0x0040_0000u64);
+        bus.map_zero(cb_va, 16);
+        bus.map_zero(
+            rt_lin_va,
+            usize::try_from(w.wrapping_mul(h).wrapping_mul(4)).unwrap(),
+        );
+        let bl_foot = usize::try_from(
+            block_linear_footprint_bytes(w * 4, h, 1, 0, 0)
+                .unwrap()
+                .get(),
+        )
+        .unwrap();
+        bus.map_zero(rt_bl_va, bl_foot);
+
+        // Pass 1 (Pitch-linear 0xD5): CLEAR -> I2M writes yellow [255,255,0,255] at (2,4) -> draw right-half red
+        let mut pb1 = Vec::new();
+        push_one(&mut pb1, 0x0000, 0xB197);
+        push_bind_rt0(&mut pb1, rt_lin_va, w * 4, h, 0xD5, 1 << 12);
+        push_bind_viewport(&mut pb1, w, h);
+        push_inc(
+            &mut pb1,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[0, 0, 0, 1.0f32.to_bits()],
+        );
+        push_one(&mut pb1, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+        // Inline I2M linear write of 1 pixel (4 bytes) at (x=2, y=4) -> byte offset (4*16+2)*4
+        let i2m_lin_dst = rt_lin_va + u64::from((4 * w + 2) * 4);
+        push_one(&mut pb1, i2m_reg::LINE_LENGTH_IN, 4);
+        push_one(&mut pb1, i2m_reg::LINE_COUNT, 1);
+        push_one(&mut pb1, i2m_reg::DST_ADDR_HIGH, va_hi(i2m_lin_dst));
+        push_one(&mut pb1, i2m_reg::DST_ADDR_LOW, va_lo(i2m_lin_dst));
+        push_one(&mut pb1, i2m_reg::DST_PITCH, 4);
+        push_one(&mut pb1, i2m_reg::LAUNCH_EXEC, 1); // linear = bit 0
+        push_one(
+            &mut pb1,
+            i2m_reg::LOAD_INLINE_DATA,
+            u32::from_le_bytes([255, 255, 0, 255]),
+        );
+        push_bind_solid_cbuf_and_vb(&mut pb1, cb_va, vb_len, [1.0, 0.0, 0.0, 1.0]);
+        push_one(&mut pb1, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb1, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb1, maxwell3d_reg::VERTEX_BUFFER_COUNT, 6);
+        push_one(&mut pb1, maxwell3d_reg::DRAW_END, 0);
+
+        bus.write_words(0x0050_0000, &pb1);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(0x0050_0000, pb1.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(bus.read_bytes(i2m_lin_dst, 4), vec![255, 255, 0, 255]);
+        assert_eq!(
+            bus.read_bytes(rt_lin_va + u64::from((4 * w + 12) * 4), 4),
+            vec![255, 0, 0, 255]
+        );
+
+        // Pass 2 (Block-linear 0xCF BGRA8): CLEAR -> I2M block-linear writes BGRA [255,255,0,255] at (2,4) -> draw right-half green
+        let mut pb2 = Vec::new();
+        push_bind_rt0(&mut pb2, rt_bl_va, w, h, 0xCF, 0);
+        push_one(&mut pb2, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+        push_one(&mut pb2, i2m_reg::LINE_LENGTH_IN, 4);
+        push_one(&mut pb2, i2m_reg::LINE_COUNT, 1);
+        push_one(&mut pb2, i2m_reg::DST_ADDR_HIGH, va_hi(rt_bl_va));
+        push_one(&mut pb2, i2m_reg::DST_ADDR_LOW, va_lo(rt_bl_va));
+        push_one(&mut pb2, i2m_reg::DST_BLOCK_SIZE, 0);
+        push_one(&mut pb2, i2m_reg::DST_WIDTH, w * 4);
+        push_one(&mut pb2, i2m_reg::DST_HEIGHT, h);
+        push_one(&mut pb2, i2m_reg::DST_DEPTH, 1);
+        push_one(&mut pb2, i2m_reg::DST_LAYER, 0);
+        push_one(&mut pb2, i2m_reg::DST_X, 2 * 4);
+        push_one(&mut pb2, i2m_reg::DST_Y, 4);
+        push_one(&mut pb2, i2m_reg::LAUNCH_EXEC, 0); // block-linear
+        push_one(
+            &mut pb2,
+            i2m_reg::LOAD_INLINE_DATA,
+            u32::from_le_bytes([255, 255, 0, 255]),
+        );
+        push_one(&mut pb2, maxwell3d_reg::CONST_BUFFER_OFFSET, 0);
+        push_non_inc(
+            &mut pb2,
+            maxwell3d_reg::CONST_BUFFER_DATA_FIRST,
+            &[0, 1.0f32.to_bits(), 0, 1.0f32.to_bits()],
+        );
+        push_one(&mut pb2, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb2, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb2, maxwell3d_reg::VERTEX_BUFFER_COUNT, 6);
+        push_one(&mut pb2, maxwell3d_reg::DRAW_END, 0);
+
+        bus.write_words(0x0051_0000, &pb2);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(2),
+            &[make_gpfifo_entry(0x0051_0000, pb2.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+        let bl_rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(rt_bl_va),
+            width: w,
+            height: h,
+            depth: 1,
+            format: 0xCF,
+            layout: Maxwell3dSurfaceLayout::BlockLinear {
+                block_height_log2: 0,
+                block_depth_log2: 0,
+            },
+            range: GpuVAddrRange::new(
+                GpuVAddr::new(rt_bl_va),
+                ByteLen::new(u64::try_from(bl_foot).unwrap()),
+            )
+            .unwrap(),
+        };
+        let bl_px = read_rt_pixels_from_bus(&bl_rt, &mut bus).unwrap();
+        let left_off = usize::try_from((4 * w + 2) * 4).unwrap();
+        let right_off = usize::try_from((4 * w + 12) * 4).unwrap();
+        assert_eq!(&bl_px[left_off..left_off + 4], &[255, 255, 0, 255]);
+        assert_eq!(&bl_px[right_off..right_off + 4], &[0, 255, 0, 255]);
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_b1_ping_pong_rt_a_b_a_without_intermediate_clear() {
+        let mut bus = SparseBus::default();
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 6).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: PolicySet::resolve(&[], None).effective,
+            validation: true,
+            tex_cb_index: 0,
+        });
+        let (w, h) = (16u32, 16u32);
+        let vb_len = setup_solid_cbuf_shaders_and_right_half_vb(&mut bus);
+        let (cb_va, rt_first_va, rt_second_va) = (0x0022_0000u64, 0x0030_0000u64, 0x0032_0000u64);
+        let (zeta_first_va, zeta_second_va) = (0x0034_0000u64, 0x0036_0000u64);
+        let rt_bytes = usize::try_from(w.wrapping_mul(h).wrapping_mul(4)).unwrap();
+        bus.map_zero(cb_va, 16);
+        bus.map_zero(rt_first_va, rt_bytes);
+        bus.map_zero(rt_second_va, rt_bytes);
+        bus.map_zero(zeta_first_va, rt_bytes);
+        bus.map_zero(zeta_second_va, rt_bytes);
+
+        // Step 1: Clear RT A (+ ZETA A) and draw left-half red (verts 6..12)
+        // Step 2: Clear RT B (same w,h,format -> reuses session!) and draw full-right green (verts 0..6)
+        // Step 3: Switch back to RT A (NO intermediate clear!) and draw right-half blue (verts 0..6)
+        let mut pb = Vec::new();
+        push_one(&mut pb, 0x0000, 0xB197);
+        push_bind_rt0(&mut pb, rt_first_va, w * 4, h, 0xD5, 1 << 12);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::ZETA_BASE,
+            &[0, va_lo(zeta_first_va), 0x0A, 1 << 12, 0],
+        );
+        push_inc(&mut pb, maxwell3d_reg::ZETA_SIZE_BASE, &[w, h, 1]);
+        push_one(&mut pb, maxwell3d_reg::ZETA_ENABLE, 1);
+        push_bind_viewport(&mut pb, w, h);
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[0, 0, 0, 1.0f32.to_bits()],
+        );
+        push_one(&mut pb, maxwell3d_reg::CLEAR_DEPTH, 1.0f32.to_bits());
+        push_one(&mut pb, maxwell3d_reg::CLEAR_SURFACE, 0x3D);
+        push_bind_solid_cbuf_and_vb(&mut pb, cb_va, vb_len, [1.0, 0.0, 0.0, 1.0]);
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 6);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 6);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+
+        push_bind_rt0(&mut pb, rt_second_va, w * 4, h, 0xD5, 1 << 12);
+        push_one(&mut pb, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+        push_one(&mut pb, maxwell3d_reg::CONST_BUFFER_OFFSET, 0);
+        push_non_inc(
+            &mut pb,
+            maxwell3d_reg::CONST_BUFFER_DATA_FIRST,
+            &[0, 1.0f32.to_bits(), 0, 1.0f32.to_bits()],
+        );
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 6);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+
+        // Back to RT A with NO clear!
+        push_bind_rt0(&mut pb, rt_first_va, w * 4, h, 0xD5, 1 << 12);
+        push_one(&mut pb, maxwell3d_reg::CONST_BUFFER_OFFSET, 0);
+        push_non_inc(
+            &mut pb,
+            maxwell3d_reg::CONST_BUFFER_DATA_FIRST,
+            &[0, 0, 1.0f32.to_bits(), 1.0f32.to_bits()],
+        );
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 6);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+
+        bus.write_words(0x0050_0000, &pb);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(0x0050_0000, pb.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+
+        let left_px_off = u64::from((8 * w + 4) * 4);
+        let right_px_off = u64::from((8 * w + 12) * 4);
+        assert_eq!(
+            bus.read_bytes(rt_first_va + left_px_off, 4),
+            vec![255, 0, 0, 255]
+        );
+        assert_eq!(
+            bus.read_bytes(rt_first_va + right_px_off, 4),
+            vec![0, 0, 255, 255]
+        );
+        assert_eq!(
+            bus.read_bytes(rt_second_va + right_px_off, 4),
+            vec![0, 255, 0, 255]
+        );
+
+        // Switching to a different ZETA VA with depth_test enabled must invalidate depth & fail closed!
+        let mut pb_stale_z = Vec::new();
+        push_inc(
+            &mut pb_stale_z,
+            maxwell3d_reg::ZETA_BASE,
+            &[0, va_lo(zeta_second_va), 0x0A, 1 << 12, 0],
+        );
+        push_one(&mut pb_stale_z, maxwell3d_reg::DEPTH_TEST_ENABLE, 1);
+        push_one(&mut pb_stale_z, maxwell3d_reg::DEPTH_TEST_FUNC, 2);
+        push_one(&mut pb_stale_z, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb_stale_z, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb_stale_z, maxwell3d_reg::VERTEX_BUFFER_COUNT, 6);
+        push_one(&mut pb_stale_z, maxwell3d_reg::DRAW_END, 0);
+        bus.write_words(0x0052_0000, &pb_stale_z);
+        assert_eq!(
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(2),
+                &[make_gpfifo_entry(0x0052_0000, pb_stale_z.len())],
+                &mut bus,
+                &mut sink,
+            ),
+            Err(GpuExecError::InvalidSurface("maxwell3d_vk_backend_error"))
+        );
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_b2_and_d_w10_3_cull_stencil_fail_closed_and_full_target_clear_scissor() {
+        // Pure unit checks for validate_clear_scissor boundaries
+        let full = CoreScissor {
+            enabled: true,
+            min_x: 0,
+            max_x: 16,
+            min_y: 0,
+            max_y: 16,
+        };
+        assert_eq!(validate_clear_scissor(Some(full), 16, 16), Ok(()));
+        for partial in [
+            CoreScissor { min_x: 1, ..full },
+            CoreScissor { min_y: 1, ..full },
+            CoreScissor { max_x: 15, ..full },
+            CoreScissor { max_y: 15, ..full },
+        ] {
+            assert_eq!(
+                validate_clear_scissor(Some(partial), 16, 16),
+                Err(GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_scissored_clear"
+                })
+            );
+        }
+
+        let mut bus = SparseBus::default();
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 7).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: PolicySet::resolve(&[], None).effective,
+            validation: true,
+            tex_cb_index: 0,
+        });
+        let (w, h) = (16u32, 16u32);
+        let vb_len = setup_solid_cbuf_shaders_and_right_half_vb(&mut bus);
+        let (cb_va, rt_va) = (0x0022_0000u64, 0x0030_0000u64);
+        bus.map_zero(cb_va, 16);
+        bus.map_zero(
+            rt_va,
+            usize::try_from(w.wrapping_mul(h).wrapping_mul(4)).unwrap(),
+        );
+
+        // 1) Full-target scissored CLEAR_SURFACE (D-W10-3) succeeds!
+        let mut pb_clear = Vec::new();
+        push_one(&mut pb_clear, 0x0000, 0xB197);
+        push_bind_rt0(&mut pb_clear, rt_va, w * 4, h, 0xD5, 1 << 12);
+        push_bind_viewport(&mut pb_clear, w, h);
+        push_one(&mut pb_clear, maxwell3d_reg::CLEAR_CONTROL, 1 << 8); // use_scissor = 1
+        push_inc(
+            &mut pb_clear,
+            maxwell3d_reg::SCISSOR_BASE,
+            &[1, w << 16, h << 16],
+        );
+        push_inc(
+            &mut pb_clear,
+            maxwell3d_reg::CLEAR_COLOR_BASE,
+            &[0, 0, 1.0f32.to_bits(), 1.0f32.to_bits()],
+        );
+        push_one(&mut pb_clear, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+        push_bind_solid_cbuf_and_vb(&mut pb_clear, cb_va, vb_len, [1.0, 0.0, 0.0, 1.0]);
+        bus.write_words(0x0050_0000, &pb_clear);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(0x0050_0000, pb_clear.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(bus.read_bytes(rt_va, 4), vec![0, 0, 255, 255]);
+
+        // 2) GL_CULL_TEST_ENABLED (0x0646 = 1) fails closed with maxwell3d_cull_test!
+        let mut pb_cull = Vec::new();
+        push_one(&mut pb_cull, 0x0646, 1);
+        push_one(&mut pb_cull, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb_cull, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb_cull, maxwell3d_reg::VERTEX_BUFFER_COUNT, 6);
+        push_one(&mut pb_cull, maxwell3d_reg::DRAW_END, 0);
+        bus.write_words(0x0051_0000, &pb_cull);
+        assert_eq!(
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(2),
+                &[make_gpfifo_entry(0x0051_0000, pb_cull.len())],
+                &mut bus,
+                &mut sink,
+            ),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_cull_test"
+            })
+        );
+
+        // 3) Disable cull, enable STENCIL_ENABLE (0x04E0 = 1) -> fails closed with maxwell3d_stencil_test!
+        let mut pb_stencil = Vec::new();
+        push_one(&mut pb_stencil, 0x0646, 0);
+        push_one(&mut pb_stencil, maxwell3d_reg::STENCIL_ENABLE, 1);
+        push_one(&mut pb_stencil, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb_stencil, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb_stencil, maxwell3d_reg::VERTEX_BUFFER_COUNT, 6);
+        push_one(&mut pb_stencil, maxwell3d_reg::DRAW_END, 0);
+        bus.write_words(0x0052_0000, &pb_stencil);
+        assert_eq!(
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(3),
+                &[make_gpfifo_entry(0x0052_0000, pb_stencil.len())],
+                &mut bus,
+                &mut sink,
+            ),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_stencil_test"
+            })
+        );
         assert_eq!(sink.finish().unwrap().error_count, 0);
     }
 }

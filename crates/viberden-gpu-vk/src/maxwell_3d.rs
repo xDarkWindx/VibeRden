@@ -534,7 +534,9 @@ struct MaxwellColorTarget {
 impl MaxwellColorTarget {
     fn create(ctx: &VkHeadlessContext, width: u32, height: u32, format: PixelFormat) -> Res<Self> {
         let vk_format = map_target_format(format)?;
-        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT.bitor(vk::ImageUsageFlags::TRANSFER_SRC);
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+            .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
+            .bitor(vk::ImageUsageFlags::TRANSFER_DST);
         let (image, memory) = create_2d_image_and_mem(ctx, width, height, vk_format, usage)?;
         let (_, dev) = dev_handles(ctx)?;
         let view_info = vk::ImageViewCreateInfo::default()
@@ -1596,6 +1598,97 @@ impl Maxwell3dVkSession {
         self.fence_seq = next_fence;
         wait_timeline_semaphore_raw(dev, h.timeline_semaphore, next_fence)
             .map_err(|e| vk_err("vkWaitSemaphores", e))
+    }
+
+    /// Uploads raw tightly-packed target-format pixels (`width * height * 4` bytes in native
+    /// `Rgba8Unorm` or `Bgra8Unorm` byte order) into the offscreen color target so guest CPU/I2M/DMA
+    /// writes remain the source of truth before draws.
+    pub fn upload_color_target_raw(&mut self, pixels: &[u8]) -> Res<()> {
+        let (old_layout, image, width, height) = {
+            let t = self.target.as_ref().ok_or_else(finished_err)?;
+            (t.layout, t.image, t.width, t.height)
+        };
+        let expected_u64 = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|px| px.checked_mul(4))
+            .ok_or(E::RecorderStateViolation("color_upload_size_mismatch"))?;
+        let actual_u64 = u64::try_from(pixels.len())
+            .map_err(|_| E::RecorderStateViolation("color_upload_size_mismatch"))?;
+        if actual_u64 != expected_u64 {
+            return Err(E::RecorderStateViolation("color_upload_size_mismatch"));
+        }
+        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let staging = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let buf =
+                VkBufferEntry::create(ctx, expected_u64, BufUse::TRANSFER_SRC, host_flags, false)?;
+            if let Err(e) = buf.write_host(ctx, pixels) {
+                buf.destroy(ctx);
+                return Err(e);
+            }
+            buf
+        };
+        let copy_res =
+            self.record_and_submit_color_upload(image, old_layout, &staging, width, height);
+        if let Some(ctx) = self.context.as_ref() {
+            staging.destroy(ctx);
+        }
+        copy_res?;
+        if let Some(t) = self.target.as_mut() {
+            t.layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
+            t.initialized = true;
+        }
+        Ok(())
+    }
+
+    fn record_and_submit_color_upload(
+        &mut self,
+        image: vk::Image,
+        old_layout: Lay,
+        staging: &VkBufferEntry,
+        width: u32,
+        height: u32,
+    ) -> Res<()> {
+        let cb = self.begin_command_buffer()?;
+        {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            cmd_image_barrier(dev, cb, image, old_layout, Lay::TRANSFER_DST_OPTIMAL)?;
+            let copy = [vk::BufferImageCopy::default()
+                .image_subresource(COLOR_LAYERS)
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })];
+            // SAFETY: `staging.buffer` holds `width * height * 4` bytes and `image` is in `TRANSFER_DST_OPTIMAL`.
+            unsafe {
+                dev.cmd_copy_buffer_to_image(
+                    cb,
+                    staging.buffer,
+                    image,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                    &copy,
+                );
+            }
+            cmd_image_barrier(
+                dev,
+                cb,
+                image,
+                Lay::TRANSFER_DST_OPTIMAL,
+                Lay::COLOR_ATTACHMENT_OPTIMAL,
+            )?;
+        }
+        self.submit_and_wait(cb)
+    }
+
+    /// Invalidates the offscreen D32 depth attachment so a reused session bound to a different
+    /// guest `ZETA` VA cannot read stale depth contents.
+    pub fn invalidate_depth_target(&mut self) {
+        if let Some(d) = self.depth_target.as_mut() {
+            d.initialized = false;
+            d.layout = Lay::UNDEFINED;
+        }
     }
 
     /// Explicitly clears the offscreen color and/or D32 depth attachments before draws.
@@ -4473,6 +4566,58 @@ mod tests {
         };
         assert_eq!(
             session.draw_arrays(&test_after, 3, 0),
+            Err(VkBackendError::RecorderStateViolation(
+                "draw_uninitialized_depth"
+            ))
+        );
+        assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_upload_color_target_raw_and_invalidate_depth_target() {
+        let mut session = new_session(4, 4, PixelFormat::Rgba8Unorm);
+        assert_eq!(
+            session.upload_color_target_raw(&[0u8; 60]),
+            Err(VkBackendError::RecorderStateViolation(
+                "color_upload_size_mismatch"
+            ))
+        );
+        let mut pixels = vec![0u8; 4 * 4 * 4];
+        pixels[0..4].copy_from_slice(&[11, 22, 33, 255]);
+        // Upload from UNDEFINED layout, then again from COLOR_ATTACHMENT_OPTIMAL layout.
+        session.upload_color_target_raw(&pixels).unwrap();
+        pixels[4..8].copy_from_slice(&[44, 55, 66, 255]);
+        session.upload_color_target_raw(&pixels).unwrap();
+        let rb = session.readback_rgba().unwrap();
+        assert_eq!(&rb[0..8], &[11, 22, 33, 255, 44, 55, 66, 255]);
+
+        // Clear depth, then invalidate_depth_target -> depth test must fail closed.
+        session.clear_target(None, Some(1.0)).unwrap();
+        session.invalidate_depth_target();
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(1.0, 0.0, 0.0, 1.0);
+        let layout = pos_only_layout();
+        let verts = encode_f32s(&[
+            -1.0, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ]);
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_data: &verts,
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
+            scissor: Maxwell3dScissor::full_target(4, 4),
+            depth_state: DepthState {
+                test_enable: true,
+                write_enable: false,
+                compare_op: CompareOp::Less,
+            },
+            blend_state: BlendState::default(),
+        };
+        assert_eq!(
+            session.draw_arrays(&desc, 3, 0),
             Err(VkBackendError::RecorderStateViolation(
                 "draw_uninitialized_depth"
             ))

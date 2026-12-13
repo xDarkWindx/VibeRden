@@ -72,9 +72,9 @@ pub use published_table::{
 };
 pub use result::{ErrorModule, ResultCode};
 pub use runner::{
-    DEFAULT_QUANTUM_TICKS, DEFAULT_TICKS_PER_STEP, GuestMachine, GuestRunnerEnv, IcacheDrain,
-    MappingPublisher, PendingSvcWriteback, RunReport, RunnerConfig, RunnerError, StopReason,
-    ThreadExecState,
+    DEFAULT_QUANTUM_TICKS, DEFAULT_TICKS_PER_STEP, GuestMachine, GuestRunnerEnv,
+    HeadlessGpuCounters, IcacheDrain, MappingPublisher, PendingSvcWriteback, RunReport,
+    RunnerConfig, RunnerError, StopReason, ThreadExecState,
 };
 pub use scheduler::{KernelScheduler, ThreadCreateParams, WaitSyncOutcome};
 pub use svc::{

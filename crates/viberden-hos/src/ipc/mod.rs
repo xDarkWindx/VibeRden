@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use viberden_hw_spec::PlatformFacts;
 use viberden_memory_model::GuestMemoryAccess;
@@ -19,7 +20,9 @@ use viberden_types::{GuestPAddr, GuestVAddr, Handle, KernelObjectHandle, SlotMap
 use crate::handle_table::{GuestHandle, ResolvedHandle};
 use crate::kernel_objects::{KObject, KSharedMemory};
 use crate::result::ResultCode;
+use crate::runner::HeadlessGpuCounters;
 use crate::services::sd_fs::{MemorySdFs, VirtualSdFs};
+use crate::services::{NvDrvState, ServiceSet, ViState};
 use crate::svc::KernelState;
 
 pub mod domain;
@@ -632,6 +635,11 @@ pub trait IpcBridge {
 
     /// Mutable access to the owned [`ServiceGapReport`].
     fn gaps_mut(&mut self) -> &mut ServiceGapReport;
+
+    /// Returns a live snapshot of headless `vi` / `nvdrv` diagnostic counters.
+    fn gpu_counters(&self) -> HeadlessGpuCounters {
+        HeadlessGpuCounters::default()
+    }
 }
 
 struct RefCountedHandler {
@@ -666,6 +674,8 @@ pub struct IpcRouter {
     sd_fs: Box<dyn VirtualSdFs>,
     hid_shared_memory_paddr: Option<GuestPAddr>,
     time_shared_memory_paddr: Option<GuestPAddr>,
+    vi_state: Option<Arc<Mutex<ViState>>>,
+    nvdrv_state: Option<Arc<Mutex<NvDrvState>>>,
     ipc_buffer_allocs: u64,
     buffer_copy_limit_rejections: u64,
 }
@@ -712,9 +722,18 @@ impl IpcRouter {
             sd_fs,
             hid_shared_memory_paddr: None,
             time_shared_memory_paddr: None,
+            vi_state: None,
+            nvdrv_state: None,
             ipc_buffer_allocs: 0,
             buffer_copy_limit_rejections: 0,
         })
+    }
+
+    /// Attaches shared `vi` and `nvdrv` state handles from `set` so [`IpcBridge::gpu_counters`]
+    /// snapshots live headless GPU/display counters into [`crate::runner::RunReport`].
+    pub fn attach_service_set(&mut self, set: &ServiceSet) {
+        self.vi_state = Some(set.vi_state());
+        self.nvdrv_state = Some(set.nvdrv_state());
     }
 
     /// Configures the guest physical address backing HID shared memory.
@@ -1741,6 +1760,28 @@ impl IpcBridge for IpcRouter {
 
     fn gaps_mut(&mut self) -> &mut ServiceGapReport {
         &mut self.gaps
+    }
+
+    fn gpu_counters(&self) -> HeadlessGpuCounters {
+        let vi_queued_frames = self.vi_state.as_ref().map_or(0, |st| {
+            st.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .total_queued_frames()
+        });
+        let (nvdrv_gpfifo_submits_rejected, nvdrv_gpfifo_entries_rejected) =
+            self.nvdrv_state.as_ref().map_or((0, 0), |st| {
+                let guard = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    guard.gpfifo_submits_rejected(),
+                    guard.gpfifo_entries_rejected(),
+                )
+            });
+        HeadlessGpuCounters {
+            vi_queued_frames,
+            vi_displayed_frames: 0,
+            nvdrv_gpfifo_submits_rejected,
+            nvdrv_gpfifo_entries_rejected,
+        }
     }
 }
 
@@ -4668,5 +4709,71 @@ mod tests {
         );
         assert_eq!(router.live_session_count(), 1);
         assert_eq!(router.live_handler_count(), 1);
+    }
+
+    #[test]
+    fn gpu_counters_reads_live_attached_service_set_snapshots() {
+        let mut router = IpcRouter::new().unwrap();
+        assert_eq!(router.gpu_counters(), HeadlessGpuCounters::default());
+
+        let set = ServiceSet::new();
+        router.attach_service_set(&set);
+        assert_eq!(router.gpu_counters(), HeadlessGpuCounters::default());
+
+        // Queue one frame via ViState::transact_binder and verify live snapshot.
+        let (_, binder_id) = set
+            .vi_state()
+            .lock()
+            .unwrap()
+            .create_stray_layer(crate::services::DEFAULT_DISPLAY_ID)
+            .unwrap();
+        let make_parcel = |body: &[u8]| {
+            let token = "android.gui.IGraphicBufferProducer";
+            let mut data = Vec::new();
+            data.extend_from_slice(&0x100_u32.to_le_bytes());
+            data.extend_from_slice(&u32::try_from(token.len()).unwrap().to_le_bytes());
+            for ch in token.encode_utf16() {
+                data.extend_from_slice(&ch.to_le_bytes());
+            }
+            data.extend_from_slice(&0_u16.to_le_bytes());
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            data.extend_from_slice(body);
+            let mut out = Vec::new();
+            out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+            out.extend_from_slice(&16_u32.to_le_bytes());
+            out.extend_from_slice(&0_u32.to_le_bytes());
+            out.extend_from_slice(&(16_u32 + u32::try_from(data.len()).unwrap()).to_le_bytes());
+            out.extend_from_slice(&data);
+            out
+        };
+        {
+            let vi_arc = set.vi_state();
+            let mut vi = vi_arc.lock().unwrap();
+            let (deq, _) = vi
+                .transact_binder(binder_id, 3, &make_parcel(&[0u8; 20]))
+                .unwrap();
+            let slot = i32::from_le_bytes([deq[16], deq[17], deq[18], deq[19]]);
+            let _ = vi
+                .transact_binder(binder_id, 1, &make_parcel(&slot.to_le_bytes()))
+                .unwrap();
+            let mut q_body = Vec::new();
+            q_body.extend_from_slice(&slot.to_le_bytes());
+            q_body.extend_from_slice(
+                &u32::try_from(crate::services::QUEUE_BUFFER_INPUT_SIZE)
+                    .unwrap()
+                    .to_le_bytes(),
+            );
+            q_body.extend_from_slice(&0_u32.to_le_bytes());
+            q_body.extend_from_slice(&[0u8; crate::services::QUEUE_BUFFER_INPUT_SIZE]);
+            let _ = vi.transact_binder(binder_id, 7, &make_parcel(&q_body));
+        }
+
+        let counters = router.gpu_counters();
+        assert_eq!(counters.vi_queued_frames, 1);
+        assert_eq!(counters.vi_displayed_frames, 0);
+        assert_eq!(counters.nvdrv_gpfifo_submits_rejected, 0);
+        assert_eq!(counters.nvdrv_gpfifo_entries_rejected, 0);
     }
 }

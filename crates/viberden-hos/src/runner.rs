@@ -271,6 +271,23 @@ pub enum StopReason {
     Interrupted(ActiveInterrupts),
 }
 
+/// Headless GPU/display diagnostic counters snapshotted into [`RunReport`].
+///
+/// Surfaces the Phase 1 headless `vi` auto-recycle policy (`vi_displayed_frames == 0` even when
+/// `vi_queued_frames > 0`) and fail-closed `nvdrv` GPFIFO submission rejections so reports never
+/// disguise unexecuted GPU work as displayed frames.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HeadlessGpuCounters {
+    /// Monotonic count of frames queued via `IHOSBinderDriver` (`QueueBuffer`).
+    pub vi_queued_frames: u64,
+    /// Monotonic count of frames actually displayed to a swapchain (`0` in Phase 1 headless mode).
+    pub vi_displayed_frames: u64,
+    /// Monotonic count of rejected `nvdrv` `SubmitGpfifo` calls.
+    pub nvdrv_gpfifo_submits_rejected: u64,
+    /// Monotonic count of rejected GPFIFO entries across failed `SubmitGpfifo` calls.
+    pub nvdrv_gpfifo_entries_rejected: u64,
+}
+
 /// Structured execution summary returned by [`GuestMachine::run_until_stop`].
 #[derive(Debug, Clone)]
 pub struct RunReport {
@@ -288,6 +305,8 @@ pub struct RunReport {
     pub break_events: Vec<BreakEvent>,
     /// Snapshot of deduplicated service/SVC gaps owned by the IPC bridge.
     pub service_gaps: ServiceGapReport,
+    /// Live snapshot of headless `vi` / `nvdrv` diagnostic counters.
+    pub gpu_counters: HeadlessGpuCounters,
 }
 
 /// Per-thread architectural execution state tracked by [`GuestMachine`].
@@ -900,6 +919,7 @@ where
             debug_strings: self.kernel.debug_log().to_vec(),
             break_events: self.kernel.break_events().to_vec(),
             service_gaps: self.ipc.gaps().clone(),
+            gpu_counters: self.ipc.gpu_counters(),
         }
     }
 }

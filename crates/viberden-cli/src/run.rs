@@ -50,7 +50,7 @@ use viberden_hos::scheduler::ThreadCreateParams;
 use viberden_hos::services::hid::HID_SHARED_MEMORY_SIZE;
 use viberden_hos::services::sd_fs::{MemorySdFs, VirtualSdFs};
 use viberden_hos::services::time::TIME_SHARED_MEMORY_SIZE;
-use viberden_hos::services::{ServiceSet, register_default_services};
+use viberden_hos::services::{HEADLESS_BUFFER_QUEUE_MODE, ServiceSet, register_default_services};
 use viberden_hos::svc::{KernelConfig, KernelState, SvcPayload, SvcRequest};
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_hos::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc};
@@ -990,6 +990,7 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
     let time_shmem_image = service_set.clock().encode_shared_memory();
     let mut ipc = IpcRouter::with_registry_and_sd(registry, sd_fs)
         .map_err(|rc| format!("IpcRouter::with_registry_and_sd failed: {rc}"))?;
+    ipc.attach_service_set(&service_set);
     ipc.set_hid_shared_memory_paddr(Some(hid_paddr));
     ipc.set_time_shared_memory_paddr(Some(time_paddr));
 
@@ -1173,7 +1174,7 @@ pub(crate) struct VerifyDivergence {
 #[derive(Debug)]
 pub(crate) enum VerifyOutcome {
     /// Completed with zero architectural or RAM-byte divergences.
-    Matched(RunReport),
+    Matched(Box<RunReport>),
     /// Stopped immediately on the first architectural or RAM-byte divergence.
     Diverged(Box<VerifyDivergence>),
 }
@@ -1553,6 +1554,7 @@ fn build_run_report(
         debug_strings: kernel.debug_log().to_vec(),
         break_events: kernel.break_events().to_vec(),
         service_gaps: ipc.gaps().clone(),
+        gpu_counters: ipc.gpu_counters(),
     }
 }
 
@@ -1951,12 +1953,12 @@ where
         let mut total_steps: u64 = 0;
         loop {
             if total_steps >= max_steps {
-                return Ok(VerifyOutcome::Matched(build_run_report(
+                return Ok(VerifyOutcome::Matched(Box::new(build_run_report(
                     &self.kernel,
                     &self.ipc,
                     StopReason::StepLimitReached,
                     total_steps,
-                )));
+                ))));
             }
 
             let Some((selected_core, next_handle)) =
@@ -1973,12 +1975,12 @@ where
                 } else {
                     StopReason::AllThreadsExited
                 };
-                return Ok(VerifyOutcome::Matched(build_run_report(
+                return Ok(VerifyOutcome::Matched(Box::new(build_run_report(
                     &self.kernel,
                     &self.ipc,
                     reason,
                     total_steps,
-                )));
+                ))));
             };
 
             self.switch_and_apply_writeback(next_handle)?;
@@ -2006,12 +2008,12 @@ where
             }
 
             if let Some(stop_reason) = self.dispatch_verified_halt(halt, next_handle, *ctx)? {
-                return Ok(VerifyOutcome::Matched(build_run_report(
+                return Ok(VerifyOutcome::Matched(Box::new(build_run_report(
                     &self.kernel,
                     &self.ipc,
                     stop_reason,
                     total_steps,
-                )));
+                ))));
             }
 
             if self
@@ -2029,12 +2031,12 @@ where
             }
 
             if total_steps >= max_steps {
-                return Ok(VerifyOutcome::Matched(build_run_report(
+                return Ok(VerifyOutcome::Matched(Box::new(build_run_report(
                     &self.kernel,
                     &self.ipc,
                     StopReason::StepLimitReached,
                     total_steps,
-                )));
+                ))));
             }
         }
     }
@@ -2570,6 +2572,14 @@ fn format_run_report_text(
             entry.triggered_fault_or_break
         );
     }
+    let _ = writeln!(
+        out,
+        "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={}",
+        report.gpu_counters.vi_queued_frames,
+        report.gpu_counters.vi_displayed_frames,
+        report.gpu_counters.nvdrv_gpfifo_submits_rejected,
+        report.gpu_counters.nvdrv_gpfifo_entries_rejected
+    );
     out
 }
 
@@ -2656,27 +2666,38 @@ fn format_run_report_json(
         );
     }
     out.push_str("]}");
+    let _ = write!(
+        out,
+        ",\"gpu_diag\":{{\"vi_mode\":\"{HEADLESS_BUFFER_QUEUE_MODE}\",\"vi_queued_frames\":{},\"vi_displayed_frames\":{},\"nvdrv_gpfifo_submits_rejected\":{},\"nvdrv_gpfifo_entries_rejected\":{}}}",
+        report.gpu_counters.vi_queued_frames,
+        report.gpu_counters.vi_displayed_frames,
+        report.gpu_counters.nvdrv_gpfifo_submits_rejected,
+        report.gpu_counters.nvdrv_gpfifo_entries_rejected
+    );
     if verify_ok {
-        let _ = write!(
-            out,
-            ",\"verify\":{{\"status\":\"ok\",\"compared_steps\":{},\"not_compared\":[",
-            report.total_steps
-        );
-        for (idx, nc) in DEFAULT_NOT_COMPARED.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            let _ = write!(
-                out,
-                "{{\"field\":\"{}\",\"reason\":\"{}\"}}",
-                json_escape(nc.field),
-                json_escape(nc.reason)
-            );
-        }
-        out.push_str("]}");
+        append_json_verify_section(&mut out, report.total_steps);
     }
     out.push_str("}\n");
     out
+}
+
+fn append_json_verify_section(out: &mut String, compared_steps: u64) {
+    let _ = write!(
+        out,
+        ",\"verify\":{{\"status\":\"ok\",\"compared_steps\":{compared_steps},\"not_compared\":["
+    );
+    for (idx, nc) in DEFAULT_NOT_COMPARED.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"field\":\"{}\",\"reason\":\"{}\"}}",
+            json_escape(nc.field),
+            json_escape(nc.reason)
+        );
+    }
+    out.push_str("]}");
 }
 
 /// Executes `viberden-cli run <file.nro> ...` and returns the formatted text or `--json` report
@@ -2777,7 +2798,7 @@ fn run_nro_bytes(
                     )
                 })?;
                 match outcome {
-                    VerifyOutcome::Matched(report) => (report, true),
+                    VerifyOutcome::Matched(report) => (*report, true),
                     VerifyOutcome::Diverged(div) => {
                         return Err(format_divergence_error(resolved, sd_display, &div));
                     }
@@ -5024,6 +5045,12 @@ mod tests {
                 },
             ],
             service_gaps,
+            gpu_counters: viberden_hos::HeadlessGpuCounters {
+                vi_queued_frames: 7,
+                vi_displayed_frames: 0,
+                nvdrv_gpfifo_submits_rejected: 3,
+                nvdrv_gpfifo_entries_rejected: 11,
+            },
         };
         let json = super::format_run_report_json(&resolved, "<memory>", &report, true);
         assert!(json.contains("\"svc_histogram\":{\"0x01\":2,\"0x1e\":5,\"0x27\":1}"));
@@ -5031,10 +5058,16 @@ mod tests {
         assert!(json.contains(&format!(
             "\"break_events\":[{{\"reason\":1,\"address\":2,\"size\":3}},{{\"reason\":4,\"address\":5,\"size\":4,\"payload_u32\":{oom_raw},\"result_code\":\"1-104\"}},{{\"reason\":7,\"address\":8,\"size\":9}}]"
         )));
+        assert!(json.contains(
+            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11}"
+        ));
         let text = super::format_run_report_text(&resolved, "<memory>", &report, true);
         assert!(text.contains(&format!(
             "break[1]: reason=0x4 addr=0x5 size=0x4 payload_u32=0x{oom_raw:08x} result_code=1-104\n"
         )));
+        assert!(text.contains(
+            "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11\n"
+        ));
         assert!(json.contains("\"entries\":[{\"kind\":"));
         assert!(!json.contains("\"entries\":[,"));
         assert!(!json.contains("}{\"kind\":"));

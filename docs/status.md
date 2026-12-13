@@ -4,18 +4,18 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-13 · branch `dev` (base `main` em `d5f069c`, Rodada 2 Waves 1–11 integradas)
+Atualizado: 2026-12-13 · branch `dev` (base `main` em `d5f069c`, Rodada 2 Waves 1–12 integradas)
 
 ---
 
 ## 1. Marco atual e fila
 
-**Marco atual:** **Fase 0 + Etapa 1.0 + Rodada 1 Waves 1–4 promovidas para `main` (`d5f069c`); Rodada 2 Waves 1–10 + Deltas (`70d19b5`..`f0b367c`) aprovadas por unanimidade pelos dois revisores externos (`0 [B]`); Rodada 2 — Wave 11 (`MaxwellCompute` `0xB1C0` fail-closed, `MEM_OP_A..D`, `CLEAR_SURFACE` com scissor e máscara parcial RGBA para cor/ZETA, atributos `constant == true` ignorados, viewport Y-flip com altura negativa, `gpu_diag` com `vk_validation`/`exec_errors`/`last_vk_error` de shader e rejeição de overlap RT0/ZETA) integrada na `dev` — `amberlith-1.31.0.nro` (`graphics`) abriu `deko3d` ao vivo na RTX 5060 Ti e passou 100% da suíte `clear` (7/7 pixel-exato), chegando à tradução do vertex shader real `uam` em `raster`.**
-Próximo marco: **aprovação externa da Wave 11** + **Wave 12** (`viberden-shader`: padding `BRA .` pós-`EXIT` e opcodes reais `uam` para desbloquear `amberlith` `raster` e demais suítes `graphics` na RTX 5060 Ti).
+**Marco atual:** **Fase 0 + Etapa 1.0 + Rodada 1 Waves 1–4 promovidas para `main` (`d5f069c`); Rodada 2 Waves 1–11 + Deltas (`70d19b5`..`9d598ef`) aprovadas por unanimidade pelos dois revisores externos (`0 [B]`); Rodada 2 — Wave 12 (`viberden-shader` padding pós-`EXIT` + saídas de cor tipadas `Float`/`Uint`/`Sint`, tabela `MaxwellRtFormat` com 54 formatos em `viberden-hw-spec`, `clear_color_bits` em `viberden-gpu-core`, alvos multi-bpp + clears/draws inteiros + reuso de contexto `reconfigure_target` `#130 D-Δ10-1` e fail-closed `WINDOW_ORIGIN.flip_y`/`LowerLeft` `FragCoord` `#140 D-Δ11-1` em `viberden-gpu-vk`) integrada na `dev` — `amberlith-1.31.0.nro` (`graphics`) passou ao vivo na RTX 5060 Ti: `clear` 7/7, `format` 68/68 (todos os 60 formatos de cor) e `raster` 10/10 (85/85 PASS), alcançando `intmath` (`F2I.FTZ`).**
+Próximo marco: **aprovação externa da Wave 12** + **Wave 13** (`viberden-shader`: `F2I.FTZ` e opcodes reais `uam` para avançar em `amberlith` `intmath` e demais suítes `graphics` na RTX 5060 Ti).
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Fase 1 — Rodada 2 (Degrau 1A `nxdiag.nro` → 1B `amberlith.nro`)** | **Waves 1–10 + Deltas aprovadas (`f0b367c`); Wave 11 (`f0b367c`..`HEAD`, `amberlith` `clear` 7/7 pixel-exato na RTX 5060 Ti) na `dev` em revisão externa** | Aguardar aprovação da Wave 11 e abrir Wave 12 (`viberden-shader` pós-`EXIT` + `amberlith` `raster` real na RTX 5060 Ti) |
+| **1** | **Fase 1 — Rodada 2 (Degrau 1A `nxdiag.nro` → 1B `amberlith.nro`)** | **Waves 1–11 + Deltas aprovadas (`9d598ef`); Wave 12 (`9d598ef`..`HEAD`, `amberlith` `clear` 7/7 + `format` 68/68 + `raster` 10/10 na RTX 5060 Ti) na `dev` em revisão externa** | Aguardar aprovação da Wave 12 e abrir Wave 13 (`F2I.FTZ` + `amberlith` `intmath` e demais suítes `graphics` na RTX 5060 Ti) |
 | **2** | **Validação física AMD (Windows)** | **Aberto (paralelo, não bloqueia Fase 1 em `exact`)** | Rodar `tools/windows/viberden.ps1 gate -Gpu amd` quando houver GPU AMD disponível; obrigatório pela porta de dois fabricantes antes de qualquer padrão relaxado |
 | **3** | **Fase 2 — Switch 2 (NX2)** | **Após critério de saída da Fase 1** | Famílias não-gráficas de `amberlith-ounce` (NPDM `0x300`, 12 GB, serviços NX2) → Pokopia → Ocarina → FE → Bananza; re-medição de otimizações adiadas (P1–P3, consolidação de pousos, residência/caches) apenas sobre traces representativos (§13.1). *Refs `Vibeden` (8 GB VRAM / `dynarmic-fast`): `8f45ec86` (`GC_V2` ASTC/ImagePool), `77d67f89` (present lazy), `eab623bb` (`EDEN_SIMULATE_VRAM_MIB` + VMA 64 MiB), `5531e8c5` (Fritchii v6.5 JIT).* |
 

@@ -4,18 +4,18 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-13 · branch `dev` (base `main` em `d5f069c`, Rodada 2 Waves 1–5 integradas)
+Atualizado: 2026-12-13 · branch `dev` (base `main` em `d5f069c`, Rodada 2 Waves 1–6 integradas)
 
 ---
 
 ## 1. Marco atual e fila
 
-**Marco atual:** **Fase 0 + Etapa 1.0 + Rodada 1 Waves 1–4 promovidas para `main` (`d5f069c`); Rodada 2 Waves 1–4 + Delta (`70d19b5`, `cfe260e`, `e7dd31e`, `9d5a376`) aprovadas por unanimidade pelos dois revisores externos (`0 [B]`); Degrau 1A (`nxdiag.nro export` -> `report.json` válido com 7/7 categorias) concluído e aprovado; Rodada 2 — Wave 5 (5A: correções CPU Amberlith no `dynarmic-base` + 5B: `FastmemArena` com lastro físico compartilhado, correção do shadow space Win64 SEH e integração no CLI com ~35× de aceleração para ~1,2B IPS) integrada na `dev` (em revisão externa).**
-Próximo marco: **aprovação externa da Wave 5** + **sonda completa de `amberlith-1.31.0.nro`** para abrir a **Wave 6 (Degrau 1B)** (mais polimentos `[D]` registrados da Wave 3/4 Delta).
+**Marco atual:** **Fase 0 + Etapa 1.0 + Rodada 1 Waves 1–4 promovidas para `main` (`d5f069c`); Rodada 2 Waves 1–5 + Delta (`70d19b5`, `cfe260e`, `e7dd31e`, `9d5a376`, `2884816`) aprovadas por unanimidade pelos dois revisores externos (`0 [B]`); Degrau 1A (`nxdiag.nro export` -> `report.json` válido com 7/7 categorias) concluído e aprovado; Rodada 2 — Wave 6 (6A: scheduler HOS multicore + herança de prioridade transitiva + `svcCreateEvent` + gancho periódico VSync; 6B: `vi`/`binder` `GetBufferHistory` + `fsp-srv` + `time*` + `set`/`set:sys` + `apm:sys` + `hid` + VSync 60 Hz) integrada na `dev` (em revisão externa): `amberlith-1.31.0.nro` real avançou de `963/61/67` para `1013 passed / 41 failed / 58 skipped / 0 crashed` (`cpu` 38/38, `sched` 8/8, `display` 7/7, `time` 13/13, `set` 7/7, `svc` 18/22, VSync `60.0000 Hz`, `service_gaps` 77 → 48).**
+Próximo marco: **aprovação externa da Wave 6** + **Wave 7** (`svc` 22/22 + `hid` + `fs-file` + `appletOE` `am-*` + `csrng`/`aoc:u` + executor Maxwell `blit2d`).
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Fase 1 — Rodada 2 (Degrau 1A `nxdiag.nro` → 1B `amberlith.nro`)** | **Waves 1–4 aprovadas; Wave 5 (5A CPU Amberlith + 5B `FastmemArena` compartilhada ~1,2B IPS) na `dev` em revisão externa** | Aguardar aprovação da Wave 5 e executar sonda completa de `amberlith-1.31.0.nro` para abrir a Wave 6 (Degrau 1B) |
+| **1** | **Fase 1 — Rodada 2 (Degrau 1A `nxdiag.nro` → 1B `amberlith.nro`)** | **Waves 1–5 aprovadas; Wave 6 (`amberlith` `1013 passed / 41 failed / 0 crashed`) na `dev` em revisão externa** | Aguardar aprovação da Wave 6 e avançar Wave 7 (`svc`/`hid`/`fs-file` 100%, `appletOE` `am-*`, `csrng`/`aoc:u`, executor Maxwell `blit2d`) |
 | **2** | **Validação física AMD (Windows)** | **Aberto (paralelo, não bloqueia Fase 1 em `exact`)** | Rodar `tools/windows/viberden.ps1 gate -Gpu amd` quando houver GPU AMD disponível; obrigatório pela porta de dois fabricantes antes de qualquer padrão relaxado |
 | **3** | **Fase 2 — Switch 2 (NX2)** | **Após critério de saída da Fase 1** | Famílias não-gráficas de `amberlith-ounce` (NPDM `0x300`, 12 GB, serviços NX2) → Pokopia → Ocarina → FE → Bananza; re-medição de otimizações adiadas (P1–P3, consolidação de pousos, residência/caches) apenas sobre traces representativos (§13.1). *Refs `Vibeden` (8 GB VRAM / `dynarmic-fast`): `8f45ec86` (`GC_V2` ASTC/ImagePool), `77d67f89` (present lazy), `eab623bb` (`EDEN_SIMULATE_VRAM_MIB` + VMA 64 MiB), `5531e8c5` (Fritchii v6.5 JIT).* |
 

@@ -3,7 +3,9 @@
 //! Houses the pure virtual SD card filesystem contract ([`sd_fs`]) shared by `MemorySdFs`
 //! (Layer 1) and `HostSdFs` (Layer 3), and the Horizon OS service implementations.
 
+pub mod aoc;
 pub mod applet;
+pub mod csrng;
 pub mod fsp_srv;
 pub mod hid;
 pub mod nvdrv;
@@ -16,12 +18,16 @@ pub mod vi;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+pub use aoc::{
+    AOC_APPLICATION_RECORD_NOT_FOUND, AOC_MANAGER_COMMANDS, AddOnContentManager, aoc_base_title_id,
+};
 pub use applet::{
     AllSystemAppletProxiesService, AppletNotificationFlags, AppletPerformanceMode, AppletState,
     ApplicationFunctions, ApplicationProxy, ApplicationProxyService, CommonStateGetter,
     DEFAULT_SESSION_ARUID, EmptyAppletSubInterface, FocusHandlingMode, FocusState, OperationMode,
     SelfController, WindowController,
 };
+pub use csrng::{CSRNG_COMMANDS, CsrngService, CsrngState, DEFAULT_CSRNG_SEED};
 pub use fsp_srv::{
     DIRECTORY_ENTRY_SIZE, DIRECTORY_ENTRY_SIZE_OFFSET, DIRECTORY_ENTRY_TYPE_OFFSET,
     DirectoryHandle, FileHandle, FileSystem, FileSystemProxy, MAX_EPHEMERAL_SAVE_DATA_NAMESPACES,
@@ -86,6 +92,7 @@ pub struct ServiceSet {
     nvdrv_state: Arc<Mutex<NvDrvState>>,
     applet_state: Arc<Mutex<AppletState>>,
     apm_state: Arc<Mutex<ApmState>>,
+    csrng_state: Arc<Mutex<CsrngState>>,
     system_settings_state: Arc<Mutex<SystemSettingsState>>,
     firmware: FirmwareVersion,
     serial_number: String,
@@ -115,6 +122,7 @@ impl ServiceSet {
             nvdrv_state: Arc::new(Mutex::new(NvDrvState::new())),
             applet_state,
             apm_state: Arc::new(Mutex::new(ApmState::new())),
+            csrng_state: Arc::new(Mutex::new(CsrngState::new())),
             system_settings_state: Arc::new(Mutex::new(SystemSettingsState::new(
                 ColorSetId::BasicBlack,
             ))),
@@ -233,6 +241,13 @@ impl ServiceSet {
         registry.register("apm:sys", move || {
             Box::new(ApmSysManager::with_state(Arc::clone(&apm_sys_state)))
         })?;
+
+        let csrng_state = Arc::clone(&self.csrng_state);
+        registry.register("csrng", move || {
+            Box::new(CsrngService::with_state(Arc::clone(&csrng_state)))
+        })?;
+
+        registry.register("aoc:u", || Box::new(AddOnContentManager::new()))?;
 
         for permission in [
             ViPermission::User,
@@ -665,8 +680,8 @@ mod tests {
         ));
         let registered_names = [
             "fsp-srv", "set:sys", "set", "time:u", "time:a", "time:s", "appletOE", "appletAE",
-            "hid", "apm", "apm:sys", "vi:u", "vi:s", "vi:m", "nvdrv", "nvdrv:a", "nvdrv:s",
-            "nvdrv:t",
+            "hid", "apm", "apm:sys", "csrng", "aoc:u", "vi:u", "vi:s", "vi:m", "nvdrv", "nvdrv:a",
+            "nvdrv:s", "nvdrv:t",
         ];
         assert_eq!(reg.len(), registered_names.len());
         for name in registered_names {
@@ -715,6 +730,8 @@ mod tests {
             ("apm::IManager", stubs::APM_MANAGER_COMMANDS),
             ("apm::ISession", stubs::APM_SESSION_COMMANDS),
             ("apm:sys::ISystemManager", stubs::APM_SYS_COMMANDS),
+            ("spl::IRandomInterface", csrng::CSRNG_COMMANDS),
+            ("aoc::IAddOnContentManager", aoc::AOC_MANAGER_COMMANDS),
             (
                 "vi::IApplicationRootService",
                 vi::VI_APPLICATION_ROOT_COMMANDS,
@@ -1001,6 +1018,18 @@ mod tests {
                 "apm",
                 "apm::ISession",
                 stubs::APM_SESSION_COMMANDS,
+            ),
+            (
+                Box::new(CsrngService::new()),
+                "csrng",
+                "spl::IRandomInterface",
+                csrng::CSRNG_COMMANDS,
+            ),
+            (
+                Box::new(AddOnContentManager::new()),
+                "aoc:u",
+                "aoc::IAddOnContentManager",
+                aoc::AOC_MANAGER_COMMANDS,
             ),
             (
                 Box::new(ViRootService::with_state(

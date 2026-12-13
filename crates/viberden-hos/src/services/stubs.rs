@@ -394,6 +394,10 @@ pub struct DeclaredServiceEntry {
 /// Single source of truth for [`service_status`] — never duplicated.
 pub const DECLARED_SERVICES: &[DeclaredServiceEntry] = &[
     DeclaredServiceEntry {
+        name: "aoc:u",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
         name: "apm",
         status: ServiceSupportStatus::Implemented,
     },
@@ -416,6 +420,10 @@ pub const DECLARED_SERVICES: &[DeclaredServiceEntry] = &[
     DeclaredServiceEntry {
         name: "clkrst",
         status: ServiceSupportStatus::Unimplemented,
+    },
+    DeclaredServiceEntry {
+        name: "csrng",
+        status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
         name: "fsp-srv",
@@ -774,6 +782,8 @@ mod tests {
             ServiceSupportStatus::Implemented
         );
         assert_eq!(service_status("hid"), ServiceSupportStatus::Implemented);
+        assert_eq!(service_status("aoc:u"), ServiceSupportStatus::Implemented);
+        assert_eq!(service_status("csrng"), ServiceSupportStatus::Implemented);
         assert_eq!(service_status("apm"), ServiceSupportStatus::Implemented);
         assert_eq!(service_status("sm:"), ServiceSupportStatus::Implemented);
         for name in [

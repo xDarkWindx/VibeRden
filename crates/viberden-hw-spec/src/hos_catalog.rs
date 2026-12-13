@@ -182,6 +182,7 @@ const AM_COMMON_STATE_GETTER_CMDS: &[CommandCatalogEntry] = &[
     cmd!(90, "SetPerformanceConfigurationChangedNotification"),
     cmd!(91, "GetCurrentPerformanceConfiguration"),
     cmd!(100, "SetHandlingHomeButtonShortPressedEnabled"),
+    cmd!(300, "GetSettingsPlatformRegion"),
 ];
 
 const AM_DEBUG_FUNCTIONS_CMDS: &[CommandCatalogEntry] = &[
@@ -250,6 +251,40 @@ const AM_LIBRARY_APPLET_CREATOR_CMDS: &[CommandCatalogEntry] = &[
     cmd!(11, "CreateTransferMemoryStorage"),
     cmd!(12, "CreateHandleStorage"),
 ];
+
+const AM_LOCK_ACCESSOR_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(1, "TryLock"),
+    cmd!(2, "Unlock"),
+    cmd!(3, "GetEvent"),
+    cmd!(4, "IsLocked"),
+];
+
+const AM_STORAGE_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "Open"), cmd!(1, "OpenTransferStorage")];
+
+const AM_STORAGE_ACCESSOR_CMDS: &[CommandCatalogEntry] =
+    &[cmd!(0, "GetSize"), cmd!(10, "Write"), cmd!(11, "Read")];
+
+const AOC_MANAGER_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "CountAddOnContentByApplicationId"),
+    cmd!(1, "ListAddOnContentByApplicationId"),
+    cmd!(2, "CountAddOnContent"),
+    cmd!(3, "ListAddOnContent"),
+    cmd!(4, "GetAddOnContentBaseIdByApplicationId"),
+    cmd!(5, "GetAddOnContentBaseId"),
+    cmd!(6, "PrepareAddOnContentByApplicationId"),
+    cmd!(7, "PrepareAddOnContent"),
+    cmd!(8, "GetAddOnContentListChangedEvent"),
+    cmd!(9, "GetAddOnContentLostErrorCode"),
+    cmd!(10, "GetAddOnContentListChangedEventWithProcessId"),
+    cmd!(11, "NotifyMountAddOnContent"),
+    cmd!(12, "NotifyUnmountAddOnContent"),
+    cmd!(13, "IsAddOnContentMountedForDebug"),
+    cmd!(50, "CheckAddOnContentMountStatus"),
+    cmd!(100, "CreateEcPurchasedEventManager"),
+    cmd!(101, "CreatePermanentEcPurchasedEventManager"),
+];
+
+const SPL_RANDOM_INTERFACE_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "GenerateRandomBytes")];
 
 const AM_SELF_CONTROLLER_CMDS: &[CommandCatalogEntry] = &[
     cmd!(0, "Exit"),
@@ -974,6 +1009,11 @@ const VI_SYSTEM_ROOT_SERVICE_CMDS: &[CommandCatalogEntry] = &[
 /// Named HOS services strictly sorted by [`ServiceCatalogEntry::name`].
 pub const SERVICES: &[ServiceCatalogEntry] = &[
     ServiceCatalogEntry {
+        name: "aoc:u",
+        root_interface: "aoc::IAddOnContentManager",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
         name: "apm",
         root_interface: "apm::IManager",
         tipc_interface: None,
@@ -1001,6 +1041,11 @@ pub const SERVICES: &[ServiceCatalogEntry] = &[
     ServiceCatalogEntry {
         name: "clkrst",
         root_interface: "clkrst::IClkrstManager",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "csrng",
+        root_interface: "spl::IRandomInterface",
         tipc_interface: None,
     },
     ServiceCatalogEntry {
@@ -1126,12 +1171,28 @@ pub const INTERFACES: &[InterfaceCatalogEntry] = &[
         commands: AM_LIBRARY_APPLET_CREATOR_CMDS,
     },
     InterfaceCatalogEntry {
+        interface: "am::ILockAccessor",
+        commands: AM_LOCK_ACCESSOR_CMDS,
+    },
+    InterfaceCatalogEntry {
         interface: "am::ISelfController",
         commands: AM_SELF_CONTROLLER_CMDS,
     },
     InterfaceCatalogEntry {
+        interface: "am::IStorage",
+        commands: AM_STORAGE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "am::IStorageAccessor",
+        commands: AM_STORAGE_ACCESSOR_CMDS,
+    },
+    InterfaceCatalogEntry {
         interface: "am::IWindowController",
         commands: AM_WINDOW_CONTROLLER_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "aoc::IAddOnContentManager",
+        commands: AOC_MANAGER_CMDS,
     },
     InterfaceCatalogEntry {
         interface: "apm::IManager",
@@ -1216,6 +1277,10 @@ pub const INTERFACES: &[InterfaceCatalogEntry] = &[
     InterfaceCatalogEntry {
         interface: "sm::IUserInterface::tipc",
         commands: SM_USER_INTERFACE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "spl::IRandomInterface",
+        commands: SPL_RANDOM_INTERFACE_CMDS,
     },
     InterfaceCatalogEntry {
         interface: "spsm::IPowerStateInterface",

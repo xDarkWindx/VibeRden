@@ -30,7 +30,9 @@ use crate::cmd_ops::{
     wait_timeline_semaphore_raw,
 };
 use crate::context_probe::vk_err;
-use crate::maxwell_3d_pool::{MAX_PREFETCH_QUEUE_DEPTH, PipelineCompilePool};
+use crate::maxwell_3d_pool::{
+    DEFAULT_MAX_COMPILED_PIPELINES, MAX_PREFETCH_QUEUE_DEPTH, PipelineCompilePool,
+};
 use crate::maxwell_3d_state::{
     BlendFactor, BlendState, DEPTH_LAYERS, DepthState, Maxwell3dTexture2dUpload,
     MaxwellDepthTarget, MaxwellTexture2d, RasterizerState, STENCIL_LAYERS, StencilState,
@@ -186,11 +188,51 @@ impl Maxwell3dVertexFormat {
     }
 }
 
-/// Single vertex buffer binding descriptor (`binding`, `stride`).
+/// Vertex buffer step rate (`VK_VERTEX_INPUT_RATE_VERTEX` vs `VK_VERTEX_INPUT_RATE_INSTANCE`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Maxwell3dVertexInputRate {
+    #[default]
+    Vertex,
+    Instance,
+}
+
+impl Maxwell3dVertexInputRate {
+    const fn to_vk(self) -> vk::VertexInputRate {
+        match self {
+            Self::Vertex => vk::VertexInputRate::VERTEX,
+            Self::Instance => vk::VertexInputRate::INSTANCE,
+        }
+    }
+}
+
+/// Single vertex buffer binding descriptor (`binding`, `stride`, `input_rate`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Maxwell3dVertexStreamLayout {
     pub binding: u32,
     pub stride: u32,
+    pub input_rate: Maxwell3dVertexInputRate,
+}
+
+impl Maxwell3dVertexStreamLayout {
+    /// Per-vertex stream (`divisor == 0`).
+    #[must_use]
+    pub const fn vertex(binding: u32, stride: u32) -> Self {
+        Self {
+            binding,
+            stride,
+            input_rate: Maxwell3dVertexInputRate::Vertex,
+        }
+    }
+
+    /// Per-instance stream (`divisor == 1`).
+    #[must_use]
+    pub const fn instance(binding: u32, stride: u32) -> Self {
+        Self {
+            binding,
+            stride,
+            input_rate: Maxwell3dVertexInputRate::Instance,
+        }
+    }
 }
 
 /// Single vertex attribute mapping to `viberden-shader` `ALD` `Generic(location)`.
@@ -269,7 +311,7 @@ impl Maxwell3dVertexLayout {
         let streams = if stride == 0 && attributes.is_empty() {
             Vec::new()
         } else {
-            vec![Maxwell3dVertexStreamLayout { binding: 0, stride }]
+            vec![Maxwell3dVertexStreamLayout::vertex(0, stride)]
         };
         Self {
             streams,
@@ -641,6 +683,7 @@ pub struct Maxwell3dSessionConfig {
     pub async_compile: AsyncPipelineCompileMode,
     pub worker_threads: usize,
     pub max_prefetch_queue_depth: usize,
+    pub max_compiled_pipelines: usize,
     pub initial_pipeline_cache: Option<Vec<u8>>,
 }
 
@@ -665,6 +708,7 @@ impl Maxwell3dSessionConfig {
             async_compile: AsyncPipelineCompileMode::from_policy_set(policies),
             worker_threads: 2,
             max_prefetch_queue_depth: MAX_PREFETCH_QUEUE_DEPTH,
+            max_compiled_pipelines: DEFAULT_MAX_COMPILED_PIPELINES,
             initial_pipeline_cache: None,
         }
     }
@@ -1271,7 +1315,7 @@ fn build_graphics_pipeline(
                 vk::VertexInputBindingDescription::default()
                     .binding(s.binding)
                     .stride(s.stride)
-                    .input_rate(vk::VertexInputRate::VERTEX)
+                    .input_rate(s.input_rate.to_vk())
             })
             .collect()
     };
@@ -1373,6 +1417,8 @@ fn validate_vertex_bounds(
     vertex_buffers: &[(u32, &[u8])],
     first_vertex: u32,
     vertex_count: u32,
+    first_instance: u32,
+    instance_count: u32,
 ) -> Res<()> {
     if vertex_count == 0 {
         return Err(E::RecorderStateViolation("draw_zero_vertices"));
@@ -1384,9 +1430,16 @@ fn validate_vertex_bounds(
     let end_v = u64::from(first_vertex)
         .checked_add(u64::from(vertex_count))
         .ok_or_else(oob)?;
+    let end_i = u64::from(first_instance)
+        .checked_add(u64::from(instance_count))
+        .ok_or_else(oob)?;
     for stream in &vertex_layout.streams {
         let bytes = find_vertex_buffer_bytes(vertex_buffers, stream.binding).ok_or_else(oob)?;
-        let required = end_v
+        let end_elem = match stream.input_rate {
+            Maxwell3dVertexInputRate::Vertex => end_v,
+            Maxwell3dVertexInputRate::Instance => end_i,
+        };
+        let required = end_elem
             .checked_mul(u64::from(stream.stride))
             .ok_or_else(oob)?;
         let actual = u64::try_from(bytes.len()).map_err(|_| oob())?;
@@ -1420,6 +1473,10 @@ fn validate_index_bounds(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "indexed vertex bounds check validates both per-vertex and per-instance stream ranges"
+)]
 fn validate_indexed_vertex_bounds(
     vertex_layout: &Maxwell3dVertexLayout,
     vertex_buffers: &[(u32, &[u8])],
@@ -1428,20 +1485,38 @@ fn validate_indexed_vertex_bounds(
     first_index: u32,
     index_count: u32,
     vertex_offset: i32,
+    first_instance: u32,
+    instance_count: u32,
 ) -> Res<()> {
     if vertex_layout.attributes.is_empty() {
         return Ok(());
     }
     let oob = || E::RecorderStateViolation("draw_vertex_buffer_oob");
-    let mut stream_bounds: Vec<(u64, u64)> = Vec::with_capacity(vertex_layout.streams.len());
+    let end_i = u64::from(first_instance)
+        .checked_add(u64::from(instance_count))
+        .ok_or_else(oob)?;
+    let mut vertex_stream_bounds: Vec<(u64, u64)> = Vec::with_capacity(vertex_layout.streams.len());
     for stream in &vertex_layout.streams {
         let bytes = find_vertex_buffer_bytes(vertex_buffers, stream.binding).ok_or_else(oob)?;
         let stride_u64 = u64::from(stream.stride);
         let vb_len_u64 = u64::try_from(bytes.len()).map_err(|_| oob())?;
-        if vb_len_u64 < stride_u64 {
-            return Err(oob());
+        match stream.input_rate {
+            Maxwell3dVertexInputRate::Vertex => {
+                if vb_len_u64 < stride_u64 {
+                    return Err(oob());
+                }
+                vertex_stream_bounds.push((stride_u64, vb_len_u64));
+            }
+            Maxwell3dVertexInputRate::Instance => {
+                let required = end_i.checked_mul(stride_u64).ok_or_else(oob)?;
+                if required > vb_len_u64 {
+                    return Err(oob());
+                }
+            }
         }
-        stream_bounds.push((stride_u64, vb_len_u64));
+    }
+    if vertex_stream_bounds.is_empty() {
+        return Ok(());
     }
     let elem_sz = index_type.byte_size();
     let start_u64 = u64::from(first_index)
@@ -1461,7 +1536,7 @@ fn validate_indexed_vertex_bounds(
             .ok_or_else(oob)?;
         let eff_u64 = u64::try_from(effective).map_err(|_| oob())?;
         let count_u64 = eff_u64.checked_add(1).ok_or_else(oob)?;
-        for &(stride_u64, vb_len_u64) in &stream_bounds {
+        for &(stride_u64, vb_len_u64) in &vertex_stream_bounds {
             let required = count_u64.checked_mul(stride_u64).ok_or_else(oob)?;
             if required > vb_len_u64 {
                 return Err(oob());
@@ -1767,6 +1842,9 @@ pub struct Maxwell3dVkSession {
 impl Maxwell3dVkSession {
     /// Creates a new Maxwell 3D Vulkan session owning `context` and offscreen color + D32 depth targets.
     pub fn new(context: VkHeadlessContext, config: &Maxwell3dSessionConfig) -> Res<Self> {
+        if config.max_compiled_pipelines == 0 {
+            return Err(E::RecorderStateViolation("zero_max_compiled_pipelines"));
+        }
         let device_limits = {
             let (h, _) = dev_handles(&context)?;
             // SAFETY: `h.instance` and `h.physical_device` are live Vulkan handles.
@@ -1804,6 +1882,7 @@ impl Maxwell3dVkSession {
             config.async_compile,
             config.worker_threads,
             config.max_prefetch_queue_depth,
+            config.max_compiled_pipelines,
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -1835,6 +1914,11 @@ impl Maxwell3dVkSession {
     #[must_use]
     pub fn pipeline_cache_hits(&self) -> u64 {
         self.pool.cache_hits()
+    }
+
+    #[must_use]
+    pub fn pipelines_evicted(&self) -> u64 {
+        self.pool.pipelines_evicted()
     }
 
     #[must_use]
@@ -2775,7 +2859,7 @@ impl Maxwell3dVkSession {
                 vertex_count,
                 instance_count,
                 first_vertex,
-                ..
+                first_instance,
             } => {
                 if instance_count == 0 {
                     return Err(E::RecorderStateViolation("draw_zero_instances"));
@@ -2785,6 +2869,8 @@ impl Maxwell3dVkSession {
                     desc.vertex_buffers,
                     first_vertex,
                     vertex_count,
+                    first_instance,
+                    instance_count,
                 )?;
             }
             DrawKind::Indexed {
@@ -2794,7 +2880,7 @@ impl Maxwell3dVkSession {
                 instance_count,
                 first_index,
                 vertex_offset,
-                ..
+                first_instance,
             } => {
                 if instance_count == 0 {
                     return Err(E::RecorderStateViolation("draw_zero_instances"));
@@ -2808,6 +2894,8 @@ impl Maxwell3dVkSession {
                     first_index,
                     index_count,
                     vertex_offset,
+                    first_instance,
+                    instance_count,
                 )?;
             }
         }
@@ -3974,87 +4062,36 @@ mod tests {
         // Valid U16 with negative vertex_offset keeping effective indices in [0..=2].
         let vb48 = vec![0u8; 48];
         let short_vb = vec![0u8; 8];
+        let chk = |vb: &[u8], idx: &[u8], ty, cnt, off| {
+            validate_indexed_vertex_bounds(&layout, &[(0, vb)], idx, ty, 0, cnt, off, 0, 1)
+        };
         assert_eq!(
-            validate_indexed_vertex_bounds(
-                &layout,
-                &[(0, &vb48)],
+            chk(
+                &vb48,
                 &u16_bytes(&[1, 2, 3]),
                 Maxwell3dIndexType::U16,
-                0,
                 3,
                 -1
             ),
             Ok(())
         );
         // index + vertex_offset < 0 (U16 and U32).
-        assert_eq!(
-            validate_indexed_vertex_bounds(
-                &layout,
-                &[(0, &vb48)],
-                &u16_bytes(&[0, 1, 2]),
-                Maxwell3dIndexType::U16,
-                0,
-                3,
-                -1
-            ),
-            Err(VkBackendError::RecorderStateViolation(
-                "draw_vertex_buffer_oob"
-            ))
-        );
-        assert_eq!(
-            validate_indexed_vertex_bounds(
-                &layout,
-                &[(0, &vb48)],
-                &u32_bytes(&[1, 2, 3]),
-                Maxwell3dIndexType::U32,
-                0,
-                3,
-                -2
-            ),
-            Err(VkBackendError::RecorderStateViolation(
-                "draw_vertex_buffer_oob"
-            ))
-        );
-        // Out-of-bounds index (effective index 3 requires 64 bytes, only 48 provided).
-        assert_eq!(
-            validate_indexed_vertex_bounds(
-                &layout,
-                &[(0, &vb48)],
-                &u16_bytes(&[0, 1, 3]),
-                Maxwell3dIndexType::U16,
-                0,
-                3,
-                0
-            ),
-            Err(VkBackendError::RecorderStateViolation(
-                "draw_vertex_buffer_oob"
-            ))
-        );
-        assert_eq!(
-            validate_indexed_vertex_bounds(
-                &layout,
-                &[(0, &vb48)],
-                &u32_bytes(&[0, 1, 3]),
-                Maxwell3dIndexType::U32,
-                0,
-                3,
-                0
-            ),
-            Err(VkBackendError::RecorderStateViolation(
-                "draw_vertex_buffer_oob"
-            ))
-        );
+        for (idx, ty, off) in [
+            (u16_bytes(&[0, 1, 2]), Maxwell3dIndexType::U16, -1),
+            (u32_bytes(&[1, 2, 3]), Maxwell3dIndexType::U32, -2),
+            (u16_bytes(&[0, 1, 3]), Maxwell3dIndexType::U16, 0),
+            (u32_bytes(&[0, 1, 3]), Maxwell3dIndexType::U32, 0),
+        ] {
+            assert_eq!(
+                chk(&vb48, &idx, ty, 3, off),
+                Err(VkBackendError::RecorderStateViolation(
+                    "draw_vertex_buffer_oob"
+                ))
+            );
+        }
         // vertex_data.len() < stride (8 < 16).
         assert_eq!(
-            validate_indexed_vertex_bounds(
-                &layout,
-                &[(0, &short_vb)],
-                &u16_bytes(&[0]),
-                Maxwell3dIndexType::U16,
-                0,
-                1,
-                0
-            ),
+            chk(&short_vb, &u16_bytes(&[0]), Maxwell3dIndexType::U16, 1, 0),
             Err(VkBackendError::RecorderStateViolation(
                 "draw_vertex_buffer_oob"
             ))
@@ -6537,23 +6574,14 @@ mod tests {
         );
         assert_eq!(
             Maxwell3dVertexLayout::single_stream(16, Vec::new()).streams,
-            vec![Maxwell3dVertexStreamLayout {
-                binding: 0,
-                stride: 16
-            }]
+            vec![Maxwell3dVertexStreamLayout::vertex(0, 16)]
         );
 
         // Duplicate stream binding fails closed.
         let dup_stream = Maxwell3dVertexLayout {
             streams: vec![
-                Maxwell3dVertexStreamLayout {
-                    binding: 0,
-                    stride: 8,
-                },
-                Maxwell3dVertexStreamLayout {
-                    binding: 0,
-                    stride: 8,
-                },
+                Maxwell3dVertexStreamLayout::vertex(0, 8),
+                Maxwell3dVertexStreamLayout::vertex(0, 8),
             ],
             attributes: Vec::new(),
         };
@@ -6566,10 +6594,7 @@ mod tests {
 
         // Attribute referencing missing stream fails closed.
         let missing_stream = Maxwell3dVertexLayout {
-            streams: vec![Maxwell3dVertexStreamLayout {
-                binding: 0,
-                stride: 8,
-            }],
+            streams: vec![Maxwell3dVertexStreamLayout::vertex(0, 8)],
             attributes: vec![Maxwell3dVertexAttribute {
                 location: 0,
                 binding: 1,
@@ -6605,10 +6630,7 @@ mod tests {
         let mut lim = test_device_limits();
         lim.max_vertex_input_bindings = 2;
         let oob_binding = Maxwell3dVertexLayout {
-            streams: vec![Maxwell3dVertexStreamLayout {
-                binding: 2,
-                stride: 4,
-            }],
+            streams: vec![Maxwell3dVertexStreamLayout::vertex(2, 4)],
             attributes: vec![Maxwell3dVertexAttribute {
                 location: 0,
                 binding: 2,
@@ -6633,7 +6655,9 @@ mod tests {
                 Maxwell3dIndexType::U16,
                 0,
                 1,
-                0
+                0,
+                0,
+                1,
             ),
             Ok(())
         );
@@ -6700,6 +6724,219 @@ mod tests {
                 "readback_uninitialized_stencil"
             ))
         );
+
+        let report = session.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn unit_w14_vertex_input_rate_and_instance_stream_bounds() {
+        use super::{Maxwell3dVertexInputRate, validate_vertex_bounds};
+        assert_eq!(
+            Maxwell3dVertexInputRate::Vertex.to_vk(),
+            vk::VertexInputRate::VERTEX
+        );
+        assert_eq!(
+            Maxwell3dVertexInputRate::Instance.to_vk(),
+            vk::VertexInputRate::INSTANCE
+        );
+
+        let mixed_layout = Maxwell3dVertexLayout {
+            streams: vec![
+                Maxwell3dVertexStreamLayout::vertex(0, 16),
+                Maxwell3dVertexStreamLayout::instance(1, 4),
+            ],
+            attributes: vec![
+                Maxwell3dVertexAttribute {
+                    location: 0,
+                    binding: 0,
+                    format: Maxwell3dVertexFormat::Float4,
+                    offset: 0,
+                },
+                Maxwell3dVertexAttribute {
+                    location: 1,
+                    binding: 1,
+                    format: Maxwell3dVertexFormat::Unorm8x4,
+                    offset: 0,
+                },
+            ],
+        };
+        let vb_3verts = [0u8; 48];
+        let vb_2insts = [0u8; 8];
+        // 3 vertices + 2 instances (first_instance=0, instance_count=2) fits exactly.
+        assert_eq!(
+            validate_vertex_bounds(
+                &mixed_layout,
+                &[(0, &vb_3verts), (1, &vb_2insts)],
+                0,
+                3,
+                0,
+                2,
+            ),
+            Ok(())
+        );
+        // first_instance=1, instance_count=2 requires 3 instances (12B > 8B) -> OOB.
+        assert_eq!(
+            validate_vertex_bounds(
+                &mixed_layout,
+                &[(0, &vb_3verts), (1, &vb_2insts)],
+                0,
+                3,
+                1,
+                2,
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "draw_vertex_buffer_oob"
+            ))
+        );
+        // Indexed draw with 3 indices [0,1,2] and 2 instances fits (instance stream checked against end_i, not indices).
+        let idx: Vec<u8> = [0u16, 1, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(
+            validate_indexed_vertex_bounds(
+                &mixed_layout,
+                &[(0, &vb_3verts), (1, &vb_2insts)],
+                &idx,
+                Maxwell3dIndexType::U16,
+                0,
+                3,
+                0,
+                0,
+                2,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_indexed_vertex_bounds(
+                &mixed_layout,
+                &[(0, &vb_3verts), (1, &vb_2insts)],
+                &idx,
+                Maxwell3dIndexType::U16,
+                0,
+                3,
+                0,
+                1,
+                2,
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "draw_vertex_buffer_oob"
+            ))
+        );
+        // Instance-only layout in indexed draw succeeds when instance range fits.
+        let inst_only = Maxwell3dVertexLayout {
+            streams: vec![Maxwell3dVertexStreamLayout::instance(0, 4)],
+            attributes: vec![Maxwell3dVertexAttribute {
+                location: 0,
+                binding: 0,
+                format: Maxwell3dVertexFormat::Unorm8x4,
+                offset: 0,
+            }],
+        };
+        assert_eq!(
+            validate_indexed_vertex_bounds(
+                &inst_only,
+                &[(0, &vb_2insts)],
+                &idx,
+                Maxwell3dIndexType::U16,
+                0,
+                3,
+                0,
+                0,
+                2,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn rtx_w14_bounded_pipeline_pool_eviction_and_recompile() {
+        let policies = PolicySet::resolve(&[], None).effective;
+        let ctx_zero = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap();
+        let mut bad_cfg =
+            Maxwell3dSessionConfig::from_policy_set(4, 4, PixelFormat::Rgba8Unorm, &policies);
+        bad_cfg.max_compiled_pipelines = 0;
+        assert!(matches!(
+            Maxwell3dVkSession::new(ctx_zero, &bad_cfg),
+            Err(VkBackendError::RecorderStateViolation(
+                "zero_max_compiled_pipelines"
+            ))
+        ));
+
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+        })
+        .unwrap();
+        let mut cfg =
+            Maxwell3dSessionConfig::from_policy_set(4, 4, PixelFormat::Rgba8Unorm, &policies);
+        cfg.max_compiled_pipelines = 2;
+        let mut session = Maxwell3dVkSession::new(ctx, &cfg).unwrap();
+        session.clear_color([0.0, 0.0, 0.0, 1.0]).unwrap();
+
+        let vs = vs_passthrough_pos();
+        let fs_red = fs_solid_color(1.0, 0.0, 0.0, 1.0);
+        let fs_green = fs_solid_color(0.0, 1.0, 0.0, 1.0);
+        let fs_blue = fs_solid_color(0.0, 0.0, 1.0, 1.0);
+        let layout = pos_only_layout();
+        let verts = fullscreen_triangle_verts();
+        let vbs = [(0, verts.as_slice())];
+        let base_desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs_red,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &vbs,
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
+            scissor: Maxwell3dScissor::full_target(4, 4),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
+        };
+        let desc_green = Maxwell3dDrawDesc {
+            fs_bytecode: &fs_green,
+            ..base_desc
+        };
+        let desc_blue = Maxwell3dDrawDesc {
+            fs_bytecode: &fs_blue,
+            ..base_desc
+        };
+
+        // 1) Compile red & green (cap = 2 -> no eviction yet).
+        session.draw_arrays(&base_desc, 3, 0).unwrap();
+        assert_eq!(session.pool.ready_pipeline_count(), 1);
+        assert_eq!(session.pipelines_evicted(), 0);
+        session.draw_arrays(&desc_green, 3, 0).unwrap();
+        assert_eq!(session.pool.ready_pipeline_count(), 2);
+        assert_eq!(session.pipelines_evicted(), 0);
+
+        // 2) Touch red (LRU hit -> green is now oldest).
+        session.draw_arrays(&base_desc, 3, 0).unwrap();
+        assert_eq!(session.pipeline_cache_hits(), 1);
+        assert_eq!(session.pipelines_evicted(), 0);
+
+        // 3) Compile blue -> evicts green, retains red + blue.
+        session.draw_arrays(&desc_blue, 3, 0).unwrap();
+        assert_eq!(session.pool.ready_pipeline_count(), 2);
+        assert_eq!(session.pipelines_evicted(), 1);
+
+        // 4) Red is still cached (hit); green must recompile and evict blue.
+        session.draw_arrays(&base_desc, 3, 0).unwrap();
+        assert_eq!(session.pipeline_cache_hits(), 2);
+        assert_eq!(session.pipelines_evicted(), 1);
+
+        session.draw_arrays(&desc_green, 3, 0).unwrap();
+        assert_eq!(session.pool.ready_pipeline_count(), 2);
+        assert_eq!(session.pipelines_evicted(), 2);
+        let rgba = session.readback_rgba().unwrap();
+        assert_eq!(pixel_at(&rgba, 4, 2, 2), [0, 255, 0, 255]);
 
         let report = session.finish().unwrap();
         assert_eq!(report.error_count, 0);

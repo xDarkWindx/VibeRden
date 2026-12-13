@@ -30,6 +30,9 @@ const MAX_WORKER_THREADS: usize = 4;
 /// Default hard cap on pending background pipeline prefetch jobs to prevent unbounded memory growth.
 pub const MAX_PREFETCH_QUEUE_DEPTH: usize = 64;
 
+/// Default hard cap on ready compiled Vulkan graphics pipelines retained in [`PipelineCompilePool`].
+pub const DEFAULT_MAX_COMPILED_PIPELINES: usize = 256;
+
 const fn is_prefetch_queue_full(depth: usize, cap: usize) -> bool {
     depth >= cap
 }
@@ -95,17 +98,75 @@ struct QueueState {
     shutdown: bool,
 }
 
+struct CacheState {
+    entries: HashMap<Maxwell3dPipelineKey, CacheEntry>,
+    ready_lru: VecDeque<Maxwell3dPipelineKey>,
+    retired: Vec<Arc<Maxwell3dVkPipeline>>,
+}
+
+impl CacheState {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            ready_lru: VecDeque::new(),
+            retired: Vec::new(),
+        }
+    }
+
+    fn touch_ready(&mut self, key: &Maxwell3dPipelineKey) {
+        if let Some(pos) = self.ready_lru.iter().position(|k| k == key) {
+            self.ready_lru.remove(pos);
+        }
+        self.ready_lru.push_back(key.clone());
+    }
+
+    fn insert_ready_and_evict(
+        &mut self,
+        key: &Maxwell3dPipelineKey,
+        pipe: Arc<Maxwell3dVkPipeline>,
+        max_compiled_pipelines: usize,
+    ) -> (Vec<Maxwell3dVkPipeline>, u64) {
+        self.entries.insert(key.clone(), CacheEntry::Ready(pipe));
+        self.touch_ready(key);
+        let mut to_destroy = Vec::new();
+        let mut evicted = 0u64;
+        while self.ready_lru.len() > max_compiled_pipelines {
+            let Some(oldest) = self.ready_lru.pop_front() else {
+                break;
+            };
+            if let Some(CacheEntry::Ready(old_pipe)) = self.entries.remove(&oldest) {
+                evicted = evicted.saturating_add(1);
+                match Arc::try_unwrap(old_pipe) {
+                    Ok(owned) => to_destroy.push(owned),
+                    Err(still_used) => self.retired.push(still_used),
+                }
+            }
+        }
+        let mut still_retired = Vec::new();
+        for ret in self.retired.drain(..) {
+            match Arc::try_unwrap(ret) {
+                Ok(owned) => to_destroy.push(owned),
+                Err(still_used) => still_retired.push(still_used),
+            }
+        }
+        self.retired = still_retired;
+        (to_destroy, evicted)
+    }
+}
+
 struct PoolShared {
     dev: ash::Device,
     vk_pipeline_cache: vk::PipelineCache,
     device_limits: Maxwell3dDeviceLimits,
     translate_config: TranslateConfig,
     max_queue_depth: usize,
-    cache: Mutex<HashMap<Maxwell3dPipelineKey, CacheEntry>>,
+    max_compiled_pipelines: usize,
+    cache: Mutex<CacheState>,
     queue: Mutex<QueueState>,
     queue_cv: Condvar,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
+    pipelines_evicted: AtomicU64,
     async_prefetches_completed: AtomicU64,
     async_waits_on_inflight: AtomicU64,
     prefetch_queue_full_drops: AtomicU64,
@@ -122,10 +183,18 @@ impl PoolShared {
         match result {
             Ok(pipe) => {
                 let pipe = Arc::new(pipe);
-                {
+                let (to_destroy, evicted) = {
                     let mut guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-                    guard.insert(key.clone(), CacheEntry::Ready(Arc::clone(&pipe)));
+                    guard.insert_ready_and_evict(
+                        key,
+                        Arc::clone(&pipe),
+                        self.max_compiled_pipelines,
+                    )
+                };
+                for old in to_destroy {
+                    old.destroy(&self.dev);
                 }
+                self.pipelines_evicted.fetch_add(evicted, Ordering::Relaxed);
                 slot.complete(Ok(Arc::clone(&pipe)));
                 if is_prefetch {
                     self.async_prefetches_completed
@@ -138,7 +207,7 @@ impl PoolShared {
             Err(err) => {
                 {
                     let mut guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-                    guard.remove(key);
+                    guard.entries.remove(key);
                 }
                 slot.complete(Err(err.clone()));
                 Err(err)
@@ -196,6 +265,10 @@ pub(crate) struct PipelineCompilePool {
 }
 
 impl PipelineCompilePool {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal pool constructor groups Vulkan device, limits, and bounded caps"
+    )]
     pub(crate) fn new(
         dev: ash::Device,
         vk_pipeline_cache: vk::PipelineCache,
@@ -204,14 +277,19 @@ impl PipelineCompilePool {
         mode: AsyncPipelineCompileMode,
         requested_workers: usize,
         max_queue_depth: usize,
+        max_compiled_pipelines: usize,
     ) -> Res<Self> {
+        if max_compiled_pipelines == 0 {
+            return Err(E::RecorderStateViolation("zero_max_compiled_pipelines"));
+        }
         let shared = Arc::new(PoolShared {
             dev,
             vk_pipeline_cache,
             device_limits,
             translate_config,
             max_queue_depth,
-            cache: Mutex::new(HashMap::new()),
+            max_compiled_pipelines,
+            cache: Mutex::new(CacheState::new()),
             queue: Mutex::new(QueueState {
                 jobs: VecDeque::new(),
                 shutdown: false,
@@ -219,6 +297,7 @@ impl PipelineCompilePool {
             queue_cv: Condvar::new(),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
+            pipelines_evicted: AtomicU64::new(0),
             async_prefetches_completed: AtomicU64::new(0),
             async_waits_on_inflight: AtomicU64::new(0),
             prefetch_queue_full_drops: AtomicU64::new(0),
@@ -248,7 +327,7 @@ impl PipelineCompilePool {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
                     for job in unstarted {
-                        cache.remove(&job.key);
+                        cache.entries.remove(&job.key);
                         job.slot.complete(Err(vk_err(
                             "pipeline_pool_shutdown",
                             vk::Result::ERROR_DEVICE_LOST,
@@ -294,6 +373,10 @@ impl PipelineCompilePool {
         self.shared.cache_misses.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn pipelines_evicted(&self) -> u64 {
+        self.shared.pipelines_evicted.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn async_prefetches_completed(&self) -> u64 {
         self.shared
             .async_prefetches_completed
@@ -315,6 +398,7 @@ impl PipelineCompilePool {
             .cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .entries
             .values()
             .filter(|entry| matches!(entry, CacheEntry::Ready(_)))
             .count()
@@ -344,11 +428,13 @@ impl PipelineCompilePool {
                 .cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if guard.contains_key(&key) {
+            if guard.entries.contains_key(&key) {
                 return Ok(());
             }
             let slot = Arc::new(InFlightSlot::new());
-            guard.insert(key.clone(), CacheEntry::InFlight(Arc::clone(&slot)));
+            guard
+                .entries
+                .insert(key.clone(), CacheEntry::InFlight(Arc::clone(&slot)));
             slot
         };
         {
@@ -364,7 +450,7 @@ impl PipelineCompilePool {
                     .cache
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                guard.remove(&key);
+                guard.entries.remove(&key);
                 slot.complete(Err(vk_err(
                     "pipeline_pool_shutdown",
                     vk::Result::ERROR_DEVICE_LOST,
@@ -381,7 +467,7 @@ impl PipelineCompilePool {
                     .cache
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                guard.remove(&key);
+                guard.entries.remove(&key);
                 slot.complete(Err(E::RecorderStateViolation("prefetch_queue_full")));
                 self.shared
                     .prefetch_queue_full_drops
@@ -436,12 +522,18 @@ impl PipelineCompilePool {
                 .cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            match guard.get(&key) {
-                Some(CacheEntry::Ready(pipe)) => Lookup::Ready(Arc::clone(pipe)),
+            match guard.entries.get(&key) {
+                Some(CacheEntry::Ready(pipe)) => {
+                    let pipe = Arc::clone(pipe);
+                    guard.touch_ready(&key);
+                    Lookup::Ready(pipe)
+                }
                 Some(CacheEntry::InFlight(slot)) => Lookup::Wait(Arc::clone(slot)),
                 None => {
                     let slot = Arc::new(InFlightSlot::new());
-                    guard.insert(key.clone(), CacheEntry::InFlight(Arc::clone(&slot)));
+                    guard
+                        .entries
+                        .insert(key.clone(), CacheEntry::InFlight(Arc::clone(&slot)));
                     Lookup::Compile(slot)
                 }
             }
@@ -500,7 +592,7 @@ impl PipelineCompilePool {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             for job in unstarted {
-                cache.remove(&job.key);
+                cache.entries.remove(&job.key);
                 job.slot.complete(Err(vk_err(
                     "pipeline_pool_shutdown",
                     vk::Result::ERROR_DEVICE_LOST,
@@ -521,13 +613,17 @@ impl PipelineCompilePool {
                 .cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            guard
+            guard.ready_lru.clear();
+            let mut pipes: Vec<Arc<Maxwell3dVkPipeline>> = guard
+                .entries
                 .drain()
                 .filter_map(|(_, entry)| match entry {
                     CacheEntry::Ready(pipe) => Some(pipe),
                     CacheEntry::InFlight(_) => None,
                 })
-                .collect()
+                .collect();
+            pipes.append(&mut guard.retired);
+            pipes
         };
         for pipe in ready {
             pipe.destroy(dev);
@@ -537,11 +633,12 @@ impl PipelineCompilePool {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_PREFETCH_QUEUE_DEPTH, is_prefetch_queue_full};
+    use super::{DEFAULT_MAX_COMPILED_PIPELINES, MAX_PREFETCH_QUEUE_DEPTH, is_prefetch_queue_full};
 
     #[test]
     fn prefetch_queue_full_boundary_checks() {
         assert_eq!(MAX_PREFETCH_QUEUE_DEPTH, 64);
+        assert_eq!(DEFAULT_MAX_COMPILED_PIPELINES, 256);
         assert!(!is_prefetch_queue_full(0, 1));
         assert!(is_prefetch_queue_full(1, 1));
         assert!(is_prefetch_queue_full(2, 1));

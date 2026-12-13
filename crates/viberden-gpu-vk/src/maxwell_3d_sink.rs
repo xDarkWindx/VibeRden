@@ -40,8 +40,8 @@ use viberden_types::{ByteLen, GpuVAddr};
 use crate::maxwell_3d::{
     Maxwell3dClearColor, Maxwell3dDrawDesc, Maxwell3dIndexType, Maxwell3dScissor,
     Maxwell3dSessionConfig, Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat,
-    Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession,
-    translate_config_for_rt,
+    Maxwell3dVertexInputRate, Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout,
+    Maxwell3dViewport, Maxwell3dVkSession, translate_config_for_rt,
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthState, FrontFace,
@@ -288,8 +288,9 @@ pub const fn map_maxwell_vertex_format(
 }
 
 /// Translates active Maxwell vertex streams and attributes (`maxwell_3d.h:580-619`) into a
-/// multi-stream [`Maxwell3dVertexLayout`], ignoring disabled `constant` slots and failing closed
-/// on missing streams, non-zero divisors, or unsupported attribute formats.
+/// multi-stream [`Maxwell3dVertexLayout`], ignoring disabled `constant` slots, accepting
+/// `divisor == 0` (`Vertex`) and `divisor == 1` (`Instance`), and failing closed on missing
+/// streams, `divisor > 1`, or unsupported attribute formats.
 pub fn map_maxwell_vertex_layout(
     vertex_streams: &[Maxwell3dVertexStream],
     vertex_attribs: &[Maxwell3dVertexAttrib],
@@ -299,7 +300,7 @@ pub fn map_maxwell_vertex_layout(
     if active.is_empty() {
         return Ok(Maxwell3dVertexLayout::default());
     }
-    let mut stream_strides: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut stream_specs: BTreeMap<u32, (u32, Maxwell3dVertexInputRate)> = BTreeMap::new();
     let mut attributes = Vec::with_capacity(active.len());
     for attr in active {
         let stream = vertex_streams
@@ -308,14 +309,18 @@ pub fn map_maxwell_vertex_layout(
             .ok_or(GpuExecError::UnsupportedOp {
                 op: "maxwell3d_vertex_stream",
             })?;
-        if stream.divisor != 0 {
-            return Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_vertex_divisor",
-            });
-        }
+        let input_rate = match stream.divisor {
+            0 => Maxwell3dVertexInputRate::Vertex,
+            1 => Maxwell3dVertexInputRate::Instance,
+            _ => {
+                return Err(GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_vertex_divisor",
+                });
+            }
+        };
         let format = map_maxwell_vertex_format(attr.format, attr.size, attr.bgra)?;
         let binding = u32::from(stream.index);
-        stream_strides.insert(binding, u32::from(stream.stride));
+        stream_specs.insert(binding, (u32::from(stream.stride), input_rate));
         attributes.push(Maxwell3dVertexAttribute {
             location: u32::from(attr.location),
             binding,
@@ -323,9 +328,15 @@ pub fn map_maxwell_vertex_layout(
             offset: u32::from(attr.offset),
         });
     }
-    let streams = stream_strides
+    let streams = stream_specs
         .into_iter()
-        .map(|(binding, stride)| Maxwell3dVertexStreamLayout { binding, stride })
+        .map(
+            |(binding, (stride, input_rate))| Maxwell3dVertexStreamLayout {
+                binding,
+                stride,
+                input_rate,
+            },
+        )
         .collect();
     Ok(Maxwell3dVertexLayout {
         streams,
@@ -3226,10 +3237,7 @@ mod tests {
         let layout = map_maxwell_vertex_layout(&[stream0], &attribs).unwrap();
         assert_eq!(
             layout.streams,
-            vec![Maxwell3dVertexStreamLayout {
-                binding: 0,
-                stride: 40
-            }]
+            vec![Maxwell3dVertexStreamLayout::vertex(0, 40)]
         );
         assert_eq!(
             layout.attributes,
@@ -3280,10 +3288,7 @@ mod tests {
         let mixed_layout = map_maxwell_vertex_layout(&[stream0], &mixed).unwrap();
         assert_eq!(
             mixed_layout.streams,
-            vec![Maxwell3dVertexStreamLayout {
-                binding: 0,
-                stride: 40
-            }]
+            vec![Maxwell3dVertexStreamLayout::vertex(0, 40)]
         );
         assert_eq!(
             mixed_layout.attributes,
@@ -3295,10 +3300,18 @@ mod tests {
             }]
         );
 
-        // Missing stream, non-zero divisor, bgra on float, unsupported format/size all fail closed.
+        // Missing stream, divisor > 1, bgra on float, unsupported format/size all fail closed;
+        // divisor == 1 maps cleanly to per-instance input rate.
         assert!(map_maxwell_vertex_layout(&[], &attribs).is_err());
+        let mut inst_stream = stream0;
+        inst_stream.divisor = 1;
+        let inst_layout = map_maxwell_vertex_layout(&[inst_stream], &attribs[..1]).unwrap();
+        assert_eq!(
+            inst_layout.streams,
+            vec![Maxwell3dVertexStreamLayout::instance(0, 40)]
+        );
         let mut bad_stream = stream0;
-        bad_stream.divisor = 1;
+        bad_stream.divisor = 2;
         assert_eq!(
             map_maxwell_vertex_layout(&[bad_stream], &attribs),
             Err(GpuExecError::UnsupportedOp {
@@ -9531,6 +9544,129 @@ mod tests {
         let z19_px = bus.read_bytes(zeta_va + (8 + 2) * 8, 8);
         assert_eq!(z19_px[4], 0x5B);
         assert_eq!(&z19_px[5..8], &[0xCC, 0xDD, 0xEE]);
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn rtx_w14_instanced_vertex_stream_divisor_1() {
+        let mut bus = SparseBus::default();
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 9).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: PolicySet::resolve(&[], None).effective,
+            validation: true,
+        });
+
+        let rt_va = 0x0010_0000u64;
+        let prog_va = 0x0030_0000u64;
+        let vb0_va = 0x0040_0000u64;
+        let vb1_va = 0x0041_0000u64;
+        bus.map_zero(rt_va, 8 * 4 * 4);
+
+        // VS: reads stream 0 loc 0 (pos, 0x80) -> gl_Position (0x70),
+        //     reads stream 1 loc 1 (per-instance RGBA color, 0x90) -> varying 0 (0x80).
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF), (1, 0xF)], 0xF, &[(0, 0xF)]),
+            &[
+                enc_ald(0, 0x80, 3),
+                enc_ast(0, 0x70, 3),
+                enc_ald(4, 0x90, 3),
+                enc_ast(4, 0x80, 3),
+                enc_exit(),
+            ],
+        );
+        // FS: interpolates varying 0 (word offsets 0x20..=0x23 -> byte 0x80..0x8C) -> RT0.
+        let fs = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[(0, [PixelImap::Perspective; 4])], 0xF, false),
+            &[
+                enc_ipa(0, 0x20),
+                enc_ipa(1, 0x21),
+                enc_ipa(2, 0x22),
+                enc_ipa(3, 0x23),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(prog_va, &vs);
+        bus.write_bytes(prog_va + 0x400, &fs);
+
+        // Stream 0 (Vertex, stride 16): fullscreen triangle (3 vertices = 48 bytes).
+        let pos_verts: Vec<u8> = [
+            -1.0f32, -1.0, 0.0, 1.0, //
+            3.0, -1.0, 0.0, 1.0, //
+            -1.0, 3.0, 0.0, 1.0, //
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+        // Stream 1 (Instance, divisor = 1, stride 4): 2 per-instance Unorm8x4 colors (8 bytes total < 3*4!).
+        let inst_colors: [u8; 8] = [255, 0, 0, 255, 0, 255, 0, 255];
+        bus.write_bytes(vb0_va, &pos_verts);
+        bus.write_bytes(vb1_va, &inst_colors);
+
+        let mut pb = Vec::new();
+        push_one(&mut pb, 0x0000, 0xB197);
+        push_bind_rt0(&mut pb, rt_va, 8 * 4, 4, 0xD5, 1 << 12);
+        push_bind_viewport(&mut pb, 8, 4);
+        push_programs_and_vb(&mut pb, prog_va, 0, 0x400, vb0_va, pos_verts.len(), 16);
+        // Bind stream 1 as instanced (divisor = 1, stride = 4).
+        let vb1_limit =
+            u32::try_from(vb1_va).unwrap() + u32::try_from(inst_colors.len()).unwrap() - 1;
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VERTEX_STREAMS_BASE + 4,
+            &[(1 << 12) | 4, 0, u32::try_from(vb1_va).unwrap(), 1],
+        );
+        push_inc(
+            &mut pb,
+            maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE + 2,
+            &[0, vb1_limit],
+        );
+        push_one(&mut pb, maxwell3d_reg::VERTEX_STREAM_INSTANCES_BASE + 1, 1);
+        push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        // Attrib 0: stream 0, Float4 (type=7, size=0x01).
+        push_one(
+            &mut pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            (7 << 27) | (0x01 << 21),
+        );
+        // Attrib 1: stream 1, Unorm8x4 (type=2, size=0x0A).
+        push_one(
+            &mut pb,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE + 1,
+            1 | (2 << 27) | (0x0A << 21),
+        );
+        // Instance 0 (DRAW_BEGIN First -> base_instance=0): scissored to left half [0..4, 0..4) -> RED.
+        push_one(&mut pb, maxwell3d_reg::SCISSOR_BASE, 1);
+        push_one(&mut pb, maxwell3d_reg::SCISSOR_BASE + 1, 4 << 16);
+        push_one(&mut pb, maxwell3d_reg::SCISSOR_BASE + 2, 4 << 16);
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+        // Instance 1 (DRAW_BEGIN Subsequent -> base_instance=1): scissored to right half [4..8, 0..4) -> GREEN.
+        push_one(&mut pb, maxwell3d_reg::SCISSOR_BASE + 1, 4 | (8 << 16));
+        push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4 | (1 << 26));
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+        push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+        push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+
+        bus.write_words(0x0050_0000, &pb);
+        exec.submit_gpfifo_with_3d_sink(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(0x0050_0000, pb.len())],
+            &mut bus,
+            &mut sink,
+        )
+        .unwrap();
+
+        assert_eq!(bus.read_bytes(rt_va + (8 + 1) * 4, 4), vec![255, 0, 0, 255]);
+        assert_eq!(bus.read_bytes(rt_va + (8 + 6) * 4, 4), vec![0, 255, 0, 255]);
 
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0);

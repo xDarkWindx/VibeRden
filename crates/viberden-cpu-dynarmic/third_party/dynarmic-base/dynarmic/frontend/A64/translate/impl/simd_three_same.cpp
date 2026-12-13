@@ -122,6 +122,34 @@ bool RoundingShiftLeft(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vm, Vec Vn
     return true;
 }
 
+bool RoundingSaturatingShiftLeft(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd, SignednessSTS sign) {
+    if (size == 0b11 && !Q) {
+        return v.ReservedValue();
+    }
+
+    const size_t esize = 8 << size.ZeroExtend();
+    const size_t datasize = Q ? 128 : 64;
+
+    const IR::U128 operand1 = v.V(datasize, Vn);
+    const IR::U128 operand2 = v.V(datasize, Vm);
+
+    // Left shifts (s8(shift) >= 0) saturate via *QSHL and set QC; right shifts (s8(shift) < 0)
+    // never saturate and round via *RSHL. For Q=0, upper 64 bits are zero and never affect QC.
+    const IR::U128 sat_left = sign == SignednessSTS::Signed
+                                ? v.ir.VectorSignedSaturatedShiftLeft(esize, operand1, operand2)
+                                : v.ir.VectorUnsignedSaturatedShiftLeft(esize, operand1, operand2);
+    const IR::U128 rnd_right = sign == SignednessSTS::Signed
+                                 ? v.ir.VectorRoundingShiftLeftSigned(esize, operand1, operand2)
+                                 : v.ir.VectorRoundingShiftLeftUnsigned(esize, operand1, operand2);
+    const IR::U128 sign_bit = v.ir.VectorBroadcast(esize, v.I(esize, 0x80));
+    const IR::U128 neg_shift_mask = v.ir.VectorEqual(esize, v.ir.VectorAnd(operand2, sign_bit), sign_bit);
+    const IR::U128 result = v.ir.VectorOr(v.ir.VectorAnd(neg_shift_mask, rnd_right),
+                                          v.ir.VectorAndNot(sat_left, neg_shift_mask));
+
+    v.V(datasize, Vd, result);
+    return true;
+}
+
 enum class ComparisonTypeSTS {
     EQ,
     GE,
@@ -834,6 +862,10 @@ bool TranslatorVisitor::SRSHL_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
     return RoundingShiftLeft(*this, Q, size, Vm, Vn, Vd, SignednessSTS::Signed);
 }
 
+bool TranslatorVisitor::SQRSHL_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+    return RoundingSaturatingShiftLeft(*this, Q, size, Vm, Vn, Vd, SignednessSTS::Signed);
+}
+
 bool TranslatorVisitor::SSHL_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
     if (size == 0b11 && !Q) {
         return ReservedValue();
@@ -856,6 +888,10 @@ bool TranslatorVisitor::UQSHL_reg_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd)
 
 bool TranslatorVisitor::URSHL_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
     return RoundingShiftLeft(*this, Q, size, Vm, Vn, Vd, SignednessSTS::Unsigned);
+}
+
+bool TranslatorVisitor::UQRSHL_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+    return RoundingSaturatingShiftLeft(*this, Q, size, Vm, Vn, Vd, SignednessSTS::Unsigned);
 }
 
 bool TranslatorVisitor::USHL_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {

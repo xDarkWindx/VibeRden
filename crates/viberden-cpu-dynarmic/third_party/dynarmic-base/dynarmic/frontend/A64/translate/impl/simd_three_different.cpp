@@ -237,6 +237,94 @@ bool TranslatorVisitor::USUBL(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
     return LongOperation(*this, Q, size, Vm, Vn, Vd, LongOperationBehavior::Subtraction, SignednessSTD::Unsigned);
 }
 
+namespace {
+// ARMv8-A SQDMLAL/SQDMLSL saturates the doubled product (2 * a * b) to 2*esize bits first,
+// then performs saturating add/sub with the accumulator (setting FPSR.QC if either saturates).
+IR::U128 SignedSaturatedDoublingMultiplyAccumulateLong(TranslatorVisitor& v, size_t esize, IR::U128 acc, IR::U128 op1, IR::U128 op2, bool sub) {
+    const IR::U128 product = v.ir.VectorSignedSaturatedDoublingMultiplyLong(esize, op1, op2);
+    return sub ? v.ir.VectorSignedSaturatedSub(2 * esize, acc, product)
+               : v.ir.VectorSignedSaturatedAdd(2 * esize, acc, product);
+}
+}  // Anonymous namespace
+
+bool TranslatorVisitor::SQDMLAL_vec_1(Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+    if (size == 0b00 || size == 0b11) {
+        return ReservedValue();
+    }
+
+    const size_t esize = 8 << size.ZeroExtend();
+    const IR::U128 operand1 = ir.ZeroExtendToQuad(V_scalar(esize, Vn));
+    const IR::U128 operand2 = ir.ZeroExtendToQuad(V_scalar(esize, Vm));
+    const IR::U128 acc = ir.ZeroExtendToQuad(V_scalar(2 * esize, Vd));
+    const IR::U128 result = SignedSaturatedDoublingMultiplyAccumulateLong(*this, esize, acc, operand1, operand2, false);
+
+    V(128, Vd, result);
+    return true;
+}
+
+bool TranslatorVisitor::SQDMLSL_vec_1(Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+    if (size == 0b00 || size == 0b11) {
+        return ReservedValue();
+    }
+
+    const size_t esize = 8 << size.ZeroExtend();
+    const IR::U128 operand1 = ir.ZeroExtendToQuad(V_scalar(esize, Vn));
+    const IR::U128 operand2 = ir.ZeroExtendToQuad(V_scalar(esize, Vm));
+    const IR::U128 acc = ir.ZeroExtendToQuad(V_scalar(2 * esize, Vd));
+    const IR::U128 result = SignedSaturatedDoublingMultiplyAccumulateLong(*this, esize, acc, operand1, operand2, true);
+
+    V(128, Vd, result);
+    return true;
+}
+
+bool TranslatorVisitor::SQDMULL_vec_1(Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+    if (size == 0b00 || size == 0b11) {
+        return ReservedValue();
+    }
+
+    const size_t esize = 8 << size.ZeroExtend();
+    const IR::U128 operand1 = ir.ZeroExtendToQuad(V_scalar(esize, Vn));
+    const IR::U128 operand2 = ir.ZeroExtendToQuad(V_scalar(esize, Vm));
+    const IR::U128 result = ir.VectorSignedSaturatedDoublingMultiplyLong(esize, operand1, operand2);
+
+    V(128, Vd, result);
+    return true;
+}
+
+bool TranslatorVisitor::SQDMLAL_vec_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+    if (size == 0b00 || size == 0b11) {
+        return ReservedValue();
+    }
+
+    const size_t esize = 8 << size.ZeroExtend();
+    const size_t part = Q ? 1 : 0;
+
+    const IR::U128 operand1 = Vpart(64, Vn, part);
+    const IR::U128 operand2 = Vpart(64, Vm, part);
+    const IR::U128 acc = V(128, Vd);
+    const IR::U128 result = SignedSaturatedDoublingMultiplyAccumulateLong(*this, esize, acc, operand1, operand2, false);
+
+    V(128, Vd, result);
+    return true;
+}
+
+bool TranslatorVisitor::SQDMLSL_vec_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
+    if (size == 0b00 || size == 0b11) {
+        return ReservedValue();
+    }
+
+    const size_t esize = 8 << size.ZeroExtend();
+    const size_t part = Q ? 1 : 0;
+
+    const IR::U128 operand1 = Vpart(64, Vn, part);
+    const IR::U128 operand2 = Vpart(64, Vm, part);
+    const IR::U128 acc = V(128, Vd);
+    const IR::U128 result = SignedSaturatedDoublingMultiplyAccumulateLong(*this, esize, acc, operand1, operand2, true);
+
+    V(128, Vd, result);
+    return true;
+}
+
 bool TranslatorVisitor::SQDMULL_vec_2(bool Q, Imm<2> size, Vec Vm, Vec Vn, Vec Vd) {
     if (size == 0b00 || size == 0b11) {
         return ReservedValue();

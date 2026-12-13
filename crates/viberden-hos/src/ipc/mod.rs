@@ -428,17 +428,7 @@ impl IpcContext<'_> {
         req: &IpcRequest<'_>,
     ) {
         self.gap_recorded_this_call = true;
-        let summary = IpcWireSummary::capture(
-            req.is_tipc,
-            req.raw_in,
-            req.buffers_x.len(),
-            req.buffers_a.len(),
-            req.buffer_b_lens.len(),
-            0,
-            req.buffer_c_lens.len(),
-            req.copy_handles.len(),
-            req.move_handles.len(),
-        );
+        let summary = capture_wire_summary(req);
         let _ = self.gaps.record(
             ServiceGapKey {
                 service_name: self.current_service_name.to_owned(),
@@ -446,6 +436,44 @@ impl IpcContext<'_> {
                 gap_kind: ServiceGapKind::UnimplementedCommand,
             },
             Some(interface),
+            Some(summary),
+        );
+    }
+
+    /// Records an [`ServiceGapKind::UnknownNvdrvIoctl`] gap for `device_path` and `raw_ioctl`
+    /// while preserving `gap_recorded_this_call = true` so `dispatch_service_call` does not clear
+    /// the causal pointer when the outer CMIF reply returns `ResultCode::SUCCESS`.
+    pub fn record_unknown_nvdrv_ioctl(
+        &mut self,
+        device_path: &str,
+        raw_ioctl: u32,
+        req: &IpcRequest<'_>,
+    ) {
+        self.gap_recorded_this_call = true;
+        let summary = capture_wire_summary(req);
+        let _ = self.gaps.record(
+            ServiceGapKey {
+                service_name: format!("{}:{device_path}", self.current_service_name),
+                cmd_id: raw_ioctl,
+                gap_kind: ServiceGapKind::UnknownNvdrvIoctl,
+            },
+            None,
+            Some(summary),
+        );
+    }
+
+    /// Records an unimplemented `IHOSBinderDriver` parcel transaction code while preserving
+    /// `gap_recorded_this_call = true` across CMIF `ResultCode::SUCCESS` responses.
+    pub fn record_binder_unimplemented(&mut self, code: u32, req: &IpcRequest<'_>) {
+        self.gap_recorded_this_call = true;
+        let summary = capture_wire_summary(req);
+        let _ = self.gaps.record(
+            ServiceGapKey {
+                service_name: format!("{}:binder", self.current_service_name),
+                cmd_id: code,
+                gap_kind: ServiceGapKind::UnimplementedCommand,
+            },
+            None,
             Some(summary),
         );
     }
@@ -506,6 +534,20 @@ impl IpcContext<'_> {
     pub(crate) fn unregister_service(&mut self, name: &str) -> Result<(), ResultCode> {
         self.registry.unregister(name)
     }
+}
+
+fn capture_wire_summary(req: &IpcRequest<'_>) -> IpcWireSummary {
+    IpcWireSummary::capture(
+        req.is_tipc,
+        req.raw_in,
+        req.buffers_x.len(),
+        req.buffers_a.len(),
+        req.buffer_b_lens.len(),
+        0,
+        req.buffer_c_lens.len(),
+        req.copy_handles.len(),
+        req.move_handles.len(),
+    )
 }
 
 /// Output of Step 1 ([`IpcRouter::step1_precopy`]) executed outside `KernelLock`.

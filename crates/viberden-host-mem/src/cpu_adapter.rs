@@ -350,10 +350,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> CpuEnv for HostCpuMemoryAdapt
     }
 
     fn clear_exclusive(&mut self) {
-        self.guard
-            .host()
-            .exclusive_monitor()
-            .clear_processor(self.core_id);
+        self.guard.host().clear_exclusive(self.core_id);
     }
 
     fn data_cache_op(&mut self, op: DataCacheOp, addr: GuestVAddr) -> Result<(), CpuMemoryFault> {

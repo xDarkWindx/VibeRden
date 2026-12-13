@@ -1614,10 +1614,11 @@ fn exclusive_64b_granule_invalidation_across_all_writers() {
         len: ByteLen::new(4),
         perms: GuestPagePerms::READ_WRITE,
     }];
-    let _: Result<bool, ()> = mon.commit_segments_with_lock(1, &probe_seg, || {
-        assert!(!mon.try_lock_is_free());
-        Ok(false)
-    });
+    let _: Result<(bool, Vec<PageIndex>), ()> =
+        mon.commit_segments_with_lock(1, &probe_seg, || {
+            assert!(!mon.try_lock_is_free());
+            Ok(false)
+        });
     assert!(mon.try_lock_is_free());
 
     let host = HostMemory::new(
@@ -1657,7 +1658,7 @@ fn exclusive_64b_granule_invalidation_across_all_writers() {
         len: ByteLen::new(4),
         perms: GuestPagePerms::READ_WRITE,
     }];
-    let _: Result<bool, ()> =
+    let _: Result<(bool, Vec<PageIndex>), ()> =
         host.exclusive_monitor()
             .commit_segments_with_lock(0, &host_probe_seg, || {
                 assert!(!host.try_lock_exclusive_free());
@@ -2508,7 +2509,7 @@ fn d6_exclusive_monitor_poison_errors_counter() {
 
     assert_eq!(
         monitor.commit_segments_with_lock(0, &[seg], || Ok::<bool, ()>(true)),
-        Ok(false)
+        Ok((false, Vec::new()))
     );
     assert_eq!(monitor.poison_errors(), 4);
 
@@ -5565,6 +5566,423 @@ fn w5b_shared_fastmem_remap_eligibility_and_exclusive_disarm() {
 
     let _ = host.drain_write_log(|_| ControlFlow::Continue(()));
     host.unregister_writer(cpu).unwrap();
+    host.begin_shutdown();
+    host.drain_and_close();
+}
+
+/// `#84 [B1]`: `PhysicalExclusiveMonitor` lock-free `active_count`, `granule_to_guest_page`,
+/// returning-prev/cleared helpers, deduplication, and `snapshot_reserved_pages`.
+#[test]
+fn w5d_exclusive_monitor_active_count_granule_pages_and_returning_helpers() {
+    let mon = PhysicalExclusiveMonitor::new(4);
+    assert!(!mon.has_active_reservations());
+    assert_eq!(mon.active_count(), 0);
+    assert_eq!(mon.snapshot_reserved_pages(), Vec::new());
+    assert_eq!(mon.clear_core_returning_prev(0), None);
+    assert_eq!(
+        mon.invalidate_physical_range_returning_cleared(GuestPAddr::new(0x1000), ByteLen::new(64)),
+        Vec::new()
+    );
+    mon.clear_all();
+    assert_eq!(mon.active_count(), 0);
+
+    // `granule_to_guest_page` maps 64-byte granule indices to 4 KiB physical pages.
+    assert_eq!(
+        PhysicalExclusiveMonitor::granule_to_guest_page(0),
+        PageIndex::new(0)
+    );
+    assert_eq!(
+        PhysicalExclusiveMonitor::granule_to_guest_page(63),
+        PageIndex::new(0)
+    );
+    assert_eq!(
+        PhysicalExclusiveMonitor::granule_to_guest_page(64),
+        PageIndex::new(1)
+    );
+    assert_eq!(
+        PhysicalExclusiveMonitor::granule_to_guest_page(
+            PhysicalExclusiveMonitor::granule_for_paddr(GuestPAddr::new(0x2040))
+        ),
+        PageIndex::new(2)
+    );
+
+    // Marking core 0 transitions active_count 0 -> 1; replacing on core 0 keeps active_count == 1
+    // and returns the previous 4 KiB page.
+    assert_eq!(
+        mon.mark_granule_returning_prev(0, GuestPAddr::new(0x1000)),
+        Some(None)
+    );
+    assert!(mon.has_active_reservations());
+    assert_eq!(mon.active_count(), 1);
+    assert_eq!(
+        mon.mark_granule_returning_prev(0, GuestPAddr::new(0x2080)),
+        Some(Some(PageIndex::new(1)))
+    );
+    assert_eq!(mon.active_count(), 1);
+    assert_eq!(
+        mon.mark_granule_returning_prev(99, GuestPAddr::new(0)),
+        None
+    );
+    assert_eq!(mon.active_count(), 1);
+
+    // Core 1 reserves another granule on the SAME page (page 2): active_count == 2, snapshot dedups.
+    assert_eq!(
+        mon.mark_granule_returning_prev(1, GuestPAddr::new(0x20C0)),
+        Some(None)
+    );
+    assert_eq!(mon.active_count(), 2);
+    assert_eq!(mon.snapshot_reserved_pages(), vec![PageIndex::new(2)]);
+
+    // Invalidating both granules on page 2 returns deduplicated `[PageIndex::new(2)]` and drops
+    // `active_count` back to 0.
+    assert_eq!(
+        mon.invalidate_physical_range_returning_cleared(GuestPAddr::new(0x2080), ByteLen::new(128)),
+        vec![PageIndex::new(2)]
+    );
+    assert!(!mon.has_active_reservations());
+    assert_eq!(mon.active_count(), 0);
+    assert_eq!(mon.snapshot_reserved_pages(), Vec::new());
+
+    // `check_and_clear_on_commit` updates `active_count` on both mismatch fail and valid commit.
+    assert!(mon.mark_granule(0, GuestPAddr::new(0x1000)));
+    assert!(mon.mark_granule(1, GuestPAddr::new(0x1000)));
+    assert_eq!(mon.active_count(), 2);
+    assert!(!mon.check_and_clear_on_commit(0, GuestPAddr::new(0x2000), ByteLen::new(4)));
+    assert_eq!(mon.active_count(), 1);
+    assert!(mon.mark_granule(0, GuestPAddr::new(0x1000)));
+    assert_eq!(mon.active_count(), 2);
+    assert!(mon.check_and_clear_on_commit(0, GuestPAddr::new(0x1000), ByteLen::new(4)));
+    assert_eq!(mon.active_count(), 0);
+
+    // `commit_segments_with_lock`: mismatch fail clears local core's old page; commit clears local
+    // + overlapping remote core's page.
+    assert!(mon.mark_granule(0, GuestPAddr::new(0x1000)));
+    assert!(mon.mark_granule(1, GuestPAddr::new(0x3000)));
+    let seg_page3 = [crate::GuestMappedSegment {
+        paddr: GuestPAddr::new(0x3000),
+        len: ByteLen::new(4),
+        perms: GuestPagePerms::READ_WRITE,
+    }];
+    let res: Result<(bool, Vec<PageIndex>), ()> =
+        mon.commit_segments_with_lock(0, &seg_page3, || Ok(true));
+    assert_eq!(res, Ok((false, vec![PageIndex::new(1)])));
+    assert_eq!(mon.active_count(), 1);
+
+    assert!(mon.mark_granule(0, GuestPAddr::new(0x3000)));
+    assert_eq!(mon.active_count(), 2);
+    let res_commit: Result<(bool, Vec<PageIndex>), ()> =
+        mon.commit_segments_with_lock(0, &seg_page3, || Ok(true));
+    assert_eq!(res_commit, Ok((true, vec![PageIndex::new(3)])));
+    assert_eq!(mon.active_count(), 0);
+
+    // `clear_core_returning_prev` and `clear_all` maintain `active_count`.
+    assert!(mon.mark_granule(0, GuestPAddr::new(0x1000)));
+    assert!(mon.mark_granule(1, GuestPAddr::new(0x2000)));
+    assert_eq!(mon.active_count(), 2);
+    assert_eq!(mon.clear_core_returning_prev(0), Some(PageIndex::new(1)));
+    assert_eq!(mon.active_count(), 1);
+    assert_eq!(mon.clear_core_returning_prev(0), None);
+    assert_eq!(mon.active_count(), 1);
+    mon.clear_all();
+    assert_eq!(mon.active_count(), 0);
+}
+
+/// `#84 [B1]`: Exclusive reservation fastmem write-watch arms `ReadOnly` across primary and alias
+/// VAs, caps newly mapped aliases and reprotects while reserved, preserves `ReadOnly` across
+/// `Armed -> Quiet` while reserved, and restores `ReadWrite` on commit, fail, `clear_exclusive`,
+/// page switch, and all physical invalidation paths.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Exercises the full shared-fastmem exclusive write-watch lifecycle across aliases, reprotects, Armed->Quiet, and every invalidation path."
+)]
+#[test]
+fn w5d_shared_fastmem_exclusive_write_watch_aliases_reprotect_armed_and_restoration() {
+    let hp = probe_host_page_size().unwrap();
+    let gran = probe_allocation_granularity().unwrap();
+    let arena_bits = gran.trailing_zeros() + 3;
+    let dram_bytes = ByteLen::new(gran.saturating_mul(2));
+    let (dev_mem, arena) =
+        DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, arena_bits).unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes,
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::with_fastmem(
+        cfg,
+        dev_mem,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap();
+    let w0 = WriterId::CpuCore(0);
+    let w1 = WriterId::CpuCore(1);
+    let hle = WriterId::HleService(0);
+    host.register_writer(w0).unwrap();
+    host.register_writer(w1).unwrap();
+    host.register_writer(hle).unwrap();
+
+    let pa0 = GuestPAddr::new(0);
+    let pa1 = GuestPAddr::new(gran);
+    let va_primary = GuestVAddr::new(gran);
+    let va_alias1 = GuestVAddr::new(gran.saturating_mul(2));
+    let va_alias2 = GuestVAddr::new(gran.saturating_mul(3));
+    let va_other = GuestVAddr::new(gran.saturating_mul(4));
+
+    let map_gran = |va: GuestVAddr, pa: GuestPAddr, perms: GuestPagePerms, epoch: u64| {
+        host.apply_va_backing_change(
+            &[(pa, ByteLen::new(gran))],
+            &[VaBackingUpdate {
+                va_start: va,
+                len: ByteLen::new(gran),
+                mapping: Some((pa, perms)),
+            }],
+            MappingEpoch::new(epoch),
+            |tr| tr.prepare_map_pages(va, pa, gran / GUEST_PAGE_SIZE, perms),
+            |_, prep| {
+                let _ = prep.commit();
+            },
+        )
+        .unwrap();
+    };
+
+    map_gran(va_primary, pa0, GuestPagePerms::READ_WRITE, 1);
+    map_gran(va_alias1, pa0, GuestPagePerms::READ_WRITE, 2);
+    map_gran(va_other, pa1, GuestPagePerms::READ_WRITE, 3);
+
+    let assert_prot = |va: GuestVAddr, expected: VmProtect| {
+        if let Some(actual) = arena.query_os_protect_for_test(va.get()) {
+            assert_eq!(actual, expected, "unexpected OS protect at {va:?}");
+        }
+    };
+
+    assert_prot(va_primary, VmProtect::ReadWrite);
+    assert_prot(va_alias1, VmProtect::ReadWrite);
+    assert_prot(va_other, VmProtect::ReadWrite);
+
+    let mut cpu0 = HostCpuMemoryAdapter::new(&host, 0, 1000, 19_200_000).unwrap();
+    let mut cpu1 = HostCpuMemoryAdapter::new(&host, 1, 1000, 19_200_000).unwrap();
+
+    // 1. Zero-reservation fast-path on `clear_exclusive`: zero protection updates.
+    let updates_before = host.counters().fastmem_protection_updates;
+    cpu0.clear_exclusive();
+    assert_eq!(host.counters().fastmem_protection_updates, updates_before);
+
+    // 2. `read_exclusive` arms `ReadOnly` on BOTH primary VA and alias VA, leaving `va_other` RW.
+    let v = cpu0.read_exclusive_u32(va_primary).unwrap();
+    assert_eq!(v, 0);
+    assert_prot(va_primary, VmProtect::ReadOnly);
+    assert_prot(va_alias1, VmProtect::ReadOnly);
+    assert_prot(va_other, VmProtect::ReadWrite);
+
+    // 3. Mapping a NEW alias (`va_alias2 -> pa0`) while reserved MUST cap it to `ReadOnly`!
+    map_gran(va_alias2, pa0, GuestPagePerms::READ_WRITE, 4);
+    assert_prot(va_alias2, VmProtect::ReadOnly);
+
+    // 4. Reprotecting `va_primary` to `READ_WRITE` while reserved MUST stay capped at `ReadOnly`!
+    map_gran(va_primary, pa0, GuestPagePerms::READ_WRITE, 5);
+    assert_prot(va_primary, VmProtect::ReadOnly);
+
+    // 5. `clear_exclusive` restores `ReadWrite` on primary + both aliases.
+    cpu0.clear_exclusive();
+    assert_prot(va_primary, VmProtect::ReadWrite);
+    assert_prot(va_alias1, VmProtect::ReadWrite);
+    assert_prot(va_alias2, VmProtect::ReadWrite);
+
+    // 6. `write_exclusive` commit (`Ok(true)`) restores `ReadWrite` on primary + aliases.
+    let v = cpu0.read_exclusive_u32(va_primary).unwrap();
+    assert_prot(va_primary, VmProtect::ReadOnly);
+    assert_prot(va_alias1, VmProtect::ReadOnly);
+    assert!(cpu0.write_exclusive_u32(va_primary, 42, v).unwrap());
+    assert_prot(va_primary, VmProtect::ReadWrite);
+    assert_prot(va_alias1, VmProtect::ReadWrite);
+
+    // 7. `write_exclusive` fail (`Ok(false)` via expected mismatch) restores `ReadWrite`!
+    let _ = cpu0.read_exclusive_u32(va_primary).unwrap();
+    assert_prot(va_primary, VmProtect::ReadOnly);
+    assert!(!cpu0.write_exclusive_u32(va_primary, 99, 0xDEAD).unwrap());
+    assert_prot(va_primary, VmProtect::ReadWrite);
+    assert_prot(va_alias1, VmProtect::ReadWrite);
+
+    // 8. Switching core 0's reservation to `va_other` restores `va_primary` to RW and arms `va_other`.
+    let _ = cpu0.read_exclusive_u32(va_primary).unwrap();
+    assert_prot(va_primary, VmProtect::ReadOnly);
+    assert_prot(va_other, VmProtect::ReadWrite);
+    let _ = cpu0.read_exclusive_u32(va_other).unwrap();
+    assert_prot(va_primary, VmProtect::ReadWrite);
+    assert_prot(va_alias1, VmProtect::ReadWrite);
+    assert_prot(va_other, VmProtect::ReadOnly);
+    cpu0.clear_exclusive();
+    assert_prot(va_other, VmProtect::ReadWrite);
+
+    // 9. Multi-core reservations on different 64B granules of the SAME 4 KiB page + `Armed -> Quiet`:
+    //    Arm ledger on `pa0`, reserve granule 0 on core 0 and granule 1 on core 1.
+    //    Write to granule 2 (`+128`) triggers `Armed -> Quiet`, but page MUST remain `ReadOnly`
+    //    while core 0 and core 1 still hold reservations!
+    host.with_ledger_mut(|l| {
+        l.watch_write_ranges(
+            ResourceOwner::Buffer(make_buffer_handle(84)),
+            &[(pa0, ByteLen::new(GUEST_PAGE_SIZE))],
+        )
+    })
+    .unwrap()
+    .unwrap();
+    let _ = cpu0.read_exclusive_u32(va_primary).unwrap();
+    let _ = cpu1
+        .read_exclusive_u32(GuestVAddr::new(va_primary.get() + 64))
+        .unwrap();
+    assert_prot(va_primary, VmProtect::ReadOnly);
+    cpu1.write_u32(GuestVAddr::new(va_primary.get() + 128), 7)
+        .unwrap();
+    // Ledger is now Quiet, but both reservations are still active -> stays ReadOnly!
+    assert_prot(va_primary, VmProtect::ReadOnly);
+    assert_prot(va_alias1, VmProtect::ReadOnly);
+    // Clear core 0 -> core 1 still holds a reservation on pa0 -> stays ReadOnly!
+    cpu0.clear_exclusive();
+    assert_prot(va_primary, VmProtect::ReadOnly);
+    // Invalidating write via `write_u32` on granule 1 clears core 1 -> restores ReadWrite!
+    cpu0.write_u32(GuestVAddr::new(va_primary.get() + 64), 8)
+        .unwrap();
+    assert_prot(va_primary, VmProtect::ReadWrite);
+    assert_prot(va_alias1, VmProtect::ReadWrite);
+
+    // 10. `write_physical_bytes` invalidation restores `ReadWrite`.
+    let _ = cpu0.read_exclusive_u32(va_primary).unwrap();
+    assert_prot(va_primary, VmProtect::ReadOnly);
+    host.write_physical_bytes(pa0, &[1, 2, 3, 4], hle).unwrap();
+    assert_prot(va_primary, VmProtect::ReadWrite);
+    assert_prot(va_alias1, VmProtect::ReadWrite);
+
+    // 11. `kernel_zero_physical_range` invalidation restores `ReadWrite`.
+    let _ = cpu0.read_exclusive_u32(va_primary).unwrap();
+    assert_prot(va_primary, VmProtect::ReadOnly);
+    host.kernel_zero_physical_range(
+        pa0,
+        ByteLen::new(GUEST_PAGE_SIZE),
+        hle,
+        KernelZeroKind::FreshAllocationZero,
+    )
+    .unwrap();
+    assert_prot(va_primary, VmProtect::ReadWrite);
+    assert_prot(va_alias1, VmProtect::ReadWrite);
+
+    // 12. `commit_readback_landing` invalidation restores `ReadWrite` on unwatched `pa1`.
+    let _ = cpu0.read_exclusive_u32(va_other).unwrap();
+    assert_prot(va_other, VmProtect::ReadOnly);
+    let owner = ProducerOwner::Buffer(make_buffer_handle(85));
+    let fence = GpuFenceSeq::new(1);
+    let work = WorkSeq::new(1);
+    let ticket = host
+        .with_ledger_mut(|l| {
+            l.mark_gpu_producer(owner, pa1, ByteLen::new(64), work, fence)
+                .unwrap();
+            let epoch = l.current_content_epoch();
+            build_readback_ticket(
+                l,
+                owner,
+                &[ReadbackRange {
+                    paddr: pa1,
+                    len: ByteLen::new(64),
+                    staging_offset: ByteLen::ZERO,
+                }],
+                work,
+                fence,
+                epoch,
+            )
+            .unwrap()
+        })
+        .unwrap();
+    let staging = [0x5A_u8; 64];
+    let _ = host
+        .commit_readback_landing(&ticket, fence, &[], &staging)
+        .unwrap();
+    assert_eq!(host.exclusive_monitor().active_count(), 0);
+    assert_prot(va_other, VmProtect::ReadWrite);
+
+    drop(cpu0);
+    drop(cpu1);
+    let _ = host.drain_write_log(|_| ControlFlow::Continue(()));
+    host.unregister_writer(w0).unwrap();
+    host.unregister_writer(w1).unwrap();
+    host.unregister_writer(hle).unwrap();
+    host.begin_shutdown();
+    host.drain_and_close();
+}
+
+/// `#84 [B1]`: Fail closed when arming the fastmem write-watch fails during `read_exclusive`:
+/// `exclusive_monitor` MUST NOT retain an unguarded reservation on a writable fastmem page.
+#[test]
+fn w5d_shared_fastmem_exclusive_write_watch_fail_closed_on_vm_failure() {
+    let hp = probe_host_page_size().unwrap();
+    let gran = probe_allocation_granularity().unwrap();
+    let arena_bits = gran.trailing_zeros() + 2;
+    let dram_bytes = ByteLen::new(gran);
+    let (dev_mem, arena) =
+        DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, arena_bits).unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes,
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 2,
+        write_log_capacity_per_writer: 32,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::with_fastmem(
+        cfg,
+        dev_mem,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap();
+    let w0 = WriterId::CpuCore(0);
+    host.register_writer(w0).unwrap();
+
+    let pa0 = GuestPAddr::new(0);
+    let va0 = GuestVAddr::new(gran);
+    host.apply_va_backing_change(
+        &[(pa0, ByteLen::new(gran))],
+        &[VaBackingUpdate {
+            va_start: va0,
+            len: ByteLen::new(gran),
+            mapping: Some((pa0, GuestPagePerms::READ_WRITE)),
+        }],
+        MappingEpoch::new(1),
+        |tr| tr.prepare_map_pages(va0, pa0, gran / GUEST_PAGE_SIZE, GuestPagePerms::READ_WRITE),
+        |_, prep| {
+            let _ = prep.commit();
+        },
+    )
+    .unwrap();
+
+    let mut cpu0 = HostCpuMemoryAdapter::new(&host, 0, 1000, 19_200_000).unwrap();
+
+    // Inject OS VM failure during `read_exclusive_u32`: MUST fail closed with HostArenaFault,
+    // latch `is_fastmem_mirror_faulted()`, increment `fastmem_vm_failures`, AND clear core 0's
+    // reservation so no unguarded reservation remains!
+    arena.set_inject_vm_failure_for_test(true);
+    let err = cpu0.read_exclusive_u32(va0).unwrap_err();
+    assert_eq!(err.kind, MemoryFaultKind::HostArenaFault);
+    assert!(host.is_fastmem_mirror_faulted());
+    assert_eq!(host.counters().fastmem_vm_failures, 1);
+    assert_eq!(host.exclusive_monitor().reservation_of(0), None);
+    assert_eq!(host.exclusive_monitor().active_count(), 0);
+
+    // Subsequent `read_exclusive_u32` after faulted latch MUST also fail closed with no reservation.
+    arena.set_inject_vm_failure_for_test(false);
+    let err2 = cpu0.read_exclusive_u32(va0).unwrap_err();
+    assert_eq!(err2.kind, MemoryFaultKind::HostArenaFault);
+    assert_eq!(host.exclusive_monitor().reservation_of(0), None);
+    assert_eq!(host.exclusive_monitor().active_count(), 0);
+
+    drop(cpu0);
+    host.unregister_writer(w0).unwrap();
     host.begin_shutdown();
     host.drain_and_close();
 }

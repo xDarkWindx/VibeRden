@@ -238,16 +238,22 @@ const fn ledger_state_cap(state: PageProtectionState) -> VmProtect {
 
 fn effective_shared_page_protect(
     ledger: &PageLedger,
+    reserved_pages: &[PageIndex],
     paddr: GuestPAddr,
     perms: GuestPagePerms,
 ) -> VmProtect {
     let guest_prot = VmProtect::from_guest_perms(perms);
+    let page = paddr.page_index();
     let ledger_cap = ledger
-        .page_snapshot(paddr.page_index())
+        .page_snapshot(page)
         .map_or(VmProtect::NoAccess, |snap| {
             ledger_state_cap(snap.protection_state)
         });
-    guest_prot.most_restrictive(ledger_cap)
+    let mut eff = guest_prot.most_restrictive(ledger_cap);
+    if reserved_pages.contains(&page) {
+        eff = eff.most_restrictive(VmProtect::ReadOnly);
+    }
+    eff
 }
 
 fn prevalidate_va_backing_updates(
@@ -427,6 +433,7 @@ fn execute_shared_fastmem_ops(
 fn apply_shared_fastmem_backing_updates(
     binding: &FastmemBinding,
     ledger: &PageLedger,
+    reserved_pages: &[PageIndex],
     dram_bytes: u64,
     va_updates: &[VaBackingUpdate],
     vm_failures: &AtomicU64,
@@ -484,7 +491,7 @@ fn apply_shared_fastmem_backing_updates(
         for i in 0..pages_per_gran {
             let vp = PageIndex::new(gran_start_vpage.saturating_add(i));
             if let Some(&(pa, perms)) = staged.va_mappings.get(&vp) {
-                let eff = effective_shared_page_protect(ledger, pa, perms);
+                let eff = effective_shared_page_protect(ledger, reserved_pages, pa, perms);
                 if let Some(tr) = staged.prot_table.set_subpage_protection(vp, eff) {
                     transitions.push(tr);
                 }
@@ -533,30 +540,33 @@ fn apply_shared_fastmem_backing_updates(
     Ok(())
 }
 
-fn sync_shared_fastmem_for_physical_range(
+fn sync_shared_fastmem_for_physical_pages(
     binding: &FastmemBinding,
     ledger: &PageLedger,
-    paddr: GuestPAddr,
-    len: ByteLen,
+    reserved_pages: &[PageIndex],
+    pages: &[PageIndex],
     vm_failures: &AtomicU64,
     protection_updates: &AtomicU64,
-) {
-    if !binding.arena.shares_physical_backing() || binding.faulted.load(Ordering::Acquire) {
-        return;
+) -> Result<(), HostMemoryError> {
+    if !binding.arena.shares_physical_backing() || pages.is_empty() {
+        return Ok(());
     }
-    let Some((start_pa_page, end_pa_page)) = page_span_for_range(paddr, len) else {
-        return;
-    };
-    let Ok(mut mirror) = binding.mirror.lock() else {
-        return;
-    };
+    if binding.faulted.load(Ordering::Acquire) {
+        return Err(HostMemoryError::FastmemMirrorFaulted);
+    }
+    let mut mirror = binding
+        .mirror
+        .lock()
+        .map_err(|_| HostMemoryError::GatePoisoned)?;
     let hp_bytes = binding.arena.host_page_size().get();
     let gran = binding.arena.allocation_granularity();
     let mut updated_vas = Vec::new();
-    for pa_idx in start_pa_page..end_pa_page {
-        if let Some(vas) = mirror.pa_to_vas.get(&PageIndex::new(pa_idx)) {
+    for &pa_page in pages {
+        if let Some(vas) = mirror.pa_to_vas.get(&pa_page) {
             for &vpage in vas {
-                updated_vas.push(vpage);
+                if !updated_vas.contains(&vpage) {
+                    updated_vas.push(vpage);
+                }
             }
         }
     }
@@ -564,7 +574,7 @@ fn sync_shared_fastmem_for_physical_range(
         let Some(&(mapped_pa, perms)) = mirror.va_mappings.get(&vpage) else {
             continue;
         };
-        let eff = effective_shared_page_protect(ledger, mapped_pa, perms);
+        let eff = effective_shared_page_protect(ledger, reserved_pages, mapped_pa, perms);
         if let Some(tr) = mirror.prot_table.set_subpage_protection(vpage, eff)
             && let Some(off) = tr.host_page_index.get().checked_mul(hp_bytes)
         {
@@ -579,11 +589,38 @@ fn sync_shared_fastmem_for_physical_range(
                 } else {
                     binding.faulted.store(true, Ordering::Release);
                     vm_failures.fetch_add(1, Ordering::Relaxed);
-                    return;
+                    return Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other));
                 }
             }
         }
     }
+    Ok(())
+}
+
+fn sync_shared_fastmem_for_physical_range(
+    binding: &FastmemBinding,
+    ledger: &PageLedger,
+    reserved_pages: &[PageIndex],
+    paddr: GuestPAddr,
+    len: ByteLen,
+    vm_failures: &AtomicU64,
+    protection_updates: &AtomicU64,
+) {
+    if !binding.arena.shares_physical_backing() || binding.faulted.load(Ordering::Acquire) {
+        return;
+    }
+    let Some((start_pa_page, end_pa_page)) = page_span_for_range(paddr, len) else {
+        return;
+    };
+    let pages: Vec<PageIndex> = (start_pa_page..end_pa_page).map(PageIndex::new).collect();
+    let _ = sync_shared_fastmem_for_physical_pages(
+        binding,
+        ledger,
+        reserved_pages,
+        &pages,
+        vm_failures,
+        protection_updates,
+    );
 }
 
 fn prevalidate_va_updates(
@@ -1037,6 +1074,42 @@ impl<T, L> HostMemory<T, L> {
         &self.exclusive_monitor
     }
 
+    fn sync_cleared_exclusive_pages(&self, ledger: &PageLedger, cleared_pages: &[PageIndex]) {
+        if !cleared_pages.is_empty()
+            && let Some(binding) = &self.fastmem
+            && binding.arena.shares_physical_backing()
+        {
+            let reserved_pages = self.exclusive_monitor.snapshot_reserved_pages();
+            let _ = sync_shared_fastmem_for_physical_pages(
+                binding,
+                ledger,
+                &reserved_pages,
+                cleared_pages,
+                &self.fastmem_vm_failures,
+                &self.fastmem_protection_updates,
+            );
+        }
+    }
+
+    /// Clears `core_id`'s local exclusive reservation and restores any fastmem write-watch
+    /// protection on the released physical page (`#84 [B1]`).
+    ///
+    /// Fast-paths immediately without acquiring any lock when no exclusive reservations are
+    /// active across the session.
+    pub fn clear_exclusive(&self, core_id: u32) {
+        if !self.exclusive_monitor.has_active_reservations() {
+            return;
+        }
+        let Ok(state) = self.lock_gate() else {
+            self.exclusive_monitor.clear_processor(core_id);
+            return;
+        };
+        let Some(cleared_page) = self.exclusive_monitor.clear_core_returning_prev(core_id) else {
+            return;
+        };
+        self.sync_cleared_exclusive_pages(&state.ledger, std::slice::from_ref(&cleared_page));
+    }
+
     /// Returns `true` when `SessionCoherenceGate` is currently unlocked (for wait-path checks).
     #[must_use]
     pub fn try_lock_gate_free(&self) -> bool {
@@ -1242,9 +1315,11 @@ impl<T, L> HostMemory<T, L> {
         prevalidate_va_backing_updates(va_updates, arena_size, self.device_memory.len())?;
         let prepared = prepare_translator(&self.translator)?;
         if let Some(binding) = &self.fastmem {
+            let reserved_pages = self.exclusive_monitor.snapshot_reserved_pages();
             apply_shared_fastmem_backing_updates(
                 binding,
                 &state.ledger,
+                &reserved_pages,
                 self.device_memory.len().get(),
                 va_updates,
                 &self.fastmem_vm_failures,
@@ -1279,6 +1354,7 @@ impl<T, L> HostMemory<T, L> {
         let mut state = self.lock_gate()?;
         let frame_id = state.current_frame_id;
         let dram_len = usize::try_from(self.device_memory.len().get()).unwrap_or(usize::MAX);
+        let mut cleared_pages: Vec<PageIndex> = Vec::new();
         let result = complete_readback_landing_with(
             ticket,
             completed_fence_seq,
@@ -1319,13 +1395,20 @@ impl<T, L> HostMemory<T, L> {
                                 guest_ram_len: dram_len,
                             }
                         })?;
-                        self.exclusive_monitor
-                            .invalidate_physical_range(paddr, copy_len);
+                        let invalidated = self
+                            .exclusive_monitor
+                            .invalidate_physical_range_returning_cleared(paddr, copy_len);
+                        for page in invalidated {
+                            if !cleared_pages.contains(&page) {
+                                cleared_pages.push(page);
+                            }
+                        }
                     }
                 }
                 Ok(())
             },
         )?;
+        self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
         Ok(result)
     }
 
@@ -1433,7 +1516,9 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
 
             // Phase 2: indivisible commit under SessionCoherenceGate.
             self.device_memory.zero_physical(paddr, len)?;
-            self.exclusive_monitor.invalidate_physical_range(paddr, len);
+            let cleared_pages = self
+                .exclusive_monitor
+                .invalidate_physical_range_returning_cleared(paddr, len);
             let frame_id = state.current_frame_id;
             let outcome = state.ledger.record_guest_ram_write(
                 paddr,
@@ -1450,6 +1535,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                     CoherenceFaultKind::LedgerError,
                 ));
             };
+            self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
             state
                 .write_log
                 .push(writer, paddr, len, latest_content_epoch)?;
@@ -1522,7 +1608,9 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
 
             // Phase 2: indivisible commit under SessionCoherenceGate.
             self.device_memory.write_physical(paddr, src)?;
-            self.exclusive_monitor.invalidate_physical_range(paddr, len);
+            let cleared_pages = self
+                .exclusive_monitor
+                .invalidate_physical_range_returning_cleared(paddr, len);
             let frame_id = state.current_frame_id;
             let outcome = state.ledger.record_guest_ram_write(
                 paddr,
@@ -1539,6 +1627,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                     CoherenceFaultKind::LedgerError,
                 ));
             };
+            self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
             state
                 .write_log
                 .push(writer, paddr, len, latest_content_epoch)?;
@@ -1701,8 +1790,37 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 let first = segments
                     .first()
                     .ok_or_else(|| fault(addr, len, CoherenceFaultKind::Other))?;
-                if !self.exclusive_monitor.mark_granule(core_id, first.paddr) {
+                let Some(prev_page) = self
+                    .exclusive_monitor
+                    .mark_granule_returning_prev(core_id, first.paddr)
+                else {
                     return Err(fault(addr, len, CoherenceFaultKind::Other));
+                };
+                if let Some(binding) = &self.fastmem
+                    && binding.arena.shares_physical_backing()
+                {
+                    let new_page = first.paddr.page_index();
+                    let reserved_pages = self.exclusive_monitor.snapshot_reserved_pages();
+                    let sync_pages_two = [new_page, prev_page.unwrap_or(new_page)];
+                    let sync_slice: &[PageIndex] = if prev_page.is_some_and(|prev| prev != new_page)
+                    {
+                        &sync_pages_two
+                    } else {
+                        std::slice::from_ref(&new_page)
+                    };
+                    if sync_shared_fastmem_for_physical_pages(
+                        binding,
+                        &state.ledger,
+                        &reserved_pages,
+                        sync_slice,
+                        &self.fastmem_vm_failures,
+                        &self.fastmem_protection_updates,
+                    )
+                    .is_err()
+                    {
+                        let _ = self.exclusive_monitor.clear_core_returning_prev(core_id);
+                        return Err(fault(addr, len, CoherenceFaultKind::Other));
+                    }
                 }
             }
             needs_shadow_verify = Some(shadow_verify);
@@ -1876,8 +1994,9 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                         .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
                 }
             }
-            self.exclusive_monitor
-                .invalidate_physical_range(seg.paddr, seg.len);
+            let cleared_pages = self
+                .exclusive_monitor
+                .invalidate_physical_range_returning_cleared(seg.paddr, seg.len);
             let outcome = state
                 .ledger
                 .record_guest_ram_write(seg.paddr, seg.len, write_kind, frame_id)
@@ -1893,15 +2012,18 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             if !protection_batch.is_empty()
                 && let Some(binding) = &self.fastmem
             {
+                let reserved_pages = self.exclusive_monitor.snapshot_reserved_pages();
                 sync_shared_fastmem_for_physical_range(
                     binding,
                     &state.ledger,
+                    &reserved_pages,
                     seg.paddr,
                     seg.len,
                     &self.fastmem_vm_failures,
                     &self.fastmem_protection_updates,
                 );
             }
+            self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
             state
                 .write_log
                 .push(writer, seg.paddr, seg.len, latest_content_epoch)
@@ -1933,7 +2055,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         };
 
         let mut state = self.prepare_write_phase1(addr, len, writer, true, segments)?;
-        let committed =
+        let (committed, cleared_pages) =
             self.exclusive_monitor
                 .commit_segments_with_lock(core_id, segments, || {
                     let mut current = [0_u8; 16];
@@ -1964,6 +2086,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 })?;
 
         if !committed {
+            self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
             return Ok(false);
         }
 
@@ -1989,9 +2112,11 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             if !protection_batch.is_empty()
                 && let Some(binding) = &self.fastmem
             {
+                let reserved_pages = self.exclusive_monitor.snapshot_reserved_pages();
                 sync_shared_fastmem_for_physical_range(
                     binding,
                     &state.ledger,
+                    &reserved_pages,
                     seg.paddr,
                     seg.len,
                     &self.fastmem_vm_failures,
@@ -2003,6 +2128,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 .push(writer, seg.paddr, seg.len, latest_content_epoch)
                 .map_err(|_| fault(addr, len, CoherenceFaultKind::WriteLogFull))?;
         }
+        self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
         Ok(true)
     }
 }

@@ -244,10 +244,11 @@ mod tests {
         );
         assert_eq!(r_unk.result, ResultCode::KERNEL_NOT_IMPLEMENTED);
 
-        // 6. Verify deterministic PRNG matches fresh CsrngState::default() and metadata.
+        // 6. Verify deterministic PRNG matches pinned SplitMix64 golden vector and metadata.
         let mut expected = CsrngState::default();
+        assert_eq!(expected.next_u64(), 16_457_237_437_092_599_647_u64);
         let mut expected_first = [0u8; 32];
-        expected.fill_bytes(&mut expected_first);
+        CsrngState::default().fill_bytes(&mut expected_first);
         assert_eq!(first.as_slice(), expected_first.as_slice());
 
         let svc = CsrngService::default();

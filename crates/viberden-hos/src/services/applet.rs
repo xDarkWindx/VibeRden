@@ -3454,9 +3454,39 @@ mod tests {
             &mut mem,
             &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
         );
+        assert_eq!(lv.result, ResultCode::SUCCESS);
         assert_eq!(
             f32::from_le_bytes(lv.raw_out[..4].try_into().expect("f32")).to_bits(),
             0.0_f32.to_bits()
+        );
+        // Set non-zero library volume and verify GetLibraryAppletExpectedMasterVolume (2).
+        let mut vol_in2 = Vec::new();
+        vol_in2.extend_from_slice(&0.4_f32.to_le_bytes());
+        vol_in2.extend_from_slice(&0.6_f32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                audio_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &vol_in2),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let lv2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            audio_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
+        );
+        assert_eq!(lv2.result, ResultCode::SUCCESS);
+        assert_eq!(
+            f32::from_le_bytes(lv2.raw_out[..4].try_into().expect("f32")).to_bits(),
+            0.6_f32.to_bits()
         );
 
         let mut chg_in = [0u8; 16];
@@ -3653,6 +3683,29 @@ mod tests {
             &build_cmif_req(false, &[], &[], &[], &[], &[], 11, &[]),
         );
         let lac_sess = resolve_move_session(&kernel, lac_resp.move_handles[0]);
+
+        // Exact cap constant & boundary: MAX_APPLET_STORAGE_BYTES (16 MiB) succeeds, +1 rejected.
+        assert_eq!(MAX_APPLET_STORAGE_BYTES, 0x0100_0000);
+        let max_st = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            lac_sess,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                10,
+                &i64::try_from(MAX_APPLET_STORAGE_BYTES)
+                    .expect("i64")
+                    .to_le_bytes(),
+            ),
+        );
+        assert_eq!(max_st.result, ResultCode::SUCCESS);
 
         // CreateStorage rejects <= 0 and > 16 MiB.
         for bad_size in [

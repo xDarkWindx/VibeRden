@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
-use crate::contract::{DeviceCaps, ShaderError, ShaderStage};
+use crate::contract::{DeviceCaps, ShaderError, ShaderStage, cbuf_descriptor_binding};
 use crate::header::PixelImap;
 use crate::ir::{AttrId, BlockId, CmpOp, Inst, IrProgram, IrType, SysVal, ValueId};
 
@@ -661,7 +661,7 @@ impl<'a> SpirvBuilder<'a> {
         self.tex2d_vars.insert(cbuf_byte_offset, var_id);
     }
 
-    fn declare_cbuf(&mut self, binding: u32, max_byte_offset: u32) {
+    fn declare_cbuf(&mut self, guest_slot: u32, descriptor_binding: u32, max_byte_offset: u32) {
         let vec4_count = (max_byte_offset / 16).saturating_add(1);
         let len_id = self.const_u32(vec4_count);
         let arr_ty = self.alloc_id();
@@ -688,7 +688,7 @@ impl<'a> SpirvBuilder<'a> {
         push_op(
             &mut self.annotations,
             OP_DECORATE,
-            &[var_id, DEC_BINDING, binding],
+            &[var_id, DEC_BINDING, descriptor_binding],
         );
 
         push_op(
@@ -711,7 +711,7 @@ impl<'a> SpirvBuilder<'a> {
             OP_VARIABLE,
             &[ptr_ty, var_id, STORAGE_UNIFORM],
         );
-        self.cbuf_vars.insert(binding, var_id);
+        self.cbuf_vars.insert(guest_slot, var_id);
     }
 }
 
@@ -1341,7 +1341,11 @@ pub fn emit_spirv(program: &IrProgram, _caps: &DeviceCaps) -> Result<Vec<u32>, S
         let _ = b.declare_io_var(key)?;
     }
     for cbuf in &program.resources.cbufs {
-        b.declare_cbuf(cbuf.binding, cbuf.max_byte_offset);
+        b.declare_cbuf(
+            cbuf.binding,
+            cbuf_descriptor_binding(program.stage, cbuf.binding),
+            cbuf.max_byte_offset,
+        );
     }
     for tex in &program.resources.textures_2d {
         b.declare_tex2d(tex.binding, tex.cbuf_byte_offset);
@@ -2262,5 +2266,60 @@ mod tests {
         let ii_words = emit_spirv(&ii, &DeviceCaps::default()).unwrap();
         assert!(has_builtin(&ii_words, BUILTIN_INSTANCE_INDEX));
         assert!(!has_builtin(&ii_words, BUILTIN_VERTEX_INDEX));
+    }
+
+    #[test]
+    fn emit_spirv_uses_stage_disjoint_cbuf_and_texture_bindings() {
+        let has_binding = |words: &[u32], binding: u32| {
+            words.windows(4).any(|w| {
+                (w[0] & 0xFFFF) == u32::from(OP_DECORATE) && w[2] == DEC_BINDING && w[3] == binding
+            })
+        };
+
+        let mut vs = IrProgram::new(ShaderStage::Vertex);
+        let vb = vs.new_block();
+        let _ = vs.emit(
+            vb,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 0,
+                byte_offset: 0,
+            },
+        );
+        let _ = vs.emit(vb, None, Inst::Return);
+        let mut bv = IrPassBudget::new(16);
+        collect_resources(&mut vs, &mut bv).unwrap();
+        let vs_words = emit_spirv(&vs, &DeviceCaps::default()).unwrap();
+        assert!(has_binding(&vs_words, 0));
+        assert!(!has_binding(&vs_words, 512));
+
+        let mut fs = IrProgram::new(ShaderStage::Fragment);
+        let fb = fs.new_block();
+        let _ = fs.emit(
+            fb,
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: 0,
+                byte_offset: 0,
+            },
+        );
+        let f0 = fs.emit(fb, Some(IrType::F32), Inst::ConstF32(0));
+        let _ = fs.emit(
+            fb,
+            Some(IrType::Vec4F32),
+            Inst::SampleTex2d {
+                cbuf_byte_offset: 32,
+                coord_u: f0,
+                coord_v: f0,
+            },
+        );
+        let _ = fs.emit(fb, None, Inst::Return);
+        let mut bf = IrPassBudget::new(16);
+        collect_resources(&mut fs, &mut bf).unwrap();
+        let fs_words = emit_spirv(&fs, &DeviceCaps::default()).unwrap();
+        assert!(has_binding(&fs_words, 512));
+        assert!(has_binding(&fs_words, 544));
+        assert!(!has_binding(&fs_words, 0));
+        assert!(!has_binding(&fs_words, 32));
     }
 }

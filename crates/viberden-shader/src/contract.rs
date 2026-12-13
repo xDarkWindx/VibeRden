@@ -9,7 +9,31 @@ use crate::ir::{ResourceInfo, WatchdogReport};
 /// Monotonic shader translator revision included in every [`ShaderCacheKey`] and golden corpus.
 ///
 /// Bump whenever emitted SPIR-V changes for any input; the golden corpus test enforces this.
-pub const TRANSLATOR_REVISION: u32 = 3;
+pub const TRANSLATOR_REVISION: u32 = 4;
+
+/// `DescriptorSet` 0 binding stride separating each [`ShaderStage`] so Vertex, Fragment, Compute,
+/// etc. never collide on `Binding` indices within a shared graphics/compute pipeline.
+pub const STAGE_BINDING_STRIDE: u32 = 128;
+
+/// Base Vulkan `Binding` index in `DescriptorSet 0` for `stage`.
+#[must_use]
+pub const fn stage_binding_base(stage: ShaderStage) -> u32 {
+    (stage.as_u8() as u32).saturating_mul(STAGE_BINDING_STRIDE)
+}
+
+/// Vulkan `Binding` index in `DescriptorSet 0` for guest constant buffer `cbuf_index` in `stage`.
+#[must_use]
+pub const fn cbuf_descriptor_binding(stage: ShaderStage, cbuf_index: u32) -> u32 {
+    stage_binding_base(stage).saturating_add(cbuf_index)
+}
+
+/// Vulkan `Binding` index in `DescriptorSet 0` for 2D combined image sampler `rank` in `stage`.
+#[must_use]
+pub const fn texture_2d_descriptor_binding(stage: ShaderStage, rank: u32) -> u32 {
+    stage_binding_base(stage)
+        .saturating_add(crate::ir::TEXTURE_2D_BINDING_BASE)
+        .saturating_add(rank)
+}
 
 /// Logical shader pipeline stage (Ampere/Switch 2 superset including `Task` and `Mesh`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -604,5 +628,29 @@ mod tests {
         );
         // Low byte of FNV_OFFSET_LANES[0] is 0x25: (0x25 ^ 0x25) != (0x25 | 0x25 == 0x25 | 0x00).
         assert_ne!(k_a.0[..8], k_b.0[..8]);
+    }
+
+    #[test]
+    fn stage_descriptor_bindings_are_disjoint_across_all_stages() {
+        assert_eq!(STAGE_BINDING_STRIDE, 128);
+        assert_eq!(stage_binding_base(ShaderStage::Vertex), 0);
+        assert_eq!(stage_binding_base(ShaderStage::TessControl), 128);
+        assert_eq!(stage_binding_base(ShaderStage::TessEval), 256);
+        assert_eq!(stage_binding_base(ShaderStage::Geometry), 384);
+        assert_eq!(stage_binding_base(ShaderStage::Fragment), 512);
+        assert_eq!(stage_binding_base(ShaderStage::Compute), 640);
+        assert_eq!(stage_binding_base(ShaderStage::Task), 768);
+        assert_eq!(stage_binding_base(ShaderStage::Mesh), 896);
+
+        assert_eq!(cbuf_descriptor_binding(ShaderStage::Vertex, 0), 0);
+        assert_eq!(cbuf_descriptor_binding(ShaderStage::Vertex, 17), 17);
+        assert_eq!(cbuf_descriptor_binding(ShaderStage::Fragment, 0), 512);
+        assert_eq!(cbuf_descriptor_binding(ShaderStage::Fragment, 3), 515);
+        assert_eq!(cbuf_descriptor_binding(ShaderStage::Compute, 1), 641);
+
+        assert_eq!(texture_2d_descriptor_binding(ShaderStage::Vertex, 0), 32);
+        assert_eq!(texture_2d_descriptor_binding(ShaderStage::Fragment, 0), 544);
+        assert_eq!(texture_2d_descriptor_binding(ShaderStage::Fragment, 2), 546);
+        assert_eq!(texture_2d_descriptor_binding(ShaderStage::Compute, 1), 673);
     }
 }

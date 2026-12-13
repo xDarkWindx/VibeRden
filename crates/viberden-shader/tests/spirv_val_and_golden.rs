@@ -10,9 +10,9 @@ use viberden_shader::frontend::maxwell::pack_bundles;
 use viberden_shader::ir::collect_resources;
 use viberden_shader::{
     AttrId, CbufBinding, DeviceCaps, Inst, IrPassBudget, IrProgram, IrType, MaxwellHeader,
-    PixelImap, ShaderError, ShaderStage, ShaderUnknownOpcodePolicy, SysVal,
-    TEXTURE_2D_BINDING_BASE, TRANSLATOR_REVISION, Texture2dBinding, TranslateConfig, emit_spirv,
-    hash_spirv_words, translate_maxwell_to_spirv, validate_spirv_structure,
+    PixelImap, ShaderError, ShaderStage, ShaderUnknownOpcodePolicy, SysVal, TRANSLATOR_REVISION,
+    Texture2dBinding, TranslateConfig, cbuf_descriptor_binding, emit_spirv, hash_spirv_words,
+    texture_2d_descriptor_binding, translate_maxwell_to_spirv, validate_spirv_structure,
 };
 
 const PRED_PT: u64 = 7 << 16;
@@ -375,6 +375,7 @@ fn spirv_val_validates_all_emitted_maxwell_shaders() {
         vs_cbuf.resources.cbufs,
         vec![CbufBinding {
             binding: 0,
+            descriptor_binding: 0,
             max_byte_offset: 8,
         }]
     );
@@ -429,70 +430,70 @@ fn unknown_opcode_policy_rejects_in_exact_and_mitigates_in_zero_nop() {
     assert_spirv_val_ok("mitigated_unknown_opcode", &res.spirv);
 }
 
-// Golden corpus digests pinned to TRANSLATOR_REVISION = 3.
+// Golden corpus digests pinned to TRANSLATOR_REVISION = 4.
 // Any change to emitted SPIR-V without bumping TRANSLATOR_REVISION fails this test (§8.3).
 const EXPECTED_GOLDEN_HASHES: [(&str, [u8; 32]); 7] = [
     (
         "vertex_passthrough",
         [
-            0x4d, 0xcc, 0xa6, 0x68, 0x99, 0x6e, 0x5a, 0x65, 0xc4, 0xb1, 0xe7, 0x5f, 0x7f, 0x45,
-            0x20, 0x76, 0xe7, 0xac, 0x4d, 0x41, 0xce, 0xc7, 0x40, 0xde, 0xe7, 0xf9, 0x51, 0xe8,
-            0x0d, 0x67, 0xa7, 0xe9,
+            0x62, 0x6a, 0x8d, 0xb9, 0xfc, 0xb4, 0x45, 0xec, 0xc4, 0x91, 0x10, 0x5a, 0x40, 0x99,
+            0x74, 0x21, 0xe7, 0xac, 0x4d, 0x1d, 0x55, 0x66, 0x30, 0x73, 0xe7, 0xf9, 0x51, 0xe8,
+            0x8d, 0xcb, 0x28, 0xf5,
         ],
     ),
     (
         "vertex_cbuf_transform",
         [
-            0x2c, 0x22, 0xe0, 0x77, 0x6d, 0xc9, 0xb7, 0xb6, 0x34, 0x31, 0x0b, 0x75, 0xa3, 0x4c,
-            0x83, 0x3b, 0xf3, 0x56, 0xec, 0x66, 0x72, 0xdc, 0xc8, 0xe8, 0x98, 0x64, 0x3b, 0xb8,
-            0xb9, 0x13, 0x8f, 0xb1,
+            0x01, 0x7b, 0x85, 0xbe, 0xe6, 0x53, 0x3d, 0x6c, 0x34, 0xd1, 0x27, 0xae, 0x14, 0xba,
+            0x5a, 0xa0, 0xf3, 0x56, 0xec, 0x0a, 0xe4, 0x86, 0xd7, 0x8f, 0x98, 0x64, 0x3b, 0xb8,
+            0x39, 0x5e, 0xe5, 0x64,
         ],
     ),
     (
         "fragment_solid_color",
         [
-            0xf9, 0x68, 0x4c, 0x01, 0x90, 0x42, 0x54, 0xc2, 0xa4, 0xcf, 0xe9, 0x43, 0xd1, 0xd0,
-            0x4d, 0xe5, 0x9f, 0x0a, 0x95, 0xc2, 0xbc, 0xd1, 0x38, 0x19, 0xb8, 0xbb, 0x14, 0x0f,
-            0x9a, 0xc1, 0xb0, 0x57,
+            0x16, 0xcd, 0xf9, 0x11, 0xff, 0x0d, 0xc2, 0xd4, 0xa4, 0xaf, 0x7f, 0xf1, 0x96, 0x9a,
+            0xde, 0x51, 0x9f, 0x0a, 0x95, 0xce, 0x3d, 0xb5, 0xfb, 0xa7, 0xb8, 0xbb, 0x14, 0x0f,
+            0x1a, 0x8a, 0x2e, 0x01,
         ],
     ),
     (
         "fragment_interpolated_kil",
         [
-            0xcd, 0x37, 0x4d, 0xca, 0x2a, 0x4c, 0x27, 0x9d, 0xe4, 0xf8, 0xcb, 0x24, 0xf4, 0x71,
-            0x0e, 0x11, 0xef, 0x3d, 0xec, 0xc0, 0x2e, 0xc7, 0x3c, 0x8e, 0xa8, 0x3f, 0xdf, 0x16,
-            0x4d, 0xe8, 0x9b, 0x1a,
+            0xf6, 0x85, 0x62, 0x94, 0xca, 0x7b, 0x97, 0x12, 0xe4, 0xd8, 0x6a, 0x35, 0x58, 0x1e,
+            0xce, 0x40, 0xef, 0x3d, 0xec, 0x7c, 0x84, 0xd7, 0x02, 0xde, 0xa8, 0x3f, 0xdf, 0x16,
+            0xcd, 0x9c, 0xf3, 0xb5,
         ],
     ),
     (
         "fragment_predicated_alu_and_bra",
         [
-            0x06, 0x4d, 0xa5, 0xd8, 0x63, 0xa5, 0x76, 0xfd, 0x54, 0xff, 0x50, 0x2f, 0x55, 0xf4,
-            0x9f, 0xb4, 0x7b, 0x89, 0xe2, 0x4c, 0x6a, 0x4a, 0x88, 0x03, 0x47, 0xc5, 0x60, 0xfa,
-            0xff, 0x38, 0x42, 0x4f,
+            0x9f, 0x49, 0x2c, 0xb3, 0x4d, 0x0b, 0x0b, 0x65, 0x54, 0x1f, 0x71, 0x60, 0x5a, 0x4a,
+            0xb1, 0x45, 0x7b, 0x89, 0xe2, 0xd0, 0x2c, 0xe5, 0xb1, 0xc8, 0x47, 0xc5, 0x60, 0xfa,
+            0x7f, 0x63, 0x0a, 0xc4,
         ],
     ),
     (
         "comprehensive_fp_variants",
         [
-            0x22, 0x17, 0x28, 0x13, 0x4b, 0xd8, 0x11, 0xa6, 0x54, 0x64, 0xf2, 0xba, 0x17, 0x5a,
-            0x9a, 0x25, 0xbb, 0xd0, 0x29, 0x38, 0xf4, 0x97, 0x6a, 0x64, 0xed, 0x76, 0x79, 0x58,
-            0xc0, 0x07, 0x68, 0xb9,
+            0xcf, 0x2d, 0x6d, 0xf2, 0xac, 0x41, 0x25, 0xc9, 0x54, 0x04, 0x09, 0xf1, 0x96, 0x87,
+            0x75, 0xcd, 0xbb, 0xd0, 0x29, 0x5c, 0x7b, 0x04, 0xd6, 0xe1, 0xed, 0x76, 0x79, 0x58,
+            0x40, 0x92, 0x94, 0xe5,
         ],
     ),
     (
         "comprehensive_int_and_pred_variants",
         [
-            0x3c, 0xea, 0x2a, 0x4d, 0xb2, 0x96, 0xaf, 0xb7, 0x24, 0x11, 0xe2, 0xf9, 0xf8, 0xa2,
-            0xab, 0xf3, 0xff, 0x12, 0x92, 0xf3, 0x9e, 0x41, 0xd6, 0x5d, 0x32, 0xa2, 0xc7, 0x76,
-            0xf0, 0xc8, 0x2a, 0x2f,
+            0x23, 0x96, 0x60, 0x42, 0x8a, 0x5a, 0x59, 0x6f, 0x24, 0xb1, 0x15, 0x1f, 0xdf, 0xaa,
+            0x1c, 0xdf, 0xff, 0x12, 0x92, 0x67, 0xee, 0xed, 0x63, 0x66, 0x32, 0xa2, 0xc7, 0x76,
+            0x70, 0x6c, 0x93, 0xb4,
         ],
     ),
 ];
 
 #[test]
 fn golden_corpus_pins_emitted_spirv_to_translator_revision() {
-    assert_eq!(TRANSLATOR_REVISION, 3);
+    assert_eq!(TRANSLATOR_REVISION, 4);
     let cfg = TranslateConfig::default();
 
     let fixtures: [(&str, Vec<u8>); 7] = [
@@ -1401,15 +1402,15 @@ fn spirv_val_validates_stage2_sysvals_ipa_and_textures_2d() {
         fs_res.resources.textures_2d,
         vec![
             Texture2dBinding {
-                binding: TEXTURE_2D_BINDING_BASE,
+                binding: 544,
                 cbuf_byte_offset: 32,
             },
             Texture2dBinding {
-                binding: TEXTURE_2D_BINDING_BASE + 1,
+                binding: 545,
                 cbuf_byte_offset: 48,
             },
             Texture2dBinding {
-                binding: TEXTURE_2D_BINDING_BASE + 2,
+                binding: 546,
                 cbuf_byte_offset: 64,
             },
         ]
@@ -1538,4 +1539,129 @@ fn stage2_rejects_unmodeled_modes_and_direct_emit_lists_entrypoint_vars() {
     let _ = direct.emit(blk, None, Inst::Return);
     let spv = emit_spirv(&direct, &DeviceCaps::default()).unwrap();
     assert_spirv_val_ok("direct_emit_without_collect_resources", &spv);
+}
+
+#[test]
+fn spirv_val_validates_w8b_delta_stage_bindings_f2i_sat_and_bfe_bfi_edges() {
+    const OP_DECORATE: u32 = 71;
+    const DEC_BINDING: u32 = 33;
+    let has_binding = |words: &[u32], binding: u32| {
+        words
+            .windows(4)
+            .any(|w| (w[0] & 0xFFFF) == OP_DECORATE && w[2] == DEC_BINDING && w[3] == binding)
+    };
+    let cfg = TranslateConfig::default();
+
+    // 1. Per-stage DescriptorSet 0 binding layout: Vertex cbuf 0 = 0, Fragment cbuf 0 = 512, tex 0 = 544.
+    let vs = translate_maxwell_to_spirv(&fixture_vertex_cbuf_transform(), &cfg).unwrap();
+    assert_eq!(
+        vs.resources.cbufs[0].descriptor_binding,
+        cbuf_descriptor_binding(ShaderStage::Vertex, 0)
+    );
+    assert!(has_binding(&vs.spirv, 0));
+    assert!(!has_binding(&vs.spirv, 512));
+
+    let fs_hdr =
+        MaxwellHeader::synthetic_fragment(&[(0, [PixelImap::Perspective; 4])], 0x0000_000F, false);
+    let fs_cbuf_tex = build_stream(
+        fs_hdr,
+        &[
+            // LDC R0, c[0x0][0x0] (guest cbuf slot 0 -> descriptor binding 512)
+            (0xEF90u64 << 48) | (4u64 << 48) | PRED_PT | (255u64 << 8),
+            // TEXS.2D.F32.RGBA R0, R2, R0, R0, 0x8 (tex 0 -> descriptor binding 544)
+            (0xD000u64 << 48)
+                | (1u64 << 59)
+                | (1u64 << 53)
+                | (4u64 << 50)
+                | (2u64 << 28)
+                | (8u64 << 36)
+                | PRED_PT,
+            enc_exit(),
+        ],
+    );
+    let fs = translate_maxwell_to_spirv(&fs_cbuf_tex, &cfg).unwrap();
+    assert_eq!(
+        fs.resources.cbufs[0].descriptor_binding,
+        cbuf_descriptor_binding(ShaderStage::Fragment, 0)
+    );
+    assert_eq!(
+        fs.resources.textures_2d[0].binding,
+        texture_2d_descriptor_binding(ShaderStage::Fragment, 0)
+    );
+    assert!(has_binding(&fs.spirv, 512));
+    assert!(has_binding(&fs.spirv, 544));
+    assert!(!has_binding(&fs.spirv, 0));
+    assert_spirv_val_ok("w8b_delta_fragment_stage_disjoint_bindings", &fs.spirv);
+
+    // 2. F2I signed & unsigned saturation on dynamic cbuf input + 2^31, -2^31, 2^32, ±Inf, NaN.
+    let f2i_s = |dst: u64, src: u64| {
+        (0x5CB0u64 << 48) | (1u64 << 12) | (2u64 << 10) | (2u64 << 8) | PRED_PT | (src << 20) | dst
+    };
+    let f2i_u = |dst: u64, src: u64| {
+        (0x5CB0u64 << 48) | (2u64 << 10) | (2u64 << 8) | PRED_PT | (src << 20) | dst
+    };
+    let f2i_stream = build_stream(
+        fs_hdr,
+        &[
+            (0xEF90u64 << 48) | (4u64 << 48) | PRED_PT | (255u64 << 8) | 1, // R1 = c[0][0]
+            enc_mov32i(2, 0x4F00_0000),                                     // +2^31
+            enc_mov32i(3, 0xCF00_0000),                                     // -2^31
+            enc_mov32i(4, 0x4F80_0000),                                     // +2^32
+            enc_mov32i(5, f32::INFINITY.to_bits()),                         // +Inf
+            enc_mov32i(6, f32::NEG_INFINITY.to_bits()),                     // -Inf
+            enc_mov32i(7, f32::NAN.to_bits()),                              // NaN
+            f2i_s(0, 1),
+            f2i_u(0, 1),
+            f2i_s(0, 2),
+            f2i_s(0, 3),
+            f2i_u(0, 4),
+            f2i_s(0, 5),
+            f2i_u(0, 5),
+            f2i_s(0, 6),
+            f2i_u(0, 6),
+            f2i_s(0, 7),
+            f2i_u(0, 7),
+            enc_exit(),
+        ],
+    );
+    let f2i_res = translate_maxwell_to_spirv(&f2i_stream, &cfg).unwrap();
+    assert_spirv_val_ok("w8b_delta_f2i_saturation_edges", &f2i_res.spirv);
+
+    // 3. BFE & BFI UB-free clamping across offset = 31/32/33, count = 0/8/32, crossing (24,16).
+    let bfe_s = |dst: u64, base: u64, pack: u64| {
+        (0x5C00u64 << 48) | (1u64 << 48) | PRED_PT | (base << 8) | (pack << 20) | dst
+    };
+    let bfe_u = |dst: u64, base: u64, pack: u64| {
+        (0x5C00u64 << 48) | PRED_PT | (base << 8) | (pack << 20) | dst
+    };
+    let bfi = |dst: u64, ins: u64, pack: u64, base: u64| {
+        (0x5BF0u64 << 48) | PRED_PT | (ins << 8) | (pack << 20) | (base << 39) | dst
+    };
+    let bfe_bfi_stream = build_stream(
+        fs_hdr,
+        &[
+            enc_mov32i(1, 0x8000_0001), // negative base
+            enc_mov32i(2, 0x1234_5678), // positive base
+            enc_mov32i(3, 0x081F),      // offset=31, count=8
+            enc_mov32i(4, 0x0820),      // offset=32, count=8
+            enc_mov32i(5, 0x2021),      // offset=33, count=32
+            enc_mov32i(6, 0x0004),      // offset=4, count=0
+            enc_mov32i(7, 0x1018),      // offset=24, count=16 (crossing)
+            bfe_s(0, 1, 3),
+            bfe_s(0, 1, 4),
+            bfe_s(0, 1, 5),
+            bfe_s(0, 2, 4),
+            bfe_s(0, 1, 6),
+            bfe_u(0, 1, 4),
+            bfe_u(0, 2, 7),
+            bfi(0, 2, 3, 1),
+            bfi(0, 2, 4, 1),
+            bfi(0, 2, 5, 1),
+            bfi(0, 2, 6, 1),
+            bfi(0, 2, 7, 1),
+            enc_exit(),
+        ],
+    );
+    let bfe_bfi_res = translate_maxwell_to_spirv(&bfe_bfi_stream, &cfg).unwrap();
+    assert_spirv_val_ok("w8b_delta_bfe_bfi_edge_cases", &bfe_bfi_res.spirv);
 }

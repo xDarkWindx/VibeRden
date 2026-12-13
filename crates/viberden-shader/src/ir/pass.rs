@@ -1,12 +1,11 @@
 //! Bounded, memoized IR pass helpers and translation watchdog (`docs/architecture.md` §8.3).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use crate::contract::{ShaderCacheKey, ShaderError};
-use crate::ir::{
-    AttrId, CbufBinding, Inst, IrProgram, SysVal, TEXTURE_2D_BINDING_BASE, Texture2dBinding,
-    ValueId,
+use crate::contract::{
+    ShaderCacheKey, ShaderError, cbuf_descriptor_binding, texture_2d_descriptor_binding,
 };
+use crate::ir::{AttrId, CbufBinding, Inst, IrProgram, SysVal, Texture2dBinding, ValueId};
 
 /// Bounded node-visit budget preventing runaway IR analysis passes (§8.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +165,7 @@ pub fn collect_resources(
         .into_iter()
         .map(|(binding, max_byte_offset)| CbufBinding {
             binding,
+            descriptor_binding: cbuf_descriptor_binding(program.stage, binding),
             max_byte_offset,
         })
         .collect();
@@ -175,7 +175,7 @@ pub fn collect_resources(
         .map(|(idx, cbuf_byte_offset)| {
             let slot = u32::try_from(idx).unwrap_or(u32::MAX);
             Texture2dBinding {
-                binding: TEXTURE_2D_BINDING_BASE.saturating_add(slot),
+                binding: texture_2d_descriptor_binding(program.stage, slot),
                 cbuf_byte_offset,
             }
         })
@@ -205,6 +205,7 @@ fn inspect_trace_node(program: &IrProgram, id: ValueId) -> TraceStep {
             byte_offset,
         }) => TraceStep::Resolved(Some(CbufBinding {
             binding: *binding,
+            descriptor_binding: cbuf_descriptor_binding(program.stage, *binding),
             max_byte_offset: *byte_offset,
         })),
         Some(Inst::BitcastU32ToF32(src) | Inst::BitcastF32ToU32(src)) => {
@@ -238,16 +239,20 @@ pub fn trace_cbuf_origin(
         return Ok(cached);
     }
     budget.visit("trace_cbuf_origin")?;
+    let mut in_stack: HashSet<ValueId> = HashSet::new();
     let mut stack: Vec<TraceFrame> = match inspect_trace_node(program, root) {
         TraceStep::Resolved(res) => {
             memo.insert(root, res);
             return Ok(res);
         }
-        TraceStep::Descend(children) => vec![TraceFrame {
-            id: root,
-            children,
-            next_child: 0,
-        }],
+        TraceStep::Descend(children) => {
+            in_stack.insert(root);
+            vec![TraceFrame {
+                id: root,
+                children,
+                next_child: 0,
+            }]
+        }
     };
 
     let mut last_result: Option<CbufBinding> = None;
@@ -255,12 +260,14 @@ pub fn trace_cbuf_origin(
         if let Some(hit) = last_result {
             let finished_id = top.id;
             stack.pop();
+            in_stack.remove(&finished_id);
             memo.insert(finished_id, Some(hit));
             continue;
         }
         let Some(&child) = top.children.get(top.next_child) else {
             let finished_id = top.id;
             stack.pop();
+            in_stack.remove(&finished_id);
             memo.insert(finished_id, None);
             last_result = None;
             continue;
@@ -271,7 +278,7 @@ pub fn trace_cbuf_origin(
             last_result = cached;
             continue;
         }
-        if stack.iter().any(|f| f.id == child) {
+        if in_stack.contains(&child) {
             last_result = None;
             continue;
         }
@@ -282,6 +289,7 @@ pub fn trace_cbuf_origin(
                 last_result = res;
             }
             TraceStep::Descend(children) => {
+                in_stack.insert(child);
                 stack.push(TraceFrame {
                     id: child,
                     children,
@@ -361,6 +369,7 @@ mod tests {
             origin,
             Some(CbufBinding {
                 binding: 2,
+                descriptor_binding: cbuf_descriptor_binding(ShaderStage::Vertex, 2),
                 max_byte_offset: 16,
             })
         );
@@ -381,6 +390,7 @@ mod tests {
             trace_cbuf_origin(&prog, phi, &mut budget2, &mut memo2).unwrap(),
             Some(CbufBinding {
                 binding: 2,
+                descriptor_binding: cbuf_descriptor_binding(ShaderStage::Vertex, 2),
                 max_byte_offset: 16,
             })
         );
@@ -460,6 +470,7 @@ mod tests {
             prog.resources.cbufs,
             vec![CbufBinding {
                 binding: 1,
+                descriptor_binding: cbuf_descriptor_binding(ShaderStage::Fragment, 1),
                 max_byte_offset: 48,
             }]
         );
@@ -514,14 +525,14 @@ mod tests {
         assert_eq!(
             prog.resources.textures_2d[0],
             Texture2dBinding {
-                binding: TEXTURE_2D_BINDING_BASE,
+                binding: texture_2d_descriptor_binding(ShaderStage::Fragment, 0),
                 cbuf_byte_offset: 0,
             }
         );
         assert_eq!(
             prog.resources.textures_2d[19],
             Texture2dBinding {
-                binding: TEXTURE_2D_BINDING_BASE + 19,
+                binding: texture_2d_descriptor_binding(ShaderStage::Fragment, 19),
                 cbuf_byte_offset: 76,
             }
         );
@@ -555,6 +566,7 @@ mod tests {
             found,
             Some(CbufBinding {
                 binding: 3,
+                descriptor_binding: cbuf_descriptor_binding(ShaderStage::Fragment, 3),
                 max_byte_offset: 24,
             })
         );
@@ -582,6 +594,34 @@ mod tests {
         let mut m_cyc = MemoCache::default();
         assert_eq!(
             trace_cbuf_origin(&cyc, phi_id, &mut b_cyc, &mut m_cyc).unwrap(),
+            None
+        );
+
+        // Two-node mutually recursive Phi cycle terminates in O(1) per edge via `in_stack`.
+        let mut cyc2 = IrProgram::new(ShaderStage::Fragment);
+        let c0 = cyc2.new_block();
+        let p0 = ValueId(0);
+        let p1 = ValueId(1);
+        let _ = cyc2.emit(
+            c0,
+            Some(IrType::U32),
+            Inst::Phi {
+                ty: IrType::U32,
+                incoming: vec![(c0, p1)],
+            },
+        );
+        let _ = cyc2.emit(
+            c0,
+            Some(IrType::U32),
+            Inst::Phi {
+                ty: IrType::U32,
+                incoming: vec![(c0, p0)],
+            },
+        );
+        let mut b_cyc2 = IrPassBudget::new(16);
+        let mut m_cyc2 = MemoCache::default();
+        assert_eq!(
+            trace_cbuf_origin(&cyc2, p0, &mut b_cyc2, &mut m_cyc2).unwrap(),
             None
         );
     }

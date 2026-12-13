@@ -15,8 +15,10 @@ pub mod ir;
 
 pub use backend::spirv::{SPIRV_MAGIC, SPIRV_VERSION_1_3, emit_spirv, validate_spirv_structure};
 pub use contract::{
-    DeviceCaps, ShaderCacheKey, ShaderError, ShaderStage, ShaderUnknownOpcodePolicy,
-    TRANSLATOR_REVISION, TranslateConfig, TranslateResult, TranslateStats, hash_spirv_words,
+    DeviceCaps, STAGE_BINDING_STRIDE, ShaderCacheKey, ShaderError, ShaderStage,
+    ShaderUnknownOpcodePolicy, TRANSLATOR_REVISION, TranslateConfig, TranslateResult,
+    TranslateStats, cbuf_descriptor_binding, hash_spirv_words, stage_binding_base,
+    texture_2d_descriptor_binding,
 };
 pub use header::{MAXWELL_HEADER_BYTES, MaxwellHeader, MaxwellSphType, PixelImap};
 pub use ir::{

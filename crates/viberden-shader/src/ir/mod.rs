@@ -230,7 +230,10 @@ pub const TEXTURE_2D_BINDING_BASE: u32 = 32;
 /// Constant buffer binding usage summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CbufBinding {
+    /// Guest Maxwell constant buffer slot (`0..18`).
     pub binding: u32,
+    /// Assigned Vulkan `Binding` in `DescriptorSet 0` (`cbuf_descriptor_binding(stage, binding)`).
+    pub descriptor_binding: u32,
     pub max_byte_offset: u32,
 }
 

@@ -367,33 +367,12 @@ impl LowerCtx<'_> {
         let is_signed = ((raw >> 48) & 1) != 0;
         let c0 = self.const_u32(0);
         let c8 = self.const_u32(8);
-        let bit_off = self.emit(
-            Some(IrType::U32),
-            Inst::BitFieldExtract {
-                base: pack,
-                offset: c0,
-                count: c8,
-                signed: false,
-            },
-        );
-        let count = self.emit(
-            Some(IrType::U32),
-            Inst::BitFieldExtract {
-                base: pack,
-                offset: c8,
-                count: c8,
-                signed: false,
-            },
-        );
-        let extracted = self.emit(
-            Some(IrType::U32),
-            Inst::BitFieldExtract {
-                base,
-                offset: bit_off,
-                count,
-                signed: is_signed,
-            },
-        );
+        let c31 = self.const_u32(31);
+        let c32 = self.const_u32(32);
+        let c255 = self.const_u32(0xFF);
+        let bit_off = self.emit(Some(IrType::U32), Inst::BitAnd(pack, c255));
+        let shifted = self.emit(Some(IrType::U32), Inst::ShrU(pack, c8));
+        let count = self.emit(Some(IrType::U32), Inst::BitAnd(shifted, c255));
         let zero_count = self.emit(
             Some(IrType::U1),
             Inst::CmpU32 {
@@ -403,12 +382,74 @@ impl LowerCtx<'_> {
                 rhs: c0,
             },
         );
+        let offset_ge_32 = self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Ge,
+                signed: false,
+                lhs: bit_off,
+                rhs: c32,
+            },
+        );
+        // Clamp operands so safe_offset <= 31 and safe_offset + safe_count <= 32 (SPIR-V UB-free).
+        let safe_offset = self.emit(Some(IrType::U32), Inst::UMin(bit_off, c31));
+        let rem = self.emit(Some(IrType::U32), Inst::ISub(c32, safe_offset));
+        let safe_count = self.emit(Some(IrType::U32), Inst::UMin(count, rem));
+        let extracted = self.emit(
+            Some(IrType::U32),
+            Inst::BitFieldExtract {
+                base,
+                offset: safe_offset,
+                count: safe_count,
+                signed: is_signed,
+            },
+        );
+        let after_oob = if is_signed {
+            let is_neg = self.emit(
+                Some(IrType::U1),
+                Inst::CmpU32 {
+                    op: CmpOp::Lt,
+                    signed: true,
+                    lhs: base,
+                    rhs: c0,
+                },
+            );
+            let all_ones = self.const_u32(0xFFFF_FFFF);
+            let replicated = self.emit(
+                Some(IrType::U32),
+                Inst::Select {
+                    cond: is_neg,
+                    if_true: all_ones,
+                    if_false: c0,
+                    ty: IrType::U32,
+                },
+            );
+            self.emit(
+                Some(IrType::U32),
+                Inst::Select {
+                    cond: offset_ge_32,
+                    if_true: replicated,
+                    if_false: extracted,
+                    ty: IrType::U32,
+                },
+            )
+        } else {
+            self.emit(
+                Some(IrType::U32),
+                Inst::Select {
+                    cond: offset_ge_32,
+                    if_true: c0,
+                    if_false: extracted,
+                    ty: IrType::U32,
+                },
+            )
+        };
         let res = self.emit(
             Some(IrType::U32),
             Inst::Select {
                 cond: zero_count,
                 if_true: c0,
-                if_false: extracted,
+                if_false: after_oob,
                 ty: IrType::U32,
             },
         );
@@ -432,28 +473,14 @@ impl LowerCtx<'_> {
         }
         let dest = reg_field(raw, 0);
         let insert = self.read_u32(reg_field(raw, 8));
-        let c0 = self.const_u32(0);
         let c8 = self.const_u32(8);
+        let c31 = self.const_u32(31);
         let c32 = self.const_u32(32);
-        let bit_off = self.emit(
-            Some(IrType::U32),
-            Inst::BitFieldExtract {
-                base: pack,
-                offset: c0,
-                count: c8,
-                signed: false,
-            },
-        );
-        let raw_count = self.emit(
-            Some(IrType::U32),
-            Inst::BitFieldExtract {
-                base: pack,
-                offset: c8,
-                count: c8,
-                signed: false,
-            },
-        );
-        let exceed_off = self.emit(
+        let c255 = self.const_u32(0xFF);
+        let bit_off = self.emit(Some(IrType::U32), Inst::BitAnd(pack, c255));
+        let shifted = self.emit(Some(IrType::U32), Inst::ShrU(pack, c8));
+        let count = self.emit(Some(IrType::U32), Inst::BitAnd(shifted, c255));
+        let offset_ge_32 = self.emit(
             Some(IrType::U1),
             Inst::CmpU32 {
                 op: CmpOp::Ge,
@@ -462,21 +489,23 @@ impl LowerCtx<'_> {
                 rhs: c32,
             },
         );
-        let remaining = self.emit(Some(IrType::U32), Inst::ISub(c32, bit_off));
-        let safe_count = self.emit(Some(IrType::U32), Inst::UMin(raw_count, remaining));
+        // Clamp offset to <= 31 first so rem = 32 - safe_offset is always in 1..=32 (never wraps).
+        let safe_offset = self.emit(Some(IrType::U32), Inst::UMin(bit_off, c31));
+        let rem = self.emit(Some(IrType::U32), Inst::ISub(c32, safe_offset));
+        let safe_count = self.emit(Some(IrType::U32), Inst::UMin(count, rem));
         let inserted = self.emit(
             Some(IrType::U32),
             Inst::BitFieldInsert {
                 base,
                 insert,
-                offset: bit_off,
+                offset: safe_offset,
                 count: safe_count,
             },
         );
         let res = self.emit(
             Some(IrType::U32),
             Inst::Select {
-                cond: exceed_off,
+                cond: offset_ge_32,
                 if_true: base,
                 if_false: inserted,
                 ty: IrType::U32,
@@ -553,10 +582,80 @@ impl LowerCtx<'_> {
             2 => self.emit(Some(IrType::F32), Inst::FCeil(op_a)),
             _ => self.emit(Some(IrType::F32), Inst::FTrunc(op_a)),
         };
+        // Clamp NaN and out-of-range floats BEFORE OpConvertFToS/U (SPIR-V UB otherwise),
+        // then saturate values >= 2^31 (signed) or >= 2^32 (unsigned) to MAX_INT/MAX_UINT.
+        let zero_f = self.const_f32(0.0f32);
+        let is_nan = self.emit(
+            Some(IrType::U1),
+            Inst::CmpF32 {
+                op: CmpOp::Ne,
+                ordered: false,
+                lhs: op_a,
+                rhs: op_a,
+            },
+        );
+        let safe = self.emit(
+            Some(IrType::F32),
+            Inst::Select {
+                cond: is_nan,
+                if_true: zero_f,
+                if_false: rounded,
+                ty: IrType::F32,
+            },
+        );
         let res = if is_signed {
-            self.emit(Some(IrType::U32), Inst::ConvertFToS(rounded))
+            // -2^31 and 0x1.fffffep30f (2^31 - 128, largest f32 strictly < 2^31).
+            let min_val = self.const_f32(f32::from_bits(0xCF00_0000));
+            let max_safe = self.const_f32(f32::from_bits(0x4EFF_FFFF));
+            let clamped_lo = self.emit(Some(IrType::F32), Inst::FMax(safe, min_val));
+            let clamped = self.emit(Some(IrType::F32), Inst::FMin(clamped_lo, max_safe));
+            let conv = self.emit(Some(IrType::U32), Inst::ConvertFToS(clamped));
+            let hi_bound = self.const_f32(f32::from_bits(0x4F00_0000)); // 2^31
+            let ge_hi = self.emit(
+                Some(IrType::U1),
+                Inst::CmpF32 {
+                    op: CmpOp::Ge,
+                    ordered: true,
+                    lhs: rounded,
+                    rhs: hi_bound,
+                },
+            );
+            let sat_max = self.const_u32(0x7FFF_FFFF);
+            self.emit(
+                Some(IrType::U32),
+                Inst::Select {
+                    cond: ge_hi,
+                    if_true: sat_max,
+                    if_false: conv,
+                    ty: IrType::U32,
+                },
+            )
         } else {
-            self.emit(Some(IrType::U32), Inst::ConvertFToU(rounded))
+            // 0.0 and 0x1.fffffep31f (2^32 - 256, largest f32 strictly < 2^32).
+            let max_safe = self.const_f32(f32::from_bits(0x4F7F_FFFF));
+            let clamped_lo = self.emit(Some(IrType::F32), Inst::FMax(safe, zero_f));
+            let clamped = self.emit(Some(IrType::F32), Inst::FMin(clamped_lo, max_safe));
+            let conv = self.emit(Some(IrType::U32), Inst::ConvertFToU(clamped));
+            let hi_bound = self.const_f32(f32::from_bits(0x4F80_0000)); // 2^32
+            let ge_hi = self.emit(
+                Some(IrType::U1),
+                Inst::CmpF32 {
+                    op: CmpOp::Ge,
+                    ordered: true,
+                    lhs: rounded,
+                    rhs: hi_bound,
+                },
+            );
+            let sat_max = self.const_u32(0xFFFF_FFFF);
+            self.emit(
+                Some(IrType::U32),
+                Inst::Select {
+                    cond: ge_hi,
+                    if_true: sat_max,
+                    if_false: conv,
+                    ty: IrType::U32,
+                },
+            )
         };
         self.write_u32(dest, res, guard);
         Ok(())
@@ -1933,5 +2032,126 @@ mod tests {
                 "expected UnsupportedFeature in vertex stage for 0x{insn:016x}"
             );
         }
+    }
+
+    #[test]
+    fn stage2_f2i_nan_inf_out_of_range_saturation_ir() {
+        use crate::ir::CmpOp;
+        // Signed F2I.S32.F32: NaN->0.0, clamp [-2^31, 0x4EFF_FFFF], ConvertFToS, >= 2^31 -> 0x7FFF_FFFF.
+        let signed_f2i = (0x5CB0u64 << 48) | (1u64 << 12) | (2u64 << 10) | (2u64 << 8) | PT;
+        let si = lower_fs(&[signed_f2i, EXIT]).unwrap();
+        assert!(si.iter().any(|i| matches!(
+            i,
+            Inst::CmpF32 {
+                op: CmpOp::Ne,
+                ordered: false,
+                ..
+            }
+        )));
+        assert!(si.iter().any(|i| matches!(i, Inst::ConstF32(0xCF00_0000))));
+        assert!(si.iter().any(|i| matches!(i, Inst::ConstF32(0x4EFF_FFFF))));
+        assert!(si.iter().any(|i| matches!(i, Inst::FMax(_, _))));
+        assert!(si.iter().any(|i| matches!(i, Inst::FMin(_, _))));
+        assert!(si.iter().any(|i| matches!(i, Inst::ConvertFToS(_))));
+        assert!(si.iter().any(|i| matches!(i, Inst::ConstF32(0x4F00_0000))));
+        assert!(si.iter().any(|i| matches!(
+            i,
+            Inst::CmpF32 {
+                op: CmpOp::Ge,
+                ordered: true,
+                ..
+            }
+        )));
+        assert!(si.iter().any(|i| matches!(i, Inst::ConstU32(0x7FFF_FFFF))));
+
+        // Unsigned F2I.U32.F32: NaN->0.0, clamp [0.0, 0x4F7F_FFFF], ConvertFToU, >= 2^32 -> 0xFFFF_FFFF.
+        let unsigned_f2i = (0x5CB0u64 << 48) | (2u64 << 10) | (2u64 << 8) | PT;
+        let ui = lower_fs(&[unsigned_f2i, EXIT]).unwrap();
+        assert!(ui.iter().any(|i| matches!(
+            i,
+            Inst::CmpF32 {
+                op: CmpOp::Ne,
+                ordered: false,
+                ..
+            }
+        )));
+        assert!(ui.iter().any(|i| matches!(i, Inst::ConstF32(0x4F7F_FFFF))));
+        assert!(ui.iter().any(|i| matches!(i, Inst::FMax(_, _))));
+        assert!(ui.iter().any(|i| matches!(i, Inst::FMin(_, _))));
+        assert!(ui.iter().any(|i| matches!(i, Inst::ConvertFToU(_))));
+        assert!(ui.iter().any(|i| matches!(i, Inst::ConstF32(0x4F80_0000))));
+        assert!(ui.iter().any(|i| matches!(
+            i,
+            Inst::CmpF32 {
+                op: CmpOp::Ge,
+                ordered: true,
+                ..
+            }
+        )));
+        assert!(ui.iter().any(|i| matches!(i, Inst::ConstU32(0xFFFF_FFFF))));
+    }
+
+    #[test]
+    fn stage2_bfe_bfi_ub_free_clamping_ir() {
+        use crate::ir::CmpOp;
+        // Signed BFE: extracts offset/count via BitAnd(0xFF)/ShrU(8), clamps offset<=31 and
+        // count<=32-safe_offset, replicates sign bit when offset>=32, returns 0 when count==0.
+        let signed_bfe = (0x5C00u64 << 48) | (1u64 << 48) | PT | (1u64 << 8) | (2u64 << 20);
+        let si = lower_fs(&[signed_bfe, EXIT]).unwrap();
+        assert!(si.iter().any(|i| matches!(i, Inst::ConstU32(0xFF))));
+        assert!(si.iter().any(|i| matches!(i, Inst::ConstU32(31))));
+        assert!(si.iter().any(|i| matches!(i, Inst::ConstU32(32))));
+        assert!(si.iter().any(|i| matches!(i, Inst::BitAnd(_, _))));
+        assert!(si.iter().any(|i| matches!(i, Inst::ShrU(_, _))));
+        assert!(si.iter().any(|i| matches!(i, Inst::ISub(_, _))));
+        assert!(si.iter().any(|i| matches!(i, Inst::UMin(_, _))));
+        assert!(si.iter().any(|i| matches!(
+            i,
+            Inst::CmpU32 {
+                op: CmpOp::Ge,
+                signed: false,
+                ..
+            }
+        )));
+        assert!(si.iter().any(|i| matches!(
+            i,
+            Inst::CmpU32 {
+                op: CmpOp::Lt,
+                signed: true,
+                ..
+            }
+        )));
+        assert!(si.iter().any(|i| matches!(i, Inst::ConstU32(0xFFFF_FFFF))));
+        assert!(
+            si.iter()
+                .any(|i| matches!(i, Inst::BitFieldExtract { signed: true, .. }))
+        );
+
+        // Unsigned BFE: no signed Lt check, offset>=32 selects 0.
+        let unsigned_bfe = (0x5C00u64 << 48) | PT | (1u64 << 8) | (2u64 << 20);
+        let ui = lower_fs(&[unsigned_bfe, EXIT]).unwrap();
+        assert!(!ui.iter().any(|i| matches!(
+            i,
+            Inst::CmpU32 {
+                op: CmpOp::Lt,
+                signed: true,
+                ..
+            }
+        )));
+        assert!(
+            ui.iter()
+                .any(|i| matches!(i, Inst::BitFieldExtract { signed: false, .. }))
+        );
+
+        // BFI: clamps offset<=31 before 32-safe_offset so offset=33 never wraps; offset>=32 selects base.
+        let bfi = (0x5BF0u64 << 48) | PT | (1u64 << 8) | (2u64 << 20) | (3u64 << 39);
+        let bi = lower_fs(&[bfi, EXIT]).unwrap();
+        assert!(bi.iter().any(|i| matches!(i, Inst::ConstU32(0xFF))));
+        assert!(bi.iter().any(|i| matches!(i, Inst::ConstU32(31))));
+        assert!(bi.iter().any(|i| matches!(i, Inst::ConstU32(32))));
+        assert!(bi.iter().any(|i| matches!(i, Inst::ISub(_, _))));
+        assert!(bi.iter().any(|i| matches!(i, Inst::UMin(_, _))));
+        assert!(bi.iter().any(|i| matches!(i, Inst::BitFieldInsert { .. })));
+        assert!(bi.iter().any(|i| matches!(i, Inst::Select { .. })));
     }
 }

@@ -3,6 +3,7 @@
 //! All parsers are Layer 1 pure (`#![forbid(unsafe_code)]`), fail-closed on malformed guest bytes,
 //! and use checked arithmetic with zero panics or unchecked indexing.
 
+pub mod exefs;
 pub mod npdm;
 pub mod nro;
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -14,6 +15,10 @@ use std::fmt;
 
 use crate::page_table::PageTableError;
 
+pub use exefs::{
+    EXEFS_NSO_LOAD_ORDER, ExefsLoadPlan, ExefsLoadResult, ExefsLoadSegment, ExefsLoadedModule,
+    ExefsModuleInput, ExefsPlannedModule, load_exefs_into_page_table, plan_exefs_load,
+};
 pub use npdm::{AciHeader, AcidHeader, AcidLayout, NpdmHeader, NpdmMetadata, SacEntry};
 pub use nro::{
     MOD0_HEADER_SIZE, Mod0Header, NRO_HEADER_SIZE, NroHeader, NroImage, NroLoadError, NroLoadPlan,

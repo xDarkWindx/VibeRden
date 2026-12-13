@@ -52,10 +52,13 @@ pub use kernel_objects::{
     ThreadState, valid_core_mask, validate_core_affinity, validate_thread_priority,
 };
 pub use loader::{
-    AciHeader, AcidHeader, AcidLayout, LoaderError, MOD0_HEADER_SIZE, Mod0Header, NRO_HEADER_SIZE,
-    NSO_HEADER_SIZE, NpdmHeader, NpdmMetadata, NroHeader, NroImage, NroLoadError, NroLoadPlan,
-    NroLoadResult, NroLoadSegment, NroSegment, NsoExtent, NsoHeader, NsoImage, NsoSegmentHeader,
-    NsoSegmentKind, SacEntry, decompress_lz4_block, load_nro_into_page_table, plan_nro_load,
+    AciHeader, AcidHeader, AcidLayout, EXEFS_NSO_LOAD_ORDER, ExefsLoadPlan, ExefsLoadResult,
+    ExefsLoadSegment, ExefsLoadedModule, ExefsModuleInput, ExefsPlannedModule, LoaderError,
+    MOD0_HEADER_SIZE, Mod0Header, NRO_HEADER_SIZE, NSO_HEADER_SIZE, NpdmHeader, NpdmMetadata,
+    NroHeader, NroImage, NroLoadError, NroLoadPlan, NroLoadResult, NroLoadSegment, NroSegment,
+    NsoExtent, NsoHeader, NsoImage, NsoSegmentHeader, NsoSegmentKind, SacEntry,
+    decompress_lz4_block, load_exefs_into_page_table, load_nro_into_page_table, plan_exefs_load,
+    plan_nro_load,
 };
 pub use memory_types::{
     AddressSpaceKind, MemoryAttribute, MemoryInfo, MemoryPermission, MemoryState, PageInfo,

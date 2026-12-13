@@ -516,7 +516,7 @@ fn validate_plan_containment(
     Ok(())
 }
 
-fn validate_pre_commit(
+pub(crate) fn validate_pre_commit(
     page_table: &KPageTable,
     published: &PublishedPageTable,
     reservations: &[FreshMapReservation],
@@ -536,7 +536,7 @@ fn validate_pre_commit(
     Ok(())
 }
 
-fn abort_with_error(
+pub(crate) fn abort_with_error(
     page_table: &mut KPageTable,
     reservations: Vec<FreshMapReservation>,
     cause: LoaderError,
@@ -564,7 +564,7 @@ fn abort_all(
     (unmapped_paddrs, abort_errors)
 }
 
-fn require_page_aligned(value: u64) -> Result<(), LoaderError> {
+pub(crate) fn require_page_aligned(value: u64) -> Result<(), LoaderError> {
     if (value & GUEST_PAGE_MASK) != 0 {
         return Err(LoaderError::Misaligned {
             value,
@@ -574,7 +574,7 @@ fn require_page_aligned(value: u64) -> Result<(), LoaderError> {
     Ok(())
 }
 
-fn check_non_overlapping_ranges(ranges: &[(u64, u64); 3]) -> Result<(), LoaderError> {
+pub(crate) fn check_non_overlapping_ranges(ranges: &[(u64, u64); 3]) -> Result<(), LoaderError> {
     for (i, &(a_start, a_len)) in ranges.iter().enumerate() {
         if a_len == 0 {
             continue;

@@ -106,6 +106,7 @@ struct TestJitEnv {
     interrupt_after_write_exclusive_attempts: Option<(u32, CpuInterruptHandle, InterruptMask)>,
     clear_exclusive_calls: u32,
     ic_ops: Vec<(InstructionCacheOp, GuestVAddr)>,
+    cntpct_value: u64,
 }
 
 impl TestJitEnv {
@@ -122,6 +123,7 @@ impl TestJitEnv {
             interrupt_after_write_exclusive_attempts: None,
             clear_exclusive_calls: 0,
             ic_ops: Vec::new(),
+            cntpct_value: 0,
         }
     }
 
@@ -495,7 +497,7 @@ impl CpuEnv for TestJitEnv {
     }
 
     fn cntpct_el0(&self) -> u64 {
-        0
+        self.cntpct_value
     }
 
     fn cntfrq_el0(&self) -> u32 {
@@ -1908,4 +1910,431 @@ fn real_jit_b3_basic_block_upper_bound_caps_straight_line_nops_at_64() {
     );
     assert_eq!(env.ticks_added, crate::DYNARMIC_MAX_BLOCK_INSTRUCTIONS);
     assert_eq!(env.ticks_remaining, 0);
+}
+
+fn pack_u32x4(w0: u32, w1: u32, w2: u32, w3: u32) -> u128 {
+    u128::from(w0) | (u128::from(w1) << 32) | (u128::from(w2) << 64) | (u128::from(w3) << 96)
+}
+
+fn pack_u64x2(lo: u64, hi: u64) -> u128 {
+    u128::from(lo) | (u128::from(hi) << 64)
+}
+
+fn run_single_insn_with_ctx(insn: u32, init: CpuContext) -> (HaltReason, CpuContext) {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, 0);
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+
+    let base = 0x1000_u64;
+    let mut env = TestJitEnv::new(100);
+    env.map_page(base, PagePerms::RWX);
+    // Execute the target instruction followed by SVC #0.
+    env.write_insns(base, &[insn, 0xD400_0001_u32]);
+
+    let mut ctx = init;
+    ctx.pc = GuestVAddr::new(base);
+    core.set_context(&ctx).unwrap();
+
+    let halt = core.run(&mut env);
+    let after = core.context().unwrap();
+    (halt, after)
+}
+
+#[test]
+fn real_jit_amberlith_sdiv32_zero_and_int_min() {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, 0);
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+
+    let base = 0x1000_u64;
+    let mut env = TestJitEnv::new(100);
+    env.map_page(base, PagePerms::RWX);
+    // SDIV W0, W1, W2; SVC #0
+    env.write_insns(base, &[0x1AC2_0C20_u32, 0xD400_0001_u32]);
+
+    let cases: [(u32, u32, u32); 4] = [
+        (0x1234_5678, 0, 0),
+        (0x8000_0000, 0, 0),
+        (0x8000_0000, 0xFFFF_FFFF, 0x8000_0000),
+        (0xFFFF_FFF9, 2, 0xFFFF_FFFD), // -7 / 2 == -3
+    ];
+
+    for (lhs, rhs, expected) in cases {
+        let mut ctx = CpuContext {
+            pc: GuestVAddr::new(base),
+            ..CpuContext::default()
+        };
+        ctx.x[0] = 0xDEAD_BEEF;
+        ctx.x[1] = u64::from(lhs);
+        ctx.x[2] = u64::from(rhs);
+        core.set_context(&ctx).unwrap();
+        env.ticks_remaining = 100;
+
+        let halt = core.run(&mut env);
+        assert_eq!(halt, HaltReason::Svc { imm: 0 });
+        let after = core.context().unwrap();
+        assert_eq!(after.x[0], u64::from(expected));
+    }
+}
+
+#[test]
+fn real_jit_amberlith_sm4ekey_and_sm4e_worked_example() {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, 0);
+    let mut key_core =
+        DynarmicA64::<TestJitEnv>::new(img.clone(), &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+    let mut enc_core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+
+    let base = 0x1000_u64;
+    let mut key_env = TestJitEnv::new(100);
+    key_env.map_page(base, PagePerms::RWX);
+    // SM4EKEY V0.4S, V1.4S, V2.4S; SVC #0
+    key_env.write_insns(base, &[0xCE62_C820_u32, 0xD400_0001_u32]);
+
+    let mut enc_env = TestJitEnv::new(100);
+    enc_env.map_page(base, PagePerms::RWX);
+    // SM4E V0.4S, V1.4S; SVC #0
+    enc_env.write_insns(base, &[0xCEC0_8420_u32, 0xD400_0001_u32]);
+
+    // GM/T 0002-2012 SM4 worked example: K0..K3 = MK ^ FK, CK0..CK3 -> rk0..rk3.
+    let k_init = pack_u32x4(0xA292_FFA1, 0xDF01_FEBF, 0x99A1_2B0F, 0xC424_10CC);
+    let ck: [[u32; 4]; 8] = [
+        [0x0007_0E15, 0x1C23_2A31, 0x383F_464D, 0x545B_6269],
+        [0x7077_7E85, 0x8C93_9AA1, 0xA8AF_B6BD, 0xC4CB_D2D9],
+        [0xE0E7_EEF5, 0xFC03_0A11, 0x181F_262D, 0x343B_4249],
+        [0x5057_5E65, 0x6C73_7A81, 0x888F_969D, 0xA4AB_B2B9],
+        [0xC0C7_CED5, 0xDCE3_EAF1, 0xF8FF_060D, 0x141B_2229],
+        [0x3037_3E45, 0x4C53_5A61, 0x686F_767D, 0x848B_9299],
+        [0xA0A7_AEB5, 0xBCC3_CAD1, 0xD8DF_E6ED, 0xF4FB_0209],
+        [0x1017_1E25, 0x2C33_3A41, 0x484F_565D, 0x646B_7279],
+    ];
+
+    let mut key_state = k_init;
+    let mut block = pack_u32x4(0x0123_4567, 0x89AB_CDEF, 0xFEDC_BA98, 0x7654_3210);
+
+    for (round, round_ck) in ck.iter().enumerate() {
+        let mut kctx = CpuContext {
+            pc: GuestVAddr::new(base),
+            ..CpuContext::default()
+        };
+        kctx.v[1] = key_state;
+        kctx.v[2] = pack_u32x4(round_ck[0], round_ck[1], round_ck[2], round_ck[3]);
+        key_core.set_context(&kctx).unwrap();
+        key_env.ticks_remaining = 100;
+        assert_eq!(key_core.run(&mut key_env), HaltReason::Svc { imm: 0 });
+        key_state = key_core.context().unwrap().v[0];
+        if round == 0 {
+            assert_eq!(
+                key_state,
+                pack_u32x4(0xF121_86F9, 0x4166_2B61, 0x5A6A_B19A, 0x7BA9_2077)
+            );
+        }
+
+        let mut ectx = CpuContext {
+            pc: GuestVAddr::new(base),
+            ..CpuContext::default()
+        };
+        ectx.v[0] = block;
+        ectx.v[1] = key_state;
+        enc_core.set_context(&ectx).unwrap();
+        enc_env.ticks_remaining = 100;
+        assert_eq!(enc_core.run(&mut enc_env), HaltReason::Svc { imm: 0 });
+        block = enc_core.context().unwrap().v[0];
+    }
+
+    // Reverse final 4 words per SM4 specification: ciphertext is 681edf34 d206965e 86b3e94f 536e4246.
+    assert_eq!(
+        block,
+        pack_u32x4(0x536E_4246, 0x86B3_E94F, 0xD206_965E, 0x681E_DF34)
+    );
+}
+
+#[test]
+fn real_jit_amberlith_sqshlu_8_16_64_bit_lanes_and_qc() {
+    const QC_BIT: u32 = 1 << 27;
+
+    // SQSHLU V0.8B, V1.8B, #1 (0x2F09_6420): negative -> 0 (QC=1), 0x7F<<1 -> 0xFE (no sat).
+    let mut ctx = CpuContext::default();
+    ctx.v[1] = pack_u64x2(0xFE3F_0001_FF80_7F40, 0);
+    let (halt, after) = run_single_insn_with_ctx(0x2F09_6420, ctx);
+    assert_eq!(halt, HaltReason::Svc { imm: 0 });
+    assert_eq!(after.v[0], pack_u64x2(0x007E_0002_0000_FE80, 0));
+    assert_ne!(after.fpsr.raw() & QC_BIT, 0);
+
+    let mut ctx = CpuContext::default();
+    ctx.v[1] = pack_u64x2(0x7F40_2010_0804_0201, 0);
+    let (halt, after) = run_single_insn_with_ctx(0x2F09_6420, ctx);
+    assert_eq!(halt, HaltReason::Svc { imm: 0 });
+    assert_eq!(after.v[0], pack_u64x2(0xFE80_4020_1008_0402, 0));
+    assert_eq!(after.fpsr.raw() & QC_BIT, 0);
+
+    // SQSHLU V0.4H, V1.4H, #2 (0x2F12_6420): 0x4000<<2 -> 0xFFFF (sat), 0x3FFF<<2 -> 0xFFFC, neg -> 0.
+    let mut ctx = CpuContext::default();
+    ctx.v[1] = pack_u64x2(0xFFFF_8000_3FFF_4000, 0);
+    let (halt, after) = run_single_insn_with_ctx(0x2F12_6420, ctx);
+    assert_eq!(halt, HaltReason::Svc { imm: 0 });
+    assert_eq!(after.v[0], pack_u64x2(0x0000_0000_FFFC_FFFF, 0));
+    assert_ne!(after.fpsr.raw() & QC_BIT, 0);
+
+    // SQSHLU V0.2D, V1.2D, #1 (0x6F41_6420): high-32-bit values must not truncate to 32-bit int.
+    let mut ctx = CpuContext::default();
+    ctx.v[1] = pack_u64x2(0x0000_0001_0000_0000, 0x4000_0000_0000_0000);
+    let (halt, after) = run_single_insn_with_ctx(0x6F41_6420, ctx);
+    assert_eq!(halt, HaltReason::Svc { imm: 0 });
+    assert_eq!(
+        after.v[0],
+        pack_u64x2(0x0000_0002_0000_0000, 0x8000_0000_0000_0000)
+    );
+    assert_eq!(after.fpsr.raw() & QC_BIT, 0);
+}
+
+#[test]
+fn real_jit_amberlith_frint_and_frsqrte_preserve_ixc_and_edge_cases() {
+    let run_fp = |insn: u32, v1: u128, init_fpsr: u32| -> CpuContext {
+        let mut ctx = CpuContext {
+            fpcr: Fpcr::new(0),
+            fpsr: Fpsr::new(init_fpsr),
+            ..CpuContext::default()
+        };
+        ctx.v[1] = v1;
+        let (halt, after) = run_single_insn_with_ctx(insn, ctx);
+        assert_eq!(halt, HaltReason::Svc { imm: 0 });
+        after
+    };
+
+    // Scalar non-exact FRINTN / FRINTP / FRINTM / FRINTZ (S0, S1):
+    // FPSR.IXC must stay 0 when previously 0, and stay 1 when previously 1.
+    let scalar_frint_cases: [(u32, f32, f32); 4] = [
+        (0x1E24_4020, 1.5_f32, 2.0_f32),    // FRINTN S0, S1
+        (0x1E24_C020, 1.25_f32, 2.0_f32),   // FRINTP S0, S1
+        (0x1E25_4020, 1.75_f32, 1.0_f32),   // FRINTM S0, S1
+        (0x1E25_C020, -1.75_f32, -1.0_f32), // FRINTZ S0, S1
+    ];
+    for (insn, input, expected) in scalar_frint_cases {
+        let after_clear = run_fp(insn, u128::from(input.to_bits()), 0);
+        assert_eq!(after_clear.v[0], u128::from(expected.to_bits()));
+        assert_eq!(after_clear.fpsr.raw() & 0x1F, 0);
+
+        let after_sticky = run_fp(insn, u128::from(input.to_bits()), Fpsr::IXC_BIT);
+        assert_eq!(after_sticky.v[0], u128::from(expected.to_bits()));
+        assert_eq!(after_sticky.fpsr.raw() & Fpsr::IXC_BIT, Fpsr::IXC_BIT);
+    }
+
+    // Vector non-exact FRINTN / FRINTP / FRINTM / FRINTZ (V0.4S, V1.4S).
+    let vec_in = pack_u32x4(
+        1.25_f32.to_bits(),
+        2.5_f32.to_bits(),
+        (-1.75_f32).to_bits(),
+        3.1_f32.to_bits(),
+    );
+    let vec_frint_cases: [(u32, [f32; 4]); 4] = [
+        (0x4E21_8820, [1.0, 2.0, -2.0, 3.0]), // FRINTN V0.4S, V1.4S
+        (0x4EA1_8820, [2.0, 3.0, -1.0, 4.0]), // FRINTP V0.4S, V1.4S
+        (0x4E21_9820, [1.0, 2.0, -2.0, 3.0]), // FRINTM V0.4S, V1.4S
+        (0x4EA1_9820, [1.0, 2.0, -1.0, 3.0]), // FRINTZ V0.4S, V1.4S
+    ];
+    for (insn, expected) in vec_frint_cases {
+        let exp_v = pack_u32x4(
+            expected[0].to_bits(),
+            expected[1].to_bits(),
+            expected[2].to_bits(),
+            expected[3].to_bits(),
+        );
+        let after_clear = run_fp(insn, vec_in, 0);
+        assert_eq!(after_clear.v[0], exp_v);
+        assert_eq!(after_clear.fpsr.raw() & 0x1F, 0);
+
+        let after_sticky = run_fp(insn, vec_in, Fpsr::IXC_BIT);
+        assert_eq!(after_sticky.v[0], exp_v);
+        assert_eq!(after_sticky.fpsr.raw() & Fpsr::IXC_BIT, Fpsr::IXC_BIT);
+    }
+
+    // Scalar FRSQRTE S0, S1 (0x7EA1_D820):
+    // - normal input: IXC stays 0 when clear, stays 1 when sticky.
+    let rsq_norm_clear = run_fp(0x7EA1_D820, u128::from(2.0_f32.to_bits()), 0);
+    assert_eq!(rsq_norm_clear.fpsr.raw() & 0x1F, 0);
+    let rsq_norm_sticky = run_fp(0x7EA1_D820, u128::from(2.0_f32.to_bits()), Fpsr::IXC_BIT);
+    assert_eq!(rsq_norm_sticky.fpsr.raw() & Fpsr::IXC_BIT, Fpsr::IXC_BIT);
+
+    // - edge case 0.0 -> +inf, DZC (0x02) only, no IXC.
+    let rsq_zero = run_fp(0x7EA1_D820, u128::from(0.0_f32.to_bits()), 0);
+    assert_eq!(rsq_zero.v[0], u128::from(0x7F80_0000_u32));
+    assert_eq!(rsq_zero.fpsr.raw() & 0x1F, 0x02);
+
+    // - edge case -1.0 -> IOC (0x01) only, no IXC.
+    let rsq_neg = run_fp(0x7EA1_D820, u128::from((-1.0_f32).to_bits()), 0);
+    assert_eq!(rsq_neg.fpsr.raw() & 0x1F, 0x01);
+
+    // Vector FRSQRTE V0.4S, V1.4S (0x6EA1_D820): normal inputs preserve IXC (both 0 and 1).
+    let rsq_vec_in = pack_u32x4(
+        2.0_f32.to_bits(),
+        3.0_f32.to_bits(),
+        4.0_f32.to_bits(),
+        5.0_f32.to_bits(),
+    );
+    let rsq_vec_clear = run_fp(0x6EA1_D820, rsq_vec_in, 0);
+    assert_eq!(rsq_vec_clear.fpsr.raw() & 0x1F, 0);
+    let rsq_vec_sticky = run_fp(0x6EA1_D820, rsq_vec_in, Fpsr::IXC_BIT);
+    assert_eq!(rsq_vec_sticky.fpsr.raw() & Fpsr::IXC_BIT, Fpsr::IXC_BIT);
+}
+
+#[test]
+fn real_jit_amberlith_mrs_cntvct_daif_and_unknown_unallocated() {
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let cfg = base_config(&mon, 0);
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+
+    let base = 0x1000_u64;
+    let mut env = TestJitEnv::new(100);
+    env.cntpct_value = 0x1234_5678_9ABC_DEF0;
+    env.map_page(base, PagePerms::RWX);
+    // MRS X0, CNTVCT_EL0; MRS X1, DAIF; SVC #0
+    env.write_insns(base, &[0xD53B_E040_u32, 0xD53B_4221_u32, 0xD400_0001_u32]);
+
+    let mut ctx = CpuContext {
+        pc: GuestVAddr::new(base),
+        ..CpuContext::default()
+    };
+    ctx.x[1] = 0xCAFE_BABE;
+    core.set_context(&ctx).unwrap();
+
+    let halt = core.run(&mut env);
+    assert_eq!(halt, HaltReason::Svc { imm: 0 });
+    let after = core.context().unwrap();
+    assert_eq!(after.x[0], 0x1234_5678_9ABC_DEF0);
+    assert_eq!(after.x[1], 0);
+
+    // Unknown MRS (MRS X2, MIDR_EL1 = 0xD538_0002) must return UndefinedInstruction, not abort.
+    let (undef_halt, _) = run_single_insn_with_ctx(0xD538_0002, CpuContext::default());
+    assert_eq!(
+        undef_halt,
+        HaltReason::UndefinedInstruction {
+            pc: GuestVAddr::new(base),
+            opcode: 0xD538_0002,
+        }
+    );
+}
+
+#[test]
+fn real_jit_amberlith_sqrshl_uqrshl_sqdmlal_sqdmlsl_sqdmull_and_scalar_sqrshrn() {
+    const QC_BIT: u32 = 1 << 27;
+
+    let run_v3 = |insn: u32, v0: u128, v1: u128, v2: u128| -> CpuContext {
+        let mut ctx = CpuContext {
+            fpsr: Fpsr::new(0),
+            ..CpuContext::default()
+        };
+        ctx.v[0] = v0;
+        ctx.v[1] = v1;
+        ctx.v[2] = v2;
+        let (halt, after) = run_single_insn_with_ctx(insn, ctx);
+        assert_eq!(halt, HaltReason::Svc { imm: 0 });
+        after
+    };
+
+    // Scalar SQRSHL S0, S1, S2 (0x5EA2_5C20): saturate left + rounding right shift.
+    let after = run_v3(0x5EA2_5C20, 0, u128::from(0x4000_0000_u32), 2);
+    assert_eq!(after.v[0], u128::from(0x7FFF_FFFF_u32));
+    assert_ne!(after.fpsr.raw() & QC_BIT, 0);
+
+    let after = run_v3(0x5EA2_5C20, 0, 5, 0xFF); // shift = -1 -> round(5/2) = 3
+    assert_eq!(after.v[0], 3);
+    assert_eq!(after.fpsr.raw() & QC_BIT, 0);
+
+    // Scalar UQRSHL S0, S1, S2 (0x7EA2_5C20): saturate left + rounding right shift.
+    let after = run_v3(0x7EA2_5C20, 0, u128::from(0x8000_0000_u32), 1);
+    assert_eq!(after.v[0], u128::from(0xFFFF_FFFF_u32));
+    assert_ne!(after.fpsr.raw() & QC_BIT, 0);
+
+    let after = run_v3(0x7EA2_5C20, 0, 7, 0xFF); // shift = -1 -> round(7/2) = 4
+    assert_eq!(after.v[0], 4);
+    assert_eq!(after.fpsr.raw() & QC_BIT, 0);
+
+    // Vector SQRSHL V0.4S, V1.4S, V2.4S (0x4EA2_5C20): lane0 sat left, lane1 rounding right (5 >> 1 -> 3).
+    let after = run_v3(
+        0x4EA2_5C20,
+        0,
+        pack_u32x4(0x4000_0000, 5, 0, 0),
+        pack_u32x4(2, 0xFF, 0, 0),
+    );
+    assert_eq!(after.v[0], pack_u32x4(0x7FFF_FFFF, 3, 0, 0));
+    assert_ne!(after.fpsr.raw() & QC_BIT, 0);
+
+    // Vector UQRSHL V0.4S, V1.4S, V2.4S (0x6EA2_5C20): lane0 sat left, lane1 rounding right (7 >> 1 -> 4).
+    let after = run_v3(
+        0x6EA2_5C20,
+        0,
+        pack_u32x4(0x8000_0000, 7, 0, 0),
+        pack_u32x4(1, 0xFF, 0, 0),
+    );
+    assert_eq!(after.v[0], pack_u32x4(0xFFFF_FFFF, 4, 0, 0));
+    assert_ne!(after.fpsr.raw() & QC_BIT, 0);
+
+    // Vector SQDMLAL V2.4S, V0.4H, V1.4H (0x0E61_9002): INT16_MIN * INT16_MIN saturates 2*a*b -> INT32_MAX
+    // BEFORE saturating add with INT32_MIN, giving INT32_MAX + INT32_MIN == -1 (0xFFFFFFFF) and QC=1.
+    let after = run_v3(
+        0x0E61_9002,
+        pack_u64x2(0x0003_8000, 0),
+        pack_u64x2(0x0004_8000, 0),
+        pack_u64x2(0x0000_000A_8000_0000, 0),
+    );
+    assert_eq!(after.v[2], pack_u32x4(0xFFFF_FFFF, 34, 0, 0));
+    assert_ne!(after.fpsr.raw() & QC_BIT, 0);
+
+    // Scalar SQDMLAL S2, H0, H1 (0x5E61_9002): INT16_MIN * INT16_MIN + INT32_MIN -> -1, QC=1.
+    let after = run_v3(0x5E61_9002, 0x8000, 0x8000, u128::from(0x8000_0000_u32));
+    assert_eq!(after.v[2], u128::from(0xFFFF_FFFF_u32));
+    assert_ne!(after.fpsr.raw() & QC_BIT, 0);
+
+    // Scalar SQDMLSL S2, H0, H1 (0x5E61_B002): 10 - 2*3*4 = -14 (0xFFFFFFF2).
+    let after = run_v3(0x5E61_B002, 3, 4, 10);
+    assert_eq!(after.v[2], u128::from(0xFFFF_FFF2_u32));
+    assert_eq!(after.fpsr.raw() & QC_BIT, 0);
+
+    // Scalar SQDMULL S2, H0, H1 (0x5E61_D002): INT16_MIN * INT16_MIN -> 0x7FFFFFFF, QC=1.
+    let after = run_v3(0x5E61_D002, 0x8000, 0x8000, 0);
+    assert_eq!(after.v[2], u128::from(0x7FFF_FFFF_u32));
+    assert_ne!(after.fpsr.raw() & QC_BIT, 0);
+
+    // Scalar indexed SQDMLAL S2, H0, V1.H[2] (0x5F61_3002): 100 + 2 * 5 * 7 = 170.
+    let after = run_v3(0x5F61_3002, 5, pack_u64x2(0x0000_0007_0000_0000, 0), 100);
+    assert_eq!(after.v[2], 170);
+    assert_eq!(after.fpsr.raw() & QC_BIT, 0);
+
+    // Vector indexed SQDMLSL V2.4S, V0.4H, V1.H[1] (0x0F51_7002): lane0 50 - 2*3*6 = 14.
+    let after = run_v3(0x0F51_7002, 3, pack_u64x2(0x0006_0000, 0), 50);
+    assert_eq!(after.v[2], pack_u32x4(14, 0, 0, 0));
+    assert_eq!(after.fpsr.raw() & QC_BIT, 0);
+
+    // Scalar SQRSHRN H0, S1, #4 (0x5F1C_9C20): (0x108 + 8) >> 4 = 0x11; overflow -> 0x7FFF (QC=1).
+    let after = run_v3(0x5F1C_9C20, 0, 0x108, 0);
+    assert_eq!(after.v[0], 0x11);
+    assert_eq!(after.fpsr.raw() & QC_BIT, 0);
+    let after = run_v3(0x5F1C_9C20, 0, 0x7FFF_FF00, 0);
+    assert_eq!(after.v[0], 0x7FFF);
+    assert_ne!(after.fpsr.raw() & QC_BIT, 0);
+
+    // Scalar SQRSHRUN H0, S1, #4 (0x7F1C_8C20): (-16+8)>>4 = -1 -> 0 (QC=1), pos overflow -> 0xFFFF (QC=1).
+    let after = run_v3(0x7F1C_8C20, 0, u128::from(0xFFFF_FFF0_u32), 0);
+    assert_eq!(after.v[0], 0);
+    assert_ne!(after.fpsr.raw() & QC_BIT, 0);
+    let after = run_v3(0x7F1C_8C20, 0, 0x0010_0008, 0);
+    assert_eq!(after.v[0], 0xFFFF);
+    assert_ne!(after.fpsr.raw() & QC_BIT, 0);
+
+    // Scalar UQRSHRN H0, S1, #4 (0x7F1C_9C20): (0x108 + 8) >> 4 = 0x11; overflow -> 0xFFFF (QC=1).
+    let after = run_v3(0x7F1C_9C20, 0, 0x108, 0);
+    assert_eq!(after.v[0], 0x11);
+    assert_eq!(after.fpsr.raw() & QC_BIT, 0);
+    let after = run_v3(0x7F1C_9C20, 0, 0x0010_0000, 0);
+    assert_eq!(after.v[0], 0xFFFF);
+    assert_ne!(after.fpsr.raw() & QC_BIT, 0);
 }

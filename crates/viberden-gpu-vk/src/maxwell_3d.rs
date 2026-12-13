@@ -232,6 +232,8 @@ impl Maxwell3dViewport {
             || !self.max_depth.is_finite()
             || self.width <= 0.0
             || self.height <= 0.0
+            || !(0.0..=1.0).contains(&self.min_depth)
+            || !(0.0..=1.0).contains(&self.max_depth)
         {
             return Err(E::RecorderStateViolation("invalid_viewport"));
         }
@@ -267,8 +269,18 @@ impl Maxwell3dScissor {
         }
     }
 
-    const fn to_vk(self) -> Res<vk::Rect2D> {
+    fn to_vk(self) -> Res<vk::Rect2D> {
         if self.x < 0 || self.y < 0 || self.width == 0 || self.height == 0 {
+            return Err(E::RecorderStateViolation("invalid_scissor"));
+        }
+        let max_i32 = i64::from(i32::MAX);
+        let x_end = i64::from(self.x)
+            .checked_add(i64::from(self.width))
+            .ok_or(E::RecorderStateViolation("invalid_scissor"))?;
+        let y_end = i64::from(self.y)
+            .checked_add(i64::from(self.height))
+            .ok_or(E::RecorderStateViolation("invalid_scissor"))?;
+        if x_end > max_i32 || y_end > max_i32 {
             return Err(E::RecorderStateViolation("invalid_scissor"));
         }
         Ok(vk::Rect2D {
@@ -878,11 +890,92 @@ fn validate_index_bounds(
     Ok(())
 }
 
+fn validate_indexed_vertex_bounds(
+    vertex_layout: &Maxwell3dVertexLayout,
+    vertex_data_len: usize,
+    indices: &[u8],
+    index_type: Maxwell3dIndexType,
+    first_index: u32,
+    index_count: u32,
+    vertex_offset: i32,
+) -> Res<()> {
+    if vertex_layout.attributes.is_empty() {
+        return Ok(());
+    }
+    let oob = || E::RecorderStateViolation("draw_vertex_buffer_oob");
+    let stride_u64 = u64::from(vertex_layout.stride);
+    let vb_len_u64 = u64::try_from(vertex_data_len).map_err(|_| oob())?;
+    if vb_len_u64 < stride_u64 {
+        return Err(oob());
+    }
+    let elem_sz = index_type.byte_size();
+    let start_u64 = u64::from(first_index)
+        .checked_mul(elem_sz)
+        .ok_or_else(oob)?;
+    let span_u64 = u64::from(index_count)
+        .checked_mul(elem_sz)
+        .ok_or_else(oob)?;
+    let end_u64 = start_u64.checked_add(span_u64).ok_or_else(oob)?;
+    let start = usize::try_from(start_u64).map_err(|_| oob())?;
+    let end = usize::try_from(end_u64).map_err(|_| oob())?;
+    let slice = indices.get(start..end).ok_or_else(oob)?;
+
+    let check_idx = |raw_idx: u32| -> Res<()> {
+        let effective = i64::from(raw_idx)
+            .checked_add(i64::from(vertex_offset))
+            .ok_or_else(oob)?;
+        let eff_u64 = u64::try_from(effective).map_err(|_| oob())?;
+        let required = eff_u64
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(stride_u64))
+            .ok_or_else(oob)?;
+        if required > vb_len_u64 {
+            return Err(oob());
+        }
+        Ok(())
+    };
+
+    match index_type {
+        Maxwell3dIndexType::U16 => {
+            for &chunk in slice.as_chunks::<2>().0 {
+                check_idx(u32::from(u16::from_le_bytes(chunk)))?;
+            }
+        }
+        Maxwell3dIndexType::U32 => {
+            for &chunk in slice.as_chunks::<4>().0 {
+                check_idx(u32::from_le_bytes(chunk))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_cbuf_upload_range(
+    data_len: usize,
+    min_bytes: u64,
+    max_uniform_buffer_range: u32,
+) -> Res<(u64, usize)> {
+    if min_bytes > u64::from(max_uniform_buffer_range) {
+        return Err(E::RecorderStateViolation(
+            "cbuf_exceeds_max_uniform_buffer_range",
+        ));
+    }
+    let data_len_u64 =
+        u64::try_from(data_len).map_err(|_| E::RecorderStateViolation("cbuf_size_overflow"))?;
+    if data_len_u64 < min_bytes {
+        return Err(E::RecorderStateViolation("cbuf_buffer_too_small"));
+    }
+    let min_usize =
+        usize::try_from(min_bytes).map_err(|_| E::RecorderStateViolation("cbuf_size_overflow"))?;
+    Ok((min_bytes, min_usize))
+}
+
 fn prepare_cbuf_descriptors(
     ctx: &VkHeadlessContext,
     dev: &ash::Device,
     pipe: &Maxwell3dVkPipeline,
     cbufs: &[(u32, &[u8])],
+    max_uniform_buffer_range: u32,
     transient: &mut DrawTransient,
 ) -> Res<Option<vk::DescriptorSet>> {
     if pipe.cbuf_bindings.is_empty() {
@@ -900,20 +993,21 @@ fn prepare_cbuf_descriptors(
             .get(&spec.binding)
             .copied()
             .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
-        let data_len = u64::try_from(data.len())
-            .map_err(|_| E::RecorderStateViolation("cbuf_size_overflow"))?;
-        if data_len < spec.min_bytes {
-            return Err(E::RecorderStateViolation("cbuf_buffer_too_small"));
-        }
-        let ubo = VkBufferEntry::create(ctx, data_len, BufUse::UNIFORM_BUFFER, host_flags, false)?;
-        if let Err(e) = ubo.write_host(ctx, data) {
+        let (upload_u64, upload_usize) =
+            validate_cbuf_upload_range(data.len(), spec.min_bytes, max_uniform_buffer_range)?;
+        let upload_slice = data
+            .get(..upload_usize)
+            .ok_or(E::RecorderStateViolation("cbuf_buffer_too_small"))?;
+        let ubo =
+            VkBufferEntry::create(ctx, upload_u64, BufUse::UNIFORM_BUFFER, host_flags, false)?;
+        if let Err(e) = ubo.write_host(ctx, upload_slice) {
             ubo.destroy(ctx);
             return Err(e);
         }
         let info = vk::DescriptorBufferInfo::default()
             .buffer(ubo.buffer)
             .offset(0)
-            .range(data_len);
+            .range(upload_u64);
         transient.ubos.push(ubo);
         buffer_infos.push((spec.binding, info));
     }
@@ -984,6 +1078,7 @@ pub struct Maxwell3dVkSession {
     context: Option<VkHeadlessContext>,
     target: Option<MaxwellColorTarget>,
     vk_pipeline_cache: vk::PipelineCache,
+    max_uniform_buffer_range: u32,
     pool: PipelineCompilePool,
     fence_seq: GpuFenceSeq,
     _not_send_or_sync: PhantomData<*const ()>,
@@ -994,7 +1089,10 @@ impl Maxwell3dVkSession {
     pub fn new(context: VkHeadlessContext, config: &Maxwell3dSessionConfig) -> Res<Self> {
         let target =
             MaxwellColorTarget::create(&context, config.width, config.height, config.format)?;
-        let (_, dev) = dev_handles(&context)?;
+        let (h, dev) = dev_handles(&context)?;
+        // SAFETY: `h.instance` and `h.physical_device` are live Vulkan handles.
+        let props = unsafe { h.instance.get_physical_device_properties(h.physical_device) };
+        let max_uniform_buffer_range = props.limits.max_uniform_buffer_range;
         let vk_pipeline_cache =
             match create_vk_pipeline_cache(dev, config.initial_pipeline_cache.as_deref()) {
                 Ok(c) => c,
@@ -1023,6 +1121,7 @@ impl Maxwell3dVkSession {
             context: Some(context),
             target: Some(target),
             vk_pipeline_cache,
+            max_uniform_buffer_range,
             pool,
             fence_seq: GpuFenceSeq::ZERO,
             _not_send_or_sync: PhantomData,
@@ -1228,12 +1327,18 @@ impl Maxwell3dVkSession {
                 index_type,
                 index_count,
                 first_index,
-                ..
+                vertex_offset,
             } => {
                 validate_index_bounds(indices.len(), index_type, first_index, index_count)?;
-                if !desc.vertex_layout.attributes.is_empty() && desc.vertex_data.is_empty() {
-                    return Err(E::RecorderStateViolation("draw_vertex_buffer_oob"));
-                }
+                validate_indexed_vertex_bounds(
+                    desc.vertex_layout,
+                    desc.vertex_data.len(),
+                    indices,
+                    index_type,
+                    first_index,
+                    index_count,
+                    vertex_offset,
+                )?;
             }
         }
 
@@ -1294,7 +1399,14 @@ impl Maxwell3dVkSession {
                 }
                 transient.ib = Some(ib);
             }
-            prepare_cbuf_descriptors(ctx, dev, pipe, desc.cbufs, transient)?
+            prepare_cbuf_descriptors(
+                ctx,
+                dev,
+                pipe,
+                desc.cbufs,
+                self.max_uniform_buffer_range,
+                transient,
+            )?
         };
 
         let cb = self.begin_command_buffer()?;
@@ -1567,6 +1679,7 @@ mod tests {
         AsyncPipelineCompileMode, Maxwell3dDrawDesc, Maxwell3dIndexType, Maxwell3dScissor,
         Maxwell3dSessionConfig, Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat,
         Maxwell3dVertexLayout, Maxwell3dViewport, Maxwell3dVkSession, PipelineCompileRequest,
+        validate_cbuf_upload_range, validate_indexed_vertex_bounds,
     };
     use crate::{VkBackendError, VkHeadlessConfig, VkHeadlessContext};
 
@@ -1578,11 +1691,11 @@ mod tests {
     }
 
     fn enc_exit() -> u64 {
-        (0xE300u64 << 48) | PRED_PT
+        (0xE300u64 << 48) | PRED_PT | 0x0F
     }
 
     fn enc_kil(pred_idx: u8, negated: bool) -> u64 {
-        with_pred(0xE330u64 << 48, pred_idx, negated)
+        with_pred((0xE330u64 << 48) | 0x0F, pred_idx, negated)
     }
 
     fn enc_mov32i(dest: u8, imm: u32) -> u64 {
@@ -2287,5 +2400,200 @@ mod tests {
         }
         let report = session.finish().unwrap();
         assert_eq!(report.error_count, 0);
+    }
+
+    #[test]
+    fn b1_b2_b3_guest_vuid_bounds_validators() {
+        // [B1] Indexed vertex bounds: negative effective index, OOB index, and vb < stride.
+        let layout = pos_only_layout(); // stride = 16
+        let u16_bytes =
+            |vals: &[u16]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let u32_bytes =
+            |vals: &[u32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        // Valid U16 with negative vertex_offset keeping effective indices in [0..=2].
+        assert_eq!(
+            validate_indexed_vertex_bounds(
+                &layout,
+                48,
+                &u16_bytes(&[1, 2, 3]),
+                Maxwell3dIndexType::U16,
+                0,
+                3,
+                -1
+            ),
+            Ok(())
+        );
+        // index + vertex_offset < 0 (U16 and U32).
+        assert_eq!(
+            validate_indexed_vertex_bounds(
+                &layout,
+                48,
+                &u16_bytes(&[0, 1, 2]),
+                Maxwell3dIndexType::U16,
+                0,
+                3,
+                -1
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "draw_vertex_buffer_oob"
+            ))
+        );
+        assert_eq!(
+            validate_indexed_vertex_bounds(
+                &layout,
+                48,
+                &u32_bytes(&[1, 2, 3]),
+                Maxwell3dIndexType::U32,
+                0,
+                3,
+                -2
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "draw_vertex_buffer_oob"
+            ))
+        );
+        // Out-of-bounds index (effective index 3 requires 64 bytes, only 48 provided).
+        assert_eq!(
+            validate_indexed_vertex_bounds(
+                &layout,
+                48,
+                &u16_bytes(&[0, 1, 3]),
+                Maxwell3dIndexType::U16,
+                0,
+                3,
+                0
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "draw_vertex_buffer_oob"
+            ))
+        );
+        assert_eq!(
+            validate_indexed_vertex_bounds(
+                &layout,
+                48,
+                &u32_bytes(&[0, 1, 3]),
+                Maxwell3dIndexType::U32,
+                0,
+                3,
+                0
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "draw_vertex_buffer_oob"
+            ))
+        );
+        // vertex_data.len() < stride (8 < 16).
+        assert_eq!(
+            validate_indexed_vertex_bounds(
+                &layout,
+                8,
+                &u16_bytes(&[0]),
+                Maxwell3dIndexType::U16,
+                0,
+                1,
+                0
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "draw_vertex_buffer_oob"
+            ))
+        );
+
+        // [B2] Viewport depth bounds (VUID 01234/01235) and scissor i32::MAX sum bounds (VUID 00596/00597).
+        for (min_d, max_d) in [(-0.1, 1.0), (1.1, 1.0), (0.0, -0.1), (0.0, 1.1)] {
+            let vp = Maxwell3dViewport {
+                x: 0.0,
+                y: 0.0,
+                width: 16.0,
+                height: 16.0,
+                min_depth: min_d,
+                max_depth: max_d,
+            };
+            assert_eq!(
+                vp.to_vk().err(),
+                Some(VkBackendError::RecorderStateViolation("invalid_viewport"))
+            );
+        }
+        assert!(
+            Maxwell3dScissor {
+                x: i32::MAX - 10,
+                y: 0,
+                width: 10,
+                height: 16,
+            }
+            .to_vk()
+            .is_ok()
+        );
+        assert_eq!(
+            Maxwell3dScissor {
+                x: i32::MAX - 10,
+                y: 0,
+                width: 11,
+                height: 16,
+            }
+            .to_vk(),
+            Err(VkBackendError::RecorderStateViolation("invalid_scissor"))
+        );
+        assert_eq!(
+            Maxwell3dScissor {
+                x: 0,
+                y: i32::MAX - 10,
+                width: 16,
+                height: 11,
+            }
+            .to_vk(),
+            Err(VkBackendError::RecorderStateViolation("invalid_scissor"))
+        );
+
+        // [B3] cbuf upload range: oversized guest slice clamps to min_bytes; min_bytes > max_uniform_buffer_range fails closed.
+        assert_eq!(
+            validate_cbuf_upload_range(131_072, 16, 65_536),
+            Ok((16, 16))
+        );
+        assert_eq!(
+            validate_cbuf_upload_range(131_072, 65_552, 65_536),
+            Err(VkBackendError::RecorderStateViolation(
+                "cbuf_exceeds_max_uniform_buffer_range"
+            ))
+        );
+        assert_eq!(
+            validate_cbuf_upload_range(8, 16, 65_536),
+            Err(VkBackendError::RecorderStateViolation(
+                "cbuf_buffer_too_small"
+            ))
+        );
+    }
+
+    #[test]
+    fn rtx_oversized_guest_cbuf_slice_clamps_to_min_bytes_without_vuid_error() {
+        let mut session = new_session(16, 16, PixelFormat::Rgba8Unorm);
+        session.clear_color([0.0, 0.0, 0.0, 1.0]).unwrap();
+
+        let vs = vs_cbuf_transform_and_color();
+        let fs = fs_interpolated_color();
+        let layout = pos_color_layout();
+        let verts = encode_f32s(&[
+            -1.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, //
+            3.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, //
+            -1.0, 3.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, //
+        ]);
+        // Guest provides 128 KiB (> 65536 B maxUniformBufferRange) while shader only uses 16 B.
+        let mut oversized_cbuf = vec![0u8; 131_072];
+        let header = encode_f32s(&[0.0, 1.0, 0.0, 0.0]);
+        oversized_cbuf[..header.len()].copy_from_slice(&header);
+
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_data: &verts,
+            cbufs: &[(0, &oversized_cbuf)],
+            viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
+            scissor: Maxwell3dScissor::full_target(16, 16),
+        };
+        session.draw_arrays(&desc, 3, 0).unwrap();
+
+        let rgba = session.readback_rgba().unwrap();
+        assert_eq!(pixel_at(&rgba, 16, 8, 8), [0, 255, 0, 255]);
+        assert_eq!(session.finish().unwrap().error_count, 0);
     }
 }

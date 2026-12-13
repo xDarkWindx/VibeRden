@@ -41,6 +41,42 @@ pub const TIME_SHM_AUTO_CORRECTION_OFFSET: usize = 0x0C8;
 pub const TIME_SHM_CONTINUOUS_ADJUST_OFFSET: usize = 0x0D0;
 /// Exact wire size of `LocationName` (`0x24` bytes).
 pub const LOCATION_NAME_SIZE: usize = 0x24;
+/// Exact wire size of `RuleVersion` (`0x10` bytes).
+pub const RULE_VERSION_SIZE: usize = 0x10;
+/// Exact wire size of `ClockSnapshot` (`0xD0` bytes).
+pub const CLOCK_SNAPSHOT_SIZE: usize = 0xD0;
+/// Exact wire size of `Tz::Rule` (`0x4000` bytes).
+pub const TIME_ZONE_RULE_SIZE: usize = 0x4000;
+/// Deterministic timezone rule database version string.
+pub const TIME_ZONE_RULE_VERSION: &str = "2024a";
+
+/// Built-in IANA location names exposed by `ITimeZoneService::LoadLocationNameList`.
+///
+/// Always starts with `"UTC"` (the default device location).
+pub const TIME_ZONE_LOCATION_NAMES: &[&str] = &[
+    "UTC",
+    "Etc/GMT",
+    "America/New_York",
+    "America/Chicago",
+    "America/Denver",
+    "America/Los_Angeles",
+    "Europe/London",
+    "Europe/Paris",
+    "Europe/Berlin",
+    "Asia/Tokyo",
+    "Asia/Seoul",
+    "Asia/Shanghai",
+    "Australia/Sydney",
+];
+
+const TZ_MAX_TIMES: i32 = 1000;
+const TZ_MAX_TYPES: i32 = 128;
+const TZ_MAX_CHARS: i32 = 50;
+const TZ_RULE_TTIS_OFFSET: usize = 0x2338;
+const TZ_RULE_TTINFO_SIZE: usize = 0x10;
+const TZ_RULE_CHARS_OFFSET: usize = 0x2B38;
+const TZ_RULE_CHARS_LEN: usize = 512;
+const TZ_RULE_DEFAULT_TYPE_OFFSET: usize = 0x2D38;
 
 /// Static command table for `time::IStaticService`.
 pub const TIME_STATIC_COMMANDS: &[ServiceCmdMeta] = &[
@@ -74,21 +110,85 @@ pub const TIME_STATIC_COMMANDS: &[ServiceCmdMeta] = &[
         name: "GetSharedMemoryNativeHandle",
         status: ServiceCmdStatus::Implemented,
     },
+    ServiceCmdMeta {
+        cmd_id: 50,
+        name: "SetStandardSteadyClockInternalOffset",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 100,
+        name: "IsStandardUserSystemClockAutomaticCorrectionEnabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 101,
+        name: "SetStandardUserSystemClockAutomaticCorrectionEnabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 400,
+        name: "GetClockSnapshot",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 500,
+        name: "CalculateStandardUserSystemClockDifferenceByUser",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 501,
+        name: "CalculateSpanBetween",
+        status: ServiceCmdStatus::Implemented,
+    },
 ];
 
 /// Static command table for `time::ISystemClock`.
-pub const TIME_SYSTEM_CLOCK_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
-    cmd_id: 0,
-    name: "GetCurrentTime",
-    status: ServiceCmdStatus::Implemented,
-}];
+pub const TIME_SYSTEM_CLOCK_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "GetCurrentTime",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "SetCurrentTime",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "GetSystemClockContext",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "SetSystemClockContext",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
 
 /// Static command table for `time::ISteadyClock`.
-pub const TIME_STEADY_CLOCK_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
-    cmd_id: 0,
-    name: "GetCurrentTimePoint",
-    status: ServiceCmdStatus::Implemented,
-}];
+pub const TIME_STEADY_CLOCK_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "GetCurrentTimePoint",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "GetTestOffset",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "SetTestOffset",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 200,
+        name: "GetInternalOffset",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
 
 /// Static command table for `time::ITimeZoneService`.
 pub const TIME_ZONE_COMMANDS: &[ServiceCmdMeta] = &[
@@ -98,8 +198,53 @@ pub const TIME_ZONE_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 1,
+        name: "SetDeviceLocationName",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "GetTotalLocationNameCount",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "LoadLocationNameList",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 4,
+        name: "LoadTimeZoneRule",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 5,
+        name: "GetTimeZoneRuleVersion",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 6,
+        name: "GetDeviceLocationNameAndUpdatedTime",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 100,
+        name: "ToCalendarTime",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 101,
         name: "ToCalendarTimeWithMyRule",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 201,
+        name: "ToPosixTime",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 202,
+        name: "ToPosixTimeWithMyRule",
         status: ServiceCmdStatus::Implemented,
     },
 ];
@@ -289,6 +434,142 @@ impl TimeStaticService {
             always_move_handles: false,
         }
     }
+
+    fn handle_get_clock_snapshot(&self, ctx: &IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(&time_type) = req.raw_in.first() else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        if time_type > 2 {
+            return IpcResponse::err(ResultCode::TIME_INVALID_ARGUMENT);
+        }
+        let Some(&out_cap) = req.buffer_c_lens.first() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        };
+        if out_cap < CLOCK_SNAPSHOT_SIZE {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+
+        let ticks = ctx.system_tick();
+        let freq = u64::from(ctx.platform().cntfrq_hz);
+        let elapsed = match SessionClock::elapsed_secs(ticks, freq) {
+            Ok(v) => v,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+        let posix_secs = match self.clock.current_posix_secs(ticks, freq) {
+            Ok(v) => v,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+        let cal_bytes = match posix_to_utc_calendar_bytes(posix_secs) {
+            Ok(b) => b,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+
+        let sys_ctx =
+            encode_system_clock_context(self.clock.base_posix_secs, 0, self.clock.clock_source_id);
+        let mut snap = [0u8; CLOCK_SNAPSHOT_SIZE];
+        // 0x00: user_context (0x20 B), 0x20: network_context (0x20 B).
+        write_bytes(&mut snap, 0x00, &sys_ctx);
+        write_bytes(&mut snap, 0x20, &sys_ctx);
+        // 0x40: user_time (8 B), 0x48: network_time (8 B).
+        write_i64_le(&mut snap, 0x40, posix_secs);
+        write_i64_le(&mut snap, 0x48, posix_secs);
+        // 0x50: user_calendar_time (8 B), 0x58: network_calendar_time (8 B).
+        if let Some(cal_time) = cal_bytes.get(0x00..0x08) {
+            write_bytes(&mut snap, 0x50, cal_time);
+            write_bytes(&mut snap, 0x58, cal_time);
+        }
+        // 0x60: user_calendar_additional_time (0x18 B), 0x78: network_calendar_additional_time (0x18 B).
+        if let Some(cal_add) = cal_bytes.get(0x08..0x20) {
+            write_bytes(&mut snap, 0x60, cal_add);
+            write_bytes(&mut snap, 0x78, cal_add);
+        }
+        // 0x90: steady_clock_time_point (0x18 B).
+        write_i64_le(&mut snap, 0x90, elapsed);
+        write_bytes(&mut snap, 0x98, &self.clock.clock_source_id);
+        // 0xA8: location_name (0x24 B = "UTC\0...").
+        write_bytes(&mut snap, 0xA8, b"UTC");
+        // 0xCC: is_automatic_correction_enabled = 0, 0xCD: type = time_type, 0xCE: unk_CE = 0.
+        if let Some(slot) = snap.get_mut(0xCD) {
+            *slot = time_type;
+        }
+
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: vec![(0, snap.to_vec())],
+            out_objects: Vec::new(),
+            always_move_handles: false,
+        }
+    }
+
+    fn handle_calc_user_clock_diff(req: &IpcRequest<'_>) -> IpcResponse {
+        let (Some(a), Some(b)) = (req.buffers_x.first(), req.buffers_x.get(1)) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        if a.len() < CLOCK_SNAPSHOT_SIZE || b.len() < CLOCK_SNAPSHOT_SIZE {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        let (Some(a_user_ctx), Some(b_user_ctx)) = (a.get(0x00..0x20), b.get(0x00..0x20)) else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        };
+        let (Some(a_user_id), Some(b_user_id)) = (a.get(0x10..0x20), b.get(0x10..0x20)) else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        };
+        if a_user_ctx == b_user_ctx || a_user_id != b_user_id {
+            return IpcResponse::ok_raw(0_i64.to_le_bytes().to_vec());
+        }
+        let (Some(a_off), Some(b_off)) = (read_i64_le(a, 0x00), read_i64_le(b, 0x00)) else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        };
+        let Some(diff_secs) = b_off.checked_sub(a_off) else {
+            return IpcResponse::err(ResultCode::TIME_OVERFLOW);
+        };
+        let Some(diff_nanos) = diff_secs.checked_mul(1_000_000_000) else {
+            return IpcResponse::err(ResultCode::TIME_OVERFLOW);
+        };
+        let a_auto = a.get(0xCC).copied().unwrap_or(0) != 0;
+        let b_auto = b.get(0xCC).copied().unwrap_or(0) != 0;
+        if !a_auto || !b_auto {
+            return IpcResponse::ok_raw(diff_nanos.to_le_bytes().to_vec());
+        }
+        let a_net_matches = a.get(0x30..0x40) == a.get(0x98..0xA8);
+        let b_net_matches = b.get(0x30..0x40) == b.get(0x98..0xA8);
+        if a_net_matches || b_net_matches {
+            return IpcResponse::ok_raw(0_i64.to_le_bytes().to_vec());
+        }
+        IpcResponse::ok_raw(diff_nanos.to_le_bytes().to_vec())
+    }
+
+    fn handle_calc_span_between(req: &IpcRequest<'_>) -> IpcResponse {
+        let (Some(a), Some(b)) = (req.buffers_x.first(), req.buffers_x.get(1)) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        if a.len() < CLOCK_SNAPSHOT_SIZE || b.len() < CLOCK_SNAPSHOT_SIZE {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        let span_secs = if a.get(0x98..0xA8) == b.get(0x98..0xA8) {
+            let (Some(a_tp), Some(b_tp)) = (read_i64_le(a, 0x90), read_i64_le(b, 0x90)) else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+            };
+            b_tp.checked_sub(a_tp)
+        } else {
+            let (Some(a_net), Some(b_net)) = (read_i64_le(a, 0x48), read_i64_le(b, 0x48)) else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+            };
+            if a_net == 0 || b_net == 0 {
+                return IpcResponse::err(ResultCode::TIME_INVALID_ARGUMENT);
+            }
+            b_net.checked_sub(a_net)
+        };
+        let Some(span_secs) = span_secs else {
+            return IpcResponse::err(ResultCode::TIME_OVERFLOW);
+        };
+        let Some(span_nanos) = span_secs.checked_mul(1_000_000_000) else {
+            return IpcResponse::err(ResultCode::TIME_OVERFLOW);
+        };
+        IpcResponse::ok_raw(span_nanos.to_le_bytes().to_vec())
+    }
 }
 
 impl ServiceHandler for TimeStaticService {
@@ -331,12 +612,26 @@ impl ServiceHandler for TimeStaticService {
                 raw_out: Vec::new(),
                 out_buffers_b: Vec::new(),
                 out_buffers_c: Vec::new(),
-                out_objects: vec![OutObject::Interface(Box::new(TimeZoneService::new(
-                    self.kind,
+                out_objects: vec![OutObject::Interface(Box::new(TimeZoneService::with_clock(
+                    self.kind, self.clock,
                 )))],
                 always_move_handles: false,
             },
             20 => self.handle_get_shared_memory_native_handle(ctx),
+            50 => IpcResponse::err(ResultCode::TIME_PERMISSION_DENIED),
+            100 => IpcResponse::ok_raw(vec![0_u8]),
+            101 => {
+                if !self.kind.can_write_local_clock() {
+                    return IpcResponse::err(ResultCode::TIME_PERMISSION_DENIED);
+                }
+                if req.raw_in.is_empty() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
+            400 => self.handle_get_clock_snapshot(ctx, req),
+            500 => Self::handle_calc_user_clock_diff(req),
+            501 => Self::handle_calc_span_between(req),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -380,17 +675,44 @@ impl ServiceHandler for SystemClock {
     }
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
-        if req.cmd_id == 0 {
-            match self
+        match req.cmd_id {
+            0 => match self
                 .clock
                 .current_posix_secs(ctx.system_tick(), u64::from(ctx.platform().cntfrq_hz))
             {
                 Ok(secs) => IpcResponse::ok_raw(secs.to_le_bytes().to_vec()),
                 Err(rc) => IpcResponse::err(rc),
+            },
+            1 => {
+                if !self.kind.can_write_local_clock() {
+                    return IpcResponse::err(ResultCode::TIME_PERMISSION_DENIED);
+                }
+                if read_i64_le(req.raw_in, 0).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
             }
-        } else {
-            ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
-            IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            2 => {
+                let ctx_bytes = encode_system_clock_context(
+                    self.clock.base_posix_secs,
+                    0,
+                    self.clock.clock_source_id,
+                );
+                IpcResponse::ok_raw(ctx_bytes.to_vec())
+            }
+            3 => {
+                if !self.kind.can_write_local_clock() {
+                    return IpcResponse::err(ResultCode::TIME_PERMISSION_DENIED);
+                }
+                if req.raw_in.len() < 0x20 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
         }
     }
 }
@@ -424,9 +746,11 @@ impl ServiceHandler for SteadyClock {
     }
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
-        if req.cmd_id == 0 {
-            match SessionClock::elapsed_secs(ctx.system_tick(), u64::from(ctx.platform().cntfrq_hz))
-            {
+        match req.cmd_id {
+            0 => match SessionClock::elapsed_secs(
+                ctx.system_tick(),
+                u64::from(ctx.platform().cntfrq_hz),
+            ) {
                 Ok(secs) => {
                     let mut out = Vec::with_capacity(0x18);
                     out.extend_from_slice(&secs.to_le_bytes());
@@ -434,10 +758,13 @@ impl ServiceHandler for SteadyClock {
                     IpcResponse::ok_raw(out)
                 }
                 Err(rc) => IpcResponse::err(rc),
+            },
+            2 | 200 => IpcResponse::ok_raw(0_i64.to_le_bytes().to_vec()),
+            3 => IpcResponse::err(ResultCode::TIME_PERMISSION_DENIED),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
             }
-        } else {
-            ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
-            IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
         }
     }
 }
@@ -446,13 +773,143 @@ impl ServiceHandler for SteadyClock {
 #[derive(Debug)]
 pub struct TimeZoneService {
     kind: TimeServiceKind,
+    clock: SessionClock,
 }
 
 impl TimeZoneService {
-    /// Creates a new `time::ITimeZoneService` sub-interface.
+    /// Creates a new `time::ITimeZoneService` sub-interface using the default [`SessionClock`].
     #[must_use]
     pub const fn new(kind: TimeServiceKind) -> Self {
-        Self { kind }
+        Self::with_clock(kind, SessionClock::new())
+    }
+
+    /// Creates a new `time::ITimeZoneService` sub-interface bound to `clock`.
+    #[must_use]
+    pub const fn with_clock(kind: TimeServiceKind, clock: SessionClock) -> Self {
+        Self { kind, clock }
+    }
+
+    fn handle_load_location_name_list(req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(index) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(&cap) = req.buffer_b_lens.first() else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let max_slots = cap / LOCATION_NAME_SIZE;
+        let Ok(start) = usize::try_from(index) else {
+            return IpcResponse::err(ResultCode::TIME_INVALID_ARGUMENT);
+        };
+        let slice = TIME_ZONE_LOCATION_NAMES.get(start..).unwrap_or(&[]);
+        let count = slice.len().min(max_slots);
+        let Some(byte_len) = count.checked_mul(LOCATION_NAME_SIZE) else {
+            return IpcResponse::err(ResultCode::TIME_OVERFLOW);
+        };
+        let mut out_buf = vec![0u8; byte_len];
+        if let Some(selected) = slice.get(..count) {
+            for (i, &name) in selected.iter().enumerate() {
+                if let Some(off) = i.checked_mul(LOCATION_NAME_SIZE) {
+                    write_bytes(&mut out_buf, off, name.as_bytes());
+                }
+            }
+        }
+        let Ok(count_u32) = u32::try_from(count) else {
+            return IpcResponse::err(ResultCode::TIME_OVERFLOW);
+        };
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: count_u32.to_le_bytes().to_vec(),
+            out_buffers_b: vec![(0, out_buf)],
+            out_buffers_c: Vec::new(),
+            out_objects: Vec::new(),
+            always_move_handles: false,
+        }
+    }
+
+    fn handle_load_time_zone_rule(req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(name_raw) = req.raw_in.get(..LOCATION_NAME_SIZE) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(&cap) = req.buffer_b_lens.first() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        };
+        if cap < TIME_ZONE_RULE_SIZE {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        let Some(name) = decode_cstr(name_raw) else {
+            return IpcResponse::err(ResultCode::TIME_INVALID_ARGUMENT);
+        };
+        if !TIME_ZONE_LOCATION_NAMES.contains(&name) {
+            return IpcResponse::err(ResultCode::TIME_INVALID_ARGUMENT);
+        }
+        let rule = encode_utc_time_zone_rule();
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: vec![(0, rule)],
+            out_buffers_c: Vec::new(),
+            out_objects: Vec::new(),
+            always_move_handles: false,
+        }
+    }
+
+    fn handle_to_calendar_time_with_rule(req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(posix_time) = read_i64_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(rule_bytes) = req.buffers_a.first() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        };
+        let (ut_offset, is_dst, zone_name) = match parse_rule_ut_offset(rule_bytes) {
+            Ok(v) => v,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+        match posix_to_calendar_bytes_with_offset(posix_time, ut_offset, is_dst, zone_name) {
+            Ok(bytes) => IpcResponse::ok_raw(bytes.to_vec()),
+            Err(rc) => IpcResponse::err(rc),
+        }
+    }
+
+    fn handle_to_posix_time(req: &IpcRequest<'_>, use_in_rule: bool) -> IpcResponse {
+        let Some(cal_raw) = req.raw_in.get(..8) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let ut_offset = if use_in_rule {
+            let Some(rule_bytes) = req.buffers_a.first() else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+            };
+            match parse_rule_ut_offset(rule_bytes) {
+                Ok((off, _, _)) => off,
+                Err(rc) => return IpcResponse::err(rc),
+            }
+        } else {
+            0
+        };
+        let Some(&cap) = req.buffer_c_lens.first() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        };
+        if cap < 8 {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        match calendar_bytes_to_posix_with_offset(cal_raw, ut_offset) {
+            Ok(Some(posix)) => IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: 1_u32.to_le_bytes().to_vec(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: vec![(0, posix.to_le_bytes().to_vec())],
+                out_objects: Vec::new(),
+                always_move_handles: false,
+            },
+            Ok(None) => IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: 0_u32.to_le_bytes().to_vec(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: Vec::new(),
+                always_move_handles: false,
+            },
+            Err(rc) => IpcResponse::err(rc),
+        }
     }
 }
 
@@ -476,6 +933,35 @@ impl ServiceHandler for TimeZoneService {
                 write_bytes(&mut loc, 0, b"UTC");
                 IpcResponse::ok_raw(loc.to_vec())
             }
+            1 => {
+                if !self.kind.can_write_timezone() {
+                    return IpcResponse::err(ResultCode::TIME_PERMISSION_DENIED);
+                }
+                if req.raw_in.len() < LOCATION_NAME_SIZE {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
+            2 => {
+                let count = u32::try_from(TIME_ZONE_LOCATION_NAMES.len()).unwrap_or(0);
+                IpcResponse::ok_raw(count.to_le_bytes().to_vec())
+            }
+            3 => Self::handle_load_location_name_list(req),
+            4 => Self::handle_load_time_zone_rule(req),
+            5 => {
+                let mut ver = [0u8; RULE_VERSION_SIZE];
+                write_bytes(&mut ver, 0, TIME_ZONE_RULE_VERSION.as_bytes());
+                IpcResponse::ok_raw(ver.to_vec())
+            }
+            6 => {
+                // Out<LocationName> (0x24 B) + 4 B alignment pad + Out<SteadyClockTimePoint> (0x18 B) = 0x40 B.
+                let mut out = [0u8; 0x40];
+                write_bytes(&mut out, 0x00, b"UTC");
+                write_i64_le(&mut out, 0x28, 0);
+                write_bytes(&mut out, 0x30, &self.clock.clock_source_id);
+                IpcResponse::ok_raw(out.to_vec())
+            }
+            100 => Self::handle_to_calendar_time_with_rule(req),
             101 => {
                 let Some(posix_time) = read_i64_le(req.raw_in, 0) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -485,6 +971,8 @@ impl ServiceHandler for TimeZoneService {
                     Err(rc) => IpcResponse::err(rc),
                 }
             }
+            201 => Self::handle_to_posix_time(req, true),
+            202 => Self::handle_to_posix_time(req, false),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -493,10 +981,108 @@ impl ServiceHandler for TimeZoneService {
     }
 }
 
+fn encode_system_clock_context(
+    offset: i64,
+    steady_time_point: i64,
+    clock_source_id: [u8; 16],
+) -> [u8; 0x20] {
+    let mut out = [0u8; 0x20];
+    write_i64_le(&mut out, 0x00, offset);
+    write_i64_le(&mut out, 0x08, steady_time_point);
+    write_bytes(&mut out, 0x10, &clock_source_id);
+    out
+}
+
+/// Encodes a valid `0x4000`-byte Horizon OS `Tz::Rule` representing pure UTC (`ut_offset = 0`).
+#[must_use]
+pub fn encode_utc_time_zone_rule() -> Vec<u8> {
+    let mut buf = vec![0u8; TIME_ZONE_RULE_SIZE];
+    // timecnt = 0 (0x00), typecnt = 1 (0x04), charcnt = 4 (0x08).
+    write_i32_le(&mut buf, 0x00, 0);
+    write_i32_le(&mut buf, 0x04, 1);
+    write_i32_le(&mut buf, 0x08, 4);
+    // ttis[0] at 0x2338: tt_utoff = 0, tt_isdst = 0, tt_desigidx = 0 (already zeroed).
+    // chars at 0x2B38: "UTC\0".
+    write_bytes(&mut buf, TZ_RULE_CHARS_OFFSET, b"UTC\0");
+    // defaulttype = 0 at 0x2D38 (already zeroed).
+    buf
+}
+
+fn parse_rule_ut_offset(rule: &[u8]) -> Result<(i32, i32, [u8; 8]), ResultCode> {
+    if rule.len() < TIME_ZONE_RULE_SIZE {
+        return Err(ResultCode::KERNEL_INVALID_SIZE);
+    }
+    let timecnt = read_i32_le(rule, 0x00).ok_or(ResultCode::TIME_ZONE_OUT_OF_RANGE)?;
+    let typecnt = read_i32_le(rule, 0x04).ok_or(ResultCode::TIME_ZONE_OUT_OF_RANGE)?;
+    let charcnt = read_i32_le(rule, 0x08).ok_or(ResultCode::TIME_ZONE_OUT_OF_RANGE)?;
+    if !(0..=TZ_MAX_TIMES).contains(&timecnt)
+        || !(0..=TZ_MAX_TYPES).contains(&typecnt)
+        || !(0..=TZ_MAX_CHARS).contains(&charcnt)
+    {
+        return Err(ResultCode::TIME_ZONE_OUT_OF_RANGE);
+    }
+    let default_type =
+        read_i32_le(rule, TZ_RULE_DEFAULT_TYPE_OFFSET).ok_or(ResultCode::TIME_ZONE_OUT_OF_RANGE)?;
+    let type_idx = if typecnt == 0 {
+        return Ok((0, 0, *b"UTC\0\0\0\0\0"));
+    } else if (0..typecnt).contains(&default_type) {
+        usize::try_from(default_type).map_err(|_| ResultCode::TIME_ZONE_OUT_OF_RANGE)?
+    } else {
+        0
+    };
+    let tt_off = TZ_RULE_TTIS_OFFSET
+        .checked_add(
+            type_idx
+                .checked_mul(TZ_RULE_TTINFO_SIZE)
+                .ok_or(ResultCode::TIME_ZONE_OUT_OF_RANGE)?,
+        )
+        .ok_or(ResultCode::TIME_ZONE_OUT_OF_RANGE)?;
+    let ut_offset = read_i32_le(rule, tt_off).ok_or(ResultCode::TIME_ZONE_OUT_OF_RANGE)?;
+    let is_dst = i32::from(rule.get(tt_off.saturating_add(4)).copied().unwrap_or(0) != 0);
+    let desig_idx =
+        read_i32_le(rule, tt_off.saturating_add(8)).ok_or(ResultCode::TIME_ZONE_OUT_OF_RANGE)?;
+    let desig_usize = usize::try_from(desig_idx).map_err(|_| ResultCode::TIME_ZONE_OUT_OF_RANGE)?;
+    if desig_usize >= TZ_RULE_CHARS_LEN {
+        return Err(ResultCode::TIME_ZONE_OUT_OF_RANGE);
+    }
+    let mut zone_name = [0u8; 8];
+    let name_start = TZ_RULE_CHARS_OFFSET
+        .checked_add(desig_usize)
+        .ok_or(ResultCode::TIME_ZONE_OUT_OF_RANGE)?;
+    if let Some(chars_tail) =
+        rule.get(name_start..TZ_RULE_CHARS_OFFSET.saturating_add(TZ_RULE_CHARS_LEN))
+    {
+        let nul = chars_tail
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(chars_tail.len())
+            .min(7);
+        if let Some(src) = chars_tail.get(..nul) {
+            write_bytes(&mut zone_name, 0, src);
+        }
+    }
+    if zone_name[0] == 0 {
+        zone_name = *b"UTC\0\0\0\0\0";
+    }
+    Ok((ut_offset, is_dst, zone_name))
+}
+
 /// Pure checked UTC conversion from `posix_time` to `CalendarTime (8 B) + CalendarAdditionalInfo (24 B)`.
 pub fn posix_to_utc_calendar_bytes(posix_time: i64) -> Result<[u8; 0x20], ResultCode> {
-    let days = posix_time.div_euclid(86_400);
-    let rem_secs = posix_time.rem_euclid(86_400);
+    posix_to_calendar_bytes_with_offset(posix_time, 0, 0, *b"UTC\0\0\0\0\0")
+}
+
+fn posix_to_calendar_bytes_with_offset(
+    posix_time: i64,
+    ut_offset: i32,
+    is_dst: i32,
+    zone_name: [u8; 8],
+) -> Result<[u8; 0x20], ResultCode> {
+    let local_time = posix_time
+        .checked_add(i64::from(ut_offset))
+        .ok_or(ResultCode::TIME_OVERFLOW)?;
+    let days = local_time.div_euclid(86_400);
+    let rem_secs = local_time.rem_euclid(86_400);
 
     let hour = i8::try_from(rem_secs / 3_600).map_err(|_| ResultCode::TIME_OVERFLOW)?;
     let minute = i8::try_from((rem_secs % 3_600) / 60).map_err(|_| ResultCode::TIME_OVERFLOW)?;
@@ -597,12 +1183,133 @@ pub fn posix_to_utc_calendar_bytes(posix_time: i64) -> Result<[u8; 0x20], Result
     out[0x07] = 0; // pad
     write_bytes(&mut out, 0x08, &day_of_week.to_le_bytes());
     write_bytes(&mut out, 0x0C, &day_of_year.to_le_bytes());
-    write_bytes(&mut out, 0x10, b"UTC\0\0\0\0\0");
-    // is_dst = 0 at 0x18, ut_offset = 0 at 0x1C (already zeroed).
+    write_bytes(&mut out, 0x10, &zone_name);
+    write_bytes(&mut out, 0x18, &is_dst.to_le_bytes());
+    write_bytes(&mut out, 0x1C, &ut_offset.to_le_bytes());
     Ok(out)
 }
 
+/// Pure checked UTC conversion from an 8-byte `CalendarTime` to a POSIX timestamp (`Ok(None)` if
+/// calendar fields are out of valid civil range).
+pub fn utc_calendar_bytes_to_posix(cal: &[u8]) -> Result<Option<i64>, ResultCode> {
+    calendar_bytes_to_posix_with_offset(cal, 0)
+}
+
+fn calendar_bytes_to_posix_with_offset(
+    cal: &[u8],
+    ut_offset: i32,
+) -> Result<Option<i64>, ResultCode> {
+    let year_slice: [u8; 2] = cal
+        .get(0..2)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(ResultCode::CMIF_INVALID_IN_RAW_SIZE)?;
+    let year = i64::from(i16::from_le_bytes(year_slice));
+    let month = i64::from(i8::from_le_bytes([*cal
+        .get(2)
+        .ok_or(ResultCode::CMIF_INVALID_IN_RAW_SIZE)?]));
+    let day = i64::from(i8::from_le_bytes([*cal
+        .get(3)
+        .ok_or(ResultCode::CMIF_INVALID_IN_RAW_SIZE)?]));
+    let hour = i64::from(i8::from_le_bytes([*cal
+        .get(4)
+        .ok_or(ResultCode::CMIF_INVALID_IN_RAW_SIZE)?]));
+    let minute = i64::from(i8::from_le_bytes([*cal
+        .get(5)
+        .ok_or(ResultCode::CMIF_INVALID_IN_RAW_SIZE)?]));
+    let second = i64::from(i8::from_le_bytes([*cal
+        .get(6)
+        .ok_or(ResultCode::CMIF_INVALID_IN_RAW_SIZE)?]));
+
+    if !(1..=12).contains(&month)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=59).contains(&second)
+    {
+        return Ok(None);
+    }
+    let is_leap =
+        (year.rem_euclid(4) == 0 && year.rem_euclid(100) != 0) || year.rem_euclid(400) == 0;
+    let max_day: i64 = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return Ok(None),
+    };
+    if !(1..=max_day).contains(&day) {
+        return Ok(None);
+    }
+
+    // Howard Hinnant days-from-civil algorithm using checked i64 arithmetic.
+    let y = if month <= 2 {
+        year.checked_sub(1).ok_or(ResultCode::TIME_OVERFLOW)?
+    } else {
+        year
+    };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m_adj = if month > 2 {
+        month.checked_sub(3).ok_or(ResultCode::TIME_OVERFLOW)?
+    } else {
+        month.checked_add(9).ok_or(ResultCode::TIME_OVERFLOW)?
+    };
+    let doy = (m_adj
+        .checked_mul(153)
+        .ok_or(ResultCode::TIME_OVERFLOW)?
+        .checked_add(2)
+        .ok_or(ResultCode::TIME_OVERFLOW)?)
+        / 5;
+    let doy = doy
+        .checked_add(day.checked_sub(1).ok_or(ResultCode::TIME_OVERFLOW)?)
+        .ok_or(ResultCode::TIME_OVERFLOW)?;
+    let doe = yoe
+        .checked_mul(365)
+        .ok_or(ResultCode::TIME_OVERFLOW)?
+        .checked_add(yoe / 4)
+        .ok_or(ResultCode::TIME_OVERFLOW)?
+        .checked_sub(yoe / 100)
+        .ok_or(ResultCode::TIME_OVERFLOW)?
+        .checked_add(doy)
+        .ok_or(ResultCode::TIME_OVERFLOW)?;
+    let days = era
+        .checked_mul(146_097)
+        .ok_or(ResultCode::TIME_OVERFLOW)?
+        .checked_add(doe)
+        .ok_or(ResultCode::TIME_OVERFLOW)?
+        .checked_sub(719_468)
+        .ok_or(ResultCode::TIME_OVERFLOW)?;
+
+    let local_secs = days
+        .checked_mul(86_400)
+        .ok_or(ResultCode::TIME_OVERFLOW)?
+        .checked_add(hour.checked_mul(3_600).ok_or(ResultCode::TIME_OVERFLOW)?)
+        .ok_or(ResultCode::TIME_OVERFLOW)?
+        .checked_add(minute.checked_mul(60).ok_or(ResultCode::TIME_OVERFLOW)?)
+        .ok_or(ResultCode::TIME_OVERFLOW)?
+        .checked_add(second)
+        .ok_or(ResultCode::TIME_OVERFLOW)?;
+    let posix = local_secs
+        .checked_sub(i64::from(ut_offset))
+        .ok_or(ResultCode::TIME_OVERFLOW)?;
+    Ok(Some(posix))
+}
+
+fn decode_cstr(bytes: &[u8]) -> Option<&str> {
+    let nul_pos = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let slice = bytes.get(..nul_pos)?;
+    std::str::from_utf8(slice).ok()
+}
+
 fn write_u32_le(dst: &mut [u8], offset: usize, value: u32) {
+    write_bytes(dst, offset, &value.to_le_bytes());
+}
+
+fn write_i32_le(dst: &mut [u8], offset: usize, value: i32) {
     write_bytes(dst, offset, &value.to_le_bytes());
 }
 
@@ -614,6 +1321,20 @@ fn write_bytes(dst: &mut [u8], offset: usize, src: &[u8]) {
     if let Some(target) = dst.get_mut(offset..offset.saturating_add(src.len())) {
         target.copy_from_slice(src);
     }
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+fn read_i32_le(bytes: &[u8], offset: usize) -> Option<i32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(i32::from_le_bytes(arr))
 }
 
 fn read_i64_le(bytes: &[u8], offset: usize) -> Option<i64> {
@@ -1026,5 +1747,532 @@ mod tests {
         let req = build_cmif_req(false, &[], &[], &[], &[], &[], 101, &i64::MAX.to_le_bytes());
         let resp = send_cmif(&mut router, &mut kernel, caller, tz_sess, &mut mem, &req);
         assert_eq!(resp.result, ResultCode::TIME_OVERFLOW);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers clock context, snapshots, diff/span, permissions, and timezone roundtrips"
+    )]
+    fn time_context_snapshots_permissions_and_timezone_roundtrips() {
+        use crate::ipc::wire::{BufferDescriptorABW, BufferDescriptorC, BufferDescriptorX};
+        use crate::services::test_harness::{
+            BUF_A0_VA, BUF_B0_VA, BUF_C0_VA, BUF_X0_VA, BUF_X1_VA,
+        };
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let clock = SessionClock::new();
+        router
+            .registry_mut()
+            .register("time:u", move || {
+                Box::new(TimeStaticService::new(TimeServiceKind::User, clock))
+            })
+            .expect("register time:u");
+        router
+            .registry_mut()
+            .register("time:a", move || {
+                Box::new(TimeStaticService::new(TimeServiceKind::Admin, clock))
+            })
+            .expect("register time:a");
+
+        let (_gh_u, u_sess) = open_direct_session(&mut kernel, &mut router, "time:u");
+        let (_gh_a, a_sess) = open_direct_session(&mut kernel, &mut router, "time:a");
+        let mut mem = MockGuestMem::new();
+
+        // Advance clock by 42 seconds.
+        let ticks_42 = 42 * u64::from(PlatformFacts::SWITCH1.cntfrq_hz);
+        kernel.set_system_tick(ticks_42);
+
+        // Open ISystemClock (0), ISteadyClock (2), ITimeZoneService (3) on time:u.
+        let h_sys_u = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            u_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        )
+        .move_handles[0];
+        let sys_u = resolve_move_session(&kernel, h_sys_u);
+        let h_steady_u = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            u_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
+        )
+        .move_handles[0];
+        let steady_u = resolve_move_session(&kernel, h_steady_u);
+        let h_tz_u = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            u_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &[]),
+        )
+        .move_handles[0];
+        let tz_u = resolve_move_session(&kernel, h_tz_u);
+
+        // ISystemClock::GetSystemClockContext (cmd 2) matches steady_clock source ID & offset + steady == user_time.
+        let ctx_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sys_u,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
+        );
+        assert_eq!(ctx_resp.result, ResultCode::SUCCESS);
+        let ctx_offset = i64::from_le_bytes(ctx_resp.raw_out[0..8].try_into().expect("i64"));
+        let ctx_tp = i64::from_le_bytes(ctx_resp.raw_out[8..16].try_into().expect("i64"));
+        assert_eq!(ctx_offset, DEFAULT_BASE_POSIX_SECS);
+        assert_eq!(ctx_tp, 0);
+        assert_eq!(&ctx_resp.raw_out[16..32], &SESSION_CLOCK_SOURCE_ID);
+
+        let cur_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sys_u,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        let cur_time = i64::from_le_bytes(cur_resp.raw_out[0..8].try_into().expect("i64"));
+        assert_eq!(cur_time, ctx_offset + 42);
+
+        // Permission checks on time:u -> TIME_PERMISSION_DENIED across all write commands.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_u,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &cur_time.to_le_bytes()),
+            )
+            .result,
+            ResultCode::TIME_PERMISSION_DENIED
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_u,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &[0u8; 0x20]),
+            )
+            .result,
+            ResultCode::TIME_PERMISSION_DENIED
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                steady_u,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &0_i64.to_le_bytes()),
+            )
+            .result,
+            ResultCode::TIME_PERMISSION_DENIED
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                u_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 50, &0_i64.to_le_bytes()),
+            )
+            .result,
+            ResultCode::TIME_PERMISSION_DENIED
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                u_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 101, &[1u8]),
+            )
+            .result,
+            ResultCode::TIME_PERMISSION_DENIED
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                tz_u,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    1,
+                    &[0u8; LOCATION_NAME_SIZE]
+                ),
+            )
+            .result,
+            ResultCode::TIME_PERMISSION_DENIED
+        );
+
+        // Admin port (time:a) permits SetCurrentTime, SetSystemClockContext, SetAutoCorrection, SetDeviceLocationName.
+        let h_sys_a = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            a_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        )
+        .move_handles[0];
+        let sys_a = resolve_move_session(&kernel, h_sys_a);
+        let h_tz_a = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            a_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &[]),
+        )
+        .move_handles[0];
+        let tz_a = resolve_move_session(&kernel, h_tz_a);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_a,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &cur_time.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_a,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &[0u8; 0x20]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                a_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 101, &[0u8]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                tz_a,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    1,
+                    &[0u8; LOCATION_NAME_SIZE]
+                ),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        // ISteadyClock GetTestOffset (2) and GetInternalOffset (200) -> 0.
+        for cmd in [2_u32, 200] {
+            let r = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                steady_u,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, &[]),
+            );
+            assert_eq!(r.result, ResultCode::SUCCESS);
+            assert_eq!(
+                i64::from_le_bytes(r.raw_out[0..8].try_into().expect("i64")),
+                0
+            );
+        }
+
+        // GetClockSnapshot (cmd 400) -> 0xD0 bytes in buffer C.
+        let snap_c = BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: u16::try_from(CLOCK_SNAPSHOT_SIZE).expect("u16"),
+        };
+        let snap1_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            u_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[snap_c], 400, &[0u8]),
+        );
+        assert_eq!(snap1_resp.result, ResultCode::SUCCESS);
+        let snap1 = mem.read_raw(BUF_C0_VA, CLOCK_SNAPSHOT_SIZE);
+        assert_eq!(
+            i64::from_le_bytes(snap1[0x40..0x48].try_into().expect("i64")),
+            DEFAULT_BASE_POSIX_SECS + 42
+        );
+        assert_eq!(
+            i64::from_le_bytes(snap1[0x90..0x98].try_into().expect("i64")),
+            42
+        );
+        assert_eq!(&snap1[0xA8..0xAC], b"UTC\0");
+        assert_eq!(snap1[0xCD], 0);
+
+        // Advance +10s for snap2 and verify CalculateStandardUserSystemClockDifferenceByUser (500) & CalculateSpanBetween (501).
+        kernel.set_system_tick(52 * u64::from(PlatformFacts::SWITCH1.cntfrq_hz));
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                u_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[snap_c], 400, &[0u8]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let snap2 = mem.read_raw(BUF_C0_VA, CLOCK_SNAPSHOT_SIZE);
+        mem.write_raw(BUF_X0_VA, &snap1);
+        mem.write_raw(BUF_X1_VA, &snap2);
+        let x0 = BufferDescriptorX {
+            counter: 0,
+            address: BUF_X0_VA,
+            size: u16::try_from(CLOCK_SNAPSHOT_SIZE).expect("u16"),
+        };
+        let x1 = BufferDescriptorX {
+            counter: 1,
+            address: BUF_X1_VA,
+            size: u16::try_from(CLOCK_SNAPSHOT_SIZE).expect("u16"),
+        };
+        let diff_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            u_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[x0, x1], &[], &[], &[], 500, &[]),
+        );
+        assert_eq!(diff_resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i64::from_le_bytes(diff_resp.raw_out[0..8].try_into().expect("i64")),
+            0
+        );
+        let span_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            u_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[x0, x1], &[], &[], &[], 501, &[]),
+        );
+        assert_eq!(span_resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i64::from_le_bytes(span_resp.raw_out[0..8].try_into().expect("i64")),
+            10_000_000_000
+        );
+
+        // ITimeZoneService: GetTotalLocationNameCount (2), LoadLocationNameList (3), LoadTimeZoneRule (4),
+        // GetTimeZoneRuleVersion (5), GetDeviceLocationNameAndUpdatedTime (6).
+        let cnt_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            tz_u,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
+        );
+        assert_eq!(cnt_resp.result, ResultCode::SUCCESS);
+        let total = u32::from_le_bytes(cnt_resp.raw_out[0..4].try_into().expect("u32"));
+        assert_eq!(
+            total,
+            u32::try_from(TIME_ZONE_LOCATION_NAMES.len()).expect("u32")
+        );
+
+        let list_b = BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: u64::try_from(LOCATION_NAME_SIZE * 4).expect("u64"),
+            flags: 0,
+        };
+        let list_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            tz_u,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[],
+                &[list_b],
+                &[],
+                3,
+                &0_u32.to_le_bytes(),
+            ),
+        );
+        assert_eq!(list_resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            u32::from_le_bytes(list_resp.raw_out[0..4].try_into().expect("u32")),
+            4
+        );
+        assert_eq!(&mem.read_raw(BUF_B0_VA, 4), b"UTC\0");
+
+        let mut utc_loc = [0u8; LOCATION_NAME_SIZE];
+        utc_loc[..3].copy_from_slice(b"UTC");
+        let rule_b = BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: u64::try_from(TIME_ZONE_RULE_SIZE).expect("u64"),
+            flags: 0,
+        };
+        let rule_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            tz_u,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[rule_b], &[], 4, &utc_loc),
+        );
+        assert_eq!(rule_resp.result, ResultCode::SUCCESS);
+        let loaded_rule = mem.read_raw(BUF_B0_VA, TIME_ZONE_RULE_SIZE);
+        assert_eq!(
+            i32::from_le_bytes(loaded_rule[4..8].try_into().expect("i32")),
+            1
+        );
+
+        let ver_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            tz_u,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 5, &[]),
+        );
+        assert_eq!(ver_resp.result, ResultCode::SUCCESS);
+        assert_eq!(&ver_resp.raw_out[..6], b"2024a\0");
+
+        let loc_upd = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            tz_u,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 6, &[]),
+        );
+        assert_eq!(loc_upd.result, ResultCode::SUCCESS);
+        assert_eq!(&loc_upd.raw_out[0..4], b"UTC\0");
+        assert_eq!(&loc_upd.raw_out[0x30..0x40], &SESSION_CLOCK_SOURCE_ID);
+
+        // ToCalendarTime (100) + ToPosixTime (201) + ToPosixTimeWithMyRule (202) round-trip
+        // for epoch 0, 1_700_000_000 (2023-11-14 22:13:20), 2025-01-01, and leap day 2024-02-29.
+        mem.write_raw(BUF_A0_VA, &loaded_rule);
+        let rule_a = BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: u64::try_from(TIME_ZONE_RULE_SIZE).expect("u64"),
+            flags: 0,
+        };
+        let posix_c = BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: 16,
+        };
+        for ts in [0_i64, 1_700_000_000, 1_709_164_800, DEFAULT_BASE_POSIX_SECS] {
+            let cal_resp = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                tz_u,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[rule_a], &[], &[], 100, &ts.to_le_bytes()),
+            );
+            assert_eq!(cal_resp.result, ResultCode::SUCCESS);
+            let cal8 = &cal_resp.raw_out[0..8];
+
+            // ToPosixTime (201) with loaded rule.
+            let p1 = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                tz_u,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[rule_a], &[], &[posix_c], 201, cal8),
+            );
+            assert_eq!(p1.result, ResultCode::SUCCESS);
+            assert_eq!(
+                u32::from_le_bytes(p1.raw_out[0..4].try_into().expect("u32")),
+                1
+            );
+            assert_eq!(
+                i64::from_le_bytes(mem.read_raw(BUF_C0_VA, 8).try_into().expect("i64")),
+                ts
+            );
+
+            // ToPosixTimeWithMyRule (202).
+            let p2 = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                tz_u,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[posix_c], 202, cal8),
+            );
+            assert_eq!(p2.result, ResultCode::SUCCESS);
+            assert_eq!(
+                u32::from_le_bytes(p2.raw_out[0..4].try_into().expect("u32")),
+                1
+            );
+            assert_eq!(
+                i64::from_le_bytes(mem.read_raw(BUF_C0_VA, 8).try_into().expect("i64")),
+                ts
+            );
+        }
+
+        // Invalid civil date (2025-02-29) returns SUCCESS with out_count == 0.
+        let mut bad_cal = [0u8; 8];
+        bad_cal[0..2].copy_from_slice(&2025_i16.to_le_bytes());
+        bad_cal[2] = 2;
+        bad_cal[3] = 29;
+        let bad_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            tz_u,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[posix_c], 202, &bad_cal),
+        );
+        assert_eq!(bad_resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            u32::from_le_bytes(bad_resp.raw_out[0..4].try_into().expect("u32")),
+            0
+        );
     }
 }

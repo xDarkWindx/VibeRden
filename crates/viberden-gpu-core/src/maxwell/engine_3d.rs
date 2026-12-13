@@ -52,6 +52,8 @@ pub mod maxwell3d_reg {
     pub const TILED_CACHE_BARRIER: u16 = 0x03DF;
     /// `ZETA` base (`0x0FE0 / 4`: `addr_hi`, `addr_lo`, `format`, `tile_mode`, `array_pitch`).
     pub const ZETA_BASE: u16 = 0x03F8;
+    /// `CLEAR_CONTROL` (`0x10F8 / 4`: bit 8 = `use_scissor`).
+    pub const CLEAR_CONTROL: u16 = 0x043E;
     /// `VERTEX_ATTRIB_FORMAT[0]` base (`0x1160 / 4`), `32` attributes.
     pub const VERTEX_ATTRIB_FORMAT_BASE: u16 = 0x0458;
     /// `VERTEX_ARRAY_INSTANCE_FIRST` (`0x1214 / 4`).
@@ -327,12 +329,13 @@ pub struct Maxwell3dVertexAttrib {
 /// Captured target surfaces and scissor state for a `CLEAR_SURFACE` operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Maxwell3dClearTargets {
-    /// Bound target render target (`RT[rt_index]`), if present.
+    /// Bound target render target (`RT[rt_index]`), present only when color is cleared.
     pub rt: Option<Maxwell3dRenderTarget>,
-    /// Bound depth/stencil target (`ZETA`), if present/enabled.
+    /// Bound depth/stencil target (`ZETA`), present only when depth or stencil is cleared.
     pub zeta: Option<Maxwell3dZetaTarget>,
-    /// Primary scissor rectangle (`SCISSOR_TEST[0]`).
-    pub scissor: Maxwell3dScissor,
+    /// Primary scissor rectangle (`SCISSOR_TEST[0]`), present only when both
+    /// `CLEAR_CONTROL.use_scissor` and `SCISSOR_TEST[0].enable` are set.
+    pub scissor: Option<Maxwell3dScissor>,
 }
 
 /// Essential Maxwell 3D draw-time state snapshot for `deko3d` / `amberlith`.
@@ -1014,8 +1017,6 @@ impl Maxwell3dEngine {
             bound.push(rt.range);
             written.push(rt.range);
             Some(rt)
-        } else if usize::from(rt_index) < NUM_RENDER_TARGETS {
-            self.decode_rt(rt_index)?
         } else {
             None
         };
@@ -1032,9 +1033,11 @@ impl Maxwell3dEngine {
             written.push(zeta.range);
             Some(zeta)
         } else {
-            self.decode_zeta(false)?
+            None
         };
-        let scissor = self.decode_scissor0();
+        let use_scissor = (self.regs.read(maxwell3d_reg::CLEAR_CONTROL).wrapping_shr(8) & 1) != 0;
+        let sc = self.decode_scissor0();
+        let scissor = (use_scissor && sc.enabled).then_some(sc);
 
         let color_bits = [
             self.regs.read(maxwell3d_reg::CLEAR_COLOR_BASE),

@@ -255,7 +255,7 @@ pub(crate) fn build_clear_snapshot(
         clear_a: (color_mask & 0x8) != 0,
         clear_z: clear_depth,
         clear_s: clear_stencil,
-        scissor: targets.scissor.enabled.then_some(targets.scissor),
+        scissor: targets.scissor,
     }
 }
 
@@ -671,6 +671,7 @@ mod tests {
         push_one(&mut w, 0, maxwell3d_reg::SCISSOR_BASE, 1);
         push_one(&mut w, 0, maxwell3d_reg::SCISSOR_BASE + 1, (60 << 16) | 4);
         push_one(&mut w, 0, maxwell3d_reg::SCISSOR_BASE + 2, (28 << 16) | 2);
+        push_one(&mut w, 0, maxwell3d_reg::CLEAR_CONTROL, 1 << 8);
 
         // Depth & common blend & color mask (R=1, G=0, B=1, A=1 => 0b1101 = 0xD).
         push_one(&mut w, 0, maxwell3d_reg::DEPTH_TEST_ENABLE, 1);
@@ -891,7 +892,7 @@ mod tests {
         assert!(
             !c2.clear_r && !c2.clear_g && !c2.clear_b && !c2.clear_a && c2.clear_z && !c2.clear_s
         );
-        assert_eq!(c2.rt.unwrap().address, GpuVAddr::new(0x0030_0000));
+        assert!(c2.rt.is_none());
         let c3 = &sink.clears[3];
         assert_eq!(c3.rt_index, 8);
         assert!(c3.rt.is_none());
@@ -1214,5 +1215,85 @@ mod tests {
 
         // Verify FailClosed3dSink direct unit behavior.
         let _ = FailClosed3dSink;
+    }
+
+    #[test]
+    fn clear_surface_respects_clear_control_scissor_and_ignores_uncleared_targets() {
+        let mut bus = SparseBus::default();
+        let pb_va = 0x0010_0000_u64;
+        let mut w = Vec::new();
+        bind_3d(&mut w);
+
+        // Configure valid ZETA and invalid/unconfigured RT[0] (format 0xDEAD).
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE + 1, 0x0030_0000);
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE + 2, 256);
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE + 3, 32);
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE + 4, 0xDEAD);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_BASE + 1, 0x0040_0000);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_BASE + 2, 0x0A);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_BASE + 3, 0x0040);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_SIZE_BASE, 64);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_SIZE_BASE + 1, 32);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_SIZE_BASE + 2, 1);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_ENABLE, 1);
+
+        // 1. Depth-only clear with SCISSOR_TEST[0].enable=1 but CLEAR_CONTROL=0 -> scissor=None, rt=None.
+        push_one(&mut w, 0, maxwell3d_reg::SCISSOR_BASE, 1);
+        push_one(&mut w, 0, maxwell3d_reg::SCISSOR_BASE + 1, (32 << 16) | 4);
+        push_one(&mut w, 0, maxwell3d_reg::SCISSOR_BASE + 2, (16 << 16) | 2);
+        push_one(&mut w, 0, maxwell3d_reg::CLEAR_CONTROL, 0);
+        push_one(&mut w, 0, maxwell3d_reg::CLEAR_SURFACE, 0x01);
+
+        // 2. Color-only clear with valid RT[0] and invalid ZETA (format 0xDEAD), CLEAR_CONTROL=1<<8, SCISSOR=0 -> scissor=None, zeta=None.
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE + 4, 0xD5);
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE + 5, 1 << 12);
+        push_one(&mut w, 0, maxwell3d_reg::RT_BASE + 6, 1);
+        push_one(&mut w, 0, maxwell3d_reg::ZETA_BASE + 2, 0xDEAD);
+        push_one(&mut w, 0, maxwell3d_reg::CLEAR_CONTROL, 1 << 8);
+        push_one(&mut w, 0, maxwell3d_reg::SCISSOR_BASE, 0);
+        push_one(&mut w, 0, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+
+        // 3. Color-only clear with CLEAR_CONTROL=1<<8 and SCISSOR=1 -> scissor=Some, zeta=None.
+        push_one(&mut w, 0, maxwell3d_reg::SCISSOR_BASE, 1);
+        push_one(&mut w, 0, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
+
+        bus.write_words(pb_va, &w);
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let mut sink = Recording3dSink::default();
+        let stats = exec
+            .submit_gpfifo_with_3d_sink(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(pb_va, w.len())],
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(stats.clears_3d, 3);
+        assert_eq!(sink.clears.len(), 3);
+
+        // Clear 1: depth-only succeeded despite invalid RT[0]; scissor ignored because CLEAR_CONTROL=0.
+        assert!(sink.clears[0].rt.is_none());
+        assert_eq!(
+            sink.clears[0].zeta.unwrap().address,
+            GpuVAddr::new(0x0040_0000)
+        );
+        assert!(sink.clears[0].scissor.is_none());
+
+        // Clear 2: color-only succeeded despite invalid ZETA; scissor None because SCISSOR_TEST[0]=0.
+        assert_eq!(
+            sink.clears[1].rt.unwrap().address,
+            GpuVAddr::new(0x0030_0000)
+        );
+        assert!(sink.clears[1].zeta.is_none());
+        assert!(sink.clears[1].scissor.is_none());
+
+        // Clear 3: color-only with both CLEAR_CONTROL.use_scissor and SCISSOR_TEST[0].enable set.
+        assert_eq!(
+            sink.clears[2].rt.unwrap().address,
+            GpuVAddr::new(0x0030_0000)
+        );
+        assert!(sink.clears[2].zeta.is_none());
+        let sc = sink.clears[2].scissor.unwrap();
+        assert_eq!((sc.min_x, sc.max_x, sc.min_y, sc.max_y), (4, 32, 2, 16));
     }
 }

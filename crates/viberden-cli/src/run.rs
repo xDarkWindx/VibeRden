@@ -1009,7 +1009,7 @@ fn allocate_nro_segment_paddrs<P: MappingPublisher>(
             cursor = cursor.checked_add(seg.mem_size.get())?;
         }
         let total = cursor.checked_sub(first_va)?;
-        (total > 0).then_some((first_va, total))
+        Some((first_va, total))
     })();
     if let Some((first_va, total_span)) = contiguous_span
         && let Some(base_paddr) = publisher.alloc_physical(ByteLen::new(total_span))
@@ -5793,5 +5793,137 @@ mod tests {
         let out_b = String::from_utf8(stdout_b).unwrap();
         assert!(out_b.contains("stop_reason: breakpoint("));
         assert!(out_b.contains("imm=0x0042"));
+    }
+
+    #[test]
+    fn w5b_physical_allocator_64k_align_and_publish_batch() {
+        use super::*;
+
+        let mut alloc = PhysicalAllocator::new(0x4_0000);
+        assert_eq!(
+            alloc.alloc(ByteLen::new(GUEST_PAGE_SIZE)),
+            Some(GuestPAddr::new(0))
+        );
+        assert_eq!(
+            alloc.alloc(ByteLen::new(FASTMEM_ALIGN_BYTES)),
+            Some(GuestPAddr::new(0x1_0000))
+        );
+        assert_eq!(
+            alloc.alloc(ByteLen::new(GUEST_PAGE_SIZE)),
+            Some(GuestPAddr::new(0x1000))
+        );
+        assert_eq!(
+            alloc.alloc(ByteLen::new(0x2_0000)),
+            Some(GuestPAddr::new(0x2_0000))
+        );
+        assert!(!alloc.free_ranges.contains_key(&0x4_0000));
+
+        let mut exact = PhysicalAllocator::new(FASTMEM_ALIGN_BYTES);
+        assert_eq!(
+            exact.alloc(ByteLen::new(FASTMEM_ALIGN_BYTES)),
+            Some(GuestPAddr::new(0))
+        );
+        assert!(exact.free_ranges.is_empty());
+
+        #[cfg(feature = "dynarmic")]
+        {
+            let host = create_host_memory_with_fastmem(0x20_0000).unwrap();
+            let arena = host.fastmem_arena().expect("shared fastmem attached");
+            let map_batch = MappingChangeBatch {
+                new_epoch: MappingEpoch::new(1),
+                va_updates: vec![VaMappingUpdate::Map {
+                    va_start: GuestVAddr::new(0x1_0000),
+                    len: ByteLen::new(0x1_0000),
+                    paddr: GuestPAddr::new(0x1_0000),
+                    perms: MemoryPermission::READ_WRITE,
+                }],
+                physical_stamps: vec![(GuestPAddr::new(0x1_0000), ByteLen::new(0x1_0000))],
+                released_physical: Vec::new(),
+            };
+            publish_batch_to_host(&host, &map_batch).unwrap();
+            arena.write_committed(0x1_0000, &[0xAB; 4]).unwrap();
+            let mut phys = [0_u8; 4];
+            host.read_physical_bytes(GuestPAddr::new(0x1_0000), &mut phys)
+                .unwrap();
+            assert_eq!(phys, [0xAB; 4]);
+
+            let unmap_batch = MappingChangeBatch {
+                new_epoch: MappingEpoch::new(2),
+                va_updates: vec![VaMappingUpdate::Unmap {
+                    va_start: GuestVAddr::new(0x1_0000),
+                    len: ByteLen::new(0x1_0000),
+                }],
+                physical_stamps: vec![(GuestPAddr::new(0x1_0000), ByteLen::new(0x1_0000))],
+                released_physical: Vec::new(),
+            };
+            publish_batch_to_host(&host, &unmap_batch).unwrap();
+            let mut check = [0_u8; 4];
+            assert!(arena.read_committed(0x1_0000, &mut check).is_err());
+            teardown_host_memory(&host).unwrap();
+        }
+    }
+
+    #[test]
+    fn w5b_allocate_nro_segment_paddrs_contiguous_and_non_contiguous() {
+        use super::*;
+
+        let host = create_host_memory(0x20_0000).unwrap();
+        let mut pub_c = HostMappingPublisher::new(&host);
+        assert_eq!(
+            pub_c.alloc_physical(ByteLen::new(GUEST_PAGE_SIZE)),
+            Some(GuestPAddr::new(0))
+        );
+        let boot_cfg = HomebrewBootConfig::default();
+        let base_va = boot_cfg.code_base_va;
+        let rodata = vec![0_u8; 0x1_0000];
+        let (raw_nro, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD420_0000],
+            rodata: &rodata,
+            data: &[],
+            bss_size: 0,
+            include_mod0: true,
+            build_id: [0; 32],
+        })
+        .unwrap();
+        let image = NroImage::parse(&raw_nro).unwrap();
+        let kernel = KernelState::new(
+            KernelConfig {
+                page_table: PageTableConfig {
+                    address_space_kind: AddressSpaceKind::Bit64,
+                    platform: PlatformFacts::for_platform(Platform::Switch1),
+                    dram_layout: DramLayout::Gb4,
+                    code_range: RegionBounds::new(base_va, ByteLen::new(0x20_0000)),
+                    max_regions: DEFAULT_MAX_VM_REGIONS,
+                    application_memory_cap: Some(ByteLen::new(0x20_0000)),
+                },
+                handle_table_size: 16,
+                max_kernel_objects: 32,
+                max_threads: 4,
+                program_id: TitleId::new(1),
+                process_id: 1,
+            },
+            MappingEpochClock::new(),
+        )
+        .unwrap();
+        let mut plan = plan_homebrew_boot(
+            &image,
+            kernel.page_table(),
+            viberden_hos::handle_table::GuestHandle::from_raw(0x8001),
+            &HomebrewBootConfig::default(),
+        )
+        .unwrap();
+        // Contiguous 2-segment NRO (`.text` 4 KiB + `.rodata` 64 KiB = 68 KiB) aligns to `0x1_0000`.
+        let paddrs = allocate_nro_segment_paddrs(&mut pub_c, &plan).unwrap();
+        assert_eq!(paddrs[0], GuestPAddr::new(0x1_0000));
+        assert_eq!(paddrs[1], GuestPAddr::new(0x1_1000));
+
+        // Non-contiguous segments fall back to per-segment allocation (`.text` uses `0x1000`
+        // prefix, `.rodata` aligns to `0x3_0000`).
+        plan.nro_plan.segments[1].va =
+            GuestVAddr::new(plan.nro_plan.segments[1].va.get() + GUEST_PAGE_SIZE);
+        let paddrs_nc = allocate_nro_segment_paddrs(&mut pub_c, &plan).unwrap();
+        assert_eq!(paddrs_nc[0], GuestPAddr::new(0x1000));
+        assert_eq!(paddrs_nc[1], GuestPAddr::new(0x3_0000));
+        teardown_host_memory(&host).unwrap();
     }
 }

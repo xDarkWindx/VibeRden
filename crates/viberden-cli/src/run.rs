@@ -987,12 +987,14 @@ impl CliGpuExecDiagnostics {
 }
 
 fn format_gpu_exec_error_label(err: &GpuExecError, last_vk_error: Option<&str>) -> String {
-    if matches!(
-        err,
-        GpuExecError::InvalidSurface("maxwell3d_vk_backend_error")
-    ) && let Some(detail) = last_vk_error
+    if let GpuExecError::InvalidSurface(
+        tag @ ("maxwell3d_vk_backend_error"
+        | "maxwell3d_vs_translate_failed"
+        | "maxwell3d_fs_translate_failed"),
+    ) = err
+        && let Some(detail) = last_vk_error
     {
-        format!("maxwell3d_vk_backend_error: {detail}")
+        format!("{tag}: {detail}")
     } else {
         err.to_string()
     }
@@ -9039,13 +9041,27 @@ mod tests {
         assert_eq!(diag.exec_errors.len(), super::MAX_GPU_EXEC_ERROR_KINDS);
         assert_eq!(diag.exec_errors_overflow, 2);
 
-        // format_gpu_exec_error_label appends last_vk_error only for maxwell3d_vk_backend_error.
+        // format_gpu_exec_error_label appends last_vk_error for vk backend and shader translate errors.
         assert_eq!(
             super::format_gpu_exec_error_label(
                 &GpuExecError::InvalidSurface("maxwell3d_vk_backend_error"),
                 Some("Vulkan `vkCreateImage` failed: VkResult(-2)")
             ),
             "maxwell3d_vk_backend_error: Vulkan `vkCreateImage` failed: VkResult(-2)"
+        );
+        assert_eq!(
+            super::format_gpu_exec_error_label(
+                &GpuExecError::InvalidSurface("maxwell3d_vs_translate_failed"),
+                Some("unsupported Maxwell opcode 0xFFFF")
+            ),
+            "maxwell3d_vs_translate_failed: unsupported Maxwell opcode 0xFFFF"
+        );
+        assert_eq!(
+            super::format_gpu_exec_error_label(
+                &GpuExecError::InvalidSurface("maxwell3d_fs_translate_failed"),
+                Some("invalid fragment header")
+            ),
+            "maxwell3d_fs_translate_failed: invalid fragment header"
         );
         assert_eq!(
             super::format_gpu_exec_error_label(

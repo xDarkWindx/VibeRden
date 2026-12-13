@@ -1299,6 +1299,17 @@ impl VkMaxwell3dSink {
         self.config.validation
     }
 
+    fn translate_stage_shader(
+        &mut self,
+        bytecode: &[u8],
+        err_tag: &'static str,
+    ) -> Result<viberden_shader::TranslateResult, GpuExecError> {
+        translate_maxwell_to_spirv(bytecode, &self.translate_config).map_err(|err| {
+            self.last_vk_error = Some(err.to_string());
+            GpuExecError::InvalidSurface(err_tag)
+        })
+    }
+
     fn finish_worker_reply<T>(
         &mut self,
         reply: Result<Result<T, VkBackendError>, mpsc::RecvError>,
@@ -1478,6 +1489,7 @@ fn validate_zeta_matches(
     zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
     width: u32,
     height: u32,
+    rt_range: viberden_gpu_core::GpuVAddrRange,
 ) -> Result<(), GpuExecError> {
     let z = zeta.ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
     if z.format != MAXWELL_ZETA_Z32_FLOAT {
@@ -1487,6 +1499,11 @@ fn validate_zeta_matches(
     }
     if z.width != width || z.height != height {
         return Err(GpuExecError::InvalidSurface("maxwell3d_zeta_dims_mismatch"));
+    }
+    if rt_range.gpu_va().get() < z.range.end_exclusive().get()
+        && z.range.gpu_va().get() < rt_range.end_exclusive().get()
+    {
+        return Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"));
     }
     Ok(())
 }
@@ -1733,7 +1750,7 @@ fn validate_draw_preconditions(
         .ok_or(GpuExecError::InvalidSurface("maxwell3d_draw_missing_rt"))?;
     let (pixel_width, format) = rt_pixel_width_and_format(&rt)?;
     if cmd.depth_state.test_enable || cmd.depth_state.write_enable {
-        validate_zeta_matches(cmd.zeta, pixel_width, rt.height)?;
+        validate_zeta_matches(cmd.zeta, pixel_width, rt.height, rt.range)?;
     }
     Ok((rt, pixel_width, format, via_header_index))
 }
@@ -1779,7 +1796,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_clear_missing_rt"))?;
         let (pixel_width, format) = rt_pixel_width_and_format(&rt)?;
         if cmd.clear_z {
-            validate_zeta_matches(cmd.zeta, pixel_width, rt.height)?;
+            validate_zeta_matches(cmd.zeta, pixel_width, rt.height, rt.range)?;
             if !(0.0..=1.0).contains(&cmd.clear_depth) {
                 return Err(GpuExecError::InvalidSurface(
                     "maxwell3d_invalid_clear_depth",
@@ -1852,10 +1869,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let fs_bytecode =
             fetch_maxwell_shader_bytecode(cmd.fragment_program.gpu_va, ShaderStage::Fragment, bus)?;
 
-        let vs_tr = translate_maxwell_to_spirv(&vs_bytecode, &self.translate_config)
-            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_vs_translate_failed"))?;
-        let fs_tr = translate_maxwell_to_spirv(&fs_bytecode, &self.translate_config)
-            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_fs_translate_failed"))?;
+        let vs_tr = self.translate_stage_shader(&vs_bytecode, "maxwell3d_vs_translate_failed")?;
+        let fs_tr = self.translate_stage_shader(&fs_bytecode, "maxwell3d_fs_translate_failed")?;
 
         let mut cbufs = Vec::new();
         fetch_stage_cbufs(
@@ -6100,5 +6115,103 @@ mod tests {
             }
         }
         assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn shader_translate_errors_record_last_vk_error_and_rt_zeta_overlap_fails_closed() {
+        use super::validate_zeta_matches;
+
+        // 1. validate_zeta_matches rejects overlapping RT0/ZETA ranges and accepts adjacent ones.
+        let mk_zeta = |va: u64| Maxwell3dZetaTarget {
+            address: GpuVAddr::new(va),
+            width: 4,
+            height: 4,
+            depth: 1,
+            format: 0x0A,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            enabled: true,
+            range: GpuVAddrRange::new(GpuVAddr::new(va), ByteLen::new(64)).unwrap(),
+        };
+        let rt_range = GpuVAddrRange::new(GpuVAddr::new(0x2000), ByteLen::new(64)).unwrap();
+
+        // Exact same VA, partial overlap at start, partial overlap at end -> rejected.
+        for bad_va in [0x2000u64, 0x1FC4, 0x203C] {
+            assert_eq!(
+                validate_zeta_matches(Some(mk_zeta(bad_va)), 4, 4, rt_range),
+                Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"))
+            );
+        }
+        // Adjacent non-overlapping (rt_end == zeta_start and zeta_end == rt_start) -> accepted.
+        assert_eq!(
+            validate_zeta_matches(Some(mk_zeta(0x2040)), 4, 4, rt_range),
+            Ok(())
+        );
+        assert_eq!(
+            validate_zeta_matches(Some(mk_zeta(0x1FC0)), 4, 4, rt_range),
+            Ok(())
+        );
+
+        // 2. VS and FS translate_maxwell_to_spirv failures populate last_vk_error with ShaderError.
+        let mut bus = SparseBus::default();
+        let rt_va = 0x0001_0000u64;
+        bus.map_zero(rt_va, 16);
+        let rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(rt_va),
+            width: 8,
+            height: 2,
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(rt_va), ByteLen::new(16)).unwrap(),
+        };
+        let ok_vertex = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[], 0xF, &[]),
+            &[enc_exit()],
+        );
+        let ok_frag = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[enc_exit()],
+        );
+        let err_vertex = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[], 0xF, &[]),
+            &[u64::MAX, enc_exit()],
+        );
+        let err_frag = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[u64::MAX, enc_exit()],
+        );
+
+        let mut draw_cmd = sample_draw_snapshot(rt);
+        draw_cmd.vertex_program.gpu_va = GpuVAddr::new(0x0002_0000);
+        draw_cmd.fragment_program.gpu_va = GpuVAddr::new(0x0002_0400);
+        draw_cmd.vertex_streams.clear();
+        draw_cmd.vertex_attribs.clear();
+
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());
+
+        // Invalid VS -> maxwell3d_vs_translate_failed + non-empty last_vk_error.
+        bus.write_bytes(0x0002_0000, &err_vertex);
+        bus.write_bytes(0x0002_0400, &ok_frag);
+        assert_eq!(
+            sink.draw(&draw_cmd, &mut bus),
+            Err(GpuExecError::InvalidSurface(
+                "maxwell3d_vs_translate_failed"
+            ))
+        );
+        assert!(sink.last_vk_error().is_some_and(|msg| !msg.is_empty()));
+
+        // Invalid FS -> maxwell3d_fs_translate_failed + non-empty last_vk_error.
+        sink.last_vk_error = None;
+        bus.write_bytes(0x0002_0000, &ok_vertex);
+        bus.write_bytes(0x0002_0400, &err_frag);
+        assert_eq!(
+            sink.draw(&draw_cmd, &mut bus),
+            Err(GpuExecError::InvalidSurface(
+                "maxwell3d_fs_translate_failed"
+            ))
+        );
+        assert!(sink.last_vk_error().is_some_and(|msg| !msg.is_empty()));
+        assert!(!sink.has_spawned_worker());
     }
 }

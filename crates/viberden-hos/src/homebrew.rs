@@ -325,7 +325,9 @@ pub const fn syscall_available_hints() -> (u64, u64, u64) {
         | (1_u64 << (SvcId::Break as u8))
         | (1_u64 << (SvcId::OutputDebugString as u8))
         | (1_u64 << (SvcId::GetInfo as u8));
-    (mask0, 0, 0)
+    // SVCs 0x40..=0x7F live in mask1 (`bit = id - 64`).
+    let mask1 = 1_u64 << ((SvcId::CreateEvent as u8).saturating_sub(64));
+    (mask0, mask1, 0)
 }
 
 /// Encodes the initial 512-byte TLS slot for the main thread:
@@ -1047,7 +1049,9 @@ mod tests {
         assert_eq!(h0 & (1_u64 << 0x20), 0); // 0x20 not implemented
         assert_eq!(h0 & (1_u64 << 0x28), 0); // 0x28 not implemented
         assert_eq!(h0.count_ones(), 37);
-        assert_eq!(h1, 0);
+        assert_ne!(h1 & (1_u64 << (SvcId::CreateEvent as u8 - 64)), 0);
+        assert_eq!(h1, 1_u64 << 5);
+        assert_eq!(h1.count_ones(), 1);
         assert_eq!(h2, 0);
     }
 

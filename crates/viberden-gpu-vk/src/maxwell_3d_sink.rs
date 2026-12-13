@@ -1225,6 +1225,7 @@ pub struct VkMaxwell3dSink {
     config: VkMaxwell3dSinkConfig,
     translate_config: TranslateConfig,
     worker: Option<WorkerHandle>,
+    last_vk_error: Option<String>,
 }
 
 impl fmt::Debug for VkMaxwell3dSink {
@@ -1258,6 +1259,7 @@ impl VkMaxwell3dSink {
             config,
             translate_config,
             worker: None,
+            last_vk_error: None,
         }
     }
 
@@ -1265,6 +1267,38 @@ impl VkMaxwell3dSink {
     #[must_use]
     pub const fn has_spawned_worker(&self) -> bool {
         self.worker.is_some()
+    }
+
+    /// Returns the last [`VkBackendError`] message captured from the Vulkan owner thread, if any.
+    #[must_use]
+    pub fn last_vk_error(&self) -> Option<&str> {
+        self.last_vk_error.as_deref()
+    }
+
+    /// Returns `true` if `VK_LAYER_KHRONOS_validation` is enabled for this sink.
+    #[must_use]
+    pub const fn validation_enabled(&self) -> bool {
+        self.config.validation
+    }
+
+    fn finish_worker_reply<T>(
+        &mut self,
+        reply: Result<Result<T, VkBackendError>, mpsc::RecvError>,
+    ) -> Result<T, GpuExecError> {
+        match reply {
+            Ok(Ok(val)) => {
+                self.last_vk_error = None;
+                Ok(val)
+            }
+            Ok(Err(err)) => {
+                self.last_vk_error = Some(err.to_string());
+                Err(vk_err_to_exec_err(&err))
+            }
+            Err(_) => {
+                self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+                Err(GpuExecError::InvalidSurface("vk_worker_disconnected"))
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1588,18 +1622,17 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             format,
         };
 
-        let tx = self.ensure_worker()?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(WorkerMsg::Clear {
+        let send_res = self.ensure_worker()?.send(WorkerMsg::Clear {
             target,
             clear_color: cmd.clear_color,
             reply: reply_tx,
-        })
-        .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?;
-        let rgba = reply_rx
-            .recv()
-            .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?
-            .map_err(|e| vk_err_to_exec_err(&e))?;
+        });
+        if send_res.is_err() {
+            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+        }
+        let rgba = self.finish_worker_reply(reply_rx.recv())?;
         write_rt_readback_to_bus(&rt, &rgba, bus)?;
         if let Some((zeta, depth_bytes)) = depth_clear {
             write_zeta_d32_to_bus(&zeta, &depth_bytes, bus)?;
@@ -1746,17 +1779,16 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             kind,
         });
 
-        let tx = self.ensure_worker()?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(WorkerMsg::Draw {
+        let send_res = self.ensure_worker()?.send(WorkerMsg::Draw {
             req,
             reply: reply_tx,
-        })
-        .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?;
-        let (rgba, depth_out) = reply_rx
-            .recv()
-            .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?
-            .map_err(|e| vk_err_to_exec_err(&e))?;
+        });
+        if send_res.is_err() {
+            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+        }
+        let (rgba, depth_out) = self.finish_worker_reply(reply_rx.recv())?;
         write_rt_readback_to_bus(&rt, &rgba, bus)?;
         if let (Some(zeta), Some(d32)) = (cmd.zeta, depth_out) {
             write_zeta_d32_to_bus(&zeta, &d32, bus)?;
@@ -5097,6 +5129,151 @@ mod tests {
                 );
                 assert_eq!(&view_16x8[row_off + 32..row_off + 64], &[sentinel; 32]);
             }
+        }
+    }
+
+    #[test]
+    fn validation_enabled_and_last_vk_error_track_worker_errors_and_clear_on_success() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        use std::thread;
+
+        use super::{WorkerHandle, WorkerMsg};
+
+        let sink_off = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: false,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        assert!(!sink_off.validation_enabled());
+        assert_eq!(sink_off.last_vk_error(), None);
+
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        assert!(sink.validation_enabled());
+        assert_eq!(sink.last_vk_error(), None);
+
+        let mut bus = SparseBus::default();
+        let rt_va = 0x0001_0000u64;
+        bus.map_zero(rt_va, 16);
+        let rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(rt_va),
+            width: 8,
+            height: 2,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            depth: 1,
+            range: GpuVAddrRange::new(GpuVAddr::new(rt_va), ByteLen::new(16)).unwrap(),
+        };
+        let clear_cmd = Maxwell3dClearSnapshot {
+            rt_index: 0,
+            layer: 0,
+            clear_r: true,
+            clear_g: true,
+            clear_b: true,
+            clear_a: true,
+            clear_z: false,
+            clear_s: false,
+            clear_color: [0.0, 1.0, 0.0, 1.0],
+            clear_depth: 1.0,
+            clear_stencil: 0,
+            rt: Some(rt),
+            zeta: None,
+            scissor: None,
+        };
+
+        // 1. Disconnected worker on clear send -> records vk_worker_disconnected.
+        {
+            let (tx, rx) = mpsc::sync_channel(1);
+            drop(rx);
+            sink.worker = Some(WorkerHandle {
+                tx,
+                alive: Arc::new(AtomicBool::new(false)),
+                join: None,
+            });
+            assert_eq!(
+                sink.clear(&clear_cmd, &mut bus),
+                Err(GpuExecError::InvalidSurface("vk_worker_disconnected"))
+            );
+            assert_eq!(sink.last_vk_error(), Some("vk_worker_disconnected"));
+        }
+
+        // 2. Worker replies with VkBackendError on clear, then Ok on next clear (clears error),
+        //    then drops reply channel (records vk_worker_disconnected).
+        {
+            let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(1);
+            let join = thread::spawn(move || {
+                if let Ok(WorkerMsg::Clear { reply, .. }) = rx.recv() {
+                    let _ = reply.send(Err(VkBackendError::ReadbackError(String::from(
+                        "synthetic_vk_fail",
+                    ))));
+                }
+                if let Ok(WorkerMsg::Clear { reply, .. }) = rx.recv() {
+                    let _ = reply.send(Ok(vec![0u8; 16]));
+                }
+                if let Ok(WorkerMsg::Clear { reply, .. }) = rx.recv() {
+                    drop(reply);
+                }
+            });
+            sink.worker = Some(WorkerHandle {
+                tx,
+                alive: Arc::new(AtomicBool::new(true)),
+                join: Some(join),
+            });
+
+            assert_eq!(
+                sink.clear(&clear_cmd, &mut bus),
+                Err(GpuExecError::InvalidSurface("maxwell3d_vk_backend_error"))
+            );
+            assert_eq!(
+                sink.last_vk_error(),
+                Some("GPU readback error: synthetic_vk_fail")
+            );
+
+            assert_eq!(sink.clear(&clear_cmd, &mut bus), Ok(()));
+            assert_eq!(sink.last_vk_error(), None);
+
+            assert_eq!(
+                sink.clear(&clear_cmd, &mut bus),
+                Err(GpuExecError::InvalidSurface("vk_worker_disconnected"))
+            );
+            assert_eq!(sink.last_vk_error(), Some("vk_worker_disconnected"));
+        }
+
+        // 3. Disconnected worker on draw send -> records vk_worker_disconnected.
+        {
+            let vs = build_shader_stream(
+                MaxwellHeader::synthetic_vertex(&[], 0xF, &[]),
+                &[enc_exit()],
+            );
+            let fs = build_shader_stream(
+                MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+                &[enc_exit()],
+            );
+            bus.write_bytes(0x0002_0000, &vs);
+            bus.write_bytes(0x0002_0400, &fs);
+            let mut draw_cmd = sample_draw_snapshot(rt);
+            draw_cmd.vertex_program.gpu_va = GpuVAddr::new(0x0002_0000);
+            draw_cmd.fragment_program.gpu_va = GpuVAddr::new(0x0002_0400);
+            draw_cmd.vertex_streams.clear();
+            draw_cmd.vertex_attribs.clear();
+
+            let (tx, rx) = mpsc::sync_channel(1);
+            drop(rx);
+            sink.worker = Some(WorkerHandle {
+                tx,
+                alive: Arc::new(AtomicBool::new(false)),
+                join: None,
+            });
+            sink.last_vk_error = None;
+            assert_eq!(
+                sink.draw(&draw_cmd, &mut bus),
+                Err(GpuExecError::InvalidSurface("vk_worker_disconnected"))
+            );
+            assert_eq!(sink.last_vk_error(), Some("vk_worker_disconnected"));
         }
     }
 }

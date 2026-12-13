@@ -20,7 +20,7 @@ use viberden_cpu_interp::InterpA64;
 use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
-use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, MaxwellChannelExecutor};
+use viberden_gpu_core::maxwell::{GpuExecError, GpuMemoryBus, MaxwellChannelExecutor, SubmitStats};
 use viberden_gpu_vk::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
 use viberden_hos::homebrew::{
     DEFAULT_ARGV, EXIT_TRAMPOLINE_PAGE_SIZE, HomebrewBootConfig, HomebrewBootPlan,
@@ -938,6 +938,70 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
     }
 }
 
+/// Maximum distinct GPU execution error detail strings tracked per run before incrementing
+/// `exec_errors_overflow`.
+const MAX_GPU_EXEC_ERROR_KINDS: usize = 32;
+
+/// Bounded per-run Maxwell GPU execution counters and error breakdown (`#127 D-W10-5`, `#128`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CliGpuExecDiagnostics {
+    vk_validation: bool,
+    submits_ok: u64,
+    clears_3d: u64,
+    draws_3d: u64,
+    blits_2d: u64,
+    dma_ops: u64,
+    i2m_uploads: u64,
+    exec_errors: BTreeMap<String, u64>,
+    exec_errors_overflow: u64,
+}
+
+impl CliGpuExecDiagnostics {
+    fn new(vk_validation: bool) -> Self {
+        Self {
+            vk_validation,
+            ..Self::default()
+        }
+    }
+
+    fn record_ok(&mut self, stats: SubmitStats) {
+        self.submits_ok = self.submits_ok.saturating_add(1);
+        self.clears_3d = self.clears_3d.saturating_add(stats.clears_3d);
+        self.draws_3d = self.draws_3d.saturating_add(stats.draws_3d);
+        self.blits_2d = self.blits_2d.saturating_add(stats.blits_2d);
+        self.dma_ops = self
+            .dma_ops
+            .saturating_add(stats.dma_copies.saturating_add(stats.dma_clears));
+        self.i2m_uploads = self.i2m_uploads.saturating_add(stats.i2m_uploads);
+    }
+
+    fn record_err(&mut self, label: String) {
+        if let Some(count) = self.exec_errors.get_mut(&label) {
+            *count = count.saturating_add(1);
+        } else if self.exec_errors.len() < MAX_GPU_EXEC_ERROR_KINDS {
+            let _ = self.exec_errors.insert(label, 1);
+        } else {
+            self.exec_errors_overflow = self.exec_errors_overflow.saturating_add(1);
+        }
+    }
+}
+
+fn format_gpu_exec_error_label(err: &GpuExecError, last_vk_error: Option<&str>) -> String {
+    if matches!(
+        err,
+        GpuExecError::InvalidSurface("maxwell3d_vk_backend_error")
+    ) && let Some(detail) = last_vk_error
+    {
+        format!("maxwell3d_vk_backend_error: {detail}")
+    } else {
+        err.to_string()
+    }
+}
+
+fn snapshot_gpu_exec_diag(diag: &Arc<Mutex<CliGpuExecDiagnostics>>) -> CliGpuExecDiagnostics {
+    diag.lock().map_or_default(|g| g.clone())
+}
+
 /// Concrete Phase 1 `nvdrv` GPU command-channel backend backed by [`MaxwellChannelExecutor`]
 /// and one or more [`CliHostMemory`] instances (1 host in `GuestMachine`, 2 mirrored hosts in
 /// `VerifySession`).
@@ -951,6 +1015,7 @@ struct CliMaxwellGpuBackend {
     hosts: Vec<Arc<CliHostMemory>>,
     executors: BTreeMap<i32, MaxwellChannelExecutor>,
     sink_3d: VkMaxwell3dSink,
+    diag: Arc<Mutex<CliGpuExecDiagnostics>>,
     next_work_seq: u64,
 }
 
@@ -965,12 +1030,20 @@ impl CliMaxwellGpuBackend {
             policies,
             validation: cfg!(debug_assertions),
         });
+        let diag = Arc::new(Mutex::new(CliGpuExecDiagnostics::new(
+            sink_3d.validation_enabled(),
+        )));
         Ok(Self {
             hosts,
             executors: BTreeMap::new(),
             sink_3d,
+            diag,
             next_work_seq: 0,
         })
+    }
+
+    fn diagnostics(&self) -> Arc<Mutex<CliGpuExecDiagnostics>> {
+        Arc::clone(&self.diag)
     }
 }
 
@@ -1019,8 +1092,19 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
             gpu_time_ns,
         };
         match executor.submit_gpfifo_with_3d_sink(work_seq, entries, &mut bus, &mut self.sink_3d) {
-            Ok(_stats) => NvResult::Success,
-            Err(err) => map_gpu_exec_error(err),
+            Ok(stats) => {
+                if let Ok(mut d) = self.diag.lock() {
+                    d.record_ok(stats);
+                }
+                NvResult::Success
+            }
+            Err(err) => {
+                let label = format_gpu_exec_error_label(&err, self.sink_3d.last_vk_error());
+                if let Ok(mut d) = self.diag.lock() {
+                    d.record_err(label);
+                }
+                map_gpu_exec_error(err)
+            }
         }
     }
 
@@ -1040,18 +1124,19 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
 }
 
 /// Attaches a [`CliMaxwellGpuBackend`] to `nvdrv_state` for synchronous Maxwell I2M, DMA,
-/// Fermi 2D, and lazy Vulkan 1.3 Maxwell 3D execution.
+/// Fermi 2D, and lazy Vulkan 1.3 Maxwell 3D execution, returning its shared execution diagnostics.
 fn attach_maxwell_gpu_backend(
     nvdrv_state: &Arc<Mutex<NvDrvState>>,
     hosts: Vec<Arc<CliHostMemory>>,
     policies: &PolicySet,
-) -> Result<(), String> {
+) -> Result<Arc<Mutex<CliGpuExecDiagnostics>>, String> {
     let backend = CliMaxwellGpuBackend::new(hosts, policies.clone())?;
+    let diag = backend.diagnostics();
     let mut guard = nvdrv_state
         .lock()
         .map_err(|_| String::from("nvdrv_state mutex poisoned while attaching GPU backend"))?;
     guard.attach_gpu_backend(Box::new(backend));
-    Ok(())
+    Ok(diag)
 }
 
 /// Bootstrapped kernel, IPC router, main thread, and `HomebrewBootPlan` ready for execution.
@@ -1580,7 +1665,7 @@ fn execute_single_cpu_on_host<'a, C>(
     max_run_overshoot_guard: u64,
     sd_fs: Box<dyn VirtualSdFs>,
     make_core: impl FnOnce(PlatformFacts) -> Result<C, String>,
-) -> Result<RunReport, String>
+) -> Result<(RunReport, CliGpuExecDiagnostics), String>
 where
     C: CpuCore<HostRunnerEnv<'a>>,
 {
@@ -1595,7 +1680,8 @@ where
         sd_fs,
         &mut publisher,
     )?;
-    attach_maxwell_gpu_backend(&booted.nvdrv_state, vec![Arc::clone(host)], policies)?;
+    let gpu_diag =
+        attach_maxwell_gpu_backend(&booted.nvdrv_state, vec![Arc::clone(host)], policies)?;
     let platform_facts = booted.kernel.platform();
     let core = make_core(platform_facts)?;
     let write_log_error = Rc::new(RefCell::new(None));
@@ -1631,33 +1717,33 @@ where
     if let Some(err) = write_log_error.borrow_mut().take() {
         return Err(err);
     }
-    Ok(report)
+    Ok((report, snapshot_gpu_exec_diag(&gpu_diag)))
 }
 
-fn run_with_single_host<F>(dram_bytes: u64, f: F) -> Result<RunReport, String>
+fn run_with_single_host<T, F>(dram_bytes: u64, f: F) -> Result<T, String>
 where
-    F: for<'a> FnOnce(&'a Arc<CliHostMemory>) -> Result<RunReport, String>,
+    F: for<'a> FnOnce(&'a Arc<CliHostMemory>) -> Result<T, String>,
 {
     let host = Arc::new(create_host_memory(dram_bytes)?);
     let run_result = f(&host);
     let teardown_result = teardown_host_memory(&host);
     match (run_result, teardown_result) {
-        (Ok(report), Ok(())) => Ok(report),
+        (Ok(value), Ok(())) => Ok(value),
         (Err(err), _) => Err(err),
         (Ok(_), Err(td)) => Err(td),
     }
 }
 
 #[cfg(feature = "dynarmic")]
-fn run_with_single_host_fastmem<F>(dram_bytes: u64, f: F) -> Result<RunReport, String>
+fn run_with_single_host_fastmem<T, F>(dram_bytes: u64, f: F) -> Result<T, String>
 where
-    F: for<'a> FnOnce(&'a Arc<CliHostMemory>) -> Result<RunReport, String>,
+    F: for<'a> FnOnce(&'a Arc<CliHostMemory>) -> Result<T, String>,
 {
     let host = Arc::new(create_host_memory_with_fastmem(dram_bytes)?);
     let run_result = f(&host);
     let teardown_result = teardown_host_memory(&host);
     match (run_result, teardown_result) {
-        (Ok(report), Ok(())) => Ok(report),
+        (Ok(value), Ok(())) => Ok(value),
         (Err(err), _) => Err(err),
         (Ok(_), Err(td)) => Err(td),
     }
@@ -2601,7 +2687,7 @@ fn execute_verify_dual_cpu_on_hosts<'h, R, C>(
     max_steps: u64,
     sd_fs: Box<dyn VirtualSdFs>,
     make_cores: impl FnOnce(PlatformFacts) -> Result<(R, C), String>,
-) -> Result<VerifyOutcome, String>
+) -> Result<(VerifyOutcome, CliGpuExecDiagnostics), String>
 where
     R: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
     C: CpuCore<HostCpuMemoryAdapter<'h, PublishedTranslator, NoopProducerLander>>,
@@ -2621,7 +2707,7 @@ where
         sd_fs,
         &mut publisher,
     )?;
-    attach_maxwell_gpu_backend(
+    let gpu_diag = attach_maxwell_gpu_backend(
         &booted.nvdrv_state,
         vec![Arc::clone(host_a), Arc::clone(host_b)],
         policies,
@@ -2677,16 +2763,14 @@ where
         icache_scratch_b: Vec::new(),
         policy: ComparePolicy::x64_verify(),
     };
-    session.run_until_stop(max_steps)
+    let outcome = session.run_until_stop(max_steps)?;
+    Ok((outcome, snapshot_gpu_exec_diag(&gpu_diag)))
 }
 
 #[cfg(any(test, feature = "dynarmic"))]
-fn run_with_dual_hosts<F>(dram_bytes: u64, f: F) -> Result<VerifyOutcome, String>
+fn run_with_dual_hosts<T, F>(dram_bytes: u64, f: F) -> Result<T, String>
 where
-    F: for<'h> FnOnce(
-        &'h Arc<CliHostMemory>,
-        &'h Arc<CliHostMemory>,
-    ) -> Result<VerifyOutcome, String>,
+    F: for<'h> FnOnce(&'h Arc<CliHostMemory>, &'h Arc<CliHostMemory>) -> Result<T, String>,
 {
     let host_a = Arc::new(create_host_memory(dram_bytes)?);
     let host_b = match create_host_memory(dram_bytes) {
@@ -3051,6 +3135,7 @@ fn format_run_report_text(
     sd_display: &str,
     report: &RunReport,
     verify_ok: bool,
+    gpu_exec_diag: Option<&CliGpuExecDiagnostics>,
 ) -> String {
     let mut out = String::new();
     let _ = write!(out, "{}", format_build_info_line());
@@ -3132,14 +3217,39 @@ fn format_run_report_text(
             entry.triggered_fault_or_break
         );
     }
-    let _ = writeln!(
-        out,
-        "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={}",
-        report.gpu_counters.vi_queued_frames,
-        report.gpu_counters.vi_displayed_frames,
-        report.gpu_counters.nvdrv_gpfifo_submits_rejected,
-        report.gpu_counters.nvdrv_gpfifo_entries_rejected
-    );
+    match gpu_exec_diag {
+        Some(diag) => {
+            let _ = writeln!(
+                out,
+                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={} vk_validation={} submits_ok={} clears_3d={} draws_3d={} blits_2d={} dma_ops={} i2m_uploads={} exec_errors_overflow={}",
+                report.gpu_counters.vi_queued_frames,
+                report.gpu_counters.vi_displayed_frames,
+                report.gpu_counters.nvdrv_gpfifo_submits_rejected,
+                report.gpu_counters.nvdrv_gpfifo_entries_rejected,
+                diag.vk_validation,
+                diag.submits_ok,
+                diag.clears_3d,
+                diag.draws_3d,
+                diag.blits_2d,
+                diag.dma_ops,
+                diag.i2m_uploads,
+                diag.exec_errors_overflow
+            );
+            for (detail, count) in &diag.exec_errors {
+                let _ = writeln!(out, "gpu_exec_error: count={count} detail={detail}");
+            }
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "gpu_diag: vi_mode={HEADLESS_BUFFER_QUEUE_MODE} vi_queued_frames={} vi_displayed_frames={} nvdrv_gpfifo_submits_rejected={} nvdrv_gpfifo_entries_rejected={}",
+                report.gpu_counters.vi_queued_frames,
+                report.gpu_counters.vi_displayed_frames,
+                report.gpu_counters.nvdrv_gpfifo_submits_rejected,
+                report.gpu_counters.nvdrv_gpfifo_entries_rejected
+            );
+        }
+    }
     out
 }
 
@@ -3148,6 +3258,7 @@ fn format_run_report_json(
     sd_display: &str,
     report: &RunReport,
     verify_ok: bool,
+    gpu_exec_diag: Option<&CliGpuExecDiagnostics>,
 ) -> String {
     let mut out = String::new();
     let build_line = format_build_info_line();
@@ -3229,12 +3340,38 @@ fn format_run_report_json(
     out.push_str("]}");
     let _ = write!(
         out,
-        ",\"gpu_diag\":{{\"vi_mode\":\"{HEADLESS_BUFFER_QUEUE_MODE}\",\"vi_queued_frames\":{},\"vi_displayed_frames\":{},\"nvdrv_gpfifo_submits_rejected\":{},\"nvdrv_gpfifo_entries_rejected\":{}}}",
+        ",\"gpu_diag\":{{\"vi_mode\":\"{HEADLESS_BUFFER_QUEUE_MODE}\",\"vi_queued_frames\":{},\"vi_displayed_frames\":{},\"nvdrv_gpfifo_submits_rejected\":{},\"nvdrv_gpfifo_entries_rejected\":{}",
         report.gpu_counters.vi_queued_frames,
         report.gpu_counters.vi_displayed_frames,
         report.gpu_counters.nvdrv_gpfifo_submits_rejected,
         report.gpu_counters.nvdrv_gpfifo_entries_rejected
     );
+    if let Some(diag) = gpu_exec_diag {
+        let _ = write!(
+            out,
+            ",\"vk_validation\":{},\"submits_ok\":{},\"clears_3d\":{},\"draws_3d\":{},\"blits_2d\":{},\"dma_ops\":{},\"i2m_uploads\":{},\"exec_errors_overflow\":{},\"exec_errors\":[",
+            diag.vk_validation,
+            diag.submits_ok,
+            diag.clears_3d,
+            diag.draws_3d,
+            diag.blits_2d,
+            diag.dma_ops,
+            diag.i2m_uploads,
+            diag.exec_errors_overflow
+        );
+        for (idx, (detail, count)) in diag.exec_errors.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"detail\":\"{}\",\"count\":{count}}}",
+                json_escape(detail)
+            );
+        }
+        out.push(']');
+    }
+    out.push('}');
     if verify_ok {
         append_json_verify_section(&mut out, report.total_steps);
     }
@@ -3297,9 +3434,9 @@ fn run_nro_bytes(
     sd_display: &str,
     dram_bytes: u64,
 ) -> Result<RunCommandOutput, String> {
-    let (report, verify_ok) = match resolved.cpu {
+    let (report, gpu_exec_diag, verify_ok) = match resolved.cpu {
         CpuBackend::Interp => {
-            let report = run_with_single_host(dram_bytes, |host| {
+            let (report, gpu_diag) = run_with_single_host(dram_bytes, |host| {
                 execute_single_cpu_on_host(
                     host,
                     raw_nro,
@@ -3313,12 +3450,12 @@ fn run_nro_bytes(
                     |_facts| Ok(InterpA64::new()),
                 )
             })?;
-            (report, false)
+            (report, gpu_diag, false)
         }
         CpuBackend::Dynarmic => {
             #[cfg(feature = "dynarmic")]
             {
-                let report = run_with_single_host_fastmem(dram_bytes, |host| {
+                let (report, gpu_diag) = run_with_single_host_fastmem(dram_bytes, |host| {
                     let arena = host.fastmem_arena().cloned();
                     execute_single_cpu_on_host(
                         host,
@@ -3339,7 +3476,7 @@ fn run_nro_bytes(
                         },
                     )
                 })?;
-                (report, false)
+                (report, gpu_diag, false)
             }
             #[cfg(not(feature = "dynarmic"))]
             {
@@ -3351,7 +3488,7 @@ fn run_nro_bytes(
         CpuBackend::VerifyBase => {
             #[cfg(feature = "dynarmic")]
             {
-                let outcome = run_with_dual_hosts(dram_bytes, |host_a, host_b| {
+                let (outcome, gpu_diag) = run_with_dual_hosts(dram_bytes, |host_a, host_b| {
                     execute_verify_dual_cpu_on_hosts(
                         host_a,
                         host_b,
@@ -3369,7 +3506,7 @@ fn run_nro_bytes(
                     )
                 })?;
                 match outcome {
-                    VerifyOutcome::Matched(report) => (*report, true),
+                    VerifyOutcome::Matched(report) => (*report, gpu_diag, true),
                     VerifyOutcome::Diverged(div) => {
                         return Err(format_divergence_error(resolved, sd_display, &div));
                     }
@@ -3386,9 +3523,21 @@ fn run_nro_bytes(
 
     let exit_code = stop_reason_exit_code(report.stop_reason);
     let text = if args.json {
-        format_run_report_json(resolved, sd_display, &report, verify_ok)
+        format_run_report_json(
+            resolved,
+            sd_display,
+            &report,
+            verify_ok,
+            Some(&gpu_exec_diag),
+        )
     } else {
-        format_run_report_text(resolved, sd_display, &report, verify_ok)
+        format_run_report_text(
+            resolved,
+            sd_display,
+            &report,
+            verify_ok,
+            Some(&gpu_exec_diag),
+        )
     };
     Ok(RunCommandOutput { text, exit_code })
 }
@@ -4024,7 +4173,7 @@ mod tests {
         // Step 2: MOVZ X2, #0x42
         // Step 3: SUB SP, SP, #16
         // Step 4: STR X2, [SP, #0]
-        let outcome = run_with_dual_hosts(TEST_DRAM_BYTES, |host_a, host_b| {
+        let (outcome, _gpu_diag) = run_with_dual_hosts(TEST_DRAM_BYTES, |host_a, host_b| {
             execute_verify_dual_cpu_on_hosts(
                 host_a,
                 host_b,
@@ -4074,7 +4223,7 @@ mod tests {
 
         // Also exercise the `VerifyOutcome::Matched(report)` path with two matching `InterpA64`
         // cores so `--no-default-features` builds test both `VerifyOutcome` variants.
-        let matched = run_with_dual_hosts(TEST_DRAM_BYTES, |host_a, host_b| {
+        let (matched, _gpu_diag) = run_with_dual_hosts(TEST_DRAM_BYTES, |host_a, host_b| {
             execute_verify_dual_cpu_on_hosts(
                 host_a,
                 host_b,
@@ -4098,7 +4247,7 @@ mod tests {
     #[test]
     fn memory_sd_fs_is_used_when_sd_dir_omitted_and_single_cpu_succeeds() {
         let nro_bytes = build_full_exercise_nro();
-        let report = run_with_single_host(TEST_DRAM_BYTES, |host| {
+        let (report, _gpu_diag) = run_with_single_host(TEST_DRAM_BYTES, |host| {
             execute_single_cpu_on_host(
                 host,
                 &nro_bytes,
@@ -5636,7 +5785,7 @@ mod tests {
                 nvdrv_gpfifo_entries_rejected: 11,
             },
         };
-        let json = super::format_run_report_json(&resolved, "<memory>", &report, true);
+        let json = super::format_run_report_json(&resolved, "<memory>", &report, true, None);
         assert!(json.contains("\"svc_histogram\":{\"0x01\":2,\"0x1e\":5,\"0x27\":1}"));
         assert!(json.contains("\"debug_strings\":[\"a\",\"b\",\"c\"]"));
         assert!(json.contains(&format!(
@@ -5645,13 +5794,41 @@ mod tests {
         assert!(json.contains(
             "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11}"
         ));
-        let text = super::format_run_report_text(&resolved, "<memory>", &report, true);
+        let text = super::format_run_report_text(&resolved, "<memory>", &report, true, None);
         assert!(text.contains(&format!(
             "break[1]: reason=0x4 addr=0x5 size=0x4 payload_u32=0x{oom_raw:08x} result_code=1-104\n"
         )));
         assert!(text.contains(
             "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11\n"
         ));
+
+        // Also verify `Some(&CliGpuExecDiagnostics)` formatting in both JSON and text, including
+        // JSON escaping and comma placement across multiple `exec_errors`.
+        let mut gpu_diag = super::CliGpuExecDiagnostics::new(true);
+        gpu_diag.record_ok(viberden_gpu_core::maxwell::SubmitStats {
+            clears_3d: 2,
+            draws_3d: 5,
+            blits_2d: 1,
+            dma_copies: 3,
+            dma_clears: 4,
+            i2m_uploads: 6,
+            ..Default::default()
+        });
+        gpu_diag.record_err(String::from("err_a\"quote\\slash"));
+        gpu_diag.record_err(String::from("err_b"));
+        gpu_diag.record_err(String::from("err_b"));
+        let json_diag =
+            super::format_run_report_json(&resolved, "<memory>", &report, false, Some(&gpu_diag));
+        assert!(json_diag.contains(
+            "\"gpu_diag\":{\"vi_mode\":\"headless-auto-recycle\",\"vi_queued_frames\":7,\"vi_displayed_frames\":0,\"nvdrv_gpfifo_submits_rejected\":3,\"nvdrv_gpfifo_entries_rejected\":11,\"vk_validation\":true,\"submits_ok\":1,\"clears_3d\":2,\"draws_3d\":5,\"blits_2d\":1,\"dma_ops\":7,\"i2m_uploads\":6,\"exec_errors_overflow\":0,\"exec_errors\":[{\"detail\":\"err_a\\\"quote\\\\slash\",\"count\":1},{\"detail\":\"err_b\",\"count\":2}]}"
+        ));
+        let text_diag =
+            super::format_run_report_text(&resolved, "<memory>", &report, false, Some(&gpu_diag));
+        assert!(text_diag.contains(
+            "gpu_diag: vi_mode=headless-auto-recycle vi_queued_frames=7 vi_displayed_frames=0 nvdrv_gpfifo_submits_rejected=3 nvdrv_gpfifo_entries_rejected=11 vk_validation=true submits_ok=1 clears_3d=2 draws_3d=5 blits_2d=1 dma_ops=7 i2m_uploads=6 exec_errors_overflow=0\n"
+        ));
+        assert!(text_diag.contains("gpu_exec_error: count=1 detail=err_a\"quote\\slash\n"));
+        assert!(text_diag.contains("gpu_exec_error: count=2 detail=err_b\n"));
         assert!(json.contains("\"entries\":[{\"kind\":"));
         assert!(!json.contains("\"entries\":[,"));
         assert!(!json.contains("}{\"kind\":"));
@@ -7595,7 +7772,7 @@ mod tests {
                 &mut publisher,
             )
             .unwrap();
-            super::attach_maxwell_gpu_backend(
+            let _gpu_diag = super::attach_maxwell_gpu_backend(
                 &booted.nvdrv_state,
                 vec![Arc::clone(&host)],
                 &PolicySet::default(),
@@ -8639,7 +8816,7 @@ mod tests {
                 &mut publisher,
             )
             .unwrap();
-            super::attach_maxwell_gpu_backend(
+            let gpu_diag = super::attach_maxwell_gpu_backend(
                 &booted.nvdrv_state,
                 vec![Arc::clone(&host)],
                 &PolicySet::default(),
@@ -8785,8 +8962,104 @@ mod tests {
                 client.submit_words(gpu_fd, pb2_guest_va, gpu_base + 0x4000, &pb_bad_h),
                 NvResult::BadValue.as_u32()
             );
+
+            assert_rtx_e2e_gpu_diag(&gpu_diag);
         }
 
         teardown_host_memory(&host).unwrap();
+    }
+
+    fn assert_rtx_e2e_gpu_diag(
+        gpu_diag: &std::sync::Arc<std::sync::Mutex<super::CliGpuExecDiagnostics>>,
+    ) {
+        let snap = super::snapshot_gpu_exec_diag(gpu_diag);
+        assert_eq!(snap.vk_validation, cfg!(debug_assertions));
+        assert_eq!(snap.submits_ok, 1);
+        assert_eq!(snap.clears_3d, 1);
+        assert_eq!(snap.draws_3d, 1);
+        assert_eq!(snap.exec_errors_overflow, 0);
+        assert_eq!(snap.exec_errors.len(), 3);
+        assert_eq!(
+            snap.exec_errors
+                .get("unsupported Maxwell GPU operation: maxwell3d_base_instance")
+                .copied(),
+            Some(1)
+        );
+        assert_eq!(
+            snap.exec_errors
+                .get("unsupported Maxwell GPU operation: maxwell3d_rt_format")
+                .copied(),
+            Some(1)
+        );
+        let expected_unbound_rt = viberden_gpu_core::maxwell::GpuExecError::Front(
+            viberden_gpu_core::maxwell::MaxwellFrontError::InvalidEngineConfig(
+                "CLEAR_SURFACE targets unbound RT",
+            ),
+        )
+        .to_string();
+        assert_eq!(snap.exec_errors.get(&expected_unbound_rt).copied(), Some(1));
+    }
+
+    #[test]
+    fn cli_gpu_exec_diagnostics_caps_error_kinds_and_formats_vk_backend_detail() {
+        use viberden_gpu_core::maxwell::{GpuExecError, SubmitStats};
+
+        let mut diag = super::CliGpuExecDiagnostics::new(false);
+        assert!(!diag.vk_validation);
+        diag.record_ok(SubmitStats {
+            clears_3d: 1,
+            draws_3d: 2,
+            blits_2d: 3,
+            dma_copies: 4,
+            dma_clears: 5,
+            i2m_uploads: 6,
+            ..Default::default()
+        });
+        assert_eq!(diag.submits_ok, 1);
+        assert_eq!(diag.clears_3d, 1);
+        assert_eq!(diag.draws_3d, 2);
+        assert_eq!(diag.blits_2d, 3);
+        assert_eq!(diag.dma_ops, 9);
+        assert_eq!(diag.i2m_uploads, 6);
+
+        for i in 0..super::MAX_GPU_EXEC_ERROR_KINDS {
+            diag.record_err(format!("err_{i}"));
+        }
+        assert_eq!(diag.exec_errors.len(), super::MAX_GPU_EXEC_ERROR_KINDS);
+        assert_eq!(diag.exec_errors_overflow, 0);
+
+        // Existing key increments without overflowing.
+        diag.record_err(String::from("err_0"));
+        assert_eq!(diag.exec_errors.get("err_0").copied(), Some(2));
+        assert_eq!(diag.exec_errors_overflow, 0);
+
+        // New keys past MAX_GPU_EXEC_ERROR_KINDS increment exec_errors_overflow.
+        diag.record_err(String::from("overflow_1"));
+        diag.record_err(String::from("overflow_2"));
+        assert_eq!(diag.exec_errors.len(), super::MAX_GPU_EXEC_ERROR_KINDS);
+        assert_eq!(diag.exec_errors_overflow, 2);
+
+        // format_gpu_exec_error_label appends last_vk_error only for maxwell3d_vk_backend_error.
+        assert_eq!(
+            super::format_gpu_exec_error_label(
+                &GpuExecError::InvalidSurface("maxwell3d_vk_backend_error"),
+                Some("Vulkan `vkCreateImage` failed: VkResult(-2)")
+            ),
+            "maxwell3d_vk_backend_error: Vulkan `vkCreateImage` failed: VkResult(-2)"
+        );
+        assert_eq!(
+            super::format_gpu_exec_error_label(
+                &GpuExecError::InvalidSurface("maxwell3d_vk_backend_error"),
+                None
+            ),
+            "invalid Maxwell surface configuration: maxwell3d_vk_backend_error"
+        );
+        assert_eq!(
+            super::format_gpu_exec_error_label(
+                &GpuExecError::InvalidSurface("other_surface_err"),
+                Some("stale_detail")
+            ),
+            "invalid Maxwell surface configuration: other_surface_err"
+        );
     }
 }

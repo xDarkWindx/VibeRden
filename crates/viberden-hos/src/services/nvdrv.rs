@@ -656,6 +656,9 @@ pub struct NvDrvState {
     nvmap: NvMapTable,
     syncpoints: SyncpointTable,
     zbc: ZbcTable,
+    gpfifo_submits_rejected: u64,
+    gpfifo_entries_rejected: u64,
+    gpfifo_empty_submits: u64,
 }
 
 impl Default for NvDrvState {
@@ -674,6 +677,9 @@ impl NvDrvState {
             nvmap: NvMapTable::new(),
             syncpoints: SyncpointTable::new(),
             zbc: ZbcTable::default(),
+            gpfifo_submits_rejected: 0,
+            gpfifo_entries_rejected: 0,
+            gpfifo_empty_submits: 0,
         }
     }
 
@@ -699,6 +705,26 @@ impl NvDrvState {
     #[must_use]
     pub const fn zbc(&self) -> &ZbcTable {
         &self.zbc
+    }
+
+    /// Returns the monotonic count of rejected `SubmitGpfifo` calls (non-empty pushbuffer or
+    /// unsatisfied `FENCE_WAIT` in Phase 1 headless mode).
+    #[must_use]
+    pub const fn gpfifo_submits_rejected(&self) -> u64 {
+        self.gpfifo_submits_rejected
+    }
+
+    /// Returns the monotonic count of rejected GPFIFO entries across failed `SubmitGpfifo` calls.
+    #[must_use]
+    pub const fn gpfifo_entries_rejected(&self) -> u64 {
+        self.gpfifo_entries_rejected
+    }
+
+    /// Returns the monotonic count of accepted empty (`num_entries == 0`) `SubmitGpfifo` fence
+    /// query/increment calls.
+    #[must_use]
+    pub const fn gpfifo_empty_submits(&self) -> u64 {
+        self.gpfifo_empty_submits
     }
 
     fn open_device(&mut self, path: &str) -> Result<i32, NvResult> {
@@ -777,11 +803,11 @@ impl NvDrvState {
         input: &[u8],
         output: &mut [u8],
         gpu_time_ns: u64,
-    ) -> NvResult {
+    ) -> (NvResult, Option<&'static str>) {
         let Some(dev_tag) = self.open_fds.get(&fd).map(device_kind) else {
-            return NvResult::FileNotFound;
+            return (NvResult::FileNotFound, None);
         };
-        match dev_tag {
+        let res = match dev_tag {
             DeviceKind::Map => self.nvmap_ioctl1(ioctl, input, output),
             DeviceKind::HostCtrl => self.nvhost_ctrl_ioctl1(fd, ioctl, input, output),
             DeviceKind::HostCtrlGpu => {
@@ -789,7 +815,8 @@ impl NvDrvState {
             }
             DeviceKind::HostAsGpu => self.nvhost_as_gpu_ioctl1(fd, ioctl, input, output),
             DeviceKind::HostGpu => self.nvhost_gpu_ioctl1(fd, ioctl, input, output),
-        }
+        };
+        (res, Some(dev_tag.path()))
     }
 
     fn dispatch_ioctl2(
@@ -799,17 +826,18 @@ impl NvDrvState {
         input: &[u8],
         inline_input: &[u8],
         output: &mut [u8],
-    ) -> NvResult {
+    ) -> (NvResult, Option<&'static str>) {
         let Some(dev_tag) = self.open_fds.get(&fd).map(device_kind) else {
-            return NvResult::FileNotFound;
+            return (NvResult::FileNotFound, None);
         };
-        match dev_tag {
+        let res = match dev_tag {
             DeviceKind::HostGpu => self.nvhost_gpu_ioctl2(fd, ioctl, input, inline_input, output),
             DeviceKind::Map
             | DeviceKind::HostCtrl
             | DeviceKind::HostCtrlGpu
             | DeviceKind::HostAsGpu => NvResult::NotImplemented,
-        }
+        };
+        (res, Some(dev_tag.path()))
     }
 
     fn dispatch_ioctl3(
@@ -819,11 +847,11 @@ impl NvDrvState {
         input: &[u8],
         output: &mut [u8],
         inline_output: &mut [u8],
-    ) -> NvResult {
+    ) -> (NvResult, Option<&'static str>) {
         let Some(dev_tag) = self.open_fds.get(&fd).map(device_kind) else {
-            return NvResult::FileNotFound;
+            return (NvResult::FileNotFound, None);
         };
-        match dev_tag {
+        let res = match dev_tag {
             DeviceKind::HostCtrlGpu => {
                 Self::nvhost_ctrl_gpu_ioctl3(ioctl, input, output, inline_output)
             }
@@ -833,7 +861,8 @@ impl NvDrvState {
             DeviceKind::Map | DeviceKind::HostCtrl | DeviceKind::HostGpu => {
                 NvResult::NotImplemented
             }
-        }
+        };
+        (res, Some(dev_tag.path()))
     }
 
     // -------------------------------------------------------------------------
@@ -1061,6 +1090,8 @@ impl NvDrvState {
     fn nvhost_ctrl_event_wait(&self, input: &[u8], output: &mut [u8]) -> NvResult {
         let mut buf = load_fixed::<16>(input);
         let fence_id = get_i32_le(&buf, 0);
+        let threshold = get_u32_le(&buf, 4);
+        let timeout = get_i32_le(&buf, 8);
         let Ok(id_u32) = u32::try_from(fence_id) else {
             store_fixed(output, &buf);
             return NvResult::BadParameter;
@@ -1069,10 +1100,18 @@ impl NvDrvState {
             store_fixed(output, &buf);
             return NvResult::BadParameter;
         };
-        // In Phase 1 headless synchronous execution, submitted syncpoints complete immediately.
         put_u32_le(&mut buf, 12, slot.min_val);
         store_fixed(output, &buf);
-        NvResult::Success
+        // Signed modular comparison matches Host1x syncpoint wrap-around semantics.
+        if slot.min_val.wrapping_sub(threshold).cast_signed() >= 0 {
+            NvResult::Success
+        } else if timeout == 0 {
+            NvResult::Timeout
+        } else {
+            // Blocking waits on unsatisfied syncpoints have no async GPU executor in Phase 1;
+            // fail closed so the caller records an `UnknownNvdrvIoctl` gap instead of faking completion.
+            NvResult::NotImplemented
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -2109,13 +2148,49 @@ impl NvDrvState {
         }
 
         let syncpoint_id = {
-            let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) else {
+            let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get(&fd) else {
                 store_fixed(output, &buf);
                 return NvResult::FileNotFound;
             };
-            gpu.submit_count = gpu.submit_count.saturating_add(1);
             gpu.channel_syncpoint
         };
+
+        if fence_wait {
+            let wait_fence_id = get_i32_le(&buf, 16);
+            let wait_threshold = fence_val_in;
+            let Ok(wait_id) = u32::try_from(wait_fence_id) else {
+                store_fixed(output, &buf);
+                return NvResult::BadParameter;
+            };
+            let Some(slot) = self.syncpoints.slot(wait_id) else {
+                store_fixed(output, &buf);
+                return NvResult::BadParameter;
+            };
+            if slot.min_val.wrapping_sub(wait_threshold).cast_signed() < 0 {
+                self.gpfifo_submits_rejected = self.gpfifo_submits_rejected.saturating_add(1);
+                self.gpfifo_entries_rejected = self
+                    .gpfifo_entries_rejected
+                    .saturating_add(u64::from(num_entries));
+                store_fixed(output, &buf);
+                return NvResult::NotImplemented;
+            }
+        }
+
+        if num_entries > 0 {
+            // Phase 1 has no GPU pushbuffer executor yet: fail closed rather than silently
+            // discarding entries and advancing the syncpoint.
+            self.gpfifo_submits_rejected = self.gpfifo_submits_rejected.saturating_add(1);
+            self.gpfifo_entries_rejected = self
+                .gpfifo_entries_rejected
+                .saturating_add(u64::from(num_entries));
+            store_fixed(output, &buf);
+            return NvResult::NotImplemented;
+        }
+
+        self.gpfifo_empty_submits = self.gpfifo_empty_submits.saturating_add(1);
+        if let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) {
+            gpu.submit_count = gpu.submit_count.saturating_add(1);
+        }
 
         let inc_base = if fence_increment { 2u32 } else { 0u32 };
         let inc_extra = if increment_value { fence_val_in } else { 0u32 };
@@ -2141,6 +2216,18 @@ enum DeviceKind {
     HostCtrlGpu,
     HostAsGpu,
     HostGpu,
+}
+
+impl DeviceKind {
+    const fn path(self) -> &'static str {
+        match self {
+            Self::Map => "/dev/nvmap",
+            Self::HostCtrl => "/dev/nvhost-ctrl",
+            Self::HostCtrlGpu => "/dev/nvhost-ctrl-gpu",
+            Self::HostAsGpu => "/dev/nvhost-as-gpu",
+            Self::HostGpu => "/dev/nvhost-gpu",
+        }
+    }
 }
 
 const fn device_kind(dev: &OpenDevice) -> DeviceKind {
@@ -2223,11 +2310,17 @@ impl NvDrvService {
         }
     }
 
-    fn handle_ioctl1(&self, ctx: &IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
-        self.handle_ioctl1_with_time(req, deterministic_gpu_time_ns(ctx))
+    fn handle_ioctl1(&self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        let gpu_time_ns = deterministic_gpu_time_ns(ctx);
+        self.handle_ioctl1_with_time(Some(ctx), req, gpu_time_ns)
     }
 
-    fn handle_ioctl1_with_time(&self, req: &IpcRequest<'_>, gpu_time_ns: u64) -> IpcResponse {
+    fn handle_ioctl1_with_time(
+        &self,
+        ctx: Option<&mut IpcContext<'_>>,
+        req: &IpcRequest<'_>,
+        gpu_time_ns: u64,
+    ) -> IpcResponse {
         let (Some(fd), Some(raw_ioctl)) = (read_i32_le(req.raw_in, 0), read_u32_le(req.raw_in, 4))
         else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -2247,9 +2340,14 @@ impl NvDrvService {
             Vec::new()
         };
 
-        let nv_res = self
+        let (nv_res, dev_path) = self
             .lock_state()
             .dispatch_ioctl1(fd, ioctl, input, &mut out_buf, gpu_time_ns);
+        if nv_res == NvResult::NotImplemented
+            && let (Some(ctx), Some(dev_path)) = (ctx, dev_path)
+        {
+            ctx.record_unknown_nvdrv_ioctl(dev_path, raw_ioctl, req);
+        }
         let mut resp = nv_response(nv_res);
         if ioctl.is_out {
             push_auto_out(req, &mut resp, 0, out_buf);
@@ -2257,7 +2355,15 @@ impl NvDrvService {
         resp
     }
 
-    fn handle_ioctl2(&self, req: &IpcRequest<'_>) -> IpcResponse {
+    fn handle_ioctl2(&self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        self.handle_ioctl2_inner(Some(ctx), req)
+    }
+
+    fn handle_ioctl2_inner(
+        &self,
+        ctx: Option<&mut IpcContext<'_>>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
         let (Some(fd), Some(raw_ioctl)) = (read_i32_le(req.raw_in, 0), read_u32_le(req.raw_in, 4))
         else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -2278,9 +2384,14 @@ impl NvDrvService {
             Vec::new()
         };
 
-        let nv_res =
-            self.lock_state()
-                .dispatch_ioctl2(fd, ioctl, input, inline_input, &mut out_buf);
+        let (nv_res, dev_path) = self
+            .lock_state()
+            .dispatch_ioctl2(fd, ioctl, input, inline_input, &mut out_buf);
+        if nv_res == NvResult::NotImplemented
+            && let (Some(ctx), Some(dev_path)) = (ctx, dev_path)
+        {
+            ctx.record_unknown_nvdrv_ioctl(dev_path, raw_ioctl, req);
+        }
         let mut resp = nv_response(nv_res);
         if ioctl.is_out {
             push_auto_out(req, &mut resp, 0, out_buf);
@@ -2288,7 +2399,15 @@ impl NvDrvService {
         resp
     }
 
-    fn handle_ioctl3(&self, req: &IpcRequest<'_>) -> IpcResponse {
+    fn handle_ioctl3(&self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        self.handle_ioctl3_inner(Some(ctx), req)
+    }
+
+    fn handle_ioctl3_inner(
+        &self,
+        ctx: Option<&mut IpcContext<'_>>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
         let (Some(fd), Some(raw_ioctl)) = (read_i32_le(req.raw_in, 0), read_u32_le(req.raw_in, 4))
         else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -2313,9 +2432,14 @@ impl NvDrvService {
             (Vec::new(), Vec::new())
         };
 
-        let nv_res =
-            self.lock_state()
-                .dispatch_ioctl3(fd, ioctl, input, &mut out_buf, &mut inl_out_buf);
+        let (nv_res, dev_path) = self
+            .lock_state()
+            .dispatch_ioctl3(fd, ioctl, input, &mut out_buf, &mut inl_out_buf);
+        if nv_res == NvResult::NotImplemented
+            && let (Some(ctx), Some(dev_path)) = (ctx, dev_path)
+        {
+            ctx.record_unknown_nvdrv_ioctl(dev_path, raw_ioctl, req);
+        }
         let mut resp = nv_response(nv_res);
         if ioctl.is_out {
             push_auto_out(req, &mut resp, 0, out_buf);
@@ -2434,8 +2558,8 @@ impl ServiceHandler for NvDrvService {
                 ctx.record_stub_ok(self.interface_name(), 9);
                 IpcResponse::ok()
             }
-            11 => self.handle_ioctl2(req),
-            12 => self.handle_ioctl3(req),
+            11 => self.handle_ioctl2(ctx, req),
+            12 => self.handle_ioctl3(ctx, req),
             13 => {
                 ctx.record_stub_ok(self.interface_name(), 13);
                 IpcResponse::ok()
@@ -3486,26 +3610,32 @@ mod tests {
             NvResult::BadParameter.as_u32()
         );
 
-        // SubmitGpfifo via Ioctl1 (kickoff 0x1B) and Ioctl2 (inline 0x1B)
-        let mut sub_in = [0u8; 24];
-        put_u32_le(&mut sub_in, 8, 1);
-        put_u32_le(&mut sub_in, 12, SUBMIT_FLAG_FENCE_INCREMENT);
-        let (res, out) = env.ioctl1(fd, make_ioctl(b'H', 0x1B, 24, true, true), &sub_in, 24);
+        // SubmitGpfifo via Ioctl1 (kickoff 0x1B) and Ioctl2 (inline 0x1B):
+        // Empty (num_entries == 0) fence increment succeeds; non-empty pushbuffers fail closed.
+        let mut sub_empty = [0u8; 24];
+        put_u32_le(&mut sub_empty, 8, 0);
+        put_u32_le(&mut sub_empty, 12, SUBMIT_FLAG_FENCE_INCREMENT);
+        let (res, out) = env.ioctl1(fd, make_ioctl(b'H', 0x1B, 24, true, true), &sub_empty, 24);
         assert_eq!(res, NvResult::Success.as_u32());
         assert_eq!(get_i32_le(&out, 16), syncpt_id);
         assert_eq!(get_u32_le(&out, 20), 2);
 
+        let mut sub_non_empty = [0u8; 24];
+        put_u32_le(&mut sub_non_empty, 8, 1);
+        put_u32_le(&mut sub_non_empty, 12, SUBMIT_FLAG_FENCE_INCREMENT);
         let inline_entries = 0xDEAD_BEEF_CAFE_BABE_u64.to_le_bytes();
-        let (res, out) = env.ioctl2(
+        let (res, _) = env.ioctl2(
             fd,
             make_ioctl(b'H', 0x1B, 24, true, true),
-            &sub_in,
+            &sub_non_empty,
             &inline_entries,
             24,
         );
-        assert_eq!(res, NvResult::Success.as_u32());
-        assert_eq!(get_i32_le(&out, 16), syncpt_id);
-        assert_eq!(get_u32_le(&out, 20), 4);
+        assert_eq!(res, NvResult::NotImplemented.as_u32());
+        // Syncpoint must remain at 2 after rejected non-empty submit.
+        let sp = u32::try_from(syncpt_id).expect("positive syncpt");
+        let min_val = env.state.lock().expect("lock").syncpoints().slot(sp).expect("slot").min_val;
+        assert_eq!(min_val, 2);
 
         // SetClientData & GetClientData
         let data = 0x1122_3344_5566_7788_u64.to_le_bytes();
@@ -4585,12 +4715,23 @@ mod tests {
             NvResult::BadParameter.as_u32()
         );
 
-        // FENCE_WAIT alone -> Success, delta = 0
+        // FENCE_WAIT alone with satisfied threshold (0 <= 0) -> Success, delta = 0
         put_u32_le(&mut sub, 12, SUBMIT_FLAG_FENCE_WAIT);
-        put_u32_le(&mut sub, 20, 9);
+        put_i32_le(&mut sub, 16, 1);
+        put_u32_le(&mut sub, 20, 0);
         let (res, out) = env.ioctl1(fd, make_ioctl(b'H', 0x1B, 24, true, true), &sub, 24);
         assert_eq!(res, NvResult::Success.as_u32());
         assert_eq!(get_u32_le(&out, 20), 0);
+
+        // FENCE_WAIT with unsatisfied threshold (9 > 0) -> NotImplemented, syncpoint unchanged
+        put_u32_le(&mut sub, 12, SUBMIT_FLAG_FENCE_WAIT);
+        put_i32_le(&mut sub, 16, 1);
+        put_u32_le(&mut sub, 20, 9);
+        assert_eq!(
+            env.ioctl1(fd, make_ioctl(b'H', 0x1B, 24, true, true), &sub, 24)
+                .0,
+            NvResult::NotImplemented.as_u32()
+        );
 
         // flags = 0 -> Success, delta = 0
         put_u32_le(&mut sub, 12, 0);
@@ -4617,14 +4758,14 @@ mod tests {
         assert_eq!(res, NvResult::Success.as_u32());
         assert_eq!(get_u32_le(&out, 20), 10);
 
-        // ioctl2 inline entries: avail=2 -> num_entries=1 ok, num_entries=3 -> InvalidSize
+        // ioctl2 inline entries: avail=2 -> num_entries=1 NotImplemented (fail-closed), num_entries=3 -> InvalidSize
         let inl16 = [0u8; 16];
         put_u32_le(&mut sub, 12, 0);
         put_u32_le(&mut sub, 8, 1);
         assert_eq!(
             env.ioctl2(fd, make_ioctl(b'H', 0x1B, 24, true, true), &sub, &inl16, 24)
                 .0,
-            NvResult::Success.as_u32()
+            NvResult::NotImplemented.as_u32()
         );
         put_u32_le(&mut sub, 8, 3);
         assert_eq!(
@@ -4633,19 +4774,19 @@ mod tests {
             NvResult::InvalidSize.as_u32()
         );
 
-        // ioctl1 (b'H', 0x08) trailing entries: 24 + 16 bytes (avail=2) -> 1 ok, 2 ok, 3 InvalidSize
+        // ioctl1 (b'H', 0x08) trailing entries: 24 + 16 bytes (avail=2) -> 1/2 NotImplemented, 3 InvalidSize
         let mut sub_trail = [0u8; 40];
         put_u32_le(&mut sub_trail, 8, 1);
         assert_eq!(
             env.ioctl1(fd, make_ioctl(b'H', 0x08, 40, true, true), &sub_trail, 24)
                 .0,
-            NvResult::Success.as_u32()
+            NvResult::NotImplemented.as_u32()
         );
         put_u32_le(&mut sub_trail, 8, 2);
         assert_eq!(
             env.ioctl1(fd, make_ioctl(b'H', 0x08, 40, true, true), &sub_trail, 24)
                 .0,
-            NvResult::Success.as_u32()
+            NvResult::NotImplemented.as_u32()
         );
         put_u32_le(&mut sub_trail, 8, 3);
         assert_eq!(
@@ -4708,38 +4849,48 @@ mod tests {
         let cap = MAX_BUFFER_COPY_BYTES_PER_DESC;
         let cap_over = cap + 1;
         assert_eq!(
-            svc.handle_ioctl1_with_time(&make_direct_req(1, &raw_in, &[cap], &[], &[]), 0)
+            svc.handle_ioctl1_with_time(None, &make_direct_req(1, &raw_in, &[cap], &[], &[]), 0)
                 .result,
             ResultCode::SUCCESS
         );
         assert_eq!(
-            svc.handle_ioctl1_with_time(&make_direct_req(1, &raw_in, &[cap_over], &[], &[]), 0)
-                .result,
+            svc.handle_ioctl1_with_time(
+                None,
+                &make_direct_req(1, &raw_in, &[cap_over], &[], &[]),
+                0
+            )
+            .result,
             ResultCode::KERNEL_OUT_OF_MEMORY
         );
         assert_eq!(
-            svc.handle_ioctl2(&make_direct_req(11, &raw_in, &[cap], &[], &[]))
+            svc.handle_ioctl2_inner(None, &make_direct_req(11, &raw_in, &[cap], &[], &[]))
                 .result,
             ResultCode::SUCCESS
         );
         assert_eq!(
-            svc.handle_ioctl2(&make_direct_req(11, &raw_in, &[cap_over], &[], &[]))
+            svc.handle_ioctl2_inner(None, &make_direct_req(11, &raw_in, &[cap_over], &[], &[]))
                 .result,
             ResultCode::KERNEL_OUT_OF_MEMORY
         );
         assert_eq!(
-            svc.handle_ioctl3(&make_direct_req(12, &raw_in, &[cap, cap], &[], &[]))
+            svc.handle_ioctl3_inner(None, &make_direct_req(12, &raw_in, &[cap, cap], &[], &[]))
                 .result,
             ResultCode::SUCCESS
         );
         assert_eq!(
-            svc.handle_ioctl3(&make_direct_req(12, &raw_in, &[cap_over, 0], &[], &[]))
-                .result,
+            svc.handle_ioctl3_inner(
+                None,
+                &make_direct_req(12, &raw_in, &[cap_over, 0], &[], &[])
+            )
+            .result,
             ResultCode::KERNEL_OUT_OF_MEMORY
         );
         assert_eq!(
-            svc.handle_ioctl3(&make_direct_req(12, &raw_in, &[0, cap_over], &[], &[]))
-                .result,
+            svc.handle_ioctl3_inner(
+                None,
+                &make_direct_req(12, &raw_in, &[0, cap_over], &[], &[])
+            )
+            .result,
             ResultCode::KERNEL_OUT_OF_MEMORY
         );
 
@@ -4790,5 +4941,288 @@ mod tests {
         env.router.reclaim_session(&mut env.kernel, env.session);
         assert_eq!(env.state.lock().expect("lock").open_fd_count(), 0);
         assert_eq!(env.kernel.objects().len(), objects_before_close - 3);
+    }
+
+    #[test]
+    fn unknown_nvdrv_ioctl_records_gaps_across_ioctl1_2_3_and_preserves_causal_pointer() {
+        use crate::ipc::{ServiceGapKey, ServiceGapKind};
+
+        let mut env = NvTestEnv::new("nvdrv:a");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let (nvmap_fd, _) = env.open("/dev/nvmap");
+        let (ctrl_fd, _) = env.open("/dev/nvhost-ctrl");
+        let (gpu_fd, _) = env.open("/dev/nvhost-gpu");
+
+        // 1. Two distinct unknown ioctls on the same CMIF cmd_id (Ioctl1 = 1) and same device.
+        let code_a = make_ioctl(0x01, 0xEE, 8, true, true);
+        let code_b = make_ioctl(0x01, 0xEF, 8, true, true);
+        assert_eq!(
+            env.ioctl1(nvmap_fd, code_a, &[1u8; 8], 8).0,
+            NvResult::NotImplemented.as_u32()
+        );
+        assert_eq!(
+            env.ioctl1(nvmap_fd, code_b, &[2u8; 8], 8).0,
+            NvResult::NotImplemented.as_u32()
+        );
+        // Repeat code_a -> hit_count == 2.
+        assert_eq!(
+            env.ioctl1(nvmap_fd, code_a, &[1u8; 8], 8).0,
+            NvResult::NotImplemented.as_u32()
+        );
+
+        // 2. Same ioctl code on a different device (/dev/nvhost-ctrl) -> distinct key.
+        assert_eq!(
+            env.ioctl1(ctrl_fd, code_a, &[3u8; 8], 8).0,
+            NvResult::NotImplemented.as_u32()
+        );
+
+        // 3. Unknown ioctl via Ioctl2 (cmd 11) and Ioctl3 (cmd 12).
+        let code_i2 = make_ioctl(b'H', 0xFE, 8, true, true);
+        assert_eq!(
+            env.ioctl2(gpu_fd, code_i2, &[4u8; 8], &[5u8; 8], 8).0,
+            NvResult::NotImplemented.as_u32()
+        );
+        let code_i3 = make_ioctl(b'G', 0xFD, 8, true, true);
+        assert_eq!(
+            env.ioctl3(gpu_fd, code_i3, &[6u8; 8], 8, 8).0,
+            NvResult::NotImplemented.as_u32()
+        );
+
+        // Even though the outer CMIF reply returned ResultCode::SUCCESS, mark_last_causal()
+        // must mark the exact last recorded UnknownNvdrvIoctl entry (code_i3 on /dev/nvhost-gpu).
+        assert!(env.router.mark_last_causal());
+
+        let gaps = env.router.gaps();
+        let key_nvmap_a = ServiceGapKey {
+            service_name: String::from("nvdrv:a:/dev/nvmap"),
+            cmd_id: code_a,
+            gap_kind: ServiceGapKind::UnknownNvdrvIoctl,
+        };
+        let key_nvmap_b = ServiceGapKey {
+            service_name: String::from("nvdrv:a:/dev/nvmap"),
+            cmd_id: code_b,
+            gap_kind: ServiceGapKind::UnknownNvdrvIoctl,
+        };
+        let key_ctrl_a = ServiceGapKey {
+            service_name: String::from("nvdrv:a:/dev/nvhost-ctrl"),
+            cmd_id: code_a,
+            gap_kind: ServiceGapKind::UnknownNvdrvIoctl,
+        };
+        let key_gpu_i2 = ServiceGapKey {
+            service_name: String::from("nvdrv:a:/dev/nvhost-gpu"),
+            cmd_id: code_i2,
+            gap_kind: ServiceGapKind::UnknownNvdrvIoctl,
+        };
+        let key_gpu_i3 = ServiceGapKey {
+            service_name: String::from("nvdrv:a:/dev/nvhost-gpu"),
+            cmd_id: code_i3,
+            gap_kind: ServiceGapKind::UnknownNvdrvIoctl,
+        };
+
+        let e_a = gaps.get(&key_nvmap_a).expect("nvmap code_a gap");
+        assert_eq!(e_a.hit_count, 2);
+        assert!(!e_a.triggered_fault_or_break);
+        let ws = e_a.wire_summary.expect("wire_summary captured");
+        assert!(!ws.is_tipc);
+        assert!(ws.raw_bytes_len >= 8);
+        assert_eq!(&ws.payload_sample[0..4], &nvmap_fd.to_le_bytes());
+        assert_eq!(&ws.payload_sample[4..8], &code_a.to_le_bytes());
+        assert_eq!(ws.buf_a_count, 1);
+        assert_eq!(ws.buf_b_count, 1);
+
+        assert_eq!(
+            gaps.get(&key_nvmap_b).expect("nvmap code_b gap").hit_count,
+            1
+        );
+        assert_eq!(
+            gaps.get(&key_ctrl_a).expect("ctrl code_a gap").hit_count,
+            1
+        );
+        assert_eq!(
+            gaps.get(&key_gpu_i2).expect("gpu ioctl2 gap").hit_count,
+            1
+        );
+        let e_i3 = gaps.get(&key_gpu_i3).expect("gpu ioctl3 gap");
+        assert_eq!(e_i3.hit_count, 1);
+        assert!(e_i3.triggered_fault_or_break);
+
+        // Invalid fd returns FileNotFound and must NOT record an UnknownNvdrvIoctl gap.
+        let count_before = env.router.gaps().len();
+        assert_eq!(
+            env.ioctl1(9999, code_a, &[], 8).0,
+            NvResult::FileNotFound.as_u32()
+        );
+        assert_eq!(env.router.gaps().len(), count_before);
+    }
+
+    #[test]
+    fn gpfifo_submit_fails_closed_with_counters_and_gaps() {
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let (gpu_fd, _) = env.open("/dev/nvhost-gpu");
+
+        let (res, out) = env.ioctl1(
+            gpu_fd,
+            make_ioctl(b'H', 0x1A, 32, true, true),
+            &[0u8; 32],
+            32,
+        );
+        assert_eq!(res, NvResult::Success.as_u32());
+        let syncpt_id = get_i32_le(&out, 12);
+        let syncpt_u32 = u32::try_from(syncpt_id).expect("positive syncpt");
+
+        // 1. Ioctl1 0x08 (inline trailing) with num_entries = 2 -> NotImplemented + gap + counters.
+        let ioctl_inline = make_ioctl(b'H', 0x08, 40, true, true);
+        let mut buf_inline = [0u8; 40];
+        put_u32_le(&mut buf_inline, 8, 2);
+        put_u32_le(&mut buf_inline, 12, SUBMIT_FLAG_FENCE_INCREMENT);
+        assert_eq!(
+            env.ioctl1(gpu_fd, ioctl_inline, &buf_inline, 24).0,
+            NvResult::NotImplemented.as_u32()
+        );
+
+        // 2. Ioctl1 0x1B (kickoff) with num_entries = 3 -> NotImplemented + gap + counters.
+        let ioctl_kickoff = make_ioctl(b'H', 0x1B, 24, true, true);
+        let mut buf_kickoff = [0u8; 24];
+        put_u32_le(&mut buf_kickoff, 8, 3);
+        put_u32_le(&mut buf_kickoff, 12, SUBMIT_FLAG_FENCE_INCREMENT);
+        assert_eq!(
+            env.ioctl1(gpu_fd, ioctl_kickoff, &buf_kickoff, 24).0,
+            NvResult::NotImplemented.as_u32()
+        );
+
+        // 3. Ioctl2 0x1B (inline) with num_entries = 1 -> NotImplemented + gap + counters.
+        put_u32_le(&mut buf_kickoff, 8, 1);
+        assert_eq!(
+            env.ioctl2(gpu_fd, ioctl_kickoff, &buf_kickoff, &[0u8; 8], 24).0,
+            NvResult::NotImplemented.as_u32()
+        );
+
+        // 4. Empty submit (num_entries == 0) with unsatisfied FENCE_WAIT (threshold 5 > min 0)
+        //    -> NotImplemented + counter (+1 submit, +0 entries) + syncpoint unchanged.
+        let mut buf_wait = [0u8; 24];
+        put_u32_le(&mut buf_wait, 8, 0);
+        put_u32_le(&mut buf_wait, 12, SUBMIT_FLAG_FENCE_WAIT);
+        put_i32_le(&mut buf_wait, 16, syncpt_id);
+        put_u32_le(&mut buf_wait, 20, 5);
+        assert_eq!(
+            env.ioctl1(gpu_fd, ioctl_kickoff, &buf_wait, 24).0,
+            NvResult::NotImplemented.as_u32()
+        );
+
+        // Invalid wait fence_id -> BadParameter (not counted as rejected gpfifo).
+        put_i32_le(&mut buf_wait, 16, -1);
+        assert_eq!(
+            env.ioctl1(gpu_fd, ioctl_kickoff, &buf_wait, 24).0,
+            NvResult::BadParameter.as_u32()
+        );
+        put_i32_le(&mut buf_wait, 16, 192);
+        assert_eq!(
+            env.ioctl1(gpu_fd, ioctl_kickoff, &buf_wait, 24).0,
+            NvResult::BadParameter.as_u32()
+        );
+
+        {
+            let st = env.state.lock().expect("lock");
+            assert_eq!(st.gpfifo_submits_rejected(), 4);
+            assert_eq!(st.gpfifo_entries_rejected(), 2 + 3 + 1);
+            assert_eq!(st.gpfifo_empty_submits(), 0);
+            assert_eq!(st.syncpoints().slot(syncpt_u32).expect("slot").min_val, 0);
+        }
+
+        // 5. Supported empty submit (num_entries == 0, FENCE_INCREMENT) succeeds -> min_val = 2.
+        let mut buf_empty = [0u8; 24];
+        put_u32_le(&mut buf_empty, 8, 0);
+        put_u32_le(&mut buf_empty, 12, SUBMIT_FLAG_FENCE_INCREMENT);
+        let (res, out) = env.ioctl1(gpu_fd, ioctl_kickoff, &buf_empty, 24);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_i32_le(&out, 16), syncpt_id);
+        assert_eq!(get_u32_le(&out, 20), 2);
+
+        // 6. Supported empty submit with satisfied FENCE_WAIT (threshold 2 <= min_val 2) succeeds.
+        put_u32_le(&mut buf_wait, 12, SUBMIT_FLAG_FENCE_WAIT);
+        put_i32_le(&mut buf_wait, 16, syncpt_id);
+        put_u32_le(&mut buf_wait, 20, 2);
+        assert_eq!(
+            env.ioctl1(gpu_fd, ioctl_kickoff, &buf_wait, 24).0,
+            NvResult::Success.as_u32()
+        );
+        assert_eq!(env.state.lock().expect("lock").gpfifo_empty_submits(), 2);
+    }
+
+    #[test]
+    fn nvhost_ctrl_event_wait_fails_closed_for_unsatisfied_blocking_wait() {
+        use crate::ipc::{ServiceGapKey, ServiceGapKind};
+
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let (gpu_fd, _) = env.open("/dev/nvhost-gpu");
+        let (ctrl_fd, _) = env.open("/dev/nvhost-ctrl");
+
+        let (res, out) = env.ioctl1(
+            gpu_fd,
+            make_ioctl(b'H', 0x1A, 32, true, true),
+            &[0u8; 32],
+            32,
+        );
+        assert_eq!(res, NvResult::Success.as_u32());
+        let syncpt_id = get_i32_le(&out, 12);
+
+        // Advance syncpoint to 2 via empty submit.
+        let mut buf_empty = [0u8; 24];
+        put_u32_le(&mut buf_empty, 12, SUBMIT_FLAG_FENCE_INCREMENT);
+        assert_eq!(
+            env.ioctl1(
+                gpu_fd,
+                make_ioctl(b'H', 0x1B, 24, true, true),
+                &buf_empty,
+                24
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+
+        let ioctl_wait = make_ioctl(0x00, 0x1D, 16, true, true);
+        let ioctl_wait_async = make_ioctl(0x00, 0x1E, 16, true, true);
+        let mut w_in = [0u8; 16];
+        put_i32_le(&mut w_in, 0, syncpt_id);
+        put_u32_le(&mut w_in, 4, 2); // satisfied (min_val == 2)
+        put_i32_le(&mut w_in, 8, 100);
+        let (res, w_out) = env.ioctl1(ctrl_fd, ioctl_wait, &w_in, 16);
+        assert_eq!(res, NvResult::Success.as_u32());
+        assert_eq!(get_u32_le(&w_out, 12), 2);
+
+        put_u32_le(&mut w_in, 4, 5); // unsatisfied
+        put_i32_le(&mut w_in, 8, 0); // timeout == 0 -> Timeout, no gap
+        let (res, w_out) = env.ioctl1(ctrl_fd, ioctl_wait, &w_in, 16);
+        assert_eq!(res, NvResult::Timeout.as_u32());
+        assert_eq!(get_u32_le(&w_out, 12), 2);
+        assert!(
+            env.router
+                .gaps()
+                .get(&ServiceGapKey {
+                    service_name: String::from("nvdrv:/dev/nvhost-ctrl"),
+                    cmd_id: ioctl_wait,
+                    gap_kind: ServiceGapKind::UnknownNvdrvIoctl,
+                })
+                .is_none()
+        );
+
+        put_i32_le(&mut w_in, 8, -1); // blocking wait -> NotImplemented + gap
+        let (res, w_out) = env.ioctl1(ctrl_fd, ioctl_wait_async, &w_in, 16);
+        assert_eq!(res, NvResult::NotImplemented.as_u32());
+        assert_eq!(get_u32_le(&w_out, 12), 2);
+        assert!(env.router.mark_last_causal());
+        let wait_gap = env
+            .router
+            .gaps()
+            .get(&ServiceGapKey {
+                service_name: String::from("nvdrv:/dev/nvhost-ctrl"),
+                cmd_id: ioctl_wait_async,
+                gap_kind: ServiceGapKind::UnknownNvdrvIoctl,
+            })
+            .expect("blocking event_wait must record UnknownNvdrvIoctl gap");
+        assert_eq!(wait_gap.hit_count, 1);
+        assert!(wait_gap.triggered_fault_or_break);
     }
 }

@@ -332,12 +332,14 @@ impl Maxwell3dViewport {
             && self.max_depth >= 0.0
             && self.max_depth <= 1.0
             && w > 0.0
-            && h > 0.0
+            && h != 0.0
             && w <= f64::from(limits.max_viewport_dimensions[0])
-            && h <= f64::from(limits.max_viewport_dimensions[1])
+            && h.abs() <= f64::from(limits.max_viewport_dimensions[1])
             && x >= min_b
             && x_end <= max_b
             && y >= min_b
+            && y <= max_b
+            && y_end >= min_b
             && y_end <= max_b)
         {
             return Err(E::RecorderStateViolation("invalid_viewport"));
@@ -3978,6 +3980,25 @@ mod tests {
             max_depth: 1.0,
         };
         assert!(vp_right_edge.to_vk_against(&lim).is_ok());
+        // Negative-height Y-flipped viewports at exact bounds: y = max_b, y + h = min_b.
+        let vp_neg_top = Maxwell3dViewport {
+            x: -128.0,
+            y: 127.0,
+            width: 64.0,
+            height: -48.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        assert!(vp_neg_top.to_vk_against(&lim).is_ok());
+        let vp_neg_bottom = Maxwell3dViewport {
+            x: -128.0,
+            y: -80.0,
+            width: 64.0,
+            height: -48.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        assert!(vp_neg_bottom.to_vk_against(&lim).is_ok());
         for bad_vp in [
             Maxwell3dViewport {
                 width: 0.0,
@@ -3995,8 +4016,24 @@ mod tests {
                 height: 49.0,
                 ..vp_ok
             },
+            Maxwell3dViewport {
+                height: -49.0,
+                ..vp_neg_top
+            },
+            Maxwell3dViewport {
+                height: f32::NAN,
+                ..vp_ok
+            },
             Maxwell3dViewport { x: -129.0, ..vp_ok },
             Maxwell3dViewport { y: -129.0, ..vp_ok },
+            Maxwell3dViewport {
+                y: 128.0,
+                ..vp_neg_top
+            },
+            Maxwell3dViewport {
+                y: -81.0,
+                ..vp_neg_bottom
+            },
             Maxwell3dViewport {
                 x: 64.0,
                 ..vp_right_edge
@@ -4972,6 +5009,50 @@ mod tests {
         assert_eq!(pixel_at(&rb, 4, 1, 2), [255, 0, 0, 255]);
         assert_eq!(pixel_at(&rb, 4, 2, 2), [0, 255, 0, 255]);
         assert_eq!(pixel_at(&rb, 4, 3, 3), [0, 255, 0, 255]);
+        assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_negative_height_viewport_flips_y_to_top_half() {
+        let mut session = new_session(16, 16, PixelFormat::Rgba8Unorm);
+        session.clear_color([0.0, 0.0, 0.0, 1.0]).unwrap();
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(0.0, 1.0, 0.0, 1.0);
+        let layout = pos_only_layout();
+        // Quad covering x in [-1, 1], y_ndc in [0, 1].
+        // With negative-height viewport (y = 16.0, height = -16.0), y_ndc in [0, 1] maps to
+        // framebuffer y in [0, 8] (top half) rather than [8, 16] (bottom half).
+        let verts = encode_f32s(&[
+            -1.0, 0.0, 0.0, 1.0, //
+            1.0, 0.0, 0.0, 1.0, //
+            1.0, 1.0, 0.0, 1.0, //
+            -1.0, 0.0, 0.0, 1.0, //
+            1.0, 1.0, 0.0, 1.0, //
+            -1.0, 1.0, 0.0, 1.0, //
+        ]);
+        let desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_data: &verts,
+            cbufs: &[],
+            viewport: Maxwell3dViewport {
+                x: 0.0,
+                y: 16.0,
+                width: 16.0,
+                height: -16.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            },
+            scissor: Maxwell3dScissor::full_target(16, 16),
+            depth_state: DepthState::default(),
+            blend_state: BlendState::default(),
+        };
+        session.draw_arrays(&desc, 6, 0).unwrap();
+        let rb = session.readback_rgba().unwrap();
+        assert_eq!(pixel_at(&rb, 16, 8, 2), [0, 255, 0, 255]);
+        assert_eq!(pixel_at(&rb, 16, 8, 13), [0, 0, 0, 255]);
         assert_eq!(session.finish().unwrap().error_count, 0);
     }
 }

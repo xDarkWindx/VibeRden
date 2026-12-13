@@ -234,7 +234,7 @@ pub fn map_maxwell_viewport(
     let min_depth = f32::from_bits(vp.clip.depth_near_bits);
     let max_depth = f32::from_bits(vp.clip.depth_far_bits);
     if sx <= 0.0
-        || sy <= 0.0
+        || sy == 0.0
         || !(0.0..=1.0).contains(&min_depth)
         || !(0.0..=1.0).contains(&max_depth)
     {
@@ -2587,11 +2587,32 @@ mod tests {
                 max_depth: 1.0,
             })
         );
+        // Negative scale_y (Y-flipped viewport, standard for deko3d / GL) maps to negative height.
+        let mut flipped_vp = vp;
+        flipped_vp.scale[1] = -4.0;
+        flipped_vp.translate[1] = 4.0;
+        assert_eq!(
+            map_maxwell_viewport(&flipped_vp),
+            Ok(Maxwell3dViewport {
+                x: 2.0,
+                y: 8.0,
+                width: 16.0,
+                height: -8.0,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            })
+        );
         let mut bad_vp = vp;
         bad_vp.scale[0] = 0.0;
         assert!(map_maxwell_viewport(&bad_vp).is_err());
         bad_vp = vp;
-        bad_vp.scale[1] = -1.0;
+        bad_vp.scale[1] = 0.0;
+        assert!(map_maxwell_viewport(&bad_vp).is_err());
+        bad_vp = vp;
+        bad_vp.scale[1] = f32::NAN;
+        assert!(map_maxwell_viewport(&bad_vp).is_err());
+        bad_vp = vp;
+        bad_vp.scale[1] = -f32::MAX;
         assert!(map_maxwell_viewport(&bad_vp).is_err());
         bad_vp = vp;
         bad_vp.scale[0] = f32::NAN;

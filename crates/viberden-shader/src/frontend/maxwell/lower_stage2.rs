@@ -2,7 +2,7 @@
 //!
 //! Bitfields verified against `Vibeden/src/shader_recompiler/frontend/maxwell/translate/impl/`.
 
-use crate::contract::ShaderError;
+use crate::contract::{ShaderError, ShaderStage};
 use crate::frontend::maxwell::decode::MaxwellOpcode;
 use crate::frontend::maxwell::lower::{LowerCtx, PRED_PT, reg_field};
 use crate::ir::{CmpOp, Inst, IrType, SysVal, ValueId};
@@ -55,10 +55,10 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 47) & 1) != 0 {
+        if ((raw >> 44) & 1) != 0 || ((raw >> 47) & 1) != 0 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "FMNMX CC not supported",
+                detail: "FMNMX FTZ or CC not supported",
             });
         }
         let dest = reg_field(raw, 0);
@@ -226,6 +226,18 @@ impl LowerCtx<'_> {
         };
         self.write_u32(dest, res, guard);
         Ok(())
+    }
+
+    fn read_shf_imm6(&mut self, raw: u64, offset: u32) -> Result<ValueId, ShaderError> {
+        // SHF immediate shift lives in bits [25:20]; bits [38:37] encode max_shift.
+        if ((raw >> 26) & 0x7FF) != 0 || ((raw >> 56) & 1) != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "SHF_imm non-zero upper immediate bits",
+            });
+        }
+        let imm6 = u32::try_from((raw >> 20) & 0x3F).unwrap_or(0);
+        Ok(self.const_u32(imm6))
     }
 
     pub(super) fn lower_shf(
@@ -483,11 +495,17 @@ impl LowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let float_fmt = (raw >> 8) & 3;
         let int_fmt = (raw >> 10) & 3;
+        let fp_rounding = (raw >> 39) & 3;
         let selector = (raw >> 41) & 3;
-        if ((raw >> 47) & 1) != 0 || float_fmt != 2 || int_fmt != 2 || selector != 0 {
+        if ((raw >> 47) & 1) != 0
+            || float_fmt != 2
+            || int_fmt != 2
+            || fp_rounding != 0
+            || selector != 0
+        {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "I2F CC, non-32-bit width, or non-zero selector not supported",
+                detail: "I2F CC, rounding, non-32-bit width, or non-zero selector not supported",
             });
         }
         let dest = reg_field(raw, 0);
@@ -518,10 +536,10 @@ impl LowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let dst_fmt = (raw >> 8) & 3;
         let src_fmt = (raw >> 10) & 3;
-        if ((raw >> 47) & 1) != 0 || dst_fmt != 2 || src_fmt != 2 {
+        if ((raw >> 44) & 1) != 0 || ((raw >> 47) & 1) != 0 || dst_fmt != 2 || src_fmt != 2 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "F2I CC or non-32-bit width not supported",
+                detail: "F2I FTZ, CC, or non-32-bit width not supported",
             });
         }
         let dest = reg_field(raw, 0);
@@ -553,10 +571,10 @@ impl LowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let dst_size = (raw >> 8) & 3;
         let src_size = (raw >> 10) & 3;
-        if ((raw >> 47) & 1) != 0 || dst_size != 2 || src_size != 2 {
+        if ((raw >> 44) & 1) != 0 || ((raw >> 47) & 1) != 0 || dst_size != 2 || src_size != 2 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "F2F CC or non-32-bit width not supported",
+                detail: "F2F FTZ, CC, or non-32-bit width not supported",
             });
         }
         let dest = reg_field(raw, 0);
@@ -740,12 +758,22 @@ impl LowerCtx<'_> {
         let dest = reg_field(raw, 0);
         let sv = match (raw >> 20) & 0xFF {
             0 => SysVal::SubgroupLocalInvocationId,
-            33 => SysVal::LocalInvocationId(0),
-            34 => SysVal::LocalInvocationId(1),
-            35 => SysVal::LocalInvocationId(2),
-            37 => SysVal::WorkgroupId(0),
-            38 => SysVal::WorkgroupId(1),
-            39 => SysVal::WorkgroupId(2),
+            sr @ (33..=35 | 37..=39) => {
+                if self.header.stage != ShaderStage::Compute {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset,
+                        detail: "S2R TID/CTAID only valid in compute stage",
+                    });
+                }
+                match sr {
+                    33 => SysVal::LocalInvocationId(0),
+                    34 => SysVal::LocalInvocationId(1),
+                    35 => SysVal::LocalInvocationId(2),
+                    37 => SysVal::WorkgroupId(0),
+                    38 => SysVal::WorkgroupId(1),
+                    _ => SysVal::WorkgroupId(2),
+                }
+            }
             _ => {
                 return Err(ShaderError::UnsupportedFeature {
                     offset,
@@ -764,6 +792,12 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
+        if self.header.stage != ShaderStage::Fragment {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "implicit-LOD TEXS only valid in fragment stage",
+            });
+        }
         let precision_f32 = ((raw >> 59) & 1) != 0;
         let encoding = (raw >> 53) & 0x0F;
         if !precision_f32 || encoding != 1 {
@@ -843,16 +877,23 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
+        if self.header.stage != ShaderStage::Fragment {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "implicit-LOD TEX only valid in fragment stage",
+            });
+        }
         let tex_type = (raw >> 28) & 7;
+        let ndv = ((raw >> 35) & 1) != 0;
         let dc = ((raw >> 50) & 1) != 0;
         let sparse_pred = (raw >> 51) & 7;
         let aoffi = ((raw >> 54) & 1) != 0;
         let blod = (raw >> 55) & 7;
         let lc = ((raw >> 58) & 1) != 0;
-        if tex_type != 2 || dc || sparse_pred != 7 || aoffi || blod != 0 || lc {
+        if tex_type != 2 || ndv || dc || sparse_pred != 7 || aoffi || blod != 0 || lc {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "TEX only supports 2D non-shadow implicit-LOD without offset/clamp/sparse",
+                detail: "TEX only supports 2D non-shadow implicit-LOD without ndv/offset/clamp/sparse",
             });
         }
         let cbuf_byte_offset = u32::try_from((raw >> 36) & 0x1FFF)
@@ -994,7 +1035,7 @@ impl LowerCtx<'_> {
                 self.lower_shf(raw, s, false, guard, off)?;
             }
             MaxwellOpcode::ShfLImm => {
-                let s = self.read_imm20_u32(raw);
+                let s = self.read_shf_imm6(raw, off)?;
                 self.lower_shf(raw, s, false, guard, off)?;
             }
             MaxwellOpcode::ShfRReg => {
@@ -1002,7 +1043,7 @@ impl LowerCtx<'_> {
                 self.lower_shf(raw, s, true, guard, off)?;
             }
             MaxwellOpcode::ShfRImm => {
-                let s = self.read_imm20_u32(raw);
+                let s = self.read_shf_imm6(raw, off)?;
                 self.lower_shf(raw, s, true, guard, off)?;
             }
             MaxwellOpcode::BfeReg => {
@@ -1067,7 +1108,7 @@ mod tests {
     use crate::ir::{AttrId, Inst, SysVal};
 
     const PT: u64 = 7 << 16;
-    const EXIT: u64 = (0xE300u64 << 48) | PT;
+    const EXIT: u64 = (0xE300u64 << 48) | PT | 0x0F;
 
     fn lower_fs(insns: &[u64]) -> Result<Vec<Inst>, ShaderError> {
         let hdr = MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(
@@ -1090,6 +1131,18 @@ mod tests {
 
     fn lower_vs(insns: &[u64]) -> Result<Vec<Inst>, ShaderError> {
         let hdr = MaxwellHeader::parse(&MaxwellHeader::synthetic_vertex(&[], 0xF, &[])).unwrap();
+        let out = lower_maxwell(&hdr, &pack_bundles(insns), &TranslateConfig::default())?;
+        Ok(out
+            .program
+            .blocks
+            .into_iter()
+            .flat_map(|b| b.insts.into_iter().map(|n| n.inst))
+            .collect())
+    }
+
+    fn lower_cs(insns: &[u64]) -> Result<Vec<Inst>, ShaderError> {
+        let mut hdr = MaxwellHeader::parse(&MaxwellHeader::synthetic_vertex(&[], 0, &[])).unwrap();
+        hdr.stage = crate::contract::ShaderStage::Compute;
         let out = lower_maxwell(&hdr, &pack_bundles(insns), &TranslateConfig::default())?;
         Ok(out
             .program
@@ -1240,7 +1293,7 @@ mod tests {
         let shf_lu64_c =
             lower_fs(&[(0x36F8u64 << 48) | (2u64 << 37) | (5u64 << 20) | PT, EXIT]).unwrap();
         assert!(shf_lu64_c.contains(&Inst::ConstU32(63)));
-        assert!(shf_lu64_c.contains(&Inst::ConstU32((2 << 17) | 5)));
+        assert!(shf_lu64_c.contains(&Inst::ConstU32(5)));
         assert!(shf_lu64_c.iter().any(|i| matches!(i, Inst::UMin(_, _))));
         let shf_rs64 = lower_fs(&[(0x5CF8u64 << 48) | (3u64 << 37) | PT, EXIT]).unwrap();
         assert!(shf_rs64.iter().any(|i| matches!(i, Inst::ShrS(_, _))));
@@ -1250,6 +1303,7 @@ mod tests {
         ])
         .unwrap();
         assert!(funnel_r_wrap.contains(&Inst::ConstU32(63)));
+        assert!(funnel_r_wrap.contains(&Inst::ConstU32(4)));
         assert!(
             !funnel_r_wrap
                 .iter()
@@ -1593,7 +1647,10 @@ mod tests {
 
     #[test]
     fn stage2_sysvals_ipa_and_textures_lower_accurately() {
-        let s2r = lower_fs(&[
+        let s2r_fs = lower_fs(&[(0xF0C8u64 << 48) | PT, EXIT]).unwrap();
+        assert!(s2r_fs.contains(&Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId)));
+
+        let compute_s2r = lower_cs(&[
             (0xF0C8u64 << 48) | PT,
             (0xF0C8u64 << 48) | (33u64 << 20) | PT,
             (0xF0C8u64 << 48) | (34u64 << 20) | PT,
@@ -1613,7 +1670,7 @@ mod tests {
             SysVal::WorkgroupId(1),
             SysVal::WorkgroupId(2),
         ] {
-            assert!(s2r.contains(&Inst::LoadSysVal(sv)));
+            assert!(compute_s2r.contains(&Inst::LoadSysVal(sv)));
         }
         let ald = lower_vs(&[
             (0xEFD8u64 << 48) | (0x2FCu64 << 20) | PT | (255u64 << 8),
@@ -1781,6 +1838,7 @@ mod tests {
     fn stage2_fail_closed_guards_reject_unmodeled_flags() {
         let bad_cases: &[u64] = &[
             (0x5080u64 << 48) | (6u64 << 20) | PT,
+            (0x5C60u64 << 48) | (1u64 << 44) | PT,
             (0x5C60u64 << 48) | (1u64 << 47) | PT,
             (0x5C20u64 << 48) | (1u64 << 47) | PT,
             (0x5C20u64 << 48) | (1u64 << 43) | PT,
@@ -1792,17 +1850,23 @@ mod tests {
             (0x5BF8u64 << 48) | (1u64 << 47) | PT,
             (0x5BF8u64 << 48) | (1u64 << 48) | PT,
             (0x5BF8u64 << 48) | (1u64 << 37) | PT,
+            (0x36F8u64 << 48) | (1u64 << 26) | PT,
+            (0x36F8u64 << 48) | (1u64 << 56) | PT,
+            (0x38F8u64 << 48) | (1u64 << 26) | PT,
             (0x5C00u64 << 48) | (1u64 << 40) | PT,
             (0x5C00u64 << 48) | (1u64 << 47) | PT,
             (0x5BF0u64 << 48) | (1u64 << 47) | PT,
             (0x5CB8u64 << 48) | (1u64 << 47) | PT | (2u64 << 10) | (2u64 << 8),
+            (0x5CB8u64 << 48) | (1u64 << 39) | PT | (2u64 << 10) | (2u64 << 8),
             (0x5CB8u64 << 48) | PT | (1u64 << 10) | (2u64 << 8),
             (0x5CB8u64 << 48) | PT | (2u64 << 10) | (1u64 << 8),
             (0x5CB8u64 << 48) | (1u64 << 41) | PT | (2u64 << 10) | (2u64 << 8),
+            (0x5CB0u64 << 48) | (1u64 << 44) | PT | (2u64 << 10) | (2u64 << 8),
             (0x5CB0u64 << 48) | (1u64 << 47) | PT | (2u64 << 10) | (2u64 << 8),
             (0x5CB0u64 << 48) | PT | (1u64 << 10) | (2u64 << 8),
             (0x5CB0u64 << 48) | PT | (2u64 << 10) | (1u64 << 8),
             (0x38B0u64 << 48) | PT | (2u64 << 10) | (2u64 << 8),
+            (0x5CA8u64 << 48) | (1u64 << 44) | PT | (2u64 << 10) | (2u64 << 8),
             (0x5CA8u64 << 48) | (1u64 << 47) | PT | (2u64 << 10) | (2u64 << 8),
             (0x5CA8u64 << 48) | PT | (1u64 << 10) | (2u64 << 8),
             (0x5CA8u64 << 48) | PT | (2u64 << 10) | (1u64 << 8),
@@ -1819,6 +1883,10 @@ mod tests {
             (0x4E00u64 << 48) | (1u64 << 54) | PT,
             (0x3600u64 << 48) | (1u64 << 38) | PT,
             (0xF0C8u64 << 48) | (99u64 << 20) | PT,
+            (0xF0C8u64 << 48) | (33u64 << 20) | PT,
+            (0xF0C8u64 << 48) | (37u64 << 20) | PT,
+            (0xEFD8u64 << 48) | (0x2FCu64 << 20) | PT | (255u64 << 8),
+            (0xEFD8u64 << 48) | (0x2F8u64 << 20) | PT | (255u64 << 8),
             (0xE000u64 << 48) | (1u64 << 52) | (32u64 << 30) | PT | (255u64 << 8),
             (0xE000u64 << 48) | (3u64 << 54) | (32u64 << 30) | PT | (255u64 << 8),
             (0xD000u64 << 48) | (1u64 << 53) | PT,
@@ -1827,6 +1895,7 @@ mod tests {
             (0xD000u64 << 48) | (1u64 << 59) | (1u64 << 53) | (4u64 << 50) | PT | 1,
             (0xD000u64 << 48) | (1u64 << 59) | (1u64 << 53) | (4u64 << 50) | (3u64 << 28) | PT,
             (0xC000u64 << 48) | (7u64 << 51) | (4u64 << 28) | PT,
+            (0xC000u64 << 48) | (7u64 << 51) | (1u64 << 35) | (2u64 << 28) | PT,
             (0xC000u64 << 48) | (7u64 << 51) | (1u64 << 50) | (2u64 << 28) | PT,
             (0xC000u64 << 48) | (2u64 << 28) | PT,
             (0xC000u64 << 48) | (1u64 << 54) | (7u64 << 51) | (2u64 << 28) | PT,
@@ -1845,6 +1914,23 @@ mod tests {
                     Err(ShaderError::UnsupportedFeature { .. })
                 ),
                 "expected UnsupportedFeature for 0x{insn:016x}"
+            );
+        }
+
+        // [B1]/[B4] Stage guards in Vertex stage: IPA, TEXS, TEX (implicit LOD), S2R TID fail closed.
+        let bad_vs: &[u64] = &[
+            (0xE000u64 << 48) | (32u64 << 30) | PT | (255u64 << 8),
+            (0xD000u64 << 48) | (1u64 << 59) | (1u64 << 53) | (4u64 << 50) | (2u64 << 28) | PT,
+            (0xC000u64 << 48) | (7u64 << 51) | (0xFu64 << 31) | (2u64 << 28) | PT,
+            (0xF0C8u64 << 48) | (33u64 << 20) | PT,
+        ];
+        for &insn in bad_vs {
+            assert!(
+                matches!(
+                    lower_vs(&[insn, EXIT]),
+                    Err(ShaderError::UnsupportedFeature { .. })
+                ),
+                "expected UnsupportedFeature in vertex stage for 0x{insn:016x}"
             );
         }
     }

@@ -28,7 +28,7 @@ struct PendingJoin {
 }
 
 pub(super) struct LowerCtx<'a> {
-    header: &'a MaxwellHeader,
+    pub(super) header: &'a MaxwellHeader,
     program: IrProgram,
     cur_block: BlockId,
     zero_u32: ValueId,
@@ -1129,69 +1129,65 @@ impl LowerCtx<'_> {
                     }
                 }
             }
-            MaxwellOpcode::Ipa => {
-                if self.header.stage != ShaderStage::Fragment {
-                    return Err(ShaderError::UnsupportedFeature {
-                        offset: off,
-                        detail: "IPA only valid in fragment stage",
-                    });
-                }
-                let idx_flag = ((raw >> 38) & 1) != 0;
-                let index_reg = reg_field(raw, 8);
-                if idx_flag && usize::from(index_reg) != REG_RZ {
-                    return Err(ShaderError::UnsupportedFeature {
-                        offset: off,
-                        detail: "IPA indexed varying",
-                    });
-                }
-                let sample_mode = (raw >> 52) & 3;
-                if sample_mode != 0 {
-                    return Err(ShaderError::UnsupportedFeature {
-                        offset: off,
-                        detail: "IPA non-default sample_mode not supported",
-                    });
-                }
-                let interp_mode = (raw >> 54) & 3;
-                if interp_mode == 3 {
-                    return Err(ShaderError::UnsupportedFeature {
-                        offset: off,
-                        detail: "IPA SC interpolation_mode not supported",
-                    });
-                }
-                let attr_word = u32::try_from((raw >> 30) & 0xFF).unwrap_or(0);
-                let attr = attr_from_byte_offset(attr_word.saturating_mul(4), off)?;
-                if let AttrId::Generic(slot, comp) = attr {
-                    self.record_fragment_generic_imap(slot, comp, off)?;
-                }
-                let mut val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
-                if let AttrId::Generic(loc, _) = attr {
-                    let imap = self.header.ps_generic_imap(loc);
-                    let effective = imap
-                        .iter()
-                        .copied()
-                        .find(|&m| m != PixelImap::Unused)
-                        .unwrap_or(PixelImap::Unused);
-                    if matches!(effective, PixelImap::Perspective | PixelImap::Unused) {
-                        let pos_w = self.emit(
-                            Some(IrType::F32),
-                            Inst::LoadAttr {
-                                attr: AttrId::Position(3),
-                            },
-                        );
-                        val = self.emit(Some(IrType::F32), Inst::FMul(val, pos_w));
-                    }
-                }
-                if interp_mode == 1 {
-                    let mult = self.read_f32(reg_field(raw, 20));
-                    val = self.emit(Some(IrType::F32), Inst::FMul(val, mult));
-                }
-                if ((raw >> 51) & 1) != 0 {
-                    val = self.apply_fp_sat(val);
-                }
-                self.write_f32(reg_field(raw, 0), val, guard);
-            }
+            MaxwellOpcode::Ipa => self.lower_ipa(raw, guard, off)?,
             _ => {}
         }
+        Ok(())
+    }
+
+    fn lower_ipa(&mut self, raw: u64, guard: Option<ValueId>, off: u32) -> Result<(), ShaderError> {
+        if self.header.stage != ShaderStage::Fragment {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "IPA only valid in fragment stage",
+            });
+        }
+        let idx_flag = ((raw >> 38) & 1) != 0;
+        let index_reg = reg_field(raw, 8);
+        if idx_flag && usize::from(index_reg) != REG_RZ {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "IPA indexed varying",
+            });
+        }
+        let sample_mode = (raw >> 52) & 3;
+        if sample_mode != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "IPA non-default sample_mode not supported",
+            });
+        }
+        let interp_mode = (raw >> 54) & 3;
+        if interp_mode == 3 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "IPA SC interpolation_mode not supported",
+            });
+        }
+        let attr_word = u32::try_from((raw >> 30) & 0xFF).unwrap_or(0);
+        let attr = attr_from_byte_offset(attr_word.saturating_mul(4), off)?;
+        let mut val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
+        if let AttrId::Generic(slot, comp) = attr {
+            self.record_fragment_generic_imap(slot, comp, off)?;
+            if self.program.resources.input_generic_imap.get(&slot) == Some(&PixelImap::Perspective)
+            {
+                let pos_w = self.emit(
+                    Some(IrType::F32),
+                    Inst::LoadAttr {
+                        attr: AttrId::Position(3),
+                    },
+                );
+                val = self.emit(Some(IrType::F32), Inst::FMul(val, pos_w));
+            }
+        }
+        if interp_mode == 1 {
+            let mult = self.read_f32(reg_field(raw, 20));
+            val = self.emit(Some(IrType::F32), Inst::FMul(val, mult));
+        }
+        if ((raw >> 51) & 1) != 0 {
+            val = self.apply_fp_sat(val);
+        }
+        self.write_f32(reg_field(raw, 0), val, guard);
         Ok(())
     }
 
@@ -1549,7 +1545,10 @@ pub fn lower_maxwell(
     code: &[u8],
     config: &TranslateConfig,
 ) -> Result<MaxwellLowerOutput, ShaderError> {
-    if !matches!(header.stage, ShaderStage::Vertex | ShaderStage::Fragment) {
+    if !matches!(
+        header.stage,
+        ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute
+    ) {
         return Err(ShaderError::UnsupportedStage(header.stage));
     }
     if header.stage == ShaderStage::Fragment && (header.ps_omap_sample_mask || header.ps_omap_depth)
@@ -2179,5 +2178,65 @@ mod tests {
                 "expected fail-closed for FP modifier word 0x{w:016x}"
             );
         }
+    }
+
+    #[test]
+    fn ipa_idx_flag_and_sat_semantics() {
+        let fs_hdr = MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(
+            &[(0, [PixelImap::Constant; 4])],
+            0xF,
+            false,
+        ))
+        .unwrap();
+        let cfg = TranslateConfig::default();
+        // IPA R0, a[0x80], R1 (idx_flag = 0, index_reg = R1) -> Ok, no saturate.
+        let ipa_base = (0xE040u64 << 48) | (32u64 << 30) | PT;
+        let p_no_idx = lower_maxwell(
+            &fs_hdr,
+            &pack_bundles(&[ipa_base | (1u64 << 8), exit_pt()]),
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            !p_no_idx
+                .program
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| matches!(i.inst, Inst::Select { .. }))
+        );
+        // IPA with idx_flag = 1 and index_reg = RZ -> Ok.
+        assert!(
+            lower_maxwell(
+                &fs_hdr,
+                &pack_bundles(&[ipa_base | (1u64 << 38) | (255u64 << 8), exit_pt()]),
+                &cfg,
+            )
+            .is_ok()
+        );
+        // IPA with idx_flag = 1 and index_reg = R1 -> Err(UnsupportedFeature).
+        assert!(matches!(
+            lower_maxwell(
+                &fs_hdr,
+                &pack_bundles(&[ipa_base | (1u64 << 38) | (1u64 << 8), exit_pt()]),
+                &cfg,
+            ),
+            Err(ShaderError::UnsupportedFeature { .. })
+        ));
+        // IPA with sat (bit 51 = 1) -> emits apply_fp_sat Select clamp.
+        let p_sat = lower_maxwell(
+            &fs_hdr,
+            &pack_bundles(&[ipa_base | (1u64 << 51), exit_pt()]),
+            &cfg,
+        )
+        .unwrap();
+        assert!(
+            p_sat
+                .program
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| matches!(i.inst, Inst::Select { .. }))
+        );
     }
 }

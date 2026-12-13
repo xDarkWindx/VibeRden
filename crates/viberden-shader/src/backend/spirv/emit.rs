@@ -1036,14 +1036,19 @@ fn emit_terminator_inst(
 
 fn emit_sysval_inst(b: &mut SpirvBuilder, sv: SysVal) -> Result<u32, ShaderError> {
     let res_id = match sv {
-        SysVal::VertexIndex => {
-            let var_id = b.declare_io_var(VarKey::InputVertexIndex)?;
-            let id = b.alloc_id();
-            push_op(&mut b.body, OP_LOAD, &[b.ty_u32, id, var_id]);
-            id
-        }
-        SysVal::InstanceIndex => {
-            let var_id = b.declare_io_var(VarKey::InputInstanceIndex)?;
+        SysVal::VertexIndex | SysVal::InstanceIndex => {
+            if b.stage != ShaderStage::Vertex {
+                return Err(ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "VertexIndex/InstanceIndex only valid in vertex stage",
+                });
+            }
+            let key = if sv == SysVal::VertexIndex {
+                VarKey::InputVertexIndex
+            } else {
+                VarKey::InputInstanceIndex
+            };
+            let var_id = b.declare_io_var(key)?;
             let id = b.alloc_id();
             push_op(&mut b.body, OP_LOAD, &[b.ty_u32, id, var_id]);
             id
@@ -1055,6 +1060,12 @@ fn emit_sysval_inst(b: &mut SpirvBuilder, sv: SysVal) -> Result<u32, ShaderError
             id
         }
         SysVal::LocalInvocationId(comp) | SysVal::WorkgroupId(comp) => {
+            if b.stage != ShaderStage::Compute {
+                return Err(ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "LocalInvocationId/WorkgroupId only valid in compute stage",
+                });
+            }
             if comp >= 3 {
                 return Err(ShaderError::InvalidSpirv {
                     word_offset: 0,
@@ -1095,6 +1106,12 @@ fn emit_tex_inst(
                 coord_u,
                 coord_v,
             } => {
+                if b.stage != ShaderStage::Fragment {
+                    return Err(ShaderError::InvalidSpirv {
+                        word_offset: 0,
+                        reason: "implicit-LOD SampleTex2d only valid in fragment stage",
+                    });
+                }
                 let var_id = b.tex2d_vars.get(&cbuf_byte_offset).copied().ok_or(
                     ShaderError::InvalidSpirv {
                         word_offset: 0,
@@ -2184,5 +2201,66 @@ mod tests {
         );
         let _ = bad_ext.emit(eb, None, Inst::Return);
         assert!(emit_spirv(&bad_ext, &DeviceCaps::default()).is_err());
+    }
+
+    #[test]
+    fn emit_spirv_rejects_stage_mismatched_sysvals_and_sample_tex2d() {
+        for (stage, sv) in [
+            (ShaderStage::Fragment, SysVal::VertexIndex),
+            (ShaderStage::Fragment, SysVal::InstanceIndex),
+            (ShaderStage::Vertex, SysVal::LocalInvocationId(0)),
+            (ShaderStage::Fragment, SysVal::WorkgroupId(0)),
+        ] {
+            let mut p = IrProgram::new(stage);
+            let b = p.new_block();
+            let _ = p.emit(b, Some(IrType::U32), Inst::LoadSysVal(sv));
+            let _ = p.emit(b, None, Inst::Return);
+            assert!(
+                emit_spirv(&p, &DeviceCaps::default()).is_err(),
+                "expected stage error for {sv:?} in {stage:?}"
+            );
+        }
+        let mut bad_tex = IrProgram::new(ShaderStage::Vertex);
+        let tb = bad_tex.new_block();
+        let f0 = bad_tex.emit(tb, Some(IrType::F32), Inst::ConstF32(0));
+        let _ = bad_tex.emit(
+            tb,
+            Some(IrType::Vec4F32),
+            Inst::SampleTex2d {
+                cbuf_byte_offset: 0,
+                coord_u: f0,
+                coord_v: f0,
+            },
+        );
+        let _ = bad_tex.emit(tb, None, Inst::Return);
+        let mut b_tex = IrPassBudget::new(16);
+        collect_resources(&mut bad_tex, &mut b_tex).unwrap();
+        assert!(emit_spirv(&bad_tex, &DeviceCaps::default()).is_err());
+
+        // Distinct BuiltIn decorations for VertexIndex (42) vs InstanceIndex (43).
+        let mut vi = IrProgram::new(ShaderStage::Vertex);
+        let vb = vi.new_block();
+        let _ = vi.emit(vb, Some(IrType::U32), Inst::LoadSysVal(SysVal::VertexIndex));
+        let _ = vi.emit(vb, None, Inst::Return);
+        let vi_words = emit_spirv(&vi, &DeviceCaps::default()).unwrap();
+        let has_builtin = |words: &[u32], bi: u32| {
+            words.windows(4).any(|w| {
+                (w[0] & 0xFFFF) == u32::from(OP_DECORATE) && w[2] == DEC_BUILT_IN && w[3] == bi
+            })
+        };
+        assert!(has_builtin(&vi_words, BUILTIN_VERTEX_INDEX));
+        assert!(!has_builtin(&vi_words, BUILTIN_INSTANCE_INDEX));
+
+        let mut ii = IrProgram::new(ShaderStage::Vertex);
+        let ib = ii.new_block();
+        let _ = ii.emit(
+            ib,
+            Some(IrType::U32),
+            Inst::LoadSysVal(SysVal::InstanceIndex),
+        );
+        let _ = ii.emit(ib, None, Inst::Return);
+        let ii_words = emit_spirv(&ii, &DeviceCaps::default()).unwrap();
+        assert!(has_builtin(&ii_words, BUILTIN_INSTANCE_INDEX));
+        assert!(!has_builtin(&ii_words, BUILTIN_VERTEX_INDEX));
     }
 }

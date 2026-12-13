@@ -8557,4 +8557,101 @@ mod tests {
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);
     }
+
+    #[test]
+    fn rtx_w13_delta_b1_fmul_ftz_d2_no_intermediate_overflow() {
+        let mut bus = SparseBus::default();
+        let prog_va = 0x1_0000u64;
+        let vb_va = 0x2_0000u64;
+        let rt_va = 0x3_0000u64;
+        let mut verts = Vec::new();
+        for &(x, y) in &[(-1.0f32, -1.0), (3.0, -1.0), (-1.0, 3.0)] {
+            for f in [x, y, 0.0f32, 1.0f32] {
+                verts.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        bus.write_bytes(vb_va, &verts);
+        bus.write_bytes(rt_va, &[0u8; 4 * 4 * 4]);
+
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x080, 3), enc_ast(0, 0x070, 3), enc_exit()],
+        );
+        // FMUL.FTZ.D2 R0, R1, R2: scale=1 (D2=0.5) in [43:41], fmz=1 (FTZ) in [45:44].
+        let enc_fmul_ftz_d2 = |dst: u8, src_a: u8, src_b: u8| -> u64 {
+            (0x5C68u64 << 48)
+                | (1u64 << 44)
+                | (1u64 << 41)
+                | (u64::from(src_b) << 20)
+                | PRED_PT
+                | (u64::from(src_a) << 8)
+                | u64::from(dst)
+        };
+        let fs_max = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(1, f32::MAX.to_bits()),
+                enc_mov32i(2, 2.0f32.to_bits()),
+                enc_fmul_ftz_d2(0, 1, 2),
+                enc_exit(),
+            ],
+        );
+        let fs_ctrl = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(1, 1.0f32.to_bits()),
+                enc_mov32i(2, 1.0f32.to_bits()),
+                enc_fmul_ftz_d2(0, 1, 2),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(prog_va, &vs);
+        bus.write_bytes(prog_va + 0x400, &fs_max);
+        bus.write_bytes(prog_va + 0x800, &fs_ctrl);
+
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 47).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: PolicySet::resolve(&[], None).effective,
+            validation: true,
+        });
+        for (seq, (fs_off, expected_bits)) in
+            (1u64..).zip([(0x400u32, f32::MAX.to_bits()), (0x800u32, 0.5f32.to_bits())])
+        {
+            bus.write_bytes(rt_va, &[0u8; 4 * 4 * 4]);
+            let mut pb = Vec::new();
+            push_one(&mut pb, 0x0000, 0xB197);
+            push_bind_rt0(&mut pb, rt_va, 4 * 4, 4, 0xE5, 1 << 12);
+            push_bind_viewport(&mut pb, 4, 4);
+            push_programs_and_vb(&mut pb, prog_va, 0, fs_off, vb_va, verts.len(), 16);
+            push_one(&mut pb, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+            push_one(
+                &mut pb,
+                maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+                (7 << 27) | (0x01 << 21),
+            );
+            push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+            push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+            push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+            push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+            let pb_va = 0x4_0000 + seq * 0x1000;
+            bus.write_words(pb_va, &pb);
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(seq),
+                &[make_gpfifo_entry(pb_va, pb.len())],
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap();
+            let got = u32::from_le_bytes(bus.read_bytes(rt_va, 4).try_into().unwrap());
+            assert_eq!(got, expected_bits, "fs_off=0x{fs_off:x}");
+        }
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
 }

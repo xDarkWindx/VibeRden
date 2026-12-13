@@ -258,10 +258,18 @@ impl NvMapTable {
         }
     }
 
-    /// Returns a handle by ID, if live.
+    /// Returns a handle by ID if its backing is still retained (`dups > 0 || pins > 0`).
     #[must_use]
     pub fn get(&self, id: u32) -> Option<&NvMapHandle> {
         self.handles.get(&id)
+    }
+
+    fn get_public(&self, id: u32) -> Option<&NvMapHandle> {
+        self.handles.get(&id).filter(|h| h.dups > 0)
+    }
+
+    fn get_public_mut(&mut self, id: u32) -> Option<&mut NvMapHandle> {
+        self.handles.get_mut(&id).filter(|h| h.dups > 0)
     }
 
     /// Returns the number of live handles.
@@ -318,8 +326,14 @@ impl NvMapTable {
     }
 
     fn unpin(&mut self, id: u32) {
-        if let Some(h) = self.handles.get_mut(&id) {
+        let should_remove = if let Some(h) = self.handles.get_mut(&id) {
             h.pins = h.pins.saturating_sub(1);
+            h.dups == 0 && h.pins == 0
+        } else {
+            false
+        };
+        if should_remove {
+            self.handles.remove(&id);
         }
     }
 }
@@ -941,7 +955,7 @@ impl NvDrvState {
         let id = get_u32_le(&buf, 0);
         let res = if id == 0 {
             NvResult::BadValue
-        } else if let Some(h) = self.nvmap.handles.get_mut(&id) {
+        } else if let Some(h) = self.nvmap.get_public_mut(id) {
             if let Some(next_dups) = h.dups.checked_add(1) {
                 h.dups = next_dups;
                 put_u32_le(&mut buf, 4, h.id);
@@ -969,7 +983,7 @@ impl NvDrvState {
         } else {
             let eff_align = raw_align.max(0x1000);
             put_u32_le(&mut buf, 12, eff_align);
-            if let Some(h) = self.nvmap.handles.get_mut(&handle) {
+            if let Some(h) = self.nvmap.get_public_mut(handle) {
                 if h.allocated {
                     NvResult::InsufficientMemory
                 } else {
@@ -992,10 +1006,10 @@ impl NvDrvState {
         let mut buf = load_fixed::<24>(input);
         let handle = get_u32_le(&buf, 0);
         if handle != 0
-            && let Some(h) = self.nvmap.handles.get_mut(&handle)
+            && let Some(h) = self.nvmap.get_public_mut(handle)
         {
             h.dups = h.dups.saturating_sub(1);
-            let should_remove = h.dups == 0;
+            let should_remove = h.dups == 0 && h.pins == 0;
             let addr = h.guest_va;
             let size = u32::try_from(h.size).unwrap_or(u32::MAX);
             let out_flags = h.flags & 1;
@@ -1016,7 +1030,7 @@ impl NvDrvState {
         let param = get_u32_le(&buf, 4);
         let res = if handle == 0 {
             NvResult::BadValue
-        } else if let Some(h) = self.nvmap.handles.get(&handle) {
+        } else if let Some(h) = self.nvmap.get_public(handle) {
             let val = match param {
                 1 => Some(h.orig_size),
                 2 => Some(h.align),
@@ -1044,7 +1058,7 @@ impl NvDrvState {
         let handle = get_u32_le(&buf, 4);
         let res = if handle == 0 {
             NvResult::BadValue
-        } else if let Some(h) = self.nvmap.handles.get(&handle) {
+        } else if let Some(h) = self.nvmap.get_public(handle) {
             put_u32_le(&mut buf, 0, h.id);
             NvResult::Success
         } else {
@@ -1670,7 +1684,7 @@ impl NvDrvState {
 
         let Some((orig_size, handle_align, handle_guest_va)) = self
             .nvmap
-            .get(handle_id)
+            .get_public(handle_id)
             .map(|h| (h.orig_size, h.align, h.guest_va))
         else {
             store_fixed(output, &buf);
@@ -2004,7 +2018,7 @@ impl NvDrvState {
                     return NvResult::BadValue;
                 }
                 let guest_va = if handle != 0 {
-                    let Some(h) = self.nvmap.get(handle) else {
+                    let Some(h) = self.nvmap.get_public(handle) else {
                         return NvResult::BadValue;
                     };
                     h.guest_va
@@ -5911,5 +5925,245 @@ mod tests {
                 panic!("expected HostAsGpu");
             }
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers Free-while-pinned, split with B and 0, public-handle rejection, FreeSpace, and close_fd reclamation"
+    )]
+    fn nvmap_free_while_pinned_preserves_backing_across_sparse_split_and_reclaims_on_last_unpin() {
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let (nvmap_fd, _) = env.open("/dev/nvmap");
+        let (as_fd, _) = env.open("/dev/nvhost-as-gpu");
+
+        assert_eq!(
+            env.ioctl1(
+                as_fd,
+                make_ioctl(b'A', 0x09, 40, true, false),
+                &[0u8; 40],
+                40
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+
+        let create_ioctl = make_ioctl(0x01, 0x01, 8, true, true);
+        let from_id_ioctl = make_ioctl(0x01, 0x03, 8, true, true);
+        let alloc_ioctl = make_ioctl(0x01, 0x04, 32, true, true);
+        let free_ioctl = make_ioctl(0x01, 0x05, 24, true, true);
+        let param_ioctl = make_ioctl(0x01, 0x09, 12, true, true);
+        let get_id_ioctl = make_ioctl(0x01, 0x0E, 8, true, true);
+        let map_ioctl = make_ioctl(b'A', 0x06, 40, true, true);
+        let remap_ioctl = make_ioctl(b'A', 0x14, 20, true, true);
+        let space_ioctl = make_ioctl(b'A', 0x02, 24, true, true);
+        let free_space_ioctl = make_ioctl(b'A', 0x03, 16, true, true);
+
+        let create_handle = |env: &mut NvTestEnv, guest_va: u64| -> u32 {
+            let mut create_in = [0u8; 8];
+            put_u32_le(&mut create_in, 0, DEFAULT_BIG_PAGE_SIZE * 3);
+            let (rc, out_h) = env.ioctl1(nvmap_fd, create_ioctl, &create_in, 8);
+            assert_eq!(rc, NvResult::Success.as_u32());
+            let h = get_u32_le(&out_h, 4);
+            let mut a_in = [0u8; 32];
+            put_u32_le(&mut a_in, 0, h);
+            put_u32_le(&mut a_in, 12, DEFAULT_BIG_PAGE_SIZE);
+            put_u64_le(&mut a_in, 24, guest_va);
+            assert_eq!(
+                env.ioctl1(nvmap_fd, alloc_ioctl, &a_in, 32).0,
+                NvResult::Success.as_u32()
+            );
+            h
+        };
+
+        let handle_a = create_handle(&mut env, 0x1_0000_0000);
+        let handle_b = create_handle(&mut env, 0x2_0000_0000);
+        let handle_c = create_handle(&mut env, 0x3_0000_0000);
+
+        // Allocate two 3-big-page sparse spaces: space1 for A+B, space2 for C (central 0-removal).
+        let alloc_sparse_3 = |env: &mut NvTestEnv| -> u64 {
+            let mut sp_in = [0u8; 24];
+            put_u32_le(&mut sp_in, 0, 3);
+            put_u32_le(&mut sp_in, 4, DEFAULT_BIG_PAGE_SIZE);
+            put_u32_le(&mut sp_in, 8, MAPPING_FLAG_SPARSE);
+            let (rc, sp_out) = env.ioctl1(as_fd, space_ioctl, &sp_in, 24);
+            assert_eq!(rc, NvResult::Success.as_u32());
+            get_u64_le(&sp_out, 16)
+        };
+        let space1_va = alloc_sparse_3(&mut env);
+        let space2_va = alloc_sparse_3(&mut env);
+        let big_bits = DEFAULT_BIG_PAGE_SIZE.trailing_zeros();
+        let base1 = u32::try_from(space1_va >> big_bits).expect("p1");
+        let base2 = u32::try_from(space2_va >> big_bits).expect("p2");
+
+        // Map A across [0..3) in space1, and C across [0..3) in space2.
+        let e_a = make_remap_entry(handle_a, 0, base1, 3);
+        assert_eq!(
+            env.ioctl1(as_fd, remap_ioctl, &e_a, 20).0,
+            NvResult::Success.as_u32()
+        );
+        let e_c = make_remap_entry(handle_c, 0, base2, 3);
+        assert_eq!(
+            env.ioctl1(as_fd, remap_ioctl, &e_c, 20).0,
+            NvResult::Success.as_u32()
+        );
+
+        // Free last public dup of A while A is still pinned -> Success, backing retained (dups=0, pins=1),
+        // unlock fields remain zero while pinned.
+        let mut free_a = [0u8; 24];
+        put_u32_le(&mut free_a, 0, handle_a);
+        let (rc, free_out) = env.ioctl1(nvmap_fd, free_ioctl, &free_a, 24);
+        assert_eq!(rc, NvResult::Success.as_u32());
+        assert_eq!(get_u64_le(&free_out, 8), 0);
+        assert_eq!(get_u32_le(&free_out, 16), 0);
+        {
+            let st = env.state.lock().expect("lock");
+            let h = st.nvmap().get(handle_a).expect("retained while pinned");
+            assert_eq!(h.dups, 0);
+            assert_eq!(h.pins, 1);
+        }
+
+        // Second Free(A) is a clean no-op (no double-free).
+        assert_eq!(
+            env.ioctl1(nvmap_fd, free_ioctl, &free_a, 24).0,
+            NvResult::Success.as_u32()
+        );
+
+        // All public guest lookups on freed handle A must fail closed.
+        let mut from_in = [0u8; 8];
+        put_u32_le(&mut from_in, 0, handle_a);
+        assert_eq!(
+            env.ioctl1(nvmap_fd, from_id_ioctl, &from_in, 8).0,
+            NvResult::BadValue.as_u32()
+        );
+        let mut alloc_again = [0u8; 32];
+        put_u32_le(&mut alloc_again, 0, handle_a);
+        assert_eq!(
+            env.ioctl1(nvmap_fd, alloc_ioctl, &alloc_again, 32).0,
+            NvResult::BadValue.as_u32()
+        );
+        let mut param_in = [0u8; 12];
+        put_u32_le(&mut param_in, 0, handle_a);
+        put_u32_le(&mut param_in, 4, 1);
+        assert_eq!(
+            env.ioctl1(nvmap_fd, param_ioctl, &param_in, 12).0,
+            NvResult::BadValue.as_u32()
+        );
+        let mut get_id_in = [0u8; 8];
+        put_u32_le(&mut get_id_in, 4, handle_a);
+        assert_eq!(
+            env.ioctl1(nvmap_fd, get_id_ioctl, &get_id_in, 8).0,
+            NvResult::AccessDenied.as_u32()
+        );
+        let mut map_a = [0u8; 40];
+        put_u32_le(&mut map_a, 8, handle_a);
+        put_u64_le(&mut map_a, 24, u64::from(DEFAULT_BIG_PAGE_SIZE));
+        assert_eq!(
+            env.ioctl1(as_fd, map_ioctl, &map_a, 40).0,
+            NvResult::BadValue.as_u32()
+        );
+        let e_new_a = make_remap_entry(handle_a, 0, base1 + 1, 1);
+        assert_eq!(
+            env.ioctl1(as_fd, remap_ioctl, &e_new_a, 20).0,
+            NvResult::BadValue.as_u32()
+        );
+
+        // Split freed-but-pinned A by mapping B over middle page [1..2): MUST succeed (no false OverFlow!),
+        // A pins becomes 2 (left + right slices), B pins becomes 1.
+        let e_b_mid = make_remap_entry(handle_b, 0, base1 + 1, 1);
+        assert_eq!(
+            env.ioctl1(as_fd, remap_ioctl, &e_b_mid, 20).0,
+            NvResult::Success.as_u32()
+        );
+        {
+            let st = env.state.lock().expect("lock");
+            let ha = st.nvmap().get(handle_a).expect("A still pinned");
+            assert_eq!(ha.dups, 0);
+            assert_eq!(ha.pins, 2);
+            let hb = st.nvmap().get(handle_b).expect("B live");
+            assert_eq!(hb.dups, 1);
+            assert_eq!(hb.pins, 1);
+        }
+
+        // Also Free(C) while pinned, then split C by unmapping middle page [1..2) with handle 0.
+        let mut free_c = [0u8; 24];
+        put_u32_le(&mut free_c, 0, handle_c);
+        assert_eq!(
+            env.ioctl1(nvmap_fd, free_ioctl, &free_c, 24).0,
+            NvResult::Success.as_u32()
+        );
+        let e_zero_mid = make_remap_entry(0, 0, base2 + 1, 1);
+        assert_eq!(
+            env.ioctl1(as_fd, remap_ioctl, &e_zero_mid, 20).0,
+            NvResult::Success.as_u32()
+        );
+        {
+            let st = env.state.lock().expect("lock");
+            let hc = st.nvmap().get(handle_c).expect("C still pinned");
+            assert_eq!(hc.dups, 0);
+            assert_eq!(hc.pins, 2);
+        }
+
+        // Unmap only left slice [0..1) of space1 first: A's pins drop 2 -> 1, so A MUST stay retained!
+        let e_zero_left1 = make_remap_entry(0, 0, base1, 1);
+        assert_eq!(
+            env.ioctl1(as_fd, remap_ioctl, &e_zero_left1, 20).0,
+            NvResult::Success.as_u32()
+        );
+        {
+            let st = env.state.lock().expect("lock");
+            let ha = st
+                .nvmap()
+                .get(handle_a)
+                .expect("A still has 1 pin on right slice");
+            assert_eq!(ha.dups, 0);
+            assert_eq!(ha.pins, 1);
+        }
+
+        // Unmap remaining [1..3) of space1 with handle 0: A's last pin drops 1 -> 0 -> A automatically reclaimed; B pins=0 (dups=1).
+        let e_zero_rest1 = make_remap_entry(0, 0, base1 + 1, 2);
+        assert_eq!(
+            env.ioctl1(as_fd, remap_ioctl, &e_zero_rest1, 20).0,
+            NvResult::Success.as_u32()
+        );
+        {
+            let st = env.state.lock().expect("lock");
+            assert!(st.nvmap().get(handle_a).is_none());
+            let hb = st.nvmap().get(handle_b).expect("B still has dup");
+            assert_eq!(hb.dups, 1);
+            assert_eq!(hb.pins, 0);
+        }
+
+        // FreeSpace on space2 releases C's 2 split pins -> C automatically reclaimed!
+        let mut fs2_in = [0u8; 16];
+        put_u64_le(&mut fs2_in, 0, space2_va);
+        put_u32_le(&mut fs2_in, 8, 3);
+        put_u32_le(&mut fs2_in, 12, DEFAULT_BIG_PAGE_SIZE);
+        assert_eq!(
+            env.ioctl1(as_fd, free_space_ioctl, &fs2_in, 16).0,
+            NvResult::Success.as_u32()
+        );
+        assert!(
+            env.state
+                .lock()
+                .expect("lock")
+                .nvmap()
+                .get(handle_c)
+                .is_none()
+        );
+
+        // Free(B) now that B.pins == 0 removes B immediately and returns unlock addr/size; nvmap is empty.
+        let mut free_b = [0u8; 24];
+        put_u32_le(&mut free_b, 0, handle_b);
+        let (rc, fb_out) = env.ioctl1(nvmap_fd, free_ioctl, &free_b, 24);
+        assert_eq!(rc, NvResult::Success.as_u32());
+        assert_eq!(get_u64_le(&fb_out, 8), 0x2_0000_0000);
+        assert_eq!(get_u32_le(&fb_out, 16), DEFAULT_BIG_PAGE_SIZE * 3);
+        assert!(env.state.lock().expect("lock").nvmap().is_empty());
+
+        // Close AS fd cleanly with zero leftover pins or handles.
+        assert_eq!(env.close(as_fd), NvResult::Success.as_u32());
+        assert!(env.state.lock().expect("lock").nvmap().is_empty());
     }
 }

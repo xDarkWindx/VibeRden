@@ -1470,7 +1470,10 @@ impl IpcRouter {
         let ptr_buf_size = root_hid
             .and_then(|hid| self.handlers.get(hid).ok())
             .and_then(|rc_h| rc_h.handler.as_deref())
-            .map_or(DEFAULT_POINTER_BUFFER_SIZE, |h| h.pointer_buffer_size());
+            .map_or(
+                DEFAULT_POINTER_BUFFER_SIZE,
+                ServiceHandler::pointer_buffer_size,
+            );
         let raw_out = ptr_buf_size.to_le_bytes();
         build_cmif_raw_writeback(
             ResultCode::SUCCESS,
@@ -1550,66 +1553,29 @@ impl IpcRouter {
             .map(|c| usize::from(c.size))
             .collect();
 
-        let (response, gap_recorded, pending_time_commit) = {
-            let Ok(rc_handler) = self.handlers.get_mut(hid) else {
+        let (response, gap_recorded, pending_time_commit) = match self.invoke_handler(
+            kernel,
+            domain_id,
+            hid,
+            is_tipc,
+            cmd_id,
+            caller_pid,
+            raw_in,
+            precopied,
+            &map_alias_b_lens,
+            &pointer_c_lens,
+            resolved_copy_handles,
+            raw_move_handles,
+            domain_in_objects,
+        ) {
+            Ok(triple) => triple,
+            Err(rc) => {
                 return if is_tipc {
-                    build_tipc_error_writeback(ResultCode::KERNEL_SESSION_CLOSED)
+                    build_tipc_error_writeback(rc)
                 } else {
-                    build_cmif_error_writeback(ResultCode::KERNEL_SESSION_CLOSED, is_domain)
+                    build_cmif_error_writeback(rc, is_domain)
                 };
-            };
-            let Some(mut handler) = rc_handler.handler.take() else {
-                return if is_tipc {
-                    build_tipc_error_writeback(ResultCode::KERNEL_INVALID_STATE)
-                } else {
-                    build_cmif_error_writeback(ResultCode::KERNEL_INVALID_STATE, is_domain)
-                };
-            };
-            if is_tipc && !handler.supports_tipc() {
-                rc_handler.handler = Some(handler);
-                return build_tipc_error_writeback(ResultCode::HIPC_NOT_SUPPORTED);
             }
-
-            let req = IpcRequest {
-                is_tipc,
-                cmd_id,
-                caller_pid,
-                raw_in,
-                buffers_x: &precopied.buffers_x,
-                buffers_a: &precopied.buffers_a,
-                buffer_b_lens: &map_alias_b_lens,
-                buffer_c_lens: &pointer_c_lens,
-                copy_handles: resolved_copy_handles,
-                move_handles: raw_move_handles,
-                domain_in_objects,
-            };
-
-            let service_name = handler.service_name();
-            let (resp, gap_recorded, pending_time_commit) = {
-                let mut ctx = IpcContext {
-                    kernel,
-                    registry: &mut self.registry,
-                    gaps: &mut self.gaps,
-                    sd_fs: &mut *self.sd_fs,
-                    hid_shared_memory_paddr: self.hid_shared_memory_paddr,
-                    time_shared_memory_paddr: self.time_shared_memory_paddr,
-                    current_service_name: service_name,
-                    gap_recorded_this_call: false,
-                    pending_time_commit: None,
-                    input_lookup: Some(InputObjectLookup {
-                        handlers: &self.handlers,
-                        domains: &self.domains,
-                        sessions: &self.sessions,
-                        domain_id,
-                    }),
-                };
-                let resp = handler.handle_request(&mut ctx, &req);
-                (resp, ctx.gap_recorded_this_call, ctx.pending_time_commit)
-            };
-            if let Ok(slot) = self.handlers.get_mut(hid) {
-                slot.handler = Some(handler);
-            }
-            (resp, gap_recorded, pending_time_commit)
         };
 
         if response.result.is_success() && !gap_recorded {
@@ -1663,6 +1629,79 @@ impl IpcRouter {
                 PreparedIpcWriteback::error_only(err.to_result_code())
             }
         }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper splitting dispatch_service_call below clippy::too_many_lines"
+    )]
+    fn invoke_handler(
+        &mut self,
+        kernel: &mut KernelState,
+        domain_id: Option<DomainId>,
+        hid: HandlerId,
+        is_tipc: bool,
+        cmd_id: u32,
+        caller_pid: Option<u64>,
+        raw_in: &[u8],
+        precopied: &PrecopiedIpcRequest,
+        map_alias_b_lens: &[usize],
+        pointer_c_lens: &[usize],
+        resolved_copy_handles: &[ResolvedHandle],
+        raw_move_handles: &[u32],
+        domain_in_objects: &[u32],
+    ) -> Result<(IpcResponse, bool, Option<PendingTimeClockCommit>), ResultCode> {
+        let Ok(rc_handler) = self.handlers.get_mut(hid) else {
+            return Err(ResultCode::KERNEL_SESSION_CLOSED);
+        };
+        let Some(mut handler) = rc_handler.handler.take() else {
+            return Err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        if is_tipc && !handler.supports_tipc() {
+            rc_handler.handler = Some(handler);
+            return Err(ResultCode::HIPC_NOT_SUPPORTED);
+        }
+
+        let req = IpcRequest {
+            is_tipc,
+            cmd_id,
+            caller_pid,
+            raw_in,
+            buffers_x: &precopied.buffers_x,
+            buffers_a: &precopied.buffers_a,
+            buffer_b_lens: map_alias_b_lens,
+            buffer_c_lens: pointer_c_lens,
+            copy_handles: resolved_copy_handles,
+            move_handles: raw_move_handles,
+            domain_in_objects,
+        };
+
+        let service_name = handler.service_name();
+        let (resp, gap_recorded, pending_time_commit) = {
+            let mut ctx = IpcContext {
+                kernel,
+                registry: &mut self.registry,
+                gaps: &mut self.gaps,
+                sd_fs: &mut *self.sd_fs,
+                hid_shared_memory_paddr: self.hid_shared_memory_paddr,
+                time_shared_memory_paddr: self.time_shared_memory_paddr,
+                current_service_name: service_name,
+                gap_recorded_this_call: false,
+                pending_time_commit: None,
+                input_lookup: Some(InputObjectLookup {
+                    handlers: &self.handlers,
+                    domains: &self.domains,
+                    sessions: &self.sessions,
+                    domain_id,
+                }),
+            };
+            let resp = handler.handle_request(&mut ctx, &req);
+            (resp, ctx.gap_recorded_this_call, ctx.pending_time_commit)
+        };
+        if let Ok(slot) = self.handlers.get_mut(hid) {
+            slot.handler = Some(handler);
+        }
+        Ok((resp, gap_recorded, pending_time_commit))
     }
 
     fn materialize_out_objects(

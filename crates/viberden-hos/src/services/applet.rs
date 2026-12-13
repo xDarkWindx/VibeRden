@@ -100,6 +100,15 @@ pub struct AppletNotificationFlags {
     pub performance_mode_changed: bool,
 }
 
+/// Power and VR mode flags persisted on [`AppletState`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AppletPowerFlags {
+    /// Whether VR mode is enabled (`ICommonStateGetter::IsVrModeEnabled` / `SetVrModeEnabled`).
+    pub vr_mode_enabled: bool,
+    /// Whether auto-sleep is disabled (`ISelfController::SetAutoSleepDisabled`).
+    pub auto_sleep_disabled: bool,
+}
+
 /// Per-session mutable applet state shared across `appletOE`/`appletAE` sub-interfaces.
 #[derive(Debug, Clone)]
 pub struct AppletState {
@@ -124,12 +133,10 @@ pub struct AppletState {
     pub running_notified: bool,
     /// Pending applet messages returned by `ICommonStateGetter::ReceiveMessage`.
     pub message_queue: VecDeque<u32>,
-    /// Whether VR mode is enabled (`ICommonStateGetter::IsVrModeEnabled` / `SetVrModeEnabled`).
-    pub vr_mode_enabled: bool,
-    /// Idle-time detection extension (`0` = Disabled, `1` = Extended, `2` = ExtendedUnsafe).
+    /// Power and VR mode flags (`vr_mode_enabled`, `auto_sleep_disabled`).
+    pub power_flags: AppletPowerFlags,
+    /// Idle-time detection extension (`0` = Disabled, `1` = Extended, `2` = `ExtendedUnsafe`).
     pub idle_time_detection_extension: u32,
-    /// Whether auto-sleep is disabled (`ISelfController::SetAutoSleepDisabled`).
-    pub auto_sleep_disabled: bool,
     /// Expected master volume for the main applet (`0.0..=1.0`).
     pub main_applet_volume: f32,
     /// Expected master volume for library applets (`0.0..=1.0`).
@@ -203,9 +210,11 @@ impl AppletState {
             foreground_rights_acquired: false,
             running_notified: false,
             message_queue: VecDeque::new(),
-            vr_mode_enabled: false,
+            power_flags: AppletPowerFlags {
+                vr_mode_enabled: false,
+                auto_sleep_disabled: false,
+            },
             idle_time_detection_extension: 0,
-            auto_sleep_disabled: false,
             main_applet_volume: DEFAULT_MAIN_APPLET_VOLUME,
             library_applet_volume: MAX_ALLOWED_VOLUME,
             transparent_volume_rate: MIN_ALLOWED_VOLUME,
@@ -882,6 +891,57 @@ impl CommonStateGetter {
             always_move_handles: false,
         }
     }
+    fn handle_default_display_resolution(&self) -> IpcResponse {
+        let Ok(guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        let (width, height): (i32, i32) = match guard.operation_mode {
+            OperationMode::Handheld => (
+                DisplayResolution::UndockedWidth as i32,
+                DisplayResolution::UndockedHeight as i32,
+            ),
+            OperationMode::Docked => (
+                DisplayResolution::DockedWidth as i32,
+                DisplayResolution::DockedHeight as i32,
+            ),
+        };
+        let mut raw_out = Vec::with_capacity(8);
+        raw_out.extend_from_slice(&width.to_le_bytes());
+        raw_out.extend_from_slice(&height.to_le_bytes());
+        IpcResponse::ok_raw(raw_out)
+    }
+
+    fn handle_set_cpu_boost_mode(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(mode) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let apm_state = {
+            let Ok(guard) = self.state.lock() else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+            };
+            guard.apm_state()
+        };
+        let Ok(mut apm_guard) = apm_state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        match apm_guard.set_cpu_boost_mode(mode) {
+            Ok(()) => IpcResponse::ok(),
+            Err(rc) => IpcResponse::err(rc),
+        }
+    }
+
+    fn make_lock_accessor(&self) -> IpcResponse {
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::Interface(Box::new(LockAccessor::new(
+                self.service,
+            )))],
+            always_move_handles: false,
+        }
+    }
 }
 
 impl ServiceHandler for CommonStateGetter {
@@ -921,43 +981,25 @@ impl ServiceHandler for CommonStateGetter {
                 };
                 IpcResponse::ok_raw((guard.performance_mode as i32).to_le_bytes().to_vec())
             }
-            8 => IpcResponse::ok_raw(vec![0]),
+            8 | 55 => IpcResponse::ok_raw(vec![0]),
             9 => {
                 let Ok(guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
                 IpcResponse::ok_raw(vec![guard.focus_state as u8])
             }
-            30 => IpcResponse {
-                result: ResultCode::SUCCESS,
-                raw_out: Vec::new(),
-                out_buffers_b: Vec::new(),
-                out_buffers_c: Vec::new(),
-                out_objects: vec![OutObject::Interface(Box::new(LockAccessor::new(
-                    self.service,
-                )))],
-                always_move_handles: false,
-            },
+            30 => self.make_lock_accessor(),
             31 | 32 => {
                 if read_u32_le(req.raw_in, 0).is_none() {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 }
-                IpcResponse {
-                    result: ResultCode::SUCCESS,
-                    raw_out: Vec::new(),
-                    out_buffers_b: Vec::new(),
-                    out_buffers_c: Vec::new(),
-                    out_objects: vec![OutObject::Interface(Box::new(LockAccessor::new(
-                        self.service,
-                    )))],
-                    always_move_handles: false,
-                }
+                self.make_lock_accessor()
             }
             50 => {
                 let Ok(guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
-                IpcResponse::ok_raw(vec![u8::from(guard.vr_mode_enabled)])
+                IpcResponse::ok_raw(vec![u8::from(guard.power_flags.vr_mode_enabled)])
             }
             51 => {
                 let Some(&enabled) = req.raw_in.first() else {
@@ -966,48 +1008,12 @@ impl ServiceHandler for CommonStateGetter {
                 let Ok(mut guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
-                guard.vr_mode_enabled = enabled != 0;
+                guard.power_flags.vr_mode_enabled = enabled != 0;
                 IpcResponse::ok()
             }
-            55 => IpcResponse::ok_raw(vec![0]),
-            60 => {
-                let Ok(guard) = self.state.lock() else {
-                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                };
-                let (width, height): (i32, i32) = match guard.operation_mode {
-                    OperationMode::Handheld => (
-                        DisplayResolution::UndockedWidth as i32,
-                        DisplayResolution::UndockedHeight as i32,
-                    ),
-                    OperationMode::Docked => (
-                        DisplayResolution::DockedWidth as i32,
-                        DisplayResolution::DockedHeight as i32,
-                    ),
-                };
-                let mut raw_out = Vec::with_capacity(8);
-                raw_out.extend_from_slice(&width.to_le_bytes());
-                raw_out.extend_from_slice(&height.to_le_bytes());
-                IpcResponse::ok_raw(raw_out)
-            }
+            60 => self.handle_default_display_resolution(),
             61 => Self::get_or_create_event(&mut self.resolution_change_event, ctx),
-            66 => {
-                let Some(mode) = read_u32_le(req.raw_in, 0) else {
-                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
-                };
-                let apm_state = {
-                    let Ok(guard) = self.state.lock() else {
-                        return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                    };
-                    guard.apm_state()
-                };
-                let Ok(mut apm_guard) = apm_state.lock() else {
-                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                };
-                match apm_guard.set_cpu_boost_mode(mode) {
-                    Ok(()) => IpcResponse::ok(),
-                    Err(rc) => IpcResponse::err(rc),
-                }
-            }
+            66 => self.handle_set_cpu_boost_mode(req),
             300 => IpcResponse::ok_raw(PLATFORM_REGION_GLOBAL.to_le_bytes().to_vec()),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
@@ -1250,6 +1256,25 @@ impl SelfController {
             created_layers: Vec::new(),
         }
     }
+    fn handle_create_managed_display_layer(&mut self, ctx: &IpcContext<'_>) -> IpcResponse {
+        let vi_state = {
+            let Ok(guard) = self.state.lock() else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+            };
+            guard.vi_state()
+        };
+        let layer_id = {
+            let Ok(mut vi_guard) = vi_state.lock() else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+            };
+            match vi_guard.create_managed_layer(DEFAULT_DISPLAY_ID, ctx.process_id()) {
+                Ok(id) => id,
+                Err(rc) => return IpcResponse::err(rc),
+            }
+        };
+        self.created_layers.push(layer_id);
+        IpcResponse::ok_raw(layer_id.to_le_bytes().to_vec())
+    }
 }
 
 impl ServiceHandler for SelfController {
@@ -1313,25 +1338,7 @@ impl ServiceHandler for SelfController {
                 guard.out_of_focus_suspending_enabled = enabled != 0;
                 IpcResponse::ok()
             }
-            40 => {
-                let vi_state = {
-                    let Ok(guard) = self.state.lock() else {
-                        return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                    };
-                    guard.vi_state()
-                };
-                let layer_id = {
-                    let Ok(mut vi_guard) = vi_state.lock() else {
-                        return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                    };
-                    match vi_guard.create_managed_layer(DEFAULT_DISPLAY_ID, ctx.process_id()) {
-                        Ok(id) => id,
-                        Err(rc) => return IpcResponse::err(rc),
-                    }
-                };
-                self.created_layers.push(layer_id);
-                IpcResponse::ok_raw(layer_id.to_le_bytes().to_vec())
-            }
+            40 => self.handle_create_managed_display_layer(ctx),
             62 => {
                 let Some(ext) = read_u32_le(req.raw_in, 0) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -1358,14 +1365,14 @@ impl ServiceHandler for SelfController {
                 let Ok(mut guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
-                guard.auto_sleep_disabled = disabled != 0;
+                guard.power_flags.auto_sleep_disabled = disabled != 0;
                 IpcResponse::ok()
             }
             69 => {
                 let Ok(guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
-                IpcResponse::ok_raw(vec![u8::from(guard.auto_sleep_disabled)])
+                IpcResponse::ok_raw(vec![u8::from(guard.power_flags.auto_sleep_disabled)])
             }
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
@@ -1468,6 +1475,61 @@ impl ApplicationFunctions {
             health_warning_event: None,
         }
     }
+    fn pop_storage_response(&self, data: Option<Vec<u8>>) -> IpcResponse {
+        let Some(bytes) = data else {
+            return IpcResponse::err(ResultCode::AM_NO_DATA_IN_CHANNEL);
+        };
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::Interface(Box::new(AppletStorage::from_data(
+                self.service,
+                bytes,
+            )))],
+            always_move_handles: false,
+        }
+    }
+
+    fn handle_pop_launch_parameter(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(kind) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(mut guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        let popped = match kind {
+            1 => guard.user_channel.pop(),
+            2 => guard.preselected_user_channel.pop(),
+            _ => return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE),
+        };
+        self.pop_storage_response(popped)
+    }
+
+    fn handle_unpop_to_user_channel(
+        &self,
+        ctx: &IpcContext<'_>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
+        let Some(storage) = ctx
+            .resolve_input_object_any(req, 0)
+            .and_then(|any| any.downcast_ref::<AppletStorage>())
+        else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_OBJECT);
+        };
+        let Ok(data) = storage.snapshot_bytes() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        let Ok(mut guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        if guard.user_channel.len() >= MAX_APPLET_CHANNEL_ITEMS {
+            return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+        }
+        guard.user_channel.push(data);
+        IpcResponse::ok()
+    }
 }
 
 impl ServiceHandler for ApplicationFunctions {
@@ -1485,33 +1547,7 @@ impl ServiceHandler for ApplicationFunctions {
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
-            1 => {
-                let Some(kind) = read_u32_le(req.raw_in, 0) else {
-                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
-                };
-                let Ok(mut guard) = self.state.lock() else {
-                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                };
-                let channel = match kind {
-                    1 => &mut guard.user_channel,
-                    2 => &mut guard.preselected_user_channel,
-                    _ => return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE),
-                };
-                let Some(data) = channel.pop() else {
-                    return IpcResponse::err(ResultCode::AM_NO_DATA_IN_CHANNEL);
-                };
-                IpcResponse {
-                    result: ResultCode::SUCCESS,
-                    raw_out: Vec::new(),
-                    out_buffers_b: Vec::new(),
-                    out_buffers_c: Vec::new(),
-                    out_objects: vec![OutObject::Interface(Box::new(AppletStorage::from_data(
-                        self.service,
-                        data,
-                    )))],
-                    always_move_handles: false,
-                }
-            }
+            1 => self.handle_pop_launch_parameter(req),
             21 => {
                 let Ok(guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
@@ -1532,25 +1568,7 @@ impl ServiceHandler for ApplicationFunctions {
                 guard.user_channel.clear();
                 IpcResponse::ok()
             }
-            122 => {
-                let Some(storage) = ctx
-                    .resolve_input_object_any(req, 0)
-                    .and_then(|any| any.downcast_ref::<AppletStorage>())
-                else {
-                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_OBJECT);
-                };
-                let Ok(data) = storage.snapshot_bytes() else {
-                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                };
-                let Ok(mut guard) = self.state.lock() else {
-                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                };
-                if guard.user_channel.len() >= MAX_APPLET_CHANNEL_ITEMS {
-                    return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
-                }
-                guard.user_channel.push(data);
-                IpcResponse::ok()
-            }
+            122 => self.handle_unpop_to_user_channel(ctx, req),
             123 => {
                 let Ok(guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
@@ -1563,40 +1581,16 @@ impl ServiceHandler for ApplicationFunctions {
                 let Ok(mut guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
-                let Some(data) = guard.friend_invitation_channel.pop() else {
-                    return IpcResponse::err(ResultCode::AM_NO_DATA_IN_CHANNEL);
-                };
-                IpcResponse {
-                    result: ResultCode::SUCCESS,
-                    raw_out: Vec::new(),
-                    out_buffers_b: Vec::new(),
-                    out_buffers_c: Vec::new(),
-                    out_objects: vec![OutObject::Interface(Box::new(AppletStorage::from_data(
-                        self.service,
-                        data,
-                    )))],
-                    always_move_handles: false,
-                }
+                let popped = guard.friend_invitation_channel.pop();
+                self.pop_storage_response(popped)
             }
             150 => CommonStateGetter::get_or_create_event(&mut self.notification_event, ctx),
             151 => {
                 let Ok(mut guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
-                let Some(data) = guard.notification_channel.pop() else {
-                    return IpcResponse::err(ResultCode::AM_NO_DATA_IN_CHANNEL);
-                };
-                IpcResponse {
-                    result: ResultCode::SUCCESS,
-                    raw_out: Vec::new(),
-                    out_buffers_b: Vec::new(),
-                    out_buffers_c: Vec::new(),
-                    out_objects: vec![OutObject::Interface(Box::new(AppletStorage::from_data(
-                        self.service,
-                        data,
-                    )))],
-                    always_move_handles: false,
-                }
+                let popped = guard.notification_channel.pop();
+                self.pop_storage_response(popped)
             }
             160 => CommonStateGetter::get_or_create_event(&mut self.health_warning_event, ctx),
             _ => {
@@ -3285,7 +3279,7 @@ mod tests {
             &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[0u8]),
         );
         assert_eq!(tl2.raw_out[0], 0);
-        assert!(tl2.copy_handles.is_empty());
+        assert_eq!(tl2.copy_handles, []);
 
         // Unlock re-signals event and clears locked flag; on_close releases service ref.
         assert_eq!(
@@ -3661,7 +3655,11 @@ mod tests {
         let lac_sess = resolve_move_session(&kernel, lac_resp.move_handles[0]);
 
         // CreateStorage rejects <= 0 and > 16 MiB.
-        for bad_size in [0_i64, -1_i64, (MAX_APPLET_STORAGE_BYTES as i64) + 1] {
+        for bad_size in [
+            0_i64,
+            -1_i64,
+            i64::try_from(MAX_APPLET_STORAGE_BYTES).expect("i64") + 1,
+        ] {
             assert_eq!(
                 send_cmif(
                     &mut router,
@@ -3720,7 +3718,7 @@ mod tests {
             &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
         );
         let acc_sess = resolve_move_session(&kernel, acc_resp.move_handles[0]);
-        let sz_resp = send_cmif(
+        let size_resp = send_cmif(
             &mut router,
             &mut kernel,
             caller,
@@ -3729,7 +3727,7 @@ mod tests {
             &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
         );
         assert_eq!(
-            i64::from_le_bytes(sz_resp.raw_out[..8].try_into().expect("i64")),
+            i64::from_le_bytes(size_resp.raw_out[..8].try_into().expect("i64")),
             16
         );
 

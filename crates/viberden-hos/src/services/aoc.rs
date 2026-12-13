@@ -187,6 +187,10 @@ mod tests {
     };
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises all aoc:u commands, owned KEvent lifecycle, and error paths"
+    )]
     fn aoc_count_list_base_id_prepare_events_and_error_paths() {
         let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
         let mut router = IpcRouter::new().expect("router");
@@ -308,8 +312,8 @@ mod tests {
         let mut short_prep = build_cmif_req(true, &[], &[], &[], &[], &[], 7, &[]);
         let pw1 = u32::from_le_bytes(short_prep[4..8].try_into().expect("pw1"));
         // raw_start = 5 (2 hdr + 3 hd), pad_words = 3, SFCI = 4 -> 7 words total = 0 raw bytes.
-        let exact_pw1 = (pw1 & !0x3FF) | 7;
-        short_prep[4..8].copy_from_slice(&exact_pw1.to_le_bytes());
+        let prep_w1 = (pw1 & !0x3FF) | 7;
+        short_prep[4..8].copy_from_slice(&prep_w1.to_le_bytes());
         assert_eq!(
             send_cmif(
                 &mut router,

@@ -655,6 +655,10 @@ mod tests {
     };
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates 1:1 catalog match across all registered HOS services and sub-interfaces"
+    )]
     fn declared_services_and_all_command_tables_match_hos_catalog_1_to_1() {
         // 1. DECLARED_SERVICES must be strictly sorted and match hos_catalog::SERVICES 1:1.
         for pair in DECLARED_SERVICES.windows(2) {

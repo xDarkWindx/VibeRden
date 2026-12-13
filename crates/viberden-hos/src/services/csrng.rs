@@ -1,7 +1,7 @@
 //! Horizon OS `csrng` (`spl::IRandomInterface`) pure Layer 1 service (`#![forbid(unsafe_code)]`).
 //!
 //! Implements `GenerateRandomBytes` (cmd 0), filling a guest Type-0x06 (`HipcMapAlias`, Buffer B)
-//! output buffer from a deterministic per-session SplitMix64 PRNG so repeated calls produce
+//! output buffer from a deterministic per-session `SplitMix64` PRNG so repeated calls produce
 //! distinct, non-zero byte streams while keeping headless replay 100% deterministic.
 
 use std::sync::{Arc, Mutex};
@@ -11,7 +11,7 @@ use crate::ipc::{
 };
 use crate::result::ResultCode;
 
-/// Deterministic non-zero initial SplitMix64 seed for per-session `csrng` state.
+/// Deterministic non-zero initial `SplitMix64` seed for per-session `csrng` state.
 pub const DEFAULT_CSRNG_SEED: u64 = 0x5649_4245_5244_454E;
 
 /// Static command table for `spl::IRandomInterface` (`csrng`).
@@ -42,7 +42,7 @@ impl CsrngState {
         }
     }
 
-    /// Generates the next 64-bit SplitMix64 word and advances the internal state.
+    /// Generates the next 64-bit `SplitMix64` word and advances the internal state.
     pub fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
@@ -53,11 +53,10 @@ impl CsrngState {
 
     /// Fills `dst` with deterministic pseudo-random bytes, advancing state on every call.
     pub fn fill_bytes(&mut self, dst: &mut [u8]) {
-        let mut chunks = dst.chunks_exact_mut(8);
-        for chunk in &mut chunks {
-            chunk.copy_from_slice(&self.next_u64().to_le_bytes());
+        let (chunks, rem) = dst.as_chunks_mut::<8>();
+        for chunk in chunks {
+            *chunk = self.next_u64().to_le_bytes();
         }
-        let rem = chunks.into_remainder();
         if !rem.is_empty() {
             let tail = self.next_u64().to_le_bytes();
             if let Some(src) = tail.get(..rem.len()) {

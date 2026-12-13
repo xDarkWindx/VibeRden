@@ -11,8 +11,8 @@ use super::{
     GpuExecError, GpuMemoryBus, MAX_CONST_BUFFER_SLOTS, MAX_GPU_VA_40_EXCLUSIVE,
     Maxwell3dBlendState, Maxwell3dClearTargets, Maxwell3dConstBufferBinding, Maxwell3dDepthState,
     Maxwell3dDescriptorPool, Maxwell3dDrawState, Maxwell3dRenderTarget, Maxwell3dScissor,
-    Maxwell3dSurfaceClip, Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewport,
-    Maxwell3dWindowOrigin, Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES,
+    Maxwell3dStencilState, Maxwell3dSurfaceClip, Maxwell3dVertexAttrib, Maxwell3dVertexStream,
+    Maxwell3dViewport, Maxwell3dWindowOrigin, Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES,
 };
 
 /// Pure Layer 1 sink receiving decoded Maxwell 3D (`0xB197`) clear and draw snapshots from
@@ -212,6 +212,8 @@ pub struct Maxwell3dDrawSnapshot {
     pub cull_face: u32,
     /// Whether stencil testing is enabled (`STENCIL_ENABLE`, `0x04E0`).
     pub stencil_enable: bool,
+    /// Complete front/back stencil test state (`STENCIL_*`).
+    pub stencil_state: Maxwell3dStencilState,
     /// Whether RT[0] color write mask is shared across all render targets (`COLOR_MASK_COMMON`, `0x03E4`).
     pub color_mask_common: bool,
     /// Constant buffer slot carrying bindless texture handles (`BINDLESS_TEXTURE_CONST_BUFFER_SLOT`, `0x0982`).
@@ -384,6 +386,7 @@ fn build_draw_snapshot_common(
         front_face: state.front_face,
         cull_face: state.cull_face,
         stencil_enable: state.stencil_enable,
+        stencil_state: state.stencil_state,
         color_mask_common: state.color_mask_common,
         bindless_texture_cb_slot: state.bindless_texture_cb_slot,
         sampler_binding: state.sampler_binding,

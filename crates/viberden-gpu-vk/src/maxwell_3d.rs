@@ -33,9 +33,10 @@ use crate::context_probe::vk_err;
 use crate::maxwell_3d_pool::{MAX_PREFETCH_QUEUE_DEPTH, PipelineCompilePool};
 use crate::maxwell_3d_state::{
     BlendFactor, BlendState, DEPTH_LAYERS, DepthState, Maxwell3dTexture2dUpload,
-    MaxwellDepthTarget, MaxwellTexture2d, RasterizerState, Tex2dBindingSpec, cmd_depth_barrier,
-    cmd_depth_barrier_to_attachment, cmd_tex2d_barrier_transfer_to_shader_read,
-    depth_attachment_ops, merge_tex2d_bindings, validate_clear_depth, validate_texture_2d_upload,
+    MaxwellDepthTarget, MaxwellTexture2d, RasterizerState, STENCIL_LAYERS, StencilState,
+    Tex2dBindingSpec, cmd_depth_barrier, cmd_depth_barrier_to_attachment,
+    cmd_tex2d_barrier_transfer_to_shader_read, depth_attachment_ops, merge_tex2d_bindings,
+    validate_clear_depth, validate_texture_2d_upload,
 };
 use crate::resources::{VkBufferEntry, create_2d_image_and_mem, dev_handles};
 use crate::shaders::validate_spirv_words;
@@ -593,6 +594,7 @@ pub struct Maxwell3dPipelineKey {
     pub topology: Maxwell3dTopology,
     pub vertex_layout: Maxwell3dVertexLayout,
     pub depth_state: DepthState,
+    pub stencil_state: StencilState,
     pub blend_state: BlendState,
     pub rasterizer_state: RasterizerState,
 }
@@ -606,6 +608,7 @@ pub struct PipelineCompileRequest {
     pub topology: Maxwell3dTopology,
     pub vertex_layout: Maxwell3dVertexLayout,
     pub depth_state: DepthState,
+    pub stencil_state: StencilState,
     pub blend_state: BlendState,
     pub rasterizer_state: RasterizerState,
 }
@@ -622,6 +625,7 @@ pub struct Maxwell3dDrawDesc<'a> {
     pub viewport: Maxwell3dViewport,
     pub scissor: Maxwell3dScissor,
     pub depth_state: DepthState,
+    pub stencil_state: StencilState,
     pub blend_state: BlendState,
     pub rasterizer_state: RasterizerState,
 }
@@ -1012,6 +1016,7 @@ pub(crate) fn compute_pipeline_key(
     topology: Maxwell3dTopology,
     vertex_layout: &Maxwell3dVertexLayout,
     depth_state: DepthState,
+    stencil_state: StencilState,
     blend_state: BlendState,
     rasterizer_state: RasterizerState,
     device_limits: &Maxwell3dDeviceLimits,
@@ -1036,6 +1041,7 @@ pub(crate) fn compute_pipeline_key(
         topology,
         vertex_layout: vertex_layout.clone(),
         depth_state,
+        stencil_state: stencil_state.normalized_for_key(),
         blend_state: blend_state.normalized_for_key(),
         rasterizer_state,
     })
@@ -1055,6 +1061,7 @@ pub(crate) struct CompilePipelineInputs<'a> {
     pub(crate) topology: Maxwell3dTopology,
     pub(crate) vertex_layout: &'a Maxwell3dVertexLayout,
     pub(crate) depth_state: DepthState,
+    pub(crate) stencil_state: StencilState,
     pub(crate) blend_state: BlendState,
     pub(crate) rasterizer_state: RasterizerState,
     pub(crate) device_limits: &'a Maxwell3dDeviceLimits,
@@ -1185,6 +1192,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         inputs.topology,
         inputs.vertex_layout,
         inputs.depth_state,
+        inputs.stencil_state,
         inputs.blend_state,
         inputs.rasterizer_state,
     );
@@ -1239,6 +1247,7 @@ fn build_graphics_pipeline(
     topology: Maxwell3dTopology,
     vertex_layout: &Maxwell3dVertexLayout,
     depth_state: DepthState,
+    stencil_state: StencilState,
     blend_state: BlendState,
     rasterizer_state: RasterizerState,
 ) -> Res<vk::Pipeline> {
@@ -1296,7 +1305,9 @@ fn build_graphics_pipeline(
         .depth_write_enable(depth_state.write_enable)
         .depth_compare_op(depth_state.compare_op.to_vk())
         .depth_bounds_test_enable(false)
-        .stencil_test_enable(false);
+        .stencil_test_enable(stencil_state.enable)
+        .front(stencil_state.front.to_vk())
+        .back(stencil_state.back.to_vk());
     let blend_att = [blend_state.to_vk_attachment()];
     let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
     let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
@@ -1304,7 +1315,8 @@ fn build_graphics_pipeline(
     let color_fmts = [vk_format];
     let mut rendering = vk::PipelineRenderingCreateInfo::default()
         .color_attachment_formats(&color_fmts)
-        .depth_attachment_format(vk::Format::D32_SFLOAT);
+        .depth_attachment_format(vk::Format::D32_SFLOAT_S8_UINT)
+        .stencil_attachment_format(vk::Format::D32_SFLOAT_S8_UINT);
     let gp = vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
         .vertex_input_state(&vi)
@@ -1506,6 +1518,61 @@ fn validate_and_index_cbufs<'a>(
         }
     }
     Ok(provided)
+}
+
+fn record_draw_invocation(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    kind: DrawKind<'_>,
+    transient: &DrawTransient,
+) -> Res<()> {
+    match kind {
+        DrawKind::Arrays {
+            vertex_count,
+            instance_count,
+            first_vertex,
+            first_instance,
+        } => {
+            // SAFETY: Pipeline, viewport, scissor, descriptors, and VB are bound inside rendering.
+            unsafe {
+                dev.cmd_draw(
+                    cb,
+                    vertex_count,
+                    instance_count,
+                    first_vertex,
+                    first_instance,
+                );
+            }
+        }
+        DrawKind::Indexed {
+            index_type,
+            index_count,
+            instance_count,
+            first_index,
+            vertex_offset,
+            first_instance,
+            ..
+        } => {
+            let ib = transient
+                .ib
+                .as_ref()
+                .ok_or(E::RecorderStateViolation("missing_index_buffer"))?;
+            // SAFETY: `ib.buffer` belongs to `dev` and covers the validated index range.
+            unsafe { dev.cmd_bind_index_buffer(cb, ib.buffer, 0, index_type.to_vk()) };
+            // SAFETY: Pipeline, viewport, scissor, descriptors, VB, and IB are bound inside rendering.
+            unsafe {
+                dev.cmd_draw_indexed(
+                    cb,
+                    index_count,
+                    instance_count,
+                    first_index,
+                    vertex_offset,
+                    first_instance,
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn prepare_descriptors(
@@ -1874,6 +1941,7 @@ impl Maxwell3dVkSession {
         topology: Maxwell3dTopology,
         vertex_layout: &Maxwell3dVertexLayout,
         depth_state: DepthState,
+        stencil_state: StencilState,
         blend_state: BlendState,
         rasterizer_state: RasterizerState,
     ) -> Res<Arc<Maxwell3dVkPipeline>> {
@@ -1888,6 +1956,7 @@ impl Maxwell3dVkSession {
             topology,
             vertex_layout,
             depth_state,
+            stencil_state,
             blend_state,
             rasterizer_state,
         )
@@ -2156,8 +2225,14 @@ impl Maxwell3dVkSession {
             }
             buf
         };
-        let copy_res =
-            self.record_and_submit_depth_upload(image, old_layout, &staging, width, height);
+        let copy_res = self.record_and_submit_depth_stencil_upload(
+            image,
+            old_layout,
+            &staging,
+            width,
+            height,
+            DEPTH_LAYERS,
+        );
         if let Some(ctx) = self.context.as_ref() {
             staging.destroy(ctx);
         }
@@ -2169,13 +2244,59 @@ impl Maxwell3dVkSession {
         Ok(())
     }
 
-    fn record_and_submit_depth_upload(
+    /// Uploads raw tightly-packed `S8_UINT` stencil bytes (`width * height` bytes) into the
+    /// offscreen depth/stencil target so guest RAM remains the source of truth for stencil.
+    pub fn upload_stencil_target_u8(&mut self, bytes: &[u8]) -> Res<()> {
+        let (old_layout, image, width, height) = {
+            let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
+            (d.layout, d.image, d.width, d.height)
+        };
+        let expected_u64 = u64::from(width)
+            .checked_mul(u64::from(height))
+            .ok_or(E::RecorderStateViolation("stencil_upload_size_mismatch"))?;
+        let actual_u64 = u64::try_from(bytes.len())
+            .map_err(|_| E::RecorderStateViolation("stencil_upload_size_mismatch"))?;
+        if actual_u64 != expected_u64 {
+            return Err(E::RecorderStateViolation("stencil_upload_size_mismatch"));
+        }
+        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let staging = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let buf =
+                VkBufferEntry::create(ctx, expected_u64, BufUse::TRANSFER_SRC, host_flags, false)?;
+            if let Err(e) = buf.write_host(ctx, bytes) {
+                buf.destroy(ctx);
+                return Err(e);
+            }
+            buf
+        };
+        let copy_res = self.record_and_submit_depth_stencil_upload(
+            image,
+            old_layout,
+            &staging,
+            width,
+            height,
+            STENCIL_LAYERS,
+        );
+        if let Some(ctx) = self.context.as_ref() {
+            staging.destroy(ctx);
+        }
+        copy_res?;
+        if let Some(d) = self.depth_target.as_mut() {
+            d.layout = Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            d.stencil_initialized = true;
+        }
+        Ok(())
+    }
+
+    fn record_and_submit_depth_stencil_upload(
         &mut self,
         image: vk::Image,
         old_layout: Lay,
         staging: &VkBufferEntry,
         width: u32,
         height: u32,
+        layers: vk::ImageSubresourceLayers,
     ) -> Res<()> {
         let cb = self.begin_command_buffer()?;
         {
@@ -2183,13 +2304,13 @@ impl Maxwell3dVkSession {
             let (_, dev) = dev_handles(ctx)?;
             cmd_depth_barrier(dev, cb, image, old_layout, Lay::TRANSFER_DST_OPTIMAL)?;
             let copy = [vk::BufferImageCopy::default()
-                .image_subresource(DEPTH_LAYERS)
+                .image_subresource(layers)
                 .image_extent(vk::Extent3D {
                     width,
                     height,
                     depth: 1,
                 })];
-            // SAFETY: `staging.buffer` holds `width * height * 4` D32 bytes and `image` is in `TRANSFER_DST_OPTIMAL`.
+            // SAFETY: `staging.buffer` holds the exact aspect byte size and `image` is in `TRANSFER_DST_OPTIMAL`.
             unsafe {
                 dev.cmd_copy_buffer_to_image(
                     cb,
@@ -2210,7 +2331,7 @@ impl Maxwell3dVkSession {
         self.submit_and_wait(cb)
     }
 
-    /// Reads back the offscreen `D32_SFLOAT` depth target as tightly packed little-endian `f32`
+    /// Reads back the offscreen `D32_SFLOAT` depth aspect as tightly packed little-endian `f32`
     /// bytes (`width * height * 4`).
     pub fn readback_depth_f32(&mut self) -> Res<Vec<u8>> {
         let (old_layout, initialized, image, width, height) = {
@@ -2232,8 +2353,15 @@ impl Maxwell3dVkSession {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             VkBufferEntry::create(ctx, rb_u64, BufUse::TRANSFER_DST, host_flags, false)?
         };
-        let copy_res = self
-            .record_and_submit_depth_readback(image, old_layout, width, height, &staging, rb_u64);
+        let copy_res = self.record_and_submit_depth_stencil_readback(
+            image,
+            old_layout,
+            width,
+            height,
+            &staging,
+            rb_u64,
+            DEPTH_LAYERS,
+        );
         let read_res = match copy_res {
             Ok(()) => {
                 if let Some(d) = self.depth_target.as_mut() {
@@ -2250,7 +2378,57 @@ impl Maxwell3dVkSession {
         read_res
     }
 
-    fn record_and_submit_depth_readback(
+    /// Reads back the offscreen `S8_UINT` stencil aspect as tightly packed `u8` bytes
+    /// (`width * height`).
+    pub fn readback_stencil_u8(&mut self) -> Res<Vec<u8>> {
+        let (old_layout, initialized, image, width, height) = {
+            let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
+            (d.layout, d.stencil_initialized, d.image, d.width, d.height)
+        };
+        if !initialized {
+            return Err(E::RecorderStateViolation("readback_uninitialized_stencil"));
+        }
+        let rb_err = || E::ReadbackError(String::from("stencil_readback_size_overflow"));
+        let rb_u64 = u64::from(width)
+            .checked_mul(u64::from(height))
+            .ok_or_else(rb_err)?;
+        let rb_usize = usize::try_from(rb_u64).map_err(|_| rb_err())?;
+
+        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let staging = {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            VkBufferEntry::create(ctx, rb_u64, BufUse::TRANSFER_DST, host_flags, false)?
+        };
+        let copy_res = self.record_and_submit_depth_stencil_readback(
+            image,
+            old_layout,
+            width,
+            height,
+            &staging,
+            rb_u64,
+            STENCIL_LAYERS,
+        );
+        let read_res = match copy_res {
+            Ok(()) => {
+                if let Some(d) = self.depth_target.as_mut() {
+                    d.layout = Lay::TRANSFER_SRC_OPTIMAL;
+                }
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                staging.read_host(ctx, rb_usize)
+            }
+            Err(e) => Err(e),
+        };
+        if let Some(ctx) = self.context.as_ref() {
+            staging.destroy(ctx);
+        }
+        read_res
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper groups validated Vulkan image-to-buffer copy parameters"
+    )]
+    fn record_and_submit_depth_stencil_readback(
         &mut self,
         image: vk::Image,
         old_layout: Lay,
@@ -2258,6 +2436,7 @@ impl Maxwell3dVkSession {
         height: u32,
         staging: &VkBufferEntry,
         rb_u64: u64,
+        layers: vk::ImageSubresourceLayers,
     ) -> Res<()> {
         let cb = self.begin_command_buffer()?;
         {
@@ -2265,7 +2444,7 @@ impl Maxwell3dVkSession {
             let (_, dev) = dev_handles(ctx)?;
             cmd_depth_barrier(dev, cb, image, old_layout, Lay::TRANSFER_SRC_OPTIMAL)?;
             let copy = [vk::BufferImageCopy {
-                image_subresource: DEPTH_LAYERS,
+                image_subresource: layers,
                 image_extent: vk::Extent3D {
                     width,
                     height,
@@ -2284,7 +2463,7 @@ impl Maxwell3dVkSession {
                 );
             }
             let post_bar = [host_readback_buffer_barrier(staging.buffer, rb_u64)];
-            // SAFETY: `cb` is outside a render pass; makes depth transfer write visible to host read.
+            // SAFETY: `cb` is outside a render pass; makes depth/stencil transfer write visible to host read.
             unsafe {
                 dev.cmd_pipeline_barrier(
                     cb,
@@ -2300,11 +2479,12 @@ impl Maxwell3dVkSession {
         self.submit_and_wait(cb)
     }
 
-    /// Invalidates the offscreen D32 depth attachment so a reused session bound to a different
-    /// guest `ZETA` VA cannot read stale depth contents.
+    /// Invalidates the offscreen depth/stencil attachment so a reused session bound to a different
+    /// guest `ZETA` VA cannot read stale depth or stencil contents.
     pub fn invalidate_depth_target(&mut self) {
         if let Some(d) = self.depth_target.as_mut() {
             d.initialized = false;
+            d.stencil_initialized = false;
             d.layout = Lay::UNDEFINED;
         }
     }
@@ -2638,6 +2818,7 @@ impl Maxwell3dVkSession {
             desc.topology,
             desc.vertex_layout,
             desc.depth_state,
+            desc.stencil_state,
             desc.blend_state,
             desc.rasterizer_state,
         )?;
@@ -2666,12 +2847,21 @@ impl Maxwell3dVkSession {
         if !initialized {
             return Err(E::RecorderStateViolation("draw_uninitialized_target"));
         }
-        let (depth_old_layout, depth_initialized, depth_image, depth_view) = {
+        let (depth_old_layout, depth_initialized, stencil_initialized, depth_image, depth_view) = {
             let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
-            (d.layout, d.initialized, d.image, d.view)
+            (
+                d.layout,
+                d.initialized,
+                d.stencil_initialized,
+                d.image,
+                d.view,
+            )
         };
         if desc.depth_state.test_enable && !depth_initialized {
             return Err(E::RecorderStateViolation("draw_uninitialized_depth"));
+        }
+        if desc.stencil_state.enable && !stencil_initialized {
+            return Err(E::RecorderStateViolation("draw_uninitialized_stencil"));
         }
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let desc_set = {
@@ -2723,12 +2913,19 @@ impl Maxwell3dVkSession {
                 .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
                 .load_op(depth_load_op)
                 .store_op(depth_store_op);
+            let (stencil_load_op, stencil_store_op) = depth_attachment_ops(stencil_initialized);
+            let stencil_att = vk::RenderingAttachmentInfo::default()
+                .image_view(depth_view)
+                .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                .load_op(stencil_load_op)
+                .store_op(stencil_store_op);
             let area = vk::Rect2D::default().extent(vk::Extent2D { width, height });
             let info = vk::RenderingInfo::default()
                 .render_area(area)
                 .layer_count(1)
                 .color_attachments(&att)
-                .depth_attachment(&depth_att);
+                .depth_attachment(&depth_att)
+                .stencil_attachment(&stencil_att);
             // SAFETY: `dev` has `dynamicRendering` enabled and `view` is in `COLOR_ATTACHMENT_OPTIMAL`.
             unsafe { dev.cmd_begin_rendering(cb, &info) };
             // SAFETY: `cb` is inside dynamic rendering and `pipe.pipeline` belongs to `dev`.
@@ -2754,52 +2951,7 @@ impl Maxwell3dVkSession {
                 // SAFETY: `vb.buffer` belongs to `dev` and covers the validated vertex range for `binding`.
                 unsafe { dev.cmd_bind_vertex_buffers(cb, *binding, &[vb.buffer], &[0]) };
             }
-            match kind {
-                DrawKind::Arrays {
-                    vertex_count,
-                    instance_count,
-                    first_vertex,
-                    first_instance,
-                } => {
-                    // SAFETY: Pipeline, viewport, scissor, descriptors, and VB are bound inside rendering.
-                    unsafe {
-                        dev.cmd_draw(
-                            cb,
-                            vertex_count,
-                            instance_count,
-                            first_vertex,
-                            first_instance,
-                        );
-                    }
-                }
-                DrawKind::Indexed {
-                    index_type,
-                    index_count,
-                    instance_count,
-                    first_index,
-                    vertex_offset,
-                    first_instance,
-                    ..
-                } => {
-                    let ib = transient
-                        .ib
-                        .as_ref()
-                        .ok_or(E::RecorderStateViolation("missing_index_buffer"))?;
-                    // SAFETY: `ib.buffer` belongs to `dev` and covers the validated index range.
-                    unsafe { dev.cmd_bind_index_buffer(cb, ib.buffer, 0, index_type.to_vk()) };
-                    // SAFETY: Pipeline, viewport, scissor, descriptors, VB, and IB are bound inside rendering.
-                    unsafe {
-                        dev.cmd_draw_indexed(
-                            cb,
-                            index_count,
-                            instance_count,
-                            first_index,
-                            vertex_offset,
-                            first_instance,
-                        );
-                    }
-                }
-            }
+            record_draw_invocation(dev, cb, kind, transient)?;
             // SAFETY: Dynamic rendering pass was opened in this function.
             unsafe { dev.cmd_end_rendering(cb) };
         }
@@ -3032,7 +3184,7 @@ mod tests {
     use crate::maxwell_3d_state::{
         BlendFactor, BlendOp, CompareOp, CullMode, FrontFace, MAX_TEXTURE_2D_SLOTS,
         Maxwell3dAddressMode, Maxwell3dFilter, Maxwell3dSamplerConfig, Maxwell3dTexture2dUpload,
-        RasterizerState,
+        RasterizerState, StencilFaceState, StencilState,
     };
     use crate::{VkBackendError, VkHeadlessConfig, VkHeadlessContext};
 
@@ -3297,6 +3449,7 @@ mod tests {
                 viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
                 scissor: Maxwell3dScissor::full_target(16, 16),
                 depth_state: DepthState::default(),
+                stencil_state: StencilState::default(),
                 blend_state: BlendState::default(),
                 rasterizer_state: RasterizerState::default(),
             };
@@ -3349,6 +3502,7 @@ mod tests {
             viewport: Maxwell3dViewport::full_target(32, 32).unwrap(),
             scissor: Maxwell3dScissor::full_target(32, 32),
             depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -3420,6 +3574,7 @@ mod tests {
             viewport: Maxwell3dViewport::full_target(32, 32).unwrap(),
             scissor: Maxwell3dScissor::full_target(32, 32),
             depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -3469,6 +3624,7 @@ mod tests {
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -3509,6 +3665,7 @@ mod tests {
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -3559,6 +3716,7 @@ mod tests {
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -3659,6 +3817,7 @@ mod tests {
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: layout.clone(),
                 depth_state: DepthState::default(),
+                stencil_state: StencilState::default(),
                 blend_state: BlendState::default(),
                 rasterizer_state: RasterizerState::default(),
             })
@@ -3688,6 +3847,7 @@ mod tests {
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -3715,6 +3875,7 @@ mod tests {
             topology: Maxwell3dTopology::TriangleList,
             vertex_layout: layout.clone(),
             depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -3737,6 +3898,7 @@ mod tests {
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -3771,6 +3933,7 @@ mod tests {
                         topology: Maxwell3dTopology::TriangleList,
                         vertex_layout: layout.clone(),
                         depth_state: DepthState::default(),
+                        stencil_state: StencilState::default(),
                         blend_state: BlendState::default(),
                         rasterizer_state: RasterizerState::default(),
                     })
@@ -3790,6 +3953,7 @@ mod tests {
                     topology: Maxwell3dTopology::TriangleList,
                     vertex_layout: layout.clone(),
                     depth_state: DepthState::default(),
+                    stencil_state: StencilState::default(),
                     blend_state: BlendState::default(),
                     rasterizer_state: RasterizerState::default(),
                 })
@@ -3990,6 +4154,7 @@ mod tests {
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -4183,6 +4348,7 @@ mod tests {
                 viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
                 scissor: Maxwell3dScissor::full_target(16, 16),
                 depth_state: DepthState::default(),
+                stencil_state: StencilState::default(),
                 blend_state: BlendState::default(),
                 rasterizer_state: RasterizerState::default(),
             };
@@ -4219,6 +4385,7 @@ mod tests {
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -4360,6 +4527,7 @@ mod tests {
             viewport: Maxwell3dViewport::full_target(32, 32).unwrap(),
             scissor: Maxwell3dScissor::full_target(32, 32),
             depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -4665,6 +4833,7 @@ mod tests {
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -4709,6 +4878,7 @@ mod tests {
                 viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
                 scissor: Maxwell3dScissor::full_target(4, 4),
                 depth_state: DepthState::default(),
+                stencil_state: StencilState::default(),
                 blend_state: BlendState::default(),
                 rasterizer_state: RasterizerState::default(),
             };
@@ -4741,6 +4911,7 @@ mod tests {
                 viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
                 scissor: Maxwell3dScissor::full_target(4, 4),
                 depth_state: DepthState::default(),
+                stencil_state: StencilState::default(),
                 blend_state: BlendState::default(),
                 rasterizer_state: RasterizerState::default(),
             };
@@ -4802,6 +4973,7 @@ mod tests {
                     viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
                     scissor: Maxwell3dScissor::full_target(4, 4),
                     depth_state: DepthState::default(),
+                    stencil_state: StencilState::default(),
                     blend_state: BlendState::default(),
                     rasterizer_state: RasterizerState::default(),
                 };
@@ -4834,6 +5006,7 @@ mod tests {
                 viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
                 scissor: Maxwell3dScissor::full_target(4, 4),
                 depth_state: DepthState::default(),
+                stencil_state: StencilState::default(),
                 blend_state: BlendState::default(),
                 rasterizer_state: RasterizerState::default(),
             };
@@ -4869,6 +5042,7 @@ mod tests {
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: layout.clone(),
                 depth_state: DepthState::default(),
+                stencil_state: StencilState::default(),
                 blend_state: BlendState::default(),
                 rasterizer_state: RasterizerState::default(),
             })
@@ -4882,6 +5056,7 @@ mod tests {
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: layout.clone(),
                 depth_state: DepthState::default(),
+                stencil_state: StencilState::default(),
                 blend_state: BlendState::default(),
                 rasterizer_state: RasterizerState::default(),
             })
@@ -4901,6 +5076,7 @@ mod tests {
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -5026,6 +5202,7 @@ mod tests {
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -5069,6 +5246,7 @@ mod tests {
                 Maxwell3dTopology::TriangleList,
                 &layout,
                 DepthState::default(),
+                StencilState::default(),
                 BlendState::default(),
                 RasterizerState::default(),
             )
@@ -5129,6 +5307,7 @@ mod tests {
             viewport: Maxwell3dViewport::full_target(32, 32).unwrap(),
             scissor: Maxwell3dScissor::full_target(32, 32),
             depth_state: depth_less_write,
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -5300,6 +5479,7 @@ mod tests {
                 write_enable: true,
                 compare_op: CompareOp::Less,
             },
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -5328,6 +5508,7 @@ mod tests {
             viewport: Maxwell3dViewport::full_target(16, 16).unwrap(),
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -5357,6 +5538,7 @@ mod tests {
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
+            StencilState::default(),
             BlendState {
                 color_write_mask: 0x0F,
                 ..BlendState::default()
@@ -5373,6 +5555,7 @@ mod tests {
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
+            StencilState::default(),
             BlendState {
                 color_write_mask: 0xFF,
                 ..BlendState::default()
@@ -5389,6 +5572,7 @@ mod tests {
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
+            StencilState::default(),
             BlendState {
                 color_write_mask: 0x07,
                 ..BlendState::default()
@@ -5436,6 +5620,7 @@ mod tests {
                 write_enable: true,
                 compare_op: CompareOp::Less,
             },
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -5499,6 +5684,7 @@ mod tests {
                 write_enable: false,
                 compare_op: CompareOp::Less,
             },
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -5642,6 +5828,7 @@ mod tests {
             },
             scissor: Maxwell3dScissor::full_target(16, 16),
             depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -5743,6 +5930,7 @@ mod tests {
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
+            StencilState::default(),
             BlendState::default(),
             RasterizerState::default(),
             &limits,
@@ -5756,6 +5944,7 @@ mod tests {
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
+            StencilState::default(),
             BlendState::default(),
             RasterizerState::default(),
             &limits,
@@ -5769,6 +5958,7 @@ mod tests {
             Maxwell3dTopology::TriangleList,
             &layout,
             DepthState::default(),
+            StencilState::default(),
             BlendState::default(),
             RasterizerState::default(),
             &limits,
@@ -5785,6 +5975,7 @@ mod tests {
                 Maxwell3dTopology::TriangleList,
                 &layout,
                 DepthState::default(),
+                StencilState::default(),
                 BlendState::alpha_blend(),
                 RasterizerState::default(),
                 &limits,
@@ -5826,6 +6017,7 @@ mod tests {
                     Maxwell3dTopology::TriangleList,
                     &layout,
                     DepthState::default(),
+                    StencilState::default(),
                     bad_blend,
                     RasterizerState::default(),
                     &limits,
@@ -5845,6 +6037,7 @@ mod tests {
                 Maxwell3dTopology::TriangleList,
                 &layout,
                 DepthState::default(),
+                StencilState::default(),
                 BlendState {
                     enable: true,
                     src_color: BlendFactor::DstColor,
@@ -5923,6 +6116,7 @@ mod tests {
             viewport: Maxwell3dViewport::full_target(8, 8).unwrap(),
             scissor: Maxwell3dScissor::full_target(8, 8),
             depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -6156,6 +6350,7 @@ mod tests {
                 viewport: vp,
                 scissor: sc,
                 depth_state: DepthState::default(),
+                stencil_state: StencilState::default(),
                 blend_state: bad_blend,
                 rasterizer_state: RasterizerState::default(),
             };
@@ -6186,6 +6381,7 @@ mod tests {
                 viewport: vp,
                 scissor: sc,
                 depth_state: DepthState::default(),
+                stencil_state: StencilState::default(),
                 blend_state: ok_blend,
                 rasterizer_state: RasterizerState::default(),
             };
@@ -6204,6 +6400,7 @@ mod tests {
             viewport: vp,
             scissor: sc,
             depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
             blend_state: BlendState::alpha_blend(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -6254,6 +6451,7 @@ mod tests {
             viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
             scissor: Maxwell3dScissor::full_target(4, 4),
             depth_state: DepthState::default(),
+            stencil_state: StencilState::default(),
             blend_state: BlendState::default(),
             rasterizer_state: RasterizerState::default(),
         };
@@ -6286,6 +6484,7 @@ mod tests {
                 topology: Maxwell3dTopology::TriangleList,
                 vertex_layout: layout,
                 depth_state: DepthState::default(),
+                stencil_state: StencilState::default(),
                 blend_state: BlendState {
                     enable: true,
                     src_color: BlendFactor::DstAlpha,
@@ -6438,5 +6637,72 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn rtx_w14_upload_readback_stencil_u8_and_guards() {
+        let mut session = new_session(4, 4, PixelFormat::Rgba8Unorm);
+        assert_eq!(
+            session.readback_stencil_u8(),
+            Err(VkBackendError::RecorderStateViolation(
+                "readback_uninitialized_stencil"
+            ))
+        );
+        assert_eq!(
+            session.upload_stencil_target_u8(&[0u8; 15]),
+            Err(VkBackendError::RecorderStateViolation(
+                "stencil_upload_size_mismatch"
+            ))
+        );
+
+        session.clear_color([0.0, 0.0, 0.0, 1.0]).unwrap();
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(1.0, 0.0, 0.0, 1.0);
+        let layout = pos_only_layout();
+        let verts = fullscreen_triangle_verts();
+        let stencil_desc = Maxwell3dDrawDesc {
+            vs_bytecode: &vs,
+            fs_bytecode: &fs,
+            topology: Maxwell3dTopology::TriangleList,
+            vertex_layout: &layout,
+            vertex_buffers: &[(0, &verts)],
+            cbufs: &[],
+            viewport: Maxwell3dViewport::full_target(4, 4).unwrap(),
+            scissor: Maxwell3dScissor::full_target(4, 4),
+            depth_state: DepthState::default(),
+            stencil_state: StencilState {
+                enable: true,
+                front: StencilFaceState {
+                    compare_op: CompareOp::Equal,
+                    reference: 0x2A,
+                    ..StencilFaceState::default()
+                },
+                back: StencilFaceState::default(),
+            },
+            blend_state: BlendState::default(),
+            rasterizer_state: RasterizerState::default(),
+        };
+        assert_eq!(
+            session.draw_arrays(&stencil_desc, 3, 0),
+            Err(VkBackendError::RecorderStateViolation(
+                "draw_uninitialized_stencil"
+            ))
+        );
+
+        let stencil_in: Vec<u8> = (0u8..16).map(|i| i.wrapping_mul(11)).collect();
+        session.upload_stencil_target_u8(&stencil_in).unwrap();
+        assert_eq!(session.readback_stencil_u8().unwrap(), stencil_in);
+
+        session.invalidate_depth_target();
+        assert_eq!(
+            session.readback_stencil_u8(),
+            Err(VkBackendError::RecorderStateViolation(
+                "readback_uninitialized_stencil"
+            ))
+        );
+
+        let report = session.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
     }
 }

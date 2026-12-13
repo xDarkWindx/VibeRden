@@ -21,7 +21,7 @@ use crate::maxwell_3d::{
     Maxwell3dTopology, Maxwell3dVertexLayout, Maxwell3dVkPipeline, PipelineCompileRequest,
     compile_maxwell_pipeline_unlocked, compute_pipeline_key,
 };
-use crate::maxwell_3d_state::{BlendState, DepthState, RasterizerState};
+use crate::maxwell_3d_state::{BlendState, DepthState, RasterizerState, StencilState};
 
 type Res<T> = Result<T, E>;
 
@@ -177,6 +177,7 @@ impl PoolShared {
                     topology: job.req.topology,
                     vertex_layout: &job.req.vertex_layout,
                     depth_state: job.req.depth_state,
+                    stencil_state: job.req.stencil_state,
                     blend_state: job.req.blend_state,
                     rasterizer_state: job.req.rasterizer_state,
                     device_limits: &self.device_limits,
@@ -328,6 +329,7 @@ impl PipelineCompilePool {
             req.topology,
             &req.vertex_layout,
             req.depth_state,
+            req.stencil_state,
             req.blend_state,
             req.rasterizer_state,
             &self.shared.device_limits,
@@ -406,6 +408,7 @@ impl PipelineCompilePool {
         topology: Maxwell3dTopology,
         vertex_layout: &Maxwell3dVertexLayout,
         depth_state: DepthState,
+        stencil_state: StencilState,
         blend_state: BlendState,
         rasterizer_state: RasterizerState,
     ) -> Res<Arc<Maxwell3dVkPipeline>> {
@@ -421,6 +424,7 @@ impl PipelineCompilePool {
             topology,
             vertex_layout,
             depth_state,
+            stencil_state,
             blend_state,
             rasterizer_state,
             &self.shared.device_limits,
@@ -465,6 +469,7 @@ impl PipelineCompilePool {
                         topology,
                         vertex_layout,
                         depth_state,
+                        stencil_state,
                         blend_state,
                         rasterizer_state,
                         device_limits: &self.shared.device_limits,

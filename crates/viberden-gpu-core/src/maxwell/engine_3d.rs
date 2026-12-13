@@ -48,6 +48,12 @@ pub mod maxwell3d_reg {
     pub const FRAGMENT_BARRIER: u16 = 0x0378;
     /// `SCISSOR_TEST[0]` base (`0x0E00 / 4`), stride `4` words.
     pub const SCISSOR_BASE: u16 = 0x0380;
+    /// `STENCIL_BACK_REF` (`0x0F54 / 4`).
+    pub const STENCIL_BACK_REF: u16 = 0x03D5;
+    /// `STENCIL_BACK_MASK` (`0x0F58 / 4`, write mask).
+    pub const STENCIL_BACK_MASK: u16 = 0x03D6;
+    /// `STENCIL_BACK_FUNC_MASK` (`0x0F5C / 4`, compare mask).
+    pub const STENCIL_BACK_FUNC_MASK: u16 = 0x03D7;
     /// `TILED_CACHE_BARRIER` (`0x0F7C / 4`).
     pub const TILED_CACHE_BARRIER: u16 = 0x03DF;
     /// `COLOR_MASK_COMMON` (`0x0F90 / 4`).
@@ -86,6 +92,20 @@ pub mod maxwell3d_reg {
     pub const BLEND_ENABLE_BASE: u16 = 0x04D8;
     /// `STENCIL_ENABLE` (`0x1380 / 4`).
     pub const STENCIL_ENABLE: u16 = 0x04E0;
+    /// `STENCIL_FRONT_OP.fail` (`0x1384 / 4`).
+    pub const STENCIL_FRONT_OP_FAIL: u16 = 0x04E1;
+    /// `STENCIL_FRONT_OP.zfail` (`0x1388 / 4`).
+    pub const STENCIL_FRONT_OP_ZFAIL: u16 = 0x04E2;
+    /// `STENCIL_FRONT_OP.zpass` (`0x138C / 4`).
+    pub const STENCIL_FRONT_OP_ZPASS: u16 = 0x04E3;
+    /// `STENCIL_FRONT_OP.func` (`0x1390 / 4`).
+    pub const STENCIL_FRONT_OP_FUNC: u16 = 0x04E4;
+    /// `STENCIL_FRONT_REF` (`0x1394 / 4`).
+    pub const STENCIL_FRONT_REF: u16 = 0x04E5;
+    /// `STENCIL_FRONT_FUNC_MASK` (`0x1398 / 4`, compare mask).
+    pub const STENCIL_FRONT_FUNC_MASK: u16 = 0x04E6;
+    /// `STENCIL_FRONT_MASK` (`0x139C / 4`, write mask).
+    pub const STENCIL_FRONT_MASK: u16 = 0x04E7;
     /// `WINDOW_ORIGIN` (`0x13AC / 4`: bit 0 = `mode`, bit 4 = `flip_y`).
     pub const WINDOW_ORIGIN: u16 = 0x04EB;
     /// `GLOBAL_BASE_VERTEX_INDEX` (`0x1434 / 4`).
@@ -98,6 +118,16 @@ pub mod maxwell3d_reg {
     pub const TEX_SAMPLER_BASE: u16 = 0x0557;
     /// `TEX_HEADER` (TIC pool) base (`0x1574 / 4`: `addr_hi`, `addr_lo`, `limit`).
     pub const TEX_HEADER_BASE: u16 = 0x055D;
+    /// `STENCIL_TWO_SIDE_ENABLE` (`0x1594 / 4`, power-on default `1`).
+    pub const STENCIL_TWO_SIDE_ENABLE: u16 = 0x0565;
+    /// `STENCIL_BACK_OP.fail` (`0x1598 / 4`).
+    pub const STENCIL_BACK_OP_FAIL: u16 = 0x0566;
+    /// `STENCIL_BACK_OP.zfail` (`0x159C / 4`).
+    pub const STENCIL_BACK_OP_ZFAIL: u16 = 0x0567;
+    /// `STENCIL_BACK_OP.zpass` (`0x15A0 / 4`).
+    pub const STENCIL_BACK_OP_ZPASS: u16 = 0x0568;
+    /// `STENCIL_BACK_OP.func` (`0x15A4 / 4`).
+    pub const STENCIL_BACK_OP_FUNC: u16 = 0x0569;
     /// `FRAMEBUFFER_SRGB` (`0x15B8 / 4`, power-on default `1`).
     pub const FRAMEBUFFER_SRGB: u16 = 0x056E;
     /// `PROGRAM_REGION` base (`0x1608 / 4`: `addr_hi`, `addr_lo`).
@@ -402,6 +432,27 @@ pub struct Maxwell3dClearTargets {
     pub framebuffer_srgb: bool,
 }
 
+/// Per-face Maxwell 3D stencil operation, comparison, reference, and mask registers.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dStencilFaceState {
+    pub op_fail: u32,
+    pub op_zfail: u32,
+    pub op_zpass: u32,
+    pub func: u32,
+    pub reference: u32,
+    pub func_mask: u32,
+    pub write_mask: u32,
+}
+
+/// Complete Maxwell 3D stencil state (`STENCIL_ENABLE`, `STENCIL_TWO_SIDE_ENABLE`, front & back faces).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dStencilState {
+    pub enable: bool,
+    pub two_side_enable: bool,
+    pub front: Maxwell3dStencilFaceState,
+    pub back: Maxwell3dStencilFaceState,
+}
+
 /// Essential Maxwell 3D draw-time state snapshot for `deko3d` / `amberlith`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(
@@ -458,6 +509,8 @@ pub struct Maxwell3dDrawState {
     pub cull_face: u32,
     /// Whether stencil testing is enabled (`STENCIL_ENABLE`, `0x04E0`).
     pub stencil_enable: bool,
+    /// Complete front/back stencil test state (`STENCIL_*`).
+    pub stencil_state: Maxwell3dStencilState,
     /// Whether RT[0] color write mask is shared across all render targets (`COLOR_MASK_COMMON`, `0x03E4`).
     pub color_mask_common: bool,
     /// Constant buffer slot carrying bindless texture handles (`BINDLESS_TEXTURE_CONST_BUFFER_SLOT`, `0x0982`).
@@ -669,6 +722,24 @@ impl Maxwell3dEngine {
         regs.set_reset_default(maxwell3d_reg::FRAMEBUFFER_SRGB, 1);
         regs.set_reset_default(maxwell3d_reg::GL_FRONT_FACE, 0x0900);
         regs.set_reset_default(maxwell3d_reg::GL_CULL_FACE, 0x0405);
+        // Stencil power-on defaults (`Vibeden maxwell_3d.cpp:243-255`).
+        for r in [
+            maxwell3d_reg::STENCIL_FRONT_OP_FAIL,
+            maxwell3d_reg::STENCIL_FRONT_OP_ZFAIL,
+            maxwell3d_reg::STENCIL_FRONT_OP_ZPASS,
+            maxwell3d_reg::STENCIL_BACK_OP_FAIL,
+            maxwell3d_reg::STENCIL_BACK_OP_ZFAIL,
+            maxwell3d_reg::STENCIL_BACK_OP_ZPASS,
+        ] {
+            regs.set_reset_default(r, 1); // Keep_D3D
+        }
+        regs.set_reset_default(maxwell3d_reg::STENCIL_FRONT_OP_FUNC, 0x207); // Always_GL
+        regs.set_reset_default(maxwell3d_reg::STENCIL_BACK_OP_FUNC, 0x207); // Always_GL
+        regs.set_reset_default(maxwell3d_reg::STENCIL_FRONT_FUNC_MASK, 0xFFFF_FFFF);
+        regs.set_reset_default(maxwell3d_reg::STENCIL_FRONT_MASK, 0xFFFF_FFFF);
+        regs.set_reset_default(maxwell3d_reg::STENCIL_BACK_FUNC_MASK, 0xFFFF_FFFF);
+        regs.set_reset_default(maxwell3d_reg::STENCIL_BACK_MASK, 0xFFFF_FFFF);
+        regs.set_reset_default(maxwell3d_reg::STENCIL_TWO_SIDE_ENABLE, 1);
         Ok(Self {
             regs,
             mme: MaxwellMmeState::new(mme_limits)?,
@@ -1444,7 +1515,8 @@ impl Maxwell3dEngine {
         let cull_test_enable = self.regs.read(maxwell3d_reg::GL_CULL_TEST_ENABLED) != 0;
         let front_face = self.regs.read(maxwell3d_reg::GL_FRONT_FACE);
         let cull_face = self.regs.read(maxwell3d_reg::GL_CULL_FACE);
-        let stencil_enable = self.regs.read(maxwell3d_reg::STENCIL_ENABLE) != 0;
+        let stencil_state = self.decode_stencil_state();
+        let stencil_enable = stencil_state.enable;
         let color_mask_common = self.regs.read(maxwell3d_reg::COLOR_MASK_COMMON) != 0;
         let bindless_texture_cb_slot = self
             .regs
@@ -1476,6 +1548,7 @@ impl Maxwell3dEngine {
             front_face,
             cull_face,
             stencil_enable,
+            stencil_state,
             color_mask_common,
             bindless_texture_cb_slot,
             sampler_binding,
@@ -1483,6 +1556,39 @@ impl Maxwell3dEngine {
             surface_clip: self.decode_surface_clip(),
             framebuffer_srgb: self.regs.read(maxwell3d_reg::FRAMEBUFFER_SRGB) != 0,
         })
+    }
+
+    fn decode_stencil_state(&self) -> Maxwell3dStencilState {
+        let enable = self.regs.read(maxwell3d_reg::STENCIL_ENABLE) != 0;
+        let two_side_enable = self.regs.read(maxwell3d_reg::STENCIL_TWO_SIDE_ENABLE) != 0;
+        let front = Maxwell3dStencilFaceState {
+            op_fail: self.regs.read(maxwell3d_reg::STENCIL_FRONT_OP_FAIL),
+            op_zfail: self.regs.read(maxwell3d_reg::STENCIL_FRONT_OP_ZFAIL),
+            op_zpass: self.regs.read(maxwell3d_reg::STENCIL_FRONT_OP_ZPASS),
+            func: self.regs.read(maxwell3d_reg::STENCIL_FRONT_OP_FUNC),
+            reference: self.regs.read(maxwell3d_reg::STENCIL_FRONT_REF),
+            func_mask: self.regs.read(maxwell3d_reg::STENCIL_FRONT_FUNC_MASK),
+            write_mask: self.regs.read(maxwell3d_reg::STENCIL_FRONT_MASK),
+        };
+        let back = if two_side_enable {
+            Maxwell3dStencilFaceState {
+                op_fail: self.regs.read(maxwell3d_reg::STENCIL_BACK_OP_FAIL),
+                op_zfail: self.regs.read(maxwell3d_reg::STENCIL_BACK_OP_ZFAIL),
+                op_zpass: self.regs.read(maxwell3d_reg::STENCIL_BACK_OP_ZPASS),
+                func: self.regs.read(maxwell3d_reg::STENCIL_BACK_OP_FUNC),
+                reference: self.regs.read(maxwell3d_reg::STENCIL_BACK_REF),
+                func_mask: self.regs.read(maxwell3d_reg::STENCIL_BACK_FUNC_MASK),
+                write_mask: self.regs.read(maxwell3d_reg::STENCIL_BACK_MASK),
+            }
+        } else {
+            front
+        };
+        Maxwell3dStencilState {
+            enable,
+            two_side_enable,
+            front,
+            back,
+        }
     }
 
     fn decode_window_origin(&self) -> Maxwell3dWindowOrigin {
@@ -1846,9 +1952,9 @@ mod tests {
     use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, ImageHandle, WorkSeq};
 
     use super::{
-        Maxwell3dEngine, Maxwell3dOp, Maxwell3dOpKind, Maxwell3dSurfaceClip,
-        Maxwell3dSurfaceLayout, Maxwell3dWindowOrigin, Maxwell3dWindowOriginMode, low_u16,
-        maxwell3d_reg,
+        Maxwell3dEngine, Maxwell3dOp, Maxwell3dOpKind, Maxwell3dStencilFaceState,
+        Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout, Maxwell3dWindowOrigin,
+        Maxwell3dWindowOriginMode, low_u16, maxwell3d_reg,
     };
     use crate::{
         maxwell::{
@@ -3605,6 +3711,124 @@ mod tests {
                 ..
             }] if state.base_instance == 3
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn stencil_state_boot_defaults_and_two_side_decoding() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        for (m, v) in [
+            (maxwell3d_reg::RT_BASE, 0),
+            (maxwell3d_reg::RT_BASE + 1, 0x0010_0000),
+            (maxwell3d_reg::RT_BASE + 2, 16),
+            (maxwell3d_reg::RT_BASE + 3, 4),
+            (maxwell3d_reg::RT_BASE + 4, 0xD5),
+            (maxwell3d_reg::RT_BASE + 5, 1 << 12),
+            (maxwell3d_reg::RT_CONTROL, 1),
+            (maxwell3d_reg::DRAW_BEGIN, 4),
+            (maxwell3d_reg::VERTEX_BUFFER_COUNT, 3),
+        ] {
+            write_reg(&mut eng, m, v, &mut ops)?;
+        }
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let [
+            Maxwell3dOp {
+                kind: Maxwell3dOpKind::DrawArrays { state, .. },
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            return Err("expected DrawArrays".into());
+        };
+        assert!(!state.stencil_enable);
+        assert!(state.stencil_state.two_side_enable);
+        assert_eq!(state.stencil_state.front.op_fail, 1);
+        assert_eq!(state.stencil_state.front.func, 0x207);
+        assert_eq!(state.stencil_state.front.func_mask, 0xFFFF_FFFF);
+        assert_eq!(state.stencil_state.front.write_mask, 0xFFFF_FFFF);
+        assert_eq!(state.stencil_state.back, state.stencil_state.front);
+
+        // Configure distinct front & back stencil with two_side_enable = 1.
+        for (m, v) in [
+            (maxwell3d_reg::STENCIL_ENABLE, 1),
+            (maxwell3d_reg::STENCIL_FRONT_OP_FAIL, 0x1E00),
+            (maxwell3d_reg::STENCIL_FRONT_OP_ZFAIL, 0x1E02),
+            (maxwell3d_reg::STENCIL_FRONT_OP_ZPASS, 0x1E01),
+            (maxwell3d_reg::STENCIL_FRONT_OP_FUNC, 0x202),
+            (maxwell3d_reg::STENCIL_FRONT_REF, 0x5A),
+            (maxwell3d_reg::STENCIL_FRONT_FUNC_MASK, 0xF0),
+            (maxwell3d_reg::STENCIL_FRONT_MASK, 0x0F),
+            (maxwell3d_reg::STENCIL_BACK_OP_FAIL, 2),
+            (maxwell3d_reg::STENCIL_BACK_OP_ZFAIL, 6),
+            (maxwell3d_reg::STENCIL_BACK_OP_ZPASS, 8),
+            (maxwell3d_reg::STENCIL_BACK_OP_FUNC, 0x205),
+            (maxwell3d_reg::STENCIL_BACK_REF, 0x33),
+            (maxwell3d_reg::STENCIL_BACK_FUNC_MASK, 0x7F),
+            (maxwell3d_reg::STENCIL_BACK_MASK, 0xAA),
+        ] {
+            write_reg(&mut eng, m, v, &mut ops)?;
+        }
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let [
+            Maxwell3dOp {
+                kind: Maxwell3dOpKind::DrawArrays { state, .. },
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            return Err("expected DrawArrays".into());
+        };
+        assert!(state.stencil_enable);
+        assert!(state.stencil_state.two_side_enable);
+        assert_eq!(
+            state.stencil_state.front,
+            Maxwell3dStencilFaceState {
+                op_fail: 0x1E00,
+                op_zfail: 0x1E02,
+                op_zpass: 0x1E01,
+                func: 0x202,
+                reference: 0x5A,
+                func_mask: 0xF0,
+                write_mask: 0x0F,
+            }
+        );
+        assert_eq!(
+            state.stencil_state.back,
+            Maxwell3dStencilFaceState {
+                op_fail: 2,
+                op_zfail: 6,
+                op_zpass: 8,
+                func: 0x205,
+                reference: 0x33,
+                func_mask: 0x7F,
+                write_mask: 0xAA,
+            }
+        );
+
+        // Disabling STENCIL_TWO_SIDE_ENABLE mirrors front into back.
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::STENCIL_TWO_SIDE_ENABLE,
+            0,
+            &mut ops,
+        )?;
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let [
+            Maxwell3dOp {
+                kind: Maxwell3dOpKind::DrawArrays { state, .. },
+                ..
+            },
+        ] = ops.as_slice()
+        else {
+            return Err("expected DrawArrays".into());
+        };
+        assert!(!state.stencil_state.two_side_enable);
+        assert_eq!(state.stencil_state.back, state.stencil_state.front);
         Ok(())
     }
 

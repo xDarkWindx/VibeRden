@@ -23,8 +23,12 @@ type Res<T> = Result<T, E>;
 /// `<= 96` so bindings `texture_2d_descriptor_binding(stage, slot)` never collide across stages).
 pub const MAX_TEXTURE_2D_SLOTS: u32 = 32;
 
-const DEPTH_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
-    aspect_mask: vk::ImageAspectFlags::DEPTH,
+const DEPTH_STENCIL_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
+    aspect_mask: vk::ImageAspectFlags::from_raw(
+        vk::ImageAspectFlags::DEPTH
+            .as_raw()
+            .wrapping_add(vk::ImageAspectFlags::STENCIL.as_raw()),
+    ),
     base_mip_level: 0,
     level_count: 1,
     base_array_layer: 0,
@@ -33,6 +37,13 @@ const DEPTH_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
 
 pub(crate) const DEPTH_LAYERS: vk::ImageSubresourceLayers = vk::ImageSubresourceLayers {
     aspect_mask: vk::ImageAspectFlags::DEPTH,
+    mip_level: 0,
+    base_array_layer: 0,
+    layer_count: 1,
+};
+
+pub(crate) const STENCIL_LAYERS: vk::ImageSubresourceLayers = vk::ImageSubresourceLayers {
+    aspect_mask: vk::ImageAspectFlags::STENCIL,
     mip_level: 0,
     base_array_layer: 0,
     layer_count: 1,
@@ -116,6 +127,129 @@ impl CompareOp {
             Self::NotEqual => vk::CompareOp::NOT_EQUAL,
             Self::GreaterOrEqual => vk::CompareOp::GREATER_OR_EQUAL,
             Self::Always => vk::CompareOp::ALWAYS,
+        }
+    }
+}
+
+/// Stencil buffer update action for [`StencilFaceState`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StencilOp {
+    #[default]
+    Keep,
+    Zero,
+    Replace,
+    IncrementAndClamp,
+    DecrementAndClamp,
+    Invert,
+    IncrementAndWrap,
+    DecrementAndWrap,
+}
+
+impl StencilOp {
+    pub(crate) const fn to_vk(self) -> vk::StencilOp {
+        match self {
+            Self::Keep => vk::StencilOp::KEEP,
+            Self::Zero => vk::StencilOp::ZERO,
+            Self::Replace => vk::StencilOp::REPLACE,
+            Self::IncrementAndClamp => vk::StencilOp::INCREMENT_AND_CLAMP,
+            Self::DecrementAndClamp => vk::StencilOp::DECREMENT_AND_CLAMP,
+            Self::Invert => vk::StencilOp::INVERT,
+            Self::IncrementAndWrap => vk::StencilOp::INCREMENT_AND_WRAP,
+            Self::DecrementAndWrap => vk::StencilOp::DECREMENT_AND_WRAP,
+        }
+    }
+}
+
+/// Per-face stencil test and update state for [`StencilState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StencilFaceState {
+    pub fail_op: StencilOp,
+    pub pass_op: StencilOp,
+    pub depth_fail_op: StencilOp,
+    pub compare_op: CompareOp,
+    pub compare_mask: u32,
+    pub write_mask: u32,
+    pub reference: u32,
+}
+
+impl Default for StencilFaceState {
+    fn default() -> Self {
+        Self {
+            fail_op: StencilOp::Keep,
+            pass_op: StencilOp::Keep,
+            depth_fail_op: StencilOp::Keep,
+            compare_op: CompareOp::Always,
+            compare_mask: 0xFF,
+            write_mask: 0xFF,
+            reference: 0,
+        }
+    }
+}
+
+impl StencilFaceState {
+    #[must_use]
+    pub(crate) const fn normalized_for_key(self) -> Self {
+        Self {
+            compare_mask: self.compare_mask & 0xFF,
+            write_mask: self.write_mask & 0xFF,
+            reference: self.reference & 0xFF,
+            ..self
+        }
+    }
+
+    pub(crate) fn to_vk(self) -> vk::StencilOpState {
+        vk::StencilOpState::default()
+            .fail_op(self.fail_op.to_vk())
+            .pass_op(self.pass_op.to_vk())
+            .depth_fail_op(self.depth_fail_op.to_vk())
+            .compare_op(self.compare_op.to_vk())
+            .compare_mask(self.compare_mask & 0xFF)
+            .write_mask(self.write_mask & 0xFF)
+            .reference(self.reference & 0xFF)
+    }
+}
+
+/// Front/back stencil test pipeline state (enters [`crate::Maxwell3dPipelineKey`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StencilState {
+    pub enable: bool,
+    pub front: StencilFaceState,
+    pub back: StencilFaceState,
+}
+
+impl StencilState {
+    /// Canonicalizes stencil state for pipeline cache hashing (zeroes disabled face fields and
+    /// masks 8-bit compare/write/reference fields).
+    #[must_use]
+    pub(crate) const fn normalized_for_key(self) -> Self {
+        if self.enable {
+            Self {
+                enable: true,
+                front: self.front.normalized_for_key(),
+                back: self.back.normalized_for_key(),
+            }
+        } else {
+            Self {
+                enable: false,
+                front: StencilFaceState {
+                    fail_op: StencilOp::Keep,
+                    pass_op: StencilOp::Keep,
+                    depth_fail_op: StencilOp::Keep,
+                    compare_op: CompareOp::Always,
+                    compare_mask: 0xFF,
+                    write_mask: 0xFF,
+                    reference: 0,
+                },
+                back: StencilFaceState {
+                    fail_op: StencilOp::Keep,
+                    pass_op: StencilOp::Keep,
+                    depth_fail_op: StencilOp::Keep,
+                    compare_op: CompareOp::Always,
+                    compare_mask: 0xFF,
+                    write_mask: 0xFF,
+                    reference: 0,
+                },
+            }
         }
     }
 }
@@ -423,7 +557,7 @@ pub(crate) fn validate_clear_depth(depth: f32) -> Res<f32> {
     Ok(depth)
 }
 
-/// Offscreen `VK_FORMAT_D32_SFLOAT` depth attachment owned by [`crate::Maxwell3dVkSession`].
+/// Offscreen `VK_FORMAT_D32_SFLOAT_S8_UINT` depth/stencil attachment owned by [`crate::Maxwell3dVkSession`].
 pub(crate) struct MaxwellDepthTarget {
     pub(crate) image: vk::Image,
     pub(crate) memory: vk::DeviceMemory,
@@ -432,21 +566,38 @@ pub(crate) struct MaxwellDepthTarget {
     pub(crate) height: u32,
     pub(crate) layout: Lay,
     pub(crate) initialized: bool,
+    pub(crate) stencil_initialized: bool,
 }
 
 impl MaxwellDepthTarget {
     pub(crate) fn create(ctx: &VkHeadlessContext, width: u32, height: u32) -> Res<Self> {
+        let (h, _) = dev_handles(ctx)?;
+        // SAFETY: `h.instance` and `h.physical_device` are live Vulkan handles.
+        let props = unsafe {
+            h.instance.get_physical_device_format_properties(
+                h.physical_device,
+                vk::Format::D32_SFLOAT_S8_UINT,
+            )
+        };
+        let required = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
+            .bitor(vk::FormatFeatureFlags::TRANSFER_SRC)
+            .bitor(vk::FormatFeatureFlags::TRANSFER_DST);
+        if !props.optimal_tiling_features.contains(required) {
+            return Err(E::UnsupportedPacket(
+                "unsupported_maxwell_depth_stencil_vk_format",
+            ));
+        }
         let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
             .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
             .bitor(vk::ImageUsageFlags::TRANSFER_DST);
         let (image, memory) =
-            create_2d_image_and_mem(ctx, width, height, vk::Format::D32_SFLOAT, usage)?;
+            create_2d_image_and_mem(ctx, width, height, vk::Format::D32_SFLOAT_S8_UINT, usage)?;
         let (_, dev) = dev_handles(ctx)?;
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(vk::ImageViewType::TYPE_2D)
-            .format(vk::Format::D32_SFLOAT)
-            .subresource_range(DEPTH_RANGE);
+            .format(vk::Format::D32_SFLOAT_S8_UINT)
+            .subresource_range(DEPTH_STENCIL_RANGE);
         // SAFETY: `image` is bound to valid device memory on `dev`.
         let view = match unsafe { dev.create_image_view(&view_info, None) } {
             Ok(v) => v,
@@ -466,6 +617,7 @@ impl MaxwellDepthTarget {
             height,
             layout: Lay::UNDEFINED,
             initialized: false,
+            stencil_initialized: false,
         })
     }
 
@@ -539,7 +691,7 @@ pub(crate) fn cmd_depth_barrier(
         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .image(image)
-        .subresource_range(DEPTH_RANGE)];
+        .subresource_range(DEPTH_STENCIL_RANGE)];
     // SAFETY: `cb` is recording outside a render pass and `image` belongs to `dev`.
     unsafe {
         dev.cmd_pipeline_barrier(
@@ -1137,5 +1289,61 @@ mod tests {
                 front_face: FrontFace::CounterClockwise,
             }
         );
+    }
+
+    #[test]
+    fn stencil_op_face_and_key_normalization() {
+        use super::{StencilFaceState, StencilOp, StencilState};
+        for (op, vk_op) in [
+            (StencilOp::Keep, vk::StencilOp::KEEP),
+            (StencilOp::Zero, vk::StencilOp::ZERO),
+            (StencilOp::Replace, vk::StencilOp::REPLACE),
+            (
+                StencilOp::IncrementAndClamp,
+                vk::StencilOp::INCREMENT_AND_CLAMP,
+            ),
+            (
+                StencilOp::DecrementAndClamp,
+                vk::StencilOp::DECREMENT_AND_CLAMP,
+            ),
+            (StencilOp::Invert, vk::StencilOp::INVERT),
+            (
+                StencilOp::IncrementAndWrap,
+                vk::StencilOp::INCREMENT_AND_WRAP,
+            ),
+            (
+                StencilOp::DecrementAndWrap,
+                vk::StencilOp::DECREMENT_AND_WRAP,
+            ),
+        ] {
+            assert_eq!(op.to_vk(), vk_op);
+        }
+        let disabled_custom = StencilState {
+            enable: false,
+            front: StencilFaceState {
+                fail_op: StencilOp::Replace,
+                compare_mask: 0xFFFF,
+                write_mask: 0x1234,
+                reference: 0xABCD,
+                ..StencilFaceState::default()
+            },
+            back: StencilFaceState::default(),
+        };
+        assert_eq!(
+            disabled_custom.normalized_for_key(),
+            StencilState::default()
+        );
+        let enabled = StencilState {
+            enable: true,
+            ..disabled_custom
+        };
+        let norm = enabled.normalized_for_key();
+        assert_eq!(norm.front.compare_mask, 0xFF);
+        assert_eq!(norm.front.write_mask, 0x34);
+        assert_eq!(norm.front.reference, 0xCD);
+        let vk_f = enabled.front.to_vk();
+        assert_eq!(vk_f.compare_mask, 0xFF);
+        assert_eq!(vk_f.write_mask, 0x34);
+        assert_eq!(vk_f.reference, 0xCD);
     }
 }

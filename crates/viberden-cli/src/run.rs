@@ -8899,7 +8899,6 @@ mod tests {
     #[test]
     fn cli_maxwell_gpu_backend_rtx_e2e_nvhost_gpu_3d_clear_draw_and_fail_closed() {
         use std::sync::Arc;
-        use viberden_gpu_core::maxwell::maxwell3d_reg;
         use viberden_hos::ipc::IpcBridge;
         use viberden_hos::services::nvdrv::NvResult;
 
@@ -9022,53 +9021,76 @@ mod tests {
                 .hle
                 .read_bytes(GuestVAddr::new(rt_guest_va), &mut rt_pixels)
                 .unwrap();
-            let px_at = |x: usize, y: usize| -> [u8; 4] {
+            let px_at = |x: usize, y: usize| {
                 let off = (y * usize::try_from(w).unwrap() + x) * 4;
-                [
-                    rt_pixels[off],
-                    rt_pixels[off + 1],
-                    rt_pixels[off + 2],
-                    rt_pixels[off + 3],
-                ]
+                &rt_pixels[off..off + 4]
             };
             assert_eq!(px_at(2, 2), [0, 255, 0, 255]);
             assert_eq!(px_at(13, 13), [0, 0, 255, 255]);
 
-            // Fail-closed 1: base_instance != 0 -> NvResult::NotImplemented.
-            let mut pb_bi = Vec::new();
-            push_maxwell_one(&mut pb_bi, 0, maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, 1);
-            push_maxwell_one(&mut pb_bi, 0, maxwell3d_reg::DRAW_BEGIN, 4);
-            push_maxwell_one(&mut pb_bi, 0, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
-            push_maxwell_one(&mut pb_bi, 0, maxwell3d_reg::DRAW_END, 0);
-            assert_eq!(
-                client.submit_words(gpu_fd, pb2_guest_va, gpu_base + 0x4000, &pb_bi),
-                NvResult::NotImplemented.as_u32()
-            );
-
-            // Fail-closed 2: partial channel clear on non-UNORM8 format (0xD6 = RGBA8_SRGB, R-only)
-            // -> NvResult::NotImplemented.
-            let mut pb_fmt = Vec::new();
-            push_maxwell_one(&mut pb_fmt, 0, maxwell3d_reg::RT_BASE + 4, 0xD6);
-            push_maxwell_one(&mut pb_fmt, 0, maxwell3d_reg::CLEAR_SURFACE, 0x04);
-            assert_eq!(
-                client.submit_words(gpu_fd, pb2_guest_va, gpu_base + 0x4000, &pb_fmt),
-                NvResult::NotImplemented.as_u32()
-            );
-
-            // Fail-closed 3: invalid RT height (0) -> NvResult::BadValue.
-            let mut pb_bad_h = Vec::new();
-            push_maxwell_one(&mut pb_bad_h, 0, maxwell3d_reg::RT_BASE + 4, 0xD5);
-            push_maxwell_one(&mut pb_bad_h, 0, maxwell3d_reg::RT_BASE + 3, 0);
-            push_maxwell_one(&mut pb_bad_h, 0, maxwell3d_reg::CLEAR_SURFACE, 0x3C);
-            assert_eq!(
-                client.submit_words(gpu_fd, pb2_guest_va, gpu_base + 0x4000, &pb_bad_h),
-                NvResult::BadValue.as_u32()
-            );
-
+            assert_rtx_e2e_followup_submits(&mut client, gpu_fd, pb2_guest_va, gpu_base + 0x4000);
             assert_rtx_e2e_gpu_diag(&gpu_diag);
         }
 
         teardown_host_memory(&host).unwrap();
+    }
+
+    fn assert_rtx_e2e_followup_submits(
+        client: &mut NvDrvTestClient<'_, '_>,
+        gpu_fd: i32,
+        pb_guest_va: u64,
+        pb_gpu_va: u64,
+    ) {
+        use viberden_gpu_core::maxwell::maxwell3d_reg;
+        use viberden_hos::services::nvdrv::NvResult;
+
+        let mut pb = Vec::new();
+        let mut run_pb = |ops: &[(u16, u32)], expect: NvResult| {
+            pb.clear();
+            for &(m, v) in ops {
+                push_maxwell_one(&mut pb, 0, m, v);
+            }
+            assert_eq!(
+                client.submit_words(gpu_fd, pb_guest_va, pb_gpu_va, &pb),
+                expect.as_u32()
+            );
+        };
+        // Wave 13: base_instance != 0 succeeds; invalid GL_CULL_FACE, partial SRGB clear,
+        // and invalid RT height=0 fail closed.
+        run_pb(
+            &[
+                (maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, 1),
+                (maxwell3d_reg::DRAW_BEGIN, 4),
+                (maxwell3d_reg::VERTEX_BUFFER_COUNT, 3),
+                (maxwell3d_reg::DRAW_END, 0),
+            ],
+            NvResult::Success,
+        );
+        run_pb(
+            &[
+                (maxwell3d_reg::GL_CULL_TEST_ENABLED, 1),
+                (maxwell3d_reg::GL_CULL_FACE, 0x9999),
+                (maxwell3d_reg::DRAW_BEGIN, 4),
+                (maxwell3d_reg::VERTEX_BUFFER_COUNT, 3),
+                (maxwell3d_reg::DRAW_END, 0),
+            ],
+            NvResult::NotImplemented,
+        );
+        run_pb(
+            &[
+                (maxwell3d_reg::RT_BASE + 4, 0xD6),
+                (maxwell3d_reg::CLEAR_SURFACE, 0x04),
+            ],
+            NvResult::NotImplemented,
+        );
+        run_pb(
+            &[
+                (maxwell3d_reg::RT_BASE + 4, 0xD5),
+                (maxwell3d_reg::RT_BASE + 3, 0),
+                (maxwell3d_reg::CLEAR_SURFACE, 0x3C),
+            ],
+            NvResult::BadValue,
+        );
     }
 
     fn assert_rtx_e2e_gpu_diag(
@@ -9076,14 +9098,14 @@ mod tests {
     ) {
         let snap = super::snapshot_gpu_exec_diag(gpu_diag);
         assert_eq!(snap.vk_validation, cfg!(debug_assertions));
-        assert_eq!(snap.submits_ok, 1);
+        assert_eq!(snap.submits_ok, 2);
         assert_eq!(snap.clears_3d, 1);
-        assert_eq!(snap.draws_3d, 1);
+        assert_eq!(snap.draws_3d, 2);
         assert_eq!(snap.exec_errors_overflow, 0);
         assert_eq!(snap.exec_errors.len(), 3);
         assert_eq!(
             snap.exec_errors
-                .get("unsupported Maxwell GPU operation: maxwell3d_base_instance")
+                .get("unsupported Maxwell GPU operation: maxwell3d_cull_face")
                 .copied(),
             Some(1)
         );

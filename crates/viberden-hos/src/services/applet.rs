@@ -94,6 +94,9 @@ pub struct AppletState {
     pub notifications: AppletNotificationFlags,
     /// Focus-handling flags persisted by `ISelfController::SetFocusHandlingMode`.
     pub focus_handling: FocusHandlingMode,
+    /// Whether suspending when out of focus is enabled
+    /// (`ISelfController::SetOutOfFocusSuspendingEnabled`).
+    pub out_of_focus_suspending_enabled: bool,
     /// Set to `true` by `IWindowController::AcquireForegroundRights`.
     pub foreground_rights_acquired: bool,
     /// Set to `true` by `IApplicationFunctions::NotifyRunning`.
@@ -119,6 +122,7 @@ impl AppletState {
             focus_state: FocusState::InFocus,
             notifications: AppletNotificationFlags::default(),
             focus_handling: FocusHandlingMode::default(),
+            out_of_focus_suspending_enabled: false,
             foreground_rights_acquired: false,
             running_notified: false,
             message_queue: VecDeque::new(),
@@ -247,6 +251,11 @@ pub const SELF_CONTROLLER_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 13,
         name: "SetFocusHandlingMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 16,
+        name: "SetOutOfFocusSuspendingEnabled",
         status: ServiceCmdStatus::Implemented,
     },
 ];
@@ -672,6 +681,16 @@ impl ServiceHandler for SelfController {
                 };
                 IpcResponse::ok()
             }
+            16 => {
+                let Some(&enabled) = req.raw_in.first() else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.out_of_focus_suspending_enabled = enabled != 0;
+                IpcResponse::ok()
+            }
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -818,19 +837,196 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
 #[cfg(test)]
 #[expect(
     clippy::too_many_lines,
-    reason = "applet tests exercise full libnx appletInitialize sequence and KEvent lifecycle"
+    clippy::arithmetic_side_effects,
+    reason = "applet tests exercise full libnx appletInitialize sequence, domain framing, and KEvent lifecycle"
 )]
 mod tests {
     use viberden_hw_spec::PlatformFacts;
 
     use super::*;
     use crate::handle_table::PSEUDO_HANDLE_CURRENT_PROCESS;
+    use crate::ipc::wire::{
+        BufferCFlags, CMIF_IN_MAGIC, CMIF_OUT_MAGIC, CMIF_PADDING_WORDS, CmifDomainCommand,
+        CmifDomainInHeader, CmifInHeader, CommandHeader, CommandType, IPC_BUFFER_SIZE,
+    };
     use crate::ipc::{IpcBridge, IpcRouter};
     use crate::kernel_objects::KObject;
+    use crate::services::stubs::{ApmManager, ApmState};
     use crate::services::test_harness::{
-        MockGuestMem, build_cmif_req, make_kernel, open_direct_session, resolve_move_session,
-        send_cmif,
+        MockGuestMem, TLS_VA, build_cmif_req, make_kernel, open_direct_session, send_cmif,
     };
+    use crate::svc::KernelState;
+
+    struct DecodedDomainResp {
+        result: ResultCode,
+        raw_out: Vec<u8>,
+        copy_handles: Vec<u32>,
+        domain_out_ids: Vec<u32>,
+    }
+
+    fn write_word(buf: &mut [u8], word_idx: usize, val: u32) {
+        let off = word_idx * 4;
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn read_word(buf: &[u8], word_idx: usize) -> u32 {
+        let off = word_idx * 4;
+        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    }
+
+    fn build_control_req(cmd_id: u32) -> [u8; IPC_BUFFER_SIZE] {
+        let mut buf = [0u8; IPC_BUFFER_SIZE];
+        let unaligned = 2usize;
+        let aligned = 4usize;
+        let sfci = CmifInHeader {
+            magic: CMIF_IN_MAGIC,
+            version: 0,
+            cmd_id,
+            token: 0,
+        }
+        .encode();
+        buf[aligned * 4..aligned * 4 + 16].copy_from_slice(&sfci);
+        let cur = aligned + 4;
+        let data_words = u16::try_from(cur - unaligned).expect("data_words");
+        let hdr = CommandHeader {
+            command_type: CommandType::Control,
+            num_buf_x: 0,
+            num_buf_a: 0,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words,
+            c_descriptor_flags: BufferCFlags::Disabled,
+            enable_handle_descriptor: false,
+        }
+        .encode();
+        write_word(&mut buf, 0, hdr[0]);
+        write_word(&mut buf, 1, hdr[1]);
+        buf
+    }
+
+    fn build_domain_req(
+        send_pid: bool,
+        copy_handles: &[u32],
+        domain_cmd: CmifDomainCommand,
+        object_id: u32,
+        cmd_id: u32,
+        raw_in: &[u8],
+    ) -> [u8; IPC_BUFFER_SIZE] {
+        let mut buf = [0u8; IPC_BUFFER_SIZE];
+        let has_hd = send_pid || !copy_handles.is_empty();
+        let mut w = 2usize;
+        if has_hd {
+            let copy_n = u32::try_from(copy_handles.len()).expect("copy_count");
+            write_word(&mut buf, w, u32::from(send_pid) | (copy_n << 1));
+            w += 1;
+            if send_pid {
+                write_word(&mut buf, w, 0);
+                write_word(&mut buf, w + 1, 0);
+                w += 2;
+            }
+            for &ch in copy_handles {
+                write_word(&mut buf, w, ch);
+                w += 1;
+            }
+        }
+        let unaligned = w;
+        let aligned = (unaligned + 3) & !3;
+        let mut cur = aligned;
+        let payload_size = if domain_cmd == CmifDomainCommand::SendMessage {
+            u16::try_from(16 + raw_in.len()).expect("payload_size")
+        } else {
+            0
+        };
+        let dh = CmifDomainInHeader {
+            command: domain_cmd,
+            input_object_count: 0,
+            data_payload_size: payload_size,
+            object_id,
+        }
+        .encode();
+        buf[cur * 4..cur * 4 + 16].copy_from_slice(&dh);
+        cur += 4;
+        if domain_cmd == CmifDomainCommand::SendMessage {
+            let sfci = CmifInHeader {
+                magic: CMIF_IN_MAGIC,
+                version: 0,
+                cmd_id,
+                token: 0,
+            }
+            .encode();
+            buf[cur * 4..cur * 4 + 16].copy_from_slice(&sfci);
+            cur += 4;
+            buf[cur * 4..cur * 4 + raw_in.len()].copy_from_slice(raw_in);
+            cur += raw_in.len().div_ceil(4);
+        }
+        let data_words = u16::try_from(cur - unaligned).expect("data_words");
+        let hdr = CommandHeader {
+            command_type: CommandType::Request,
+            num_buf_x: 0,
+            num_buf_a: 0,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words,
+            c_descriptor_flags: BufferCFlags::Disabled,
+            enable_handle_descriptor: has_hd,
+        }
+        .encode();
+        write_word(&mut buf, 0, hdr[0]);
+        write_word(&mut buf, 1, hdr[1]);
+        buf
+    }
+
+    fn send_domain(
+        router: &mut IpcRouter,
+        kernel: &mut KernelState,
+        caller: KernelObjectHandle,
+        session: KernelObjectHandle,
+        mem: &mut MockGuestMem,
+        frame: &[u8; IPC_BUFFER_SIZE],
+    ) -> DecodedDomainResp {
+        mem.write_raw(TLS_VA.get(), frame);
+        let svc_rc = router.execute_sync_request(kernel, caller, TLS_VA, session, mem);
+        assert_eq!(svc_rc, ResultCode::SUCCESS);
+        let buf = mem.read_raw(TLS_VA.get(), IPC_BUFFER_SIZE);
+        let hdr = CommandHeader::decode(read_word(&buf, 0), read_word(&buf, 1)).expect("hdr");
+        let mut w = 2usize;
+        let mut copy_handles = Vec::new();
+        if hdr.enable_handle_descriptor {
+            let hw = read_word(&buf, w);
+            w += 1;
+            let send_pid = (hw & 1) != 0;
+            let num_copy = usize::try_from((hw >> 1) & 0xF).expect("num_copy");
+            let num_move = usize::try_from((hw >> 5) & 0xF).expect("num_move");
+            if send_pid {
+                w += 2;
+            }
+            for _ in 0..num_copy {
+                copy_handles.push(read_word(&buf, w));
+                w += 1;
+            }
+            w += num_move;
+        }
+        let aligned = (w + 3) & !3;
+        let num_dom_out = usize::try_from(read_word(&buf, aligned)).expect("num_dom_out");
+        let sfco_word = aligned + 4;
+        assert_eq!(read_word(&buf, sfco_word), CMIF_OUT_MAGIC);
+        let result = ResultCode::from_raw(read_word(&buf, sfco_word + 2));
+        let raw_start_word = sfco_word + 4;
+        let pre_pad = aligned - w;
+        let post_pad = CMIF_PADDING_WORDS - pre_pad;
+        let raw_end_word = w + usize::from(hdr.data_words) - post_pad - num_dom_out;
+        let raw_out = buf[raw_start_word * 4..raw_end_word * 4].to_vec();
+        let mut domain_out_ids = Vec::with_capacity(num_dom_out);
+        for i in 0..num_dom_out {
+            domain_out_ids.push(read_word(&buf, raw_end_word + i));
+        }
+        DecodedDomainResp {
+            result,
+            raw_out,
+            copy_handles,
+            domain_out_ids,
+        }
+    }
 
     #[test]
     fn applet_oe_and_ae_full_libnx_init_and_owned_event_lifecycle() {
@@ -839,6 +1035,13 @@ mod tests {
         let state = Arc::new(Mutex::new(AppletState::new()));
         let oe_state = Arc::clone(&state);
         let ae_state = Arc::clone(&state);
+        let apm_state = Arc::new(Mutex::new(ApmState::new()));
+        router
+            .registry_mut()
+            .register("apm", move || {
+                Box::new(ApmManager::with_state(Arc::clone(&apm_state)))
+            })
+            .expect("register apm");
         router
             .registry_mut()
             .register("appletOE", move || {
@@ -853,14 +1056,47 @@ mod tests {
                 )))
             })
             .expect("register appletAE");
+        let (_gh_apm, apm_sess) = open_direct_session(&mut kernel, &mut router, "apm");
         let (_gh_oe, oe_sess) = open_direct_session(&mut kernel, &mut router, "appletOE");
         let (_gh_ae, ae_sess) = open_direct_session(&mut kernel, &mut router, "appletAE");
         let mut mem = MockGuestMem::new();
 
+        // 1. Exact literal libnx Application init: apm::OpenSession (cmd 0).
+        let apm_open = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            apm_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        assert_eq!(apm_open.result, ResultCode::SUCCESS);
+        assert_eq!(apm_open.move_handles.len(), 1);
+
+        // 2. appletOE + ConvertToDomain (Control cmd 0 -> domain object ID 1).
+        let conv_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            oe_sess,
+            &mut mem,
+            &build_control_req(0),
+        );
+        assert_eq!(conv_resp.result, ResultCode::SUCCESS);
+        let oe_obj_id = u32::from_le_bytes(conv_resp.raw_out[..4].try_into().expect("u32"));
+        assert_eq!(oe_obj_id, 1);
+
         // OpenApplicationProxy (0) requires send_pid + CurrentProcess copy handle.
-        let bad_req = build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]);
+        let bad_req = build_domain_req(
+            false,
+            &[],
+            CmifDomainCommand::SendMessage,
+            oe_obj_id,
+            0,
+            &[],
+        );
         assert_eq!(
-            send_cmif(
+            send_domain(
                 &mut router,
                 &mut kernel,
                 caller,
@@ -872,83 +1108,120 @@ mod tests {
             ResultCode::KERNEL_INVALID_ARGUMENT
         );
 
-        let open_req = build_cmif_req(
-            true,
-            &[PSEUDO_HANDLE_CURRENT_PROCESS],
-            &[],
-            &[],
-            &[],
-            &[],
-            0,
-            &[0u8; 8],
-        );
-        let resp = send_cmif(
+        // 3. appletOE::OpenApplicationProxy (cmd 0) with PID + CUR_PROCESS_HANDLE.
+        let open_resp = send_domain(
             &mut router,
             &mut kernel,
             caller,
             oe_sess,
             &mut mem,
-            &open_req,
+            &build_domain_req(
+                true,
+                &[PSEUDO_HANDLE_CURRENT_PROCESS],
+                CmifDomainCommand::SendMessage,
+                oe_obj_id,
+                0,
+                &[0u8; 8],
+            ),
         );
-        assert_eq!(resp.result, ResultCode::SUCCESS);
-        let proxy = resolve_move_session(&kernel, resp.move_handles[0]);
+        assert_eq!(open_resp.result, ResultCode::SUCCESS);
+        let proxy_id = open_resp.domain_out_ids[0];
 
-        // appletAE OpenLibraryAppletProxy (201) also returns a working IApplicationProxy.
-        let ae_req = build_cmif_req(
-            true,
-            &[PSEUDO_HANDLE_CURRENT_PROCESS],
-            &[],
-            &[],
-            &[],
-            &[],
-            201,
-            &[0u8; 8],
-        );
-        let ae_resp = send_cmif(&mut router, &mut kernel, caller, ae_sess, &mut mem, &ae_req);
-        assert_eq!(ae_resp.result, ResultCode::SUCCESS);
+        // 4. IApplicationProxy Get* 20/11/0/1/2 in exact libnx order.
+        let mut get_sub = |cmd_id: u32| -> u32 {
+            let r = send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                oe_sess,
+                &mut mem,
+                &build_domain_req(
+                    false,
+                    &[],
+                    CmifDomainCommand::SendMessage,
+                    proxy_id,
+                    cmd_id,
+                    &[],
+                ),
+            );
+            assert_eq!(r.result, ResultCode::SUCCESS);
+            r.domain_out_ids[0]
+        };
+        let af_id = get_sub(20);
+        let lac_id = get_sub(11);
+        let csg_id = get_sub(0);
+        let sc_id = get_sub(1);
+        let wc_id = get_sub(2);
 
-        // IApplicationProxy -> GetCommonStateGetter (0), GetSelfController (1),
-        // GetWindowController (2), GetApplicationFunctions (20).
-        let r_csg = send_cmif(
+        // 5. IWindowController::GetAppletResourceUserId (1) -> DEFAULT_SESSION_ARUID.
+        let aruid_resp = send_domain(
             &mut router,
             &mut kernel,
             caller,
-            proxy,
+            oe_sess,
             &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+            &build_domain_req(false, &[], CmifDomainCommand::SendMessage, wc_id, 1, &[]),
         );
-        let csg = resolve_move_session(&kernel, r_csg.move_handles[0]);
-        let r_sc = send_cmif(
-            &mut router,
-            &mut kernel,
-            caller,
-            proxy,
-            &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+        assert_eq!(aruid_resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            u64::from_le_bytes(aruid_resp.raw_out[..8].try_into().expect("u64")),
+            DEFAULT_SESSION_ARUID
         );
-        let sc = resolve_move_session(&kernel, r_sc.move_handles[0]);
-        let win_resp = send_cmif(
-            &mut router,
-            &mut kernel,
-            caller,
-            proxy,
-            &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
-        );
-        let wc = resolve_move_session(&kernel, win_resp.move_handles[0]);
-        let r_af = send_cmif(
-            &mut router,
-            &mut kernel,
-            caller,
-            proxy,
-            &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 20, &[]),
-        );
-        let af = resolve_move_session(&kernel, r_af.move_handles[0]);
 
-        // ICommonStateGetter::GetEventHandle (0) -> persistent owned KEvent (signaled=false).
-        let ev_req = build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]);
-        let ev1 = send_cmif(&mut router, &mut kernel, caller, csg, &mut mem, &ev_req);
+        // 6. IApplicationProxy Get* 3/4/1000 in exact libnx order.
+        let audio_id = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            oe_sess,
+            &mut mem,
+            &build_domain_req(false, &[], CmifDomainCommand::SendMessage, proxy_id, 3, &[]),
+        )
+        .domain_out_ids[0];
+        let disp_id = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            oe_sess,
+            &mut mem,
+            &build_domain_req(false, &[], CmifDomainCommand::SendMessage, proxy_id, 4, &[]),
+        )
+        .domain_out_ids[0];
+        let dbg_id = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            oe_sess,
+            &mut mem,
+            &build_domain_req(
+                false,
+                &[],
+                CmifDomainCommand::SendMessage,
+                proxy_id,
+                1000,
+                &[],
+            ),
+        )
+        .domain_out_ids[0];
+
+        // 7. ISelfController cmd 91 (GetAccumulatedSuspendedTickChangedEvent: unimplemented gap,
+        //    ignored by libnx on older/stubbed paths).
+        assert_eq!(
+            send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                oe_sess,
+                &mut mem,
+                &build_domain_req(false, &[], CmifDomainCommand::SendMessage, sc_id, 91, &[]),
+            )
+            .result,
+            ResultCode::KERNEL_NOT_IMPLEMENTED
+        );
+
+        // 8. ICommonStateGetter::GetEventHandle (0) -> persistent owned KEvent (signaled=false).
+        let ev_req = build_domain_req(false, &[], CmifDomainCommand::SendMessage, csg_id, 0, &[]);
+        let ev1 = send_domain(&mut router, &mut kernel, caller, oe_sess, &mut mem, &ev_req);
         assert_eq!(ev1.result, ResultCode::SUCCESS);
         assert_eq!(ev1.copy_handles.len(), 1);
         let gh1 = ev1.copy_handles[0];
@@ -968,7 +1241,7 @@ mod tests {
             None,
         );
         assert!(kernel.objects().get(ev_obj1).is_ok());
-        let ev2 = send_cmif(&mut router, &mut kernel, caller, csg, &mut mem, &ev_req);
+        let ev2 = send_domain(&mut router, &mut kernel, caller, oe_sess, &mut mem, &ev_req);
         assert_eq!(ev2.result, ResultCode::SUCCESS);
         let gh2 = ev2.copy_handles[0];
         let ev_obj2 = match kernel.handle_table().resolve(gh2).expect("resolve") {
@@ -977,126 +1250,179 @@ mod tests {
         };
         assert_eq!(ev_obj1, ev_obj2);
 
-        // ReceiveMessage (1) empty -> AM_NO_MESSAGES; GetOperationMode (5) -> 0;
-        // GetPerformanceMode (6) -> 0; GetCurrentFocusState (9) -> 1.
+        // 9. ICommonStateGetter::GetCurrentFocusState (9) -> InFocus (1).
+        let focus = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            oe_sess,
+            &mut mem,
+            &build_domain_req(false, &[], CmifDomainCommand::SendMessage, csg_id, 9, &[]),
+        );
+        assert_eq!(focus.result, ResultCode::SUCCESS);
+        assert_eq!(focus.raw_out[0], FocusState::InFocus as u8);
+
+        // 10. IWindowController::AcquireForegroundRights (10).
         assert_eq!(
-            send_cmif(
+            send_domain(
                 &mut router,
                 &mut kernel,
                 caller,
-                csg,
+                oe_sess,
                 &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+                &build_domain_req(false, &[], CmifDomainCommand::SendMessage, wc_id, 10, &[]),
             )
             .result,
-            ResultCode::AM_NO_MESSAGES
+            ResultCode::SUCCESS
         );
-        let op = send_cmif(
+
+        // 11. ISelfController::SetFocusHandlingMode (13) and SetOutOfFocusSuspendingEnabled (16).
+        assert_eq!(
+            send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                oe_sess,
+                &mut mem,
+                &build_domain_req(
+                    false,
+                    &[],
+                    CmifDomainCommand::SendMessage,
+                    sc_id,
+                    13,
+                    &[1, 0, 1],
+                ),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert!(!state.lock().expect("lock").out_of_focus_suspending_enabled);
+        assert_eq!(
+            send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                oe_sess,
+                &mut mem,
+                &build_domain_req(false, &[], CmifDomainCommand::SendMessage, sc_id, 16, &[]),
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+        assert_eq!(
+            send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                oe_sess,
+                &mut mem,
+                &build_domain_req(false, &[], CmifDomainCommand::SendMessage, sc_id, 16, &[1]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert!(state.lock().expect("lock").out_of_focus_suspending_enabled);
+        assert_eq!(
+            send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                oe_sess,
+                &mut mem,
+                &build_domain_req(false, &[], CmifDomainCommand::SendMessage, sc_id, 16, &[0]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert!(!state.lock().expect("lock").out_of_focus_suspending_enabled);
+        assert_eq!(
+            send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                oe_sess,
+                &mut mem,
+                &build_domain_req(false, &[], CmifDomainCommand::SendMessage, sc_id, 16, &[1]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        // 12. IApplicationFunctions::NotifyRunning (40) -> true (1).
+        let notify_resp = send_domain(
             &mut router,
             &mut kernel,
             caller,
-            csg,
+            oe_sess,
             &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 5, &[]),
+            &build_domain_req(false, &[], CmifDomainCommand::SendMessage, af_id, 40, &[]),
         );
+        assert_eq!(notify_resp.result, ResultCode::SUCCESS);
+        assert_eq!(notify_resp.raw_out[0], 1);
+
+        // 13. ICommonStateGetter::GetOperationMode (5) -> Handheld (0),
+        //     GetPerformanceMode (6) -> Normal (0), ReceiveMessage (1) -> AM_NO_MESSAGES.
+        let op = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            oe_sess,
+            &mut mem,
+            &build_domain_req(false, &[], CmifDomainCommand::SendMessage, csg_id, 5, &[]),
+        );
+        assert_eq!(op.result, ResultCode::SUCCESS);
         assert_eq!(op.raw_out[0], OperationMode::Handheld as u8);
-        let perf = send_cmif(
+        let perf = send_domain(
             &mut router,
             &mut kernel,
             caller,
-            csg,
+            oe_sess,
             &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 6, &[]),
+            &build_domain_req(false, &[], CmifDomainCommand::SendMessage, csg_id, 6, &[]),
         );
+        assert_eq!(perf.result, ResultCode::SUCCESS);
         assert_eq!(
             i32::from_le_bytes(perf.raw_out[..4].try_into().expect("i32")),
             AppletPerformanceMode::Normal as i32
         );
-        let focus = send_cmif(
-            &mut router,
-            &mut kernel,
-            caller,
-            csg,
-            &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 9, &[]),
-        );
-        assert_eq!(focus.raw_out[0], FocusState::InFocus as u8);
-
-        // ISelfController cmds 11, 12, 13 persist flags.
         assert_eq!(
-            send_cmif(
+            send_domain(
                 &mut router,
                 &mut kernel,
                 caller,
-                sc,
+                oe_sess,
                 &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 11, &[1]),
+                &build_domain_req(false, &[], CmifDomainCommand::SendMessage, csg_id, 1, &[]),
             )
             .result,
-            ResultCode::SUCCESS
-        );
-        assert_eq!(
-            send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                sc,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 12, &[1]),
-            )
-            .result,
-            ResultCode::SUCCESS
-        );
-        assert_eq!(
-            send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                sc,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 13, &[1, 0, 1]),
-            )
-            .result,
-            ResultCode::SUCCESS
+            ResultCode::AM_NO_MESSAGES
         );
 
-        // IWindowController::GetAppletResourceUserId (1) -> 1, AcquireForegroundRights (10).
-        let aruid_resp = send_cmif(
-            &mut router,
-            &mut kernel,
-            caller,
-            wc,
-            &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
-        );
+        // 14. ISelfController cmds 11 & 12 persist notification flags.
         assert_eq!(
-            u64::from_le_bytes(aruid_resp.raw_out[..8].try_into().expect("u64")),
-            DEFAULT_SESSION_ARUID
-        );
-        assert_eq!(
-            send_cmif(
+            send_domain(
                 &mut router,
                 &mut kernel,
                 caller,
-                wc,
+                oe_sess,
                 &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 10, &[]),
+                &build_domain_req(false, &[], CmifDomainCommand::SendMessage, sc_id, 11, &[1]),
             )
             .result,
             ResultCode::SUCCESS
         );
-
-        // IApplicationFunctions::NotifyRunning (40) -> true (1).
-        let notify_resp = send_cmif(
-            &mut router,
-            &mut kernel,
-            caller,
-            af,
-            &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 40, &[]),
+        assert_eq!(
+            send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                oe_sess,
+                &mut mem,
+                &build_domain_req(false, &[], CmifDomainCommand::SendMessage, sc_id, 12, &[1]),
+            )
+            .result,
+            ResultCode::SUCCESS
         );
-        assert_eq!(notify_resp.result, ResultCode::SUCCESS);
-        assert_eq!(notify_resp.raw_out[0], 1);
 
         // Verify persisted state.
         {
@@ -1106,36 +1432,77 @@ mod tests {
             assert!(guard.focus_handling.notify);
             assert!(!guard.focus_handling.background);
             assert!(guard.focus_handling.suspend);
+            assert!(guard.out_of_focus_suspending_enabled);
             assert!(guard.foreground_rights_acquired);
             assert!(guard.running_notified);
         }
 
-        // Closing guest handle + reclaiming csg releases service ref and frees KEvent slot.
+        // Verify empty-table sub-interfaces (11 LibraryAppletCreator, 3 Audio, 4 Display, 1000 Debug).
+        for sub_id in [lac_id, audio_id, disp_id, dbg_id] {
+            let call_resp = send_domain(
+                &mut router,
+                &mut kernel,
+                caller,
+                oe_sess,
+                &mut mem,
+                &build_domain_req(false, &[], CmifDomainCommand::SendMessage, sub_id, 0, &[]),
+            );
+            assert_eq!(call_resp.result, ResultCode::KERNEL_NOT_IMPLEMENTED);
+        }
+
+        // Closing guest handle + CloseVirtualHandle on csg_id releases service ref and frees KEvent slot.
         let _ = kernel.dispatch_svc(
             caller,
             crate::svc::SvcRequest::CloseHandle { handle: gh2 },
             None,
         );
-        router.reclaim_session(&mut kernel, csg);
-        assert!(kernel.objects().get(ev_obj1).is_err());
-
-        // Test OpenApplicationProxyWithFlags (cmd 10): flags 0 and 2 succeed, flags 1 rejected,
-        // missing handle / truncated payload rejected.
-        let mut flags2_raw = [0u8; 12];
-        flags2_raw[8..12].copy_from_slice(&2_u32.to_le_bytes());
-        let ok_flags2 = send_cmif(
+        let close_csg = send_domain(
             &mut router,
             &mut kernel,
             caller,
             oe_sess,
             &mut mem,
-            &build_cmif_req(
+            &build_domain_req(
+                false,
+                &[],
+                CmifDomainCommand::CloseVirtualHandle,
+                csg_id,
+                0,
+                &[],
+            ),
+        );
+        assert_eq!(close_csg.result, ResultCode::SUCCESS);
+        assert!(kernel.objects().get(ev_obj1).is_err());
+
+        // appletAE OpenLibraryAppletProxy (201) also returns a working IApplicationProxy.
+        let ae_req = build_cmif_req(
+            true,
+            &[PSEUDO_HANDLE_CURRENT_PROCESS],
+            &[],
+            &[],
+            &[],
+            &[],
+            201,
+            &[0u8; 8],
+        );
+        let ae_resp = send_cmif(&mut router, &mut kernel, caller, ae_sess, &mut mem, &ae_req);
+        assert_eq!(ae_resp.result, ResultCode::SUCCESS);
+
+        // Test OpenApplicationProxyWithFlags (cmd 10): flags 0 and 2 succeed, flags 1 rejected,
+        // missing handle / truncated payload rejected.
+        let mut flags2_raw = [0u8; 12];
+        flags2_raw[8..12].copy_from_slice(&2_u32.to_le_bytes());
+        let ok_flags2 = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            oe_sess,
+            &mut mem,
+            &build_domain_req(
                 true,
                 &[PSEUDO_HANDLE_CURRENT_PROCESS],
-                &[],
-                &[],
-                &[],
-                &[],
+                CmifDomainCommand::SendMessage,
+                oe_obj_id,
                 10,
                 &flags2_raw,
             ),
@@ -1145,19 +1512,17 @@ mod tests {
         let mut bad_flags_raw = [0u8; 12];
         bad_flags_raw[8..12].copy_from_slice(&1_u32.to_le_bytes());
         assert_eq!(
-            send_cmif(
+            send_domain(
                 &mut router,
                 &mut kernel,
                 caller,
                 oe_sess,
                 &mut mem,
-                &build_cmif_req(
+                &build_domain_req(
                     true,
                     &[PSEUDO_HANDLE_CURRENT_PROCESS],
-                    &[],
-                    &[],
-                    &[],
-                    &[],
+                    CmifDomainCommand::SendMessage,
+                    oe_obj_id,
                     10,
                     &bad_flags_raw,
                 ),
@@ -1166,31 +1531,36 @@ mod tests {
             ResultCode::KERNEL_INVALID_ARGUMENT
         );
         assert_eq!(
-            send_cmif(
+            send_domain(
                 &mut router,
                 &mut kernel,
                 caller,
                 oe_sess,
                 &mut mem,
-                &build_cmif_req(true, &[], &[], &[], &[], &[], 10, &flags2_raw),
+                &build_domain_req(
+                    true,
+                    &[],
+                    CmifDomainCommand::SendMessage,
+                    oe_obj_id,
+                    10,
+                    &flags2_raw,
+                ),
             )
             .result,
             ResultCode::KERNEL_INVALID_HANDLE
         );
         assert_eq!(
-            send_cmif(
+            send_domain(
                 &mut router,
                 &mut kernel,
                 caller,
                 oe_sess,
                 &mut mem,
-                &build_cmif_req(
+                &build_domain_req(
                     true,
                     &[PSEUDO_HANDLE_CURRENT_PROCESS],
-                    &[],
-                    &[],
-                    &[],
-                    &[],
+                    CmifDomainCommand::SendMessage,
+                    oe_obj_id,
                     10,
                     &[],
                 ),
@@ -1205,59 +1575,50 @@ mod tests {
             guard.operation_mode = OperationMode::Docked;
             guard.performance_mode = AppletPerformanceMode::Boost;
         }
-        let r_csg2 = send_cmif(
+        let docked_csg_id = send_domain(
             &mut router,
             &mut kernel,
             caller,
-            proxy,
+            oe_sess,
             &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
-        );
-        let csg2 = resolve_move_session(&kernel, r_csg2.move_handles[0]);
-        let op2 = send_cmif(
+            &build_domain_req(false, &[], CmifDomainCommand::SendMessage, proxy_id, 0, &[]),
+        )
+        .domain_out_ids[0];
+        let op2 = send_domain(
             &mut router,
             &mut kernel,
             caller,
-            csg2,
+            oe_sess,
             &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 5, &[]),
+            &build_domain_req(
+                false,
+                &[],
+                CmifDomainCommand::SendMessage,
+                docked_csg_id,
+                5,
+                &[],
+            ),
         );
         assert_eq!(op2.raw_out[0], OperationMode::Docked as u8);
-        let perf2 = send_cmif(
+        let perf2 = send_domain(
             &mut router,
             &mut kernel,
             caller,
-            csg2,
+            oe_sess,
             &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 6, &[]),
+            &build_domain_req(
+                false,
+                &[],
+                CmifDomainCommand::SendMessage,
+                docked_csg_id,
+                6,
+                &[],
+            ),
         );
         assert_eq!(
             i32::from_le_bytes(perf2.raw_out[..4].try_into().expect("i32")),
             AppletPerformanceMode::Boost as i32
         );
-
-        // Verify empty-table sub-interfaces (3 Audio, 4 Display, 11 LibraryAppletCreator, 1000 Debug).
-        for cmd_id in [3_u32, 4, 11, 1000] {
-            let sub_resp = send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                proxy,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], cmd_id, &[]),
-            );
-            assert_eq!(sub_resp.result, ResultCode::SUCCESS);
-            let sub_sess = resolve_move_session(&kernel, sub_resp.move_handles[0]);
-            let call_resp = send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                sub_sess,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
-            );
-            assert_eq!(call_resp.result, ResultCode::KERNEL_NOT_IMPLEMENTED);
-        }
 
         // Direct read_u32_le boundary checks.
         assert_eq!(

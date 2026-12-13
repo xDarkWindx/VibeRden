@@ -23,6 +23,7 @@ use crate::ipc::{
     ServiceHandler,
 };
 use crate::result::ResultCode;
+use crate::services::vi::{DEFAULT_DISPLAY_ID, DisplayResolution, ViState};
 
 /// Default deterministic Applet Resource User ID (`ARUID`) assigned per session.
 pub const DEFAULT_SESSION_ARUID: u64 = 1;
@@ -103,6 +104,8 @@ pub struct AppletState {
     pub running_notified: bool,
     /// Pending applet messages returned by `ICommonStateGetter::ReceiveMessage`.
     pub message_queue: VecDeque<u32>,
+    /// Shared per-session display state used by `ISelfController::CreateManagedDisplayLayer`.
+    pub vi_state: Arc<Mutex<ViState>>,
 }
 
 impl Default for AppletState {
@@ -112,21 +115,42 @@ impl Default for AppletState {
 }
 
 impl AppletState {
-    /// Creates a deterministic default [`AppletState`] (`Handheld`, `Normal`, `InFocus`).
+    /// Creates a deterministic default [`AppletState`] (`Handheld`, `Normal`, `InFocus`) with a
+    /// fresh [`ViState`].
     #[must_use]
     pub fn new() -> Self {
+        Self::with_vi_state(Arc::new(Mutex::new(ViState::new())))
+    }
+
+    /// Creates a deterministic default [`AppletState`] sharing `vi_state` with `vi:*` services.
+    #[must_use]
+    pub const fn with_vi_state(vi_state: Arc<Mutex<ViState>>) -> Self {
         Self {
             aruid: DEFAULT_SESSION_ARUID,
             operation_mode: OperationMode::Handheld,
             performance_mode: AppletPerformanceMode::Normal,
             focus_state: FocusState::InFocus,
-            notifications: AppletNotificationFlags::default(),
-            focus_handling: FocusHandlingMode::default(),
+            notifications: AppletNotificationFlags {
+                operation_mode_changed: false,
+                performance_mode_changed: false,
+            },
+            focus_handling: FocusHandlingMode {
+                notify: false,
+                background: false,
+                suspend: false,
+            },
             out_of_focus_suspending_enabled: false,
             foreground_rights_acquired: false,
             running_notified: false,
             message_queue: VecDeque::new(),
+            vi_state,
         }
+    }
+
+    /// Returns a cloned handle to the shared per-session [`ViState`].
+    #[must_use]
+    pub fn vi_state(&self) -> Arc<Mutex<ViState>> {
+        Arc::clone(&self.vi_state)
     }
 }
 
@@ -234,6 +258,11 @@ pub const COMMON_STATE_GETTER_COMMANDS: &[ServiceCmdMeta] = &[
         name: "GetCurrentFocusState",
         status: ServiceCmdStatus::Implemented,
     },
+    ServiceCmdMeta {
+        cmd_id: 60,
+        name: "GetDefaultDisplayResolution",
+        status: ServiceCmdStatus::Implemented,
+    },
 ];
 
 /// Static command table for `am::ISelfController`.
@@ -256,6 +285,11 @@ pub const SELF_CONTROLLER_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 16,
         name: "SetOutOfFocusSuspendingEnabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 40,
+        name: "CreateManagedDisplayLayer",
         status: ServiceCmdStatus::Implemented,
     },
 ];
@@ -601,6 +635,25 @@ impl ServiceHandler for CommonStateGetter {
                 };
                 IpcResponse::ok_raw(vec![guard.focus_state as u8])
             }
+            60 => {
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let (width, height): (i32, i32) = match guard.operation_mode {
+                    OperationMode::Handheld => (
+                        DisplayResolution::UndockedWidth as i32,
+                        DisplayResolution::UndockedHeight as i32,
+                    ),
+                    OperationMode::Docked => (
+                        DisplayResolution::DockedWidth as i32,
+                        DisplayResolution::DockedHeight as i32,
+                    ),
+                };
+                let mut raw_out = Vec::with_capacity(8);
+                raw_out.extend_from_slice(&width.to_le_bytes());
+                raw_out.extend_from_slice(&height.to_le_bytes());
+                IpcResponse::ok_raw(raw_out)
+            }
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -620,13 +673,18 @@ impl ServiceHandler for CommonStateGetter {
 pub struct SelfController {
     service: &'static str,
     state: Arc<Mutex<AppletState>>,
+    created_layers: Vec<u64>,
 }
 
 impl SelfController {
     /// Creates an `am::ISelfController` bound to `state`.
     #[must_use]
     pub const fn new(service: &'static str, state: Arc<Mutex<AppletState>>) -> Self {
-        Self { service, state }
+        Self {
+            service,
+            state,
+            created_layers: Vec::new(),
+        }
     }
 }
 
@@ -691,9 +749,46 @@ impl ServiceHandler for SelfController {
                 guard.out_of_focus_suspending_enabled = enabled != 0;
                 IpcResponse::ok()
             }
+            40 => {
+                let vi_state = {
+                    let Ok(guard) = self.state.lock() else {
+                        return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                    };
+                    guard.vi_state()
+                };
+                let layer_id = {
+                    let Ok(mut vi_guard) = vi_state.lock() else {
+                        return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                    };
+                    match vi_guard.create_managed_layer(DEFAULT_DISPLAY_ID, ctx.process_id()) {
+                        Ok(id) => id,
+                        Err(rc) => return IpcResponse::err(rc),
+                    }
+                };
+                self.created_layers.push(layer_id);
+                IpcResponse::ok_raw(layer_id.to_le_bytes().to_vec())
+            }
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, _ctx: &mut IpcContext<'_>) {
+        let layers = std::mem::take(&mut self.created_layers);
+        if layers.is_empty() {
+            return;
+        }
+        let vi_state = {
+            let Ok(guard) = self.state.lock() else {
+                return;
+            };
+            guard.vi_state()
+        };
+        if let Ok(mut vi_guard) = vi_state.lock() {
+            for layer_id in layers {
+                let _ = vi_guard.destroy_managed_layer(layer_id);
             }
         }
     }
@@ -1626,5 +1721,173 @@ mod tests {
             Some(0x1234_5678)
         );
         assert_eq!(read_u32_le(&[1, 2, 3], 0), None);
+    }
+
+    #[test]
+    fn common_state_getter_resolution_and_self_controller_managed_layer_cross_service_vi_flow() {
+        use crate::ipc::wire::BufferDescriptorABW;
+        use crate::services::test_harness::{BUF_B0_VA, resolve_move_session};
+        use crate::services::vi::{
+            NATIVE_WINDOW_PARCEL_SIZE, ViPermission, ViRootService, ViState,
+        };
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let vi_state = Arc::new(Mutex::new(ViState::new()));
+        let applet_state = Arc::new(Mutex::new(AppletState::with_vi_state(Arc::clone(
+            &vi_state,
+        ))));
+
+        let oe_state = Arc::clone(&applet_state);
+        router
+            .registry_mut()
+            .register("appletOE", move || {
+                Box::new(ApplicationProxyService::with_state(Arc::clone(&oe_state)))
+            })
+            .expect("reg appletOE");
+        let vi_s = Arc::clone(&vi_state);
+        router
+            .registry_mut()
+            .register("vi:u", move || {
+                Box::new(ViRootService::with_state(
+                    ViPermission::User,
+                    Arc::clone(&vi_s),
+                ))
+            })
+            .expect("reg vi:u");
+
+        let mut mem = MockGuestMem::new();
+        let (_gh_oe, oe_sess) = open_direct_session(&mut kernel, &mut router, "appletOE");
+        let open_proxy = build_cmif_req(
+            true,
+            &[PSEUDO_HANDLE_CURRENT_PROCESS],
+            &[],
+            &[],
+            &[],
+            &[],
+            0,
+            &[0u8; 8],
+        );
+        let r_proxy = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            oe_sess,
+            &mut mem,
+            &open_proxy,
+        );
+        assert_eq!(r_proxy.result, ResultCode::SUCCESS);
+        let proxy_sess = resolve_move_session(&kernel, r_proxy.move_handles[0]);
+
+        // ICommonStateGetter::GetDefaultDisplayResolution (cmd 60): Handheld -> 1280x720
+        let r_csg = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        let csg_sess = resolve_move_session(&kernel, r_csg.move_handles[0]);
+        let r_res_hh = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            csg_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 60, &[]),
+        );
+        assert_eq!(r_res_hh.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i32::from_le_bytes(r_res_hh.raw_out[0..4].try_into().expect("w")),
+            1280
+        );
+        assert_eq!(
+            i32::from_le_bytes(r_res_hh.raw_out[4..8].try_into().expect("h")),
+            720
+        );
+
+        // Switch to Docked -> 1920x1080
+        applet_state.lock().expect("lock").operation_mode = OperationMode::Docked;
+        let r_res_docked = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            csg_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 60, &[]),
+        );
+        assert_eq!(r_res_docked.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i32::from_le_bytes(r_res_docked.raw_out[0..4].try_into().expect("w")),
+            1920
+        );
+        assert_eq!(
+            i32::from_le_bytes(r_res_docked.raw_out[4..8].try_into().expect("h")),
+            1080
+        );
+
+        // ISelfController::CreateManagedDisplayLayer (cmd 40) -> creates layer in shared ViState
+        let r_sc = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+        );
+        let sc_sess = resolve_move_session(&kernel, r_sc.move_handles[0]);
+        let r_layer = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sc_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 40, &[]),
+        );
+        assert_eq!(r_layer.result, ResultCode::SUCCESS);
+        let layer_id = u64::from_le_bytes(r_layer.raw_out[0..8].try_into().expect("layer_id"));
+        assert_eq!(layer_id, 1);
+
+        // Open the managed layer via vi:u -> IApplicationDisplayService::OpenLayer (2020)
+        let (_gh_vi, vi_sess) = open_direct_session(&mut kernel, &mut router, "vi:u");
+        let r_ads = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            vi_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &0_u32.to_le_bytes()),
+        );
+        let ads_sess = resolve_move_session(&kernel, r_ads.move_handles[0]);
+
+        let mut open_in = [0u8; 80];
+        open_in[0..7].copy_from_slice(b"Default");
+        open_in[64..72].copy_from_slice(&layer_id.to_le_bytes());
+        let b_nw = BufferDescriptorABW {
+            size: 128,
+            address: BUF_B0_VA,
+            flags: 0,
+        };
+        let r_open = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ads_sess,
+            &mut mem,
+            &build_cmif_req(true, &[], &[], &[], &[b_nw], &[], 2020, &open_in),
+        );
+        assert_eq!(r_open.result, ResultCode::SUCCESS);
+        assert_eq!(
+            u64::from_le_bytes(r_open.raw_out[0..8].try_into().expect("size")),
+            NATIVE_WINDOW_PARCEL_SIZE as u64
+        );
+        let nw = mem.read_raw(BUF_B0_VA, NATIVE_WINDOW_PARCEL_SIZE);
+        assert_eq!(&nw[40..48], b"dispdrv\0");
+
+        // Closing SelfController destroys the managed layer in ViState
+        router.reclaim_session(&mut kernel, sc_sess);
+        assert_eq!(vi_state.lock().expect("lock").layer_count(), 0);
+        assert_eq!(vi_state.lock().expect("lock").binder_count(), 0);
     }
 }

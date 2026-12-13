@@ -195,6 +195,15 @@ impl ResultCode {
     /// SM: not registered (`module = 21, desc = 7`).
     pub const SM_NOT_REGISTERED: Self = Self::new_module(ErrorModule::Sm, 7);
 
+    /// VI: operation failed (`module = 114, desc = 1`).
+    pub const VI_OPERATION_FAILED: Self = Self::new_module(ErrorModule::Vi, 1);
+    /// VI: permission denied (`module = 114, desc = 5`).
+    pub const VI_PERMISSION_DENIED: Self = Self::new_module(ErrorModule::Vi, 5);
+    /// VI: not supported (`module = 114, desc = 6`).
+    pub const VI_NOT_SUPPORTED: Self = Self::new_module(ErrorModule::Vi, 6);
+    /// VI: not found (`module = 114, desc = 7`).
+    pub const VI_NOT_FOUND: Self = Self::new_module(ErrorModule::Vi, 7);
+
     /// Time: permission denied (`module = 116, desc = 1`).
     pub const TIME_PERMISSION_DENIED: Self = Self::new_module(ErrorModule::Time, 1);
     /// Time: clock source ID mismatch (`module = 116, desc = 102`).
@@ -431,6 +440,10 @@ mod tests {
             (ResultCode::SM_ALREADY_REGISTERED, ErrorModule::Sm, 4),
             (ResultCode::SM_INVALID_SERVICE_NAME, ErrorModule::Sm, 6),
             (ResultCode::SM_NOT_REGISTERED, ErrorModule::Sm, 7),
+            (ResultCode::VI_OPERATION_FAILED, ErrorModule::Vi, 1),
+            (ResultCode::VI_PERMISSION_DENIED, ErrorModule::Vi, 5),
+            (ResultCode::VI_NOT_SUPPORTED, ErrorModule::Vi, 6),
+            (ResultCode::VI_NOT_FOUND, ErrorModule::Vi, 7),
             (ResultCode::TIME_PERMISSION_DENIED, ErrorModule::Time, 1),
             (ResultCode::TIME_CLOCK_MISMATCH, ErrorModule::Time, 102),
             (ResultCode::TIME_CLOCK_UNINITIALIZED, ErrorModule::Time, 103),

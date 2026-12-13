@@ -456,6 +456,12 @@ impl IpcContext<'_> {
         self.kernel.system_tick()
     }
 
+    /// Returns the current guest process identifier (`ProcessId`).
+    #[must_use]
+    pub const fn process_id(&self) -> u64 {
+        self.kernel.process_id()
+    }
+
     /// Returns the immutable [`PlatformFacts`] for this emulator session.
     #[must_use]
     pub const fn platform(&self) -> PlatformFacts {

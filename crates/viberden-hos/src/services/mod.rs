@@ -10,6 +10,7 @@ pub mod sd_fs;
 pub mod set;
 pub mod stubs;
 pub mod time;
+pub mod vi;
 
 use std::sync::{Arc, Mutex};
 

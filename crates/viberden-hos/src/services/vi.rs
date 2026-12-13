@@ -1,0 +1,3278 @@
+//! Horizon OS `vi:u` / `vi:s` / `vi:m` and `nvnflinger::IHOSBinderDriver` pure Layer 1 services
+//! (`#![forbid(unsafe_code)]`).
+//!
+//! Implements:
+//! - [`ViRootService`] (`vi:u`, `vi:s`, `vi:m`): `GetDisplayService` (cmd 0 / 1 / 2).
+//! - [`ApplicationDisplayService`] (`vi::IApplicationDisplayService`): relay/system/manager child
+//!   services, display open/close/list/resolution/vsync, managed & stray layer open/close/scaling.
+//! - [`SystemDisplayService`] (`vi::ISystemDisplayService`): layer Z-order, visibility, display
+//!   modes.
+//! - [`ManagerDisplayService`] (`vi::IManagerDisplayService`): managed layer creation/destruction,
+//!   layer stack, visibility.
+//! - [`HosBinderDriver`] (`nvnflinger::IHOSBinderDriver`): `TransactParcel`, `AdjustRefcount`,
+//!   `GetNativeHandle`, `TransactParcelAuto`.
+//! - Headless [`BinderBufferQueue`] (64 slots) with strict bounds-checked Android
+//!   [`InputParcel`] / [`OutputParcel`] framing and single-threaded consumer auto-recycle.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+use viberden_types::KernelObjectHandle;
+
+use crate::ipc::{
+    IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta, ServiceCmdStatus,
+    ServiceHandler,
+};
+use crate::result::ResultCode;
+
+/// Default display identifier (`"Default"`).
+pub const DEFAULT_DISPLAY_ID: u64 = 1;
+/// Byte size of Horizon OS `vi::DisplayInfo` (`0x60`).
+pub const DISPLAY_INFO_SIZE: usize = 0x60;
+/// Byte size of Horizon OS `vi::DisplayMode` (`0x10`).
+pub const DISPLAY_MODE_SIZE: usize = 0x10;
+/// Byte size of Android `NativeWindow` payload (`0x28`).
+pub const NATIVE_WINDOW_SIZE: usize = 0x28;
+/// Byte size of Android/NVIDIA `NvGraphicBuffer` (`0x16C`).
+pub const NV_GRAPHIC_BUFFER_SIZE: usize = 0x16C;
+/// Byte size of Android `QueueBufferInput` body (`84`).
+pub const QUEUE_BUFFER_INPUT_SIZE: usize = 84;
+/// Byte size of Android `QueueBufferOutput` (`16`).
+pub const QUEUE_BUFFER_OUTPUT_SIZE: usize = 16;
+/// Byte size of Android `Fence` (`36`).
+pub const FENCE_SIZE: usize = 36;
+/// Number of buffer slots in Android `BufferQueue` (`64`).
+pub const NUM_BUFFER_SLOTS: usize = 64;
+/// Byte size of Android `ParcelHeader` (`16`).
+pub const PARCEL_HEADER_SIZE: usize = 16;
+/// Total serialized byte size of a `NativeWindow` interface parcel (`16 + 40 + 4 = 60`).
+pub const NATIVE_WINDOW_PARCEL_SIZE: usize = 60;
+
+const DISPLAY_NAME_SIZE: usize = 0x40;
+const DEFAULT_WIDTH: u32 = DisplayResolution::UndockedWidth as u32;
+const DEFAULT_HEIGHT: u32 = DisplayResolution::UndockedHeight as u32;
+const DEFAULT_FORMAT_RGBA8888: u32 = 1;
+const DEFAULT_MAX_BUFFER_COUNT: usize = 2;
+
+const PREPOPULATED_DISPLAYS: &[(u64, &str)] = &[
+    (1, "Default"),
+    (2, "External"),
+    (3, "Edid"),
+    (4, "Internal"),
+    (5, "Null"),
+];
+
+/// Permission level of a `vi:*` root service instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ViPermission {
+    /// Application / user root service (`vi:u`).
+    User,
+    /// System root service (`vi:s`).
+    System,
+    /// Manager root service (`vi:m`).
+    Manager,
+}
+
+impl ViPermission {
+    /// Returns the registered HOS service name (`"vi:u"`, `"vi:s"`, or `"vi:m"`).
+    #[must_use]
+    pub const fn service_name(self) -> &'static str {
+        match self {
+            Self::User => "vi:u",
+            Self::System => "vi:s",
+            Self::Manager => "vi:m",
+        }
+    }
+
+    /// Returns the canonical HOS root interface name.
+    #[must_use]
+    pub const fn interface_name(self) -> &'static str {
+        match self {
+            Self::User => "vi::IApplicationRootService",
+            Self::System => "vi::ISystemRootService",
+            Self::Manager => "vi::IManagerRootService",
+        }
+    }
+
+    /// Returns the `GetDisplayService` CMIF command ID for this root service.
+    #[must_use]
+    pub const fn get_display_service_cmd_id(self) -> u32 {
+        match self {
+            Self::User => 0,
+            Self::System => 1,
+            Self::Manager => 2,
+        }
+    }
+
+    /// Returns `true` if `policy` is permitted under this root service permission level.
+    #[must_use]
+    pub const fn allows_policy(self, policy: ViPolicy) -> bool {
+        match (self, policy) {
+            (Self::User, ViPolicy::User) | (Self::System | Self::Manager, _) => true,
+            (Self::User, ViPolicy::Compositor) => false,
+        }
+    }
+}
+
+/// Policy requested via `GetDisplayService`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ViPolicy {
+    /// Standard user display policy (`0`).
+    User = 0,
+    /// Privileged compositor policy (`1`).
+    Compositor = 1,
+}
+
+impl ViPolicy {
+    /// Decodes a raw `u32` wire value into [`ViPolicy`].
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::User),
+            1 => Some(Self::Compositor),
+            _ => None,
+        }
+    }
+}
+
+/// Horizon OS `vi` scaling mode input (`SetLayerScalingMode` / `ConvertScalingMode`).
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NintendoScaleMode {
+    /// No scaling (`0`).
+    None = 0,
+    /// Freeze scaling (`1`).
+    Freeze = 1,
+    /// Scale to window (`2`).
+    ScaleToWindow = 2,
+    /// Scale and crop (`3`).
+    ScaleAndCrop = 3,
+    /// Preserve aspect ratio (`4`).
+    PreserveAspectRatio = 4,
+}
+
+impl NintendoScaleMode {
+    /// Decodes a raw `u32` wire value into [`NintendoScaleMode`].
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::None),
+            1 => Some(Self::Freeze),
+            2 => Some(Self::ScaleToWindow),
+            3 => Some(Self::ScaleAndCrop),
+            4 => Some(Self::PreserveAspectRatio),
+            _ => None,
+        }
+    }
+
+    /// Converts to the Android/nvnflinger [`ConvertedScaleMode`] discriminant.
+    #[must_use]
+    pub const fn convert(self) -> ConvertedScaleMode {
+        match self {
+            Self::None => ConvertedScaleMode::None,
+            Self::Freeze => ConvertedScaleMode::Freeze,
+            Self::ScaleToWindow => ConvertedScaleMode::ScaleToWindow,
+            Self::ScaleAndCrop => ConvertedScaleMode::ScaleAndCrop,
+            Self::PreserveAspectRatio => ConvertedScaleMode::PreserveAspectRatio,
+        }
+    }
+}
+
+/// Converted Android/nvnflinger scaling mode returned by `ConvertScalingMode`.
+#[repr(u64)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConvertedScaleMode {
+    /// Freeze (`0`).
+    Freeze = 0,
+    /// Scale to window (`1`).
+    ScaleToWindow = 1,
+    /// Scale and crop (`2`).
+    ScaleAndCrop = 2,
+    /// None (`3`).
+    None = 3,
+    /// Preserve aspect ratio (`4`).
+    PreserveAspectRatio = 4,
+}
+
+/// Canonical Horizon OS docked/undocked display resolution constants.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DisplayResolution {
+    /// Docked horizontal resolution (`1920`).
+    DockedWidth = 1920,
+    /// Docked vertical resolution (`1080`).
+    DockedHeight = 1080,
+    /// Undocked / handheld horizontal resolution (`1280`).
+    UndockedWidth = 1280,
+    /// Undocked / handheld vertical resolution (`720`).
+    UndockedHeight = 720,
+}
+
+/// Android `IGraphicBufferProducer` transaction status codes (`i32` on wire).
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BinderStatus {
+    /// Operation succeeded (`0`).
+    NoError = 0,
+    /// Buffer needs reallocation flag (`1`).
+    BufferNeedsReallocation = 1,
+    /// Non-blocking dequeue would block (`-11`).
+    WouldBlock = -11,
+    /// Queue not initialized / not connected (`-19`).
+    NoInit = -19,
+    /// Invalid argument or malformed parcel (`-22`).
+    BadValue = -22,
+    /// Invalid or unsupported operation (`-38`).
+    InvalidOperation = -38,
+}
+
+/// Lifecycle state of a single [`BinderBufferQueue`] slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BufferSlotState {
+    /// Slot is free and eligible for `DequeueBuffer`.
+    Free,
+    /// Slot is owned by the producer after `DequeueBuffer`.
+    Dequeued,
+    /// Slot has been queued by the producer.
+    Queued,
+    /// Slot is currently acquired by the headless consumer.
+    Acquired,
+}
+
+#[derive(Debug, Clone)]
+struct BufferSlot {
+    state: BufferSlotState,
+    graphic_buffer: Option<Vec<u8>>,
+    request_buffer_called: bool,
+    is_preallocated: bool,
+    frame_number: u64,
+}
+
+impl Default for BufferSlot {
+    fn default() -> Self {
+        Self {
+            state: BufferSlotState::Free,
+            graphic_buffer: None,
+            request_buffer_called: false,
+            is_preallocated: false,
+            frame_number: 0,
+        }
+    }
+}
+
+/// Bounds-checked Android `InputParcel` reader (`#![forbid(unsafe_code)]`, zero panics).
+#[derive(Debug, Clone)]
+pub struct InputParcel<'a> {
+    data: &'a [u8],
+    cursor: usize,
+}
+
+impl<'a> InputParcel<'a> {
+    /// Parses a raw Android parcel buffer, validating header bounds and consuming the leading
+    /// UTF-16 interface token. Returns `None` on any truncation, out-of-bounds offset, or overflow.
+    #[must_use]
+    pub fn parse(bytes: &'a [u8]) -> Option<Self> {
+        if bytes.len() < PARCEL_HEADER_SIZE {
+            return None;
+        }
+        let data_size = usize::try_from(read_u32_le(bytes, 0)?).ok()?;
+        let data_offset = usize::try_from(read_u32_le(bytes, 4)?).ok()?;
+        let objects_size = usize::try_from(read_u32_le(bytes, 8)?).ok()?;
+        let objects_offset = usize::try_from(read_u32_le(bytes, 12)?).ok()?;
+
+        if data_offset < PARCEL_HEADER_SIZE {
+            return None;
+        }
+        let data_end = data_offset.checked_add(data_size)?;
+        let objects_end = objects_offset.checked_add(objects_size)?;
+        if data_end > bytes.len() || objects_end > bytes.len() {
+            return None;
+        }
+
+        let data = bytes.get(data_offset..data_end)?;
+        let mut parcel = Self { data, cursor: 0 };
+
+        // Consume interface token: unknown (u32), len (u32), (len + 1) UTF-16 code units, align 4.
+        let _unknown = parcel.read_u32()?;
+        let token_len = parcel.read_u32()?;
+        let code_units = usize::try_from(token_len).ok()?.checked_add(1)?;
+        let byte_len = code_units.checked_mul(2)?;
+        let token_end = parcel.cursor.checked_add(byte_len)?;
+        if token_end > parcel.data.len() {
+            return None;
+        }
+        let aligned = align_up_4(token_end)?;
+        if aligned > parcel.data.len() {
+            return None;
+        }
+        parcel.cursor = aligned;
+        Some(parcel)
+    }
+
+    /// Reads an aligned little-endian `u32`.
+    #[must_use]
+    pub fn read_u32(&mut self) -> Option<u32> {
+        let slice = self.read_bytes_aligned(4)?;
+        read_u32_le(slice, 0)
+    }
+
+    /// Reads an aligned little-endian `i32`.
+    #[must_use]
+    pub fn read_i32(&mut self) -> Option<i32> {
+        let slice = self.read_bytes_aligned(4)?;
+        read_i32_le(slice, 0)
+    }
+
+    /// Reads `len` bytes and advances the cursor aligned up to a 4-byte boundary.
+    #[must_use]
+    pub fn read_bytes_aligned(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.cursor.checked_add(len)?;
+        let slice = self.data.get(self.cursor..end)?;
+        let aligned = align_up_4(end)?;
+        if aligned > self.data.len() {
+            return None;
+        }
+        self.cursor = aligned;
+        Some(slice)
+    }
+
+    /// Reads a flattened Android object (`size: u32`, `fd_count: u32`, `expected_size` bytes).
+    #[must_use]
+    pub fn read_flattened(&mut self, expected_size: usize) -> Option<&'a [u8]> {
+        let size = usize::try_from(self.read_u32()?).ok()?;
+        let fd_count = self.read_u32()?;
+        if size != expected_size || fd_count != 0 {
+            return None;
+        }
+        self.read_bytes_aligned(expected_size)
+    }
+
+    /// Reads an optional flattened Android object (`is_valid: u32`, optional flattened payload).
+    #[must_use]
+    pub fn read_optional_flattened(&mut self, expected_size: usize) -> Option<Option<&'a [u8]>> {
+        let is_valid = self.read_u32()?;
+        if is_valid == 0 {
+            Some(None)
+        } else {
+            self.read_flattened(expected_size).map(Some)
+        }
+    }
+}
+
+/// Android `OutputParcel` builder producing 4-byte aligned wire parcels.
+#[derive(Debug, Clone, Default)]
+pub struct OutputParcel {
+    data: Vec<u8>,
+    objects: Vec<u8>,
+}
+
+impl OutputParcel {
+    /// Creates an empty [`OutputParcel`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            data: Vec::new(),
+            objects: Vec::new(),
+        }
+    }
+
+    /// Appends a little-endian `u32`.
+    pub fn write_u32(&mut self, value: u32) {
+        self.data.extend_from_slice(&value.to_le_bytes());
+    }
+
+    /// Appends a little-endian `i32`.
+    pub fn write_i32(&mut self, value: i32) {
+        self.data.extend_from_slice(&value.to_le_bytes());
+    }
+
+    /// Appends a little-endian `i64`.
+    pub fn write_i64(&mut self, value: i64) {
+        self.data.extend_from_slice(&value.to_le_bytes());
+    }
+
+    /// Appends `bytes` and pads with zeroes up to a 4-byte boundary.
+    pub fn write_bytes_aligned(&mut self, bytes: &[u8]) {
+        self.data.extend_from_slice(bytes);
+        let rem = bytes.len() % 4;
+        if rem != 0 {
+            let pad = 4usize.saturating_sub(rem);
+            self.data.resize(self.data.len().saturating_add(pad), 0);
+        }
+    }
+
+    /// Appends a flattened object (`0u32` if `None`, else `1u32`, `len as i64`, aligned bytes).
+    pub fn write_flattened_object(&mut self, bytes: Option<&[u8]>) {
+        match bytes {
+            None => self.write_u32(0),
+            Some(payload) => {
+                self.write_u32(1);
+                let len_i64 = i64::try_from(payload.len()).unwrap_or(0);
+                self.write_i64(len_i64);
+                self.write_bytes_aligned(payload);
+            }
+        }
+    }
+
+    /// Serializes a 60-byte `NativeWindow` interface parcel for `binder_id`.
+    #[must_use]
+    pub fn write_interface_native_window(binder_id: i32) -> Vec<u8> {
+        let mut parcel = Self::new();
+        let mut native_window = [0u8; NATIVE_WINDOW_SIZE];
+        write_bytes_at(&mut native_window, 0, &2_u32.to_le_bytes());
+        write_bytes_at(&mut native_window, 4, &1_u32.to_le_bytes());
+        write_bytes_at(&mut native_window, 8, &i64::from(binder_id).to_le_bytes());
+        write_bytes_at(&mut native_window, 24, b"dispdrv\0");
+        parcel.write_bytes_aligned(&native_window);
+        parcel.objects.extend_from_slice(&0_u32.to_le_bytes());
+        parcel.serialize()
+    }
+
+    /// Finalizes the parcel with its 16-byte `ParcelHeader`.
+    #[must_use]
+    pub fn serialize(&self) -> Vec<u8> {
+        let data_size = u32::try_from(self.data.len()).unwrap_or(u32::MAX);
+        let data_offset = u32::try_from(PARCEL_HEADER_SIZE).unwrap_or(16);
+        let objects_size = u32::try_from(self.objects.len()).unwrap_or(u32::MAX);
+        let objects_offset = data_offset.saturating_add(data_size);
+
+        let total = PARCEL_HEADER_SIZE
+            .saturating_add(self.data.len())
+            .saturating_add(self.objects.len());
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&data_size.to_le_bytes());
+        out.extend_from_slice(&data_offset.to_le_bytes());
+        out.extend_from_slice(&objects_size.to_le_bytes());
+        out.extend_from_slice(&objects_offset.to_le_bytes());
+        out.extend_from_slice(&self.data);
+        out.extend_from_slice(&self.objects);
+        out
+    }
+}
+
+/// Headless Android `BufferQueueProducer` (64 slots) with automatic consumer recycling.
+#[derive(Debug, Clone)]
+pub struct BinderBufferQueue {
+    slots: Vec<BufferSlot>,
+    default_width: u32,
+    default_height: u32,
+    default_format: u32,
+    default_max_buffer_count: usize,
+    override_max_buffer_count: usize,
+    connected_api: i32,
+    sticky_transform: u32,
+    frame_counter: u64,
+    queued_frames: u64,
+    last_presented_slot: Option<i32>,
+    strong_refcount: i32,
+    weak_refcount: i32,
+}
+
+impl Default for BinderBufferQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BinderBufferQueue {
+    /// Creates a new headless [`BinderBufferQueue`] with 64 free slots (`1280x720`, RGBA8888,
+    /// `default_max_buffer_count = 2`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            slots: vec![BufferSlot::default(); NUM_BUFFER_SLOTS],
+            default_width: DEFAULT_WIDTH,
+            default_height: DEFAULT_HEIGHT,
+            default_format: DEFAULT_FORMAT_RGBA8888,
+            default_max_buffer_count: DEFAULT_MAX_BUFFER_COUNT,
+            override_max_buffer_count: 0,
+            connected_api: 0,
+            sticky_transform: 0,
+            frame_counter: 0,
+            queued_frames: 0,
+            last_presented_slot: None,
+            strong_refcount: 0,
+            weak_refcount: 0,
+        }
+    }
+
+    /// Returns the effective maximum buffer count (`override_max_buffer_count` when non-zero,
+    /// otherwise `default_max_buffer_count`).
+    #[must_use]
+    pub const fn max_buffer_count(&self) -> usize {
+        if self.override_max_buffer_count > 0 {
+            self.override_max_buffer_count
+        } else {
+            self.default_max_buffer_count
+        }
+    }
+
+    /// Returns the total number of queued frames presented to this queue.
+    #[must_use]
+    pub const fn queued_frames(&self) -> u64 {
+        self.queued_frames
+    }
+
+    /// Returns the monotonic frame counter.
+    #[must_use]
+    pub const fn frame_counter(&self) -> u64 {
+        self.frame_counter
+    }
+
+    /// Returns the most recently presented slot index, if any.
+    #[must_use]
+    pub const fn last_presented_slot(&self) -> Option<i32> {
+        self.last_presented_slot
+    }
+
+    /// Returns the currently connected `NativeWindowApi` (`0` when disconnected).
+    #[must_use]
+    pub const fn connected_api(&self) -> i32 {
+        self.connected_api
+    }
+
+    /// Adjusts either the weak (`is_strong == false`) or strong (`is_strong == true`) refcount.
+    pub fn adjust_refcount(&mut self, addval: i32, is_strong: bool) {
+        if is_strong {
+            self.strong_refcount = self.strong_refcount.saturating_add(addval);
+        } else {
+            self.weak_refcount = self.weak_refcount.saturating_add(addval);
+        }
+    }
+
+    /// Dispatches an `IGraphicBufferProducer` parcel transaction and returns the serialized reply.
+    #[must_use]
+    pub fn transact(&mut self, code: u32, parcel_data: &[u8]) -> Vec<u8> {
+        let mut out = OutputParcel::new();
+        let Some(mut parcel) = InputParcel::parse(parcel_data) else {
+            out.write_i32(BinderStatus::BadValue as i32);
+            return out.serialize();
+        };
+
+        let status = match code {
+            1 => self.tx_request_buffer(&mut parcel, &mut out),
+            2 => self.tx_set_buffer_count(&mut parcel),
+            3 => self.tx_dequeue_buffer(&mut parcel, &mut out),
+            4 => self.tx_detach_buffer(&mut parcel),
+            7 => self.tx_queue_buffer(&mut parcel, &mut out),
+            8 => self.tx_cancel_buffer(&mut parcel),
+            9 => self.tx_query(&mut parcel, &mut out),
+            10 => self.tx_connect(&mut parcel, &mut out),
+            11 => self.tx_disconnect(&mut parcel),
+            14 => self.tx_set_preallocated_buffer(&mut parcel),
+            _ => BinderStatus::InvalidOperation,
+        };
+
+        out.write_i32(status as i32);
+        out.serialize()
+    }
+
+    fn slot_index(slot: i32) -> Option<usize> {
+        let idx = usize::try_from(slot).ok()?;
+        (idx < NUM_BUFFER_SLOTS).then_some(idx)
+    }
+
+    fn tx_request_buffer(
+        &mut self,
+        parcel: &mut InputParcel<'_>,
+        out: &mut OutputParcel,
+    ) -> BinderStatus {
+        let Some(slot_idx) = parcel.read_i32().and_then(Self::slot_index) else {
+            out.write_flattened_object(None);
+            return BinderStatus::BadValue;
+        };
+        let Some(slot) = self.slots.get_mut(slot_idx) else {
+            out.write_flattened_object(None);
+            return BinderStatus::BadValue;
+        };
+        if slot.state != BufferSlotState::Dequeued {
+            out.write_flattened_object(None);
+            return BinderStatus::BadValue;
+        }
+        slot.request_buffer_called = true;
+        out.write_flattened_object(slot.graphic_buffer.as_deref());
+        BinderStatus::NoError
+    }
+
+    fn tx_set_buffer_count(&mut self, parcel: &mut InputParcel<'_>) -> BinderStatus {
+        let Some(count) = parcel.read_i32() else {
+            return BinderStatus::BadValue;
+        };
+        let Ok(count_usize) = usize::try_from(count) else {
+            return BinderStatus::BadValue;
+        };
+        if count_usize > NUM_BUFFER_SLOTS {
+            return BinderStatus::BadValue;
+        }
+        if self
+            .slots
+            .iter()
+            .any(|s| s.state == BufferSlotState::Dequeued)
+        {
+            return BinderStatus::BadValue;
+        }
+        self.override_max_buffer_count = count_usize;
+        BinderStatus::NoError
+    }
+
+    fn tx_dequeue_buffer(
+        &mut self,
+        parcel: &mut InputParcel<'_>,
+        out: &mut OutputParcel,
+    ) -> BinderStatus {
+        let (Some(_is_async), Some(raw_w), Some(raw_h), Some(raw_fmt), Some(usage)) = (
+            parcel.read_u32(),
+            parcel.read_u32(),
+            parcel.read_u32(),
+            parcel.read_u32(),
+            parcel.read_u32(),
+        ) else {
+            out.write_i32(-1);
+            out.write_flattened_object(Some(&no_fence_bytes()));
+            return BinderStatus::BadValue;
+        };
+
+        if (raw_w == 0) != (raw_h == 0) {
+            out.write_i32(-1);
+            out.write_flattened_object(Some(&no_fence_bytes()));
+            return BinderStatus::BadValue;
+        }
+
+        let width = if raw_w == 0 {
+            self.default_width
+        } else {
+            raw_w
+        };
+        let height = if raw_h == 0 {
+            self.default_height
+        } else {
+            raw_h
+        };
+        let format = if raw_fmt == 0 {
+            self.default_format
+        } else {
+            raw_fmt
+        };
+
+        let limit = self.max_buffer_count().min(NUM_BUFFER_SLOTS);
+        let mut chosen: Option<(usize, u64)> = None;
+        for idx in 0..limit {
+            if let Some(slot) = self.slots.get(idx)
+                && slot.state == BufferSlotState::Free
+            {
+                let replace = match chosen {
+                    None => true,
+                    Some((_, best_frame)) => slot.frame_number < best_frame,
+                };
+                if replace {
+                    chosen = Some((idx, slot.frame_number));
+                }
+            }
+        }
+
+        let Some((slot_idx, _)) = chosen else {
+            out.write_i32(-1);
+            out.write_flattened_object(Some(&no_fence_bytes()));
+            return BinderStatus::WouldBlock;
+        };
+
+        let Some(slot) = self.slots.get_mut(slot_idx) else {
+            out.write_i32(-1);
+            out.write_flattened_object(Some(&no_fence_bytes()));
+            return BinderStatus::BadValue;
+        };
+
+        slot.state = BufferSlotState::Dequeued;
+        slot.request_buffer_called = false;
+
+        let needs_realloc = match slot.graphic_buffer.as_deref() {
+            Some(buf) => buffer_needs_reallocation(buf, width, height, format, usage),
+            None => true,
+        };
+        let status = if needs_realloc {
+            slot.graphic_buffer = Some(make_synthetic_nv_graphic_buffer(
+                width, height, format, usage,
+            ));
+            BinderStatus::BufferNeedsReallocation
+        } else {
+            BinderStatus::NoError
+        };
+
+        let slot_i32 = i32::try_from(slot_idx).unwrap_or(-1);
+        out.write_i32(slot_i32);
+        out.write_flattened_object(Some(&no_fence_bytes()));
+        status
+    }
+
+    fn tx_detach_buffer(&mut self, parcel: &mut InputParcel<'_>) -> BinderStatus {
+        let Some(slot_idx) = parcel.read_i32().and_then(Self::slot_index) else {
+            return BinderStatus::BadValue;
+        };
+        let Some(slot) = self.slots.get_mut(slot_idx) else {
+            return BinderStatus::BadValue;
+        };
+        if slot.state != BufferSlotState::Dequeued || !slot.request_buffer_called {
+            return BinderStatus::BadValue;
+        }
+        *slot = BufferSlot::default();
+        BinderStatus::NoError
+    }
+
+    fn tx_queue_buffer(
+        &mut self,
+        parcel: &mut InputParcel<'_>,
+        out: &mut OutputParcel,
+    ) -> BinderStatus {
+        let Some(slot_i32) = parcel.read_i32() else {
+            write_zero_queue_output(out);
+            return BinderStatus::BadValue;
+        };
+        let Some(input_body) = parcel.read_flattened(QUEUE_BUFFER_INPUT_SIZE) else {
+            write_zero_queue_output(out);
+            return BinderStatus::BadValue;
+        };
+        let Some(slot_idx) = Self::slot_index(slot_i32) else {
+            write_zero_queue_output(out);
+            return BinderStatus::BadValue;
+        };
+        let Some(scaling_mode) = read_u32_le(input_body, 28) else {
+            write_zero_queue_output(out);
+            return BinderStatus::BadValue;
+        };
+        if scaling_mode > 4 {
+            write_zero_queue_output(out);
+            return BinderStatus::BadValue;
+        }
+        let sticky_transform = read_u32_le(input_body, 36).unwrap_or(0);
+
+        let valid_slot = self
+            .slots
+            .get(slot_idx)
+            .is_some_and(|s| s.state == BufferSlotState::Dequeued && s.request_buffer_called);
+        if !valid_slot {
+            write_zero_queue_output(out);
+            return BinderStatus::BadValue;
+        }
+
+        self.sticky_transform = sticky_transform;
+        self.frame_counter = self.frame_counter.saturating_add(1);
+        self.queued_frames = self.queued_frames.saturating_add(1);
+        self.last_presented_slot = Some(slot_i32);
+
+        // Headless consumer auto-recycle: release any previously acquired slot back to Free so
+        // single-threaded homebrews never stall on DequeueBuffer.
+        for s in &mut self.slots {
+            if s.state == BufferSlotState::Acquired {
+                s.state = BufferSlotState::Free;
+            }
+        }
+
+        let max_count = self.max_buffer_count();
+        if let Some(slot) = self.slots.get_mut(slot_idx) {
+            slot.frame_number = self.frame_counter;
+            slot.state = if max_count >= 2 {
+                BufferSlotState::Acquired
+            } else {
+                BufferSlotState::Free
+            };
+        }
+
+        self.write_queue_output(out);
+        BinderStatus::NoError
+    }
+
+    fn tx_cancel_buffer(&mut self, parcel: &mut InputParcel<'_>) -> BinderStatus {
+        let Some(slot_idx) = parcel.read_i32().and_then(Self::slot_index) else {
+            return BinderStatus::BadValue;
+        };
+        if parcel.read_flattened(FENCE_SIZE).is_none() {
+            return BinderStatus::BadValue;
+        }
+        if let Some(slot) = self.slots.get_mut(slot_idx)
+            && slot.state == BufferSlotState::Dequeued
+        {
+            slot.state = BufferSlotState::Free;
+            slot.request_buffer_called = false;
+        }
+        BinderStatus::NoError
+    }
+
+    fn tx_query(&self, parcel: &mut InputParcel<'_>, out: &mut OutputParcel) -> BinderStatus {
+        let Some(what) = parcel.read_i32() else {
+            out.write_i32(0);
+            return BinderStatus::BadValue;
+        };
+        let value = match what {
+            0 | 6 => i32::try_from(self.default_width).unwrap_or(i32::MAX),
+            1 | 7 => i32::try_from(self.default_height).unwrap_or(i32::MAX),
+            2 => i32::try_from(self.default_format).unwrap_or(i32::MAX),
+            3..=5 => 1,
+            8..=10 | 13 => 0,
+            11 => i32::from_le_bytes(self.sticky_transform.to_le_bytes()),
+            12 => i32::try_from(self.max_buffer_count()).unwrap_or(i32::MAX),
+            _ => {
+                out.write_i32(0);
+                return BinderStatus::BadValue;
+            }
+        };
+        out.write_i32(value);
+        BinderStatus::NoError
+    }
+
+    fn tx_connect(&mut self, parcel: &mut InputParcel<'_>, out: &mut OutputParcel) -> BinderStatus {
+        let (Some(_enable_listener), Some(api), Some(_producer_controlled)) =
+            (parcel.read_u32(), parcel.read_i32(), parcel.read_u32())
+        else {
+            write_zero_queue_output(out);
+            return BinderStatus::BadValue;
+        };
+        if !(1..=4).contains(&api) || self.connected_api != 0 {
+            write_zero_queue_output(out);
+            return BinderStatus::BadValue;
+        }
+        self.connected_api = api;
+        self.write_queue_output(out);
+        BinderStatus::NoError
+    }
+
+    fn tx_disconnect(&mut self, parcel: &mut InputParcel<'_>) -> BinderStatus {
+        let Some(api) = parcel.read_i32() else {
+            return BinderStatus::BadValue;
+        };
+        if self.connected_api == 0 {
+            return BinderStatus::NoInit;
+        }
+        if !(1..=4).contains(&api) || self.connected_api != api {
+            return BinderStatus::BadValue;
+        }
+        for slot in &mut self.slots {
+            slot.state = BufferSlotState::Free;
+            slot.request_buffer_called = false;
+            if !slot.is_preallocated {
+                slot.graphic_buffer = None;
+            }
+        }
+        self.connected_api = 0;
+        BinderStatus::NoError
+    }
+
+    fn tx_set_preallocated_buffer(&mut self, parcel: &mut InputParcel<'_>) -> BinderStatus {
+        let Some(slot_idx) = parcel.read_i32().and_then(Self::slot_index) else {
+            return BinderStatus::BadValue;
+        };
+        let Some(opt_buf) = parcel.read_optional_flattened(NV_GRAPHIC_BUFFER_SIZE) else {
+            return BinderStatus::BadValue;
+        };
+        let Some(slot) = self.slots.get_mut(slot_idx) else {
+            return BinderStatus::BadValue;
+        };
+
+        *slot = BufferSlot::default();
+        if let Some(buf_bytes) = opt_buf {
+            let width = read_u32_le(buf_bytes, 4).unwrap_or(self.default_width);
+            let height = read_u32_le(buf_bytes, 8).unwrap_or(self.default_height);
+            let format = read_u32_le(buf_bytes, 16).unwrap_or(self.default_format);
+            slot.graphic_buffer = Some(buf_bytes.to_vec());
+            slot.is_preallocated = true;
+
+            let prealloc_count = self.slots.iter().filter(|s| s.is_preallocated).count();
+            self.override_max_buffer_count = prealloc_count;
+            self.default_width = width;
+            self.default_height = height;
+            self.default_format = format;
+        }
+        BinderStatus::NoError
+    }
+
+    fn write_queue_output(&self, out: &mut OutputParcel) {
+        out.write_u32(self.default_width);
+        out.write_u32(self.default_height);
+        out.write_u32(0);
+        out.write_u32(0);
+    }
+}
+
+fn write_zero_queue_output(out: &mut OutputParcel) {
+    out.write_bytes_aligned(&[0u8; QUEUE_BUFFER_OUTPUT_SIZE]);
+}
+
+fn no_fence_bytes() -> [u8; FENCE_SIZE] {
+    let mut bytes = [0u8; FENCE_SIZE];
+    // num_fences = 0 at 0..4; 4 * (id = -1i32, value = 0u32) at 4..36.
+    for i in 0_usize..4 {
+        let off = 4usize.saturating_add(i.saturating_mul(8));
+        write_bytes_at(&mut bytes, off, &(-1_i32).to_le_bytes());
+    }
+    bytes
+}
+
+fn make_synthetic_nv_graphic_buffer(width: u32, height: u32, format: u32, usage: u32) -> Vec<u8> {
+    let mut buf = vec![0u8; NV_GRAPHIC_BUFFER_SIZE];
+    write_bytes_at(&mut buf, 4, &width.to_le_bytes());
+    write_bytes_at(&mut buf, 8, &height.to_le_bytes());
+    write_bytes_at(&mut buf, 16, &format.to_le_bytes());
+    write_bytes_at(&mut buf, 20, &usage.to_le_bytes());
+    buf
+}
+
+fn buffer_needs_reallocation(buf: &[u8], width: u32, height: u32, format: u32, usage: u32) -> bool {
+    let Some(buf_w) = read_u32_le(buf, 4) else {
+        return true;
+    };
+    let Some(buf_h) = read_u32_le(buf, 8) else {
+        return true;
+    };
+    let Some(buf_fmt) = read_u32_le(buf, 16) else {
+        return true;
+    };
+    let Some(buf_usage) = read_u32_le(buf, 20) else {
+        return true;
+    };
+    buf_w != width || buf_h != height || buf_fmt != format || (buf_usage & usage) != usage
+}
+
+#[derive(Debug, Clone)]
+struct ViDisplay {
+    id: u64,
+    name: &'static str,
+    open_count: u32,
+}
+
+/// Display layer tracked in [`ViState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViLayer {
+    /// Unique 1-based layer identifier.
+    pub id: u64,
+    /// Owning display identifier.
+    pub display_id: u64,
+    /// Optional owning Applet Resource User ID (`Some` for managed layers, `None` for stray).
+    pub owner_aruid: Option<u64>,
+    /// Associated `IHOSBinderDriver` binder identifier.
+    pub binder_id: i32,
+    /// Whether the layer is currently open (`OpenLayer` / `CreateStrayLayer`).
+    pub is_open: bool,
+    /// `true` for stray layers, `false` for managed layers.
+    pub is_stray: bool,
+    /// Layer visibility flag (`SetLayerVisibility`).
+    pub visible: bool,
+    /// Layer Z-order index (`GetLayerZ` / `SetLayerZ`).
+    pub z_index: i32,
+}
+
+/// Per-session mutable state shared across `vi:u`/`vi:s`/`vi:m`, `IHOSBinderDriver`, and
+/// `am::ISelfController::CreateManagedDisplayLayer`.
+#[derive(Debug)]
+pub struct ViState {
+    displays: BTreeMap<u64, ViDisplay>,
+    layers: BTreeMap<u64, ViLayer>,
+    next_layer_id: u64,
+    binders: BTreeMap<i32, BinderBufferQueue>,
+    next_binder_id: i32,
+}
+
+impl Default for ViState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ViState {
+    /// Creates a deterministic [`ViState`] pre-populated with the 5 standard Horizon OS displays.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut displays = BTreeMap::new();
+        for &(id, name) in PREPOPULATED_DISPLAYS {
+            displays.insert(
+                id,
+                ViDisplay {
+                    id,
+                    name,
+                    open_count: 0,
+                },
+            );
+        }
+        Self {
+            displays,
+            layers: BTreeMap::new(),
+            next_layer_id: 1,
+            binders: BTreeMap::new(),
+            next_binder_id: 1,
+        }
+    }
+
+    /// Opens a display by canonical name (`"Default"`, `"External"`, `"Edid"`, `"Internal"`,
+    /// `"Null"`), returning its `display_id` or `VI_OPERATION_FAILED`.
+    pub fn open_display(&mut self, name: &str) -> Result<u64, ResultCode> {
+        for display in self.displays.values_mut() {
+            if display.name == name {
+                display.open_count = display.open_count.saturating_add(1);
+                return Ok(display.id);
+            }
+        }
+        Err(ResultCode::VI_OPERATION_FAILED)
+    }
+
+    /// Closes an open display by `display_id`, returning `VI_NOT_FOUND` if unknown.
+    pub fn close_display(&mut self, display_id: u64) -> Result<(), ResultCode> {
+        let display = self
+            .displays
+            .get_mut(&display_id)
+            .ok_or(ResultCode::VI_NOT_FOUND)?;
+        display.open_count = display.open_count.saturating_sub(1);
+        Ok(())
+    }
+
+    /// Returns `true` if `display_id` exists in the display table.
+    #[must_use]
+    pub fn has_display(&self, display_id: u64) -> bool {
+        self.displays.contains_key(&display_id)
+    }
+
+    /// Creates a managed layer on `display_id` owned by `owner_aruid` and returns its `layer_id`.
+    pub fn create_managed_layer(
+        &mut self,
+        display_id: u64,
+        owner_aruid: u64,
+    ) -> Result<u64, ResultCode> {
+        if !self.has_display(display_id) {
+            return Err(ResultCode::VI_NOT_FOUND);
+        }
+        let layer_id = self.alloc_layer_id()?;
+        let binder_id = self.alloc_binder_id()?;
+        self.binders.insert(binder_id, BinderBufferQueue::new());
+        self.layers.insert(
+            layer_id,
+            ViLayer {
+                id: layer_id,
+                display_id,
+                owner_aruid: Some(owner_aruid),
+                binder_id,
+                is_open: false,
+                is_stray: false,
+                visible: true,
+                z_index: 0,
+            },
+        );
+        Ok(layer_id)
+    }
+
+    /// Destroys a managed layer and its associated binder queue.
+    pub fn destroy_managed_layer(&mut self, layer_id: u64) -> Result<(), ResultCode> {
+        let is_managed = self.layers.get(&layer_id).is_some_and(|l| !l.is_stray);
+        if !is_managed {
+            return Err(ResultCode::VI_NOT_FOUND);
+        }
+        if let Some(layer) = self.layers.remove(&layer_id) {
+            self.binders.remove(&layer.binder_id);
+        }
+        Ok(())
+    }
+
+    /// Opens an existing layer on `display_name` for `aruid` and returns its `binder_id`.
+    pub fn open_layer(
+        &mut self,
+        display_name: &str,
+        layer_id: u64,
+        aruid: u64,
+    ) -> Result<i32, ResultCode> {
+        let display_id = self.open_display(display_name)?;
+        let layer = self
+            .layers
+            .get_mut(&layer_id)
+            .ok_or(ResultCode::VI_NOT_FOUND)?;
+        if layer.display_id != display_id {
+            return Err(ResultCode::VI_NOT_FOUND);
+        }
+        if let Some(owner) = layer.owner_aruid
+            && owner != 0
+            && aruid != 0
+            && owner != aruid
+        {
+            return Err(ResultCode::VI_PERMISSION_DENIED);
+        }
+        layer.is_open = true;
+        Ok(layer.binder_id)
+    }
+
+    /// Closes an open layer without destroying it.
+    pub fn close_layer(&mut self, layer_id: u64) -> Result<(), ResultCode> {
+        let layer = self
+            .layers
+            .get_mut(&layer_id)
+            .ok_or(ResultCode::VI_NOT_FOUND)?;
+        layer.is_open = false;
+        Ok(())
+    }
+
+    /// Creates a stray layer on `display_id` and returns `(layer_id, binder_id)`.
+    pub fn create_stray_layer(&mut self, display_id: u64) -> Result<(u64, i32), ResultCode> {
+        if !self.has_display(display_id) {
+            return Err(ResultCode::VI_NOT_FOUND);
+        }
+        let layer_id = self.alloc_layer_id()?;
+        let binder_id = self.alloc_binder_id()?;
+        self.binders.insert(binder_id, BinderBufferQueue::new());
+        self.layers.insert(
+            layer_id,
+            ViLayer {
+                id: layer_id,
+                display_id,
+                owner_aruid: None,
+                binder_id,
+                is_open: true,
+                is_stray: true,
+                visible: true,
+                z_index: 0,
+            },
+        );
+        Ok((layer_id, binder_id))
+    }
+
+    /// Destroys a stray layer and its associated binder queue.
+    pub fn destroy_stray_layer(&mut self, layer_id: u64) -> Result<(), ResultCode> {
+        let is_stray = self.layers.get(&layer_id).is_some_and(|l| l.is_stray);
+        if !is_stray {
+            return Err(ResultCode::VI_NOT_FOUND);
+        }
+        if let Some(layer) = self.layers.remove(&layer_id) {
+            self.binders.remove(&layer.binder_id);
+        }
+        Ok(())
+    }
+
+    /// Updates layer visibility (`SetLayerVisibility`).
+    pub fn set_layer_visibility(&mut self, layer_id: u64, visible: bool) -> Result<(), ResultCode> {
+        let layer = self
+            .layers
+            .get_mut(&layer_id)
+            .ok_or(ResultCode::VI_NOT_FOUND)?;
+        layer.visible = visible;
+        Ok(())
+    }
+
+    /// Updates layer Z-order (`SetLayerZ`).
+    pub fn set_layer_z(&mut self, layer_id: u64, z: i32) -> Result<(), ResultCode> {
+        let layer = self
+            .layers
+            .get_mut(&layer_id)
+            .ok_or(ResultCode::VI_NOT_FOUND)?;
+        layer.z_index = z;
+        Ok(())
+    }
+
+    /// Queries layer Z-order (`GetLayerZ`).
+    pub fn get_layer_z(&self, layer_id: u64) -> Result<i32, ResultCode> {
+        let layer = self.layers.get(&layer_id).ok_or(ResultCode::VI_NOT_FOUND)?;
+        Ok(layer.z_index)
+    }
+
+    /// Returns `true` if `binder_id` exists in the binder table.
+    #[must_use]
+    pub fn has_binder(&self, binder_id: i32) -> bool {
+        self.binders.contains_key(&binder_id)
+    }
+
+    /// Returns a shared reference to a [`BinderBufferQueue`], if present.
+    #[must_use]
+    pub fn binder(&self, binder_id: i32) -> Option<&BinderBufferQueue> {
+        self.binders.get(&binder_id)
+    }
+
+    /// Returns a mutable reference to a [`BinderBufferQueue`], if present.
+    pub fn binder_mut(&mut self, binder_id: i32) -> Option<&mut BinderBufferQueue> {
+        self.binders.get_mut(&binder_id)
+    }
+
+    /// Returns a shared reference to a [`ViLayer`], if present.
+    #[must_use]
+    pub fn layer(&self, layer_id: u64) -> Option<&ViLayer> {
+        self.layers.get(&layer_id)
+    }
+
+    /// Returns the number of live layers.
+    #[must_use]
+    pub fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Returns the number of live binder queues.
+    #[must_use]
+    pub fn binder_count(&self) -> usize {
+        self.binders.len()
+    }
+
+    fn alloc_layer_id(&mut self) -> Result<u64, ResultCode> {
+        let id = self.next_layer_id;
+        self.next_layer_id = self
+            .next_layer_id
+            .checked_add(1)
+            .ok_or(ResultCode::KERNEL_OUT_OF_RESOURCE)?;
+        Ok(id)
+    }
+
+    fn alloc_binder_id(&mut self) -> Result<i32, ResultCode> {
+        let id = self.next_binder_id;
+        self.next_binder_id = self
+            .next_binder_id
+            .checked_add(1)
+            .ok_or(ResultCode::KERNEL_OUT_OF_RESOURCE)?;
+        Ok(id)
+    }
+}
+
+/// Static command table for `vi::IApplicationRootService` (`vi:u`).
+pub const VI_APPLICATION_ROOT_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
+    cmd_id: 0,
+    name: "GetDisplayService",
+    status: ServiceCmdStatus::Implemented,
+}];
+
+/// Static command table for `vi::ISystemRootService` (`vi:s`).
+pub const VI_SYSTEM_ROOT_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
+    cmd_id: 1,
+    name: "GetDisplayService",
+    status: ServiceCmdStatus::Implemented,
+}];
+
+/// Static command table for `vi::IManagerRootService` (`vi:m`).
+pub const VI_MANAGER_ROOT_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
+    cmd_id: 2,
+    name: "GetDisplayService",
+    status: ServiceCmdStatus::Implemented,
+}];
+
+/// Static command table for `vi::IApplicationDisplayService`.
+pub const APPLICATION_DISPLAY_SERVICE_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 100,
+        name: "GetRelayService",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 101,
+        name: "GetSystemDisplayService",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 102,
+        name: "GetManagerDisplayService",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 103,
+        name: "GetIndirectDisplayTransactionService",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1000,
+        name: "ListDisplays",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1010,
+        name: "OpenDisplay",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1011,
+        name: "OpenDefaultDisplay",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1020,
+        name: "CloseDisplay",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1101,
+        name: "SetDisplayEnabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1102,
+        name: "GetDisplayResolution",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2020,
+        name: "OpenLayer",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2021,
+        name: "CloseLayer",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2030,
+        name: "CreateStrayLayer",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2031,
+        name: "DestroyStrayLayer",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2101,
+        name: "SetLayerScalingMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2102,
+        name: "ConvertScalingMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 5202,
+        name: "GetDisplayVsyncEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `vi::ISystemDisplayService`.
+pub const SYSTEM_DISPLAY_SERVICE_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 2204,
+        name: "GetLayerZ",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2205,
+        name: "SetLayerZ",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2207,
+        name: "SetLayerVisibility",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3000,
+        name: "ListDisplayModes",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3200,
+        name: "GetDisplayMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `vi::IManagerDisplayService`.
+pub const MANAGER_DISPLAY_SERVICE_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 2010,
+        name: "CreateManagedLayer",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2011,
+        name: "DestroyManagedLayer",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 6000,
+        name: "AddToLayerStack",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 6002,
+        name: "SetLayerVisibility",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `nvnflinger::IHOSBinderDriver`.
+pub const HOS_BINDER_DRIVER_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "TransactParcel",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "AdjustRefcount",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "GetNativeHandle",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "TransactParcelAuto",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Horizon OS `vi:u` / `vi:s` / `vi:m` root service handler.
+#[derive(Debug)]
+pub struct ViRootService {
+    permission: ViPermission,
+    state: Arc<Mutex<ViState>>,
+}
+
+impl ViRootService {
+    /// Creates a `vi:*` root service with a fresh per-session [`ViState`].
+    #[must_use]
+    pub fn new(permission: ViPermission) -> Self {
+        Self::with_state(permission, Arc::new(Mutex::new(ViState::new())))
+    }
+
+    /// Creates a `vi:*` root service sharing `state` across the session.
+    #[must_use]
+    pub const fn with_state(permission: ViPermission, state: Arc<Mutex<ViState>>) -> Self {
+        Self { permission, state }
+    }
+}
+
+impl ServiceHandler for ViRootService {
+    fn service_name(&self) -> &'static str {
+        self.permission.service_name()
+    }
+
+    fn interface_name(&self) -> &'static str {
+        self.permission.interface_name()
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        match self.permission {
+            ViPermission::User => VI_APPLICATION_ROOT_COMMANDS,
+            ViPermission::System => VI_SYSTEM_ROOT_COMMANDS,
+            ViPermission::Manager => VI_MANAGER_ROOT_COMMANDS,
+        }
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        if req.cmd_id == self.permission.get_display_service_cmd_id() {
+            let Some(raw_policy) = read_u32_le(req.raw_in, 0) else {
+                return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+            };
+            let Some(policy) = ViPolicy::from_raw(raw_policy) else {
+                return IpcResponse::err(ResultCode::VI_PERMISSION_DENIED);
+            };
+            if !self.permission.allows_policy(policy) {
+                return IpcResponse::err(ResultCode::VI_PERMISSION_DENIED);
+            }
+            IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: Vec::new(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::Interface(Box::new(
+                    ApplicationDisplayService::new(
+                        self.permission.service_name(),
+                        Arc::clone(&self.state),
+                    ),
+                ))],
+                always_move_handles: false,
+            }
+        } else {
+            ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+            IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+        }
+    }
+}
+
+/// Horizon OS `vi::IApplicationDisplayService` sub-interface.
+#[derive(Debug)]
+pub struct ApplicationDisplayService {
+    service: &'static str,
+    state: Arc<Mutex<ViState>>,
+    open_layers: BTreeSet<u64>,
+    stray_layers: BTreeSet<u64>,
+    vsync_events: BTreeMap<u64, KernelObjectHandle>,
+}
+
+impl ApplicationDisplayService {
+    /// Creates a `vi::IApplicationDisplayService` bound to `service` and `state`.
+    #[must_use]
+    pub const fn new(service: &'static str, state: Arc<Mutex<ViState>>) -> Self {
+        Self {
+            service,
+            state,
+            open_layers: BTreeSet::new(),
+            stray_layers: BTreeSet::new(),
+            vsync_events: BTreeMap::new(),
+        }
+    }
+
+    fn handle_list_displays(req: &IpcRequest<'_>) -> IpcResponse {
+        let cap = req.buffer_b_lens.first().copied().unwrap_or(0);
+        if cap >= DISPLAY_INFO_SIZE {
+            let mut info = vec![0u8; DISPLAY_INFO_SIZE];
+            write_bytes_at(&mut info, 0, b"Default");
+            if let Some(slot) = info.get_mut(0x40) {
+                *slot = 1;
+            }
+            write_bytes_at(&mut info, 0x48, &1_u64.to_le_bytes());
+            write_bytes_at(
+                &mut info,
+                0x50,
+                &u64::from(DisplayResolution::DockedWidth as u32).to_le_bytes(),
+            );
+            write_bytes_at(
+                &mut info,
+                0x58,
+                &u64::from(DisplayResolution::DockedHeight as u32).to_le_bytes(),
+            );
+            IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: 1_u64.to_le_bytes().to_vec(),
+                out_buffers_b: vec![(0, info)],
+                out_buffers_c: Vec::new(),
+                out_objects: Vec::new(),
+                always_move_handles: false,
+            }
+        } else {
+            IpcResponse::ok_raw(0_u64.to_le_bytes().to_vec())
+        }
+    }
+
+    fn handle_open_display(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(name_bytes) = req.raw_in.get(0..DISPLAY_NAME_SIZE) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(name) = decode_cstr(name_bytes) else {
+            return IpcResponse::err(ResultCode::VI_OPERATION_FAILED);
+        };
+        let Ok(mut guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        match guard.open_display(name) {
+            Ok(display_id) => IpcResponse::ok_raw(display_id.to_le_bytes().to_vec()),
+            Err(rc) => IpcResponse::err(rc),
+        }
+    }
+
+    fn handle_open_default_display(&self) -> IpcResponse {
+        let Ok(mut guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        match guard.open_display("Default") {
+            Ok(display_id) => IpcResponse::ok_raw(display_id.to_le_bytes().to_vec()),
+            Err(rc) => IpcResponse::err(rc),
+        }
+    }
+
+    fn handle_close_display(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(display_id) = read_u64_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(mut guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        match guard.close_display(display_id) {
+            Ok(()) => IpcResponse::ok(),
+            Err(rc) => IpcResponse::err(rc),
+        }
+    }
+
+    fn handle_open_layer(&mut self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(name_bytes) = req.raw_in.get(0..DISPLAY_NAME_SIZE) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(layer_id) = read_u64_le(req.raw_in, 64) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let aruid = match req.caller_pid {
+            Some(pid) => pid,
+            None => match read_u64_le(req.raw_in, 72) {
+                Some(v) => v,
+                None => return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE),
+            },
+        };
+        let Some(name) = decode_cstr(name_bytes) else {
+            return IpcResponse::err(ResultCode::VI_OPERATION_FAILED);
+        };
+
+        let binder_id = {
+            let Ok(mut guard) = self.state.lock() else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+            };
+            match guard.open_layer(name, layer_id, aruid) {
+                Ok(id) => id,
+                Err(rc) => return IpcResponse::err(rc),
+            }
+        };
+
+        self.open_layers.insert(layer_id);
+
+        let parcel = OutputParcel::write_interface_native_window(binder_id);
+        let parcel_size = u64::try_from(parcel.len()).unwrap_or(0);
+        let out_buffers_b = clamp_b_buffer(req, parcel);
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: parcel_size.to_le_bytes().to_vec(),
+            out_buffers_b,
+            out_buffers_c: Vec::new(),
+            out_objects: Vec::new(),
+            always_move_handles: false,
+        }
+    }
+
+    fn handle_close_layer(&mut self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(layer_id) = read_u64_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        if !self.open_layers.remove(&layer_id) {
+            return IpcResponse::err(ResultCode::VI_NOT_FOUND);
+        }
+        let Ok(mut guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        match guard.close_layer(layer_id) {
+            Ok(()) => IpcResponse::ok(),
+            Err(rc) => IpcResponse::err(rc),
+        }
+    }
+
+    fn handle_create_stray_layer(&mut self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(_flags) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(display_id) = read_u64_le(req.raw_in, 8) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+
+        let (layer_id, binder_id) = {
+            let Ok(mut guard) = self.state.lock() else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+            };
+            match guard.create_stray_layer(display_id) {
+                Ok(pair) => pair,
+                Err(rc) => return IpcResponse::err(rc),
+            }
+        };
+
+        self.stray_layers.insert(layer_id);
+
+        let parcel = OutputParcel::write_interface_native_window(binder_id);
+        let parcel_size = u64::try_from(parcel.len()).unwrap_or(0);
+        let mut raw_out = Vec::with_capacity(16);
+        raw_out.extend_from_slice(&layer_id.to_le_bytes());
+        raw_out.extend_from_slice(&parcel_size.to_le_bytes());
+        let out_buffers_b = clamp_b_buffer(req, parcel);
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out,
+            out_buffers_b,
+            out_buffers_c: Vec::new(),
+            out_objects: Vec::new(),
+            always_move_handles: false,
+        }
+    }
+
+    fn handle_destroy_stray_layer(&mut self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(layer_id) = read_u64_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        if !self.stray_layers.remove(&layer_id) {
+            return IpcResponse::err(ResultCode::VI_NOT_FOUND);
+        }
+        let Ok(mut guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        match guard.destroy_stray_layer(layer_id) {
+            Ok(()) => IpcResponse::ok(),
+            Err(rc) => IpcResponse::err(rc),
+        }
+    }
+
+    fn handle_get_display_vsync_event(
+        &mut self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
+        let Some(display_id) = read_u64_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let exists = {
+            let Ok(guard) = self.state.lock() else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+            };
+            guard.has_display(display_id)
+        };
+        if !exists {
+            return IpcResponse::err(ResultCode::VI_NOT_FOUND);
+        }
+        if self.vsync_events.contains_key(&display_id) {
+            return IpcResponse::err(ResultCode::VI_PERMISSION_DENIED);
+        }
+        let obj_h = match ctx.create_owned_event(true) {
+            Ok(h) => h,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+        self.vsync_events.insert(display_id, obj_h);
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::CopyHandle(obj_h)],
+            always_move_handles: false,
+        }
+    }
+}
+
+impl ServiceHandler for ApplicationDisplayService {
+    fn service_name(&self) -> &'static str {
+        self.service
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "vi::IApplicationDisplayService"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        APPLICATION_DISPLAY_SERVICE_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            100 | 103 => IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: Vec::new(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::Interface(Box::new(HosBinderDriver::new(
+                    self.service,
+                    Arc::clone(&self.state),
+                )))],
+                always_move_handles: false,
+            },
+            101 => IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: Vec::new(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::Interface(Box::new(SystemDisplayService::new(
+                    self.service,
+                    Arc::clone(&self.state),
+                )))],
+                always_move_handles: false,
+            },
+            102 => IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: Vec::new(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::Interface(Box::new(ManagerDisplayService::new(
+                    self.service,
+                    Arc::clone(&self.state),
+                )))],
+                always_move_handles: false,
+            },
+            1000 => Self::handle_list_displays(req),
+            1010 => self.handle_open_display(req),
+            1011 => self.handle_open_default_display(),
+            1020 => self.handle_close_display(req),
+            1101 => {
+                if read_u32_le(req.raw_in, 0).is_none() || read_u64_le(req.raw_in, 8).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
+            1102 => {
+                if read_u64_le(req.raw_in, 0).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                let mut raw_out = Vec::with_capacity(16);
+                raw_out.extend_from_slice(
+                    &i64::from(DisplayResolution::UndockedWidth as u32).to_le_bytes(),
+                );
+                raw_out.extend_from_slice(
+                    &i64::from(DisplayResolution::UndockedHeight as u32).to_le_bytes(),
+                );
+                IpcResponse::ok_raw(raw_out)
+            }
+            2020 => self.handle_open_layer(req),
+            2021 => self.handle_close_layer(req),
+            2030 => self.handle_create_stray_layer(req),
+            2031 => self.handle_destroy_stray_layer(req),
+            2101 => {
+                let Some(raw_mode) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if read_u64_le(req.raw_in, 8).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                let Some(mode) = NintendoScaleMode::from_raw(raw_mode) else {
+                    return IpcResponse::err(ResultCode::VI_OPERATION_FAILED);
+                };
+                match mode {
+                    NintendoScaleMode::ScaleToWindow | NintendoScaleMode::PreserveAspectRatio => {
+                        IpcResponse::ok()
+                    }
+                    NintendoScaleMode::None
+                    | NintendoScaleMode::Freeze
+                    | NintendoScaleMode::ScaleAndCrop => {
+                        IpcResponse::err(ResultCode::VI_NOT_SUPPORTED)
+                    }
+                }
+            }
+            2102 => {
+                let Some(raw_mode) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Some(mode) = NintendoScaleMode::from_raw(raw_mode) else {
+                    return IpcResponse::err(ResultCode::VI_OPERATION_FAILED);
+                };
+                let converted = mode.convert() as u64;
+                IpcResponse::ok_raw(converted.to_le_bytes().to_vec())
+            }
+            5202 => self.handle_get_display_vsync_event(ctx, req),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        let events = std::mem::take(&mut self.vsync_events);
+        for (_, obj_h) in events {
+            let _ = ctx.release_service_ref(obj_h);
+        }
+        let open_layers = std::mem::take(&mut self.open_layers);
+        let stray_layers = std::mem::take(&mut self.stray_layers);
+        if let Ok(mut guard) = self.state.lock() {
+            for layer_id in open_layers {
+                let _ = guard.close_layer(layer_id);
+            }
+            for layer_id in stray_layers {
+                let _ = guard.destroy_stray_layer(layer_id);
+            }
+        }
+    }
+}
+
+/// Horizon OS `vi::ISystemDisplayService` sub-interface.
+#[derive(Debug)]
+pub struct SystemDisplayService {
+    service: &'static str,
+    state: Arc<Mutex<ViState>>,
+}
+
+impl SystemDisplayService {
+    /// Creates a `vi::ISystemDisplayService` bound to `service` and `state`.
+    #[must_use]
+    pub const fn new(service: &'static str, state: Arc<Mutex<ViState>>) -> Self {
+        Self { service, state }
+    }
+}
+
+impl ServiceHandler for SystemDisplayService {
+    fn service_name(&self) -> &'static str {
+        self.service
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "vi::ISystemDisplayService"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        SYSTEM_DISPLAY_SERVICE_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            2204 => {
+                let Some(layer_id) = read_u64_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                match guard.get_layer_z(layer_id) {
+                    Ok(z) => IpcResponse::ok_raw(i64::from(z).to_le_bytes().to_vec()),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            2205 => {
+                let Some(layer_id) = read_u64_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Some(z) = read_i32_le(req.raw_in, 8) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if req.raw_in.len() < 16 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                match guard.set_layer_z(layer_id, z) {
+                    Ok(()) => IpcResponse::ok(),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            2207 => {
+                let Some(&visible) = req.raw_in.first() else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Some(layer_id) = read_u64_le(req.raw_in, 8) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                match guard.set_layer_visibility(layer_id, visible != 0) {
+                    Ok(()) => IpcResponse::ok(),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            3000 => {
+                if read_u64_le(req.raw_in, 0).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                let cap = req.buffer_b_lens.first().copied().unwrap_or(0);
+                if cap >= DISPLAY_MODE_SIZE {
+                    let mode = encode_display_mode(
+                        DisplayResolution::DockedWidth as u32,
+                        DisplayResolution::DockedHeight as u32,
+                        60.0,
+                    );
+                    IpcResponse {
+                        result: ResultCode::SUCCESS,
+                        raw_out: 1_u64.to_le_bytes().to_vec(),
+                        out_buffers_b: vec![(0, mode)],
+                        out_buffers_c: Vec::new(),
+                        out_objects: Vec::new(),
+                        always_move_handles: false,
+                    }
+                } else {
+                    IpcResponse::ok_raw(0_u64.to_le_bytes().to_vec())
+                }
+            }
+            3200 => {
+                if read_u64_le(req.raw_in, 0).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok_raw(encode_display_mode(
+                    DisplayResolution::UndockedWidth as u32,
+                    DisplayResolution::UndockedHeight as u32,
+                    60.0,
+                ))
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+/// Horizon OS `vi::IManagerDisplayService` sub-interface.
+#[derive(Debug)]
+pub struct ManagerDisplayService {
+    service: &'static str,
+    state: Arc<Mutex<ViState>>,
+}
+
+impl ManagerDisplayService {
+    /// Creates a `vi::IManagerDisplayService` bound to `service` and `state`.
+    #[must_use]
+    pub const fn new(service: &'static str, state: Arc<Mutex<ViState>>) -> Self {
+        Self { service, state }
+    }
+}
+
+impl ServiceHandler for ManagerDisplayService {
+    fn service_name(&self) -> &'static str {
+        self.service
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "vi::IManagerDisplayService"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        MANAGER_DISPLAY_SERVICE_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            2010 => {
+                if read_u32_le(req.raw_in, 0).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                let Some(display_id) = read_u64_le(req.raw_in, 8) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Some(aruid) = read_u64_le(req.raw_in, 16) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                match guard.create_managed_layer(display_id, aruid) {
+                    Ok(layer_id) => IpcResponse::ok_raw(layer_id.to_le_bytes().to_vec()),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            2011 => {
+                let Some(layer_id) = read_u64_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                match guard.destroy_managed_layer(layer_id) {
+                    Ok(()) => IpcResponse::ok(),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            6000 => {
+                if read_u32_le(req.raw_in, 0).is_none() || read_u64_le(req.raw_in, 8).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
+            6002 => {
+                let Some(&visible) = req.raw_in.first() else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Some(layer_id) = read_u64_le(req.raw_in, 8) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                match guard.set_layer_visibility(layer_id, visible != 0) {
+                    Ok(()) => IpcResponse::ok(),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+/// Horizon OS `nvnflinger::IHOSBinderDriver` sub-interface.
+#[derive(Debug)]
+pub struct HosBinderDriver {
+    service: &'static str,
+    state: Arc<Mutex<ViState>>,
+    native_events: BTreeMap<(i32, u32), KernelObjectHandle>,
+}
+
+impl HosBinderDriver {
+    /// Creates an `nvnflinger::IHOSBinderDriver` bound to `service` and `state`.
+    #[must_use]
+    pub const fn new(service: &'static str, state: Arc<Mutex<ViState>>) -> Self {
+        Self {
+            service,
+            state,
+            native_events: BTreeMap::new(),
+        }
+    }
+
+    fn handle_transact(&self, req: &IpcRequest<'_>, auto_select: bool) -> IpcResponse {
+        let (Some(binder_id), Some(code), Some(_flags)) = (
+            read_i32_le(req.raw_in, 0),
+            read_u32_le(req.raw_in, 4),
+            read_u32_le(req.raw_in, 8),
+        ) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+
+        let in_parcel: &[u8] = if auto_select {
+            req.buffers_a
+                .first()
+                .filter(|b| !b.is_empty())
+                .or_else(|| req.buffers_x.first())
+                .map_or(&[], Vec::as_slice)
+        } else {
+            req.buffers_a.first().map_or(&[], Vec::as_slice)
+        };
+
+        let reply = {
+            let Ok(mut guard) = self.state.lock() else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+            };
+            let Some(binder) = guard.binder_mut(binder_id) else {
+                return IpcResponse::ok();
+            };
+            binder.transact(code, in_parcel)
+        };
+
+        let mut out_buffers_b = Vec::new();
+        let mut out_buffers_c = Vec::new();
+        if auto_select {
+            let b_cap = req.buffer_b_lens.first().copied().unwrap_or(0);
+            let c_cap = req.buffer_c_lens.first().copied().unwrap_or(0);
+            if b_cap > 0 {
+                let mut clamped = reply;
+                clamped.truncate(b_cap);
+                out_buffers_b.push((0, clamped));
+            } else if c_cap > 0 {
+                let mut clamped = reply;
+                clamped.truncate(c_cap);
+                out_buffers_c.push((0, clamped));
+            }
+        } else {
+            out_buffers_b = clamp_b_buffer(req, reply);
+        }
+
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b,
+            out_buffers_c,
+            out_objects: Vec::new(),
+            always_move_handles: false,
+        }
+    }
+
+    fn handle_adjust_refcount(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let (Some(binder_id), Some(addval), Some(ref_type)) = (
+            read_i32_le(req.raw_in, 0),
+            read_i32_le(req.raw_in, 4),
+            read_i32_le(req.raw_in, 8),
+        ) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        if ref_type != 0 && ref_type != 1 {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_ARGUMENT);
+        }
+        let Ok(mut guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        if let Some(binder) = guard.binder_mut(binder_id) {
+            binder.adjust_refcount(addval, ref_type == 1);
+        }
+        IpcResponse::ok()
+    }
+
+    fn handle_get_native_handle(
+        &mut self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
+        let (Some(binder_id), Some(type_id)) =
+            (read_i32_le(req.raw_in, 0), read_u32_le(req.raw_in, 4))
+        else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+
+        let exists = {
+            let Ok(guard) = self.state.lock() else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+            };
+            guard.has_binder(binder_id)
+        };
+        if !exists {
+            return IpcResponse::err(ResultCode::VI_NOT_FOUND);
+        }
+
+        let key = (binder_id, type_id);
+        let obj_h = if let Some(&existing) = self.native_events.get(&key) {
+            existing
+        } else {
+            match ctx.create_owned_event(true) {
+                Ok(h) => {
+                    self.native_events.insert(key, h);
+                    h
+                }
+                Err(rc) => return IpcResponse::err(rc),
+            }
+        };
+
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::CopyHandle(obj_h)],
+            always_move_handles: false,
+        }
+    }
+}
+
+impl ServiceHandler for HosBinderDriver {
+    fn service_name(&self) -> &'static str {
+        self.service
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "nvnflinger::IHOSBinderDriver"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        HOS_BINDER_DRIVER_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => self.handle_transact(req, false),
+            1 => self.handle_adjust_refcount(req),
+            2 => self.handle_get_native_handle(ctx, req),
+            3 => self.handle_transact(req, true),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        let events = std::mem::take(&mut self.native_events);
+        for (_, obj_h) in events {
+            let _ = ctx.release_service_ref(obj_h);
+        }
+    }
+}
+
+fn clamp_b_buffer(req: &IpcRequest<'_>, mut payload: Vec<u8>) -> Vec<(usize, Vec<u8>)> {
+    let cap = req.buffer_b_lens.first().copied().unwrap_or(0);
+    if cap == 0 {
+        return Vec::new();
+    }
+    payload.truncate(cap);
+    vec![(0, payload)]
+}
+
+fn encode_display_mode(width: u32, height: u32, refresh_rate: f32) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(DISPLAY_MODE_SIZE);
+    buf.extend_from_slice(&width.to_le_bytes());
+    buf.extend_from_slice(&height.to_le_bytes());
+    buf.extend_from_slice(&refresh_rate.to_le_bytes());
+    buf.extend_from_slice(&0_u32.to_le_bytes());
+    buf
+}
+
+fn decode_cstr(bytes: &[u8]) -> Option<&str> {
+    let nul_pos = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let slice = bytes.get(..nul_pos)?;
+    std::str::from_utf8(slice).ok()
+}
+
+const fn align_up_4(n: usize) -> Option<usize> {
+    match n.checked_add(3) {
+        Some(v) => Some(v & !3),
+        None => None,
+    }
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let arr: [u8; 4] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+fn read_i32_le(bytes: &[u8], offset: usize) -> Option<i32> {
+    let end = offset.checked_add(4)?;
+    let arr: [u8; 4] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(i32::from_le_bytes(arr))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let arr: [u8; 8] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u64::from_le_bytes(arr))
+}
+
+fn write_bytes_at(dst: &mut [u8], offset: usize, src: &[u8]) {
+    if let Some(end) = offset.checked_add(src.len())
+        && let Some(slice) = dst.get_mut(offset..end)
+    {
+        slice.copy_from_slice(src);
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "unit tests for vi and IHOSBinderDriver services"
+)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use viberden_hw_spec::{PlatformFacts, hos_catalog};
+
+    use super::*;
+    use crate::ipc::wire::{BufferDescriptorABW, BufferDescriptorC, BufferDescriptorX};
+    use crate::ipc::{IpcBridge, IpcRouter};
+    use crate::services::test_harness::{
+        BUF_A0_VA, BUF_B0_VA, BUF_C0_VA, BUF_X0_VA, MockGuestMem, build_cmif_req, make_kernel,
+        open_direct_session, resolve_move_session, send_cmif,
+    };
+
+    /// Builds an Android `InputParcel` carrying an ASCII interface token (`"android.gui.IGraphicBufferProducer"`)
+    /// followed by `body` bytes.
+    fn build_input_parcel(body: &[u8]) -> Vec<u8> {
+        let token = "android.gui.IGraphicBufferProducer";
+        let mut data = Vec::new();
+        data.extend_from_slice(&0x100_u32.to_le_bytes()); // unknown
+        let len_u32 = u32::try_from(token.len()).expect("token len");
+        data.extend_from_slice(&len_u32.to_le_bytes());
+        for ch in token.encode_utf16() {
+            data.extend_from_slice(&ch.to_le_bytes());
+        }
+        data.extend_from_slice(&0_u16.to_le_bytes()); // NUL terminator
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+        data.extend_from_slice(body);
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+
+        let data_size = u32::try_from(data.len()).expect("data size");
+        let data_offset = 16_u32;
+        let objects_size = 0_u32;
+        let objects_offset = data_offset + data_size;
+
+        let mut out = Vec::with_capacity(16 + data.len());
+        out.extend_from_slice(&data_size.to_le_bytes());
+        out.extend_from_slice(&data_offset.to_le_bytes());
+        out.extend_from_slice(&objects_size.to_le_bytes());
+        out.extend_from_slice(&objects_offset.to_le_bytes());
+        out.extend_from_slice(&data);
+        out
+    }
+
+    fn parse_reply_data(reply: &[u8]) -> &[u8] {
+        let data_size = usize::try_from(read_u32_le(reply, 0).expect("data_size")).expect("usize");
+        let data_offset =
+            usize::try_from(read_u32_le(reply, 4).expect("data_offset")).expect("usize");
+        &reply[data_offset..data_offset + data_size]
+    }
+
+    fn build_queue_buffer_input(scaling_mode: u32, sticky_transform: u32) -> Vec<u8> {
+        let mut body = vec![0u8; QUEUE_BUFFER_INPUT_SIZE];
+        write_bytes_at(&mut body, 28, &scaling_mode.to_le_bytes());
+        write_bytes_at(&mut body, 36, &sticky_transform.to_le_bytes());
+        let mut out = Vec::with_capacity(8 + QUEUE_BUFFER_INPUT_SIZE);
+        out.extend_from_slice(
+            &u32::try_from(QUEUE_BUFFER_INPUT_SIZE)
+                .expect("queue input size")
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(&0_u32.to_le_bytes()); // fd_count
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn command_tables_match_hos_catalog_for_vi_root_and_application_display() {
+        let tables: &[(&str, &[ServiceCmdMeta])] = &[
+            ("vi::IApplicationRootService", VI_APPLICATION_ROOT_COMMANDS),
+            ("vi::ISystemRootService", VI_SYSTEM_ROOT_COMMANDS),
+            ("vi::IManagerRootService", VI_MANAGER_ROOT_COMMANDS),
+            (
+                "vi::IApplicationDisplayService",
+                APPLICATION_DISPLAY_SERVICE_COMMANDS,
+            ),
+        ];
+        for &(iface, cmds) in tables {
+            for cmd in cmds {
+                assert_eq!(
+                    hos_catalog::lookup_command(iface, cmd.cmd_id),
+                    Some(cmd.name),
+                    "catalog drift for {iface} cmd {}",
+                    cmd.cmd_id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn output_parcel_native_window_exact_60_byte_layout() {
+        let parcel = OutputParcel::write_interface_native_window(7);
+        assert_eq!(parcel.len(), NATIVE_WINDOW_PARCEL_SIZE);
+        // Header: data_size=40, data_offset=16, objects_size=4, objects_offset=56
+        assert_eq!(read_u32_le(&parcel, 0), Some(40));
+        assert_eq!(read_u32_le(&parcel, 4), Some(16));
+        assert_eq!(read_u32_le(&parcel, 8), Some(4));
+        assert_eq!(read_u32_le(&parcel, 12), Some(56));
+        // NativeWindow body at offset 16..56
+        assert_eq!(read_u32_le(&parcel, 16), Some(2)); // magic
+        assert_eq!(read_u32_le(&parcel, 20), Some(1)); // pid
+        assert_eq!(read_u64_le(&parcel, 24), Some(7)); // id
+        assert_eq!(&parcel[32..40], &[0u8; 8]);
+        assert_eq!(&parcel[40..48], b"dispdrv\0");
+        assert_eq!(&parcel[48..56], &[0u8; 8]);
+        // Object offset at 56..60
+        assert_eq!(read_u32_le(&parcel, 56), Some(0));
+    }
+
+    #[test]
+    fn input_parcel_rejects_malformed_truncated_and_overflowing_inputs() {
+        // Too short for header
+        assert!(InputParcel::parse(&[]).is_none());
+        assert!(InputParcel::parse(&[0u8; 15]).is_none());
+
+        // data_offset < 16
+        let mut bad_off = vec![0u8; 32];
+        write_bytes_at(&mut bad_off, 0, &4_u32.to_le_bytes());
+        write_bytes_at(&mut bad_off, 4, &8_u32.to_le_bytes());
+        assert!(InputParcel::parse(&bad_off).is_none());
+
+        // data_offset + data_size overflow
+        let mut overflow = vec![0u8; 32];
+        write_bytes_at(&mut overflow, 0, &u32::MAX.to_le_bytes());
+        write_bytes_at(&mut overflow, 4, &16_u32.to_le_bytes());
+        assert!(InputParcel::parse(&overflow).is_none());
+
+        // Token length = u32::MAX overflow
+        let mut bad_token = vec![0u8; 32];
+        write_bytes_at(&mut bad_token, 0, &16_u32.to_le_bytes());
+        write_bytes_at(&mut bad_token, 4, &16_u32.to_le_bytes());
+        write_bytes_at(&mut bad_token, 20, &u32::MAX.to_le_bytes());
+        assert!(InputParcel::parse(&bad_token).is_none());
+
+        // BinderBufferQueue::transact fails closed with BadValue (-22) on malformed parcel
+        let mut queue = BinderBufferQueue::new();
+        let reply = queue.transact(10, &[0xFF; 5]);
+        let body = parse_reply_data(&reply);
+        assert_eq!(read_i32_le(body, 0), Some(BinderStatus::BadValue as i32));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end BufferQueueProducer transaction lifecycle test"
+    )]
+    fn binder_buffer_queue_headless_double_buffer_recycle_and_transactions() {
+        let mut queue = BinderBufferQueue::new();
+
+        // Connect (code 10): enable_listener=0, api=2 (Cpu), producer_controlled=0
+        let mut connect_body = Vec::new();
+        connect_body.extend_from_slice(&0_u32.to_le_bytes());
+        connect_body.extend_from_slice(&2_i32.to_le_bytes());
+        connect_body.extend_from_slice(&0_u32.to_le_bytes());
+        let reply = queue.transact(10, &build_input_parcel(&connect_body));
+        let data = parse_reply_data(&reply);
+        assert_eq!(read_u32_le(data, 0), Some(1280));
+        assert_eq!(read_u32_le(data, 4), Some(720));
+        assert_eq!(read_i32_le(data, 16), Some(BinderStatus::NoError as i32));
+        assert_eq!(queue.connected_api(), 2);
+
+        // Duplicate Connect fails with BadValue
+        let dup_reply = queue.transact(10, &build_input_parcel(&connect_body));
+        assert_eq!(
+            read_i32_le(parse_reply_data(&dup_reply), 16),
+            Some(BinderStatus::BadValue as i32)
+        );
+
+        // Query (code 9) all supported keys + unknown key
+        let expected_queries: [(i32, i32); 14] = [
+            (0, 1280),
+            (1, 720),
+            (2, 1),
+            (3, 1),
+            (4, 1),
+            (5, 1),
+            (6, 1280),
+            (7, 720),
+            (8, 0),
+            (9, 0),
+            (10, 0),
+            (11, 0),
+            (12, 2),
+            (13, 0),
+        ];
+        for (what, expected) in expected_queries {
+            let r = queue.transact(9, &build_input_parcel(&what.to_le_bytes()));
+            let d = parse_reply_data(&r);
+            assert_eq!(read_i32_le(d, 0), Some(expected), "query {what}");
+            assert_eq!(read_i32_le(d, 4), Some(BinderStatus::NoError as i32));
+        }
+        let bad_q = queue.transact(9, &build_input_parcel(&99_i32.to_le_bytes()));
+        assert_eq!(
+            read_i32_le(parse_reply_data(&bad_q), 4),
+            Some(BinderStatus::BadValue as i32)
+        );
+
+        // 4 full Dequeue -> Request -> Queue cycles with default double-buffering (never stalls!)
+        for cycle in 0_u64..4 {
+            let mut deq_body = Vec::new();
+            deq_body.extend_from_slice(&0_u32.to_le_bytes()); // is_async
+            deq_body.extend_from_slice(&0_u32.to_le_bytes()); // default width
+            deq_body.extend_from_slice(&0_u32.to_le_bytes()); // default height
+            deq_body.extend_from_slice(&0_u32.to_le_bytes()); // default format
+            deq_body.extend_from_slice(&0_u32.to_le_bytes()); // usage
+            let deq_reply = queue.transact(3, &build_input_parcel(&deq_body));
+            let deq_data = parse_reply_data(&deq_reply);
+            let slot = read_i32_le(deq_data, 0).expect("slot");
+            assert!(slot == 0 || slot == 1, "unexpected slot {slot}");
+            // Flattened Fence at offset 4: is_valid=1 (4 B), size=36 (8 B), body (36 B) => status at 52
+            assert_eq!(read_u32_le(deq_data, 4), Some(1));
+            assert_eq!(read_u64_le(deq_data, 8), Some(FENCE_SIZE as u64));
+            let expected_status = if cycle < 2 {
+                BinderStatus::BufferNeedsReallocation as i32
+            } else {
+                BinderStatus::NoError as i32
+            };
+            assert_eq!(read_i32_le(deq_data, 52), Some(expected_status));
+
+            // RequestBuffer (code 1)
+            let req_reply = queue.transact(1, &build_input_parcel(&slot.to_le_bytes()));
+            let req_data = parse_reply_data(&req_reply);
+            assert_eq!(read_u32_le(req_data, 0), Some(1));
+            assert_eq!(
+                read_u64_le(req_data, 4),
+                Some(NV_GRAPHIC_BUFFER_SIZE as u64)
+            );
+            assert_eq!(read_u32_le(req_data, 12 + 4), Some(1280));
+            assert_eq!(read_u32_le(req_data, 12 + 8), Some(720));
+            assert_eq!(
+                read_i32_le(req_data, 12 + NV_GRAPHIC_BUFFER_SIZE),
+                Some(BinderStatus::NoError as i32)
+            );
+
+            // QueueBuffer (code 7)
+            let mut q_body = Vec::new();
+            q_body.extend_from_slice(&slot.to_le_bytes());
+            q_body.extend_from_slice(&build_queue_buffer_input(1, 0));
+            let q_reply = queue.transact(7, &build_input_parcel(&q_body));
+            let q_data = parse_reply_data(&q_reply);
+            assert_eq!(read_u32_le(q_data, 0), Some(1280));
+            assert_eq!(read_u32_le(q_data, 4), Some(720));
+            assert_eq!(read_i32_le(q_data, 16), Some(BinderStatus::NoError as i32));
+            assert_eq!(queue.queued_frames(), cycle + 1);
+            assert_eq!(queue.last_presented_slot(), Some(slot));
+        }
+
+        // Dequeue + CancelBuffer (code 8) + Dequeue + Request + DetachBuffer (code 4)
+        let deq_body = [0u8; 20];
+        let deq_r = queue.transact(3, &build_input_parcel(&deq_body));
+        let slot = read_i32_le(parse_reply_data(&deq_r), 0).expect("slot");
+
+        // SetBufferCount while dequeued must fail with BadValue
+        let sbc_fail = queue.transact(2, &build_input_parcel(&3_i32.to_le_bytes()));
+        assert_eq!(
+            read_i32_le(parse_reply_data(&sbc_fail), 0),
+            Some(BinderStatus::BadValue as i32)
+        );
+
+        let mut cancel_body = Vec::new();
+        cancel_body.extend_from_slice(&slot.to_le_bytes());
+        cancel_body
+            .extend_from_slice(&u32::try_from(FENCE_SIZE).expect("fence size").to_le_bytes());
+        cancel_body.extend_from_slice(&0_u32.to_le_bytes());
+        cancel_body.extend_from_slice(&no_fence_bytes());
+        let cancel_r = queue.transact(8, &build_input_parcel(&cancel_body));
+        assert_eq!(
+            read_i32_le(parse_reply_data(&cancel_r), 0),
+            Some(BinderStatus::NoError as i32)
+        );
+
+        // Now SetBufferCount(3) succeeds
+        let sbc_ok = queue.transact(2, &build_input_parcel(&3_i32.to_le_bytes()));
+        assert_eq!(
+            read_i32_le(parse_reply_data(&sbc_ok), 0),
+            Some(BinderStatus::NoError as i32)
+        );
+        assert_eq!(queue.max_buffer_count(), 3);
+
+        // DetachBuffer flow
+        let deq_r2 = queue.transact(3, &build_input_parcel(&deq_body));
+        let slot2 = read_i32_le(parse_reply_data(&deq_r2), 0).expect("slot2");
+        let _ = queue.transact(1, &build_input_parcel(&slot2.to_le_bytes()));
+        let detach_r = queue.transact(4, &build_input_parcel(&slot2.to_le_bytes()));
+        assert_eq!(
+            read_i32_le(parse_reply_data(&detach_r), 0),
+            Some(BinderStatus::NoError as i32)
+        );
+
+        // SetPreallocatedBuffer (code 14) with 1920x1080 buffer
+        let prealloc_buf = make_synthetic_nv_graphic_buffer(1920, 1080, 1, 0);
+        let mut pre_body = Vec::new();
+        pre_body.extend_from_slice(&0_i32.to_le_bytes()); // slot 0
+        pre_body.extend_from_slice(&1_u32.to_le_bytes()); // is_valid
+        pre_body.extend_from_slice(
+            &u32::try_from(NV_GRAPHIC_BUFFER_SIZE)
+                .expect("buf size")
+                .to_le_bytes(),
+        );
+        pre_body.extend_from_slice(&0_u32.to_le_bytes());
+        pre_body.extend_from_slice(&prealloc_buf);
+        let pre_r = queue.transact(14, &build_input_parcel(&pre_body));
+        assert_eq!(
+            read_i32_le(parse_reply_data(&pre_r), 0),
+            Some(BinderStatus::NoError as i32)
+        );
+        assert_eq!(queue.max_buffer_count(), 1);
+
+        // Unknown transaction code -> InvalidOperation (-38)
+        let unk = queue.transact(999, &build_input_parcel(&[]));
+        assert_eq!(
+            read_i32_le(parse_reply_data(&unk), 0),
+            Some(BinderStatus::InvalidOperation as i32)
+        );
+
+        // Disconnect (code 11)
+        let disc_bad = queue.transact(11, &build_input_parcel(&1_i32.to_le_bytes()));
+        assert_eq!(
+            read_i32_le(parse_reply_data(&disc_bad), 0),
+            Some(BinderStatus::BadValue as i32)
+        );
+        let disc_ok = queue.transact(11, &build_input_parcel(&2_i32.to_le_bytes()));
+        assert_eq!(
+            read_i32_le(parse_reply_data(&disc_ok), 0),
+            Some(BinderStatus::NoError as i32)
+        );
+        assert_eq!(queue.connected_api(), 0);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end VI root, display, layer, binder, and on_close test"
+    )]
+    fn vi_root_permissions_display_layers_binder_and_on_close_cleanup() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let vi_state = Arc::new(Mutex::new(ViState::new()));
+
+        let s_u = Arc::clone(&vi_state);
+        router
+            .registry_mut()
+            .register("vi:u", move || {
+                Box::new(ViRootService::with_state(
+                    ViPermission::User,
+                    Arc::clone(&s_u),
+                ))
+            })
+            .expect("reg vi:u");
+        let s_s = Arc::clone(&vi_state);
+        router
+            .registry_mut()
+            .register("vi:s", move || {
+                Box::new(ViRootService::with_state(
+                    ViPermission::System,
+                    Arc::clone(&s_s),
+                ))
+            })
+            .expect("reg vi:s");
+        let s_m = Arc::clone(&vi_state);
+        router
+            .registry_mut()
+            .register("vi:m", move || {
+                Box::new(ViRootService::with_state(
+                    ViPermission::Manager,
+                    Arc::clone(&s_m),
+                ))
+            })
+            .expect("reg vi:m");
+
+        let mut mem = MockGuestMem::new();
+
+        // vi:u rejects Policy::Compositor(1), accepts Policy::User(0) on cmd 0
+        let (_gh_u, vi_u) = open_direct_session(&mut kernel, &mut router, "vi:u");
+        let req_deny = build_cmif_req(false, &[], &[], &[], &[], &[], 0, &1_u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, vi_u, &mut mem, &req_deny).result,
+            ResultCode::VI_PERMISSION_DENIED
+        );
+        let req_ok = build_cmif_req(false, &[], &[], &[], &[], &[], 0, &0_u32.to_le_bytes());
+        let resp_ads = send_cmif(&mut router, &mut kernel, caller, vi_u, &mut mem, &req_ok);
+        assert_eq!(resp_ads.result, ResultCode::SUCCESS);
+        let ads_sess = resolve_move_session(&kernel, resp_ads.move_handles[0]);
+
+        // vi:s accepts Policy::Compositor(1) on cmd 1, vi:m on cmd 2
+        let (_gh_s, vi_s) = open_direct_session(&mut kernel, &mut router, "vi:s");
+        let req_s = build_cmif_req(false, &[], &[], &[], &[], &[], 1, &1_u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, vi_s, &mut mem, &req_s).result,
+            ResultCode::SUCCESS
+        );
+        let (_gh_m, vi_m) = open_direct_session(&mut kernel, &mut router, "vi:m");
+        let req_m = build_cmif_req(false, &[], &[], &[], &[], &[], 2, &1_u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(&mut router, &mut kernel, caller, vi_m, &mut mem, &req_m).result,
+            ResultCode::SUCCESS
+        );
+
+        // OpenDefaultDisplay (1011), OpenDisplay (1010) invalid -> VI_OPERATION_FAILED,
+        // ListDisplays (1000), GetDisplayResolution (1102), SetDisplayEnabled (1101)
+        let r_def = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ads_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1011, &[]),
+        );
+        assert_eq!(r_def.result, ResultCode::SUCCESS);
+        assert_eq!(read_u64_le(&r_def.raw_out, 0), Some(DEFAULT_DISPLAY_ID));
+
+        let mut bad_disp = [0u8; DISPLAY_NAME_SIZE];
+        write_bytes_at(&mut bad_disp, 0, b"InvalidDisp");
+        let r_bad = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ads_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1010, &bad_disp),
+        );
+        assert_eq!(r_bad.result, ResultCode::VI_OPERATION_FAILED);
+
+        let b_disp = BufferDescriptorABW {
+            size: DISPLAY_INFO_SIZE as u64,
+            address: BUF_B0_VA,
+            flags: 0,
+        };
+        let r_list = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ads_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[b_disp], &[], 1000, &[]),
+        );
+        assert_eq!(r_list.result, ResultCode::SUCCESS);
+        assert_eq!(read_u64_le(&r_list.raw_out, 0), Some(1));
+        let disp_info = mem.read_raw(BUF_B0_VA, DISPLAY_INFO_SIZE);
+        assert_eq!(&disp_info[0..7], b"Default");
+        assert_eq!(disp_info[0x40], 1);
+        assert_eq!(read_u64_le(&disp_info, 0x50), Some(1920));
+        assert_eq!(read_u64_le(&disp_info, 0x58), Some(1080));
+
+        let r_res = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ads_sess,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                1102,
+                &DEFAULT_DISPLAY_ID.to_le_bytes(),
+            ),
+        );
+        assert_eq!(r_res.result, ResultCode::SUCCESS);
+        assert_eq!(read_u64_le(&r_res.raw_out, 0), Some(1280));
+        assert_eq!(read_u64_le(&r_res.raw_out, 8), Some(720));
+
+        // ConvertScalingMode (2102) & SetLayerScalingMode (2101)
+        let r_conv = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ads_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2102, &0_u32.to_le_bytes()),
+        );
+        assert_eq!(r_conv.result, ResultCode::SUCCESS);
+        assert_eq!(
+            read_u64_le(&r_conv.raw_out, 0),
+            Some(ConvertedScaleMode::None as u64)
+        );
+
+        let mut scale_in = [0u8; 16];
+        write_bytes_at(&mut scale_in, 0, &2_u32.to_le_bytes()); // ScaleToWindow
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                ads_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 2101, &scale_in),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        write_bytes_at(&mut scale_in, 0, &1_u32.to_le_bytes()); // Freeze -> VI_NOT_SUPPORTED
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                ads_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 2101, &scale_in),
+            )
+            .result,
+            ResultCode::VI_NOT_SUPPORTED
+        );
+
+        // GetDisplayVsyncEvent (5202): succeeds once, duplicate returns VI_PERMISSION_DENIED
+        let r_vsync = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ads_sess,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                5202,
+                &DEFAULT_DISPLAY_ID.to_le_bytes(),
+            ),
+        );
+        assert_eq!(r_vsync.result, ResultCode::SUCCESS);
+        assert_eq!(r_vsync.copy_handles.len(), 1);
+        let r_vsync_dup = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ads_sess,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                5202,
+                &DEFAULT_DISPLAY_ID.to_le_bytes(),
+            ),
+        );
+        assert_eq!(r_vsync_dup.result, ResultCode::VI_PERMISSION_DENIED);
+
+        // CreateStrayLayer (2030) -> returns layer_id + 60-byte NativeWindow parcel
+        let mut stray_in = [0u8; 16];
+        write_bytes_at(&mut stray_in, 8, &DEFAULT_DISPLAY_ID.to_le_bytes());
+        let b_nw = BufferDescriptorABW {
+            size: 128,
+            address: BUF_B0_VA,
+            flags: 0,
+        };
+        let r_stray = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ads_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[b_nw], &[], 2030, &stray_in),
+        );
+        assert_eq!(r_stray.result, ResultCode::SUCCESS);
+        let stray_layer_id = read_u64_le(&r_stray.raw_out, 0).expect("stray layer id");
+        assert_eq!(
+            read_u64_le(&r_stray.raw_out, 8),
+            Some(NATIVE_WINDOW_PARCEL_SIZE as u64)
+        );
+        let nw_parcel = mem.read_raw(BUF_B0_VA, NATIVE_WINDOW_PARCEL_SIZE);
+        let binder_id =
+            i32::try_from(read_u64_le(&nw_parcel, 24).expect("binder id")).expect("i32");
+
+        // GetRelayService (100) -> HosBinderDriver: TransactParcel (0), TransactParcelAuto (3),
+        // AdjustRefcount (1), GetNativeHandle (2)
+        let r_relay = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ads_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 100, &[]),
+        );
+        assert_eq!(r_relay.result, ResultCode::SUCCESS);
+        let binder_sess = resolve_move_session(&kernel, r_relay.move_handles[0]);
+
+        // TransactParcel (0): Connect (code 10) via A[0] -> B[0]
+        let mut connect_body = Vec::new();
+        connect_body.extend_from_slice(&0_u32.to_le_bytes());
+        connect_body.extend_from_slice(&2_i32.to_le_bytes());
+        connect_body.extend_from_slice(&0_u32.to_le_bytes());
+        let connect_parcel = build_input_parcel(&connect_body);
+        mem.write_raw(BUF_A0_VA, &connect_parcel);
+        let mut tx_in = [0u8; 12];
+        write_bytes_at(&mut tx_in, 0, &binder_id.to_le_bytes());
+        write_bytes_at(&mut tx_in, 4, &10_u32.to_le_bytes());
+        let a_desc = BufferDescriptorABW {
+            size: connect_parcel.len() as u64,
+            address: BUF_A0_VA,
+            flags: 0,
+        };
+        let b_desc = BufferDescriptorABW {
+            size: 128,
+            address: BUF_B0_VA,
+            flags: 0,
+        };
+        let r_tx = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            binder_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[a_desc], &[b_desc], &[], 0, &tx_in),
+        );
+        assert_eq!(r_tx.result, ResultCode::SUCCESS);
+        let reply_bytes = mem.read_raw(BUF_B0_VA, 64);
+        assert_eq!(read_u32_le(parse_reply_data(&reply_bytes), 0), Some(1280));
+
+        // TransactParcelAuto (3): Query(Width=0) via X[0] -> C[0]
+        let query_parcel = build_input_parcel(&0_i32.to_le_bytes());
+        mem.write_raw(BUF_X0_VA, &query_parcel);
+        write_bytes_at(&mut tx_in, 4, &9_u32.to_le_bytes());
+        let x_desc = BufferDescriptorX {
+            counter: 0,
+            size: u16::try_from(query_parcel.len()).expect("u16"),
+            address: BUF_X0_VA,
+        };
+        let c_desc = BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: 64,
+        };
+        let r_tx_auto = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            binder_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[x_desc], &[], &[], &[c_desc], 3, &tx_in),
+        );
+        assert_eq!(r_tx_auto.result, ResultCode::SUCCESS);
+        let auto_reply = mem.read_raw(BUF_C0_VA, 64);
+        assert_eq!(read_i32_le(parse_reply_data(&auto_reply), 0), Some(1280));
+
+        // GetNativeHandle (2) caches owned KEvent, returns VI_NOT_FOUND for invalid binder
+        let mut nh_in = [0u8; 8];
+        write_bytes_at(&mut nh_in, 0, &binder_id.to_le_bytes());
+        write_bytes_at(&mut nh_in, 4, &0x0F_u32.to_le_bytes());
+        let r_nh1 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            binder_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &nh_in),
+        );
+        assert_eq!(r_nh1.result, ResultCode::SUCCESS);
+        assert_eq!(r_nh1.copy_handles.len(), 1);
+        let r_nh2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            binder_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &nh_in),
+        );
+        assert_eq!(r_nh2.result, ResultCode::SUCCESS);
+
+        // SystemDisplayService (101) & ManagerDisplayService (102)
+        let r_sys = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ads_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 101, &[]),
+        );
+        let sys_sess = resolve_move_session(&kernel, r_sys.move_handles[0]);
+        let mut set_z = [0u8; 16];
+        write_bytes_at(&mut set_z, 0, &stray_layer_id.to_le_bytes());
+        write_bytes_at(&mut set_z, 8, &5_u64.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 2205, &set_z),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let r_get_z = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sys_sess,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                2204,
+                &stray_layer_id.to_le_bytes(),
+            ),
+        );
+        assert_eq!(r_get_z.result, ResultCode::SUCCESS);
+        assert_eq!(read_u64_le(&r_get_z.raw_out, 0), Some(5));
+
+        let r_mode = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sys_sess,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                3200,
+                &DEFAULT_DISPLAY_ID.to_le_bytes(),
+            ),
+        );
+        assert_eq!(r_mode.result, ResultCode::SUCCESS);
+        assert_eq!(read_u32_le(&r_mode.raw_out, 0), Some(1280));
+        assert_eq!(read_u32_le(&r_mode.raw_out, 4), Some(720));
+
+        // Reclaiming binder_sess & ads_sess releases owned events and destroys stray layer!
+        router.reclaim_session(&mut kernel, binder_sess);
+        router.reclaim_session(&mut kernel, ads_sess);
+        assert_eq!(vi_state.lock().expect("lock").layer_count(), 0);
+        assert_eq!(vi_state.lock().expect("lock").binder_count(), 0);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers manager, system display, close, and binder refcount paths"
+    )]
+    fn manager_system_display_close_and_adjust_refcount_paths() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let vi_state = Arc::new(Mutex::new(ViState::new()));
+        let s = Arc::clone(&vi_state);
+        router
+            .registry_mut()
+            .register("vi:m", move || {
+                Box::new(ViRootService::with_state(
+                    ViPermission::Manager,
+                    Arc::clone(&s),
+                ))
+            })
+            .expect("reg vi:m");
+        let mut mem = MockGuestMem::new();
+        let (_gh, vi_m) = open_direct_session(&mut kernel, &mut router, "vi:m");
+        let r_ads = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            vi_m,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &1_u32.to_le_bytes()),
+        );
+        let ads_sess = resolve_move_session(&kernel, r_ads.move_handles[0]);
+
+        // SetDisplayEnabled (1101) & CloseDisplay (1020)
+        let mut en_in = [0u8; 16];
+        write_bytes_at(&mut en_in, 0, &1_u32.to_le_bytes());
+        write_bytes_at(&mut en_in, 8, &DEFAULT_DISPLAY_ID.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                ads_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1101, &en_in),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                ads_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1020, &99_u64.to_le_bytes()),
+            )
+            .result,
+            ResultCode::VI_NOT_FOUND
+        );
+
+        // ManagerDisplayService (102): CreateManagedLayer (2010), AddToLayerStack (6000),
+        // SetLayerVisibility (6002), DestroyManagedLayer (2011)
+        let r_mgr = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ads_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 102, &[]),
+        );
+        let mgr_sess = resolve_move_session(&kernel, r_mgr.move_handles[0]);
+        let mut create_in = [0u8; 24];
+        write_bytes_at(&mut create_in, 8, &DEFAULT_DISPLAY_ID.to_le_bytes());
+        write_bytes_at(&mut create_in, 16, &0x42_u64.to_le_bytes());
+        let r_ml = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            mgr_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2010, &create_in),
+        );
+        assert_eq!(r_ml.result, ResultCode::SUCCESS);
+        let ml_id = read_u64_le(&r_ml.raw_out, 0).expect("ml_id");
+
+        let mut stack_in = [0u8; 16];
+        write_bytes_at(&mut stack_in, 8, &ml_id.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                mgr_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 6000, &stack_in),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let mut vis_in = [0u8; 16];
+        vis_in[0] = 0;
+        write_bytes_at(&mut vis_in, 8, &ml_id.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                mgr_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 6002, &vis_in),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert!(
+            !vi_state
+                .lock()
+                .expect("lock")
+                .layer(ml_id)
+                .expect("layer")
+                .visible
+        );
+
+        // SystemDisplayService (101): ListDisplayModes (3000) & SetLayerVisibility (2207)
+        let r_sys = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ads_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 101, &[]),
+        );
+        let sys_sess = resolve_move_session(&kernel, r_sys.move_handles[0]);
+        let b_mode = BufferDescriptorABW {
+            size: DISPLAY_MODE_SIZE as u64,
+            address: BUF_B0_VA,
+            flags: 0,
+        };
+        let r_modes = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sys_sess,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[],
+                &[b_mode],
+                &[],
+                3000,
+                &DEFAULT_DISPLAY_ID.to_le_bytes(),
+            ),
+        );
+        assert_eq!(r_modes.result, ResultCode::SUCCESS);
+        assert_eq!(read_u64_le(&r_modes.raw_out, 0), Some(1));
+        let mode_bytes = mem.read_raw(BUF_B0_VA, DISPLAY_MODE_SIZE);
+        assert_eq!(read_u32_le(&mode_bytes, 0), Some(1920));
+        assert_eq!(read_u32_le(&mode_bytes, 4), Some(1080));
+
+        vis_in[0] = 1;
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 2207, &vis_in),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert!(
+            vi_state
+                .lock()
+                .expect("lock")
+                .layer(ml_id)
+                .expect("layer")
+                .visible
+        );
+
+        // DestroyManagedLayer (2011)
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                mgr_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 2011, &ml_id.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(vi_state.lock().expect("lock").layer_count(), 0);
+
+        // HosBinderDriver AdjustRefcount (1) invalid type -> KERNEL_INVALID_ARGUMENT;
+        // GetNativeHandle (2) invalid binder -> VI_NOT_FOUND
+        let r_ind = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            ads_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 103, &[]),
+        );
+        let binder_sess = resolve_move_session(&kernel, r_ind.move_handles[0]);
+        let mut adj_bad = [0u8; 12];
+        write_bytes_at(&mut adj_bad, 0, &1_i32.to_le_bytes());
+        write_bytes_at(&mut adj_bad, 4, &1_i32.to_le_bytes());
+        write_bytes_at(&mut adj_bad, 8, &2_i32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                binder_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &adj_bad),
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_ARGUMENT
+        );
+        let mut nh_bad = [0u8; 8];
+        write_bytes_at(&mut nh_bad, 0, &999_i32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                binder_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &nh_bad),
+            )
+            .result,
+            ResultCode::VI_NOT_FOUND
+        );
+    }
+}

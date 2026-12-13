@@ -1488,6 +1488,9 @@ mod tests {
         fn gaps_mut(&mut self) -> &mut ServiceGapReport {
             &mut self.gaps
         }
+        fn gpu_counters(&self) -> super::HeadlessGpuCounters {
+            super::HeadlessGpuCounters::default()
+        }
     }
 
     type TestMachine = GuestMachine<MiniA64Core, MockRunnerEnv, MockPublisher, MockIpc>;

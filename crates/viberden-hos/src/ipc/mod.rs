@@ -637,9 +637,7 @@ pub trait IpcBridge {
     fn gaps_mut(&mut self) -> &mut ServiceGapReport;
 
     /// Returns a live snapshot of headless `vi` / `nvdrv` diagnostic counters.
-    fn gpu_counters(&self) -> HeadlessGpuCounters {
-        HeadlessGpuCounters::default()
-    }
+    fn gpu_counters(&self) -> HeadlessGpuCounters;
 }
 
 struct RefCountedHandler {

@@ -1584,6 +1584,10 @@ mod tests {
         fn gaps_mut(&mut self) -> &mut ServiceGapReport {
             &mut self.gaps
         }
+
+        fn gpu_counters(&self) -> crate::runner::HeadlessGpuCounters {
+            crate::runner::HeadlessGpuCounters::default()
+        }
     }
 
     fn make_kernel_and_main() -> (KernelState, KernelObjectHandle, GuestVAddr) {

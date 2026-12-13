@@ -1818,10 +1818,10 @@ impl NvDrvState {
                     .ok_or(NvResult::InsufficientMemory)?
             };
             let va = u64::from(page_off) << bits;
-            let valid = va
+            let invalid = va
                 .checked_add(size)
-                .is_some_and(|end| i64::try_from(va).is_ok() && !as_gpu.has_overlap(va, end));
-            if !valid {
+                .is_none_or(|end| as_gpu.has_overlap(va, end));
+            if invalid {
                 let allocator = if big_page {
                     as_gpu.big_page_allocator.as_mut()
                 } else {
@@ -2027,7 +2027,7 @@ impl NvDrvState {
             }
 
             for (&h, &delta) in &pin_deltas {
-                if delta > 0 {
+                if delta.is_positive() {
                     let Ok(extra) = u32::try_from(delta) else {
                         return NvResult::OverFlow;
                     };
@@ -2045,14 +2045,18 @@ impl NvDrvState {
             as_gpu.mapping_map = staged;
         }
         for (handle, delta) in pin_deltas {
-            if delta > 0 {
-                for _ in 0..delta {
-                    let _ = self.nvmap.pin(handle);
+            match delta.cmp(&0) {
+                std::cmp::Ordering::Greater => {
+                    for _ in 0..delta {
+                        let _ = self.nvmap.pin(handle);
+                    }
                 }
-            } else if delta < 0 {
-                for _ in 0..delta.unsigned_abs() {
-                    self.nvmap.unpin(handle);
+                std::cmp::Ordering::Less => {
+                    for _ in 0..delta.unsigned_abs() {
+                        self.nvmap.unpin(handle);
+                    }
                 }
+                std::cmp::Ordering::Equal => {}
             }
         }
         NvResult::Success
@@ -4175,6 +4179,12 @@ mod tests {
         assert_eq!(alloc.free_ranges, vec![(10, 12), (14, 16), (20, 22)]);
         assert!(alloc.free(16, 2));
         assert_eq!(alloc.free_ranges, vec![(10, 12), (14, 18), (20, 22)]);
+        // Exact upper-limit boundary (`req_end == limit_page`) must succeed.
+        assert!(alloc.free(28, 2));
+        assert_eq!(
+            alloc.free_ranges,
+            vec![(10, 12), (14, 18), (20, 22), (28, 30)]
+        );
     }
 
     #[test]
@@ -5805,5 +5815,101 @@ mod tests {
                 .pins,
             2
         );
+    }
+
+    #[test]
+    fn nvmap_pin_overflow_refuses_map_and_remap_without_mutation() {
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+        let (nvmap_fd, _) = env.open("/dev/nvmap");
+        let (as_fd, _) = env.open("/dev/nvhost-as-gpu");
+
+        let mut create_in = [0u8; 8];
+        put_u32_le(&mut create_in, 0, DEFAULT_BIG_PAGE_SIZE);
+        let (_, out_h) = env.ioctl1(
+            nvmap_fd,
+            make_ioctl(0x01, 0x01, 8, true, true),
+            &create_in,
+            8,
+        );
+        let handle = get_u32_le(&out_h, 4);
+
+        let mut alloc_as_in = [0u8; 40];
+        put_u32_le(&mut alloc_as_in, 8, DEFAULT_BIG_PAGE_SIZE);
+        assert_eq!(
+            env.ioctl1(
+                as_fd,
+                make_ioctl(b'A', 0x09, 40, true, false),
+                &alloc_as_in,
+                40
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+
+        let mut space_in = [0u8; 24];
+        put_u32_le(&mut space_in, 0, 2);
+        put_u32_le(&mut space_in, 4, DEFAULT_BIG_PAGE_SIZE);
+        put_u32_le(&mut space_in, 8, MAPPING_FLAG_SPARSE);
+        let (rc, space_out) =
+            env.ioctl1(as_fd, make_ioctl(b'A', 0x02, 24, true, true), &space_in, 24);
+        assert_eq!(rc, NvResult::Success.as_u32());
+        let space_va = get_u64_le(&space_out, 16);
+
+        // Saturate pin count on `handle` so `can_pin(handle, 1)` returns false.
+        {
+            let mut st = env.state.lock().expect("lock");
+            assert!(st.nvmap.can_pin(handle, 1));
+            st.nvmap.handles.get_mut(&handle).expect("h").pins = u32::MAX;
+            assert!(!st.nvmap.can_pin(handle, 1));
+            assert!(st.nvmap.can_pin(handle, 0));
+        }
+
+        // Fixed MapBufferEx must reject with OverFlow before mutating mapping_map or pins.
+        let map_ioctl = make_ioctl(b'A', 0x06, 40, true, true);
+        let mut fixed_in = [0u8; 40];
+        put_u32_le(&mut fixed_in, 0, MAPPING_FLAG_FIXED);
+        put_u32_le(&mut fixed_in, 8, handle);
+        put_u64_le(&mut fixed_in, 24, u64::from(DEFAULT_BIG_PAGE_SIZE));
+        put_i64_le(&mut fixed_in, 32, i64::try_from(space_va).expect("va"));
+        assert_eq!(
+            env.ioctl1(as_fd, map_ioctl, &fixed_in, 40).0,
+            NvResult::OverFlow.as_u32()
+        );
+
+        // Dynamic MapBufferEx must reject with OverFlow.
+        let mut dyn_in = [0u8; 40];
+        put_u32_le(&mut dyn_in, 8, handle);
+        put_u64_le(&mut dyn_in, 24, u64::from(DEFAULT_BIG_PAGE_SIZE));
+        assert_eq!(
+            env.ioctl1(as_fd, map_ioctl, &dyn_in, 40).0,
+            NvResult::OverFlow.as_u32()
+        );
+
+        // Sparse Remap with positive pin delta must reject with OverFlow before mutating.
+        let remap_ioctl = make_ioctl(b'A', 0x14, 20, true, true);
+        let mut remap_in = [0u8; 20];
+        put_u32_le(&mut remap_in, 4, handle);
+        put_u32_le(
+            &mut remap_in,
+            12,
+            u32::try_from(space_va >> DEFAULT_BIG_PAGE_SIZE.trailing_zeros()).expect("pages"),
+        );
+        put_u32_le(&mut remap_in, 16, 1);
+        assert_eq!(
+            env.ioctl1(as_fd, remap_ioctl, &remap_in, 20).0,
+            NvResult::OverFlow.as_u32()
+        );
+
+        // Verify mapping_map remained completely empty and pins stayed at u32::MAX.
+        {
+            let st = env.state.lock().expect("lock");
+            assert_eq!(st.nvmap().get(handle).expect("h").pins, u32::MAX);
+            if let Some(OpenDevice::HostAsGpu(as_gpu)) = st.open_fds.get(&as_fd) {
+                assert!(as_gpu.mapping_map.is_empty());
+            } else {
+                panic!("expected HostAsGpu");
+            }
+        }
     }
 }

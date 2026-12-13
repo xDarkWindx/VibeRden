@@ -30,6 +30,8 @@ pub mod maxwell3d_reg {
     pub const RT_BASE: u16 = 0x0200;
     /// Stride between consecutive `RT[i]` blocks in 32-bit words (`0x40 / 4`).
     pub const RT_STRIDE: u16 = 0x0010;
+    /// `VIEWPORT_TRANSFORM[0]` base (`0x0A00 / 4`), stride `8` words (`scale_{x,y,z}`, `translate_{x,y,z}`, ...).
+    pub const VIEWPORT_TRANSFORM_BASE: u16 = 0x0280;
     /// `VIEWPORTS[0]` base (`0x0C00 / 4`), stride `4` words.
     pub const VIEWPORT_BASE: u16 = 0x0300;
     /// `VERTEX_BUFFER_FIRST` (`0x0D74 / 4`).
@@ -50,6 +52,8 @@ pub mod maxwell3d_reg {
     pub const TILED_CACHE_BARRIER: u16 = 0x03DF;
     /// `ZETA` base (`0x0FE0 / 4`: `addr_hi`, `addr_lo`, `format`, `tile_mode`, `array_pitch`).
     pub const ZETA_BASE: u16 = 0x03F8;
+    /// `VERTEX_ATTRIB_FORMAT[0]` base (`0x1160 / 4`), `32` attributes.
+    pub const VERTEX_ATTRIB_FORMAT_BASE: u16 = 0x0458;
     /// `VERTEX_ARRAY_INSTANCE_FIRST` (`0x1214 / 4`).
     pub const VERTEX_ARRAY_INSTANCE_FIRST: u16 = 0x0485;
     /// `VERTEX_ARRAY_INSTANCE_SUBSEQUENT` (`0x1218 / 4`).
@@ -58,6 +62,18 @@ pub mod maxwell3d_reg {
     pub const RT_CONTROL: u16 = 0x0487;
     /// `ZETA_SIZE` base (`0x1228 / 4`: `width`, `height`, `depth`).
     pub const ZETA_SIZE_BASE: u16 = 0x048A;
+    /// `DEPTH_TEST_ENABLE` (`0x12CC / 4`).
+    pub const DEPTH_TEST_ENABLE: u16 = 0x04B3;
+    /// `BLEND_PER_TARGET_ENABLED` (`0x12E4 / 4`).
+    pub const BLEND_PER_TARGET_ENABLED: u16 = 0x04B9;
+    /// `DEPTH_WRITE_ENABLE` (`0x12E8 / 4`).
+    pub const DEPTH_WRITE_ENABLE: u16 = 0x04BA;
+    /// `DEPTH_TEST_FUNC` (`0x130C / 4`).
+    pub const DEPTH_TEST_FUNC: u16 = 0x04C3;
+    /// `BLEND` common state base (`0x133C / 4`).
+    pub const BLEND_BASE: u16 = 0x04CF;
+    /// `BLEND.enable[0]` base (`0x1360 / 4`, `8` render targets).
+    pub const BLEND_ENABLE_BASE: u16 = 0x04D8;
     /// `ZETA_ENABLE` (`0x1538 / 4`).
     pub const ZETA_ENABLE: u16 = 0x054E;
     /// `TEX_SAMPLER` (TSC pool) base (`0x155C / 4`: `addr_hi`, `addr_lo`, `limit`).
@@ -74,30 +90,48 @@ pub mod maxwell3d_reg {
     pub const INDEX_BUFFER_BASE: u16 = 0x05F2;
     /// `INDEX_BUFFER_COUNT` (`0x17E0 / 4`).
     pub const INDEX_BUFFER_COUNT: u16 = 0x05F8;
+    /// `VERTEX_STREAM_INSTANCES[0]` base (`0x1880 / 4`), `32` streams.
+    pub const VERTEX_STREAM_INSTANCES_BASE: u16 = 0x0620;
     /// `PRIMITIVE_TOPOLOGY_CONTROL` (`0x1948 / 4`).
     pub const PRIMITIVE_TOPOLOGY_CONTROL: u16 = 0x0652;
     /// `TOPOLOGY_OVERRIDE` (`0x1970 / 4`).
     pub const TOPOLOGY_OVERRIDE: u16 = 0x065C;
     /// `CLEAR_SURFACE` (`0x19D0 / 4`).
     pub const CLEAR_SURFACE: u16 = 0x0674;
+    /// `COLOR_MASK[0]` base (`0x1A00 / 4`), `8` render targets.
+    pub const COLOR_MASK_BASE: u16 = 0x0680;
     /// `REPORT_SEMAPHORE` base (`0x1B00 / 4`: `addr_hi`, `addr_lo`, `payload`, `query`).
     pub const REPORT_SEMAPHORE_BASE: u16 = 0x06C0;
     /// `REPORT_SEMAPHORE_QUERY` trigger (`0x1B0C / 4`).
     pub const REPORT_SEMAPHORE_QUERY: u16 = 0x06C3;
     /// `VERTEX_STREAMS[0]` base (`0x1C00 / 4`), stride `4` words (`32` streams).
     pub const VERTEX_STREAMS_BASE: u16 = 0x0700;
+    /// `BLEND_PER_TARGET[0]` base (`0x1E00 / 4`), stride `8` words (`8` render targets).
+    pub const BLEND_PER_TARGET_BASE: u16 = 0x0780;
     /// `VERTEX_STREAM_LIMITS[0]` base (`0x1F00 / 4`), stride `2` words (`32` streams).
     pub const VERTEX_STREAM_LIMITS_BASE: u16 = 0x07C0;
     /// `PIPELINES[0]` base (`0x2000 / 4`), stride `0x10` words (`6` shader stages).
     pub const PIPELINES_BASE: u16 = 0x0800;
     /// `FALCON_FIRMWARE_CALL4` (`0x2310 / 4`).
     pub const FALCON_FIRMWARE_CALL4: u16 = 0x08C4;
+    /// `CONST_BUFFER_SIZE` (`0x2380 / 4`).
+    pub const CONST_BUFFER_SIZE: u16 = 0x08E0;
+    /// `CONST_BUFFER_ADDRESS_HIGH` (`0x2384 / 4`).
+    pub const CONST_BUFFER_ADDRESS_HIGH: u16 = 0x08E1;
+    /// `CONST_BUFFER_ADDRESS_LOW` (`0x2388 / 4`).
+    pub const CONST_BUFFER_ADDRESS_LOW: u16 = 0x08E2;
     /// `CONST_BUFFER_OFFSET` (`0x238C / 4`).
     pub const CONST_BUFFER_OFFSET: u16 = 0x08E3;
     /// First `CONST_BUFFER_DATA` word (`0x2390 / 4`).
     pub const CONST_BUFFER_DATA_FIRST: u16 = 0x08E4;
     /// Last `CONST_BUFFER_DATA` word (`0x23CC / 4`).
     pub const CONST_BUFFER_DATA_LAST: u16 = 0x08F3;
+    /// `BIND_GROUPS[0]` base (`0x2400 / 4`), stride `8` words (`5` shader stages).
+    pub const BIND_GROUPS_BASE: u16 = 0x0900;
+    /// Stride between consecutive `BIND_GROUPS[stage]` blocks in 32-bit words (`0x20 / 4`).
+    pub const BIND_GROUP_STRIDE: u16 = 0x0008;
+    /// Offset of `BIND_GROUPS[stage].CONSTANT_BUFFER` (`raw_config`) in 32-bit words (`0x10 / 4`).
+    pub const BIND_GROUP_CB_OFFSET: u16 = 0x0004;
     /// `SHADOW_SCRATCH[0]` (`0x3400 / 4`).
     pub const SHADOW_SCRATCH_BASE: u16 = 0x0D00;
     /// First MME macro dispatch/argument method (`0x0E00`).
@@ -108,7 +142,13 @@ const MAX_MACRO_PARAMS: usize = 4096;
 const DEFAULT_MAX_INLINE_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
 const NUM_RENDER_TARGETS: usize = 8;
 const NUM_VERTEX_STREAMS: usize = 32;
+const NUM_VERTEX_ATTRIBS: usize = 32;
 const NUM_SHADER_STAGES: usize = 6;
+/// Number of Maxwell 3D `BIND_GROUPS` shader stages (`Vertex`, `TessControl`, `TessEval`,
+/// `Geometry`, `Fragment`).
+pub const NUM_BIND_GROUP_STAGES: usize = 5;
+/// Number of shader-visible constant buffer slots per stage (`0..18`).
+pub const MAX_CONST_BUFFER_SLOTS: usize = 18;
 
 /// Memory layout of a Maxwell 3D render target or depth/stencil surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -207,6 +247,94 @@ pub struct Maxwell3dDescriptorPool {
     pub limit: u32,
 }
 
+/// Bound per-stage Maxwell 3D constant buffer slot (`BIND_GROUPS[stage].CONSTANT_BUFFER`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dConstBufferBinding {
+    /// 40-bit base GPU virtual address of the constant buffer.
+    pub address: GpuVAddr,
+    /// Configured constant buffer size in bytes (`CONST_BUFFER_SIZE`).
+    pub size: u32,
+}
+
+/// Decoded Maxwell 3D depth test/write state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dDepthState {
+    /// Whether `DEPTH_TEST_ENABLE` is non-zero.
+    pub test_enable: bool,
+    /// Whether `DEPTH_WRITE_ENABLE` is non-zero.
+    pub write_enable: bool,
+    /// Raw Maxwell `ComparisonOp` code (`DEPTH_TEST_FUNC`).
+    pub compare_func: u32,
+}
+
+/// Decoded Maxwell 3D RT[0] blend and color write-mask state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dBlendState {
+    /// Whether RT[0] blending is enabled (`BLEND.enable[0]`).
+    pub enable: bool,
+    /// Raw Maxwell `Blend::Equation` code for RGB.
+    pub color_op: u32,
+    /// Raw Maxwell `Blend::Factor` code for source RGB.
+    pub src_color_factor: u32,
+    /// Raw Maxwell `Blend::Factor` code for destination RGB.
+    pub dst_color_factor: u32,
+    /// Raw Maxwell `Blend::Equation` code for alpha.
+    pub alpha_op: u32,
+    /// Raw Maxwell `Blend::Factor` code for source alpha.
+    pub src_alpha_factor: u32,
+    /// Raw Maxwell `Blend::Factor` code for destination alpha.
+    pub dst_alpha_factor: u32,
+    /// Compact 4-bit RGBA write mask (`bit 0 = R`, `1 = G`, `2 = B`, `3 = A`).
+    pub color_write_mask: u8,
+}
+
+/// Decoded active Maxwell 3D vertex stream (`VERTEX_STREAMS[i]` + `VERTEX_STREAM_LIMITS[i]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dVertexStream {
+    /// Vertex stream index (`0..32`).
+    pub index: u8,
+    /// 40-bit start GPU virtual address.
+    pub gpu_va: GpuVAddr,
+    /// 40-bit inclusive limit GPU virtual address.
+    pub limit: GpuVAddr,
+    /// Per-element stride in bytes (`bits [0..12)`).
+    pub stride: u16,
+    /// Instance divisor (`frequency` when `VERTEX_STREAM_INSTANCES[i] != 0`, else `0`).
+    pub divisor: u32,
+    /// Validated GPU virtual address footprint.
+    pub range: GpuVAddrRange,
+}
+
+/// Decoded active Maxwell 3D vertex attribute (`VERTEX_ATTRIB_FORMAT[i]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dVertexAttrib {
+    /// Vertex attribute location (`0..32`).
+    pub location: u8,
+    /// Bound vertex stream index (`bits [0..5)`).
+    pub stream: u8,
+    /// Byte offset within the vertex element (`bits [7..21)`).
+    pub offset: u16,
+    /// Raw Maxwell `VertexAttribute::Size` code (`bits [21..27)`).
+    pub size: u8,
+    /// Raw Maxwell `VertexAttribute::Type` code (`bits [27..30)`).
+    pub format: u8,
+    /// Whether this attribute is constant across vertices (`bit 6`).
+    pub constant: bool,
+    /// Whether component order is BGRA (`bit 31`).
+    pub bgra: bool,
+}
+
+/// Captured target surfaces and scissor state for a `CLEAR_SURFACE` operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dClearTargets {
+    /// Bound target render target (`RT[rt_index]`), if present.
+    pub rt: Option<Maxwell3dRenderTarget>,
+    /// Bound depth/stencil target (`ZETA`), if present/enabled.
+    pub zeta: Option<Maxwell3dZetaTarget>,
+    /// Primary scissor rectangle (`SCISSOR_TEST[0]`).
+    pub scissor: Maxwell3dScissor,
+}
+
 /// Essential Maxwell 3D draw-time state snapshot for `deko3d` / `amberlith`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Maxwell3dDrawState {
@@ -218,10 +346,25 @@ pub struct Maxwell3dDrawState {
     pub zeta: Option<Maxwell3dZetaTarget>,
     /// Primary viewport (`VIEWPORTS[0]`).
     pub viewport: Maxwell3dViewport,
+    /// Primary viewport transform scale IEEE-754 bits (`VIEWPORT_TRANSFORM[0].scale_{x,y,z}`).
+    pub viewport_scale_bits: [u32; 3],
+    /// Primary viewport transform translate IEEE-754 bits (`VIEWPORT_TRANSFORM[0].translate_{x,y,z}`).
+    pub viewport_translate_bits: [u32; 3],
     /// Primary scissor rectangle (`SCISSOR_TEST[0]`).
     pub scissor: Maxwell3dScissor,
+    /// Depth test/write state.
+    pub depth_state: Maxwell3dDepthState,
+    /// RT[0] blend and color write-mask state.
+    pub blend_state: Maxwell3dBlendState,
     /// Enabled vertex buffer ranges (`VERTEX_STREAMS[0..32]`).
     pub vertex_buffers: Vec<GpuVAddrRange>,
+    /// Detailed enabled vertex stream descriptors (`VERTEX_STREAMS[0..32]`).
+    pub vertex_streams: Vec<Maxwell3dVertexStream>,
+    /// Active vertex attribute formats (`VERTEX_ATTRIB_FORMAT[0..32]`).
+    pub vertex_attribs: Vec<Maxwell3dVertexAttrib>,
+    /// Bound per-stage constant buffer slots (`[stage][0..18]`).
+    pub const_buffers:
+        [[Option<Maxwell3dConstBufferBinding>; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
     /// Texture header (TIC) pool.
     pub tic_pool: Maxwell3dDescriptorPool,
     /// Texture sampler (TSC) pool.
@@ -255,6 +398,8 @@ pub enum Maxwell3dOpKind {
         stencil: u32,
         /// Depth/stencil range cleared (used to classify depth vs color in [`PassTracker`]).
         zeta_range: Option<GpuVAddrRange>,
+        /// Captured target surfaces and scissor state at clear time.
+        targets: Box<Maxwell3dClearTargets>,
     },
     /// Non-indexed vertex-array draw (`DRAW_END` or `VERTEX_ARRAY_INSTANCE_*`).
     DrawArrays {
@@ -305,6 +450,17 @@ pub enum Maxwell3dOpKind {
     },
     /// Completed inline-to-memory upload (`0x0060..=0x006D` on Maxwell 3D `0xB197`).
     InlineUpload(I2mUploadOp),
+    /// Inline constant buffer 32-bit word upload (`CONST_BUFFER_DATA` `0x08E4..=0x08F3`).
+    ConstBufferUpdate {
+        /// Configured constant buffer base GPU VA (`CONST_BUFFER_ADDRESS`).
+        base_addr: GpuVAddr,
+        /// Configured constant buffer byte size (`CONST_BUFFER_SIZE`).
+        size: u32,
+        /// Pre-increment byte offset (`CONST_BUFFER_OFFSET`).
+        offset: u32,
+        /// 32-bit word written in little-endian order.
+        word: u32,
+    },
 }
 
 /// Value-boundary GPU operation emitted by [`Maxwell3dEngine`].
@@ -373,7 +529,8 @@ impl Maxwell3dOp {
             Maxwell3dOpKind::SemaphoreReport { .. }
             | Maxwell3dOpKind::Syncpoint { .. }
             | Maxwell3dOpKind::Barrier { .. }
-            | Maxwell3dOpKind::InlineUpload(_) => Ok(None),
+            | Maxwell3dOpKind::InlineUpload(_)
+            | Maxwell3dOpKind::ConstBufferUpdate { .. } => Ok(None),
         }
     }
 }
@@ -389,6 +546,8 @@ pub struct Maxwell3dEngine {
     pending_macro: Option<u16>,
     macro_params: Vec<u32>,
     draw_indexed: bool,
+    const_buffers:
+        [[Option<Maxwell3dConstBufferBinding>; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
 }
 
 impl Maxwell3dEngine {
@@ -416,7 +575,17 @@ impl Maxwell3dEngine {
             pending_macro: None,
             macro_params: Vec::new(),
             draw_indexed: false,
+            const_buffers: [[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
         })
+    }
+
+    /// Returns the currently bound per-stage constant buffer slots (`[stage][0..18]`).
+    #[must_use]
+    pub const fn const_buffers(
+        &self,
+    ) -> &[[Option<Maxwell3dConstBufferBinding>; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES]
+    {
+        &self.const_buffers
     }
 
     /// Returns `Some((written_bytes, expected_bytes))` if an inline upload is still in flight.
@@ -559,6 +728,7 @@ impl Maxwell3dEngine {
         let draw_indexed_snapshot = self.draw_indexed;
         let mme_snapshot = Box::new(self.mme.clone());
         let upload_snapshot = Box::new(self.upload.clone());
+        let const_buffers_snapshot = Box::new(self.const_buffers);
         let start_out = out.len();
         for item in emitted {
             if usize::from(item.method) >= MAXWELL_3D_REG_COUNT {
@@ -570,6 +740,7 @@ impl Maxwell3dEngine {
                 self.draw_indexed = draw_indexed_snapshot;
                 self.mme = *mme_snapshot;
                 self.upload = *upload_snapshot;
+                self.const_buffers = *const_buffers_snapshot;
                 out.truncate(start_out);
                 return Err(err);
             }
@@ -591,12 +762,17 @@ impl Maxwell3dEngine {
                     .write_direct(maxwell3d_reg::SHADOW_SCRATCH_BASE, 1)?;
             }
             maxwell3d_reg::CONST_BUFFER_DATA_FIRST..=maxwell3d_reg::CONST_BUFFER_DATA_LAST => {
-                let next = self
-                    .regs
-                    .read(maxwell3d_reg::CONST_BUFFER_OFFSET)
-                    .wrapping_add(4);
-                self.regs
-                    .write_direct(maxwell3d_reg::CONST_BUFFER_OFFSET, next)?;
+                let op = self.emit_const_buffer_update(pos, channel, resolved)?;
+                out.push(op);
+            }
+            0x0904 | 0x090C | 0x0914 | 0x091C | 0x0924 => {
+                let stage = usize::from(
+                    method.wrapping_sub(
+                        maxwell3d_reg::BIND_GROUPS_BASE
+                            .wrapping_add(maxwell3d_reg::BIND_GROUP_CB_OFFSET),
+                    ) / maxwell3d_reg::BIND_GROUP_STRIDE,
+                );
+                self.apply_bind_group_cb(stage, resolved)?;
             }
             LOAD_MME_INSTRUCTION_RAM_POINTER
             | LOAD_MME_INSTRUCTION_RAM
@@ -714,6 +890,81 @@ impl Maxwell3dEngine {
         Ok(())
     }
 
+    fn emit_const_buffer_update(
+        &mut self,
+        pos: WritePos,
+        channel: ChannelHandle,
+        word: u32,
+    ) -> Result<Maxwell3dOp, MaxwellFrontError> {
+        let base_addr = combine_gpu_va_40(
+            self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_HIGH),
+            self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_LOW),
+            "maxwell3d_const_buffer",
+        )?;
+        let size = self.regs.read(maxwell3d_reg::CONST_BUFFER_SIZE);
+        let offset = self.regs.read(maxwell3d_reg::CONST_BUFFER_OFFSET);
+        let next = offset.wrapping_add(4);
+        self.regs
+            .write_direct(maxwell3d_reg::CONST_BUFFER_OFFSET, next)?;
+
+        let mut guest_memory_writes = Vec::new();
+        if base_addr.get() != 0
+            && offset.checked_add(4).is_some_and(|end| end <= size)
+            && let Some(write_va) = base_addr.get().checked_add(u64::from(offset))
+            && let Ok(range) = make_gpu_range(
+                "maxwell3d_const_buffer_update",
+                GpuVAddr::new(write_va),
+                ByteLen::new(4),
+            )
+        {
+            guest_memory_writes.push(range);
+        }
+
+        Ok(Maxwell3dOp {
+            pos,
+            channel,
+            reads: Vec::new(),
+            bound_attachments: Vec::new(),
+            actually_written_attachments: Vec::new(),
+            guest_memory_writes,
+            kind: Maxwell3dOpKind::ConstBufferUpdate {
+                base_addr,
+                size,
+                offset,
+                word,
+            },
+        })
+    }
+
+    fn apply_bind_group_cb(
+        &mut self,
+        stage: usize,
+        raw_config: u32,
+    ) -> Result<(), MaxwellFrontError> {
+        let valid = (raw_config & 1) != 0;
+        let [slot_u8, _, _, _] = (raw_config.wrapping_shr(4) & 0x1F).to_le_bytes();
+        let slot = usize::from(slot_u8);
+        let binding_slot = self
+            .const_buffers
+            .get_mut(stage)
+            .and_then(|stage_slots| stage_slots.get_mut(slot))
+            .ok_or(MaxwellFrontError::InvalidEngineConfig(
+                "const buffer slot out of range",
+            ))?;
+        if valid {
+            let address = combine_gpu_va_40(
+                self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_HIGH),
+                self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_LOW),
+                "maxwell3d_const_buffer",
+            )?;
+            let size = self.regs.read(maxwell3d_reg::CONST_BUFFER_SIZE);
+            *binding_slot = Some(Maxwell3dConstBufferBinding { address, size });
+        } else {
+            *binding_slot = None;
+        }
+        Ok(())
+    }
+
     fn active_topology(&self) -> Result<u32, MaxwellFrontError> {
         let control = self.regs.read(maxwell3d_reg::PRIMITIVE_TOPOLOGY_CONTROL);
         if control == 1 {
@@ -749,7 +1000,7 @@ impl Maxwell3dEngine {
 
         let mut bound = Vec::new();
         let mut written = Vec::new();
-        if color_mask != 0 {
+        let rt = if color_mask != 0 {
             if usize::from(rt_index) >= NUM_RENDER_TARGETS {
                 return Err(MaxwellFrontError::InvalidEngineConfig(
                     "CLEAR_SURFACE RT index out of range",
@@ -762,10 +1013,15 @@ impl Maxwell3dEngine {
                 ))?;
             bound.push(rt.range);
             written.push(rt.range);
-        }
+            Some(rt)
+        } else if usize::from(rt_index) < NUM_RENDER_TARGETS {
+            self.decode_rt(rt_index)?
+        } else {
+            None
+        };
 
         let mut zeta_range = None;
-        if clear_depth || clear_stencil {
+        let zeta = if clear_depth || clear_stencil {
             let zeta = self
                 .decode_zeta(true)?
                 .ok_or(MaxwellFrontError::InvalidEngineConfig(
@@ -774,7 +1030,11 @@ impl Maxwell3dEngine {
             zeta_range = Some(zeta.range);
             bound.push(zeta.range);
             written.push(zeta.range);
-        }
+            Some(zeta)
+        } else {
+            self.decode_zeta(false)?
+        };
+        let scissor = self.decode_scissor0();
 
         let color_bits = [
             self.regs.read(maxwell3d_reg::CLEAR_COLOR_BASE),
@@ -802,6 +1062,7 @@ impl Maxwell3dEngine {
                 depth_bits: self.regs.read(maxwell3d_reg::CLEAR_DEPTH),
                 stencil: self.regs.read(maxwell3d_reg::CLEAR_STENCIL),
                 zeta_range,
+                targets: Box::new(Maxwell3dClearTargets { rt, zeta, scissor }),
             },
         })
     }
@@ -967,18 +1228,23 @@ impl Maxwell3dEngine {
             depth_far_bits: self.regs.read(vp_base.wrapping_add(3)),
         };
 
-        let sc_base = maxwell3d_reg::SCISSOR_BASE;
-        let sc_x = self.regs.read(sc_base.wrapping_add(1));
-        let sc_y = self.regs.read(sc_base.wrapping_add(2));
-        let scissor = Maxwell3dScissor {
-            enabled: self.regs.read(sc_base) != 0,
-            min_x: low_u16(sc_x),
-            max_x: high_u16(sc_x),
-            min_y: low_u16(sc_y),
-            max_y: high_u16(sc_y),
-        };
-
-        let vertex_buffers = self.decode_vertex_buffers()?;
+        let vp_xf_base = maxwell3d_reg::VIEWPORT_TRANSFORM_BASE;
+        let viewport_scale_bits = [
+            self.regs.read(vp_xf_base),
+            self.regs.read(vp_xf_base.wrapping_add(1)),
+            self.regs.read(vp_xf_base.wrapping_add(2)),
+        ];
+        let viewport_translate_bits = [
+            self.regs.read(vp_xf_base.wrapping_add(3)),
+            self.regs.read(vp_xf_base.wrapping_add(4)),
+            self.regs.read(vp_xf_base.wrapping_add(5)),
+        ];
+        let scissor = self.decode_scissor0();
+        let depth_state = self.decode_depth_state();
+        let blend_state = self.decode_blend_state();
+        let vertex_streams = self.decode_vertex_streams()?;
+        let vertex_buffers = vertex_streams.iter().map(|s| s.range).collect();
+        let vertex_attribs = self.decode_vertex_attribs();
         let header_pool = Maxwell3dDescriptorPool {
             address: combine_gpu_va_40(
                 self.regs.read(maxwell3d_reg::TEX_HEADER_BASE),
@@ -1023,8 +1289,15 @@ impl Maxwell3dEngine {
             render_targets,
             zeta,
             viewport,
+            viewport_scale_bits,
+            viewport_translate_bits,
             scissor,
+            depth_state,
+            blend_state,
             vertex_buffers,
+            vertex_streams,
+            vertex_attribs,
+            const_buffers: self.const_buffers,
             tic_pool: header_pool,
             tsc_pool: sampler_pool,
             program_region,
@@ -1032,10 +1305,89 @@ impl Maxwell3dEngine {
         })
     }
 
-    fn decode_vertex_buffers(&self) -> Result<Vec<GpuVAddrRange>, MaxwellFrontError> {
-        let mut vertex_buffers = Vec::new();
+    fn decode_scissor0(&self) -> Maxwell3dScissor {
+        let sc_base = maxwell3d_reg::SCISSOR_BASE;
+        let sc_x = self.regs.read(sc_base.wrapping_add(1));
+        let sc_y = self.regs.read(sc_base.wrapping_add(2));
+        Maxwell3dScissor {
+            enabled: self.regs.read(sc_base) != 0,
+            min_x: low_u16(sc_x),
+            max_x: high_u16(sc_x),
+            min_y: low_u16(sc_y),
+            max_y: high_u16(sc_y),
+        }
+    }
+
+    fn decode_depth_state(&self) -> Maxwell3dDepthState {
+        Maxwell3dDepthState {
+            test_enable: self.regs.read(maxwell3d_reg::DEPTH_TEST_ENABLE) != 0,
+            write_enable: self.regs.read(maxwell3d_reg::DEPTH_WRITE_ENABLE) != 0,
+            compare_func: self.regs.read(maxwell3d_reg::DEPTH_TEST_FUNC),
+        }
+    }
+
+    fn decode_blend_state(&self) -> Maxwell3dBlendState {
+        let enable = self.regs.read(maxwell3d_reg::BLEND_ENABLE_BASE) != 0;
+        let per_target = self.regs.read(maxwell3d_reg::BLEND_PER_TARGET_ENABLED) != 0;
+        let (
+            color_op,
+            src_color_factor,
+            dst_color_factor,
+            alpha_op,
+            src_alpha_factor,
+            dst_alpha_factor,
+        ) = if per_target {
+            let b = maxwell3d_reg::BLEND_PER_TARGET_BASE;
+            (
+                self.regs.read(b.wrapping_add(1)),
+                self.regs.read(b.wrapping_add(2)),
+                self.regs.read(b.wrapping_add(3)),
+                self.regs.read(b.wrapping_add(4)),
+                self.regs.read(b.wrapping_add(5)),
+                self.regs.read(b.wrapping_add(6)),
+            )
+        } else {
+            let b = maxwell3d_reg::BLEND_BASE;
+            (
+                self.regs.read(b.wrapping_add(1)),
+                self.regs.read(b.wrapping_add(2)),
+                self.regs.read(b.wrapping_add(3)),
+                self.regs.read(b.wrapping_add(4)),
+                self.regs.read(b.wrapping_add(5)),
+                self.regs.read(b.wrapping_add(7)),
+            )
+        };
+        let cm = self.regs.read(maxwell3d_reg::COLOR_MASK_BASE);
+        let mut color_write_mask = 0_u8;
+        if (cm & 1) != 0 {
+            color_write_mask = color_write_mask.wrapping_add(1);
+        }
+        if (cm.wrapping_shr(4) & 1) != 0 {
+            color_write_mask = color_write_mask.wrapping_add(2);
+        }
+        if (cm.wrapping_shr(8) & 1) != 0 {
+            color_write_mask = color_write_mask.wrapping_add(4);
+        }
+        if (cm.wrapping_shr(12) & 1) != 0 {
+            color_write_mask = color_write_mask.wrapping_add(8);
+        }
+        Maxwell3dBlendState {
+            enable,
+            color_op,
+            src_color_factor,
+            dst_color_factor,
+            alpha_op,
+            src_alpha_factor,
+            dst_alpha_factor,
+            color_write_mask,
+        }
+    }
+
+    fn decode_vertex_streams(&self) -> Result<Vec<Maxwell3dVertexStream>, MaxwellFrontError> {
+        let mut streams = Vec::new();
         for i in 0..NUM_VERTEX_STREAMS {
             let i_u16 = u16::try_from(i).unwrap_or(0);
+            let i_u8 = u8::try_from(i).unwrap_or(0);
             let vs = maxwell3d_reg::VERTEX_STREAMS_BASE.wrapping_add(i_u16.wrapping_mul(4));
             let ctl = self.regs.read(vs);
             if (ctl.wrapping_shr(12) & 1) == 0 {
@@ -1063,13 +1415,56 @@ impl Maxwell3dEngine {
             let len = end.get().wrapping_sub(start.get()).checked_add(1).ok_or(
                 MaxwellFrontError::InvalidEngineConfig("vertex stream length overflow"),
             )?;
-            vertex_buffers.push(make_gpu_range(
-                "maxwell3d_vertex_stream",
-                start,
-                ByteLen::new(len),
-            )?);
+            let range = make_gpu_range("maxwell3d_vertex_stream", start, ByteLen::new(len))?;
+            let instanced = self
+                .regs
+                .read(maxwell3d_reg::VERTEX_STREAM_INSTANCES_BASE.wrapping_add(i_u16))
+                != 0;
+            let divisor = if instanced {
+                self.regs.read(vs.wrapping_add(3))
+            } else {
+                0
+            };
+            streams.push(Maxwell3dVertexStream {
+                index: i_u8,
+                gpu_va: start,
+                limit: end,
+                stride: low_u16(ctl & 0x0FFF),
+                divisor,
+                range,
+            });
         }
-        Ok(vertex_buffers)
+        Ok(streams)
+    }
+
+    fn decode_vertex_attribs(&self) -> Vec<Maxwell3dVertexAttrib> {
+        let mut attribs = Vec::new();
+        for i in 0..NUM_VERTEX_ATTRIBS {
+            let i_u16 = u16::try_from(i).unwrap_or(0);
+            let i_u8 = u8::try_from(i).unwrap_or(0);
+            let raw = self
+                .regs
+                .read(maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE.wrapping_add(i_u16));
+            let [size, _, _, _] = (raw.wrapping_shr(21) & 0x3F).to_le_bytes();
+            if size == 0 {
+                continue;
+            }
+            let [stream, _, _, _] = (raw & 0x1F).to_le_bytes();
+            let constant = (raw.wrapping_shr(6) & 1) != 0;
+            let offset = low_u16(raw.wrapping_shr(7) & 0x3FFF);
+            let [format, _, _, _] = (raw.wrapping_shr(27) & 0x7).to_le_bytes();
+            let bgra = (raw.wrapping_shr(31) & 1) != 0;
+            attribs.push(Maxwell3dVertexAttrib {
+                location: i_u8,
+                stream,
+                offset,
+                size,
+                format,
+                constant,
+                bgra,
+            });
+        }
+        attribs
     }
 
     fn decode_rt(&self, slot: u8) -> Result<Option<Maxwell3dRenderTarget>, MaxwellFrontError> {

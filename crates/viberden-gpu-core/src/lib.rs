@@ -11,15 +11,19 @@ pub mod vrtrace;
 pub use viberden_policy::PresentFilterMode;
 
 pub use maxwell::{
-    DirtyMask, DmaInterruptType, FERMI_2D_DIRTY_WORDS, FERMI_2D_REG_COUNT, Fermi2dEngine,
-    Fermi2dFilter, Fermi2dRect, Fermi2dSurface, Fermi2dSurfaceLayout, LOAD_MME_INSTRUCTION_RAM,
-    LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
-    LOAD_MME_START_ADDRESS_RAM_POINTER, MAXWELL_3D_DIRTY_WORDS, MAXWELL_3D_REG_COUNT,
-    MAXWELL_3D_SHADOW_RAM_CONTROL, MME_CODE_WORDS, MME_MACRO_COUNT, Maxwell2dBlitOp,
-    Maxwell3dDescriptorPool, Maxwell3dDrawState, Maxwell3dEngine, Maxwell3dOp, Maxwell3dOpKind,
-    Maxwell3dRegisterTransaction, Maxwell3dRenderTarget, Maxwell3dScissor, Maxwell3dSurfaceLayout,
-    Maxwell3dViewport, Maxwell3dZetaTarget, MaxwellMmeState, MmeCounters, MmeEmittedMethod,
-    MmeError, MmeLimits, MmeMethodAddress, MmeRegisterFile, RegisterBank, ShadowRamControl,
+    DirtyMask, DmaInterruptType, FERMI_2D_DIRTY_WORDS, FERMI_2D_REG_COUNT, FailClosed3dSink,
+    Fermi2dEngine, Fermi2dFilter, Fermi2dRect, Fermi2dSurface, Fermi2dSurfaceLayout,
+    LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
+    LOAD_MME_START_ADDRESS_RAM_POINTER, MAX_CONST_BUFFER_SLOTS, MAXWELL_3D_DIRTY_WORDS,
+    MAXWELL_3D_REG_COUNT, MAXWELL_3D_SHADOW_RAM_CONTROL, MME_CODE_WORDS, MME_MACRO_COUNT,
+    Maxwell2dBlitOp, Maxwell3dBlendState, Maxwell3dClearSnapshot, Maxwell3dClearTargets,
+    Maxwell3dConstBufferBinding, Maxwell3dDepthState, Maxwell3dDescriptorPool, Maxwell3dDrawSink,
+    Maxwell3dDrawSnapshot, Maxwell3dDrawState, Maxwell3dEngine, Maxwell3dIndexBufferSnapshot,
+    Maxwell3dOp, Maxwell3dOpKind, Maxwell3dRegisterTransaction, Maxwell3dRenderTarget,
+    Maxwell3dScissor, Maxwell3dShaderProgramSnapshot, Maxwell3dSurfaceLayout,
+    Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dViewportSnapshot,
+    Maxwell3dZetaTarget, MaxwellMmeState, MmeCounters, MmeEmittedMethod, MmeError, MmeLimits,
+    MmeMethodAddress, MmeRegisterFile, NUM_BIND_GROUP_STAGES, RegisterBank, ShadowRamControl,
     depth_format_bpp, fermi2d_reg, maxwell3d_reg, render_target_format_bpp,
 };
 pub use pipeline::{

@@ -19,11 +19,17 @@ use viberden_hw_spec::maxwell::{DmaRemapSwizzle, MaxwellEngineClass};
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 
 use super::{
-    DmaClearOp, DmaCopyOp, DmaOperandLayout, DmaRemapPayload, Fermi2dEngine, Fermi2dFilter,
-    Fermi2dSurface, Fermi2dSurfaceLayout, I2mLayout, I2mUploadOp, Maxwell2dBlitOp, Maxwell3dEngine,
-    Maxwell3dOp, Maxwell3dOpKind, MaxwellFrontError, MaxwellOp, MaxwellOpKind, MmeLimits, Puller,
-    PullerLimits, SemaphoreAction, SyncpointAction, block_linear_footprint_bytes,
-    engine_2d::sample_coord_fixed_2x, render_target_format_bpp,
+    DmaClearOp, DmaCopyOp, DmaOperandLayout, DmaRemapPayload, FailClosed3dSink, Fermi2dEngine,
+    Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, I2mLayout, I2mUploadOp, Maxwell2dBlitOp,
+    Maxwell3dDrawSink, Maxwell3dEngine, Maxwell3dOp, Maxwell3dOpKind, MaxwellFrontError, MaxwellOp,
+    MaxwellOpKind, MmeLimits, Puller, PullerLimits, SemaphoreAction, SyncpointAction,
+    block_linear_footprint_bytes,
+    engine_2d::sample_coord_fixed_2x,
+    exec_3d::{
+        build_clear_snapshot, build_draw_arrays_snapshot, build_draw_indexed_snapshot,
+        execute_const_buffer_update,
+    },
+    render_target_format_bpp,
 };
 
 /// Exact 32.32 fixed-point `1.0` step (`1 << 32`).
@@ -179,6 +185,12 @@ pub struct SubmitStats {
     pub dma_clears: u64,
     /// Fermi 2D surface blits executed.
     pub blits_2d: u64,
+    /// Inline Maxwell 3D constant buffer word updates written to GPU memory.
+    pub cbuf_updates: u64,
+    /// Maxwell 3D `CLEAR_SURFACE` operations dispatched to the 3D sink.
+    pub clears_3d: u64,
+    /// Maxwell 3D draw operations dispatched to the 3D sink.
+    pub draws_3d: u64,
 }
 
 /// Tegra X1 / Maxwell block-linear surface geometry (`GOB = 64x8 = 512 B`).
@@ -565,12 +577,26 @@ impl MaxwellChannelExecutor {
     }
 
     /// Fetches, decodes, and executes all `entries` (64-bit GPFIFO words) deterministically in
-    /// exact stream order against `bus`.
+    /// exact stream order against `bus`, failing closed on Maxwell 3D clears and draws via
+    /// [`FailClosed3dSink`].
     pub fn submit_gpfifo(
         &mut self,
         work_seq: WorkSeq,
         entries: &[u64],
         bus: &mut dyn GpuMemoryBus,
+    ) -> Result<SubmitStats, GpuExecError> {
+        let mut fail_closed = FailClosed3dSink;
+        self.submit_gpfifo_with_3d_sink(work_seq, entries, bus, &mut fail_closed)
+    }
+
+    /// Fetches, decodes, and executes all `entries` (64-bit GPFIFO words) deterministically in
+    /// exact stream order against `bus`, dispatching Maxwell 3D clears and draws to `sink`.
+    pub fn submit_gpfifo_with_3d_sink(
+        &mut self,
+        work_seq: WorkSeq,
+        entries: &[u64],
+        bus: &mut dyn GpuMemoryBus,
+        sink: &mut dyn Maxwell3dDrawSink,
     ) -> Result<SubmitStats, GpuExecError> {
         let mut stats = SubmitStats::default();
         let mut ops = Vec::new();
@@ -617,7 +643,7 @@ impl MaxwellChannelExecutor {
                 .push_words(self.channel, work_seq, &words, &mut ops)?;
 
             for op in ops.drain(..) {
-                self.execute_op(op, &mut ops_3d, bus, &mut stats)?;
+                self.execute_op(op, &mut ops_3d, bus, sink, &mut stats)?;
             }
         }
 
@@ -630,6 +656,7 @@ impl MaxwellChannelExecutor {
         op: MaxwellOp,
         ops_3d: &mut Vec<Maxwell3dOp>,
         bus: &mut dyn GpuMemoryBus,
+        sink: &mut dyn Maxwell3dDrawSink,
         stats: &mut SubmitStats,
     ) -> Result<(), GpuExecError> {
         match op.kind {
@@ -702,7 +729,7 @@ impl MaxwellChannelExecutor {
                     self.maxwell_3d
                         .call_method(op.pos, op.channel, dispatch, ops_3d)?;
                     for op_3d in ops_3d.drain(..) {
-                        self.execute_3d_op(op_3d, bus, stats)?;
+                        self.execute_3d_op(op_3d, bus, sink, stats)?;
                     }
                     Ok(())
                 }
@@ -720,12 +747,23 @@ impl MaxwellChannelExecutor {
         &self,
         op: Maxwell3dOp,
         bus: &mut dyn GpuMemoryBus,
+        sink: &mut dyn Maxwell3dDrawSink,
         stats: &mut SubmitStats,
     ) -> Result<(), GpuExecError> {
         match op.kind {
             Maxwell3dOpKind::InlineUpload(upload) => {
                 self.execute_i2m_upload(&upload, bus)?;
                 stats.i2m_uploads = stats.i2m_uploads.saturating_add(1);
+                Ok(())
+            }
+            Maxwell3dOpKind::ConstBufferUpdate {
+                base_addr,
+                size,
+                offset,
+                word,
+            } => {
+                execute_const_buffer_update(base_addr, size, offset, word, bus)?;
+                stats.cbuf_updates = stats.cbuf_updates.saturating_add(1);
                 Ok(())
             }
             Maxwell3dOpKind::Syncpoint { id, .. } => {
@@ -750,15 +788,61 @@ impl MaxwellChannelExecutor {
                 }
             }
             Maxwell3dOpKind::Barrier { .. } => Ok(()),
-            Maxwell3dOpKind::ClearSurface { .. } => Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_clear_surface",
-            }),
-            Maxwell3dOpKind::DrawArrays { .. } => Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_draw_arrays",
-            }),
-            Maxwell3dOpKind::DrawIndexed { .. } => Err(GpuExecError::UnsupportedOp {
-                op: "maxwell3d_draw_indexed",
-            }),
+            Maxwell3dOpKind::ClearSurface {
+                rt_index,
+                layer,
+                color_mask,
+                clear_depth,
+                clear_stencil,
+                color_bits,
+                depth_bits,
+                stencil,
+                targets,
+                ..
+            } => {
+                let snap = build_clear_snapshot(
+                    rt_index,
+                    layer,
+                    color_mask,
+                    clear_depth,
+                    clear_stencil,
+                    color_bits,
+                    depth_bits,
+                    stencil,
+                    &targets,
+                );
+                sink.clear(&snap, bus)?;
+                stats.clears_3d = stats.clears_3d.saturating_add(1);
+                Ok(())
+            }
+            Maxwell3dOpKind::DrawArrays {
+                first_vertex,
+                vertex_count,
+                state,
+            } => {
+                let snap = build_draw_arrays_snapshot(first_vertex, vertex_count, *state)?;
+                sink.draw(&snap, bus)?;
+                stats.draws_3d = stats.draws_3d.saturating_add(1);
+                Ok(())
+            }
+            Maxwell3dOpKind::DrawIndexed {
+                first_index,
+                index_count,
+                index_format_bytes,
+                index_buffer,
+                state,
+            } => {
+                let snap = build_draw_indexed_snapshot(
+                    first_index,
+                    index_count,
+                    index_format_bytes,
+                    index_buffer,
+                    *state,
+                )?;
+                sink.draw(&snap, bus)?;
+                stats.draws_3d = stats.draws_3d.saturating_add(1);
+                Ok(())
+            }
         }
     }
 

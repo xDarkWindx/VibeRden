@@ -352,7 +352,7 @@ impl VirtualSdFs for HostSdFs {
         if let Some(&recorded) = self.file_timestamps.get(path) {
             return Ok(recorded);
         }
-        let ts = self.current_posix_secs;
+        let ts = DEFAULT_BASE_POSIX_SECS;
         Ok(SdFileTimeStampRaw {
             created: ts,
             modified: ts,
@@ -1203,14 +1203,19 @@ mod tests {
         assert_eq!(ts_sz.accessed, guest_t2);
         host_fs.close_file(wfid);
 
-        // Pre-existing host file created outside VirtualSdFs falls back to current guest clock.
+        // Pre-existing host file created outside VirtualSdFs returns the fixed deterministic
+        // baseline (`DEFAULT_BASE_POSIX_SECS`) and stays stable across guest clock advances.
         fs::write(tmp.0.join("preexisting.bin"), b"ok").unwrap();
         let pre = sd_path("/preexisting.bin");
-        let ts_pre = host_fs.file_timestamp_raw(&pre).unwrap();
-        assert_eq!(ts_pre.created, guest_t2);
-        assert_eq!(ts_pre.modified, guest_t2);
-        assert_eq!(ts_pre.accessed, guest_t2);
-        assert!(ts_pre.is_valid);
+        let ts_pre_1 = host_fs.file_timestamp_raw(&pre).unwrap();
+        assert_eq!(ts_pre_1.created, super::DEFAULT_BASE_POSIX_SECS);
+        assert_eq!(ts_pre_1.modified, super::DEFAULT_BASE_POSIX_SECS);
+        assert_eq!(ts_pre_1.accessed, super::DEFAULT_BASE_POSIX_SECS);
+        assert!(ts_pre_1.is_valid);
+
+        host_fs.set_current_posix_secs(guest_t2 + 3_600);
+        let ts_pre_2 = host_fs.file_timestamp_raw(&pre).unwrap();
+        assert_eq!(ts_pre_2, ts_pre_1);
 
         assert_eq!(
             host_fs.file_timestamp_raw(&dir),

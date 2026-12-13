@@ -180,10 +180,12 @@ impl ServiceSet {
     pub fn register_into(&self, registry: &mut ServiceRegistry) -> Result<(), ResultCode> {
         let dir_tracker = Arc::clone(&self.dir_tracker);
         let save_data_fs = Arc::clone(&self.save_data_fs);
+        let clock_fsp = self.clock.clone();
         registry.register("fsp-srv", move || {
             Box::new(FileSystemProxy::with_shared(
                 Arc::clone(&dir_tracker),
                 Arc::clone(&save_data_fs),
+                clock_fsp.clone(),
             ))
         })?;
 

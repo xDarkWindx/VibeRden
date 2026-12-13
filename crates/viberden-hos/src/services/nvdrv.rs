@@ -2567,9 +2567,9 @@ impl NvDrvService {
             Vec::new()
         };
 
-        let (nv_res, dev_path) = self
-            .lock_state()
-            .dispatch_ioctl1(fd, ioctl, input, &mut out_buf, gpu_time_ns);
+        let (nv_res, dev_path) =
+            self.lock_state()
+                .dispatch_ioctl1(fd, ioctl, input, &mut out_buf, gpu_time_ns);
         if nv_res == NvResult::NotImplemented
             && let (Some(ctx), Some(dev_path)) = (ctx, dev_path)
         {
@@ -2611,9 +2611,9 @@ impl NvDrvService {
             Vec::new()
         };
 
-        let (nv_res, dev_path) = self
-            .lock_state()
-            .dispatch_ioctl2(fd, ioctl, input, inline_input, &mut out_buf);
+        let (nv_res, dev_path) =
+            self.lock_state()
+                .dispatch_ioctl2(fd, ioctl, input, inline_input, &mut out_buf);
         if nv_res == NvResult::NotImplemented
             && let (Some(ctx), Some(dev_path)) = (ctx, dev_path)
         {
@@ -2659,9 +2659,9 @@ impl NvDrvService {
             (Vec::new(), Vec::new())
         };
 
-        let (nv_res, dev_path) = self
-            .lock_state()
-            .dispatch_ioctl3(fd, ioctl, input, &mut out_buf, &mut inl_out_buf);
+        let (nv_res, dev_path) =
+            self.lock_state()
+                .dispatch_ioctl3(fd, ioctl, input, &mut out_buf, &mut inl_out_buf);
         if nv_res == NvResult::NotImplemented
             && let (Some(ctx), Some(dev_path)) = (ctx, dev_path)
         {
@@ -3862,7 +3862,14 @@ mod tests {
         assert_eq!(res, NvResult::NotImplemented.as_u32());
         // Syncpoint must remain at 2 after rejected non-empty submit.
         let sp = u32::try_from(syncpt_id).expect("positive syncpt");
-        let min_val = env.state.lock().expect("lock").syncpoints().slot(sp).expect("slot").min_val;
+        let min_val = env
+            .state
+            .lock()
+            .expect("lock")
+            .syncpoints()
+            .slot(sp)
+            .expect("slot")
+            .min_val;
         assert_eq!(min_val, 2);
 
         // SetClientData & GetClientData
@@ -5271,14 +5278,8 @@ mod tests {
             gaps.get(&key_nvmap_b).expect("nvmap code_b gap").hit_count,
             1
         );
-        assert_eq!(
-            gaps.get(&key_ctrl_a).expect("ctrl code_a gap").hit_count,
-            1
-        );
-        assert_eq!(
-            gaps.get(&key_gpu_i2).expect("gpu ioctl2 gap").hit_count,
-            1
-        );
+        assert_eq!(gaps.get(&key_ctrl_a).expect("ctrl code_a gap").hit_count, 1);
+        assert_eq!(gaps.get(&key_gpu_i2).expect("gpu ioctl2 gap").hit_count, 1);
         let e_i3 = gaps.get(&key_gpu_i3).expect("gpu ioctl3 gap");
         assert_eq!(e_i3.hit_count, 1);
         assert!(e_i3.triggered_fault_or_break);
@@ -5331,7 +5332,8 @@ mod tests {
         // 3. Ioctl2 0x1B (inline) with num_entries = 1 -> NotImplemented + gap + counters.
         put_u32_le(&mut buf_kickoff, 8, 1);
         assert_eq!(
-            env.ioctl2(gpu_fd, ioctl_kickoff, &buf_kickoff, &[0u8; 8], 24).0,
+            env.ioctl2(gpu_fd, ioctl_kickoff, &buf_kickoff, &[0u8; 8], 24)
+                .0,
             NvResult::NotImplemented.as_u32()
         );
 
@@ -5463,7 +5465,12 @@ mod tests {
         assert!(wait_gap.triggered_fault_or_break);
     }
 
-    fn make_remap_entry(handle: u32, mem_off_pages: u32, as_off_pages: u32, big_pages: u32) -> [u8; 20] {
+    fn make_remap_entry(
+        handle: u32,
+        mem_off_pages: u32,
+        as_off_pages: u32,
+        big_pages: u32,
+    ) -> [u8; 20] {
         let mut entry = [0u8; 20];
         put_u32_le(&mut entry, 4, handle);
         put_u32_le(&mut entry, 8, mem_off_pages);
@@ -5473,6 +5480,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers sparse remap splitting, atomic batch rollback, FreeSpace, and close_fd pin accounting"
+    )]
     fn as_gpu_sparse_remap_transactional_splitting_and_pin_accounting() {
         let mut env = NvTestEnv::new("nvdrv");
         assert_eq!(env.initialize(), NvResult::Success.as_u32());
@@ -5481,16 +5492,32 @@ mod tests {
 
         // Init AS with default 128 KiB big pages.
         assert_eq!(
-            env.ioctl1(as_fd, make_ioctl(b'A', 0x09, 40, true, false), &[0u8; 40], 40).0,
+            env.ioctl1(
+                as_fd,
+                make_ioctl(b'A', 0x09, 40, true, false),
+                &[0u8; 40],
+                40
+            )
+            .0,
             NvResult::Success.as_u32()
         );
 
         // Create two nvmap handles A and B (512 KiB each).
         let mut create_in = [0u8; 8];
         put_u32_le(&mut create_in, 0, 0x8_0000);
-        let (_, out_a) = env.ioctl1(nvmap_fd, make_ioctl(0x01, 0x01, 8, true, true), &create_in, 8);
+        let (_, out_a) = env.ioctl1(
+            nvmap_fd,
+            make_ioctl(0x01, 0x01, 8, true, true),
+            &create_in,
+            8,
+        );
         let handle_a = get_u32_le(&out_a, 4);
-        let (_, out_b) = env.ioctl1(nvmap_fd, make_ioctl(0x01, 0x01, 8, true, true), &create_in, 8);
+        let (_, out_b) = env.ioctl1(
+            nvmap_fd,
+            make_ioctl(0x01, 0x01, 8, true, true),
+            &create_in,
+            8,
+        );
         let handle_b = get_u32_le(&out_b, 4);
 
         // Allocate 3 big-page sparse space.
@@ -5501,66 +5528,118 @@ mod tests {
         let (res, sp_out) = env.ioctl1(as_fd, make_ioctl(b'A', 0x02, 24, true, true), &sp_in, 24);
         assert_eq!(res, NvResult::Success.as_u32());
         let sparse_va = get_u64_le(&sp_out, 16);
-        let base_page = u32::try_from(sparse_va >> DEFAULT_BIG_PAGE_SIZE.trailing_zeros()).expect("page");
+        let base_page =
+            u32::try_from(sparse_va >> DEFAULT_BIG_PAGE_SIZE.trailing_zeros()).expect("page");
 
         let remap_ioctl = make_ioctl(b'A', 0x14, 20, true, true);
-        let pins = |env: &NvTestEnv, h: u32| env.state.lock().expect("lock").nvmap().get(h).expect("h").pins;
+        let pins = |env: &NvTestEnv, h: u32| {
+            env.state
+                .lock()
+                .expect("lock")
+                .nvmap()
+                .get(h)
+                .expect("h")
+                .pins
+        };
 
         // 1. Map A over all 3 pages -> A: 1 pin, B: 0 pins.
         let e_a = make_remap_entry(handle_a, 0, base_page, 3);
-        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &e_a, 20).0, NvResult::Success.as_u32());
+        assert_eq!(
+            env.ioctl1(as_fd, remap_ioctl, &e_a, 20).0,
+            NvResult::Success.as_u32()
+        );
         assert_eq!((pins(&env, handle_a), pins(&env, handle_b)), (1, 0));
 
         // 2. Partial split: map B over middle page (base_page + 1) -> A splits into left & right (2 pins), B has 1 pin.
         let e_b_mid = make_remap_entry(handle_b, 0, base_page + 1, 1);
-        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &e_b_mid, 20).0, NvResult::Success.as_u32());
+        assert_eq!(
+            env.ioctl1(as_fd, remap_ioctl, &e_b_mid, 20).0,
+            NvResult::Success.as_u32()
+        );
         assert_eq!((pins(&env, handle_a), pins(&env, handle_b)), (2, 1));
 
         // 3. Rejected multi-entry batch (entry 0 valid unmap, entry 1 bad handle) must preserve ALL prior state!
         let mut bad_batch = Vec::with_capacity(40);
         bad_batch.extend_from_slice(&make_remap_entry(0, 0, base_page, 3));
         bad_batch.extend_from_slice(&make_remap_entry(9999, 0, base_page, 1));
-        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &bad_batch, 40).0, NvResult::BadValue.as_u32());
+        assert_eq!(
+            env.ioctl1(as_fd, remap_ioctl, &bad_batch, 40).0,
+            NvResult::BadValue.as_u32()
+        );
         assert_eq!((pins(&env, handle_a), pins(&env, handle_b)), (2, 1));
 
         // Unaligned input length -> InvalidSize, pins untouched.
-        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &[0u8; 19], 19).0, NvResult::InvalidSize.as_u32());
+        assert_eq!(
+            env.ioctl1(as_fd, remap_ioctl, &[0u8; 19], 19).0,
+            NvResult::InvalidSize.as_u32()
+        );
         assert_eq!((pins(&env, handle_a), pins(&env, handle_b)), (2, 1));
 
         // big_pages == 0 -> BadValue, pins untouched.
         let e_zero_pages = make_remap_entry(handle_a, 0, base_page, 0);
-        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &e_zero_pages, 20).0, NvResult::BadValue.as_u32());
+        assert_eq!(
+            env.ioctl1(as_fd, remap_ioctl, &e_zero_pages, 20).0,
+            NvResult::BadValue.as_u32()
+        );
         assert_eq!((pins(&env, handle_a), pins(&env, handle_b)), (2, 1));
 
         // 4. Unmap all 3 pages (handle == 0) -> both A and B pins back to 0.
         let e_unmap = make_remap_entry(0, 0, base_page, 3);
-        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &e_unmap, 20).0, NvResult::Success.as_u32());
+        assert_eq!(
+            env.ioctl1(as_fd, remap_ioctl, &e_unmap, 20).0,
+            NvResult::Success.as_u32()
+        );
         assert_eq!((pins(&env, handle_a), pins(&env, handle_b)), (0, 0));
 
         // 5. Remap A -> B -> FreeSpace unpins B.
-        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &e_a, 20).0, NvResult::Success.as_u32());
+        assert_eq!(
+            env.ioctl1(as_fd, remap_ioctl, &e_a, 20).0,
+            NvResult::Success.as_u32()
+        );
         let e_b_all = make_remap_entry(handle_b, 0, base_page, 3);
-        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &e_b_all, 20).0, NvResult::Success.as_u32());
+        assert_eq!(
+            env.ioctl1(as_fd, remap_ioctl, &e_b_all, 20).0,
+            NvResult::Success.as_u32()
+        );
         assert_eq!((pins(&env, handle_a), pins(&env, handle_b)), (0, 1));
 
         let mut free_in = [0u8; 16];
         put_u64_le(&mut free_in, 0, sparse_va);
         put_u32_le(&mut free_in, 8, 3);
         put_u32_le(&mut free_in, 12, DEFAULT_BIG_PAGE_SIZE);
-        assert_eq!(env.ioctl1(as_fd, make_ioctl(b'A', 0x03, 16, true, true), &free_in, 16).0, NvResult::Success.as_u32());
+        assert_eq!(
+            env.ioctl1(as_fd, make_ioctl(b'A', 0x03, 16, true, true), &free_in, 16)
+                .0,
+            NvResult::Success.as_u32()
+        );
         assert_eq!((pins(&env, handle_a), pins(&env, handle_b)), (0, 0));
 
         // 6. Remap into a fresh sparse space then close_fd -> unpins everything cleanly.
         let (res, sp_out2) = env.ioctl1(as_fd, make_ioctl(b'A', 0x02, 24, true, true), &sp_in, 24);
         assert_eq!(res, NvResult::Success.as_u32());
-        let base_page2 = u32::try_from(get_u64_le(&sp_out2, 16) >> DEFAULT_BIG_PAGE_SIZE.trailing_zeros()).expect("page");
-        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &make_remap_entry(handle_a, 0, base_page2, 2), 20).0, NvResult::Success.as_u32());
+        let base_page2 =
+            u32::try_from(get_u64_le(&sp_out2, 16) >> DEFAULT_BIG_PAGE_SIZE.trailing_zeros())
+                .expect("page");
+        assert_eq!(
+            env.ioctl1(
+                as_fd,
+                remap_ioctl,
+                &make_remap_entry(handle_a, 0, base_page2, 2),
+                20
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
         assert_eq!(pins(&env, handle_a), 1);
         assert_eq!(env.close(as_fd), NvResult::Success.as_u32());
         assert_eq!(pins(&env, handle_a), 0);
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers 20x fixed map/unmap cycles, overlap rejection before pin, and SparseRemap isolation"
+    )]
     fn as_gpu_fixed_map_overlap_rejection_and_repeated_unmap_zero_growth() {
         let mut env = NvTestEnv::new("nvdrv");
         assert_eq!(env.initialize(), NvResult::Success.as_u32());
@@ -5568,13 +5647,24 @@ mod tests {
         let (as_fd, _) = env.open("/dev/nvhost-as-gpu");
 
         assert_eq!(
-            env.ioctl1(as_fd, make_ioctl(b'A', 0x09, 40, true, false), &[0u8; 40], 40).0,
+            env.ioctl1(
+                as_fd,
+                make_ioctl(b'A', 0x09, 40, true, false),
+                &[0u8; 40],
+                40
+            )
+            .0,
             NvResult::Success.as_u32()
         );
 
         let mut create_in = [0u8; 8];
         put_u32_le(&mut create_in, 0, DEFAULT_BIG_PAGE_SIZE);
-        let (_, out_h) = env.ioctl1(nvmap_fd, make_ioctl(0x01, 0x01, 8, true, true), &create_in, 8);
+        let (_, out_h) = env.ioctl1(
+            nvmap_fd,
+            make_ioctl(0x01, 0x01, 8, true, true),
+            &create_in,
+            8,
+        );
         let handle = get_u32_le(&out_h, 4);
 
         // Allocate a 2 big-page sparse space.
@@ -5585,7 +5675,8 @@ mod tests {
         let (res, sp_out) = env.ioctl1(as_fd, make_ioctl(b'A', 0x02, 24, true, true), &sp_in, 24);
         assert_eq!(res, NvResult::Success.as_u32());
         let space_va = get_u64_le(&sp_out, 16);
-        let base_page = u32::try_from(space_va >> DEFAULT_BIG_PAGE_SIZE.trailing_zeros()).expect("page");
+        let base_page =
+            u32::try_from(space_va >> DEFAULT_BIG_PAGE_SIZE.trailing_zeros()).expect("page");
 
         let map_ioctl = make_ioctl(b'A', 0x06, 40, true, true);
         let unmap_ioctl = make_ioctl(b'A', 0x05, 8, true, true);
@@ -5599,38 +5690,120 @@ mod tests {
 
         // 20 cycles of fixed MapBufferEx -> UnmapBuffer: pins return to 0 and zero metadata growth.
         for _ in 0..20 {
-            assert_eq!(env.ioctl1(as_fd, map_ioctl, &map_in, 40).0, NvResult::Success.as_u32());
-            assert_eq!(env.state.lock().expect("lock").nvmap().get(handle).expect("h").pins, 1);
+            assert_eq!(
+                env.ioctl1(as_fd, map_ioctl, &map_in, 40).0,
+                NvResult::Success.as_u32()
+            );
+            assert_eq!(
+                env.state
+                    .lock()
+                    .expect("lock")
+                    .nvmap()
+                    .get(handle)
+                    .expect("h")
+                    .pins,
+                1
+            );
             let unmap_in = i64::try_from(space_va).expect("va").to_le_bytes();
-            assert_eq!(env.ioctl1(as_fd, unmap_ioctl, &unmap_in, 8).0, NvResult::Success.as_u32());
-            assert_eq!(env.state.lock().expect("lock").nvmap().get(handle).expect("h").pins, 0);
+            assert_eq!(
+                env.ioctl1(as_fd, unmap_ioctl, &unmap_in, 8).0,
+                NvResult::Success.as_u32()
+            );
+            assert_eq!(
+                env.state
+                    .lock()
+                    .expect("lock")
+                    .nvmap()
+                    .get(handle)
+                    .expect("h")
+                    .pins,
+                0
+            );
         }
 
         // Map once, then attempt overlapping fixed MapBufferEx -> AlreadyAllocated BEFORE pinning!
-        assert_eq!(env.ioctl1(as_fd, map_ioctl, &map_in, 40).0, NvResult::Success.as_u32());
-        assert_eq!(env.ioctl1(as_fd, map_ioctl, &map_in, 40).0, NvResult::AlreadyAllocated.as_u32());
-        assert_eq!(env.state.lock().expect("lock").nvmap().get(handle).expect("h").pins, 1);
+        assert_eq!(
+            env.ioctl1(as_fd, map_ioctl, &map_in, 40).0,
+            NvResult::Success.as_u32()
+        );
+        assert_eq!(
+            env.ioctl1(as_fd, map_ioctl, &map_in, 40).0,
+            NvResult::AlreadyAllocated.as_u32()
+        );
+        assert_eq!(
+            env.state
+                .lock()
+                .expect("lock")
+                .nvmap()
+                .get(handle)
+                .expect("h")
+                .pins,
+            1
+        );
 
         // Sparse Remap overlapping a MapBufferEx interval -> InvalidState, pins unchanged.
         let e_overlap = make_remap_entry(handle, 0, base_page, 1);
-        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &e_overlap, 20).0, NvResult::InvalidState.as_u32());
-        assert_eq!(env.state.lock().expect("lock").nvmap().get(handle).expect("h").pins, 1);
+        assert_eq!(
+            env.ioctl1(as_fd, remap_ioctl, &e_overlap, 20).0,
+            NvResult::InvalidState.as_u32()
+        );
+        assert_eq!(
+            env.state
+                .lock()
+                .expect("lock")
+                .nvmap()
+                .get(handle)
+                .expect("h")
+                .pins,
+            1
+        );
 
         // Sparse Remap on second page succeeds; UnmapBuffer and MAPPING_FLAG_REMAP ignore/reject SparseRemap.
         let e_second = make_remap_entry(handle, 0, base_page + 1, 1);
-        assert_eq!(env.ioctl1(as_fd, remap_ioctl, &e_second, 20).0, NvResult::Success.as_u32());
-        assert_eq!(env.state.lock().expect("lock").nvmap().get(handle).expect("h").pins, 2);
+        assert_eq!(
+            env.ioctl1(as_fd, remap_ioctl, &e_second, 20).0,
+            NvResult::Success.as_u32()
+        );
+        assert_eq!(
+            env.state
+                .lock()
+                .expect("lock")
+                .nvmap()
+                .get(handle)
+                .expect("h")
+                .pins,
+            2
+        );
 
         let second_va = space_va + u64::from(DEFAULT_BIG_PAGE_SIZE);
         let mut remap_flag_in = [0u8; 40];
         put_u32_le(&mut remap_flag_in, 0, MAPPING_FLAG_REMAP);
         put_u64_le(&mut remap_flag_in, 24, u64::from(DEFAULT_BIG_PAGE_SIZE));
-        put_i64_le(&mut remap_flag_in, 32, i64::try_from(second_va).expect("va"));
-        assert_eq!(env.ioctl1(as_fd, map_ioctl, &remap_flag_in, 40).0, NvResult::BadValue.as_u32());
+        put_i64_le(
+            &mut remap_flag_in,
+            32,
+            i64::try_from(second_va).expect("va"),
+        );
+        assert_eq!(
+            env.ioctl1(as_fd, map_ioctl, &remap_flag_in, 40).0,
+            NvResult::BadValue.as_u32()
+        );
 
         let unmap_second = i64::try_from(second_va).expect("va").to_le_bytes();
-        assert_eq!(env.ioctl1(as_fd, unmap_ioctl, &unmap_second, 8).0, NvResult::Success.as_u32());
+        assert_eq!(
+            env.ioctl1(as_fd, unmap_ioctl, &unmap_second, 8).0,
+            NvResult::Success.as_u32()
+        );
         // SparseRemap entry was NOT removed by UnmapBuffer, so pins remain 2.
-        assert_eq!(env.state.lock().expect("lock").nvmap().get(handle).expect("h").pins, 2);
+        assert_eq!(
+            env.state
+                .lock()
+                .expect("lock")
+                .nvmap()
+                .get(handle)
+                .expect("h")
+                .pins,
+            2
+        );
     }
 }

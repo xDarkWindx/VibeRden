@@ -15,6 +15,7 @@ use crate::pipeline::GpuVAddrRange;
 pub mod dma;
 pub mod engine_2d;
 pub mod engine_3d;
+pub mod exec;
 pub mod mme;
 pub mod puller;
 pub mod reg_file;
@@ -32,6 +33,12 @@ pub use engine_3d::{
     Maxwell3dDescriptorPool, Maxwell3dDrawState, Maxwell3dEngine, Maxwell3dOp, Maxwell3dOpKind,
     Maxwell3dRenderTarget, Maxwell3dScissor, Maxwell3dSurfaceLayout, Maxwell3dViewport,
     Maxwell3dZetaTarget, maxwell3d_reg,
+};
+pub use exec::{
+    BlockLinearSubrect, BlockLinearSurfaceDesc, DEFAULT_MAX_GPFIFO_ENTRY_WORDS,
+    DEFAULT_MAX_SURFACE_BYTES, GpuExecError, GpuExecLimits, GpuMemoryBus, MaxwellChannelExecutor,
+    SignedBlitRect, SignedPitchedCopy, SubmitStats, block_linear_byte_offset, execute_blit2d_rect,
+    execute_pitched_copy_signed, swizzle_subrect, unswizzle_subrect,
 };
 pub use mme::{
     LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,

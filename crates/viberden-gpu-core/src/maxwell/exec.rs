@@ -1,0 +1,4094 @@
+//! Pure Layer 1 Maxwell software reference executor (`#![forbid(unsafe_code)]`).
+//!
+//! Executes decoded Maxwell pushbuffer command streams synchronously and deterministically against
+//! a [`GpuMemoryBus`]:
+//! - GPFIFO fetch + [`Puller`] decode
+//! - Host1x syncpoint increments and 4-byte / 16-byte semaphore/query releases
+//! - Inline-to-Memory (`0xA140` / `0xB197` inline) linear and Tegra block-linear uploads
+//! - Maxwell DMA (`0xB0B5`) 1D linear, 2D pitched (including inverted-pitch helper), and Tegra X1
+//!   block-linear (GOB `64x8`, `block_height`/`block_depth`, 2D & 3D volume slices per
+//!   `Vibeden@e6822ae5`) copies, component remap, constant-fill clears, and query writebacks
+//! - Fermi 2D (`0x902D`) surface blits (pitch <-> block-linear, scaling, flipped rects, nearest
+//!   and bilinear filtering, and standard Tegra `RenderTargetFormat` conversions)
+//! - Fail-closed rejection (`GpuExecError::UnsupportedOp`) for unsupported 3D draw/clear/compute
+//!   operations.
+
+use std::fmt;
+
+use viberden_hw_spec::maxwell::{DmaRemapSwizzle, MaxwellEngineClass};
+use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
+
+use super::{
+    DmaClearOp, DmaCopyOp, DmaOperandLayout, DmaRemapPayload, Fermi2dEngine, Fermi2dFilter,
+    Fermi2dSurface, Fermi2dSurfaceLayout, I2mLayout, I2mUploadOp, Maxwell2dBlitOp, Maxwell3dEngine,
+    Maxwell3dOp, Maxwell3dOpKind, MaxwellFrontError, MaxwellOp, MaxwellOpKind, MmeLimits, Puller,
+    PullerLimits, SemaphoreAction, SyncpointAction, block_linear_footprint_bytes,
+    render_target_format_bpp,
+};
+
+/// Tegra X1 / Maxwell block-linear GOB width in bytes (`64 B`).
+const GOB_SIZE_X: usize = 64;
+/// Tegra X1 / Maxwell block-linear GOB height in rows (`8` lines).
+const GOB_SIZE_Y: usize = 8;
+/// Tegra X1 / Maxwell block-linear GOB size shift (`log2(512) = 9`).
+const GOB_SIZE_SHIFT: u32 = 9;
+/// Maximum hardware log2 block height/depth (`5` => `32` GOBs/slices).
+const MAX_BLOCK_LOG2: u8 = 5;
+
+/// Default maximum pushbuffer words fetched for a single GPFIFO entry (`256 KiB`).
+pub const DEFAULT_MAX_GPFIFO_ENTRY_WORDS: usize = 65_536;
+/// Default maximum working buffer size in bytes for a single surface/transfer (`32 MiB`).
+pub const DEFAULT_MAX_SURFACE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Error returned by [`MaxwellChannelExecutor`] on malformed guest input, unmapped GPU VA,
+/// unsupported operation, or exceeded resource ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GpuExecError {
+    /// Underlying pure Maxwell front-end decoder error.
+    Front(MaxwellFrontError),
+    /// Unmapped, out-of-bounds, or overflowing GPU virtual address access.
+    UnmappedGpuVa {
+        /// Base GPU virtual address.
+        gpu_va: GpuVAddr,
+        /// Requested byte length.
+        len: ByteLen,
+    },
+    /// Unsupported GPU operation (e.g. Maxwell 3D draw/clear, Maxwell Compute, semaphore acquire).
+    UnsupportedOp {
+        /// Static label describing the unsupported operation.
+        op: &'static str,
+    },
+    /// Invalid surface layout, pixel format, or transfer dimensions.
+    InvalidSurface(&'static str),
+    /// Execution resource ceiling exceeded.
+    LimitExceeded {
+        /// Static name of the exceeded limit.
+        field: &'static str,
+        /// Observed size/count.
+        actual: usize,
+        /// Configured ceiling.
+        limit: usize,
+    },
+}
+
+impl From<MaxwellFrontError> for GpuExecError {
+    fn from(err: MaxwellFrontError) -> Self {
+        Self::Front(err)
+    }
+}
+
+impl fmt::Display for GpuExecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Front(err) => write!(f, "Maxwell front-end error: {err}"),
+            Self::UnmappedGpuVa { gpu_va, len } => write!(
+                f,
+                "unmapped GPU VA range: va=0x{:x}, len={}",
+                gpu_va.get(),
+                len.get()
+            ),
+            Self::UnsupportedOp { op } => write!(f, "unsupported Maxwell GPU operation: {op}"),
+            Self::InvalidSurface(msg) => write!(f, "invalid Maxwell surface configuration: {msg}"),
+            Self::LimitExceeded {
+                field,
+                actual,
+                limit,
+            } => write!(f, "GPU exec limit {field} exceeded: {actual} > {limit}"),
+        }
+    }
+}
+
+impl std::error::Error for GpuExecError {}
+
+/// Configurable resource ceilings preventing malformed guest dimensions from exhausting host
+/// memory in the software reference executor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GpuExecLimits {
+    /// Front-end puller resource limits.
+    pub puller: PullerLimits,
+    /// Maxwell 3D MME interpreter resource limits.
+    pub mme: MmeLimits,
+    /// Maximum pushbuffer 32-bit words fetched for one GPFIFO entry.
+    pub max_gpfifo_entry_words: usize,
+    /// Maximum working buffer size in bytes for one DMA/I2M/2D surface or transfer.
+    pub max_surface_bytes: usize,
+}
+
+impl Default for GpuExecLimits {
+    fn default() -> Self {
+        Self {
+            puller: PullerLimits::default(),
+            mme: MmeLimits::default(),
+            max_gpfifo_entry_words: DEFAULT_MAX_GPFIFO_ENTRY_WORDS,
+            max_surface_bytes: DEFAULT_MAX_SURFACE_BYTES,
+        }
+    }
+}
+
+impl GpuExecLimits {
+    /// Validates that all execution limits are non-zero.
+    pub fn validate(self) -> Result<(), GpuExecError> {
+        self.puller.validate()?;
+        self.mme.validate().map_err(MaxwellFrontError::from)?;
+        if self.max_gpfifo_entry_words == 0 {
+            return Err(GpuExecError::InvalidSurface(
+                "max_gpfifo_entry_words must be > 0",
+            ));
+        }
+        if self.max_surface_bytes == 0 {
+            return Err(GpuExecError::InvalidSurface(
+                "max_surface_bytes must be > 0",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Synchronous GPU virtual memory and Host1x syncpoint bus used by [`MaxwellChannelExecutor`].
+pub trait GpuMemoryBus {
+    /// Reads `dst.len()` bytes starting at `gpu_va`.
+    fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError>;
+    /// Writes `src` bytes starting at `gpu_va`.
+    fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError>;
+    /// Increments Host1x syncpoint `id` by 1.
+    fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError>;
+    /// Returns the deterministic GPU timestamp in nanoseconds.
+    fn timestamp_ns(&self) -> u64;
+}
+
+/// Deterministic execution statistics returned by [`MaxwellChannelExecutor::submit_gpfifo`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SubmitStats {
+    /// GPFIFO entries validated and processed.
+    pub gpfifo_entries: u64,
+    /// Pushbuffer 32-bit words fetched and decoded.
+    pub pushbuffer_words: u64,
+    /// Host1x syncpoint increments executed.
+    pub syncpoint_increments: u64,
+    /// 4-byte or 16-byte semaphore/query releases written.
+    pub semaphore_releases: u64,
+    /// Inline-to-memory uploads executed.
+    pub i2m_uploads: u64,
+    /// Maxwell DMA copy operations executed.
+    pub dma_copies: u64,
+    /// Maxwell DMA constant-fill clear operations executed.
+    pub dma_clears: u64,
+    /// Fermi 2D surface blits executed.
+    pub blits_2d: u64,
+}
+
+/// Tegra X1 / Maxwell block-linear surface geometry (`GOB = 64x8 = 512 B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlockLinearSurfaceDesc {
+    /// Surface width in bytes (must be non-zero).
+    pub width_bytes: u32,
+    /// Surface height in rows (must be non-zero).
+    pub height: u32,
+    /// Surface depth in slices (must be non-zero).
+    pub depth: u32,
+    /// Log2 block height in GOBs (`0..=5`).
+    pub block_height_log2: u8,
+    /// Log2 block depth in slices (`0..=5`).
+    pub block_depth_log2: u8,
+}
+
+/// Subrectangle transfer descriptor for [`swizzle_subrect`] and [`unswizzle_subrect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlockLinearSubrect {
+    /// Block-linear surface geometry.
+    pub surface: BlockLinearSurfaceDesc,
+    /// X origin in bytes within the block-linear surface.
+    pub origin_x_bytes: u32,
+    /// Y origin in rows within the block-linear surface.
+    pub origin_y: u32,
+    /// Z origin (starting slice/layer) within the block-linear surface.
+    pub origin_z: u32,
+    /// Subrectangle width in bytes.
+    pub extent_x_bytes: u32,
+    /// Total rows to transfer (may span multiple 3D slices when `depth > 1`).
+    pub num_lines: u32,
+    /// Linear buffer row pitch in bytes (`>= extent_x_bytes`).
+    pub pitch_linear: u32,
+    /// When `true`, rows in the linear buffer are ordered bottom-to-top (negative pitch).
+    pub reverse_linear_rows: bool,
+}
+
+/// Signed 2D blit rectangle `[x0, x1) x [y0, y1)` allowing flipped/negative directions
+/// (`x1 < x0` or `y1 < y0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SignedBlitRect {
+    /// Start X coordinate.
+    pub x0: i32,
+    /// Start Y coordinate.
+    pub y0: i32,
+    /// End X coordinate.
+    pub x1: i32,
+    /// End Y coordinate.
+    pub y1: i32,
+}
+
+/// Computes the exact Tegra X1 block-linear byte offset of `(x_byte, y, z)` inside `surface`
+/// (`GOB = 64x8 = 512 B`, `SWIZZLE_X_BITS = 0b100101111`, `SWIZZLE_Y_BITS = 0b011010000`).
+pub fn block_linear_byte_offset(
+    surface: BlockLinearSurfaceDesc,
+    x_byte: u32,
+    y: u32,
+    z: u32,
+) -> Result<usize, GpuExecError> {
+    if surface.block_height_log2 > MAX_BLOCK_LOG2 || surface.block_depth_log2 > MAX_BLOCK_LOG2 {
+        return Err(GpuExecError::InvalidSurface(
+            "block-linear log2 exceeds hardware maximum 5",
+        ));
+    }
+    if x_byte >= surface.width_bytes || y >= surface.height || z >= surface.depth {
+        return Err(GpuExecError::InvalidSurface(
+            "block-linear coordinate out of bounds",
+        ));
+    }
+
+    let height_shift = u32::from(surface.block_height_log2);
+    let depth_shift = u32::from(surface.block_depth_log2);
+    let x_shift = GOB_SIZE_SHIFT
+        .wrapping_add(height_shift)
+        .wrapping_add(depth_shift);
+
+    let gobs_x = u64::from(surface.width_bytes).div_ceil(GOB_SIZE_X as u64);
+    let gob_row_bytes = gobs_x
+        .checked_shl(x_shift)
+        .ok_or(GpuExecError::InvalidSurface("block_size shift overflow"))?;
+    let block_lines = (GOB_SIZE_Y as u64).wrapping_shl(height_shift);
+    let blocks_y = u64::from(surface.height).div_ceil(block_lines);
+    let slice_bytes = blocks_y
+        .checked_mul(gob_row_bytes)
+        .ok_or(GpuExecError::InvalidSurface("slice_size overflow"))?;
+
+    let height_mask = 1_u64.wrapping_shl(height_shift).wrapping_sub(1);
+    let depth_mask = 1_u64.wrapping_shl(depth_shift).wrapping_sub(1);
+
+    let z64 = u64::from(z);
+    let z_offset = z64
+        .wrapping_shr(depth_shift)
+        .checked_mul(slice_bytes)
+        .and_then(|v| {
+            v.checked_add(
+                (z64 & depth_mask).wrapping_shl(GOB_SIZE_SHIFT.wrapping_add(height_shift)),
+            )
+        })
+        .ok_or(GpuExecError::InvalidSurface("offset_z overflow"))?;
+
+    let y64 = u64::from(y);
+    let gob_y = y64 >> 3;
+    let y_offset = gob_y
+        .wrapping_shr(height_shift)
+        .checked_mul(gob_row_bytes)
+        .and_then(|v| v.checked_add((gob_y & height_mask).wrapping_shl(GOB_SIZE_SHIFT)))
+        .ok_or(GpuExecError::InvalidSurface("offset_y overflow"))?;
+
+    let x64 = u64::from(x_byte);
+    let x_offset = (x64 >> 6)
+        .checked_shl(x_shift)
+        .ok_or(GpuExecError::InvalidSurface("offset_x overflow"))?;
+
+    // Intra-GOB 64x8 swizzle (disjoint bitfields, so addition equals bitwise OR):
+    // SWIZZLE_X_BITS = 0b1_0010_1111, SWIZZLE_Y_BITS = 0b0_1101_0000.
+    let x_in_gob = x64 & 0x3F;
+    let y_in_gob = y64 & 0x07;
+    let intra_gob = (x_in_gob & 0x0F)
+        .wrapping_add((x_in_gob & 0x10) << 1)
+        .wrapping_add((x_in_gob & 0x20) << 3)
+        .wrapping_add((y_in_gob & 0x01) << 4)
+        .wrapping_add((y_in_gob & 0x06) << 5);
+
+    let total = z_offset
+        .checked_add(y_offset)
+        .and_then(|v| v.checked_add(x_offset))
+        .and_then(|v| v.checked_add(intra_gob))
+        .ok_or(GpuExecError::InvalidSurface("block-linear offset overflow"))?;
+
+    usize::try_from(total).map_err(|_| GpuExecError::InvalidSurface("offset exceeds usize"))
+}
+
+/// Copies a linear subrectangle into a Tegra X1 block-linear surface (`Vibeden@e6822ae5`
+/// semantics, supporting 3D volume slice origins and reversed linear row order).
+pub fn swizzle_subrect(
+    dst_tiled: &mut [u8],
+    src_linear: &[u8],
+    rect: BlockLinearSubrect,
+) -> Result<(), GpuExecError> {
+    transfer_block_linear_subrect(true, dst_tiled, src_linear, rect)
+}
+
+/// Copies a Tegra X1 block-linear subrectangle into a linear buffer (`Vibeden@e6822ae5`
+/// semantics, supporting 3D volume slice origins and reversed linear row order).
+pub fn unswizzle_subrect(
+    dst_linear: &mut [u8],
+    src_tiled: &[u8],
+    rect: BlockLinearSubrect,
+) -> Result<(), GpuExecError> {
+    transfer_block_linear_subrect(false, dst_linear, src_tiled, rect)
+}
+
+fn transfer_block_linear_subrect(
+    to_tiled: bool,
+    dst: &mut [u8],
+    src: &[u8],
+    rect: BlockLinearSubrect,
+) -> Result<(), GpuExecError> {
+    if rect.extent_x_bytes == 0 || rect.num_lines == 0 {
+        return Ok(());
+    }
+    let surf = rect.surface;
+    if rect.origin_z >= surf.depth {
+        return Err(GpuExecError::InvalidSurface(
+            "block-linear origin_z out of bounds",
+        ));
+    }
+    if rect.origin_y >= surf.height {
+        return Err(GpuExecError::InvalidSurface(
+            "block-linear origin_y out of bounds",
+        ));
+    }
+    let end_x = rect
+        .origin_x_bytes
+        .checked_add(rect.extent_x_bytes)
+        .ok_or(GpuExecError::InvalidSurface("block-linear X overflow"))?;
+    if end_x > surf.width_bytes {
+        return Err(GpuExecError::InvalidSurface(
+            "block-linear subrect exceeds surface width",
+        ));
+    }
+    if rect.pitch_linear < rect.extent_x_bytes {
+        return Err(GpuExecError::InvalidSurface(
+            "linear pitch smaller than extent_x_bytes",
+        ));
+    }
+
+    let mut unprocessed_lines = rect.num_lines;
+    let max_lines_per_slice = surf.height.saturating_sub(rect.origin_y);
+    let extent_y = rect.num_lines.min(max_lines_per_slice);
+    let pitch = usize::try_from(rect.pitch_linear)
+        .map_err(|_| GpuExecError::InvalidSurface("pitch exceeds usize"))?;
+
+    for z in rect.origin_z..surf.depth {
+        let lines_in_y = unprocessed_lines.min(extent_y);
+        for line in 0..lines_in_y {
+            let y = rect
+                .origin_y
+                .checked_add(line)
+                .ok_or(GpuExecError::InvalidSurface("block-linear Y overflow"))?;
+            let linear_row_u32 = if rect.reverse_linear_rows {
+                unprocessed_lines
+                    .checked_sub(line)
+                    .and_then(|v| v.checked_sub(1))
+                    .ok_or(GpuExecError::InvalidSurface("reverse row underflow"))?
+            } else {
+                z.checked_sub(rect.origin_z)
+                    .and_then(|dz| dz.checked_mul(surf.height))
+                    .and_then(|base| base.checked_add(line))
+                    .ok_or(GpuExecError::InvalidSurface("linear row overflow"))?
+            };
+            let linear_row = usize::try_from(linear_row_u32)
+                .map_err(|_| GpuExecError::InvalidSurface("linear row exceeds usize"))?;
+            let linear_row_off = linear_row
+                .checked_mul(pitch)
+                .ok_or(GpuExecError::InvalidSurface("linear row offset overflow"))?;
+
+            for col in 0..rect.extent_x_bytes {
+                let x_byte = rect.origin_x_bytes.wrapping_add(col);
+                let tiled_off = block_linear_byte_offset(surf, x_byte, y, z)?;
+                let col_usize = usize::try_from(col)
+                    .map_err(|_| GpuExecError::InvalidSurface("col exceeds usize"))?;
+                let lin_off = linear_row_off
+                    .checked_add(col_usize)
+                    .ok_or(GpuExecError::InvalidSurface("linear offset overflow"))?;
+
+                if to_tiled {
+                    let byte = *src
+                        .get(lin_off)
+                        .ok_or(GpuExecError::InvalidSurface("linear source out of bounds"))?;
+                    let slot = dst
+                        .get_mut(tiled_off)
+                        .ok_or(GpuExecError::InvalidSurface("tiled dest out of bounds"))?;
+                    *slot = byte;
+                } else {
+                    let byte = *src
+                        .get(tiled_off)
+                        .ok_or(GpuExecError::InvalidSurface("tiled source out of bounds"))?;
+                    let slot = dst
+                        .get_mut(lin_off)
+                        .ok_or(GpuExecError::InvalidSurface("linear dest out of bounds"))?;
+                    *slot = byte;
+                }
+            }
+        }
+        unprocessed_lines = unprocessed_lines.saturating_sub(lines_in_y);
+        if unprocessed_lines == 0 {
+            return Ok(());
+        }
+    }
+
+    Err(GpuExecError::InvalidSurface(
+        "block-linear subrect exceeds surface depth",
+    ))
+}
+
+/// Descriptor for a 2D pitched-to-pitched DMA copy with signed row strides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SignedPitchedCopy {
+    /// Source base GPU virtual address (first row).
+    pub src_va: GpuVAddr,
+    /// Destination base GPU virtual address (first row).
+    pub dst_va: GpuVAddr,
+    /// Signed source row stride in bytes (negative walks upward).
+    pub pitch_in: i32,
+    /// Signed destination row stride in bytes (negative walks upward).
+    pub pitch_out: i32,
+    /// Bytes copied per row.
+    pub line_length_bytes: u32,
+    /// Total rows copied.
+    pub line_count: u32,
+}
+
+/// Executes a 2D pitched-to-pitched DMA copy supporting signed (positive or inverted/negative)
+/// `pitch_in` and `pitch_out` strides (`Vibeden@e6822ae5`).
+pub fn execute_pitched_copy_signed(
+    bus: &mut dyn GpuMemoryBus,
+    copy: SignedPitchedCopy,
+    max_surface_bytes: usize,
+) -> Result<(), GpuExecError> {
+    if copy.line_length_bytes == 0 || copy.line_count == 0 {
+        return Ok(());
+    }
+    let line_len = usize::try_from(copy.line_length_bytes)
+        .map_err(|_| GpuExecError::InvalidSurface("line_length exceeds usize"))?;
+    if line_len > max_surface_bytes {
+        return Err(GpuExecError::LimitExceeded {
+            field: "max_surface_bytes",
+            actual: line_len,
+            limit: max_surface_bytes,
+        });
+    }
+    let mut row_buf = vec![0u8; line_len];
+    for line in 0..copy.line_count {
+        let src_row_va = offset_signed_va(copy.src_va, copy.pitch_in, line)?;
+        let dst_row_va = offset_signed_va(copy.dst_va, copy.pitch_out, line)?;
+        bus.read_gpu(src_row_va, &mut row_buf)?;
+        bus.write_gpu(dst_row_va, &row_buf)?;
+    }
+    Ok(())
+}
+
+fn offset_signed_va(base: GpuVAddr, pitch: i32, line: u32) -> Result<GpuVAddr, GpuExecError> {
+    let delta = i64::from(pitch)
+        .checked_mul(i64::from(line))
+        .ok_or(GpuExecError::InvalidSurface("signed pitch offset overflow"))?;
+    let raw = if delta >= 0 {
+        let mag = u64::try_from(delta)
+            .map_err(|_| GpuExecError::InvalidSurface("signed pitch conversion failed"))?;
+        base.get()
+            .checked_add(mag)
+            .ok_or(GpuExecError::UnmappedGpuVa {
+                gpu_va: base,
+                len: ByteLen::new(mag),
+            })?
+    } else {
+        let mag = delta.unsigned_abs();
+        base.get()
+            .checked_sub(mag)
+            .ok_or(GpuExecError::UnmappedGpuVa {
+                gpu_va: base,
+                len: ByteLen::new(mag),
+            })?
+    };
+    Ok(GpuVAddr::new(raw))
+}
+
+/// Pure Layer 1 synchronous software reference executor for a single Maxwell GPU channel.
+#[derive(Debug)]
+pub struct MaxwellChannelExecutor {
+    channel: ChannelHandle,
+    limits: GpuExecLimits,
+    puller: Puller,
+    fermi_2d: Fermi2dEngine,
+    maxwell_3d: Maxwell3dEngine,
+}
+
+impl MaxwellChannelExecutor {
+    /// Creates a clean [`MaxwellChannelExecutor`] with validated resource ceilings.
+    pub fn new(channel: ChannelHandle, limits: GpuExecLimits) -> Result<Self, GpuExecError> {
+        limits.validate()?;
+        let puller = Puller::new(limits.puller)?;
+        let maxwell_3d = Maxwell3dEngine::new(limits.mme)?;
+        Ok(Self {
+            channel,
+            limits,
+            puller,
+            fermi_2d: Fermi2dEngine::new(),
+            maxwell_3d,
+        })
+    }
+
+    /// Creates a clean [`MaxwellChannelExecutor`] using [`GpuExecLimits::default()`].
+    pub fn with_defaults(channel: ChannelHandle) -> Result<Self, GpuExecError> {
+        Self::new(channel, GpuExecLimits::default())
+    }
+
+    /// Resets all channel front-end and engine register state while preserving `channel` and
+    /// `limits`.
+    pub fn reset(&mut self) -> Result<(), GpuExecError> {
+        self.puller.reset();
+        self.fermi_2d = Fermi2dEngine::new();
+        self.maxwell_3d = Maxwell3dEngine::new(self.limits.mme)?;
+        Ok(())
+    }
+
+    /// Returns a shared reference to the owned [`Puller`].
+    #[must_use]
+    pub const fn puller(&self) -> &Puller {
+        &self.puller
+    }
+
+    /// Returns a shared reference to the owned [`Fermi2dEngine`].
+    #[must_use]
+    pub const fn fermi_2d(&self) -> &Fermi2dEngine {
+        &self.fermi_2d
+    }
+
+    /// Returns a shared reference to the owned [`Maxwell3dEngine`].
+    #[must_use]
+    pub const fn maxwell_3d(&self) -> &Maxwell3dEngine {
+        &self.maxwell_3d
+    }
+
+    /// Fetches, decodes, and executes all `entries` (64-bit GPFIFO words) deterministically in
+    /// exact stream order against `bus`.
+    pub fn submit_gpfifo(
+        &mut self,
+        work_seq: WorkSeq,
+        entries: &[u64],
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<SubmitStats, GpuExecError> {
+        let mut stats = SubmitStats::default();
+        let mut ops = Vec::new();
+        let mut ops_3d = Vec::new();
+
+        for &raw_entry in entries {
+            let entry = self.puller.validate_gpfifo_entry(raw_entry)?;
+            stats.gpfifo_entries = stats.gpfifo_entries.saturating_add(1);
+
+            let word_count_u64 = entry.word_count.get();
+            let word_count =
+                usize::try_from(word_count_u64).map_err(|_| GpuExecError::LimitExceeded {
+                    field: "max_gpfifo_entry_words",
+                    actual: usize::MAX,
+                    limit: self.limits.max_gpfifo_entry_words,
+                })?;
+            if word_count > self.limits.max_gpfifo_entry_words {
+                return Err(GpuExecError::LimitExceeded {
+                    field: "max_gpfifo_entry_words",
+                    actual: word_count,
+                    limit: self.limits.max_gpfifo_entry_words,
+                });
+            }
+            if word_count == 0 {
+                continue;
+            }
+
+            let byte_len = word_count
+                .checked_mul(4)
+                .ok_or(GpuExecError::InvalidSurface("GPFIFO byte length overflow"))?;
+            let mut raw_bytes = vec![0u8; byte_len];
+            bus.read_gpu(entry.addr, &mut raw_bytes)?;
+
+            let (word_chunks, _) = raw_bytes.as_chunks::<4>();
+            let words: Vec<u32> = word_chunks
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes)
+                .collect();
+            stats.pushbuffer_words = stats.pushbuffer_words.saturating_add(word_count_u64);
+
+            ops.clear();
+            self.puller
+                .push_words(self.channel, work_seq, &words, &mut ops)?;
+
+            for op in ops.drain(..) {
+                self.execute_op(op, &mut ops_3d, bus, &mut stats)?;
+            }
+        }
+
+        self.puller.finish_submit()?;
+        Ok(stats)
+    }
+
+    fn execute_op(
+        &mut self,
+        op: MaxwellOp,
+        ops_3d: &mut Vec<Maxwell3dOp>,
+        bus: &mut dyn GpuMemoryBus,
+        stats: &mut SubmitStats,
+    ) -> Result<(), GpuExecError> {
+        match op.kind {
+            MaxwellOpKind::BindSubchannel { .. }
+            | MaxwellOpKind::WaitForIdle
+            | MaxwellOpKind::WriteCacheFlush
+            | MaxwellOpKind::DmaInterrupt { .. }
+            | MaxwellOpKind::DmaFlush => Ok(()),
+
+            MaxwellOpKind::Syncpoint(action) => match action {
+                SyncpointAction::Increment { id, .. } => {
+                    bus.increment_syncpoint(id)?;
+                    stats.syncpoint_increments = stats.syncpoint_increments.saturating_add(1);
+                    Ok(())
+                }
+                SyncpointAction::Acquire { .. } => Err(GpuExecError::UnsupportedOp {
+                    op: "syncpoint_acquire",
+                }),
+            },
+
+            MaxwellOpKind::Semaphore(action) => match action {
+                SemaphoreAction::Release {
+                    addr,
+                    payload,
+                    byte_len,
+                } => {
+                    write_semaphore_release(bus, addr, payload, byte_len)?;
+                    stats.semaphore_releases = stats.semaphore_releases.saturating_add(1);
+                    Ok(())
+                }
+                SemaphoreAction::Acquire { .. } => Err(GpuExecError::UnsupportedOp {
+                    op: "semaphore_acquire",
+                }),
+            },
+
+            MaxwellOpKind::I2mUpload(upload) => {
+                self.execute_i2m_upload(&upload, bus)?;
+                stats.i2m_uploads = stats.i2m_uploads.saturating_add(1);
+                Ok(())
+            }
+
+            MaxwellOpKind::DmaCopy(copy) => {
+                self.execute_dma_copy(&copy, bus)?;
+                stats.dma_copies = stats.dma_copies.saturating_add(1);
+                Ok(())
+            }
+
+            MaxwellOpKind::DmaClear(clear) => {
+                self.execute_dma_clear(&clear, bus)?;
+                stats.dma_clears = stats.dma_clears.saturating_add(1);
+                Ok(())
+            }
+
+            MaxwellOpKind::DmaQueryReport(report) => {
+                write_semaphore_release(bus, report.addr, report.payload, report.byte_len)?;
+                stats.semaphore_releases = stats.semaphore_releases.saturating_add(1);
+                Ok(())
+            }
+
+            MaxwellOpKind::EngineMethod(dispatch) => match dispatch.class {
+                MaxwellEngineClass::Fermi2d => {
+                    if let Some(blit) = self.fermi_2d.call_method(op.pos, op.channel, dispatch)? {
+                        self.execute_blit2d(&blit, bus)?;
+                        stats.blits_2d = stats.blits_2d.saturating_add(1);
+                    }
+                    Ok(())
+                }
+                MaxwellEngineClass::Maxwell3d => {
+                    ops_3d.clear();
+                    self.maxwell_3d
+                        .call_method(op.pos, op.channel, dispatch, ops_3d)?;
+                    for op_3d in ops_3d.drain(..) {
+                        self.execute_3d_op(op_3d, bus, stats)?;
+                    }
+                    Ok(())
+                }
+                MaxwellEngineClass::MaxwellCompute => Err(GpuExecError::UnsupportedOp {
+                    op: "maxwell_compute",
+                }),
+                _ => Err(GpuExecError::UnsupportedOp {
+                    op: "unknown_engine_method",
+                }),
+            },
+        }
+    }
+
+    fn execute_3d_op(
+        &self,
+        op: Maxwell3dOp,
+        bus: &mut dyn GpuMemoryBus,
+        stats: &mut SubmitStats,
+    ) -> Result<(), GpuExecError> {
+        match op.kind {
+            Maxwell3dOpKind::InlineUpload(upload) => {
+                self.execute_i2m_upload(&upload, bus)?;
+                stats.i2m_uploads = stats.i2m_uploads.saturating_add(1);
+                Ok(())
+            }
+            Maxwell3dOpKind::Syncpoint { id, .. } => {
+                bus.increment_syncpoint(u32::from(id))?;
+                stats.syncpoint_increments = stats.syncpoint_increments.saturating_add(1);
+                Ok(())
+            }
+            Maxwell3dOpKind::SemaphoreReport {
+                addr,
+                payload,
+                byte_len,
+                operation,
+            } => {
+                if operation == 0 || operation == 2 {
+                    write_semaphore_release(bus, addr, payload, byte_len)?;
+                    stats.semaphore_releases = stats.semaphore_releases.saturating_add(1);
+                    Ok(())
+                } else {
+                    Err(GpuExecError::UnsupportedOp {
+                        op: "maxwell3d_semaphore_non_release",
+                    })
+                }
+            }
+            Maxwell3dOpKind::Barrier { .. } => Ok(()),
+            Maxwell3dOpKind::ClearSurface { .. } => Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_clear_surface",
+            }),
+            Maxwell3dOpKind::DrawArrays { .. } => Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_draw_arrays",
+            }),
+            Maxwell3dOpKind::DrawIndexed { .. } => Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_draw_indexed",
+            }),
+        }
+    }
+
+    fn check_surface_cap(&self, bytes: u64) -> Result<usize, GpuExecError> {
+        let len = usize::try_from(bytes).map_err(|_| GpuExecError::LimitExceeded {
+            field: "max_surface_bytes",
+            actual: usize::MAX,
+            limit: self.limits.max_surface_bytes,
+        })?;
+        if len > self.limits.max_surface_bytes {
+            return Err(GpuExecError::LimitExceeded {
+                field: "max_surface_bytes",
+                actual: len,
+                limit: self.limits.max_surface_bytes,
+            });
+        }
+        Ok(len)
+    }
+
+    fn execute_i2m_upload(
+        &self,
+        upload: &I2mUploadOp,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        match upload.layout {
+            I2mLayout::Linear {
+                pitch,
+                line_length,
+                line_count,
+            } => {
+                let line_len = usize::try_from(line_length)
+                    .map_err(|_| GpuExecError::InvalidSurface("I2M line_length exceeds usize"))?;
+                for line in 0..line_count {
+                    let src_off = usize::try_from(line)
+                        .ok()
+                        .and_then(|l| l.checked_mul(line_len))
+                        .ok_or(GpuExecError::InvalidSurface("I2M source offset overflow"))?;
+                    let src_end = src_off
+                        .checked_add(line_len)
+                        .ok_or(GpuExecError::InvalidSurface("I2M source end overflow"))?;
+                    let row =
+                        upload
+                            .bytes
+                            .get(src_off..src_end)
+                            .ok_or(GpuExecError::InvalidSurface(
+                                "I2M payload shorter than layout",
+                            ))?;
+                    let dst_off = u64::from(line)
+                        .checked_mul(u64::from(pitch))
+                        .ok_or(GpuExecError::InvalidSurface("I2M pitch offset overflow"))?;
+                    let dst_va = upload.dst_va.get().checked_add(dst_off).ok_or(
+                        GpuExecError::UnmappedGpuVa {
+                            gpu_va: upload.dst_va,
+                            len: ByteLen::new(dst_off),
+                        },
+                    )?;
+                    bus.write_gpu(GpuVAddr::new(dst_va), row)?;
+                }
+                Ok(())
+            }
+            I2mLayout::BlockLinear {
+                block_size,
+                width,
+                height,
+                depth,
+                layer,
+                x,
+                y,
+                line_length,
+                line_count,
+            } => {
+                let footprint = block_linear_footprint_bytes(
+                    width,
+                    height,
+                    depth,
+                    block_size.height_log2,
+                    block_size.depth_log2,
+                )?;
+                let surf_len = self.check_surface_cap(footprint.get())?;
+                let mut tiled = vec![0u8; surf_len];
+                bus.read_gpu(upload.dst_va, &mut tiled)?;
+                swizzle_subrect(
+                    &mut tiled,
+                    &upload.bytes,
+                    BlockLinearSubrect {
+                        surface: BlockLinearSurfaceDesc {
+                            width_bytes: width,
+                            height,
+                            depth,
+                            block_height_log2: block_size.height_log2,
+                            block_depth_log2: block_size.depth_log2,
+                        },
+                        origin_x_bytes: x,
+                        origin_y: y,
+                        origin_z: layer,
+                        extent_x_bytes: line_length,
+                        num_lines: line_count,
+                        pitch_linear: line_length,
+                        reverse_linear_rows: false,
+                    },
+                )?;
+                bus.write_gpu(upload.dst_va, &tiled)
+            }
+        }
+    }
+
+    fn execute_dma_copy(
+        &self,
+        copy: &DmaCopyOp,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        let (src_bpp, dst_bpp) = match copy.remap {
+            Some(remap) => {
+                let comp = u32::from(remap.control.component_size_bytes);
+                (
+                    comp.wrapping_mul(u32::from(remap.control.src_component_count)),
+                    comp.wrapping_mul(u32::from(remap.control.dst_component_count)),
+                )
+            }
+            None => (1u32, 1u32),
+        };
+
+        let src_row_bytes = copy
+            .line_length_in
+            .checked_mul(src_bpp)
+            .ok_or(GpuExecError::InvalidSurface("DMA src row bytes overflow"))?;
+        let dst_row_bytes = copy
+            .line_length_in
+            .checked_mul(dst_bpp)
+            .ok_or(GpuExecError::InvalidSurface("DMA dst row bytes overflow"))?;
+
+        let src_total = u64::from(src_row_bytes)
+            .checked_mul(u64::from(copy.line_count))
+            .ok_or(GpuExecError::InvalidSurface("DMA src linear size overflow"))?;
+        let dst_total = u64::from(dst_row_bytes)
+            .checked_mul(u64::from(copy.line_count))
+            .ok_or(GpuExecError::InvalidSurface("DMA dst linear size overflow"))?;
+
+        let src_lin_len = self.check_surface_cap(src_total)?;
+        let dst_lin_len = self.check_surface_cap(dst_total)?;
+
+        let mut src_linear = vec![0u8; src_lin_len];
+        self.read_dma_operand(
+            bus,
+            copy.src_va,
+            copy.src_layout,
+            src_bpp,
+            src_row_bytes,
+            copy.line_count,
+            &mut src_linear,
+        )?;
+
+        let dst_linear = if let Some(remap) = copy.remap {
+            let needs_dst_read = remap
+                .control
+                .dst_components
+                .iter()
+                .take(usize::from(remap.control.dst_component_count))
+                .any(|&sw| sw == DmaRemapSwizzle::NoWrite);
+            let mut out = vec![0u8; dst_lin_len];
+            if needs_dst_read {
+                self.read_dma_operand(
+                    bus,
+                    copy.dst_va,
+                    copy.dst_layout,
+                    dst_bpp,
+                    dst_row_bytes,
+                    copy.line_count,
+                    &mut out,
+                )?;
+            }
+            apply_dma_remap(
+                &src_linear,
+                &mut out,
+                copy.line_length_in,
+                copy.line_count,
+                remap,
+            )?;
+            out
+        } else {
+            src_linear
+        };
+
+        self.write_dma_operand(
+            bus,
+            copy.dst_va,
+            copy.dst_layout,
+            dst_bpp,
+            dst_row_bytes,
+            copy.line_count,
+            &dst_linear,
+        )
+    }
+
+    fn execute_dma_clear(
+        &self,
+        clear: &DmaClearOp,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        let comp = u32::from(clear.remap.component_size_bytes);
+        let dst_bpp = comp.wrapping_mul(u32::from(clear.remap.dst_component_count));
+        let dst_row_bytes = clear
+            .line_length_in
+            .checked_mul(dst_bpp)
+            .ok_or(GpuExecError::InvalidSurface("DMA clear row bytes overflow"))?;
+        let dst_total = u64::from(dst_row_bytes)
+            .checked_mul(u64::from(clear.line_count))
+            .ok_or(GpuExecError::InvalidSurface(
+                "DMA clear total size overflow",
+            ))?;
+        let dst_lin_len = self.check_surface_cap(dst_total)?;
+
+        let needs_dst_read = clear
+            .remap
+            .dst_components
+            .iter()
+            .take(usize::from(clear.remap.dst_component_count))
+            .any(|&sw| sw == DmaRemapSwizzle::NoWrite);
+        let mut dst_linear = vec![0u8; dst_lin_len];
+        if needs_dst_read {
+            self.read_dma_operand(
+                bus,
+                clear.dst_va,
+                clear.dst_layout,
+                dst_bpp,
+                dst_row_bytes,
+                clear.line_count,
+                &mut dst_linear,
+            )?;
+        }
+
+        let payload = DmaRemapPayload {
+            control: clear.remap,
+            const_a: clear.const_a,
+            const_b: clear.const_b,
+        };
+        apply_dma_clear(
+            &mut dst_linear,
+            clear.line_length_in,
+            clear.line_count,
+            payload,
+        )?;
+
+        self.write_dma_operand(
+            bus,
+            clear.dst_va,
+            clear.dst_layout,
+            dst_bpp,
+            dst_row_bytes,
+            clear.line_count,
+            &dst_linear,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "DMA operand read helper carries layout geometry and row dimensions"
+    )]
+    fn read_dma_operand(
+        &self,
+        bus: &mut dyn GpuMemoryBus,
+        va: GpuVAddr,
+        layout: DmaOperandLayout,
+        elem_bpp: u32,
+        row_bytes: u32,
+        line_count: u32,
+        dst_tight: &mut [u8],
+    ) -> Result<(), GpuExecError> {
+        match layout {
+            DmaOperandLayout::Linear1D => bus.read_gpu(va, dst_tight),
+            DmaOperandLayout::Pitch2D { pitch } => {
+                let row_len = usize::try_from(row_bytes)
+                    .map_err(|_| GpuExecError::InvalidSurface("row_bytes exceeds usize"))?;
+                for line in 0..line_count {
+                    let row_va = offset_signed_va(
+                        va,
+                        i32::try_from(pitch)
+                            .map_err(|_| GpuExecError::InvalidSurface("pitch exceeds i32"))?,
+                        line,
+                    )?;
+                    let dst_off = usize::try_from(line)
+                        .ok()
+                        .and_then(|l| l.checked_mul(row_len))
+                        .ok_or(GpuExecError::InvalidSurface("DMA tight offset overflow"))?;
+                    let dst_end = dst_off
+                        .checked_add(row_len)
+                        .ok_or(GpuExecError::InvalidSurface("DMA tight end overflow"))?;
+                    let slice = dst_tight
+                        .get_mut(dst_off..dst_end)
+                        .ok_or(GpuExecError::InvalidSurface("DMA tight buffer too small"))?;
+                    bus.read_gpu(row_va, slice)?;
+                }
+                Ok(())
+            }
+            DmaOperandLayout::BlockLinear {
+                block_size,
+                width,
+                height,
+                depth,
+                layer,
+                origin_x,
+                origin_y,
+            } => {
+                let width_bytes = width
+                    .checked_mul(elem_bpp)
+                    .ok_or(GpuExecError::InvalidSurface("BL width_bytes overflow"))?;
+                let origin_x_bytes = u32::from(origin_x)
+                    .checked_mul(elem_bpp)
+                    .ok_or(GpuExecError::InvalidSurface("BL origin_x_bytes overflow"))?;
+                let footprint = block_linear_footprint_bytes(
+                    width_bytes,
+                    height,
+                    depth,
+                    block_size.height_log2,
+                    block_size.depth_log2,
+                )?;
+                let surf_len = self.check_surface_cap(footprint.get())?;
+                let mut tiled = vec![0u8; surf_len];
+                bus.read_gpu(va, &mut tiled)?;
+                unswizzle_subrect(
+                    dst_tight,
+                    &tiled,
+                    BlockLinearSubrect {
+                        surface: BlockLinearSurfaceDesc {
+                            width_bytes,
+                            height,
+                            depth,
+                            block_height_log2: block_size.height_log2,
+                            block_depth_log2: block_size.depth_log2,
+                        },
+                        origin_x_bytes,
+                        origin_y: u32::from(origin_y),
+                        origin_z: layer,
+                        extent_x_bytes: row_bytes,
+                        num_lines: line_count,
+                        pitch_linear: row_bytes,
+                        reverse_linear_rows: false,
+                    },
+                )
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "DMA operand write helper carries layout geometry and row dimensions"
+    )]
+    fn write_dma_operand(
+        &self,
+        bus: &mut dyn GpuMemoryBus,
+        va: GpuVAddr,
+        layout: DmaOperandLayout,
+        elem_bpp: u32,
+        row_bytes: u32,
+        line_count: u32,
+        src_tight: &[u8],
+    ) -> Result<(), GpuExecError> {
+        match layout {
+            DmaOperandLayout::Linear1D => bus.write_gpu(va, src_tight),
+            DmaOperandLayout::Pitch2D { pitch } => {
+                let row_len = usize::try_from(row_bytes)
+                    .map_err(|_| GpuExecError::InvalidSurface("row_bytes exceeds usize"))?;
+                for line in 0..line_count {
+                    let row_va = offset_signed_va(
+                        va,
+                        i32::try_from(pitch)
+                            .map_err(|_| GpuExecError::InvalidSurface("pitch exceeds i32"))?,
+                        line,
+                    )?;
+                    let src_off = usize::try_from(line)
+                        .ok()
+                        .and_then(|l| l.checked_mul(row_len))
+                        .ok_or(GpuExecError::InvalidSurface("DMA tight offset overflow"))?;
+                    let src_end = src_off
+                        .checked_add(row_len)
+                        .ok_or(GpuExecError::InvalidSurface("DMA tight end overflow"))?;
+                    let slice = src_tight
+                        .get(src_off..src_end)
+                        .ok_or(GpuExecError::InvalidSurface("DMA tight buffer too small"))?;
+                    bus.write_gpu(row_va, slice)?;
+                }
+                Ok(())
+            }
+            DmaOperandLayout::BlockLinear {
+                block_size,
+                width,
+                height,
+                depth,
+                layer,
+                origin_x,
+                origin_y,
+            } => {
+                let width_bytes = width
+                    .checked_mul(elem_bpp)
+                    .ok_or(GpuExecError::InvalidSurface("BL width_bytes overflow"))?;
+                let origin_x_bytes = u32::from(origin_x)
+                    .checked_mul(elem_bpp)
+                    .ok_or(GpuExecError::InvalidSurface("BL origin_x_bytes overflow"))?;
+                let footprint = block_linear_footprint_bytes(
+                    width_bytes,
+                    height,
+                    depth,
+                    block_size.height_log2,
+                    block_size.depth_log2,
+                )?;
+                let surf_len = self.check_surface_cap(footprint.get())?;
+                let mut tiled = vec![0u8; surf_len];
+                bus.read_gpu(va, &mut tiled)?;
+                swizzle_subrect(
+                    &mut tiled,
+                    src_tight,
+                    BlockLinearSubrect {
+                        surface: BlockLinearSurfaceDesc {
+                            width_bytes,
+                            height,
+                            depth,
+                            block_height_log2: block_size.height_log2,
+                            block_depth_log2: block_size.depth_log2,
+                        },
+                        origin_x_bytes,
+                        origin_y: u32::from(origin_y),
+                        origin_z: layer,
+                        extent_x_bytes: row_bytes,
+                        num_lines: line_count,
+                        pitch_linear: row_bytes,
+                        reverse_linear_rows: false,
+                    },
+                )?;
+                bus.write_gpu(va, &tiled)
+            }
+        }
+    }
+
+    fn execute_blit2d(
+        &self,
+        blit: &Maxwell2dBlitOp,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        let src_rect = SignedBlitRect {
+            x0: i32::try_from(blit.src_rect.x0)
+                .map_err(|_| GpuExecError::InvalidSurface("src_rect.x0 exceeds i32"))?,
+            y0: i32::try_from(blit.src_rect.y0)
+                .map_err(|_| GpuExecError::InvalidSurface("src_rect.y0 exceeds i32"))?,
+            x1: i32::try_from(blit.src_rect.x1)
+                .map_err(|_| GpuExecError::InvalidSurface("src_rect.x1 exceeds i32"))?,
+            y1: i32::try_from(blit.src_rect.y1)
+                .map_err(|_| GpuExecError::InvalidSurface("src_rect.y1 exceeds i32"))?,
+        };
+        let dst_rect = SignedBlitRect {
+            x0: i32::try_from(blit.dst_rect.x0)
+                .map_err(|_| GpuExecError::InvalidSurface("dst_rect.x0 exceeds i32"))?,
+            y0: i32::try_from(blit.dst_rect.y0)
+                .map_err(|_| GpuExecError::InvalidSurface("dst_rect.y0 exceeds i32"))?,
+            x1: i32::try_from(blit.dst_rect.x1)
+                .map_err(|_| GpuExecError::InvalidSurface("dst_rect.x1 exceeds i32"))?,
+            y1: i32::try_from(blit.dst_rect.y1)
+                .map_err(|_| GpuExecError::InvalidSurface("dst_rect.y1 exceeds i32"))?,
+        };
+        execute_blit2d_rect(
+            bus,
+            blit.src,
+            blit.dst,
+            src_rect,
+            dst_rect,
+            blit.filter,
+            self.limits.max_surface_bytes,
+        )
+    }
+}
+
+/// Executes a Fermi 2D (`0x902D`) surface blit between pitch-linear and/or Tegra block-linear
+/// surfaces, supporting scaling, flipped/negative rects, nearest & bilinear filtering, and
+/// standard Tegra `RenderTargetFormat` conversions.
+pub fn execute_blit2d_rect(
+    bus: &mut dyn GpuMemoryBus,
+    src: Fermi2dSurface,
+    dst: Fermi2dSurface,
+    src_rect: SignedBlitRect,
+    dst_rect: SignedBlitRect,
+    filter: Fermi2dFilter,
+    max_surface_bytes: usize,
+) -> Result<(), GpuExecError> {
+    let src_bpp = render_target_format_bpp(src.format).ok_or(GpuExecError::InvalidSurface(
+        "unsupported Fermi 2D src format",
+    ))?;
+    let dst_bpp = render_target_format_bpp(dst.format).ok_or(GpuExecError::InvalidSurface(
+        "unsupported Fermi 2D dst format",
+    ))?;
+
+    validate_blit_rect(src_rect, src.width, src.height)?;
+    validate_blit_rect(dst_rect, dst.width, dst.height)?;
+
+    let src_pixels = read_fermi2d_surface_linear(bus, src, src_bpp, max_surface_bytes)?;
+    let mut dst_pixels = read_fermi2d_surface_linear(bus, dst, dst_bpp, max_surface_bytes)?;
+
+    blit_linear_buffers(
+        &src_pixels,
+        &mut dst_pixels,
+        BlitBufferArgs {
+            src,
+            dst,
+            src_bpp,
+            dst_bpp,
+            src_rect,
+            dst_rect,
+            filter,
+        },
+    )?;
+
+    write_fermi2d_surface_linear(bus, dst, dst_bpp, &dst_pixels, max_surface_bytes)
+}
+
+#[derive(Clone, Copy)]
+struct BlitBufferArgs {
+    src: Fermi2dSurface,
+    dst: Fermi2dSurface,
+    src_bpp: u32,
+    dst_bpp: u32,
+    src_rect: SignedBlitRect,
+    dst_rect: SignedBlitRect,
+    filter: Fermi2dFilter,
+}
+
+fn blit_linear_buffers(
+    src_pixels: &[u8],
+    dst_pixels: &mut [u8],
+    args: BlitBufferArgs,
+) -> Result<(), GpuExecError> {
+    let delta_x = i64::from(args.dst_rect.x1).wrapping_sub(i64::from(args.dst_rect.x0));
+    let delta_y = i64::from(args.dst_rect.y1).wrapping_sub(i64::from(args.dst_rect.y0));
+    let out_cols = delta_x.unsigned_abs();
+    let out_rows = delta_y.unsigned_abs();
+    let reverse_x = delta_x.is_negative();
+    let reverse_y = delta_y.is_negative();
+    let step_x: i64 = if reverse_x { -1 } else { 1 };
+    let step_y: i64 = if reverse_y { -1 } else { 1 };
+
+    let src_span_x = f64::from(args.src_rect.x1) - f64::from(args.src_rect.x0);
+    let src_span_y = f64::from(args.src_rect.y1) - f64::from(args.src_rect.y0);
+    let cols_f = f64::from(
+        u32::try_from(out_cols).map_err(|_| GpuExecError::InvalidSurface("dst width overflow"))?,
+    );
+    let rows_f = f64::from(
+        u32::try_from(out_rows).map_err(|_| GpuExecError::InvalidSurface("dst height overflow"))?,
+    );
+
+    let raw_copy_fast = args.src.format == args.dst.format && args.filter == Fermi2dFilter::Point;
+    let src_bpp = usize::try_from(args.src_bpp)
+        .map_err(|_| GpuExecError::InvalidSurface("src_bpp exceeds usize"))?;
+    let dst_bpp = usize::try_from(args.dst_bpp)
+        .map_err(|_| GpuExecError::InvalidSurface("dst_bpp exceeds usize"))?;
+    let src_stride = usize::try_from(args.src.width)
+        .ok()
+        .and_then(|w| w.checked_mul(src_bpp))
+        .ok_or(GpuExecError::InvalidSurface("src stride overflow"))?;
+    let dst_stride = usize::try_from(args.dst.width)
+        .ok()
+        .and_then(|w| w.checked_mul(dst_bpp))
+        .ok_or(GpuExecError::InvalidSurface("dst stride overflow"))?;
+
+    let clamp_bounds = (
+        args.src_rect.x0.min(args.src_rect.x1),
+        args.src_rect.x0.max(args.src_rect.x1).saturating_sub(1),
+        args.src_rect.y0.min(args.src_rect.y1),
+        args.src_rect.y0.max(args.src_rect.y1).saturating_sub(1),
+    );
+
+    for row_idx in 0..out_rows {
+        let row_signed = i64::from(args.dst_rect.y0)
+            .wrapping_add(i64::try_from(row_idx).unwrap_or(0).wrapping_mul(step_y))
+            .wrapping_sub(i64::from(reverse_y));
+        let dest_y = usize::try_from(row_signed)
+            .map_err(|_| GpuExecError::InvalidSurface("dst_y out of bounds"))?;
+        let norm_v = (f64::from(u32::try_from(row_idx).unwrap_or(0)) + 0.5) / rows_f;
+        let sample_v = f64::from(args.src_rect.y0) + norm_v * src_span_y;
+
+        for col_idx in 0..out_cols {
+            let col_signed = i64::from(args.dst_rect.x0)
+                .wrapping_add(i64::try_from(col_idx).unwrap_or(0).wrapping_mul(step_x))
+                .wrapping_sub(i64::from(reverse_x));
+            let dest_x = usize::try_from(col_signed)
+                .map_err(|_| GpuExecError::InvalidSurface("dst_x out of bounds"))?;
+            let norm_u = (f64::from(u32::try_from(col_idx).unwrap_or(0)) + 0.5) / cols_f;
+            let sample_u = f64::from(args.src_rect.x0) + norm_u * src_span_x;
+
+            let dst_off = dest_y
+                .checked_mul(dst_stride)
+                .and_then(|r| r.checked_add(dest_x.checked_mul(dst_bpp)?))
+                .ok_or(GpuExecError::InvalidSurface("dst pixel offset overflow"))?;
+            let dst_px = dst_pixels
+                .get_mut(dst_off..dst_off.wrapping_add(dst_bpp))
+                .ok_or(GpuExecError::InvalidSurface("dst pixel out of bounds"))?;
+
+            if raw_copy_fast {
+                let sx = clamp_coord(sample_u.floor(), clamp_bounds.0, clamp_bounds.1)?;
+                let sy = clamp_coord(sample_v.floor(), clamp_bounds.2, clamp_bounds.3)?;
+                let src_off = sy
+                    .checked_mul(src_stride)
+                    .and_then(|r| r.checked_add(sx.checked_mul(src_bpp)?))
+                    .ok_or(GpuExecError::InvalidSurface("src pixel offset overflow"))?;
+                let src_px = src_pixels
+                    .get(src_off..src_off.wrapping_add(src_bpp))
+                    .ok_or(GpuExecError::InvalidSurface("src pixel out of bounds"))?;
+                dst_px.copy_from_slice(src_px);
+            } else {
+                let rgba = sample_filtered_rgba(
+                    src_pixels,
+                    src_stride,
+                    src_bpp,
+                    args.src.format,
+                    args.filter,
+                    sample_u,
+                    sample_v,
+                    clamp_bounds,
+                )?;
+                encode_pixel_rgba(args.dst.format, rgba, dst_px)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pixel sampler taking source buffer, stride, format, filter, and clamp bounds"
+)]
+fn sample_filtered_rgba(
+    src_pixels: &[u8],
+    src_stride: usize,
+    src_bpp: usize,
+    format: u32,
+    filter: Fermi2dFilter,
+    sample_u: f64,
+    sample_v: f64,
+    bounds: (i32, i32, i32, i32),
+) -> Result<[f64; 4], GpuExecError> {
+    let (min_x, max_x, min_y, max_y) = bounds;
+    match filter {
+        Fermi2dFilter::Point => {
+            let sx = clamp_coord(sample_u.floor(), min_x, max_x)?;
+            let sy = clamp_coord(sample_v.floor(), min_y, max_y)?;
+            sample_pixel_rgba(src_pixels, src_stride, src_bpp, format, sx, sy)
+        }
+        Fermi2dFilter::Bilinear => {
+            let coord_u = sample_u - 0.5;
+            let coord_v = sample_v - 0.5;
+            let x0_f = coord_u.floor();
+            let y0_f = coord_v.floor();
+            let weight_x = (coord_u - x0_f).clamp(0.0, 1.0);
+            let weight_y = (coord_v - y0_f).clamp(0.0, 1.0);
+            let x0 = clamp_coord(x0_f, min_x, max_x)?;
+            let x1 = clamp_coord(x0_f + 1.0, min_x, max_x)?;
+            let y0 = clamp_coord(y0_f, min_y, max_y)?;
+            let y1 = clamp_coord(y0_f + 1.0, min_y, max_y)?;
+
+            let c00 = sample_pixel_rgba(src_pixels, src_stride, src_bpp, format, x0, y0)?;
+            let c10 = sample_pixel_rgba(src_pixels, src_stride, src_bpp, format, x1, y0)?;
+            let c01 = sample_pixel_rgba(src_pixels, src_stride, src_bpp, format, x0, y1)?;
+            let c11 = sample_pixel_rgba(src_pixels, src_stride, src_bpp, format, x1, y1)?;
+            Ok(bilerp_rgba(c00, c10, c01, c11, weight_x, weight_y))
+        }
+    }
+}
+
+fn validate_blit_rect(rect: SignedBlitRect, width: u32, height: u32) -> Result<(), GpuExecError> {
+    if rect.x0 == rect.x1 || rect.y0 == rect.y1 {
+        return Err(GpuExecError::InvalidSurface("2D blit rect is empty"));
+    }
+    let w_i = i64::from(width);
+    let h_i = i64::from(height);
+    let min_x = i64::from(rect.x0.min(rect.x1));
+    let max_x = i64::from(rect.x0.max(rect.x1));
+    let min_y = i64::from(rect.y0.min(rect.y1));
+    let max_y = i64::from(rect.y0.max(rect.y1));
+    if min_x < 0 || min_y < 0 || max_x > w_i || max_y > h_i {
+        return Err(GpuExecError::InvalidSurface(
+            "2D blit rect exceeds surface bounds",
+        ));
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "clamped finite coordinate within validated [min_c, max_c] i32 range"
+)]
+fn clamp_coord(val: f64, min_c: i32, max_c: i32) -> Result<usize, GpuExecError> {
+    let clamped = val.clamp(f64::from(min_c), f64::from(max_c)) as i64;
+    usize::try_from(clamped).map_err(|_| GpuExecError::InvalidSurface("coord negative"))
+}
+
+fn lerp_channel(v00: f64, v10: f64, v01: f64, v11: f64, tx: f64, ty: f64) -> f64 {
+    let top = v00 + (v10 - v00) * tx;
+    let bot = v01 + (v11 - v01) * tx;
+    top + (bot - top) * ty
+}
+
+fn bilerp_rgba(
+    [r00, g00, b00, a00]: [f64; 4],
+    [r10, g10, b10, a10]: [f64; 4],
+    [r01, g01, b01, a01]: [f64; 4],
+    [r11, g11, b11, a11]: [f64; 4],
+    tx: f64,
+    ty: f64,
+) -> [f64; 4] {
+    [
+        lerp_channel(r00, r10, r01, r11, tx, ty),
+        lerp_channel(g00, g10, g01, g11, tx, ty),
+        lerp_channel(b00, b10, b01, b11, tx, ty),
+        lerp_channel(a00, a10, a01, a11, tx, ty),
+    ]
+}
+
+fn read_fermi2d_surface_linear(
+    bus: &mut dyn GpuMemoryBus,
+    surface: Fermi2dSurface,
+    bpp: u32,
+    max_surface_bytes: usize,
+) -> Result<Vec<u8>, GpuExecError> {
+    if surface.layer >= surface.depth {
+        return Err(GpuExecError::InvalidSurface(
+            "invalid Fermi 2D surface layer",
+        ));
+    }
+    let row_bytes = surface
+        .width
+        .checked_mul(bpp)
+        .ok_or(GpuExecError::InvalidSurface("Fermi 2D row_bytes overflow"))?;
+    let tight_bytes = u64::from(row_bytes)
+        .checked_mul(u64::from(surface.height))
+        .ok_or(GpuExecError::InvalidSurface("Fermi 2D tight size overflow"))?;
+    let tight_len = check_cap(tight_bytes, max_surface_bytes)?;
+    let mut linear = vec![0u8; tight_len];
+
+    match surface.layout {
+        Fermi2dSurfaceLayout::Linear { pitch } => {
+            if pitch < row_bytes {
+                return Err(GpuExecError::InvalidSurface("Fermi 2D pitch < row_bytes"));
+            }
+            let row_len = usize::try_from(row_bytes)
+                .map_err(|_| GpuExecError::InvalidSurface("row_bytes exceeds usize"))?;
+            for y in 0..surface.height {
+                let va = surface
+                    .address
+                    .get()
+                    .checked_add(u64::from(y).wrapping_mul(u64::from(pitch)))
+                    .ok_or(GpuExecError::UnmappedGpuVa {
+                        gpu_va: surface.address,
+                        len: ByteLen::new(u64::from(row_bytes)),
+                    })?;
+                let off = usize::try_from(y)
+                    .ok()
+                    .and_then(|yy| yy.checked_mul(row_len))
+                    .ok_or(GpuExecError::InvalidSurface("Fermi 2D row offset overflow"))?;
+                let end = off
+                    .checked_add(row_len)
+                    .ok_or(GpuExecError::InvalidSurface("Fermi 2D row end overflow"))?;
+                let dst_row = linear
+                    .get_mut(off..end)
+                    .ok_or(GpuExecError::InvalidSurface("Fermi 2D linear row OOB"))?;
+                bus.read_gpu(GpuVAddr::new(va), dst_row)?;
+            }
+            Ok(linear)
+        }
+        Fermi2dSurfaceLayout::BlockLinear {
+            block_height_log2,
+            block_depth_log2,
+        } => {
+            let footprint = block_linear_footprint_bytes(
+                row_bytes,
+                surface.height,
+                surface.depth,
+                block_height_log2,
+                block_depth_log2,
+            )?;
+            let tiled_len = check_cap(footprint.get(), max_surface_bytes)?;
+            let mut tiled = vec![0u8; tiled_len];
+            bus.read_gpu(surface.address, &mut tiled)?;
+            unswizzle_subrect(
+                &mut linear,
+                &tiled,
+                BlockLinearSubrect {
+                    surface: BlockLinearSurfaceDesc {
+                        width_bytes: row_bytes,
+                        height: surface.height,
+                        depth: surface.depth,
+                        block_height_log2,
+                        block_depth_log2,
+                    },
+                    origin_x_bytes: 0,
+                    origin_y: 0,
+                    origin_z: surface.layer,
+                    extent_x_bytes: row_bytes,
+                    num_lines: surface.height,
+                    pitch_linear: row_bytes,
+                    reverse_linear_rows: false,
+                },
+            )?;
+            Ok(linear)
+        }
+    }
+}
+
+fn write_fermi2d_surface_linear(
+    bus: &mut dyn GpuMemoryBus,
+    surface: Fermi2dSurface,
+    bpp: u32,
+    linear: &[u8],
+    max_surface_bytes: usize,
+) -> Result<(), GpuExecError> {
+    let row_bytes = surface
+        .width
+        .checked_mul(bpp)
+        .ok_or(GpuExecError::InvalidSurface("Fermi 2D row_bytes overflow"))?;
+    match surface.layout {
+        Fermi2dSurfaceLayout::Linear { pitch } => {
+            if pitch < row_bytes {
+                return Err(GpuExecError::InvalidSurface("Fermi 2D pitch < row_bytes"));
+            }
+            let row_len = usize::try_from(row_bytes)
+                .map_err(|_| GpuExecError::InvalidSurface("row_bytes exceeds usize"))?;
+            for y in 0..surface.height {
+                let va = surface
+                    .address
+                    .get()
+                    .checked_add(u64::from(y).wrapping_mul(u64::from(pitch)))
+                    .ok_or(GpuExecError::UnmappedGpuVa {
+                        gpu_va: surface.address,
+                        len: ByteLen::new(u64::from(row_bytes)),
+                    })?;
+                let off = usize::try_from(y)
+                    .ok()
+                    .and_then(|yy| yy.checked_mul(row_len))
+                    .ok_or(GpuExecError::InvalidSurface("Fermi 2D row offset overflow"))?;
+                let end = off
+                    .checked_add(row_len)
+                    .ok_or(GpuExecError::InvalidSurface("Fermi 2D row end overflow"))?;
+                let src_row = linear
+                    .get(off..end)
+                    .ok_or(GpuExecError::InvalidSurface("Fermi 2D linear row OOB"))?;
+                bus.write_gpu(GpuVAddr::new(va), src_row)?;
+            }
+            Ok(())
+        }
+        Fermi2dSurfaceLayout::BlockLinear {
+            block_height_log2,
+            block_depth_log2,
+        } => {
+            let footprint = block_linear_footprint_bytes(
+                row_bytes,
+                surface.height,
+                surface.depth,
+                block_height_log2,
+                block_depth_log2,
+            )?;
+            let tiled_len = check_cap(footprint.get(), max_surface_bytes)?;
+            let mut tiled = vec![0u8; tiled_len];
+            bus.read_gpu(surface.address, &mut tiled)?;
+            swizzle_subrect(
+                &mut tiled,
+                linear,
+                BlockLinearSubrect {
+                    surface: BlockLinearSurfaceDesc {
+                        width_bytes: row_bytes,
+                        height: surface.height,
+                        depth: surface.depth,
+                        block_height_log2,
+                        block_depth_log2,
+                    },
+                    origin_x_bytes: 0,
+                    origin_y: 0,
+                    origin_z: surface.layer,
+                    extent_x_bytes: row_bytes,
+                    num_lines: surface.height,
+                    pitch_linear: row_bytes,
+                    reverse_linear_rows: false,
+                },
+            )?;
+            bus.write_gpu(surface.address, &tiled)
+        }
+    }
+}
+
+fn check_cap(bytes: u64, max_surface_bytes: usize) -> Result<usize, GpuExecError> {
+    let len = usize::try_from(bytes).map_err(|_| GpuExecError::LimitExceeded {
+        field: "max_surface_bytes",
+        actual: usize::MAX,
+        limit: max_surface_bytes,
+    })?;
+    if len > max_surface_bytes {
+        return Err(GpuExecError::LimitExceeded {
+            field: "max_surface_bytes",
+            actual: len,
+            limit: max_surface_bytes,
+        });
+    }
+    Ok(len)
+}
+
+fn write_semaphore_release(
+    bus: &mut dyn GpuMemoryBus,
+    addr: GpuVAddr,
+    payload: u32,
+    byte_len: ByteLen,
+) -> Result<(), GpuExecError> {
+    match byte_len.get() {
+        4 => bus.write_gpu(addr, &payload.to_le_bytes()),
+        16 => {
+            let mut report = [0u8; 16];
+            report[0..4].copy_from_slice(&payload.to_le_bytes());
+            // Bytes [4..8) are zero; bytes [8..16) hold the 64-bit GPU timestamp in nanoseconds.
+            report[8..16].copy_from_slice(&bus.timestamp_ns().to_le_bytes());
+            bus.write_gpu(addr, &report)
+        }
+        _ => Err(GpuExecError::InvalidSurface(
+            "semaphore release byte_len must be 4 or 16",
+        )),
+    }
+}
+
+fn apply_dma_remap(
+    src_linear: &[u8],
+    dst_linear: &mut [u8],
+    line_length_in: u32,
+    line_count: u32,
+    remap: DmaRemapPayload,
+) -> Result<(), GpuExecError> {
+    let comp_size = usize::from(remap.control.component_size_bytes);
+    let src_comps = usize::from(remap.control.src_component_count);
+    let dst_comps = usize::from(remap.control.dst_component_count);
+    let src_bpp = comp_size.wrapping_mul(src_comps);
+    let dst_bpp = comp_size.wrapping_mul(dst_comps);
+    let total_elems = usize::try_from(line_length_in)
+        .ok()
+        .and_then(|l| l.checked_mul(usize::try_from(line_count).ok()?))
+        .ok_or(GpuExecError::InvalidSurface(
+            "DMA remap element count overflow",
+        ))?;
+
+    let fill_a = remap.const_a.to_le_bytes();
+    let fill_b = remap.const_b.to_le_bytes();
+
+    for elem in 0..total_elems {
+        let s_base = elem.wrapping_mul(src_bpp);
+        let d_base = elem.wrapping_mul(dst_bpp);
+        for c in 0..dst_comps {
+            let swizzle =
+                *remap
+                    .control
+                    .dst_components
+                    .get(c)
+                    .ok_or(GpuExecError::InvalidSurface(
+                        "DMA remap dst component index",
+                    ))?;
+            let d_off = d_base.wrapping_add(c.wrapping_mul(comp_size));
+            let d_slice = dst_linear
+                .get_mut(d_off..d_off.wrapping_add(comp_size))
+                .ok_or(GpuExecError::InvalidSurface("DMA remap dst OOB"))?;
+            match swizzle {
+                DmaRemapSwizzle::SrcX
+                | DmaRemapSwizzle::SrcY
+                | DmaRemapSwizzle::SrcZ
+                | DmaRemapSwizzle::SrcW => {
+                    let src_idx = usize::from(swizzle as u8);
+                    if src_idx >= src_comps {
+                        return Err(GpuExecError::InvalidSurface(
+                            "DMA remap source component index out of range",
+                        ));
+                    }
+                    let s_off = s_base.wrapping_add(src_idx.wrapping_mul(comp_size));
+                    let s_slice = src_linear
+                        .get(s_off..s_off.wrapping_add(comp_size))
+                        .ok_or(GpuExecError::InvalidSurface("DMA remap src OOB"))?;
+                    d_slice.copy_from_slice(s_slice);
+                }
+                DmaRemapSwizzle::ConstA => {
+                    let src_const = fill_a
+                        .get(..comp_size)
+                        .ok_or(GpuExecError::InvalidSurface("DMA remap comp_size > 4"))?;
+                    d_slice.copy_from_slice(src_const);
+                }
+                DmaRemapSwizzle::ConstB => {
+                    let src_const = fill_b
+                        .get(..comp_size)
+                        .ok_or(GpuExecError::InvalidSurface("DMA remap comp_size > 4"))?;
+                    d_slice.copy_from_slice(src_const);
+                }
+                DmaRemapSwizzle::NoWrite => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_dma_clear(
+    dst_linear: &mut [u8],
+    line_length_in: u32,
+    line_count: u32,
+    remap: DmaRemapPayload,
+) -> Result<(), GpuExecError> {
+    let comp_size = usize::from(remap.control.component_size_bytes);
+    let dst_comps = usize::from(remap.control.dst_component_count);
+    let dst_bpp = comp_size.wrapping_mul(dst_comps);
+    let total_elems = usize::try_from(line_length_in)
+        .ok()
+        .and_then(|l| l.checked_mul(usize::try_from(line_count).ok()?))
+        .ok_or(GpuExecError::InvalidSurface(
+            "DMA clear element count overflow",
+        ))?;
+
+    let fill_a = remap.const_a.to_le_bytes();
+    let fill_b = remap.const_b.to_le_bytes();
+
+    for elem in 0..total_elems {
+        let d_base = elem.wrapping_mul(dst_bpp);
+        for c in 0..dst_comps {
+            let swizzle =
+                *remap
+                    .control
+                    .dst_components
+                    .get(c)
+                    .ok_or(GpuExecError::InvalidSurface(
+                        "DMA clear dst component index",
+                    ))?;
+            let d_off = d_base.wrapping_add(c.wrapping_mul(comp_size));
+            let d_slice = dst_linear
+                .get_mut(d_off..d_off.wrapping_add(comp_size))
+                .ok_or(GpuExecError::InvalidSurface("DMA clear dst OOB"))?;
+            match swizzle {
+                DmaRemapSwizzle::ConstA => {
+                    let src_const = fill_a
+                        .get(..comp_size)
+                        .ok_or(GpuExecError::InvalidSurface("DMA clear comp_size > 4"))?;
+                    d_slice.copy_from_slice(src_const);
+                }
+                DmaRemapSwizzle::ConstB => {
+                    let src_const = fill_b
+                        .get(..comp_size)
+                        .ok_or(GpuExecError::InvalidSurface("DMA clear comp_size > 4"))?;
+                    d_slice.copy_from_slice(src_const);
+                }
+                DmaRemapSwizzle::NoWrite => {}
+                DmaRemapSwizzle::SrcX
+                | DmaRemapSwizzle::SrcY
+                | DmaRemapSwizzle::SrcZ
+                | DmaRemapSwizzle::SrcW => {
+                    return Err(GpuExecError::InvalidSurface(
+                        "DMA clear cannot reference source components",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sample_pixel_rgba(
+    pixels: &[u8],
+    stride: usize,
+    bpp: usize,
+    format: u32,
+    x: usize,
+    y: usize,
+) -> Result<[f64; 4], GpuExecError> {
+    let off = y
+        .checked_mul(stride)
+        .and_then(|r| r.checked_add(x.checked_mul(bpp)?))
+        .ok_or(GpuExecError::InvalidSurface("sample offset overflow"))?;
+    let end = off
+        .checked_add(bpp)
+        .ok_or(GpuExecError::InvalidSurface("sample end overflow"))?;
+    let px = pixels
+        .get(off..end)
+        .ok_or(GpuExecError::InvalidSurface("sample pixel out of bounds"))?;
+    decode_pixel_rgba(format, px)
+}
+
+fn read_u16_le_slice(px: &[u8], off: usize) -> Result<u16, GpuExecError> {
+    let arr: [u8; 2] = px
+        .get(off..off.wrapping_add(2))
+        .and_then(|s| s.try_into().ok())
+        .ok_or(GpuExecError::InvalidSurface("u16 pixel slice OOB"))?;
+    Ok(u16::from_le_bytes(arr))
+}
+
+fn read_u32_le_slice(px: &[u8], off: usize) -> Result<u32, GpuExecError> {
+    let arr: [u8; 4] = px
+        .get(off..off.wrapping_add(4))
+        .and_then(|s| s.try_into().ok())
+        .ok_or(GpuExecError::InvalidSurface("u32 pixel slice OOB"))?;
+    Ok(u32::from_le_bytes(arr))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single flat match decoding all supported Maxwell RenderTargetFormat codes"
+)]
+fn decode_pixel_rgba(format: u32, px: &[u8]) -> Result<[f64; 4], GpuExecError> {
+    match format {
+        // A8R8G8B8_UNORM (0xCF), A8R8G8B8_SRGB (0xD0): LE bytes [B, G, R, A].
+        0xCF | 0xD0 => {
+            let [b, g, r, a]: [u8; 4] = px
+                .try_into()
+                .map_err(|_| GpuExecError::InvalidSurface("BGRA8 pixel len"))?;
+            Ok([
+                f64::from(r) / 255.0,
+                f64::from(g) / 255.0,
+                f64::from(b) / 255.0,
+                f64::from(a) / 255.0,
+            ])
+        }
+        // X8R8G8B8_UNORM (0xE6), X8R8G8B8_SRGB (0xE7): LE bytes [B, G, R, X], alpha = 1.0.
+        0xE6 | 0xE7 => {
+            let [b, g, r, _]: [u8; 4] = px
+                .try_into()
+                .map_err(|_| GpuExecError::InvalidSurface("BGRX8 pixel len"))?;
+            Ok([
+                f64::from(r) / 255.0,
+                f64::from(g) / 255.0,
+                f64::from(b) / 255.0,
+                1.0,
+            ])
+        }
+        // A8B8G8R8_UNORM (0xD5), A8B8G8R8_SRGB (0xD6): LE bytes [R, G, B, A].
+        0xD5 | 0xD6 => {
+            let [r, g, b, a]: [u8; 4] = px
+                .try_into()
+                .map_err(|_| GpuExecError::InvalidSurface("RGBA8 pixel len"))?;
+            Ok([
+                f64::from(r) / 255.0,
+                f64::from(g) / 255.0,
+                f64::from(b) / 255.0,
+                f64::from(a) / 255.0,
+            ])
+        }
+        // X8B8G8R8_UNORM (0xF9), X8B8G8R8_SRGB (0xFA): LE bytes [R, G, B, X], alpha = 1.0.
+        0xF9 | 0xFA => {
+            let [r, g, b, _]: [u8; 4] = px
+                .try_into()
+                .map_err(|_| GpuExecError::InvalidSurface("RGBX8 pixel len"))?;
+            Ok([
+                f64::from(r) / 255.0,
+                f64::from(g) / 255.0,
+                f64::from(b) / 255.0,
+                1.0,
+            ])
+        }
+        // R5G6B5_UNORM (0xE8)
+        0xE8 => {
+            let v = read_u16_le_slice(px, 0)?;
+            let r = (v >> 11) & 0x1F;
+            let g = (v >> 5) & 0x3F;
+            let b = v & 0x1F;
+            Ok([
+                f64::from(r) / 31.0,
+                f64::from(g) / 63.0,
+                f64::from(b) / 31.0,
+                1.0,
+            ])
+        }
+        // A1R5G5B5_UNORM (0xE9), X1R5G5B5_UNORM (0xF8)
+        0xE9 | 0xF8 => {
+            let packed = read_u16_le_slice(px, 0)?;
+            let alpha = if format == 0xF8 {
+                1.0
+            } else {
+                f64::from((packed >> 15) & 1)
+            };
+            let red = (packed >> 10) & 0x1F;
+            let green = (packed >> 5) & 0x1F;
+            let blue = packed & 0x1F;
+            Ok([
+                f64::from(red) / 31.0,
+                f64::from(green) / 31.0,
+                f64::from(blue) / 31.0,
+                alpha,
+            ])
+        }
+        // R8_UNORM (0xF3), R8_UINT (0xF6)
+        0xF3 | 0xF6 => {
+            let r = *px
+                .first()
+                .ok_or(GpuExecError::InvalidSurface("R8 pixel len"))?;
+            Ok([f64::from(r) / 255.0, 0.0, 0.0, 1.0])
+        }
+        // R8G8_UNORM (0xEA), R8G8_UINT (0xED)
+        0xEA | 0xED => {
+            let [r, g]: [u8; 2] = px
+                .try_into()
+                .map_err(|_| GpuExecError::InvalidSurface("RG8 pixel len"))?;
+            Ok([f64::from(r) / 255.0, f64::from(g) / 255.0, 0.0, 1.0])
+        }
+        // R16_UNORM (0xEE), R16_UINT (0xF1)
+        0xEE | 0xF1 => {
+            let r = read_u16_le_slice(px, 0)?;
+            Ok([f64::from(r) / 65535.0, 0.0, 0.0, 1.0])
+        }
+        // R16G16_UNORM (0xDA), R16G16_UINT (0xDD)
+        0xDA | 0xDD => {
+            let r = read_u16_le_slice(px, 0)?;
+            let g = read_u16_le_slice(px, 2)?;
+            Ok([f64::from(r) / 65535.0, f64::from(g) / 65535.0, 0.0, 1.0])
+        }
+        // R16G16B16A16_UNORM (0xC6), R16G16B16A16_UINT (0xC9)
+        0xC6 | 0xC9 => {
+            let r = read_u16_le_slice(px, 0)?;
+            let g = read_u16_le_slice(px, 2)?;
+            let b = read_u16_le_slice(px, 4)?;
+            let a = read_u16_le_slice(px, 6)?;
+            Ok([
+                f64::from(r) / 65535.0,
+                f64::from(g) / 65535.0,
+                f64::from(b) / 65535.0,
+                f64::from(a) / 65535.0,
+            ])
+        }
+        // R32_FLOAT (0xE5)
+        0xE5 => {
+            let r = f32::from_bits(read_u32_le_slice(px, 0)?);
+            Ok([f64::from(r), 0.0, 0.0, 1.0])
+        }
+        // R32G32_FLOAT (0xCB)
+        0xCB => {
+            let r = f32::from_bits(read_u32_le_slice(px, 0)?);
+            let g = f32::from_bits(read_u32_le_slice(px, 4)?);
+            Ok([f64::from(r), f64::from(g), 0.0, 1.0])
+        }
+        // R32G32B32A32_FLOAT (0xC0), R32G32B32X32_FLOAT (0xC3)
+        0xC0 | 0xC3 => {
+            let r = f32::from_bits(read_u32_le_slice(px, 0)?);
+            let g = f32::from_bits(read_u32_le_slice(px, 4)?);
+            let b = f32::from_bits(read_u32_le_slice(px, 8)?);
+            let a = if format == 0xC3 {
+                1.0
+            } else {
+                f64::from(f32::from_bits(read_u32_le_slice(px, 12)?))
+            };
+            Ok([f64::from(r), f64::from(g), f64::from(b), a])
+        }
+        _ => Err(GpuExecError::UnsupportedOp {
+            op: "fermi2d_format_conversion",
+        }),
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped finite [0.0, max] rounded float-to-integer channel quantization"
+)]
+fn quantize_unorm_u8(v: f64) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped finite [0.0, 65535.0] rounded float-to-integer channel quantization"
+)]
+fn quantize_unorm_u16(v: f64) -> u16 {
+    (v.clamp(0.0, 1.0) * 65535.0).round() as u16
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped finite [0.0, max] rounded float-to-integer channel quantization"
+)]
+fn quantize_bits(v: f64, max_val: f64) -> u16 {
+    (v.clamp(0.0, 1.0) * max_val).round() as u16
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::too_many_lines,
+    reason = "single flat match encoding all supported Maxwell RenderTargetFormat codes with explicit f64-to-f32 narrowing"
+)]
+fn encode_pixel_rgba(format: u32, rgba: [f64; 4], out: &mut [u8]) -> Result<(), GpuExecError> {
+    let [r, g, b, a] = rgba;
+    match format {
+        0xCF | 0xD0 => {
+            let bytes = [
+                quantize_unorm_u8(b),
+                quantize_unorm_u8(g),
+                quantize_unorm_u8(r),
+                quantize_unorm_u8(a),
+            ];
+            out.copy_from_slice(&bytes);
+            Ok(())
+        }
+        0xE6 | 0xE7 => {
+            let bytes = [
+                quantize_unorm_u8(b),
+                quantize_unorm_u8(g),
+                quantize_unorm_u8(r),
+                0xFF,
+            ];
+            out.copy_from_slice(&bytes);
+            Ok(())
+        }
+        0xD5 | 0xD6 => {
+            let bytes = [
+                quantize_unorm_u8(r),
+                quantize_unorm_u8(g),
+                quantize_unorm_u8(b),
+                quantize_unorm_u8(a),
+            ];
+            out.copy_from_slice(&bytes);
+            Ok(())
+        }
+        0xF9 | 0xFA => {
+            let bytes = [
+                quantize_unorm_u8(r),
+                quantize_unorm_u8(g),
+                quantize_unorm_u8(b),
+                0xFF,
+            ];
+            out.copy_from_slice(&bytes);
+            Ok(())
+        }
+        0xE8 => {
+            let rv = quantize_bits(r, 31.0);
+            let gv = quantize_bits(g, 63.0);
+            let bv = quantize_bits(b, 31.0);
+            let packed = (rv << 11).wrapping_add(gv << 5).wrapping_add(bv);
+            out.copy_from_slice(&packed.to_le_bytes());
+            Ok(())
+        }
+        0xE9 | 0xF8 => {
+            let av = u16::from(format == 0xF8 || a >= 0.5);
+            let rv = quantize_bits(r, 31.0);
+            let gv = quantize_bits(g, 31.0);
+            let bv = quantize_bits(b, 31.0);
+            let packed = (av << 15)
+                .wrapping_add(rv << 10)
+                .wrapping_add(gv << 5)
+                .wrapping_add(bv);
+            out.copy_from_slice(&packed.to_le_bytes());
+            Ok(())
+        }
+        0xF3 | 0xF6 => {
+            out.copy_from_slice(&[quantize_unorm_u8(r)]);
+            Ok(())
+        }
+        0xEA | 0xED => {
+            out.copy_from_slice(&[quantize_unorm_u8(r), quantize_unorm_u8(g)]);
+            Ok(())
+        }
+        0xEE | 0xF1 => {
+            out.copy_from_slice(&quantize_unorm_u16(r).to_le_bytes());
+            Ok(())
+        }
+        0xDA | 0xDD => {
+            let mut buf = [0u8; 4];
+            buf[0..2].copy_from_slice(&quantize_unorm_u16(r).to_le_bytes());
+            buf[2..4].copy_from_slice(&quantize_unorm_u16(g).to_le_bytes());
+            out.copy_from_slice(&buf);
+            Ok(())
+        }
+        0xC6 | 0xC9 => {
+            let mut buf = [0u8; 8];
+            buf[0..2].copy_from_slice(&quantize_unorm_u16(r).to_le_bytes());
+            buf[2..4].copy_from_slice(&quantize_unorm_u16(g).to_le_bytes());
+            buf[4..6].copy_from_slice(&quantize_unorm_u16(b).to_le_bytes());
+            buf[6..8].copy_from_slice(&quantize_unorm_u16(a).to_le_bytes());
+            out.copy_from_slice(&buf);
+            Ok(())
+        }
+        0xE5 => {
+            out.copy_from_slice(&(r as f32).to_bits().to_le_bytes());
+            Ok(())
+        }
+        0xCB => {
+            let mut buf = [0u8; 8];
+            buf[0..4].copy_from_slice(&(r as f32).to_bits().to_le_bytes());
+            buf[4..8].copy_from_slice(&(g as f32).to_bits().to_le_bytes());
+            out.copy_from_slice(&buf);
+            Ok(())
+        }
+        0xC0 | 0xC3 => {
+            let mut buf = [0u8; 16];
+            buf[0..4].copy_from_slice(&(r as f32).to_bits().to_le_bytes());
+            buf[4..8].copy_from_slice(&(g as f32).to_bits().to_le_bytes());
+            buf[8..12].copy_from_slice(&(b as f32).to_bits().to_le_bytes());
+            let av = if format == 0xC3 { 1.0_f32 } else { a as f32 };
+            buf[12..16].copy_from_slice(&av.to_bits().to_le_bytes());
+            out.copy_from_slice(&buf);
+            Ok(())
+        }
+        _ => Err(GpuExecError::UnsupportedOp {
+            op: "fermi2d_format_conversion",
+        }),
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
+    clippy::too_many_lines,
+    reason = "unit tests assert invariants directly on small synthetic fixtures"
+)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use viberden_hw_spec::maxwell::{
+        GpfifoEntry, MaxwellEngineClass, MethodHeader, SubmissionMode, dma_reg, i2m_reg,
+        puller_method,
+    };
+    use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WordCount, WorkSeq};
+
+    use super::{
+        BlockLinearSubrect, BlockLinearSurfaceDesc, GpuExecError, GpuExecLimits, GpuMemoryBus,
+        MaxwellChannelExecutor, SignedBlitRect, SignedPitchedCopy, block_linear_byte_offset,
+        execute_blit2d_rect, execute_pitched_copy_signed, swizzle_subrect, unswizzle_subrect,
+    };
+    use crate::maxwell::{
+        Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, block_linear_footprint_bytes,
+        fermi2d_reg, maxwell3d_reg,
+    };
+
+    struct MockGpuBus {
+        regions: Vec<(u64, Vec<u8>)>,
+        syncpoints: BTreeMap<u32, u32>,
+        timestamp_ns: u64,
+        read_addrs: Vec<u64>,
+    }
+
+    impl MockGpuBus {
+        fn new(timestamp_ns: u64) -> Self {
+            Self {
+                regions: Vec::new(),
+                syncpoints: BTreeMap::new(),
+                timestamp_ns,
+                read_addrs: Vec::new(),
+            }
+        }
+
+        fn map_region(&mut self, base: u64, size: usize) {
+            self.regions.push((base, vec![0u8; size]));
+        }
+
+        fn write_words(&mut self, base: u64, words: &[u32]) {
+            let mut bytes = Vec::with_capacity(words.len() * 4);
+            for &w in words {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            self.write_gpu(GpuVAddr::new(base), &bytes).unwrap();
+        }
+
+        fn read_vec(&mut self, base: u64, len: usize) -> Vec<u8> {
+            let mut out = vec![0u8; len];
+            self.read_gpu(GpuVAddr::new(base), &mut out).unwrap();
+            out
+        }
+    }
+
+    impl GpuMemoryBus for MockGpuBus {
+        fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+            let addr = gpu_va.get();
+            self.read_addrs.push(addr);
+            let end = addr
+                .checked_add(dst.len() as u64)
+                .ok_or(GpuExecError::UnmappedGpuVa {
+                    gpu_va,
+                    len: ByteLen::new(dst.len() as u64),
+                })?;
+            for (base, buf) in &self.regions {
+                let reg_end = *base + buf.len() as u64;
+                if addr >= *base && end <= reg_end {
+                    let off = (addr - *base) as usize;
+                    dst.copy_from_slice(&buf[off..off + dst.len()]);
+                    return Ok(());
+                }
+            }
+            Err(GpuExecError::UnmappedGpuVa {
+                gpu_va,
+                len: ByteLen::new(dst.len() as u64),
+            })
+        }
+
+        fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+            let addr = gpu_va.get();
+            let end = addr
+                .checked_add(src.len() as u64)
+                .ok_or(GpuExecError::UnmappedGpuVa {
+                    gpu_va,
+                    len: ByteLen::new(src.len() as u64),
+                })?;
+            for (base, buf) in &mut self.regions {
+                let reg_end = *base + buf.len() as u64;
+                if addr >= *base && end <= reg_end {
+                    let off = (addr - *base) as usize;
+                    buf[off..off + src.len()].copy_from_slice(src);
+                    return Ok(());
+                }
+            }
+            Err(GpuExecError::UnmappedGpuVa {
+                gpu_va,
+                len: ByteLen::new(src.len() as u64),
+            })
+        }
+
+        fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+            let entry = self.syncpoints.entry(id).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            Ok(())
+        }
+
+        fn timestamp_ns(&self) -> u64 {
+            self.timestamp_ns
+        }
+    }
+
+    fn hdr(mode: SubmissionMode, subch: u8, method: u16, arg: u16) -> u32 {
+        MethodHeader {
+            mode,
+            subchannel: subch,
+            method,
+            arg_or_count: arg,
+        }
+        .encode()
+        .unwrap()
+    }
+
+    fn test_channel() -> ChannelHandle {
+        ChannelHandle::from_raw_parts(0, 1).unwrap()
+    }
+
+    fn push_one(words: &mut Vec<u32>, subch: u8, method: u16, val: u32) {
+        words.push(hdr(SubmissionMode::Increasing, subch, method, 1));
+        words.push(val);
+    }
+
+    fn make_gpfifo_entry(addr: u64, word_count: usize) -> u64 {
+        GpfifoEntry {
+            addr: GpuVAddr::new(addr),
+            allow_flush: false,
+            is_push_buffer: false,
+            word_count: WordCount::new(word_count as u64),
+            sync: false,
+        }
+        .encode()
+        .unwrap()
+    }
+
+    #[test]
+    fn gpfifo_i2m_upload_linear_and_block_linear_plus_syncpoint_and_semaphore() {
+        let mut bus = MockGpuBus::new(0x0123_4567_89AB_CDEF);
+        let pb_va = 0x10_0000u64;
+        let lin_va = 0x20_0000u64;
+        let bl_va = 0x30_0000u64;
+        let sem4_va = 0x40_0000u64;
+        let sem16_va = 0x40_1000u64;
+        bus.map_region(pb_va, 0x4000);
+        bus.map_region(lin_va, 0x1000);
+        bus.map_region(bl_va, 0x4000);
+        bus.map_region(sem4_va, 0x2000);
+
+        let mut words = Vec::new();
+        // Bind subch 3 = I2M (0xA140).
+        push_one(
+            &mut words,
+            3,
+            puller_method::SET_OBJECT,
+            MaxwellEngineClass::KeplerInlineToMemory as u32,
+        );
+        // Linear I2M upload: 2 lines x 8 bytes, pitch = 16 bytes.
+        push_one(&mut words, 3, i2m_reg::LINE_LENGTH_IN, 8);
+        push_one(&mut words, 3, i2m_reg::LINE_COUNT, 2);
+        push_one(&mut words, 3, i2m_reg::DST_ADDR_HIGH, 0);
+        push_one(&mut words, 3, i2m_reg::DST_ADDR_LOW, lin_va as u32);
+        push_one(&mut words, 3, i2m_reg::DST_PITCH, 16);
+        push_one(&mut words, 3, i2m_reg::LAUNCH_EXEC, 1); // bit 0 = linear
+        words.push(hdr(
+            SubmissionMode::NonIncreasing,
+            3,
+            i2m_reg::LOAD_INLINE_DATA,
+            4,
+        ));
+        words.extend_from_slice(&[0x0403_0201, 0x0807_0605, 0x1413_1211, 0x1817_1615]);
+
+        // Block-linear I2M upload: 64 bytes wide x 8 rows, bh=0, bd=0, 1 line of 4 bytes at (4, 1).
+        push_one(&mut words, 3, i2m_reg::LINE_LENGTH_IN, 4);
+        push_one(&mut words, 3, i2m_reg::LINE_COUNT, 1);
+        push_one(&mut words, 3, i2m_reg::DST_ADDR_HIGH, 0);
+        push_one(&mut words, 3, i2m_reg::DST_ADDR_LOW, bl_va as u32);
+        push_one(&mut words, 3, i2m_reg::DST_BLOCK_SIZE, 0);
+        push_one(&mut words, 3, i2m_reg::DST_WIDTH, 64);
+        push_one(&mut words, 3, i2m_reg::DST_HEIGHT, 8);
+        push_one(&mut words, 3, i2m_reg::DST_DEPTH, 1);
+        push_one(&mut words, 3, i2m_reg::DST_LAYER, 0);
+        push_one(&mut words, 3, i2m_reg::DST_X, 4);
+        push_one(&mut words, 3, i2m_reg::DST_Y, 1);
+        push_one(&mut words, 3, i2m_reg::LAUNCH_EXEC, 0); // block-linear
+        push_one(&mut words, 3, i2m_reg::LOAD_INLINE_DATA, 0xDEAD_BEEF);
+
+        // 4-byte semaphore release (op=2 release, size=1 four-byte short).
+        push_one(&mut words, 0, puller_method::SEMAPHORE_ADDRESS_HIGH, 0);
+        push_one(
+            &mut words,
+            0,
+            puller_method::SEMAPHORE_ADDRESS_LOW,
+            sem4_va as u32,
+        );
+        push_one(
+            &mut words,
+            0,
+            puller_method::SEMAPHORE_SEQUENCE,
+            0xCAFE_1234,
+        );
+        push_one(
+            &mut words,
+            0,
+            puller_method::SEMAPHORE_TRIGGER,
+            2 | (1 << 24),
+        );
+
+        // 16-byte semaphore release (op=2 release, size=0 sixteen-byte long).
+        push_one(
+            &mut words,
+            0,
+            puller_method::SEMAPHORE_ADDRESS_LOW,
+            sem16_va as u32,
+        );
+        push_one(
+            &mut words,
+            0,
+            puller_method::SEMAPHORE_SEQUENCE,
+            0xBEEF_5678,
+        );
+        push_one(&mut words, 0, puller_method::SEMAPHORE_TRIGGER, 2);
+
+        // Syncpoint increment id=7 (bit 0 = 1 increment, bits [8..32) = id).
+        push_one(&mut words, 0, puller_method::SYNCPOINT_PAYLOAD, 0);
+        push_one(&mut words, 0, puller_method::SYNCPOINT_ACTION, 1 | (7 << 8));
+
+        bus.write_words(pb_va, &words);
+        let entry = make_gpfifo_entry(pb_va, words.len());
+
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let stats = exec
+            .submit_gpfifo(WorkSeq::new(1), &[entry], &mut bus)
+            .unwrap();
+
+        assert_eq!(stats.gpfifo_entries, 1);
+        assert_eq!(stats.pushbuffer_words, words.len() as u64);
+        assert_eq!(stats.i2m_uploads, 2);
+        assert_eq!(stats.semaphore_releases, 2);
+        assert_eq!(stats.syncpoint_increments, 1);
+        assert_eq!(bus.syncpoints.get(&7), Some(&1));
+
+        // Verify linear I2M rows at pitch=16.
+        let lin_mem = bus.read_vec(lin_va, 32);
+        assert_eq!(&lin_mem[0..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&lin_mem[8..16], &[0; 8]);
+        assert_eq!(
+            &lin_mem[16..24],
+            &[0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]
+        );
+
+        // Verify block-linear I2M pixel at (x=4, y=1, z=0) inside 64x8 GOB.
+        let bl_mem = bus.read_vec(bl_va, 512);
+        let off = block_linear_byte_offset(
+            BlockLinearSurfaceDesc {
+                width_bytes: 64,
+                height: 8,
+                depth: 1,
+                block_height_log2: 0,
+                block_depth_log2: 0,
+            },
+            4,
+            1,
+            0,
+        )
+        .unwrap();
+        assert_eq!(&bl_mem[off..off + 4], &0xDEAD_BEEFu32.to_le_bytes());
+
+        // Verify 4B and 16B semaphore releases.
+        assert_eq!(bus.read_vec(sem4_va, 4), 0xCAFE_1234u32.to_le_bytes());
+        let s16 = bus.read_vec(sem16_va, 16);
+        assert_eq!(&s16[0..4], &0xBEEF_5678u32.to_le_bytes());
+        assert_eq!(&s16[4..8], &0u32.to_le_bytes());
+        assert_eq!(&s16[8..16], &0x0123_4567_89AB_CDEFu64.to_le_bytes());
+    }
+
+    #[test]
+    fn dma_copy_linear_pitched_block_linear_3d_remap_clear_and_query() {
+        let mut bus = MockGpuBus::new(0x9988_7766_5544_3322);
+        let pb_va = 0x10_0000u64;
+        let src_va = 0x20_0000u64;
+        let bl_va = 0x30_0000u64;
+        let dst_va = 0x40_0000u64;
+        let clr_va = 0x50_0000u64;
+        let qry_va = 0x60_0000u64;
+        bus.map_region(pb_va, 0x4000);
+        bus.map_region(src_va, 0x4000);
+        bus.map_region(bl_va, 0x1_0000);
+        bus.map_region(dst_va, 0x4000);
+        bus.map_region(clr_va, 0x1000);
+        bus.map_region(qry_va, 0x1000);
+
+        // Seed 4 rows x 8 bytes (2 RGBA pixels/row) at src_va with pitch 16.
+        for row in 0u32..4 {
+            let mut line = [0u8; 8];
+            for (col, slot) in line.iter_mut().enumerate() {
+                *slot = (row * 16 + col as u32) as u8;
+            }
+            bus.write_gpu(GpuVAddr::new(src_va + u64::from(row) * 16), &line)
+                .unwrap();
+        }
+        // Pre-seed clr_va with 0xAA to verify NoWrite preserves existing channel bytes.
+        bus.write_gpu(GpuVAddr::new(clr_va), &[0xAA; 16]).unwrap();
+
+        let mut words = Vec::new();
+        push_one(
+            &mut words,
+            4,
+            puller_method::SET_OBJECT,
+            MaxwellEngineClass::MaxwellDma as u32,
+        );
+
+        // 1. Pitch -> BlockLinear (3D volume depth=4, target layer=2, bh=0, bd=1).
+        push_one(&mut words, 4, dma_reg::OFFSET_IN_HIGH, 0);
+        push_one(&mut words, 4, dma_reg::OFFSET_IN_LOW, src_va as u32);
+        push_one(&mut words, 4, dma_reg::OFFSET_OUT_HIGH, 0);
+        push_one(&mut words, 4, dma_reg::OFFSET_OUT_LOW, bl_va as u32);
+        push_one(&mut words, 4, dma_reg::PITCH_IN, 16);
+        push_one(&mut words, 4, dma_reg::LINE_LENGTH_IN, 8);
+        push_one(&mut words, 4, dma_reg::LINE_COUNT, 4);
+        push_one(&mut words, 4, dma_reg::DST_BLOCK_SIZE, 1 << 8); // bd=1
+        push_one(&mut words, 4, dma_reg::DST_WIDTH, 64);
+        push_one(&mut words, 4, dma_reg::DST_HEIGHT, 8);
+        push_one(&mut words, 4, dma_reg::DST_DEPTH, 4);
+        push_one(&mut words, 4, dma_reg::DST_LAYER, 2);
+        push_one(&mut words, 4, dma_reg::DST_ORIGIN, (2 << 16) | 8); // origin_x=8, origin_y=2
+        // LAUNCH_DMA: transfer=NonPipelined(2), multi_line=1 (bit 9), src_pitch=1 (bit 7), dst_bl=0 (bit 8).
+        push_one(&mut words, 4, dma_reg::LAUNCH_DMA, 2 | (1 << 7) | (1 << 9));
+
+        // 2. BlockLinear -> Pitch with component remap (swap X/Z + ConstA for W, 1B components, 4->4).
+        // dst_x=SrcZ(2), dst_y=SrcY(1), dst_z=SrcX(0), dst_w=ConstA(4), comp_size=0(1B), src=3(4), dst=3(4).
+        let remap_word = 2 | (1 << 4) | (4 << 12) | (3 << 20) | (3 << 24);
+        push_one(&mut words, 4, dma_reg::OFFSET_IN_LOW, bl_va as u32);
+        push_one(&mut words, 4, dma_reg::OFFSET_OUT_LOW, dst_va as u32);
+        push_one(&mut words, 4, dma_reg::PITCH_OUT, 16);
+        push_one(&mut words, 4, dma_reg::LINE_LENGTH_IN, 2); // 2 elements x 4B = 8B
+        push_one(&mut words, 4, dma_reg::LINE_COUNT, 4);
+        push_one(&mut words, 4, dma_reg::SRC_BLOCK_SIZE, 1 << 8);
+        push_one(&mut words, 4, dma_reg::SRC_WIDTH, 16); // 16 elements x 4B = 64B
+        push_one(&mut words, 4, dma_reg::SRC_HEIGHT, 8);
+        push_one(&mut words, 4, dma_reg::SRC_DEPTH, 4);
+        push_one(&mut words, 4, dma_reg::SRC_LAYER, 2);
+        push_one(&mut words, 4, dma_reg::SRC_ORIGIN, (2 << 16) | 2); // x=2 elems (8B), y=2
+        push_one(&mut words, 4, dma_reg::REMAP_CONST_A, 0xFF);
+        push_one(&mut words, 4, dma_reg::REMAP_COMPONENTS, remap_word);
+        // src_bl=0, dst_pitch=1 (bit 8), multi_line=1 (bit 9), remap_enable=1 (bit 10).
+        push_one(
+            &mut words,
+            4,
+            dma_reg::LAUNCH_DMA,
+            2 | (1 << 8) | (1 << 9) | (1 << 10),
+        );
+
+        // 3. DMA constant-fill clear (ConstA, NoWrite, ConstB, ConstA) + 16-byte query report.
+        // dst_x=ConstA(4), dst_y=NoWrite(6), dst_z=ConstB(5), dst_w=ConstA(4), 1B, 4 comps.
+        let clear_remap = 4 | (6 << 4) | (5 << 8) | (4 << 12) | (3 << 20) | (3 << 24);
+        push_one(&mut words, 4, dma_reg::OFFSET_OUT_LOW, clr_va as u32);
+        push_one(&mut words, 4, dma_reg::LINE_LENGTH_IN, 4); // 4 elements x 4B = 16B
+        push_one(&mut words, 4, dma_reg::LINE_COUNT, 1);
+        push_one(&mut words, 4, dma_reg::REMAP_CONST_A, 0x11);
+        push_one(&mut words, 4, dma_reg::REMAP_CONST_B, 0x22);
+        push_one(&mut words, 4, dma_reg::REMAP_COMPONENTS, clear_remap);
+        push_one(&mut words, 4, dma_reg::SEMAPHORE_ADDR_HIGH, 0);
+        push_one(&mut words, 4, dma_reg::SEMAPHORE_ADDR_LOW, qry_va as u32);
+        push_one(&mut words, 4, dma_reg::SEMAPHORE_PAYLOAD, 0x4242_0001);
+        // transfer=2, sem=ReleaseFourWord(2 << 3), remap=1 (bit 10), multi_line=0.
+        push_one(&mut words, 4, dma_reg::LAUNCH_DMA, 2 | (2 << 3) | (1 << 10));
+
+        bus.write_words(pb_va, &words);
+        let entry = make_gpfifo_entry(pb_va, words.len());
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let stats = exec
+            .submit_gpfifo(WorkSeq::new(1), &[entry], &mut bus)
+            .unwrap();
+
+        assert_eq!(stats.dma_copies, 2);
+        assert_eq!(stats.dma_clears, 1);
+        assert_eq!(stats.semaphore_releases, 1);
+
+        // Check remapped rows at dst_va (each 4B pixel [r,g,b,a] -> [b,g,r,0xFF]).
+        for row in 0u32..4 {
+            let got = bus.read_vec(dst_va + u64::from(row) * 16, 8);
+            let b0 = (row * 16) as u8;
+            assert_eq!(
+                got,
+                vec![b0 + 2, b0 + 1, b0, 0xFF, b0 + 6, b0 + 5, b0 + 4, 0xFF]
+            );
+        }
+
+        // Check DMA clear preserved byte 1 (0xAA) via NoWrite and filled ConstA/ConstB.
+        let cleared = bus.read_vec(clr_va, 16);
+        assert_eq!(
+            cleared,
+            vec![
+                0x11, 0xAA, 0x22, 0x11, 0x11, 0xAA, 0x22, 0x11, 0x11, 0xAA, 0x22, 0x11, 0x11, 0xAA,
+                0x22, 0x11
+            ]
+        );
+
+        // Check 16B DMA query report.
+        let qry = bus.read_vec(qry_va, 16);
+        assert_eq!(&qry[0..4], &0x4242_0001u32.to_le_bytes());
+        assert_eq!(&qry[8..16], &0x9988_7766_5544_3322u64.to_le_bytes());
+    }
+
+    #[test]
+    fn inverted_pitch_dma_copy_and_reverse_row_block_linear_roundtrip() {
+        let mut bus = MockGpuBus::new(0);
+        let src_base = 0x10_0000u64;
+        let dst_base = 0x20_0000u64;
+        bus.map_region(src_base, 0x1000);
+        bus.map_region(dst_base, 0x1000);
+
+        // 3 rows of 4 bytes at pitch 16: row 0 = [1..4], row 1 = [5..8], row 2 = [9..12].
+        bus.write_gpu(GpuVAddr::new(src_base), &[1, 2, 3, 4])
+            .unwrap();
+        bus.write_gpu(GpuVAddr::new(src_base + 16), &[5, 6, 7, 8])
+            .unwrap();
+        bus.write_gpu(GpuVAddr::new(src_base + 32), &[9, 10, 11, 12])
+            .unwrap();
+
+        // Copy with negative pitch_out = -16 starting from dst_base + 32 (flips vertically).
+        execute_pitched_copy_signed(
+            &mut bus,
+            SignedPitchedCopy {
+                src_va: GpuVAddr::new(src_base),
+                dst_va: GpuVAddr::new(dst_base + 32),
+                pitch_in: 16,
+                pitch_out: -16,
+                line_length_bytes: 4,
+                line_count: 3,
+            },
+            1024,
+        )
+        .unwrap();
+
+        assert_eq!(bus.read_vec(dst_base, 4), vec![9, 10, 11, 12]);
+        assert_eq!(bus.read_vec(dst_base + 16, 4), vec![5, 6, 7, 8]);
+        assert_eq!(bus.read_vec(dst_base + 32, 4), vec![1, 2, 3, 4]);
+
+        // Block-linear swizzle with reverse_linear_rows=true and origin_z=1 on depth=2 volume.
+        let surf = BlockLinearSurfaceDesc {
+            width_bytes: 64,
+            height: 8,
+            depth: 2,
+            block_height_log2: 0,
+            block_depth_log2: 1,
+        };
+        let footprint = block_linear_footprint_bytes(64, 8, 2, 0, 1).unwrap().get() as usize;
+        let mut tiled = vec![0u8; footprint];
+        let src_lin = vec![
+            10, 11, 12, 13, // row 0 (written to y=2 when reversed)
+            20, 21, 22, 23, // row 1 (written to y=1)
+            30, 31, 32, 33, // row 2 (written to y=0)
+        ];
+        swizzle_subrect(
+            &mut tiled,
+            &src_lin,
+            BlockLinearSubrect {
+                surface: surf,
+                origin_x_bytes: 0,
+                origin_y: 0,
+                origin_z: 1,
+                extent_x_bytes: 4,
+                num_lines: 3,
+                pitch_linear: 4,
+                reverse_linear_rows: true,
+            },
+        )
+        .unwrap();
+
+        let mut unswizzled_normal = vec![0u8; 12];
+        unswizzle_subrect(
+            &mut unswizzled_normal,
+            &tiled,
+            BlockLinearSubrect {
+                surface: surf,
+                origin_x_bytes: 0,
+                origin_y: 0,
+                origin_z: 1,
+                extent_x_bytes: 4,
+                num_lines: 3,
+                pitch_linear: 4,
+                reverse_linear_rows: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            unswizzled_normal,
+            vec![30, 31, 32, 33, 20, 21, 22, 23, 10, 11, 12, 13]
+        );
+    }
+
+    #[test]
+    fn fermi_2d_blit_via_gpfifo_pitch_to_block_linear_and_format_conversion() {
+        let mut bus = MockGpuBus::new(0);
+        let pb_va = 0x10_0000u64;
+        let src_va = 0x20_0000u64;
+        let dst_va = 0x30_0000u64;
+        bus.map_region(pb_va, 0x4000);
+        bus.map_region(src_va, 0x4000);
+        bus.map_region(dst_va, 0x4000);
+
+        // Source: 2x2 A8B8G8R8_UNORM (0xD5, RGBA8) pitch=8.
+        // (0,0)=Red [255,0,0,255], (1,0)=Green [0,255,0,255],
+        // (0,1)=Blue [0,0,255,255], (1,1)=White [255,255,255,255].
+        let src_pixels: [u8; 16] = [
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        bus.write_gpu(GpuVAddr::new(src_va), &src_pixels).unwrap();
+
+        let mut words = Vec::new();
+        push_one(
+            &mut words,
+            2,
+            puller_method::SET_OBJECT,
+            MaxwellEngineClass::Fermi2d as u32,
+        );
+        // Destination: 4x4 A8R8G8B8_UNORM (0xCF, BGRA8) block-linear bh=0, bd=0.
+        push_one(&mut words, 2, fermi2d_reg::DST_BASE, 0xCF);
+        push_one(&mut words, 2, fermi2d_reg::DST_BASE + 1, 0); // block-linear
+        push_one(&mut words, 2, fermi2d_reg::DST_BASE + 2, 0); // bh=0, bd=0
+        push_one(&mut words, 2, fermi2d_reg::DST_BASE + 3, 1); // depth=1
+        push_one(&mut words, 2, fermi2d_reg::DST_BASE + 4, 0); // layer=0
+        push_one(&mut words, 2, fermi2d_reg::DST_BASE + 5, 0); // pitch unused
+        push_one(&mut words, 2, fermi2d_reg::DST_BASE + 6, 4); // width=4
+        push_one(&mut words, 2, fermi2d_reg::DST_BASE + 7, 4); // height=4
+        push_one(&mut words, 2, fermi2d_reg::DST_BASE + 8, 0); // addr_hi
+        push_one(&mut words, 2, fermi2d_reg::DST_BASE + 9, dst_va as u32);
+
+        // Source: 2x2 A8B8G8R8_UNORM (0xD5) pitch-linear pitch=8.
+        push_one(&mut words, 2, fermi2d_reg::SRC_BASE, 0xD5);
+        push_one(&mut words, 2, fermi2d_reg::SRC_BASE + 1, 1); // linear
+        push_one(&mut words, 2, fermi2d_reg::SRC_BASE + 3, 1); // depth=1
+        push_one(&mut words, 2, fermi2d_reg::SRC_BASE + 4, 0); // layer=0
+        push_one(&mut words, 2, fermi2d_reg::SRC_BASE + 5, 8); // pitch=8
+        push_one(&mut words, 2, fermi2d_reg::SRC_BASE + 6, 2); // width=2
+        push_one(&mut words, 2, fermi2d_reg::SRC_BASE + 7, 2); // height=2
+        push_one(&mut words, 2, fermi2d_reg::SRC_BASE + 8, 0);
+        push_one(&mut words, 2, fermi2d_reg::SRC_BASE + 9, src_va as u32);
+
+        // 2x upscale (2x2 -> 4x4) with Point filter: du_dx = 0.5, dv_dy = 0.5.
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::PIXELS_FROM_MEMORY_SAMPLE_MODE,
+            0,
+        );
+        push_one(&mut words, 2, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 0);
+        push_one(&mut words, 2, fermi2d_reg::PIXELS_FROM_MEMORY_DST_Y0, 0);
+        push_one(&mut words, 2, fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH, 4);
+        push_one(&mut words, 2, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, 4);
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_FRAC,
+            0x8000_0000,
+        );
+        push_one(&mut words, 2, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_INT, 0);
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_FRAC,
+            0x8000_0000,
+        );
+        push_one(&mut words, 2, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT, 0);
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_FRAC,
+            0,
+        );
+        push_one(&mut words, 2, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 0);
+        push_one(
+            &mut words,
+            2,
+            fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_FRAC,
+            0,
+        );
+        push_one(&mut words, 2, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0);
+
+        bus.write_words(pb_va, &words);
+        let entry = make_gpfifo_entry(pb_va, words.len());
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let stats = exec
+            .submit_gpfifo(WorkSeq::new(1), &[entry], &mut bus)
+            .unwrap();
+        assert_eq!(stats.blits_2d, 1);
+
+        // Unswizzle 4x4 BGRA8 destination and verify top-left 2x2 is Red in BGRA ([0,0,255,255]).
+        let tiled = bus.read_vec(dst_va, 512);
+        let mut linear = vec![0u8; 4 * 4 * 4];
+        unswizzle_subrect(
+            &mut linear,
+            &tiled,
+            BlockLinearSubrect {
+                surface: BlockLinearSurfaceDesc {
+                    width_bytes: 16,
+                    height: 4,
+                    depth: 1,
+                    block_height_log2: 0,
+                    block_depth_log2: 0,
+                },
+                origin_x_bytes: 0,
+                origin_y: 0,
+                origin_z: 0,
+                extent_x_bytes: 16,
+                num_lines: 4,
+                pitch_linear: 16,
+                reverse_linear_rows: false,
+            },
+        )
+        .unwrap();
+        // (0,0) = Red in BGRA8: [B=0, G=0, R=255, A=255]
+        assert_eq!(&linear[0..4], &[0, 0, 255, 255]);
+        // (2,0) = Green in BGRA8: [B=0, G=255, R=0, A=255]
+        assert_eq!(&linear[8..12], &[0, 255, 0, 255]);
+        // (0,2) = Blue in BGRA8: [B=255, G=0, R=0, A=255]
+        assert_eq!(&linear[32..36], &[255, 0, 0, 255]);
+        // (3,3) = White in BGRA8: [255, 255, 255, 255]
+        assert_eq!(&linear[60..64], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn fermi_2d_blit_bilinear_flipped_rect_and_r5g6b5_format() {
+        let mut bus = MockGpuBus::new(0);
+        let src_va = 0x10_0000u64;
+        let dst_va = 0x20_0000u64;
+        bus.map_region(src_va, 0x1000);
+        bus.map_region(dst_va, 0x1000);
+
+        // 2x1 RGBA8 source: [0,0,0,255] and [255,255,255,255].
+        bus.write_gpu(GpuVAddr::new(src_va), &[0, 0, 0, 255, 255, 255, 255, 255])
+            .unwrap();
+
+        let src = Fermi2dSurface {
+            address: GpuVAddr::new(src_va),
+            format: 0xD5, // A8B8G8R8_UNORM
+            width: 2,
+            height: 1,
+            depth: 1,
+            layer: 0,
+            layout: Fermi2dSurfaceLayout::Linear { pitch: 8 },
+        };
+        let dst = Fermi2dSurface {
+            address: GpuVAddr::new(dst_va),
+            format: 0xD5,
+            width: 1,
+            height: 1,
+            depth: 1,
+            layer: 0,
+            layout: Fermi2dSurfaceLayout::Linear { pitch: 4 },
+        };
+        // Bilinear 2x1 -> 1x1 averages black & white to ~128.
+        execute_blit2d_rect(
+            &mut bus,
+            src,
+            dst,
+            SignedBlitRect {
+                x0: 0,
+                y0: 0,
+                x1: 2,
+                y1: 1,
+            },
+            SignedBlitRect {
+                x0: 0,
+                y0: 0,
+                x1: 1,
+                y1: 1,
+            },
+            Fermi2dFilter::Bilinear,
+            4096,
+        )
+        .unwrap();
+        let avg = bus.read_vec(dst_va, 4);
+        assert_eq!(avg, vec![128, 128, 128, 255]);
+
+        // Flipped horizontal copy (src x0=2 -> x1=0) into R5G6B5 (0xE8) swaps black & white.
+        let dst_565 = Fermi2dSurface {
+            address: GpuVAddr::new(dst_va + 64),
+            format: 0xE8, // R5G6B5
+            width: 2,
+            height: 1,
+            depth: 1,
+            layer: 0,
+            layout: Fermi2dSurfaceLayout::Linear { pitch: 4 },
+        };
+        execute_blit2d_rect(
+            &mut bus,
+            src,
+            dst_565,
+            SignedBlitRect {
+                x0: 2,
+                y0: 0,
+                x1: 0,
+                y1: 1,
+            },
+            SignedBlitRect {
+                x0: 0,
+                y0: 0,
+                x1: 2,
+                y1: 1,
+            },
+            Fermi2dFilter::Point,
+            4096,
+        )
+        .unwrap();
+        let flipped = bus.read_vec(dst_va + 64, 4);
+        assert_eq!(u16::from_le_bytes([flipped[0], flipped[1]]), 0xFFFF);
+        assert_eq!(u16::from_le_bytes([flipped[2], flipped[3]]), 0x0000);
+    }
+
+    #[test]
+    fn fail_closed_on_unmapped_va_unsupported_3d_compute_and_limits() {
+        let mut bus = MockGpuBus::new(0);
+        let pb_va = 0x10_0000u64;
+        bus.map_region(pb_va, 0x1000);
+
+        let mut exec = MaxwellChannelExecutor::new(
+            test_channel(),
+            GpuExecLimits {
+                max_gpfifo_entry_words: 24,
+                max_surface_bytes: 256,
+                ..GpuExecLimits::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Unmapped GPFIFO address fails closed.
+        let unmapped_entry = make_gpfifo_entry(0x99_0000, 2);
+        let err = exec
+            .submit_gpfifo(WorkSeq::new(1), &[unmapped_entry], &mut bus)
+            .unwrap_err();
+        assert!(matches!(err, GpuExecError::UnmappedGpuVa { .. }));
+
+        // 2. Oversized GPFIFO entry exceeds max_gpfifo_entry_words.
+        exec.reset().unwrap();
+        let huge_entry = make_gpfifo_entry(pb_va, 32);
+        let err = exec
+            .submit_gpfifo(WorkSeq::new(2), &[huge_entry], &mut bus)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            GpuExecError::LimitExceeded {
+                field: "max_gpfifo_entry_words",
+                ..
+            }
+        ));
+
+        // 3. Maxwell Compute method fails closed with UnsupportedOp.
+        exec.reset().unwrap();
+        let mut words = Vec::new();
+        push_one(
+            &mut words,
+            1,
+            puller_method::SET_OBJECT,
+            MaxwellEngineClass::MaxwellCompute as u32,
+        );
+        push_one(&mut words, 1, 0x00AF, 1);
+        bus.write_words(pb_va, &words);
+        let err = exec
+            .submit_gpfifo(
+                WorkSeq::new(3),
+                &[make_gpfifo_entry(pb_va, words.len())],
+                &mut bus,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            GpuExecError::UnsupportedOp {
+                op: "maxwell_compute"
+            }
+        );
+
+        // 4. Maxwell 3D ClearSurface fails closed with UnsupportedOp.
+        exec.reset().unwrap();
+        let mut w3d = Vec::new();
+        push_one(
+            &mut w3d,
+            0,
+            puller_method::SET_OBJECT,
+            MaxwellEngineClass::Maxwell3d as u32,
+        );
+        // Configure RT[0] (linear 4x4 RGBA8) and trigger CLEAR_SURFACE.
+        push_one(&mut w3d, 0, maxwell3d_reg::RT_BASE, 0);
+        push_one(&mut w3d, 0, maxwell3d_reg::RT_BASE + 1, 0x10_0000);
+        push_one(&mut w3d, 0, maxwell3d_reg::RT_BASE + 2, 16); // pitch
+        push_one(&mut w3d, 0, maxwell3d_reg::RT_BASE + 3, 4); // height
+        push_one(&mut w3d, 0, maxwell3d_reg::RT_BASE + 4, 0xD5); // RGBA8
+        push_one(&mut w3d, 0, maxwell3d_reg::RT_BASE + 5, 1 << 4); // linear
+        push_one(&mut w3d, 0, maxwell3d_reg::RT_BASE + 6, 1); // layers=1
+        push_one(&mut w3d, 0, maxwell3d_reg::CLEAR_SURFACE, 0x3C); // RGBA mask
+        bus.write_words(pb_va, &w3d);
+        let err = exec
+            .submit_gpfifo(
+                WorkSeq::new(4),
+                &[make_gpfifo_entry(pb_va, w3d.len())],
+                &mut bus,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_clear_surface"
+            }
+        );
+
+        // 5. Invalid limits rejected at construction.
+        assert!(matches!(
+            MaxwellChannelExecutor::new(
+                test_channel(),
+                GpuExecLimits {
+                    max_surface_bytes: 0,
+                    ..GpuExecLimits::default()
+                }
+            ),
+            Err(GpuExecError::InvalidSurface(_))
+        ));
+        assert!(matches!(
+            MaxwellChannelExecutor::new(
+                test_channel(),
+                GpuExecLimits {
+                    max_gpfifo_entry_words: 0,
+                    ..GpuExecLimits::default()
+                }
+            ),
+            Err(GpuExecError::InvalidSurface(_))
+        ));
+
+        // 6. Display formatting covers all GpuExecError variants.
+        for err in [
+            GpuExecError::UnmappedGpuVa {
+                gpu_va: GpuVAddr::new(0x1000),
+                len: ByteLen::new(16),
+            },
+            GpuExecError::UnsupportedOp { op: "test_op" },
+            GpuExecError::InvalidSurface("bad_surf"),
+            GpuExecError::LimitExceeded {
+                field: "cap",
+                actual: 10,
+                limit: 5,
+            },
+        ] {
+            assert_ne!(err.to_string(), "");
+        }
+    }
+
+    #[test]
+    fn block_linear_offset_multi_gob_multi_slice_and_bounds() {
+        // Multi-GOB X (>64 B), multi-GOB Y (>=16 rows, bh=1 -> 16 rows/block), multi-slice Z (depth=4, bd=1).
+        let surf = BlockLinearSurfaceDesc {
+            width_bytes: 128,
+            height: 32,
+            depth: 4,
+            block_height_log2: 1,
+            block_depth_log2: 1,
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for z in [0u32, 1, 2, 3] {
+            for y in [0u32, 1, 2, 7, 8, 15, 16, 31] {
+                for x in [0u32, 1, 15, 16, 31, 32, 63, 64, 127] {
+                    let off = block_linear_byte_offset(surf, x, y, z).unwrap();
+                    assert!(seen.insert(off), "duplicate offset {off} at ({x},{y},{z})");
+                }
+            }
+        }
+        // Specific intra-GOB bit positions: x=16 -> bit 5 (32), x=32 -> bit 8 (256), y=1 -> bit 4 (16), y=2 -> bit 6 (64).
+        let s1 = BlockLinearSurfaceDesc {
+            width_bytes: 64,
+            height: 8,
+            depth: 1,
+            block_height_log2: 0,
+            block_depth_log2: 0,
+        };
+        assert_eq!(block_linear_byte_offset(s1, 0, 0, 0).unwrap(), 0);
+        assert_eq!(block_linear_byte_offset(s1, 16, 0, 0).unwrap(), 32);
+        assert_eq!(block_linear_byte_offset(s1, 32, 0, 0).unwrap(), 256);
+        assert_eq!(block_linear_byte_offset(s1, 0, 1, 0).unwrap(), 16);
+        assert_eq!(block_linear_byte_offset(s1, 0, 2, 0).unwrap(), 64);
+
+        // Bounds and invalid parameter rejections.
+        assert!(block_linear_byte_offset(s1, 64, 0, 0).is_err());
+        assert!(block_linear_byte_offset(s1, 0, 8, 0).is_err());
+        assert!(block_linear_byte_offset(s1, 0, 0, 1).is_err());
+        assert!(
+            block_linear_byte_offset(
+                BlockLinearSurfaceDesc {
+                    width_bytes: 0,
+                    ..s1
+                },
+                0,
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            block_linear_byte_offset(
+                BlockLinearSurfaceDesc {
+                    block_height_log2: 6,
+                    ..s1
+                },
+                0,
+                0,
+                0
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn fermi_2d_all_pixel_formats_roundtrip_and_2d_bilinear_and_raw_fast_path() {
+        let mut bus = MockGpuBus::new(0);
+        let src_va = 0x10_0000u64;
+        let mid_va = 0x20_0000u64;
+        let dst_va = 0x30_0000u64;
+        bus.map_region(src_va, 0x4000);
+        bus.map_region(mid_va, 0x4000);
+        bus.map_region(dst_va, 0x4000);
+
+        // Seed 1x1 RGBA8 pixel: [R=255, G=0, B=0, A=255].
+        bus.write_gpu(GpuVAddr::new(src_va), &[255, 0, 0, 255])
+            .unwrap();
+        let make_surf = |va: u64, fmt: u32, w: u32, h: u32| -> Fermi2dSurface {
+            let bpp = crate::maxwell::render_target_format_bpp(fmt).unwrap();
+            Fermi2dSurface {
+                address: GpuVAddr::new(va),
+                format: fmt,
+                width: w,
+                height: h,
+                depth: 1,
+                layer: 0,
+                layout: Fermi2dSurfaceLayout::Linear { pitch: w * bpp },
+            }
+        };
+        let r1 = SignedBlitRect {
+            x0: 0,
+            y0: 0,
+            x1: 1,
+            y1: 1,
+        };
+
+        // Round-trip RGBA8 (0xD5) -> fmt -> RGBA8 (0xD5) for every supported format.
+        for fmt in [
+            0xCF, 0xE6, 0xD5, 0xF9, 0xE8, 0xE9, 0xF8, 0xF3, 0xEA, 0xEE, 0xDA, 0xC6, 0xE5, 0xCB,
+            0xC0, 0xC3,
+        ] {
+            execute_blit2d_rect(
+                &mut bus,
+                make_surf(src_va, 0xD5, 1, 1),
+                make_surf(mid_va, fmt, 1, 1),
+                r1,
+                r1,
+                Fermi2dFilter::Point,
+                4096,
+            )
+            .unwrap();
+            execute_blit2d_rect(
+                &mut bus,
+                make_surf(mid_va, fmt, 1, 1),
+                make_surf(dst_va, 0xD5, 1, 1),
+                r1,
+                r1,
+                Fermi2dFilter::Point,
+                4096,
+            )
+            .unwrap();
+            let px = bus.read_vec(dst_va, 4);
+            assert_eq!(px[0], 255, "red channel lost for format 0x{fmt:02x}");
+            assert_eq!(px[3], 255, "alpha channel lost for format 0x{fmt:02x}");
+        }
+
+        // Raw-copy fast path (same format + Point) with flipped Y destination rect.
+        let src_2x2 = [
+            10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160,
+        ];
+        bus.write_gpu(GpuVAddr::new(src_va), &src_2x2).unwrap();
+        execute_blit2d_rect(
+            &mut bus,
+            make_surf(src_va, 0xD5, 2, 2),
+            make_surf(dst_va, 0xD5, 2, 2),
+            SignedBlitRect {
+                x0: 0,
+                y0: 0,
+                x1: 2,
+                y1: 2,
+            },
+            SignedBlitRect {
+                x0: 0,
+                y0: 2,
+                x1: 2,
+                y1: 0,
+            },
+            Fermi2dFilter::Point,
+            4096,
+        )
+        .unwrap();
+        let flipped_y = bus.read_vec(dst_va, 16);
+        assert_eq!(&flipped_y[0..8], &src_2x2[8..16]);
+        assert_eq!(&flipped_y[8..16], &src_2x2[0..8]);
+
+        // 2x2 -> 1x1 bilinear average in both X and Y.
+        bus.write_gpu(
+            GpuVAddr::new(src_va),
+            &[
+                0, 0, 0, 255, 100, 0, 0, 255, 0, 200, 0, 255, 100, 200, 0, 255,
+            ],
+        )
+        .unwrap();
+        execute_blit2d_rect(
+            &mut bus,
+            make_surf(src_va, 0xD5, 2, 2),
+            make_surf(dst_va, 0xD5, 1, 1),
+            SignedBlitRect {
+                x0: 0,
+                y0: 0,
+                x1: 2,
+                y1: 2,
+            },
+            r1,
+            Fermi2dFilter::Bilinear,
+            4096,
+        )
+        .unwrap();
+        assert_eq!(bus.read_vec(dst_va, 4), vec![50, 100, 0, 255]);
+
+        // Error cases: empty rect, OOB rect, unsupported format.
+        assert!(
+            execute_blit2d_rect(
+                &mut bus,
+                make_surf(src_va, 0xD5, 2, 2),
+                make_surf(dst_va, 0xD5, 2, 2),
+                SignedBlitRect {
+                    x0: 1,
+                    y0: 0,
+                    x1: 1,
+                    y1: 2,
+                },
+                r1,
+                Fermi2dFilter::Point,
+                4096,
+            )
+            .is_err()
+        );
+        assert!(
+            execute_blit2d_rect(
+                &mut bus,
+                make_surf(src_va, 0xD5, 2, 2),
+                make_surf(dst_va, 0xD5, 2, 2),
+                SignedBlitRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: 3,
+                    y1: 2,
+                },
+                r1,
+                Fermi2dFilter::Point,
+                4096,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn maxwell3d_inline_upload_syncpoint_semaphore_and_dma_linear1d_copy() {
+        let mut bus = MockGpuBus::new(0x55AA_1122_3344_5566);
+        let pb_va = 0x10_0000u64;
+        let src_va = 0x20_0000u64;
+        let dst_va = 0x30_0000u64;
+        let sem_va = 0x40_0000u64;
+        bus.map_region(pb_va, 0x4000);
+        bus.map_region(src_va, 0x1000);
+        bus.map_region(dst_va, 0x1000);
+        bus.map_region(sem_va, 0x1000);
+
+        bus.write_gpu(GpuVAddr::new(src_va), &[1, 2, 3, 4, 5, 6, 7, 8])
+            .unwrap();
+
+        let mut words = Vec::new();
+        // Bind subch 0 = Maxwell3d, subch 4 = MaxwellDma.
+        push_one(
+            &mut words,
+            0,
+            puller_method::SET_OBJECT,
+            MaxwellEngineClass::Maxwell3d as u32,
+        );
+        push_one(
+            &mut words,
+            4,
+            puller_method::SET_OBJECT,
+            MaxwellEngineClass::MaxwellDma as u32,
+        );
+        // Maxwell3d barrier + syncpoint id=12 + 4B semaphore release.
+        push_one(&mut words, 0, maxwell3d_reg::WAIT_FOR_IDLE, 0);
+        push_one(&mut words, 0, maxwell3d_reg::SYNC_INFO, 0x000C | (1 << 16));
+        push_one(&mut words, 0, maxwell3d_reg::REPORT_SEMAPHORE_BASE, 0);
+        push_one(
+            &mut words,
+            0,
+            maxwell3d_reg::REPORT_SEMAPHORE_BASE + 1,
+            sem_va as u32,
+        );
+        push_one(
+            &mut words,
+            0,
+            maxwell3d_reg::REPORT_SEMAPHORE_BASE + 2,
+            0x7788_99AA,
+        );
+        // operation=0 (Release), short_query=1 (bit 28) => 4-byte release.
+        push_one(
+            &mut words,
+            0,
+            maxwell3d_reg::REPORT_SEMAPHORE_QUERY,
+            1 << 28,
+        );
+
+        // DMA 1D linear copy (8 bytes).
+        push_one(&mut words, 4, dma_reg::OFFSET_IN_HIGH, 0);
+        push_one(&mut words, 4, dma_reg::OFFSET_IN_LOW, src_va as u32);
+        push_one(&mut words, 4, dma_reg::OFFSET_OUT_HIGH, 0);
+        push_one(&mut words, 4, dma_reg::OFFSET_OUT_LOW, dst_va as u32);
+        push_one(&mut words, 4, dma_reg::LINE_LENGTH_IN, 8);
+        push_one(&mut words, 4, dma_reg::LINE_COUNT, 1);
+        push_one(&mut words, 4, dma_reg::LAUNCH_DMA, 2);
+
+        bus.write_words(pb_va, &words);
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let stats = exec
+            .submit_gpfifo(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(pb_va, words.len())],
+                &mut bus,
+            )
+            .unwrap();
+
+        assert_eq!(stats.syncpoint_increments, 1);
+        assert_eq!(stats.semaphore_releases, 1);
+        assert_eq!(stats.dma_copies, 1);
+        assert_eq!(bus.syncpoints.get(&12), Some(&1));
+        assert_eq!(bus.read_vec(sem_va, 4), 0x7788_99AAu32.to_le_bytes());
+        assert_eq!(bus.read_vec(dst_va, 8), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(exec.puller().counters().gpfifo_entries_processed >= 1);
+        assert_eq!(exec.fermi_2d().regs().read(fermi2d_reg::DST_BASE + 3), 1);
+        assert_eq!(
+            exec.maxwell_3d().regs().read(maxwell3d_reg::SYNC_INFO),
+            0x000C | (1 << 16)
+        );
+    }
+
+    #[test]
+    fn mutant_killers_bounds_caps_reset_formats_and_remap_nowrite() {
+        assert_eq!(super::DEFAULT_MAX_SURFACE_BYTES, 32 * 1024 * 1024);
+
+        // 1. block_linear_byte_offset exact log2=5 valid, log2=6 invalid, height/depth == 0 invalid.
+        let max_bl = BlockLinearSurfaceDesc {
+            width_bytes: 64,
+            height: 8,
+            depth: 1,
+            block_height_log2: 5,
+            block_depth_log2: 5,
+        };
+        assert_eq!(block_linear_byte_offset(max_bl, 0, 0, 0).unwrap(), 0);
+        assert!(
+            block_linear_byte_offset(
+                BlockLinearSurfaceDesc {
+                    block_depth_log2: 6,
+                    ..max_bl
+                },
+                0,
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            block_linear_byte_offset(
+                BlockLinearSurfaceDesc {
+                    height: 0,
+                    ..max_bl
+                },
+                0,
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            block_linear_byte_offset(BlockLinearSurfaceDesc { depth: 0, ..max_bl }, 0, 0, 0)
+                .is_err()
+        );
+
+        // 2. swizzle_subrect empty extent_x/num_lines early Ok, pitch < extent Err, pitch > extent Ok.
+        let s64 = BlockLinearSurfaceDesc {
+            width_bytes: 64,
+            height: 8,
+            depth: 1,
+            block_height_log2: 0,
+            block_depth_log2: 0,
+        };
+        let mut tiled = vec![0u8; 512];
+        swizzle_subrect(
+            &mut tiled,
+            &[],
+            BlockLinearSubrect {
+                surface: s64,
+                origin_x_bytes: 0,
+                origin_y: 0,
+                origin_z: 0,
+                extent_x_bytes: 0,
+                num_lines: 1,
+                pitch_linear: 0,
+                reverse_linear_rows: false,
+            },
+        )
+        .unwrap();
+        swizzle_subrect(
+            &mut tiled,
+            &[],
+            BlockLinearSubrect {
+                surface: s64,
+                origin_x_bytes: 0,
+                origin_y: 0,
+                origin_z: 0,
+                extent_x_bytes: 4,
+                num_lines: 0,
+                pitch_linear: 0, // pitch < extent_x_bytes is ignored when num_lines == 0
+                reverse_linear_rows: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            swizzle_subrect(
+                &mut tiled,
+                &[1, 2, 3, 4],
+                BlockLinearSubrect {
+                    surface: s64,
+                    origin_x_bytes: 0,
+                    origin_y: 0,
+                    origin_z: 0,
+                    extent_x_bytes: 4,
+                    num_lines: 1,
+                    pitch_linear: 2,
+                    reverse_linear_rows: false,
+                },
+            )
+            .is_err()
+        );
+        swizzle_subrect(
+            &mut tiled,
+            &[1, 2, 3, 4, 0, 0, 0, 0],
+            BlockLinearSubrect {
+                surface: s64,
+                origin_x_bytes: 0,
+                origin_y: 0,
+                origin_z: 0,
+                extent_x_bytes: 4,
+                num_lines: 1,
+                pitch_linear: 8,
+                reverse_linear_rows: false,
+            },
+        )
+        .unwrap();
+
+        // 3. execute_pitched_copy_signed empty early returns and exact max_surface_bytes cap.
+        let mut bus = MockGpuBus::new(0);
+        let src_va = 0x10_0000u64;
+        let dst_va = 0x20_0000u64;
+        let pb_va = 0x30_0000u64;
+        bus.map_region(src_va, 0x1000);
+        bus.map_region(dst_va, 0x1000);
+        bus.map_region(pb_va, 0x1000);
+
+        execute_pitched_copy_signed(
+            &mut bus,
+            SignedPitchedCopy {
+                src_va: GpuVAddr::new(src_va),
+                dst_va: GpuVAddr::new(dst_va),
+                pitch_in: 4,
+                pitch_out: 4,
+                line_length_bytes: 0,
+                line_count: 1,
+            },
+            4,
+        )
+        .unwrap();
+        execute_pitched_copy_signed(
+            &mut bus,
+            SignedPitchedCopy {
+                src_va: GpuVAddr::new(src_va),
+                dst_va: GpuVAddr::new(dst_va),
+                pitch_in: 4,
+                pitch_out: 4,
+                line_length_bytes: 1000, // exceeds max_surface_bytes, ignored when line_count == 0
+                line_count: 0,
+            },
+            4,
+        )
+        .unwrap();
+        execute_pitched_copy_signed(
+            &mut bus,
+            SignedPitchedCopy {
+                src_va: GpuVAddr::new(src_va),
+                dst_va: GpuVAddr::new(dst_va),
+                pitch_in: 4,
+                pitch_out: 4,
+                line_length_bytes: 4,
+                line_count: 1,
+            },
+            4,
+        )
+        .unwrap();
+        assert!(matches!(
+            execute_pitched_copy_signed(
+                &mut bus,
+                SignedPitchedCopy {
+                    src_va: GpuVAddr::new(src_va),
+                    dst_va: GpuVAddr::new(dst_va),
+                    pitch_in: 8,
+                    pitch_out: 8,
+                    line_length_bytes: 5,
+                    line_count: 1,
+                },
+                4,
+            ),
+            Err(GpuExecError::LimitExceeded { .. })
+        ));
+
+        // 4. MaxwellChannelExecutor::reset clears subchannel bindings; exact max_gpfifo_entry_words
+        //    and max_surface_bytes boundaries succeed; +1 fails; 3D ReportOnly (op=2) succeeds &
+        //    Acquire (op=1) fails closed; DMA copy & clear with all-NoWrite preserve dst bytes.
+        let mut exec = MaxwellChannelExecutor::new(
+            test_channel(),
+            GpuExecLimits {
+                max_gpfifo_entry_words: 16,
+                max_surface_bytes: 8,
+                ..GpuExecLimits::default()
+            },
+        )
+        .unwrap();
+
+        bus.write_gpu(GpuVAddr::new(dst_va), &[0x77; 8]).unwrap();
+        // Bind subch 4 = DMA, copy 8 bytes (exact max_surface_bytes=8) with 1-comp NoWrite remap!
+        let mut w_dma = Vec::new();
+        push_one(
+            &mut w_dma,
+            4,
+            puller_method::SET_OBJECT,
+            MaxwellEngineClass::MaxwellDma as u32,
+        );
+        push_one(&mut w_dma, 4, dma_reg::OFFSET_IN_HIGH, 0);
+        push_one(&mut w_dma, 4, dma_reg::OFFSET_IN_LOW, src_va as u32);
+        push_one(&mut w_dma, 4, dma_reg::OFFSET_OUT_HIGH, 0);
+        push_one(&mut w_dma, 4, dma_reg::OFFSET_OUT_LOW, dst_va as u32);
+        push_one(&mut w_dma, 4, dma_reg::LINE_LENGTH_IN, 8);
+        push_one(&mut w_dma, 4, dma_reg::LINE_COUNT, 1);
+        // dst_x=NoWrite(6), comp_size=0(1B), src_comps=0(1), dst_comps=0(1) -> all-NoWrite!
+        push_one(&mut w_dma, 4, dma_reg::REMAP_COMPONENTS, 6);
+        bus.write_words(pb_va, &w_dma);
+        // Exact max_gpfifo_entry_words=16 boundary!
+        assert_eq!(w_dma.len(), 16);
+        exec.submit_gpfifo(WorkSeq::new(1), &[make_gpfifo_entry(pb_va, 16)], &mut bus)
+            .unwrap();
+        // Now launch DMA copy (remap_enable=1) and DMA clear (all-NoWrite) on dst_va.
+        let mut w_launch = Vec::new();
+        push_one(&mut w_launch, 4, dma_reg::LAUNCH_DMA, 2 | (1 << 10));
+        bus.write_words(pb_va, &w_launch);
+        exec.submit_gpfifo(
+            WorkSeq::new(2),
+            &[make_gpfifo_entry(pb_va, w_launch.len())],
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!(bus.read_vec(dst_va, 8), vec![0x77; 8]);
+
+        // Also test DMA copy with NoWrite + SrcX (src_comps=2, dst_comps=1, dst_x=NoWrite(6)) -> dst preserved.
+        let mut w_copy_nw = Vec::new();
+        push_one(&mut w_copy_nw, 4, dma_reg::LINE_LENGTH_IN, 4);
+        // dst_x=NoWrite(6), dst_y=SrcX(0), comp_size=0(1B), src=0(1), dst=1(2) => 8 bytes dst.
+        push_one(&mut w_copy_nw, 4, dma_reg::REMAP_COMPONENTS, 6 | (1 << 24));
+        push_one(&mut w_copy_nw, 4, dma_reg::LAUNCH_DMA, 2 | (1 << 10));
+        bus.write_gpu(GpuVAddr::new(src_va), &[0x11, 0x22, 0x33, 0x44])
+            .unwrap();
+        bus.write_words(pb_va, &w_copy_nw);
+        exec.submit_gpfifo(
+            WorkSeq::new(3),
+            &[make_gpfifo_entry(pb_va, w_copy_nw.len())],
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!(
+            bus.read_vec(dst_va, 8),
+            vec![0x77, 0x11, 0x77, 0x22, 0x77, 0x33, 0x77, 0x44]
+        );
+
+        // DMA copy with remap and NO NoWrite must NOT read dst_va.
+        bus.read_addrs.clear();
+        let mut w_copy_full = Vec::new();
+        push_one(&mut w_copy_full, 4, dma_reg::LINE_LENGTH_IN, 4);
+        // dst_x=SrcX(0), dst_y=ConstA(4), comp_size=0(1B), src=0(1), dst=1(2) -> no NoWrite!
+        push_one(
+            &mut w_copy_full,
+            4,
+            dma_reg::REMAP_COMPONENTS,
+            (4 << 4) | (1 << 24),
+        );
+        push_one(&mut w_copy_full, 4, dma_reg::REMAP_CONST_A, 0x99);
+        push_one(&mut w_copy_full, 4, dma_reg::LAUNCH_DMA, 2 | (1 << 10));
+        bus.write_words(pb_va, &w_copy_full);
+        exec.submit_gpfifo(
+            WorkSeq::new(3),
+            &[make_gpfifo_entry(pb_va, w_copy_full.len())],
+            &mut bus,
+        )
+        .unwrap();
+        assert!(!bus.read_addrs.contains(&dst_va));
+        assert_eq!(
+            bus.read_vec(dst_va, 8),
+            vec![0x11, 0x99, 0x22, 0x99, 0x33, 0x99, 0x44, 0x99]
+        );
+
+        // Exceed max_surface_bytes (9 > 8) fails closed with LimitExceeded.
+        let mut w_over = Vec::new();
+        push_one(&mut w_over, 4, dma_reg::LINE_LENGTH_IN, 9);
+        push_one(&mut w_over, 4, dma_reg::LAUNCH_DMA, 2);
+        bus.write_words(pb_va, &w_over);
+        assert!(matches!(
+            exec.submit_gpfifo(
+                WorkSeq::new(4),
+                &[make_gpfifo_entry(pb_va, w_over.len())],
+                &mut bus,
+            ),
+            Err(GpuExecError::LimitExceeded { .. })
+        ));
+
+        // Reset clears bound subchannel 4!
+        assert!(exec.puller().subchannel_class(4).unwrap().is_some());
+        exec.reset().unwrap();
+        assert!(exec.puller().subchannel_class(4).unwrap().is_none());
+
+        // Maxwell3d SemaphoreReport: op=2 (ReportOnly) succeeds, op=1 (Acquire) fails closed.
+        let mut w_sem = Vec::new();
+        push_one(
+            &mut w_sem,
+            0,
+            puller_method::SET_OBJECT,
+            MaxwellEngineClass::Maxwell3d as u32,
+        );
+        push_one(&mut w_sem, 0, maxwell3d_reg::REPORT_SEMAPHORE_BASE, 0);
+        push_one(
+            &mut w_sem,
+            0,
+            maxwell3d_reg::REPORT_SEMAPHORE_BASE + 1,
+            dst_va as u32,
+        );
+        push_one(
+            &mut w_sem,
+            0,
+            maxwell3d_reg::REPORT_SEMAPHORE_BASE + 2,
+            0xABCD_0123,
+        );
+        push_one(
+            &mut w_sem,
+            0,
+            maxwell3d_reg::REPORT_SEMAPHORE_QUERY,
+            2 | (1 << 28),
+        );
+        bus.write_words(pb_va, &w_sem);
+        exec.submit_gpfifo(
+            WorkSeq::new(5),
+            &[make_gpfifo_entry(pb_va, w_sem.len())],
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!(bus.read_vec(dst_va, 4), 0xABCD_0123u32.to_le_bytes());
+
+        let mut w_acq = Vec::new();
+        push_one(
+            &mut w_acq,
+            0,
+            maxwell3d_reg::REPORT_SEMAPHORE_QUERY,
+            1 | (1 << 28),
+        );
+        bus.write_words(pb_va, &w_acq);
+        assert_eq!(
+            exec.submit_gpfifo(
+                WorkSeq::new(6),
+                &[make_gpfifo_entry(pb_va, w_acq.len())],
+                &mut bus,
+            )
+            .unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_semaphore_non_release"
+            }
+        );
+    }
+
+    #[test]
+    fn mutant_killers_fermi2d_formats_midtones_bilinear_flipped_and_caps() {
+        let mut bus = MockGpuBus::new(0);
+        let src_va = 0x10_0000u64;
+        let mid_va = 0x20_0000u64;
+        let dst_va = 0x30_0000u64;
+        bus.map_region(src_va, 0x4000);
+        bus.map_region(mid_va, 0x4000);
+        bus.map_region(dst_va, 0x4000);
+
+        let make_surf = |va: u64, fmt: u32, w: u32, h: u32, pitch: u32| -> Fermi2dSurface {
+            Fermi2dSurface {
+                address: GpuVAddr::new(va),
+                format: fmt,
+                width: w,
+                height: h,
+                depth: 1,
+                layer: 0,
+                layout: Fermi2dSurfaceLayout::Linear { pitch },
+            }
+        };
+        let r1 = SignedBlitRect {
+            x0: 0,
+            y0: 0,
+            x1: 1,
+            y1: 1,
+        };
+
+        // Distinct non-0/non-255 mid-tone pixel [R=132, G=84, B=204, A=0] & [R=132, G=84, B=204, A=172].
+        let check_close = |got: u8, exp: u8, tol: u8, label: &str| {
+            assert!(
+                got.abs_diff(exp) <= tol,
+                "{label}: got={got}, exp={exp}, tol={tol}"
+            );
+        };
+        // Full 4-channel formats (preserve R, G, B, A).
+        bus.write_gpu(GpuVAddr::new(src_va), &[132, 84, 204, 172])
+            .unwrap();
+        for (fmt, tol) in [(0xCF, 0), (0xD5, 0), (0xC6, 1), (0xC0, 1)] {
+            let bpp = crate::maxwell::render_target_format_bpp(fmt).unwrap();
+            execute_blit2d_rect(
+                &mut bus,
+                make_surf(src_va, 0xD5, 1, 1, 4),
+                make_surf(mid_va, fmt, 1, 1, bpp),
+                r1,
+                r1,
+                Fermi2dFilter::Point,
+                4096,
+            )
+            .unwrap();
+            execute_blit2d_rect(
+                &mut bus,
+                make_surf(mid_va, fmt, 1, 1, bpp),
+                make_surf(dst_va, 0xD5, 1, 1, 4),
+                r1,
+                r1,
+                Fermi2dFilter::Point,
+                4096,
+            )
+            .unwrap();
+            let px = bus.read_vec(dst_va, 4);
+            check_close(px[0], 132, tol, "R");
+            check_close(px[1], 84, tol, "G");
+            check_close(px[2], 204, tol, "B");
+            check_close(px[3], 172, tol, "A");
+        }
+
+        // X-alpha / RGB-only formats (force alpha=255 even when source alpha=0).
+        bus.write_gpu(GpuVAddr::new(src_va), &[132, 84, 204, 0])
+            .unwrap();
+        for (fmt, tol) in [(0xE6, 0), (0xF9, 0), (0xE8, 9), (0xF8, 9), (0xC3, 1)] {
+            let bpp = crate::maxwell::render_target_format_bpp(fmt).unwrap();
+            execute_blit2d_rect(
+                &mut bus,
+                make_surf(src_va, 0xD5, 1, 1, 4),
+                make_surf(mid_va, fmt, 1, 1, bpp),
+                r1,
+                r1,
+                Fermi2dFilter::Point,
+                4096,
+            )
+            .unwrap();
+            execute_blit2d_rect(
+                &mut bus,
+                make_surf(mid_va, fmt, 1, 1, bpp),
+                make_surf(dst_va, 0xD5, 1, 1, 4),
+                r1,
+                r1,
+                Fermi2dFilter::Point,
+                4096,
+            )
+            .unwrap();
+            let px = bus.read_vec(dst_va, 4);
+            check_close(px[0], 132, tol, "R");
+            check_close(px[1], 84, tol, "G");
+            check_close(px[2], 204, tol, "B");
+            assert_eq!(px[3], 255, "X-format 0x{fmt:02x} must decode alpha=255");
+        }
+
+        // A1R5G5B5 (0xE9): preserves 0 alpha when A=0 and 255 alpha when A=255.
+        execute_blit2d_rect(
+            &mut bus,
+            make_surf(src_va, 0xD5, 1, 1, 4),
+            make_surf(mid_va, 0xE9, 1, 1, 2),
+            r1,
+            r1,
+            Fermi2dFilter::Point,
+            4096,
+        )
+        .unwrap();
+        execute_blit2d_rect(
+            &mut bus,
+            make_surf(mid_va, 0xE9, 1, 1, 2),
+            make_surf(dst_va, 0xD5, 1, 1, 4),
+            r1,
+            r1,
+            Fermi2dFilter::Point,
+            4096,
+        )
+        .unwrap();
+        let a1_px = bus.read_vec(dst_va, 4);
+        check_close(a1_px[0], 132, 9, "A1 R");
+        check_close(a1_px[1], 84, 9, "A1 G");
+        check_close(a1_px[2], 204, 9, "A1 B");
+        assert_eq!(a1_px[3], 0);
+
+        // R-only & RG-only formats with mid-tone R=132, G=84.
+        for (fmt, has_g) in [
+            (0xF3, false),
+            (0xEE, false),
+            (0xE5, false),
+            (0xEA, true),
+            (0xDA, true),
+            (0xCB, true),
+        ] {
+            let bpp = crate::maxwell::render_target_format_bpp(fmt).unwrap();
+            execute_blit2d_rect(
+                &mut bus,
+                make_surf(src_va, 0xD5, 1, 1, 4),
+                make_surf(mid_va, fmt, 1, 1, bpp),
+                r1,
+                r1,
+                Fermi2dFilter::Point,
+                4096,
+            )
+            .unwrap();
+            execute_blit2d_rect(
+                &mut bus,
+                make_surf(mid_va, fmt, 1, 1, bpp),
+                make_surf(dst_va, 0xD5, 1, 1, 4),
+                r1,
+                r1,
+                Fermi2dFilter::Point,
+                4096,
+            )
+            .unwrap();
+            let px = bus.read_vec(dst_va, 4);
+            check_close(px[0], 132, 1, "R");
+            check_close(px[1], if has_g { 84 } else { 0 }, 1, "G");
+        }
+
+        // 2x2 non-zero top/bot bilinear (kills lerp_channel `bot - top` -> `bot + top`) AND
+        // 2x2 -> 2x2 bilinear identity (kills `coord_u - 0.5` / `coord_v - 0.5` -> `+ 0.5`),
+        // plus non-zero src_rect.y0=1, flipped dst_rect X (x0=2->x1=0), and pitch > row_bytes!
+        let quad = [
+            40, 60, 80, 255, 80, 100, 120, 255, 120, 140, 160, 255, 200, 220, 240, 255,
+        ];
+        bus.write_gpu(GpuVAddr::new(src_va), &quad[0..8]).unwrap();
+        bus.write_gpu(GpuVAddr::new(src_va + 16), &quad[8..16])
+            .unwrap();
+        // 2x2 -> 1x1 bilinear with pitch=16 (> row_bytes=8).
+        execute_blit2d_rect(
+            &mut bus,
+            make_surf(src_va, 0xD5, 2, 2, 16),
+            make_surf(dst_va, 0xD5, 1, 1, 8),
+            SignedBlitRect {
+                x0: 0,
+                y0: 0,
+                x1: 2,
+                y1: 2,
+            },
+            r1,
+            Fermi2dFilter::Bilinear,
+            16, // exact cap for 2x2x4=16 bytes!
+        )
+        .unwrap();
+        // Average of (40,80,120,200)=110, (60,100,140,220)=130, (80,120,160,240)=150.
+        assert_eq!(bus.read_vec(dst_va, 4), vec![110, 130, 150, 255]);
+
+        // Cap 15 < 16 fails with LimitExceeded.
+        assert!(matches!(
+            execute_blit2d_rect(
+                &mut bus,
+                make_surf(src_va, 0xD5, 2, 2, 16),
+                make_surf(dst_va, 0xD5, 1, 1, 8),
+                SignedBlitRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: 2,
+                    y1: 2,
+                },
+                r1,
+                Fermi2dFilter::Bilinear,
+                15,
+            ),
+            Err(GpuExecError::LimitExceeded { .. })
+        ));
+
+        // 2x2 -> 2x2 bilinear preserves exact pixel centers.
+        execute_blit2d_rect(
+            &mut bus,
+            make_surf(src_va, 0xD5, 2, 2, 16),
+            make_surf(dst_va, 0xD5, 2, 2, 8),
+            SignedBlitRect {
+                x0: 0,
+                y0: 0,
+                x1: 2,
+                y1: 2,
+            },
+            SignedBlitRect {
+                x0: 0,
+                y0: 0,
+                x1: 2,
+                y1: 2,
+            },
+            Fermi2dFilter::Bilinear,
+            4096,
+        )
+        .unwrap();
+        assert_eq!(bus.read_vec(dst_va, 16), quad);
+
+        // Non-zero src_rect.y0=1, flipped dst_rect X (x0=2, x1=0).
+        execute_blit2d_rect(
+            &mut bus,
+            make_surf(src_va, 0xD5, 2, 2, 16),
+            make_surf(dst_va, 0xD5, 2, 1, 8),
+            SignedBlitRect {
+                x0: 0,
+                y0: 1,
+                x1: 2,
+                y1: 2,
+            },
+            SignedBlitRect {
+                x0: 2,
+                y0: 0,
+                x1: 0,
+                y1: 1,
+            },
+            Fermi2dFilter::Point,
+            4096,
+        )
+        .unwrap();
+        assert_eq!(
+            bus.read_vec(dst_va, 8),
+            vec![200, 220, 240, 255, 120, 140, 160, 255]
+        );
+
+        // Proper sub-rect blit (max_x < width, max_y < height) + 2-row non-zero src_rect.y0=1..3
+        // on 2x3 surface + 3x3 -> 2x2 bilinear (fractional weight at x0_f=1, y0_f=1).
+        let grid_3x3: [u8; 36] = [
+            0, 0, 0, 255, 60, 0, 0, 255, 120, 0, 0, 255, // row 0
+            0, 60, 0, 255, 60, 60, 0, 255, 120, 60, 0, 255, // row 1
+            0, 120, 0, 255, 60, 120, 0, 255, 120, 120, 0, 255, // row 2
+        ];
+        bus.write_gpu(GpuVAddr::new(src_va), &grid_3x3).unwrap();
+        // 3x3 -> 2x2 bilinear: bottom-right sample is at (u=1.75, v=1.75) -> R=105, G=105.
+        execute_blit2d_rect(
+            &mut bus,
+            make_surf(src_va, 0xD5, 3, 3, 12),
+            make_surf(dst_va, 0xD5, 2, 2, 8),
+            SignedBlitRect {
+                x0: 0,
+                y0: 0,
+                x1: 3,
+                y1: 3,
+            },
+            SignedBlitRect {
+                x0: 0,
+                y0: 0,
+                x1: 2,
+                y1: 2,
+            },
+            Fermi2dFilter::Bilinear,
+            4096,
+        )
+        .unwrap();
+        let bi_2x2 = bus.read_vec(dst_va, 16);
+        assert_eq!(&bi_2x2[12..16], &[105, 105, 0, 255]);
+
+        // Proper sub-rect [0..2) x [1..3) from 3x3 into [0..2) x [0..2) of 3x3 (kills src_span_y `+`
+        // and validate_blit_rect `max_x < width` / `max_y < height`).
+        execute_blit2d_rect(
+            &mut bus,
+            make_surf(src_va, 0xD5, 3, 3, 12),
+            make_surf(dst_va, 0xD5, 3, 3, 12),
+            SignedBlitRect {
+                x0: 0,
+                y0: 1,
+                x1: 2,
+                y1: 3,
+            },
+            SignedBlitRect {
+                x0: 0,
+                y0: 0,
+                x1: 2,
+                y1: 2,
+            },
+            Fermi2dFilter::Point,
+            4096,
+        )
+        .unwrap();
+        let sub_out = bus.read_vec(dst_va, 24);
+        assert_eq!(&sub_out[0..4], &[0, 60, 0, 255]); // src (0,1)
+        assert_eq!(&sub_out[12..16], &[0, 120, 0, 255]); // src (0,2)
+
+        // Validation rejections: negative rect coords, y1 > height, zero dims, layer>=depth, undersized pitch.
+        for bad_rect in [
+            SignedBlitRect {
+                x0: -1,
+                y0: 0,
+                x1: 1,
+                y1: 1,
+            },
+            SignedBlitRect {
+                x0: 0,
+                y0: -1,
+                x1: 1,
+                y1: 1,
+            },
+            SignedBlitRect {
+                x0: 0,
+                y0: 0,
+                x1: 1,
+                y1: 3,
+            },
+        ] {
+            assert!(
+                execute_blit2d_rect(
+                    &mut bus,
+                    make_surf(src_va, 0xD5, 2, 2, 8),
+                    make_surf(dst_va, 0xD5, 2, 2, 8),
+                    bad_rect,
+                    r1,
+                    Fermi2dFilter::Point,
+                    4096,
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            execute_blit2d_rect(
+                &mut bus,
+                make_surf(src_va, 0xD5, 2, 2, 4), // pitch < 8
+                make_surf(dst_va, 0xD5, 2, 2, 8),
+                r1,
+                r1,
+                Fermi2dFilter::Point,
+                4096,
+            )
+            .is_err()
+        );
+        assert!(
+            execute_blit2d_rect(
+                &mut bus,
+                make_surf(src_va, 0xD5, 2, 2, 8),
+                make_surf(dst_va, 0xD5, 2, 2, 4), // dst pitch < 8
+                r1,
+                r1,
+                Fermi2dFilter::Point,
+                4096,
+            )
+            .is_err()
+        );
+        let mut bad_surf = make_surf(src_va, 0xD5, 1, 1, 4);
+        bad_surf.depth = 0;
+        assert!(
+            execute_blit2d_rect(
+                &mut bus,
+                bad_surf,
+                make_surf(dst_va, 0xD5, 1, 1, 4),
+                r1,
+                r1,
+                Fermi2dFilter::Point,
+                4096,
+            )
+            .is_err()
+        );
+        bad_surf.depth = 1;
+        bad_surf.layer = 1;
+        assert!(
+            execute_blit2d_rect(
+                &mut bus,
+                bad_surf,
+                make_surf(dst_va, 0xD5, 1, 1, 4),
+                r1,
+                r1,
+                Fermi2dFilter::Point,
+                4096,
+            )
+            .is_err()
+        );
+        bad_surf.layer = 0;
+        bad_surf.width = 0;
+        assert!(
+            execute_blit2d_rect(
+                &mut bus,
+                bad_surf,
+                make_surf(dst_va, 0xD5, 1, 1, 4),
+                r1,
+                r1,
+                Fermi2dFilter::Point,
+                4096,
+            )
+            .is_err()
+        );
+        bad_surf.width = 1;
+        bad_surf.height = 0;
+        assert!(
+            execute_blit2d_rect(
+                &mut bus,
+                bad_surf,
+                make_surf(dst_va, 0xD5, 1, 1, 4),
+                r1,
+                r1,
+                Fermi2dFilter::Point,
+                4096,
+            )
+            .is_err()
+        );
+    }
+}

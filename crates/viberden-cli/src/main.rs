@@ -4,6 +4,7 @@
 
 mod args;
 pub(crate) mod host_sd_fs;
+mod inspect;
 mod replay;
 mod run;
 
@@ -27,11 +28,9 @@ pub(crate) fn run_cli(
         Ok(CliCommand::BuildInfo) => Ok(format_build_info_line()),
         Ok(CliCommand::Replay(replay_args)) => run_replay(&replay_args, env_policy),
         Ok(CliCommand::Run(run_args)) => run::run_nro(&run_args, env_policy),
-        Ok(CliCommand::Inspect(inspect_args)) => Err(format!(
-            "`inspect` execution wired in Wave 3 (path={}, json={})",
-            inspect_args.path.display(),
-            inspect_args.json,
-        )),
+        Ok(CliCommand::Inspect(inspect_args)) => {
+            inspect::run_inspect(&inspect_args, out).map(|()| String::new())
+        }
         Err(msg) => Err(msg),
     };
     let wrote = text.and_then(|s| {
@@ -224,7 +223,7 @@ mod tests {
             ),
             ExitCode::FAILURE
         );
-        assert!(String::from_utf8_lossy(&err).contains("Wave 3"));
+        assert!(String::from_utf8_lossy(&err).contains("failed to read"));
     }
 
     fn extract_hashes(report: &str) -> Vec<String> {

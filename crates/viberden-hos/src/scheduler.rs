@@ -361,7 +361,7 @@ impl KernelScheduler {
             return Err(ResultCode::KERNEL_CANCELLED);
         }
 
-        let wake_tick = if timeout_ns < 0 {
+        let wake_tick = if timeout_ns.is_negative() {
             None
         } else {
             Some(compute_wake_tick(now_tick, timeout_ns, platform)?)

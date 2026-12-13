@@ -4,18 +4,18 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-12 · branch `dev` (base `main` em `d5f069c`, Rodada 2 Wave 1 integrada)
+Atualizado: 2026-12-12 · branch `dev` (base `main` em `d5f069c`, Rodada 2 Waves 1–2 integradas)
 
 ---
 
 ## 1. Marco atual e fila
 
-**Marco atual:** **Fase 0 + Etapa 1.0 + Rodada 1 Waves 1–4 promovidas para `main` (`d5f069c`); desenhos da Rodada 2 (`revisar/fase1-rodada2-desenhos@125757b`) aprovados pelos dois revisores externos (`0 [B]`); Rodada 2 — Wave 1 integrada na `dev` (`d52f8b3`: 1034 testes em 34 suítes, `verify_base_oracle` 21/21 incluindo `[D55]`, `cargo xtask check` 6/6 GREEN no Windows MSVC).**
-Próximo marco: **Rodada 2 — Waves 2–3 (Degrau 1A: primeiro homebrew real `nxdiag.nro`)** — `ipc/{domain,gap_report,sm}`, serviços `fsp-srv`/`set:sys`/`time`/`applet`/`hid`, `svc_abi`/`runner`, `[D64]`, `viberden-cli run`/`inspect` + `HostSdFs` + `verify-base` dual-CPU.
+**Marco atual:** **Fase 0 + Etapa 1.0 + Rodada 1 Waves 1–4 promovidas para `main` (`d5f069c`); Rodada 2 — Wave 1 (`70d19b5`) aprovada por unanimidade pelos dois revisores externos (`0 [B]`); Rodada 2 — Wave 2 integrada na `dev` (`6d66024`: 1102 testes em 34 suítes, `verify_base_oracle` 22/22 incluindo `[D64]`, `cargo xtask check` 6/6 GREEN no Windows MSVC).**
+Próximo marco: **Rodada 2 — Wave 3 (Degrau 1A: primeiro homebrew real `nxdiag.nro`)** — 3 micro-NROs sintéticos E2E (`nro_fixture.rs`), `viberden-cli inspect` e `viberden-cli run` (`interp`, `dynarmic`, `verify-base` dual-CPU em kernel único) → executar `nxdiag.nro` real.
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Fase 1 — Rodada 2 (Degrau 1A `nxdiag.nro`)** | **Wave 1 na `dev` (em revisão externa); Wave 2 em andamento** | Integrar Wave 2 (`ipc`, `[D64]`, `HostSdFs`/`args`, depois `services` + `svc_abi`/`runner`) e Wave 3 (`viberden-cli run`/`inspect` + micro-NROs + `nxdiag.nro` real) |
+| **1** | **Fase 1 — Rodada 2 (Degrau 1A `nxdiag.nro`)** | **Wave 1 aprovada; Wave 2 na `dev` (em revisão externa); Wave 3 em andamento** | Concluir Wave 3 (`nro_fixture` E2E + `viberden-cli run`/`inspect`), revisar e executar `nxdiag.nro` real (`report.json` no SD virtual) |
 | **2** | **Validação física AMD (Windows)** | **Aberto (paralelo, não bloqueia Fase 1 em `exact`)** | Rodar `tools/windows/viberden.ps1 gate -Gpu amd` quando houver GPU AMD disponível; obrigatório pela porta de dois fabricantes antes de qualquer padrão relaxado |
 | **3** | **Fase 2 — Switch 2 (NX2)** | **Após critério de saída da Fase 1** | Famílias não-gráficas de `amberlith-ounce` (NPDM `0x300`, 12 GB, serviços NX2) → Pokopia → Ocarina → FE → Bananza; re-medição de otimizações adiadas (P1–P3, consolidação de pousos, residência/caches) apenas sobre traces representativos (§13.1) |
 

@@ -1967,6 +1967,78 @@ impl Maxwell3dVkSession {
         self.clear_target(Some(rgba), None)
     }
 
+    /// Clears a subrectangle `rect` of an already-initialized offscreen color target to `rgba`,
+    /// preserving pixels outside `rect`.
+    pub fn clear_color_rect(&mut self, rgba: [f32; 4], rect: Maxwell3dScissor) -> Res<()> {
+        let (old_layout, initialized, color_image, color_view, width, height) = {
+            let t = self.target.as_ref().ok_or_else(finished_err)?;
+            (t.layout, t.initialized, t.image, t.view, t.width, t.height)
+        };
+        if !initialized {
+            return Err(E::RecorderStateViolation("clear_rect_uninitialized_target"));
+        }
+        let vk_rect = rect.to_vk()?;
+        let x_u32 =
+            u32::try_from(rect.x).map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?;
+        let y_u32 =
+            u32::try_from(rect.y).map_err(|_| E::RecorderStateViolation("invalid_clear_rect"))?;
+        let x_end = u64::from(x_u32)
+            .checked_add(u64::from(rect.width))
+            .ok_or(E::RecorderStateViolation("invalid_clear_rect"))?;
+        let y_end = u64::from(y_u32)
+            .checked_add(u64::from(rect.height))
+            .ok_or(E::RecorderStateViolation("invalid_clear_rect"))?;
+        if x_end > u64::from(width) || y_end > u64::from(height) {
+            return Err(E::RecorderStateViolation("invalid_clear_rect"));
+        }
+
+        let cb = self.begin_command_buffer()?;
+        {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            cmd_image_barrier(
+                dev,
+                cb,
+                color_image,
+                old_layout,
+                Lay::COLOR_ATTACHMENT_OPTIMAL,
+            )?;
+            let color_att = [vk::RenderingAttachmentInfo::default()
+                .image_view(color_view)
+                .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)];
+            let area = vk::Rect2D::default().extent(vk::Extent2D { width, height });
+            let info = vk::RenderingInfo::default()
+                .render_area(area)
+                .layer_count(1)
+                .color_attachments(&color_att);
+            // SAFETY: `dev` has `dynamicRendering` enabled and `color_view` is in `COLOR_ATTACHMENT_OPTIMAL`.
+            unsafe { dev.cmd_begin_rendering(cb, &info) };
+            let clear_att = [vk::ClearAttachment {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                color_attachment: 0,
+                clear_value: vk::ClearValue {
+                    color: vk::ClearColorValue { float32: rgba },
+                },
+            }];
+            let clear_rect = [vk::ClearRect {
+                rect: vk_rect,
+                base_array_layer: 0,
+                layer_count: 1,
+            }];
+            // SAFETY: `cb` is inside dynamic rendering with color attachment 0 and `vk_rect` is within `render_area`.
+            unsafe { dev.cmd_clear_attachments(cb, &clear_att, &clear_rect) };
+            // SAFETY: Dynamic rendering pass was opened immediately above.
+            unsafe { dev.cmd_end_rendering(cb) };
+        }
+        self.submit_and_wait(cb)?;
+        if let Some(t) = self.target.as_mut() {
+            t.layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
+        }
+        Ok(())
+    }
+
     /// Executes a non-indexed Maxwell 3D draw (`vkCmdDraw`) into the offscreen color target.
     pub fn draw_arrays(
         &mut self,
@@ -4838,6 +4910,68 @@ mod tests {
         session.clear_target(None, Some(0.25)).unwrap();
         let cleared = session.readback_depth_f32().unwrap();
         assert_eq!(&cleared[0..4], &0.25f32.to_le_bytes());
+        assert_eq!(session.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn rtx_clear_color_rect_clears_subrect_and_fails_closed() {
+        let mut session = new_session(4, 4, PixelFormat::Rgba8Unorm);
+        assert_eq!(
+            session.clear_color_rect(
+                [0.0, 1.0, 0.0, 1.0],
+                Maxwell3dScissor {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                }
+            ),
+            Err(VkBackendError::RecorderStateViolation(
+                "clear_rect_uninitialized_target"
+            ))
+        );
+        session.clear_color([1.0, 0.0, 0.0, 1.0]).unwrap();
+        assert_eq!(
+            session.clear_color_rect(
+                [0.0, 1.0, 0.0, 1.0],
+                Maxwell3dScissor {
+                    x: 1,
+                    y: 0,
+                    width: 4,
+                    height: 2,
+                }
+            ),
+            Err(VkBackendError::RecorderStateViolation("invalid_clear_rect"))
+        );
+        assert_eq!(
+            session.clear_color_rect(
+                [0.0, 1.0, 0.0, 1.0],
+                Maxwell3dScissor {
+                    x: 0,
+                    y: 1,
+                    width: 2,
+                    height: 4,
+                }
+            ),
+            Err(VkBackendError::RecorderStateViolation("invalid_clear_rect"))
+        );
+        // Exact boundary subrect (2..4, 2..4) succeeds and preserves pixels outside.
+        session
+            .clear_color_rect(
+                [0.0, 1.0, 0.0, 1.0],
+                Maxwell3dScissor {
+                    x: 2,
+                    y: 2,
+                    width: 2,
+                    height: 2,
+                },
+            )
+            .unwrap();
+        let rb = session.readback_rgba().unwrap();
+        assert_eq!(pixel_at(&rb, 4, 0, 0), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&rb, 4, 1, 2), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&rb, 4, 2, 2), [0, 255, 0, 255]);
+        assert_eq!(pixel_at(&rb, 4, 3, 3), [0, 255, 0, 255]);
         assert_eq!(session.finish().unwrap().error_count, 0);
     }
 }

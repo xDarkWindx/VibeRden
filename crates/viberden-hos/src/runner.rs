@@ -550,10 +550,16 @@ where
                     let _ = self.kernel.set_system_tick(deadline);
                     self.ipc
                         .advance_periodic_events(self.kernel.system_tick(), &mut self.kernel);
-                    if self.select_next_running_thread().is_some()
-                        || self.kernel.next_wake_tick().is_some()
-                    {
+                    if self.select_next_running_thread().is_some() {
                         continue;
+                    }
+                    if let Some(kw) = kernel_wake {
+                        let _ = self.kernel.set_system_tick(kw);
+                        self.ipc
+                            .advance_periodic_events(self.kernel.system_tick(), &mut self.kernel);
+                        if self.select_next_running_thread().is_some() {
+                            continue;
+                        }
                     }
                 }
                 let _ = self.ipc.gaps_mut().mark_last_causal();
@@ -3204,5 +3210,25 @@ mod tests {
         let router = crate::ipc::IpcRouter::new().unwrap();
         assert_eq!(router.next_periodic_event_tick(0), None);
         assert_eq!(router.next_periodic_event_tick(1_000), None);
+    }
+
+    #[test]
+    fn recurring_periodic_event_with_max_sleep_completes_in_o1_jumps() {
+        let entry = GuestVAddr::new(HOS_ASLR_START_39);
+        let mut env = MockRunnerEnv::new();
+        env.load_code(entry, &[op_svc(0x0B), op_svc(0x07)]);
+        let (mut m, h) = build_machine(entry, env, RunnerConfig::default());
+        let mut ctx = m.thread_state(h).unwrap().ctx.clone();
+        // Maximum positive i64 timeout (~292 years) with a recurring 60 Hz (320_000 tick) periodic
+        // event must jump directly to `kernel_wake` in O(1) instead of stepping interval-by-interval.
+        let _ = ctx.set_gpr(0, u64::try_from(i64::MAX).unwrap());
+        m.register_thread(h, ctx, m.thread_state(h).unwrap().tls_va);
+        m.ipc_mut().periodic_interval = Some(320_000);
+        m.ipc_mut().next_periodic_tick = Some(320_000);
+
+        let report = m.run_until_stop(16).unwrap();
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+        // 1 fire at the first periodic tick (320_000) + 1 fire after the O(1) jump to kernel_wake.
+        assert_eq!(m.ipc().periodic_fires, 2);
     }
 }

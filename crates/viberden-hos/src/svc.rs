@@ -2365,6 +2365,7 @@ mod tests {
             SvcId::Break,
             SvcId::OutputDebugString,
             SvcId::GetInfo,
+            SvcId::CreateEvent,
         ];
         for id in all_svcs {
             assert_eq!(SvcId::from_imm(id.as_u8()), Some(id));

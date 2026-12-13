@@ -2,7 +2,7 @@
 //!
 //! Pure Layer 1 module (`#![forbid(unsafe_code)]`) implementing `docs/tasks/fase1-r2-runner-cli.md`
 //! §3:
-//! - Exact A64 `X0..X7` input/output register marshaling for all 37 core [`SvcId`]s.
+//! - Exact A64 `X0..X7` input/output register marshaling for all 38 core [`SvcId`]s.
 //! - [`GuestWordMemory`]: [`UserWordMemory`] adapter over `&mut dyn GuestMemoryAccess` attributing
 //!   all kernel/HLE writes to `WriterId::HleService(0)`.
 //! - Lock-free guest RAM pre-copy for `WaitSynchronization`, `ConnectToNamedPort`, and

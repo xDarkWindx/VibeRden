@@ -7,7 +7,8 @@
 use std::sync::{Arc, Mutex};
 
 use crate::ipc::{
-    IpcContext, IpcRequest, IpcResponse, ServiceCmdMeta, ServiceCmdStatus, ServiceHandler,
+    IpcContext, IpcRequest, IpcResponse, MAX_BUFFER_COPY_BYTES_PER_DESC, ServiceCmdMeta,
+    ServiceCmdStatus, ServiceHandler,
 };
 use crate::result::ResultCode;
 
@@ -113,6 +114,9 @@ impl ServiceHandler for CsrngService {
         let Some(&out_len) = req.buffer_b_lens.first() else {
             return IpcResponse::err(ResultCode::HIPC_INVALID_MESSAGE);
         };
+        if out_len > MAX_BUFFER_COPY_BYTES_PER_DESC {
+            return IpcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
+        }
         let Ok(mut guard) = self.state.lock() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         };
@@ -141,6 +145,10 @@ mod tests {
     };
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers distinct streams, tail bytes, zero/max/oversized Buffer B, and golden PRNG"
+    )]
     fn csrng_generates_distinct_non_zero_bytes_and_handles_tail_and_empty_buffers() {
         let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
         let mut router = IpcRouter::new().expect("router");
@@ -222,7 +230,41 @@ mod tests {
         );
         assert_eq!(r4.result, ResultCode::SUCCESS);
 
-        // 4. Missing Buffer B fails closed with HIPC_INVALID_MESSAGE.
+        // 4. Oversized Buffer B (> MAX_BUFFER_COPY_BYTES_PER_DESC) fails closed without allocating,
+        //    while exact cap (MAX_BUFFER_COPY_BYTES_PER_DESC) is accepted.
+        let desc_oob = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: u64::try_from(MAX_BUFFER_COPY_BYTES_PER_DESC)
+                .expect("u64")
+                .saturating_add(1),
+            flags: 0,
+        }];
+        let r_oob = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &desc_oob, &[], 0, &[]),
+        );
+        assert_eq!(r_oob.result, ResultCode::KERNEL_OUT_OF_MEMORY);
+
+        let desc_max = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: u64::try_from(MAX_BUFFER_COPY_BYTES_PER_DESC).expect("u64"),
+            flags: 0,
+        }];
+        let r_max = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &desc_max, &[], 0, &[]),
+        );
+        assert_eq!(r_max.result, ResultCode::SUCCESS);
+
+        // 5. Missing Buffer B fails closed with HIPC_INVALID_MESSAGE.
         let r_missing = send_cmif(
             &mut router,
             &mut kernel,

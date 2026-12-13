@@ -1783,8 +1783,14 @@ impl ServiceHandler for StorageAccessor {
                 let Some(offset) = read_i64_le(req.raw_in, 0) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
-                let Some(src) = req.buffers_a.first().or_else(|| req.buffers_x.first()) else {
-                    return IpcResponse::err(ResultCode::HIPC_INVALID_MESSAGE);
+                // `BufferAttr_HipcAutoSelect`: libnx sends both A and X descriptors with size 0 on
+                // the inactive descriptor (e.g. A=0, X=data for <= 0x500 B). Prefer non-empty A,
+                // then non-empty X, then any present empty descriptor.
+                let src = match (req.buffers_a.first(), req.buffers_x.first()) {
+                    (Some(a), _) if !a.is_empty() => a.as_slice(),
+                    (_, Some(x)) => x.as_slice(),
+                    (Some(a), None) => a.as_slice(),
+                    (None, None) => return IpcResponse::err(ResultCode::HIPC_INVALID_MESSAGE),
                 };
                 let Ok(mut guard) = self.data.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
@@ -1803,12 +1809,14 @@ impl ServiceHandler for StorageAccessor {
                 let Some(offset) = read_i64_le(req.raw_in, 0) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
-                let (use_b, out_len) = if let Some(&len) = req.buffer_b_lens.first() {
-                    (true, len)
-                } else if let Some(&len) = req.buffer_c_lens.first() {
-                    (false, len)
-                } else {
-                    return IpcResponse::err(ResultCode::HIPC_INVALID_MESSAGE);
+                // `BufferAttr_HipcAutoSelect`: prefer non-empty B, then non-empty C, then any
+                // present 0-length descriptor.
+                let (use_b, out_len) = match (req.buffer_b_lens.first(), req.buffer_c_lens.first())
+                {
+                    (Some(&b), _) if b > 0 => (true, b),
+                    (_, Some(&c)) => (false, c),
+                    (Some(&b), None) => (true, b),
+                    (None, None) => return IpcResponse::err(ResultCode::HIPC_INVALID_MESSAGE),
                 };
                 let Ok(guard) = self.data.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
@@ -3859,6 +3867,259 @@ mod tests {
             ResultCode::SUCCESS
         );
         assert_eq!(&mem.read_raw(BUF_C0_VA, 6), b"AMSTOR");
+
+        // HipcAutoSelect dual-descriptor cases:
+        // (1) Write with (A=0, X=data) selects X; (2) Write with (A=data, X=0) selects A.
+        let empty_a = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: 0,
+            flags: 0,
+        }];
+        let empty_x = [BufferDescriptorX {
+            address: BUF_X0_VA,
+            size: 0,
+            counter: 0,
+        }];
+        mem.write_raw(BUF_X0_VA, b"AUTO_X!!");
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &desc_x,
+                    &empty_a,
+                    &[],
+                    &[],
+                    10,
+                    &0_i64.to_le_bytes()
+                ),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        mem.write_raw(BUF_A0_VA, b"AUTO_A!!");
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &empty_x,
+                    &desc_a,
+                    &[],
+                    &[],
+                    10,
+                    &8_i64.to_le_bytes()
+                ),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        // Zero-length AutoSelect writes: (A=0, X=0), (A=0, X=None), and (A=None, X=0) succeed.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &empty_x,
+                    &empty_a,
+                    &[],
+                    &[],
+                    10,
+                    &0_i64.to_le_bytes()
+                ),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &empty_a,
+                    &[],
+                    &[],
+                    10,
+                    &0_i64.to_le_bytes()
+                ),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &empty_x,
+                    &[],
+                    &[],
+                    &[],
+                    10,
+                    &0_i64.to_le_bytes()
+                ),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        // (3) Read with (B=0, C=len) selects C; (4) Read with (B=len, C=0) selects B.
+        let empty_b = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 0,
+            flags: 0,
+        }];
+        let empty_c = [BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: 0,
+        }];
+        let recv_c_eight = [BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: 8,
+        }];
+        mem.write_raw(BUF_C0_VA, &[0u8; 8]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &[],
+                    &empty_b,
+                    &recv_c_eight,
+                    11,
+                    &0_i64.to_le_bytes()
+                ),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(&mem.read_raw(BUF_C0_VA, 8), b"AUTO_X!!");
+
+        let map_alias_out_eight = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 8,
+            flags: 0,
+        }];
+        mem.write_raw(BUF_B0_VA, &[0u8; 8]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &[],
+                    &map_alias_out_eight,
+                    &empty_c,
+                    11,
+                    &8_i64.to_le_bytes()
+                ),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(&mem.read_raw(BUF_B0_VA, 8), b"AUTO_A!!");
+
+        // Zero-length AutoSelect reads: (B=0, C=0), (B=0, C=None), and (B=None, C=0) succeed.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &[],
+                    &empty_b,
+                    &empty_c,
+                    11,
+                    &0_i64.to_le_bytes()
+                ),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &[],
+                    &empty_b,
+                    &[],
+                    11,
+                    &0_i64.to_le_bytes()
+                ),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &empty_c,
+                    11,
+                    &0_i64.to_le_bytes()
+                ),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
 
         // OOB, negative offset, overflow, missing buffer, and unknown cmd rejected cleanly.
         for bad_off in [-1_i64, 9_i64, i64::MAX] {

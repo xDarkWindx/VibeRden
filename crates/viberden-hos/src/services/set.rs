@@ -904,6 +904,26 @@ mod tests {
             u64::from_le_bytes(raw_codes2[8..16].try_into().expect("u64")),
             LANG_EN_US
         );
+
+        // Partial Buffer B (24 bytes = 3 slots) caps count at 3.
+        let small_b = crate::ipc::wire::BufferDescriptorABW {
+            address: crate::services::test_harness::BUF_B0_VA,
+            size: 24,
+            flags: 0,
+        };
+        let codes2_small = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[small_b], &[], 5, &[]),
+        );
+        assert_eq!(codes2_small.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i32::from_le_bytes(codes2_small.raw_out[..4].try_into().expect("i32")),
+            3
+        );
     }
 
     #[test]
@@ -929,7 +949,7 @@ mod tests {
         let (_gh, sess) = open_direct_session(&mut kernel, &mut router, "set:sys");
         let mut mem = MockGuestMem::new();
 
-        // SetColorSetId (24) -> BasicWhite (0), invalid (2) rejected.
+        // SetColorSetId (24) -> BasicWhite (0), back to BasicBlack (1), invalid (2) rejected.
         assert_eq!(
             send_cmif(
                 &mut router,
@@ -953,6 +973,30 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes(c.raw_out[..4].try_into().expect("u32")),
             0
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 24, &1_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let c1 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 23, &[]),
+        );
+        assert_eq!(
+            u32::from_le_bytes(c1.raw_out[..4].try_into().expect("u32")),
+            1
         );
         assert_eq!(
             send_cmif(
@@ -993,6 +1037,7 @@ mod tests {
             u32::from_le_bytes(kb.raw_out[..4].try_into().expect("u32")),
             4
         );
+        // Boundary MAX_KEYBOARD_LAYOUT (14) succeeds, 15 rejected.
         assert_eq!(
             send_cmif(
                 &mut router,
@@ -1000,7 +1045,19 @@ mod tests {
                 caller,
                 sess,
                 &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 137, &99_u32.to_le_bytes()),
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 137, &14_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 137, &15_u32.to_le_bytes()),
             )
             .result,
             ResultCode::KERNEL_INVALID_ENUM_VALUE

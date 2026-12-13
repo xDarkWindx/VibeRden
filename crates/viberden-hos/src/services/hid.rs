@@ -57,8 +57,8 @@ pub fn init_hid_shared_memory(buf: &mut [u8]) {
         };
         // Mark Handheld (index 8) and Player 1 Fullkey (index 0) as connected styles.
         let (style_tag, connected_attr): (u32, u32) = match entry_idx {
-            0 => (1 << 0, 1), // Fullkey, is_connected
-            8 => (1 << 1, 1), // Handheld, is_connected
+            0 => (1, 1), // NpadStyleSet::Fullkey (1 << 0), is_connected
+            8 => (2, 1), // NpadStyleSet::Handheld (1 << 1), is_connected
             _ => (0, 0),
         };
         write_u32_le(buf, entry_base, style_tag);

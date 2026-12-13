@@ -598,6 +598,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers all CpuBoostMode transitions, GetPerformanceEvent session sharing, and metadata"
+    )]
     fn apm_sys_cpu_boost_mode_updates_current_performance_configuration() {
         let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
         let mut router = IpcRouter::new().expect("router");
@@ -692,6 +696,61 @@ mod tests {
             .result,
             ResultCode::KERNEL_INVALID_ENUM_VALUE
         );
+
+        // SetCpuBoostMode(Partial = 2) -> Config15 (0x9222_000B).
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 6, &2_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let r3 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sys_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 7, &[]),
+        );
+        assert_eq!(
+            u32::from_le_bytes(r3.raw_out[..4].try_into().expect("u32")),
+            PERF_CONFIG_PARTIAL
+        );
+
+        // GetPerformanceEvent (cmd 1) returns an apm::ISession sharing ApmState, and metadata matches.
+        let ev_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sys_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+        );
+        assert_eq!(ev_resp.result, ResultCode::SUCCESS);
+        let sub_sess = resolve_move_session(&kernel, ev_resp.move_handles[0]);
+        let cfg = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sub_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &0_i32.to_le_bytes()),
+        );
+        assert_eq!(cfg.result, ResultCode::SUCCESS);
+        assert_eq!(
+            u32::from_le_bytes(cfg.raw_out[..4].try_into().expect("u32")),
+            PERF_CONFIG_PARTIAL
+        );
+
+        let mgr = ApmSysManager::new();
+        assert_eq!(mgr.interface_name(), "apm:sys::ISystemManager");
+        assert_eq!(mgr.command_table(), APM_SYS_COMMANDS);
     }
 
     #[test]

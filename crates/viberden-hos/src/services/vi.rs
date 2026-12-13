@@ -4790,6 +4790,15 @@ mod tests {
                     .signaled
             );
             assert_eq!(guard.next_vsync_tick(due), Some(due + VSYNC_INTERVAL_TICKS));
+
+            // Jumping multiple intervals advances cleanly to the next boundary strictly after now_tick.
+            let multi_due = due + VSYNC_INTERVAL_TICKS;
+            let jump_tick = multi_due + 2 * VSYNC_INTERVAL_TICKS + 123;
+            assert_eq!(guard.signal_due_vsync_events(jump_tick, &mut kernel), 1);
+            assert_eq!(
+                guard.next_vsync_tick(jump_tick),
+                Some(multi_due + 3 * VSYNC_INTERVAL_TICKS)
+            );
         }
 
         // Reclaiming display session unregisters the vsync event and clears next_vsync_tick.

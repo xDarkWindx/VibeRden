@@ -2275,4 +2275,496 @@ mod tests {
             0
         );
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "kills boundary, error-branch, and rule-parsing mutants across time services"
+    )]
+    fn time_snapshot_diff_span_rule_and_civil_boundary_mutant_killers() {
+        use crate::ipc::wire::{BufferDescriptorABW, BufferDescriptorC, BufferDescriptorX};
+        use crate::services::test_harness::{
+            BUF_A0_VA, BUF_B0_VA, BUF_C0_VA, BUF_X0_VA, BUF_X1_VA,
+        };
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let clock = SessionClock::new();
+        router
+            .registry_mut()
+            .register("time:u", move || {
+                Box::new(TimeStaticService::new(TimeServiceKind::User, clock))
+            })
+            .expect("register time:u");
+        router
+            .registry_mut()
+            .register("time:a", move || {
+                Box::new(TimeStaticService::new(TimeServiceKind::Admin, clock))
+            })
+            .expect("register time:a");
+
+        let (_gh_u, u_sess) = open_direct_session(&mut kernel, &mut router, "time:u");
+        let (_gh_a, a_sess) = open_direct_session(&mut kernel, &mut router, "time:a");
+        let mut mem = MockGuestMem::new();
+
+        // Cmd 100 IsStandardUserSystemClockAutomaticCorrectionEnabled -> 0.
+        let auto_r = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            u_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 100, &[]),
+        );
+        assert_eq!(auto_r.result, ResultCode::SUCCESS);
+        assert_eq!(auto_r.raw_out[0], 0);
+
+        // GetClockSnapshot (400): type == 2 succeeds, type == 3 fails, short buffer C fails.
+        let snap_c = BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: u16::try_from(CLOCK_SNAPSHOT_SIZE).expect("u16"),
+        };
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                u_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[snap_c], 400, &[2u8]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let base_snap = mem.read_raw(BUF_C0_VA, CLOCK_SNAPSHOT_SIZE);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                u_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[snap_c], 400, &[3u8]),
+            )
+            .result,
+            ResultCode::TIME_INVALID_ARGUMENT
+        );
+        let short_c = BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: u16::try_from(CLOCK_SNAPSHOT_SIZE - 1).expect("u16"),
+        };
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                u_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[short_c], 400, &[0u8]),
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_SIZE
+        );
+
+        // CalculateStandardUserSystemClockDifferenceByUser (500) & CalculateSpanBetween (501):
+        // short buffers rejected (both a-short and b-short).
+        let x0_ok = BufferDescriptorX {
+            counter: 0,
+            address: BUF_X0_VA,
+            size: u16::try_from(CLOCK_SNAPSHOT_SIZE).expect("u16"),
+        };
+        let x1_ok = BufferDescriptorX {
+            counter: 1,
+            address: BUF_X1_VA,
+            size: u16::try_from(CLOCK_SNAPSHOT_SIZE).expect("u16"),
+        };
+        let x0_short = BufferDescriptorX {
+            counter: 0,
+            address: BUF_X0_VA,
+            size: 16,
+        };
+        let x1_short = BufferDescriptorX {
+            counter: 1,
+            address: BUF_X1_VA,
+            size: 16,
+        };
+        for cmd in [500_u32, 501] {
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    u_sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[x0_short, x1_ok], &[], &[], &[], cmd, &[]),
+                )
+                .result,
+                ResultCode::KERNEL_INVALID_SIZE
+            );
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    u_sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[x0_ok, x1_short], &[], &[], &[], cmd, &[]),
+                )
+                .result,
+                ResultCode::KERNEL_INVALID_SIZE
+            );
+        }
+
+        // Diff with different user offsets (+5s) and same clock_source_id:
+        // (1) both auto=false -> +5e9; (2) a_auto=true, b_auto=false -> +5e9;
+        // (3) a_auto=false, b_auto=true -> +5e9; (4) both auto=true & a_net matches -> 0;
+        // (5) both auto=true & b_net matches (a_net mismatches) -> 0;
+        // (6) both auto=true & neither net matches -> +5e9;
+        // (7) different user clock_source_id -> 0.
+        let mut snap_a = base_snap.clone();
+        let mut snap_b = base_snap.clone();
+        let new_off = DEFAULT_BASE_POSIX_SECS + 5;
+        snap_b[0x00..0x08].copy_from_slice(&new_off.to_le_bytes());
+        for (a_auto, b_auto, a_net_flip, b_net_flip, flip_user_id, expected_diff) in [
+            (0_u8, 0_u8, false, false, false, 5_000_000_000_i64),
+            (1, 0, false, false, false, 5_000_000_000),
+            (0, 1, false, false, false, 5_000_000_000),
+            (1, 1, false, true, false, 0),
+            (1, 1, true, false, false, 0),
+            (1, 1, true, true, false, 5_000_000_000),
+            (0, 0, false, false, true, 0),
+        ] {
+            let mut a = snap_a.clone();
+            let mut b = snap_b.clone();
+            a[0xCC] = a_auto;
+            b[0xCC] = b_auto;
+            if a_net_flip {
+                a[0x30] ^= 0xFF;
+            }
+            if b_net_flip {
+                b[0x30] ^= 0xFF;
+            }
+            if flip_user_id {
+                b[0x10] ^= 0xFF;
+            }
+            mem.write_raw(BUF_X0_VA, &a);
+            mem.write_raw(BUF_X1_VA, &b);
+            let r = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                u_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[x0_ok, x1_ok], &[], &[], &[], 500, &[]),
+            );
+            assert_eq!(r.result, ResultCode::SUCCESS);
+            assert_eq!(
+                i64::from_le_bytes(r.raw_out[0..8].try_into().expect("i64")),
+                expected_diff
+            );
+        }
+
+        // CalculateSpanBetween (501) fallback to network_time when steady IDs mismatch.
+        snap_b[0x98] ^= 0xFF;
+        snap_a[0x48..0x50].copy_from_slice(&100_i64.to_le_bytes());
+        snap_b[0x48..0x50].copy_from_slice(&107_i64.to_le_bytes());
+        mem.write_raw(BUF_X0_VA, &snap_a);
+        mem.write_raw(BUF_X1_VA, &snap_b);
+        let net_span = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            u_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[x0_ok, x1_ok], &[], &[], &[], 501, &[]),
+        );
+        assert_eq!(net_span.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i64::from_le_bytes(net_span.raw_out[0..8].try_into().expect("i64")),
+            7_000_000_000
+        );
+        // Zero a_net or zero b_net fails with TIME_INVALID_ARGUMENT.
+        snap_a[0x48..0x50].copy_from_slice(&0_i64.to_le_bytes());
+        mem.write_raw(BUF_X0_VA, &snap_a);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                u_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[x0_ok, x1_ok], &[], &[], &[], 501, &[]),
+            )
+            .result,
+            ResultCode::TIME_INVALID_ARGUMENT
+        );
+        snap_a[0x48..0x50].copy_from_slice(&100_i64.to_le_bytes());
+        snap_b[0x48..0x50].copy_from_slice(&0_i64.to_le_bytes());
+        mem.write_raw(BUF_X0_VA, &snap_a);
+        mem.write_raw(BUF_X1_VA, &snap_b);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                u_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[x0_ok, x1_ok], &[], &[], &[], 501, &[]),
+            )
+            .result,
+            ResultCode::TIME_INVALID_ARGUMENT
+        );
+
+        // Open ITimeZoneService on time:u and test LoadLocationNameList with index=1 ("Etc/GMT"),
+        // LoadTimeZoneRule with short buffer B, ToPosixTimeWithMyRule with exact 8-byte and 4-byte C buffers.
+        let h_tz = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            u_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &[]),
+        )
+        .move_handles[0];
+        let tz_u = resolve_move_session(&kernel, h_tz);
+        let list_b = BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: u64::try_from(LOCATION_NAME_SIZE).expect("u64"),
+            flags: 0,
+        };
+        let list_r = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            tz_u,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[],
+                &[list_b],
+                &[],
+                3,
+                &1_u32.to_le_bytes(),
+            ),
+        );
+        assert_eq!(list_r.result, ResultCode::SUCCESS);
+        assert_eq!(&mem.read_raw(BUF_B0_VA, 8), b"Etc/GMT\0");
+
+        let mut utc_loc = [0u8; LOCATION_NAME_SIZE];
+        utc_loc[..3].copy_from_slice(b"UTC");
+        let short_rule_b = BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 16,
+            flags: 0,
+        };
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                tz_u,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[short_rule_b], &[], 4, &utc_loc),
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_SIZE
+        );
+
+        let cal_epoch = posix_to_utc_calendar_bytes(0).expect("epoch");
+        let exact8_c = BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: 8,
+        };
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                tz_u,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[exact8_c], 202, &cal_epoch[..8]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let tiny_posix_c = BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: 4,
+        };
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                tz_u,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[tiny_posix_c],
+                    202,
+                    &cal_epoch[..8]
+                ),
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_SIZE
+        );
+
+        // Custom rule with ut_offset = +3600, is_dst = 1, name = "CEST\0", plus edge cases of parse_rule_ut_offset.
+        let mut custom_rule = encode_utc_time_zone_rule();
+        write_i32_le(&mut custom_rule, TZ_RULE_TTIS_OFFSET, 3600);
+        custom_rule[TZ_RULE_TTIS_OFFSET + 4] = 1;
+        write_bytes(&mut custom_rule, TZ_RULE_CHARS_OFFSET, b"CEST\0");
+        assert_eq!(
+            parse_rule_ut_offset(&custom_rule),
+            Ok((3600, 1, *b"CEST\0\0\0\0"))
+        );
+        mem.write_raw(BUF_A0_VA, &custom_rule);
+        let rule_a = BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: u64::try_from(TIME_ZONE_RULE_SIZE).expect("u64"),
+            flags: 0,
+        };
+        let cal_cest = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            tz_u,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &[rule_a],
+                &[],
+                &[],
+                100,
+                &0_i64.to_le_bytes(),
+            ),
+        );
+        assert_eq!(cal_cest.result, ResultCode::SUCCESS);
+        assert_eq!(cal_cest.raw_out[4], 1); // 01:00:00 in +01:00
+        assert_eq!(&cal_cest.raw_out[0x10..0x15], b"CEST\0");
+        assert_eq!(
+            i32::from_le_bytes(cal_cest.raw_out[0x18..0x1C].try_into().expect("i32")),
+            1
+        );
+        assert_eq!(
+            i32::from_le_bytes(cal_cest.raw_out[0x1C..0x20].try_into().expect("i32")),
+            3600
+        );
+
+        // parse_rule_ut_offset edge cases: short slice, out-of-range counts, typecnt == 0, empty chars.
+        assert_eq!(
+            parse_rule_ut_offset(&[0u8; 16]),
+            Err(ResultCode::KERNEL_INVALID_SIZE)
+        );
+        for off in [0x00_usize, 0x04, 0x08] {
+            let mut bad = encode_utc_time_zone_rule();
+            write_i32_le(&mut bad, off, 9999);
+            assert_eq!(
+                parse_rule_ut_offset(&bad),
+                Err(ResultCode::TIME_ZONE_OUT_OF_RANGE)
+            );
+        }
+        let mut zero_types = encode_utc_time_zone_rule();
+        write_i32_le(&mut zero_types, 0x04, 0);
+        assert_eq!(
+            parse_rule_ut_offset(&zero_types),
+            Ok((0, 0, *b"UTC\0\0\0\0\0"))
+        );
+        let mut empty_name = encode_utc_time_zone_rule();
+        empty_name[TZ_RULE_CHARS_OFFSET] = 0;
+        assert_eq!(
+            parse_rule_ut_offset(&empty_name),
+            Ok((0, 0, *b"UTC\0\0\0\0\0"))
+        );
+
+        // Direct utc_calendar_bytes_to_posix tests (valid + invalid month/hour/minute/second).
+        assert_eq!(utc_calendar_bytes_to_posix(&cal_epoch[..8]), Ok(Some(0)));
+        let cal_2025 = posix_to_utc_calendar_bytes(DEFAULT_BASE_POSIX_SECS).expect("2025");
+        assert_eq!(
+            utc_calendar_bytes_to_posix(&cal_2025[..8]),
+            Ok(Some(DEFAULT_BASE_POSIX_SECS))
+        );
+        for (idx, bad_val) in [(2_usize, 13_u8), (4, 24), (5, 60), (6, 60)] {
+            let mut bad = [0u8; 8];
+            bad[..8].copy_from_slice(&cal_epoch[..8]);
+            bad[idx] = bad_val;
+            assert_eq!(utc_calendar_bytes_to_posix(&bad), Ok(None));
+        }
+
+        // Direct boundary checks for SystemClock cmd 3 (len < 0x20) and TimeZoneService cmd 1 (len < 0x24)
+        // on Admin port (avoiding CMIF 16-byte alignment padding).
+        let h_sys_a = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            a_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        )
+        .move_handles[0];
+        let sys_a = resolve_move_session(&kernel, h_sys_a);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_a,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &[0u8; 8]),
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+        let h_tz_a = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            a_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &[]),
+        )
+        .move_handles[0];
+        let tz_a = resolve_move_session(&kernel, h_tz_a);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                tz_a,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[0u8; 8]),
+            )
+            .result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                tz_a,
+                &mut mem,
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    1,
+                    &[0u8; LOCATION_NAME_SIZE]
+                ),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+    }
 }

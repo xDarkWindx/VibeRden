@@ -8325,4 +8325,236 @@ mod tests {
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warning_count, 0);
     }
+
+    #[test]
+    fn rtx_w13_delta_lower_left_culling_front_face() {
+        let mut bus = SparseBus::default();
+        let (prog_va, vb_va, rt_va, cmd_va) = (
+            0x0010_0000u64,
+            0x0020_0000u64,
+            0x0030_0000u64,
+            0x0040_0000u64,
+        );
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let fs_green = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 0),
+                enc_mov32i(1, 1.0f32.to_bits()),
+                enc_mov32i(2, 0),
+                enc_mov32i(3, 1.0f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(prog_va, &vs);
+        bus.write_bytes(prog_va + 0x400, &fs_green);
+
+        // Vertices 0..3: standard OpenGL CCW triangle (-0.8, -0.8), (+0.8, -0.8), (0.0, +0.8).
+        // Vertices 3..6: standard OpenGL CW triangle  (-0.8, -0.8), (0.0, +0.8), (+0.8, -0.8).
+        let mut verts = Vec::new();
+        for f in [
+            -0.8f32, -0.8, 0.0, 1.0, 0.8, -0.8, 0.0, 1.0, 0.0, 0.8, 0.0, 1.0, // CCW (0..3)
+            -0.8, -0.8, 0.0, 1.0, 0.0, 0.8, 0.0, 1.0, 0.8, -0.8, 0.0, 1.0, // CW  (3..6)
+        ] {
+            verts.extend_from_slice(&f.to_le_bytes());
+        }
+        bus.write_bytes(vb_va, &verts);
+        bus.map_zero(rt_va, 4 * 4 * 4);
+
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 45).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: PolicySet::resolve(&[], None).effective,
+            validation: true,
+        });
+        let mut seq = 1u64;
+        let mut submit = |pb: &[u32], bus: &mut SparseBus, sink: &mut VkMaxwell3dSink| {
+            bus.write_words(cmd_va, pb);
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(seq),
+                &[make_gpfifo_entry(cmd_va, pb.len())],
+                bus,
+                sink,
+            )
+            .unwrap();
+            seq += 1;
+        };
+
+        let mut pb_init = Vec::new();
+        push_one(&mut pb_init, 0x0000, 0xB197);
+        push_bind_rt0(&mut pb_init, rt_va, 4 * 4, 4, 0xD5, 1 << 12);
+        push_bind_viewport(&mut pb_init, 4, 4);
+        push_one(
+            &mut pb_init,
+            maxwell3d_reg::SURFACE_CLIP_HORIZONTAL,
+            4 << 16,
+        );
+        push_one(&mut pb_init, maxwell3d_reg::SURFACE_CLIP_VERTICAL, 4 << 16);
+        push_one(&mut pb_init, maxwell3d_reg::WINDOW_ORIGIN, 1); // LowerLeft, flip_y = 0
+        push_one(&mut pb_init, maxwell3d_reg::GL_CULL_TEST_ENABLED, 1);
+        push_one(&mut pb_init, maxwell3d_reg::GL_CULL_FACE, 0x0405); // Back
+        push_programs_and_vb(&mut pb_init, prog_va, 0, 0x400, vb_va, verts.len(), 16);
+        push_one(&mut pb_init, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        push_one(
+            &mut pb_init,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            (7 << 27) | (0x01 << 21),
+        );
+        submit(&pb_init, &mut bus, &mut sink);
+
+        for (first_vtx, front_face, expect_drawn) in [
+            (0u32, 0x0901u32, true), // CCW tri + front_face=CCW -> DRAWN
+            (0, 0x0900, false),      // CCW tri + front_face=CW  -> CULLED
+            (3, 0x0901, false),      // CW  tri + front_face=CCW -> CULLED
+            (3, 0x0900, true),       // CW  tri + front_face=CW  -> DRAWN
+        ] {
+            bus.write_bytes(rt_va, &[0u8; 4 * 4 * 4]);
+            let mut pb = Vec::new();
+            push_one(&mut pb, maxwell3d_reg::GL_FRONT_FACE, front_face);
+            push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, 4);
+            push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, first_vtx);
+            push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+            push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+            submit(&pb, &mut bus, &mut sink);
+            let center_px = bus.read_bytes(rt_va + (2 * 4 + 2) * 4, 4);
+            let expected = if expect_drawn {
+                vec![0, 255, 0, 255]
+            } else {
+                vec![0, 0, 0, 0]
+            };
+            assert_eq!(
+                center_px, expected,
+                "LowerLeft first_vtx={first_vtx} front_face=0x{front_face:x}"
+            );
+        }
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
+
+    #[test]
+    fn rtx_w13_delta_b2_instance_sequence_arrays_and_indexed() {
+        let mut bus = SparseBus::default();
+        let (prog_va, vb_va, ib_va, rt_va, cmd_va) = (
+            0x0010_0000u64,
+            0x0020_0000u64,
+            0x0021_0000u64,
+            0x0030_0000u64,
+            0x0040_0000u64,
+        );
+        // VS reads pos (attr 0) and BuiltIn InstanceIndex (ALD 0x2F8 -> r4), outputs r4 to generic 0.
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[(0, 0x1)]),
+            &[
+                enc_ald(0, 0x80, 3),
+                enc_ast(0, 0x70, 3),
+                enc_ald(4, 0x2F8, 0),
+                enc_ast(4, 0x80, 0),
+                enc_exit(),
+            ],
+        );
+        // FS reads flat generic 0.x (IPA 0x20) and outputs u32 directly to R32Uint RT0.
+        let fs = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[(0, [PixelImap::Constant; 4])], 0xF, false),
+            &[
+                enc_ipa(0, 0x20),
+                enc_mov32i(1, 0),
+                enc_mov32i(2, 0),
+                enc_mov32i(3, 0),
+                enc_exit(),
+            ],
+        );
+        bus.write_bytes(prog_va, &vs);
+        bus.write_bytes(prog_va + 0x400, &fs);
+
+        let mut verts = Vec::new();
+        for f in [
+            -1.0f32, -1.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, -1.0, 3.0, 0.0, 1.0,
+        ] {
+            verts.extend_from_slice(&f.to_le_bytes());
+        }
+        let ib_bytes: Vec<u8> = [0u16, 1, 2]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        bus.write_bytes(vb_va, &verts);
+        bus.write_bytes(ib_va, &ib_bytes);
+        bus.map_zero(rt_va, 4 * 4 * 4);
+
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 46).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            policies: PolicySet::resolve(&[], None).effective,
+            validation: true,
+        });
+        let mut seq = 1u64;
+        let mut submit = |pb: &[u32], bus: &mut SparseBus, sink: &mut VkMaxwell3dSink| {
+            bus.write_words(cmd_va, pb);
+            exec.submit_gpfifo_with_3d_sink(
+                WorkSeq::new(seq),
+                &[make_gpfifo_entry(cmd_va, pb.len())],
+                bus,
+                sink,
+            )
+            .unwrap();
+            seq += 1;
+        };
+
+        let mut pb_init = Vec::new();
+        push_one(&mut pb_init, 0x0000, 0xB197);
+        push_bind_rt0(&mut pb_init, rt_va, 4 * 4, 4, 0xE4, 1 << 12); // R32Uint
+        push_bind_viewport(&mut pb_init, 4, 4);
+        push_programs_and_vb(&mut pb_init, prog_va, 0, 0x400, vb_va, verts.len(), 16);
+        push_one(&mut pb_init, maxwell3d_reg::COLOR_MASK_BASE, 0x1111);
+        push_one(
+            &mut pb_init,
+            maxwell3d_reg::VERTEX_ATTRIB_FORMAT_BASE,
+            (7 << 27) | (0x01 << 21),
+        );
+        push_one(&mut pb_init, maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, 3);
+        let ib_limit = u32::try_from(ib_va).unwrap() + u32::try_from(ib_bytes.len()).unwrap() - 1;
+        push_inc(
+            &mut pb_init,
+            maxwell3d_reg::INDEX_BUFFER_BASE,
+            &[0, u32::try_from(ib_va).unwrap(), 0, ib_limit, 1, 0],
+        );
+        submit(&pb_init, &mut bus, &mut sink);
+
+        // DrawArrays: First(0)->3, Subsequent(1)->4, Unchanged(2)->4, First(0)->3.
+        for (inst_mode, expected) in [(0u32, 3u32), (1, 4), (2, 4), (0, 3)] {
+            bus.write_bytes(rt_va, &[0u8; 4 * 4 * 4]);
+            let mut pb = Vec::new();
+            push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, (inst_mode << 26) | 4);
+            push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_FIRST, 0);
+            push_one(&mut pb, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3);
+            push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+            submit(&pb, &mut bus, &mut sink);
+            assert_eq!(bus.read_bytes(rt_va, 4), expected.to_le_bytes().to_vec());
+        }
+
+        // DrawIndexed: First(0)->3, Subsequent(1)->4, Unchanged(2)->4, First(0)->3.
+        for (inst_mode, expected) in [(0u32, 3u32), (1, 4), (2, 4), (0, 3)] {
+            bus.write_bytes(rt_va, &[0u8; 4 * 4 * 4]);
+            let mut pb = Vec::new();
+            push_one(&mut pb, maxwell3d_reg::DRAW_BEGIN, (inst_mode << 26) | 4);
+            push_one(&mut pb, maxwell3d_reg::INDEX_BUFFER_COUNT, 3);
+            push_one(&mut pb, maxwell3d_reg::DRAW_END, 0);
+            submit(&pb, &mut bus, &mut sink);
+            assert_eq!(bus.read_bytes(rt_va, 4), expected.to_le_bytes().to_vec());
+        }
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+    }
 }

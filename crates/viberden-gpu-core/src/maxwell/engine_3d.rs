@@ -643,6 +643,7 @@ pub struct Maxwell3dEngine {
     pending_macro: Option<u16>,
     macro_params: Vec<u32>,
     draw_indexed: bool,
+    draw_instance_offset: u32,
     const_buffers:
         [[Option<Maxwell3dConstBufferBinding>; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
 }
@@ -676,6 +677,7 @@ impl Maxwell3dEngine {
             pending_macro: None,
             macro_params: Vec::new(),
             draw_indexed: false,
+            draw_instance_offset: 0,
             const_buffers: [[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
         })
     }
@@ -827,6 +829,7 @@ impl Maxwell3dEngine {
 
         let regs_snapshot = Box::new(self.regs.clone());
         let draw_indexed_snapshot = self.draw_indexed;
+        let draw_instance_offset_snapshot = self.draw_instance_offset;
         let mme_snapshot = Box::new(self.mme.clone());
         let upload_snapshot = Box::new(self.upload.clone());
         let const_buffers_snapshot = Box::new(self.const_buffers);
@@ -839,6 +842,7 @@ impl Maxwell3dEngine {
             {
                 self.regs = *regs_snapshot;
                 self.draw_indexed = draw_indexed_snapshot;
+                self.draw_instance_offset = draw_instance_offset_snapshot;
                 self.mme = *mme_snapshot;
                 self.upload = *upload_snapshot;
                 self.const_buffers = *const_buffers_snapshot;
@@ -929,6 +933,31 @@ impl Maxwell3dEngine {
             maxwell3d_reg::INDEX_BUFFER_COUNT => {
                 self.draw_indexed = true;
             }
+            maxwell3d_reg::DRAW_BEGIN => {
+                // `DRAW_BEGIN` bits [27:26] encode instance-ID sequence control
+                // (`0=First, 1=Subsequent, 2=Unchanged`; `3` is reserved).
+                let instance_id = resolved.wrapping_shr(26) & 0x3;
+                match instance_id {
+                    0 => self.draw_instance_offset = 0,
+                    1 => {
+                        self.draw_instance_offset = self
+                            .draw_instance_offset
+                            .checked_add(1)
+                            .ok_or(MaxwellFrontError::InvalidEngineConfig(
+                                "draw_instance_offset overflow",
+                            ))?;
+                    }
+                    2 => {}
+                    _ => {
+                        return Err(MaxwellFrontError::Spec(
+                            MaxwellSpecError::InvalidEnumField {
+                                field: "draw_begin_instance_id",
+                                raw: instance_id,
+                            },
+                        ));
+                    }
+                }
+            }
             maxwell3d_reg::CLEAR_SURFACE => {
                 out.push(self.decode_clear_surface(pos, channel, resolved)?);
             }
@@ -944,8 +973,17 @@ impl Maxwell3dEngine {
                 };
                 out.push(op);
             }
-            maxwell3d_reg::VERTEX_ARRAY_INSTANCE_FIRST
-            | maxwell3d_reg::VERTEX_ARRAY_INSTANCE_SUBSEQUENT => {
+            maxwell3d_reg::VERTEX_ARRAY_INSTANCE_FIRST => {
+                self.draw_instance_offset = 0;
+                let first = resolved & 0xFFFF;
+                let count = resolved.wrapping_shr(16) & 0x0FFF;
+                let topology = resolved.wrapping_shr(28) & 0x7;
+                out.push(self.decode_draw_arrays(pos, channel, first, count, topology)?);
+            }
+            maxwell3d_reg::VERTEX_ARRAY_INSTANCE_SUBSEQUENT => {
+                self.draw_instance_offset = self.draw_instance_offset.checked_add(1).ok_or(
+                    MaxwellFrontError::InvalidEngineConfig("draw_instance_offset overflow"),
+                )?;
                 let first = resolved & 0xFFFF;
                 let count = resolved.wrapping_shr(16) & 0x0FFF;
                 let topology = resolved.wrapping_shr(28) & 0x7;
@@ -1396,7 +1434,13 @@ impl Maxwell3dEngine {
             .regs
             .read(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX)
             .cast_signed();
-        let base_instance = self.regs.read(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX);
+        let base_instance = self
+            .regs
+            .read(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX)
+            .checked_add(self.draw_instance_offset)
+            .ok_or(MaxwellFrontError::InvalidEngineConfig(
+                "base_instance overflow",
+            ))?;
         let cull_test_enable = self.regs.read(maxwell3d_reg::GL_CULL_TEST_ENABLED) != 0;
         let front_face = self.regs.read(maxwell3d_reg::GL_FRONT_FACE);
         let cull_face = self.regs.read(maxwell3d_reg::GL_CULL_FACE);
@@ -3384,6 +3428,183 @@ mod tests {
                     if state.framebuffer_srgb == expected
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn draw_begin_and_vertex_array_instance_sequence_updates_base_instance_and_rolls_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        for (m, v) in [
+            (maxwell3d_reg::RT_BASE, 0),
+            (maxwell3d_reg::RT_BASE + 1, 0x0010_0000),
+            (maxwell3d_reg::RT_BASE + 2, 16),
+            (maxwell3d_reg::RT_BASE + 3, 4),
+            (maxwell3d_reg::RT_BASE + 4, 0xD5),
+            (maxwell3d_reg::RT_BASE + 5, 1 << 12),
+            (maxwell3d_reg::RT_CONTROL, 1),
+            (maxwell3d_reg::VERTEX_BUFFER_COUNT, 3),
+            (maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, 3),
+            (maxwell3d_reg::INDEX_BUFFER_BASE, 0),
+            (maxwell3d_reg::INDEX_BUFFER_BASE + 1, 0x0020_0000),
+            (maxwell3d_reg::INDEX_BUFFER_BASE + 2, 0),
+            (maxwell3d_reg::INDEX_BUFFER_BASE + 3, 0x0020_000B),
+            (maxwell3d_reg::INDEX_BUFFER_BASE + 4, 2),
+            (maxwell3d_reg::INDEX_BUFFER_BASE + 5, 0),
+        ] {
+            write_reg(&mut eng, m, v, &mut ops)?;
+        }
+
+        // 1) DrawArrays: First(0) -> 3, Subsequent(1) -> 4, Unchanged(2) -> 4, First(0) -> 3.
+        let mut arrays_seq = Vec::new();
+        for inst_mode in [0u32, 1, 2, 0] {
+            ops.clear();
+            write_reg(
+                &mut eng,
+                maxwell3d_reg::DRAW_BEGIN,
+                (inst_mode << 26) | 4,
+                &mut ops,
+            )?;
+            write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+            let [
+                Maxwell3dOp {
+                    kind: Maxwell3dOpKind::DrawArrays { state, .. },
+                    ..
+                },
+            ] = ops.as_slice()
+            else {
+                return Err("expected DrawArrays".into());
+            };
+            arrays_seq.push(state.base_instance);
+        }
+        assert_eq!(arrays_seq, vec![3, 4, 4, 3]);
+
+        // 2) DrawIndexed: First(0) -> 3, Subsequent(1) -> 4, Unchanged(2) -> 4, First(0) -> 3.
+        let mut indexed_seq = Vec::new();
+        for inst_mode in [0u32, 1, 2, 0] {
+            ops.clear();
+            write_reg(
+                &mut eng,
+                maxwell3d_reg::DRAW_BEGIN,
+                (inst_mode << 26) | 4,
+                &mut ops,
+            )?;
+            write_reg(&mut eng, maxwell3d_reg::INDEX_BUFFER_COUNT, 3, &mut ops)?;
+            write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+            let [
+                Maxwell3dOp {
+                    kind: Maxwell3dOpKind::DrawIndexed { state, .. },
+                    ..
+                },
+            ] = ops.as_slice()
+            else {
+                return Err("expected DrawIndexed".into());
+            };
+            indexed_seq.push(state.base_instance);
+        }
+        assert_eq!(indexed_seq, vec![3, 4, 4, 3]);
+
+        // 3) Reserved instance_id == 3 fails closed with InvalidEnumField.
+        assert_eq!(
+            write_reg(&mut eng, maxwell3d_reg::DRAW_BEGIN, (3 << 26) | 4, &mut ops),
+            Err(MaxwellFrontError::Spec(
+                MaxwellSpecError::InvalidEnumField {
+                    field: "draw_begin_instance_id",
+                    raw: 3,
+                }
+            ))
+        );
+
+        // 4) VERTEX_ARRAY_INSTANCE_FIRST / SUBSEQUENT reset & increment base_instance.
+        ops.clear();
+        let draw_arg = (4u32 << 28) | (3u32 << 16);
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::VERTEX_ARRAY_INSTANCE_FIRST,
+            draw_arg,
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::VERTEX_ARRAY_INSTANCE_SUBSEQUENT,
+            draw_arg,
+            &mut ops,
+        )?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::VERTEX_ARRAY_INSTANCE_SUBSEQUENT,
+            draw_arg,
+            &mut ops,
+        )?;
+        let inst_vals: Vec<u32> = ops
+            .iter()
+            .filter_map(|o| match &o.kind {
+                Maxwell3dOpKind::DrawArrays { state, .. } => Some(state.base_instance),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(inst_vals, vec![3, 4, 5]);
+
+        // 5) Overflow on GLOBAL_BASE_INSTANCE_INDEX = u32::MAX + offset > 0 fails closed.
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX,
+            u32::MAX,
+            &mut ops,
+        )?;
+        assert_eq!(
+            write_reg(
+                &mut eng,
+                maxwell3d_reg::VERTEX_ARRAY_INSTANCE_SUBSEQUENT,
+                draw_arg,
+                &mut ops,
+            ),
+            Err(MaxwellFrontError::InvalidEngineConfig(
+                "base_instance overflow"
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mme_macro_failure_rolls_back_draw_instance_offset() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        for (m, v) in [
+            (maxwell3d_reg::RT_BASE, 0),
+            (maxwell3d_reg::RT_BASE + 1, 0x0010_0000),
+            (maxwell3d_reg::RT_BASE + 2, 16),
+            (maxwell3d_reg::RT_BASE + 3, 4),
+            (maxwell3d_reg::RT_BASE + 4, 0xD5),
+            (maxwell3d_reg::RT_BASE + 5, 1 << 12),
+            (maxwell3d_reg::RT_CONTROL, 1),
+            (maxwell3d_reg::VERTEX_BUFFER_COUNT, 3),
+            (maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, 3),
+            (maxwell3d_reg::DRAW_BEGIN, 4),
+        ] {
+            write_reg(&mut eng, m, v, &mut ops)?;
+        }
+        // Load macro 0: emit DRAW_BEGIN(Subsequent), then emit DRAW_BEGIN(reserved=3) to fail.
+        let mme_prog = [
+            mme_set_addr_and_send_param(maxwell3d_reg::DRAW_BEGIN, false),
+            mme_set_addr_and_send_param(maxwell3d_reg::DRAW_BEGIN, true),
+            mme_nop(),
+        ];
+        upload_macro(&mut eng, 0, 0, &mme_prog, &mut ops)?;
+        assert!(run_macro(&mut eng, 0, &[0, (1 << 26) | 4, (3 << 26) | 4], &mut ops).is_err());
+        // Verify draw_instance_offset was rolled back to 0 (Unchanged still yields base 3, not 4!).
+        ops.clear();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_BEGIN, (2 << 26) | 4, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        assert!(matches!(
+            ops.as_slice(),
+            [Maxwell3dOp {
+                kind: Maxwell3dOpKind::DrawArrays { state, .. },
+                ..
+            }] if state.base_instance == 3
+        ));
         Ok(())
     }
 

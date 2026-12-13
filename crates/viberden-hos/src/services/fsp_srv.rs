@@ -10,6 +10,7 @@
 //!   `GetEntryCount` (1), plus `on_close` releasing the open-directory slot.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -18,6 +19,7 @@ use crate::ipc::{
     ServiceCmdStatus, ServiceHandler,
 };
 use crate::result::ResultCode;
+use crate::services::romfs::VirtualStorage;
 use crate::services::sd_fs::{
     DEFAULT_MAX_OPEN_DIRS, FS_MAX_PATH_LEN, MemorySdFs, NormalizedSdPath, SdDirEntry, SdEntryType,
     SdFileId, SdOpenDirMode, SdOpenMode, VirtualSdFs,
@@ -57,6 +59,11 @@ pub const FSP_PROXY_COMMANDS: &[ServiceCmdMeta] = &[
         cmd_id: 51,
         name: "OpenSaveDataFileSystem",
         status: ServiceCmdStatus::StubOk,
+    },
+    ServiceCmdMeta {
+        cmd_id: 200,
+        name: "OpenDataStorageByCurrentProcess",
+        status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
         cmd_id: 1005,
@@ -192,6 +199,20 @@ pub const FSP_DIRECTORY_COMMANDS: &[ServiceCmdMeta] = &[
     },
 ];
 
+/// Static command table for `fsp-srv::IStorage`.
+pub const FSP_STORAGE_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "Read",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 4,
+        name: "GetSize",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
 /// Per-session tracker enforcing the finite open-directory cap (`DEFAULT_MAX_OPEN_DIRS`).
 #[derive(Debug)]
 pub struct OpenDirTracker {
@@ -262,12 +283,22 @@ impl OpenDirTracker {
 }
 
 /// Horizon OS `fsp-srv::IFileSystemProxy` service handler.
-#[derive(Debug)]
 pub struct FileSystemProxy {
     current_process_id: Option<u64>,
     dir_tracker: Arc<OpenDirTracker>,
     save_data_fs: SaveDataMap,
     clock: SessionClock,
+    romfs_storage: Option<Arc<dyn VirtualStorage>>,
+}
+
+impl fmt::Debug for FileSystemProxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileSystemProxy")
+            .field("current_process_id", &self.current_process_id)
+            .field("dir_tracker", &self.dir_tracker)
+            .field("has_romfs_storage", &self.romfs_storage.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for FileSystemProxy {
@@ -306,7 +337,16 @@ impl FileSystemProxy {
             dir_tracker,
             save_data_fs,
             clock,
+            romfs_storage: None,
         }
+    }
+
+    /// Attaches a read-only `RomFS` [`VirtualStorage`] returned by
+    /// `OpenDataStorageByCurrentProcess` (cmd `200`).
+    #[must_use]
+    pub fn with_romfs_storage(mut self, storage: Arc<dyn VirtualStorage>) -> Self {
+        self.romfs_storage = Some(storage);
+        self
     }
 
     /// Returns the caller PID registered via `SetCurrentProcess`, if set.
@@ -403,6 +443,21 @@ impl ServiceHandler for FileSystemProxy {
                             self.clock.clone(),
                         ),
                     ))],
+                    always_move_handles: false,
+                }
+            }
+            200 => {
+                let Some(storage) = &self.romfs_storage else {
+                    return IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND);
+                };
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::Interface(Box::new(StorageHandle::new(
+                        Arc::clone(storage),
+                    )))],
                     always_move_handles: false,
                 }
             }
@@ -1052,6 +1107,105 @@ impl ServiceHandler for DirectoryHandle {
         if !self.closed {
             self.closed = true;
             self.dir_tracker.release();
+        }
+    }
+}
+
+/// Horizon OS `fsp-srv::IStorage` read-only random-access storage interface.
+pub struct StorageHandle {
+    storage: Arc<dyn VirtualStorage>,
+}
+
+impl fmt::Debug for StorageHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StorageHandle")
+            .field("size", &self.storage.size())
+            .finish()
+    }
+}
+
+impl StorageHandle {
+    /// Wraps `storage` as an `fsp-srv::IStorage` IPC sub-interface.
+    #[must_use]
+    pub fn new(storage: Arc<dyn VirtualStorage>) -> Self {
+        Self { storage }
+    }
+
+    fn handle_read(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        // Raw layout (`fs_i_storage.cpp:26-38`): offset: i64 (0..8), size: i64 (8..16).
+        let Some(raw_offset) = read_i64_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(raw_size) = read_i64_le(req.raw_in, 8) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(&out_cap) = req.buffer_b_lens.first() else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(offset) = u64::try_from(raw_offset) else {
+            return IpcResponse::err(ResultCode::FS_INVALID_OFFSET);
+        };
+        let Ok(size_u64) = u64::try_from(raw_size) else {
+            return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+        };
+        let Ok(size) = usize::try_from(size_u64) else {
+            return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+        };
+        if size > out_cap {
+            return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+        }
+        if size > MAX_BUFFER_COPY_BYTES_PER_DESC {
+            return IpcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
+        }
+        let Some(end) = offset.checked_add(size_u64) else {
+            return IpcResponse::err(ResultCode::FS_OUT_OF_RANGE);
+        };
+        if end > self.storage.size() {
+            return IpcResponse::err(ResultCode::FS_OUT_OF_RANGE);
+        }
+        let mut buf = vec![0u8; size];
+        if let Err(rc) = self.storage.read_at(offset, &mut buf) {
+            return IpcResponse::err(rc);
+        }
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: vec![(0, buf)],
+            out_buffers_c: Vec::new(),
+            out_objects: Vec::new(),
+            always_move_handles: false,
+        }
+    }
+
+    fn handle_get_size(&self) -> IpcResponse {
+        let Ok(size_i64) = i64::try_from(self.storage.size()) else {
+            return IpcResponse::err(ResultCode::FS_OUT_OF_RANGE);
+        };
+        IpcResponse::ok_raw(size_i64.to_le_bytes().to_vec())
+    }
+}
+
+impl ServiceHandler for StorageHandle {
+    fn service_name(&self) -> &'static str {
+        "fsp-srv"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "fsp-srv::IStorage"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        FSP_STORAGE_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => self.handle_read(req),
+            4 => self.handle_get_size(),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
         }
     }
 }
@@ -2522,5 +2676,234 @@ mod tests {
             assert_eq!(modified, target_posix + 15);
             assert_eq!(accessed, target_posix + 15);
         }
+    }
+
+    #[test]
+    fn open_data_storage_by_current_process_and_i_storage_read_and_get_size() {
+        use crate::services::romfs::{MemoryStorage, RomFsEntry, RomFsView, build_romfs_image};
+        use crate::svc::KernelState;
+
+        let romfs_bytes = build_romfs_image(&[RomFsEntry {
+            path: String::from("hello.txt"),
+            data: b"romfs-payload!".to_vec(),
+        }])
+        .unwrap();
+        let romfs_len = romfs_bytes.len();
+        let storage: Arc<dyn super::VirtualStorage> = Arc::new(MemoryStorage::new(romfs_bytes));
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        let mut mem = MockGuestMem::new();
+
+        // 1. Without RomFS attached, cmd 200 fails closed with FS_PATH_NOT_FOUND.
+        router
+            .registry_mut()
+            .register("fsp-no", || Box::new(FileSystemProxy::new()))
+            .unwrap();
+        let (_, no_romfs_sess) = open_direct_session(&mut kernel, &mut router, "fsp-no");
+        let open_req = build_cmif_req(false, &[], &[], &[], &[], &[], 200, &[]);
+        let err_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            no_romfs_sess,
+            &mut mem,
+            &open_req,
+        );
+        assert_eq!(err_resp.result, ResultCode::FS_PATH_NOT_FOUND);
+
+        // 2. With RomFS attached, cmd 200 returns an IStorage sub-interface.
+        let storage_for_reg = Arc::clone(&storage);
+        router
+            .registry_mut()
+            .register("fsp-rom", move || {
+                Box::new(FileSystemProxy::new().with_romfs_storage(Arc::clone(&storage_for_reg)))
+            })
+            .unwrap();
+        let (_, with_romfs_sess) = open_direct_session(&mut kernel, &mut router, "fsp-rom");
+        let ok_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            with_romfs_sess,
+            &mut mem,
+            &open_req,
+        );
+        assert_eq!(ok_resp.result, ResultCode::SUCCESS);
+        let storage_sess = resolve_move_session(&kernel, ok_resp.move_handles[0]);
+
+        // GetSize (cmd 4) returns exact RomFS image size.
+        let get_size_req = build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]);
+        let sz_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            storage_sess,
+            &mut mem,
+            &get_size_req,
+        );
+        assert_eq!(sz_resp.result, ResultCode::SUCCESS);
+        let reported_size = i64::from_le_bytes(sz_resp.raw_out[0..8].try_into().unwrap());
+        assert_eq!(reported_size, i64::try_from(romfs_len).unwrap());
+
+        // Read (cmd 0) partial slice (end < storage.size()) and full RomFS image.
+        let partial_b = BufferDescriptorABW {
+            size: 8,
+            address: BUF_B0_VA,
+            flags: 0,
+        };
+        let mut partial_raw = [0u8; 16];
+        partial_raw[0..8].copy_from_slice(&0_i64.to_le_bytes());
+        partial_raw[8..16].copy_from_slice(&8_i64.to_le_bytes());
+        let partial_req = build_cmif_req(false, &[], &[], &[], &[partial_b], &[], 0, &partial_raw);
+        let partial_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            storage_sess,
+            &mut mem,
+            &partial_req,
+        );
+        assert_eq!(partial_resp.result, ResultCode::SUCCESS);
+        assert_eq!(mem.read_raw(BUF_B0_VA, 8), 0x50u64.to_le_bytes());
+
+        let b_desc = BufferDescriptorABW {
+            size: romfs_len as u64,
+            address: BUF_B0_VA,
+            flags: 0,
+        };
+        let mut read_raw = [0u8; 16];
+        read_raw[0..8].copy_from_slice(&0_i64.to_le_bytes());
+        read_raw[8..16].copy_from_slice(&reported_size.to_le_bytes());
+        let read_req = build_cmif_req(false, &[], &[], &[], &[b_desc], &[], 0, &read_raw);
+        let read_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            storage_sess,
+            &mut mem,
+            &read_req,
+        );
+        assert_eq!(read_resp.result, ResultCode::SUCCESS);
+        let guest_romfs = mem.read_raw(BUF_B0_VA, romfs_len);
+        let view = RomFsView::parse(&guest_romfs).unwrap();
+        assert_eq!(
+            view.read_file("hello.txt").unwrap(),
+            Some(&b"romfs-payload!"[..])
+        );
+
+        // Fail-closed Read cases: negative offset, negative size, size > out_cap, OOB, overflow.
+        let send_bad_read = |router: &mut IpcRouter,
+                             kernel: &mut KernelState,
+                             mem: &mut MockGuestMem,
+                             off: i64,
+                             len: i64,
+                             cap: u64|
+         -> ResultCode {
+            let mut raw = [0u8; 16];
+            raw[0..8].copy_from_slice(&off.to_le_bytes());
+            raw[8..16].copy_from_slice(&len.to_le_bytes());
+            let b = BufferDescriptorABW {
+                size: cap,
+                address: BUF_B0_VA,
+                flags: 0,
+            };
+            let req = build_cmif_req(false, &[], &[], &[], &[b], &[], 0, &raw);
+            send_cmif(router, kernel, caller, storage_sess, mem, &req).result
+        };
+        assert_eq!(
+            send_bad_read(&mut router, &mut kernel, &mut mem, -1, 4, 16),
+            ResultCode::FS_INVALID_OFFSET
+        );
+        assert_eq!(
+            send_bad_read(&mut router, &mut kernel, &mut mem, 0, -1, 16),
+            ResultCode::FS_INVALID_SIZE
+        );
+        assert_eq!(
+            send_bad_read(&mut router, &mut kernel, &mut mem, 0, 32, 16),
+            ResultCode::FS_INVALID_SIZE
+        );
+        assert_eq!(
+            send_bad_read(&mut router, &mut kernel, &mut mem, reported_size, 1, 16),
+            ResultCode::FS_OUT_OF_RANGE
+        );
+        assert_eq!(
+            send_bad_read(&mut router, &mut kernel, &mut mem, i64::MAX, 16, 16),
+            ResultCode::FS_OUT_OF_RANGE
+        );
+        // Unimplemented IStorage cmd (e.g. Write = 1) fails closed.
+        let unimpl_req = build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                storage_sess,
+                &mut mem,
+                &unimpl_req
+            )
+            .result,
+            ResultCode::KERNEL_NOT_IMPLEMENTED
+        );
+    }
+
+    #[test]
+    fn i_storage_debug_metadata_and_max_buffer_copy_boundary() {
+        struct ZeroFillStorage(u64);
+        impl super::VirtualStorage for ZeroFillStorage {
+            fn size(&self) -> u64 {
+                self.0
+            }
+            fn read_at(&self, _offset: u64, dst: &mut [u8]) -> Result<(), ResultCode> {
+                dst.fill(0x5A);
+                Ok(())
+            }
+        }
+
+        let proxy_dbg = format!("{:?}", FileSystemProxy::new());
+        assert!(proxy_dbg.contains("FileSystemProxy"));
+
+        let max_len = super::MAX_BUFFER_COPY_BYTES_PER_DESC;
+        let big_handle = super::StorageHandle::new(Arc::new(ZeroFillStorage(
+            u64::try_from(max_len + 16).unwrap(),
+        )));
+        assert!(format!("{big_handle:?}").contains("StorageHandle"));
+        assert_eq!(big_handle.service_name(), "fsp-srv");
+        assert_eq!(big_handle.interface_name(), "fsp-srv::IStorage");
+        assert_eq!(big_handle.command_table(), super::FSP_STORAGE_COMMANDS);
+
+        let mk_direct_req = |len: usize, cap: usize| -> ([u8; 16], [usize; 1]) {
+            let mut raw = [0u8; 16];
+            raw[8..16].copy_from_slice(&i64::try_from(len).unwrap().to_le_bytes());
+            (raw, [cap])
+        };
+        let (raw_exact, caps_exact) = mk_direct_req(max_len, max_len);
+        let req_exact = crate::ipc::IpcRequest {
+            is_tipc: false,
+            cmd_id: 0,
+            caller_pid: None,
+            raw_in: &raw_exact,
+            buffers_x: &[],
+            buffers_a: &[],
+            buffer_b_lens: &caps_exact,
+            buffer_c_lens: &[],
+            copy_handles: &[],
+            move_handles: &[],
+            domain_in_objects: &[],
+        };
+        let resp_exact = big_handle.handle_read(&req_exact);
+        assert_eq!(resp_exact.result, ResultCode::SUCCESS);
+        assert_eq!(resp_exact.out_buffers_b[0].1.len(), max_len);
+
+        let (raw_over, caps_over) = mk_direct_req(max_len + 1, max_len + 1);
+        let req_over = crate::ipc::IpcRequest {
+            raw_in: &raw_over,
+            buffer_b_lens: &caps_over,
+            ..req_exact
+        };
+        assert_eq!(
+            big_handle.handle_read(&req_over).result,
+            ResultCode::KERNEL_OUT_OF_MEMORY
+        );
     }
 }

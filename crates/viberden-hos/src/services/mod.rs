@@ -9,6 +9,7 @@ pub mod csrng;
 pub mod fsp_srv;
 pub mod hid;
 pub mod nvdrv;
+pub mod romfs;
 pub mod sd_fs;
 pub mod set;
 pub mod stubs;
@@ -34,8 +35,9 @@ pub use applet::{
 pub use csrng::{CSRNG_COMMANDS, CsrngService, CsrngState, DEFAULT_CSRNG_SEED};
 pub use fsp_srv::{
     DIRECTORY_ENTRY_SIZE, DIRECTORY_ENTRY_SIZE_OFFSET, DIRECTORY_ENTRY_TYPE_OFFSET,
-    DirectoryHandle, FileHandle, FileSystem, FileSystemProxy, MAX_EPHEMERAL_SAVE_DATA_NAMESPACES,
-    OpenDirTracker, SaveDataKey, SaveDataMap,
+    DirectoryHandle, FSP_DIRECTORY_COMMANDS, FSP_FILE_COMMANDS, FSP_FILESYSTEM_COMMANDS,
+    FSP_PROXY_COMMANDS, FSP_STORAGE_COMMANDS, FileHandle, FileSystem, FileSystemProxy,
+    MAX_EPHEMERAL_SAVE_DATA_NAMESPACES, OpenDirTracker, SaveDataKey, SaveDataMap, StorageHandle,
 };
 pub use hid::{
     AppletResource, HID_LIFO_TOTAL_BUFFER_COUNT, HID_NPAD_ATOMIC_STORAGE_SIZE,
@@ -47,6 +49,10 @@ pub use nvdrv::{
     INVALID_NVDRV_FD, Ioctl, MAX_NV_EVENTS, MAX_SYNCPOINTS, NVDRV_COMMANDS, NVDRV_PAGE_SIZE,
     NvDrvService, NvDrvState, NvMapHandle, NvMapTable, NvResult, SyncpointSlot, SyncpointTable,
     ZbcColorEntry, ZbcDepthEntry, ZbcTable,
+};
+pub use romfs::{
+    MemoryStorage, ROMFS_ENTRY_EMPTY, ROMFS_FILE_DATA_OFFSET, ROMFS_HEADER_SIZE, RomFsEntry,
+    RomFsView, VirtualStorage, build_romfs_image, romfs_hash_name,
 };
 pub use set::{
     AVAILABLE_LANGUAGE_CODES, ColorSetId, DEFAULT_KEYBOARD_LAYOUT, FIRMWARE_VERSION_SIZE,

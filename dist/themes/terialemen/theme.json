@@ -1,0 +1,266 @@
+{
+  "formatVersion": 1,
+  "id": "terialemen",
+  "name": "Terialemen",
+  "ui": {
+    "style": {
+      "surface": "#1d1616",
+      "surfaceAlt": "#291e1e",
+      "border": "#423030",
+      "text": "#ffffff",
+      "textMuted": "#ccb8b8",
+      "accent": "#ed5353",
+      "focus": "#ff8c82",
+      "radius": 10,
+      "widgetStyle": "fusion",
+      "iconSet": "colorful-dark"
+    },
+    "layout": {
+      "type": "column",
+      "children": [
+        {"type": "libraryHost", "grow": 1},
+        {"id": "hints", "type": "hints"}
+      ]
+    },
+    "options": {
+      "palette": {
+        "name": "Color scheme",
+        "default": "strawberry",
+        "choices": {
+          "strawberry": {"name": "Strawberry"},
+          "mint": {"name": "Mint", "style": {"accent": "#28bca3", "focus": "#89ffdd"}},
+          "blueberry": {"name": "Blueberry", "style": {"accent": "#3689e6", "focus": "#8cd5ff"}},
+          "grape": {"name": "Grape", "style": {"accent": "#a56de2", "focus": "#e4c6fa"}},
+          "orange": {"name": "Orange", "style": {"accent": "#f37329", "focus": "#ffc27d"}},
+          "banana": {"name": "Banana", "style": {"accent": "#f9c440", "focus": "#fff394"}},
+          "lime": {"name": "Lime", "style": {"accent": "#68b723", "focus": "#d1ff82"}},
+          "bubblegum": {"name": "Bubblegum", "style": {"accent": "#de3e80", "focus": "#fe9ab8"}},
+          "cocoa": {"name": "Cocoa", "style": {"accent": "#8a715e", "focus": "#a3907c"}},
+          "slate": {"name": "Slate", "style": {"accent": "#667885", "focus": "#95a3ab"}},
+          "snes": {"name": "SNES Scheme", "style": {"accent": "#bf89f6", "focus": "#cca0f8"}},
+          "gameboy": {"name": "Game Boy Scheme", "style": {"accent": "#e06c7a", "focus": "#52bf40"}},
+          "pikachu": {"name": "Pikachu Edition", "style": {"accent": "#628fe9", "focus": "#ff6678"}},
+          "red-berries": {"name": "Red Berries", "style": {"accent": "#cc3d49", "focus": "#d3a1f7"}}
+        }
+      },
+      "style": {
+        "name": "Style",
+        "default": "dark",
+        "choices": {
+          "dark": {"name": "Dark"},
+          "light": {
+            "name": "Light",
+            "style": {
+              "surface": "#f4f5f7",
+              "surfaceAlt": "#ffffff",
+              "border": "#d6dbe2",
+              "text": "#1b2028",
+              "textMuted": "#596270",
+              "iconSet": "colorful"
+            }
+          }
+        }
+      },
+      "text-size": {
+        "name": "Density",
+        "default": "medium",
+        "choices": {
+          "small": {"name": "Compact", "style": {"density": "compact"}},
+          "medium": {"name": "Normal", "style": {"density": "normal"}},
+          "large": {"name": "Large", "style": {"density": "large"}}
+        }
+      }
+    }
+  },
+  "library": {
+    "style": {
+      "surface": "#1d1616",
+      "surfaceAlt": "#291e1e",
+      "border": "#423030",
+      "text": "#ffffff",
+      "textMuted": "#ccb8b8",
+      "accent": "#ed5353",
+      "focus": "#ff8c82",
+      "focusGlow": 14,
+      "radius": 12
+    },
+    "layout": {
+      "id": "scene",
+      "type": "stack",
+      "children": [
+        {
+          "id": "backdrop",
+          "type": "image",
+          "sources": ["screenshot", "cover", "icon"],
+          "fit": "cover",
+          "effects": [
+            {"type": "dim", "amount": 0.50},
+            {"type": "fade", "sides": ["bottom", "left"], "width": 280}
+          ]
+        },
+        {
+          "id": "front",
+          "type": "column",
+          "padding": 28,
+          "gap": 10,
+          "children": [
+            {
+              "id": "hero",
+              "type": "details",
+              "grow": 2,
+              "gap": 8,
+              "maxSize": [760, 0],
+              "children": [
+                {
+                  "id": "logo",
+                  "type": "image",
+                  "sources": ["logo"],
+                  "fit": "contain",
+                  "align": ["start", "end"],
+                  "grow": 1000,
+                  "maxSize": [460, 120]
+                },
+                {
+                  "id": "title",
+                  "type": "text",
+                  "field": "title",
+                  "grow": 1,
+                  "look": {"size": 26, "align": ["left", "bottom"]}
+                },
+                {
+                  "id": "meta",
+                  "type": "row",
+                  "gap": 16,
+                  "children": [
+                    {"type": "text", "field": "rating", "format": "stars", "look": {"size": 14}},
+                    {"type": "text", "field": "releaseDate", "look": {"size": 13}},
+                    {"type": "text", "field": "genre", "look": {"size": 13}},
+                    {"type": "text", "field": "developer", "look": {"size": 13}},
+                    {"type": "text", "field": "playTime", "look": {"size": 13}}
+                  ]
+                },
+                {"id": "desc", "type": "text", "field": "description"},
+                {
+                  "type": "row",
+                  "gap": 10,
+                  "children": [
+                    {"type": "actions", "items": [{"command": "play", "label": "Play"}], "emphasis": "primary"},
+                    {"type": "actions", "items": [{"command": "properties", "label": "Details"}]}
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "games",
+              "type": "collection",
+              "view": "carousel",
+              "grow": 3,
+              "focusAnchor": 0.22,
+              "neighborScale": 0.88,
+              "overlap": 0,
+              "visibleNeighbors": 5,
+              "cardSize": "fit",
+              "artRadius": 10,
+              "rowFields": [{"field": "title"}]
+            }
+          ]
+        }
+      ]
+    },
+    "variants": {
+      "flat": [
+        {
+          "target": "games",
+          "set": {
+            "focusAnchor": 0.5,
+            "neighborScale": 1,
+            "overlap": 0
+          }
+        }
+      ]
+    },
+    "options": {
+      "palette": {
+        "name": "Color scheme",
+        "default": "strawberry",
+        "choices": {
+          "strawberry": {"name": "Strawberry"},
+          "mint": {"name": "Mint", "style": {"accent": "#28bca3", "focus": "#89ffdd"}},
+          "blueberry": {"name": "Blueberry", "style": {"accent": "#3689e6", "focus": "#8cd5ff"}},
+          "grape": {"name": "Grape", "style": {"accent": "#a56de2", "focus": "#e4c6fa"}},
+          "orange": {"name": "Orange", "style": {"accent": "#f37329", "focus": "#ffc27d"}},
+          "banana": {"name": "Banana", "style": {"accent": "#f9c440", "focus": "#fff394"}},
+          "lime": {"name": "Lime", "style": {"accent": "#68b723", "focus": "#d1ff82"}},
+          "bubblegum": {"name": "Bubblegum", "style": {"accent": "#de3e80", "focus": "#fe9ab8"}},
+          "cocoa": {"name": "Cocoa", "style": {"accent": "#8a715e", "focus": "#a3907c"}},
+          "slate": {"name": "Slate", "style": {"accent": "#667885", "focus": "#95a3ab"}},
+          "snes": {"name": "SNES Scheme", "style": {"accent": "#bf89f6", "focus": "#cca0f8"}},
+          "gameboy": {"name": "Game Boy Scheme", "style": {"accent": "#e06c7a", "focus": "#52bf40"}},
+          "pikachu": {"name": "Pikachu Edition", "style": {"accent": "#628fe9", "focus": "#ff6678"}},
+          "red-berries": {"name": "Red Berries", "style": {"accent": "#cc3d49", "focus": "#d3a1f7"}}
+        }
+      },
+      "style": {
+        "name": "Style",
+        "default": "dark",
+        "choices": {
+          "dark": {"name": "Dark"},
+          "light": {
+            "name": "Light",
+            "style": {
+              "surface": "#f4f5f7",
+              "surfaceAlt": "#ffffff",
+              "border": "#d6dbe2",
+              "text": "#1b2028",
+              "textMuted": "#596270"
+            }
+          }
+        }
+      },
+      "backdrop": {
+        "name": "Background",
+        "default": "art",
+        "choices": {
+          "art": {"name": "Game Art"},
+          "solid": {"name": "Solid", "patches": [{"target": "backdrop", "set": {"visible": false}}]}
+        }
+      }
+    }
+  },
+  "overlay": {
+    "blocks": ["graph", "fps", "frametime"],
+    "columns": 1,
+    "graphPosition": "left",
+    "anchor": "topLeft",
+    "margin": 12,
+    "style": {
+      "background": "#1d1616e6",
+      "border": {"color": "#423030", "width": 1},
+      "radius": 10,
+      "padding": 8,
+      "gap": 4,
+      "text": "#ffffff",
+      "label": "#ccb8b8",
+      "graph": "#120d0d",
+      "fps": "#ed5353",
+      "frametime": "#ff8c82",
+      "good": "#68b723",
+      "warn": "#f9c440",
+      "bad": "#ed5353"
+    },
+    "options": {
+      "palette": {
+        "name": "Accent",
+        "default": "strawberry",
+        "choices": {
+          "strawberry": {"name": "Strawberry"},
+          "mint": {"name": "Mint", "style": {"fps": "#28bca3", "frametime": "#89ffdd"}},
+          "blueberry": {"name": "Blueberry", "style": {"fps": "#3689e6", "frametime": "#8cd5ff"}},
+          "grape": {"name": "Grape", "style": {"fps": "#a56de2", "frametime": "#e4c6fa"}},
+          "orange": {"name": "Orange", "style": {"fps": "#f37329", "frametime": "#ffc27d"}},
+          "snes": {"name": "SNES Scheme", "style": {"fps": "#bf89f6", "frametime": "#cca0f8"}}
+        }
+      }
+    }
+  }
+}

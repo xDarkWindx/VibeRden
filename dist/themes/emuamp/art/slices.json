@@ -1,0 +1,244 @@
+{
+  "_meta": {
+    "slice-order": "top,right,bottom,left (1x pixels; multiply by 2 for the @2x file)",
+    "scales": {
+      "1": "name.png",
+      "2": "name@2x.png"
+    },
+    "generator": "tools/theme-art/emuamp.py"
+  },
+  "panel-frame.png": {
+    "slice": [
+      4,
+      4,
+      4,
+      4
+    ],
+    "size": [
+      24,
+      24
+    ],
+    "center": "opaque"
+  },
+  "title-bar.png": {
+    "slice": [
+      4,
+      6,
+      4,
+      6
+    ],
+    "size": [
+      24,
+      22
+    ],
+    "center": "opaque"
+  },
+  "lcd-inset.png": {
+    "slice": [
+      3,
+      3,
+      3,
+      3
+    ],
+    "size": [
+      16,
+      16
+    ],
+    "center": "opaque"
+  },
+  "button.png": {
+    "slice": [
+      4,
+      4,
+      4,
+      4
+    ],
+    "size": [
+      20,
+      20
+    ],
+    "center": "opaque"
+  },
+  "button-pressed.png": {
+    "slice": [
+      4,
+      4,
+      4,
+      4
+    ],
+    "size": [
+      20,
+      20
+    ],
+    "center": "opaque"
+  },
+  "chip-inset.png": {
+    "slice": [
+      3,
+      3,
+      3,
+      3
+    ],
+    "size": [
+      12,
+      12
+    ],
+    "center": "opaque"
+  },
+  "game-frame.png": {
+    "slice": [
+      6,
+      6,
+      6,
+      6
+    ],
+    "size": [
+      24,
+      24
+    ],
+    "center": "transparent"
+  },
+  "glyph-minimize.png": {
+    "slice": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "size": [
+      12,
+      12
+    ],
+    "center": "n/a"
+  },
+  "glyph-close.png": {
+    "slice": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "size": [
+      12,
+      12
+    ],
+    "center": "n/a"
+  },
+  "led-off.png": {
+    "slice": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "size": [
+      12,
+      12
+    ],
+    "center": "n/a"
+  },
+  "led-orange.png": {
+    "slice": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "size": [
+      12,
+      12
+    ],
+    "center": "n/a"
+  },
+  "led-green.png": {
+    "slice": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "size": [
+      12,
+      12
+    ],
+    "center": "n/a"
+  },
+  "led-red.png": {
+    "slice": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "size": [
+      12,
+      12
+    ],
+    "center": "n/a"
+  },
+  "icon-load.png": {
+    "slice": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "size": [
+      14,
+      14
+    ],
+    "center": "n/a"
+  },
+  "icon-fullscreen.png": {
+    "slice": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "size": [
+      14,
+      14
+    ],
+    "center": "n/a"
+  },
+  "icon-reset.png": {
+    "slice": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "size": [
+      14,
+      14
+    ],
+    "center": "n/a"
+  },
+  "icon-close.png": {
+    "slice": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "size": [
+      14,
+      14
+    ],
+    "center": "n/a"
+  },
+  "icon-settings.png": {
+    "slice": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "size": [
+      14,
+      14
+    ],
+    "center": "n/a"
+  }
+}

@@ -1,0 +1,67 @@
+{
+  "formatVersion": 1,
+  "id": "studio",
+  "name": "Studio",
+  "ui": {
+    "style": {"surface": "#14171d", "surfaceAlt": "#1e222b", "border": "#2d3342", "text": "#eaedf4",
+              "textMuted": "#949db0", "accent": "#5b8cff", "focus": "#8fb0ff", "radius": 8},
+    "layout": {"type": "column", "children": [
+      {"id": "top", "type": "row", "gap": 8, "padding": 8, "children": [
+        {"id": "commands", "type": "actions", "items": ["open-file", "add-directory", "settings"]},
+        {"id": "filters", "type": "actions", "presentation": "menu",
+         "items": ["filter-favorites", "sort-title", "sort-playtime"]}
+      ]},
+      {"type": "libraryHost", "grow": 1}
+    ]},
+    "options": {
+      "scheme": {"name": "Scheme", "default": "dark", "choices": {
+        "dark": {"name": "Dark"},
+        "light": {"name": "Light", "style": {"surface": "#f3f4f7", "surfaceAlt": "#e8ebf2",
+                                             "border": "#cdd3df", "text": "#15171c",
+                                             "textMuted": "#5c6475", "accent": "#2f5fd0",
+                                             "focus": "#2f5fd0", "iconSet": "colorful"}}
+      }}
+    }
+  },
+  "library": {
+    "style": {"surface": "#181b22", "surfaceAlt": "#212631", "border": "#303645", "text": "#eaedf4",
+              "textMuted": "#949db0", "accent": "#5b8cff",
+              "accentGradient": ["#2d4fb8", "#5a2fb0"], "focusGlow": 6, "radius": 10},
+    "layout": {"type": "column", "children": [
+      {"id": "find", "type": "search"},
+      {"id": "body", "type": "row", "grow": 1, "gap": 12, "children": [
+        {"id": "games", "type": "collection", "view": "grid", "grow": 3,
+         "rowFields": [{"field": "title"}, {"field": "playTime", "line": 2}]},
+        {"id": "panel", "type": "details", "grow": 1, "minSize": [260, 0], "padding": 14, "gap": 10,
+         "children": [
+           {"id": "cover", "type": "image", "sources": ["cover", "icon"], "fit": "contain", "radius": 8,
+            "minSize": [200, 240]},
+           {"type": "text", "field": "title", "look": {"size": 16}},
+           {"type": "text", "field": "playTime", "look": {"color": "#949db0"}},
+           {"type": "text", "field": "description", "look": {"color": "#c4cad6"}},
+           {"type": "actions", "items": ["play"], "emphasis": "primary"},
+           {"type": "actions", "items": ["properties"]}
+         ]}
+      ]}
+    ]},
+    "variants": {
+      "titles": [
+        {"target": "games", "set": {"view": "list",
+                                    "rowFields": [{"field": "title"}, {"field": "playTime", "align": "end"}]}},
+        {"target": "panel", "set": {"visible": false}}
+      ]
+    },
+    "breakpoints": [
+      {"maxWidth": 760, "patches": [{"target": "panel", "set": {"visible": false}}]}
+    ],
+    "options": {
+      "scheme": {"name": "Scheme", "default": "dark", "choices": {
+        "dark": {"name": "Dark"},
+        "light": {"name": "Light", "style": {"surface": "#f3f4f7", "surfaceAlt": "#e8ebf2",
+                                             "border": "#cdd3df", "text": "#15171c",
+                                             "textMuted": "#5c6475", "accent": "#2f5fd0",
+                                             "focus": "#2f5fd0"}}
+      }}
+    }
+  }
+}

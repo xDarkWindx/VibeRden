@@ -1848,6 +1848,15 @@ mod tests {
         assert_eq!(r_layer.result, ResultCode::SUCCESS);
         let layer_id = u64::from_le_bytes(r_layer.raw_out[0..8].try_into().expect("layer_id"));
         assert_eq!(layer_id, 1);
+        assert_eq!(
+            vi_state
+                .lock()
+                .expect("lock")
+                .layer(layer_id)
+                .expect("layer")
+                .owner_aruid,
+            Some(0x42)
+        );
 
         // Open the managed layer via vi:u -> IApplicationDisplayService::OpenLayer (2020)
         let (_gh_vi, vi_sess) = open_direct_session(&mut kernel, &mut router, "vi:u");

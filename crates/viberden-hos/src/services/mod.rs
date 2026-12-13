@@ -618,7 +618,15 @@ mod tests {
         // 2. Every service registered by register_default_services is marked Implemented and
         //    its root ServiceHandler::interface_name() matches hos_catalog::lookup_service().
         let mut reg = ServiceRegistry::new();
-        let _service_set = register_default_services(&mut reg).expect("register_default_services");
+        let service_set = register_default_services(&mut reg).expect("register_default_services");
+        assert!(Arc::ptr_eq(
+            &service_set.vi_state(),
+            &service_set.vi_state()
+        ));
+        assert!(Arc::ptr_eq(
+            &service_set.nvdrv_state(),
+            &service_set.nvdrv_state()
+        ));
         let registered_names = [
             "fsp-srv", "set:sys", "set", "time:u", "time:a", "time:s", "appletOE", "appletAE",
             "hid", "apm", "vi:u", "vi:s", "vi:m", "nvdrv", "nvdrv:a", "nvdrv:s", "nvdrv:t",

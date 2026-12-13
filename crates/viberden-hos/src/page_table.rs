@@ -692,18 +692,16 @@ impl KPageTable {
             ByteLen::new(self.address_limit.saturating_sub(HOS_ASLR_START_39)),
         );
         match state {
-            MemoryState::Normal => self.heap_region.contains_range(addr, size) && !in_alias,
+            MemoryState::Normal => self.heap_region.contains_range(addr, size),
             MemoryState::Ipc | MemoryState::NonSecureIpc | MemoryState::NonDeviceIpc => {
-                self.alias_region.contains_range(addr, size) && !in_heap
+                self.alias_region.contains_range(addr, size)
             }
-            MemoryState::Stack => {
-                self.stack_region.contains_range(addr, size) && !in_heap && !in_alias
-            }
+            MemoryState::Stack => self.stack_region.contains_range(addr, size),
             MemoryState::Code | MemoryState::CodeData => {
-                self.code_region.contains_range(addr, size) && !in_heap && !in_alias
+                self.code_region.contains_range(addr, size)
             }
             MemoryState::Static | MemoryState::ThreadLocal => {
-                self.kernel_map_region.contains_range(addr, size) && !in_heap && !in_alias
+                self.kernel_map_region.contains_range(addr, size)
             }
             MemoryState::Io
             | MemoryState::Shared
@@ -3934,5 +3932,45 @@ mod tests {
             vec![(pa1, chunk1), (pa2, chunk2)]
         );
         assert_eq!(shrink_batch.released_physical, shrink_batch.physical_stamps);
+    }
+
+    #[test]
+    fn overlaps_region_handles_empty_and_adjacent_boundaries() {
+        use super::overlaps_region;
+        let region = RegionBounds::new(GuestVAddr::new(0x10_0000), ByteLen::new(0x10_0000));
+        let empty_region = RegionBounds::new(GuestVAddr::new(0x10_0000), ByteLen::ZERO);
+        // Zero-size range strictly inside region and empty region straddled by range do not overlap.
+        assert!(!overlaps_region(
+            empty_region,
+            GuestVAddr::new(0x0F_F000),
+            ByteLen::new(0x2000)
+        ));
+        assert!(!overlaps_region(
+            region,
+            GuestVAddr::new(0x10_1000),
+            ByteLen::ZERO
+        ));
+        // Adjacent before and after do not overlap.
+        assert!(!overlaps_region(
+            region,
+            GuestVAddr::new(0x0F_F000),
+            ByteLen::new(0x1000)
+        ));
+        assert!(!overlaps_region(
+            region,
+            GuestVAddr::new(0x20_0000),
+            ByteLen::new(0x1000)
+        ));
+        // Partial overlap at start and end.
+        assert!(overlaps_region(
+            region,
+            GuestVAddr::new(0x0F_F000),
+            ByteLen::new(0x2000)
+        ));
+        assert!(overlaps_region(
+            region,
+            GuestVAddr::new(0x1F_F000),
+            ByteLen::new(0x2000)
+        ));
     }
 }

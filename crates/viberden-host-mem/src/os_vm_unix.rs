@@ -348,32 +348,6 @@ impl PlaceholderOps {
     }
 
     /// # Safety
-    /// No-op on Unix; mirrors the Windows placeholder split signature.
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "matches fallible Windows placeholder split signature"
-    )]
-    pub(crate) const unsafe fn split_placeholder(
-        _ptr: NonNull<u8>,
-        _len: usize,
-    ) -> Result<(), OsVmError> {
-        Ok(())
-    }
-
-    /// # Safety
-    /// No-op on Unix; mirrors the Windows placeholder coalesce signature.
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "matches fallible Windows placeholder coalesce signature"
-    )]
-    pub(crate) const unsafe fn coalesce_placeholders(
-        _ptr: NonNull<u8>,
-        _len: usize,
-    ) -> Result<(), OsVmError> {
-        Ok(())
-    }
-
-    /// # Safety
     /// `[target, target + len)` must be a page-aligned subrange of a live reservation owned by
     /// the caller, and `[paddr_offset, paddr_offset + len)` must lie within `section`.
     #[expect(
